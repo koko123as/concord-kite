@@ -1,0 +1,145 @@
+name: kernel
+
+# Builds Concord's Android library from upstream main, unmodified, for LineCat's in-app
+# kernel updater, and publishes it as a kernel-<sha> release of this repository.
+# This branch (kite) holds only this workflow; main mirrors upstream.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when a release for this commit exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: kernel
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: concord-net/concord
+  TARGET: aarch64-linux-android
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upstream head
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote "https://github.com/$UPSTREAM.git" refs/heads/main | cut -f1)
+          short=${sha:0:7}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          if gh release view "kernel-$short" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "kernel-$short is already published" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout upstream
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.up.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # GITHUB_TOKEN cannot push commits that change .github/workflows, so mirroring main
+      # needs SYNC_TOKEN: a fine-grained token on this repository with Contents and
+      # Workflows read and write.
+      - name: Mirror main
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::warning::No SYNC_TOKEN; main is not mirrored"
+            exit 0
+          fi
+          git push "https://x-access-token:$SYNC_TOKEN@github.com/$GITHUB_REPOSITORY.git" \
+            "${{ steps.up.outputs.sha }}:refs/heads/main"
+
+      # Upstream's own workflows arrive with main; only this one should run here.
+      - name: Keep upstream workflows disabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            -q '.workflows[] | select(.state == "active" and .path != ".github/workflows/kernel.yaml") | .id' |
+            while read -r id; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+              echo "disabled workflow $id"
+            done
+
+      - name: Set up the NDK
+        if: steps.up.outputs.build == 'true'
+        uses: ./.github/actions/android-ndk
+        with:
+          target: aarch64-linux-android
+          clang: aarch64-linux-android
+          abi: arm64-v8a
+
+      - name: Install CA certificates
+        if: steps.up.outputs.build == 'true' && hashFiles('.github/actions/ca-bundle/action.yml', '.github/actions/ca-bundle/action.yaml') != ''
+        uses: ./.github/actions/ca-bundle
+
+      - name: Build libconcord.so
+        if: steps.up.outputs.build == 'true'
+        env:
+          CFLAGS: -DNDEBUG
+          CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked --target "$TARGET" -p concord-android
+
+      - name: Manifest
+        if: steps.up.outputs.build == 'true'
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/libconcord.so" dist/libconcord-arm64.so
+          cp schema/api.json dist/api.json
+          jq -n \
+            --arg upstream "${{ steps.up.outputs.sha }}" \
+            --arg date "$(git show -s --format=%cI HEAD)" \
+            --argjson protocol "$(jq .version schema/api.json)" \
+            --arg so "$(sha256sum dist/libconcord-arm64.so | cut -d' ' -f1)" \
+            --arg api "$(sha256sum dist/api.json | cut -d' ' -f1)" \
+            '{upstream: $upstream, committed: $date, protocol: $protocol, abi: "arm64-v8a",
+              files: {"libconcord-arm64.so": $so, "api.json": $api}}' > dist/kernel.json
+          cat dist/kernel.json
+
+      # KERNEL_SIGNING_KEY is an Ed25519 private key in PEM; the app holds its public key.
+      - name: Sign
+        if: steps.up.outputs.build == 'true'
+        env:
+          KERNEL_SIGNING_KEY: ${{ secrets.KERNEL_SIGNING_KEY }}
+        run: |
+          if [ -z "$KERNEL_SIGNING_KEY" ]; then
+            echo "::warning::No KERNEL_SIGNING_KEY; publishing without kernel.json.sig, which the app will refuse"
+            exit 0
+          fi
+          printf '%s\n' "$KERNEL_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/key.pem" -rawin -in dist/kernel.json -out dist/kernel.json.sig
+          rm "$RUNNER_TEMP/key.pem"
+
+      - name: Publish
+        if: steps.up.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=${{ steps.up.outputs.sha }}
+          tag=kernel-${{ steps.up.outputs.short }}
+          checks=$(gh api "repos/$UPSTREAM/commits/$sha/check-runs?per_page=100" \
+            -q '.check_runs[] | "- \(.name): \(.conclusion // .status)"' || true)
+          notes=$(printf 'Unmodified %s@%s (%s).\n\nUpstream checks for this commit:\n%s\n' \
+            "$UPSTREAM" "$sha" "$(git show -s --format=%s HEAD)" "${checks:-- none reported yet}")
+          gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" --target kite \
+            --title "Concord ${{ steps.up.outputs.short }}" --notes "$notes" --latest
+          echo "Published $tag" >> "$GITHUB_STEP_SUMMARY"
