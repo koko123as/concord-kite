@@ -2,7 +2,7 @@ name: kernel
 
 # Builds Concord's Android library from upstream main, unmodified, for LineCat's in-app
 # kernel updater, and publishes it as a kernel-<sha> release of this repository.
-# This branch (kite) holds only this workflow; main mirrors upstream.
+# This branch (kite) holds only this workflow; main mirrors upstream unchanged.
 on:
   # A push to kite runs it from this branch even while it is not the default branch;
   # schedule and workflow_dispatch need kite to be the default branch.
