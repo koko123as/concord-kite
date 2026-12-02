@@ -539,7 +539,7 @@ async fn a_flow_taken_for_one_of_a_names_addresses_is_dialed_at_that_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is_restored() {
     let (dns, _) = nameserver(RECORDS).await;
-    let (tailnet, to_tailnet) = upstream_socks().await;
+    let (tailnet, to_tailnet) = holding_socks().await;
     let listen = port_to_bind_later();
     let rig = joined();
     rig.apply(&format!(
@@ -566,6 +566,7 @@ async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is
         "{:?}",
         lock(&to_tailnet)
     );
+    assert!(eventually(|| rig.engine.connection_count() == 1).await);
     let record = &rig.engine.connections()[0];
     assert_eq!(record.meta.host.as_str(), "mixed.example");
     rig.engine.shutdown().await;
@@ -677,4 +678,34 @@ async fn a_datagram_to_a_name_that_resolves_into_a_subnet_goes_to_that_address()
         lock(&relayed)
     );
     rig.engine.shutdown().await;
+}
+
+/// A SOCKS5 node that notes each target and holds the flow open without dialing it, so the
+/// engine keeps the connection listed when the target itself is unreachable.
+async fn holding_socks() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut greeting = [0u8; 2];
+                client.read_exact(&mut greeting).await.ok()?;
+                let mut methods = vec![0u8; usize::from(greeting[1])];
+                client.read_exact(&mut methods).await.ok()?;
+                client.write_all(&[5, 0]).await.ok()?;
+                let target = read_socks_target(&mut client).await?;
+                lock(&log).push(target);
+                client
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .ok()?;
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.ok()
+            });
+        }
+    });
+    (port, seen)
 }
