@@ -86,6 +86,12 @@ jobs:
               echo "disabled workflow $id"
             done
 
+      # GitHub disables a schedule after 60 days without commits; enabling it again resets that.
+      - name: Keep the schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/kernel.yaml/enable"
+
       - name: Set up the NDK
         if: steps.up.outputs.build == 'true'
         uses: ./.github/actions/android-ndk
