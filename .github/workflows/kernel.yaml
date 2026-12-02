@@ -103,7 +103,13 @@ jobs:
         env:
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked --target "$TARGET" -p concord-android
+          # LineCat's Gradle build sets the same (build_config.yaml product_name).
+          CONCORD_PRODUCT_NAME: FlClash
+        run: |
+          cargo build --release --locked --target "$TARGET" -p concord-android
+          # The APK's copy is stripped when Gradle packages it; strip this one for the download.
+          "$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin | head -1)/llvm-strip" --strip-unneeded \
+            "target/$TARGET/release/libconcord.so"
 
       - name: Manifest
         if: steps.up.outputs.build == 'true'
@@ -114,10 +120,11 @@ jobs:
           jq -n \
             --arg upstream "${{ steps.up.outputs.sha }}" \
             --arg date "$(git show -s --format=%cI HEAD)" \
+            --argjson time "$(git show -s --format=%ct HEAD)" \
             --argjson protocol "$(jq .version schema/api.json)" \
             --arg so "$(sha256sum dist/libconcord-arm64.so | cut -d' ' -f1)" \
             --arg api "$(sha256sum dist/api.json | cut -d' ' -f1)" \
-            '{upstream: $upstream, committed: $date, protocol: $protocol, abi: "arm64-v8a",
+            '{upstream: $upstream, committed: $date, time: $time, protocol: $protocol, abi: "arm64-v8a",
               files: {"libconcord-arm64.so": $so, "api.json": $api}}' > dist/kernel.json
           cat dist/kernel.json
 
