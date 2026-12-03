@@ -151,6 +151,9 @@ pub struct TunOptions {
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
     pub inbound_name: String,
+    /// Only the routes a generation added are removed from this table. With `auto_route` the
+    /// rule priorities from `iproute2_rule_index` to 10 above it belong to one running Concord TUN
+    /// host per network namespace: every rule there is removed.
     pub iproute2_table_index: u32,
     pub iproute2_rule_index: u32,
     pub max_tcp_flows: usize,
@@ -206,10 +209,7 @@ impl TunOptions {
     }
 
     pub(crate) fn inet4_broadcast(&self) -> Option<IpAddr> {
-        let prefix = self
-            .inet4_address
-            .first()
-            .filter(|prefix| prefix.len() < 31)?;
+        let prefix = self.inet4_address.first()?;
         Some(from_bits(true, prefix.range().1))
     }
 }
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_is_the_last_address_of_a_wide_enough_ipv4_prefix() {
+    fn broadcast_is_the_last_address_of_the_first_ipv4_prefix() {
         let with = |text: &str| TunOptions {
             inet4_address: Prefix::parse(text).into_iter().collect(),
             ..TunOptions::default()
@@ -267,8 +267,12 @@ mod tests {
             with("198.18.0.1/30").inet4_broadcast(),
             Some("198.18.0.3".parse().unwrap())
         );
-        assert_eq!(with("198.18.0.1/31").inet4_broadcast(), None);
-        assert_eq!(with("198.18.0.1/32").inet4_broadcast(), None);
+        for prefix in ["198.18.0.0/31", "198.18.0.1/32"] {
+            assert_eq!(
+                with(prefix).inet4_broadcast(),
+                Some("198.18.0.1".parse().unwrap())
+            );
+        }
         assert_eq!(TunOptions::default().inet4_broadcast(), None);
     }
 

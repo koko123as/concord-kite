@@ -392,7 +392,7 @@ impl Rig {
         std::fs::write(self.home.path().join("config.yaml"), text).unwrap();
         self.engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected,
                 options,
             })
@@ -574,7 +574,7 @@ async fn a_rejected_config_falls_back_to_direct_and_says_so() {
         .apply("rules:\n  - NOT-A-RULE,x,DIRECT\n")
         .await
         .unwrap_err();
-    let Failure::ConfigRejected(message) = failure else {
+    let Failure::ConfigRejected { message, .. } = failure else {
         panic!("{failure:?}");
     };
     assert!(message.contains("NOT-A-RULE"), "{message}");
@@ -645,7 +645,7 @@ async fn a_geo_file_that_cannot_be_fetched_rejects_the_config() {
         "geox-url:\n  mmdb: http://{server}/Country.mmdb\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n"
     );
     let failure = rig.apply(&config).await.unwrap_err();
-    let Failure::ConfigRejected(message) = failure else {
+    let Failure::ConfigRejected { message, .. } = failure else {
         panic!("{failure:?}");
     };
     assert!(message.contains("can't download MMDB"), "{message}");
@@ -1180,7 +1180,7 @@ async fn a_live_update_changes_the_mode_and_the_route_stamp() {
 
     let before = rig.engine.watch_route(true).stamp;
     let request = UpdateRequest {
-        mode: Some("direct".to_string()),
+        mode: Some(concord_common::TunnelMode::Direct),
         ..UpdateRequest::default()
     };
     rig.engine.update(request).await.unwrap();

@@ -54,8 +54,13 @@ pub use home::{
 };
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
-pub use limits::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
-pub use mem::{disable_thp, release_free_memory, resident_memory};
+pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+#[cfg(feature = "testing")]
+pub use mem::current_thread_stack_size;
+pub use mem::{
+    AvailableSupport, available_memory, available_memory_support, disable_thp,
+    process_memory_footprint, release_free_memory, resident_memory,
+};
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -116,6 +121,11 @@ pub trait Platform: Send + Sync + 'static {
     /// Whether `ip` is assigned to any interface of this machine.
     fn is_local_ip(&self, _ip: IpAddr) -> bool {
         false
+    }
+
+    /// Address prefixes of the device's own non-excluded interfaces.
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
     }
 
     /// Interfaces that never count as the default one, such as the TUN device.

@@ -6,7 +6,9 @@ pub(super) fn start_scanner(inner: &Arc<Inner>) {
     if inner.nat.scanning.swap(true, Ordering::AcqRel) {
         return;
     }
-    inner.tasks.spawn_to_end(scan(inner.clone()));
+    if !inner.tasks.spawn_to_end(scan(inner.clone())) {
+        inner.nat.scanning.store(false, Ordering::Release);
+    }
 }
 
 /// Coarse on purpose: nothing per packet beyond storing a counter, and no task at
@@ -20,28 +22,55 @@ pub(super) async fn scan(inner: Arc<Inner>) {
         let limit = u32::try_from(inner.live().udp_timeout.as_secs()).unwrap_or(u32::MAX);
         let idle = |since: u32| now.wrapping_sub(since) >= limit;
 
-        nat.flows.retain(|id, flow| {
+        let mut expired_flows = Vec::new();
+        nat.flows.retain(|_, flow| {
             let keep = !idle(flow.last_active.load(Ordering::Relaxed));
             if !keep {
-                flow.detach(id);
+                expired_flows.push((flow.clone(), flow.take_for_retire()));
             }
             keep
         });
+        let expired_sessions: Vec<_> = nat
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let session = slot.value().ready()?;
+                idle(session.last_active.load(Ordering::Relaxed)).then(|| session.clone())
+            })
+            .collect();
+        finish_expired(expired_flows, expired_sessions);
         nat.forget_departed();
-        for slot in nat.slots.iter() {
-            if let Some(session) = slot.value().get()
-                && idle(session.last_active.load(Ordering::Relaxed))
-            {
-                session.end(ConnEnd::new(EndReason::Timeout));
-                session.close();
-            }
+
+        let mut live = Vec::new();
+        lock(&nat.assocs).retain(|w| w.upgrade().inspect(|a| live.push(a.clone())).is_some());
+        for assoc in live {
+            assoc.sweep_idle(idle);
         }
 
-        if nat.flows.is_empty() && nat.slots.is_empty() {
+        let empty = || {
+            nat.flows.is_empty()
+                && nat.slots.is_empty()
+                && nat.assoc_flows.load(Ordering::Acquire) == 0
+                && nat.assoc_slots.load(Ordering::Acquire) == 0
+        };
+        if empty() {
             nat.scanning.store(false, Ordering::Release);
-            if nat.flows.is_empty() || nat.scanning.swap(true, Ordering::AcqRel) {
+            if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
                 return;
             }
         }
+    }
+}
+
+pub(super) fn finish_expired(
+    flows: Vec<(Arc<Flow>, Option<FlowBinding>)>,
+    sessions: Vec<Arc<Session>>,
+) {
+    for (flow, binding) in flows {
+        flow.finish_retire(binding);
+    }
+    for session in sessions {
+        session.end(ConnEnd::new(EndReason::Timeout));
+        session.close();
     }
 }

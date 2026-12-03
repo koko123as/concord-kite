@@ -4,18 +4,21 @@ use std::sync::Arc;
 
 use concord_common::BoxStream;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
-use concord_config::listener::Security;
+use concord_config::listener::{
+    HttpCarriers as HttpCarriersDef, Security, ServerTls, XhttpServer as XhttpServerDef,
+};
 use concord_tls::server::{JlsReplays, TlsServer};
 use concord_tls::{Tls13Stream, TlsConn};
 use concord_transport::server::{self, AuthHandle, HttpCarriers, OnStream};
+use concord_transport::{XhttpServer, XhttpServerOptions};
+use tokio::net::TcpStream;
 
-use super::ServerError;
-use super::certs::ServerCerts;
+use super::certs::{ServerCerts, TlsSetup};
 use super::jls::JlsFront;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::reality::RealityFront;
 use super::shadowtls::ShadowFront;
-use tokio::net::TcpStream;
+use super::{ServerEnv, ServerError};
 
 /// What lies between an accepted connection and the protocol: TLS, ShadowTLS, REALITY or JLS,
 /// then a websocket or gun streams, as the listener's options ask.
@@ -23,6 +26,76 @@ pub(super) struct Front {
     pub(super) tls: Option<(TlsServer, ServerCerts)>,
     pub(super) wrap: Option<Wrap>,
     pub(super) carriers: HttpCarriers,
+}
+
+impl Front {
+    pub(super) fn build(
+        tls: Option<&ServerTls>,
+        security: Option<&Security>,
+        carriers: &HttpCarriersDef,
+        env: &ServerEnv<'_>,
+    ) -> Result<Self, ServerError> {
+        let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
+        let carriers = HttpCarriers {
+            ws_path: carriers.ws_path.clone(),
+            grpc_service_name: carriers.grpc_service_name.clone(),
+            xhttp,
+        };
+        let wrap = match security {
+            Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
+            Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
+                reality,
+                env.carried.of(env.keep).reality.clone(),
+                env.clock.clone(),
+            )?)),
+            Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
+                jls,
+                env.carried.of(env.keep).jls.clone(),
+            )?)),
+            None => None,
+        };
+        let Some(tls) = tls else {
+            return Ok(Front {
+                tls: None,
+                wrap,
+                carriers,
+            });
+        };
+        let setup = TlsSetup::new(tls, None, env)?;
+        let server = TlsServer::new(&setup.options(carriers.alpn()))?;
+        Ok(Front {
+            tls: Some((server, setup.certs)),
+            wrap,
+            carriers,
+        })
+    }
+}
+
+fn build_xhttp(cfg: &XhttpServerDef) -> Result<Arc<XhttpServer>, ServerError> {
+    XhttpServer::new(XhttpServerOptions {
+        path: cfg.path.clone(),
+        host: cfg.host.clone(),
+        mode: cfg.mode.clone(),
+        x_padding_bytes: cfg.x_padding_bytes.clone(),
+        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
+        x_padding_key: cfg.x_padding_key.clone(),
+        x_padding_header: cfg.x_padding_header.clone(),
+        x_padding_placement: cfg.x_padding_placement.clone(),
+        x_padding_method: cfg.x_padding_method.clone(),
+        uplink_http_method: cfg.uplink_http_method.clone(),
+        session_placement: cfg.session_placement.clone(),
+        session_key: cfg.session_key.clone(),
+        seq_placement: cfg.seq_placement.clone(),
+        seq_key: cfg.seq_key.clone(),
+        uplink_data_placement: cfg.uplink_data_placement.clone(),
+        uplink_data_key: cfg.uplink_data_key.clone(),
+        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
+        no_sse_header: cfg.no_sse_header,
+        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
+        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
+        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
+    })
+    .map_err(|err| ServerError::Invalid(err.to_string()))
 }
 
 /// A layer in place of the listener's TLS that runs its own handshake against a `dest`.
@@ -82,7 +155,7 @@ impl AuthFront {
 /// One protocol connection over a stream the front opened. It reads the request under its
 /// own bound and hands the flow on.
 pub(super) trait Conn: Send + Sync + 'static {
-    fn mux(&self) -> &Arc<MuxServe>;
+    fn mux(&self) -> Mux;
 
     fn handle(
         self: Arc<Self>,
@@ -140,12 +213,14 @@ impl<C: Conn> Fronted<C> {
 impl<C: Conn> StreamService for Fronted<C> {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
+            let attach_socket = self.front.carriers.is_empty()
+                && (self.front.wrap.is_some() || self.front.tls.is_none());
+            let mux = if attach_socket {
+                self.conn.mux().with_socket(&stream)
+            } else {
+                self.conn.mux()
+            };
             if let Some(wrap) = &self.front.wrap {
-                let mux = if self.front.carriers.is_empty() {
-                    Mux::over(self.conn.mux(), &stream)
-                } else {
-                    Mux::new(self.conn.mux())
-                };
                 match wrap {
                     Wrap::ShadowTls(shadow) => {
                         shadow
@@ -170,12 +245,6 @@ impl<C: Conn> StreamService for Fronted<C> {
                 }
                 return;
             }
-            let bare = self.front.tls.is_none() && self.front.carriers.is_empty();
-            let mux = if bare {
-                Mux::over(self.conn.mux(), &stream)
-            } else {
-                Mux::new(self.conn.mux())
-            };
             let stream: BoxStream = match &self.front.tls {
                 Some((tls, _)) if self.front.carriers.is_empty() && self.conn.takes_records() => {
                     if let Ok(tls) = tls.accept_records(Box::new(stream)).await {
@@ -228,7 +297,6 @@ impl<C: Conn> Fronted<C> {
 mod tests {
     use std::sync::Mutex;
 
-    use concord_common::Tasks;
     use concord_config::listener::{MuxBrutal, MuxServer};
     use concord_test_support::tcp_pair;
     use concord_tls::server::{Certs, ClientAuth, ServerOptions};
@@ -239,6 +307,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use super::super::mux::MuxServe;
     use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS};
     use super::super::shadowtls::ShadowFront;
     use super::*;
@@ -258,14 +327,15 @@ mod tests {
 
     impl Seen {
         fn note(&self, handed: Handed, mux: &Mux) -> ServeFuture {
-            lock(&self.got).push((handed, mux.may_run_brutal()));
+            let has_socket = matches!(mux, Mux::Sing(_, Some(_)) | Mux::SingUot(_, Some(_)));
+            lock(&self.got).push((handed, has_socket));
             Box::pin(async {})
         }
     }
 
     impl Conn for Seen {
-        fn mux(&self) -> &Arc<MuxServe> {
-            &self.serve
+        fn mux(&self) -> Mux {
+            Mux::sing_mux_uot(self.serve.clone())
         }
 
         fn handle(
@@ -345,7 +415,7 @@ mod tests {
             name: "in".into(),
             special: None,
             handler,
-            tasks: Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         })
     }
 

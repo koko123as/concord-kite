@@ -30,6 +30,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(10);
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODw==";
+const KEY32: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const USER_KEY: &str = "EBESExQVFhcYGRobHB0eHw==";
 /// Stands in a listener for the address of the handshake server ShadowTLS dials.
 const HANDSHAKE: &str = "HANDSHAKE_SERVER";
@@ -122,6 +123,16 @@ fn cases() -> Vec<Case> {
             Some("carol"),
         ),
         case(
+            "ss-2022-chacha8",
+            &format!(
+                "type: shadowsocks, cipher: 2022-blake3-chacha8-poly1305, password: '{KEY32}'"
+            ),
+            &format!(
+                "type: ss, cipher: 2022-blake3-chacha8-poly1305, password: '{KEY32}', udp: true"
+            ),
+            None,
+        ),
+        case(
             "vmess",
             &format!("type: vmess, users: [{{username: dave, uuid: {UUID}, alterId: 0}}]"),
             &format!("type: vmess, uuid: {UUID}, alterId: 0, cipher: auto, udp: true"),
@@ -146,6 +157,20 @@ fn cases() -> Vec<Case> {
             &format!("type: vmess, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}]"),
             &format!(
                 "type: vmess, uuid: {UUID}, alterId: 0, cipher: zero, udp: true, network: ws, ws-opts: {{path: /ws}}"
+            ),
+            None,
+        ),
+        case(
+            "vmess-none",
+            &format!("type: vmess, users: [{{uuid: {UUID}, alterId: 0}}]"),
+            &format!("type: vmess, uuid: {UUID}, alterId: 0, cipher: none, udp: true"),
+            None,
+        ),
+        case(
+            "vmess-padding-authlen",
+            &format!("type: vmess, users: [{{uuid: {UUID}, alterId: 0}}]"),
+            &format!(
+                "type: vmess, uuid: {UUID}, alterId: 0, cipher: aes-128-gcm, udp: true, global-padding: true, authenticated-length: true"
             ),
             None,
         ),
@@ -390,13 +415,19 @@ fn cases() -> Vec<Case> {
     all.extend(ech_cases());
     all.extend(shadowquic_cases());
     all.extend(xhttp_cases());
+    all.push(case(
+        "socks-users",
+        "type: socks, udp: true, users: [{username: gina, password: pw}]",
+        "type: socks5, username: gina, password: pw, udp: true",
+        Some("gina"),
+    ));
     all.push(Case {
         udp: false,
         ..case(
-            "socks-users",
-            "type: socks, users: [{username: gina, password: pw}]",
-            "type: socks5, username: gina, password: pw",
-            Some("gina"),
+            "http-users",
+            "type: http, users: [{username: hank, password: pw}]",
+            "type: http, username: hank, password: pw",
+            Some("hank"),
         )
     });
     match std::env::var("CONCORD_CASE") {
@@ -1101,7 +1132,7 @@ async fn start_concord(
     engine.init(home.to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1476,6 +1507,8 @@ async fn mihomo_clients_reach_every_concord_server() {
             .any(|record| record.meta.inbound.user.as_deref() != case.user)
         {
             failures.push(format!("{}: the user is not {:?}", case.name, case.user));
+        } else {
+            println!("{:<28} ok ({} conns)", case.name, served.len());
         }
         drop(held);
     }
@@ -1611,7 +1644,7 @@ async fn snell_random_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1783,7 +1816,7 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1924,7 +1957,7 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2152,7 +2185,7 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         .unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2375,7 +2408,7 @@ async fn mieru_tcp_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2490,7 +2523,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
         engine.init(home.path().to_str().unwrap(), 0).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -2760,7 +2793,7 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -3125,7 +3158,7 @@ async fn xhttp_http_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -3198,7 +3231,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             "GET /xh/sess1 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding=XXX\r\nConnection: close\r\n\r\n".into(),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3209,7 +3241,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             format!("POST /xh/ HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3220,7 +3251,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             format!("POST /xh/sess1/0 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef"),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3253,6 +3283,12 @@ async fn xhttp_http_probe_matches_mihomo() {
             "probe {name}: Concord status {c_st} != mihomo {m_st}\n{}",
             mihomo.log()
         );
+        if c_st >= 400 {
+            assert!(
+                !c_hdrs.contains_key("x-padding"),
+                "probe {name}: padded rejection"
+            );
+        }
         for &h in check_headers {
             if h == "x-padding" {
                 let cl = c_hdrs.get(h).map_or(0, String::len);

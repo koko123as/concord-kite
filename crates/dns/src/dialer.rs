@@ -14,8 +14,9 @@ use concord_quic::SessionSocket;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use crate::resolver::Group;
+use crate::resolver::{DNS_TIMEOUT, Group};
 
 /// The name `respect-rules` hands to `UpstreamDialer`: the route the rules pick
 /// for the upstream's own address.
@@ -124,13 +125,23 @@ impl Shared {
 #[derive(Clone, Copy)]
 pub(crate) struct Cx {
     pub initiator: Initiator,
+    pub deadline: Instant,
+}
+
+impl Cx {
+    pub(crate) fn new(initiator: Initiator) -> Self {
+        Self {
+            initiator,
+            deadline: Instant::now() + DNS_TIMEOUT,
+        }
+    }
 }
 
 pub(crate) enum UdpLink {
     Socket(UdpSocket),
     Session {
         session: Arc<dyn PacketSession>,
-        peer: Address,
+        peer: SocketAddr,
     },
 }
 
@@ -141,7 +152,7 @@ impl UdpLink {
             UdpLink::Session { session, peer } => {
                 let mut packet = PacketBuf::with_headroom(session.headroom());
                 packet.extend_from_slice(data);
-                send_packet(session.as_ref(), &mut packet, peer).await
+                send_packet(session.as_ref(), &mut packet, &Address::Socket(*peer)).await
             }
         }
     }
@@ -149,17 +160,30 @@ impl UdpLink {
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             UdpLink::Socket(sock) => sock.recv(buf).await,
-            UdpLink::Session { session, .. } => {
-                let (packet, _) = recv_packet(session.as_ref()).await?;
+            UdpLink::Session { session, peer } => loop {
+                let (packet, src) = recv_packet(session.as_ref()).await?;
+                if !same_peer(&src, *peer) {
+                    continue;
+                }
                 let data = packet.as_slice();
                 let n = data.len().min(buf.len());
                 if let (Some(out), Some(src)) = (buf.get_mut(..n), data.get(..n)) {
                     out.copy_from_slice(src);
                 }
-                Ok(n)
-            }
+                return Ok(n);
+            },
         }
     }
+}
+
+fn same_peer(got: &Address, expected: SocketAddr) -> bool {
+    matches!(
+        got,
+        Address::Socket(addr)
+            if concord_common::addr::unmap(addr.ip())
+                == concord_common::addr::unmap(expected.ip())
+                && addr.port() == expected.port()
+    )
 }
 
 /// Opens the sockets of one upstream: directly, bound to an interface, or
@@ -192,7 +216,7 @@ impl Connector {
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             return Ok(vec![concord_common::addr::unmap(ip)]);
         }
-        if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await {
+        if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await? {
             let found = crate::mesh::lookup(mesh, host, true, self.shared.ipv6).await?;
             return Ok(found.v4.into_iter().chain(found.v6).collect());
         }
@@ -312,8 +336,8 @@ impl Connector {
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
-            let peer = Address::Socket(peer);
-            let session = passing(&name, dialer.bind_udp(&name, &peer)).await?;
+            let dest = Address::Socket(peer);
+            let session = passing(&name, dialer.bind_udp(&name, &dest)).await?;
             return Ok(UdpLink::Session { session, peer });
         }
         let sock = self.shared.sockets.bind_udp(peer.ip(), &self.opts())?;

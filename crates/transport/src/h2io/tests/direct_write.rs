@@ -17,7 +17,7 @@ mod events;
 mod maturity;
 
 #[derive(Clone)]
-struct WriteControl {
+pub(super) struct WriteControl {
     state: Arc<Mutex<WriteControlInner>>,
 }
 
@@ -71,7 +71,7 @@ impl WriteControl {
         rx
     }
 
-    fn set_flush_paused(&self, paused: bool) {
+    pub(super) fn set_flush_paused(&self, paused: bool) {
         let waker = {
             let mut s = lock(&self.state);
             s.flush_paused = paused;
@@ -82,7 +82,7 @@ impl WriteControl {
         }
     }
 
-    fn pause_flush_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
+    pub(super) fn pause_flush_and_notify(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut s = lock(&self.state);
         s.flush_paused = true;
@@ -260,7 +260,7 @@ impl Stream for SplitPairStream {
     }
 }
 
-fn controlled_duplex(buf_size: usize) -> (BoxStream, DuplexStream, WriteControl) {
+pub(super) fn controlled_duplex(buf_size: usize) -> (BoxStream, DuplexStream, WriteControl) {
     let (near, far) = duplex(buf_size);
     let (read, write) = tokio::io::split(near);
     let ctrl = WriteControl::new();
@@ -1022,7 +1022,7 @@ async fn split_connection_drop_closes_write_half_while_handles_live() {
     });
 
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (sender, activity) = checked_handshake(&client_builder(), Box::new(tcp), &tasks)
         .await
         .unwrap();
@@ -1060,7 +1060,7 @@ async fn split_connection_drop_wakes_active_flush_and_queued_writers() {
         }
     });
 
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (sender, activity) = checked_handshake(&client_builder(), client_io, &tasks)
         .await
         .unwrap();
@@ -1127,7 +1127,7 @@ async fn split_connection_drop_wakes_flow_control_window_waiter() {
         let _ = closed_tx.send(());
     });
 
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (sender, activity) = checked_handshake(&client_builder(), Box::new(client_io), &tasks)
         .await
         .unwrap();

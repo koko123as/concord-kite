@@ -142,10 +142,10 @@ async fn client(peer: &Peer, pattern: Arc<Pattern>, id: u32) -> (Arc<PacketUnder
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let events = underlay.open_session(id).unwrap();
-    let stream = MieruStream::new(id, underlay.clone(), events, meta::MAX_PDU);
+    let stream = MieruStream::new(id, underlay.clone(), false, events, meta::MAX_PDU);
     (underlay, stream)
 }
 
@@ -166,7 +166,7 @@ async fn datagrams_fit_the_mtu_and_parse_back() {
         pattern.clone(),
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     assert_eq!(underlay.fragment_size(), 1400 - 88);
     for size in [1usize, 17, 500, 1311, 1312] {
@@ -233,7 +233,7 @@ async fn low_entropy_datagrams_carry_whole_chunks() {
         pattern.clone(),
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let size = underlay.fragment_size();
     assert_eq!(size, (1400 - 88) / 8 * 5);
@@ -270,7 +270,7 @@ async fn nonces(every: bool) -> Vec<Vec<u8>> {
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let nonces = (0..24)
         .map(|seq| {
@@ -328,10 +328,10 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
         pattern,
         1400,
         1,
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let events = underlay.open_session(5).unwrap();
-    let mut stream = MieruStream::new(5, underlay.clone(), events, meta::MAX_PDU);
+    let mut stream = MieruStream::new(5, underlay.clone(), false, events, meta::MAX_PDU);
     let client = tokio::spawn(async move {
         stream
             .handshake(vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80])

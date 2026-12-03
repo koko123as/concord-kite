@@ -52,11 +52,14 @@ impl Rig {
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -84,7 +87,7 @@ impl Rig {
 
 fn mode(mode: &str) -> UpdateRequest {
     UpdateRequest {
-        mode: Some(mode.to_string()),
+        mode: TunnelMode::parse(mode),
         ..UpdateRequest::default()
     }
 }
@@ -99,7 +102,7 @@ rules:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effect() {
     let rig = Rig::new(SELECT).await;
-    let applied = rig.taken();
+    let applied = rig.wait_taken(1).await;
     assert!(matches!(
         applied.as_slice(),
         [StateChange {
@@ -123,7 +126,7 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
         .unwrap();
     assert_eq!(moved, start + 2);
     assert_eq!(
-        rig.taken(),
+        rig.wait_taken(2).await,
         [
             StateChange {
                 seq: start + 1,
@@ -243,7 +246,7 @@ rules:
         .test_delay("slow", "http://127.0.0.1:1/", 200)
         .await;
     assert!(dead.value < 0);
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
 
     let engine = rig.engine.clone();
     let select =
@@ -310,7 +313,7 @@ rules:
         .test_delay("gone", "http://127.0.0.1:1/", 200)
         .await;
     assert!(dead.value < 0);
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
 
     let picked = rig
         .engine
@@ -349,7 +352,7 @@ rules:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_setting_the_general_view_reports_is_part_of_a_change() {
     let rig = Rig::new(SELECT).await;
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
     let mut request = mode("rule");
     request.tun = Some(TunPatch {
         enable: false,
@@ -366,7 +369,7 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
         .await
         .unwrap();
 
-    let changes = rig.taken();
+    let changes = rig.wait_taken(1).await;
     let [
         StateChange {
             origin: Origin::Controller,
@@ -399,7 +402,7 @@ async fn standalone_restore_respects_membership_and_the_profile_switch() {
     let rig = Rig::new(SELECT).await;
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::from([("G".to_string(), "REJECT".to_string())]),
             options: CoreOptions::default(),
         })
@@ -447,7 +450,7 @@ async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
     rig.engine.set_profile_controller(true);
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -471,14 +474,14 @@ async fn restoring_a_provider_pick_publishes_a_core_selection_after_apply() {
     rig.engine.set_profile_controller(true);
     let apply = || {
         rig.engine.setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
     };
     apply().await.unwrap();
     rig.engine.select("G", "late").await.unwrap();
-    rig.taken();
+    let _ = rig.wait_taken(1).await;
     std::fs::write(
         rig._home.path().join("nodes.yaml"),
         "proxies: [{name: late, type: direct}]\n",

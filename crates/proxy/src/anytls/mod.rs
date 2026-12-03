@@ -1,4 +1,5 @@
 mod frame;
+mod owner;
 mod padding;
 mod pool;
 mod reader;
@@ -52,8 +53,8 @@ struct AnyTls {
 }
 
 impl AnyTls {
-    async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
-        let ticket = self.pool.ticket();
+    async fn connect_session(&self, cx: &DialCx<'_>, pooled: bool) -> io::Result<Arc<Session>> {
+        let ticket = pooled.then(|| self.pool.ticket());
         let mut conn = self.link.open(cx).await?;
         let planned = match self.padding.load().sizes(0).first() {
             Some(Size::Bytes(len)) => (*len).min(usize::from(u16::MAX)),
@@ -66,36 +67,37 @@ impl AnyTls {
         conn.write_all(&auth).await?;
         conn.flush().await?;
         let seq = self.sessions.fetch_add(1, Ordering::AcqRel) + 1;
-        let session = Session::start(conn, seq, &self.pool, self.padding.clone(), &self.metadata);
-        if !self.pool.register(session.clone(), ticket) {
-            session.close();
-            return Err(overtaken());
+        let pool = if pooled {
+            self.pool.clone()
+        } else {
+            Pool::new(true, 0, self.pool.tasks.clone())
+        };
+        let session = Session::start(conn, seq, &pool, self.padding.clone(), &self.metadata);
+        if let Some(ticket) = ticket {
+            if !self.pool.register(session.clone(), ticket) {
+                session.close();
+                return Err(overtaken());
+            }
+            self.pool
+                .start_cleaner(self.check_interval, self.idle_timeout);
         }
-        self.pool
-            .start_cleaner(self.check_interval, self.idle_timeout);
         Ok(session)
     }
 
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let mut head = Vec::new();
         SOCKS.write(dst, &mut head)?;
-        let idle = if self.pool.disable_reuse() {
+        let pooled = cx.barred().is_none();
+        let idle = if !pooled || self.pool.disable_reuse() {
             None
         } else {
             self.pool.take_idle()
         };
         let session = match idle {
             Some(session) => session,
-            None => self.connect_session(cx).await?,
+            None => self.connect_session(cx, pooled).await?,
         };
-        let stream = match session.open_stream(head).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                session.close();
-                return Err(err);
-            }
-        };
-        Ok(Box::new(stream))
+        Ok(Box::new(session.open_stream(head).await?))
     }
 }
 
@@ -160,11 +162,11 @@ fn interval(seconds: u32) -> Duration {
     }
 }
 
-pub(crate) fn build(
+fn build_node(
     def: &ProxyDef,
     opts: &AnyTlsOpts,
     ctx: &BuildCtx,
-) -> Result<Arc<dyn Outbound>, BuildError> {
+) -> Result<Arc<AnyTls>, BuildError> {
     let mut tls = opts.tls.clone();
     tls.enabled = true;
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
@@ -191,4 +193,12 @@ pub(crate) fn build(
         check_interval: interval(opts.idle_session_check_interval),
         idle_timeout: interval(opts.idle_session_timeout),
     }))
+}
+
+pub(crate) fn build(
+    def: &ProxyDef,
+    opts: &AnyTlsOpts,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
+    Ok(build_node(def, opts, ctx)?)
 }

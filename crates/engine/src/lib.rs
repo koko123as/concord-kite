@@ -16,6 +16,7 @@ mod mesh_state;
 #[cfg(feature = "mitm")]
 pub mod mitm_types;
 mod ntp;
+mod oom;
 pub mod ops;
 pub mod probe;
 mod probe_env;
@@ -34,10 +35,12 @@ pub use concord_group::{
 };
 pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::{
-    Engine, EngineConfig, MitmService, Providers, SetupRequest, TunPatch, UpdateRequest,
+    Engine, EngineConfig, MitmService, OnCommitted, Outcome, ProfileFile, ProfileSource, Providers,
+    SetupRequest, TunPatch, UpdateRequest,
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
+pub use oom::{LifeTicket, WatchdogConfig};
 pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;

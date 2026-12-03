@@ -1,14 +1,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Wake, Waker};
 
+use std::time::Duration;
+
 use concord_common::stream_buffer::ReadBufferOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::time::Instant;
 
 use super::*;
 use crate::RESET_DRAIN;
 
 mod cancellation;
 mod direct_write;
+mod opening;
 
 struct PanicWake;
 
@@ -243,6 +247,27 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
         client.abort();
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn drop_hooks_set_one_after_another_all_run_in_order() {
+    use concord_common::sync::lock;
+
+    let (client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server).await.unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let (mut sender, conn) = client_builder().handshake(client).await.unwrap();
+    tokio::spawn(conn);
+    let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (first, second) = (order.clone(), order.clone());
+    let body = H2Body::new(send, Incoming::Response(response))
+        .on_drop(move || lock(&first).push(1))
+        .on_drop(move || lock(&second).push(2));
+    drop(body);
+    assert_eq!(*lock(&order), [1, 2]);
 }
 
 #[tokio::test]
@@ -566,7 +591,11 @@ async fn a_silent_peer_is_dropped_though_streams_keep_opening() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -588,7 +617,11 @@ async fn a_peer_that_answers_pings_stays_up() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -613,7 +646,7 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
             }
         }
     });
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (_sender, activity) = checked_handshake(&client_builder(), Box::new(near), &tasks)
         .await
         .unwrap();

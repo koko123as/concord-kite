@@ -34,8 +34,10 @@ where
 {
     let mirrored = stage("mirror", mirror_client_hello(&mut client, &mut dest))
         .await?
+        .hello
         .ok_or_else(|| io::Error::other("not a ClientHello"))?;
-    let hello = ClientHello::parse(&mirrored.message)?;
+    let hello = ClientHello::parse(&mirrored.message)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err:?}")))?;
     let names = HashSet::from(["reality.test".to_owned()]);
     let auth = RealityAuth::new(
         &private_key,

@@ -131,6 +131,11 @@ pub trait Outbound: Send + Sync + 'static {
 
     fn reset_sessions(&self) {}
 
+    #[cfg(feature = "testing")]
+    fn pooled_sessions(&self) -> Option<usize> {
+        None
+    }
+
     /// The device's network changed under the core, or the TUN came up and sockets opened before
     /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
     /// sockets again; `reset_sessions` comes too, for pooled sessions.
@@ -299,6 +304,10 @@ impl<'a> DialCx<'a> {
     pub fn barring(mut self, node: &'a str) -> Self {
         self.barred = Some(node);
         self
+    }
+
+    pub fn barred(&self) -> Option<&'a str> {
+        self.barred
     }
 
     pub fn with_trace(mut self, trace: Option<&'a ConnTiming>) -> Self {

@@ -1,28 +1,75 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
-use concord_common::{Address, ConnStep, DialCx, Initiator, SockOpts, SocketFactory, Tasks};
+use concord_common::{
+    Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::RngExt;
 
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    CappedFrame, Hop, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory,
-    TrackedRuntime, Transport, close_on_stop, io_error, wrap_socket,
+    Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory, TrackedRuntime,
+    Transport, close_on_stop, io_error, wrap_socket,
 };
 use concord_tls::{QuicTls, TlsOptions, TrustStore};
+use concord_transport::DialScope;
 
 use crate::ctx::{BuildCtx, BuildError};
-use crate::link::EnvSlot;
 use crate::tlsmap::{TlsSpec, tls_options};
 use concord_net::dial_each;
 
 use crate::node::{Egress, resolve_server};
 use crate::session_slot::SessionSlot;
+use crate::util::lock;
+
+/// Single-owner open/closed state around a QUIC session [`Inbox`].
+pub(crate) struct InboxSlot(Mutex<Option<Inbox>>);
+
+impl InboxSlot {
+    pub(crate) fn new(inbox: Inbox) -> Self {
+        InboxSlot(Mutex::new(Some(inbox)))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.0).is_none()
+    }
+
+    pub(crate) fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut PacketBuf,
+    ) -> Poll<io::Result<Address>> {
+        let poll = {
+            let mut guard = lock(&self.0);
+            match guard.as_mut() {
+                Some(inbox) => inbox.poll_recv(cx),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        };
+        match poll {
+            Poll::Ready(Some((from, data))) => {
+                buf.extend_from_slice(&data);
+                Poll::Ready(Ok(from))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Releases the underlying [`Inbox`] once; returns `true` only on the first call.
+    pub(crate) fn close(&self) -> bool {
+        let Some(mut inbox) = lock(&self.0).take() else {
+            return false;
+        };
+        inbox.release();
+        true
+    }
+}
 
 /// quic-go's `HandshakeIdleTimeout`; quinn has no separate handshake timer, so a dial
 /// without its own deadline gets this as a whole-handshake bound.
@@ -41,8 +88,8 @@ fn client_endpoint_config() -> EndpointConfig {
 
 pub(crate) enum Crypto {
     Rustls(Arc<rustls::ClientConfig>),
-    /// The config follows the ECH record looked up through the environment the link was dialed with.
-    EchLookup(Arc<QuicTls>, EnvSlot),
+    /// The config follows the ECH record looked up through the active per-dial [`DialScope`].
+    EchLookup(Arc<QuicTls>),
     Custom(Arc<dyn quinn::crypto::ClientConfig>),
 }
 
@@ -84,8 +131,6 @@ pub(crate) struct QuicLink {
     pub(crate) transport: LinkTransport,
     pub(crate) obfs: ObfsSpec,
     pub(crate) hop: Option<Hop>,
-    /// The `max_datagram_frame_size` to advertise instead of the one quinn derives.
-    pub(crate) datagram_frame: Option<u64>,
     pub(crate) tasks: Tasks,
 }
 
@@ -93,13 +138,11 @@ pub(crate) fn quic_crypto(
     options: &TlsOptions,
     trust: Arc<TrustStore>,
     alpn: &[&str],
-    env: EnvSlot,
 ) -> Result<Crypto, BuildError> {
     if options.ech_lookup.is_some() && options.ech_config_list.is_none() {
-        return Ok(Crypto::EchLookup(
-            Arc::new(QuicTls::new(options, trust, alpn)?),
-            env,
-        ));
+        return Ok(Crypto::EchLookup(Arc::new(QuicTls::new(
+            options, trust, alpn,
+        )?)));
     }
     Ok(Crypto::Rustls(concord_tls::quic_client_config(
         options, trust, alpn,
@@ -124,7 +167,6 @@ pub(crate) fn node_crypto(
     } else {
         tls.alpn.clone()
     };
-    let env_slot: EnvSlot = Arc::new(ArcSwapOption::empty());
     let options = tls_options(
         tls,
         TlsSpec {
@@ -132,17 +174,16 @@ pub(crate) fn node_crypto(
             alpn: alpn.clone(),
         },
         ctx,
-        Some(&env_slot),
+        true,
     )?;
     let alpn: Vec<&str> = alpn.iter().map(String::as_str).collect();
-    let crypto = quic_crypto(&options, ctx.trust.clone(), &alpn, env_slot)?;
+    let crypto = quic_crypto(&options, ctx.trust.clone(), &alpn)?;
     Ok((server_name, crypto))
 }
 
 pub(crate) fn client_config(
     crypto: &Crypto,
     transport: &Arc<quinn::TransportConfig>,
-    datagram_frame: Option<u64>,
 ) -> Result<quinn::ClientConfig, BuildError> {
     let crypto: Arc<dyn quinn::crypto::ClientConfig> = match crypto {
         Crypto::Rustls(tls) => Arc::new(
@@ -154,10 +195,7 @@ pub(crate) fn client_config(
             return Err(BuildError::invalid("the ECH lookup has not run"));
         }
     };
-    let mut config = match datagram_frame {
-        Some(frame) => quinn::ClientConfig::new(Arc::new(CappedFrame::new(crypto, frame))),
-        None => quinn::ClientConfig::new(crypto),
-    };
+    let mut config = quinn::ClientConfig::new(crypto);
     config.transport_config(transport.clone());
     Ok(config)
 }
@@ -290,16 +328,15 @@ impl QuicLink {
             .unwrap_or_else(|| remote.ip().to_string());
         let looked_up;
         let crypto = match &self.crypto {
-            Crypto::EchLookup(tls, env) => {
-                env.store(Some(Arc::new(cx.env.clone())));
-                looked_up = Crypto::Rustls(tls.config(&name).await?);
+            Crypto::EchLookup(tls) => {
+                let scope = DialScope::from_cx(cx);
+                looked_up = Crypto::Rustls(scope.scoped(tls.config(&name)).await?);
                 &looked_up
             }
             other => other,
         };
         let (transport, controllers) = self.transport.build();
-        let config =
-            client_config(crypto, &transport, self.datagram_frame).map_err(io::Error::other)?;
+        let config = client_config(crypto, &transport).map_err(io::Error::other)?;
         let connecting = endpoint
             .connect_with(config, remote, &name)
             .map_err(io_error)?;
@@ -481,7 +518,6 @@ mod tests {
             transport: LinkTransport::Fixed(Arc::new(transport_config())),
             obfs: ObfsSpec::None,
             hop: None,
-            datagram_frame: None,
             tasks: tracked.tasks.clone(),
         };
         let env = crate::testing::test_env();

@@ -46,7 +46,11 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h2 | Huffman-code a string only when that is shorter | None as of 0.4.20 | PR to hyperium/h2 citing Go's hpack, Chromium's encoder and nghttp2, which all choose so |
 | h2 | `client::Builder::index_pseudo_headers` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
+| h2 | `SendStream::reset_handle` | None as of 0.4.20 | Propose to hyperium/h2 with the h2mux open-deadline tests: a request's owner cancels it while the body writer holds the `SendStream` |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
+| mio | Overlapped `ConnectEx` over `mio`'s IOCP on Windows | None | PR to tokio-rs/mio, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
+| mio | Avoid double `Arc::forget` on immediate `NamedPipe` continuation writes | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
+| mio | Pass `&mut [MaybeUninit<u8>]` spare capacity to `NamedPipe` `read_overlapped` | None as of 1.2.4 | Bug-fix PR to tokio-rs/mio |
 | mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` stays at upstream's 10) | n0-computer/noq#636 (noq) | Propose raising the driver pass limit to quinn-rs/quinn with the bulk-upload yield and context-switch measurement |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
@@ -60,16 +64,27 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
 | quinn-proto | A DATAGRAM-only packet does not bundle a pending ACK | None | PR citing quic-go's default path and the `quinn_pto.rs` ACK contracts |
 | quinn-proto | `ControllerFactory::build_migrated` and `PathData::migrated` | None | Propose to quinn-rs/quinn alongside the controller hooks so migration can carry state without changing `PathData::reset` |
+| quinn-proto | Reject a STREAM FIN below already-received offsets and unify final-size checks | quinn-rs/quinn `abd6dc645d` (on main, unreleased) | Backport `abd6dc645d`; drop once upgrading past a release that includes it |
+| quinn-proto | Accept wide-encoded numeric transport parameters; reject duplicate `grease_quic_bit`, `min_ack_delay`, and ignored/unknown IDs | quinn-rs/quinn `48854d4863`, `fbc8fa252a` (on main, unreleased); unknown IDs not yet upstream | Backport `48854d4863` and `fbc8fa252a`; propose duplicate unknown-ID rejection citing RFC 9000 §7.4 |
+| quinn-proto | Enforce the full RFC 9000 §12.4/§12.5 0-RTT frame permission table | quinn-rs/quinn `e7779a461b` (on main, unreleased) | Backport `e7779a461b`; drop once upgrading past a release that includes it |
+| quinn-proto | Accept matching `PATH_RESPONSE` on any network path (RFC 9000 §8.2.3) | None as of `7f612970` | Propose to quinn-rs/quinn with the cross-path validation contract in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Reject `RETIRE_CONNECTION_ID` for unissued sequence `>= issued` or carrying packet `dst_cid` (RFC 9000 §19.16) | None as of `7f612970` | Propose to quinn-rs/quinn with the retirement contracts in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Reset `pto_count` and `loss_probes` when discarding a packet number space (RFC 9002 §6.2.2, Appendix A.11) | None as of `7f612970` | Propose to quinn-rs/quinn with the key-discard PTO contract in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
+| quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from authoritative `in_flight == 0` | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
+| quinn-proto | Decouple `TransportConfig::max_datagram_frame_size` from `datagram_receive_buffer_size` (clamped to window), enforce exact wire frame length with `PROTOCOL_VIOLATION`, and reject sending when peer `max_datagram_frame_size < 2` (RFC 9221 §3) | None as of `7f612970` | Propose to quinn-rs/quinn with the DATAGRAM frame-limit and send-bound contracts in `crates/quic/tests/quinn_rfc.rs` |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
 | shadowsocks | Cache a UDP cipher by key bytes, and only after its packet opens | None | Bug-fix PR: unauthenticated datagrams fill the cache |
+| tailscale | `Manager.SetConfigHook`, `Manager.QueryTailnet`, and `Resolver.QueryTailnet` / `SplitRouteFor` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to metacubex/tailscale |
 | tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | None | Bug-fix PR |
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | None | Propose to tokio-rs/tokio |
+| tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | None | Propose to tokio-rs/tokio alongside the `mio` `ConnectEx` hook, citing Go 1.27.3 `net/fd_windows.go:122-139,167-180` |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 
 ## boring 5.4.0
@@ -156,6 +171,14 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   `v154.0.8037.49-5`), except that Chromium checks and charges only the connection window; padding counts against
   the stream's window too (RFC 9113 §6.9.1), so a stream without room for it gets only the reset. The DATA rides in
   the queued `Reset` frame so the two go out together. `send_reset` is unchanged. `h2io` tests check the frame, the 72-octet floor and the reset that follows.
+- `src/share.rs`, `src/lib.rs`: `SendStream::reset_handle` returns a `ResetHandle` that resets the stream as
+  `send_reset` does, held apart from the `SendStream`; it holds a reference to the stream, as the `SendStream` and
+  the `ResponseFuture` do. sing-mux's h2mux cancels a CONNECT whose response misses its deadline through the
+  request's context (sagernet/sing-mux `caf09fe3` `h2mux.go:203-235`) while the caller keeps writing on its pipe;
+  upstream h2 resets a stream only through the `SendStream`, which Concord's body writer holds, or by dropping every
+  reference to it. `singmux::h2mux` gives the handle to the task that owns the open, which resets the stream when the
+  open fails, also after the writer has sent END_STREAM. `singmux::h2mux` tests check that the peer sees the CANCEL
+  on a stream nobody polls, with and without its write half shut down.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 Upstream tests run through `cargo xtask test-h2` (passing `--target-dir` explicitly so `vendor/h2/target`
@@ -221,6 +244,63 @@ wire order byte-for-byte). `test-h2` skips only known intentional divergences an
   (`clw_hrt_c2b` direct and ss-aes128, `clw_hrt_c1` hysteria2-brutal). Without the high-resolution flag (before Windows
   10 1803) the selector waits as the release does. `windows-link` declares the three ntdll calls, which
   `windows-sys` does not; `Overlapped::new` is built without `os-ext`.
+- `src/sys/windows/connect_ex.rs`, `selector.rs`, `named_pipe.rs`, `hires_timer.rs`, `mod.rs`, `src/poll.rs`, `src/lib.rs`:
+  on Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `Registry::concord_connect_ex`
+  takes ownership of an `OwnedSocket`, queries `LPFN_CONNECTEX` per socket via `WSAIoctl(WSAID_CONNECTEX)`, verifies
+  provider IFS capability via `getsockopt(SO_PROTOCOL_INFOA)`, associates the socket with the selector's existing IOCP
+  under reserved odd key `CONNECT_EX_KEY = 5` (disjoint from even AFD keys, `TIMER_KEY = 1`, `NAMED_PIPE_EVENT_KEY = 3`,
+  and `named_pipe.rs`'s `next_named_pipe_token`, which skips `{1, 3, 5}` across wrap-around). `NamedPipe` records its
+  IOCP port and `Weak<SelectorInner>` together in `Io.assoc: Option<Association>` only after `add_handle` succeeds, and
+  routes all readiness notifications through a single `deliver` boundary that takes the `me.io` guard, upgrades
+  `Weak<SelectorInner>`, releases `me.io` before `cp.post` (skipping posts once `SelectorInner::drop` starts), drops
+  `Arc<SelectorInner>` outside `me.io`, and allocates a per-packet `#[repr(C)] PostedEvent` under fixed
+  `NAMED_PIPE_EVENT_KEY = 3` carrying the full-width `Token` and `flags` captured at post time (`event_done` reclaims
+  `Box<PostedEvent>` on both live dispatch and `SelectorInner::drop` terminal drain; `post` failure frees it immediately).
+  On IFS handles, after `CreateIoCompletionPort` succeeds, `SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)`
+  is attempted and `resolve_completion_mode` / `classify_connect_ex_submit` map `(is_ifs, set_mode_ok)` and
+  `(mode, ConnectEx return, WSAGetLastError)` to `CompletionMode` and `SubmitResult` (`AlwaysQueuesPacket` if IFS
+  mode-set fails after irreversible IOCP association, rather than falling back with a mutated handle). If `ConnectEx`
+  is unavailable, `SO_PROTOCOL_INFOA` fails, or `CreateIoCompletionPort` fails with `ERROR_INVALID_PARAMETER` (external
+  IOCP or non-overlapped handle), a single `fallback` exit runs the same `Open`/`Closed` admission check before
+  returning `ConnectExStart::Fallback(OwnedSocket)`.
+  Non-blocking `ws2_32!connect()` routes through `mswsock!WSPConnect` and `mswsock!SockAsyncThread`, which stalled
+  concurrent short-lived TCP connects when combined with `IOCTL_AFD_POLL` across >=2 CPUs in the Windows VM
+  micro-reproducer and proxy deciding benchmark. Upstream `mio` 1.2.4 has no `ConnectEx` path; this follows Go 1.27.3's
+  default Windows dialer (`net/fd_windows.go:122-139,167-180`), binding unbound sockets (`getsockname` returning
+  `WSAEINVAL`, preserving other errors and explicit local bindings/socket options) to `0.0.0.0:0` / `[::]:0`, issuing
+  `ConnectEx` outside locks, and calling shared `SO_UPDATE_CONNECT_CONTEXT` on completion (`Sync` skips
+  `WSAGetOverlappedResult`; `ReadyAsync` maps completion errors solely from `WSAGetOverlappedResult` +
+  `WSAGetLastError`, matching Go `internal/poll/fd_windows.go:303-338`). `ConnectExTable` holds `TableState::Open`
+  (`HashMap<usize, Arc<ConnectOp>>` keyed by `overlapped.get() as usize`) vs `Closed` without holding locks across any
+  syscall or nesting `table.inner` with `op.state`; `cancel_reservation` solely arbitrates no-packet returns against
+  `Poll::drop`, and foreign/post-close packets on `CONNECT_EX_KEY` return `IocpPacket::Ignored` without dereferencing.
+  `Poll::poll` is the sole active IOCP consumer; `Poll::drop` exclusively transitions `ConnectExTable` to `Closed` and,
+  when non-empty, immediately seals the old map with `ManuallyDrop` (intentional shutdown leak of those in-flight
+  `ConnectOp` allocations—a few hundred bytes each—trading a rare shutdown-with-in-flight-connect leak for removing any
+  reaper thread or late-packet protocol), cancels and closes taken sockets outside locks, and wakes waiting futures
+  outside locks. Any panic inside a user `Waker::wake`/`drop` unwinds normally without `catch_unwind` (matching
+  upstream tokio/mio; sibling waiters in the same batch may not be notified, while `OVERLAPPED` memory safety is
+  already guaranteed by sealing the map before waking). `SelectorInner::drop` runs only after `Poll` has exited and
+  acts as the sole terminal zero-timeout drain phase for AFD/`NamedPipe`/`HiResTimer` packets.
+  For loopback targets (`127.0.0.0/8` and native `::1`), `configure_loopback_rto` checks Windows version once via
+  `ntdll!RtlGetVersion` (Windows 10 build 16299+, matching Go 1.27.3 `net/fd_windows.go:141-165` and
+  `internal/syscall/windows/version_windows.go:109-115`) to select `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8`
+  (`0xFE`) or `1`, then issues a single `WSAIoctl(SIO_TCP_INITIAL_RTO)` with `Rtt = u16::MAX` and ignores failure.
+  Observable behavior change: when supported and the ioctl succeeds, shortens `ConnectEx`'s default SYN retransmission
+  wait on closed loopback ports; non-loopback targets keep the system default SYN retransmission schedule. Contracts:
+  `mio::sys::windows::connect_ex::concord_tests` and `crates/platform/tests/windows_connect_ex.rs`.
+- `src/sys/windows/named_pipe.rs`: `Inner::schedule_write` no longer calls a second `mem::forget(me.clone())` when
+  `Inner::maybe_schedule_write` returns `Ok(Some(_))` (immediate completion of a continuation write after a partial
+  overlapped write). `maybe_schedule_write` already forgot the single `Arc<Inner>` reclaimed by `write_done` for that
+  IOCP completion packet; upstream `mio` 1.2.4 forgot a second `Arc<Inner>` in `schedule_write`, permanently leaking
+  `Inner` (its pipe handle, buffer pool, and IOCP association) on every immediate continuation write. Contract:
+  `mio::sys::windows::named_pipe::concord_tests::schedule_write_immediate_completion_does_not_leak_inner_arc`.
+- `src/sys/windows/named_pipe.rs`: `Inner::read_overlapped` accepts `&mut [MaybeUninit<u8>]` instead of `&mut [u8]`,
+  and `Inner::schedule_read` passes `buf.spare_capacity_mut()` (asserting `buf.is_empty()` in debug builds) instead of
+  fabricating an uninitialized `&mut [u8]` via `slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.capacity())` (undefined
+  behavior in upstream `mio` 1.2.4). `read_done` asserts `transferred <= buf.capacity()` before calling
+  `buf.set_len(transferred)` on completion (`Ok` and `ERROR_MORE_DATA`). Contract:
+  `mio::sys::windows::named_pipe::concord_tests::read_overlapped_fills_maybe_uninit_spare_capacity_and_sets_len_on_completion`.
 
 ## quinn 0.11.12
 
@@ -363,6 +443,61 @@ The package archive checksum is the original Cargo.lock checksum
   carry active Brutal/BBR state across migration (with Brutal's cached RTT reset to the initial 100 ms) without
   breaking `PathData::reset`'s fresh-start contract. Contracts in `crates/quic/src/congestion.rs` and
   `crates/proxy/src/server/hysteria2/tests.rs`.
+- `src/connection/streams/recv.rs`: backports quinn-rs/quinn `abd6dc645d` and unifies STREAM FIN and RESET_STREAM
+  final-size validation in `Recv::validate_final_offset` (RFC 9000 §4.5, §20.1), rejecting an initial FIN shorter than
+  already-received bytes with `FINAL_SIZE_ERROR` instead of wedging reads in `Blocked`. Contract in
+  `crates/quic/tests/quinn_rfc.rs`.
+- `src/transport_parameters.rs`: backports quinn-rs/quinn `48854d4863` (accepting non-minimal varint encodings of
+  numeric transport parameters while `remaining_before - r.remaining() != len` still checks exact consumption,
+  RFC 9000 §16) and `fbc8fa252a` (rejecting duplicate `grease_quic_bit` and `min_ack_delay`), and additionally tracks
+  ignored/unknown transport parameter IDs to reject duplicates (RFC 9000 §7.4). Contract in
+  `crates/quic/tests/quinn_rfc.rs`.
+- `src/frame.rs`, `src/connection/mod.rs`: backports quinn-rs/quinn `e7779a461b` (`Frame::allow_in_0rtt`) so 0-RTT
+  packets allow application `CONNECTION_CLOSE` (0x1d) and reject frames forbidden in 0-RTT: frames disallowed by
+  RFC 9000 §12.4 Table 3 (`ACK`/`ACK_ECN`, `CRYPTO`, `NEW_TOKEN`, `PATH_RESPONSE`, `HANDSHAKE_DONE`),
+  `RETIRE_CONNECTION_ID` disallowed by RFC 9000 §12.5, and `ACK_FREQUENCY`/`IMMEDIATE_ACK` (whose `min_ack_delay`
+  cannot be remembered across connections). Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/mod.rs`, `src/connection/paths.rs`: `Frame::PathResponse` validates `self.path` whenever the token
+  matches `self.path.challenge`, without requiring `remote == self.path.remote`, and `PathData::cancel_challenge`
+  unifies clearing `challenge` and `challenge_pending` across timeout, current-path validation, and superseded
+  `prev_path` challenges (RFC 9000 §8.2.3). Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/cid_state.rs`, `src/connection/mod.rs`: `CidState` stores active local `(sequence -> ConnectionId)`
+  entries; `on_cid_retirement` rejects unissued sequences `sequence >= self.issued` (fixing the off-by-one `>` check)
+  and rejects retiring the carrying packet's destination CID (RFC 9000 §19.16), while remaining idempotent on legal
+  duplicate retirements. Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/connection/mod.rs`: `discard_space` clears `space.loss_probes` and resets `self.pto_count = 0` before re-arming
+  the loss detection timer (RFC 9002 §6.2.2, Appendix A.11), so discarding Initial keys does not carry Initial PTO
+  backoff into Handshake. Contract in `crates/quic/tests/quinn_rfc.rs`.
+- `src/packet.rs`, `src/frame.rs`: `PartialDecode::new` and `ProtectedHeader::decode` check 62-bit long-header payload
+  length and Initial token length in `u64` before narrowing to `usize` (RFC 9000 §16, §17.2.2–17.2.4), and
+  `scan_ack_blocks` takes `n: u64` instead of narrowing `extra_blocks` to `usize` (RFC 9000 §16, §19.3), avoiding
+  32-bit truncation of 62-bit wire values. Contracts in `crates/quic/tests/quinn_rfc.rs`.
+- `src/congestion/bbr/mod.rs`: stock BBR pairs `min_rtt` with its sampling timestamp (`Option<(Duration, Instant)>`),
+  collects only strictly positive per-ACK-batch RTT samples (`sing-quic` `bandwidth_sampler.go:634-635`), clears
+  uncommitted `batch_min_rtt` in `on_sent` (since Quinn processes an ACK frame synchronously without intervening
+  sends, this drops any Retry inferred ACK per RFC 9002 §6.3 when the retried Initial is sent), initializes `min_rtt`
+  on the first positive sample instead of treating `None` as expired on Startup's first ACK, expires `min_rtt` after
+  10 s independently of `app_limited` (`google/quiche` `bbr_sender.cc:532-549`), records authoritative `idle = in_flight == 0`
+  at `on_end_acks` so the next `on_sent` sets `exiting_quiescence` and clears `idle`, and clears `exiting_quiescence`
+  at the end of `maybe_enter_or_exit_probe_rtt` (`mihomo` `transport/tuic/congestion_v2/bbr_sender.go:425-426,841`;
+  checking `in_flight == 0` alone because Quinn's `Controller::on_sent` has no send-side `app_limited` signal, whereas
+  Google `bbr_sender.cc:178-180` also checks sampler `app_limited`), refreshing the timestamp on ProbeRTT exit.
+  Direct mode unit tests live in `src/congestion/bbr/mod.rs` (executed in the workspace test gate via
+  `crates/quic/tests/quinn_bbr.rs`), lockstep parity tests with Concord's profiled BBR live in `crates/quic/src/bbr.rs`,
+  and end-to-end window contracts live in `crates/quic/tests/bbr_startup.rs`.
+- `src/config/mod.rs`, `src/config/transport.rs`, `src/transport_parameters.rs`, `src/frame.rs`, `src/connection/mod.rs`, `src/connection/datagrams.rs`, `src/connection/stats.rs`: `TransportConfig` gains
+  `max_datagram_frame_size(VarInt)` (defaulting to upstream's `datagram_receive_buffer_size.min(u16::MAX)` derivation
+  when unset) and exposes a single `datagram_receive_config() -> Option<DatagramReceiveConfig>` pairing the receive
+  window with the advertised/enforced frame limit clamped to what the window can hold
+  (`window - size_of::<Datagram>() + 1`, or `0` when `window < size_of::<Datagram>()`), so no frame legal under the
+  handshake advertisement can trigger receive-buffer `PROTOCOL_VIOLATION` (RFC 9221 §3, §5.3).
+  `TransportParameters::new` advertises that limit, `frame::Iter::try_next` records exact wire frame length (type +
+  optional varint length + payload), and `DatagramState::received` rejects frames exceeding it with
+  `TransportError::PROTOCOL_VIOLATION` before receive-buffer accounting or eviction (including rejecting any DATAGRAM
+  frame when `max_datagram_frame_size` is `0`). On the send path (`Datagrams::max_size`), because Quinn always writes
+  length-prefixed `0x31` frames (at least 2 bytes), peer `max_datagram_frame_size < 2` returns `None`
+  (`SendDatagramError::UnsupportedByPeer`) instead of `Some(0)` emitting an illegal 2-byte empty frame. Replaces
+  Concord's TLS transport-parameter rewriter `CappedFrame`. Contracts in `crates/quic/tests/quinn_rfc.rs`.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy
@@ -465,6 +600,26 @@ The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3
     directly (`TimerFlavor::Alternative` keeps millisecond ticks). A timer fires only when `deadline <= clock.now()`,
     verified by `runtime::time::tests::concord_tests`, the upstream tokio 1.54.1 `time_*` and `rt_time_start_paused`
     suites, and `crates/platform/tests/timer_deadline.rs`.
+- `src/runtime/io/driver.rs`, `src/runtime/io/scheduled_io.rs`, `src/net/tcp/socket.rs`, `src/net/tcp/stream.rs`: on
+  Windows (`#[cfg(windows)]` only; non-Windows targets are unchanged), `TcpSocket::connect` (whose public docs state
+  the permanent IOCP association and sticky `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` / fallback boundaries for imported
+  handles) and `TcpStream::connect` (`connect_addr` delegates to `TcpSocket::connect`) transfer `OwnedSocket` into
+  `runtime::io::Handle::connect_ex` -> `mio::Registry::concord_connect_ex` instead of calling non-blocking
+  `ws2_32!connect()`. `ConnectExStart::Started(op)` is driven by `ConnectExFuture { op }`, while
+  `ConnectExStart::Fallback(owned)` falls back to `connect()` + `connect_mio` via `connect_fallback_windows`; both
+  branches share safe `owned_socket_to_mio` and pass `mio`'s unified `Open`/`Closed` admission gate before issuing
+  `ConnectEx` or `socket.connect`. On Windows (`feature = "net"`), `Driver` wraps `mio::Poll` in `Option<mio::Poll>`
+  and compiles only `ScheduledIo::prepare_shutdown` (non-Windows keeps `ScheduledIo::shutdown`); `Driver::shutdown`
+  first acquires each `ScheduledIo`'s `waiters` lock, then publishes `SHUTDOWN`, unlinks/marks ready all linked
+  waiters, and extracts their wakers (releasing all `waiters` locks before any callback runs), then drops
+  `self.poll.take()` (triggering `mio::Poll::drop` to close `ConnectExTable`, seal any non-empty table, cancel/close
+  taken sockets, and wake ConnectEx futures even if a cloned `Handle` outlives `Driver::shutdown`), and finally wakes
+  ordinary `ScheduledIo` wakers (panicking wakers unwind normally without `catch_unwind`, matching upstream tokio).
+  `Handle::connect_ex` and `ConnectExFuture` map `mio`'s shutdown error to `RUNTIME_SHUTTING_DOWN_ERROR`. Once
+  `ConnectEx` succeeds, `TcpStream::new_connected` registers the socket and calls `assume_ready(Ready::WRITABLE)`,
+  matching `connect_mio`'s post-condition without an extra `AFD_POLL` round-trip. Upstream `tokio` 1.54.1 uses
+  non-blocking `connect()` on Windows; this matches Go 1.27.3 `net/fd_windows.go:122-139,167-180`. Contracts:
+  `crates/platform/tests/windows_connect_ex.rs`.
 - `Cargo.toml`, `tests/`: the `[[test]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
@@ -584,3 +739,25 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
 - `src/lib.rs`: `SendStream` and `BidiStream` implement `poll_acked` through `quinn::SendStream::poll_acked`, a
   peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
   change.
+
+## tailscale v0.0.0-20260821153257-ff0ecd818181
+
+Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, wired into `crates/tsnet/go/go.mod` via
+`replace` and audited by `xtask`'s `vendor_patches` test against `vendor/UPSTREAM.sha256` (regenerated from
+`$(go env GOMODCACHE)/github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`).
+
+- `*_test.go`: Go test sources, omitted.
+- `net/dns/manager.go`: `Manager.SetConfigHook` observes the latest `*dns.Config` successfully installed into
+  `m.resolver` (coalescing concurrent updates; tracked via `installedCfg`, never pending retry configs stored in
+  `m.config` when `compileConfig` fails; cloned and serialized outside `m.mu` under `hookMu`, with a non-reentrant
+  callback contract) so `crates/tsnet/go` builds its digest from the installed DNS config instead of re-deriving
+  `dnsConfigForNetmap` from `tailcfg.DNSConfig` (eventual consistency holds between Go resolver activation and FFI
+  digest arrival in Rust). `Manager.QueryTailnet` mirrors `Manager.Query` while delegating to `Resolver.QueryTailnet`.
+- `net/dns/resolver/tsdns.go`: `Resolver.SetConfig` publishes a single atomic `tailnetSnapshot` containing local
+  hosts, authoritative suffixes, subdomain hosts, and explicit split-DNS routes (excluding `"."` and
+  `cloudHostFallback`); `SetMagicDNSHosts` publishes `magicBox` atomically. `Resolver.QueryTailnet` reads one
+  snapshot per query, handles reverse and non-reverse `PTR` locally or via explicit split routes (guarding empty
+  `PTR` answers in `marshalResponse`), forwards split matches by passing explicit resolvers to
+  `forwarder.forwardWithDestChan` so default resolvers and `cloudHostFallback` are never consulted, and returns
+  `NXDOMAIN` locally for unheld names. `Resolver.SplitRouteFor` exposes the matched explicit split suffix, and
+  `Resolver.TestOnlySetCloudFallback` injects observable cloud fallback resolvers for tests.

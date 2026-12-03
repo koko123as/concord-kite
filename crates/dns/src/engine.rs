@@ -25,6 +25,8 @@ use crate::msg;
 use crate::resolver::Group;
 use crate::system::SystemServers;
 
+const SAFE_UDP_PACKET_SIZE: usize = 2048;
+
 pub struct ResolverDeps {
     pub sockets: Arc<dyn SocketFactory>,
     pub trust: Arc<TrustStore>,
@@ -185,17 +187,17 @@ impl Resolver {
     /// mapping the way the DNS server of mihomo does, for TUN `dns-hijack` over
     /// TCP. `None` only when the bytes are not a DNS message.
     pub async fn handle_query(&self, query: &[u8], initiator: Initiator) -> Option<Vec<u8>> {
-        let req = Message::from_vec(query).ok()?;
+        let req = msg::decode(query).ok()?;
         let resp = self.answer(&req, initiator).await;
         msg::encode(&resp)
     }
 
     /// As `handle_query`, cut to what a UDP reply may carry: the size the client
-    /// advertised, at most 2048 bytes.
+    /// advertised, at most `SAFE_UDP_PACKET_SIZE` bytes.
     pub async fn handle_query_udp(&self, query: &[u8], initiator: Initiator) -> Option<Vec<u8>> {
-        let req = Message::from_vec(query).ok()?;
+        let req = msg::decode(query).ok()?;
         let resp = self.answer(&req, initiator).await;
-        msg::fit_udp(resp, msg::request_udp_size(&req).min(2048))
+        msg::fit_udp(resp, msg::request_udp_size(&req).min(SAFE_UDP_PACKET_SIZE))
     }
 
     pub async fn exchange(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {
@@ -206,10 +208,10 @@ impl Resolver {
     }
 
     pub fn clear_cache(&self) {
+        self.system.flush();
         for group in self.groups() {
             group.clear_cache();
         }
-        self.system.flush();
         if let Some(own) = &self.own {
             own.clear_cache();
         }
@@ -225,13 +227,25 @@ impl Resolver {
         }
     }
 
+    pub fn reset_connections_and_clear_cache(&self) {
+        self.system.flush();
+        for client in &self.clients {
+            client.reset();
+        }
+        for group in self.groups() {
+            group.clear_cache();
+        }
+        if let Some(own) = &self.own {
+            own.reset_connections_and_clear_cache();
+        }
+    }
+
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         if let Some(own) = &self.own {
             own.set_system_servers(servers.clone());
         }
         self.system.set(servers);
-        self.reset_connections();
-        self.clear_cache();
+        self.reset_connections_and_clear_cache();
     }
 
     pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {

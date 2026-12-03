@@ -1034,12 +1034,51 @@ async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
             .starts_with("HTTP/1.1 200")
     );
 
+    let refused = rig
+        .apply_with(ConfigApplyParams {
+            overlay: Some(serde_json::from_str("{}").unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(refused.is_err(), "an overlay needs its profile");
+    let profile = rig.home.join("profile.yaml");
+    std::fs::write(
+        &profile,
+        format!("mixed-port: {mixed}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+    let fell_back = rig
+        .apply_with(ConfigApplyParams {
+            profile: Some(ProfileRef {
+                path: profile.to_str().unwrap().to_string(),
+            }),
+            overlay: Some(serde_json::from_str(r#"{"rules": "not a list"}"#).unwrap()),
+            host: Some(HostSettings {
+                external_controller: Some(format!("127.0.0.1:{}", port_to_bind_later())),
+                secret: Some("guessed".into()),
+                host_credential: Some("host:guess".into()),
+                ..HostSettings::default()
+            }),
+            ..ConfigApplyParams::default()
+        })
+        .await;
+    assert!(
+        fell_back.is_err(),
+        "the overlay cannot merge into the profile"
+    );
+
     rig.apply().await.unwrap();
     assert_eq!(
         rig.control.external_controller().borrow().address,
         controller,
         "an apply without host settings keeps them"
     );
+    assert_eq!(rig.control.external_controller().borrow().secret, "s3cret");
     assert!(
         connect_as(mixed, target, own)
             .await
@@ -2857,5 +2896,120 @@ rules:
         unknown.message.contains("no module named nope"),
         "{unknown:?}"
     );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_whose_caller_goes_away_still_tears_down_before_core_init() {
+    let rig = Rig::new().await;
+    let port = free_port();
+    rig.write_config(&format!(
+        "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    assert!(
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
+        "mixed-port listener must be bound after engine_start"
+    );
+
+    // Poll shutdown once on the current-thread runtime so it seals the arbiter and hands the
+    // teardown to its own task, then drop the caller.
+    let mut shutdown = Box::pin(rig.engine.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_poll.is_pending(),
+        "shutdown must suspend while stopping the active mixed-port listener"
+    );
+    drop(shutdown);
+
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .expect("core.init waits for the teardown the dropped shutdown left running");
+    let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .expect("the teardown released the mixed-port listener");
+    drop(rebound);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_start_whose_request_goes_away_still_reaches_the_state_stream() {
+    let rig = Rig::new().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    rig.write_config(&format!(
+        "mixed-port: {}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n",
+        taken.local_addr().unwrap().port()
+    ));
+    rig.apply().await.unwrap();
+    let mut watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.snapshot.unwrap().state, EngineState::Configured);
+
+    let mut start = Box::pin(rig.control.engine_start(Empty::default()));
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(start.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        first_poll.is_pending(),
+        "the start waits for the task it handed the work to"
+    );
+    drop(start);
+    let status = next(&mut watch.events).await;
+    assert_eq!(status.state, EngineState::Running);
+    assert!(
+        !status.faults.is_empty(),
+        "the start's listener fault reached the stream: {status:?}"
+    );
+    drop(taken);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_whose_request_goes_away_leaves_the_next_lifetime_unconfigured() {
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let mut watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.snapshot.unwrap().state, EngineState::Configured);
+
+    let mut shutdown = Box::pin(rig.control.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    })
+    .await;
+    assert!(first_poll.is_pending(), "the shutdown tears down on a task");
+    drop(shutdown);
+    while next(&mut watch.events).await.state != EngineState::Created {}
+
+    rig.control
+        .core_init(CoreInitParams {
+            home: rig.home.to_str().unwrap().to_string(),
+            sdk_int: None,
+        })
+        .await
+        .unwrap();
+    let status = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(status.state, EngineState::Initialized);
     rig.finish().await;
 }

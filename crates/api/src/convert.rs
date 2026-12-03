@@ -24,6 +24,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 mod capture;
+mod mesh;
 mod module;
 mod probe;
 mod profile;
@@ -32,6 +33,7 @@ pub use self::capture::{
     body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
     script_output, status_class,
 };
+pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view, validation};
 pub use self::probe::{outbound_ip, service_item};
@@ -63,6 +65,7 @@ pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
             Service::TProxy => FaultService::Tproxy,
             Service::Tun => FaultService::Tun,
             Service::Dns => FaultService::Dns,
+            Service::Mesh => FaultService::Mesh,
         },
         address: fault.address,
         reason: match fault.kind {
@@ -481,7 +484,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected(_) => ApiError::rejected(message, true),
+        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -489,6 +492,8 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::ProviderUpdating { .. } | Failure::GeoUpdating(_) => {
             ApiError::conflict("updating", message)
         }
+        Failure::EngineBusy(state) => ApiError::conflict(state, message),
+        Failure::TeardownOwed => ApiError::conflict("teardown_owed", message),
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
         Failure::Request {
@@ -638,7 +643,10 @@ mod tests {
             source: "x".into(),
         };
         assert_eq!(
-            kind(Failure::ConfigRejected(text("bad")), Blame::Core),
+            kind(
+                Failure::config_rejected(std::io::Error::other("bad")),
+                Blame::Core
+            ),
             "rejected"
         );
         assert_eq!(
@@ -658,6 +666,22 @@ mod tests {
             kind(Failure::GeoUpdating(text("ASN")), Blame::Core),
             "conflict"
         );
+        let owed = api_error(Failure::TeardownOwed, Blame::Core);
+        assert_eq!(
+            owed.data,
+            ErrorData::Conflict {
+                state: Some("teardown_owed".into())
+            }
+        );
+        assert_eq!(owed.data.code(), -32012);
+        let busy = api_error(Failure::EngineBusy("initializing"), Blame::Core);
+        assert_eq!(
+            busy.data,
+            ErrorData::Conflict {
+                state: Some("initializing".into())
+            }
+        );
+        assert_eq!(busy.data.code(), -32012);
         assert_eq!(
             kind(
                 Failure::ProviderUpdate {

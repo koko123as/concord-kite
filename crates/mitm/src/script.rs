@@ -11,7 +11,6 @@ use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, ScriptNotification, Tasks};
 use concord_config::mitm::{IssueKind, LineError, ScriptDef};
-use sha2::{Digest, Sha256};
 
 pub use concord_config::mitm::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptKind,
@@ -21,7 +20,9 @@ use crate::cron::CronSchedule;
 use crate::heads::HeadConditions;
 use crate::limits::Limits;
 use crate::pattern::Pattern;
-use crate::rules::{FileKind, FileRecord, FileRef, ResourceDir, ResourceSeen, read_resource};
+#[cfg(test)]
+use crate::rules::ResourceDir;
+use crate::rules::{FileKind, FileRecord, FileRef, PreparedResources, ResourceSeen};
 use crate::view::{LineView, ScriptView, ScriptViewKind};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -105,6 +106,11 @@ pub struct ScriptInvocation {
     /// connection, and the captured exchange.
     pub connection: Option<u64>,
     pub exchange: Option<i64>,
+    /// Slot permit from the shared script pool; held by the execution thread until its QuickJS
+    /// runtime has been dropped and exited.
+    pub(crate) permit: Option<crate::limits::ScriptPermit>,
+    /// Trust store snapshot belonging to the `MitmEngine` that dispatched this invocation.
+    pub(crate) trust: Option<Arc<concord_tls::TrustStore>>,
 }
 
 impl ScriptInvocation {
@@ -130,6 +136,8 @@ impl ScriptInvocation {
             domain: None,
             connection: None,
             exchange: None,
+            permit: None,
+            trust: None,
         }
     }
 }
@@ -163,6 +171,12 @@ pub trait ScriptRuntime: Send + Sync {
     /// A short-lived compile session reused across one config load and dropped when it finishes.
     fn batch(&self) -> Option<Box<dyn ScriptBatch>> {
         None
+    }
+
+    /// Like [`ScriptRuntime::batch`], capping the compile runtime to the candidate single-slot
+    /// memory limit outside the live execution pool.
+    fn batch_with_limit(&self, _memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
+        self.batch()
     }
 }
 
@@ -209,20 +223,38 @@ impl ScriptHost {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub(crate) fn batch_with_limit(&self, memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
+        let runtime = lock(&self.runtime).clone()?;
+        runtime.batch_with_limit(memory_limit)
+    }
+
     fn compile(
         &self,
-        resources: &ResourceDir,
         name: &str,
         files: &mut Vec<FileRecord>,
         batch: &mut Option<Box<dyn ScriptBatch>>,
+        prepared: &PreparedResources,
+        newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
     ) -> Result<(Arc<dyn ScriptProgram>, [u8; 32]), LineError> {
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| LineError::unsupported("this build runs no scripts"))?;
         let file = FileRef::new("script-path", name, FileKind::Whole);
-        let source = match read_resource(resources, "script-path", name) {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        let (source, key) = match prepared.whole_entry("script-path", name) {
+            Some(Ok((bytes, ResourceSeen::Content(key)))) => (bytes, key),
+            Some(Ok((_, ResourceSeen::ReadAtAnswer))) => unreachable!(),
+            Some(Err(err)) => {
+                files.push(FileRecord {
+                    file,
+                    seen: Err(err.clone()),
+                });
+                return Err(err);
+            }
+            None => {
+                let err = LineError::resource(format!(
+                    "script-path {} was not prepared",
+                    concord_config::mitm::text::quote(name)
+                ));
                 files.push(FileRecord {
                     file,
                     seen: Err(err.clone()),
@@ -230,35 +262,46 @@ impl ScriptHost {
                 return Err(err);
             }
         };
-        let key: [u8; 32] = Sha256::digest(&source).into();
         files.push(FileRecord {
             file,
             seen: Ok(ResourceSeen::Content(key)),
         });
-        let cached = lock(&self.programs).get(&key).cloned();
-        if let Some(program) = cached {
+        if let Some(program) = lock(&self.programs).get(&key).cloned() {
             return Ok((program, key));
+        }
+        if let Some((_, program)) = newly_compiled.iter().find(|(k, _)| *k == key) {
+            return Ok((program.clone(), key));
         }
         if batch.is_none() {
             *batch = runtime.batch();
         }
         let program = match batch.as_deref_mut() {
-            Some(session) => session.compile(name, &source)?,
-            None => runtime.compile(name, &source)?,
+            Some(session) => session.compile(name, source)?,
+            None => runtime.compile(name, source)?,
         };
-        {
-            let mut programs = lock(&self.programs);
-            programs.insert(key, program.clone());
-        }
+        newly_compiled.push((key, program.clone()));
         Ok((program, key))
     }
 
-    pub(crate) fn keep(&self, scripts: &[Arc<Script>]) {
-        {
-            let keys: HashSet<&[u8; 32]> = scripts.iter().map(|script| &script.key).collect();
-            let mut programs = lock(&self.programs);
-            programs.retain(|key, _| keys.contains(key));
+    /// Commits newly compiled programs and prunes stale entries only when a generation wins commit.
+    pub(crate) fn commit_programs(
+        &self,
+        newly_compiled: Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
+        scripts: &[Arc<Script>],
+    ) {
+        let keys: HashSet<&[u8; 32]> = scripts.iter().map(|script| &script.key).collect();
+        let mut programs = lock(&self.programs);
+        for (key, program) in newly_compiled {
+            if keys.contains(&key) {
+                programs.insert(key, program);
+            }
         }
+        programs.retain(|key, _| keys.contains(key));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_count(&self) -> usize {
+        lock(&self.programs).len()
     }
 }
 
@@ -356,10 +399,11 @@ impl Script {
 /// from the resources directory and compiled by `host`.
 pub(crate) fn compile_script(
     def: &ScriptDef,
-    resources: &ResourceDir,
     host: &ScriptHost,
     files: &mut Vec<FileRecord>,
     batch: &mut Option<Box<dyn ScriptBatch>>,
+    prepared: &PreparedResources,
+    newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
 ) -> Result<Script, LineError> {
     let cron = match def.kind {
         ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
@@ -375,7 +419,7 @@ pub(crate) fn compile_script(
     });
     let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
     let conditions = HeadConditions::compile(&def.conditions)?;
-    let (program, key) = host.compile(resources, &def.path, files, batch)?;
+    let (program, key) = host.compile(&def.path, files, batch, prepared, newly_compiled)?;
     Ok(Script {
         name: def.name.clone(),
         path: def.path.clone(),
@@ -403,13 +447,25 @@ pub(crate) fn parse_script(
     resources: &Path,
     host: &ScriptHost,
 ) -> Result<Script, LineError> {
-    compile_script(
-        &concord_config::mitm::parse_script(line)?,
-        &ResourceDir::from_dir(resources),
+    let def = concord_config::mitm::parse_script(line)?;
+    let prepared =
+        PreparedResources::read_whole(&ResourceDir::from_dir(resources), "script-path", &def.path);
+    let mut newly_compiled = Vec::new();
+    let script = compile_script(
+        &def,
         host,
         &mut Vec::new(),
         &mut None,
-    )
+        &prepared,
+        &mut newly_compiled,
+    )?;
+    if !newly_compiled.is_empty() {
+        let mut programs = lock(&host.programs);
+        for (key, program) in newly_compiled {
+            programs.insert(key, program);
+        }
+    }
+    Ok(script)
 }
 
 #[cfg(test)]
@@ -499,20 +555,43 @@ mod tests {
     #[test]
     fn a_panicked_holder_leaves_the_runtime_and_its_programs_usable() {
         let (_home, resources, host) = setup();
-        let resources = ResourceDir::from_dir(resources);
+        let prepared =
+            PreparedResources::read_whole(&ResourceDir::from_dir(resources), "script-path", "a.js");
         concord_test_support::poison(&host.runtime);
         concord_test_support::poison(&host.programs);
-        let (first, _) = host
-            .compile(&resources, "a.js", &mut Vec::new(), &mut None)
+        let mut newly = Vec::new();
+        let (first, key) = host
+            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly)
             .unwrap();
         let (again, _) = host
-            .compile(&resources, "a.js", &mut Vec::new(), &mut None)
+            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly)
             .unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "the program was cached");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the program was reused within batch"
+        );
+        {
+            let mut programs = lock(&host.programs);
+            for (k, p) in newly {
+                programs.insert(k, p);
+            }
+        }
+        let mut newly2 = Vec::new();
+        let (cached, cached_key) = host
+            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly2)
+            .unwrap();
+        assert_eq!(cached_key, key);
+        assert!(Arc::ptr_eq(&first, &cached), "the program was cached");
         host.set_runtime(None);
         assert_eq!(
-            host.compile(&resources, "a.js", &mut Vec::new(), &mut None)
-                .err(),
+            host.compile(
+                "a.js",
+                &mut Vec::new(),
+                &mut None,
+                &prepared,
+                &mut Vec::new(),
+            )
+            .err(),
             Some(LineError::unsupported("this build runs no scripts"))
         );
     }
@@ -703,7 +782,7 @@ mod tests {
         let limits = Limits {
             max_body_size: 4 << 20,
             body_buffer: 32 << 20,
-            ..RawLimits::default().resolve()
+            ..RawLimits::default().resolve().unwrap()
         };
         let limit = |size: &str| {
             let line =

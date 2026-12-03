@@ -190,6 +190,10 @@ pub const TOP_T1: &[&str] = &[
     "ss-config",
     "vmess-config",
     "tuic-server",
+    "memory-watchdog",
+    "memory-limit",
+    "memory-safety-margin",
+    "memory-report-only",
 ];
 
 pub const TOP_T2: &[&str] = &[
@@ -337,6 +341,7 @@ pub const SNIFFER_T1: &[&str] = &[
 pub const SNIFFER_T2: &[&str] = &[];
 
 pub const MESH_TAILSCALE_KEYS: &[&str] = &[
+    "enable",
     "hostname",
     "auth-key",
     "control-url",
@@ -392,6 +397,10 @@ pub fn general_defaults() -> Map {
         "keep-alive-idle": 0,
         "keep-alive-interval": 0,
         "disable-keep-alive": false,
+        "memory-watchdog": false,
+        "memory-limit": 0,
+        "memory-safety-margin": 0,
+        "memory-report-only": false,
         "proxy-providers": null,
         "rule-providers": null,
         "sub-rules": null,
@@ -529,6 +538,12 @@ pub fn mitm_defaults() -> Map {
         "script": null,
         "h2": false,
         "limits": {},
+    }))
+}
+
+pub fn mesh_tailscale_defaults() -> Map {
+    into_map(json!({
+        "enable": false,
     }))
 }
 

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [features]
 server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex"]
+testing = ["concord-common/testing", "concord-transport/testing"]
 
 [lib]
 doctest = false
@@ -23,7 +24,6 @@ concord-tls = { workspace = true }
 concord-transport = { workspace = true }
 concord-quic = { workspace = true }
 concord-netstack = { workspace = true }
-concord-tsnet = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
@@ -55,7 +55,6 @@ hmac = { workspace = true }
 blake2 = { workspace = true }
 blake3 = { workspace = true }
 aes = { workspace = true }
-x25519-dalek = { workspace = true }
 chacha20poly1305 = { workspace = true }
 chacha20 = { workspace = true }
 ml-kem = { workspace = true, optional = true }

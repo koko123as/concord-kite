@@ -95,11 +95,20 @@ impl RateCursor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotifyState {
+    Pending,
+    Announcing,
+    Listed,
+    Done,
+}
+
 /// Reporting state of one connection, kept beside the record so the data path
 /// touches two atomics and never a map.
 pub struct Tracked {
     pub record: Arc<ConnRecord>,
     listed: AtomicBool,
+    notify: Mutex<NotifyState>,
     dirty: AtomicBool,
     table: Arc<ConnTable>,
 }
@@ -151,11 +160,12 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.tracked.record.settle_end();
         self.tracked.record.close();
-        self.tracked.table.remove_open(&self.tracked.record);
-        self.tracked.table.remember_closed(&self.tracked.record);
-        if self.tracked.listed.load(Ordering::Acquire) && self.tracked.table.events.enabled() {
-            let _announcing = lock(&self.tracked.table.announcing);
-            self.tracked.table.events.closed(&self.tracked.record);
+        self.tracked.table.retire_open(&self.tracked.record);
+        let mut state = lock(&self.tracked.notify);
+        if *state == NotifyState::Listed {
+            *state = NotifyState::Done;
+            drop(state);
+            self.tracked.table.emit_closed(&self.tracked);
         }
     }
 }
@@ -220,21 +230,29 @@ impl ConnTable {
         record: Arc<ConnRecord>,
         closes: u64,
     ) -> Option<Registration> {
+        let reg = self.register_since_deferred(record, closes)?;
+        self.announce_listed(reg.tracked());
+        Some(reg)
+    }
+
+    pub fn register_since_deferred(
+        self: &Arc<Self>,
+        record: Arc<ConnRecord>,
+        closes: u64,
+    ) -> Option<Registration> {
         if self.closes() != closes {
             return None;
         }
-        let registration = self.prepare(record, 0);
+        let reg = self.prepare(record, 0);
         #[cfg(test)]
         if let Some(hook) = tests::ON_REGISTER_SINCE_PREPARE.with(std::cell::Cell::take) {
             hook(self);
         }
-        // `close_all` counts before it walks the table, so either it finds this entry or the
-        // count read here has moved.
         if self.closes() != closes {
             return None;
         }
-        self.list(registration.tracked());
-        Some(registration)
+        self.insert_open(reg.tracked());
+        Some(reg)
     }
 
     /// `initial_upload` is what went out with the handshake, which the record starts
@@ -259,31 +277,80 @@ impl ConnTable {
             tracked: Arc::new(Tracked {
                 record,
                 listed: AtomicBool::new(false),
+                notify: Mutex::new(NotifyState::Pending),
                 dirty: AtomicBool::new(false),
                 table: self.clone(),
             }),
         }
     }
 
-    /// A registration dropped meanwhile closed the record first and removed it after,
-    /// so whichever way the two interleave the entry does not stay behind.
-    pub fn list(&self, tracked: &Arc<Tracked>) {
+    fn insert_open(&self, tracked: &Arc<Tracked>) {
+        self.by_seq
+            .insert(tracked.record.seq, tracked.record.clone());
+        self.open
+            .insert(tracked.record.id.clone(), tracked.record.clone());
+    }
+
+    fn emit_closed(&self, tracked: &Tracked) {
+        if self.events.enabled() {
+            let _announcing = lock(&self.announcing);
+            self.events.closed(&tracked.record);
+        }
+    }
+
+    fn retire_open(&self, record: &ConnRecord) {
+        self.remove_open(record);
+        self.remember_closed(record);
+    }
+
+    fn claim_announce(tracked: &Tracked) -> bool {
+        let mut state = lock(&tracked.notify);
+        (*state == NotifyState::Pending)
+            .then(|| *state = NotifyState::Announcing)
+            .is_some()
+    }
+
+    /// Revokes a deferred announcement that has not started yet, so a connection closed
+    /// before `announce_listed` never emits a post-close `Request`.
+    pub fn revoke_unannounced(&self, tracked: &Tracked) {
+        let mut state = lock(&tracked.notify);
+        if *state != NotifyState::Pending {
+            return;
+        }
+        *state = NotifyState::Done;
+        drop(state);
+        self.retire_open(&tracked.record);
+    }
+
+    fn finish_announce(&self, tracked: &Arc<Tracked>) {
         let record = &tracked.record;
-        self.by_seq.insert(record.seq, record.clone());
-        self.open.insert(record.id.clone(), record.clone());
-        tracked.listed.store(true, Ordering::Release);
         if self.events.enabled() {
             self.events.publish(CoreEvent::Request(record.clone()));
         }
+        let mut state = lock(&tracked.notify);
         if record.is_closed() {
-            self.remove_open(record);
-            self.remember_closed(record);
-            if self.events.enabled() {
-                let _announcing = lock(&self.announcing);
-                self.events.closed(record);
-            }
+            *state = NotifyState::Done;
+            drop(state);
+            self.retire_open(record);
+            self.emit_closed(tracked);
         } else {
+            *state = NotifyState::Listed;
+            tracked.listed.store(true, Ordering::Release);
+            drop(state);
             tracked.mark_dirty();
+        }
+    }
+
+    pub fn announce_listed(&self, tracked: &Arc<Tracked>) {
+        if Self::claim_announce(tracked) {
+            self.finish_announce(tracked);
+        }
+    }
+
+    pub fn list(&self, tracked: &Arc<Tracked>) {
+        if Self::claim_announce(tracked) {
+            self.insert_open(tracked);
+            self.finish_announce(tracked);
         }
     }
 
@@ -609,7 +676,7 @@ mod tests {
     async fn a_split_metered_stream_counts_each_direction_and_closes_with_the_last_half() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let registration = table.register(record(false), 0);
         let tracked = registration.tracked().clone();
         let (near, mut far) = tokio::io::duplex(64);
@@ -637,7 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_proxy_totals_leave_out_direct_connections() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let direct = table.register(record(true), 5);
         let proxied = table.register(record(false), 0);
         direct.tracked().downloaded(10);
@@ -650,7 +717,7 @@ mod tests {
     async fn a_close_carries_the_traffic_after_the_last_report() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.register(record(false), 0);
         let seq = registration.tracked().record.seq;
         registration.tracked().uploaded(5);
@@ -668,7 +735,7 @@ mod tests {
     async fn a_close_that_lands_while_a_report_is_offered_is_announced_after_it() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.register(record(false), 0);
         let seq = registration.tracked().record.seq;
         registration.tracked().uploaded(5);
@@ -702,7 +769,7 @@ mod tests {
     async fn a_connection_closed_by_id_or_by_close_all_reports_only_its_close() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let by_id = table.register(record(false), 0);
         let rest = table.register(record(false), 0);
         let (first, second) = (by_id.tracked().record.seq, rest.tracked().record.seq);
@@ -722,7 +789,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_closed_before_it_was_listed_is_listed_with_its_final_totals() {
         let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.prepare(record(false), 0);
         let tracked = registration.tracked().clone();
         tracked.uploaded(6);
@@ -740,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_dial_is_heard_of_as_opened_and_closed_but_never_listed() {
         let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let record = record(false);
         let seq = record.seq;
         table.failed(|| record.clone());
@@ -749,7 +816,7 @@ mod tests {
         assert!(record.is_closed());
         assert!(table.is_empty() && table.id_of(seq).is_none());
 
-        let unheard = ConnTable::new(Arc::new(NullSink), Default::default());
+        let unheard = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
         unheard.failed(|| panic!("nothing is built while no one listens"));
     }
 
@@ -782,7 +849,7 @@ mod tests {
         }
 
         let sink = Arc::new(AtomicSink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let record = record(false);
         let seq = record.seq;
         table.failed(|| record.clone());
@@ -800,7 +867,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_nobody_explained_says_whether_the_core_closed_it() {
         let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let let_go = table.register(record(false), 0);
         let closed = table.register(record(false), 0);
         let told = table.register(record(false), 0);
@@ -825,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_registration_removes_and_closes_the_connection() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let record = record(false);
         let registration = table.register(record.clone(), 0);
         assert_eq!(table.len(), 1);
@@ -838,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_connection_is_found_by_its_number_until_newer_ones_push_it_out() {
         const CAPTURE: usize = 8;
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         table.set_closed_capacity(CAPTURE);
         let first = record(false);
         let (seq, id) = (first.seq, first.id.clone());
@@ -856,7 +923,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_capture_a_closed_connection_is_not_remembered() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let first = record(false);
         let seq = first.seq;
         drop(table.register(first, 0));
@@ -892,7 +959,7 @@ mod tests {
     async fn a_buffer_read_counts_each_segment_once_alongside_plain_reads() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let (mut stream, mut far) = metered(&table);
         far.write_all(b"do").await.unwrap();
         assert_eq!(next_buffer(&mut stream).await.unwrap(), 2);
@@ -907,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_buffer_read_that_waits_counts_nothing() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let (mut stream, _far) = metered(&table);
         let waited =
             std::future::poll_fn(|cx| std::task::Poll::Ready(read_buffer(&mut stream, cx))).await;
@@ -917,7 +984,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_buffer_read_at_the_end_counts_nothing() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let (mut stream, far) = metered(&table);
         drop(far);
         assert_eq!(next_buffer(&mut stream).await.unwrap(), 0);
@@ -928,7 +995,7 @@ mod tests {
     async fn a_buffer_read_of_a_closed_connection_fails_and_counts_nothing() {
         use tokio::io::AsyncWriteExt;
 
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let (mut stream, mut far) = metered(&table);
         far.write_all(b"late").await.unwrap();
         table.close_all();
@@ -939,7 +1006,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_rate_is_measured_over_the_time_since_the_last_read() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let registration = table.register(record(false), 0);
         assert_eq!(table.now(false), (0, 0));
         registration.tracked().downloaded(2000);
@@ -953,7 +1020,7 @@ mod tests {
     async fn traffic_is_reported_once_per_change_and_stops_when_idle() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.register(record(false), 0);
         registration.tracked().uploaded(1);
         registration.tracked().uploaded(1);
@@ -971,7 +1038,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refused_report_drops_a_closed_connection() {
         let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.register(record(false), 0);
         registration.tracked().uploaded(1);
         drop(registration);
@@ -985,7 +1052,7 @@ mod tests {
     async fn traffic_is_still_reported_after_a_panic_poisoned_the_queue() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let poisoner = table.clone();
         let _ = std::thread::spawn(move || {
             let _held = lock(&poisoner.dirty);
@@ -1042,7 +1109,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn traffic_does_not_mark_dirty_without_counter_interest_but_still_counts_and_closes() {
         let sink = ScopedSink::new(true, false);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         table.set_closed_capacity(4);
         let registration = table.register(record(false), 0);
         let tracked = registration.tracked().clone();
@@ -1068,7 +1135,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn last_counter_watcher_leaving_drains_dirty_and_allows_later_resubscribe() {
         let sink = ScopedSink::new(true, true);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let registration = table.register(record(false), 0);
         let tracked = registration.tracked().clone();
         let seq = tracked.record.seq;
@@ -1109,7 +1176,7 @@ mod tests {
     async fn close_seqs_handles_empty_single_batch_duplicates_and_unknowns() {
         let sink = Arc::new(Sink::default());
         sink.accept.store(true, Ordering::Relaxed);
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
 
         let first = table.register(record(false), 0);
         let second = table.register(record(false), 0);
@@ -1163,7 +1230,7 @@ mod tests {
     #[tokio::test]
     async fn dual_index_stays_consistent_across_prepare_list_drop_races_and_failed() {
         let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), Default::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
         table.set_closed_capacity(4);
 
         let prepared = table.prepare(record(false), 0);
@@ -1251,7 +1318,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_list_drop_lookup_and_close_leave_both_tables_empty() {
-        let table = ConnTable::new(Arc::new(Sink::default()), Default::default());
+        let table = ConnTable::new(Arc::new(Sink::default()), crate::test_tasks());
         let mut handles = Vec::new();
         for _ in 0..64 {
             let table = table.clone();
@@ -1274,5 +1341,109 @@ mod tests {
         }
         assert!(table.open.is_empty());
         assert!(table.by_seq.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notify_state_revokes_pending_and_deduplicates_announce() {
+        let sink = Arc::new(Sink::default());
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
+
+        // 1. Revoking a deferred record before announce suppresses Request and closed.
+        let reg = table
+            .register_since_deferred(record(false), table.closes())
+            .expect("registered");
+        let tracked = reg.tracked().clone();
+        table.revoke_unannounced(&tracked);
+        assert!(table.open.is_empty());
+        assert!(table.by_seq.is_empty());
+        table.announce_listed(&tracked);
+        drop(reg);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
+        assert!(lock(&sink.closed).is_empty());
+
+        // 2. Duplicate list/announce_listed calls are idempotent and never re-open a closed entry.
+        let reg2 = table.prepare(record(false), 0);
+        let tracked2 = reg2.tracked().clone();
+        table.list(&tracked2);
+        table.list(&tracked2);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
+        drop(reg2);
+        table.list(&tracked2);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(lock(&sink.closed).len(), 1);
+        assert!(table.open.is_empty());
+
+        // 3. Revoking while Request callback is already in flight still pairs one closed on return.
+        let reg3 = table
+            .register_since_deferred(record(false), table.closes())
+            .expect("registered");
+        let tracked3 = reg3.tracked().clone();
+        let cb_table = table.clone();
+        let cb_tracked = tracked3.clone();
+        *lock(&sink.during_request) = Some(Box::new(move || {
+            cb_tracked.record.close();
+            cb_table.revoke_unannounced(&cb_tracked);
+        }));
+        table.announce_listed(&tracked3);
+        drop(reg3);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(lock(&sink.closed).len(), 2);
+        assert!(table.open.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_announce_and_drop_orders_request_before_single_closed() {
+        struct OrderSink {
+            events: StdMutex<HashMap<u64, Vec<&'static str>>>,
+        }
+        impl EventSink for OrderSink {
+            fn enabled(&self) -> bool {
+                true
+            }
+            fn publish(&self, event: CoreEvent) {
+                if let CoreEvent::Request(r) = event {
+                    lock(&self.events).entry(r.seq).or_default().push("request");
+                }
+            }
+            fn closed(&self, record: &ConnRecord) {
+                lock(&self.events)
+                    .entry(record.seq)
+                    .or_default()
+                    .push("closed");
+            }
+        }
+
+        let sink = Arc::new(OrderSink {
+            events: StdMutex::new(HashMap::new()),
+        });
+        let table = ConnTable::new(sink.clone(), crate::test_tasks());
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let table = table.clone();
+            handles.push(tokio::spawn(async move {
+                let reg = table
+                    .register_since_deferred(record(false), table.closes())
+                    .expect("registered");
+                let tracked = reg.tracked().clone();
+                let t2 = table.clone();
+                let ann = tokio::spawn(async move {
+                    t2.announce_listed(&tracked);
+                });
+                drop(reg);
+                ann.await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let events = lock(&sink.events);
+        assert_eq!(events.len(), 64);
+        for (&seq, log) in events.iter() {
+            assert_eq!(
+                log.as_slice(),
+                &["request", "closed"],
+                "seq {seq} must observe Request followed by exactly one closed"
+            );
+        }
     }
 }

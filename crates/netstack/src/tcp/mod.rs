@@ -65,6 +65,13 @@ pub trait Egress {
     }
 }
 
+/// Whether the rest of a segment is processed after its acknowledgment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AckOutcome {
+    Continue,
+    DropSegment,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     SynSent,
@@ -207,6 +214,7 @@ pub(crate) struct Tcb {
     fin_seq: Option<Seq>,
 
     rcv_nxt: Seq,
+    rcv_published: Seq,
     rcv_adv: Seq,
     rcv_cap: u32,
     ooo: Reassembly,
@@ -279,6 +287,33 @@ fn window_shift(max: usize) -> u8 {
     shift
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RecvPayload<'a> {
+    pub pre_delivered: usize,
+    pub tail: &'a [u8],
+}
+
+impl<'a> RecvPayload<'a> {
+    pub const fn raw(data: &'a [u8]) -> Self {
+        Self {
+            pre_delivered: 0,
+            tail: data,
+        }
+    }
+
+    pub const fn total_len(&self) -> usize {
+        self.pre_delivered + self.tail.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.pre_delivered == 0 && self.tail.is_empty()
+    }
+
+    pub fn seq_len(&self, seg: &TcpSegment<'_>) -> u32 {
+        seg.seq_len() + self.pre_delivered as u32
+    }
+}
+
 impl Tcb {
     fn blank(
         local: SocketAddr,
@@ -311,6 +346,7 @@ impl Tcb {
             syn_pending: true,
             fin_seq: None,
             rcv_nxt: Seq(0),
+            rcv_published: Seq(0),
             rcv_adv: Seq(0),
             rcv_cap: config.recv_buffer as u32,
             ooo: Reassembly::default(),
@@ -376,10 +412,10 @@ impl Tcb {
         now: u64,
     ) -> Tcb {
         let mut tcb = Tcb::blank(local, remote, State::SynReceived, config, iss, now);
-        tcb.rcv_nxt = Seq(syn.seq) + 1;
         tcb.snd_wnd = u32::from(syn.window);
         tcb.snd_wl1 = Seq(syn.seq);
         tcb.negotiate(&syn.options);
+        tcb.initialize_receive_window(Seq(syn.seq) + 1);
         tcb.rto_at = Some(now + tcb.handshake_timeout());
         tcb
     }
@@ -442,6 +478,25 @@ impl Tcb {
 
     pub fn is_syn_received(&self) -> bool {
         self.state == State::SynReceived
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn can_inline_receive(&self) -> bool {
+        self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub fn rcv_nxt(&self) -> Seq {
+        self.rcv_nxt
+    }
+
+    /// The published right edge bounds input independently of the last encoded window.
+    pub(super) fn right_edge(&self) -> Seq {
+        self.rcv_published.max(self.rcv_nxt)
+    }
+
+    pub fn receive_window_room(&self, seq: Seq) -> usize {
+        self.right_edge().since(seq) as usize
     }
 
     /// Whether `seg`, a SYN, starts a new incarnation of this connection: always once it is
@@ -509,9 +564,14 @@ impl Tcb {
         Some((self.local, self.remote, self.snd_nxt, self.rcv_nxt))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "input's arguments plus receive payload fact"
+    )]
     pub fn input<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
+        payload: RecvPayload<'a>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
@@ -533,10 +593,11 @@ impl Tcb {
             }
             _ => {}
         }
-        if !self.acceptable(seg) {
+        if !self.acceptable(seg, payload) {
             if !seg.has(FLAG_RST) {
-                let end = Seq(seg.seq) + seg.payload.len() as u32;
-                if !seg.payload.is_empty() && end.le(self.rcv_nxt) {
+                let total = payload.total_len();
+                let end = Seq(seg.seq) + total as u32;
+                if total > 0 && end.le(self.rcv_nxt) {
                     self.dsack = Some((Seq(seg.seq), end));
                 }
                 self.ack_now = true;
@@ -583,11 +644,11 @@ impl Tcb {
             self.on_established(now, state);
             event.established = true;
         }
-        self.process_ack(seg, now, state, pool, wakes, &mut event);
-        if self.state == State::Closed {
+        let outcome = self.process_ack(seg, payload, now, state, pool, wakes, &mut event);
+        if outcome == AckOutcome::DropSegment || self.state == State::Closed {
             return event;
         }
-        self.process_data(seg, now, state, pool, wakes, &mut event, gather);
+        self.process_data(seg, payload, now, state, pool, wakes, &mut event, gather);
         event
     }
 
@@ -600,6 +661,7 @@ impl Tcb {
         self.drs_time = now;
         self.last_recv = now;
         self.keepalive_at = Some(now + KEEPALIVE_IDLE);
+        self.refresh_window_update_at(state);
     }
 
     fn input_syn_sent(
@@ -626,9 +688,8 @@ impl Tcb {
         if !seg.has(FLAG_SYN) || !seg.has(FLAG_ACK) {
             return;
         }
-        self.rcv_nxt = Seq(seg.seq) + 1;
         self.negotiate(&seg.options);
-        self.rcv_adv = self.rcv_nxt + self.rcv_cap.min(65_535);
+        self.initialize_receive_window(Seq(seg.seq) + 1);
         self.snd_una = self.iss + 1;
         self.snd_wnd = u32::from(seg.window);
         self.snd_wl1 = Seq(seg.seq);
@@ -643,19 +704,16 @@ impl Tcb {
         event.established = true;
     }
 
-    fn acceptable(&self, seg: &TcpSegment<'_>) -> bool {
+    fn acceptable(&self, seg: &TcpSegment<'_>, payload: RecvPayload<'_>) -> bool {
         let seq = Seq(seg.seq);
-        let len = seg.seq_len();
+        let len = payload.seq_len(seg);
         if len == 0 {
-            // The right edge too, as Linux, gVisor and sing-tun take it: a peer that filled the
-            // window sends its ACKs there, at its SND.NXT.
-            return seq.ge(self.rcv_nxt) && seq.le(self.rcv_adv.max(self.rcv_nxt));
+            // The right edge too, as sing-tun takes it: a peer that filled the window sends its
+            // ACKs there, at its SND.NXT.
+            return seq.ge(self.rcv_nxt) && seq.le(self.right_edge());
         }
-        let wnd = self.rcv_adv.since(self.rcv_nxt).max(1);
-        let in_window = |s: Seq| s.ge(self.rcv_nxt) && s.lt(self.rcv_nxt + wnd);
-        in_window(seq)
-            || in_window(seq + (len - 1))
-            || (seq.lt(self.rcv_nxt) && (seq + len).gt(self.rcv_nxt))
+        let edge = self.right_edge();
+        edge != self.rcv_nxt && self.rcv_nxt.lt(seq + len) && seq.lt(edge)
     }
 
     /// Reacts to the application dropping its handle: unread data turns the close into a

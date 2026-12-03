@@ -12,17 +12,17 @@ use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, PeekedStream, ScriptNotification};
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
-use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::ca::{Authority, Ca};
+use crate::body_pool::BodyPool;
+use crate::ca::{Authority, Ca, PreparedCa};
 use crate::capture::CaptureStore;
 use crate::clienthello::{ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_client_hello};
 use crate::config::Config;
 use crate::cron::LocalClock;
-use crate::limits::{PRESSURE_RELAY, Pressure, ScriptGate};
+use crate::limits::{JqSlots, PRESSURE_RELAY, Pressure, ScriptPool};
 use crate::script::{Script, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
@@ -35,10 +35,6 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIC_MEMORY: Duration = Duration::from_secs(60);
 const QUIC_CACHE_SIZE: usize = 4096;
-const TASK_CONCURRENCY: usize = 2;
-/// Surge's overview, "Performance Constraints": at most 2 JSC sessions run at once, the
-/// engine it recommends for `rule` and `dns` scripts.
-const HOOK_CONCURRENCY: usize = 2;
 const HTTP_METHODS: [&[u8]; 8] = [
     b"GET ",
     b"POST ",
@@ -65,6 +61,11 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn LocalClock>,
     pub events: Arc<dyn EventSink>,
     pub trusted_ca: ArcSwapOption<String>,
+    pub script_pool: ScriptPool,
+    /// Cross-reload concurrency gate for dedicated `"mitm-jq"` OS threads.
+    pub jq_slots: Arc<JqSlots>,
+    /// Cross-reload dynamic byte budget shared across winding-down and active engines.
+    pub bodies: Arc<BodyPool>,
 }
 
 #[derive(Default)]
@@ -94,10 +95,6 @@ impl QuicCache {
 pub(crate) struct Core {
     pub config: Config,
     pub shared: Arc<Shared>,
-    pub bodies: Arc<Semaphore>,
-    pub session_gate: ScriptGate,
-    pub task_gate: ScriptGate,
-    pub hook_gate: ScriptGate,
     /// Where this section's sessions, scripts and schedule run; the engine stops them.
     pub tasks: concord_common::Tasks,
     /// Cancelled once another section's engine takes over or MITM is turned off: each
@@ -106,6 +103,9 @@ pub(crate) struct Core {
     sessions: AtomicUsize,
     quic: Mutex<QuicCache>,
     trust: Arc<TrustStore>,
+    /// Keeps resource files referenced by this engine pinned on disk for as long as the engine
+    /// or any in-flight request using it remains alive.
+    _pin: Arc<crate::facade::SnapshotPin>,
     client_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     client_h1: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     unverified_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
@@ -321,13 +321,12 @@ impl Core {
 
     pub async fn invoke(
         &self,
-        gate: &ScriptGate,
         script: &Script,
         mut invocation: ScriptInvocation,
         dial: Arc<dyn ScriptDial>,
     ) -> Result<ScriptResult, ScriptError> {
         let deadline = tokio::time::Instant::now() + script.timeout;
-        let Some(_slot) = gate.enter(script.timeout).await else {
+        let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
         invocation.name.clone_from(&script.name);
@@ -337,8 +336,10 @@ impl Core {
         invocation.binary_body = script.binary_body;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
-        invocation.memory_limit = self.config.limits.script_memory;
+        invocation.memory_limit = slot.memory_limit();
         invocation.dial = dial;
+        invocation.permit = Some(slot);
+        invocation.trust = Some(self.trust.clone());
         let events = self.shared.events.clone();
         let (connection, exchange) = (invocation.connection, invocation.exchange);
         invocation.notify = Some(Arc::new(move |mut notice: ScriptNotification| {
@@ -367,17 +368,12 @@ impl MitmEngine {
     pub(crate) fn new(
         config: Config,
         shared: Arc<Shared>,
+        trust: Arc<TrustStore>,
+        pin: Arc<crate::facade::SnapshotPin>,
+        prepared_ca: Option<PreparedCa>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
-        if config.enable && config.decrypt_tls && !config.ca_fingerprint.is_empty() {
-            let stale = shared
-                .authority
-                .available()
-                .is_none_or(|ca| ca.fingerprint() != config.ca_fingerprint);
-            if stale && let Err(err) = shared.authority.reload() {
-                tracing::warn!("[MITM] reading the CA again: {err}");
-            }
-        }
+        shared.authority.install_prepared(prepared_ca);
         shared
             .authority
             .set_cache_size(config.limits.certificate_cache);
@@ -387,17 +383,18 @@ impl MitmEngine {
             config.limits.max_body_size,
         );
         let limits = config.limits;
-        let trust = shared.trust.load_full();
+        shared
+            .script_pool
+            .configure(limits.script_memory as usize, limits.script_concurrency);
+        shared.jq_slots.set_limit(limits.script_concurrency);
+        shared
+            .bodies
+            .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
         let core = Arc::new(Core {
             config,
             shared,
             trust,
-            bodies: Arc::new(Semaphore::new(
-                usize::try_from(limits.body_buffer).unwrap_or(1),
-            )),
-            session_gate: ScriptGate::new(limits.script_concurrency),
-            task_gate: ScriptGate::new(TASK_CONCURRENCY),
-            hook_gate: ScriptGate::new(HOOK_CONCURRENCY),
+            _pin: pin,
             tasks,
             replaced: CancellationToken::new(),
             sessions: AtomicUsize::new(0),
@@ -426,6 +423,10 @@ impl MitmEngine {
 
     pub(crate) fn trusts(&self, store: &Arc<TrustStore>) -> bool {
         Arc::ptr_eq(&self.core.trust, store)
+    }
+
+    pub(crate) fn trust_store(&self) -> Arc<TrustStore> {
+        self.core.trust.clone()
     }
 
     pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
@@ -483,23 +484,27 @@ impl MitmEngine {
             return declined(peeker);
         }
         let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
-        let config =
-            match timeout_at(deadline, ca.server_config_async(&server_name, protocols)).await {
-                Ok(Ok(config)) => config,
-                Ok(Err(err)) => {
-                    tracing::debug!("[MITM] no certificate for {server_name}: {err}");
-                    session.release();
-                    return Offer::Taken;
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        "[MITM] certificate for {} ({server_name}) timed out",
-                        flow.meta.src
-                    );
-                    session.release();
-                    return Offer::Taken;
-                }
-            };
+        let config = match timeout_at(
+            deadline,
+            ca.server_config_async(&server_name, protocols, &core.tasks),
+        )
+        .await
+        {
+            Ok(Ok(config)) => config,
+            Ok(Err(err)) => {
+                tracing::debug!("[MITM] no certificate for {server_name}: {err}");
+                session.release();
+                return Offer::Taken;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "[MITM] certificate for {} ({server_name}) timed out",
+                    flow.meta.src
+                );
+                session.release();
+                return Offer::Taken;
+            }
+        };
         let io = PeekedStream::new(peeker.buf, peeker.stream);
         let accepted = timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await;
         match accepted {

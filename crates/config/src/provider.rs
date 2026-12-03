@@ -1,3 +1,4 @@
+use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT, max_slice_bytes};
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -238,15 +239,14 @@ pub fn parse_proxy_provider(name: &str, map: &Map) -> Result<ProxyProviderDef> {
     };
     f.finish()?;
     CompiledFilter::compile(&filter_text)
-        .map_err(|err| ConfigError::new(format!("invalid filter regex: {}", err.message)))?;
+        .map_err(|err| ConfigError::new(format!("invalid filter regex: {err}")))?;
     if !exclude_filter.is_empty() {
-        CompiledFilter::compile(&exclude_filter).map_err(|err| {
-            ConfigError::new(format!("invalid excludeFilter regex: {}", err.message))
-        })?;
+        CompiledFilter::compile(&exclude_filter)
+            .map_err(|err| ConfigError::new(format!("invalid excludeFilter regex: {err}")))?;
     }
     if !age_secret_key.is_empty() {
         crypt::verify_secret_key(&age_secret_key)
-            .map_err(|err| ConfigError::new(format!("invalid age-secret-key: {}", err.message)))?;
+            .map_err(|err| ConfigError::new(format!("invalid age-secret-key: {err}")))?;
     }
     Ok(ProxyProviderDef {
         name: name.to_string(),
@@ -285,6 +285,11 @@ impl ProxyProviderDef {
             .collect::<Result<Vec<_>>>()?;
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let limit = match &self.source {
+            ProxySource::Http(source) if source.size_limit > 0 => source.size_limit as u64,
+            _ => DEFAULT_RESOURCE_LIMIT,
+        };
+        let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
         for mut mapping in proxies {
             let Some(Value::String(name)) = mapping.get("name") else {
                 continue;
@@ -313,7 +318,7 @@ impl ProxyProviderDef {
                     Value::String(self.dialer_proxy.clone()),
                 );
             }
-            self.apply_override(&mut mapping, &rewrites);
+            self.apply_override(&mut mapping, &rewrites, &mut name_bytes)?;
             out.push(mapping);
         }
         if out.is_empty() {
@@ -326,7 +331,12 @@ impl ProxyProviderDef {
         Ok(out)
     }
 
-    fn apply_override(&self, mapping: &mut Map, rewrites: &[(filter::Matcher, &str)]) {
+    fn apply_override(
+        &self,
+        mapping: &mut Map,
+        rewrites: &[(filter::Matcher, &str)],
+        name_bytes: &mut ByteBudget,
+    ) -> Result<()> {
         let o = &self.override_;
         let flags = [
             ("tfo", o.tfo),
@@ -356,20 +366,34 @@ impl ProxyProviderDef {
         if let Some(mark) = o.routing_mark {
             put(mapping, "routing-mark", Value::from(mark));
         }
+        if rewrites.is_empty() && o.additional_prefix.is_none() && o.additional_suffix.is_none() {
+            return Ok(());
+        }
         let mut name = mapping
             .get("name")
             .and_then(scalar_text)
             .unwrap_or_default();
         for (matcher, target) in rewrites {
-            name = matcher.replace_all(&name, target);
+            name = matcher
+                .replace_all(&name, target, name_bytes.used() + name_bytes.remaining())
+                .map_err(|err| err.prefixed("proxy name replace error: "))?;
         }
-        if let Some(prefix) = &o.additional_prefix {
-            name = format!("{prefix}{name}");
-        }
-        if let Some(suffix) = &o.additional_suffix {
-            name.push_str(suffix);
-        }
-        mapping.insert("name".into(), Value::String(name));
+        let prefix = o.additional_prefix.as_deref().unwrap_or_default();
+        let suffix = o.additional_suffix.as_deref().unwrap_or_default();
+        let length = prefix
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(suffix.len());
+        name_bytes
+            .charge_usize(length)
+            .map_err(|err| ConfigError::new(err.to_string()))?;
+        let value = if prefix.is_empty() && suffix.is_empty() {
+            name
+        } else {
+            format!("{prefix}{name}{suffix}")
+        };
+        mapping.insert("name".into(), Value::String(value));
+        Ok(())
     }
 }
 
@@ -470,21 +494,24 @@ pub fn parse_rule_providers(
     Ok(providers)
 }
 
-pub fn parse_provider_content(bytes: &[u8], age_secret_key: Option<&str>) -> Result<Vec<Map>> {
+pub fn parse_provider_content_bounded(
+    bytes: &[u8],
+    age_secret_key: Option<&str>,
+    decrypt_limit: u64,
+) -> Result<Vec<Map>> {
     let keys: Vec<&str> = age_secret_key
         .filter(|k| !k.is_empty())
         .into_iter()
         .collect();
-    let plain = crypt::decrypt_config(bytes, &keys)?;
+    let plain = crypt::decrypt_config_bounded(bytes, &keys, decrypt_limit)?;
     let parsed = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))
         .and_then(|text| yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text)));
     let proxies = match parsed {
         Ok(mut doc) => doc.root.remove("proxies"),
         Err(yaml_err) => {
-            return share_link::decode_subscription_bytes(&plain).map_err(|link_err| {
-                ConfigError::new(format!("{}, {}", yaml_err.message, link_err.message))
-            });
+            return share_link::decode_subscription_bytes(&plain)
+                .map_err(|link_err| ConfigError::new(format!("{yaml_err}, {link_err}")));
         }
     };
     match proxies {
@@ -563,7 +590,7 @@ mod tests {
             &map(json!({"type": "inline", "payload": {"name": "a", "type": "direct"}})),
         )
         .unwrap_err();
-        assert_eq!(err.message, "'payload' is not a slice");
+        assert_eq!(err.message(), "'payload' is not a slice");
     }
 
     #[test]
@@ -575,7 +602,7 @@ mod tests {
             )
         };
         let err = parsed(json!({"pattern": "a", "target": "b"})).unwrap_err();
-        assert_eq!(err.message, "'override.proxy-name' is not a slice");
+        assert_eq!(err.message(), "'override.proxy-name' is not a slice");
         assert!(parsed(Value::Null).unwrap().override_.proxy_name.is_empty());
         let listed = parsed(json!([{"pattern": "a", "target": "b"}])).unwrap();
         assert_eq!(listed.override_.proxy_name.len(), 1);
@@ -604,6 +631,59 @@ mod tests {
             panic!("{parsed:?}");
         };
         assert!(!trojan.tls.skip_cert_verify);
+    }
+
+    #[test]
+    fn provider_name_expansion_is_bounded_by_the_resource_limit() {
+        let provider = |limit| {
+            parse_proxy_provider(
+                "p",
+                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                    "size-limit": limit, "override": {"additional-suffix": "!",
+                    "proxy-name": [{"pattern": "(blue)", "target": "$1-$1"}]}})),
+            )
+            .unwrap()
+        };
+        let nodes = || vec![map(json!({"name": "blue", "type": "direct"}))];
+        assert_eq!(
+            provider(10).select_proxies(nodes()).unwrap()[0]["name"],
+            "blue-blue!"
+        );
+        assert!(provider(9).select_proxies(nodes()).is_err());
+    }
+
+    #[test]
+    fn provider_rewrites_bound_intermediate_names_and_the_published_sum() {
+        let provider = |limit, rewrites: Value| {
+            parse_proxy_provider(
+                "p",
+                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                    "size-limit": limit, "override": {"proxy-name": rewrites}})),
+            )
+            .unwrap()
+        };
+        let nodes = || {
+            vec![
+                map(json!({"name": "green", "type": "direct"})),
+                map(json!({"name": "blue", "type": "direct"})),
+            ]
+        };
+        let grow_then_shrink = json!([
+            {"pattern": "^blue$", "target": "blue-blue"},
+            {"pattern": "^blue-blue$", "target": "blue"},
+        ]);
+        assert!(
+            provider(9, grow_then_shrink.clone())
+                .select_proxies(nodes())
+                .is_ok()
+        );
+        assert!(
+            provider(8, grow_then_shrink)
+                .select_proxies(nodes())
+                .is_err()
+        );
+        let growing = json!([{"pattern": "^(.*)$", "target": "$1$1"}]);
+        assert!(provider(17, growing).select_proxies(nodes()).is_err());
     }
 
     #[test]
@@ -692,21 +772,27 @@ mod tests {
 
     #[test]
     fn provider_content_is_yaml_or_a_share_link_list() {
+        let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
         let yaml = b"proxies:\n  - {name: a, type: ss, server: x, port: 1, cipher: aes-128-gcm, password: p}\n";
-        assert_eq!(parse_provider_content(yaml, None).unwrap().len(), 1);
-        assert!(parse_provider_content(b"mode: rule\n", None).is_err());
+        assert_eq!(
+            parse_provider_content_bounded(yaml, None, limit)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse_provider_content_bounded(b"mode: rule\n", None, limit).is_err());
         let links = b"trojan://pw@a.example:443#one\nsocks5://b.example:1080#two\n";
-        let proxies = parse_provider_content(links, None).unwrap();
+        let proxies = parse_provider_content_bounded(links, None, limit).unwrap();
         assert_eq!(proxies.len(), 2);
         assert_eq!(proxies[0]["name"], "one");
         let encoded = base64_of(links);
         assert_eq!(
-            parse_provider_content(encoded.as_bytes(), None)
+            parse_provider_content_bounded(encoded.as_bytes(), None, limit)
                 .unwrap()
                 .len(),
             2
         );
-        assert!(parse_provider_content(b"garbage without links", None).is_err());
+        assert!(parse_provider_content_bounded(b"garbage without links", None, limit).is_err());
     }
 
     fn base64_of(data: &[u8]) -> String {

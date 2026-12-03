@@ -20,6 +20,16 @@ impl EventSink for NoEvents {
     fn publish(&self, _event: CoreEvent) {}
 }
 
+impl Engine {
+    pub(crate) async fn lock_state_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<Applied>> {
+        self.state.lock().await
+    }
+
+    pub(crate) async fn lock_tun_for_test(&self) -> tokio::sync::MutexGuard<'_, TunSlot> {
+        self.tun.lock().await
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_applies_release_the_runtimes_they_replace() {
     let home = tempfile::tempdir().unwrap();
@@ -38,7 +48,7 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: crate::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -114,11 +124,11 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
     drop(reserved);
     let home_dir = home.path().to_str().unwrap();
     let request = || SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     };
-    engine.init(home_dir, 0).unwrap();
+    engine.init_async(home_dir, 0).await.unwrap();
     engine.setup(request()).await.unwrap();
     engine.start_listeners().await;
     assert!(engine.faults.list().is_empty());
@@ -158,7 +168,7 @@ async fn shutdown_releases_dns_sockets_and_streams_before_reinit() {
         "a DNS stream outlived shutdown"
     );
     drop((rebound_udp, rebound_tcp));
-    engine.init(home_dir, 0).unwrap();
+    engine.init_async(home_dir, 0).await.unwrap();
     engine.setup(request()).await.unwrap();
     engine.start_listeners().await;
     assert!(engine.faults.list().is_empty());
@@ -202,7 +212,7 @@ async fn shutdown_ends_a_geo_update_in_flight_and_frees_its_claim() {
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -351,18 +361,96 @@ pub(super) async fn running_as(
         format!("mixed-port: {port}\n{config}"),
     )
     .unwrap();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     (engine, port, home)
 }
 
+/// The profile an apply would install from `source`, read as the apply reads it.
+async fn staged(
+    engine: &Engine,
+    home: &Arc<HomeDir>,
+    source: ProfileSource,
+) -> Option<concord_config::Profile> {
+    match apply::load_profile_checked(&engine.shared, home, source, |_| Ok(())).await {
+        Ok(Ok((profile, (), _))) => Some(profile),
+        _ => None,
+    }
+}
+
 pub(super) fn setup_request() -> SetupRequest {
     SetupRequest {
-        base: None,
+        source: crate::ProfileSource::Working,
         selected: BTreeMap::new(),
         options: CoreOptions::default(),
     }
+}
+
+const UNBUILDABLE: &str = "mixed-port: 0\ngeox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
+                           tls:\n  custom-certificates: [not a certificate]\n\
+                           rules:\n  - GEOIP,CN,DIRECT\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_that_owns_its_profile_keeps_running_the_one_a_rejected_profile_would_replace() {
+    let engine = bare_engine();
+    engine.set_profile_controller(true);
+    let (engine, port, home) = running_as(engine, "rules:\n  - MATCH,DIRECT\n").await;
+    let working = std::fs::read(home.path().join("config.yaml")).unwrap();
+
+    let rejected = engine
+        .setup(SetupRequest {
+            source: ProfileSource::Text(UNBUILDABLE.into()),
+            ..setup_request()
+        })
+        .await;
+    assert!(
+        matches!(
+            rejected,
+            Err(Failure::ConfigRejected {
+                fell_back: false,
+                ..
+            })
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        engine.general().await.unwrap().mixed_port,
+        port,
+        "the rejected profile replaced the running one"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join("config.yaml")).unwrap(),
+        working
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_that_fails_to_build_is_not_saved_as_the_working_one() {
+    let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let working = std::fs::read(home.path().join("config.yaml")).unwrap();
+
+    let rejected = engine
+        .setup(SetupRequest {
+            source: ProfileSource::Text(UNBUILDABLE.into()),
+            ..setup_request()
+        })
+        .await;
+    assert!(
+        matches!(rejected, Err(Failure::ConfigRejected { .. })),
+        "{rejected:?}"
+    );
+    assert!(engine.is_configured(), "a host gets the built-in default");
+    assert_eq!(
+        std::fs::read(home.path().join("config.yaml")).unwrap(),
+        working,
+        "the profile that was rejected was saved as the working one"
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,7 +471,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
     )
     .unwrap();
     let home_dir = engine.home().unwrap();
-    let profile = apply::load_profile(&engine.shared, &home_dir, None)
+    let profile = staged(&engine, &home_dir, ProfileSource::Working)
         .await
         .unwrap();
     let built = apply::build(
@@ -391,6 +479,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
         &home_dir,
         profile,
         Arc::new(SelectionStore::new()),
+        false,
     )
     .await;
     assert!(built.is_err(), "the country database cannot be downloaded");
@@ -453,7 +542,7 @@ async fn dialing_a_silent_node() -> (
     (engine, port, dials, home)
 }
 
-async fn shuts_down_promptly(engine: &Engine) {
+async fn shuts_down_promptly(engine: &Arc<Engine>) {
     assert!(!engine.tasks.is_empty());
     let started = tokio::time::Instant::now();
     engine.shutdown().await;
@@ -523,7 +612,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
     write_cfg(0);
     engine
         .setup(SetupRequest {
-            base: None,
+            source: crate::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -546,7 +635,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
             write_cfg(round);
             engine
                 .setup(SetupRequest {
-                    base: None,
+                    source: crate::ProfileSource::Working,
                     selected: BTreeMap::new(),
                     options: CoreOptions::default(),
                 })
@@ -565,58 +654,6 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
     }
 
     shuts_down_promptly(&engine).await;
-}
-
-#[cfg(unix)]
-fn minimal_mmdb_bytes() -> Vec<u8> {
-    fn ctrl(out: &mut Vec<u8>, kind: u8, size: usize) {
-        let (ext, bits) = if kind > 7 { (kind - 7, 0) } else { (0, kind) };
-        out.push((bits << 5) | (size as u8));
-        if kind > 7 {
-            out.push(ext);
-        }
-    }
-    fn s(out: &mut Vec<u8>, text: &str) {
-        ctrl(out, 2, text.len());
-        out.extend_from_slice(text.as_bytes());
-    }
-    fn uint(out: &mut Vec<u8>, kind: u8, val: u64) {
-        let bytes: Vec<u8> = val
-            .to_be_bytes()
-            .into_iter()
-            .skip_while(|b| *b == 0)
-            .collect();
-        ctrl(out, kind, bytes.len());
-        out.extend_from_slice(&bytes);
-    }
-
-    // 1 node (6 bytes for 24-bit records pointing to node_count=1 = empty) + 16-byte separator.
-    let mut out = vec![0, 0, 1, 0, 0, 1];
-    out.extend_from_slice(&[0u8; 16]);
-    out.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
-    ctrl(&mut out, 7, 9);
-    s(&mut out, "binary_format_major_version");
-    uint(&mut out, 5, 2);
-    s(&mut out, "binary_format_minor_version");
-    uint(&mut out, 5, 0);
-    s(&mut out, "build_epoch");
-    uint(&mut out, 9, 1);
-    s(&mut out, "database_type");
-    s(&mut out, "GeoLite2-Country");
-    s(&mut out, "description");
-    ctrl(&mut out, 7, 1);
-    s(&mut out, "en");
-    s(&mut out, "test");
-    s(&mut out, "ip_version");
-    uint(&mut out, 5, 4);
-    s(&mut out, "languages");
-    ctrl(&mut out, 11, 1);
-    s(&mut out, "en");
-    s(&mut out, "node_count");
-    uint(&mut out, 6, 1);
-    s(&mut out, "record_size");
-    uint(&mut out, 5, 24);
-    out
 }
 
 #[cfg(unix)]
@@ -641,7 +678,7 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
 
     use crate::resources::file_digest;
 
-    let mmdb = minimal_mmdb_bytes();
+    let mmdb = crate::resources::minimal_mmdb_bytes();
     let geosite = minimal_geosite_bytes();
 
     // 1. Unprivileged Engine::init keeps symlink support (e.g. Nix store / shared system dirs).
@@ -683,7 +720,15 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         "unprivileged mode must allow symlinked GeoSite.dat"
     );
     let unpriv_home = unpriv_engine.home().unwrap();
-    assert!(file_digest(&unpriv_home, &unpriv_dir.path().join("Country.mmdb")).is_some());
+    assert!(
+        file_digest(
+            &unpriv_home,
+            &unpriv_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .unwrap()
+        .is_some()
+    );
     unpriv_engine.shutdown().await;
 
     // 2. Elevated Engine::init_with_home rejects hard-linked & symlinked Country.mmdb / GeoSite.dat.
@@ -724,7 +769,12 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
         "elevated GeoStore must reject hard-linked GeoSite.dat"
     );
     assert!(
-        file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none(),
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .is_err(),
         "elevated file_digest must reject hard link"
     );
 
@@ -743,7 +793,14 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
     .unwrap();
     assert!(elev_engine.shared.geo.store.ensure(GeoFile::Mmdb).is_err());
     assert!(elev_engine.shared.geo.store.site_slot("cn").is_err());
-    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_none());
+    assert!(
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .is_err()
+    );
 
     // Single-link regular files inside home succeed when elevated.
     std::fs::remove_file(elev_dir.path().join("Country.mmdb")).unwrap();
@@ -760,7 +817,15 @@ async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileg
             .unwrap()
             .matches("www.baidu.com")
     );
-    assert!(file_digest(&elev_home, &elev_dir.path().join("Country.mmdb")).is_some());
+    assert!(
+        file_digest(
+            &elev_home,
+            &elev_dir.path().join("Country.mmdb"),
+            concord_common::budget::DEFAULT_GEO_LIMIT,
+        )
+        .unwrap()
+        .is_some()
+    );
     elev_engine.shutdown().await;
 }
 
@@ -772,7 +837,6 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
     use concord_rules::RuleSetStore;
 
-    use crate::apply;
     use crate::resources::RuleProviders;
 
     let dir = tempfile::tempdir().unwrap();
@@ -798,38 +862,42 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     )
     .unwrap();
 
-    // 1. config.apply (load_profile) rejects external source, hard-link source, and hard-link config.yaml.
+    // 1. An apply refuses an external source, a hard-linked source and a hard-linked config.yaml.
     assert!(
-        apply::load_profile(
-            &engine.shared,
+        staged(
+            &engine,
             &home,
-            Some((ext_cfg.to_string_lossy().into_owned(), "{}".into()))
+            ProfileSource::Merged {
+                path: ext_cfg.to_string_lossy().into_owned(),
+                overlay: "{}".into()
+            }
         )
         .await
-        .is_err(),
-        "load_profile must reject external source when elevated"
+        .is_none(),
+        "an apply must refuse an external source when elevated"
     );
     assert!(
-        apply::load_profile(
-            &engine.shared,
+        staged(
+            &engine,
             &home,
-            Some((
-                dir.path()
+            ProfileSource::Merged {
+                path: dir
+                    .path()
                     .join("config.yaml")
                     .to_string_lossy()
                     .into_owned(),
-                "{}".into()
-            ))
+                overlay: "{}".into()
+            }
         )
         .await
-        .is_err(),
-        "load_profile must reject hard-linked source when elevated"
+        .is_none(),
+        "an apply must refuse a hard-linked source when elevated"
     );
     assert!(
-        apply::load_profile(&engine.shared, &home, None)
+        staged(&engine, &home, ProfileSource::Working)
             .await
-            .is_err(),
-        "load_profile(None) must reject hard-linked config.yaml when elevated"
+            .is_none(),
+        "an apply must refuse a hard-linked config.yaml when elevated"
     );
 
     // 2. proxy.definition rejects hard-linked config.yaml and reads single-link config.yaml.
@@ -859,7 +927,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     let cfg_with_mod =
         "mitm:\n  modules:\n    - name: m\n      path: hard.sgmodule\nrules:\n  - MATCH,DIRECT\n";
     std::fs::write(dir.path().join("config.yaml"), cfg_with_mod).unwrap();
-    let profile = apply::load_profile(&engine.shared, &home, None)
+    let profile = staged(&engine, &home, ProfileSource::Working)
         .await
         .unwrap();
     assert!(
@@ -875,20 +943,56 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     #[cfg(feature = "mitm")]
     {
         use crate::engine::mitm::ModuleResources;
-        let index_file = mitm_dir.join("module-resources.json");
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_meta = std::fs::metadata(store_dir.path()).unwrap();
+        let store_home = Arc::new(HomeDir::with_owner(
+            store_dir.path(),
+            store_meta.uid(),
+            store_meta.gid(),
+        ));
+        let store_mitm_dir = store_dir.path().join("mitm");
+        let res_dir = store_mitm_dir.join("resources");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::write(res_dir.join("x.js"), b"x-body").unwrap();
+        let index_file = store_mitm_dir.join("module-resources.json");
         let index_body = r#"{"urls":{"https://a.test/x":{"file":"x.js"}}}"#;
-        std::fs::write(dir.path().join("orig_index.json"), index_body).unwrap();
-        std::fs::hard_link(dir.path().join("orig_index.json"), &index_file).unwrap();
-        let hard_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
+        std::fs::write(store_dir.path().join("orig_index.json"), index_body).unwrap();
+        std::fs::hard_link(store_dir.path().join("orig_index.json"), &index_file).unwrap();
+        let hard_store = ModuleResources::open(super::mitm::StoreHandles {
+            home: store_home.clone(),
+            fetcher: engine.shared.fetcher.clone(),
+            events: engine.ordered_events.clone(),
+            table: engine.table.clone(),
+            io_tasks: engine.shared.proxy_tasks.tasks(),
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+        })
+        .unwrap();
         assert_eq!(
             hard_store.stored("https://a.test/x"),
             None,
             "ModuleResources::open must reject hard-linked module-resources.json when elevated"
         );
+        drop(hard_store);
         std::fs::remove_file(&index_file).unwrap();
         std::fs::write(&index_file, index_body).unwrap();
-        let ok_store = ModuleResources::open(home.clone(), engine.shared.fetcher.clone());
-        assert_eq!(ok_store.stored("https://a.test/x").as_deref(), Some("x.js"));
+        let ok_store = ModuleResources::open(super::mitm::StoreHandles {
+            home: store_home,
+            fetcher: engine.shared.fetcher.clone(),
+            events: engine.ordered_events.clone(),
+            table: engine.table.clone(),
+            io_tasks: engine.shared.proxy_tasks.tasks(),
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+        })
+        .unwrap();
+        let expected = format!(
+            "managed/{}",
+            concord_config::mitm::modules::stored_name("https://a.test/x", b"x-body")
+        );
+        assert_eq!(
+            ok_store.stored("https://a.test/x").as_deref(),
+            Some(expected.as_str())
+        );
+        drop(ok_store);
     }
 
     // 5. ruleSet.compile rejects hard-linked local file and reads single-link file.
@@ -925,16 +1029,21 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         raw: Default::default(),
     };
     let rp_store = Arc::new(RuleSetStore::new());
-    let providers = RuleProviders::new(
-        &[def],
-        &rp_store,
-        &engine.shared.geo,
-        home.clone(),
-        engine.shared.fetcher.clone(),
-        Arc::new(concord_common::NullSink),
-        engine.shared.route.clone(),
-    )
-    .unwrap();
+    let make_providers = || {
+        RuleProviders::new(
+            std::slice::from_ref(&def),
+            &rp_store,
+            &engine.shared.geo,
+            home.clone(),
+            engine.shared.fetcher.clone(),
+            Arc::new(concord_common::NullSink),
+            engine.shared.route.clone(),
+        )
+        .unwrap()
+    };
+    let providers = make_providers();
+    let fresh_hardlink = make_providers();
+    let fresh_symlink = make_providers();
     assert!(providers.initial(&providers.list[0]).await.is_ok());
     assert!(providers.pull(&providers.list[0]).await.is_ok());
 
@@ -942,7 +1051,10 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::remove_file(rp_sub.join("list.yaml")).unwrap();
     std::fs::hard_link(dir.path().join("orig_rules.yaml"), rp_sub.join("list.yaml")).unwrap();
     assert!(
-        providers.initial(&providers.list[0]).await.is_err(),
+        fresh_hardlink
+            .initial(&fresh_hardlink.list[0])
+            .await
+            .is_err(),
         "RuleProviders::initial must reject hard link when elevated"
     );
     assert!(
@@ -955,7 +1067,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::write(outside.path().join("list.yaml"), rule_body).unwrap();
     symlink(outside.path(), &rp_sub).unwrap();
     assert!(
-        providers.initial(&providers.list[0]).await.is_err(),
+        fresh_symlink.initial(&fresh_symlink.list[0]).await.is_err(),
         "RuleProviders::initial must reject post-init symlink parent swap"
     );
     assert!(
@@ -963,5 +1075,181 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         "RuleProviders::pull must reject post-init symlink parent swap"
     );
 
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::disallowed_methods, reason = "loopback test client and server")]
+async fn inbound_https_forward_uses_installed_trust_and_ignores_failed_candidate_build() {
+    use tokio_rustls::TlsAcceptor;
+
+    async fn start_https(body: &'static str) -> (u16, String, tokio::task::JoinHandle<()>) {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, body);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let pem = ca_params.self_signed(&ca_key).unwrap().pem();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let tls_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = tls.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (port, pem, task)
+    }
+
+    fn yaml_with_cert(pem: &str, extra: &str) -> String {
+        let indented: String = pem.lines().map(|line| format!("      {line}\n")).collect();
+        format!("tls:\n  custom-certificates:\n    - |\n{indented}{extra}")
+    }
+
+    async fn proxy_https_get(proxy_port: u16, target_port: u16) -> String {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req = format!(
+            "GET https://127.0.0.1:{target_port}/ HTTP/1.1\r\n\
+             Host: 127.0.0.1:{target_port}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    let (p1, pem1, srv1) = start_https("from-ca1").await;
+    let (p2, pem2, srv2) = start_https("from-ca2").await;
+
+    let (engine, proxy_port, home) =
+        running(&yaml_with_cert(&pem1, "rules:\n  - MATCH,DIRECT\n")).await;
+
+    let ok1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        ok1.contains("200 OK") && ok1.ends_with("from-ca1"),
+        "{ok1:?}"
+    );
+    let bad2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        !bad2.contains("200 OK"),
+        "untrusted CA 2 unexpectedly accepted: {bad2:?}"
+    );
+
+    // Build a failing candidate config carrying CA 2 (warming TrustCache without installing).
+    let failing_yaml = yaml_with_cert(
+        &pem2,
+        &format!(
+            "mixed-port: {proxy_port}\n\
+             geox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
+             rules:\n  - GEOIP,CN,DIRECT\n"
+        ),
+    );
+    std::fs::write(home.path().join("config.yaml"), failing_yaml).unwrap();
+    let home_dir = engine.home().unwrap();
+    let profile = staged(&engine, &home_dir, ProfileSource::Working)
+        .await
+        .unwrap();
+    let built = apply::build(
+        &engine.shared,
+        &home_dir,
+        profile,
+        Arc::new(SelectionStore::new()),
+        false,
+    )
+    .await;
+    assert!(built.is_err(), "candidate build must fail");
+
+    // Re-reconciling listeners on the installed generation must still use CA 1, not CA 2.
+    engine.start_listeners().await;
+    let still_ok1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        still_ok1.contains("200 OK") && still_ok1.ends_with("from-ca1"),
+        "installed CA 1 must survive failed candidate build: {still_ok1:?}"
+    );
+    let still_bad2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        !still_bad2.contains("200 OK"),
+        "failed candidate CA 2 leaked into running listeners: {still_bad2:?}"
+    );
+
+    // Installing a valid generation with CA 2 switches the inbound TLS dialer to CA 2.
+    let gen2_yaml = yaml_with_cert(
+        &pem2,
+        &format!("mixed-port: {proxy_port}\nrules:\n  - MATCH,DIRECT\n"),
+    );
+    std::fs::write(home.path().join("config.yaml"), gen2_yaml).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let ok2 = proxy_https_get(proxy_port, p2).await;
+    assert!(
+        ok2.contains("200 OK") && ok2.ends_with("from-ca2"),
+        "{ok2:?}"
+    );
+    let bad1 = proxy_https_get(proxy_port, p1).await;
+    assert!(
+        !bad1.contains("200 OK"),
+        "replaced CA 1 still trusted: {bad1:?}"
+    );
+
+    srv1.abort();
+    srv2.abort();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_profile_file_changes_nothing() {
+    let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let empty = home.path().join("empty.yaml");
+    std::fs::write(&empty, "").unwrap();
+
+    let file = engine
+        .read_profile_file(empty.to_str().unwrap().to_string())
+        .await
+        .unwrap();
+    let refused = engine
+        .setup(SetupRequest {
+            source: ProfileSource::File(file),
+            ..setup_request()
+        })
+        .await;
+    assert!(matches!(refused, Err(Failure::Config(_))), "{refused:?}");
+    assert_eq!(engine.general().await.unwrap().mixed_port, port);
     engine.shutdown().await;
 }

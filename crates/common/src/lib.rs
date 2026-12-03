@@ -3,14 +3,21 @@
 
 pub mod addr;
 pub mod backoff;
+pub mod budget;
 pub mod cidr;
 pub mod clock;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;
+pub mod pressure;
+pub mod quota;
+pub mod redirect;
 pub mod sync;
 mod timing;
+pub mod tls_wire;
 
+#[cfg(feature = "io")]
+pub mod addr_codec;
 #[cfg(feature = "io")]
 pub mod conn;
 #[cfg(feature = "io")]
@@ -65,6 +72,9 @@ pub use meta::{
     Special, UdpFlow, next_conn,
 };
 pub use options::{CoreOptions, FindProcessMode, LogLevel, TunnelMode};
+#[cfg(any(test, feature = "testing"))]
+pub use pressure::memory_pressure;
+pub use pressure::{MemoryPressure, under_memory_pressure};
 pub use timing::{ConnStep, ConnTiming};
 
 #[cfg(feature = "io")]
@@ -79,7 +89,8 @@ pub use event::{
 };
 #[cfg(feature = "io")]
 pub use flow::{
-    FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher, UdpReply,
+    FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher, UdpAssoc,
+    UdpReply,
 };
 #[cfg(feature = "io")]
 pub use outbound::{
@@ -90,7 +101,7 @@ pub use outbound::{
 pub use owned_tcp::{OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, RecvBatch, UdpPayload, recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

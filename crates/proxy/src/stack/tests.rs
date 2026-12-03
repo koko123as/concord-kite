@@ -2,6 +2,8 @@
 #![allow(clippy::disallowed_methods, reason = "loopback sockets in stack tests")]
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip, emit_tcp, finish,
@@ -90,7 +92,7 @@ async fn answers_pings_to_its_own_addresses_only() {
             mtu: 1280,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);
     let peer = IpAddr::from(Ipv4Addr::new(100, 64, 0, 1));
@@ -138,7 +140,7 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
             mtu: 1280,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8080".parse().unwrap();
     let mut conn = wired
@@ -227,7 +229,7 @@ async fn gso_enabled_stack_emits_segmented_tcp_frames_and_disabled_stack_stays_a
                 mtu: 1280,
                 gso,
             },
-            &Default::default(),
+            &crate::testing::test_tasks(),
         );
         let peer: SocketAddr = "100.64.0.1:8082".parse().unwrap();
         let mut conn = wired
@@ -305,7 +307,7 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8083".parse().unwrap();
     let mut conn = wired
@@ -367,9 +369,9 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
                 if frame.gso_size > 0 {
                     let segs = seg.payload.len().div_ceil(usize::from(frame.gso_size));
                     assert!(
-                        segs <= concord_tsnet::BATCH,
-                        "GSO frame carried {segs} segments (> BATCH {}), payload {} gso {}",
-                        concord_tsnet::BATCH,
+                        segs <= super::GSO_MAX_SEGMENTS,
+                        "GSO frame carried {segs} segments (> GSO_MAX_SEGMENTS {}), payload {} gso {}",
+                        super::GSO_MAX_SEGMENTS,
                         seg.payload.len(),
                         frame.gso_size
                     );
@@ -403,8 +405,8 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
     let _conn = writer.await.unwrap();
     assert!(gso_frames > 0, "expected segmented frames under MSS=100");
     assert!(
-        (64..=concord_tsnet::BATCH).contains(&max_segs),
-        "expected cwnd to reach multi-segment GSO capped at BATCH, got max_segs={max_segs}"
+        (64..=super::GSO_MAX_SEGMENTS).contains(&max_segs),
+        "expected cwnd to reach multi-segment GSO capped at GSO_MAX_SEGMENTS, got max_segs={max_segs}"
     );
     assert_eq!(received, expected);
 }
@@ -417,7 +419,7 @@ async fn gso_outbound_queues_bound_in_flight_segments() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8084".parse().unwrap();
     let mut conn = wired
@@ -531,7 +533,7 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
             mtu: 1280,
             gso: true,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);
     let mut conns = Vec::new();
@@ -628,4 +630,479 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
         "outbound channel held {gso_in_channel} small-payload GSO frames, expected 1..=19 (~1.19 MiB cap)"
     );
     wired.driver.stop();
+}
+
+struct CountingRx {
+    wake: Arc<Notify>,
+    parks: Arc<AtomicUsize>,
+    wakeups: Arc<AtomicUsize>,
+}
+
+impl DirectRx for CountingRx {
+    fn open(&mut self) {}
+
+    fn close(&mut self) {}
+
+    fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+
+    fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        false
+    }
+
+    fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    fn prepare_park(&mut self) -> bool {
+        self.parks.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    fn unpark(&mut self) {
+        self.wakeups.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_stack_without_tcp_timers_stays_parked() {
+    let wake = Arc::new(Notify::new());
+    let parks = Arc::new(AtomicUsize::new(0));
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+        Some(Box::new(CountingRx {
+            wake: wake.clone(),
+            parks: parks.clone(),
+            wakeups: wakeups.clone(),
+        })),
+    );
+    yield_until(|| parks.load(Ordering::SeqCst) > 0).await;
+    let parked = wakeups.load(Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_secs(4 * 60 * 60)).await;
+    assert_eq!(wakeups.load(Ordering::SeqCst), parked);
+
+    wake.notify_one();
+    yield_until(|| wakeups.load(Ordering::SeqCst) > parked).await;
+    drop(wired);
+}
+
+/// Lets the driver run without moving the paused clock.
+async fn yield_until(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the driver never got there");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn try_inline_rx_never_blocks_on_lock_and_serializes_with_rx_return_teardown() {
+    use std::sync::{atomic::AtomicUsize, mpsc as std_mpsc};
+
+    struct BlockingDirectRx {
+        wake: Arc<Notify>,
+        entered: std_mpsc::SyncSender<()>,
+        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
+        closed: Arc<AtomicBool>,
+        inline_calls: Arc<AtomicUsize>,
+    }
+
+    impl DirectRx for BlockingDirectRx {
+        fn open(&mut self) {}
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            assert!(
+                !self.closed.load(Ordering::SeqCst),
+                "inline RX ran after DirectRx::close()"
+            );
+            self.inline_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.entered.send(());
+            let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let inline_calls = Arc::new(AtomicUsize::new(0));
+    let rx = Box::new(BlockingDirectRx {
+        wake: Arc::new(Notify::new()),
+        entered: entered_tx,
+        release: Arc::new(Mutex::new(release_rx)),
+        closed: closed.clone(),
+        inline_calls: inline_calls.clone(),
+    });
+    let tasks = crate::testing::test_tasks();
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &tasks,
+        Some(rx),
+    );
+
+    {
+        let _guard = lock(&wired.stack.inner);
+        let stack = wired.stack.clone();
+        let res = std::thread::spawn(move || stack.try_inline_rx())
+            .join()
+            .unwrap();
+        assert!(!res);
+        assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
+    }
+
+    let stack_for_inline = wired.stack.clone();
+    let calls_for_inline = inline_calls.clone();
+    let inline_thread = std::thread::spawn(move || {
+        loop {
+            let before = calls_for_inline.load(Ordering::SeqCst);
+            let consumed = stack_for_inline.try_inline_rx();
+            if calls_for_inline.load(Ordering::SeqCst) > before {
+                return consumed;
+            }
+            std::thread::yield_now();
+        }
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("inline RX did not enter try_drain_single within timeout");
+
+    wired.driver.stop();
+    let mut rx_return = wired.rx_return;
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        rx_return.try_recv().is_err(),
+        "rx_return must not deliver DirectRx while an inline drain is still in flight"
+    );
+    assert!(
+        !closed.load(Ordering::SeqCst),
+        "DirectRx::close() must not run while an inline drain holds stack.inner"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(!inline_thread.join().unwrap());
+    assert_eq!(inline_calls.load(Ordering::SeqCst), 1);
+
+    let returned = tokio::time::timeout(Duration::from_secs(2), rx_return)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(returned.is_some());
+    assert!(closed.load(Ordering::SeqCst));
+
+    assert!(!wired.stack.try_inline_rx());
+    assert_eq!(inline_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dropped_driver_future_closes_direct_rx_and_revokes_inline() {
+    struct CloseTracker {
+        wake: Arc<Notify>,
+        closed: Arc<AtomicBool>,
+        inline_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DirectRx for CloseTracker {
+        fn open(&mut self) {}
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            self.inline_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let inline_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (kept_stack, mut rx_return) = rt.block_on(async {
+        let tasks = crate::testing::test_tasks();
+        let wired = Stack::start_with_rx(
+            &StackConfig {
+                addrs: vec![ADDR.into()],
+                mtu: 1280,
+                gso: false,
+            },
+            &tasks,
+            Some(Box::new(CloseTracker {
+                wake: Arc::new(Notify::new()),
+                closed: closed.clone(),
+                inline_calls: inline_calls.clone(),
+            })),
+        );
+        tokio::task::yield_now().await;
+        (wired.stack, wired.rx_return)
+    });
+    drop(rt);
+    assert!(closed.load(Ordering::SeqCst));
+    assert!(rx_return.try_recv().unwrap().is_some());
+    assert!(!kept_stack.try_inline_rx());
+    assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
+    struct UnpolledTracker {
+        wake: Arc<Notify>,
+        closed: Arc<AtomicBool>,
+        inline_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DirectRx for UnpolledTracker {
+        fn open(&mut self) {}
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            self.inline_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let inline_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Return WITHOUT yielding so the spawned driver task is never polled even once.
+    let (kept_stack, driver, mut rx_return) = rt.block_on(async {
+        let tasks = crate::testing::test_tasks();
+        let wired = Stack::start_with_rx(
+            &StackConfig {
+                addrs: vec![ADDR.into()],
+                mtu: 1280,
+                gso: false,
+            },
+            &tasks,
+            Some(Box::new(UnpolledTracker {
+                wake: Arc::new(Notify::new()),
+                closed: closed.clone(),
+                inline_calls: inline_calls.clone(),
+            })),
+        );
+        (wired.stack, wired.driver, wired.rx_return)
+    });
+    assert!(!closed.load(Ordering::SeqCst));
+    assert!(!driver.is_finished());
+
+    drop(rt);
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "dropping an unpolled driver future must still close DirectRx"
+    );
+    assert!(
+        driver.is_finished(),
+        "dropping an unpolled driver future must publish finished after close/return"
+    );
+    assert!(rx_return.try_recv().unwrap().is_some());
+    assert!(!kept_stack.try_inline_rx());
+    assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() {
+    use std::sync::mpsc as std_mpsc;
+
+    struct PausingDrainRx {
+        wake: Arc<Notify>,
+        entered: std_mpsc::SyncSender<()>,
+        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl DirectRx for PausingDrainRx {
+        fn open(&mut self) {}
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
+            let _ = self.entered.try_send(());
+            let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
+        }
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let tasks = crate::testing::test_tasks();
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &tasks,
+        Some(Box::new(PausingDrainRx {
+            wake: Arc::new(Notify::new()),
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            closed: closed.clone(),
+        })),
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("driver did not enter drain_batches within timeout");
+
+    wired.driver.stop();
+    let mut rx_return = wired.rx_return;
+    assert!(
+        !wired.driver.wait_finished(Duration::from_millis(50)).await,
+        "wait_finished must time out while driver is still inside drain_batches"
+    );
+    assert!(rx_return.try_recv().is_err());
+    assert!(!closed.load(Ordering::SeqCst));
+    assert!(!wired.driver.is_finished());
+
+    release_tx.send(()).unwrap();
+    assert!(
+        wired.driver.wait_finished(Duration::from_secs(2)).await,
+        "wait_finished must resolve once drain_batches exits and Stopped::drop runs"
+    );
+    assert!(closed.load(Ordering::SeqCst));
+    assert!(wired.driver.is_finished());
+    assert!(rx_return.try_recv().unwrap().is_some());
+    assert!(!wired.stack.try_inline_rx());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
+    use std::sync::mpsc as std_mpsc;
+
+    struct PanickingDrainRx {
+        wake: Arc<Notify>,
+        entered: std_mpsc::SyncSender<()>,
+    }
+
+    impl DirectRx for PanickingDrainRx {
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
+            let _ = self.entered.try_send(());
+            panic!("simulated DirectRx panic during drain_batches");
+        }
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+    let tasks = crate::testing::test_tasks();
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &tasks,
+        Some(Box::new(PanickingDrainRx {
+            wake: Arc::new(Notify::new()),
+            entered: entered_tx,
+        })),
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("driver did not enter panicking drain_batches");
+
+    // wait_finished must resolve immediately to false (lost ownership) rather than reporting
+    // false success when drain_batches unwinds while DirectSlot::Draining is in place.
+    assert!(
+        !wired.driver.wait_finished(Duration::from_secs(2)).await,
+        "wait_finished must return false when DirectRx ownership is lost during drain panic"
+    );
+    assert!(wired.driver.is_finished());
+    let mut rx_return = wired.rx_return;
+    assert!(
+        matches!(
+            rx_return.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ),
+        "rx_return must be closed when drain_batches unwinds and drops return_tx"
+    );
+    assert!(!wired.stack.try_inline_rx());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
+    struct CloseTracker {
+        wake: Arc<Notify>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl DirectRx for CloseTracker {
+        fn open(&mut self) {}
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let tasks = crate::testing::test_tasks();
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &tasks,
+        Some(Box::new(CloseTracker {
+            wake: Arc::new(Notify::new()),
+            closed: closed.clone(),
+        })),
+    );
+    drop(wired.rx_return);
+
+    wired.driver.stop();
+    assert!(
+        !wired.driver.wait_finished(Duration::from_secs(2)).await,
+        "wait_finished must return false when rx_return receiver was already dropped"
+    );
+    assert!(closed.load(Ordering::SeqCst));
+    assert!(wired.driver.is_finished());
+    assert!(!wired.stack.try_inline_rx());
 }

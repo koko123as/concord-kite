@@ -18,6 +18,7 @@ pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
     } else {
         loop {
             let (packet, from) = tokio::select! {
+                biased;
                 () = cancel.cancelled() => break,
                 received = recv_packet(&*session.inner) => match received {
                     Ok(received) => received,
@@ -59,6 +60,7 @@ pub(super) async fn receive_batches(
 ) {
     loop {
         let took = tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
             took = poll_fn(|cx| take_batch(cx, inner, session, tracked, answered)) => took,
         };
@@ -84,6 +86,9 @@ pub(super) fn take_batch(
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
 ) -> Poll<Option<Vec<(PacketBuf, Address)>>> {
+    if tracked.record.is_closed() {
+        return Poll::Ready(None);
+    }
     RECEIVED.with_borrow_mut(|batch| {
         match session.inner.poll_recv_batch(cx, batch) {
             Poll::Pending => return Poll::Pending,
@@ -93,9 +98,12 @@ pub(super) fn take_batch(
             }
             Poll::Ready(Ok(())) => {}
         }
-        let reply = session.reply.load_full();
+        let reply = session.reply.load();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
+            if tracked.record.is_closed() {
+                return Poll::Ready(None);
+            }
             let from = arrived(
                 inner,
                 session,
@@ -105,7 +113,8 @@ pub(super) fn take_batch(
                 &Address::from(from),
             );
             if backlog.is_empty() {
-                match reply.poll_write_back(cx, payload, &from) {
+                let mut try_cx = Context::from_waker(std::task::Waker::noop());
+                match reply.poll_write_back(&mut try_cx, payload, &from) {
                     Poll::Ready(result) => {
                         if !delivered(result) {
                             session.end(ConnEnd::new(EndReason::Local));
@@ -136,23 +145,17 @@ pub(super) fn arrived(
     let now = inner.nat.now();
     session.last_active.store(now, Ordering::Relaxed);
     tracked.downloaded(len as u64);
-    answer_from(inner, session, answered, now, from)
+    answer_from(session, answered, now, from)
 }
 
 /// The address to answer the client from, keeping the flow it answers alive.
-fn answer_from(
-    inner: &Inner,
-    session: &Session,
-    answered: &mut Answered,
-    now: u32,
-    from: &Address,
-) -> Address {
+fn answer_from(session: &Session, answered: &mut Answered, now: u32, from: &Address) -> Address {
     let from = session.restored(from);
     let stale = answered
         .as_ref()
         .is_none_or(|(known, since, _)| *known != from || now != *since);
     if stale {
-        let flow = answered_flow(&inner.nat, session, &from);
+        let flow = answered_flow(session, &from);
         *answered = Some((from.clone(), now, flow));
     }
     if let Some((_, _, Some(flow))) = answered {
@@ -168,9 +171,20 @@ pub(super) async fn write_back(
     packet: &PacketBuf,
     from: &Address,
 ) -> bool {
-    let reply = session.reply.load_full();
-    let written = poll_fn(|cx| reply.poll_write_back(cx, packet.as_slice(), from));
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let reply = session.reply.load();
+    if let Poll::Ready(result) = reply.poll_write_back(
+        &mut Context::from_waker(std::task::Waker::noop()),
+        packet.as_slice(),
+        from,
+    ) {
+        return delivered(result);
+    }
+    let written = reply.write_back(packet.as_slice(), from);
     tokio::select! {
+        biased;
         () = cancel.cancelled() => false,
         result = written => delivered(result),
     }
@@ -187,23 +201,22 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
     }
 }
 
-/// The flow a reply from `from` is delivered for. A flow to a name is keyed by the
-/// name, so a session with one flow stands in for it.
-pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) -> Option<Arc<Flow>> {
+/// The flow a reply from `from` answers, read only from this session's own index.
+pub(super) fn answered_flow(session: &Session, from: &Address) -> Option<Arc<Flow>> {
     let id = FlowId {
         src: session.key.src,
         conn: session.key.conn,
         dst: from.clone(),
     };
-    if let Some(flow) = nat.flows.get(&id) {
-        return Some(flow.clone());
+    let guard = lock(&session.flows);
+    let flows = guard.as_ref()?;
+    if let Some(flow) = flows.get(&id) {
+        return flow.upgrade();
     }
-    let flows = lock(&session.flows);
-    let mut only = flows.iter();
-    match (only.next(), only.next()) {
-        (Some(id), None) => nat.flows.get(id).map(|flow| flow.clone()),
-        _ => None,
+    if flows.len() == 1 {
+        return flows.values().next().and_then(Weak::upgrade);
     }
+    None
 }
 
 /// Hands the session's receiving to its reply writer when the session receives in batches and
@@ -287,13 +300,7 @@ impl ReplySource for Adopted {
                 let mut answered = lock(&self.answered);
                 for (payload, from) in batch.iter() {
                     bytes += payload.len() as u64;
-                    let from = answer_from(
-                        &self.inner,
-                        session,
-                        &mut answered,
-                        now,
-                        &Address::from(from),
-                    );
+                    let from = answer_from(session, &mut answered, now, &Address::from(from));
                     if let Err(err) = out.put(payload, &from)
                         && !delivered(Err(err))
                     {

@@ -1,27 +1,125 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use concord_common::exchange_query::ExchangeQuery;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::{BoxStream, EventSink, Tasks};
+use concord_config::mitm::MitmDef;
+use concord_config::mitm::module::ModuleInput;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
-use crate::ca::{Authority, CaError, CertificateInfo};
+use crate::ca::{Authority, CaError, CertificateInfo, PreparedCa};
 use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
-use concord_config::mitm::MitmDef;
-use concord_config::mitm::module::ModuleInput;
-
 use crate::config::{
-    Applied, Config, ParseEnv, RawConfig, Validation, check, normalize_fingerprint,
+    Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, Validation, check_def_for,
+    normalize_fingerprint,
 };
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
-use crate::limits::Pressure;
+use crate::limits::{JqSlots, Limits, LimitsProfile, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
+use crate::rules::PreparedResources;
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::task::{ScriptOutput, ScriptRunError};
+
+/// Callback implemented by the engine's resource store so [`SnapshotPin`] releases pinned files
+/// once every candidate and live [`MitmEngine`] referencing them has been dropped.
+pub trait FilePinOwner: Send + Sync {
+    fn release_files(&self, files: &[String]);
+}
+
+struct EmptyPinOwner;
+
+impl FilePinOwner for EmptyPinOwner {
+    fn release_files(&self, _files: &[String]) {}
+}
+
+/// Concrete RAII handle keeping a set of resource filenames pinned on disk (and the owning
+/// directory lease alive) for the lifetime of a prepared candidate and its active [`MitmEngine`].
+pub struct SnapshotPin {
+    owner: Weak<dyn FilePinOwner>,
+    files: Vec<String>,
+    _lease: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl SnapshotPin {
+    pub fn empty() -> Arc<Self> {
+        Arc::new(Self {
+            owner: Weak::<EmptyPinOwner>::new(),
+            files: Vec::new(),
+            _lease: None,
+        })
+    }
+
+    pub fn new(owner: Weak<dyn FilePinOwner>, files: Vec<String>) -> Arc<Self> {
+        Self::new_with_lease(owner, files, None)
+    }
+
+    pub fn new_with_lease(
+        owner: Weak<dyn FilePinOwner>,
+        files: Vec<String>,
+        lease: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            files,
+            _lease: lease,
+        })
+    }
+
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        if !self.files.is_empty()
+            && let Some(owner) = self.owner.upgrade()
+        {
+            owner.release_files(&self.files);
+        }
+    }
+}
+
+/// Input to the single [`Mitm::prepare`] transition path. Construct via [`PrepareTarget::from_def`]
+/// so enable/disable branching has one owner and resolved [`Limits`] are supplied up front.
+pub enum PrepareTarget {
+    Disable,
+    Enable {
+        def: Box<MitmDef>,
+        limits: Limits,
+        trust: Arc<TrustStore>,
+        pin: Arc<SnapshotPin>,
+        inline_files: HashMap<String, Vec<u8>>,
+    },
+}
+
+impl PrepareTarget {
+    pub fn from_def(
+        def: MitmDef,
+        limits: Limits,
+        trust: Arc<TrustStore>,
+        pin: Arc<SnapshotPin>,
+        inline_files: HashMap<String, Vec<u8>>,
+    ) -> Self {
+        if def.enable {
+            PrepareTarget::Enable {
+                def: Box::new(def),
+                limits,
+                trust,
+                pin,
+                inline_files,
+            }
+        } else {
+            PrepareTarget::Disable
+        }
+    }
+}
 
 pub struct MitmEnv {
     pub home: Arc<HomeDir>,
@@ -31,23 +129,70 @@ pub struct MitmEnv {
     pub runtime: Option<Arc<dyn ScriptRuntime>>,
     /// Where scripts' notifications go.
     pub events: Arc<dyn EventSink>,
-    /// Where the engines of the sections applied before the next `apply_section` run.
+    /// Where the engines of the sections committed before the next `commit` run.
     pub tasks: Tasks,
+    /// Selects the platform default MITM memory profile (`Android` vs `Desktop`).
+    pub android: bool,
 }
 
 #[derive(Default)]
 struct State {
     running: bool,
-    applied: Option<Applied>,
+    applied: Option<Arc<Applied>>,
+}
+
+/// Error returned by [`Mitm::prepare`].
+#[derive(Debug, thiserror::Error)]
+pub enum PrepareError {
+    #[error("MITM prepare task aborted: {0}")]
+    Aborted(String),
+}
+
+/// A fully validated and compiled MITM section ready for atomic [`Mitm::commit`].
+/// Dropping a `PreparedMitm` without committing leaves the active engine, trust store, script
+/// cache, and pools completely untouched.
+pub struct PreparedMitm(PreparedKind);
+
+enum PreparedKind {
+    Disable,
+    KeepUnchanged {
+        applied: Arc<Applied>,
+        trust: Arc<TrustStore>,
+        pin: Arc<SnapshotPin>,
+    },
+    Enable {
+        compiled: Box<CompiledSection>,
+        trust: Arc<TrustStore>,
+        pin: Arc<SnapshotPin>,
+        prepared_ca: Option<Box<PreparedCa>>,
+    },
+}
+
+impl PreparedMitm {
+    pub fn disable() -> Self {
+        Self(PreparedKind::Disable)
+    }
+}
+
+/// Result of [`Mitm::commit`] / [`Mitm::close`]. Carries any retired engine or unused
+/// [`SnapshotPin`] out to the caller so pins are never dropped while holding an outer store lock.
+#[must_use]
+pub struct CommitOutcome {
+    pub errors: Vec<String>,
+    pub all_errors: Vec<String>,
+    _retired_engine: Option<Arc<MitmEngine>>,
+    _retired_pin: Option<Arc<SnapshotPin>>,
 }
 
 pub struct Mitm {
     #[cfg(feature = "script")]
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
+    profile: LimitsProfile,
     shared: Arc<Shared>,
-    tasks: Mutex<Tasks>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
+    #[cfg(test)]
+    read_hook: Mutex<Option<crate::rules::ResourceReadHook>>,
 }
 
 struct Router {
@@ -76,9 +221,57 @@ fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
     concord_common::sync::lock(mutex)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "blocking prepare step assembling single-read resources, candidate compilation, and CA"
+)]
+fn prepare_blocking(
+    def: MitmDef,
+    limits: Limits,
+    profile: LimitsProfile,
+    trust: Arc<TrustStore>,
+    pin: Arc<SnapshotPin>,
+    inline_files: HashMap<String, Vec<u8>>,
+    previous: Option<(Arc<Applied>, Arc<TrustStore>)>,
+    env: &ParseEnv,
+    authority: &Authority,
+) -> PreparedMitm {
+    let prepared = PreparedResources::read(&def, &env.resources, &inline_files);
+    if let Some((applied, prev_trust)) = previous
+        && Arc::ptr_eq(&prev_trust, &trust)
+        && applied.compiles_from(&def, env, &prepared)
+    {
+        return PreparedMitm(PreparedKind::KeepUnchanged {
+            applied,
+            trust,
+            pin,
+        });
+    }
+    let candidate =
+        PreparedCandidate::prepare_with_resolved(def, profile, Ok(limits), env, &prepared);
+    let compiled = candidate.compiled;
+    let prepared_ca = if compiled.config.enable && compiled.config.decrypt_tls {
+        authority
+            .prepare_ca_for(&compiled.config.ca_fingerprint)
+            .map(Box::new)
+    } else {
+        None
+    };
+    PreparedMitm(PreparedKind::Enable {
+        compiled: Box::new(compiled),
+        trust,
+        pin,
+        prepared_ca,
+    })
+}
+
 impl Mitm {
     pub fn new(env: MitmEnv) -> Mitm {
         let trust = Arc::new(ArcSwap::new(env.trust));
+        let profile = LimitsProfile::from_android(env.android);
+        let defaults = Limits::defaults_for(profile);
+        let script_pool =
+            ScriptPool::new(defaults.script_memory as usize, defaults.script_concurrency);
         #[cfg(feature = "script")]
         let quickjs = env
             .runtime
@@ -93,7 +286,7 @@ impl Mitm {
         let pressure = Arc::new(Pressure::default());
         let shared = Arc::new(Shared {
             authority: Arc::new(Authority::new(env.home)),
-            captures: CaptureStore::new(pressure.clone()),
+            captures: CaptureStore::new_for(pressure.clone(), profile),
             pressure,
             trust,
             dialer: env.dialer,
@@ -101,15 +294,31 @@ impl Mitm {
             clock: env.clock,
             events: env.events,
             trusted_ca: ArcSwapOption::empty(),
+            script_pool,
+            jq_slots: JqSlots::new(defaults.script_concurrency),
+            bodies: crate::body_pool::BodyPool::new(
+                usize::try_from(defaults.body_buffer).unwrap_or(1),
+            ),
         });
         Mitm {
             #[cfg(feature = "script")]
             quickjs,
+            profile,
             shared,
-            tasks: Mutex::new(env.tasks),
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
+            #[cfg(test)]
+            read_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resource_read_hook(&self, hook: Option<crate::rules::ResourceReadHook>) {
+        *concord_common::sync::lock(&self.read_hook) = hook;
+    }
+
+    pub fn current_trust(&self) -> Arc<TrustStore> {
+        self.shared.trust.load_full()
     }
 
     pub fn interceptor(&self) -> Arc<dyn ConnInterceptor> {
@@ -130,11 +339,15 @@ impl Mitm {
     }
 
     fn parse_env(&self) -> ParseEnv {
+        let resources = crate::rules::ResourceDir::new(
+            self.shared.authority.home().clone(),
+            self.shared.authority.resources_dir(),
+        );
+        #[cfg(test)]
+        let resources =
+            resources.with_read_hook(concord_common::sync::lock(&self.read_hook).clone());
         ParseEnv {
-            resources: crate::rules::ResourceDir::new(
-                self.shared.authority.home().clone(),
-                self.shared.authority.resources_dir(),
-            ),
+            resources,
             scripts: self.shared.scripts.clone(),
         }
     }
@@ -156,7 +369,7 @@ impl Mitm {
     }
 
     pub fn validate(&self, raw: &RawConfig) -> Validation {
-        check(raw, &self.parse_env())
+        check_def_for(&MitmDef::read(raw), &self.parse_env(), self.profile)
     }
 
     pub fn read_module(
@@ -168,78 +381,196 @@ impl Mitm {
         view_module(text, input, &self.parse_env(), &stored)
     }
 
-    /// Replaces the section, keeping the engine, its schedule and the tasks
-    /// under way while the section stays the same. Returns the lines that could
-    /// not be read.
-    pub fn apply(&self, raw: Option<RawConfig>) -> Vec<String> {
-        self.apply_def(raw.map(|raw| MitmDef::read(&raw)), true)
+    fn snapshot_applied(&self) -> Option<(Arc<Applied>, Arc<TrustStore>)> {
+        let state = lock(&self.state);
+        let applied = state.applied.clone()?;
+        let engine = self.current.load_full()?;
+        Some((applied, engine.trust_store()))
     }
 
-    /// As [Mitm::apply] for a profile's section, whose lines that cannot be read its load
-    /// reported: returns the lines that read but cannot be put in force. A new engine runs on
-    /// `tasks`, as do those [Mitm::apply] starts after it.
-    pub fn apply_section(&self, def: Option<MitmDef>, tasks: Tasks) -> Vec<String> {
-        *concord_common::sync::lock(&self.tasks) = tasks;
-        self.apply_def(def, false)
-    }
-
-    fn apply_def(&self, def: Option<MitmDef>, unread: bool) -> Vec<String> {
-        let mut state = lock(&self.state);
-        let previous = self.current.load_full();
-        let Some(def) = def.filter(|def| def.enable) else {
-            state.applied = None;
-            self.current.store(None);
-            self.shared.captures.clear();
-            if let Some(previous) = previous {
-                previous.stop();
-                previous.wind_down();
-            }
-            return Vec::new();
+    /// Validates limits, reads all referenced resources once, and compiles rules and scripts on a
+    /// blocking thread without mutating any live MITM state. Cancelling this future leaves the
+    /// active engine, trust store, script cache, and pools untouched.
+    pub async fn prepare(
+        &self,
+        target: PrepareTarget,
+        tasks: &Tasks,
+    ) -> Result<PreparedMitm, PrepareError> {
+        let PrepareTarget::Enable {
+            def,
+            limits,
+            trust,
+            pin,
+            inline_files,
+        } = target
+        else {
+            return Ok(PreparedMitm::disable());
         };
+        let def = *def;
+        let profile = self.profile;
+        let previous = self.snapshot_applied();
         let env = self.parse_env();
-        let kept = previous
-            .as_ref()
-            .filter(|previous| previous.trusts(&self.shared.trust.load()));
-        if let Some(previous) = kept
-            && let Some(applied) = &state.applied
-            && applied.compiles_from(&def, &env)
-        {
-            if state.running {
-                previous.notify(EVENT_PROFILE_RELOADED);
+        let authority = Arc::clone(&self.shared.authority);
+        tasks
+            .spawn_blocking(move || {
+                prepare_blocking(
+                    def,
+                    limits,
+                    profile,
+                    trust,
+                    pin,
+                    inline_files,
+                    previous,
+                    &env,
+                    &authority,
+                )
+            })
+            .await
+            .map_err(|err| PrepareError::Aborted(err.to_string()))
+    }
+
+    /// Atomically installs a prepared section (or disables MITM when given
+    /// [`PreparedMitm::disable`]). Callers serialize `prepare -> commit` externally; retired
+    /// engines and unused pins are returned so callers holding an outer resource lock can drop
+    /// them after unlocking.
+    pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> CommitOutcome {
+        let mut state = lock(&self.state);
+        match prepared.0 {
+            PreparedKind::Disable => self.disable_locked(&mut state),
+            PreparedKind::KeepUnchanged {
+                applied,
+                trust,
+                pin,
+            } => {
+                let previous = self.current.load_full();
+                let still_same_base = state
+                    .applied
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &applied))
+                    && previous
+                        .as_ref()
+                        .is_some_and(|previous| previous.trusts(&trust));
+                debug_assert!(
+                    still_same_base,
+                    "Mitm::prepare and Mitm::commit must be serialized by caller"
+                );
+                if !still_same_base {
+                    tracing::warn!(
+                        "[MITM] skipping stale unchanged commit; prepare/commit raced with another transition"
+                    );
+                    return CommitOutcome {
+                        errors: Vec::new(),
+                        all_errors: Vec::new(),
+                        _retired_engine: None,
+                        _retired_pin: Some(pin),
+                    };
+                }
+                if let Some(previous) = previous.as_ref()
+                    && state.running
+                {
+                    previous.notify(EVENT_PROFILE_RELOADED);
+                }
+                CommitOutcome {
+                    errors: applied.errors(false),
+                    all_errors: applied.errors(true),
+                    _retired_engine: None,
+                    _retired_pin: Some(pin),
+                }
             }
-            return applied.errors(unread);
-        }
-        let (config, applied) = Config::compile_applied(def, &env);
-        let errors = applied.errors(unread);
-        if let Some(previous) = kept
-            && previous.config().same(&config)
-        {
-            state.applied = Some(applied);
-            if state.running {
-                previous.notify(EVENT_PROFILE_RELOADED);
+            PreparedKind::Enable {
+                compiled,
+                trust,
+                pin,
+                prepared_ca,
+            } => {
+                let previous = self.current.load_full();
+                let CompiledSection {
+                    config,
+                    applied,
+                    newly_compiled,
+                } = *compiled;
+                self.shared.trust.store(trust.clone());
+                self.shared
+                    .scripts
+                    .commit_programs(newly_compiled, &config.rules.scripts);
+                let errors = applied.errors(false);
+                let all_errors = applied.errors(true);
+                let applied = Arc::new(applied);
+                if let Some(previous) = previous.as_ref().filter(|previous| previous.trusts(&trust))
+                    && previous.config().same(&config)
+                {
+                    self.shared
+                        .authority
+                        .install_prepared(prepared_ca.map(|ca| *ca));
+                    state.applied = Some(applied);
+                    if state.running {
+                        previous.notify(EVENT_PROFILE_RELOADED);
+                    }
+                    return CommitOutcome {
+                        errors,
+                        all_errors,
+                        _retired_engine: None,
+                        _retired_pin: Some(pin),
+                    };
+                }
+                state.applied = Some(applied);
+                let engine = Arc::new(MitmEngine::new(
+                    config,
+                    self.shared.clone(),
+                    trust,
+                    pin,
+                    prepared_ca.map(|ca| *ca),
+                    tasks,
+                ));
+                self.current.store(Some(engine.clone()));
+                if let Some(previous) = &previous {
+                    previous.stop();
+                    previous.wind_down();
+                }
+                if state.running {
+                    engine.start();
+                    engine.notify(if previous.is_some() {
+                        EVENT_PROFILE_RELOADED
+                    } else {
+                        EVENT_ENGINE_STARTED
+                    });
+                }
+                CommitOutcome {
+                    errors,
+                    all_errors,
+                    _retired_engine: previous,
+                    _retired_pin: None,
+                }
             }
-            return errors;
         }
-        state.applied = Some(applied);
-        let engine = Arc::new(MitmEngine::new(
-            config,
-            self.shared.clone(),
-            concord_common::sync::lock(&self.tasks).clone(),
-        ));
-        self.current.store(Some(engine.clone()));
-        if let Some(previous) = &previous {
+    }
+
+    /// Disables MITM, returning any retired engine so callers can drop it outside outer resource
+    /// locks.
+    pub fn close(&self) -> CommitOutcome {
+        let mut state = lock(&self.state);
+        self.disable_locked(&mut state)
+    }
+
+    fn disable_locked(&self, state: &mut State) -> CommitOutcome {
+        state.applied = None;
+        let previous = self.current.swap(None);
+        self.shared.captures.clear();
+        if let Some(previous) = previous.as_deref() {
             previous.stop();
             previous.wind_down();
         }
-        if state.running {
-            engine.start();
-            engine.notify(if previous.is_some() {
-                EVENT_PROFILE_RELOADED
-            } else {
-                EVENT_ENGINE_STARTED
-            });
+        CommitOutcome {
+            errors: Vec::new(),
+            all_errors: Vec::new(),
+            _retired_engine: previous,
+            _retired_pin: None,
         }
-        errors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_script_count(&self) -> usize {
+        self.shared.scripts.cached_count()
     }
 
     pub fn set_running(&self, running: bool) {
@@ -275,13 +606,16 @@ impl Mitm {
         engine.run_script(name).await
     }
 
-    /// Takes effect with the next `apply`: an engine keeps the store it was built with.
-    pub fn set_trust(&self, trust: Arc<TrustStore>) {
-        self.shared.trust.store(trust);
-    }
-
     pub fn set_capture(&self, on: bool) {
         self.shared.captures.set_capture(on);
+    }
+
+    pub fn capture_enabled(&self) -> bool {
+        self.shared.captures.is_on()
+    }
+
+    pub fn is_running(&self) -> bool {
+        lock(&self.state).running
     }
 
     /// What the `mitmTrustedCa` option of the API describes; `None` leaves the config's pin alone.
@@ -289,6 +623,10 @@ impl Mitm {
         self.shared
             .trusted_ca
             .store(fingerprint.map(|text| Arc::new(normalize_fingerprint(&text))));
+    }
+
+    pub fn trusted_ca_fingerprint(&self) -> Option<String> {
+        self.shared.trusted_ca.load_full().map(|v| (*v).clone())
     }
 
     pub fn exchanges(&self, connection: &str) -> ExchangeList {
@@ -320,6 +658,11 @@ impl Mitm {
         if self.shared.pressure.set(level) {
             self.shared.captures.shed();
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pressure_level(&self) -> u8 {
+        self.shared.pressure.level()
     }
 
     pub fn flush_scripts(&self) {

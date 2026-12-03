@@ -1,11 +1,19 @@
-use concord_common::{ClockOffset, Tasks};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use concord_common::serve::{ReloadOutcome, UdpEndpointService};
+use concord_common::{ClockOffset, PacketSession};
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
 
+use super::super::packets::{IdleSession, UDP_IDLE};
 use super::super::quic_testing::{Running, close_and_drain, tls_setup, unnamed_tls};
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
 use crate::server::{Carried, Keep};
+use crate::util::lock;
 
 mod masquerade;
 
@@ -15,7 +23,7 @@ fn home() -> Arc<HomeDir> {
 }
 
 fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let keep = Keep::Named("hy2-test".into());
     let carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
@@ -56,8 +64,8 @@ fn config(users: &[(&str, &str)]) -> Hysteria2Server {
     }
 }
 
-fn server(users: &[(&str, &str)]) -> Arc<Hysteria2> {
-    Arc::new(new_server(&config(users), &home()))
+fn server(users: &[(&str, &str)]) -> UdpEndpointService {
+    quic::endpoint(new_server(&config(users), &home()))
 }
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -114,6 +122,22 @@ async fn a_wrong_password_gets_the_404_and_no_tcp_is_served_before_authenticatio
 }
 
 #[tokio::test]
+async fn an_empty_username_authenticates_as_none_for_tcp_and_udp() {
+    let running = Running::start(server(&[("", "secret")]));
+    let conn = running.connect(b"h3").await;
+    let mut requests = h3(&conn).await;
+    assert_eq!(authenticate(&mut requests, "secret").await, AUTH_OK);
+    requests_tcp(&conn).await;
+    let opened = running.flows.wait_for(1).await;
+    assert_eq!(opened, [(Address::new("1.2.3.4", 80), None)]);
+
+    conn.send_datagram(datagram(9)).unwrap();
+    let packets = running.flows.datagrams(1).await;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(running.flows.udp_users(), [None]);
+}
+
+#[tokio::test]
 async fn a_header_block_over_the_limit_is_refused_from_its_length_and_the_connection_stays() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
@@ -135,10 +159,16 @@ async fn a_kept_port_takes_new_users_for_new_connections_and_keeps_open_ones() {
     let mut open_requests = h3(&open).await;
     assert_eq!(authenticate(&mut open_requests, "one").await, AUTH_OK);
 
-    running.current.send_replace(Current {
-        service: server(&[("bob", "two")]),
-        cx: running.cx.clone(),
-    });
+    assert_eq!(
+        running.reload(&server(&[("bob", "two")])),
+        ReloadOutcome::Applied,
+    );
+    let mut obfs_cfg = config(&[("bob", "two")]);
+    obfs_cfg.obfs = Hysteria2Obfs::Salamander("obfs-pw".into());
+    assert_eq!(
+        running.reload(&quic::endpoint(new_server(&obfs_cfg, &home()))),
+        ReloadOutcome::Rebind,
+    );
     requests_tcp(&open).await;
     let opened = running.flows.wait_for(1).await;
     assert_eq!(opened.first().unwrap().1.as_deref(), Some("alice"));
@@ -169,10 +199,12 @@ fn datagram(session: u32) -> Bytes {
 async fn an_idle_udp_session_ends_and_frees_its_id() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
-    let sessions = Arc::new(Sessions::<String>::default());
+    let sessions = Sessions::<String>::default();
     let (_, inbox) = sessions.register(|_| Some(7)).unwrap();
     tokio::time::pause();
-    let session = Session::new(7, Sender::new(7, conn, DEFAULT_UDP_MTU), inbox, &sessions);
+    let session = IdleSession::new(inbox, |idle| {
+        TimedSender(Sender::new(7, conn, DEFAULT_UDP_MTU), idle)
+    });
     let start = tokio::time::Instant::now();
     let mut buf = PacketBuf::take();
     let ended = std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)).await;
@@ -278,7 +310,7 @@ impl quinn::AsyncUdpSocket for ObservingSocket {
 )]
 #[tokio::test]
 async fn client_port_hopping_rotates_source_port_across_two_hops() {
-    use concord_common::{DialCx, Initiator, Tasks};
+    use concord_common::{DialCx, Initiator};
     use concord_config::{Capabilities, ProxyParse, parse_proxy};
     use quinn::Runtime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -299,7 +331,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
         }
     });
 
-    let service = server(&[("alice", "secret")]);
+    let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
     let raw_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = raw_udp.local_addr().unwrap();
     let seen_ports = Arc::new(Mutex::new(Vec::new()));
@@ -307,10 +339,10 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
         inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
         seen_ports: seen_ports.clone(),
     });
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
-        Some(service.config()),
+        Some(service.server_config(&())),
         wrapped,
         Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
     )
@@ -333,7 +365,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
                     src: incoming.remote_address(),
                     local: server_addr,
                 };
-                service.connection(incoming, peer, inbound_cx).await;
+                service.connection(incoming, peer, inbound_cx, ()).await;
             }
         }
     });
@@ -355,7 +387,10 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
     };
     let outbound = crate::build_outbound(
         &def,
-        &BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())),
+        &BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
     )
     .unwrap();
 
@@ -412,19 +447,18 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
 async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
     use std::net::Ipv6Addr;
 
-    use concord_common::Tasks;
     use quinn::Runtime;
 
     use super::super::quic_testing::Flows;
 
     for (rx_header, expect_brutal) in [("10000", true), ("0", false)] {
-        let service = server(&[("alice", "secret")]);
+        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let server_addr = raw_udp.local_addr().unwrap();
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(service.config()),
+            Some(service.server_config(&())),
             quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
             Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
         )
@@ -458,8 +492,8 @@ async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
                     peer,
                     cx: inbound_cx,
                     controllers,
-                    user: watch::channel(None).0,
-                    sessions: Arc::default(),
+                    auth: watch::channel(Auth::Pending).0,
+                    sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());
                 tokio::join!(
@@ -615,7 +649,6 @@ impl quinn::AsyncUdpSocket for NatIpSocket {
 async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use concord_common::Tasks;
     use quinn::Runtime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -639,7 +672,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             }
         });
 
-        let service = server(&[("alice", "secret")]);
+        let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let server_addr = raw_udp.local_addr().unwrap();
         let peer_ip = Arc::new(Mutex::new(None));
@@ -647,10 +680,10 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
             peer_ip: peer_ip.clone(),
         });
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
-            Some(service.config()),
+            Some(service.server_config(&())),
             wrapped,
             Arc::new(concord_quic::TrackedRuntime(tasks.clone())),
         )
@@ -685,8 +718,8 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
                     peer,
                     cx: inbound_cx,
                     controllers,
-                    user: watch::channel(None).0,
-                    sessions: Arc::default(),
+                    auth: watch::channel(Auth::Pending).0,
+                    sessions: Sessions::default(),
                 });
                 let _ = conn_tx.send(server_conn.clone());
                 tokio::join!(
@@ -818,7 +851,8 @@ fn socket_key_changes_with_gecko_and_realm_opts() {
         max_packet_size: 1100,
     };
     let gecko = new_server(&gecko_cfg, &home());
-    assert_ne!(base.socket_key(), gecko.socket_key());
+    assert!(base.same_socket(&new_server(&config(&[("bob", "other")]), &home())));
+    assert!(!base.same_socket(&gecko));
 
     let mut realm_cfg = gecko_cfg.clone();
     realm_cfg.realm = Some(Box::new(concord_config::listener::Hysteria2ServerRealm {
@@ -834,7 +868,7 @@ fn socket_key_changes_with_gecko_and_realm_opts() {
         proxy: String::new(),
     }));
     let with_realm = new_server(&realm_cfg, &home());
-    assert_ne!(gecko.socket_key(), with_realm.socket_key());
+    assert!(!gecko.same_socket(&with_realm));
 }
 
 #[test]
@@ -849,7 +883,7 @@ fn gecko_rejects_invalid_packet_size_range() {
         let home = home();
         let kept = Carried::default();
         let keep = Keep::Named(Arc::from("test"));
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let clock = Arc::new(concord_common::ClockOffset::default());
         let env = ServerEnv {
             home: &home,
@@ -866,4 +900,50 @@ fn gecko_rejects_invalid_packet_size_range() {
             .expect("invalid gecko range must fail");
         assert!(err.to_string().contains("gecko"), "{err}");
     }
+}
+
+#[tokio::test]
+async fn hysteria2_rejects_sing_mux_and_uot_over_real_endpoint() {
+    let running = Running::start(server(&[("alice", "pw")]));
+    let conn = running.connect(b"h3").await;
+    let mut reqs = h3(&conn).await;
+    assert_eq!(authenticate(&mut reqs, "pw").await, AUTH_OK);
+
+    let udp_dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+    let mut uot_v2 = vec![1u8];
+    crate::addr_codec::SOCKS
+        .write(&udp_dst, &mut uot_v2)
+        .unwrap();
+    uot_v2.extend_from_slice(&[0, 2, b'v', b'2']);
+    let mut uot_legacy = Vec::new();
+    crate::addr_codec::UOT
+        .write(&udp_dst, &mut uot_legacy)
+        .unwrap();
+    uot_legacy.extend_from_slice(&[0, 2, b'v', b'1']);
+
+    for (target, probe) in [
+        ("sp.mux.sing-box.arpa:444", &[0u8, 0][..]),
+        ("v1.mux.cool:0", b"no"),
+        ("sp.v2.udp-over-tcp.arpa:0", &uot_v2),
+        ("sp.udp-over-tcp.arpa:0", &uot_legacy),
+    ] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut wire = tcp_request(target);
+        wire.extend_from_slice(probe);
+        send.write_all(&wire).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+            .await
+            .expect("rejected stream did not close");
+        if let Ok(bytes) = res {
+            assert!(bytes.is_empty(), "rejected {target} sent {bytes:?}");
+        }
+    }
+    // Normal TCP dispatches; zero reserved TCP or UoT datagrams leaked.
+    let _ = requests_tcp(&conn).await;
+    let opened = running.flows.wait_for(1).await;
+    assert_eq!(
+        opened,
+        [(Address::new("1.2.3.4", 80), Some(Arc::from("alice")))]
+    );
+    assert!(running.flows.udp_users().is_empty());
 }

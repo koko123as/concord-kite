@@ -10,7 +10,8 @@ use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
 use crate::client::{
-    Client, ClientRef, Params, checked, decode, encode, with_random_id, with_timeout,
+    Client, ClientRef, Params, checked_with_id, decode, encode, timed_out, with_random_id,
+    with_timeout,
 };
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
@@ -21,7 +22,6 @@ const MAX_BODY: usize = 65_535;
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
-#[derive(Clone)]
 struct Session {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
@@ -125,37 +125,18 @@ impl Client for Doh3Client {
         let mut query = with_random_id(req);
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        with_timeout(async {
-            let mut reused = true;
-            loop {
-                let session = self
-                    .session
-                    .get(
-                        |session| session.conn.close_reason().is_none(),
-                        self.dial(cx),
-                    )
-                    .await?;
-                reused &= session.reused;
-                let answer = self
-                    .round_trip(session.value.requests, &bytes)
-                    .await
-                    .and_then(|resp| checked(&query, resp));
-                match answer {
-                    Ok(mut resp) => {
-                        resp.metadata.id = original;
-                        return Ok(resp);
-                    }
-                    Err(err) => {
-                        close(self.session.take());
-                        if !reused {
-                            return Err(err);
-                        }
-                        reused = false;
-                    }
-                }
-            }
-        })
-        .await
+        let mut resp = with_timeout(self.session.exchange(
+            |session| session.conn.close_reason().is_none(),
+            || self.dial(cx),
+            async |session| {
+                let answer = self.round_trip(session.requests.clone(), &bytes).await?;
+                checked_with_id(&query, answer)
+            },
+            close,
+        ))
+        .await?;
+        resp.metadata.id = original;
+        Ok(resp)
     }
 
     fn address(&self) -> String {
@@ -167,18 +148,19 @@ impl Client for Doh3Client {
     }
 }
 
-fn close(session: Option<Session>) {
+fn close(session: Option<Arc<Session>>) {
     if let Some(session) = session {
         session.conn.close(0u32.into(), b"");
     }
 }
 
 /// `prefer-h3`: the first answer decides, as mihomo's probe of QUIC against TLS does.
-/// A later failure of HTTP/3 falls back to the other transport for that query.
+/// A failure clears the cached choice so the next query probes again. HTTP/3 also
+/// falls back to HTTP/2 for the current query.
 pub(crate) struct PreferH3Client {
     h3: ClientRef,
     h2: ClientRef,
-    chosen: Mutex<Option<Choice>>,
+    choice: Mutex<Arc<Option<Choice>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,18 +174,14 @@ impl PreferH3Client {
         PreferH3Client {
             h3,
             h2,
-            chosen: Mutex::new(None),
+            choice: Mutex::new(Arc::new(None)),
         }
     }
 
-    fn chosen(&self) -> Option<Choice> {
-        *lock(&self.chosen)
-    }
-
-    fn choose(&self, choice: Choice) {
-        {
-            let mut slot = lock(&self.chosen);
-            slot.get_or_insert(choice);
+    fn replace_choice(&self, observed: &Arc<Option<Choice>>, next: Option<Choice>) {
+        let mut current = lock(&self.choice);
+        if Arc::ptr_eq(&current, observed) {
+            *current = Arc::new(next);
         }
     }
 }
@@ -211,45 +189,39 @@ impl PreferH3Client {
 #[async_trait]
 impl Client for PreferH3Client {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        match self.chosen() {
-            Some(Choice::H2) => self.h2.exchange(req, cx).await,
-            Some(Choice::H3) => match self.h3.exchange(req, cx).await {
-                Ok(resp) => Ok(resp),
-                Err(err) => {
+        let observed = lock(&self.choice).clone();
+        if let Some(chosen) = *observed {
+            let reply = match chosen {
+                Choice::H2 => tokio::time::timeout_at(cx.deadline, self.h2.exchange(req, cx))
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out())),
+                Choice::H3 => self.h3.exchange(req, cx).await,
+            };
+            if let Err(err) = &reply {
+                self.replace_choice(&observed, None);
+                if chosen == Choice::H3 {
                     tracing::debug!("{} fell back to HTTP/2 after {err}", self.h3.address());
-                    self.h2.exchange(req, cx).await
-                }
-            },
-            None => {
-                let h3 = self.h3.exchange(req, cx);
-                let h2 = self.h2.exchange(req, cx);
-                tokio::pin!(h3, h2);
-                tokio::select! {
-                    first = &mut h3 => match first {
-                        Ok(resp) => {
-                            self.choose(Choice::H3);
-                            Ok(resp)
-                        }
-                        Err(_) => {
-                            let resp = h2.await?;
-                            self.choose(Choice::H2);
-                            Ok(resp)
-                        }
-                    },
-                    first = &mut h2 => match first {
-                        Ok(resp) => {
-                            self.choose(Choice::H2);
-                            Ok(resp)
-                        }
-                        Err(_) => {
-                            let resp = h3.await?;
-                            self.choose(Choice::H3);
-                            Ok(resp)
-                        }
-                    },
+                    return self.h2.exchange(req, cx).await;
                 }
             }
+            return reply;
         }
+
+        let h3 = self.h3.exchange(req, cx);
+        let h2 = self.h2.exchange(req, cx);
+        tokio::pin!(h3, h2);
+        let (choice, reply) = tokio::select! {
+            first = &mut h3 => match first {
+                Ok(reply) => (Choice::H3, reply),
+                Err(_) => (Choice::H2, h2.await?),
+            },
+            first = &mut h2 => match first {
+                Ok(reply) => (Choice::H2, reply),
+                Err(_) => (Choice::H3, h3.await?),
+            },
+        };
+        self.replace_choice(&observed, Some(choice));
+        Ok(reply)
     }
 
     fn address(&self) -> String {
@@ -257,7 +229,9 @@ impl Client for PreferH3Client {
     }
 
     fn reset(&self) {
+        let mut choice = lock(&self.choice);
         self.h3.reset();
         self.h2.reset();
+        *choice = Arc::new(None);
     }
 }

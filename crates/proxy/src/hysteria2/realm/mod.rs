@@ -58,7 +58,7 @@ impl Realm {
                 alpn: vec!["http/1.1".to_string()],
             },
             ctx,
-            None,
+            false,
         )?;
         let connector = concord_tls::TlsConnector::new(options, ctx.trust.clone())?;
         Ok(Realm {
@@ -284,7 +284,14 @@ mod tests {
             stun_servers: stun.iter().map(ToString::to_string).collect(),
             ..Default::default()
         };
-        Realm::new(&opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+        Realm::new(
+            &opts,
+            &BuildCtx::new(
+                TrustStore::new(b"", Vec::new()),
+                crate::testing::test_tasks(),
+            ),
+        )
+        .unwrap()
     }
 
     async fn stun_responder() -> SocketAddr {

@@ -12,7 +12,6 @@ use crate::dialer::{Connector, Cx};
 use crate::shared_dial::SharedDial;
 
 const ALPN: &str = "doq";
-const MAX_RESPONSE: usize = 65_535;
 
 type Session = (quinn::Endpoint, quinn::Connection);
 
@@ -82,14 +81,20 @@ impl DoqClient {
         frame.extend_from_slice(query);
         send.write_all(&frame).await.map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
-        let body = recv
-            .read_to_end(MAX_RESPONSE + 2)
+        let mut head = [0u8; 2];
+        recv.read_exact(&mut head).await.map_err(io::Error::other)?;
+        let resp_len = usize::from(u16::from_be_bytes(head));
+        if resp_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty DoQ response",
+            ));
+        }
+        let mut payload = vec![0u8; resp_len];
+        recv.read_exact(&mut payload)
             .await
             .map_err(io::Error::other)?;
-        let payload = body
-            .get(2..)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DoQ response"))?;
-        decode(payload)
+        decode(&payload)
     }
 }
 
@@ -100,34 +105,15 @@ impl Client for DoqClient {
         let mut query = with_random_id(req);
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        with_timeout(async {
-            let mut reused = true;
-            loop {
-                let session = self
-                    .session
-                    .get(|(_, conn)| conn.close_reason().is_none(), self.dial(cx))
-                    .await?;
-                reused &= session.reused;
-                let (_, conn) = session.value;
-                let answer = Self::round_trip(&conn, &bytes)
-                    .await
-                    .and_then(|resp| checked(&query, resp));
-                match answer {
-                    Ok(mut resp) => {
-                        resp.metadata.id = original;
-                        return Ok(resp);
-                    }
-                    Err(err) => {
-                        close(self.session.take());
-                        if !reused {
-                            return Err(err);
-                        }
-                        reused = false;
-                    }
-                }
-            }
-        })
-        .await
+        let mut resp = with_timeout(self.session.exchange(
+            |(_, conn)| conn.close_reason().is_none(),
+            || self.dial(cx),
+            async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
+            close,
+        ))
+        .await?;
+        resp.metadata.id = original;
+        Ok(resp)
     }
 
     fn address(&self) -> String {
@@ -139,8 +125,8 @@ impl Client for DoqClient {
     }
 }
 
-fn close(session: Option<Session>) {
-    if let Some((_, conn)) = session {
-        conn.close(0u32.into(), b"");
+fn close(session: Option<Arc<Session>>) {
+    if let Some(session) = session {
+        session.1.close(0u32.into(), b"");
     }
 }

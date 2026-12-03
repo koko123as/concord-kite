@@ -13,8 +13,8 @@ use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, unread, user};
 use crate::addr_codec::VMESS;
 use crate::lazy::HeadFirst;
+use crate::v2ray::user_id;
 use crate::vless::{CMD_MUX, CMD_TCP, CMD_UDP, Decryption, FLOW_VISION, Vision};
-use crate::vmess::crypto::user_id;
 
 const VERSION: u8 = 0;
 /// The response header: the version and no addons, sent with the first reply bytes.
@@ -76,12 +76,18 @@ enum Flow {
     Vision,
 }
 
+enum Target {
+    Tcp(Address),
+    Udp(Address),
+    Mux,
+    Other(u8),
+}
+
 struct Request {
     id: [u8; 16],
     user: Option<Arc<str>>,
     flow: Flow,
-    command: u8,
-    dst: Address,
+    target: Target,
 }
 
 impl Vless {
@@ -93,16 +99,20 @@ impl Vless {
         io.read_exact(&mut id).await.ok()?;
         let mut addons = vec![0u8; usize::from(io.read_u8().await.ok()?)];
         io.read_exact(&mut addons).await.ok()?;
-        let flow = match addon_flow(&addons) {
+        let flow = match addon_flow(&addons)? {
             [] => Flow::Plain,
             flow if flow == FLOW_VISION.as_bytes() => Flow::Vision,
             _ => return None,
         };
         let command = io.read_u8().await.ok()?;
-        let dst = if command == CMD_MUX {
-            Address::new("v1.mux.cool", 0)
-        } else {
-            VMESS.read(io).await.ok()?
+        let target = match command {
+            CMD_MUX => Target::Mux,
+            CMD_TCP => Target::Tcp(VMESS.read(io).await.ok()?),
+            CMD_UDP => Target::Udp(VMESS.read(io).await.ok()?),
+            other => {
+                let _ = VMESS.read(io).await.ok()?;
+                Target::Other(other)
+            }
         };
         let account = self.users.get(&id)?;
         // `service.go:115-119`: a request without a flow is taken from any user.
@@ -113,40 +123,57 @@ impl Vless {
             id,
             user: account.name.clone(),
             flow,
-            command,
-            dst,
+            target,
         })
     }
 }
 
 fn relay(stream: BoxStream, request: Request, peer: Peer, cx: &Arc<InboundCx>, mux: &Mux) {
     let inbound = cx.inbound(InboundKind::Vless, peer.local, request.user);
-    match (request.command, request.flow) {
-        (CMD_TCP | CMD_MUX, _) => flows::tcp(stream, request.dst, inbound, peer, cx, mux),
-        (CMD_UDP, Flow::Plain) => flows::udp(stream, request.dst, inbound, peer, cx),
-        (CMD_UDP, Flow::Vision) => {
+    match (request.target, request.flow) {
+        (Target::Mux, _) => flows::mux_cool(stream, inbound, peer, cx, mux),
+        (Target::Tcp(dst), _) => flows::tcp(stream, dst, inbound, peer, cx, mux),
+        (Target::Udp(dst), Flow::Plain) => flows::udp(stream, dst, inbound, peer, cx),
+        (Target::Udp(_), Flow::Vision) => {
             tracing::debug!("{}: xtls-rprx-vision flow does not support UDP", cx.name);
         }
-        (command, _) => tracing::debug!("{}: VLESS command {command} is not served", cx.name),
+        (Target::Other(command), _) => {
+            tracing::debug!("{}: VLESS command {command} is not served", cx.name);
+        }
     }
 }
 
-/// The `flow` of the request's addons, protobuf field 1; any other field is skipped.
-fn addon_flow(mut addons: &[u8]) -> &[u8] {
-    while let [tag, rest @ ..] = addons {
-        let Some((&len, rest)) = rest.split_first() else {
-            return &[];
-        };
-        let len = usize::from(len);
-        let Some((value, rest)) = rest.split_at_checked(len) else {
-            return &[];
-        };
-        if *tag == 0x0a {
-            return value;
+fn read_uvarint(input: &mut &[u8]) -> Option<usize> {
+    let mut val = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        if byte < 0x80 {
+            if shift == 63 && byte > 1 {
+                return None;
+            }
+            return usize::try_from(val | (u64::from(byte) << shift)).ok();
         }
-        addons = rest;
+        val |= u64::from(byte & 0x7f) << shift;
     }
-    &[]
+    None
+}
+
+/// The `flow` of the request's addons (`sing-vmess` `vless/protocol.go:85-128`): only field 1
+/// (`0x0a`, Flow) and field 2 (`0x12`, Seed) with uvarint lengths are accepted.
+fn addon_flow(mut addons: &[u8]) -> Option<&[u8]> {
+    let mut flow: &[u8] = &[];
+    while let Some((&tag, mut rest)) = addons.split_first() {
+        let len = read_uvarint(&mut rest)?;
+        let (value, tail) = rest.split_at_checked(len)?;
+        match tag {
+            0x0a => flow = value,
+            0x12 => {}
+            _ => return None,
+        }
+        addons = tail;
+    }
+    Some(flow)
 }
 
 impl Vless {
@@ -204,8 +231,8 @@ impl Vless {
 }
 
 impl Conn for Vless {
-    fn mux(&self) -> &Arc<MuxServe> {
-        &self.mux
+    fn mux(&self) -> Mux {
+        Mux::sing_mux_uot(self.mux.clone())
     }
 
     fn handle(
@@ -268,10 +295,36 @@ mod tests {
     #[test]
     fn the_flow_is_read_from_the_addons() {
         let addons = [0x0a, 3, b'a', b'b', b'c', 0x12, 1, 9];
-        assert_eq!(addon_flow(&addons), b"abc");
-        assert_eq!(addon_flow(&[0x12, 1, 9, 0x0a, 1, b'x']), b"x");
-        assert_eq!(addon_flow(&[0x0a, 9]), b"");
-        assert_eq!(addon_flow(&[]), b"");
+        assert_eq!(addon_flow(&addons), Some(&b"abc"[..]));
+        assert_eq!(addon_flow(&[0x12, 1, 9, 0x0a, 1, b'x']), Some(&b"x"[..]));
+        assert_eq!(addon_flow(&[]), Some(&[][..]));
+
+        // 2-byte varint Seed (130 bytes) followed by Flow::Vision.
+        let mut long_seed = vec![0x12, 0x82, 0x01];
+        long_seed.extend_from_slice(&[0x5a; 130]);
+        long_seed.push(0x0a);
+        long_seed.push(u8::try_from(FLOW_VISION.len()).unwrap());
+        long_seed.extend_from_slice(FLOW_VISION.as_bytes());
+        assert_eq!(addon_flow(&long_seed), Some(FLOW_VISION.as_bytes()));
+
+        // Truncated length, unknown tag, trailing unknown tag, bad varint, 10th-byte overflow,
+        // and 10 continuation bytes are all rejected.
+        assert_eq!(addon_flow(&[0x0a, 9]), None);
+        assert_eq!(addon_flow(&[0x1a, 1, 0]), None);
+        assert_eq!(addon_flow(&[0x0a, 1, b'x', 0x1a, 0]), None);
+        assert_eq!(addon_flow(&[0x0a, 0x80]), None);
+        assert_eq!(
+            addon_flow(&[
+                0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02
+            ]),
+            None
+        );
+        assert_eq!(
+            addon_flow(&[
+                0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
+            ]),
+            None
+        );
     }
 
     const PLAIN: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -326,6 +379,32 @@ mod tests {
             taken(header("00000000-0000-0000-0000-000000000000", "")).await,
             None
         );
+
+        // Request with 2-byte-varint Seed + Vision succeeds; corrupt/unknown addons fail even for
+        // a plain user.
+        let mut with_seed = vec![VERSION];
+        with_seed.extend_from_slice(&user_id(VISION));
+        let mut addons = vec![0x12, 0x82, 0x01];
+        addons.extend_from_slice(&[0xaa; 130]);
+        addons.push(0x0a);
+        addons.push(u8::try_from(FLOW_VISION.len()).unwrap());
+        addons.extend_from_slice(FLOW_VISION.as_bytes());
+        with_seed.push(u8::try_from(addons.len()).unwrap());
+        with_seed.extend_from_slice(&addons);
+        with_seed.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+        assert_eq!(
+            taken(with_seed).await,
+            Some((Some("vic".into()), Flow::Vision))
+        );
+
+        for bad_addons in [&[0x0a, 9][..], &[0x1a, 1, 0][..]] {
+            let mut bad = vec![VERSION];
+            bad.extend_from_slice(&user_id(PLAIN));
+            bad.push(u8::try_from(bad_addons.len()).unwrap());
+            bad.extend_from_slice(bad_addons);
+            bad.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+            assert_eq!(taken(bad).await, None);
+        }
     }
 
     #[test]
@@ -365,13 +444,13 @@ mod tests {
             name: "in".into(),
             special: None,
             handler: Arc::new(NoopHandler),
-            tasks: concord_common::Tasks::default(),
+            tasks: crate::testing::test_tasks(),
         });
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
         };
-        let mux = Mux::new(&Arc::default());
+        let mux = Mux::sing_mux_uot(Arc::default());
         let (mut client, server_io) = tokio::io::duplex(4096);
         let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
         tokio::task::yield_now().await;
@@ -392,5 +471,78 @@ mod tests {
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.unwrap();
         assert!(got.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decryption_handshake_times_out_during_server_hello_pacing() {
+        use aws_lc_rs::agreement::{PrivateKey, X25519};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server key (RFC 7748 Alice private key) with a 20 s gap between two 35-byte segments.
+        let dec_priv = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let raw_priv: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(dec_priv)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pub_bytes = PrivateKey::from_private_key(&X25519, &raw_priv)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        let dec_pub = URL_SAFE_NO_PAD.encode(pub_bytes.as_ref());
+        let dec = format!(
+            "mlkem768x25519plus.native.600s.100-35-35.100-20000-20000.100-35-35.{dec_priv}"
+        );
+        let enc = format!("mlkem768x25519plus.native.1rtt.100-35-35.{dec_pub}");
+
+        let vless = Arc::new(server().with_decryption(Some(&dec)).unwrap());
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: crate::testing::test_tasks(),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4001".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mux = Mux::sing_mux_uot(Arc::default());
+        let (mut client_io, server_io) = tokio::io::duplex(8192);
+        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+
+        // Drive a real client 1-RTT handshake prefix so the server enters write_server_hello.
+        let (c_left, mut c_tap) = tokio::io::duplex(8192);
+        let client_driver = tokio::spawn(async move {
+            crate::vless::test_encrypt_handshake(&enc, Box::new(c_left)).await
+        });
+        let mut client_hello = vec![0u8; 16 + 32 + 18 + 1232 + 35];
+        c_tap.read_exact(&mut client_hello).await.unwrap();
+        client_driver.abort();
+
+        client_io.write_all(&client_hello).await.unwrap();
+        // Server writes & flushes segment 0 (1136 + 32 + 35 = 1203 bytes) before its 20 s gap.
+        let mut first_seg = vec![0u8; 1136 + 32 + 35];
+        client_io.read_exact(&mut first_seg).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "paced server hello must stay open before HANDSHAKE_TIMEOUT (15 s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("paced server hello must still time out at 15 s")
+            .unwrap();
+
+        // Outer timeout closes the stream before the 20 s gap completes; no trailing segment arrives.
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
     }
 }

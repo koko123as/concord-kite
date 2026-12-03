@@ -37,21 +37,37 @@ pub(crate) async fn on_parse_stack<T: Send + 'static>(
 }
 
 pub(crate) enum RuleSetSource {
-    Downloaded(Vec<u8>),
+    Downloaded(concord_group::Spilled),
     Local(Arc<HomeDir>, PathBuf),
 }
 
 pub(crate) async fn compile_rule_set(
     source: RuleSetSource,
-) -> Result<(Vec<u8>, concord_rules::CompiledRuleSet), Failure> {
-    on_parse_stack(move || {
-        let (bytes, allow_empty) = match source {
-            RuleSetSource::Downloaded(bytes) => (bytes, false),
-            RuleSetSource::Local(home, path) => (home.read(path).map_err(Failure::from)?, true),
-        };
-        let compiled =
-            concord_rules::compile_rule_set(&bytes, allow_empty).map_err(Failure::RuleSet)?;
-        Ok((bytes, compiled))
+) -> Result<
+    (
+        Option<concord_group::Spilled>,
+        concord_rules::CompiledRuleSet,
+    ),
+    Failure,
+> {
+    on_parse_stack(move || match source {
+        RuleSetSource::Downloaded(spilled) => {
+            let mapped = spilled
+                .bytes_bounded(concord_common::budget::DEFAULT_RESOURCE_LIMIT)
+                .map_err(Failure::from)?;
+            let compiled =
+                concord_rules::compile_rule_set(&mapped, false).map_err(Failure::RuleSet)?;
+            drop(mapped);
+            Ok((Some(spilled), compiled))
+        }
+        RuleSetSource::Local(home, path) => {
+            let bytes = home
+                .read_bounded(path, concord_common::budget::DEFAULT_RESOURCE_LIMIT)
+                .map_err(Failure::from)?;
+            let compiled =
+                concord_rules::compile_rule_set(&bytes, true).map_err(Failure::RuleSet)?;
+            Ok((None, compiled))
+        }
     })
     .await?
 }
@@ -61,10 +77,6 @@ pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Fail
         path: path.to_string(),
         source,
     })
-}
-
-pub async fn validate_config_bytes(bytes: Vec<u8>) -> Result<Option<String>, Failure> {
-    on_parse_stack(move || parse_raw(&bytes).err().map(|err| err.to_string())).await
 }
 
 pub async fn validate_config(scope: CallerScope, path: String) -> Result<Option<String>, Failure> {

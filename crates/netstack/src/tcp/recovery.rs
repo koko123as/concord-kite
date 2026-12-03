@@ -5,12 +5,18 @@ use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
 
 use super::rate::Acked;
-use super::{Event, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
+use super::{AckOutcome, Event, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
 
 const REO_PERSIST: u32 = 16;
 const MAX_REO_MULT: u32 = 255;
 
 impl Tcb {
+    /// Whether `ack` acknowledges data never sent; such a segment is dropped whole after an ACK
+    /// (RFC 793 p.72), and must not reach the socket inline either.
+    pub fn acks_unsent(&self, ack: u32) -> bool {
+        Seq(ack).gt(self.snd_nxt)
+    }
+
     fn update_window(&mut self, seq: Seq, ack: Seq, window: u32) -> bool {
         // The window counts from SEG.ACK, so an ACK that moves SND.UNA always brings its
         // window, even on a retransmission whose sequence is behind SND.WL1.
@@ -30,22 +36,27 @@ impl Tcb {
         changed
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "input's arguments plus receive payload fact and event"
+    )]
     pub(super) fn process_ack(
         &mut self,
         seg: &TcpSegment<'_>,
+        payload: super::RecvPayload<'_>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
         event: &mut Event,
-    ) {
-        let ack = Seq(seg.ack);
-        if ack.gt(self.snd_nxt) {
+    ) -> AckOutcome {
+        if self.acks_unsent(seg.ack) {
             self.ack_now = true;
-            return;
+            return AckOutcome::DropSegment;
         }
+        let ack = Seq(seg.ack);
         if ack.lt(self.snd_una) {
-            return;
+            return AckOutcome::Continue;
         }
         let window = u32::from(seg.window) << self.snd_shift;
         let window_changed = self.update_window(Seq(seg.seq), ack, window);
@@ -90,7 +101,7 @@ impl Tcb {
             self.backoff = 0;
             self.retries = 0;
             self.dupacks = 0;
-        } else if seg.payload.is_empty()
+        } else if payload.is_empty()
             && !window_changed
             && self.snd_una != self.snd_nxt
             && !seg.has(FLAG_FIN)
@@ -141,6 +152,7 @@ impl Tcb {
             self.arm_probe(now);
         }
         self.on_fin_acked(now, state, wakes, event);
+        AckOutcome::Continue
     }
 
     fn on_fin_acked(

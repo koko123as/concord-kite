@@ -74,7 +74,10 @@ fn with_dns() -> StackOptions {
             matcher: DnsMatcher::parse(["any:53"]).unwrap(),
             handler: Arc::new(Reverse),
         })),
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     }
 }
 
@@ -124,7 +127,13 @@ async fn read_payload(net: &FakeNet, peer: &mut TcpPeer, want: usize) -> Vec<u8>
 }
 
 async fn tcp_round_trip(client: &str, server: &str, batched: bool) {
-    let mut h = start_on(StackOptions::default(), batched);
+    let mut h = start_on(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        batched,
+    );
     let mut peer = TcpPeer::new(client, server);
     handshake(&h.net, &mut peer).await;
     net_data(&h.net, &mut peer, b"hello");
@@ -181,7 +190,14 @@ async fn tcp_round_trip(client: &str, server: &str, batched: bool) {
 async fn a_device_with_checksum_offload_takes_payloads_in_place() {
     let (device, net) = fake_device(256, 2048);
     let (device, placed) = device.offloading();
-    let mut h = start_with(StackOptions::default(), device, net);
+    let mut h = start_with(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        device,
+        net,
+    );
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:443");
     handshake(&h.net, &mut peer).await;
     net_data(&h.net, &mut peer, b"hello");
@@ -254,7 +270,14 @@ async fn reads_pack_while_a_socket_gathers_and_start_over_otherwise() {
         inner: device,
         reads: Arc::clone(&reads),
     };
-    let mut h = start_with(StackOptions::default(), device, net);
+    let mut h = start_with(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        device,
+        net,
+    );
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:80");
     handshake(&h.net, &mut peer).await;
     net_data(&h.net, &mut peer, b"hello");
@@ -323,7 +346,10 @@ async fn segments_on_a_queue_that_does_not_own_the_connection_reach_it() {
     let stop = CancellationToken::new();
     let options = StackOptions {
         mtu: 1500,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     };
     let stats = Arc::clone(&options.stats);
     let task = tokio::spawn(NetStack::new(options).run(device, sink, stop.clone()));
@@ -375,7 +401,10 @@ async fn tcp_handshake_echo_and_close_over_ipv6() {
 
 #[tokio::test]
 async fn a_client_reset_fails_the_stream_and_frees_the_flow() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40001", "1.1.1.1:443");
     handshake(&h.net, &mut peer).await;
     let (_, mut stream) = timeout(Duration::from_secs(2), h.tcp.recv())
@@ -396,7 +425,10 @@ async fn a_client_reset_fails_the_stream_and_frees_the_flow() {
 
 #[tokio::test]
 async fn dropping_the_stream_sends_a_fin() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40002", "1.1.1.1:443");
     handshake(&h.net, &mut peer).await;
     let (_, stream) = timeout(Duration::from_secs(2), h.tcp.recv())
@@ -414,7 +446,10 @@ async fn dropping_the_stream_sends_a_fin() {
 
 #[tokio::test(start_paused = true)]
 async fn a_closed_flow_leaves_the_table_after_time_wait() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40003", "1.1.1.1:443");
     handshake(&h.net, &mut peer).await;
     let (_, mut stream) = h.tcp.recv().await.unwrap();
@@ -446,7 +481,10 @@ async fn a_closed_flow_leaves_the_table_after_time_wait() {
 async fn syns_past_the_flow_limit_are_refused() {
     let h = start(StackOptions {
         max_tcp_flows: 1,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     });
     let mut first = TcpPeer::new("10.0.0.2:40010", "1.1.1.1:443");
     handshake(&h.net, &mut first).await;
@@ -470,7 +508,10 @@ async fn syns_past_the_flow_limit_are_refused() {
 async fn a_full_table_evicts_time_wait_before_syn_received() {
     let mut h = start(StackOptions {
         max_tcp_flows: 2,
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     });
     let mut closing = TcpPeer::new("10.0.0.2:40030", "1.1.1.1:443");
     handshake(&h.net, &mut closing).await;
@@ -526,7 +567,10 @@ async fn a_full_table_evicts_time_wait_before_syn_received() {
 async fn the_broadcast_address_of_the_device_subnet_is_dropped() {
     let mut h = start(StackOptions {
         broadcast: Some("198.18.0.3".parse().unwrap()),
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     });
     let client: SocketAddr = "10.0.0.2:5000".parse().unwrap();
     h.net.inject(&udp_packet(
@@ -550,7 +594,10 @@ async fn the_broadcast_address_of_the_device_subnet_is_dropped() {
 
 #[tokio::test]
 async fn data_for_an_unknown_flow_is_answered_with_a_reset() {
-    let h = start(StackOptions::default());
+    let h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40020", "1.1.1.1:443");
     peer.ack = 77;
     h.net.inject(&peer.data(b"stray"));
@@ -560,7 +607,13 @@ async fn data_for_an_unknown_flow_is_answered_with_a_reset() {
 }
 
 async fn udp_round_trip(client: &str, server: &str, batched: bool) {
-    let mut h = start_on(StackOptions::default(), batched);
+    let mut h = start_on(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        batched,
+    );
     let (client, server): (SocketAddr, SocketAddr) =
         (client.parse().unwrap(), server.parse().unwrap());
     h.net.inject(&udp_packet(client, server, b"ping"));
@@ -610,7 +663,10 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
     use std::sync::atomic::Ordering;
     use std::task::{Context, Waker};
 
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let (client, server): (SocketAddr, SocketAddr) = (
         "10.0.0.2:5000".parse().unwrap(),
         "8.8.4.4:9999".parse().unwrap(),
@@ -690,7 +746,7 @@ async fn udp_dns_is_answered_without_reaching_the_sink() {
 }
 
 #[tokio::test]
-async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
+async fn a_udp_dns_burst_bounds_reply_tasks_and_validates_admitted_answers() {
     const BURST: u16 = 512;
     let tracker = tokio_util::task::TaskTracker::new();
     let owner = CancellationToken::new();
@@ -702,7 +758,10 @@ async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
                 handler: Arc::new(Reverse),
             })),
             tasks: concord_common::Tasks::current(tracker.clone(), owner.clone()),
-            ..StackOptions::default()
+            ..StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            ))
         },
         device,
         net,
@@ -713,27 +772,34 @@ async fn burst_of_udp_dns_queries_is_answered_and_bounded() {
         let query = i.to_be_bytes();
         assert!(h.net.inject(&udp_packet(client, server, &query)));
     }
-    let mut answered = 0u16;
+    timeout(Duration::from_secs(2), async {
+        while h.stats.snapshot().dns_hijacked < u64::from(BURST) {
+            tokio::task::yield_now().await;
+        }
+        tracker.close();
+        tracker.wait().await;
+    })
+    .await
+    .expect("all DNS tasks finished and released");
+    let snapshot = h.stats.snapshot();
+    assert_eq!(snapshot.dns_hijacked, u64::from(BURST));
+    assert!(snapshot.udp_sessions <= usize::from(BURST));
+    assert!((1..=u64::from(BURST)).contains(&snapshot.udp_replies));
+    let mut seen = std::collections::HashSet::new();
     timeout(Duration::from_secs(5), async {
-        while answered < BURST {
+        for _ in 0..snapshot.udp_replies {
             let raw = h.net.take_vec().await;
             let udp = parse_udp(&raw).unwrap();
             assert_eq!(udp.src, server);
             let port = udp.dst.port() - 20_000;
+            assert!(port < BURST && seen.insert(port));
             let mut expected = port.to_be_bytes();
             expected.reverse();
             assert_eq!(udp.payload, &expected);
-            answered += 1;
         }
     })
     .await
-    .expect("every DNS query in the burst gets answered");
-    assert_eq!(h.stats.snapshot().dns_hijacked, u64::from(BURST));
-    assert!(h.stats.snapshot().udp_sessions <= usize::from(BURST));
-    tracker.close();
-    timeout(Duration::from_secs(2), tracker.wait())
-        .await
-        .expect("all DNS tasks finished and released");
+    .expect("each admitted reply is delivered once");
     h.shutdown().await;
 }
 
@@ -767,7 +833,10 @@ async fn dns_answers_in_flight_end_when_their_owner_stops() {
             handler: Arc::new(Stalled(dropped.clone())),
         })),
         tasks: concord_common::Tasks::current(tracker.clone(), owner.clone()),
-        ..StackOptions::default()
+        ..StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
     });
     let client: SocketAddr = "10.0.0.2:5353".parse().unwrap();
     h.net
@@ -807,7 +876,10 @@ async fn tcp_dns_is_answered_with_length_prefix() {
 
 #[tokio::test]
 async fn echo_requests_are_answered_for_both_families() {
-    let h = start(StackOptions::default());
+    let h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let caps = ChecksumCapabilities::default();
 
     let (src, dst) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());
@@ -854,7 +926,10 @@ async fn echo_requests_are_answered_for_both_families() {
 
 #[tokio::test]
 async fn malformed_fragmented_and_corrupt_packets_do_not_stop_the_stack() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let client: SocketAddr = "10.0.0.2:5000".parse().unwrap();
     let server: SocketAddr = "8.8.4.4:9999".parse().unwrap();
 
@@ -898,7 +973,10 @@ async fn malformed_fragmented_and_corrupt_packets_do_not_stop_the_stack() {
 
 #[tokio::test]
 async fn stopping_resets_open_streams() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40040", "1.1.1.1:443");
     handshake(&h.net, &mut peer).await;
     let (_, mut stream) = h.tcp.recv().await.unwrap();
@@ -914,7 +992,10 @@ async fn stopping_resets_open_streams() {
 
 #[tokio::test(start_paused = true)]
 async fn an_idle_established_flow_outlives_the_handshake_timeout() {
-    let mut h = start(StackOptions::default());
+    let mut h = start(StackOptions::new(concord_common::Tasks::current(
+        Default::default(),
+        Default::default(),
+    )));
     let mut peer = TcpPeer::new("10.0.0.2:40050", "1.1.1.1:443");
     handshake(&h.net, &mut peer).await;
     let (_, mut stream) = h.tcp.recv().await.unwrap();

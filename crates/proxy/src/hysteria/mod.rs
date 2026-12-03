@@ -117,9 +117,10 @@ impl Hysteria {
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy1Conn>> {
         self.current
             .offer(
+                cx,
                 &self.connecting,
                 Hy1Conn::alive,
-                || self.establish(cx),
+                async |cx| self.establish(cx).await,
                 |conn| conn.close(),
             )
             .await
@@ -322,7 +323,6 @@ pub(crate) fn build(
         },
         obfs,
         hop,
-        datagram_frame: Some(DATAGRAM_FRAME),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {

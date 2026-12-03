@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-mod addr_codec;
+pub(crate) use concord_common::addr_codec;
 mod anytls;
 mod build;
 pub mod builtin;
@@ -34,12 +34,12 @@ mod ss;
 mod ssh;
 mod ssr;
 pub mod stack;
-mod tailscale;
 mod tlsmap;
 mod trojan;
 mod tuic;
 mod uot;
 mod util;
+mod v2ray;
 mod vless;
 mod vmess;
 mod wireguard;

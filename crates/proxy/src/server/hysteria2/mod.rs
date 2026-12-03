@@ -11,66 +11,60 @@ mod tests;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
 use bytes::Bytes;
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf, PacketSession};
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
+use concord_common::{Address, InboundKind, PacketBuf};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{
-    BbrProfile, Brutal, CappedFrame, Inbox, ObfsSpec, QuicStream, Sessions, SwitchFactory,
-    bbr_factory, bbr_window,
+    BbrProfile, Brutal, ObfsSpec, QuicStream, SessionLimits, Sessions, SwitchFactory, bbr_factory,
+    bbr_window,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
 use tokio::sync::{mpsc, watch};
-use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use self::dispatch::{Dispatched, ForH3, Route, route};
 use self::masquerade::{H3Stream, Masquerade};
 use self::realm::RealmConfig;
 use super::certs::ServerCerts;
-use super::mux::{Mux, MuxServe};
-use super::quic::{self, QuicServer};
-use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets};
+use super::mux::Mux;
+use super::packets::{IdleSession, IdleTimer, UdpSender};
+use super::quic::{self, BoundSocket, QuicServer};
+use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
 use crate::hysteria2::udp::{HEADROOM, Sender};
-use crate::hysteria2::wire::{UdpMessage, padding, parse_udp, read_tcp_request, tcp_response};
+use crate::hysteria2::wire::{
+    MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
+};
 use crate::hysteria2::{
-    AUTH_OK, DATAGRAM_FRAME, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side,
-    transport, window,
+    AUTH_OK, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side, transport, window,
 };
 use crate::lazy::HeadFirst;
-use crate::util::{lock, parse_bps};
+use crate::util::parse_bps;
 
 /// quic-go's `http.DefaultMaxHeaderBytes`, which sing-quic's HTTP/3 server keeps
 /// (`http3/server.go:582-586`).
 const MAX_HEADER_BYTES: u64 = 1 << 20;
 
-/// How long a UDP session lasts without a datagram either way: sing-quic's `udpTimeout`
-/// (`hysteria2/service_packet.go:52`) as mihomo sets it (`listener/sing/sing.go:32`).
-const UDP_IDLE: Duration = Duration::from_secs(300);
-
 pub(super) struct Hysteria2 {
-    /// By password, the name `IN-USER` gives.
-    users: HashMap<String, Arc<str>>,
+    /// By password, the name `IN-USER` gives (`None` for an unnamed user).
+    users: HashMap<String, Option<Arc<str>>>,
     send_bps: u64,
     receive_bps: u64,
     ignore_client_bandwidth: bool,
     udp_mtu: usize,
     bbr: Arc<dyn ControllerFactory + Send + Sync>,
-    crypto: Arc<CappedFrame<QuicServerConfig>>,
+    crypto: Arc<QuicServerConfig>,
     stream_window: u64,
     conn_window: u64,
     obfs: ObfsSpec,
     realm: Option<Arc<RealmConfig>>,
     socket_key: u64,
-    mux: Arc<MuxServe>,
     masquerade: Masquerade,
     _certs: ServerCerts,
 }
@@ -111,7 +105,7 @@ impl Hysteria2 {
             users: server
                 .users
                 .iter()
-                .map(|(name, password)| (password.clone(), Arc::from(name.as_str())))
+                .map(|(name, password)| (password.clone(), user(name)))
                 .collect(),
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
@@ -124,7 +118,7 @@ impl Hysteria2 {
                 BbrProfile::parse(&server.bbr_profile),
                 bbr_window(server.cwnd),
             ),
-            crypto: Arc::new(CappedFrame::new(Arc::new(crypto), DATAGRAM_FRAME)),
+            crypto: Arc::new(crypto),
             stream_window: window(
                 server.initial_stream_window,
                 server.max_stream_window,
@@ -138,7 +132,6 @@ impl Hysteria2 {
             obfs,
             realm,
             socket_key: key.finish(),
-            mux: MuxServe::new(&server.mux),
             masquerade: Masquerade::new(server.masquerade.as_ref(), env.home)?,
             _certs: tls.certs,
         })
@@ -190,39 +183,32 @@ impl Hysteria2 {
     }
 }
 
-impl QuicService for Hysteria2 {
-    fn run(
-        self: Arc<Self>,
-        socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture> {
-        quic::run(self, socket, current)
-    }
-
-    fn socket_key(&self) -> u64 {
-        self.socket_key
-    }
-}
-
 impl QuicServer for Hysteria2 {
-    fn config(&self) -> quinn::ServerConfig {
-        self.connection_config(None)
-    }
+    type SocketState = ();
 
     fn obfs(&self) -> &ObfsSpec {
         &self.obfs
     }
 
-    fn wrap_raw(
+    fn same_socket(&self, next: &Self) -> bool {
+        self.socket_key == next.socket_key
+    }
+
+    fn bind_socket(
         &self,
         raw: Arc<dyn AsyncUdpSocket>,
         cx: &Arc<InboundCx>,
         stop: CancellationToken,
-    ) -> Arc<dyn AsyncUdpSocket> {
-        match &self.realm {
+    ) -> BoundSocket<()> {
+        let socket = match &self.realm {
             Some(realm) => realm.start(raw, cx, stop),
             None => raw,
-        }
+        };
+        BoundSocket::plain(socket)
+    }
+
+    fn server_config(&self, _state: &()) -> quinn::ServerConfig {
+        self.connection_config(None)
     }
 
     fn connection(
@@ -230,6 +216,7 @@ impl QuicServer for Hysteria2 {
         incoming: Incoming,
         peer: Peer,
         cx: Arc<InboundCx>,
+        _state: (),
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
@@ -247,11 +234,14 @@ impl QuicServer for Hysteria2 {
                 peer,
                 cx,
                 controllers,
-                user: watch::channel(None).0,
-                sessions: Arc::default(),
+                auth: watch::channel(Auth::Pending).0,
+                sessions: Sessions::new(SessionLimits {
+                    max_packet_bytes: MAX_UDP,
+                    ..SessionLimits::default()
+                }),
             });
             tokio::join!(conn.http(for_h3), conn.streams(routed), conn.datagrams());
-            conn.sessions.clear();
+            conn.sessions.close();
         })
     }
 }
@@ -262,6 +252,21 @@ enum Pace {
     Bbr,
 }
 
+#[derive(Clone)]
+enum Auth {
+    Pending,
+    Authed(Option<Arc<str>>),
+}
+
+impl Auth {
+    fn user(&self) -> Option<Option<Arc<str>>> {
+        match self {
+            Self::Pending => None,
+            Self::Authed(user) => Some(user.clone()),
+        }
+    }
+}
+
 /// One client connection: sing-quic's `serverSession`.
 struct Conn {
     server: Arc<Hysteria2>,
@@ -269,14 +274,18 @@ struct Conn {
     peer: Peer,
     cx: Arc<InboundCx>,
     controllers: Arc<SwitchFactory>,
-    /// The name of the user the connection authenticated as; the first stands.
-    user: watch::Sender<Option<Arc<str>>>,
-    sessions: Arc<Sessions<String>>,
+    /// Whether and as whom the connection authenticated; the first stands.
+    auth: watch::Sender<Auth>,
+    sessions: Sessions<String>,
 }
 
 impl Conn {
-    fn user(&self) -> Option<Arc<str>> {
-        self.user.borrow().clone()
+    fn is_authed(&self) -> bool {
+        self.authed_user().is_some()
+    }
+
+    fn authed_user(&self) -> Option<Option<Arc<str>>> {
+        self.auth.borrow().user()
     }
 
     /// Serves HTTP/3 until it ends, which ends the connection, as `ServeQUICConn` returning
@@ -297,7 +306,7 @@ impl Conn {
                         conn.answer(request, stream).await;
                     }
                 };
-                if self.user().is_some() {
+                if self.is_authed() {
                     self.cx.tasks.spawn(request);
                 } else {
                     request.await;
@@ -354,7 +363,7 @@ impl Conn {
     fn authenticate(&self, request: &http::Request<()>) -> Option<String> {
         let server = &self.server;
         let leave_to_bbr = server.receive_bps == 0 && server.ignore_client_bandwidth;
-        if self.user().is_some() {
+        if self.is_authed() {
             return Some(server.rx_header(leave_to_bbr));
         }
         let header = |name: &str| {
@@ -362,7 +371,7 @@ impl Conn {
             std::str::from_utf8(value.as_bytes()).ok()
         };
         let user = server.users.get(header("Hysteria-Auth")?)?;
-        self.user.send_replace(Some(user.clone()));
+        self.auth.send_replace(Auth::Authed(user.clone()));
         let rx = header("Hysteria-CC-RX")
             .and_then(|rx| rx.parse::<u64>().ok())
             .unwrap_or(0);
@@ -398,7 +407,7 @@ impl Conn {
     /// A TCP request, which only an authenticated connection may make. The answer goes out
     /// with the first data back, as sing-quic's `serverConn` writes it.
     async fn tcp(self: Arc<Self>, send: quinn::SendStream, mut recv: quinn::RecvStream) {
-        let Some(user) = self.user() else {
+        let Some(user) = self.authed_user() else {
             return;
         };
         let request = bounded(async { read_tcp_request(&mut recv).await.ok() });
@@ -407,7 +416,7 @@ impl Conn {
         };
         let inbound = self
             .cx
-            .inbound(InboundKind::Hysteria2, self.peer.local, Some(user));
+            .inbound(InboundKind::Hysteria2, self.peer.local, user);
         let stream = HeadFirst::new(QuicStream::new(send, recv, Box::new(())), tcp_response());
         flows::tcp(
             Box::new(stream),
@@ -415,7 +424,7 @@ impl Conn {
             inbound,
             self.peer,
             &self.cx,
-            &Mux::new(&self.server.mux),
+            &Mux::None,
         );
     }
 
@@ -423,9 +432,9 @@ impl Conn {
     /// closes the connection, as in sing-quic's `loopMessages`.
     async fn datagrams(self: &Arc<Self>) {
         let authed = async {
-            let mut user = self.user.subscribe();
-            let user = user.wait_for(Option::is_some).await.ok()?;
-            user.clone()
+            let mut auth = self.auth.subscribe();
+            let auth = auth.wait_for(|state| state.user().is_some()).await.ok()?;
+            auth.user()
         };
         let user = tokio::select! {
             user = authed => user,
@@ -444,18 +453,18 @@ impl Conn {
     }
 
     /// Hands a datagram to its session, which the first datagram of it opens.
-    fn relay(self: &Arc<Self>, message: UdpMessage, user: &Arc<str>) {
+    fn relay(self: &Arc<Self>, message: UdpMessage, user: &Option<Arc<str>>) {
         let id = message.session;
-        if let Some((_, inbox)) = self.sessions.register(|taken| (!taken(id)).then_some(id)) {
-            let session = Arc::new(Session::new(
-                id,
-                Sender::new(id, self.conn.clone(), self.server.udp_mtu),
-                inbox,
-                &self.sessions,
-            ));
-            let inbound =
-                self.cx
-                    .inbound(InboundKind::Hysteria2, self.peer.local, Some(user.clone()));
+        if let Some((_, inbox)) = self.sessions.register(|_| Some(id)) {
+            let session = Arc::new(IdleSession::new(inbox, |idle| {
+                TimedSender(
+                    Sender::new(id, self.conn.clone(), self.server.udp_mtu),
+                    idle,
+                )
+            }));
+            let inbound = self
+                .cx
+                .inbound(InboundKind::Hysteria2, self.peer.local, user.clone());
             self.cx.tasks.spawn(packets::serve_session(
                 session,
                 inbound,
@@ -468,72 +477,23 @@ impl Conn {
     }
 }
 
-/// The datagrams of one session id. It ends once idle, and the next datagram with its id
-/// opens a new one.
-struct Session {
-    id: u32,
-    sender: Sender,
-    inbox: Mutex<Inbox>,
-    idle: Mutex<Pin<Box<Sleep>>>,
-    sessions: Weak<Sessions<String>>,
-    closed: AtomicBool,
-}
+pub(super) struct TimedSender(pub(super) Sender, pub(super) IdleTimer);
 
-impl Session {
-    fn new(id: u32, sender: Sender, inbox: Inbox, sessions: &Arc<Sessions<String>>) -> Self {
-        Session {
-            id,
-            sender,
-            inbox: Mutex::new(inbox),
-            idle: Mutex::new(Box::pin(tokio::time::sleep(UDP_IDLE))),
-            sessions: Arc::downgrade(sessions),
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    fn touch(&self) {
-        lock(&self.idle)
-            .as_mut()
-            .reset(tokio::time::Instant::now() + UDP_IDLE);
-    }
-}
-
-impl PacketSession for Session {
+impl UdpSender for TimedSender {
     fn poll_send(
         &self,
         _cx: &mut Context<'_>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        let res = Sender::send(&self.0, pkt, dst);
+        if res.is_ok() {
+            self.1.touch();
         }
-        self.touch();
-        Poll::Ready(self.sender.send(pkt, dst))
-    }
-
-    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match lock(&self.inbox).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                self.touch();
-                buf.extend_from_slice(&data);
-                return Poll::Ready(Ok(from));
-            }
-            Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => {}
-        }
-        ready!(lock(&self.idle).as_mut().poll(cx));
-        if let Some(sessions) = self.sessions.upgrade() {
-            sessions.remove(self.id);
-        }
-        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+        Poll::Ready(res)
     }
 
     fn headroom(&self) -> usize {
         HEADROOM
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
     }
 }

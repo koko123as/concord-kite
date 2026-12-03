@@ -50,6 +50,10 @@ const SAMPLES: &[(&str, &str)] = &[
     ("global-ua", "global-ua: sample/1.0"),
     ("geo-auto-update", "geo-auto-update: true"),
     ("geo-update-interval", "geo-update-interval: 48"),
+    ("memory-watchdog", "memory-watchdog: true"),
+    ("memory-limit", "memory-limit: 104857600"),
+    ("memory-safety-margin", "memory-safety-margin: 5242880"),
+    ("memory-report-only", "memory-report-only: true"),
     ("external-controller", "external-controller: 127.0.0.1:9090"),
     ("secret", "secret: sample"),
     (
@@ -253,52 +257,56 @@ const SAMPLES: &[(&str, &str)] = &[
         "geox-url.geosite",
         "geox-url: {geosite: \"https://a.test/s.dat\"}",
     ),
-    ("mesh", "mesh: {tailscale: {}}"),
-    // Compared with the empty section the keys beneath it share as their baseline.
-    ("mesh.tailscale", "mesh: {tailscale: {hostname: laptop}}"),
+    ("mesh", "mesh: {tailscale: {enable: true}}"),
+    // Compared with the enabled section the keys beneath it share as their baseline.
+    (
+        "mesh.tailscale",
+        "mesh: {tailscale: {enable: true, hostname: laptop}}",
+    ),
+    ("mesh.tailscale.enable", "mesh: {tailscale: {enable: true}}"),
     (
         "mesh.tailscale.hostname",
-        "mesh: {tailscale: {hostname: laptop}}",
+        "mesh: {tailscale: {enable: true, hostname: laptop}}",
     ),
     (
         "mesh.tailscale.auth-key",
-        "mesh: {tailscale: {auth-key: tskey-auth-sample}}",
+        "mesh: {tailscale: {enable: true, auth-key: tskey-auth-sample}}",
     ),
     (
         "mesh.tailscale.control-url",
-        "mesh: {tailscale: {control-url: \"https://a.test\"}}",
+        "mesh: {tailscale: {enable: true, control-url: \"https://a.test\"}}",
     ),
     (
         "mesh.tailscale.state-dir",
-        "mesh: {tailscale: {state-dir: ts}}",
+        "mesh: {tailscale: {enable: true, state-dir: ts}}",
     ),
     (
         "mesh.tailscale.ephemeral",
-        "mesh: {tailscale: {ephemeral: true}}",
+        "mesh: {tailscale: {enable: true, ephemeral: true}}",
     ),
     (
         "mesh.tailscale.accept-routes",
-        "mesh: {tailscale: {accept-routes: true}}",
+        "mesh: {tailscale: {enable: true, accept-routes: true}}",
     ),
     (
         "mesh.tailscale.exit-node",
-        "mesh: {tailscale: {exit-node: \"auto:any\"}}",
+        "mesh: {tailscale: {enable: true, exit-node: \"auto:any\"}}",
     ),
     (
         "mesh.tailscale.exit-node-allow-lan-access",
-        "mesh: {tailscale: {exit-node-allow-lan-access: true}}",
+        "mesh: {tailscale: {enable: true, exit-node-allow-lan-access: true}}",
     ),
     (
         "mesh.tailscale.dialer-proxy",
-        "mesh: {tailscale: {dialer-proxy: DIRECT}}",
+        "mesh: {tailscale: {enable: true, dialer-proxy: DIRECT}}",
     ),
     (
         "mesh.tailscale.interface-name",
-        "mesh: {tailscale: {interface-name: en9}}",
+        "mesh: {tailscale: {enable: true, interface-name: en9}}",
     ),
     (
         "mesh.tailscale.routing-mark",
-        "mesh: {tailscale: {routing-mark: 6666}}",
+        "mesh: {tailscale: {enable: true, routing-mark: 6666}}",
     ),
     ("profile.store-selected", "profile: {store-selected: false}"),
     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
@@ -317,7 +325,8 @@ const BASELINES: &[(&str, &str)] = &[
         "dns: {proxy-server-nameserver: [\"8.8.8.8\"]}",
     ),
     ("sniffer.port-whitelist", "sniffer: {sniffing: [tls]}"),
-    ("mesh.tailscale", "mesh: {tailscale: {}}"),
+    ("mesh.tailscale.enable", ""),
+    ("mesh.tailscale", "mesh: {tailscale: {enable: true}}"),
 ];
 
 fn baseline(path: &str) -> &'static str {

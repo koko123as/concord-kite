@@ -10,6 +10,7 @@ use crate::wire::{
 };
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
+mod acceptance;
 mod timers;
 mod zero_window;
 
@@ -176,7 +177,7 @@ async fn waiting_connections_all_send_when_passes_without_room_alternate_with_pa
 }
 
 #[derive(Default)]
-struct Wire {
+pub(crate) struct Wire {
     packets: Vec<Vec<u8>>,
     limit: Option<usize>,
     segment_limit: usize,

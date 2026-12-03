@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -24,10 +23,12 @@ import (
 	"unsafe"
 
 	"github.com/metacubex/tailscale/envknob"
+	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/ipn/store/mem"
+	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/tsnet"
-	"github.com/metacubex/tailscale/types/dnstype"
 	"github.com/metacubex/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -74,10 +75,16 @@ type node struct {
 	stopping          bool
 	links             sync.WaitGroup
 	linkChanges       atomic.Int64
+	trafficBusy       atomic.Bool
 	// digestDue holds at most one request to read the tailnet again; see netmap.go.
 	digestDue chan struct{}
-	// own is what the last digest says the resolver answers by itself.
-	own atomic.Pointer[ownNames]
+	// effectiveDNS is the last DNS configuration installed on dns.Manager.
+	effectiveDNS atomic.Pointer[dns.Config]
+	// Optional local-backend hooks populated only by ctstest harnesses; nil in production.
+	statusReader func(context.Context) (*ipnstate.Status, *ipn.Prefs, error)
+	dnsMgr       *dns.Manager
+	editExitNode func(context.Context, string) error
+	closeBackend func()
 }
 
 var (
@@ -212,6 +219,9 @@ func (n *node) exitNodeByIP() bool {
 func (n *node) applyExitNodeIP() error {
 	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 	defer cancel()
+	if n.editExitNode != nil {
+		return n.editExitNode(ctx, n.cfg.ExitNode)
+	}
 	return n.setExitNodeIP(ctx, n.cfg.ExitNode)
 }
 
@@ -363,6 +373,18 @@ func (n *node) finishStart(ok bool) {
 	close(n.startDone)
 }
 
+func resolveHostname(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if host, err := hostinfo.Hostname(); err == nil {
+		if label := dnsname.FirstLabel(host); label != "" {
+			return label
+		}
+	}
+	return ""
+}
+
 func (n *node) run() {
 	defer n.wg.Done()
 	if n.ctx.Err() != nil {
@@ -370,6 +392,11 @@ func (n *node) run() {
 		return
 	}
 	err := n.server.Start()
+	if err == nil && n.cfg.Netmap {
+		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
+			n.attachDNSConfigHook(manager)
+		}
+	}
 	n.finishStart(err == nil)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "start: "+err.Error())
@@ -406,7 +433,7 @@ func (n *node) run() {
 		n.wg.Add(1)
 		go n.digestLoop()
 	}
-	exitPending := n.exitNodeByIP()
+	exitPending := !n.cfg.Netmap && n.exitNodeByIP()
 	var tracker addrsTracker
 	for {
 		msg, err := watcher.Next()
@@ -426,25 +453,24 @@ func (n *node) run() {
 		if msg.State != nil {
 			n.emit(C.CTS_EVENT_STATE, msg.State.String())
 		}
-		n.digestChanged()
 		act := tracker.onNotify(msg.State)
 		if act.startLogin {
 			n.startLoginInteractive(lc.StartLoginInteractive)
 		}
-		if !act.checkAddrs {
-			continue
-		}
-		v4, v6 := n.server.TailscaleIPs()
-		if addrs, emit := tracker.onAddrs(v4, v6); emit {
-			text, _ := json.Marshal(addrs)
-			n.emit(C.CTS_EVENT_ADDRS, string(text))
-		}
-		if exitPending {
-			exitPending = false
-			if err := n.applyExitNodeIP(); err != nil {
-				n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+		if act.checkAddrs {
+			if exitPending {
+				exitPending = false
+				if err := n.applyExitNodeIP(); err != nil {
+					n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+				}
+			}
+			v4, v6 := n.server.TailscaleIPs()
+			if addrs, emit := tracker.onAddrs(v4, v6); emit {
+				text, _ := json.Marshal(addrs)
+				n.emit(C.CTS_EVENT_ADDRS, string(text))
 			}
 		}
+		n.digestChanged()
 	}
 }
 
@@ -456,6 +482,13 @@ func lookup(h C.int64_t) *node {
 
 //export cts_abi_version
 func cts_abi_version() C.int32_t { return C.CTS_ABI_VERSION }
+
+//export cts_rx_ring_layout
+func cts_rx_ring_layout(out *C.cts_rx_layout) {
+	if out != nil {
+		C.cts_fill_rx_layout(out)
+	}
+}
 
 func refuse(why string, out *C.char, outLen *C.size_t) C.int64_t {
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(out)), int(*outLen))
@@ -484,6 +517,10 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	n.tun = newPacketTun(cb, g, func(msg string) {
 		n.emit(C.CTS_EVENT_LOG, msg)
 	})
+	if n.tun == nil {
+		cancel()
+		return refuse("allocating RX ring failed", why, whyLen)
+	}
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
 		n.via = newVia(cb, g)
@@ -491,7 +528,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	}
 	n.server = &tsnet.Server{
 		Dir:                  cfg.StateDir,
-		Hostname:             cfg.Hostname,
+		Hostname:             resolveHostname(cfg.Hostname),
 		AuthKey:              cfg.AuthKey,
 		ControlURL:           cfg.ControlURL,
 		Ephemeral:            cfg.Ephemeral,
@@ -516,9 +553,42 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	nodesMu.Lock()
 	nodes[id] = n
 	nodesMu.Unlock()
-	n.wg.Add(1)
-	go n.run()
+	if !startTestNode(n) {
+		n.wg.Add(1)
+		go n.run()
+	}
 	return C.int64_t(id)
+}
+
+// cts_rx_ring_acquire acquires a second reference to the node's SPSC RX ring; Concord releases it
+// with cts_rx_ring_release when its consumer handle drops.
+//
+//export cts_rx_ring_acquire
+func cts_rx_ring_acquire(h C.int64_t) *C.cts_rx_ring {
+	n := lookup(h)
+	if n == nil {
+		return nil
+	}
+	return n.tun.acquireRxRing()
+}
+
+// cts_rx_ring_release drops one owner's reference to the ring, freeing its lazily allocated C
+// slot buffers once both Go and Rust have released it.
+//
+//export cts_rx_ring_release
+func cts_rx_ring_release(ring *C.cts_rx_ring) {
+	releaseRxRing(ring)
+}
+
+// cts_rx_space wakes a Go Write waiting for space in the RX ring.
+//
+//export cts_rx_space
+func cts_rx_space(h C.int64_t) {
+	n := lookup(h)
+	if n == nil {
+		return
+	}
+	n.tun.signalRxSpace()
 }
 
 // cts_send queues packets from Concord's stack for the tailnet and returns how many input packets
@@ -561,75 +631,38 @@ func cts_query_dns(h C.int64_t, id C.uint64_t, query *C.uint8_t, length C.size_t
 	return 0
 }
 
-// resolver is the part of tailscale's DNS manager a query goes through.
-type resolver interface {
-	Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error)
-}
-
-// forwarding is the part of the manager's resolver that tells where a name would be sent.
-type forwarding interface {
-	GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver
-}
-
-// splitRouted reports whether a split DNS route sends name to servers of its own. A name no
-// route holds gets the default resolvers, which are what the root gets; a route that names
-// the very same servers is taken for the default, and its names are not asked.
-func splitRouted(to forwarding, name string) bool {
-	fqdn, err := dnsname.ToFQDN(name)
-	if err != nil {
-		return false
-	}
-	servers := to.GetUpstreamResolvers(fqdn)
-	return len(servers) > 0 && !reflect.DeepEqual(servers, to.GetUpstreamResolvers("."))
-}
+type queryFunc func(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error)
 
 func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	<-n.startDone
 	if !n.started {
 		return nil, net.ErrClosed
 	}
-	manager, ok := n.server.Sys().DNSManager.GetOK()
-	if !ok {
-		return nil, errors.New("DNS manager not available")
+	manager := n.dnsMgr
+	if manager == nil {
+		var ok bool
+		manager, ok = n.server.Sys().DNSManager.GetOK()
+		if !ok {
+			return nil, errors.New("DNS manager not available")
+		}
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
 	defer cancel()
 	if !n.cfg.Netmap {
-		return askResolver(ctx, manager, raw, nil)
+		return askResolver(ctx, manager.Query, raw)
 	}
-	return askResolver(ctx, manager, raw, func(name string) bool {
-		return n.own.Load().holds(name) || splitRouted(manager.Resolver(), name)
-	})
+	return askResolver(ctx, manager.QueryTailnet, raw)
 }
 
-// askResolver asks as LocalBackend.QueryDNS does (ipn/ipnlocal/local.go:908), which the
-// LocalAPI reaches only for the record types it has a name for (ipn/localapi/localapi.go:1785):
-// the question goes to the manager as it came, whatever its type, so HTTPS records answer too.
-//
-// The manager sends a name it neither answers nor routes to the tailnet's default resolvers.
-// With `inside`, a name it does not hold never reaches the manager and does not exist, as
-// sing-box answers one with its default resolvers off (protocol/tailscale/dns_transport.go:505-515):
-// the host asks only for the tailnet's names, and what the tailnet holds may have changed since.
-func askResolver(ctx context.Context, manager resolver, raw []byte, inside func(name string) bool) ([]byte, error) {
+// askResolver forwards raw's first question to queryFn and restores the caller's transaction ID.
+func askResolver(ctx context.Context, queryFn queryFunc, raw []byte) ([]byte, error) {
 	var parser dnsmessage.Parser
-	header, err := parser.Start(raw)
-	if err != nil {
+	if _, err := parser.Start(raw); err != nil {
 		return nil, err
 	}
 	q, err := parser.Question()
 	if err != nil {
 		return nil, errors.New("should have one question at least")
-	}
-	if inside != nil && !inside(q.Name.String()) {
-		refusal := dnsmessage.Header{ID: header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true, RCode: dnsmessage.RCodeNameError}
-		builder := dnsmessage.NewBuilder(nil, refusal)
-		if err := builder.StartQuestions(); err != nil {
-			return nil, err
-		}
-		if err := builder.Question(q); err != nil {
-			return nil, err
-		}
-		return builder.Finish()
 	}
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{RecursionDesired: true, ID: 1})
 	if err := builder.StartQuestions(); err != nil {
@@ -642,7 +675,7 @@ func askResolver(ctx context.Context, manager resolver, raw []byte, inside func(
 	if err != nil {
 		return nil, err
 	}
-	answer, err := manager.Query(ctx, query, "tcp", netip.MustParseAddrPort("127.0.0.1:0"))
+	answer, err := queryFn(ctx, query, "tcp", netip.MustParseAddrPort("127.0.0.1:0"))
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +746,9 @@ func cts_stop(h C.int64_t) {
 	n.cancel()
 	<-n.startDone
 	n.links.Wait()
-	if n.started {
+	if n.closeBackend != nil {
+		n.closeBackend()
+	} else if n.started {
 		_ = n.server.Close()
 	}
 	n.tun.Close()
