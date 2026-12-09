@@ -28,8 +28,8 @@ pub const MANAGED_SUBDIR: &str = "managed";
 pub const MANAGED_DIR: &str = "mitm/resources/managed";
 
 /// The file a remote file's content is stored in: the full 64 lowercase hex digits of the
-/// content's SHA-256, then the extension the URL's path ends in when it is 1 to 8 ASCII letters
-/// or digits, so a script keeps the type its loader goes by.
+/// content's SHA-256, then the extension the URL's path ends in, lowercased, when it is 1 to 8
+/// ASCII letters or digits, so a script keeps the type its loader goes by.
 pub fn stored_name(url: &str, bytes: &[u8]) -> String {
     stored_name_of(url, &Sha256::digest(bytes))
 }
@@ -44,7 +44,9 @@ pub fn stored_name_of(url: &str, sha256: &[u8]) -> String {
     let path = url.split(['?', '#']).next().unwrap_or_default();
     let last = path.rsplit('/').next().unwrap_or_default();
     match last.rsplit_once('.') {
-        Some((_, extension)) if is_valid_managed_ext(extension) => format!("{hash}.{extension}"),
+        Some((_, extension)) if is_valid_managed_ext(extension) => {
+            format!("{hash}.{}", extension.to_ascii_lowercase())
+        }
         _ => hash,
     }
 }
@@ -92,10 +94,6 @@ pub struct ModuleSpec {
     /// By the relative path the module names, the file in the resources directory.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attachments: BTreeMap<String, String>,
-    /// Remote files the host stored before Concord did, by URL: the file in the resources
-    /// directory, which Concord takes over while it is still there.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub adopt_resources: BTreeMap<String, String>,
     /// Off, it is read so that the files it reads are kept, and takes no effect.
     pub enabled: bool,
 }
@@ -108,7 +106,6 @@ impl Default for ModuleSpec {
             text: None,
             arguments: BTreeMap::new(),
             attachments: BTreeMap::new(),
-            adopt_resources: BTreeMap::new(),
             enabled: true,
         }
     }

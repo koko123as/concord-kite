@@ -204,7 +204,6 @@ pub struct StateChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrafficDelta {
     pub seq: u64,
-    pub id: String,
     pub upload: u64,
     pub download: u64,
 }
@@ -247,6 +246,12 @@ pub trait EventSink: Send + Sync {
     /// Whether any subscriber wants periodic per-connection traffic counters.
     /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).
     fn wants_connection_counters(&self) -> bool {
+        self.enabled()
+    }
+
+    /// Whether any subscriber wants DNS records, which copy a whole answer to build.
+    /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).
+    fn wants_dns(&self) -> bool {
         self.enabled()
     }
 

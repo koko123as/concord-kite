@@ -10,7 +10,7 @@ use concord_config::dns::{
 };
 use concord_config::hosts::HostsConfig;
 
-use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient};
+use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient, host_port};
 use crate::dialer::{Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -34,6 +34,13 @@ fn wrapper_only(key: &str) -> bool {
         key,
         "ecs" | "ecs-override" | "disable-ipv4" | "disable-ipv6"
     ) || key.starts_with("disable-qtype-")
+}
+
+/// A client that could not be built, named by the transport the entry was read as: the entry
+/// itself may carry an access token in its path.
+fn unbuilt(scheme: &str, up: &Upstream, err: std::io::Error) -> DnsError {
+    let at = host_port(&up.host, up.port);
+    DnsError::config(format!("{scheme}://{at}: {err}"))
 }
 
 struct Builder<'a> {
@@ -71,7 +78,6 @@ impl Builder<'_> {
             self.bootstrap.clone(),
         ));
         let params = Params(up);
-        let io = |err: std::io::Error| DnsError::config(format!("{}: {err}", up.text));
         let client: ClientRef = match &up.scheme {
             UpstreamScheme::Udp => Arc::new(PlainClient::new(
                 Transport::Udp,
@@ -85,9 +91,10 @@ impl Builder<'_> {
                 up.port,
                 connector,
             )),
-            UpstreamScheme::Tls => {
-                Arc::new(DotClient::new(up.host.clone(), up.port, connector, &params).map_err(io)?)
-            }
+            UpstreamScheme::Tls => Arc::new(
+                DotClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("tls", up, err))?,
+            ),
             UpstreamScheme::Https | UpstreamScheme::Http => {
                 let secure = up.scheme == UpstreamScheme::Https;
                 let target = DohTarget {
@@ -96,6 +103,8 @@ impl Builder<'_> {
                     port: up.port,
                     path: up.path.clone(),
                 };
+                let scheme = target.scheme();
+                let failed = |err| unbuilt(scheme, up, err);
                 let h3_only = secure && params.is_true("h3");
                 let h3_target = || DohTarget {
                     secure,
@@ -104,23 +113,24 @@ impl Builder<'_> {
                     path: target.path.clone(),
                 };
                 if h3_only {
-                    Arc::new(Doh3Client::new(target, connector, &params).map_err(io)?)
+                    Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
                 } else if secure && self.prefer_h3 {
                     let h3 = Arc::new(
                         Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
-                            .map_err(io)?,
+                            .map_err(failed)?,
                     );
-                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(io)?);
+                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(failed)?);
                     Arc::new(PreferH3Client::new(h3, h2))
                 } else {
-                    Arc::new(DohClient::new(target, connector, &params).map_err(io)?)
+                    Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
                 }
             }
             UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
-            UpstreamScheme::Quic => {
-                Arc::new(DoqClient::new(up.host.clone(), up.port, connector, &params).map_err(io)?)
-            }
+            UpstreamScheme::Quic => Arc::new(
+                DoqClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("quic", up, err))?,
+            ),
         };
         self.raw.insert(key, Arc::clone(&client));
         self.all.push(Arc::clone(&client));
@@ -244,8 +254,20 @@ fn enhancer(
     ipv6: bool,
     stored: bool,
     rules: &dyn RuleEnv,
+    previous: Option<&Resolver>,
 ) -> Result<Enhancer, DnsError> {
-    let pool = |range| FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE });
+    if !config.enable {
+        return Ok(Enhancer::plain(config.use_hosts, ipv6));
+    }
+    // The previous resolver keeps answering until this one is installed: one pool for both,
+    // or its later addresses are handed out again here.
+    let pool = |range, old: Option<&Arc<FakeIpPool>>| {
+        let new = FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE })?;
+        Ok::<_, DnsError>(match old {
+            Some(old) if old.allocates_like(&new) => Arc::clone(old),
+            _ => Arc::new(new),
+        })
+    };
     let mut enhancer = Enhancer::plain(config.use_hosts, ipv6);
     match config.enhanced_mode {
         EnhancedMode::Normal => return Ok(enhancer),
@@ -254,9 +276,11 @@ fn enhancer(
             enhancer.mode = DnsMode::FakeIp;
             enhancer.skipper = Some(skipper(config, rules)?);
             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
-            enhancer.pool4 = config.fake_ip_range.map(pool).transpose()?;
+            let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
+            let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
+            enhancer.pool4 = config.fake_ip_range.map(|r| pool(r, old4)).transpose()?;
             if ipv6 {
-                enhancer.pool6 = config.fake_ip_range6.map(pool).transpose()?;
+                enhancer.pool6 = config.fake_ip_range6.map(|r| pool(r, old6)).transpose()?;
             }
             if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
                 return Err(DnsError::config(
@@ -276,11 +300,26 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
+        Self::replacing(config, hosts, deps, None)
+    }
+
+    /// As `new`, for the resolver that will take over from `previous`.
+    pub fn replacing(
+        config: &DnsConfig,
+        hosts: &HostsConfig,
+        deps: ResolverDeps,
+        previous: Option<&Resolver>,
+    ) -> Result<Arc<Self>, DnsError> {
+        let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
-            Some(_) => Some(Self::assemble(config, hosts, deps.for_own_lookups(), None)?),
+            Some(_) => {
+                let own = deps.for_own_lookups();
+                let system = system.clone();
+                Some(Self::assemble(config, hosts, own, None, system, None)?)
+            }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own)
+        Self::assemble(config, hosts, deps, own, system, previous)
     }
 
     fn assemble(
@@ -288,10 +327,11 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
         own: Option<Arc<Self>>,
+        system: Arc<SystemServers>,
+        previous: Option<&Resolver>,
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
-        let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
             Vec::new()
         } else {
@@ -339,11 +379,8 @@ impl Resolver {
         };
 
         let ipv6 = config.ipv6 && deps.ipv6;
-        let enhancer = if config.enable {
-            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
-        } else {
-            Enhancer::plain(config.use_hosts, ipv6)
-        };
+        let rules = deps.rules.as_ref();
+        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
 
         if !config.enable {

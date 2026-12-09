@@ -143,8 +143,18 @@ pub(crate) fn tls_options(
         skip_cert_verify: tls.skip_cert_verify,
         name_cert_verify: non_empty(&tls.name_cert_verify),
         fingerprint: non_empty(&tls.fingerprint),
-        certificate: client_identity(&tls.certificate, concord_tls::has_certificate_pem, ctx)?,
-        private_key: client_identity(&tls.private_key, concord_tls::has_private_key_pem, ctx)?,
+        certificate: client_identity(
+            "certificate",
+            &tls.certificate,
+            concord_tls::has_certificate_pem,
+            ctx,
+        )?,
+        private_key: client_identity(
+            "private-key",
+            &tls.private_key,
+            concord_tls::has_private_key_pem,
+            ctx,
+        )?,
         client_fingerprint: fingerprint,
         reality,
         jls: None,
@@ -154,6 +164,7 @@ pub(crate) fn tls_options(
 }
 
 fn client_identity(
+    field: &str,
     value: &str,
     is_valid_pem: fn(&[u8]) -> bool,
     ctx: &BuildCtx,
@@ -163,7 +174,7 @@ fn client_identity(
     }
     crate::ctx::read_pem_or_file(ctx.home.as_deref(), value, is_valid_pem)
         .map(Some)
-        .map_err(|err| BuildError::invalid(format!("{value}: {err}")))
+        .map_err(|err| BuildError::invalid(format!("{field}: {err}")))
 }
 
 pub(crate) fn connector(
@@ -350,6 +361,46 @@ mod tests {
         tls.client_fingerprint = "chrome".into();
         let options = tls_options(&tls, spec(), &test_ctx(), false).unwrap();
         assert!(options.reality.is_some());
+    }
+
+    #[test]
+    fn a_key_that_is_neither_pem_nor_a_readable_path_is_not_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(concord_platform::HomeDir::new(dir.path()));
+        // A PEM block with a broken boundary is taken for a path.
+        let broken = "-----BEGIN PRIVATE KEY----\nhunter2\n-----END PRIVATE KEY-----";
+        for ctx in [test_ctx(), test_ctx().with_home(home)] {
+            let tls = TlsOpts {
+                enabled: true,
+                private_key: broken.into(),
+                ..TlsOpts::default()
+            };
+            let err = tls_options(&tls, spec(), &ctx, false).unwrap_err();
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(text.contains("private-key"), "{text}");
+                assert!(!text.contains("hunter2"), "{text}");
+            }
+            let err = ctx.read_file("ssh private-key", "hunter2").unwrap_err();
+            assert!(!err.to_string().contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_referenced_file_over_the_resource_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.pem");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(concord_common::budget::DEFAULT_RESOURCE_LIMIT + 1)
+            .unwrap();
+        let home = Arc::new(concord_platform::HomeDir::new(dir.path()));
+        for ctx in [test_ctx(), test_ctx().with_home(home)] {
+            let err = ctx
+                .read_file("certificate", &path.to_string_lossy())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("limit exceeded"), "{err}");
+        }
     }
 
     #[test]

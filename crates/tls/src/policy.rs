@@ -69,8 +69,9 @@ impl CertPolicy {
             .as_deref()
             .filter(|name| !name.is_empty())
             .map(|name| {
-                ServerName::try_from(name.to_owned())
-                    .map_err(|_| TlsError::Config(format!("invalid name-cert-verify {name:?}")))
+                ServerName::try_from(name.to_owned()).map_err(|_| {
+                    TlsError::Config("invalid name-cert-verify: not a server name".to_string())
+                })
             })
             .transpose()?;
         if pin.is_none() && (name_verify.is_some() || !options.skip_cert_verify) {

@@ -23,8 +23,11 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::config::RawConfig;
 use crate::cron::UtcClock;
@@ -91,6 +94,8 @@ pub(crate) struct TestDialer {
     /// The URL of every request routed, none for one routed without a request.
     pub routed: Mutex<Vec<Option<String>>>,
     pub held: Mutex<Vec<Arc<TestHeld>>>,
+    /// The next route tells the first and waits for the second.
+    pub stall: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     next: AtomicUsize,
 }
 
@@ -108,6 +113,7 @@ impl TestDialer {
             url_routes: Mutex::default(),
             routed: Mutex::default(),
             held: Mutex::default(),
+            stall: Mutex::default(),
             next: AtomicUsize::new(1),
         })
     }
@@ -187,6 +193,11 @@ impl RoutePlan for TestPlan {
 #[async_trait]
 impl UpstreamDialer for TestDialer {
     async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
+        let stall = lock(&self.stall).take();
+        if let Some((entered, resume)) = stall {
+            entered.notify_one();
+            resume.notified().await;
+        }
         let host = crate::engine::host_of(&request.flow);
         let url = request.http.as_ref().map(|http| http.url.to_string());
         lock(&self.routed).push(url.clone());
@@ -329,13 +340,19 @@ pub(crate) fn target_from_def(
     trust: Arc<TrustStore>,
 ) -> crate::PrepareTarget {
     let limits = crate::resolve_limits(def.limits, android).unwrap();
-    crate::PrepareTarget::from_def(
-        def,
-        limits,
-        trust,
-        crate::SnapshotPin::empty(),
-        std::collections::HashMap::new(),
-    )
+    crate::PrepareTarget::from_def(def, limits, trust, std::collections::HashMap::new())
+}
+
+/// A section that decrypts `example.test`, with the keys of `extra` added.
+pub(crate) fn decrypting(extra: serde_json::Value) -> serde_json::Value {
+    let mut section = serde_json::json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+    });
+    let extra = extra.as_object().unwrap().clone();
+    section.as_object_mut().unwrap().extend(extra);
+    section
 }
 
 pub(crate) struct Rig {
@@ -350,6 +367,10 @@ impl Rig {
     pub async fn config(&self, value: serde_json::Value) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         let def = concord_config::mitm::MitmDef::read(&raw);
+        self.config_def(def).await
+    }
+
+    pub async fn config_def(&self, def: concord_config::mitm::MitmDef) -> Vec<String> {
         let limits = match crate::resolve_limits(def.limits, false) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
@@ -362,7 +383,6 @@ impl Rig {
                     def,
                     limits,
                     self.mitm.current_trust(),
-                    crate::SnapshotPin::empty(),
                     std::collections::HashMap::new(),
                 ),
                 &tasks,
@@ -394,7 +414,6 @@ impl Rig {
                     def,
                     limits,
                     self.mitm.current_trust(),
-                    crate::SnapshotPin::empty(),
                     std::collections::HashMap::new(),
                 ),
                 &tasks,
@@ -405,6 +424,31 @@ impl Rig {
             Err(err) => return vec![err.to_string()],
         };
         self.mitm.commit(prepared, tasks).errors
+    }
+
+    /// An HTTP/1.1 client of `example.test` on a connection the engine decrypts.
+    pub async fn client(&self) -> Client {
+        Client::tls(self, "example.test", 443, &["http/1.1"])
+            .await
+            .unwrap()
+    }
+
+    /// A WebSocket on `example.test`, its upgrade answered, with the offer carrying it.
+    pub async fn websocket(&self) -> (TlsStream<DuplexStream>, JoinHandle<Offer>) {
+        let (near, offer) = offer_on(self.mitm.interceptor(), flow("example.test", 443));
+        let name = ServerName::try_from("example.test").unwrap();
+        let connector = TlsConnector::from(client_config(&self.root, &["http/1.1"]));
+        let mut tls = connector.connect(name, near).await.unwrap();
+        tls.write_all(b"GET /socket HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        (tls, offer)
     }
 
     pub fn resources(&self) -> std::path::PathBuf {
@@ -421,8 +465,13 @@ pub(crate) fn rig_for(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime
 }
 
 pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
+    rig_dialing(server.addr, runtime)
+}
+
+/// As `rig_without_ca`, for an origin the test serves itself.
+pub(crate) fn rig_dialing(origin: SocketAddr, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
     let home = tempfile::tempdir().unwrap();
-    let dialer = TestDialer::new(server.addr);
+    let dialer = TestDialer::new(origin);
     let notices = Arc::new(Notices::default());
     let mitm = Mitm::new(MitmEnv {
         home: Arc::new(HomeDir::new(home.path())),
@@ -470,7 +519,7 @@ impl Answer {
 
 pub(crate) struct Client {
     pub wire: Wire,
-    _offer: JoinHandle<Offer>,
+    pub offer: JoinHandle<Offer>,
     pub alpn: Option<Vec<u8>>,
     host: String,
 }
@@ -533,7 +582,7 @@ impl Client {
         };
         Ok(Client {
             wire,
-            _offer: offer,
+            offer,
             alpn: negotiated,
             host: server_name.to_string(),
         })
@@ -545,7 +594,7 @@ impl Client {
         tokio::spawn(conn.with_upgrades());
         Client {
             wire: Wire::H1(sender),
-            _offer: offer,
+            offer,
             alpn: None,
             host: host.to_string(),
         }
@@ -600,4 +649,87 @@ impl Client {
         let request = self.request("GET", path, &[], "");
         self.send(request).await.unwrap()
     }
+}
+
+/// POSTs `body` to `example.test` over HTTP/2 without saying how long it is.
+pub(crate) async fn post_undeclared(rig: &Rig, encoding: &str, body: Bytes) -> io::Result<()> {
+    let (near, _offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = ServerName::try_from("example.test").unwrap();
+    let connector = TlsConnector::from(client_config(&rig.root, &["h2"]));
+    let tls = connector.connect(name, near).await?;
+    let (mut sender, conn) = client2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(conn);
+    let frames = futures_util::stream::iter([Ok::<_, io::Error>(hyper::body::Frame::data(body))]);
+    let request = Request::post("https://example.test/over")
+        .header("content-encoding", encoding)
+        .body(http_body_util::StreamBody::new(frames))
+        .unwrap();
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(io::Error::other)?;
+    let collected = response.into_body().collect().await;
+    collected.map(drop).map_err(io::Error::other)
+}
+
+/// Takes all but `free` bytes of the body pool, once the handshakes before gave theirs
+/// back. A pool small enough to be filled by a test body cannot hold a ClientHello.
+pub(crate) async fn leave_free(
+    pool: &Arc<crate::body_pool::BodyPool>,
+    free: usize,
+) -> crate::body_pool::BodyPermit {
+    assert!(concord_test_support::eventually(|| pool.used() == 0).await);
+    pool.try_acquire(pool.limit() - free).unwrap()
+}
+
+/// What the engine's own diagnostics have said since a test first asked, on every thread, since a
+/// script speaks from its own. A test looks for markers that are its alone.
+#[derive(Clone, Default)]
+pub(crate) struct Diagnostics(Arc<Mutex<String>>);
+
+impl Diagnostics {
+    pub(crate) fn installed() -> Diagnostics {
+        static SAID: std::sync::LazyLock<Diagnostics> = std::sync::LazyLock::new(|| {
+            let said = Diagnostics::default();
+            tracing::subscriber::set_global_default(said.clone()).unwrap();
+            said
+        });
+        SAID.clone()
+    }
+
+    pub(crate) fn text(&self) -> String {
+        lock(&self.0).clone()
+    }
+}
+
+impl tracing::field::Visit for Diagnostics {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        writeln!(lock(&self.0), "{value:?}").unwrap();
+    }
+}
+
+impl tracing::Subscriber for Diagnostics {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("concord_mitm")
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }

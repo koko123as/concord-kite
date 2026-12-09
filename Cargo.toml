@@ -77,12 +77,14 @@ mio = { version = "1.2.4", default-features = false, features = ["os-poll", "os-
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+pin-project-lite = "0.2"
 async-trait = "0.1"
 bytes = "1"
 arc-swap = "1.9.3"
 dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
+rustix = "1"
 libloading = "0.9"
 tikv-jemallocator = { version = "0.7.0", default-features = false }
 tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
@@ -159,6 +161,7 @@ rtnetlink = "0.24"
 
 # Misc
 base64 = "0.23"
+scopeguard = "1.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 compact_str = { version = "0.10", features = ["serde"] }
 hex = "0.4"
@@ -181,6 +184,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 brotli-decompressor = "6.2"
 x509-parser = { version = "0.18", default-features = false }

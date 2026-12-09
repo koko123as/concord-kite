@@ -289,25 +289,31 @@ async fn a_module_turned_off_keeps_its_file_until_the_host_no_longer_lists_it() 
         .file
         .clone()
         .unwrap();
-    let stored = rig.home.path().join(RESOURCES_DIR).join(file);
+    let stored = rig.home.path().join(RESOURCES_DIR).join(&file);
+    let index = rig.home.path().join("mitm/module-resources.json");
+    let name = file.strip_prefix("managed/").unwrap();
+    let indexed = || std::fs::read_to_string(&index).unwrap().contains(name);
     rig.apply(&off).await.unwrap();
-    assert!(stored.is_file());
+    assert!(indexed());
 
     let without = |mitm: &str| format!("mitm:\n{mitm}rules:\n  - MATCH,DIRECT\n");
     for kept in ["  enable: true\n", "  enable: false\n  modules: []\n"] {
         rig.apply(&without(kept)).await.unwrap();
-        assert!(stored.is_file(), "{kept}");
+        assert!(indexed(), "{kept}");
     }
     rig.apply(&without("  enable: true\n  modules: []\n"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while stored.is_file() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("evicted module file unlinked after updated index persisted");
+    assert!(!indexed());
+    assert!(
+        stored.is_file(),
+        "nothing is removed while the home is open"
+    );
+
+    rig.engine.shutdown().await;
+    let home = rig.home.path().to_str().unwrap();
+    rig.engine.init_async(home, 0).await.unwrap();
+    assert!(!stored.is_file());
 }
 
 /// A SOCKS request through the core for `host:port`, the answer left unread past its reply.

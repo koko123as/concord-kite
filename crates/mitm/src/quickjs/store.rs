@@ -32,7 +32,7 @@ impl Store {
         let mut slot = lock(&self.file);
         if slot.is_none() {
             let name = format!("{AUTHORITY_DIR}/store.json");
-            match StringMapFile::open(self.home.clone(), &name, *b"CMS1", MAX_SIZE) {
+            match StringMapFile::open(self.home.clone(), &name, MAX_SIZE) {
                 Ok(file) => *slot = Some(Arc::new(file)),
                 Err(err) => tracing::warn!("[MITM] opening the script store: {err}"),
             }
@@ -133,28 +133,18 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_map_migrates_on_write_and_a_torn_delete_keeps_the_old_value() {
+    fn an_older_json_store_is_read_and_rewritten_whole() {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
         let file = dir.path().join("mitm/store.json");
-        home.write_private(
-            &file,
-            br#"{"keep":"a long value that makes room for a delta","remove":"old"}"#,
-        )
-        .unwrap();
+        home.write_private(&file, br#"{"keep":"kept","remove":"old"}"#)
+            .unwrap();
         let store = Store::new(home.clone());
         assert_eq!(store.read("remove").as_deref(), Some("old"));
-        assert!(std::fs::read(&file).unwrap().starts_with(b"{"));
-        assert!(store.write("keep", "another long value that makes room for the delete"));
-        store.flush();
-        let snapshot = file.metadata().unwrap().len();
         assert!(store.remove("remove"));
         store.flush();
-        let bytes = std::fs::read(&file).unwrap();
-        assert!(bytes.starts_with(b"CMS1") && bytes.len() as u64 > snapshot);
-        assert_eq!(Store::new(home.clone()).read("remove"), None);
-        std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
-        assert_eq!(Store::new(home).read("remove").as_deref(), Some("old"));
-        assert_eq!(file.metadata().unwrap().len(), snapshot);
+        let again = Store::new(home);
+        assert_eq!(again.read("remove"), None);
+        assert_eq!(again.read("keep").as_deref(), Some("kept"));
     }
 }

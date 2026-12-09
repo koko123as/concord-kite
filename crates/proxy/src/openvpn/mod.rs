@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::error::context;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, LookupIps, Outbound,
     OutboundInfo, OutboundKind, PacketSession, Tasks,
@@ -40,7 +41,6 @@ pub(crate) struct Shared {
     egress: Egress,
     config: Arc<Config>,
     slot: SessionSlot<Tunnel>,
-    init: tokio::sync::Mutex<()>,
     tasks: Tasks,
 }
 
@@ -74,7 +74,6 @@ impl Shared {
         self.slot
             .offer(
                 cx,
-                &self.init,
                 Tunnel::usable,
                 async |cx| {
                     bounded(
@@ -90,7 +89,7 @@ impl Shared {
                 if concord_common::CoreError::of(&err).is_some() {
                     err
                 } else {
-                    io::Error::new(err.kind(), format!("make OpenVPN handshake: {err}"))
+                    context(err, "make OpenVPN handshake")
                 }
             })
     }
@@ -171,10 +170,7 @@ impl Outbound for OpenVpn {
             cx.initiator,
         )?;
         if let Address::Domain(host, _) = hint {
-            session
-                .seed(host)
-                .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}")))?;
+            session.seed(host).await?;
         }
         Ok(Arc::new(session))
     }
@@ -193,7 +189,7 @@ impl Outbound for OpenVpn {
         Some(
             resolved
                 .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}"))),
+                .map_err(|err| context(err, "can't resolve ip")),
         )
     }
 
@@ -216,7 +212,6 @@ pub(crate) fn build(
             egress: Egress::new(&def.name, &def.common),
             config: Arc::new(config),
             slot: SessionSlot::default(),
-            init: tokio::sync::Mutex::new(()),
             tasks: ctx.tasks.clone(),
         }),
     }))

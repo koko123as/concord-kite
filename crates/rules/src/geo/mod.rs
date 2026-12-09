@@ -3,12 +3,14 @@
 
 pub(crate) mod dat;
 mod mmdb;
+mod regexes;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{Read, Seek};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::budget::DEFAULT_GEO_LIMIT;
@@ -28,6 +30,29 @@ pub enum GeoFile {
 }
 
 impl GeoFile {
+    pub const ALL: [GeoFile; 3] = [GeoFile::Mmdb, GeoFile::Asn, GeoFile::GeoSite];
+
+    /// The name the control surface and events use.
+    pub fn kind(self) -> &'static str {
+        match self {
+            GeoFile::Mmdb => "MMDB",
+            GeoFile::Asn => "ASN",
+            GeoFile::GeoSite => "GEOSITE",
+        }
+    }
+
+    pub fn from_kind(kind: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|file| file.kind() == kind)
+    }
+
+    /// As mihomo's update errors name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            GeoFile::Mmdb | GeoFile::Asn => self.kind(),
+            GeoFile::GeoSite => "GeoSite",
+        }
+    }
+
     fn candidates(self) -> &'static [&'static str] {
         match self {
             GeoFile::Mmdb => &["Country.mmdb", "geoip.db", "geoip.metadb", "GEOIP.metadb"],
@@ -189,7 +214,8 @@ pub struct GeoStore {
     dir: ArcSwap<PathBuf>,
     mmdb: ArcSwapOption<IpDb>,
     asn: ArcSwapOption<AsnDb>,
-    sites: Mutex<HashMap<String, Arc<SiteSlot>>>,
+    /// The configs hold the slots: a category is in use while one of them does.
+    sites: Mutex<HashMap<String, Weak<SiteSlot>>>,
 }
 
 impl GeoStore {
@@ -260,15 +286,26 @@ impl GeoStore {
         IpDb::validate(bytes).map_err(|message| mmdb::invalid(file, message))
     }
 
-    /// Streams `GeoSite` validation straight from a read-only seekable reader without mapping or
-    /// loading the whole file onto the heap.
-    pub fn validate_site_reader<R: std::io::Read + std::io::Seek>(
-        reader: R,
-        limit: u64,
-    ) -> Result<(), GeoError> {
-        dat::validate_site_reader(reader, "cn", limit).map_err(|err| GeoError::InvalidSite {
-            source: Arc::new(err),
-        })
+    /// Puts `candidate` in place of `GeoSite.dat` through `replace` once every category in use
+    /// is built from it. Building leaves the registry free; it is held from the look that finds
+    /// nothing first asked for meanwhile until the matchers are published, so that none is read
+    /// from the old file and then missed.
+    pub fn replace_sites<R: Read + Seek, E>(
+        &self,
+        mut candidate: R,
+        replace: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(), E>, GeoError> {
+        check_sites(&mut candidate)?;
+        let mut built = HashMap::new();
+        loop {
+            let sites = self.lock();
+            let unbuilt = unbuilt(&sites, &built);
+            if unbuilt.is_empty() {
+                return Ok(replace().map(|()| publish(&sites, built)));
+            }
+            drop(sites);
+            build(&mut candidate, unbuilt, &mut built)?;
+        }
     }
 
     /// Whether anything has asked for this resource, so it is worth keeping fresh.
@@ -276,7 +313,7 @@ impl GeoStore {
         match file {
             GeoFile::Mmdb => self.mmdb.load().is_some(),
             GeoFile::Asn => self.asn.load().is_some(),
-            GeoFile::GeoSite => !self.lock().is_empty(),
+            GeoFile::GeoSite => self.lock().values().any(|slot| slot.strong_count() > 0),
         }
     }
 
@@ -296,7 +333,16 @@ impl GeoStore {
                 self.asn.store(Some(Arc::new(db)));
                 Ok(())
             }
-            GeoFile::GeoSite => self.reload_sites(),
+            GeoFile::GeoSite => {
+                // Opened under the registry: an install can replace the file until then.
+                let sites = self.lock();
+                let mut installed = self.open_sites()?;
+                check_sites(&mut installed)?;
+                let mut built = HashMap::new();
+                build(&mut installed, unbuilt(&sites, &built), &mut built)?;
+                publish(&sites, built);
+                Ok(())
+            }
         }
     }
 
@@ -317,23 +363,6 @@ impl GeoStore {
             }
         };
         if loaded { Ok(()) } else { self.reload(file) }
-    }
-
-    fn reload_sites(&self) -> Result<(), GeoError> {
-        self.existing(GeoFile::GeoSite)?;
-        let sites: Vec<_> = self
-            .lock()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut first_error = None;
-        for (spec, slot) in sites {
-            match self.load_site(&spec) {
-                Ok(matcher) => slot.matcher.store(Arc::new(matcher)),
-                Err(err) => first_error = first_error.or(Some(err)),
-            }
-        }
-        first_error.map_or(Ok(()), Err)
     }
 
     pub fn has_country(&self, ip: IpAddr, country: &str) -> bool {
@@ -374,54 +403,116 @@ impl GeoStore {
 
     pub fn site_slot(&self, code: &str) -> Result<Arc<SiteSlot>, GeoError> {
         let key = code.to_lowercase();
-        if let Some(slot) = self.lock().get(&key) {
-            return Ok(slot.clone());
+        let mut sites = self.lock();
+        if let Some(slot) = sites.get(&key).and_then(Weak::upgrade) {
+            return Ok(slot);
         }
         let matcher = self.load_site(&key)?;
         let slot = Arc::new(SiteSlot {
             matcher: ArcSwap::from_pointee(matcher),
         });
-        Ok(self.lock().entry(key).or_insert(slot).clone())
+        sites.retain(|_, slot| slot.strong_count() > 0);
+        sites.insert(key, Arc::downgrade(&slot));
+        Ok(slot)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<SiteSlot>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Weak<SiteSlot>>> {
         lock(&self.sites)
     }
 
-    fn load_site(&self, spec: &str) -> Result<SiteMatcher, GeoError> {
-        let (polarity, spec) = match spec.strip_prefix('!') {
-            Some(rest) => (MatchPolarity::Negated, rest),
-            None => (MatchPolarity::Positive, spec),
-        };
-        if spec.is_empty() {
-            return Err(GeoError::Load(
-                "country code could not be empty".to_string(),
-            ));
-        }
-        let mut parts = spec.split('@');
-        let list = parts.next().unwrap_or_default().trim();
-        let attrs: Vec<String> = parts
-            .map(|attr| attr.trim().to_lowercase())
-            .filter(|attr| !attr.is_empty())
-            .collect();
-        if list.is_empty() {
-            return Err(GeoError::Load(format!("empty listname in rule: {spec}")));
-        }
+    fn open_sites(&self) -> Result<std::fs::File, GeoError> {
         let path = self.existing(GeoFile::GeoSite)?;
-        let file = (**self.opener.load())
+        (**self.opener.load())
             .open_file(&path)
-            .map_err(|err| decode_error(&path, &format!("failed to open file: {err}")))?;
-        dat::load_site_file(file, list, &attrs, polarity, DEFAULT_GEO_LIMIT).map_err(|source| {
-            GeoError::DecodeSite {
-                file: path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                source: Arc::new(source),
-            }
-        })
+            .map_err(|err| decode_error(&path, &format!("failed to open file: {err}")))
     }
+
+    fn load_site(&self, spec: &str) -> Result<SiteMatcher, GeoError> {
+        let path = self.path(GeoFile::GeoSite);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        site_matcher(spec, name, || self.open_sites())
+    }
+}
+
+fn check_sites<R: Read + Seek>(candidate: &mut R) -> Result<(), GeoError> {
+    dat::validate_site_reader(candidate, "cn", DEFAULT_GEO_LIMIT).map_err(|err| {
+        GeoError::InvalidSite {
+            source: Arc::new(err),
+        }
+    })
+}
+
+fn unbuilt(
+    sites: &HashMap<String, Weak<SiteSlot>>,
+    built: &HashMap<String, SiteMatcher>,
+) -> Vec<String> {
+    sites
+        .iter()
+        .filter(|(spec, slot)| slot.strong_count() > 0 && !built.contains_key(*spec))
+        .map(|(spec, _)| spec.clone())
+        .collect()
+}
+
+fn build<R: Read + Seek>(
+    candidate: &mut R,
+    specs: Vec<String>,
+    built: &mut HashMap<String, SiteMatcher>,
+) -> Result<(), GeoError> {
+    for spec in specs {
+        let candidate = &mut *candidate;
+        let matcher = site_matcher(&spec, GeoFile::GeoSite.default_name(), move || {
+            candidate
+                .rewind()
+                .map_err(|err| GeoError::Load(err.to_string()))?;
+            Ok(candidate)
+        })?;
+        built.insert(spec, matcher);
+    }
+    Ok(())
+}
+
+fn publish(sites: &HashMap<String, Weak<SiteSlot>>, mut built: HashMap<String, SiteMatcher>) {
+    for (spec, slot) in sites {
+        if let Some(slot) = slot.upgrade()
+            && let Some(matcher) = built.remove(spec)
+        {
+            slot.matcher.store(Arc::new(matcher));
+        }
+    }
+}
+
+fn site_matcher<R: Read + Seek>(
+    spec: &str,
+    file: &str,
+    open: impl FnOnce() -> Result<R, GeoError>,
+) -> Result<SiteMatcher, GeoError> {
+    let (polarity, spec) = match spec.strip_prefix('!') {
+        Some(rest) => (MatchPolarity::Negated, rest),
+        None => (MatchPolarity::Positive, spec),
+    };
+    if spec.is_empty() {
+        return Err(GeoError::Load(
+            "country code could not be empty".to_string(),
+        ));
+    }
+    let mut parts = spec.split('@');
+    let list = parts.next().unwrap_or_default().trim();
+    let attrs: Vec<String> = parts
+        .map(|attr| attr.trim().to_lowercase())
+        .filter(|attr| !attr.is_empty())
+        .collect();
+    if list.is_empty() {
+        return Err(GeoError::Load(format!("empty listname in rule: {spec}")));
+    }
+    dat::load_site_file(open()?, list, &attrs, polarity, DEFAULT_GEO_LIMIT).map_err(|source| {
+        GeoError::DecodeSite {
+            file: file.to_string(),
+            source: Arc::new(source),
+        }
+    })
 }
 
 fn decode_error(path: &Path, base: &str) -> GeoError {
@@ -437,32 +528,6 @@ fn unmap(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
-    }
-}
-
-/// An IPv4-mapped address is judged as its IPv4 form, except that it is never "unspecified".
-pub fn is_lan(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private()
-                || ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_link_local()
-        }
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(v4) => {
-                v4.is_private() || v4.is_loopback() || v4.is_multicast() || v4.is_link_local()
-            }
-            None => {
-                let first = ip.segments().first().copied().unwrap_or(0);
-                first & 0xfe00 == 0xfc00
-                    || ip.is_unspecified()
-                    || ip.is_loopback()
-                    || ip.is_multicast()
-                    || first & 0xffc0 == 0xfe80
-            }
-        },
     }
 }
 

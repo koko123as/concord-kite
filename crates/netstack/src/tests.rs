@@ -11,6 +11,7 @@ use crate::wire::{
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
 mod acceptance;
+mod icmp;
 mod timers;
 mod zero_window;
 
@@ -73,7 +74,7 @@ async fn receive_lifetimes_end_at_the_last_fin_before_connection_metadata() {
         1,
         "duplicate FINs do not retire twice"
     );
-    link.server.shutdown();
+    link.server.shutdown(&mut Wire::default());
     assert_eq!(link.server.receive_epoch(), 1);
 }
 
@@ -89,12 +90,12 @@ async fn receive_lifetimes_retire_on_unestablished_cancel_and_shutdown() {
             drop(stream);
             stack.poll(&mut wire);
         } else {
-            stack.shutdown();
+            stack.shutdown(&mut wire);
             drop(stream);
         }
         assert_eq!(stack.receive_epoch(), 1);
         stack.poll(&mut wire);
-        stack.shutdown();
+        stack.shutdown(&mut wire);
         assert_eq!(stack.receive_epoch(), 1);
     }
 }
@@ -269,6 +270,10 @@ fn segments(frame: &[u8], segment: usize) -> Vec<Vec<u8>> {
     let ip_len = frame.len() - view.l4.len();
     let tcp_len = usize::from(view.l4[12] >> 4) * 4;
     let payload = &view.l4[tcp_len..];
+    assert!(
+        payload.len() > segment,
+        "a frame of one segment was handed over as segmented"
+    );
     let seq = u32::from_be_bytes(view.l4[4..8].try_into().unwrap());
     let chunks = payload.len().div_ceil(segment);
     payload
@@ -340,6 +345,11 @@ struct Link {
     /// Hands the server each step's segments as one batch, as the TUN driver does.
     batched: bool,
     congestion: Congestion,
+    /// Client packets longer than this go no further; the client gets a Packet Too Big.
+    path_mtu: Option<usize>,
+    too_big: usize,
+    /// Refused client segments whose payload and timestamp alone fit the path.
+    too_big_by_options: usize,
 }
 
 impl Link {
@@ -357,6 +367,9 @@ impl Link {
             delivered: Vec::new(),
             batched: false,
             congestion: Congestion::Cubic,
+            path_mtu: None,
+            too_big: 0,
+            too_big_by_options: 0,
         }
     }
 
@@ -426,6 +439,10 @@ impl Link {
             let mut batch = Vec::new();
             for packet in wire {
                 moved = true;
+                if to_server && self.path_mtu.is_some_and(|mtu| packet.len() > mtu) {
+                    self.refuse(&packet, self.path_mtu.unwrap());
+                    continue;
+                }
                 let roll = self.rng.next() % 1000;
                 let is_syn = parse_packet(&packet)
                     .ok()
@@ -456,6 +473,36 @@ impl Link {
             }
         }
         moved
+    }
+}
+
+impl Link {
+    fn refuse(&mut self, packet: &[u8], mtu: usize) {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let seg = parse_tcp(view.l4).unwrap();
+        let timestamped = packet.len() - view.l4.len() + 32 + seg.payload.len();
+        if timestamped <= mtu {
+            self.too_big_by_options += 1;
+        }
+        self.packet_too_big(packet, mtu);
+    }
+
+    /// Hands the client the Packet Too Big a hop with `mtu` returns for `packet`.
+    fn packet_too_big(&mut self, packet: &[u8], mtu: usize) {
+        let mut icmp = vec![0; crate::icmp::PACKET_TOO_BIG_MAX];
+        let len = crate::icmp::build_packet_too_big(&mut icmp, packet, mtu).unwrap();
+        icmp.truncate(len);
+        self.icmp_to_client(&icmp);
+        self.too_big += 1;
+    }
+
+    fn icmp_to_client(&mut self, icmp: &[u8]) {
+        let Ok(Parsed::Packet(view)) = parse_packet(icmp) else {
+            panic!("bad ICMP packet");
+        };
+        assert!(self.client.icmp_error(&view, &mut self.to_server));
     }
 }
 
@@ -1118,7 +1165,7 @@ async fn refusing_an_owned_socket_after_reset_preserves_its_ticket_and_payload()
         .unwrap();
     drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
     let mut server = link.accepted.pop().unwrap();
-    link.server.shutdown();
+    link.server.shutdown(&mut Wire::default());
     let (near, mut far) = concord_test_support::tcp_pair().await;
     let dropped = Arc::<AtomicUsize>::default();
     let mut socket = Some(OwnedTcp::new(
@@ -1738,4 +1785,60 @@ async fn a_partially_written_gather_does_not_underflow_receive_tuning() {
     expected.extend_from_slice(&second);
     assert_eq!(&got[prefilled..], &expected);
     drop(server);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn shutdown_resets_every_connection_but_one_in_time_wait() {
+    let mut link = Link::new(0, 0);
+    let (client_addr, server_addr) = addrs();
+    let mut clients = Vec::new();
+    let mut servers = Vec::new();
+    for port in 0..4 {
+        let local = SocketAddr::new(client_addr.ip(), client_addr.port() + port);
+        let stream = link
+            .client
+            .connect(local, server_addr, Congestion::Cubic)
+            .unwrap();
+        clients.push(stream);
+        drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+        servers.push(link.accepted.pop().unwrap());
+    }
+    let [_, close_wait, _, time_wait] = &mut clients[..] else {
+        unreachable!()
+    };
+    close_wait.shutdown().await.unwrap();
+    servers[2].shutdown().await.unwrap();
+    servers[3].shutdown().await.unwrap();
+    while link.step() {}
+    time_wait.shutdown().await.unwrap();
+    while link.step() {}
+    let syn_received = SocketAddr::new(client_addr.ip(), client_addr.port() + 4);
+    let _half_open = link
+        .client
+        .connect(syn_received, server_addr, Congestion::Cubic)
+        .unwrap();
+    link.client.poll(&mut link.to_server);
+    for packet in std::mem::take(&mut link.to_server.packets) {
+        link.deliver(true, &packet);
+    }
+    link.to_client.packets.clear();
+
+    let mut wire = Wire::default();
+    link.server.shutdown(&mut wire);
+    let mut reset_ports = Vec::new();
+    for packet in &wire.packets {
+        let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+            panic!("stack emitted a bad packet");
+        };
+        let seg = parse_tcp(view.l4).unwrap();
+        assert_eq!(seg.flags, crate::wire::FLAG_RST | crate::wire::FLAG_ACK);
+        reset_ports.push(seg.dst_port - client_addr.port());
+    }
+    assert_eq!(reset_ports, [0, 1, 2, 4], "all but the one in TIME_WAIT");
+    assert!(link.server.is_empty());
+    assert_eq!(link.client.len(), 4, "the TIME_WAIT peer has closed");
+    for packet in std::mem::take(&mut wire.packets) {
+        link.deliver(false, &packet);
+    }
+    assert!(link.client.is_empty(), "every peer took its reset");
 }

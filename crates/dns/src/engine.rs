@@ -83,7 +83,7 @@ pub struct Resolver {
     pub(crate) mesh: Option<Arc<dyn MeshClaims>>,
     /// The resolver for the joined network's own lookups, built when there is a network. It
     /// has its own upstream connections and answers, so nothing the network carries serves
-    /// what the network needs to come up.
+    /// what the network needs to come up. The two share the system servers.
     pub(crate) own: Option<Arc<Resolver>>,
 }
 
@@ -143,44 +143,34 @@ impl Resolver {
         self.enhancer.pools().for_each(|pool| pool.flush());
     }
 
-    pub fn has_fake_ip_mappings(&self) -> bool {
-        self.enhancer.pools().any(|pool| !pool.is_empty())
-    }
-
     /// `store-fake-ip`: each pool under its file name.
     pub fn fake_ip_pools(&self) -> impl Iterator<Item = (&'static str, &FakeIpPool)> {
         let v4 = self
             .enhancer
             .pool4
-            .as_ref()
+            .as_deref()
             .map(|pool| ("fake-ip.cache", pool));
         let v6 = self
             .enhancer
             .pool6
-            .as_ref()
+            .as_deref()
             .map(|pool| ("fake-ip6.cache", pool));
         v4.into_iter().chain(v6)
     }
 
     pub async fn fake_ip_changed(&self) {
         tokio::select! {
-            () = pool_changed(self.enhancer.pool4.as_ref()) => {}
-            () = pool_changed(self.enhancer.pool6.as_ref()) => {}
+            () = pool_changed(self.enhancer.pool4.as_deref()) => {}
+            () = pool_changed(self.enhancer.pool6.as_deref()) => {}
         }
     }
 
-    pub fn fake_ip_version(&self) -> u64 {
-        self.enhancer
-            .pools()
-            .fold(0u64, |acc, pool| acc.wrapping_add(pool.version()))
-    }
-
-    pub fn has_pending_fake_ip(&self) -> bool {
-        self.enhancer.pools().any(FakeIpPool::has_pending)
-    }
-
-    pub fn patch_from(&self, old: &Resolver) {
-        self.enhancer.patch_from(&old.enhancer);
+    /// Takes over what `old` holds; returns the fake-ip pools it handed nothing to.
+    pub fn patch_from(&self, old: &Resolver) -> Vec<(&'static str, &FakeIpPool)> {
+        let cold = self.enhancer.patch_from(&old.enhancer);
+        self.fake_ip_pools()
+            .filter(|(_, pool)| cold.iter().any(|other| std::ptr::eq(*other, *pool)))
+            .collect()
     }
 
     /// An answer to a raw DNS message, going through hosts, fake-ip and the
@@ -209,49 +199,44 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
-        for group in self.groups() {
-            group.clear_cache();
-        }
-        if let Some(own) = &self.own {
-            own.clear_cache();
-        }
+        self.clear_groups();
     }
 
     pub fn reset_connections(&self) {
-        for client in &self.clients {
-            client.reset();
-        }
         self.system.flush();
-        if let Some(own) = &self.own {
-            own.reset_connections();
-        }
+        self.reset_clients();
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
-        for client in &self.clients {
-            client.reset();
-        }
+        self.reset_clients();
+        self.clear_groups();
+    }
+
+    fn clear_groups(&self) {
         for group in self.groups() {
             group.clear_cache();
         }
         if let Some(own) = &self.own {
-            own.reset_connections_and_clear_cache();
+            own.clear_groups();
+        }
+    }
+
+    fn reset_clients(&self) {
+        for client in &self.clients {
+            client.reset();
+        }
+        if let Some(own) = &self.own {
+            own.reset_clients();
         }
     }
 
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
-        if let Some(own) = &self.own {
-            own.set_system_servers(servers.clone());
-        }
         self.system.set(servers);
         self.reset_connections_and_clear_cache();
     }
 
     pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {
-        if let Some(own) = &self.own {
-            own.set_system_blacklist(ips.clone());
-        }
         self.system.set_blacklist(ips);
     }
 

@@ -13,7 +13,7 @@ doctest = false
 
 [features]
 # The entry points the targets in `fuzz/` drive.
-fuzzing = []
+fuzzing = ["concord-common/fuzzing"]
 testing = []
 
 [dependencies]
@@ -33,8 +33,10 @@ rand = { workspace = true }
 aws-lc-rs = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
+scopeguard = { workspace = true }
 
 [dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 hmac = { workspace = true }

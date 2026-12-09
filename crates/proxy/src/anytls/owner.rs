@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 use concord_common::CoreError;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 
 use super::pool::Pool;
 use super::reader::FrameReader;
-use super::session::{CONTROL_WRITE_TIMEOUT, Session};
+use super::session::{CONTROL_WRITE_TIMEOUT, Role, Session};
+use super::writer::{ControlEnd, Out};
 use crate::util::lock;
 
 pub(super) struct SessionCloseGuard(Option<Arc<Session>>);
@@ -70,16 +72,8 @@ impl LentReader {
                 *self = Self::Returned(reader);
                 true
             }
-            Self::Lent { flow: lent, reader } => {
-                *self = Self::Lent { flow: lent, reader };
-                false
-            }
-            Self::Home => {
-                *self = Self::Home;
-                false
-            }
-            Self::Returned(reader) => {
-                *self = Self::Returned(reader);
+            other => {
+                *self = other;
                 false
             }
         }
@@ -88,12 +82,8 @@ impl LentReader {
     pub(super) fn take_returned(&mut self) -> Option<Box<FrameReader>> {
         match std::mem::take(self) {
             Self::Returned(reader) => Some(reader),
-            Self::Home => {
-                *self = Self::Home;
-                None
-            }
-            Self::Lent { flow, reader } => {
-                *self = Self::Lent { flow, reader };
+            other => {
+                *self = other;
                 None
             }
         }
@@ -106,105 +96,14 @@ pub(super) enum Chunk {
     Lent,
 }
 
-#[repr(u8)]
-enum TicketState {
-    Pending = 0,
-    Started = 1,
-    Cancelled = 2,
-}
-
-pub(super) struct WriteTicket {
-    state: AtomicU8,
-    notify: Notify,
-}
-
-impl WriteTicket {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: AtomicU8::new(TicketState::Pending as u8),
-            notify: Notify::new(),
-        })
-    }
-
-    pub(super) fn is_pending(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TicketState::Pending as u8
-    }
-
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TicketState::Cancelled as u8
-    }
-
-    fn cas(&self, to: TicketState) -> bool {
-        self.state
-            .compare_exchange(
-                TicketState::Pending as u8,
-                to as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    pub(super) fn start(&self) -> bool {
-        self.cas(TicketState::Started)
-    }
-
-    pub(super) fn cancel(&self) {
-        if self.cas(TicketState::Cancelled) {
-            self.notify.notify_waiters();
-        }
-    }
-
-    pub(super) async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state.load(Ordering::Acquire) == TicketState::Cancelled as u8 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-fn cancel_tickets(tickets: impl IntoIterator<Item = Arc<WriteTicket>>) {
-    for ticket in tickets {
-        ticket.cancel();
-    }
-}
-
 pub(super) struct Entry {
     pub(super) tx: mpsc::Sender<Chunk>,
     pub(super) flow: Arc<Flow>,
-    data_writes: Vec<Arc<WriteTicket>>,
-    #[cfg(feature = "server")]
-    synack: Option<Arc<WriteTicket>>,
 }
 
 impl Entry {
     pub(super) fn new(tx: mpsc::Sender<Chunk>, flow: Arc<Flow>) -> Self {
-        Entry {
-            tx,
-            flow,
-            data_writes: Vec::new(),
-            #[cfg(feature = "server")]
-            synack: None,
-        }
-    }
-
-    fn cancel_synack(&mut self) {
-        #[cfg(feature = "server")]
-        if let Some(ticket) = self.synack.take() {
-            ticket.cancel();
-        }
-    }
-
-    pub(super) fn add_data(&mut self) -> Arc<WriteTicket> {
-        self.data_writes.retain(|t| t.is_pending());
-        let ticket = WriteTicket::new();
-        self.data_writes.push(ticket.clone());
-        ticket
+        Entry { tx, flow }
     }
 }
 
@@ -219,42 +118,42 @@ pub(super) enum FlowClose {
     SessionAbort,
 }
 
+/// The stream's turn for the session's one queue slot, wanted or held.
 #[derive(Default)]
+struct WriteSide {
+    place: Option<PollSender<Out>>,
+    /// The write waiting for it: dropping a `PollSender` wakes nobody.
+    waiter: Option<Waker>,
+}
+
 enum FlowState {
-    #[default]
-    Open,
+    Open(WriteSide),
     CleanEnd,
     RemoteRefused(String),
     Aborted,
 }
 
-impl FlowState {
-    fn is_open(&self) -> bool {
-        matches!(self, Self::Open)
+impl Default for FlowState {
+    fn default() -> Self {
+        Self::Open(WriteSide::default())
     }
 }
 
-#[cfg(test)]
-pub(super) type SyncPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+impl FlowState {
+    fn is_open(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+}
 
 /// Single owner of per-stream close state and RX-enqueue commitment.
 #[derive(Default)]
 pub(super) struct Flow {
+    /// Taken after the stream table's lock where both are held; nothing takes that one under it.
     gate: Mutex<FlowState>,
     cancel: CancellationToken,
     pub(super) reads: OnceLock<ReadBufferOptions>,
     wrote: AtomicBool,
     pub(super) draining: AtomicBool,
-    #[cfg(test)]
-    pub(super) before_permit_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) after_read_half_give_back: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) before_queued_write_send: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) before_owned_write_commit: Mutex<Option<SyncPause>>,
-    #[cfg(test)]
-    pub(super) after_partial_owned_write: Mutex<Option<SyncPause>>,
 }
 
 impl Flow {
@@ -272,18 +171,72 @@ impl Flow {
             FlowClose::Remote(RemoteClose::Refused(message)) => FlowState::RemoteRefused(message),
             FlowClose::SessionAbort => FlowState::Aborted,
         };
-        *lock(&self.gate) = next;
+        let last = std::mem::replace(&mut *lock(&self.gate), next);
         self.cancel.cancel();
+        // Outside the gate, as both run other tasks' wakers.
+        if let FlowState::Open(WriteSide { place, waiter }) = last {
+            drop(place);
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Ready once the queue has a place for this stream's next frame. The place belongs to the
+    /// open state, so a stream that ends gives it back whether or not its writer polls again.
+    pub(super) fn poll_place(
+        &self,
+        cx: &mut Context<'_>,
+        queue: impl FnOnce() -> mpsc::Sender<Out>,
+    ) -> Poll<io::Result<()>> {
+        let mut gate = lock(&self.gate);
+        let FlowState::Open(side) = &mut *gate else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let place = side.place.get_or_insert_with(|| PollSender::new(queue()));
+        let Poll::Ready(reserved) = place.poll_reserve(cx) else {
+            side.waiter = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        side.waiter = None;
+        Poll::Ready(reserved.map_err(|_| io::ErrorKind::BrokenPipe.into()))
+    }
+
+    /// Queues `item` in the place `poll_place` got. `item` runs only if the stream is open.
+    pub(super) fn send(&self, item: impl FnOnce() -> Out) -> io::Result<()> {
+        match &mut *lock(&self.gate) {
+            FlowState::Open(WriteSide {
+                place: Some(place), ..
+            }) => place
+                .send_item(item())
+                .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+            _ => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// The write half is gone, and its place and its wait with it.
+    pub(super) fn drop_write_side(&self) {
+        let side = match &mut *lock(&self.gate) {
+            FlowState::Open(side) => Some(std::mem::take(side)),
+            _ => None,
+        };
+        // Outside the gate: giving the place back wakes the next in line.
+        drop(side);
+    }
+
+    /// Gives back a place the writer ended up not needing.
+    pub(super) fn give_up_place(&self) {
+        if let FlowState::Open(side) = &mut *lock(&self.gate)
+            && let Some(place) = &mut side.place
+        {
+            place.abort_send();
+        }
     }
 
     pub(super) fn commit_chunk(&self, permit: mpsc::OwnedPermit<Chunk>, chunk: Chunk) -> bool {
         let gate = lock(&self.gate);
         if !gate.is_open() {
             return false;
-        }
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.before_permit_send).take() {
-            hook();
         }
         permit.send(chunk);
         true
@@ -295,7 +248,7 @@ impl Flow {
                 Err(CoreError::TargetRefused(message.clone()).into())
             }
             FlowState::CleanEnd => Ok(()),
-            FlowState::Open | FlowState::Aborted => Err(io::Error::new(
+            FlowState::Open(_) | FlowState::Aborted => Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "anytls session closed",
             )),
@@ -318,10 +271,9 @@ impl Flow {
 
 /// Post-close lifecycle obligation produced directly by `StreamTable` removal.
 pub(super) enum ReleaseAction {
-    #[cfg(feature = "server")]
     None,
     Close,
-    Pool(Weak<Pool>),
+    Pool(Arc<Pool>, u64),
 }
 
 /// Completed stream removal carrying the exact post-unlock obligations owned by `StreamTable`.
@@ -334,112 +286,56 @@ pub(super) struct ClosePlan {
 pub(super) enum AcceptStream<R> {
     Accepted(R),
     Ignored,
-    LimitExceeded,
+    Rejected,
 }
 
-pub(super) enum Owner {
-    Pooled(Weak<Pool>),
-    #[cfg(feature = "server")]
-    Server,
-}
+pub(super) type FinRequest = (u32, tokio::time::Instant, ControlEnd);
 
-impl Owner {
-    pub(super) fn pool(&self) -> Option<&Weak<Pool>> {
-        match self {
-            Self::Pooled(pool) => Some(pool),
-            #[cfg(feature = "server")]
-            Self::Server => None,
-        }
-    }
-}
-
-pub(super) type FinRequest = (u32, tokio::time::Instant, Arc<WriteTicket>);
-
-/// Single authoritative table of open streams, client monotonic `sid` allocator,
-/// and session ownership, guarded by `Session.streams`.
+/// A server takes a stream only while the FIN channel has room for the FIN of every live one,
+/// so closing its streams never overflows the channel. A client's full channel ends the session.
 pub(super) struct StreamTable {
     pub(super) map: HashMap<u32, Entry>,
-    pub(super) next_sid: Option<u32>,
+    /// The highest id a `SYN` of this session has named. A stream's frames may still be queued
+    /// after it closes, so no later stream may take its id.
+    pub(super) last_sid: u32,
     fin_tx: mpsc::Sender<FinRequest>,
-    pub(super) fin_in_flight: usize,
-    pub(super) closing: HashMap<u32, (Vec<Arc<WriteTicket>>, Arc<WriteTicket>)>,
-    pub(super) owner: Owner,
-    #[cfg(test)]
-    pub(super) before_local_close: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl StreamTable {
-    pub(super) fn new(owner: Owner, fin_tx: mpsc::Sender<FinRequest>) -> Self {
+    pub(super) fn new(fin_tx: mpsc::Sender<FinRequest>) -> Self {
         StreamTable {
             map: HashMap::new(),
-            next_sid: Some(1),
+            last_sid: 0,
             fin_tx,
-            fin_in_flight: 0,
-            closing: HashMap::new(),
-            owner,
-            #[cfg(test)]
-            before_local_close: None,
         }
     }
 
-    pub(super) fn is_current(&self, sid: u32, flow: &Arc<Flow>) -> bool {
-        self.map
-            .get(&sid)
+    pub(super) fn open_entry(&self, sid: u32) -> Option<&Entry> {
+        self.map.get(&sid)
+    }
+
+    pub(super) fn holds(&self, sid: u32, flow: &Arc<Flow>) -> bool {
+        self.open_entry(sid)
             .is_some_and(|entry| Arc::ptr_eq(&entry.flow, flow))
     }
 
-    pub(super) fn current_entry_mut(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<&mut Entry> {
-        self.map
-            .get_mut(&sid)
-            .filter(|entry| Arc::ptr_eq(&entry.flow, flow))
+    /// A server takes only increasing ids, so `release_action` retires a session that has
+    /// issued the last one.
+    pub(super) fn alloc_sid(&mut self) -> u32 {
+        self.last_sid = self.last_sid.wrapping_add(1);
+        self.last_sid
     }
 
-    pub(super) fn register_data(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<Arc<WriteTicket>> {
-        self.current_entry_mut(sid, flow).map(Entry::add_data)
-    }
-
-    #[cfg(feature = "server")]
-    pub(super) fn register_synack(
-        &mut self,
-        sid: u32,
-        flow: &Arc<Flow>,
-    ) -> Option<Arc<WriteTicket>> {
-        let entry = self.current_entry_mut(sid, flow)?;
-        let ticket = WriteTicket::new();
-        entry.synack = Some(ticket.clone());
-        Some(ticket)
-    }
-
-    pub(super) fn fin_done(&mut self, sid: u32, ticket: &Arc<WriteTicket>) {
-        self.fin_in_flight = self.fin_in_flight.saturating_sub(1);
-        if self
-            .closing
-            .get(&sid)
-            .is_some_and(|(_, fin)| Arc::ptr_eq(fin, ticket))
-        {
-            self.closing.remove(&sid);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn fin_channel_empty(&self) -> bool {
-        self.fin_tx.capacity() == concord_transport::MAX_INCOMING_STREAMS
-    }
-
-    /// Allocates the next strictly monotonic client stream ID using checked arithmetic;
-    /// returns `None` once `u32::MAX` has already been issued so IDs never wrap around.
-    pub(super) fn alloc_sid(&mut self) -> Option<u32> {
-        let sid = self.next_sid?;
-        self.next_sid = sid.checked_add(1);
-        Some(sid)
-    }
-
-    fn release_action(&self) -> ReleaseAction {
-        match &self.owner {
-            Owner::Pooled(_) if self.next_sid.is_none() => ReleaseAction::Close,
-            Owner::Pooled(pool) => ReleaseAction::Pool(pool.clone()),
+    fn release_action(&self, role: &Role, pool: Option<&Arc<Pool>>) -> ReleaseAction {
+        match role {
+            Role::Client(side) => match pool {
+                Some(pool) if self.last_sid != u32::MAX && !pool.disable_reuse => {
+                    ReleaseAction::Pool(pool.clone(), side.seq)
+                }
+                _ => ReleaseAction::Close,
+            },
             #[cfg(feature = "server")]
-            Owner::Server => ReleaseAction::None,
+            Role::Server(_) => ReleaseAction::None,
         }
     }
 
@@ -453,12 +349,12 @@ impl StreamTable {
             tracing::debug!(sid, "anytls: ignoring duplicate active SYN");
             return AcceptStream::Ignored;
         }
-        if self.map.len() >= concord_transport::MAX_INCOMING_STREAMS {
-            return AcceptStream::LimitExceeded;
+        if sid <= self.last_sid {
+            return AcceptStream::Rejected;
         }
-        if let Some((data, fin)) = self.closing.remove(&sid) {
-            cancel_tickets(data);
-            fin.cancel();
+        self.last_sid = sid;
+        if self.map.len() >= self.fin_tx.capacity() {
+            return AcceptStream::Rejected;
         }
         let (entry, out) = make();
         self.map.insert(sid, entry);
@@ -466,71 +362,72 @@ impl StreamTable {
     }
 
     /// Removes `sid`, holding `Entry` alive until AFTER `FlowState` is published so no reader
-    /// observes an aborted channel before clean EOF, and enqueues any FIN with its deadline at
-    /// this same close commit point.
-    fn finish(&mut self, sid: u32, close: FlowClose) -> Option<ClosePlan> {
-        let mut entry = self.map.remove(&sid)?;
-        let is_local = matches!(close, FlowClose::Local);
-        let send_fin = is_local || matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
-        #[cfg(test)]
-        if is_local && let Some(hook) = self.before_local_close.take() {
-            hook();
-        }
+    /// observes an aborted channel before clean EOF, and enqueues any FIN at this same close
+    /// commit point.
+    fn finish(
+        &mut self,
+        sid: u32,
+        close: FlowClose,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
+    ) -> Option<ClosePlan> {
+        let entry = self.map.remove(&sid)?;
+        let local = matches!(close, FlowClose::Local);
+        let send_fin = local || matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
         entry.flow.close(close);
-        entry.cancel_synack();
-        let mut release = self.release_action();
-        let mut drain_data = std::mem::take(&mut entry.data_writes);
-        if is_local {
-            drain_data.retain(|t| t.is_pending());
-        } else {
-            cancel_tickets(drain_data.drain(..));
-        }
-        if send_fin && !matches!(release, ReleaseAction::Close) {
+        let mut release = self.release_action(role, pool);
+        if send_fin {
             let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;
-            let fin = WriteTicket::new();
-            if self.fin_in_flight < concord_transport::MAX_INCOMING_STREAMS
-                && self.fin_tx.try_send((sid, deadline, fin.clone())).is_ok()
-            {
-                self.fin_in_flight += 1;
-                self.closing
-                    .insert(sid, (std::mem::take(&mut drain_data), fin));
+            // Data this side already reported as written is queued ahead of the FIN, so the
+            // writer closes a session that ends here, after sending both.
+            let retire = local && matches!(release, ReleaseAction::Close);
+            let end = if retire {
+                ControlEnd::CloseSession
+            } else {
+                ControlEnd::KeepOpen
+            };
+            if let Ok(permit) = self.fin_tx.try_reserve() {
+                permit.send((sid, deadline, end));
+                if retire {
+                    release = ReleaseAction::None;
+                }
             } else {
                 release = ReleaseAction::Close;
             }
         }
-        cancel_tickets(drain_data);
         Some(ClosePlan { entry, release })
     }
 
-    pub(super) fn finish_local(&mut self, sid: u32, flow: &Arc<Flow>) -> Option<ClosePlan> {
-        self.is_current(sid, flow)
-            .then(|| self.finish(sid, FlowClose::Local))
-            .flatten()
+    pub(super) fn finish_local(
+        &mut self,
+        sid: u32,
+        flow: &Arc<Flow>,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
+    ) -> Option<ClosePlan> {
+        if !self.holds(sid, flow) {
+            return None;
+        }
+        self.finish(sid, FlowClose::Local, role, pool)
     }
 
-    pub(super) fn finish_remote(&mut self, sid: u32, close: RemoteClose) -> Option<ClosePlan> {
-        let plan = self.finish(sid, FlowClose::Remote(close));
-        if plan.is_none()
-            && let Some((data, _)) = self.closing.get_mut(&sid)
-        {
-            cancel_tickets(data.drain(..));
-        }
-        plan
+    pub(super) fn finish_remote(
+        &mut self,
+        sid: u32,
+        close: RemoteClose,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
+    ) -> Option<ClosePlan> {
+        self.finish(sid, FlowClose::Remote(close), role, pool)
     }
 
-    pub(super) fn close_all(&mut self) -> (Vec<Entry>, Option<Weak<Pool>>) {
-        let mut removed = Vec::with_capacity(self.map.len());
-        for (_, mut entry) in self.map.drain() {
-            entry.cancel_synack();
-            cancel_tickets(entry.data_writes.drain(..));
-            entry.flow.close(FlowClose::SessionAbort);
-            removed.push(entry);
-        }
-        self.fin_in_flight = 0;
-        for (_, (data, fin)) in self.closing.drain() {
-            cancel_tickets(data);
-            fin.cancel();
-        }
-        (removed, self.owner.pool().cloned())
+    pub(super) fn close_all(&mut self) -> Vec<Entry> {
+        self.map
+            .drain()
+            .map(|(_, entry)| {
+                entry.flow.close(FlowClose::SessionAbort);
+                entry
+            })
+            .collect()
     }
 }

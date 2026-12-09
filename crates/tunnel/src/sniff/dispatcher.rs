@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{DnsMode, Host};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
 use super::error::SniffError;
@@ -19,7 +19,7 @@ use super::{DomainMatch, IpMatch};
 /// Bounds the per-connection read-ahead: it covers the HTTP/2 preface and
 /// several default-sized frames while keeping lengths read from untrusted
 /// headers bounded.
-const MAX_SNIFF_BUFFER: usize = 64 * 1024;
+pub(super) const MAX_SNIFF_BUFFER: usize = 64 * 1024;
 const READ_CHUNK: usize = 4096;
 const FIRST_BYTE_WAIT: Duration = Duration::from_secs(1);
 const SNIFF_WAIT: Duration = Duration::from_secs(1);
@@ -185,7 +185,7 @@ impl Policy {
         self.skip_domain.iter().any(|m| m.matches(host.as_str()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(super) fn permissive() -> Arc<Policy> {
         Arc::new(Policy {
             force_domain: Vec::new(),
@@ -265,26 +265,17 @@ pub(super) fn is_domain_name(s: &str) -> bool {
 struct Candidate<'a> {
     sniffer: &'a dyn DataSniffer,
     override_dest: DestOverride,
-    /// The minimum buffer length required before retrying if the stream stalls.
+    /// The shortest buffer another parse can do more with.
     want: usize,
-    /// Geometric re-parse target while more bytes are already arriving.
-    parse_at: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PeekStatus {
-    ReachedTarget,
-    Quiescent,
-    Ended,
-}
-
-pub struct QuicPlan {
+pub(crate) struct QuicPlan {
     policy: Arc<Policy>,
     override_dest: DestOverride,
 }
 
 impl QuicPlan {
-    pub fn into_sniffer(self) -> Box<QuicSniffer> {
+    pub(crate) fn into_sniffer(self) -> Box<QuicSniffer> {
         Box::new(QuicSniffer::new(self.policy, self.override_dest))
     }
 }
@@ -343,26 +334,18 @@ impl Dispatcher {
         self.enable
     }
 
-    fn supports_tcp_port(&self, dst_port: u16) -> bool {
+    fn tcp_candidates(&self, dst_port: u16) -> impl Iterator<Item = Candidate<'_>> {
         self.sniffers
             .iter()
-            .any(|c| matches!(c.transport, Transport::Stream(_)) && c.supports_port(dst_port))
-    }
-
-    fn tcp_candidates(&self, dst_port: u16) -> Vec<Candidate<'_>> {
-        self.sniffers
-            .iter()
-            .filter(|c| c.supports_port(dst_port))
+            .filter(move |c| c.supports_port(dst_port))
             .filter_map(|c| match &c.transport {
                 Transport::Stream(sniffer) => Some(Candidate {
                     sniffer: sniffer.as_ref(),
                     override_dest: c.override_dest,
                     want: 1,
-                    parse_at: 1,
                 }),
                 Transport::Quic => None,
             })
-            .collect()
     }
 
     /// Reads ahead from `stream` into `head` (at most 64 KiB) and writes a
@@ -374,7 +357,7 @@ impl Dispatcher {
         head: &mut Vec<u8>,
         target: &mut SniffTarget<'_>,
     ) -> bool {
-        if !self.supports_tcp_port(target.dst_port) {
+        if self.tcp_candidates(target.dst_port).next().is_none() {
             return false;
         }
         let force = match self.policy.eligibility(target) {
@@ -394,7 +377,7 @@ impl Dispatcher {
             return false;
         }
 
-        let candidates = self.tcp_candidates(target.dst_port);
+        let candidates = self.tcp_candidates(target.dst_port).collect();
         let (host, override_dest) = match self.sniff_domain(stream, head, candidates).await {
             Ok(found) => found,
             Err(err) => {
@@ -418,7 +401,7 @@ impl Dispatcher {
 
     /// Evaluates sniffing policy and port eligibility outside NAT locks; call
     /// [`QuicPlan::into_sniffer`] only for the winning `Vacant` flow without re-invoking matchers.
-    pub fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
+    pub(crate) fn plan_udp(&self, target: &SniffTarget<'_>) -> Option<QuicPlan> {
         let quic = self
             .sniffers
             .iter()
@@ -452,31 +435,20 @@ impl Dispatcher {
         let deadline = Instant::now() + SNIFF_WAIT;
         let mut want = head.len();
         let mut target = head.len();
-        let mut stream_ended = false;
         while !candidates.is_empty() {
             if want > MAX_SNIFF_BUFFER && want > head.len() {
                 return Err(SniffError::BufferFull);
             }
-            if stream_ended && want > head.len() {
-                return Err(SniffError::Read);
-            }
-            let status = peek(stream, head, want, target, deadline).await?;
-            if status == PeekStatus::Ended {
-                stream_ended = true;
-            }
-            let quiescent = status != PeekStatus::ReachedTarget;
+            let open = peek(stream, head, want, target, deadline).await?;
 
             let data = head.as_slice();
             let mut found = None;
-            let mut next_want = 0;
-            let mut next_target = 0;
+            let mut next_want = usize::MAX;
             candidates.retain_mut(|current| {
                 if found.is_some() {
                     return false;
                 }
-                let ready =
-                    current.parse_at <= data.len() || (quiescent && current.want <= data.len());
-                if ready {
+                if current.want <= data.len() {
                     match current.sniffer.sniff(data) {
                         Ok(host) => {
                             if let Some(host) = ValidatedHost::parse(host) {
@@ -487,90 +459,71 @@ impl Dispatcher {
                         // Only a request beyond this snapshot can make progress.
                         Err(SniffError::NeedAtLeast(length)) if length > data.len() => {
                             current.want = length;
-                            current.parse_at = length
-                                .max(data.len().saturating_mul(2))
-                                .min(MAX_SNIFF_BUFFER.max(length));
                         }
                         Err(_) => return false,
                     }
                 }
-                if next_want == 0 || current.want < next_want {
-                    next_want = current.want;
-                }
-                if next_target == 0 || current.parse_at < next_target {
-                    next_target = current.parse_at;
-                }
+                next_want = next_want.min(current.want);
                 true
             });
             if let Some(found) = found {
                 return Ok(found);
             }
+            // What is left needs more, and a stream that ended or failed is not read again.
+            if !open && !candidates.is_empty() {
+                return Err(SniffError::Read);
+            }
             want = next_want;
-            target = next_target;
+            // While bytes keep arriving, parse again only once the buffer has doubled.
+            target = want
+                .max(data.len().saturating_mul(2))
+                .min(MAX_SNIFF_BUFFER.max(want));
         }
         Err(SniffError::AllFailed)
     }
 }
 
-/// Reads until `head` holds at least `want` bytes, then drains any immediately
-/// ready bytes up to `target` without blocking so multi-segment bursts avoid
-/// quadratic re-parsing while stalled peers still resolve at `want`.
+/// Reads until `head` holds at least `want` bytes, then takes what is ready up to `target`
+/// without blocking, so a burst is parsed once and a stalled peer still resolves at `want`.
+/// False when the stream ended or failed behind the bytes taken.
 async fn peek<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &mut Vec<u8>,
     want: usize,
     target: usize,
     deadline: Instant,
-) -> Result<PeekStatus, SniffError> {
-    while head.len() < want {
-        let start = head.len();
-        let room = (want - start)
-            .max(READ_CHUNK)
-            .min(MAX_SNIFF_BUFFER.saturating_sub(start));
-        head.resize(start + room, 0);
-        let read = timeout_at(
-            deadline,
-            stream.read(head.get_mut(start..).unwrap_or_default()),
-        )
-        .await;
-        match read {
-            Ok(Ok(n)) if n > 0 => head.truncate(start + n),
-            _ => {
-                head.truncate(start);
-                return Err(SniffError::Read);
-            }
-        }
-    }
-
+) -> Result<bool, SniffError> {
     let limit = target.min(MAX_SNIFF_BUFFER);
-    if head.len() >= limit {
-        return Ok(PeekStatus::ReachedTarget);
-    }
     let mut filled = head.len();
-    head.resize(limit, 0);
-    let status = std::future::poll_fn(|cx| {
-        while filled < limit {
-            let Some(slot) = head.get_mut(filled..limit) else {
-                break;
+    let read = std::future::poll_fn(|cx| {
+        loop {
+            let end = if filled < want {
+                filled
+                    + (want - filled)
+                        .max(READ_CHUNK)
+                        .min(MAX_SNIFF_BUFFER.saturating_sub(filled))
+            } else if filled < limit {
+                limit
+            } else {
+                return Poll::Ready(true);
             };
-            let mut buf = ReadBuf::new(slot);
+            head.resize(end, 0);
+            let mut buf = ReadBuf::new(head.get_mut(filled..).unwrap_or_default());
             match Pin::new(&mut *stream).poll_read(cx, &mut buf) {
-                Poll::Ready(Ok(())) => {
-                    let n = buf.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(PeekStatus::Ended);
-                    }
-                    filled += n;
-                }
-                Poll::Ready(Err(_)) => return Poll::Ready(PeekStatus::Ended),
-                Poll::Pending => return Poll::Ready(PeekStatus::Quiescent),
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => filled += buf.filled().len(),
+                Poll::Ready(_) => return Poll::Ready(false),
+                Poll::Pending if filled < want => return Poll::Pending,
+                Poll::Pending => return Poll::Ready(true),
             }
         }
-        Poll::Ready(PeekStatus::ReachedTarget)
-    })
-    .await;
+    });
+    // A deadline leaves what was read in `head`, which the caller replays.
+    let open = timeout_at(deadline, read).await;
     head.truncate(filled);
-    Ok(status)
+    match open {
+        Ok(open) if filled >= want => Ok(open),
+        _ => Err(SniffError::Read),
+    }
 }
 
 #[cfg(test)]

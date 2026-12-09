@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use concord_rules::geo::GeoFile;
+
 use super::providers::request_failure;
 use super::{Engine, NOT_INITIALIZED};
 use crate::error::Failure;
@@ -52,8 +54,7 @@ impl Engine {
     }
 
     pub fn geo_update(self: &Arc<Self>, kind: &str) -> Result<(), Failure> {
-        let file =
-            resources::geo_file_of(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
+        let file = GeoFile::from_kind(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
         let claim = self
             .shared
             .geo
@@ -61,7 +62,7 @@ impl Engine {
             .ok_or_else(|| Failure::GeoUpdating(kind.to_string()))?;
         self.shared
             .geo
-            .spawn_update(claim, self.shared.fetcher.clone(), &self.tasks);
+            .spawn_update(claim, self.shared.fetcher.clone());
         Ok(())
     }
 }

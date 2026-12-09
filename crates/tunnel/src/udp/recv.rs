@@ -1,4 +1,3 @@
-use concord_common::sync::lock;
 use concord_common::{Replies, ReplyOut, ReplySource};
 
 use super::*;
@@ -7,6 +6,14 @@ pub(super) type Answered = Option<(Address, u32, Option<Arc<Flow>>)>;
 
 thread_local! {
     static RECEIVED: RefCell<RecvBatch> = RefCell::default();
+}
+
+pub(super) fn start_receiving(inner: &Arc<Inner>, session: &Arc<Session>) {
+    if !adopt(inner, session, &session.reply.load()) {
+        inner
+            .tasks
+            .spawn_to_end(receive_loop(inner.clone(), session.clone()));
+    }
 }
 
 pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
@@ -37,15 +44,12 @@ pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
                 &from,
             );
             if !write_back(&session, &cancel, &packet, &from).await {
-                if !cancel.is_cancelled() {
-                    session.end(ConnEnd::new(EndReason::Local));
-                }
                 break;
             }
         }
     }
     session.close();
-    end_session(&inner, &session);
+    inner.nat.end_session(&session);
 }
 
 /// The batch belongs to the worker thread and cannot be held across an await, so each poll
@@ -69,9 +73,6 @@ pub(super) async fn receive_batches(
         };
         for (packet, from) in backlog {
             if !write_back(session, cancel, &packet, &from).await {
-                if !cancel.is_cancelled() {
-                    session.end(ConnEnd::new(EndReason::Local));
-                }
                 return;
             }
         }
@@ -86,7 +87,7 @@ pub(super) fn take_batch(
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
 ) -> Poll<Option<Vec<(PacketBuf, Address)>>> {
-    if tracked.record.is_closed() {
+    if session.cancelled() {
         return Poll::Ready(None);
     }
     RECEIVED.with_borrow_mut(|batch| {
@@ -101,9 +102,6 @@ pub(super) fn take_batch(
         let reply = session.reply.load();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
-            if tracked.record.is_closed() {
-                return Poll::Ready(None);
-            }
             let from = arrived(
                 inner,
                 session,
@@ -112,17 +110,16 @@ pub(super) fn take_batch(
                 payload.len(),
                 &Address::from(from),
             );
+            if session.cancelled() {
+                return Poll::Ready(None);
+            }
             if backlog.is_empty() {
                 let mut try_cx = Context::from_waker(std::task::Waker::noop());
-                match reply.poll_write_back(&mut try_cx, payload, &from) {
-                    Poll::Ready(result) => {
-                        if !delivered(result) {
-                            session.end(ConnEnd::new(EndReason::Local));
-                            return Poll::Ready(None);
-                        }
-                        continue;
+                if let Poll::Ready(result) = reply.poll_write_back(&mut try_cx, payload, &from) {
+                    if !delivered(session, result) {
+                        return Poll::Ready(None);
                     }
-                    Poll::Pending => {}
+                    continue;
                 }
             }
             let mut packet = PacketBuf::take();
@@ -143,9 +140,13 @@ pub(super) fn arrived(
     from: &Address,
 ) -> Address {
     let now = inner.nat.now();
-    session.last_active.store(now, Ordering::Relaxed);
-    tracked.downloaded(len as u64);
+    note_received(session, tracked, now, len as u64);
     answer_from(session, answered, now, from)
+}
+
+fn note_received(session: &Session, tracked: &Arc<Tracked>, now: u32, bytes: u64) {
+    session.last_active.store(now, Ordering::Relaxed);
+    tracked.downloaded(bytes);
 }
 
 /// The address to answer the client from, keeping the flow it answers alive.
@@ -171,34 +172,32 @@ pub(super) async fn write_back(
     packet: &PacketBuf,
     from: &Address,
 ) -> bool {
-    if cancel.is_cancelled() {
-        return false;
-    }
     let reply = session.reply.load();
-    if let Poll::Ready(result) = reply.poll_write_back(
-        &mut Context::from_waker(std::task::Waker::noop()),
-        packet.as_slice(),
-        from,
-    ) {
-        return delivered(result);
+    if !session.inner.recv_batches()
+        && !session.cancelled()
+        && let Poll::Ready(result) = reply.poll_write_back(
+            &mut Context::from_waker(Waker::noop()),
+            packet.as_slice(),
+            from,
+        )
+    {
+        return delivered(session, result);
     }
-    let written = reply.write_back(packet.as_slice(), from);
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => false,
-        result = written => delivered(result),
-    }
+    let write = async { delivered(session, reply.write_back(packet.as_slice(), from).await) };
+    until_cancelled(cancel, write).await == Some(true)
 }
 
 /// False when a failed write means the client is gone.
-pub(super) fn delivered(result: io::Result<()>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::debug!("[UDP] reply to the client failed: {err}");
-            !is_gone(&err)
+fn delivered(session: &Session, result: io::Result<()>) -> bool {
+    let Err(err) = result else { return true };
+    tracing::debug!("[UDP] reply to the client failed: {err}");
+    if is_gone(&err) {
+        if !session.registration.tracked().record.cancel.is_cancelled() {
+            session.end(ConnEnd::new(EndReason::Local));
         }
+        return false;
     }
+    true
 }
 
 /// The flow a reply from `from` answers, read only from this session's own index.
@@ -247,7 +246,7 @@ pub(super) fn adopt(inner: &Arc<Inner>, session: &Arc<Session>, reply: &Arc<dyn 
 async fn end_adopted(inner: Arc<Inner>, session: Arc<Session>) {
     let cancel = session.registration.tracked().record.cancel.clone();
     cancel.cancelled().await;
-    end_session(&inner, &session);
+    inner.nat.end_session(&session);
     session.wake_replies();
 }
 
@@ -273,7 +272,7 @@ impl ReplySource for Adopted {
                 *waker = Some(cx.waker().clone());
             }
         }
-        if session.ended.load(Ordering::Acquire) || self.tracked.record.cancel.is_cancelled() {
+        if session.ended.load(Ordering::Acquire) || session.cancelled() {
             return Poll::Ready(Replies::Ended);
         }
         RECEIVED.with_borrow_mut(|batch| {
@@ -281,15 +280,22 @@ impl ReplySource for Adopted {
             // To the first empty read: only that read leaves the waker with the socket, and a
             // writer told to poll again would come back through the scheduler to make it.
             loop {
-                let room = out.room();
+                let mut room = out.room();
                 if room == 0 {
-                    return Poll::Ready(Replies::Received);
+                    // Short of room for a datagram of any size: one is read only once its
+                    // length shows it fits, and the rest wait in the socket.
+                    let next = || session.inner.next_recv_len().ok();
+                    if !out.fits(0) || !next().is_some_and(|len| out.fits(len)) {
+                        return Poll::Ready(Replies::Received);
+                    }
+                    room = 1;
                 }
                 batch.limit(room);
                 match session.inner.poll_recv_batch(cx, batch) {
                     Poll::Pending if received => return Poll::Ready(Replies::Drained),
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(Err(err)) => {
+                        session.end(ConnEnd::of_error(&err));
                         session.close();
                         return Poll::Ready(Replies::Ended);
                     }
@@ -298,19 +304,22 @@ impl ReplySource for Adopted {
                 let now = self.inner.nat.now();
                 let mut bytes = 0;
                 let mut answered = lock(&self.answered);
-                for (payload, from) in batch.iter() {
+                let open = batch.iter().all(|(payload, from)| {
+                    if session.cancelled() {
+                        return false;
+                    }
                     bytes += payload.len() as u64;
                     let from = answer_from(session, &mut answered, now, &Address::from(from));
-                    if let Err(err) = out.put(payload, &from)
-                        && !delivered(Err(err))
-                    {
-                        session.close();
-                        return Poll::Ready(Replies::Ended);
-                    }
-                }
+                    delivered(session, out.put(payload, &from))
+                });
                 drop(answered);
-                session.last_active.store(now, Ordering::Relaxed);
-                self.tracked.downloaded(bytes);
+                if !open {
+                    session.close();
+                }
+                note_received(session, &self.tracked, now, bytes);
+                if !open {
+                    return Poll::Ready(Replies::Ended);
+                }
                 received = true;
             }
         })

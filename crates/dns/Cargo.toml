@@ -31,13 +31,13 @@ http-body-util = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
-regex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 concord-net = { workspace = true }
 concord-test-support = { workspace = true, features = ["tls"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }

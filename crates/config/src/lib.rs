@@ -3,6 +3,7 @@
 pub mod builtin;
 pub mod crypt;
 pub mod dns;
+pub mod domain;
 pub mod error;
 pub mod filter;
 pub mod general;
@@ -18,6 +19,7 @@ pub mod mitm;
 pub mod net;
 pub mod ntp;
 pub mod profile;
+pub mod protocol;
 pub mod provider;
 pub mod proxy;
 pub mod raw;

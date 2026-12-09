@@ -19,7 +19,7 @@ use crate::fds::AdoptedFds;
 
 mod config;
 mod lifecycle;
-mod mesh;
+pub(crate) mod mesh;
 mod mitm;
 mod network;
 mod profile;
@@ -30,7 +30,6 @@ mod tests;
 mod tun;
 
 pub use config::Reload;
-pub use proxy::valid_status_ranges;
 
 /// What the process that embeds the core knows and the core cannot find out.
 #[derive(Clone, Debug, Default)]
@@ -148,20 +147,6 @@ impl Control {
         });
     }
 
-    /// Takes the controller from the profile in force. A core running on its own
-    /// calls this when it loads its profile, not on a dashboard's reload, as
-    /// mihomo recreates the controller only when it parses its config.
-    pub async fn adopt_profile_controller(&self) {
-        if self.host_owned() {
-            return;
-        }
-        let (address, secret, cors) = self.engine.profile_controller().await;
-        self.set_external_controller(ControllerSettings {
-            address,
-            secret,
-            cors,
-        });
-    }
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
@@ -319,26 +304,34 @@ macro_rules! method {
     ($mode:ident, unary, $fun:ident, $params:ty, $result:ty, $event:ty) => {
         $mode!($fun, $params, $result);
     };
+    ($mode:ident, sized, $fun:ident, $params:ty, $result:ty, $event:ty) => {
+        $mode!($fun, $params, $result, room);
+    };
     ($mode:ident, stream, $fun:ident, $params:ty, $result:ty, $event:ty) => {
         $mode!($fun, $params, Subscription<$result, $event>);
     };
 }
 
 macro_rules! call_handler {
-    ($fun:ident, $params:ty, $output:ty) => {
+    ($fun:ident, $params:ty, $output:ty $(, $room:ident)?) => {
         pub(super) fn $fun(
             control: &Control,
             params: $params,
+            $($room: usize,)?
         ) -> impl Future<Output = Result<$output, ApiError>> + Send {
-            control.$fun(params)
+            control.$fun(params $(, $room)?)
         }
     };
 }
 
 macro_rules! forward {
-    ($fun:ident, $params:ty, $output:ty) => {
-        fn $fun(&self, params: $params) -> impl Future<Output = Result<$output, ApiError>> + Send {
-            handlers::$fun(self, params)
+    ($fun:ident, $params:ty, $output:ty $(, $room:ident)?) => {
+        fn $fun(
+            &self,
+            params: $params,
+            $($room: usize,)?
+        ) -> impl Future<Output = Result<$output, ApiError>> + Send {
+            handlers::$fun(self, params $(, $room)?)
         }
     };
 }

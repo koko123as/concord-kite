@@ -1,11 +1,11 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
 use concord_common::Address;
 use concord_quic::Fragment as Part;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::addr_codec::TUIC;
 use crate::util::invalid_data;
 
 pub(crate) const CMD_AUTH: u8 = 0;
@@ -15,9 +15,6 @@ pub(crate) const CMD_DISSOCIATE: u8 = 3;
 pub(crate) const CMD_HEARTBEAT: u8 = 4;
 pub(crate) const CMD_RESPONSE: u8 = 0xff;
 
-const ATYP_DOMAIN: u8 = 0;
-const ATYP_V4: u8 = 1;
-const ATYP_V6: u8 = 2;
 const ATYP_NONE: u8 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,153 +41,26 @@ impl Version {
     }
 }
 
-pub(crate) fn put_addr(out: &mut Vec<u8>, addr: &Address) -> io::Result<()> {
-    match addr {
-        Address::Socket(SocketAddr::V4(v4)) => {
-            out.push(ATYP_V4);
-            out.extend_from_slice(&v4.ip().octets());
-        }
-        Address::Socket(SocketAddr::V6(v6)) => {
-            out.push(ATYP_V6);
-            out.extend_from_slice(&v6.ip().octets());
-        }
-        Address::Domain(host, _) => {
-            let len = u8::try_from(host.len()).map_err(|_| invalid_data("domain name too long"))?;
-            out.push(ATYP_DOMAIN);
-            out.push(len);
-            out.extend_from_slice(host.as_bytes());
-        }
-    }
-    out.extend_from_slice(&addr.port().to_be_bytes());
-    Ok(())
-}
-
-const PORT_LEN: usize = 2;
-
-enum AddrSpan {
-    Empty,
-    Fixed(usize),
-    Domain,
-}
-
-fn addr_span(kind: u8) -> io::Result<AddrSpan> {
-    match kind {
-        ATYP_NONE => Ok(AddrSpan::Empty),
-        ATYP_V4 => Ok(AddrSpan::Fixed(4)),
-        ATYP_V6 => Ok(AddrSpan::Fixed(16)),
-        ATYP_DOMAIN => Ok(AddrSpan::Domain),
-        _ => Err(invalid_data("unknown address type")),
-    }
-}
-
-/// Computes `(host_start, host_len, total_len)` from the address kind and optional domain length.
-/// Returns `Ok(None)` when `ATYP_NONE` (total length is 1 byte).
-fn addr_range(kind: u8, domain_len: Option<u8>) -> io::Result<Option<(usize, usize, usize)>> {
-    let (host_start, host_len) = match addr_span(kind)? {
-        AddrSpan::Empty => return Ok(None),
-        AddrSpan::Fixed(len) => (1, len),
-        AddrSpan::Domain => {
-            let len = domain_len.ok_or_else(|| invalid_data("short domain length"))?;
-            (2, usize::from(len))
-        }
-    };
-    Ok(Some((
-        host_start,
-        host_len,
-        host_start + host_len + PORT_LEN,
-    )))
-}
-
-/// `Ok(None)` when `input` ends inside the address. The inner `None` is the
-/// "no address" marker of a non-first fragment.
-pub(crate) fn get_addr(input: &[u8]) -> io::Result<Option<(Option<Address>, usize)>> {
-    let Some((&kind, rest)) = input.split_first() else {
-        return Ok(None);
-    };
-    if kind == ATYP_DOMAIN && rest.is_empty() {
-        return Ok(None);
-    }
-    let Some((host_start, host_len, end)) = addr_range(kind, rest.first().copied())? else {
-        return Ok(Some((None, 1)));
-    };
-    let Some(body) = input.get(host_start..end) else {
-        return Ok(None);
-    };
-    let (host, port) = body.split_at(host_len);
-    let port = match port {
-        [hi, lo] => u16::from_be_bytes([*hi, *lo]),
-        _ => return Ok(None),
-    };
-    let addr = match kind {
-        ATYP_V4 => {
-            let octets: [u8; 4] = host.try_into().map_err(|_| invalid_data("address"))?;
-            Address::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port))
-        }
-        ATYP_V6 => {
-            let octets: [u8; 16] = host.try_into().map_err(|_| invalid_data("address"))?;
-            Address::from(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
-        }
-        _ => Address::Domain(String::from_utf8_lossy(host).as_ref().into(), port),
-    };
-    Ok(Some((Some(addr), end)))
-}
-
 /// Reads one TUIC address from a stream without waiting for EOF; `ATYP_NONE` consumes 1 byte.
 pub(crate) async fn read_opt_addr<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<Address>> {
-    let mut buf = [0u8; 1 + 1 + 255 + PORT_LEN];
-    let kind_slot = buf.get_mut(..1).unwrap_or_default();
-    reader.read_exact(kind_slot).await?;
-    let kind = *kind_slot.first().unwrap_or(&ATYP_NONE);
-    let domain_len = match addr_span(kind)? {
-        AddrSpan::Domain => {
-            let len_slot = buf.get_mut(1..2).unwrap_or_default();
-            reader.read_exact(len_slot).await?;
-            Some(*len_slot.first().unwrap_or(&0))
-        }
-        AddrSpan::Empty | AddrSpan::Fixed(_) => None,
-    };
-    let Some((start, _, len)) = addr_range(kind, domain_len)? else {
+    let mut kind = [ATYP_NONE];
+    reader.read_exact(&mut kind).await?;
+    if kind == [ATYP_NONE] {
         return Ok(None);
-    };
-    reader
-        .read_exact(buf.get_mut(start..len).unwrap_or_default())
-        .await?;
-    match get_addr(buf.get(..len).unwrap_or_default())? {
-        Some((addr, _)) => Ok(addr),
-        None => Err(invalid_data("address")),
     }
+    TUIC.read(&mut kind.as_slice().chain(reader))
+        .await
+        .map(Some)
 }
 
-/// The address of a Connect, read to its end and no further: its type and first byte say
-/// how long it is.
+/// The address of a Connect, read to its end and no further.
 #[cfg(feature = "server")]
 pub(crate) async fn read_addr<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Address> {
     read_opt_addr(reader)
         .await?
         .ok_or_else(|| invalid_data("connect without an address"))
-}
-
-async fn read_exact_growing<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    size: usize,
-) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rem = size;
-    let mut chunk = [0u8; 4096];
-    while rem > 0 {
-        let step = rem.min(chunk.len());
-        let read = reader
-            .read(chunk.get_mut(..step).unwrap_or_default())
-            .await?;
-        if read == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        out.extend_from_slice(chunk.get(..read).unwrap_or_default());
-        rem -= read;
-    }
-    Ok(out)
 }
 
 struct PacketHead {
@@ -261,7 +131,15 @@ pub(crate) async fn read_packet_body<R: AsyncRead + Unpin>(
     reader.read_exact(head_slice).await?;
     let head = PacketHead::decode(version, head_slice)?;
     let addr = read_opt_addr(reader).await?;
-    let data = read_exact_growing(reader, head.size).await?;
+    // Grows as the bytes arrive, so a stalled stream does not hold its declared size.
+    let mut data = Vec::new();
+    (&mut *reader)
+        .take(head.size as u64)
+        .read_to_end(&mut data)
+        .await?;
+    if data.len() < head.size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(head.into_incoming(addr, Bytes::from(data)))
 }
 
@@ -347,7 +225,12 @@ fn parse_packet(version: Version, input: &Bytes) -> io::Result<Incoming> {
         .split_at_checked(PacketHead::len(version))
         .ok_or_else(short)?;
     let head = PacketHead::decode(version, head_bytes)?;
-    let (addr, used) = get_addr(rest)?.ok_or_else(short)?;
+    let (addr, used) = if rest.first() == Some(&ATYP_NONE) {
+        (None, 1)
+    } else {
+        let (addr, used) = TUIC.parse(rest)?.ok_or_else(short)?;
+        (Some(addr), used)
+    };
     let start = input.len() - rest.len() + used;
     let end = start + head.size;
     if input.len() < end {
@@ -371,7 +254,7 @@ pub(crate) fn auth_v4(token: &[u8; 32]) -> Vec<u8> {
 
 pub(crate) fn connect(version: Version, dst: &Address) -> io::Result<Vec<u8>> {
     let mut out = vec![version.byte(), CMD_CONNECT];
-    put_addr(&mut out, dst)?;
+    TUIC.write(dst, &mut out)?;
     Ok(out)
 }
 
@@ -384,10 +267,16 @@ pub(crate) fn dissociate(version: Version, assoc: u32) -> Vec<u8> {
     out
 }
 
-/// Fixed part of a v5 packet plus the longest address, which is what the
+const V5_HEADER: usize = 2 + 2 + 2 + 1 + 1 + 2;
+/// Fixed part of a v5 packet plus the longest IP address, which is what the
 /// relay-size limits are computed against.
-pub(crate) const V5_OVERHEAD: usize = 2 + 2 + 2 + 1 + 1 + 2 + 19;
+pub(crate) const V5_OVERHEAD: usize = V5_HEADER + 19;
 pub(crate) const V4_OVERHEAD: usize = 2 + 4 + 2 + 19;
+
+/// The bytes ahead of a first fragment's data. A domain can be longer than any IP address.
+pub(crate) fn v5_first_overhead(dst: &Address) -> usize {
+    V5_HEADER + TUIC.len(dst)
+}
 
 pub(crate) struct Fragment<'a> {
     pub(crate) assoc: u32,
@@ -417,7 +306,7 @@ pub(crate) fn packet(version: Version, part: &Fragment<'_>) -> io::Result<Vec<u8
         }
     }
     match part.addr {
-        Some(addr) => put_addr(&mut out, addr)?,
+        Some(addr) => TUIC.write(addr, &mut out)?,
         None => out.push(ATYP_NONE),
     }
     out.extend_from_slice(part.data);
@@ -430,22 +319,6 @@ mod tests {
 
     fn dst() -> Address {
         Address::new("example.com", 443)
-    }
-
-    #[test]
-    fn addresses_round_trip() {
-        for addr in [
-            dst(),
-            Address::new("1.2.3.4", 53),
-            Address::new("2001:db8::1", 8080),
-        ] {
-            let mut out = Vec::new();
-            put_addr(&mut out, &addr).unwrap();
-            assert_eq!(get_addr(&out).unwrap(), Some((Some(addr), out.len())));
-        }
-        assert_eq!(get_addr(&[255]).unwrap(), Some((None, 1)));
-        assert_eq!(get_addr(&[1, 1, 2]).unwrap(), None);
-        assert!(get_addr(&[9]).is_err());
     }
 
     #[test]
@@ -576,10 +449,12 @@ mod tests {
             assert_eq!(read_addr(&mut reader).await.unwrap(), dst);
             assert_eq!(reader, b"data");
         }
-        let mut cut: &[u8] = &[ATYP_DOMAIN, 3, b'a'];
+        let mut cut: &[u8] = &[0, 3, b'a'];
         assert!(read_addr(&mut cut).await.is_err());
         let mut none: &[u8] = &[ATYP_NONE];
         assert!(read_addr(&mut none).await.is_err());
+        let mut not_utf8: &[u8] = &[0, 1, 0xff, 0, 80];
+        assert!(read_addr(&mut not_utf8).await.is_err());
     }
 
     #[tokio::test]

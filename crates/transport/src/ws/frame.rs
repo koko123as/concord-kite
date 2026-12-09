@@ -263,58 +263,16 @@ fn header_len(first_two: &[u8]) -> usize {
     2 + extra + mask
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveCtrl {
-    Pong,
-    PeerCloseEcho,
-    LocalClose,
-}
-
-impl ActiveCtrl {
-    fn opcode(self) -> u8 {
-        match self {
-            ActiveCtrl::Pong => OP_PONG,
-            ActiveCtrl::PeerCloseEcho | ActiveCtrl::LocalClose => OP_CLOSE,
-        }
-    }
-
-    fn is_read_reply(self) -> bool {
-        matches!(self, ActiveCtrl::Pong | ActiveCtrl::PeerCloseEcho)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SendStep {
-    Draining,
-    Flushing,
-}
-
-enum CloseSource {
-    PeerEcho(Vec<u8>),
-    Local,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FailureOwner {
-    ReadReply,
-    LocalClose,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CtrlDriver {
-    ReadReplies,
-    All,
-}
-
+/// What the control buffer holds. A failed send stays in its phase, with `ctrl` closed.
+#[derive(Clone, Copy)]
 enum CtrlPhase {
     Idle,
-    Sending {
-        kind: ActiveCtrl,
-        step: SendStep,
-        after: Option<CloseSource>,
+    Pong,
+    /// A close frame; `echo` answers the peer's.
+    Close {
+        echo: bool,
     },
     Closed,
-    Failed(FailureOwner),
 }
 
 fn is_peer_gone(err: &io::Error) -> bool {
@@ -336,134 +294,26 @@ struct WriteSide {
 
 impl WriteSide {
     fn is_closed(&self) -> bool {
-        match &self.ctrl_phase {
-            CtrlPhase::Idle => false,
-            CtrlPhase::Closed | CtrlPhase::Failed(_) => true,
-            CtrlPhase::Sending { kind, after, .. } => *kind != ActiveCtrl::Pong || after.is_some(),
-        }
+        matches!(self.ctrl_phase, CtrlPhase::Close { .. } | CtrlPhase::Closed)
+            || !self.ctrl.is_active()
     }
 
     fn has_read_reply(&self) -> bool {
-        match &self.ctrl_phase {
-            CtrlPhase::Idle | CtrlPhase::Closed => false,
-            CtrlPhase::Failed(owner) => *owner == FailureOwner::ReadReply,
-            CtrlPhase::Sending { kind, after, .. } => {
-                kind.is_read_reply() || matches!(after, Some(CloseSource::PeerEcho(_)))
-            }
-        }
+        matches!(
+            self.ctrl_phase,
+            CtrlPhase::Pong | CtrlPhase::Close { echo: true }
+        )
     }
 
-    fn start_ctrl(&mut self, kind: ActiveCtrl, payload: &[u8]) {
+    fn queue_ctrl(&mut self, opcode: u8, payload: &[u8], phase: CtrlPhase) {
         self.ctrl
-            .queue_with(|out| encode_frame(out, kind.opcode(), payload, self.client));
-        self.ctrl_phase = CtrlPhase::Sending {
-            kind,
-            step: SendStep::Draining,
-            after: None,
-        };
+            .queue_with(|out| encode_frame(out, opcode, payload, self.client));
+        self.ctrl_phase = phase;
     }
 
-    fn start_close(&mut self, source: CloseSource) {
-        match source {
-            CloseSource::Local => self.start_ctrl(ActiveCtrl::LocalClose, &1000u16.to_be_bytes()),
-            CloseSource::PeerEcho(payload) => self.start_ctrl(ActiveCtrl::PeerCloseEcho, &payload),
-        }
-    }
-
-    fn fail_ctrl(&mut self, kind: ActiveCtrl) {
-        self.ctrl.clear();
-        self.ctrl_phase = CtrlPhase::Failed(if kind.is_read_reply() {
-            FailureOwner::ReadReply
-        } else {
-            FailureOwner::LocalClose
-        });
-    }
-
-    fn poll_read_replies<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.poll_ctrl(io, cx, CtrlDriver::ReadReplies)
-    }
-
-    fn poll_all_ctrl<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.poll_ctrl(io, cx, CtrlDriver::All)
-    }
-
-    /// Drains any in-flight data frame and pending control frames, flushing each control
-    /// frame on `io` before completing or starting a queued close frame.
-    fn poll_ctrl<W: AsyncWrite + Unpin + ?Sized>(
-        &mut self,
-        io: &mut W,
-        cx: &mut Context<'_>,
-        driver: CtrlDriver,
-    ) -> Poll<io::Result<()>> {
-        let read_only = driver == CtrlDriver::ReadReplies;
-        loop {
-            let (kind, step) = match self.ctrl_phase {
-                CtrlPhase::Idle | CtrlPhase::Closed => return Poll::Ready(Ok(())),
-                CtrlPhase::Failed(FailureOwner::LocalClose)
-                | CtrlPhase::Sending {
-                    kind: ActiveCtrl::LocalClose,
-                    ..
-                } if read_only => return Poll::Ready(Ok(())),
-                CtrlPhase::Failed(_) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                CtrlPhase::Sending { kind, step, .. } => (kind, step),
-            };
-            if let Err(err) = ready!(self.out.poll_drain(io, cx)) {
-                self.fail_ctrl(kind);
-                return Poll::Ready(Err(err));
-            }
-            let io_step = match step {
-                SendStep::Draining => self.ctrl.poll_drain(io, cx),
-                SendStep::Flushing => Pin::new(&mut *io).poll_flush(cx),
-            };
-            match ready!(io_step) {
-                Err(err) if kind == ActiveCtrl::PeerCloseEcho && is_peer_gone(&err) => {
-                    self.ctrl.clear();
-                    self.ctrl_phase = CtrlPhase::Closed;
-                    return Poll::Ready(Ok(()));
-                }
-                Err(err) => {
-                    self.fail_ctrl(kind);
-                    return Poll::Ready(Err(err));
-                }
-                Ok(()) if step == SendStep::Draining => {
-                    if let CtrlPhase::Sending { step, .. } = &mut self.ctrl_phase {
-                        *step = SendStep::Flushing;
-                    }
-                }
-                Ok(()) => {
-                    if let CtrlPhase::Sending { after, .. } = &mut self.ctrl_phase
-                        && let Some(next_close) = after.take()
-                    {
-                        self.start_close(next_close);
-                        continue;
-                    }
-                    self.ctrl_phase = match kind {
-                        ActiveCtrl::Pong => CtrlPhase::Idle,
-                        _ => CtrlPhase::Closed,
-                    };
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-    }
-
-    fn queue_close(&mut self, source: CloseSource) {
-        match &mut self.ctrl_phase {
-            CtrlPhase::Idle => self.start_close(source),
-            CtrlPhase::Sending {
-                kind: ActiveCtrl::Pong,
-                after: after @ None,
-                ..
-            } => *after = Some(source),
-            CtrlPhase::Sending { .. } | CtrlPhase::Closed | CtrlPhase::Failed(_) => {}
+    fn queue_close(&mut self, echo: bool, payload: &[u8]) {
+        if matches!(self.ctrl_phase, CtrlPhase::Idle) && self.ctrl.is_active() {
+            self.queue_ctrl(OP_CLOSE, payload, CtrlPhase::Close { echo });
         }
     }
 
@@ -471,11 +321,43 @@ impl WriteSide {
         match reply {
             Reply::Ping(payload) => {
                 if matches!(self.ctrl_phase, CtrlPhase::Idle) {
-                    self.start_ctrl(ActiveCtrl::Pong, &payload);
+                    self.queue_ctrl(OP_PONG, &payload, CtrlPhase::Pong);
                 }
             }
-            Reply::Close(payload) => self.queue_close(CloseSource::PeerEcho(payload)),
+            Reply::Close(payload) => self.queue_close(true, &payload),
         }
+    }
+
+    /// Drains any in-flight data frame and then the control frames, flushing them on `io`.
+    /// The read half calls it only while [`Self::has_read_reply`], leaving a close this end
+    /// started to the writer.
+    fn poll_ctrl<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let (done, echo) = match self.ctrl_phase {
+            CtrlPhase::Idle | CtrlPhase::Closed => return Poll::Ready(Ok(())),
+            CtrlPhase::Pong => (CtrlPhase::Idle, false),
+            CtrlPhase::Close { echo } => (CtrlPhase::Closed, echo),
+        };
+        self.ctrl.check_state()?;
+        if let Err(err) = ready!(self.out.poll_drain(io, cx)) {
+            return Poll::Ready(Err(self.ctrl.fail(err)));
+        }
+        let sent = match ready!(self.ctrl.poll_drain(io, cx)) {
+            Ok(()) => ready!(Pin::new(io).poll_flush(cx)),
+            failed => failed,
+        };
+        match sent {
+            Ok(()) => self.ctrl_phase = done,
+            Err(err) if echo && is_peer_gone(&err) => {
+                self.ctrl.clear();
+                self.ctrl_phase = CtrlPhase::Closed;
+            }
+            Err(err) => return Poll::Ready(Err(self.ctrl.fail(err))),
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
@@ -491,7 +373,7 @@ impl WriteSide {
             self.out.check_state()?;
             return Poll::Ready(Ok(0));
         }
-        ready!(self.poll_all_ctrl(io, cx))?;
+        ready!(self.poll_ctrl(io, cx))?;
         let client = self.client;
         self.out
             .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
@@ -504,7 +386,7 @@ impl WriteSide {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_all_ctrl(io, cx))?;
+        ready!(self.poll_ctrl(io, cx))?;
         ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_flush(cx)
     }
@@ -515,8 +397,10 @@ impl WriteSide {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         ready!(self.out.poll_drain(io, cx))?;
-        self.queue_close(CloseSource::Local);
-        ready!(self.poll_all_ctrl(io, cx))?;
+        // An owed pong stays the read half's to finish should this call be abandoned.
+        ready!(self.poll_ctrl(io, cx))?;
+        self.queue_close(false, &1000u16.to_be_bytes());
+        ready!(self.poll_ctrl(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
     }
 }
@@ -583,7 +467,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         let this = self.get_mut();
         loop {
             if this.write.has_read_reply() {
-                ready!(this.write.poll_read_replies(&mut this.inner, cx))?;
+                ready!(this.write.poll_ctrl(&mut this.inner, cx))?;
             }
             match ready!(poll_step(&mut this.read, &mut this.inner, cx, buf))? {
                 Step::Filled => return Poll::Ready(Ok(())),
@@ -664,16 +548,14 @@ impl WsRead {
         let mut locked = lock(&self.shared.locked);
         let Locked { io, side } = &mut *locked;
         let had_out = !side.out.is_empty();
-        let res = side.poll_read_replies(io, &mut both);
+        // The writer may have sent the reply and queued its own close since the flag was read.
+        let res = if side.has_read_reply() {
+            side.poll_ctrl(io, &mut both)
+        } else {
+            Poll::Ready(Ok(()))
+        };
         self.shared.sync_read_reply(side);
-        let local_close = matches!(
-            side.ctrl_phase,
-            CtrlPhase::Sending {
-                kind: ActiveCtrl::LocalClose,
-                ..
-            }
-        );
-        let wake_writer = (had_out && (side.out.is_empty() || res.is_ready())) || local_close;
+        let wake_writer = had_out && (side.out.is_empty() || res.is_ready());
         drop(locked);
         if wake_writer {
             self.shared.write.wake();
@@ -1513,6 +1395,11 @@ mod tests {
             matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::TimedOut),
             "expected TimedOut from PeerCloseEcho, got {res:?}"
         );
+        let res = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
+        assert!(
+            matches!(res, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "a failed echo stays failed, got {res:?}"
+        );
     }
 
     #[test]
@@ -1552,6 +1439,40 @@ mod tests {
     }
 
     #[test]
+    fn nothing_follows_a_queued_local_close() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, OP_PING, b"hi", false);
+        encode_frame(&mut wire, OP_BINARY, b"peer", false);
+        let mut ws = WsStream::new(ControlledIo::new(wire, 0), true);
+        assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
+
+        let mut dst = [0u8; 4];
+        let mut rb = ReadBuf::new(&mut dst);
+        assert!(matches!(
+            Pin::new(&mut ws).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"peer");
+        let write = Pin::new(&mut ws).poll_write(&mut cx, b"late");
+        assert!(
+            matches!(write, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "got {write:?}"
+        );
+
+        ws.inner.write_budget = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut ws).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            decode_ws_frames(&ws.inner.written),
+            vec![(OP_CLOSE, 1000u16.to_be_bytes().to_vec())]
+        );
+    }
+
+    #[test]
     fn ws_pong_and_local_shutdown_flush_inner_and_send_both_frames_in_order() {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -1565,18 +1486,16 @@ mod tests {
         let mut rb = ReadBuf::new(&mut dst);
         assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending());
 
-        // Local shutdown while Pong is pending queues Close after Pong rather than mixing buffers.
         assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
 
-        // Drain Pong bytes while flush is still Pending: Close must not start until Pong flushes.
         ws.inner.write_budget = usize::MAX;
         assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
         assert_eq!(
             decode_ws_frames(&ws.inner.written),
-            vec![(OP_PONG, b"hi".to_vec())]
+            vec![(OP_PONG, b"hi".to_vec())],
+            "no close is committed before the pong is flushed"
         );
 
-        // Unblock flush: Pong flushes, then LocalClose drains and flushes.
         ws.inner.flush_pending = false;
         assert!(matches!(
             Pin::new(&mut ws).poll_shutdown(&mut cx),
@@ -1589,6 +1508,42 @@ mod tests {
                 (OP_CLOSE, 1000u16.to_be_bytes().to_vec()),
             ]
         );
-        assert!(ws.inner.flushes >= 2);
+        assert_eq!(ws.inner.flushes, 2);
+    }
+
+    #[test]
+    fn the_read_half_finishes_its_pong_after_a_shutdown_is_abandoned() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for flush_only in [false, true] {
+            let mut wire = Vec::new();
+            encode_frame(&mut wire, OP_PING, b"hi", false);
+            encode_frame(&mut wire, OP_BINARY, b"data", false);
+            let mut io = ControlledIo::new(wire, if flush_only { usize::MAX } else { 0 });
+            io.flush_pending = true;
+            let mut ws = WsStream::new(io, true);
+
+            let mut dst = [0u8; 4];
+            let mut rb = ReadBuf::new(&mut dst);
+            assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending());
+            assert!(Pin::new(&mut ws).poll_shutdown(&mut cx).is_pending());
+
+            ws.inner.write_budget = usize::MAX;
+            assert!(
+                Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending(),
+                "the read waits for the pong's flush"
+            );
+            ws.inner.flush_pending = false;
+            assert!(matches!(
+                Pin::new(&mut ws).poll_read(&mut cx, &mut rb),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(rb.filled(), b"data");
+            assert_eq!(
+                decode_ws_frames(&ws.inner.written),
+                vec![(OP_PONG, b"hi".to_vec())]
+            );
+            assert_eq!(ws.inner.flushes, 1);
+        }
     }
 }

@@ -205,40 +205,35 @@ func (n *node) attachDNSConfigHook(manager *dns.Manager) {
 // digestChanged asks for the tailnet to be read again. One request waits at most, so a burst
 // of notifications costs one reading after the one in progress.
 func (n *node) digestChanged() {
-	if !n.cfg.Netmap {
-		return
-	}
 	select {
 	case n.digestDue <- struct{}{}:
 	default:
 	}
 }
 
-func (n *node) readStatus(ctx context.Context) (*ipnstate.Status, error) {
-	if n.statusReader != nil {
-		status, _, err := n.statusReader(ctx)
-		return status, err
-	}
-	lc, err := n.server.LocalClient()
+func (b serverBackend) status(ctx context.Context) (*ipnstate.Status, error) {
+	lc, err := b.n.server.LocalClient()
 	if err != nil {
 		return nil, err
 	}
 	return lc.Status(ctx)
 }
 
-func (n *node) readStatusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-	if n.statusReader != nil {
-		return n.statusReader(ctx)
+func (b serverBackend) prefs(ctx context.Context) (*ipn.Prefs, error) {
+	lc, err := b.n.server.LocalClient()
+	if err != nil {
+		return nil, err
 	}
-	lc, err := n.server.LocalClient()
+	return lc.GetPrefs(ctx)
+}
+
+// statusAndPrefs reads what a digest is built from.
+func (n *node) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	status, err := n.backend.status(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	status, err := lc.Status(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	prefs, err := lc.GetPrefs(ctx)
+	prefs, err := n.backend.prefs(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -270,9 +265,26 @@ func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs
 	return buildDigest(status, effDNS, prefs), nil
 }
 
-func (n *node) digestLoop() {
+// startExit applies the configured exit node IP on its first call and reports whether it did.
+func (n *node) startExit() func() bool {
+	pending := n.exitNodeByIP()
+	return func() bool {
+		if !pending {
+			return false
+		}
+		pending = false
+		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+		defer cancel()
+		err := n.backend.setExitNodeIP(ctx, n.cfg.ExitNode)
+		if err != nil {
+			n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
+		}
+		return err == nil
+	}
+}
+
+func (n *node) digestLoop(startExit func() bool) {
 	defer n.wg.Done()
-	exitPending := n.exitNodeByIP()
 	var last []byte
 	for {
 		select {
@@ -280,12 +292,9 @@ func (n *node) digestLoop() {
 			return
 		case <-n.digestDue:
 		}
-		status, prefs, err := n.readStatusAndPrefs(n.ctx)
-		if err == nil && exitPending && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil {
-			exitPending = false
-			if exitErr := n.applyExitNodeIP(); exitErr != nil {
-				n.emit(C.CTS_EVENT_ERROR, "exit node: "+exitErr.Error())
-			} else if s2, p2, err2 := n.readStatusAndPrefs(n.ctx); err2 == nil {
+		status, prefs, err := n.statusAndPrefs(n.ctx)
+		if err == nil && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil && startExit() {
+			if s2, p2, err2 := n.statusAndPrefs(n.ctx); err2 == nil {
 				status, prefs = s2, p2
 			}
 		}

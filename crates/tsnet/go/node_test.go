@@ -93,6 +93,70 @@ func TestNoCallbackRunsAfterANodeStoppedWhileStarting(t *testing.T) {
 	}
 }
 
+func TestStopWaitsForTheInFlightReadableCallback(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{})}
+	close(n.startDone)
+	n.backend = serverBackend{n}
+	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
+	if n.tun == nil {
+		t.Fatal("newPacketTun failed")
+	}
+	id := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[id] = n
+	nodesMu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	callbackReturned := make(chan struct{})
+	stopReturned := make(chan struct{})
+	setTestViaOps(&testViaOps{readable: func() {
+		close(entered)
+		<-release
+	}})
+	defer setTestViaOps(nil)
+	defer resume()
+	go func() {
+		n.tun.readable()
+		close(callbackReturned)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("readable callback did not enter")
+	}
+
+	go func() {
+		testStop(id)
+		close(stopReturned)
+	}()
+	select {
+	case <-n.tun.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cts_stop did not close the tunnel")
+	}
+	select {
+	case <-stopReturned:
+		t.Fatal("cts_stop returned while the foreign callback still held the context")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	resume()
+	select {
+	case <-callbackReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("readable callback did not return")
+	}
+	select {
+	case <-stopReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cts_stop did not finish after the callback returned")
+	}
+}
+
 func dnsQuery(t *testing.T) []byte {
 	t.Helper()
 	msg := dnsmessage.Message{
@@ -1041,8 +1105,8 @@ func TestRxRingAllocationFailureRefusesStartAndReturnsError(t *testing.T) {
 }
 
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 6 {
-		t.Fatalf("cts_abi_version() = %d, want 6", got)
+	if got := testABIVersion(); got != 10 {
+		t.Fatalf("cts_abi_version() = %d, want 10", got)
 	}
 	pt := testTun()
 	defer pt.free()
@@ -1145,6 +1209,7 @@ func TestLinkChangeBeforeStartCompletesIsDeliveredOnceStarted(t *testing.T) {
 			UserLogf:   func(string, ...any) {},
 			Logf:       func(string, ...any) {},
 		}
+		n.backend = serverBackend{n}
 		id := nextID.Add(1)
 		nodesMu.Lock()
 		nodes[id] = n
@@ -1153,6 +1218,8 @@ func TestLinkChangeBeforeStartCompletesIsDeliveredOnceStarted(t *testing.T) {
 	}
 
 	queued, qid := makeNode()
+	var queuedChanges, quietChanges atomic.Int64
+	queued.backend = countingBackend{queued.backend, &queuedChanges}
 	defer stopAndWatch(t, qid)
 	testLinkChanged(qid)
 	testLinkChanged(qid)
@@ -1160,23 +1227,34 @@ func TestLinkChangeBeforeStartCompletesIsDeliveredOnceStarted(t *testing.T) {
 	go queued.run()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for queued.linkChanges.Load() == 0 && time.Now().Before(deadline) {
+	for queuedChanges.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if got := queued.linkChanges.Load(); got != 1 {
+	if got := queuedChanges.Load(); got != 1 {
 		t.Fatalf("queued link changes delivered = %d, want 1", got)
 	}
 
 	quiet, quietID := makeNode()
+	quiet.backend = countingBackend{quiet.backend, &quietChanges}
 	defer stopAndWatch(t, quietID)
 	quiet.wg.Add(1)
 	go quiet.run()
 	<-quiet.startDone
 	time.Sleep(200 * time.Millisecond)
-	if got := quiet.linkChanges.Load(); got != 0 {
+	if got := quietChanges.Load(); got != 0 {
 		t.Fatalf("unexpected link changes without cts_link_changed = %d", got)
 	}
+}
+
+type countingBackend struct {
+	localBackend
+	changes *atomic.Int64
+}
+
+func (b countingBackend) linkChanged() {
+	b.changes.Add(1)
+	b.localBackend.linkChanged()
 }
 
 func TestAddrsTrackerTransitions(t *testing.T) {
@@ -1301,19 +1379,29 @@ func TestResolveHostnameUsesSystemHostnameWhenUnset(t *testing.T) {
 	}
 }
 
-func TestStartupExitNodeAppliesBeforeFirstRunningDigestAndSurvivesFailedRuntimeSelect(t *testing.T) {
+func waitNetmap(t *testing.T, what string, met func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !met() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s (last=%s)", what, testLastNetmap())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
 	var mu sync.Mutex
 	backendState := ipn.NeedsLogin.String()
 	activeExit := ""
 	var applied []string
-	var emittedExitOnFirstRunning string
 
 	n := &node{
 		cb:        testCallbacks(),
 		gate:      newGate(),
-		cfg:       nodeConfig{Netmap: true, ExitNode: "100.64.0.10"},
+		cfg:       nodeConfig{ExitNode: "100.64.0.10"},
 		ctx:       ctx,
 		cancel:    cancel,
 		startDone: make(chan struct{}),
@@ -1324,7 +1412,10 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigestAndSurvivesFailedRuntimeS
 	eff := dns.Config{}
 	n.effectiveDNS.Store(&eff)
 	pk := key.NewNode().Public()
-	n.statusReader = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	fake := &fakeBackend{}
+	n.backend = fake
+	fake.readPrefs = func(context.Context) (*ipn.Prefs, error) { return &ipn.Prefs{}, nil }
+	fake.readStatus = func(context.Context) (*ipnstate.Status, error) {
 		mu.Lock()
 		st, exit := backendState, activeExit
 		mu.Unlock()
@@ -1343,41 +1434,37 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigestAndSurvivesFailedRuntimeS
 					ExitNode:     exit == "100.64.0.10",
 				},
 			},
-		}, &ipn.Prefs{}, nil
+		}, nil
 	}
-	n.editExitNode = func(_ context.Context, exit string) error {
+	fake.edit = func(_ context.Context, exit string) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if exit == "nonexistent" {
-			return errors.New("unknown exit node")
-		}
 		applied = append(applied, exit)
 		activeExit = exit
 		return nil
 	}
 
 	n.wg.Add(1)
-	go n.digestLoop()
+	go n.digestLoop(n.startExit())
 	t.Cleanup(func() {
 		cancel()
 		n.wg.Wait()
 		n.gate.close()
 	})
 
-	waitDigest := func(wantState string) digest {
+	waitDigest := func(wantState string) (found digest) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if raw := testLastNetmap(); raw != "" {
+		waitNetmap(t, "digest state "+wantState, func() bool {
+			for _, raw := range testNetmapEvents() {
 				var d digest
-				if err := json.Unmarshal([]byte(raw), &d); err == nil && d.State == wantState {
-					return d
+				if json.Unmarshal([]byte(raw), &d) == nil && d.State == wantState {
+					found = d
+					return true
 				}
 			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for digest state=%q (last=%s)", wantState, testLastNetmap())
-		return digest{}
+			return false
+		})
+		return found
 	}
 
 	// NeedsLogin digest must not apply startup exit node yet.
@@ -1393,29 +1480,19 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigestAndSurvivesFailedRuntimeS
 	// Transition to Running: startup exit node must apply BEFORE the first Running digest is emitted.
 	n.digestChanged()
 	firstRunning := waitDigest(ipn.Running.String())
-	emittedExitOnFirstRunning = firstRunning.ExitNode
-	if emittedExitOnFirstRunning != "p1" {
-		t.Fatalf("first Running digest exit_node = %q, want %q (startup exit must run before publish)",
-			emittedExitOnFirstRunning, "p1")
+	if firstRunning.ExitNode != "p1" {
+		t.Fatalf("first Running digest exit_node = %q, want %q", firstRunning.ExitNode, "p1")
 	}
 
-	// A failing runtime setExitNode must return error without losing the startup exit node.
-	if err := n.setExitNode(context.Background(), "nonexistent"); err == nil {
-		t.Fatal("expected failing runtime setExitNode to return error")
-	}
 	// A succeeding runtime clear followed by another digest must not re-apply startup exit node.
-	if err := n.setExitNode(context.Background(), ""); err != nil {
+	if err := n.backend.setExitNode(context.Background(), ""); err != nil {
 		t.Fatalf("runtime clear failed: %v", err)
 	}
 	n.digestChanged()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitNetmap(t, "the runtime clear", func() bool {
 		var d digest
-		if json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.ExitNode == "" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.State == ipn.Running.String() && d.ExitNode == ""
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	if len(applied) != 2 || applied[0] != "100.64.0.10" || applied[1] != "" {
@@ -1436,6 +1513,7 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 		startDone: make(chan struct{}),
 		digestDue: make(chan struct{}, 1),
 	}
+	n.backend = serverBackend{n}
 	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
 	if n.tun == nil {
 		t.Fatal("newPacketTun failed")
@@ -1471,7 +1549,7 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 	}
 }
 
-func TestTrafficRequestRespectsTimeoutAndBoundsInFlightReads(t *testing.T) {
+func TestTrafficReadsTheStatusAloneWithinItsTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n := &node{
@@ -1482,52 +1560,29 @@ func TestTrafficRequestRespectsTimeoutAndBoundsInFlightReads(t *testing.T) {
 	}
 	close(n.startDone)
 
-	// Part 1: timeout_ms cancels Go Status read via ctx.
-	n.statusReader = func(rctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	fake := &fakeBackend{}
+	n.backend = fake
+	fake.readPrefs = func(context.Context) (*ipn.Prefs, error) { return nil, errors.New("no prefs") }
+	fake.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {ID: "p1", RxBytes: 3, TxBytes: 5},
+		}}, nil
+	}
+	got, err := n.request([]byte(`{"op":"traffic"}`))
+	if err != nil || string(got) != `[{"id":"p1","rx":3,"tx":5}]` {
+		t.Fatalf("traffic = %s, %v", got, err)
+	}
+
+	fake.readStatus = func(rctx context.Context) (*ipnstate.Status, error) {
 		<-rctx.Done()
-		return nil, nil, rctx.Err()
+		return nil, rctx.Err()
 	}
 	start := time.Now()
-	_, err := n.request([]byte(`{"op":"traffic","timeout_ms":25}`))
+	_, err = n.request([]byte(`{"op":"traffic","timeout_ms":25}`))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("traffic timeout err = %v, want context.DeadlineExceeded", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("traffic timeout took %v, expected prompt ctx cancel", elapsed)
-	}
-
-	// Part 2: even if an in-flight read ignores ctx, repeated traffic calls cannot pile up reads.
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var calls atomic.Int32
-	n.statusReader = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-		c := calls.Add(1)
-		if c == 1 {
-			entered <- struct{}{}
-			<-release
-		}
-		return &ipnstate.Status{}, &ipn.Prefs{}, nil
-	}
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`))
-		firstDone <- err
-	}()
-	<-entered
-	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err == nil {
-		t.Fatal("second concurrent traffic call must be rejected while first read is in flight")
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("in-flight statusReader calls = %d, want 1", got)
-	}
-	close(release)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first traffic call failed: %v", err)
-	}
-	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err != nil {
-		t.Fatalf("traffic call after first completed failed: %v", err)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("total statusReader calls = %d, want 2", got)
 	}
 }

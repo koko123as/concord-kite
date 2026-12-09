@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, Notify};
 
 use super::lookup_v4;
 use super::support::*;
-use crate::client::{Client, ClientRef, Params};
+use crate::client::{Client, ClientRef, Params, by_deadline};
 use crate::dialer::{Connector, Cx, Shared, UdpLink, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -117,6 +117,7 @@ async fn doq_rejects_zero_length_prefix_and_short_frame() {
 
     let err_zero = client.exchange(&req, cx).await.unwrap_err();
     assert_eq!(err_zero.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err_zero.to_string(), "empty DoQ response");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     mode.store(1, Ordering::SeqCst);
@@ -434,11 +435,14 @@ impl SwitchClient {
 
 #[async_trait]
 impl Client for SwitchClient {
-    async fn exchange(&self, req: &Message, _cx: Cx) -> io::Result<Message> {
+    async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         match self.mode.load(Ordering::SeqCst) {
             MODE_FAST => Ok(answer_with(self.ip)(req).unwrap()),
-            MODE_SILENT => std::future::pending().await,
+            MODE_SILENT => {
+                tokio::time::sleep_until(cx.deadline).await;
+                Err(io::ErrorKind::TimedOut.into())
+            }
             _ => Err(io::Error::new(io::ErrorKind::ConnectionReset, "boom")),
         }
     }
@@ -512,6 +516,28 @@ async fn prefer_h3_reset_reprobes_both_directions_including_silent_h3() {
     );
     let recovered = client.exchange(&req, cx).await.unwrap();
     assert_eq!(msg::answer_ips(&recovered), vec![ip("10.0.56.3")]);
+}
+
+#[tokio::test]
+async fn a_silent_preferred_h3_is_cleared_at_the_deadline() {
+    use crate::resolver::batch_exchange;
+
+    let h3 = SwitchClient::new("https://h3.test/dns-query", 3, MODE_FAST);
+    let h2 = SwitchClient::new("https://h2.test/dns-query", 2, MODE_SILENT);
+    let prefer: [ClientRef; 1] = [Arc::new(PreferH3Client::new(h3.clone(), h2.clone()))];
+    let req = msg::build_query("prefer.test", RecordType::A).unwrap();
+    let soon = || {
+        let mut cx = Cx::new(Initiator::App);
+        cx.deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        cx
+    };
+    batch_exchange(&prefer, &req, soon()).await.unwrap();
+
+    h3.mode.store(MODE_SILENT, Ordering::SeqCst);
+    h2.mode.store(MODE_FAST, Ordering::SeqCst);
+    assert!(batch_exchange(&prefer, &req, soon()).await.is_err());
+    let next = batch_exchange(&prefer, &req, soon()).await.unwrap();
+    assert_eq!(msg::answer_ips(&next.msg), vec![ip("10.0.56.2")]);
 }
 
 #[tokio::test]
@@ -597,14 +623,17 @@ async fn a_probe_started_before_reset_cannot_choose_for_the_new_network() {
 
     #[async_trait]
     impl Client for OldH2 {
-        async fn exchange(&self, req: &Message, _: Cx) -> io::Result<Message> {
-            let reached = self.reached.lock().unwrap().take();
-            let Some(reached) = reached else {
-                return std::future::pending().await;
-            };
-            reached.send(()).unwrap();
-            (&mut *self.release.lock().await).await.unwrap();
-            Ok(answer_with(Ipv4Addr::new(10, 0, 56, 2))(req).unwrap())
+        async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
+            by_deadline(cx, async {
+                let reached = self.reached.lock().unwrap().take();
+                let Some(reached) = reached else {
+                    return std::future::pending().await;
+                };
+                reached.send(()).unwrap();
+                (&mut *self.release.lock().await).await.unwrap();
+                Ok(answer_with(Ipv4Addr::new(10, 0, 56, 2))(req).unwrap())
+            })
+            .await
         }
 
         fn address(&self) -> String {
@@ -795,6 +824,251 @@ async fn an_old_failure_does_not_remove_or_retry_over_a_live_new_flight() {
     .expect("the follower must share the new flight");
     assert_eq!(first.unwrap(), vec![ip("10.0.57.9")]);
     assert_eq!(joined.unwrap(), vec![ip("10.0.57.9")]);
+}
+
+#[tokio::test]
+async fn an_encrypted_upstream_s_certificate_is_checked_unless_the_profile_skips_it() {
+    let address = Ipv4Addr::new(10, 0, 0, 11);
+    let dot = serve_tls(answer_with(address)).await;
+    let doq = serve_quic(answer_with(address)).await;
+    let h3 = serve_h3(answer_with(address)).await;
+    for url in [
+        format!("tls://{}", dot.addr),
+        format!("quic://127.0.0.1:{}", doq.addr.port()),
+        format!("https://127.0.0.1:{}/dns-query#h3=true", h3.addr.port()),
+    ] {
+        let (resolver, _) = build(&config(std::slice::from_ref(&url)));
+        assert!(lookup_v4(&resolver, "cert.test").await.is_err(), "{url}");
+    }
+    assert_eq!(dot.hits() + doq.hits() + h3.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_flight_that_died_does_not_hold_its_name() {
+    use crate::resolver::{Group, GroupParts};
+
+    struct PanicsOnce(AtomicUsize);
+
+    #[async_trait]
+    impl Client for PanicsOnce {
+        async fn exchange(&self, req: &Message, _: Cx) -> io::Result<Message> {
+            assert_ne!(self.0.fetch_add(1, Ordering::SeqCst), 0, "the flight dies");
+            Ok(answer_with(Ipv4Addr::new(10, 0, 57, 3))(req).unwrap())
+        }
+
+        fn address(&self) -> String {
+            "udp://panics.test:53".into()
+        }
+    }
+
+    let group = Group::new(
+        GroupParts {
+            main: vec![Arc::new(PanicsOnce(AtomicUsize::new(0))) as ClientRef],
+            fallback: Vec::new(),
+            fallback_domain: Vec::new(),
+            fallback_ip: Vec::new(),
+            fallback_lazy: false,
+            policy: Arc::new(Vec::new()),
+            cache_algorithm: Default::default(),
+            cache_size: 16,
+            ipv6_timeout: Duration::ZERO,
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+        },
+        Arc::new(Sink::default()),
+    );
+    let req = msg::build_query("died.test", RecordType::A).unwrap();
+    assert!(group.exchange(&req, Initiator::App).await.is_err());
+    let answer = group.exchange(&req, Initiator::App).await.unwrap();
+    assert_eq!(msg::answer_ips(&answer), vec![ip("10.0.57.3")]);
+}
+
+#[tokio::test]
+async fn a_doh_path_reaches_the_server_and_nothing_else() {
+    use concord_config::hosts::HostsConfig;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let address = Ipv4Addr::new(10, 0, 0, 12);
+    let answering = serve_doh(answer_with(address)).await;
+    let (resolver, sink) = build(&config(&[format!(
+        "http://{}/secret-token",
+        answering.addr
+    )]));
+    lookup_v4(&resolver, "named.test").await.unwrap();
+    assert_eq!(
+        sink.records()[0].upstream,
+        format!("http://{}", answering.addr)
+    );
+
+    let h3 = serve_h3(answer_with(address)).await;
+    let port = h3.addr.port();
+    let (resolver, sink_h3) = build(&config(&[format!(
+        "https://127.0.0.1:{port}/secret-token#h3=true&skip-cert-verify=true"
+    )]));
+    lookup_v4(&resolver, "h3.named.test").await.unwrap();
+    assert_eq!(
+        sink_h3.records()[0].upstream,
+        format!("https://127.0.0.1:{port}")
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let asked = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut asked = String::new();
+        stream.read_line(&mut asked).await.unwrap();
+        let mut header = String::new();
+        while stream.read_line(&mut header).await.unwrap() > 2 {
+            header.clear();
+        }
+        let refusal = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        stream.write_all(refusal).await.unwrap();
+        asked
+    });
+    let (resolver, _) = build(&config(&[format!("http://{addr}/secret-token")]));
+    let err = lookup_v4(&resolver, "refused.test").await.unwrap_err();
+    assert!(asked.await.unwrap().starts_with("GET /secret-token?dns="));
+    let err = format!("{err:?}");
+    assert!(
+        err.contains(&format!("got 500 from http://{addr}")),
+        "{err}"
+    );
+    assert!(!err.contains("secret-token"), "{err}");
+
+    for (entry, named) in [
+        ("HTTPS://[::1]/secret-token", "https://[::1]:443: "),
+        ("TLS://[::1]", "tls://[::1]:853: "),
+        ("QUIC://[::1]", "quic://[::1]:853: "),
+    ] {
+        let refused = config(&[format!("{entry}#name-cert-verify=a b")]);
+        let err = crate::Resolver::new(&refused, &HostsConfig::default(), deps(&sink))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(named), "{err}");
+        assert!(err.contains("invalid name-cert-verify"), "{err}");
+        assert!(!err.contains("secret-token"), "{err}");
+        assert!(!err.contains("a b"), "{err}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Warned(Arc<std::sync::Mutex<String>>);
+
+impl tracing::Subscriber for Warned {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text<'a>(&'a mut String);
+        impl tracing::field::Visit for Text<'_> {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{value:?}\n"));
+            }
+        }
+        event.record(&mut Text(&mut self.0.lock().unwrap()));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn an_invalid_ecs_option_is_warned_without_its_value() {
+    let warned = Warned::default();
+    tracing::subscriber::with_default(warned.clone(), || {
+        build(&config(&["udp://127.0.0.1#ecs=hunter2".to_string()]))
+    });
+    let warned = warned.0.lock().unwrap();
+    assert!(warned.contains("invalid ecs"), "{warned}");
+    assert!(!warned.contains("hunter2"), "{warned}");
+}
+
+#[tokio::test]
+async fn an_ipv6_upstream_is_named_with_its_address_bracketed() {
+    let named = [
+        "udp://[::1]:53",
+        "tcp://[::1]:53",
+        "tls://[::1]:853",
+        "quic://[::1]:853",
+        "https://[::1]:443",
+    ];
+    let (resolver, _) = build(&config(&named.map(String::from)));
+    let names: Vec<String> = resolver
+        .clients
+        .iter()
+        .map(|client| client.address())
+        .collect();
+    for name in named {
+        assert!(names.iter().any(|other| other == name), "{name}: {names:?}");
+    }
+}
+
+#[tokio::test]
+async fn questions_that_differ_only_in_who_asks_get_their_own_flights() {
+    use crate::resolver::{Group, GroupParts};
+
+    struct Held {
+        open: tokio::sync::Semaphore,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Client for Held {
+        async fn exchange(&self, req: &Message, _: Cx) -> io::Result<Message> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let _ = self.open.acquire().await.unwrap();
+            let name = msg::query_domain(&req.queries[0]);
+            let last = if name.starts_with('p') { 1 } else { 2 };
+            Ok(answer_with(Ipv4Addr::new(10, 0, 58, last))(req).unwrap())
+        }
+
+        fn address(&self) -> String {
+            "udp://held.test:53".into()
+        }
+    }
+
+    let held = Arc::new(Held {
+        open: tokio::sync::Semaphore::new(0),
+        asked: AtomicUsize::new(0),
+    });
+    let group = Group::new(
+        GroupParts {
+            main: vec![Arc::clone(&held) as ClientRef],
+            fallback: Vec::new(),
+            fallback_domain: Vec::new(),
+            fallback_ip: Vec::new(),
+            fallback_lazy: false,
+            policy: Arc::new(Vec::new()),
+            cache_algorithm: Default::default(),
+            cache_size: 16,
+            ipv6_timeout: Duration::ZERO,
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+        },
+        Arc::new(Sink::default()),
+    );
+    let by_app = msg::build_query("pnode.test", RecordType::A).unwrap();
+    let by_node = msg::build_query("node.test", RecordType::A).unwrap();
+    let mut first = std::pin::pin!(group.exchange(&by_app, Initiator::App));
+    let mut node = std::pin::pin!(group.exchange(&by_node, Initiator::Proxy));
+    let mut again = std::pin::pin!(group.exchange(&by_app, Initiator::App));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut node).is_pending());
+    assert!(futures_util::poll!(&mut again).is_pending());
+    held.open.add_permits(8);
+    let (first, node, again) = tokio::join!(first, node, again);
+    assert_eq!(msg::answer_ips(&first.unwrap()), vec![ip("10.0.58.1")]);
+    assert_eq!(msg::answer_ips(&node.unwrap()), vec![ip("10.0.58.2")]);
+    assert_eq!(msg::answer_ips(&again.unwrap()), vec![ip("10.0.58.1")]);
+    assert_eq!(held.asked.load(Ordering::SeqCst), 2);
 }
 
 struct DynamicSystemPlatform {

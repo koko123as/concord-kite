@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use concord_config::mitm::modules::{
-    AppliedModule, MANAGED_DIR, MANAGED_SUBDIR, MITM_DIR, RESOURCES_DIR, is_managed_file_name,
+    AppliedModule, MANAGED_DIR, MANAGED_SUBDIR, MITM_DIR, RESOURCES_DIR,
 };
 use concord_group::FetchErrorKind;
 use serde::{Deserialize, Serialize};
@@ -85,8 +85,8 @@ impl FetchFailure {
         }
     }
 
-    pub(super) fn other(detail: impl Into<String>) -> FetchFailure {
-        FetchFailure::new(FailureReason::Other, None, detail)
+    pub(super) fn other(detail: impl std::fmt::Display) -> FetchFailure {
+        FetchFailure::new(FailureReason::Other, None, detail.to_string())
     }
 }
 
@@ -114,6 +114,9 @@ pub(super) struct Entry {
     /// Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) fetched_at: Option<u64>,
+    /// Bytes of `file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) size: Option<u64>,
 }
 
 /// On-disk v2 index of content-addressed managed module resources (inline scripts live only in
@@ -137,72 +140,11 @@ impl Default for Index {
 
 pub(super) const INDEX_VERSION: u32 = 2;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LegacyIndexV1 {
-    #[serde(default)]
-    urls: BTreeMap<String, Entry>,
-    #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "v1 inline set is parsed for backwards compatibility and intentionally not persisted"
-    )]
-    inline: BTreeSet<String>,
-}
-
 impl Index {
-    /// Parses a v2 index or a legacy v1 index. Returns `(index, is_v1)`.
-    pub(super) fn read_v2_or_v1(bytes: &[u8]) -> Option<(Index, bool)> {
-        if let Ok(v2) = serde_json::from_slice::<Index>(bytes)
-            && v2.version == INDEX_VERSION
-        {
-            return Some((v2, false));
-        }
-        if let Ok(v1) = serde_json::from_slice::<LegacyIndexV1>(bytes) {
-            return Some((
-                Index {
-                    version: INDEX_VERSION,
-                    urls: v1.urls,
-                },
-                true,
-            ));
-        }
-        serde_json::from_slice::<BTreeMap<String, Entry>>(bytes)
+    pub(super) fn decode(bytes: &[u8]) -> Option<Index> {
+        serde_json::from_slice::<Index>(bytes)
             .ok()
-            .map(|urls| {
-                (
-                    Index {
-                        version: INDEX_VERSION,
-                        urls,
-                    },
-                    true,
-                )
-            })
-    }
-
-    pub(super) fn used_files(&self) -> HashSet<String> {
-        self.urls
-            .values()
-            .filter_map(|entry| entry.file.clone())
-            .collect()
-    }
-
-    pub(super) fn prune_invalid_managed(&mut self) -> bool {
-        let mut changed = false;
-        for (url, entry) in &mut self.urls {
-            if let Some(file) = entry.file.as_deref()
-                && !is_managed_file_name(file)
-            {
-                tracing::warn!(
-                    url = %url,
-                    file = %file,
-                    "[MITM] dropping invalid managed filename from resource index"
-                );
-                entry.file = None;
-                changed = true;
-            }
-        }
-        changed
+            .filter(|index| index.version == INDEX_VERSION)
     }
 }
 
@@ -216,15 +158,10 @@ pub enum ResourceState {
     Failed,
 }
 
-pub(super) const MANAGED_MARKER: &str = ".concord-managed";
-pub(super) const STAGING_SUBDIR: &str = ".staging";
+pub(super) const INDEX_FILE: &str = "module-resources.json";
 
 pub(super) fn index_path() -> String {
-    format!("{MITM_DIR}/module-resources.json")
-}
-
-pub(super) fn resource_path(file: &str) -> String {
-    format!("{RESOURCES_DIR}/{file}")
+    format!("{MITM_DIR}/{INDEX_FILE}")
 }
 
 pub(super) fn managed_path(file: &str) -> String {
@@ -235,30 +172,21 @@ pub(super) fn managed_rel(file: &str) -> String {
     format!("{MANAGED_SUBDIR}/{file}")
 }
 
-pub(super) fn marker_path() -> String {
-    format!("{MANAGED_DIR}/{MANAGED_MARKER}")
-}
-
+/// Where downloads spill; emptied when a store opens.
 pub(super) fn staging_dir() -> String {
-    format!("{RESOURCES_DIR}/{STAGING_SUBDIR}")
-}
-
-pub(super) fn plain_name(file: &str) -> bool {
-    !file.is_empty() && file != "." && file != ".." && !file.contains(['/', '\\'])
+    format!("{RESOURCES_DIR}/.staging")
 }
 
 /// Retains only URLs owned by the active profile's modules (in-flight downloads from a previous
 /// generation never keep a removed module's index entry alive).
-pub(super) fn collect_index_urls(index: &mut Index, modules: &[AppliedModule]) -> bool {
+pub(super) fn collect_index_urls(index: &mut Index, modules: &[AppliedModule]) {
     if modules.iter().any(|module| module.problem.is_some()) {
-        return false;
+        return;
     }
     let urls: HashSet<&str> = modules
         .iter()
         .flat_map(|module| &module.def.resources)
         .map(|resource| resource.url.as_str())
         .collect();
-    let before = index.urls.len();
     index.urls.retain(|url, _| urls.contains(url.as_str()));
-    index.urls.len() != before
 }

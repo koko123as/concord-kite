@@ -8,13 +8,14 @@ use std::io;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes};
+use h3::error::Code;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
 use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
 
 use crate::hysteria2::wire::{FRAME_TCP_REQUEST, read_varint};
 
-pub(super) enum Route {
+pub(in crate::server) enum Route {
     /// A TCP request, whose frame type has been read.
     Tcp,
     /// Anything else, for h3, with the varint that was read.
@@ -23,7 +24,7 @@ pub(super) enum Route {
     Ended,
 }
 
-pub(super) async fn route<R: AsyncRead + Unpin>(recv: &mut R) -> io::Result<Route> {
+pub(in crate::server) async fn route<R: AsyncRead + Unpin>(recv: &mut R) -> io::Result<Route> {
     Ok(match read_varint(recv).await? {
         Some((FRAME_TCP_REQUEST, _)) => Route::Tcp,
         Some((_, raw)) => Route::H3(raw),
@@ -32,12 +33,12 @@ pub(super) async fn route<R: AsyncRead + Unpin>(recv: &mut R) -> io::Result<Rout
 }
 
 /// A receiving side that yields `ahead` before the stream's own data.
-pub(super) struct Prefixed<R> {
+pub(super) struct Prefixed<R: quic::RecvStream<Buf = Bytes>> {
     ahead: Option<Bytes>,
     inner: R,
 }
 
-impl<R> Prefixed<R> {
+impl<R: quic::RecvStream<Buf = Bytes>> Prefixed<R> {
     pub(super) fn new(ahead: Bytes, inner: R) -> Self {
         Prefixed {
             ahead: (!ahead.is_empty()).then_some(ahead),
@@ -65,6 +66,14 @@ impl<R: quic::RecvStream<Buf = Bytes>> quic::RecvStream for Prefixed<R> {
 
     fn recv_id(&self) -> StreamId {
         self.inner.recv_id()
+    }
+}
+
+/// Dropping the stream would stop it with code 0; quic-go stops every request it has handled
+/// with H3_NO_ERROR (`http3/server_conn.go`). A stream h3 already stopped keeps its first code.
+impl<R: quic::RecvStream<Buf = Bytes>> Drop for Prefixed<R> {
+    fn drop(&mut self) {
+        self.inner.stop_sending(Code::H3_NO_ERROR.value());
     }
 }
 

@@ -1,7 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -12,7 +11,6 @@ use concord_common::{Address, InboundKind, PacketBuf, Tasks, UdpFlow, UdpPayload
 use concord_platform::FdPressure;
 use tokio::net::UdpSocket;
 use tokio::task::coop::consume_budget;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::accept::next_backoff;
@@ -20,7 +18,6 @@ use crate::ctx::{Slot, unmap_addr};
 use crate::transparent::Transparent;
 
 const DRAIN_BATCH: usize = 64;
-const FOREIGN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_FOREIGN: usize = 16_384;
 
 type Pair = (SocketAddr, SocketAddr);
@@ -28,19 +25,18 @@ type Pair = (SocketAddr, SocketAddr);
 struct Foreign {
     socket: UdpSocket,
     closed: CancellationToken,
-    last_active_ms: AtomicU64,
     _permit: OwnedQuotaGuard,
 }
 
-impl Foreign {
-    fn touch(&self, now_ms: u64) {
-        self.last_active_ms.fetch_max(now_ms, Ordering::AcqRel);
-    }
-}
-
-impl Drop for Foreign {
-    fn drop(&mut self) {
-        self.closed.cancel();
+/// Takes a socket out under `state` and tells its reader once unlocked.
+fn retire(
+    mut state: MutexGuard<'_, ReplyState>,
+    take: impl FnOnce(&mut ReplyState) -> Option<Arc<Foreign>>,
+) {
+    let retired = take(&mut state);
+    drop(state);
+    if let Some(foreign) = retired {
+        foreign.closed.cancel();
     }
 }
 
@@ -50,18 +46,25 @@ struct Table {
     fd_pressure: Arc<FdPressure>,
     cancel: CancellationToken,
     tasks: Tasks,
-    epoch: Instant,
     quota: Arc<Quota>,
 }
 
 impl Table {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(
-            Instant::now()
-                .saturating_duration_since(self.epoch)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX)
+    fn new(
+        slot: Arc<Slot>,
+        transparent: Arc<dyn Transparent>,
+        fd_pressure: Arc<FdPressure>,
+        cancel: CancellationToken,
+        tasks: Tasks,
+    ) -> Self {
+        Self {
+            slot,
+            transparent,
+            fd_pressure,
+            cancel,
+            tasks,
+            quota: Arc::new(Quota::new(MAX_FOREIGN as u64)),
+        }
     }
 
     fn bind_primary(self: &Arc<Self>, key: Pair, owner: Weak<Reply>) -> io::Result<Arc<Foreign>> {
@@ -75,11 +78,11 @@ impl Table {
         let held = Arc::new(Foreign {
             socket,
             closed: self.cancel.child_token(),
-            last_active_ms: AtomicU64::new(self.now_ms()),
             _permit: permit,
         });
+        // `held.closed` ends the reader, which has to run to release the socket.
         self.tasks
-            .spawn(read_back(self.clone(), key, owner, held.clone()));
+            .spawn_to_end(read_back(self.clone(), key, owner, held.clone()));
         Ok(held)
     }
 
@@ -113,6 +116,13 @@ enum ReplyState {
 }
 
 impl ReplyState {
+    fn take_primary(&mut self) -> Option<Arc<Foreign>> {
+        match self {
+            Self::Closed => None,
+            Self::Open(primary) => primary.take(),
+        }
+    }
+
     fn close(&mut self) -> Option<Arc<Foreign>> {
         match self {
             Self::Closed => None,
@@ -149,51 +159,18 @@ impl Reply {
         (self.dst, self.client)
     }
 
+    /// Retires `held` if it is still the primary socket.
     fn retire_socket(&self, held: &Arc<Foreign>) {
-        let retired = {
-            let mut state = lock(&self.state);
-            match &mut *state {
-                ReplyState::Open(primary)
-                    if primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, held)) =>
-                {
-                    primary.take()
-                }
-                _ => None,
-            }
-        };
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
+        let state = lock(&self.state);
+        if let ReplyState::Open(Some(primary)) = &*state
+            && Arc::ptr_eq(primary, held)
+        {
+            retire(state, ReplyState::take_primary);
         }
-    }
-
-    /// Retires only the expired primary socket while leaving `Reply` open so a multi-destination
-    /// session keeps answering from other sources and cleanly rebinds the primary on later traffic.
-    fn retire_idle_socket(&self, held: &Arc<Foreign>, now_ms: u64) -> bool {
-        let retired = {
-            let mut state = lock(&self.state);
-            let ReplyState::Open(primary) = &mut *state else {
-                return true;
-            };
-            if !primary.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, held)) {
-                return true;
-            }
-            let idle_ms = u64::try_from(FOREIGN_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
-            if now_ms.saturating_sub(held.last_active_ms.load(Ordering::Acquire)) < idle_ms {
-                return false;
-            }
-            primary.take()
-        };
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
-        }
-        true
     }
 
     fn close(&self) {
-        let retired = lock(&self.state).close();
-        if let Some(foreign) = retired {
-            foreign.closed.cancel();
-        }
+        retire(lock(&self.state), ReplyState::close);
     }
 }
 
@@ -235,16 +212,8 @@ impl UdpReply for Reply {
                 },
             };
             let poll = held.socket.poll_send(cx, payload).map_ok(drop);
-            match &poll {
-                Poll::Ready(Ok(())) => held.touch(self.table.now_ms()),
-                Poll::Ready(Err(_)) => {
-                    let retired = primary.take();
-                    drop(state);
-                    if let Some(foreign) = retired {
-                        foreign.closed.cancel();
-                    }
-                }
-                Poll::Pending => {}
+            if let Poll::Ready(Err(_)) = &poll {
+                retire(state, ReplyState::take_primary);
             }
             return poll;
         }
@@ -267,24 +236,15 @@ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<F
     let local = held.socket.local_addr().ok();
     let mut delay = Duration::ZERO;
     loop {
-        let last_ms = held.last_active_ms.load(Ordering::Acquire);
-        let deadline = table.epoch + Duration::from_millis(last_ms) + FOREIGN_IDLE_TIMEOUT;
         let mut packet = PacketBuf::take();
         let received = tokio::select! {
             biased;
             () = held.closed.cancelled() => break,
-            () = tokio::time::sleep_until(deadline) => {
-                match owner.upgrade() {
-                    Some(reply) if !reply.retire_idle_socket(&held, table.now_ms()) => continue,
-                    _ => return,
-                }
-            }
             received = held.socket.recv(packet.spare_mut()) => received,
         };
         match received {
             Ok(len) => {
                 delay = Duration::ZERO;
-                held.touch(table.now_ms());
                 packet.advance(len);
                 table.deliver(local, key, packet, 0);
             }
@@ -311,15 +271,13 @@ pub(crate) async fn run(
     tasks: Tasks,
 ) {
     let local = socket.local_addr().ok();
-    let table = Arc::new(Table {
+    let table = Arc::new(Table::new(
         slot,
         transparent,
         fd_pressure,
-        cancel: cancel.clone(),
+        cancel.clone(),
         tasks,
-        epoch: Instant::now(),
-        quota: Arc::new(Quota::new(MAX_FOREIGN as u64)),
-    });
+    ));
     let mut delay = Duration::ZERO;
     loop {
         tokio::select! {
@@ -366,11 +324,12 @@ pub(crate) async fn run(
 mod tests {
     use std::future::poll_fn;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
 
     use socket2::Socket;
     use tokio::io::Interest;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::ctx::{Auth, ListenCtx, Live, Shared, Snapshot};
@@ -494,16 +453,15 @@ mod tests {
             fail_bind: AtomicBool::new(false),
             bound_addrs: Mutex::new(Vec::new()),
         });
-        let table = Arc::new(Table {
+        let mut table = Table::new(
             slot,
-            transparent: transparent.clone(),
-            fd_pressure: Arc::new(FdPressure::new()),
-            cancel: CancellationToken::new(),
+            transparent.clone(),
+            Arc::new(FdPressure::new()),
+            CancellationToken::new(),
             tasks,
-            epoch: Instant::now(),
-            quota: Arc::new(Quota::new(max_foreign as u64)),
-        });
-        (table, transparent, handler)
+        );
+        table.quota = Arc::new(Quota::new(max_foreign as u64));
+        (Arc::new(table), transparent, handler)
     }
 
     async fn send_reply(reply: &dyn UdpReply, payload: &[u8], from: SocketAddr) -> io::Result<()> {
@@ -518,6 +476,143 @@ mod tests {
             .unwrap()
             .unwrap();
         buf.get(..n).unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn tproxy_closes_the_sockets_it_answered_from_when_the_session_ends() {
+        let (mut table, transparent, _) = test_table(1);
+        let (tasks, scope) = table.tasks.child_scope(table.cancel.child_token());
+        Arc::get_mut(&mut table).unwrap().tasks = tasks;
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client_socket.local_addr().unwrap();
+        let destination = "203.0.113.9:5353".parse().unwrap();
+        let entry = Reply::new(&table, destination, client);
+
+        let reply = entry.open_session().unwrap();
+        send_reply(reply.as_ref(), b"first", destination)
+            .await
+            .unwrap();
+        assert_eq!(recv_packet(&client_socket).await, b"first");
+        assert_eq!(quota_used(&table.quota), 1);
+
+        reply.session_ended();
+        assert_eq!(
+            send_reply(reply.as_ref(), b"late", destination)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        scope.close();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("session end must join the reply socket reader");
+        assert_eq!(quota_used(&table.quota), 0);
+
+        let next_reply = entry.open_session().unwrap();
+        send_reply(next_reply.as_ref(), b"second", destination)
+            .await
+            .unwrap();
+        assert_eq!(recv_packet(&client_socket).await, b"second");
+        assert_eq!(transparent.bound.load(Ordering::SeqCst), 2);
+        next_reply.session_ended();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("the second reply reader must also exit");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reply_and_a_listener_stop_release_the_reply_socket() {
+        let (mut table, _, _) = test_table(2);
+        let (tasks, scope) = table.tasks.child_scope(table.cancel.child_token());
+        Arc::get_mut(&mut table).unwrap().tasks = tasks;
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client_socket.local_addr().unwrap();
+        let destination = "203.0.113.10:5353".parse().unwrap();
+        let entry = Reply::new(&table, destination, client);
+        let released = async |left: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while quota_used(&table.quota) != left {
+                assert!(Instant::now() < deadline, "reply socket not released");
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let dropped = entry.open_session().unwrap();
+        send_reply(dropped.as_ref(), b"d", destination)
+            .await
+            .unwrap();
+        let stopped = entry.open_session().unwrap();
+        send_reply(stopped.as_ref(), b"s", destination)
+            .await
+            .unwrap();
+        assert_eq!(quota_used(&table.quota), 2);
+
+        drop(dropped);
+        released(1).await;
+
+        // The session behind `stopped` outlives its listener.
+        table.cancel.cancel();
+        released(0).await;
+        scope.close();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("both reply readers must exit");
+    }
+
+    #[tokio::test]
+    async fn an_owner_stop_before_the_reader_first_runs_releases_the_reply_socket() {
+        let (mut table, _, _) = test_table(1);
+        let owner = CancellationToken::new();
+        let (tasks, scope) = table.tasks.child_scope(owner.clone());
+        let inner = Arc::get_mut(&mut table).unwrap();
+        inner.cancel = tasks.child_token();
+        inner.tasks = tasks;
+        let client = "127.0.0.1:9".parse().unwrap();
+        let destination: SocketAddr = "203.0.113.11:5353".parse().unwrap();
+        let reply = Reply::new(&table, destination, client)
+            .open_session()
+            .unwrap();
+
+        // Binds without yielding, so the reader has not been polled when its owner stops.
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = reply.poll_write_back(&mut cx, b"x", &Address::from(destination));
+        assert_eq!(quota_used(&table.quota), 1);
+        owner.cancel();
+        scope.close();
+        tokio::time::timeout(Duration::from_secs(2), scope.wait())
+            .await
+            .expect("the reply reader must exit");
+        assert_eq!(quota_used(&table.quota), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_releases_the_reply_socket_and_the_next_one_rebinds() {
+        let (table, transparent, _) = test_table(1);
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client_socket.local_addr().unwrap();
+        let destination = "203.0.113.12:5353".parse().unwrap();
+        let reply = Reply::new(&table, destination, client)
+            .open_session()
+            .unwrap();
+        send_reply(reply.as_ref(), b"first", destination)
+            .await
+            .unwrap();
+
+        // No UDP datagram holds 70,000 bytes.
+        send_reply(reply.as_ref(), &[0; 70_000], destination)
+            .await
+            .unwrap_err();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while quota_used(&table.quota) != 0 {
+            assert!(Instant::now() < deadline, "reply socket not released");
+            tokio::task::yield_now().await;
+        }
+        send_reply(reply.as_ref(), b"again", destination)
+            .await
+            .unwrap();
+        assert_eq!(transparent.bound.load(Ordering::SeqCst), 2);
+        table.cancel.cancel();
     }
 
     #[tokio::test]
@@ -571,14 +666,6 @@ mod tests {
         send_reply(w2.as_ref(), b"cone", d3).await.unwrap();
         assert_eq!(quota_used(&table.quota), 1);
 
-        let held = table
-            .bind_primary((d1, client), Arc::downgrade(&entry))
-            .unwrap();
-        held.touch(100);
-        held.touch(50);
-        assert_eq!(held.last_active_ms.load(Ordering::Acquire), 100);
-        held.closed.cancel();
-        drop(held);
         w2.session_ended();
         table.cancel.cancel();
     }
@@ -703,83 +790,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_destination_session_survives_primary_expiry_and_rebinds_until_session_ended() {
-        let (table, transparent, _) = test_table(16);
-        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client_sock
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let client = client_sock.local_addr().unwrap();
-        let expect_packet = |expected: &[u8]| {
-            let mut buf = [0; 64];
-            let (len, _) = client_sock.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..len], expected);
-        };
-        let dst_a: SocketAddr = "198.51.100.10:53".parse().unwrap();
-        let dst_b: SocketAddr = "198.51.100.20:53".parse().unwrap();
-
-        let reply = Reply::new(&table, dst_a, client).open_session().unwrap();
-        send_reply(reply.as_ref(), b"a1", dst_a).await.unwrap();
-        expect_packet(b"a1");
-        assert_eq!(quota_used(&table.quota), 1);
-
-        // Awaiting socket I/O on a paused runtime can advance the clock to the idle timer.
-        tokio::time::pause();
-        let interval = FOREIGN_IDLE_TIMEOUT * 2 / 3;
-        tokio::time::sleep(interval).await;
-        send_reply(reply.as_ref(), b"a2", dst_a).await.unwrap();
-        expect_packet(b"a2");
-        tokio::time::sleep(interval).await;
-        assert_eq!(
-            quota_used(&table.quota),
-            1,
-            "activity must extend the primary socket deadline past its original deadline"
+    async fn a_listeners_reply_sockets_are_capped() {
+        let (test, transparent, _) = test_table(1);
+        let table = Table::new(
+            test.slot.clone(),
+            transparent,
+            test.fd_pressure.clone(),
+            test.cancel.clone(),
+            test.tasks.clone(),
         );
-
-        send_reply(reply.as_ref(), b"b-active", dst_b)
-            .await
-            .unwrap();
-        expect_packet(b"b-active");
-        assert_eq!(quota_used(&table.quota), 1);
-
-        // Destination B's write-back does not renew the primary socket for destination A.
-        tokio::time::sleep(interval).await;
-        assert_eq!(
-            quota_used(&table.quota),
-            0,
-            "expired primary socket for A must release its quota slot"
-        );
-        tokio::time::resume();
-
-        // Destination A cleanly rebinds a fresh primary socket on subsequent traffic.
-        send_reply(reply.as_ref(), b"a-rebind", dst_a)
-            .await
-            .unwrap();
-        expect_packet(b"a-rebind");
-        assert_eq!(transparent.bound.load(Ordering::SeqCst), 3);
-        assert_eq!(quota_used(&table.quota), 1);
-
-        // Session end permanently closes BOTH destinations and releases the quota slot.
-        reply.session_ended();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(quota_used(&table.quota), 0);
-        assert_eq!(
-            send_reply(reply.as_ref(), b"a-late", dst_a)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        assert_eq!(
-            send_reply(reply.as_ref(), b"b-late", dst_b)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        table.cancel.cancel();
+        assert_eq!(table.quota.limit(), 16_384);
     }
 
     #[tokio::test]
@@ -829,5 +849,20 @@ mod tests {
         r1.session_ended();
         r3.session_ended();
         table.cancel.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn descriptor_pressure_refuses_both_kinds_of_reply_socket() {
+        let (mut table, transparent, _) = test_table(4);
+        Arc::get_mut(&mut table).unwrap().fd_pressure =
+            Arc::new(FdPressure::with_limit_source(Box::new(|| Some(1))));
+        let destination = "203.0.113.9:5353".parse().unwrap();
+        let other = "203.0.113.10:5353".parse().unwrap();
+        let reply = Reply::new(&table, destination, "127.0.0.1:9".parse().unwrap());
+        for from in [destination, other] {
+            assert!(send_reply(reply.as_ref(), b"x", from).await.is_err());
+            assert_eq!(transparent.bound.load(Ordering::SeqCst), 0, "{from}");
+        }
     }
 }

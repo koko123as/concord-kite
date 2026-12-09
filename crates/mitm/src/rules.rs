@@ -26,11 +26,9 @@ mod index;
 mod resource;
 mod views;
 
-#[cfg(test)]
-pub(crate) use resource::ResourceReadHook;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use resource::read_resource;
-pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources, ResourceSeen};
+pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources};
 pub use resource::{LocalBody, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
@@ -252,35 +250,11 @@ pub(crate) fn compile_body_rewrite(
         ),
         BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
         BodyActionDef::JqFile(name) => {
-            let file = FileRef::new("jq file", name, FileKind::Whole);
-            let fetched = match prepared.whole_entry("jq file", name) {
-                Some(Ok((bytes, digest))) => Ok((bytes.to_vec(), digest)),
-                Some(Err(err)) => Err(err),
-                None => Err(LineError::resource(format!(
-                    "jq file {} was not prepared",
-                    quote(name)
-                ))),
-            };
-            let code = match fetched {
-                Ok((bytes, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    bytes
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            };
-            let code = String::from_utf8(code).map_err(|_| {
+            let (code, _) = prepared.consult_whole("jq file", name, files)?;
+            let code = std::str::from_utf8(&code).map_err(|_| {
                 LineError::resource(format!("jq file {} is not UTF-8", quote(name)))
             })?;
-            BodyAction::Jq(Jq::compile(&code)?)
+            BodyAction::Jq(Jq::compile(code)?)
         }
     };
     Ok(BodyRewrite {
@@ -308,19 +282,22 @@ impl BodyRewrite {
         &self,
         body: &str,
         max_bytes: usize,
-        lease: &mut crate::body::WorkLease,
+        charge: crate::body::Charge<'_>,
     ) -> RuleRewrite {
         match &self.action {
             BodyAction::Replace(replacements) => {
                 let mut current: Option<String> = None;
                 for replacement in replacements {
                     let input = current.as_deref().unwrap_or(body);
+                    let step = crate::body::Charge {
+                        held: charge.held + current.as_ref().map_or(0, String::capacity),
+                        lease: charge.lease,
+                    };
                     match replacement.pattern.replace_if_matched_bounded(
                         input,
                         &replacement.with,
-                        true,
                         max_bytes,
-                        lease,
+                        step,
                     ) {
                         crate::pattern::ReplaceOutcome::Replaced(replaced) => {
                             current = Some(replaced);
@@ -335,7 +312,7 @@ impl BodyRewrite {
                     None => RuleRewrite::Unchanged,
                 }
             }
-            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, lease) {
+            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, charge) {
                 JqOutcome::Rewritten(rewritten) => RuleRewrite::Rewritten(rewritten),
                 JqOutcome::Overflow => RuleRewrite::Overflow,
                 JqOutcome::NotJson => {
@@ -365,55 +342,10 @@ pub(crate) fn compile_map_local(
         MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
         MapLocalBody::File { base64: false } => {
             let file = FileRef::new("data", &def.data, FileKind::LocalRaw);
-            let fetched = prepared.local_entry(&def.data).unwrap_or_else(|| {
-                Err(LineError::resource(format!(
-                    "data {} was not prepared",
-                    quote(&def.data)
-                )))
-            });
-            match fetched {
-                Ok((body, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    body
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            }
+            prepared.consult(file, files)?.0
         }
         MapLocalBody::File { base64: true } => {
-            let file = FileRef::new("data", &def.data, FileKind::Whole);
-            let fetched = match prepared.whole_entry("data", &def.data) {
-                Some(Ok((bytes, digest))) => Ok((bytes.to_vec(), digest)),
-                Some(Err(err)) => Err(err),
-                None => Err(LineError::resource(format!(
-                    "data {} was not prepared",
-                    quote(&def.data)
-                ))),
-            };
-            let text = match fetched {
-                Ok((bytes, digest)) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Ok(digest),
-                    });
-                    bytes
-                }
-                Err(err) => {
-                    files.push(FileRecord {
-                        file,
-                        seen: Err(err.clone()),
-                    });
-                    return Err(err);
-                }
-            };
+            let (text, _) = prepared.consult_whole("data", &def.data, files)?;
             let text = String::from_utf8_lossy(&text);
             LocalBody::Bytes(
                 decode_base64(text.trim())
@@ -714,7 +646,7 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
-    use super::resource::{local_file, read_resource_seen};
+    use super::resource::{ResourceSeen, local_file, read_resource_seen};
     use super::*;
 
     fn rewrite(line: &str) -> (UrlAction, String) {
@@ -1013,9 +945,16 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
-        let mut lease = crate::body::WorkLease::for_test(4096);
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
         assert_eq!(
-            jq.apply(r#"{"ad":true}"#, usize::MAX, &mut lease),
+            jq.apply(
+                r#"{"ad":true}"#,
+                usize::MAX,
+                crate::body::Charge {
+                    held: 0,
+                    lease: &mut lease
+                }
+            ),
             RuleRewrite::Rewritten(r#"{"ad":false}"#.to_string())
         );
         for line in [
@@ -1078,8 +1017,15 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let mut lease = crate::body::WorkLease::for_test(4096);
-        let got = rule.apply("{\"ad\":true}\nline\nkeep line", usize::MAX, &mut lease);
+        let mut lease = crate::body_pool::BodyLease::for_test(4096);
+        let got = rule.apply(
+            "{\"ad\":true}\nline\nkeep line",
+            usize::MAX,
+            crate::body::Charge {
+                held: 0,
+                lease: &mut lease,
+            },
+        );
         assert_eq!(
             got,
             RuleRewrite::Rewritten("{\"ad\":false}\nreplaced\nkeep line".to_string())

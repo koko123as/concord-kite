@@ -8,7 +8,6 @@ package main
 import "C"
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -41,17 +40,16 @@ const (
 // empty, or buffered in the lazily allocated txRingSlots outbound ring while wireguard-go is
 // busy; only when the ring is full does cts_send return 0 and owe Concord a `writable` wake.
 type packetTun struct {
-	cb             *C.cts_callbacks
-	gate           *gate
-	writable       func()
-	readable       func()
-	onLog          func(string)
-	oversizedDrops atomic.Uint64
-	rxAllocErrors  atomic.Uint64
-	gsoErrors      atomic.Uint64
-	events         chan tun.Event
-	closed         chan struct{}
-	once           sync.Once
+	cb            *C.cts_callbacks
+	gate          *gate
+	writable      func()
+	readable      func()
+	onLog         func(string)
+	rxAllocErrors atomic.Uint64
+	gsoErrors     atomic.Uint64
+	events        chan tun.Event
+	closed        chan struct{}
+	once          sync.Once
 
 	mu      sync.Mutex
 	reader  *pendingRead
@@ -386,37 +384,9 @@ func (t *packetTun) fillBatch(packets [][]byte, gsoSizes []uint16, bufs [][]byte
 			taken++
 			continue
 		}
-		payloadLen := len(pkt) - int(opts.HdrLen)
-		if payloadLen <= int(gso) {
-			// Single-segment GSO frame: copy into bufs[out] and finalize the TCP checksum
-			// there rather than passing NeedsCsum to tun.GSOSplit, which mutates its input
-			// slice in place (pkt views read-only Rust memory across CGo).
-			if offset+len(pkt) > len(bufs[out]) {
-				bufs[out] = make([]byte, offset+len(pkt))
-			}
-			dst := bufs[out][offset : offset+len(pkt)]
-			copy(dst, pkt)
-			cSumAt := int(opts.CsumStart) + int(opts.CsumOffset)
-			if cSumAt+1 < len(dst) {
-				initial := binary.BigEndian.Uint16(dst[cSumAt:])
-				dst[cSumAt], dst[cSumAt+1] = 0, 0
-				binary.BigEndian.PutUint16(dst[cSumAt:], ^tun.Checksum(dst[opts.CsumStart:], initial))
-			}
-			sizes[out] = len(pkt)
-			out++
-			taken++
-			continue
-		}
-		need := (payloadLen + int(gso) - 1) / int(gso)
-		if out+need > len(bufs) {
-			if out > 0 {
-				break
-			}
-			t.reportLog(&t.oversizedDrops, func(n uint64) string {
-				return fmt.Sprintf("dropping oversized TCP GSO frame (%d segments exceed batch %d; total=%d)", need, len(bufs), n)
-			})
-			taken++
-			continue
+		need := (len(pkt) - int(opts.HdrLen) + int(gso) - 1) / int(gso)
+		if out > 0 && out+need > len(bufs) {
+			break
 		}
 		n, err := tun.GSOSplit(pkt, opts, bufs[out:], sizes[out:], offset)
 		if err != nil {

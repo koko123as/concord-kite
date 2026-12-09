@@ -6,7 +6,8 @@ pub(crate) mod packet;
 pub(crate) mod padding;
 pub(crate) mod pattern;
 pub(crate) mod session;
-mod stream;
+pub(crate) mod sessions;
+pub(crate) mod stream;
 pub(crate) mod udp;
 pub(crate) mod underlay;
 
@@ -22,15 +23,16 @@ use async_trait::async_trait;
 use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
 };
+use concord_config::protocol::mieru_credentials;
 use concord_config::proxy::{MieruOpts, ProxyDef};
 use rand::RngExt;
 
 use self::packet::{Carrier, PacketUnderlay};
 use self::pattern::Pattern;
 use self::stream::MieruStream;
-use self::underlay::{Underlay, Wire};
+use self::underlay::{Queues, Underlay, Wire};
 use crate::addr_codec::SOCKS;
-use crate::ctx::{BuildCtx, BuildError, Clock};
+use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
 use crate::node::{Egress, info_for, resolve_server};
 use crate::session_slot::{Resets, Ticket, overtaken};
@@ -121,7 +123,6 @@ struct Mieru {
     factor: usize,
     handshake: Handshake,
     pattern: Arc<Pattern>,
-    clock: Clock,
     pool: Pool,
     tasks: Tasks,
 }
@@ -141,10 +142,7 @@ impl Mieru {
             rand::rng().random_range(low..=high)
         };
         let ticket = pooled.then(|| self.pool.ticket());
-        let secs = (self.clock)()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
-        let key = cipher::derive_key(&self.hashed, secs);
+        let key = cipher::derive_key(&self.hashed, meta::unix_now());
         let target = Address::new(&self.server, port);
         let underlay: Arc<dyn Wire> = if self.datagram {
             let server = resolve_server(cx, &target, self.egress.version()).await?;
@@ -186,14 +184,12 @@ impl Mieru {
         Ok(underlay)
     }
 
-    fn open_on(
-        underlay: &Arc<dyn Wire>,
-    ) -> io::Result<(u32, tokio::sync::mpsc::Receiver<underlay::Event>)> {
+    fn open_on(underlay: &Arc<dyn Wire>) -> io::Result<(u32, Queues)> {
         let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
         for _ in 0..8 {
             let id = rand::rng().random_range(1..=u32::MAX);
             match underlay.open_session(id) {
-                Ok(events) => return Ok((id, events)),
+                Ok(queues) => return Ok((id, queues)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
                 Err(err) => return Err(err),
             }
@@ -208,22 +204,19 @@ impl Mieru {
         dst: &Address,
     ) -> io::Result<MieruStream> {
         let head = request(command, dst)?;
-        let fragment = match self.pattern.low_entropy {
-            Some(low) => padding::max_fragment(low.mode),
-            None => meta::MAX_PDU,
-        };
+        let fragment = padding::fragment_size(self.pattern.low_entropy);
         let pooled = cx.barred().is_none();
         let reused = pooled.then(|| self.pool.pick(self.factor)).flatten();
         let attached = match reused {
-            Some(underlay) => Self::open_on(&underlay).map(|(id, events)| (underlay, id, events)),
+            Some(underlay) => Self::open_on(&underlay).map(|(id, queues)| (underlay, id, queues)),
             None => Err(io::ErrorKind::NotFound.into()),
         };
-        let (underlay, id, events) = match attached {
+        let (underlay, id, queues) = match attached {
             Ok(found) => found,
             Err(_) => {
                 let fresh = self.dial(cx, pooled).await?;
                 match Self::open_on(&fresh) {
-                    Ok((id, events)) => (fresh, id, events),
+                    Ok((id, queues)) => (fresh, id, queues),
                     Err(err) => {
                         if !pooled {
                             fresh.close();
@@ -233,10 +226,9 @@ impl Mieru {
                 }
             }
         };
-        let mut stream = MieruStream::new(id, underlay, !pooled, events, fragment);
-        match self.handshake {
-            Handshake::Standard => stream.handshake(head).await?,
-            Handshake::NoWait => stream.set_head(head),
+        let mut stream = MieruStream::new(id, underlay, !pooled, queues, fragment, head);
+        if matches!(self.handshake, Handshake::Standard) {
+            stream.handshake().await?;
         }
         Ok(stream)
     }
@@ -271,9 +263,6 @@ impl Outbound for Mieru {
         self.pool.close_all();
     }
 }
-
-/// mieru's `MaxUserNameLen`, which also bounds the password.
-pub(crate) const MAX_CREDENTIAL: usize = 64;
 
 fn port_range(text: &str) -> Result<(u16, u16), BuildError> {
     let invalid = || BuildError::invalid("mieru: invalid port-range format");
@@ -332,18 +321,7 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
     if opts.transport != "TCP" && opts.transport != "UDP" {
         return Err(invalid("transport must be TCP or UDP"));
     }
-    if opts.username.is_empty() {
-        return Err(invalid("username is empty"));
-    }
-    if opts.password.is_empty() {
-        return Err(invalid("password is empty"));
-    }
-    if opts.username.len() > MAX_CREDENTIAL {
-        return Err(invalid("user name exceeds 64 bytes"));
-    }
-    if opts.password.len() > MAX_CREDENTIAL {
-        return Err(invalid("user password exceeds 64 bytes"));
-    }
+    mieru_credentials(&opts.username, &opts.password).map_err(invalid)?;
     let factor = match opts.multiplexing.as_str() {
         "" | "MULTIPLEXING_DEFAULT" | "MULTIPLEXING_LOW" => 1,
         "MULTIPLEXING_OFF" => 0,
@@ -380,7 +358,6 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
         factor,
         handshake,
         pattern: Arc::new(pattern),
-        clock: ctx.clock.clone(),
         pool: Pool {
             underlays: Mutex::new(Underlays::default()),
         },

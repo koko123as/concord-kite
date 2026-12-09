@@ -90,7 +90,11 @@ async fn every_protocol_echoes_with_and_without_padding() {
     for protocol in PROTOCOLS {
         for padding in [false, true] {
             let h = harness(options(protocol, padding), false);
-            let mut io = h.client.connect_tcp(&target()).await.unwrap();
+            let mut io = h
+                .client
+                .connect_tcp(&target(), &Default::default())
+                .await
+                .unwrap();
             io.write_all(b"hello").await.unwrap();
             let mut got = [0u8; 5];
             io.read_exact(&mut got).await.unwrap();
@@ -105,14 +109,18 @@ async fn a_server_that_pads_refuses_a_client_that_does_not() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), true);
         let refused = async {
-            let mut io = h.client.connect_tcp(&target()).await?;
+            let mut io = h.client.connect_tcp(&target(), &Default::default()).await?;
             io.write_all(b"hello").await?;
             io.read_u8().await
         };
         assert!(refused.await.is_err(), "{protocol:?}");
         assert!(lock(&h.requests).is_empty());
         let h = harness(options(protocol, true), true);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"x").await.unwrap();
         assert_eq!(io.read_u8().await.unwrap(), b'x', "{protocol:?}");
     }
@@ -124,7 +132,12 @@ async fn streams_of_one_session_carry_their_own_bytes_both_ways() {
         let h = harness(options(protocol, false), false);
         let mut ios = Vec::new();
         for _ in 0..5 {
-            ios.push(h.client.connect_tcp(&target()).await.unwrap());
+            ios.push(
+                h.client
+                    .connect_tcp(&target(), &Default::default())
+                    .await
+                    .unwrap(),
+            );
         }
         for (i, io) in ios.iter_mut().enumerate() {
             io.write_all(&[i as u8]).await.unwrap();
@@ -140,7 +153,11 @@ async fn streams_of_one_session_carry_their_own_bytes_both_ways() {
 async fn large_transfers_cross_the_flow_control_windows() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
-        let io = h.client.connect_tcp(&target()).await.unwrap();
+        let io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         let data: Vec<u8> = (0..900_000u32).map(|i| (i % 253) as u8).collect();
         let (mut read, mut write) = split(io);
         let send = {
@@ -163,7 +180,11 @@ async fn large_transfers_cross_the_flow_control_windows() {
 async fn a_half_closed_stream_still_gets_its_echo_where_the_protocol_has_half_close() {
     for protocol in [MuxProtocol::Yamux, MuxProtocol::H2Mux] {
         let h = harness(options(protocol, false), false);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"abc").await.unwrap();
         io.shutdown().await.unwrap();
         let mut got = Vec::new();
@@ -177,11 +198,19 @@ async fn udp_streams_carry_their_flags() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
         let dns = Address::new("8.8.8.8", 53);
-        let mut udp = h.client.connect_udp(&dns).await.unwrap();
+        let mut udp = h
+            .client
+            .connect_udp(&dns, &Default::default())
+            .await
+            .unwrap();
         udp.write_all(&[0, 1, b'q']).await.unwrap();
         let mut echoed = [0u8; 3];
         udp.read_exact(&mut echoed).await.unwrap();
-        let mut packets = h.client.listen_packet(Some(&dns)).await.unwrap();
+        let mut packets = h
+            .client
+            .listen_packet(Some(&dns), &Default::default())
+            .await
+            .unwrap();
         packets.write_all(b"p").await.unwrap();
         assert_eq!(packets.read_u8().await.unwrap(), b'p');
         assert_eq!(
@@ -196,7 +225,11 @@ async fn udp_streams_carry_their_flags() {
 async fn a_session_ends_when_its_client_closes() {
     for protocol in PROTOCOLS {
         let h = harness(options(protocol, false), false);
-        let mut io = h.client.connect_tcp(&target()).await.unwrap();
+        let mut io = h
+            .client
+            .connect_tcp(&target(), &Default::default())
+            .await
+            .unwrap();
         io.write_all(b"x").await.unwrap();
         io.read_u8().await.unwrap();
         h.client.reset();
@@ -275,6 +308,7 @@ const SMUX_CMD_SYN: u8 = 0;
 const SMUX_CMD_FIN: u8 = 1;
 const SMUX_CMD_PSH: u8 = 2;
 const SMUX_BACKLOG: usize = 1024;
+const SMUX_MAX_CONTROL: usize = 3072;
 
 fn smux_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
@@ -551,8 +585,8 @@ async fn smux_unclaimed_backlog_rejects_excess_syn_while_head_completes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn smux_unclaimed_quota_releases_before_callback_and_on_peer_fin() {
-    // Part A: quota releases before business callback runs (even while callback stays open).
+async fn smux_unclaimed_quota_releases_before_callback() {
+    // The place frees before the callback runs, which here stays open.
     let (mut client, server) = duplex(1 << 20);
     let tracker = tokio_util::task::TaskTracker::new();
     let stop = tokio_util::sync::CancellationToken::new();
@@ -642,64 +676,10 @@ async fn smux_unclaimed_quota_releases_before_callback_and_on_peer_fin() {
         .unwrap()
         .unwrap();
     wait_tracker_empty(&tracker).await;
-
-    // Part B: peer FIN on an empty queued stream recycles its slot SYNCHRONOUSLY in read_loop
-    // so a back-to-back SYN in the exact same write is admitted immediately.
-    let (mut client, server) = duplex(1 << 20);
-    let tracker = tokio_util::task::TaskTracker::new();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let tasks = Tasks::current(tracker.clone(), stop.clone());
-    let requests = Requests::default();
-    let on_stream = echo(&requests);
-    let served =
-        tokio::spawn(
-            async move { serve_mux_session(Box::new(server), false, &tasks, on_stream).await },
-        );
-
-    let mut wire = vec![0, 0];
-    for i in 0..SMUX_BACKLOG {
-        let sid = 3 + 2 * u32::try_from(i).unwrap();
-        wire.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
-    }
-    // Empty peer FIN(5) + back-to-back replacement SYN(2051) + header in ONE write!
-    let after_fin_sid = 3 + 2 * u32::try_from(SMUX_BACKLOG).unwrap();
-    wire.extend_from_slice(&smux_frame(SMUX_CMD_FIN, 5, &[]));
-    wire.extend_from_slice(&smux_frame(SMUX_CMD_SYN, after_fin_sid, &[]));
-    let mut body = tcp_request_bytes("c.test", 80);
-    body.extend_from_slice(b"hi");
-    wire.extend_from_slice(&smux_frame(SMUX_CMD_PSH, after_fin_sid, &body));
-    client.write_all(&wire).await.unwrap();
-
-    // Expect FIN(5) and PSH(2051, "\0hi") in either order, with ZERO FIN(2051).
-    let mut got_fin_5 = false;
-    let mut got_echo = false;
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !(got_fin_5 && got_echo) {
-            let (cmd, sid, payload) = read_smux_frame(&mut client).await;
-            match (cmd, sid) {
-                (SMUX_CMD_FIN, 5) => got_fin_5 = true,
-                (SMUX_CMD_PSH, s) if s == after_fin_sid => {
-                    assert_eq!(payload, b"\0hi");
-                    got_echo = true;
-                }
-                other => panic!("unexpected frame after back-to-back FIN+SYN: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("back-to-back SYN after peer FIN did not dispatch");
-
-    drop(client);
-    tokio::time::timeout(std::time::Duration::from_secs(1), served)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    wait_tracker_empty(&tracker).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn smux_control_queue_overflow_aborts_session_and_exits_driver() {
+async fn smux_unsent_refusals_are_bounded_and_one_more_ends_the_session() {
     let (mut client, server) = duplex(1 << 20);
     let gate = WriteGate::new(4);
     let gated = GatedStream::new(server, gate.clone());
@@ -730,15 +710,14 @@ async fn smux_control_queue_overflow_aborts_session_and_exits_driver() {
     .unwrap();
     assert_eq!(gate.budget.load(Ordering::Acquire), 0);
 
-    // 2. Fill 1024 unclaimed slots + 1024 queued control FINs + trailing NOP barrier:
-    //    wait until read_loop consumes the trailing NOP, proving all 1024 rejection FINs were
-    //    processed and queued WITHOUT overflowing the session!
+    // 2. 1024 unclaimed streams, then 3072 refused ones whose FINs are queued behind that frame;
+    //    the trailing NOP shows the read loop took them all without blocking.
     let mut burst = Vec::new();
     for i in 0..SMUX_BACKLOG {
         let sid = 5 + 2 * u32::try_from(i).unwrap();
         burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
     }
-    for i in 0..SMUX_BACKLOG {
+    for i in 0..SMUX_MAX_CONTROL {
         let sid = 5 + 2 * u32::try_from(SMUX_BACKLOG + i).unwrap();
         burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
     }
@@ -746,9 +725,8 @@ async fn smux_control_queue_overflow_aborts_session_and_exits_driver() {
     let expected_read = first.len() + burst.len();
     client.write_all(&burst).await.unwrap();
     gate.wait_read_bytes(expected_read).await;
-    // Wait until all 1024 unclaimed claim tasks (+ reader + driver + sid=3 echo = 1027) are active.
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while tracker.len() < SMUX_BACKLOG + 3 {
+        while tracker.len() < SMUX_BACKLOG + 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -756,37 +734,29 @@ async fn smux_control_queue_overflow_aborts_session_and_exits_driver() {
     .expect("expected 1024 claim tasks");
     assert!(
         !served.is_finished(),
-        "session must stay open while control queue is at exact capacity"
+        "the session must stay open at the bound"
     );
-    assert_eq!(
-        tracker.len(),
-        SMUX_BACKLOG + 3,
-        "unexpected detached FIN tasks: {}",
-        tracker.len()
-    );
+    assert_eq!(tracker.len(), SMUX_BACKLOG + 2);
 
-    // 3. One more excess SYN overflows the bounded control queue -> abort_session + direct driver exit,
-    // returning Err(WouldBlock) even while the underlying write gate remains blocked (Pending).
-    let overflow_sid = 5 + 2 * u32::try_from(2 * SMUX_BACKLOG).unwrap();
+    // 3. One more refusal ends the session while the connection still takes nothing.
+    let overflow_sid = 5 + 2 * u32::try_from(SMUX_BACKLOG + SMUX_MAX_CONTROL).unwrap();
     client
         .write_all(&smux_frame(SMUX_CMD_SYN, overflow_sid, &[]))
         .await
         .unwrap();
-    let err = tokio::time::timeout(std::time::Duration::from_secs(1), served)
+    tokio::time::timeout(std::time::Duration::from_secs(1), served)
         .await
-        .expect("control queue overflow did not abort session and exit driver")
+        .expect("the session did not end")
         .unwrap()
-        .expect_err("control queue overflow must propagate WouldBlock error");
-    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-    assert!(
-        gate.read_dropped.load(Ordering::Acquire) && gate.write_dropped.load(Ordering::Acquire),
-        "serve_mux_session returned before smux reader and writer driver tasks dropped their I/O"
-    );
+        .unwrap();
     wait_tracker_empty(&tracker).await;
+    assert!(
+        gate.read_dropped.load(Ordering::Acquire) && gate.write_dropped.load(Ordering::Acquire)
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn smux_unclaimed_timeout_under_occupied_writer_queues_fin_without_spawning() {
+async fn smux_a_timed_out_stream_frees_its_place_when_its_fin_is_queued() {
     let (mut client, server) = duplex(1 << 20);
     let gate = WriteGate::new(4);
     let gated = GatedStream::new(server, gate.clone());
@@ -819,26 +789,40 @@ async fn smux_unclaimed_timeout_under_occupied_writer_queues_fin_without_spawnin
     client.write_all(&silent).await.unwrap();
     gate.wait_read_bytes(first.len() + silent.len()).await;
     tokio::time::advance(std::time::Duration::from_millis(1)).await;
-    assert_eq!(tracker.len(), 5); // reader + driver + sid=3 echo + 2 claim tasks
+    assert_eq!(tracker.len(), 4); // session + sid=3 echo + 2 claim tasks
     // Both timers were registered near t=0: still alive at HANDSHAKE_TIMEOUT - 500ms,
     // and both fire by HANDSHAKE_TIMEOUT + 100ms (proving registration did not wait until advance).
     tokio::time::advance(
         concord_common::serve::HANDSHAKE_TIMEOUT - std::time::Duration::from_millis(500),
     )
     .await;
-    assert_eq!(tracker.len(), 5);
+    assert_eq!(tracker.len(), 4);
 
+    // Both claim tasks end, each leaving its FIN queued behind the half-written frame.
     tokio::time::advance(std::time::Duration::from_millis(600)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while tracker.len() > 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("timed-out claim tasks spawned detached work instead of queueing FIN");
-    assert_eq!(tracker.len(), 3); // reader + driver + sid=3 echo only
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tracker.len(), 2);
 
-    // Unblock writer and verify the half-written sid=3 frame finishes followed by FIN(5) and FIN(7).
+    // Their places are free, so all 1024 new streams are taken.
+    let mut burst = Vec::new();
+    let new_sid = |i: usize| 101 + 2 * u32::try_from(i).unwrap();
+    for i in 0..SMUX_BACKLOG {
+        burst.extend_from_slice(&smux_frame(SMUX_CMD_SYN, new_sid(i), &[]));
+    }
+    // The last two of them finish their requests, which only streams that were taken can do.
+    let mut request = tcp_request_bytes("example.com", 443);
+    request.extend_from_slice(b"ok");
+    let last_two = [new_sid(SMUX_BACKLOG - 2), new_sid(SMUX_BACKLOG - 1)];
+    for sid in last_two {
+        burst.extend_from_slice(&smux_frame(SMUX_CMD_PSH, sid, &request));
+    }
+    client.write_all(&burst).await.unwrap();
+    gate.wait_read_bytes(first.len() + silent.len() + burst.len())
+        .await;
+
+    // Unblocked, the half-written frame finishes, then the two FINs and the two replies.
     gate.open();
     let mut rest_hdr = [0u8; 4];
     client.read_exact(&mut rest_hdr).await.unwrap();
@@ -857,15 +841,18 @@ async fn smux_unclaimed_timeout_under_occupied_writer_queues_fin_without_spawnin
     client.read_exact(&mut body).await.unwrap();
     assert_eq!(body, b"\0hello");
 
-    let mut fins = [
-        read_smux_frame(&mut client).await,
-        read_smux_frame(&mut client).await,
-    ];
-    fins.sort_by_key(|f| f.1);
-    assert_eq!(
-        fins,
-        [(SMUX_CMD_FIN, 5, Vec::new()), (SMUX_CMD_FIN, 7, Vec::new()),]
-    );
+    let (mut fins, mut replies) = (Vec::new(), Vec::new());
+    while fins.len() < 2 || replies.len() < 2 {
+        let (cmd, sid, body) = read_smux_frame(&mut client).await;
+        match cmd {
+            SMUX_CMD_FIN => fins.push(sid),
+            _ => replies.push((sid, body)),
+        }
+    }
+    fins.sort_unstable();
+    assert_eq!(fins, [5, 7]);
+    replies.sort_unstable();
+    assert_eq!(replies, last_two.map(|sid| (sid, b"\0ok".to_vec())));
 
     drop(client);
     served.await.unwrap().unwrap();
@@ -1037,7 +1024,7 @@ async fn smux_claim_cancelled_while_waiting_and_cached_header_after_close() {
     client.write_all(&wire).await.unwrap();
     gate.wait_read_bytes(wire.len()).await;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while tracker.len() < 3 {
+        while tracker.len() < 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -1045,11 +1032,11 @@ async fn smux_claim_cancelled_while_waiting_and_cached_header_after_close() {
     .expect("claim task did not start");
     stop.cancel();
     served.await.unwrap().unwrap();
+    wait_tracker_empty(&tracker).await;
     assert!(
         gate.read_dropped.load(Ordering::Acquire) && gate.write_dropped.load(Ordering::Acquire)
     );
     assert!(lock(&requests).is_empty());
-    wait_tracker_empty(&tracker).await;
 
     // Part B: complete header arrives immediately followed by peer EOF (Core closes);
     // session must not emit stray FIN after Core closed and exits cleanly with empty tracker.
@@ -1075,10 +1062,10 @@ async fn smux_claim_cancelled_while_waiting_and_cached_header_after_close() {
     client.write_all(&wire).await.unwrap();
     client.shutdown().await.unwrap();
     served.await.unwrap().unwrap();
+    wait_tracker_empty(&tracker).await;
     assert!(
         gate.read_dropped.load(Ordering::Acquire) && gate.write_dropped.load(Ordering::Acquire)
     );
-    wait_tracker_empty(&tracker).await;
 }
 
 #[tokio::test]
@@ -1219,59 +1206,37 @@ async fn smux_serve_with_pre_cancelled_stop_exits_without_hanging() {
     .await
     .expect("serve_mux_session hung when stop cancelled before reader/driver first poll")
     .unwrap();
+    wait_tracker_empty(&tracker).await;
     assert!(
         gate.read_dropped.load(Ordering::Acquire) && gate.write_dropped.load(Ordering::Acquire),
         "reader/driver I/O not dropped on pre-poll cancellation"
     );
-    wait_tracker_empty(&tracker).await;
 }
 
 #[tokio::test]
-async fn smux_concurrent_writers_failing_report_only_first_error_and_retire_io() {
-    use std::sync::atomic::AtomicBool;
-
-    // Stream whose 1st write returns ConnectionReset and any 2nd write returns TimedOut
-    // (a distinct ErrorKind). Also optionally signals read-side clean EOF on the 1st write error
-    // so we prove neither a sibling writer nor clean read EOF can overwrite the unique first error.
-    struct FirstErrStream {
+async fn smux_a_failed_write_retires_the_connection_for_every_writer() {
+    /// Fails every write, counting them.
+    struct FailingStream {
         read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        eof_on_first_err: bool,
-        eof_triggered: Arc<AtomicBool>,
-        eof_notify: Arc<tokio::sync::Notify>,
         write_calls: Arc<AtomicUsize>,
     }
-    impl tokio::io::AsyncRead for FirstErrStream {
+    impl tokio::io::AsyncRead for FailingStream {
         fn poll_read(
             mut self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            if self.eof_on_first_err && self.eof_triggered.load(Ordering::Acquire) {
-                return std::task::Poll::Ready(Ok(()));
-            }
             std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
         }
     }
-    impl tokio::io::AsyncWrite for FirstErrStream {
+    impl tokio::io::AsyncWrite for FailingStream {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
             _buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
-            let n = self.write_calls.fetch_add(1, Ordering::AcqRel);
-            if n == 0 {
-                self.eof_triggered.store(true, Ordering::Release);
-                self.eof_notify.notify_waiters();
-                std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    "first-write-error",
-                )))
-            } else {
-                std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "second-write-error",
-                )))
-            }
+            self.write_calls.fetch_add(1, Ordering::AcqRel);
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
         }
         fn poll_flush(
             self: std::pin::Pin<&mut Self>,
@@ -1286,103 +1251,56 @@ async fn smux_concurrent_writers_failing_report_only_first_error_and_retire_io()
             std::task::Poll::Ready(Ok(()))
         }
     }
-    impl concord_common::Stream for FirstErrStream {
+    impl concord_common::Stream for FailingStream {
         concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
     }
 
-    for eof_on_first_err in [false, true] {
-        let (mut client, server) = duplex(1 << 16);
-        let (server_read, _server_write) = split(server);
-        let write_calls = Arc::new(AtomicUsize::new(0));
-        let eof_triggered = Arc::new(AtomicBool::new(false));
-        let eof_notify = Arc::new(tokio::sync::Notify::new());
-        let wrapped = FirstErrStream {
-            read: server_read,
-            eof_on_first_err,
-            eof_triggered: eof_triggered.clone(),
-            eof_notify: eof_notify.clone(),
-            write_calls: write_calls.clone(),
-        };
-        let tracker = tokio_util::task::TaskTracker::new();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let both_ready = Arc::new(tokio::sync::Barrier::new(2));
-        let writer_kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let on_stream: OnMuxStream = {
+    let (mut client, server) = duplex(1 << 16);
+    let (read, _server_write) = split(server);
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let wrapped = FailingStream {
+        read,
+        write_calls: write_calls.clone(),
+    };
+    let tracker = tokio_util::task::TaskTracker::new();
+    let tasks = Tasks::current(tracker.clone(), Default::default());
+    let both_ready = Arc::new(tokio::sync::Barrier::new(2));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let on_stream: OnMuxStream = {
+        let both_ready = both_ready.clone();
+        let failures = failures.clone();
+        Arc::new(move |_req: MuxStreamRequest, mut stream| {
             let both_ready = both_ready.clone();
-            let writer_kinds = writer_kinds.clone();
-            Arc::new(move |_req: MuxStreamRequest, mut stream| {
-                let both_ready = both_ready.clone();
-                let writer_kinds = writer_kinds.clone();
-                Box::pin(async move {
-                    // Both claimed sibling streams start writing concurrently once both arrive.
-                    both_ready.wait().await;
-                    let err = match stream.write_all(b"reply").await {
-                        Ok(()) => stream
-                            .flush()
-                            .await
-                            .expect_err("concurrent writer must observe failure on flush"),
-                        Err(err) => err,
-                    };
-                    concord_common::sync::lock(&writer_kinds).push(err.kind());
-                })
-            })
-        };
-        let served = tokio::spawn(async move {
-            serve_mux_session(Box::new(wrapped), false, &tasks, on_stream).await
-        });
-
-        let mut wire = vec![0, 0];
-        for sid in [3u32, 5] {
-            wire.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
-            wire.extend_from_slice(&smux_frame(
-                SMUX_CMD_PSH,
-                sid,
-                &tcp_request_bytes("dual.example", 443),
-            ));
-        }
-        client.write_all(&wire).await.unwrap();
-        if eof_on_first_err {
-            // Immediately trigger peer EOF on the duplex as well once the first write error fires.
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    let n = eof_notify.notified();
-                    tokio::pin!(n);
-                    n.as_mut().enable();
-                    if eof_triggered.load(Ordering::Acquire) {
-                        return;
-                    }
-                    n.await;
+            let failures = failures.clone();
+            Box::pin(async move {
+                both_ready.wait().await;
+                if stream.write_all(b"reply").await.is_err() || stream.flush().await.is_err() {
+                    failures.fetch_add(1, Ordering::AcqRel);
                 }
             })
-            .await
-            .expect("first write error never fired");
-            let _ = client.shutdown().await;
-        }
+        })
+    };
+    let served = tokio::spawn(async move {
+        serve_mux_session(Box::new(wrapped), false, &tasks, on_stream).await
+    });
 
-        let err = tokio::time::timeout(std::time::Duration::from_secs(2), served)
-            .await
-            .expect("serve_mux_session did not exit after concurrent write failures")
-            .unwrap()
-            .expect_err("concurrent write failure was masked as Ok");
-        assert_eq!(
-            err.kind(),
-            std::io::ErrorKind::ConnectionReset,
-            "session reported non-first error kind: {err:?}"
-        );
-        assert_eq!(
-            write_calls.load(Ordering::Acquire),
-            1,
-            "retired writer I/O was polled more than once after first write error"
-        );
-        wait_tracker_empty(&tracker).await;
-        assert_eq!(
-            *concord_common::sync::lock(&writer_kinds),
-            vec![
-                std::io::ErrorKind::ConnectionReset,
-                std::io::ErrorKind::ConnectionReset,
-            ],
-            "both sibling writers must receive the single retired first error"
-        );
+    let mut wire = vec![0, 0];
+    for sid in [3u32, 5] {
+        wire.extend_from_slice(&smux_frame(SMUX_CMD_SYN, sid, &[]));
+        wire.extend_from_slice(&smux_frame(
+            SMUX_CMD_PSH,
+            sid,
+            &tcp_request_bytes("dual.example", 443),
+        ));
     }
+    client.write_all(&wire).await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), served)
+        .await
+        .expect("the session did not end after a failed write")
+        .unwrap()
+        .unwrap();
+    wait_tracker_empty(&tracker).await;
+    assert_eq!(write_calls.load(Ordering::Acquire), 1);
+    assert_eq!(failures.load(Ordering::Acquire), 2);
 }

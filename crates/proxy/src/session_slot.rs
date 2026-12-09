@@ -2,7 +2,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_common::{CoreError, DialCx};
+use concord_common::{DialCx, shared};
 use tokio::sync::watch;
 
 use crate::util::lock;
@@ -39,23 +39,6 @@ pub(crate) fn overtaken() -> io::Error {
     )
 }
 
-/// A shared dial's failure as each waiting caller gets it, with the error it carries whole, so
-/// that one saying the process ran out of descriptors still says so.
-#[derive(Debug)]
-struct SharedFailure(Arc<io::Error>);
-
-impl std::fmt::Display for SharedFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for SharedFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
-    }
-}
-
 type Outcome<T> = Option<Result<Arc<T>, Arc<io::Error>>>;
 
 fn dropped() -> io::Error {
@@ -72,6 +55,7 @@ pub(crate) struct Dial<T> {
 /// A node's one shared connection.
 pub(crate) struct SessionSlot<T> {
     held: Mutex<Held<T>>,
+    dialing: tokio::sync::Mutex<()>,
 }
 
 struct Held<T> {
@@ -88,6 +72,7 @@ impl<T> Default for SessionSlot<T> {
                 conn: None,
                 detached: None,
             }),
+            dialing: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -124,13 +109,12 @@ impl<T> SessionSlot<T> {
         Ok(conn)
     }
 
-    /// The held connection if `usable` says it still is, or the one `establish` makes. `dialing`
-    /// lets one dial run at a time, so the callers that wait for it take what it made.
+    /// The held connection if `usable` says it still is, or the one `establish` makes. One dial
+    /// runs at a time, so the callers that wait for it take what it made.
     /// A barred dial bypasses the shared slot so it never reuses or seeds pooled carriers.
     pub(crate) async fn offer<F>(
         &self,
         cx: &DialCx<'_>,
-        dialing: &tokio::sync::Mutex<()>,
         usable: impl Fn(&T) -> bool,
         establish: F,
         discard: impl FnOnce(Arc<T>),
@@ -144,7 +128,7 @@ impl<T> SessionSlot<T> {
         if let (Some(conn), _) = self.get(&usable) {
             return Ok(conn);
         }
-        let _turn = dialing.lock().await;
+        let _turn = self.dialing.lock().await;
         let (held, ticket) = self.get(&usable);
         if let Some(conn) = held {
             return Ok(conn);
@@ -194,10 +178,7 @@ impl<T> SessionSlot<T> {
         };
         match settled.map_err(|_| dropped())?.clone() {
             Some(Ok(conn)) => Ok(conn),
-            Some(Err(err)) => match CoreError::of(&err) {
-                Some(core) => Err(core.clone().into()),
-                None => Err(io::Error::new(err.kind(), SharedFailure(err))),
-            },
+            Some(Err(err)) => Err(shared(&err)),
             None => Err(dropped()),
         }
     }
@@ -252,6 +233,7 @@ impl<T> SessionSlot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concord_common::CoreError;
 
     #[test]
     fn a_connection_dialled_before_a_reset_is_not_kept() {
@@ -282,12 +264,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let dials = AtomicUsize::new(0);
         let (first, second) = tokio::join!(
             slot.offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     dials.fetch_add(1, Ordering::SeqCst);
@@ -298,7 +279,6 @@ mod tests {
             ),
             slot.offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     dials.fetch_add(1, Ordering::SeqCst);
@@ -317,13 +297,12 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let env = crate::testing::test_env();
         let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let discarded = AtomicBool::new(false);
         let discard = |_| discarded.store(true, Ordering::SeqCst);
         let err = slot
             .offer(
                 &cx,
-                &dialing,
                 |_| true,
                 async |_| {
                     slot.reset();
@@ -397,15 +376,9 @@ mod tests {
         let env = crate::testing::test_env();
         let open = DialCx::new(&env, concord_common::Initiator::Other, None);
         let barred = DialCx::new(&env, concord_common::Initiator::Other, None).barring(TAILSCALE);
-        let (slot, dialing) = (SessionSlot::default(), tokio::sync::Mutex::new(()));
+        let slot = SessionSlot::default();
         let fresh = slot
-            .offer(
-                &barred,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(7u8)),
-                |_| {},
-            )
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(7u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*fresh, 7);
@@ -415,24 +388,12 @@ mod tests {
         );
 
         let warm = slot
-            .offer(
-                &open,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(9u8)),
-                |_| {},
-            )
+            .offer(&open, |_| true, async |_| Ok(Arc::new(9u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*warm, 9);
         let bypass = slot
-            .offer(
-                &barred,
-                &dialing,
-                |_| true,
-                async |_| Ok(Arc::new(11u8)),
-                |_| {},
-            )
+            .offer(&barred, |_| true, async |_| Ok(Arc::new(11u8)), |_| {})
             .await
             .unwrap();
         assert_eq!(*bypass, 11, "barred dial must bypass warmed pooled carrier");

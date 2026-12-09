@@ -83,14 +83,6 @@ fn parse_cgroup_uint(text: &str) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-enum CgroupLimit {
-    Missing,
-    Unlimited,
-    Finite(u64),
-    Error,
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 const CGROUP_LIMITS: [(&str, &str); 2] = [
     ("memory.max", "memory.current"),
     (
@@ -100,47 +92,11 @@ const CGROUP_LIMITS: [(&str, &str); 2] = [
 ];
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn read_cgroup_limit(path: &std::path::Path) -> CgroupLimit {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match parse_cgroup_uint(&text) {
-            Some(u64::MAX) => CgroupLimit::Unlimited,
-            Some(limit) => CgroupLimit::Finite(limit),
-            None => CgroupLimit::Error,
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => CgroupLimit::Missing,
-        Err(_) => CgroupLimit::Error,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvailableSupport {
-    Supported,
-    Unsupported,
-    Unknown,
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn available_memory_support_in(
-    cgroup_root: &std::path::Path,
-    meminfo_path: &std::path::Path,
-) -> AvailableSupport {
-    use std::io::Read;
-
-    let mut unknown = false;
-    for (limit_rel, _) in CGROUP_LIMITS {
-        match read_cgroup_limit(&cgroup_root.join(limit_rel)) {
-            CgroupLimit::Finite(_) => return AvailableSupport::Supported,
-            CgroupLimit::Error => unknown = true,
-            CgroupLimit::Missing | CgroupLimit::Unlimited => {}
-        }
-    }
-    match std::fs::File::open(meminfo_path).and_then(|mut f| f.read(&mut [0u8; 1])) {
-        Ok(_) => AvailableSupport::Supported,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !unknown => {
-            AvailableSupport::Unsupported
-        }
-        Err(_) => AvailableSupport::Unknown,
-    }
+fn read_cgroup_limit(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| parse_cgroup_uint(&text))
+        .filter(|&limit| limit != u64::MAX)
 }
 
 /// Resolves available bytes from Linux cgroup v2/v1 or `meminfo`, matching
@@ -152,7 +108,7 @@ fn available_memory_in(
     meminfo_path: &std::path::Path,
 ) -> Option<u64> {
     for (limit_rel, usage_rel) in CGROUP_LIMITS {
-        if let CgroupLimit::Finite(limit) = read_cgroup_limit(&cgroup_root.join(limit_rel)) {
+        if let Some(limit) = read_cgroup_limit(&cgroup_root.join(limit_rel)) {
             let usage = std::fs::read_to_string(cgroup_root.join(usage_rel))
                 .ok()
                 .and_then(|text| parse_cgroup_uint(&text));
@@ -264,26 +220,6 @@ pub fn process_memory_footprint() -> Option<u64> {
     None
 }
 
-/// Whether this platform exposes an available-memory source (`sing/common/memory`
-/// `AvailableAvailable()`). Returns [`AvailableSupport::Unknown`] on transient probe errors so
-/// callers keep an already-proven `Available` watchdog running.
-///
-/// On Linux/Android this checks the root cgroup paths (`/sys/fs/cgroup/memory.max`,
-/// `/sys/fs/cgroup/memory/memory.limit_in_bytes`) and `/proc/meminfo`, matching
-/// `sing/common/memory/memory_linux.go:56-67` (non-root cgroup paths and `RLIMIT` are not read).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn available_memory_support() -> AvailableSupport {
-    available_memory_support_in(
-        std::path::Path::new("/sys/fs/cgroup"),
-        std::path::Path::new("/proc/meminfo"),
-    )
-}
-
-#[cfg(windows)]
-pub fn available_memory_support() -> AvailableSupport {
-    AvailableSupport::Supported
-}
-
 #[cfg(any(target_os = "ios", test))]
 fn apple_available_from(value: usize) -> Option<u64> {
     Some(value as u64)
@@ -307,27 +243,13 @@ fn resolve_os_proc_available_memory() -> Option<unsafe extern "C" fn() -> libc::
     }
 }
 
-#[cfg(target_os = "ios")]
-pub fn available_memory_support() -> AvailableSupport {
-    if resolve_os_proc_available_memory().is_some() {
-        AvailableSupport::Supported
-    } else {
-        AvailableSupport::Unsupported
-    }
-}
-
-/// Ordinary macOS desktop has no per-process available-memory API (macOS's
-/// `os_proc_available_memory` stub returns 0), so without an explicit `memory-limit` no runnable
-/// watchdog policy applies.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios", windows)))]
-pub fn available_memory_support() -> AvailableSupport {
-    AvailableSupport::Unsupported
-}
-
 /// Memory currently available to this process before OS/cgroup pressure, matching
 /// `sing/common/memory` (`Available()`). Returns `Some(0)` when memory is exhausted (including
 /// iOS `os_proc_available_memory() == 0` and finite Linux cgroups with unreadable usage), and
-/// `None` when the platform exposes no figure (e.g. macOS desktop) or a read fails.
+/// `None` when the platform exposes no figure or a read fails. Ordinary macOS desktop has none:
+/// its `os_proc_available_memory` stub returns 0.
+/// Linux/Android read the root cgroup paths and `/proc/meminfo`, matching
+/// `sing/common/memory/memory_linux.go:56-67` (non-root cgroup paths and `RLIMIT` are not read).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn available_memory() -> Option<u64> {
     available_memory_in(
@@ -389,35 +311,6 @@ fn purge_jemalloc() -> libc::c_int {
             std::ptr::null_mut(),
             0,
         )
-    }
-}
-
-#[cfg(feature = "testing")]
-pub fn current_thread_stack_size() -> Option<usize> {
-    #[cfg(target_vendor = "apple")]
-    {
-        // SAFETY: `pthread_self` returns the calling thread handle, which is always valid.
-        let size = unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) };
-        Some(size)
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // SAFETY: `pthread_attr_t` is initialized by `pthread_getattr_np` and destroyed before return.
-        unsafe {
-            let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-            if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
-                return None;
-            }
-            let mut attr = attr.assume_init();
-            let mut size: libc::size_t = 0;
-            let ok = libc::pthread_attr_getstacksize(&attr, &mut size) == 0;
-            libc::pthread_attr_destroy(&mut attr);
-            ok.then_some(size)
-        }
-    }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-    {
-        None
     }
 }
 
@@ -501,76 +394,15 @@ mod tests {
 
         std::fs::write(cg.join("memory.max"), "max\n").unwrap();
         std::fs::write(v1.join("memory.limit_in_bytes"), format!("{}\n", u64::MAX)).unwrap();
-        assert_eq!(
-            available_memory_support_in(&cg, &meminfo),
-            AvailableSupport::Supported
-        );
         assert_eq!(available_memory_in(&cg, &meminfo), Some(8192000 * 1024));
 
         let missing = dir.path().join("missing-meminfo");
-        let empty_cg = dir.path().join("empty-cg");
-        std::fs::create_dir(&empty_cg).unwrap();
-        assert_eq!(
-            available_memory_support_in(&empty_cg, &missing),
-            AvailableSupport::Unsupported
-        );
-        assert_eq!(
-            available_memory_support_in(&cg, &missing),
-            AvailableSupport::Unsupported
-        );
-        std::fs::write(cg.join("memory.max"), "corrupt\n").unwrap();
-        assert_eq!(
-            available_memory_support_in(&cg, &missing),
-            AvailableSupport::Unknown
-        );
-        assert_eq!(
-            available_memory_support_in(&cg, &meminfo),
-            AvailableSupport::Supported
-        );
-        std::fs::write(cg.join("memory.max"), "max\n").unwrap();
-        let meminfo_as_dir = dir.path().join("meminfo-dir");
-        std::fs::create_dir(&meminfo_as_dir).unwrap();
-        assert_eq!(
-            available_memory_support_in(&empty_cg, &meminfo_as_dir),
-            AvailableSupport::Unknown
-        );
         let unreadable_v2 = dir.path().join("cg-dir");
         std::fs::create_dir_all(unreadable_v2.join("memory.max")).unwrap();
-        assert_eq!(
-            available_memory_support_in(&unreadable_v2, &missing),
-            AvailableSupport::Unknown
-        );
+        assert_eq!(available_memory_in(&unreadable_v2, &missing), None);
 
-        let v2_only = dir.path().join("cg-v2-only");
-        std::fs::create_dir(&v2_only).unwrap();
-        std::fs::write(v2_only.join("memory.max"), "104857600\n").unwrap();
-        assert_eq!(
-            available_memory_support_in(&v2_only, &missing),
-            AvailableSupport::Supported
-        );
-        assert_eq!(
-            available_memory_support_in(&v2_only, &meminfo_as_dir),
-            AvailableSupport::Supported
-        );
-
-        let v1_only = dir.path().join("cg-v1-only");
-        std::fs::create_dir_all(v1_only.join("memory")).unwrap();
         let limit_64: u64 = 12 * (1 << 30);
         let usage_64: u64 = 4 * (1 << 30);
-        std::fs::write(
-            v1_only.join("memory/memory.limit_in_bytes"),
-            format!("{limit_64}\n"),
-        )
-        .unwrap();
-        assert_eq!(
-            available_memory_support_in(&v1_only, &missing),
-            AvailableSupport::Supported
-        );
-        assert_eq!(
-            available_memory_support_in(&v1_only, &meminfo_as_dir),
-            AvailableSupport::Supported
-        );
-
         std::fs::write(v1.join("memory.limit_in_bytes"), format!("{limit_64}\n")).unwrap();
         std::fs::write(v1.join("memory.usage_in_bytes"), format!("{usage_64}\n")).unwrap();
         assert_eq!(
@@ -601,15 +433,9 @@ mod tests {
         assert!(resident_memory() > 1024 * 1024);
         assert!(process_memory_footprint().is_some_and(|bytes| bytes > 1024 * 1024));
         #[cfg(any(target_os = "linux", windows))]
-        {
-            assert_eq!(available_memory_support(), AvailableSupport::Supported);
-            assert!(available_memory().is_some_and(|bytes| bytes > 0));
-        }
+        assert!(available_memory().is_some_and(|bytes| bytes > 0));
         #[cfg(target_os = "macos")]
-        {
-            assert_eq!(available_memory_support(), AvailableSupport::Unsupported);
-            assert_eq!(available_memory(), None);
-        }
+        assert_eq!(available_memory(), None);
         release_free_memory();
     }
 

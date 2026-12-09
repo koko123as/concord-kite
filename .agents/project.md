@@ -29,7 +29,7 @@ silently:
 
 | Handling | When |
 |---|---|
-| Reject the profile (`rejected` with `fellBack`), then run the built-in empty config, which routes direct. A core running on its own keeps the config in force instead and answers `rejected` without `fellBack`, as mihomo does. Either way the working `config.yaml` stays as it was; FlClash's Go core writes the profile there before it builds it | The profile is wrong: unknown or malformed rules, illegal fields, a reference to something that never existed |
+| Reject the profile (`rejected` with `fellBack`), then run the built-in empty config, which routes direct. A core running on its own keeps the config in force instead and answers `rejected` without `fellBack`, as mihomo does. Either way the working `config.yaml` stays as it was | The profile is wrong: unknown or malformed rules, illegal fields, a reference to something that never existed |
 | Quarantine the node and warn | The node is valid but unsupported. A group left empty by quarantine, or whose selected node was quarantined, refuses connections rather than falling back |
 | Ignore and warn | The key does not change routing, or the app overrides it |
 
@@ -54,7 +54,7 @@ core; FlClash, the main host, adapts to it.
 | Concord engine | Engine state (`created → initialized → configured → running`, or `failed`) and the route counters; the Core is the source of truth for both |
 | FlClash `lib/core/desktop/` | Desktop Core process lifecycle: who starts it, who stops it, leases, session generations |
 | FlClash `ServiceState` | Android service intent. `engine.start` and `engine.stop` are requests to the engine, not service intent |
-| FlClash build hooks | `plugins/setup/` builds `concord` and installs it as `FlClashCore`; the `:core` Gradle module's `cargoCore` task builds `libconcord.so` and FlClash's own JNI glue over its C ABI; both set `CONCORD_PRODUCT_NAME` |
+| FlClash build hooks | `plugins/setup/` and the `:core` Gradle module's `cargoCore` task are to run `cargo xtask dist` (until that lands they build the Core and the library themselves) and package what it returns: `concord` as `FlClashCore` on desktop, `libconcord.so` beside FlClash's own JNI glue over its C ABI on Android, and the Tailscale library; both set `CONCORD_PRODUCT_NAME` |
 | FlClash `test/core/api/contract_test.dart` | Checks every Dart call and DTO against `schema/api.json` |
 
 The Core keeps no record of intent. Latest-intent arbitration for start, stop and restart happens in the host before

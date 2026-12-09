@@ -13,21 +13,14 @@
 use std::time::Duration;
 
 use concord_common::pressure::MemoryPressure;
-use concord_platform::AvailableSupport;
 use tokio::time::Instant;
 
 mod arbiter;
 mod host;
-mod phase;
 mod sampler;
 mod watchdog;
-pub use arbiter::LifeTicket;
-pub(crate) use arbiter::{InitGuard, PressureArbiter, ShutdownGuard, ShutdownRequest};
-#[cfg(test)]
-pub(crate) use host::EngineTestHooks;
-#[cfg(test)]
-pub(crate) use phase::PhaseKind;
-pub(crate) use watchdog::{CommitSteps, MemoryWatchdog, ReloadPlan};
+pub(crate) use arbiter::PressureArbiter;
+pub(crate) use watchdog::MemoryWatchdog;
 
 // Adaptive timer and threshold constants from `sing-box v1.15.0-alpha.13`
 // `service/oomkiller/timer.go:22-30` (each registered in `.agents/reference-choices.md`).
@@ -87,17 +80,10 @@ impl WatchdogConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StoppedCause {
-    Explicit,
-    Unsupported(WatchdogConfig),
-    RetryAfterUnknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PolicyResolution {
-    Disable(StoppedCause),
+    Disable,
     Run(ActivePolicy),
-    ProbeUnknown,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,20 +97,18 @@ impl ActivePolicy {
     /// 50 MiB mode is not supported because Concord has no iOS host).
     pub(crate) fn select(
         config: WatchdogConfig,
-        probe: impl FnOnce() -> AvailableSupport,
+        available_supported: impl FnOnce() -> bool,
     ) -> PolicyResolution {
         if !config.enabled {
-            return PolicyResolution::Disable(StoppedCause::Explicit);
+            return PolicyResolution::Disable;
         }
         if config.memory_limit > 0 {
             return PolicyResolution::Run(ActivePolicy::MemoryLimit(config.memory_limit));
         }
-        match probe() {
-            AvailableSupport::Supported => PolicyResolution::Run(ActivePolicy::Available),
-            AvailableSupport::Unsupported => {
-                PolicyResolution::Disable(StoppedCause::Unsupported(config))
-            }
-            AvailableSupport::Unknown => PolicyResolution::ProbeUnknown,
+        if available_supported() {
+            PolicyResolution::Run(ActivePolicy::Available)
+        } else {
+            PolicyResolution::Unavailable
         }
     }
 
@@ -175,15 +159,15 @@ pub(crate) struct MemorySample {
 }
 
 pub(crate) trait MemorySource: Send + Sync {
-    fn available_support(&self) -> AvailableSupport;
+    fn available_supported(&self) -> bool;
     fn sample(&self) -> MemorySample;
 }
 
 struct PlatformMemory;
 
 impl MemorySource for PlatformMemory {
-    fn available_support(&self) -> AvailableSupport {
-        concord_platform::available_memory_support()
+    fn available_supported(&self) -> bool {
+        concord_platform::available_memory().is_some()
     }
 
     fn sample(&self) -> MemorySample {
@@ -239,12 +223,8 @@ impl WatchdogCore {
 
     #[cfg(test)]
     pub(crate) fn new(config: WatchdogConfig, available_supported: bool) -> Self {
-        let support = if available_supported {
-            AvailableSupport::Supported
-        } else {
-            AvailableSupport::Unsupported
-        };
-        let PolicyResolution::Run(policy) = ActivePolicy::select(config, || support) else {
+        let PolicyResolution::Run(policy) = ActivePolicy::select(config, || available_supported)
+        else {
             panic!("test WatchdogCore::new requires a runnable policy");
         };
         Self::with_policy(config, policy)

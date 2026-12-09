@@ -343,15 +343,7 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
         let prepared =
             crate::rules::PreparedResources::read_whole(&resources, "script-path", &def.path);
         std::sync::Arc::new(
-            compile_script(
-                &def,
-                &host,
-                &mut Vec::new(),
-                &mut None,
-                &prepared,
-                &mut Vec::new(),
-            )
-            .unwrap(),
+            compile_script(&def, &host, &mut Vec::new(), 0, &prepared, &mut Vec::new()).unwrap(),
         )
     };
     let mut rules = Rules::default();

@@ -4,11 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{BoxStream, ClockOffset};
+use tokio::sync::oneshot;
 
 use super::auth::{RealityAuth, RealityReplays};
 use super::cert::RealityCert;
 use super::limit::FallbackLimit;
 use super::serve::{RealityServer, serve};
+use crate::server::ServeOutcome;
 use crate::tls13::stream::Tls13Stream;
 
 /// What a listener's `reality-config` builds (`listener/reality/reality.go:37-86`).
@@ -47,8 +49,14 @@ impl RealityServer {
         })
     }
 
-    /// `Err` once the connection fell back to `dest` and that ended, or failed.
-    pub async fn serve(&self, client: BoxStream, dest: BoxStream) -> io::Result<Tls13Stream> {
-        serve(client, dest, self).await
+    /// Runs the handshake or relays to `dest` until that connection ends. `decided` is dropped
+    /// as soon as the client is let in or turned to `dest`.
+    pub async fn serve(
+        &self,
+        client: BoxStream,
+        dest: BoxStream,
+        decided: oneshot::Sender<()>,
+    ) -> io::Result<ServeOutcome<Tls13Stream>> {
+        serve(client, dest, self, decided).await
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo};
 use concord_config::listener::MuxServer;
-use concord_transport::{MuxStreamKind, MuxStreamRequest, OnMuxStream};
+use concord_transport::{BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::flows;
@@ -15,8 +15,6 @@ use super::packets::{self, LengthFrames};
 use crate::addr_codec::SOCKS;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
-
-const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 
 /// A listener's `mux-option`, with its rates read.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,7 +147,8 @@ impl Served {
         let dst = request.destination;
         match request.kind {
             MuxStreamKind::Tcp => {
-                if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE) {
+                if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE_DOMAIN)
+                {
                     self.brutal_exchange(stream).await;
                 } else {
                     flows::tcp(stream, dst, inbound, self.peer, &cx, &self.child_mux);
@@ -218,18 +217,13 @@ mod tests {
     use concord_config::listener::MuxBrutal;
     use concord_transport::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
 
-    use super::super::quic_testing::Flows;
+    use super::super::quic_testing::{Flows, inbound_cx, inbound_cx_on};
     use super::*;
 
     const PROTOCOLS: [MuxProtocol; 3] = [MuxProtocol::Smux, MuxProtocol::Yamux, MuxProtocol::H2Mux];
 
     fn client(flows: &Arc<Flows>, mux: MuxServer, options: SingMuxOptions) -> Arc<SingMuxClient> {
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let mux = MuxServe::new(&mux);
         let dial: MuxDialFn = Arc::new(move |_| {
             let (near, far) = tokio::io::duplex(1 << 16);
@@ -265,17 +259,20 @@ mod tests {
             let flows = Arc::new(Flows::default());
             let client = client(&flows, MuxServer::default(), options(protocol, false));
             let dst = Address::new("example.com", 443);
-            let mut tcp = client.connect_tcp(&dst).await.unwrap();
+            let mut tcp = client.connect_tcp(&dst, &Default::default()).await.unwrap();
             tcp.write_all(b"x").await.unwrap();
             let opened = flows.wait_for(1).await;
             assert_eq!(opened, [(dst, Some(Arc::from("alice")))], "{protocol:?}");
 
             let mut udp = client
-                .connect_udp(&Address::new("8.8.8.8", 53))
+                .connect_udp(&Address::new("8.8.8.8", 53), &Default::default())
                 .await
                 .unwrap();
             udp.write_all(&[0, 1, b'q']).await.unwrap();
-            let mut packets = client.listen_packet(None).await.unwrap();
+            let mut packets = client
+                .listen_packet(None, &Default::default())
+                .await
+                .unwrap();
             let to = Address::new("1.1.1.1", 53);
             let mut packet = vec![0u8; SOCKS.len(&to)];
             SOCKS.write_into(&to, &mut packet).unwrap();
@@ -295,7 +292,9 @@ mod tests {
             let flows = Arc::new(Flows::default());
             let plain = client(&flows, padded.clone(), options(protocol, false));
             let refused = async {
-                let mut tcp = plain.connect_tcp(&Address::new("example.com", 80)).await?;
+                let mut tcp = plain
+                    .connect_tcp(&Address::new("example.com", 80), &Default::default())
+                    .await?;
                 tcp.write_all(b"x").await?;
                 tcp.read_u8().await
             };
@@ -304,7 +303,7 @@ mod tests {
 
             let client = client(&flows, padded.clone(), options(protocol, true));
             let mut tcp = client
-                .connect_tcp(&Address::new("example.com", 80))
+                .connect_tcp(&Address::new("example.com", 80), &Default::default())
                 .await
                 .unwrap();
             tcp.write_all(b"x").await.unwrap();
@@ -330,7 +329,10 @@ mod tests {
             receive_bps: 1,
         });
         let client = client(&flows, mux, options);
-        match client.connect_tcp(&Address::new("example.com", 80)).await {
+        match client
+            .connect_tcp(&Address::new("example.com", 80), &Default::default())
+            .await
+        {
             Ok(_) => panic!("the exchange succeeded"),
             Err(err) => err.to_string(),
         }
@@ -359,17 +361,9 @@ mod tests {
         use std::time::Duration;
 
         use concord_common::serve::HANDSHAKE_TIMEOUT;
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
 
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: Arc::new(Flows::default()),
-            tasks: concord_common::Tasks::current(tracker.clone(), token.clone()),
-        });
+        let tracked = crate::testing::Tracked::new();
+        let cx = inbound_cx_on(Arc::new(Flows::default()), tracked.tasks.clone());
         let peer = Peer {
             src: "10.0.0.2:4000".parse().unwrap(),
             local: "10.0.0.1:443".parse().unwrap(),
@@ -412,7 +406,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
-        assert!(tracker.len() >= 2, "sing-mux tasks closed too early");
+        assert!(tracked.running() >= 2, "sing-mux tasks closed too early");
 
         tokio::time::advance(Duration::from_millis(200)).await;
         let mut fin = [0u8; 8];
@@ -432,6 +426,6 @@ mod tests {
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
-        assert!(tracker.is_empty());
+        assert_eq!(tracked.running(), 0);
     }
 }

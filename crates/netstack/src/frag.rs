@@ -2,10 +2,10 @@ use std::net::IpAddr;
 
 use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, be16, finish, put16, sum_bytes};
 
-const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
-const MAX_RANGES: usize = 8;
+pub(crate) const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
+pub(crate) const MAX_RANGES: usize = 8;
 const MAX_PAYLOAD: usize = u16::MAX as usize;
-const TIMEOUT: u64 = 3_000_000;
+pub(crate) const TIMEOUT: u64 = 3_000_000;
 
 type Key = (IpAddr, IpAddr, u32, u8);
 
@@ -84,14 +84,6 @@ impl Reassembler {
         let Some(entry) = self.entries.get_mut(index) else {
             return false;
         };
-        let conflicting_end = !frag.more && entry.total.is_some_and(|t| t != end);
-        if conflicting_end
-            || entry.total.is_some_and(|t| end > t)
-            || !merge(&mut entry.ranges, frag.offset, end)
-        {
-            self.entries.remove(index);
-            return false;
-        }
         let take_header = if v6 {
             entry.header.is_empty()
         } else {
@@ -99,6 +91,17 @@ impl Reassembler {
         };
         if take_header {
             entry.header = frag.header.to_vec();
+        }
+        if frag.payload.is_empty() {
+            return false;
+        }
+        let conflicting_end = !frag.more && entry.total.is_some_and(|t| t != end);
+        if conflicting_end
+            || entry.total.is_some_and(|t| end > t)
+            || !merge(&mut entry.ranges, frag.offset, end)
+        {
+            self.entries.remove(index);
+            return false;
         }
         if !frag.more {
             entry.total = Some(end);
@@ -279,6 +282,59 @@ mod tests {
             fragments(&packet[..60], 16),
             packet[IPV4_HEADER..60].to_vec(),
         )
+    }
+
+    #[test]
+    fn an_empty_last_fragment_does_not_cut_the_datagram_short() {
+        let mut packet = vec![0u8; 64];
+        let (frags, original) = first_of_three(&mut packet);
+        let mut reassembler = Reassembler::default();
+        let mut out = Vec::new();
+        let parsed: Vec<_> = frags
+            .iter()
+            .map(|frag| match parse_packet(frag) {
+                Ok(Parsed::Fragment(view)) => view,
+                _ => panic!("expected a fragment"),
+            })
+            .collect();
+        assert!(!reassembler.push(&parsed[0], 0, &mut out));
+        let empty = FragmentView {
+            offset: parsed[1].offset,
+            more: false,
+            payload: &[],
+            ..parsed[0]
+        };
+        assert!(!reassembler.push(&empty, 0, &mut out));
+        assert!(!reassembler.push(&parsed[1], 0, &mut out));
+        assert!(reassembler.push(&parsed[2], 0, &mut out));
+        assert_eq!(&out[IPV4_HEADER..], &original[..]);
+    }
+
+    #[test]
+    fn an_empty_fragment_still_gives_its_header() {
+        let mut packet = vec![0u8; 64];
+        let (frags, _) = first_of_three(&mut packet);
+        let mut reassembler = Reassembler::default();
+        let mut out = Vec::new();
+        let parsed: Vec<_> = frags
+            .iter()
+            .map(|frag| match parse_packet(frag) {
+                Ok(Parsed::Fragment(view)) => view,
+                _ => panic!("expected a fragment"),
+            })
+            .collect();
+        assert!(!reassembler.push(&parsed[0], 0, &mut out));
+        let mut header = parsed[0].header.to_vec();
+        header[8] = 7;
+        let empty = FragmentView {
+            header: &header,
+            payload: &[],
+            ..parsed[0]
+        };
+        assert!(!reassembler.push(&empty, 0, &mut out));
+        assert!(!reassembler.push(&parsed[1], 0, &mut out));
+        assert!(reassembler.push(&parsed[2], 0, &mut out));
+        assert_eq!(out[8], 7);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{CoreError, FlowMeta, Network};
+use concord_common::{CoreError, FlowMeta, Network, is_refused};
 use concord_platform::is_local_exhaustion;
 
 use super::{Entry, Outbounds, Resolved};
@@ -21,7 +21,7 @@ struct OnChain<'a> {
 }
 
 fn fail_kind(err: &io::Error) -> Option<FailKind> {
-    match CoreError::of(err) {
+    match CoreError::find(err) {
         Some(CoreError::TargetRefused(_)) => return Some(FailKind::TargetRefused),
         Some(
             CoreError::UdpUnsupported(_)
@@ -36,9 +36,11 @@ fn fail_kind(err: &io::Error) -> Option<FailKind> {
     if is_local_exhaustion(err) {
         return None;
     }
+    if is_refused(err) {
+        return Some(FailKind::Refused);
+    }
     Some(match err.kind() {
         io::ErrorKind::TimedOut => FailKind::Timeout,
-        io::ErrorKind::ConnectionRefused => FailKind::Refused,
         _ => FailKind::Other,
     })
 }
@@ -138,22 +140,25 @@ impl Outbounds {
     /// `epochs` is `smart_epochs` from before the round; a group whose network changed since drops them.
     pub(crate) fn feed_smart(
         &self,
-        url: &str,
-        results: &[(Arc<str>, bool)],
+        url: &crate::TestUrl,
+        results: &[(&Node, bool)],
         epochs: &[Option<u64>],
     ) {
         let now = Stamp::now();
         for (group, epoch) in self.groups.iter().zip(epochs) {
-            let (Some(owner), Some(epoch)) =
-                (group.smart().filter(|_| group.url().trim() == url), epoch)
+            let (Some(owner), Some(epoch)) = (group.smart().filter(|_| group.url() == url), epoch)
             else {
                 continue;
             };
             let members = group.members();
             let own: Vec<(Arc<str>, bool)> = results
                 .iter()
-                .filter(|(name, _)| members.find(name).is_some())
-                .cloned()
+                .filter(|(node, _)| {
+                    members
+                        .find(node.name())
+                        .is_some_and(|member| member.same(node))
+                })
+                .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
                 run(group, owner.state().probed(*epoch, now, &own));

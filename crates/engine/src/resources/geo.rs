@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::borrow::Borrow;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -10,7 +11,7 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::geox::GeoConfig;
-use concord_group::{FetchBudget, FetchRequest, Fetcher};
+use concord_group::{FetchRequest, Fetcher, Spilled};
 use concord_platform::HomeDir;
 use concord_rules::geo::{GeoFile, GeoOpener, GeoStore};
 use tokio::time::sleep;
@@ -59,49 +60,17 @@ impl GeoUrls {
     }
 
     pub fn set(&mut self, kind: &str, link: String) -> bool {
-        let slot = match kind.to_ascii_uppercase().as_str() {
-            "MMDB" => &mut self.mmdb,
-            "ASN" => &mut self.asn,
-            "GEOSITE" => &mut self.geosite,
-            _ => return false,
+        let Some(file) = GeoFile::from_kind(&kind.to_ascii_uppercase()) else {
+            return false;
         };
         if !link.is_empty() {
-            *slot = link;
+            *match file {
+                GeoFile::Mmdb => &mut self.mmdb,
+                GeoFile::Asn => &mut self.asn,
+                GeoFile::GeoSite => &mut self.geosite,
+            } = link;
         }
         true
-    }
-}
-
-pub(crate) fn geo_file_of(kind: &str) -> Option<GeoFile> {
-    match kind {
-        "MMDB" => Some(GeoFile::Mmdb),
-        "ASN" => Some(GeoFile::Asn),
-        "GEOSITE" => Some(GeoFile::GeoSite),
-        _ => None,
-    }
-}
-
-fn geo_kind_of(file: GeoFile) -> &'static str {
-    match file {
-        GeoFile::Mmdb => "MMDB",
-        GeoFile::Asn => "ASN",
-        GeoFile::GeoSite => "GEOSITE",
-    }
-}
-
-fn geo_label(file: GeoFile) -> &'static str {
-    match file {
-        GeoFile::Mmdb => "MMDB",
-        GeoFile::Asn => "ASN",
-        GeoFile::GeoSite => "GeoSite",
-    }
-}
-
-fn geo_file_name(file: GeoFile) -> &'static str {
-    match file {
-        GeoFile::Mmdb => "MMDB",
-        GeoFile::Asn => "ASN",
-        GeoFile::GeoSite => "GeoSite.dat",
     }
 }
 
@@ -110,7 +79,7 @@ fn geo_request(url: &str) -> FetchRequest {
         url: url.to_string(),
         headers: Vec::new(),
         via_proxy: None,
-        budget: FetchBudget::for_geo(),
+        limit: DEFAULT_GEO_LIMIT,
         timeout: GEO_TIMEOUT,
     }
 }
@@ -119,48 +88,44 @@ fn geo_request(url: &str) -> FetchRequest {
 pub(crate) struct GeoUpdater {
     pub store: Arc<GeoStore>,
     pub urls: ArcSwap<GeoUrls>,
-    claims: Mutex<HashSet<&'static str>>,
+    claims: [Arc<AtomicBool>; GeoFile::ALL.len()],
     home: Mutex<Option<Arc<HomeDir>>>,
     events: Arc<dyn EventSink>,
     route: Arc<RouteCounters>,
     auto: Mutex<Option<(CancellationToken, u32)>>,
-    /// Ends every update and the schedule; shutdown cancels it and init renews it, so
-    /// none of them holds up shutdown or outlives the engine's task tracker.
+    /// Ends the schedule and every update still downloading; shutdown cancels it and init
+    /// renews it.
     stop: Mutex<CancellationToken>,
+    /// The engine's. Installs run on it, so shutdown's grace period covers one whose caller was
+    /// dropped.
+    tasks: TaskTracker,
 }
 
 /// One resource held for one update. Dropping it, when the update finishes or is
 /// cancelled, gives the resource back.
 pub(crate) struct Claim {
-    updater: Arc<GeoUpdater>,
     file: GeoFile,
+    _held: concord_group::Claim,
 }
 
-impl Drop for Claim {
-    fn drop(&mut self) {
-        lock(&self.updater.claims).remove(geo_kind_of(self.file));
+impl Borrow<GeoFile> for Claim {
+    fn borrow(&self) -> &GeoFile {
+        &self.file
     }
 }
 
 /// Opens Geo database files with a uniform read/mmap byte cap, optionally confined to `HomeDir`.
 pub(crate) struct BoundedGeoOpener {
     home: Option<Arc<HomeDir>>,
-    limit: u64,
 }
 
 impl BoundedGeoOpener {
     pub(crate) const fn direct() -> Self {
-        BoundedGeoOpener {
-            home: None,
-            limit: DEFAULT_GEO_LIMIT,
-        }
+        BoundedGeoOpener { home: None }
     }
 
     fn in_home(home: Arc<HomeDir>) -> Self {
-        BoundedGeoOpener {
-            home: Some(home),
-            limit: DEFAULT_GEO_LIMIT,
-        }
+        BoundedGeoOpener { home: Some(home) }
     }
 }
 
@@ -178,7 +143,7 @@ impl GeoOpener for BoundedGeoOpener {
     ) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
         let file = self.open_file(path)?;
         Ok(Box::new(
-            concord_platform::mmap::MappedFile::from_file_bounded(&file, self.limit)?,
+            concord_platform::mmap::MappedFile::from_file_bounded(&file, DEFAULT_GEO_LIMIT)?,
         ))
     }
 }
@@ -188,58 +153,48 @@ impl GeoUpdater {
         store: Arc<GeoStore>,
         events: Arc<dyn EventSink>,
         route: Arc<RouteCounters>,
+        tasks: TaskTracker,
     ) -> Arc<Self> {
         Arc::new(GeoUpdater {
             store,
             urls: ArcSwap::from_pointee(GeoUrls::default()),
-            claims: Mutex::new(HashSet::new()),
+            claims: Default::default(),
             home: Mutex::new(None),
             events,
             route,
             auto: Mutex::new(None),
             stop: Mutex::new(CancellationToken::new()),
+            tasks,
         })
     }
 
     pub fn set_home(&self, home: Arc<HomeDir>) {
         self.store
             .set_opener(BoundedGeoOpener::in_home(home.clone()));
-        {
-            let mut slot = lock(&self.home);
-            *slot = Some(home);
-        }
+        *lock(&self.home) = Some(home);
     }
 
-    pub fn claim(self: &Arc<Self>, file: GeoFile) -> Option<Claim> {
-        lock(&self.claims).insert(geo_kind_of(file)).then(|| Claim {
-            updater: self.clone(),
-            file,
-        })
+    pub fn claim(&self, file: GeoFile) -> Option<Claim> {
+        let held = concord_group::Claim::take(&self.claims[file as usize])?;
+        Some(Claim { file, _held: held })
     }
 
-    fn report(&self, file: GeoFile, phase: ResourcePhase) {
-        if self.events.enabled() {
-            self.events.publish(CoreEvent::Resource(ResourceUpdate {
-                kind: ResourceKind::Geo,
-                name: Arc::from(geo_kind_of(file)),
-                phase,
-            }));
-        }
-    }
-
-    /// The first download of a file a config needs: no events, no comparison.
-    async fn reported(
+    /// A `Claim` given as `of` is held until the report is over.
+    fn fetch(
         &self,
-        file: GeoFile,
-        work: impl Future<Output = Result<(), GeoUpdateError>>,
-    ) -> Result<(), GeoUpdateError> {
-        let fetch = Fetch::start(|phase| self.report(file, phase));
-        let outcome = work.await;
-        fetch.finish(match &outcome {
-            Ok(()) => ResourcePhase::Updated,
-            Err(err) => ResourcePhase::Failed(err.to_string()),
-        });
-        outcome
+        of: impl Borrow<GeoFile> + Send + 'static,
+    ) -> Fetch<impl Fn(ResourcePhase) + Send + 'static> {
+        let events = self.events.clone();
+        Fetch::start(move |phase| {
+            let file: GeoFile = *of.borrow();
+            if events.enabled() {
+                events.publish(CoreEvent::Resource(ResourceUpdate {
+                    kind: ResourceKind::Geo,
+                    name: Arc::from(file.kind()),
+                    phase,
+                }));
+            }
+        })
     }
 
     pub async fn fetch_missing(
@@ -248,8 +203,8 @@ impl GeoUpdater {
         urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        self.reported(file, self.download_missing(file, urls, fetcher))
-            .await
+        tracing::info!("Can't find {file}, start download");
+        self.download_and_install(file, urls, fetcher).await
     }
 
     async fn download_geo(
@@ -258,37 +213,80 @@ impl GeoUpdater {
         urls: &GeoUrls,
         what: String,
         fetcher: &dyn Fetcher,
-    ) -> Result<(Arc<HomeDir>, concord_group::Spilled), GeoUpdateError> {
+    ) -> Result<(Arc<HomeDir>, Spilled), GeoUpdateError> {
         let home = self.home()?;
-        let spilled = download_spilled_ok(fetcher, geo_request(urls.url(file)), &home, home.root())
+        let request = geo_request(urls.url(file));
+        let spilled = download_spilled_ok(fetcher, request, &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download { what, source })?;
         Ok((home, spilled))
     }
 
-    async fn download_and_store(
+    /// A download a config needs: nothing is compared with what is on disk. The report goes with
+    /// the install, which a caller dropped does not end.
+    async fn download_and_install(
         &self,
         file: GeoFile,
         urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        let name = geo_file_name(file).to_string();
-        let (home, spilled) = self.download_geo(file, urls, name, fetcher).await?;
-        spilled
-            .store(&home, self.store.path(file))
-            .map_err(WriteError::from)?;
-        Ok(())
+        let fetch = self.fetch(file);
+        match self
+            .download_geo(file, urls, file.to_string(), fetcher)
+            .await
+        {
+            Ok((home, spilled)) => {
+                let install = self.installation(file, home, spilled);
+                self.tasks
+                    .spawn_blocking(move || finished(fetch, install()))
+                    .await?
+            }
+            Err(err) => finished(fetch, Err(err)),
+        }
     }
 
-    async fn download_missing(
+    /// The one way a download reaches the disk and the store: one that cannot serve what is in
+    /// use replaces nothing.
+    fn installation(
         &self,
         file: GeoFile,
-        urls: &GeoUrls,
-        fetcher: &dyn Fetcher,
-    ) -> Result<(), GeoUpdateError> {
-        tracing::info!("Can't find {}, start download", geo_file_name(file));
-        self.download_and_store(file, urls, fetcher).await?;
-        Ok(self.store.ensure(file)?)
+        home: Arc<HomeDir>,
+        spilled: Spilled,
+    ) -> impl FnOnce() -> Result<(), GeoUpdateError> + Send + 'static {
+        let label = file.label();
+        let store = self.store.clone();
+        move || {
+            if spilled.is_empty() {
+                return Err(GeoUpdateError::NoData { label });
+            }
+            let invalid = |source| GeoUpdateError::Invalid { label, source };
+            let replace = || {
+                spilled
+                    .store(&home, store.path(file))
+                    .map_err(|err| GeoUpdateError::Save {
+                        label,
+                        source: err.into(),
+                    })
+            };
+            match file {
+                GeoFile::GeoSite => {
+                    let candidate = spilled.reader().map_err(|err| invalid(err.into()))?;
+                    store
+                        .replace_sites(candidate, replace)
+                        .map_err(|err| invalid(err.into()))?
+                }
+                GeoFile::Mmdb | GeoFile::Asn => {
+                    let bytes = spilled
+                        .bytes_bounded(DEFAULT_GEO_LIMIT)
+                        .map_err(|err| invalid(err.into()))?;
+                    GeoStore::validate_mmdb(file, bytes.as_ref())
+                        .map_err(|err| invalid(err.into()))?;
+                    drop(bytes);
+                    replace()?;
+                    Ok(store.reload(file)?)
+                }
+            }
+        }
     }
 
     /// Files the rules wait for instead of holding the apply, fetched once it has answered.
@@ -298,14 +296,13 @@ impl GeoUpdater {
         fetcher: Arc<dyn Fetcher>,
         stop: &CancellationToken,
         answered: &CancellationToken,
-        tasks: &TaskTracker,
     ) {
         for &file in files {
             let updater = self.clone();
             let fetcher = fetcher.clone();
             let stop = stop.clone();
             let answered = answered.clone();
-            tasks.spawn(async move {
+            self.tasks.spawn(async move {
                 tokio::select! {
                     () = stop.cancelled() => {}
                     () = updater.fetch_until_loaded(file, &*fetcher, &answered) => {}
@@ -339,140 +336,79 @@ impl GeoUpdater {
         urls: &GeoUrls,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
-        self.reported(file, self.download_replacement(file, urls, fetcher))
-            .await
-    }
-
-    async fn download_replacement(
-        &self,
-        file: GeoFile,
-        urls: &GeoUrls,
-        fetcher: &dyn Fetcher,
-    ) -> Result<(), GeoUpdateError> {
-        tracing::warn!("{} invalid, remove and download", geo_file_name(file));
-        self.download_and_store(file, urls, fetcher).await?;
-        Ok(self.store.reload(file)?)
+        tracing::warn!("{file} invalid, download a replacement");
+        self.download_and_install(file, urls, fetcher).await
     }
 
     fn home(&self) -> Result<Arc<HomeDir>, WriteError> {
         lock(&self.home).clone().ok_or(WriteError::NotInitialized)
     }
 
-    pub fn spawn_update(
-        self: &Arc<Self>,
-        claim: Claim,
-        fetcher: Arc<dyn Fetcher>,
-        tasks: &TaskTracker,
-    ) {
+    pub fn spawn_update(self: &Arc<Self>, claim: Claim, fetcher: Arc<dyn Fetcher>) {
         let stop = lock(&self.stop).clone();
         let updater = self.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                () = stop.cancelled() => {}
-                () = updater.update(claim, &*fetcher) => {}
-            }
-        });
+        self.tasks
+            .spawn(async move { updater.update(claim, &*fetcher, &stop).await });
     }
 
-    async fn update(&self, claim: Claim, fetcher: &dyn Fetcher) {
+    /// Only the download can be cancelled or dropped. What follows it takes the report, and the
+    /// claim with it, so neither ends while the file may still change.
+    async fn update(
+        self: &Arc<Self>,
+        claim: Claim,
+        fetcher: &dyn Fetcher,
+        stop: &CancellationToken,
+    ) {
         let file = claim.file;
-        let kind = geo_kind_of(file);
-        let fetch = Fetch::start(|phase| self.report(file, phase));
-        let outcome = self.update_inner(file, fetcher).await;
-        drop(claim);
-        match &outcome {
-            Ok(Refresh::Updated) => {
-                self.route.moved();
-                let _ = tokio::task::spawn_blocking(concord_platform::release_free_memory).await;
+        let kind = file.kind();
+        let fetch = self.fetch(claim);
+        let urls = self.urls.load_full();
+        let what = format!("{} database file", file.label());
+        let downloaded = stop
+            .run_until_cancelled(self.download_geo(file, &urls, what, fetcher))
+            .await
+            .unwrap_or(Err(GeoUpdateError::Superseded));
+        match downloaded {
+            Ok((home, spilled)) => {
+                let updater = self.clone();
+                let rest = move || {
+                    let outcome = updater.refresh(file, home, spilled);
+                    let updated = matches!(outcome, Ok(Refresh::Updated));
+                    settle(kind, outcome, &updater.route, fetch);
+                    if updated {
+                        concord_platform::release_free_memory();
+                    }
+                };
+                if let Err(err) = self.tasks.spawn_blocking(rest).await {
+                    tracing::error!("updateGeoData({kind}) error: {err}");
+                }
             }
-            Ok(Refresh::Unchanged) => {}
-            Err(err) => tracing::error!("updateGeoData({kind}) error: {err}"),
+            Err(err) => settle(kind, Err(err), &self.route, fetch),
         }
-        fetch.finish(ResourcePhase::of(&outcome));
     }
 
-    async fn update_inner(
+    /// Installs a download that differs from what is on disk.
+    fn refresh(
         &self,
         file: GeoFile,
-        fetcher: &dyn Fetcher,
+        home: Arc<HomeDir>,
+        spilled: Spilled,
     ) -> Result<Refresh, GeoUpdateError> {
-        let label = geo_label(file);
+        let label = file.label();
         let path = self.store.path(file);
-        let urls = self.urls.load_full();
-        let (home, spilled) = self
-            .download_geo(file, &urls, format!("{label} database file"), fetcher)
-            .await?;
-        let old = path.clone();
-        let digest_home = home.clone();
-        let existing =
-            tokio::task::spawn_blocking(move || file_digest(&digest_home, &old, DEFAULT_GEO_LIMIT))
-                .await?;
-        let same = match existing {
-            Ok(Some(digest)) => digest == spilled.sha256(),
-            Ok(None) => false,
-            Err(err) => {
-                tracing::warn!("[GEO] existing {label} unreadable or over limit: {err}");
-                false
+        match file_digest(&home, &path, DEFAULT_GEO_LIMIT) {
+            Ok(existing) if existing == Some(spilled.sha256()) => {
+                let _ = home.touch(&path);
+                return Ok(Refresh::Unchanged);
             }
-        };
-        if same {
-            let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
-            return Ok(Refresh::Unchanged);
+            Ok(_) => {}
+            Err(err) => tracing::warn!("[GEO] existing {label} unreadable or over limit: {err}"),
         }
-        let spilled = tokio::task::spawn_blocking(move || {
-            if spilled.is_empty() {
-                return Err(GeoUpdateError::NoData { label });
-            }
-            match file {
-                GeoFile::GeoSite => {
-                    let reader = spilled.reader().map_err(|err| GeoUpdateError::Invalid {
-                        label,
-                        source: Box::new(err),
-                    })?;
-                    GeoStore::validate_site_reader(reader, DEFAULT_GEO_LIMIT).map_err(|err| {
-                        GeoUpdateError::Invalid {
-                            label,
-                            source: Box::new(err),
-                        }
-                    })?;
-                }
-                GeoFile::Mmdb | GeoFile::Asn => {
-                    let bytes = spilled.bytes_bounded(DEFAULT_GEO_LIMIT).map_err(|err| {
-                        let source: crate::error::BoxError =
-                            match concord_common::budget::BudgetExceeded::from_io(&err) {
-                                Some(exceeded) => Box::new(exceeded),
-                                None => Box::new(err),
-                            };
-                        GeoUpdateError::Invalid { label, source }
-                    })?;
-                    GeoStore::validate_mmdb(file, bytes.as_ref()).map_err(|err| {
-                        GeoUpdateError::Invalid {
-                            label,
-                            source: Box::new(err),
-                        }
-                    })?;
-                }
-            }
-            Ok(spilled)
-        })
-        .await??;
-        spilled
-            .store(&home, &path)
-            .map_err(|err| GeoUpdateError::Save {
-                label,
-                source: err.into(),
-            })?;
-        self.store.reload(file)?;
+        self.installation(file, home, spilled)()?;
         Ok(Refresh::Updated)
     }
 
-    pub fn sync_auto(
-        self: &Arc<Self>,
-        enabled: bool,
-        hours: u32,
-        fetcher: Arc<dyn Fetcher>,
-        tasks: &TaskTracker,
-    ) {
+    pub fn sync_auto(self: &Arc<Self>, enabled: bool, hours: u32, fetcher: Arc<dyn Fetcher>) {
         let mut auto = lock(&self.auto);
         if enabled && auto.as_ref().is_some_and(|(_, current)| *current == hours) {
             return;
@@ -490,53 +426,50 @@ impl GeoUpdater {
         let stop = lock(&self.stop).child_token();
         *auto = Some((stop.clone(), hours));
         let updater = self.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                () = stop.cancelled() => {}
-                () = updater.auto_loop(hours, fetcher) => {}
-            }
-        });
+        self.tasks
+            .spawn(async move { updater.auto_loop(hours, fetcher, stop).await });
     }
 
     fn last_update(&self) -> Option<SystemTime> {
-        [GeoFile::Mmdb, GeoFile::Asn, GeoFile::GeoSite]
-            .into_iter()
-            .find_map(|file| {
-                std::fs::metadata(self.store.path(file))
-                    .and_then(|meta| meta.modified())
-                    .ok()
-            })
+        GeoFile::ALL.into_iter().find_map(|file| {
+            std::fs::metadata(self.store.path(file))
+                .and_then(|meta| meta.modified())
+                .ok()
+        })
     }
 
-    async fn update_all(self: &Arc<Self>, fetcher: &dyn Fetcher) {
+    async fn update_all(self: &Arc<Self>, fetcher: &dyn Fetcher, stop: &CancellationToken) {
         tracing::info!("[GEO] Updating GEO database");
-        for file in [GeoFile::Mmdb, GeoFile::Asn, GeoFile::GeoSite] {
-            if self.store.in_use(file)
+        for file in GeoFile::ALL {
+            if !stop.is_cancelled()
+                && self.store.in_use(file)
                 && let Some(claim) = self.claim(file)
             {
-                self.update(claim, fetcher).await;
+                self.update(claim, fetcher, stop).await;
             }
         }
     }
 
-    /// mihomo gives up for good when the first update fails; this keeps its schedule.
-    async fn auto_loop(self: &Arc<Self>, hours: u32, fetcher: Arc<dyn Fetcher>) {
+    /// mihomo gives up for good when no database is on disk yet or the first update fails; this keeps
+    /// its schedule.
+    async fn auto_loop(
+        self: &Arc<Self>,
+        hours: u32,
+        fetcher: Arc<dyn Fetcher>,
+        stop: CancellationToken,
+    ) {
         let interval = Duration::from_secs(u64::from(hours) * 3600);
-        let Some(last) = self.last_update() else {
-            tracing::info!("[GEO] Get GEO database update time error");
-            return;
-        };
-        if last.elapsed().is_ok_and(|age| age > interval) {
+        let age = self.last_update().and_then(|last| last.elapsed().ok());
+        if age.is_some_and(|age| age > interval) {
             tracing::info!("[GEO] Database has not been updated for {hours}h, update now");
-            self.update_all(&*fetcher).await;
+            self.update_all(&*fetcher, &stop).await;
         }
-        loop {
-            sleep(interval).await;
-            self.update_all(&*fetcher).await;
+        while stop.run_until_cancelled(sleep(interval)).await.is_some() {
+            self.update_all(&*fetcher, &stop).await;
         }
     }
 
-    /// Ends the schedule and every update in flight; each gives its claim back.
+    /// Ends the schedule and every update still downloading; each gives its claim back.
     pub fn close(&self) {
         lock(&self.stop).cancel();
         lock(&self.auto).take();
@@ -550,56 +483,29 @@ impl GeoUpdater {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn minimal_mmdb_bytes() -> Vec<u8> {
-    fn ctrl(out: &mut Vec<u8>, kind: u8, size: usize) {
-        let (ext, bits) = if kind > 7 { (kind - 7, 0) } else { (0, kind) };
-        out.push((bits << 5) | (size as u8));
-        if kind > 7 {
-            out.push(ext);
-        }
-    }
-    fn s(out: &mut Vec<u8>, text: &str) {
-        ctrl(out, 2, text.len());
-        out.extend_from_slice(text.as_bytes());
-    }
-    fn uint(out: &mut Vec<u8>, kind: u8, val: u64) {
-        let bytes: Vec<u8> = val
-            .to_be_bytes()
-            .into_iter()
-            .skip_while(|b| *b == 0)
-            .collect();
-        ctrl(out, kind, bytes.len());
-        out.extend_from_slice(&bytes);
-    }
+fn finished<R: Fn(ResourcePhase)>(
+    fetch: Fetch<R>,
+    outcome: Result<(), GeoUpdateError>,
+) -> Result<(), GeoUpdateError> {
+    fetch.finish(match &outcome {
+        Ok(()) => ResourcePhase::Updated,
+        Err(err) => ResourcePhase::Failed(err.to_string()),
+    });
+    outcome
+}
 
-    // 1 node (6 bytes for 24-bit records pointing to node_count=1 = empty) + 16-byte separator.
-    let mut out = vec![0, 0, 1, 0, 0, 1];
-    out.extend_from_slice(&[0u8; 16]);
-    out.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
-    ctrl(&mut out, 7, 9);
-    s(&mut out, "binary_format_major_version");
-    uint(&mut out, 5, 2);
-    s(&mut out, "binary_format_minor_version");
-    uint(&mut out, 5, 0);
-    s(&mut out, "build_epoch");
-    uint(&mut out, 9, 1);
-    s(&mut out, "database_type");
-    s(&mut out, "GeoLite2-Country");
-    s(&mut out, "description");
-    ctrl(&mut out, 7, 1);
-    s(&mut out, "en");
-    s(&mut out, "test");
-    s(&mut out, "ip_version");
-    uint(&mut out, 5, 4);
-    s(&mut out, "languages");
-    ctrl(&mut out, 11, 1);
-    s(&mut out, "en");
-    s(&mut out, "node_count");
-    uint(&mut out, 6, 1);
-    s(&mut out, "record_size");
-    uint(&mut out, 5, 24);
-    out
+fn settle<R: Fn(ResourcePhase)>(
+    kind: &str,
+    outcome: Result<Refresh, GeoUpdateError>,
+    route: &RouteCounters,
+    fetch: Fetch<R>,
+) {
+    match &outcome {
+        Ok(Refresh::Updated) => route.moved(),
+        Ok(Refresh::Unchanged) | Err(GeoUpdateError::Superseded) => {}
+        Err(err) => tracing::error!("updateGeoData({kind}) error: {err}"),
+    }
+    fetch.finish(ResourcePhase::of(&outcome));
 }
 
 #[cfg(test)]
@@ -626,18 +532,19 @@ mod tests {
     async fn close_ends_the_schedule_and_an_update_in_flight_and_gives_the_claim_back() {
         let dir = tempfile::tempdir().unwrap();
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let tasks = TaskTracker::new();
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
             Arc::new(RouteCounters::new(sink)),
+            tasks.clone(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
         std::fs::write(geo.store.path(GeoFile::Mmdb), b"fresh").unwrap();
-        let tasks = TaskTracker::new();
         let fetcher: Arc<dyn Fetcher> = Arc::new(Unanswered);
-        geo.sync_auto(true, 1, fetcher.clone(), &tasks);
+        geo.sync_auto(true, 1, fetcher.clone());
         let claim = geo.claim(GeoFile::Asn).unwrap();
-        geo.spawn_update(claim, fetcher.clone(), &tasks);
+        geo.spawn_update(claim, fetcher.clone());
         tokio::task::yield_now().await;
         assert_eq!(tasks.len(), 2);
 
@@ -650,20 +557,384 @@ mod tests {
 
         tasks.reopen();
         geo.reopen();
-        geo.sync_auto(true, 1, fetcher, &tasks);
+        geo.sync_auto(true, 1, fetcher);
         tokio::task::yield_now().await;
         assert_eq!(tasks.len(), 1, "the schedule runs again after reopen");
         geo.close();
     }
 
+    #[tokio::test]
+    async fn the_schedule_starts_before_any_database_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let tasks = TaskTracker::new();
+        let geo = GeoUpdater::new(
+            Arc::new(GeoStore::new(dir.path())),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+            tasks.clone(),
+        );
+        geo.sync_auto(true, 1, Arc::new(Unanswered));
+        tokio::task::yield_now().await;
+        assert_eq!(tasks.len(), 1);
+        geo.close();
+    }
+
+    struct Body(Vec<u8>);
+
+    #[async_trait::async_trait]
+    impl Fetcher for Body {
+        async fn get_into(
+            &self,
+            _request: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            tokio::io::AsyncWriteExt::write_all(sink, &self.0)
+                .await
+                .map_err(FetchError::from_io)?;
+            Ok(FetchHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// One `GeoSiteList` entry holding one full domain.
+    fn site(code: &str, domain: &str) -> Vec<u8> {
+        let field =
+            |tag: u8, body: &[u8]| [&[tag, u8::try_from(body.len()).unwrap()][..], body].concat();
+        let rule = [&[0x08, 3][..], &field(0x12, domain.as_bytes())].concat();
+        let entry = [field(0x0a, code.as_bytes()), field(0x12, &rule)].concat();
+        field(0x0a, &entry)
+    }
+
+    /// An update's download and what follows it, with the typed outcome.
+    async fn update_once(
+        geo: &Arc<GeoUpdater>,
+        file: GeoFile,
+        fetcher: &dyn Fetcher,
+    ) -> Result<Refresh, GeoUpdateError> {
+        let urls = geo.urls.load_full();
+        let what = format!("{} database file", file.label());
+        let (home, spilled) = geo.download_geo(file, &urls, what, fetcher).await?;
+        let geo = geo.clone();
+        tokio::task::spawn_blocking(move || geo.refresh(file, home, spilled)).await?
+    }
+
+    #[derive(Default)]
+    struct Phases {
+        seen: Mutex<Vec<ResourcePhase>>,
+        watched: std::sync::OnceLock<std::sync::Weak<GeoUpdater>>,
+        /// Whether `GeoSite` could be claimed as each phase was published.
+        claimable: Mutex<Vec<bool>>,
+        rejects_routes: bool,
+    }
+
+    impl Phases {
+        fn take(&self) -> Vec<ResourcePhase> {
+            std::mem::take(&mut *lock(&self.seen))
+        }
+    }
+
+    impl EventSink for Phases {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: CoreEvent) {
+            assert!(!(self.rejects_routes && matches!(event, CoreEvent::RouteChanged(_))));
+            if let CoreEvent::Resource(update) = event {
+                lock(&self.seen).push(update.phase);
+                if let Some(geo) = self.watched.get().and_then(std::sync::Weak::upgrade) {
+                    lock(&self.claimable).push(geo.claim(GeoFile::GeoSite).is_some());
+                }
+            }
+        }
+    }
+
+    struct Held {
+        release: std::sync::mpsc::Sender<()>,
+        holder: std::thread::JoinHandle<()>,
+    }
+
+    impl Held {
+        fn release(self) {
+            self.release.send(()).unwrap();
+            self.holder.join().unwrap();
+        }
+    }
+
+    /// Keeps the category registry locked, as another install does while it replaces the file,
+    /// so that an install begun now cannot end.
+    fn hold_registry(store: &Arc<GeoStore>, scratch: std::path::PathBuf) -> Held {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = store.clone();
+        let holder = std::thread::spawn(move || {
+            std::fs::write(&scratch, site("CN", "held.cn")).unwrap();
+            store
+                .replace_sites(std::fs::File::open(&scratch).unwrap(), || {
+                    entered_tx.send(()).unwrap();
+                    released.recv().unwrap();
+                    Err(())
+                })
+                .unwrap()
+                .unwrap_err();
+        });
+        entered.recv().unwrap();
+        Held { release, holder }
+    }
+
+    async fn running(tasks: &TaskTracker, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tasks.len() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_install_begun_keeps_its_claim_and_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Phases::default());
+        let tasks = TaskTracker::new();
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            events.clone(),
+            Arc::new(RouteCounters::new(events.clone())),
+            tasks.clone(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        std::fs::write(store.path(GeoFile::GeoSite), site("CN", "a.cn")).unwrap();
+        let cn = store.site_slot("cn").unwrap();
+        events.watched.set(Arc::downgrade(&geo)).unwrap();
+
+        let held = hold_registry(&store, dir.path().join("held"));
+        let claim = geo.claim(GeoFile::GeoSite).unwrap();
+        geo.spawn_update(claim, Arc::new(Body(site("CN", "b.cn"))));
+        running(&tasks, 2).await;
+        geo.close();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(geo.claim(GeoFile::GeoSite).is_none());
+        assert_eq!(events.take(), [ResourcePhase::Updating]);
+
+        held.release();
+        tasks.close();
+        tasks.wait().await;
+        assert!(cn.matches("b.cn"));
+        assert_eq!(events.take(), [ResourcePhase::Updated]);
+        assert_eq!(*lock(&events.claimable), [false, false]);
+        assert!(geo.claim(GeoFile::GeoSite).is_some());
+    }
+
     #[test]
-    fn a_panicked_holder_leaves_the_home_and_the_claims_usable() {
+    fn an_update_installing_as_the_runtime_ends_keeps_its_claim_and_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Phases::default());
+        let tasks = TaskTracker::new();
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            events.clone(),
+            Arc::new(RouteCounters::new(events.clone())),
+            tasks.clone(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        std::fs::write(store.path(GeoFile::GeoSite), site("CN", "a.cn")).unwrap();
+        let cn = store.site_slot("cn").unwrap();
+        events.watched.set(Arc::downgrade(&geo)).unwrap();
+        // Declared first, so that a failing test drops `held` before this waits for the install.
+        let host = tokio::runtime::Runtime::new().unwrap();
+        let held = hold_registry(&store, dir.path().join("held"));
+        let holders = Arc::strong_count(&store);
+        host.block_on(async {
+            let claim = geo.claim(GeoFile::GeoSite).unwrap();
+            geo.spawn_update(claim, Arc::new(Body(site("CN", "b.cn"))));
+            // The install takes its own handle on the store on the blocking thread it runs on and
+            // keeps it while the held registry stops it, so a new holder means it has begun.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while Arc::strong_count(&store) == holders {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the install did not begin");
+        });
+        host.shutdown_timeout(Duration::from_millis(100));
+        assert_eq!(events.take(), [ResourcePhase::Updating]);
+
+        held.release();
+        tasks.close();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), tasks.wait())
+                .await
+                .unwrap();
+        });
+        assert!(cn.matches("b.cn"));
+        assert_eq!(events.take(), [ResourcePhase::Updated]);
+        assert_eq!(*lock(&events.claimable), [false, false]);
+        assert!(geo.claim(GeoFile::GeoSite).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_update_that_panics_keeps_its_claim_until_its_report_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Phases {
+            rejects_routes: true,
+            ..Phases::default()
+        });
+        let tasks = TaskTracker::new();
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let route = Arc::new(RouteCounters::new(events.clone()));
+        route.watch(true);
+        let geo = GeoUpdater::new(store, events.clone(), route, tasks.clone());
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        events.watched.set(Arc::downgrade(&geo)).unwrap();
+
+        let claim = geo.claim(GeoFile::GeoSite).unwrap();
+        geo.spawn_update(claim, Arc::new(Body(site("CN", "b.cn"))));
+        tasks.close();
+        tokio::time::timeout(Duration::from_secs(10), tasks.wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            events.take(),
+            [
+                ResourcePhase::Updating,
+                ResourcePhase::Failed(concord_common::SUPERSEDED.to_string()),
+            ]
+        );
+        assert_eq!(*lock(&events.claimable), [false, false]);
+        assert!(geo.claim(GeoFile::GeoSite).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_reports_the_record_without_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Phases::default());
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            events.clone(),
+            Arc::new(RouteCounters::new(events.clone())),
+            TaskTracker::new(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        std::fs::write(store.path(GeoFile::GeoSite), site("CN", "a.cn")).unwrap();
+        let _cn = store.site_slot("cn").unwrap();
+
+        let bad = Body(site("CN", "hunter2.cn."));
+        geo.replace_invalid(GeoFile::GeoSite, &GeoUrls::default(), &bad)
+            .await
+            .unwrap_err();
+        let phases = events.take();
+        let Some(ResourcePhase::Failed(why)) = phases.last() else {
+            panic!("{phases:?}");
+        };
+        assert!(
+            why.contains("cn record 1: invalid Full: trailing dot"),
+            "{why}"
+        );
+        assert!(!why.contains("hunter2"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_install_of_a_dropped_caller_is_waited_for_and_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Phases::default());
+        let tasks = TaskTracker::new();
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            events.clone(),
+            Arc::new(RouteCounters::new(events.clone())),
+            tasks.clone(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        let path = store.path(GeoFile::GeoSite);
+
+        let held = hold_registry(&store, dir.path().join("held"));
+        let caller = tokio::spawn({
+            let geo = geo.clone();
+            async move {
+                let urls = GeoUrls::default();
+                geo.fetch_missing(GeoFile::GeoSite, &urls, &Body(site("CN", "a.cn")))
+                    .await
+                    .unwrap();
+            }
+        });
+        running(&tasks, 1).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(events.take(), [ResourcePhase::Updating]);
+
+        held.release();
+        tasks.close();
+        tasks.wait().await;
+        assert!(path.exists());
+        assert_eq!(events.take(), [ResourcePhase::Updated]);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_cannot_serve_what_is_in_use_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink)),
+            tokio_util::task::TaskTracker::new(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        let urls = GeoUrls::default();
+        let path = store.path(GeoFile::GeoSite);
+
+        let unreadable = Body(b"not-geosite".to_vec());
+        geo.fetch_missing(GeoFile::GeoSite, &urls, &unreadable)
+            .await
+            .unwrap_err();
+        assert!(!path.exists());
+
+        let installed = [site("CN", "a.cn"), site("ADS", "ads.test")].concat();
+        geo.fetch_missing(GeoFile::GeoSite, &urls, &Body(installed.clone()))
+            .await
+            .unwrap();
+        let cn = store.site_slot("cn").unwrap();
+        let ads = store.site_slot("ads").unwrap();
+
+        let without_ads = Body(site("CN", "b.cn"));
+        geo.replace_invalid(GeoFile::GeoSite, &urls, &without_ads)
+            .await
+            .unwrap_err();
+        update_once(&geo, GeoFile::GeoSite, &without_ads)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), installed);
+        assert!(cn.matches("a.cn") && !cn.matches("b.cn"));
+        assert!(ads.matches("ads.test"));
+
+        let both = [site("CN", "b.cn"), site("ADS", "other.test")].concat();
+        update_once(&geo, GeoFile::GeoSite, &Body(both))
+            .await
+            .unwrap();
+        assert!(cn.matches("b.cn") && ads.matches("other.test"));
+    }
+
+    #[test]
+    fn a_panicked_holder_leaves_the_home_usable() {
         let dir = tempfile::tempdir().unwrap();
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
             Arc::new(RouteCounters::new(sink)),
+            tokio_util::task::TaskTracker::new(),
         );
         concord_test_support::poison(&geo.home);
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -675,12 +946,6 @@ mod tests {
             std::fs::read(geo.store.path(GeoFile::Mmdb)).unwrap(),
             b"written"
         );
-
-        concord_test_support::poison(&geo.claims);
-        let held = geo.claim(GeoFile::Mmdb).unwrap();
-        assert!(geo.claim(GeoFile::Mmdb).is_none());
-        drop(held);
-        assert!(geo.claim(GeoFile::Mmdb).is_some());
     }
 
     #[tokio::test]
@@ -733,6 +998,7 @@ mod tests {
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
             Arc::new(RouteCounters::new(sink)),
+            tokio_util::task::TaskTracker::new(),
         );
         let home = Arc::new(HomeDir::new(dir.path()));
         geo.set_home(home.clone());
@@ -741,7 +1007,7 @@ mod tests {
 
         let claim = geo.claim(GeoFile::GeoSite).unwrap();
         let fetcher = StreamRepeat(DEFAULT_GEO_LIMIT + 1);
-        geo.update(claim, &fetcher).await;
+        geo.update(claim, &fetcher, &CancellationToken::new()).await;
 
         assert_eq!(std::fs::read(&existing_path).unwrap(), b"kept-geosite");
         let seen = lock(&events.0).clone();
@@ -776,8 +1042,7 @@ mod tests {
         assert_eq!(BudgetExceeded::from_io(&fd_err).unwrap().limit, 1024);
 
         // Error::source() preserves BudgetExceeded on download and DatError on GeoSite validation.
-        let dl_err = geo
-            .update_inner(GeoFile::GeoSite, &fetcher)
+        let dl_err = update_once(&geo, GeoFile::GeoSite, &fetcher)
             .await
             .unwrap_err();
         let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&dl_err);
@@ -808,8 +1073,7 @@ mod tests {
                 })
             }
         }
-        let inv_err = geo
-            .update_inner(GeoFile::GeoSite, &BadSite)
+        let inv_err = update_once(&geo, GeoFile::GeoSite, &BadSite)
             .await
             .unwrap_err();
         let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&inv_err);

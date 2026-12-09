@@ -280,6 +280,7 @@ var dnsForwarderFailing = health.Register(&health.Warnable{
 type route struct {
 	Suffix    dnsname.FQDN
 	Resolvers []resolverAndDelay
+	cloud     bool // Concord: added for a cloud host, not configured.
 }
 
 // resolverAndDelay is an upstream DNS resolver and a delay for how
@@ -462,9 +463,14 @@ func cloudResolvers() []resolverAndDelay {
 //
 // The memory referenced by routesBySuffix should not be modified.
 func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolver, acceptDNS bool) {
+	// Concord: what the cloud host offers is a parameter, which TestOnlySetRoutesOnCloud supplies.
+	f.setRoutesFrom(routesBySuffix, acceptDNS, cloudResolvers(), cloudenv.Get().HasInternalTLD())
+}
+
+func (f *forwarder) setRoutesFrom(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolver, acceptDNS bool,
+	cloudHostFallback []resolverAndDelay, internalTLD bool) {
 	routes := make([]route, 0, len(routesBySuffix))
 
-	cloudHostFallback := cloudResolvers()
 	for suffix, rs := range routesBySuffix {
 		if suffix == "." && len(rs) == 0 && len(cloudHostFallback) > 0 {
 			routes = append(routes, route{
@@ -479,11 +485,12 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 		}
 	}
 
-	if cloudenv.Get().HasInternalTLD() && len(cloudHostFallback) > 0 {
+	if internalTLD && len(cloudHostFallback) > 0 {
 		if _, ok := routesBySuffix["internal."]; !ok {
 			routes = append(routes, route{
 				Suffix:    "internal.",
 				Resolvers: cloudHostFallback,
+				cloud:     true,
 			})
 		}
 	}
@@ -1118,6 +1125,11 @@ func applySchemes(logf logger.Logf, rrs []resolverAndDelay, schemes views.Map[st
 
 // resolvers returns the resolvers to use for domain.
 func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
+	return f.resolversFor(domain, false)
+}
+
+// Concord: with splitOnly, neither the default route nor a cloud host's resolvers answer.
+func (f *forwarder) resolversFor(domain dnsname.FQDN, splitOnly bool) []resolverAndDelay {
 	f.mu.Lock()
 	routes := f.routes
 	cloudHostFallback := f.cloudHostFallback
@@ -1128,6 +1140,9 @@ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 		if route.Suffix != "." && !route.Suffix.Contains(domain) {
 			continue
 		}
+		if splitOnly && (route.Suffix == "." || route.cloud) {
+			continue
+		}
 		resolved := applySchemes(f.logf, route.Resolvers, schemes)
 		// If scheme resolution filtered out all resolvers from a non-empty
 		// route, fall through to the next matching route. If the resolvers
@@ -1135,6 +1150,9 @@ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 		if len(resolved) > 0 || len(route.Resolvers) == 0 {
 			return resolved
 		}
+	}
+	if splitOnly {
+		return nil
 	}
 	return cloudHostFallback // or nil if no fallback
 }

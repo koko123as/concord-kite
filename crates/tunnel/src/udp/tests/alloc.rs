@@ -8,6 +8,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::runtime::TunnelStatus;
@@ -183,8 +184,12 @@ struct Tray {
 }
 
 impl ReplyOut for Tray {
-    fn room(&self) -> usize {
+    fn room(&mut self) -> usize {
         self.room - self.taken
+    }
+
+    fn fits(&mut self, _len: usize) -> bool {
+        false
     }
 
     fn put(&mut self, _payload: &[u8], _from: &Address) -> io::Result<()> {
@@ -200,7 +205,7 @@ fn established(
 ) -> (Tunnel, Arc<Inner>, Arc<Session>) {
     let (tunnel, inner) = inner();
     tunnel.set_status(TunnelStatus::Running);
-    let session = session_with(&inner, socket, reply, 1);
+    let session = session_with(&inner, socket, reply);
     let id = FlowId {
         src: source(),
         conn: 0,

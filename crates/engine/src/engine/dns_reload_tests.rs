@@ -19,6 +19,7 @@ use tokio_util::task::TaskTracker;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink};
 use concord_platform::NativePlatform;
+use concord_test_support::port_to_bind_later;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
@@ -111,16 +112,10 @@ impl EventSink for Halfway {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a port for the core to listen on"
-)]
 async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_config() {
     let plain = nameserver().await;
     let (before, after) = (tcp_nameserver(1).await, tcp_nameserver(2).await);
-    let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let listen = free.local_addr().unwrap().port();
-    drop(free);
+    let listen = port_to_bind_later();
     let config = |mode: &str, upstream: u16, way: &str, rule: &str| {
         format!(
             "mode: {mode}\n\
@@ -156,22 +151,22 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
         format!("mixed-port: {mixed}\n{new}"),
     )
     .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (go_on, held) = tokio::sync::oneshot::channel();
-    *lock(&engine.pause_after_apply_before_dns) = Some((entered_tx, held));
+    let old_runtime = engine.runtime().unwrap();
+    // The apply installs its runtime and then waits here, before it moves the DNS server.
+    let held = engine.dns_server.lock().await;
     let taking_over = tokio::spawn({
         let engine = engine.clone();
         async move { engine.setup(setup_request()).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), entered_rx)
-        .await
-        .expect("the second config's runtime is in force")
-        .unwrap();
+    super::commit_tests::until("the second config's runtime is not in force", || {
+        !Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime)
+    })
+    .await;
 
     assert_eq!(ask(listen, "halfway.example").await, Some([10, 0, 0, 1]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way"]);
 
-    go_on.send(()).unwrap();
+    drop(held);
     taking_over.await.unwrap().unwrap();
     assert_eq!(ask(listen, "after.example").await, Some([10, 0, 0, 2]));
     assert_eq!(*lock(&sink.chains), ["DIRECT", "old-way", "DIRECT"]);
@@ -181,16 +176,10 @@ async fn a_question_that_arrives_while_a_config_takes_over_is_answered_by_one_co
 /// The upstream here is asked from the device's own socket, so nothing but the question
 /// itself has a use for the runtime of the config it arrived under.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a port for the core to listen on"
-)]
 async fn a_question_keeps_the_config_it_arrived_under_until_it_is_answered() {
     let open = Arc::new(Semaphore::new(0));
     let (upstream, asked) = held_nameserver(open.clone()).await;
-    let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let listen = free.local_addr().unwrap().port();
-    drop(free);
+    let listen = port_to_bind_later();
     let config = format!(
         "dns: {{enable: true, listen: '127.0.0.1:{listen}', nameserver: ['127.0.0.1:{upstream}']}}\n\
          rules:\n  - MATCH,DIRECT\n"
@@ -224,9 +213,7 @@ async fn a_question_that_waits_across_a_new_config_is_routed_by_the_one_it_began
     let (upstream, direct) = closing().await;
     let (before, to_before) = closing().await;
     let (after, to_after) = closing().await;
-    let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let listen = free.local_addr().unwrap().port();
-    drop(free);
+    let listen = port_to_bind_later();
     let config = |mode: &str, hop: u16| {
         format!(
             "mode: {mode}\n\

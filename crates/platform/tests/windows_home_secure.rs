@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::Command;
 
 use concord_platform::HomeDir;
-use concord_platform::framed::{CommitMode, CommitOutcome, FramedLog, HomeLogStorage};
 
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
@@ -57,7 +56,7 @@ fn make_junction(link: &Path, target: &Path) {
 }
 
 #[test]
-fn elevated_append_and_truncate_refuse_hard_links_and_self_heal_via_compaction() {
+fn elevated_reads_refuse_hard_links() {
     let dir = tempfile::tempdir().unwrap();
     let mut home = HomeDir::with_windows_guard(dir.path(), None).unwrap();
     home.validate_root().unwrap();
@@ -66,16 +65,6 @@ fn elevated_append_and_truncate_refuse_hard_links_and_self_heal_via_compaction()
     let victim = dir.path().join("victim");
     std::fs::write(&victim, "precious").unwrap();
     std::fs::hard_link(&victim, dir.path().join("cache")).unwrap();
-
-    let append_err = home
-        .append_data("cache", b"injected")
-        .expect_err("hard link append must be rejected");
-    assert_eq!(append_err.kind(), io::ErrorKind::PermissionDenied);
-
-    let trunc_err = home
-        .truncate_file("cache", 0)
-        .expect_err("hard link truncate must be rejected");
-    assert_eq!(trunc_err.kind(), io::ErrorKind::PermissionDenied);
 
     let read_err = home
         .read("cache")
@@ -88,46 +77,6 @@ fn elevated_append_and_truncate_refuse_hard_links_and_self_heal_via_compaction()
             .kind(),
         io::ErrorKind::PermissionDenied
     );
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-
-    let storage = HomeLogStorage::new(&home);
-    let mut log = FramedLog::new("log.bin", *b"TST2");
-    assert!(matches!(
-        log.commit(
-            CommitMode::Coalesced,
-            true,
-            &storage,
-            || None,
-            || (1u64, b"snapshot-payload".to_vec()),
-        ),
-        CommitOutcome::Saved(1)
-    ));
-
-    std::fs::remove_file(dir.path().join("log.bin")).unwrap();
-    std::fs::hard_link(&victim, dir.path().join("log.bin")).unwrap();
-
-    match log.commit(
-        CommitMode::Coalesced,
-        true,
-        &storage,
-        || Some((2u64, b"d".to_vec())),
-        || (2u64, b"snapshot-2".to_vec()),
-    ) {
-        CommitOutcome::Failed(err) => assert_eq!(err.kind(), io::ErrorKind::PermissionDenied),
-        _ => panic!("framed append through hard link must fail"),
-    }
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-
-    assert!(matches!(
-        log.commit(
-            CommitMode::Coalesced,
-            true,
-            &storage,
-            || Some((3u64, b"d".to_vec())),
-            || (3u64, b"snapshot-healed".to_vec()),
-        ),
-        CommitOutcome::Saved(3)
-    ));
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
 }
 
@@ -150,14 +99,7 @@ fn elevated_writes_and_reads_refuse_junctions_and_keep_target_untouched() {
             "write_atomic",
             home.write_atomic("providers/new.yaml", b"evil"),
         ),
-        (
-            "append_data",
-            home.append_data("providers/victim.txt", b"injected"),
-        ),
-        (
-            "truncate_file",
-            home.truncate_file("providers/victim.txt", 0),
-        ),
+        ("touch", home.touch("providers/victim.txt")),
         ("read", home.read("providers/victim.txt").map(|_| ())),
         ("create_dir_all", home.create_dir_all("providers/sub")),
         ("remove_file", home.remove_file("providers/victim.txt")),
@@ -196,19 +138,14 @@ fn elevated_writes_and_reads_refuse_symlinks_and_keep_target_untouched() {
     home.validate_root().unwrap();
 
     for (label, result) in [
-        ("file append", home.append_data("soft.txt", b"injected")),
-        ("file truncate", home.truncate_file("soft.txt", 0)),
+        ("file touch", home.touch("soft.txt")),
         ("file write_atomic", home.write_atomic("soft.txt", b"evil")),
         ("file read", home.read("soft.txt").map(|_| ())),
         (
             "dir write_atomic",
             home.write_atomic("softdir/new.txt", b"evil"),
         ),
-        (
-            "dir append",
-            home.append_data("softdir/victim.txt", b"injected"),
-        ),
-        ("dir truncate", home.truncate_file("softdir/victim.txt", 0)),
+        ("dir touch", home.touch("softdir/victim.txt")),
     ] {
         let err = result.expect_err(&format!("{label} through symlink must fail"));
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{label}");
@@ -252,10 +189,6 @@ fn validate_root_rejects_system32_and_junction_root_and_pins_root_identity() {
     home.validate_root().unwrap();
     home.write_atomic("ok.txt", b"first").unwrap();
     assert_eq!(home.read("ok.txt").unwrap(), b"first");
-    home.append_data("ok.txt", b"-more").unwrap();
-    assert_eq!(home.read("ok.txt").unwrap(), b"first-more");
-    home.truncate_file("ok.txt", 5).unwrap();
-    assert_eq!(home.read("ok.txt").unwrap(), b"first");
     home.remove_file("ok.txt").unwrap();
     assert!(!real.join("ok.txt").exists());
     home.write_atomic("f", b"1").unwrap();
@@ -290,13 +223,6 @@ fn unprivileged_mode_keeps_normal_user_behavior_for_hard_links_and_regular_io() 
     let linked_target = dir.path().join("linked-target");
     std::fs::write(&linked_target, "head").unwrap();
     std::fs::hard_link(&linked_target, dir.path().join("linked-alias")).unwrap();
-    home.append_data("linked-alias", b"-tail").unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&linked_target).unwrap(),
-        "head-tail"
-    );
-    home.truncate_file("linked-alias", 4).unwrap();
-    assert_eq!(std::fs::read_to_string(&linked_target).unwrap(), "head");
     assert_eq!(home.read("linked-alias").unwrap(), b"head");
     home.touch("linked-alias").unwrap();
 
@@ -525,14 +451,10 @@ fn foreign_owner_file_is_rejected_for_in_place_modification() {
         "*S-1-5-19".to_string(),
     ]);
 
-    for (label, res) in [
-        ("append_data", home.append_data("foreign.txt", b"evil")),
-        ("truncate_file", home.truncate_file("foreign.txt", 0)),
-        ("touch", home.touch("foreign.txt")),
-    ] {
-        let err = res.expect_err(&format!("{label} on foreign-owned file must fail"));
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{label}");
-    }
+    let err = home
+        .touch("foreign.txt")
+        .expect_err("touch on foreign-owned file must fail");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
 }
 

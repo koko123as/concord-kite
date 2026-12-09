@@ -22,7 +22,7 @@ use crate::limits::Limits;
 use crate::pattern::Pattern;
 #[cfg(test)]
 use crate::rules::ResourceDir;
-use crate::rules::{FileKind, FileRecord, FileRef, PreparedResources, ResourceSeen};
+use crate::rules::{FileRecord, PreparedResources};
 use crate::view::{LineView, ScriptView, ScriptViewKind};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,6 +92,7 @@ pub struct ScriptInvocation {
     /// decrypted, so that a script's own requests do not run scripts.
     pub dial: Arc<dyn ScriptDial>,
     pub max_body_size: i64,
+    /// Caps a run below its script slot's memory; zero takes the whole slot.
     pub memory_limit: u64,
     pub cronexp: String,
     pub event: Option<ScriptEvent>,
@@ -109,6 +110,8 @@ pub struct ScriptInvocation {
     /// Slot permit from the shared script pool; held by the execution thread until its QuickJS
     /// runtime has been dropped and exited.
     pub(crate) permit: Option<crate::limits::ScriptPermit>,
+    /// What the input's copy of a body is charged to.
+    pub(crate) input_pool: Option<std::sync::Arc<crate::body_pool::BodyPool>>,
     /// Trust store snapshot belonging to the `MitmEngine` that dispatched this invocation.
     pub(crate) trust: Option<Arc<concord_tls::TrustStore>>,
 }
@@ -137,6 +140,7 @@ impl ScriptInvocation {
             connection: None,
             exchange: None,
             permit: None,
+            input_pool: None,
             trust: None,
         }
     }
@@ -157,27 +161,15 @@ impl From<CompileError> for LineError {
     }
 }
 
-pub trait ScriptBatch {
+pub trait ScriptRuntime: Send + Sync {
+    /// Compiles within `memory_limit`, or the default script slot when it is zero. Each run is
+    /// held to its own slot, whatever the compile was given.
     fn compile(
-        &mut self,
+        &self,
         name: &str,
         source: &[u8],
+        memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, CompileError>;
-}
-
-pub trait ScriptRuntime: Send + Sync {
-    fn compile(&self, name: &str, source: &[u8]) -> Result<Arc<dyn ScriptProgram>, CompileError>;
-
-    /// A short-lived compile session reused across one config load and dropped when it finishes.
-    fn batch(&self) -> Option<Box<dyn ScriptBatch>> {
-        None
-    }
-
-    /// Like [`ScriptRuntime::batch`], capping the compile runtime to the candidate single-slot
-    /// memory limit outside the live execution pool.
-    fn batch_with_limit(&self, _memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
-        self.batch()
-    }
 }
 
 /// Compiled once and run concurrently. The future must stop its work when it
@@ -223,62 +215,25 @@ impl ScriptHost {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn batch_with_limit(&self, memory_limit: usize) -> Option<Box<dyn ScriptBatch>> {
-        let runtime = lock(&self.runtime).clone()?;
-        runtime.batch_with_limit(memory_limit)
-    }
-
     fn compile(
         &self,
         name: &str,
         files: &mut Vec<FileRecord>,
-        batch: &mut Option<Box<dyn ScriptBatch>>,
+        memory_limit: usize,
         prepared: &PreparedResources,
         newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
     ) -> Result<(Arc<dyn ScriptProgram>, [u8; 32]), LineError> {
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| LineError::unsupported("this build runs no scripts"))?;
-        let file = FileRef::new("script-path", name, FileKind::Whole);
-        let (source, key) = match prepared.whole_entry("script-path", name) {
-            Some(Ok((bytes, ResourceSeen::Content(key)))) => (bytes, key),
-            Some(Ok((_, ResourceSeen::ReadAtAnswer))) => unreachable!(),
-            Some(Err(err)) => {
-                files.push(FileRecord {
-                    file,
-                    seen: Err(err.clone()),
-                });
-                return Err(err);
-            }
-            None => {
-                let err = LineError::resource(format!(
-                    "script-path {} was not prepared",
-                    concord_config::mitm::text::quote(name)
-                ));
-                files.push(FileRecord {
-                    file,
-                    seen: Err(err.clone()),
-                });
-                return Err(err);
-            }
-        };
-        files.push(FileRecord {
-            file,
-            seen: Ok(ResourceSeen::Content(key)),
-        });
+        let (source, key) = prepared.consult_whole("script-path", name, files)?;
         if let Some(program) = lock(&self.programs).get(&key).cloned() {
             return Ok((program, key));
         }
         if let Some((_, program)) = newly_compiled.iter().find(|(k, _)| *k == key) {
             return Ok((program.clone(), key));
         }
-        if batch.is_none() {
-            *batch = runtime.batch();
-        }
-        let program = match batch.as_deref_mut() {
-            Some(session) => session.compile(name, source)?,
-            None => runtime.compile(name, source)?,
-        };
+        let program = runtime.compile(name, &source, memory_limit)?;
         newly_compiled.push((key, program.clone()));
         Ok((program, key))
     }
@@ -401,7 +356,7 @@ pub(crate) fn compile_script(
     def: &ScriptDef,
     host: &ScriptHost,
     files: &mut Vec<FileRecord>,
-    batch: &mut Option<Box<dyn ScriptBatch>>,
+    memory_limit: usize,
     prepared: &PreparedResources,
     newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
 ) -> Result<Script, LineError> {
@@ -419,7 +374,7 @@ pub(crate) fn compile_script(
     });
     let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
     let conditions = HeadConditions::compile(&def.conditions)?;
-    let (program, key) = host.compile(&def.path, files, batch, prepared, newly_compiled)?;
+    let (program, key) = host.compile(&def.path, files, memory_limit, prepared, newly_compiled)?;
     Ok(Script {
         name: def.name.clone(),
         path: def.path.clone(),
@@ -455,7 +410,7 @@ pub(crate) fn parse_script(
         &def,
         host,
         &mut Vec::new(),
-        &mut None,
+        0,
         &prepared,
         &mut newly_compiled,
     )?;
@@ -511,6 +466,7 @@ pub(crate) mod testkit {
             &self,
             _name: &str,
             source: &[u8],
+            _memory_limit: usize,
         ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
             let key = String::from_utf8_lossy(source).into_owned();
             self.0
@@ -561,10 +517,10 @@ mod tests {
         concord_test_support::poison(&host.programs);
         let mut newly = Vec::new();
         let (first, key) = host
-            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly)
+            .compile("a.js", &mut Vec::new(), 0, &prepared, &mut newly)
             .unwrap();
         let (again, _) = host
-            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly)
+            .compile("a.js", &mut Vec::new(), 0, &prepared, &mut newly)
             .unwrap();
         assert!(
             Arc::ptr_eq(&first, &again),
@@ -578,20 +534,14 @@ mod tests {
         }
         let mut newly2 = Vec::new();
         let (cached, cached_key) = host
-            .compile("a.js", &mut Vec::new(), &mut None, &prepared, &mut newly2)
+            .compile("a.js", &mut Vec::new(), 0, &prepared, &mut newly2)
             .unwrap();
         assert_eq!(cached_key, key);
         assert!(Arc::ptr_eq(&first, &cached), "the program was cached");
         host.set_runtime(None);
         assert_eq!(
-            host.compile(
-                "a.js",
-                &mut Vec::new(),
-                &mut None,
-                &prepared,
-                &mut Vec::new(),
-            )
-            .err(),
+            host.compile("a.js", &mut Vec::new(), 0, &prepared, &mut Vec::new(),)
+                .err(),
             Some(LineError::unsupported("this build runs no scripts"))
         );
     }

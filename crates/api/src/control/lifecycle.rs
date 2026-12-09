@@ -1,5 +1,7 @@
+use concord_engine::LifeTicket;
 use concord_proto::ApiError;
 use concord_proto::types::*;
+use futures_util::StreamExt;
 
 use super::{Control, core_error};
 use crate::convert;
@@ -45,9 +47,16 @@ impl Control {
             .init_async(&params.home, params.sdk_int.unwrap_or(0))
             .await
             .map_err(core_error);
-        self.publish(lifetime, outcome.as_ref().err());
+        self.publish_init(lifetime, outcome.as_ref().err());
         self.refresh();
         outcome.map(|()| Empty {})
+    }
+
+    /// An init of a closed core leaves open the lifetime it reopened, a failed one too, and
+    /// its outcome belongs to that one.
+    pub(super) fn publish_init(&self, before: Option<LifeTicket>, failure: Option<&ApiError>) {
+        let lifetime = before.or_else(|| self.engine.life_ticket().ok());
+        self.publish(lifetime, failure);
     }
 
     pub(super) async fn core_release_memory(&self, _params: Empty) -> Result<Empty, ApiError> {
@@ -94,11 +103,10 @@ impl Control {
         &self,
         params: LogWatchParams,
     ) -> Result<Subscription<Empty, LogEntry>, ApiError> {
-        let events = streams::map_stream(
-            self.bus
-                .watch_log(params.level.unwrap_or_default(), params.ignore_log_level),
-            |entry| entry,
-        );
+        let events = self
+            .bus
+            .watch_log(params.level.unwrap_or_default(), params.ignore_log_level)
+            .boxed();
         Ok(Subscription::new(None, events))
     }
 
@@ -106,10 +114,7 @@ impl Control {
         &self,
         params: EventsWatchParams,
     ) -> Result<Subscription<Empty, concord_proto::types::CoreEvent>, ApiError> {
-        let events = streams::map_stream(
-            self.bus.watch_events(params.delays, params.state),
-            |event| event,
-        );
+        let events = self.bus.watch_events(params.delays, params.state).boxed();
         Ok(Subscription::new(None, events))
     }
 

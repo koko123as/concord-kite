@@ -1,5 +1,7 @@
 mod body;
 mod forward;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod head;
 mod target;
 
@@ -11,22 +13,20 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_ALPHABET;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use bytes::BytesMut;
+use concord_common::linger::linger;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::{InboundKind, PeekedStream, Stream};
-use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
 use crate::spec::{AuthMode, Authenticated, CredentialPolicy};
+use body::MessageFraming;
 use forward::Upstreams;
 use head::{Headers, RequestHead, read_request_head};
 use target::parse_authority;
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(4);
-const ANONYMOUS: Client = Client {
-    user: None,
-    host: false,
-};
 const BASIC_BASE64: GeneralPurpose = GeneralPurpose::new(
     &BASE64_ALPHABET,
     GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
@@ -44,6 +44,14 @@ pub(crate) struct Session<'a, S> {
 pub(crate) enum Next {
     Continue,
     Close,
+    /// Close while the client may still be sending the request body.
+    Linger,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
+    async fn linger(&mut self) {
+        linger(&mut tokio::io::join(&mut self.rd, &mut self.wr)).await;
+    }
 }
 
 pub(crate) fn status_text(status: u16) -> &'static str {
@@ -88,11 +96,81 @@ fn status_response(minor: u8, status: u16, next: Next) -> Vec<u8> {
     out.extend_from_slice(b"Content-Length: 0\r\n");
     match next {
         Next::Continue => ConnHeader::KeepAlive,
-        Next::Close => ConnHeader::Close,
+        Next::Close | Next::Linger => ConnHeader::Close,
     }
     .write_into(&mut out);
     out.extend_from_slice(b"\r\n");
     out
+}
+
+struct Request {
+    head: RequestHead,
+    framing: MessageFraming,
+    reuse: Reuse,
+}
+
+/// What a request asks of the connection once it is answered.
+struct Reuse {
+    /// `Proxy-Connection: keep-alive`, which a forwarded response may honor.
+    keep_alive: bool,
+    /// What follows an error reply of our own.
+    after_error: Next,
+}
+
+impl Reuse {
+    /// `framing` is `None` for one that does not parse.
+    fn of(head: &RequestHead, framing: Option<&MessageFraming>) -> Self {
+        let keep_alive = head
+            .headers
+            .get("Proxy-Connection")
+            .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"keep-alive"));
+        let client_close = head.headers.has_token("Connection", "close")
+            || head.headers.has_token("Proxy-Connection", "close");
+        // Unread request body bytes would desync the next keep-alive request head.
+        let no_body = framing.is_some_and(|framing| !framing.has_body());
+        let after_error = if !no_body {
+            Next::Linger
+        } else if keep_alive && !client_close && head.minor >= 1 {
+            Next::Continue
+        } else {
+            Next::Close
+        };
+        Reuse {
+            keep_alive,
+            after_error,
+        }
+    }
+}
+
+/// What a request's `Proxy-Authorization` holds.
+enum Credential {
+    Missing,
+    NotBasic,
+    Refused,
+    Accepted(Authenticated),
+}
+
+impl Credential {
+    fn read(headers: &Headers, creds: CredentialPolicy<'_>) -> Self {
+        let Some(value) = headers.get("Proxy-Authorization") else {
+            return Self::Missing;
+        };
+        let Some(encoded) = value
+            .split_at_checked(6)
+            .and_then(|(s, rest)| s.eq_ignore_ascii_case(b"Basic ").then_some(rest))
+            .filter(|cred| !cred.is_empty())
+        else {
+            return Self::NotBasic;
+        };
+        BASIC_BASE64
+            .decode(encoded)
+            .ok()
+            .and_then(|plain| {
+                let mut parts = plain.splitn(2, |&b| b == b':');
+                creds.authenticate(parts.next().zip(parts.next()))
+            })
+            .map_or(Self::Refused, Self::Accepted)
+    }
 }
 
 pub(super) enum ConnAuth {
@@ -112,7 +190,7 @@ impl ConnAuth {
     pub(super) fn client(&self) -> &Client {
         match self {
             Self::Open(client) | Self::Trusted(client) => client,
-            Self::Pending => &ANONYMOUS,
+            Self::Pending => &Client::ANONYMOUS,
         }
     }
 
@@ -121,39 +199,17 @@ impl ConnAuth {
         headers: &Headers,
         creds: CredentialPolicy<'_>,
     ) -> Result<bool, u16> {
-        let next = match (headers.get("Proxy-Authorization"), &*self) {
-            (None, Self::Trusted(_)) => return Ok(false),
-            (None, Self::Open(_)) => Self::Open(Client::default()),
-            (None, Self::Pending) => return Err(407),
-            (Some(value), state) => match value
-                .split_at_checked(6)
-                .and_then(|(s, rest)| s.eq_ignore_ascii_case(b"Basic ").then_some(rest))
-                .filter(|cred| !cred.is_empty())
-            {
-                Some(encoded) => {
-                    let decoded = BASIC_BASE64.decode(encoded).ok();
-                    let pair = decoded.as_deref().and_then(|plain| {
-                        let mut parts = plain.splitn(2, |&b| b == b':');
-                        parts.next().zip(parts.next())
-                    });
-                    match (pair.and_then(|p| creds.authenticate(Some(p))), state) {
-                        (
-                            Some(auth @ (Authenticated::Host | Authenticated::VerifiedUser(_))),
-                            _,
-                        ) => Self::Trusted(auth.into_client()),
-                        (Some(auth @ Authenticated::Unverified(_)), Self::Open(_)) => {
-                            Self::Open(auth.into_client())
-                        }
-                        (None, Self::Open(_)) => Self::Open(Client::default()),
-                        _ => return Err(403),
-                    }
-                }
-                None => match state {
-                    Self::Open(_) => Self::Open(Client::default()),
-                    Self::Pending => return Err(407),
-                    Self::Trusted(_) => return Err(403),
-                },
-            },
+        let next = match (Credential::read(headers, creds), &*self) {
+            (
+                Credential::Accepted(auth @ (Authenticated::Host | Authenticated::VerifiedUser(_))),
+                _,
+            ) => Self::Trusted(auth.into_client()),
+            (Credential::Accepted(auth), Self::Open(_)) => Self::Open(auth.into_client()),
+            (_, Self::Open(_)) => Self::Open(Client::default()),
+            (Credential::Missing | Credential::NotBasic, Self::Pending) => return Err(407),
+            (Credential::Accepted(_) | Credential::Refused, Self::Pending) => return Err(403),
+            (Credential::Missing, Self::Trusted(_)) => return Ok(false),
+            (_, Self::Trusted(_)) => return Err(403),
         };
         let changed = self.client() != next.client();
         *self = next;
@@ -161,73 +217,59 @@ impl ConnAuth {
     }
 }
 
-enum ConnPhase {
-    Initial {
-        permit: OwnedQuotaGuard,
-        deadline: Instant,
-    },
-    InitialChallenged {
-        permit: OwnedQuotaGuard,
-        deadline: Instant,
-    },
-    KeepAlive,
-    KeepAliveChallenged {
-        deadline: Instant,
-    },
+/// The handshake permit and deadline a connection holds before its first request is handed
+/// on: a plain request gives the permit up on entering forward or upgrade, CONNECT once its
+/// 200 is written. `idle` is whether the keep-alive idle limit applies to the next head.
+struct ConnPhase {
+    permit: Option<OwnedQuotaGuard>,
+    deadline: Option<Instant>,
+    idle: bool,
 }
 
 impl ConnPhase {
-    fn auth_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Initial { deadline, .. }
-            | Self::InitialChallenged { deadline, .. }
-            | Self::KeepAliveChallenged { deadline } => Some(*deadline),
-            Self::KeepAlive => None,
+    fn initial(permit: OwnedQuotaGuard, deadline: Instant) -> Self {
+        Self {
+            permit: Some(permit),
+            deadline: Some(deadline),
+            idle: false,
+        }
+    }
+
+    fn keep_alive() -> Self {
+        Self {
+            permit: None,
+            deadline: None,
+            idle: true,
         }
     }
 
     fn head_deadline(&self, now: Instant) -> Instant {
-        self.auth_deadline().unwrap_or(now + HANDSHAKE_TIMEOUT)
+        self.deadline.unwrap_or(now + HANDSHAKE_TIMEOUT)
     }
 
     fn idle_until(&self, now: Instant) -> Option<Instant> {
-        match self {
-            Self::Initial { .. } => None,
-            Self::InitialChallenged { deadline, .. } | Self::KeepAliveChallenged { deadline } => {
-                Some((now + KEEP_ALIVE_IDLE).min(*deadline))
-            }
-            Self::KeepAlive => Some(now + KEEP_ALIVE_IDLE),
-        }
+        self.idle.then(|| {
+            let until = now + KEEP_ALIVE_IDLE;
+            self.deadline.map_or(until, |deadline| until.min(deadline))
+        })
     }
 
-    fn into_challenged(self, now: Instant) -> Self {
-        match self {
-            Self::Initial { permit, deadline } | Self::InitialChallenged { permit, deadline } => {
-                Self::InitialChallenged { permit, deadline }
-            }
-            Self::KeepAlive => Self::KeepAliveChallenged {
-                deadline: now + HANDSHAKE_TIMEOUT,
-            },
-            Self::KeepAliveChallenged { deadline } => Self::KeepAliveChallenged { deadline },
-        }
+    fn into_challenged(mut self, now: Instant) -> Self {
+        self.idle = true;
+        self.deadline.get_or_insert(now + HANDSHAKE_TIMEOUT);
+        self
     }
 
     fn take_or_acquire_permit(self, quota: &Arc<Quota>) -> Option<OwnedQuotaGuard> {
-        match self {
-            Self::Initial { permit, .. } | Self::InitialChallenged { permit, .. } => Some(permit),
-            Self::KeepAlive | Self::KeepAliveChallenged { .. } => quota.try_acquire_owned(1),
-        }
+        self.permit.or_else(|| quota.try_acquire_owned(1))
     }
 }
 
-pub(super) async fn write_bounded_until<W: tokio::io::AsyncWrite + Unpin>(
+pub(super) async fn write_bounded_until<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
     timeout_at(deadline, async {
         writer.write_all(bytes).await?;
         writer.flush().await
@@ -240,13 +282,7 @@ async fn read_next_request_head<S: Stream>(
     session: &mut Session<'_, S>,
     phase: &ConnPhase,
 ) -> io::Result<Option<RequestHead>> {
-    let now = Instant::now();
-    if let Some(deadline) = phase.auth_deadline()
-        && now >= deadline
-    {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    if let Some(idle_until) = phase.idle_until(now)
+    if let Some(idle_until) = phase.idle_until(Instant::now())
         && session.rbuf.is_empty()
     {
         let read = timeout_at(idle_until, head::fill(&mut session.rd, &mut session.rbuf))
@@ -301,21 +337,15 @@ async fn serve_session<S: Stream>(
         upstreams,
         auth: ConnAuth::initial(creds),
     };
-    let mut phase = ConnPhase::Initial {
-        permit,
-        deadline: Instant::now() + HANDSHAKE_TIMEOUT,
-    };
+    let mut phase = ConnPhase::initial(permit, Instant::now() + HANDSHAKE_TIMEOUT);
 
     loop {
         let head = match read_next_request_head(&mut session, &phase).await {
             Ok(Some(head)) => head,
             _ => return,
         };
-        let keep_alive = head
-            .headers
-            .get("Proxy-Connection")
-            .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"keep-alive"));
-
+        let framing = body::request_framing(head.minor, &head.method, &head.headers);
+        let reuse = Reuse::of(&head, framing.as_ref().ok());
         match session.auth.authenticate(&head.headers, creds) {
             Ok(changed) => {
                 if changed {
@@ -323,46 +353,43 @@ async fn serve_session<S: Stream>(
                 }
             }
             Err(status) => {
-                let client_close = head.headers.has_token("Connection", "close")
-                    || head.headers.has_token("Proxy-Connection", "close");
-                // Unread request body bytes would desync the next keep-alive request head.
-                let no_body = body::request_framing(head.minor, &head.method, &head.headers)
-                    .is_ok_and(|f| !f.has_body());
-                let next = if keep_alive && !client_close && head.minor >= 1 && no_body {
-                    Next::Continue
-                } else {
-                    Next::Close
-                };
-                let reply = status_response(head.minor, status, next);
+                let reply = status_response(head.minor, status, reuse.after_error);
                 let now = Instant::now();
                 phase = phase.into_challenged(now);
                 if write_bounded_until(&mut session.wr, &reply, phase.head_deadline(now))
                     .await
                     .is_err()
-                    || next == Next::Close
                 {
                     return;
                 }
-                continue;
+                match reuse.after_error {
+                    Next::Continue => continue,
+                    Next::Close => return,
+                    Next::Linger => return session.linger().await,
+                }
             }
         }
+        let Ok(framing) = framing else { return };
         if head.method == "CONNECT" {
-            if body::request_framing(head.minor, &head.method, &head.headers).is_err() {
-                return;
-            }
             let Some(permit) = phase.take_or_acquire_permit(&handshake_quota) else {
                 return;
             };
             connect(&ctx, session, peer, head, permit).await;
             return;
         }
-        phase = ConnPhase::KeepAlive;
-        if head.headers.has_token("Connection", "upgrade") {
-            let _ = session.upgrade(head).await;
+        phase = ConnPhase::keep_alive();
+        let request = Request {
+            head,
+            framing,
+            reuse,
+        };
+        if request.head.headers.has_token("Connection", "upgrade") {
+            let _ = session.upgrade(request).await;
             return;
         }
-        match session.forward(head, keep_alive).await {
+        match session.forward(request).await {
             Ok(Next::Continue) => {}
+            Ok(Next::Linger) => return session.linger().await,
             _ => return,
         }
     }
@@ -594,37 +621,103 @@ mod tests {
         );
     }
 
+    struct EchoOnce;
+    impl concord_common::FlowHandler for EchoOnce {
+        fn handle_tcp(
+            &self,
+            _meta: concord_common::FlowMeta,
+            mut stream: concord_common::BoxStream,
+        ) {
+            use tokio::io::AsyncReadExt as _;
+
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            });
+        }
+        fn handle_udp(
+            &self,
+            _flow: concord_common::UdpFlow<'_>,
+            _payload: concord_common::UdpPayload<'_>,
+            _reply: &Arc<dyn concord_common::UdpReply>,
+        ) {
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_before_the_request_body_leaves_the_client_able_to_send_it() {
+        use tokio::io::AsyncReadExt as _;
+
+        let required = crate::spec::Policy::from_spec(&crate::ListenSpec {
+            authentication: vec![("u".into(), "p".into())],
+            ..Default::default()
+        });
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
+            &crate::ListenSpec::default(),
+        )));
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler: Arc::new(EchoOnce),
+            policy: Arc::new(crate::spec::Policy::from_spec(&crate::ListenSpec::default())),
+            tls: None,
+        }));
+        let ctx = Arc::new(ListenCtx {
+            shared: shared.clone(),
+            snapshot: shared.load(),
+            name: Arc::from("http"),
+            special: None,
+        });
+        let peer = Peer {
+            src: "127.0.0.1:40003".parse().unwrap(),
+            local: "127.0.0.1:8080".parse().unwrap(),
+        };
+        let open = CredentialPolicy::from_parts(None, None);
+        let closed =
+            CredentialPolicy::from_parts(required.authenticator(loopback), required.host(loopback));
+
+        for (creds, target, status) in [
+            (open, "http://a.test/", "200 OK"),
+            (open, "ftp://a.test/", "502 Bad Gateway"),
+            (
+                closed,
+                "http://a.test/",
+                "407 Proxy Authentication Required",
+            ),
+        ] {
+            let quota = Arc::new(Quota::new(1));
+            let permit = quota.try_acquire_owned(1).unwrap();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let head =
+                format!("POST {target} HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\n");
+            let talk = async {
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                let reply = String::from_utf8(reply).unwrap();
+                assert!(
+                    reply.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                    "{reply}"
+                );
+                client.write_all(b"body").await.expect(status);
+                client.shutdown().await.unwrap();
+            };
+            tokio::join!(
+                serve(ctx.clone(), server, peer, creds, permit, quota.clone()),
+                talk
+            );
+        }
+    }
+
     #[tokio::test]
     async fn connect_holds_handshake_permit_during_reply_write_and_times_out_when_blocked() {
         use std::net::SocketAddr;
         use tokio::io::AsyncReadExt;
-
-        struct EchoOnce;
-        impl concord_common::FlowHandler for EchoOnce {
-            fn handle_tcp(
-                &self,
-                _meta: concord_common::FlowMeta,
-                mut stream: concord_common::BoxStream,
-            ) {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 256];
-                    if let Ok(n) = stream.read(&mut buf).await
-                        && n > 0
-                    {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                            .await;
-                    }
-                });
-            }
-            fn handle_udp(
-                &self,
-                _flow: concord_common::UdpFlow<'_>,
-                _payload: concord_common::UdpPayload<'_>,
-                _reply: &Arc<dyn concord_common::UdpReply>,
-            ) {
-            }
-        }
 
         let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
             &crate::spec::ListenSpec::default(),
@@ -874,6 +967,127 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_honors_four_second_idle_timeout_and_bounds_partial_subsequent_head() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use futures_util::{FutureExt, poll};
+        use tokio::io::{AsyncReadExt, DuplexStream};
+
+        async fn request(
+            client: &mut DuplexStream,
+            server: Pin<&mut impl Future<Output = ()>>,
+            host: &str,
+        ) {
+            let get = format!(
+                "GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nProxy-Connection: keep-alive\r\n\r\n"
+            );
+            client.write_all(get.as_bytes()).await.unwrap();
+            let response = async {
+                let mut buffered = BytesMut::new();
+                let (reply, _) = head::read_response_head_bounded(
+                    client,
+                    &mut buffered,
+                    head::MAX_RESPONSE_HEAD,
+                )
+                .await
+                .unwrap()
+                .expect("expected a complete response");
+                assert_eq!(reply.status, 200);
+                if buffered.len() < 2 {
+                    let mut rest = [0; 2];
+                    let n = 2 - buffered.len();
+                    client.read_exact(&mut rest[..n]).await.unwrap();
+                    buffered.extend_from_slice(&rest[..n]);
+                }
+                assert_eq!(&buffered[..], b"ok");
+            };
+            tokio::select! {
+                () = server => panic!("proxy closed before the response"),
+                result = tokio::time::timeout(Duration::from_secs(1), response) => {
+                    result.expect("the in-memory origin did not respond");
+                }
+            }
+        }
+
+        let default_spec = crate::ListenSpec::default();
+        let shared = Arc::new(crate::ctx::Shared::new(crate::spec::Policy::from_spec(
+            &default_spec,
+        )));
+        shared.publish(Arc::new(crate::ctx::Snapshot {
+            handler: Arc::new(EchoOnce),
+            policy: Arc::new(crate::spec::Policy::from_spec(&default_spec)),
+            tls: None,
+        }));
+        let ctx = Arc::new(ListenCtx {
+            shared: shared.clone(),
+            snapshot: shared.load(),
+            name: Arc::from("http"),
+            special: None,
+        });
+        let peer = Peer {
+            src: "127.0.0.1:40002".parse().unwrap(),
+            local: "127.0.0.1:8080".parse().unwrap(),
+        };
+        let connect = || {
+            let quota = Arc::new(Quota::new(1));
+            let permit = quota.try_acquire_owned(1).unwrap();
+            let (client, server) = tokio::io::duplex(4096);
+            (
+                client,
+                serve(
+                    ctx.clone(),
+                    server,
+                    peer,
+                    CredentialPolicy::from_parts(None, None),
+                    permit,
+                    quota,
+                ),
+            )
+        };
+        let before_idle = Duration::from_millis(3999);
+        let last_ms = Duration::from_millis(1);
+        let mut eof = [0u8; 1];
+
+        let (mut client, server) = connect();
+        let mut server = std::pin::pin!(server);
+        request(&mut client, server.as_mut(), "a.test").await;
+        assert!(poll!(server.as_mut()).is_pending());
+        tokio::time::advance(before_idle).await;
+        assert!(
+            poll!(server.as_mut()).is_pending(),
+            "closed before four seconds"
+        );
+        request(&mut client, server.as_mut(), "b.test").await;
+        assert!(poll!(server.as_mut()).is_pending());
+        tokio::time::advance(before_idle).await;
+        assert!(poll!(server.as_mut()).is_pending());
+        tokio::time::advance(last_ms).await;
+        assert!(
+            poll!(server.as_mut()).is_ready(),
+            "idle connection must close at four seconds"
+        );
+        assert_eq!(client.read(&mut eof).now_or_never().unwrap().unwrap(), 0);
+
+        let (mut client, server) = connect();
+        let mut server = std::pin::pin!(server);
+        request(&mut client, server.as_mut(), "a.test").await;
+        client
+            .write_all(b"GET http://a.test/ HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        assert!(poll!(server.as_mut()).is_pending());
+        tokio::time::advance(HANDSHAKE_TIMEOUT - last_ms).await;
+        assert!(poll!(server.as_mut()).is_pending());
+        tokio::time::advance(last_ms).await;
+        assert!(
+            poll!(server.as_mut()).is_ready(),
+            "partial head must time out at its handshake deadline"
+        );
+        assert_eq!(client.read(&mut eof).now_or_never().unwrap().unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn prebuffered_next_request_head_and_auth_strict_basic_prefix() {
         use std::net::SocketAddr;
@@ -935,16 +1149,15 @@ mod tests {
             auth: ConnAuth::Open(Client::default()),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let phase = ConnPhase::KeepAliveChallenged { deadline };
+        let phase = ConnPhase {
+            permit: None,
+            deadline: Some(deadline),
+            idle: true,
+        };
         tokio::time::advance(HANDSHAKE_TIMEOUT).await;
         let err = read_next_request_head(&mut session, &phase)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-
-        let write_err = write_bounded_until(&mut session.wr, b"HTTP/1.1 407\r\n\r\n", deadline)
-            .await
-            .unwrap_err();
-        assert_eq!(write_err.kind(), io::ErrorKind::TimedOut);
     }
 }

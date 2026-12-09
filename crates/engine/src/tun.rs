@@ -12,9 +12,11 @@ use concord_config::net::IpCidr;
 use concord_config::tun::TunConfig;
 use concord_net::Sockets;
 use concord_platform::Platform;
+#[cfg(unix)]
+use concord_tun::StartError;
 use concord_tun::{
-    Congestion, DeviceSource, DnsHijack, HandlerSink, IdRange, Prefix, SelfExclusion, StartError,
-    Starting, TunDeps, TunOptions, TunRunner,
+    Congestion, DeviceSource, DnsHijack, HandlerSink, IdRange, Prefix, SelfExclusion, Starting,
+    TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
 

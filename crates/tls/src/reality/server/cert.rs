@@ -39,10 +39,6 @@ impl RealityCert {
         ));
         der
     }
-
-    pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.key.sign(message).as_ref().to_vec()
-    }
 }
 
 impl ServerSigner for RealityCert {
@@ -51,6 +47,6 @@ impl ServerSigner for RealityCert {
     }
 
     fn sign(&self, message: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(RealityCert::sign(self, message))
+        Ok(self.key.sign(message).as_ref().to_vec())
     }
 }

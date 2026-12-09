@@ -91,8 +91,7 @@ async fn every_prefix_is_on_the_interface_and_its_dns_address_hijacked() {
             (&b"query"[..], server.to_owned())
         );
     }
-    let report = runner.stop().await;
-    assert!(report.route_failures.is_empty());
+    runner.stop().await;
 }
 
 #[tokio::test]
@@ -125,5 +124,5 @@ async fn a_repeated_prefix_does_not_fail_the_start() {
     for addr in ["10.202.0.1/30", "fd00:202::1/126"] {
         assert!(shown.contains(addr), "{addr} is not on {name}: {shown}");
     }
-    assert!(runner.stop().await.route_failures.is_empty());
+    runner.stop().await;
 }

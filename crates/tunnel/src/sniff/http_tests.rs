@@ -98,6 +98,14 @@ fn http1_host_is_trimmed_of_unicode_white_space() {
 }
 
 #[test]
+fn a_sniffed_host_is_lowered_a_rune_at_a_time() {
+    assert_eq!(
+        parse_host("İSTANBUL.test:80".as_bytes()).unwrap(),
+        "istanbul.test"
+    );
+}
+
+#[test]
 fn http1_rejects_non_http_prefix() {
     assert_eq!(
         sniff(&[0x16, 0x03, 0x01, 0x00, 0x20]),
@@ -221,6 +229,30 @@ fn http2_header_blocks() {
     ];
     for (name, input, want) in cases {
         assert_eq!(sniff(&input), want.map(str::to_string), "{name}");
+    }
+}
+
+#[test]
+fn http2_keeps_the_first_name_a_block_gives_whatever_follows_it() {
+    let empty_authority = [0x01, 0x00];
+    let other_authority = [0x01, 0x05, b'o', b't', b'h', b'e', b'r'];
+    let mut host = vec![0x66, DOMAIN.len() as u8];
+    host.extend_from_slice(DOMAIN.as_bytes());
+    for (first, later) in [
+        (header_block(), &empty_authority[..]),
+        (header_block(), &other_authority[..]),
+        (host, &other_authority[..]),
+    ] {
+        let mut payload = first;
+        payload.extend_from_slice(later);
+        let input = h2_input(&[frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, &payload)]);
+        let first = input.len() - later.len();
+        assert_eq!(sniff(&input[..first]), Ok(DOMAIN.to_string()));
+        assert_eq!(
+            sniff(&input),
+            Ok(DOMAIN.to_string()),
+            "followed by {later:?}"
+        );
     }
 }
 

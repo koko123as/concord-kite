@@ -31,7 +31,6 @@ mod rules;
 use rules::{RuleContext, checked_rules};
 
 const RESERVED_PROVIDER: &str = "default";
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DEFAULT_GROUP_INTERVAL: u32 = 300;
 
 #[derive(Clone, Debug, Default)]
@@ -313,6 +312,22 @@ fn validate_dialers(proxies: &[ProxyDef], names: &Names) -> Result<()> {
     Ok(())
 }
 
+/// Why `group`'s `use` list is refused, checked in its order as mihomo does.
+fn used_provider_issue(
+    group: &GroupDef,
+    provider_defs: &[ProxyProviderDef],
+    groups: &HashSet<String>,
+) -> Option<String> {
+    group.use_providers.iter().find_map(|provider| {
+        let defined = provider_defs.iter().any(|p| &p.name == provider);
+        if provider == RESERVED_PROVIDER || (!defined && groups.contains(provider)) {
+            Some(format!("proxy group {provider} can't contains in `use`"))
+        } else {
+            (!defined).then(|| format!("{}: '{provider}' not found", group.name))
+        }
+    })
+}
+
 fn resolve_groups(
     raw: &RawConfig,
     names: &mut Names,
@@ -391,16 +406,8 @@ fn resolve_groups(
         if group.proxies.is_empty() && group.use_providers.is_empty() {
             return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
         }
-        for provider in &group.use_providers {
-            let defined = provider_defs.iter().any(|p| &p.name == provider);
-            if provider == RESERVED_PROVIDER || (!defined && names.groups.contains(provider)) {
-                return Err(fail(format!(
-                    "proxy group {provider} can't contains in `use`"
-                )));
-            }
-            if !defined {
-                return Err(fail(format!("{}: '{provider}' not found", group.name)));
-            }
+        if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+            return Err(fail(issue));
         }
         let had_proxies = !group.proxies.is_empty();
         let mut kept = Vec::with_capacity(group.proxies.len());
@@ -416,6 +423,9 @@ fn resolve_groups(
             }
         }
         group.proxies = kept;
+        if had_proxies && provider_defs.iter().any(|p| p.name == group.name) {
+            return Err(fail(format!("{}: duplicate provider name", group.name)));
+        }
         if !dropped.is_empty() {
             report.warn(
                 "group_members_dropped",
@@ -441,15 +451,6 @@ fn resolve_groups(
                 ),
             );
             group.default_selected.clear();
-        }
-        if group.url.is_empty() {
-            group.url = group
-                .use_providers
-                .iter()
-                .filter_map(|name| provider_defs.iter().find(|p| &p.name == name))
-                .map(|p| p.health_check.url.clone())
-                .find(|url| !url.is_empty())
-                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
         }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
             group.interval = DEFAULT_GROUP_INTERVAL;
@@ -496,14 +497,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
 
     warn_ignored_sections(&raw, &mut report);
     if dns.enable {
-        for (key, iface) in dns.dhcp_interfaces() {
+        for key in dns.dhcp_keys() {
             report.warn(
                 "dhcp_as_system",
                 key,
-                format!(
-                    "dhcp://{iface} is treated as system://: no DHCP client runs and the \
-                     servers are not bound to {iface}"
-                ),
+                "a dhcp:// upstream is treated as system://: no DHCP client runs and its \
+                 servers are not bound to the interface",
             );
         }
     }
@@ -600,7 +599,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         } else {
             &[]
         };
-        groups.push(GroupDef::global(&proxies, &groups, extra, DEFAULT_TEST_URL));
+        groups.push(GroupDef::global(&proxies, &groups, extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -705,7 +704,7 @@ rules:
             profile.groups[1].proxies,
             ["DIRECT", "REJECT", "a", "b", "g"]
         );
-        assert_eq!(profile.groups[0].url, DEFAULT_TEST_URL);
+        assert_eq!(profile.groups[0].url, None);
         assert!(!profile.report.has_warnings());
     }
 
@@ -797,7 +796,11 @@ rules:
             ),
             (
                 "dns: {default-nameserver: [1.1.1.1, dns.google]}\n",
-                "dns.default-nameserver[1]: default nameserver should be pure IP: dns.google",
+                "dns.default-nameserver[1]: default nameserver should be pure IP",
+            ),
+            (
+                "dns: {default-nameserver: ['https://dns.google/secret-token']}\n",
+                "dns.default-nameserver[0]: default nameserver should be pure IP",
             ),
             ("dns: {fake-ip-range: x}\n", "dns.fake-ip-range: "),
             (
@@ -1143,8 +1146,52 @@ proxy-groups:
     }
 
     #[test]
+    fn what_a_dns_entry_is_reported_by_leaves_out_its_credentials() {
+        let text = "dns:\n  enable: true\n  nameserver:\n\
+                    \x20   - ts://user:hunter2@node/hunter2\n\
+                    \x20   - dhcp://user:hunter2?x@en0\n\
+                    \x20   - rcode://user:hunter2@refused\n\
+                    \x20   - https://resolver.example/dns-query/a@b\n";
+        let profile = load_text(text).unwrap();
+        let paths: Vec<&str> = profile
+            .report
+            .warnings
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
+        let warned = format!("{:?}", profile.report.warnings);
+        assert!(!warned.contains("hunter2"), "{warned}");
+        let https = profile.dns.nameserver.last().unwrap();
+        assert_eq!(
+            (https.host.as_str(), https.path.as_str()),
+            ("resolver.example", "/dns-query/a@b")
+        );
+
+        for (entry, reason) in [
+            ("https://u:hunter2/x@a.test", "invalid port after host"),
+            ("https://u:hunter2?x@a.test", "invalid port after host"),
+            ("https://u:hunter2#x@a.test", "invalid port after host"),
+            ("udp://[hunter2/x@a.test", "missing ']' in address"),
+            ("udp://[a]hunter2/x@a.test", "invalid address"),
+            ("udp://a:hunter2:b/x@a.test", "too many colons in address"),
+            ("rcode://u:hunter2#x@refused", "unsupported RCode type"),
+        ] {
+            let refused = error(&format!("dns:\n  nameserver: ['{entry}']\n"));
+            assert!(
+                refused.contains("NameServer[0]") && refused.ends_with(reason),
+                "{refused}"
+            );
+            assert!(!refused.contains("hunter2"), "{refused}");
+        }
+        let named = error("dns:\n  default-nameserver: ['udp://hunter2#x@1.1.1.1']\n");
+        assert!(named.contains("default-nameserver[0]"), "{named}");
+        assert!(!named.contains("hunter2"), "{named}");
+    }
+
+    #[test]
     fn a_dhcp_interface_upstream_is_warned_once_per_key() {
-        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en0\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
+        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en1\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
         let profile = load_str(text, &LoadOptions::default()).unwrap();
         let warned: Vec<_> = profile
             .report
@@ -1157,11 +1204,11 @@ proxy-groups:
             [
                 (
                     "dns.nameserver",
-                    "dhcp://en0 is treated as system://: no DHCP client runs and the servers are not bound to en0"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
                 (
                     "dns.fallback",
-                    "dhcp://en1 is treated as system://: no DHCP client runs and the servers are not bound to en1"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
             ]
         );
@@ -1223,7 +1270,7 @@ proxy-groups:
             (format!("{profile:?}"), report.warnings)
         };
         let empty = loaded("");
-        for key in ["quic-go-disable-gso", "quic-go-disable-ecn", "fingerprints"] {
+        for key in crate::keys::EXPERIMENTAL_UNREAD {
             for value in ["true", "false", "bogus", "[a]", "{a: 1}", "null"] {
                 let text = format!("experimental:\n  {key}: {value}\n");
                 assert_eq!(loaded(&text), empty, "{key}: {value}");

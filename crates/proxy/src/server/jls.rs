@@ -1,22 +1,22 @@
 //! A listener's `jls-config` in front of its TCP protocol (`transport/jls/jls.go`).
 
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::Address;
-use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
+use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx, ServeFuture};
 use concord_config::listener::JlsServer as JlsDef;
 use concord_tls::server::{JlsReplays, JlsServer, JlsServerOptions};
 use concord_tls::{JlsAuth, Tls13Stream};
 use tokio::net::TcpStream;
 
+use super::front::authenticated;
 use super::{ServerError, certs, inner};
 
 pub(super) struct JlsFront {
     server: JlsServer,
-    dest: String,
+    dest: Address,
     proxy: Option<Arc<str>>,
 }
 
@@ -48,43 +48,44 @@ impl JlsFront {
         }))
     }
 
-    /// Runs the JLS server handshake. `dest` is dialed lazily through an inner flow only when
-    /// a client fails authentication and falls back (`transport/jls/jls.go:213-224`).
+    /// Runs the JLS server handshake. The returned future ends once the client is admitted or
+    /// not, which is as long as the listener holds its handshake permit; the rest runs on
+    /// `cx.tasks`. `dest` is dialed lazily through an inner flow only when a client fails
+    /// authentication and falls back (`transport/jls/jls.go:213-224`).
     pub(super) fn serve<F, Fut>(
         self: Arc<Self>,
         stream: TcpStream,
         src: SocketAddr,
         cx: Arc<InboundCx>,
         then: F,
-    ) where
+    ) -> ServeFuture
+    where
         F: FnOnce(Tls13Stream, Arc<str>, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let tasks = cx.tasks.clone();
-        tasks.spawn(async move {
-            let dest_addr = self.dest.clone();
-            let proxy = self.proxy.clone();
+        Box::pin(async move {
+            let tasks = cx.tasks.clone();
             let dial_cx = cx.clone();
-            let dial_dest = move || async move {
-                let dst = Address::parse(&dest_addr).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("jls: dest {:?}", dest_addr),
-                    )
-                })?;
-                Ok(inner::dial(&dial_cx, dst, proxy, Some(src)))
+            let dst = self.dest.clone();
+            let proxy = self.proxy.clone();
+            let dial_dest = move || async move { Ok(inner::dial(&dial_cx, dst, proxy, Some(src))) };
+            let rest = match self.server.admit(Box::new(stream), dial_dest).await {
+                Ok(rest) => rest,
+                Err(err) => {
+                    tracing::debug!("jls: {err}");
+                    return;
+                }
             };
-            match self.server.serve(Box::new(stream), dial_dest).await {
-                Ok(accepted) => {
+            tasks.spawn(async move {
+                if let Some(accepted) = authenticated(rest.await, "jls") {
                     let _ = tokio::time::timeout(
                         HANDSHAKE_TIMEOUT,
-                        then(accepted.stream, accepted.user, cx.clone()),
+                        then(accepted.stream, accepted.user, cx),
                     )
                     .await;
                 }
-                Err(err) => tracing::debug!("jls: {err}"),
-            }
-        });
+            });
+        })
     }
 }
 
@@ -93,18 +94,20 @@ mod tests {
     use std::time::Duration;
 
     use concord_common::InboundKind;
-    use concord_config::listener::JlsUser;
+    use concord_config::listener::{JlsUser, UserSecurity};
     use concord_test_support::tcp_pair;
     use concord_tls::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::super::quic_testing::Flows;
+    use super::super::front::AuthFront;
+    use super::super::quic_testing::{Flows, inbound_cx};
+    use super::super::{Carried, Keep, ServerEnv};
     use super::*;
 
     fn def(dest: String) -> JlsDef {
         JlsDef {
-            dest,
+            dest: Address::parse(&dest).unwrap(),
             sni: "jls.test".into(),
             alpn: vec!["h2".into(), "http/1.1".into()],
             users: vec![JlsUser {
@@ -121,12 +124,7 @@ mod tests {
         let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let front =
             JlsFront::new(&def(dest.local_addr().unwrap().to_string()), Arc::default()).unwrap();
 
@@ -134,15 +132,17 @@ mod tests {
         let (client, served) = tcp_pair().await;
         let src = served.peer_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        front
-            .clone()
-            .serve(served, src, cx.clone(), |mut stream, user, _| async move {
-                let mut got = [0u8; 4];
-                stream.read_exact(&mut got).await.unwrap();
-                stream.write_all(b"pong").await.unwrap();
-                stream.flush().await.unwrap();
-                let _ = tx.send((user, got));
-            });
+        let admission =
+            front
+                .clone()
+                .serve(served, src, cx.clone(), |mut stream, user, _| async move {
+                    let mut got = [0u8; 4];
+                    stream.read_exact(&mut got).await.unwrap();
+                    stream.write_all(b"pong").await.unwrap();
+                    stream.flush().await.unwrap();
+                    let _ = tx.send((user, got));
+                });
+        tokio::spawn(admission);
 
         let opts = TlsOptions {
             jls: Some(JlsAuth {
@@ -173,10 +173,13 @@ mod tests {
         // 2) Stranger reaches dest through an Inner flow with exact bytes relayed.
         let (mut stranger, served) = tcp_pair().await;
         let src = served.peer_addr().unwrap();
-        front.serve(served, src, cx, |_, _, _| async {
+        let admission = front.serve(served, src, cx, |_, _, _| async {
             panic!("stranger got past JLS")
         });
         stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), admission)
+            .await
+            .expect("the fallback relay must not hold the admission future");
         let (mut far, _) = tokio::time::timeout(Duration::from_secs(5), dest.accept())
             .await
             .unwrap()
@@ -190,6 +193,62 @@ mod tests {
         assert_eq!(&resp, b"HTTP/1.1 200 OK\r\n\r\n");
         assert_eq!(flows.opened().len(), 1);
         assert_eq!(flows.kinds(), [InboundKind::Inner]);
+        assert_eq!(flows.sources(), [src]);
+    }
+
+    /// The listener's handshake permit lives as long as the future it is handed.
+    #[tokio::test]
+    async fn every_connection_awaiting_admission_keeps_its_serve_future_pending() {
+        let cx = inbound_cx(Arc::new(Flows::default()));
+        let front = JlsFront::new(&def("127.0.0.1:9".into()), Arc::default()).unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..2 {
+            let (mut client, served) = tcp_pair().await;
+            let src = served.peer_addr().unwrap();
+            client.write_all(&[22, 3, 1, 0, 64]).await.unwrap();
+            let admission = front
+                .clone()
+                .serve(served, src, cx.clone(), |_, _, _| async {
+                    panic!("half a ClientHello got past JLS")
+                });
+            waiting.push((client, tokio::spawn(admission)));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            waiting
+                .iter()
+                .all(|(_, admission)| !admission.is_finished())
+        );
+        for (client, admission) in waiting {
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), admission)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// A listener rebuilt under its name keeps the replay filter.
+    #[test]
+    fn a_listener_built_again_shares_the_hellos_its_name_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut carried = Carried::default();
+        let keep = Keep::Named("in".into());
+        let mut env = ServerEnv {
+            home: &Arc::new(concord_platform::HomeDir::new(dir.path())),
+            tasks: &crate::testing::test_tasks(),
+            keep: &keep,
+            installed: &Carried::default(),
+            carried: &mut carried,
+            clock: &Arc::default(),
+            resolver: None,
+            trust: None,
+        };
+        let security = UserSecurity::Jls(def("a.test:443".into()));
+        let first = AuthFront::new(&security, &mut env).unwrap();
+        let again = AuthFront::new(&security, &mut env).unwrap();
+        assert_eq!(Arc::strong_count(&carried.of(&keep).jls), 3);
+        drop((first, again));
     }
 
     #[test]

@@ -26,23 +26,12 @@ struct Outbox<S> {
 
 impl<S> Outbox<S> {
     fn register_sender(&mut self, waker: &Waker) {
-        if Waker::noop().will_wake(waker) {
-            return;
-        }
         if !self
             .senders
             .iter()
             .any(|existing| existing.will_wake(waker))
         {
             self.senders.push(waker.clone());
-        }
-    }
-
-    fn take_senders(&mut self) -> Vec<Waker> {
-        if self.senders.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.senders)
         }
     }
 }
@@ -62,7 +51,7 @@ fn signal_close<S>(inner: &Mutex<Outbox<S>>) {
     let (writer, senders) = {
         let mut outbox = lock(inner);
         outbox.closed = true;
-        (outbox.writer.take(), outbox.take_senders())
+        (outbox.writer.take(), std::mem::take(&mut outbox.senders))
     };
     if let Some(writer) = writer {
         writer.wake();
@@ -195,7 +184,10 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
                 let mut outbox = lock(outbox);
                 if !outbox.frames.is_empty() {
                     let batch = std::mem::take(&mut outbox.frames);
-                    (Poll::Ready(Some(batch)), outbox.take_senders())
+                    (
+                        Poll::Ready(Some(batch)),
+                        std::mem::take(&mut outbox.senders),
+                    )
                 } else if outbox.closed {
                     (Poll::Ready(None), Vec::new())
                 } else {
@@ -218,7 +210,7 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
             let senders = {
                 let mut outbox = lock(outbox);
                 outbox.error = Some((err.kind(), err.to_string()));
-                outbox.take_senders()
+                std::mem::take(&mut outbox.senders)
             };
             wake_all(senders);
             return;
@@ -1002,28 +994,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noop_waiters_are_skipped_and_cancelled_waiters_clear_on_drain_and_close() {
+    async fn duplicate_waiters_dedup_and_cancelled_waiters_clear_on_drain_and_close() {
         use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
 
-        // 1. Waker::noop() is never stored; duplicate wakers dedup; cancelled waiters clear on batch take.
+        // 1. Duplicate wakers dedup; cancelled waiters clear on batch take.
         {
             let (state, parked, _exited_rx) = make_gate();
             let tasks = crate::testing::test_tasks();
             let outbox = StreamOutbox::new(Box::new(GateWrite(state.clone())), (), &tasks);
             seed_and_park(&outbox, &parked).await;
+            // The noop waker this fills with stays listed, once.
             fill_to_full(&outbox);
-
-            let mut noop = Context::from_waker(Waker::noop());
-            assert!(
-                outbox
-                    .poll_enqueue(&mut noop, |(), frames| {
-                        frames.extend_from_slice(b"n");
-                        Ok(())
-                    })
-                    .is_pending()
-            );
-            assert_eq!(lock(&outbox.inner).senders.len(), 0);
 
             let live_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
             let live_waker = Waker::from(live_wake.clone());
@@ -1038,7 +1020,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 1);
+            assert_eq!(lock(&outbox.inner).senders.len(), 2);
 
             for _ in 0..4 {
                 let cancelled = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
@@ -1052,7 +1034,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 5);
+            assert_eq!(lock(&outbox.inner).senders.len(), 6);
 
             // Unblock writer so it takes the queued batch; all waiters (including cancelled ones) clear.
             {
@@ -1096,7 +1078,7 @@ mod tests {
                         .is_pending()
                 );
             }
-            assert_eq!(lock(&outbox.inner).senders.len(), 3);
+            assert_eq!(lock(&outbox.inner).senders.len(), 4);
             outbox.close();
             assert_eq!(lock(&outbox.inner).senders.len(), 0);
         }

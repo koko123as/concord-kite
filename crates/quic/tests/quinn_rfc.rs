@@ -109,7 +109,10 @@ impl crypto::ClientConfig for MockClientCrypto {
             side: Side::Client,
             local_params: *params,
             peer_params: if self.enable_0rtt {
-                Some(TransportParameters::read(Side::Client, &mut [].as_slice()).unwrap())
+                Some(
+                    TransportParameters::read(Side::Client, &mut remembered_params().as_slice())
+                        .unwrap(),
+                )
             } else {
                 None
             },
@@ -159,6 +162,20 @@ impl crypto::ServerConfig for MockServerCrypto {
             handshake_data_ready: false,
         })
     }
+}
+
+/// The limits a mock 0-RTT client remembers: room for a unidirectional stream.
+fn remembered_params() -> Vec<u8> {
+    let mut params = Vec::new();
+    // initial_max_data, initial_max_stream_data_uni, initial_max_streams_uni
+    for (id, value) in [(0x04, 65536), (0x07, 65536), (0x09, 8)] {
+        let mut encoded = Vec::new();
+        put_var(&mut encoded, value);
+        put_var(&mut params, id);
+        put_var(&mut params, encoded.len() as u64);
+        params.extend_from_slice(&encoded);
+    }
+    params
 }
 
 struct MockSession {
@@ -1618,4 +1635,653 @@ fn configure_datagrams_advertises_exact_values_and_saturates_above_varint_max() 
         pair.server.poll_close_error(),
         TransportErrorCode::PROTOCOL_VIOLATION,
     );
+}
+
+/// A server that has migrated to a path it has not validated and has used up what that path allows.
+struct Blocked {
+    pair: WirePair,
+    server_cid: ConnectionId,
+    old: SocketAddr,
+    new: SocketAddr,
+}
+
+fn blocked_after_migration() -> Blocked {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let old = pair.client.addr;
+    let new = SocketAddr::from((Ipv4Addr::LOCALHOST, 40099));
+
+    let ping = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.server.deliver(pair.now, new, ping);
+    assert_eq!(pair.server.conn().remote_address(), new);
+    let stream = pair.server.conn().streams().open(Dir::Uni).unwrap();
+    pair.server
+        .conn()
+        .send_stream(stream)
+        .write(&[0; 65536])
+        .unwrap();
+    assert!(!sent_to(&pair.server.emit(pair.now), new).is_empty());
+    assert!(sent_to(&pair.server.emit(pair.now), new).is_empty());
+
+    Blocked {
+        pair,
+        server_cid,
+        old,
+        new,
+    }
+}
+
+fn sent_to(sent: &[(SocketAddr, Bytes)], to: SocketAddr) -> Vec<Bytes> {
+    sent.iter()
+        .filter(|(destination, _)| *destination == to)
+        .map(|(_, datagram)| datagram.clone())
+        .collect()
+}
+
+fn path_challenge(token: u64, padding: usize) -> Vec<u8> {
+    let mut frames = vec![0x1a];
+    frames.extend_from_slice(&token.to_be_bytes());
+    frames.resize(frames.len() + padding, 0x00);
+    frames
+}
+
+/// The token of a 1-RTT datagram that starts with PATH_RESPONSE.
+fn path_response_token(datagram: &[u8]) -> Option<u64> {
+    let start = 1 + CID_LEN + usize::from(datagram[0] & 0x03) + 1;
+    let frames = datagram.get(start..)?;
+    (datagram[0] & 0x80 == 0 && frames.first() == Some(&0x1b))
+        .then(|| u64::from_be_bytes(frames[1..9].try_into().unwrap()))
+}
+
+/// Datagrams from another address must not raise what may be sent to the current, unvalidated one
+/// (RFC 9000 §8.1, §9.3.1).
+#[test]
+fn anti_amplification_credit_ignores_other_addresses() {
+    let Blocked {
+        mut pair,
+        server_cid,
+        old,
+        new,
+        ..
+    } = blocked_after_migration();
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+
+    for from in [other, old] {
+        let padding = pair.build_1rtt(&server_cid, &[0; 1170]);
+        pair.server.deliver(pair.now, from, padding);
+        assert!(
+            sent_to(&pair.server.emit(pair.now), new).is_empty(),
+            "a datagram from {from} must not unblock {new}"
+        );
+    }
+
+    let padding = pair.build_1rtt(&server_cid, &[0; 1170]);
+    pair.server.deliver(pair.now, new, padding);
+    assert!(!sent_to(&pair.server.emit(pair.now), new).is_empty());
+}
+
+/// A PATH_CHALLENGE from a validated address is answered although the current path is limited, also
+/// when an on-path response the current path cannot send is queued after it.
+#[test]
+fn off_path_response_is_sent_while_the_current_path_is_blocked() {
+    let Blocked {
+        mut pair,
+        server_cid,
+        old,
+        new,
+    } = blocked_after_migration();
+
+    let from_old = pair.build_1rtt(&server_cid, &path_challenge(0x0101, 0));
+    pair.server.deliver(pair.now, old, from_old);
+    let from_new = pair.build_1rtt(&server_cid, &path_challenge(0x0202, 0));
+    pair.server.deliver(pair.now, new, from_new);
+
+    let sent = pair.server.emit(pair.now);
+    assert!(sent_to(&sent, new).is_empty());
+    let answers = sent_to(&sent, old);
+    let answer = answers
+        .iter()
+        .find(|x| path_response_token(x) == Some(0x0101))
+        .expect("the response to the old address must go out");
+    assert_eq!(answer.len(), 1200);
+}
+
+/// An unvalidated address gets its response expanded to 1200 bytes, or to what is left of three
+/// times the bytes it sent (RFC 9000 §8.2.2).
+#[test]
+fn off_path_response_is_expanded_to_what_its_address_has_paid_for() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+    let mut token = 0;
+    let mut answered = |datagrams: &[usize]| {
+        for &len in datagrams {
+            token += 1;
+            // 36 bytes of header, PATH_CHALLENGE and tag surround the padding.
+            let probe = pair.build_1rtt(&server_cid, &path_challenge(token, len - 36));
+            assert_eq!(probe.len(), len);
+            pair.server.deliver(pair.now, other, probe);
+        }
+        let answers = sent_to(&pair.server.emit(pair.now), other);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(path_response_token(&answers[0]), Some(token));
+        answers[0].len()
+    };
+
+    assert_eq!(answered(&[399]), 1197);
+    assert_eq!(answered(&[400]), 1200);
+    assert_eq!(answered(&[200, 200]), 1200, "both probes count");
+    assert_eq!(answered(&[600]), 1200);
+    assert_eq!(
+        answered(&[100]),
+        900,
+        "600 unused bytes and three times 100"
+    );
+}
+
+/// What an address sent before its first PATH_CHALLENGE counts as well.
+#[test]
+fn bytes_before_the_first_challenge_count_toward_its_response() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+
+    // 27 bytes of header and tag surround the frames.
+    let padding = pair.build_1rtt(&server_cid, &[0; 373]);
+    assert_eq!(padding.len(), 400);
+    pair.server.deliver(pair.now, other, padding);
+    assert!(sent_to(&pair.server.emit(pair.now), other).is_empty());
+
+    let probe = pair.build_1rtt(&server_cid, &path_challenge(0x0606, 64));
+    assert_eq!(probe.len(), 100);
+    pair.server.deliver(pair.now, other, probe);
+    let answers = sent_to(&pair.server.emit(pair.now), other);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].len(), 1200);
+}
+
+/// A response queued for the current path that is still unsent when that path is given up has
+/// nothing to be sent with.
+#[test]
+fn response_left_by_an_abandoned_path_is_not_sent_unpaid() {
+    let Blocked {
+        mut pair,
+        server_cid,
+        new,
+        ..
+    } = blocked_after_migration();
+    let next = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+
+    let challenge = pair.build_1rtt(&server_cid, &path_challenge(0x0404, 0));
+    pair.server.deliver(pair.now, new, challenge);
+    assert!(sent_to(&pair.server.emit(pair.now), new).is_empty());
+    let ping = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.server.deliver(pair.now, next, ping);
+    assert_eq!(pair.server.conn().remote_address(), next);
+
+    assert!(sent_to(&pair.server.emit(pair.now), new).is_empty());
+}
+
+/// A response for another path leaves the current path's congestion window and pacing alone.
+#[test]
+fn off_path_response_does_not_use_the_current_paths_send_budget() {
+    let flight = |probed: bool| {
+        let Blocked {
+            mut pair,
+            server_cid,
+            old,
+            new,
+            ..
+        } = blocked_after_migration();
+        if probed {
+            let challenge = pair.build_1rtt(&server_cid, &path_challenge(0x0505, 0));
+            pair.server.deliver(pair.now, old, challenge);
+            assert_eq!(sent_to(&pair.server.emit(pair.now), old).len(), 1);
+        }
+        for _ in 0..8 {
+            let padding = pair.build_1rtt(&server_cid, &[0; 1170]);
+            pair.server.deliver(pair.now, new, padding);
+        }
+        sent_to(&pair.server.emit(pair.now), new).len()
+    };
+
+    assert_eq!(flight(true), flight(false));
+}
+
+/// An ACK covering both an untracked off-path response and packets of the current path says
+/// nothing about that path's round trip, and its largest number does not condemn them
+/// (RFC 9000 §9.4).
+#[test]
+fn ack_ending_in_an_off_path_response_leaves_rtt_and_loss_alone() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let current = pair.client.addr;
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+    // Let both sides' delayed ACKs out, so that nothing older is left to be declared lost.
+    for _ in 0..4 {
+        pair.now += Duration::from_secs(1);
+        for (_, datagram) in pair.client.emit(pair.now) {
+            pair.server.deliver(pair.now, current, datagram);
+        }
+        let from = pair.server.addr;
+        for (_, datagram) in pair.server.emit(pair.now) {
+            pair.client.deliver(pair.now, from, datagram);
+        }
+    }
+    pair.now += Duration::from_secs(5);
+
+    let stream = pair.server.conn().streams().open(Dir::Uni).unwrap();
+    let send = |pair: &mut WirePair| {
+        pair.server
+            .conn()
+            .send_stream(stream)
+            .write(&[0; 100])
+            .unwrap();
+        let sent = sent_to(&pair.server.emit(pair.now), current);
+        packets(&sent[0]).last().unwrap().pn
+    };
+    let acked = send(&mut pair);
+    let unacked = send(&mut pair);
+    let mut answered = Vec::new();
+    for token in 1..=3 {
+        let probe = pair.build_1rtt(&server_cid, &path_challenge(token, 0));
+        pair.server.deliver(pair.now, other, probe);
+        let answers = sent_to(&pair.server.emit(pair.now), other);
+        answered.push(packets(&answers[0])[0].pn);
+    }
+    assert!(answered[0] > unacked);
+
+    let rtt = pair.server.conn().rtt();
+    let congestion = pair.server.conn().stats().path.congestion_events;
+    pair.now += Duration::from_millis(30);
+    answered.reverse();
+    answered.push(acked);
+    let ack = pair.build_1rtt(&server_cid, &ack_of(&answered));
+    pair.server.deliver(pair.now, current, ack);
+
+    assert_eq!(pair.server.conn().rtt(), rtt);
+    assert_eq!(
+        pair.server.conn().stats().path.congestion_events,
+        congestion
+    );
+}
+
+fn ack_with_ect0(acked: &[u64], ect0: u64) -> Vec<u8> {
+    let mut frame = ack_of(acked);
+    frame[0] = 0x03;
+    for value in [ect0, 0, 0] {
+        put_var(&mut frame, value);
+    }
+    frame
+}
+
+/// ECN validation does not fail on an ACK that does not raise the largest acknowledged number,
+/// whether or not it carries counts (RFC 9000 §13.4.2.1), also when that number has no record.
+#[test]
+fn ecn_is_judged_only_by_acks_that_raise_the_largest_acknowledged() {
+    for second_ack_has_counts in [true, false] {
+        let mut pair = WirePair::new(false, Duration::from_millis(10));
+        let server_cid = pair.connect_and_capture_server_cids()[0].1;
+        // A migration starts a path on which ECN is still being tried.
+        let new = SocketAddr::from((Ipv4Addr::LOCALHOST, 40099));
+        let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+        let ping = pair.build_1rtt(&server_cid, &[0x01]);
+        pair.server.deliver(pair.now, new, ping);
+        for _ in 0..8 {
+            let padding = pair.build_1rtt(&server_cid, &[0; 1170]);
+            pair.server.deliver(pair.now, new, padding);
+        }
+        let mut first: Vec<u64> = sent_to(&pair.server.emit(pair.now), new)
+            .iter()
+            .map(|x| packets(x)[0].pn)
+            .collect();
+        first.reverse();
+        let mut ect0 = first.len() as u64;
+        let ack = pair.build_1rtt(&server_cid, &ack_with_ect0(&first, ect0));
+        pair.server.deliver(pair.now, new, ack);
+
+        let stream = pair.server.conn().streams().open(Dir::Uni).unwrap();
+        let send = |pair: &mut WirePair| {
+            pair.server
+                .conn()
+                .send_stream(stream)
+                .write(&[0; 100])
+                .unwrap();
+            packets(&sent_to(&pair.server.emit(pair.now), new)[0])[0].pn
+        };
+        let low = send(&mut pair);
+        let high = send(&mut pair);
+        let probe = pair.build_1rtt(&server_cid, &path_challenge(1, 0));
+        pair.server.deliver(pair.now, other, probe);
+        let unrecorded = packets(&sent_to(&pair.server.emit(pair.now), other)[0])[0].pn;
+
+        ect0 += 1;
+        let ack = pair.build_1rtt(&server_cid, &ack_with_ect0(&[unrecorded, low], ect0));
+        pair.server.deliver(pair.now, new, ack);
+        // `high` arrives late and with its mark cleared.
+        let all = [unrecorded, high, low];
+        let frame = match second_ack_has_counts {
+            true => ack_with_ect0(&all, ect0),
+            false => ack_of(&all),
+        };
+        let ack = pair.build_1rtt(&server_cid, &frame);
+        pair.server.deliver(pair.now, new, ack);
+
+        pair.server
+            .conn()
+            .send_stream(stream)
+            .write(&[0; 100])
+            .unwrap();
+        let mut buf = Vec::new();
+        let transmit = pair.server.conn().poll_transmit(pair.now, 1, &mut buf);
+        assert_eq!(
+            transmit.unwrap().ecn,
+            Some(EcnCodepoint::Ect0),
+            "counts: {second_ack_has_counts}"
+        );
+    }
+}
+
+/// Packet numbers are encoded against the largest number the peer acknowledged, also when that
+/// packet has no record.
+#[test]
+fn packet_number_length_follows_the_largest_acknowledged_number() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let current = pair.client.addr;
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 40100));
+
+    // More off-path responses than a one-byte packet number reaches across.
+    let mut last = 0;
+    for token in 0..150 {
+        let probe = pair.build_1rtt(&server_cid, &path_challenge(token, 0));
+        pair.server.deliver(pair.now, other, probe);
+        last = packets(&sent_to(&pair.server.emit(pair.now), other)[0])[0].pn;
+    }
+    let ack = pair.build_1rtt(&server_cid, &ack_of(&[last]));
+    pair.server.deliver(pair.now, current, ack);
+
+    let stream = pair.server.conn().streams().open(Dir::Uni).unwrap();
+    pair.server
+        .conn()
+        .send_stream(stream)
+        .write(&[0; 100])
+        .unwrap();
+    let sent = sent_to(&pair.server.emit(pair.now), current);
+    assert_eq!(sent[0][0] & 0x03, 0, "one byte of packet number is enough");
+}
+
+/// Moves the server to `from`, with enough bytes from there for it to answer.
+fn move_client(pair: &mut WirePair, server_cid: &ConnectionId, from: SocketAddr) {
+    let ping = pair.build_1rtt(server_cid, &[0x01]);
+    pair.server.deliver(pair.now, from, ping);
+    for _ in 0..8 {
+        let padding = pair.build_1rtt(server_cid, &[0; 1170]);
+        pair.server.deliver(pair.now, from, padding);
+    }
+}
+
+/// Sends stream data and returns the number of the last packet that went to `to`.
+fn send_data(pair: &mut WirePair, stream: quinn_proto::StreamId, to: SocketAddr) -> u64 {
+    pair.server
+        .conn()
+        .send_stream(stream)
+        .write(&[0; 100])
+        .unwrap();
+    let sent = sent_to(&pair.server.emit(pair.now), to);
+    packets(sent.last().unwrap())[0].pn
+}
+
+/// An RTT sample belongs to the path its packet was sent on (RFC 9000 §9.4), whichever address the
+/// ACK arrives from.
+#[test]
+fn rtt_sample_goes_to_the_path_its_packet_was_sent_on() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let first = pair.client.addr;
+    let second = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40101));
+    let third = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 3), 40102));
+    let first_rtt = pair.server.conn().rtt();
+    let stream = pair.server.conn().streams().open(Dir::Uni).unwrap();
+    let on_first = send_data(&mut pair, stream, first);
+
+    move_client(&mut pair, &server_cid, second);
+    let unsampled = pair.server.conn().rtt();
+    // Both ACKs arrive within the second path's validation period.
+    pair.now += Duration::from_millis(500);
+    let ack = pair.build_1rtt(&server_cid, &ack_of(&[on_first]));
+    pair.server.deliver(pair.now, second, ack);
+    assert_eq!(
+        pair.server.conn().rtt(),
+        unsampled,
+        "the first path's packet"
+    );
+
+    let on_second = send_data(&mut pair, stream, second);
+    pair.now += Duration::from_millis(50);
+    let ack = pair.build_1rtt(&server_cid, &ack_of(&[on_second, on_first]));
+    pair.server.deliver(pair.now, second, ack);
+    assert_eq!(pair.server.conn().rtt(), Duration::from_millis(50));
+    assert_eq!(
+        pair.server.conn().stats().path.min_rtt,
+        Duration::from_millis(50)
+    );
+
+    // The second path is never validated, so another move releases it.
+    let released = send_data(&mut pair, stream, second);
+    move_client(&mut pair, &server_cid, third);
+    pair.now += Duration::from_millis(5);
+    let ack = pair.build_1rtt(&server_cid, &ack_of(&[released, on_second, on_first]));
+    pair.server.deliver(pair.now, third, ack);
+    assert_eq!(
+        pair.server.conn().rtt(),
+        unsampled,
+        "a released path's packet"
+    );
+
+    // Validation of the third path fails and the first one, which got its sample, returns.
+    pair.now += Duration::from_secs(5);
+    pair.server.emit(pair.now);
+    assert!(pair.server.conn().rtt() > first_rtt + Duration::from_millis(50));
+}
+
+/// The type and packet number of each of a datagram's packets; the mock keys leave both in clear.
+struct SentPacketHeader {
+    long_type: Option<u8>,
+    pn: u64,
+}
+
+fn packets(datagram: &[u8]) -> Vec<SentPacketHeader> {
+    fn read_pn(b: &[u8], len: usize) -> u64 {
+        b[..len].iter().fold(0, |pn, &x| pn << 8 | u64::from(x))
+    }
+    let mut out = Vec::new();
+    let mut rest = datagram;
+    while let Some(&first) = rest.first() {
+        let pn_len = usize::from(first & 0x03) + 1;
+        // The fixed bit is not read: quinn greases it.
+        if first & 0x80 == 0 {
+            out.push(SentPacketHeader {
+                long_type: None,
+                pn: read_pn(&rest[1 + CID_LEN..], pn_len),
+            });
+            break;
+        }
+        let long_type = first >> 4 & 0x03;
+        let mut cursor = &rest[5..];
+        for _ in 0..2 {
+            let len = usize::from(cursor.get_u8());
+            cursor.advance(len);
+        }
+        if long_type == 0 {
+            let token = take_var(&mut cursor).unwrap() as usize;
+            cursor.advance(token);
+        }
+        let len = take_var(&mut cursor).unwrap() as usize;
+        out.push(SentPacketHeader {
+            long_type: Some(long_type),
+            pn: read_pn(cursor, pn_len),
+        });
+        rest = &cursor[len..];
+    }
+    out
+}
+
+fn client_cid_of(initial: &[u8]) -> ConnectionId {
+    let scid_off = 6 + usize::from(initial[5]);
+    let scid_len = usize::from(initial[scid_off]);
+    ConnectionId::new(&initial[scid_off + 1..scid_off + 1 + scid_len])
+}
+
+fn ack_frame(pn: u64) -> Vec<u8> {
+    let mut frame = vec![0x02];
+    for value in [pn, 0, 0, 0] {
+        put_var(&mut frame, value);
+    }
+    frame
+}
+
+/// An ACK frame for `acked`, which is in descending order.
+fn ack_of(acked: &[u64]) -> Vec<u8> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &pn in acked {
+        match ranges.last_mut() {
+            Some((_, low)) if *low == pn + 1 => *low = pn,
+            _ => ranges.push((pn, pn)),
+        }
+    }
+    let (largest, mut low) = ranges[0];
+    let mut frame = vec![0x02];
+    for value in [largest, 0, ranges.len() as u64 - 1, largest - low] {
+        put_var(&mut frame, value);
+    }
+    for &(high, next_low) in &ranges[1..] {
+        put_var(&mut frame, low - high - 2);
+        put_var(&mut frame, high - next_low);
+        low = next_low;
+    }
+    frame
+}
+
+/// A client whose TLS handshake is complete while the server's HANDSHAKE_DONE has not arrived.
+struct Unconfirmed {
+    pair: WirePair,
+    client_cid: ConnectionId,
+    zero_rtt_pn: Option<u64>,
+    stream: StreamId,
+}
+
+fn unconfirmed_client(enable_0rtt: bool) -> Unconfirmed {
+    let latency = Duration::from_millis(20);
+    let mut pair = WirePair::new(enable_0rtt, latency);
+    let mut stream = None;
+    if enable_0rtt {
+        let id = pair.client.conn().streams().open(Dir::Uni).unwrap();
+        pair.client.conn().send_stream(id).write(b"early").unwrap();
+        stream = Some(id);
+    }
+    let first = pair.client.emit(pair.now);
+    let client_cid = client_cid_of(&first[0].1);
+    let zero_rtt_pn = first
+        .iter()
+        .flat_map(|(_, x)| packets(x))
+        .find(|x| x.long_type == Some(1))
+        .map(|x| x.pn);
+
+    pair.now += latency;
+    for (_, datagram) in first {
+        pair.server.deliver(pair.now, pair.client.addr, datagram);
+    }
+    let flight = pair.server.emit(pair.now);
+    pair.now += latency;
+    for (_, datagram) in flight {
+        pair.client.deliver(pair.now, pair.server.addr, datagram);
+    }
+    assert!(!pair.client.conn().is_handshaking());
+    let stream = stream.unwrap_or_else(|| pair.client.conn().streams().open(Dir::Uni).unwrap());
+    pair.client.emit(pair.now);
+    Unconfirmed {
+        pair,
+        client_cid,
+        zero_rtt_pn,
+        stream,
+    }
+}
+
+impl Unconfirmed {
+    /// Writes to the stream and returns the number of the 1-RTT packet that carries it.
+    fn send_data(&mut self) -> u64 {
+        let conn = self.pair.client.conn();
+        conn.send_stream(self.stream).write(&[7; 100]).unwrap();
+        let sent = self.pair.client.emit(self.pair.now);
+        sent.iter()
+            .flat_map(|(_, x)| packets(x))
+            .find(|x| x.long_type.is_none())
+            .expect("a 1-RTT packet")
+            .pn
+    }
+
+    fn receive_from_server(&mut self, frames: &[u8]) {
+        let datagram = self.pair.build_1rtt(&self.client_cid, frames);
+        let from = self.pair.server.addr;
+        self.pair.client.deliver(self.pair.now, from, datagram);
+        assert!(self.pair.client.poll_close_error().is_none());
+        self.pair.client.emit(self.pair.now);
+    }
+
+    /// Runs the client's next timers and returns the long-header types of what it sent, `None` for
+    /// a 1-RTT packet.
+    fn probes(&mut self) -> Vec<Option<u8>> {
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            let Some(next) = self.pair.client.conn().poll_timeout() else {
+                break;
+            };
+            self.pair.now = self.pair.now.max(next);
+            sent.extend(self.pair.client.emit(self.pair.now));
+        }
+        sent.iter()
+            .flat_map(|(_, x)| packets(x))
+            .map(|x| x.long_type)
+            .collect()
+    }
+}
+
+/// Application Data is not probed before the handshake is confirmed (RFC 9002 §6.2.1).
+#[test]
+fn client_application_pto_waits_for_handshake_done() {
+    let mut client = unconfirmed_client(false);
+    client.send_data();
+    let probes = client.probes();
+    assert!(probes.contains(&Some(2)), "Handshake probes: {probes:?}");
+    assert!(!probes.contains(&None), "1-RTT probes: {probes:?}");
+
+    client.receive_from_server(&[0x1e]);
+    let probes = client.probes();
+    assert!(probes.contains(&None), "1-RTT probes: {probes:?}");
+    assert!(!probes.contains(&Some(2)), "Handshake probes: {probes:?}");
+}
+
+/// An ACK of a 1-RTT packet confirms the handshake without HANDSHAKE_DONE (RFC 9001 §4.1.2).
+#[test]
+fn client_one_rtt_ack_confirms_the_handshake() {
+    let mut client = unconfirmed_client(false);
+    let acked = client.send_data();
+    client.send_data();
+    client.receive_from_server(&ack_frame(acked));
+    let probes = client.probes();
+    assert!(probes.contains(&None), "1-RTT probes: {probes:?}");
+    assert!(!probes.contains(&Some(2)), "Handshake probes: {probes:?}");
+}
+
+/// 0-RTT packets share the Application Data number space; acknowledging one confirms nothing.
+#[test]
+fn client_zero_rtt_ack_does_not_confirm_the_handshake() {
+    let mut client = unconfirmed_client(true);
+    let early = client.zero_rtt_pn.expect("a 0-RTT packet");
+    client.send_data();
+    client.receive_from_server(&ack_frame(early));
+    let probes = client.probes();
+    assert!(probes.contains(&Some(2)), "Handshake probes: {probes:?}");
+    assert!(!probes.contains(&None), "1-RTT probes: {probes:?}");
 }

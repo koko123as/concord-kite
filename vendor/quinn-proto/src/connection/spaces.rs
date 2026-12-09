@@ -12,8 +12,8 @@ use tracing::trace;
 use super::assembler::Assembler;
 use crate::{
     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue,
-    connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet,
-    shared::IssuedCid,
+    congestion::DeliveryRecord, connection::StreamsState, crypto::Keys, frame, packet::SpaceId,
+    range_set::ArrayRangeSet, shared::IssuedCid,
 };
 
 pub(super) struct PacketSpace {
@@ -30,9 +30,13 @@ pub(super) struct PacketSpace {
     /// The packet number of the next packet that will be sent, if any. In the Data space, the
     /// packet number stored here is sometimes skipped by [`PacketNumberFilter`] logic.
     pub(super) next_packet_number: u64,
+    /// Concord: in the Data space, packets numbered below this one were sent as 0-RTT.
+    pub(super) first_1rtt_packet_number: u64,
     /// The largest packet number the remote peer acknowledged in an ACK frame.
     pub(super) largest_acked_packet: Option<u64>,
-    pub(super) largest_acked_packet_sent: Instant,
+    /// Concord: the largest acknowledged packet that has a record, and when it was sent. RTT, loss
+    /// and congestion reason from it; an off-path probe has no record (RFC 9000 §9.4).
+    pub(super) largest_recorded_ack: Option<(u64, Instant)>,
     /// The highest-numbered ACK-eliciting packet we've sent
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
@@ -70,7 +74,7 @@ pub(super) struct PacketSpace {
 }
 
 impl PacketSpace {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             crypto: None,
             dedup: Dedup::new(),
@@ -80,8 +84,9 @@ impl PacketSpace {
             pending_acks: PendingAcks::new(),
 
             next_packet_number: 0,
+            first_1rtt_packet_number: 0,
             largest_acked_packet: None,
-            largest_acked_packet_sent: now,
+            largest_recorded_ack: None,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
@@ -312,6 +317,8 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
+    /// Concord: the sending controller's delivery record, boxed for the same reason.
+    pub(super) delivery: Option<Box<DeliveryRecord>>,
 }
 
 /// Retransmittable data queue

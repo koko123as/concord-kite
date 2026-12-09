@@ -17,16 +17,6 @@ use overlapped::Overlapped;
 mod selector;
 pub use selector::Selector;
 
-// Concord: reserved odd IOCP completion keys disjoint from AFD (even) and `NamedPipe` kernel
-// handles (`next_named_pipe_token` explicitly skips all three). `NamedPipe::schedule_event` posts
-// fixed `NAMED_PIPE_EVENT_KEY` with a per-packet `PostedEvent` carrying the full-width user
-// `Token`, so neither `NamedPipe` packet source can ever collide with `CONNECT_EX_KEY`.
-pub(super) const TIMER_KEY: usize = 1;
-#[cfg(feature = "os-ext")]
-pub(super) const NAMED_PIPE_EVENT_KEY: usize = 3;
-#[cfg(feature = "net")]
-pub(super) const CONNECT_EX_KEY: usize = 5;
-
 // Macros must be defined before the modules that use them
 cfg_net! {
     /// Helper macro to execute a system call that returns an `io::Result`.

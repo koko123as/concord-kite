@@ -49,9 +49,6 @@ type nodeConfig struct {
 	// Via sends the node's own traffic through Concord, which dials it through the node's
 	// dialer-proxy.
 	Via bool `json:"via"`
-	// Netmap asks for the tailnet's digest (CTS_EVENT_NETMAP); a host that does not read it
-	// does not pay for it.
-	Netmap bool `json:"netmap"`
 }
 
 type node struct {
@@ -74,17 +71,11 @@ type node struct {
 	pendingLinkChange bool
 	stopping          bool
 	links             sync.WaitGroup
-	linkChanges       atomic.Int64
-	trafficBusy       atomic.Bool
 	// digestDue holds at most one request to read the tailnet again; see netmap.go.
 	digestDue chan struct{}
 	// effectiveDNS is the last DNS configuration installed on dns.Manager.
 	effectiveDNS atomic.Pointer[dns.Config]
-	// Optional local-backend hooks populated only by ctstest harnesses; nil in production.
-	statusReader func(context.Context) (*ipnstate.Status, *ipn.Prefs, error)
-	dnsMgr       *dns.Manager
-	editExitNode func(context.Context, string) error
-	closeBackend func()
+	backend      localBackend
 }
 
 var (
@@ -216,16 +207,43 @@ func (n *node) exitNodeByIP() bool {
 	return !auto
 }
 
-func (n *node) applyExitNodeIP() error {
-	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
-	defer cancel()
-	if n.editExitNode != nil {
-		return n.editExitNode(ctx, n.cfg.ExitNode)
-	}
-	return n.setExitNodeIP(ctx, n.cfg.ExitNode)
+// localBackend is what a node asks of the tailscale server behind it.
+type localBackend interface {
+	status(context.Context) (*ipnstate.Status, error)
+	prefs(context.Context) (*ipn.Prefs, error)
+	setExitNode(context.Context, string) error
+	setExitNodeIP(context.Context, string) error
+	logout(context.Context) error
+	linkChanged()
+	dnsManager() (*dns.Manager, bool)
+	close()
 }
 
-func (n *node) setExitNodeIP(ctx context.Context, exitNode string) error {
+type serverBackend struct{ n *node }
+
+func (b serverBackend) dnsManager() (*dns.Manager, bool) {
+	return b.n.server.Sys().DNSManager.GetOK()
+}
+
+func (b serverBackend) linkChanged() {
+	sys := b.n.server.Sys()
+	if monitor, ok := sys.NetMon.GetOK(); ok {
+		monitor.InjectEvent()
+	}
+	if conn, ok := sys.MagicSock.GetOK(); ok {
+		conn.Rebind()
+		conn.ReSTUN("concord-link-change")
+	}
+}
+
+func (b serverBackend) close() {
+	if b.n.started {
+		_ = b.n.server.Close()
+	}
+}
+
+func (b serverBackend) setExitNodeIP(ctx context.Context, exitNode string) error {
+	n := b.n
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		return err
@@ -392,7 +410,7 @@ func (n *node) run() {
 		return
 	}
 	err := n.server.Start()
-	if err == nil && n.cfg.Netmap {
+	if err == nil {
 		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
 			n.attachDNSConfigHook(manager)
 		}
@@ -419,21 +437,14 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
 		return
 	}
-	notify := ipn.NotifyInitialState
-	if n.cfg.Netmap {
-		notify |= ipn.NotifyPeerChanges
-	}
-	watcher, err := lc.WatchIPNBus(n.ctx, notify)
+	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState|ipn.NotifyPeerChanges)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "watch: "+err.Error())
 		return
 	}
 	defer watcher.Close()
-	if n.cfg.Netmap {
-		n.wg.Add(1)
-		go n.digestLoop()
-	}
-	exitPending := !n.cfg.Netmap && n.exitNodeByIP()
+	n.wg.Add(1)
+	go n.digestLoop(n.startExit())
 	var tracker addrsTracker
 	for {
 		msg, err := watcher.Next()
@@ -458,12 +469,6 @@ func (n *node) run() {
 			n.startLoginInteractive(lc.StartLoginInteractive)
 		}
 		if act.checkAddrs {
-			if exitPending {
-				exitPending = false
-				if err := n.applyExitNodeIP(); err != nil {
-					n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
-				}
-			}
 			v4, v6 := n.server.TailscaleIPs()
 			if addrs, emit := tracker.onAddrs(v4, v6); emit {
 				text, _ := json.Marshal(addrs)
@@ -521,9 +526,9 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		cancel()
 		return refuse("allocating RX ring failed", why, whyLen)
 	}
+	n.via = newVia(cb, g)
 	dial, listenPacket := n.dial, n.listenPacket
 	if cfg.Via {
-		n.via = newVia(cb, g)
 		dial, listenPacket = n.via.dial, n.via.listenPacket
 	}
 	n.server = &tsnet.Server{
@@ -535,6 +540,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		Tun:                  n.tun,
 		SystemDialer:         dial,
 		SystemPacketListener: listenPacket,
+		TailnetDial:          n.via.dialTailnet,
 		ExtraRootCAs:         roots,
 		LookupHook:           n.lookupAddrs,
 		UserLogf: func(format string, args ...any) {
@@ -549,14 +555,12 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	if cfg.StateInMemory {
 		n.server.Store = new(mem.Store)
 	}
+	n.backend = serverBackend{n}
 	id := nextID.Add(1)
 	nodesMu.Lock()
 	nodes[id] = n
 	nodesMu.Unlock()
-	if !startTestNode(n) {
-		n.wg.Add(1)
-		go n.run()
-	}
+	launchNode(n)
 	return C.int64_t(id)
 }
 
@@ -631,6 +635,27 @@ func cts_query_dns(h C.int64_t, id C.uint64_t, query *C.uint8_t, length C.size_t
 	return 0
 }
 
+//export cts_serve_peerapi
+func cts_serve_peerapi(h C.int64_t, conn C.int64_t, remote *C.char, remoteLen C.size_t, local *C.char, localLen C.size_t) C.int32_t {
+	from, fromErr := netip.ParseAddrPort(C.GoStringN(remote, C.int(remoteLen)))
+	to, toErr := netip.ParseAddrPort(C.GoStringN(local, C.int(localLen)))
+	n := lookup(h)
+	if fromErr != nil || toErr != nil || n == nil || !n.gate.enter() {
+		return -1
+	}
+	go func() {
+		defer n.gate.leave()
+		c := &viaConn{viaEnd: n.via.newEnd(conn), remote: viaAddr{"tcp", from.String()}}
+		<-n.startDone
+		if !n.started {
+			c.Close()
+			return
+		}
+		n.server.ServePeerAPI(from, to, c)
+	}()
+	return 0
+}
+
 type queryFunc func(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error)
 
 func (n *node) queryDNS(raw []byte) ([]byte, error) {
@@ -638,19 +663,12 @@ func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	if !n.started {
 		return nil, net.ErrClosed
 	}
-	manager := n.dnsMgr
-	if manager == nil {
-		var ok bool
-		manager, ok = n.server.Sys().DNSManager.GetOK()
-		if !ok {
-			return nil, errors.New("DNS manager not available")
-		}
+	manager, ok := n.backend.dnsManager()
+	if !ok {
+		return nil, errors.New("DNS manager not available")
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
 	defer cancel()
-	if !n.cfg.Netmap {
-		return askResolver(ctx, manager.Query, raw)
-	}
 	return askResolver(ctx, manager.QueryTailnet, raw)
 }
 
@@ -716,15 +734,7 @@ func (n *node) spawnLinkChangeLocked() {
 	n.links.Add(1)
 	go func() {
 		defer n.links.Done()
-		n.linkChanges.Add(1)
-		sys := n.server.Sys()
-		if monitor, ok := sys.NetMon.GetOK(); ok {
-			monitor.InjectEvent()
-		}
-		if conn, ok := sys.MagicSock.GetOK(); ok {
-			conn.Rebind()
-			conn.ReSTUN("concord-link-change")
-		}
+		n.backend.linkChanged()
 	}()
 }
 
@@ -746,11 +756,7 @@ func cts_stop(h C.int64_t) {
 	n.cancel()
 	<-n.startDone
 	n.links.Wait()
-	if n.closeBackend != nil {
-		n.closeBackend()
-	} else if n.started {
-		_ = n.server.Close()
-	}
+	n.backend.close()
 	n.tun.Close()
 	n.wg.Wait()
 	n.gate.close()

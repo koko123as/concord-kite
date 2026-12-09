@@ -25,27 +25,30 @@ mod resources;
 mod route;
 mod trust;
 mod tun;
+mod usage;
 mod views;
 
 pub use concord_config::general::ControllerCors;
+pub use concord_config::net::IpCidr;
 pub use concord_dns::{QueryError, QueryView, QuestionView, RecordView};
 pub use concord_group::{
-    DelayRecord, GroupView, HealthSnapshot, NodeStateView, NodeView, ProxyView, ProxyViews,
-    SelectError, StatusRanges, UrlHealth,
+    DelayRecord, DelayTarget, GroupView, HealthSnapshot, NodeStateView, NodeView, ProxyView,
+    ProxyViews, SelectError, StatusRanges, UrlHealth,
 };
 pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::{
-    Engine, EngineConfig, MitmService, OnCommitted, Outcome, ProfileFile, ProfileSource, Providers,
-    SetupRequest, TunPatch, UpdateRequest,
+    Engine, EngineConfig, LifeTicket, MitmService, OnCommitted, Outcome, ProfileFile,
+    ProfileSource, Providers, SetupRequest, TunPatch, UpdateRequest,
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
-pub use oom::{LifeTicket, WatchdogConfig};
+pub use oom::WatchdogConfig;
 pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;
 #[cfg(unix)]
 pub use tun::{InheritedTun, InheritedTunError};
+pub use usage::{UsageBatch, UsageEntry, UsageMeasure};
 pub use views::*;
 
 pub use concord_tunnel::ExplainFlow;

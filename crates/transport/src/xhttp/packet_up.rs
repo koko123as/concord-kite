@@ -8,39 +8,16 @@ use futures_util::task::AtomicWaker;
 use tokio::io::AsyncWrite;
 use tokio::sync::Notify;
 
-use super::config::Range;
+use super::config::{Draw, Range};
 use super::request::RequestFactory;
 use super::transport::Lease;
 
 #[derive(Default)]
 struct State {
     buf: Vec<u8>,
-    failure: Option<Failure>,
+    failure: Option<Arc<io::Error>>,
     closed: bool,
     posting: bool,
-}
-
-enum Failure {
-    Barred(String),
-    Io(io::ErrorKind, String),
-}
-
-impl Failure {
-    fn from_io(err: io::Error) -> Self {
-        if let Some(concord_common::CoreError::BarredNode(node)) =
-            concord_common::CoreError::of(&err)
-        {
-            return Self::Barred(node.clone());
-        }
-        Self::Io(err.kind(), err.to_string())
-    }
-
-    fn to_io(&self) -> io::Error {
-        match self {
-            Self::Barred(node) => concord_common::CoreError::BarredNode(node.clone()).into(),
-            Self::Io(kind, msg) => io::Error::new(*kind, msg.clone()),
-        }
-    }
 }
 
 struct Shared {
@@ -162,19 +139,18 @@ async fn upload_loop(
         let outcome = match factory.packet_request(&session, seq, &payload) {
             Ok((request, body)) => match transport.fixed(&request, body, &scope).await {
                 Ok(200) => Ok(()),
-                Ok(status) => Err(Failure::Io(
-                    io::ErrorKind::Other,
-                    format!("xhttp packet-up bad status: {status}"),
-                )),
-                Err(err) => Err(Failure::from_io(err)),
+                Ok(status) => Err(io::Error::other(format!(
+                    "xhttp packet-up bad status: {status}"
+                ))),
+                Err(err) => Err(err),
             },
-            Err(err) => Err(Failure::from_io(err)),
+            Err(err) => Err(err),
         };
         seq += 1;
         let mut state = lock(&shared);
         state.posting = false;
         if let Err(failure) = outcome {
-            state.failure = Some(failure);
+            state.failure = Some(Arc::new(failure));
             state.buf.clear();
             drop(state);
             shared.space.wake();
@@ -195,7 +171,7 @@ impl AsyncWrite for PacketUp {
         let shared = &this.shared;
         let mut state = lock(shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failure.to_io()));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         if state.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -229,7 +205,7 @@ impl AsyncWrite for PacketUp {
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let state = lock(&self.shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failure.to_io()));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         Poll::Ready(Ok(()))
     }
@@ -239,7 +215,7 @@ impl AsyncWrite for PacketUp {
         let shared = &this.shared;
         let mut state = lock(shared);
         if let Some(failure) = &state.failure {
-            return Poll::Ready(Err(failure.to_io()));
+            return Poll::Ready(Err(concord_common::shared(failure)));
         }
         state.closed = true;
         if state.buf.is_empty() && !state.posting {
@@ -274,6 +250,13 @@ mod tests {
     use crate::xhttp::transport::Transport;
 
     fn test_packet_up(interval_ms: usize) -> PacketUp {
+        dialing(
+            interval_ms,
+            Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) })),
+        )
+    }
+
+    fn dialing(interval_ms: usize, dial: DialFn) -> PacketUp {
         let opts = XhttpOptions {
             host: "cdn.example.com".into(),
             path: "/xh".into(),
@@ -282,7 +265,6 @@ mod tests {
         };
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
-        let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
         let tasks = concord_common::Tasks::current(Default::default(), Default::default());
         let transport = Lease::owned(Transport::new(false, dial, 0, tasks.clone()));
         PacketUp::start(
@@ -291,10 +273,7 @@ mod tests {
             crate::DialScope::default(),
             "session-1".into(),
             1024,
-            Range {
-                min: interval_ms,
-                max: interval_ms,
-            },
+            Range::new(interval_ms, interval_ms),
             &tasks,
         )
     }
@@ -312,5 +291,30 @@ mod tests {
         assert!(active.launcher.is_some());
         assert_eq!(active.write(b"hi").await.unwrap(), 2);
         assert!(active.launcher.is_none());
+    }
+
+    fn rejected() -> io::Error {
+        concord_common::CoreError::Rejected("REJECT".into()).into()
+    }
+
+    #[tokio::test]
+    async fn an_upload_concord_rejected_stays_its_own_on_every_later_call() {
+        let direct: DialFn = Arc::new(|| Box::pin(async { Err(rejected()) }));
+        let nested: DialFn = Arc::new(|| {
+            Box::pin(async { Err(concord_common::error::context(rejected(), "upload")) })
+        });
+        for dial in [direct, nested] {
+            let mut up = dialing(1, dial);
+            assert_eq!(up.write(b"hi").await.unwrap(), 2);
+            let first = tokio::time::timeout(Duration::from_secs(5), up.shutdown())
+                .await
+                .expect("packet-up shutdown timed out")
+                .unwrap_err();
+            let again = up.flush().await.unwrap_err();
+            for err in [first, again] {
+                assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+                assert!(!concord_common::is_refused(&err), "{err}");
+            }
+        }
     }
 }

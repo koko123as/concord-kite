@@ -1,9 +1,9 @@
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, fchown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::Path;
 
 use super::ReplaceError;
@@ -23,11 +23,54 @@ impl Owner {
     }
 }
 
+/// The home directory, held from construction: validation judges this open directory and every
+/// operation starts from it, so renaming or replacing its path redirects nothing.
+#[derive(Debug)]
+pub struct Root {
+    pub owner: Owner,
+    dir: Option<File>,
+}
+
+impl Root {
+    pub fn open(path: &Path, owner: Owner) -> Self {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)
+            .ok();
+        Self { owner, dir }
+    }
+
+    pub fn dir(&self) -> io::Result<&File> {
+        self.dir
+            .as_ref()
+            .ok_or_else(|| super::invalid("the home directory could not be opened"))
+    }
+
+    pub(super) fn identity(&self) -> Option<(u64, u64)> {
+        let meta = self.dir.as_ref()?.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+}
+
+impl PartialEq for Root {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.identity() == other.identity()
+    }
+}
+
+impl Eq for Root {}
+
 fn name_of(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
-fn openat(dir: BorrowedFd<'_>, name: &OsStr, flags: libc::c_int, mode: u32) -> io::Result<OwnedFd> {
+pub(super) fn openat(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    flags: libc::c_int,
+    mode: u32,
+) -> io::Result<OwnedFd> {
     let name = name_of(name)?;
     // SAFETY: `dir` is open, `name` is NUL-terminated, and a returned descriptor is owned here.
     unsafe {
@@ -69,37 +112,22 @@ fn unlinkat(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 }
 
 fn renameat(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    renameat_between(dir, from, dir, to)
-}
-
-fn renameat_between(
-    from_dir: BorrowedFd<'_>,
-    from: &OsStr,
-    to_dir: BorrowedFd<'_>,
-    to: &OsStr,
-) -> io::Result<()> {
     let (from, to) = (name_of(from)?, name_of(to)?);
-    // SAFETY: `from_dir` and `to_dir` are open directory descriptors and both names are NUL-terminated.
-    cvt(unsafe {
-        libc::renameat(
-            from_dir.as_raw_fd(),
-            from.as_ptr(),
-            to_dir.as_raw_fd(),
-            to.as_ptr(),
-        )
-    })
+    // SAFETY: `dir` is an open directory descriptor and both names are NUL-terminated.
+    cvt(unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) })
 }
 
 /// Opens each component relative to its parent without following a symlink, so
 /// swapping a directory for a link after the path was checked cannot redirect it.
-pub fn open_dir(base: &Path, names: &[OsString], create: Option<Owner>) -> io::Result<OwnedFd> {
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(base)?;
-    let mut dir = OwnedFd::from(root);
+pub fn open_dir(
+    base: BorrowedFd<'_>,
+    names: &[OsString],
+    create: Option<Owner>,
+) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    // A duplicate would share the held descriptor's listing position.
+    let mut dir = openat(base, OsStr::new("."), flags, 0)?;
     for name in names {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
         dir = match openat(dir.as_fd(), name, flags, 0) {
             Ok(next) => next,
             Err(err) if err.kind() == io::ErrorKind::NotFound && create.is_some() => {
@@ -136,7 +164,6 @@ fn sync_dir(dir: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 fn verify_modifiable_regular(file: &File, owner: Owner) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner.uid {
         return Err(io::Error::new(
@@ -147,78 +174,35 @@ fn verify_modifiable_regular(file: &File, owner: Owner) -> io::Result<()> {
     Ok(())
 }
 
-pub fn sync_dir_path(base: &Path, names: &[OsString]) -> io::Result<()> {
-    let dir = open_dir(base, names, None)?;
-    sync_dir(dir.as_fd())
-}
-
-pub fn create_new_file(base: &Path, names: &[OsString], owner: Owner) -> io::Result<File> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, Some(owner))?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let file = File::from(openat(dir.as_fd(), name, flags, 0o600)?);
-    if let Err(err) = fchown(&file, Some(owner.uid), Some(owner.gid)) {
-        drop(file);
-        let _ = unlinkat(dir.as_fd(), name);
-        return Err(err);
-    }
-    Ok(file)
-}
-
-pub fn rename_file(
-    from_base: &Path,
-    from_names: &[OsString],
-    to_base: &Path,
-    to_names: &[OsString],
-    owner: Owner,
-) -> io::Result<()> {
-    let (from_parents, from_name) = split_name(from_names)?;
-    let (to_parents, to_name) = split_name(to_names)?;
-    let from_dir = open_dir(from_base, from_parents, None)?;
-    let to_dir = open_dir(to_base, to_parents, Some(owner))?;
-    renameat_between(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
+pub(super) fn create_new(dir: BorrowedFd<'_>, name: &OsStr, owner_only: bool) -> io::Result<File> {
+    let mode = if owner_only { 0o600 } else { 0o644 };
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    openat(dir, name, flags, mode).map(File::from)
 }
 
 pub fn write_file(
-    base: &Path,
+    base: BorrowedFd<'_>,
     names: &[OsString],
     temp: &OsStr,
     owner: Owner,
+    owner_only: bool,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), ReplaceError> {
     let kept = ReplaceError::Kept;
     let (parents, name) = split_name(names).map_err(kept)?;
     let dir = open_dir(base, parents, Some(owner)).map_err(kept)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let mut file = File::from(openat(dir.as_fd(), temp, flags, 0o644).map_err(kept)?);
+    let mut file = create_new(dir.as_fd(), temp, owner_only).map_err(kept)?;
     let renamed = (|| {
         fchown(&file, Some(owner.uid), Some(owner.gid))?;
+        if owner_only {
+            super::plain::owner_only(&file)?;
+        }
         fill(&mut file)?;
         file.sync_all()?;
         renameat(dir.as_fd(), temp, name)
     })();
     let discard = || drop(unlinkat(dir.as_fd(), temp));
     super::settle(renamed, discard, || sync_dir(dir.as_fd()))
-}
-
-pub fn append_file(base: &Path, names: &[OsString], owner: Owner, bytes: &[u8]) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let mut file = File::from(openat(dir.as_fd(), name, flags, 0)?);
-    verify_modifiable_regular(&file, owner)?;
-    file.write_all(bytes)?;
-    file.sync_data()
-}
-
-pub fn truncate_file(base: &Path, names: &[OsString], owner: Owner, len: u64) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = File::from(openat(dir.as_fd(), name, flags, 0)?);
-    verify_modifiable_regular(&file, owner)?;
-    file.set_len(len)?;
-    file.sync_data()
 }
 
 pub(super) fn clear_nonblock(file: &File) -> io::Result<()> {
@@ -237,33 +221,7 @@ pub(super) fn clear_nonblock(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open_read(base: &Path, names: &[OsString]) -> io::Result<File> {
-    use std::os::unix::fs::MetadataExt;
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = File::from(openat(dir.as_fd(), name, flags, 0)?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "not a regular single-link file",
-        ));
-    }
-    clear_nonblock(&file)?;
-    Ok(file)
-}
-
-pub fn read_file(base: &Path, names: &[OsString]) -> io::Result<Vec<u8>> {
-    let mut file = open_read(base, names)?;
-    let meta = file.metadata()?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-pub fn open_read_entry(base: &Path, names: &[OsString]) -> io::Result<super::HomeEntry> {
-    use std::os::unix::fs::MetadataExt;
+pub fn open_read_entry(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<super::HomeEntry> {
     let file = if names.is_empty() {
         File::from(open_dir(base, &[], None)?)
     } else {
@@ -290,13 +248,13 @@ pub fn open_read_entry(base: &Path, names: &[OsString]) -> io::Result<super::Hom
     Ok(super::HomeEntry::File { file, meta })
 }
 
-pub fn remove_file(base: &Path, names: &[OsString]) -> io::Result<()> {
+pub fn remove_file(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
     let (parents, name) = split_name(names)?;
     let dir = open_dir(base, parents, None)?;
     unlinkat(dir.as_fd(), name)
 }
 
-pub fn remove_dir(base: &Path, names: &[OsString]) -> io::Result<()> {
+pub fn remove_dir(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
     let (parents, name) = split_name(names)?;
     let dir = open_dir(base, parents, None)?;
     unlinkat_flags(dir.as_fd(), name, libc::AT_REMOVEDIR)
@@ -328,6 +286,17 @@ fn clear_errno() {
     compile_error!("clear_errno is not implemented for this Unix target");
 }
 
+/// The file type and owner of an entry, not following a link.
+pub(super) fn stat_at(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<(libc::mode_t, u32)> {
+    let name = name_of(name)?;
+    // SAFETY: `libc::stat` is a plain-old-data C struct.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `dir` is open, `name` is NUL-terminated, and `st` is writable.
+    cvt(unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, flags) })?;
+    Ok((st.st_mode as libc::mode_t & libc::S_IFMT, st.st_uid))
+}
+
 pub(super) struct DirStream(*mut libc::DIR);
 
 // SAFETY: `DirStream` holds exclusive ownership of a POSIX `DIR*` stream handle (closed in
@@ -335,7 +304,7 @@ pub(super) struct DirStream(*mut libc::DIR);
 unsafe impl Send for DirStream {}
 
 impl DirStream {
-    fn open(dir_fd: OwnedFd) -> io::Result<Self> {
+    pub(super) fn open(dir_fd: OwnedFd) -> io::Result<Self> {
         let raw_fd = dir_fd.into_raw_fd();
         // SAFETY: `raw_fd` is an open directory fd; on success `DirStream` owns and closes it.
         let ptr = unsafe { libc::fdopendir(raw_fd) };
@@ -350,7 +319,7 @@ impl DirStream {
         Ok(Self(ptr))
     }
 
-    fn as_fd(&self) -> BorrowedFd<'_> {
+    pub(super) fn as_fd(&self) -> BorrowedFd<'_> {
         // SAFETY: `self.0` is a live `DIR*` whose underlying fd remains open while `self` lives.
         let raw = unsafe { libc::dirfd(self.0) };
         // SAFETY: `raw` is owned by `self.0` for the borrow lifetime.
@@ -379,26 +348,9 @@ impl DirStream {
             // SAFETY: `entry` is non-null and points to a valid `dirent`.
             let d_type = unsafe { (*entry).d_type };
             let name = OsStr::from_bytes(bytes).to_os_string();
-            let is_dir = if d_type == libc::DT_DIR {
-                true
-            } else if d_type == libc::DT_UNKNOWN {
-                let cname = name_of(&name)?;
-                let mut st: libc::stat =
-                    // SAFETY: `libc::stat` is a plain-old-data C struct.
-                    unsafe { std::mem::zeroed() };
-                // SAFETY: `dir_fd` is open, `cname` is NUL-terminated, and `st` is writable.
-                let rc = unsafe {
-                    libc::fstatat(
-                        dir_fd.as_raw_fd(),
-                        cname.as_ptr(),
-                        &mut st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                };
-                rc == 0 && (st.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR
-            } else {
-                false
-            };
+            let is_dir = d_type == libc::DT_DIR
+                || d_type == libc::DT_UNKNOWN
+                    && stat_at(dir_fd, &name).is_ok_and(|(kind, _)| kind == libc::S_IFDIR);
             entries.push((name, is_dir));
         }
         Ok(entries)
@@ -424,7 +376,7 @@ struct DirFrame {
     children: Vec<OsString>,
 }
 
-pub fn remove_dir_all(base: &Path, names: &[OsString]) -> io::Result<()> {
+pub fn remove_dir_all(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
     let (parents, name) = split_name(names)?;
     let parent = match open_dir(base, parents, None) {
         Ok(dir) => dir,
@@ -490,7 +442,7 @@ pub fn remove_dir_all(base: &Path, names: &[OsString]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn touch_file(base: &Path, names: &[OsString], owner: Owner) -> io::Result<()> {
+pub fn touch_file(base: BorrowedFd<'_>, names: &[OsString], owner: Owner) -> io::Result<()> {
     let (parents, name) = split_name(names)?;
     let dir = open_dir(base, parents, None)?;
     let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -500,14 +452,13 @@ pub fn touch_file(base: &Path, names: &[OsString], owner: Owner) -> io::Result<(
 }
 
 pub fn create_temp_file(
-    base: &Path,
+    base: BorrowedFd<'_>,
     names: &[OsString],
     temp: &OsStr,
     owner: Owner,
 ) -> io::Result<File> {
     let dir = open_dir(base, names, Some(owner))?;
-    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let file = File::from(openat(dir.as_fd(), temp, flags, 0o600)?);
+    let file = create_new(dir.as_fd(), temp, true)?;
     let ready = (|| {
         fchown(&file, Some(owner.uid), Some(owner.gid))?;
         unlinkat(dir.as_fd(), temp)
@@ -521,6 +472,7 @@ pub fn create_temp_file(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::{MetadataExt, symlink};
 
     use super::*;
@@ -530,6 +482,10 @@ mod tests {
         // SAFETY: these calls take no arguments and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         Owner { uid, gid }
+    }
+
+    fn held(dir: &tempfile::TempDir) -> File {
+        File::open(dir.path()).unwrap()
     }
 
     fn names(parts: &[&str]) -> Vec<OsString> {
@@ -573,6 +529,33 @@ mod tests {
     }
 
     #[test]
+    fn a_root_replaced_after_validation_redirects_nothing() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = parent.path().join("home");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("config"), "mine").unwrap();
+        std::fs::write(outside.path().join("config"), "theirs").unwrap();
+        let owner = current();
+        let mut home = HomeDir::with_owner(&root, owner.uid, owner.gid);
+        home.validate_root().unwrap();
+
+        let moved = parent.path().join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        symlink(outside.path(), &root).unwrap();
+
+        assert_eq!(home.read("config").unwrap(), b"mine");
+        home.write_atomic("written", b"x").unwrap();
+        home.remove_file("config").unwrap();
+        assert!(moved.join("written").exists() && !moved.join("config").exists());
+        assert!(!outside.path().join("written").exists());
+        assert!(outside.path().join("config").exists());
+
+        let reopened = HomeDir::with_owner(&root, owner.uid, owner.gid);
+        assert!(!home.same_access(&reopened));
+    }
+
+    #[test]
     fn a_directory_swapped_for_a_symlink_is_not_followed() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -580,15 +563,16 @@ mod tests {
 
         let temp = OsString::from(".t.tmp");
         let written = write_file(
-            dir.path(),
+            held(&dir).as_fd(),
             &names(&["profiles", "x"]),
             &temp,
             current(),
+            false,
             |_| Ok(()),
         );
         assert!(written.is_err());
-        assert!(read_file(dir.path(), &names(&["profiles", "x"])).is_err());
-        assert!(open_dir(dir.path(), &names(&["profiles"]), Some(current())).is_err());
+        assert!(open_read_entry(held(&dir).as_fd(), &names(&["profiles", "x"])).is_err());
+        assert!(open_dir(held(&dir).as_fd(), &names(&["profiles"]), Some(current())).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -601,9 +585,14 @@ mod tests {
 
         let owner = current();
         let temp = OsString::from(".c.tmp");
-        write_file(dir.path(), &names(&["config.yaml"]), &temp, owner, |file| {
-            io::Write::write_all(file, b"new")
-        })
+        write_file(
+            held(&dir).as_fd(),
+            &names(&["config.yaml"]),
+            &temp,
+            owner,
+            false,
+            |file| io::Write::write_all(file, b"new"),
+        )
         .unwrap();
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
@@ -625,68 +614,33 @@ mod tests {
         std::fs::write(dir.path().join("regular"), "r").unwrap();
         std::fs::hard_link(dir.path().join("secret"), dir.path().join("alias")).unwrap();
         symlink(dir.path().join("secret"), dir.path().join("soft")).unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
         let fifo = CString::new(dir.path().join("pipe").as_os_str().as_bytes()).unwrap();
         // SAFETY: `fifo` is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
 
-        assert_eq!(read_file(dir.path(), &names(&["regular"])).unwrap(), b"r");
-        let link_err = read_file(dir.path(), &names(&["alias"]))
-            .expect_err("hard link read must be rejected when elevated");
-        assert_eq!(link_err.kind(), io::ErrorKind::PermissionDenied);
+        let owner = current();
+        let home = HomeDir::with_owner(dir.path(), owner.uid, owner.gid);
+        assert_eq!(home.read("regular").unwrap(), b"r");
         assert_eq!(
-            open_read_entry(dir.path(), &names(&["alias"]))
+            open_read_entry(held(&dir).as_fd(), &names(&["alias"]))
                 .err()
                 .expect("hard link open_read_entry must be rejected")
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        for name in ["soft", "pipe"] {
-            assert!(read_file(dir.path(), &names(&[name])).is_err(), "{name}");
+        assert!(home.open_read("soft").is_err());
+        for name in ["alias", "pipe", "folder", ""] {
+            let err = home.open_read(name).expect_err(name);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{name}");
         }
-    }
-
-    #[test]
-    fn append_and_truncate_refuse_hard_links_and_keep_target_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, "precious").unwrap();
-        std::fs::hard_link(&victim, dir.path().join("cache")).unwrap();
-
-        let owner = current();
-        let append_err = append_file(dir.path(), &names(&["cache"]), owner, b"injected")
-            .expect_err("hard link append must be rejected");
-        assert_eq!(append_err.kind(), io::ErrorKind::PermissionDenied);
-
-        let trunc_err = truncate_file(dir.path(), &names(&["cache"]), owner, 0)
-            .expect_err("hard link truncate must be rejected");
-        assert_eq!(trunc_err.kind(), io::ErrorKind::PermissionDenied);
-
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-    }
-
-    #[test]
-    fn append_and_truncate_refuse_foreign_uid_and_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("owned");
-        std::fs::write(&file, "precious").unwrap();
-        symlink(&file, dir.path().join("soft")).unwrap();
-
-        let owner = current();
-        let foreign = Owner {
-            uid: owner.uid.wrapping_add(1),
-            gid: owner.gid,
-        };
-        let append_uid_err = append_file(dir.path(), &names(&["owned"]), foreign, b"injected")
-            .expect_err("foreign uid append must be rejected");
-        assert_eq!(append_uid_err.kind(), io::ErrorKind::PermissionDenied);
-
-        let trunc_uid_err = truncate_file(dir.path(), &names(&["owned"]), foreign, 0)
-            .expect_err("foreign uid truncate must be rejected");
-        assert_eq!(trunc_uid_err.kind(), io::ErrorKind::PermissionDenied);
-
-        assert!(append_file(dir.path(), &names(&["soft"]), owner, b"injected").is_err());
-        assert!(truncate_file(dir.path(), &names(&["soft"]), owner, 0).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
+        for name in ["folder", ""] {
+            assert_eq!(
+                home.open_read(name).unwrap_err().to_string(),
+                "not a regular file",
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -721,20 +675,20 @@ mod tests {
             gid: owner.gid,
         };
 
-        let link_err = touch_file(dir.path(), &names(&["linked"]), owner)
+        let link_err = touch_file(held(&dir).as_fd(), &names(&["linked"]), owner)
             .expect_err("hard link touch must be rejected");
         assert_eq!(link_err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::metadata(&victim).unwrap().modified().unwrap(), old);
 
-        let uid_err = touch_file(dir.path(), &names(&["owned"]), foreign)
+        let uid_err = touch_file(held(&dir).as_fd(), &names(&["owned"]), foreign)
             .expect_err("foreign uid touch must be rejected");
         assert_eq!(uid_err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::metadata(&owned).unwrap().modified().unwrap(), old);
 
-        assert!(touch_file(dir.path(), &names(&["soft"]), owner).is_err());
+        assert!(touch_file(held(&dir).as_fd(), &names(&["soft"]), owner).is_err());
         assert_eq!(std::fs::metadata(&owned).unwrap().modified().unwrap(), old);
 
-        touch_file(dir.path(), &names(&["owned"]), owner).unwrap();
+        touch_file(held(&dir).as_fd(), &names(&["owned"]), owner).unwrap();
         assert!(std::fs::metadata(&owned).unwrap().modified().unwrap() > old);
     }
 
@@ -748,11 +702,11 @@ mod tests {
 
         let owner = current();
         let temp = OsString::from(".spill.tmp");
-        assert!(create_temp_file(dir.path(), &names(&["escape"]), &temp, owner).is_err());
+        assert!(create_temp_file(held(&dir).as_fd(), &names(&["escape"]), &temp, owner).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 
-        let mut file =
-            create_temp_file(dir.path(), &names(&["sub"]), &temp, owner).expect("create temp");
+        let mut file = create_temp_file(held(&dir).as_fd(), &names(&["sub"]), &temp, owner)
+            .expect("create temp");
         assert_eq!(
             std::fs::read_dir(dir.path().join("sub")).unwrap().count(),
             0
@@ -776,8 +730,10 @@ mod tests {
         std::fs::create_dir(dir.path().join("profiles")).unwrap();
         symlink(outside.path(), dir.path().join("profiles/providers")).unwrap();
 
-        assert!(remove_dir_all(dir.path(), &names(&["profiles", "providers", "3"])).is_err());
-        assert!(remove_dir(dir.path(), &names(&["profiles", "providers", "3"])).is_err());
+        assert!(
+            remove_dir_all(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err()
+        );
+        assert!(remove_dir(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
         let real_tree = dir.path().join("cleanme");
@@ -785,12 +741,12 @@ mod tests {
         std::fs::write(real_tree.join("nested/a"), "gone").unwrap();
         symlink(outside.path(), real_tree.join("escape")).unwrap();
 
-        remove_dir_all(dir.path(), &names(&["cleanme"])).unwrap();
+        remove_dir_all(held(&dir).as_fd(), &names(&["cleanme"])).unwrap();
         assert!(!real_tree.exists());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
         std::fs::create_dir(dir.path().join("empty")).unwrap();
-        remove_dir(dir.path(), &names(&["empty"])).unwrap();
+        remove_dir(held(&dir).as_fd(), &names(&["empty"])).unwrap();
         assert!(!dir.path().join("empty").exists());
     }
 }

@@ -79,22 +79,17 @@ fn encode_message(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-enum GunPending {
-    Idle,
-    Owned(OwnedDrain),
-    Scalar,
-}
-
 struct GunWrite {
     out: Outgoing,
-    pending: GunPending,
+    /// A message passed down in the caller's buffer; an encoded one waits in `out`.
+    owned: OwnedDrain,
 }
 
 impl GunWrite {
     fn new() -> Self {
         GunWrite {
             out: Outgoing::new(),
-            pending: GunPending::Idle,
+            owned: OwnedDrain::default(),
         }
     }
 
@@ -109,27 +104,12 @@ impl GunWrite {
         ) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<()>> {
         self.out.check_state()?;
-        match &mut self.pending {
-            GunPending::Idle => Poll::Ready(Ok(())),
-            GunPending::Scalar => {
-                ready!(self.out.poll_drain(io, cx))?;
-                self.pending = GunPending::Idle;
-                Poll::Ready(Ok(()))
-            }
-            GunPending::Owned(owned) => {
-                match owned.poll_drain(|buffer| write_owned(io, cx, buffer)) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(())) => {
-                        self.pending = GunPending::Idle;
-                        Poll::Ready(Ok(()))
-                    }
-                    Poll::Ready(Err(err)) => {
-                        self.pending = GunPending::Idle;
-                        Poll::Ready(Err(self.out.fail(err)))
-                    }
-                }
-            }
+        let sent = self.owned.poll_drain(|buffer| write_owned(io, cx, buffer));
+        if let Err(err) = ready!(sent) {
+            self.owned = OwnedDrain::default();
+            return Poll::Ready(Err(self.out.fail(err)));
         }
+        self.out.poll_drain(io, cx)
     }
 
     fn poll_write_with<W: AsyncWrite + Unpin + ?Sized>(
@@ -145,13 +125,8 @@ impl GunWrite {
         }
         ready!(self.poll_drain_pending(io, cx, write_owned))?;
         let max_payload = usize::try_from(u32::MAX - 6).unwrap_or(usize::MAX);
-        let res = self
-            .out
-            .poll_write_record(io, cx, data, max_payload, encode_message);
-        if !self.out.is_empty() {
-            self.pending = GunPending::Scalar;
-        }
-        res
+        self.out
+            .poll_write_record(io, cx, data, max_payload, encode_message)
     }
 }
 
@@ -266,9 +241,7 @@ impl<S: Stream> Stream for GunStream<S> {
                 *byte |= 0x80;
             }
         }
-        let mut owned = OwnedDrain::default();
-        owned.start(buffer);
-        self.write.pending = GunPending::Owned(owned);
+        self.write.owned.start(buffer);
         if let Poll::Ready(Err(error)) = self.poll_pending(cx) {
             self.write.out.defer_error(error);
         }
@@ -812,6 +785,40 @@ mod tests {
             "expected BrokenPipe, got {flush:?}"
         );
         assert_eq!(sender.io.0.written, partial);
+    }
+
+    #[test]
+    fn an_owned_message_that_fails_after_waiting_ends_the_writer() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut sender = GunStream {
+            io: GateStream(crate::outgoing::GateWriter::new(6)),
+            read: Read::header(),
+            write: GunWrite::new(),
+        };
+        let options =
+            ReadBufferOptions::for_copy(Default::default(), sender.write_requirements()).unwrap();
+        let mut buffer = options.take_for_read(10, 0).unwrap();
+        buffer.spare_mut()[..10].copy_from_slice(b"FIRST-LONG");
+        buffer.advance(10).unwrap();
+        let first = sender.poll_write_buffer(&mut cx, &mut buffer);
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+
+        sender.io.0.write_err = Some(io::ErrorKind::ConnectionReset);
+        let flush = Pin::new(&mut sender).poll_flush(&mut cx);
+        assert!(
+            matches!(flush, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset),
+            "got {flush:?}"
+        );
+
+        sender.io.0.write_err = None;
+        sender.io.0.budget = usize::MAX;
+        let after = Pin::new(&mut sender).poll_write(&mut cx, b"SECOND");
+        assert!(
+            matches!(after, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "got {after:?}"
+        );
+        assert_eq!(sender.io.0.written.len(), 6);
     }
 
     #[tokio::test]

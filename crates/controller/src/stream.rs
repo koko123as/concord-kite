@@ -1,31 +1,27 @@
 //! The pushed routes: newline-separated JSON over a chunked response, or one JSON
 //! text message per value over a WebSocket, as mihomo writes both.
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use concord_api::{Control, ControlService, Delivery, EventStream};
-use concord_common::Tasks;
-use concord_proto::types::{
-    ConnectionInfo, ConnectionWatchParams, Empty, LogLevel, LogWatchParams, Traffic,
-    TrafficWatchParams,
-};
+use concord_common::{ConnRecord, Tasks};
+use concord_proto::types::{Empty, LogLevel, LogWatchParams, Traffic, TrafficWatchParams};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json::json;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::{Message, Role};
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 
 use crate::http::{Body, is_websocket};
 use crate::shapes;
@@ -34,6 +30,13 @@ pub type Frames = BoxStream<'static, String>;
 
 /// mihomo's tickers for `/traffic`, `/memory` and the default `/connections` interval.
 const TICK: Duration = Duration::from_secs(1);
+
+/// A shorter `/connections` interval is raised to this; each frame is the whole table.
+const MIN_CONNECTIONS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A dashboard's messages are read only to see it close, and a frame's buffer is reserved from
+/// the length its header declares.
+const WS_READ_LIMIT: usize = 4096;
 
 fn encode_json(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
@@ -54,18 +57,21 @@ pub fn respond(request: Request<Incoming>, frames: Frames, sessions: &Tasks) -> 
         );
         return response;
     }
-    let Some(accept) = accept_key(&request) else {
-        return crate::http::error(
-            StatusCode::BAD_REQUEST,
-            "handshake error: bad Sec-WebSocket-Key header",
-        );
+    let accept = match handshake(request.headers()) {
+        Ok(accept) => accept,
+        Err(fault) => return refusal(fault),
     };
     sessions.spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(request).await else {
             return;
         };
+        let config = WebSocketConfig::default()
+            .read_buffer_size(WS_READ_LIMIT)
+            .max_message_size(Some(WS_READ_LIMIT))
+            .max_frame_size(Some(WS_READ_LIMIT));
         let socket =
-            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
         pump(socket, frames).await;
     });
     let mut response = crate::http::empty(StatusCode::SWITCHING_PROTOCOLS);
@@ -78,13 +84,42 @@ pub fn respond(request: Request<Incoming>, frames: Frames, sessions: &Tasks) -> 
     response
 }
 
-fn accept_key(request: &Request<Incoming>) -> Option<String> {
-    let headers = request.headers();
-    let key = headers.get(header::SEC_WEBSOCKET_KEY)?;
-    let version_ok = headers
-        .get(header::SEC_WEBSOCKET_VERSION)
-        .is_some_and(|version| version == "13");
-    (key.len() == 24 && version_ok).then(|| derive_accept_key(key.as_bytes()))
+/// `common.go:55-103`, past the `Upgrade` header `is_websocket` read: the accept key, or the
+/// refusal's status and the header at fault.
+fn handshake(headers: &HeaderMap) -> Result<String, (StatusCode, &'static str)> {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|value: &HeaderValue| value.to_str().ok())
+    };
+    let upgrades = text(header::CONNECTION)
+        .is_some_and(|value| value.to_ascii_lowercase().contains("upgrade"));
+    if !upgrades {
+        return Err((StatusCode::BAD_REQUEST, "Connection"));
+    }
+    let Some(key) = headers
+        .get(header::SEC_WEBSOCKET_KEY)
+        .filter(|key| key.len() == 24)
+    else {
+        return Err((StatusCode::BAD_REQUEST, "Sec-WebSocket-Key"));
+    };
+    let version = headers.get(header::SEC_WEBSOCKET_VERSION);
+    match version.map(HeaderValue::as_bytes) {
+        Some(b"13") => Ok(derive_accept_key(key.as_bytes())),
+        None | Some(b"") => Err((StatusCode::BAD_REQUEST, "Sec-WebSocket-Version")),
+        Some(_) => Err((StatusCode::UPGRADE_REQUIRED, "Sec-WebSocket-Version")),
+    }
+}
+
+fn refusal((status, header): (StatusCode, &str)) -> Response<Body> {
+    let mut response = crate::http::error(status, &format!("handshake error: bad {header} header"));
+    if status == StatusCode::UPGRADE_REQUIRED {
+        let version = HeaderValue::from_static("13");
+        response
+            .headers_mut()
+            .insert(header::SEC_WEBSOCKET_VERSION, version);
+    }
+    response
 }
 
 /// Ends when the frames end, the client closes, or a write fails.
@@ -193,122 +228,20 @@ pub async fn logs(control: &Arc<Control>, level: LogLevel, structured: bool) -> 
     }
 }
 
-/// The connection table as a session sees it: a snapshot, then deltas applied
-/// in order. A resync takes a fresh snapshot.
-pub struct Table {
-    control: Arc<Control>,
-    open: BTreeMap<u64, ConnectionInfo>,
-    deltas: Option<EventStream<concord_proto::types::ConnectionDelta>>,
-}
-
-impl Table {
-    pub fn new(control: Arc<Control>) -> Self {
-        Table {
-            control,
-            open: BTreeMap::new(),
-            deltas: None,
-        }
-    }
-
-    async fn subscribe(&mut self) {
-        self.open.clear();
-        self.deltas = None;
-        let params = ConnectionWatchParams {
-            counters: Some(true),
-            ..Default::default()
-        };
-        if let Ok(subscription) = self.control.connection_watch(params).await {
-            for info in subscription
-                .snapshot
-                .into_iter()
-                .flat_map(|snapshot| snapshot.connections)
-            {
-                self.open.insert(info.id, info);
-            }
-            self.deltas = Some(subscription.events);
-        }
-    }
-
-    /// Applies what has arrived without waiting for more.
-    async fn catch_up(&mut self) {
-        if self.deltas.is_none() {
-            self.subscribe().await;
-        }
-        loop {
-            let Some(deltas) = self.deltas.as_mut() else {
-                return;
-            };
-            let Some(delivery) = futures_util::FutureExt::now_or_never(deltas.next()) else {
-                return;
-            };
-            match delivery {
-                Some(Delivery::Event { data, .. }) => {
-                    for info in data.opened {
-                        self.open.insert(info.id, info);
-                    }
-                    for counter in data.counters {
-                        if let Some(info) = self.open.get_mut(&counter.id) {
-                            info.upload = counter.upload;
-                            info.download = counter.download;
-                        }
-                    }
-                    for id in data.closed {
-                        self.open.remove(&id);
-                    }
-                }
-                Some(Delivery::Resync) | None => {
-                    self.subscribe().await;
-                    return;
-                }
-            }
-        }
-    }
-
-    pub async fn snapshot(&mut self) -> String {
-        self.catch_up().await;
-        let (upload, download, memory) = snapshot_totals(&self.control).await;
-        encode_json(&shapes::snapshot(
-            self.open.values(),
-            upload,
-            download,
-            memory,
-        ))
-    }
-}
-
-pub struct ClashSnapshot {
-    connections: Vec<ConnectionInfo>,
-    upload_total: i64,
-    download_total: i64,
-    memory: u64,
-}
-
-impl Serialize for ClashSnapshot {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        shapes::snapshot(
-            self.connections.iter(),
-            self.upload_total,
-            self.download_total,
-            self.memory,
-        )
-        .serialize(serializer)
-    }
-}
-
-pub async fn connection_snapshot(control: &Arc<Control>) -> ClashSnapshot {
-    let mut connections = control.connection_snapshot().connections;
+pub async fn connection_snapshot(control: &Arc<Control>) -> shapes::Snapshot {
+    let mut connections = control.connection_records();
     sort_connections(&mut connections);
     let (upload_total, download_total, memory) = snapshot_totals(control).await;
-    ClashSnapshot {
-        connections,
-        upload_total,
+    shapes::Snapshot {
         download_total,
+        upload_total,
+        connections,
         memory,
     }
 }
 
-fn sort_connections(list: &mut [ConnectionInfo]) {
-    list.sort_unstable_by_key(|info| info.id);
+fn sort_connections(list: &mut [Arc<ConnRecord>]) {
+    list.sort_unstable_by_key(|record| record.seq);
 }
 
 async fn snapshot_totals(control: &Arc<Control>) -> (i64, i64, u64) {
@@ -320,61 +253,35 @@ async fn snapshot_totals(control: &Arc<Control>) -> (i64, i64, u64) {
     (upload, download, memory)
 }
 
-/// A snapshot now, then one every `period` (`connections.go:60-70`).
+/// A snapshot now, then one every `period` (`connections.go:60-70`). Each is taken when its
+/// turn comes, so a slow session holds no copy of the table between frames.
 pub fn connections(control: Arc<Control>, period: Duration) -> Frames {
-    let mut ticker = interval_at(Instant::now(), period.max(Duration::from_millis(1)));
+    let mut ticker = interval_at(Instant::now(), period.max(MIN_CONNECTIONS_INTERVAL));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    stream::unfold(
-        (Table::new(control), ticker),
-        |(mut table, mut ticker)| async move {
-            ticker.tick().await;
-            let frame = table.snapshot().await;
-            Some((frame, (table, ticker)))
-        },
-    )
+    stream::unfold((control, ticker), |(control, mut ticker)| async move {
+        ticker.tick().await;
+        let frame = encode_json(&connection_snapshot(&control).await);
+        Some((frame, (control, ticker)))
+    })
     .boxed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn info(id: u64) -> ConnectionInfo {
-        serde_json::from_value(json!({
-            "id": id,
-            "start": 1_700_000_000_000i64,
-            "network": "tcp",
-            "sourceIp": "127.0.0.1",
-            "sourcePort": 1234,
-            "destinationPort": 443,
-            "inboundType": "socks5",
-            "chains": ["DIRECT"],
-            "rule": "MATCH",
-            "upload": id * 10,
-            "download": id * 20,
-        }))
-        .unwrap()
-    }
+    use crate::shapes::tests::record;
 
     #[test]
     fn direct_snapshot_sorts_connection_ids_numerically() {
-        let mut list = vec![info(10), info(2), info(100), info(1)];
+        let mut list = [10, 2, 100, 1].map(record).to_vec();
         sort_connections(&mut list);
-        let snap = ClashSnapshot {
+        let snap = shapes::Snapshot {
             connections: list,
             upload_total: 100,
             download_total: 200,
             memory: 4096,
         };
         let direct_bytes = serde_json::to_string(&snap).unwrap();
-        let map: BTreeMap<u64, ConnectionInfo> = snap
-            .connections
-            .iter()
-            .cloned()
-            .map(|item| (item.id, item))
-            .collect();
-        let ws_bytes = encode_json(&shapes::snapshot(map.values(), 100, 200, 4096));
-        assert_eq!(direct_bytes, ws_bytes);
 
         let value: serde_json::Value = serde_json::from_str(&direct_bytes).unwrap();
         let ids: Vec<&str> = value["connections"]
@@ -388,7 +295,15 @@ mod tests {
         assert_eq!(value["downloadTotal"], 200);
         assert_eq!(value["memory"], 4096);
 
-        let empty = serde_json::to_value(shapes::snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
-        assert_eq!(empty["connections"], json!([]));
+        let empty = shapes::Snapshot {
+            connections: Vec::new(),
+            upload_total: 0,
+            download_total: 0,
+            memory: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["connections"],
+            json!([])
+        );
     }
 }

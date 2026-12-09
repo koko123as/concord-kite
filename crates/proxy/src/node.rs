@@ -186,7 +186,8 @@ pub(crate) fn info_for(
 pub(crate) struct Link {
     pub(crate) egress: Egress,
     pub(crate) server: Address,
-    pub(crate) tls: Option<TlsConnector>,
+    /// Boxed because most nodes of a large profile have none.
+    pub(crate) tls: Option<Box<TlsConnector>>,
     pub(crate) sni_fallback: String,
     pub(crate) stack: TransportStack,
     pub(crate) transport_host: String,
@@ -217,10 +218,7 @@ impl Link {
                     concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
                 );
             }
-            return self
-                .stack
-                .apply_owned_with(&self.transport_host, &scope)
-                .await;
+            return self.stack.apply_owned(&self.transport_host, &scope).await;
         }
         let dial = || self.egress.dial(cx, &self.server);
         let secured: BoxStream = match &self.tls {
@@ -231,8 +229,8 @@ impl Link {
             }
             None => dial().await?,
         };
-        scope
-            .scoped(self.stack.apply(secured, &self.transport_host))
+        self.stack
+            .apply(secured, &self.transport_host, &scope)
             .await
     }
 
@@ -322,7 +320,7 @@ mod tests {
         );
         let tls = connector(&options, spec, &ctx, false).unwrap();
         let link = Link {
-            tls: Some(tls),
+            tls: Some(Box::new(tls)),
             sni_fallback: "localhost".to_string(),
             ..Link::plain(&def, "127.0.0.1", port, &ctx.tasks)
         };
@@ -388,7 +386,7 @@ mod tests {
             );
             let tls = connector(&options, spec, &ctx, false).unwrap();
             let link = Link {
-                tls: Some(tls),
+                tls: Some(Box::new(tls)),
                 sni_fallback: "localhost".to_string(),
                 ..Link::plain(&def, "127.0.0.1", port, &ctx.tasks)
             };

@@ -2,10 +2,9 @@
 //! source again. Every run still gets its own runtime and context: only the compiled form is
 //! shared, never a value.
 
-use std::sync::{Arc, Mutex};
+use std::sync::LazyLock;
 
-use concord_common::sync::lock;
-use rquickjs::{Ctx, Runtime, Value, qjs};
+use rquickjs::{CString, Ctx, Runtime, TypedArray, Value, qjs};
 
 /// What QuickJS threw while compiling or running, or why it could not start.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -22,7 +21,10 @@ fn failed(err: impl std::fmt::Display) -> Thrown {
     Thrown(err.to_string())
 }
 
-/// The global-script bytecode of `source`, compiled within `memory_limit` (when non-zero).
+/// QuickJS reads a memory limit of zero as none.
+const NO_LIMIT: usize = 0;
+
+/// The global-script bytecode of `source`, compiled within `memory_limit`.
 #[allow(
     unsafe_code,
     reason = "rquickjs 0.14 has no safe call for compiling a script to bytecode"
@@ -30,9 +32,7 @@ fn failed(err: impl std::fmt::Display) -> Thrown {
 pub(super) fn compile(source: &str, memory_limit: usize) -> Result<Vec<u8>, Thrown> {
     let text = std::ffi::CString::new(source).map_err(failed)?;
     let runtime = Runtime::new().map_err(failed)?;
-    if memory_limit > 0 {
-        runtime.set_memory_limit(memory_limit);
-    }
+    runtime.set_memory_limit(memory_limit);
     let context = rquickjs::Context::full(&runtime).map_err(failed)?;
     context.with(|ctx| {
         let raw = ctx.as_raw().as_ptr();
@@ -93,6 +93,29 @@ pub(super) fn run(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(), Thrown> {
     Ok(())
 }
 
+/// The bytes of a `Uint8Array`, none for a detached one.
+#[allow(
+    unsafe_code,
+    reason = "rquickjs 0.14 has no safe call for copying a typed array out"
+)]
+pub(super) fn copy_bytes(array: &TypedArray<'_, u8>) -> Vec<u8> {
+    // SAFETY: no JavaScript runs while the slice lives, which is only until it is copied.
+    let bytes = unsafe { array.as_bytes() };
+    bytes.map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+/// The bytes of a script's string as QuickJS wrote them. `CString::as_str` takes them for UTF-8
+/// unchecked, which those of a lone surrogate are not.
+#[allow(
+    unsafe_code,
+    reason = "rquickjs 0.14 lends a string's bytes only as unchecked `str`"
+)]
+pub(super) fn string_bytes<'a>(text: &'a CString<'_>) -> &'a [u8] {
+    // SAFETY: `text` owns `len` initialised bytes at `as_ptr`, unchanged until its drop frees
+    // them with JS_FreeCString, which the borrow of `text` keeps the slice ahead of.
+    unsafe { std::slice::from_raw_parts(text.as_ptr().cast(), text.len()) }
+}
+
 fn thrown(ctx: &Ctx<'_>) -> Thrown {
     let value = ctx.catch();
     Thrown(match value.as_exception() {
@@ -102,21 +125,14 @@ fn thrown(ctx: &Ctx<'_>) -> Thrown {
 }
 
 /// The polyfill and prelude every run evaluates first, with the Quantumult X layer or without.
-/// Compiled under the caller's `memory_limit` and cached only on success so a tight-budget OOM
-/// does not poison later runs.
-pub(super) fn prelude(quantumult: bool, memory_limit: usize) -> Result<Arc<[u8]>, Thrown> {
-    static PLAIN: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
-    static QUANTUMULT: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
+pub(super) fn prelude(quantumult: bool) -> Result<&'static [u8], Thrown> {
+    fn built(layer: &str) -> Result<Vec<u8>, Thrown> {
+        let parts = [super::run::POLYFILL, super::run::PRELUDE, layer];
+        compile(&parts.join("\n"), NO_LIMIT)
+    }
+    static PLAIN: LazyLock<Result<Vec<u8>, Thrown>> = LazyLock::new(|| built(""));
+    static QUANTUMULT: LazyLock<Result<Vec<u8>, Thrown>> =
+        LazyLock::new(|| built(super::run::QUANTUMULT));
     let slot = if quantumult { &QUANTUMULT } else { &PLAIN };
-    if let Some(cached) = lock(slot).clone() {
-        return Ok(cached);
-    }
-    let mut source = format!("{}\n{}", super::run::POLYFILL, super::run::PRELUDE);
-    if quantumult {
-        source.push('\n');
-        source.push_str(super::run::QUANTUMULT);
-    }
-    let compiled: Arc<[u8]> = compile(&source, memory_limit)?.into();
-    let mut guard = lock(slot);
-    Ok(guard.get_or_insert_with(|| Arc::clone(&compiled)).clone())
+    slot.as_deref().map_err(Clone::clone)
 }

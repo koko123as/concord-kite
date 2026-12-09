@@ -9,23 +9,13 @@ use super::{HomeDir, ReplaceError};
 
 impl HomeDir {
     pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        self.write_atomic_with(path, |file| file.write_all(bytes))
-    }
-
-    /// Streams into a temporary file beside the target, then renames it over the
-    /// target, so a reader sees the old file or the whole new one.
-    pub fn write_atomic_with(
-        &self,
-        path: impl AsRef<Path>,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Ok(self.replace_with(path.as_ref(), fill)?)
+        Ok(self.replace_atomic(path, bytes)?)
     }
 
     /// Atomic write that distinguishes pre-rename failures ([`ReplaceError::Kept`]) from
     /// post-rename parent-directory sync failures ([`ReplaceError::Unsynced`]).
     pub fn replace_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), ReplaceError> {
-        self.replace_with(path.as_ref(), |file| file.write_all(bytes))
+        self.replace_with(path.as_ref(), false, |file| file.write_all(bytes))
     }
 
     /// Streaming atomic write that distinguishes pre-rename failures ([`ReplaceError::Kept`])
@@ -35,7 +25,7 @@ impl HomeDir {
         path: impl AsRef<Path>,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<(), ReplaceError> {
-        self.replace_with(path.as_ref(), fill)
+        self.replace_with(path.as_ref(), false, fill)
     }
     /// Reads a confined file up to `limit` bytes, returning a [`BudgetExceeded`] I/O error
     /// before reading when metadata already exceeds `limit` or if the stream exceeds `limit`.

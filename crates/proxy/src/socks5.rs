@@ -27,41 +27,11 @@ fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
-async fn flush_turn<S: AsyncWrite + Unpin>(
-    io: &mut S,
-    #[cfg(test)] turn: u8,
-    #[cfg(test)] skip_flush: Option<u8>,
-) -> io::Result<()> {
-    #[cfg(test)]
-    if skip_flush == Some(turn) {
-        return Ok(());
-    }
-    io.flush().await
-}
-
 pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     command: u8,
     target: &Address,
     user: Option<(&str, &str)>,
-) -> io::Result<Address> {
-    client_handshake_with(
-        io,
-        command,
-        target,
-        user,
-        #[cfg(test)]
-        None,
-    )
-    .await
-}
-
-async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut S,
-    command: u8,
-    target: &Address,
-    user: Option<(&str, &str)>,
-    #[cfg(test)] skip_flush: Option<u8>,
 ) -> io::Result<Address> {
     let methods: &[u8] = if user.is_some() {
         &[VERSION, 2, AUTH_NONE, AUTH_PASSWORD]
@@ -69,14 +39,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
         &[VERSION, 1, AUTH_NONE]
     };
     io.write_all(methods).await?;
-    flush_turn(
-        io,
-        #[cfg(test)]
-        1,
-        #[cfg(test)]
-        skip_flush,
-    )
-    .await?;
+    io.flush().await?;
     let mut choice = [0u8; 2];
     io.read_exact(&mut choice).await?;
     if choice[0] != VERSION {
@@ -93,14 +56,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
             auth.push(pass_len);
             auth.extend_from_slice(pass);
             io.write_all(&auth).await?;
-            flush_turn(
-                io,
-                #[cfg(test)]
-                2,
-                #[cfg(test)]
-                skip_flush,
-            )
-            .await?;
+            io.flush().await?;
             let mut reply = [0u8; 2];
             io.read_exact(&mut reply).await?;
             if reply[1] != 0 {
@@ -112,14 +68,7 @@ async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
     let mut request = vec![VERSION, command, 0];
     SOCKS.write(target, &mut request)?;
     io.write_all(&request).await?;
-    flush_turn(
-        io,
-        #[cfg(test)]
-        3,
-        #[cfg(test)]
-        skip_flush,
-    )
-    .await?;
+    io.flush().await?;
     let mut reply = [0u8; 3];
     io.read_exact(&mut reply).await?;
     if reply[0] != VERSION {
@@ -217,14 +166,22 @@ impl Encoder for Socks5Udp {
     }
 
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        let len = 3 + SOCKS.len(dst);
-        let head = pkt.prepend(len);
-        head.get_mut(..3)
-            .ok_or_else(|| fail("short header"))?
-            .fill(0);
-        SOCKS.write_into(dst, head.get_mut(3..).unwrap_or_default())?;
+        write_udp_header(dst, pkt.prepend(3 + SOCKS.len(dst)))?;
         Ok(())
     }
+
+    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
+        Some(write_udp_header(dst, head))
+    }
+}
+
+/// RSV, FRAG 0 and the destination (RFC 1928, section 7).
+fn write_udp_header(dst: &Address, out: &mut [u8]) -> io::Result<usize> {
+    let (reserved, address) = out
+        .split_at_mut_checked(3)
+        .ok_or_else(|| fail("short header"))?;
+    reserved.fill(0);
+    Ok(3 + SOCKS.write_into(dst, address)?)
 }
 
 impl Opener for Socks5Udp {
@@ -270,9 +227,12 @@ pub(crate) fn build(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::duplex;
 
     use super::*;
+    use crate::testing::{outbound, send_round, test_env};
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
@@ -361,6 +321,121 @@ mod tests {
         ));
     }
 
+    /// Answers one UDP ASSOCIATE with `relay`, then keeps the control connection open.
+    async fn associate_once(listener: tokio::net::TcpListener, relay: SocketAddr) {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0u8; 10];
+        control.read_exact(&mut request).await.unwrap();
+        let port = relay.port().to_be_bytes();
+        let reply = [5, 0, 0, 1, 127, 0, 0, 1, port[0], port[1]];
+        control.write_all(&reply).await.unwrap();
+        let _ = control.read(&mut request).await;
+    }
+
+    /// A session through a SOCKS5 server whose relay is `relay`.
+    #[allow(clippy::disallowed_methods, reason = "a loopback listener")]
+    async fn session_to(relay: &tokio::net::UdpSocket) -> Arc<dyn PacketSession> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(associate_once(listener, relay.local_addr().unwrap()));
+        let outbound = outbound(&serde_json::json!({
+            "name": "s", "type": "socks5", "server": "127.0.0.1", "port": port, "udp": true,
+        }));
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        outbound
+            .associate(&cx, &Address::new("203.0.113.9", 53))
+            .await
+            .unwrap()
+    }
+
+    fn round() -> Vec<Vec<u8>> {
+        (0..8u8).map(|i| vec![i; 100]).collect()
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![0, 0, 0, 1, 203, 0, 113, 9, 0, 53];
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_round_of_datagrams_reaches_the_relay_framed_for_its_destination() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let payloads = round();
+
+            let sends = send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+
+            let batched = concord_platform::UdpBatch::SENDS;
+            assert_eq!(sends, if batched { 1 } else { payloads.len() });
+            let mut got = [0u8; 2048];
+            for payload in &payloads {
+                let n = relay.recv(&mut got).await.unwrap();
+                assert_eq!(got[..n], framed(payload));
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    /// A receiver that takes coalesced datagrams reads a segmented send as one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_round_to_the_relay_leaves_in_one_segmented_send() {
+        use quinn::udp::{RecvMeta, UdpSocketState};
+
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = UdpSocketState::new((&relay).into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let payloads = round();
+
+            send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+
+            let mut got = [0u8; 65_536];
+            let mut meta = [RecvMeta::default()];
+            loop {
+                relay.readable().await.unwrap();
+                let mut bufs = [io::IoSliceMut::new(&mut got)];
+                let read = relay.try_io(tokio::io::Interest::READABLE, || {
+                    state.recv((&relay).into(), &mut bufs, &mut meta)
+                });
+                match read {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("{err}"),
+                }
+            }
+            let wire: Vec<u8> = payloads.iter().flat_map(|p| framed(p)).collect();
+            assert_eq!(meta[0].stride, framed(&payloads[0]).len());
+            assert_eq!(got[..meta[0].len], wire);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[test]
+    fn the_header_written_beside_a_payload_is_the_one_encode_puts_before_it() {
+        for dst in [
+            Address::new("203.0.113.9", 53),
+            Address::new("2001:db8::9", 443),
+            Address::new("example.com", 80),
+        ] {
+            let mut whole = PacketBuf::from_slice(b"payload");
+            Socks5Udp.encode(&mut whole, &dst).unwrap();
+            let mut head = [0xff; 64];
+            let len = Socks5Udp.prefix(&dst, &mut head).unwrap().unwrap();
+            assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
+        }
+    }
+
     #[test]
     fn udp_packets_carry_the_destination() {
         let codec = Socks5Udp;
@@ -433,29 +508,7 @@ mod tests {
             })
             .await;
 
-            // True revert negative controls: dropping any one of the three flushes in
-            // production client_handshake stalls on the 4-byte H2 window.
-            for turn in [1u8, 2, 3] {
-                let mut stream = gun.dial().await.unwrap();
-                let res = tokio::time::timeout(
-                    Duration::from_millis(150),
-                    client_handshake_with(
-                        &mut stream,
-                        CMD_CONNECT,
-                        &Address::new("a.test", 80),
-                        Some(("user", "pass")),
-                        Some(turn),
-                    ),
-                )
-                .await;
-                assert!(
-                    res.is_err(),
-                    "expected client_handshake without turn {turn} flush to stall"
-                );
-            }
-
-            // Positive control: production client_handshake completes all three turns.
-            let mut stream = gun.dial().await.unwrap();
+            let mut stream = gun.dial(&Default::default()).await.unwrap();
             let bound = client_handshake(
                 &mut stream,
                 CMD_CONNECT,

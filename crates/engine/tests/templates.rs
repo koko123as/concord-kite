@@ -84,7 +84,7 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
     std::fs::write(&profile, PROFILE).unwrap();
     let path = profile.display().to_string();
 
-    let checked = ops::check_config(CallerScope::Standalone, path.clone(), false)
+    let checked = ops::check_config(CallerScope::Standalone, path.clone(), Default::default())
         .await
         .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");
@@ -105,7 +105,10 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let config = home.path().join("config.yaml");
 
     let warned = applied(&engine, Some((path, overlay))).await;

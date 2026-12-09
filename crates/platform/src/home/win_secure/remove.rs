@@ -103,7 +103,7 @@ fn remove_entry_handle(root: OwnedHandle) -> io::Result<()> {
             return Ok(());
         };
         if let Some(child) = top.children.pop() {
-            match nt_create_relative(&top.handle, &child, child_access, FILE_OPEN, 0) {
+            match nt_create_relative(&top.handle, &child, child_access, FILE_OPEN, 0, None) {
                 Ok(child_handle) => current = Some(child_handle),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -123,7 +123,7 @@ pub(in crate::home) fn remove_dir(
     let (parents, name) = split_name(names)?;
     let parent = open_dir(base, parents, false, false, guard)?;
     let access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let handle = nt_create_relative(&parent, name, access, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+    let handle = nt_create_relative(&parent, name, access, FILE_OPEN, FILE_DIRECTORY_FILE, None)?;
     verify_plain_directory(&handle)?;
     delete_handle(handle.as_raw_handle())
 }
@@ -140,7 +140,7 @@ pub(in crate::home) fn remove_dir_all(
         Err(err) => return Err(err),
     };
     let access = DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let target = match nt_create_relative(&parent, name, access, FILE_OPEN, 0) {
+    let target = match nt_create_relative(&parent, name, access, FILE_OPEN, 0, None) {
         Ok(handle) => handle,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),

@@ -166,11 +166,11 @@ fn martian_v6(src: Ipv6Addr, dst: Ipv6Addr) -> bool {
         || dst.to_ipv4_mapped().is_some()
 }
 
-fn kind_of(proto: u8) -> Result<L4Kind, DropReason> {
+fn kind_of(proto: u8, icmp: u8) -> Result<L4Kind, DropReason> {
     match proto {
         PROTO_TCP => Ok(L4Kind::Tcp),
         PROTO_UDP => Ok(L4Kind::Udp),
-        PROTO_ICMP | PROTO_ICMPV6 => Ok(L4Kind::Icmp),
+        _ if proto == icmp => Ok(L4Kind::Icmp),
         _ => Err(DropReason::Unsupported),
     }
 }
@@ -229,7 +229,7 @@ fn parse_v4(packet: &[u8]) -> Result<Parsed<'_>, DropReason> {
     Ok(Parsed::Packet(IpView {
         src: IpAddr::V4(src),
         dst: IpAddr::V4(dst),
-        kind: kind_of(proto)?,
+        kind: kind_of(proto, PROTO_ICMP)?,
         l4: payload,
         packet,
     }))
@@ -275,7 +275,7 @@ fn parse_v6(packet: &[u8]) -> Result<Parsed<'_>, DropReason> {
     Ok(Parsed::Packet(IpView {
         src: IpAddr::V6(src),
         dst: IpAddr::V6(dst),
-        kind: kind_of(next)?,
+        kind: kind_of(next, PROTO_ICMPV6)?,
         l4: packet.get(IPV6_HEADER..).ok_or(DropReason::Malformed)?,
         packet,
     }))
@@ -420,6 +420,17 @@ fn fragment_layout(packet: &[u8], mtu: usize) -> Option<(usize, usize, usize)> {
 pub fn fragment_count(packet: &[u8], mtu: usize) -> Option<usize> {
     let (_, step, l4) = fragment_layout(packet, mtu)?;
     Some(l4.div_ceil(step))
+}
+
+/// [`fragment_count`] for a packet of either family carrying `l4` bytes after its fixed header.
+pub fn fragments_for(v4: bool, l4: usize, mtu: usize) -> Option<usize> {
+    let header = if v4 {
+        IPV4_HEADER
+    } else {
+        IPV6_HEADER + IPV6_FRAG_HEADER
+    };
+    let step = mtu.checked_sub(header)? & !7;
+    (step != 0).then(|| l4.div_ceil(step))
 }
 
 /// Writes fragment `index` of a whole IP packet to `out`, as sing-tun cuts a reply datagram that

@@ -10,13 +10,14 @@ use concord_common::sync::lock;
 use concord_proto::ApiError;
 use concord_proto::StreamPolicy;
 use concord_proto::types::*;
-use concord_rpc::{
-    MemoryChannel, MessageChannel, MessageReader, MessageWriter, SendError, Server, ServerConfig,
-};
+use concord_rpc::{MessageChannel, MessageReader, MessageWriter, SendError, Server, ServerConfig};
 use futures_util::stream::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
+
+mod support;
+use support::MemoryChannel;
 
 struct Counted<S> {
     inner: S,
@@ -128,6 +129,10 @@ impl ControlService for Mock {
 
     async fn core_release_memory(&self, _params: Empty) -> Result<Empty, ApiError> {
         panic!("boom")
+    }
+
+    async fn debug_crash(&self, _params: Empty) -> Result<Empty, ApiError> {
+        Ok(Empty {})
     }
 
     async fn proxy_select(&self, params: ProxySelectParams) -> Result<ProxySelectResult, ApiError> {
@@ -413,6 +418,22 @@ async fn capabilities_gate_the_methods_they_name() {
     assert_eq!(refused["error"]["data"]["capability"], "mitm");
     let hidden = client.call("debug.crash", Value::Null).await;
     assert_eq!(hidden["error"]["data"]["method"], "debug.crash");
+
+    let (mut client, _, _) = start(Mock {
+        debug: true,
+        ..Mock::default()
+    });
+    client
+        .call(
+            "core.hello",
+            json!({"protocol": {"min": 1, "max": 1}, "client": {"name": "t", "version": "0"}}),
+        )
+        .await;
+    let unasked = client.call("debug.crash", Value::Null).await;
+    assert_eq!(
+        unasked["error"]["data"]["method"], "debug.crash",
+        "{unasked}"
+    );
 }
 
 #[tokio::test]
@@ -701,9 +722,38 @@ async fn a_batch_collects_events_for_its_window_and_stops_at_its_size() {
     }
 }
 
+fn limited(max: u64) -> ServerConfig {
+    ServerConfig {
+        max_message: max,
+        max_reply: max,
+    }
+}
+
+#[tokio::test]
+async fn a_reply_or_an_event_may_be_larger_than_a_request() {
+    let config = ServerConfig {
+        max_message: 4096,
+        ..ServerConfig::default()
+    };
+    let (mut client, mock, _) = start_with(Mock::default(), config);
+    client.hello().await;
+
+    let answer = client.call("core.lastWarnings", Value::Null).await;
+
+    assert!(answer.to_string().len() > 4096);
+    assert!(answer.get("result").is_some(), "{answer}");
+    let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
+    client
+        .call("log.watch", json!({"credit": 16, "maxBatchMs": 0}))
+        .await;
+    let long = "h".repeat(5000);
+    source.push(entry(&long));
+    assert_eq!(client.event().await["params"]["data"][0]["text"], long);
+}
+
 #[tokio::test]
 async fn an_event_batch_fits_one_message_and_counts_an_event_that_cannot() {
-    let (mut client, mock, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
     let source = queue(&mock.logs, StreamPolicy::DropOldest, 256);
     client
@@ -896,7 +946,7 @@ async fn a_disconnect_stops_every_request_and_subscription_of_the_connection() {
 
 #[tokio::test]
 async fn a_result_above_the_message_limit_is_a_typed_error_not_a_dropped_message() {
-    let (mut client, _, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, _, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
 
     let answer = client.call("core.lastWarnings", Value::Null).await;
@@ -914,6 +964,44 @@ async fn a_result_above_the_message_limit_is_a_typed_error_not_a_dropped_message
             .get("result")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_result_only_its_envelope_puts_above_the_limit_is_answered_to_its_request() {
+    let (mut client, _, _) = ready(Mock::default()).await;
+    let whole = client.call("core.lastWarnings", Value::Null).await;
+    let max_message = whole.to_string().len() as u64 - 1;
+    let (mut client, _, _) = start_with(Mock::default(), limited(max_message));
+    client.hello().await;
+
+    let answer = client.call("core.lastWarnings", Value::Null).await;
+
+    assert_eq!(
+        answer["error"]["data"]["kind"], "payload_too_large",
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn an_id_too_long_for_the_payload_too_large_reply_is_answered_with_a_null_id() {
+    let (mut client, _, _) = start_with(Mock::default(), limited(4096));
+    client.hello().await;
+    for (id, echoed) in [("i".repeat(100), true), ("i".repeat(4040), false)] {
+        client
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "core.lastWarnings"}))
+            .await;
+
+        let bytes = timeout(Duration::from_secs(5), client.channel.recv())
+            .await
+            .expect("no message arrived")
+            .expect("the connection closed");
+
+        assert!(bytes.len() <= 4096, "{} bytes", bytes.len());
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error"]["data"]["kind"], "payload_too_large");
+        let expected = if echoed { json!(id) } else { Value::Null };
+        assert_eq!(answer["id"], expected);
+    }
 }
 
 #[tokio::test]
@@ -1230,7 +1318,7 @@ async fn a_second_request_with_an_id_in_flight_is_refused_without_touching_the_f
 
 #[tokio::test]
 async fn parameters_in_flight_are_held_to_one_message_of_bytes() {
-    let (mut client, mock, _) = start_with(Mock::default(), ServerConfig { max_message: 4096 });
+    let (mut client, mock, _) = start_with(Mock::default(), limited(4096));
     client.hello().await;
     let long = |tag: &str| json!({"options": {"testUrl": format!("{tag}{}", "x".repeat(3000))}});
     let first = client.request("config.apply", long("a")).await;

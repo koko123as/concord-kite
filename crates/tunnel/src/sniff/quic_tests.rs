@@ -1,4 +1,5 @@
 use super::*;
+use crate::sniff::fuzzing::{crypto_frame, protected_initial};
 use crate::sniff::quic_crypto::{self, DRAFT_29, Labels, V1, V2};
 use crate::sniff::testdata::{
     QUIC_CLOUDFLARE, QUIC_GOOGLE, QUIC_MANY_OUT_OF_ORDER, QUIC_NGINX, QUIC_OPENAI,
@@ -19,54 +20,6 @@ fn reassembler_mut(sniffer: &mut QuicSniffer) -> &mut Reassembler {
 
 fn unhex(text: &str) -> Vec<u8> {
     hex::decode(text).unwrap()
-}
-
-fn varint(value: u64) -> Vec<u8> {
-    match value {
-        0..=63 => vec![value as u8],
-        64..=16383 => ((value as u16) | 0x4000).to_be_bytes().to_vec(),
-        _ => ((value as u32) | 0x8000_0000).to_be_bytes().to_vec(),
-    }
-}
-
-fn crypto_frame(offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut frame = vec![FRAME_CRYPTO];
-    frame.extend(varint(offset));
-    frame.extend(varint(data.len() as u64));
-    frame.extend_from_slice(data);
-    frame
-}
-
-/// A protected Initial packet and the offset of its packet number.
-fn protected_initial(
-    version: &Version,
-    dest_conn_id: &[u8],
-    labels: &Labels,
-    packet_number: i64,
-    packet_number_len: usize,
-    plaintext: &[u8],
-) -> (Vec<u8>, usize) {
-    let mut header = vec![0xc0 | (version.type_initial << 4) | (packet_number_len as u8 - 1)];
-    header.extend_from_slice(&version.id.to_be_bytes());
-    header.push(dest_conn_id.len() as u8);
-    header.extend_from_slice(dest_conn_id);
-    header.extend_from_slice(&[0, 0]);
-    header.extend(varint((packet_number_len + plaintext.len() + 16) as u64));
-    let pn_offset = header.len();
-    for shift in (0..packet_number_len).rev() {
-        header.push((packet_number as u64 >> (shift * 8)) as u8);
-    }
-
-    let mut packet = header.clone();
-    packet.extend(labels.seal_for_test(packet_number, &header, plaintext));
-    let mask = labels
-        .mask_for_test(&packet[pn_offset + 4..pn_offset + 20])
-        .unwrap();
-    packet[0] ^= mask[0] & 0x0f;
-    for i in 0..packet_number_len {
-        packet[pn_offset + i] ^= mask[1 + i];
-    }
-    (packet, pn_offset)
 }
 
 fn feed_all(sniffer: &mut QuicSniffer, packets: &[Vec<u8>]) {
@@ -153,7 +106,9 @@ fn captured_handshakes() {
                 let mode = format!("{} stale={stale} order={n}", vector.name);
                 assert!(q.finished(), "{mode}");
                 assert_eq!(
-                    q.into_outcome().as_ref().map(SniffOutcome::host),
+                    q.take_outcome()
+                        .as_ref()
+                        .map(|outcome| outcome.host.as_str()),
                     Some(vector.domain),
                     "{mode}"
                 );
@@ -168,7 +123,9 @@ fn coalesced_initial_packets() {
     let mut q = sniffer();
     q.feed(&joined);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("quic.nginx.org")
     );
 }
@@ -178,7 +135,7 @@ fn invalid_packet_finishes_without_a_result() {
     let mut q = sniffer();
     q.feed(&unhex("00000000000000000000"));
     assert!(q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 }
 
 #[test]
@@ -188,7 +145,9 @@ fn a_finished_sniffer_ignores_further_packets() {
     assert!(q.finished());
     q.feed(&unhex(QUIC_CLOUDFLARE[0]));
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("www.google.com")
     );
 }
@@ -361,7 +320,9 @@ fn continues_after_a_delayed_packet_outside_the_reconstruction_window() {
     let (next, _) = protected_initial(&V1, dest_conn_id, &labels, 201, 1, &crypto_frame(0, &hello));
     q.feed(&next);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("example.com")
     );
 }
@@ -387,7 +348,9 @@ fn every_version_decodes_a_generated_initial() {
             let mut q = sniffer();
             q.feed(&packet);
             assert_eq!(
-                q.into_outcome().as_ref().map(SniffOutcome::host),
+                q.take_outcome()
+                    .as_ref()
+                    .map(|outcome| outcome.host.as_str()),
                 Some("generated.example"),
                 "{:#x}",
                 version.id
@@ -409,7 +372,9 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
     let mut q = sniffer();
     q.feed(&datagram);
     assert_eq!(
-        q.into_outcome().as_ref().map(SniffOutcome::host),
+        q.take_outcome()
+            .as_ref()
+            .map(|outcome| outcome.host.as_str()),
         Some("retry.example")
     );
 
@@ -417,7 +382,7 @@ fn retry_and_short_header_packets_consume_the_rest_of_the_datagram() {
     let mut q = sniffer();
     q.feed(&retry);
     assert!(!q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 
     let mut q = sniffer();
     q.feed(&[0x40, 1, 2, 3]);
@@ -454,7 +419,7 @@ fn frames_other_than_the_initial_set_are_rejected() {
 }
 
 #[test]
-fn completing_or_closing_drops_reassembly_state_and_keys() {
+fn completing_drops_reassembly_state_and_keys() {
     let first = unhex(QUIC_NGINX[0]);
     let second = unhex(QUIC_NGINX[1]);
 
@@ -467,13 +432,6 @@ fn completing_or_closing_drops_reassembly_state_and_keys() {
     ));
     q.feed(&second);
     assert!(matches!(&q.state, QuicState::Found(h) if h == "quic.nginx.org"));
-
-    // Explicit close transitions to Closed and drops Reassembler.
-    let mut q = sniffer();
-    q.feed(&first);
-    q.close();
-    assert!(matches!(q.state, QuicState::Closed));
-    assert!(q.into_outcome().is_none());
 
     // Invalid SNI (IP literal) is rejected at outcome construction.
     let dest_conn_id = [3u8; 8];
@@ -490,7 +448,7 @@ fn completing_or_closing_drops_reassembly_state_and_keys() {
     let mut q = sniffer();
     q.feed(&pkt);
     assert!(q.finished());
-    assert!(q.into_outcome().is_none());
+    assert!(q.take_outcome().is_none());
 }
 
 #[test]

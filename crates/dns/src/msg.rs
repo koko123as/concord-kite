@@ -13,6 +13,8 @@ use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder};
 
 pub const SERVER_FAILURE_TTL: u32 = 5;
+/// Largest DNS message: its length travels in 16 bits.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 65_535;
 const HEADER_BYTES: usize = 12;
 const MIN_QUESTION_BYTES: usize = 5;
 
@@ -159,14 +161,15 @@ pub fn build_query(host: &str, rt: RecordType) -> Option<Message> {
 }
 
 pub fn answer_ips(msg: &Message) -> Vec<IpAddr> {
-    msg.answers
-        .iter()
-        .filter_map(|record| match &record.data {
-            RData::A(A(ip)) => Some(unmap(IpAddr::V4(*ip))),
-            RData::AAAA(AAAA(ip)) => Some(unmap(IpAddr::V6(*ip))),
-            _ => None,
-        })
-        .collect()
+    ips_in(msg).collect()
+}
+
+pub fn ips_in(msg: &Message) -> impl Iterator<Item = IpAddr> {
+    msg.answers.iter().filter_map(|record| match &record.data {
+        RData::A(A(ip)) => Some(unmap(IpAddr::V4(*ip))),
+        RData::AAAA(AAAA(ip)) => Some(unmap(IpAddr::V6(*ip))),
+        _ => None,
+    })
 }
 
 /// The first `ech` parameter among the answer's HTTPS records, in answer order.
@@ -206,7 +209,7 @@ pub fn set_reply(resp: &mut Message, request: &Message, rcode: ResponseCode) {
     resp.metadata.recursion_desired = request.metadata.recursion_desired;
     resp.metadata.checking_disabled = request.metadata.checking_disabled;
     resp.metadata.response_code = rcode;
-    resp.queries = request.queries.clone();
+    resp.queries.clone_from(&request.queries);
 }
 
 pub fn empty_answer(request: &Message) -> Message {
@@ -732,7 +735,8 @@ mod tests {
     #[test]
     fn decode_rejects_impossible_qdcount_without_panicking() {
         let header_only = [0x12, 0x34, 0x01, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
-        assert!(decode(&header_only).is_err());
+        let err = decode(&header_only).unwrap_err();
+        assert!(err.to_string().contains("question count exceeds"), "{err}");
         let notimp = [0x12, 0x34, 0x20, 0x00, 0xff, 0xff, 0, 0, 0, 0, 0, 0];
         let reply = reply_of(admit(&notimp));
         assert_eq!(reply.metadata.response_code, ResponseCode::NotImp);

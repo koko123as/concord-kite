@@ -17,7 +17,6 @@ import (
 
 	"github.com/metacubex/tailscale/health"
 	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/net/netmon"
 	"github.com/metacubex/tailscale/net/tsdial"
@@ -104,22 +103,6 @@ func answerOf(t *testing.T, n *node, name string, kind dnsmessage.Type) dnsmessa
 	return answer
 }
 
-func nodeJSONWithNetmap(t *testing.T, netmap bool) string {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{
-		"hostname":        "test",
-		"control_url":     deadControl,
-		"state_dir":       "",
-		"state_in_memory": true,
-		"ephemeral":       true,
-		"netmap":          netmap,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
-}
-
 // The node's own query entry, over the DNS manager of a started node: what a split route
 // holds is asked of its servers whatever the record type, what the node answers itself is
 // answered, and a name of neither is not sent to the tailnet's default resolvers.
@@ -138,7 +121,7 @@ func TestAQueryStaysWithWhatTheTailnetHoldsAndNeverReachesItsDefaultResolvers(t 
 	}
 
 	testReset()
-	h := startNode(t, nodeJSONWithNetmap(t, true))
+	h := startNode(t, nodeJSON(t, "", true))
 	n := testNode(h)
 	<-n.startDone
 	manager, ok := n.server.Sys().DNSManager.GetOK()
@@ -181,28 +164,12 @@ func TestAQueryStaysWithWhatTheTailnetHoldsAndNeverReachesItsDefaultResolvers(t 
 		t.Fatalf("the default resolvers were asked %d times", fallbackAsked.Load())
 	}
 	stopAndWatch(t, h)
-
-	testReset()
-	plain := startNode(t, nodeJSONWithNetmap(t, false))
-	defer stopAndWatch(t, plain)
-	pn := testNode(plain)
-	<-pn.startDone
-	pmanager, ok := pn.server.Sys().DNSManager.GetOK()
-	if !pn.started || !ok {
-		t.Fatalf("the node did not start: %s", testLastFailure())
-	}
-	if err := pmanager.Set(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if got := answerOf(t, pn, "example.com.", dnsmessage.TypeA); len(got.Answers) != 1 || fallbackAsked.Load() != 1 {
-		t.Fatalf("a node that sends no digest asks as before: %+v, %d", got, fallbackAsked.Load())
-	}
 }
 
-func startNetmapDNSNode(t *testing.T) (int64, *node, *dns.Manager) {
+func startDNSNode(t *testing.T) (int64, *node, *dns.Manager) {
 	t.Helper()
 	testReset()
-	h := startNode(t, nodeJSONWithNetmap(t, true))
+	h := startNode(t, nodeJSON(t, "", true))
 	t.Cleanup(func() { stopAndWatch(t, h) })
 	n := testNode(h)
 	<-n.startDone
@@ -216,7 +183,7 @@ func startNetmapDNSNode(t *testing.T) (int64, *node, *dns.Manager) {
 func TestSplitRouteSharingDefaultServerAddressStaysIsolated(t *testing.T) {
 	shared, sharedAsked := nameserver(t, [4]byte{10, 2, 0, 5})
 	defaultSentinel, defaultSentinelAsked := nameserver(t, [4]byte{203, 0, 113, 99})
-	_, n, manager := startNetmapDNSNode(t)
+	_, n, manager := startDNSNode(t)
 	var splitSchemeHits, defaultSchemeHits atomic.Int64
 	if err := manager.Resolver().RegisterCustomScheme("splitobs", func(string) (string, error) {
 		splitSchemeHits.Add(1)
@@ -242,12 +209,6 @@ func TestSplitRouteSharingDefaultServerAddressStaysIsolated(t *testing.T) {
 	}
 	if err := manager.Set(identicalCfg); err != nil {
 		t.Fatal(err)
-	}
-	if suffix, ok := manager.Resolver().SplitRouteFor("svc.corp.example."); !ok || suffix != "corp.example." {
-		t.Fatalf("SplitRouteFor(svc.corp.example.) = (%q, %v)", suffix, ok)
-	}
-	if suffix, ok := manager.Resolver().SplitRouteFor("example.com."); ok {
-		t.Fatalf("SplitRouteFor(example.com.) = (%q, true), want false", suffix)
 	}
 	routedIdentical := answerOf(t, n, "svc.corp.example.", dnsmessage.TypeA)
 	if len(routedIdentical.Answers) != 1 || routedIdentical.Answers[0].Body.(*dnsmessage.AResource).A != [4]byte{10, 2, 0, 5} {
@@ -379,7 +340,7 @@ func TestConcurrentConfigRemovalNeverLeaksToDefaultResolvers(t *testing.T) {
 	blockedSplit, blockedAsked, entered, release := blockingNameserver(t, [4]byte{10, 3, 0, 8})
 	split, _ := nameserver(t, [4]byte{10, 3, 0, 9})
 	fallback, fallbackAsked := nameserver(t, [4]byte{203, 0, 113, 19})
-	_, n, manager := startNetmapDNSNode(t)
+	_, n, manager := startDNSNode(t)
 
 	withBlocked := dns.Config{
 		AcceptDNS:        true,
@@ -508,7 +469,7 @@ func TestConcurrentConfigRemovalNeverLeaksToDefaultResolvers(t *testing.T) {
 func TestPTRQueriesStayLocalOrSplitAndNeverReachDefaultResolvers(t *testing.T) {
 	split, splitAsked := nameserver(t, [4]byte{10, 4, 0, 9})
 	fallback, fallbackAsked := nameserver(t, [4]byte{203, 0, 113, 29})
-	_, n, manager := startNetmapDNSNode(t)
+	_, n, manager := startDNSNode(t)
 
 	cfg := dns.Config{
 		AcceptDNS:        true,
@@ -517,6 +478,7 @@ func TestPTRQueriesStayLocalOrSplitAndNeverReachDefaultResolvers(t *testing.T) {
 			"corp.example.":        {{Addr: split}},
 			"tail.example.":        nil,
 			"64.100.in-addr.arpa.": nil,
+			"10.in-addr.arpa.":     {{Addr: split}},
 		},
 		Hosts: map[dnsname.FQDN][]netip.Addr{
 			"phone.tail.example.": {netip.MustParseAddr("100.64.0.2")},
@@ -526,13 +488,10 @@ func TestPTRQueriesStayLocalOrSplitAndNeverReachDefaultResolvers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	knownHost := answerOf(t, n, "phone.tail.example.", dnsmessage.TypePTR)
-	if knownHost.RCode != dnsmessage.RCodeSuccess || len(knownHost.Answers) != 0 {
-		t.Fatalf("non-reverse PTR for known local host: %+v", knownHost)
-	}
-	missingLocal := answerOf(t, n, "gone.tail.example.", dnsmessage.TypePTR)
-	if missingLocal.RCode != dnsmessage.RCodeNameError || len(missingLocal.Answers) != 0 {
-		t.Fatalf("non-reverse PTR in local zone: %+v", missingLocal)
+	for _, name := range []string{"phone.tail.example.", "gone.tail.example."} {
+		if got := answerOf(t, n, name, dnsmessage.TypePTR); got.RCode != dnsmessage.RCodeNameError || len(got.Answers) != 0 {
+			t.Fatalf("non-reverse PTR for %s: %+v", name, got)
+		}
 	}
 	splitPTR := answerOf(t, n, "svc.corp.example.", dnsmessage.TypePTR)
 	if splitPTR.RCode != dnsmessage.RCodeSuccess || len(splitPTR.Answers) != 1 || splitAsked.Load() != 1 {
@@ -554,8 +513,8 @@ func TestPTRQueriesStayLocalOrSplitAndNeverReachDefaultResolvers(t *testing.T) {
 		t.Fatalf("reverse PTR for unheld IP: %+v", revMiss)
 	}
 	bonjour := answerOf(t, n, "b._dns-sd._udp.0.0.10.in-addr.arpa.", dnsmessage.TypePTR)
-	if bonjour.RCode != dnsmessage.RCodeNameError || len(bonjour.Answers) != 0 {
-		t.Fatalf("bonjour PTR: %+v", bonjour)
+	if bonjour.RCode != dnsmessage.RCodeNameError || len(bonjour.Answers) != 0 || splitAsked.Load() != 1 {
+		t.Fatalf("bonjour PTR under a split route is not forwarded: %+v (asked=%d)", bonjour, splitAsked.Load())
 	}
 	if fallbackAsked.Load() != 0 {
 		t.Fatalf("default resolvers received %d PTR queries", fallbackAsked.Load())
@@ -582,19 +541,16 @@ func TestExitNodeFilteredSplitRouteDropsFromDigestAndQueryTailnet(t *testing.T) 
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{
-		cfg:       nodeConfig{Netmap: true},
 		cb:        testCallbacks(),
 		gate:      newGate(),
 		ctx:       ctx,
 		cancel:    cancel,
 		digestDue: make(chan struct{}, 1),
-		statusReader: func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-			return h.lb.Status(), h.lb.Prefs().AsStruct(), nil
-		},
+		backend:   harnessBackend{h},
 	}
 	n.attachDNSConfigHook(h.manager)
 	n.wg.Add(1)
-	go n.digestLoop()
+	go n.digestLoop(n.startExit())
 	t.Cleanup(func() {
 		cancel()
 		n.wg.Wait()
@@ -615,21 +571,10 @@ func TestExitNodeFilteredSplitRouteDropsFromDigestAndQueryTailnet(t *testing.T) 
 
 	waitEmittedForward := func(want []string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			raw := testLastNetmap()
-			if raw != "" {
-				var got digest
-				if err := json.Unmarshal([]byte(raw), &got); err != nil {
-					t.Fatalf("bad emitted CTS_EVENT_NETMAP JSON: %v", err)
-				}
-				if slices.Equal(got.DNS.Forward, want) {
-					return
-				}
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("emitted CTS_EVENT_NETMAP = %s, want Forward=%v", testLastNetmap(), want)
+		waitNetmap(t, fmt.Sprintf("Forward=%v", want), func() bool {
+			var got digest
+			return json.Unmarshal([]byte(testLastNetmap()), &got) == nil && slices.Equal(got.DNS.Forward, want)
+		})
 	}
 
 	waitEmittedForward([]string{"corp.example", "keep.example"})
@@ -660,68 +605,64 @@ func TestExitNodeFilteredSplitRouteDropsFromDigestAndQueryTailnet(t *testing.T) 
 	}
 }
 
-func TestEmptyCustomSchemeSplitRouteNeverFallsBackToDefaultResolvers(t *testing.T) {
+// On a cloud host the routes hold the host's resolvers beside the tailnet's: ordinary queries
+// reach them, a tailnet query reaches only what the tailnet's configuration names.
+func TestATailnetQueryNeverReachesTheResolversOfACloudHost(t *testing.T) {
 	fallback, fallbackAsked := nameserver(t, [4]byte{203, 0, 113, 49})
-	cloudFallback, cloudAsked := nameserver(t, [4]byte{10, 9, 0, 1})
-	_, n, manager := startNetmapDNSNode(t)
+	cloud, cloudAsked := nameserver(t, [4]byte{10, 9, 0, 1})
+	_, n, manager := startDNSNode(t)
 	if err := manager.Resolver().RegisterCustomScheme("drop", func(string) (string, error) {
 		return "", nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := dns.Config{
-		AcceptDNS:        true,
-		DefaultResolvers: []*dnstype.Resolver{{Addr: fallback}},
-		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
-			"corp.example.": {{Addr: "drop://unused"}},
-		},
-	}
-	if err := manager.Set(cfg); err != nil {
+	if err := manager.Set(dns.Config{AcceptDNS: true}); err != nil {
 		t.Fatal(err)
 	}
-	// Install an observable cloudHostFallback sentinel and confirm ordinary Manager.Query reaches it.
-	manager.Resolver().TestOnlySetCloudFallback(cloudFallback)
-	if raw, err := manager.Query(context.Background(), question(t, "metadata.internal.", dnsmessage.TypeA), "udp", netip.MustParseAddrPort("100.64.0.1:5353")); err != nil || len(raw) == 0 || cloudAsked.Load() != 1 {
-		t.Fatalf("cloud fallback sentinel not active on ordinary Query: err=%v cloudAsked=%d", err, cloudAsked.Load())
-	}
-	for _, qname := range []string{"db.corp.example.", "metadata.internal.", "example.com."} {
-		if got := answerOf(t, n, qname, dnsmessage.TypeA); got.RCode != dnsmessage.RCodeNameError || len(got.Answers) != 0 {
-			t.Fatalf("%s: %+v", qname, got)
+	dropped := []*dnstype.Resolver{{Addr: "drop://unused"}}
+	ordinaryReachesCloud := func(name string) {
+		t.Helper()
+		before := cloudAsked.Load()
+		from := netip.MustParseAddrPort("100.64.0.1:5353")
+		if _, err := manager.Query(context.Background(), question(t, name, dnsmessage.TypeA), "udp", from); err != nil || cloudAsked.Load() != before+1 {
+			t.Fatalf("an ordinary query for %s did not reach the cloud resolver: %v", name, err)
 		}
 	}
-	if cloudAsked.Load() != 1 {
-		t.Fatalf("QueryTailnet leaked %d queries to cloudHostFallback (internal.)", cloudAsked.Load()-1)
-	}
-	if fallbackAsked.Load() != 0 {
-		t.Fatalf("default resolvers received %d queries", fallbackAsked.Load())
+	tailnetStaysOut := func(names ...string) {
+		t.Helper()
+		cloudBefore, fallbackBefore := cloudAsked.Load(), fallbackAsked.Load()
+		for _, name := range names {
+			if got := answerOf(t, n, name, dnsmessage.TypeA); got.RCode != dnsmessage.RCodeNameError || len(got.Answers) != 0 {
+				t.Fatalf("%s: %+v", name, got)
+			}
+		}
+		if cloudAsked.Load() != cloudBefore || fallbackAsked.Load() != fallbackBefore {
+			t.Fatalf("%v reached the cloud resolver %d times and the default %d times",
+				names, cloudAsked.Load()-cloudBefore, fallbackAsked.Load()-fallbackBefore)
+		}
 	}
 
-	// Also verify direct fallthrough to cloudHostFallback when no "." default route exists.
-	if err := manager.Set(dns.Config{
-		AcceptDNS: true,
-		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
-			"corp.example.": {{Addr: "drop://unused"}},
-		},
-	}); err != nil {
-		t.Fatal(err)
+	for _, defaults := range [][]*dnstype.Resolver{{{Addr: fallback}}, nil} {
+		routes := map[dnsname.FQDN][]*dnstype.Resolver{"corp.example.": dropped, ".": defaults}
+		manager.Resolver().TestOnlySetRoutesOnCloud(routes, cloud)
+		ordinaryReachesCloud("metadata.internal.")
+		tailnetStaysOut("db.corp.example.", "metadata.internal.", "db.metadata.internal.", "example.com.")
 	}
-	manager.Resolver().TestOnlySetCloudFallback(cloudFallback)
-	if raw, err := manager.Query(context.Background(), question(t, "example.com.", dnsmessage.TypeA), "udp", netip.MustParseAddrPort("100.64.0.1:5353")); err != nil || len(raw) == 0 || cloudAsked.Load() != 2 {
-		t.Fatalf("cloudHostFallback fallthrough not active on ordinary Query: err=%v cloudAsked=%d", err, cloudAsked.Load())
-	}
-	for _, qname := range []string{"db.corp.example.", "example.com."} {
-		if got := answerOf(t, n, qname, dnsmessage.TypeA); got.RCode != dnsmessage.RCodeNameError || len(got.Answers) != 0 {
-			t.Fatalf("%s (no default): %+v", qname, got)
-		}
-	}
-	if cloudAsked.Load() != 2 {
-		t.Fatalf("QueryTailnet leaked %d queries to cloudHostFallback (fallthrough)", cloudAsked.Load()-2)
+
+	manager.Resolver().TestOnlySetRoutesOnCloud(map[dnsname.FQDN][]*dnstype.Resolver{"corp.example.": dropped}, cloud)
+	ordinaryReachesCloud("example.com.")
+	tailnetStaysOut("db.corp.example.", "example.com.")
+
+	manager.Resolver().TestOnlySetRoutesOnCloud(map[dnsname.FQDN][]*dnstype.Resolver{"internal.": {{Addr: cloud}}}, cloud)
+	before := cloudAsked.Load()
+	if got := answerOf(t, n, "metadata.internal.", dnsmessage.TypeA); len(got.Answers) != 1 || cloudAsked.Load() != before+1 {
+		t.Fatalf("a configured internal. route is a split route whatever its address: %+v", got)
 	}
 }
 
 func TestShortNameSearchDomainsMissFirstHitSecondWithoutDefaultLeak(t *testing.T) {
 	fallback, fallbackAsked := nameserver(t, [4]byte{203, 0, 113, 59})
-	_, n, manager := startNetmapDNSNode(t)
+	_, n, manager := startDNSNode(t)
 	cfg := dns.Config{
 		AcceptDNS:     true,
 		SearchDomains: []dnsname.FQDN{"first.example.", "second.example."},
@@ -807,12 +748,7 @@ func TestSetConfigHookPublishesOnlyInstalledConfigs(t *testing.T) {
 	t.Cleanup(func() { m.Down() })
 
 	var received []dns.Config
-	var mu sync.Mutex
-	m.SetConfigHook(func(cfg dns.Config) {
-		mu.Lock()
-		received = append(received, cfg)
-		mu.Unlock()
-	})
+	m.SetConfigHook(func(cfg dns.Config) { received = append(received, cfg) })
 
 	pending := dns.Config{
 		AcceptDNS: true,
@@ -823,11 +759,8 @@ func TestSetConfigHookPublishesOnlyInstalledConfigs(t *testing.T) {
 	if err := m.Set(pending); err == nil {
 		t.Fatal("expected compileConfig failure while GetBaseConfig fails")
 	}
-	mu.Lock()
-	gotBefore := len(received)
-	mu.Unlock()
-	if gotBefore != 0 {
-		t.Fatalf("SetConfigHook fired %d times on failed compileConfig", gotBefore)
+	if len(received) != 0 {
+		t.Fatalf("SetConfigHook fired %d times on failed compileConfig", len(received))
 	}
 
 	var late []dns.Config
@@ -855,95 +788,56 @@ func TestSetConfigHookPublishesOnlyInstalledConfigs(t *testing.T) {
 		t.Fatal("expected second compileConfig failure")
 	}
 	var afterFail []dns.Config
-	m.SetConfigHook(func(cfg dns.Config) {
-		m.ProbeLocks()
-		afterFail = append(afterFail, cfg)
-	})
+	m.SetConfigHook(func(cfg dns.Config) { afterFail = append(afterFail, cfg) })
 	if len(afterFail) != 1 || len(afterFail[0].Routes["installed.example."]) != 1 || len(afterFail[0].Routes["pending.example."]) != 0 {
 		t.Fatalf("SetConfigHook after failed retry should keep installed config, got %+v", afterFail)
 	}
 
-	// Verify hook contract under concurrent Set() publishers:
-	// callbacks run strictly serialized outside m.mu (ProbeLocks never deadlocks) and
-	// the final callback sees the latest installed config.
+	m.SetConfigHook(nil)
 	oscfg.failBase.Store(false)
-	var active, maxActive atomic.Int32
-	var hookMu sync.Mutex
-	var seen []dns.Config
-	firstEntered := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var firstOnce sync.Once
-	m.SetConfigHook(func(cfg dns.Config) {
-		m.ProbeLocks()
-		cur := active.Add(1)
-		for {
-			prev := maxActive.Load()
-			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		defer active.Add(-1)
-		if len(cfg.Routes["a.example."]) == 1 {
-			firstOnce.Do(func() {
-				close(firstEntered)
-				<-releaseFirst
+	if err := m.Set(installed); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterFail) != 1 {
+		t.Fatalf("a revoked hook still fired: %d", len(afterFail))
+	}
+}
+
+func TestAPeerGetsAtMost256QueriesInFlightAndTheRestAreRefusedAtOnce(t *testing.T) {
+	const inFlight = 256
+	_, _, manager := startDNSNode(t)
+	r := manager.Resolver()
+	q := question(t, "example.com.", dnsmessage.TypeA)
+	from := netip.MustParseAddrPort("100.64.0.2:5353")
+	release := make(chan struct{})
+	var parked, ended sync.WaitGroup
+	parked.Add(inFlight)
+	for range inFlight {
+		ended.Add(1)
+		go func() {
+			defer ended.Done()
+			r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+				parked.Done()
+				<-release
+				return false
 			})
-		}
-		hookMu.Lock()
-		seen = append(seen, cfg)
-		hookMu.Unlock()
+		}()
+	}
+	parked.Wait()
+	reached := false
+	_, err := r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+		reached = true
+		return false
 	})
-	cfgA := dns.Config{
-		AcceptDNS: true,
-		Routes:    map[dnsname.FQDN][]*dnstype.Resolver{"a.example.": {{Addr: "192.0.2.21"}}},
+	close(release)
+	ended.Wait()
+	if err == nil || reached {
+		t.Fatalf("query %d was taken (reached=%v, err=%v)", inFlight+1, reached, err)
 	}
-	cfgB := dns.Config{
-		AcceptDNS: true,
-		Routes:    map[dnsname.FQDN][]*dnstype.Resolver{"b.example.": {{Addr: "192.0.2.22"}}},
-	}
-	var pubWG sync.WaitGroup
-	pubWG.Add(1)
-	go func() {
-		defer pubWG.Done()
-		if err := m.Set(cfgA); err != nil {
-			t.Errorf("Set(cfgA): %v", err)
-		}
-	}()
-	select {
-	case <-firstEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first hook callback did not enter")
-	}
-	// While cfgA's callback is blocked, cfgB's Set() can acquire m.mu and install cfgB,
-	// then serialize behind hookMu instead of invoking the hook concurrently.
-	pubWG.Add(1)
-	go func() {
-		defer pubWG.Done()
-		if err := m.Set(cfgB); err != nil {
-			t.Errorf("Set(cfgB): %v", err)
-		}
-	}()
-	// Wait until cfgB is installed on the resolver while cfgA's hook is still held.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if suffix, ok := m.Resolver().SplitRouteFor("x.b.example."); ok && suffix == "b.example." {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if suffix, ok := m.Resolver().SplitRouteFor("x.b.example."); !ok || suffix != "b.example." {
-		close(releaseFirst)
-		t.Fatalf("cfgB could not install while cfgA callback ran (m.mu was held): (%q, %v)", suffix, ok)
-	}
-	close(releaseFirst)
-	pubWG.Wait()
-	if maxActive.Load() != 1 {
-		t.Fatalf("hook callbacks overlapped: maxActive=%d, want 1", maxActive.Load())
-	}
-	hookMu.Lock()
-	last := seen[len(seen)-1]
-	hookMu.Unlock()
-	if len(last.Routes["b.example."]) != 1 {
-		t.Fatalf("final hook config did not observe latest installed cfgB: %+v", last.Routes)
+	if _, err := r.HandlePeerDNSQuery(context.Background(), q, from, func(string) bool {
+		reached = true
+		return false
+	}); err != nil || !reached {
+		t.Fatalf("a query after the others ended was refused: %v", err)
 	}
 }

@@ -31,10 +31,9 @@ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<Smu
             return quarantine("option 'smux' is not implemented yet");
         }
         if !matches!(out.protocol.as_str(), "" | "smux" | "yamux" | "h2mux") {
-            return Err(Fail::Hard(ConfigError::new(format!(
-                "unknown smux protocol: {}",
-                out.protocol
-            ))));
+            return Err(Fail::Hard(ConfigError::new(
+                "'smux.protocol': unknown smux protocol",
+            )));
         }
     }
     Ok(Some(out))
@@ -201,12 +200,12 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) 
     })
 }
 
-pub(super) fn shadow_tls_opts(mut o: Fields<'_>, node: &str) -> R<ShadowTlsOpts> {
+pub(super) fn shadow_tls_opts(mut o: Fields<'_>) -> R<ShadowTlsOpts> {
     let host = o.req_string("host")?;
     let version = o.opt_u16("version")?.unwrap_or(2);
     let version = u8::try_from(version).unwrap_or(0);
     if !(1..=3).contains(&version) {
-        return quarantine(format!("{node} shadow-tls version error: {version}"));
+        return quarantine("'version': shadow-tls version error");
     }
     let alpn = if o.has("alpn") {
         o.strings("alpn")?

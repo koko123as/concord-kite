@@ -1,64 +1,17 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+use concord_common::domain::lowercase;
+use concord_config::domain::{InvalidDomain, check, valid_and_split};
 
 use crate::DomainMatch;
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid domain {domain:?}: {reason}")]
-pub struct InvalidDomain {
-    pub domain: String,
-    pub reason: &'static str,
-}
-
-fn invalid(domain: &str, reason: &'static str) -> InvalidDomain {
-    InvalidDomain {
-        domain: domain.to_string(),
-        reason,
+pub(crate) fn ascii_lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
     }
-}
-
-/// Checks a pattern or a name that is already lower-cased.
-fn validate(lowered: &str) -> Result<(), &'static str> {
-    if lowered.is_empty() {
-        return Err("domain is empty");
-    }
-    if lowered.ends_with('.') {
-        return Err("trailing dot is not allowed");
-    }
-    if lowered.starts_with(char::is_whitespace) {
-        return Err("leading whitespace is not allowed");
-    }
-    if lowered.ends_with(char::is_whitespace) {
-        return Err("trailing whitespace is not allowed");
-    }
-    if lowered.split('.').skip(1).any(str::is_empty) {
-        return Err("label is empty");
-    }
-    let count = lowered.split('.').count();
-    for (index, part) in lowered.split('.').enumerate() {
-        if part.contains('+') {
-            if part != "+" {
-                return Err("'+' wildcard must occupy the entire label");
-            }
-            if index != 0 {
-                return Err("'+' wildcard is only allowed in the first label");
-            }
-            if count == 1 {
-                return Err("'+' wildcard must be followed by another label");
-            }
-        }
-        if part.contains('*') && part != "*" {
-            return Err("'*' wildcard must occupy the entire label");
-        }
-    }
-    Ok(())
-}
-
-/// Lower-cases and splits a domain pattern. An empty first label is the
-/// `.example.com` form; `+` and `*` must fill a whole label.
-pub fn split_domain(domain: &str) -> Result<Vec<String>, InvalidDomain> {
-    let lowered = domain.to_lowercase();
-    validate(&lowered).map_err(|reason| invalid(domain, reason))?;
-    Ok(lowered.split('.').map(str::to_string).collect())
 }
 
 struct Node<T> {
@@ -93,7 +46,7 @@ impl<T: Clone> DomainTrie<T> {
     }
 
     pub fn insert(&mut self, domain: &str, data: T) -> Result<(), InvalidDomain> {
-        let mut parts = split_domain(domain)?;
+        let mut parts = valid_and_split(domain)?;
         if parts.first().is_some_and(|first| first == "+") {
             self.insert_parts(parts.get(1..).unwrap_or_default(), data.clone());
             if let Some(first) = parts.first_mut() {
@@ -123,11 +76,11 @@ impl<T: Clone> DomainTrie<T> {
             copy.make_ascii_lowercase();
             return self.search_lowered(std::str::from_utf8(copy).ok()?);
         }
-        self.search_lowered(&domain.to_lowercase())
+        self.search_lowered(&lowercase(domain))
     }
 
     fn search_lowered(&self, lowered: &str) -> Option<&T> {
-        validate(lowered).ok()?;
+        check(lowered).ok()?;
         if lowered.starts_with('.') {
             return None;
         }
@@ -225,6 +178,16 @@ mod tests {
     }
 
     #[test]
+    fn a_final_capital_sigma_is_lowered_like_any_other() {
+        for tail in ["", "-1.test", ".test"] {
+            let trie = trie(&[&format!("+.ΟΔΟΣ{tail}")]);
+            assert!(trie.search(&format!("οδοσ{tail}")).is_some(), "{tail}");
+            assert!(trie.search(&format!("οδος{tail}")).is_none(), "{tail}");
+            assert!(trie.search(&format!("ΟΔΟΣ{tail}")).is_some(), "{tail}");
+        }
+    }
+
+    #[test]
     fn static_labels_beat_wildcards() {
         let t = trie(&["*.example.com", "a.example.com", "+.example.com"]);
         assert_eq!(t.search("a.example.com"), Some(&1));
@@ -234,13 +197,9 @@ mod tests {
 
     #[test]
     fn invalid_patterns_are_rejected() {
-        for bad in [
-            "", "a.com.", " a.com", "a.com ", "a..com", "a+.com", "x.+.com", "+", "a*b.com",
-        ] {
-            assert!(split_domain(bad).is_err(), "{bad:?}");
-        }
         let mut t = DomainTrie::<()>::new();
         assert!(t.insert("bad..com", ()).is_err());
+        assert!(t.insert("a+.com", ()).is_err());
     }
 
     #[test]

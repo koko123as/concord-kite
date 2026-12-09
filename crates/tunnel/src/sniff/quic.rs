@@ -8,16 +8,16 @@ use super::quic_crypto::{InitialKey, VERSIONS, Version, decrypt_initial};
 use super::tls::{HANDSHAKE_HEADER_LEN, client_hello_size, read_client_hello};
 
 /// How long the caller waits for all fragments before routing without a domain.
-pub const QUIC_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const QUIC_WAIT: Duration = Duration::from_secs(3);
 
 /// A resource policy sharing the 64 KiB TCP budget, not a protocol limit.
-const MAX_CRYPTO_STREAM_OFFSET: usize = 64 * 1024;
+pub(super) const MAX_CRYPTO_STREAM_OFFSET: usize = 64 * 1024;
 
 const FRAME_PADDING: u8 = 0x00;
 const FRAME_PING: u8 = 0x01;
 const FRAME_ACK: u8 = 0x02;
 const FRAME_ACK_WITH_ECN: u8 = 0x03;
-const FRAME_CRYPTO: u8 = 0x06;
+pub(super) const FRAME_CRYPTO: u8 = 0x06;
 const FRAME_CONNECTION_CLOSE: u8 = 0x1c;
 
 struct Reader<'a> {
@@ -83,7 +83,7 @@ enum QuicState {
     Closed,
 }
 
-pub struct QuicSniffer {
+pub(crate) struct QuicSniffer {
     state: QuicState,
     policy: Arc<Policy>,
     override_dest: DestOverride,
@@ -91,19 +91,19 @@ pub struct QuicSniffer {
 
 /// Lightweight result extracted when a [`QuicSniffer`] completes, allowing the 64 KiB
 /// reassembly buffer and initial keys to be dropped immediately.
-pub struct SniffOutcome {
+pub(crate) struct SniffOutcome {
     host: ValidatedHost,
     policy: Arc<Policy>,
     override_dest: DestOverride,
 }
 
 impl SniffOutcome {
-    #[cfg(test)]
-    pub(crate) fn host(&self) -> &str {
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(super) fn host(&self) -> &str {
         self.host.as_str()
     }
 
-    pub fn apply(&self, target: &mut SniffTarget<'_>) {
+    pub(crate) fn apply(&self, target: &mut SniffTarget<'_>) {
         if !self.policy.is_skipped_domain(&self.host) {
             replace_domain(target, &self.host, self.override_dest);
         } else {
@@ -121,7 +121,7 @@ impl QuicSniffer {
         }
     }
 
-    pub fn feed(&mut self, packet: &[u8]) {
+    pub(crate) fn feed(&mut self, packet: &[u8]) {
         let QuicState::Waiting(reassembler) = &mut self.state else {
             return;
         };
@@ -132,13 +132,8 @@ impl QuicSniffer {
         }
     }
 
-    pub fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         !matches!(self.state, QuicState::Waiting(_))
-    }
-
-    /// For the caller to end sniffing when `QUIC_WAIT` elapsed.
-    pub fn close(&mut self) {
-        self.state = QuicState::Closed;
     }
 
     pub(crate) fn take_outcome(&mut self) -> Option<SniffOutcome> {
@@ -151,10 +146,6 @@ impl QuicSniffer {
             policy: self.policy.clone(),
             override_dest: self.override_dest,
         })
-    }
-
-    pub fn into_outcome(mut self) -> Option<SniffOutcome> {
-        self.take_outcome()
     }
 }
 

@@ -8,7 +8,8 @@ use windows_sys::Win32::Foundation::{
     GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, CheckTokenMembership,
@@ -33,6 +34,38 @@ impl Drop for LocalMem {
         unsafe {
             LocalFree(self.0);
         }
+    }
+}
+
+/// Admits only the system, administrators and the given users, for a file to be created with: a
+/// file created without one takes whatever its directory grants.
+pub(super) struct PrivateDescriptor(LocalMem);
+
+impl PrivateDescriptor {
+    pub(super) fn new<'a>(users: impl IntoIterator<Item = &'a str>) -> io::Result<Self> {
+        let mut sddl = String::from("D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        for sid in users {
+            sddl.extend(["(A;;FA;;;", sid, ")"]);
+        }
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `wide` is NUL-terminated; the returned descriptor is freed by `LocalMem`.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(LocalMem(descriptor)))
+    }
+
+    pub(super) fn as_ptr(&self) -> *const c_void {
+        self.0.0
     }
 }
 

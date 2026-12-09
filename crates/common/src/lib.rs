@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod budget;
 pub mod cidr;
 pub mod clock;
+pub mod domain;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;
@@ -15,6 +16,7 @@ pub mod redirect;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
+pub mod xhttp;
 
 #[cfg(feature = "io")]
 pub mod addr_codec;
@@ -28,10 +30,14 @@ pub mod error;
 pub mod event;
 #[cfg(feature = "io")]
 pub mod flow;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 #[cfg(feature = "io")]
 pub mod intercept;
 #[cfg(feature = "io")]
 pub mod layered;
+#[cfg(feature = "io")]
+pub mod linger;
 pub mod mesh;
 #[cfg(feature = "io")]
 pub mod outbound;
@@ -71,7 +77,7 @@ pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
     Special, UdpFlow, next_conn,
 };
-pub use options::{CoreOptions, FindProcessMode, LogLevel, TunnelMode};
+pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
 #[cfg(any(test, feature = "testing"))]
 pub use pressure::memory_pressure;
 pub use pressure::{MemoryPressure, under_memory_pressure};
@@ -80,7 +86,7 @@ pub use timing::{ConnStep, ConnTiming};
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
 #[cfg(feature = "io")]
-pub use error::{CoreError, io_error, no_retry};
+pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralChange, Initiator,
@@ -94,11 +100,11 @@ pub use flow::{
 };
 #[cfg(feature = "io")]
 pub use outbound::{
-    DialCx, DialEnv, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo, OutboundKind,
-    SockOpts, SocketFactory,
+    DialCx, DialEnv, Found, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo,
+    OutboundKind, SockOpts, SocketFactory, arrange, candidates,
 };
 #[cfg(feature = "io")]
-pub use owned_tcp::{OwnedTcp, TcpRead};
+pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
     Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,

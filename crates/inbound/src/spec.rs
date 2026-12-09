@@ -203,12 +203,9 @@ impl<'a> AuthMode<'a> {
 
 /// Authentication policy shared by HTTP and SOCKS inbounds.
 #[derive(Clone, Copy)]
-pub(crate) enum CredentialPolicy<'a> {
-    Plain(AuthMode<'a>),
-    WithHost {
-        mode: AuthMode<'a>,
-        host: &'a HostCredential,
-    },
+pub(crate) struct CredentialPolicy<'a> {
+    mode: AuthMode<'a>,
+    host: Option<&'a HostCredential>,
 }
 
 impl<'a> CredentialPolicy<'a> {
@@ -216,25 +213,22 @@ impl<'a> CredentialPolicy<'a> {
         auth: Option<&'a Authenticator>,
         host: Option<&'a HostCredential>,
     ) -> Self {
-        let mode = auth.map_or(AuthMode::Open, AuthMode::Required);
-        match host {
-            Some(host) => Self::WithHost { mode, host },
-            None => Self::Plain(mode),
+        Self {
+            mode: auth.map_or(AuthMode::Open, AuthMode::Required),
+            host,
         }
     }
 
     pub(crate) fn mode(self) -> AuthMode<'a> {
-        match self {
-            Self::Plain(mode) | Self::WithHost { mode, .. } => mode,
-        }
+        self.mode
     }
 
     pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
-        match self {
-            Self::WithHost { host, .. } if credentials.is_some_and(|(u, p)| host.matches(u, p)) => {
+        match self.host {
+            Some(host) if credentials.is_some_and(|(u, p)| host.matches(u, p)) => {
                 Some(Authenticated::Host)
             }
-            Self::Plain(mode) | Self::WithHost { mode, .. } => mode.authenticate(credentials),
+            _ => self.mode.authenticate(credentials),
         }
     }
 }

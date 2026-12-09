@@ -443,6 +443,42 @@ async fn standalone_restore_respects_membership_and_the_profile_switch() {
 }
 
 #[tokio::test]
+async fn a_home_taken_again_after_another_is_read_from_its_own_selection_file() {
+    let rig = Rig::new(SELECT).await;
+    rig.engine.set_profile_controller(true);
+    let apply = || {
+        rig.engine.setup(SetupRequest {
+            source: concord_engine::ProfileSource::Working,
+            selected: BTreeMap::new(),
+            options: CoreOptions::default(),
+        })
+    };
+    let init = |home: &std::path::Path| {
+        let home = home.to_str().unwrap().to_string();
+        let engine = rig.engine.clone();
+        async move { engine.init_async(&home, 0).await.unwrap() }
+    };
+    let file = rig._home.path().join("selected.bin");
+    apply().await.unwrap();
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+
+    let other = tempfile::tempdir().unwrap();
+    init(other.path()).await;
+    // What a new directory under the same name would hold.
+    std::fs::remove_file(&file).unwrap();
+    init(rig._home.path()).await;
+    apply().await.unwrap();
+    assert_ne!(
+        rig.engine.selections().get("G").map(String::as_str),
+        Some("REJECT")
+    );
+    rig.engine.select("G", "REJECT").await.unwrap();
+    assert!(file.is_file());
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
     let rig = Rig::new(SELECT).await;
     let file = rig._home.path().join("selected.bin");
@@ -517,4 +553,17 @@ proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
     assert_eq!(selected.origin, Origin::Core);
     assert!(selected.seq > applied.seq);
     rig.engine.shutdown().await;
+}
+
+trait TestDelay {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult;
+}
+
+impl TestDelay for Engine {
+    async fn test_delay(&self, name: &str, url: &str, timeout: u64) -> concord_common::DelayResult {
+        let (named, expected) = (concord_engine::DelayTarget::Named, Default::default());
+        self.prepare_delay(url, expected, timeout)
+            .run(&named, name)
+            .await
+    }
 }

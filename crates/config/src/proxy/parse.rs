@@ -160,7 +160,7 @@ fn parse_typed(
         });
     }
     if !T0_PROXY_TYPES.contains(&type_name) && !T1_PROXY_TYPES.contains(&type_name) {
-        return quarantine(format!("unknown proxy type '{type_name}'"));
+        return quarantine("'type': unknown proxy type");
     }
     if !caps.proxy_types.contains(&type_name) {
         return quarantine(format!("proxy type '{type_name}' is not implemented yet"));
@@ -201,7 +201,7 @@ fn parse_typed(
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
-        _ => return quarantine(format!("unknown proxy type '{type_name}'")),
+        _ => return quarantine("'type': unknown proxy type"),
     };
     Ok((kind, common, smux))
 }
@@ -542,8 +542,7 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
     if let Some(mut o) = f.sub("obfs-opts")? {
         out.obfs_mode = o.string("mode")?;
         if out.obfs_mode == "shadow-tls" {
-            let node = format!("snell {}:{}", out.server, out.port);
-            out.shadow_tls = Some(shadow_tls_opts(o, &node)?);
+            out.shadow_tls = Some(shadow_tls_opts(o)?);
         } else if out.obfs_mode == "jls" {
             out.jls = Some(jls_plugin(o)?);
         } else {
@@ -641,6 +640,30 @@ mod tests {
 
     fn error(value: Value) -> String {
         parse(value).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_quarantine_reason_does_not_quote_the_configured_value() {
+        let ss = |plugin: &str, opts: Value| {
+            json!({"name": "n", "type": "ss", "server": "hunter2.test", "port": 443,
+                "cipher": "aes-128-gcm", "password": "p", "plugin": plugin, "plugin-opts": opts})
+        };
+        for node in [
+            json!({"name": "n", "type": "hunter2"}),
+            ss("hunter2", json!({})),
+            ss("shadow-tls", json!({"host": "h.test", "version": 9})),
+            json!({"name": "n", "type": "snell", "server": "hunter2.test", "port": 443, "psk": "p",
+                "obfs-opts": {"mode": "shadow-tls", "host": "h.test", "version": 9}}),
+            json!({"name": "n", "type": "vless", "server": "s.test", "port": 443,
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "tls": true,
+                "shadow-tls-opts": {"password": "p", "version": 9}}),
+        ] {
+            let reason = quarantined(node);
+            assert!(
+                !reason.contains("hunter2") && !reason.contains('9'),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -1133,7 +1156,7 @@ mod tests {
                 json!({"name": "n", "type": "trojan", "server": "x", "port": 1,
             "password": "p", "shadow-tls-opts": {"password": "s", "version": 4}})
             )
-            .contains("unknown protocol version: 4")
+            .contains("'shadow-tls-opts.version': unknown protocol version")
         );
 
         let ss = def(
@@ -1181,7 +1204,7 @@ mod tests {
             (
                 json!({"name": "s", "type": "ss", "server": "x", "port": 1, "cipher": "aes-128-gcm", "password": "p",
                        "plugin": "shadow-tls", "plugin-opts": {"host": "a.test", "password": "x", "version": 0}}),
-                "shadow-tls version error: 0",
+                "'version': shadow-tls version error",
             ),
         ];
         for (node, reason) in cases {

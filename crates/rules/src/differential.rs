@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use concord_common::addr::is_lan;
 use concord_common::{InboundKind, Network};
+use concord_config::domain::wildcard_match;
 use concord_config::mitm::regex_source;
 use concord_config::net::IpCidr;
 use concord_config::rule::{NetworkKind, parse_rule};
@@ -10,9 +12,8 @@ use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 
-use crate::geo::is_lan;
 use crate::testkit::{Flow, Kit, Trace, drive};
-use crate::text::{equal_fold, wildcard_match};
+use crate::text::equal_fold;
 use crate::{Behavior, Cond, RouteProgram, RuleDef, RuleSet};
 
 const HOSTS: [&str; 12] = [
@@ -308,7 +309,7 @@ fn install_sets(kit: &Kit) -> HashMap<&'static str, SetModel> {
     let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     kit.sets
         .declare("dom", Behavior::Domain)
-        .store(RuleSet::from_entries(Behavior::Domain, &strings(&domains), &env).set);
+        .store(RuleSet::from_entries(Behavior::Domain, strings(&domains), &env).set);
     out.insert(
         "dom",
         SetModel {
@@ -324,7 +325,7 @@ fn install_sets(kit: &Kit) -> HashMap<&'static str, SetModel> {
 
     kit.sets
         .declare("ips", Behavior::IpCidr)
-        .store(RuleSet::from_entries(Behavior::IpCidr, &strings(&cidrs), &env).set);
+        .store(RuleSet::from_entries(Behavior::IpCidr, strings(&cidrs), &env).set);
     out.insert(
         "ips",
         SetModel {
@@ -440,16 +441,13 @@ impl Model<'_> {
     fn eval(&mut self, cond: &Cond, src: bool, resolves: bool, view: View) -> bool {
         match cond {
             Cond::Match => true,
-            Cond::Domain(p) => self.host() == p.to_lowercase(),
+            Cond::Domain(p) => self.host() == p.as_str(),
             Cond::DomainSuffix(p) => {
-                let p = p.to_lowercase();
                 let host = self.host();
-                host == p || host.ends_with(&format!(".{p}"))
+                host == p.as_str() || host.ends_with(&format!(".{p}"))
             }
-            Cond::DomainKeyword(p) => self.host().contains(&p.to_lowercase()),
-            Cond::DomainWildcard(p) => {
-                wildcard_match(p.to_lowercase().as_bytes(), self.host().as_bytes(), false)
-            }
+            Cond::DomainKeyword(p) => self.host().contains(p.as_str()),
+            Cond::DomainWildcard(p) => wildcard_match(p.as_bytes(), self.host().as_bytes(), false),
             Cond::DomainRegex(p) => regex::Regex::new(p).unwrap().is_match(self.host()),
             Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
                 let src = src || matches!(cond, Cond::SrcIpCidr(_));
@@ -651,7 +649,8 @@ fn compile_case(
         .iter()
         .map(|(name, lines)| (name.clone(), parse(lines)))
         .collect();
-    let program = RouteProgram::compile(&rules, &subs, &kit.env(merge))
+    let lines = case.rules.iter().map(String::as_str).collect();
+    let program = RouteProgram::compile_lines(&lines, &subs, &kit.env(merge))
         .unwrap_or_else(|err| panic!("{err}\n{:#?}", case.rules));
     (program, rules, subs)
 }

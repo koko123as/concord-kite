@@ -167,7 +167,7 @@ fn shadow_tls_options_are_read_as_the_ss_plugin_reads_them() {
     else {
         panic!("a shadow-tls version mihomo checks only when dialing sets the node aside");
     };
-    assert!(reason.contains("shadow-tls version error: 4"), "{reason}");
+    assert!(reason.contains("shadow-tls version error"), "{reason}");
 }
 
 async fn read_after_close_with(scheme: Scheme, wire: Vec<u8>) -> std::io::Result<Vec<u8>> {

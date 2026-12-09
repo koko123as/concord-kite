@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::serve::{
-    InboundCx, Peer, ReloadOutcome, ServeFuture, UdpEndpoint, UdpEndpointService, UdpReload,
+    InboundCx, Peer, ReloadOutcome, ServeFuture, StartedUdp, UdpEndpoint, UdpEndpointService,
+    UdpReload, UdpServe,
 };
 use concord_quic::{ObfsSpec, Released};
 use quinn::crypto::rustls::QuicServerConfig;
@@ -107,7 +108,7 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
         self: Arc<Self>,
         socket: std::net::UdpSocket,
         cx: Arc<InboundCx>,
-    ) -> io::Result<(UdpReload<Self>, ServeFuture)> {
+    ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         let first = self.0.clone();
         let tasks = cx.tasks.clone();
         let stop = CancellationToken::new();
@@ -120,7 +121,7 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
             })?;
         let bound = endpoint.local_addr()?;
         let bound_server = first.clone();
-        let (tx, current) = watch::channel((first.clone(), cx));
+        let (tx, current) = watch::channel((first.clone(), cx.clone()));
         let reload: UdpReload<Self> = Box::new(move |next, cx| {
             if !bound_server.same_socket(&next.0) {
                 return ReloadOutcome::Rebind;
@@ -133,17 +134,17 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
         let fut = Box::pin(async move {
             let _stop_guard = stop_guard;
             let closing = Closing(Some(endpoint.clone()));
-            serve(first, &endpoint, bound, socket_state, current).await;
+            serve((first, cx), &endpoint, bound, socket_state, current).await;
             stop.cancel();
             drop(endpoint);
             closing.release(released).await;
         });
-        Ok((reload, fut))
+        Ok((reload, UdpServe::in_task(fut)))
     }
 }
 
 async fn serve<S: QuicServer>(
-    mut serving: Arc<S>,
+    mut serving: (Arc<S>, Arc<InboundCx>),
     endpoint: &Endpoint,
     bound: SocketAddr,
     socket_state: S::SocketState,
@@ -155,9 +156,8 @@ async fn serve<S: QuicServer>(
                 if changed.is_err() {
                     return;
                 }
-                let next = current.borrow_and_update().0.clone();
-                endpoint.set_server_config(Some(next.server_config(&socket_state)));
-                serving = next;
+                serving = current.borrow_and_update().clone();
+                endpoint.set_server_config(Some(serving.0.server_config(&socket_state)));
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
@@ -169,8 +169,8 @@ async fn serve<S: QuicServer>(
                     src: SocketAddr::new(unmap(src.ip()), src.port()),
                     local: SocketAddr::new(unmap(local), bound.port()),
                 };
-                let cx = current.borrow().1.clone();
-                cx.tasks.spawn(serving.clone().connection(
+                let (server, cx) = serving.clone();
+                cx.tasks.spawn(server.connection(
                     incoming,
                     peer,
                     cx.clone(),
@@ -214,10 +214,10 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::server::quic_testing::{Flows, client_endpoint, tls_setup};
+    use crate::server::quic_testing::{Flows, client_endpoint, inbound_cx, tls_setup};
     use crate::util::lock;
 
-    type Seen = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
+    type Seen = Arc<Mutex<Vec<(&'static str, Vec<u8>, Arc<str>)>>>;
 
     struct TestQuic {
         alpn: &'static str,
@@ -269,7 +269,7 @@ mod tests {
             self: Arc<Self>,
             incoming: Incoming,
             _peer: Peer,
-            _cx: Arc<InboundCx>,
+            cx: Arc<InboundCx>,
             _state: (),
         ) -> ServeFuture {
             Box::pin(async move {
@@ -284,19 +284,14 @@ mod tests {
                     .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
                     .and_then(|d| d.protocol)
                     .unwrap_or_default();
-                lock(&self.seen).push((self.alpn, protocol));
+                lock(&self.seen).push((self.alpn, protocol, cx.name.clone()));
                 self.accepted.notify_waiters();
             })
         }
     }
 
     fn test_cx() -> Arc<InboundCx> {
-        Arc::new(InboundCx {
-            name: "quic-test".into(),
-            special: None,
-            handler: Arc::new(Flows::default()),
-            tasks: crate::testing::test_tasks(),
-        })
+        inbound_cx(Arc::new(Flows::default()))
     }
 
     #[tokio::test]
@@ -313,7 +308,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, run) = v1_svc.start(socket, cx.clone()).unwrap();
+        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
 
         // Reload before the serving task polls `changed`: the reload callback must not
         // install v2's ServerConfig into Quinn ahead of `serve` switching `serving`.
@@ -325,7 +320,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let configured = v2_configured.notified();
-        let task = cx.tasks.spawn(run);
+        let stopped = serve.spawn(&cx.tasks);
         tokio::time::timeout(Duration::from_secs(3), configured)
             .await
             .expect("serving task should install v2 ServerConfig on reload");
@@ -352,11 +347,48 @@ mod tests {
         })
         .await
         .expect("v2 service should accept connection");
-        assert_eq!(*lock(&seen), vec![("v2", b"v2".to_vec())]);
+        assert_eq!(*lock(&seen), vec![("v2", b"v2".to_vec(), "in".into())]);
 
         conn.close(VarInt::from_u32(0), b"");
         drop(running);
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), stopped).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_takes_service_and_context_from_one_generation() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(Notify::new());
+        let v1 = Arc::new(TestQuic::new("v1", seen.clone(), accepted.clone()));
+        let v2 = Arc::new(TestQuic::new("v2", seen.clone(), accepted.clone()));
+        let old = test_cx();
+        let new = Arc::new(InboundCx {
+            name: "new".into(),
+            special: None,
+            handler: old.handler.clone(),
+            tasks: old.tasks.clone(),
+        });
+        let server = Endpoint::server(v1.config.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (tx, current) = watch::channel((v1.clone(), old.clone()));
+        // Published, and not yet seen by `serve`.
+        tx.send_if_modified(|pair| {
+            *pair = (v2, new);
+            false
+        });
+        let serving =
+            tokio::spawn(async move { serve((v1, old), &server, addr, (), current).await });
+
+        let client = client_endpoint("127.0.0.1:0".parse().unwrap(), b"v1");
+        let _conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while lock(&seen).is_empty() {
+                accepted.notified().await;
+            }
+        })
+        .await
+        .expect("the connection should be served");
+        assert_eq!(*lock(&seen), vec![("v1", b"v1".to_vec(), "in".into())]);
+        serving.abort();
     }
 
     #[tokio::test]
@@ -369,12 +401,13 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, run) = v1_svc.start(socket, cx.clone()).unwrap();
-        let task = cx.tasks.spawn(run);
+        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
+        let stop_serving = CancellationToken::new();
+        let stopped = serve.spawn(&cx.tasks.with_stop(stop_serving.clone()));
         tokio::task::yield_now().await;
 
-        task.abort();
-        let _ = task.await;
+        stop_serving.cancel();
+        stopped.await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let rebound = loop {

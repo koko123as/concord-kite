@@ -1,9 +1,12 @@
 mod arrival;
+#[cfg(any(test, feature = "fuzzing"))]
+mod audit;
 mod inline;
+#[cfg(test)]
+mod tests;
 
-use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -19,11 +22,10 @@ use crate::cc::Congestion;
 use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
-use crate::tcp::{Egress, Event, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{DropReason, TcpSegment, parse_tcp};
+use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
+use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
 
 pub use arrival::TcpArrival;
-use arrival::send_rst_raw;
 use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
@@ -49,7 +51,8 @@ pub enum TcpInput {
     Opened,
     /// Connection limits or another stack's ownership refused a SYN.
     Refused,
-    /// A reset was sent: a rejected SYN or a segment for no connection.
+    /// A rejected SYN or a segment for no connection, answered with a reset while the pass's
+    /// budget lasts.
     Reset,
     Dropped(DropReason),
 }
@@ -66,6 +69,7 @@ pub struct Accepted {
 const MAX_CONNECTIONS: usize = 16_384;
 pub const MIN_FLOW_CAPACITY: usize = 1024;
 const EVICT_SCAN: usize = 64;
+const RESET_BURST: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StackConfig {
@@ -122,7 +126,9 @@ pub struct TcpStack {
     by_addr: HashMap<(SocketAddr, SocketAddr), u32>,
     notifier: Arc<Notifier>,
     pool: Arc<ChunkPool>,
-    timers: BinaryHeap<Reverse<(u64, u32, u32)>>,
+    /// A set: a deadline scheduled again, as a keepalive is after every busy spell, is one
+    /// entry.
+    timers: BTreeSet<(u64, u32, u32)>,
     touched: Vec<ConnId>,
     blocked: Vec<ConnId>,
     dirty: Vec<ConnId>,
@@ -134,6 +140,7 @@ pub struct TcpStack {
     receiving: usize,
     receive_epoch: u64,
     batch_now: Option<u64>,
+    resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
     inline: InlineSlot,
 }
@@ -149,7 +156,7 @@ impl TcpStack {
             by_addr: HashMap::new(),
             notifier: Arc::default(),
             pool: ChunkPool::new_shared(config.pool_limit),
-            timers: BinaryHeap::new(),
+            timers: BTreeSet::new(),
             touched: Vec::new(),
             blocked: Vec::new(),
             dirty: Vec::new(),
@@ -161,6 +168,7 @@ impl TcpStack {
             receiving: 0,
             receive_epoch: 0,
             batch_now: None,
+            resets_left: RESET_BURST,
             flow_owner: None,
             inline: InlineSlot::default(),
         }
@@ -261,45 +269,30 @@ impl TcpStack {
         Some((id, shared))
     }
 
+    /// The first of up to `EVICT_SCAN` connections from slot `from` that is `evictable`, and
+    /// the slot after the last one looked at.
     fn scan_evict_window(
         &self,
-        start: usize,
-        limit: usize,
-        pred: impl Fn(&Conn) -> bool,
+        from: usize,
+        evictable: impl Fn(&Conn) -> bool,
     ) -> (Option<ConnId>, usize) {
         let len = self.slots.len();
-        if len == 0 || limit == 0 {
-            return (None, 0);
-        }
-        let start = start % len;
-        let mut occupied = 0usize;
-        let mut steps = 0usize;
-        for (index, slot) in self
-            .slots
-            .iter()
-            .enumerate()
-            .skip(start)
-            .chain(self.slots.iter().enumerate().take(start))
-        {
-            steps += 1;
+        let ring = self.slots.iter().enumerate().cycle().skip(from % len);
+        let mut occupied = 0;
+        for (step, (index, slot)) in ring.take(len).enumerate() {
             let Some(conn) = slot.conn.as_deref() else {
                 continue;
             };
             occupied += 1;
-            if pred(conn) {
-                return (
-                    Some(ConnId {
-                        index: index as u32,
-                        generation: slot.generation,
-                    }),
-                    steps,
-                );
-            }
-            if occupied >= limit {
-                break;
+            let id = evictable(conn).then_some(ConnId {
+                index: index as u32,
+                generation: slot.generation,
+            });
+            if id.is_some() || occupied == EVICT_SCAN {
+                return (id, from + step + 1);
             }
         }
-        (None, steps)
+        (None, from + len)
     }
 
     fn evict_flow(&mut self) -> bool {
@@ -307,32 +300,24 @@ impl TcpStack {
         if len == 0 {
             return false;
         }
-        let start = self.evict_cursor % len;
-        let (victim, steps1) = self.scan_evict_window(start, EVICT_SCAN, |conn| {
+        let (mut victim, mut next) = self.scan_evict_window(self.evict_cursor % len, |conn| {
             (conn.tcb.is_closed() || conn.tcb.is_time_wait()) && !conn.draining()
         });
-        let (victim, advance) = if victim.is_some() {
-            (victim, steps1)
-        } else {
-            let start2 = (start + steps1) % len;
-            let (victim2, steps2) =
-                self.scan_evict_window(start2, EVICT_SCAN, |conn| conn.tcb.is_syn_received());
-            let advance = if victim2.is_some() {
-                steps1 + steps2
-            } else {
-                steps1
-            };
-            (victim2, advance)
-        };
-        self.evict_cursor = (start + advance) % len;
+        if victim.is_none()
+            && let (Some(id), after) =
+                self.scan_evict_window(next, |conn| conn.tcb.is_syn_received())
+        {
+            (victim, next) = (Some(id), after);
+        }
+        self.evict_cursor = next % len;
         let Some(id) = victim else {
             return false;
         };
-        if let Some(conn) = self.take(id) {
-            self.remove(id, conn);
-            return true;
-        }
-        false
+        let Some(conn) = self.take(id) else {
+            return false;
+        };
+        self.remove(id, conn);
+        true
     }
 
     fn take(&mut self, id: ConnId) -> Option<Box<Conn>> {
@@ -442,6 +427,27 @@ impl TcpStack {
         }
     }
 
+    /// Hands an ICMP error to the connection whose segment it quotes. False when `view` is
+    /// not an ICMP error about TCP, which leaves it to the host. A caller that gathers
+    /// arrivals [`flush`](Self::flush)es them first, so the error meets the state they leave.
+    pub fn icmp_error(&mut self, view: &IpView<'_>, egress: &mut dyn Egress) -> bool {
+        let Some((error, quoted)) = crate::icmp::parse_error(view) else {
+            return false;
+        };
+        self.flush_inline(egress);
+        let Some(&index) = self.by_addr.get(&(quoted.local, quoted.remote)) else {
+            return true;
+        };
+        let id = self.id_of(index);
+        let Some(mut conn) = self.take(id) else {
+            return true;
+        };
+        conn.tcb
+            .on_icmp_error(error, quoted.seq, &mut conn.shared.lock(), &mut self.wakes);
+        self.settle(id, conn, egress);
+        true
+    }
+
     pub(super) fn lookup_tcp<'a>(
         &self,
         src: IpAddr,
@@ -497,9 +503,9 @@ impl TcpStack {
         now: u64,
         gather: &mut Gather<'a>,
     ) {
-        let event = {
+        let established = {
             let mut state = conn.shared.lock();
-            let event = conn.tcb.input(
+            let established = conn.tcb.input(
                 seg,
                 payload,
                 now,
@@ -512,13 +518,9 @@ impl TcpStack {
                 self.stop_receiving(&mut conn.receiving);
                 gather.write(&mut state, &self.pool);
             }
-            event
+            established
         };
-        self.on_event(conn, event);
-    }
-
-    fn on_event(&mut self, conn: &mut Conn, event: Event) {
-        if event.established && conn.passive {
+        if established && conn.passive {
             self.accepted.push_back(Accepted {
                 local: conn.tcb.local,
                 remote: conn.tcb.remote,
@@ -538,8 +540,8 @@ impl TcpStack {
                 conn.socket = None;
             }
         }
-        if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-            send_rst_raw(egress, local, remote, seq, Some(ack));
+        if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+            self.send_reset(egress, local, remote, reset);
         }
         if conn.tcb.is_closed() && !conn.draining() {
             self.remove(id, conn);
@@ -586,13 +588,14 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
+        self.resets_left = RESET_BURST;
         self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
         self.run_output(now, egress);
         self.wakes.wake();
-        self.timers.peek().map(|Reverse((at, _, _))| *at)
+        self.timers.first().map(|&(at, _, _)| at)
     }
 
     fn run_dirty(&mut self, now: u64, egress: &mut dyn Egress) {
@@ -639,11 +642,11 @@ impl TcpStack {
     }
 
     fn run_timers(&mut self, now: u64, egress: &mut dyn Egress) {
-        while let Some(Reverse((at, index, generation))) = self.timers.peek().copied() {
+        while let Some(&(at, index, generation)) = self.timers.first() {
             if at > now {
                 break;
             }
-            self.timers.pop();
+            self.timers.pop_first();
             let id = ConnId { index, generation };
             let Some(mut conn) = self.take(id) else {
                 continue;
@@ -654,11 +657,8 @@ impl TcpStack {
             }
             conn.sched_at = None;
             if conn.tcb.next_deadline().is_some_and(|due| due <= now) {
-                let event = {
-                    let mut state = conn.shared.lock();
-                    conn.tcb.on_timer(now, &mut state, egress, &mut self.wakes)
-                };
-                self.on_event(&mut conn, event);
+                conn.tcb
+                    .on_timer(now, &mut conn.shared.lock(), egress, &mut self.wakes);
             }
             self.settle(id, conn, egress);
         }
@@ -709,9 +709,6 @@ impl TcpStack {
                     }
                 }
             }
-            if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-                send_rst_raw(egress, local, remote, seq, Some(ack));
-            }
             if conn.tcb.is_closed() && !conn.draining() {
                 self.remove(id, conn);
                 continue;
@@ -720,7 +717,7 @@ impl TcpStack {
                 && conn.sched_at.is_none_or(|at| due < at)
             {
                 conn.sched_at = Some(due);
-                self.timers.push(Reverse((due, id.index, id.generation)));
+                self.timers.insert((due, id.index, id.generation));
             }
             self.put_back(id, conn);
         }
@@ -749,23 +746,34 @@ impl TcpStack {
         !self.blocked.is_empty()
     }
 
-    /// Closes every connection; their streams fail with `ConnectionReset`.
-    pub fn shutdown(&mut self) {
+    /// Closes every connection and resets its peer unless it is in TIME_WAIT; their streams
+    /// fail with `ConnectionReset`.
+    pub fn shutdown(&mut self, egress: &mut dyn Egress) {
         self.claim_pending_inline_for_shutdown();
         self.inline.disable();
-        for slot in &mut self.slots {
-            if let Some(conn) = slot.conn.take() {
-                let mut state = conn.shared.lock();
-                let unclaimed = state.attach.take();
-                if let Some(socket) = conn.socket.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                } else if let Some(socket) = unclaimed.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                }
-                state.passthrough = None;
-                for waker in state.fail(io::ErrorKind::ConnectionReset) {
+        let kind = io::ErrorKind::ConnectionReset;
+        for index in 0..self.slots.len() {
+            let Some(mut conn) = self.slots.get_mut(index).and_then(|slot| slot.conn.take()) else {
+                continue;
+            };
+            let mut state = conn.shared.lock();
+            let unclaimed = state.attach.take();
+            if let Some(socket) = conn.socket.as_deref() {
+                socket.close(&mut state, Err(kind));
+            } else if let Some(socket) = unclaimed.as_deref() {
+                socket.close(&mut state, Err(kind));
+            }
+            state.passthrough = None;
+            if conn.tcb.is_time_wait() {
+                for waker in state.fail(kind) {
                     self.wakes.add(waker);
                 }
+            } else {
+                conn.tcb.abort(&mut state, &mut self.wakes, kind);
+            }
+            drop(state);
+            if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+                self.send_reset(egress, local, remote, reset);
             }
         }
         self.by_addr.clear();

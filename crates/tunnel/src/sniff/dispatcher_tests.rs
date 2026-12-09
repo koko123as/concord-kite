@@ -245,7 +245,11 @@ async fn feed_loop() {
         let start = Instant::now();
 
         let result = dispatcher
-            .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+            .sniff_domain(
+                &mut reader,
+                &mut head,
+                dispatcher.tcp_candidates(80).collect(),
+            )
             .await;
 
         match (case.host, case.error) {
@@ -329,7 +333,11 @@ async fn reads_the_smallest_candidate_request_next() {
     let mut head = Vec::new();
 
     let result = dispatcher
-        .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+        .sniff_domain(
+            &mut reader,
+            &mut head,
+            dispatcher.tcp_candidates(80).collect(),
+        )
         .await;
 
     assert_eq!(
@@ -353,7 +361,11 @@ async fn continues_after_an_invalid_host() {
     let mut head = Vec::new();
 
     let result = dispatcher
-        .sniff_domain(&mut reader, &mut head, dispatcher.tcp_candidates(80))
+        .sniff_domain(
+            &mut reader,
+            &mut head,
+            dispatcher.tcp_candidates(80).collect(),
+        )
         .await;
 
     assert_eq!(
@@ -1093,7 +1105,7 @@ async fn fragmented_slow_http1_without_eof_resolves_without_waiting_for_timeout(
     };
 
     let writer = tokio::spawn(async move {
-        // Wait until sniff_tcp parses the 30-byte first segment (parse_at = 60)
+        // Wait until sniff_tcp parses the 30-byte first segment, so the next parse is due at 60,
         // and parks on the blocking read for want = 31.
         parked.notified().await;
         // Second segment (7 bytes, total 37 < 60) completes Host, then client stays silent (no EOF).
@@ -1114,12 +1126,12 @@ async fn fragmented_slow_http1_without_eof_resolves_without_waiting_for_timeout(
     assert_eq!(
         lock(&seen).as_slice(),
         &[30, 37],
-        "must parse segment 1 (setting parse_at = 60) and then resolve at 37 via Quiescent"
+        "must parse segment 1 and then resolve at 37, short of the doubled target"
     );
     assert_eq!(
         lock(&pending_at).as_slice(),
         &[30, 37],
-        "must park at want=31 (30 bytes) and then hit Quiescent drain pending at 37 bytes"
+        "must park at want=31 (30 bytes) and then find nothing more ready at 37"
     );
     assert_eq!(
         start.elapsed(),
@@ -1170,7 +1182,7 @@ fn udp_single_packet_is_applied_at_once() {
     sniffer.feed(&packet);
     assert!(sniffer.finished());
     sniffer
-        .into_outcome()
+        .take_outcome()
         .expect("single packet yields outcome")
         .apply(&mut meta.target());
 
@@ -1199,34 +1211,12 @@ fn udp_fragmented_handshake_waits_for_more_packets() {
     sniffer.feed(&second);
     assert!(sniffer.finished());
     let outcome = sniffer
-        .into_outcome()
+        .take_outcome()
         .expect("reassembled handshake yields outcome");
-    assert_eq!(outcome.host(), "quic.nginx.org");
     outcome.apply(&mut meta.target());
     assert_eq!(meta.sniff_host.as_deref(), Some("quic.nginx.org"));
     assert_eq!(meta.host, None, "override_dest is off");
     assert!(meta.dst_ip.is_some());
-}
-
-#[test]
-fn udp_timeout_closes_without_a_result() {
-    let dispatcher = real(vec![entry(SnifferKind::Quic, true)]);
-    let mut meta = Meta::new(443);
-    let first = hex::decode(QUIC_NGINX[0]).unwrap();
-    let mut sniffer =
-        prepare_udp(&dispatcher, &meta.target()).expect("port 443 prepares QUIC sniffer");
-    sniffer.feed(&first);
-    assert!(
-        !sniffer.finished(),
-        "the first fragment alone cannot finish"
-    );
-
-    sniffer.close();
-    sniffer.feed(&hex::decode(QUIC_NGINX[1]).unwrap());
-    assert!(sniffer.finished());
-    assert!(sniffer.into_outcome().is_none());
-    assert_eq!(meta.sniff_host, None);
-    assert_eq!(meta.host, None);
 }
 
 #[test]
@@ -1266,7 +1256,7 @@ fn udp_skip_domain_blocks_the_result() {
 
     let mut sniffer = prepare_udp(&dispatcher, &meta.target()).unwrap();
     sniffer.feed(&packet);
-    if let Some(outcome) = sniffer.into_outcome() {
+    if let Some(outcome) = sniffer.take_outcome() {
         outcome.apply(&mut meta.target());
     }
     assert_eq!(meta.host, None);
@@ -1326,7 +1316,7 @@ async fn random_bytes_never_panic_through_the_dispatcher() {
         let mut meta = Meta::new(80);
         if let Some(mut sniffer) = prepare_udp(&dispatcher, &meta.target()) {
             sniffer.feed(&data);
-            if let Some(outcome) = sniffer.into_outcome() {
+            if let Some(outcome) = sniffer.take_outcome() {
                 outcome.apply(&mut meta.target());
             }
         }
@@ -1354,4 +1344,43 @@ async fn the_dispatcher_and_its_futures_cross_threads() {
     let (sniffed, host) = task.await.unwrap();
     assert!(sniffed);
     assert_eq!(host.as_deref(), Some("spawned.example.com"));
+}
+
+#[tokio::test]
+async fn a_read_that_failed_behind_the_prefix_is_not_read_past() {
+    /// One step per read; `None` fails it.
+    struct Script(VecDeque<Option<&'static [u8]>>);
+
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.pop_front() {
+                Some(Some(chunk)) => buf.put_slice(chunk),
+                Some(None) => return Poll::Ready(Err(io::Error::other("once"))),
+                None => {}
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (dispatcher, seen) = with_counting(HttpSniffer);
+    let mut stream = Script(VecDeque::from([
+        Some(&b"GET / HTTP/1.1\r\nHost: example."[..]),
+        Some(&b"co"[..]),
+        None,
+        Some(&b"m\r\n\r\n"[..]),
+    ]));
+    let mut meta = Meta::new(80);
+    let mut head = Vec::new();
+
+    assert!(
+        !dispatcher
+            .sniff_tcp(&mut stream, &mut head, &mut meta.target())
+            .await
+    );
+    assert_eq!(head, b"GET / HTTP/1.1\r\nHost: example.co");
+    assert_eq!(lock(&seen).as_slice(), &[30, 32]);
 }

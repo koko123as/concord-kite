@@ -82,7 +82,8 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
                'one.test': {address: '203.0.113.1', ttl: 60},\
                'many.test': {addresses: ['203.0.113.2', '2001:db8::2']},\
                'server.test': {server: '192.0.2.53'},\
-               'bad.test': {address: 'nowhere'},\
+               'bad.test': {address: 'k8mark'},\
+               'bads.test': {server: 'k8mark'},\
              };\
              $done(answers[$domain] || {})",
         )],
@@ -90,6 +91,7 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
     )
     .await;
     let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    let said = crate::testing::Diagnostics::installed();
     assert_eq!(
         hooks.dns("dns", "one.test").await,
         DnsScriptAnswer::Addresses {
@@ -109,6 +111,13 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
         DnsScriptAnswer::Servers(vec![SocketAddr::new(ip("192.0.2.53"), 53)])
     );
     assert_eq!(hooks.dns("dns", "bad.test").await, DnsScriptAnswer::Resolve);
+    assert_eq!(
+        hooks.dns("dns", "bads.test").await,
+        DnsScriptAnswer::Resolve
+    );
+    let said = said.text();
+    assert!(said.contains("dns script dns for bads.test"), "{said}");
+    assert!(!said.contains("k8mark"), "{said}");
     assert_eq!(
         hooks.dns("dns", "other.test").await,
         DnsScriptAnswer::Resolve

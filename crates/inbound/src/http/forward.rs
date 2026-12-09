@@ -16,13 +16,13 @@ use tokio::io::{
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::body::{MessageFraming, copy_body, request_framing, response_framing};
+use super::body::{CopyError, MessageFraming, copy_body, response_framing};
 use super::head::{
-    Headers, MAX_RESPONSE_HEAD, RequestHead, ResponseHead, fill, read_response_head,
-    read_response_head_bounded, strip_hop_by_hop, strip_proxy_headers,
+    Headers, MAX_RESPONSE_HEAD, ResponseHead, fill, read_response_head_bounded, strip_hop_by_hop,
+    strip_proxy_headers,
 };
 use super::target::{Authority, Target, parse_absolute, parse_authority};
-use super::{ConnHeader, Next, Session, status_text, write_bounded_until};
+use super::{ConnHeader, Next, Request, Reuse, Session, status_text, write_bounded_until};
 use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -31,42 +31,21 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PoolKey = (Address, bool);
 
-#[derive(Clone, Copy)]
-enum Scheme {
-    Plain,
-    Tls,
-}
-
-enum Transport {
-    Plain,
-    Tls(String),
-}
-
 struct DialTarget {
     dst: Address,
-    transport: Transport,
+    tls_name: Option<String>,
 }
 
 impl DialTarget {
-    fn from_authority(authority: &Authority, scheme: Scheme) -> Self {
-        let (port, transport) = match scheme {
-            Scheme::Plain => (authority.dial_port(false), Transport::Plain),
-            Scheme::Tls => (
-                authority.dial_port(true),
-                Transport::Tls(authority.host.clone()),
-            ),
-        };
+    fn from_authority(authority: &Authority, tls: bool) -> Self {
         Self {
-            dst: dst_address(&authority.host, port),
-            transport,
+            dst: dst_address(&authority.host, authority.dial_port(tls)),
+            tls_name: tls.then(|| authority.host.clone()),
         }
     }
 
     fn key(&self) -> PoolKey {
-        (
-            self.dst.clone(),
-            matches!(self.transport, Transport::Tls(_)),
-        )
+        (self.dst.clone(), self.tls_name.is_some())
     }
 }
 
@@ -74,21 +53,21 @@ impl DialTarget {
 /// Go's duplicate-Host rejection (`metacubex/http/request.go:1133`): reject multiple `Host`
 /// headers, override URL authority with a non-empty `Host`, then strip literal `:80` while
 /// preserving non-literal ports like `:080`.
-fn resolve_http_authority(mut authority: Authority, headers: &Headers) -> io::Result<Authority> {
+fn resolve_http_authority(url: Option<Authority>, headers: &Headers) -> Option<Authority> {
     let mut hosts = headers.get_all("Host");
-    if let Some(first) = hosts.next() {
-        if hosts.next().is_some() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let host = std::str::from_utf8(first)
-            .map_err(|_| io::ErrorKind::InvalidInput)?
-            .trim();
-        if !host.is_empty() {
-            authority = parse_authority(host).ok_or(io::ErrorKind::InvalidInput)?;
-        }
+    let host = std::str::from_utf8(hosts.next().unwrap_or_default())
+        .ok()?
+        .trim();
+    if hosts.next().is_some() {
+        return None;
     }
+    let mut authority = if host.is_empty() {
+        url?
+    } else {
+        parse_authority(host)?
+    };
     authority.strip_extra_80();
-    Ok(authority)
+    Some(authority)
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +80,51 @@ enum ProxyMode {
 enum Upload {
     Complete,
     Aborted,
+}
+
+struct Outbound {
+    dial: DialTarget,
+    headers: Headers,
+    wire: Vec<u8>,
+}
+
+impl Outbound {
+    /// `Err` is the status that refuses a forwarded request; an Upgrade is closed without one.
+    fn new(
+        method: &str,
+        target: &str,
+        headers: Headers,
+        framing: &MessageFraming,
+        mode: ProxyMode,
+    ) -> Result<Self, u16> {
+        let url = parse_absolute(target);
+        let (url_authority, path, tls) = match &url {
+            Some(url) => {
+                if !matches!(
+                    (mode, url.scheme.as_str()),
+                    (_, "http" | "https") | (ProxyMode::Upgrade, "ws" | "wss")
+                ) {
+                    return Err(502);
+                }
+                (Some(url.authority.clone()), url.path.as_str(), url.is_tls())
+            }
+            None => match mode {
+                ProxyMode::Forward => return Err(400),
+                ProxyMode::Upgrade => (None, target, false),
+            },
+        };
+        let authority = resolve_http_authority(url_authority, &headers).ok_or(400u16)?;
+        let mut headers = clean_request_headers(headers, mode);
+        if let (ProxyMode::Forward, Some(url)) = (mode, &url) {
+            headers = with_url_credentials(headers, url);
+        }
+        let wire = request_bytes(method, path, &authority.host_header(), &headers, framing);
+        Ok(Self {
+            dial: DialTarget::from_authority(&authority, tls),
+            headers,
+            wire,
+        })
+    }
 }
 
 pub(super) struct Upstream {
@@ -202,9 +226,9 @@ impl Upstreams {
     }
 
     async fn dial(&self, target: &DialTarget, client: &Client) -> io::Result<Upstream> {
-        let tls = match &target.transport {
-            Transport::Plain => None,
-            Transport::Tls(name) => {
+        let tls = match &target.tls_name {
+            None => None,
+            Some(name) => {
                 let dialer = self.ctx.tls().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::Unsupported, "TLS dialer unavailable")
                 })?;
@@ -239,16 +263,15 @@ impl Upstreams {
 
 enum Failure {
     NothingWritten,
-    PartialWrite,
     NoResponse,
-    PartialResponse,
-    BadResponse,
+    /// Answered with 502.
+    BadGateway,
     Broken,
 }
 
 struct Outcome {
     upstream_reusable: bool,
-    client_close: bool,
+    next: Next,
 }
 
 fn is_replayable(method: &str, outbound_headers: &Headers, has_body: bool) -> bool {
@@ -269,13 +292,13 @@ async fn write_request_head<W: AsyncWrite + Unpin>(
                 return Err(if written == 0 {
                     Failure::NothingWritten
                 } else {
-                    Failure::PartialWrite
+                    Failure::BadGateway
                 });
             }
             Ok(n) => written += n,
         }
     }
-    writer.flush().await.map_err(|_| Failure::PartialWrite)?;
+    writer.flush().await.map_err(|_| Failure::BadGateway)?;
     Ok(())
 }
 
@@ -348,10 +371,10 @@ async fn read_final_response_head<R: AsyncRead + Unpin>(
     loop {
         let (head, used) = match read_response_head_bounded(upstream, ubuf, budget).await {
             Ok(Some(pair)) => pair,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Failure::BadResponse),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Failure::BadGateway),
             Ok(None) | Err(_) => {
                 return Err(if saw_bytes || !ubuf.is_empty() {
-                    Failure::PartialResponse
+                    Failure::BadGateway
                 } else {
                     Failure::NoResponse
                 });
@@ -360,7 +383,7 @@ async fn read_final_response_head<R: AsyncRead + Unpin>(
         saw_bytes = true;
         budget = budget.saturating_sub(used);
         let framing = response_framing(head.minor, method, head.status, &head.headers)
-            .map_err(|_| Failure::BadResponse)?;
+            .map_err(|_| Failure::BadGateway)?;
         if (100..200).contains(&head.status) && head.status != 101 {
             continue;
         }
@@ -394,15 +417,18 @@ async fn write_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let upstream_close = head.status == 101
         || head.headers.has_token("Connection", "close")
         || (head.minor == 0 && !head.headers.has_token("Connection", "keep-alive"));
-    let client_close = upload == Upload::Aborted
-        || framing.is_eof()
-        || !keep_alive
-        || (upstream_close && !framing.is_positive_length());
-    let upstream_reusable = upload == Upload::Complete && !upstream_close && !framing.is_eof();
-    let conn = if client_close {
-        ConnHeader::Close
+    let next = if upload == Upload::Aborted {
+        Next::Linger
+    } else if framing.is_eof() || !keep_alive || (upstream_close && !framing.is_positive_length()) {
+        Next::Close
     } else {
+        Next::Continue
+    };
+    let upstream_reusable = upload == Upload::Complete && !upstream_close && !framing.is_eof();
+    let conn = if next == Next::Continue {
         ConnHeader::KeepAlive
+    } else {
+        ConnHeader::Close
     };
     let out = serialize_response_head(head, ProxyMode::Forward, &framing, conn);
     client.write_all(&out).await.map_err(|_| Failure::Broken)?;
@@ -412,7 +438,7 @@ async fn write_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client.flush().await.map_err(|_| Failure::Broken)?;
     Ok(Outcome {
         upstream_reusable,
-        client_close,
+        next,
     })
 }
 
@@ -443,7 +469,7 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let upload_res = {
                 let mut upload = pin!(async {
                     copy_body(req_framing, crd, cbuf, uwr).await?;
-                    uwr.flush().await
+                    uwr.flush().await.map_err(CopyError::Sink)
                 });
                 tokio::select! {
                     biased;
@@ -454,7 +480,10 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             match upload_res {
                 Err(early_head) => Some(early_head),
                 Ok(Ok(())) => None,
-                Ok(Err(_)) => Some(await_final_head(response.as_mut(), crd, cbuf).await?),
+                Ok(Err(CopyError::Sink(_))) => {
+                    Some(await_final_head(response.as_mut(), crd, cbuf).await?)
+                }
+                Ok(Err(CopyError::Source(_))) => return Err(Failure::BadGateway),
             }
         } else {
             None
@@ -489,53 +518,38 @@ fn with_url_credentials(mut headers: Headers, target: &Target) -> Headers {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
-    pub(super) async fn forward(
-        &mut self,
-        head: RequestHead,
-        keep_alive: bool,
-    ) -> io::Result<Next> {
-        let req_framing = request_framing(head.minor, &head.method, &head.headers)?;
-        let has_body = req_framing.has_body();
-        let error_next = if keep_alive && !has_body {
-            Next::Continue
-        } else {
-            Next::Close
-        };
-        let Some(target) = parse_absolute(&head.target) else {
-            return self.reply_error(head.minor, 400, error_next).await;
-        };
-        if !matches!(target.scheme.as_str(), "http" | "https") {
-            return self.reply_error(head.minor, 502, error_next).await;
-        }
-        let Ok(authority) = resolve_http_authority(target.authority.clone(), &head.headers) else {
-            return self.reply_error(head.minor, 400, error_next).await;
-        };
-        let scheme = if target.is_tls() {
-            Scheme::Tls
-        } else {
-            Scheme::Plain
-        };
-        let dial_target = DialTarget::from_authority(&authority, scheme);
-        let key = dial_target.key();
-        let outbound_headers = with_url_credentials(
-            clean_request_headers(head.headers, ProxyMode::Forward),
-            &target,
-        );
-        let replayable = is_replayable(&head.method, &outbound_headers, has_body);
-        let request = request_bytes(
+    pub(super) async fn forward(&mut self, request: Request) -> io::Result<Next> {
+        let Request {
+            head,
+            framing,
+            reuse:
+                Reuse {
+                    keep_alive,
+                    after_error: error_next,
+                },
+        } = request;
+        let outbound = match Outbound::new(
             &head.method,
-            &target.path,
-            &authority.host_header(),
-            &outbound_headers,
-            &req_framing,
-        );
+            &head.target,
+            head.headers,
+            &framing,
+            ProxyMode::Forward,
+        ) {
+            Ok(outbound) => outbound,
+            Err(status) => return self.reply_error(head.minor, status, error_next).await,
+        };
+        let has_body = framing.has_body();
+        let replayable = is_replayable(&head.method, &outbound.headers, has_body);
+        let key = outbound.dial.key();
 
-        let mut req_body = Some(req_framing);
-        let mut retry = !has_body;
         loop {
             let (mut upstream, reused) = match self.upstreams.take(&key) {
                 Some(upstream) => (upstream, true),
-                None => match self.upstreams.dial(&dial_target, self.auth.client()).await {
+                None => match self
+                    .upstreams
+                    .dial(&outbound.dial, self.auth.client())
+                    .await
+                {
                     Ok(upstream) => (upstream, false),
                     Err(_) => return self.reply_error(head.minor, 502, error_next).await,
                 },
@@ -543,8 +557,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             match exchange(
                 (&mut self.rd, &mut self.rbuf, &mut self.wr),
                 &mut upstream,
-                &request,
-                req_body.take().unwrap_or(MessageFraming::Empty),
+                &outbound.wire,
+                framing.clone(),
                 &head.method,
                 keep_alive,
             )
@@ -554,25 +568,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     if outcome.upstream_reusable {
                         self.upstreams.put(key, upstream);
                     }
-                    return Ok(if outcome.client_close {
-                        Next::Close
-                    } else {
-                        Next::Continue
-                    });
+                    return Ok(outcome.next);
                 }
-                Err(Failure::NothingWritten) if reused && retry => {
-                    retry = false;
-                }
-                Err(Failure::NoResponse) if reused && retry && replayable => {
-                    retry = false;
-                }
+                // A second attempt cannot be `reused`: `take` removed the pool's only entry.
+                Err(Failure::NothingWritten) if reused && !has_body => {}
+                Err(Failure::NoResponse) if reused && replayable => {}
                 Err(Failure::Broken) => return Err(io::ErrorKind::BrokenPipe.into()),
                 Err(_) => return self.reply_error(head.minor, 502, error_next).await,
             }
         }
     }
 
-    pub(super) async fn upgrade(self, head: RequestHead) -> io::Result<()> {
+    pub(super) async fn upgrade(self, request: Request) -> io::Result<()> {
+        let Request { head, framing, .. } = request;
         let Session {
             mut rd,
             mut wr,
@@ -580,50 +588,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             upstreams,
             auth,
         } = self;
-        let (authority, path, scheme) = match parse_absolute(&head.target) {
-            Some(target) => {
-                if !matches!(target.scheme.as_str(), "http" | "https" | "ws" | "wss") {
-                    return Err(io::ErrorKind::Unsupported.into());
-                }
-                let scheme = if target.is_tls() {
-                    Scheme::Tls
-                } else {
-                    Scheme::Plain
-                };
-                let authority = resolve_http_authority(target.authority, &head.headers)?;
-                (authority, target.path, scheme)
-            }
-            None => {
-                let mut hosts = head.headers.get_all("Host");
-                let first = hosts.next().ok_or(io::ErrorKind::InvalidInput)?;
-                if hosts.next().is_some() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                let host = std::str::from_utf8(first).map_err(|_| io::ErrorKind::InvalidInput)?;
-                let mut authority =
-                    parse_authority(host.trim()).ok_or(io::ErrorKind::InvalidInput)?;
-                authority.strip_extra_80();
-                (authority, head.target.clone(), Scheme::Plain)
-            }
-        };
-        let req_framing = request_framing(head.minor, &head.method, &head.headers)?;
-        let outbound_headers = clean_request_headers(head.headers, ProxyMode::Upgrade);
-        let request = request_bytes(
+        let outbound = Outbound::new(
             &head.method,
-            &path,
-            &authority.host_header(),
-            &outbound_headers,
-            &req_framing,
-        );
-        let dial_target = DialTarget::from_authority(&authority, scheme);
-        let mut upstream = upstreams.dial(&dial_target, auth.client()).await?;
-        upstream.wr.write_all(&request).await?;
-        copy_body(req_framing, &mut rd, &mut rbuf, &mut upstream.wr).await?;
+            &head.target,
+            head.headers,
+            &framing,
+            ProxyMode::Upgrade,
+        )
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut upstream = upstreams.dial(&outbound.dial, auth.client()).await?;
+        upstream.wr.write_all(&outbound.wire).await?;
+        copy_body(framing, &mut rd, &mut rbuf, &mut upstream.wr).await?;
         upstream.wr.flush().await?;
 
-        let response = read_response_head(&mut upstream.rd, &mut upstream.buf)
-            .await?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let (response, _) =
+            read_response_head_bounded(&mut upstream.rd, &mut upstream.buf, MAX_RESPONSE_HEAD)
+                .await?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
         let resp_framing = response_framing(
             response.minor,
             &head.method,
@@ -679,18 +660,18 @@ mod tests {
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", 200).await,
-            Err(Failure::BadResponse)
+            Err(Failure::BadGateway)
         ));
     }
 
     #[tokio::test]
-    async fn interim_1xx_is_consumed_and_eof_after_1xx_is_partial_response_not_no_response() {
+    async fn eof_after_an_interim_1xx_is_a_bad_gateway_not_a_silent_origin() {
         let wire = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
         let mut reader = &wire[..];
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", MAX_RESPONSE_HEAD).await,
-            Err(Failure::PartialResponse)
+            Err(Failure::BadGateway)
         ));
     }
 
@@ -701,7 +682,7 @@ mod tests {
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", MAX_RESPONSE_HEAD).await,
-            Err(Failure::BadResponse)
+            Err(Failure::BadGateway)
         ));
     }
 }

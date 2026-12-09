@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -8,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use concord_common::query_trail;
 use concord_common::sync::lock;
-use concord_common::{CoreError, EventSink, Initiator, LookupIps, Tasks};
+use concord_common::{CoreError, EventSink, Initiator, Joined, LookupIps, Tasks, shared};
 use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::op::{Message, Query, ResponseCode};
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::{Name, RecordType};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -52,9 +53,7 @@ pub(crate) async fn batch_exchange(
             });
         }
         pending.push(async move {
-            let answer = tokio::time::timeout_at(cx.deadline, client.exchange(req, cx))
-                .await
-                .unwrap_or_else(|_| Err(timed_out()));
+            let answer = client.exchange(req, cx).await;
             (client, answer)
         });
     }
@@ -94,18 +93,21 @@ pub(crate) async fn batch_exchange(
             .map(io::Error::kind)
             .unwrap_or(io::ErrorKind::Other)
     };
-    Err(io::Error::new(kind, AllFailed(first_error)))
+    Err(io::Error::new(
+        kind,
+        AllFailed(Joined(first_error.into_iter().collect())),
+    ))
 }
 
-/// Every upstream of a batch failed; the first failure is kept as the source, so a reader can
-/// still tell what it was.
+/// Every upstream of a batch failed. The first failure is kept as one of several attempts, so a
+/// reader can still tell what it was, but no one upstream's failure stands for the batch.
 #[derive(Debug)]
-struct AllFailed(Option<io::Error>);
+struct AllFailed(Joined);
 
 impl fmt::Display for AllFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("all DNS requests failed")?;
-        match &self.0 {
+        match self.0.0.first() {
             Some(err) => write!(f, ", first error: {err}"),
             None => Ok(()),
         }
@@ -114,23 +116,7 @@ impl fmt::Display for AllFailed {
 
 impl Error for AllFailed {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.as_ref().map(|err| err as &(dyn Error + 'static))
-    }
-}
-
-/// The failure of a flight, handed to every query that joined it.
-#[derive(Debug)]
-struct Shared(Arc<io::Error>);
-
-impl fmt::Display for Shared {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for Shared {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
+        Some(&self.0)
     }
 }
 
@@ -170,6 +156,7 @@ impl PolicyItem {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     msg: Arc<Message>,
     expire: Instant,
@@ -221,12 +208,12 @@ impl Cache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<(Arc<Message>, Instant, Arc<str>)> {
-        let entry = match self {
+    fn get(&mut self, key: &str) -> Option<Entry> {
+        match self {
             Cache::Lru(cache) => cache.get(key),
             Cache::Arc(cache) => cache.get(key),
-        }?;
-        Some((Arc::clone(&entry.msg), entry.expire, entry.upstream.clone()))
+        }
+        .cloned()
     }
 
     fn put(&mut self, key: String, entry: Entry) {
@@ -247,6 +234,8 @@ impl Cache {
 /// The answer and the id of the record that told it, which every caller joining the flight notes.
 type Outcome = (Result<Arc<Message>, Arc<io::Error>>, Option<u64>);
 type Flight = watch::Receiver<Option<Outcome>>;
+/// A question, whether a node asks it, and the nodes it is asked through.
+type FlightKey = (String, bool, Arc<[Arc<str>]>);
 
 enum Retry {
     Once,
@@ -268,7 +257,7 @@ pub(crate) struct GroupParts {
 
 struct GroupState {
     cache: Cache,
-    flights: HashMap<String, Flight>,
+    flights: HashMap<FlightKey, Flight>,
 }
 
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
@@ -300,10 +289,7 @@ impl Group {
         state.cache.clear();
     }
 
-    fn cached(
-        &self,
-        query: &hickory_proto::op::Query,
-    ) -> Option<(Arc<Message>, Instant, Arc<str>)> {
+    fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
         msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
     }
 
@@ -365,19 +351,17 @@ impl Group {
 
     fn spawn_flight(
         self: &Arc<Self>,
-        key: String,
-        request: Message,
+        key: FlightKey,
+        asked: Asked<'static>,
         initiator: Initiator,
         tx: watch::Sender<Option<Outcome>>,
         retry: Retry,
     ) {
         let group = Arc::clone(self);
         dialer::spawn(&self.parts.tasks, async move {
-            let [query, ..] = request.queries.as_slice() else {
-                unreachable!("a flight is only started for a request with a question");
-            };
+            let (request, query) = (&*asked.0, asked.query());
             let trace = Trace::new(query, initiator);
-            let result = group.run_query(&request, query, Cx::new(initiator)).await;
+            let result = group.run_query(request, query, Cx::new(initiator)).await;
             let cached = result
                 .as_ref()
                 .ok()
@@ -419,47 +403,45 @@ impl Group {
             };
             tx.send_replace(Some((answer, id)));
             if let Some(next_tx) = successor {
-                group.spawn_flight(key, request, initiator, next_tx, Retry::Never);
+                group.spawn_flight(key, asked, initiator, next_tx, Retry::Never);
             }
         });
     }
 
     fn join_flight(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
         retry: Retry,
     ) -> Flight {
-        let mut key = msg::cache_key(query);
-        if initiator == Initiator::Proxy {
-            key.insert(0, 'p');
-        }
         // A node asking for its own server must not join the flight that dials it.
-        for via in dialer::through().iter() {
-            key.push('\t');
-            key.push_str(via);
-        }
+        let key = (
+            msg::cache_key(asked.query()),
+            initiator == Initiator::Proxy,
+            dialer::through(),
+        );
         let (tx, rx) = {
             let mut state = lock(&self.state);
-            if let Some(rx) = state.flights.get(&key) {
+            // A flight task that panicked or was stopped leaves its entry with no sender.
+            if let Some(rx) = state.flights.get(&key)
+                && rx.has_changed().is_ok()
+            {
                 return rx.clone();
             }
             let (tx, rx) = watch::channel(None);
             state.flights.insert(key.clone(), rx.clone());
             (tx, rx)
         };
-        self.spawn_flight(key, req.clone(), initiator, tx, retry);
+        self.spawn_flight(key, asked.to_owned(), initiator, tx, retry);
         rx
     }
 
     async fn exchange_uncached(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let mut flight = self.join_flight(req, query, initiator, Retry::Once);
+        let mut flight = self.join_flight(asked, initiator, Retry::Once);
         let outcome = flight
             .wait_for(Option::is_some)
             .await
@@ -471,7 +453,7 @@ impl Group {
         note_for(initiator, id);
         match result {
             Ok(message) => Ok((*message).clone()),
-            Err(err) => Err(io::Error::new(err.kind(), Shared(err))),
+            Err(err) => Err(shared(&err)),
         }
     }
 
@@ -479,14 +461,27 @@ impl Group {
     /// the cached one: its TTLs are those of the moment it was stored.
     fn hit(
         self: &Arc<Self>,
-        req: &Message,
-        query: &Query,
+        asked: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<(Arc<Message>, Age)> {
-        let (cached, expire, upstream) = self.cached(query)?;
+        let held = self.cached(asked.query())?;
+        Some(self.answer_from(asked, initiator, held))
+    }
+
+    fn answer_from(
+        self: &Arc<Self>,
+        asked: &Asked<'_>,
+        initiator: Initiator,
+        Entry {
+            msg: cached,
+            expire,
+            upstream,
+        }: Entry,
+    ) -> (Arc<Message>, Age) {
+        let query = asked.query();
         let now = Instant::now();
         let age = if expire < now {
-            self.join_flight(req, query, initiator, Retry::Never);
+            self.join_flight(asked, initiator, Retry::Never);
             Age::Stale
         } else {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
@@ -500,7 +495,7 @@ impl Group {
             );
             note_for(initiator, id);
         }
-        Some((cached, age))
+        (cached, age)
     }
 
     /// `ExchangeContext`: the cache first, a stale entry is answered with TTL 1
@@ -510,9 +505,17 @@ impl Group {
         req: &Message,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let query = first_question(req)?;
-        let Some((cached, age)) = self.hit(req, query, initiator) else {
-            let mut resp = self.exchange_uncached(req, query, initiator).await?;
+        self.exchange_asked(&Asked::of(req)?, initiator).await
+    }
+
+    pub(crate) async fn exchange_asked(
+        self: &Arc<Self>,
+        asked: &Asked<'_>,
+        initiator: Initiator,
+    ) -> io::Result<Message> {
+        let req = asked.message();
+        let Some((cached, age)) = self.hit(asked, initiator) else {
+            let mut resp = self.exchange_uncached(asked, initiator).await?;
             resp.metadata.id = req.metadata.id;
             return Ok(resp);
         };
@@ -533,11 +536,11 @@ impl Group {
         initiator: Initiator,
         read: impl FnOnce(&Message) -> R + Send,
     ) -> io::Result<R> {
-        let query = first_question(req)?;
-        if let Some((cached, _)) = self.hit(req, query, initiator) {
+        let asked = Asked::of(req)?;
+        if let Some((cached, _)) = self.hit(&asked, initiator) {
             return Ok(read(&cached));
         }
-        let resp = self.exchange_uncached(req, query, initiator).await?;
+        let resp = self.exchange_uncached(&asked, initiator).await?;
         Ok(read(&resp))
     }
 
@@ -547,19 +550,19 @@ impl Group {
         record_type: RecordType,
         initiator: Initiator,
     ) -> io::Result<Vec<IpAddr>> {
-        let query = msg::build_query(host, record_type)
-            .ok_or_else(|| CoreError::IpNotFound(host.to_string()))?;
-        let ips = self
-            .exchange_with(&query, initiator, |resp| {
-                let mut ips = msg::answer_ips(resp);
-                ips.retain(|ip| ip.is_ipv4() == (record_type == RecordType::A));
-                ips
-            })
-            .await?;
-        if ips.is_empty() {
-            return Err(CoreError::IpNotFound(host.to_string()).into());
-        }
-        Ok(ips)
+        let query = question(host, record_type)?;
+        let ips = self.addresses_of(&query, record_type, initiator).await?;
+        found(host, ips)
+    }
+
+    async fn addresses_of(
+        self: &Arc<Self>,
+        query: &Message,
+        record_type: RecordType,
+        initiator: Initiator,
+    ) -> io::Result<Vec<IpAddr>> {
+        self.exchange_with(query, initiator, |resp| addresses(resp, record_type))
+            .await
     }
 
     pub(crate) async fn lookup_v4(
@@ -591,15 +594,22 @@ impl Group {
         host: &str,
         initiator: Initiator,
     ) -> io::Result<LookupIps> {
+        let a = question(host, RecordType::A)?;
+        let aaaa = question(host, RecordType::AAAA)?;
+        if let Some(cached) =
+            self.dual_from_cache(host, &Asked::of(&a)?, &Asked::of(&aaaa)?, initiator)
+        {
+            return cached;
+        }
         let group = Arc::clone(self);
-        let name = host.to_string();
         let v6_task = dialer::spawn(
             &self.parts.tasks,
             query_trail::on_trail(async move {
-                group.lookup_one(&name, RecordType::AAAA, initiator).await
+                group.addresses_of(&aaaa, RecordType::AAAA, initiator).await
             }),
         );
-        let v4 = self.lookup_one(host, RecordType::A, initiator).await;
+        let v4 = self.addresses_of(&a, RecordType::A, initiator).await;
+        let v4 = v4.and_then(|ips| found(host, ips));
         let wait = if self.parts.ipv6_timeout.is_zero() {
             DEFAULT_IPV6_WAIT
         } else {
@@ -609,11 +619,26 @@ impl Group {
             Ok(Ok(Some(Ok(ips)))) => ips,
             _ => Vec::new(),
         };
-        match v4 {
-            Ok(v4) => Ok(LookupIps { v4, v6 }),
-            Err(_) if !v6.is_empty() => Ok(LookupIps { v4: Vec::new(), v6 }),
-            Err(err) => Err(err),
-        }
+        either_family(v4, v6)
+    }
+
+    /// Both families, when both are cached. Both entries are held before either is answered
+    /// from, so neither can turn into an upstream wait that `ipv6-timeout` does not bound.
+    fn dual_from_cache(
+        self: &Arc<Self>,
+        host: &str,
+        a: &Asked<'_>,
+        aaaa: &Asked<'_>,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        let first = self.cached(a.query())?;
+        let second = self.cached(aaaa.query())?;
+        let (v4, _) = self.answer_from(a, initiator, first);
+        let (v6, _) = self.answer_from(aaaa, initiator, second);
+        Some(either_family(
+            found(host, addresses(&v4, RecordType::A)),
+            addresses(&v6, RecordType::AAAA),
+        ))
     }
 
     pub(crate) async fn lookup_ips(
@@ -636,8 +661,69 @@ impl Group {
     }
 }
 
-fn first_question(request: &Message) -> io::Result<&Query> {
-    msg::first_query(request).ok_or_else(|| io::Error::other("should have one question at least"))
+fn question(host: &str, record_type: RecordType) -> io::Result<Message> {
+    msg::build_query(host, record_type)
+        .ok_or_else(|| CoreError::IpNotFound(host.to_string()).into())
+}
+
+fn addresses(resp: &Message, record_type: RecordType) -> Vec<IpAddr> {
+    msg::ips_in(resp)
+        .filter(|ip| ip.is_ipv4() == (record_type == RecordType::A))
+        .collect()
+}
+
+fn found(host: &str, ips: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+    if ips.is_empty() {
+        return Err(CoreError::IpNotFound(host.to_string()).into());
+    }
+    Ok(ips)
+}
+
+fn either_family(v4: io::Result<Vec<IpAddr>>, v6: Vec<IpAddr>) -> io::Result<LookupIps> {
+    match v4 {
+        Ok(v4) => Ok(LookupIps { v4, v6 }),
+        Err(_) if !v6.is_empty() => Ok(LookupIps { v4: Vec::new(), v6 }),
+        Err(err) => Err(err),
+    }
+}
+
+/// A request known to hold a question.
+pub(crate) struct Asked<'a>(Cow<'a, Message>);
+
+impl<'a> Asked<'a> {
+    pub(crate) fn of(message: &'a Message) -> io::Result<Self> {
+        if msg::first_query(message).is_none() {
+            return Err(io::Error::other("should have one question at least"));
+        }
+        Ok(Self(Cow::Borrowed(message)))
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`of` admits no request without one"
+    )]
+    pub(crate) fn query(&self) -> &Query {
+        &self.0.queries[0]
+    }
+
+    pub(crate) fn message(&self) -> &Message {
+        &self.0
+    }
+
+    pub(crate) fn to_owned(&self) -> Asked<'static> {
+        Asked(Cow::Owned(self.0.as_ref().clone()))
+    }
+
+    /// The same request asking `name`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`of` admits no request without one"
+    )]
+    pub(crate) fn renamed(&self, name: Name) -> Asked<'static> {
+        let mut message = self.0.as_ref().clone();
+        message.queries[0].name = name;
+        Asked(Cow::Owned(message))
+    }
 }
 
 /// A node's lookup of its own server is the node's, not the connection's.

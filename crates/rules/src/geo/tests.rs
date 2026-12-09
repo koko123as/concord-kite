@@ -1,3 +1,4 @@
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 
 use super::dat::testing::site;
@@ -172,41 +173,104 @@ fn site_slots_load_one_category_and_pick_up_reloads() {
 
     std::fs::write(&path, site("cn", &[(2, "qq.com", &[])])).unwrap();
     store.reload(GeoFile::GeoSite).unwrap_err();
+    assert!(cn.matches("www.baidu.com") && !cn.matches("www.qq.com"));
+
+    // What no config holds any longer has no say.
+    drop(ads);
+    store.reload(GeoFile::GeoSite).unwrap();
     assert!(cn.matches("www.qq.com") && !cn.matches("www.baidu.com"));
+    assert!(not_cn.matches("baidu.com"));
     assert!(Arc::ptr_eq(&cn, &store.site_slot("cn").unwrap()));
+    drop((cn, not_cn));
+    assert!(!store.in_use(GeoFile::GeoSite));
+}
+
+fn locked(store: &GeoStore) -> bool {
+    matches!(
+        store.sites.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
 }
 
 #[test]
-fn lan_covers_the_go_helper_set() {
-    for lan in [
-        "10.1.1.1",
-        "172.16.0.1",
-        "192.168.0.1",
-        "127.0.0.1",
-        "0.0.0.0",
-        "224.0.0.1",
-        "169.254.1.1",
-        "::1",
-        "fc00::1",
-        "fe80::1",
-        "ff02::1",
-        "::",
-        "::ffff:10.0.0.1",
-        "::ffff:127.0.0.1",
-        "::ffff:169.254.0.1",
-    ] {
-        assert!(is_lan(addr(lan)), "{lan}");
+fn no_category_is_registered_between_reading_the_old_file_and_replacing_it() {
+    struct Locked(Weak<GeoStore>);
+    impl GeoOpener for Locked {
+        fn open_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
+            let store = self.0.upgrade().unwrap();
+            assert!(locked(&store));
+            std::fs::File::open(path)
+        }
     }
-    for wan in [
-        "8.8.8.8",
-        "172.32.0.1",
-        "2001:db8::1",
-        "1.1.1.1",
-        "::ffff:0.0.0.0",
-        "::ffff:8.8.8.8",
-    ] {
-        assert!(!is_lan(addr(wan)), "{wan}");
+    let (dir, store) = store();
+    let store = Arc::new(store);
+    let data = site("cn", &[(2, "baidu.com", &[])]);
+    std::fs::write(dir.path().join("GeoSite.dat"), &data).unwrap();
+    store.set_opener(Locked(Arc::downgrade(&store)));
+    let cn = store.site_slot("cn").unwrap();
+
+    let mut replaced = false;
+    store
+        .replace_sites(std::io::Cursor::new(&data), || {
+            replaced = locked(&store);
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(replaced && !locked(&store));
+    assert!(cn.matches("www.baidu.com"));
+    store.reload(GeoFile::GeoSite).unwrap();
+}
+
+#[test]
+fn a_category_first_asked_for_while_the_others_are_built_comes_from_the_new_file() {
+    // Asks for `ads` at the second search of the candidate: the check of `cn` is the first,
+    // the first category's own the second.
+    struct Meanwhile<'a> {
+        candidate: std::io::Cursor<Vec<u8>>,
+        searches: usize,
+        store: &'a GeoStore,
+        asked: &'a mut Option<Arc<SiteSlot>>,
     }
+    impl Read for Meanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.candidate.read(buf)
+        }
+    }
+    impl Seek for Meanwhile<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            if matches!(to, SeekFrom::End(0)) {
+                self.searches += 1;
+                if self.searches == 2 {
+                    *self.asked = Some(self.store.site_slot("ads").unwrap());
+                }
+            }
+            self.candidate.seek(to)
+        }
+    }
+    let both =
+        |cn: &str, ads: &str| [site("cn", &[(2, cn, &[])]), site("ads", &[(2, ads, &[])])].concat();
+    let (dir, store) = store();
+    let path = dir.path().join("GeoSite.dat");
+    std::fs::write(&path, both("a.cn", "old.ads")).unwrap();
+    let cn = store.site_slot("cn").unwrap();
+    let new = both("b.cn", "new.ads");
+    let mut asked = None;
+    store
+        .replace_sites(
+            Meanwhile {
+                candidate: std::io::Cursor::new(new.clone()),
+                searches: 0,
+                store: &store,
+                asked: &mut asked,
+            },
+            || std::fs::write(&path, &new),
+        )
+        .unwrap()
+        .unwrap();
+    let ads = asked.unwrap();
+    assert!(cn.matches("b.cn"));
+    assert!(ads.matches("new.ads") && !ads.matches("old.ads"));
 }
 
 #[cfg(unix)]

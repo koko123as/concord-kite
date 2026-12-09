@@ -1099,9 +1099,9 @@ fn write_ech_and_client_certs(home: &Path, client_dir: &Path) -> String {
         client.signing_key.serialize_pem(),
     )
     .unwrap();
-    let (ech_cfg, ech_pem) = concord_tls::server::generate_ech_keypair("public.ech.test").unwrap();
+    let (ech_cfg, ech_pem) = concord_test_support::ech::FIRST;
     std::fs::write(home.join("ech.pem"), ech_pem).unwrap();
-    ech_cfg
+    ech_cfg.to_owned()
 }
 
 async fn start_concord(
@@ -1129,7 +1129,7 @@ async fn start_concord(
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.to_str().unwrap(), 0).unwrap();
+    engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1641,7 +1641,10 @@ async fn snell_random_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1710,10 +1713,6 @@ async fn snell_random_probe_matches_mihomo() {
             (&b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\n"[..], false),
             (&b"GET / HTTP/1.1\r\nBad\x01: v\r\n"[..], false),
             (&b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..], false),
-            (
-                &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection:\r\n Upgrade\r\n\r\n"[..],
-                false,
-            ),
             (&b"GET foo HTTP/1.1\r\n"[..], true),
             (&b"GET / HTTP/1.1junk\r\n"[..], true),
             (&b"GET / HTTP/1.1 x\r\n"[..], true),
@@ -1732,6 +1731,41 @@ async fn snell_random_probe_matches_mihomo() {
                 &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"[..],
                 true,
             ),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: \r\n\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: x\r\n\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: +1\r\n\r\n"[..], true),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 9223372036854775808\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n"
+                    [..],
+                false,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.0\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                false,
+            ),
+            (
+                &b"GET / HTTP/0.0\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                true,
+            ),
         ] {
             let concord_closed = probe_obfs_http_closed_early(*c_port, probe).await.unwrap();
             let mihomo_closed = probe_obfs_http_closed_early(*m_port, probe).await.unwrap();
@@ -1744,6 +1778,16 @@ async fn snell_random_probe_matches_mihomo() {
                 "obfs-http probe {probe:?}: Concord closed={concord_closed} != mihomo closed={mihomo_closed}"
             );
         }
+        // The registered `chunked` difference: mihomo goes on to read the body.
+        let probe = b"GET / HTTP/0.0\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(
+            probe_obfs_http_closed_early(*c_port, probe).await.unwrap(),
+            "obfs-http: Concord kept a chunked HTTP/0.0 request open"
+        );
+        assert!(
+            !probe_obfs_http_closed_early(*m_port, probe).await.unwrap(),
+            "obfs-http: mihomo closed a chunked HTTP/0.0 request"
+        );
     }
     engine.shutdown().await;
 }
@@ -1813,7 +1857,10 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -1954,7 +2001,10 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -2181,7 +2231,8 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         platform: Arc::new(NativePlatform::new()),
     });
     engine
-        .init(concord_dir.path().to_str().unwrap(), 0)
+        .init_async(concord_dir.path().to_str().unwrap(), 0)
+        .await
         .unwrap();
     engine
         .setup(SetupRequest {
@@ -2405,7 +2456,10 @@ async fn mieru_tcp_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -2520,7 +2574,10 @@ async fn vless_decryption_negative_and_restart_recovery() {
             android: false,
             platform: Arc::new(NativePlatform::new()),
         });
-        engine.init(home.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine
             .setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
@@ -2790,7 +2847,10 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -3017,8 +3077,7 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
         "{}\n",
         text.split_once("Key: ").expect("Key block").1.trim()
     );
-    let (wrong_cfg, _) =
-        concord_tls::server::generate_ech_keypair_with_id(9, "public.ech.test").unwrap();
+    let (wrong_cfg, _) = concord_test_support::ech::SECOND;
 
     let home = tempfile::tempdir().unwrap();
     let client_dir = tempfile::tempdir().unwrap();
@@ -3155,7 +3214,10 @@ async fn xhttp_http_probe_matches_mihomo() {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,

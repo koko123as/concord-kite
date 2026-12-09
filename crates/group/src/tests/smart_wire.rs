@@ -97,6 +97,41 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refusals_behind_another_address_failure_are_booked_without_a_test() {
+    let rig = Rig::new(&config());
+    assert_eq!(rig.leaf_at("s", "one.org"), "a");
+    let joined = io::Error::new(
+        io::ErrorKind::NetworkUnreachable,
+        concord_common::Joined(vec![
+            io::Error::from(io::ErrorKind::NetworkUnreachable),
+            refused_by_the_system(),
+        ]),
+    );
+    let fail = || {
+        rig.out.smart_dial_failed(
+            &chain(&["a", "s"]),
+            None,
+            &joined,
+            Duration::from_millis(3),
+            false,
+        );
+    };
+    fail();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for name in ["a", "b", "c"] {
+        assert_eq!(
+            rig.book.get(name).requests.load(Ordering::SeqCst),
+            0,
+            "{name} was tested"
+        );
+    }
+    for _ in 0..4 {
+        fail();
+    }
+    assert_ne!(rig.leaf_at("s", "two.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dial_error_that_says_nothing_about_the_node_counts_for_nothing() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
@@ -332,6 +367,13 @@ fn only_node_level_failures_are_worth_a_redial() {
     assert!(!Outbounds::smart_retryable(&io::Error::from(
         CoreError::FdPressure
     )));
+    let wrapped = |core: CoreError| concord_common::error::context(core.into(), "ws handshake");
+    assert!(!Outbounds::smart_retryable(&wrapped(CoreError::Rejected(
+        "a".into()
+    ))));
+    assert!(!Outbounds::smart_retryable(&wrapped(
+        CoreError::BarredNode("a".into())
+    )));
 }
 
 #[test]
@@ -374,21 +416,57 @@ async fn has_smart_sees_a_smart_group_outside_the_leaf_only() {
 async fn a_test_round_begun_before_a_network_change_books_nothing() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
-    let results = [
-        (Arc::from("a"), false),
-        (Arc::from("b"), true),
-        (Arc::from("c"), true),
-    ];
+    let [a, b, c] = ["a", "b", "c"].map(|name| rig.out.node(name).unwrap());
+    let results = [(&a, false), (&b, true), (&c, true)];
     let before = rig.out.smart_epochs();
     rig.out.network_changed();
     tokio::time::sleep(Duration::from_secs(1)).await;
     for _ in 0..5 {
-        rig.out.feed_smart(TEST_URL, &results, &before);
+        rig.out.feed_smart(&key(TEST_URL), &results, &before);
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
     let now = rig.out.smart_epochs();
     for _ in 0..5 {
-        rig.out.feed_smart(TEST_URL, &results, &now);
+        rig.out.feed_smart(&key(TEST_URL), &results, &now);
     }
     assert_ne!(rig.leaf_at("s", "three.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_round_keeps_a_namesakes_failure_out_of_a_smart_group() {
+    let rig = Rig::new(&format!(
+        "proxy-providers:
+  a:
+    type: inline
+    health-check: {{enable: true, url: '{TEST_URL}'}}
+    payload: [{{name: n, type: direct}}]
+  b:
+    type: inline
+    health-check: {{enable: true, url: '{TEST_URL}'}}
+    payload: [{{name: n, type: direct}}]
+proxy-groups:
+  - {{name: s, type: smart, use: [b]}}
+"
+    ));
+    let group = rig.out.group("s").unwrap();
+    let state = group.smart().unwrap().state();
+    rig.book.get("n").fail.store(true, Ordering::SeqCst);
+    rig.out.provider("a").unwrap().health_check(&rig.out).await;
+    assert_eq!(state.held().0, 0);
+    rig.out.provider("b").unwrap().health_check(&rig.out).await;
+    assert_eq!(state.held().0, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_test_of_a_member_moves_the_group_off_it() {
+    let rig = Rig::new(&config());
+    delays(&rig, &[("a", 100), ("b", 200), ("c", 300)]).await;
+    let group = rig.out.group("s").unwrap();
+    let flow = Rig::flow("example.com");
+    assert_eq!(group.now(&flow), "a");
+    rig.book.get("a").fail.store(true, Ordering::SeqCst);
+    rig.test("a").await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(group.now(&flow), "b");
+    assert_eq!(rig.leaf_at("s", "new.org"), "b");
 }

@@ -17,7 +17,7 @@ use concord_proto::types::{
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
     ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    Warning,
+    UsageBatch, UsageEntry, Warning,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -45,6 +45,61 @@ pub fn unix_millis(at: SystemTime) -> i64 {
     })
 }
 
+pub fn usage_batch(batch: &concord_engine::UsageBatch) -> UsageBatch {
+    UsageBatch {
+        id: batch.id,
+        entries: batch.entries.iter().map(usage_entry).collect(),
+    }
+}
+
+fn usage_entry(entry: &concord_engine::UsageEntry) -> UsageEntry {
+    let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    UsageEntry {
+        slot: signed(entry.slot.saturating_mul(1000)),
+        app: entry.app.clone(),
+        domain: entry.domain.clone(),
+        host: entry.host.clone(),
+        node: entry.node.clone(),
+        direct: entry.direct,
+        up: signed(entry.up),
+        down: signed(entry.down),
+    }
+}
+
+pub struct UsageWire;
+
+impl concord_engine::UsageMeasure for UsageWire {
+    fn empty_batch(&self, id: u64) -> usize {
+        let empty = UsageBatch {
+            id,
+            entries: Vec::new(),
+        };
+        encoded_len(|out| serde_json::to_writer(out, &empty))
+    }
+
+    fn entry(&self, entry: &concord_engine::UsageEntry) -> usize {
+        encoded_len(|out| serde_json::to_writer(out, &usage_entry(entry)))
+    }
+}
+
+struct Length(usize);
+
+impl io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_len(encode: impl FnOnce(&mut Length) -> serde_json::Result<()>) -> usize {
+    let mut length = Length(0);
+    encode(&mut length).map_or(usize::MAX, |()| length.0)
+}
+
 pub fn log_level(level: EngineLevel) -> LogLevel {
     match level {
         EngineLevel::Debug => LogLevel::Debug,
@@ -56,17 +111,24 @@ pub fn log_level(level: EngineLevel) -> LogLevel {
 }
 
 pub fn fault(fault: concord_engine::ServiceFault) -> ServiceFault {
+    let mut name = String::new();
+    let service = match fault.service {
+        Service::Mixed => FaultService::Mixed,
+        Service::Http => FaultService::Http,
+        Service::Socks => FaultService::Socks,
+        Service::Redir => FaultService::Redir,
+        Service::TProxy => FaultService::Tproxy,
+        Service::Tun => FaultService::Tun,
+        Service::Dns => FaultService::Dns,
+        Service::Mesh => FaultService::Mesh,
+        Service::Listener(listener) => {
+            name = listener.to_string();
+            FaultService::Listener
+        }
+    };
     ServiceFault {
-        service: match fault.service {
-            Service::Mixed => FaultService::Mixed,
-            Service::Http => FaultService::Http,
-            Service::Socks => FaultService::Socks,
-            Service::Redir => FaultService::Redir,
-            Service::TProxy => FaultService::Tproxy,
-            Service::Tun => FaultService::Tun,
-            Service::Dns => FaultService::Dns,
-            Service::Mesh => FaultService::Mesh,
-        },
+        service,
+        name,
         address: fault.address,
         reason: match fault.kind {
             io::ErrorKind::AddrInUse => FaultReason::AddressInUse,

@@ -56,30 +56,8 @@ const RESP_HEADER_STAGE: AeadStage = AeadStage {
     nonce_salt: "AEAD Resp Header IV",
 };
 
-impl AeadStage {
-    fn derive_from(
-        self,
-        key_material: &[u8; 16],
-        nonce_material: &[u8; 16],
-        path: &[&[u8]],
-    ) -> ([u8; AEAD_KEY_LEN], [u8; AEAD_NONCE_LEN]) {
-        let key_full = kdf(key_material, self.key_salt, path);
-        let nonce_full = kdf(nonce_material, self.nonce_salt, path);
-        let mut key = [0u8; AEAD_KEY_LEN];
-        key.iter_mut()
-            .zip(key_full)
-            .for_each(|(slot, byte)| *slot = byte);
-        let mut nonce = [0u8; AEAD_NONCE_LEN];
-        nonce
-            .iter_mut()
-            .zip(nonce_full)
-            .for_each(|(slot, byte)| *slot = byte);
-        (key, nonce)
-    }
-}
-
 /// Shared AEAD key-derivation material, path, and AAD for a VMess request or response header.
-struct HeaderAead<'a, const N: usize> {
+pub(crate) struct HeaderAead<'a, const N: usize> {
     key_material: &'a [u8; 16],
     nonce_material: &'a [u8; 16],
     path: [&'a [u8]; N],
@@ -87,7 +65,11 @@ struct HeaderAead<'a, const N: usize> {
 }
 
 impl<'a> HeaderAead<'a, 2> {
-    fn request(cmd_key: &'a [u8; 16], auth_id: &'a [u8; 16], conn_nonce: &'a [u8; 8]) -> Self {
+    pub(crate) fn request(
+        cmd_key: &'a [u8; 16],
+        auth_id: &'a [u8; 16],
+        conn_nonce: &'a [u8; 8],
+    ) -> Self {
         Self {
             key_material: cmd_key,
             nonce_material: cmd_key,
@@ -98,7 +80,7 @@ impl<'a> HeaderAead<'a, 2> {
 }
 
 impl<'a> HeaderAead<'a, 0> {
-    fn response(key: &'a [u8; 16], iv: &'a [u8; 16]) -> Self {
+    pub(crate) fn response(key: &'a [u8; 16], iv: &'a [u8; 16]) -> Self {
         Self {
             key_material: key,
             nonce_material: iv,
@@ -110,7 +92,18 @@ impl<'a> HeaderAead<'a, 0> {
 
 impl<'a, const N: usize> HeaderAead<'a, N> {
     fn derive(&self, stage: AeadStage) -> ([u8; AEAD_KEY_LEN], [u8; AEAD_NONCE_LEN]) {
-        stage.derive_from(self.key_material, self.nonce_material, &self.path)
+        let key_full = kdf(self.key_material, stage.key_salt, &self.path);
+        let nonce_full = kdf(self.nonce_material, stage.nonce_salt, &self.path);
+        let mut key = [0u8; AEAD_KEY_LEN];
+        key.iter_mut()
+            .zip(key_full)
+            .for_each(|(slot, byte)| *slot = byte);
+        let mut nonce = [0u8; AEAD_NONCE_LEN];
+        nonce
+            .iter_mut()
+            .zip(nonce_full)
+            .for_each(|(slot, byte)| *slot = byte);
+        (key, nonce)
     }
 
     fn seal(&self, stage: AeadStage, plain: &[u8]) -> io::Result<Vec<u8>> {
@@ -203,29 +196,14 @@ pub(crate) struct RequestOptions {
     pub(crate) authenticated_length: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum HandshakeFormat {
-    Aead,
-    Legacy,
-}
-
-enum HandshakeAuth {
+pub(super) enum HandshakeAuth {
     Aead,
     Legacy([u8; 16]),
 }
 
-impl HandshakeAuth {
-    fn format(&self) -> HandshakeFormat {
-        match self {
-            Self::Aead => HandshakeFormat::Aead,
-            Self::Legacy(_) => HandshakeFormat::Legacy,
-        }
-    }
-}
-
 pub(crate) struct VmessCfg {
     pub(crate) user: [u8; 16],
-    auth: HandshakeAuth,
+    pub(super) auth: HandshakeAuth,
     pub(crate) security: Security,
     pub(crate) options: RequestOptions,
     pub(crate) clock: Clock,
@@ -252,10 +230,6 @@ impl VmessCfg {
             options,
             clock,
         }
-    }
-
-    pub(super) fn handshake_format(&self) -> HandshakeFormat {
-        self.auth.format()
     }
 
     fn seconds(&self) -> u64 {
@@ -357,15 +331,7 @@ impl OutboundRequest {
 
         let mut connection_nonce = [0u8; 8];
         rng.fill(&mut connection_nonce);
-        let length = u16::try_from(header.len()).map_err(|_| invalid_data("header too long"))?;
-        let aead = HeaderAead::request(user, &auth_id, &connection_nonce);
-
-        let mut out = Vec::with_capacity(16 + SEALED_LENGTH + 8 + header.len() + OVERHEAD);
-        out.extend_from_slice(&auth_id);
-        out.extend_from_slice(&aead.seal(REQ_LENGTH_STAGE, &length.to_be_bytes())?);
-        out.extend_from_slice(&connection_nonce);
-        out.extend_from_slice(&aead.seal(REQ_HEADER_STAGE, &header)?);
-        Ok(out)
+        seal_request_header(user, &auth_id, &connection_nonce, &header)
     }
 
     /// The legacy handshake used when `alterId > 0`.
@@ -391,6 +357,25 @@ impl OutboundRequest {
         })?;
         Ok(out)
     }
+}
+
+/// The AEAD handshake of `header`, whatever it holds: auth id, sealed length, nonce, sealed
+/// header.
+pub(crate) fn seal_request_header(
+    user: &[u8; 16],
+    auth_id: &[u8; 16],
+    connection_nonce: &[u8; 8],
+    header: &[u8],
+) -> io::Result<Vec<u8>> {
+    let length = u16::try_from(header.len()).map_err(|_| invalid_data("header too long"))?;
+    let aead = HeaderAead::request(user, auth_id, connection_nonce);
+
+    let mut out = Vec::with_capacity(16 + SEALED_LENGTH + 8 + header.len() + OVERHEAD);
+    out.extend_from_slice(auth_id);
+    out.extend_from_slice(&aead.seal(REQ_LENGTH_STAGE, &length.to_be_bytes())?);
+    out.extend_from_slice(connection_nonce);
+    out.extend_from_slice(&aead.seal(REQ_HEADER_STAGE, header)?);
+    Ok(out)
 }
 
 pub(crate) struct Request {
@@ -495,44 +480,22 @@ impl Request {
     }
 }
 
-/// Server-side opener for a VMess AEAD request's sealed length and sealed header.
 #[cfg(feature = "server")]
-pub(crate) struct RequestHeaderOpener<'a> {
-    aead: HeaderAead<'a, 2>,
-}
-
-#[cfg(feature = "server")]
-impl<'a> RequestHeaderOpener<'a> {
-    pub(crate) fn new(cmd_key: &'a [u8; 16], auth_id: &'a [u8; 16], nonce: &'a [u8; 8]) -> Self {
-        Self {
-            aead: HeaderAead::request(cmd_key, auth_id, nonce),
-        }
-    }
-
+impl HeaderAead<'_, 2> {
     pub(crate) fn open_length(&self, sealed: &mut [u8; SEALED_LENGTH]) -> Option<u16> {
-        let opened = self.aead.open(REQ_LENGTH_STAGE, sealed).ok()?;
+        let opened = self.open(REQ_LENGTH_STAGE, sealed).ok()?;
         Some(u16::from_be_bytes(sealed.get(..opened)?.try_into().ok()?))
     }
 
     pub(crate) fn open_header(&self, sealed: &mut [u8]) -> Option<(Request, RequestTarget)> {
-        let opened = self.aead.open(REQ_HEADER_STAGE, sealed).ok()?;
+        let opened = self.open(REQ_HEADER_STAGE, sealed).ok()?;
         Request::decode_header(sealed.get(..opened)?)
     }
 }
 
-/// Opens the sealed length and header of an AEAD response.
-pub(crate) struct ResponseOpener {
-    key: [u8; 16],
-    nonce: [u8; 16],
-}
-
-impl ResponseOpener {
-    pub(crate) fn new(key: [u8; 16], nonce: [u8; 16]) -> Self {
-        ResponseOpener { key, nonce }
-    }
-
+impl HeaderAead<'_, 0> {
     pub(crate) fn open_length(&self, sealed: &mut [u8]) -> io::Result<usize> {
-        let plain = HeaderAead::response(&self.key, &self.nonce).open(RESP_LENGTH_STAGE, sealed)?;
+        let plain = self.open(RESP_LENGTH_STAGE, sealed)?;
         let bytes = sealed
             .get(..plain)
             .and_then(|p| <[u8; 2]>::try_from(p).ok());
@@ -542,9 +505,7 @@ impl ResponseOpener {
     }
 
     pub(crate) fn open_header(&self, sealed: &mut [u8]) -> io::Result<()> {
-        HeaderAead::response(&self.key, &self.nonce)
-            .open(RESP_HEADER_STAGE, sealed)
-            .map(|_| ())
+        self.open(RESP_HEADER_STAGE, sealed).map(|_| ())
     }
 }
 
@@ -1094,7 +1055,7 @@ mod tests {
         let resp_iv: [u8; 16] = digest(&SHA256, &[0x22u8; 16]).as_ref()[..16]
             .try_into()
             .unwrap();
-        let opener = ResponseOpener::new(resp_key, resp_iv);
+        let opener = HeaderAead::response(&resp_key, &resp_iv);
         let mut sealed_len = decode_hex(SEALED_LEN_HEX);
         assert_eq!(opener.open_length(&mut sealed_len).unwrap(), 4);
 

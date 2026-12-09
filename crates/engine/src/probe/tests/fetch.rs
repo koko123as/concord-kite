@@ -146,7 +146,7 @@ async fn no_redirect_hands_back_the_location() {
 }
 
 #[tokio::test]
-async fn a_redirect_loop_ends_after_ten_hops() {
+async fn a_redirect_loop_ends_at_the_tenth_request() {
     let server = serve_fn(|_| Resp::status(302).header("Location", "/")).await;
     let env = FakeEnv::new(&["node-a"]);
 
@@ -160,7 +160,7 @@ async fn a_redirect_loop_ends_after_ten_hops() {
         "{}",
         result.message
     );
-    assert_eq!(lock(&server.requests).len(), 11);
+    assert_eq!(lock(&server.requests).len(), 10);
 }
 
 #[tokio::test]

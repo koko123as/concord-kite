@@ -5,6 +5,7 @@ use tracing::{debug, trace, trace_span};
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
+    congestion::PacketSent,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
     packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
@@ -202,6 +203,7 @@ impl PacketBuilder {
         );
     }
 
+    /// Encrypt the packet and track it on the current path.
     pub(super) fn finish_and_track(
         self,
         now: Instant,
@@ -224,6 +226,26 @@ impl PacketBuilder {
             false => 0,
         };
 
+        // Concord: an idle sender is marked before the controller records the packet, and the
+        // reference BBR flight excludes padding-only and ACK-only packets.
+        if conn.path.idle_long_enough(now)
+            && conn.path.in_flight.bytes < conn.path.congestion.window()
+        {
+            let mut boundary = conn.spaces.each_ref().map(|space| space.next_packet_number);
+            boundary[space_id as usize] = exact_number;
+            conn.path.congestion.mark_app_limited(boundary);
+        }
+        let delivery = conn.path.congestion.on_packet_sent(
+            now,
+            PacketSent {
+                space: space_id,
+                number: exact_number,
+                bytes: size.into(),
+                ack_eliciting,
+                flight_was_empty: conn.path.in_flight.ack_eliciting == 0,
+            },
+        );
+
         let packet = SentPacket {
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
@@ -232,6 +254,7 @@ impl PacketBuilder {
             ack_eliciting,
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
+            delivery: delivery.map(Box::new),
         };
 
         conn.path

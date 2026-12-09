@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use hickory_proto::op::Message;
 
 use crate::client::{
-    Client, decode, encode, exchange_framed, is_answer_to, with_random_id, with_timeout,
+    Client, by_deadline, decode, encode, exchange_framed, host_port, is_answer_to, with_random_id,
 };
 use crate::dialer::{Connector, Cx, UdpLink};
 
@@ -52,10 +52,10 @@ impl PlainClient {
 
 pub(crate) async fn exchange_datagram(link: &UdpLink, req: &Message) -> io::Result<Message> {
     link.send(&encode(req)?).await?;
-    let mut buf = vec![0u8; usize::from(u16::MAX)];
+    let mut buf = Vec::new();
     loop {
-        let n = link.recv(&mut buf).await?;
-        if let Ok(resp) = decode(buf.get(..n).unwrap_or_default())
+        link.recv(&mut buf).await?;
+        if let Ok(resp) = decode(&buf)
             && resp.metadata.id == req.metadata.id
             && is_answer_to(req, &resp)
         {
@@ -69,16 +69,16 @@ impl Client for PlainClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);
-        let mut resp = with_timeout(async {
-            match self.transport {
-                Transport::Udp => self.over_udp(&req, cx).await,
-                Transport::Tcp => self.over_tcp(&req, cx).await,
+        let mut resp = by_deadline(cx, async {
+            if self.transport == Transport::Udp {
+                let resp = self.over_udp(&req, cx).await?;
+                if !resp.metadata.truncation {
+                    return Ok(resp);
+                }
             }
+            self.over_tcp(&req, cx).await
         })
         .await?;
-        if resp.metadata.truncation && self.transport == Transport::Udp {
-            resp = with_timeout(self.over_tcp(&req, cx)).await?;
-        }
         resp.metadata.id = original;
         Ok(resp)
     }
@@ -88,11 +88,6 @@ impl Client for PlainClient {
             Transport::Udp => "udp",
             Transport::Tcp => "tcp",
         };
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        format!("{scheme}://{host}:{}", self.port)
+        format!("{scheme}://{}", host_port(&self.host, self.port))
     }
 }

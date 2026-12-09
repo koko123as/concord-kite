@@ -19,7 +19,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::attempt::GateReject;
-use super::inline_gate::{DetachFinal, DetachStart, InlineGate, NonBlockingDetach, StopHandle};
+use super::inline_gate::{DetachStart, InlineGate, StopHandle};
 use super::launch::{Attempt, AttemptExit, AttemptExitSlot, NodeOps, NodeSlot};
 use super::service::wait_on;
 use super::slot::{ApplyResult, ExitReason, GenerationEnv, SlotEvent, TailnetSlot, TunnelUpdate};
@@ -84,11 +84,6 @@ pub(super) struct Bridge {
     pub(super) on_send_done: Mutex<Option<Arc<Notify>>>,
     #[cfg(test)]
     pub(super) supervise_pause: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
-    #[cfg(test)]
-    pub(super) before_publish_ready: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
-    #[cfg(test)]
-    pub(super) on_publish_ready_result:
-        Mutex<Option<std::sync::mpsc::Sender<(u64, crate::slot::ApplyResult)>>>,
 }
 
 impl Bridge {
@@ -129,17 +124,8 @@ impl Bridge {
             on_send_done: Mutex::new(None),
             #[cfg(test)]
             supervise_pause: Mutex::new(None),
-            #[cfg(test)]
-            before_publish_ready: Mutex::new(None),
-            #[cfg(test)]
-            on_publish_ready_result: Mutex::new(None),
         };
         (Arc::new(bridge), watching)
-    }
-
-    #[cfg(test)]
-    pub(super) fn watch_ver(&self) -> u64 {
-        self.desired.borrow().0
     }
 
     fn publish_target(&self, next: DesiredStack, update: TunnelUpdate) {
@@ -183,24 +169,25 @@ impl Bridge {
         self.inline.attach(stack)
     }
 
-    pub(super) fn finish_or_spawn_detach(
+    /// Fires `stop` now if no inline borrow holds `target`, else returns the task that fires it
+    /// once they have all exited.
+    fn finish_or_spawn_detach(
         self: &Arc<Self>,
         target: &Arc<Stack>,
         stop: StopHandle,
-        final_state: DetachFinal,
-    ) {
-        match self
-            .inline
-            .take_nonblocking_detach(target, stop, final_state)
-        {
-            NonBlockingDetach::ReadyToStop(stop) => stop.fire(),
-            NonBlockingDetach::SpawnFinisher(stop) => {
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        match self.inline.begin_detach(target) {
+            DetachStart::Detached => {
+                stop.fire();
+                None
+            }
+            DetachStart::Draining => {
                 let bridge = self.clone();
-                let _ = self.tasks.spawn_to_end(async move {
+                Some(self.tasks.spawn_to_end_join(async move {
                     bridge.inline.wait_drained().await;
-                    bridge.inline.finish_detach(final_state);
+                    bridge.inline.finish_detach();
                     stop.fire();
-                });
+                }))
             }
         }
     }
@@ -216,25 +203,8 @@ impl Bridge {
     }
 
     #[cfg(test)]
-    pub(super) fn is_inline_lock_free(&self) -> bool {
-        self.inline.is_lock_free()
-    }
-
-    #[cfg(test)]
-    pub(super) fn lock_inline_state_for_test(
-        &self,
-    ) -> std::sync::MutexGuard<'_, super::inline_gate::GateState> {
-        self.inline.lock_state_for_test()
-    }
-
-    #[cfg(test)]
     pub(super) fn is_inline_idle(&self) -> bool {
         self.inline.is_idle()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_inline_closed(&self) -> bool {
-        self.inline.is_closed()
     }
 
     pub(super) fn last_complaint(&self) -> Option<String> {
@@ -249,11 +219,6 @@ impl Bridge {
     #[cfg(test)]
     pub(super) fn set_on_detach_contended(&self, hook: impl Fn() + Send + Sync + 'static) {
         self.inline.set_on_detach_contended(hook);
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_on_idle_read(&self, hook: impl Fn() + Send + Sync + 'static) {
-        self.inline.set_on_idle_read(hook);
     }
 
     #[cfg(test)]
@@ -386,9 +351,9 @@ impl Host for Bridge {
         }
     }
 
-    fn control_reply(&self, id: u64, reply: Result<&str, &str>) {
+    fn control_reply(&self, id: u64, reply: io::Result<&str>) {
         if let Some(waiter) = lock(&self.controls).remove(&id) {
-            let _ = waiter.send(reply.map(str::to_string).map_err(control_reply_err));
+            let _ = waiter.send(reply.map(str::to_string));
         }
     }
 
@@ -414,14 +379,6 @@ impl Host for Bridge {
 
     fn conns(&self) -> &dyn Conns {
         &*self.via
-    }
-}
-
-fn control_reply_err(msg: &str) -> io::Error {
-    if msg.contains("deadline exceeded") || msg.contains("i/o timeout") {
-        io::Error::new(io::ErrorKind::TimedOut, msg)
-    } else {
-        io::Error::other(msg)
     }
 }
 
@@ -451,8 +408,7 @@ pub(crate) struct Tunnel {
     launch_stop: CancellationToken,
     tearing_down: AtomicBool,
     driver: StackDriver,
-    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once across normal
-    /// teardown, timeout deferral, `StopOnDrop`, and `Tunnel::drop`.
+    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once by `request_stop`.
     stop_owner: Mutex<Option<StopHandle>>,
     #[cfg(test)]
     send_stop_obs: CancellationToken,
@@ -511,6 +467,7 @@ impl Tunnel {
             #[cfg(test)]
             send_stop_obs: send_stop.clone(),
         });
+        tunnel.bridge.via.carry_on(&tunnel, &tunnel.node);
         let (send, send_done) = tunnel.spawn_send(tasks, send_stop, wired.recv);
         (tunnel, send, send_done, wired.rx_return)
     }
@@ -576,56 +533,22 @@ impl Tunnel {
         self.send_stop_obs.is_cancelled()
     }
 
-    fn take_stop(&self) -> Option<StopHandle> {
-        lock(&self.stop_owner).take()
-    }
-
-    /// Forbids new `Bridge` inline borrows and waits up to `deadline` for in-flight borrows to
-    /// exit before releasing `send_stop` or `driver`.
-    pub(super) async fn detach_until(&self, deadline: tokio::time::Instant) -> bool {
+    /// The only stop entry, and non-blocking: forbids new `Bridge` inline borrows and stops
+    /// `send_stop` and `driver` now if none is in flight, else returns the cold task that stops
+    /// them after the last one exits. Only the first call does anything.
+    pub(super) fn request_stop(&self) -> StopRequest {
         self.tearing_down.store(true, Ordering::Release);
-        match self.bridge.inline.begin_detach(&self.stack) {
-            DetachStart::Detached => true,
-            DetachStart::Draining => {
-                if tokio::time::timeout_at(deadline, self.bridge.inline.wait_drained())
-                    .await
-                    .is_ok()
-                {
-                    self.bridge.inline.finish_detach(DetachFinal::Idle);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub(super) fn stop_now(&self) {
-        if let Some(stop) = self.take_stop() {
-            stop.fire();
-        }
-    }
-
-    pub(super) fn defer_on_timeout(&self) {
-        if let Some(stop) = self.take_stop() {
-            self.bridge
-                .finish_or_spawn_detach(&self.stack, stop, DetachFinal::Closed);
-        }
-    }
-
-    /// Non-blocking stop entry used by `Tunnel::drop`, `StopOnDrop`, and tests: consumes the sole
-    /// `StopHandle` (no-op if already taken), detaches immediately if idle, or spawns a cold
-    /// finisher task to stop after borrows drain.
-    pub(super) fn request_stop(&self) {
-        self.tearing_down.store(true, Ordering::Release);
-        if let Some(stop) = self.take_stop() {
-            self.bridge
-                .finish_or_spawn_detach(&self.stack, stop, DetachFinal::Idle);
+        let Some(stop) = lock(&self.stop_owner).take() else {
+            return StopRequest::Repeated;
+        };
+        match self.bridge.finish_or_spawn_detach(&self.stack, stop) {
+            None => StopRequest::Fired,
+            Some(cold) => StopRequest::Draining(cold),
         }
     }
 
     /// Awaits `Stopped::drop` confirmation (DirectRx close/return and TCP shutdown) up to
-    /// `deadline` after inline detach and `stop_now()` have completed.
+    /// `deadline` after the stop has fired.
     pub(super) async fn wait_driver_stopped_until(&self, deadline: tokio::time::Instant) -> bool {
         self.driver.wait_finished_until(deadline).await
     }
@@ -639,13 +562,12 @@ impl Tunnel {
         self.stack_id
     }
 
-    pub(super) fn admit_publish_rev(&self, generation: u64, rev: u64) -> Result<(), GateReject> {
-        self.node.admit_publish_rev(generation, rev)
+    pub(super) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
+        self.node.while_open(f)
     }
 
     pub(super) async fn exchange_admitted(
         &self,
-        generation: u64,
         rev: u64,
         query: &[u8],
     ) -> Result<Vec<u8>, ExchangeErr> {
@@ -654,7 +576,7 @@ impl Tunnel {
         lock(&self.bridge.answers).insert(id, tx);
         match self
             .node
-            .with_admitted_rev(generation, rev, |node| node.query_dns(id, query))
+            .with_admitted_rev(rev, |node| node.query_dns(id, query))
         {
             Ok(true) => {}
             Ok(false) | Err(GateReject::Revoked) => {
@@ -676,16 +598,15 @@ impl Tunnel {
         }
     }
 
-    /// A and AAAA through the node's resolver under a `(generation, rev)` view permit.
+    /// A and AAAA through the node's resolver after the slot selects the attempt for the permit.
     pub(super) async fn lookup_admitted(
         &self,
-        generation: u64,
         rev: u64,
         host: &str,
     ) -> Result<LookupIps, ExchangeErr> {
         let ask = |rtype| async move {
             let (id, wire) = dns::query(host, rtype).map_err(ExchangeErr::Io)?;
-            let answer = self.exchange_admitted(generation, rev, &wire).await?;
+            let answer = self.exchange_admitted(rev, &wire).await?;
             Ok::<_, ExchangeErr>(dns::parse(&answer, id).map(|a| a.ips).unwrap_or_default())
         };
         let (v4, v6) = tokio::join!(ask(RecordType::A), ask(RecordType::AAAA));
@@ -705,9 +626,15 @@ impl Tunnel {
     }
 }
 
+pub(super) enum StopRequest {
+    Fired,
+    Draining(tokio::task::JoinHandle<()>),
+    Repeated,
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.request_stop();
+        drop(self.request_stop());
     }
 }
 
@@ -763,25 +690,29 @@ async fn send(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::net::SocketAddr;
     use std::path::PathBuf;
 
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
     use crate::testing::test_env;
+    use concord_tsnet::{Io, Through};
+
+    use crate::via::settled;
 
     #[tokio::test]
     async fn a_login_url_is_published_and_held_for_the_next_dial() {
         let env = test_env();
         let tracked = crate::testing::Tracked::new();
         let slot = TailnetSlot::for_test(
-            Arc::new(Tailnet::ephemeral()),
+            Tailnet::ephemeral(),
             PathBuf::new(),
             DirReceipts::default(),
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -790,12 +721,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: "ts".into(),
             config: String::new(),
@@ -814,7 +740,7 @@ pub(crate) mod tests {
             (1, DesiredStack::NeedsLogin("https://login.test/a".into()))
         );
         assert!(watch.has_changed().unwrap());
-        assert!(slot.view().is_needs_login);
+        assert!(slot.view().needs_login);
         let err = match slot.tunnel_for_gen(1, Duration::from_millis(50)).await {
             Err(crate::slot::TunnelGenErr::Io(err)) => err,
             _ => panic!("NeedsLogin must fail tunnel wait with PermissionDenied"),
@@ -823,19 +749,23 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("https://login.test/a"));
     }
 
+    pub(crate) fn desired_receiver(bridge: &Bridge) -> watch::Receiver<VersionedTarget> {
+        bridge.desired.subscribe()
+    }
+
     pub(crate) fn test_start_fixture(
         name: &str,
         dir: PathBuf,
         tasks: &Tasks,
     ) -> (Start, TailnetSlot, Attempt, Tasks) {
         let slot = TailnetSlot::for_test(
-            Arc::new(Tailnet::ephemeral()),
+            Tailnet::ephemeral(),
             dir,
             DirReceipts::default(),
             tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -844,12 +774,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: name.into(),
             config: String::new(),
@@ -1096,7 +1021,7 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("driver did not enter drain_batches");
 
-        // Poll production teardown future directly once to prove stop_now() already executed and
+        // Poll production teardown future directly once to prove the stop already fired and the
         // driver wait is genuinely Pending while drain_batches is running.
         let mut stop_fut = std::pin::pin!(active.teardown(Duration::from_secs(2)));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1153,24 +1078,6 @@ pub(crate) mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc as std_mpsc;
 
-        struct SimpleRx {
-            wake: Arc<Notify>,
-            closed: Arc<AtomicBool>,
-        }
-        impl DirectRx for SimpleRx {
-            fn open(&mut self) {}
-            fn close(&mut self) {
-                self.closed.store(true, Ordering::SeqCst);
-            }
-            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-            fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-                false
-            }
-            fn wake(&self) -> Arc<Notify> {
-                self.wake.clone()
-            }
-        }
-
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-drop", &tracked.tasks);
         let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
@@ -1189,7 +1096,7 @@ pub(crate) mod tests {
         let (tunnel, send, _send_done, rx_return) = Tunnel::wire(
             bridge.clone(),
             node,
-            Box::new(SimpleRx {
+            Box::new(TestSimpleRx {
                 wake: bridge.readable_wake(),
                 closed: closed.clone(),
             }),
@@ -1231,6 +1138,398 @@ pub(crate) mod tests {
             .await
             .expect("send task did not exit after deferred stop")
             .unwrap();
+    }
+
+    struct FramesRx {
+        wake: Arc<Notify>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl DirectRx for FramesRx {
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+            let batch = std::mem::take(&mut *lock(&self.frames));
+            if !batch.is_empty() {
+                visit(&batch.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            }
+        }
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    fn checksum(parts: &[&[u8]]) -> [u8; 2] {
+        let bytes = parts.concat();
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!(sum as u16)).to_be_bytes()
+    }
+
+    /// What a resolver at the far end sends back: `answer` to a datagram, the handshake to a SYN.
+    fn resolver_reply(packet: &[u8]) -> Option<Vec<u8>> {
+        let (ip, l4) = packet.split_at_checked(20)?;
+        let protocol = ip[9];
+        let mut reply = [&l4[2..4], &l4[..2]].concat();
+        let checksum_at = match protocol {
+            17 => {
+                reply.extend_from_slice(&[0, 14, 0, 0]);
+                reply.extend_from_slice(b"answer");
+                6
+            }
+            6 if l4[13] & 0x12 == 0x02 => {
+                let seq = u32::from_be_bytes(l4[4..8].try_into().ok()?);
+                reply.extend_from_slice(&1000u32.to_be_bytes());
+                reply.extend_from_slice(&seq.wrapping_add(1).to_be_bytes());
+                reply.extend_from_slice(&[0x50, 0x12, 0xff, 0xff, 0, 0, 0, 0]);
+                16
+            }
+            _ => return None,
+        };
+        let length = u16::try_from(reply.len()).ok()?;
+        let pseudo = [
+            &ip[16..20],
+            &ip[12..16],
+            &[0, protocol],
+            &length.to_be_bytes(),
+        ]
+        .concat();
+        let sum = checksum(&[&pseudo, &reply]);
+        reply[checksum_at..checksum_at + 2].copy_from_slice(&sum);
+        let mut out = vec![0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, protocol, 0, 0];
+        out[2..4].copy_from_slice(&(length + 20).to_be_bytes());
+        out.extend_from_slice(&ip[16..20]);
+        out.extend_from_slice(&ip[12..16]);
+        let sum = checksum(&[&out]);
+        out[10..12].copy_from_slice(&sum);
+        out.extend_from_slice(&reply);
+        Some(out)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_nodes_dials_to_the_tailnet_leave_through_its_stack_over_udp_and_tcp() {
+        const RESOLVER: &str = "100.64.0.9:53";
+        let limit = Some(Duration::from_secs(5));
+        let tracked = crate::testing::Tracked::new();
+        let (start, _slot, _attempt, node_tasks) =
+            test_start_fixture("ts-dial", PathBuf::new(), &tracked.tasks);
+        let (bridge, _desired) = Bridge::new(start, &node_tasks);
+        assert_eq!(
+            bridge.conns().open(Through::Tailnet, true, RESOLVER, limit),
+            None,
+            "no addresses yet, so nothing to dial from"
+        );
+
+        let state = Arc::new(crate::launch::tests::MockState::default());
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
+            let _ = sent_tx.send(packet.to_vec());
+        }));
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+            crate::launch::tests::MockNode {
+                state,
+                rx_taken: false,
+            },
+        ));
+        let wake = Arc::new(Notify::new());
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let rx = Box::new(FramesRx {
+            wake: wake.clone(),
+            frames: frames.clone(),
+        });
+        let _active = crate::launch::ActiveStack::wire(
+            bridge.clone(),
+            node,
+            rx,
+            vec![IpAddr::from([100, 64, 0, 2])],
+            &tracked.tasks,
+            &CancellationToken::new(),
+        );
+        let (query_tx, query_seen) = tokio::sync::oneshot::channel();
+        let resolver = tokio::spawn(async move {
+            let mut query_tx = Some(query_tx);
+            while let Some(packet) = sent.recv().await {
+                assert_eq!(packet[12..20], [100, 64, 0, 2, 100, 64, 0, 9]);
+                if packet.ends_with(b"query")
+                    && let Some(seen) = query_tx.take()
+                {
+                    let _ = seen.send(packet[9]);
+                }
+                if let Some(reply) = resolver_reply(&packet) {
+                    lock(&frames).push(reply);
+                    wake.notify_one();
+                }
+            }
+        });
+
+        let node_side = bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let udp = conns
+                .open(Through::Tailnet, true, RESOLVER, limit)
+                .expect("a UDP session in the tailnet");
+            assert!(matches!(settled::status(conns, udp), Io::Done(0)));
+            assert!(matches!(
+                settled::write(conns, udp, b"question", RESOLVER),
+                Io::Done(8)
+            ));
+            let (mut buf, mut from) = ([0; 64], [0; 64]);
+            let (io, from_len) = settled::read(conns, udp, &mut buf, &mut from);
+            assert!(matches!(io, Io::Done(6)));
+            assert_eq!(&buf[..6], b"answer");
+            assert_eq!(&from[..from_len], RESOLVER.as_bytes());
+            conns.close(udp);
+
+            let tcp = conns
+                .open(Through::Tailnet, false, RESOLVER, limit)
+                .expect("a TCP stream in the tailnet");
+            assert!(matches!(settled::status(conns, tcp), Io::Done(0)));
+            assert!(matches!(
+                settled::write(conns, tcp, b"query", ""),
+                Io::Done(5)
+            ));
+        })
+        .await
+        .unwrap();
+        let protocol = tokio::time::timeout(Duration::from_secs(5), query_seen)
+            .await
+            .expect("the stream's bytes reach the tailnet")
+            .unwrap();
+        assert_eq!(protocol, 6);
+        bridge.conns().close_all();
+        resolver.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_udp_session_in_the_tailnet_fails_when_its_stack_is_replaced() {
+        let wait = Duration::from_secs(5);
+        let tracked = crate::testing::Tracked::new();
+        let (start, _slot, _attempt, node_tasks) =
+            test_start_fixture("ts-replaced", PathBuf::new(), &tracked.tasks);
+        let (bridge, _desired) = Bridge::new(start, &node_tasks);
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+            crate::launch::tests::MockNode {
+                state: Arc::new(crate::launch::tests::MockState::default()),
+                rx_taken: false,
+            },
+        ));
+        let active = crate::launch::ActiveStack::wire(
+            bridge.clone(),
+            node,
+            Box::new(FramesRx {
+                wake: Arc::new(Notify::new()),
+                frames: Arc::default(),
+            }),
+            vec![IpAddr::from([100, 64, 0, 2])],
+            &tracked.tasks,
+            &CancellationToken::new(),
+        );
+        let node_side = bridge.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            node_side
+                .conns()
+                .open(Through::Tailnet, true, "100.64.0.9:53", Some(wait))
+        })
+        .await
+        .unwrap()
+        .expect("a UDP session in the tailnet");
+        drop(active);
+
+        let node_side = bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let (mut buf, mut from) = ([0; 64], [0; 64]);
+            let (io, _) = settled::read(conns, session, &mut buf, &mut from);
+            assert!(matches!(io, Io::Failed), "the session must not wait on");
+            conns.close(session);
+        })
+        .await
+        .unwrap();
+        bridge.conns().close_all();
+    }
+
+    /// A segment from 100.64.0.9:50000 to port 1 of 100.64.0.2.
+    fn from_peer(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let ends = [100, 64, 0, 9, 100, 64, 0, 2];
+        let mut tcp = [50_000u16.to_be_bytes(), 1u16.to_be_bytes()].concat();
+        tcp.extend_from_slice(&seq.to_be_bytes());
+        tcp.extend_from_slice(&ack.to_be_bytes());
+        tcp.extend_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        tcp.extend_from_slice(payload);
+        let length = u16::try_from(tcp.len()).unwrap();
+        let sum = checksum(&[&ends, &[0, 6], &length.to_be_bytes(), &tcp]);
+        tcp[16..18].copy_from_slice(&sum);
+        let mut out = vec![0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, 6, 0, 0];
+        out[2..4].copy_from_slice(&(length + 20).to_be_bytes());
+        out.extend_from_slice(&ends);
+        let sum = checksum(&[&out]);
+        out[10..12].copy_from_slice(&sum);
+        out.extend_from_slice(&tcp);
+        out
+    }
+
+    /// A node whose stack on 100.64.0.2 a peer at 100.64.0.9 sends to.
+    struct PeerSide {
+        bridge: Arc<Bridge>,
+        sent: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        served: tokio::sync::mpsc::UnboundedReceiver<(i64, SocketAddr, SocketAddr)>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        wake: Arc<Notify>,
+        _active: crate::launch::ActiveStack,
+        _tracked: crate::testing::Tracked,
+    }
+
+    impl PeerSide {
+        fn new(name: &str) -> PeerSide {
+            let tracked = crate::testing::Tracked::new();
+            let (start, _slot, _attempt, node_tasks) =
+                test_start_fixture(name, PathBuf::new(), &tracked.tasks);
+            let (bridge, _desired) = Bridge::new(start, &node_tasks);
+            let state = Arc::new(crate::launch::tests::MockState::default());
+            let (sent_tx, sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
+                let _ = sent_tx.send(packet.to_vec());
+            }));
+            let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
+            *lock(&state.on_peerapi) = Some(served_tx);
+            let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+                crate::launch::tests::MockNode {
+                    state,
+                    rx_taken: false,
+                },
+            ));
+            let wake = Arc::new(Notify::new());
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let rx = Box::new(FramesRx {
+                wake: wake.clone(),
+                frames: frames.clone(),
+            });
+            let active = crate::launch::ActiveStack::wire(
+                bridge.clone(),
+                node,
+                rx,
+                vec![IpAddr::from([100, 64, 0, 2])],
+                &tracked.tasks,
+                &CancellationToken::new(),
+            );
+            PeerSide {
+                bridge,
+                sent,
+                served,
+                frames,
+                wake,
+                _active: active,
+                _tracked: tracked,
+            }
+        }
+
+        fn deliver(&self, packet: Vec<u8>) {
+            lock(&self.frames).push(packet);
+            self.wake.notify_one();
+        }
+
+        /// Opens a connection to the `PeerAPI` and sends `data` on it.
+        async fn connect(&mut self, data: &[u8]) {
+            self.deliver(from_peer(100, 0, 0x02, b""));
+            let syn_ack = tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+                .await
+                .expect("the SYN is answered")
+                .unwrap();
+            assert_eq!(syn_ack[33] & 0x16, 0x12, "accepted, not reset");
+            let isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+            self.deliver(from_peer(101, isn.wrapping_add(1), 0x18, data));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peers_connection_to_the_nodes_peerapi_is_handed_to_the_node() {
+        let wait = Duration::from_secs(5);
+        let mut peer = PeerSide::new("ts-peerapi");
+        peer.connect(b"request").await;
+        let (conn, remote, local) = tokio::time::timeout(wait, peer.served.recv())
+            .await
+            .expect("the node is handed the connection")
+            .unwrap();
+        assert_eq!(remote, "100.64.0.9:50000".parse().unwrap());
+        assert_eq!(local, "100.64.0.2:1".parse().unwrap());
+
+        let node_side = peer.bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let mut buf = [0; 64];
+            assert!(matches!(
+                settled::read(conns, conn, &mut buf, &mut []).0,
+                Io::Done(7)
+            ));
+            assert_eq!(&buf[..7], b"request");
+            assert!(matches!(
+                settled::write(conns, conn, b"response", ""),
+                Io::Done(8)
+            ));
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(wait, async {
+            while !peer.sent.recv().await.unwrap().ends_with(b"response") {}
+        })
+        .await
+        .expect("the node's answer reaches the peer");
+        peer.bridge.conns().close_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_returns_before_the_dial_and_closing_ends_it() {
+        let mut peer = PeerSide::new("ts-dial-close");
+        let node_side = peer.bridge.clone();
+        let (conn, took) = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let conn = node_side
+                .conns()
+                .open(Through::Tailnet, false, "100.64.0.9:80", None);
+            (conn, started.elapsed())
+        })
+        .await
+        .unwrap();
+        let conn = conn.expect("a dial the node may make");
+        assert!(took < Duration::from_millis(200), "open waited {took:?}");
+        let syn = tokio::time::timeout(Duration::from_secs(5), peer.sent.recv())
+            .await
+            .expect("the dial sends its SYN")
+            .unwrap();
+        assert_eq!(
+            syn[33] & 0x12,
+            0x02,
+            "a SYN, which the peer leaves unanswered"
+        );
+        let waker = concord_tsnet::test_waker(conn);
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Pending
+        ));
+
+        let dialing = peer._tracked.tracker.len();
+        peer.bridge.conns().close(conn);
+        assert!(concord_tsnet::wait_wake(conn, Duration::from_secs(1)));
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Closed
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer._tracked.tracker.len() >= dialing {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("closing the conn ends its dial");
+        peer.bridge.conns().close_all();
     }
 
     struct TestSimpleRx {
@@ -1343,7 +1642,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn production_teardown_timeout_racing_last_borrow_seals_idle_gate_and_closes_rx_f265() {
+    async fn production_teardown_timeout_racing_last_borrow_still_stops_and_closes_rx_f265() {
         use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
@@ -1369,9 +1668,8 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        let stack = active.tunnel().stack.clone();
         if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(stack.clone()));
+            assert!(bridge.attach_inline(active.tunnel().stack.clone()));
         }
 
         let (cb_done_tx, cb_done_rx) = std_mpsc::sync_channel(1);
@@ -1382,58 +1680,40 @@ pub(crate) mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // After production `detach_until(deadline)` selects timeout and before `defer_on_timeout()`
-        // runs, release the last borrow so `in_flight` drains (`3 -> 1`) first.
+        // Right after teardown gives up waiting for the cold task, release the last borrow so
+        // `in_flight` drains (`3 -> 1`) while nothing but the cold task waits for it.
         let b_hook = Arc::downgrade(&bridge);
         let cb_done_rx = Arc::new(Mutex::new(cb_done_rx));
         bridge.set_on_detach_timed_out(move || {
             release_tx.send(()).unwrap();
             lock(&cb_done_rx)
                 .recv_timeout(Duration::from_secs(2))
-                .expect("last borrow did not finish before defer_on_timeout");
+                .expect("last borrow did not finish after the teardown timeout");
+            let bridge = b_hook.upgrade().expect("bridge alive during teardown");
             assert!(
-                b_hook
-                    .upgrade()
-                    .expect("bridge alive during teardown")
-                    .is_inline_drained(),
-                "last borrow must have drained in_flight before defer_on_timeout"
+                bridge.is_inline_drained() || bridge.is_inline_idle(),
+                "last borrow must have drained in_flight"
             );
         });
 
         let res = active.teardown(Duration::from_millis(20)).await;
         cb_thread.join().unwrap();
         assert!(res.is_none(), "timed-out teardown must never return rx");
-        assert!(
-            bridge.is_inline_closed(),
-            "defer_on_timeout on drained Detaching gate must still seal Bridge Closed"
-        );
-        assert!(
-            !bridge.attach_inline(stack),
-            "Closed gate must reject subsequent attach_inline"
-        );
         tracked.tracker.close();
         tokio::time::timeout(Duration::from_secs(2), tracked.tracker.wait())
             .await
-            .expect("tracker did not drain after drained-raced defer_on_timeout");
+            .expect("tracker did not drain after the drained-raced stop");
+        assert!(bridge.is_inline_idle());
         assert!(
             closed.load(Ordering::SeqCst),
-            "drained-raced defer_on_timeout must still fire StopHandle and close DirectRx"
+            "drained-raced stop must still fire StopHandle and close DirectRx"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn inline_leaf_lock_never_held_across_inline_rx_or_blocking_attach_f265() {
+    async fn concurrent_inline_callbacks_drain_and_allow_a_new_stack() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc as std_mpsc;
-
-        struct ReleaseOnDrop(Option<std_mpsc::SyncSender<()>>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.try_send(());
-                }
-            }
-        }
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-leaf-lock", &tracked.tasks);
@@ -1477,12 +1757,6 @@ pub(crate) mod tests {
         let t1 = std::thread::spawn(move || b1.readable());
         e1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Part 1: while Thread 1 holds an inline borrow before `try_inline_rx()`, the leaf lock
-        // MUST already be released so neither concurrent callbacks nor detach block on it.
-        assert!(
-            bridge.is_inline_lock_free(),
-            "InlineGate leaf lock must not be held across try_inline_rx() / Stack.inner"
-        );
         let b2 = bridge.clone();
         let t2 = std::thread::spawn(move || b2.readable());
         e2_rx
@@ -1499,9 +1773,11 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("begin_detach must not block while callbacks are in flight");
 
+        assert!(!closed1.load(Ordering::SeqCst));
         r1_tx.send(()).unwrap();
-        r2_tx.send(()).unwrap();
         t1.join().unwrap();
+        assert!(!closed1.load(Ordering::SeqCst));
+        r2_tx.send(()).unwrap();
         t2.join().unwrap();
         let rx_back = tokio::time::timeout(Duration::from_secs(2), td1)
             .await
@@ -1511,64 +1787,21 @@ pub(crate) mod tests {
         assert!(closed1.load(Ordering::SeqCst));
         assert!(bridge.is_inline_idle());
 
-        // Part 2: park a late reader at the empty-slot admission boundary after detach and before
-        // re-attach; re-attaching stack 2 on a dedicated thread must succeed within a hard timeout
-        // WHILE the late reader is still parked at the empty-slot barrier.
-        let (idle_entered_tx, idle_entered_rx) = std_mpsc::sync_channel(1);
-        let (idle_rel_tx, idle_rel_rx) = std_mpsc::sync_channel(1);
-        let idle_rel_rx = Arc::new(Mutex::new(idle_rel_rx));
-        let idle_hits = Arc::new(AtomicUsize::new(0));
-        let hits_hook = idle_hits.clone();
-        bridge.set_on_idle_read(move || {
-            if hits_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-                let _ = idle_entered_tx.try_send(());
-                let _ = lock(&idle_rel_rx).recv_timeout(Duration::from_secs(5));
-            }
-        });
-        let _release_guard = ReleaseOnDrop(Some(idle_rel_tx.clone()));
-
-        let b_late = bridge.clone();
-        let late_reader = std::thread::spawn(move || b_late.readable());
-        idle_entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("late reader never reached empty-slot admission boundary");
-        assert!(
-            idle_hits.load(Ordering::SeqCst) > 0,
-            "empty-slot late-reader barrier must have executed at least once"
-        );
-
         let closed2 = Arc::new(AtomicBool::new(false));
-        let (attach_tx, attach_rx) = std_mpsc::sync_channel(1);
-        let b_att = bridge.clone();
-        let tasks_att = tracked.tasks.clone();
-        let stop_att = launch_stop.clone();
-        let closed2_att = closed2.clone();
-        let rt_handle = tokio::runtime::Handle::current();
-        let attach_thread = std::thread::spawn(move || {
-            let _enter = rt_handle.enter();
-            let active2 = crate::launch::ActiveStack::wire(
-                b_att.clone(),
-                node,
-                Box::new(TestSimpleRx {
-                    wake: Arc::new(Notify::new()),
-                    closed: closed2_att,
-                }),
-                vec![IpAddr::from([100, 64, 0, 3])],
-                &tasks_att,
-                &stop_att,
-            );
-            if !INLINE_RX_SUPPORTED {
-                assert!(b_att.attach_inline(active2.tunnel().stack.clone()));
-            }
-            let _ = attach_tx.send(active2);
-        });
-
-        let active2 = attach_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("re-attaching stack 2 stalled on empty-slot late reader");
-        let _ = idle_rel_tx.try_send(());
-        late_reader.join().unwrap();
-        attach_thread.join().unwrap();
+        let active2 = crate::launch::ActiveStack::wire(
+            bridge.clone(),
+            node,
+            Box::new(TestSimpleRx {
+                wake: Arc::new(Notify::new()),
+                closed: closed2.clone(),
+            }),
+            vec![IpAddr::from([100, 64, 0, 3])],
+            &tracked.tasks,
+            &launch_stop,
+        );
+        if !INLINE_RX_SUPPORTED {
+            assert!(bridge.attach_inline(active2.tunnel().stack.clone()));
+        }
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -1579,74 +1812,6 @@ pub(crate) mod tests {
             .is_some()
         );
         assert!(closed2.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn last_borrow_exit_never_blocks_on_state_mutex_f265() {
-        use std::sync::mpsc as std_mpsc;
-
-        let tracked = crate::testing::Tracked::new();
-        let (bridge, node) = test_bridge("ts-exit-lockfree", &tracked.tasks);
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        bridge.set_before_inline(move || {
-            let _ = entered_tx.try_send(());
-            let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
-        });
-
-        let closed = Arc::new(AtomicBool::new(false));
-        let launch_stop = CancellationToken::new();
-        let active = crate::launch::ActiveStack::wire(
-            bridge.clone(),
-            node,
-            Box::new(TestSimpleRx {
-                wake: Arc::new(Notify::new()),
-                closed: closed.clone(),
-            }),
-            vec![IpAddr::from([100, 64, 0, 4])],
-            &tracked.tasks,
-            &launch_stop,
-        );
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(active.tunnel().stack.clone()));
-        }
-
-        let (cb_done_tx, cb_done_rx) = std_mpsc::sync_channel(1);
-        let b_cb = bridge.clone();
-        let cb_thread = std::thread::spawn(move || {
-            b_cb.readable();
-            let _ = cb_done_tx.try_send(());
-        });
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
-        bridge.set_on_detach_contended(move || {
-            let _ = contended_tx.try_send(());
-        });
-        let td = tokio::spawn(async move { active.teardown(Duration::from_secs(2)).await });
-        contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        // Hold `InlineGate::state` mutex across the last borrow's entire exit path: the callback
-        // thread must still decrement `in_flight`, signal `drained`, and return without blocking.
-        let state_guard = bridge.lock_inline_state_for_test();
-        release_tx.send(()).unwrap();
-        let exit_res = cb_done_rx.recv_timeout(Duration::from_millis(500));
-        let drained_while_locked = bridge.is_inline_drained();
-        drop(state_guard);
-        exit_res.expect("last exiting borrow blocked waiting on InlineGate::state mutex");
-        assert!(drained_while_locked);
-        cb_thread.join().unwrap();
-
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), td)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_some()
-        );
-        assert!(closed.load(Ordering::SeqCst));
-        assert!(bridge.is_inline_idle());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1697,8 +1862,8 @@ pub(crate) mod tests {
             tokio::spawn(async move { active.teardown(Duration::from_secs(5)).await });
         contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Cancel teardown mid-Phase-1 while external `held_tunnel` is still alive: StopOnDrop must
-        // convert Detaching::Await -> StopToIdle non-blockingly without closing DirectRx early.
+        // Cancel teardown while it waits for the borrow and external `held_tunnel` is still alive:
+        // StopOnDrop must take over the wait without blocking or closing DirectRx early.
         teardown_task.abort();
         let _ = teardown_task.await;
         assert!(!closed.load(Ordering::SeqCst));

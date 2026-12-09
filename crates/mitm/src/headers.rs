@@ -1,5 +1,5 @@
 use concord_config::mitm::text::canonical_header;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING};
 use http::{StatusCode, Version};
 
 use crate::script::HeaderList;
@@ -22,7 +22,13 @@ pub(crate) fn with_host(map: &HeaderMap, host: &str) -> HeaderList {
 
 /// Names and values that cannot be put on the wire are left out.
 pub(crate) fn from_list(list: &HeaderList) -> HeaderMap {
+    parse_header_list(list).0
+}
+
+/// Reports any invalid framing value even when other values of the field are valid.
+pub(crate) fn parse_header_list(list: &HeaderList) -> (HeaderMap, bool) {
     let mut map = HeaderMap::new();
+    let mut invalid_framing = false;
     for (name, values) in list {
         let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
             continue;
@@ -30,25 +36,36 @@ pub(crate) fn from_list(list: &HeaderList) -> HeaderMap {
         for value in values {
             if let Ok(value) = HeaderValue::from_str(value) {
                 map.append(name.clone(), value);
+            } else {
+                invalid_framing |= name == CONTENT_LENGTH || name == TRANSFER_ENCODING;
             }
         }
     }
+    (map, invalid_framing)
+}
+
+/// What frames the message is the body sent's to decide, and what describes one hop is not
+/// the script's to pass on.
+pub(crate) fn script_header(mut map: HeaderMap) -> HeaderMap {
+    remove_hop_by_hop(&mut map);
+    map.remove(CONTENT_LENGTH);
     map
 }
 
-/// What frames the message is the body sent's to decide.
-pub(crate) fn script_header(list: &HeaderList) -> HeaderMap {
-    let mut map = from_list(list);
-    for name in [
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-    ] {
-        map.remove(name);
-    }
-    map
+/// Chunked, or waiting for a 100 Continue.
+pub(crate) fn is_streamed_request(headers: &HeaderMap) -> bool {
+    [
+        (http::header::TRANSFER_ENCODING, "chunked"),
+        (http::header::EXPECT, "100-continue"),
+    ]
+    .iter()
+    .any(|(name, token)| {
+        let values = headers.get_all(name).iter();
+        let mut listed = values
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','));
+        listed.any(|listed| listed.trim().eq_ignore_ascii_case(token))
+    })
 }
 
 /// The head of a response in the same form: the status line, then every header.
@@ -111,9 +128,11 @@ pub(crate) fn text(map: &HeaderMap, name: impl http::header::AsHeaderName) -> &s
 }
 
 pub(crate) fn is_grpc(map: &HeaderMap) -> bool {
+    const PREFIX: &[u8] = b"application/grpc";
     text(map, http::header::CONTENT_TYPE)
-        .to_ascii_lowercase()
-        .starts_with("application/grpc")
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
 }
 
 const HOP_BY_HOP: [&str; 7] = [
@@ -126,9 +145,9 @@ const HOP_BY_HOP: [&str; 7] = [
     "transfer-encoding",
 ];
 
-/// Removes the headers that describe one hop, as a reverse proxy does; `upgrade`
-/// stays when the exchange is a protocol switch, and `te: trailers` for gRPC.
-pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap, keep_upgrade: bool) {
+/// Removes the headers that describe one hop, as a reverse proxy does; `te: trailers`
+/// stays for gRPC.
+pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap) {
     let named: Vec<String> = map
         .get_all(http::header::CONNECTION)
         .iter()
@@ -148,14 +167,9 @@ pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap, keep_upgrade: bool) {
         .copied()
         .chain(named.iter().map(String::as_str))
     {
-        if keep_upgrade && name == "connection" {
-            continue;
-        }
         map.remove(name);
     }
-    if !keep_upgrade {
-        map.remove(http::header::UPGRADE);
-    }
+    map.remove(http::header::UPGRADE);
     if trailers {
         map.insert(http::header::TE, HeaderValue::from_static("trailers"));
     }
@@ -164,6 +178,17 @@ pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap, keep_upgrade: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_is_told_by_the_start_of_the_content_type_in_any_case() {
+        let is = |value: &'static str| {
+            let value = HeaderValue::from_static(value);
+            is_grpc(&HeaderMap::from_iter([(http::header::CONTENT_TYPE, value)]))
+        };
+        assert!(is("application/grpc") && is("Application/gRPC-Web+proto"));
+        assert!(!is("application/grp") && !is("application/json") && !is(""));
+        assert!(!is_grpc(&HeaderMap::new()));
+    }
 
     #[test]
     fn a_head_reads_back_as_it_was_written() {
@@ -199,10 +224,11 @@ mod tests {
     fn script_headers_drop_what_frames_the_message() {
         let list = HeaderList::from([
             ("Content-Length".to_string(), vec!["9".to_string()]),
-            ("Connection".to_string(), vec!["close".to_string()]),
+            ("Connection".to_string(), vec!["close, x-hop".to_string()]),
+            ("X-Hop".to_string(), vec!["1".to_string()]),
             ("X-A".to_string(), vec!["b".to_string()]),
         ]);
-        let map = script_header(&list);
+        let map = script_header(from_list(&list));
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("x-a"));
     }
@@ -219,15 +245,12 @@ mod tests {
             map
         };
         let mut plain = build();
-        remove_hop_by_hop(&mut plain, false);
+        remove_hop_by_hop(&mut plain);
         assert!(plain.contains_key("x-keep") && plain.contains_key("te"));
         assert!(
             !plain.contains_key("connection")
                 && !plain.contains_key("x-private")
                 && !plain.contains_key("upgrade")
         );
-        let mut switching = build();
-        remove_hop_by_hop(&mut switching, true);
-        assert!(switching.contains_key("upgrade") && switching.contains_key("connection"));
     }
 }

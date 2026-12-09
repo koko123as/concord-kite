@@ -86,7 +86,7 @@ impl Outbound for Vmess {
                 Ok(Arc::new(StreamSession::new(
                     Box::new(stream),
                     XudpSender::new(cx.source()),
-                    XudpReceiver::new(),
+                    XudpReceiver,
                     hint.clone(),
                     self.link.tasks(),
                 )))
@@ -744,7 +744,7 @@ mod tests {
                     RequestOptions::default(),
                     Arc::new(SystemTime::now),
                 ));
-                let raw = gun.dial().await.unwrap();
+                let raw = gun.dial(&Default::default()).await.unwrap();
                 let stream = BoxedVmess::new(raw, cfg, RequestTarget::Udp(dst.clone())).unwrap();
                 *concord_common::sync::lock(&reply_head) = stream.test_response_head();
                 let mut answer = Vec::new();

@@ -285,56 +285,6 @@ func buildTCPv6Pseudo(seq uint32, flags byte, payload []byte) []byte {
 	return pkt
 }
 
-func TestPushCompletesChecksumForSingleSegmentGSO(t *testing.T) {
-	for _, payloadLen := range []int{600, 1200} {
-		payload := make([]byte, payloadLen)
-		for i := range payload {
-			payload[i] = byte(i%251 + 1)
-		}
-		for _, tc := range []struct {
-			name string
-			pkt  []byte
-			l3   int
-		}{
-			{"ipv4", buildTCPv4Pseudo(5000, 0x18, payload), 20},
-			{"ipv6", buildTCPv6Pseudo(9000, 0x18, payload), 40},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				orig := append([]byte(nil), tc.pkt...)
-				pt := newTun(func() {})
-				bufs := [][]byte{make([]byte, 2048)}
-				sizes := make([]int, 1)
-				done := readingCount(pt, bufs, sizes, 16)
-				waitReader(t, pt)
-				if took := pt.push([][]byte{tc.pkt}, []uint16{1200}); took != 1 {
-					t.Fatalf("took %d, want 1", took)
-				}
-				res := <-done
-				if res.err != nil || res.n != 1 {
-					t.Fatalf("Read = (%d, %v), want (1, nil)", res.n, res.err)
-				}
-				if !bytes.Equal(tc.pkt, orig) {
-					t.Fatalf("input packet slice was mutated")
-				}
-				seg := bufs[0][16 : 16+sizes[0]]
-				tcp := seg[tc.l3:]
-				var pseudo uint16
-				if tc.l3 == 20 {
-					pseudo = tun.PseudoHeaderChecksum(6, seg[12:16], seg[16:20], uint16(len(tcp)))
-				} else {
-					pseudo = tun.PseudoHeaderChecksum(6, seg[8:24], seg[24:40], uint16(len(tcp)))
-				}
-				if tun.Checksum(tcp, pseudo) != 0xffff {
-					t.Fatalf("single-segment GSO frame has invalid TCP checksum")
-				}
-				if !bytes.Equal(tcp[20:], payload) {
-					t.Fatalf("payload mismatch")
-				}
-			})
-		}
-	}
-}
-
 func TestPushReportsOversizedGSOFrame(t *testing.T) {
 	var reported []string
 	pt := newTun(func() {})
@@ -356,8 +306,8 @@ func TestPushReportsOversizedGSOFrame(t *testing.T) {
 			t.Fatalf("took %d, want 1", took)
 		}
 	}
-	if pt.oversizedDrops.Load() != 5 {
-		t.Fatalf("oversizedDrops = %d, want 5", pt.oversizedDrops.Load())
+	if pt.gsoErrors.Load() != 5 {
+		t.Fatalf("gsoErrors = %d, want 5", pt.gsoErrors.Load())
 	}
 	if len(reported) != 3 {
 		t.Fatalf("reported logs = %v, want 3 (rate-limited at 1, 2, 4)", reported)

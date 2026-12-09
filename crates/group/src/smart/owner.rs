@@ -8,8 +8,8 @@ use concord_common::sync::lock;
 use futures_util::future::{Either, join_all, select};
 
 use super::{Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp};
-use crate::group::{Group, Members, Touch};
-use crate::health::Outcome;
+use crate::group::{Emptiness, Group, Members, Touch};
+use crate::health::{History, Outcome};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
 
@@ -163,6 +163,18 @@ impl Owner {
         index
     }
 
+    /// See `SmartState::next_change`; for the member `Group::now` shows.
+    pub fn next_change(&self, group: &Group) -> Option<Duration> {
+        let members = group.members();
+        if members.emptiness() != Emptiness::NotEmpty {
+            return None;
+        }
+        let candidates = self.candidates(group, &members);
+        let pin = group.shared().selections.get(group.name());
+        self.state
+            .next_change(Stamp::now(), &candidates, pin.as_deref())
+    }
+
     /// Every member as the state reads it, recomputed only after a watched test result or a member change.
     pub fn candidates<'a>(&self, group: &Group, members: &'a Arc<Members>) -> CandidateView<'a> {
         let members_id = members.id();
@@ -213,13 +225,19 @@ impl Owner {
 }
 
 /// Whether a test of `node` got an answer the group counts as one.
-pub(crate) fn answered(node: &Node, url: &str, outcome: Outcome) -> bool {
+pub(crate) fn answered(node: &Node, url: &crate::TestUrl, outcome: Outcome) -> bool {
     matches!(outcome, Outcome::Millis(_)) && node.health().alive_for(url)
 }
 
 async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> bool {
     let outcome = outbounds
-        .url_test_node(node, group.url(), group.expected(), group.test_timeout())
+        .url_test_node(
+            node,
+            group.url(),
+            group.expected(),
+            group.test_timeout(),
+            History::Configured,
+        )
         .await;
     answered(node, group.url(), outcome)
 }
@@ -293,6 +311,7 @@ async fn arbitrate(group: &Arc<Group>, outbounds: &Outbounds, arbitration: Arbit
     };
     let witness = arbitration.witness.as_deref().map(test);
     let (suspect_ok, witness_ok) = first_answer(test(&arbitration.suspect), witness).await;
+    group.shared().request_refresh();
     run(
         group,
         owner
@@ -337,8 +356,10 @@ impl SmartFlow {
     }
 
     pub fn on_download(&self) {
-        for (_, tap) in &self.taps {
-            tap.on_download();
+        for (group, tap) in &self.taps {
+            if let Some(actions) = tap.on_download() {
+                run(group, actions);
+            }
         }
     }
 

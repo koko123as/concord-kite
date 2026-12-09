@@ -19,10 +19,6 @@ pub(crate) struct RealityAuth {
     seen: Arc<RealityReplays>,
 }
 
-pub(crate) struct Authenticated {
-    pub(crate) auth_key: [u8; AUTH_KEY_LEN],
-}
-
 impl RealityAuth {
     /// `max_time_diff` of zero leaves the client's time unchecked, as in Go.
     pub(crate) fn new(
@@ -47,20 +43,18 @@ impl RealityAuth {
         &self,
         hello: &ClientHello<'_>,
         unix_now: impl FnOnce() -> Duration,
-    ) -> Option<Authenticated> {
+    ) -> Option<[u8; AUTH_KEY_LEN]> {
         if !hello.may_authenticate(&self.server_names) {
             return None;
         }
-        let opened = open_session_id(&self.private, hello)?;
-        if !self.short_ids.contains(&opened.payload.short_id) {
+        let (auth_key, payload) = open_session_id(&self.private, hello)?;
+        if !self.short_ids.contains(&payload.short_id) {
             return None;
         }
-        let sent = Duration::from_secs(u64::from(opened.payload.unix_secs));
+        let sent = Duration::from_secs(u64::from(payload.unix_secs));
         self.seen
             .first_in_time(hello.random(), sent, self.max_time_diff, unix_now)
-            .then_some(Authenticated {
-                auth_key: opened.auth_key,
-            })
+            .then_some(auth_key)
     }
 }
 
@@ -182,10 +176,10 @@ impl Seen {
 mod tests {
     use aws_lc_rs::rand::fill;
 
-    use super::super::hello::TLS13;
     use super::super::testing::*;
     use super::*;
     use crate::fingerprints::GROUP_X25519;
+    use crate::tls13::wire::TLS13;
 
     const NOW: u64 = 1_700_000_000;
     const SHORT_ID: [u8; 8] = [0xab, 0xcd, 0, 0, 0, 0, 0, 0];
@@ -240,11 +234,11 @@ mod tests {
         let (auth, server) = auth(Duration::ZERO);
         let message = sealed_hello(server, [1; 32], "reality.test", SHORT_ID, NOW);
         let hello = ClientHello::parse(&message).unwrap();
-        let opened = open_session_id(&auth.private, &hello).unwrap();
+        let (_, payload) = open_session_id(&auth.private, &hello).unwrap();
         let mut sealed = vec![1, 8, 2, 0];
         sealed.extend_from_slice(&u32::try_from(NOW).unwrap().to_be_bytes());
         sealed.extend_from_slice(&SHORT_ID);
-        assert_eq!(opened.payload.encode().as_slice(), sealed.as_slice());
+        assert_eq!(payload.encode().as_slice(), sealed.as_slice());
     }
 
     #[test]

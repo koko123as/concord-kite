@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
-use concord_inbound::{ListenError, ListenSpec, ListenerKind, Listeners};
+use concord_inbound::{ListenError, ListenSpec, ListenerId, ListenerKind, Listeners};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -97,7 +97,7 @@ pub async fn open_with_tasks(
     tasks: Tasks,
 ) -> Vec<ListenError> {
     let collided = |error: &ListenError| {
-        error.kind().and_then(|kind| spec.port(kind)) == Some(0)
+        matches!(error.id, ListenerId::Global(kind) if spec.port(kind) == Some(0))
             && error.source.kind() == io::ErrorKind::AddrInUse
     };
     let mut errors = listeners
@@ -137,6 +137,11 @@ pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
         fake,
         spec,
     }
+}
+
+pub async fn stop_listeners(listeners: &Listeners) {
+    let owner = Tasks::current(Default::default(), Default::default());
+    listeners.stop_all(&owner).await;
 }
 
 pub async fn reconcile(running: &Running, spec: &ListenSpec) -> Vec<ListenError> {

@@ -1,3 +1,6 @@
+use super::key;
+use crate::health::History;
+use crate::health::ProbeResult;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -152,7 +155,8 @@ async fn selecting_a_dead_fallback_member_probes_it_first() {
     )));
     rig.book.get("b").fail.store(true, Ordering::SeqCst);
     let node = rig.out.node("b").unwrap();
-    node.health().record(TEST_URL, 0, true, false);
+    node.health()
+        .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
     rig.out.select("f", "b").await.unwrap();
     assert_eq!(rig.book.get("b").connects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.leaf("f"), "a");
@@ -164,7 +168,8 @@ async fn routing_before_the_probe_of_a_dead_pick_leaves_the_pick_to_the_probe() 
         "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"
     )));
     let node = rig.out.node("b").unwrap();
-    node.health().record(TEST_URL, 0, true, false);
+    node.health()
+        .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
     let staged = rig.out.stage_selection("f", "b").unwrap();
     assert_eq!(rig.leaf("f"), "a");
     rig.out.probe_selection(&staged).await;
@@ -398,4 +403,40 @@ async fn pass_and_pass_rule_resolve_to_their_own_variants_through_a_group() {
     assert!(matches!(rig.resolve("g"), Resolved::Pass));
     rig.out.select("g", "PASS-RULE").await.unwrap();
     assert!(matches!(rig.resolve("g"), Resolved::PassRule));
+}
+
+#[tokio::test]
+async fn an_exclude_filter_narrows_the_members_and_not_what_the_group_tests() {
+    let rig = Rig::new(&config(
+        "  - {name: g, type: select, proxies: [a, b], exclude-filter: '^b$'}\n",
+    ));
+    assert_eq!(members(&rig, "g"), ["a"]);
+    let group = rig.out.group("g").expect("group");
+    let (_, tested) = group.own_check().expect("check").nodes();
+    let tested: Vec<_> = tested.iter().map(|node| node.name().as_ref()).collect();
+    assert_eq!(tested, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_group_keeps_its_own_proxies_when_its_provider_is_replaced() {
+    let rig = Rig::new(&format!(
+        "{NODES}proxy-providers:\n  p:\n    type: file\n    path: p.yaml\nproxy-groups:\n  - {{name: g, type: select, proxies: [a], use: [p]}}\n"
+    ));
+    let provider = rig.out.provider("p").expect("provider");
+    for node in ["n1", "n2"] {
+        let list = format!("proxies:\n  - {{name: {node}, type: direct}}\n");
+        provider.side_load(list.as_bytes()).await.expect("loads");
+        assert_eq!(members(&rig, "g"), ["a", node]);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_node_replaces_an_excluded_proxy_of_the_group() {
+    let rig = Rig::new(&format!(
+        "{NODES}proxy-providers:\n  p:\n    type: file\n    path: p.yaml\nproxy-groups:\n  - {{name: g, type: select, proxies: [a], use: [p], exclude-filter: '^a$'}}\n"
+    ));
+    let provider = rig.out.provider("p").expect("provider");
+    let list = "proxies:\n  - {name: n1, type: direct}\n";
+    provider.side_load(list.as_bytes()).await.expect("loads");
+    assert_eq!(members(&rig, "g"), ["n1"]);
 }

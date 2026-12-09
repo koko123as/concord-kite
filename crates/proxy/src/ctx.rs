@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use concord_common::Tasks;
+use concord_common::budget::{DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
 use concord_net::LoopbackGuard;
 use concord_platform::HomeDir;
 use concord_tls::{TlsError, TrustStore};
@@ -46,9 +47,10 @@ impl BuildCtx {
         self
     }
 
-    pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>, BuildError> {
+    /// The error names `field`: the value may be a key written where a path was meant.
+    pub(crate) fn read_file(&self, field: &str, path: &str) -> Result<Vec<u8>, BuildError> {
         read_profile_file(self.home.as_deref(), path)
-            .map_err(|err| BuildError::invalid(format!("{path}: {err}")))
+            .map_err(|err| BuildError::invalid(format!("{field}: {err}")))
     }
 }
 
@@ -58,12 +60,12 @@ fn read_profile_file(home: Option<&HomeDir>, path: &str) -> io::Result<Vec<u8>> 
             let resolved = home.confine_profile_file(path).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("path is not subpath of home directory: {path}"),
+                    "path is not subpath of home directory",
                 )
             })?;
-            home.read(&resolved)
+            home.read_bounded(&resolved, DEFAULT_RESOURCE_LIMIT)
         }
-        None => std::fs::read(path),
+        None => read_to_vec_bounded(std::fs::File::open(path)?, DEFAULT_RESOURCE_LIMIT),
     }
 }
 

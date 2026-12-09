@@ -21,7 +21,7 @@ impl Mesh {
         &self,
         current: &CurrentState,
         canonical_dir: &Path,
-        identity: NodeIdentity,
+        identity: &NodeIdentity,
         make_store: impl FnOnce() -> Arc<SuffixStore>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         let epoch = current.epoch;
@@ -35,7 +35,7 @@ impl Mesh {
                     .map(|guard| (cur.slot().clone(), guard))
             });
         let (slot, guard) = matching.unwrap_or_else(|| {
-            let tailnet = Arc::new(Tailnet::from_store(make_store()));
+            let tailnet = Tailnet::from_store(make_store());
             let slot = TailnetSlot::for_mesh(
                 tailnet,
                 canonical_dir.to_path_buf(),
@@ -52,7 +52,7 @@ impl Mesh {
     async fn stage_persistent(
         &self,
         canonical_dir: &Path,
-        identity: NodeIdentity,
+        identity: &NodeIdentity,
         file: Arc<dyn StateFile>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         loop {
@@ -81,9 +81,7 @@ impl Mesh {
                             let _ = release.await;
                         }
                     }
-                    self.lock_current()
-                        .dirs
-                        .settle_draining(canonical_dir, ver, &rx);
+                    self.lock_current().dirs.settle_draining(canonical_dir, ver);
                 }
                 PendingDirStage::LoadDisk { ver } => {
                     let loaded = read_state_file(&*file);
@@ -146,12 +144,12 @@ impl Mesh {
                 self.bind_candidate_locked(
                     &current,
                     &canonical_dir,
-                    identity,
+                    &identity,
                     SuffixStore::ephemeral,
                 )
             }
             SuffixBacking::Persistent(file) => {
-                self.stage_persistent(&canonical_dir, identity, file).await
+                self.stage_persistent(&canonical_dir, &identity, file).await
             }
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
@@ -161,10 +159,7 @@ impl Mesh {
                 owner_id: self.inner.id,
                 epoch,
                 identity,
-                config: config.clone(),
                 state_dir: state_dir.to_path_buf(),
-                canonical_dir,
-                custom_root_cas: custom_root_cas.to_vec(),
                 slot,
                 guard,
             },
@@ -182,6 +177,10 @@ impl MeshClaims for Mesh {
 
     fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
         self.inner.active.load().addr(ip)
+    }
+
+    fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.inner.active.load().subnet(ip)
     }
 
     fn has_subnets(&self) -> bool {

@@ -11,10 +11,10 @@
   from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `group::Fetcher` lets providers download through
   it, and `common::intercept` connects MITM. Add a trait at the lower layer rather than an upward dependency.
 - Each concern has one owner, and a change lands there: socket creation and `protect` in `concord-net::Sockets` and
-  `concord-platform`; platform `cfg` in `concord-platform` and `concord-tun`; traffic metering in the tunnel's
-  connection table; config parsing in `concord-config`, which produces typed definitions and no runtime objects;
-  lifecycle and apply in `concord-engine`; wire types in `concord-proto`. Do not add a second source of truth
-  elsewhere.
+  `concord-platform`; starting a child process in `concord_platform::run_quiet`; platform `cfg` in `concord-platform`
+  and `concord-tun`; traffic metering in the tunnel's connection table; config parsing in `concord-config`, which
+  produces typed definitions and no runtime objects; lifecycle and apply in `concord-engine`; wire types in
+  `concord-proto`. Do not add a second source of truth elsewhere.
 - `clippy.toml` forbids `TcpStream::connect`, `UdpSocket::bind`, `lookup_host` and `to_socket_addrs`: every outbound
   socket goes through `Sockets`, or Android skips `protect` and `getaddrinfo` loops back into the VPN. It also
   forbids `Mutex::lock`, `RwLock::read` and `RwLock::write`: `concord_common::sync` takes the guard back from a lock
@@ -35,8 +35,9 @@
   call FFI outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
   `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each run's
   fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs 0.14 offers
-  only as raw calls; it reads only bytecode the same process compiled. (The record-layer reads `concord-tls` needed are
-  safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
+  only as raw calls; it reads only bytecode the same process compiled. The same file copies a script's `Uint8Array`
+  out, which rquickjs offers only as an `unsafe` borrow, and lends a script string's bytes, which rquickjs offers only
+  as a `str` it does not check. (The record-layer reads `concord-tls` needed are safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
   since a member that sets its own lints could allow `unsafe_code` there.
 - `#[allow]` always carries a `reason`.
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
@@ -125,6 +126,9 @@
     source or documentation and the number following from it.
   - (O) for a feature only Concord has, a derivation from a written requirement (a host constant, a host API
     limit, a user-visible time limit the docs state), with the requirement cited to `file:line`.
+  - MITM and modules follow Surge's public documentation, which grounds (A) where it gives the value; where it
+    says nothing, the product decides and the decision, with its reason, goes into `reference-choices.md` as (O).
+    "No requirement: knob removed" below does not apply to them.
 - When no requirement and no analogue fixes a value of Concord's own, the simple choice is to remove the knob: no
   cap, no timer, or a depth of one with backpressure. A row for what remains says "no requirement: knob removed".
   Picking an integer is not a basis; such an item stays in the ratchet.

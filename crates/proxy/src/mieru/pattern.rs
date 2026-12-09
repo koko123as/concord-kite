@@ -17,7 +17,7 @@ pub(crate) enum NonceKind {
     Fixed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NoncePattern {
     pub(crate) kind: NonceKind,
     pub(crate) min_len: usize,
@@ -26,19 +26,19 @@ pub(crate) struct NoncePattern {
     pub(crate) every_udp_packet: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fragment {
     pub(crate) enable: bool,
     pub(crate) max_sleep_ms: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LowEntropy {
     pub(crate) mode: u8,
     pub(crate) rotation: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pattern {
     pub(crate) fragment: Fragment,
     pub(crate) nonce: NoncePattern,

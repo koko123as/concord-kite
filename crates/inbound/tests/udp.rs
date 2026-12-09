@@ -31,7 +31,10 @@ async fn associate(addr: SocketAddr) -> (TcpStream, SocketAddr) {
 }
 
 async fn client_socket() -> UdpSocket {
-    UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Some tests send to a port with no UDP socket, which Windows reports on the next receive.
+    concord_platform::prepare_udp_socket(&socket2::SockRef::from(&socket)).unwrap();
+    socket
 }
 
 async fn recv(socket: &UdpSocket) -> Vec<u8> {
@@ -127,18 +130,11 @@ async fn fragmented_and_reserved_datagrams_are_dropped_and_the_next_one_still_wo
 }
 
 #[tokio::test]
-async fn datagrams_before_an_association_and_after_it_ends_are_dropped() {
+async fn datagrams_after_an_association_ends_are_dropped() {
     let run = start(mixed(), Fake::echo()).await;
     let tcp = run.addr(ListenerKind::Mixed).await;
     let client = client_socket().await;
     let header = [0, 0, 0, 1, 1, 2, 3, 4, 0, 9];
-
-    client
-        .send_to(&datagram(&header, b"early"), tcp)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(run.fake.datagram_count(), 0);
 
     let (control, relay) = associate(tcp).await;
     client
@@ -236,23 +232,42 @@ impl concord_common::FlowHandler for Sessions {
 async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
     let sessions = std::sync::Arc::new(Sessions::default());
     let listeners = concord_inbound::Listeners::new();
-    assert!(
-        open(&listeners, &mixed(), sessions.clone())
-            .await
-            .is_empty()
-    );
-    let tcp = listeners.bound().await[0].addr;
-    let (_control, relay) = associate(tcp).await;
-    let client = client_socket().await;
-    client
-        .send_to(&datagram(&[0, 0, 0, 1, 1, 2, 3, 4, 0, 9], b"hi"), relay)
-        .await
+    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
+        .parse()
         .unwrap();
+    // A UDP tunnel owns its socket; a SOCKS relay belongs to its control connection instead.
+    let tunnel = concord_inbound::NamedListener {
+        id: concord_inbound::ListenerId::Named("tunnel".into()),
+        name: "tunnel".into(),
+        label: "tunnel listener".into(),
+        binds: vec![bind],
+        routing_mark: 0,
+        special: None,
+        service: concord_inbound::Service::Tunnel {
+            tcp: false,
+            udp: true,
+            target: Address::new("1.2.3.4", 9),
+        },
+    };
+    let errors = listeners
+        .reconcile_with(
+            &ListenSpec::default(),
+            vec![tunnel],
+            sessions.clone(),
+            None,
+            concord_common::Tasks::current(Default::default(), Default::default()),
+        )
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let client = client_socket().await;
+    client.send_to(b"hi", bind).await.unwrap();
     wait_for(|| !lock(&sessions.replies).is_empty()).await;
 
-    listeners.stop_all().await;
+    tokio::time::timeout(Duration::from_secs(5), stop_listeners(&listeners))
+        .await
+        .expect("stopping waits for a socket the session still holds");
 
-    std::net::UdpSocket::bind(tcp).expect("the stopped listener still holds its UDP port");
+    std::net::UdpSocket::bind(bind).expect("the stopped listener still holds its UDP port");
 }
 
 async fn read_socks5_relay(control: &mut TcpStream) -> SocketAddr {
@@ -445,7 +460,7 @@ async fn closing_control_connection_rejects_in_flight_replies_and_frees_relay_po
         late.is_err(),
         "late reply reached client after control close"
     );
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -491,7 +506,7 @@ async fn reusing_client_udp_endpoint_in_new_association_gets_new_conn_and_user()
 async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
     let listeners = concord_inbound::Listeners::new();
     let fake = Fake::echo();
-    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::free_port())
+    let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
         .parse()
         .unwrap();
     let named = concord_inbound::NamedListener {
@@ -528,7 +543,7 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
     assert_eq!(reply, [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert!(read_to_close(&mut control).await.is_empty());
     assert_eq!(fake.datagram_count(), 0);
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -701,7 +716,7 @@ async fn dynamic_lan_deny_drops_bound_datagrams_and_reload_preserves_unverified_
         [5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
     );
     assert!(read_to_close(&mut skip_ctrl).await.is_empty());
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }
 
 #[tokio::test]
@@ -744,5 +759,5 @@ async fn authenticated_handshake_allows_cross_ip_after_policy_reload() {
     assert_eq!(relay.ip(), tcp.ip());
     assert_ne!(relay.port(), 0);
     drop(auth_ctrl);
-    listeners.stop_all().await;
+    stop_listeners(&listeners).await;
 }

@@ -6,12 +6,12 @@ mod url;
 use std::net::IpAddr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 
 use crate::eval::Ev;
 use crate::index::{HashIdx, SuffixHash, hash_key};
 use crate::table::{RuleTable, TableBuilder};
-use crate::text::wildcard_match;
 
 pub(crate) use url::{CompiledUrl, UrlCache, UrlNode, UrlRun, UrlSet, UrlSlots};
 
@@ -20,8 +20,11 @@ pub(crate) enum DomainItem {
     Suffix,
     Keyword,
     Wildcard,
-    Regex(Matcher),
+    Regex(Box<Matcher>),
 }
+
+// A run holds one item per rule.
+const _: () = assert!(size_of::<DomainItem>() <= 16);
 
 enum Keywords {
     None,
@@ -76,7 +79,7 @@ impl DomainRun {
                     Some(literal) => subdomain.push((hash_key(literal), idx)),
                     None => wildcards.push((idx, payload.as_bytes().into())),
                 },
-                DomainItem::Regex(matcher) => regexes.push((idx, matcher)),
+                DomainItem::Regex(matcher) => regexes.push((idx, *matcher)),
             }
         }
         let keywords = if keywords.is_empty() {
@@ -135,12 +138,13 @@ impl DomainRun {
         let bytes = host.as_bytes();
         if !self.exact.is_empty() || !self.suffix.is_empty() || !self.subdomain.is_empty() {
             let mut hash = SuffixHash::new();
-            for at in (0..bytes.len()).rev() {
-                hash.push(bytes.get(at).copied().unwrap_or(0));
-                let boundary = at == 0 || bytes.get(at - 1) == Some(&b'.');
-                if !boundary {
-                    continue;
+            let mut hashed = bytes.len();
+            let starts = host.match_indices('.').map(|(dot, _)| dot + 1).rev();
+            for at in starts.chain(Some(0)) {
+                for &byte in bytes.get(at..hashed).unwrap_or_default().iter().rev() {
+                    hash.push(byte);
                 }
+                hashed = at;
                 let key = hash.finish();
                 let tail = host.get(at..).unwrap_or_default();
                 if at == 0 {

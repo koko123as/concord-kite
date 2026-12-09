@@ -1,15 +1,13 @@
-//! `GeoSite.dat`: a v2ray protobuf list, streamed one category and one domain at a time.
+//! `GeoSite.dat`: a v2ray protobuf list, read one category at a time.
 
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use aho_corasick::AhoCorasick;
-use concord_common::budget::{BudgetExceeded, ByteBudget, check_slice_len};
-use prost::encoding::WireType;
-use regex::Regex;
+use concord_common::budget::{BudgetExceeded, check_slice_len};
+use prost::Message as _;
 
+use super::regexes::SiteRegexes;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
-use crate::error::InvalidDomain;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DatError {
@@ -21,8 +19,6 @@ pub enum DatError {
     Invalid,
     #[error("invalid geodata varint length")]
     InvalidVarint,
-    #[error("invalid UTF-8 in geodata file: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
     #[error("code not found")]
     CodeNotFound,
     #[error("unsupported domain type {0}")]
@@ -33,14 +29,15 @@ pub enum DatError {
         #[from]
         BudgetExceeded,
     ),
-    #[error("failed to create domain matcher, base error: {0}")]
-    Regex(#[from] regex::Error),
-    #[error("{0}")]
-    Domain(
-        #[source]
-        #[from]
-        InvalidDomain,
-    ),
+    /// Carries nothing of the record's value, here or as a source: the file is remote, and this
+    /// reaches logs and host events.
+    #[error("{category} record {record}: invalid {field}: {reason}")]
+    Record {
+        category: String,
+        record: usize,
+        field: &'static str,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +46,28 @@ pub(crate) enum MatchPolarity {
     Negated,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-struct DomainRecord {
+#[derive(Clone, PartialEq, prost::Message)]
+struct Attribute {
+    #[prost(string, tag = "1")]
+    key: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Domain {
+    #[prost(int32, tag = "1")]
     kind: i32,
+    #[prost(string, tag = "2")]
     value: String,
-    attributes: Vec<String>,
+    #[prost(message, repeated, tag = "3")]
+    attribute: Vec<Attribute>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct GeoSiteEntry {
+    #[prost(string, tag = "1")]
+    country_code: String,
+    #[prost(message, repeated, tag = "2")]
+    domain: Vec<Domain>,
 }
 
 const KIND_PLAIN: i32 = 0;
@@ -61,65 +75,46 @@ const KIND_REGEX: i32 = 1;
 const KIND_DOMAIN: i32 = 2;
 const KIND_FULL: i32 = 3;
 const READ_BUFFER: usize = 16 * 1024;
-const GROUP_DEPTH_LIMIT: u32 = 100;
 
-/// Streams a single GeoSite category directly into a [`SiteMatcher`] without buffering the
-/// whole entry or decoding an intermediate `Vec<Domain>`.
-pub(crate) fn load_site_file(
-    file: File,
-    code: &str,
-    attrs: &[String],
-    polarity: MatchPolarity,
-    limit: u64,
-) -> Result<SiteMatcher, DatError> {
-    load_site_in(
-        BufReader::with_capacity(READ_BUFFER, file),
-        code,
-        attrs,
-        polarity,
-        limit,
-    )
-}
-
-pub(crate) fn load_site_in<R: Read + Seek>(
-    reader: R,
+/// Streams past the other categories and reads only the wanted one into memory.
+pub(crate) fn load_site_file<R: Read + Seek>(
+    file: R,
     code: &str,
     attrs: &[String],
     polarity: MatchPolarity,
     limit: u64,
 ) -> Result<SiteMatcher, DatError> {
     let mut acc = SiteAccumulator::new(attrs, polarity);
-    scan_entry_domains(reader, code, limit, |domain| acc.push(domain))?;
+    for (index, domain) in read_entry(file, code, limit)?
+        .domain
+        .into_iter()
+        .enumerate()
+    {
+        acc.push(code, index + 1, domain)?;
+    }
     Ok(acc.finish())
 }
 
-/// Validates that `code` exists and its domain records decode within `limit`, streaming directly
-/// from `reader` without mapping or loading the entire database onto the heap.
+/// Validates that `code` exists and its domain records decode within `limit`, without mapping or
+/// loading the entire database onto the heap.
 pub(crate) fn validate_site_reader<R: Read + Seek>(
     reader: R,
     code: &str,
     limit: u64,
 ) -> Result<(), DatError> {
-    validate_site_in(BufReader::with_capacity(READ_BUFFER, reader), code, limit)
+    for domain in read_entry(reader, code, limit)?.domain {
+        if !matches!(
+            domain.kind,
+            KIND_PLAIN | KIND_REGEX | KIND_DOMAIN | KIND_FULL
+        ) {
+            return Err(DatError::UnsupportedDomainType(domain.kind));
+        }
+    }
+    Ok(())
 }
 
-pub(crate) fn validate_site_in<R: Read + Seek>(
-    reader: R,
-    code: &str,
-    limit: u64,
-) -> Result<(), DatError> {
-    scan_entry_domains(reader, code, limit, |domain| match domain.kind {
-        KIND_PLAIN | KIND_REGEX | KIND_DOMAIN | KIND_FULL => Ok(()),
-        other => Err(DatError::UnsupportedDomainType(other)),
-    })
-}
-
-fn scan_entry_domains<R: Read + Seek>(
-    mut reader: R,
-    code: &str,
-    limit: u64,
-    mut on_domain: impl FnMut(DomainRecord) -> Result<(), DatError>,
-) -> Result<(), DatError> {
+fn read_entry<R: Read + Seek>(reader: R, code: &str, limit: u64) -> Result<GeoSiteEntry, DatError> {
+    let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
     let start = reader.stream_position().map_err(DatError::Read)?;
     let end = reader.seek(SeekFrom::End(0)).map_err(DatError::Read)?;
     let total = end.saturating_sub(start);
@@ -161,13 +156,22 @@ fn scan_entry_domains<R: Read + Seek>(
             .and_then(|n| n.checked_add(code_len))
             .ok_or(DatError::Invalid)?;
         let rest = length.checked_sub(prefix).ok_or(DatError::Invalid)?;
-        let code_len_usize = check_slice_len(code_len, limit)?;
-        let mut name = vec![0u8; code_len_usize];
+        let mut name = vec![0u8; check_slice_len(code_len, limit)?];
         reader.read_exact(&mut name).map_err(DatError::ShortRead)?;
         if String::from_utf8_lossy(&name).to_lowercase() == wanted_code {
-            // Match prost's strict UTF-8 validation on the matched target category.
-            let _ = String::from_utf8(name)?;
-            return decode_entry_domains(&mut reader, prefix, rest, limit, &mut on_domain);
+            reader
+                .seek(SeekFrom::Start(entry_pos))
+                .map_err(DatError::Read)?;
+            let mut body = Vec::new();
+            (&mut reader)
+                .take(length)
+                .read_to_end(&mut body)
+                .map_err(DatError::ShortRead)?;
+            // A prefix that ends between fields would decode as the whole category.
+            if body.len() as u64 != length {
+                return Err(DatError::ShortRead(io::ErrorKind::UnexpectedEof.into()));
+            }
+            return GeoSiteEntry::decode(body.as_slice()).map_err(|_| DatError::Invalid);
         }
         reader
             .seek_relative(i64::try_from(rest).map_err(|_| DatError::Invalid)?)
@@ -175,226 +179,20 @@ fn scan_entry_domains<R: Read + Seek>(
     }
 }
 
-fn decode_entry_domains<R: Read + Seek>(
-    reader: &mut R,
-    prefix: u64,
-    rest: u64,
-    limit: u64,
-    on_domain: &mut impl FnMut(DomainRecord) -> Result<(), DatError>,
-) -> Result<(), DatError> {
-    let mut budget = ByteBudget::new(limit);
-    budget.charge(prefix)?;
-    let mut remaining = rest;
-    let recursion = GROUP_DEPTH_LIMIT;
-    while remaining > 0 {
-        let (field, wire) = read_key(reader, &mut budget, &mut remaining)?;
-        match field {
-            1 => {
-                if wire != WireType::LengthDelimited {
-                    return Err(DatError::Invalid);
-                }
-                let _ = read_string(reader, &mut budget, &mut remaining)?;
-            }
-            2 => {
-                if wire != WireType::LengthDelimited {
-                    return Err(DatError::Invalid);
-                }
-                let (dom_len, len_bytes) = read_varint(reader)?;
-                consume_budget(&mut budget, &mut remaining, len_bytes as u64)?;
-                if dom_len > remaining {
-                    return Err(DatError::Invalid);
-                }
-                let domain = decode_domain(reader, &mut budget, dom_len, recursion - 1)?;
-                remaining -= dom_len;
-                on_domain(domain)?;
-            }
-            _ => skip_field(reader, wire, field, &mut budget, &mut remaining, recursion)?,
-        }
-    }
-    Ok(())
-}
-
-fn decode_domain<R: Read + Seek>(
-    reader: &mut R,
-    budget: &mut ByteBudget,
-    len: u64,
-    recursion: u32,
-) -> Result<DomainRecord, DatError> {
-    let mut remaining = len;
-    let mut record = DomainRecord::default();
-    while remaining > 0 {
-        let (field, wire) = read_key(reader, budget, &mut remaining)?;
-        match field {
-            1 => {
-                if wire != WireType::Varint {
-                    return Err(DatError::Invalid);
-                }
-                let (val, n) = read_varint(reader)?;
-                consume_budget(budget, &mut remaining, n as u64)?;
-                record.kind = val as i32;
-            }
-            2 => {
-                if wire != WireType::LengthDelimited {
-                    return Err(DatError::Invalid);
-                }
-                record.value = read_string(reader, budget, &mut remaining)?;
-            }
-            3 => {
-                if wire != WireType::LengthDelimited || recursion == 0 {
-                    return Err(DatError::Invalid);
-                }
-                let (attr_len, n) = read_varint(reader)?;
-                consume_budget(budget, &mut remaining, n as u64)?;
-                if attr_len > remaining {
-                    return Err(DatError::Invalid);
-                }
-                let key = decode_attribute(reader, budget, attr_len, recursion - 1)?;
-                remaining -= attr_len;
-                record.attributes.push(key);
-            }
-            _ => skip_field(reader, wire, field, budget, &mut remaining, recursion)?,
-        }
-    }
-    Ok(record)
-}
-
-fn decode_attribute<R: Read + Seek>(
-    reader: &mut R,
-    budget: &mut ByteBudget,
-    len: u64,
-    recursion: u32,
-) -> Result<String, DatError> {
-    let mut remaining = len;
-    let mut key = String::new();
-    while remaining > 0 {
-        let (field, wire) = read_key(reader, budget, &mut remaining)?;
-        match field {
-            1 => {
-                if wire != WireType::LengthDelimited {
-                    return Err(DatError::Invalid);
-                }
-                key = read_string(reader, budget, &mut remaining)?;
-            }
-            _ => skip_field(reader, wire, field, budget, &mut remaining, recursion)?,
-        }
-    }
-    Ok(key)
-}
-
-fn read_varint_bytes<R: Read>(reader: &mut R) -> Result<([u8; 10], usize), DatError> {
+fn read_varint<R: Read>(reader: &mut R) -> Result<(u64, usize), DatError> {
     let mut buf = [0u8; 10];
     for (idx, slot) in buf.iter_mut().enumerate() {
         reader
             .read_exact(std::slice::from_mut(slot))
             .map_err(DatError::ShortRead)?;
         if *slot < 0x80 {
-            return Ok((buf, idx + 1));
+            let mut read = buf.get(..=idx).unwrap_or_default();
+            let value =
+                prost::encoding::decode_varint(&mut read).map_err(|_| DatError::InvalidVarint)?;
+            return Ok((value, idx + 1));
         }
     }
     Err(DatError::InvalidVarint)
-}
-
-fn read_key<R: Read>(
-    reader: &mut R,
-    budget: &mut ByteBudget,
-    remaining: &mut u64,
-) -> Result<(u32, WireType), DatError> {
-    let (buf, n) = read_varint_bytes(reader)?;
-    consume_budget(budget, remaining, n as u64)?;
-    let mut slice = buf.get(..n).unwrap_or_default();
-    prost::encoding::decode_key(&mut slice).map_err(|_| DatError::Invalid)
-}
-
-fn read_string<R: Read>(
-    reader: &mut R,
-    budget: &mut ByteBudget,
-    remaining: &mut u64,
-) -> Result<String, DatError> {
-    let (len, n) = read_varint(reader)?;
-    consume_budget(budget, remaining, n as u64)?;
-    let size = check_slice_len(len, budget.remaining())?;
-    consume_budget(budget, remaining, len)?;
-    let mut bytes = vec![0u8; size];
-    reader.read_exact(&mut bytes).map_err(DatError::ShortRead)?;
-    Ok(String::from_utf8(bytes)?)
-}
-
-fn consume_budget(
-    budget: &mut ByteBudget,
-    remaining: &mut u64,
-    bytes: u64,
-) -> Result<(), DatError> {
-    *remaining = remaining.checked_sub(bytes).ok_or(DatError::Invalid)?;
-    budget.charge(bytes)?;
-    Ok(())
-}
-
-/// Streams past an unknown field without buffering it into memory (`prost::encoding::skip_field`
-/// requires `&mut impl Buf` and `DecodeContext::enter_recursion` is `pub(crate)`), sharing the
-/// exact recursion allowance across `GeoSiteEntry -> Domain -> Attribute` and nested groups.
-fn skip_field<R: Read + Seek>(
-    reader: &mut R,
-    wire: WireType,
-    tag: u32,
-    budget: &mut ByteBudget,
-    remaining: &mut u64,
-    recursion: u32,
-) -> Result<(), DatError> {
-    if recursion == 0 {
-        return Err(DatError::Invalid);
-    }
-    match wire {
-        WireType::Varint => {
-            let (_, n) = read_varint(reader)?;
-            consume_budget(budget, remaining, n as u64)
-        }
-        WireType::SixtyFourBit => {
-            consume_budget(budget, remaining, 8)?;
-            let mut fixed = [0u8; 8];
-            reader.read_exact(&mut fixed).map_err(DatError::ShortRead)
-        }
-        WireType::ThirtyTwoBit => {
-            consume_budget(budget, remaining, 4)?;
-            let mut fixed = [0u8; 4];
-            reader.read_exact(&mut fixed).map_err(DatError::ShortRead)
-        }
-        WireType::LengthDelimited => {
-            let (len, n) = read_varint(reader)?;
-            consume_budget(budget, remaining, n as u64)?;
-            consume_budget(budget, remaining, len)?;
-            reader
-                .seek_relative(i64::try_from(len).map_err(|_| DatError::Invalid)?)
-                .map_err(DatError::Read)
-        }
-        WireType::StartGroup => loop {
-            if *remaining == 0 {
-                return Err(DatError::Invalid);
-            }
-            let (inner_tag, inner_wire) = read_key(reader, budget, remaining)?;
-            if inner_wire == WireType::EndGroup {
-                if inner_tag != tag {
-                    return Err(DatError::Invalid);
-                }
-                return Ok(());
-            }
-            skip_field(
-                reader,
-                inner_wire,
-                inner_tag,
-                budget,
-                remaining,
-                recursion - 1,
-            )?;
-        },
-        WireType::EndGroup => Err(DatError::Invalid),
-    }
-}
-
-fn read_varint<R: Read>(reader: &mut R) -> Result<(u64, usize), DatError> {
-    let (buf, n) = read_varint_bytes(reader)?;
-    let mut slice = buf.get(..n).unwrap_or_default();
-    let value = prost::encoding::decode_varint(&mut slice).map_err(|_| DatError::InvalidVarint)?;
-    Ok((value, n))
 }
 
 #[cfg(test)]
@@ -411,7 +209,7 @@ struct SiteAccumulator<'a> {
     polarity: MatchPolarity,
     builder: DomainSetBuilder,
     plain: Vec<Box<str>>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
 }
 
@@ -422,34 +220,46 @@ impl<'a> SiteAccumulator<'a> {
             polarity,
             builder: DomainSetBuilder::new(),
             plain: Vec::new(),
-            regexes: Vec::new(),
+            regexes: SiteRegexes::default(),
             count: 0,
         }
     }
 
-    fn push(&mut self, domain: DomainRecord) -> Result<(), DatError> {
+    fn push(&mut self, category: &str, record: usize, domain: Domain) -> Result<(), DatError> {
         if !self.attrs.iter().all(|want| {
             domain
-                .attributes
+                .attribute
                 .iter()
-                .any(|have| have.to_lowercase() == *want)
+                .any(|have| have.key.to_lowercase() == *want)
         }) {
             return Ok(());
         }
         self.count += 1;
+        let invalid = |field, reason| DatError::Record {
+            category: category.to_owned(),
+            record,
+            field,
+            reason,
+        };
         match domain.kind {
             KIND_PLAIN => self.plain.push(domain.value.into_boxed_str()),
-            KIND_REGEX => self
-                .regexes
-                .push(Regex::new(&domain.value).map_err(DatError::Regex)?),
+            KIND_REGEX => self.regexes.push(&domain.value).map_err(|err| {
+                let reason = match err {
+                    regex::Error::CompiledTooBig(limit) => {
+                        format!("compiles to more than {limit} bytes")
+                    }
+                    _ => "syntax error".to_owned(),
+                };
+                invalid("Regex", reason)
+            })?,
             KIND_DOMAIN => self
                 .builder
-                .insert(&format!("+.{}", domain.value))
-                .map_err(DatError::Domain)?,
+                .insert(&["+.", &domain.value].concat())
+                .map_err(|err| invalid("Domain", err.reason.to_string()))?,
             KIND_FULL => self
                 .builder
                 .insert(&domain.value)
-                .map_err(DatError::Domain)?,
+                .map_err(|err| invalid("Full", err.reason.to_string()))?,
             other => return Err(DatError::UnsupportedDomainType(other)),
         }
         Ok(())
@@ -476,7 +286,7 @@ pub struct SiteMatcher {
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
     polarity: MatchPolarity,
 }
@@ -500,7 +310,7 @@ impl SiteMatcher {
             Some(index) => index.is_match(host),
             None => self.plain.iter().any(|p| host.contains(&**p)),
         };
-        plain || self.regexes.iter().any(|re| re.is_match(host))
+        plain || self.regexes.is_match(host)
     }
 
     pub fn count(&self) -> usize {
@@ -510,33 +320,7 @@ impl SiteMatcher {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use prost::Message as _;
-
     use super::*;
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct Attribute {
-        #[prost(string, tag = "1")]
-        key: String,
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct Domain {
-        #[prost(int32, tag = "1")]
-        kind: i32,
-        #[prost(string, tag = "2")]
-        value: String,
-        #[prost(message, repeated, tag = "3")]
-        attribute: Vec<Attribute>,
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub(super) struct GeoSiteEntry {
-        #[prost(string, tag = "1")]
-        country_code: String,
-        #[prost(message, repeated, tag = "2")]
-        domain: Vec<Domain>,
-    }
 
     pub(crate) fn site(code: &str, domains: &[(i32, &str, &[&str])]) -> Vec<u8> {
         let entry = GeoSiteEntry {
@@ -561,20 +345,88 @@ pub(crate) mod testing {
         out.extend_from_slice(&body);
         out
     }
+
+    pub(crate) fn regexes_by_category(mut database: &[u8]) -> Vec<(String, Vec<String>)> {
+        let mut categories = Vec::new();
+        while let Some((&tag, mut rest)) = database.split_first() {
+            assert_eq!(tag, 10);
+            let (length, _) = read_varint(&mut rest).unwrap();
+            let (body, next) = rest.split_at(usize::try_from(length).unwrap());
+            database = next;
+            let entry = GeoSiteEntry::decode(body).unwrap();
+            let patterns: Vec<String> = entry
+                .domain
+                .into_iter()
+                .filter(|domain| domain.kind == KIND_REGEX)
+                .map(|domain| domain.value)
+                .collect();
+            if !patterns.is_empty() {
+                categories.push((entry.country_code, patterns));
+            }
+        }
+        categories
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::Cursor;
 
     use super::testing::site;
     use super::*;
 
-    fn wrap_entry(body: &[u8]) -> Vec<u8> {
-        let mut out = vec![10];
-        write_varint(&mut out, body.len() as u64);
-        out.extend_from_slice(body);
-        out
+    #[test]
+    fn a_category_cut_short_after_it_was_measured_is_an_error() {
+        struct Shrunk(Cursor<Vec<u8>>, u64);
+        impl Read for Shrunk {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Shrunk {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                match to {
+                    SeekFrom::End(0) => Ok(self.1),
+                    to => self.0.seek(to),
+                }
+            }
+        }
+        let mut data = site("cn", &[(KIND_FULL, "a.cn", &[]), (KIND_FULL, "b.cn", &[])]);
+        let measured = data.len() as u64;
+        // The second domain's field: tag, length, type and value.
+        data.truncate(data.len() - 10);
+        let result = validate_site_reader(Shrunk(Cursor::new(data), measured), "cn", 4096);
+        assert!(matches!(result, Err(DatError::ShortRead(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_built_is_named_without_its_value() {
+        for (kind, field, value, reason) in [
+            (KIND_REGEX, "Regex", "hunter2(", "syntax error"),
+            (
+                KIND_DOMAIN,
+                "Domain",
+                "hunter2.",
+                "trailing dot is not allowed",
+            ),
+            (KIND_FULL, "Full", "hunter2.", "trailing dot is not allowed"),
+        ] {
+            let domain = Domain {
+                kind,
+                value: value.to_owned(),
+                attribute: Vec::new(),
+            };
+            let err = SiteAccumulator::new(&[], MatchPolarity::Positive)
+                .push("cn", 3, domain)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("cn record 3: invalid {field}: {reason}")
+            );
+            assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
+            assert!(std::error::Error::source(&err).is_none());
+        }
     }
 
     #[test]
@@ -637,14 +489,14 @@ mod tests {
             ],
         );
         let matcher =
-            load_site_in(Cursor::new(&bytes), "x", &[], MatchPolarity::Positive, 4096).unwrap();
+            load_site_file(Cursor::new(&bytes), "x", &[], MatchPolarity::Positive, 4096).unwrap();
         assert!(matcher.matches("baidu.com") && matcher.matches("www.baidu.com"));
         assert!(matcher.matches("exact.example") && !matcher.matches("a.exact.example"));
         assert!(matcher.matches("my-adservice-1.org"));
         assert!(matcher.matches("ad42.net") && !matcher.matches("bad42.net"));
         assert!(!matcher.matches("") && !matcher.matches("google.com"));
         let negated =
-            load_site_in(Cursor::new(&bytes), "x", &[], MatchPolarity::Negated, 4096).unwrap();
+            load_site_file(Cursor::new(&bytes), "x", &[], MatchPolarity::Negated, 4096).unwrap();
         assert!(negated.matches("google.com") && !negated.matches("baidu.com"));
         assert!(!negated.matches(""));
     }
@@ -659,7 +511,7 @@ mod tests {
                 (KIND_DOMAIN, "c.com", &["ads", "cn"]),
             ],
         );
-        let matcher = load_site_in(
+        let matcher = load_site_file(
             Cursor::new(&bytes),
             "x",
             &["ads".to_string(), "cn".to_string()],
@@ -672,162 +524,12 @@ mod tests {
     }
 
     #[test]
-    fn target_category_matches_prost_acceptance_and_rejection_semantics() {
-        use prost::Message as _;
-
-        let domain_bytes = [8, 3, 18, 7, b'o', b'k', b'.', b't', b'e', b's', b't'];
-        let make_nested_groups = |depth: usize, with_leaf: bool| -> Vec<u8> {
-            let mut out = Vec::new();
-            for _ in 0..depth {
-                out.push((9 << 3) | 3); // StartGroup field 9
-            }
-            if with_leaf {
-                out.extend_from_slice(&[(1 << 3), 42]);
-            }
-            for _ in 0..depth {
-                out.push((9 << 3) | 4); // EndGroup field 9
-            }
-            out
-        };
-        let assert_matches_prost = |label: &str, body: &[u8], expect_ok: bool| {
-            let prost_ok = testing::GeoSiteEntry::decode(body).is_ok();
-            let wrapped = wrap_entry(body);
-            let load_ok = load_site_in(
-                Cursor::new(&wrapped),
-                "cn",
-                &[],
-                MatchPolarity::Positive,
-                1024 * 1024,
-            )
-            .is_ok();
-            let val_ok = validate_site_in(Cursor::new(&wrapped), "cn", 1024 * 1024).is_ok();
-            assert_eq!(prost_ok, expect_ok, "{label}: prost expectation");
-            assert_eq!(
-                load_ok, prost_ok,
-                "{label}: load_site_in diverged from prost"
-            );
-            assert_eq!(
-                val_ok, prost_ok,
-                "{label}: validate_site_in diverged from prost"
-            );
-        };
-
-        // 1. Unknown nested StartGroup/EndGroup accepted like prost.
-        let mut with_group = vec![10, 2, b'c', b'n'];
-        with_group.extend_from_slice(&make_nested_groups(1, true));
-        with_group.push(18);
-        with_group.push(domain_bytes.len() as u8);
-        with_group.extend_from_slice(&domain_bytes);
-        assert_matches_prost("shallow unknown group", &with_group, true);
-
-        // 2. Duplicate country_code (bad UTF-8 / wrong wire), bad Domain wire, bad Domain.value UTF-8.
-        let mut bad_dup_utf8 = vec![10, 2, b'c', b'n', 10, 2, 0xff, 0xfe];
-        bad_dup_utf8.push(18);
-        bad_dup_utf8.push(domain_bytes.len() as u8);
-        bad_dup_utf8.extend_from_slice(&domain_bytes);
-        assert_matches_prost("duplicate country_code bad UTF-8", &bad_dup_utf8, false);
-        assert_matches_prost(
-            "duplicate country_code wrong wire",
-            &[10, 2, b'c', b'n', (1 << 3), 1],
-            false,
-        );
-        assert_matches_prost(
-            "domain wrong wire",
-            &[10, 2, b'c', b'n', (2 << 3), 1],
-            false,
-        );
-        assert_matches_prost(
-            "domain value bad UTF-8",
-            &[10, 2, b'c', b'n', 18, 6, 8, 3, 18, 2, 0xff, 0xfe],
-            false,
-        );
-
-        // 3. Full-width key (> u32::MAX, i.e., tag = 1 << 29) rejected like prost.
-        let mut wide_key = vec![10, 2, b'c', b'n'];
-        write_varint(&mut wide_key, 1u64 << 32);
-        wide_key.push(1);
-        assert_matches_prost("key > u32::MAX", &wide_key, false);
-
-        // 4. 10th-byte varint overflow (0x02 rejected; 0x01 = u64::MAX accepted on unknown field).
-        let mut varint_overflow = vec![10, 2, b'c', b'n', (9 << 3)];
-        varint_overflow.extend_from_slice(&[0x80; 9]);
-        varint_overflow.push(0x02);
-        assert_matches_prost("10th-byte varint overflow 0x02", &varint_overflow, false);
-
-        let mut varint_u64_max = vec![10, 2, b'c', b'n', (9 << 3)];
-        varint_u64_max.extend_from_slice(&[0xff; 9]);
-        varint_u64_max.push(0x01);
-        assert_matches_prost("10th-byte varint 0x01 (u64::MAX)", &varint_u64_max, true);
-
-        // 5. Exact shared recursion boundary across GeoSiteEntry -> Domain -> Attribute.
-        for (depth, with_leaf, expect_ok) in [
-            (100, false, true),
-            (101, false, false),
-            (99, true, true),
-            (100, true, false),
-        ] {
-            let mut body = vec![10, 2, b'c', b'n'];
-            body.extend_from_slice(&make_nested_groups(depth, with_leaf));
-            assert_matches_prost(
-                &format!("entry group depth={depth} leaf={with_leaf}"),
-                &body,
-                expect_ok,
-            );
-        }
-        for (depth, with_leaf, expect_ok) in [
-            (99, false, true),
-            (100, false, false),
-            (98, true, true),
-            (99, true, false),
-        ] {
-            let mut dom = domain_bytes.to_vec();
-            dom.extend_from_slice(&make_nested_groups(depth, with_leaf));
-            let mut body = vec![10, 2, b'c', b'n', 18];
-            write_varint(&mut body, dom.len() as u64);
-            body.extend_from_slice(&dom);
-            assert_matches_prost(
-                &format!("domain group depth={depth} leaf={with_leaf}"),
-                &body,
-                expect_ok,
-            );
-        }
-        for (depth, with_leaf, expect_ok) in [
-            (98, false, true),
-            (99, false, false),
-            (97, true, true),
-            (98, true, false),
-        ] {
-            let mut attr = vec![10, 1, b'a'];
-            attr.extend_from_slice(&make_nested_groups(depth, with_leaf));
-            let mut dom = domain_bytes.to_vec();
-            dom.push(26); // Domain field 3 (Attribute)
-            write_varint(&mut dom, attr.len() as u64);
-            dom.extend_from_slice(&attr);
-            let mut body = vec![10, 2, b'c', b'n', 18];
-            write_varint(&mut body, dom.len() as u64);
-            body.extend_from_slice(&dom);
-            assert_matches_prost(
-                &format!("attribute group depth={depth} leaf={with_leaf}"),
-                &body,
-                expect_ok,
-            );
-        }
-
-        // 6. DatError::Budget preserves BudgetExceeded as Error::source().
-        let err = DatError::Budget(BudgetExceeded {
-            limit: 8,
-            attempted: 9,
-        });
-        assert!(std::error::Error::source(&err).is_some());
-    }
-
-    #[test]
     fn find_entry_rejects_lengths_past_stream_end() {
         let mut oversized_entry = vec![10];
         write_varint(&mut oversized_entry, 1 << 40);
         oversized_entry.extend_from_slice(&[10, 2, b'c', b'n']);
         assert!(matches!(
-            validate_site_in(Cursor::new(oversized_entry), "cn", 4096),
+            validate_site_reader(Cursor::new(oversized_entry), "cn", 4096),
             Err(DatError::Invalid)
         ));
 
@@ -835,7 +537,7 @@ mod tests {
         write_varint(&mut oversized_code, 999);
         oversized_code.extend_from_slice(b"cn");
         assert!(matches!(
-            validate_site_in(Cursor::new(oversized_code), "cn", 4096),
+            validate_site_reader(Cursor::new(oversized_code), "cn", 4096),
             Err(DatError::Invalid)
         ));
     }

@@ -171,10 +171,7 @@ async fn start_sshd(sshd: &str, keygen_binary: &str, accepted: &str) -> Sshd {
         authorized.push_str(&std::fs::read_to_string(path.join(format!("{name}.pub"))).unwrap());
     }
     std::fs::write(path.join("authorized_keys"), authorized).unwrap();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let port = concord_test_support::port_to_bind_later();
     let config = format!(
         "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_ed25519\nHostKey {d}/host_ecdsa\n\
          PidFile {d}/sshd.pid\nAuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\n\
@@ -596,7 +593,7 @@ async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_w
         .await;
 
         // Negative control: raw GunClient without FlushBeforeFirstRead stalls on write_all + read.
-        let mut raw = gun.dial().await.unwrap();
+        let mut raw = gun.dial(&Default::default()).await.unwrap();
         raw.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
         let mut peer = [0u8; 14];
         assert!(
@@ -608,11 +605,29 @@ async fn flush_before_first_read_flushes_ssh_id_over_gun_with_backpressured_h2_w
         drop(raw);
 
         // Positive control: FlushBeforeFirstRead flushes the SSH id before reading peer's id.
-        let mut wrapped = FlushBeforeFirstRead::new(gun.dial().await.unwrap());
+        let mut wrapped = FlushBeforeFirstRead::new(gun.dial(&Default::default()).await.unwrap());
         wrapped.write_all(b"SSH-2.0-concord\r\n").await.unwrap();
         wrapped.read_exact(&mut peer).await.unwrap();
         assert_eq!(&peer, b"SSH-2.0-peer\r\n");
     })
     .await
     .expect("ssh id flush over gun timed out");
+}
+
+#[test]
+fn a_key_that_cannot_be_used_is_not_quoted() {
+    let key = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+               DEK-Info: hunter2,00000000000000000000000000000000\n\nAAAA\n\
+               -----END RSA PRIVATE KEY-----\n";
+    for (extra, reason) in [
+        (
+            json!({"private-key": key, "private-key-passphrase": "p"}),
+            "unsupported PEM encryption",
+        ),
+        (json!({"host-key": ["hunter2"]}), "parse host key"),
+    ] {
+        let err = client(22, extra).err().unwrap().to_string();
+        assert!(err.contains(reason), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
 }

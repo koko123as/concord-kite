@@ -7,34 +7,29 @@ use concord_common::BoxStream;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use tokio::io::AsyncWriteExt;
 
+use super::JlsAuth;
 use super::cert::JlsCert;
-use super::hello::{ParsedClientHello, ReadHello, TLS13, read_client_hello};
+use super::hello::{ParsedClientHello, ReadHello, read_client_hello};
 use super::rate_limit::relay_fallback;
 use super::replay::JlsReplays;
-use super::{DEFAULT_GROUPS, JlsAuth};
-use crate::ciphers::{aes_gcm_hardware, tls13_keys};
+use crate::ciphers::aes_gcm_hardware;
 use crate::error::invalid_data;
-use crate::record::RecordStream;
-use crate::record_io::RecordIo;
-use crate::tls13::finish::{Finished, FinishedDue, client_finished_direct};
-use crate::tls13::flight::ServerFlight;
-use crate::tls13::schedule::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
-use crate::tls13::share::{hybrid, server_share};
+use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
+use crate::server::ServeOutcome;
+use crate::tls13::finish::{FinishedDue, client_finished_direct};
+use crate::tls13::flight::{AwaitingFinished, ServerFlight, TrafficSecrets};
+use crate::tls13::schedule::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite};
+use crate::tls13::share::server_share;
 use crate::tls13::stream::Tls13Stream;
-use crate::tls13::wire::{HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, put_len16, put_u24};
+use crate::tls13::wire::{
+    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, handshake_record, put_len16, put_u24,
+};
 
-const EXT_SERVER_NAME: u16 = 0;
-const EXT_ALPN: u16 = 16;
-const EXT_SUPPORTED_VERSIONS: u16 = 43;
-const EXT_KEY_SHARE: u16 = 51;
 pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
-const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
-const TLS_LEGACY_VERSION: u16 = 0x0303;
 const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
-/// TLS alert descriptions matching `jls-tls` `alert.go`, RFC 8446 §6.2, and RFC 9001 §4.8.
+/// TLS alert descriptions of RFC 8446 §6.2, which QUIC carries as `0x100 + alert` (RFC 9001 §4.8).
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 const ALERT_ILLEGAL_PARAMETER: u8 = 47;
-const ALERT_PROTOCOL_VERSION: u8 = 70;
 const ALERT_MISSING_EXTENSION: u8 = 109;
 const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 /// `jls-tls` `common.go:83` `maxSessionTicketLifetime = 7 * 24 * time.Hour`.
@@ -42,17 +37,12 @@ const TICKET_LIFETIME_SECS: u32 = 7 * 24 * 3600;
 /// `jls-tls` `ticket.go:112-177,334`: AES IV (16) + SessionState fixed header (25) + HMAC-SHA256 (32).
 const TICKET_BASE_LEN: usize = 73;
 
-/// Go `jls-tls` `defaults.go:75-95` TLS 1.3 cipher suite preference orders.
-const SUITES_AES_FIRST: [u16; 3] = [0x1301, 0x1302, 0x1303];
-const SUITES_CHACHA_FIRST: [u16; 3] = [0x1303, 0x1301, 0x1302];
-/// Go `jls-tls` `cipher_suites.go:376-385` (`aesgcmCiphers`): AES-GCM suites that trigger AES preference.
-const GO_AES_GCM_SUITES: [u16; 6] = [0x1301, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030];
-/// Go `jls-tls` `cipher_suites.go:668-694`: all 25 TLS 1.2 + TLS 1.3 cipher suites.
-const GO_KNOWN_SUITES: [u16; 25] = [
-    0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc027, 0xc023, 0xc009,
-    0xc013, 0xc00a, 0xc014, 0x009c, 0x009d, 0x003c, 0x002f, 0x0035, 0xc012, 0x000a, 0x0005, 0xc011,
-    0xc007,
-];
+/// The groups of `jls-tls` `defaults.go:16-21` that real clients send a key share for, in its
+/// preference order.
+const SERVER_GROUPS: [u16; 3] = [GROUP_X25519_MLKEM768, GROUP_X25519, GROUP_P256];
+const CHACHA20_POLY1305: u16 = 0x1303;
+/// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
+const MAX_USELESS: usize = 16;
 
 /// Configuration for [`JlsServer`] (`mihomo/transport/jls/jls.go:121-174`).
 pub struct JlsServerOptions {
@@ -68,14 +58,14 @@ pub struct JlsServerOptions {
 pub struct JlsAccepted {
     pub stream: Tls13Stream,
     pub user: Arc<str>,
-    pub alpn: Option<Vec<u8>>,
 }
 
 /// Transport context for shared JLS ClientHello admission (`jls-tls` `c.quic != nil`).
 #[derive(Clone, Copy)]
-pub(super) enum JlsTransport {
+pub(super) enum JlsTransport<'a> {
     Tcp,
-    Quic,
+    /// With the server's `quic_transport_parameters`.
+    Quic(&'a [u8]),
 }
 
 /// Shared JLS TLS 1.3 server configuration, replay filter, and ClientHello admission
@@ -88,18 +78,20 @@ pub(super) struct JlsCore {
     replays: Arc<JlsReplays>,
 }
 
-pub(super) struct PreparedHello<'a> {
+/// The server's half of an authenticated handshake, up to the client's Finished.
+pub(super) struct Answer {
     pub(super) user: Arc<str>,
-    pub(super) auth: &'a JlsAuth,
-    pub(super) session_id: &'a [u8],
     pub(super) suite: Suite,
     pub(super) group: u16,
-    pub(super) server_share: Vec<u8>,
-    pub(super) shared_secret: Vec<u8>,
     pub(super) alpn: Option<String>,
-    pub(super) server_name_ack: bool,
     pub(super) psk_dhe_ke: bool,
-    pub(super) peer_transport_params: &'a [u8],
+    pub(super) peer_transport_params: Vec<u8>,
+    /// The sealed ServerHello message.
+    pub(super) server_hello: Vec<u8>,
+    pub(super) handshake: TrafficSecrets,
+    /// EncryptedExtensions, Certificate, CertificateVerify and Finished.
+    pub(super) messages: [Vec<u8>; 4],
+    pub(super) awaiting: AwaitingFinished,
 }
 
 pub(super) enum AdmitReject {
@@ -107,9 +99,17 @@ pub(super) enum AdmitReject {
     /// HelloRetryRequest, which revokes JLS authentication (`jls-tls`
     /// `handshake_server_tls13.go:240-246`); both TCP and QUIC fall back silently.
     Unauthenticated,
-    /// Passed JLS authentication and replay protection, then violated a post-auth TLS 1.3 /
-    /// RFC 9001 rule; TCP still falls back silently, QUIC closes with `alert` (`0x100 + alert`).
+    /// Authenticated, but no handshake can be built from it; TCP still falls back silently,
+    /// QUIC closes with `alert`.
     PostAuth { alert: u8, reason: &'static str },
+    /// Concord could not build its own reply.
+    Failed(io::Error),
+}
+
+impl From<io::Error> for AdmitReject {
+    fn from(err: io::Error) -> Self {
+        Self::Failed(err)
+    }
 }
 
 impl JlsCore {
@@ -142,18 +142,17 @@ impl JlsCore {
         })
     }
 
-    /// Runs the unified JLS TLS 1.3 ClientHello admission, replay recording, and key-share
-    /// preparation shared between TCP and QUIC (`jls-tls` `handshake_server_tls13.go:105-297`,
-    /// `jls.go:306-389`, `handshake_server.go:328-355`).
-    pub(super) fn admit_and_prepare<'a>(
-        &'a self,
-        message: &'a [u8],
-        transport: JlsTransport,
-    ) -> Result<PreparedHello<'a>, AdmitReject> {
+    /// Authenticates a ClientHello, records its random and builds the server's reply, the same
+    /// for TCP and QUIC.
+    pub(super) fn answer(
+        &self,
+        message: &[u8],
+        transport: JlsTransport<'_>,
+    ) -> Result<Answer, AdmitReject> {
         let (hello, user, auth) = self
-            .authenticate(message, transport)
+            .authenticate(message)
             .ok_or(AdmitReject::Unauthenticated)?;
-        self.negotiate(hello, user, auth, transport)
+        self.negotiate(message, hello, user, auth, transport)
     }
 
     /// Checks made before and during JLS authentication (`jls-tls`
@@ -162,15 +161,9 @@ impl JlsCore {
     fn authenticate<'a>(
         &'a self,
         message: &'a [u8],
-        transport: JlsTransport,
     ) -> Option<(ParsedClientHello<'a>, &'a Arc<str>, &'a JlsAuth)> {
         let hello = ParsedClientHello::parse(message)?;
-        if !hello.offers_tls13() || hello.compression_methods != [0] {
-            return None;
-        }
-        if matches!(transport, JlsTransport::Tcp)
-            && (hello.early_data || hello.quic_transport_parameters.is_some())
-        {
+        if !hello.offers_tls13 || hello.compression_methods != [0] {
             return None;
         }
         if !self.server_name.is_empty() && hello.server_name.as_deref() != Some(&self.server_name) {
@@ -185,30 +178,16 @@ impl JlsCore {
             .then_some((hello, user, auth))
     }
 
-    /// Checks after JLS authentication, in `jls-tls` order (`handshake_server_tls13.go:158-286`,
-    /// then `pickCertificate` `:494-512`).
-    fn negotiate<'a>(
-        &'a self,
-        hello: ParsedClientHello<'a>,
+    /// Picks what the handshake needs from an authenticated ClientHello. Only a peer holding
+    /// the password reaches this, so it checks no more than that.
+    fn negotiate(
+        &self,
+        message: &[u8],
+        hello: ParsedClientHello<'_>,
         user: &Arc<str>,
-        auth: &'a JlsAuth,
-        transport: JlsTransport,
-    ) -> Result<PreparedHello<'a>, AdmitReject> {
-        if hello.renegotiation_info_non_empty {
-            return Err(post_auth(
-                ALERT_HANDSHAKE_FAILURE,
-                "JLS: non-empty renegotiation_info",
-            ));
-        }
-        if matches!(transport, JlsTransport::Quic)
-            && hello.early_data
-            && hello.psk_binder_ranges.is_empty()
-        {
-            return Err(post_auth(
-                ALERT_ILLEGAL_PARAMETER,
-                "JLS QUIC: early_data without pre_shared_key",
-            ));
-        }
+        auth: &JlsAuth,
+        transport: JlsTransport<'_>,
+    ) -> Result<Answer, AdmitReject> {
         let suite = pick_suite(&hello.cipher_suites, aes_gcm_hardware()).ok_or(post_auth(
             ALERT_HANDSHAKE_FAILURE,
             "JLS: no cipher suite supported by both sides",
@@ -224,50 +203,50 @@ impl JlsCore {
             ALERT_NO_APPLICATION_PROTOCOL,
             "JLS: no matching application protocol",
         ))?;
-        let peer_transport_params = match transport {
-            JlsTransport::Tcp => &[][..],
-            JlsTransport::Quic => {
-                if hello.supported_versions.iter().any(|&v| v < TLS13) {
-                    return Err(post_auth(
-                        ALERT_PROTOCOL_VERSION,
-                        "JLS QUIC: offered TLS version older than 1.3",
-                    ));
-                }
+        let (server_params, peer_transport_params) = match transport {
+            JlsTransport::Tcp => (None, &[][..]),
+            JlsTransport::Quic(ours) => (
+                Some(ours),
                 hello.quic_transport_parameters.ok_or(post_auth(
                     ALERT_MISSING_EXTENSION,
                     "JLS QUIC: missing quic_transport_parameters",
-                ))?
-            }
+                ))?,
+            ),
         };
-        if hello.signature_algorithms.is_empty() {
-            return Err(post_auth(
-                ALERT_MISSING_EXTENSION,
-                "JLS: missing signature_algorithms",
-            ));
-        }
         if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
             return Err(post_auth(
                 ALERT_HANDSHAKE_FAILURE,
                 "JLS: no usable signature algorithm",
             ));
         }
-        Ok(PreparedHello {
+
+        let mut server_hello =
+            build_server_hello(hello.session_id, suite.id(), group, &server_share)?;
+        auth.seal_server_hello(&mut server_hello)?;
+        let flight = ServerFlight::new(suite, &shared_secret, message, &server_hello);
+        let (client, server) = flight.handshake_secrets();
+        let handshake = TrafficSecrets {
+            client: client.to_vec(),
+            server: server.to_vec(),
+        };
+        let ee = build_encrypted_extensions(
+            alpn.as_deref(),
+            server_params,
+            hello.server_name.is_some(),
+        )?;
+        let (messages, awaiting) = flight.messages(&ee, self.cert.der(), &self.cert)?;
+        Ok(Answer {
             user: user.clone(),
-            auth,
-            session_id: hello.session_id,
             suite,
             group,
-            server_share,
-            shared_secret,
             alpn,
-            server_name_ack: hello.server_name.is_some(),
             psk_dhe_ke: hello.psk_dhe_ke,
-            peer_transport_params,
+            peer_transport_params: peer_transport_params.to_vec(),
+            server_hello,
+            handshake,
+            messages,
+            awaiting,
         })
-    }
-
-    pub(super) fn cert(&self) -> &JlsCert {
-        &self.cert
     }
 }
 
@@ -293,147 +272,102 @@ impl JlsServer {
         })
     }
 
-    /// Runs a TCP JLS server handshake on `client`. Unauthenticated or pre-auth-failing
-    /// clients receive zero bytes from Concord and are transparently relayed to the stream
-    /// returned by `dial_dest` with `rate_limit_bps` applied.
-    pub async fn serve<F, Fut>(
+    /// Reads a TCP client's ClientHello and decides its admission, all of which happens before
+    /// authentication, then returns what is left: the rest of the handshake, or, writing nothing
+    /// of Concord's own, the relay to the stream `dial_dest` opens at `rate_limit_bps`. The
+    /// returned future holds no borrow of the server, so a caller can detach it.
+    pub async fn admit<F, Fut>(
         &self,
         mut client: BoxStream,
         dial_dest: F,
-    ) -> io::Result<JlsAccepted>
+    ) -> io::Result<impl Future<Output = io::Result<ServeOutcome<JlsAccepted>>> + Send + use<F, Fut>>
     where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = io::Result<BoxStream>>,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = io::Result<BoxStream>> + Send,
     {
         let read = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_client_hello(&mut client))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "JLS: ClientHello timed out"))??;
 
-        let (message, recorded, rest) = match read {
+        let admitted = match read {
             ReadHello::ClientHello {
                 message,
                 recorded,
                 rest,
-            } => (message, recorded, rest),
-            ReadHello::NotHello { recorded } => {
-                return self.fall_back(client, recorded, dial_dest).await;
+            } => match self.core.answer(&message, JlsTransport::Tcp) {
+                Ok(answer) => Ok((answer, rest)),
+                Err(AdmitReject::Failed(err)) => return Err(err),
+                Err(_) => Err(recorded),
+            },
+            ReadHello::NotHello { recorded } => Err(recorded),
+        };
+        let rate_limit_bps = self.rate_limit_bps;
+
+        Ok(async move {
+            let (answer, rest) = match admitted {
+                Ok(admitted) => admitted,
+                Err(recorded) => {
+                    let dest = dial_dest().await?;
+                    relay_fallback(client, dest, recorded, rate_limit_bps).await?;
+                    return Ok(ServeOutcome::Relayed);
+                }
+            };
+            let mut server_key = RecordKey::new(answer.suite, &answer.handshake.server)?;
+            let client_key = RecordKey::new(answer.suite, &answer.handshake.client)?;
+            let mut server_app_key = answer.awaiting.server_application_key()?;
+            let mut wire = handshake_record(&answer.server_hello, "JLS: record too large")?;
+            wire.extend_from_slice(&CHANGE_CIPHER_SPEC);
+            for msg in &answer.messages {
+                wire.extend_from_slice(&server_key.seal(CT_HANDSHAKE, msg)?);
             }
-        };
+            if answer.psk_dhe_ke {
+                let ticket = build_new_session_ticket(answer.suite.hash().len())?;
+                wire.extend_from_slice(&server_app_key.seal(CT_HANDSHAKE, &ticket)?);
+            }
+            client.write_all(&wire).await?;
+            client.flush().await?;
 
-        let Ok(prepared) = self.core.admit_and_prepare(&message, JlsTransport::Tcp) else {
-            return self.fall_back(client, recorded, dial_dest).await;
-        };
-
-        let mut server_hello = build_server_hello(
-            prepared.session_id,
-            prepared.suite.id(),
-            prepared.group,
-            &prepared.server_share,
-        )?;
-        prepared.auth.seal_server_hello(&mut server_hello)?;
-
-        let flight = ServerFlight::new(
-            prepared.suite,
-            &prepared.shared_secret,
-            &message,
-            &server_hello,
-        );
-        let mut server_key = flight.server_key()?;
-        let client_key = flight.client_key()?;
-        let ee =
-            build_encrypted_extensions(prepared.alpn.as_deref(), None, prepared.server_name_ack)?;
-        let cert = self.core.cert();
-        let (messages, awaiting) = flight.messages(&ee, cert.der(), cert)?;
-        let mut server_app_key = awaiting.server_application_key()?;
-
-        let mut wire = record(CT_HANDSHAKE, &server_hello)?;
-        wire.extend_from_slice(&CHANGE_CIPHER_SPEC);
-        for msg in &messages {
-            wire.extend_from_slice(&server_key.seal(CT_HANDSHAKE, msg)?);
-        }
-        if prepared.psk_dhe_ke {
-            let ticket = build_new_session_ticket(prepared.suite.hash().len())?;
-            wire.extend_from_slice(&server_app_key.seal(CT_HANDSHAKE, &ticket)?);
-        }
-        client.write_all(&wire).await?;
-        client.flush().await?;
-
-        let due = FinishedDue {
-            client_key,
-            server_key: server_app_key,
-            awaiting,
-        };
-        let finished =
-            client_finished_direct(&mut client, rest, due, super::hello::MAX_USELESS).await?;
-        let alpn = prepared.alpn.map(String::into_bytes);
-        let stream = established(
-            client,
-            prepared.suite,
-            prepared.group,
-            alpn.clone(),
-            finished,
-        )?;
-        Ok(JlsAccepted {
-            stream,
-            user: prepared.user,
-            alpn,
+            let due = FinishedDue {
+                client_key,
+                server_key: server_app_key,
+                awaiting: answer.awaiting,
+            };
+            let finished = client_finished_direct(&mut client, rest, due, MAX_USELESS).await?;
+            let alpn = answer.alpn.map(String::into_bytes);
+            let stream = finished.into_stream(client, answer.suite, answer.group, alpn)?;
+            Ok(ServeOutcome::Established(JlsAccepted {
+                stream,
+                user: answer.user,
+            }))
         })
     }
-
-    async fn fall_back<F, Fut>(
-        &self,
-        client: BoxStream,
-        recorded: Vec<u8>,
-        dial_dest: F,
-    ) -> io::Result<JlsAccepted>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = io::Result<BoxStream>>,
-    {
-        let dest = dial_dest().await?;
-        let _ = relay_fallback(client, dest, recorded, self.rate_limit_bps).await;
-        Err(io::Error::other("JLS: connection relayed to fallback"))
-    }
 }
 
-fn is_aes_gcm_preferred(ciphers: &[u16]) -> bool {
-    for &id in ciphers {
-        if GO_KNOWN_SUITES.contains(&id) {
-            return GO_AES_GCM_SUITES.contains(&id);
-        }
-    }
-    false
-}
-
-/// `jls-tls` `handshake_server_tls13.go:183-196`: AES-GCM first only when this machine has
-/// AES-GCM hardware and the client's first known suite is AES-GCM.
+/// The client's order, except that a machine without AES-GCM hardware takes ChaCha20-Poly1305
+/// whenever it is offered.
 fn pick_suite(offered: &[u16], aes_gcm_hardware: bool) -> Option<Suite> {
-    let order = if aes_gcm_hardware && is_aes_gcm_preferred(offered) {
-        &SUITES_AES_FIRST
-    } else {
-        &SUITES_CHACHA_FIRST
-    };
-    order
-        .iter()
-        .find(|id| offered.contains(id))
-        .and_then(|id| Suite::from_id(*id))
+    if !aes_gcm_hardware && offered.contains(&CHACHA20_POLY1305) {
+        return Some(Suite::ChaCha20Poly1305);
+    }
+    offered.iter().find_map(|&id| Suite::from_id(id))
 }
 
-/// Group selection matching `jls-tls/handshake_server_tls13.go:210-246`: the ML-KEM hybrids
-/// (`common.go:164-171` `isPQKeyExchange`) first, then groups with a client key share. `None`
-/// means no shared group; a selected group without a client share would need a
-/// HelloRetryRequest.
+/// The first server group with a client key share. `Some((_, None))` is a shared group without
+/// a share, which would need a HelloRetryRequest; `None` means no shared group.
 fn pick_group<'a>(hello: &ParsedClientHello<'a>) -> Option<(u16, Option<&'a [u8]>)> {
-    let mut groups: Vec<u16> = DEFAULT_GROUPS
-        .iter()
-        .copied()
-        .filter(|group| hello.supported_groups.contains(group))
-        .collect();
-    groups.sort_by_key(|group| usize::from(hello.key_share(*group).is_none()));
-    groups.sort_by_key(|group| usize::from(hybrid(*group).is_none()));
-    let selected = *groups.first()?;
-    Some((selected, hello.key_share(selected)))
+    let shared = || {
+        SERVER_GROUPS
+            .into_iter()
+            .filter(|group| hello.supported_groups.contains(group))
+    };
+    shared()
+        .find_map(|group| Some((group, Some(hello.key_share(group)?))))
+        .or_else(|| Some((shared().next()?, None)))
 }
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_KEY_SHARE, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
+    EXT_SUPPORTED_VERSIONS, TLS12, TLS13,
+};
 
 const fn post_auth(alert: u8, reason: &'static str) -> AdmitReject {
     AdmitReject::PostAuth { alert, reason }
@@ -446,10 +380,10 @@ const fn post_auth(alert: u8, reason: &'static str) -> AdmitReject {
 pub(super) fn negotiate_alpn(
     server: &[String],
     client: &[&[u8]],
-    transport: JlsTransport,
+    transport: JlsTransport<'_>,
 ) -> Option<Option<String>> {
     if server.is_empty() || client.is_empty() {
-        if matches!(transport, JlsTransport::Quic) && !server.is_empty() {
+        if matches!(transport, JlsTransport::Quic(_)) && !server.is_empty() {
             return None;
         }
         return Some(None);
@@ -470,7 +404,7 @@ pub(super) fn negotiate_alpn(
 
 /// Builds a TLS 1.3 ServerHello with Go's exact extension order (`supported_versions`,
 /// then `key_share`) and a zeroed 32-byte random ready for JLS sealing.
-pub(super) fn build_server_hello(
+fn build_server_hello(
     session_id: &[u8],
     cipher_suite: u16,
     group: u16,
@@ -488,7 +422,7 @@ pub(super) fn build_server_hello(
 
     let sid_len = u8::try_from(session_id.len()).map_err(|_| invalid_data("JLS: session id"))?;
     let mut body = Vec::with_capacity(2 + 32 + 1 + session_id.len() + 2 + 1 + 2 + exts.len());
-    body.extend_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+    body.extend_from_slice(&TLS12.to_be_bytes());
     body.extend_from_slice(&[0u8; 32]);
     body.push(sid_len);
     body.extend_from_slice(session_id);
@@ -506,7 +440,7 @@ pub(super) fn build_server_hello(
 
 /// Builds EncryptedExtensions body in Go's exact order (`handshake_messages.go:1012-1053`):
 /// ALPN (0x0010), optional `quic_transport_parameters` (0x0039), then empty `server_name` ack.
-pub(super) fn build_encrypted_extensions(
+fn build_encrypted_extensions(
     alpn: Option<&str>,
     quic_transport_params: Option<&[u8]>,
     server_name_ack: bool,
@@ -517,15 +451,11 @@ pub(super) fn build_encrypted_extensions(
     {
         let proto_len =
             u8::try_from(proto.len()).map_err(|_| invalid_data("JLS: ALPN too long"))?;
-        let mut entry = Vec::with_capacity(1 + proto.len());
-        entry.push(proto_len);
-        entry.extend_from_slice(proto.as_bytes());
-        let mut list = Vec::with_capacity(2 + entry.len());
-        put_len16(&mut list, entry.len())?;
-        list.extend_from_slice(&entry);
         exts.extend_from_slice(&EXT_ALPN.to_be_bytes());
-        put_len16(&mut exts, list.len())?;
-        exts.extend_from_slice(&list);
+        put_len16(&mut exts, proto.len() + 3)?;
+        put_len16(&mut exts, proto.len() + 1)?;
+        exts.push(proto_len);
+        exts.extend_from_slice(proto.as_bytes());
     }
     if let Some(params) = quic_transport_params {
         exts.extend_from_slice(&EXT_QUIC_TRANSPORT_PARAMETERS.to_be_bytes());
@@ -541,19 +471,10 @@ pub(super) fn build_encrypted_extensions(
 
 /// Builds a TLS 1.3 NewSessionTicket matching `jls-tls` `handshake_server_tls13.go:999-1052`
 /// and `ticket.go:112-177,329-355` (opaque encrypted ticket of exact Go wire length).
-fn build_new_session_ticket(hash_len: usize) -> io::Result<Vec<u8>> {
-    build_new_session_ticket_with_extra(hash_len, 0)
-}
-
-/// Builds a TLS 1.3 NewSessionTicket with `extra_bytes` of additional encrypted `SessionState`
-/// `Extra` payload (used by QUIC JLS to match `jls-quic-go` `crypto_setup.go:381-383`).
-pub(super) fn build_new_session_ticket_with_extra(
-    hash_len: usize,
-    extra_bytes: usize,
-) -> io::Result<Vec<u8>> {
+pub(super) fn build_new_session_ticket(hash_len: usize) -> io::Result<Vec<u8>> {
     let mut age_add = [0u8; 4];
     fill(&mut age_add).map_err(|_| invalid_data("JLS: random failed"))?;
-    let mut label = vec![0u8; TICKET_BASE_LEN + hash_len + extra_bytes];
+    let mut label = vec![0u8; TICKET_BASE_LEN + hash_len];
     fill(&mut label).map_err(|_| invalid_data("JLS: random failed"))?;
 
     let body_len = 4 + 4 + 1 + 2 + label.len() + 2;
@@ -569,51 +490,16 @@ pub(super) fn build_new_session_ticket_with_extra(
     Ok(message)
 }
 
-fn record(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let len = u16::try_from(payload.len()).map_err(|_| invalid_data("JLS: record too large"))?;
-    let mut out = Vec::with_capacity(5 + payload.len());
-    out.extend_from_slice(&[kind, 3, 3]);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-fn established(
-    client: BoxStream,
-    suite: Suite,
-    group: u16,
-    alpn: Option<Vec<u8>>,
-    finished: Finished,
-) -> io::Result<Tls13Stream> {
-    let Finished {
-        secrets,
-        leftover,
-        server_key,
-    } = finished;
-    let keys = tls13_keys(
-        suite,
-        secrets.server,
-        secrets.client,
-        server_key.next_sequence(),
-        0,
-    )?;
-    let records = RecordStream::new(RecordIo::new(client), keys, alpn, leftover, Vec::new());
-    Ok(Tls13Stream::new(records.serving(), group))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rcgen::{
         CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
-    use crate::fingerprints::GROUP_X25519;
-    use crate::tls13::schedule::{RecordKey, finished_verify_data, handshake_secrets};
-    use crate::tls13::share::GROUP_SECP384R1_MLKEM1024;
-    use crate::tls13::share::testing::client;
-    use crate::tls13::wire::HS_FINISHED;
     use crate::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
 
     fn p256_cert() -> (Vec<u8>, Vec<u8>) {
@@ -643,6 +529,18 @@ mod tests {
         )
     }
 
+    async fn serve<F, Fut>(
+        server: &JlsServer,
+        client: BoxStream,
+        dial_dest: F,
+    ) -> io::Result<ServeOutcome<JlsAccepted>>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = io::Result<BoxStream>> + Send,
+    {
+        server.admit(client, dial_dest).await?.await
+    }
+
     #[tokio::test]
     async fn authenticated_client_completes_tls13_handshake_without_dialing_dest() {
         let auth = JlsAuth {
@@ -653,11 +551,10 @@ mod tests {
         let (client_io, server_io) = duplex(1 << 16);
 
         let srv = tokio::spawn(async move {
-            server
-                .serve(Box::new(server_io), || async {
-                    panic!("authenticated JLS client must never dial dest")
-                })
-                .await
+            serve(&server, Box::new(server_io), || async {
+                panic!("authenticated JLS client must never dial dest")
+            })
+            .await
         });
 
         let opts = TlsOptions {
@@ -672,9 +569,10 @@ mod tests {
             .await
             .unwrap();
 
-        let mut accepted = srv.await.unwrap().unwrap();
+        let ServeOutcome::Established(mut accepted) = srv.await.unwrap().unwrap() else {
+            panic!("expected established JLS connection");
+        };
         assert_eq!(&*accepted.user, "alice");
-        assert_eq!(accepted.alpn.as_deref(), Some(b"h2".as_slice()));
         assert_eq!(accepted.stream.negotiated_alpn(), Some(b"h2".as_slice()));
 
         client.write_all(b"ping-jls").await.unwrap();
@@ -706,11 +604,10 @@ mod tests {
         let srv = tokio::spawn({
             let server = server.clone();
             async move {
-                server
-                    .serve(Box::new(server_io), move || async move {
-                        Ok(Box::new(dest_near) as BoxStream)
-                    })
-                    .await
+                serve(&server, Box::new(server_io), move || async move {
+                    Ok(Box::new(dest_near) as BoxStream)
+                })
+                .await
             }
         });
         client_io
@@ -729,7 +626,121 @@ mod tests {
         let mut resp = Vec::new();
         client_io.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n");
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fallback_upload_error_releases_the_waiting_download() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+        struct FailedUpload(DuplexStream);
+
+        impl AsyncRead for FailedUpload {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailedUpload {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        impl concord_common::Stream for FailedUpload {
+            concord_common::stream_policy!(default: all);
+        }
+
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = server_with(vec![auth], "jls.test", 0);
+        let (mut client, incoming) = duplex(64);
+        let (dest, mut far) = duplex(64);
+        client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+
+        // dest stays open until it sees EOF from JLS. The old join would wait for dest first.
+        let timeout = tokio::time::timeout(Duration::from_secs(1), async {
+            let served = serve(&server, Box::new(incoming), || async {
+                Ok(Box::new(FailedUpload(dest)) as BoxStream)
+            });
+            let mut byte = [0];
+            let (result, eof) = tokio::join!(served, far.read(&mut byte));
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(eof.unwrap(), 0);
+        });
+        timeout.await.unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_paces_upload_and_download_independently() {
+        use tokio::time::{Instant, timeout};
+
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let server = server_with(vec![auth], "jls.test", 16_000);
+        let (mut client, incoming) = duplex(1024);
+        let (dest, mut far) = duplex(1024);
+        let served = tokio::spawn(async move {
+            serve(&server, Box::new(incoming), || async {
+                Ok(Box::new(dest) as BoxStream)
+            })
+            .await
+        });
+
+        timeout(Duration::from_secs(3), async {
+            // 400 B at 2,000 B/s, in 20 B bursts with only the first burst free.
+            let mut got = [0; 400];
+            let started = Instant::now();
+            client.write_all(&[b'Q'; 400]).await.unwrap();
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'Q'; 400]);
+            assert!(
+                started.elapsed() >= Duration::from_millis(190),
+                "upload was not paced"
+            );
+            client.shutdown().await.unwrap();
+            assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
+
+            let started = Instant::now();
+            far.write_all(&[b'R'; 400]).await.unwrap();
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'R'; 400]);
+            assert!(
+                started.elapsed() >= Duration::from_millis(190),
+                "download was not paced"
+            );
+            far.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(served.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     fn raw_client_hello(
@@ -777,7 +788,7 @@ mod tests {
         exts.extend_from_slice(share);
 
         let mut body = Vec::new();
-        body.extend_from_slice(&TLS_LEGACY_VERSION.to_be_bytes());
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
         body.push(32);
         body.extend_from_slice(&[0x33u8; 32]);
@@ -816,11 +827,10 @@ mod tests {
         );
         let (mut client_io, server_io) = duplex(1024);
         let mut srv = tokio::spawn(async move {
-            server
-                .serve(Box::new(server_io), || async {
-                    panic!("ClientHello timeout must not dial dest")
-                })
-                .await
+            serve(&server, Box::new(server_io), || async {
+                panic!("ClientHello timeout must not dial dest")
+            })
+            .await
         });
         client_io.write_all(&[CT_HANDSHAKE, 3]).await.unwrap();
         client_io.flush().await.unwrap();
@@ -864,15 +874,14 @@ mod tests {
             true,
         );
         auth.seal(&mut ch).unwrap();
-        let rec = record(CT_HANDSHAKE, &ch).unwrap();
+        let rec = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
         let (mut client_io, server_io) = duplex(1 << 16);
         let mut srv = tokio::spawn(async move {
-            server
-                .serve(Box::new(server_io), || async {
-                    panic!("authenticated JLS client must not dial dest")
-                })
-                .await
+            serve(&server, Box::new(server_io), || async {
+                panic!("authenticated JLS client must not dial dest")
+            })
+            .await
         });
         client_io.write_all(&rec).await.unwrap();
         client_io.flush().await.unwrap();
@@ -900,11 +909,10 @@ mod tests {
         let srv = tokio::spawn({
             let server = server.clone();
             async move {
-                server
-                    .serve(Box::new(s), || async {
-                        panic!("authenticated hello must not dial dest")
-                    })
-                    .await
+                serve(&server, Box::new(s), || async {
+                    panic!("authenticated hello must not dial dest")
+                })
+                .await
             }
         });
         c.write_all(wire).await.unwrap();
@@ -921,12 +929,10 @@ mod tests {
         let srv = tokio::spawn({
             let server = server.clone();
             async move {
-                server
-                    .serve(
-                        Box::new(s),
-                        move || async move { Ok(Box::new(dn) as BoxStream) },
-                    )
-                    .await
+                serve(&server, Box::new(s), move || async move {
+                    Ok(Box::new(dn) as BoxStream)
+                })
+                .await
             }
         });
         c.write_all(wire).await.unwrap();
@@ -939,7 +945,7 @@ mod tests {
         let mut got_at_client = Vec::new();
         c.read_to_end(&mut got_at_client).await.unwrap();
         assert_eq!(got_at_client, b"DEST-ONLY");
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -977,7 +983,7 @@ mod tests {
                 false,
             );
             auth.seal(&mut ch).unwrap();
-            record(CT_HANDSHAKE, &ch).unwrap()
+            handshake_record(&ch, "test ClientHello exceeds record size").unwrap()
         };
 
         let captured = make_ch();
@@ -1026,16 +1032,21 @@ mod tests {
                 offer_psk_dhe,
             );
             auth.seal(&mut ch).unwrap();
-            let ch_rec = record(CT_HANDSHAKE, &ch).unwrap();
+            let ch_rec = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
             let (mut c, s) = duplex(1 << 16);
             let srv = tokio::spawn({
                 let server = server.clone();
                 async move {
-                    let mut accepted = server
-                        .serve(Box::new(s), || async { panic!("must not dial dest") })
+                    let ServeOutcome::Established(mut accepted) =
+                        serve(&server, Box::new(s), || async {
+                            panic!("must not dial dest")
+                        })
                         .await
-                        .unwrap();
+                        .unwrap()
+                    else {
+                        panic!("expected established JLS connection");
+                    };
                     accepted.stream.write_all(b"app-ok").await.unwrap();
                     accepted.stream.flush().await.unwrap();
                 }
@@ -1135,59 +1146,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_handshake_over_secp384r1_mlkem1024_completes_and_falls_back_once_unsealed() {
-        let auth = JlsAuth {
-            username: "alice".into(),
-            password: "secret".into(),
-        };
-        let server = server_with(vec![auth.clone()], "jls.test", 0);
-        let group = GROUP_SECP384R1_MLKEM1024;
-        let (share, complete) = client(group);
-        let mut ch = raw_client_hello("jls.test", (group, &share), &[SIG_ECDSA_P256_SHA256], false);
-        auth.seal(&mut ch).unwrap();
-        let wire = record(CT_HANDSHAKE, &ch).unwrap();
-
-        let mut unsealed = wire.clone();
-        unsealed[5 + 6] ^= 1;
-        assert_falls_back(&server, &unsealed).await;
-
-        let (mut c, s) = duplex(1 << 16);
-        let srv = tokio::spawn(async move {
-            server
-                .serve(Box::new(s), || async { panic!("must not dial dest") })
-                .await
-        });
-        c.write_all(&wire).await.unwrap();
-        let (kind, sh) = read_tls_record(&mut c).await;
-        assert_eq!(kind, CT_HANDSHAKE);
-        let (head, server_share) = sh.split_at(sh.len() - (97 + 1568));
-        assert_eq!(head[head.len() - 4..head.len() - 2], group.to_be_bytes());
-        let suite = Suite::Aes128Gcm;
-        let mut transcript = [&ch[..], &sh[..]].concat();
-        let secrets = handshake_secrets(suite.hash(), &complete(server_share), &transcript);
-        assert_eq!(read_tls_record(&mut c).await.0, CT_CHANGE_CIPHER_SPEC);
-        let mut server_key = RecordKey::new(suite, &secrets.server).unwrap();
-        for _ in 0..4 {
-            let (kind, mut body) = read_tls_record(&mut c).await;
-            let len = u16::try_from(body.len()).unwrap().to_be_bytes();
-            let header = [kind, 3, 3, len[0], len[1]];
-            let (inner, plain) = server_key.open_in_place(&header, &mut body).unwrap();
-            assert_eq!(inner, CT_HANDSHAKE);
-            transcript.extend_from_slice(&body[..plain]);
-        }
-        let verify_data = finished_verify_data(suite.hash(), &secrets.client, &transcript);
-        let mut client_fin = vec![HS_FINISHED];
-        put_u24(&mut client_fin, verify_data.len());
-        client_fin.extend_from_slice(&verify_data);
-        let mut client_key = RecordKey::new(suite, &secrets.client).unwrap();
-        c.write_all(&client_key.seal(CT_HANDSHAKE, &client_fin).unwrap())
-            .await
-            .unwrap();
-        let accepted = srv.await.unwrap().unwrap();
-        assert_eq!(accepted.stream.key_exchange_group(), group);
-    }
-
-    #[tokio::test]
     async fn missing_ecdsa_p256_sigalg_falls_back_to_dest() {
         let auth = JlsAuth {
             username: "alice".into(),
@@ -1207,17 +1165,15 @@ mod tests {
             true,
         );
         auth.seal(&mut ch).unwrap();
-        let wire = record(CT_HANDSHAKE, &ch).unwrap();
+        let wire = handshake_record(&ch, "test ClientHello exceeds record size").unwrap();
 
         let (mut c, s) = duplex(1 << 16);
         let (dn, mut df) = duplex(1 << 16);
         let srv = tokio::spawn(async move {
-            server
-                .serve(
-                    Box::new(s),
-                    move || async move { Ok(Box::new(dn) as BoxStream) },
-                )
-                .await
+            serve(&server, Box::new(s), move || async move {
+                Ok(Box::new(dn) as BoxStream)
+            })
+            .await
         });
         c.write_all(&wire).await.unwrap();
         c.shutdown().await.unwrap();
@@ -1225,44 +1181,16 @@ mod tests {
         df.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, wire);
         drop(df);
-        assert!(srv.await.unwrap().is_err());
+        assert!(matches!(srv.await.unwrap(), Ok(ServeOutcome::Relayed)));
     }
 
     #[test]
-    fn suite_preference_recognizes_all_go_known_suites() {
-        // 0xc027 (TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256) is a known non-AES-GCM Go suite:
-        // when offered first, Go prefers ChaCha20-Poly1305 (0x1303) over AES-GCM.
-        assert_eq!(
-            pick_suite(&[0xc027, 0x1301, 0x1303], true).unwrap().id(),
-            0x1303
-        );
-        assert_eq!(
-            pick_suite(&[0x1301, 0xc027, 0x1303], true).unwrap().id(),
-            0x1301
-        );
-    }
-
-    /// `jls-tls` `handshake_server_test.go:1944-2010` `TestAESCipherReorderingTLS13`.
-    #[test]
-    fn suite_order_matches_go_aes_reordering() {
-        const AES: u16 = 0x1301;
-        const CHACHA: u16 = 0x1303;
-        const GREASE: u16 = 0x0a0a;
-        const GO_ECDHE_ECDSA_RC4: u16 = 0xc007;
-        const UNKNOWN_0007: u16 = 0x0007;
-        const RSA_AES_128_GCM: u16 = 0x009c;
-        const RSA_AES_256_GCM: u16 = 0x009d;
+    fn the_client_orders_suites_unless_the_server_lacks_aes_gcm_hardware() {
         for (offered, hardware, want) in [
-            (&[CHACHA, AES][..], true, CHACHA),
-            (&[CHACHA, AES], false, CHACHA),
-            (&[AES, CHACHA], false, CHACHA),
-            (&[GREASE, AES, CHACHA], false, CHACHA),
-            (&[AES, CHACHA], true, AES),
-            (&[GREASE, AES, CHACHA], true, AES),
-            (&[GO_ECDHE_ECDSA_RC4, AES, CHACHA], true, CHACHA),
-            (&[UNKNOWN_0007, AES, CHACHA], true, AES),
-            (&[RSA_AES_128_GCM, AES, CHACHA], true, CHACHA),
-            (&[RSA_AES_256_GCM, AES, CHACHA], true, CHACHA),
+            (&[0x1303, 0x1301][..], true, 0x1303),
+            (&[0x0a0a, 0x1301, 0x1303], true, 0x1301),
+            (&[0x1301, 0x1303], false, 0x1303),
+            (&[0x1301, 0x1302], false, 0x1301),
         ] {
             let got = pick_suite(offered, hardware).unwrap().id();
             assert_eq!(got, want, "{offered:x?} hardware={hardware}");
@@ -1279,6 +1207,9 @@ mod tests {
             negotiate_alpn(&server, &client, JlsTransport::Tcp),
             Some(None)
         );
-        assert_eq!(negotiate_alpn(&server, &client, JlsTransport::Quic), None);
+        assert_eq!(
+            negotiate_alpn(&server, &client, JlsTransport::Quic(&[])),
+            None
+        );
     }
 }

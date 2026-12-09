@@ -48,6 +48,10 @@ impl MeshClaims for Tailnet {
         held.then(|| Arc::from("peer"))
     }
 
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
     fn completions(&self, host: &str) -> Vec<String> {
         match host.contains('.') {
             true => Vec::new(),
@@ -500,6 +504,22 @@ async fn the_tailnets_own_lookups_follow_the_ipv6_switch() {
 }
 
 #[tokio::test]
+async fn the_tailnets_own_lookups_follow_the_system_servers() {
+    let first = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
+    let second = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 2)), Duration::ZERO).await;
+    let resolver = joined(&config(&["system://".to_string()]), &Tailnet::running());
+    let own = resolver.outside_mesh();
+    let lookup = || own.lookup("control.example", IpVersion::Ipv4, Initiator::Proxy);
+
+    resolver.set_system_servers(vec![first.addr]);
+    assert_eq!(lookup().await.unwrap().v4, vec![ip("10.9.0.1")]);
+    resolver.set_system_servers(vec![second.addr]);
+    assert_eq!(lookup().await.unwrap().v4, vec![ip("10.9.0.2")]);
+    resolver.set_system_servers(Vec::new());
+    assert!(lookup().await.is_err());
+}
+
+#[tokio::test]
 async fn unsettled_tailnet_past_dns_deadline_returns_timed_out_with_zero_upstream_queries() {
     let server = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 1)), Duration::ZERO).await;
     let tailnet = Arc::new(Tailnet::default());
@@ -544,6 +564,10 @@ async fn post_deadline_empty_view_still_returns_timed_out_with_zero_upstream_que
         }
 
         fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
             None
         }
 
@@ -613,6 +637,10 @@ async fn simultaneous_deadline_and_settled_returns_timed_out_with_zero_upstream_
         }
 
         fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
             None
         }
 
@@ -721,6 +749,10 @@ async fn waited_guarded_name_withdrawn_on_settle_fails_while_cold_start_unsettle
         }
 
         fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
             None
         }
 

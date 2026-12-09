@@ -486,6 +486,10 @@ impl EventSink for EventBus {
         self.conn_counters.load(Ordering::Relaxed) > 0
     }
 
+    fn wants_dns(&self) -> bool {
+        self.dns.active()
+    }
+
     fn publish(&self, event: EngineEvent) {
         match event {
             EngineEvent::Log(record) => {
@@ -548,30 +552,30 @@ impl EventSink for EventBus {
     }
 
     fn closed(&self, record: &ConnRecord) {
-        if self.conn.active() {
-            let totals = (
-                record.upload.load(Ordering::Relaxed),
-                record.download.load(Ordering::Relaxed),
-            );
-            let end = record.settle_end();
-            self.conn.each(|sub| sub.closed(record.seq, totals, end));
-        }
+        self.settled(record, |sub, totals, end| {
+            sub.closed(record.seq, totals, end)
+        });
     }
 
     fn failed(&self, record: Arc<ConnRecord>) {
-        if self.conn.active() {
-            let totals = (
-                record.upload.load(Ordering::Relaxed),
-                record.download.load(Ordering::Relaxed),
-            );
-            let end = record.settle_end();
-            self.conn
-                .each(|sub| sub.failed(record.clone(), totals, end));
-        }
+        self.settled(&record, |sub, totals, end| {
+            sub.failed(record.clone(), totals, end);
+        });
     }
 }
 
 impl EventBus {
+    fn settled(&self, record: &ConnRecord, notify: impl Fn(&ConnSub, (u64, u64), &ConnEnd)) {
+        if self.conn.active() {
+            let totals = (
+                record.upload.load(Ordering::Relaxed),
+                record.download.load(Ordering::Relaxed),
+            );
+            let end = record.settle_end();
+            self.conn.each(|sub| notify(sub, totals, end));
+        }
+    }
+
     fn publish_event(&self, event: CoreEvent) {
         if self.events.active() {
             self.events.each(|sub| sub.push(event.clone()));
@@ -625,7 +629,6 @@ mod tests {
     fn delta(seq: u64, upload: u64) -> TrafficDelta {
         TrafficDelta {
             seq,
-            id: String::new(),
             upload,
             download: 0,
         }
@@ -897,6 +900,18 @@ mod tests {
         assert!(bus.gate.wants(concord_common::LogLevel::Error));
         drop(second);
         assert!(!bus.gate.wants(concord_common::LogLevel::Error));
+    }
+
+    #[test]
+    fn wants_dns_only_while_dns_records_are_watched() {
+        let bus = EventBus::new();
+        let _log = bus.watch_log(LogLevel::Info, false);
+        assert!(bus.enabled());
+        assert!(!bus.wants_dns());
+        let dns = bus.watch_dns();
+        assert!(bus.wants_dns());
+        drop(dns);
+        assert!(!bus.wants_dns());
     }
 
     #[test]

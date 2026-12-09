@@ -5,7 +5,7 @@ use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
 
 use super::rate::Acked;
-use super::{AckOutcome, Event, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
+use super::{AckOutcome, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
 
 const REO_PERSIST: u32 = 16;
 const MAX_REO_MULT: u32 = 255;
@@ -14,7 +14,9 @@ impl Tcb {
     /// Whether `ack` acknowledges data never sent; such a segment is dropped whole after an ACK
     /// (RFC 793 p.72), and must not reach the socket inline either.
     pub fn acks_unsent(&self, ack: u32) -> bool {
-        Seq(ack).gt(self.snd_nxt)
+        // Both offsets from SND.UNA, as sing-tun counts them (`stack_go_tcp_ack.go:100-102`).
+        let offset = |seq: u32| seq.wrapping_sub(self.snd_una.0) as i32;
+        offset(ack) > offset(self.snd_nxt.0)
     }
 
     fn update_window(&mut self, seq: Seq, ack: Seq, window: u32) -> bool {
@@ -27,7 +29,6 @@ impl Tcb {
             return false;
         }
         if window > 0 && self.snd_wnd == 0 {
-            self.persist_at = None;
             self.backoff = 0;
         }
         let changed = window != self.snd_wnd;
@@ -38,7 +39,7 @@ impl Tcb {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "input's arguments plus receive payload fact and event"
+        reason = "input's arguments plus receive payload fact"
     )]
     pub(super) fn process_ack(
         &mut self,
@@ -48,7 +49,6 @@ impl Tcb {
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
-        event: &mut Event,
     ) -> AckOutcome {
         if self.acks_unsent(seg.ack) {
             self.ack_now = true;
@@ -151,17 +151,12 @@ impl Tcb {
             self.rto_at = Some(now + self.rto());
             self.arm_probe(now);
         }
-        self.on_fin_acked(now, state, wakes, event);
+        self.update_persist(now, state);
+        self.on_fin_acked(now, state, wakes);
         AckOutcome::Continue
     }
 
-    fn on_fin_acked(
-        &mut self,
-        now: u64,
-        state: &mut SharedState,
-        wakes: &mut Wakes,
-        event: &mut Event,
-    ) {
+    fn on_fin_acked(&mut self, now: u64, state: &mut SharedState, wakes: &mut Wakes) {
         let Some(fin) = self.fin_seq else {
             return;
         };
@@ -181,7 +176,6 @@ impl Tcb {
             }
             State::LastAck => {
                 self.close(state, wakes, None);
-                event.closed = true;
             }
             _ => {}
         }

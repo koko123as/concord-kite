@@ -40,9 +40,10 @@ nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through 
 which the tunnel implements over the runtime of the resolver's config and guards against loops; providers download through `group::Fetcher`; MITM is offered
 flows through `common::intercept`, and the engine's default-on `mitm` feature links it.
 
-The control crates take what they need below `api` from the crate that owns it: `common`'s `sync` and `Tasks`, and
-the platform's clock for the controller's timestamps. `api` re-exports a lower type only where its own signatures
-carry it (`Origin`, `ControllerCors`), not to route around `check-layers`.
+The control crates take what they need below `api` from the crate that owns it: `common`'s `sync`, `Tasks` and the
+`ConnRecord`s the controller writes `/connections` from, and the platform's clock for the controller's timestamps.
+`api` re-exports a lower type only where its own signatures carry it (`Origin`, `ControllerCors`), not to route around
+`check-layers`.
 
 ## TCP Data Path
 
@@ -82,8 +83,9 @@ destination) are routed once, and sessions keyed by (source, outbound) are share
 own rule while the external mapping stays endpoint-independent. A protocol that can reach only one destination per
 session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
 only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
-full flow table evicts one entry per insert via a second-chance recency queue (matching sing-tun's freelru), so a port
-scan does not rescan it for every new flow.
+full flow table evicts the least recently active entry on each insert (as sing-tun's freelru does) from queues kept
+per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
+new flow. One eviction can move every entry first, under the queues' lock.
 
 The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
 for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
@@ -152,7 +154,9 @@ the stop is replaced at shutdown, and what they leave running (accepted connecti
 it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
 `JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
 `tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
-tracker and have ended before `serve` moves the listener or returns.
+tracker and have ended before `serve` moves the listener or returns. One exception: MITM runs a jq body rewrite on a
+`std::thread` of its own, for its stack size. No tracker holds it and shutdown does not wait for it; the thread owns
+its body budget and jq slot until it exits, and a rewrite that times out only stops being waited for.
 
 What the engine runs has one of three lifetimes, and a new service picks one:
 

@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic" // Concord: atomic tailnet snapshot for QueryTailnet.
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/tailscale/control/controlknobs"
@@ -250,10 +250,17 @@ type Resolver struct {
 	subdomainHosts set.Set[dnsname.FQDN]
 	magicHosts     MagicDNSHosts // or nil if none installed
 
-	// Concord: immutable snapshot published by SetConfig for lock-free QueryTailnet.
-	tailnetSnap atomic.Pointer[tailnetSnapshot]
-	magicBox    atomic.Pointer[magicHostsBox]
+	// Concord: peers' queries in flight; see HandlePeerDNSQuery.
+	activePeerQueries atomic.Int32
 }
+
+// Concord: maxActivePeerQueries is dns.maxActiveQueries, the bound on queries the
+// Manager answers at once, for the queries peers send to the PeerAPI, which
+// upstream does not bound: each holds carried connections and their buffers in
+// Concord until it ends.
+const maxActivePeerQueries = 256
+
+var errPeerQueriesFull = errors.New("too many peer DNS queries in flight")
 
 // MagicDNSHosts is a live source of MagicDNS host records, installed
 // via [Resolver.SetMagicDNSHosts].
@@ -302,8 +309,6 @@ func (r *Resolver) SetMagicDNSHosts(h MagicDNSHosts) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.magicHosts = h
-	// Concord: publish for single-load QueryTailnet.
-	r.magicBox.Store(&magicHostsBox{hosts: h})
 }
 
 type ForwardLinkSelector interface {
@@ -369,14 +374,12 @@ func (r *Resolver) SetConfig(cfg Config) error {
 
 	r.forwarder.setRoutes(cfg.Routes, cfg.AcceptDNS)
 
-	snap := newTailnetSnapshot(cfg, reverse) // Concord: single-publish snapshot.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.localDomains = cfg.LocalDomains
 	r.hostToIP = cfg.Hosts
 	r.ipToHost = reverse
 	r.subdomainHosts = cfg.SubdomainHosts
-	r.tailnetSnap.Store(snap)
 	return nil
 }
 
@@ -415,6 +418,15 @@ func (r *Resolver) Close() {
 const dnsQueryTimeout = 10 * time.Second
 
 func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	return r.query(ctx, bs, family, from, false)
+}
+
+// Concord: QueryTailnet is Query forwarding along split DNS routes alone, NXDOMAIN where none matches.
+func (r *Resolver) QueryTailnet(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	return r.query(ctx, bs, family, from, true)
+}
+
+func (r *Resolver) query(ctx context.Context, bs []byte, family string, from netip.AddrPort, splitOnly bool) ([]byte, error) {
 	if !buildfeatures.HasDNS {
 		return nil, feature.ErrUnavailable
 	}
@@ -428,11 +440,22 @@ func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from net
 
 	out, err := r.respond(bs)
 	if err == errNotOurName {
+		var split []resolverAndDelay
+		if splitOnly {
+			name, _, err := nameFromQuery(bs)
+			if err != nil {
+				return nil, err
+			}
+			if split = r.forwarder.resolversFor(name, true); len(split) == 0 {
+				res, err := nxDomainResponse(packet{bs, family, from})
+				return res.bs, err
+			}
+		}
 		responses := make(chan packet, 1)
 		ctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
 		defer close(responses)
 		defer cancel()
-		err = r.forwarder.forwardWithDestChan(ctx, packet{bs, family, from}, responses)
+		err = r.forwarder.forwardWithDestChan(ctx, packet{bs, family, from}, responses, split...)
 		if err != nil {
 			return nil, err
 		}
@@ -445,6 +468,11 @@ func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from net
 
 	out = checkResponseSizeAndSetTC(out, bs, family, r.logf)
 	return out, nil
+}
+
+// Concord: TestOnlySetRoutesOnCloud sets routes as on a cloud host that serves .internal from addr.
+func (r *Resolver) TestOnlySetRoutesOnCloud(routes map[dnsname.FQDN][]*dnstype.Resolver, addr string) {
+	r.forwarder.setRoutesFrom(routes, true, resolversWithDelays([]*dnstype.Resolver{{Addr: addr}}), true)
 }
 
 // GetUpstreamResolvers returns the resolvers that would be used to resolve
@@ -485,6 +513,11 @@ func (r *Resolver) HandlePeerDNSQuery(ctx context.Context, q []byte, from netip.
 		return nil, feature.ErrUnavailable
 	}
 	metricDNSExitProxyQuery.Add(1)
+	if n := r.activePeerQueries.Add(1); n > maxActivePeerQueries {
+		r.activePeerQueries.Add(-1)
+		return nil, errPeerQueriesFull
+	}
+	defer r.activePeerQueries.Add(-1)
 	ch := make(chan packet, 1)
 
 	resp := parseExitNodeQuery(q)
@@ -1269,9 +1302,7 @@ func marshalResponse(resp *response) ([]byte, error) {
 			}
 		}
 	case dns.TypePTR:
-		if resp.Name != "" { // Concord: allow empty NOERROR PTR responses.
-			err = marshalPTRRecord(resp.Question.Name, resp.Name, &builder)
-		}
+		err = marshalPTRRecord(resp.Question.Name, resp.Name, &builder)
 	case dns.TypeTXT:
 		err = marshalTXT(resp.Question.Name, resp.TXT, &builder)
 	case dns.TypeCNAME:
@@ -1606,418 +1637,3 @@ var (
 	metricDNSReverseMissBonjour = clientmetric.NewCounter("dns_reverse_miss_bonjour")
 	metricDNSReverseMissOther   = clientmetric.NewCounter("dns_reverse_miss_other")
 )
-
-// Concord: tailnetSnapshot holds an immutable view of local records and
-// explicit split-DNS routes (never "." or cloudHostFallback) published by
-// SetConfig and read once per QueryTailnet call.
-type tailnetSnapshot struct {
-	localDomains   []dnsname.FQDN
-	hostToIP       map[dnsname.FQDN][]netip.Addr
-	ipToHost       map[netip.Addr]dnsname.FQDN
-	subdomainHosts set.Set[dnsname.FQDN]
-	splitRoutes    []route
-}
-
-type magicHostsBox struct {
-	hosts MagicDNSHosts
-}
-
-func newTailnetSnapshot(cfg Config, reverse map[netip.Addr]dnsname.FQDN) *tailnetSnapshot {
-	snap := &tailnetSnapshot{
-		localDomains:   append([]dnsname.FQDN(nil), cfg.LocalDomains...),
-		hostToIP:       make(map[dnsname.FQDN][]netip.Addr, len(cfg.Hosts)),
-		ipToHost:       reverse,
-		subdomainHosts: cfg.SubdomainHosts.Clone(),
-	}
-	for host, ips := range cfg.Hosts {
-		snap.hostToIP[host] = append([]netip.Addr(nil), ips...)
-	}
-	for suffix, rs := range cfg.Routes {
-		if suffix == "." || len(rs) == 0 {
-			continue
-		}
-		cloned := make([]*dnstype.Resolver, 0, len(rs))
-		for _, r := range rs {
-			if r != nil {
-				cloned = append(cloned, r.Clone())
-			}
-		}
-		if len(cloned) == 0 {
-			continue
-		}
-		snap.splitRoutes = append(snap.splitRoutes, route{
-			Suffix:    suffix,
-			Resolvers: resolversWithDelays(cloned),
-		})
-	}
-	slices.SortFunc(snap.splitRoutes, func(a, b route) int {
-		if cmp := b.Suffix.NumLabels() - a.Suffix.NumLabels(); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(string(a.Suffix), string(b.Suffix))
-	})
-	return snap
-}
-
-// Concord: SplitRouteFor reports the most specific explicit split-DNS suffix
-// matching name in the current tailnet snapshot, excluding default routes.
-func (r *Resolver) SplitRouteFor(name dnsname.FQDN) (dnsname.FQDN, bool) {
-	if !buildfeatures.HasDNS {
-		return "", false
-	}
-	snap := r.tailnetSnap.Load()
-	if snap == nil {
-		return "", false
-	}
-	for _, rt := range snap.splitRoutes {
-		if rt.Suffix.Contains(name) {
-			return rt.Suffix, true
-		}
-	}
-	return "", false
-}
-
-// Concord: TestOnlySetCloudFallback installs synthetic cloudHostFallback and
-// internal. fallback routes on the underlying forwarder so tests can observe
-// whether QueryTailnet ever reaches cloud fallback resolvers.
-func (r *Resolver) TestOnlySetCloudFallback(addrs ...string) {
-	if !buildfeatures.HasDNS {
-		return
-	}
-	rs := make([]*dnstype.Resolver, 0, len(addrs))
-	for _, a := range addrs {
-		rs = append(rs, &dnstype.Resolver{Addr: a})
-	}
-	fb := resolversWithDelays(rs)
-	r.forwarder.mu.Lock()
-	defer r.forwarder.mu.Unlock()
-	r.forwarder.cloudHostFallback = fb
-	if len(fb) == 0 {
-		return
-	}
-	var routes []route
-	for _, rt := range r.forwarder.routes {
-		if rt.Suffix != "internal." {
-			routes = append(routes, rt)
-		}
-	}
-	routes = append(routes, route{Suffix: "internal.", Resolvers: fb})
-	// Keep longest-suffix-first order matching forwarder.setRoutes so "internal."
-	// is matched ahead of any default "." route on ordinary Manager.Query.
-	for i := 1; i < len(routes); i++ {
-		for j := i; j > 0 && routes[j].Suffix.NumLabels() > routes[j-1].Suffix.NumLabels(); j-- {
-			routes[j], routes[j-1] = routes[j-1], routes[j]
-		}
-	}
-	r.forwarder.routes = routes
-}
-
-// Concord: QueryTailnet answers bs strictly from the current tailnet snapshot
-// (local records, authoritative zones, and explicit split-DNS routes), never
-// consulting default resolvers (".") or cloudHostFallback.
-func (r *Resolver) QueryTailnet(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
-	if !buildfeatures.HasDNS {
-		return nil, feature.ErrUnavailable
-	}
-	metricDNSQueryLocal.Add(1)
-	select {
-	case <-r.closed:
-		metricDNSQueryErrorClosed.Add(1)
-		return nil, net.ErrClosed
-	default:
-	}
-
-	snap := r.tailnetSnap.Load()
-	var magic MagicDNSHosts
-	if box := r.magicBox.Load(); box != nil {
-		magic = box.hosts
-	}
-	out, split, err := r.respondTailnet(bs, snap, magic)
-	if err == nil && len(split) > 0 {
-		responses := make(chan packet, 1)
-		ctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
-		defer close(responses)
-		defer cancel()
-		err = r.forwarder.forwardWithDestChan(ctx, packet{bs, family, from}, responses, split...)
-		if err != nil {
-			return nil, err
-		}
-		return (<-responses).bs, nil
-	}
-	if err != nil {
-		return out, err
-	}
-	return checkResponseSizeAndSetTC(out, bs, family, r.logf), nil
-}
-
-func (r *Resolver) respondTailnet(query []byte, snap *tailnetSnapshot, magic MagicDNSHosts) ([]byte, []resolverAndDelay, error) {
-	parser := dnsParserPool.Get().(*dnsParser)
-	defer dnsParserPool.Put(parser)
-
-	if err := parser.parseQuery(query); err != nil {
-		if errors.Is(err, dns.ErrSectionDone) {
-			metricDNSErrorParseNoQ.Add(1)
-			r.logf("parseQuery(%02x): no DNS questions", query)
-		} else {
-			metricDNSErrorParseQuery.Add(1)
-			r.logf("parseQuery(%02x): %v", query, err)
-		}
-		resp := parser.response()
-		resp.Header.RCode = dns.RCodeFormatError
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-	rawName := parser.Question.Name.Data[:parser.Question.Name.Length]
-	name, err := dnsname.ToFQDN(rawNameToLower(rawName))
-	if err != nil {
-		metricDNSErrorNotFQDN.Add(1)
-		resp := parser.response()
-		resp.Header.RCode = dns.RCodeFormatError
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-
-	if parser.Question.Type == dns.TypePTR {
-		return r.respondReverseTailnet(name, parser.response(), snap, magic)
-	}
-
-	ip, rcode := r.resolveLocalIn(snap, magic, name, parser.Question.Type)
-	if rcode == dns.RCodeRefused {
-		if split := r.matchSplit(snap, name); len(split) > 0 {
-			return nil, split, nil
-		}
-		resp := parser.response()
-		resp.Header.RCode = dns.RCodeNameError
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-
-	resp := parser.response()
-	resp.Header.RCode = rcode
-	resp.IP = ip
-	switch {
-	case rcode == dns.RCodeNameError:
-		resp.SOAZone = authoritativeZoneIn(snap, name)
-	case rcode == dns.RCodeSuccess && !ip.IsValid():
-		switch parser.Question.Type {
-		case dns.TypeA, dns.TypeAAAA, dns.TypeALL:
-			resp.SOAZone = authoritativeZoneIn(snap, name)
-		}
-	}
-	metricDNSMagicDNSSuccessName.Add(1)
-	out, err := marshalResponse(resp)
-	return out, nil, err
-}
-
-func (r *Resolver) respondReverseTailnet(name dnsname.FQDN, resp *response, snap *tailnetSnapshot, magic MagicDNSHosts) ([]byte, []resolverAndDelay, error) {
-	if hasRDNSBonjourPrefix(name) {
-		metricDNSReverseMissBonjour.Add(1)
-		resp.Header.RCode = dns.RCodeNameError
-		resp.SOAZone = authoritativeZoneIn(snap, name)
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-
-	if ip, ok := parseReverseIP(name); ok {
-		var fqdn dnsname.FQDN
-		var code dns.RCode
-		var resolved bool
-		if ip4, is6to4 := tsaddr.Tailscale6to4(ip); is6to4 {
-			fqdn, code = fqdnForIPIn(snap, magic, ip4, name)
-			resolved = code == dns.RCodeSuccess
-		}
-		if !resolved {
-			fqdn, code = fqdnForIPIn(snap, magic, ip, name)
-		}
-		if code == dns.RCodeRefused {
-			if split := r.matchSplit(snap, name); len(split) > 0 {
-				return nil, split, nil
-			}
-			metricDNSReverseMissOther.Add(1)
-			resp.Header.RCode = dns.RCodeNameError
-			out, err := marshalResponse(resp)
-			return out, nil, err
-		}
-		resp.Name = fqdn
-		resp.Header.RCode = code
-		if code == dns.RCodeNameError {
-			resp.SOAZone = authoritativeZoneIn(snap, name)
-		}
-		metricDNSMagicDNSSuccessReverse.Add(1)
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-
-	if hasLocalHost(snap, magic, name) {
-		resp.Header.RCode = dns.RCodeSuccess
-		resp.SOAZone = authoritativeZoneIn(snap, name)
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-	if zone := authoritativeZoneIn(snap, name); zone != "" {
-		resp.Header.RCode = dns.RCodeNameError
-		resp.SOAZone = zone
-		out, err := marshalResponse(resp)
-		return out, nil, err
-	}
-	if split := r.matchSplit(snap, name); len(split) > 0 {
-		return nil, split, nil
-	}
-	resp.Header.RCode = dns.RCodeNameError
-	out, err := marshalResponse(resp)
-	return out, nil, err
-}
-
-func (r *Resolver) matchSplit(snap *tailnetSnapshot, domain dnsname.FQDN) []resolverAndDelay {
-	if snap == nil || len(snap.splitRoutes) == 0 {
-		return nil
-	}
-	r.forwarder.mu.Lock()
-	schemes := r.forwarder.schemeCacheLocked()
-	r.forwarder.mu.Unlock()
-	for _, rt := range snap.splitRoutes {
-		if !rt.Suffix.Contains(domain) {
-			continue
-		}
-		if resolved := applySchemes(r.forwarder.logf, rt.Resolvers, schemes); len(resolved) > 0 {
-			return resolved
-		}
-	}
-	return nil
-}
-
-func parseReverseIP(name dnsname.FQDN) (netip.Addr, bool) {
-	switch {
-	case strings.HasSuffix(name.WithTrailingDot(), rdnsv4Suffix):
-		return rdnsNameToIPv4(name)
-	case strings.HasSuffix(name.WithTrailingDot(), rdnsv6Suffix):
-		return rdnsNameToIPv6(name)
-	default:
-		return netip.Addr{}, false
-	}
-}
-
-func fqdnForIPIn(snap *tailnetSnapshot, magic MagicDNSHosts, ip netip.Addr, name dnsname.FQDN) (dnsname.FQDN, dns.RCode) {
-	if ip == tsaddr.TailscaleServiceIP() || ip == tsaddr.TailscaleServiceIPv6() {
-		return dnsSymbolicFQDN, dns.RCodeSuccess
-	}
-	var ret dnsname.FQDN
-	var ok bool
-	if snap != nil {
-		ret, ok = snap.ipToHost[ip]
-	}
-	if !ok && magic != nil {
-		ret, ok = magic.LookupPTR(ip)
-	}
-	if !ok {
-		if authoritativeZoneIn(snap, name) != "" {
-			return "", dns.RCodeNameError
-		}
-		return "", dns.RCodeRefused
-	}
-	return ret, dns.RCodeSuccess
-}
-
-func authoritativeZoneIn(snap *tailnetSnapshot, name dnsname.FQDN) dnsname.FQDN {
-	if snap == nil {
-		return ""
-	}
-	for _, suffix := range snap.localDomains {
-		if suffix.Contains(name) {
-			return suffix
-		}
-	}
-	return ""
-}
-
-func lookupLocalHost(snap *tailnetSnapshot, magic MagicDNSHosts, domain dnsname.FQDN) ([]netip.Addr, bool) {
-	var addrs []netip.Addr
-	var found bool
-	if snap != nil {
-		addrs, found = snap.hostToIP[domain]
-	}
-	if !found && magic != nil {
-		addrs, found = magic.LookupHost(domain)
-	}
-	if !found {
-		for parent := domain.Parent(); parent != ""; parent = parent.Parent() {
-			if snap != nil && snap.subdomainHosts.Contains(parent) {
-				addrs, found = snap.hostToIP[parent]
-				break
-			}
-			if magic != nil && magic.SubdomainHost(parent) {
-				addrs, found = magic.LookupHost(parent)
-				break
-			}
-		}
-	}
-	return addrs, found
-}
-
-func hasLocalHost(snap *tailnetSnapshot, magic MagicDNSHosts, domain dnsname.FQDN) bool {
-	_, found := lookupLocalHost(snap, magic, domain)
-	return found
-}
-
-func (r *Resolver) resolveLocalIn(snap *tailnetSnapshot, magic MagicDNSHosts, domain dnsname.FQDN, typ dns.Type) (netip.Addr, dns.RCode) {
-	metricDNSResolveLocal.Add(1)
-	if dnsname.HasSuffix(domain.WithoutTrailingDot(), ".onion") {
-		metricDNSResolveLocalErrorOnion.Add(1)
-		return netip.Addr{}, dns.RCodeNameError
-	}
-	if domain == dnsSymbolicFQDN {
-		switch typ {
-		case dns.TypeA:
-			return tsaddr.TailscaleServiceIP(), dns.RCodeSuccess
-		case dns.TypeAAAA:
-			return tsaddr.TailscaleServiceIPv6(), dns.RCodeSuccess
-		}
-	}
-	if ip, ok := r.resolveViaDomain(domain, typ); ok {
-		return ip, dns.RCodeSuccess
-	}
-
-	addrs, found := lookupLocalHost(snap, magic, domain)
-	if !found {
-		if authoritativeZoneIn(snap, domain) != "" {
-			metricDNSResolveLocalErrorMissing.Add(1)
-			return netip.Addr{}, dns.RCodeNameError
-		}
-		metricDNSResolveLocalErrorRefused.Add(1)
-		return netip.Addr{}, dns.RCodeRefused
-	}
-
-	switch typ {
-	case dns.TypeA:
-		for _, ip := range addrs {
-			if ip.Is4() {
-				metricDNSResolveLocalOKA.Add(1)
-				return ip, dns.RCodeSuccess
-			}
-		}
-		metricDNSResolveLocalNoA.Add(1)
-		return netip.Addr{}, dns.RCodeSuccess
-	case dns.TypeAAAA:
-		for _, ip := range addrs {
-			if ip.Is6() {
-				metricDNSResolveLocalOKAAAA.Add(1)
-				return ip, dns.RCodeSuccess
-			}
-		}
-		metricDNSResolveLocalNoAAAA.Add(1)
-		return netip.Addr{}, dns.RCodeSuccess
-	case dns.TypeALL:
-		if len(addrs) == 0 {
-			metricDNSResolveLocalNoAll.Add(1)
-			return netip.Addr{}, dns.RCodeSuccess
-		}
-		metricDNSResolveLocalOKAll.Add(1)
-		return addrs[0], dns.RCodeSuccess
-	case dns.TypeNS, dns.TypeSOA, dns.TypeAXFR, dns.TypeHINFO:
-		metricDNSResolveNotImplType.Add(1)
-		return netip.Addr{}, dns.RCodeNotImplemented
-	default:
-		metricDNSResolveNoRecordType.Add(1)
-		return netip.Addr{}, dns.RCodeSuccess
-	}
-}

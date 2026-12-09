@@ -72,12 +72,10 @@ pub(crate) async fn run(
             let Some(strong) = provider.upgrade() else {
                 return Attempt::Gone;
             };
-            match strong.reported(strong.pull()).await {
-                Ok(_) => Attempt::Loaded,
-                Err(err) => {
-                    tracing::warn!("[Provider] {} pull error: {err}", strong.name);
-                    Attempt::Retry
-                }
+            if strong.scheduled_pull().await {
+                Attempt::Loaded
+            } else {
+                Attempt::Retry
             }
         })
         .await;
@@ -95,7 +93,7 @@ pub(crate) async fn run(
         };
         let remaining = interval.saturating_sub(strong.since_update()).min(interval);
         if force {
-            strong.update_with_log().await;
+            strong.scheduled_pull().await;
         }
         if strong.state().failures > 0 {
             remaining.min(backoff(strong.state().failures, interval))
@@ -111,7 +109,7 @@ pub(crate) async fn run(
         let Some(strong) = provider.upgrade() else {
             return;
         };
-        strong.update_with_log().await;
+        strong.scheduled_pull().await;
         delay = strong.pull_delay(interval);
     }
 }
@@ -130,6 +128,7 @@ async fn watch_file(
         let Some(strong) = provider.upgrade() else {
             return;
         };
+        // Not claimed: the watcher never reports a change a second time.
         strong.update_with_log().await;
     }
 }

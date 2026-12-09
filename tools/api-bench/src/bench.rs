@@ -25,14 +25,6 @@ const ACTIVE: usize = 100;
 const CHURN_PER_TICK: usize = 5;
 const WINDOW: Duration = Duration::from_secs(10);
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn echo_target() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -77,7 +69,7 @@ struct Rig {
 
 async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
     let home = tempfile::tempdir().unwrap();
-    let proxy = free_port();
+    let proxy = concord_test_support::port_to_bind_later();
     std::fs::write(
         home.path().join("config.yaml"),
         format!("mixed-port: {proxy}\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n"),
@@ -88,7 +80,10 @@ async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine
         .setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
@@ -165,7 +160,7 @@ impl Peer {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = concord_ipc::Socket::Unix(stream);
         respond(&mut stream, &bench_token()).await.unwrap();
-        let (mut reader, writer) = FramedChannel::new(stream).split();
+        let (mut reader, writer) = FramedChannel::host(stream).split();
         let bytes = Arc::new(AtomicU64::new(0));
         let (feed, responses) = mpsc::unbounded_channel();
         let counted = bytes.clone();

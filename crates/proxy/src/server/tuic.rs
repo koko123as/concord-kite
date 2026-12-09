@@ -15,7 +15,7 @@ use quinn::{AsyncUdpSocket, Incoming, VarInt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::certs::ServerCerts;
+use super::certs::CertificateWatches;
 use super::mux::Mux;
 use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
@@ -42,7 +42,7 @@ pub(super) struct Tuic {
     auth_timeout: Duration,
     max_packet: usize,
     config: Arc<quinn::ServerConfig>,
-    _certs: ServerCerts,
+    _cert_watches: CertificateWatches,
 }
 
 impl Tuic {
@@ -51,9 +51,8 @@ impl Tuic {
             .users
             .iter()
             .map(|(raw, password)| {
-                let uuid = uuid::Uuid::parse_str(raw).map_err(|err| {
-                    ServerError::Invalid(format!("invalid tuic user uuid {raw:?}: {err}"))
-                })?;
+                let uuid = uuid::Uuid::parse_str(raw)
+                    .map_err(|_| ServerError::Invalid("invalid tuic user uuid".to_owned()))?;
                 Ok((
                     *uuid.as_bytes(),
                     (password.clone(), Arc::from(uuid.to_string())),
@@ -105,7 +104,7 @@ impl Tuic {
             },
             max_packet: frame - overhead,
             config: Arc::new(config),
-            _certs: tls.certs,
+            _cert_watches: tls.watches,
         })
     }
 
@@ -497,14 +496,14 @@ mod tests {
     use bytes::Bytes;
     use concord_common::{PacketSession, Tasks};
     use concord_config::listener::TuicServer;
-    use concord_quic::SessionLimits;
     use indexmap::IndexMap;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
     use super::super::packets::UDP_IDLE;
     use super::super::quic_testing::{
-        Flows, Running, client_endpoint, close_and_drain, close_code, tls_setup, unnamed_tls,
+        Flows, Running, client_endpoint, close_and_drain, close_code, inbound_cx, tls_setup,
+        unnamed_tls,
     };
     use super::*;
     use crate::util::lock;
@@ -940,12 +939,9 @@ mod tests {
     async fn idle_udp_association_expires_and_frees_slot_and_writer() {
         let running = running();
         let conn = running.connect(b"h3").await;
-        let sessions = Sessions::<Address>::new(SessionLimits {
-            max_sessions: 1,
-            ..SessionLimits::default()
-        });
+        let sessions = Sessions::<Address>::default();
         let (_, inbox) = sessions.register(|_| Some(5)).unwrap();
-        assert!(sessions.register(|_| Some(6)).is_none());
+        assert!(sessions.register(|_| Some(5)).is_none());
 
         let tracker = TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
@@ -1257,12 +1253,7 @@ mod tests {
             .expect("endpoint should queue incoming")
             .expect("endpoint should stay open");
         let flows = Arc::new(Flows::default());
-        let cx = Arc::new(InboundCx {
-            name: "tuic-reload".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: crate::testing::test_tasks(),
-        });
+        let cx = inbound_cx(flows.clone());
         let peer = Peer {
             src: incoming.remote_address(),
             local: addr,

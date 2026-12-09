@@ -1,85 +1,51 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
 
 use super::HomeDir;
-use super::framed::{CommitMode, CommitOutcome, FramedLog, HomeLogStorage};
 
 type Values = HashMap<String, String>;
 
 struct State {
     values: Values,
     size: usize,
-    changed_key_bytes: usize,
-    // None requires a snapshot, including after an uncertain write.
-    changed: Option<HashSet<String>>,
+    dirty: bool,
 }
 
-/// A private snapshot of string pairs followed by patches (a JSON null removes the key).
+/// A map of string pairs kept as one private JSON file.
 pub struct StringMapFile {
     home: Arc<HomeDir>,
-    log: Mutex<FramedLog>,
+    // Held from the copy of the values to the rename, so the copy that lands last is the newest.
+    target: Mutex<PathBuf>,
     state: Mutex<State>,
     limit: usize,
 }
 
 impl StringMapFile {
-    pub fn open(home: Arc<HomeDir>, name: &str, magic: [u8; 4], limit: usize) -> io::Result<Self> {
-        let mut log = FramedLog::new(name, magic);
-        let mut values = Values::new();
-        let mut legacy = None;
-        let loaded = log.restore(
-            &HomeLogStorage::private(&home),
-            |frames| {
-                let (first, patches) = frames.split_first()?;
-                values = serde_json::from_slice(first).ok()?;
-                let mut consumed = 1;
-                for frame in patches {
-                    let Ok(patch) =
-                        serde_json::from_slice::<HashMap<String, Option<String>>>(frame)
-                    else {
-                        break;
-                    };
-                    for (key, value) in patch {
-                        match value {
-                            Some(value) => {
-                                values.insert(key, value);
-                            }
-                            None => {
-                                values.remove(&key);
-                            }
-                        }
-                    }
-                    consumed += 1;
-                }
-                Some(consumed)
-            },
-            |bytes| {
-                legacy = serde_json::from_slice(bytes).ok();
-                legacy.is_some()
-            },
-        );
-        match loaded {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("invalid string map in {name}, starting empty"),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+    pub fn open(home: Arc<HomeDir>, name: &str, limit: usize) -> io::Result<Self> {
+        let target = home.join(name);
+        let values: Values = match home.read(&target) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                tracing::warn!("invalid string map in {name}, starting empty");
+                Values::new()
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Values::new(),
             Err(err) => return Err(err),
-        }
-        let values = legacy.unwrap_or(values);
+        };
         let size = values
             .iter()
             .map(|(key, value)| key.len() + value.len())
             .sum();
         Ok(Self {
             home,
-            log: Mutex::new(log),
+            target: Mutex::new(target),
             state: Mutex::new(State {
                 values,
                 size,
-                changed_key_bytes: 0,
-                changed: Some(HashSet::new()),
+                dirty: false,
             }),
             limit,
         })
@@ -114,56 +80,29 @@ impl StringMapFile {
             }
         }
         state.size = size;
-        if let Some(changed) = &mut state.changed
-            && changed.insert(key.to_owned())
-        {
-            let count = changed.len();
-            state.changed_key_bytes += key.len();
-            if count > state.values.len() || state.changed_key_bytes > size {
-                state.changed = None;
-            }
-        }
+        state.dirty = true;
         true
     }
 
     pub fn dirty(&self) -> bool {
-        !lock(&self.state)
-            .changed
-            .as_ref()
-            .is_some_and(HashSet::is_empty)
+        lock(&self.state).dirty
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        let mut log = lock(&self.log);
-        let outcome = log.commit(
-            CommitMode::Coalesced,
-            self.dirty(),
-            &HomeLogStorage::private(&self.home),
-            || {
-                let mut state = lock(&self.state);
-                let keys = std::mem::take(state.changed.as_mut()?);
-                state.changed_key_bytes = 0;
-                let patch: HashMap<_, _> = keys
-                    .iter()
-                    .map(|key| (key, state.values.get(key)))
-                    .collect();
-                Some(((), serde_json::to_vec(&patch).expect("strings serialize")))
-            },
-            || {
-                let mut state = lock(&self.state);
-                state.changed = Some(HashSet::new());
-                state.changed_key_bytes = 0;
-                (
-                    (),
-                    serde_json::to_vec(&state.values).expect("strings serialize"),
-                )
-            },
-        );
-        if let CommitOutcome::Failed(err) = outcome {
-            lock(&self.state).changed = None;
-            return Err(err);
+        let target = lock(&self.target);
+        let bytes = {
+            let mut state = lock(&self.state);
+            if !state.dirty {
+                return Ok(());
+            }
+            state.dirty = false;
+            serde_json::to_vec(&state.values).expect("strings serialize")
+        };
+        let written = self.home.write_private(&*target, &bytes);
+        if written.is_err() {
+            lock(&self.state).dirty = true;
         }
-        Ok(())
+        written
     }
 }
 
@@ -171,11 +110,14 @@ impl StringMapFile {
 mod tests {
     use super::*;
 
+    fn open(home: &Arc<HomeDir>) -> StringMapFile {
+        StringMapFile::open(home.clone(), "map", 1024).unwrap()
+    }
+
     #[test]
     fn same_value_keeps_the_previous_dirty_state() {
         let dir = tempfile::tempdir().unwrap();
-        let file =
-            StringMapFile::open(Arc::new(HomeDir::new(dir.path())), "map", *b"MAP1", 64).unwrap();
+        let file = open(&Arc::new(HomeDir::new(dir.path())));
         assert!(file.update("k", Some("v")));
         assert!(file.update("k", Some("v")));
         assert!(file.dirty());
@@ -185,18 +127,31 @@ mod tests {
     }
 
     #[test]
-    fn an_unsuccessful_append_retries_the_latest_values_as_a_snapshot() {
+    fn a_failed_write_is_retried_with_the_latest_values() {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
-        let open = || StringMapFile::open(home.clone(), "map", *b"MAP1", 1024).unwrap();
-        let file = open();
-        assert!(file.update("seed", Some(&"x".repeat(128))));
-        file.flush().unwrap();
+        let file = open(&home);
         assert!(file.update("a", Some("one")));
-        std::fs::remove_file(dir.path().join("map")).unwrap();
+        std::fs::create_dir(dir.path().join("map")).unwrap();
         assert!(file.flush().is_err());
+        assert!(file.dirty());
         assert!(file.update("a", Some("two")));
+        std::fs::remove_dir(dir.path().join("map")).unwrap();
         file.flush().unwrap();
-        assert_eq!(open().entries(), file.entries());
+        assert_eq!(open(&home).entries(), file.entries());
+    }
+
+    #[test]
+    fn a_cut_or_framed_file_opens_empty_and_is_replaced_by_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        for bytes in [&br#"{"a":"one"#[..], b"CMS1\x02\0\0\0\0\0\0\0{}"] {
+            std::fs::write(dir.path().join("map"), bytes).unwrap();
+            let file = open(&home);
+            assert!(file.entries().is_empty());
+            assert!(file.update("b", Some("two")));
+            file.flush().unwrap();
+            assert_eq!(open(&home).entries(), file.entries());
+        }
     }
 }

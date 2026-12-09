@@ -235,21 +235,10 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &str {
         .unwrap_or("")
 }
 
-#[derive(Debug)]
-struct MmdbMessage(String);
-
-impl fmt::Display for MmdbMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for MmdbMessage {}
-
 pub(super) fn invalid(file: super::GeoFile, message: String) -> GeoError {
     GeoError::InvalidMmdb {
         file,
-        source: std::sync::Arc::new(MmdbMessage(message)),
+        source: std::sync::Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(message)),
     }
 }
 

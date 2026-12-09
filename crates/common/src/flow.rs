@@ -28,16 +28,19 @@ pub trait FlowHandler: Send + Sync + 'static {
         round();
     }
 
-    /// Opens an explicit UDP association handle whose flows and sessions are torn down
-    /// immediately on [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
+    /// Opens an explicit UDP association handle whose flows and sessions end on
+    /// [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
     fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
         None
     }
 }
 
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
-/// ASSOCIATE). Closing it synchronously revokes admission for new work and signals active
-/// flows and outbound sessions to stop.
+/// ASSOCIATE). Every flow handed to it carries a `conn` that is this association's alone.
+///
+/// Closing or dropping it refuses further packets and starts no further send or reply write. It
+/// waits for nothing, so it is safe from any callback; work another thread is already running
+/// may finish, and the sessions, their connection events included, end shortly after.
 pub trait UdpAssoc: Send + Sync + 'static {
     fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
     fn close(&self);
@@ -70,8 +73,6 @@ pub trait UdpReply: Send + Sync + 'static {
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.
     /// `Err` gives `source` back for the session to receive itself.
-    ///
-    /// Implementations must not synchronously close the owning [`UdpAssoc`] during `adopt`.
     fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
         Err(source)
     }
@@ -113,8 +114,15 @@ pub enum Replies {
     Ended,
 }
 
+/// Where a [`ReplySource`] puts what it receives. Past its [`room`](Self::room), a source reads
+/// a datagram only once [`fits`](Self::fits) says its length does, so one that does not stays
+/// queued in its socket.
 pub trait ReplyOut {
-    fn room(&self) -> usize;
+    /// How many datagrams it takes without asking their lengths.
+    fn room(&mut self) -> usize;
+
+    /// Whether it holds room for one more datagram of `len` bytes.
+    fn fits(&mut self, len: usize) -> bool;
 
     /// `from` is the address the application sent to. An error of kind `BrokenPipe` means
     /// the client is gone; any other loses this datagram only.

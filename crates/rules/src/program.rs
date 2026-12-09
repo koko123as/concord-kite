@@ -249,7 +249,7 @@ pub struct RouteProgram {
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
     pub(crate) url_set: UrlSet,
-    pub(crate) pass_target: Option<u16>,
+    pub(crate) pass_target: Option<u32>,
     pub(crate) stats_active: AtomicBool,
     pub(crate) stats: ArcSwapOption<RuleStats>,
     pub(crate) stats_toggle: Mutex<()>,
@@ -296,10 +296,6 @@ impl RouteProgram {
             self.stats_active.store(false, Ordering::Release);
             self.stats.swap(None).is_some_and(|old| old.has_disabled())
         }
-    }
-
-    pub fn stats_enabled(&self) -> bool {
-        self.stats_active.load(Ordering::Relaxed)
     }
 
     /// Toggles temporary disable state for top-level rules by index. Out-of-range indices
@@ -368,6 +364,14 @@ impl RouteProgram {
         }
     }
 
+    /// `rule_at`'s `type_name`, without a copy for each caller.
+    pub fn shared_type_name(&self, rule: RuleRef) -> Arc<str> {
+        self.progs
+            .get(rule.1 as usize)
+            .and_then(|p| p.table.kind(rule.0))
+            .map_or_else(|| Arc::from("Unknown"), RuleKind::shared_name)
+    }
+
     /// The main list in match order, each rule with its target.
     pub fn rules(&self) -> impl Iterator<Item = (RuleInfo<'_>, &str)> {
         let main = self.progs.first();
@@ -395,8 +399,8 @@ impl RouteProgram {
                 .map_or(0, RuleStats::heap_bytes)
     }
 
-    pub(crate) fn target_name(&self, id: u16) -> &str {
-        self.targets.get(usize::from(id)).map_or("", |t| &**t)
+    pub(crate) fn target_name(&self, id: u32) -> &str {
+        self.targets.get(id as usize).map_or("", |t| &**t)
     }
 
     pub(crate) fn script_name(&self, id: u32) -> &str {

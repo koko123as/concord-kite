@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod h2mux;
 mod inbox;
 mod padding;
@@ -149,10 +151,6 @@ pub struct SingMuxClient {
     dial_gate: tokio::sync::Mutex<()>,
     pool: Mutex<SessionPool>,
     tasks: Tasks,
-    #[cfg(test)]
-    pool_locks: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    dial_gate_locks: std::sync::atomic::AtomicUsize,
 }
 
 impl SingMuxClient {
@@ -169,19 +167,10 @@ impl SingMuxClient {
             dial_gate: tokio::sync::Mutex::new(()),
             pool: Mutex::new(SessionPool::default()),
             tasks,
-            #[cfg(test)]
-            pool_locks: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            dial_gate_locks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    pub async fn connect_tcp(&self, destination: &Address) -> io::Result<BoxStream> {
-        self.connect_tcp_with(destination, &crate::DialScope::default())
-            .await
-    }
-
-    pub async fn connect_tcp_with(
+    pub async fn connect_tcp(
         &self,
         destination: &Address,
         scope: &crate::DialScope,
@@ -196,8 +185,12 @@ impl SingMuxClient {
     }
 
     /// A UDP flow to one fixed destination: each packet is a 2-byte length and its payload.
-    pub async fn connect_udp(&self, destination: &Address) -> io::Result<BoxStream> {
-        let (stream, keep) = self.open_stream(&crate::DialScope::default()).await?;
+    pub async fn connect_udp(
+        &self,
+        destination: &Address,
+        scope: &crate::DialScope,
+    ) -> io::Result<BoxStream> {
+        let (stream, keep) = self.open_stream(scope).await?;
         Ok(Box::new(client_stream_with_guard(
             stream,
             MuxStreamKind::Udp,
@@ -207,12 +200,7 @@ impl SingMuxClient {
     }
 
     /// A UDP socket whose every packet is a SOCKS address, a 2-byte length and its payload.
-    pub async fn listen_packet(&self, first: Option<&Address>) -> io::Result<BoxStream> {
-        self.listen_packet_with(first, &crate::DialScope::default())
-            .await
-    }
-
-    pub async fn listen_packet_with(
+    pub async fn listen_packet(
         &self,
         first: Option<&Address>,
         scope: &crate::DialScope,
@@ -225,11 +213,6 @@ impl SingMuxClient {
             &destination,
             keep,
         )?))
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn pooled_sessions(&self) -> usize {
-        lock(&self.pool).sessions.len()
     }
 
     /// Synchronously advances the pool generation and closes every currently pooled session
@@ -267,12 +250,6 @@ impl SingMuxClient {
             let (session, guard) = match self.offer(scope).await {
                 Ok(picked) => picked,
                 Err(err) => {
-                    if matches!(
-                        concord_common::CoreError::of(&err),
-                        Some(concord_common::CoreError::BarredNode(_))
-                    ) {
-                        return Err(err);
-                    }
                     last = err;
                     continue;
                 }
@@ -306,41 +283,29 @@ impl SingMuxClient {
     }
 
     fn try_pick_reusable(&self) -> PoolPick {
-        #[cfg(test)]
-        self.pool_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (pick, closed) = {
-            let mut pool = lock(&self.pool);
-            let mut closed = Vec::new();
-            pool.sessions.retain(|session| {
-                if session.is_closed() {
-                    closed.push(session.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            let chosen = if self.opts.brutal.is_some() {
-                pool.sessions
-                    .iter()
-                    .find(|session| session.can_take_new_request())
-                    .cloned()
-            } else {
-                self.pick_reusable_locked(&pool.sessions)
-            };
-            let pick = match chosen {
-                Some(session) => {
-                    let guard = session.reserve();
-                    PoolPick::Reuse(session, guard)
-                }
-                None => PoolPick::NeedDial(pool.epoch),
-            };
-            (pick, closed)
+        let mut pool = lock(&self.pool);
+        pool.sessions.retain(|session| {
+            let closed = session.is_closed();
+            if closed {
+                session.close();
+            }
+            !closed
+        });
+        let chosen = if self.opts.brutal.is_some() {
+            pool.sessions
+                .iter()
+                .find(|session| session.can_take_new_request())
+                .cloned()
+        } else {
+            self.pick_reusable_locked(&pool.sessions)
         };
-        for session in closed {
-            session.close();
+        match chosen {
+            Some(session) => {
+                let guard = session.reserve();
+                PoolPick::Reuse(session, guard)
+            }
+            None => PoolPick::NeedDial(pool.epoch),
         }
-        pick
     }
 
     async fn offer(
@@ -350,9 +315,6 @@ impl SingMuxClient {
         if let PoolPick::Reuse(session, guard) = self.try_pick_reusable() {
             return Ok((session, guard));
         }
-        #[cfg(test)]
-        self.dial_gate_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _dial = self.dial_gate.lock().await;
         let dial_epoch = match self.try_pick_reusable() {
             PoolPick::Reuse(session, guard) => return Ok((session, guard)),
@@ -361,9 +323,6 @@ impl SingMuxClient {
         let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session(scope))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        #[cfg(test)]
-        self.pool_locks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut pool = lock(&self.pool);
         if pool.epoch != dial_epoch {
             drop(pool);
@@ -406,7 +365,7 @@ impl SingMuxClient {
     }
 }
 
-const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
+pub const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
 
 async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Result<u64> {
     let stream = session.open().await?;

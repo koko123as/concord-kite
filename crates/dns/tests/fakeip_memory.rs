@@ -7,8 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use concord_config::net::IpCidr;
-use concord_dns::{CACHE_MAGIC, FakeIpPool};
-use concord_platform::framed::encode_compacted;
+use concord_dns::FakeIpPool;
 
 const FULL_STORED_ENTRIES: usize = 1 << 16;
 
@@ -53,30 +52,29 @@ fn measure_pool(label: &str, cidr: &str) -> (usize, usize, usize) {
         let _ = pool.lookup(&host);
         inserted += 1;
     }
-    let peak = LIVE.load(Ordering::SeqCst).saturating_sub(before);
-    pool.mark_saved(pool.version());
     let steady = LIVE.load(Ordering::SeqCst).saturating_sub(before);
-    let (_, payload) = pool.pending_snapshot();
-    let compacted_bytes = encode_compacted(CACHE_MAGIC, &payload).unwrap().len();
+    let (_, snapshot) = pool.pending().unwrap();
+    let writing = LIVE.load(Ordering::SeqCst).saturating_sub(before);
     println!(
         "{label}: {inserted} lookups, steady={steady} B ({:.2} MiB, {:.1} B/entry), \
-         peak_with_pending_deltas={peak} B ({:.2} MiB), cfi2_snapshot={compacted_bytes} B",
+         with_the_snapshot_to_write={writing} B ({:.2} MiB), snapshot={} B",
         steady as f64 / (1024.0 * 1024.0),
         steady as f64 / inserted as f64,
-        peak as f64 / (1024.0 * 1024.0),
+        writing as f64 / (1024.0 * 1024.0),
+        snapshot.len(),
     );
     drop(pool);
-    (inserted, steady, peak)
+    (inserted, steady, writing)
 }
 
 #[test]
 fn stored_fake_ip_pool_memory_is_bounded() {
-    let (v4_n, v4_steady, v4_peak) = measure_pool("v4-65536", "198.18.0.1/15");
-    let (v6_n, v6_steady, v6_peak) = measure_pool("v6-65536", "fdfe:dcba:9876::1/64");
+    let (v4_n, v4_steady, v4_writing) = measure_pool("v4-65536", "198.18.0.1/15");
+    let (v6_n, v6_steady, v6_writing) = measure_pool("v6-65536", "fdfe:dcba:9876::1/64");
     assert_eq!(v4_n, FULL_STORED_ENTRIES);
     assert_eq!(v6_n, FULL_STORED_ENTRIES);
     assert!(v4_steady < 32 * 1024 * 1024, "v4 steady={v4_steady}");
     assert!(v6_steady < 32 * 1024 * 1024, "v6 steady={v6_steady}");
-    assert!(v4_peak < 40 * 1024 * 1024, "v4 peak={v4_peak}");
-    assert!(v6_peak < 40 * 1024 * 1024, "v6 peak={v6_peak}");
+    assert!(v4_writing < 40 * 1024 * 1024, "v4 writing={v4_writing}");
+    assert!(v6_writing < 40 * 1024 * 1024, "v6 writing={v6_writing}");
 }

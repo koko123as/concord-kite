@@ -319,6 +319,12 @@ impl concord_platform::Platform for Pressured {
 
 pub struct NoDialerImpl;
 
+impl UpstreamTunnel for NoDialerImpl {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
+    }
+}
+
 #[async_trait::async_trait]
 impl UpstreamDialer for NoDialerImpl {
     fn knows(&self, _via: &str) -> bool {
@@ -347,6 +353,12 @@ pub struct NodeDialer {
     pub server: SocketAddr,
     pub own_server: Option<&'static str>,
     pub resolver: OnceLock<Weak<Resolver>>,
+}
+
+impl UpstreamTunnel for NodeDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -413,6 +425,12 @@ impl HostResolver for NoNames {
         Err(std::io::Error::other(format!(
             "no lookup of {host} in tests"
         )))
+    }
+}
+
+impl UpstreamTunnel for UdpDialer {
+    fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+        self
     }
 }
 
@@ -493,10 +511,15 @@ fn quic_server_config(alpn: &[u8]) -> quinn::ServerConfig {
 
 /// DNS over HTTP/3: GET `?dns=` answered with `application/dns-message`.
 pub async fn serve_h3(handler: Handler) -> Server {
+    serve_h3_with(handler, quinn::TransportConfig::default()).await
+}
+
+pub async fn serve_h3_with(handler: Handler, transport: quinn::TransportConfig) -> Server {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let endpoint =
-        quinn::Endpoint::server(quic_server_config(b"h3"), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut config = quic_server_config(b"h3");
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = endpoint.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);

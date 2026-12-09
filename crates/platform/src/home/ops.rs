@@ -1,4 +1,3 @@
-use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -20,7 +19,14 @@ pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
 
 #[cfg(unix)]
 pub(super) fn sync_parent_dir(parent: &Path) -> io::Result<()> {
-    match File::open(parent)?.sync_all() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Without O_DIRECTORY a FIFO here would block until a writer opens it.
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)?;
+    match dir.sync_all() {
         Err(err) if is_unsupported_dir_sync(&err) => Ok(()),
         other => other,
     }
@@ -32,130 +38,74 @@ pub(super) fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
 }
 
 impl HomeDir {
-    /// Syncs a directory's metadata so recent creations and renames inside it become durable.
-    ///
-    /// On Unix backends this opens the directory and calls `fsync`/`sync_all`, treating
-    /// filesystem-reported unsupported errors (`EINVAL`/`ENOTSUP`/`EOPNOTSUPP`) as a no-op.
-    /// On non-Unix platforms (such as Windows) directory handles are not fsynced here; those
-    /// platforms only guarantee file-level `sync_all` durability rather than cross-power-loss
-    /// directory entry persistence.
-    pub fn sync_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => sync_parent_dir(&confined),
-            #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => secure::sync_dir_path(&base, &names),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => {
-                win_secure::sync_dir_path(&base, &names, guard)
-            }
-        }
-    }
-
-    /// Creates a brand-new confined private regular file (`0o600` on Unix) without overwriting.
-    pub fn create_new_file(&self, path: impl AsRef<Path>) -> io::Result<File> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => {
-                if let Some(parent) = confined.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                opts.open(confined)
-            }
-            #[cfg(unix)]
-            Resolved::Unix { base, names, owner } => secure::create_new_file(&base, &names, *owner),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => {
-                win_secure::create_new_file(&base, &names, guard)
-            }
-        }
-    }
-
     /// Returns `true` only when `path` is a regular file (never following symlinks, rejecting
     /// directories, FIFOs, sockets, and hard-linked files on elevated backends).
     pub fn is_regular_file(&self, path: impl AsRef<Path>) -> io::Result<bool> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => match std::fs::symlink_metadata(&confined) {
-                Ok(meta) => Ok(meta.file_type().is_file()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(err),
-            },
+        let opened = match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                return match std::fs::symlink_metadata(&confined) {
+                    Ok(meta) => Ok(meta.file_type().is_file()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(err) => Err(err),
+                };
+            }
             #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => match secure::open_read_entry(&base, &names) {
-                Ok(super::HomeEntry::File { .. }) => Ok(true),
-                Ok(super::HomeEntry::Dir(_)) => Ok(false),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    Ok(false)
-                }
-                Err(err) => Err(err),
-            },
+            Resolved::Unix { base, names, .. } => secure::open_read_entry(base, &names),
             #[cfg(windows)]
             Resolved::Windows { base, names, guard } => {
-                match win_secure::open_read_entry(&base, &names, guard) {
-                    Ok(super::HomeEntry::File { .. }) => Ok(true),
-                    Ok(super::HomeEntry::Dir(_)) => Ok(false),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        Ok(false)
-                    }
-                    Err(err) => Err(err),
-                }
+                win_secure::open_read_entry(&base, &names, guard)
             }
+        };
+        match opened {
+            Ok(super::HomeEntry::File { .. }) => Ok(true),
+            Ok(super::HomeEntry::Dir(_)) => Ok(false),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
         }
     }
+}
 
-    /// Atomically renames a confined regular file to another confined path inside this home.
-    pub fn rename_file(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-        let from_resolved = self.resolve(from)?;
-        let to_resolved = self.resolve(to)?;
-        match (from_resolved, to_resolved) {
-            (Resolved::Plain(from), Resolved::Plain(to)) => {
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::rename(from, to)
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::super::{Backend, HomeDir};
+
+    #[test]
+    fn only_a_regular_file_of_one_link_counts_when_elevated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+        std::fs::write(dir.path().join("linked"), b"x").unwrap();
+        std::fs::hard_link(dir.path().join("linked"), dir.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("file"), dir.path().join("soft")).unwrap();
+        let owner = std::fs::metadata(dir.path()).unwrap();
+
+        for (home, linked) in [
+            (HomeDir::from_backend(dir.path(), |_| Backend::Plain), true),
+            (
+                HomeDir::with_owner(dir.path(), owner.uid(), owner.gid()),
+                false,
+            ),
+        ] {
+            for (name, expected) in [
+                ("file", true),
+                ("dir", false),
+                ("missing", false),
+                ("alias", linked),
+            ] {
+                assert_eq!(home.is_regular_file(name).unwrap(), expected, "{name}");
             }
-            #[cfg(unix)]
-            (
-                Resolved::Unix {
-                    base: from_base,
-                    names: from_names,
-                    owner,
-                },
-                Resolved::Unix {
-                    base: to_base,
-                    names: to_names,
-                    ..
-                },
-            ) => secure::rename_file(&from_base, &from_names, &to_base, &to_names, *owner),
-            #[cfg(windows)]
-            (
-                Resolved::Windows {
-                    base: from_base,
-                    names: from_names,
-                    guard,
-                },
-                Resolved::Windows {
-                    base: to_base,
-                    names: to_names,
-                    ..
-                },
-            ) => win_secure::rename_file(&from_base, &from_names, &to_base, &to_names, guard),
-            _ => Err(io::Error::other("mismatched home backend")),
+            let err = home.is_regular_file("soft").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
     }
 }

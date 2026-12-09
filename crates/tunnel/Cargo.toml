@@ -11,6 +11,9 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+fuzzing = ["concord-common/fuzzing"]
+
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-dns = { workspace = true }
@@ -18,6 +21,7 @@ concord-group = { workspace = true }
 concord-net = { workspace = true }
 concord-platform = { workspace = true }
 concord-rules = { workspace = true }
+bytes = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
@@ -29,6 +33,7 @@ rand = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-config = { workspace = true }
 concord-test-support = { workspace = true }
 concord-tls = { workspace = true }

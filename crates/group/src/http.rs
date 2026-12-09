@@ -10,6 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -49,17 +50,12 @@ impl Target {
         let tls = match url.scheme() {
             "https" => true,
             "http" => false,
-            _ => {
-                return Err(HttpError::Url(format!(
-                    "{} scheme not Support",
-                    url.as_str()
-                )));
-            }
+            scheme => return Err(HttpError::Url(format!("{scheme} scheme not Support"))),
         };
         let host = url
             .host_str()
             .filter(|host| !host.is_empty())
-            .ok_or_else(|| HttpError::Url(format!("{} has no host", url.as_str())))?;
+            .ok_or_else(|| HttpError::Url("URL has no host".to_string()))?;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');
@@ -67,7 +63,7 @@ impl Target {
         }
         let port = url
             .port_or_known_default()
-            .ok_or_else(|| HttpError::Url(format!("{} scheme not Support", url.as_str())))?;
+            .ok_or_else(|| HttpError::Url("URL has no port".to_string()))?;
         Ok(Target {
             tls,
             host: host.trim_matches(['[', ']']).to_string(),
@@ -116,6 +112,7 @@ pub struct Streaming {
     pub headers: HeaderMap,
     body: Incoming,
     budget: ByteBudget,
+    _driver: Arc<AbortOnDropHandle<()>>,
 }
 
 impl Streaming {
@@ -138,6 +135,7 @@ impl Streaming {
 pub struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     target: Target,
+    _driver: Arc<AbortOnDropHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -147,7 +145,7 @@ pub struct TlsSettings {
 }
 
 /// Runs the TLS handshake when the target is `https`, then the HTTP one. The
-/// connection driver ends when the returned value is dropped.
+/// connection driver ends once the connection and every body it opened are dropped.
 pub async fn connect(
     io: BoxStream,
     target: &Target,
@@ -178,12 +176,13 @@ async fn handshake(io: BoxStream, target: &Target, tasks: &Tasks) -> Result<Conn
         .handshake(TokioIo::new(io))
         .await
         .map_err(protocol)?;
-    tasks.spawn(async move {
+    let driver = Arc::new(AbortOnDropHandle::new(tasks.spawn(async move {
         let _ = conn.await;
-    });
+    })));
     Ok(Connection {
         sender,
         target: target.clone(),
+        _driver: driver,
     })
 }
 
@@ -234,6 +233,7 @@ impl Connection {
             headers: parts.headers,
             body,
             budget: ByteBudget::new(limit),
+            _driver: Arc::clone(&self._driver),
         })
     }
 }
@@ -257,7 +257,12 @@ mod tests {
             "[::1]:8080"
         );
         assert_eq!(Target::parse("http://a.b").unwrap().path, "/");
-        assert!(Target::parse("ftp://a.b").is_err());
+        assert_eq!(
+            Target::parse("ftp://user:secret@a.b/c?token=t")
+                .unwrap_err()
+                .to_string(),
+            "ftp scheme not Support"
+        );
     }
 
     #[tokio::test]
@@ -434,5 +439,134 @@ mod tests {
                 .unwrap()
                 .origin()
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_connection_aborts_driver_stuck_in_poll_shutdown() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        struct StuckShutdown {
+            inner: tokio::io::DuplexStream,
+            dropped: Arc<Notify>,
+        }
+        impl Drop for StuckShutdown {
+            fn drop(&mut self) {
+                self.dropped.notify_one();
+            }
+        }
+        impl AsyncRead for StuckShutdown {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for StuckShutdown {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl concord_common::Stream for StuckShutdown {}
+
+        let tracker = TaskTracker::new();
+        let stop = CancellationToken::new();
+        let tasks = concord_common::Tasks::current(tracker.clone(), stop.clone());
+        let target = Target::parse("http://probe.test/slow").unwrap();
+
+        // 1. Timeout while waiting for response headers drops Connection and aborts driver.
+        let (client, server) = duplex(4096);
+        let dropped = Arc::new(Notify::new());
+        let mut conn = handshake(
+            Box::new(StuckShutdown {
+                inner: client,
+                dropped: dropped.clone(),
+            }),
+            &target,
+            &tasks,
+        )
+        .await
+        .unwrap();
+        let wait_drop = dropped.notified();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            conn.send(Method::GET, &[], Bytes::new(), 1024),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        drop(conn);
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait_drop)
+            .await
+            .expect("driver should abort and drop stream even when poll_shutdown is Pending");
+        drop(server);
+
+        // 2. The body keeps the driver alive after the connection drops; dropping it aborts.
+        let (client2, mut server2) = duplex(4096);
+        let dropped2 = Arc::new(Notify::new());
+        let (send_rest, rest) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server2.read(&mut buf).await;
+            let _ = server2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+                .await;
+            let _ = rest.await;
+            let _ = server2.write_all(&[b'x'; 96]).await;
+            futures_util::future::pending::<()>().await;
+        });
+        let mut conn2 = handshake(
+            Box::new(StuckShutdown {
+                inner: client2,
+                dropped: dropped2.clone(),
+            }),
+            &target,
+            &tasks,
+        )
+        .await
+        .unwrap();
+        let mut streaming = conn2
+            .open(Method::GET, &[], Bytes::new(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            streaming.chunk().await.unwrap().as_deref(),
+            Some(&b"part"[..])
+        );
+        let wait_drop2 = dropped2.notified();
+        drop(conn2);
+        send_rest.send(()).unwrap();
+        let after_drop = streaming.chunk().await.unwrap();
+        assert!(after_drop.is_some_and(|c| !c.is_empty()));
+        drop(streaming);
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait_drop2)
+            .await
+            .expect("mid-body drop should abort driver once Streaming drops");
+
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(1), tracker.wait())
+            .await
+            .expect("task tracker should drain without cancelling Tasks scope");
     }
 }

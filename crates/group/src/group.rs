@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,12 +7,13 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
-use concord_common::{CoreError, FlowMeta, OutboundKind};
+use concord_common::{CoreError, FlowMeta, OutboundKind, is_refused};
 use concord_config::filter::Matcher;
 use concord_platform::is_local_exhaustion;
 use indexmap::IndexMap;
 use tokio::time::Instant;
 
+use crate::TestUrl;
 use crate::check::Check;
 use crate::health::{HealthWatch, NodeHealth, StatusRanges};
 pub use crate::members::{Emptiness, Members};
@@ -79,7 +81,7 @@ impl Pick {
 pub(crate) struct GroupParts {
     pub name: Arc<str>,
     pub policy: Policy,
-    pub url: String,
+    pub url: TestUrl,
     pub expected_text: String,
     pub expected: StatusRanges,
     pub disable_udp: bool,
@@ -146,7 +148,7 @@ impl Group {
             )),
             _ => None,
         };
-        let group = Group {
+        let mut group = Group {
             members: ArcSwap::from_pointee(Members::empty(parts.uses.len())),
             next_members_id: AtomicU64::new(1),
             health_watch: HealthWatch::new(),
@@ -158,6 +160,10 @@ impl Group {
             smart,
         };
         group.members.store(Arc::new(group.compute()));
+        if group.parts.uses.is_empty() {
+            // `is_current` follows provider versions alone; another reason to recompute needs `own`.
+            group.parts.own = Vec::new();
+        }
         Arc::new(group)
     }
 
@@ -184,7 +190,7 @@ impl Group {
         &self.health
     }
 
-    pub fn url(&self) -> &str {
+    pub fn url(&self) -> &TestUrl {
         &self.parts.url
     }
 
@@ -440,7 +446,20 @@ impl Group {
         } else {
             None
         };
+        let nodes = self.shared_with_check(nodes);
         Members::new(id, nodes, ghosts, factors, versions, emptiness, watch)
+    }
+
+    fn shared_with_check(&self, nodes: Vec<Node>) -> Arc<[Node]> {
+        let checked = self.own_check().and_then(|check| check.static_list());
+        match checked {
+            Some(own)
+                if own.len() == nodes.len() && own.iter().zip(&nodes).all(|(a, b)| a.same(b)) =>
+            {
+                Arc::clone(own)
+            }
+            _ => nodes.into(),
+        }
     }
 
     fn join(&self, sections: Vec<(Option<Arc<str>>, Vec<Item>)>, has_own: bool) -> Vec<Item> {
@@ -472,20 +491,21 @@ impl Group {
         out
     }
 
-    /// The names the host lists: the members, or the empty fallback standing in
+    /// The members the host lists: the members, or the empty fallback standing in
     /// for none, or nothing when the group refuses.
+    pub(crate) fn listed<'a>(&self, members: &'a Members) -> Cow<'a, [Node]> {
+        match members.emptiness() {
+            Emptiness::NotEmpty => members.nodes().into(),
+            Emptiness::Fallback => vec![Node::Leaf(self.parts.empty_fallback.clone())].into(),
+            Emptiness::Quarantined => Vec::new().into(),
+        }
+    }
+
     pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
         #[cfg(test)]
         LISTING_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match members.emptiness() {
-            Emptiness::NotEmpty => members
-                .nodes()
-                .iter()
-                .map(|node| node.name().clone())
-                .collect(),
-            Emptiness::Fallback => vec![self.parts.empty_fallback.name().clone()],
-            Emptiness::Quarantined => Vec::new(),
-        }
+        let listed = self.listed(members);
+        listed.iter().map(|node| node.name().clone()).collect()
     }
 
     pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Pick {
@@ -598,7 +618,7 @@ impl Group {
 
     fn url_test_pick(&self, members: &Arc<Members>, tolerance: u16) -> Node {
         let shared = &self.parts.shared;
-        let url = self.parts.url.as_str();
+        let url = &self.parts.url;
         let members_id = members.id();
         let mut state = lock(&self.fast);
         let pin = shared.selections.get(&self.parts.name);
@@ -648,7 +668,7 @@ impl Group {
         previous: &mut Option<Node>,
         nodes: &[Node],
         pin: Option<&str>,
-        url: &str,
+        url: &TestUrl,
         tolerance: u16,
     ) -> Node {
         if let Some(pin) = pin
@@ -742,14 +762,14 @@ impl Group {
                     | OutboundKind::PassRule
             )
         }) || matches!(
-            CoreError::of(err),
+            CoreError::find(err),
             Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
         ) || is_local_exhaustion(err)
         {
             return false;
         }
         let mut fail = lock(&self.fail);
-        let refused = err.to_string().contains("connection refused");
+        let refused = is_refused(err);
         let trigger = if refused {
             true
         } else {

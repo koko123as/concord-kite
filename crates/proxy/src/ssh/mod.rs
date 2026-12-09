@@ -25,7 +25,7 @@ use russh::keys::{
 };
 use russh::{Preferred, SshId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
@@ -79,7 +79,6 @@ struct Ssh {
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
     session: SessionSlot<Handle<HostKeys>>,
-    connecting: Mutex<()>,
     tasks: Tasks,
 }
 
@@ -162,7 +161,6 @@ impl Ssh {
         self.session
             .offer(
                 cx,
-                &self.connecting,
                 |handle| !handle.is_closed(),
                 async |cx| self.establish(cx).await,
                 drop,
@@ -327,10 +325,9 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     let text = if opts.private_key.contains("PRIVATE KEY") {
         opts.private_key.clone()
     } else {
-        let bytes = ctx.read_file(&opts.private_key)?;
-        String::from_utf8(bytes).map_err(|err| {
-            BuildError::invalid(format!("ssh private-key {}: {err}", opts.private_key))
-        })?
+        let bytes = ctx.read_file("ssh private-key", &opts.private_key)?;
+        String::from_utf8(bytes)
+            .map_err(|err| BuildError::invalid(format!("ssh private-key: {err}")))?
     };
     let passphrase =
         (!opts.private_key_passphrase.is_empty()).then_some(opts.private_key_passphrase.as_str());
@@ -338,7 +335,13 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
     if let Some(rsa) = rsa_key::from_pem(&text, passphrase).map_err(invalid)? {
         return Ok(Key::Rsa(Box::new(rsa)));
     }
-    let key = decode_secret_key(&text, passphrase).map_err(|err| invalid(err.to_string()))?;
+    let key = decode_secret_key(&text, passphrase).map_err(|err| {
+        let reason = match err {
+            russh::keys::Error::KeyIsEncrypted => "the key is passphrase protected",
+            _ => "cannot decode the key",
+        };
+        invalid(reason.to_string())
+    })?;
     if let KeypairData::Rsa(pair) = key.key_data() {
         return RsaSigner::from_openssh(pair)
             .map(|signer| Key::Rsa(Box::new(signer)))
@@ -351,15 +354,14 @@ fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
     opts.host_key
         .iter()
         .map(|text| {
-            let key = PublicKey::from_openssh(text.trim())
-                .map_err(|err| BuildError::invalid(format!("parse host key: {err}")))?;
+            let invalid = || BuildError::invalid("parse host key: not an OpenSSH public key");
+            let key = PublicKey::from_openssh(text.trim()).map_err(|_| invalid())?;
             if key.algorithm().is_rsa() {
                 return Err(BuildError::unsupported(
                     "ssh RSA host keys are not implemented yet",
                 ));
             }
-            key.to_bytes()
-                .map_err(|err| BuildError::invalid(format!("parse host key: {err}")))
+            key.to_bytes().map_err(|_| invalid())
         })
         .collect()
 }
@@ -475,7 +477,6 @@ pub(crate) fn build(
         host_keys: host_keys(opts)?,
         config: Arc::new(config),
         session: SessionSlot::default(),
-        connecting: Mutex::new(()),
         tasks: ctx.tasks.clone(),
     }))
 }

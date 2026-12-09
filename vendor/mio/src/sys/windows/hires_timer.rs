@@ -18,7 +18,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::OVERLAPPED_ENTRY;
 
 use super::iocp::{CompletionPort, CompletionStatus};
-use super::{Event, Overlapped, TIMER_KEY};
+use super::overlapped::CALLBACK_KEY;
+use super::{Event, Overlapped};
 
 windows_link::link!("ntdll.dll" "system" fn NtCreateWaitCompletionPacket(
     handle: *mut HANDLE,
@@ -40,8 +41,10 @@ windows_link::link!("ntdll.dll" "system" fn NtCancelWaitCompletionPacket(
     remove_signaled: u8,
 ) -> NTSTATUS);
 
-/// tokio rounds its deadlines to whole milliseconds, so successive waits for the same timer ask for deadlines
-/// less than this apart; such a wait keeps the armed timer instead of paying three calls to re-arm it.
+/// A request-response loop waits again and again for the same tokio deadline, which each wait recomputes from
+/// a fresh clock read, so it lands microseconds from the armed one. A deadline no earlier than the armed one and
+/// less than this after it keeps the armed timer instead of paying three calls to re-arm it; a genuinely later
+/// deadline in the window ends one wait early, and the caller waits again.
 const REUSE: Duration = Duration::from_millis(1);
 
 #[derive(Debug)]
@@ -111,7 +114,7 @@ impl HiResTimer {
                 self.packet,
                 port.as_raw_handle() as HANDLE,
                 self.timer,
-                TIMER_KEY as *const c_void,
+                CALLBACK_KEY as *const c_void,
                 self.overlapped.as_ptr().cast(),
                 STATUS_SUCCESS,
                 0,

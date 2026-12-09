@@ -1,41 +1,26 @@
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES,
+    EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS,
+    EXT_SUPPORTED_VERSIONS, TLS13,
+};
+use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
 use concord_common::tls_wire::{
-    ClientHelloView, EXT_SERVER_NAME, HANDSHAKE_HEADER_LEN as MESSAGE_HEADER,
+    ClientHelloView, HANDSHAKE_HEADER_LEN as MESSAGE_HEADER,
     HANDSHAKE_TYPE_CLIENT_HELLO as CLIENT_HELLO, HandshakeHeader,
     MAX_HANDSHAKE_MESSAGE as MAX_HANDSHAKE, MAX_SESSION_ID_LEN, MAX_TLS_PLAINTEXT as MAX_PLAINTEXT,
-    RECORD_HEADER_LEN as HEADER, RECORD_TYPE_ALERT as CT_ALERT,
-    RECORD_TYPE_HANDSHAKE as CT_HANDSHAKE, RecordHeader, SNI_HOST_NAME as HOST_NAME,
-    ServerNameEntries, parse_key_share_entries,
+    RECORD_HEADER_LEN as HEADER, RECORD_TYPE_HANDSHAKE as CT_HANDSHAKE, RecordHeader,
+    SNI_HOST_NAME as HOST_NAME, ServerNameEntries, parse_key_share_entries,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::tls13::wire::{
-    CLOSE_NOTIFY, Cursor, SeenExtensions, parse_alpn_list, parse_psk_offer, u16_list_chunks,
-};
+use crate::tls13::wire::{Cursor, parse_alpn_list, parse_psk_offer, u16_list_chunks};
 
-/// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
-pub(super) const MAX_USELESS: usize = 16;
-const MAX_CIPHERTEXT: usize = 16_384 + 2048;
 const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
-const WARNING: u8 = 1;
-const READ_CHUNK: usize = 16_384;
 
-const EXT_SUPPORTED_GROUPS: u16 = 10;
-const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
-const EXT_ALPN: u16 = 16;
-const EXT_PRE_SHARED_KEY: u16 = 41;
-const EXT_EARLY_DATA: u16 = 42;
-const EXT_SUPPORTED_VERSIONS: u16 = 43;
-const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
-const EXT_KEY_SHARE: u16 = 51;
-const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 57;
-const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 const PSK_MODE_DHE: u8 = 1;
-/// RFC 8446 §4.2.11 `opaque PskBinderEntry<32..255>`.
-const MIN_PSK_BINDER: usize = 32;
-pub(super) const TLS13: u16 = 0x0304;
 
 pub(super) enum ReadHello {
     /// A complete TLS ClientHello handshake message, plus every raw byte read from the
@@ -59,100 +44,61 @@ pub(super) async fn read_client_hello<R: AsyncRead + Unpin + ?Sized>(
     let mut recorded = Vec::new();
     let mut pos = 0usize;
     let mut message = Vec::new();
-    let mut useless = 0usize;
 
-    loop {
-        let Some(header) = read_record_header(client, &mut recorded, pos).await? else {
-            return Ok(ReadHello::NotHello { recorded });
-        };
-        if header.version() >= FIRST_IMPOSSIBLE_VERSION || header.length > MAX_CIPHERTEXT {
-            return Ok(ReadHello::NotHello { recorded });
-        }
-        let record_end = pos + HEADER + header.length;
-        while recorded.len() < record_end {
-            if !read_more(client, &mut recorded).await? {
-                return Ok(ReadHello::NotHello { recorded });
-            }
-        }
-        let body = recorded.get(pos + HEADER..record_end).unwrap_or_default();
-        pos = record_end;
-        if body.len() > MAX_PLAINTEXT {
-            return Ok(ReadHello::NotHello { recorded });
-        }
-        match header.content_type {
-            CT_HANDSHAKE if !body.is_empty() => {
-                message.extend_from_slice(body);
-            }
-            CT_ALERT
-                if message.is_empty()
-                    && matches!(body, [WARNING, alert] if *alert != CLOSE_NOTIFY) =>
-            {
-                useless += 1;
-                if useless > MAX_USELESS {
-                    return Ok(ReadHello::NotHello { recorded });
-                }
-                continue;
-            }
-            _ => return Ok(ReadHello::NotHello { recorded }),
-        }
+    while let Some(end) = read_record(client, &mut recorded, pos).await? {
+        message.extend_from_slice(recorded.get(pos + HEADER..end).unwrap_or_default());
+        pos = end;
         let Ok((hs, _)) = HandshakeHeader::parse(&message) else {
             continue;
         };
         let total = hs.total_len();
-        if hs.handshake_type != CLIENT_HELLO || total > MESSAGE_HEADER + MAX_HANDSHAKE {
-            return Ok(ReadHello::NotHello { recorded });
+        if hs.handshake_type != CLIENT_HELLO
+            || total > MESSAGE_HEADER + MAX_HANDSHAKE
+            || message.len() > total
+        {
+            break;
         }
-        if message.len() < total {
-            continue;
+        if message.len() == total {
+            let rest = recorded.get(pos..).unwrap_or_default().to_vec();
+            return Ok(ReadHello::ClientHello {
+                message,
+                recorded,
+                rest,
+            });
         }
-        if message.len() != total {
-            return Ok(ReadHello::NotHello { recorded });
-        }
-        let rest = recorded.get(pos..).unwrap_or_default().to_vec();
-        return Ok(ReadHello::ClientHello {
-            message,
-            recorded,
-            rest,
-        });
     }
+    Ok(ReadHello::NotHello { recorded })
 }
 
-async fn read_record_header<R: AsyncRead + Unpin + ?Sized>(
+/// Reads until the handshake record at `pos` is whole and returns where it ends, or `None`
+/// once the bytes cannot be one. A wrong type or header is refused before its payload arrives,
+/// however the reads split it (`jls-tls` `conn.go:673-680`).
+async fn read_record<R: AsyncRead + Unpin + ?Sized>(
     client: &mut R,
     recorded: &mut Vec<u8>,
     pos: usize,
-) -> io::Result<Option<RecordHeader>> {
+) -> io::Result<Option<usize>> {
     loop {
         let rest = recorded.get(pos..).unwrap_or_default();
-        // `jls-tls` `conn.go:673-680` refuses a record that is neither Handshake nor Alert
-        // before awaiting its payload; Concord decides on byte 0 alone, before the header is
-        // complete.
-        if rest
-            .first()
-            .is_some_and(|&byte0| !matches!(byte0, CT_HANDSHAKE | CT_ALERT))
-        {
+        if rest.first().is_some_and(|&kind| kind != CT_HANDSHAKE) {
             return Ok(None);
         }
         if let Ok((header, _)) = RecordHeader::parse(rest) {
-            return Ok(Some(header));
+            if header.version() >= FIRST_IMPOSSIBLE_VERSION
+                || !(1..=MAX_PLAINTEXT).contains(&header.length)
+            {
+                return Ok(None);
+            }
+            let end = pos + HEADER + header.length;
+            if recorded.len() >= end {
+                return Ok(Some(end));
+            }
         }
-        if !read_more(client, recorded).await? {
+        recorded.reserve(MAX_PLAINTEXT);
+        if client.read_buf(recorded).await? == 0 {
             return Ok(None);
         }
     }
-}
-
-async fn read_more<R: AsyncRead + Unpin + ?Sized>(
-    client: &mut R,
-    recorded: &mut Vec<u8>,
-) -> io::Result<bool> {
-    let mut buf = [0u8; READ_CHUNK];
-    let n = client.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(false);
-    }
-    recorded.extend_from_slice(buf.get(..n).unwrap_or_default());
-    Ok(true)
 }
 
 pub(super) struct ParsedClientHello<'a> {
@@ -164,12 +110,10 @@ pub(super) struct ParsedClientHello<'a> {
     pub(super) supported_groups: Vec<u16>,
     pub(super) signature_algorithms: Vec<u16>,
     pub(super) alpn: Vec<&'a [u8]>,
-    pub(super) supported_versions: Vec<u16>,
+    pub(super) offers_tls13: bool,
     pub(super) psk_dhe_ke: bool,
     pub(super) key_shares: Vec<(u16, &'a [u8])>,
-    pub(super) early_data: bool,
     pub(super) quic_transport_parameters: Option<&'a [u8]>,
-    pub(super) renegotiation_info_non_empty: bool,
     pub(super) psk_binder_ranges: Vec<Range<usize>>,
 }
 
@@ -200,24 +144,22 @@ impl<'a> ParsedClientHello<'a> {
             supported_groups: Vec::new(),
             signature_algorithms: Vec::new(),
             alpn: Vec::new(),
-            supported_versions: Vec::new(),
+            offers_tls13: false,
             psk_dhe_ke: false,
             key_shares: Vec::new(),
-            early_data: false,
             quic_transport_parameters: None,
-            renegotiation_info_non_empty: false,
             psk_binder_ranges: Vec::new(),
         };
 
         let base_ptr = message.as_ptr() as usize;
         let mut exts = view.extensions();
-        let mut seen = SeenExtensions::default();
+        let mut seen = HashSet::new();
         while let Some(ext) = exts.next() {
             let (kind, data) = ext.ok()?;
             if !seen.insert(kind) {
                 return None;
             }
-            parsed.parse_extension(kind, data, exts.is_empty(), base_ptr, message.len())?;
+            parsed.parse_extension(kind, data, exts.is_empty(), base_ptr)?;
         }
         Some(parsed)
     }
@@ -228,29 +170,13 @@ impl<'a> ParsedClientHello<'a> {
         data: &'a [u8],
         is_last: bool,
         base_ptr: usize,
-        message_len: usize,
     ) -> Option<()> {
         match kind {
             EXT_SERVER_NAME => {
-                let list = ServerNameEntries::parse_exact(data).ok()?;
-                if list.is_empty() {
-                    return None;
-                }
-                for entry in list {
-                    let (name_type, name_bytes) = entry.ok()?;
-                    if name_bytes.is_empty() {
-                        return None;
-                    }
-                    if name_type == HOST_NAME {
-                        if self.server_name.is_some() {
-                            return None;
-                        }
-                        let name = std::str::from_utf8(name_bytes).ok()?;
-                        // `jls-tls` `handshake_messages.go:498-501`: reject trailing dot.
-                        if name.ends_with('.') {
-                            return None;
-                        }
-                        self.server_name = Some(name.to_owned());
+                for entry in ServerNameEntries::parse_exact(data).ok()? {
+                    let (name_type, name) = entry.ok()?;
+                    if name_type == HOST_NAME && self.server_name.is_none() {
+                        self.server_name = Some(std::str::from_utf8(name).ok()?.to_owned());
                     }
                 }
             }
@@ -267,9 +193,7 @@ impl<'a> ParsedClientHello<'a> {
                 if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                     return None;
                 }
-                for &[hi, lo] in list.as_chunks::<2>().0 {
-                    self.supported_versions.push(u16::from_be_bytes([hi, lo]));
-                }
+                self.offers_tls13 = list.as_chunks::<2>().0.contains(&TLS13.to_be_bytes());
             }
             EXT_PSK_KEY_EXCHANGE_MODES => {
                 let mut ext = Cursor::new(data);
@@ -288,65 +212,28 @@ impl<'a> ParsedClientHello<'a> {
                     self.key_shares.push((group, key));
                 }
             }
-            EXT_EARLY_DATA => {
-                if !data.is_empty() {
-                    return None;
-                }
-                self.early_data = true;
-            }
             EXT_QUIC_TRANSPORT_PARAMETERS => {
                 self.quic_transport_parameters = Some(data);
-            }
-            EXT_RENEGOTIATION_INFO => {
-                let mut ext = Cursor::new(data);
-                let info = ext.try_vec8()?;
-                if !ext.is_empty() {
-                    return None;
-                }
-                if !info.is_empty() {
-                    self.renegotiation_info_non_empty = true;
-                }
             }
             EXT_PRE_SHARED_KEY => {
                 if !is_last {
                     return None;
                 }
-                self.parse_psk_binders(data, base_ptr, message_len)?;
+                self.parse_psk_binders(data, base_ptr)?;
             }
             _ => {}
         }
         Some(())
     }
 
-    fn parse_psk_binders(
-        &mut self,
-        data: &'a [u8],
-        base_ptr: usize,
-        message_len: usize,
-    ) -> Option<()> {
-        let (identities, binders) = parse_psk_offer(data)?;
-        let mut identity_count = 0usize;
-        for id in identities {
-            id?;
-            identity_count += 1;
-        }
-        for binder in binders {
-            let binder = binder.filter(|b| b.len() >= MIN_PSK_BINDER)?;
+    /// The binder bodies, which JLS authentication zeroes.
+    fn parse_psk_binders(&mut self, data: &'a [u8], base_ptr: usize) -> Option<()> {
+        for binder in parse_psk_offer(data)?.1 {
+            let binder = binder?;
             let start = (binder.as_ptr() as usize).checked_sub(base_ptr)?;
-            let end = start.checked_add(binder.len())?;
-            if end > message_len {
-                return None;
-            }
-            self.psk_binder_ranges.push(start..end);
-        }
-        if self.psk_binder_ranges.len() != identity_count {
-            return None;
+            self.psk_binder_ranges.push(start..start + binder.len());
         }
         Some(())
-    }
-
-    pub(super) fn offers_tls13(&self) -> bool {
-        self.supported_versions.contains(&TLS13)
     }
 
     pub(super) fn key_share(&self, group: u16) -> Option<&'a [u8]> {
@@ -415,14 +302,10 @@ mod tests {
         result
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn non_tls_first_byte_falls_back_preserving_recorded() {
-        let (mut writer, mut reader) = duplex(64);
-        // Only 3 bytes (< 5-byte record header), non-TLS byte 0 -> falls back immediately without EOF.
-        writer.write_all(b"GET").await.unwrap();
-        writer.flush().await.unwrap();
-        let result = read_client_hello(&mut reader).await.unwrap();
-        match result {
+        // Shorter than a record header, so only byte 0 can decide it.
+        match feed_open(b"GET").await {
             ReadHello::NotHello { recorded } => assert_eq!(recorded, b"GET"),
             ReadHello::ClientHello { .. } => panic!("expected NotHello"),
         }
@@ -500,28 +383,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn plausible_record_headers_wait_for_their_payload() {
-        for header in [[CT_HANDSHAKE, 3, 1, 0, 100], [CT_ALERT, 3, 3, 0, 2]] {
-            let (mut writer, mut reader) = duplex(1024);
-            writer.write_all(&header).await.unwrap();
-            let read = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                read_client_hello(&mut reader),
-            )
-            .await;
-            assert!(read.is_err(), "{header:?} must wait for its payload");
-            drop(writer);
-        }
+        let header = [CT_HANDSHAKE, 3, 1, 0, 100];
+        let (mut writer, mut reader) = duplex(1024);
+        writer.write_all(&header).await.unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_client_hello(&mut reader),
+        )
+        .await;
+        assert!(read.is_err(), "{header:?} must wait for its payload");
     }
 
     #[tokio::test(start_paused = true)]
     async fn message_and_record_size_caps_fall_back_preserving_recorded() {
-        let over_ct = [CT_HANDSHAKE, 3, 1, 0x48, 0x01];
-        match feed_open(&over_ct).await {
-            ReadHello::NotHello { recorded } => assert_eq!(recorded, over_ct),
-            ReadHello::ClientHello { .. } => panic!("record over MAX_CIPHERTEXT must fall back"),
-        }
-
-        let over_pt = record(CT_HANDSHAKE, &vec![0u8; MAX_PLAINTEXT + 1]);
+        let over_pt = [CT_HANDSHAKE, 3, 1, 0x40, 0x01];
         match feed_open(&over_pt).await {
             ReadHello::NotHello { recorded } => assert_eq!(recorded, over_pt),
             ReadHello::ClientHello { .. } => panic!("record over MAX_PLAINTEXT must fall back"),
@@ -551,143 +426,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn warning_alerts_allowed_up_to_go_limit_and_rejected_above() {
-        let hello = minimal_client_hello(&[]);
-        let warn_alert = record(CT_ALERT, &[WARNING, 90]);
-
-        let mut ok_wire = Vec::new();
-        for _ in 0..MAX_USELESS {
-            ok_wire.extend_from_slice(&warn_alert);
-        }
-        ok_wire.extend_from_slice(&record(CT_HANDSHAKE, &hello));
-        match feed(&ok_wire).await {
-            ReadHello::ClientHello {
-                message, recorded, ..
-            } => {
-                assert_eq!(message, hello);
-                assert_eq!(recorded, ok_wire);
-            }
-            ReadHello::NotHello { .. } => panic!("MAX_USELESS warning alerts should be allowed"),
-        }
-
-        let mut bad_wire = Vec::new();
-        for _ in 0..=MAX_USELESS {
-            bad_wire.extend_from_slice(&warn_alert);
-        }
-        bad_wire.extend_from_slice(&record(CT_HANDSHAKE, &hello));
-        match feed(&bad_wire).await {
-            ReadHello::NotHello { recorded } => {
-                assert!(!recorded.is_empty());
-                assert!(bad_wire.starts_with(&recorded));
-            }
-            ReadHello::ClientHello { .. } => {
-                panic!("MAX_USELESS + 1 warning alerts must fall back")
-            }
+    #[tokio::test(start_paused = true)]
+    async fn an_alert_before_the_client_hello_falls_back() {
+        let wire = [
+            record(21, &[1, 90]),
+            record(CT_HANDSHAKE, &minimal_client_hello(&[])),
+        ]
+        .concat();
+        match feed_open(&wire).await {
+            ReadHello::NotHello { recorded } => assert!(wire.starts_with(&recorded)),
+            ReadHello::ClientHello { .. } => panic!("expected NotHello"),
         }
     }
 
     #[test]
-    fn client_hello_parse_rejects_go_malformed_extensions() {
-        let mut sni_dot = vec![0, 12, 0, 0, 9];
-        sni_dot.extend_from_slice(b"jls.test.");
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_SERVER_NAME, &sni_dot)))
-                .is_none()
-        );
-
-        let mut sni_ok = vec![0, 11, 0, 0, 8];
-        sni_ok.extend_from_slice(b"jls.test");
-        let ok_hello = minimal_client_hello(&ext(EXT_SERVER_NAME, &sni_ok));
-        let parsed = ParsedClientHello::parse(&ok_hello).unwrap();
+    fn client_hello_parse_takes_the_host_name_and_the_binder_ranges() {
+        let mut sni = vec![0, 11, 0, 0, 8];
+        sni.extend_from_slice(b"jls.test");
+        let hello = minimal_client_hello(&ext(EXT_SERVER_NAME, &sni));
+        let parsed = ParsedClientHello::parse(&hello).unwrap();
         assert_eq!(parsed.server_name.as_deref(), Some("jls.test"));
 
-        // Empty PSK identities.
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_PRE_SHARED_KEY,
-                &[0, 0, 0, 2, 1, 0xaa]
-            )))
-            .is_none()
-        );
-        // Empty PSK identity label.
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_PRE_SHARED_KEY,
-                &[0, 6, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0xaa]
-            )))
-            .is_none()
-        );
-        // Empty PSK binders list.
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_PRE_SHARED_KEY,
-                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 0]
-            )))
-            .is_none()
-        );
-        // Empty PSK binder entry.
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_PRE_SHARED_KEY,
-                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0]
-            )))
-            .is_none()
-        );
-        let psk = |identities: &[&[u8]], binders: &[&[u8]]| {
-            let mut ids = Vec::new();
-            for id in identities {
-                ids.extend_from_slice(&u16::try_from(id.len()).unwrap().to_be_bytes());
-                ids.extend_from_slice(id);
-                ids.extend_from_slice(&[0, 0, 0, 1]);
-            }
-            let mut list = Vec::new();
-            for binder in binders {
-                list.push(u8::try_from(binder.len()).unwrap());
-                list.extend_from_slice(binder);
-            }
-            let mut data = u16::try_from(ids.len()).unwrap().to_be_bytes().to_vec();
-            data.extend_from_slice(&ids);
-            data.extend_from_slice(&u16::try_from(list.len()).unwrap().to_be_bytes());
-            data.extend_from_slice(&list);
-            minimal_client_hello(&ext(EXT_PRE_SHARED_KEY, &data))
-        };
-        let binder = [0xaa; MIN_PSK_BINDER];
-        // Mismatched PSK identity/binder count (2 identities, 1 binder) rejected.
-        assert!(
-            ParsedClientHello::parse(&psk(
-                &[b"A".as_slice(), b"B".as_slice()],
-                &[binder.as_slice()]
-            ))
-            .is_none()
-        );
-        // RFC 8446 §4.2.11 `PskBinderEntry<32..255>`: a 31-byte binder is rejected.
-        assert!(ParsedClientHello::parse(&psk(&[b"A".as_slice()], &[&binder[1..]])).is_none());
-        // Valid PSK identity + binder succeeds.
-        let valid_psk = psk(&[b"A".as_slice()], &[binder.as_slice()]);
-        let parsed = ParsedClientHello::parse(&valid_psk).unwrap();
+        let binder = [0xaa; 32];
+        let mut data = vec![0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 33, 32];
+        data.extend_from_slice(&binder);
+        let hello = minimal_client_hello(&ext(EXT_PRE_SHARED_KEY, &data));
+        let parsed = ParsedClientHello::parse(&hello).unwrap();
         assert_eq!(parsed.psk_binder_ranges.len(), 1);
-        assert_eq!(&valid_psk[parsed.psk_binder_ranges[0].clone()], &binder[..]);
+        assert_eq!(&hello[parsed.psk_binder_ranges[0].clone()], &binder[..]);
 
-        // Empty supported_groups, signature_algorithms, or key_share data rejected.
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(EXT_SUPPORTED_GROUPS, &[0, 0])))
-                .is_none()
-        );
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_SIGNATURE_ALGORITHMS,
-                &[0, 0]
-            )))
-            .is_none()
-        );
-        assert!(
-            ParsedClientHello::parse(&minimal_client_hello(&ext(
-                EXT_KEY_SHARE,
-                &[0, 4, 0, 0x1d, 0, 0]
-            )))
-            .is_none()
-        );
+        for (kind, malformed) in [
+            (EXT_SUPPORTED_GROUPS, &[0, 0][..]),
+            (EXT_SIGNATURE_ALGORITHMS, &[0, 0]),
+            (EXT_KEY_SHARE, &[0, 4, 0, 0x1d, 0, 0]),
+            (EXT_PRE_SHARED_KEY, &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0]),
+        ] {
+            let hello = minimal_client_hello(&ext(kind, malformed));
+            assert!(ParsedClientHello::parse(&hello).is_none(), "{kind:#x}");
+        }
     }
 
     #[tokio::test]
@@ -765,52 +541,35 @@ mod tests {
         );
 
         // Duplicate extension rejected; PSK not last rejected.
-        let dup = [ext(EXT_EARLY_DATA, &[]), ext(EXT_EARLY_DATA, &[])].concat();
+        let dup = [ext(0x0015, &[]), ext(0x0015, &[])].concat();
         assert!(ParsedClientHello::parse(&minimal_client_hello(&dup)).is_none());
         let psk_not_last = [
             ext(
                 EXT_PRE_SHARED_KEY,
                 &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 3, 2, 0xaa, 0xbb],
             ),
-            ext(EXT_EARLY_DATA, &[]),
+            ext(0x0015, &[]),
         ]
         .concat();
         assert!(ParsedClientHello::parse(&minimal_client_hello(&psk_not_last)).is_none());
 
-        // SNI empty name is rejected for any name_type before skipping unknown types
-        // (`jls-tls` `handshake_messages.go:485-491`), while non-empty unknown types are skipped.
-        let non_host_empty_sni = ext(EXT_SERVER_NAME, &[0, 3, 1, 0, 0]);
-        assert!(ParsedClientHello::parse(&minimal_client_hello(&non_host_empty_sni)).is_none());
-        let empty_then_host = ext(
-            EXT_SERVER_NAME,
-            &[0, 12, 1, 0, 0, 0, 0, 6, b'a', b'.', b't', b'e', b's', b't'],
-        );
-        assert!(ParsedClientHello::parse(&minimal_client_hello(&empty_then_host)).is_none());
-        let non_host_nonempty_sni = ext(EXT_SERVER_NAME, &[0, 4, 1, 0, 1, b'x']);
-        let non_host_msg = minimal_client_hello(&non_host_nonempty_sni);
-        let parsed = ParsedClientHello::parse(&non_host_msg).unwrap();
-        assert_eq!(parsed.server_name, None);
         let bad_utf8_sni = ext(EXT_SERVER_NAME, &[0, 4, 0, 0, 1, 0xff]);
         assert!(ParsedClientHello::parse(&minimal_client_hello(&bad_utf8_sni)).is_none());
 
-        // ALPN, supported_versions, PSK modes, early_data, QUIC params, renegotiation_info.
+        // ALPN, supported_versions, PSK modes, QUIC params.
         let full_exts = [
             ext(EXT_ALPN, &[0, 5, 2, b'h', b'2', 1, b'a']),
             ext(EXT_SUPPORTED_VERSIONS, &[2, 0x03, 0x04]),
             ext(EXT_PSK_KEY_EXCHANGE_MODES, &[1, PSK_MODE_DHE]),
-            ext(EXT_EARLY_DATA, &[]),
             ext(EXT_QUIC_TRANSPORT_PARAMETERS, &[9, 8]),
-            ext(EXT_RENEGOTIATION_INFO, &[1, 0x42]),
         ]
         .concat();
         let full_msg = minimal_client_hello(&full_exts);
         let full = ParsedClientHello::parse(&full_msg).unwrap();
         assert_eq!(full.alpn, [b"h2".as_slice(), b"a".as_slice()]);
-        assert!(full.offers_tls13());
+        assert!(full.offers_tls13);
         assert!(full.psk_dhe_ke);
-        assert!(full.early_data);
         assert_eq!(full.quic_transport_parameters, Some(&[9, 8][..]));
-        assert!(full.renegotiation_info_non_empty);
 
         // ALPN empty list or empty protocol is rejected; opaque non-UTF-8 protocols are preserved
         // (RFC 7301 §3.1, `jls-tls` `handshake_messages.go:574-586`).
@@ -834,16 +593,15 @@ mod tests {
     #[test]
     fn truncated_vec8_extensions_reject_without_error_allocation() {
         let base = minimal_client_hello(&[]);
-        let cases: [(u16, &[u8]); 3] = [
+        let cases: [(u16, &[u8]); 2] = [
             (EXT_SUPPORTED_VERSIONS, &[4, 0x03, 0x04]),
             (EXT_PSK_KEY_EXCHANGE_MODES, &[2, PSK_MODE_DHE]),
-            (EXT_RENEGOTIATION_INFO, &[2, 0x42]),
         ];
         for (kind, data) in cases {
             assert!(ParsedClientHello::parse(&minimal_client_hello(&ext(kind, data))).is_none());
             let mut parsed = ParsedClientHello::parse(&base).unwrap();
             let (res, stats) =
-                crate::tests::alloc::measure(|| parsed.parse_extension(kind, data, true, 0, 0));
+                crate::tests::alloc::measure(|| parsed.parse_extension(kind, data, true, 0));
             assert!(res.is_none(), "extension {kind:#x} must reject");
             assert_eq!(
                 stats.count, 0,

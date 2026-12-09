@@ -303,6 +303,7 @@ fn a_stored_file_is_named_by_its_content_and_keeps_its_extension() {
     let full = "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5";
     assert_eq!(name, format!("{full}.js"));
     assert_eq!(stored_name("https://cdn.test/a/b.js", b"body"), name);
+    assert_eq!(stored_name("https://cdn.test/a/B.JS", b"body"), name);
     assert_eq!(stored_name("https://cdn.test/a/b", b"body"), full);
     assert_eq!(
         stored_name("https://cdn.test/a.b/c.toolongext", b"body"),

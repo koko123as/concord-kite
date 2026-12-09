@@ -9,12 +9,12 @@ use concord_inbound::{ListenSpec, TlsDialer, TlsFuture};
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 
 use super::Engine;
+use crate::LifeTicket;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 use crate::ntp::{self, NtpSettings};
-use crate::oom::LifeTicket;
 
 /// HTTP/1.1 client TLS dialer bound to one installed configuration's `TrustStore`.
 pub(super) struct InboundTls(Arc<TlsConnector>);
@@ -102,7 +102,7 @@ impl Engine {
             .listeners
             .reconcile_with(
                 &spec,
-                applied.inbounds.clone(),
+                applied.inbounds.listeners.clone(),
                 handler,
                 applied.inbound_tls.clone(),
                 self.shared.proxy_tasks.tasks(),
@@ -111,15 +111,19 @@ impl Engine {
         for error in &errors {
             tracing::error!("{error}");
         }
-        #[cfg(feature = "server")]
-        self.shared.carried.retain(|keep| {
-            applied
-                .inbounds
-                .iter()
-                .any(|listener| crate::inbounds::keep_of(&listener.id).as_ref() == Some(keep))
+        let failed = errors.iter().map(|error| {
+            ServiceFault::listener(
+                &error.id,
+                error.addr.clone(),
+                error.source.kind(),
+                error.to_string(),
+            )
         });
-        self.faults
-            .set_listeners(errors.iter().filter_map(ServiceFault::listener).collect());
+        self.faults.set_listeners(
+            failed
+                .chain(applied.inbounds.unbuilt.iter().cloned())
+                .collect(),
+        );
         if !self.shared.android {
             self.reconcile_tun(applied).await;
         }
@@ -202,8 +206,6 @@ impl Engine {
 
     pub async fn stop_listeners_with(self: &Arc<Self>, ticket: LifeTicket) -> Result<(), Failure> {
         let state = self.admitted(ticket).await?;
-        #[cfg(test)]
-        self.test_hooks.pause_after_admit().await;
         let engine = Arc::clone(self);
         self.hand_over(async move {
             engine.stop_admitted().await;
@@ -215,10 +217,10 @@ impl Engine {
 
     /// The caller holds `state`.
     pub(super) async fn stop_admitted(&self) {
-        self.watchdog.stop_for_listeners();
+        self.watchdog.stop();
         self.shared.mesh.halt();
         self.set_running(false);
-        self.listeners.stop_all().await;
+        self.listeners.stop_all(&self.own).await;
         self.faults.set_listeners(Vec::new());
         if let Some(stopped) = self.dns_server.lock().await.take() {
             stopped.stop().await;

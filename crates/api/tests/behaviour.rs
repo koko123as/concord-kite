@@ -293,6 +293,102 @@ async fn options_take_effect_before_the_profile_is_read() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn padded_host_defaults_share_one_history_and_live_updates_wait_for_apply_to_rebind_groups() {
+    let rig = Rig::new().await;
+    let first = "http://127.0.0.1:1/first";
+    let second = "http://127.0.0.1:1/second";
+    rig.write_config("proxies: [{name: n, type: direct}]\nproxy-groups: [{name: G, type: url-test, proxies: [n]}]\n");
+    rig.apply_with(ConfigApplyParams {
+        options: Options {
+            test_url: format!("  {first}\t"),
+            ..Options::default()
+        },
+        ..ConfigApplyParams::default()
+    })
+    .await
+    .unwrap();
+
+    let delay = |url: Option<&str>| {
+        rig.control.delay_test(DelayTestParams {
+            proxy: "DIRECT".into(),
+            url: url.map(str::to_string),
+            timeout: Some(1000),
+            expected: None,
+        })
+    };
+    let patch = |test_url: String| {
+        rig.control.config_patch(ConfigPatchParams {
+            options: Some(Options {
+                test_url,
+                ..Options::default()
+            }),
+            ..ConfigPatchParams::default()
+        })
+    };
+    let group_url = || async {
+        rig.groups()
+            .await
+            .groups
+            .into_iter()
+            .find(|group| group.name == "G")
+            .unwrap()
+            .test_url
+    };
+    assert_eq!(group_url().await, first);
+    assert_eq!(delay(None).await.unwrap().url, first);
+    for blank in ["", " \t"] {
+        patch(blank.into()).await.unwrap();
+        for url in [None, Some(blank)] {
+            assert_eq!(delay(url).await.unwrap().url, first);
+        }
+    }
+    let states = rig
+        .control
+        .proxy_states(ProxyStatesParams {
+            names: Some(vec!["DIRECT".into()]),
+        })
+        .await
+        .unwrap();
+    let history = &states.proxies[0].extra;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].url, first);
+    assert_eq!(history[0].history.len(), 5);
+
+    patch(format!(" {second} ")).await.unwrap();
+    assert_eq!(delay(None).await.unwrap().url, second);
+    assert_eq!(group_url().await, first);
+    rig.apply().await.unwrap();
+    assert_eq!(group_url().await, second);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_apply_cancels_the_old_check_and_starts_the_new_plan() {
+    let rig = Rig::new().await;
+    let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let new = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let profile = |address| {
+        format!(
+            "proxies: [{{name: n, type: direct}}]\nproxy-groups: [{{name: G, type: url-test, proxies: [n], url: 'http://{address}/', timeout: 60000}}]\n"
+        )
+    };
+    rig.write_config(&profile(old.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (mut stale, _) = timeout(PATIENCE, old.accept()).await.unwrap().unwrap();
+
+    rig.write_config(&profile(new.local_addr().unwrap()));
+    rig.apply().await.unwrap();
+    let (current, _) = timeout(PATIENCE, new.accept()).await.unwrap().unwrap();
+    let mut request = Vec::new();
+    timeout(PATIENCE, stale.read_to_end(&mut request))
+        .await
+        .expect("the previous apply's check is still running")
+        .unwrap();
+    drop(current);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_with_a_profile_and_a_json_overlay_leaves_a_config_that_loads_alone() {
     let rig = Rig::new().await;
@@ -659,6 +755,35 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
         .await
         .unwrap();
     assert!(next(&mut watch.events).await.faults.is_empty());
+    rig.control.engine_stop(Empty::default()).await.unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_state_names_the_profile_listener_that_cannot_be_bound() {
+    let rig = Rig::new().await;
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    rig.write_config(&format!(
+        "listeners:\n  - {{name: busy, type: socks, listen: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let watch = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    let status = watch.snapshot.unwrap();
+    assert_eq!(status.state, EngineState::Running);
+    let [fault] = status.faults.as_slice() else {
+        panic!("{:?}", status.faults);
+    };
+    let wire = serde_json::to_value(fault).unwrap();
+    assert_eq!(wire["service"], "listener");
+    assert_eq!(wire["name"], "busy");
+    assert_eq!(wire["address"], format!("127.0.0.1:{port}"));
+    assert_eq!(wire["reason"], "address_in_use");
     rig.control.engine_stop(Empty::default()).await.unwrap();
     rig.finish().await;
 }
@@ -1593,9 +1718,9 @@ async fn mixed_counter_and_non_counter_watchers_preserve_periodic_and_final_tota
         loop {
             let ready = rig
                 .control
-                .connection_snapshot()
-                .connections
+                .connection_records()
                 .iter()
+                .map(|record| concord_api::connection_info(record))
                 .any(|conn| conn.id == id && (conn.upload, conn.download) == (4, 4));
             if ready {
                 break;
@@ -2098,11 +2223,13 @@ async fn a_connection_names_the_dns_queries_that_gave_out_its_address() {
         let mut named = delta.opened[0].dns_queries.clone();
         named.sort_unstable();
         see_queries(&mut queries.events, &mut seen, &named).await;
-        let ids: Vec<u64> = seen
+        let mut ids: Vec<u64> = seen
             .iter()
             .filter(|entry| entry.domain == asked)
             .map(|entry| entry.id)
             .collect();
+        // Concurrent queries can be published out of id order.
+        ids.sort_unstable();
         assert!(ids.iter().all(|id| *id > 0), "{seen:?}");
         assert_eq!(named, ids, "{target}: {seen:?}");
         held.push(stream);
@@ -2902,7 +3029,7 @@ rules:
 #[tokio::test]
 async fn a_shutdown_whose_caller_goes_away_still_tears_down_before_core_init() {
     let rig = Rig::new().await;
-    let port = free_port();
+    let port = port_to_bind_later();
     rig.write_config(&format!(
         "mixed-port: {port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     ));

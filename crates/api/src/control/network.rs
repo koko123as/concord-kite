@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
+use concord_common::ConnRecord;
+use concord_engine::UsageMeasure;
 use concord_proto::ApiError;
 use concord_proto::types::*;
+use futures_util::StreamExt;
 
 use super::{Control, core_error};
 use crate::convert;
@@ -7,8 +12,8 @@ use crate::stream::Subscription;
 use crate::watch as streams;
 
 impl Control {
-    pub fn connection_snapshot(&self) -> ConnectionSnapshot {
-        streams::connection_snapshot(&self.engine)
+    pub fn connection_records(&self) -> Vec<Arc<ConnRecord>> {
+        self.engine.connections()
     }
 
     pub fn traffic_totals(&self) -> (i64, i64) {
@@ -29,6 +34,32 @@ impl Control {
 
     pub(super) async fn traffic_reset(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.engine.traffic_reset();
+        Ok(Empty {})
+    }
+
+    pub(super) async fn usage_take(
+        &self,
+        _params: Empty,
+        room: usize,
+    ) -> Result<UsageBatch, ApiError> {
+        let wire = convert::UsageWire;
+        // Refused before the engine is asked, which would start a recording.
+        let taken = (room >= wire.empty_batch(0))
+            .then(|| self.engine.usage_take(room, &wire))
+            .flatten();
+        let Some(batch) = taken else {
+            return Err(ApiError::payload_too_large(room as u64));
+        };
+        Ok(convert::usage_batch(&batch))
+    }
+
+    pub(super) async fn usage_ack(&self, params: UsageAckParams) -> Result<Empty, ApiError> {
+        self.engine.usage_ack(params.id);
+        Ok(Empty {})
+    }
+
+    pub(super) async fn usage_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.usage_stop();
         Ok(Empty {})
     }
 
@@ -104,7 +135,7 @@ impl Control {
         &self,
         _params: DnsWatchParams,
     ) -> Result<Subscription<Empty, DnsEntry>, ApiError> {
-        let events = streams::map_stream(self.bus.watch_dns(), |entry| entry);
+        let events = self.bus.watch_dns().boxed();
         Ok(Subscription::new(None, events))
     }
 
@@ -112,7 +143,7 @@ impl Control {
         &self,
         _params: RouteWatchParams,
     ) -> Result<Subscription<RouteStamp, RouteStamp>, ApiError> {
-        let events = streams::map_stream(self.bus.watch_route(), |stamp| stamp);
+        let events = self.bus.watch_route().boxed();
         let stamp = convert::route_stamp(self.engine.route_view());
         Ok(Subscription::new(Some(stamp), events))
     }

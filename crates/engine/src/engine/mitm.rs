@@ -10,23 +10,19 @@ use concord_config::mitm::modules::AppliedModule;
 use concord_group::Fetcher;
 use concord_mitm::{
     Body, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList, Limits,
-    LocalClock, Mitm, MitmEnv, ModuleView, PrepareTarget, PreparedMitm, QueryAnswer,
-    RawConfig as MitmConfig, ScriptOutput, SnapshotPin, Validation,
+    LocalClock, Mitm, MitmEnv, ModuleView, QueryAnswer, RawConfig as MitmConfig, ScriptOutput,
+    Validation,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 use serde_json::Value;
 
-#[cfg(test)]
-pub(crate) use self::disk::test_faults;
-use self::lease::PublishGateGuard;
-#[cfg(not(test))]
+#[cfg(not(all(test, unix)))]
 use self::store::StoreHandles;
-use self::store::{
-    Applied, CommitInput, PostCommitWork, ProfilePersistOutcome, Refetch, ResourceStore,
-};
-#[cfg(test)]
+use self::store::{Applied, Refetch, ResourceStore};
+pub(crate) use self::store::{PostCommitWork, PreparedApply};
+#[cfg(all(test, unix))]
 pub(crate) use self::store::{ResourceStore as ModuleResources, StoreHandles};
 use super::NOT_INITIALIZED;
 use super::events::OrderedEvents;
@@ -34,7 +30,6 @@ use crate::error::Failure;
 
 mod disk;
 mod index;
-mod lease;
 mod status;
 mod store;
 
@@ -74,41 +69,12 @@ pub struct MitmService {
     table: Arc<ConnTable>,
     fetcher: Arc<dyn Fetcher>,
     events: OrderedEvents,
-    apply_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Shared with each resource store: setups, refresh publishes and closes take it in turn.
+    gate: Arc<tokio::sync::Mutex<()>>,
     android: bool,
 }
 
-/// A prepared MITM candidate staged off-lock before acquiring `publish_gate`.
-pub(crate) struct PreparedApply {
-    mitm: Arc<Mitm>,
-    store: Arc<ResourceStore>,
-    prepared: PreparedMitm,
-    pin: Arc<SnapshotPin>,
-    candidate_rev: u64,
-    adopted: Vec<(String, String)>,
-    section: MitmDef,
-    modules: Vec<AppliedModule>,
-    limits: Limits,
-    trust: Arc<TrustStore>,
-    tasks: Tasks,
-}
-
-/// A MITM candidate whose index persistence has already succeeded inside `publish_gate`.
-pub(crate) struct PersistedApply {
-    prepared: PreparedApply,
-    persisted: ProfilePersistOutcome,
-    publish: PublishGateGuard,
-}
-
-pub(crate) struct AppliedPostCommit {
-    work: PostCommitWork,
-}
-
 pub(crate) type ResolvedLimits = Limits;
-pub(crate) type PreparedApplyOpt = PreparedApply;
-pub(crate) type PersistedApplyOpt = PersistedApply;
-pub(crate) type PublishGuardOpt = PublishGateGuard;
-pub(crate) type AppliedPostCommitOpt = AppliedPostCommit;
 
 impl MitmService {
     pub(crate) const ENABLED: bool = true;
@@ -125,7 +91,7 @@ impl MitmService {
             table,
             fetcher,
             events,
-            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            gate: Arc::default(),
             android,
         }
     }
@@ -149,9 +115,9 @@ impl MitmService {
         active.mitm.flush_scripts();
     }
 
-    /// Two-step home switch: (1) prepares target home B (directory lease, store open, Mitm
-    /// construction) BEFORE touching active home A so any failure preserves A intact; (2) once B
-    /// is ready, drains and marks A `Closed` inside A's `publish_gate` and atomically publishes B.
+    /// Two-step home switch: (1) prepares target home B (store open, Mitm construction) BEFORE
+    /// touching active home A so any failure preserves A intact; (2) once B is ready, closes A
+    /// under `gate` and atomically publishes B.
     pub(crate) async fn start(
         &self,
         home: &Arc<HomeDir>,
@@ -159,24 +125,16 @@ impl MitmService {
         tasks: Tasks,
         pressure: &crate::oom::PressureArbiter,
     ) -> Result<(), Failure> {
-        let lease_home = Arc::clone(home);
-        let lease = tasks
-            .spawn_blocking_independent(move || {
-                ResourceStore::acquire_lease(&lease_home, self::lease::DIR_LEASE_WAIT)
-            })
-            .await
-            .map_err(|err| Failure::core(format!("MITM lease acquisition aborted: {err}")))??;
-
         let handles = StoreHandles {
             home: home.clone(),
             fetcher: self.fetcher.clone(),
             events: self.events.clone(),
             table: self.table.clone(),
             io_tasks: tasks.clone(),
-            apply_gate: self.apply_gate.clone(),
+            gate: self.gate.clone(),
         };
         let new_store = tasks
-            .spawn_blocking_independent(move || ResourceStore::open_with_lease(handles, lease))
+            .spawn_blocking_independent(move || ResourceStore::open(handles))
             .await
             .map_err(|err| Failure::core(format!("MITM store open aborted: {err}")))?;
 
@@ -306,16 +264,8 @@ impl MitmService {
         concord_mitm::default_limits(self.android)
     }
 
-    pub(crate) async fn lock_apply_owned(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.apply_gate.clone().lock_owned().await
-    }
-
-    pub(crate) async fn lock_publish_for(&self, prepared: &PreparedApply) -> PublishGateGuard {
-        prepared.store.publish_gate.clone().lock_owned().await
-    }
-
-    /// Prepares the MITM section and stages resource files off-runtime before any profile state is
-    /// published. Cancelling this future leaves active MITM state, trust, status, and files intact.
+    /// Waits for `gate` and compiles the section before any profile state is published.
+    /// Cancelling this future leaves active MITM state, trust and status intact.
     pub(crate) async fn prepare_apply(
         &self,
         term: ActiveTerm,
@@ -326,101 +276,41 @@ impl MitmService {
         tasks: Tasks,
     ) -> Result<PreparedApply, Failure> {
         let active = term.0;
-        let staged = active
-            .store
-            .stage_profile_prepare(section.clone(), modules.clone(), &tasks)
-            .await?;
-        let target = PrepareTarget::from_def(
-            staged.composed,
-            limits,
-            trust.clone(),
-            Arc::clone(&staged.pin),
-            staged.inline_files,
-        );
-        let prepared = active
-            .mitm
-            .prepare(target, &tasks)
-            .await
-            .map_err(|err| match err {
-                concord_mitm::PrepareError::Aborted(detail) => Failure::core(detail),
-            })?;
-        Ok(PreparedApply {
-            mitm: active.mitm.clone(),
-            store: active.store.clone(),
-            prepared,
-            pin: staged.pin,
-            candidate_rev: staged.candidate_rev,
-            adopted: staged.adopted,
+        let applied = Arc::new(Applied {
             section: section.clone(),
             modules,
             limits,
             trust,
             tasks,
-        })
-    }
-
-    /// Persists any candidate index change under `publish_gate` BEFORE the engine retires the
-    /// previous profile, mutates options, or emits `Change::Applied`.
-    pub(crate) async fn persist_prepared(
-        &self,
-        mut prep: PreparedApply,
-        publish: PublishGateGuard,
-    ) -> Result<PersistedApply, Failure> {
-        let adopted = std::mem::take(&mut prep.adopted);
-        let (publish, persisted) = prep
-            .store
-            .persist_profile_candidate(
-                prep.section.clone(),
-                prep.modules.clone(),
-                prep.candidate_rev,
-                adopted,
-                publish,
-            )
-            .await?;
-        Ok(PersistedApply {
-            prepared: prep,
-            persisted,
-            publish,
-        })
-    }
-
-    /// Atomically commits a persisted MITM candidate in memory alongside the main profile under
-    /// `apply_gate -> publish_gate -> Engine.intent`.
-    pub(crate) fn commit_apply_locked(&self, persisted_apply: PersistedApply) -> AppliedPostCommit {
-        let PersistedApply {
-            prepared: prep,
-            persisted,
-            publish,
-        } = persisted_apply;
-        let applied = Arc::new(Applied {
-            section: prep.section,
-            modules: prep.modules,
-            limits: prep.limits,
-            trust: prep.trust,
-            tasks: prep.tasks,
         });
-        let work = prep.store.commit_profile_locked(
-            &prep.mitm,
-            CommitInput {
-                prepared: prep.prepared,
-                pin: prep.pin,
-                candidate_rev: prep.candidate_rev,
-                persisted,
-                applied,
-            },
-            publish,
-        );
-        AppliedPostCommit { work }
+        active
+            .store
+            .prepare_apply(active.mitm.clone(), applied)
+            .await
     }
 
-    pub(crate) async fn finish_post_commit(&self, post: AppliedPostCommit) {
-        ResourceStore::finish_post_commit(post.work).await;
+    /// Commits the candidate in memory alongside the main profile, still under its `gate`.
+    ///
+    /// `trusted_ca` is published in the same step as the section, and remembered.
+    pub(crate) fn commit_apply_locked(
+        &self,
+        prepared: PreparedApply,
+        trusted_ca: Option<String>,
+    ) -> PostCommitWork {
+        concord_common::sync::lock(&self.settings)
+            .trusted_ca
+            .clone_from(&trusted_ca);
+        prepared.commit(trusted_ca)
+    }
+
+    pub(crate) async fn finish_post_commit(&self, work: PostCommitWork) {
+        work.finish().await;
     }
 
     /// `mitm.moduleStatus`: the modules of the profile in force, in the order it names them.
     pub fn module_status(&self) -> Result<Vec<ModuleStatus>, Failure> {
         let active = self.active()?;
-        let applied = active.store.applied().map(|(_, a)| a);
+        let applied = active.store.applied();
         Ok(applied
             .iter()
             .flat_map(|applied| &applied.modules)
@@ -431,25 +321,8 @@ impl MitmService {
     /// Fetches again the remote files of the module `name`, or of every module.
     pub fn fetch_module(&self, name: Option<String>) -> Result<(), Failure> {
         let active = self.active()?;
-        let Some((generation, applied)) = active.store.applied() else {
-            return Ok(());
-        };
-        let which = match name {
-            Some(name)
-                if !applied
-                    .modules
-                    .iter()
-                    .any(|module| module.spec.name == name) =>
-            {
-                return Err(Failure::InvalidArguments(format!("no module named {name}")));
-            }
-            Some(name) => Refetch::Module(name),
-            None => Refetch::All,
-        };
-        active
-            .store
-            .fill(active.mitm.clone(), generation, applied, which);
-        Ok(())
+        let which = name.map_or(Refetch::All, Refetch::Module);
+        active.store.fill(active.mitm.clone(), which)
     }
 
     pub(crate) fn set_running(&self, running: bool) {
@@ -507,6 +380,11 @@ impl MitmService {
     }
 
     #[cfg(test)]
+    pub(crate) fn gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn current_mitm(&self) -> Option<Arc<Mitm>> {
         self.active.load_full().map(|active| active.mitm.clone())
     }
@@ -529,9 +407,8 @@ impl MitmService {
         }
     }
 
-    /// Seals new external admission, waits for any in-flight `publish_gate` commit to finish,
-    /// closes `store` and `mitm`, and releases `MitmService`'s strong refs to both so `DirLease`
-    /// can be reacquired once external pins and blocking tasks finish.
+    /// Closes `store` and `mitm` once the apply or publish in flight has finished, and releases
+    /// `MitmService`'s strong refs to both.
     pub(crate) async fn shutdown(&self) {
         let active = self.active.load_full();
         if let Some(active) = active.as_deref() {

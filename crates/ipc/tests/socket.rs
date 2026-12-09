@@ -15,7 +15,7 @@ use concord_ipc::{
 };
 use concord_platform::NativePlatform;
 use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, Server, ServerConfig};
-use concord_test_support::free_port;
+use concord_test_support::port_to_bind_later;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -130,13 +130,14 @@ async fn connect(limit: Option<u64>) -> Core {
             control,
             ServerConfig {
                 max_message: limit.unwrap_or(concord_proto::MAX_MESSAGE),
+                max_reply: limit.unwrap_or(concord_proto::MAX_REPLY),
             },
         );
         server.serve(channel).await;
     });
     let (mut stream, _) = listener.accept().await.unwrap();
     respond(&mut stream, &token(TOKEN)).await.unwrap();
-    let (reader, writer) = FramedChannel::new(stream).split();
+    let (reader, writer) = FramedChannel::host(stream).split();
     let mut peer = Peer {
         reader,
         writer,
@@ -168,7 +169,7 @@ async fn a_real_engine_runs_from_hello_to_a_closed_connection_over_the_socket() 
     } = connect(None).await;
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let proxy = free_port();
+    let proxy = port_to_bind_later();
     std::fs::write(
         home.join("config.yaml"),
         format!(

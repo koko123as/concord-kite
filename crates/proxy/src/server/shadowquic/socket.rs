@@ -1,22 +1,20 @@
-//! Per-socket `AsyncUdpSocket` wrapper (GRO splitting, GSO forwarding, zero pre-auth
-//! output gate) and drop-on-exceed UDP token bucket (`jlsRateLimiter`).
+//! Per-socket `AsyncUdpSocket` wrapper (GRO splitting, GSO forwarding, pre-auth output
+//! gate) and drop-on-exceed UDP token bucket (`jlsRateLimiter`).
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
+use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::time::Instant;
 
 use super::forwarder::JlsForwarder;
-use super::state::canonical_peer;
-use crate::util::lock;
+use super::state::{FlowPath, IncomingAction};
 
 /// `metacubex/jls-quic-go 732f2fc9a34d` `jls_forwarder.go:22` (`jlsRateLimitBurstPeriod`).
 const RATE_LIMIT_BURST_PERIOD: Duration = Duration::from_millis(10);
@@ -26,24 +24,24 @@ const MAX_PACKET_BUFFER_SIZE: f64 = 1452.0;
 pub(super) async fn send_raw(
     raw: &Weak<dyn AsyncUdpSocket>,
     local_v6: bool,
-    to: SocketAddr,
+    path: FlowPath,
     contents: &[u8],
 ) -> io::Result<()> {
     let Some(raw) = raw.upgrade() else {
         return Err(io::ErrorKind::BrokenPipe.into());
     };
-    let destination = match (local_v6, to) {
+    let destination = match (local_v6, path.peer) {
         (true, SocketAddr::V4(v4)) => {
             SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
         }
-        _ => to,
+        _ => path.peer,
     };
     let transmit = Transmit {
         destination,
         ecn: None,
         contents,
         segment_size: None,
-        src_ip: None,
+        src_ip: path.local,
     };
     for _ in 0..4 {
         match raw.try_send(&transmit) {
@@ -61,53 +59,39 @@ pub(super) async fn send_raw(
     ))
 }
 
-struct PendingDatagram {
-    addr: SocketAddr,
-    dst_ip: Option<IpAddr>,
-    ecn: Option<EcnCodepoint>,
-    bytes: Vec<u8>,
-}
-
-/// Per-socket `AsyncUdpSocket` wrapper enforcing per-connection zero pre-auth output,
-/// Linux GRO segment splitting without disabling GSO, and two-tier UDP camouflage forwarding.
+/// Per-socket `AsyncUdpSocket` wrapper: hands quinn only what belongs to it, splitting Linux
+/// GRO batches without disabling GSO, and gates what quinn sends.
 pub(super) struct JlsUdpSocket {
     raw: Arc<dyn AsyncUdpSocket>,
     fwd: Arc<JlsForwarder>,
-    pending_rx: Mutex<VecDeque<PendingDatagram>>,
 }
 
 impl JlsUdpSocket {
     pub(super) fn new(raw: Arc<dyn AsyncUdpSocket>, fwd: Arc<JlsForwarder>) -> Self {
-        Self {
-            raw,
-            fwd,
-            pending_rx: Mutex::new(VecDeque::new()),
-        }
+        Self { raw, fwd }
     }
 
-    fn drain_pending(&self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> usize {
-        let mut queue = lock(&self.pending_rx);
-        let mut written = 0usize;
-        while written < bufs.len() && written < meta.len() {
-            let Some(pkt) = queue.pop_front() else {
+    /// Moves the segments of one GRO slot that are quinn's to its front and returns their
+    /// length. Only the last segment may be shorter than the stride, so the stride holds.
+    fn keep_direct(&self, buf: &mut [u8], meta: &RecvMeta) -> usize {
+        let len = meta.len.min(buf.len());
+        let stride = meta.stride.max(1);
+        let mut kept = 0;
+        for start in (0..len).step_by(stride) {
+            let end = len.min(start + stride);
+            let Some(segment) = buf.get(start..end) else {
                 break;
             };
-            if let (Some(dst_buf), Some(dst_meta)) = (bufs.get_mut(written), meta.get_mut(written))
-                && pkt.bytes.len() <= dst_buf.len()
-                && let Some(out) = dst_buf.get_mut(..pkt.bytes.len())
-            {
-                out.copy_from_slice(&pkt.bytes);
-                *dst_meta = RecvMeta {
-                    addr: pkt.addr,
-                    len: pkt.bytes.len(),
-                    stride: pkt.bytes.len(),
-                    ecn: pkt.ecn,
-                    dst_ip: pkt.dst_ip,
-                };
-                written += 1;
+            let from = FlowPath {
+                peer: meta.addr,
+                local: meta.dst_ip,
+            };
+            if self.fwd.receive(from, segment) == IncomingAction::Direct {
+                buf.copy_within(start..end, kept);
+                kept += end - start;
             }
         }
-        written
+        kept
     }
 }
 
@@ -123,10 +107,7 @@ impl AsyncUdpSocket for JlsUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        if self
-            .fwd
-            .allow_outgoing(transmit.destination, transmit.contents)
-        {
+        if self.fwd.allow_outgoing(transmit.contents) {
             self.raw.try_send(transmit)
         } else {
             Ok(())
@@ -139,78 +120,16 @@ impl AsyncUdpSocket for JlsUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let drained = self.drain_pending(bufs, meta);
-        if drained > 0 {
-            return Poll::Ready(Ok(drained));
-        }
         loop {
             let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
-            let mut keep = 0usize;
-            for idx in 0..count {
-                let Some(m) = meta.get(idx).copied() else {
-                    continue;
-                };
-                let Some(len) = bufs.get(idx).map(|s| m.len.min(s.len())) else {
-                    continue;
-                };
-                let stride = m.stride.max(1).min(len.max(1));
-                let peer = canonical_peer(m.addr);
-
-                if len <= stride {
-                    let deliver = bufs
-                        .get(idx)
-                        .and_then(|s| s.get(..len))
-                        .is_some_and(|data| self.fwd.on_incoming(peer, data));
-                    if !deliver {
-                        continue;
-                    }
-                    compact_slot(bufs, meta, idx, keep, m, len);
-                    keep += 1;
-                } else {
-                    // Linux UDP_GRO coalesced batch: classify each `stride`-sized segment with
-                    // zero allocation on the all-accepted and all-rejected paths.
-                    let mut first_rejected = None;
-                    let mut mixed_accepted: Vec<Vec<u8>> = Vec::new();
-                    if let Some(slice) = bufs.get(idx).and_then(|s| s.get(..len)) {
-                        let mut offset = 0usize;
-                        for seg in slice.chunks(stride) {
-                            if self.fwd.on_incoming(peer, seg) {
-                                if first_rejected.is_some() {
-                                    mixed_accepted.push(seg.to_vec());
-                                }
-                            } else if first_rejected.is_none() {
-                                first_rejected = Some(offset);
-                                if let Some(prefix) = slice.get(..offset) {
-                                    for prev in prefix.chunks(stride) {
-                                        mixed_accepted.push(prev.to_vec());
-                                    }
-                                }
-                            }
-                            offset += seg.len();
-                        }
-                    }
-                    if first_rejected.is_none() {
-                        compact_slot(bufs, meta, idx, keep, m, len);
-                        keep += 1;
-                    } else if !mixed_accepted.is_empty() {
-                        let mut queue = lock(&self.pending_rx);
-                        for seg in mixed_accepted {
-                            queue.push_back(PendingDatagram {
-                                addr: m.addr,
-                                dst_ip: m.dst_ip,
-                                ecn: m.ecn,
-                                bytes: seg,
-                            });
-                        }
-                    }
-                }
+            let mut kept = 0;
+            for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
+                meta.len = self.keep_direct(buf, meta);
+                kept += meta.len;
             }
-            if keep > 0 {
-                return Poll::Ready(Ok(keep));
-            }
-            let drained = self.drain_pending(bufs, meta);
-            if drained > 0 {
-                return Poll::Ready(Ok(drained));
+            // quinn skips an emptied slot (`quinn/src/endpoint.rs`, `poll_socket`).
+            if kept > 0 {
+                return Poll::Ready(Ok(count));
             }
         }
     }
@@ -229,28 +148,6 @@ impl AsyncUdpSocket for JlsUdpSocket {
 
     fn may_fragment(&self) -> bool {
         self.raw.may_fragment()
-    }
-}
-
-fn compact_slot(
-    bufs: &mut [IoSliceMut<'_>],
-    meta: &mut [RecvMeta],
-    src: usize,
-    dst: usize,
-    m: RecvMeta,
-    len: usize,
-) {
-    if src == dst || dst > src || src >= bufs.len() {
-        return;
-    }
-    let (left, right) = bufs.split_at_mut(src);
-    if let (Some(dst_buf), Some(src_buf)) = (left.get_mut(dst), right.first())
-        && let (Some(out), Some(src_bytes)) = (dst_buf.get_mut(..len), src_buf.get(..len))
-    {
-        out.copy_from_slice(src_bytes);
-    }
-    if let Some(dst_meta) = meta.get_mut(dst) {
-        *dst_meta = m;
     }
 }
 

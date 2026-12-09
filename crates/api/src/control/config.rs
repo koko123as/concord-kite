@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, FindProcessMode, Origin, TunnelMode};
 use concord_engine::{
-    ControllerCors, Failure, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
+    ControllerCors, Failure, IpCidr, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
     TunPatch as EngineTunPatch, UpdateRequest, ops,
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
 use serde_json::Value;
 
-use super::{Control, core_error, data_error};
+use super::{Control, ControllerSettings, core_error, data_error};
 use crate::convert;
 
 /// What `reload_profile_as` reads.
@@ -23,7 +23,7 @@ pub enum Reload {
 
 fn core_options(options: Options) -> CoreOptions {
     CoreOptions {
-        test_url: options.test_url,
+        test_url: concord_common::TestUrl::new(&options.test_url),
         skip_cert_verify: options.skip_cert_verify,
         delay_test_timeout: options.delay_test_timeout,
         mitm_capture: options.mitm_capture,
@@ -83,17 +83,12 @@ impl Control {
                 ProfileSource::File(file)
             }
             Reload::Started => match started {
-                Some(path) => {
-                    let scope = self.read_scope();
-                    let read = tokio::task::spawn_blocking(move || {
-                        concord_engine::HomeDir::read_scoped(&scope, &path)
-                    });
-                    let bytes = read
+                Some(path) => ProfileSource::File(
+                    self.engine
+                        .read_started_file(self.read_scope(), path)
                         .await
-                        .map_err(|err| ApiError::internal(err.to_string()))?
-                        .map_err(|err| ApiError::internal(err.to_string()))?;
-                    ProfileSource::Text(bytes)
-                }
+                        .map_err(|failure| ApiError::internal(failure.to_string()))?,
+                ),
                 None => ProfileSource::Started,
             },
         };
@@ -103,7 +98,8 @@ impl Control {
             failure => core_error(failure),
         };
         let params = ConfigApplyParams::default();
-        self.config_apply_with(ticket, origin, source, params, profile_error)
+        let loads = origin == Origin::Host;
+        self.config_apply_with(ticket, origin, source, params, profile_error, loads)
             .await
     }
 
@@ -128,7 +124,7 @@ impl Control {
             }
             (None, None) => ProfileSource::Working,
         };
-        self.config_apply_with(ticket, origin, source, params, core_error)
+        self.config_apply_with(ticket, origin, source, params, core_error, false)
             .await
     }
 
@@ -139,17 +135,12 @@ impl Control {
         source: ProfileSource,
         params: ConfigApplyParams,
         error: impl FnOnce(Failure) -> ApiError,
+        loads: bool,
     ) -> Result<ConfigApplyResult, ApiError> {
         self.require_initialized()?;
         let _answering = self.engine.hold_first_loads();
         let mut host = params.host.unwrap_or_default();
         let host_credential = host.host_credential.take();
-        let control = self.this.clone();
-        let on_committed: OnCommitted = Box::new(move |outcome| {
-            if let Some(control) = control.upgrade() {
-                control.settle(ticket, outcome, host);
-            }
-        });
         let warnings = self
             .engine
             .setup_with(
@@ -161,7 +152,7 @@ impl Control {
                     options: core_options(params.options),
                 },
                 host_credential,
-                Some(on_committed),
+                Some(self.on_committed(ticket, host, loads)),
             )
             .await
             .map_err(error)?;
@@ -170,13 +161,32 @@ impl Control {
         })
     }
 
-    /// Publishes how a commit of `ticket` ended; the host's controller settings take effect
-    /// only with the request's own profile or patch.
-    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>, host: HostSettings) {
+    /// Settles the commit on its own task, so a request that goes away leaves nothing undone.
+    fn on_committed(&self, ticket: LifeTicket, host: HostSettings, loads: bool) -> OnCommitted {
+        let control = self.this.clone();
+        Box::new(move |outcome| {
+            if let Some(control) = control.upgrade() {
+                control.settle(ticket, outcome, host, loads);
+            }
+        })
+    }
+
+    /// Publishes how a commit of `ticket` ended; the controller settings take effect only with
+    /// the request's own profile or patch: a host's from what it sent, a core running on its
+    /// own, when it `loads` its profile, from the profile it installed.
+    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>, host: HostSettings, loads: bool) {
         match outcome {
-            Outcome::Installed { log_level } => {
-                self.bus.gate().set_level(log_level);
-                self.adopt_host_controller(host);
+            Outcome::Installed { general } => {
+                self.bus.gate().set_level(general.log_level);
+                if loads {
+                    self.set_external_controller(ControllerSettings {
+                        address: general.external_controller.clone(),
+                        secret: general.secret.clone(),
+                        cors: general.external_controller_cors.clone(),
+                    });
+                } else {
+                    self.adopt_host_controller(host);
+                }
                 self.publish(Some(ticket), None);
             }
             Outcome::InstalledDefault { log_level } => {
@@ -190,24 +200,28 @@ impl Control {
         self.refresh();
     }
 
-    pub async fn config_patch_as(
+    pub async fn config_update_as(
         &self,
         origin: Origin,
-        params: ConfigPatchParams,
+        request: UpdateRequest,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
-        self.config_patch_with(ticket, origin, params, HostSettings::default())
+        self.require_configured()?;
+        self.commit_config_update(ticket, origin, request, HostSettings::default())
             .await
     }
 
-    /// The commit task hands the host's controller settings over with the rest of the patch.
-    async fn config_patch_with(
+    pub(super) async fn config_patch(
         &self,
-        ticket: LifeTicket,
-        origin: Origin,
         params: ConfigPatchParams,
-        host: HostSettings,
     ) -> Result<ChangeSeq, ApiError> {
+        let ticket = self.life_ticket()?;
+        let host = HostSettings {
+            external_controller: params.external_controller.clone(),
+            secret: params.secret.clone(),
+            external_controller_cors: params.external_controller_cors.clone(),
+            ..HostSettings::default()
+        };
         self.require_configured()?;
         let find_process_mode = named(
             "find_process_mode",
@@ -223,8 +237,8 @@ impl Control {
             }),
             allow_lan: params.allow_lan,
             bind_address: params.bind_address,
-            lan_allowed_ips: params.lan_allowed_ips,
-            lan_disallowed_ips: params.lan_disallowed_ips,
+            lan_allowed_ips: prefixes(params.lan_allowed_ips)?,
+            lan_disallowed_ips: prefixes(params.lan_disallowed_ips)?,
             mixed_port: params.mixed_port,
             find_process_mode,
             mode,
@@ -239,15 +253,25 @@ impl Control {
             geox_url: params.geox_url,
             options: params.options.map(core_options),
         };
-        let control = self.this.clone();
-        let on_committed: OnCommitted = Box::new(move |outcome| {
-            if let Some(control) = control.upgrade() {
-                control.settle(ticket, outcome, host);
-            }
-        });
+        self.commit_config_update(ticket, Origin::Host, request, host)
+            .await
+    }
+
+    async fn commit_config_update(
+        &self,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: UpdateRequest,
+        host: HostSettings,
+    ) -> Result<ChangeSeq, ApiError> {
         let seq = self
             .engine
-            .update_with(ticket, origin, request, Some(on_committed))
+            .update_with(
+                ticket,
+                origin,
+                request,
+                Some(self.on_committed(ticket, host, false)),
+            )
             .await
             .map_err(core_error)?;
         Ok(ChangeSeq { seq })
@@ -258,21 +282,6 @@ impl Control {
         params: ConfigApplyParams,
     ) -> Result<ConfigApplyResult, ApiError> {
         self.config_apply_as(Origin::Host, params).await
-    }
-
-    pub(super) async fn config_patch(
-        &self,
-        params: ConfigPatchParams,
-    ) -> Result<ChangeSeq, ApiError> {
-        let ticket = self.life_ticket()?;
-        let host = HostSettings {
-            external_controller: params.external_controller.clone(),
-            secret: params.secret.clone(),
-            external_controller_cors: params.external_controller_cors.clone(),
-            ..HostSettings::default()
-        };
-        self.config_patch_with(ticket, Origin::Host, params, host)
-            .await
     }
 
     fn adopt_host_controller(&self, host: HostSettings) {
@@ -316,7 +325,8 @@ impl Control {
         &self,
         params: ConfigValidateParams,
     ) -> Result<ConfigValidateResult, ApiError> {
-        let message = ops::validate_config(self.read_scope(), params.profile.path)
+        let context = self.engine.load_context();
+        let message = ops::validate_config(self.read_scope(), params.profile.path, context)
             .await
             .map_err(data_error)?;
         Ok(ConfigValidateResult {
@@ -376,4 +386,18 @@ fn named<T>(
             .ok_or_else(|| ApiError::invalid_field(field, format!("unknown value {text:?}")))
     })
     .transpose()
+}
+
+fn prefixes(texts: Option<Vec<String>>) -> Result<Option<Vec<IpCidr>>, ApiError> {
+    texts
+        .map(|texts| {
+            texts
+                .iter()
+                .map(|text| {
+                    text.parse()
+                        .map_err(|_| ApiError::invalid_params(format!("invalid prefix: {text}")))
+                })
+                .collect()
+        })
+        .transpose()
 }

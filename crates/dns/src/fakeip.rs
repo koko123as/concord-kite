@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 
+use concord_common::Host;
 use concord_common::sync::lock;
 use tokio::sync::Notify;
 
@@ -9,15 +9,13 @@ use concord_config::net::IpCidr;
 
 use crate::DnsError;
 use crate::lru::LruCache;
+use crate::trie::ascii_lowercase;
 
 pub(crate) const STORE_SIZE: usize = 1000;
 /// mihomo's cache file keeps every address of the range; a v6 range is too wide to
 /// hold in memory, so a stored pool keeps at most this many.
 pub(crate) const STORED_SIZE: usize = 1 << 16;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"CFI1";
-pub const CACHE_MAGIC: &[u8; 4] = b"CFI2";
-const FRAME_SNAPSHOT: u8 = 1;
-const FRAME_DELTA: u8 = 2;
 
 fn to_bits(ip: IpAddr) -> u128 {
     match ip {
@@ -36,17 +34,13 @@ fn from_bits(bits: u128, v6: bool) -> IpAddr {
 
 struct PoolState {
     offset: u128,
-    cycle: bool,
-    by_host: LruCache<String, IpAddr>,
-    by_ip: LruCache<IpAddr, String>,
+    by_host: LruCache<Host, IpAddr>,
+    by_ip: LruCache<IpAddr, Host>,
     version: u64,
     saved: u64,
-    snapshot_required_at: u64,
-    pending_deltas: VecDeque<(u64, IpAddr, String)>,
-    capacity: usize,
 }
 
-fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: String) {
+fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: Host) {
     if let Some(old_host) = state.by_ip.remove(&ip) {
         state.by_host.remove(&old_host);
     }
@@ -65,6 +59,7 @@ pub struct FakeIpPool {
     gateway: u128,
     first: u128,
     last: u128,
+    capacity: usize,
     state: Mutex<PoolState>,
     changed: Notify,
 }
@@ -97,16 +92,13 @@ impl FakeIpPool {
             gateway,
             first,
             last,
+            capacity: size,
             state: Mutex::new(PoolState {
                 offset: first - 1,
-                cycle: false,
                 by_host: LruCache::new(size),
                 by_ip: LruCache::new(size),
                 version: 0,
                 saved: 0,
-                snapshot_required_at: 0,
-                pending_deltas: VecDeque::new(),
-                capacity: size,
             }),
             changed: Notify::new(),
         })
@@ -125,36 +117,30 @@ impl FakeIpPool {
     }
 
     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
-        let host = host.to_ascii_lowercase();
+        let host = ascii_lowercase(host);
         let mut state = lock(&self.state);
-        if let Some(ip) = state.by_host.get(&host).copied() {
+        if let Some(ip) = state.by_host.get(host.as_ref()).copied() {
             state.by_ip.get(&ip);
             return Some(ip);
         }
         match state.offset.checked_add(1) {
             Some(next) if next < self.last => state.offset = next,
-            _ => {
-                state.cycle = true;
-                state.offset = self.first;
-            }
+            _ => state.offset = self.first,
         }
         let ip = from_bits(state.offset, self.v6);
-        insert_mapping(&mut state, ip, host.clone());
+        insert_mapping(&mut state, ip, Host::from(host.as_ref()));
         self.mark_changed(&mut state);
-        let version = state.version;
-        if state.pending_deltas.len() >= state.capacity {
-            state.pending_deltas.clear();
-            state.snapshot_required_at = version;
-        } else {
-            state.pending_deltas.push_back((version, ip, host));
-        }
         Some(ip)
     }
 
     pub fn look_back(&self, ip: IpAddr) -> Option<String> {
+        self.name_of(ip).map(String::from)
+    }
+
+    pub(crate) fn name_of(&self, ip: IpAddr) -> Option<Host> {
         let mut state = lock(&self.state);
         let host = state.by_ip.get(&ip).cloned()?;
-        state.by_host.get(&host);
+        state.by_host.get(host.as_str());
         Some(host)
     }
 
@@ -175,66 +161,34 @@ impl FakeIpPool {
         to_bits(ip) == self.last && self.network.contains(ip)
     }
 
+    /// Whether `other` hands out the same addresses and keeps as many mappings.
+    pub(crate) fn allocates_like(&self, other: &FakeIpPool) -> bool {
+        (self.v6, self.first, self.last, self.capacity)
+            == (other.v6, other.first, other.last, other.capacity)
+    }
+
     pub fn flush(&self) {
-        {
-            let mut state = lock(&self.state);
-            state.by_host.clear();
-            state.by_ip.clear();
-            state.pending_deltas.clear();
-            state.cycle = false;
-            state.offset = self.first - 1;
-            self.mark_changed(&mut state);
-            state.snapshot_required_at = state.version;
-        }
+        let mut state = lock(&self.state);
+        state.by_host.clear();
+        state.by_ip.clear();
+        state.offset = self.first - 1;
+        self.mark_changed(&mut state);
     }
 
     pub fn is_empty(&self) -> bool {
         lock(&self.state).by_ip.is_empty()
     }
 
-    pub fn has_pending(&self) -> bool {
+    /// The snapshot to write, or `None` while the saved one is still current.
+    pub fn pending(&self) -> Option<(u64, Vec<u8>)> {
         let state = lock(&self.state);
-        state.version > state.saved
+        (state.version > state.saved).then(|| (state.version, self.encode(&state)))
     }
 
-    pub fn version(&self) -> u64 {
-        lock(&self.state).version
-    }
-
-    /// Pending delta frame since the last save, or `None` when no changes are pending or a full
-    /// snapshot is required (after `flush`, `adopt`, or delta-queue overflow).
-    pub fn pending_delta(&self) -> Option<(u64, Vec<u8>)> {
-        let state = lock(&self.state);
-        if state.version <= state.saved
-            || state.snapshot_required_at > state.saved
-            || state.pending_deltas.is_empty()
-        {
-            return None;
-        }
-        Some((state.version, self.encode_delta_frame(&state)))
-    }
-
-    pub fn pending_snapshot(&self) -> (u64, Vec<u8>) {
-        let state = lock(&self.state);
-        (state.version, self.encode_snapshot_frame(&state))
-    }
-
-    /// The change a snapshot or delta included is on disk.
+    /// The change a snapshot of this version included is on disk.
     pub fn mark_saved(&self, version: u64) {
-        {
-            let mut state = lock(&self.state);
-            state.saved = state.saved.max(version);
-            while state
-                .pending_deltas
-                .front()
-                .is_some_and(|(v, _, _)| *v <= state.saved)
-            {
-                state.pending_deltas.pop_front();
-            }
-            if state.pending_deltas.is_empty() {
-                state.pending_deltas.shrink_to_fit();
-            }
-        }
+        let mut state = lock(&self.state);
+        state.saved = state.saved.max(version);
     }
 
     /// Completes once after any number of changes made since the last time it completed.
@@ -247,88 +201,41 @@ impl FakeIpPool {
         self.changed.notify_one();
     }
 
-    #[cfg(test)]
-    fn legacy_snapshot(&self) -> Vec<u8> {
-        let state = lock(&self.state);
-        let mut out = Vec::new();
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        self.encode_snapshot_body(&state, &mut out);
-        out
-    }
-
-    fn encode_snapshot_frame(&self, state: &PoolState) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(FRAME_SNAPSHOT);
-        self.encode_snapshot_body(state, &mut out);
-        out
-    }
-
-    fn encode_snapshot_body(&self, state: &PoolState, out: &mut Vec<u8>) {
+    fn encode(&self, state: &PoolState) -> Vec<u8> {
+        let mut out = SNAPSHOT_MAGIC.to_vec();
         for bits in [self.first, self.last, state.offset] {
             out.extend_from_slice(&bits.to_le_bytes());
         }
-        out.push(u8::from(state.cycle));
+        // CFI1 has a flag byte here that nothing reads.
+        out.push(0);
         for (ip, host) in state.by_ip.entries_oldest_first() {
-            encode_entry(ip, host, out);
-        }
-    }
-
-    fn encode_delta_frame(&self, state: &PoolState) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(FRAME_DELTA);
-        out.extend_from_slice(&state.offset.to_le_bytes());
-        out.push(u8::from(state.cycle));
-        for (_, ip, host) in &state.pending_deltas {
-            encode_entry(*ip, host, &mut out);
+            encode_entry(ip, host, &mut out);
         }
         out
     }
 
-    /// Takes a legacy `CFI1` snapshot of this same range only: mihomo flushes a store whose
-    /// cursor lies outside the range, and a malformed one is no better.
+    /// Takes a snapshot of this same range only: mihomo flushes a store whose cursor lies
+    /// outside the range, and a malformed one is no better.
     pub fn restore(&self, bytes: &[u8]) -> bool {
-        let Some(rest) = bytes.strip_prefix(SNAPSHOT_MAGIC) else {
-            return false;
-        };
-        let Some(entries) = self.parse_snapshot_body(rest) else {
+        let Some(snapshot) = self.parse(bytes) else {
             return false;
         };
         let mut state = lock(&self.state);
-        apply_snapshot(&mut state, entries);
-        true
-    }
-
-    /// Replays a `CFI2` snapshot frame followed by zero or more delta frames. Returns `None` if
-    /// the snapshot frame is missing or invalid, or `Some(consumed)` with the number of frames
-    /// applied (`consumed < frames.len()` signals replay stopped at an unparseable delta frame).
-    pub fn restore_frames(&self, frames: &[impl AsRef<[u8]>]) -> Option<usize> {
-        let (first, deltas) = frames.split_first()?;
-        let (&FRAME_SNAPSHOT, body) = first.as_ref().split_first()? else {
-            return None;
-        };
-        let snapshot = self.parse_snapshot_body(body)?;
-        let mut state = lock(&self.state);
-        apply_snapshot(&mut state, snapshot);
-        let mut consumed = 1;
-        for frame in deltas {
-            let Some(delta) = self.parse_delta_frame(frame.as_ref()) else {
-                break;
-            };
-            for (ip, host) in delta.mappings {
-                insert_mapping(&mut state, ip, host);
-            }
-            state.offset = delta.offset;
-            state.cycle = delta.cycle;
-            consumed += 1;
+        state.by_host.clear();
+        state.by_ip.clear();
+        state.offset = snapshot.offset;
+        for (ip, host) in snapshot.mappings {
+            insert_mapping(&mut state, ip, host);
         }
-        Some(consumed)
+        true
     }
 
     fn valid_cursor(&self, offset: u128) -> bool {
         offset >= self.first - 1 && offset < self.last
     }
 
-    fn parse_snapshot_body(&self, mut rest: &[u8]) -> Option<Snapshot> {
+    fn parse(&self, bytes: &[u8]) -> Option<Snapshot> {
+        let mut rest = bytes.strip_prefix(SNAPSHOT_MAGIC)?;
         let mut bits = || -> Option<u128> {
             let (head, tail) = rest.split_first_chunk::<16>()?;
             rest = tail;
@@ -338,34 +245,7 @@ impl FakeIpPool {
         if first != self.first || last != self.last || !self.valid_cursor(offset) {
             return None;
         }
-        let (&cycle, rest) = rest.split_first()?;
-        let mappings = self.parse_entries(rest, false)?;
-        Some(Snapshot {
-            offset,
-            cycle: cycle != 0,
-            mappings,
-        })
-    }
-
-    fn parse_delta_frame(&self, bytes: &[u8]) -> Option<Snapshot> {
-        let (&FRAME_DELTA, rest) = bytes.split_first()? else {
-            return None;
-        };
-        let (offset, rest) = rest.split_first_chunk::<16>()?;
-        let offset = u128::from_le_bytes(*offset);
-        if !self.valid_cursor(offset) {
-            return None;
-        }
-        let (&cycle, rest) = rest.split_first()?;
-        let mappings = self.parse_entries(rest, true)?;
-        Some(Snapshot {
-            offset,
-            cycle: cycle != 0,
-            mappings,
-        })
-    }
-
-    fn parse_entries(&self, mut rest: &[u8], strict_range: bool) -> Option<Vec<(IpAddr, String)>> {
+        let (_flag, mut rest) = rest.split_first()?;
         let mut mappings = Vec::new();
         while !rest.is_empty() {
             let (ip, tail) = rest.split_first_chunk::<16>()?;
@@ -373,29 +253,28 @@ impl FakeIpPool {
             let (host, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
             rest = tail;
             let ip = u128::from_le_bytes(*ip);
-            if (self.first..self.last).contains(&ip) {
-                mappings.push((
-                    from_bits(ip, self.v6),
-                    std::str::from_utf8(host).ok()?.to_owned(),
-                ));
-            } else if strict_range {
+            if !(self.first..self.last).contains(&ip) {
                 return None;
             }
+            mappings.push((
+                from_bits(ip, self.v6),
+                Host::from(std::str::from_utf8(host).ok()?),
+            ));
         }
-        Some(mappings)
+        Some(Snapshot { offset, mappings })
     }
 
     /// Carries over the mappings of the previous configuration's pool whose addresses this
-    /// one hands out; the allocation cursor follows only for the same range.
-    pub fn adopt(&self, old: &FakeIpPool) {
+    /// one hands out; the allocation cursor follows only for the same range. False when
+    /// that leaves this one with none of them.
+    pub fn adopt(&self, old: &FakeIpPool) -> bool {
         if std::ptr::eq(self, old) {
-            return;
+            return true;
         }
         let mut mine = lock(&self.state);
         let theirs = lock(&old.state);
         mine.by_host.clear();
         mine.by_ip.clear();
-        mine.pending_deltas.clear();
         for (host, ip) in theirs.by_host.entries_oldest_first() {
             if self.hands_out(*ip) {
                 mine.by_host.insert(host, *ip);
@@ -408,10 +287,9 @@ impl FakeIpPool {
         }
         if old.first == self.first && old.last == self.last {
             mine.offset = theirs.offset;
-            mine.cycle = theirs.cycle;
         }
         self.mark_changed(&mut mine);
-        mine.snapshot_required_at = mine.version;
+        !mine.by_ip.is_empty()
     }
 }
 
@@ -424,21 +302,9 @@ fn encode_entry(ip: IpAddr, host: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(host.as_bytes());
 }
 
-fn apply_snapshot(state: &mut PoolState, entries: Snapshot) {
-    state.by_host.clear();
-    state.by_ip.clear();
-    state.pending_deltas.clear();
-    (state.offset, state.cycle) = (entries.offset, entries.cycle);
-    for (ip, host) in entries.mappings {
-        state.by_host.insert(host.clone(), ip);
-        state.by_ip.insert(ip, host);
-    }
-}
-
 struct Snapshot {
     offset: u128,
-    cycle: bool,
-    mappings: Vec<(IpAddr, String)>,
+    mappings: Vec<(IpAddr, Host)>,
 }
 
 #[cfg(test)]
@@ -570,11 +436,11 @@ mod tests {
         let old = pool("198.18.0.1/16");
         let a = old.lookup("a.com").unwrap();
         let b = old.lookup("b.com").unwrap();
-        let (_, frame) = old.pending_snapshot();
+        let (_, snapshot) = old.pending().unwrap();
 
         let new = pool("198.18.0.1/16");
-        assert_eq!(new.restore_frames(&[frame]), Some(1));
-        assert!(!new.has_pending());
+        assert!(new.restore(&snapshot));
+        assert!(new.pending().is_none());
         assert_eq!(new.look_back(a).as_deref(), Some("a.com"));
         assert_eq!(new.lookup("b.com"), Some(b));
         assert_eq!(new.lookup("c.com"), Some(ip("198.18.0.6")));
@@ -583,28 +449,24 @@ mod tests {
     #[test]
     fn a_change_stays_pending_until_a_snapshot_that_includes_it_is_saved() {
         let pool = pool("198.18.0.1/16");
-        assert!(!pool.has_pending());
-        assert!(pool.pending_delta().is_none());
+        assert!(pool.pending().is_none());
         pool.lookup("a.com");
-        let (first, _) = pool.pending_delta().unwrap();
-        assert!(pool.has_pending());
+        let (first, _) = pool.pending().unwrap();
         pool.lookup("b.com");
         pool.mark_saved(first);
-        let (second, _) = pool.pending_delta().unwrap();
+        let (second, _) = pool.pending().unwrap();
         pool.mark_saved(second);
         pool.mark_saved(first);
-        assert!(!pool.has_pending());
-        assert!(pool.pending_delta().is_none());
+        assert!(pool.pending().is_none());
         pool.flush();
-        assert!(pool.has_pending());
-        assert!(pool.pending_delta().is_none());
+        assert!(pool.pending().is_some());
     }
 
     #[test]
     fn a_snapshot_of_another_range_or_a_damaged_one_is_refused() {
         let old = pool("198.18.0.1/16");
         old.lookup("a.com");
-        let bytes = old.legacy_snapshot();
+        let (_, bytes) = old.pending().unwrap();
 
         let other = pool("198.19.0.1/16");
         assert!(!other.restore(&bytes));
@@ -613,7 +475,31 @@ mod tests {
         let same = pool("198.18.0.1/16");
         assert!(!same.restore(&bytes[..bytes.len() - 1]));
         assert!(!same.restore(b"CFI0"));
-        assert!(same.restore(&pool("198.18.0.1/16").legacy_snapshot()));
+        let mut stray = bytes.clone();
+        encode_entry(ip("198.19.0.4"), "stray.com", &mut stray);
+        assert!(!same.restore(&stray));
+        assert!(same.is_empty());
+        assert!(same.restore(&bytes));
+    }
+
+    #[test]
+    fn a_repeated_address_or_host_in_a_snapshot_leaves_one_pairing_the_last() {
+        let written = pool("198.18.0.1/16");
+        written.lookup("a.com");
+        let (_, mut bytes) = written.pending().unwrap();
+        let (first, second) = (ip("198.18.0.4"), ip("198.18.0.5"));
+        encode_entry(first, "b.com", &mut bytes);
+        encode_entry(second, "c.com", &mut bytes);
+        encode_entry(first, "c.com", &mut bytes);
+
+        let read = pool("198.18.0.1/16");
+        assert!(read.restore(&bytes));
+        assert_eq!(read.look_back(first).as_deref(), Some("c.com"));
+        assert_eq!(read.look_back(second), None);
+        assert_eq!(read.lookup("c.com"), Some(first));
+        for gone in ["a.com", "b.com"] {
+            assert_ne!(read.lookup(gone), Some(first), "{gone}");
+        }
     }
 
     #[test]
@@ -661,18 +547,12 @@ mod tests {
         lock(&pool.state).offset = u128::MAX;
         assert_eq!(pool.lookup("e.test"), Some(first));
 
-        // Corrupted snapshot/delta frames claiming offset == last (u128::MAX) must be rejected.
-        let mut bad_snapshot = vec![FRAME_SNAPSHOT];
+        // A corrupted snapshot claiming offset == last (u128::MAX) must be rejected.
+        let mut bad_snapshot = SNAPSHOT_MAGIC.to_vec();
         for bits in [pool.first, pool.last, pool.last] {
             bad_snapshot.extend_from_slice(&bits.to_le_bytes());
         }
         bad_snapshot.push(0);
-        assert!(pool.restore_frames(&[bad_snapshot]).is_none());
-
-        let (_, good_snapshot) = pool.pending_snapshot();
-        let mut bad_delta = vec![FRAME_DELTA];
-        bad_delta.extend_from_slice(&pool.last.to_le_bytes());
-        bad_delta.push(0);
-        assert_eq!(pool.restore_frames(&[good_snapshot, bad_delta]), Some(1));
+        assert!(!pool.restore(&bad_snapshot));
     }
 }

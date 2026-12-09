@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
-use concord_api::RuleView;
+use concord_api::{RuleView, connection_info};
+use concord_common::ConnRecord;
 use concord_platform::local_utc_offset;
 use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
     Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
-use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -103,6 +105,44 @@ pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
     Value::Object(map)
 }
 
+pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -> Value {
+    let mut map = Map::new();
+    map.insert("name".into(), json!(info.name));
+    map.insert("type".into(), json!("Proxy"));
+    map.insert("vehicleType".into(), json!(info.vehicle_type));
+    let members = members.iter().map(|(info, state)| node(info, Some(state)));
+    map.insert("proxies".into(), Value::Array(members.collect()));
+    map.insert(
+        "testUrl".into(),
+        json!(info.test_url.clone().unwrap_or_default()),
+    );
+    map.insert(
+        "expectedStatus".into(),
+        json!(info.expected_status.clone().unwrap_or_default()),
+    );
+    map.insert(
+        "updatedAt".into(),
+        json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
+    );
+    if let Some(sub) = &info.subscription_info {
+        map.insert(
+            "subscriptionInfo".into(),
+            json!({
+                "Upload": sub.upload,
+                "Download": sub.download,
+                "Total": sub.total,
+                "Expire": sub.expire,
+            }),
+        );
+    }
+    Value::Object(map)
+}
+
+pub enum Member<'a> {
+    Group(&'a GroupInfo),
+    Node(&'a NodeInfo),
+}
+
 /// Every name `proxies` can answer for, as mihomo's `tunnel.Proxies()`.
 pub struct Catalog {
     pub groups: ProxyGroups,
@@ -153,77 +193,39 @@ impl Catalog {
         json!({ "proxies": list })
     }
 
-    /// A member of `default_provider`.
-    pub fn default_member(&self, name: &str) -> Option<Value> {
-        if name == "GLOBAL" {
-            return None;
-        }
-        if let Some(info) = self.group(name) {
-            return Some(group(info, self.states.get(name)));
-        }
-        let info = self
-            .groups
-            .nodes
-            .iter()
-            .find(|node| node.name == name && node.provider.is_none())?;
-        Some(node(info, self.states.get(name)))
+    /// The members of `default_provider`: the profile's own proxies and groups.
+    fn default_members(&self) -> impl Iterator<Item = Member<'_>> {
+        let nodes = self.groups.nodes.iter();
+        let groups = self.groups.groups.iter();
+        nodes
+            .filter(|node| node.provider.is_none())
+            .map(Member::Node)
+            .chain(
+                groups
+                    .filter(|info| info.name != "GLOBAL")
+                    .map(Member::Group),
+            )
     }
 
-    fn provider_nodes(&self, provider: Option<&str>) -> Vec<Value> {
-        self.groups
-            .nodes
-            .iter()
-            .filter(|info| info.provider.as_deref() == provider)
-            .map(|info| node(info, self.states.get(&info.name)))
-            .collect()
+    pub fn default_member(&self, name: &str) -> Option<Member<'_>> {
+        self.default_members().find(|member| match member {
+            Member::Group(info) => info.name == name,
+            Member::Node(info) => info.name == name,
+        })
     }
 
-    pub fn provider(&self, info: &ProviderInfo) -> Value {
-        let mut map = Map::new();
-        map.insert("name".into(), json!(info.name));
-        map.insert("type".into(), json!("Proxy"));
-        map.insert("vehicleType".into(), json!(info.vehicle_type));
-        map.insert(
-            "proxies".into(),
-            Value::Array(self.provider_nodes(Some(&info.name))),
-        );
-        map.insert(
-            "testUrl".into(),
-            json!(info.test_url.clone().unwrap_or_default()),
-        );
-        map.insert(
-            "expectedStatus".into(),
-            json!(info.expected_status.clone().unwrap_or_default()),
-        );
-        map.insert(
-            "updatedAt".into(),
-            json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
-        );
-        if let Some(sub) = &info.subscription_info {
-            map.insert(
-                "subscriptionInfo".into(),
-                json!({
-                    "Upload": sub.upload,
-                    "Download": sub.download,
-                    "Total": sub.total,
-                    "Expire": sub.expire,
-                }),
-            );
+    pub fn shape(&self, member: Member<'_>) -> Value {
+        match member {
+            Member::Group(info) => group(info, self.states.get(&info.name)),
+            Member::Node(info) => node(info, self.states.get(&info.name)),
         }
-        Value::Object(map)
     }
 
     /// mihomo's reserved `default` provider: the profile's own proxies and groups
     /// (`config/config.go:967-976`).
     pub fn default_provider(&self) -> Value {
-        let mut proxies = self.provider_nodes(None);
-        proxies.extend(
-            self.groups
-                .groups
-                .iter()
-                .filter(|info| info.name != "GLOBAL")
-                .map(|info| group(info, self.states.get(&info.name))),
-        );
+        let members = self.default_members().map(|member| self.shape(member));
+        let proxies: Vec<Value> = members.collect();
         json!({
             "name": "default",
             "type": "Proxy",
@@ -535,58 +537,25 @@ pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
     }
 }
 
-struct ConnectionSeq<I>(I);
-
-impl<'a, I> Serialize for ConnectionSeq<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let iter = self.0.clone();
-        let mut seq = serializer.serialize_seq(iter.size_hint().1)?;
-        for info in iter {
-            seq.serialize_element(&connection(info))?;
-        }
-        seq.end()
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub download_total: i64,
+    pub upload_total: i64,
+    #[serde(serialize_with = "connection_seq")]
+    pub connections: Vec<Arc<ConnRecord>>,
+    pub memory: u64,
 }
 
-pub struct Snapshot<I> {
-    download_total: i64,
-    upload_total: i64,
-    connections: ConnectionSeq<I>,
-    memory: u64,
-}
-
-impl<'a, I> Serialize for Snapshot<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("Snapshot", 4)?;
-        state.serialize_field("downloadTotal", &self.download_total)?;
-        state.serialize_field("uploadTotal", &self.upload_total)?;
-        state.serialize_field("connections", &self.connections)?;
-        state.serialize_field("memory", &self.memory)?;
-        state.end()
+fn connection_seq<S: Serializer>(
+    list: &[Arc<ConnRecord>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut entries = serializer.serialize_seq(Some(list.len()))?;
+    for record in list {
+        entries.serialize_element(&connection(&connection_info(record)))?;
     }
-}
-
-pub fn snapshot<'a, I>(
-    connections: I,
-    upload_total: i64,
-    download_total: i64,
-    memory: u64,
-) -> Snapshot<I>
-where
-    I: Iterator<Item = &'a ConnectionInfo> + Clone,
-{
-    Snapshot {
-        download_total,
-        upload_total,
-        connections: ConnectionSeq(connections),
-        memory,
-    }
+    entries.end()
 }
 
 fn dns_records(records: &[DnsRecord]) -> Value {
@@ -637,8 +606,84 @@ pub fn dns(result: &DnsQueryResult) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::Ordering;
+
+    use concord_common::{ConnMeta, DnsMode, Host, InboundInfo, InboundKind};
+
     use super::*;
+
+    pub(crate) fn record(seq: u64) -> Arc<ConnRecord> {
+        Arc::new(sparse(seq))
+    }
+
+    fn sparse(seq: u64) -> ConnRecord {
+        let meta = ConnMeta {
+            network: concord_common::Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: "127.0.0.1:1234".parse().unwrap(),
+            dst_ip: None,
+            dst_port: 443,
+            host: Host::default(),
+            sniff_host: Host::default(),
+            dns_mode: None,
+            uid: None,
+            process: String::new(),
+            process_path: String::new(),
+            remote_destination: String::new(),
+            src_geoip: None,
+            dst_geoip: None,
+            src_asn: String::new(),
+            dst_asn: String::new(),
+            rematch_name: String::new(),
+            special_rules: String::new(),
+            special_proxy: String::new(),
+        };
+        let mut record = ConnRecord::new(
+            meta,
+            Box::new([Arc::from("DIRECT")]),
+            Box::new([]),
+            Arc::from("MATCH"),
+            Arc::from(""),
+            true,
+            0,
+        );
+        record.seq = seq;
+        record
+    }
+
+    fn dense(seq: u64) -> ConnRecord {
+        let mut record = sparse(seq);
+        let meta = &mut record.meta;
+        meta.network = concord_common::Network::Udp;
+        meta.inbound = InboundInfo::new(InboundKind::Tun);
+        meta.inbound.name = "in-\"main\"\\1".into();
+        meta.inbound.addr = Some("198.18.0.1:7890".parse().unwrap());
+        meta.inbound.user = Some("u\"ser\r\n".into());
+        meta.src = "[::1]:65535".parse().unwrap();
+        meta.dst_ip = Some("2001:db8::1".parse().unwrap());
+        meta.host = Host::from("sub.\"quoted\"\\host\n\t\u{0001}中文.example.test");
+        meta.sniff_host = Host::from("sniff.example.test");
+        meta.dns_mode = Some(DnsMode::FakeIp);
+        meta.uid = Some(1000);
+        meta.process = "app \"name\" 日本語".into();
+        meta.process_path = "C:\\Program Files\\App\\bin.exe".into();
+        meta.remote_destination = "93.184.216.34".into();
+        meta.src_geoip = Some(vec!["CN".into(), "PRIVATE".into()]);
+        meta.dst_geoip = Some(Vec::new());
+        meta.src_asn = "AS13335".into();
+        meta.dst_asn = "AS15169".into();
+        meta.rematch_name = "re\"match".into();
+        meta.special_rules = "sp\\rules".into();
+        meta.special_proxy = "sp\"proxy".into();
+        record.chains = Box::new([Arc::from("exit-node"), Arc::from("GLOBAL")]);
+        record.provider_chains = Box::new([Arc::from("provider-a"), Arc::from("")]);
+        record.rule = "DomainSuffix".into();
+        record.rule_payload = "example.\"test\"".into();
+        record.upload.store(u64::MAX, Ordering::Relaxed);
+        record.download.store(987_654_321_000, Ordering::Relaxed);
+        record
+    }
 
     fn legacy_connection(info: &ConnectionInfo) -> Value {
         json!({
@@ -713,7 +758,13 @@ mod tests {
 
     #[test]
     fn streaming_snapshot_is_byte_for_byte_identical_to_dom() {
-        let empty_new = serde_json::to_vec(&snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
+        let empty_new = serde_json::to_vec(&Snapshot {
+            download_total: 0,
+            upload_total: 0,
+            connections: Vec::new(),
+            memory: 0,
+        })
+        .unwrap();
         let empty_old = serde_json::to_vec(&legacy_snapshot(std::iter::empty(), 0, 0, 0)).unwrap();
         assert_eq!(empty_new, empty_old);
         assert_eq!(
@@ -813,9 +864,17 @@ mod tests {
             );
         }
 
-        let snap_new = serde_json::to_vec(&snapshot(list.iter(), 123_456, 789_012, 4_096)).unwrap();
+        let records = [Arc::new(dense(7)), record(8)];
+        let infos = records.each_ref().map(|record| connection_info(record));
+        let snap_new = serde_json::to_vec(&Snapshot {
+            download_total: 789_012,
+            upload_total: 123_456,
+            connections: records.to_vec(),
+            memory: 4_096,
+        })
+        .unwrap();
         let snap_old =
-            serde_json::to_vec(&legacy_snapshot(list.iter(), 123_456, 789_012, 4_096)).unwrap();
+            serde_json::to_vec(&legacy_snapshot(infos.iter(), 123_456, 789_012, 4_096)).unwrap();
         assert_eq!(
             std::str::from_utf8(&snap_new).unwrap(),
             std::str::from_utf8(&snap_old).unwrap()

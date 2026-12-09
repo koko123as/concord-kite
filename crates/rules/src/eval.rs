@@ -4,16 +4,19 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use concord_common::addr::is_lan;
+use concord_common::domain::lowercase;
 use concord_common::{FlowMeta, InboundKind, Network, RouteState};
+use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 use concord_config::net::{IpCidr, PortRange};
 use concord_config::rule::UidRange;
 
-use crate::geo::{GeoStore, SiteSlot, is_lan};
+use crate::geo::{GeoStore, SiteSlot};
 use crate::observed::Observed;
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{UrlCache, UrlNode, UrlSet};
-use crate::text::{equal_fold, go_lower, wildcard_match};
+use crate::text::equal_fold;
 
 /// Why evaluation stopped before an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,7 +392,7 @@ impl<'a> Ev<'a> {
                         wildcard_match(pattern, target.as_bytes(), true)
                     }
                     ProcessMode::Wildcard(pattern) => {
-                        wildcard_match(pattern, go_lower(target).as_bytes(), false)
+                        wildcard_match(pattern, lowercase(target).as_bytes(), false)
                     }
                 }
             }

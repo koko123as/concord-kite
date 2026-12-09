@@ -85,6 +85,22 @@ fn tcp_packet_with_options(
 }
 
 #[tokio::test]
+async fn a_stopped_stack_ends_its_listeners() {
+    let wired = Stack::start(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let mut accepted = wired.stack.listen_tcp(1);
+    wired.driver.stop();
+    let ended = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await;
+    assert!(matches!(ended, Ok(None)));
+}
+
+#[tokio::test]
 async fn answers_pings_to_its_own_addresses_only() {
     let wired = Stack::start(
         &StackConfig {
@@ -133,7 +149,7 @@ async fn answers_pings_to_its_own_addresses_only() {
 }
 
 #[tokio::test]
-async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() {
+async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
     let wired = Stack::start(
         &StackConfig {
             addrs: vec![ADDR.into()],
@@ -187,11 +203,11 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
 
     let mut expected = Vec::new();
     let mut seq = peer_iss.wrapping_add(1);
-    let mut batch = VecDeque::new();
+    let mut batch = Vec::new();
     for index in 0..8u8 {
         let chunk = vec![index.wrapping_add(1); 1000];
         expected.extend_from_slice(&chunk);
-        batch.push_back(tcp_packet(
+        batch.push(tcp_packet(
             peer,
             local,
             seq,
@@ -201,8 +217,9 @@ async fn a_receive_batch_delivers_multiple_tcp_segments_to_an_attached_socket() 
         ));
         seq = seq.wrapping_add(chunk.len() as u32);
     }
-    send.send_batch(&mut batch).await.unwrap();
-    assert!(batch.is_empty());
+    for packet in batch {
+        send.send(packet.try_into_ip().unwrap()).await.unwrap();
+    }
 
     let mut received = vec![0u8; expected.len()];
     tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut received))
@@ -1001,7 +1018,7 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
+async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
     use std::sync::mpsc as std_mpsc;
 
     struct PanickingDrainRx {
@@ -1042,12 +1059,7 @@ async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
         .recv_timeout(Duration::from_secs(2))
         .expect("driver did not enter panicking drain_batches");
 
-    // wait_finished must resolve immediately to false (lost ownership) rather than reporting
-    // false success when drain_batches unwinds while DirectSlot::Draining is in place.
-    assert!(
-        !wired.driver.wait_finished(Duration::from_secs(2)).await,
-        "wait_finished must return false when DirectRx ownership is lost during drain panic"
-    );
+    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
     assert!(wired.driver.is_finished());
     let mut rx_return = wired.rx_return;
     assert!(
@@ -1061,7 +1073,7 @@ async fn drain_panic_reports_lost_ownership_and_wait_finished_returns_false() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
+async fn a_dropped_rx_return_still_closes_the_direct_source() {
     struct CloseTracker {
         wake: Arc<Notify>,
         closed: Arc<AtomicBool>,
@@ -1098,11 +1110,118 @@ async fn dropped_rx_return_closes_source_and_wait_finished_returns_false() {
     drop(wired.rx_return);
 
     wired.driver.stop();
-    assert!(
-        !wired.driver.wait_finished(Duration::from_secs(2)).await,
-        "wait_finished must return false when rx_return receiver was already dropped"
-    );
+    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
     assert!(closed.load(Ordering::SeqCst));
     assert!(wired.driver.is_finished());
     assert!(!wired.stack.try_inline_rx());
+}
+
+struct QueueRx {
+    wake: Arc<Notify>,
+    queue: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl DirectRx for QueueRx {
+    fn open(&mut self) {}
+
+    fn close(&mut self) {}
+
+    fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+        let packets = std::mem::take(&mut *self.queue.lock().unwrap());
+        if !packets.is_empty() {
+            let slices: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
+            visit(&slices);
+        }
+    }
+
+    fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        false
+    }
+
+    fn wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_packet_too_big_through_the_direct_source_shrinks_the_tcp_segments() {
+    let wake = Arc::new(Notify::new());
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let feed = |packet: &[u8]| {
+        queue.lock().unwrap().push(packet.to_vec());
+        wake.notify_one();
+    };
+    let wired = Stack::start_with_rx(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+        Some(Box::new(QueueRx {
+            wake: wake.clone(),
+            queue: queue.clone(),
+        })),
+    );
+    let mut recv = wired.recv;
+    let mut out = Vec::new();
+    let peer: SocketAddr = "100.64.0.1:9000".parse().unwrap();
+    let mut conn = wired
+        .stack
+        .connect_tcp(peer, Congestion::default())
+        .unwrap();
+    recv.recv_many(&mut out, 8).await.unwrap();
+    let ip = parse_ip(&out[0]).unwrap();
+    let syn = parse_tcp(ip.l4).unwrap();
+    assert!(syn.has(FLAG_SYN));
+    let local = SocketAddr::new(ip.src, syn.src_port);
+    let syn_ack = tcp_packet_with_options(
+        peer,
+        local,
+        70_000,
+        syn.seq.wrapping_add(1),
+        FLAG_SYN | FLAG_ACK,
+        &TcpOptions {
+            mss: Some(1240),
+            ..TcpOptions::default()
+        },
+        &[],
+    );
+    feed(&syn_ack);
+    std::future::poll_fn(|cx| conn.poll_established(cx))
+        .await
+        .unwrap();
+
+    conn.write_all(&[7u8; 4000]).await.unwrap();
+    let first = loop {
+        out.clear();
+        recv.recv_many(&mut out, 8).await.unwrap();
+        if let Some(data) = out.iter().find(|packet| {
+            parse_ip(packet)
+                .is_ok_and(|ip| parse_tcp(ip.l4).is_ok_and(|seg| !seg.payload.is_empty()))
+        }) {
+            break data.to_vec();
+        }
+    };
+    assert_eq!(first.len(), 1280);
+    let mut ptb = vec![0; concord_netstack::icmp::PACKET_TOO_BIG_MAX];
+    let len = concord_netstack::icmp::build_packet_too_big(&mut ptb, &first, 1000).unwrap();
+    feed(&ptb[..len]);
+    let first_seq = parse_tcp(parse_ip(&first).unwrap().l4).unwrap().seq;
+    let resent = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            out.clear();
+            recv.recv_many(&mut out, 8).await.unwrap();
+            if let Some(packet) = out.iter().find(|packet| {
+                parse_ip(packet)
+                    .is_ok_and(|ip| parse_tcp(ip.l4).is_ok_and(|seg| seg.seq == first_seq))
+            }) {
+                break packet.len();
+            }
+        }
+    })
+    .await
+    .expect("the stack never resent the segment the Packet Too Big quoted");
+    assert_eq!(resent, 1000);
+    wired.driver.stop();
 }

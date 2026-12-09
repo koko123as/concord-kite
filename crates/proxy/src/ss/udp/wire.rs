@@ -1,10 +1,8 @@
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256, Block};
-use bytes::Bytes;
 use chacha20::R20;
 use chacha20poly1305::ChaCha8Poly1305;
 use chacha20poly1305::aead::AeadInOut;
@@ -26,21 +24,26 @@ const TAG_LEN: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scheme {
+    Legacy(Legacy),
+    Aes2022,
+    Chacha2022,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Legacy {
     Plain,
     Aead,
     Stream,
-    Aes2022,
-    Chacha2022,
 }
 
 impl Scheme {
     pub(crate) fn of(kind: CipherKind) -> Self {
         if kind.is_none() {
-            Scheme::Plain
+            Scheme::Legacy(Legacy::Plain)
         } else if kind.is_aead() {
-            Scheme::Aead
+            Scheme::Legacy(Legacy::Aead)
         } else if kind.is_stream() {
-            Scheme::Stream
+            Scheme::Legacy(Legacy::Stream)
         } else if matches!(
             kind,
             CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305
@@ -50,11 +53,6 @@ impl Scheme {
         } else {
             Scheme::Aes2022
         }
-    }
-
-    #[cfg(feature = "server")]
-    pub(crate) fn is_2022(self) -> bool {
-        matches!(self, Scheme::Aes2022 | Scheme::Chacha2022)
     }
 }
 
@@ -109,9 +107,12 @@ pub(crate) struct PacketIds {
 
 impl PacketIds {
     pub(crate) fn read(header: &[u8]) -> io::Result<Self> {
+        let short = || invalid_data("short packet");
+        let (session, rest) = header.split_first_chunk::<8>().ok_or_else(short)?;
+        let packet = rest.first_chunk::<8>().ok_or_else(short)?;
         Ok(PacketIds {
-            session: u64::from_be_bytes(first8(header)?),
-            packet: u64::from_be_bytes(first8(header.get(8..).unwrap_or_default())?),
+            session: u64::from_be_bytes(*session),
+            packet: u64::from_be_bytes(*packet),
         })
     }
 
@@ -124,7 +125,7 @@ impl PacketIds {
     }
 }
 
-/// sing-shadowsocks2 seals 2022-blake3-chacha8-poly1305 datagrams with an XChaCha8 whose
+/// metacubex/sing-shadowsocks seals 2022-blake3-chacha8-poly1305 datagrams with an XChaCha8 whose
 /// subkey comes from a full 20-round HChaCha; RustCrypto's XChaCha8 uses an 8-round
 /// HChaCha, which the server cannot open.
 pub(crate) enum Cipher2022 {
@@ -207,22 +208,25 @@ pub(super) fn open_addr(pkt: &mut PacketBuf) -> io::Result<Address> {
     Ok(addr)
 }
 
-fn v1_overhead(kind: CipherKind, scheme: Scheme) -> (usize, usize) {
-    if scheme == Scheme::Aead {
-        (kind.salt_len(), kind.tag_len())
-    } else {
-        (kind.iv_len(), 0)
+fn v1_overhead(kind: CipherKind, scheme: Legacy) -> (usize, usize) {
+    match scheme {
+        Legacy::Plain => (0, 0),
+        Legacy::Aead => (kind.salt_len(), kind.tag_len()),
+        Legacy::Stream => (kind.iv_len(), 0),
     }
 }
 
-pub(super) fn seal_v1(
+pub(super) fn seal_legacy(
     kind: CipherKind,
-    scheme: Scheme,
+    scheme: Legacy,
     key: &[u8],
     pkt: &mut PacketBuf,
     dst: &Address,
 ) -> io::Result<()> {
     seal_addr(pkt, dst)?;
+    if scheme == Legacy::Plain {
+        return Ok(());
+    }
     let (prefix, tag) = v1_overhead(kind, scheme);
     if pkt.spare_mut().len() < tag {
         return Err(invalid_data("udp packet too large"));
@@ -239,12 +243,15 @@ pub(super) fn seal_v1(
     Ok(())
 }
 
-pub(super) fn open_v1(
+pub(crate) fn open_stateless(
     kind: CipherKind,
-    scheme: Scheme,
+    scheme: Legacy,
     key: &[u8],
     pkt: &mut PacketBuf,
 ) -> io::Result<Address> {
+    if scheme == Legacy::Plain {
+        return open_addr(pkt);
+    }
     let (prefix, tag) = v1_overhead(kind, scheme);
     let total = pkt.len();
     if total < prefix + tag {
@@ -263,42 +270,20 @@ pub(super) fn open_v1(
 #[cfg(feature = "server")]
 pub(crate) fn seal_stateless(
     kind: CipherKind,
-    scheme: Scheme,
+    scheme: Legacy,
     key: &[u8],
     payload: &[u8],
     from: &Address,
 ) -> io::Result<PacketBuf> {
-    let (prefix, tag) = if scheme == Scheme::Plain {
-        (0, 0)
-    } else {
-        v1_overhead(kind, scheme)
-    };
+    let (prefix, tag) = v1_overhead(kind, scheme);
     let hdr_len = prefix + SOCKS.len(from);
     let mut pkt = PacketBuf::with_headroom(hdr_len);
     if payload.len() + tag > pkt.spare_mut().len() {
         return Err(invalid_data("udp packet too large"));
     }
     pkt.extend_from_slice(payload);
-    if scheme == Scheme::Plain {
-        seal_addr(&mut pkt, from)?;
-    } else {
-        seal_v1(kind, scheme, key, &mut pkt, from)?;
-    }
+    seal_legacy(kind, scheme, key, &mut pkt, from)?;
     Ok(pkt)
-}
-
-#[cfg(feature = "server")]
-pub(crate) fn open_stateless(
-    kind: CipherKind,
-    scheme: Scheme,
-    key: &[u8],
-    pkt: &mut PacketBuf,
-) -> io::Result<Address> {
-    match scheme {
-        Scheme::Plain => open_addr(pkt),
-        Scheme::Aead | Scheme::Stream => open_v1(kind, scheme, key, pkt),
-        Scheme::Aes2022 | Scheme::Chacha2022 => Err(invalid_data("expected legacy cipher")),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -313,20 +298,6 @@ impl Header2022 {
             Header2022::Client => TYPE_CLIENT,
             Header2022::Server { .. } => TYPE_SERVER,
         }
-    }
-
-    pub(crate) fn next_packet_id(self, counter: &AtomicU64) -> io::Result<u64> {
-        let prev = if counter.load(Ordering::Relaxed) <= i64::MAX as u64 {
-            counter.fetch_add(1, Ordering::Relaxed)
-        } else {
-            counter
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|_| invalid_data("shadowsocks 2022 packet id exhausted"))?
-        };
-        Ok(match self {
-            Header2022::Client => prev,
-            Header2022::Server { .. } => prev + 1,
-        })
     }
 }
 
@@ -356,235 +327,238 @@ fn parse_2022_header(
     expected: Header2022,
     now: u64,
 ) -> io::Result<(Address, usize)> {
-    let mut cursor = Cursor {
-        buf: plain,
-        pos: start,
-    };
-    let kind = cursor.take(1)?.first().copied().unwrap_or(0);
+    let short = || invalid_data("short shadowsocks 2022 udp packet");
+    let rest = plain.get(start..).ok_or_else(short)?;
+    let (&kind, rest) = rest.split_first().ok_or_else(short)?;
     if kind != expected.wire_type() {
         return Err(invalid_data("invalid socket type"));
     }
-    let stamp = u64::from_be_bytes(first8(cursor.take(8)?)?);
-    if now.abs_diff(stamp) > MAX_SKEW_SECS {
+    let (stamp, mut rest) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+    if now.abs_diff(u64::from_be_bytes(*stamp)) > MAX_SKEW_SECS {
         return Err(invalid_data("invalid timestamp"));
     }
     if let Header2022::Server { client_session } = expected {
-        let client = u64::from_be_bytes(first8(cursor.take(8)?)?);
-        if client != client_session {
+        let (client, tail) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+        if u64::from_be_bytes(*client) != client_session {
             return Err(invalid_data("unexpected client session id"));
         }
+        rest = tail;
     }
-    let pad = cursor.take(2)?;
-    let pad = usize::from(u16::from_be_bytes([
-        pad.first().copied().unwrap_or(0),
-        pad.get(1).copied().unwrap_or(0),
-    ]));
-    cursor.take(pad)?;
-    let (addr, used) = SOCKS
-        .parse(plain.get(cursor.pos..).unwrap_or_default())?
-        .ok_or_else(|| invalid_data("short shadowsocks 2022 udp packet"))?;
-    Ok((addr, cursor.pos + used))
+    let (pad, rest) = rest.split_first_chunk::<2>().ok_or_else(short)?;
+    let rest = rest
+        .get(usize::from(u16::from_be_bytes(*pad))..)
+        .ok_or_else(short)?;
+    let (addr, used) = SOCKS.parse(rest)?.ok_or_else(short)?;
+    Ok((addr, plain.len() - rest.len() + used))
+}
+
+/// What one direction's packets are sealed with. Under the AES ciphers the ids travel apart,
+/// in a header block that identity headers follow; the ChaCha ciphers seal them with the
+/// body.
+pub(crate) enum Seal2022 {
+    Aes {
+        body: Cipher2022,
+        header: EcbKey,
+        identity: Vec<(EcbKey, [u8; 16])>,
+    },
+    Chacha(Cipher2022),
+}
+
+impl Seal2022 {
+    /// `key` is the one the ids' session subkey and the header block use.
+    /// sing-shadowsocks2 EIH: with `ipsks` the packet header goes out under the first, and
+    /// after it one identity header per iPSK, the next key's hash XOR the plain header.
+    pub(crate) fn aes(
+        kind: CipherKind,
+        key: &[u8],
+        session: u64,
+        ipsks: &[bytes::Bytes],
+    ) -> io::Result<Self> {
+        let identity = ipsks
+            .iter()
+            .enumerate()
+            .map(|(index, ipsk)| {
+                let next = ipsks.get(index + 1).map_or(key, |next| &next[..]);
+                let mut hash = [0u8; 16];
+                hash.copy_from_slice(&blake3::hash(next).as_bytes()[..16]);
+                Ok((EcbKey::new(ipsk)?, hash))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Seal2022::Aes {
+            body: Cipher2022::new(kind, key, session)?,
+            header: EcbKey::new(key)?,
+            identity,
+        })
+    }
+
+    pub(crate) fn chacha(kind: CipherKind, key: &[u8], session: u64) -> io::Result<Self> {
+        Cipher2022::new(kind, key, session).map(Seal2022::Chacha)
+    }
+
+    /// The envelope ahead of the body on the wire, and what a client reserves for it. A
+    /// `PacketBuf` loses the reservation from what it can hold, so AES alone keeps the
+    /// nonce's room that its envelope does not use.
+    pub(super) fn headroom(&self) -> (usize, usize) {
+        match self {
+            Seal2022::Aes { identity, .. } => {
+                let wire = 16 * (1 + identity.len());
+                (wire, NONCE_2022 + wire)
+            }
+            Seal2022::Chacha(_) => (NONCE_2022 + 16, NONCE_2022 + 16),
+        }
+    }
 }
 
 pub(super) fn seal_2022_envelope(
-    scheme: Scheme,
-    tag: usize,
     ids: PacketIds,
-    cipher: &Cipher2022,
-    header_ecb: Option<&EcbKey>,
-    identity: &[(EcbKey, [u8; 16])],
+    seal: &Seal2022,
     pkt: &mut PacketBuf,
 ) -> io::Result<()> {
-    if pkt.spare_mut().len() < tag {
+    if pkt.spare_mut().len() < TAG_LEN {
         return Err(invalid_data("udp packet too large"));
     }
     let mut id_bytes = ids.to_bytes();
-    if scheme == Scheme::Chacha2022 {
-        pkt.prepend(16).copy_from_slice(&id_bytes);
-        pkt.advance(tag);
-        let mut nonce = [0u8; NONCE_2022];
-        rand::rng().fill(&mut nonce);
-        cipher.encrypt_packet(&nonce, pkt.as_mut_slice());
-        pkt.prepend(NONCE_2022).copy_from_slice(&nonce);
-        return Ok(());
-    }
-    pkt.advance(tag);
+    let (body, header, identity) = match seal {
+        Seal2022::Aes {
+            body,
+            header,
+            identity,
+        } => (body, header, identity),
+        Seal2022::Chacha(body) => {
+            pkt.prepend(16).copy_from_slice(&id_bytes);
+            pkt.advance(TAG_LEN);
+            let mut nonce = [0u8; NONCE_2022];
+            rand::rng().fill(&mut nonce);
+            body.encrypt_packet(&nonce, pkt.as_mut_slice());
+            pkt.prepend(NONCE_2022).copy_from_slice(&nonce);
+            return Ok(());
+        }
+    };
+    pkt.advance(TAG_LEN);
     let (_, nonce) = id_bytes.split_at(4);
-    cipher.encrypt_packet(nonce, pkt.as_mut_slice());
+    body.encrypt_packet(nonce, pkt.as_mut_slice());
     for (ecb_key, hash) in identity.iter().rev() {
-        let mut header = [0u8; 16];
-        for ((out, h), id) in header.iter_mut().zip(hash).zip(&id_bytes) {
+        let mut block = [0u8; 16];
+        for ((out, h), id) in block.iter_mut().zip(hash).zip(&id_bytes) {
             *out = h ^ id;
         }
-        ecb_key.encrypt(&mut header)?;
-        pkt.prepend(16).copy_from_slice(&header);
+        ecb_key.encrypt(&mut block)?;
+        pkt.prepend(16).copy_from_slice(&block);
     }
-    let first = identity
-        .first()
-        .map(|(key, _)| key)
-        .or(header_ecb)
-        .ok_or_else(|| invalid_data("missing aes key"))?;
+    let first = identity.first().map_or(header, |(key, _)| key);
     first.encrypt(&mut id_bytes)?;
     pkt.prepend(16).copy_from_slice(&id_bytes);
     Ok(())
 }
 
-pub(crate) struct Open2022<'a> {
+pub(crate) struct Open2022 {
     pub(crate) kind: CipherKind,
-    pub(crate) scheme: Scheme,
-    pub(crate) psk: &'a [u8],
-    pub(crate) ecb: Option<&'a EcbKey>,
-    pub(crate) chacha: Option<&'a Cipher2022>,
     pub(crate) now: u64,
     pub(crate) expected: Header2022,
 }
 
-pub(crate) struct Opened2022<U> {
+pub(crate) struct Opened2022 {
     pub(crate) ids: PacketIds,
     pub(crate) dst: Address,
-    #[cfg(feature = "server")]
-    pub(crate) user: Option<U>,
-    #[cfg(feature = "server")]
-    pub(crate) user_key: Option<Bytes>,
-    pub(crate) cipher: Option<Cipher2022>,
-    #[cfg(not(feature = "server"))]
-    _user: std::marker::PhantomData<U>,
 }
 
-pub(crate) fn open_2022_packet<U>(
-    params: &Open2022<'_>,
+/// An AES packet, with the session cipher that opened it. `key_of` is given the ids; it names
+/// the key that seals the body and the cipher a known session already has for it.
+pub(crate) fn open_2022_aes<K: AsRef<[u8]>>(
+    params: &Open2022,
+    ecb: &EcbKey,
     pkt: &mut PacketBuf,
-    lookup_user: Option<impl FnOnce(&[u8; 16]) -> Option<(U, Bytes)>>,
-    cached_cipher: impl FnOnce(PacketIds, Option<&Bytes>) -> io::Result<Option<Arc<Cipher2022>>>,
-) -> io::Result<Opened2022<U>> {
-    let tag = params.kind.tag_len();
-    let aes = params.scheme == Scheme::Aes2022;
-    let eih_len = if aes && lookup_user.is_some() { 16 } else { 0 };
-    let prefix = if aes { 16 + eih_len } else { NONCE_2022 };
-    let extra_client_id = match params.expected {
+    key_of: impl FnOnce(PacketIds) -> io::Result<(K, Option<Arc<Cipher2022>>)>,
+) -> io::Result<(Opened2022, Arc<Cipher2022>, K)> {
+    check_2022_len(params, pkt, 16)?;
+    let (head, body) = pkt
+        .as_mut_slice()
+        .split_at_mut_checked(16)
+        .ok_or_else(|| invalid_data("short header"))?;
+    ecb.decrypt(head)?;
+    let ids = PacketIds::read(head)?;
+    let (key, cached) = key_of(ids)?;
+    let cipher = match cached {
+        Some(cipher) => cipher,
+        None => Arc::new(Cipher2022::new(params.kind, key.as_ref(), ids.session)?),
+    };
+    let id_bytes = ids.to_bytes();
+    let (_, nonce) = id_bytes.split_at(4);
+    if !cipher.decrypt_packet(nonce, body) {
+        return Err(invalid_data("decrypt payload failed"));
+    }
+    let dst = strip_2022(params, pkt, 16, 0)?;
+    Ok((Opened2022 { ids, dst }, cipher, key))
+}
+
+/// A ChaCha packet: a nonce, then the ids and the body under the one key.
+pub(crate) fn open_2022_chacha(
+    params: &Open2022,
+    cipher: &Cipher2022,
+    pkt: &mut PacketBuf,
+) -> io::Result<Opened2022> {
+    check_2022_len(params, pkt, NONCE_2022 + 16)?;
+    let (nonce, body) = pkt.as_mut_slice().split_at_mut(NONCE_2022);
+    if !cipher.decrypt_packet(nonce, body) {
+        return Err(invalid_data("decrypt payload failed"));
+    }
+    let ids = PacketIds::read(body)?;
+    let dst = strip_2022(params, pkt, NONCE_2022, 16)?;
+    Ok(Opened2022 { ids, dst })
+}
+
+/// `clear` counts the bytes ahead of the header: the envelope, and the ids a ChaCha body
+/// starts with.
+fn check_2022_len(params: &Open2022, pkt: &PacketBuf, clear: usize) -> io::Result<()> {
+    let client_id = match params.expected {
         Header2022::Client => 0,
         Header2022::Server { .. } => 8,
     };
-    let min_plain = if aes { 0 } else { 16 } + 1 + 8 + extra_client_id + 2;
-    if pkt.len() < prefix + tag + min_plain {
+    if pkt.len() < clear + params.kind.tag_len() + 1 + 8 + client_id + 2 {
         return Err(invalid_data("short shadowsocks 2022 udp packet"));
     }
-    let (prefix_bytes, body) = pkt.as_mut_slice().split_at_mut(prefix);
-    let (ids, user, user_key, fresh) = if aes {
-        let ecb = params.ecb.ok_or_else(|| invalid_data("missing aes key"))?;
-        let (head, eih_slot) = prefix_bytes.split_at_mut(16);
-        ecb.decrypt(head)?;
-        let ids = PacketIds::read(head)?;
-        let (user, user_key) = match lookup_user {
-            Some(lookup) => {
-                ecb.decrypt(eih_slot)?;
-                let mut hash = [0u8; 16];
-                for ((out, eih), id) in hash.iter_mut().zip(eih_slot.iter()).zip(head.iter()) {
-                    *out = eih ^ id;
-                }
-                let (user, key) = lookup(&hash).ok_or_else(|| invalid_data("invalid user"))?;
-                (Some(user), Some(key))
-            }
-            None => (None, None),
-        };
-        let cached = cached_cipher(ids, user_key.as_ref())?;
-        let body_key = user_key.as_deref().unwrap_or(params.psk);
-        let fresh = if cached.is_none() {
-            Some(Cipher2022::new(params.kind, body_key, ids.session)?)
-        } else {
-            None
-        };
-        let nonce = head
-            .get(4..16)
-            .ok_or_else(|| invalid_data("short header"))?;
-        let opened = match cached.as_deref().or(fresh.as_ref()) {
-            Some(cipher) => cipher.decrypt_packet(nonce, body),
-            None => false,
-        };
-        if !opened {
-            return Err(invalid_data("decrypt payload failed"));
-        }
-        (ids, user, user_key, fresh)
-    } else {
-        let chacha = params
-            .chacha
-            .ok_or_else(|| invalid_data("missing chacha cipher"))?;
-        if !chacha.decrypt_packet(prefix_bytes, body) {
-            return Err(invalid_data("decrypt payload failed"));
-        }
-        (PacketIds::read(body)?, None, None, None)
-    };
-    let plain_len = body.len() - tag;
-    let plain = body
-        .get(..plain_len)
-        .ok_or_else(|| invalid_data("short packet"))?;
-    let (dst, consumed) =
-        parse_2022_header(plain, if aes { 0 } else { 16 }, params.expected, params.now)?;
-    pkt.truncate(prefix + plain_len);
-    pkt.consume(prefix + consumed);
-    #[cfg(not(feature = "server"))]
-    let _ = (user, user_key);
-    Ok(Opened2022 {
-        ids,
-        dst,
-        #[cfg(feature = "server")]
-        user,
-        #[cfg(feature = "server")]
-        user_key,
-        cipher: fresh,
-        #[cfg(not(feature = "server"))]
-        _user: std::marker::PhantomData,
-    })
+    Ok(())
 }
 
-#[cfg(feature = "server")]
-pub(crate) struct ServerSeal2022<'a> {
-    pub(crate) scheme: Scheme,
-    pub(crate) tag: usize,
-    pub(crate) server_session_id: u64,
-    pub(crate) packet_id: &'a AtomicU64,
-    pub(crate) client_session_id: u64,
-    pub(crate) cipher: &'a Cipher2022,
-    pub(crate) header_ecb: Option<&'a EcbKey>,
-    pub(crate) now: u64,
+/// Parses the header of the decrypted body at `prefix`, past its `body_ids` bytes of ids, and
+/// leaves `pkt` holding the payload.
+fn strip_2022(
+    params: &Open2022,
+    pkt: &mut PacketBuf,
+    prefix: usize,
+    body_ids: usize,
+) -> io::Result<Address> {
+    let end = pkt.len().saturating_sub(params.kind.tag_len());
+    let plain = pkt
+        .as_slice()
+        .get(prefix..end)
+        .ok_or_else(|| invalid_data("short packet"))?;
+    let (dst, consumed) = parse_2022_header(plain, body_ids, params.expected, params.now)?;
+    pkt.truncate(end);
+    pkt.consume(prefix + consumed);
+    Ok(dst)
 }
 
 #[cfg(feature = "server")]
 pub(crate) fn seal_server_2022(
-    seal: &ServerSeal2022<'_>,
+    seal: &Seal2022,
+    ids: PacketIds,
+    client_session: u64,
+    now: u64,
     payload: &[u8],
     from: &Address,
 ) -> io::Result<PacketBuf> {
-    let header = Header2022::Server {
-        client_session: seal.client_session_id,
-    };
-    let packet = header.next_packet_id(seal.packet_id)?;
+    let header = Header2022::Server { client_session };
     let padding = dns_padding(from, payload.len());
-    let prefix = if seal.scheme == Scheme::Chacha2022 {
-        NONCE_2022 + 16
-    } else {
-        16
-    };
+    let (prefix, _) = seal.headroom();
     let hdr_len = prefix + 1 + 8 + 8 + 2 + padding + SOCKS.len(from);
     let mut pkt = PacketBuf::with_headroom(hdr_len);
-    if payload.len() + seal.tag > pkt.spare_mut().len() {
+    if payload.len() + TAG_LEN > pkt.spare_mut().len() {
         return Err(invalid_data("udp packet too large"));
     }
     pkt.extend_from_slice(payload);
-    write_2022_header(&mut pkt, from, seal.now, header, padding)?;
-    let ids = PacketIds {
-        session: seal.server_session_id,
-        packet,
-    };
-    seal_2022_envelope(
-        seal.scheme,
-        seal.tag,
-        ids,
-        seal.cipher,
-        seal.header_ecb,
-        &[],
-        &mut pkt,
-    )?;
+    write_2022_header(&mut pkt, from, now, header, padding)?;
+    seal_2022_envelope(ids, seal, &mut pkt)?;
     Ok(pkt)
 }
 
@@ -597,57 +571,10 @@ pub(super) fn dns_padding(dst: &Address, payload: usize) -> usize {
     }
 }
 
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| invalid_data("short shadowsocks 2022 udp packet"))?;
-        let out = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| invalid_data("short shadowsocks 2022 udp packet"))?;
-        self.pos = end;
-        Ok(out)
-    }
-}
-
-fn first8(data: &[u8]) -> io::Result<[u8; 8]> {
-    data.get(..8)
-        .and_then(|head| <[u8; 8]>::try_from(head).ok())
-        .ok_or_else(|| invalid_data("short packet"))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
     use super::*;
-
-    #[test]
-    fn endpoint_packet_id_numbering_and_exhaustion() {
-        let client = AtomicU64::new(0);
-        assert_eq!(Header2022::Client.next_packet_id(&client).unwrap(), 0);
-        assert_eq!(Header2022::Client.next_packet_id(&client).unwrap(), 1);
-        client.store(u64::MAX - 1, Ordering::Relaxed);
-        assert_eq!(
-            Header2022::Client.next_packet_id(&client).unwrap(),
-            u64::MAX - 1
-        );
-        assert!(Header2022::Client.next_packet_id(&client).is_err());
-
-        let server = AtomicU64::new(0);
-        let server_hdr = Header2022::Server { client_session: 42 };
-        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), 1);
-        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), 2);
-        server.store(u64::MAX - 1, Ordering::Relaxed);
-        assert_eq!(server_hdr.next_packet_id(&server).unwrap(), u64::MAX);
-        assert!(server_hdr.next_packet_id(&server).is_err());
-    }
 
     #[test]
     fn header_2022_enum_round_trips_and_rejects_role_mismatch() {

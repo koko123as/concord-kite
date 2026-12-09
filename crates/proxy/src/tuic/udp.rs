@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::PollSender;
 
 use super::conn::{Counted, Live};
-use super::wire::{self, Fragment, V4_OVERHEAD, V5_OVERHEAD, Version};
+use super::wire::{self, Fragment, Version};
 use crate::quic::InboxSlot;
 
 const WRITER_QUEUE: usize = 64;
@@ -214,16 +214,14 @@ async fn send_native(
             Err(_) => return Err(()),
         }
     }
-    let overhead = if relay.version == Version::V5 {
-        V5_OVERHEAD
-    } else {
-        V4_OVERHEAD
-    };
+    let overhead = wire::v5_first_overhead(dst);
     let room = conn
         .max_datagram_size()
         .map_or(relay.max_packet, |size| size.saturating_sub(overhead))
-        .min(relay.max_packet)
-        .max(1);
+        .min(relay.max_packet);
+    if room == 0 {
+        return Ok(0);
+    }
     let pieces: Vec<&[u8]> = data.chunks(room).collect();
     let Ok(total) = u8::try_from(pieces.len()) else {
         return Ok(0);
@@ -340,11 +338,6 @@ pub(crate) fn test_packets(quic: concord_quic::QuicConn, relay: Relay) -> Arc<dy
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::disallowed_methods,
-    reason = "loopback QUIC test helper"
-)]
 pub(crate) async fn test_quic_pair(
     tune_server: impl FnOnce(&mut quinn::TransportConfig),
 ) -> (
@@ -356,12 +349,10 @@ pub(crate) async fn test_quic_pair(
     test_quic_pair_tuned(|_| {}, tune_server).await
 }
 
+/// A client and a server connection over an in-process [`link`](crate::testing::link), which a
+/// test may run under a paused clock.
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::disallowed_methods,
-    reason = "loopback QUIC test helper"
-)]
+#[allow(clippy::unwrap_used, reason = "QUIC test helper")]
 pub(crate) async fn test_quic_pair_tuned(
     tune_client: impl FnOnce(&mut quinn::TransportConfig),
     tune_server: impl FnOnce(&mut quinn::TransportConfig),
@@ -407,14 +398,19 @@ pub(crate) async fn test_quic_pair_tuned(
         }
     }
 
-    let (server_ep, port) = crate::testing::quic_server_tuned(
-        b"h3",
-        |s| s,
-        |t| {
+    let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+    let (client_end, server_end) =
+        crate::testing::link(std::net::SocketAddr::from(([127, 0, 0, 1], 1)), server_addr);
+    let server_ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(crate::testing::quic_server_config(b"h3", |t| {
             t.max_idle_timeout(None);
             tune_server(t);
-        },
-    );
+        })),
+        server_end,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     let accept_ep = server_ep.clone();
     let accept = tokio::spawn(async move { accept_ep.accept().await.unwrap().await.unwrap() });
 
@@ -436,13 +432,16 @@ pub(crate) async fn test_quic_pair_tuned(
     tune_client(&mut client_transport);
     client_cfg.transport_config(Arc::new(client_transport));
 
-    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut client_ep = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        client_end,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     client_ep.set_default_client_config(client_cfg);
     let client_conn = client_ep
-        .connect(
-            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            "localhost",
-        )
+        .connect(server_addr, "localhost")
         .unwrap()
         .await
         .unwrap();
@@ -606,6 +605,61 @@ mod tests {
                 .kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_native_packet_leaves_room_for_its_domain() {
+        let (client_conn, server_conn, _client_ep, _server_ep) = test_quic_pair_tuned(
+            |_| {},
+            |s| {
+                s.datagram_receive_buffer_size(Some(1 << 20));
+                s.max_datagram_frame_size(VarInt::from_u32(160));
+            },
+        )
+        .await;
+        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::Datagram,
+            max_packet: 1200,
+        };
+        let sender = Sender::new(1, relay, &client_conn, &tasks);
+        let host = "a".repeat(80);
+        let data: Vec<u8> = (0..200u8).collect();
+        sender
+            .send(&data, &Address::new(host.as_str(), 53))
+            .await
+            .unwrap();
+
+        let mut pieces = Vec::new();
+        loop {
+            let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
+                .await
+                .expect("a piece of the packet was not sent")
+                .unwrap();
+            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+                panic!("unexpected command");
+            };
+            pieces.push((relayed.part.index, relayed.part.data.to_vec()));
+            if pieces.len() == usize::from(relayed.part.total) {
+                break;
+            }
+        }
+        pieces.sort_by_key(|(index, _)| *index);
+        let whole: Vec<u8> = pieces.into_iter().flat_map(|(_, piece)| piece).collect();
+        assert_eq!(whole, data);
+
+        let no_room = Address::new("a".repeat(200).as_str(), 53);
+        sender.send(&data, &no_room).await.unwrap();
+        sender.send(b"next", &Address::new("b", 53)).await.unwrap();
+        let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
+            .await
+            .expect("the packet after a refused one was not sent")
+            .unwrap();
+        let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            panic!("unexpected command");
+        };
+        assert_eq!(&relayed.part.data[..], b"next");
     }
 
     #[tokio::test]

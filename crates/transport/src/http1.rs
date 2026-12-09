@@ -7,6 +7,82 @@ use tokio::io::{AsyncRead, ReadBuf};
 const MAX_HEAD: usize = 10 << 20;
 pub(crate) const READ_CHUNK: usize = 4096;
 
+/// An answer a carrier gives without a handler.
+pub(crate) struct SimpleResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+impl SimpleResponse {
+    pub(crate) fn ok(headers: Vec<(String, Vec<u8>)>) -> Self {
+        SimpleResponse {
+            status: 200,
+            reason: "OK",
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn error(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        let headers = vec![
+            (
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".into(),
+            ),
+            ("X-Content-Type-Options".to_string(), "nosniff".into()),
+        ];
+        SimpleResponse {
+            status,
+            reason,
+            headers,
+            body: body.into(),
+        }
+    }
+
+    /// Go's `http.NotFound`.
+    pub(crate) fn not_found() -> Self {
+        Self::error(404, "Not Found", b"404 page not found\n")
+    }
+
+    /// `headers` go ahead of the reply's own.
+    pub(crate) fn after(mut self, mut headers: Vec<(String, Vec<u8>)>) -> Self {
+        headers.append(&mut self.headers);
+        self.headers = headers;
+        self
+    }
+
+    /// A reply to `HEAD` states its body's length and sends none (`server.go:381`).
+    pub(crate) fn wire_body(&self, head_only: bool) -> &[u8] {
+        if head_only { &[] } else { &self.body }
+    }
+}
+
+/// A request path as received and as decoded.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestPath {
+    raw: Vec<u8>,
+    decoded: Vec<u8>,
+}
+
+impl RequestPath {
+    pub(crate) fn parse(raw: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            raw: raw.to_vec(),
+            decoded: percent_decode(raw)?,
+        })
+    }
+
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub(crate) fn decoded(&self) -> &[u8] {
+        &self.decoded
+    }
+}
+
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -139,15 +215,9 @@ impl ResponseHead {
     }
 }
 
-pub(crate) trait HeadLineCheck: Send {
-    fn on_line(&mut self, line_index: usize, line: &[u8]) -> io::Result<()>;
-
-    fn on_next_byte(&mut self, _byte: u8) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn reset(&mut self);
-}
+/// Judges one head line before the head is complete: at its LF with `None`, and again with
+/// the byte that follows once that has arrived, as `textproto.Reader` peeks it.
+pub(crate) type LineCheck = fn(index: usize, line: &[u8], next: Option<u8>) -> io::Result<()>;
 
 /// Reads up to the blank line that ends an HTTP head and keeps whatever was read
 /// past it, so a stream can carry on from there.
@@ -155,7 +225,7 @@ pub(crate) struct HeadReader {
     buf: Vec<u8>,
     scan: HeadScan,
     limit: usize,
-    line_check: Option<Box<dyn HeadLineCheck>>,
+    line_check: Option<LineCheck>,
 }
 
 impl Default for HeadReader {
@@ -179,8 +249,8 @@ impl HeadReader {
         self
     }
 
-    pub fn with_line_check(mut self, check: impl HeadLineCheck + 'static) -> Self {
-        self.line_check = Some(Box::new(check));
+    pub fn with_line_check(mut self, check: LineCheck) -> Self {
+        self.line_check = Some(check);
         self
     }
 
@@ -190,16 +260,10 @@ impl HeadReader {
         io: &mut S,
     ) -> Poll<io::Result<Vec<u8>>> {
         loop {
-            if let Some(end) = self
-                .scan
-                .advance(&self.buf, self.line_check.as_deref_mut())?
-            {
+            if let Some(end) = self.scan.advance(&self.buf, self.line_check)? {
                 let rest = self.buf.split_off(end);
                 let head = std::mem::replace(&mut self.buf, rest);
                 self.scan = HeadScan::default();
-                if let Some(check) = self.line_check.as_deref_mut() {
-                    check.reset();
-                }
                 return Poll::Ready(Ok(head));
             }
             if self.buf.len() > self.limit {
@@ -238,11 +302,7 @@ struct HeadScan {
 }
 
 impl HeadScan {
-    fn advance(
-        &mut self,
-        buf: &[u8],
-        mut check: Option<&mut (dyn HeadLineCheck + 'static)>,
-    ) -> io::Result<Option<usize>> {
+    fn advance(&mut self, buf: &[u8], check: Option<LineCheck>) -> io::Result<Option<usize>> {
         let from = self.line_start;
         let Some(slice) = buf.get(from..) else {
             return Ok(None);
@@ -255,29 +315,24 @@ impl HeadScan {
             let raw = buf.get(self.line_start..idx).unwrap_or_default();
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             if line.is_empty() && self.line_index > 0 {
-                if let Some(check) = check.as_deref_mut() {
-                    check.on_next_byte(b'\n')?;
-                }
                 return Ok(Some(idx + 1));
             }
-            if let Some(check) = check.as_deref_mut() {
-                check.on_line(self.line_index, line)?;
+            if let Some(check) = check {
+                let next = buf.get(idx + 1).copied();
+                check(self.line_index, line, next)?;
+                if next.is_none() {
+                    return Ok(None);
+                }
             }
             self.line_index += 1;
             self.line_start = idx + 1;
-        }
-        if self.line_index >= 2
-            && let Some(&next) = buf.get(self.line_start)
-            && let Some(check) = check
-        {
-            check.on_next_byte(next)?;
         }
         Ok(None)
     }
 }
 
-pub(crate) fn percent_decode(input: &str) -> io::Result<Vec<u8>> {
-    let bytes = input.as_bytes();
+pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<Vec<u8>> {
+    let bytes = input.as_ref();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while let Some(&byte) = bytes.get(idx) {
@@ -285,6 +340,7 @@ pub(crate) fn percent_decode(input: &str) -> io::Result<Vec<u8>> {
             let hi = bytes.get(idx + 1).and_then(|b| hex_val(*b));
             let lo = bytes.get(idx + 2).and_then(|b| hex_val(*b));
             let (Some(hi), Some(lo)) = (hi, lo) else {
+                let input = String::from_utf8_lossy(bytes);
                 return Err(invalid(format!("invalid URL escape in {input:?}")));
             };
             out.push((hi << 4) | lo);
@@ -358,8 +414,13 @@ pub(crate) fn query_escape(value: &[u8]) -> String {
     out
 }
 
-pub(crate) fn query_unescape(value: &str) -> io::Result<Vec<u8>> {
-    percent_decode(&value.replace('+', " "))
+pub(crate) fn query_unescape(value: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<Vec<u8>> {
+    let spaced: Vec<u8> = value
+        .as_ref()
+        .iter()
+        .map(|&b| if b == b'+' { b' ' } else { b })
+        .collect();
+    percent_decode(&spaced)
 }
 
 #[cfg(test)]

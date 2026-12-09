@@ -1,24 +1,27 @@
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 
-pub(crate) struct NoopGuard;
-impl Drop for NoopGuard {
-    fn drop(&mut self) {}
-}
-pub(crate) struct AppliedPostCommit;
 pub(crate) struct ResolvedLimits;
-pub(crate) struct ActiveTerm;
-pub(crate) type PreparedApplyOpt = Option<bool>;
-pub(crate) type PersistedApplyOpt = Option<bool>;
-pub(crate) type PublishGuardOpt = NoopGuard;
-pub(crate) type AppliedPostCommitOpt = AppliedPostCommit;
+pub(crate) struct ActiveTerm(Arc<HomeDir>);
+pub(crate) struct PreparedApply(bool);
+pub(crate) struct PostCommitWork;
 
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
-/// calls into it do nothing. `concord-api` needs the feature for the MITM methods.
-pub struct MitmService;
+/// calls into it do nothing but hold the home. `concord-api` needs the feature for the MITM
+/// methods.
+pub struct MitmService {
+    home: ArcSwapOption<HomeDir>,
+}
+
+impl ActiveTerm {
+    pub(crate) fn home(&self) -> &Arc<HomeDir> {
+        &self.0
+    }
+}
 
 impl MitmService {
     pub(crate) const ENABLED: bool = false;
@@ -29,7 +32,19 @@ impl MitmService {
         _events: super::events::OrderedEvents,
         _android: bool,
     ) -> Self {
-        MitmService
+        MitmService {
+            home: ArcSwapOption::empty(),
+        }
+    }
+
+    pub(crate) fn current_home(&self) -> Option<Arc<HomeDir>> {
+        self.home.load_full()
+    }
+
+    pub(crate) fn snapshot_active(&self) -> Result<ActiveTerm, crate::error::Failure> {
+        self.current_home()
+            .map(ActiveTerm)
+            .ok_or_else(|| crate::error::Failure::core(super::NOT_INITIALIZED))
     }
 
     pub(crate) fn script_hooks(
@@ -40,11 +55,12 @@ impl MitmService {
 
     pub(crate) async fn start(
         &self,
-        _home: &Arc<HomeDir>,
+        home: &Arc<HomeDir>,
         _tunnel: &Tunnel,
         _tasks: concord_common::Tasks,
         _pressure: &crate::oom::PressureArbiter,
     ) -> Result<(), crate::error::Failure> {
+        self.home.store(Some(home.clone()));
         Ok(())
     }
 
@@ -59,14 +75,6 @@ impl MitmService {
         ResolvedLimits
     }
 
-    pub(crate) async fn lock_apply_owned(&self) -> NoopGuard {
-        NoopGuard
-    }
-
-    pub(crate) async fn lock_publish_for(&self, _prepared: &PreparedApplyOpt) -> NoopGuard {
-        NoopGuard
-    }
-
     pub(crate) async fn prepare_apply(
         &self,
         _term: ActiveTerm,
@@ -75,26 +83,22 @@ impl MitmService {
         _limits: ResolvedLimits,
         _trust: Arc<TrustStore>,
         _tasks: concord_common::Tasks,
-    ) -> Result<Option<bool>, crate::error::Failure> {
-        Ok(Some(section.enable))
+    ) -> Result<PreparedApply, crate::error::Failure> {
+        Ok(PreparedApply(section.enable))
     }
 
-    pub(crate) async fn persist_prepared(
+    pub(crate) fn commit_apply_locked(
         &self,
-        prepared: PreparedApplyOpt,
-        _publish: NoopGuard,
-    ) -> Result<PersistedApplyOpt, crate::error::Failure> {
-        Ok(prepared)
-    }
-
-    pub(crate) fn commit_apply_locked(&self, persisted: PersistedApplyOpt) -> AppliedPostCommit {
-        if persisted == Some(true) {
+        prepared: PreparedApply,
+        _trusted_ca: Option<String>,
+    ) -> PostCommitWork {
+        if prepared.0 {
             tracing::warn!("[MITM] this build has no MITM; the section is ignored");
         }
-        AppliedPostCommit
+        PostCommitWork
     }
 
-    pub(crate) async fn finish_post_commit(&self, _post: AppliedPostCommit) {}
+    pub(crate) async fn finish_post_commit(&self, _work: PostCommitWork) {}
 
     pub(crate) fn set_running(&self, _running: bool) {}
 
@@ -106,5 +110,7 @@ impl MitmService {
 
     pub(crate) fn network_changed(&self) {}
 
-    pub(crate) async fn shutdown(&self) {}
+    pub(crate) async fn shutdown(&self) {
+        self.home.store(None);
+    }
 }

@@ -73,7 +73,8 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     let table = ConnTable::new(events.clone(), tasks.clone());
     let tunnel = Tunnel::new(table.clone(), LoopbackGuard::new(false), tasks.clone());
     let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered, false));
-    let pressure = crate::oom::PressureArbiter::new(service.clone(), tasks.clone());
+    let pressure =
+        crate::oom::PressureArbiter::new(service.clone(), tasks.clone(), Default::default());
     service.set_running(true);
     service
         .start(&home, &tunnel, tasks.clone(), &pressure)
@@ -100,7 +101,6 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         ..MitmDef::default()
     };
     let trust = TrustStore::from_parts(Vec::new(), &[], Vec::new());
-    let _apply = service.lock_apply_owned().await;
     let term = service.snapshot_active().unwrap();
     let prepared = service
         .prepare_apply(
@@ -113,11 +113,8 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         )
         .await
         .unwrap();
-    let publish = service.lock_publish_for(&prepared).await;
-    let persisted = service.persist_prepared(prepared, publish).await.unwrap();
-    let post = service.commit_apply_locked(persisted);
+    let post = service.commit_apply_locked(prepared, None);
     service.finish_post_commit(post).await;
-    drop(_apply);
 
     let wait_idle = || async {
         tracker.close();

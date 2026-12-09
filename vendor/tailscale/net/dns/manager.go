@@ -73,14 +73,30 @@ type Manager struct {
 	knobs    *controlknobs.Knobs // or nil
 	goos     string              // if empty, gets set to runtime.GOOS
 
-	// Concord: hookMu serializes SetConfigHook callbacks outside m.mu.
-	hookMu sync.Mutex
-
 	mu                  sync.Mutex // guards following
 	config              *Config    // Tracks the last viable DNS configuration set by Set.  nil on failures other than compilation failures or if set has never been called.
-	installedCfg        *Config    // Concord: last Config successfully installed in m.resolver.
 	queryResponseMapper ResponseMapper
-	onSet               func(Config) // Concord: notified with a cloned installedCfg after each successful Set.
+	installed           *Config      // Concord: the last Config the resolver took.
+	onInstall           func(Config) // Concord
+}
+
+// Concord: SetConfigHook has fn receive every Config the resolver takes, and the one it holds now.
+// fn runs under m.mu: it must not block or call back into m, and must not change the Config.
+func (m *Manager) SetConfigHook(fn func(Config)) {
+	if !buildfeatures.HasDNS {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onInstall = fn
+	m.publishLocked()
+}
+
+// Concord
+func (m *Manager) publishLocked() {
+	if m.installed != nil && m.onInstall != nil {
+		m.onInstall(*m.installed)
+	}
 }
 
 // NewManager created a new manager from the given config.
@@ -113,20 +129,15 @@ func NewManager(logf logger.Logf, oscfg OSConfigurator, health *health.Tracker, 
 	m.eventClient = bus.Client("dns.Manager")
 	eventbus.SubscribeFunc(m.eventClient, func(trample TrampleDNS) {
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		if m.config == nil {
 			m.logf("resolve.conf was trampled, but there is no DNS config")
-			m.mu.Unlock()
 			return
 		}
 		m.logf("resolve.conf was trampled, setting existing config again")
-		err := m.setLocked(*m.config)
-		m.mu.Unlock()
-		if err != nil {
+		if err := m.setLocked(*m.config); err != nil {
 			m.logf("error setting DNS config: %s", err)
-			return
 		}
-		// Concord: notify observer after releasing m.mu.
-		m.notifyConfigHook()
 	})
 
 	m.ctx, m.ctxCancel = context.WithCancel(context.Background())
@@ -168,18 +179,11 @@ func (m *Manager) RecompileDNSConfig() error {
 		return nil
 	}
 	m.mu.Lock()
-	var err error
+	defer m.mu.Unlock()
 	if m.config != nil {
-		err = m.setLocked(*m.config)
-	} else {
-		err = ErrNoDNSConfig
+		return m.setLocked(*m.config)
 	}
-	m.mu.Unlock()
-	if err == nil {
-		// Concord: notify observer after releasing m.mu.
-		m.notifyConfigHook()
-	}
-	return err
+	return ErrNoDNSConfig
 }
 
 func (m *Manager) Set(cfg Config) error {
@@ -187,52 +191,8 @@ func (m *Manager) Set(cfg Config) error {
 		return nil
 	}
 	m.mu.Lock()
-	err := m.setLocked(cfg)
-	m.mu.Unlock()
-	if err == nil {
-		// Concord: notify observer after releasing m.mu.
-		m.notifyConfigHook()
-	}
-	return err
-}
-
-// Concord: SetConfigHook registers fn to receive a cloned copy of the latest
-// Config successfully installed on m.resolver (coalescing concurrent updates;
-// never a pending retry Config stored in m.config after compileConfig fails),
-// invoking fn immediately if an installed config is already active. Callbacks
-// run serialized outside m.mu under hookMu; fn must be lightweight and must
-// not re-enter SetConfigHook, Set, or RecompileDNSConfig on m.
-func (m *Manager) SetConfigHook(fn func(Config)) {
-	if !buildfeatures.HasDNS {
-		return
-	}
-	m.hookMu.Lock()
-	defer m.hookMu.Unlock()
-	m.mu.Lock()
-	m.onSet = fn
-	var cfg *Config
-	if fn != nil && m.installedCfg != nil {
-		cfg = m.installedCfg.Clone()
-	}
-	m.mu.Unlock()
-	if cfg != nil {
-		fn(*cfg)
-	}
-}
-
-func (m *Manager) notifyConfigHook() {
-	m.hookMu.Lock()
-	defer m.hookMu.Unlock()
-	m.mu.Lock()
-	fn := m.onSet
-	var cfg *Config
-	if fn != nil && m.installedCfg != nil {
-		cfg = m.installedCfg.Clone()
-	}
-	m.mu.Unlock()
-	if cfg != nil {
-		fn(*cfg)
-	}
+	defer m.mu.Unlock()
+	return m.setLocked(cfg)
 }
 
 // GetBaseConfig returns the current base OS DNS configuration as provided by the OSConfigurator.
@@ -272,8 +232,9 @@ func (m *Manager) setLocked(cfg Config) error {
 		m.config = nil
 		return err
 	}
-	// Concord: record only configs actually installed into m.resolver.
-	m.installedCfg = cfg.Clone()
+	// Concord
+	m.installed = cfg.Clone()
+	m.publishLocked()
 	if err := m.setDNSLocked(ocfg); err != nil {
 		return err
 	}
@@ -548,6 +509,16 @@ func toIPsOnly(resolvers []*dnstype.Resolver) (ret []netip.Addr) {
 // The "family" parameter should indicate what type of DNS query this is:
 // either "tcp" or "udp".
 func (m *Manager) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	return m.query(ctx, bs, family, from, m.resolver.Query)
+}
+
+// Concord: QueryTailnet is Query through Resolver.QueryTailnet.
+func (m *Manager) QueryTailnet(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	return m.query(ctx, bs, family, from, m.resolver.QueryTailnet)
+}
+
+func (m *Manager) query(ctx context.Context, bs []byte, family string, from netip.AddrPort,
+	resolve func(context.Context, []byte, string, netip.AddrPort) ([]byte, error)) ([]byte, error) {
 	select {
 	case <-m.ctx.Done():
 		return nil, net.ErrClosed
@@ -561,34 +532,7 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 		return nil, errFullQueue
 	}
 	defer atomic.AddInt32(&m.activeQueriesAtomic, -1)
-	outbs, err := m.resolver.Query(ctx, bs, family, from)
-	if err != nil {
-		return outbs, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.queryResponseMapper != nil {
-		outbs = m.queryResponseMapper(outbs)
-	}
-	return outbs, err
-}
-
-// Concord: QueryTailnet answers a DNS query using only tailnet local records
-// and explicit split-DNS routes, never falling back to default resolvers.
-func (m *Manager) QueryTailnet(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
-	select {
-	case <-m.ctx.Done():
-		return nil, net.ErrClosed
-	default:
-	}
-
-	if n := atomic.AddInt32(&m.activeQueriesAtomic, 1); n > maxActiveQueries {
-		atomic.AddInt32(&m.activeQueriesAtomic, -1)
-		metricDNSQueryErrorQueue.Add(1)
-		return nil, errFullQueue
-	}
-	defer atomic.AddInt32(&m.activeQueriesAtomic, -1)
-	outbs, err := m.resolver.QueryTailnet(ctx, bs, family, from)
+	outbs, err := resolve(ctx, bs, family, from)
 	if err != nil {
 		return outbs, err
 	}

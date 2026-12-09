@@ -211,7 +211,8 @@ impl Drop for PacketBuf {
 
 /// Synchronous poll methods produce no future, so a session costs nothing per packet.
 pub trait PacketSession: Send + Sync {
-    /// The session may rewrite `pkt` in place; it is consumed only on `Ready`.
+    /// A call that returns `Ready` may rewrite `pkt` in place and consumes it. After `Pending`
+    /// `pkt` is as the caller passed it.
     fn poll_send(
         &self,
         cx: &mut Context<'_>,
@@ -250,7 +251,9 @@ pub trait PacketSession: Send + Sync {
     }
 
     /// True when [`poll_recv_batch`](Self::poll_recv_batch) takes several datagrams for
-    /// the cost of one `poll_recv`.
+    /// the cost of one `poll_recv`. A session that says so implements
+    /// [`next_recv_len`](Self::next_recv_len) too: without it, a TUN reply source reads only
+    /// while the slot pool has room for the longest reply.
     fn recv_batches(&self) -> bool {
         false
     }
@@ -264,6 +267,12 @@ pub trait PacketSession: Send + Sync {
         _batch: &mut RecvBatch,
     ) -> Poll<io::Result<()>> {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
+    }
+
+    /// The payload length of the datagram [`poll_recv_batch`](Self::poll_recv_batch) would
+    /// take next, without taking it; 0 when none is queued or the next one is empty.
+    fn next_recv_len(&self) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
     /// Moves the session's socket readiness to `watcher` when the session has one socket of

@@ -8,13 +8,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_group::{FetchBudget, FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+use concord_group::{
+    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, download_spilled,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::tests::running;
+#[cfg(feature = "mitm")]
+use super::tests::running_as;
+#[cfg(feature = "mitm")]
+use crate::{Engine, EngineConfig};
 
 const PROFILE: &str = "global-ua: ua-of-the-profile\nrules:\n  - MATCH,DIRECT\n";
 
@@ -66,7 +72,7 @@ fn request(port: u16, path: &str, headers: &[(&str, &str)]) -> FetchRequest {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         via_proxy: None,
-        budget: FetchBudget::for_provider(0),
+        limit: concord_common::budget::DEFAULT_RESOURCE_LIMIT,
         timeout: Duration::from_secs(10),
     }
 }
@@ -152,6 +158,20 @@ async fn headers_a_download_names_itself_win_and_its_gzip_stays_packed() {
     engine.shutdown().await;
 }
 
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        concord_common::sync::lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_body_and_a_refusal_after_a_redirect_read_as_sent() {
     let (port, _) = server(BTreeMap::from([
@@ -168,6 +188,14 @@ async fn a_plain_body_and_a_refusal_after_a_redirect_read_as_sent() {
     ]))
     .await;
     let (engine, _, _home) = running(PROFILE).await;
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    // With one subscriber alive, a callsite another thread reaches first is cached as unwanted.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(subscriber);
     let (plain_head, plain_body) =
         fetch_collect(&*engine.shared.fetcher, request(port, "/plain", &[]))
             .await
@@ -180,6 +208,76 @@ async fn a_plain_body_and_a_refusal_after_a_redirect_read_as_sent() {
             .unwrap();
     assert_eq!(refused_head.status, 403);
     assert_eq!(refused_body, b"<html>blocked</html>");
+    let logged = String::from_utf8(concord_common::sync::lock(&logged.0).clone()).unwrap();
+    assert!(
+        logged.contains("302 127.0.0.1 -> 403 127.0.0.1"),
+        "{logged}"
+    );
+    assert!(!logged.contains("blocked"), "{logged}");
+    engine.shutdown().await;
+}
+
+#[cfg(feature = "mitm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_that_cannot_be_followed_reports_no_password_of_its_location() {
+    refused_redirect(
+        "ftp://user:hunter2@files.test/s.js",
+        "ftp scheme not Support",
+    )
+    .await;
+    refused_redirect("//user:hunter2@[files/s.js", "invalid IPv6 address").await;
+}
+
+#[cfg(feature = "mitm")]
+async fn refused_redirect(location: &str, reason: &str) {
+    use concord_common::{CoreEvent, EventSink, ResourcePhase};
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<String>>);
+    impl EventSink for Events {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, event: CoreEvent) {
+            if let CoreEvent::Resource(update) = event
+                && matches!(update.phase, ResourcePhase::Failed(_))
+            {
+                lock(&self.0).push(format!("{update:?}"));
+            }
+        }
+    }
+
+    let (port, _) = server(BTreeMap::from([(
+        "/s.js",
+        reply("302 Found", &format!("Location: {location}\r\n"), b""),
+    )]))
+    .await;
+    let events = Arc::new(Events::default());
+    let engine = Engine::new(EngineConfig {
+        platform: Arc::new(concord_platform::NativePlatform::new()),
+        sink: events.clone(),
+        android: false,
+    });
+    let config = format!(
+        "mitm:\n  enable: true\n  modules:\n    - name: m\n      text: \"[Script]\\nS = type=generic, script-path=http://127.0.0.1:{port}/s.js\\n\"\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let (engine, _, _home) = running_as(engine, &config).await;
+    let failed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(failed) = lock(&events.0).first().cloned() {
+                break failed;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the refresh failed");
+    let status = engine.mitm().module_status().unwrap();
+    let error = status[0].resources[0].error.clone().unwrap();
+    for text in [failed, error.to_string(), format!("{error:?}")] {
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
     engine.shutdown().await;
 }
 
@@ -207,10 +305,11 @@ async fn the_size_limit_holds_the_unpacked_body() {
         ),
     )]))
     .await;
-    let (engine, _, _home) = running(PROFILE).await;
+    let (engine, _, home) = running(PROFILE).await;
     let mut limited = request(port, "/big", &[]);
-    limited.budget = FetchBudget::uniform(1024);
-    let err = fetch_collect(&*engine.shared.fetcher, limited)
+    limited.limit = 1024;
+    let home = concord_platform::HomeDir::new(home.path());
+    let err = download_spilled(&*engine.shared.fetcher, limited, &home, home.root())
         .await
         .err()
         .unwrap();
@@ -287,94 +386,45 @@ async fn gzip_delivers_fixed_size_chunks_within_single_http_frame() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn high_ratio_gzip_bomb_aborts_on_first_overflowing_chunk_with_bounded_sink_writes() {
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
-    use concord_common::budget::BudgetExceeded;
-    use concord_common::stream_buffer::COPY_BUFFER_SIZE;
-
-    struct RecordingSink {
-        total: usize,
-        writes: Vec<usize>,
-    }
-    impl tokio::io::AsyncWrite for RecordingSink {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            let this = self.get_mut();
-            this.total += buf.len();
-            this.writes.push(buf.len());
-            Poll::Ready(Ok(buf.len()))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    // 256 KiB of zeroes compresses to < 1 KiB (one single HTTP frame), far below wire limit and
-    // far above a decoded limit that fits one full COPY_BUFFER_SIZE (32 KiB) output chunk + 1 KiB.
+async fn high_ratio_gzip_bomb_stops_at_the_limit() {
     let bomb = gzip(&"\0".repeat(256 * 1024));
-    assert!(
-        bomb.len() < 2048,
-        "expected single small HTTP frame, got {}",
-        bomb.len()
-    );
+    assert!(bomb.len() < 2048, "single small HTTP frame");
     let (port, _) = server(BTreeMap::from([(
         "/bomb",
         reply("200 OK", "Content-Encoding: gzip\r\n", &bomb),
     )]))
     .await;
-    let (engine, _, _home) = running(PROFILE).await;
-    let decoded_limit = COPY_BUFFER_SIZE as u64 + 1024;
+    let (engine, _, home) = running(PROFILE).await;
     let mut req = request(port, "/bomb", &[]);
-    req.budget = FetchBudget {
-        wire_bytes: 64 * 1024,
-        decoded_bytes: decoded_limit,
-    };
-    let mut sink = RecordingSink {
-        total: 0,
-        writes: Vec::new(),
-    };
-    let err = engine
-        .shared
-        .fetcher
-        .get_into(req, &mut sink)
+    req.limit = concord_common::stream_buffer::COPY_BUFFER_SIZE as u64 + 1024;
+    let limit = req.limit;
+    let home = concord_platform::HomeDir::new(home.path());
+    let err = download_spilled(&*engine.shared.fetcher, req, &home, home.root())
         .await
         .err()
         .unwrap();
     assert_eq!(err.kind, FetchErrorKind::Other);
-    assert_eq!(
-        std::error::Error::source(&err).and_then(|s| s.downcast_ref::<BudgetExceeded>()),
-        Some(&BudgetExceeded {
-            limit: decoded_limit,
-            attempted: (2 * COPY_BUFFER_SIZE) as u64,
-        })
-    );
-    // Must have delivered at least one full bounded chunk BEFORE failing on the next chunk,
-    // distinguishing true streaming chunked gunzip from whole-frame buffering before error.
-    assert!(
-        !sink.writes.is_empty() && sink.total >= COPY_BUFFER_SIZE,
-        "expected bounded prefix delivered before failure, got total={} writes={:?}",
-        sink.total,
-        sink.writes
-    );
-    assert!(
-        sink.total <= decoded_limit as usize && sink.writes.iter().all(|&n| n <= COPY_BUFFER_SIZE),
-        "sink exceeded chunk or decoded bound: total={} writes={:?}",
-        sink.total,
-        sink.writes
-    );
+    assert_eq!(find_budget_exceeded(&err).map(|b| b.limit), Some(limit));
     engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wire_budget_rejects_oversized_compressed_stream_before_decoding() {
+async fn a_truncated_gzip_body_is_an_error() {
+    let mut packed = gzip(&"t".repeat(4096));
+    packed.truncate(packed.len() - 4);
+    let (port, _) = server(BTreeMap::from([(
+        "/cut",
+        reply("200 OK", "Content-Encoding: gzip\r\n", &packed),
+    )]))
+    .await;
+    let (engine, _, _home) = running(PROFILE).await;
+    let outcome = fetch_collect(&*engine.shared.fetcher, request(port, "/cut", &[])).await;
+    assert!(outcome.is_err());
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wire_budget_refuses_an_oversized_body() {
     let payload = "0123456789abcdef".repeat(128);
     let (port, _) = server(BTreeMap::from([(
         "/wire",
@@ -383,10 +433,7 @@ async fn wire_budget_rejects_oversized_compressed_stream_before_decoding() {
     .await;
     let (engine, _, _home) = running(PROFILE).await;
     let mut req = request(port, "/wire", &[]);
-    req.budget = FetchBudget {
-        wire_bytes: 512,
-        decoded_bytes: 64 * 1024,
-    };
+    req.limit = 512;
     let err = fetch_collect(&*engine.shared.fetcher, req)
         .await
         .err()
@@ -725,7 +772,7 @@ async fn scheme_only_redirect_on_same_host_and_port_strips_credentials() {
             ("X-API-Key".into(), "k".into()),
         ],
         via_proxy: None,
-        budget: FetchBudget::for_provider(0),
+        limit: concord_common::budget::DEFAULT_RESOURCE_LIMIT,
         timeout: Duration::from_secs(10),
     };
     let (_, body) = fetch_collect(&*engine.shared.fetcher, req).await.unwrap();
@@ -830,30 +877,15 @@ async fn oversized_rule_provider_update_fails_with_limit_and_keeps_old_rules() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wire_limit_rejects_even_when_decoded_budget_is_larger() {
-    let body = vec![b'w'; 512];
-    let (port, _) = server(BTreeMap::from([("/wire", reply("200 OK", "", &body))])).await;
-    let (engine, _, _home) = running(PROFILE).await;
-    let mut req = request(port, "/wire", &[]);
-    req.budget = FetchBudget {
-        wire_bytes: 128,
-        decoded_bytes: 4096,
-    };
-    let Err(err) = fetch_collect(&*engine.shared.fetcher, req).await else {
-        panic!("expected wire limit error");
-    };
-    assert_eq!(err.kind, FetchErrorKind::Other);
-    let msg = err.to_string();
-    assert!(
-        msg.contains("length limit exceeded") && msg.contains("128"),
-        "{err:?}"
-    );
-    assert_eq!(find_budget_exceeded(&err).map(|b| b.limit), Some(128));
-    engine.shutdown().await;
+async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_cleans_temps() {
+    concord_test_support::in_test_process(
+        "engine::fetch_tests::unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_cleans_temps",
+        exercise_oversized_rule_cache_warning(),
+    )
+    .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_cleans_temps() {
+async fn exercise_oversized_rule_cache_warning() {
     use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
     use concord_common::{CoreEvent, EventSink, ResourcePhase};
     use concord_config::{LoadOptions, load_str};
@@ -922,7 +954,12 @@ async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_
     let sink: Arc<dyn EventSink> = events.clone();
     let route = Arc::new(crate::route::RouteCounters::new(sink.clone()));
     let geo_store = Arc::new(GeoStore::new(dir.path()));
-    let geo = crate::resources::GeoUpdater::new(geo_store, sink.clone(), route.clone());
+    let geo = crate::resources::GeoUpdater::new(
+        geo_store,
+        sink.clone(),
+        route.clone(),
+        tokio_util::task::TaskTracker::new(),
+    );
     geo.set_home(home.clone());
     let fetcher = Arc::new(StreamAfterFirst(std::sync::atomic::AtomicBool::new(false)));
     let store = Arc::new(RuleSetStore::new());
@@ -936,7 +973,6 @@ async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_
         route,
     )
     .unwrap();
-    use tracing::instrument::WithSubscriber as _;
 
     #[derive(Clone, Default)]
     struct WarnCapture(Arc<Mutex<Vec<String>>>);
@@ -980,14 +1016,11 @@ async fn unconfigured_rule_provider_over_64_mib_keeps_old_disk_emits_failed_and_
     big_cache.set_len(DEFAULT_RESOURCE_LIMIT + 1).unwrap();
     drop(big_cache);
     let warns = WarnCapture::default();
-    providers
-        .initial(&rp)
-        .with_subscriber(warns.clone())
-        .await
-        .unwrap();
+    tracing::subscriber::set_global_default(warns.clone()).unwrap();
+    providers.initial(&rp).await.unwrap();
     assert!(
         lock(&warns.0).iter().any(|m| {
-            m.contains("local cache unreadable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())
+            m.contains("local cache unusable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())
         }),
         "expected oversized rule cache warning, got {:?}",
         lock(&warns.0)
@@ -1190,8 +1223,8 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_geo() {
-    use concord_common::budget::{BudgetExceeded, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT};
+async fn config_apply_rejection_preserves_budget_exceeded_source() {
+    use concord_common::budget::{BudgetExceeded, DEFAULT_GEO_LIMIT};
 
     let (engine, _, home) = running(PROFILE).await;
 
@@ -1208,38 +1241,8 @@ async fn config_apply_rejection_preserves_budget_exceeded_source_for_config_and_
         })
     );
 
-    // 2. Host apply fallback on over-budget main config (decrypt_config -> ConfigError -> BudgetExceeded).
+    // 2. Host apply rejection on over-budget GeoSite.dat (CompileError::Geo -> GeoError -> DatError -> BudgetExceeded).
     let config_path = home.path().join("config.yaml");
-    std::fs::File::create(&config_path)
-        .unwrap()
-        .set_len(DEFAULT_RESOURCE_LIMIT + 1)
-        .unwrap();
-    let cfg_err = engine
-        .setup(crate::SetupRequest {
-            source: crate::ProfileSource::Working,
-            selected: Default::default(),
-            options: Default::default(),
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(cfg_err, crate::Failure::ConfigRejected { .. }),
-        "expected ConfigRejected, got {cfg_err:?}"
-    );
-    assert!(
-        cfg_err.to_string().contains("length limit exceeded"),
-        "{cfg_err}"
-    );
-    assert_eq!(
-        find_budget_exceeded(&cfg_err),
-        Some(BudgetExceeded {
-            limit: DEFAULT_RESOURCE_LIMIT,
-            attempted: DEFAULT_RESOURCE_LIMIT + 1,
-        }),
-        "{cfg_err}"
-    );
-
-    // 3. Host apply rejection on over-budget GeoSite.dat (CompileError::Geo -> GeoError -> DatError -> BudgetExceeded).
     std::fs::write(
         &config_path,
         "rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n",

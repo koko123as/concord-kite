@@ -9,8 +9,60 @@ cargo build --release -p concord-desktop   # target/release/concord
 ```
 
 Release uses fat LTO over BoringSSL and aws-lc and takes minutes; build it only when the release binary is what you
-need (size, speed, a bench). Android's `libconcord.so` is built by FlClash's `cargoCore` Gradle task with the NDK
-environment it sets up; the variables a host sets are in `embedding.md`.
+need (size, speed, a bench). A host takes a release build, Android's `libconcord.so` included, from
+`cargo xtask dist` (below); the variables it sets are in `embedding.md`.
+
+### The Tailscale Library
+
+`crates/tsnet/build.rs` builds `crates/tsnet/go` into its `OUT_DIR` whenever cargo runs it, for `check` and `clippy`
+too. It takes the Go release go.mod's `toolchain` line names (`GO`, else `go` on PATH) and a C compiler for cgo:
+clang on macOS, MinGW on Windows (`gcc`, or `aarch64-w64-mingw32-clang` on Arm), `CC_<target>` (one program, by path
+or on PATH, with no arguments) or the host's `cc` elsewhere. On macOS the compiler is always `clang`, whatever
+`CC_<target>` says. A `CC_<target>` whose path is not UTF-8 is refused, since cgo's `CC` cannot carry it. Without them it warns and Concord builds without the
+library; after installing one, `touch crates/tsnet/build.rs`, as cargo does not see an outside change.
+`CONCORD_TSNET_REQUIRED=1` makes that a failure.
+Cargo reruns it when `crates/tsnet/go` or a directory go.mod replaces a module with changes; go's cache does the
+rest. A changed `PATH` alone does not rerun a successful build: name another compiler with `CC_<target>` (not on
+Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
+
+Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
+telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share
+and costly to repeat (each build unit with its own caches compiles for about 20 s more and writes about 0.8 GB), and
+the local counter files of `go telemetry`, in the mode the user chose. Everything temporary stays in `OUT_DIR`.
+
+A development build leaves the library in `OUT_DIR`. To run with it, take the path from cargo and restart the core
+after replacing it, since it is loaded once per process:
+
+```sh
+lib=$(cargo build -p concord-desktop --message-format=json | jq -r 'select(.reason == "build-script-executed"
+  and (.package_id | contains("#concord-tsnet@")))
+  | .out_dir + "/" + (.env[] | select(.[0] == "CONCORD_TSNET_LIBRARY") | .[1])')
+CONCORD_TSNET_LIB="$lib" target/debug/concord <arguments>
+```
+
+### Release Builds For A Host
+
+```sh
+cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --out <dir>
+```
+
+builds the core for `<triple>` in the release profile with the library required, and puts both in `<dir>` with
+`dist.json`: the target, the core's version, each file's name and SHA-256, whether the core pins the library
+(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch: what
+the build read, plus the cargo configuration from the workspace up and in `$CARGO_HOME` and the manifest of every local
+package, with a file outside the workspace (`go`, `clang`, a path dependency kept elsewhere)
+listed by its absolute name; a directory outside it, such
+as a Go `replace` pointing elsewhere, fails the run, since its listing is not dist's to walk. `<dir>`
+belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
+place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
+(`cargo metadata`'s target and build directories, as `/target`) and toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
+dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
+scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for
+none), the build is a release one that requires the library, and the host's own `CONCORD_TSNET_REQUIRED` and
+`CONCORD_MACOS_INFO_PLIST` are not read, in whatever form a cargo config gives them. Hosts do not set it themselves. The host passes what is its
+own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
+share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
+take the other's executable.
 
 Windows compiles BoringSSL from source with CMake, the MSVC build tools and LLVM (`libclang` for bindgen), plus NASM
 for `x86_64-pc-windows-msvc`, or `clang-cl` and Ninja for `aarch64-pc-windows-msvc` (its assembly is `.S`, which the
@@ -22,7 +74,7 @@ drops `/EHsc`.
 
 ## Test Scope
 
-Size every run to the change, and keep the full gate for the two cases below.
+Size every run to the change; no review round runs the full gate.
 
 - While editing, run `cargo test -p <crate>` for the crates you changed, narrowed with `--test <file>` or a test name
   where that covers the change; never `--workspace`.
@@ -31,12 +83,11 @@ Size every run to the change, and keep the full gate for the two cases below.
   change touches: `schema --check` for config or the API, `check-layers` and `cargo deny check` for a `Cargo.toml`.
   A crate with default features (the loop in The Full Gate lists them) also runs both with `--no-default-features`:
   the workspace build turns those features on, so only a crate built alone shows what they gate.
-- Run the full gate only when the change touches a shared base, or in a branch's last review round; no other round
-  runs it. The shared bases are the root `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`,
-  `crates/common`, `crates/platform` and `crates/test-support`. Most of the workspace depends on those three crates,
-  so `-p` would name it anyway.
-- Keep the last round's full gate: CI runs only on `main` and pull requests, and in a private repository only when
-  started by hand, so nothing else runs it before a branch lands.
+- No review round runs the full gate, the last one included, not even for a change to a shared base: the root
+  `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`, `crates/common`, `crates/platform` and
+  `crates/test-support`. Most of the workspace depends on those three crates, so `-p` names it anyway.
+- The full gate guards `main`, not `dev`. The maintainer runs it on `dev`'s head from time to time and on the
+  commit `main` is about to take, and a failure is repaired by a further change.
 - Run a test that only runs on another platform (a `cfg(target_os = ...)` test, the Windows tests) on a machine of
   that platform; on the host, run only that platform's clippy.
 - When a Linux container or VM gets the tree as an archive made on macOS, create it with `COPYFILE_DISABLE=1 tar` and
@@ -45,11 +96,21 @@ Size every run to the change, and keep the full gate for the two cases below.
 
 ## The Full Gate
 
-A branch is done when all of these pass; Test Scope says which rounds run them. `.github/workflows/ci.yaml` runs all
-but `check-go` on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file; it also
-runs clippy and the tests on macOS, clippy for the three Android ABIs FlClash ships and for Windows (the Windows job
-does not fail the run yet), the arm64-v8a release `libconcord.so` against its size budget, and the interop tests that
-need only mihomo or OpenSSH. Run the clippy of every platform whose code the change touches.
+`main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs
+all of it on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file (the vendor job
+also if they left an untracked file anywhere, or any file under `vendor/`, ignored ones included). Its Linux test job
+also runs `concord-tun`'s `teardown` and `addresses` tests and `concord-engine`'s `engine::tun_tests` that adopt a
+TUN interface, which need root, with `--ignored --test-threads=1` in a
+network namespace of their own (`sudo unshare -n` as cargo's runner), and the same way `concord-tun`'s `kernel_peer`
+and `concord-proxy`'s `stack_kernel_peer` tests: a kernel TCP socket against the TUN stack (the kernel opens) and the
+tunnel stack (the stack opens) through a TUN interface, with lost handshake segments, netem on both directions (loss, reordering,
+duplication, delay, MTUs of 1280 and 576), closes from either end and resets. They need `tc`, `ss` and the `ifb` and
+`sch_netem` modules (`.github/actions/netem`). It also runs clippy and the tests on macOS, clippy
+for the three Android ABIs FlClash ships and for Windows, the arm64-v8a
+release `libconcord.so` against its size budget, and the interop tests whose peers are fetched releases: mihomo's and
+sing-box's clients against Concord's servers among them. Its jobs install the Go go.mod names
+(`.github/actions/go`), and its desktop and Android release builds require the Tailscale library. Run the clippy of
+every platform whose code the change touches.
 
 ```sh
 cargo fmt --check
@@ -63,8 +124,10 @@ cargo xtask check-layers
 cargo xtask schema --check
 cargo xtask check-go                                     # crates/tsnet/go; skipped where go is missing
 cargo xtask test-h2                                      # vendor/h2 unit/doc + vendor/h2-tests (stock & split)
+cargo xtask test-vendor                                  # lib tests of vendored tokio, quinn-proto, h3, gotatun, mio
 cargo deny check
-cargo check --manifest-path fuzz/Cargo.toml
+cargo xtask check-vendor-advisories                      # advisories with the patched crates as crates.io releases
+cargo check --locked --manifest-path fuzz/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo xtask check-commits dev..HEAD                      # rules.md, Commits
 cargo build --release -p concord-desktop
@@ -72,11 +135,12 @@ cargo xtask check-size target/release/concord <bytes>   # CI's CORE_MAX_BYTES
 ```
 
 Weekly workflows run what is too slow or too noisy for every change; each can also be started by hand:
-`audit.yaml` (`cargo deny check advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
+`audit.yaml` (`cargo deny check advisories` and `cargo xtask check-vendor-advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
 floating stable; a failure means bump `rust-toolchain.toml`), `feature-powerset.yaml` (`cargo hack check
 --feature-powerset`), `fuzz-smoke.yaml` (each fuzz target for two minutes), `coverage.yaml` (an lcov artifact, no
-threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read) and
-`platforms.yaml` (the Windows tests, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
+threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read),
+`kernel-peer.yaml` (`kernel_peer` and `stack_kernel_peer` with `CONCORD_KERNEL_PEER_EXTENDED=1`: 64 MiB transfers, a heavier
+impairment and five rounds each) and `platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
 release `libconcord.so` of the other two Android ABIs against their budgets).
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
@@ -85,12 +149,22 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   `reference-choices.md` to its Entry Shape; `unsafe_policy` holds `allow(unsafe_code)` to the crates and files
   `rules.md` names and every member to `[lints] workspace = true`; `doc_paths` holds every repository path the docs
   name in backticks to a file or line that exists; `ratchets` holds file and function sizes and `Result<_, String>`
-  counts to `xtask/ratchets.txt`.
+  counts to `xtask/ratchets.txt`; `fuzz_lock` holds `fuzz/Cargo.lock`, which only a `--locked` command checks, to the
+  manifests of the crates the fuzz targets link.
   `tunables` holds every numeric or `Duration` `const` and `static` to a row with its basis in `reference-choices.md`
   "Tunables", a wire or format line there, or `xtask/tunables.txt` (`rules.md`, Tunables); after adding or changing
   one, `cargo test -p xtask tunables::tests::list_unregistered -- --ignored --nocapture` prints what is missing.
   After a change that moves one, `cargo test -p xtask ratchets::tests::regenerate -- --ignored` rewrites the file,
   keeping raise notes and marking a new growth `raised from <old>: ?` for you to replace with the reason.
+- `cargo xtask test-vendor [crate…]` runs each listed crate's lib tests `--locked` on a copy in a fresh temporary
+  directory, with `vendor/test-locks/<crate>/Cargo.lock` as its lockfile and the vendored crates in its graph patched
+  in, building into the shared target. It skips, by full name, only the upstream tests `vendor/PATCHES.md` lists as
+  known failures, and fails if one of them, or one of the Concord tests its suite in `xtask/src/test_vendor.rs` names
+  as gated by a feature or platform, is not in the crate's test list. `test-h2` runs vendored h2's unit and doc tests
+  on such a copy too, with its own skip list. After upgrading a vendored crate, regenerate its lockfile on a copy:
+  `cargo generate-lockfile --manifest-path <copy>/Cargo.toml` with one
+  `--config 'patch.crates-io.<name>.path="vendor/<name>"'` per crate its suite patches (the crate itself pointing at
+  the copy), and store the `Cargo.lock` it writes as `vendor/test-locks/<crate>/Cargo.lock`.
 - `cargo xtask schema` rewrites `schema/config-schema.json` and `schema/api.json`; commit them with the change.
 - `cargo xtask mihomo-keys <mihomo checkout>` rewrites `schema/mihomo-keys.json`, the keys mihomo's
   `config/config.go` decodes per section, from the reference commit it names. Rerun it when the reference moves;
@@ -125,6 +199,7 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   |---|---|
   | `CONCORD_MIHOMO` | An upstream mihomo binary, for protocol interop |
   | `CONCORD_GOST2`, `CONCORD_GOST3` | gost v2 and v3, for the gost plugin and relay interop tests and the `ss-gost` and `gost-relay` bench cases |
+  | `CONCORD_SINGBOX` | sing-box, for its REALITY and ECH clients against Concord's servers (`--test singbox_interop`) |
   | `CONCORD_XRAY` | Xray-core for xhttp over HTTP/3 interop (`--test interop xhttp_h3_talks_to_xray -- --ignored`) and `vless-xhttp-h3-*` bench cases |
   | `CONCORD_WGSERVER` | A WireGuard test server |
   | `CONCORD_SSHD`, `CONCORD_SSH_KEYGEN` | OpenSSH |
@@ -133,11 +208,25 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   | `CONCORD_LARGE_PROFILE` | A large YAML profile; reports heap per stage |
 
 - `fuzz/` is a separate workspace of libFuzzer targets for config parsing, profile loading, share links, rule
-  parsing and, as `tls_record_read`, the read side of the TLS record engine (`concord_tls::fuzzing`, behind the
-  crate's `fuzzing` feature). With nightly and `cargo-fuzz` they build as usual; point `CARGO_TARGET_DIR` at the
-  main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
-  Only `tls_record_read` has been run, 31 minutes on the Linux VM; the others are compiled only. It was built on
-  the pinned stable toolchain, with coverage instrumentation and no sanitizer:
+  parsing, as `tls_record_read` the read side of the TLS record engine (`concord_tls::fuzzing`), and as
+  `netstack_tcp` and `netstack_frag` the TCP stack driven through segment, clock and application sequences and the IP
+  fragment reassembler checked against a byte-map model (`concord_netstack::fuzzing`). The network-facing parsers
+  each have one: the HTTP, TLS and QUIC sniffers and the HPACK decoder (`sniff_stream`, `sniff_quic`,
+  `hpack_decode`), the ClientHello parsers checked against each other with REALITY's and JLS's authentication
+  (`client_hello`) and their record reads (`hello_records`), the sing-mux session (`mux_session`), the SOCKS and HTTP
+  inbound heads (`inbound_head`), and the proxy servers' request heads in the clear (`server_head`, Trojan, VLESS
+  with Mux.Cool, AnyTLS, Hysteria2) and sealed by the harness as their clients would (`server_head_sealed`, VMess,
+  Shadowsocks, Snell). Each is behind its crate's `fuzzing` feature, and most compare what arrives whole with what
+  arrives cut at points the fuzzer picks, on a paused clock. A target's seeds are the files in
+  `fuzz/seeds/<target>/`, written from scripts in its crate's tests that also check each seed reaches its point;
+  `CONCORD_BLESS=1` rewrites them. An input a run once failed on is kept in `fuzz/findings/<target>/`, named for
+  what it found, and its target's tests replay it. With nightly and `cargo-fuzz` they
+  build as usual; point `CARGO_TARGET_DIR` at the main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
+  On the Linux VM, `tls_record_read` has run 31 minutes, `netstack_frag` 15 from its seeds, `netstack_tcp` 20 from its
+  seeds and the units shorter runs before it had added, and each network-facing target 10 from its seeds; every
+  target has also run its two minutes as the weekly job does. They
+  were built on the pinned stable toolchain, with coverage instrumentation and no sanitizer (the fuzz workspace's
+  dependencies are fetched first, `cargo fetch --locked --manifest-path fuzz/Cargo.toml`, as its lockfile is separate):
 
   ```sh
   RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \

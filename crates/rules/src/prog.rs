@@ -22,12 +22,6 @@ impl HostMatch {
     }
 }
 
-impl Op {
-    pub(crate) fn host(idx: u32, how: HostMatch, extended: bool) -> Op {
-        Op::Host { idx, how, extended }
-    }
-}
-
 pub(crate) enum Op {
     Leaf {
         idx: u32,
@@ -147,20 +141,13 @@ pub(crate) fn host_holds(ev: &Ev<'_>, how: HostMatch, extended: bool, payload: &
                 .any(|host| how.matches(host, payload))
 }
 
-/// How to match a lone domain rule from its payload alone. The payload shows the rule
-/// to the user, so it only stands in for the condition when the two agree.
-pub(crate) fn host_match(def: &RuleDef, payload: Option<&str>) -> Option<HostMatch> {
-    let (how, pattern) = match &def.cond {
-        Cond::Domain(pattern) => (HostMatch::Exact, pattern),
-        Cond::DomainSuffix(pattern) => (HostMatch::Suffix, pattern),
-        Cond::DomainKeyword(pattern) => (HostMatch::Keyword, pattern),
-        _ => return None,
-    };
-    let payload = payload?;
-    let same = if pattern.is_ascii() {
-        payload.eq_ignore_ascii_case(pattern)
-    } else {
-        payload == pattern.to_lowercase()
-    };
-    same.then_some(how)
+/// How to match a lone domain rule from its payload alone: the table payload of these
+/// rules is their lowercased condition.
+pub(crate) fn host_match(def: &RuleDef) -> Option<HostMatch> {
+    match &def.cond {
+        Cond::Domain(_) => Some(HostMatch::Exact),
+        Cond::DomainSuffix(_) => Some(HostMatch::Suffix),
+        Cond::DomainKeyword(_) => Some(HostMatch::Keyword),
+        _ => None,
+    }
 }

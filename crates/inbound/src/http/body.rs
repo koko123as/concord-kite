@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::num::NonZeroU64;
 
@@ -204,40 +204,54 @@ pub(crate) fn response_framing(
     headers: &Headers,
 ) -> io::Result<MessageFraming> {
     let (chunked, length) = parse_transfer_headers(minor, headers)?;
-    let body_allowed = body_allowed_for_status(status);
-    Ok(if !body_allowed {
-        if method == "HEAD" {
-            match length
-                .filter(|_| chunked.is_none())
-                .and_then(NonZeroU64::new)
-            {
-                Some(len) => MessageFraming::HeaderOnlyLength(len),
-                None => MessageFraming::Empty,
-            }
-        } else if method_sends_zero_cl(method) {
-            MessageFraming::ZeroLength
-        } else {
-            MessageFraming::Empty
-        }
-    } else if method == "HEAD" {
-        if let Some(declared) = chunked {
-            MessageFraming::HeaderOnlyChunked(declared)
-        } else if let Some(len) = length.and_then(NonZeroU64::new) {
-            MessageFraming::HeaderOnlyLength(len)
-        } else if length == Some(0) {
-            MessageFraming::ZeroLength
-        } else {
-            MessageFraming::Empty
+    let sized = length.and_then(NonZeroU64::new);
+    let head = method == "HEAD";
+    Ok(if !body_allowed_for_status(status) {
+        match sized {
+            Some(len) if head && chunked.is_none() => MessageFraming::HeaderOnlyLength(len),
+            _ if method_sends_zero_cl(method) => MessageFraming::ZeroLength,
+            _ => MessageFraming::Empty,
         }
     } else if let Some(declared) = chunked {
-        MessageFraming::Chunked(declared)
+        if head {
+            MessageFraming::HeaderOnlyChunked(declared)
+        } else {
+            MessageFraming::Chunked(declared)
+        }
     } else {
-        match length.and_then(NonZeroU64::new) {
+        match sized {
+            Some(len) if head => MessageFraming::HeaderOnlyLength(len),
             Some(len) => MessageFraming::Length(len),
             None if length == Some(0) => MessageFraming::ZeroLength,
+            None if head => MessageFraming::Empty,
             None => MessageFraming::Eof,
         }
     })
+}
+
+/// A source that failed is not a sink that stopped reading: only the latter may still answer.
+#[derive(Debug)]
+pub(crate) enum CopyError {
+    Source(io::Error),
+    Sink(io::Error),
+}
+
+impl From<io::Error> for CopyError {
+    fn from(error: io::Error) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl From<CopyError> for io::Error {
+    fn from(error: CopyError) -> Self {
+        match error {
+            CopyError::Source(error) | CopyError::Sink(error) => error,
+        }
+    }
+}
+
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<(), CopyError> {
+    writer.write_all(bytes).await.map_err(CopyError::Sink)
 }
 
 async fn copy_exact<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -245,13 +259,13 @@ async fn copy_exact<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     buf: &mut BytesMut,
     writer: &mut W,
     mut remaining: u64,
-) -> io::Result<()> {
+) -> Result<(), CopyError> {
     while remaining > 0 {
         if buf.is_empty() && fill(reader, buf).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         let take = usize::try_from(remaining).map_or(buf.len(), |left| left.min(buf.len()));
-        writer.write_all(&buf.split_to(take)).await?;
+        send(writer, &buf.split_to(take)).await?;
         remaining -= take as u64;
     }
     Ok(())
@@ -374,17 +388,11 @@ async fn read_canonical_trailers<R: AsyncRead + Unpin>(
         };
         parsed.push((key, val.to_vec()));
     }
-    let mut grouped: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-    for (key, val) in parsed {
-        if declared.contains(&key) {
-            grouped.entry(key).or_default().push(val);
-        }
-    }
+    parsed.retain(|(key, _)| declared.contains(key));
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
     let mut headers = Headers::default();
-    for (key, values) in grouped {
-        for val in values {
-            headers.push(&key, &val);
-        }
+    for (key, val) in &parsed {
+        headers.push(key, val);
     }
     let mut out = Vec::with_capacity(read_bytes.min(MAX_TRAILER_BYTES) + 2);
     headers.write_into(&mut out);
@@ -400,7 +408,7 @@ pub(crate) async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
     writer: &mut W,
-) -> io::Result<()> {
+) -> Result<(), CopyError> {
     match framing {
         MessageFraming::Empty
         | MessageFraming::ZeroLength
@@ -411,7 +419,7 @@ pub(crate) async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             if buf.is_empty() && fill(reader, buf).await? == 0 {
                 return Ok(());
             }
-            writer.write_all(&buf.split()).await?;
+            send(writer, &buf.split()).await?;
         },
         MessageFraming::Chunked(declared) => {
             let mut excess = 0i64;
@@ -426,27 +434,25 @@ pub(crate) async fn copy_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     .max(0);
                 if size == 0 {
                     let trailers = read_canonical_trailers(reader, buf, &declared).await?;
-                    writer.write_all(b"0\r\n").await?;
-                    writer.write_all(&trailers).await?;
+                    send(writer, b"0\r\n").await?;
+                    send(writer, &trailers).await?;
                     return Ok(());
                 }
                 if excess > MAX_CHUNK_EXCESS as i64 {
-                    return Err(bad("chunked encoding contains too much non-data"));
+                    return Err(bad("chunked encoding contains too much non-data").into());
                 }
                 let mut remaining = size;
                 while remaining > 0 {
                     if buf.is_empty() && fill(reader, buf).await? == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
                     }
                     let take = usize::try_from(remaining)
                         .map_or(buf.len(), |left| left.min(buf.len()))
                         .min(COPY_BUFFER_SIZE);
                     let chunk = buf.split_to(take);
-                    writer
-                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                        .await?;
-                    writer.write_all(&chunk).await?;
-                    writer.write_all(b"\r\n").await?;
+                    send(writer, format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+                    send(writer, &chunk).await?;
+                    send(writer, b"\r\n").await?;
                     remaining -= take as u64;
                 }
                 read_chunk_crlf(reader, buf).await?;
@@ -640,7 +646,9 @@ mod tests {
         let mut reader = input;
         let mut buf = BytesMut::new();
         let mut out = Vec::new();
-        let result = copy_body(framing, &mut reader, &mut buf, &mut out).await;
+        let result = copy_body(framing, &mut reader, &mut buf, &mut out)
+            .await
+            .map_err(io::Error::from);
         (result, out, buf.to_vec())
     }
 

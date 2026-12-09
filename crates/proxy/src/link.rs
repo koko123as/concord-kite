@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
-use concord_common::{Address, DialCx, Initiator};
+use concord_common::Address;
 use concord_config::proxy::{
     GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
     WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
@@ -111,10 +111,6 @@ fn h2_options(opts: &H2Opts) -> H2Options {
     }
 }
 
-fn user_alpn(tls: &TlsOpts) -> Vec<String> {
-    tls.alpn.clone()
-}
-
 /// The ShadowTLS layer of `shadow-tls` plugin options; the node's `client-fingerprint` shapes
 /// its handshake as it does a plain TLS node's.
 pub(crate) fn shadow_tls_layer(
@@ -192,9 +188,9 @@ impl Secure {
     fn place(
         secure: Option<Secure>,
         stack: TransportStack,
-    ) -> (Option<TlsConnector>, TransportStack) {
+    ) -> (Option<Box<TlsConnector>>, TransportStack) {
         match secure {
-            Some(Secure::Tls(tls)) => (Some(*tls), stack),
+            Some(Secure::Tls(tls)) => (Some(tls), stack),
             Some(Secure::ShadowTls(client)) => (None, stack.under(Layer::ShadowTls(client))),
             None => (None, stack),
         }
@@ -303,7 +299,7 @@ fn transport_names(
             let alpn = if (trojan || tls.jls.is_some()) && !alpn_given {
                 vec!["h2".to_string(), "http/1.1".to_string()]
             } else {
-                user_alpn(tls)
+                tls.alpn.clone()
             };
             (plain_sni.to_string(), alpn, server.to_string())
         }
@@ -476,20 +472,9 @@ fn dial_server(egress: Egress, server: Address) -> DialFn {
         let (egress, server) = (egress.clone(), server.clone());
         Box::pin(async move {
             let dialing = pool_chain(egress.name())?;
-            let scope = current_dial_scope();
-            let barred = scope.as_ref().and_then(|s| s.barred.clone());
-            let env = scope
-                .and_then(|s| s.env)
-                .ok_or_else(|| io::Error::other("grpc dial without an environment"))?;
-            POOL_DIALS
-                .scope(dialing, async {
-                    let mut cx = DialCx::new(&env, Initiator::Proxy, None);
-                    if let Some(node) = barred.as_deref() {
-                        cx = cx.barring(node);
-                    }
-                    egress.dial(&cx, &server).await
-                })
-                .await
+            let scope = current_dial_scope().unwrap_or_default();
+            let cx = scope.cx()?;
+            POOL_DIALS.scope(dialing, egress.dial(&cx, &server)).await
         })
     })
 }

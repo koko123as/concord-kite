@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::redirect::{HeaderScope, is_redirect_status};
+use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
 use concord_common::{Address, BoxStream};
 use concord_group::http::Target;
 use concord_tls::{TlsConnector, TlsOptions};
@@ -23,7 +23,6 @@ use super::hits::{DialLog, HitRecorder, RouteHit};
 use super::{DEFAULT_PROBE_TIMEOUT, ProbeEnv, Prober};
 
 const SCAN_OVERLAP: usize = 256;
-const MAX_REDIRECTS: usize = 10;
 const BODY_HEADERS: [&str; 5] = [
     "content-type",
     "content-length",
@@ -291,13 +290,13 @@ impl Prober {
 
     async fn exchange(&self, ctx: &Ctx, req: &ProbeRequest, log: &DialLog) -> Result<Head, Fail> {
         let mut hop = HopTarget::parse(&req.url)?;
-        let mut scope = HeaderScope::new(hop.target.origin(), req.headers.clone());
+        let mut headers = req.headers.clone();
         let mut method = req.method.clone();
         let mut body = Bytes::from(req.body.clone());
         let mut hops = 0;
         loop {
             let (sender, response) = self
-                .round_trip(ctx, &req.proxy, log, &hop, &method, scope.headers(), &body)
+                .round_trip(ctx, &req.proxy, log, &hop, &method, &headers, &body)
                 .await?;
             let (parts, incoming) = response.into_parts();
             let next = if req.no_redirect {
@@ -315,7 +314,7 @@ impl Prober {
                 });
             };
             hops += 1;
-            if hops > MAX_REDIRECTS {
+            if hops == MAX_REDIRECTS {
                 return Err(Fail::failed(format!(
                     "stopped after {MAX_REDIRECTS} redirects"
                 )));
@@ -326,12 +325,13 @@ impl Prober {
             }
             if !keeps_body {
                 body = Bytes::new();
-                scope.retain_headers(|name| {
+                headers.retain(|(name, _)| {
                     !BODY_HEADERS.contains(&name.to_ascii_lowercase().as_str())
                 });
             }
-            hop = HopTarget::from_url(next)?;
-            scope.advance(&hop.target.origin());
+            let next = HopTarget::from_url(next)?;
+            strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
+            hop = next;
         }
     }
 

@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
 
 use super::padding::padding_conn;
-use super::smux::{AcceptedSmux, SmuxSession};
+use super::smux::{SmuxSession, SmuxStream};
 use super::wire::{MuxStreamRequest, read_stream_request, server_stream};
 use super::yamux::YamuxSession;
 use super::{MuxProtocol, h2mux};
@@ -21,7 +21,7 @@ pub type OnMuxStream =
 /// reads the client's session request, parses each stream's request header under
 /// `HANDSHAKE_TIMEOUT`, and hands the claimed stream to `on_stream`, answering with the
 /// success status before its first byte. `padding` refuses a client that does not pad.
-/// Returns once the session ends and its driver tasks have exited.
+/// Returns once the session ends.
 pub async fn serve_session(
     mut conn: BoxStream,
     padding: bool,
@@ -39,11 +39,10 @@ pub async fn serve_session(
     let session_tasks = tasks.with_stop(session_stop);
     match MuxProtocol::from_id(protocol) {
         Some(MuxProtocol::Smux) => {
-            let session = SmuxSession::server(conn, &session_tasks);
-            while let Some(stream) = session.accept().await {
-                claim_stream(stream, AcceptedSmux::claim, &session_tasks, &on_stream);
+            let (_session, mut accepted) = SmuxSession::server(conn, &session_tasks);
+            while let Some(stream) = accepted.recv().await {
+                claim_stream(stream, SmuxStream::claim, &session_tasks, &on_stream);
             }
-            session.shutdown().await?;
         }
         Some(MuxProtocol::Yamux) => {
             let (session, mut accepted) = YamuxSession::server(conn, &session_tasks);

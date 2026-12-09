@@ -7,7 +7,7 @@ use concord_config::provider::RuleProviderDef;
 use concord_dns::QueryError;
 use concord_group::FetchError;
 use concord_rules::geo::GeoError;
-use concord_rules::{CompileSetError, GeoFault, RuleSetError};
+use concord_rules::{CompileSetError, RuleSetError};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -222,10 +222,6 @@ pub(crate) enum RuleLoadError {
         ResourceError,
     ),
     #[error(transparent)]
-    Geo(GeoUpdateError),
-    #[error("rule provider Geo repair limit reached: {0:?}")]
-    GeoRepairExhausted(Vec<GeoFault>),
-    #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
 }
 
@@ -251,6 +247,8 @@ impl RuleLoadError {
 /// the apply failure report.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GeoUpdateError {
+    #[error("{}", concord_common::SUPERSEDED)]
+    Superseded,
     #[error("can't download {what}: {source}")]
     Download { what: String, source: ResourceError },
     #[error("can't download {label} database file: no data")]

@@ -5,6 +5,7 @@ use concord_common::{Address, Network};
 
 use super::{Found, Outbounds, dummy_flow};
 use crate::group::{Group, Policy};
+use crate::health::History;
 use crate::node::Node;
 use crate::selection::Probing;
 
@@ -49,6 +50,9 @@ impl Outbounds {
                         .group(name)
                         .is_some_and(|group| group.is_selectable() && group.restore_pick(proxy))
             }));
+        if self.groups().iter().any(|group| group.is_smart()) {
+            self.shared.request_refresh();
+        }
         self.refresh_picks();
     }
 
@@ -98,6 +102,11 @@ impl Outbounds {
             }
             store.set(group, proxy);
         }
+        // A pin moves when a smart group next changes by itself. Woken here, the background refresher still
+        // looks again when the caller drops the request before `settle_selection`.
+        if target.is_smart() {
+            self.shared.request_refresh();
+        }
         Ok(Staged {
             target,
             proxy: proxy.to_string(),
@@ -113,7 +122,8 @@ impl Outbounds {
         if staged.probing.is_some()
             && let Some(node) = target.members().find(&staged.proxy)
         {
-            self.url_test_node(node, target.url(), target.expected(), PROBE_TIMEOUT)
+            let (url, expected) = (target.url(), target.expected());
+            self.url_test_node(node, url, expected, PROBE_TIMEOUT, History::Configured)
                 .await;
         }
     }

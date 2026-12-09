@@ -6,6 +6,7 @@
 )]
 
 mod direct;
+mod idle;
 mod teardown;
 
 use std::future::Future;
@@ -24,7 +25,8 @@ use concord_common::{
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
-use gotatun::udp::socket::UdpSocketFactory;
+use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
+use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use hickory_proto::op::Message;
 use hickory_proto::rr::rdata::A;
@@ -39,8 +41,29 @@ use crate::testing::{HeldLookup, IpOnly, LoopbackHop, Nodes, joined_env, test_en
 const SERVER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const CLIENT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
 
+/// gotatun binds its listening socket to the dual-stack `[::]`, and macOS may give that socket a
+/// port an IPv4 socket elsewhere on the machine already holds; datagrams to `127.0.0.1` then go to
+/// that socket. The test server listens where its clients send.
+struct Loopback(UdpSocketFactory);
+
+impl UdpTransportFactory for Loopback {
+    type Send = UdpSocket;
+    type Recv = UdpSocket;
+
+    async fn bind(
+        &mut self,
+        params: &UdpTransportFactoryParams,
+    ) -> std::io::Result<(UdpSocket, UdpSocket)> {
+        let params = UdpTransportFactoryParams {
+            addr: Some(Ipv4Addr::LOCALHOST.into()),
+            ..params.clone()
+        };
+        self.0.bind(&params).await
+    }
+}
+
 struct Server {
-    _device: Device<(UdpSocketFactory, StackSend, StackRecv)>,
+    _device: Device<(Loopback, StackSend, StackRecv)>,
     _stack: Arc<Stack>,
     port: u16,
     public: PublicKey,
@@ -52,14 +75,6 @@ fn secret(seed: u8) -> StaticSecret {
 
 fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
@@ -81,7 +96,6 @@ fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
 async fn server(client_public: PublicKey) -> Server {
     let secret = secret(1);
     let public = PublicKey::from(&secret);
-    let port = free_udp_port();
     let wired = Stack::start(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
@@ -96,14 +110,15 @@ async fn server(client_public: PublicKey) -> Server {
     let peer = Peer::new(client_public)
         .with_allowed_ip(ipnetwork::IpNetwork::new(CLIENT_TUNNEL_IP.into(), 32).unwrap());
     let device = DeviceBuilder::new()
-        .with_default_udp()
+        .with_udp(Loopback(UdpSocketFactory::default()))
         .with_ip_pair(wired.send, wired.recv)
-        .with_listen_port(port)
+        .with_listen_port(0)
         .with_private_key(secret)
         .with_peer(peer)
         .build()
         .await
         .unwrap();
+    let port = device.read(async |device| device.listen_port()).await;
     Server {
         _device: device,
         _stack: wired.stack,
@@ -387,20 +402,6 @@ async fn a_tunnel_made_across_a_reset_is_not_kept() {
     echo(&*outbound, target, 16).await;
 }
 
-#[tokio::test]
-async fn an_idle_tunnel_is_dropped_and_comes_back_on_demand() {
-    let (_server, outbound) = setup(json!({})).await;
-    let target = Address::new(&SERVER_TUNNEL_IP.to_string(), 7);
-    echo(&*outbound, target.clone(), 16).await;
-    assert!(outbound.shared.current().is_some());
-    tokio::time::pause();
-    tokio::time::sleep(Duration::from_secs(200)).await;
-    tokio::time::resume();
-    assert!(outbound.shared.current().is_none());
-    echo(&*outbound, target, 16).await;
-    assert!(outbound.shared.current().is_some());
-}
-
 struct GoServer(std::process::Child);
 
 impl Drop for GoServer {
@@ -419,7 +420,7 @@ async fn talks_to_wireguard_go() {
     let binary = concord_test_support::peer("CONCORD_WGSERVER");
     let server_public = PublicKey::from(&secret(1));
     for (name, psk) in [("plain", None), ("psk", Some([5u8; 32]))] {
-        let port = free_udp_port();
+        let port = concord_test_support::port_to_bind_later();
         let mut command = Command::new(&binary);
         command
             .arg(hex::encode([1u8; 32]))
@@ -770,6 +771,45 @@ async fn a_stop_ends_a_tunnel_s_tasks_once_the_outbound_is_gone() {
     tracked.stop();
     drop(outbound);
     assert!(tracked.ended_within(Duration::from_secs(5)).await);
+}
+
+/// Keeps `kept.example` from resolving, as a rule that rejects its lookup does.
+struct KeptOff;
+
+#[async_trait::async_trait]
+impl HostResolver for KeptOff {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> std::io::Result<LookupIps> {
+        if host != "kept.example" {
+            return IpOnly.lookup(host, version, initiator).await;
+        }
+        Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+    }
+}
+
+#[tokio::test]
+async fn a_udp_target_whose_lookup_was_rejected_keeps_that_reason() {
+    let (_server, outbound) = setup(json!({})).await;
+    let mut env = test_env();
+    env.resolver = Arc::new(KeptOff);
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let err = outbound
+        .associate(&cx, &Address::new("kept.example", 7001))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            concord_common::CoreError::find(&err),
+            Some(concord_common::CoreError::Rejected(_))
+        ),
+        "{err}"
+    );
+    assert!(!concord_common::is_refused(&err), "{err}");
 }
 
 /// Resolves `wg.test` to wherever it was last moved.

@@ -7,14 +7,12 @@ use concord_common::stream_buffer::{self, BufferRequirements, ReadBufferOptions,
 use concord_common::{BoxRead, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tokio_util::sync::PollSender;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
-use super::writer::OwnedWriteTry;
 #[cfg(feature = "server")]
-use super::writer::{ControlEnd, WriteOutcome};
-use crate::util::lock;
+use super::writer::ControlEnd;
+use super::writer::OwnedWriteTry;
 
 struct Closer {
     sid: u32,
@@ -114,7 +112,6 @@ impl Inbox {
 }
 
 struct Outbox {
-    sink: PollSender<Out>,
     wrote_since_read: bool,
 }
 
@@ -125,37 +122,20 @@ impl Outbox {
         closer: &Closer,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if closer.flow.is_closed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
         if data.is_empty() {
-            return Poll::Ready(Ok(0));
+            return Poll::Ready(if closer.flow.is_closed() {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(0)
+            });
         }
-        ready!(self.sink.poll_reserve(cx))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        #[cfg(test)]
-        {
-            let pause = lock(&closer.flow.before_queued_write_send).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
-        let Some(ticket) = lock(&closer.session.streams).register_data(closer.sid, &closer.flow)
-        else {
-            self.sink.abort_send();
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        ready!(closer.flow.poll_place(cx, || closer.session.sender()))?;
         closer.flow.wrote();
         self.wrote_since_read = false;
         let take = data.len().min(MAX_FRAME);
         let body = data.get(..take).unwrap_or_default();
-        self.sink
-            .send_item(Out::Payload(Payload::Data(
-                frame(CMD_PSH, closer.sid, body),
-                ticket,
-            )))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let framed = Out::Payload(Payload::Data(frame(CMD_PSH, closer.sid, body)));
+        closer.flow.send(|| framed)?;
         Poll::Ready(Ok(take))
     }
 
@@ -165,19 +145,7 @@ impl Outbox {
         closer: &Closer,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        if closer.flow.is_closed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        ready!(self.sink.poll_reserve(cx))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        #[cfg(test)]
-        {
-            let pause = lock(&closer.flow.before_owned_write_commit).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
+        ready!(closer.flow.poll_place(cx, || closer.session.sender()))?;
         let length = buffer.len();
         buffer
             .prepend(HEADER)?
@@ -188,9 +156,7 @@ impl Outbox {
             OwnedWrite::First
         };
         let inline = match kind {
-            OwnedWrite::First => Ok(lock(&closer.session.streams)
-                .register_data(closer.sid, &closer.flow)
-                .map_or(OwnedWriteTry::Stale, OwnedWriteTry::NotStarted)),
+            OwnedWrite::First => Ok(OwnedWriteTry::Queue),
             OwnedWrite::Continued => {
                 closer
                     .session
@@ -198,38 +164,25 @@ impl Outbox {
             }
         };
         match inline {
-            Ok(OwnedWriteTry::Done) => {
-                self.sink.abort_send();
-            }
+            Ok(OwnedWriteTry::Done) => closer.flow.give_up_place(),
             Ok(OwnedWriteTry::Stale) => {
                 let _ = buffer.consume(HEADER);
-                self.sink.abort_send();
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            Ok(OwnedWriteTry::NotStarted(ticket)) => self
-                .sink
-                .send_item(Out::Payload(Payload::OwnedFrame {
-                    frame: buffer.take_owned(),
-                    kind,
-                    ticket,
-                }))
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
-            Ok(OwnedWriteTry::Partial) => {
-                #[cfg(test)]
-                {
-                    let pause = lock(&closer.flow.after_partial_owned_write).take();
-                    if let Some((entered, release)) = pause {
-                        let _ = entered.send(());
-                        let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-                    }
+            Ok(OwnedWriteTry::Queue) => {
+                let sent = closer.flow.send(|| {
+                    Out::Payload(Payload::OwnedFrame {
+                        frame: buffer.take_owned(),
+                        kind,
+                    })
+                });
+                if let Err(err) = sent {
+                    let _ = buffer.consume(HEADER);
+                    return Poll::Ready(Err(err));
                 }
-                self.sink
-                    .send_item(Out::Payload(Payload::OwnedTail(buffer.take_owned())))
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
             }
             Err(err) => {
                 closer.session.close();
-                self.sink.abort_send();
                 return Poll::Ready(Err(err));
             }
         }
@@ -247,30 +200,23 @@ pub(crate) struct AnyTlsStream {
 
 #[cfg(feature = "server")]
 impl AnyTlsStream {
-    /// `HandshakeSuccess` (`session/stream.go:153-165`): a client from version 2 on waits
-    /// for a SYNACK, sent here ahead of the stream's own data.
+    /// Confirms a v2 stream before server data (mihomo `transport/anytls/session/stream.go:154-164`).
+    /// The client can start reading without waiting for a successful SYNACK
+    /// (sing-anytls `session.go:332-346`, `stream.go:224-229`).
     pub(crate) async fn handshake_success(&self) -> io::Result<()> {
         let session = &self.closer.session;
         if session.peer_version() < 2 {
             return Ok(());
         }
-        let Some(ticket) =
-            lock(&session.streams).register_synack(self.closer.sid, &self.closer.flow)
-        else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
         let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
-        if matches!(
-            session
-                .send_control(
-                    frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
-                    ControlEnd::KeepOpen,
-                    Some(ticket),
-                    deadline,
-                )
-                .await,
-            Some(WriteOutcome::Sent)
-        ) {
+        if session
+            .send_control(
+                frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
+                ControlEnd::KeepOpen,
+                deadline,
+            )
+            .await
+        {
             Ok(())
         } else {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -279,13 +225,17 @@ impl AnyTlsStream {
 }
 
 impl AnyTlsStream {
+    #[cfg(all(test, feature = "server"))]
+    pub(super) fn test_session(&self) -> Arc<Session> {
+        self.closer.session.clone()
+    }
+
     pub(super) fn new(
         sid: u32,
         session: Arc<Session>,
         chunks: mpsc::Receiver<Chunk>,
         flow: Arc<Flow>,
     ) -> Self {
-        let sink = PollSender::new(session.sender());
         AnyTlsStream {
             inbox: Inbox {
                 chunks,
@@ -293,7 +243,6 @@ impl AnyTlsStream {
                 ended: false,
             },
             outbox: Outbox {
-                sink,
                 wrote_since_read: false,
             },
             closer: Arc::new(Closer { sid, session, flow }),
@@ -357,20 +306,18 @@ impl Drop for ReadHalf {
     fn drop(&mut self) {
         self.inbox.chunks.close();
         self.closer.session.give_back(&self.closer.flow);
-        #[cfg(test)]
-        {
-            let pause = crate::util::lock(&self.closer.flow.after_read_half_give_back).take();
-            if let Some((entered, release)) = pause {
-                let _ = entered.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
     }
 }
 
 struct WriteHalf {
     outbox: Outbox,
     closer: Arc<Closer>,
+}
+
+impl Drop for WriteHalf {
+    fn drop(&mut self) {
+        self.closer.flow.drop_write_side();
+    }
 }
 
 impl AsyncWrite for WriteHalf {

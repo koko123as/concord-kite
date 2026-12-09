@@ -96,12 +96,6 @@ impl XudpSender {
 /// Inbound XUDP decoder for server-to-client mux datagram frames.
 pub(crate) struct XudpReceiver;
 
-impl XudpReceiver {
-    pub(crate) fn new() -> Self {
-        XudpReceiver
-    }
-}
-
 /// mihomo's `utils.GlobalID`: a per-process keyed hash of the client address, which an
 /// XUDP server uses to hand a reconnecting client its old session.
 fn global_id(source: SocketAddr) -> [u8; 8] {
@@ -291,7 +285,7 @@ mod tests {
         assert_eq!(&wire_no_src[addr_end + 2..], b"hi");
 
         // Receive path decodes a real server KEEP frame layout (no GlobalID).
-        let mut dec = XudpReceiver::new();
+        let mut dec = XudpReceiver;
         let mut server_frame = Vec::new();
         server_frame.extend_from_slice(&expected_meta2.to_be_bytes());
         server_frame.extend_from_slice(&[0x00, 0x01, STATUS_KEEP, OPTION_DATA, NETWORK_UDP]);

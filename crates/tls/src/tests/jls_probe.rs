@@ -4,7 +4,7 @@
 )]
 
 //! Three-arm differential probe for TCP JLS (`mihomo alpha 3c0d10a5` vs Concord direct
-//! `JlsServer::serve` vs Concord `concord-desktop` listener).
+//! `JlsServer::admit` vs Concord `concord-desktop` listener).
 //!
 //! Run with:
 //! `CONCORD_MIHOMO=<mihomo 3c0d10a5> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-tls jls_probe -- --ignored --nocapture`
@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout};
 
 use super::support::{Ca, ServerSpec, server_config};
+use crate::server::ServeOutcome;
 use crate::server::{JlsServer, JlsServerOptions};
 use crate::tls13::schedule::{
     CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite,
@@ -211,13 +212,14 @@ async fn start_concord_direct(dest: SocketAddr, rate_limit_bps: u64) -> SocketAd
         while let Ok((client, _)) = listener.accept().await {
             let server = server.clone();
             tokio::spawn(async move {
-                if let Ok(mut accepted) = server
-                    .serve(Box::new(client), move || async move {
-                        let d = TcpStream::connect(dest).await?;
-                        Ok(Box::new(d) as BoxStream)
-                    })
-                    .await
-                {
+                let dial = move || async move {
+                    let d = TcpStream::connect(dest).await?;
+                    Ok(Box::new(d) as BoxStream)
+                };
+                let Ok(rest) = server.admit(Box::new(client), dial).await else {
+                    return;
+                };
+                if let Ok(ServeOutcome::Established(mut accepted)) = rest.await {
                     let mut buf = [0u8; 4096];
                     while let Ok(n @ 1..) = accepted.stream.read(&mut buf).await {
                         if accepted.stream.write_all(&buf[..n]).await.is_err() {
@@ -250,12 +252,7 @@ async fn start_peer(
     let mut config = format!("log-level: {level}\nipv6: false\nlisteners:\n");
     let mut addrs = Vec::new();
     for (index, (dest, rate_limit)) in dests.iter().enumerate() {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = concord_test_support::port_to_bind_later();
         addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         let _ = writeln!(
             config,

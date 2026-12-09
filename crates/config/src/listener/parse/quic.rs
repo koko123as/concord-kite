@@ -18,17 +18,20 @@ pub(super) fn quic_tls(f: &mut Fields<'_>) -> R<ServerTls> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
-    let ech_key = f.string("ech-key")?;
-    if !ech_key.is_empty() {
-        return skip("option 'ech-key' is not supported on QUIC listeners yet");
+    if let Some(reason) = quic_ech_refusal(f)? {
+        return skip(reason);
     }
     Ok(ServerTls {
         certificate,
         private_key,
         client_auth,
         client_auth_cert,
-        ech_key,
     })
+}
+
+pub(super) fn quic_ech_refusal(f: &mut Fields<'_>) -> Result<Option<&'static str>> {
+    Ok((!f.string("ech-key")?.is_empty())
+        .then_some("option 'ech-key' is not supported on QUIC listeners yet"))
 }
 
 pub(super) fn tuic_server(
@@ -38,12 +41,11 @@ pub(super) fn tuic_server(
     mux: MuxServer,
 ) -> Result<TuicServer> {
     let users = f.string_map("users")?;
-    for uuid in users.keys() {
-        if let Err(err) = uuid::Uuid::parse_str(uuid) {
-            return Err(ConfigError::new(format!(
-                "invalid tuic user uuid {uuid:?}: {err}"
-            )));
-        }
+    if users
+        .keys()
+        .any(|uuid| uuid::Uuid::parse_str(uuid).is_err())
+    {
+        return Err(ConfigError::new("invalid tuic user uuid"));
     }
     Ok(TuicServer {
         tokens: f.strings("token")?,
@@ -162,10 +164,8 @@ pub(super) fn hysteria2_realm_server(f: &mut Fields<'_>) -> R<Hysteria2RealmServ
         ));
     }
     let tls = server_tls(f)?;
-    let alpn = match f.strings("alpn")? {
-        list if !list.is_empty() => list,
-        _ => vec!["h2".to_owned(), "http/1.1".to_owned()],
-    };
+    // mihomo reads `alpn` and its realm server never advertises it.
+    f.strings("alpn")?;
     Ok(Hysteria2RealmServer {
         token,
         max_realms,
@@ -173,6 +173,5 @@ pub(super) fn hysteria2_realm_server(f: &mut Fields<'_>) -> R<Hysteria2RealmServ
         trusted_proxy_header,
         realm_name_pattern,
         tls,
-        alpn,
     })
 }

@@ -6,7 +6,7 @@ use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
 
-use super::{Event, RecvPayload, State, TIME_WAIT, Tcb, Wakes};
+use super::{RecvPayload, State, TIME_WAIT, Tcb, Wakes};
 
 const ACK_RAMP: u64 = 256 * 1024;
 const DELAYED_ACK: u64 = 25_000;
@@ -33,7 +33,7 @@ impl Tcb {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "input's arguments plus receive payload fact and event"
+        reason = "input's arguments plus receive payload fact"
     )]
     pub(super) fn process_data<'a>(
         &mut self,
@@ -43,7 +43,6 @@ impl Tcb {
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
-        event: &mut Event,
         gather: &mut Gather<'a>,
     ) {
         let receiving = matches!(
@@ -59,12 +58,10 @@ impl Tcb {
             if state.dropped && !data.is_empty() {
                 self.commit_received(payload.pre_delivered, payload.pre_delivered, state);
                 self.abort(state, wakes, io::ErrorKind::ConnectionAborted);
-                event.closed = true;
                 return;
             }
             if payload.pre_delivered == 0 && seq.lt(self.rcv_nxt) {
                 let skip = self.rcv_nxt.since(seq) as usize;
-                self.dsack = Some((seq, self.rcv_nxt.min(seq + data.len() as u32)));
                 data = data.get(skip..).unwrap_or_default();
                 seq = self.rcv_nxt;
                 self.ack_now = true;
@@ -112,9 +109,6 @@ impl Tcb {
                 } else {
                     let end = seq + data.len() as u32;
                     let stored = self.ooo.insert(seq, data);
-                    if !stored {
-                        self.dsack = Some((seq, end));
-                    }
                     if fin == Some(end) && (stored || self.ooo.covers(seq, end)) {
                         self.peer_fin = fin;
                     }
@@ -149,8 +143,6 @@ impl Tcb {
                 }
                 _ => {}
             }
-        } else if seg.has(FLAG_FIN) && self.state == State::TimeWait {
-            self.ack_now = true;
         }
     }
 
@@ -227,8 +219,25 @@ impl Tcb {
         }
     }
 
+    /// Notes the part of `[seq, seq + len)` received before for the next ACK to report
+    /// (sing-tun `recordDuplicate`, `stack_go_tcp_input.go:361-381`).
+    pub(super) fn record_duplicate(&mut self, seq: Seq, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let end = seq + len;
+        let held = if seq.lt(self.rcv_nxt) {
+            Some((seq, end.min(self.rcv_nxt)))
+        } else {
+            self.ooo.overlap(seq, end)
+        };
+        self.dsack = held.or(self.dsack);
+    }
+
     pub(super) fn initialize_receive_window(&mut self, next: Seq) {
         self.rcv_nxt = next;
+        // TS.Recent is taken up to this edge before the first ACK has left.
+        self.ack_sent = next;
         self.rcv_published = next + self.rcv_cap;
         self.rcv_adv = self.rcv_published;
     }
@@ -286,6 +295,7 @@ impl Tcb {
 mod tests {
     use super::*;
     use crate::tcp::TcpConfig;
+    use crate::wire::TcpOptions;
 
     fn receiver() -> Tcb {
         Tcb::blank(
@@ -296,6 +306,27 @@ mod tests {
             Seq(1),
             0,
         )
+    }
+
+    #[test]
+    fn the_receive_buffer_grows_no_further_than_the_scaled_window_can_name() {
+        let config = TcpConfig {
+            recv_buffer: 200_000,
+            recv_buffer_max: 131_071,
+            ..TcpConfig::default()
+        };
+        let mut tcb = Tcb::active(
+            ([10, 0, 0, 1], 80).into(),
+            ([10, 0, 0, 2], 5000).into(),
+            config,
+            Seq(1),
+            0,
+        );
+        tcb.negotiate(&TcpOptions {
+            window_scale: Some(0),
+            ..TcpOptions::default()
+        });
+        assert_eq!((tcb.rcv_cap, tcb.rcv_cap_max()), (131_070, 131_070));
     }
 
     #[test]

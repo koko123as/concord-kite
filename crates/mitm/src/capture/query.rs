@@ -7,14 +7,17 @@ use concord_common::sync::lock;
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use super::wire::{is_empty, since_format};
+use super::wire::is_empty;
 use super::{Capture, CaptureStore, Exchange, ExchangeSummary, millis};
 
 /// One page of `mitm.query`, newest first, with what the page's view needs besides it.
 #[derive(Debug, Serialize)]
 pub struct QueryAnswer {
     pub capturing: bool,
-    #[serde(skip_serializing_if = "Option::is_none", with = "since_format")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
     pub since: Option<OffsetDateTime>,
     /// The `since` that asks for what is added or changed after this answer.
     pub version: u64,
@@ -959,21 +962,6 @@ mod tests {
             "one in progress counts how long it has waited"
         );
         drop(waiting);
-    }
-
-    #[test]
-    fn apps_are_compared_without_case() {
-        let store = store();
-        exchange(&store, "GET", "https://a.test/1", 200, "text/html")
-            .attach(Some(&app(1, "Chrome")));
-        let answer = query(
-            &store,
-            filtered(ExchangeFilter {
-                apps: vec!["CHROME".into()],
-                ..Default::default()
-            }),
-        );
-        assert_eq!(urls(&answer), ["/1"]);
     }
 
     #[test]

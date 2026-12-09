@@ -115,11 +115,7 @@ impl GunClient {
         .await
     }
 
-    pub async fn dial(&self) -> io::Result<BoxStream> {
-        self.dial_with(&crate::DialScope::default()).await
-    }
-
-    pub async fn dial_with(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+    pub async fn dial(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let (slot, guard) = if scope.is_barred() {
             let fresh = Arc::new(ClientSlot::new());
             let guard = fresh.reserve();
@@ -149,7 +145,7 @@ impl GunClient {
         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
         let body = H2Body::new(send, Incoming::Response(response))
             .with_activity(activity)
-            .on_drop(move || drop(guard));
+            .holding(guard);
         Ok(gun_framed(body))
     }
 }

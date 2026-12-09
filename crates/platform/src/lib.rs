@@ -20,6 +20,8 @@ mod netinfo;
 mod nosplice;
 mod observer;
 pub mod owner;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod process;
 #[cfg(unix)]
 mod sigpipe;
 mod sockopt;
@@ -49,23 +51,22 @@ pub use clock::{local_utc_offset, set_system_time};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
-    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, framed,
-    is_setuid_elevated, is_setuid_elevated_for,
+    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
+    is_setuid_elevated_for,
 };
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
-#[cfg(feature = "testing")]
-pub use mem::current_thread_stack_size;
 pub use mem::{
-    AvailableSupport, available_memory, available_memory_support, disable_thp,
-    process_memory_footprint, release_free_memory, resident_memory,
+    available_memory, disable_thp, process_memory_footprint, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use process::run_quiet;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
@@ -78,7 +79,7 @@ pub use sparse::SparseBuf;
 pub use splice::SplicePipe;
 pub use tproxy_udp::{TproxyDatagram, bind_foreign_udp, prepare_tproxy_udp, recv_original_dst};
 pub use transparent::{make_transparent, original_dst, prepare_listener};
-pub use udp_batch::{UDP_BATCH, UdpBatch};
+pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::grow_udp_buffers;
 #[cfg(target_os = "macos")]
 pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch};

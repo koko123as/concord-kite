@@ -36,10 +36,9 @@ impl Hooks {
             .rules
             .script_by_name(kind, name)
             .ok_or_else(|| ScriptError("no such script".to_string()))?;
-        let dial = Arc::new(TaskDial { core: core.clone() });
-        let mut invocation = ScriptInvocation::base(dial.clone());
+        let mut invocation = ScriptInvocation::base(Arc::new(TaskDial { core: core.clone() }));
         fill(&mut invocation);
-        let result = core.invoke(script, invocation, dial).await?;
+        let result = core.invoke(script, invocation).await?;
         serde_json::from_slice(&result.value)
             .map_err(|_| ScriptError("$done was given nothing readable".to_string()))
     }
@@ -125,11 +124,11 @@ fn dns_answer(done: &Value) -> Result<DnsScriptAnswer, ScriptError> {
             _ => None,
         }
     };
-    let unreadable = |item: &str| ScriptError(format!("{item:?} is not an address"));
+    let unreadable = || ScriptError("an answer that is not an address".to_string());
     if let Some(items) = list("address", "addresses") {
         let ips = items
             .iter()
-            .map(|item| item.parse::<IpAddr>().map_err(|_| unreadable(item)))
+            .map(|item| item.parse::<IpAddr>().map_err(|_| unreadable()))
             .collect::<Result<Vec<_>, _>>()?;
         let ttl = done
             .get("ttl")
@@ -150,7 +149,7 @@ fn dns_answer(done: &Value) -> Result<DnsScriptAnswer, ScriptError> {
                         item.parse::<IpAddr>()
                             .map(|ip| SocketAddr::new(ip, DNS_PORT))
                     })
-                    .map_err(|_| unreadable(item))
+                    .map_err(|_| unreadable())
             })
             .collect::<Result<Vec<_>, _>>()?;
         if !servers.is_empty() {

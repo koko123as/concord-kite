@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::agreement::PrivateKey as X25519PrivateKey;
 use concord_common::BoxStream;
+use concord_common::linger::linger;
 use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey};
 use ml_kem::{Decapsulate, KeyExport, Seed};
 use rand::{Rng, RngExt};
@@ -51,25 +52,14 @@ enum ResumeOutcome {
     Replay,
 }
 
+#[derive(Default)]
 struct SessionStore {
     sessions: HashMap<[u8; TICKET_LEN], ServerSession>,
     order: VecDeque<[u8; TICKET_LEN]>,
     total_replays: usize,
-    max_sessions: usize,
-    max_replays: usize,
 }
 
 impl SessionStore {
-    fn new(max_sessions: usize, max_replays: usize) -> Self {
-        Self {
-            sessions: HashMap::new(),
-            order: VecDeque::new(),
-            total_replays: 0,
-            max_sessions,
-            max_replays,
-        }
-    }
-
     fn remove_ticket(&mut self, ticket: &[u8; TICKET_LEN]) -> bool {
         if let Some(session) = self.sessions.remove(ticket) {
             self.total_replays = self.total_replays.saturating_sub(session.nfs_keys.len());
@@ -105,10 +95,7 @@ impl SessionStore {
 
     fn insert(&mut self, ticket: [u8; TICKET_LEN], pfs_key: [u8; 64], now: Instant, ttl: Duration) {
         self.sweep_expired(now);
-        if self.max_sessions == 0 {
-            return;
-        }
-        while self.sessions.len() >= self.max_sessions && self.evict_oldest() {}
+        while self.sessions.len() >= MAX_SESSIONS && self.evict_oldest() {}
         self.remove_ticket(&ticket);
         self.sessions.insert(
             ticket,
@@ -119,7 +106,7 @@ impl SessionStore {
             },
         );
         self.order.push_back(ticket);
-        if self.order.len() > self.max_sessions.saturating_mul(2) {
+        if self.order.len() > MAX_SESSIONS * 2 {
             self.order.retain(|t| self.sessions.contains_key(t));
         }
     }
@@ -140,7 +127,7 @@ impl SessionStore {
             Some(session) if session.nfs_keys.contains(&nfs_key) => return ResumeOutcome::Replay,
             Some(_) => {}
         }
-        while self.total_replays >= self.max_replays {
+        while self.total_replays >= MAX_REPLAY_KEYS {
             let Some(victim) = self.order.pop_front() else {
                 break;
             };
@@ -149,10 +136,6 @@ impl SessionStore {
                 return ResumeOutcome::Expired;
             }
             self.remove_ticket(&victim);
-        }
-        if self.total_replays >= self.max_replays {
-            self.remove_ticket(ticket);
-            return ResumeOutcome::Expired;
         }
         if let Some(session) = self.sessions.get_mut(ticket) {
             session.nfs_keys.insert(nfs_key);
@@ -246,7 +229,7 @@ impl Server {
             seconds_from,
             seconds_to,
             padding: Padding::parse(&padding)?,
-            sessions: Mutex::new(SessionStore::new(MAX_SESSIONS, MAX_REPLAY_KEYS)),
+            sessions: Mutex::default(),
         })
     }
 
@@ -388,6 +371,8 @@ impl Server {
                 let noise = expired_ticket_noise();
                 let _ = io.write_all(&noise).await;
                 let _ = io.flush().await;
+                // The client drops its ticket only if the noise reaches it.
+                linger(&mut io).await;
                 return Err(invalid("expired ticket"));
             }
         };

@@ -11,14 +11,13 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::congestion::{Cubic, Rtt};
-use super::meta::{self, Meta};
-use super::packet::{Inbound, PacketUnderlay};
+use super::meta::{self, Kinds, Meta};
+use super::packet::{Datagrams, Inbound, PacketUnderlay};
 use super::underlay::{Event, Out};
 
 const MIN_WINDOW: u32 = 16;
 const TREE: usize = 4096;
 const SEND_QUEUE: usize = 1024;
-const MAX_OPEN_PAYLOAD: usize = meta::MAX_OPEN_PAYLOAD;
 const ACK_DELAY: Duration = Duration::from_millis(1);
 const RETRANSMISSION_CHECK: Duration = Duration::from_millis(10);
 const MIN_OUTPUT: Duration = Duration::from_millis(1);
@@ -36,39 +35,20 @@ const BURST: usize = 128;
 pub(crate) enum OutAction {
     First { data: Vec<u8>, separate_open: bool },
     Data(Vec<u8>),
-    Close,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SessionKinds {
-    pub(crate) open_out: u8,
-    pub(crate) open_in: u8,
-    pub(crate) data_out: u8,
-    pub(crate) ack_out: u8,
-    pub(crate) ack_in: u8,
 }
 
 /// Role-specific framing and transport hooks for the shared mieru UDP ARQ session.
 pub(crate) trait SessionRole: Send {
-    type Out: Send;
-
+    const KINDS: &'static Kinds;
     const DEFER_DATA: bool;
     const REPLY_OPEN_ON_IN: bool;
 
-    fn kinds(&self) -> SessionKinds;
     fn die(&self) -> &CancellationToken;
-    fn fragment_size(&self) -> usize;
-    fn classify_out(&self, out: Self::Out) -> Option<OutAction>;
-    fn session_datagram(&self, kind: u8, id: u32, seq: u32, payload: &[u8]) -> io::Result<Vec<u8>>;
-    fn data_datagram(
-        &self,
-        kind: u8,
-        id: u32,
-        seq: u32,
-        ack: (u32, u16),
-        fragment: u8,
-        payload: &[u8],
-    ) -> io::Result<Vec<u8>>;
+    fn datagrams(&self) -> &Datagrams;
+    fn takes_low_entropy(&self) -> bool {
+        true
+    }
+    fn classify_out(&self, out: Out) -> Option<OutAction>;
     fn transmit(&self, datagram: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
     fn reply_detached(&self, datagram: Vec<u8>);
     fn on_data_in(&mut self, _kind: u8) {}
@@ -76,54 +56,30 @@ pub(crate) trait SessionRole: Send {
 }
 
 impl SessionRole for Arc<PacketUnderlay> {
-    type Out = Out;
-
+    const KINDS: &'static Kinds = &meta::CLIENT;
     const DEFER_DATA: bool = true;
     const REPLY_OPEN_ON_IN: bool = false;
-
-    fn kinds(&self) -> SessionKinds {
-        SessionKinds {
-            open_out: meta::OPEN_REQUEST,
-            open_in: meta::OPEN_RESPONSE,
-            data_out: meta::DATA_C2S,
-            ack_out: meta::ACK_C2S,
-            ack_in: meta::ACK_S2C,
-        }
-    }
 
     fn die(&self) -> &CancellationToken {
         &self.die
     }
 
-    fn fragment_size(&self) -> usize {
-        PacketUnderlay::fragment_size(self)
+    fn datagrams(&self) -> &Datagrams {
+        &self.datagrams
     }
 
     fn classify_out(&self, out: Out) -> Option<OutAction> {
         Some(match out {
             Out::First { data, .. } => OutAction::First {
-                separate_open: self.low_entropy() || data.len() > MAX_OPEN_PAYLOAD,
+                separate_open: meta::separate_open(
+                    self.datagrams.pattern.low_entropy.is_some(),
+                    data.len(),
+                ),
                 data,
             },
             Out::Data { data, .. } => OutAction::Data(data),
-            Out::Close { .. } | Out::CloseAck { .. } => OutAction::Close,
+            Out::OpenResp { .. } | Out::Close { .. } | Out::CloseAck { .. } => return None,
         })
-    }
-
-    fn session_datagram(&self, kind: u8, id: u32, seq: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        PacketUnderlay::session_datagram(self, kind, id, seq, payload)
-    }
-
-    fn data_datagram(
-        &self,
-        kind: u8,
-        id: u32,
-        seq: u32,
-        ack: (u32, u16),
-        fragment: u8,
-        payload: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        PacketUnderlay::data_datagram(self, kind, id, seq, ack, fragment, payload)
     }
 
     async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
@@ -145,7 +101,11 @@ impl SessionRole for Arc<PacketUnderlay> {
 #[derive(Clone, Copy)]
 enum Kind {
     Open,
-    Data(u8),
+    /// `low` is settled where the payload is cut: the other encoding may not fit its size.
+    Data {
+        fragment: u8,
+        low: bool,
+    },
 }
 
 struct Seg {
@@ -159,9 +119,10 @@ struct Seg {
 }
 
 enum End {
-    /// The peer closed the session; data it sent before is still delivered.
-    Peer,
-    Local,
+    /// Closed by either side; data received before is still delivered.
+    Closed,
+    /// What carries the session stopped.
+    Stopped,
     Failed(io::Error),
 }
 
@@ -182,7 +143,6 @@ pub(crate) struct Session<R: SessionRole> {
     id: u32,
     role: R,
     events: mpsc::Sender<Event>,
-    out_rx: mpsc::Receiver<R::Out>,
     in_rx: mpsc::Receiver<Inbound>,
     send_queue: VecDeque<Seg>,
     send_buf: BTreeMap<u32, Seg>,
@@ -215,7 +175,6 @@ impl<R: SessionRole> Session<R> {
         role: R,
         id: u32,
         events: mpsc::Sender<Event>,
-        out_rx: mpsc::Receiver<R::Out>,
         in_rx: mpsc::Receiver<Inbound>,
     ) -> Session<R> {
         let now = Instant::now();
@@ -223,7 +182,6 @@ impl<R: SessionRole> Session<R> {
             id,
             role,
             events,
-            out_rx,
             in_rx,
             send_queue: VecDeque::new(),
             send_buf: BTreeMap::new(),
@@ -246,8 +204,8 @@ impl<R: SessionRole> Session<R> {
         }
     }
 
-    pub(crate) async fn run(mut self) {
-        let end = self.drive().await;
+    pub(crate) async fn run(mut self, out_rx: mpsc::Receiver<Out>) {
+        let end = self.drive(out_rx).await;
         tracing::debug!(
             id = self.id,
             sent = self.stats.sent,
@@ -256,41 +214,42 @@ impl<R: SessionRole> Session<R> {
             window = self.cubic.window(),
             "mieru: udp session ended"
         );
+        // The id is free at once; delivering waits on the reader.
+        self.role.on_remove(self.id);
         match end {
-            End::Peer => {
+            End::Closed => {
+                // Only what is still to be read outlives the session; the task's owner stops it.
                 self.ready.push_back(Event::Closed);
-                while let Some(event) = self.ready.pop_front() {
-                    tokio::select! {
-                        () = self.role.die().cancelled() => break,
-                        sent = self.events.send(event) => {
-                            if sent.is_err() {
-                                break;
-                            }
-                        }
+                let (events, ready) = (self.events.clone(), std::mem::take(&mut self.ready));
+                drop(self);
+                for event in ready {
+                    if events.send(event).await.is_err() {
+                        break;
                     }
                 }
             }
-            End::Local => {}
+            End::Stopped => {}
             End::Failed(err) => tracing::debug!(%err, id = self.id, "mieru: udp session failed"),
         }
-        self.role.on_remove(self.id);
     }
 
-    async fn drive(&mut self) -> End {
+    /// The send queue lives only as long as this loop, so a later write fails even while what
+    /// the peer sent is still being delivered.
+    async fn drive(&mut self, mut out_rx: mpsc::Receiver<Out>) -> End {
         loop {
             if let Err(end) = self.output().await {
                 return end;
             }
-            if let Some(end) = self.finished().await {
+            if let Some(end) = self.finished(&out_rx).await {
                 return end;
             }
             let wake = self.next_wake();
-            let room = self.closing.is_none() && self.send_room();
+            let room = self.send_room() && (self.closing.is_none() || !out_rx.is_empty());
             let events = self.events.clone();
             tokio::select! {
-                () = self.role.die().cancelled() => return End::Local,
+                () = self.role.die().cancelled() => return End::Stopped,
                 segment = self.in_rx.recv() => {
-                    let Some(segment) = segment else { return End::Local };
+                    let Some(segment) = segment else { return End::Stopped };
                     if let Err(end) = self.input(segment) {
                         return end;
                     }
@@ -301,14 +260,17 @@ impl<R: SessionRole> Session<R> {
                         }
                     }
                 }
-                out = self.out_rx.recv(), if room => match out {
-                    Some(out) => self.accept(out),
-                    None => self.closing = self.closing.or(Some(Instant::now())),
-                },
+                out = out_rx.recv(), if room => {
+                    if let Some(out) = out {
+                        self.accept(out);
+                    }
+                }
                 permit = events.reserve(), if !self.ready.is_empty() => {
                     match (permit, self.ready.pop_front()) {
                         (Ok(permit), Some(event)) => permit.send(event),
-                        _ => self.abandon(),
+                        // A stream that stopped reading ends delivery only; the queue it
+                        // writes to says when the session closes.
+                        _ => self.ready.clear(),
                     }
                 }
                 () = sleep_until(wake) => {}
@@ -316,15 +278,7 @@ impl<R: SessionRole> Session<R> {
         }
     }
 
-    /// The application dropped its end: nothing more is read, and the session winds down.
-    fn abandon(&mut self) {
-        self.ready.clear();
-        if self.closing.is_none() {
-            self.closing = Some(Instant::now());
-        }
-    }
-
-    fn accept(&mut self, out: R::Out) {
+    fn accept(&mut self, out: Out) {
         let Some(action) = self.role.classify_out(out) else {
             return;
         };
@@ -345,9 +299,6 @@ impl<R: SessionRole> Session<R> {
                 }
             }
             OutAction::Data(data) => self.enqueue(&data),
-            OutAction::Close => {
-                self.closing = Some(self.closing.unwrap_or_else(Instant::now));
-            }
         }
     }
 
@@ -365,30 +316,39 @@ impl<R: SessionRole> Session<R> {
         self.next_send = self.next_send.wrapping_add(1);
     }
 
-    /// Room for one more application chunk: all its fragments, with a slot left for the close.
+    /// Room for one more application chunk: its fragments, and the open the first one may add.
     fn send_room(&self) -> bool {
-        let fragments = meta::MAX_PDU.div_ceil(self.role.fragment_size().max(1));
+        let low = self.role.takes_low_entropy();
+        let fragments = meta::MAX_PDU.div_ceil(self.fragment_size(low));
         SEND_QUEUE.saturating_sub(self.send_queue.len()) > fragments
     }
 
+    fn fragment_size(&self, low: bool) -> usize {
+        self.role.datagrams().fragment_size(low).max(1)
+    }
+
     fn enqueue(&mut self, data: &[u8]) {
-        let size = self.role.fragment_size().max(1);
+        let low = self.role.takes_low_entropy();
+        let size = self.fragment_size(low);
         let count = data.len().div_ceil(size);
         for (index, part) in data.chunks(size).enumerate() {
             let fragment = u8::try_from((count - 1 - index) & 0xff).unwrap_or(0);
-            self.push(Kind::Data(fragment), part.to_vec());
+            self.push(Kind::Data { fragment, low }, part.to_vec());
         }
     }
 
-    async fn finished(&mut self) -> Option<End> {
-        if !self.opened && self.events.is_closed() {
-            return Some(End::Local);
-        }
+    /// The stream letting go of its queue is the one local end. The drain starts when that is
+    /// seen, with or without room to take what is queued: at once while the queue is read,
+    /// else at the next wake, at most [`HEARTBEAT`] later.
+    async fn finished(&mut self, queue: &mpsc::Receiver<Out>) -> Option<End> {
         if self.opened && self.last_rx.elapsed() > SILENCE_LIMIT {
             return Some(End::Failed(io::ErrorKind::TimedOut.into()));
         }
-        let started = self.closing?;
-        let drained = self.send_queue.is_empty() && self.send_buf.is_empty();
+        if !queue.is_closed() {
+            return None;
+        }
+        let started = *self.closing.get_or_insert_with(Instant::now);
+        let drained = queue.is_empty() && self.send_queue.is_empty() && self.send_buf.is_empty();
         if !drained && started.elapsed() < CLOSE_DRAIN {
             return None;
         }
@@ -396,7 +356,8 @@ impl<R: SessionRole> Session<R> {
             let seq = self.next_send;
             match self
                 .role
-                .session_datagram(meta::CLOSE_REQUEST, self.id, seq, &[])
+                .datagrams()
+                .session(meta::CLOSE_REQUEST, self.id, seq, &[])
             {
                 Ok(close) => {
                     let _ = self.role.transmit(&close).await;
@@ -404,7 +365,7 @@ impl<R: SessionRole> Session<R> {
                 Err(err) => return Some(End::Failed(err)),
             }
         }
-        Some(End::Local)
+        Some(End::Closed)
     }
 
     fn receive_window(&self) -> u16 {
@@ -431,27 +392,25 @@ impl<R: SessionRole> Session<R> {
             && self
                 .send_queue
                 .front()
-                .is_some_and(|seg| matches!(seg.kind, Kind::Data(_)))
+                .is_some_and(|seg| matches!(seg.kind, Kind::Data { .. }))
     }
 
     async fn emit(&mut self, seq: u32) -> io::Result<()> {
         let ack = (self.next_recv, self.receive_window());
-        let kinds = self.role.kinds();
         let Some(seg) = self.send_buf.get(&seq) else {
             return Ok(());
         };
+        let datagrams = self.role.datagrams();
         let datagram = match seg.kind {
-            Kind::Open => {
-                self.role
-                    .session_datagram(kinds.open_out, self.id, seg.seq, &seg.payload)
-            }
-            Kind::Data(fragment) => self.role.data_datagram(
-                kinds.data_out,
+            Kind::Open => datagrams.session(R::KINDS.open_out, self.id, seg.seq, &seg.payload),
+            Kind::Data { fragment, low } => datagrams.data(
+                R::KINDS.data_out,
                 self.id,
                 seg.seq,
                 ack,
                 fragment,
                 &seg.payload,
+                low,
             ),
         }?;
         self.role.transmit(&datagram).await?;
@@ -556,14 +515,14 @@ impl<R: SessionRole> Session<R> {
         if self.established && (due || silent) {
             self.ack_deadline = None;
             let ack = (self.next_recv, self.receive_window());
-            let kinds = self.role.kinds();
-            let datagram = self.role.data_datagram(
-                kinds.ack_out,
+            let datagram = self.role.datagrams().data(
+                R::KINDS.ack_out,
                 self.id,
                 self.next_send.saturating_sub(1),
                 ack,
                 0,
                 &[],
+                false,
             )?;
             self.role.transmit(&datagram).await?;
             self.last_tx = Instant::now();
@@ -599,7 +558,7 @@ impl<R: SessionRole> Session<R> {
 
     fn input(&mut self, segment: Inbound) -> Result<(), End> {
         self.last_rx = Instant::now();
-        let kinds = self.role.kinds();
+        let kinds = R::KINDS;
         match segment.meta {
             Meta::Session { kind, seq, .. } => match kind {
                 kind if kind == kinds.open_in => {
@@ -614,13 +573,14 @@ impl<R: SessionRole> Session<R> {
                     let seq = self.next_send;
                     if let Ok(reply) =
                         self.role
-                            .session_datagram(meta::CLOSE_RESPONSE, self.id, seq, &[])
+                            .datagrams()
+                            .session(meta::CLOSE_RESPONSE, self.id, seq, &[])
                     {
                         self.role.reply_detached(reply);
                     }
-                    return Err(End::Peer);
+                    return Err(End::Closed);
                 }
-                _ => return Err(End::Peer),
+                _ => return Err(End::Closed),
             },
             Meta::Data {
                 kind,

@@ -6,32 +6,20 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use boring::error::ErrorStack;
 use boring::hpke::HpkeKey;
-use boring::pkey::{Id, PKey};
 use boring::ssl::SslEchKeys;
+use concord_common::error::context;
 use concord_common::sync::lock;
 use rustls::PeerIncompatible;
 use rustls::internal::msgs::codec::Codec;
 
 use crate::TlsError;
+use crate::tls13::wire::EXT_ECH;
 
-const ECH_VERSION: u16 = 0xfe0d;
 const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
-const KDF_HKDF_SHA256: u16 = 0x0001;
-const AEAD_AES_128_GCM: u16 = 0x0001;
-const AEAD_AES_256_GCM: u16 = 0x0002;
-const AEAD_CHACHA20_POLY1305: u16 = 0x0003;
 const ECH_CONFIG_HEADER_LEN: usize = 7;
-const PEM_LINE_LEN: usize = 64;
-const X25519_KEY_LEN: usize = 32;
-const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
-const PEM_END_PREFIX: &[u8] = b"\n-----END ";
-const PEM_TRAILER: &[u8] = b"-----";
-const ECH_KEYS_TYPE: &[u8] = b"ECH KEYS";
-const PEM_BEGIN: &str = "-----BEGIN ECH KEYS-----";
-const PEM_END: &str = "-----END ECH KEYS-----";
 const GO_PEM_BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     GeneralPurposeConfig::new()
@@ -78,141 +66,29 @@ fn parse_config_kem(config: &[u8]) -> Result<u16, EchKeyError> {
     let [v0, v1, l0, l1, _, k0, k1] = *header;
     let version = u16::from_be_bytes([v0, v1]);
     let body_len = usize::from(u16::from_be_bytes([l0, l1]));
-    if version != ECH_VERSION || body_len + 4 != config.len() {
+    if version != EXT_ECH || body_len + 4 != config.len() {
         return Err(EchKeyError::Malformed("error parsing config"));
     }
     Ok(u16::from_be_bytes([k0, k1]))
 }
 
-fn get_line(data: &[u8]) -> (&[u8], &[u8], usize) {
-    let (line_end, next_start) = match data.iter().position(|&b| b == b'\n') {
-        Some(nl) => {
-            let trimmed = if nl > 0 && data.get(nl - 1) == Some(&b'\r') {
-                nl - 1
-            } else {
-                nl
-            };
-            (trimmed, nl + 1)
-        }
-        None => (data.len(), data.len()),
-    };
-    let mut line = data.get(..line_end).unwrap_or_default();
-    while let Some((&last, prefix)) = line.split_last() {
-        if matches!(last, b' ' | b'\t') {
-            line = prefix;
-        } else {
-            break;
-        }
+/// The `ECH KEYS` block, which must be the first block and the last thing in `pem_bytes`.
+/// No ECH key generator writes the headers Go's `pem.Decode` also takes.
+fn decode_pem(pem_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(pem_bytes);
+    let (_, block) = text.split_once("-----BEGIN ")?;
+    let (body, tail) = block
+        .strip_prefix("ECH KEYS-----")?
+        .split_once("-----END ECH KEYS-----")?;
+    if !matches!(tail.trim_start_matches([' ', '\t', '\r']), "" | "\n") {
+        return None;
     }
-    let rest = data.get(next_start..).unwrap_or_default();
-    (line, rest, next_start)
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
-/// Decodes the first valid PEM block in `data`, matching Go's `encoding/pem.Decode`
-/// (`encoding/pem/pem.go:89-198`).
-fn decode_pem_block(data: &[u8]) -> Option<(&[u8], Vec<u8>, &[u8])> {
-    let mut rest = data;
-    let mut end_trailer_index: isize = 0;
-    loop {
-        let skip = usize::try_from(end_trailer_index).ok()?;
-        rest = rest.get(skip..)?;
-
-        let end_pos = find_bytes(rest, PEM_END_PREFIX)?;
-        end_trailer_index = isize::try_from(end_pos + PEM_END_PREFIX.len()).ok()?;
-        let before_end = rest.get(..end_pos)?;
-        let Some(begin_pos) = rfind_bytes(before_end, PEM_BEGIN_PREFIX) else {
-            continue;
-        };
-        if begin_pos > 0 && rest.get(begin_pos - 1) != Some(&b'\n') {
-            continue;
-        }
-        let advance = begin_pos + PEM_BEGIN_PREFIX.len();
-        rest = rest.get(advance..)?;
-        let mut end_index = isize::try_from(end_pos).ok()? - isize::try_from(advance).ok()?;
-        end_trailer_index -= isize::try_from(advance).ok()?;
-
-        let (type_line, next, consumed) = get_line(rest);
-        rest = next;
-        let consumed_i = isize::try_from(consumed).ok()?;
-        end_index -= consumed_i;
-        end_trailer_index -= consumed_i;
-        let Some(block_type) = type_line.strip_suffix(PEM_TRAILER) else {
-            continue;
-        };
-
-        let mut has_headers = false;
-        loop {
-            if rest.is_empty() {
-                return None;
-            }
-            let (line, next, consumed) = get_line(rest);
-            if !line.contains(&b':') {
-                break;
-            }
-            has_headers = true;
-            rest = next;
-            let consumed_i = isize::try_from(consumed).ok()?;
-            end_index -= consumed_i;
-            end_trailer_index -= consumed_i;
-        }
-        if has_headers && end_index < 0 {
-            continue;
-        }
-
-        let Ok(trailer_off) = usize::try_from(end_trailer_index) else {
-            continue;
-        };
-        let Some(end_trailer) = rest.get(trailer_off..) else {
-            continue;
-        };
-        let Some(after_type) = end_trailer.strip_prefix(block_type) else {
-            continue;
-        };
-        let Some(rest_of_end_line) = after_type.strip_prefix(PEM_TRAILER) else {
-            continue;
-        };
-        if !get_line(rest_of_end_line).0.is_empty() {
-            continue;
-        }
-
-        let decoded = if end_index > 0 {
-            let body_len = usize::try_from(end_index).ok()?;
-            let body = rest.get(..body_len)?;
-            let clean: Vec<u8> = body
-                .iter()
-                .copied()
-                .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                .collect();
-            let Ok(bytes) = GO_PEM_BASE64.decode(&clean) else {
-                continue;
-            };
-            bytes
-        } else {
-            Vec::new()
-        };
-
-        let end_line_start =
-            usize::try_from(end_index + isize::try_from(PEM_END_PREFIX.len()).ok()? - 1).ok()?;
-        let (_, tail, _) = get_line(rest.get(end_line_start..)?);
-        return Some((block_type, decoded, tail));
-    }
+    let body: String = body.split_ascii_whitespace().collect();
+    GO_PEM_BASE64.decode(body).ok()
 }
 
 pub(crate) fn parse_ech_keys_pem(pem_bytes: &[u8]) -> Result<Vec<RawEchKey>, EchKeyError> {
-    let Some((block_type, raw, rest)) = decode_pem_block(pem_bytes) else {
-        return Err(EchKeyError::InvalidPem);
-    };
-    if block_type != ECH_KEYS_TYPE || !rest.is_empty() {
-        return Err(EchKeyError::InvalidPem);
-    }
+    let raw = decode_pem(pem_bytes).ok_or(EchKeyError::InvalidPem)?;
     let mut cursor = raw.as_slice();
     let mut keys = Vec::new();
     while !cursor.is_empty() {
@@ -243,77 +119,6 @@ pub(crate) fn build_ssl_ech_keys(pem_bytes: &[u8]) -> Result<SslEchKeys, EchKeyE
         builder.add_key(true, &entry.config, key)?;
     }
     Ok(builder.build())
-}
-
-fn push_u16_prefixed(out: &mut Vec<u8>, body: &[u8]) -> Result<(), EchKeyError> {
-    let len = u16::try_from(body.len()).map_err(|_| EchKeyError::Malformed("length overflow"))?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(body);
-    Ok(())
-}
-
-fn marshal_ech_config(
-    config_id: u8,
-    public_key: &[u8],
-    public_name: &str,
-) -> Result<Vec<u8>, EchKeyError> {
-    let name_len =
-        u8::try_from(public_name.len()).map_err(|_| EchKeyError::Malformed("public_name"))?;
-    let mut contents = Vec::new();
-    contents.push(config_id);
-    contents.extend_from_slice(&KEM_X25519_HKDF_SHA256.to_be_bytes());
-    push_u16_prefixed(&mut contents, public_key)?;
-    let mut suites = Vec::new();
-    for aead in [AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305] {
-        suites.extend_from_slice(&KDF_HKDF_SHA256.to_be_bytes());
-        suites.extend_from_slice(&aead.to_be_bytes());
-    }
-    push_u16_prefixed(&mut contents, &suites)?;
-    contents.push(0);
-    contents.push(name_len);
-    contents.extend_from_slice(public_name.as_bytes());
-    contents.extend_from_slice(&0u16.to_be_bytes());
-
-    let mut out = Vec::with_capacity(4 + contents.len());
-    out.extend_from_slice(&ECH_VERSION.to_be_bytes());
-    push_u16_prefixed(&mut out, &contents)?;
-    Ok(out)
-}
-
-/// Generates an X25519 ECH keypair in mihomo's format: `(ech_config_list_base64, ech_keys_pem)`.
-pub fn generate_ech_keypair(public_name: &str) -> Result<(String, String), EchKeyError> {
-    generate_ech_keypair_with_id(0, public_name)
-}
-
-pub fn generate_ech_keypair_with_id(
-    config_id: u8,
-    public_name: &str,
-) -> Result<(String, String), EchKeyError> {
-    let key = PKey::generate(Id::X25519)?;
-    let mut priv_buf = [0u8; X25519_KEY_LEN];
-    let mut pub_buf = [0u8; X25519_KEY_LEN];
-    let priv_key = key.raw_private_key(&mut priv_buf)?;
-    let pub_key = key.raw_public_key(&mut pub_buf)?;
-    let ech_config = marshal_ech_config(config_id, pub_key, public_name)?;
-
-    let mut config_list = Vec::new();
-    push_u16_prefixed(&mut config_list, &ech_config)?;
-    let mut key_raw = Vec::new();
-    push_u16_prefixed(&mut key_raw, priv_key)?;
-    push_u16_prefixed(&mut key_raw, &ech_config)?;
-
-    let mut pem = String::from(PEM_BEGIN);
-    pem.push('\n');
-    let encoded = STANDARD.encode(&key_raw);
-    for chunk in encoded.as_bytes().chunks(PEM_LINE_LEN) {
-        if let Ok(line) = std::str::from_utf8(chunk) {
-            pem.push_str(line);
-            pem.push('\n');
-        }
-    }
-    pem.push_str(PEM_END);
-    pem.push('\n');
-    Ok((STANDARD.encode(&config_list), pem))
 }
 
 /// Where the `ECHConfigList` of a server comes from when the node does not carry one.
@@ -370,9 +175,10 @@ impl<T> ByList<T> {
         server_name: &str,
         build: impl FnOnce(&[u8]) -> Result<Arc<T>, TlsError>,
     ) -> io::Result<Arc<T>> {
-        let list = lookup.config_list(server_name).await.map_err(|err| {
-            io::Error::new(err.kind(), format!("resolve ECH config error: {err}"))
-        })?;
+        let list = lookup
+            .config_list(server_name)
+            .await
+            .map_err(|err| context(err, "resolve ECH config error"))?;
         let cached = lock(&self.last).clone();
         if let Some((seen, built)) = cached
             && seen == list
@@ -439,5 +245,25 @@ mod tests {
             err.to_string(),
             "resolve ECH config error: no ECH config found in DNS records"
         );
+    }
+
+    #[derive(Debug)]
+    struct Rejecting;
+
+    #[async_trait]
+    impl EchLookup for Rejecting {
+        async fn config_list(&self, _: &str) -> io::Result<Vec<u8>> {
+            Err(concord_common::CoreError::Rejected("REJECT".into()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_concord_rejected_is_not_a_peer_refusing() {
+        let err = ByList::<u8>::new()
+            .get(&Rejecting, "a.test", |_| Ok(Arc::new(0)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!concord_common::is_refused(&err), "{err}");
     }
 }

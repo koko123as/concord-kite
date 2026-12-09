@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use concord_common::shared;
 use concord_common::sync::lock;
 use tokio::sync::watch;
 
@@ -68,7 +69,7 @@ impl<T> SharedDial<T> {
     }
 
     /// Evicts the cached session after a network change and overtakes any dial
-    /// in progress, as sing-box's DNS `ConnPool.Reset` cancels it.
+    /// in progress, which may never finish on the network it began on.
     pub(crate) fn reset(&self) -> Option<Arc<T>> {
         let mut state = lock(&self.state);
         match std::mem::replace(&mut *state, Slot::Empty) {
@@ -170,7 +171,7 @@ impl<T> SharedDial<T> {
                 .map_err(io::Error::other)?
                 .clone();
             if let Outcome::Done(Err(err)) = result {
-                return Err(shared(err));
+                return Err(shared(&err));
             }
         }
     }
@@ -190,7 +191,7 @@ impl<T> Turn<'_, T> {
     fn fail(self, err: io::Error) -> io::Error {
         let err = Arc::new(err);
         self.finish_err(Arc::clone(&err));
-        shared(err)
+        shared(&err)
     }
 
     fn finish_err(&self, err: Arc<io::Error>) {
@@ -213,8 +214,4 @@ impl<T> Drop for Turn<'_, T> {
             "DNS session dial cancelled",
         )));
     }
-}
-
-fn shared(err: Arc<io::Error>) -> io::Error {
-    io::Error::new(err.kind(), err)
 }

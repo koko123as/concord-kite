@@ -34,7 +34,6 @@ struct Record {
     exchange: Exchange,
     request_body: KeptBody,
     response_body: KeptBody,
-    released: bool,
 }
 
 pub struct Capture {
@@ -152,42 +151,31 @@ impl CaptureStore {
     }
 
     pub fn find_body(&self, id: i64, response: bool) -> Option<Body> {
-        let (kept, encoding, limit) = {
+        let (data, truncated, encoding, limit) = {
             let inner = lock(&self.inner);
             let capture = inner.by_id.get(&id)?;
             let record = lock(&capture.record);
-            let (kept, encoding) = if response {
+            let (body, header) = if response {
                 (
-                    (
-                        record.response_body.data.clone(),
-                        record.response_body.truncated,
-                    ),
-                    record
-                        .exchange
-                        .response_header
-                        .as_ref()
-                        .and_then(|header| header.get("Content-Encoding"))
-                        .map(|values| values.join(", "))
-                        .unwrap_or_default(),
+                    &record.response_body,
+                    record.exchange.response_header.as_ref(),
                 )
             } else {
-                (
-                    (
-                        record.request_body.data.clone(),
-                        record.request_body.truncated,
-                    ),
-                    record
-                        .exchange
-                        .request_header
-                        .get("Content-Encoding")
-                        .map(|values| values.join(", "))
-                        .unwrap_or_default(),
-                )
+                (&record.request_body, Some(&record.exchange.request_header))
             };
-            (kept, encoding, capture.body_limit)
+            let encoding = header
+                .and_then(|header| header.get("Content-Encoding"))
+                .map(|values| values.join(", "))
+                .unwrap_or_default();
+            (
+                body.data.clone(),
+                body.truncated,
+                encoding,
+                capture.body_limit,
+            )
         };
         Some(crate::capture_body::decode_body(
-            kept.0, kept.1, &encoding, limit,
+            data, truncated, &encoding, limit,
         ))
     }
 
@@ -282,7 +270,6 @@ impl CaptureStore {
                 exchange,
                 request_body: KeptBody::default(),
                 response_body: KeptBody::default(),
-                released: false,
             }),
         });
         inner.records.push_back(capture.clone());
@@ -410,7 +397,6 @@ impl Capture {
         let mut record = lock(&self.record);
         record.request_body.data = Vec::new();
         record.response_body.data = Vec::new();
-        record.released = true;
     }
 
     fn snapshot(&self) -> Exchange {
@@ -444,14 +430,16 @@ impl Capture {
         }
         let grown = {
             let mut record = lock(&self.record);
-            let released = record.released;
             let body = if response {
                 &mut record.response_body
             } else {
                 &mut record.request_body
             };
             let mut take = data.len() as i64;
-            if self.store.pressure.level() >= PRESSURE_NO_BODIES || released || body.truncated {
+            if self.store.pressure.level() >= PRESSURE_NO_BODIES
+                || self.dropped.load(Ordering::Relaxed)
+                || body.truncated
+            {
                 take = 0;
             } else {
                 take = take.min(self.body_limit - body.data.len() as i64);
@@ -464,7 +452,9 @@ impl Capture {
             if take > 0 {
                 let held = body.data.capacity() as i64;
                 if body.data.capacity() == 0 && body.length > take {
-                    body.data = Vec::with_capacity(body.length.min(self.body_limit) as usize);
+                    let declared = usize::try_from(body.length.min(self.body_limit)).unwrap_or(0);
+                    // A length no `Vec` can take, as 2 GiB on a 32-bit target, grows instead.
+                    let _ = body.data.try_reserve_exact(declared);
                 }
                 body.data
                     .extend_from_slice(data.get(..take as usize).unwrap_or(data));
@@ -532,10 +522,9 @@ impl Cap {
         }
     }
 
-    pub fn sent(&self, url: &str, header: impl FnOnce() -> HeaderList) {
+    pub fn retargeted(&self, url: &str) {
         if let Some(c) = &self.capture {
             let url = url.to_string();
-            let header = header();
             c.update(|e| {
                 if url != e.summary.url && e.original_url.is_empty() {
                     e.original_url = e.summary.url.clone();
@@ -543,8 +532,14 @@ impl Cap {
                 let (host, path) = split_url(&url);
                 (e.summary.host, e.summary.path) = (host.to_string(), path.to_string());
                 e.summary.url = url;
-                e.request_header = header;
             });
+        }
+    }
+
+    pub fn sent(&self, header: impl FnOnce() -> HeaderList) {
+        if let Some(c) = &self.capture {
+            let header = header();
+            c.update(|e| e.request_header = header);
         }
     }
 
@@ -718,10 +713,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_request_keeps_the_original_url() {
+    fn a_retargeted_request_keeps_the_original_url() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/old");
-        cap.sent("https://a.test/new", HeaderList::new);
+        cap.retargeted("https://a.test/new");
         let exchange = store.find(cap.id().unwrap()).unwrap();
         assert_eq!(exchange.summary.url, "https://a.test/new");
         assert_eq!(exchange.original_url, "https://a.test/old");
@@ -782,6 +777,17 @@ mod tests {
                 .data
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_declared_length_no_buffer_can_take_grows_by_what_is_kept() {
+        let (_, store) = store();
+        store.limit(2, i64::MAX, i64::MAX);
+        let cap = begin(&store, "https://a.test/");
+        cap.set_request_length(i64::MAX);
+        cap.keep_request(&[7u8; 100]);
+        let kept = store.find_body(cap.id().unwrap(), false).unwrap();
+        assert_eq!(kept.data.len(), 100);
     }
 
     #[test]

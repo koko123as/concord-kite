@@ -78,6 +78,31 @@ async fn a_config_the_engine_commits_clears_the_failure() {
     control.shutdown().await;
 }
 
+/// No home a test can pass fails to open, so the failure is published by hand after an init
+/// that reopened the lifetime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_init_of_a_closed_core_shows_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let control = embedded();
+    control.shutdown().await;
+    let before = control.engine.life_ticket().ok();
+    assert_eq!(before, None);
+    init(&control, home.path()).await;
+
+    let error = concord_proto::ApiError::conflict("created", "the home is not owned");
+    control.publish_init(before, Some(&error));
+    control.refresh_state();
+    assert_eq!(shown(&control).0, EngineState::Failed);
+    control.publish_init(before, None);
+    control.refresh_state();
+    assert_ne!(
+        shown(&control).0,
+        EngineState::Failed,
+        "an init that succeeded left the other's failure shown"
+    );
+    control.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_the_engine_refuses_leaves_the_log_level() {
     let home = tempfile::tempdir().unwrap();

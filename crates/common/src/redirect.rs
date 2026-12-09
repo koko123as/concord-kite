@@ -1,4 +1,4 @@
-//! Shared RFC 6454 origin comparison and sticky cross-origin redirect header policy.
+//! What the download, probe and script redirect loops share.
 
 /// Strict RFC 6454 origin tuple (`scheme`, `host`, effective `port`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,66 +24,23 @@ pub fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Non-credential negotiation headers kept when a redirect crosses origin boundaries.
-/// Everything else — including Go's six sensitive headers (`Authorization`, `WWW-Authenticate`,
-/// `Cookie`, `Cookie2`, `Proxy-Authorization`, `Proxy-Authenticate`), `Host`, and all custom
-/// headers — is stripped.
-pub fn is_safe_cross_origin_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("user-agent")
-        || name.eq_ignore_ascii_case("accept")
-        || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("accept-language")
-}
+/// Go's `net/http` limit (`client.go:845-849`): a chain of this many requests is an error.
+pub const MAX_REDIRECTS: usize = 10;
 
-#[derive(Clone, Debug)]
-enum ScopeState<V> {
-    SameOrigin {
-        origin: RedirectOrigin,
-        headers: Vec<(String, V)>,
-    },
-    CrossOrigin {
-        headers: Vec<(String, V)>,
-    },
-}
-
-/// Owns a request's headers together with its redirect origin state so a cross-origin hop
-/// atomically strips non-allowlisted headers and transitions stickily to `CrossOrigin`.
-/// Callers can only inspect headers or narrow them further; credentials cannot be re-injected.
-#[derive(Clone, Debug)]
-pub struct HeaderScope<V> {
-    state: ScopeState<V>,
-}
-
-impl<V> HeaderScope<V> {
-    pub fn new(origin: RedirectOrigin, headers: Vec<(String, V)>) -> Self {
-        HeaderScope {
-            state: ScopeState::SameOrigin { origin, headers },
-        }
-    }
-
-    pub fn headers(&self) -> &[(String, V)] {
-        match &self.state {
-            ScopeState::SameOrigin { headers, .. } | ScopeState::CrossOrigin { headers } => headers,
-        }
-    }
-
-    /// Removes headers rejected by `keep` (e.g., `Content-*` when 301/302/303 switches to GET).
-    pub fn retain_headers(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        let headers = match &mut self.state {
-            ScopeState::SameOrigin { headers, .. } | ScopeState::CrossOrigin { headers } => headers,
-        };
-        headers.retain(|(name, _)| keep(name));
-    }
-
-    /// Advances to `next`, atomically stripping non-allowlisted headers on the first cross-origin
-    /// hop and locking the scope in `CrossOrigin` for all subsequent hops.
-    pub fn advance(&mut self, next: &RedirectOrigin) {
-        let mut headers = match &mut self.state {
-            ScopeState::SameOrigin { origin, headers } if origin != next => std::mem::take(headers),
-            _ => return,
-        };
-        headers.retain(|(name, _)| is_safe_cross_origin_header(name));
-        self.state = ScopeState::CrossOrigin { headers };
+/// Applied at each redirect from `from` to `to`. When the origins differ, only the negotiation
+/// headers stay: Go's six sensitive headers, `Host` and every custom header go, and a later hop
+/// back to the first origin does not bring them back.
+pub fn strip_cross_origin<V>(
+    headers: &mut Vec<(String, V)>,
+    from: &RedirectOrigin,
+    to: &RedirectOrigin,
+) {
+    if from != to {
+        headers.retain(|(name, _)| {
+            ["user-agent", "accept", "accept-encoding", "accept-language"]
+                .iter()
+                .any(|kept| name.eq_ignore_ascii_case(kept))
+        });
     }
 }
 
@@ -103,34 +60,34 @@ mod tests {
     }
 
     #[test]
-    fn header_scope_strips_atomically_and_stays_cross_origin_on_bounce() {
+    fn crossing_an_origin_keeps_only_the_negotiation_headers() {
         let origin = RedirectOrigin::new("https", "a.test", 8443);
         let scheme_only = RedirectOrigin::new("http", "a.test", 8443);
-        let initial: Vec<(String, String)> = vec![
-            ("User-Agent".into(), "ua".into()),
-            ("Accept".into(), "*/*".into()),
-            ("Accept-Encoding".into(), "gzip".into()),
-            ("Accept-Language".into(), "en".into()),
-            ("Authorization".into(), "Bearer s".into()),
-            ("WWW-Authenticate".into(), "Basic".into()),
-            ("Cookie".into(), "a=1".into()),
-            ("Cookie2".into(), "b=2".into()),
-            ("Proxy-Authorization".into(), "Basic x".into()),
-            ("Proxy-Authenticate".into(), "Basic".into()),
-            ("X-API-Key".into(), "k".into()),
-        ];
-        let mut scope = HeaderScope::new(origin.clone(), initial);
-        scope.advance(&origin);
-        assert_eq!(scope.headers().len(), 11);
+        let mut headers: Vec<(String, ())> = [
+            "User-Agent",
+            "Accept",
+            "Accept-Encoding",
+            "Accept-Language",
+            "Authorization",
+            "WWW-Authenticate",
+            "Cookie",
+            "Cookie2",
+            "Proxy-Authorization",
+            "Proxy-Authenticate",
+            "Host",
+            "X-API-Key",
+        ]
+        .map(|name| (name.to_string(), ()))
+        .into();
 
-        scope.advance(&scheme_only);
-        let kept: Vec<&str> = scope.headers().iter().map(|(k, _)| k.as_str()).collect();
+        strip_cross_origin(&mut headers, &origin, &origin);
+        assert_eq!(headers.len(), 12);
+
+        strip_cross_origin(&mut headers, &origin, &scheme_only);
+        let kept: Vec<&str> = headers.iter().map(|(name, ())| name.as_str()).collect();
         assert_eq!(
             kept,
             ["User-Agent", "Accept", "Accept-Encoding", "Accept-Language"]
         );
-
-        scope.advance(&origin);
-        assert_eq!(scope.headers().len(), 4);
     }
 }

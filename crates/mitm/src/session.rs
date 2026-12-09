@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
+use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::body::Body;
@@ -30,8 +31,7 @@ use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
 use crate::script::ScriptDial;
 
-const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +109,6 @@ impl UpConn {
 
 struct Ready {
     tls: tokio_rustls::client::TlsStream<BoxStream>,
-    host: String,
-    port: u16,
     conn: Option<Arc<ConnTag>>,
     hop: Arc<Hop>,
 }
@@ -209,8 +207,9 @@ impl Session {
     /// Opens the connection the first request goes out on before the client's
     /// handshake is answered: a server the rules reject, or one that cannot be
     /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed. A server rejected only until its requests are read is not dialed,
-    /// and its requests are routed one by one.
+    /// not listed. One the joined network refuses (`Refused`) is not: routed again it
+    /// could leave the network. A server rejected only until its requests are read is not
+    /// dialed, and its requests are routed one by one.
     pub async fn connect(&self) -> io::Result<()> {
         let attempt = async {
             let dialer = &self.core.shared.dialer;
@@ -247,13 +246,7 @@ impl Session {
             if let Some(held) = lock(&self.held).as_ref() {
                 held.mark(ConnStep::TargetTls);
             }
-            *lock(&self.ready) = Some(Ready {
-                tls,
-                host: self.host.clone(),
-                port: self.flow.port,
-                conn,
-                hop,
-            });
+            *lock(&self.ready) = Some(Ready { tls, conn, hop });
             Ok(())
         };
         let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
@@ -306,12 +299,7 @@ impl Session {
     ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
         let config = self.core.client_config(protocols, host, port)?;
         let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            TlsConnector::from(config).connect(name, stream),
-        )
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        TlsConnector::from(config).connect(name, stream).await
     }
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
@@ -320,6 +308,20 @@ impl Session {
         self.per_request.load(Ordering::Relaxed)
             || (port != self.flow.port || !host.eq_ignore_ascii_case(&self.host))
                 && self.core.shared.dialer.reads_http(&self.flow)
+    }
+
+    /// Shows `chain` on the exchange and lists a connection that never opened, closed at once.
+    pub(crate) fn record_route(
+        &self,
+        cap: &Cap,
+        flow: &InterceptFlow,
+        chain: &[Arc<str>],
+        rule: Option<&RuleLabel>,
+    ) {
+        cap.routed(chain, rule);
+        if let Some(id) = self.core.shared.dialer.record_closed(flow, chain, rule) {
+            cap.attach(Some(&id));
+        }
     }
 
     /// Dials the server a request goes to, by the route decided for it when it has one,
@@ -353,12 +355,7 @@ impl Session {
             Ok((upstream, hop)) => Ok((upstream.stream, upstream.conn, hop)),
             Err(failure) => {
                 if !failure.chain.is_empty() {
-                    cap.routed(&failure.chain, failure.rule.as_ref());
-                    if let Some(id) =
-                        dialer.record_closed(&flow, &failure.chain, failure.rule.as_ref())
-                    {
-                        cap.attach(Some(&id));
-                    }
+                    self.record_route(cap, &flow, &failure.chain, failure.rule.as_ref());
                 }
                 Err(failure.error)
             }
@@ -366,10 +363,11 @@ impl Session {
     }
 
     fn key_lock(&self, key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.key_locks)
-            .entry(key.clone())
-            .or_default()
-            .clone()
+        let mut locks = lock(&self.key_locks);
+        match locks.get(key) {
+            Some(held) => held.clone(),
+            None => locks.entry(key.clone()).or_default().clone(),
+        }
     }
 
     fn take_ready(&self, key: &PoolKey, http1: bool) -> Option<Ready> {
@@ -377,8 +375,8 @@ impl Session {
         let ready = slot.as_ref()?;
         let negotiated_h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
         let fits = key.https
-            && key.port == ready.port
-            && key.host.eq_ignore_ascii_case(&ready.host)
+            && key.port == self.flow.port
+            && key.host.eq_ignore_ascii_case(&self.host)
             && key
                 .route
                 .as_ref()
@@ -416,9 +414,10 @@ impl Session {
             } else {
                 &[ALPN_H2, ALPN_HTTP1]
             };
-            let tls = self
-                .tls_connect(stream, &key.host, key.port, protocols)
-                .await?;
+            let handshake = self.tls_connect(stream, &key.host, key.port, protocols);
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
             self.start(tls, h2, upstream, hop).await?
         } else {
@@ -459,12 +458,12 @@ impl Session {
     }
 
     /// An HTTP/1 connection goes back once its response head is in.
-    pub fn give_back(&self, key: &PoolKey, conn: UpConn) {
+    pub fn give_back(&self, key: PoolKey, conn: UpConn) {
         if conn.is_h2() || conn.closed() {
             return;
         }
         let mut pool = lock(&self.pool);
-        let entries = pool.entry(key.clone()).or_default();
+        let entries = pool.entry(key).or_default();
         entries.retain(|other| !other.closed());
         if entries.iter().filter(|other| !other.is_h2()).count() < MAX_IDLE_PER_HOST {
             entries.push(conn);
@@ -504,67 +503,68 @@ impl Session {
         Ok(UpConn { sender, conn, hop })
     }
 
-    /// Serves the client connection until it closes, its CA is retired, it sits idle or its
-    /// engine is replaced.
-    pub async fn serve<S>(self: &Arc<Self>, io: S, h2: bool, retired: Option<CancellationToken>)
+    /// Serves the client connection until it closes, it sits idle or its engine is replaced.
+    pub async fn serve<S>(self: &Arc<Self>, io: S, h2: bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.carry(io, h2).await;
+        self.finish();
+    }
+
+    /// [`serve`](Self::serve), also ended, relays included, once the CA it decrypts under is
+    /// retired.
+    pub async fn serve_until_retired<S>(
+        self: &Arc<Self>,
+        io: S,
+        h2: bool,
+        retired: &CancellationToken,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.carry(io, h2).with_cancellation_token(retired).await;
+        self.finish();
+    }
+
+    /// Drives the connection, then waits for the hijacked ones (WebSockets) still being relayed.
+    async fn carry<S>(self: &Arc<Self>, io: S, h2: bool)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let this = self.clone();
         let service = service_fn(move |request| {
             let session = this.clone();
-            async move { session.handle(request).await }
+            // Counted as hyper takes the request: an h2 stream task first runs later, and
+            // `idle_watch` must not find the connection idle in between.
+            let guard = session.begin_request();
+            session.handle(request, guard)
         });
         let idle = idle_watch(self.activity.clone());
-        let gone = async {
-            match &retired {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        let ends = async {
-            tokio::select! {
-                () = idle => {}
-                () = gone => {}
-            }
-        };
         let replaced = &self.core.replaced;
         if h2 {
             let conn = server2::Builder::new(self.tasks.clone())
                 .timer(TokioTimer::new())
                 .serve_connection(TokioIo::new(io), service);
             tokio::pin!(conn);
-            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
+            drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         } else {
             let conn = server1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(READ_HEADER_TIMEOUT)
+                // hyper's head timer also runs while a kept-alive connection waits for its next
+                // request; `idle_watch` bounds both, as for h2, since a partial head is no activity.
+                .header_read_timeout(None)
                 .title_case_headers(true)
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
             tokio::pin!(conn);
-            drive(conn, |conn| conn.graceful_shutdown(), ends, replaced).await;
+            drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         }
-        self.finish(retired.as_ref()).await;
+        let relays = std::mem::take(&mut *lock(&self.relays));
+        for relay in relays {
+            let _ = relay.await;
+        }
     }
 
-    /// A hijacked connection, a WebSocket, is still being relayed; a retired CA cuts it short.
-    async fn finish(&self, retired: Option<&CancellationToken>) {
-        let relays = std::mem::take(&mut *lock(&self.relays));
-        let wait = async {
-            for relay in relays {
-                let _ = relay.await;
-            }
-        };
-        match retired {
-            Some(token) => {
-                tokio::select! {
-                    () = wait => {}
-                    () = token.cancelled() => {}
-                }
-            }
-            None => wait.await,
-        }
+    fn finish(&self) {
         self.ended.cancel();
         lock(&self.pool).clear();
         self.release();
@@ -603,22 +603,14 @@ async fn idle_watch(activity: Arc<Activity>) {
     let mut started = None;
     loop {
         if activity.inflight.load(Ordering::Acquire) > 0 {
-            let notified = activity.done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if activity.inflight.load(Ordering::Acquire) > 0 {
-                notified.await;
-            }
+            activity.done.notified().await;
             continue;
         }
         let now = Instant::now();
         let since = lock(&activity.last).unwrap_or_else(|| *started.get_or_insert(now));
         let deadline = since + IDLE_TIMEOUT;
         if now >= deadline {
-            if activity.inflight.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            continue;
+            return;
         }
         tokio::time::sleep_until(deadline).await;
     }
