@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::time::sleep;
@@ -11,16 +12,16 @@ const SETTLE: Duration = Duration::from_millis(100);
 /// embedding app that refreshes its providers itself sets it to `0` before the core starts.
 pub const PROVIDER_FILE_WATCH_ENV: &str = "CONCORD_PROVIDER_FILE_WATCH";
 
-const SWITCH_UNSET: u8 = 0;
-const SWITCH_ON: u8 = 1;
-const SWITCH_OFF: u8 = 2;
-static PROVIDER_FILE_WATCH: AtomicU8 = AtomicU8::new(SWITCH_UNSET);
+/// Set in code, the switch wins over the environment.
+static PROVIDER_FILE_WATCH_SET: AtomicBool = AtomicBool::new(false);
+static PROVIDER_FILE_WATCH_ON: AtomicBool = AtomicBool::new(true);
+static PROVIDER_FILE_WATCH_ENV_VALUE: OnceLock<bool> = OnceLock::new();
 
 /// Whether file providers poll their file. Off, a provider changes only on `provider.update`
 /// or a new config; other file watches (inbound certificates) are not affected.
 pub fn set_provider_file_watch(enabled: bool) {
-    let value = if enabled { SWITCH_ON } else { SWITCH_OFF };
-    PROVIDER_FILE_WATCH.store(value, Ordering::Release);
+    PROVIDER_FILE_WATCH_ON.store(enabled, Ordering::Release);
+    PROVIDER_FILE_WATCH_SET.store(true, Ordering::Release);
 }
 
 fn switch_from_env(value: Option<&str>) -> bool {
@@ -31,21 +32,11 @@ fn switch_from_env(value: Option<&str>) -> bool {
 }
 
 fn provider_file_watch() -> bool {
-    match PROVIDER_FILE_WATCH.load(Ordering::Acquire) {
-        SWITCH_ON => true,
-        SWITCH_OFF => false,
-        _ => {
-            let enabled = switch_from_env(std::env::var(PROVIDER_FILE_WATCH_ENV).ok().as_deref());
-            let value = if enabled { SWITCH_ON } else { SWITCH_OFF };
-            let _ = PROVIDER_FILE_WATCH.compare_exchange(
-                SWITCH_UNSET,
-                value,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            PROVIDER_FILE_WATCH.load(Ordering::Acquire) == SWITCH_ON
-        }
+    if PROVIDER_FILE_WATCH_SET.load(Ordering::Acquire) {
+        return PROVIDER_FILE_WATCH_ON.load(Ordering::Acquire);
     }
+    *PROVIDER_FILE_WATCH_ENV_VALUE
+        .get_or_init(|| switch_from_env(std::env::var(PROVIDER_FILE_WATCH_ENV).ok().as_deref()))
 }
 
 type Stamp = Option<(SystemTime, u64)>;
