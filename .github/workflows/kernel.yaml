@@ -1,7 +1,7 @@
 name: kernel
 
-# Builds Concord's Android library from upstream main, unmodified, for LineCat's in-app
-# kernel updater, and publishes it as a kernel-<sha> release of this repository.
+# Builds Concord's Android library and an aarch64 musl executable from upstream main.
+# The Android library is published for LineCat's in-app kernel updater; the musl binary is a separate asset.
 # This branch (kite) holds only this workflow; main mirrors upstream unchanged.
 on:
   # A push to kite runs it from this branch even while it is not the default branch;
@@ -31,6 +31,9 @@ concurrency:
 env:
   UPSTREAM: concord-net/concord
   TARGET: aarch64-linux-android
+  MUSL_TARGET: aarch64-unknown-linux-musl
+  MUSL_ASSET: concord-aarch64-unknown-linux-musl
+  MUSL_CHECKSUM: concord-aarch64-unknown-linux-musl.sha256
 
 jobs:
   kernel:
@@ -43,14 +46,36 @@ jobs:
         run: |
           sha=$(git ls-remote "https://github.com/$UPSTREAM.git" refs/heads/main | cut -f1)
           short=${sha:0:7}
+          tag="kernel-$short"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=$short" >> "$GITHUB_OUTPUT"
-          if gh release view "kernel-$short" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "kernel-$short is already published" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+
+          android=true
+          musl=true
+          append=false
+          build=true
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            assets=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            if printf '%s\n' "$assets" | grep -Fxq "$MUSL_ASSET" &&
+               printf '%s\n' "$assets" | grep -Fxq "$MUSL_CHECKSUM"; then
+              android=false
+              musl=false
+              build=false
+              echo "$tag already has the musl executable and checksum" >> "$GITHUB_STEP_SUMMARY"
+            else
+              # Add the new assets to an existing release without replacing its Android files or signature.
+              android=false
+              musl=true
+              append=true
+              echo "$tag is missing the musl executable or checksum; appending them" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
+          {
+            echo "android=$android"
+            echo "musl=$musl"
+            echo "append=$append"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout upstream
         uses: actions/checkout@v4
@@ -93,7 +118,7 @@ jobs:
         run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/kernel.yaml/enable"
 
       - name: Set up the NDK
-        if: steps.up.outputs.build == 'true'
+        if: steps.up.outputs.android == 'true'
         uses: ./.github/actions/android-ndk
         with:
           target: aarch64-linux-android
@@ -101,11 +126,11 @@ jobs:
           abi: arm64-v8a
 
       - name: Install CA certificates
-        if: steps.up.outputs.build == 'true' && hashFiles('.github/actions/ca-bundle/action.yml', '.github/actions/ca-bundle/action.yaml') != ''
+        if: steps.up.outputs.android == 'true' && hashFiles('.github/actions/ca-bundle/action.yml', '.github/actions/ca-bundle/action.yaml') != ''
         uses: ./.github/actions/ca-bundle
 
       - name: Build libconcord.so
-        if: steps.up.outputs.build == 'true'
+        if: steps.up.outputs.android == 'true'
         env:
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
@@ -117,10 +142,32 @@ jobs:
           "$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin | head -1)/llvm-strip" --strip-unneeded \
             "target/$TARGET/release/libconcord.so"
 
-      - name: Manifest
-        if: steps.up.outputs.build == 'true'
+      - name: Install cross
+        if: steps.up.outputs.musl == 'true'
+        run: cargo install cross --locked
+
+      - name: Build aarch64 musl executable
+        if: steps.up.outputs.musl == 'true'
+        env:
+          CROSS_CONFIG: ${{ runner.temp }}/cross.toml
         run: |
-          mkdir dist
+          cat > "$CROSS_CONFIG" <<'EOF'
+          [target.aarch64-unknown-linux-musl]
+          pre-build = [
+            "apt-get update",
+            "apt-get install --assume-yes --no-install-recommends cmake nasm perl pkg-config"
+          ]
+          EOF
+          cross build --release --locked --target "$MUSL_TARGET" -p concord-desktop
+          mkdir -p dist
+          install -m 0755 "target/$MUSL_TARGET/release/concord" "dist/$MUSL_ASSET"
+          (cd dist && sha256sum "$MUSL_ASSET" > "$MUSL_CHECKSUM")
+          cat "dist/$MUSL_CHECKSUM"
+
+      - name: Manifest
+        if: steps.up.outputs.android == 'true'
+        run: |
+          mkdir -p dist
           cp "target/$TARGET/release/libconcord.so" dist/libconcord-arm64.so
           cp schema/api.json dist/api.json
           jq -n \
@@ -136,7 +183,7 @@ jobs:
 
       # KERNEL_SIGNING_KEY is an Ed25519 private key in PEM; the app holds its public key.
       - name: Sign
-        if: steps.up.outputs.build == 'true'
+        if: steps.up.outputs.android == 'true'
         env:
           KERNEL_SIGNING_KEY: ${{ secrets.KERNEL_SIGNING_KEY }}
         run: |
@@ -152,9 +199,16 @@ jobs:
         if: steps.up.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          APPEND: ${{ steps.up.outputs.append }}
         run: |
           sha=${{ steps.up.outputs.sha }}
           tag=kernel-${{ steps.up.outputs.short }}
+          if [ "$APPEND" = "true" ]; then
+            gh release upload "$tag" "dist/$MUSL_ASSET" "dist/$MUSL_CHECKSUM" \
+              -R "$GITHUB_REPOSITORY" --clobber
+            echo "Added the musl executable and checksum to $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           checks=$(gh api "repos/$UPSTREAM/commits/$sha/check-runs?per_page=100" \
             -q '.check_runs[] | "- \(.name): \(.conclusion // .status)"' || true)
           notes=$(printf 'Unmodified %s@%s (%s).\n\nUpstream checks for this commit:\n%s\n' \
