@@ -25,6 +25,7 @@ glue, its class names and attaching core threads to the JVM are the host's. `bin
 |---|---|
 | `concord_start(on_thread_start, context)` | Build the core, once per process; the hook runs on every runtime thread first (a JVM host attaches it there). Also ignores SIGPIPE, which a `cdylib` does not get from a Rust runtime |
 | `concord_set_platform_host(host)` | Register the `ConcordPlatformHost` callbacks the core calls: `protect` for every outbound socket, and the uid and package behind a connection; null clears it. Android routes every socket of the VPN app into its VPN once it is established, sockets opened before then included, so a socket whose `protect` returns `false`, or that is opened while no host is set, is protected again when `tun.start` adopts the next VPN: set the host before it |
+| `concord_set_provider_file_watch(enabled)` | Switch file providers' polling of their file off (or back on), ahead of `CONCORD_PROVIDER_FILE_WATCH`, for a host that refreshes its providers itself; call it before `concord_start` |
 
 `concord-ffi` adds the sessions of the same JSON-RPC server:
 

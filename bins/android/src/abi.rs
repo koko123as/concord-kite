@@ -174,6 +174,14 @@ pub unsafe extern "C" fn concord_set_platform_host(host: *const ConcordPlatformH
     if set.unwrap_or(false) { 0 } else { -1 }
 }
 
+/// Switches file providers' polling of their file on (`true`, the default) or off, ahead of
+/// `CONCORD_PROVIDER_FILE_WATCH`: a host that refreshes its providers itself calls it before
+/// `concord_start`, with no `setenv` racing other threads' `getenv`.
+#[unsafe(no_mangle)]
+pub extern "C" fn concord_set_provider_file_watch(enabled: bool) {
+    concord_platform::set_provider_file_watch(enabled);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
