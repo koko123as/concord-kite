@@ -20,7 +20,7 @@ pub(crate) async fn run(
             return;
         };
         let watch = match &strong.vehicle {
-            Vehicle::File { path } => Some(concord_platform::FileWatch::new(path.clone())),
+            Vehicle::File { path } => Some(concord_platform::FileWatch::provider(path.clone())),
             _ => None,
         };
         let loaded = {

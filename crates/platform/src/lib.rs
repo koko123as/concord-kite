@@ -83,7 +83,7 @@ pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::grow_udp_buffers;
 #[cfg(target_os = "macos")]
 pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch};
-pub use watch::FileWatch;
+pub use watch::{FileWatch, PROVIDER_FILE_WATCH_ENV, set_provider_file_watch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceInfo {

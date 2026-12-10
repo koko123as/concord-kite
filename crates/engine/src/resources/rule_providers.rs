@@ -525,7 +525,7 @@ impl RuleProviders {
     ) {
         let watch = match (&provider.def.source, &provider.path) {
             (RuleSource::File { .. }, Some(path)) => {
-                Some(concord_platform::FileWatch::new(path.clone()))
+                Some(concord_platform::FileWatch::provider(path.clone()))
             }
             _ => None,
         };
