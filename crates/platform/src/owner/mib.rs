@@ -1,5 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::{Bound, closest_bind};
+
 const MIB_TCP_STATE_ESTAB: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,34 +69,40 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// Walks a `MIB_*TABLE_OWNER_PID` buffer. Only established TCP rows count, and an
-/// unbound UDP socket shows as the wildcard address, which matches any source.
+/// unbound UDP socket shows as the wildcard address, which matches any source when no row
+/// has the source address itself.
 pub fn find_pid(table: Table, buf: &[u8], ip: IpAddr, port: u16) -> Option<u32> {
-    let layout = table.layout();
     let count = word(buf, 0)? as usize;
-    for index in 0..count {
-        let start = 4 + index.checked_mul(layout.row)?;
-        let row = buf.get(start..start + layout.row)?;
-        if let Some(state_at) = layout.state
-            && word(row, state_at)? != MIB_TCP_STATE_ESTAB
-        {
-            continue;
-        }
-        let port_bytes: [u8; 2] = row.get(layout.port..layout.port + 2)?.try_into().ok()?;
-        if u16::from_be_bytes(port_bytes) != port {
-            continue;
-        }
-        let addr = if layout.v6 {
-            let octets: [u8; 16] = row.get(layout.ip_at..layout.ip_at + 16)?.try_into().ok()?;
-            IpAddr::V6(Ipv6Addr::from(octets))
-        } else {
-            let octets: [u8; 4] = row.get(layout.ip_at..layout.ip_at + 4)?.try_into().ok()?;
-            IpAddr::V4(Ipv4Addr::from(octets))
-        };
-        if addr == ip || (!table.is_tcp() && addr.is_unspecified()) {
-            return word(row, layout.pid);
-        }
+    let rows = buf.get(4..)?.chunks_exact(table.layout().row).take(count);
+    closest_bind(rows.filter_map(|row| owner_in(table, row, ip, port)))
+}
+
+fn owner_in(table: Table, row: &[u8], ip: IpAddr, port: u16) -> Option<(Bound, u32)> {
+    let layout = table.layout();
+    if let Some(state_at) = layout.state
+        && word(row, state_at)? != MIB_TCP_STATE_ESTAB
+    {
+        return None;
     }
-    None
+    let port_bytes: [u8; 2] = row.get(layout.port..layout.port + 2)?.try_into().ok()?;
+    if u16::from_be_bytes(port_bytes) != port {
+        return None;
+    }
+    let addr = if layout.v6 {
+        let octets: [u8; 16] = row.get(layout.ip_at..layout.ip_at + 16)?.try_into().ok()?;
+        IpAddr::V6(Ipv6Addr::from(octets))
+    } else {
+        let octets: [u8; 4] = row.get(layout.ip_at..layout.ip_at + 4)?.try_into().ok()?;
+        IpAddr::V4(Ipv4Addr::from(octets))
+    };
+    let bound = if addr == ip {
+        Bound::Exactly
+    } else if !table.is_tcp() && addr.is_unspecified() {
+        Bound::Wildcard
+    } else {
+        return None;
+    };
+    Some((bound, word(row, layout.pid)?))
 }
 
 #[cfg(test)]
@@ -143,6 +151,16 @@ mod tests {
         let buf = table(&[udp4([0, 0, 0, 0], 5353, 77)]);
         let ip = "192.168.0.9".parse().unwrap();
         assert_eq!(find_pid(Table::Udp4, &buf, ip, 5353), Some(77));
+    }
+
+    #[test]
+    fn udp_prefers_the_exact_address_in_either_row_order() {
+        let exact = udp4([192, 168, 0, 9], 5353, 10);
+        let any = udp4([0, 0, 0, 0], 5353, 77);
+        let ip = "192.168.0.9".parse().unwrap();
+        for rows in [[exact.clone(), any.clone()], [any, exact]] {
+            assert_eq!(find_pid(Table::Udp4, &table(&rows), ip, 5353), Some(10));
+        }
     }
 
     #[test]

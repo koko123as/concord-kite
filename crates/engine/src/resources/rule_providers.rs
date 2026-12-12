@@ -10,7 +10,7 @@ use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
-use concord_config::provider::{HttpSource, RuleBehavior, RuleProviderDef, RuleSource};
+use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
 use concord_group::{
     CacheGate, CacheGuard, Claim, FetchRequest, Fetcher, Payload, commit_cache, is_stale,
     warn_unusable_cache,
@@ -26,6 +26,7 @@ use tokio_util::task::TaskTracker;
 
 use super::fetch::download_spilled_ok;
 use super::geo::{GEO_REPARSES, GeoUpdater};
+use super::rule_cache;
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
 
@@ -41,22 +42,6 @@ pub(crate) fn rule_set_request(url: &str) -> FetchRequest {
         limit: DEFAULT_RESOURCE_LIMIT,
         timeout: PROVIDER_TIMEOUT,
     }
-}
-
-fn parse_rule_source(
-    source: &Payload,
-    behavior: Behavior,
-    format: Format,
-    env: &CompileEnv,
-    read_limit: u64,
-    mrs_limit: u64,
-) -> Result<ParsedRuleSet, RuleLoadError> {
-    source
-        .with_bytes(read_limit, |bytes| {
-            RuleSet::parse_bounded(behavior, format, bytes, env, mrs_limit)
-        })
-        .map_err(RuleLoadError::from_io)?
-        .map_err(RuleLoadError::from)
 }
 
 fn md5_of(bytes: &[u8]) -> Hash {
@@ -78,6 +63,8 @@ pub(crate) struct RuleProvider {
     updated_at: Mutex<Option<SystemTime>>,
     updating: Arc<AtomicBool>,
     gate: Arc<CacheGate>,
+    /// The compiled file of the source in force.
+    compiled: Mutex<Option<String>>,
 }
 
 pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
@@ -120,6 +107,12 @@ impl RuleProvider {
     fn publish(&self, parsed: ParsedRuleSet) {
         for warning in &parsed.warnings {
             tracing::warn!("[Provider] {}: {warning}", self.def.name);
+        }
+        if self.handle.used_for_ip() && parsed.set.behavior() == Behavior::Domain {
+            tracing::warn!(
+                "[Provider] {} holds domains, so it matches no IP where it is used as an IP list",
+                self.def.name
+            );
         }
         self.handle.store(parsed.set);
     }
@@ -174,7 +167,7 @@ impl RuleProviders {
     ) -> Result<Self, RuleLoadError> {
         let mut list = Vec::with_capacity(defs.len());
         for def in defs {
-            let handle = store.declare(&def.name, behavior_of(def.behavior));
+            let handle = store.declare(&def.name, def.behavior.map(behavior_of));
             let confine = |path: &str| home.confine(path).map_err(RuleLoadError::path(def, path));
             let path = match &def.source {
                 RuleSource::File { path } => Some(confine(path)?),
@@ -195,6 +188,7 @@ impl RuleProviders {
                 updated_at: Mutex::new(None),
                 updating: Arc::default(),
                 gate: Arc::default(),
+                compiled: Mutex::new(None),
             }));
         }
         Ok(RuleProviders {
@@ -249,10 +243,10 @@ impl RuleProviders {
     }
 
     async fn parse_entries(&self, provider: &RuleProvider, entries: &[String]) -> ParsedRuleSet {
-        let behavior = behavior_of(provider.def.behavior);
+        let behavior = provider.def.behavior.map(behavior_of);
         let Ok(parsed) = self
             .parse_repairing(|| {
-                std::future::ready(Ok::<_, Infallible>(RuleSet::from_entries(
+                std::future::ready(Ok::<_, Infallible>(RuleSet::from_provider_entries(
                     behavior, entries, &self.env,
                 )))
             })
@@ -266,16 +260,64 @@ impl RuleProviders {
         &self,
         provider: &RuleProvider,
         source: Arc<Payload>,
+        compiled: Option<String>,
     ) -> Result<ParsedRuleSet, RuleLoadError> {
-        let behavior = behavior_of(provider.def.behavior);
-        let format = Format::from(provider.def.format);
+        let behavior = provider.def.behavior.map(behavior_of);
+        let format: Option<RuleFormat> = provider.def.format;
         let read_limit = provider.limit();
         let mrs_limit = provider.mrs_inflate_limit();
-        let env = self.env.clone();
+        let (env, home) = (self.env.clone(), self.home.clone());
         tokio::task::spawn_blocking(move || {
-            parse_rule_source(&source, behavior, format, &env, read_limit, mrs_limit)
+            source
+                .with_bytes(read_limit, |bytes| {
+                    let cached = compiled
+                        .as_deref()
+                        .and_then(|name| rule_cache::load(&home, name, format, bytes, mrs_limit));
+                    match cached {
+                        Some(parsed) => Ok(parsed),
+                        None => RuleSet::parse_provider(
+                            behavior,
+                            format.map(Format::from),
+                            bytes,
+                            &env,
+                            mrs_limit,
+                        ),
+                    }
+                })
+                .map_err(RuleLoadError::from_io)?
+                .map_err(RuleLoadError::from)
         })
         .await?
+    }
+
+    /// Writes the compiled form of what was just published and removes the one it replaces,
+    /// without holding up the load.
+    fn keep_compiled(&self, provider: &RuleProvider, name: Option<String>) {
+        let replaced = std::mem::replace(&mut *lock(&provider.compiled), name.clone());
+        let unused = replaced.filter(|old| {
+            let holds = |other: &Arc<RuleProvider>| lock(&other.compiled).as_ref() == Some(old);
+            !self.list.iter().any(holds)
+        });
+        let (home, set) = (self.home.clone(), provider.handle.load().clone());
+        let limit = provider.mrs_inflate_limit();
+        tokio::task::spawn_blocking(move || {
+            if let Some(name) = name {
+                rule_cache::store(&home, &name, &set, limit);
+            }
+            if let Some(unused) = unused {
+                rule_cache::remove(&home, &unused);
+            }
+        });
+    }
+
+    fn prune_compiled(&self) {
+        let keep = self
+            .list
+            .iter()
+            .filter_map(|provider| lock(&provider.compiled).clone())
+            .collect();
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || rule_cache::prune(&home, &keep));
     }
 
     /// mihomo's `Fetcher.loadBuf`: one body is parsed, written and published under the gate.
@@ -288,11 +330,12 @@ impl RuleProviders {
     ) -> Result<Refresh, RuleLoadError> {
         let body = Arc::new(body);
         let digest = body.sha256();
+        let compiled = rule_cache::file_name(&provider.def, &digest);
         let parsed = if *gate == Some(digest) {
             None
         } else {
             let parsed = self
-                .parse_repairing(|| self.parse(provider, body.clone()))
+                .parse_repairing(|| self.parse(provider, body.clone(), compiled.clone()))
                 .await?;
             Some(parsed)
         };
@@ -306,6 +349,7 @@ impl RuleProviders {
             }
             Some(parsed) => {
                 provider.publish(parsed);
+                self.keep_compiled(provider, compiled);
                 provider.set_updated_at(updated_at.unwrap_or_else(SystemTime::now));
                 self.route.moved();
                 Refresh::Updated
@@ -502,6 +546,9 @@ impl RuleProviders {
         tasks: &TaskTracker,
     ) {
         let loading = Arc::new(AtomicUsize::new(self.list.len()));
+        if self.list.is_empty() {
+            self.prune_compiled();
+        }
         for provider in self.list.clone() {
             let providers = self.clone();
             let stop = stop.clone();
@@ -545,31 +592,33 @@ impl RuleProviders {
                 Fetch::start(report)
             }
         };
-        let stale = match initial {
+        let (stale, retry) = match initial {
             Ok(stale) => {
                 fetch.finish(ResourcePhase::Updated);
-                stale
+                (stale, false)
             }
             Err(err) => {
                 tracing::error!("initial rule provider {} error: {err}", provider.def.name);
                 fetch.finish(ResourcePhase::Failed(err.to_string()));
-                if matches!(provider.def.source, RuleSource::Http(_)) && provider.def.interval > 0 {
-                    let interval = Duration::from_secs(u64::from(provider.def.interval));
-                    retry_until_loaded(interval, stop, || async {
-                        if self.pull_with_log(provider).await {
-                            Attempt::Loaded
-                        } else {
-                            Attempt::Retry
-                        }
-                    })
-                    .await;
-                }
-                false
+                let remote = matches!(provider.def.source, RuleSource::Http(_));
+                (false, remote && provider.def.interval > 0)
             }
         };
-        // mihomo collects garbage once every provider it waits for has loaded.
+        // mihomo collects garbage once every provider it waits for has tried to load.
         if loading.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.prune_compiled();
             tokio::task::spawn_blocking(concord_platform::release_free_memory);
+        }
+        if retry {
+            let interval = Duration::from_secs(u64::from(provider.def.interval));
+            retry_until_loaded(interval, stop, || async {
+                if self.pull_with_log(provider).await {
+                    Attempt::Loaded
+                } else {
+                    Attempt::Retry
+                }
+            })
+            .await;
         }
         if let Some(mut watch) = watch {
             loop {
@@ -709,8 +758,8 @@ mod tests {
         let store = Arc::new(RuleSetStore::default());
         let defs = vec![RuleProviderDef {
             name: "local".to_string(),
-            behavior: RuleBehavior::IpCidr,
-            format: RuleFormat::Text,
+            behavior: Some(RuleBehavior::IpCidr),
+            format: Some(RuleFormat::Text),
             interval: 0,
             source: RuleSource::File {
                 path: "r.txt".to_string(),
@@ -768,8 +817,8 @@ mod tests {
         );
         let defs = [RuleProviderDef {
             name: "p".into(),
-            behavior: RuleBehavior::Domain,
-            format: RuleFormat::Mrs,
+            behavior: Some(RuleBehavior::Domain),
+            format: Some(RuleFormat::Mrs),
             interval: 0,
             source: RuleSource::File {
                 path: "rules/p.mrs".into(),
@@ -835,8 +884,8 @@ mod tests {
         let fetcher = Arc::new(SwitchFetch(Mutex::new(b"kept.example\n")));
         let defs = vec![RuleProviderDef {
             name: "rp".to_string(),
-            behavior: RuleBehavior::Domain,
-            format: RuleFormat::Text,
+            behavior: Some(RuleBehavior::Domain),
+            format: Some(RuleFormat::Text),
             interval: 0,
             source: RuleSource::Http(HttpSource {
                 url: "http://rules.test/rp.txt".to_string(),
@@ -1055,8 +1104,8 @@ mod tests {
             let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
             let defs = [RuleProviderDef {
                 name: "p".into(),
-                behavior: RuleBehavior::Classical,
-                format: RuleFormat::Text,
+                behavior: Some(RuleBehavior::Classical),
+                format: Some(RuleFormat::Text),
                 interval: 0,
                 source: RuleSource::File {
                     path: "rules/p.txt".into(),
@@ -1285,8 +1334,8 @@ mod tests {
                 );
                 let defs = [RuleProviderDef {
                     name: "p".into(),
-                    behavior: RuleBehavior::Domain,
-                    format: RuleFormat::Text,
+                    behavior: Some(RuleBehavior::Domain),
+                    format: Some(RuleFormat::Text),
                     interval: 0,
                     source: RuleSource::File { path: rel.into() },
                     fallback: Vec::new(),
@@ -1359,8 +1408,8 @@ mod tests {
         });
         let defs = vec![RuleProviderDef {
             name: "rp".to_string(),
-            behavior: RuleBehavior::Classical,
-            format: RuleFormat::Text,
+            behavior: Some(RuleBehavior::Classical),
+            format: Some(RuleFormat::Text),
             interval: 3600,
             source: RuleSource::Http(HttpSource {
                 url: "http://rules.test/rp.txt".to_string(),
@@ -1460,8 +1509,8 @@ mod tests {
                 let fetcher = Arc::new(NoFetch);
                 let defs = vec![RuleProviderDef {
                     name: "rp".to_string(),
-                    behavior: RuleBehavior::Classical,
-                    format: RuleFormat::Text,
+                    behavior: Some(RuleBehavior::Classical),
+                    format: Some(RuleFormat::Text),
                     interval: 0,
                     source: RuleSource::File {
                         path: "rules/rp.txt".to_string(),
@@ -1603,8 +1652,8 @@ mod tests {
             let fetcher = Arc::new(CountingFetch(AtomicUsize::new(0)));
             let defs = vec![RuleProviderDef {
                 name: "rp".to_string(),
-                behavior: RuleBehavior::Classical,
-                format: RuleFormat::Text,
+                behavior: Some(RuleBehavior::Classical),
+                format: Some(RuleFormat::Text),
                 interval: 3600,
                 source,
                 fallback: vec!["DOMAIN,fallback.example".to_string()],
@@ -1664,8 +1713,8 @@ mod tests {
         let store = Arc::new(RuleSetStore::default());
         let defs = vec![RuleProviderDef {
             name: "rp".to_string(),
-            behavior: RuleBehavior::Domain,
-            format: RuleFormat::Text,
+            behavior: Some(RuleBehavior::Domain),
+            format: Some(RuleFormat::Text),
             interval: 0,
             source: RuleSource::File {
                 path: "rules/rp.txt".to_string(),

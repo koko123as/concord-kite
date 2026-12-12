@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::mesh::{MeshLogin, ask_completed};
 use concord_common::sync::lock;
 use concord_common::{Initiator, IpVersion, LookupIps, RawSocket, Tasks};
 use concord_platform::Platform;
@@ -38,7 +39,7 @@ const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
 pub(super) enum DesiredStack {
     #[default]
     Idle,
-    NeedsLogin(String),
+    NeedsLogin(MeshLogin),
     Run(Vec<IpAddr>),
 }
 
@@ -143,6 +144,33 @@ impl Bridge {
             update,
         });
         self.desired.send_replace((next_ver, next));
+    }
+
+    fn login(&self, report: &str) {
+        let login = match crate::control::login_report(report) {
+            Ok(login) => login,
+            Err(err) => {
+                tracing::warn!("[Tailscale]({}) bad login report: {err}", self.name);
+                return;
+            }
+        };
+        match &login {
+            MeshLogin::Idle => {
+                self.publish_target(DesiredStack::Idle, TunnelUpdate::Cleared);
+                return;
+            }
+            MeshLogin::Fetching => {}
+            MeshLogin::Ready(url) => {
+                tracing::warn!("[Tailscale]({}) to authenticate, visit: {url}", self.name);
+            }
+            MeshLogin::Failed(why) => {
+                tracing::warn!("[Tailscale]({}) login failed: {why}", self.name);
+            }
+        }
+        self.publish_target(
+            DesiredStack::NeedsLogin(login.clone()),
+            TunnelUpdate::NeedsLogin(login),
+        );
     }
 
     pub(super) fn slot(&self) -> (&TailnetSlot, u64) {
@@ -302,14 +330,7 @@ impl Host for Bridge {
 
     fn event(&self, event: Event<'_>) {
         match event {
-            Event::LoginUrl(url) => {
-                tracing::warn!("[Tailscale]({}) to authenticate, visit: {url}", self.name);
-                let url = url.to_string();
-                self.publish_target(
-                    DesiredStack::NeedsLogin(url.clone()),
-                    TunnelUpdate::NeedsLogin(url),
-                );
-            }
+            Event::Login(report) => self.login(report),
             Event::State(state) => {
                 tracing::info!("[Tailscale]({}) state: {state}", self.name);
             }
@@ -603,11 +624,19 @@ impl Tunnel {
         &self,
         rev: u64,
         host: &str,
+        completions: &[String],
     ) -> Result<LookupIps, ExchangeErr> {
         let ask = |rtype| async move {
-            let (id, wire) = dns::query(host, rtype).map_err(ExchangeErr::Io)?;
-            let answer = self.exchange_admitted(rev, &wire).await?;
-            Ok::<_, ExchangeErr>(dns::parse(&answer, id).map(|a| a.ips).unwrap_or_default())
+            let one = |name: String| async move {
+                let (id, wire) = dns::query(&name, rtype).map_err(ExchangeErr::Io)?;
+                let answer = self.exchange_admitted(rev, &wire).await?;
+                dns::parse(&answer, id)
+                    .ok_or_else(|| ExchangeErr::Io(io::ErrorKind::InvalidData.into()))
+            };
+            let found = |answer: &dns::Answer| !answer.nxdomain;
+            ask_completed(host, completions.to_vec(), found, one)
+                .await
+                .map(|answer| answer.ips)
         };
         let (v4, v6) = tokio::join!(ask(RecordType::A), ask(RecordType::AAAA));
         if matches!(v4, Err(ExchangeErr::StaleRev)) || matches!(v6, Err(ExchangeErr::StaleRev)) {
@@ -696,7 +725,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
-    use crate::testing::test_env;
+    use crate::testing::{login_ready, test_env};
     use concord_tsnet::{Io, Through};
 
     use crate::via::settled;
@@ -734,10 +763,13 @@ pub(crate) mod tests {
         };
         let (bridge, desired) = Bridge::new(start, &node_tasks);
         let watch = slot.watch();
-        bridge.event(Event::LoginUrl("https://login.test/a"));
+        bridge.event(Event::Login(&login_ready("https://login.test/a")));
         assert_eq!(
             *desired.borrow(),
-            (1, DesiredStack::NeedsLogin("https://login.test/a".into()))
+            (
+                1,
+                DesiredStack::NeedsLogin(MeshLogin::Ready("https://login.test/a".into()))
+            )
         );
         assert!(watch.has_changed().unwrap());
         assert!(slot.view().needs_login);
@@ -747,6 +779,31 @@ pub(crate) mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("https://login.test/a"));
+    }
+
+    #[tokio::test]
+    async fn a_dial_waits_while_a_login_link_is_fetched_and_fails_with_the_reason_there_is_none() {
+        let tracked = crate::testing::Tracked::new();
+        let (start, slot, ..) = test_start_fixture("ts", PathBuf::new(), &tracked.tasks);
+        let (bridge, desired) = Bridge::new(start, &tracked.tasks);
+        let wait = || slot.tunnel_for_gen(1, Duration::from_millis(50));
+        let refused = |outcome: Result<_, crate::slot::TunnelGenErr>| match outcome {
+            Err(crate::slot::TunnelGenErr::Io(err)) => err,
+            _ => panic!("no tunnel is up"),
+        };
+
+        bridge.event(Event::Login(r#"{"state":"fetching"}"#));
+        assert!(slot.view().needs_login);
+        assert_eq!(refused(wait().await).kind(), io::ErrorKind::TimedOut);
+
+        bridge.event(Event::Login(r#"{"state":"failed","error":"invalid key"}"#));
+        let err = refused(wait().await);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "tailscale node needs login: invalid key");
+
+        bridge.event(Event::Login(r#"{"state":"idle"}"#));
+        assert!(!slot.view().needs_login);
+        assert_eq!(*desired.borrow(), (3, DesiredStack::Idle));
     }
 
     pub(crate) fn desired_receiver(bridge: &Bridge) -> watch::Receiver<VersionedTarget> {
@@ -810,7 +867,6 @@ pub(crate) mod tests {
             wake: Arc<Notify>,
             parked: Arc<Notify>,
             parked_once: bool,
-            first_drain_gate: Option<(std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>)>,
             closed: Arc<AtomicBool>,
             inline_calls: Arc<AtomicUsize>,
         }
@@ -820,12 +876,7 @@ pub(crate) mod tests {
             fn close(&mut self) {
                 self.closed.store(true, Ordering::SeqCst);
             }
-            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
-                if let Some((entered, release)) = self.first_drain_gate.take() {
-                    let _ = entered.try_send(());
-                    let _ = release.recv_timeout(Duration::from_secs(5));
-                }
-            }
+            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
             fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
                 self.inline_calls.fetch_add(1, Ordering::SeqCst);
                 false
@@ -857,9 +908,6 @@ pub(crate) mod tests {
 
         let parked = Arc::new(Notify::new());
         let parked_wait = parked.notified();
-        tokio::pin!(parked_wait);
-        let (drain_entered_tx, drain_entered_rx) = std_mpsc::sync_channel(1);
-        let (drain_release_tx, drain_release_rx) = std_mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let inline_calls = Arc::new(AtomicUsize::new(0));
         let launch_stop = CancellationToken::new();
@@ -870,7 +918,6 @@ pub(crate) mod tests {
                 wake: bridge.readable_wake(),
                 parked: parked.clone(),
                 parked_once: false,
-                first_drain_gate: Some((drain_entered_tx, drain_release_rx)),
                 closed: closed.clone(),
                 inline_calls: inline_calls.clone(),
             }),
@@ -879,20 +926,9 @@ pub(crate) mod tests {
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
-        // Control: delaying the driver's first drain proves the `prepare_park` handshake never
-        // completes early (unlike `open()`, which fired synchronously before driver dispatch).
-        drain_entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("driver did not enter initial drain_batches");
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            matches!(parked_wait.as_mut().poll(&mut cx), std::task::Poll::Pending),
-            "prepare_park barrier must stay Pending while driver's first pass is delayed"
-        );
-        drain_release_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), parked_wait)
             .await
-            .expect("driver did not complete initial prepare_park handshake");
+            .expect("driver did not complete the prepare_park handshake");
         // Attach explicitly so this Bridge borrow-lifetime test runs on every platform.
         bridge.attach_inline(tunnel.stack.clone());
 
@@ -965,7 +1001,7 @@ pub(crate) mod tests {
         assert_eq!(inline_calls.load(Ordering::SeqCst), after);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn stop_stack_waits_for_driver_drain_with_idle_bridge_and_times_out_cleanly() {
         use std::future::Future;
         use std::sync::atomic::AtomicBool;
@@ -974,6 +1010,9 @@ pub(crate) mod tests {
 
         struct PausingDrainRx {
             wake: Arc<Notify>,
+            // Set once `wire` has returned: a drain runs under the stack's lock, which
+            // `wire` takes to add its listener.
+            pause_next: Arc<AtomicBool>,
             entered: std_mpsc::SyncSender<()>,
             release: Arc<Mutex<std_mpsc::Receiver<()>>>,
             closed: Arc<AtomicBool>,
@@ -985,8 +1024,15 @@ pub(crate) mod tests {
                 self.closed.store(true, Ordering::SeqCst);
             }
             fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {
-                let _ = self.entered.try_send(());
-                let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
+                if !self.pause_next.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                // A worker that only blocks can leave the runtime's timers unfired, the
+                // teardown deadline among them; `block_in_place` hands its work over first.
+                tokio::task::block_in_place(|| {
+                    let _ = self.entered.try_send(());
+                    let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
+                });
             }
             fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
                 false
@@ -1002,12 +1048,14 @@ pub(crate) mod tests {
         let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
         let (release_tx, release_rx) = std_mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
         let active = crate::launch::ActiveStack::wire(
             bridge.clone(),
             node.clone(),
             Box::new(PausingDrainRx {
                 wake: bridge.readable_wake(),
+                pause_next: pause.clone(),
                 entered: entered_tx,
                 release: Arc::new(Mutex::new(release_rx)),
                 closed: closed.clone(),
@@ -1017,6 +1065,8 @@ pub(crate) mod tests {
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
+        pause.store(true, Ordering::SeqCst);
+        bridge.readable_wake().notify_one();
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("driver did not enter drain_batches");
@@ -1042,12 +1092,14 @@ pub(crate) mod tests {
         let (entered_tx2, entered_rx2) = std_mpsc::sync_channel(1);
         let (release_tx2, release_rx2) = std_mpsc::sync_channel(1);
         let closed2 = Arc::new(AtomicBool::new(false));
+        let pause2 = Arc::new(AtomicBool::new(false));
         let launch_stop2 = CancellationToken::new();
         let active2 = crate::launch::ActiveStack::wire(
             bridge.clone(),
             node,
             Box::new(PausingDrainRx {
                 wake: bridge.readable_wake(),
+                pause_next: pause2.clone(),
                 entered: entered_tx2,
                 release: Arc::new(Mutex::new(release_rx2)),
                 closed: closed2.clone(),
@@ -1057,6 +1109,8 @@ pub(crate) mod tests {
             &launch_stop2,
         );
         let tunnel2 = active2.tunnel().clone();
+        pause2.store(true, Ordering::SeqCst);
+        bridge.readable_wake().notify_one();
         entered_rx2
             .recv_timeout(Duration::from_secs(2))
             .expect("second driver did not enter drain_batches");

@@ -4,7 +4,7 @@
 
 use std::io;
 
-use concord_common::mesh::{MeshClaims, NameClaimOutcome, resolve_name_claim};
+use concord_common::mesh::{MeshClaims, NameClaimOutcome, ask_completed, resolve_name_claim};
 use concord_common::{CoreError, IpVersion, LookupIps};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
@@ -112,40 +112,37 @@ async fn exchange(mesh: &dyn MeshClaims, req: &Message) -> io::Result<Message> {
     decode(&mesh.answer(&host, &encode(req)?).await?)
 }
 
-/// Asks the network's resolver. A single label is asked as each name it stands for, in turn,
-/// as sing-box's tailscale transport does (`exchangeWithSearchDomains`): the first answer that
-/// is not NXDOMAIN counts, and it goes back under the name that was asked.
 async fn ask(mesh: &dyn MeshClaims, req: &Message) -> io::Result<Message> {
-    let asked = msg::first_query(req).map(|query| query.name.clone());
-    let names = mesh.completions(&msg::msg_domain(req));
-    let mut answer = match names.is_empty() {
-        true => exchange(mesh, req).await,
-        false => Err(io::ErrorKind::NotFound.into()),
-    };
-    for name in names
-        .iter()
-        .filter_map(|name| Name::from_ascii(format!("{name}.")).ok())
-    {
-        let mut completed = req.clone();
-        for query in &mut completed.queries {
-            query.name = name.clone();
+    let host = msg::msg_domain(req);
+    let completions = mesh.completions(&host);
+    let completed = !completions.is_empty();
+    let found = |answer: &Message| answer.metadata.response_code != ResponseCode::NXDomain;
+    let mut answer = ask_completed(&host, completions, found, |name| async move {
+        match completed {
+            true => exchange_as(mesh, req, &name).await,
+            false => exchange(mesh, req).await,
         }
-        answer = exchange(mesh, &completed).await.map(|mut answer| {
-            answer.queries.clone_from(&req.queries);
-            for record in answer
-                .answers
-                .iter_mut()
-                .filter(|record| record.name == name)
-            {
-                record.name.clone_from(asked.as_ref().unwrap_or(&name));
-            }
-            answer
-        });
-        if matches!(&answer, Ok(found) if found.metadata.response_code != ResponseCode::NXDomain) {
-            break;
-        }
-    }
-    let mut answer = answer?;
+    })
+    .await?;
     answer.metadata.id = req.metadata.id;
+    Ok(answer)
+}
+
+async fn exchange_as(mesh: &dyn MeshClaims, req: &Message, name: &str) -> io::Result<Message> {
+    let name = Name::from_ascii(format!("{name}.")).map_err(|_| io::ErrorKind::NotFound)?;
+    let mut completed = req.clone();
+    for query in &mut completed.queries {
+        query.name = name.clone();
+    }
+    let mut answer = exchange(mesh, &completed).await?;
+    answer.queries.clone_from(&req.queries);
+    let asked = msg::first_query(req).map(|query| &query.name);
+    for record in answer
+        .answers
+        .iter_mut()
+        .filter(|record| record.name == name)
+    {
+        record.name.clone_from(asked.unwrap_or(&name));
+    }
     Ok(answer)
 }

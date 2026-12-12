@@ -13,10 +13,9 @@ use serde_json::Value;
 fn warned(raw: &RawConfig) -> Vec<String> {
     let profile = load_raw(raw.clone(), &LoadOptions::default()).unwrap();
     profile
-        .report
-        .warnings
+        .warnings()
         .iter()
-        .map(|w| w.path.clone())
+        .map(|w| w.path().to_string())
         .collect()
 }
 

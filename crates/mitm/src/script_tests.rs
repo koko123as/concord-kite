@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY};
+use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, ScriptError, ScriptProgram, ScriptResponse,
@@ -585,6 +585,192 @@ async fn a_request_script_reads_a_gzip_body_an_unmatched_rewrite_collected() {
     assert_eq!(*lock(&seen), b"original");
 }
 
+fn gzipped(plain: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, plain).unwrap();
+    gz.finish().unwrap()
+}
+
+#[tokio::test]
+async fn a_compressed_body_goes_on_as_it_came_unless_a_script_changes_it() {
+    let plain = "compressible ".repeat(64).into_bytes();
+    let wire = gzipped(&plain);
+    let acts = sync_program(|invocation| {
+        let request = invocation.request.as_ref().unwrap();
+        let (header, body) = match &invocation.response {
+            Some(response) => (&response.header, &response.body),
+            None => (&request.header, &request.body),
+        };
+        let body = body.as_ref().unwrap().to_vec();
+        let mut result = ScriptResult::default();
+        match request.url.rsplit_once('?').unwrap().1 {
+            "nothing" => {}
+            "echo" => (result.header, result.body) = (Some(header.clone()), Some(body)),
+            "headers" => {
+                let mut header = header.clone();
+                header.insert("X-Added".into(), vec!["yes".into()]);
+                result.header = Some(header);
+            }
+            "fails" => return Err(ScriptError("fails".into())),
+            _ => result.body = Some([body.as_slice(), b"changed"].concat()),
+        }
+        Ok(result)
+    });
+    let handler: Handler = {
+        let wire = wire.clone();
+        Arc::new(move |_| Reply {
+            status: 200,
+            headers: vec![("Content-Encoding".into(), "gzip".into())],
+            body: wire.clone(),
+        })
+    };
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = scripted_on(&server, vec![("acts", acts)]);
+    let errors = rig
+        .config(config(json!([
+            r"Q = type=http-request,pattern=^https://example\.test/,requires-body=1,script-path=acts.js",
+            r"R = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=acts.js",
+        ])))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let changed = [plain.as_slice(), b"changed"].concat();
+    let mut client = rig.client().await;
+    for case in ["nothing", "echo", "headers", "fails", "changes"] {
+        let request = client
+            .request(
+                "POST",
+                &format!("/p?{case}"),
+                &[("Content-Encoding", "gzip")],
+                "",
+            )
+            .map(|_| http_body_util::Full::new(bytes::Bytes::from(wire.clone())));
+        let answer = client.send(request).await.unwrap();
+        let sent = server.requests().pop().unwrap();
+        let (body, coding) = match case {
+            "changes" => (&changed, ""),
+            _ => (&wire, "gzip"),
+        };
+        let length = body.len().to_string();
+        let sent_coding = sent.headers.get("content-encoding");
+        assert_eq!(&sent.body, body, "{case}: request");
+        assert_eq!(sent.headers["content-length"], length, "{case}: request");
+        assert_eq!(
+            sent_coding.map_or("", |it| it.to_str().unwrap()),
+            coding,
+            "{case}: request"
+        );
+        assert_eq!(&answer.body, body, "{case}: response");
+        assert_eq!(answer.header("content-length"), length, "{case}: response");
+        assert_eq!(
+            answer.header("content-encoding"),
+            coding,
+            "{case}: response"
+        );
+        if case == "headers" {
+            assert_eq!(sent.headers["x-added"], "yes");
+            assert_eq!(answer.header("x-added"), "yes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_body_goes_on_with_its_trailers_or_those_a_script_gives() {
+    let wire = gzipped(&[b'a'; 400]);
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let served = wire.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_request_head(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\
+                 Trailer: x-sum\r\nConnection: close\r\n\r\n{:x}\r\n",
+                served.len()
+            );
+            let reply = [head.as_bytes(), &served, b"\r\n0\r\nx-sum: came\r\n\r\n"].concat();
+            socket.write_all(&reply).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    let acts = sync_program(|invocation| {
+        let url = &invocation.request.as_ref().unwrap().url;
+        let trailers = url
+            .ends_with("/replaced")
+            .then(|| [("x-sum".to_string(), vec!["replaced".to_string()])].into());
+        Ok(ScriptResult {
+            trailers,
+            ..ScriptResult::default()
+        })
+    });
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("acts".into(), acts);
+    let rig = rig_dialing(address, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    write_scripts(&rig, &["acts"]);
+    let errors = rig
+        .config(config(json!([
+            r"R = type=http-response,pattern=^http://example\.test/,requires-body=1,script-path=acts.js",
+        ])))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    for (path, sum) in [("/kept", "came"), ("/replaced", "replaced")] {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: close\r\n\r\n"
+        );
+        let got = wire_exchange(&rig, request).await;
+        let (head, body) = split_head(&got);
+        assert!(head.contains("content-encoding: gzip"), "{path}: {head}");
+        assert!(
+            body.windows(wire.len()).any(|part| part == wire),
+            "{path}: not the bytes that came"
+        );
+        let end = String::from_utf8_lossy(body).to_ascii_lowercase();
+        assert!(
+            end.ends_with(&format!("\r\n0\r\nx-sum: {sum}\r\n\r\n")),
+            "{path}: {end:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_body_keeps_the_coding_the_sender_may_send() {
+    let binary = gzipped(&[0xff; 64]);
+    let text = gzipped(b"text");
+    let handler: Handler = {
+        let (binary, text) = (binary.clone(), text.clone());
+        Arc::new(move |seen| {
+            let mut headers = vec![("Content-Encoding".into(), "gzip".into())];
+            let body = if seen.path == "/binary" {
+                binary.clone()
+            } else {
+                headers.push(("Connection".into(), "Content-Encoding".into()));
+                text.clone()
+            };
+            Reply {
+                status: 200,
+                headers,
+                body,
+            }
+        })
+    };
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let idle = sync_program(|_| Ok(ScriptResult::default()));
+    let rig = scripted_on(&server, vec![("idle", idle)]);
+    let errors = rig
+        .config(config(json!([
+            r"R = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=idle.js",
+        ])))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = rig.client().await;
+    let unrun = client.get("/binary").await;
+    assert_eq!(unrun.header("content-encoding"), "gzip");
+    assert_eq!(unrun.body, binary, "a text script cannot take it");
+    let hop = client.get("/hop").await;
+    assert_eq!(hop.header("content-encoding"), "");
+    assert_eq!(hop.body, b"text", "a coding Connection names is not sent");
+}
+
 #[tokio::test]
 async fn a_request_script_that_read_the_body_frames_it_by_what_it_returns() {
     let program = sync_program(|_| {
@@ -610,20 +796,20 @@ async fn a_request_script_that_read_the_body_frames_it_by_what_it_returns() {
 }
 
 #[tokio::test]
-async fn a_body_decoded_for_a_script_that_fails_is_sent_decoded_and_framed_as_such() {
+async fn a_body_decoded_for_a_script_that_fails_goes_on_as_it_came() {
     let skipped = sync_program(|invocation| {
         assert!(invocation.input_pool.is_some(), "its input is not charged");
         Err(ScriptError("the MITM memory budget is full".into()))
     });
-    let handler: Handler = Arc::new(|_| {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut gz, &[b'a'; 400]).unwrap();
-        Reply {
+    let wire = gzipped(&[b'a'; 400]);
+    let handler: Handler = {
+        let wire = wire.clone();
+        Arc::new(move |_| Reply {
             status: 200,
             headers: vec![("Content-Encoding".into(), "gzip".into())],
-            body: gz.finish().unwrap(),
-        }
-    });
+            body: wire.clone(),
+        })
+    };
     let server = start_server(true, &["http/1.1"], handler).await;
     let mut runtime = FakeRuntime::default();
     runtime.0.insert("skip".into(), skipped);
@@ -638,9 +824,9 @@ async fn a_body_decoded_for_a_script_that_fails_is_sent_decoded_and_framed_as_su
         .await
         .unwrap();
     let answer = client.get("/p").await;
-    assert_eq!(answer.body, vec![b'a'; 400]);
-    assert_eq!(answer.header("content-encoding"), "");
-    assert_eq!(answer.header("content-length"), "400");
+    assert_eq!(answer.body, wire);
+    assert_eq!(answer.header("content-encoding"), "gzip");
+    assert_eq!(answer.header("content-length"), wire.len().to_string());
 }
 
 #[tokio::test]
@@ -1565,6 +1751,98 @@ async fn a_grpc_response_a_binary_script_rewrites_keeps_its_trailers() {
     assert_eq!(seen["Grpc-Status"], ["0"]);
 }
 
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn a_quantumult_x_modules_body_script_runs_on_a_binary_response() {
+    use std::collections::BTreeMap;
+
+    use concord_config::mitm::MitmDef;
+    use concord_config::mitm::module::{Environment, ModuleInput, read_module};
+    use concord_config::mitm::modules::{AppliedModule, ModuleSpec, compose};
+
+    use crate::config::RawConfig;
+
+    let handler: Handler = Arc::new(|request| {
+        let kind = if request.path == "/grpc" {
+            "application/grpc"
+        } else {
+            "application/x-protobuf"
+        };
+        Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), kind.into())],
+            body: vec![0x0a, 0xff, 0x01],
+        }
+    });
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(
+        rig.resources().join("reverse.js"),
+        "$done({bodyBytes: new Uint8Array($response.bodyBytes).slice().reverse().buffer})",
+    )
+    .unwrap();
+    let text = r"^https://example\.test/ url script-response-body https://cdn.test/reverse.js";
+    let none = BTreeMap::new();
+    let environment = Environment {
+        system: String::new(),
+        language: String::new(),
+    };
+    let def = read_module(
+        text,
+        &ModuleInput {
+            arguments: &none,
+            attachments: &none,
+            environment: &environment,
+        },
+    );
+    let module = AppliedModule {
+        spec: ModuleSpec::default(),
+        text: text.to_string(),
+        def,
+        problem: None,
+        refused_rules: Vec::new(),
+    };
+    let own =
+        json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true});
+    let own = MitmDef::read(&serde_json::from_value::<RawConfig>(own).unwrap());
+    let section = compose(&own, &[module], |_| Some("reverse.js".to_string()));
+    let errors = rig.config_def(section).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = rig.client().await;
+    for path in ["/protobuf", "/grpc"] {
+        assert_eq!(client.get(path).await.body, [0x01, 0xff, 0x0a], "{path}");
+    }
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn a_text_script_leaves_a_grpc_response_alone_though_it_is_utf8() {
+    let handler: Handler = Arc::new(|request| {
+        let kind = if request.path == "/grpc" {
+            "application/grpc"
+        } else {
+            "text/plain"
+        };
+        Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), kind.into())],
+            body: b"text".to_vec(),
+        }
+    });
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("ran.js"), "$done({body: 'ran'})").unwrap();
+    rig.config(config(json!([
+        r"S = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=ran.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    assert_eq!(client.get("/plain").await.body, b"ran");
+    assert_eq!(client.get("/grpc").await.body, b"text");
+}
+
 #[tokio::test]
 async fn a_script_line_asks_for_full_header_mode() {
     let asked = Arc::new(std::sync::Mutex::new(None));
@@ -1586,8 +1864,7 @@ async fn a_script_line_asks_for_full_header_mode() {
 
 #[tokio::test]
 async fn max_size_minus_one_reads_a_body_past_the_engine_limit_for_one() {
-    let default_body =
-        crate::limits::Limits::defaults_for(crate::limits::LimitsProfile::Desktop).max_body_size;
+    let default_body = crate::limits::Limits::defaults().max_body_size;
     let big = vec![b'a'; usize::try_from(default_body).unwrap() + (1 << 20)];
     let handler: Handler = {
         let big = big.clone();
@@ -2024,6 +2301,108 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     assert_eq!(lock(&seen).len(), count_before);
 }
 
+struct HoldProgram {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    value: &'static str,
+}
+#[async_trait::async_trait]
+impl ScriptProgram for HoldProgram {
+    async fn run(
+        &self,
+        _inv: crate::script::ScriptInvocation,
+    ) -> Result<ScriptResult, ScriptError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(ScriptResult {
+            value: self.value.as_bytes().to_vec(),
+            ..ScriptResult::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn memory_pressure_pauses_task_scripts_but_not_rule_or_dns_ones() {
+    use concord_common::scripts::{DnsScriptAnswer, RuleScriptRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = |value: &'static str| {
+        let runs = runs.clone();
+        sync_program(move |_| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ScriptResult {
+                value: value.as_bytes().to_vec(),
+                ..ScriptResult::default()
+            })
+        })
+    };
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (server, rig) = scripted(vec![
+        ("task", counted("\"ran\"")),
+        ("rule", counted(r#"{"matched":true}"#)),
+        ("dns", counted(r#"{"address":"192.0.2.1"}"#)),
+        (
+            "hold",
+            Arc::new(HoldProgram {
+                entered: entered.clone(),
+                release: release.clone(),
+                value: "",
+            }),
+        ),
+    ])
+    .await;
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "limits": { "script-concurrency": 1 },
+            "script": [
+                "Task = type=generic, script-path=task.js",
+                "Rule = type=rule, script-path=rule.js",
+                "Dns = type=dns, script-path=dns.js",
+                "Hold = type=generic, script-path=hold.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let hooks = rig.mitm.script_hooks();
+    let request = RuleScriptRequest::default();
+
+    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
+    let output = rig.mitm.run_script("Task").await.unwrap();
+    assert!(output.error.contains("memory is short"), "{}", output.error);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(hooks.rule("Rule", &request).await);
+    assert_ne!(
+        hooks.dns("Dns", "example.test").await,
+        DnsScriptAnswer::Resolve
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    rig.mitm.set_pressure(PRESSURE_NONE);
+    assert_eq!(rig.mitm.run_script("Task").await.unwrap().error, "");
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+    let engine = rig.mitm.engine().unwrap();
+    let holder = tokio::spawn(async move { engine.run_script("Hold").await });
+    entered.notified().await;
+    let engine = rig.mitm.engine().unwrap();
+    let waiter = tokio::spawn(async move { engine.run_script("Task").await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
+    release.notify_one();
+    holder.await.unwrap().unwrap();
+    let output = waiter.await.unwrap().unwrap();
+    assert!(
+        output.error.contains("memory is short"),
+        "it was already waiting for the slot: {:?}",
+        output.error
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    drop(server);
+}
+
 #[tokio::test]
 async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
     use concord_common::scripts::RuleScriptRequest;
@@ -2039,26 +2418,6 @@ async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
             })
         })
     };
-
-    struct HoldProgram {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        value: &'static str,
-    }
-    #[async_trait::async_trait]
-    impl ScriptProgram for HoldProgram {
-        async fn run(
-            &self,
-            _inv: crate::script::ScriptInvocation,
-        ) -> Result<ScriptResult, ScriptError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(ScriptResult {
-                value: self.value.as_bytes().to_vec(),
-                ..ScriptResult::default()
-            })
-        }
-    }
 
     let http_entered = Arc::new(tokio::sync::Notify::new());
     let http_release = Arc::new(tokio::sync::Notify::new());
@@ -2101,7 +2460,7 @@ async fn script_pool_shares_concurrency_and_per_slot_memory_across_all_kinds() {
     ])
     .await;
 
-    // Default desktop mixed profile: C = 2, script-memory = 240 MiB -> 120 MiB per slot
+    // Defaults: C = 4, script-memory = 480 MiB -> 120 MiB per slot
     // across HTTP, task, and hook scripts (not divided by script-kind gate count).
     let errors = rig
         .config(json!({
@@ -2554,7 +2913,7 @@ async fn quickjs_runtime_enforces_per_slot_memory_share() {
 }
 
 #[tokio::test]
-async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
+async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
     use concord_config::mitm::MitmDef;
     use concord_platform::HomeDir;
     use concord_tls::TrustStore;
@@ -2587,7 +2946,6 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
         runtime: Some(Arc::new(runtime)),
         events: Arc::new(Notices::default()),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-        android: true,
     });
     mitm.generate_certificate().unwrap();
     std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
@@ -2602,7 +2960,7 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
     .unwrap();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let def = MitmDef::read(&raw);
-    let limits = crate::resolve_limits(def.limits, true).unwrap();
+    let limits = crate::resolve_limits(def.limits).unwrap();
     let prepared = mitm
         .prepare(
             crate::PrepareTarget::from_def(
@@ -2619,19 +2977,19 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
     assert!(errors.is_empty(), "{errors:?}");
 
     let expected = Limits {
-        max_body_size: 1 << 20,
-        body_buffer: 4 << 20,
-        certificate_cache: 256,
-        max_sessions: 256,
-        script_concurrency: 2,
-        script_memory: 24 << 20,
-        capture_entries: 500,
-        capture_bytes: 16 << 20,
+        max_body_size: 10 << 20,
+        body_buffer: 80 << 20,
+        certificate_cache: 1024,
+        max_sessions: 0,
+        script_concurrency: 4,
+        script_memory: 480 << 20,
+        capture_entries: 2000,
+        capture_bytes: 64 << 20,
     };
     assert_eq!(mitm.engine().unwrap().core.config.limits, expected);
 
     let _ = mitm.run_script("Probe").await.unwrap();
-    assert_eq!(*lock(&observed), vec![12 << 20]);
+    assert_eq!(*lock(&observed), vec![120 << 20]);
 
     // Invalid limits (script pool too small) must be rejected by resolve_limits before prepare and keep
     // the active engine intact.
@@ -2644,7 +3002,7 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
     }))
     .unwrap();
     assert!(
-        crate::resolve_limits(MitmDef::read(&bad).limits, true).is_err(),
+        crate::resolve_limits(MitmDef::read(&bad).limits).is_err(),
         "a script pool below one byte a slot must be rejected"
     );
     assert_eq!(
@@ -2793,7 +3151,6 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         runtime: None,
         events: Arc::new(Notices::default()),
         tasks: tasks.clone(),
-        android: false,
     }));
     mitm.generate_certificate().unwrap();
     std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
@@ -2823,7 +3180,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     .unwrap();
     let prepared = mitm
         .prepare(
-            crate::testing::target_from_def(MitmDef::read(&tiny_raw), false, mitm.current_trust()),
+            crate::testing::target_from_def(MitmDef::read(&tiny_raw), mitm.current_trust()),
             &tasks,
         )
         .await
@@ -2854,11 +3211,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     );
     let tiny_big_prep = mitm
         .prepare(
-            crate::testing::target_from_def(
-                MitmDef::read(&tiny_with_big),
-                false,
-                mitm.current_trust(),
-            ),
+            crate::testing::target_from_def(MitmDef::read(&tiny_with_big), mitm.current_trust()),
             &tasks,
         )
         .await
@@ -2884,7 +3237,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     .unwrap();
     let prepared = mitm
         .prepare(
-            crate::testing::target_from_def(MitmDef::read(&big_raw), false, mitm.current_trust()),
+            crate::testing::target_from_def(MitmDef::read(&big_raw), mitm.current_trust()),
             &tasks,
         )
         .await
@@ -2918,7 +3271,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     let prepared = tokio::time::timeout(
         Duration::from_secs(2),
         mitm.prepare(
-            crate::testing::target_from_def(MitmDef::read(&small_raw), false, mitm.current_trust()),
+            crate::testing::target_from_def(MitmDef::read(&small_raw), mitm.current_trust()),
             &tasks,
         ),
     )
@@ -3001,7 +3354,6 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
         })),
         events: Arc::new(Notices::default()),
         tasks: tasks.clone(),
-        android: false,
     }));
     std::fs::create_dir_all(mitm.authority().resources_dir()).unwrap();
     std::fs::write(mitm.authority().resources_dir().join("stale.js"), "stale").unwrap();
@@ -3020,7 +3372,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
         let trust = cancel_trust.clone();
         async move {
             mitm.prepare(
-                crate::testing::target_from_def(MitmDef::read(&gen1), false, trust),
+                crate::testing::target_from_def(MitmDef::read(&gen1), trust),
                 &tasks,
             )
             .await
@@ -3052,7 +3404,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     let prepared2 = tokio::time::timeout(
         Duration::from_secs(2),
         mitm.prepare(
-            crate::testing::target_from_def(MitmDef::read(&gen2), false, fresh_trust.clone()),
+            crate::testing::target_from_def(MitmDef::read(&gen2), fresh_trust.clone()),
             &tasks,
         ),
     )
@@ -3374,7 +3726,6 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
         runtime: Some(Arc::new(CountNoopRuntime(script_runs.clone()))),
         events: Arc::new(Notices::default()),
         tasks: tasks.clone(),
-        android: false,
     });
     let info = mitm.generate_certificate().unwrap();
     let (_, pem) = x509_parser::pem::parse_x509_pem(info.pem.as_bytes()).unwrap();
@@ -3405,7 +3756,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
     .unwrap();
     let prepared = mitm
         .prepare(
-            crate::testing::target_from_def(MitmDef::read(&raw), false, mitm.current_trust()),
+            crate::testing::target_from_def(MitmDef::read(&raw), mitm.current_trust()),
             &tasks,
         )
         .await
@@ -4161,7 +4512,7 @@ async fn gzip_unchanged_reuses_permit_for_script_and_request_script_101_is_rejec
 }
 
 #[tokio::test]
-async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_once() {
+async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops_the_script() {
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
@@ -4255,7 +4606,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_o
                     ],
                     "script": [
                         r"R = type=http-response, pattern=^http://example\.test/reload-shrink, requires-body=1, max-size=-1, script-path=s.js",
-                        r"P = type=http-response, pattern=^http://example\.test/pressure-once, requires-body=1, max-size=64, script-path=s.js",
+                        r"P = type=http-response, pattern=^http://example\.test/pressure-rises, requires-body=1, max-size=64, script-path=s.js",
                     ],
             })).await;
             assert!(errors.is_empty(), "{errors:?}");
@@ -4295,7 +4646,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_o
     assert_eq!(payload1, expected_96);
     assert!(eventually(|| engine1.core.shared.bodies.used() == 0).await);
 
-    // 2. Single pressure admission: pressure raised mid-body-read does NOT revoke an admitted script.
+    // 2. Pressure raised mid-body-read: the script does not start and the whole body goes on.
     let (mut client2, mitm_side2) = tokio::io::duplex(64 * 1024);
     let interceptor2 = rig.mitm.interceptor();
     let serve2 = tokio::spawn(async move {
@@ -4303,7 +4654,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_o
             .offer(
                 &flow("example.test", 80),
                 Box::new(mitm_side2),
-                b"GET /pressure-once HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+                b"GET /pressure-rises HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
                     .to_vec(),
             )
             .await;
@@ -4320,8 +4671,8 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_pressure_is_checked_o
         .unwrap()
         .unwrap();
     serve2.await.unwrap();
-    assert_eq!(script_runs.load(Ordering::SeqCst), 1);
-    assert_eq!(split_head(&wire2).1, b"hello-world+script");
+    assert_eq!(script_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(split_head(&wire2).1, b"hello-world");
 
     h1_srv.await.unwrap();
 }

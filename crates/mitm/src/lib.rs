@@ -53,13 +53,13 @@ pub use capture::{
     RateBucket, RouteNote,
 };
 pub use concord_config::mitm::{IssueKind, LineError};
-pub use config::{Config, Issue, LineEntry, RawConfig, Validation};
+pub use config::{Config, Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
 pub use facade::{CommitOutcome, Mitm, MitmEnv, PrepareError, PrepareTarget, PreparedMitm};
 pub use limits::{
     LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,
-    RawLimits, default_limits, resolve_limits,
+    RawLimits, resolve_limits,
 };
 pub use module_view::{IgnoredView, ModuleView, RuleView};
 #[cfg(feature = "script")]

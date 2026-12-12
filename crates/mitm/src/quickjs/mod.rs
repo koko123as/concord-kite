@@ -3,6 +3,7 @@ mod fetch;
 mod run;
 mod store;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -12,15 +13,18 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
 use crate::body_pool::BodyPool;
-use crate::limits::{Limits, LimitsProfile, ScriptPermit, script_slot_bytes};
+use crate::limits::{Limits, ScriptPermit, script_slot_bytes};
 use crate::script::{
     CompileError, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult, ScriptRuntime,
 };
 use store::Store;
 
-/// One user-script compile runtime at a time, so loading a config takes at most one script
-/// slot's memory beside the runs in the live `ScriptPool`.
+/// Held by the one load compiling user scripts, which runs at most [COMPILE_THREADS] compile
+/// runtimes, so loading a config takes at most that many script slots' memory beside the runs in
+/// the live `ScriptPool`.
 static COMPILING: Mutex<()> = Mutex::new(());
+
+const COMPILE_THREADS: usize = 2;
 
 const QUANTUMULT_APIS: [&str; 3] = ["$task.fetch", "$prefs.", "$notify("];
 const SURGE_APIS: [&str; 3] = ["$httpClient", "$persistentStore", "$notification"];
@@ -41,7 +45,7 @@ pub struct QuickJs {
 
 impl QuickJs {
     pub fn new(home: Arc<HomeDir>, trust: Arc<ArcSwap<TrustStore>>) -> Arc<QuickJs> {
-        let defaults = Limits::defaults_for(LimitsProfile::current());
+        let defaults = Limits::defaults();
         Arc::new(QuickJs {
             store: Store::new(home),
             trust,
@@ -56,12 +60,10 @@ impl QuickJs {
     pub fn flush(&self) {
         self.store.flush();
     }
-}
 
-impl ScriptRuntime for QuickJs {
-    fn compile(
+    /// The caller holds [COMPILING].
+    fn program(
         &self,
-        _name: &str,
         source: &[u8],
         memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
@@ -70,10 +72,8 @@ impl ScriptRuntime for QuickJs {
             0 => self.default_memory_limit as usize,
             own => own,
         };
-        let bytecode = {
-            let _one = lock(&COMPILING);
-            bytecode::compile(text, memory_limit).map_err(|err| CompileError(err.into()))?
-        };
+        let bytecode =
+            bytecode::compile_script(text, memory_limit).map_err(|err| CompileError(err.into()))?;
         Ok(Arc::new(Program {
             compiled: Arc::new(run::Compiled {
                 bytecode,
@@ -84,6 +84,58 @@ impl ScriptRuntime for QuickJs {
             default_memory_limit: self.default_memory_limit,
             inputs: self.inputs.clone(),
         }))
+    }
+}
+
+fn compile_on_threads<S: Sync, R: Send>(sources: &[S], compile: impl Fn(&S) -> R + Sync) -> Vec<R> {
+    let _one_load = lock(&COMPILING);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        std::iter::from_fn(|| {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            sources.get(at).map(|source| (at, compile(source)))
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut done = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..COMPILE_THREADS.min(sources.len()))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("mitm-compile".into())
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut done = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|&(at, _)| at);
+    done.into_iter().map(|(_, compiled)| compiled).collect()
+}
+
+impl ScriptRuntime for QuickJs {
+    fn compile(
+        &self,
+        _name: &str,
+        source: &[u8],
+        memory_limit: usize,
+    ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
+        let _one_load = lock(&COMPILING);
+        self.program(source, memory_limit)
+    }
+
+    fn compile_all(
+        &self,
+        sources: &[(&str, &[u8])],
+        memory_limit: usize,
+    ) -> Vec<Result<Arc<dyn ScriptProgram>, CompileError>> {
+        compile_on_threads(sources, |(_, source)| self.program(source, memory_limit))
     }
 }
 

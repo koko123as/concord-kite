@@ -81,14 +81,10 @@ fn corpus_rules(resources: &Path) -> Rules {
         scripts: Arc::new(ScriptHost::default()),
     };
     let started = Instant::now();
-    let config = crate::config::PreparedCandidate::prepare(
-        section,
-        crate::limits::LimitsProfile::current(),
-        &env,
-        &std::collections::HashMap::new(),
-    )
-    .compiled
-    .config;
+    let config =
+        crate::config::PreparedCandidate::prepare(section, &env, &std::collections::HashMap::new())
+            .compiled
+            .config;
     println!(
         "MM-READY {} modules read in {:.1} ms, composed in {:.1} ms, compiled and indexed in {:.1} ms",
         modules.len(),

@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
-use concord_config::{ConfigError, LoadOptions, Profile, RawConfig};
+use concord_config::{ConfigError, LoadOptions, Platform, Profile, RawConfig};
 use concord_platform::{HomeDir, ReplaceError};
 
 use super::{ApplyError, Shared, capabilities};
@@ -105,7 +105,11 @@ pub(crate) fn load(raw: RawConfig, context: &LoadContext) -> Result<Profile, Con
         .unwrap_or_default();
     let options = LoadOptions {
         capabilities: capabilities(),
-        android: context.android,
+        platform: if context.android {
+            Platform::Android
+        } else {
+            Platform::TARGET
+        },
         age_secret_key: None,
         modules,
     };

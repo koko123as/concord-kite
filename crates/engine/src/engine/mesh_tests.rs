@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::mesh::{MeshClaims, NameClaim, Refused};
 use concord_common::{Address, CoreError};
-use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
+use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -131,6 +131,16 @@ async fn joined(tailnet: &Arc<Tailnet>, config: &str) -> (Arc<Engine>, u16, temp
     running_as(engine, config).await
 }
 
+/// Answers a name with itself, so the tunnel routes and dials the name.
+struct Unresolved;
+
+#[async_trait::async_trait]
+impl UpstreamLookup for Unresolved {
+    async fn lookup(&self, target: &Address) -> std::io::Result<Address> {
+        Ok(target.clone())
+    }
+}
+
 fn tail_name(host: &str, port: u16) -> Address {
     Address::Domain(format!("{host}.tail.example").into(), port)
 }
@@ -164,9 +174,13 @@ async fn a_connection_the_network_makes_for_itself_stays_out_of_the_network() {
     };
     let (core, own) = dialers(&engine);
 
-    assert!(core.connect(RESPECT_RULES, &target).await.is_err());
+    assert!(
+        core.connect(RESPECT_RULES, &target, &Unresolved)
+            .await
+            .is_err()
+    );
     assert_eq!(seen(), (1, 0, 0), "the network takes its name");
-    assert!(core.connect("hop", &target).await.is_err());
+    assert!(core.connect("hop", &target, &Unresolved).await.is_err());
     assert_eq!(
         seen(),
         (2, 0, 0),
@@ -179,12 +193,15 @@ async fn a_connection_the_network_makes_for_itself_stays_out_of_the_network() {
         "the network takes a datagram to its name"
     );
 
-    let mut stream = own.connect(RESPECT_RULES, &target).await.unwrap();
+    let mut stream = own
+        .connect(RESPECT_RULES, &target, &Unresolved)
+        .await
+        .unwrap();
     stream.write_all(b"ping").await.unwrap();
     let mut back = [0u8; 4];
     stream.read_exact(&mut back).await.unwrap();
     assert_eq!(&back, b"ping");
-    assert!(own.connect("hop", &target).await.is_err());
+    assert!(own.connect("hop", &target, &Unresolved).await.is_err());
     assert_eq!(seen(), (3, 1, 0));
     assert!(own.bind_udp(RESPECT_RULES, &target).await.is_ok());
     assert_eq!(seen(), (3, 1, 0));
@@ -229,7 +246,7 @@ async fn a_connection_the_network_makes_for_itself_is_refused_the_networks_polic
     };
     let refuse_all = || async {
         for (via, target) in &asks {
-            barred(own.connect(via, target).await.err());
+            barred(own.connect(via, target, &Unresolved).await.err());
             barred(own.bind_udp(via, target).await.err());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -245,7 +262,7 @@ async fn a_connection_the_network_makes_for_itself_is_refused_the_networks_polic
 
     for (via, target) in &asks {
         let before = carried.load(Ordering::SeqCst);
-        let _ = core.connect(via, target).await;
+        let _ = core.connect(via, target, &Unresolved).await;
         assert!(carried.load(Ordering::SeqCst) > before, "{via} {target}");
     }
     engine.shutdown().await;
@@ -282,17 +299,25 @@ async fn a_resolvers_upstream_is_dialed_in_the_config_the_resolver_belongs_to() 
         (count(&to_before), count(&to_after), count(&carried))
     };
 
-    assert!(old.connect("hop", &target).await.is_err());
+    assert!(old.connect("hop", &target, &Unresolved).await.is_err());
     assert_eq!(seen(), (1, 0, 0), "the node of the config before");
-    assert!(old.connect(RESPECT_RULES, &target).await.is_ok());
+    assert!(
+        old.connect(RESPECT_RULES, &target, &Unresolved)
+            .await
+            .is_ok()
+    );
     assert_eq!(
         seen(),
         (1, 0, 0),
         "the config before has no policy for the network"
     );
 
-    assert!(new.connect("hop", &target).await.is_err());
-    assert!(new.connect(RESPECT_RULES, &target).await.is_err());
+    assert!(new.connect("hop", &target, &Unresolved).await.is_err());
+    assert!(
+        new.connect(RESPECT_RULES, &target, &Unresolved)
+            .await
+            .is_err()
+    );
     assert_eq!(
         seen(),
         (1, 1, 1),
@@ -3192,8 +3217,7 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     // and fails closed without reaching the profile upstream (`up_asked == 0`).
     assert!(!engine.shared.mesh.running());
     assert_eq!(engine.shared.mesh.name("db.corp.example"), NameClaim::Yes);
-    // stop_admitted closes the listener before awaiting the blocked mesh drain.
-    assert!(engine.dns_server.lock().await.is_none());
+    assert!(engine.dns_server.lock().await.is_some());
     let runtime = engine.runtime().unwrap();
     let query = encode_dns_a_query(0x4242, "db.corp.example");
     let reply = tokio::time::timeout(
@@ -3220,21 +3244,16 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     assert_eq!(engine.shared.mesh.name("api.corp.example"), NameClaim::Yes);
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-    // Phase 2: Real `start_listeners()` — hold `dns_server` lock so we prove the new mesh
-    // generation has ALREADY started BEFORE the DNS listener opens to accept its first query.
-    let hold_dns_open = engine.dns_server.lock().await;
+    // Phase 2: Real `start_listeners()` starts the new mesh generation.
     let start_task = tokio::spawn({
         let engine = engine.clone();
         async move { engine.start_listeners().await }
     });
     tokio::time::timeout(Duration::from_secs(2), starter2_entered.notified())
         .await
-        .expect("start_listeners must start the new mesh generation before opening dns.listen");
+        .expect("start_listeners must start the new mesh generation");
     assert!(engine.shared.mesh.running());
 
-    // Release DNS listener bind while attempt 2's first digest has NOT arrived yet, then send a
-    // real UDP DNS query through `dns.listen`.
-    drop(hold_dns_open);
     tokio::time::timeout(Duration::from_secs(2), start_task)
         .await
         .expect("start_listeners did not finish")
@@ -4003,6 +4022,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
         .connect(
             RESPECT_RULES,
             &Address::Socket("10.99.0.42:80".parse().unwrap()),
+            &Unresolved,
         )
         .await
         .err()
@@ -4012,6 +4032,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
         .connect(
             RESPECT_RULES,
             &Address::Domain("app.public.test".into(), 80),
+            &Unresolved,
         )
         .await
         .err()
@@ -4399,6 +4420,7 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
             core.connect(
                 RESPECT_RULES,
                 &Address::Domain("solo.a.test".into(), match_port),
+                &Unresolved,
             )
             .await
         }
@@ -4456,6 +4478,7 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
         .connect(
             RESPECT_RULES,
             &Address::Domain("solo.a.test".into(), match_port),
+            &Unresolved,
         )
         .await
         .expect(

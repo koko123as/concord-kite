@@ -4,13 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, MeshStatus, NameClaim};
+use concord_common::mesh::{MeshClaims, MeshLogin, MeshStatus, NameClaim};
 use concord_common::sync::lock;
 use concord_platform::Platform;
 use tokio::sync::watch;
 
 use super::*;
-use crate::tunnel::{DNS_TIMEOUT, ExchangeErr};
 
 #[derive(Debug)]
 pub(crate) enum TunnelGenErr {
@@ -366,6 +365,7 @@ impl TailnetSlot {
         lock(&self.0.state).tailnet.current_suffixes()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_running(&self) -> bool {
         let phase = &lock(&self.0.state).phase;
         phase.is_active() || phase.is_closing()
@@ -430,6 +430,18 @@ impl TailnetSlot {
         Ok((generation, launch))
     }
 
+    pub(crate) fn awaiting_login(&self) -> io::Result<Arc<Launch>> {
+        let (generation, launch) = self.active_launch()?;
+        let view = self.view();
+        if view.generation != generation || !view.needs_login {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tailscale mesh does not need a login",
+            ));
+        }
+        Ok(launch)
+    }
+
     /// The status with the traffic counters sampled so far, and the generation to sample next
     /// while it has peers to count.
     pub(crate) fn status(&self) -> (MeshStatus, Option<u64>) {
@@ -475,7 +487,8 @@ impl TailnetSlot {
         self.0.view.load_full()
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn snapshot(&self) -> Arc<crate::tailnet::Snapshot> {
         self.0.view.load().snapshot.clone()
     }
 
@@ -604,52 +617,6 @@ impl TailnetSlot {
         }
     }
 
-    /// Unified DNS query entry point (`§13.7 ③.2` / `MeshClaims::answer`): judges `host` on
-    /// `PublishedView`, waits or refuses fail-closed, and checks the permitted generation when
-    /// borrowing its tunnel. Gate 2 checks the revision at submission; drift triggers re-judgment.
-    pub(crate) async fn answer(&self, host: &str, query: &[u8]) -> io::Result<Vec<u8>> {
-        let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
-        loop {
-            let view = self.0.view.load_full();
-            match view.judge_name(host).held() {
-                Some(HeldName::Answer(permit)) => {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if left.is_zero() {
-                        return Err(io::Error::from(io::ErrorKind::TimedOut));
-                    }
-                    let tunnel = match self.tunnel_for_gen(permit.generation, left).await {
-                        Ok(tunnel) => tunnel,
-                        Err(TunnelGenErr::GenChanged) => {
-                            self.wait_view_after(permit.rev, deadline).await?;
-                            continue;
-                        }
-                        Err(TunnelGenErr::Io(err)) => return Err(err),
-                    };
-                    match tunnel.exchange_admitted(permit.rev, query).await {
-                        Ok(ans) => return Ok(ans),
-                        Err(ExchangeErr::StaleRev) => {
-                            self.wait_view_after(permit.rev, deadline).await?;
-                            continue;
-                        }
-                        Err(ExchangeErr::Io(err)) => return Err(err),
-                    }
-                }
-                Some(HeldName::Refuse) => {
-                    return Err(self.refuse_error("tailnet name is currently unavailable"));
-                }
-                Some(HeldName::Wait(rev)) => {
-                    self.wait_view_after(rev, deadline).await?;
-                }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "tailnet no longer claims this name",
-                    ));
-                }
-            }
-        }
-    }
-
     /// This generation's ready stack when `permit`'s view names it; `None` while only a later
     /// view can bring one, so a caller judging a name waits for that view and not for a stack.
     pub(crate) fn ready_tunnel(&self, permit: ViewPermit) -> io::Result<Option<Arc<Tunnel>>> {
@@ -683,10 +650,10 @@ impl TailnetSlot {
         match &state.phase {
             SlotPhase::Active { launch, tunnel, .. } => match tunnel {
                 TunnelState::Ready(t) if t.usable() => Ok(Stack::Ready(t.clone())),
-                TunnelState::NeedsLogin(url) => Err(TunnelGenErr::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("tailscale node needs login: visit {url}"),
-                ))),
+                TunnelState::NeedsLogin(MeshLogin::Ready(url)) => {
+                    Err(needs_login(format!("visit {url}")))
+                }
+                TunnelState::NeedsLogin(MeshLogin::Failed(why)) => Err(needs_login(why.clone())),
                 _ => Ok(Stack::Starting(
                     launch.as_ref().and_then(|launch| launch.last_complaint()),
                 )),
@@ -721,6 +688,13 @@ enum Stack {
     Ready(Arc<Tunnel>),
     /// Not up yet, with the node's last complaint.
     Starting(Option<String>),
+}
+
+fn needs_login(what: String) -> TunnelGenErr {
+    TunnelGenErr::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("tailscale node needs login: {what}"),
+    ))
 }
 
 fn not_running(complaint: Option<String>) -> io::Error {

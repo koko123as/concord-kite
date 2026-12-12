@@ -112,6 +112,8 @@ pub mod wasi {
 pub mod windows {
     //! Windows only extensions.
 
+    // Concord: exports the handle wait.
+    pub use crate::sys::handle_wait::HandleWait;
     pub use crate::sys::named_pipe::NamedPipe;
 }
 

@@ -250,11 +250,10 @@ fn a_module_read_from_its_path_takes_the_text_the_engine_read() {
     let texts = BTreeMap::from([("sample".to_string(), Ok(SAMPLE.to_string()))]);
     let profile = profile("    - {name: sample, path: modules/sample.txt}\n", texts);
     assert!(profile.modules[0].in_force());
-    let mitm_warnings: Vec<_> = profile
-        .report
-        .warnings
+    let reported = profile.warnings();
+    let mitm_warnings: Vec<_> = reported
         .iter()
-        .filter(|warning| warning.path.starts_with("mitm"))
+        .filter(|warning| warning.path().starts_with("mitm"))
         .collect();
     assert!(mitm_warnings.is_empty(), "{mitm_warnings:?}");
     assert_eq!(
@@ -446,13 +445,12 @@ pick = type=rule,script-path=https://cdn.test/pick.js
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].line, 5);
     assert!(refused[0].detail.contains("nowhere"), "{refused:?}");
-    let warned = profile
-        .report
-        .warnings
+    let reported = profile.warnings();
+    let warned = reported
         .iter()
-        .find(|warning| warning.code == "rule_unknown_script")
+        .find(|warning| warning.code() == "rule_unknown_script")
         .unwrap();
-    assert_eq!(warned.path, "rules[1]");
+    assert_eq!(warned.path(), "rules[1]");
 }
 
 #[test]
@@ -489,12 +487,11 @@ pick = type=dns,script-path=https://cdn.test/pick.js
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].line, 5);
     assert!(refused[0].detail.contains("nowhere"), "{refused:?}");
-    let mut warned: Vec<&str> = profile
-        .report
-        .warnings
+    let reported = profile.warnings();
+    let mut warned: Vec<&str> = reported
         .iter()
-        .filter(|warning| warning.code == "invalid_host")
-        .map(|warning| warning.path.as_str())
+        .filter(|warning| warning.code() == "invalid_host")
+        .map(|warning| warning.path())
         .collect();
     warned.sort_unstable();
     assert_eq!(warned, ["hosts.gone.test", "hosts.lost.test"]);
@@ -517,8 +514,8 @@ fn a_module_s_rule_sets_become_providers_of_their_own_behavior_and_format() {
     assert_eq!(
         kinds,
         [
-            (RuleBehavior::IpCidr, RuleFormat::Mrs),
-            (RuleBehavior::Domain, RuleFormat::DomainSet),
+            (Some(RuleBehavior::IpCidr), Some(RuleFormat::Mrs)),
+            (Some(RuleBehavior::Domain), Some(RuleFormat::DomainSet)),
         ]
     );
 }

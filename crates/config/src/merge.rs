@@ -388,12 +388,11 @@ rules:
         );
         assert_eq!(again.extra["foo"], json!("bar\x7fbaz"));
         assert_eq!(again.extra[&long_key], json!("ok"));
-        let unknown: Vec<&str> = again
-            .report
-            .warnings
+        let reported = again.report.read(crate::Platform::TARGET);
+        let unknown: Vec<&str> = reported
             .iter()
-            .filter(|w| w.code == "unknown_key")
-            .map(|w| w.path.as_str())
+            .filter(|w| w.code() == "unknown_key")
+            .map(|w| w.path())
             .collect();
         assert!(
             !unknown.contains(&"x-tpl"),

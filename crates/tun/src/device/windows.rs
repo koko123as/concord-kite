@@ -1,8 +1,9 @@
 use super::*;
 
-/// tun-rs answers from wintun's rings without drawing on Tokio's cooperative budget
-/// (`vendor/tun-rs/src/async_device/windows/mod.rs`, `poll_recv`, `poll_send`), on which the
-/// driver ends a busy pass; each call draws one unit, as Tokio's own I/O does.
+/// tun-rs answers from wintun's rings without drawing on Tokio's cooperative budget, which only
+/// its wait on an empty read ring does (`vendor/tun-rs/src/async_device/windows/mod.rs`,
+/// `poll_recv`, `poll_send`). The driver ends a busy pass on that budget, so each call draws one
+/// unit, as Tokio's own I/O does.
 impl Device for TunDevice {
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let budget = ready!(tokio::task::coop::poll_proceed(cx));

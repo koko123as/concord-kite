@@ -154,6 +154,15 @@ pub(crate) fn inet4_of(fake_ip_range: Option<IpCidr>) -> Option<Prefix> {
     }
 }
 
+/// A TUN address on a host without IPv6 fails the whole start. Windows keeps `::1` with IPv6
+/// disabled, so loopback does not count there; elsewhere `::1` alone can be a host with no link
+/// up, which gets IPv6 later. A link-local address counts for the same reason.
+pub(crate) fn host_has_ipv6(addrs: &[IpAddr]) -> bool {
+    addrs
+        .iter()
+        .any(|ip| ip.is_ipv6() && !(cfg!(windows) && ip.is_loopback()))
+}
+
 pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) -> TunOptions {
     TunOptions {
         device: Some(config.device.clone()).filter(|device| !device.is_empty()),
@@ -394,6 +403,18 @@ mod tests {
             Prefix::parse(DEFAULT_INET6).into_iter().collect::<Vec<_>>()
         );
         assert!(options_of(&config, None, false).inet6_address.is_empty());
+    }
+
+    #[test]
+    fn the_v6_address_needs_ipv6_on_the_host() {
+        let on = |list: &[&str]| {
+            let addrs: Vec<IpAddr> = list.iter().map(|ip| ip.parse().unwrap()).collect();
+            host_has_ipv6(&addrs)
+        };
+        assert!(!on(&["127.0.0.1", "192.168.1.2"]));
+        assert_eq!(on(&["127.0.0.1", "::1"]), !cfg!(windows));
+        assert!(on(&["::1", "fe80::1"]));
+        assert!(on(&["::1", "2001:db8::2"]));
     }
 
     #[test]

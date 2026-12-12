@@ -11,6 +11,7 @@ use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamD
 use concord_common::mesh::Refused;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
+use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -24,7 +25,7 @@ use crate::clienthello::{Alpn, ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_
 use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
-use crate::limits::{PRESSURE_RELAY, Pressure, ScriptPool};
+use crate::limits::{JqGate, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPool};
 use crate::script::{Script, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
@@ -63,7 +64,7 @@ pub(crate) struct Shared {
     pub script_pool: ScriptPool,
     /// Cross-reload gate for dedicated `"mitm-jq"` OS threads: a timed-out thread keeps its permit
     /// until it exits, even after a reload tightens the limit.
-    pub jq_slots: ScriptPool,
+    pub jq: JqGate,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
 }
@@ -289,6 +290,10 @@ impl Core {
         Some(SessionSlot { core: self.clone() })
     }
 
+    pub(crate) fn scripts_paused(&self) -> bool {
+        self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS
+    }
+
     pub async fn invoke(
         &self,
         script: &Script,
@@ -298,11 +303,26 @@ impl Core {
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
+        // Asked with the slot held, so a script that waited for one does not start either. A
+        // `rule` or `dns` script runs regardless: skipping it could route around what it rejects.
+        let routes = match script.kind {
+            ScriptKind::Rule | ScriptKind::Dns => true,
+            ScriptKind::HttpRequest
+            | ScriptKind::HttpResponse
+            | ScriptKind::Cron
+            | ScriptKind::Event
+            | ScriptKind::Generic => false,
+        };
+        if !routes && self.scripts_paused() {
+            return Err(ScriptError(
+                "scripts are paused, memory is short".to_string(),
+            ));
+        }
         invocation.name.clone_from(&script.name);
         invocation.path.clone_from(&script.path);
         invocation.kind = script.kind.name().to_string();
         invocation.argument.clone_from(&script.argument);
-        invocation.binary_body = script.binary_body;
+        invocation.body_mode = script.body_mode;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
         invocation.memory_limit = slot.memory_limit();
@@ -352,7 +372,7 @@ impl MitmEngine {
         shared
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
-        shared.jq_slots.set_slots(limits.script_concurrency);
+        shared.jq.slots.set_slots(limits.script_concurrency);
         shared
             .bodies
             .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));

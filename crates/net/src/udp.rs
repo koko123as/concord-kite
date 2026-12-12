@@ -671,6 +671,39 @@ mod tests {
         assert!(guard.check_udp_source(source, |_| false).is_ok());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    async fn replies_are_taken_in_batches() {
+        let (session, _platform, peer) = session_to(Arc::new(MapResolver::default())).await;
+        let peer_addr = peer.local_addr().unwrap();
+        assert!(session.recv_batches());
+        let mut packet = PacketBuf::from_slice(b"hello");
+        send_packet(&session, &mut packet, &Address::Socket(peer_addr))
+            .await
+            .unwrap();
+        let (_, from) = peer.recv_from(&mut [0u8; 16]).await.unwrap();
+        peer.send_to(b"one", from).await.unwrap();
+        peer.send_to(b"two", from).await.unwrap();
+
+        let mut batch = RecvBatch::default();
+        let mut got = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while got.len() < 2 {
+                std::future::poll_fn(|cx| session.poll_recv_batch(cx, &mut batch))
+                    .await
+                    .unwrap();
+                got.extend(batch.iter().map(|(p, source)| (p.to_vec(), source)));
+            }
+        })
+        .await
+        .expect("both replies arrive");
+
+        assert_eq!(
+            got,
+            [(b"one".to_vec(), peer_addr), (b"two".to_vec(), peer_addr)]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     mod watched {
         use std::sync::atomic::AtomicUsize;

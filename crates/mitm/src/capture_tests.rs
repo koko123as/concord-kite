@@ -1069,15 +1069,24 @@ async fn a_captured_request_goes_out_framed_for_the_body_it_was_given() {
     let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     packed.write_all(&[b'h'; 64]).unwrap();
     let packed = Bytes::from(packed.finish().unwrap());
-    let plain = "h".repeat(64);
+    let packed_length = packed.len().to_string();
+    let one = Bytes::from_static(b"a");
+    let four = Bytes::from_static(b"aaaa");
 
     let mut client = rig.client().await;
-    // No request script runs on the first two, so nothing but the rewrite framed them.
-    for (index, (path, coding, sent, expected, scripts)) in [
-        ("/long", "identity", Bytes::from_static(b"a"), "aaaa", 1),
-        ("/short", "identity", Bytes::from_static(b"aaaa"), "a", 1),
-        ("/gzip", "gzip", packed, plain.as_str(), 2),
-        ("/read", "identity", Bytes::from_static(b"a"), "aaaa", 2),
+    // No request script runs on the first two, so nothing but the rewrite framed them. The
+    // one that reads `/gzip` sees it decoded and leaves it, so it goes out as it came.
+    for (index, (path, coding, sent, expected, read)) in [
+        ("/long", "identity", one.clone(), four.clone(), vec!["4"]),
+        ("/short", "identity", four.clone(), one.clone(), vec!["1"]),
+        (
+            "/gzip",
+            "gzip",
+            packed.clone(),
+            packed,
+            vec!["64", &packed_length],
+        ),
+        ("/read", "identity", one, four, vec!["4", "4"]),
     ]
     .into_iter()
     .enumerate()
@@ -1089,7 +1098,7 @@ async fn a_captured_request_goes_out_framed_for_the_body_it_was_given() {
         {
             let seen = lock(&server.seen);
             let upstream = &seen[index];
-            assert_eq!(upstream.body, expected.as_bytes(), "{path}");
+            assert_eq!(upstream.body[..], expected[..], "{path}");
             assert_eq!(upstream.headers["content-length"], length, "{path}");
         }
         let exchange = settled(&rig, "conn-1", index + 1).await[index].id;
@@ -1099,7 +1108,7 @@ async fn a_captured_request_goes_out_framed_for_the_body_it_was_given() {
             length,
             "{path}"
         );
-        assert_eq!(*lock(&lengths), vec![length; scripts], "{path}");
+        assert_eq!(*lock(&lengths), read, "{path}");
         lock(&lengths).clear();
     }
 }
@@ -1140,7 +1149,7 @@ async fn each_action_names_its_line_and_the_module_it_came_from() {
     def.header_rewrite.append(&mut module.header_rewrite);
     def.body_rewrite.append(&mut module.body_rewrite);
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let target = crate::testing::target_from_def(def, false, rig.mitm.current_trust());
+    let target = crate::testing::target_from_def(def, rig.mitm.current_trust());
     let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();
     assert!(rig.mitm.commit(prepared, tasks).errors.is_empty());
     rig.mitm.set_capture(true);

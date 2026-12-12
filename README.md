@@ -2,10 +2,10 @@
 
 Concord is a proxy core written in Rust. It reads Clash profiles, routes connections by rules through proxy groups to
 an outbound protocol, and runs either on its own or inside an application over a control API. Across its published
-benchmarks against the Go cores mihomo and `sing-box`, it averages 21% more throughput, 34% less CPU for the same work
-and 55% less memory; the worst single result among those three is 19.4% more CPU per GB than `sing-box`, on UDP
-request/response over Linux TUN (see [Performance](#performance)). It also includes capabilities mihomo does not ship,
-notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and Stash modules, and a NaiveProxy outbound.
+benchmarks against the Go cores mihomo and `sing-box`, it averages 16% more throughput, 30% less CPU for the same work
+and 56% less memory; the worst single result among those three is 20.7% more CPU per GB than `sing-box`, on `direct`
+UDP over TUN in a Windows virtual machine (see [Performance](#performance)). It also includes capabilities mihomo does
+not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and Stash modules, and a NaiveProxy outbound.
 
 ## Highlights
 
@@ -36,15 +36,18 @@ notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and Stash modul
 | Linux, WireGuard outbound | mihomo | +29% | -40% | — | none behind |
 | Linux, TUN, `direct` | `sing-box` | +30% | -12% | -64% | +19.4% CPU, UDP request/response |
 | macOS, SOCKS5 port | mihomo | +11% | -35% | -67% | -7.8% new connections/s, `direct` (not judged) |
+| macOS, TUN | `sing-box` | +2% | -10% | -46% | +10.2% CPU, SOCKS5 UDP |
+| Windows (ARM64 VM), TUN | `sing-box` | +5% | -13% | -67% | +20.7% CPU, `direct` UDP |
 | Android (Snapdragon 888), `direct` | FlClash's mihomo core | — | -45% | -55% | none behind |
 | Android (Snapdragon 888), proxied | FlClash's mihomo core | — | -31% | -49% | none behind |
 | Android (Snapdragon 888), proxied | SFA (`sing-box`) | — | -43% | -45% | none behind |
 | Android emulator | SFA (`sing-box`) | +8% | -13% | -42% | -12.7% upload throughput, MTU 9000 (tie) |
 
 Geometric mean of Concord-to-other ratios over the row's published results, ties and deficits included (the opening
-figures take all rows together); throughput and CPU cover bytes, transactions and new connections, CPU is the measured
-core's own, not the proxy server's, and latency, fairness and the phone's link-bound rates are left out. Figures, method
-and [what is not covered yet](docs/performance.md#not-covered-yet): [docs/performance.md](docs/performance.md).
+figures take all rows together, and a memory range counts as its smaller saving); throughput and CPU cover bytes,
+transactions and new connections, CPU is the measured core's own, not the proxy server's, and latency, fairness and the
+phone's link-bound rates are left out. Figures, method and
+[what is not covered yet](docs/performance.md#not-covered-yet): [docs/performance.md](docs/performance.md).
 
 ## Platforms
 

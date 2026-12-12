@@ -6,6 +6,7 @@
 mod accept;
 mod certs;
 mod clock;
+mod connected_udp;
 mod cpus;
 mod exhaustion;
 mod home;
@@ -14,6 +15,8 @@ mod identity;
 mod limits;
 mod mem;
 pub mod mmap;
+#[cfg(target_os = "macos")]
+mod msg_x;
 mod native;
 mod netinfo;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -22,6 +25,8 @@ mod observer;
 pub mod owner;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod process;
+#[cfg(unix)]
+mod sigmask;
 #[cfg(unix)]
 mod sigpipe;
 mod sockopt;
@@ -48,6 +53,7 @@ use concord_common::{FlowKey, ProcessInfo, RawSocket};
 pub use accept::is_lost_connection;
 pub use certs::{certs_from_dirs, system_root_certs};
 pub use clock::{local_utc_offset, set_system_time};
+pub use connected_udp::{is_icmp_report, is_source_gone};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
@@ -61,12 +67,14 @@ pub use mem::{
     available_memory, disable_thp, process_memory_footprint, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
-pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
+pub use netinfo::{default_interface, interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use process::run_quiet;
+#[cfg(unix)]
+pub use sigmask::unblock_control_signals;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
@@ -82,7 +90,7 @@ pub use transparent::{make_transparent, original_dst, prepare_listener};
 pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::grow_udp_buffers;
 #[cfg(target_os = "macos")]
-pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch};
+pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch, utun_tune};
 pub use watch::{FileWatch, PROVIDER_FILE_WATCH_ENV, set_provider_file_watch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

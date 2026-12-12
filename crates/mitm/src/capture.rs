@@ -8,7 +8,7 @@ use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
 
-use crate::limits::{Limits, LimitsProfile, PRESSURE_NO_BODIES, Pressure};
+use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
 mod query;
@@ -72,13 +72,8 @@ pub struct CaptureStore {
 }
 
 impl CaptureStore {
-    #[cfg(test)]
     pub fn new(pressure: Arc<Pressure>) -> Arc<CaptureStore> {
-        Self::new_for(pressure, LimitsProfile::current())
-    }
-
-    pub fn new_for(pressure: Arc<Pressure>, profile: LimitsProfile) -> Arc<CaptureStore> {
-        let defaults = Limits::defaults_for(profile);
+        let defaults = Limits::defaults();
         Arc::new(CaptureStore {
             on: AtomicBool::new(false),
             inner: Mutex::new(StoreInner {
@@ -724,7 +719,7 @@ mod tests {
 
     #[test]
     fn the_oldest_goes_first_past_the_entry_limit() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(2, defaults.capture_bytes, defaults.max_body_size);
         let caps: Vec<Cap> = (0..3)
@@ -746,7 +741,7 @@ mod tests {
 
     #[test]
     fn bodies_are_kept_up_to_the_limit_and_never_resume() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(10, defaults.capture_bytes, 8);
         let cap = begin(&store, "https://a.test/");
@@ -806,7 +801,7 @@ mod tests {
 
     #[test]
     fn the_byte_limit_drops_the_oldest() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(100, 3 * EXCHANGE_OVERHEAD, defaults.max_body_size);
         let first = begin(&store, "https://a.test/1");
@@ -901,7 +896,7 @@ mod tests {
         let first = begin(&evict_store, "https://a.test/first");
         let second = begin(&evict_store, "https://a.test/second");
         let combined = first.held_bytes() + second.held_bytes();
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         evict_store.limit(100, combined + 64, defaults.max_body_size);
         assert!(evict_store.find(first.id().unwrap()).is_some());
         second.note(

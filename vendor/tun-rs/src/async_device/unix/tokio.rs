@@ -103,7 +103,8 @@ impl AsyncDevice {
 
     /// Poll-style read: runs `op` when the device is readable, or when it only
     /// reports an error so that the operation can return it.
-    fn poll_read_with<R>(
+    // Concord: visible to the macOS wrapper, which exposes it.
+    pub(crate) fn poll_read_with<R>(
         &self,
         cx: &mut Context<'_>,
         mut op: impl FnMut(&DeviceImpl) -> io::Result<R>,

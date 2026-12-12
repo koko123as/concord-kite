@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, ScriptNotification, Tasks};
-use concord_config::mitm::{IssueKind, LineError, ScriptDef};
+use concord_config::mitm::{IssueKind, LineError, ScriptBodyMode, ScriptDef};
 
 pub use concord_config::mitm::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptKind,
@@ -84,7 +84,7 @@ pub struct ScriptInvocation {
     pub path: String,
     pub kind: String,
     pub argument: Option<serde_json::Value>,
-    pub binary_body: bool,
+    pub body_mode: ScriptBodyMode,
     pub full_header: bool,
     pub request: Option<ScriptRequest>,
     pub response: Option<ScriptResponse>,
@@ -123,7 +123,7 @@ impl ScriptInvocation {
             path: String::new(),
             kind: String::new(),
             argument: None,
-            binary_body: false,
+            body_mode: ScriptBodyMode::Text,
             full_header: false,
             request: None,
             response: None,
@@ -170,7 +170,23 @@ pub trait ScriptRuntime: Send + Sync {
         source: &[u8],
         memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, CompileError>;
+
+    /// [Self::compile] for each name and source, in their order. A runtime may compile several
+    /// at once.
+    fn compile_all(
+        &self,
+        sources: &[(&str, &[u8])],
+        memory_limit: usize,
+    ) -> Vec<Result<Arc<dyn ScriptProgram>, CompileError>> {
+        sources
+            .iter()
+            .map(|(name, source)| self.compile(name, source, memory_limit))
+            .collect()
+    }
 }
+
+/// What one load compiled, by source hash: the program, or why there is none.
+pub(crate) type NewPrograms = Vec<([u8; 32], Result<Arc<dyn ScriptProgram>, CompileError>)>;
 
 /// Compiled once and run concurrently. The future must stop its work when it
 /// is dropped, which is how a timeout ends a script.
@@ -215,13 +231,46 @@ impl ScriptHost {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Compiles every source `names` give that has no program yet, once each, into
+    /// `newly_compiled`, where [Self::compile] finds it.
+    pub(crate) fn compile_ahead<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+        memory_limit: usize,
+        prepared: &PreparedResources,
+        newly_compiled: &mut NewPrograms,
+    ) {
+        let Some(runtime) = lock(&self.runtime).clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let missing: Vec<(&str, Bytes, [u8; 32])> = names
+            .filter_map(|name| {
+                let (source, key) = prepared
+                    .consult_whole("script-path", name, &mut Vec::new())
+                    .ok()?;
+                (seen.insert(key) && !lock(&self.programs).contains_key(&key))
+                    .then_some((name, source, key))
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let sources: Vec<(&str, &[u8])> = missing
+            .iter()
+            .map(|(name, source, _)| (*name, source.as_ref()))
+            .collect();
+        let compiled = runtime.compile_all(&sources, memory_limit);
+        newly_compiled.extend(missing.iter().map(|(_, _, key)| *key).zip(compiled));
+    }
+
     fn compile(
         &self,
         name: &str,
         files: &mut Vec<FileRecord>,
         memory_limit: usize,
         prepared: &PreparedResources,
-        newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
+        newly_compiled: &mut NewPrograms,
     ) -> Result<(Arc<dyn ScriptProgram>, [u8; 32]), LineError> {
         let runtime = lock(&self.runtime)
             .clone()
@@ -230,24 +279,22 @@ impl ScriptHost {
         if let Some(program) = lock(&self.programs).get(&key).cloned() {
             return Ok((program, key));
         }
-        if let Some((_, program)) = newly_compiled.iter().find(|(k, _)| *k == key) {
-            return Ok((program.clone(), key));
+        if let Some((_, compiled)) = newly_compiled.iter().find(|(k, _)| *k == key) {
+            return Ok((compiled.clone()?, key));
         }
-        let program = runtime.compile(name, &source, memory_limit)?;
-        newly_compiled.push((key, program.clone()));
-        Ok((program, key))
+        let compiled = runtime.compile(name, &source, memory_limit);
+        newly_compiled.push((key, compiled.clone()));
+        Ok((compiled?, key))
     }
 
     /// Commits newly compiled programs and prunes stale entries only when a generation wins commit.
-    pub(crate) fn commit_programs(
-        &self,
-        newly_compiled: Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
-        scripts: &[Arc<Script>],
-    ) {
+    pub(crate) fn commit_programs(&self, newly_compiled: NewPrograms, scripts: &[Arc<Script>]) {
         let keys: HashSet<&[u8; 32]> = scripts.iter().map(|script| &script.key).collect();
         let mut programs = lock(&self.programs);
-        for (key, program) in newly_compiled {
-            if keys.contains(&key) {
+        for (key, compiled) in newly_compiled {
+            if let Ok(program) = compiled
+                && keys.contains(&key)
+            {
                 programs.insert(key, program);
             }
         }
@@ -267,7 +314,7 @@ pub struct Script {
     pattern: Option<Pattern>,
     pub(crate) conditions: HeadConditions,
     pub requires_body: bool,
-    pub binary_body: bool,
+    pub body_mode: ScriptBodyMode,
     pub full_header: bool,
     pub max_size: i64,
     pub cronexp: String,
@@ -333,7 +380,7 @@ impl Script {
             cronexp: given(&self.cronexp),
             event: given(&self.event),
             requires_body: self.requires_body,
-            binary_body: self.binary_body,
+            binary_body: self.body_mode == ScriptBodyMode::Binary,
             max_size: (self.max_size > 0).then_some(self.max_size),
             timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
         })
@@ -350,50 +397,75 @@ impl Script {
     }
 }
 
-/// A script line's script: its pattern and cron expression compiled, the file it names read
-/// from the resources directory and compiled by `host`.
-pub(crate) fn compile_script(
-    def: &ScriptDef,
-    host: &ScriptHost,
-    files: &mut Vec<FileRecord>,
-    memory_limit: usize,
-    prepared: &PreparedResources,
-    newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
-) -> Result<Script, LineError> {
-    let cron = match def.kind {
-        ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
-        _ => None,
-    };
-    let limit = if def.kind.is_task() {
-        MAX_TASK_TIMEOUT
-    } else {
-        MAX_SCRIPT_TIMEOUT
-    };
-    let timeout = def.timeout.map_or(DEFAULT_SCRIPT_TIMEOUT, |seconds| {
-        Duration::from_secs_f64(seconds.min(limit.as_secs_f64()))
-    });
-    let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
-    let conditions = HeadConditions::compile(&def.conditions)?;
-    let (program, key) = host.compile(&def.path, files, memory_limit, prepared, newly_compiled)?;
-    Ok(Script {
-        name: def.name.clone(),
-        path: def.path.clone(),
-        kind: def.kind,
-        pattern,
-        conditions,
-        requires_body: def.requires_body,
-        binary_body: def.binary_body,
-        full_header: def.full_header,
-        max_size: def.max_size,
-        cronexp: def.cronexp.clone(),
-        cron,
-        event: def.event.clone(),
-        timeout,
-        argument: def.argument.clone(),
-        program,
-        key,
-        module: None,
-    })
+/// A script line that nothing but its file can still refuse.
+pub(crate) struct CheckedScript<'a> {
+    def: &'a ScriptDef,
+    cron: Option<CronSchedule>,
+    pattern: Option<Pattern>,
+    conditions: HeadConditions,
+}
+
+impl<'a> CheckedScript<'a> {
+    pub(crate) fn new(def: &'a ScriptDef) -> Result<Self, LineError> {
+        let cron = match def.kind {
+            ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
+            _ => None,
+        };
+        let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
+        let conditions = HeadConditions::compile(&def.conditions)?;
+        Ok(CheckedScript {
+            def,
+            cron,
+            pattern,
+            conditions,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &'a str {
+        &self.def.path
+    }
+
+    /// The line's script, the file it names read from the resources directory and compiled by
+    /// `host`.
+    pub(crate) fn compile(
+        self,
+        host: &ScriptHost,
+        files: &mut Vec<FileRecord>,
+        memory_limit: usize,
+        prepared: &PreparedResources,
+        newly_compiled: &mut NewPrograms,
+    ) -> Result<Script, LineError> {
+        let def = self.def;
+        let limit = if def.kind.is_task() {
+            MAX_TASK_TIMEOUT
+        } else {
+            MAX_SCRIPT_TIMEOUT
+        };
+        let timeout = def.timeout.map_or(DEFAULT_SCRIPT_TIMEOUT, |seconds| {
+            Duration::from_secs_f64(seconds.min(limit.as_secs_f64()))
+        });
+        let (program, key) =
+            host.compile(&def.path, files, memory_limit, prepared, newly_compiled)?;
+        Ok(Script {
+            name: def.name.clone(),
+            path: def.path.clone(),
+            kind: def.kind,
+            pattern: self.pattern,
+            conditions: self.conditions,
+            requires_body: def.requires_body,
+            body_mode: def.body_mode,
+            full_header: def.full_header,
+            max_size: def.max_size,
+            cronexp: def.cronexp.clone(),
+            cron: self.cron,
+            event: def.event.clone(),
+            timeout,
+            argument: def.argument.clone(),
+            program,
+            key,
+            module: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -406,8 +478,7 @@ pub(crate) fn parse_script(
     let prepared =
         PreparedResources::read_whole(&ResourceDir::from_dir(resources), "script-path", &def.path);
     let mut newly_compiled = Vec::new();
-    let script = compile_script(
-        &def,
+    let script = CheckedScript::new(&def)?.compile(
         host,
         &mut Vec::new(),
         0,
@@ -416,8 +487,8 @@ pub(crate) fn parse_script(
     )?;
     if !newly_compiled.is_empty() {
         let mut programs = lock(&host.programs);
-        for (key, program) in newly_compiled {
-            programs.insert(key, program);
+        for (key, compiled) in newly_compiled {
+            programs.insert(key, compiled.unwrap());
         }
     }
     Ok(script)
@@ -529,7 +600,7 @@ mod tests {
         {
             let mut programs = lock(&host.programs);
             for (k, p) in newly {
-                programs.insert(k, p);
+                programs.insert(k, p.unwrap());
             }
         }
         let mut newly2 = Vec::new();
@@ -550,7 +621,7 @@ mod tests {
         name: &'static str,
         kind: ScriptKind,
         requires_body: bool,
-        binary_body: bool,
+        body_mode: ScriptBodyMode,
         max_size: i64,
         timeout: Duration,
         cronexp: &'static str,
@@ -564,7 +635,7 @@ mod tests {
                 name: "",
                 kind: ScriptKind::Generic,
                 requires_body: false,
-                binary_body: false,
+                body_mode: ScriptBodyMode::Text,
                 max_size: 0,
                 timeout: DEFAULT_SCRIPT_TIMEOUT,
                 cronexp: "",
@@ -596,7 +667,7 @@ mod tests {
                 Want {
                     name: "Req",
                     kind: ScriptKind::HttpRequest,
-                    binary_body: true,
+                    body_mode: ScriptBodyMode::Binary,
                     timeout: MAX_SCRIPT_TIMEOUT,
                     ..Want::default()
                 },
@@ -693,7 +764,7 @@ mod tests {
                     got.name.as_str(),
                     got.kind,
                     got.requires_body,
-                    got.binary_body,
+                    got.body_mode,
                     got.max_size,
                     got.timeout
                 ),
@@ -701,7 +772,7 @@ mod tests {
                     want.name,
                     want.kind,
                     want.requires_body,
-                    want.binary_body,
+                    want.body_mode,
                     want.max_size,
                     want.timeout
                 ),
@@ -726,13 +797,11 @@ mod tests {
 
     #[test]
     fn max_size_reaches_past_one_body_up_to_what_all_bodies_share() {
-        use crate::limits::{RawLimits, Resolve};
-
         let (_home, resources, host) = setup();
         let limits = Limits {
             max_body_size: 4 << 20,
             body_buffer: 32 << 20,
-            ..RawLimits::default().resolve().unwrap()
+            ..Limits::defaults()
         };
         let limit = |size: &str| {
             let line =

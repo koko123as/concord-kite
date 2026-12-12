@@ -272,7 +272,7 @@ impl Builder<'_> {
 impl Outbounds {
     /// Takes the proxy definitions out of `profile`, freeing each as its node is built.
     pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
-        let shared = Shared::new(&deps);
+        let shared = Shared::new(&deps, profile.platform);
         let factory = deps.factory.clone();
         let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
         let mut node_order: Vec<Arc<str>> = Vec::new();
@@ -314,9 +314,9 @@ impl Outbounds {
                     (name, Entry::Leaf(Leaf::new(outbound, None)))
                 }
                 Err(failure) => {
-                    let message = format!("{}: {}", def.name, failure.message);
-                    let at = format!("proxies.{}", def.name);
-                    profile.report.warn("proxy_quarantined", at, message);
+                    profile
+                        .report
+                        .quarantined_node(None, &def.name, &failure.message);
                     let ghost = ghost(&def.name, def.kind.type_name(), &failure.message);
                     (ghost.name.clone(), Entry::Ghost(ghost))
                 }

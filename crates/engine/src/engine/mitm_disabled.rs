@@ -30,7 +30,6 @@ impl MitmService {
         _table: Arc<ConnTable>,
         _fetcher: Arc<dyn concord_group::Fetcher>,
         _events: super::events::OrderedEvents,
-        _android: bool,
     ) -> Self {
         MitmService {
             home: ArcSwapOption::empty(),

@@ -12,10 +12,10 @@ use crate::stream::Subscription;
 use crate::watch as streams;
 
 fn map_control_err(target: impl Into<String>, after: Option<u64>, err: io::Error) -> ApiError {
-    if err.kind() == io::ErrorKind::TimedOut {
-        ApiError::new(ErrorData::Timeout { after }, err.to_string())
-    } else {
-        ApiError::unavailable(target, err.to_string())
+    match err.kind() {
+        io::ErrorKind::TimedOut => ApiError::new(ErrorData::Timeout { after }, err.to_string()),
+        io::ErrorKind::Unsupported => ApiError::unsupported_capability(target, err.to_string()),
+        _ => ApiError::unavailable(target, err.to_string()),
     }
 }
 
@@ -71,6 +71,15 @@ impl Control {
         let mesh = self.mesh(params.network);
         mesh.control
             .logout()
+            .await
+            .map_err(|err| map_control_err(mesh.target, None, err))?;
+        Ok(Empty {})
+    }
+
+    pub(super) async fn mesh_login(&self, params: MeshParams) -> Result<Empty, ApiError> {
+        let mesh = self.mesh(params.network);
+        mesh.control
+            .login()
             .await
             .map_err(|err| map_control_err(mesh.target, None, err))?;
         Ok(Empty {})
@@ -140,7 +149,7 @@ mod tests {
             Arc::new(Tailnet {
                 status: Mutex::new(core::MeshStatus {
                     state: core::MeshState::NeedsLogin,
-                    login_url: "https://login.example/a".into(),
+                    login: core::MeshLogin::Ready("https://login.example/a".into()),
                     ..Default::default()
                 }),
                 changes: watch::Sender::new(0),
@@ -203,6 +212,14 @@ mod tests {
             Err(io::Error::other("the node is gone"))
         }
 
+        async fn login(&self) -> io::Result<()> {
+            if lock(&self.status).state != core::MeshState::NeedsLogin {
+                return Err(io::Error::from(io::ErrorKind::NotConnected));
+            }
+            lock(&self.asked).push("login".into());
+            Ok(())
+        }
+
         async fn ping(
             &self,
             peer: IpAddr,
@@ -224,7 +241,7 @@ mod tests {
         }
     }
 
-    fn control_with(tailnet: Arc<Tailnet>) -> Arc<Control> {
+    fn control_with(tailnet: Arc<dyn MeshControl>) -> Arc<Control> {
         let bus = EventBus::new();
         let engine = Engine::new(EngineConfig {
             sink: bus.clone(),
@@ -242,7 +259,12 @@ mod tests {
         let mut sub = control.mesh_watch(watching()).await.unwrap();
         let initial = sub.snapshot.unwrap();
         assert_eq!(initial.state, MeshState::NeedsLogin);
-        assert_eq!(initial.login_url, "https://login.example/a");
+        assert_eq!(
+            initial.login,
+            MeshLogin::Ready {
+                url: "https://login.example/a".into()
+            }
+        );
 
         tailnet.logged_in();
         let Delivery::Event { data: next, .. } = timeout(Duration::from_secs(2), sub.events.next())
@@ -279,6 +301,54 @@ mod tests {
             panic!("expected stopped mesh status event");
         };
         assert_eq!(stopped.state, MeshState::Stopped);
+    }
+
+    /// A network that joins with a key and has nothing to log in to.
+    struct Keyed;
+
+    #[async_trait]
+    impl MeshControl for Keyed {
+        async fn status(&self) -> core::MeshStatus {
+            core::MeshStatus::default()
+        }
+
+        fn changes(&self) -> watch::Receiver<u64> {
+            watch::Sender::new(0).subscribe()
+        }
+
+        async fn set_exit_node(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn logout(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn ping(&self, _: IpAddr, _: tokio::time::Instant) -> io::Result<core::MeshPing> {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        }
+    }
+
+    #[tokio::test]
+    async fn login_asks_the_network_and_says_when_it_cannot() {
+        let tailnet = Tailnet::waiting_for_login();
+        let control = control_with(tailnet.clone());
+        control.mesh_login(TAILSCALE).await.unwrap();
+        assert_eq!(*lock(&tailnet.asked), ["login"]);
+
+        tailnet.stopped();
+        let refused = control.mesh_login(TAILSCALE).await.unwrap_err();
+        assert!(
+            matches!(&refused.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
+        );
+
+        let unsupported = control_with(Arc::new(Keyed))
+            .mesh_login(TAILSCALE)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&unsupported.data, ErrorData::Unsupported { capability, .. } if capability.as_deref() == Some("mesh.tailscale"))
+        );
     }
 
     #[tokio::test]

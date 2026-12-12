@@ -18,6 +18,7 @@ pub mod mesh;
 pub mod mitm;
 pub mod net;
 pub mod ntp;
+mod privileged_port;
 pub mod profile;
 pub mod protocol;
 pub mod provider;
@@ -44,6 +45,8 @@ pub use profile::{LoadOptions, Profile, load, load_raw, load_str};
 pub use provider::parse_provider_content_bounded;
 pub use proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, Quarantined, parse_proxy};
 pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, raw_to_yaml};
-pub use report::{Level, LoadReport, Warning};
+pub use report::{
+    Cause, Kind, Level, LoadReport, Notice, Platform, Reach, Subject, SubjectKind, Warning,
+};
 pub use rule::{Cond, RuleDef, RuleLines, parse_rule};
 pub use schema::config_schema;

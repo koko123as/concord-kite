@@ -442,6 +442,7 @@ impl<S: ControlService> Session<S> {
                 .min(Semaphore::MAX_PERMITS),
         ));
         lock(&self.subs).insert(sub, credit.clone());
+        // FlClash matches `proxy.watch`'s bytes up to the snapshot (lib/core/api/core_watch.dart).
         let mut body = format!("{{\"sub\":{sub}").into_bytes();
         if let Some(snapshot) = snapshot {
             body.extend_from_slice(b",\"snapshot\":");

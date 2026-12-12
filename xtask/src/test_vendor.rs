@@ -20,6 +20,7 @@ struct Suite {
     /// fails if one is missing from the crate's test list.
     gated: &'static [&'static str],
     gated_on_windows: &'static [&'static str],
+    gated_on_windows_arm64: &'static [&'static str],
 }
 
 const SUITES: &[Suite] = &[
@@ -34,6 +35,7 @@ const SUITES: &[Suite] = &[
             "runtime::time::tests::concord_tests::a_deadline_inside_a_millisecond_fires_at_its_nanosecond",
         ],
         gated_on_windows: &[],
+        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "quinn-proto",
@@ -48,6 +50,7 @@ const SUITES: &[Suite] = &[
         ],
         gated: &[],
         gated_on_windows: &[],
+        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "h3",
@@ -59,6 +62,7 @@ const SUITES: &[Suite] = &[
         skips: &["frame::tests::poll_data_unexpected_end"],
         gated: &[],
         gated_on_windows: &[],
+        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "gotatun",
@@ -70,6 +74,7 @@ const SUITES: &[Suite] = &[
         skips: &[],
         gated: &["udp::buffer::ready_groups_keep_family_order_and_packet_backpressure"],
         gated_on_windows: &[],
+        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "mio",
@@ -82,6 +87,17 @@ const SUITES: &[Suite] = &[
             "sys::windows::connect_ex::concord_tests::a_connect_exs_key_is_not_taken_for_a_pipes",
             "sys::windows::named_pipe::concord_tests::a_completion_after_deregister_starts_no_read",
         ],
+        gated_on_windows_arm64: &[],
+    },
+    Suite {
+        name: "cpufeatures",
+        features: "",
+        patched: &["cpufeatures"],
+        siblings: &[],
+        skips: &[],
+        gated: &[],
+        gated_on_windows: &[],
+        gated_on_windows_arm64: &["aarch64::concord_tests::windows_detection_answers_as_std_does"],
     },
 ];
 
@@ -131,10 +147,16 @@ fn run_suite(root: &Path, suite: &Suite) -> Result<(), String> {
     } else {
         &[]
     };
+    let on_this_arch: &[&str] = if cfg!(all(windows, target_arch = "aarch64")) {
+        suite.gated_on_windows_arm64
+    } else {
+        &[]
+    };
     if let Some(test) = suite
         .gated
         .iter()
         .chain(on_this_platform)
+        .chain(on_this_arch)
         .find(|test| !listed.iter().any(|name| name == *test))
     {
         return Err(format!(

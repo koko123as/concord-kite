@@ -13,8 +13,8 @@ pub fn is_armored(data: &[u8]) -> bool {
     data.starts_with(ARMOR_HEADER.as_bytes())
 }
 
-fn identities(secret_keys: &[&str]) -> Result<Vec<Box<dyn Identity>>> {
-    let mut out: Vec<Box<dyn Identity>> = Vec::new();
+fn identities(secret_keys: &[&str]) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
+    let mut out = Vec::new();
     for key in secret_keys {
         if key.lines().any(|line| {
             line.trim()
@@ -95,6 +95,10 @@ pub fn decrypt_config_bounded<'a>(
 }
 
 #[cfg(test)]
+#[allow(
+    deprecated,
+    reason = "the tests encrypt to X25519, which age deprecates"
+)]
 mod tests {
     use super::*;
     use age::secrecy::ExposeSecret;
@@ -107,6 +111,13 @@ mod tests {
             err.message(),
             "post-quantum (AGE-SECRET-KEY-PQ-1) keys are not supported by this core"
         );
+    }
+
+    #[test]
+    fn a_lowercased_secret_key_is_rejected() {
+        let secret = x25519::Identity::generate().to_string();
+        verify_secret_key(secret.expose_secret()).unwrap();
+        assert!(verify_secret_key(&secret.expose_secret().to_ascii_lowercase()).is_err());
     }
 
     #[test]

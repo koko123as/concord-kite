@@ -71,7 +71,7 @@ backed up, the refusal is dropped and the request times out on the host's side.
 `externalControllerCors` (`allowOrigins`, `allowPrivateNetwork`) says which browser origins may call it; an absent
 field takes mihomo's default (every origin, private network allowed), and `allowOrigins: []` refuses every
 cross-origin request, which a profile cannot ask for. The profile's `external-controller`, `secret` and
-`external-controller-cors` are ignored while a host drives the core (`host_owned_key` warning).
+`external-controller-cors` are ignored while a host drives the core (`host_owned_key`, at `info`).
 
 A dashboard may change what the host keeps: a group's pick (`PUT /proxies/:name`, `DELETE` to clear a fixed pick)
 and the general settings `PATCH /configs` reaches (`mode`, `log-level`, `ipv6`, `allow-lan`, `mixed-port`,
@@ -110,6 +110,11 @@ host that reads `provider.list` on it finds the provider; on the connection it m
 apply's answer. A fetch cut short by a newer apply or by shutdown ends with `failed` and the error `superseded`, so
 every `updating` has an end. There is no switch: these come hours apart, and none carries a `seq`, because a host
 reads them again rather than writes them back.
+
+`core.lastWarnings` follows the proxy providers: an apply answers with the warnings of the nodes in its inline
+payloads and fallbacks, and those of a file or HTTP provider's content appear once it has loaded, replace the ones
+before them on every change, and leave with the provider. A host reads the list again on a proxy provider's
+`updated`.
 
 A host that handled `providerLoaded` and `geoUpdate` moves to this one event: on `updated` or `unchanged` of a
 provider it reads the provider again (its `updatedAt` and subscription numbers change on every fetch, not only the

@@ -336,10 +336,9 @@ impl EventSink for Notices {
 
 pub(crate) fn target_from_def(
     def: concord_config::mitm::MitmDef,
-    android: bool,
     trust: Arc<TrustStore>,
 ) -> crate::PrepareTarget {
-    let limits = crate::resolve_limits(def.limits, android).unwrap();
+    let limits = crate::resolve_limits(def.limits).unwrap();
     crate::PrepareTarget::from_def(def, limits, trust, std::collections::HashMap::new())
 }
 
@@ -371,7 +370,7 @@ impl Rig {
     }
 
     pub async fn config_def(&self, def: concord_config::mitm::MitmDef) -> Vec<String> {
-        let limits = match crate::resolve_limits(def.limits, false) {
+        let limits = match crate::resolve_limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -403,7 +402,7 @@ impl Rig {
     ) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         let def = concord_config::mitm::MitmDef::read(&raw);
-        let limits = match crate::resolve_limits(def.limits, false) {
+        let limits = match crate::resolve_limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -481,7 +480,6 @@ pub(crate) fn rig_dialing(origin: SocketAddr, runtime: Option<Arc<dyn ScriptRunt
         runtime,
         events: notices.clone(),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-        android: false,
     });
     Rig {
         mitm,

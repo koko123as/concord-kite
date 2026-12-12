@@ -748,3 +748,24 @@ async fn cancelled_dial_releases_reserved_stream_count() {
     let _ = pending.await;
     assert_eq!(lock(&client.pool)[0].streams(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_ping_interval_runs_from_the_last_frame_read() {
+    let (near, far) = duplex(1 << 20);
+    let peer = tokio::spawn(crate::h2io::tests::silent_after_a_window_update(far));
+    let near = Mutex::new(Some(near));
+    let dial: DialFn = Arc::new(move || {
+        let near = lock(&near).take();
+        Box::pin(async move { Ok(Box::new(near.expect("one dial")) as BoxStream) })
+    });
+    let client = GunClient::new(
+        GrpcOptions {
+            ping_interval: 30,
+            ..opts()
+        },
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
+    let _conn = client.dial(&Default::default()).await.unwrap();
+    assert_eq!(peer.await.unwrap(), (32, 47));
+}

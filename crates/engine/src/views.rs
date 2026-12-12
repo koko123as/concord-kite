@@ -1,6 +1,10 @@
+use std::sync::{Arc, Weak};
+
 use concord_common::{FindProcessMode, LogLevel, TunnelMode};
-use concord_config::Profile;
+pub use concord_config::Warning as WarningView;
 use concord_config::tun::TunConfig;
+use concord_config::{Level, Platform, Profile};
+use concord_group::Outbounds;
 use concord_tun::{Congestion, TunDevice};
 use serde::Serialize;
 
@@ -30,14 +34,6 @@ pub struct Features {
     pub mitm: bool,
     pub ech: bool,
     pub system_stack: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct WarningView {
-    pub level: &'static str,
-    pub code: &'static str,
-    pub path: String,
-    pub message: String,
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
@@ -152,59 +148,79 @@ pub struct SubscriptionInfo {
     pub expire: i64,
 }
 
-/// Everything an apply of `profile` warns about; `concord -t` reports the same list.
-pub(crate) fn warning_views(profile: &Profile, android: bool) -> Vec<WarningView> {
-    let mut warnings = profile
-        .report
-        .warnings
-        .iter()
-        .map(|warning| WarningView {
-            level: match warning.level {
-                concord_config::Level::Info => "info",
-                concord_config::Level::Warning => "warning",
-            },
-            code: warning.code,
-            path: warning.path.clone(),
-            message: warning.message.clone(),
-        })
-        .collect::<Vec<_>>();
-    warnings.extend(tun_congestion_warning(&profile.tun, android));
-    warnings.extend(tun_offload_warning(&profile.tun, TunDevice::OFFLOADS));
+/// A config's warnings: those its load settled, then those of the nodes its proxy providers hold
+/// at the time of reading.
+#[derive(Default)]
+pub(crate) struct ConfigWarnings {
+    pub settled: Vec<WarningView>,
+    outbounds: Weak<Outbounds>,
+}
+
+impl ConfigWarnings {
+    pub fn new(profile: &Profile, outbounds: &Arc<Outbounds>) -> Self {
+        ConfigWarnings {
+            settled: settled_warnings(profile),
+            outbounds: Arc::downgrade(outbounds),
+        }
+    }
+
+    pub fn read(&self) -> Vec<WarningView> {
+        let mut warnings = self.settled.clone();
+        if let Some(outbounds) = self.outbounds.upgrade() {
+            warnings.extend(outbounds.provider_warnings());
+        }
+        warnings
+    }
+}
+
+/// Everything `concord -t` reports about `profile`: what an apply of it warns about before any
+/// provider has read its source.
+pub(crate) fn warning_views(profile: &Profile) -> Vec<WarningView> {
+    let mut warnings = settled_warnings(profile);
+    warnings.extend(profile.report.read_provider_nodes(profile.platform));
+    warnings
+}
+
+fn settled_warnings(profile: &Profile) -> Vec<WarningView> {
+    let mut warnings = profile.report.read_without_provider_nodes(profile.platform);
+    let android = profile.platform == Platform::Android;
+    warnings.extend(tun_congestion_note(&profile.tun, android));
+    warnings.extend(tun_offload_note(&profile.tun, TunDevice::OFFLOADS));
     warnings
 }
 
 pub(crate) fn log_warnings(warnings: &[WarningView]) {
     for warning in warnings {
-        if warning.level == "info" {
-            tracing::info!("[Config] {}: {}", warning.path, warning.message);
-        } else {
-            tracing::warn!("[Config] {}: {}", warning.path, warning.message);
+        let (path, message) = (warning.path(), warning.message());
+        match warning.level() {
+            Level::Info => tracing::info!("[Config] {path}: {message}"),
+            Level::Warning => tracing::warn!("[Config] {path}: {message}"),
         }
     }
 }
 
 /// Android takes the congestion control from the host's VPN options, not the profile.
-fn tun_congestion_warning(tun: &TunConfig, android: bool) -> Option<WarningView> {
+fn tun_congestion_note(tun: &TunConfig, android: bool) -> Option<WarningView> {
     let name = &tun.congestion_controller;
     if !tun.enable || android || Congestion::parse(name).1 {
         return None;
     }
-    Some(WarningView {
-        level: "warning",
-        code: "not_applied",
-        path: "tun.congestion-controller".to_string(),
-        message: format!("{name} is not available, so cubic runs instead"),
-    })
+    Some(WarningView::info(
+        "not_applied",
+        "tun.congestion-controller",
+        format!("{name} is not available, so cubic runs instead"),
+    ))
 }
 
 /// The Linux device asks for offload whatever `gso` says, where sing-tun enables it only when
 /// asked (`tun_linux.go`); no other platform has it, in either core.
-fn tun_offload_warning(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
-    (tun.enable && offloads && tun.gso == Some(false)).then(|| WarningView {
-        level: "warning",
-        code: "not_applied",
-        path: "tun.gso".to_string(),
-        message: "offload is used whenever the device supports it".to_string(),
+fn tun_offload_note(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
+    (tun.enable && offloads && tun.gso == Some(false)).then(|| {
+        WarningView::info(
+            "not_applied",
+            "tun.gso",
+            "offload is used whenever the device supports it",
+        )
     })
 }
 
@@ -226,13 +242,8 @@ pub(crate) fn host_owns_controller(
         ),
     ];
     for (key, _) in written.into_iter().filter(|(_, written)| *written) {
-        tracing::warn!("[Config] {key}: {MESSAGE}");
-        warnings.push(WarningView {
-            level: "warning",
-            code: "host_owned_key",
-            path: key.to_string(),
-            message: MESSAGE.to_string(),
-        });
+        tracing::info!("[Config] {key}: {MESSAGE}");
+        warnings.push(WarningView::info("host_owned_key", key, MESSAGE));
     }
 }
 
@@ -247,19 +258,35 @@ mod tests {
             congestion_controller: "bbr3".into(),
             ..TunConfig::default()
         };
-        let warning = tun_congestion_warning(&tun, false).unwrap();
+        let warning = tun_congestion_note(&tun, false).unwrap();
         assert_eq!(
-            (warning.code, warning.path.as_str()),
-            ("not_applied", "tun.congestion-controller")
+            (warning.level(), warning.code(), warning.path()),
+            (Level::Info, "not_applied", "tun.congestion-controller")
         );
-        assert!(tun_congestion_warning(&tun, true).is_none());
+        assert!(tun_congestion_note(&tun, true).is_none());
         for name in ["", "cubic", "Reno", "bbr"] {
             tun.congestion_controller = name.into();
-            assert!(tun_congestion_warning(&tun, false).is_none(), "{name}");
+            assert!(tun_congestion_note(&tun, false).is_none(), "{name}");
         }
         tun.congestion_controller = "bbr3".into();
         tun.enable = false;
-        assert!(tun_congestion_warning(&tun, false).is_none());
+        assert!(tun_congestion_note(&tun, false).is_none());
+    }
+
+    #[test]
+    fn a_key_the_host_owns_is_only_noted() {
+        let mut general = concord_config::general::General {
+            secret: "s".into(),
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        host_owns_controller(&mut general, &mut warnings);
+        let noted: Vec<_> = warnings
+            .iter()
+            .map(|w| (w.level(), w.code(), w.path()))
+            .collect();
+        assert_eq!(noted, [(Level::Info, "host_owned_key", "secret")]);
+        assert!(general.secret.is_empty());
     }
 
     #[test]
@@ -269,15 +296,15 @@ mod tests {
             gso: Some(false),
             ..TunConfig::default()
         };
-        let warning = tun_offload_warning(&tun, true).unwrap();
+        let warning = tun_offload_note(&tun, true).unwrap();
         assert_eq!(
-            (warning.code, warning.path.as_str()),
-            ("not_applied", "tun.gso")
+            (warning.level(), warning.code(), warning.path()),
+            (Level::Info, "not_applied", "tun.gso")
         );
-        assert!(tun_offload_warning(&tun, false).is_none());
+        assert!(tun_offload_note(&tun, false).is_none());
         for gso in [None, Some(true)] {
             tun.gso = gso;
-            assert!(tun_offload_warning(&tun, true).is_none(), "{gso:?}");
+            assert!(tun_offload_note(&tun, true).is_none(), "{gso:?}");
         }
     }
 }

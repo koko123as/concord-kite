@@ -16,7 +16,7 @@ use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 #[cfg(unix)]
 use crate::tun::{InheritedTun, TunStartError, vpn_options};
-use crate::tun::{KeepOffDevice, announce, congestion_of, options_of, start_runner};
+use crate::tun::{KeepOffDevice, announce, congestion_of, host_has_ipv6, options_of, start_runner};
 
 /// Every start registers its receipt before awaiting anything, and every close waits for it.
 #[derive(Default)]
@@ -72,7 +72,8 @@ impl Engine {
     /// `listener.ReCreateTun`: a running device with the same settings is left alone,
     /// and a start that failed is tried again by the next call.
     pub(super) async fn reconcile_tun(&self, applied: &Applied) {
-        let desired = (applied.tun.clone(), applied.tun_inet4, applied.general.ipv6);
+        let ipv6 = applied.general.ipv6 && host_has_ipv6(&concord_platform::interface_addrs());
+        let desired = (applied.tun.clone(), applied.tun_inet4, ipv6);
         let mut slot = self.tun.lock().await;
         let same = lock(&self.tun_config).as_ref() == Some(&desired);
         if same && slot.running() {
@@ -87,7 +88,7 @@ impl Engine {
         if !applied.tun.enable {
             return;
         }
-        let options = options_of(&applied.tun, applied.tun_inet4, applied.general.ipv6);
+        let options = options_of(&applied.tun, applied.tun_inet4, ipv6);
         let congestion = congestion_of(&applied.tun.congestion_controller);
         let exclusion = Arc::new(KeepOffDevice {
             platform: self.shared.platform.clone(),

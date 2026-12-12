@@ -2,6 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use concord_common::Network;
 
+use super::{Bound, closest_bind};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcNetEntry {
     pub local: SocketAddr,
@@ -59,34 +61,63 @@ fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
     }
 }
 
-pub fn select(entries: &[ProcNetEntry], src: SocketAddr) -> Option<ProcNetEntry> {
-    // A TIME_WAIT row carries neither an inode nor a uid and may share its port with a live
-    // connection.
-    let same_port = entries
-        .iter()
-        .filter(|entry| entry.local.port() == src.port() && (entry.inode != 0 || entry.uid != 0));
-    same_port
-        .clone()
-        .find(|entry| mapped_or_equal(entry.local.ip(), src.ip()))
-        .or_else(|| {
-            same_port
-                .clone()
-                .find(|entry| entry.local.ip().is_unspecified())
-        })
-        .copied()
+pub fn select(
+    entries: impl IntoIterator<Item = ProcNetEntry>,
+    src: SocketAddr,
+) -> Option<ProcNetEntry> {
+    closest_bind(entries.into_iter().filter_map(|entry| {
+        // A TIME_WAIT row carries neither an inode nor a uid and may share its port with a live
+        // connection.
+        if entry.local.port() != src.port() || (entry.inode == 0 && entry.uid == 0) {
+            return None;
+        }
+        let ip = entry.local.ip();
+        let bound = if mapped_or_equal(ip, src.ip()) {
+            Bound::Exactly
+        } else if ip.is_unspecified() {
+            Bound::Wildcard
+        } else {
+            return None;
+        };
+        Some((bound, entry))
+    }))
 }
 
+/// A socket closed and still finishing its handshake keeps its uid but reports inode 0, which
+/// leads to no process.
+pub fn held(entry: &ProcNetEntry) -> bool {
+    entry.inode != 0
+}
+
+/// Takes a socket that is not `held` too: Android only asks for the uid.
 pub fn lookup(network: Network, src: SocketAddr) -> Option<ProcNetEntry> {
+    lookup_in(network, src, |_| true, read_table)
+}
+
+pub fn lookup_held(network: Network, src: SocketAddr) -> Option<ProcNetEntry> {
+    lookup_in(network, src, held, read_table)
+}
+
+fn read_table(name: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/net/{name}")).ok()
+}
+
+fn lookup_in(
+    network: Network,
+    src: SocketAddr,
+    keep: fn(&ProcNetEntry) -> bool,
+    read: impl Fn(&str) -> Option<String>,
+) -> Option<ProcNetEntry> {
     let proto = network.as_str();
     let tables: &[(&str, bool)] = if src.is_ipv4() {
         &[("", false), ("6", true)]
     } else {
         &[("6", true)]
     };
-    tables.iter().find_map(|(suffix, ipv6)| {
-        let text = std::fs::read_to_string(format!("/proc/net/{proto}{suffix}")).ok()?;
-        select(&parse_table(&text, *ipv6), src)
-    })
+    let entries = tables.iter().flat_map(|&(suffix, ipv6)| {
+        read(&format!("{proto}{suffix}")).map_or_else(Vec::new, |text| parse_table(&text, ipv6))
+    });
+    select(entries.filter(keep), src)
 }
 
 #[cfg(test)]
@@ -117,20 +148,51 @@ mod tests {
         let entries = parse_table(TCP6, true);
         assert_eq!(entries[0].local, "[::1]:8080".parse().unwrap());
         let v4: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-        assert_eq!(select(&entries, v4).map(|e| e.uid), Some(1002));
+        assert_eq!(select(entries, v4).map(|e| e.uid), Some(1002));
     }
 
     #[test]
     fn exact_beats_wildcard_and_a_port_alone_matches_nothing() {
         let entries = parse_table(TCP, false);
         let exact: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        assert_eq!(select(&entries, exact).map(|e| e.uid), Some(1000));
+        assert_eq!(select(entries.clone(), exact).map(|e| e.uid), Some(1000));
 
         let wildcard: SocketAddr = "10.9.9.9:80".parse().unwrap();
-        assert_eq!(select(&entries, wildcard).map(|e| e.uid), Some(123));
+        assert_eq!(select(entries.clone(), wildcard).map(|e| e.uid), Some(123));
 
         let other_ip: SocketAddr = "10.9.9.9:8080".parse().unwrap();
-        assert_eq!(select(&entries, other_ip), None);
+        assert_eq!(select(entries, other_ip), None);
+    }
+
+    #[test]
+    fn an_exact_bind_in_udp6_beats_a_wildcard_in_udp() {
+        let udp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 11111 2 0\n";
+        let udp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0000000000000000FFFF00000501A8C0:14E9 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1001        0 22222 2 0\n";
+        let src: SocketAddr = "192.168.1.5:5353".parse().unwrap();
+        let found = lookup_in(Network::Udp, src, held, |name| match name {
+            "udp" => Some(udp.to_string()),
+            "udp6" => Some(udp6.to_string()),
+            _ => None,
+        });
+        assert_eq!(found.map(|e| e.uid), Some(1001));
+    }
+
+    #[test]
+    fn only_a_uid_lookup_takes_a_row_no_process_holds() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0100007F:C350 0200007F:1F90 04 00000000:00000000 00:00000000 00000000  1000        0 0 3 0\n\
+            1: 0100007F:C350 0300007F:1F91 01 00000000:00000000 00:00000000 00000000  1001        0 77777 1 0 20 4\n";
+        let src: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let uid_by = |keep: fn(&ProcNetEntry) -> bool| {
+            lookup_in(Network::Tcp, src, keep, |name| {
+                (name == "tcp").then(|| table.to_string())
+            })
+            .map(|e| e.uid)
+        };
+        assert_eq!(uid_by(held), Some(1001));
+        assert_eq!(uid_by(|_| true), Some(1000));
     }
 
     #[test]
@@ -141,7 +203,7 @@ mod tests {
         let entries = parse_table(table, false);
         let src: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         assert_eq!(
-            select(&entries, src).map(|e| (e.uid, e.inode)),
+            select(entries, src).map(|e| (e.uid, e.inode)),
             Some((1000, 77777))
         );
     }

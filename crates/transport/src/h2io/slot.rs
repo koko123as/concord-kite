@@ -7,8 +7,7 @@ use bytes::Bytes;
 use concord_common::Tasks;
 
 use super::{
-    Activity, DEFAULT_MAX_SEND_STREAMS, INITIAL_MAX_SEND_STREAMS, h2_io_error, handshake_split,
-    spawn_connection,
+    Activity, DEFAULT_MAX_SEND_STREAMS, INITIAL_MAX_SEND_STREAMS, h2_io_error, spawn_handshake,
 };
 
 pub(crate) struct StreamGuard(Arc<AtomicUsize>, usize);
@@ -169,11 +168,7 @@ impl ClientSlot {
         scope: &crate::DialScope,
     ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
         let io = scope.scoped(dial()).await?;
-        let (sender, conn) = handshake_split(builder, io).await?;
-        let activity = Activity::new();
-        activity.touch();
-        spawn_connection(tasks, conn, ping_interval, activity.clone());
-        Ok((sender, activity))
+        spawn_handshake(builder, io, tasks, ping_interval).await
     }
 
     async fn connect(
@@ -201,12 +196,10 @@ impl ClientSlot {
         tasks: &Tasks,
         ping_interval: Option<Duration>,
         scope: &crate::DialScope,
-    ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<Activity>)> {
+    ) -> io::Result<h2::client::SendRequest<Bytes>> {
         if scope.is_barred() {
-            let (sender, activity) =
-                Self::dial_fresh(dial, builder, tasks, ping_interval, scope).await?;
-            let ready = sender.ready().await.map_err(h2_io_error)?;
-            return Ok((ready, activity));
+            let (sender, _) = Self::dial_fresh(dial, builder, tasks, ping_interval, scope).await?;
+            return sender.ready().await.map_err(h2_io_error);
         }
         for attempt in 0..2 {
             let (current, activity) = match self.current() {
@@ -217,7 +210,7 @@ impl ClientSlot {
                 }
             };
             match current.ready().await {
-                Ok(ready) => return Ok((ready, activity)),
+                Ok(ready) => return Ok(ready),
                 Err(err) if attempt == 1 => return Err(h2_io_error(err)),
                 Err(_) => {
                     let _guard = self.dial_lock.lock().await;

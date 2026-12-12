@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
 use crate::error::{ConfigError, Result};
@@ -143,6 +143,24 @@ pub fn is_ip(text: &str) -> bool {
     text.parse::<IpAddr>().is_ok()
 }
 
+pub fn listen_address(address: &str) -> Option<SocketAddr> {
+    let full = match address.strip_prefix(':') {
+        Some(port) => format!("[::]:{port}"),
+        None => address.to_string(),
+    };
+    if let Ok(addr) = full.parse() {
+        return Some(addr);
+    }
+    // A lookup here would go through getaddrinfo, ahead of the resolver being served.
+    match full.rsplit_once(':') {
+        Some(("localhost", port)) => port
+            .parse()
+            .ok()
+            .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +177,15 @@ mod tests {
         assert!(parse_unsigned_ranges::<u16>("1-+5").is_err());
         assert!(parse_unsigned_ranges::<u16>("1-2-3").is_err());
         assert!(parse_unsigned_ranges::<u16>("70000").is_err());
+    }
+
+    #[test]
+    fn a_bare_port_listens_on_every_address() {
+        let parsed = |text| listen_address(text).map(|addr| addr.to_string());
+        assert_eq!(parsed(":1053").as_deref(), Some("[::]:1053"));
+        assert_eq!(parsed("127.0.0.1:53").as_deref(), Some("127.0.0.1:53"));
+        assert_eq!(parsed("localhost:53").as_deref(), Some("127.0.0.1:53"));
+        assert_eq!(parsed("nonsense"), None);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnFailure, ConnMeta, ConnRecord, ConnStep,
     EndReason, FlowMeta, InboundInfo, InboundKind, Network, Stream,
 };
+use concord_dns::UpstreamLookup;
 use concord_group::Touch;
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -21,6 +22,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::future::FutureExt as _;
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
+use crate::dns_upstream::{upstream_target, wants_address};
 use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::intercept::Offer;
 use crate::route::{Decision, route};
@@ -308,6 +310,16 @@ pub(crate) async fn dial_decided(
     decision: Decision,
 ) -> Result<(BoxStream, Decision), FailedDial> {
     let dst = stream_target(runtime, flow, &decision);
+    dial_to(inner, runtime, flow, decision, dst).await
+}
+
+async fn dial_to(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+    decision: Decision,
+    dst: Address,
+) -> Result<(BoxStream, Decision), FailedDial> {
     flow.timing.mark(ConnStep::DialStart);
     let (dialed, queries) = traced(async {
         if decision.smart {
@@ -454,10 +466,13 @@ pub(crate) struct Own<'a> {
     pub proxy: Option<&'a str>,
     pub mesh_use: MeshUse,
     pub live: LiveOptions,
+    /// Set for a DNS upstream's connection, the one kind that may be given an address for its
+    /// name.
+    pub lookup: Option<&'a dyn UpstreamLookup>,
 }
 
 impl Own<'_> {
-    fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
+    pub(crate) fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
         let mut flow = inner_flow(self.target, network, self.proxy);
         flow.mesh_use = self.mesh_use;
         pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
@@ -473,7 +488,25 @@ pub(crate) async fn dial_inner(
     own: Own<'_>,
 ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
     let mut flow = own.flow(Network::Tcp, runtime)?;
-    let (remote, decision) = dial_traced(inner, runtime, &mut flow, &own.live)
+    let mut decision = route_traced(runtime, &mut flow, &own.live).await?;
+    if let Some(lookup) = own.lookup
+        && wants_address(runtime, &flow, &decision)
+    {
+        // Routed afresh, so that a group picks by the address as mihomo's does
+        // (`tunnel/dns_dialer.go`).
+        let address = lookup.lookup(own.target).await?;
+        let aimed = Own {
+            target: &address,
+            ..own
+        };
+        flow = aimed.flow(Network::Tcp, runtime)?;
+        decision = route_traced(runtime, &mut flow, &own.live).await?;
+    }
+    let dst = match own.lookup {
+        Some(_) => upstream_target(runtime, &mut flow, &decision),
+        None => stream_target(runtime, &mut flow, &decision),
+    };
+    let (remote, decision) = dial_to(inner, runtime, &mut flow, decision, dst)
         .await
         .map_err(|failed| failed.error)?;
     tracing::info!("{}", decision.match_text(&flow, &own.live));

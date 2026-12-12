@@ -177,6 +177,8 @@ impl ControlService for Mock {
                     code: None,
                     path: "x".into(),
                     message: "y".repeat(10_000),
+                    key: None,
+                    subject: None,
                 };
                 2
             ],
@@ -214,6 +216,20 @@ impl ControlService for Mock {
                 connections: vec![],
             }),
             self.subscription(&self.deltas),
+        ))
+    }
+
+    async fn proxy_watch(
+        &self,
+        _params: ProxyWatchParams,
+    ) -> Result<Subscription<ProxyGroups, ProxyDelta>, ApiError> {
+        Ok(Subscription::new(
+            Some(ProxyGroups {
+                order: vec![],
+                groups: vec![],
+                nodes: vec![],
+            }),
+            futures_util::stream::pending().boxed(),
         ))
     }
 }
@@ -648,6 +664,24 @@ async fn a_subscription_answers_with_sub_and_snapshot_then_numbered_batches() {
     let second = client.event().await;
     assert_eq!(second["params"]["seq"], 2);
     assert_eq!(second["params"]["data"][0]["up"], 6);
+}
+
+#[tokio::test]
+async fn the_proxy_watch_answer_starts_with_the_bytes_the_host_matches() {
+    let (mut client, _, _) = ready(Mock::default()).await;
+    let id = client.request("proxy.watch", json!({"credit": 0})).await;
+
+    let answer = timeout(Duration::from_secs(5), client.channel.recv())
+        .await
+        .expect("no answer arrived")
+        .unwrap();
+
+    let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sub":1,"snapshot":"#);
+    assert!(
+        answer.starts_with(head.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
 }
 
 #[tokio::test]

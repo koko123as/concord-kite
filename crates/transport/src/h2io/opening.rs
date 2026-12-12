@@ -53,12 +53,13 @@ impl H2Body {
     /// A CONNECT stream and the task that owns its open, to spawn, as sing-mux's h2mux runs its
     /// request (`h2mux.go:203-235`): the response must arrive before `deadline`'s timer fires and
     /// pass `check` whether or not anything reads or writes, or the stream is reset and both halves
-    /// get the failure.
+    /// get the failure. `timed_out` runs first when it is the deadline that failed it.
     pub(crate) fn opening(
         send: SendStream<Bytes>,
         response: ResponseFuture,
         deadline: Instant,
         check: ResponseCheck,
+        timed_out: impl FnOnce() + Send + 'static,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (opened, body) = oneshot::channel();
         let (abandon, abandoned) = oneshot::channel();
@@ -83,7 +84,10 @@ impl H2Body {
                         check(&head).map(|()| body)
                     }
                     Some(Err(err)) => Err(h2_io_error(err)),
-                    None => Err(open_timed_out("response")),
+                    None => {
+                        timed_out();
+                        Err(open_timed_out("response"))
+                    }
                 },
             };
             owner.settle(outcome);

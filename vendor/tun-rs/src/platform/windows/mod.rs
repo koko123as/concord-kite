@@ -18,3 +18,6 @@ mod tun;
 pub use interrupt::InterruptEvent;
 
 pub use device::DeviceImpl;
+// Concord: for the async wrapper's wintun read wait.
+#[cfg(feature = "async_tokio")]
+pub(crate) use tun::TunDevice;

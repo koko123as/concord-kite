@@ -1,44 +1,32 @@
-//! Holds MITM and module sources, tests and fixtures to names nobody owns. A host in a tracked file
-//! whose path has `mitm` or `module` in it must be a reserved name (`a.test`, `example.com`) unless
-//! `xtask/mitm-hosts.txt` lists the path, the host and the reason; in Rust only string literals and
-//! comments are read. The marks published third-party modules carry and the notices that come with
-//! them (`SOURCES.md`, `LICENSE-*` under test data) fail anywhere in that scope.
+//! Keeps published third-party modules out of the repository. The marks their headers carry fail in
+//! every tracked file, its name included, and in commit messages, and so does a link to a module or
+//! script file, or to a repository's raw file, unless `xtask/mitm-links.txt` lists its prefix.
+//! `vendor/` apart from the project's own `PATCHES.md`, the content of files that are not UTF-8
+//! (binary data), the CA bundle, and this file and `module_marks.rs`, which spell both out, are not
+//! read.
+//!
+//! MITM and module sources, tests and fixtures, the tracked files whose path has `mitm` or `module`
+//! in it, are also held to names nobody owns: a host there must be a reserved name (`a.test`,
+//! `example.com`) unless `xtask/mitm-hosts.txt` lists the path, the host and the reason (in Rust only
+//! string literals and comments are read), and their test data carries no third-party notice
+//! (`SOURCES.md`, `LICENSE-*`).
 
 use std::path::Path;
 
+use crate::module_marks::{ALLOWED_LINKS, LINK_RULE, MARK_RULE, is_reserved, marks, module_links};
 use crate::public_tree::tracked;
 
-const SELF: &str = "xtask/src/mitm_fixtures.rs";
+const SPELLED_OUT: &[&str] = &["xtask/src/mitm_fixtures.rs", "xtask/src/module_marks.rs"];
+/// Tracked empty; a release build downloads Mozilla's bundle, links and all, over it.
+const CA_BUNDLE: &str = "assets/ca-certificates.crt";
 const ALLOW_FILE: &str = "xtask/mitm-hosts.txt";
+const LINK_FILE: &str = "xtask/mitm-links.txt";
 
 const TLDS: &[&str] = &[
     "com", "net", "org", "cn", "io", "tv", "me", "co", "cc", "info", "biz", "app", "dev", "xyz",
     "top", "site", "online", "jp", "hk", "tw", "kr", "uk", "de", "ru", "fr", "sg", "us", "ca",
     "au", "im", "gg", "link", "cloud", "fun", "live", "shop", "club", "tech", "store", "ws", "la",
     "edu", "gov", "asia", "pro", "ink", "work", "art", "wang", "ltd", "xin", "eu",
-];
-const RESERVED_TLDS: &[&str] = &["test", "example", "invalid", "localhost", "local"];
-const RESERVED_DOMAINS: &[&str] = &["example.com", "example.net", "example.org"];
-
-/// Authors and channels the headers of published third-party modules carry.
-const MARKERS: &[&str] = &[
-    "fmz200",
-    "chavyleung",
-    "zirawell",
-    "kokoryh",
-    "luestr",
-    "app2smile",
-    "maasea",
-    "keywos",
-    "blackmatrix7",
-    "ifflagged",
-    "ddgksf2013",
-    "lodepuly",
-    "wool_scripts",
-    "tg-channel",
-    "tg-group",
-    "可莉",
-    "奶思",
 ];
 
 struct Allowed {
@@ -47,11 +35,18 @@ struct Allowed {
 }
 
 fn is_scoped(path: &str) -> bool {
-    !path.starts_with("vendor/")
+    path != ALLOW_FILE
+        && path != LINK_FILE
         && path.split('/').any(|part| {
             let part = part.to_ascii_lowercase();
             part.contains("mitm") || part.contains("module")
         })
+}
+
+fn is_read(path: &str) -> bool {
+    path != CA_BUNDLE
+        && !SPELLED_OUT.contains(&path)
+        && (!path.starts_with("vendor/") || path == "vendor/PATCHES.md")
 }
 
 fn is_notice(path: &str) -> bool {
@@ -222,14 +217,6 @@ fn hosts_in(text: &str) -> Vec<String> {
     hosts
 }
 
-fn is_reserved(host: &str) -> bool {
-    let tld = host.rsplit('.').next().unwrap_or(host);
-    RESERVED_TLDS.contains(&tld)
-        || RESERVED_DOMAINS
-            .iter()
-            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-}
-
 fn passes(host: &str, path: &str, allowed: &[Allowed]) -> bool {
     is_reserved(host)
         || allowed.iter().any(|entry| {
@@ -239,6 +226,22 @@ fn passes(host: &str, path: &str, allowed: &[Allowed]) -> bool {
 }
 
 fn file_problems(path: &str, source: &str, allowed: &[Allowed]) -> Vec<String> {
+    let mut problems: Vec<String> = marks(source)
+        .into_iter()
+        .map(|(line, marker)| {
+            format!("{path}:{line}: `{marker}` marks a published third-party module; {MARK_RULE}")
+        })
+        .collect();
+    problems.extend(module_links(source).into_iter().map(|(line, url)| {
+        format!("{path}:{line}: `{url}` links a module or script; {LINK_RULE}")
+    }));
+    if is_scoped(path) {
+        problems.extend(host_problems(path, source, allowed));
+    }
+    problems
+}
+
+fn host_problems(path: &str, source: &str, allowed: &[Allowed]) -> Vec<String> {
     let mut problems = Vec::new();
     let texts = if path.ends_with(".rs") {
         rust_texts(source)
@@ -259,13 +262,43 @@ fn file_problems(path: &str, source: &str, allowed: &[Allowed]) -> Vec<String> {
             }
         }
     }
-    let lower = source.to_lowercase();
-    for marker in MARKERS {
-        if let Some(at) = lower.find(marker) {
+    problems
+}
+
+/// `read` returns `None` for a file that is not text.
+fn scan(
+    paths: impl IntoIterator<Item = String>,
+    read: impl Fn(&str) -> Option<String>,
+    allowed: &[Allowed],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut held = Vec::new();
+    for path in paths {
+        if !is_read(&path) {
+            continue;
+        }
+        problems.extend(marks(&path).into_iter().map(|(_, marker)| {
+            format!(
+                "{path}: the name has `{marker}`, a published third-party module's; {MARK_RULE}"
+            )
+        }));
+        if is_scoped(&path) && is_notice(&path) {
+            problems.push(format!("{path}: test data carries no third-party notices"));
+            continue;
+        }
+        let Some(source) = read(&path) else {
+            continue;
+        };
+        problems.extend(file_problems(&path, &source, allowed));
+        if is_scoped(&path) {
+            held.push(path);
+        }
+    }
+    for entry in allowed {
+        if !held.contains(&entry.path) {
             problems.push(format!(
-                "{path}:{}: `{marker}` marks a published third-party module; write a neutral \
-                 sample instead",
-                lower[..at].matches('\n').count() + 1
+                "{ALLOW_FILE} names {}, which the check does not read",
+                entry.path
             ));
         }
     }
@@ -276,30 +309,8 @@ fn check(root: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(root.join(ALLOW_FILE))
         .map_err(|err| format!("{ALLOW_FILE}: {err}"))?;
     let allowed = read_allowed(&text)?;
-    let mut problems = Vec::new();
-    let mut read = Vec::new();
-    for path in tracked(root) {
-        if path == SELF || path == ALLOW_FILE || !is_scoped(&path) {
-            continue;
-        }
-        if is_notice(&path) {
-            problems.push(format!("{path}: test data carries no third-party notices"));
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(root.join(&path)) else {
-            continue;
-        };
-        problems.extend(file_problems(&path, &source, &allowed));
-        read.push(path);
-    }
-    for entry in &allowed {
-        if !read.contains(&entry.path) {
-            problems.push(format!(
-                "{ALLOW_FILE} names {}, which the check does not read",
-                entry.path
-            ));
-        }
-    }
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    let problems = scan(tracked(root), read, &allowed);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -316,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn mitm_sources_and_fixtures_hold_only_reserved_hosts() {
+    fn the_tracked_tree_carries_no_published_module() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         if let Err(problems) = check(&root) {
             panic!("{problems}");
@@ -348,7 +359,7 @@ mod tests {
             problems(r#"let a = "^https:\\/\\/api\\.real\\.cn";"#).len(),
             1
         );
-        assert_eq!(problems("// from https://raw.real.io/x.sgmodule").len(), 1);
+        assert_eq!(problems("// from https://raw.real.io/x").len(), 1);
         assert_eq!(
             problems(r#"let a = "always-real-ip = *.srv.real.net";"#).len(),
             1
@@ -375,6 +386,141 @@ mod tests {
         assert!(is_notice("crates/config/tests/data/modules/LICENSE-x"));
         assert!(is_notice("crates/config/tests/data/modules/SOURCES.md"));
         assert!(is_scoped("crates/config/tests/data/modules/x.sgmodule"));
-        assert!(!is_scoped("vendor/mitm/x.rs"));
+        assert!(!is_read("vendor/mitm/x.rs"));
+    }
+
+    #[test]
+    fn a_module_link_is_reported_in_any_file() {
+        for url in [
+            "https://real.io/a/x.sgmodule",
+            "https://real.io/x.plugin?v=2",
+            "http://real.io/x.snippet#top",
+            "https://real.io/x.conf",
+            "https://real.io/X.StOverride",
+            "https://real.io:8443/x.js",
+            "https://real.io:abc/x.js",
+            "https://real.io:{port}/x.js",
+            "https://raw.githubusercontent.com/someone/repo/main/x",
+            "https://raw.githubusercontent.com./someone/repo/main/x",
+            "https://github.com/someone/repo/raw/main/x",
+        ] {
+            for line in [
+                url.to_string(),
+                format!("[x]({url})."),
+                format!("装 <{url}>，或 `surge:///install-module?url={url}`"),
+                format!("https://a.test/add?url={url}"),
+            ] {
+                let found = file_problems("docs/usage.md", &line, &[]);
+                assert!(!found.is_empty(), "{line}");
+                assert!(
+                    found.iter().all(|p| p.contains("links a module")),
+                    "{line}: {found:?}"
+                );
+            }
+        }
+        for path in ["crates/dns/src/lib.rs", ".github/workflows/ci.yml", "a.txt"] {
+            let found = file_problems(path, "https://real.io/x.sgmodule", &[]);
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_module_link_is_reported_when_text_follows_the_file_name() {
+        for line in [
+            "script-path=https://real.io/x.js,requires-body=true",
+            "surge:///install-module?url=https://real.io/x.sgmodule&name=a",
+            "[https://real.io/x.sgmodule](https://a.test/p)",
+            "https://real.io/x.js;a",
+            "https://real.io/x.js)and",
+            r#""script-path=https://real.io/x.js\n""#,
+            r#"\"https://real.io/x.js\""#,
+            r"https://real\.io/x\.js",
+        ] {
+            assert_eq!(module_links(line).len(), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn other_links_and_listed_references_pass() {
+        for url in [
+            "https://a.test/x.sgmodule",
+            "https://a.test./x.js",
+            "https://cdn.example.com/s.js",
+            "http://127.0.0.1:1/s.js",
+            "http://[::1]:8/s.js",
+            r"pattern=https://a\.test,script-path=https://cdn.test/s.js",
+            r"pattern=https://example\.com/b,script-path=https://example.com/s.js",
+            "[https://a.test](https://a.test/x.js)",
+            "https://real.io,https://a.test/x.js",
+            "https://real.io/manual.html",
+            "https://real.io/x.json",
+            "https://real.io/a.js/readme",
+            "https://real.conf",
+            "https://github.com/someone/repo",
+            "https://github.com/someone/repo/blob/main/raw/x",
+            "https://raw.githubusercontent.com/crossutility/Quantumult-X/master/sample.conf",
+            "https://github.com/crossutility/Quantumult-X/raw/master/sample.conf",
+            "https://manual.nssurge.com/scripting/sample.js",
+        ] {
+            assert_eq!(module_links(url), [], "{url}");
+        }
+    }
+
+    #[test]
+    fn the_scan_reads_names_and_the_patch_notes_but_no_upstream_source_or_ca_bundle() {
+        let paths = [
+            "docs/fmz200/a.txt",
+            "assets/FMZ200.png",
+            "vendor/PATCHES.md",
+            "vendor/quinn/src/lib.rs",
+            "xtask/src/module_marks.rs",
+            CA_BUNDLE,
+        ];
+        let read = |path: &str| match path {
+            "assets/FMZ200.png" => None,
+            "docs/fmz200/a.txt" => Some("neutral".to_string()),
+            _ => Some("by fmz200".to_string()),
+        };
+        let found = scan(paths.map(String::from), read, &[]);
+        let at: Vec<&str> = found
+            .iter()
+            .filter_map(|problem| problem.split(": ").next())
+            .collect();
+        assert_eq!(
+            at,
+            [
+                "docs/fmz200/a.txt",
+                "assets/FMZ200.png",
+                "vendor/PATCHES.md:1"
+            ],
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn each_listed_link_gives_its_reason() {
+        for line in ALLOWED_LINKS.lines().filter(|l| !l.starts_with('#')) {
+            let (prefix, why) = line.split_once(" # ").expect(line);
+            assert!(
+                prefix.starts_with("https://") && prefix.ends_with('/'),
+                "{line}"
+            );
+            assert!(!why.trim().is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_mark_is_reported_in_any_file_and_a_real_host_only_in_the_mitm_ones() {
+        let source = "see https://real.com\nby FMZ200\n";
+        for path in ["README.md", ".agents/rules.md", "crates/dns/src/lib.rs"] {
+            assert!(is_read(path), "{path}");
+            let found = file_problems(path, source, &[]);
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            assert!(
+                found[0].starts_with(&format!("{path}:2: `fmz200`")),
+                "{path}: {found:?}"
+            );
+        }
+        assert_eq!(file_problems("docs/mitm.md", source, &[]).len(), 2);
     }
 }

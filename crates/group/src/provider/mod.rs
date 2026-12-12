@@ -12,11 +12,13 @@ use concord_common::backoff::provider_backoff as backoff;
 use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
+use concord_config::LoadReport;
 use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
 use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
 pub use info::SubscriptionInfo;
+use nodes::Content;
 pub use nodes::ProviderNodes;
 pub(crate) use schedule::run;
 
@@ -120,27 +122,33 @@ pub(crate) fn items_from_maps(
     factory: &dyn NodeFactory,
     provider: &Arc<str>,
     maps: Vec<Map<String, Value>>,
-) -> Result<Vec<Item>, String> {
+) -> Result<Content, String> {
     let selected = def.select_proxies(maps).map_err(|err| err.to_string())?;
     let mut items = Vec::with_capacity(selected.len());
+    let mut report = LoadReport::default();
     for (index, map) in selected.iter().enumerate() {
-        match factory
-            .build_map(map)
-            .map_err(|err| format!("proxy {index} error: {err}"))?
-        {
+        let built = factory
+            .build_map(map, &mut |def| {
+                report.provider_node_options(provider, index, def);
+            })
+            .map_err(|err| format!("proxy {index} error: {err}"))?;
+        match built {
             Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::new(
                 outbound,
                 Some(provider.clone()),
             )))),
-            Built::Quarantined { name, kind, reason } => items.push(Item::Ghost(Arc::new(Ghost {
-                name: Arc::from(name),
-                kind: Arc::from(kind),
-                reason: Arc::from(reason),
-                provider: Some(provider.clone()),
-            }))),
+            Built::Quarantined { name, kind, reason } => {
+                report.quarantined_node(Some((provider, index)), &name, &reason);
+                items.push(Item::Ghost(Arc::new(Ghost {
+                    name: Arc::from(name),
+                    kind: Arc::from(kind),
+                    reason: Arc::from(reason),
+                    provider: Some(provider.clone()),
+                })));
+            }
         }
     }
-    Ok(items)
+    Ok(Content { items, report })
 }
 
 fn items_from_bytes(
@@ -149,7 +157,7 @@ fn items_from_bytes(
     provider: &Arc<str>,
     bytes: &[u8],
     decrypt_limit: u64,
-) -> Result<Vec<Item>, ProviderError> {
+) -> Result<Content, ProviderError> {
     let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
     let maps =
         parse_provider_content_bounded(bytes, key, decrypt_limit).map_err(ProviderError::Config)?;
@@ -162,7 +170,7 @@ fn parse_provider_source(
     factory: &dyn NodeFactory,
     name: &Arc<str>,
     limit: u64,
-) -> Result<Vec<Item>, ProviderError> {
+) -> Result<Content, ProviderError> {
     source
         .with_bytes(limit, |bytes| {
             items_from_bytes(def, factory, name, bytes, limit)
@@ -220,7 +228,7 @@ impl ProxyProvider {
         };
         let initial = if def.override_.expr || payload.is_empty() {
             // Loading emptied an inline one with a warning: its nodes must not run without the expressions.
-            Vec::new()
+            Content::default()
         } else {
             items_from_maps(def, shared.factory.as_ref(), &name, payload.clone()).map_err(fail)?
         };
@@ -396,7 +404,7 @@ impl ProxyProvider {
         }
     }
 
-    async fn parse_source(&self, source: Arc<Payload>) -> Result<Vec<Item>, ProviderError> {
+    async fn parse_source(&self, source: Arc<Payload>) -> Result<Content, ProviderError> {
         let (def, factory, name, limit) = (
             self.def.clone(),
             self.shared.factory.clone(),
@@ -407,10 +415,10 @@ impl ProxyProvider {
             .await?
     }
 
-    fn apply(&self, items: Vec<Item>) {
+    fn apply(&self, content: Content) {
         let version = self.nodes.load().version().wrapping_add(1);
         self.nodes
-            .store(Arc::new(ProviderNodes::new(version, items)));
+            .store(Arc::new(ProviderNodes::new(version, content)));
         if self.check.period().is_some() {
             self.check.kick();
         }
@@ -431,7 +439,7 @@ impl ProxyProvider {
     ) -> Result<Refresh, ProviderError> {
         let source = Arc::new(source);
         let digest = source.sha256();
-        let items = if *gate == Some(digest) {
+        let content = if *gate == Some(digest) {
             None
         } else {
             Some(self.parse_source(source.clone()).await?)
@@ -439,13 +447,13 @@ impl ProxyProvider {
         let mut gate = commit_cache(&self.name, gate, &self.shared.home, source)
             .await
             .map_err(ProviderError::from_io)?;
-        let refresh = match items {
+        let refresh = match content {
             None => {
                 self.state().updated_at = Some(SystemTime::now());
                 Refresh::Unchanged
             }
-            Some(items) => {
-                self.apply(items);
+            Some(content) => {
+                self.apply(content);
                 self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
                 Refresh::Updated
             }

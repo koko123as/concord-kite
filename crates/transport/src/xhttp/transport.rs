@@ -47,7 +47,6 @@ impl H2Transport {
                 scope,
             )
             .await
-            .map(|(sender, _)| sender)
     }
 
     fn request(req: &Built) -> io::Result<Request<()>> {

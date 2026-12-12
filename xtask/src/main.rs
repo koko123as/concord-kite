@@ -16,6 +16,7 @@ mod mihomo_keys;
 #[cfg(test)]
 mod mitm_fixtures;
 mod module_corpus;
+mod module_marks;
 mod public_suffix;
 #[cfg(test)]
 mod public_tree;

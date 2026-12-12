@@ -99,7 +99,6 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         runtime: None,
         events: Arc::new(concord_common::NullSink),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-        android: false,
     });
     mitm.generate_certificate().unwrap();
     mitm.set_running(true);
@@ -111,7 +110,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         let tasks = tasks.clone();
         async move {
             let def = concord_config::mitm::MitmDef::read(&raw);
-            let limits = concord_mitm::resolve_limits(def.limits, false).unwrap();
+            let limits = concord_mitm::resolve_limits(def.limits).unwrap();
             let prepared = mitm
                 .prepare(
                     concord_mitm::PrepareTarget::from_def(

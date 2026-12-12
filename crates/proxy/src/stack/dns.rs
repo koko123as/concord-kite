@@ -1,7 +1,7 @@
 use std::io;
 use std::net::IpAddr;
 
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 
 pub fn query(host: &str, rtype: RecordType) -> io::Result<(u16, Vec<u8>)> {
@@ -23,6 +23,7 @@ pub fn query(host: &str, rtype: RecordType) -> io::Result<(u16, Vec<u8>)> {
 
 pub struct Answer {
     pub ips: Vec<IpAddr>,
+    pub nxdomain: bool,
     pub(crate) ttl: u32,
     pub(crate) truncated: bool,
 }
@@ -34,6 +35,7 @@ pub fn parse(wire: &[u8], id: u16) -> Option<Answer> {
     }
     let mut answer = Answer {
         ips: Vec::new(),
+        nxdomain: message.metadata.response_code == ResponseCode::NXDomain,
         ttl: u32::MAX,
         truncated: message.metadata.truncation,
     };

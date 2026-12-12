@@ -1,4 +1,5 @@
 use super::*;
+use crate::lenient::scalar_text;
 
 pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<SmuxOpts>> {
     if f.raw("smux").is_some_and(|smux| !smux.is_object()) {
@@ -149,9 +150,80 @@ fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
     Ok(out)
 }
 
+/// Paths and headers can carry credentials, so no message quotes them.
+fn removed_ws_keys(f: &mut Fields<'_>, transport: &Transport) {
+    let ws = match transport {
+        Transport::Ws(ws) => Some(ws),
+        _ => None,
+    };
+    let asked = |key| {
+        f.raw(key)
+            .filter(|value| crate::raw::asks_for_something(value))
+    };
+    let (path, headers) = (asked("ws-path"), asked("ws-headers"));
+    let Some(ws) = ws else {
+        for (key, value) in [("ws-path", path), ("ws-headers", headers)] {
+            if value.is_some() {
+                f.note_skipped(key, "it was removed, and the node does not use ws");
+            }
+        }
+        return;
+    };
+    if let Some(old) = path {
+        let same = old
+            .as_str()
+            .is_some_and(|old| rooted(old) == rooted(&ws.path));
+        let why = if same {
+            "it was removed, and the path in effect is the same"
+        } else if ws.path.is_empty() {
+            "it was removed and ws-opts.path is not set, so the path is /"
+        } else {
+            "it was removed, and ws-opts.path takes effect and differs"
+        };
+        f.note_skipped("ws-path", why);
+    }
+    if let Some(old) = headers {
+        let same = old
+            .as_object()
+            .is_some_and(|old| has_headers(&ws.headers, old));
+        let why = if same {
+            "it was removed, and ws-opts.headers has all of it"
+        } else if ws.headers.is_empty() {
+            "it was removed and ws-opts.headers is not set"
+        } else {
+            "it was removed, and ws-opts.headers takes effect and differs"
+        };
+        f.note_skipped("ws-headers", why);
+    }
+}
+
+/// The request path mihomo sends (`transport/vmess/websocket.go`).
+fn rooted(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn has_headers(set: &IndexMap<String, String>, asked: &Map) -> bool {
+    asked.iter().all(|(name, value)| {
+        let value = match value {
+            Value::Array(items) => items.first().and_then(scalar_text),
+            other => scalar_text(other),
+        };
+        set.iter()
+            .any(|(have, text)| have.eq_ignore_ascii_case(name) && Some(text) == value.as_ref())
+    })
+}
+
 pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
-    f.ignore("ws-path", "it was removed; write ws-opts.path");
-    f.ignore("ws-headers", "it was removed; write ws-opts.headers");
+    let transport = network_transport(f, network, caps)?;
+    removed_ws_keys(f, &transport);
+    Ok(transport)
+}
+
+fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
     let network = network.to_ascii_lowercase();
     if T2_NETWORKS.contains(&network.as_str()) {
         return quarantine(format!("network '{network}' is not supported by this core"));

@@ -88,9 +88,10 @@ fn unavailable_congestion(kind: &ProxyKind) -> Option<&str> {
     name.eq_ignore_ascii_case("bbr3").then_some(name.as_str())
 }
 
-/// What the node's options say that the app should show, beyond what makes it unsupported.
-pub fn proxy_warnings(def: &ProxyDef) -> Vec<String> {
-    let mut out = def.ignored.clone();
+/// What the node's options say that the app should show, beyond the keys it ignores and what makes
+/// it unsupported.
+pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
+    let mut out = Vec::new();
     if let Some(name) = unavailable_congestion(&def.kind) {
         out.push(format!(
             "ip-stack.congestion-controller {name} is not available, so cubic runs instead"
@@ -171,7 +172,7 @@ mod tests {
             panic!("not a map")
         };
         match parse_proxy(&map, &Capabilities::full()).unwrap() {
-            ProxyParse::Ok(def) => proxy_warnings(&def),
+            ProxyParse::Ok(def) => proxy_notes(&def),
             ProxyParse::Quarantined { reason, .. } => panic!("{reason}"),
         }
     }

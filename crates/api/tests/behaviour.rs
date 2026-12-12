@@ -1125,6 +1125,42 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
     rig.finish().await;
 }
 
+async fn group_names_a_new_watch_lists(rig: &Rig) -> Vec<String> {
+    let watch = rig
+        .control
+        .proxy_watch(ProxyWatchParams::default())
+        .await
+        .unwrap();
+    let listing = watch.snapshot.as_ref().unwrap();
+    listing
+        .groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_watch_opened_once_an_apply_answers_lists_what_the_apply_left_running() {
+    let rig = Rig::new().await;
+    for name in ["first", "second"] {
+        rig.write_config(&format!(
+            "proxy-groups:\n  - {{name: {name}, type: select, proxies: [DIRECT]}}\n\
+             rules:\n  - MATCH,{name}\n"
+        ));
+        rig.apply().await.unwrap();
+
+        let listed = group_names_a_new_watch_lists(&rig).await;
+        assert!(listed.iter().any(|group| group == name), "{listed:?}");
+    }
+
+    rig.write_config("rules:\n  - NOT-A-RULE,x,DIRECT\n");
+    let error = rig.apply().await.unwrap_err();
+
+    assert!(rejected(&error), "{error:?}");
+    assert_eq!(group_names_a_new_watch_lists(&rig).await, ["GLOBAL"]);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_hands_the_host_settings_to_a_core_nobody_patched() {
     let rig = Rig::new().await;
@@ -3138,5 +3174,26 @@ async fn a_shutdown_whose_request_goes_away_leaves_the_next_lifetime_unconfigure
         .snapshot
         .unwrap();
     assert_eq!(status.state, EngineState::Initialized);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warning_says_which_key_and_which_node_it_is_about() {
+    let rig = Rig::new().await;
+    rig.write_config(
+        "proxies:\n  - {name: w, type: vmess, server: 127.0.0.1, port: 1, uuid: u, cipher: auto, network: ws, ws-path: /x}\n",
+    );
+    let warnings = rig.apply().await.unwrap().warnings;
+    let found = warnings
+        .iter()
+        .find(|warning| warning.code.as_deref() == Some("proxy_option"))
+        .unwrap();
+    assert_eq!(found.key.as_deref(), Some("ws-path"));
+    let subject = found.subject.as_ref().unwrap();
+    assert_eq!(
+        (subject.kind.as_str(), subject.name.as_str()),
+        ("node", "w")
+    );
+    assert!(found.message.starts_with("w: "), "{}", found.message);
     rig.finish().await;
 }

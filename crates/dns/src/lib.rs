@@ -30,7 +30,7 @@ mod trie;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
+pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 pub use engine::{Resolver, ResolverDeps};
 pub use fakeip::FakeIpPool;
 pub use hosts::{HostValue, Hosts};

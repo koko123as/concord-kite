@@ -241,8 +241,8 @@ pub struct RouteProgram {
     pub(crate) sub_rule_names: Box<[Box<str>]>,
     pub(crate) targets: Box<[Box<str>]>,
     pub(crate) rule_sets: Box<[(Arc<RuleSetHandle>, bool, bool)]>,
-    /// The classical sets among `rule_sets`, once each: only their contents can ask for the
-    /// HTTP request.
+    /// The sets among `rule_sets` that are or may turn out classical, once each: only their
+    /// contents can ask for the HTTP request.
     pub(crate) classical: Box<[Arc<RuleSetHandle>]>,
     pub(crate) demands: Demands,
     pub(crate) deferred_geo: Box<[GeoFile]>,

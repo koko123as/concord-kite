@@ -33,7 +33,7 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -94,7 +94,7 @@ windows-sys = "0.61"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 schemars = "1.2.3"
-age = { version = "0.11.5", features = ["armor"] }
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy-decrypt"] }
 granit-parser = { version = "=2.0.0", default-features = false, features = ["std", "error_messages"] }
 indexmap = { version = "2", features = ["serde"] }
 
@@ -106,6 +106,7 @@ regex-syntax = "0.8.11"
 maxminddb = "0.32"
 prost = "0.14.4"
 ruzstd = "0.9.1"
+simdutf8 = "0.1.5"
 
 # TLS and QUIC
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
@@ -312,7 +313,17 @@ opt-level = 3
 [profile.release.package.fancy-regex]
 opt-level = 3
 
+# Inflating is most of an `.mrs` load; 3 takes a 250k-range set from 14 to 7 ms (macOS arm64) for ~32 KiB.
+[profile.release.package.ruzstd]
+opt-level = 3
+
+# QuickJS runs the MITM scripts; 2 takes 30-40 % off their JSON and regex work on Android arm64
+# for ~320 KiB.
+[profile.release.package.rquickjs-sys]
+opt-level = 2
+
 [patch.crates-io]
+cpufeatures = { path = "vendor/cpufeatures" }
 gotatun = { path = "vendor/gotatun" }
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }

@@ -36,6 +36,19 @@ dto! {
         pub code: Option<String>,
         pub path: String,
         pub message: String,
+        /// The profile key the warning is about, the same wherever it was found, except a DNS
+        /// upstream's, which carries its index.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub key: Option<String>,
+        /// The node or listener it is about; `message` opens with its name and `: `.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subject: Option<WarningSubject>,
+    }
+
+    pub struct WarningSubject {
+        /// `node` or `listener`.
+        pub kind: String,
+        pub name: String,
     }
 
     /// Options every stream method accepts beside its own parameters.

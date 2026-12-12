@@ -13,11 +13,29 @@ pub(crate) fn yaml_items(buf: &[u8]) -> Result<impl Iterator<Item = Cow<'_, str>
         if !line.ends_with(b"\n") {
             return Err(RuleSetError::NoPayload);
         }
-        if is_head(String::from_utf8_lossy(line).trim()) {
+        if head_line(line) {
             break;
         }
     }
     Ok(lines.filter_map(item_in))
+}
+
+pub(crate) fn has_head(buf: &[u8]) -> bool {
+    buf.split_inclusive(|b| *b == b'\n')
+        .any(|line| line.ends_with(b"\n") && head_line(line))
+}
+
+fn head_line(line: &[u8]) -> bool {
+    // Spares the decoding of every line of a long list that has no head.
+    matches!(
+        line.trim_ascii_start().first(),
+        Some(b'p' | b'r' | b'"' | b'\'' | 0xEF)
+    ) && is_head(unmarked(&String::from_utf8_lossy(line)).trim())
+}
+
+/// A byte order mark is no part of the line it opens.
+pub(crate) fn unmarked(line: &str) -> &str {
+    line.strip_prefix('\u{feff}').unwrap_or(line)
 }
 
 fn item_in(line: &[u8]) -> Option<Cow<'_, str>> {
@@ -30,7 +48,7 @@ fn item_in(line: &[u8]) -> Option<Cow<'_, str>> {
 
 pub(crate) fn text_items(text: &str) -> impl Iterator<Item = &str> {
     text.split('\n')
-        .map(str::trim)
+        .map(|line| unmarked(line).trim())
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
 }
 

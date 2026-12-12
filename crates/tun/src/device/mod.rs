@@ -261,7 +261,14 @@ impl TunDevice {
         allow(unused_variables, reason = "offload is Linux-only")
     )]
     fn build(options: &TunOptions, offload: bool) -> io::Result<Self> {
-        let mut builder = tun_rs::DeviceBuilder::new().mtu(options.effective_mtu() as u16);
+        let mtu = options.effective_mtu() as u16;
+        #[cfg(not(windows))]
+        let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+        // Windows keeps an MTU per family and a system with IPv6 disabled gives the adapter no
+        // IPv6 interface, so that one is set only with an IPv6 address, as sing-tun `611d83b7`
+        // does (`tun_windows.go:155-164`).
+        #[cfg(windows)]
+        let mut builder = tun_rs::DeviceBuilder::new().mtu_v4(mtu);
         #[cfg(target_os = "linux")]
         let queues = concord_common::task::runtime_workers().unwrap_or_else(|| {
             std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
@@ -296,6 +303,10 @@ impl TunDevice {
             && let std::net::IpAddr::V6(addr) = first.addr()
         {
             builder = builder.ipv6(addr, first.len());
+            #[cfg(windows)]
+            {
+                builder = builder.mtu_v6(mtu);
+            }
         }
         let device = builder.build_async()?;
         for prefix in options.inet6_address.iter().skip(1) {
@@ -360,6 +371,17 @@ impl TunDevice {
     }
 
     fn wrap(inner: tun_rs::AsyncDevice) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let tuned = inner
+                .mtu()
+                .and_then(|mtu| concord_platform::utun_tune(inner.as_raw_fd(), usize::from(mtu)));
+            if let Err(err) = tuned {
+                tracing::warn!("utun pending-packet limit not set: {err}");
+            }
+        }
         #[cfg(not(target_os = "android"))]
         let (name, index) = (inner.name().unwrap_or_default(), inner.if_index().ok());
         #[cfg(target_os = "android")]

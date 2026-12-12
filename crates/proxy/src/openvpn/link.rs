@@ -189,7 +189,7 @@ impl Reader {
                 batch,
                 one,
             } => {
-                if UdpBatch::RECEIVES {
+                if UdpBatch::CARRIER_RECEIVES {
                     poll_fn(|cx| {
                         loop {
                             match socket.poll_recv_ready(cx) {

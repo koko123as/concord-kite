@@ -215,6 +215,34 @@ async fn doh3_and_doq_go_through_the_outbound_they_name_direct_included() {
 }
 
 #[tokio::test]
+async fn a_tcp_upstream_by_name_gives_an_outbound_that_needs_one_an_address() {
+    let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 2, 1)), Duration::ZERO).await;
+    for (url, port) in [
+        ("tcp://upstream.test", 53),
+        ("tls://upstream.test", 853),
+        ("https://upstream.test/dns-query", 443),
+    ] {
+        let address = Address::Socket(std::net::SocketAddr::from(([10, 0, 2, 1], port)));
+        for (via, target) in [
+            ("DIRECT", address),
+            ("node", Address::new("upstream.test", port)),
+        ] {
+            let dialer = UdpDialer::new(&["DIRECT", "node"]);
+            let mut cfg = config(&[format!("{url}#{via}")]);
+            cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+            let resolver = build_over(&cfg, &dialer);
+            lookup_v4(&resolver, "a.over.test").await.unwrap_err();
+            let connects = dialer.connects();
+            assert_eq!(
+                connects.first(),
+                Some(&(via.to_string(), target)),
+                "{url}#{via}: {connects:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn doq_through_an_outbound_without_udp_fails_with_its_error() {
     let quic = serve_quic(answer_with(Ipv4Addr::new(10, 0, 1, 3))).await;
     let dialer = Arc::new(NodeDialer {
@@ -317,6 +345,7 @@ impl crate::UpstreamDialer for Rejecting {
         &self,
         _via: &str,
         _target: &Address,
+        _lookup: &dyn crate::UpstreamLookup,
     ) -> std::io::Result<concord_common::BoxStream> {
         Err(concord_common::CoreError::Rejected("REJECT".into()).into())
     }

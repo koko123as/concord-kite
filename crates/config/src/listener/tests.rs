@@ -19,14 +19,25 @@ fn maps(items: Value) -> Vec<Map> {
 
 fn load(listeners: Value) -> (InboundDefs, LoadReport) {
     let mut report = LoadReport::default();
-    let defs = read(&maps(listeners), &[], "", "", &mut report).unwrap();
+    let defs = read(
+        &maps(listeners),
+        &[],
+        "",
+        "",
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap();
     (defs, report)
 }
 
 fn one(listener: Value) -> ListenerDef {
     let (defs, report) = load(json!([listener]));
     assert!(
-        report.warnings.iter().all(|w| w.code != "listener_skipped"),
+        report
+            .read(crate::Platform::TARGET)
+            .iter()
+            .all(|w| w.code() != "listener_skipped"),
         "{report:?}"
     );
     defs.listeners.into_iter().next().unwrap()
@@ -34,20 +45,27 @@ fn one(listener: Value) -> ListenerDef {
 
 fn error(listeners: Value) -> String {
     let mut report = LoadReport::default();
-    read(&maps(listeners), &[], "", "", &mut report)
-        .unwrap_err()
-        .to_string()
+    read(
+        &maps(listeners),
+        &[],
+        "",
+        "",
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap_err()
+    .to_string()
 }
 
 fn skipped(listener: Value) -> String {
     let (defs, report) = load(json!([listener]));
     assert!(defs.listeners.is_empty());
-    let warning = report
-        .warnings
+    let reported = report.read(crate::Platform::TARGET);
+    let warning = reported
         .iter()
-        .find(|w| w.code == "listener_skipped")
+        .find(|w| w.code() == "listener_skipped")
         .expect("a listener_skipped warning");
-    warning.message.clone()
+    warning.message().to_string()
 }
 
 #[test]
@@ -171,10 +189,10 @@ fn unsupported_security_tlsmirror_keeps_the_vmess_listener_closed() {
     )
     .unwrap();
     assert!(profile.inbounds.listeners.is_empty());
-    assert!(profile.report.warnings.iter().any(|warning| {
-        warning.code == "listener_skipped"
-            && warning.path == "listeners[0]"
-            && warning.message
+    assert!(profile.warnings().iter().any(|warning| {
+        warning.code() == "listener_skipped"
+            && warning.path() == "listeners[0]"
+            && warning.message()
                 == "vmess-test: option 'tlsmirror-config' is not supported by this core"
     }));
     let inactive = one(
@@ -200,10 +218,9 @@ fn unsupported_security_restls_zero_leaves_vmess_enabled() {
     ));
     assert!(
         profile
-            .report
-            .warnings
+            .warnings()
             .iter()
-            .all(|warning| warning.code != "listener_skipped")
+            .all(|warning| warning.code() != "listener_skipped")
     );
 }
 
@@ -228,12 +245,11 @@ fn unsupported_security_required_fields_and_invalid_shapes_stay_closed() {
         .map(|def| def.name.as_str())
         .collect();
     assert_eq!(names, ["good"]);
-    let skipped: Vec<_> = profile
-        .report
-        .warnings
+    let reported = profile.warnings();
+    let skipped: Vec<_> = reported
         .iter()
-        .filter(|warning| warning.code == "listener_skipped")
-        .map(|warning| warning.path.as_str())
+        .filter(|warning| warning.code() == "listener_skipped")
+        .map(|warning| warning.path())
         .collect();
     assert_eq!(
         skipped,
@@ -436,9 +452,9 @@ fn tls_needs_both_halves_and_client_auth_needs_a_certificate() {
     assert_eq!(defs.listeners.len(), 1);
     assert!(
         report
-            .warnings
+            .read(crate::Platform::TARGET)
             .iter()
-            .any(|w| w.message.contains("private-key"))
+            .any(|w| w.message().contains("private-key"))
     );
     let message = skipped(
         json!({"name": "v", "type": "vmess", "users": [{"uuid": "u"}],
@@ -495,9 +511,9 @@ fn tunnel_listeners_warn_on_unknown_networks() {
     );
     assert!(
         report
-            .warnings
+            .read(crate::Platform::TARGET)
             .iter()
-            .any(|w| w.message.contains("unknown network type sctp"))
+            .any(|w| w.message().contains("unknown network type sctp"))
     );
 }
 
@@ -509,6 +525,7 @@ fn ss_config_and_vmess_config_become_default_listeners() {
         &[json!("tcp,:6553,1.1.1.1:53")],
         "ss://2022-blake3-aes-256-gcm:vlmpIPSy+/w==@:23456,[::1]:23457",
         "vmess://1:9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68@:12345",
+        crate::Platform::TARGET,
         &mut report,
     )
     .unwrap();
@@ -535,9 +552,22 @@ fn ss_config_and_vmess_config_become_default_listeners() {
     assert_eq!(defs.tunnels.len(), 1);
     assert_eq!(ss.default_of, Some("ss-config"));
     let mut report = LoadReport::default();
-    let defs = read(&[], &[], "ss-no-at", "", &mut report).unwrap();
+    let defs = read(
+        &[],
+        &[],
+        "ss-no-at",
+        "",
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap();
     assert!(defs.listeners.is_empty());
-    assert!(report.warnings.iter().any(|w| w.path == "ss-config"));
+    assert!(
+        report
+            .read(crate::Platform::TARGET)
+            .iter()
+            .any(|w| w.path() == "ss-config")
+    );
 }
 
 #[test]
@@ -549,6 +579,7 @@ fn a_listener_left_unread_is_still_declared() {
         &[],
         "ss://aes-128-gcm:hunter2@nowhere",
         "vmess://1:hunter2@nowhere",
+        crate::Platform::TARGET,
         &mut report,
     )
     .unwrap();
@@ -577,6 +608,7 @@ fn a_default_listener_url_is_percent_decoded() {
         &[],
         "ss://aes-128-gcm:p%40ss%2Fw@:23456",
         "",
+        crate::Platform::TARGET,
         &mut report,
     )
     .unwrap();
@@ -585,7 +617,15 @@ fn a_default_listener_url_is_percent_decoded() {
     };
     assert_eq!(server.password, "p@ss/w");
     let mut report = LoadReport::default();
-    let defs = read(&[], &[], "ss://aes-128-gcm:p%zz@:23456", "", &mut report).unwrap();
+    let defs = read(
+        &[],
+        &[],
+        "ss://aes-128-gcm:p%zz@:23456",
+        "",
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap();
     assert!(defs.listeners.is_empty());
 }
 
@@ -599,6 +639,7 @@ fn a_listener_named_like_a_default_one_is_its_own() {
         &[],
         "",
         "vmess://1:9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68@:12345",
+        crate::Platform::TARGET,
         &mut report,
     )
     .unwrap();
@@ -609,7 +650,15 @@ fn a_listener_named_like_a_default_one_is_its_own() {
 #[test]
 fn a_tunnel_line_ending_in_an_empty_proxy_has_none() {
     let mut report = LoadReport::default();
-    let defs = read(&[], &[json!("tcp,:6553,1.1.1.1:53,")], "", "", &mut report).unwrap();
+    let defs = read(
+        &[],
+        &[json!("tcp,:6553,1.1.1.1:53,")],
+        "",
+        "",
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap();
     assert_eq!(defs.tunnels[0].proxy, None);
 }
 
@@ -671,9 +720,9 @@ fn a_hysteria2_listener_reads_users_rates_obfs_and_windows() {
     );
     assert!(
         !report
-            .warnings
+            .read(crate::Platform::TARGET)
             .iter()
-            .any(|w| w.message.contains("masquerade")),
+            .any(|w| w.message().contains("masquerade")),
         "{report:?}"
     );
 }
@@ -749,7 +798,12 @@ fn a_hysteria2_listener_reads_gecko_and_realm_opts_and_skips_invalid() {
 fn general(tuic: Value) -> (InboundDefs, LoadReport) {
     let mut report = LoadReport::default();
     let general = json!({ "tuic-server": tuic });
-    let defs = from_general(general.as_object().unwrap(), &mut report).unwrap();
+    let defs = from_general(
+        general.as_object().unwrap(),
+        crate::Platform::TARGET,
+        &mut report,
+    )
+    .unwrap();
     (defs, report)
 }
 
@@ -785,9 +839,9 @@ fn tuic_server_becomes_a_default_listener_on_each_address() {
     assert!(defs.listeners.is_empty());
     assert!(
         report
-            .warnings
+            .read(crate::Platform::TARGET)
             .iter()
-            .any(|w| w.code == "listener_skipped" && w.path == "tuic-server")
+            .any(|w| w.code() == "listener_skipped" && w.path() == "tuic-server")
     );
 }
 
@@ -806,9 +860,9 @@ fn tuic_rejects_invalid_user_uuid_in_listeners_and_default_tuic_server() {
         assert!(defs.listeners.is_empty(), "tuic-server accepted {bad:?}");
         assert!(
             report
-                .warnings
+                .read(crate::Platform::TARGET)
                 .iter()
-                .any(|w| w.code == "listener_skipped" && w.path == "tuic-server"),
+                .any(|w| w.code() == "listener_skipped" && w.path() == "tuic-server"),
             "tuic-server missing skip warning for {bad:?}"
         );
 
@@ -823,7 +877,15 @@ fn tuic_rejects_invalid_user_uuid_in_listeners_and_default_tuic_server() {
             .clone(),
         ];
         assert!(
-            read(&listeners, &[], "", "", &mut report).is_err(),
+            read(
+                &listeners,
+                &[],
+                "",
+                "",
+                crate::Platform::TARGET,
+                &mut report
+            )
+            .is_err(),
             "listeners[] accepted {bad:?}"
         );
     }
@@ -884,40 +946,42 @@ fn an_anytls_listener_without_a_security_layer_is_skipped() {
 
 #[test]
 fn mux_option_sets_padding_and_an_enabled_brutal() {
-    let vmess = |mux: Value| {
-        let def = one(json!({
+    let vmess = |mux: Value, platform| {
+        let listener = json!([{
             "name": "v", "type": "vmess", "port": 1, "users": [{"uuid": "u"}], "mux-option": mux
-        }));
-        match def.kind {
+        }]);
+        let mut report = LoadReport::default();
+        let defs = read(&maps(listener), &[], "", "", platform, &mut report).unwrap();
+        let mux = defs.listeners.into_iter().next().map(|def| match def.kind {
             ListenerKind::Vmess(server) => server.mux,
             other => panic!("{other:?}"),
-        }
+        });
+        (mux, report.read(platform))
     };
-    assert_eq!(vmess(json!({})), MuxServer::default());
-    assert_eq!(
-        vmess(json!({"padding": true, "brutal": {"enabled": false, "up": "10 Mbps"}})),
-        MuxServer {
-            padding: true,
-            brutal: None
-        }
-    );
+    let linux = crate::Platform::Linux;
+    assert_eq!(vmess(json!({}), linux).0, Some(MuxServer::default()));
+    let off = json!({"padding": true, "brutal": {"enabled": false, "up": "10 Mbps"}});
+    let padded = MuxServer {
+        padding: true,
+        brutal: None,
+    };
+    assert_eq!(vmess(off, linux).0, Some(padded));
     let brutal = json!({"brutal": {"enabled": true, "up": "10 Mbps", "down": "20 Mbps"}});
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-        assert_eq!(
-            vmess(brutal).brutal,
-            Some(MuxBrutal {
+    for platform in crate::Platform::ALL {
+        let (mux, reported) = vmess(brutal.clone(), platform);
+        if platform.linux_kernel() {
+            let rates = MuxBrutal {
                 up: "10 Mbps".into(),
-                down: "20 Mbps".into()
-            })
-        );
-    } else {
-        let reason = skipped(json!({
-            "name": "v", "type": "vmess", "port": 1, "users": [{"uuid": "u"}], "mux-option": brutal
-        }));
-        assert!(
-            reason.contains("TCP Brutal is only supported on Linux"),
-            "{reason}"
-        );
+                down: "20 Mbps".into(),
+            };
+            assert_eq!(mux.unwrap().brutal, Some(rates), "{platform:?}");
+        } else {
+            assert_eq!(mux, None, "{platform:?}");
+            assert_eq!(
+                reported[0].message(),
+                "v: TCP Brutal is only supported on Linux"
+            );
+        }
     }
 }
 
@@ -1391,9 +1455,9 @@ fn ech_key_is_read_on_tls_listeners_and_skipped_where_unsupported() {
     assert!(defs.listeners.is_empty());
     assert!(
         report
-            .warnings
+            .read(crate::Platform::TARGET)
             .iter()
-            .any(|w| w.code == "listener_skipped" && w.message.contains("ech-key")),
+            .any(|w| w.code() == "listener_skipped" && w.message().contains("ech-key")),
         "{report:?}"
     );
 }
@@ -1518,12 +1582,13 @@ fn xhttp_config_from_yaml_keeps_its_warnings_defaults_and_modes() {
     let warning = |xhttp: &str| {
         let profile = load(xhttp);
         assert!(profile.inbounds.listeners.is_empty(), "{xhttp}");
-        let warnings = profile.report.warnings;
-        warnings
-            .into_iter()
-            .find(|w| w.code == "listener_skipped")
+        profile
+            .warnings()
+            .iter()
+            .find(|w| w.code() == "listener_skipped")
             .unwrap()
-            .message
+            .message()
+            .to_string()
     };
     let read = |xhttp: &str| {
         let mut listeners = load(xhttp).inbounds.listeners;

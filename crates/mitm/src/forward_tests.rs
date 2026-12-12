@@ -30,7 +30,7 @@ async fn apply_off_runtime(
             limit: i64::try_from(max_bytes).unwrap(),
             rules,
             coding: crate::body::Coding::Identity,
-            jq_slots: crate::limits::ScriptPool::slots(2),
+            jq: crate::limits::JqGate::new(2, crate::limits::JQ_MEMORY),
         },
         &tasks,
         budget,
@@ -219,7 +219,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     // 3. Timeout abandons waiting only; the work keeps BOTH its BodyLease permits AND its
     //    jq_slots concurrency permit until the dedicated "mitm-jq" thread actually exits.
     let timeout_pool = crate::body_pool::BodyPool::new(1024);
-    let jq_slots = crate::limits::ScriptPool::slots(1);
+    let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
     let p = timeout_pool.try_acquire(512).unwrap();
     let held_content = Content::Plain(Bytes::from_static(b"{}"));
     let test_tasks = concord_common::Tasks::current(
@@ -232,7 +232,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         1024,
         BodyLease::from_permit(p),
         Duration::from_millis(1),
-        jq_slots.clone(),
+        jq.clone(),
         &test_tasks,
     )
     .await;
@@ -242,9 +242,13 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         "body permits must remain held while timed-out jq thread is still running"
     );
     assert_eq!(
-        jq_slots.active_count(),
+        jq.slots.active_count(),
         1,
         "timed-out jq job must keep occupying its jq_slots permit until thread exit"
+    );
+    assert!(
+        jq.memory.used() > 0,
+        "its parse tree stays charged until the thread exits"
     );
 
     // While the timed-out job still holds the sole jq slot, a second jq rewrite bypasses
@@ -256,7 +260,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         64,
         lease,
         Duration::from_millis(20),
-        jq_slots.clone(),
+        jq.clone(),
         &test_tasks,
     )
     .await;
@@ -266,7 +270,10 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     );
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while timeout_pool.available_permits() < 1024 || jq_slots.active_count() > 0 {
+        while timeout_pool.available_permits() < 1024
+            || jq.slots.active_count() > 0
+            || jq.memory.used() > 0
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -294,7 +301,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
             16 * 1024,
             BodyLease::from_permit(permit),
             Duration::from_secs(5),
-            jq_slots.clone(),
+            jq.clone(),
             &test_tasks,
         )
         .await
@@ -347,7 +354,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
-    let jq_slots = crate::limits::ScriptPool::slots(1);
+    let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
 
     // 1. Overflow: the raw permit stays with the body until it has been sent (while
     //    discarded expansion headroom is released immediately).
@@ -366,7 +373,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
             limit: 64,
             rules: rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]),
             coding: crate::body::Coding::Identity,
-            jq_slots: jq_slots.clone(),
+            jq: jq.clone(),
         },
         &tasks,
         Duration::from_secs(5),
@@ -407,7 +414,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
             limit: 1024,
             rules: rules(&[SLOW]),
             coding: crate::body::Coding::Identity,
-            jq_slots: jq_slots.clone(),
+            jq: jq.clone(),
         },
         &tasks,
         Duration::from_millis(5),
@@ -417,7 +424,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     assert!(!rewritten);
     assert!(matches!(tbody.state, BodyState::Sealed(_)));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while jq_slots.active_count() > 0 {
+        while jq.slots.active_count() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -456,7 +463,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
             limit: 256,
             rules: rules(&[r"http-response ^http:// no-match replacement"]),
             coding: crate::body::Coding::Identity,
-            jq_slots,
+            jq,
         },
         &tasks,
         Duration::from_secs(5),
@@ -508,7 +515,7 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
             1024,
             BodyLease::from_permit(permit),
             Duration::from_millis(5),
-            crate::limits::ScriptPool::slots(1),
+            crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
             &tasks,
         )
         .await;
@@ -575,7 +582,7 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
             limit: 128,
             rules: rules(&[r"http-response ^http:// beta BETA"]),
             coding: crate::body::Coding::Identity,
-            jq_slots: crate::limits::ScriptPool::slots(1),
+            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
         },
         &tasks,
         Duration::from_secs(5),
@@ -634,7 +641,7 @@ async fn an_unmatched_multiframe_body_gives_the_script_the_bytes_the_wire_carrie
             limit: 128,
             rules: rules(&[r"http-response ^http:// beta BETA"]),
             coding: crate::body::Coding::Identity,
-            jq_slots: crate::limits::ScriptPool::slots(1),
+            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
         },
         &tasks,
         Duration::from_secs(5),
@@ -671,4 +678,54 @@ fn body_lease_rejects_cross_pool_permit() {
     let pool_b = crate::body_pool::BodyPool::new(64);
     let mut lease = BodyLease::from_permit(pool_a.try_acquire(16).unwrap());
     lease.add_permit(pool_b.try_acquire(16).unwrap());
+}
+
+async fn first_field(
+    jq: &crate::limits::JqGate,
+    budget: Duration,
+) -> Option<(RewriteOutcome, BodyLease)> {
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    run_work_off_runtime(
+        Content::Plain(Bytes::from_static(br#"{"a":1}"#)),
+        rules(&[r"http-response-jq ^http:// '.a'"]),
+        64,
+        BodyLease::for_test(64),
+        budget,
+        jq.clone(),
+        &tasks,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_jq_rewrite_waits_for_room_for_its_parse_tree() {
+    let jq = crate::limits::JqGate::new(2, 1 << 20);
+    let all = jq.memory.try_acquire(1 << 20).unwrap();
+    assert!(
+        first_field(&jq, Duration::from_millis(20)).await.is_none(),
+        "with no room the body goes on as it came"
+    );
+    assert_eq!(jq.slots.active_count(), 0, "giving up frees the slot");
+
+    let waiting = first_field(&jq, Duration::from_secs(10));
+    tokio::pin!(waiting);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut waiting).await;
+    assert!(early.is_err(), "it must not start while there is no room");
+    drop(all);
+    assert!(matches!(
+        waiting.await,
+        Some((RewriteOutcome::Rewritten(_), _))
+    ));
+
+    let smaller_than_the_tree = crate::limits::JqGate::new(2, 16);
+    assert!(
+        matches!(
+            first_field(&smaller_than_the_tree, Duration::from_secs(10)).await,
+            Some((RewriteOutcome::Rewritten(_), _))
+        ),
+        "a tree larger than the whole quota runs alone"
+    );
 }

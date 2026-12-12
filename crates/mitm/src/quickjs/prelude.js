@@ -210,8 +210,14 @@
     return String(value);
   };
 
+  // The getter that stands for a text body's `bodyBytes` until the script reads or writes it.
+  let lazyBytes;
+  const untouched = (object) => lazyBytes !== undefined && Object.getOwnPropertyDescriptor(object, 'bodyBytes')?.get === lazyBytes;
+
   const bodyField = (object) => {
-    for (const name of ['body', 'bodyBytes']) {
+    // A script that hands `$response` itself to `$done` may have changed its `bodyBytes` alone.
+    const unchanged = input.body_bytes && object.body === messageBody && !untouched(object);
+    for (const name of unchanged ? ['bodyBytes', 'body'] : ['body', 'bodyBytes']) {
       const value = object[name];
       if (isNil(value)) continue;
       return bodyData(value);
@@ -407,6 +413,27 @@
   };
   global.$done = finish;
 
+  // Text is encoded only for a script that reads `bodyBytes`, as the copy counts against its memory.
+  const showBody = (message) => {
+    message.body = messageBody;
+    if (!input.body_bytes) return;
+    if (typeof messageBody !== 'string') {
+      message.bodyBytes = messageBody.buffer;
+      return;
+    }
+    const hold = (value) => {
+      Object.defineProperty(message, 'bodyBytes', { value, writable: true, enumerable: true, configurable: true });
+      return value;
+    };
+    lazyBytes = () => hold(native.utf8Encode(messageBody).buffer);
+    Object.defineProperty(message, 'bodyBytes', {
+      get: lazyBytes,
+      set: hold,
+      enumerable: true,
+      configurable: true,
+    });
+  };
+
   if (hasRequest) {
     const request = {
       url: input.request.url,
@@ -418,12 +445,12 @@
       request.scheme = input.request.scheme;
       request.path = input.request.path;
     }
-    if (messageBody !== undefined && !isResponse) request.body = messageBody;
+    if (messageBody !== undefined && !isResponse) showBody(request);
     global.$request = request;
   }
   if (isResponse && input.response) {
     const response = { status: input.response.status, statusCode: input.response.status, headers: shownHeaders(responseHeaders) };
-    if (messageBody !== undefined) response.body = messageBody;
+    if (messageBody !== undefined) showBody(response);
     if (responseTrailers !== undefined) response.trailers = shownHeaders(responseTrailers);
     global.$response = response;
   }

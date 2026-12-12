@@ -158,8 +158,9 @@ pub enum RuleSource {
 pub struct RuleProviderDef {
     pub name: String,
     pub source: RuleSource,
-    pub behavior: RuleBehavior,
-    pub format: RuleFormat,
+    /// `None` here and in `format` is Concord's own: it is read from the content.
+    pub behavior: Option<RuleBehavior>,
+    pub format: Option<RuleFormat>,
     pub interval: u32,
     /// `payload` of a file or http provider: its rules until a load succeeds.
     pub fallback: Vec<String>,
@@ -448,16 +449,16 @@ impl ProxyProviderDef {
 pub fn parse_rule_provider(name: &str, map: &Map) -> Result<RuleProviderDef> {
     let mut f = Fields::new(map, "", false);
     f.require("type");
-    f.require("behavior");
     let type_name = f.string("type")?;
     let behavior_text = f.string("behavior")?;
     let format_text = f.string("format")?;
     let interval = f.u32("interval")?;
     let path_in_bundle = f.string("path-in-bundle")?;
     let behavior = match behavior_text.as_str() {
-        "domain" => RuleBehavior::Domain,
-        "ipcidr" => RuleBehavior::IpCidr,
-        "classical" => RuleBehavior::Classical,
+        "" => None,
+        "domain" => Some(RuleBehavior::Domain),
+        "ipcidr" => Some(RuleBehavior::IpCidr),
+        "classical" => Some(RuleBehavior::Classical),
         other => {
             f.finish()?;
             return Err(ConfigError::new(format!(
@@ -466,10 +467,13 @@ pub fn parse_rule_provider(name: &str, map: &Map) -> Result<RuleProviderDef> {
         }
     };
     let format = match format_text.as_str() {
-        "" | "yaml" => RuleFormat::Yaml,
-        "text" => RuleFormat::Text,
-        "mrs" => RuleFormat::Mrs,
-        "domain-set" if behavior == RuleBehavior::Domain => RuleFormat::DomainSet,
+        "" => None,
+        "yaml" => Some(RuleFormat::Yaml),
+        "text" => Some(RuleFormat::Text),
+        "mrs" => Some(RuleFormat::Mrs),
+        "domain-set" if matches!(behavior, None | Some(RuleBehavior::Domain)) => {
+            Some(RuleFormat::DomainSet)
+        }
         "domain-set" => {
             return Err(ConfigError::new(
                 "the domain-set format needs the domain behavior",
@@ -531,7 +535,7 @@ pub fn parse_rule_providers(
         if !provider.path_in_bundle.is_empty()
             && !matches!(provider.source, RuleSource::Inline { .. })
         {
-            report.warn(
+            report.info(
                 "not_applied",
                 format!("rule-providers.{name}.path-in-bundle"),
                 "BundleMRS.7z is not read by this core; the provider loads from its path or url",
@@ -589,6 +593,15 @@ mod tests {
             Value::Object(map) => map,
             _ => Map::new(),
         }
+    }
+
+    #[test]
+    fn a_share_link_provider_keeps_its_nodes_with_non_utf8_lines() {
+        let body = b"trojan://a@x.example:443#one\n# \xb6\xa9\xd4\xc4\n\
+            trojan://b@y.example:443#\xb6\xa9\n";
+        let proxies = parse_provider_content_bounded(body, None, 1 << 20).unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies[1]["server"], "y.example");
     }
 
     #[test]
@@ -922,14 +935,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             (def.behavior, def.format),
-            (RuleBehavior::Domain, RuleFormat::Mrs)
+            (Some(RuleBehavior::Domain), Some(RuleFormat::Mrs))
         );
         let set = parse_rule_provider(
             "s",
             &map(json!({"type": "http", "url": "https://x", "behavior": "domain", "format": "domain-set"})),
         )
         .unwrap();
-        assert_eq!(set.format, RuleFormat::DomainSet);
+        assert_eq!(set.format, Some(RuleFormat::DomainSet));
         assert!(
             parse_rule_provider(
                 "s",
@@ -970,6 +983,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bundled.path_in_bundle, "geo/cn.mrs");
+        let bare = parse_rule_provider("u", &map(json!({"type": "file", "path": "a"}))).unwrap();
+        assert_eq!((bare.behavior, bare.format), (None, None));
+        let surge = parse_rule_provider(
+            "d",
+            &map(json!({"type": "file", "path": "a", "format": "domain-set"})),
+        )
+        .unwrap();
+        assert_eq!(surge.format, Some(RuleFormat::DomainSet));
     }
 
     #[test]

@@ -1,34 +1,57 @@
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::{BoxRead, Tasks};
+use concord_common::{BoxRead, BoxStream, Tasks};
+use h2::client::{SendRequest, SplitConnection};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::Instant;
+
+use super::{h2_io_error, handshake_split};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 const AT_RISK: Duration = Duration::from_secs(10);
 const HUNG: Duration = Duration::from_secs(10);
 
-/// Last time anything arrived on a connection, so a ping goes out only when it
-/// has been quiet.
+/// A client connection's liveness: when it last read, whether it is closing or has ended, and
+/// whether a stream reset on it still awaits a PING's answer.
 pub struct Activity {
     base: Instant,
     last_ms: AtomicU64,
     ended: AtomicBool,
     closing: AtomicBool,
     signal: tokio::sync::Notify,
+    reset_unanswered: AtomicBool,
+    reset: tokio::sync::Notify,
 }
 
 impl Activity {
-    pub fn new() -> Arc<Activity> {
+    pub(super) fn new() -> Arc<Activity> {
         Arc::new(Activity {
             base: Instant::now(),
             last_ms: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             signal: tokio::sync::Notify::new(),
+            reset_unanswered: AtomicBool::new(false),
+            reset: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Sends a PING for a reset stream, as x/net/http2 does for its `pendingResets`
+    /// (`transport.go:1670-1699`); the idle check alone gives up on a peer. Needs a connection
+    /// with a ping interval.
+    pub(crate) fn ping_for_reset(&self) {
+        self.reset_unanswered.store(true, Ordering::Relaxed);
+        self.reset.notify_one();
+    }
+
+    pub(crate) fn reset_unanswered(&self) -> bool {
+        self.reset_unanswered.load(Ordering::Relaxed)
     }
 
     pub fn ended(&self) -> bool {
@@ -60,7 +83,7 @@ impl Activity {
         }
     }
 
-    pub fn touch(&self) {
+    fn touch(&self) {
         let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_ms.store(ms, Ordering::Relaxed);
     }
@@ -86,19 +109,66 @@ impl Drop for EndOnDrop {
     }
 }
 
-pub fn spawn_connection(
+/// An h2 client connection run on `tasks`, kept alive as x/net/http2's `ReadIdleTimeout` of
+/// `ping_interval` does (`transport.go:916-929`, `:2221-2230`).
+pub async fn spawn_handshake(
+    builder: &h2::client::Builder,
+    io: BoxStream,
     tasks: &Tasks,
-    conn: h2::client::SplitConnection<BoxRead, Bytes>,
     ping_interval: Option<Duration>,
-    activity: Arc<Activity>,
-) {
+) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
+    let activity = Activity::new();
+    let ping_interval = ping_interval.filter(|interval| !interval.is_zero());
+    let (sender, conn) = match ping_interval {
+        Some(_) => stamped_handshake(builder, io, &activity).await?,
+        None => handshake_split(builder, io).await?,
+    };
+    let owned = activity.clone();
     tasks.spawn(async move {
-        let _end = EndOnDrop(activity.clone());
+        let _end = EndOnDrop(owned.clone());
         tokio::select! {
-            () = drive(conn, ping_interval, &activity) => {}
-            () = activity.closed() => {}
+            () = drive(conn, ping_interval, &owned) => {}
+            () = owned.closed() => {}
         }
     });
+    Ok((sender, activity))
+}
+
+/// Stamps `activity` on every socket read, so frames without DATA count too.
+pub(super) async fn stamped_handshake(
+    builder: &h2::client::Builder,
+    io: BoxStream,
+    activity: &Arc<Activity>,
+) -> io::Result<(SendRequest<Bytes>, SplitConnection<BoxRead, Bytes>)> {
+    let (read, write) = io.into_split();
+    let read: BoxRead = Box::new(ReadStamp {
+        io: read,
+        activity: activity.clone(),
+    });
+    builder
+        .handshake_split(read, write)
+        .await
+        .map_err(h2_io_error)
+}
+
+struct ReadStamp {
+    io: BoxRead,
+    activity: Arc<Activity>,
+}
+
+impl AsyncRead for ReadStamp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.touch();
+        }
+        read
+    }
 }
 
 /// Chromium's liveness check in place of periodic PINGs: a PING goes out only ahead of a
@@ -164,12 +234,12 @@ async fn drive_checked(conn: h2::client::SplitConnection<BoxRead, Bytes>, activi
 }
 
 async fn drive(
-    conn: h2::client::SplitConnection<BoxRead, Bytes>,
+    conn: SplitConnection<BoxRead, Bytes>,
     ping_interval: Option<Duration>,
     activity: &Activity,
 ) {
     let mut conn = Box::pin(conn);
-    let Some(interval) = ping_interval.filter(|d| !d.is_zero()) else {
+    let Some(interval) = ping_interval else {
         let _ = conn.await;
         return;
     };
@@ -177,21 +247,43 @@ async fn drive(
         let _ = conn.await;
         return;
     };
+    // h2 allows one PING in flight, so the idle check and a reset stream share it.
+    let mut in_flight = false;
+    let mut lost_at = None;
     loop {
+        let wake = lost_at.unwrap_or_else(|| activity.last_read() + interval);
         tokio::select! {
             _ = conn.as_mut() => return,
-            () = tokio::time::sleep(interval) => {}
+            pong = std::future::poll_fn(|cx| pings.poll_pong(cx)), if in_flight => {
+                if pong.is_err() {
+                    return;
+                }
+                (in_flight, lost_at) = (false, None);
+                activity.reset_unanswered.store(false, Ordering::Relaxed);
+                continue;
+            }
+            () = activity.reset.notified() => {
+                if in_flight || !activity.reset_unanswered() {
+                    continue;
+                }
+            }
+            () = tokio::time::sleep_until(wake) => {
+                if lost_at.is_some() {
+                    return;
+                }
+                let now = Instant::now();
+                if now < activity.last_read() + interval {
+                    continue;
+                }
+                lost_at = Some(now + PING_TIMEOUT);
+                if in_flight {
+                    continue;
+                }
+            }
         }
-        if activity.idle() < interval {
-            continue;
+        if pings.send_ping(h2::Ping::opaque()).is_err() {
+            return;
         }
-        let ping = tokio::time::timeout(PING_TIMEOUT, pings.ping(h2::Ping::opaque()));
-        tokio::select! {
-            _ = conn.as_mut() => return,
-            answered = ping => match answered {
-                Ok(Ok(_)) => activity.touch(),
-                _ => return,
-            },
-        }
+        in_flight = true;
     }
 }

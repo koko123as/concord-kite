@@ -91,6 +91,7 @@ These crates.io releases are copied into `vendor/` with changes and replace the 
 | Crate | Version | Licence |
 |---|---|---|
 | boring | 5.4.0 | Apache-2.0 |
+| cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | h2 | 0.4.20 | MIT |
 | mio | 1.2.4 | MIT |
 | quinn | 0.11.12 | MIT OR Apache-2.0 |

@@ -7,7 +7,7 @@ use std::time::Duration;
 use concord_common::{Network, ProcessInfo};
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::procnet;
+use super::procnet::{self, ProcNetEntry};
 
 const NETLINK_SOCK_DIAG: i32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -33,14 +33,7 @@ fn request(family: u8, protocol: u8, port: u16) -> Vec<u8> {
     message
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Diag {
-    local: SocketAddr,
-    uid: u32,
-    inode: u32,
-}
-
-fn parse_diag(data: &[u8]) -> Option<Diag> {
+fn parse_diag(data: &[u8]) -> Option<ProcNetEntry> {
     let data = data.get(..DIAG_MSG)?;
     let port = u16::from_be_bytes(data.get(4..6)?.try_into().ok()?);
     let ip = match *data.first()? {
@@ -48,10 +41,10 @@ fn parse_diag(data: &[u8]) -> Option<Diag> {
         10 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data.get(8..24)?).ok()?)),
         _ => return None,
     };
-    Some(Diag {
+    Some(ProcNetEntry {
         local: SocketAddr::new(ip, port),
         uid: u32::from_ne_bytes(data.get(64..68)?.try_into().ok()?),
-        inode: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
+        inode: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?).into(),
     })
 }
 
@@ -67,7 +60,7 @@ fn open_diag_socket() -> Option<Socket> {
     Some(socket)
 }
 
-fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
+fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<ProcNetEntry>> {
     let socket = open_diag_socket()?;
     (&socket).write_all(&request(family, protocol, port)).ok()?;
 
@@ -98,35 +91,16 @@ fn dump(protocol: u8, family: u8, port: u16) -> Option<Vec<Diag>> {
     }
 }
 
-fn sock_diag(network: Network, src: SocketAddr) -> Option<Diag> {
+fn sock_diag(network: Network, src: SocketAddr) -> Option<ProcNetEntry> {
     let protocol = match network {
         Network::Tcp => libc::IPPROTO_TCP as u8,
         Network::Udp => libc::IPPROTO_UDP as u8,
     };
     let families: &[u8] = if src.is_ipv4() { &[2, 10] } else { &[10] };
-    let wanted = src.ip();
-    let mut wildcard = None;
-    for &family in families {
-        for diag in dump(protocol, family, src.port()).unwrap_or_default() {
-            // A socket no process holds any more (TIME_WAIT, or closed and still finishing
-            // its handshake) reports inode 0 and may share its port with a live connection.
-            if diag.local.port() != src.port() || diag.inode == 0 {
-                continue;
-            }
-            let ip = diag.local.ip();
-            let same = match (ip, wanted) {
-                (IpAddr::V6(v6), IpAddr::V4(v4)) => v6.to_ipv4_mapped() == Some(v4),
-                _ => ip == wanted,
-            };
-            if same {
-                return Some(diag);
-            }
-            if ip.is_unspecified() && wildcard.is_none() {
-                wildcard = Some(diag);
-            }
-        }
-    }
-    wildcard
+    let entries = families
+        .iter()
+        .flat_map(|&family| dump(protocol, family, src.port()).unwrap_or_default());
+    procnet::select(entries.filter(procnet::held), src)
 }
 
 fn socket_holder(inode: u64, uid: u32) -> Option<String> {
@@ -165,15 +139,10 @@ pub fn find(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
 fn find_with(
     network: Network,
     src: SocketAddr,
-    diag: impl FnOnce(Network, SocketAddr) -> Option<Diag>,
+    diag: impl FnOnce(Network, SocketAddr) -> Option<ProcNetEntry>,
 ) -> Option<ProcessInfo> {
-    let (uid, inode) = match diag(network, src) {
-        Some(diag) => (diag.uid, u64::from(diag.inode)),
-        None => {
-            let entry = procnet::lookup(network, src)?;
-            (entry.uid, entry.inode)
-        }
-    };
+    let ProcNetEntry { uid, inode, .. } =
+        diag(network, src).or_else(|| procnet::lookup_held(network, src))?;
     let path = socket_holder(inode, uid)?;
     let name = Path::new(&path)
         .file_name()
@@ -211,7 +180,7 @@ mod tests {
         data[68..72].copy_from_slice(&4242u32.to_ne_bytes());
         assert_eq!(
             parse_diag(&data),
-            Some(Diag {
+            Some(ProcNetEntry {
                 local: "10.1.2.3:8080".parse().unwrap(),
                 uid: 1000,
                 inode: 4242

@@ -62,7 +62,11 @@ async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<St
         })
         .await
         .unwrap();
-    engine.warnings().into_iter().map(|w| w.path).collect()
+    engine
+        .warnings()
+        .iter()
+        .map(|w| w.path().to_string())
+        .collect()
 }
 
 /// What `config.read` gives a host, which the host writes back whole after a script.

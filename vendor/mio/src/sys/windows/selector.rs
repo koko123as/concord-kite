@@ -324,8 +324,9 @@ fn from_overlapped(ptr: *mut OVERLAPPED) -> Pin<Arc<Mutex<SockState>>> {
 //   duplicated socket, that address, and a packet that reaches this port. Concord creates every
 //   `ConnectEx` socket inside tokio and duplicates none, so this is accepted, not guarded
 //   (`vendor/PATCHES.md`).
-// - `01`, `CALLBACK_KEY`: the timer's wait packet and a pipe's self-posted event. We submit both
-//   ourselves, on a port nobody else posts to, and no handle is associated under this key.
+// - `01`, `CALLBACK_KEY`: the timer's wait packet, a `HandleWait`'s and a pipe's self-posted
+//   event. We submit all three ourselves, on a port nobody else posts to, and no handle is
+//   associated under this key.
 // - `11`, a pipe: the key is its `Inner` address plus the tag, `lpOverlapped` is one of that
 //   `Inner`'s connect, read or write slots (`named_pipe::owns`), and the `Inner` leaves the port
 //   before it is freed, or is never freed.

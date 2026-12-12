@@ -230,14 +230,14 @@ mod tests {
 
         let (again, generation) = started_slot(Some(file.clone()));
         let claims = again.scoped_claims();
-        let login = json!({"state": "NeedsLogin", "auth_url": "https://login.test/a"}).to_string();
+        let login = json!({"state": "NeedsLogin"}).to_string();
         let _ = again.apply(SlotEvent::Netmap {
             generation,
             json: &login,
             links: &[],
         });
         assert_eq!(claims.name("phone.tail.example"), NameClaim::No);
-        assert_eq!(again.snapshot().digest.auth_url, "https://login.test/a");
+        assert_eq!(again.snapshot().digest.state, "NeedsLogin");
         tokio::time::timeout(Duration::from_secs(2), async {
             while lock(&file.content).is_some() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

@@ -76,6 +76,12 @@ type node struct {
 	// effectiveDNS is the last DNS configuration installed on dns.Manager.
 	effectiveDNS atomic.Pointer[dns.Config]
 	backend      localBackend
+	logins       *loginTracker
+	exitSet      atomic.Pointer[string]
+	// authKey is the key the server was started with, retired or not; see authkey.go.
+	authKey string
+	// signingIn is set while the backend asks to log in without that key.
+	signingIn atomic.Bool
 }
 
 var (
@@ -181,8 +187,8 @@ func (n *node) prefs() *ipn.MaskedPrefs {
 		mp.RouteAllSet = true
 		changed = true
 	}
-	if n.cfg.ExitNode != "" {
-		if auto, ok := ipn.ParseAutoExitNodeString(n.cfg.ExitNode); ok {
+	if exit := n.wantedExitNode(); exit != "" {
+		if auto, ok := ipn.ParseAutoExitNodeString(exit); ok {
 			mp.AutoExitNode = auto
 			mp.AutoExitNodeSet = true
 			changed = true
@@ -199,11 +205,20 @@ func (n *node) prefs() *ipn.MaskedPrefs {
 	return &mp
 }
 
+// wantedExitNode is the last exit node set on the running node, else the configured one.
+func (n *node) wantedExitNode() string {
+	if set := n.exitSet.Load(); set != nil {
+		return *set
+	}
+	return n.cfg.ExitNode
+}
+
 func (n *node) exitNodeByIP() bool {
-	if n.cfg.ExitNode == "" {
+	exit := n.wantedExitNode()
+	if exit == "" {
 		return false
 	}
-	_, auto := ipn.ParseAutoExitNodeString(n.cfg.ExitNode)
+	_, auto := ipn.ParseAutoExitNodeString(exit)
 	return !auto
 }
 
@@ -214,6 +229,8 @@ type localBackend interface {
 	setExitNode(context.Context, string) error
 	setExitNodeIP(context.Context, string) error
 	logout(context.Context) error
+	login(ctx context.Context, asked bool) error
+	loginError() string
 	linkChanged()
 	dnsManager() (*dns.Manager, bool)
 	close()
@@ -311,39 +328,26 @@ type addrsEvent struct {
 	IPv6 string `json:"ipv6,omitempty"`
 }
 
-type notifyAction struct {
-	checkAddrs bool
-	startLogin bool
-}
-
 type addrsTracker struct {
-	cur        ipn.State
-	hadRunning bool
-	last       addrsEvent
+	cur  ipn.State
+	last addrsEvent
 }
 
+// onLoginURL forgets the addresses the host holds: it drops its stack for a login, so the
+// same ones have to be sent again.
 func (a *addrsTracker) onLoginURL() {
 	a.last = addrsEvent{}
-	a.hadRunning = false
 }
 
-func (a *addrsTracker) onNotify(state *ipn.State) notifyAction {
+// onNotify reports whether the node's addresses are worth reading.
+func (a *addrsTracker) onNotify(state *ipn.State) bool {
 	if state != nil {
 		a.cur = *state
 		if a.cur != ipn.Running {
 			a.last = addrsEvent{}
-			if a.hadRunning && a.cur == ipn.NeedsLogin {
-				a.hadRunning = false
-				return notifyAction{startLogin: true}
-			}
-			return notifyAction{}
 		}
 	}
-	if a.cur != ipn.Running {
-		return notifyAction{}
-	}
-	a.hadRunning = true
-	return notifyAction{checkAddrs: true}
+	return a.cur == ipn.Running
 }
 
 func (a *addrsTracker) onAddrs(v4, v6 netip.Addr) (addrsEvent, bool) {
@@ -363,19 +367,6 @@ func (a *addrsTracker) onAddrs(v4, v6 netip.Addr) (addrsEvent, bool) {
 	}
 	a.last = addrs
 	return addrs, true
-}
-
-func (n *node) startLoginInteractive(start func(context.Context) error) {
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
-		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
-		err := start(ctx)
-		cancel()
-		if err != nil && n.ctx.Err() == nil {
-			n.emit(C.CTS_EVENT_ERROR, "login: "+err.Error())
-		}
-	}()
 }
 
 func (n *node) finishStart(ok bool) {
@@ -454,23 +445,24 @@ func (n *node) run() {
 			}
 			return
 		}
+		// Before the state: a NeedsLogin that comes with its link must not ask for another.
 		if msg.BrowseToURL != nil && *msg.BrowseToURL != "" {
 			tracker.onLoginURL()
-			n.emit(C.CTS_EVENT_LOGIN_URL, *msg.BrowseToURL)
+			n.logins.onURL(*msg.BrowseToURL)
 		}
 		if msg.ErrMessage != nil {
 			n.emit(C.CTS_EVENT_ERROR, *msg.ErrMessage)
+			n.logins.onError(*msg.ErrMessage)
 		}
 		if msg.State != nil {
 			n.emit(C.CTS_EVENT_STATE, msg.State.String())
+			n.retireAuthKeyOnceIn(*msg.State)
+			n.logins.onState(*msg.State)
 		}
-		act := tracker.onNotify(msg.State)
-		if act.startLogin {
-			n.startLoginInteractive(lc.StartLoginInteractive)
-		}
-		if act.checkAddrs {
+		if tracker.onNotify(msg.State) {
 			v4, v6 := n.server.TailscaleIPs()
 			if addrs, emit := tracker.onAddrs(v4, v6); emit {
+				n.logins.onState(ipn.Running)
 				text, _ := json.Marshal(addrs)
 				n.emit(C.CTS_EVENT_ADDRS, string(text))
 			}
@@ -531,7 +523,9 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	if cfg.Via {
 		dial, listenPacket = n.via.dial, n.via.listenPacket
 	}
+	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
+		HostLogin:            true,
 		Dir:                  cfg.StateDir,
 		Hostname:             resolveHostname(cfg.Hostname),
 		AuthKey:              cfg.AuthKey,
@@ -541,6 +535,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		SystemDialer:         dial,
 		SystemPacketListener: listenPacket,
 		TailnetDial:          n.via.dialTailnet,
+		WithholdAuthKey:      n.withholdAuthKey,
 		ExtraRootCAs:         roots,
 		LookupHook:           n.lookupAddrs,
 		UserLogf: func(format string, args ...any) {
@@ -760,6 +755,7 @@ func cts_stop(h C.int64_t) {
 	n.tun.Close()
 	n.wg.Wait()
 	n.gate.close()
+	n.logins.wait()
 	n.tun.free()
 	debug.FreeOSMemory()
 }

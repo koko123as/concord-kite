@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::MuxSession;
 use crate::h2io::{
     Activity, H2Body, INITIAL_MAX_SEND_STREAMS, Incoming, STREAM_WINDOW, SafeSender, StreamGuard,
-    by_deadline, h2_io_error, handshake_split, open_timed_out, reserve_stream, spawn_connection,
+    by_deadline, h2_io_error, open_timed_out, reserve_stream, spawn_handshake,
 };
 use crate::server;
 
@@ -65,10 +65,8 @@ impl H2MuxSession {
     /// `open_timeout` bounds each stream's open, from asking for it to its response, as
     /// sing-mux's `TCPTimeout` does (`h2mux.go:215-223`).
     pub async fn new(io: BoxStream, tasks: &Tasks, open_timeout: Duration) -> io::Result<Self> {
-        let (sender, conn) = handshake_split(&client_builder(), io).await?;
-        let activity = Activity::new();
-        activity.touch();
-        spawn_connection(tasks, conn, Some(IDLE_TIMEOUT), activity.clone());
+        let (sender, activity) =
+            spawn_handshake(&client_builder(), io, tasks, Some(IDLE_TIMEOUT)).await?;
         Ok(H2MuxSession {
             sender: Mutex::new(SafeSender::new(sender)),
             activity,
@@ -104,10 +102,12 @@ impl MuxSession for H2MuxSession {
                 .ok_or_else(|| open_timed_out("stream"))?
                 .map_err(h2_io_error)?;
             let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
-            let (body, owner) = H2Body::opening(send, response, deadline, Box::new(only_ok));
+            let activity = self.activity.clone();
+            let unanswered = move || activity.ping_for_reset();
+            let (body, owner) =
+                H2Body::opening(send, response, deadline, Box::new(only_ok), unanswered);
             drop(self.tasks.spawn(owner));
-            let body = body.with_activity(self.activity.clone()).holding(guard);
-            Ok(Box::new(body) as BoxStream)
+            Ok(Box::new(body.holding(guard)) as BoxStream)
         })
     }
 
@@ -125,6 +125,10 @@ impl MuxSession for H2MuxSession {
 
     fn close(&self) {
         self.activity.close();
+    }
+
+    fn reset_unanswered(&self) -> bool {
+        self.activity.reset_unanswered()
     }
 
     fn can_take_new_request(&self) -> bool {
@@ -246,6 +250,21 @@ mod tests {
             .expect("the read outlived the open timeout")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_its_owner_drops_frees_its_slot_at_once() {
+        for answer in [Answer::Status(200), Answer::Nothing] {
+            let answered = matches!(answer, Answer::Status(_));
+            let session = session(answer).await;
+            let mut stream = session.open().await.unwrap();
+            if answered {
+                stream.read_exact(&mut [0u8; 1]).await.unwrap();
+            }
+            assert_eq!(session.streams(), 1);
+            drop(stream);
+            assert_eq!(session.streams(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

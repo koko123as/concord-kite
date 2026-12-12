@@ -7,7 +7,9 @@ use crate::mitm::module::{
     read_module,
 };
 use crate::mitm::modules::stored_name;
-use crate::mitm::{BodyActionDef, HeaderEditDef, MapLocalBody, ScriptKind, UrlAction};
+use crate::mitm::{
+    BodyActionDef, HeaderEditDef, MapLocalBody, ScriptBodyMode, ScriptKind, UrlAction,
+};
 
 fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let values: BTreeMap<String, String> = values
@@ -112,6 +114,7 @@ event-interaction https://cdn.test/i.js, enabled=false
         Some(r"\r\nUser-Agent: app")
     );
     assert!(scripts[0].requires_body && scripts[0].kind == ScriptKind::HttpResponse);
+    assert_eq!(scripts[0].body_mode, ScriptBodyMode::Quantumult);
     assert_eq!(
         (
             scripts[1].kind,

@@ -1,7 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use concord_config::LoadReport;
+
 use crate::node::{Ghost, Item, Leaf, Node};
+
+#[derive(Default)]
+pub(crate) struct Content {
+    pub items: Vec<Item>,
+    pub report: LoadReport,
+}
 
 /// What a provider holds right now. A new content gives a new value with the
 /// next version, so a reader never sees half of an update.
@@ -10,10 +18,12 @@ pub struct ProviderNodes {
     items: Vec<Item>,
     live: HashMap<Arc<str>, Arc<Leaf>>,
     ghosts: HashMap<Arc<str>, Arc<Ghost>>,
+    report: LoadReport,
 }
 
 impl ProviderNodes {
-    pub fn new(version: u32, items: Vec<Item>) -> Self {
+    pub(crate) fn new(version: u32, content: Content) -> Self {
+        let Content { items, report } = content;
         let mut live = HashMap::new();
         let mut ghosts = HashMap::new();
         for item in &items {
@@ -35,7 +45,12 @@ impl ProviderNodes {
             items,
             live,
             ghosts,
+            report,
         }
+    }
+
+    pub(crate) fn report(&self) -> &LoadReport {
+        &self.report
     }
 
     pub fn version(&self) -> u32 {

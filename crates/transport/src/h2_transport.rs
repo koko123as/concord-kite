@@ -4,9 +4,7 @@ use concord_common::{BoxStream, Tasks};
 use http::{Method, Request, Uri};
 use rand::RngExt;
 
-use crate::h2io::{
-    Activity, H2Body, Incoming, client_builder, h2_io_error, handshake_split, spawn_connection,
-};
+use crate::h2io::{H2Body, Incoming, client_builder, h2_io_error, spawn_handshake};
 
 #[derive(Clone, Debug, Default)]
 pub struct H2Options {
@@ -52,9 +50,7 @@ pub(crate) async fn connect(
         .body(())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let builder = client_builder();
-    let (sender, conn) = handshake_split(&builder, io).await?;
-    let activity = Activity::new();
-    spawn_connection(tasks, conn, None, activity);
+    let (sender, _) = spawn_handshake(&builder, io, tasks, None).await?;
     let mut sender = sender.ready().await.map_err(h2_io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
     Ok(Box::new(H2Body::new(send, Incoming::Response(response))))

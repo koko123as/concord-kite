@@ -446,15 +446,20 @@ target\release\concord-bench.exe run --mihomo mihomo.exe --core concord=concord:
 
 `--link` and `--tun` need Linux, so they are not available on Windows.
 
+Tests run as SYSTEM in the Windows VM can fail both bounds in `crates/platform/tests/timer_wake.rs` on an unchanged
+tree: the median 1 ms wait has read 8.0-9.1 ms against the 8 ms limit. Compare with the base before reading such a
+failure as a change's.
+
 In a Windows VM, protocols whose mihomo server paces itself with short timers are measured partly on how promptly
 Windows fires the server's timers, and that depends on the other processes, the core under test included. mieru over TCP
 sleeps 100 µs on the server after every 32 KiB it queues, and that sleep sets its per-session rate. The QUIC servers
 (tuic, hysteria2) wait for their pacer's 1 ms timer. A Go client keeps vCPU 0, where Windows expires timers, awake, and
 its own fine-grained timers wake the system more often. A client that parks idle threads does neither, so the same
 server fires the same timers later. In one run, the server's 100 µs sleep averaged 1.1 ms under the Go client and 2.3 ms
-under Concord. Before reading a Windows gap on these cases as the core's own cost, rerun with an idle-priority busy loop
-pinned to CPU 0. In our runs that cut Concord's deficit on these cases from about 50% to 5-20%. What remained still
-showed up in the server's per-chunk sleep and pacer queue, not in the core:
+under Concord. For the QUIC cases, the server with a fine clock described further down decides. Before reading a
+Windows gap on mieru as the core's own cost, rerun with an idle-priority busy loop pinned to CPU 0. In our runs that cut
+Concord's deficit on mieru and the QUIC cases from about 50% to 5-20%. What remained still showed up in the server's
+per-chunk sleep and pacer queue, not in the core:
 
 ```bat
 start /low /affinity 1 powershell -NoProfile -Command "while ($true) {}"
@@ -482,6 +487,39 @@ A background process does what the loop does, to whichever arm it lands on: in w
 every role's CPU per GB fell to between a third and a half. The VM therefore has Defender's real-time protection,
 Windows Update, search indexing and telemetry switched off. In one pass before that 10 of 12 pairs missed the 1% rate
 match; in one after it 5 of 6 matched.
+
+Measure `tuic`, `hysteria2` and `hysteria2-brutal` against a server with a fine clock. Go reads time on Windows from
+`InterruptTime`, which advances only at a clock interrupt: with vCPU 0 idle the stock server's clock stepped every
+1.6-2.5 ms beside Concord and every 0.56 ms beside the Go client. mihomo's BBR samples delivery rate and refills its
+pacer on that clock, so beside Concord it estimated far less bandwidth: `tuic` and `hysteria2` `udp-stream` read 43-49%
+below Go, and the `udp-rr` p99 after a bulk transfer 5 ms against 0.4 ms. Against a server whose quic-go reads the
+ARM64 counter, with nothing else changed, none of those three cases trailed by more than 2% in `udp-stream` rate or had
+a longer p99 after the bulk transfer, vCPU 0 idle or busy. `hysteria2-brutal`'s `udp-stream` p99 stayed about twice Go's
+with it busy. These figures are from the Windows 11 ARM64 VM (build 10.0.26300.9974), mihomo `v1.19.33` as server and
+Go client, five alternating rounds of `udp-rr`, `udp-stream`, `udp-rr` for each state of vCPU 0.
+
+That server is mihomo `v1.19.33` with `tools/bench/patches/quic-go-fine-clock.patch` applied to its quic-go, for
+Windows on ARM64 only. Build it on any host:
+
+```sh
+git clone --depth 1 --branch v1.19.33 https://github.com/MetaCubeX/mihomo && cd mihomo
+go mod download github.com/metacubex/quic-go
+cp -R "$(go list -m -f '{{.Dir}}' github.com/metacubex/quic-go)" ../quic-go
+chmod -R u+w ../quic-go
+patch -d ../quic-go -p1 < <concord>/tools/bench/patches/quic-go-fine-clock.patch
+go mod edit -replace github.com/metacubex/quic-go=../quic-go
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -buildvcs=false -tags with_gvisor -trimpath -o mihomo-fine-clock.exe .
+```
+
+Only the server takes it; the `go` core stays a stock build. Run `concord-bench` itself with both cores named, because
+without `--core`, and always through `cargo xtask bench`, the `go` core is the `--mihomo` binary:
+
+```bat
+target\release\concord-bench.exe run --mihomo mihomo-fine-clock.exe --core concord=concord:target\release\concord.exe --core go=mihomo:mihomo.exe
+```
+
+Its results do not compare with ones taken against a stock server, which holds both arms back: with vCPU 0 idle `tuic`
+`udp-stream` read 34 Mbit/s for Concord and 70 for Go, against 230 and 192 in the same setup with the fine clock.
 
 Connection-rate cases exhaust the VM's ephemeral ports on Windows defaults: 16 384 dynamic ports from 49152, TIME_WAIT
 held 120 s, and no loopback reuse such as Linux's `tcp_tw_reuse=2` (the Linux VM has 28 232 ports, 32768-60999, and a

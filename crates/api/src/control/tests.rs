@@ -1,22 +1,28 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use concord_common::Origin;
 use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
+use concord_test_support::port_to_bind_later;
 
-use super::{Control, ControlOptions};
+use super::{Control, ControlOptions, Reload};
 use crate::bus::EventBus;
 
 fn embedded() -> Arc<Control> {
+    control_with(ControlOptions::default())
+}
+
+fn control_with(options: ControlOptions) -> Arc<Control> {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
-    Control::new(engine, bus, ControlOptions::default())
+    Control::new(engine, bus, options)
 }
 
 async fn init(control: &Control, home: &Path) {
@@ -151,5 +157,79 @@ async fn a_patch_the_engine_refuses_leaves_the_log_level() {
         .await
         .unwrap();
     assert_eq!(control.bus.gate().level(), concord_common::LogLevel::Debug);
+    control.shutdown().await;
+}
+
+/// Asks the DNS listener for one name, which takes an address of the fake-IP pool.
+#[expect(clippy::disallowed_methods, reason = "a client outside the core")]
+fn ask_one_name(dns: u16) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    socket.send_to(query, ("127.0.0.1", dns)).unwrap();
+    socket
+        .recv(&mut [0; 512])
+        .expect("the DNS listener did not answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_publishes_its_new_secret_before_the_old_fake_ip_saver_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let dns = port_to_bind_later();
+    let profile = |secret: &str, level: &str| {
+        format!(
+            "secret: {secret}\nlog-level: {level}\nprofile:\n  store-fake-ip: true\n\
+             dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  \
+             fake-ip-range: 198.18.0.1/16\n  nameserver: ['127.0.0.1:1']\n"
+        )
+    };
+    let config = home.path().join("config.yaml");
+    std::fs::write(&config, profile("old", "info")).unwrap();
+    let control = control_with(ControlOptions {
+        profile_controller: true,
+        ..ControlOptions::default()
+    });
+    init(&control, home.path()).await;
+    control
+        .reload_profile_as(Origin::Host, Reload::Started)
+        .await
+        .unwrap();
+    control.engine_start(Empty {}).await.unwrap();
+    ask_one_name(dns);
+    let cache = home.path().join("fake-ip.cache");
+    assert!(
+        !cache.exists(),
+        "the saver wrote before it was told to stop"
+    );
+
+    std::fs::write(&config, profile("new", "debug")).unwrap();
+    let settings = control.external_controller();
+    // Publishing the next settings waits for this borrow, and the commit waits with it.
+    let held = settings.borrow();
+    let reloading = tokio::spawn({
+        let control = control.clone();
+        async move {
+            control
+                .reload_profile_as(Origin::Host, Reload::Started)
+                .await
+        }
+    });
+    // `settle` sets the log level just before it publishes. The poll leaves the runtime's
+    // timers alone, which the worker blocked on the borrow may leave unfired.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while control.bus.gate().level() != concord_common::LogLevel::Debug {
+        assert!(Instant::now() < deadline, "the reload never settled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !cache.exists(),
+        "the old saver wrote before the new secret was published"
+    );
+    drop(held);
+    reloading.await.unwrap().unwrap();
+    assert_eq!(settings.borrow().secret, "new");
+    assert!(cache.exists(), "the old saver never wrote");
     control.shutdown().await;
 }

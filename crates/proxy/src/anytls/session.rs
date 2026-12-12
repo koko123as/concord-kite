@@ -2294,6 +2294,17 @@ mod tests {
         target_cmd: u8,
         target_sid: u32,
     ) -> Vec<(u8, u32, Vec<u8>)> {
+        let mut frames = collect_through_frame(ctrl, cursor, target_cmd, target_sid).await;
+        frames.pop();
+        frames
+    }
+
+    async fn collect_through_frame(
+        ctrl: &GateControl,
+        cursor: &mut usize,
+        target_cmd: u8,
+        target_sid: u32,
+    ) -> Vec<(u8, u32, Vec<u8>)> {
         let mut parsed = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2303,10 +2314,10 @@ mod tests {
                 let frames = parse_wire_frames(&lock(&ctrl.written)[*cursor..]);
                 for (cmd, sid, body) in frames {
                     *cursor += HEADER + body.len();
+                    parsed.push((cmd, sid, body));
                     if cmd == target_cmd && sid == target_sid {
                         return;
                     }
-                    parsed.push((cmd, sid, body));
                 }
                 notified.await;
             }
@@ -4054,26 +4065,22 @@ mod tests {
         s1.shutdown().await.unwrap();
         drop(s1);
         ctrl.unblock_write();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams).map.contains_key(&1) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("s1 graceful FIN did not settle");
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 221, &[]))
-            .await
-            .unwrap();
-        let frames1 = collect_until_heart(&ctrl, &mut cursor, 221).await;
+        // `shutdown` only hands the FIN to the session's FIN task, which races the reader's
+        // heart reply for the writer, so the wait is for the FIN itself.
         assert_eq!(
-            frames1,
+            collect_through_frame(&ctrl, &mut cursor, CMD_FIN, 1).await,
             vec![
                 (CMD_PSH, 1, b"last-copied".to_vec()),
                 (CMD_FIN, 1, Vec::new()),
             ],
-            "copied write + immediate shutdown must deliver PSH before FIN: {frames1:?}"
+            "copied write + immediate shutdown must deliver PSH before FIN"
         );
+        client
+            .write_all(&frame(CMD_HEART_REQUEST, 221, &[]))
+            .await
+            .unwrap();
+        let after_fin = collect_until_heart(&ctrl, &mut cursor, 221).await;
+        assert!(after_fin.is_empty(), "{after_fin:?}");
 
         // Owned write + immediate shutdown.
         ctrl.block_write.store(true, Ordering::Release);
@@ -4088,26 +4095,20 @@ mod tests {
         s2.shutdown().await.unwrap();
         drop(s2);
         ctrl.unblock_write();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams).map.contains_key(&2) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("s2 graceful FIN did not settle");
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 222, &[]))
-            .await
-            .unwrap();
-        let frames2 = collect_until_heart(&ctrl, &mut cursor, 222).await;
         assert_eq!(
-            frames2,
+            collect_through_frame(&ctrl, &mut cursor, CMD_FIN, 2).await,
             vec![
                 (CMD_PSH, 2, b"last-owned".to_vec()),
                 (CMD_FIN, 2, Vec::new()),
             ],
-            "owned write + immediate shutdown must deliver PSH before FIN: {frames2:?}"
+            "owned write + immediate shutdown must deliver PSH before FIN"
         );
+        client
+            .write_all(&frame(CMD_HEART_REQUEST, 222, &[]))
+            .await
+            .unwrap();
+        let after_fin = collect_until_heart(&ctrl, &mut cursor, 222).await;
+        assert!(after_fin.is_empty(), "{after_fin:?}");
         assert!(lock(&session.streams).map.is_empty());
     }
 

@@ -64,7 +64,7 @@ fn scripted(path: &str) -> serde_json::Value {
 }
 
 async fn prepare(rig: &Rig, def: MitmDef, tasks: &Tasks) -> PreparedMitm {
-    let target = crate::testing::target_from_def(def, false, rig.mitm.current_trust());
+    let target = crate::testing::target_from_def(def, rig.mitm.current_trust());
     rig.mitm.prepare(target, tasks).await.unwrap()
 }
 
@@ -291,7 +291,7 @@ async fn a_new_trust_store_replaces_an_unchanged_engine() {
     let prepared = rig
         .mitm
         .prepare(
-            crate::testing::target_from_def(MitmDef::read(&raw), false, new_trust),
+            crate::testing::target_from_def(MitmDef::read(&raw), new_trust),
             &tasks,
         )
         .await
@@ -715,7 +715,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     }), tasks.clone()).await;
     assert!(errors.is_empty(), "{errors:?}");
     let engine1 = rig.mitm.engine().unwrap();
-    assert_eq!(engine1.core.shared.jq_slots.active_count(), 0);
+    assert_eq!(engine1.core.shared.jq.slots.active_count(), 0);
 
     // Launch a slow timed-out jq job on gen 1's shared jq_slots (stays active until it exits).
     let slow_rules = engine1.core.config.rules.body_rewrites.clone();
@@ -726,12 +726,12 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         1024,
         crate::body_pool::BodyLease::empty(pool.clone()),
         Duration::from_millis(1),
-        engine1.core.shared.jq_slots.clone(),
+        engine1.core.shared.jq.clone(),
         &tasks,
     )
     .await;
     assert!(timed.is_none());
-    assert_eq!(engine1.core.shared.jq_slots.active_count(), 1);
+    assert_eq!(engine1.core.shared.jq.slots.active_count(), 1);
 
     // 2. Production reload gen 2 tightening script-concurrency = 1 while gen 1's jq thread is active.
     let errors = rig
@@ -755,7 +755,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     assert!(!Arc::ptr_eq(&engine1, &engine2));
     assert!(Arc::ptr_eq(&engine1.core.shared, &engine2.core.shared));
     assert_eq!(
-        engine2.core.shared.jq_slots.active_count(),
+        engine2.core.shared.jq.slots.active_count(),
         1,
         "gen 1 timed-out jq thread must stay counted after gen 2 reload"
     );
@@ -768,7 +768,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         1024,
         crate::body_pool::BodyLease::empty(pool),
         Duration::from_millis(20),
-        engine2.core.shared.jq_slots.clone(),
+        engine2.core.shared.jq.clone(),
         &engine2.core.tasks,
     )
     .await;
@@ -779,7 +779,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
 
     // Once gen 1's jq thread exits, gen 2's real HTTP request runs jq normally.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while engine2.core.shared.jq_slots.active_count() > 0 {
+        while engine2.core.shared.jq.slots.active_count() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -813,11 +813,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
     let p1 = rig
         .mitm
         .prepare(
-            crate::testing::target_from_def(
-                MitmDef::read(&raw_gen1),
-                false,
-                rig.mitm.current_trust(),
-            ),
+            crate::testing::target_from_def(MitmDef::read(&raw_gen1), rig.mitm.current_trust()),
             &tasks,
         )
         .await
@@ -845,11 +841,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
     let p2 = rig
         .mitm
         .prepare(
-            crate::testing::target_from_def(
-                MitmDef::read(&raw_gen2),
-                false,
-                rig.mitm.current_trust(),
-            ),
+            crate::testing::target_from_def(MitmDef::read(&raw_gen2), rig.mitm.current_trust()),
             &tasks,
         )
         .await
@@ -887,4 +879,109 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
     assert!(engine2.core.shared.bodies.try_acquire(257).is_none());
     drop(g2_permit);
     assert_eq!(engine2.core.shared.bodies.used(), 0);
+}
+
+#[derive(Default)]
+struct BatchRuntime {
+    inner: FakeRuntime,
+    batches: Arc<std::sync::Mutex<Vec<usize>>>,
+    alone: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptRuntime for BatchRuntime {
+    fn compile(
+        &self,
+        name: &str,
+        source: &[u8],
+        memory_limit: usize,
+    ) -> Result<Arc<dyn ScriptProgram>, crate::script::CompileError> {
+        self.alone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.compile(name, source, memory_limit)
+    }
+
+    fn compile_all(
+        &self,
+        sources: &[(&str, &[u8])],
+        memory_limit: usize,
+    ) -> Vec<Result<Arc<dyn ScriptProgram>, crate::script::CompileError>> {
+        lock(&self.batches).push(sources.len());
+        sources
+            .iter()
+            .map(|(name, source)| self.inner.compile(name, source, memory_limit))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_failed() {
+    use std::collections::BTreeMap;
+
+    use concord_config::mitm::module::{Environment, ModuleInput, read_module};
+    use concord_config::mitm::modules::{AppliedModule, ModuleSpec, compose};
+
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let mut runtime = BatchRuntime::default();
+    runtime.inner.0.insert("good".into(), adds("a"));
+    let (batches, alone) = (runtime.batches.clone(), runtime.alone.clone());
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("good.js"), "good").unwrap();
+    std::fs::write(rig.resources().join("bad.js"), "bad").unwrap();
+    std::fs::write(rig.resources().join("unscheduled.js"), "unscheduled").unwrap();
+    std::fs::write(rig.resources().join("unmatched.js"), "unmatched").unwrap();
+    let line = |name: &str, file: &str| {
+        format!(r"{name} = type=http-request,pattern=^https://{name}\.test/,script-path={file}")
+    };
+    let raw: RawConfig = serde_json::from_value(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "script": [
+            line("a", "bad.js"),
+            line("b", "good.js"),
+            line("c", "bad.js"),
+            line("d", "good.js"),
+            "e = type=cron,cronexp=never,script-path=unscheduled.js",
+        ],
+    }))
+    .unwrap();
+    // Reading a Quantumult X module leaves its script lines' regexes unchecked.
+    let text = r"^https://a\.test/( url script-response-body https://cdn.test/unmatched.js";
+    let none = BTreeMap::new();
+    let environment = Environment {
+        system: String::new(),
+        language: String::new(),
+    };
+    let module = AppliedModule {
+        spec: ModuleSpec::default(),
+        text: text.to_string(),
+        def: read_module(
+            text,
+            &ModuleInput {
+                arguments: &none,
+                attachments: &none,
+                environment: &environment,
+            },
+        ),
+        problem: None,
+        refused_rules: Vec::new(),
+    };
+    let section = compose(&MitmDef::read(&raw), &[module], |_| {
+        Some("unmatched.js".to_string())
+    });
+
+    let errors = apply(&rig, section).await.errors;
+
+    assert_eq!(*lock(&batches), [2]);
+    assert_eq!(alone.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    let syntax = errors
+        .iter()
+        .filter(|error| error.contains("SyntaxError: bad"));
+    assert_eq!(syntax.count(), 2, "{errors:?}");
+    for refused in ["cron expression", "unmatched.js"] {
+        assert!(
+            errors.iter().any(|error| error.contains(refused)),
+            "{refused}: {errors:?}"
+        );
+    }
 }

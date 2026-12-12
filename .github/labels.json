@@ -10,7 +10,5 @@
   { "name": "platform: linux", "color": "c5def5", "description": "Linux only" },
   { "name": "platform: macos", "color": "c5def5", "description": "macOS only" },
   { "name": "platform: windows", "color": "c5def5", "description": "Windows only" },
-  { "name": "platform: android", "color": "c5def5", "description": "Android only" },
-  { "name": "dependencies", "color": "0366d6", "description": "Dependabot updates a dependency" },
-  { "name": "github_actions", "color": "000000", "description": "Dependabot updates a GitHub Action" }
+  { "name": "platform: android", "color": "c5def5", "description": "Android only" }
 ]

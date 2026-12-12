@@ -747,7 +747,10 @@ async fn udp_flow(
         while inflight.len() < window {
             seq += 1;
             packet[header..header + 8].copy_from_slice(&seq.to_le_bytes());
-            flow.send(&mut packet).await.map_err(io("udp send"))?;
+            match flow.send(&mut packet).await {
+                Err(err) if interface_queue_full(&err) => break,
+                sent => sent.map_err(io("udp send"))?,
+            }
             inflight.insert(seq, Instant::now());
             if measuring {
                 tally.sent += 1;
@@ -779,6 +782,12 @@ async fn udp_flow(
     Ok(tally)
 }
 
+/// Darwin fails a send with `ENOBUFS` while the outgoing interface's queue is full, instead of
+/// waiting for room.
+fn interface_queue_full(err: &std::io::Error) -> bool {
+    cfg!(target_vendor = "apple") && err.raw_os_error() == Some(libc::ENOBUFS)
+}
+
 /// One short UDP session: a fresh socket, one 64-byte ping and its echo, then close.
 async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
     let started = Instant::now();
@@ -799,7 +808,15 @@ async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, error_kinds, mitm, page_sizes};
+    use super::{Entry, error_kinds, interface_queue_full, mitm, page_sizes};
+
+    #[test]
+    fn a_full_interface_queue_is_backpressure_only_on_darwin() {
+        let full = std::io::Error::from_raw_os_error(libc::ENOBUFS);
+        assert_eq!(interface_queue_full(&full), cfg!(target_vendor = "apple"));
+        let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        assert!(!interface_queue_full(&refused));
+    }
 
     #[test]
     fn page_sizes_span_ten_to_two_hundred_kib() {

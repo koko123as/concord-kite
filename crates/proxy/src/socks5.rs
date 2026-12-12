@@ -233,6 +233,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{outbound, send_round, test_env};
+    use concord_common::recv_packet;
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
@@ -372,12 +373,111 @@ mod tests {
 
             let sends = send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
 
-            let batched = concord_platform::UdpBatch::SENDS;
+            let batched = concord_platform::UdpBatch::SENDS_CONNECTED;
             assert_eq!(sends, if batched { 1 } else { payloads.len() });
             let mut got = [0u8; 2048];
             for payload in &payloads {
                 let n = relay.recv(&mut got).await.unwrap();
                 assert_eq!(got[..n], framed(payload));
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    async fn reach(
+        session: &dyn PacketSession,
+        relay: &tokio::net::UdpSocket,
+        payload: &[u8],
+    ) -> SocketAddr {
+        let mut packet = PacketBuf::from_slice(payload);
+        let dst = Address::new("203.0.113.9", 53);
+        session.send(&mut packet, &dst).await.unwrap();
+        let mut got = [0u8; 2048];
+        let (n, from) = relay.recv_from(&mut got).await.unwrap();
+        assert_eq!(got[..n], framed(payload));
+        from
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn only_the_announced_relay_is_heard() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            let client = reach(&*session, &relay, b"ping").await;
+            let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+
+            other.send_to(&framed(b"stranger"), client).await.unwrap();
+            relay.send_to(&framed(b"relay"), client).await.unwrap();
+
+            let (reply, _) = recv_packet(&*session).await.unwrap();
+            assert_eq!(reply.as_slice(), b"relay");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn a_relay_away_for_a_while_keeps_its_session() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            reach(&*session, &relay, b"before").await;
+            drop(relay);
+            let mut packet = PacketBuf::from_slice(b"lost");
+            let dst = Address::new("203.0.113.9", 53);
+            session.send(&mut packet, &dst).await.unwrap();
+            let mut reply = std::pin::pin!(recv_packet(&*session));
+            // Long enough for the port-unreachable to reach the waiting receive.
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut reply).await;
+            assert!(
+                early.is_err(),
+                "the receive ended: {:?}",
+                early.map(|r| r.err())
+            );
+
+            let relay = tokio::net::UdpSocket::bind(at).await.unwrap();
+            let client = reach(&*session, &relay, b"after").await;
+            let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+            relay.send_to(&framed(b"back"), client).await.unwrap();
+
+            assert_eq!(reply.await.unwrap().0.as_slice(), b"back");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn no_datagram_is_lost_to_the_report_of_an_earlier_one() {
+        let mut relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = relay.local_addr().unwrap();
+        let dst = Address::new("203.0.113.9", 53);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            for in_a_round in [false, true] {
+                drop(relay);
+                let mut packet = PacketBuf::from_slice(b"lost");
+                session.send(&mut packet, &dst).await.unwrap();
+                // For the port-unreachable to arrive, with no receive waiting to take it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                relay = tokio::net::UdpSocket::bind(at).await.unwrap();
+
+                if in_a_round {
+                    let payloads = round();
+                    send_round(&*session, &payloads, "203.0.113.9:53".parse().unwrap()).await;
+                    let mut got = [0u8; 2048];
+                    for payload in &payloads {
+                        let n = relay.recv(&mut got).await.unwrap();
+                        assert_eq!(got[..n], framed(payload));
+                    }
+                } else {
+                    reach(&*session, &relay, b"next").await;
+                }
             }
         })
         .await

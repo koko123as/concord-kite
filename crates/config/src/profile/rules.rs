@@ -8,7 +8,7 @@ use crate::builtin::is_builtin;
 use crate::error::{ConfigError, Result};
 use crate::mitm::modules::Modules;
 use crate::proxy::Capabilities;
-use crate::report::LoadReport;
+use crate::report::{Cause, LoadReport};
 use crate::rule::{
     Cond, RuleDef, RuleLines, SubRuleError, parse_rule, resolve_sub_target, sub_rule_section,
     verify_sub_rules,
@@ -177,7 +177,7 @@ fn each_checked_rule<'a>(
             if ctx.refuse_unknown_scripts {
                 return Err(fail(&msg));
             }
-            report.warn("rule_unknown_script", format!("{path}[{index}]"), msg);
+            report.warn(Cause::RuleUnknownScript, format!("{path}[{index}]"), msg);
         }
         if matched {
             after_match += 1;

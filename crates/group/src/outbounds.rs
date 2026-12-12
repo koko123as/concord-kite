@@ -177,6 +177,20 @@ impl Outbounds {
         self.providers.clone()
     }
 
+    pub fn provider_warnings(&self) -> Vec<concord_config::Warning> {
+        let platform = self.shared.platform;
+        let mut warnings = Vec::new();
+        for provider in &self.providers {
+            warnings.extend(
+                provider
+                    .current_nodes()
+                    .report()
+                    .read_provider_nodes(platform),
+            );
+        }
+        warnings
+    }
+
     pub fn provider(&self, name: &str) -> Option<Arc<ProxyProvider>> {
         self.providers
             .iter()

@@ -81,6 +81,9 @@ dto! {
         pub features: Features,
     }
 
+    /// What `core.lastWarnings` answers: the warnings of the config in force. Those about a proxy
+    /// provider's nodes are those of the content it holds now, so read again after its
+    /// `resourceUpdate` says `updated`.
     pub struct WarningList {
         pub warnings: Vec<Warning>,
     }

@@ -23,7 +23,7 @@ use crate::slot_view::{
     ClaimsState, ClosePlan, FailedClaims, LiveClaims, NodeIdentity, SlotEffect, SlotPhase,
     StepOutcome, TunnelState, advance_target_ver, bump_watch,
 };
-use crate::tailnet::{Snapshot, Tailnet};
+use crate::tailnet::Tailnet;
 use crate::tunnel::Tunnel;
 
 /// Per-profile tailnet generation: sole lifecycle authority binding node phase, tunnel readiness,
@@ -57,7 +57,7 @@ impl SlotState {
         let login = self.phase.tunnel_login();
         let needs_login = login.is_some() || snapshot.digest.state == "NeedsLogin";
         let status = match (self.phase.view_status(), login) {
-            (ViewStatus::Digest, Some(url)) => ViewStatus::Login(url.to_string()),
+            (ViewStatus::Digest, Some(login)) => ViewStatus::Login(login.clone()),
             (status, _) => status,
         };
         let (waiting_guarded, ready_stack_id) = match &self.phase {
@@ -534,7 +534,7 @@ impl SlotState {
                 }
                 TunnelState::Ready(tunnel)
             }
-            TunnelUpdate::NeedsLogin(url) => TunnelState::NeedsLogin(url),
+            TunnelUpdate::NeedsLogin(login) => TunnelState::NeedsLogin(login),
             TunnelUpdate::Cleared => TunnelState::Starting,
         };
         if !matches!(next, TunnelState::Ready(_)) && !advance_target_ver(cur_ver, target_ver) {
@@ -562,7 +562,6 @@ impl SlotState {
             *claims = next;
         }
         let snapshot = self.tailnet.snapshot();
-        self.phase.follow_login(&snapshot.digest);
         let confirmed = self.maybe_confirm();
         let effect = if confirmed || snapshot.digest.state == "NeedsLogin" {
             SlotEffect::RepublishAndNotify
@@ -730,6 +729,10 @@ struct SlotInner {
 #[path = "slot_access.rs"]
 mod access;
 pub(crate) use access::{ScopedClaims, SlotDeferred, TunnelGenErr};
+
+#[path = "slot_names.rs"]
+mod names;
+pub(crate) use names::NameErr;
 
 #[cfg(test)]
 #[path = "slot_tests.rs"]

@@ -71,7 +71,6 @@ pub struct MitmService {
     events: OrderedEvents,
     /// Shared with each resource store: setups, refresh publishes and closes take it in turn.
     gate: Arc<tokio::sync::Mutex<()>>,
-    android: bool,
 }
 
 pub(crate) type ResolvedLimits = Limits;
@@ -83,7 +82,6 @@ impl MitmService {
         table: Arc<ConnTable>,
         fetcher: Arc<dyn Fetcher>,
         events: OrderedEvents,
-        android: bool,
     ) -> Self {
         MitmService {
             settings: std::sync::Mutex::new(HostSettings::default()),
@@ -92,7 +90,6 @@ impl MitmService {
             fetcher,
             events,
             gate: Arc::default(),
-            android,
         }
     }
 
@@ -146,7 +143,6 @@ impl MitmService {
             runtime: None,
             events: self.events.sink().clone(),
             tasks,
-            android: self.android,
         }));
 
         let prev = self.active.load_full();
@@ -256,12 +252,12 @@ impl MitmService {
     }
 
     pub(crate) fn resolve_limits(&self, section: &MitmDef) -> Result<ResolvedLimits, Failure> {
-        concord_mitm::resolve_limits(section.limits, self.android)
+        concord_mitm::resolve_limits(section.limits)
             .map_err(|err| Failure::InvalidArguments(err.to_string()))
     }
 
     pub(crate) fn default_limits(&self) -> ResolvedLimits {
-        concord_mitm::default_limits(self.android)
+        ResolvedLimits::defaults()
     }
 
     /// Waits for `gate` and compiles the section before any profile state is published.

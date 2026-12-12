@@ -536,7 +536,8 @@ mod netlink {
                     rp_filter(ifname);
                     Ok(())
                 }
-                (Op::Delete, Step::RpFilter { .. }) | (_, Step::StrictRoute(_)) => Ok(()),
+                (Op::Delete, Step::RpFilter { .. })
+                | (_, Step::StrictRoute(_) | Step::InterfaceBinding(_)) => Ok(()),
             }
         }
 

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 10
+#define CTS_ABI_VERSION 11
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -125,7 +125,9 @@ static inline void *cts_calloc(size_t count, size_t size) {
 }
 
 #define CTS_EVENT_STATE 1
-#define CTS_EVENT_LOGIN_URL 2
+/* Where a login stands, as JSON (login.go's loginEvent): "state" is "fetching", "ready" with
+   "url", "failed" with "error", or "idle" once the node needs none. */
+#define CTS_EVENT_LOGIN 2
 #define CTS_EVENT_ADDRS 3
 #define CTS_EVENT_LOG 4
 #define CTS_EVENT_ERROR 5

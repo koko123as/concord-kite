@@ -20,6 +20,25 @@ use concord_common::{Network, ProcessInfo};
 /// (`rules/common/uid.go::NewUid`).
 pub const READS_UID: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+#[derive(Clone, Copy)]
+enum Bound {
+    Exactly,
+    Wildcard,
+}
+
+/// A socket bound to the source address owns the flow over a wildcard one on the same port,
+/// wherever either sits in the system's table.
+fn closest_bind<T>(sockets: impl IntoIterator<Item = (Bound, T)>) -> Option<T> {
+    let mut wildcard = None;
+    for (bound, socket) in sockets {
+        match bound {
+            Bound::Exactly => return Some(socket),
+            Bound::Wildcard => wildcard = wildcard.or(Some(socket)),
+        }
+    }
+    wildcard
+}
+
 /// Next buffer capacity for a kernel-sized table read: starts at `needed`, then at least
 /// doubles on retry, returning `None` once the capacity cannot strictly grow within `max`.
 #[cfg(any(target_os = "macos", test))]

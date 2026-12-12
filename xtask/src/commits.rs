@@ -1,8 +1,8 @@
 //! `xtask check-commits <git log revisions>`: holds commit messages to `rules.md`, Commits: a Conventional
-//! Commits subject with a scope, no trailer or line that credits or links a coding agent, and none of the
-//! internal coordination names the published tree keeps out (`internal_marks`). Commits older
-//! than the one that added this file are skipped: published history, which other repositories pin, cannot be
-//! reworded.
+//! Commits subject with a scope, no trailer or line that credits or links a coding agent, none of the
+//! internal coordination names the published tree keeps out (`internal_marks`), and no published
+//! third-party module's mark or link (`module_marks`). Commits older than the one that added this file
+//! are skipped: published history, which other repositories pin, cannot be reworded.
 
 use std::process::Command;
 
@@ -108,6 +108,7 @@ fn message_problems(message: &str) -> Vec<String> {
             problems.push(format!("`{name}` is {kind}; say what it is or measured"));
         }
     }
+    problems.extend(crate::module_marks::message_problems(message));
     problems
 }
 
@@ -215,6 +216,32 @@ mod tests {
                 1,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn a_module_link_in_a_message_is_reported() {
+        let link = crate::module_marks::tests::MODULE_LINK;
+        let found = message_problems(&format!(
+            "fix(mitm): keep the queue whole\n\nSeen with {link}.\n"
+        ));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!("`{link}` links a module")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_published_module_mark_in_a_message_is_reported() {
+        let marker = crate::module_marks::MARKERS[0];
+        for message in [
+            format!("fix(mitm): read the {} header", marker.to_uppercase()),
+            format!("fix(mitm): keep the queue whole\n\nSeen with a {marker} sample.\n"),
+        ] {
+            let found = message_problems(&message);
+            assert_eq!(found.len(), 1, "{message}: {found:?}");
+            assert!(found[0].starts_with(&format!("`{marker}`")), "{found:?}");
         }
     }
 

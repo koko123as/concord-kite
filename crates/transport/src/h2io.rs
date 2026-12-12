@@ -19,7 +19,7 @@ mod opening;
 mod slot;
 pub use checked::checked_handshake;
 pub(crate) use drive::spawn_checked_connection;
-pub use drive::{Activity, spawn_connection};
+pub use drive::{Activity, spawn_handshake};
 pub(crate) use slot::{ClientSlot, SafeSender, StreamGuard, reserve_stream};
 #[cfg(test)]
 use slot::{Live, sender_max_streams};
@@ -68,7 +68,7 @@ pub fn client_builder() -> h2::client::Builder {
 /// Splits `io` into directional halves and runs a split-I/O HTTP/2 client handshake so
 /// inbound frame reads stay on the connection task while `H2Writer` writes DATA frames
 /// directly to the outbound write half under peer flow control.
-pub async fn handshake_split(
+async fn handshake_split(
     builder: &h2::client::Builder,
     io: BoxStream,
 ) -> io::Result<(
@@ -141,7 +141,6 @@ pub(crate) struct H2Reader {
     incoming: Incoming,
     pending: Bytes,
     pending_err: Option<io::Error>,
-    activity: Option<Arc<Activity>>,
     check: Option<ResponseCheck>,
     ended: Option<Arc<Ended>>,
 }
@@ -152,7 +151,6 @@ impl H2Reader {
             incoming,
             pending: Bytes::new(),
             pending_err: None,
-            activity: None,
             check: None,
             ended: None,
         }
@@ -200,14 +198,11 @@ impl H2Reader {
         Ok(Some(body))
     }
 
-    fn finish_read(&mut self, released: usize, saw_data: bool) {
+    fn finish_read(&mut self, released: usize) {
         if released > 0
             && let Incoming::Body(recv) = &mut self.incoming
         {
             let _ = recv.flow_control().release_capacity(released);
-        }
-        if saw_data && let Some(activity) = &self.activity {
-            activity.touch();
         }
     }
 }
@@ -249,7 +244,7 @@ impl AsyncRead for H2Reader {
                 this.pending = Bytes::new();
             } else {
                 this.pending.advance(take);
-                this.finish_read(released, false);
+                this.finish_read(released);
                 return Poll::Ready(Ok(()));
             }
         }
@@ -258,7 +253,6 @@ impl AsyncRead for H2Reader {
             return Poll::Ready(Err(err));
         }
 
-        let mut saw_data = false;
         while buf.remaining() > 0 {
             match &mut this.incoming {
                 Incoming::Done => break,
@@ -282,16 +276,16 @@ impl AsyncRead for H2Reader {
                         if copied > 0 {
                             break;
                         }
-                        this.finish_read(released, saw_data);
+                        this.finish_read(released);
                         return Poll::Pending;
                     }
                     Poll::Ready(None) => {
-                        this.finish_read(released, saw_data);
+                        this.finish_read(released);
                         this.incoming = Incoming::Done;
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Some(Err(err))) => {
-                        this.finish_read(released, saw_data);
+                        this.finish_read(released);
                         this.incoming = Incoming::Done;
                         let Some(err) = this.read_error(cx, err) else {
                             return Poll::Ready(Ok(()));
@@ -303,7 +297,6 @@ impl AsyncRead for H2Reader {
                         return Poll::Ready(Err(err));
                     }
                     Poll::Ready(Some(Ok(mut data))) => {
-                        saw_data = true;
                         if data.is_empty() {
                             continue;
                         }
@@ -322,7 +315,7 @@ impl AsyncRead for H2Reader {
             }
         }
 
-        this.finish_read(released, saw_data);
+        this.finish_read(released);
         Poll::Ready(Ok(()))
     }
 }
@@ -544,11 +537,6 @@ impl H2Body {
             writer: H2Writer::new(send),
             held: Vec::new(),
         }
-    }
-
-    pub fn with_activity(mut self, activity: Arc<Activity>) -> Self {
-        self.reader.activity = Some(activity);
-        self
     }
 
     pub fn with_response_check(mut self, check: ResponseCheck) -> Self {

@@ -258,7 +258,7 @@ async fn a_round_of_datagrams_is_echoed_under_every_packet_protocol() {
 
             let sends = send_round(&*session, &payloads, dst).await;
 
-            let batched = concord_platform::UdpBatch::SENDS;
+            let batched = concord_platform::UdpBatch::SENDS_CONNECTED;
             assert_eq!(
                 sends,
                 if batched { 1 } else { payloads.len() },

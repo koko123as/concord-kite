@@ -1,5 +1,6 @@
 mod fetch;
 mod geo;
+mod rule_cache;
 mod rule_providers;
 
 #[cfg(feature = "mitm")]

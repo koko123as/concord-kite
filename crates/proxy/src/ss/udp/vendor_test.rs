@@ -17,6 +17,14 @@ fn initialized_buf(fill: u8, payload_len: usize, identities_len: usize) -> Bytes
     buf
 }
 
+/// The crate keeps a session's cipher per thread under the address of its key, so a key that
+/// lands where a freed one lay would seal with that one's cipher. A new thread holds none.
+fn on_a_new_thread(seal: impl FnOnce() + Send) {
+    std::thread::scope(|scope| {
+        scope.spawn(seal);
+    });
+}
+
 pub(crate) fn encrypt_client(
     context: &SharedContext,
     kind: CipherKind,
@@ -44,9 +52,11 @@ pub(crate) fn encrypt_client_with_fill(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = initialized_buf(fill, payload.len(), identities.len());
-    encrypt_client_payload(
-        context, kind, key, addr, control, identities, payload, &mut out,
-    );
+    on_a_new_thread(|| {
+        encrypt_client_payload(
+            context, kind, key, addr, control, identities, payload, &mut out,
+        );
+    });
     out.to_vec()
 }
 
@@ -71,6 +81,8 @@ pub(crate) fn encrypt_server_with_fill(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = initialized_buf(fill, payload.len(), 0);
-    encrypt_server_payload(context, kind, key, addr, control, payload, &mut out);
+    on_a_new_thread(|| {
+        encrypt_server_payload(context, kind, key, addr, control, payload, &mut out);
+    });
     out.to_vec()
 }

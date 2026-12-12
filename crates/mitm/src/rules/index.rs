@@ -17,10 +17,7 @@ use crate::pattern::Pattern;
 /// The index only narrows the list: each candidate's own pattern still decides.
 #[derive(Debug)]
 pub(crate) struct UrlIndex {
-    /// Literals as written, and the ASCII-lowercased ones of case-insensitive patterns: an
-    /// automaton that ignores case costs several times as much to build.
-    exact: Option<Literals>,
-    folded: Option<Literals>,
+    literals: Option<Literals>,
     regex_set: Option<RegexSet>,
     regex_set_owners: Vec<usize>,
     always_fancy: Vec<usize>,
@@ -28,9 +25,9 @@ pub(crate) struct UrlIndex {
     no_literal: Vec<usize>,
 }
 
-/// Literals and, per literal, its rule and whether it has to start the URL.
-type Gathered = (Vec<Vec<u8>>, Vec<(usize, bool)>);
-
+/// ASCII-lowercased literals, looked up in the ASCII-lowercased URL, so that one automaton
+/// serves patterns whether or not they ignore case. An automaton that ignores case itself
+/// costs several times as much to build.
 #[derive(Debug)]
 struct Literals {
     automaton: AhoCorasick,
@@ -39,20 +36,22 @@ struct Literals {
 }
 
 impl Literals {
-    fn build(literals: &[Vec<u8>], owners: Vec<(usize, bool)>, fold: bool) -> Option<Literals> {
+    fn build(literals: &[Vec<u8>], owners: Vec<(usize, bool)>) -> Option<Literals> {
         if literals.is_empty() {
             return None;
         }
         let automaton = AhoCorasick::builder()
             .match_kind(MatchKind::Standard)
-            .ascii_case_insensitive(fold)
             .build(literals)
             .ok()?;
         Some(Literals { automaton, owners })
     }
 
     fn collect(&self, url: &str, out: &mut Vec<usize>) {
-        for hit in self.automaton.find_overlapping_iter(url) {
+        for hit in self
+            .automaton
+            .find_overlapping_iter(&url.to_ascii_lowercase())
+        {
             if let Some(&(index, anchored)) = self.owners.get(hit.pattern().as_usize())
                 && (!anchored || hit.start() == 0)
             {
@@ -70,7 +69,8 @@ impl Literals {
 
 impl UrlIndex {
     pub(crate) fn new<'p>(patterns: impl IntoIterator<Item = Option<&'p Pattern>>) -> UrlIndex {
-        let mut literals: [Gathered; 2] = Default::default();
+        let mut literals = Vec::new();
+        let mut owners = Vec::new();
         let mut set_sources = Vec::new();
         let mut regex_set_owners = Vec::new();
         let mut always_fancy = Vec::new();
@@ -86,14 +86,9 @@ impl UrlIndex {
             };
             let source = regex_source(pattern.source());
             match lookup(&relax(&source)) {
-                Some(Lookup {
-                    found,
-                    anchored,
-                    folded,
-                }) => {
-                    let (into, owners) = &mut literals[usize::from(folded)];
+                Some(Lookup { found, anchored }) => {
                     owners.extend(std::iter::repeat_n((index, anchored), found.len()));
-                    into.extend(found);
+                    literals.extend(found);
                 }
                 None => {
                     #[cfg(test)]
@@ -109,15 +104,11 @@ impl UrlIndex {
             }
         }
 
-        let [exact, folded] = [false, true].map(|fold| {
-            let (found, owners) = std::mem::take(&mut literals[usize::from(fold)]);
-            let unbuilt: Vec<usize> = owners.iter().map(|(index, _)| *index).collect();
-            let built = Literals::build(&found, owners, fold);
-            if built.is_none() {
-                always_fancy.extend(unbuilt);
-            }
-            built
-        });
+        let unbuilt: Vec<usize> = owners.iter().map(|(index, _)| *index).collect();
+        let literals = Literals::build(&literals, owners);
+        if literals.is_none() {
+            always_fancy.extend(unbuilt);
+        }
         always_fancy.sort_unstable();
         always_fancy.dedup();
 
@@ -133,8 +124,7 @@ impl UrlIndex {
         }
 
         UrlIndex {
-            exact,
-            folded,
+            literals,
             regex_set: built_set,
             regex_set_owners,
             always_fancy,
@@ -144,10 +134,7 @@ impl UrlIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.exact.is_none()
-            && self.folded.is_none()
-            && self.regex_set.is_none()
-            && self.always_fancy.is_empty()
+        self.literals.is_none() && self.regex_set.is_none() && self.always_fancy.is_empty()
     }
 
     /// In list order.
@@ -158,7 +145,7 @@ impl UrlIndex {
         found
     }
 
-    /// Appends candidate indices in ascending list order without allocating when none match.
+    /// Appends candidate indices in ascending list order.
     pub(crate) fn collect_candidates(&self, url: &str, out: &mut Vec<usize>) {
         if self.is_empty() {
             return;
@@ -171,7 +158,7 @@ impl UrlIndex {
                 }
             }
         }
-        for literals in [&self.exact, &self.folded].into_iter().flatten() {
+        if let Some(literals) = &self.literals {
             literals.collect(url, out);
         }
         if out.len() > 1 {
@@ -190,11 +177,11 @@ impl UrlIndex {
         &self.always_fancy
     }
 
-    /// The rules looked up by literals as written (`folded` false) or ASCII-lowercased.
+    /// The rules looked up by literals.
     #[cfg(test)]
-    pub(crate) fn literal_owners(&self, folded: bool) -> Vec<usize> {
-        let literals = if folded { &self.folded } else { &self.exact };
-        let mut owners: Vec<usize> = literals
+    pub(crate) fn literal_owners(&self) -> Vec<usize> {
+        let mut owners: Vec<usize> = self
+            .literals
             .iter()
             .flat_map(|literals| literals.owners.iter().map(|(index, _)| *index))
             .collect();
@@ -209,9 +196,8 @@ impl UrlIndex {
 
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
-        [&self.exact, &self.folded]
-            .into_iter()
-            .flatten()
+        self.literals
+            .iter()
             .map(Literals::heap_bytes)
             .sum::<usize>()
             + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
@@ -226,12 +212,11 @@ mod tests;
 #[path = "corpus_tests.rs"]
 mod corpus_tests;
 
-/// Literals a match must hold, and whether they are prefixes it must start with.
+/// Literals a match must hold, ASCII-lowercased, and whether they are prefixes it must start
+/// with.
 struct Lookup {
     found: Vec<Vec<u8>>,
     anchored: bool,
-    /// The literals are ASCII-lowercased, to be looked up ignoring ASCII case.
-    folded: bool,
 }
 
 /// More alternatives than this are cheaper to try than to look up.
@@ -240,26 +225,10 @@ const MOST: usize = 32;
 fn lookup(source: &str) -> Option<Lookup> {
     let hir = regex_syntax::parse(source).ok()?;
     let anchored = hir.properties().look_set_prefix().contains(Look::Start);
-    let folded = asks_case_insensitive(source);
-    let (found, at_start) = required(&hir, folded)?;
+    let (found, at_start) = required(&hir)?;
     Some(Lookup {
         found,
         anchored: anchored && at_start,
-        folded,
-    })
-}
-
-/// Whether a group of `source` turns on the `i` flag. Either answer keeps every match: literals
-/// as written still list each case a case-insensitive class allows, and folded ones are looked
-/// up ignoring case.
-fn asks_case_insensitive(source: &str) -> bool {
-    source.match_indices("(?").any(|(at, _)| {
-        source
-            .get(at + 2..)
-            .unwrap_or_default()
-            .chars()
-            .take_while(char::is_ascii_alphabetic)
-            .any(|flag| flag == 'i')
     })
 }
 
@@ -283,58 +252,33 @@ fn strength(found: &[Vec<u8>]) -> usize {
         .unwrap_or(0)
 }
 
-fn fold_ascii_bytes(bytes: &[u8], fold: bool) -> Vec<u8> {
-    if fold {
-        bytes.iter().map(u8::to_ascii_lowercase).collect()
-    } else {
-        bytes.to_vec()
-    }
-}
-
-/// Every string `hir` matches, ASCII-lowercased when `fold` (while keeping distinct non-ASCII
-/// UTF-8 case-folding variants such as Kelvin sign `K` and long s `ſ` so the
-/// ASCII-case-insensitive Aho-Corasick automaton remains a strict superset of Unicode regex
-/// matches).
-fn exact(hir: &Hir, fold: bool) -> Option<Vec<Vec<u8>>> {
+/// Every string `hir` matches, ASCII-lowercased. Non-ASCII case variants such as the Kelvin
+/// sign `K` and long s `ſ` stay apart, as lowercasing the URL leaves them too.
+fn exact(hir: &Hir) -> Option<Vec<Vec<u8>>> {
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => Some(vec![Vec::new()]),
-        HirKind::Literal(literal) => Some(vec![fold_ascii_bytes(&literal.0, fold)]),
-        HirKind::Class(class) => {
+        HirKind::Literal(literal) => Some(vec![literal.0.to_ascii_lowercase()]),
+        HirKind::Class(Class::Unicode(class)) => {
             let mut found: Vec<Vec<u8>> = Vec::new();
-            match class {
-                Class::Unicode(class) => {
-                    for range in class.iter() {
-                        for c in range.start()..=range.end() {
-                            let mut buf = [0u8; 4];
-                            let bytes = fold_ascii_bytes(c.encode_utf8(&mut buf).as_bytes(), fold);
-                            if !found.contains(&bytes) {
-                                found.push(bytes);
-                                if found.len() > FEW {
-                                    return None;
-                                }
-                            }
-                        }
-                    }
-                }
-                Class::Bytes(class) => {
-                    for range in class.iter() {
-                        for b in range.start()..=range.end() {
-                            let lowered = if fold { b.to_ascii_lowercase() } else { b };
-                            if !found.iter().any(|item| item.as_slice() == [lowered]) {
-                                found.push(vec![lowered]);
-                                if found.len() > FEW {
-                                    return None;
-                                }
-                            }
+            for range in class.iter() {
+                for c in range.start()..=range.end() {
+                    let mut buf = [0u8; 4];
+                    let bytes = c.encode_utf8(&mut buf).as_bytes().to_ascii_lowercase();
+                    if !found.contains(&bytes) {
+                        found.push(bytes);
+                        if found.len() > FEW {
+                            return None;
                         }
                     }
                 }
             }
             Some(found)
         }
-        HirKind::Capture(capture) => exact(&capture.sub, fold),
+        // A byte class with members takes `(?-u)`, which a rule's regex refuses.
+        HirKind::Class(Class::Bytes(_)) => None,
+        HirKind::Capture(capture) => exact(&capture.sub),
         HirKind::Repetition(repetition) if repetition.min == 0 && repetition.max == Some(1) => {
-            let mut found = exact(&repetition.sub, fold)?;
+            let mut found = exact(&repetition.sub)?;
             found.push(Vec::new());
             found.sort_unstable();
             found.dedup();
@@ -343,14 +287,14 @@ fn exact(hir: &Hir, fold: bool) -> Option<Vec<Vec<u8>>> {
         HirKind::Alternation(branches) => {
             let mut found = Vec::new();
             for branch in branches {
-                found.extend(exact(branch, fold)?);
+                found.extend(exact(branch)?);
             }
             found.sort_unstable();
             found.dedup();
             (found.len() <= MOST).then_some(found)
         }
         HirKind::Concat(parts) => parts.iter().try_fold(vec![Vec::new()], |found, part| {
-            product(&found, &exact(part, fold)?)
+            product(&found, &exact(part)?)
         }),
         HirKind::Repetition(_) => None,
     }
@@ -376,21 +320,21 @@ fn product(left: &[Vec<u8>], right: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
 
 /// Literals one of which every match of `hir` contains, the strongest set found, and whether
 /// a match starts with them.
-fn required(hir: &Hir, fold: bool) -> Option<(Vec<Vec<u8>>, bool)> {
+fn required(hir: &Hir) -> Option<(Vec<Vec<u8>>, bool)> {
     let usable = |found: &[Vec<u8>]| {
         !found.is_empty() && found.iter().all(|literal| !literal.is_empty()) && strength(found) > 0
     };
-    if let Some(found) = exact(hir, fold).filter(|found| usable(found)) {
+    if let Some(found) = exact(hir).filter(|found| usable(found)) {
         return Some((found, true));
     }
     match hir.kind() {
-        HirKind::Capture(capture) => required(&capture.sub, fold),
-        HirKind::Repetition(repetition) if repetition.min >= 1 => required(&repetition.sub, fold),
+        HirKind::Capture(capture) => required(&capture.sub),
+        HirKind::Repetition(repetition) if repetition.min >= 1 => required(&repetition.sub),
         HirKind::Alternation(branches) => {
             let mut found = Vec::new();
             let mut at_start = true;
             for branch in branches {
-                let (branch, start) = required(branch, fold)?;
+                let (branch, start) = required(branch)?;
                 found.extend(branch);
                 at_start &= start;
             }
@@ -412,7 +356,7 @@ fn required(hir: &Hir, fold: bool) -> Option<(Vec<Vec<u8>>, bool)> {
             let mut run: Vec<Vec<u8>> = vec![Vec::new()];
             let mut run_at_start = true;
             for part in parts {
-                if let Some(part_exact) = exact(part, fold) {
+                if let Some(part_exact) = exact(part) {
                     match product(&run, &part_exact) {
                         Some(longer) => run = longer,
                         None => {
@@ -423,7 +367,7 @@ fn required(hir: &Hir, fold: bool) -> Option<(Vec<Vec<u8>>, bool)> {
                     continue;
                 }
                 keep(std::mem::replace(&mut run, vec![Vec::new()]), run_at_start);
-                if let Some((found, _)) = required(part, fold) {
+                if let Some((found, _)) = required(part) {
                     keep(found, false);
                 }
                 run_at_start = false;

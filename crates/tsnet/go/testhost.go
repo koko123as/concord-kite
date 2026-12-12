@@ -60,6 +60,7 @@ static int32_t t_prepare(void *u, int64_t fd, int32_t f, int32_t d, const char *
     return 0;
 }
 extern void cts_test_go_netmap(const char *t, size_t l);
+extern void cts_test_go_login(const char *t, size_t l);
 static void t_event(void *u, int32_t kind, const char *t, size_t l) {
     cts_test_note();
     if (kind == CTS_EVENT_FAILED) {
@@ -69,6 +70,8 @@ static void t_event(void *u, int32_t kind, const char *t, size_t l) {
         atomic_fetch_add(&cts_test_failed, 1);
     } else if (kind == CTS_EVENT_NETMAP && t != NULL) {
         cts_test_go_netmap(t, l);
+    } else if (kind == CTS_EVENT_LOGIN && t != NULL) {
+        cts_test_go_login(t, l);
     }
 }
 static void t_dns(void *u, uint64_t id, const uint8_t *m, size_t l, const char *e, size_t el) {
@@ -161,6 +164,7 @@ import "unsafe"
 
 func testReset() {
 	testResetNetmaps()
+	testResetLogins()
 	C.cts_test_reset()
 }
 func testMarkStopped()         { C.cts_test_mark_stopped() }

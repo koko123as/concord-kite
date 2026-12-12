@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, CoreError, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
@@ -77,12 +77,26 @@ impl Outbound for Muxed {
     }
 }
 
+tokio::task_local! {
+    /// The nodes whose mux sessions this dial is part of making. Such a dial starts a fresh
+    /// `DialCx`, so a `dialer-proxy` loop through two of them shows only here.
+    static MUX_DIALS: Vec<Arc<str>>;
+}
+
 fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {
     Arc::new(move |target: Address| {
         let inner = inner.clone();
         Box::pin(async move {
+            let node = &inner.info().name;
+            let mut dialing = MUX_DIALS.try_with(Clone::clone).unwrap_or_default();
+            // By instance: two nodes of different providers may share a name.
+            if dialing.iter().any(|seen| Arc::ptr_eq(seen, node)) {
+                return Err(CoreError::DialerLoop(node.to_string()).into());
+            }
+            dialing.push(node.clone());
             let scope = current_dial_scope().unwrap_or_default();
-            inner.connect(&scope.cx()?, &target).await
+            let cx = scope.cx()?;
+            MUX_DIALS.scope(dialing, inner.connect(&cx, &target)).await
         })
     })
 }
@@ -128,6 +142,7 @@ pub(crate) fn wrap(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use concord_common::{Initiator, OutboundKind};
@@ -223,9 +238,88 @@ mod tests {
         }
     }
 
+    struct Through {
+        info: OutboundInfo,
+        next: OnceLock<Arc<dyn Outbound>>,
+    }
+
+    #[async_trait]
+    impl Outbound for Through {
+        fn info(&self) -> &OutboundInfo {
+            &self.info
+        }
+
+        async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+            tokio::task::yield_now().await;
+            let Some(next) = self.next.get() else {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            };
+            next.connect(cx, dst).await
+        }
+
+        async fn associate(
+            &self,
+            _cx: &DialCx<'_>,
+            _hint: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    fn through(name: &str) -> Arc<Through> {
+        Arc::new(Through {
+            info: crate::node::info(name, OutboundKind::Direct, "127.0.0.1", 443, false),
+            next: OnceLock::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn two_muxed_nodes_that_share_a_name_are_not_a_dialer_loop() {
+        let tracked = crate::testing::Tracked::new();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Proxy, None);
+        let (outer, inner) = (through("same"), through("same"));
+        let muxed_inner = wrap(inner, &SmuxOpts::default(), &tracked.tasks).unwrap();
+        assert!(outer.next.set(muxed_inner).is_ok());
+        let muxed = wrap(outer, &SmuxOpts::default(), &tracked.tasks).unwrap();
+
+        let dst = Address::new("10.0.0.1", 80);
+        let err = muxed.connect(&cx, &dst).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+    }
+
+    #[tokio::test]
+    async fn two_muxed_nodes_that_dial_through_each_other_are_a_dialer_loop() {
+        let tracked = crate::testing::Tracked::new();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Proxy, None);
+        let dst = Address::new("10.0.0.1", 80);
+        for max_connections in [0, 1] {
+            let opts = SmuxOpts {
+                max_connections,
+                ..SmuxOpts::default()
+            };
+            let (a, b) = (through("a"), through("b"));
+            let muxed_a = wrap(a.clone(), &opts, &tracked.tasks).unwrap();
+            let muxed_b = wrap(b.clone(), &opts, &tracked.tasks).unwrap();
+            assert!(a.next.set(muxed_b.clone()).is_ok());
+            assert!(b.next.set(muxed_a.clone()).is_ok());
+
+            // Both at once, so that each finds the other's session already being dialed.
+            let (from_a, from_b) =
+                tokio::join!(muxed_a.connect(&cx, &dst), muxed_b.connect(&cx, &dst));
+            for stream in [from_a, from_b] {
+                let err = stream.err().unwrap();
+                assert!(
+                    matches!(CoreError::of(&err), Some(CoreError::DialerLoop(_))),
+                    "{max_connections}: {err}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn mesh_backed_smux_session_refuses_barred_flow_and_closes_reset_window() {
-        use concord_common::CoreError;
         use concord_common::mesh::TAILSCALE;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

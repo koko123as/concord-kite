@@ -218,6 +218,19 @@ pub fn decode_bounded(
     expected: MrsBehavior,
     max_uncompressed: u64,
 ) -> Result<Mrs, FormatError> {
+    read(buf, Some(expected), max_uncompressed)
+}
+
+/// As `decode_bounded`, for whichever behavior the header declares.
+pub fn decode_any_bounded(buf: &[u8], max_uncompressed: u64) -> Result<Mrs, FormatError> {
+    read(buf, None, max_uncompressed)
+}
+
+fn read(
+    buf: &[u8],
+    expected: Option<MrsBehavior>,
+    max_uncompressed: u64,
+) -> Result<Mrs, FormatError> {
     let output_limit = max_uncompressed.min(max_slice_bytes());
     let mut decoder = FrameDecoder::new();
     let window_limit = decoder
@@ -241,9 +254,12 @@ pub fn decode_bounded(
     if cur.bytes(4)? != MAGIC {
         return Err(FormatError::new("invalid MrsMagic bytes"));
     }
-    if cur.u8()? != expected.byte() {
-        return Err(FormatError::new("invalid behavior"));
-    }
+    let declared = cur.u8()?;
+    let behavior = [MrsBehavior::Domain, MrsBehavior::IpCidr]
+        .into_iter()
+        .find(|behavior| behavior.byte() == declared)
+        .filter(|&behavior| expected.is_none_or(|expected| expected == behavior))
+        .ok_or_else(|| FormatError::new("invalid behavior"))?;
     let count = cur.i64()?;
     let extra = cur.i64()?;
     if extra < 0 {
@@ -262,7 +278,7 @@ pub fn decode_bounded(
     }
     let mut body = Vec::new();
     reader.read_to_end(&mut body).map_err(read_err)?;
-    let (payload, consumed) = match expected {
+    let (payload, consumed) = match behavior {
         MrsBehavior::Domain => {
             DomainSet::read_bin(&body).map(|(s, n)| (MrsPayload::Domain(s), n))?
         }

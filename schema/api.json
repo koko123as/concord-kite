@@ -440,6 +440,17 @@
       }
     },
     {
+      "name": "ruleSet.inspect",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/RuleSetCompileParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RuleSetInfo"
+      }
+    },
+    {
       "name": "geo.update",
       "kind": "unary",
       "exec": "concurrent",
@@ -764,6 +775,17 @@
     },
     {
       "name": "mesh.logout",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/MeshParams"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "mesh.login",
       "kind": "unary",
       "exec": "serial",
       "params": {
@@ -1392,7 +1414,8 @@
       },
       "required": [
         "warnings"
-      ]
+      ],
+      "description": "What `core.lastWarnings` answers: the warnings of the config in force. Those about a proxy\nprovider's nodes are those of the content it holds now, so read again after its\n`resourceUpdate` says `updated`."
     },
     "Warning": {
       "type": "object",
@@ -1412,12 +1435,46 @@
         },
         "message": {
           "type": "string"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The profile key the warning is about, the same wherever it was found, except a DNS\nupstream's, which carries its index."
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WarningSubject"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The node or listener it is about; `message` opens with its name and `: `."
         }
       },
       "required": [
         "level",
         "path",
         "message"
+      ]
+    },
+    "WarningSubject": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "`node` or `listener`."
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name"
       ]
     },
     "ConfigApplyParams": {
@@ -4845,8 +4902,8 @@
         "state": {
           "$ref": "#/$defs/MeshState"
         },
-        "loginUrl": {
-          "type": "string"
+        "login": {
+          "$ref": "#/$defs/MeshLogin"
         },
         "error": {
           "type": "string"
@@ -4879,6 +4936,7 @@
       "required": [
         "network",
         "state",
+        "login",
         "name",
         "exitNode",
         "peers"
@@ -4901,7 +4959,7 @@
         {
           "type": "string",
           "const": "needsLogin",
-          "description": "The user has to open `loginUrl`."
+          "description": "The user has to log in; `login` says where that stands."
         },
         {
           "type": "string",
@@ -4914,6 +4972,71 @@
           "description": "The network could not be started; `error` says why."
         }
       ]
+    },
+    "MeshLogin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "idle"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "description": "None is under way."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "fetching"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "description": "A link has been asked for and has not arrived."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "ready"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "url"
+          ],
+          "description": "The link the user has to open."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "failed"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "error"
+          ],
+          "description": "Why there is no link. `mesh.login` asks again; nothing else does."
+        }
+      ],
+      "description": "Where an interactive login stands."
     },
     "MeshPeer": {
       "type": "object",

@@ -2,6 +2,7 @@
 //! over the control connection (`config.validate`, `core.init`, `config.apply`, `engine.start`).
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -109,12 +110,26 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
         Arc::clone(&control),
         controller_stop.clone(),
     ));
-    let code = match start(&control, &options).await {
-        Ok(home) => {
-            serve(&control, &options, &home).await;
+    let terminated = super::termination();
+    tokio::pin!(terminated);
+    let mut hangup = Hangup::new();
+    // `start` can be dropped at any await: what it has begun to put in force finishes on the engine's own task,
+    // which `shut_down` waits for before undoing it.
+    let started = tokio::select! {
+        // `termination` installs its handlers when first polled, which has to be before `start` sets anything up.
+        biased;
+        () = &mut terminated => None,
+        () = hangup.recv() => Some(Err("SIGHUP before the core had started".to_owned())),
+        started = start(&control, &options) => Some(started),
+    };
+    let code = match started {
+        None => ExitCode::SUCCESS,
+        Some(Ok(home)) => {
+            eprintln!("[INFO] started");
+            serve(&control, &options, &home, terminated, hangup).await;
             ExitCode::SUCCESS
         }
-        Err(message) => {
+        Some(Err(message)) => {
             eprintln!("[ERROR] {message}");
             ExitCode::FAILURE
         }
@@ -176,19 +191,25 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
     Ok(())
 }
 
-async fn serve(control: &Control, options: &Options, home: &Path) {
-    let terminated = super::termination();
-    tokio::pin!(terminated);
-    let mut hangup = Hangup::new();
+async fn serve(
+    control: &Control,
+    options: &Options,
+    home: &Path,
+    mut terminated: Pin<&mut impl Future<Output = ()>>,
+    mut hangup: Hangup,
+) {
     loop {
         tokio::select! {
             () = &mut terminated => return,
-            () = hangup.recv() => {
-                match load(control, options, home).await {
-                    Ok(()) => eprintln!("[INFO] reloaded the config"),
-                    Err(message) => eprintln!("[ERROR] reload: {message}"),
-                }
-            }
+            () = hangup.recv() => {}
+        }
+        let reloaded = tokio::select! {
+            () = &mut terminated => return,
+            reloaded = load(control, options, home) => reloaded,
+        };
+        match reloaded {
+            Ok(()) => eprintln!("[INFO] reloaded the config"),
+            Err(message) => eprintln!("[ERROR] reload: {message}"),
         }
     }
 }

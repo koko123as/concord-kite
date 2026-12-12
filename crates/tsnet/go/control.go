@@ -22,8 +22,9 @@ import (
 )
 
 // controlRequest is one thing Concord asks of a running node. Op is "set_exit_node" (ExitNode:
-// an IP, a name, "auto:any", or empty for none), "logout", "ping" (Addr: a peer's Tailscale
-// IP) or "traffic".
+// an IP, a name, "auto:any", or empty for none), "logout", "login" (asks for a new login
+// link, which arrives as a CTS_EVENT_LOGIN), "ping" (Addr: a peer's Tailscale IP) or
+// "traffic".
 type controlRequest struct {
 	Op        string `json:"op"`
 	ExitNode  string `json:"exit_node"`
@@ -110,9 +111,15 @@ func (n *node) request(raw []byte) (_ []byte, err error) {
 	}()
 	switch req.Op {
 	case "set_exit_node":
-		return []byte("{}"), n.backend.setExitNode(ctx, req.ExitNode)
+		err := n.backend.setExitNode(ctx, req.ExitNode)
+		if err == nil {
+			n.exitSet.Store(&req.ExitNode)
+		}
+		return []byte("{}"), err
 	case "logout":
 		return []byte("{}"), n.backend.logout(ctx)
+	case "login":
+		return []byte("{}"), n.logins.login()
 	case "ping":
 		return n.ping(ctx, req.Addr)
 	case "traffic":
@@ -122,6 +129,10 @@ func (n *node) request(raw []byte) (_ []byte, err error) {
 }
 
 func (b serverBackend) logout(ctx context.Context) error {
+	// First, so a core that dies during the logout does not join again at its next start.
+	if err := b.n.retireAuthKey(); err != nil {
+		return err
+	}
 	return b.n.server.Logout(ctx)
 }
 

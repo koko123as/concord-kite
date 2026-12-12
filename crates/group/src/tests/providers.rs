@@ -1032,7 +1032,11 @@ impl NodeFactory for PauseFactory {
         self.inner.build_def(def)
     }
 
-    fn build_map(&self, map: &serde_json::Map<String, serde_json::Value>) -> Result<Built, String> {
+    fn build_map(
+        &self,
+        map: &serde_json::Map<String, serde_json::Value>,
+        parsed: &mut dyn FnMut(&concord_config::proxy::ProxyDef),
+    ) -> Result<Built, String> {
         if map.get("name").and_then(serde_json::Value::as_str) == Some(self.pause_name) {
             self.entered.notify_one();
             let mut open = lock(&self.release.0);
@@ -1040,7 +1044,7 @@ impl NodeFactory for PauseFactory {
                 open = self.release.1.wait(open).unwrap_or_else(|e| e.into_inner());
             }
         }
-        self.inner.build_map(map)
+        self.inner.build_map(map, parsed)
     }
 }
 

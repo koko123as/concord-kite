@@ -168,7 +168,6 @@ fn a_script_view_names_it_as_the_tasks_do() {
         .collect();
     let candidate = crate::config::PreparedCandidate::prepare(
         concord_config::MitmDef::read(&raw),
-        crate::limits::LimitsProfile::current(),
         &env,
         &std::collections::HashMap::new(),
     );

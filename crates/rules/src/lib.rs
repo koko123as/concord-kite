@@ -29,6 +29,7 @@ pub use program::{
 pub use ruleset::{
     Behavior, CompileSetError, CompiledRuleSet, Format, GeoFault, ParsedRuleSet, RuleSet,
     RuleSetError, RuleSetHandle, RuleSetStore, SetInfo, compile_rule_set, dump_mrs,
+    inspect_rule_set,
 };
 pub use run::Run;
 pub use stats::RuleActivity;

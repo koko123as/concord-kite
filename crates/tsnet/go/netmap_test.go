@@ -177,8 +177,8 @@ func TestDigestOfAnUnchangedTailnetHasTheSameBytes(t *testing.T) {
 }
 
 func TestDigestBeforeLoginHasNoSelf(t *testing.T) {
-	got := buildDigest(&ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.test/a"}, nil, nil)
-	if got.Self != nil || got.AuthURL != "https://login.test/a" || got.Peers == nil {
+	got := buildDigest(&ipnstate.Status{BackendState: "NeedsLogin"}, nil, nil)
+	if got.Self != nil || got.Peers == nil {
 		t.Fatalf("%+v", got)
 	}
 }

@@ -10,7 +10,9 @@ use concord_common::{
 };
 use concord_config::dns::{DnsConfig, parse_upstream};
 use concord_config::hosts::HostsConfig;
-use concord_dns::{NoRules, Resolver, ResolverDeps, UpstreamDialer, UpstreamTunnel};
+use concord_dns::{
+    NoRules, Resolver, ResolverDeps, UpstreamDialer, UpstreamLookup, UpstreamTunnel,
+};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use concord_tls::TrustStore;
@@ -36,7 +38,12 @@ impl UpstreamDialer for NoTunnel {
         false
     }
 
-    async fn connect(&self, _via: &str, _target: &Address) -> io::Result<BoxStream> {
+    async fn connect(
+        &self,
+        _via: &str,
+        _target: &Address,
+        _lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream> {
         Err(io::Error::other("no tunnel"))
     }
 

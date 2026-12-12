@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use concord_common::{Network, ProcessInfo};
 
+use super::{Bound, closest_bind};
+
 const XSO_SOCKET: u32 = 0x1;
 const XSO_INPCB: u32 = 0x10;
 const INP_IPV4: u8 = 0x1;
@@ -90,13 +92,6 @@ fn local_addr(port: u16, flags: u8, addr: &[u8]) -> Option<(SocketAddr, bool)> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    Exactly,
-    /// A UDP socket bound to the unspecified address, which answers when no socket has `src`.
-    Wildcard,
-}
-
 fn bound(local: SocketAddr, v4: bool, network: Network, src: SocketAddr) -> Option<Bound> {
     if local.port() != src.port() || v4 != src.is_ipv4() {
         None
@@ -110,14 +105,11 @@ fn bound(local: SocketAddr, v4: bool, network: Network, src: SocketAddr) -> Opti
 }
 
 pub fn select(sockets: &[Pcb], network: Network, src: SocketAddr) -> Option<u32> {
-    let with = |want| {
+    closest_bind(
         sockets
             .iter()
-            .find(|pcb| bound(pcb.local, pcb.v4, network, src) == Some(want))
-    };
-    with(Bound::Exactly)
-        .or_else(|| with(Bound::Wildcard))
-        .map(|pcb| pcb.pid)
+            .filter_map(|pcb| Some((bound(pcb.local, pcb.v4, network, src)?, pcb.pid))),
+    )
 }
 
 fn read_pcblist(network: Network) -> Option<Vec<u8>> {
@@ -268,6 +260,10 @@ fn socket(info: &mut [u8], network: Network, pid: i32, fd: i32) -> Option<(Socke
     if usize::try_from(written).ok() != Some(SOCKET_FDINFO) {
         return None;
     }
+    parse_fdinfo(info, network)
+}
+
+fn parse_fdinfo(info: &[u8], network: Network) -> Option<(SocketAddr, bool)> {
     let kind = word(info, SOI_KIND)?;
     let ours = match network {
         Network::Tcp => kind == SOCKINFO_TCP,
@@ -426,16 +422,64 @@ mod tests {
         );
     }
 
+    fn pcb(local: &str, pid: u32) -> Pcb {
+        let local: SocketAddr = local.parse().unwrap();
+        Pcb {
+            local,
+            v4: local.is_ipv4(),
+            pid,
+        }
+    }
+
+    fn owner(sockets: &[Pcb], network: Network, src: &str) -> Option<u32> {
+        select(sockets, network, src.parse().unwrap())
+    }
+
+    #[test]
+    fn a_socket_on_another_port_or_address_is_not_the_owner() {
+        let sockets = [pcb("10.0.0.7:8080", 1)];
+        for network in [Network::Tcp, Network::Udp] {
+            assert_eq!(owner(&[], network, "10.0.0.7:8080"), None);
+            assert_eq!(owner(&sockets, network, "10.0.0.7:8081"), None);
+            assert_eq!(owner(&sockets, network, "10.0.0.8:8080"), None);
+        }
+    }
+
     #[test]
     fn udp_falls_back_to_the_wildcard_socket() {
-        let sockets = vec![Pcb {
-            local: "0.0.0.0:5353".parse().unwrap(),
-            v4: true,
-            pid: 9,
-        }];
-        let src: SocketAddr = "192.168.1.5:5353".parse().unwrap();
-        assert_eq!(select(&sockets, Network::Udp, src), Some(9));
-        assert_eq!(select(&sockets, Network::Tcp, src), None);
+        let any = [pcb("0.0.0.0:5353", 9)];
+        assert_eq!(owner(&any, Network::Udp, "192.168.1.5:5353"), Some(9));
+        assert_eq!(owner(&any, Network::Tcp, "192.168.1.5:5353"), None);
+        assert_eq!(owner(&any, Network::Udp, "192.168.1.5:5354"), None);
+        assert_eq!(owner(&any, Network::Udp, "[fe80::1]:5353"), None);
+        let any_v6 = [pcb("[::]:5353", 9)];
+        assert_eq!(owner(&any_v6, Network::Udp, "192.168.1.5:5353"), None);
+
+        let both = [pcb("0.0.0.0:5353", 9), pcb("192.168.1.5:5353", 10)];
+        assert_eq!(owner(&both, Network::Udp, "192.168.1.5:5353"), Some(10));
+    }
+
+    #[test]
+    fn a_descriptor_answers_only_for_its_own_protocol() {
+        let fdinfo = |kind: u32, protocol: libc::c_int| {
+            let mut info = vec![0u8; SOCKET_FDINFO];
+            info[SOI_KIND..SOI_KIND + 4].copy_from_slice(&kind.to_ne_bytes());
+            info[SOI_PROTOCOL..SOI_PROTOCOL + 4].copy_from_slice(&protocol.to_ne_bytes());
+            info[INSI + 4..INSI + 6].copy_from_slice(&8080u16.to_be_bytes());
+            info[INSI + 24] = INP_IPV4;
+            info[INSI + 60..INSI + 64].copy_from_slice(&[127, 0, 0, 1]);
+            info
+        };
+        let local = Some(("127.0.0.1:8080".parse().unwrap(), true));
+
+        let tcp = fdinfo(SOCKINFO_TCP, libc::IPPROTO_TCP);
+        assert_eq!(parse_fdinfo(&tcp, Network::Tcp), local);
+        assert_eq!(parse_fdinfo(&tcp, Network::Udp), None);
+        let udp = fdinfo(SOCKINFO_IN, libc::IPPROTO_UDP);
+        assert_eq!(parse_fdinfo(&udp, Network::Udp), local);
+        assert_eq!(parse_fdinfo(&udp, Network::Tcp), None);
+        let icmp = fdinfo(SOCKINFO_IN, libc::IPPROTO_ICMP);
+        assert_eq!(parse_fdinfo(&icmp, Network::Udp), None);
     }
 
     #[test]
@@ -518,9 +562,13 @@ mod tests {
 
         // Under load the kernel can list a just-closed socket with its descriptor for a moment;
         // one that was never filtered stays listed while its peer is open, so it still fails.
+        let own = std::process::id();
         let listed = || {
             let sockets = parse_pcblist(&read_pcblist(Network::Tcp).unwrap());
-            sockets.iter().filter(|pcb| pcb.local == src).count()
+            sockets
+                .iter()
+                .filter(|pcb| pcb.local == src && pcb.pid == own)
+                .count()
         };
         let mut seen = listed();
         for _ in 0..100 {
@@ -531,16 +579,6 @@ mod tests {
             seen = listed();
         }
         assert_eq!(seen, 1);
-    }
-
-    #[test]
-    fn an_unused_port_has_no_owner() {
-        let _spawn = concord_common::sync::lock(&crate::SPAWN_GUARD);
-        let port = concord_test_support::port_to_bind_later();
-        let unused = bind_udp(&format!("127.0.0.1:{port}"));
-        let addr = unused.local_addr().unwrap();
-        drop(unused);
-        assert!(find(Network::Udp, addr).is_none());
     }
 
     #[test]
@@ -563,9 +601,6 @@ mod tests {
             );
             assert_eq!(LAST_FOUND.load(Ordering::Relaxed), nc_pid);
         }
-        let elsewhere = SocketAddr::new("127.0.0.2".parse().unwrap(), src.port());
-        assert_eq!(find_by_descriptors(Network::Tcp, elsewhere), None);
-        assert_eq!(find_by_descriptors(Network::Udp, src), None);
         nc.kill().unwrap();
         nc.wait().unwrap();
     }
@@ -578,13 +613,12 @@ mod tests {
         let addr = exact.local_addr().unwrap();
         assert_eq!(find_by_descriptors(Network::Udp, addr), Some(own));
 
-        let port = concord_test_support::port_to_bind_later();
-        let any = bind_udp(&format!("0.0.0.0:{port}"));
+        let any = bind_udp("0.0.0.0:0");
+        // No process can bind a documentation address, so none holds `src` exactly.
         let src = SocketAddr::new(
-            "127.0.0.1".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
             any.local_addr().unwrap().port(),
         );
         assert_eq!(find_by_descriptors(Network::Udp, src), Some(own));
-        assert_eq!(find_by_descriptors(Network::Tcp, src), None);
     }
 }

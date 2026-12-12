@@ -9,7 +9,8 @@ use crate::{ABI_VERSION, IO_AGAIN, IO_CLOSED, IO_FAILED, IO_READ, IO_WRITE, Read
 #[derive(Debug)]
 pub enum Event<'a> {
     State(&'a str),
-    LoginUrl(&'a str),
+    /// Where a login stands, as JSON with `go/login.go`'s `loginEvent` fields.
+    Login(&'a str),
     /// `{"ipv4": "...", "ipv6": "..."}` once the node is running, and again if they change.
     Addrs(&'a str),
     Log(&'a str),

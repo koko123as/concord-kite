@@ -13,7 +13,7 @@ pub enum MeshNetwork {
 pub enum MeshState {
     /// Coming up. A node state the core does not know is reported as this too.
     Starting,
-    /// The user has to open `loginUrl`.
+    /// The user has to log in; `login` says where that stands.
     NeedsLogin,
     /// Logged in, and waiting for the network's admin to let the device in.
     NeedsApproval,
@@ -21,6 +21,21 @@ pub enum MeshState {
     Stopped,
     /// The network could not be started; `error` says why.
     Failed,
+}
+
+/// Where an interactive login stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum MeshLogin {
+    /// None is under way.
+    #[default]
+    Idle,
+    /// A link has been asked for and has not arrived.
+    Fetching,
+    /// The link the user has to open.
+    Ready { url: String },
+    /// Why there is no link. `mesh.login` asks again; nothing else does.
+    Failed { error: String },
 }
 
 /// How a ping reached its peer.
@@ -70,8 +85,7 @@ dto! {
     pub struct MeshStatus {
         pub network: MeshNetwork,
         pub state: MeshState,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        pub login_url: String,
+        pub login: MeshLogin,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub error: String,
         /// The network's own name, a tailnet's for tailscale.

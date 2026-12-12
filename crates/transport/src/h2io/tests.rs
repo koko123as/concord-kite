@@ -819,7 +819,7 @@ async fn split_handshake_writes_preface_settings_and_window_update_at_once() {
 
 type RawFrame = (u8, u8, Vec<u8>);
 
-async fn read_raw_frame(far: &mut DuplexStream) -> io::Result<RawFrame> {
+async fn read_raw_frame(far: &mut (impl AsyncRead + Unpin)) -> io::Result<RawFrame> {
     let mut header = [0; 9];
     far.read_exact(&mut header).await?;
     let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
@@ -973,4 +973,41 @@ async fn a_split_tunnel_whose_write_half_is_dropped_ends_its_read_half_without_a
         .unwrap();
     assert!(ended);
     assert_eq!(reason, Some(h2::Reason::CANCEL));
+}
+
+/// Returns the seconds until the client's first PING and until it closed the connection.
+pub(crate) async fn silent_after_a_window_update(mut far: DuplexStream) -> (u64, u64) {
+    let start = Instant::now();
+    far.write_all(&SETTINGS).await.unwrap();
+    let mut preface = [0; 24];
+    far.read_exact(&mut preface).await.unwrap();
+    let (mut read, mut write) = tokio::io::split(far);
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        write.write_all(&WINDOW_UPDATE).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut pinged = None;
+    while let Ok((kind, flags, _)) = read_raw_frame(&mut read).await {
+        if kind == 6 && flags == 0 {
+            pinged.get_or_insert(start.elapsed().as_secs());
+        }
+    }
+    writer.abort();
+    (
+        pinged.expect("closed without a PING"),
+        start.elapsed().as_secs(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ping_waits_a_full_interval_after_the_last_frame_read() {
+    let (near, far) = duplex(1 << 20);
+    let peer = tokio::spawn(silent_after_a_window_update(far));
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let interval = Some(Duration::from_secs(30));
+    let (_sender, _) = spawn_handshake(&client_builder(), Box::new(near), &tasks, interval)
+        .await
+        .unwrap();
+    assert_eq!(peer.await.unwrap(), (32, 47));
 }

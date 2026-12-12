@@ -1,6 +1,6 @@
 use concord_common::mesh;
 use concord_proto::types::{
-    MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
+    MeshLogin, MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
 };
 
 fn peer(peer: mesh::MeshPeer) -> MeshPeer {
@@ -31,7 +31,12 @@ pub fn mesh_status(network: MeshNetwork, status: mesh::MeshStatus) -> MeshStatus
             mesh::MeshState::Stopped => MeshState::Stopped,
             mesh::MeshState::Failed => MeshState::Failed,
         },
-        login_url: status.login_url,
+        login: match status.login {
+            mesh::MeshLogin::Idle => MeshLogin::Idle,
+            mesh::MeshLogin::Fetching => MeshLogin::Fetching,
+            mesh::MeshLogin::Ready(url) => MeshLogin::Ready { url },
+            mesh::MeshLogin::Failed(error) => MeshLogin::Failed { error },
+        },
         error: status.error,
         name: status.network,
         own: status.own.map(peer),

@@ -125,6 +125,22 @@ impl Control {
         })
     }
 
+    pub(super) async fn rule_set_inspect(
+        &self,
+        params: RuleSetCompileParams,
+    ) -> Result<RuleSetInfo, ApiError> {
+        self.require_initialized()?;
+        let info = self
+            .engine
+            .inspect_rule_set(&params.name, &params.url.unwrap_or_default())
+            .await
+            .map_err(core_error)?;
+        Ok(RuleSetInfo {
+            behavior: info.behavior.to_string(),
+            format: info.format.to_string(),
+        })
+    }
+
     pub(super) async fn geo_update(&self, params: GeoUpdateParams) -> Result<Empty, ApiError> {
         self.engine.geo_update(&params.kind).map_err(core_error)?;
         Ok(Empty {})

@@ -8,7 +8,6 @@ use serde::Deserialize;
 #[serde(default)]
 pub struct Digest {
     pub state: String,
-    pub auth_url: String,
     pub tailnet: String,
     pub magic_dns_suffix: String,
     #[serde(rename = "self")]

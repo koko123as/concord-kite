@@ -34,7 +34,28 @@ var (
 	testViaCur   *testViaOps
 	testNetmapMu sync.Mutex
 	testNetmaps  []string
+	testLogins   []string
 )
+
+//export cts_test_go_login
+func cts_test_go_login(t *C.char, l C.size_t) {
+	msg := C.GoStringN(t, C.int(l))
+	testNetmapMu.Lock()
+	testLogins = append(testLogins, msg)
+	testNetmapMu.Unlock()
+}
+
+func testResetLogins() {
+	testNetmapMu.Lock()
+	testLogins = nil
+	testNetmapMu.Unlock()
+}
+
+func testLoginEvents() []string {
+	testNetmapMu.Lock()
+	defer testNetmapMu.Unlock()
+	return append([]string(nil), testLogins...)
+}
 
 //export cts_test_go_netmap
 func cts_test_go_netmap(t *C.char, l C.size_t) {

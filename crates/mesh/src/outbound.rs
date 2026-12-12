@@ -17,8 +17,8 @@ use concord_proxy::stack::{Congestion, IpStream, SessionTunnel, StackSession, Tc
 use tokio::time::Instant;
 
 use crate::service::START_TIMEOUT;
-use crate::slot::{AddrVerdict, HeldName, PublishedView, TailnetSlot, TunnelGenErr, ViewPermit};
-use crate::tunnel::{ExchangeErr, Tunnel};
+use crate::slot::{AddrVerdict, NameErr, PublishedView, TailnetSlot, TunnelGenErr, ViewPermit};
+use crate::tunnel::Tunnel;
 
 pub(crate) struct TailscaleOutbound {
     pub(crate) slot: TailnetSlot,
@@ -239,24 +239,6 @@ async fn admit_publish(
     }
 }
 
-async fn lookup_tailnet_admitted(
-    tunnel: &Tunnel,
-    view: &PublishedView,
-    permit: ViewPermit,
-    host: &str,
-) -> Result<LookupIps, ExchangeErr> {
-    if !host.contains('.') {
-        for candidate in view.snapshot.claims.completions(host) {
-            match tunnel.lookup_admitted(permit.rev, &candidate).await {
-                Ok(found) => return Ok(found),
-                Err(ExchangeErr::StaleRev) => return Err(ExchangeErr::StaleRev),
-                Err(ExchangeErr::Io(_)) => {}
-            }
-        }
-    }
-    tunnel.lookup_admitted(permit.rev, host).await
-}
-
 async fn filter_ips_with_judge(
     slot: &TailnetSlot,
     raw: &LookupIps,
@@ -292,42 +274,33 @@ async fn filter_ips_with_judge(
 
 async fn lookup_held_name(
     slot: &TailnetSlot,
-    (mut view, mut claim): (Arc<PublishedView>, HeldName),
     host: &str,
     deadline: Instant,
     claims: &mut DialClaims,
     refused: impl FnOnce() -> io::Error,
 ) -> io::Result<LookupIps> {
-    loop {
-        match claim {
-            HeldName::Refuse => return Err(refused()),
-            HeldName::Wait(rev) => {
-                *claims = DialClaims::Waited;
-                slot.wait_view_after(rev, deadline).await?;
-            }
-            HeldName::Answer(permit) => match slot.ready_tunnel(permit)? {
-                Some(tunnel) => match lookup_tailnet_admitted(&tunnel, &view, permit, host).await {
-                    Ok(found) => return Ok(found),
-                    Err(ExchangeErr::StaleRev) => {
-                        slot.wait_view_after(permit.rev, deadline).await?;
-                    }
-                    Err(ExchangeErr::Io(err)) => return Err(err),
-                },
-                None => {
-                    slot.wait_view_after(permit.rev, deadline)
-                        .await
-                        .map_err(|err| match err.kind() {
-                            io::ErrorKind::TimedOut => slot.not_running(),
-                            _ => err,
-                        })?
-                }
+    let mut waited = false;
+    let found = slot
+        .ask_name(
+            host,
+            deadline,
+            &mut waited,
+            |tunnel, view, permit| async move {
+                let completions = view.snapshot.claims.completions(host);
+                tunnel.lookup_admitted(permit.rev, host, &completions).await
             },
-        }
-        view = slot.view();
-        claim = view.judge_name(host).held().ok_or_else(|| {
-            Refused::error(io::ErrorKind::AddrNotAvailable, "tailnet name withdrawn")
-        })?;
+        )
+        .await;
+    if waited {
+        *claims = DialClaims::Waited;
     }
+    found.map_err(|err| match err {
+        NameErr::Refused => refused(),
+        NameErr::Withdrawn => {
+            Refused::error(io::ErrorKind::AddrNotAvailable, "tailnet name withdrawn")
+        }
+        NameErr::Io(err) => err,
+    })
 }
 
 // The profile resolver is available only until mesh first claims the name, including across dials.
@@ -341,12 +314,10 @@ async fn resolve_domain_for_dial(
 ) -> io::Result<(Arc<PublishedView>, LookupIps)> {
     let raw = loop {
         let view = slot.view();
-        if let Some(claim) = view.judge_name(host).held() {
+        if view.judge_name(host).held().is_some() {
             claims.claim_name();
-            break lookup_held_name(slot, (view, claim), host, deadline, claims, || {
-                Denied::Refused.error(dst)
-            })
-            .await?;
+            break lookup_held_name(slot, host, deadline, claims, || Denied::Refused.error(dst))
+                .await?;
         }
         if !claims.can_query_profile() {
             return Err(Denied::Refused.error(dst));
@@ -498,25 +469,21 @@ impl Outbound for TailscaleOutbound {
     }
 
     async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
-        let initial = self.slot.view();
-        let held = initial.judge_name(host).held();
+        let held = self.slot.view().judge_name(host).held().is_some();
         let dst = Address::Domain(host.into(), 0);
-        if held.is_none() && DialClaims::routed(cx, &dst).can_query_profile() {
+        if !held && DialClaims::routed(cx, &dst).can_query_profile() {
             return None;
         }
         let deadline = dial_deadline(cx);
         let resolved = async {
             cx.admits(TAILSCALE)?;
-            let claim = held.ok_or_else(|| Denied::Refused.error(&dst))?;
+            if !held {
+                return Err(Denied::Refused.error(&dst));
+            }
             let mut claims = DialClaims::MeshName;
-            let raw = lookup_held_name(
-                &self.slot,
-                (initial, claim),
-                host,
-                deadline,
-                &mut claims,
-                || self.slot.refuse_error("tailscale DNS claim refused"),
-            )
+            let raw = lookup_held_name(&self.slot, host, deadline, &mut claims, || {
+                self.slot.refuse_error("tailscale DNS claim refused")
+            })
             .await?;
             let (_, ips) =
                 filter_ips_with_judge(&self.slot, &raw, &dst, deadline, &mut claims).await?;
@@ -593,6 +560,8 @@ mod tests {
         SockOpts, Tasks,
     };
     use concord_proxy::stack::DirectRx;
+    use concord_tsnet::Host;
+    use hickory_proto::rr::RecordType;
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
@@ -651,6 +620,16 @@ mod tests {
         node_tasks: &Tasks,
         stop: &CancellationToken,
     ) -> Arc<Tunnel> {
+        wire_tunnel(slot, attempt, node_tasks, stop, None)
+    }
+
+    fn wire_tunnel(
+        slot: &TailnetSlot,
+        attempt: &Attempt,
+        node_tasks: &Tasks,
+        stop: &CancellationToken,
+        resolver: Option<crate::launch::StubDnsHandler>,
+    ) -> Arc<Tunnel> {
         let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: Arc::from(TAILSCALE),
@@ -663,6 +642,18 @@ mod tests {
             version: IpVersion::Dual,
         };
         let (bridge, _) = Bridge::new(start, node_tasks);
+        if let Some(resolver) = resolver {
+            attempt
+                .node
+                .launch(|| {
+                    Ok(ManagedNode::Stub {
+                        _guard: Box::new(()),
+                        sent_packets: None,
+                        dns: Some((bridge.clone(), resolver)),
+                    })
+                })
+                .unwrap();
+        }
         let rx: Box<dyn DirectRx> = Box::new(IdleRx(Arc::new(Notify::new())));
         let (tunnel, _send, _send_done, _rx_return) = Tunnel::wire(
             bridge,
@@ -762,8 +753,8 @@ mod tests {
         }
     }
 
-    /// A dial of a name the route claimed waits for the network's first stack. When the same
-    /// generation withdraws the name, the dial ends refused at that view, without the stack
+    /// A dial or a DNS query of a name the network holds waits for its first stack. When the
+    /// same generation withdraws the name, the wait ends refused at that view, without the stack
     /// coming up and without asking the profile's resolver; when nothing changes, it gives up at
     /// its deadline saying the node is not running.
     #[tokio::test]
@@ -772,7 +763,7 @@ mod tests {
         use std::task::Poll;
 
         for withdraw in [true, false] {
-            for entry in ["connect", "associate", "resolve_udp"] {
+            for entry in ["connect", "associate", "resolve_udp", "answer"] {
                 let tasks = Tasks::current(Default::default(), Default::default());
                 let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
                 let (attempt, _node_tasks) = Attempt::new_for_unit(1, &tasks);
@@ -819,11 +810,13 @@ mod tests {
                 let dst = Address::new(host, 80);
                 let deadline = (!withdraw).then(|| Instant::now() + Duration::from_millis(200));
                 let cx = DialCx::new(&env, Initiator::Other, deadline).with_mesh_name(Some(host));
+                let (_, query) = concord_proxy::stack::dns::query(host, RecordType::A).unwrap();
                 let dial = async {
                     match entry {
                         "connect" => outbound.connect(&cx, &dst).await.map(drop),
                         "associate" => outbound.associate(&cx, &dst).await.map(drop),
-                        _ => outbound.resolve_udp(&cx, host).await.unwrap().map(drop),
+                        "resolve_udp" => outbound.resolve_udp(&cx, host).await.unwrap().map(drop),
+                        _ => slot.answer(host, &query).await.map(drop),
                     }
                 };
                 let mut dial = std::pin::pin!(dial);
@@ -834,16 +827,23 @@ mod tests {
                         r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]}}"#;
                     assert!(matches!(netmap(withdrawn), ApplyResult::Applied));
                 }
-                let err = tokio::time::timeout(Duration::from_secs(2), dial)
+                // A query's deadline is the resolver's own, so the clock jumps to it.
+                if entry == "answer" && !withdraw {
+                    tokio::time::pause();
+                }
+                let err = tokio::time::timeout(Duration::from_secs(10), dial)
                     .await
                     .unwrap_or_else(|_| panic!("{entry} waited on past its view"))
                     .unwrap_err();
+                if entry == "answer" && !withdraw {
+                    tokio::time::resume();
+                }
+                let withdrawn_kind = match entry {
+                    "answer" => io::ErrorKind::NotConnected,
+                    _ => io::ErrorKind::AddrNotAvailable,
+                };
                 match withdraw {
-                    true => assert_eq!(
-                        err.kind(),
-                        io::ErrorKind::AddrNotAvailable,
-                        "{entry}: {err}"
-                    ),
+                    true => assert_eq!(err.kind(), withdrawn_kind, "{entry}: {err}"),
                     false => assert!(
                         err.to_string()
                             .contains("tailscale node is not running yet"),
@@ -853,6 +853,87 @@ mod tests {
                 assert_eq!(resolver.calls.load(Ordering::SeqCst), 0, "{entry}");
                 assert_eq!(slot.view().ready_stack_id, None);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_asks_a_single_label_as_a_query_does() {
+        use hickory_proto::op::{Message, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+
+        let netmap = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},
+            "peers":[{"id":"p","addrs":["100.64.0.9","100.64.0.99"]}],
+            "dns":{"search":["first.test","second.test"],"forward":["first.test","second.test"]}}"#;
+        let second = Some(IpAddr::from([100, 64, 0, 9]));
+        for (first_exists, second_exists, want) in [
+            (false, true, second),
+            (true, true, None),
+            (false, false, None),
+        ] {
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+            let (attempt, node_tasks) = Attempt::new_for_unit(1, &tasks);
+            let handler: crate::launch::StubDnsHandler = Arc::new(move |id, query, bridge| {
+                let mut message = Message::from_vec(query).unwrap();
+                let asked = message.queries[0].clone();
+                message.metadata.message_type = hickory_proto::op::MessageType::Response;
+                let (exists, ip) = match asked.name.to_ascii().as_str() {
+                    "app.first.test." => (first_exists, None),
+                    "app.second.test." => (second_exists, Some([100, 64, 0, 9])),
+                    _ => (true, Some([100, 64, 0, 99])),
+                };
+                if !exists {
+                    message.metadata.response_code = ResponseCode::NXDomain;
+                } else if let Some([a, b, c, d]) = ip
+                    && asked.query_type == RecordType::A
+                {
+                    let data = RData::A(A::new(a, b, c, d));
+                    message.add_answer(Record::from_rdata(asked.name, 60, data));
+                }
+                bridge.dns_answer(id, Ok(&message.to_vec().unwrap()));
+                true
+            });
+            let stop = CancellationToken::new();
+            let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(handler));
+            assert!(matches!(
+                slot.apply(SlotEvent::Start(StartRequest {
+                    attempt: attempt.clone(),
+                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    lease: StartLease::Current,
+                })),
+                ApplyResult::Started { generation: 1 }
+            ));
+            assert!(matches!(
+                slot.apply(SlotEvent::Netmap {
+                    generation: 1,
+                    json: netmap,
+                    links: &[],
+                }),
+                ApplyResult::Applied
+            ));
+            assert!(matches!(
+                slot.apply(SlotEvent::Tunnel {
+                    generation: 1,
+                    target_ver: 0,
+                    update: TunnelUpdate::Ready(tunnel),
+                }),
+                ApplyResult::Applied
+            ));
+            let env = test_env();
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let outbound = TailscaleOutbound {
+                slot: slot.clone(),
+                platform: test_platform(),
+                info: test_outbound_info(),
+            };
+            let dialled = outbound.resolve_udp(&cx, "app").await.unwrap();
+            assert_eq!(
+                dialled.ok(),
+                want,
+                "first exists: {first_exists}, second exists: {second_exists}"
+            );
+            stop.cancel();
         }
     }
 
@@ -1225,7 +1306,7 @@ mod tests {
         // NeedsLogin digest with exit_node set (simulating exit_node present on Guarded/Refuse):
         let _ = slot_b.apply(SlotEvent::Netmap {
             generation: 1,
-            json: r#"{"state":"NeedsLogin","auth_url":"https://login.test","exit_node":"p"}"#,
+            json: r#"{"state":"NeedsLogin","exit_node":"p"}"#,
             links: &[],
         });
 
@@ -2379,7 +2460,6 @@ mod tests {
         use std::net::Ipv4Addr;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use concord_tsnet::Host;
         use hickory_proto::op::Message;
         use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
 

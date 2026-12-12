@@ -172,12 +172,14 @@ impl Outbound for GateOutbound {
         _cx: &DialCx<'_>,
         _hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
+        // Registered before the dial is counted: a test releases it on seeing the count, and
+        // `notify_waiters` keeps nothing for a later waiter.
+        let released = self.release.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
         self.dials.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
         if self.paused.load(Ordering::Acquire) {
-            let released = self.release.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
             self.entered.notify_waiters();
             released.await;
         }
@@ -223,6 +225,7 @@ impl NodeFactory for StaticFactory {
     fn build_map(
         &self,
         _map: &serde_json::Map<String, serde_json::Value>,
+        _parsed: &mut dyn FnMut(&concord_config::proxy::ProxyDef),
     ) -> Result<Built, String> {
         Ok(Built::Node(self.0.clone()))
     }

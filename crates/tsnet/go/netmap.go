@@ -25,7 +25,6 @@ import (
 // counters, endpoints), so it is sent only when the tailnet itself changed.
 type digest struct {
 	State          string       `json:"state"`
-	AuthURL        string       `json:"auth_url,omitempty"`
 	Tailnet        string       `json:"tailnet,omitempty"`
 	MagicDNSSuffix string       `json:"magic_dns_suffix,omitempty"`
 	Self           *digestPeer  `json:"self,omitempty"`
@@ -109,7 +108,6 @@ func ownAddress(route netip.Prefix, addrs []netip.Addr) bool {
 func buildDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs) digest {
 	out := digest{
 		State:          status.BackendState,
-		AuthURL:        status.AuthURL,
 		MagicDNSSuffix: status.MagicDNSSuffix,
 		Peers:          make([]digestPeer, 0, len(status.Peer)),
 	}
@@ -265,7 +263,7 @@ func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs
 	return buildDigest(status, effDNS, prefs), nil
 }
 
-// startExit applies the configured exit node IP on its first call and reports whether it did.
+// startExit applies the wanted exit node IP on its first call and reports whether it did.
 func (n *node) startExit() func() bool {
 	pending := n.exitNodeByIP()
 	return func() bool {
@@ -275,7 +273,7 @@ func (n *node) startExit() func() bool {
 		pending = false
 		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 		defer cancel()
-		err := n.backend.setExitNodeIP(ctx, n.cfg.ExitNode)
+		err := n.backend.setExitNodeIP(ctx, n.wantedExitNode())
 		if err != nil {
 			n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
 		}
@@ -293,6 +291,10 @@ func (n *node) digestLoop(startExit func() bool) {
 		case <-n.digestDue:
 		}
 		status, prefs, err := n.statusAndPrefs(n.ctx)
+		// A logout wipes the exit node with the profile.
+		if err == nil && prefs != nil && prefs.LoggedOut {
+			startExit = n.startExit()
+		}
 		if err == nil && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil && startExit() {
 			if s2, p2, err2 := n.statusAndPrefs(n.ctx); err2 == nil {
 				status, prefs = s2, p2

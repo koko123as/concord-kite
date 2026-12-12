@@ -49,7 +49,7 @@ pub(crate) fn decode_body(data: Vec<u8>, truncated: bool, encoding: &str, limit:
 /// Returns what it read before the data or the limit ran out, so a cut body still shows its start.
 fn decode(coding: &str, data: &[u8], limit: i64) -> Option<Decoded> {
     let reader: Box<dyn Read + '_> = match coding {
-        "gzip" | "x-gzip" => Box::new(flate2::read::GzDecoder::new(data)),
+        "gzip" | "x-gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(data)),
         "deflate" if looks_like_zlib(data) => Box::new(flate2::read::ZlibDecoder::new(data)),
         "deflate" => Box::new(flate2::read::DeflateDecoder::new(data)),
         "br" => Box::new(brotli_decompressor::Decompressor::new(data, 4096)),
@@ -126,6 +126,15 @@ mod tests {
         assert_eq!(
             decode_body(stacked, false, "gzip, gzip", 100).data,
             b"twice"
+        );
+    }
+
+    #[test]
+    fn every_member_of_a_gzip_body_decodes() {
+        let members = [gzip(b"first "), gzip(b"second")].concat();
+        assert_eq!(
+            decode_body(members, false, "gzip", 100).data,
+            b"first second"
         );
     }
 

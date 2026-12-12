@@ -741,7 +741,7 @@ mod tests {
 
         let sends = crate::testing::send_round(&*session, &payloads, dst).await;
 
-        let batched = concord_platform::UdpBatch::SENDS;
+        let batched = concord_platform::UdpBatch::SENDS_CONNECTED;
         assert_eq!(sends, if batched { 1 } else { payloads.len() }, "{cipher}");
         let server = server_of(cipher, password, &[], &Arc::default());
         let mut got = [0u8; 2048];

@@ -414,6 +414,7 @@ impl Tunnel {
             proxy,
             mesh_use: MeshUse::Allowed,
             live: runtime.live(),
+            lookup: None,
         }
     }
 

@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use concord_common::{BoxStream, Tasks};
-use concord_mitm::{
-    QuickJs, ScriptDial, ScriptInvocation, ScriptResponse, ScriptRuntime, default_limits,
-};
+use concord_mitm::{Limits, QuickJs, ScriptDial, ScriptInvocation, ScriptResponse, ScriptRuntime};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
@@ -43,7 +41,7 @@ async fn a_public_run_takes_a_body_within_one_script_slot_only() {
     let runtime = QuickJs::new(Arc::new(HomeDir::new(home.path())), trust);
     let program = runtime.compile("t", b"$done({})", 0).unwrap();
     program.run(invocation(3000)).await.unwrap();
-    let limits = default_limits(cfg!(target_os = "android"));
+    let limits = Limits::defaults();
     let slot = (limits.script_memory / limits.script_concurrency as u64) as usize;
     assert!(program.run(invocation(slot + 1)).await.is_err());
     let mut wider = invocation(slot + 1);

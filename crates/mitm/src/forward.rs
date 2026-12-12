@@ -172,7 +172,7 @@ impl Session {
                 limit: REQUEST_REWRITE_LIMIT as i64,
                 rules: body_rules,
                 coding,
-                jq_slots: self.core.shared.jq_slots.clone(),
+                jq: self.core.shared.jq.clone(),
             };
             match rewrite_body(
                 &mut out.headers,
@@ -316,7 +316,7 @@ impl Session {
                 limit: max_body,
                 rules: body_rules,
                 coding,
-                jq_slots: self.core.shared.jq_slots.clone(),
+                jq: self.core.shared.jq.clone(),
             };
             let tasks = &self.core.tasks;
             if rewrite_body(

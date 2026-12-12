@@ -77,7 +77,7 @@ async fn a_response_in_before_its_owner_runs_past_the_deadline_fails_the_open_an
         let (marker, _marker_send) = sender.send_request(http::Request::new(()), false).unwrap();
         marker.await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (mut body, owner) = H2Body::opening(send, response, deadline, any_status());
+        let (mut body, owner) = H2Body::opening(send, response, deadline, any_status(), || {});
         if late {
             advance(Duration::from_secs(2)).await;
         }
@@ -105,7 +105,7 @@ async fn an_open_that_fails_reaches_a_write_half_held_up_by_the_transport() {
         let mut sender = sender.ready().await.unwrap();
         let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (body, owner) = H2Body::opening(send, response, deadline, any_status());
+        let (body, owner) = H2Body::opening(send, response, deadline, any_status(), || {});
         let halt = CancellationToken::new();
         let tasks = Tasks::current(TaskTracker::new(), halt.clone());
         drop(tasks.spawn(owner));
@@ -157,7 +157,7 @@ async fn a_stream_given_up_before_its_owner_runs_is_cancelled_unchecked() {
             Ok(())
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (body, owner) = H2Body::opening(send, response, deadline, check);
+        let (body, owner) = H2Body::opening(send, response, deadline, check, || {});
         drop(body);
         owner.await;
         assert!(!checked.load(Ordering::SeqCst));
@@ -172,7 +172,7 @@ async fn stopping_the_task_that_owns_an_open_fails_the_read_and_resets_the_strea
     let stop = CancellationToken::new();
     let tasks = Tasks::current(TaskTracker::new(), stop.clone());
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (mut body, owner) = H2Body::opening(send, response, deadline, any_status());
+    let (mut body, owner) = H2Body::opening(send, response, deadline, any_status(), || {});
     drop(tasks.spawn(owner));
     stop.cancel();
     let read = timeout(Duration::from_secs(1), body.read(&mut [0u8; 1])).await;

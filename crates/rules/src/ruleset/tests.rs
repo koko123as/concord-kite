@@ -595,7 +595,7 @@ fn handles_swap_without_new_references() {
         &handle,
         &store.declare("ads", Behavior::IpCidr)
     ));
-    assert_eq!(handle.behavior(), Behavior::Domain);
+    assert_eq!(handle.declared(), Some(Behavior::Domain));
     let geo = GeoStore::new(".");
     assert!(!handle.match_domain("ads.example.com", &geo));
     assert!(handle.store(domain_set(&["+.example.com"])));

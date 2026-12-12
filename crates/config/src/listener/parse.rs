@@ -28,9 +28,10 @@ use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::lenient::Fields;
+use crate::lenient::{Fields, Ignored};
 use crate::net::parse_port_ranges;
-use crate::report::LoadReport;
+use crate::privileged_port;
+use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind};
 
 /// Every `type` mihomo's `listener/parse.go` knows. Those this core does not serve yet are
 /// skipped with a warning rather than refused, since a listener left closed changes no route.
@@ -80,7 +81,11 @@ fn skip<T>(reason: impl Into<String>) -> R<T> {
 }
 
 /// The inbound keys of the general section, which keeps them as written.
-pub fn from_general(general: &Map, report: &mut LoadReport) -> Result<InboundDefs> {
+pub fn from_general(
+    general: &Map,
+    platform: Platform,
+    report: &mut LoadReport,
+) -> Result<InboundDefs> {
     let listeners = match general.get("listeners") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
@@ -114,6 +119,7 @@ pub fn from_general(general: &Map, report: &mut LoadReport) -> Result<InboundDef
         tunnels,
         text("ss-config"),
         text("vmess-config"),
+        platform,
         report,
     )?;
     if let Some(Value::Object(tuic)) = general.get("tuic-server") {
@@ -122,13 +128,25 @@ pub fn from_general(general: &Map, report: &mut LoadReport) -> Result<InboundDef
             Ok(def) => defs.listeners.extend(def),
             Err(err) => {
                 defs.skipped.push(SkippedListener::Default("tuic-server"));
-                report.warn("listener_skipped", "tuic-server", err.to_string());
+                report.warn(Cause::ListenerSkipped, "tuic-server", err.to_string());
             }
         }
-        report.warn_ignored("", &f.take_ignored());
+        let about = Some((SubjectKind::Listener, DEFAULT_TUIC));
+        for note in f.take_ignored() {
+            report.add(Notice::ignored(&note, note.key.clone(), about));
+        }
+    }
+    for def in &mut defs.listeners {
+        if let Some(key) = def.default_of
+            && privileged_port::close_binds(&mut def.binds, platform)
+        {
+            report.add(privileged_port::inbound_notice(key, key));
+        }
     }
     Ok(defs)
 }
+
+const DEFAULT_TUIC: &str = "DEFAULT-TUIC";
 
 /// The top-level `tuic-server` (`config/config.go:334-347`), which has no client-auth,
 /// `bbr-profile` or `mux-option`, and which mihomo opens as
@@ -154,7 +172,7 @@ fn default_tuic(f: &mut Fields<'_>) -> Result<Option<ListenerDef>> {
     };
     let server = tuic_server(f, tls, String::new(), MuxServer::default())?;
     Ok(Some(ListenerDef {
-        name: "DEFAULT-TUIC".to_owned(),
+        name: DEFAULT_TUIC.to_owned(),
         binds: Binds::Addrs(addrs),
         rule: None,
         proxy: None,
@@ -169,32 +187,43 @@ pub fn read(
     tunnels: &[Value],
     ss_config: &str,
     vmess_config: &str,
+    platform: Platform,
     report: &mut LoadReport,
 ) -> Result<InboundDefs> {
     let mut defs = InboundDefs::default();
     let mut names = HashSet::new();
     for (index, map) in listeners.iter().enumerate() {
         let path = format!("listeners[{index}]");
-        let parsed = parse_listener(map).map_err(|err| match err {
+        let parsed = parse_listener(map, platform).map_err(|err| match err {
             Fail::Hard(err) => Fail::Hard(err.prefixed(&format!("listener {index}: "))),
             skip => skip,
         });
         match parsed {
-            Ok((def, ignored)) => {
+            Ok((mut def, ignored)) => {
                 if !names.insert(def.name.clone()) {
                     return Err(ConfigError::new(format!(
                         "listener {} is the duplicate name",
                         def.name
                     )));
                 }
-                for note in ignored {
-                    report.warn("listener_option", path.clone(), note);
+                let about = Some((SubjectKind::Listener, def.name.as_str()));
+                for note in &ignored {
+                    report.add(Notice::ignored(note, path.clone(), about));
+                }
+                if privileged_port::close_binds(&mut def.binds, platform) {
+                    report.add(
+                        privileged_port::inbound_notice(path, "port")
+                            .subject(SubjectKind::Listener, def.name.clone()),
+                    );
                 }
                 defs.listeners.push(def);
             }
             Err(Fail::Skip(Skip(reason))) => {
                 let name = Fields::new(map, "", true).string("name")?;
-                report.warn("listener_skipped", path, format!("{name}: {reason}"));
+                report.add(
+                    Notice::new(Kind::Warn(Cause::ListenerSkipped), path, reason)
+                        .subject(SubjectKind::Listener, name.clone()),
+                );
                 defs.skipped.push(SkippedListener::Named(name));
             }
             Err(Fail::Hard(err)) => return Err(err),
@@ -220,7 +249,7 @@ pub fn read(
             }),
             Err(err) => {
                 defs.skipped.push(SkippedListener::Default(key));
-                report.warn("listener_skipped", key, err.to_string());
+                report.warn(Cause::ListenerSkipped, key, err.to_string());
             }
         }
     }
@@ -295,14 +324,14 @@ fn unescape(part: &str) -> Option<String> {
     Some(decoded.into_owned())
 }
 
-fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
+fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>)> {
     let Some(Value::String(type_name)) = map.get("type") else {
         return Err(ConfigError::new("missing type").into());
     };
     if !LISTENER_TYPES.contains(&type_name.as_str()) {
         return Err(ConfigError::new(format!("unsupport proxy type: {type_name}")).into());
     }
-    let mut f = Fields::new(map, "", true);
+    let mut f = Fields::new(map, "", true).on(platform);
     f.require("name");
     f.unset()?;
     let name = f.string("name")?;
@@ -345,7 +374,7 @@ fn parse_listener(map: &Map) -> R<(ListenerDef, Vec<String>)> {
         }
         other => return skip(format!("listener type '{other}' is not implemented yet")),
     };
-    let ignored = f.take_ignored().iter().map(ToString::to_string).collect();
+    let ignored = f.take_ignored();
     f.finish()?;
     Ok((
         ListenerDef {
@@ -446,7 +475,8 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<TcpTls>> {
             return skip("ech-key requires certificate");
         }
         if !certificate.is_empty() || !private_key.is_empty() {
-            f.warn(
+            f.warn_skipped(
+                Cause::ListenerWithoutTls,
                 "certificate",
                 "TLS needs both certificate and private-key; served without TLS",
             );
@@ -507,8 +537,7 @@ fn mux_option(f: &mut Fields<'_>) -> R<MuxServer> {
         }
         None => None,
     };
-    let linux = cfg!(any(target_os = "linux", target_os = "android"));
-    if brutal.is_some() && !linux {
+    if brutal.is_some() && !f.platform().linux_kernel() {
         return skip("TCP Brutal is only supported on Linux");
     }
     Ok(MuxServer { padding, brutal })
@@ -577,7 +606,7 @@ fn tunnel_listener(f: &mut Fields<'_>) -> R<ListenerKind> {
         if matches!(name.as_str(), "tcp" | "udp") {
             known.push(name.as_str());
         } else {
-            f.warn("network", &format!("unknown network type {name}"));
+            f.note_skipped("network", &format!("unknown network type {name}"));
         }
     }
     Ok(ListenerKind::Tunnel {

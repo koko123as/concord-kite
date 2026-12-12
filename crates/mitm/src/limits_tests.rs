@@ -7,33 +7,16 @@ fn enter_now(pool: &ScriptPool) -> Option<ScriptPermit> {
 }
 
 #[test]
-fn desktop_defaults_follow_combo_1() {
-    let limits = RawLimits::default()
-        .resolve_for(LimitsProfile::Desktop)
-        .unwrap();
+fn defaults_follow_combo_1() {
+    let limits = resolve_limits(RawLimits::default()).unwrap();
     assert_eq!(limits.max_body_size, 10 << 20);
-    assert_eq!(limits.script_concurrency, 2);
-    assert_eq!(limits.body_buffer, 40 << 20);
-    assert_eq!(limits.script_memory, 240 << 20);
+    assert_eq!(limits.script_concurrency, 4);
+    assert_eq!(limits.body_buffer, 80 << 20);
+    assert_eq!(limits.script_memory, 480 << 20);
     assert_eq!(limits.certificate_cache, 1024);
     assert_eq!(limits.capture_entries, 2000);
     assert_eq!(limits.max_sessions, 0);
-    assert_eq!(limits.capture_bytes, 43_928_576);
-}
-
-#[test]
-fn android_defaults_follow_combo_1_and_keep_16_mib_capture() {
-    let limits = RawLimits::default()
-        .resolve_for(LimitsProfile::Android)
-        .unwrap();
-    assert_eq!(limits.max_body_size, 1 << 20);
-    assert_eq!(limits.script_concurrency, 2);
-    assert_eq!(limits.body_buffer, 4 << 20);
-    assert_eq!(limits.script_memory, 24 << 20);
-    assert_eq!(limits.certificate_cache, 256);
-    assert_eq!(limits.max_sessions, 256);
-    assert_eq!(limits.capture_entries, 500);
-    assert_eq!(limits.capture_bytes, 16 << 20);
+    assert_eq!(limits.capture_bytes, 64 << 20);
 }
 
 #[test]
@@ -46,27 +29,25 @@ fn capture_bytes_is_its_own_default_whatever_else_is_written() {
         serde_json::from_value(serde_json::Value::Object(raw.mitm)).unwrap();
     let written = concord_config::mitm::MitmDef::read(&section).limits;
 
-    let limits = written.resolve_for(LimitsProfile::Android).unwrap();
-    assert_eq!(limits.body_buffer, 8 << 20);
-    assert_eq!(limits.capture_bytes, 16 << 20);
+    let limits = resolve_limits(written).unwrap();
+    assert_eq!(limits.body_buffer, 10 << 20);
+    assert_eq!(limits.capture_bytes, 64 << 20);
 
-    let limits = RawLimits {
+    let limits = resolve_limits(RawLimits {
         capture_bytes: 1 << 20,
         ..written
-    }
-    .resolve_for(LimitsProfile::Android)
+    })
     .unwrap();
     assert_eq!(limits.capture_bytes, 1 << 20);
 }
 
 #[test]
 fn rejects_a_script_pool_below_one_byte_a_slot_and_sizes_past_64_bits() {
-    let err = RawLimits {
+    let err = resolve_limits(RawLimits {
         script_concurrency: 4,
         script_memory: 2,
         ..RawLimits::default()
-    }
-    .resolve_for(LimitsProfile::Desktop)
+    })
     .unwrap_err();
     assert!(matches!(
         err,
@@ -78,12 +59,11 @@ fn rejects_a_script_pool_below_one_byte_a_slot_and_sizes_past_64_bits() {
 
     // Each fits a 32-bit `usize`, so both widths get as far as the derived pool.
     let huge = i64::from(i32::MAX) + 1;
-    let err = RawLimits {
+    let err = resolve_limits(RawLimits {
         max_body_size: huge,
         script_concurrency: huge,
         ..RawLimits::default()
-    }
-    .resolve_for(LimitsProfile::Desktop)
+    })
     .unwrap_err();
     assert!(matches!(
         err,

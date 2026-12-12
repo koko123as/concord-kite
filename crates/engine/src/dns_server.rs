@@ -1,11 +1,12 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::quota::Quota;
 use concord_common::{Initiator, Tasks};
+use concord_config::net::listen_address;
 use concord_dns::{Admission, admit};
 use concord_tunnel::Runtime;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -47,24 +48,6 @@ impl Drop for DnsServer {
     }
 }
 
-fn listen_address(address: &str) -> io::Result<SocketAddr> {
-    let full = match address.strip_prefix(':') {
-        Some(port) => format!("[::]:{port}"),
-        None => address.to_string(),
-    };
-    if let Ok(addr) = full.parse() {
-        return Ok(addr);
-    }
-    // A lookup here would go through getaddrinfo, ahead of the resolver being served.
-    match full.rsplit_once(':') {
-        Some(("localhost", port)) => port
-            .parse()
-            .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput)),
-        _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
-    }
-}
-
 fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
     if mark != 0 {
@@ -84,7 +67,7 @@ impl DnsServer {
         config: Arc<Runtime>,
         tasks: &Tasks,
     ) -> io::Result<Self> {
-        let addr = listen_address(address)?;
+        let addr = listen_address(address).ok_or(io::ErrorKind::InvalidInput)?;
         let _runtime = tasks.enter();
         let udp =
             UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?.into())?;
@@ -267,20 +250,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpStream;
-
-    #[test]
-    fn a_bare_port_listens_on_every_address() {
-        assert_eq!(
-            listen_address(":1053").unwrap(),
-            "[::]:1053".parse().unwrap()
-        );
-        assert_eq!(
-            listen_address("127.0.0.1:53").unwrap(),
-            "127.0.0.1:53".parse().unwrap()
-        );
-        assert!(listen_address("nonsense").is_err());
-    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]

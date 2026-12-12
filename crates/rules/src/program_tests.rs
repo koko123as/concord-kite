@@ -1394,6 +1394,16 @@ fn whether_a_program_reads_http_follows_its_classical_sets_as_they_change() {
 }
 
 #[test]
+fn a_program_asks_a_set_of_undeclared_behavior_whether_it_reads_http() {
+    let kit = Kit::new();
+    let any = kit.sets.declare("any", None);
+    let program = kit.compile(&["RULE-SET,any,A", "MATCH,B"], 8);
+    assert!(!program.reads_http());
+    assert!(any.store(classical(&kit, &[r"URL-REGEX,/ad"])));
+    assert!(program.reads_http());
+}
+
+#[test]
 fn a_program_with_its_own_http_rule_reads_http_whatever_its_sets_hold() {
     let kit = Kit::new();
     fill(&kit, "empty", Behavior::Classical, &[]);

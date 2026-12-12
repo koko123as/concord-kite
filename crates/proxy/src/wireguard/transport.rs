@@ -316,7 +316,7 @@ impl UdpRecv for WireRecv {
         pool: &mut PacketBufPool,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
-        if UdpBatch::RECEIVES
+        if UdpBatch::CARRIER_RECEIVES
             && self.amnezia.is_none()
             && let Carrier::Sockets(sockets) = &self.carrier
         {

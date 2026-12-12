@@ -319,6 +319,8 @@ pub struct Datagram<'a> {
 
 /// Room for one datagram of any size.
 pub const RECV_SLOT: usize = 65_536;
+// Darwin's `recvmsg_x` clips a datagram to its buffer without setting `MSG_TRUNC`.
+const _: () = assert!(RECV_SLOT > u16::MAX as usize);
 const RECV_MIN: usize = 8;
 pub const RECV_MAX: usize = 32;
 

@@ -509,24 +509,23 @@ async fn streams_share_a_session_when_connections_are_bounded() {
 }
 
 #[tokio::test]
-async fn without_a_bound_a_busy_session_is_not_reused() {
+async fn without_a_bound_a_session_takes_eight_streams_before_another_is_dialed() {
     for protocol in PROTOCOLS {
         let h = harness(SingMuxOptions {
             protocol,
             ..SingMuxOptions::default()
         });
-        let first = h
-            .client
-            .connect_tcp(&target(), &Default::default())
-            .await
-            .unwrap();
-        let second = h
-            .client
-            .connect_tcp(&target(), &Default::default())
-            .await
-            .unwrap();
-        assert_eq!(h.dials.load(Ordering::SeqCst), 2, "{protocol:?}");
-        drop((first, second));
+        let mut open = Vec::new();
+        for count in 1..=9 {
+            let stream = h.client.connect_tcp(&target(), &Default::default()).await;
+            open.push(stream.unwrap());
+            let sessions = if count <= 8 { 1 } else { 2 };
+            assert_eq!(
+                h.dials.load(Ordering::SeqCst),
+                sessions,
+                "{protocol:?} stream {count}"
+            );
+        }
     }
 }
 

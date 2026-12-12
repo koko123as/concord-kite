@@ -133,6 +133,14 @@ impl DeviceImpl {
         };
         Ok(device)
     }
+    // Concord: `Some` for the driver whose reads wait on the runtime.
+    #[cfg(feature = "async_tokio")]
+    pub(crate) fn wintun(&self) -> Option<&TunDevice> {
+        match &self.driver {
+            Driver::Tun(tun) => Some(tun),
+            Driver::Tap(_) => None,
+        }
+    }
     #[cfg(any(
         feature = "interruptible",
         feature = "async_tokio",

@@ -27,13 +27,14 @@ pub(crate) struct Shared {
     pub factory: Arc<dyn NodeFactory>,
     pub trust: Arc<TrustStore>,
     pub tasks: concord_common::Tasks,
+    pub platform: concord_config::Platform,
     pub refresh: Notify,
     loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
     pub missing_reported: AtomicBool,
 }
 
 impl Shared {
-    pub fn new(deps: &GroupDeps) -> Arc<Shared> {
+    pub fn new(deps: &GroupDeps, platform: concord_config::Platform) -> Arc<Shared> {
         Arc::new(Shared {
             events: deps.events.clone(),
             route: deps.route.clone(),
@@ -45,6 +46,7 @@ impl Shared {
             factory: deps.factory.clone(),
             trust: deps.trust.clone(),
             tasks: deps.tasks.clone(),
+            platform,
             refresh: Notify::new(),
             loop_reports: Mutex::new(HashMap::new()),
             missing_reported: AtomicBool::new(false),

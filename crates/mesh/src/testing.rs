@@ -18,6 +18,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 #[cfg(test)]
+pub(crate) fn login_ready(url: &str) -> String {
+    serde_json::json!({"state": "ready", "url": url}).to_string()
+}
+
+#[cfg(test)]
 pub(crate) struct Tracked {
     pub(crate) tasks: Tasks,
     pub(crate) token: CancellationToken,

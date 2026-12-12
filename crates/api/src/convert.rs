@@ -17,7 +17,7 @@ use concord_proto::types::{
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
     ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    UsageBatch, UsageEntry, Warning,
+    UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -510,10 +510,15 @@ pub fn dns_query(view: QueryView) -> DnsQueryResult {
 
 pub fn warning(view: concord_engine::WarningView) -> Warning {
     Warning {
-        level: view.level.to_string(),
-        code: Some(view.code.to_string()),
-        path: view.path,
-        message: view.message,
+        level: view.level().as_str().to_string(),
+        code: Some(view.code().to_string()),
+        path: view.path().to_string(),
+        message: view.message().to_string(),
+        key: view.key().map(str::to_string),
+        subject: view.subject().map(|subject| WarningSubject {
+            kind: subject.kind.as_str().to_string(),
+            name: subject.name.clone(),
+        }),
     }
 }
 

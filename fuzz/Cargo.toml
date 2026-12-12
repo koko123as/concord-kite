@@ -26,6 +26,7 @@ concord-tunnel = { path = "../crates/tunnel", features = ["fuzzing"] }
 # The workspace's own patches for what the targets link, so they run the code the core ships.
 [patch.crates-io]
 boring = { path = "../vendor/boring" }
+cpufeatures = { path = "../vendor/cpufeatures" }
 gotatun = { path = "../vendor/gotatun" }
 h2 = { path = "../vendor/h2" }
 h3 = { path = "../vendor/h3" }

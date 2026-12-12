@@ -42,6 +42,8 @@ pub static MALLOC_CONF: Option<&'static libc::c_char> = Some({
 });
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    concord_platform::unblock_control_signals();
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
         eprintln!("Arguments error");
@@ -101,7 +103,11 @@ fn block_on<F: Future<Output = ExitCode>>(work: impl FnOnce() -> F) -> ExitCode 
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(work())
+    let code = runtime.block_on(work());
+    // Dropping the runtime would wait without limit for its blocking threads, and one may be reading a pipe
+    // that nobody ever writes to.
+    runtime.shutdown_timeout(EXIT_CLEANUP_TIMEOUT);
+    code
 }
 
 /// `errors_to_stderr` echoes error logs to stderr whether or not a `log.watch` is open.

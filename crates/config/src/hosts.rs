@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use crate::Map;
 use crate::error::{ConfigError, Result};
 use crate::lenient::value_to_strings;
-use crate::report::LoadReport;
+use crate::report::{Cause, LoadReport};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostValue {
@@ -68,7 +68,7 @@ impl HostsConfig {
         self.entries.retain(|entry| match &entry.value {
             HostValue::Script(name) if !declared.contains(name) => {
                 report.warn(
-                    "invalid_host",
+                    Cause::HostUnknownScript,
                     format!("hosts.{}", entry.domain),
                     format!("dns script [{name}] not found, so the entry is left out"),
                 );
@@ -124,7 +124,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
             HostValue::Ips(ips)
         };
         if !valid_domain(domain) {
-            report.warn(
+            report.info(
                 "invalid_host",
                 format!("hosts.{domain}"),
                 "skip invalid hosts entry",
@@ -133,7 +133,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
         }
         if let HostValue::Domain(target) = &parsed {
             if target.eq_ignore_ascii_case(domain) {
-                report.warn(
+                report.info(
                     "invalid_host",
                     format!("hosts.{domain}"),
                     "the entry maps the name to itself and is skipped, so the name is resolved by DNS",
@@ -205,9 +205,15 @@ mod tests {
         assert!(
             matches!(&hosts.lookup("b.example").unwrap().value, HostValue::Domain(d) if d == "a.example")
         );
-        assert_eq!(report.warnings.len(), 1);
-        assert_eq!(report.warnings[0].code, "invalid_host");
-        assert_eq!(report.warnings[0].path, "hosts.a.example");
+        assert_eq!(report.read(crate::Platform::TARGET).len(), 1);
+        assert_eq!(
+            report.read(crate::Platform::TARGET)[0].code(),
+            "invalid_host"
+        );
+        assert_eq!(
+            report.read(crate::Platform::TARGET)[0].path(),
+            "hosts.a.example"
+        );
     }
 
     #[test]

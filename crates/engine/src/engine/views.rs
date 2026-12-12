@@ -146,7 +146,7 @@ impl Engine {
     }
 
     pub fn warnings(&self) -> Vec<WarningView> {
-        (**self.warnings.load()).clone()
+        self.warnings.load().read()
     }
 
     pub fn route_view(&self) -> RouteView {

@@ -324,17 +324,15 @@ async fn drive_periodic_ping_timeout_drops_connection_and_sends_fin() {
         frames
     });
 
-    let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
-        .await
-        .unwrap();
-    let activity = Activity::new();
     let tasks = Tasks::current(Default::default(), Default::default());
-    spawn_connection(
+    let (sender, activity) = spawn_handshake(
+        &client_builder(),
+        Box::new(near),
         &tasks,
-        conn,
         Some(Duration::from_secs(10)),
-        activity.clone(),
-    );
+    )
+    .await
+    .unwrap();
 
     // Sleep under paused time so `drive` registers and fires its 10s idle timer (sending PING)
     // and then hits the 15s PONG timeout deterministically.

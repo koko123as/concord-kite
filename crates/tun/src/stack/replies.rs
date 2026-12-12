@@ -782,4 +782,51 @@ mod tests {
             .adopt(fake.clone());
         assert!(refused.is_err(), "a stopped driver adopts nothing");
     }
+
+    /// A source whose socket stays on Tokio's reactor, as an adopted one does without a
+    /// queue poller.
+    struct OnReactor {
+        socket: tokio::net::UdpSocket,
+        received: AtomicUsize,
+    }
+
+    impl ReplySource for OnReactor {
+        fn poll_replies(&self, cx: &mut Context<'_>, _out: &mut dyn ReplyOut) -> Poll<Replies> {
+            while let Poll::Ready(ready) = self.socket.poll_recv_ready(cx) {
+                ready.unwrap();
+                if self.socket.try_recv(&mut [0; 1]).is_ok() {
+                    self.received.fetch_add(1, Ordering::SeqCst);
+                    return Poll::Ready(Replies::Drained);
+                }
+            }
+            Poll::Pending
+        }
+
+        fn watch(&self, _watcher: &dyn SocketWatcher) {}
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket")]
+    #[tokio::test]
+    async fn a_source_refused_for_lack_of_budget_is_polled_again() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = socket.local_addr().unwrap();
+        socket.send_to(b"x", to).await.unwrap();
+        socket.readable().await.unwrap();
+        let source = Arc::new(OnReactor {
+            socket,
+            received: AtomicUsize::new(0),
+        });
+        let (mut replies, _pool) = sources(16);
+        replies.queue.adopt(local(), source.clone());
+
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        replies.drain();
+        assert_eq!(source.received.load(Ordering::SeqCst), 0);
+
+        tokio::task::yield_now().await;
+        replies.drain();
+        assert_eq!(source.received.load(Ordering::SeqCst), 1);
+    }
 }

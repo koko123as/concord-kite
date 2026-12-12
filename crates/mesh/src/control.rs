@@ -5,7 +5,9 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use concord_common::mesh::{MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus, timeout_ms};
+use concord_common::mesh::{
+    MeshLogin, MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus, timeout_ms,
+};
 use serde::Deserialize;
 use serde_json::json;
 use time::OffsetDateTime;
@@ -15,6 +17,26 @@ use crate::digest::{Digest, Peer};
 use crate::slot_view::{PublishedView, ViewStatus};
 
 pub(crate) const LOGOUT: &str = r#"{"op":"logout"}"#;
+pub(crate) const LOGIN: &str = r#"{"op":"login"}"#;
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum LoginReport {
+    Idle,
+    Fetching,
+    Ready { url: String },
+    Failed { error: String },
+}
+
+/// Decodes a `CTS_EVENT_LOGIN` body (`crates/tsnet/go/login.go`'s `loginEvent`).
+pub(crate) fn login_report(report: &str) -> io::Result<MeshLogin> {
+    Ok(match serde_json::from_str(report)? {
+        LoginReport::Idle => MeshLogin::Idle,
+        LoginReport::Fetching => MeshLogin::Fetching,
+        LoginReport::Ready { url } => MeshLogin::Ready(url),
+        LoginReport::Failed { error } => MeshLogin::Failed(error),
+    })
+}
 
 pub(crate) fn traffic(timeout: Duration) -> String {
     json!({"op": "traffic", "timeout_ms": timeout_ms(timeout)}).to_string()
@@ -100,11 +122,11 @@ fn peer(peer: &Peer) -> MeshPeer {
 }
 
 impl Digest {
-    /// `login` is the tunnel's login page, which outranks the netmap's state and page.
-    pub(crate) fn status(&self, login: Option<&str>) -> MeshStatus {
+    /// `login` is the login the tunnel waits for, which outranks the netmap's state.
+    pub(crate) fn status(&self, login: Option<&MeshLogin>) -> MeshStatus {
         let state = match self.state.as_str() {
             _ if login.is_some() => MeshState::NeedsLogin,
-            "Running" => MeshState::Running,
+            "Running" if self.running() => MeshState::Running,
             "NeedsLogin" => MeshState::NeedsLogin,
             "NeedsMachineAuth" => MeshState::NeedsApproval,
             "Stopped" => MeshState::Stopped,
@@ -112,10 +134,7 @@ impl Digest {
         };
         MeshStatus {
             state,
-            login_url: login
-                .filter(|url| !url.is_empty())
-                .unwrap_or(&self.auth_url)
-                .to_string(),
+            login: login.cloned().unwrap_or_default(),
             error: String::new(),
             network: self.tailnet.clone(),
             own: self.own.as_ref().map(peer),
@@ -134,7 +153,7 @@ impl PublishedView {
                 ..Default::default()
             },
             ViewStatus::Digest => self.snapshot.digest.status(None),
-            ViewStatus::Login(url) => self.snapshot.digest.status(Some(url)),
+            ViewStatus::Login(login) => self.snapshot.digest.status(Some(login)),
         }
     }
 
@@ -151,6 +170,14 @@ mod tests {
 
     fn digest(value: serde_json::Value) -> Digest {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_node_without_an_address_of_its_own_is_not_shown_as_running() {
+        let waiting = digest(json!({"state": "Running"}));
+        assert_eq!(waiting.status(None).state, MeshState::Starting);
+        let up = digest(json!({"state": "Running", "self": {"id": "s", "addrs": ["100.64.0.1"]}}));
+        assert_eq!(up.status(None).state, MeshState::Running);
     }
 
     #[test]
@@ -199,7 +226,12 @@ mod tests {
 
     #[test]
     fn each_node_state_reads_as_what_the_user_has_to_do() {
-        let state = |name: &str| digest(json!({"state": name})).status(None).state;
+        let state = |name: &str| {
+            let own = json!({"id": "s", "addrs": ["100.64.0.1"]});
+            digest(json!({"state": name, "self": own}))
+                .status(None)
+                .state
+        };
         assert_eq!(state("Running"), MeshState::Running);
         assert_eq!(state("NeedsLogin"), MeshState::NeedsLogin);
         assert_eq!(state("NeedsMachineAuth"), MeshState::NeedsApproval);
@@ -207,6 +239,31 @@ mod tests {
         assert_eq!(state("Starting"), MeshState::Starting);
         assert_eq!(state("NoState"), MeshState::Starting);
         assert_eq!(state(""), MeshState::Starting);
+    }
+
+    #[test]
+    fn a_login_report_reads_as_where_the_login_stands() {
+        let read = |report: &str| login_report(report).unwrap();
+        assert_eq!(read(r#"{"state":"idle"}"#), MeshLogin::Idle);
+        assert_eq!(read(r#"{"state":"fetching"}"#), MeshLogin::Fetching);
+        assert_eq!(
+            read(r#"{"state":"ready","url":"https://login.test/a"}"#),
+            MeshLogin::Ready("https://login.test/a".into())
+        );
+        assert_eq!(
+            read(r#"{"state":"failed","error":"invalid key"}"#),
+            MeshLogin::Failed("invalid key".into())
+        );
+        assert!(login_report(r#"{"state":"ready"}"#).is_err());
+    }
+
+    #[test]
+    fn a_login_the_tunnel_waits_for_outranks_the_netmap() {
+        let running = digest(json!({"state": "Running"}));
+        let status = running.status(Some(&MeshLogin::Fetching));
+        assert_eq!(status.state, MeshState::NeedsLogin);
+        assert_eq!(status.login, MeshLogin::Fetching);
+        assert_eq!(running.status(None).login, MeshLogin::Idle);
     }
 
     #[test]

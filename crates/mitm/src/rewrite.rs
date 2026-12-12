@@ -8,7 +8,7 @@ use http::{HeaderMap, HeaderValue};
 use crate::body::{BodyState, Coding, Content, ExchangeBody, ResumedBody};
 use crate::body_pool::{BodyLease, reserve_charged};
 use crate::exchange::set_length;
-use crate::limits::{BODY_WAIT, ScriptPool};
+use crate::limits::{BODY_WAIT, JqGate};
 use crate::rules::{BodyRewrite, RuleRewrite};
 
 /// A rewrite's lease as seen by a buffer that is grown while `held` bytes of other
@@ -145,7 +145,7 @@ pub(crate) struct RewriteInput {
     pub limit: i64,
     pub rules: Vec<Arc<BodyRewrite>>,
     pub coding: Coding,
-    pub jq_slots: ScriptPool,
+    pub jq: JqGate,
 }
 
 /// Makes `headers` say how `body` goes out. A body read to its end declares by name exactly the
@@ -169,7 +169,7 @@ pub(crate) fn finalize_outbound_headers(headers: &mut HeaderMap, body: &Exchange
 }
 
 /// Reads `body` whole and runs all rules off-runtime within `budget`; `true` when a rule
-/// changed it. Any rule overflow, jq concurrency saturation, or timeout discards all partial
+/// changed it. Any rule overflow, no room for a jq run, or timeout discards all partial
 /// rewrites and leaves it [`BodyState::Sealed`]: the original wire bytes, `Content-Encoding`,
 /// length or chunked framing, and trailers go on, in DATA frames that may be joined. A `Trailer`
 /// declaring fields that never came goes, as do hop-by-hop fields, a `Content-Encoding` that
@@ -207,7 +207,7 @@ pub(crate) async fn rewrite_body(
         max_bytes,
         lease.clone(),
         budget,
-        input.jq_slots,
+        input.jq,
         tasks,
     )
     .await;
@@ -237,26 +237,30 @@ pub(crate) async fn rewrite_body(
 }
 
 /// Runs [`apply_rules`] off-runtime, where it owns `content` and `lease` until it returns.
-/// Any chain containing a `jq` rule acquires a slot from `jq_slots` (bounded engine-wide across
-/// reloads to `script_concurrency`) and runs on a dedicated `"mitm-jq"` thread with an explicit
+/// Any chain containing a `jq` rule is admitted by `jq`, with room for the parse tree of
+/// `content`, and runs on a dedicated `"mitm-jq"` thread with an explicit
 /// [`crate::jq::JQ_THREAD_STACK_BYTES`] stack. Timing out abandons waiting only; both `BodyLease`
-/// permits and the `jq_slots` permit remain held inside the thread until it exits.
+/// permits and the `jq` permit remain held inside the thread until it exits.
 pub(crate) async fn run_work_off_runtime(
     content: Content,
     rules: Vec<Arc<BodyRewrite>>,
     max_bytes: usize,
     lease: BodyLease,
     budget: std::time::Duration,
-    jq_slots: ScriptPool,
+    jq: JqGate,
     tasks: &concord_common::Tasks,
 ) -> Option<(RewriteOutcome, BodyLease)> {
-    let uses_jq = rules.iter().any(|rule| rule.uses_jq());
+    let jq_tree = if rules.iter().any(|rule| rule.uses_jq()) {
+        Some(crate::jq::tree_estimate(content.bytes()).await)
+    } else {
+        None
+    };
     let work = move || apply_rules(content, &rules, max_bytes, lease);
-    let result = if uses_jq {
+    let result = if let Some(tree) = jq_tree {
         let wait = budget.min(BODY_WAIT);
-        let Some(jq_permit) = jq_slots.enter(wait).await else {
+        let Some(jq_permit) = jq.enter(tree, wait).await else {
             tracing::warn!(
-                "[MITM] jq evaluation slots full for {wait:?}, the body passes on as it came"
+                "[MITM] no room for a jq evaluation within {wait:?}, the body passes on as it came"
             );
             return None;
         };

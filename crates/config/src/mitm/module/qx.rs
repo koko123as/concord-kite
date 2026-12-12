@@ -11,7 +11,7 @@ use super::source::unquote;
 use crate::mitm::script::EVENT_NETWORK_CHANGED;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
-    MapLocalBody, MapLocalDef, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
+    MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
 };
 
 /// The forms a line of Quantumult X takes.
@@ -300,7 +300,7 @@ fn script(path: &str, kind: ScriptKind) -> ScriptDef {
         pattern: None,
         conditions: HeadConditionsDef::default(),
         requires_body: false,
-        binary_body: false,
+        body_mode: ScriptBodyMode::Quantumult,
         full_header: false,
         max_size: 0,
         cronexp: String::new(),

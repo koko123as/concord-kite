@@ -282,7 +282,7 @@ impl Rig {
         if matches!(entry, Entry::Tun) {
             let target = SocketAddr::new(ip, ports.echo);
             match crate::env::route_interface(target) {
-                Some(dev) if dev.starts_with("tun") => {}
+                Some(dev) if is_tun(&dev) => {}
                 Some(dev) => {
                     return Err(format!(
                         "traffic to {target} leaves through {dev}, not the VPN: this user's traffic is outside the \
@@ -849,4 +849,19 @@ fn free_port_from(next: &mut u16, ip: IpAddr) -> u16 {
     let port = *next;
     *next = next.wrapping_add(1).max(20_000);
     port
+}
+
+fn is_tun(device: &str) -> bool {
+    device.starts_with("tun") || device.starts_with("utun")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tun;
+
+    #[test]
+    fn linux_and_darwin_tunnel_interfaces_count_as_tun() {
+        assert!(is_tun("tun0") && is_tun("utun4"));
+        assert!(!is_tun("en0") && !is_tun("wlan0"));
+    }
 }

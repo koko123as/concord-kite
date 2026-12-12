@@ -15,7 +15,8 @@ use crate::mitm::module::{HostLine, IgnoreReason, ModuleLine};
 use crate::mitm::modules::stored_name;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
-    MapLocalBody, MapLocalDef, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef, host_items,
+    MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
+    host_items,
 };
 use crate::yaml::SourceLines;
 
@@ -384,7 +385,7 @@ fn script(
             pattern: if cron { None } else { field("match") },
             conditions: HeadConditionsDef::default(),
             requires_body: on("require-body"),
-            binary_body: on("binary-mode"),
+            body_mode: ScriptBodyMode::binary_if(on("binary-mode")),
             full_header: false,
             max_size: field("max-size")
                 .and_then(|text| text.trim().parse::<i64>().ok())

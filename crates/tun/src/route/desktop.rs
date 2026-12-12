@@ -1,5 +1,5 @@
 use super::ranges::auto_route_ranges;
-use super::{IfaceInfo, Os, Plan, RouteSpec, RouteUndo, Step, StrictRoute};
+use super::{IfaceInfo, InterfaceBinding, Os, Plan, RouteSpec, RouteUndo, Step, StrictRoute};
 use crate::options::{Prefix, TunOptions};
 
 /// Routes for macOS and Windows: one entry per range pointing at the interface. macOS routes by
@@ -22,7 +22,16 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
             .first()
             .and_then(|first| first.next_host().or(Some(first.addr())))
     };
-    for dest in auto_route_ranges(options, os) {
+    let ranges = auto_route_ranges(options, os);
+    // Ahead of the routes, which would take in what an interface that ignores binding sends
+    // (sing-tun `611d83b7` `tun_windows.go:204-205`).
+    if !darwin {
+        plan.steps
+            .push(Step::InterfaceBinding(InterfaceBinding::new(
+                iface, &ranges,
+            )));
+    }
+    for dest in ranges {
         let gateway = if darwin {
             None
         } else if dest.is_ipv4() {
@@ -117,6 +126,8 @@ mod manager {
     pub struct ManagerBackend {
         #[cfg(windows)]
         wfp: Option<super::super::wfp::Wfp>,
+        #[cfg(windows)]
+        binding: Option<super::super::ip_helper::Enforcement>,
         #[cfg(target_os = "macos")]
         dns: Option<super::super::system_dns::Registration>,
     }
@@ -152,10 +163,17 @@ mod manager {
         }
     }
 
-    fn route_of(spec: &RouteSpec) -> Route {
+    pub(super) fn route_of(spec: &RouteSpec) -> Route {
         let mut route = Route::new(spec.dest.addr(), spec.dest.len()).with_if_index(spec.if_index);
         if let Some(gateway) = spec.gateway {
             route = route.with_gateway(gateway);
+        }
+        // Windows ranks a route by its metric plus its interface's, and gives one added
+        // without a metric a high enough one to lose to a physical interface's default
+        // route. sing-tun adds each with 0 (`tun_windows.go:205`, `:736`).
+        #[cfg(windows)]
+        {
+            route = route.with_metric(0);
         }
         route
     }
@@ -163,64 +181,94 @@ mod manager {
     #[async_trait]
     impl RouteBackend for ManagerBackend {
         async fn apply(&mut self, op: Op, step: &Step) -> io::Result<()> {
-            #[cfg(windows)]
-            if let Step::StrictRoute(strict) = step {
-                match op {
-                    Op::Add => {
-                        let strict = strict.clone();
-                        let wfp = tokio::task::spawn_blocking(move || {
-                            super::super::wfp::install(&strict)
-                        })
-                        .await
-                        .map_err(io::Error::other)??;
-                        self.wfp = Some(wfp);
+            match step {
+                Step::Route(spec) => {
+                    let route = route_of(spec);
+                    tokio::task::spawn_blocking(move || {
+                        let mut manager = RouteManager::new()?;
+                        match op {
+                            Op::Add => add(&mut manager, &route),
+                            #[cfg(target_os = "macos")]
+                            Op::Delete => match still_ours(&manager.list()?, &route)? {
+                                true => manager.delete(&route),
+                                false => Ok(()),
+                            },
+                            #[cfg(windows)]
+                            Op::Delete => manager.delete(&route),
+                        }
+                    })
+                    .await
+                    .map_err(io::Error::other)?
+                }
+                #[cfg(windows)]
+                Step::StrictRoute(strict) => {
+                    match op {
+                        Op::Add => {
+                            let strict = strict.clone();
+                            let wfp = tokio::task::spawn_blocking(move || {
+                                super::super::wfp::install(&strict)
+                            })
+                            .await
+                            .map_err(io::Error::other)??;
+                            self.wfp = Some(wfp);
+                        }
+                        Op::Delete => self.wfp = None,
                     }
-                    Op::Delete => self.wfp = None,
+                    Ok(())
                 }
-                return Ok(());
-            }
-            #[cfg(target_os = "macos")]
-            if let Step::Dns { ifname, servers } = step {
-                match op {
-                    Op::Add => {
-                        let (ifname, servers) = (ifname.clone(), servers.clone());
-                        let registration = tokio::task::spawn_blocking(move || {
-                            super::super::system_dns::register(&ifname, &servers)
-                        })
-                        .await
-                        .map_err(io::Error::other)??;
-                        self.dns = Some(registration);
+                #[cfg(windows)]
+                Step::InterfaceBinding(binding) => {
+                    match op {
+                        Op::Add => {
+                            let binding = binding.clone();
+                            let enforcement = tokio::task::spawn_blocking(move || {
+                                super::super::ip_helper::enforce(binding)
+                            })
+                            .await
+                            .map_err(io::Error::other)??;
+                            self.binding = Some(enforcement);
+                        }
+                        Op::Delete => {
+                            let enforcement = self.binding.take();
+                            tokio::task::spawn_blocking(move || drop(enforcement))
+                                .await
+                                .map_err(io::Error::other)?;
+                        }
                     }
-                    Op::Delete => self.dns = None,
+                    Ok(())
                 }
-                let _ = concord_platform::run_quiet("/usr/bin/dscacheutil", &["-flushcache"]).await;
-                return Ok(());
+                #[cfg(target_os = "macos")]
+                Step::Dns { ifname, servers } => {
+                    match op {
+                        Op::Add => {
+                            let (ifname, servers) = (ifname.clone(), servers.clone());
+                            let registration = tokio::task::spawn_blocking(move || {
+                                super::super::system_dns::register(&ifname, &servers)
+                            })
+                            .await
+                            .map_err(io::Error::other)??;
+                            self.dns = Some(registration);
+                        }
+                        Op::Delete => self.dns = None,
+                    }
+                    let _ =
+                        concord_platform::run_quiet("/usr/bin/dscacheutil", &["-flushcache"]).await;
+                    Ok(())
+                }
+                // No plan of this platform holds these.
+                #[cfg(target_os = "macos")]
+                Step::StrictRoute(_) | Step::InterfaceBinding(_) => Ok(()),
+                #[cfg(windows)]
+                Step::Dns { .. } => Ok(()),
+                Step::Rule(_) | Step::RpFilter { .. } => Ok(()),
             }
-            let Step::Route(spec) = step else {
-                return Ok(());
-            };
-            let route = route_of(spec);
-            tokio::task::spawn_blocking(move || {
-                let mut manager = RouteManager::new()?;
-                match op {
-                    Op::Add => add(&mut manager, &route),
-                    #[cfg(target_os = "macos")]
-                    Op::Delete => match still_ours(&manager.list()?, &route)? {
-                        true => manager.delete(&route),
-                        false => Ok(()),
-                    },
-                    #[cfg(windows)]
-                    Op::Delete => manager.delete(&route),
-                }
-            })
-            .await
-            .map_err(io::Error::other)?
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Family;
     use super::*;
 
     fn options() -> TunOptions {
@@ -292,7 +340,7 @@ mod tests {
         let plan = plan_desktop(Os::Windows, &options(), &iface());
         assert_eq!(dests(&plan), ["0.0.0.0/0"]);
         assert!(matches!(
-            &plan.steps[0],
+            &plan.steps[1],
             Step::Route(RouteSpec { gateway: Some(gateway), .. }) if gateway.to_string() == "198.18.0.2"
         ));
     }
@@ -349,15 +397,64 @@ mod tests {
         assert!(!gone.unwrap(), "a route already gone is not a failure");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_adds_every_route_with_metric_zero() {
+        let mut o = options();
+        o.inet6_address = vec![Prefix::parse("fdfe:dcba:9876::1/126").unwrap()];
+        o.route_exclude_address = vec![
+            Prefix::parse("10.0.0.0/8").unwrap(),
+            Prefix::parse("fc00::/7").unwrap(),
+        ];
+        let routes: Vec<_> = plan_desktop(Os::Windows, &o, &iface())
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Route(spec) => Some(manager::route_of(spec)),
+                _ => None,
+            })
+            .collect();
+        assert!(routes.iter().any(|route| route.destination().is_ipv4()));
+        assert!(routes.iter().any(|route| route.destination().is_ipv6()));
+        for route in &routes {
+            assert_eq!(route.metric(), Some(0), "{route}");
+        }
+    }
+
     #[test]
     fn a_tunnel_address_with_no_next_host_is_its_own_gateway_on_windows() {
         let mut o = options();
         o.inet4_address = vec![Prefix::parse("198.18.0.1/32").unwrap()];
         let plan = plan_desktop(Os::Windows, &o, &iface());
         assert!(matches!(
-            &plan.steps[0],
+            &plan.steps[1],
             Step::Route(RouteSpec { gateway: Some(gateway), .. }) if gateway.to_string() == "198.18.0.1"
         ));
+    }
+
+    #[test]
+    fn windows_enforces_interface_binding_in_the_routed_families_before_any_route() {
+        let binding = |options: &TunOptions| {
+            let plan = plan_desktop(Os::Windows, options, &iface());
+            match plan.steps.first() {
+                Some(Step::InterfaceBinding(binding)) => binding.clone(),
+                other => panic!("the first step is {other:?}"),
+            }
+        };
+        let mut o = options();
+        let v4 = binding(&o);
+        assert_eq!((v4.tun_index, v4.tun_name.as_str()), (14, "utun9"));
+        assert_eq!(v4.families, [Family::V4]);
+        o.inet6_address = vec![Prefix::parse("fdfe:dcba:9876::1/126").unwrap()];
+        assert_eq!(binding(&o).families, [Family::V4, Family::V6]);
+        o.route_exclude_address = vec![Prefix::parse("0.0.0.0/0").unwrap()];
+        assert_eq!(binding(&o).families, [Family::V6]);
+        assert!(
+            plan_desktop(Os::MacOs, &o, &iface())
+                .steps
+                .iter()
+                .all(|step| !matches!(step, Step::InterfaceBinding(_)))
+        );
     }
 
     #[test]

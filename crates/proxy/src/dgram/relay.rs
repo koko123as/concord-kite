@@ -36,10 +36,32 @@ enum Carrier {
     Session(Arc<dyn PacketSession>),
 }
 
-/// Talks to one relay, whose packets carry the real destination.
+/// A connected socket keeps its source address. When a send reports it gone (Linux over IPv6
+/// does not), `BrokenPipe` has the tunnel retire the session for a new one.
+fn retiring(err: io::Error) -> io::Error {
+    if concord_platform::is_source_gone(&err) {
+        io::Error::new(io::ErrorKind::BrokenPipe, err)
+    } else {
+        err
+    }
+}
+
+fn poll_send_connected(
+    cx: &mut Context<'_>,
+    socket: &UdpSocket,
+    wire: &[u8],
+) -> Poll<io::Result<()>> {
+    let mut sent = ready!(socket.poll_send(cx, wire));
+    // A pending ICMP error fails the next send, which sends nothing and clears it.
+    if matches!(&sent, Err(err) if concord_platform::is_icmp_report(err)) {
+        sent = ready!(socket.poll_send(cx, wire));
+    }
+    Poll::Ready(sent.map(drop).map_err(retiring))
+}
+
+/// Talks to one relay, whose packets carry the real destination, over a connected socket.
 pub(crate) struct UdpRelay<C> {
     carrier: Carrier,
-    relay: SocketAddr,
     relay_addr: Address,
     codec: C,
     closed: Arc<AtomicBool>,
@@ -57,12 +79,14 @@ impl<C: Encoder + Opener> UdpRelay<C> {
     ) -> io::Result<Self> {
         let carrier = match egress.carrier(cx, relay).await? {
             Some(session) => Carrier::Session(session),
-            None => Carrier::Socket(
-                cx.env
+            None => {
+                let socket = cx
+                    .env
                     .sockets
-                    .bind_udp(relay.ip(), &egress.sock_opts(cx.env))?,
-                UdpBatch::default(),
-            ),
+                    .bind_udp(relay.ip(), &egress.sock_opts(cx.env))?;
+                socket.connect(relay).await?;
+                Carrier::Socket(socket, UdpBatch::default())
+            }
         };
         Ok(Self::with_carrier(carrier, relay, codec, watch))
     }
@@ -70,7 +94,6 @@ impl<C: Encoder + Opener> UdpRelay<C> {
     fn with_carrier(carrier: Carrier, relay: SocketAddr, codec: C, watch: Option<Watch>) -> Self {
         UdpRelay {
             carrier,
-            relay,
             relay_addr: Address::Socket(relay),
             codec,
             closed: watch
@@ -124,7 +147,6 @@ impl<C: Encoder + Opener> UdpRelay<C> {
         let unfilled = SplitDatagram {
             head: &[],
             body: &[],
-            dst: self.relay,
         };
         let mut wire = [unfilled; UDP_BATCH];
         let mut start = 0;
@@ -135,10 +157,15 @@ impl<C: Encoder + Opener> UdpRelay<C> {
             start = end;
         }
         let wire = wire.get(..count).unwrap_or_default();
+        let mut cleared = false;
         loop {
-            match gso.send_split(socket, wire) {
+            match gso.send_connected(socket, wire) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                sent => return Poll::Ready(sent),
+                Err(err) if !cleared && concord_platform::is_icmp_report(&err) => {
+                    cleared = true;
+                    continue;
+                }
+                sent => return Poll::Ready(sent.map_err(retiring)),
             }
             ready!(socket.poll_send_ready(cx))?;
         }
@@ -161,9 +188,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         };
         let mut wire = self.frame(pkt.as_slice(), dst, below)?;
         match &self.carrier {
-            Carrier::Socket(socket, _) => socket
-                .poll_send_to(cx, wire.as_slice(), self.relay)
-                .map_ok(drop),
+            Carrier::Socket(socket, _) => poll_send_connected(cx, socket, wire.as_slice()),
             Carrier::Session(session) => session.poll_send(cx, &mut wire, &self.relay_addr),
         }
     }
@@ -176,7 +201,14 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
             match &self.carrier {
                 Carrier::Socket(socket, _) => {
                     let mut read = ReadBuf::new(buf.spare_mut());
-                    ready!(socket.poll_recv_from(cx, &mut read))?;
+                    match ready!(socket.poll_recv(cx, &mut read)) {
+                        // An ICMP message about an earlier datagram fails one receive.
+                        Err(err) if concord_platform::is_icmp_report(&err) => {
+                            tracing::debug!("udp relay unreachable: {err}");
+                            continue;
+                        }
+                        received => received?,
+                    }
                     let n = read.filled().len();
                     buf.advance(n);
                 }
@@ -202,7 +234,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
     }
 
     fn batches(&self) -> bool {
-        UdpBatch::SENDS && matches!(self.carrier, Carrier::Socket(..))
+        UdpBatch::SENDS_CONNECTED && matches!(self.carrier, Carrier::Socket(..))
     }
 
     fn poll_send_batch(
@@ -218,9 +250,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         };
         if let [one] = batch {
             let wire = self.frame(one.payload, &Address::Socket(one.dst), 0)?;
-            return socket
-                .poll_send_to(cx, wire.as_slice(), self.relay)
-                .map_ok(|_| 1);
+            return poll_send_connected(cx, socket, wire.as_slice()).map_ok(|()| 1);
         }
         self.poll_send_framed(cx, socket, gso, batch)
     }
@@ -232,7 +262,9 @@ mod tests {
     use std::task::Waker;
 
     use super::*;
+    use crate::testing::{outbound, test_env};
     use crate::util::lock;
+    use concord_common::{Initiator, recv_packet};
 
     /// Frames with one byte, and reports the room it is given.
     struct Marked(usize);
@@ -326,11 +358,87 @@ mod tests {
             None,
         );
 
-        assert_eq!(owned.batches(), UdpBatch::SENDS);
+        assert_eq!(owned.batches(), UdpBatch::SENDS_CONNECTED);
         assert!(!carried.batches());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn only_a_gone_source_address_retires_the_session() {
+        let retired = retiring(io::ErrorKind::AddrNotAvailable.into());
+        assert_eq!(retired.kind(), io::ErrorKind::BrokenPipe);
+        let kept = retiring(io::ErrorKind::ConnectionRefused.into());
+        assert_eq!(kept.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// The node's cipher must frame both directions alike, to make the client's packet a reply.
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn hears_only_its_server(mut node: serde_json::Value) {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        node["name"] = "n".into();
+        node["password"] = "p".into();
+        node["udp"] = true.into();
+        node["server"] = "127.0.0.1".into();
+        node["port"] = server.local_addr().unwrap().port().into();
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let dst = Address::new("203.0.113.9", 53);
+        let session = outbound(&node).associate(&cx, &dst).await.unwrap();
+
+        let exchange = async {
+            let mut replies = Vec::new();
+            let mut wire = [0u8; 2048];
+            for payload in [b"stranger", b"fromnode"] {
+                let mut packet = PacketBuf::from_slice(payload);
+                session.send(&mut packet, &dst).await.unwrap();
+                let (n, client) = server.recv_from(&mut wire).await.unwrap();
+                replies.push((wire[..n].to_vec(), client.port()));
+            }
+            let client = |port| SocketAddr::from(([127, 0, 0, 1], port));
+            let (reply, port) = &replies[0];
+            stranger.send_to(reply, client(*port)).await.unwrap();
+            let (reply, port) = &replies[1];
+            server.send_to(reply, client(*port)).await.unwrap();
+            recv_packet(&*session).await.unwrap().0
+        };
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), exchange);
+        assert_eq!(
+            reply.await.expect("timed out").as_slice(),
+            b"fromnode",
+            "{node}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shadowsocks_session_hears_only_its_server() {
+        for cipher in ["aes-128-gcm", "aes-128-cfb"] {
+            hears_only_its_server(serde_json::json!({"type": "ss", "cipher": cipher})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ssr_session_hears_only_its_server() {
+        hears_only_its_server(serde_json::json!({
+            "type": "ssr", "cipher": "aes-128-cfb", "protocol": "origin", "obfs": "plain",
+        }))
+        .await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[allow(clippy::disallowed_methods, reason = "a loopback socket")]
+    async fn connected_relay<C: Encoder + Opener>(peer: &UdpSocket, codec: C) -> UdpRelay<C> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = peer.local_addr().unwrap();
+        socket.connect(at).await.unwrap();
+        UdpRelay::with_carrier(
+            Carrier::Socket(socket, UdpBatch::default()),
+            at,
+            codec,
+            None,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     async fn arrival(peer: &UdpSocket) -> Vec<u8> {
         let mut got = [0u8; 16];
         let received =
@@ -339,7 +447,7 @@ mod tests {
         got[..n].to_vec()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[tokio::test]
     #[allow(clippy::disallowed_methods, reason = "a loopback socket pair")]
     async fn a_datagram_that_cannot_be_framed_fails_only_once_it_is_first() {
@@ -367,15 +475,7 @@ mod tests {
         }
 
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let relay = UdpRelay::with_carrier(
-            Carrier::Socket(
-                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-                UdpBatch::default(),
-            ),
-            peer.local_addr().unwrap(),
-            Refusing,
-            None,
-        );
+        let relay = connected_relay(&peer, Refusing).await;
         let to = |port| SocketAddr::from(([10, 0, 0, 1], port));
         let batch = [(b"a", 1), (b"b", 9), (b"c", 1)].map(|(payload, port)| Datagram {
             payload,
@@ -395,7 +495,7 @@ mod tests {
         assert_eq!(arrival(&peer).await, b"+a");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[tokio::test]
     #[allow(clippy::disallowed_methods, reason = "a loopback socket pair")]
     async fn only_a_round_of_several_is_framed_beside_its_payloads() {
@@ -425,13 +525,7 @@ mod tests {
         }
 
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let relay = UdpRelay::with_carrier(
-            Carrier::Socket(socket, UdpBatch::default()),
-            peer.local_addr().unwrap(),
-            Tagged,
-            None,
-        );
+        let relay = connected_relay(&peer, Tagged).await;
         let dst = SocketAddr::from(([10, 0, 0, 1], 1));
         let batch = [b"x", b"y", b"z"].map(|payload| Datagram { payload, dst });
         let send = |round| {

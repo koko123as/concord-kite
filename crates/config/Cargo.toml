@@ -29,5 +29,8 @@ http = { workspace = true }
 ipnetwork = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+age = { workspace = true, features = ["legacy"] }
+
 [lints]
 workspace = true

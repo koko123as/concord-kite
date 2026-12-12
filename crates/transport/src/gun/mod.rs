@@ -11,7 +11,7 @@ use h2::client::SendRequest;
 use http::{Method, Request, Uri};
 
 use crate::DialFn;
-use crate::h2io::{Activity, ClientSlot, H2Body, Incoming, StreamGuard, h2_io_error};
+use crate::h2io::{ClientSlot, H2Body, Incoming, StreamGuard, h2_io_error};
 pub(crate) use frame::gun_framed;
 
 const DEFAULT_SERVICE: &str = "GunService";
@@ -103,7 +103,7 @@ impl GunClient {
         &self,
         slot: &ClientSlot,
         scope: &crate::DialScope,
-    ) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
+    ) -> io::Result<SendRequest<Bytes>> {
         let interval = Duration::from_secs(u64::from(self.opts.ping_interval));
         slot.ready_sender_for(
             &self.dial,
@@ -123,7 +123,7 @@ impl GunClient {
         } else {
             self.pick()
         };
-        let (mut sender, activity) = self.sender(&slot, scope).await?;
+        let mut sender = self.sender(&slot, scope).await?;
         let user_agent = if self.opts.user_agent.is_empty() {
             DEFAULT_USER_AGENT
         } else {
@@ -143,9 +143,7 @@ impl GunClient {
             .body(())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
-        let body = H2Body::new(send, Incoming::Response(response))
-            .with_activity(activity)
-            .holding(guard);
+        let body = H2Body::new(send, Incoming::Response(response)).holding(guard);
         Ok(gun_framed(body))
     }
 }

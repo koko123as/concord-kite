@@ -215,6 +215,26 @@ impl AsyncDevice {
             AsyncModel::Select(dev) => dev.poll_recv(cx, buf),
         }
     }
+    // Concord: lets a caller bring its own batch read and share the device's readiness.
+    /// Calls `read` until it returns something other than `WouldBlock`, waiting for the device
+    /// to become readable in between. `read` must return `WouldBlock` only when nothing is queued.
+    #[cfg(feature = "async_tokio")]
+    pub fn poll_read_with<R>(
+        &self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut() -> io::Result<R>,
+    ) -> Poll<io::Result<R>> {
+        match &self.async_model {
+            AsyncModel::Async(dev) => dev.poll_read_with(cx, |_| read()),
+            AsyncModel::Select(dev) => loop {
+                match read() {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    result => return Poll::Ready(result),
+                }
+                std::task::ready!(dev.poll_readable(cx))?;
+            },
+        }
+    }
     #[allow(dead_code)]
     pub(crate) fn poll_recv_uninit(
         &self,

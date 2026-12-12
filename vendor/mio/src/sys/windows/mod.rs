@@ -45,6 +45,8 @@ cfg_net! {
 
 cfg_os_ext! {
     pub(crate) mod named_pipe;
+    // Concord: the handle wait source.
+    pub(crate) mod handle_wait;
 }
 
 mod waker;

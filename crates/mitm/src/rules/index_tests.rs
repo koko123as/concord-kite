@@ -184,7 +184,17 @@ fn a_case_insensitive_pattern_is_found_in_any_case() {
 }
 
 #[test]
-fn only_case_insensitive_patterns_go_to_the_folded_automaton() {
+fn capitals_a_class_lists_are_found_in_the_url_as_written() {
+    let rules = rules_of(&[r"^https://a\.test/[QZ]x"]);
+    assert!(rules.index_of_url_rewrites().always().is_empty());
+    for url in ["https://a.test/Qx", "https://a.test/Zx"] {
+        assert_eq!(naive(&rules, url).len(), 1, "{url}");
+        assert_eq!(indexed(&rules, url), naive(&rules, url), "{url}");
+    }
+}
+
+#[test]
+fn literals_are_found_whatever_case_the_pattern_and_the_url_use() {
     let patterns = [
         r"^https://API\.Mixed\.test/v1",
         r"(?i)^https://www\.example\.org/promotions/summer-sale/banner",
@@ -197,8 +207,7 @@ fn only_case_insensitive_patterns_go_to_the_folded_automaton() {
     ];
     let rules = rules_of(&patterns);
     let index = rules.index_of_url_rewrites();
-    assert_eq!(index.literal_owners(false), [0, 3, 7]);
-    assert_eq!(index.literal_owners(true), [1, 2, 4, 5, 6]);
+    assert_eq!(index.literal_owners(), [0, 1, 2, 3, 4, 5, 6, 7]);
     for url in [
         "https://API.Mixed.test/v1",
         "https://api.mixed.test/v1",
@@ -331,7 +340,7 @@ fn unicode_case_folding_and_regex_set_match_linear_oracle() {
 #[test]
 fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
     use crate::script::testkit::{host_with, sync_program};
-    use crate::script::{Script, ScriptKind, ScriptResult, compile_script};
+    use crate::script::{CheckedScript, Script, ScriptKind, ScriptResult};
     let dir = tempfile::tempdir().unwrap();
     let host = host_with(
         dir.path(),
@@ -343,7 +352,10 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
         let prepared =
             crate::rules::PreparedResources::read_whole(&resources, "script-path", &def.path);
         std::sync::Arc::new(
-            compile_script(&def, &host, &mut Vec::new(), 0, &prepared, &mut Vec::new()).unwrap(),
+            CheckedScript::new(&def)
+                .unwrap()
+                .compile(&host, &mut Vec::new(), 0, &prepared, &mut Vec::new())
+                .unwrap(),
         )
     };
     let mut rules = Rules::default();

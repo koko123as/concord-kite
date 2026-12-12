@@ -58,6 +58,12 @@ mod find_process;
 #[path = "e2e/mesh.rs"]
 mod mesh;
 
+#[path = "e2e/provider_warnings.rs"]
+mod provider_warnings;
+
+#[path = "e2e/dns_upstream.rs"]
+mod dns_upstream;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -619,13 +625,14 @@ async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
         .engine
         .warnings()
         .into_iter()
-        .map(|w| (w.code, w.path))
+        .map(|w| (w.code(), w.path().to_string()))
         .collect();
     assert_eq!(
         warned,
         [
             ("proxy_quarantined", "proxies.pin".to_string()),
             ("proxy_quarantined", "proxies.ws-reality".to_string()),
+            ("proxy_quarantined", "proxy-providers.inline[0]".to_string()),
         ]
     );
     rig.engine.shutdown().await;
@@ -642,7 +649,7 @@ async fn a_provider_emptied_for_override_expr_leaves_the_config_running() {
     )
     .await
     .unwrap();
-    let warned: Vec<_> = rig.engine.warnings().into_iter().map(|w| w.code).collect();
+    let warned: Vec<_> = rig.engine.warnings().iter().map(|w| w.code()).collect();
     assert_eq!(warned, ["provider_emptied"]);
     rig.engine.shutdown().await;
 }

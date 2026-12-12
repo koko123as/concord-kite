@@ -1,3 +1,5 @@
+#[cfg(feature = "async_tokio")]
+use crate::platform::windows::TunDevice;
 use crate::platform::windows::{ffi, InterruptEvent};
 use crate::platform::DeviceImpl;
 use crate::SyncDevice;
@@ -7,8 +9,12 @@ use std::io;
 use std::ops::Deref;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::pin::Pin;
+#[cfg(feature = "async_tokio")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+#[cfg(feature = "async_tokio")]
+use tokio::net::windows::handle_wait::HandleWait;
 
 /// An async Tun/Tap device wrapper around a Tun/Tap device.
 ///
@@ -62,6 +68,9 @@ pub struct AsyncDevice {
     /// on Windows the tap-windows adapter (deleted in `TapInterface::drop`) is
     /// left behind.
     interrupt: Arc<InterruptEvent>,
+    /// Concord: made by the first wintun read that has to wait, and bound to its runtime.
+    #[cfg(feature = "async_tokio")]
+    read_wait: OnceLock<HandleWait>,
 }
 type RecvTask = blocking::Task<io::Result<(Vec<u8>, usize)>>;
 type SendTask = blocking::Task<io::Result<usize>>;
@@ -95,7 +104,35 @@ impl AsyncDevice {
             recv_task_lock: Arc::new(Mutex::new(None)),
             send_task_lock: Arc::new(Mutex::new(None)),
             interrupt: Arc::new(InterruptEvent::new()?),
+            #[cfg(feature = "async_tokio")]
+            read_wait: OnceLock::new(),
         })
+    }
+    /// Concord: reads on the thread the read event wakes, as sing-tun's Go stack does
+    /// (`95b95fdbf4fc` `stack_go_io_windows.go:120-206`).
+    #[cfg(feature = "async_tokio")]
+    fn poll_wintun_recv(
+        &self,
+        tun: &TunDevice,
+        cx: &mut Context<'_>,
+        mut try_recv: impl FnMut() -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let wait = match self.read_wait.get() {
+            Some(wait) => wait,
+            None => {
+                let wait = HandleWait::new()?;
+                self.read_wait.get_or_init(|| wait)
+            }
+        };
+        loop {
+            if !tun.with_read_event(|event| wait.arm(event))? {
+                std::task::ready!(wait.poll_signaled(cx))?;
+            }
+            match try_recv() {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                rs => return Poll::Ready(rs),
+            }
+        }
     }
     /// Spawns the background blocking read used by `poll_recv`/`poll_recv_uninit`.
     ///
@@ -145,6 +182,10 @@ impl AsyncDevice {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 rs => return Poll::Ready(rs),
             }
+            #[cfg(feature = "async_tokio")]
+            if let Some(tun) = self.inner.wintun() {
+                return self.poll_wintun_recv(tun, cx, || self.inner.try_recv(buf));
+            }
             self.spawn_recv_task(buf.len())
         };
         match Pin::new(&mut task).poll(cx) {
@@ -183,6 +224,10 @@ impl AsyncDevice {
             match self.inner.try_recv_uninit(buf) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 rs => return Poll::Ready(rs),
+            }
+            #[cfg(feature = "async_tokio")]
+            if let Some(tun) = self.inner.wintun() {
+                return self.poll_wintun_recv(tun, cx, || self.inner.try_recv_uninit(buf));
             }
             self.spawn_recv_task(buf.len())
         };

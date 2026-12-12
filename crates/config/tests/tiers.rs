@@ -3,7 +3,7 @@
 //! tier without a sample here fails the test.
 
 use concord_config::keys::{SECTIONS, Tier};
-use concord_config::{LoadOptions, Profile, load_str};
+use concord_config::{LoadOptions, Platform, Profile, load_str};
 
 /// A value for each T0 and T1 key that differs from its default, written as YAML under its
 /// section. Some keys need a neighbour to be read at all, and carry it in the same text.
@@ -368,9 +368,9 @@ fn loaded_with(text: &str, options: &LoadOptions) -> Result<Loaded, String> {
         load_str(text, options).map_err(|err| format!("does not load: {err}"))?;
     let report = std::mem::take(&mut profile.report);
     let warnings = report
-        .warnings
-        .into_iter()
-        .map(|warning| (warning.path, warning.code))
+        .read(profile.platform)
+        .iter()
+        .map(|warning| (warning.path().to_string(), warning.code()))
         .collect();
     Ok((format!("{profile:?}"), warnings))
 }
@@ -434,9 +434,9 @@ fn every_unsupported_key_is_warned() {
 #[test]
 fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
     let mut failures = Vec::new();
-    for android in [false, true] {
+    for platform in Platform::ALL {
         let options = LoadOptions {
-            android,
+            platform,
             ..LoadOptions::default()
         };
         let (empty, _) = loaded_with("", &options).unwrap();
@@ -446,9 +446,7 @@ fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
                 for value in ["true", "bogus", "1", "[a]", "{a: 1}", "null"] {
                     match loaded_with(&nested(&path, value), &options) {
                         Ok((applied, warnings)) if applied == empty && warnings.is_empty() => {}
-                        other => {
-                            failures.push(format!("{path}: {value}, android {android}: {other:?}"))
-                        }
+                        other => failures.push(format!("{path}: {value}, {platform:?}: {other:?}")),
                     }
                 }
             }
@@ -496,7 +494,7 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
         );
         let changed = load_str(&text(&format!("{key}: {value}")), &LoadOptions::default()).unwrap();
         assert_ne!(changed.groups[0], base.groups[0], "{key}");
-        assert!(changed.report.warnings.is_empty(), "{key}");
+        assert!(changed.warnings().is_empty(), "{key}");
     }
 }
 
@@ -512,16 +510,15 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
     );
     let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
     assert_ne!(changed.groups[0], base.groups[0]);
-    assert!(changed.report.warnings.is_empty());
+    assert!(changed.warnings().is_empty());
     for key in ["uselightgbm", "collectdata", "sample-rate", "prefer-asn"] {
         assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
         let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
         assert!(
             warned
-                .report
-                .warnings
+                .warnings()
                 .iter()
-                .any(|w| w.path == format!("proxy-groups.g.{key}") && w.code == "not_applied"),
+                .any(|w| w.path() == format!("proxy-groups.g.{key}") && w.code() == "not_applied"),
             "{key}"
         );
     }

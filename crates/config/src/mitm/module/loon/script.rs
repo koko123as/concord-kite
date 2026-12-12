@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::lexer::{Part, Token};
 use super::{Cursor, Refusal, Scope, condition, unreadable};
 use crate::mitm::script::EVENT_NETWORK_CHANGED;
-use crate::mitm::{HeadConditionsDef, ScriptDef, ScriptKind};
+use crate::mitm::{HeadConditionsDef, ScriptBodyMode, ScriptDef, ScriptKind};
 
 /// `None` when the line's arguments turn it off.
 pub(super) fn read(
@@ -105,7 +105,7 @@ fn blank() -> ScriptDef {
         pattern: None,
         conditions: HeadConditionsDef::default(),
         requires_body: false,
-        binary_body: false,
+        body_mode: ScriptBodyMode::Text,
         full_header: false,
         max_size: 0,
         cronexp: String::new(),
@@ -180,7 +180,7 @@ fn options(
                 if key == "requires_body" {
                     def.requires_body = on;
                 } else {
-                    def.binary_body = on;
+                    def.body_mode = ScriptBodyMode::binary_if(on);
                 }
             }
             _ => return Err(unreadable(format!("unknown option {key}"))),

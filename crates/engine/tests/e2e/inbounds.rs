@@ -104,6 +104,33 @@ async fn a_profile_listener_that_does_not_start_is_a_fault_until_it_does_or_is_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_android_engine_leaves_ports_below_1024_closed_without_a_fault() {
+    let echo = tcp_echo().await;
+    let rig = Rig::built(
+        tempfile::tempdir().unwrap(),
+        |config| {
+            Engine::new(EngineConfig {
+                android: true,
+                ..config
+            })
+        },
+        Arc::new(NativePlatform::new()),
+    );
+    rig.apply(&format!(
+        "socks-port: 1023\ndns: {{enable: true, listen: '127.0.0.1:53'}}\nlisteners:\n  - {{name: low, type: http, listen: 127.0.0.1, port: 80}}\ntunnels:\n  - tcp,127.0.0.1:81,{echo}\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    assert_eq!(rig.engine.faults(), []);
+    assert_eq!(rig.engine.general().await.unwrap().socks_port, 0);
+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
+    round_trip(&mut stream).await;
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_default_listener_that_does_not_start_is_named_by_its_top_level_key() {
     let hold = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let (held_ss, held_vmess) = (hold(), hold());

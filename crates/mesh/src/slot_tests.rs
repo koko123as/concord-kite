@@ -17,14 +17,14 @@ use crate::launch::{Attempt, AttemptExit, ManagedNode, NodeSlot};
 use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::testing::{test_env, test_platform};
 use crate::tunnel::{Bridge, Start};
-use concord_common::mesh::NameClaim;
+use concord_common::mesh::{MeshLogin, NameClaim};
 use concord_tsnet::Through;
 
 impl TailnetSlot {
     pub(crate) fn needs_login_url(&self) -> Option<String> {
         match &lock(&self.0.state).phase {
             SlotPhase::Active {
-                tunnel: TunnelState::NeedsLogin(url),
+                tunnel: TunnelState::NeedsLogin(MeshLogin::Ready(url)),
                 ..
             } => Some(url.clone()),
             _ => None,
@@ -334,7 +334,7 @@ impl EventKind {
 enum TunnelSnapshot {
     None,
     Starting(u64),
-    NeedsLogin(u64, String),
+    NeedsLogin(u64, MeshLogin),
     Ready(u64),
 }
 
@@ -345,7 +345,7 @@ impl TunnelSnapshot {
                 tunnel_ver, tunnel, ..
             } => match tunnel {
                 TunnelState::Starting => Self::Starting(*tunnel_ver),
-                TunnelState::NeedsLogin(url) => Self::NeedsLogin(*tunnel_ver, url.clone()),
+                TunnelState::NeedsLogin(login) => Self::NeedsLogin(*tunnel_ver, login.clone()),
                 TunnelState::Ready(_) => Self::Ready(*tunnel_ver),
             },
             _ => Self::None,
@@ -536,7 +536,9 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
                     launch: None,
                     gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
                     tunnel_ver: 1,
-                    tunnel: TunnelState::NeedsLogin("https://starting.login".into()),
+                    tunnel: TunnelState::NeedsLogin(MeshLogin::Ready(
+                        "https://starting.login".into(),
+                    )),
                     claims: LiveClaims::Unsettled,
                 },
                 usize::from(kind.has_lease()),
@@ -949,7 +951,7 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
             EventKind::TunnelLoginNewer => {
                 assert_eq!(
                     *tunnel_state,
-                    TunnelSnapshot::NeedsLogin(2, "https://login.example".into()),
+                    TunnelSnapshot::NeedsLogin(2, MeshLogin::Ready("https://login.example".into())),
                     "Tunnel(NeedsLogin) must update tunnel_ver=2 and URL at {cell:?}"
                 );
             }
@@ -964,7 +966,7 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
             | EventKind::TunnelClearedSameVer
             | EventKind::TunnelStaleGen => {
                 let expected = if phase.is_starting() {
-                    TunnelSnapshot::NeedsLogin(1, "https://starting.login".into())
+                    TunnelSnapshot::NeedsLogin(1, MeshLogin::Ready("https://starting.login".into()))
                 } else {
                     TunnelSnapshot::Starting(1)
                 };
@@ -1012,7 +1014,7 @@ fn assert_cell_effects(c: &CellCheck<'_>) {
         );
         assert_eq!(
             *tunnel_state,
-            TunnelSnapshot::NeedsLogin(1, "https://starting.login".into()),
+            TunnelSnapshot::NeedsLogin(1, MeshLogin::Ready("https://starting.login".into())),
             "RegisterLaunch(match) must preserve Starting tunnel_ver and TunnelState at {cell:?}"
         );
     }
@@ -1165,7 +1167,9 @@ async fn slot_phase_by_event_transition_matrix() {
                     EventKind::TunnelLoginNewer => SlotEvent::Tunnel {
                         generation: before_gen,
                         target_ver: 2,
-                        update: TunnelUpdate::NeedsLogin("https://login.example".into()),
+                        update: TunnelUpdate::NeedsLogin(MeshLogin::Ready(
+                            "https://login.example".into(),
+                        )),
                     },
                     EventKind::TunnelClearedNewer => SlotEvent::Tunnel {
                         generation: before_gen,
@@ -1180,7 +1184,9 @@ async fn slot_phase_by_event_transition_matrix() {
                     EventKind::TunnelStaleGen => SlotEvent::Tunnel {
                         generation: before_gen.wrapping_add(7),
                         target_ver: 2,
-                        update: TunnelUpdate::NeedsLogin("https://stale.example".into()),
+                        update: TunnelUpdate::NeedsLogin(MeshLogin::Ready(
+                            "https://stale.example".into(),
+                        )),
                     },
                     EventKind::NetmapRunning => SlotEvent::Netmap {
                         generation: before_gen,
@@ -2088,7 +2094,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     let permit_before_login = slot_b.view().permit();
     let _ = slot_b.apply(SlotEvent::Netmap {
         generation: 1,
-        json: r#"{"state":"NeedsLogin","auth_url":"https://login.test"}"#,
+        json: r#"{"state":"NeedsLogin"}"#,
         links: &[],
     });
 
@@ -2176,7 +2182,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     let pub_thread = std::thread::spawn(move || {
         let res = slot_pub.apply(SlotEvent::Netmap {
             generation: 1,
-            json: r#"{"state":"NeedsLogin","auth_url":"https://login.test"}"#,
+            json: r#"{"state":"NeedsLogin"}"#,
             links: &[],
         });
         let _ = pub_done_tx.send(matches!(res, ApplyResult::Applied));
@@ -2237,7 +2243,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
     });
     let _ = slot_e.apply(SlotEvent::Netmap {
         generation: 2,
-        json: r#"{"state":"NeedsLogin","auth_url":"https://login.test/g2"}"#,
+        json: r#"{"state":"NeedsLogin"}"#,
         links: &[],
     });
     assert!(matches!(

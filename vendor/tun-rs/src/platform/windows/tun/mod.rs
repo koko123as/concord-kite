@@ -1,4 +1,6 @@
 use bytes::buf::UninitSlice;
+#[cfg(feature = "async_tokio")]
+use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -103,8 +105,31 @@ impl WinTunAdapter {
             self.state.enable();
             return Err(e);
         }
-        _ = self.session.write().unwrap().take();
+        let mut session = self.session.write().unwrap();
+        // Concord: ends a pending wait before the session goes, as sing-tun's `Close` does
+        // (`tun_windows.go:676-683`), so that none stays on this event after a re-enable. The
+        // driver signals it too, which wintun does not promise.
+        if let Some(session) = session.as_ref() {
+            _ = ffi::set_event(session.read_event);
+        }
+        _ = session.take();
+        drop(session);
         ffi::reset_event(self.event.as_raw_handle())
+    }
+
+    // Concord: lends the read event while the session cannot end.
+    #[cfg(feature = "async_tokio")]
+    fn with_read_event<R>(
+        &self,
+        f: impl FnOnce(BorrowedHandle<'_>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let guard = self.session.read().unwrap();
+        if let Some(session) = guard.as_ref() {
+            // SAFETY: the session owns the event, and `guard` keeps the session from ending until
+            // `f` returns, which is as long as the borrow lasts.
+            return f(unsafe { BorrowedHandle::borrow_raw(session.read_event as _) });
+        }
+        Err(io::Error::other("The interface has been disabled"))
     }
 
     fn enable(&self) -> io::Result<()> {
@@ -552,6 +577,14 @@ impl TunDevice {
     ) -> io::Result<()> {
         self.win_tun_adapter
             .wait_readable_interruptible(interrupt_event, timeout)
+    }
+    // Concord: the adapter's read event, for the async wrapper.
+    #[cfg(feature = "async_tokio")]
+    pub(crate) fn with_read_event<R>(
+        &self,
+        f: impl FnOnce(BorrowedHandle<'_>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.win_tun_adapter.with_read_event(f)
     }
     #[inline]
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {

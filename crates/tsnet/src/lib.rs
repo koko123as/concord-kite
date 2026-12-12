@@ -33,11 +33,11 @@ pub use test_support::{
     StubFfiHooks, clear_stub_library_hooks, install_stub_library, take_wakes, test_waker, wait_wake,
 };
 
-const ABI_VERSION: i32 = 10;
+const ABI_VERSION: i32 = 11;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
-const EVENT_LOGIN_URL: i32 = 2;
+const EVENT_LOGIN: i32 = 2;
 const EVENT_ADDRS: i32 = 3;
 const EVENT_LOG: i32 = 4;
 const EVENT_ERROR: i32 = 5;
@@ -570,7 +570,7 @@ unsafe extern "C" fn on_event(user: *const c_void, kind: i32, raw: *const c_char
         let body = unsafe { text(raw, len) };
         let event = match kind {
             EVENT_STATE => Event::State(body),
-            EVENT_LOGIN_URL => Event::LoginUrl(body),
+            EVENT_LOGIN => Event::Login(body),
             EVENT_ADDRS => Event::Addrs(body),
             EVENT_LOG => Event::Log(body),
             EVENT_ERROR => Event::Error(body),
@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(define("CTS_RX_STRIDE"), RX_STRIDE as i64);
         for (name, value) in [
             ("CTS_EVENT_STATE", EVENT_STATE),
-            ("CTS_EVENT_LOGIN_URL", EVENT_LOGIN_URL),
+            ("CTS_EVENT_LOGIN", EVENT_LOGIN),
             ("CTS_EVENT_ADDRS", EVENT_ADDRS),
             ("CTS_EVENT_LOG", EVENT_LOG),
             ("CTS_EVENT_ERROR", EVENT_ERROR),

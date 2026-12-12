@@ -56,6 +56,28 @@ impl ScriptKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScriptBodyMode {
+    /// As a string; a body that is not UTF-8 does not reach the script.
+    #[default]
+    Text,
+    /// As bytes: Surge's `binary-body-mode`.
+    Binary,
+    /// Quantumult X's, whose lines have no such switch: `bodyBytes` beside a `body` that is
+    /// a string, or bytes when it is not UTF-8.
+    Quantumult,
+}
+
+impl ScriptBodyMode {
+    pub(crate) fn binary_if(on: bool) -> ScriptBodyMode {
+        if on {
+            ScriptBodyMode::Binary
+        } else {
+            ScriptBodyMode::Text
+        }
+    }
+}
+
 /// A `script` line; the file at `path` in the resources directory and the cron expression
 /// are read where the script runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +88,7 @@ pub struct ScriptDef {
     pub pattern: Option<String>,
     pub conditions: HeadConditionsDef,
     pub requires_body: bool,
-    pub binary_body: bool,
+    pub body_mode: ScriptBodyMode,
     /// Surge's `full-header-mode`: headers go to the script as `{field, value}` entries.
     pub full_header: bool,
     /// Bytes, -1 for as much as the engine allows, 0 when the line does not say.
@@ -118,7 +140,7 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
         pattern: None,
         conditions: HeadConditionsDef::default(),
         requires_body: false,
-        binary_body: false,
+        body_mode: ScriptBodyMode::Text,
         full_header: false,
         max_size: 0,
         cronexp: String::new(),
@@ -180,7 +202,7 @@ impl ScriptDef {
             }
         }
         self.requires_body = script_bool(params, "requires-body")?;
-        self.binary_body = script_bool(params, "binary-body-mode")?;
+        self.body_mode = ScriptBodyMode::binary_if(script_bool(params, "binary-body-mode")?);
         self.full_header = script_bool(params, "full-header-mode")?;
         if let Some(text) = params.get("max-size") {
             let size = text

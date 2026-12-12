@@ -21,6 +21,13 @@ pub(crate) const MAX_PARSE_DEPTH: usize = 128;
 /// 1024` and Apple Threading Programming Guide main-thread stack size).
 pub(crate) const JQ_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// Fitted to `jaq-json`'s parse trees so that no shape measured comes out lighter than it is,
+/// the node of a single string aside: a feed of small objects within 2 %, integers at 3 times.
+const TREE_VALUE_BYTES: usize = 80;
+const TREE_OBJECT_BYTES: usize = 128;
+const TREE_MEMBER_BYTES: usize = 48;
+const SCAN_SLICE: usize = 64 << 10;
+
 type Filter = jaq_core::Filter<data::JustLut<Val>>;
 
 /// A jq filter over a JSON body, as Surge's `http-request-jq` and `http-response-jq` run it.
@@ -133,6 +140,10 @@ struct JsonDepth {
     in_string: bool,
     escaped: bool,
     in_comment: bool,
+    /// Containers opened and commas seen, about one for each value.
+    values: usize,
+    objects: usize,
+    members: usize,
 }
 
 impl JsonDepth {
@@ -157,12 +168,16 @@ impl JsonDepth {
                 b'"' => self.in_string = true,
                 b'#' => self.in_comment = true,
                 b'[' | b'{' => {
+                    self.values += 1;
+                    self.objects += usize::from(b == b'{');
                     self.depth += 1;
                     if self.depth >= max_depth {
                         return true;
                     }
                 }
                 b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                b',' => self.values += 1,
+                b':' => self.members += 1,
                 _ => {}
             }
         }
@@ -172,6 +187,24 @@ impl JsonDepth {
 
 pub(crate) fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
     JsonDepth::default().reaches(bytes, max_depth)
+}
+
+/// About what the parse tree of `body` weighs: a copy of its text, a node for every value, a map
+/// for every object and an entry for every member. It runs on the runtime, so it yields between
+/// slices.
+pub(crate) async fn tree_estimate(body: &[u8]) -> usize {
+    let mut scan = JsonDepth::default();
+    for (index, slice) in body.chunks(SCAN_SLICE).enumerate() {
+        if index > 0 {
+            tokio::task::yield_now().await;
+        }
+        scan.reaches(slice, usize::MAX);
+    }
+    // A 32-bit `usize` does not hold these for a large body made of nothing but `{`.
+    body.len()
+        .saturating_add(scan.values.saturating_mul(TREE_VALUE_BYTES))
+        .saturating_add(scan.objects.saturating_mul(TREE_OBJECT_BYTES))
+        .saturating_add(scan.members.saturating_mul(TREE_MEMBER_BYTES))
 }
 
 /// jaq serializes by recursion, and a filter can nest its output without bound; refusing the
@@ -321,6 +354,54 @@ fn compile_error(errors: compile::Errors<&str, ()>) -> JqError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_tree_estimate_counts_values_and_objects_outside_strings() {
+        let body = br#"{"a":"x,{[:","b":[1,2]}"#;
+        assert_eq!(
+            tree_estimate(body).await,
+            body.len() + 4 * TREE_VALUE_BYTES + TREE_OBJECT_BYTES + 2 * TREE_MEMBER_BYTES
+        );
+        let across_slices = format!(r#"["{}"]"#, ",".repeat(2 * SCAN_SLICE));
+        assert_eq!(
+            tree_estimate(across_slices.as_bytes()).await,
+            across_slices.len() + TREE_VALUE_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tree_estimate_is_no_lighter_than_the_trees_measured() {
+        let list = |item: &str, count| format!("[{}]", vec![item; count].join(","));
+        let feed: Vec<String> = (0..84_996)
+            .map(|n| {
+                format!(
+                    r#"{{"id":{n},"title":"item number {n} of the feed","is_ad":{},"cover":"https://img.example.com/{n}.jpg","score":{}.5}}"#,
+                    n % 7 == 0,
+                    n % 100
+                )
+            })
+            .collect();
+        let keys: Vec<String> = (0..883_051).map(|n| format!(r#""k{n}":1"#)).collect();
+        // The heap `read::parse_single` of `jaq-json 2.0.3` held for each on 64-bit.
+        let measured = [
+            (
+                list(&format!(r#""{}""#, "a".repeat(1024)), 10_210),
+                11_043_944,
+            ),
+            (
+                format!(r#"{{"code":0,"items":[{}]}}"#, feed.join(",")),
+                81_113_124,
+            ),
+            (list(r#""ab""#, 2_097_100), 167_768_872),
+            (list("1.5", 2_621_374), 179_827_986),
+            (list(r#"{"a":1}"#, 1_310_687), 437_246_068),
+            (format!("{{{}}}", keys.join(",")), 102_652_696),
+        ];
+        for (body, tree) in measured {
+            let estimate = tree_estimate(body.as_bytes()).await;
+            assert!(estimate >= tree, "{}: {estimate} < {tree}", &body[..24]);
+        }
+    }
 
     #[test]
     fn a_filter_is_checked_when_read_and_built_on_its_first_run() {

@@ -60,8 +60,13 @@ pub trait NodeFactory: Send + Sync {
 
     fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure>;
 
-    /// A mapping out of a provider, which may be a type this core drops.
-    fn build_map(&self, map: &Map<String, Value>) -> Result<Built, String>;
+    /// A mapping out of a provider, which may be a type this core drops. `parsed` sees the
+    /// definition when the config crate reads one.
+    fn build_map(
+        &self,
+        map: &Map<String, Value>,
+        parsed: &mut dyn FnMut(&ProxyDef),
+    ) -> Result<Built, String>;
 }
 
 pub type EnvFactory = Arc<dyn Fn(Arc<dyn NodeDialer>) -> DialEnv + Send + Sync>;
