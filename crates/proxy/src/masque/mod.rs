@@ -5,6 +5,7 @@ mod connect;
 mod datagram;
 mod h2;
 mod h3;
+mod handoff;
 mod session;
 mod tls;
 mod tunnel;

@@ -138,6 +138,21 @@ pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
             );
         }
     }
+    if let ProxyKind::Masque(masque) = &def.kind
+        && masque.handshake_only
+    {
+        if matches!(masque.network.as_str(), "h2" | "h3-l4proxy") {
+            out.push(format!(
+                "handshake-only has no effect with network {}: only H3 CONNECT-IP is handed off",
+                masque.network
+            ));
+        } else if def.common.dialer_proxy.is_empty() {
+            out.push(
+                "handshake-only has no effect without dialer-proxy: the handshake already goes direct"
+                    .to_string(),
+            );
+        }
+    }
     let remote_dns = match &def.kind {
         ProxyKind::WireGuard(wg) if wg.remote_dns_resolve => Some(&wg.dns),
         ProxyKind::OpenVpn(ovpn) if ovpn.remote_dns_resolve => Some(&ovpn.dns),
@@ -291,6 +306,35 @@ mod tests {
                 assert!(node(kind, name).is_empty(), "{kind} {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_masque_handshake_only_that_cannot_hand_off_is_named() {
+        let node = |extra: Value| {
+            let mut map = json!({"name": "n", "type": "masque", "server": "h.test", "port": 8443,
+                "private-key": "AAAA", "public-key": "BBBB", "ip": "10.0.0.2",
+                "handshake-only": true});
+            map.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            warnings(map)
+        };
+        assert_eq!(
+            node(json!({})),
+            [
+                "handshake-only has no effect without dialer-proxy: the handshake already goes direct"
+            ]
+        );
+        for network in ["h2", "h3-l4proxy"] {
+            assert_eq!(
+                node(json!({"dialer-proxy": "carrier", "network": network})),
+                [format!(
+                    "handshake-only has no effect with network {network}: only H3 CONNECT-IP is handed off"
+                )]
+            );
+        }
+        assert!(node(json!({"dialer-proxy": "carrier"})).is_empty());
+        assert!(node(json!({"dialer-proxy": "carrier", "network": "h3"})).is_empty());
     }
 
     #[test]

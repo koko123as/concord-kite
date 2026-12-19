@@ -392,7 +392,13 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   stack. The IP stack keeps the configured MTU; each H3 packet is checked against the current
   QUIC datagram capacity and oversized packets are dropped without retiring the tunnel or returning PMTU ICMP.
   H2 drops received capsules larger than the configured MTU. The `masque-l4` benchmark uses a local H3
-  CONNECT peer and covers TCP.
+  CONNECT peer and covers TCP. `handshake-only: true` is a Concord key mihomo does not have: with a
+  `dialer-proxy`, the H3 handshake and CONNECT-IP go through it, so the exit follows the carrier's country,
+  and `handshake-switch-delay` seconds later (default 8) the QUIC connection migrates to a direct socket.
+  When nothing arrives on the direct socket within 5 s the connection moves back to the `dialer-proxy`.
+  The carrier must forward UDP (VLESS with XUDP, for one); as UDP 443 is often blocked, the endpoint's
+  port 8443 (4443 in the UK) is the usual choice. `h2`, `h3-l4proxy` and a node without `dialer-proxy`
+  ignore the key, with a note.
 - **OpenVPN:** a client for OpenVPN 2.6 servers over UDP or TCP: key method 2 over TLS 1.2 or 1.3, `tls-auth`,
   `tls-crypt` or `tls-crypt-v2`, a client certificate and/or `username` and `password` (a pushed `auth-token`
   replaces the password), AEAD (`AES-128/192/256-GCM`, `CHACHA20-POLY1305`) and CBC (`AES-128/192/256-CBC` with

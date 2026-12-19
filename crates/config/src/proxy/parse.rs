@@ -1218,7 +1218,7 @@ mod tests {
         }
     }
     #[test]
-    fn masque_options_preserve_the_warp_modes_and_reject_negative_timeouts() {
+    fn masque_options_preserve_the_warp_modes_and_handoff_and_reject_negative_timeouts() {
         let base = json!({"name":"warp","type":"masque","server":"peer.test","port":443,
             "private-key":"sec1","public-key":"spki","ip":"10.0.0.2","ipv6":"fd00::2",
             "uri":"https://cloudflareaccess.com/","sni":"warp.test","mtu":1280,
@@ -1235,7 +1235,20 @@ mod tests {
             assert_eq!(opts.ip_stack_congestion_controller, "reno");
             assert_eq!(opts.dns, ["tcp://10.0.0.1"]);
             assert!(opts.skip_cert_verify);
+            assert!(!opts.handshake_only);
+            assert_eq!(opts.handshake_switch_delay, 8);
         }
+        let mut raw = base.clone();
+        raw["handshake-only"] = json!(true);
+        raw["handshake-switch-delay"] = json!(3);
+        let ProxyKind::Masque(opts) = def(raw).kind else {
+            panic!("MASQUE was not parsed");
+        };
+        assert!(opts.handshake_only);
+        assert_eq!(opts.handshake_switch_delay, 3);
+        let mut raw = base.clone();
+        raw["handshake-switch-delay"] = json!(-1);
+        assert!(parse(raw).is_err());
         let mut raw = base;
         raw["handshake-timeout"] = json!(-1);
         assert_eq!(

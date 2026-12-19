@@ -46,6 +46,7 @@ impl Tunnel {
         } else {
             let client = Client::connect(config, cx).await?;
             let stream = client.request(config, None).await?;
+            super::handoff::start(&client);
             let id = stream.id().into_inner();
             (
                 Box::new(Body::new(stream, client.clone())),

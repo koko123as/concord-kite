@@ -114,6 +114,12 @@ impl QuicConn {
     pub fn congestion(&self) -> Option<&Arc<SwitchFactory>> {
         self.congestion.as_ref()
     }
+
+    /// Moves the connection onto `socket` through [`Endpoint::rebind_abstract`]: quinn reads
+    /// the old socket until the first packet arrives on the new one, and pings the peer from it.
+    pub fn rebind_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
+        self.endpoint.rebind_abstract(socket)
+    }
 }
 
 impl Drop for QuicConn {

@@ -28,6 +28,8 @@ pub(super) struct Config {
     pub(super) congestion: Congestion,
     pub(super) dns: Vec<DnsServer>,
     pub(super) timeout: Option<Duration>,
+    /// `handshake-only`'s delay, for H3 CONNECT-IP through a `dialer-proxy` only.
+    pub(super) handoff: Option<Duration>,
 }
 
 impl Config {
@@ -76,6 +78,9 @@ impl Config {
         let transport = transport(opts);
         let timeout =
             (opts.handshake_timeout != 0).then(|| Duration::from_secs(opts.handshake_timeout));
+        let handoff =
+            (opts.handshake_only && !l4 && opts.network != "h2" && egress.via().is_some())
+                .then(|| Duration::from_secs(opts.handshake_switch_delay));
         Ok(Self {
             link: QuicLink {
                 egress,
@@ -96,6 +101,7 @@ impl Config {
             congestion,
             dns,
             timeout,
+            handoff,
         })
     }
 }

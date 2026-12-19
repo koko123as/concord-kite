@@ -530,6 +530,11 @@ pub struct MasqueOpts {
     pub ip_stack_congestion_controller: String,
     pub remote_dns_resolve: bool,
     pub dns: Vec<String>,
+    /// Concord only: hand the H3 connection off from `dialer-proxy` to a direct socket once
+    /// CONNECT-IP is up, so the exit stays where the handshake came from.
+    pub handshake_only: bool,
+    /// Seconds after CONNECT-IP before the hand-off.
+    pub handshake_switch_delay: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

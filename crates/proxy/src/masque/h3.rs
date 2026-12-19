@@ -1,13 +1,14 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use concord_common::{CoreError, DialCx, Tasks};
+use concord_common::{CoreError, DialCx, SockOpts, Tasks};
 use concord_quic::{QuicConn, io_error};
 use http::{Method, Request};
 use tokio::task::JoinHandle;
 
 use super::config::Config;
+use super::handoff::Handoff;
 
 pub(super) type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 pub(super) type Driver = h3::client::Connection<h3_quinn::Connection, Bytes>;
@@ -19,6 +20,8 @@ pub(super) struct Client {
     pub(super) requests: Requests,
     driver: JoinHandle<()>,
     pub(super) tasks: Tasks,
+    /// Taken by the CONNECT-IP request that starts the hand-off.
+    pub(super) handoff: Mutex<Option<Handoff>>,
 }
 
 impl Drop for Client {
@@ -31,7 +34,16 @@ impl Client {
     pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<Arc<Self>> {
         let mut endpoint = quinn::EndpointConfig::default();
         endpoint.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
-        let quic = config.link.connect_endpoint(cx, endpoint).await?;
+        let (quic, carrier) = config.link.connect_carried(cx, endpoint).await?;
+        let handoff = config.handoff.zip(carrier).map(|(delay, carrier)| Handoff {
+            carrier,
+            sockets: cx.env.sockets.clone(),
+            opts: SockOpts {
+                tunnel_udp_buffers: true,
+                ..config.link.egress.sock_opts(cx.env)
+            },
+            delay,
+        });
         let ip = config.network != "h3-l4proxy";
         let (mut driver, requests) = builder(ip)
             .build(h3_quinn::Connection::new(quic.conn.clone()))
@@ -61,6 +73,7 @@ impl Client {
             requests,
             driver,
             tasks,
+            handoff: Mutex::new(handoff),
         }))
     }
 
