@@ -197,7 +197,7 @@ pub(crate) fn client_config(
     Ok(config)
 }
 
-fn bind_udp_socket(
+pub(crate) fn bind_udp_socket(
     sockets: &Arc<dyn SocketFactory>,
     peer: IpAddr,
     opts: &SockOpts,
@@ -245,9 +245,20 @@ impl QuicLink {
         remote: SocketAddr,
         endpoint: EndpointConfig,
     ) -> io::Result<QuicConn> {
+        Ok(self.connect_parts(cx, remote, endpoint).await?.0)
+    }
+
+    async fn connect_parts(
+        &self,
+        cx: &DialCx<'_>,
+        remote: SocketAddr,
+        endpoint: EndpointConfig,
+    ) -> io::Result<(QuicConn, Option<Arc<dyn AsyncUdpSocket>>)> {
         let remote = self.first_port(remote);
+        let carried = self.egress.is_carried(cx, remote);
         let (raw, opener) = self.open_socket(cx, remote).await?;
-        self.handshake(cx, raw, opener, remote, endpoint).await
+        let (quic, socket) = self.handshake(cx, raw, opener, remote, endpoint).await?;
+        Ok((quic, carried.then_some(socket)))
     }
 
     /// Dials the server's first address and completes the QUIC handshake, as mihomo's
@@ -262,9 +273,19 @@ impl QuicLink {
         cx: &DialCx<'_>,
         endpoint: EndpointConfig,
     ) -> io::Result<QuicConn> {
+        Ok(self.connect_carried(cx, endpoint).await?.0)
+    }
+
+    /// Like `connect_endpoint`, also returning the socket the endpoint started on when a
+    /// carrier (`dialer-proxy`) holds it, so the caller can move the connection off and back.
+    pub(crate) async fn connect_carried(
+        &self,
+        cx: &DialCx<'_>,
+        endpoint: EndpointConfig,
+    ) -> io::Result<(QuicConn, Option<Arc<dyn AsyncUdpSocket>>)> {
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
         let remote = resolve_server(&proxy_cx, &self.server, self.egress.version()).await?;
-        self.connect_to(cx, remote, endpoint).await
+        self.connect_parts(cx, remote, endpoint).await
     }
 
     /// Like `connect`, but over every address of the server the way mihomo's dialer
@@ -290,8 +311,10 @@ impl QuicLink {
         remote: SocketAddr,
     ) -> io::Result<QuicConn> {
         let raw = TokioRuntime.wrap_udp_socket(socket)?;
-        self.handshake(cx, raw, None, remote, client_endpoint_config())
-            .await
+        let (quic, _) = self
+            .handshake(cx, raw, None, remote, client_endpoint_config())
+            .await?;
+        Ok(quic)
     }
 
     async fn handshake(
@@ -301,7 +324,7 @@ impl QuicLink {
         opener: Option<SocketOpener>,
         remote: SocketAddr,
         endpoint_config: EndpointConfig,
-    ) -> io::Result<QuicConn> {
+    ) -> io::Result<(QuicConn, Arc<dyn AsyncUdpSocket>)> {
         let socket = wrap_socket(
             raw,
             &self.obfs,
@@ -313,7 +336,7 @@ impl QuicLink {
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config,
             None,
-            socket,
+            socket.clone(),
             Arc::new(TrackedRuntime(self.tasks.clone())),
         )?;
         let name = self
@@ -345,7 +368,7 @@ impl QuicLink {
         if let Some(controllers) = controllers {
             quic = quic.with_congestion(controllers);
         }
-        Ok(quic)
+        Ok((quic, socket))
     }
 }
 
