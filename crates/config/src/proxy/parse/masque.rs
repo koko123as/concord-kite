@@ -3,6 +3,9 @@ use super::{Fail, R};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
 
+/// `handshake-switch-delay` when absent.
+const HANDSHAKE_SWITCH_DELAY: u64 = 8;
+
 pub(super) fn parse(f: &mut Fields<'_>) -> R<MasqueOpts> {
     let handshake_timeout = f.i64("handshake-timeout")?;
     if handshake_timeout < 0 {
@@ -28,6 +31,12 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<MasqueOpts> {
         bbr_profile: f.string("bbr-profile")?,
         remote_dns_resolve: f.boolean("remote-dns-resolve")?,
         dns: f.strings("dns")?,
+        handshake_only: f.boolean("handshake-only")?,
+        handshake_switch_delay: if f.has("handshake-switch-delay") {
+            f.u64("handshake-switch-delay")?
+        } else {
+            HANDSHAKE_SWITCH_DELAY
+        },
         ..MasqueOpts::default()
     };
     // mihomo accepts this placeholder but pins the endpoint key instead of its name.
