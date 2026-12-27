@@ -1,6 +1,7 @@
 #!/bin/sh
 # Script-level tests for the data plane switch (dataplane.sh + ebpf.sh). No device and no root:
 # iptables, ip, pidof, tproxy.sh and bin/kited are stubs that record what they were asked to do.
+# shellcheck disable=SC2015 # "cond && ok || bad": ok always succeeds
 # Run from the repository root:  sh tests/dataplane.sh   (also under mksh / busybox sh)
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +16,7 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 
 # ---------------------------------------------------------------- fixture
 setup() {
-  D=$T/data; rm -rf "$D" "$T/bin" "$T/calls"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
+  D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
   cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/dataplane.sh" "$REPO/files/scripts/ebpf.sh" "$D/scripts/"
   cp "$REPO/files/settings.ini" "$D/settings.ini"
@@ -32,7 +33,7 @@ case "\$1" in
   probe)
     rc=\${KITED_PROBE_RC:-0}
     if [ "\$rc" = 0 ]; then echo '{"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}'
-    else echo '{"checks":[{"critical":true,"detail":"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign","name":"bpf_load","ok":false}],"ok":false,"version":"0.1.0"}'; fi
+    else echo '{"checks":[{"critical":true,"detail":"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign","name":"bpf_load","ok":false},{"critical":true,"detail":"no other ip rule matches","name":"steer_mark_unused","ok":true}],"ok":false,"version":"0.1.0"}'; fi
     exit \$rc ;;
   up)
     if [ "\${KITED_UP_RC:-0}" != 0 ]; then
@@ -152,6 +153,7 @@ check_not "$T/calls" "tproxy up" "probe fail: no fallback to iptables"
 check_not "$T/calls" "kited up" "probe fail: kited not started"
 check_has "$D/run/last_error" "内核或设备不支持" "probe fail: reason in last_error"
 check_has "$D/run/last_error" "bpf_sk_assign" "probe fail: kited's failed check in last_error"
+check_not "$D/run/last_error" "steer_mark_unused" "probe fail: passed checks not listed as reasons"
 check_has "$D/run/service.log" "eBPF data plane refused" "probe fail: logged"
 [ -n "${SHOW:-}" ] && cat "$D/run/last_error"
 

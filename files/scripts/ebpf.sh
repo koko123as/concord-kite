@@ -118,7 +118,7 @@ check() {
   # shellcheck disable=SC2046
   _pj=$("$KITED" probe --json $(kited_args) 2>/dev/null); _rc=$?
   if [ $_rc -ne 0 ]; then
-    _why=$(printf '%s\n' "$_pj" | tr '{' '\n' | awk '/"critical":true/ && /"ok":false/ {
+    _why=$(printf '%s\n' "$_pj" | tr '{' '\n' | awk '{ sub(/}.*/, "") } /"critical":true/ && /"ok":false/ {
       d = $0; sub(/.*"detail":"/, "", d); sub(/","name".*/, "", d)
       n = $0; sub(/.*"name":"/, "", n); sub(/".*/, "", n); print n ": " d }' | head -n 3 | tr '\n' ';')
     echo "eBPF 能力检测未通过：$(exit_reason $_rc)${_why:+（${_why%;}）}"; _bad=1
