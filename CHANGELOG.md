@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## r8-fix23
 - 新增实验性 eBPF 数据面（`DATAPLANE=ebpf`，面板「模块设置 → 数据面」）：随包 `bin/kited`（源码 `native/kited`，来自 SeasonCat root-mode 的 kited）用 tc eBPF + `bpf_sk_assign` 把本机 IPv4 交给 TProxy 端口，不用 iptables TPROXY。需要内核 5.7+（GKI 5.10+）。默认仍是 iptables，行为不变。
 - 启用前跑 `kited probe` 并检查其他透明代理（NetProxy、box_for_root、别人的 TPROXY 规则 / 策略路由、被占用的 tc 优先级），不通过就拒绝并说明原因，不自动退回 iptables；两种数据面互斥，切换时先撤旧的。
 - kited 改动：引流 mark 改为 `0x10000000`（不再与模块的 `0x1000000` 冲突）；`down` 只删自己的 filter，不再删除整个 lo clsact；resync 对照内核里实际的 filter 并重挂；tc 优先级被占用时以退出码 8 拒绝，不再顺延；去掉写死的 concord-kite 检查。
