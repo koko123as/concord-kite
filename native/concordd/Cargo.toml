@@ -1,0 +1,22 @@
+[package]
+name = "concordd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Concord TProxy (concord-kite) resident daemon: core supervision, subscription / geo auto-update, panel HTTP API"
+publish = false
+
+[dependencies]
+# the only dependency: raw syscalls std does not wrap (kill, setsid, pidfd_open, timerfd on
+# CLOCK_BOOTTIME, poll, localtime_r); native/kited uses the same crate
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# own workspace, independent of native/kited
+[workspace]

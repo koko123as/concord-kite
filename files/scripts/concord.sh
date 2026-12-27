@@ -75,12 +75,13 @@ start_core() {
   fi
   echo "$GID_OK" > "$RUN/gid_ok"
   rm -f "$PIDF"
-  if [ "${WATCHDOG:-1}" = 1 ]; then
-    # fix15: the supervisor is the core's parent and waits on it (no polling)
-    GIDRUN=$GIDRUN nohup sh "$DIR/scripts/watchdog.sh" run < /dev/null > /dev/null 2>&1 &
-    i=0; while [ ! -s "$PIDF" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+  if [ "${WATCHDOG:-1}" = 1 ] && daemon_ensure; then
+    # r8-fix30: concordd supervises the core (its child; a thread blocks in wait(), no polling)
+    r=$("$CONCORDD" ctl core-start "$GIDRUN" 2>&1)
+    case "$r" in OK*) ;; *) log "ERROR: supervisor did not start the core: $r"; return 1 ;; esac
     [ -s "$PIDF" ] || { log "ERROR: supervisor did not start the core"; return 1; }
   else
+    [ "${WATCHDOG:-1}" = 1 ] && log "WARNING: the core runs without supervision (concordd not available)"
     nohup $GIDRUN "$LD" --library-path "$LIB" "$BIN" run \
       -c "$RUN/profile.gen.yaml" -d "$RUN" >> "$LOG" 2>&1 < /dev/null &
     echo $! > "$PIDF"
@@ -97,7 +98,7 @@ start_core() {
     if grep -qE 'config apply failed|invalid_params' "$LOG" 2>/dev/null; then
       log "ERROR: core rejected the profile:"; grep -m1 -E 'config apply failed|invalid_params' "$LOG" | redact | tee -a "$SVC"
       grep -m1 -E 'config apply failed|invalid_params' "$LOG" | redact > "$ERRF"
-      sh "$DIR/scripts/watchdog.sh" stop; kill "$(cat $PIDF)" 2>/dev/null; sleep 1; rm -f "$PIDF"
+      core_kill
       if [ "$SUB_DNS" = 1 ] && [ "$NO_SUB_DNS" != 1 ] && [ "$USE_GOOD" != 1 ]; then
         log "retrying with the built-in DNS"; NO_SUB_DNS=1; start_core; return $?
       fi
@@ -189,10 +190,15 @@ apply_profile() {
   esac
 }
 
-stop_core() {
-  sh "$DIR/scripts/watchdog.sh" stop
+# the core down: through its supervisor when concordd runs it, by pid otherwise
+core_kill() {
+  daemon_running && "$CONCORDD" ctl core-stop > /dev/null 2>&1
   if is_running; then kill "$(cat $PIDF)"; sleep 1; is_running && kill -9 "$(cat $PIDF)"; fi
   rm -f "$PIDF"
+}
+
+stop_core() {
+  core_kill
   log "core stopped"
 }
 
@@ -209,17 +215,19 @@ esac
 
 case "$1" in
   start)
-    [ "${WEB_AUTO_START:-1}" = 1 ] && sh $DIR/scripts/web.sh start >/dev/null 2>&1
+    # the panel and the supervisor are one daemon (concordd); start_core needs it for WATCHDOG=1
+    { [ "${WEB_AUTO_START:-1}" = 1 ] || [ "${WATCHDOG:-1}" = 1 ]; } && daemon_ensure
     trim_log "$SVC"
     start_core || { stop_core; exit 1; }
     # the eBPF data plane (the only one since r8-fix29): when it is refused the module does not
     # start; the reason is in run/last_error (there is nothing to fall back to)
     sh $DIR/scripts/ebpf.sh up || { sh $DIR/scripts/ebpf.sh down; stop_core; exit 1; }
-    sh $DIR/scripts/updater.sh start
+    # auto update timers: re-planned by concordd
+    daemon_running && "$CONCORDD" ctl replan > /dev/null 2>&1
     log "running. Panel: http://127.0.0.1:$WEB_PORT/"
     ;;
   stop)
-    sh $DIR/scripts/watchdog.sh stop
+    daemon_running && "$CONCORDD" ctl core-stop > /dev/null 2>&1
     sh $DIR/scripts/ebpf.sh down
     stop_core
     ;;

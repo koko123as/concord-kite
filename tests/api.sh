@@ -71,7 +71,6 @@ printf 'name=本地 "quoted"\ntype=file\nmode=nodes\nupdated=1700000500\n' > "$D
 cp "$REPO/tests/gen/fixtures/nodes.yaml" "$D/profiles/pb/config.yaml"
 printf 'pa\npb\n' > "$D/profiles/order"; echo pa > "$D/profiles/current"
 # logs, resources, revisions, icons
-i=1; while [ $i -le 5 ]; do echo "[2026-12-28 10:00:0$i] line $i token $TOK url https://sub.example.com/x?k=1 local http://127.0.0.1:9090/ok" >> "$D/run/service.log"; i=$((i + 1)); done
 printf 'core line 1\ncore line 2\ncore line 3\n' > "$D/run/concord.log"
 head -c 1000 /dev/zero > "$D/run/Country.mmdb"; head -c 2500 /dev/zero > "$D/run/GeoSite.dat"
 touch -d '2026-12-01 00:00:00 UTC' "$D/run/Country.mmdb" "$D/run/GeoSite.dat"
@@ -109,6 +108,9 @@ start_server() {
   echo "server did not start"; cat "$T/daemon.log" 2>/dev/null; exit 1
 }
 start_server
+# service.log after the start (the daemon logs its own start there)
+: > "$D/run/service.log"
+i=1; while [ $i -le 5 ]; do echo "[2026-12-28 10:00:0$i] line $i token $TOK url https://sub.example.com/x?k=1 local http://127.0.0.1:9090/ok" >> "$D/run/service.log"; i=$((i + 1)); done
 
 # ---------------------------------------------------------------- requests
 # req NAME METHOD QUERY [BODY] [IGNORE_KEYS] -- with headers from $H_HOST $H_ORIGIN $H_TOKEN
@@ -273,13 +275,32 @@ curl -s -o "$T/idx" -w '%{http_code}' "http://127.0.0.1:$PORT/" > "$T/code"
 curl -s -D "$T/h" -o "$T/js" "http://127.0.0.1:$PORT/assets/app.js"
 grep -qi '^content-type: application/javascript' "$T/h" && ok "static: .js content type" || bad "static: .js type $(grep -i content-type "$T/h")"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/nope.js")" = 404 ] && ok "static: 404" || bad "static: missing file not 404"
+if [ "$SERVER" = daemon ]; then
+  printf 'self.addEventListener("install",()=>{})\n' > "$D/run/ui/sw.js"
+  for f in / /index.html /sw.js; do
+    curl -s -D "$T/h" -o /dev/null "http://127.0.0.1:$PORT$f"
+    grep -qi '^cache-control: no-cache' "$T/h" && ok "static: $f sent with Cache-Control: no-cache" || bad "static: $f may be cached"
+  done
+  curl -s -D "$T/h" -o /dev/null "http://127.0.0.1:$PORT/assets/app.js"
+  grep -qi '^cache-control: public, max-age=31536000, immutable' "$T/h" && ok "static: hashed assets cacheable" || bad "static: assets cache header"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/../settings.ini")" = 404 ] && ok "static: no way out of run/ui" || bad "static: path traversal"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/assets/%2e%2e/%2e%2e/settings.ini")" = 404 ] && ok "static: no way out of run/ui (encoded)" || bad "static: encoded traversal"
+fi
 
 # ---------------------------------------------------------------- latency (BENCH=1)
 if [ "${BENCH:-0}" = 1 ]; then
-  for q in status settings apps profiles; do
-    _s=$(date +%s%N); i=0
-    while [ $i -lt 20 ]; do curl -s -o /dev/null -H "X-Token: $TOK" "http://127.0.0.1:$PORT$A?a=$q"; i=$((i + 1)); done
-    _e=$(date +%s%N); echo "bench $SERVER $q: $(( (_e - _s) / 20000000 )) ms/request (20 sequential)"
-  done
+  # in-process client, so the number is the server's own cost (no curl start per request)
+  python3 - "$PORT" "$TOK" "$SERVER" <<'PY'
+import http.client, sys, time
+port, tok, srv = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+for a in ("status", "settings", "apps", "profiles", "logs"):
+    n = 50; ts = []
+    for _ in range(n):
+        t = time.perf_counter(); c = http.client.HTTPConnection("127.0.0.1", port)
+        c.request("GET", "/cgi-bin/api?a=" + a, headers={"X-Token": tok}); r = c.getresponse(); r.read(); c.close()
+        ts.append((time.perf_counter() - t) * 1000)
+    ts.sort()
+    print("bench %-6s %-9s median %.2f ms  p90 %.2f ms" % (srv, a, ts[n // 2], ts[int(n * 0.9)]))
+PY
 fi
 summary

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by concord.sh, gen.sh, profiles.sh, web.sh and the panel CGI.
+# Sourced by concord.sh, gen.sh, profiles.sh, web.sh, geo.sh, ebpf.sh and action.sh.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
 PROF=$DIR/profiles
@@ -99,6 +99,27 @@ trim_log() {   # $1 file, $2 max bytes (default 524288), keeps the last 1000 lin
   [ -f "$1" ] || return 0
   _sz=$(wc -c < "$1" 2>/dev/null); [ "${_sz:-0}" -gt "${2:-524288}" ] || return 0
   tail -n 1000 "$1" > "$1.trim" 2>/dev/null && cat "$1.trim" > "$1"; rm -f "$1.trim"
+}
+
+# ---- r8-fix30: the resident daemon (bin/concordd: panel API, core supervision, auto update) ----
+CONCORDD=$DIR/bin/concordd
+# POSIX TZ for the phone's UTC offset right now (Android's zone comes from persist.sys.timezone;
+# the static musl daemons have no zoneinfo, so without this their logs would be in UTC)
+tz_posix() {
+  _z=$(date +%z 2>/dev/null)
+  case "$_z" in [+-][0-9][0-9][0-9][0-9]) ;; *) echo UTC0; return 0 ;; esac
+  case "$_z" in -*) _s=+ ;; *) _s=- ;; esac   # POSIX TZ counts west of UTC as positive
+  echo "LCL$_s$(echo "$_z" | cut -c2-3):$(echo "$_z" | cut -c4-5)"
+}
+daemon_running() { alive "$RUN/concordd.pid" concordd > /dev/null; }
+# start concordd when it is not running; 1 (with the reason logged) when it cannot run
+daemon_ensure() {
+  daemon_running && return 0
+  if [ ! -x "$CONCORDD" ]; then
+    log "ERROR: bin/concordd missing (module incomplete): no panel, no core supervision, no auto update; reinstall the module"
+    return 1
+  fi
+  TZ=$(tz_posix) "$CONCORDD" start > /dev/null 2>> "$RUN/web.log" || { log "ERROR: concordd did not start (see run/web.log)"; return 1; }
 }
 
 # ask lmkd not to kill a daemon under memory pressure

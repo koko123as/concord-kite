@@ -1,0 +1,1032 @@
+//! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
+//! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
+//! codes, JSON shapes and messages. Reads are done here without starting any process; changes
+//! that need the module's scripts (profiles.sh, concord.sh apply / start / stop, geo.sh,
+//! upgrade.sh, ebpf.sh) still run them, under the state lock.
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::http::{percent_decode, Request, Response};
+use crate::settings::{ini_set, Def, Ini};
+use crate::util::{
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, tail_lines,
+    token, valid_id, Paths, STATE_LOCK,
+};
+
+type R = Result<Response, Response>;
+
+fn out(status: &'static str, ctype: &str, body: Vec<u8>) -> Response {
+    let mut r = Response::new(status, ctype, body);
+    r.headers.push(("Cache-Control", "no-store".into()));
+    r.headers.push(("X-Content-Type-Options", "nosniff".into()));
+    r
+}
+fn json(status: &'static str, body: String) -> Response {
+    out(status, "application/json; charset=utf-8", body.into_bytes())
+}
+fn text(body: String) -> Response {
+    out("200 OK", "text/plain; charset=utf-8", body.into_bytes())
+}
+fn ok(extra: &str) -> Response {
+    json("200 OK", if extra.is_empty() { "{\"ok\":true}".into() } else { format!("{{\"ok\":true,{extra}}}") })
+}
+fn fail(msg: &str, status: &'static str) -> Response {
+    json(status, format!("{{\"ok\":false,\"error\":{}}}", json_str(msg)))
+}
+fn bad(msg: &str) -> Response {
+    fail(msg, "400 Bad Request")
+}
+
+/// Value of query parameter `k` (first match), url-decoded.
+fn qs(q: &str, k: &str) -> String {
+    for kv in q.split('&') {
+        if let Some(v) = kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')) {
+            return if v.contains(['%', '+']) { percent_decode(v) } else { v.to_string() };
+        }
+    }
+    String::new()
+}
+
+struct Ctx<'a> {
+    p: &'a Paths,
+    req: &'a Request,
+    ini: Ini,
+    tok: String,
+    id: String,
+}
+
+impl Ctx<'_> {
+    fn q(&self, k: &str) -> String {
+        qs(&self.req.query, k)
+    }
+    fn post_only(&self) -> Result<(), Response> {
+        if self.req.method == "POST" {
+            Ok(())
+        } else {
+            Err(fail("use POST", "405 Method Not Allowed"))
+        }
+    }
+    fn need_id(&self) -> Result<(), Response> {
+        if self.id.is_empty() {
+            Err(bad("id?"))
+        } else {
+            Ok(())
+        }
+    }
+    fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.req.body).into_owned()
+    }
+    fn first_line_body(&self) -> Vec<u8> {
+        let b = self.body_text();
+        let l = b.split('\n').next().unwrap_or("").replace('\r', "");
+        if l.is_empty() && b.is_empty() {
+            Vec::new()
+        } else {
+            format!("{l}\n").into_bytes()
+        }
+    }
+    fn running(&self) -> bool {
+        alive(&self.p.run.join("concord.pid"), "concord").is_some()
+    }
+    /// profiles.sh ARGS (stdin optional); its error (last 3 lines, redacted) as a 400 answer
+    fn profiles(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Response> {
+        let o = run_script(self.p, "profiles.sh", args, Some(stdin.unwrap_or(b"")), true);
+        if o.code != 0 {
+            let e = redact(&o.stderr, &self.tok);
+            let e = tail_lines(&e, 3);
+            let mut m: String = e.split('\n').map(|l| format!("{l} ")).collect();
+            if e.is_empty() {
+                m = "操作失败".into();
+            }
+            return Err(bad(&m));
+        }
+        let mut s = o.stdout;
+        while s.ends_with('\n') {
+            s.pop();
+        }
+        Ok(s)
+    }
+    /// concord.sh apply -> "apply":{"state":..,"message":..}
+    fn apply_json(&self) -> String {
+        let o = run_script(self.p, "concord.sh", &["apply"], None, true);
+        let last = tail_lines(&o.stdout, 1);
+        let (st, m) = match last.split_once(' ') {
+            Some((a, b)) => (a.to_string(), b.to_string()),
+            None => (last.clone(), String::new()),
+        };
+        crate::updater::wake();
+        format!("\"apply\":{{\"state\":{},\"message\":{}}}", json_str(&st), json_str(&m))
+    }
+}
+
+macro_rules! lock {
+    ($c:expr) => {
+        match STATE_LOCK.take($c.p, Duration::from_secs(120)) {
+            Some(g) => g,
+            None => return Err(fail("正在执行其他操作，请稍后再试", "409 Conflict")),
+        }
+    };
+}
+
+pub fn handle(p: &Paths, req: &Request) -> Response {
+    if req.path != "/cgi-bin/api" {
+        if req.method == "GET" || req.method == "HEAD" {
+            return crate::http::static_file(p, &req.path);
+        }
+        return Response::new("405 Method Not Allowed", "text/plain", b"method not allowed\n".to_vec());
+    }
+    match api(p, req) {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+fn api(p: &Paths, req: &Request) -> R {
+    let ini = Ini::load(&p.dir.join("settings.ini"));
+    let port = ini.num("WEB_PORT", 9091);
+    // ---- access checks
+    let host = req.header("Host").unwrap_or("");
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return Err(fail("bad host", "403 Forbidden"));
+    }
+    if let Some(o) = req.header("Origin").filter(|o| !o.is_empty()) {
+        if o != format!("http://127.0.0.1:{port}") && o != format!("http://localhost:{port}") {
+            return Err(fail("bad origin", "403 Forbidden"));
+        }
+    }
+    let tok = token(p);
+    let given = req.header("X-Token").unwrap_or("");
+    if tok.is_empty() || !ct_eq(given.as_bytes(), tok.as_bytes()) {
+        std::thread::sleep(Duration::from_secs(1));
+        return Err(fail("需要密码（token）", "401 Unauthorized"));
+    }
+    let a = qs(&req.query, "a");
+    let id = qs(&req.query, "id");
+    if !id.is_empty() && !valid_id(&id) {
+        return Err(bad("bad id"));
+    }
+    let c = Ctx { p, req, ini, tok, id };
+    match a.as_str() {
+        "status" => status(&c),
+        "core" => core(&c),
+        "profiles" => Ok(json("200 OK", profiles_list(p))),
+        "profile_add" => profile_add(&c),
+        "profile_update" => profile_update(&c),
+        "profile_delete" => profile_delete(&c),
+        "profile_select" => profile_select(&c),
+        "profile_get" => profile_get(&c),
+        "profile_set" => profile_set(&c),
+        "profile_yaml" => profile_yaml(&c),
+        "rules" => rules(&c),
+        "script" => script(&c),
+        "groups" => groups(&c),
+        "options" => options(&c),
+        "settings" => settings(&c),
+        "apps" => Ok(json("200 OK", apps(p))),
+        "apply" => {
+            c.post_only()?;
+            let _g = lock!(c);
+            Ok(ok(&c.apply_json()))
+        }
+        "revisions" => revisions(&c),
+        "geo_update" => geo_update(&c),
+        "appicon" => appicon(&c),
+        "update" => update(&c),
+        "logs" => logs(&c),
+        "resources" => Ok(json("200 OK", resources(p))),
+        "diag" => diag(&c),
+        _ => Err(fail("unknown action", "404 Not Found")),
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |x, (p, q)| x | (p ^ q)) == 0
+}
+
+// ------------------------------------------------------------------ status
+fn status(c: &Ctx) -> R {
+    let p = c.p;
+    let pid = alive(&p.run.join("concord.pid"), "concord");
+    let sv = crate::supervisor::state();
+    let me = std::process::id();
+    let wd = if sv.supervising { format!("running pid {me}") } else { "stopped".into() };
+    let up = if crate::updater::active() { format!("running pid {me}") } else { "stopped".into() };
+    let cur = current_id(p);
+    let (mode, name) = if cur.is_empty() {
+        ("legacy".to_string(), String::new())
+    } else {
+        let m = read_text(&p.prof.join(&cur).join("meta")).unwrap_or_default();
+        (kv_get(&m, "mode").unwrap_or_default(), kv_get(&m, "name").unwrap_or_default())
+    };
+    let ver = read_text(&p.module_prop).and_then(|t| kv_get(&t, "version")).unwrap_or_default();
+    let le = {
+        let raw = read_text(&p.run.join("last_error")).unwrap_or_default();
+        if raw.is_empty() {
+            String::new()
+        } else {
+            let mut r = redact(&raw, &c.tok);
+            let mut cut = r.len().min(500);
+            while !r.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            r.truncate(cut);
+            while r.ends_with('\n') {
+                r.pop();
+            }
+            r
+        }
+    };
+    let dpa = cat(&p.run.join("dataplane"));
+    let ign = cat(&p.run.join("ebpf.ignored"));
+    Ok(json(
+        "200 OK",
+        format!(
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{}}}",
+            pid.is_some(),
+            pid.unwrap_or(0),
+            json_str(&ver),
+            json_str(&dpa),
+            json_str(&ign),
+            c.ini.num("CONTROLLER_PORT", 9090),
+            json_str(&cur),
+            json_str(&name),
+            json_str(&mode),
+            json_str(&le),
+            json_str(&c.ini.raw("DNS_HIJACK").unwrap_or("").to_string()),
+            json_str(&wd),
+            json_str(&up)
+        ),
+    ))
+}
+
+// ------------------------------------------------------------------ core
+fn core(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    let op = c.q("op");
+    if !matches!(op.as_str(), "start" | "stop" | "restart") {
+        return Err(bad("bad op"));
+    }
+    let o = run_script(c.p, "concord.sh", &[op.as_str()], None, true);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    let r = redact(&all, &c.tok);
+    let msg: String = tail_lines(&r, 4).split('\n').map(|l| format!("{l} ")).collect();
+    let msg = if r.is_empty() { String::new() } else { msg };
+    let st = match alive(&c.p.run.join("concord.pid"), "concord") {
+        Some(pid) => format!("running pid {pid}"),
+        None => {
+            // the stub-friendly path: ask concord.sh like the CGI did
+            let s = run_script(c.p, "concord.sh", &["status"], None, true).stdout;
+            let s = s.trim_end().to_string();
+            if s.is_empty() {
+                "stopped".into()
+            } else {
+                s
+            }
+        }
+    };
+    crate::updater::wake();
+    if o.code == 0 {
+        Ok(ok(&format!("\"status\":{},\"message\":{}", json_str(&st), json_str(&msg))))
+    } else {
+        Err(fail(&msg, "500 Internal Server Error"))
+    }
+}
+
+// ------------------------------------------------------------------ profiles
+fn esc(s: &str) -> String {
+    let j = json_str(s);
+    j[1..j.len() - 1].to_string()
+}
+
+fn profile_ids(p: &Paths) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for l in cat(&p.prof.join("order")).lines() {
+        ids.push(l.to_string());
+    }
+    let mut dirs: Vec<String> = fs::read_dir(&p.prof)
+        .map(|r| r.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    dirs.sort();
+    ids.extend(dirs);
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().filter(|i| seen.insert(i.clone())).filter(|i| valid_id(i) && p.prof.join(i).is_dir()).collect()
+}
+
+fn profile_json(p: &Paths, id: &str, cur: &str) -> String {
+    let d = p.prof.join(id);
+    let meta = read_text(&d.join("meta")).unwrap_or_default();
+    let m = |k: &str| kv_get(&meta, k).unwrap_or_default();
+    let num = |s: String| {
+        let d = digits(&s);
+        let t = d.trim_start_matches('0');
+        if t.is_empty() {
+            "0".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let nr = read_text(&d.join("rules")).map(|t| t.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
+    let sc = if nonempty(&d.join("script_url")) {
+        "remote"
+    } else if nonempty(&d.join("script.js")) {
+        "local"
+    } else {
+        "none"
+    };
+    let ui = m("userinfo");
+    let userinfo = if ui.is_empty() {
+        "null".to_string()
+    } else {
+        let mut u: Vec<(String, String)> = Vec::new();
+        for part in ui.split(';') {
+            let q: String = part.chars().filter(|c| *c != ' ').collect();
+            if let Some((k, v)) = q.split_once('=') {
+                if !u.iter().any(|(x, _)| x == k) {
+                    u.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        let g = |k: &str| num(u.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default());
+        format!(
+            "{{\"upload\":{},\"download\":{},\"total\":{},\"expire\":{}}}",
+            g("upload"),
+            g("download"),
+            g("total"),
+            g("expire")
+        )
+    };
+    format!(
+        "{{\"id\":\"{}\",\"name\":\"{}\",\"type\":\"{}\",\"mode\":\"{}\",\"updated\":{},\"interval\":{},\"current\":{},\"hasConfig\":{},\"rules\":{},\"script\":\"{}\",\"userinfo\":{}}}",
+        id,
+        esc(&m("name")),
+        esc(&m("type")),
+        esc(&m("mode")),
+        num(m("updated")),
+        num(m("interval")),
+        id == cur,
+        nonempty(&d.join("config.yaml")),
+        nr,
+        sc,
+        userinfo
+    )
+}
+
+fn profiles_list(p: &Paths) -> String {
+    let cur = current_id(p);
+    let items: Vec<String> = profile_ids(p).iter().map(|id| profile_json(p, id, &cur)).collect();
+    format!("[{}]\n", items.join(","))
+}
+
+fn profile_add(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    let (name, mode, kind) = (c.q("name"), c.q("mode"), c.q("kind"));
+    let id = if kind == "yaml" {
+        c.profiles(&["add-yaml", &name, &mode], Some(&c.req.body))?
+    } else {
+        c.profiles(&["add-url", &name, &mode], Some(&c.first_line_body()))?
+    };
+    crate::updater::wake();
+    let extra = if current_id(c.p) == id { format!(",{}", c.apply_json()) } else { String::new() };
+    Ok(ok(&format!("\"id\":{}{extra}", json_str(&id))))
+}
+
+fn profile_update(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    if c.id.is_empty() {
+        c.profiles(&["update-all"], None)?;
+    } else {
+        c.profiles(&["update", &c.id], None)?;
+    }
+    crate::updater::wake();
+    if c.id.is_empty() || current_id(c.p) == c.id {
+        return Ok(ok(&c.apply_json()));
+    }
+    Ok(ok(""))
+}
+
+fn profile_delete(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    c.need_id()?;
+    let was = current_id(c.p);
+    c.profiles(&["delete", &c.id], None)?;
+    crate::updater::wake();
+    if was == c.id {
+        return Ok(ok(&c.apply_json()));
+    }
+    Ok(ok(""))
+}
+
+fn profile_select(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    c.need_id()?;
+    c.profiles(&["select", &c.id], None)?;
+    Ok(ok(&c.apply_json()))
+}
+
+fn profile_get(c: &Ctx) -> R {
+    c.need_id()?;
+    let d = c.p.prof.join(&c.id);
+    if !d.is_dir() {
+        return Err(bad("配置不存在 "));
+    }
+    Ok(json("200 OK", format!("{{\"ok\":true,\"url\":{}}}", json_str(&cat(&d.join("url"))))))
+}
+
+fn profile_set(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    c.need_id()?;
+    let (n, m, iv) = (c.q("name"), c.q("mode"), c.q("interval"));
+    if !n.is_empty() {
+        c.profiles(&["set", &c.id, "name", &n], None)?;
+    }
+    if !m.is_empty() {
+        c.profiles(&["set", &c.id, "mode", &m], None)?;
+    }
+    if !iv.is_empty() {
+        c.profiles(&["set", &c.id, "interval", &iv], None)?;
+    }
+    let fl = c.first_line_body();
+    if fl.len() > 1 {
+        c.profiles(&["set-url", &c.id], Some(&fl))?;
+    }
+    crate::updater::wake();
+    if !m.is_empty() && current_id(c.p) == c.id {
+        return Ok(ok(&c.apply_json()));
+    }
+    Ok(ok(""))
+}
+
+fn post_then_apply(c: &Ctx, args: &[&str]) -> R {
+    let _g = lock!(c);
+    c.profiles(args, Some(&c.req.body))?;
+    if current_id(c.p) == c.id {
+        return Ok(ok(&c.apply_json()));
+    }
+    Ok(ok(""))
+}
+
+fn profile_yaml(c: &Ctx) -> R {
+    c.need_id()?;
+    if c.req.method == "POST" {
+        return post_then_apply(c, &["put-yaml", &c.id]);
+    }
+    let d = c.p.prof.join(&c.id);
+    let body = if d.is_dir() { fs::read(d.join("config.yaml")).unwrap_or_default() } else { Vec::new() };
+    Ok(out("200 OK", "text/plain; charset=utf-8", body))
+}
+
+fn rules(c: &Ctx) -> R {
+    c.need_id()?;
+    if c.req.method == "POST" {
+        return post_then_apply(c, &["put-rules", &c.id]);
+    }
+    let d = c.p.prof.join(&c.id);
+    Ok(text(if d.is_dir() { cat(&d.join("rules")) } else { String::new() }))
+}
+
+fn script(c: &Ctx) -> R {
+    c.need_id()?;
+    if c.req.method == "POST" {
+        let u = c.q("url");
+        return post_then_apply(c, &["put-script", &c.id, &u]);
+    }
+    let d = c.p.prof.join(&c.id);
+    if !d.is_dir() {
+        return Err(bad("配置不存在 "));
+    }
+    Ok(json(
+        "200 OK",
+        format!(
+            "{{\"ok\":true,\"code\":{},\"url\":{}}}",
+            json_str(&cat(&d.join("script.js"))),
+            json_str(&cat(&d.join("script_url")))
+        ),
+    ))
+}
+
+/// proxy-group names of a profile (profiles.sh groups, the same line rules)
+fn group_names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut on = false;
+    for raw in text.lines() {
+        let l = raw.trim_end_matches('\r');
+        if let Some(c) = l.chars().next() {
+            if !matches!(c, ' ' | '\t' | '#' | '-') {
+                on = l.starts_with("proxy-groups:");
+                continue;
+            }
+        }
+        if !on {
+            continue;
+        }
+        let Some(pos) = l.find("name:") else { continue };
+        let t = l.trim_start_matches(' ');
+        let lead_ok = {
+            let after_dash = t.strip_prefix('-').map(|r| r.trim_start_matches(' '));
+            match after_dash {
+                Some(r) => r.starts_with("name:") || r.starts_with("{name:") || r.starts_with('{'),
+                None => l.starts_with(' ') && t.starts_with("name:"),
+            }
+        };
+        if !lead_ok {
+            continue;
+        }
+        let v = l[pos + 5..].trim_start_matches([' ', '\t']);
+        let name = if let Some(r) = v.strip_prefix('"') {
+            r.split('"').next().unwrap_or("").to_string()
+        } else if let Some(r) = v.strip_prefix('\'') {
+            r.split('\'').next().unwrap_or("").to_string()
+        } else {
+            let mut s = v.split([',', '}']).next().unwrap_or("").to_string();
+            // sub(/[ \t]+#.*$/, ""): a comment after blanks
+            let b = s.as_bytes();
+            if let Some(i) = (1..b.len()).find(|&i| b[i] == b'#' && (b[i - 1] == b' ' || b[i - 1] == b'\t')) {
+                s.truncate(i);
+            }
+            s.trim_end_matches([' ', '\t']).to_string()
+        };
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn groups(c: &Ctx) -> R {
+    c.need_id()?;
+    let d = c.p.prof.join(&c.id);
+    if !d.is_dir() {
+        return Err(bad("配置不存在 "));
+    }
+    let meta = read_text(&d.join("meta")).unwrap_or_default();
+    let src = if kv_get(&meta, "mode").as_deref() == Some("full") {
+        d.join("config.yaml")
+    } else {
+        let pf = c.p.dir.join("profile.yaml");
+        if read_text(&pf).map(|t| t.contains("__SUB_URL__")).unwrap_or(false) {
+            pf
+        } else {
+            c.p.script("profile.default.yaml")
+        }
+    };
+    let mut names = group_names(&read_text(&src).unwrap_or_default());
+    names.push("DIRECT".into());
+    names.push("REJECT".into());
+    let items: Vec<String> = names.iter().map(|n| json_str(n)).collect();
+    Ok(json("200 OK", format!("[{}]\n", items.join(","))))
+}
+
+// ------------------------------------------------------------------ options / settings
+fn options(c: &Ctx) -> R {
+    let of = c.p.ovr.join("options");
+    if c.req.method == "POST" {
+        let _g = lock!(c);
+        let _ = fs::create_dir_all(&c.p.ovr);
+        let b = c.body_text().replace('\r', "");
+        let field = |k: &str| -> String {
+            b.lines()
+                .filter_map(|l| {
+                    let mut f = l.split('=');
+                    (f.next() == Some(k)).then(|| f.next().unwrap_or("").to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (lv, v6, sn, sd) = (field("LOG_LEVEL"), field("IPV6"), field("SNIFFER"), field("SUB_DNS"));
+        if !matches!(lv.as_str(), "silent" | "error" | "warning" | "info" | "debug" | "") {
+            return Err(bad("bad log level"));
+        }
+        if !format!("{v6}{sn}").chars().all(|c| c == '0' || c == '1') {
+            return Err(bad("bad value"));
+        }
+        let body = format!(
+            "LOG_LEVEL={lv}\nIPV6={}\nSNIFFER={}\n",
+            if v6.is_empty() { "0" } else { &v6 },
+            if sn.is_empty() { "1" } else { &sn }
+        );
+        let _ = fs::write(&of, body);
+        if sd == "0" || sd == "1" {
+            let _ = ini_set(&c.p.dir.join("settings.ini"), "SUB_DNS", &sd);
+        }
+        return Ok(ok(&c.apply_json()));
+    }
+    let o = read_text(&of).unwrap_or_default();
+    let g = |k: &str| kv_get(&o, k).unwrap_or_default();
+    let sd = c.ini.raw("SUB_DNS").unwrap_or("").to_string();
+    Ok(json(
+        "200 OK",
+        format!(
+            "{{\"LOG_LEVEL\":{},\"IPV6\":{},\"SNIFFER\":{},\"SUB_DNS\":{}}}",
+            json_str(&g("LOG_LEVEL")),
+            json_str(&g("IPV6")),
+            json_str(&g("SNIFFER")),
+            json_str(&sd)
+        ),
+    ))
+}
+
+fn settings_get(ini: &Ini) -> String {
+    let def = Def::get();
+    let mut ed = Vec::new();
+    for (k, v) in &def.virtuals {
+        ed.push(format!("{}:{}", json_str(k), json_str(v)));
+    }
+    for k in def.keys.iter().filter(|k| k.edit) {
+        ed.push(format!("{}:{}", json_str(&k.name), json_str(&ini.get(&k.name))));
+    }
+    let ro: Vec<String> = def
+        .keys
+        .iter()
+        .filter(|k| k.ro)
+        .map(|k| format!("{}:{}", json_str(&k.name), json_str(ini.raw(&k.name).unwrap_or(""))))
+        .collect();
+    format!("{{\"editable\":{{{}}},\"readonly\":{{{}}}}}", ed.join(","), ro.join(","))
+}
+
+fn settings(c: &Ctx) -> R {
+    if c.req.method != "POST" {
+        return Ok(json("200 OK", settings_get(&c.ini)));
+    }
+    let _g = lock!(c);
+    let def = Def::get();
+    let sp = c.p.dir.join("settings.ini");
+    let b = c.body_text().replace('\r', "");
+    let lines: Vec<(String, String)> = b
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (l.to_string(), l.to_string()),
+        })
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    // validate every line before writing any, so a bad value changes nothing
+    for (k, v) in &lines {
+        if def.virtual_value(k).is_some() {
+            continue;
+        }
+        match def.key(k).filter(|d| d.edit) {
+            None => return Err(bad(&format!("不能修改 {k}"))),
+            Some(d) => def.validate(d, v).map_err(|e| bad(&e))?,
+        }
+    }
+    let (mut changed, mut tp, mut regen, mut upd, mut rs, mut dpi) = (Vec::new(), false, false, false, false, false);
+    for (k, v) in &lines {
+        if let Some(fixed) = def.virtual_value(k) {
+            // DATAPLANE: no-op since r8-fix29 (eBPF only); never written
+            if v != fixed {
+                dpi = true;
+            }
+            continue;
+        }
+        let d = def.key(k).expect("validated");
+        let now = Ini::load(&sp);
+        if now.raw(k).is_some() && now.get(k) == *v {
+            continue;
+        }
+        if ini_set(&sp, k, v).is_err() {
+            return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
+        }
+        changed.push(k.clone());
+        tp |= d.dp;
+        regen |= d.regen;
+        upd |= d.upd;
+        rs |= d.restart;
+    }
+    if upd {
+        crate::updater::wake();
+    }
+    let mut res = String::new();
+    if rs && c.running() {
+        // core IPv6 + listener + ip6tables all change: full restart
+        let o = run_script(c.p, "concord.sh", &["restart"], None, true);
+        let all = format!("{}{}", o.stdout, o.stderr);
+        if o.code == 0 {
+            res = "核心已重启".into();
+            if all.contains("IPv6 TProxy up") {
+                res.push_str("，IPv6 透明代理已启用");
+            }
+            if let Some(w) = all.lines().filter(|l| l.contains("WARN: ") && l.contains("IPv6")).last() {
+                res.push_str(&format!("；{}", w.split("WARN: ").last().unwrap_or("")));
+            }
+        } else {
+            res = format!("核心重启失败：{}", tail_lines(&redact(&all, &c.tok), 1));
+        }
+        tp = false;
+        regen = false;
+    }
+    if tp && c.running() {
+        // ebpf.sh up takes the running data plane down first
+        let o = run_script(c.p, "ebpf.sh", &["up"], None, true);
+        if o.code == 0 {
+            res = "eBPF 数据面已重新应用".into();
+            let ign = cat(&c.p.run.join("ebpf.ignored"));
+            if !ign.is_empty() {
+                res.push_str(&format!("；未按设置生效：{}", ign.lines().collect::<Vec<_>>().join("；")));
+            }
+        } else {
+            let le = redact(&read_text(&c.p.run.join("last_error")).unwrap_or_default(), &c.tok);
+            let mut why = le.lines().next().unwrap_or("").to_string();
+            if why.is_empty() {
+                why = tail_lines(&redact(&format!("{}{}", o.stdout, o.stderr), &c.tok), 1);
+            }
+            res = format!("eBPF 数据面应用失败：{why}（没有可退回的数据面，当前没有接管流量）");
+        }
+    }
+    if dpi {
+        res = format!(
+            "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）{}",
+            if res.is_empty() { String::new() } else { format!("；{res}") }
+        );
+    }
+    let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
+    if regen {
+        extra.push(',');
+        extra.push_str(&c.apply_json());
+    }
+    Ok(ok(&extra))
+}
+
+// ------------------------------------------------------------------ apps / icons
+fn apps(p: &Paths) -> String {
+    let sp = p.run.join("syspkgs");
+    let stale = !nonempty(&sp) || mtime(&p.pkg_list).unwrap_or(0) > mtime(&sp).unwrap_or(0);
+    if stale {
+        // `pm` starts a JVM (about a second); its answer is cached until packages.list changes
+        if let Ok(o) = std::process::Command::new("pm").args(["list", "packages", "-s"]).output() {
+            let s: String = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim_end_matches('\r').trim_start_matches("package:").to_string() + "\n")
+                .collect();
+            if !s.trim().is_empty() {
+                let _ = crate::util::write_atomic(&sp, s.as_bytes(), 0o644);
+            }
+        }
+    }
+    let sys: std::collections::HashSet<String> =
+        cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
+    let list = read_text(&p.pkg_list).unwrap_or_default();
+    let mut items = Vec::new();
+    let mut known = std::collections::HashSet::new();
+    for l in list.lines() {
+        let mut f = l.split_whitespace();
+        let (Some(pk), Some(uid)) = (f.next(), f.next()) else { continue };
+        known.insert(pk.to_string());
+        if !pk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+            || !uid.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        items.push(format!(
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}}}",
+            uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
+            sys.contains(pk) as u8
+        ));
+    }
+    icon_housekeeping(p, &known);
+    format!("{{\"apps\":[{}]}}", items.join(","))
+}
+
+/// drop icons of uninstalled apps, anything older than 7 days, keep the folder under 8 MB; at
+/// most every 6 hours
+fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
+    let ic = p.run.join("icons");
+    if !ic.is_dir() {
+        return;
+    }
+    let stamp = p.run.join("icons.stamp");
+    let now = crate::util::now_secs();
+    if mtime(&stamp).map(|t| now.saturating_sub(t) < 360 * 60).unwrap_or(false) {
+        return;
+    }
+    let _ = fs::write(&stamp, "");
+    let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pkg = name.strip_suffix(".png").or_else(|| name.strip_suffix(".none")).unwrap_or(&name).to_string();
+        let pkg = pkg.strip_suffix(".png").unwrap_or(&pkg).to_string();
+        let mt = mtime(&path).unwrap_or(0);
+        if !known.contains(&pkg) || now.saturating_sub(mt) > 7 * 86400 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        files.push((mt, fs::metadata(&path).map(|m| m.len()).unwrap_or(0), path));
+    }
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, sz, path) in files {
+        if total <= 8 * 1024 * 1024 {
+            break;
+        }
+        let _ = fs::remove_file(&path);
+        total -= sz;
+    }
+}
+
+fn appicon(c: &Ctx) -> R {
+    let pkg = c.q("p");
+    if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
+        return Err(bad("bad package"));
+    }
+    let ic = c.p.run.join("icons");
+    let _ = fs::create_dir_all(&ic);
+    let f = ic.join(format!("{pkg}.png"));
+    let none = ic.join(format!("{pkg}.png.none"));
+    if !nonempty(&f) && !none.exists() {
+        // cache miss: launcher icon PNG / WebP from the APK (pm + unzip, as before)
+        extract_icon(c.p, &pkg, &f, &none);
+    }
+    let Ok(data) = fs::read(&f) else { return Err(fail("no icon", "404 Not Found")) };
+    if data.is_empty() {
+        return Err(fail("no icon", "404 Not Found"));
+    }
+    let ct = if data.starts_with(b"RIFF") { "image/webp" } else { "image/png" };
+    Ok(out("200 OK", ct, data))
+}
+
+fn extract_icon(p: &Paths, pkg: &str, f: &Path, none: &Path) {
+    let script = r#"apk=$(pm path "$1" 2>/dev/null | head -n 1 | sed 's/^package://' | tr -d '\r'); e=
+if [ -f "$apk" ]; then
+  e=$("$BB" unzip -l "$apk" 2>/dev/null | awk '{print $NF}' \
+    | grep -E '^res/(mipmap|drawable)-[a-z0-9-]*/(ic_launcher|ic_launcher_round|app_icon|icon|ic_app|logo)[a-z0-9_]*\.(png|webp)$' \
+    | awk '{ d=0; if ($0 ~ /xxxhdpi/) d=5; else if ($0 ~ /xxhdpi/) d=4; else if ($0 ~ /xhdpi/) d=3; else if ($0 ~ /hdpi/) d=2; else if ($0 ~ /mdpi/) d=1
+             r=($0 ~ /round/) ? 0 : 1; print d r " " $0 }' | sort -r | head -n 1 | cut -d' ' -f2)
+fi
+if [ -n "$e" ] && "$BB" unzip -p "$apk" "$e" > "$2.tmp" 2>/dev/null && [ -s "$2.tmp" ]; then mv -f "$2.tmp" "$2"
+else rm -f "$2.tmp"; : > "$3"; fi"#;
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("icon")
+        .arg(pkg)
+        .arg(f)
+        .arg(none)
+        .env("DIR", &p.dir)
+        .status();
+}
+
+// ------------------------------------------------------------------ revisions / logs / resources
+pub fn revisions_json(p: &Paths) -> String {
+    let revd = p.dir.join("revisions");
+    let gen = fs::read(p.run.join("profile.gen.yaml")).ok();
+    let same = |f: &Path| gen.is_some() && fs::read(f).ok() == gen;
+    let mut rc = cat(&p.run.join("rev.cur"));
+    if !(nonempty(&revd.join(format!("{rc}.yaml"))) && same(&revd.join(format!("{rc}.yaml")))) {
+        rc.clear();
+    }
+    let mut ts: Vec<u64> = fs::read_dir(&revd)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".yaml")).and_then(|n| n.parse().ok()))
+        .collect();
+    ts.sort_unstable_by(|a, b| b.cmp(a));
+    let mut items = Vec::new();
+    for t in ts {
+        let meta = read_text(&revd.join(format!("{t}.meta"))).unwrap_or_default();
+        let how = kv_get(&meta, "how").unwrap_or_default();
+        let pn = kv_get(&meta, "profile").unwrap_or_default();
+        let f = revd.join(format!("{t}.yaml"));
+        let size = fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+        let cur = if !rc.is_empty() {
+            rc == t.to_string()
+        } else if same(&f) {
+            rc = t.to_string();
+            true
+        } else {
+            false
+        };
+        items.push(format!(
+            "{{\"ts\":{t},\"how\":{},\"profile\":{},\"size\":{size},\"current\":{cur}}}",
+            json_str(&how),
+            json_str(&pn)
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn revisions(c: &Ctx) -> R {
+    if c.req.method == "POST" {
+        let _g = lock!(c);
+        let ts = digits(&c.q("ts"));
+        if ts.is_empty() {
+            return Err(bad("ts?"));
+        }
+        let o = run_script(c.p, "concord.sh", &["rollback", &ts], None, true);
+        return script_result(&o.stdout, "回滚失败");
+    }
+    Ok(json("200 OK", revisions_json(c.p)))
+}
+
+/// "OK message" / "ERROR message" last line of a script -> ok / 500
+fn script_result(stdout: &str, dflt: &str) -> R {
+    let r = tail_lines(stdout, 1);
+    let (st, m) = match r.split_once(' ') {
+        Some((a, b)) => (a, b.to_string()),
+        None => (r.as_str(), r.clone()),
+    };
+    if st == "OK" {
+        return Ok(ok(&format!("\"message\":{}", json_str(&m))));
+    }
+    Err(fail(if m.is_empty() { dflt } else { &m }, "500 Internal Server Error"))
+}
+
+fn geo_update(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    let o = run_script(c.p, "geo.sh", &["update", "force"], None, true);
+    crate::updater::wake();
+    script_result(&o.stdout, "更新失败")
+}
+
+fn update(c: &Ctx) -> R {
+    let op = c.q("op");
+    let ch = c.q("channel");
+    if !matches!(ch.as_str(), "" | "auto" | "release" | "alpha") {
+        return Err(bad("bad channel"));
+    }
+    match op.as_str() {
+        "check" | "" => {
+            let ch = if ch.is_empty() { "release" } else { &ch };
+            let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false);
+            let mut s = o.stdout;
+            while s.ends_with('\n') {
+                s.pop();
+            }
+            Ok(json("200 OK", s))
+        }
+        "module" | "core" => {
+            c.post_only()?;
+            let _g = lock!(c);
+            let ch = if ch.is_empty() { "auto" } else { &ch };
+            let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true);
+            script_result(&o.stdout, "升级失败")
+        }
+        _ => Err(bad("bad op")),
+    }
+}
+
+fn logs(c: &Ctx) -> R {
+    let f = match c.q("f").as_str() {
+        "core" => c.p.run.join("concord.log"),
+        "web" => c.p.run.join("web.log"),
+        _ => c.p.svc.clone(),
+    };
+    let n = digits(&c.q("n"));
+    let n: usize = if n.is_empty() { 300 } else { n.parse::<usize>().unwrap_or(2000).min(2000) };
+    let t = read_text(&f).unwrap_or_default();
+    let mut s = redact(&tail_lines(&t, n), &c.tok);
+    while s.ends_with('\n') {
+        s.pop();
+    }
+    Ok(text(s))
+}
+
+fn resources(p: &Paths) -> String {
+    let mut items = Vec::new();
+    for f in ["Country.mmdb", "GeoSite.dat", "GeoIP.dat", "geoip.metadb", "GeoLite2-ASN.mmdb", "ASN.mmdb"] {
+        let path = p.run.join(f);
+        if let Ok(m) = fs::metadata(&path) {
+            items.push(format!("{{\"name\":\"{f}\",\"size\":{},\"mtime\":{}}}", m.len(), mtime(&path).unwrap_or(0)));
+        }
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn diag(c: &Ctx) -> R {
+    c.post_only()?;
+    let _g = lock!(c);
+    run_script(c.p, "concord.sh", &["diag"], None, true);
+    let t = read_text(&c.p.diag_file).unwrap_or_default();
+    let mut s = redact(&t, &c.tok);
+    while s.ends_with('\n') {
+        s.pop();
+    }
+    Ok(text(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_values() {
+        assert_eq!(qs("a=status&id=pa", "id"), "pa");
+        assert_eq!(qs("ab=1&a=2", "a"), "2");
+        assert_eq!(qs("name=%E6%96%B0+x", "name"), "新 x");
+        assert_eq!(qs("a=1", "b"), "");
+    }
+
+    #[test]
+    fn groups_like_profiles_sh() {
+        let y = "proxies:\n  - {name: n1}\nproxy-groups:\n  - name: PROXY\n    type: select\n  - {name: \"A B\", type: url-test}\n  - {name: 'C', type: select}\n  - name: D # note\nrules:\n  - name: X\n";
+        assert_eq!(group_names(y), vec!["PROXY", "A B", "C", "D"]);
+    }
+}

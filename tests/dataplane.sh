@@ -112,11 +112,11 @@ sh -n "$REPO/files/scripts/ebpf.sh" && ok "syntax" || bad "syntax"
 for f in tproxy.sh dataplane.sh v6fake.sh; do
   [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed (eBPF only)"
 done
-grep -l 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/files/www/cgi-bin/api" "$REPO"/*.sh 2>/dev/null \
+grep -l 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
   | grep -v '/ebpf.sh$\|/customize.sh$' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
-grep -q 'sh $DIR/scripts/ebpf.sh up' "$REPO/files/scripts/concord.sh" && grep -q 'scripts/ebpf.sh" up' "$REPO/files/scripts/watchdog.sh" \
-  && grep -q 'S/ebpf.sh" up' "$REPO/files/www/cgi-bin/api" && ok "start / watchdog / panel bring up ebpf.sh" || bad "ebpf.sh not called"
+grep -q 'sh $DIR/scripts/ebpf.sh up' "$REPO/files/scripts/concord.sh" && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
+  && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/api.rs" && ok "start / supervisor / panel bring up ebpf.sh" || bad "ebpf.sh not called"
 grep -q '^DATAPLANE' "$REPO/files/settings.ini" && bad "settings.ini still has DATAPLANE" || ok "settings.ini: no DATAPLANE key"
 grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" && bad "customize.sh still adds DATAPLANE=iptables" || ok "customize.sh no longer adds DATAPLANE"
 (
@@ -412,28 +412,7 @@ setup; rm -f "$D/bin/kited"
 if dp up; then bad "missing kited: up should fail"; else ok "missing kited: up refused"; fi
 check_has "$D/run/last_error" "没有 kited" "missing kited: reason in last_error"
 
-# ---------------------------------------------------------------- panel API: DATAPLANE is a no-op
-setup; set_ini DATAPLANE iptables
-mkdir -p "$D/www/cgi-bin"
-sed "s|^DIR=/data/adb/concord$|DIR=$D|" "$REPO/files/www/cgi-bin/api" > "$D/www/cgi-bin/api"
-printf '#!/bin/sh\nexec "$@"\n' > "$T/bin/bbwrap"; chmod 755 "$T/bin/bbwrap"
-echo tok123 > "$D/token"
-api_call() {   # $1 method, $2 body
-  printf '%s' "$2" | HTTP_HOST=127.0.0.1:9091 HTTP_X_TOKEN=tok123 QUERY_STRING=a=settings REQUEST_METHOD=$1 \
-    CONTENT_LENGTH=${#2} BB="$T/bin/bbwrap" sh "$D/www/cgi-bin/api" > "$T/api.out" 2>&1
-}
-api_call GET ""
-check_has "$T/api.out" '"DATAPLANE":"ebpf"' "api: settings report DATAPLANE=ebpf even with DATAPLANE=iptables in an old settings.ini"
-api_call POST "DATAPLANE=iptables"
-check_has "$T/api.out" '"ok":true' "api: DATAPLANE=iptables write accepted (no-op)"
-check_has "$T/api.out" "DATAPLANE 设置已忽略" "api: the answer says DATAPLANE is ignored"
-grep -q '^DATAPLANE=iptables$' "$D/settings.ini" && ok "api: settings.ini not rewritten for DATAPLANE" || bad "api: DATAPLANE written"
-api_call POST "DATAPLANE=ebpf
-SUB_UA=test-ua"
-check_has "$T/api.out" '"ok":true' "api: DATAPLANE=ebpf with another key accepted"
-check_has "$T/api.out" '"changed":"SUB_UA"' "api: only the real key is changed"
-check_not "$T/api.out" "已忽略" "api: DATAPLANE=ebpf needs no notice"
-grep -q '^SUB_UA="test-ua"$' "$D/settings.ini" && ok "api: the other key is written" || bad "api: SUB_UA not written"
+# (panel API: the DATAPLANE no-op is covered by tests/api.sh against concordd)
 
 echo
 echo "passed $PASS, failed $FAIL"

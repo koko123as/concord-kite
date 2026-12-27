@@ -498,15 +498,6 @@ fc_set() {
 # ---------- supervisor ----------
 backoff() { case "$1" in 1) echo 2 ;; 2) echo 5 ;; 3) echo 15 ;; *) echo 60 ;; esac; }
 
-# POSIX TZ for the phone's UTC offset right now (Android's zone comes from persist.sys.timezone;
-# the static musl kited has no zoneinfo, so without this its log would be in UTC)
-tz_posix() {
-  _z=$(date +%z 2>/dev/null)
-  case "$_z" in [+-][0-9][0-9][0-9][0-9]) ;; *) echo UTC0; return 0 ;; esac
-  case "$_z" in -*) _s=+ ;; *) _s=- ;; esac   # POSIX TZ counts west of UTC as positive
-  echo "LCL$_s$(echo "$_z" | cut -c2-3):$(echo "$_z" | cut -c4-5)"
-}
-
 # a text field of a one-line JSON event (no escaped quotes in kited's values)
 ev_field() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
 

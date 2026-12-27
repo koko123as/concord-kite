@@ -5,7 +5,7 @@ DATA=/data/adb/concord
 [ "$ARCH" = "arm64" ] || abort "! arm64 only"
 
 ui_print "- Installing Concord TProxy to $DATA"
-mkdir -p $DATA/run $DATA/bin $DATA/lib $DATA/scripts $DATA/www/cgi-bin $DATA/profiles $DATA/override
+mkdir -p $DATA/run $DATA/bin $DATA/lib $DATA/scripts $DATA/profiles $DATA/override
 
 # Always refresh binaries, scripts, panel
 # a core upgraded from the panel (bin/concord.user) is kept unless this module bundles a newer one
@@ -27,8 +27,17 @@ if [ -f $DATA/scripts/tproxy.sh ] || [ -f $DATA/scripts/v6fake.sh ]; then
   ui_print "- iptables data plane removed (eBPF only); old rules are cleaned up on the next start"
 fi
 rm -f $DATA/scripts/tproxy.sh $DATA/scripts/dataplane.sh $DATA/scripts/v6fake.sh
+# r8-fix30: concordd replaces busybox httpd + the shell CGI, watchdog.sh and updater.sh. On a running
+# system the old processes are stopped here (the old watchdog with SIGKILL: no trap of its runs and
+# its core keeps running; concordd adopts that core when it starts)
+for _o in httpd:httpd updater:updater watchdog:watchdog; do
+  _pf=$DATA/run/${_o%%:*}.pid; _p=$(cat $_pf 2>/dev/null)
+  [ -n "$_p" ] && grep -q "${_o#*:}" /proc/$_p/cmdline 2>/dev/null && kill -9 $_p 2>/dev/null
+  rm -f $_pf
+done
+rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_health.awk $DATA/run/stopping
+rm -rf $DATA/www
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
-cp -f $MODPATH/files/www/cgi-bin/api $DATA/www/cgi-bin/api
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
 # Keep user files across updates
@@ -68,9 +77,9 @@ set_perm $DATA/bin/gidrun 0 0 0755
 set_perm $DATA/bin/curl 0 0 0755
 set_perm $DATA/bin/qjs 0 0 0755
 [ -f $DATA/bin/kited ] && set_perm $DATA/bin/kited 0 0 0755
+[ -f $DATA/bin/concordd ] && set_perm $DATA/bin/concordd 0 0 0755
 set_perm $DATA/lib/ld-musl-aarch64.so.1 0 0 0755
 set_perm_recursive $DATA/scripts 0 0 0755 0755
-set_perm $DATA/www/cgi-bin/api 0 0 0755
 set_perm $DATA/settings.ini 0 0 0600
 set_perm $DATA/profile.yaml 0 0 0600
 set_perm $DATA/token 0 0 0600
