@@ -210,9 +210,8 @@ fi
 LOG_LEVEL=$(opt_get LOG_LEVEL); [ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(scalar "$W/base" log-level)
 case "$LOG_LEVEL" in silent|error|warning|info|debug) ;; *) LOG_LEVEL=warning ;; esac
 V6=false; [ "$(opt_get IPV6)" = 1 ] && V6=true
-# IPv6 TProxy hands apps' IPv6 to the core, so the core must speak IPv6 (both data planes: kited
-# takes IPv6 too since r8-fix28; where its IPv6 cannot be active, apps' IPv6 fails fast and they
-# fall back to IPv4, as with the iptables data plane on a kernel without ip6tables TPROXY).
+# IPv6 TProxy hands apps' IPv6 to the core, so the core must speak IPv6 (kited takes it; where its
+# IPv6 cannot be active, apps' IPv6 fails fast and they fall back to IPv4).
 [ "${IPV6_TPROXY:-0}" = 1 ] && V6=true
 SNIFF=$(opt_get SNIFFER); [ -n "$SNIFF" ] || SNIFF=1
 

@@ -19,6 +19,14 @@ fi
 cp -f $MODPATH/files/bin/* $DATA/bin/ 2>/dev/null
 rm -f $DATA/bin/concord.keep $DATA/bin/concord.tag.keep
 cp -f $MODPATH/files/lib/* $DATA/lib/
+# r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone. Upgrading from
+# a version that had them: their leftovers (rules of a running old version, the old fake IPv6 on
+# real interfaces) are removed once by the next "ebpf.sh down" (run on every start/stop).
+if [ -f $DATA/scripts/tproxy.sh ] || [ -f $DATA/scripts/v6fake.sh ]; then
+  date +%s > $DATA/run/legacy_iptables.pending
+  ui_print "- iptables data plane removed (eBPF only); old rules are cleaned up on the next start"
+fi
+rm -f $DATA/scripts/tproxy.sh $DATA/scripts/dataplane.sh $DATA/scripts/v6fake.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 cp -f $MODPATH/files/www/cgi-bin/api $DATA/www/cgi-bin/api
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
@@ -45,10 +53,17 @@ if [ -f $DATA/settings.ini ]; then
   # r8: panel settings (added only when missing; existing values are never touched)
   grep -q '^SUB_UA=' $DATA/settings.ini || printf '\n# User-Agent used when the panel downloads a subscription\nSUB_UA="clash.meta"\n' >> $DATA/settings.ini
   grep -q '^WEB_PORT=' $DATA/settings.ini || printf '\n# Panel backend (busybox httpd, root, 127.0.0.1 only)\nWEB_PORT=9091\n' >> $DATA/settings.ini
-  grep -q '^IPV6_TPROXY=' $DATA/settings.ini || printf '\n# 1 = apps IPv6 also goes through the core (ip6tables TPROXY)\nIPV6_TPROXY=0\n' >> $DATA/settings.ini
+  grep -q '^IPV6_TPROXY=' $DATA/settings.ini || printf '\n# 1 = apps IPv6 also goes through the core (kited IPv6)\nIPV6_TPROXY=0\n' >> $DATA/settings.ini
   grep -q '^IPV6_FAKE=' $DATA/settings.ini || printf '# 1 = fake IPv6 on networks without IPv6 (experimental, needs IPV6_TPROXY=1)\nIPV6_FAKE=0\n' >> $DATA/settings.ini
   grep -q '^WEB_AUTO_START=' $DATA/settings.ini || printf '# 1 = start the panel backend at boot / with the core\nWEB_AUTO_START=1\n' >> $DATA/settings.ini
-  grep -q '^DATAPLANE=' $DATA/settings.ini || printf '\n# iptables (default) | ebpf (experimental, tc eBPF; see settings.ini.new for details)\nDATAPLANE=iptables\n' >> $DATA/settings.ini
+  # r8-fix29: eBPF is the only data plane; drop DATAPLANE and the comment lines right above it
+  if grep -q '^DATAPLANE=' $DATA/settings.ini; then
+    awk '/^#/ { buf = buf $0 "\n"; next }
+      /^DATAPLANE=/ { buf = ""; next }
+      { printf "%s", buf; buf = ""; print }
+      END { printf "%s", buf }' $DATA/settings.ini > $DATA/settings.ini.tmp && mv -f $DATA/settings.ini.tmp $DATA/settings.ini
+    ui_print "- settings.ini: DATAPLANE removed (eBPF is the only data plane)"
+  fi
   grep -q '^EBPF_STEER_MARK=' $DATA/settings.ini || printf '# eBPF data plane: steer fwmark bit, table, rule priority, tc priority\nEBPF_STEER_MARK=0x10000000\nEBPF_ROUTE_TABLE=2026\nEBPF_RULE_PREF=7990\nEBPF_TC_PRIO=1\n' >> $DATA/settings.ini
 fi
 for f in GeoSite.dat Country.mmdb; do

@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# Per-app selection helpers shared by both data planes (sourced by tproxy.sh and ebpf.sh; they
-# provide log, and the iptables command in the first argument).
+# Per-app selection helpers (sourced by ebpf.sh, which provides log; the iptables command is the
+# first argument): the uid list for kited and the per-app parts of the helper netfilter chains.
 #   APP_MODE=bypass (default): BYPASS_PACKAGES skip the proxy.
 #   APP_MODE=proxy: only PROXY_PACKAGES go through the proxy.
 PKG_LIST=${PKG_LIST:-/data/system/packages.list}

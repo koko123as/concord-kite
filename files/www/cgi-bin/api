@@ -72,7 +72,9 @@ apply_json() {
 
 SET_KEYS="DATAPLANE AUTO_START PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_TPROXY IPV6_FAKE DNS_HIJACK SUB_DNS APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS SUB_UA WEB_AUTO_START WATCHDOG SUB_AUTO_UPDATE SUB_TLS_VERIFY HEALTH_TUNE KEEPALIVE_TUNE HEALTH_MIN_INTERVAL SKIP_BAD_NODES GEO_AUTO_UPDATE GEO_UPDATE_HOURS"
 # keys added after r8: an install that kept an older settings.ini has no line for them yet
-DEFAULTS="DATAPLANE=iptables WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1 SKIP_BAD_NODES=1 GEO_AUTO_UPDATE=1 GEO_UPDATE_HOURS=24"
+# DATAPLANE: kept only so the panel bundle (still offering iptables / eBPF) keeps working; since
+# r8-fix29 eBPF is the only data plane: always reported as ebpf, writes are accepted and ignored
+DEFAULTS="DATAPLANE=ebpf WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1 SKIP_BAD_NODES=1 GEO_AUTO_UPDATE=1 GEO_UPDATE_HOURS=24"
 ini_get_d() {
   _v=$(ini_get "$1")
   if [ -z "$_v" ] && ! grep -q "^$1=" "$DIR/settings.ini"; then
@@ -81,7 +83,7 @@ ini_get_d() {
   printf '%s' "$_v"
 }
 RO_KEYS="TPROXY_PORT DNS_PORT CONTROLLER_PORT WEB_PORT ROUTING_MARK TPROXY_MARK ROUTE_TABLE RULE_PREF CORE_GID EBPF_STEER_MARK EBPF_ROUTE_TABLE EBPF_RULE_PREF EBPF_TC_PRIO"
-TPROXY_KEYS=" PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_FAKE DNS_HIJACK APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS "
+DP_KEYS=" PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_FAKE DNS_HIJACK APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS "
 
 ini_get() { awk -F= -v k="$1" '$1==k{v=$0; sub(/^[^=]*=/,"",v); gsub(/^"|"$/,"",v); print v; exit}' "$DIR/settings.ini"; }
 ini_set() {   # key value (value already validated)
@@ -103,7 +105,7 @@ case "$A" in
     ver=; while IFS= read -r _l; do case "$_l" in version=*) ver=${_l#version=}; break ;; esac; done < /data/adb/modules/concord_tproxy/module.prop 2>/dev/null
     le=; [ -s "$RUN/last_error" ] && le=$(redact < "$RUN/last_error" | head -c 500)
     dpa=$(cat "$RUN/dataplane" 2>/dev/null); ign=; [ -s "$RUN/ebpf.ignored" ] && ign=$(cat "$RUN/ebpf.ignored")
-    json '200 OK' "{\"running\":$r,\"pid\":${pid:-0},\"version\":$(json_str "$ver"),\"dataplane\":$(json_str "${DATAPLANE:-iptables}"),\"dataplaneActive\":$(json_str "$dpa"),\"ebpfIgnored\":$(json_str "$ign"),\"controllerPort\":$CONTROLLER_PORT,\"current\":$(json_str "$cur"),\"currentName\":$(json_str "$name"),\"mode\":$(json_str "$mode"),\"lastError\":$(json_str "$le"),\"dnsHijack\":$(json_str "$DNS_HIJACK"),\"watchdog\":$(json_str "$wd"),\"updater\":$(json_str "$up")}"
+    json '200 OK' "{\"running\":$r,\"pid\":${pid:-0},\"version\":$(json_str "$ver"),\"dataplane\":\"ebpf\",\"dataplaneActive\":$(json_str "$dpa"),\"ebpfIgnored\":$(json_str "$ign"),\"controllerPort\":$CONTROLLER_PORT,\"current\":$(json_str "$cur"),\"currentName\":$(json_str "$name"),\"mode\":$(json_str "$mode"),\"lastError\":$(json_str "$le"),\"dnsHijack\":$(json_str "$DNS_HIJACK"),\"watchdog\":$(json_str "$wd"),\"updater\":$(json_str "$up")}"
     ;;
 
   core)
@@ -225,7 +227,7 @@ case "$A" in
     if [ "$REQUEST_METHOD" = POST ]; then
       lock
       body | tr -d '\r' > "$RUN/api.$$.set.in"
-      changed=; tp=; subdns=; rs=; regen=; upd=; dpc=
+      changed=; tp=; subdns=; rs=; regen=; upd=; dpi=
       # fix15: validate every line before writing any, so a bad value changes nothing
       for pass in check write; do
       while IFS= read -r line || [ -n "$line" ]; do
@@ -239,12 +241,9 @@ case "$A" in
           HOTSPOT_IFACES) case "$v" in *[!A-Za-z0-9+._\ -]*) fail "$k 含不允许的字符" ;; esac ;;
           APP_MODE) case "$v" in bypass|proxy) ;; *) fail "$k 只能是 bypass 或 proxy" ;; esac ;;
           DATAPLANE)
-            case "$v" in iptables|ebpf) ;; *) fail "$k 只能是 iptables 或 ebpf" ;; esac
-            # switching to eBPF: probe the kernel and look for other transparent proxies first;
-            # refused = nothing is written (no silent fallback later either)
-            if [ "$pass" = check ] && [ "$v" = ebpf ] && [ "$(ini_get_d DATAPLANE)" != ebpf ]; then
-              _ck=$(sh "$S/dataplane.sh" check ebpf 2>&1) || fail "不能切换到 eBPF 数据面：$(printf '%s' "$_ck" | redact | tr '\n' ' ')" '409 Conflict'
-            fi ;;
+            # no-op since r8-fix29 (eBPF only); never written
+            [ "$pass" = write ] && [ "$v" != ebpf ] && dpi=1
+            continue ;;
           BYPASS_PACKAGES|PROXY_PACKAGES) case "$v" in *[!A-Za-z0-9._\ ]*) fail "$k 含不允许的字符" ;; esac ;;
           DNS_UPSTREAMS) case "$v" in *[!0-9.\ ]*) fail "$k 只能填 IPv4 地址" ;; esac ;;
           SUB_UA) case "$v" in *'"'*|*'`'*|*'$'*|*'\'*) fail "$k 含不允许的字符" ;; esac; [ -n "$v" ] || fail "UA 不能为空" ;;
@@ -252,11 +251,10 @@ case "$A" in
         [ "$pass" = check ] && continue
         [ "$(ini_get_d "$k")" = "$v" ] && grep -q "^$k=" "$DIR/settings.ini" && continue
         ini_set "$k" "$v"; changed="$changed $k"
-        case "$TPROXY_KEYS" in *" $k "*) tp=1 ;; esac
+        case "$DP_KEYS" in *" $k "*) tp=1 ;; esac
         case "$k" in SUB_DNS|HEALTH_TUNE|KEEPALIVE_TUNE|HEALTH_MIN_INTERVAL|SKIP_BAD_NODES) subdns=1 ;; esac
         case "$k" in SUB_AUTO_UPDATE|GEO_AUTO_UPDATE) upd=1 ;; esac
         [ "$k" = IPV6_TPROXY ] && rs=1
-        [ "$k" = DATAPLANE ] && dpc=1
       done < "$RUN/api.$$.set.in"
       done
       if [ -n "$upd" ]; then
@@ -264,7 +262,6 @@ case "$A" in
         if [ "$(ini_get_d SUB_AUTO_UPDATE)" = 1 ] || [ "$(ini_get_d GEO_AUTO_UPDATE)" = 1 ]; then sh "$S/updater.sh" start; fi
       fi
       res=
-      [ -n "$dpc" ] && tp=1
       if [ -n "$rs" ] && running; then
         # core IPv6 + listener + ip6tables all change: full restart
         if sh "$S/concord.sh" restart > "$RUN/api.$$.out" 2>&1; then
@@ -276,18 +273,16 @@ case "$A" in
         tp=; subdns=
       fi
       if [ -n "$tp" ] && running; then
-        # dataplane.sh takes the old data plane down before bringing up the configured one
-        _dp=$(DATAPLANE=; . "$DIR/settings.ini"; echo "${DATAPLANE:-iptables}")
-        _dn="iptables 规则"; [ "$_dp" = ebpf ] && _dn="eBPF 数据面"
-        if sh "$S/dataplane.sh" up > "$RUN/api.$$.out" 2>&1; then
-          res="${_dn}已重新应用"; [ -n "$dpc" ] && res="已切换到${_dn}"
-          [ "$_dp" = ebpf ] && [ -s "$RUN/ebpf.ignored" ] && res="$res；eBPF 模式下未按设置生效：$(awk 'NR>1{printf "；"}{printf "%s",$0}' "$RUN/ebpf.ignored")"
+        # ebpf.sh up takes the running data plane down first
+        if sh "$S/ebpf.sh" up > "$RUN/api.$$.out" 2>&1; then
+          res="eBPF 数据面已重新应用"
+          [ -s "$RUN/ebpf.ignored" ] && res="$res；未按设置生效：$(awk 'NR>1{printf "；"}{printf "%s",$0}' "$RUN/ebpf.ignored")"
         else
           _why=$(redact < "$RUN/last_error" 2>/dev/null | head -n 1); [ -n "$_why" ] || _why=$(redact < "$RUN/api.$$.out" | tail -n1)
-          res="${_dn}应用失败：${_why}"
-          [ "$_dp" = ebpf ] && res="$res（未自动退回 iptables，当前没有接管流量）"
+          res="eBPF 数据面应用失败：${_why}（没有可退回的数据面，当前没有接管流量）"
         fi
       fi
+      [ -n "$dpi" ] && res="iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）${res:+；$res}"
       extra="\"changed\":$(json_str "${changed# }"),\"message\":$(json_str "$res")"
       [ -n "$subdns" ] && extra="$extra,$(apply_json)"
       ok "$extra"
@@ -299,7 +294,7 @@ case "$A" in
       function obj(list, usedef,   n, a, i, k, v, o) { n=split(list,a," "); o=""
         for (i=1;i<=n;i++) { k=a[i]; v=(k in val)?val[k]:((usedef && (k in dv))?dv[k]:""); o=o (i>1?",":"") "\"" k "\":\"" esc(v) "\"" }
         return o }
-      END { n=split(defs,d," "); for (i=1;i<=n;i++) { p=index(d[i],"="); dv[substr(d[i],1,p-1)]=substr(d[i],p+1) }
+      END { val["DATAPLANE"]="ebpf"; n=split(defs,d," "); for (i=1;i<=n;i++) { p=index(d[i],"="); dv[substr(d[i],1,p-1)]=substr(d[i],p+1) }
         printf "{\"editable\":{%s},\"readonly\":{%s}}", obj(keys,1), obj(ro,0) }' "$DIR/settings.ini")"
     ;;
 
