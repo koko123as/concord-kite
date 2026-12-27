@@ -223,7 +223,9 @@ req settings-after GET "$A?a=settings" "" "WEB_PORT"
 req settings-subdns POST "$A?a=settings" "SUB_DNS=1"
 check_has "$T/calls" "concord.sh apply" "settings: SUB_DNS change applies the profile"
 : > "$T/calls"; touch "$T/core.running"
-cp "$(command -v sleep)" "$T/bin/concord-fake"; "$T/bin/concord-fake" 300 & FAKE=$!; echo $FAKE > "$D/run/concord.pid"
+# a real sleep binary (busybox sh may answer `command -v sleep` with its builtin applet name)
+SLEEP_BIN=$(IFS=:; for d in $PATH; do case $d in "$T"*) continue ;; esac; [ -x "$d/sleep" ] && { echo "$d/sleep"; break; }; done)
+cp "$SLEEP_BIN" "$T/bin/concord-fake"; "$T/bin/concord-fake" 300 & FAKE=$!; echo $FAKE > "$D/run/concord.pid"
 req status-running GET "$A?a=status" "" "pid"
 req settings-dp-key POST "$A?a=settings" "BLOCK_IPV6=0"
 check_has "$T/calls" "ebpf.sh up" "settings: data plane key re-applies eBPF while the core runs"
