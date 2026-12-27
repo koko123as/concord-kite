@@ -1,5 +1,13 @@
 # Changelog
 
+## r8-fix29 (unreleased)
+只保留 eBPF 数据面；「无 IPv6 网络也走 IPv6」改由 kited 用 dummy 网卡实现，事件驱动。
+- 删除 iptables TPROXY 数据面：`tproxy.sh`、`dataplane.sh`、设置项 `DATAPLANE` 都去掉了，启动 / 停止 / 看守 / 面板直接调用 `ebpf.sh`。eBPF 检查不通过时模块拒绝启动并写明原因（没有可退回的数据面）。eBPF 数据面自己用的 iptables 辅助规则（核心 gid mark、DNS 劫持、IPv6 快速拒绝、`FAIL_MODE=closed`、应用分流 / 热点兜底）保留。
+- 从旧版本升级：`settings.ini` 里的 `DATAPLANE`（包括 `DATAPLANE=iptables`）安装时删除、运行时忽略，一律走 eBPF；旧版本还在运行时留下的 iptables 规则（`CONCORD_*` 链、`ip rule … lookup 2024 pref 8000/8001`、表 2024）在下一次启动或停止时清理一次。面板包里的「数据面」选项暂时还在：后端接受但不生效，选 iptables 会提示已忽略。
+- 「无 IPv6 网络也走 IPv6」重写：kited 自己建 dummy 网卡 `concord6`（`2001:db8:c0c0::1/128 nodad`），在没有真实 IPv6 的上行网络的路由表里加 `default dev concord6 src 2001:db8:c0c0::1 metric 4096`，跟着 netlink 事件增删（网络有了 IPv6 或消失就删），不再 5 秒轮询；`concord6` 的 egress 挂 kited 的上行程序，伪造源地址的 IPv6 照常导入核心，没导的死在 dummy 里（计数 `fake6_drop`）。不再改真实网卡的 `disable_ipv6` / `accept_ra`；旧版 `v6fake.sh` 改过的值在升级后恢复一次。kited 记录自己加的网卡、地址、路由，退出 / `kited down` / 崩溃后的下一次启动都只删这些。内核没有 dummy（`CONFIG_DUMMY`）时功能 `fake6` 报 failed 并写明原因，不伪造 IPv6；`kited probe --fake6` 会检查。配套的 `CONCORD_EB_V6FAKE` 只做快速拒绝（kited 不会导的包立即拒绝，应用回落 IPv4）。
+- 修复 `v6fake.sh` 停止后 5 秒内再启动的竞态：旧 watcher 的 TERM trap 要等 `sleep 5` 结束才执行，会删掉新的 pid 文件和新加的假地址，留下一个永远在重新添加假 IPv6 的孤儿 watcher（用 dash 复现）。`v6fake.sh` 已删除；升级时旧 watcher 用 SIGKILL 结束（不会再跑它的 trap），新实现是 kited 进程内的事件驱动同步，没有同类竞态。
+- `tests/dataplane.sh` 改为只测 eBPF：升级路径（`DATAPLANE=iptables`、旧规则清理、旧 watcher）、假 IPv6 事件、面板 API 忽略 `DATAPLANE`；kited 新增路由表选择、清理计划、netlink 请求、状态文件的单元测试。
+
 ## r8-fix28
 eBPF 数据面补齐 iptables 模式的四项功能（设置项不变、语义一致）。思路参考 NetProxy 所用 sing-box reF1nd / sing-ebpf 的设计（下游 ingress 直接 sk_assign、按 uid 选流、按功能隔离 verifier 失败），代码是自己实现的。iptables 模式行为不变。
 - 应用分流：`APP_MODE`（选中的不走代理 / 只代理选中的）在 eBPF 模式下生效，覆盖所有安卓用户（工作资料、应用分身）。kited 在上行 tc egress 用 `bpf_get_socket_uid()` 查 uid 表；DNS 劫持的 nat 链、IPv6 快速拒绝链、`FAIL_MODE=closed` 拦截链也套用同一份名单（以前 eBPF 模式漏了：被排除应用的 IPv6 被拒绝、只代理模式下其他应用的 DNS 也被劫持）。名单解析逻辑抽到 `scripts/apps.sh`，两种数据面共用。
