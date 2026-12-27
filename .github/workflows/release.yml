@@ -23,6 +23,18 @@ jobs:
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
+      - name: Check panel service worker precache
+        run: |
+          python3 - <<'PY'
+          import re, hashlib, os, sys
+          os.chdir("files/run/ui"); s = open("sw.js", encoding="utf-8").read(); bad = 0
+          for url, rev in re.findall(r'\{url:"([^"]+)",revision:"?([0-9a-f]+|null)"?\}', s):
+              if not os.path.exists(url): print("missing", url); bad = 1; continue
+              if rev != "null" and hashlib.md5(open(url, "rb").read()).hexdigest() != rev: print("stale revision", url); bad = 1
+          for ref in re.findall(r'src="\./(assets/[^"]+)"', open("index.html", encoding="utf-8").read()):
+              if not os.path.exists(ref): print("index.html references missing", ref); bad = 1
+          sys.exit(bad)
+          PY
       - name: Check version matches tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |

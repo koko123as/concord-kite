@@ -1,17 +1,26 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Concord</title>
-<style>body{font-family:sans-serif;margin:0;padding:24px;background:#fff7f0}button{display:block;width:100%;margin:12px 0;padding:14px;border:0;border-radius:12px;background:#c86b3c;color:#fff;font-size:17px}p{color:#555}#s{min-height:1.4em}code{background:#eee;padding:2px 4px;border-radius:4px}</style>
+<style>body{font-family:sans-serif;margin:0;padding:24px;background:#fff7f0}a,button{display:block;box-sizing:border-box;text-align:center;text-decoration:none;width:100%;margin:12px 0;padding:14px;border:0;border-radius:12px;background:#c86b3c;color:#fff;font-size:17px}p{color:#555}#s{min-height:1.4em}code{background:#eee;padding:2px 4px;border-radius:4px}</style>
 </head><body>
 <h2>Concord TProxy</h2>
 <p>面板在 http://127.0.0.1:9091/（模块后台，开机自动启动，不需要核心在运行）。</p>
+<a id="a" href="http://127.0.0.1:9091/">在这里打开面板</a>
 <button id="b">在浏览器打开面板（自动登录）</button>
 <p id="s"></p>
-<p>管理器内置的网页不能打开 http 页面，所以面板在系统浏览器里打开。也可以在 root 终端运行 <code>sh /data/adb/concord/scripts/concord.sh panel</code>；<code>concord.sh token</code> 只显示密码。</p>
+<p>两个按钮都会自动登录。也可以在 root 终端运行 <code>sh /data/adb/concord/scripts/concord.sh panel</code>；<code>concord.sh token</code> 只显示密码。</p>
 <script>
 (function () {
   var s = document.getElementById('s');
   var cmd = 'sh /data/adb/concord/scripts/concord.sh panel';
+  // in-manager link: sign in automatically when the manager can read the token
+  document.getElementById('a').onclick = function (ev) {
+    if (!window.ksu || typeof window.ksu.exec !== 'function') return;
+    ev.preventDefault();
+    var cb = 'ct_tk_' + Date.now(), go = function (t) { location.href = 'http://127.0.0.1:9091/' + (t ? '#/?token=' + encodeURIComponent(t) : ''); };
+    window[cb] = function (code, out) { delete window[cb]; go(code === 0 ? (out || '').trim() : ''); };
+    try { window.ksu.exec('sh /data/adb/concord/scripts/web.sh start >/dev/null 2>&1; cat /data/adb/concord/token', '{}', cb); } catch (e) { go(''); }
+  };
   document.getElementById('b').onclick = function () {
     if (!window.ksu || typeof window.ksu.exec !== 'function') { s.textContent = '这个管理器不支持执行命令，请用上面的终端命令。'; return; }
     var cb = 'ct_cb_' + Date.now();

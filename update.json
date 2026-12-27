@@ -1,6 +1,6 @@
 {
-  "version": "v0.1.1+3-r8-fix19",
-  "versionCode": 19,
-  "zipUrl": "https://github.com/koko123as/concord-kite/releases/download/r8-fix19/concord_tproxy-r8-fix19.zip",
+  "version": "v0.1.1+3-r8-fix20",
+  "versionCode": 20,
+  "zipUrl": "https://github.com/koko123as/concord-kite/releases/download/r8-fix20/concord_tproxy-r8-fix20.zip",
   "changelog": "https://raw.githubusercontent.com/koko123as/concord-kite/main/CHANGELOG.md"
 }
