@@ -1,5 +1,17 @@
 # Changelog
 
+## r8-fix27 (unreleased)
+只改 eBPF 数据面（iptables 模式不变）。思路参考了 NetProxy 所用 sing-box reF1nd eBPF 入站的重挂 / 退避 / 自愈设计，代码是自己实现的。
+- eBPF 模式不再只挂“默认网络”的网卡：所有 up 的上行网卡（WiFi、移动数据、`eth*`、464XLAT 的 `v4-*`）都挂上，网卡一出现就挂。WiFi 和流量同时在线、按应用默认网络、应用绑定网络、厂商双通道、切网过渡期的流量都不再直连。
+- 纯 IPv6 移动网（464XLAT）：`v4-*` 当作 raw-IP 上行接管 IPv4；快速拒绝链不再放行 `64:ff9b::/96`（DNS64 合成地址），避免直连；IPv6 的 DNS（53）改为放行，只下发 IPv6 DNS 的网络也能解析。
+- 自愈：网卡或 lo 的过滤器挂不上会按 1–30 秒退避重试，`kited status` 标 `STALE`、原因写进 `run/last_error`；30 秒仍不行在进程内重建，再不行以退出码 9 退出由看守重启。lo 重挂失败以后不再“永久不管”。忽略 kited 自己挂载产生的 tc 事件，不再 0.7 秒一次地循环刷日志。
+- 看守：kited 意外退出后重启不再因为核心暂时没监听或网卡正在切换而永久停掉；只有内核不支持 / 权限不足才停止，停止时写 `last_error` 并撤掉 kited。`FAIL_MODE=closed` 时，kited 不能接管期间用 iptables 拒绝本该接管的 IPv4（只挂不上某张网卡时只拒绝那张），不直连。
+- 默认网络变化时让核心关闭旧连接并清 DNS 缓存（Clash API `DELETE /connections`、`POST /cache/dns/flush`），切网后不必等旧连接超时。
+- 开热点时，热点设备的转发包不再被导进核心（与“热点设备直连”的说明一致），计数 `bypass_forwarded`。
+- 运行中网卡被别的程序占了 tc 优先级（冲突）会在 status / last_error 里显示，不只记日志。
+- eBPF 模式下「IPv6 透明代理」开着时核心也不再开 IPv6（反正会被拒绝，只会多一次失败）。
+- kited.log 用手机本地时间、运行中超过 512 KB 会裁剪、重复错误一分钟最多一条；`ebpf.sh diag` 增加 `v4-*` 的 tc filter、当前网关、想挂 / 没挂上的网卡和最近的 kited 事件。
+
 ## r8-fix26
 - 修复 eBPF 数据面切换 WiFi 接入点（或热点、移动数据来回切）后不再走代理、变成直连，只能关掉内核再开才恢复：系统切网时会删掉网卡上的 clsact/filter（网卡 ifindex 不变），kited 发现后去重挂，但 aya 库里还记着旧的挂载（同一网卡、同一优先级），每次重挂都报 `the program was already attached`，`uplinks: none`。现在内核已经删掉的挂载会先从 aya 里丢掉（不再发 netlink 删除，免得误删别人的 filter）再重挂；lo 和网卡消失的情况同样处理；遇到 `already attached` 也会清掉旧记录重试一次。
 - kited.log 在重挂成功时记一行 `re-attached … (re-attach #N)`，方便确认。
