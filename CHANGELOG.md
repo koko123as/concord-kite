@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix24（未发布）
+## r8-fix24
 - 修复 eBPF 数据面在移动数据（`rmnet_data*`）下核心自己的出站被 kited 又导回核心（日志里大量 `reject loopback connection`、连接 / DNS 超时）：部分机型在 tc egress 之前（mangle POSTROUTING 或厂商 qos）改写了包的 mark，kited 只看包的 mark 就认不出核心流量。现在同时看所属 socket 的 SO_MARK（核心的 routing-mark 设在 socket 上，不会被改写），任一带核心 mark 或引流 mark 就放行。WiFi 下行为不变。
 - `kited status` 计数新增 `bypass_sk_mark`：只靠 socket mark 才放行的包数（属于 `bypass_mark` 的一部分），不为 0 说明这台机器确实改写了包 mark。
 
