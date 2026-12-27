@@ -5,6 +5,8 @@
 #          under a small supervisor; waits until kited reports ready
 #   down   stop kited (it removes only its own tc filters, rule, route, sysctls) + helper rules
 #   status kited status --json plus the supervisor and the settings eBPF mode ignores
+#   diag   status plus the network view (ip rules, default routes, tc filters, sysctls, kited.log)
+#          for reports from the device
 #   run    (internal) the supervisor started by "up"
 # Never falls back to iptables by itself: when a check fails nothing is taken over and the
 # reason goes to run/last_error and run/service.log.
@@ -104,7 +106,7 @@ ignored() {
   elif [ -n "$(printf '%s' "$BYPASS_PACKAGES" | tr -d ' ')" ]; then
     echo "应用分流（选中的不走代理）：eBPF 模式下不生效，选中的应用也会走代理"
   fi
-  [ "${IPV6_TPROXY:-0}" = 1 ] && echo "IPv6 透明代理：eBPF 模式下不生效（只接管 IPv4；IPv6 按「快速拒绝 IPv6」处理）"
+  [ "${IPV6_TPROXY:-0}" = 1 ] && echo "IPv6 透明代理：eBPF 模式下不生效（只接管 IPv4；应用的 IPv6 一律快速拒绝，改走 IPv4 代理，不会直连）"
   [ "${IPV6_FAKE:-0}" = 1 ] && echo "无 IPv6 网络也走 IPv6：eBPF 模式下不生效"
   return 0
 }
@@ -154,8 +156,15 @@ aux_up() {
     elog "DNS_HIJACK=1: port 53 -> $DNS_PORT (iptables nat, same as the iptables data plane)"
   fi
 
-  if [ "${BLOCK_IPV6:-1}" = 1 ]; then
-    # kited only takes IPv4: fail IPv6 fast so apps fall back to IPv4 through the core
+  # kited only takes IPv4. With IPV6_TPROXY=1 the user wants apps' IPv6 to go through the core,
+  # which this data plane cannot do: leaving it alone (BLOCK_IPV6=0) would send it direct, past
+  # the selected node. So that case fails IPv6 fast too, like BLOCK_IPV6=1.
+  _v6=${BLOCK_IPV6:-1}
+  if [ "$_v6" != 1 ] && [ "${IPV6_TPROXY:-0}" = 1 ]; then
+    _v6=1; elog "IPV6_TPROXY=1 with BLOCK_IPV6=0: IPv6 cannot be proxied in eBPF mode, failing it fast instead of letting it go direct"
+  fi
+  if [ "$_v6" = 1 ]; then
+    # fail IPv6 fast so apps fall back to IPv4 through the core
     $IP6T -N CONCORD_EB_V6
     $IP6T -A CONCORD_EB_V6 -o lo -j RETURN
     $IP6T -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
@@ -280,12 +289,35 @@ status() {
   return 0
 }
 
+# everything needed to tell why steering stopped after a network switch, in one paste
+diag() {
+  status
+  echo "== ip -4 rule"; ip -4 rule 2>&1 | head -n 60
+  echo "== IPv4 default routes (all tables)"; ip -4 route show table all 2>/dev/null | grep -E '^default' | head -n 20
+  echo "== links"; ip -o link 2>/dev/null | awk '{ sub(/@.*/, "", $2); print $1, $2, $3 }' | grep -E ' (lo|wlan|rmnet|ccmni|eth|v4-)' | head -n 30
+  echo "== IPv4 addresses"; ip -4 -o addr 2>/dev/null | awk '{ print $2, $4 }'
+  if command -v tc > /dev/null 2>&1; then
+    echo "== tc filters"; echo "-- lo ingress"; tc filter show dev lo ingress 2>&1 | head -n 10
+    for _i in $(ip -o link 2>/dev/null | awk '{ sub(/:$/, "", $2); sub(/@.*/, "", $2); print $2 }' | grep -E '^(wlan|rmnet_data|ccmni|eth)'); do
+      _f=$(tc filter show dev "$_i" egress 2>/dev/null | head -n 6)
+      [ -n "$_f" ] && { echo "-- $_i egress"; echo "$_f"; }
+    done
+  else
+    echo "== tc: not installed (kited status above reads the filters itself)"
+  fi
+  echo "== settings"; grep -E '^(DATAPLANE|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|EBPF_)' "$DIR/settings.ini" 2>/dev/null
+  echo "== ip6tables CONCORD_EB_V6"; $IP6T -S CONCORD_EB_V6 2>&1 | head -n 20
+  echo "== kited.log (last 40)"; tail -n 40 "$KLOG" 2>/dev/null
+  return 0
+}
+
 case "$1" in
   check) check ;;
   up) up ;;
   down) down ;;
   status) status ;;
+  diag) diag ;;
   run) run ;;
   ignored) ignored ;;
-  *) echo "usage: $0 check|up|down|status"; exit 1 ;;
+  *) echo "usage: $0 check|up|down|status|diag"; exit 1 ;;
 esac

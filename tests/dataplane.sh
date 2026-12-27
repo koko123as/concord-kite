@@ -146,6 +146,27 @@ awk '/kited down/{k=NR} /tproxy up/{t=NR} END{exit !(k && t && k < t)}' "$T/call
   && ok "switch ebpf -> iptables: kited down before tproxy up" || bad "switch order: $(tr '\n' '|' < "$T/calls")"
 dp down
 
+# ---------------------------------------------------------------- IPv6 in eBPF mode
+# IPV6_TPROXY=1 cannot be honoured by kited (IPv4 only): IPv6 must fail fast, never go direct
+setup; set_ini DATAPLANE ebpf; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 1
+dp up
+check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset" "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 still fails IPv6 fast"
+check_has "$D/run/service.log" "IPV6_TPROXY=1 with BLOCK_IPV6=0" "ebpf: forced IPv6 fail-fast logged"
+check_has "$D/run/ebpf.ignored" "不会直连" "ebpf: IPv6 TProxy reported as not applied (no direct IPv6)"
+dp down
+setup; set_ini DATAPLANE ebpf; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 0
+dp up
+check_not "$T/calls" "CONCORD_EB_V6 -p tcp -j REJECT" "ebpf: BLOCK_IPV6=0 + IPV6_TPROXY=0 leaves IPv6 alone (as in iptables mode)"
+dp down
+
+# diag: one paste with the network view
+setup; set_ini DATAPLANE ebpf
+sh "$D/scripts/ebpf.sh" diag > "$T/out" 2>&1
+check_has "$T/out" "== ip -4 rule" "ebpf diag: ip rules"
+check_has "$T/out" "== IPv4 default routes" "ebpf diag: default routes"
+check_has "$T/out" "== settings" "ebpf diag: settings"
+check_has "$T/out" "kited status stub" "ebpf diag: kited status"
+
 # ---------------------------------------------------------------- refusals (never fall back)
 setup; set_ini DATAPLANE ebpf; export KITED_PROBE_RC=4
 if dp up; then bad "probe fail: up should fail"; else ok "probe fail: up refused"; fi

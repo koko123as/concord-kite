@@ -275,6 +275,7 @@ case "$1" in
       echo "fake v6 (IPV6_FAKE=${IPV6_FAKE:-0}): $(sh $DIR/scripts/v6fake.sh status 2>&1)"
       echo "core tcp6 listen on $TPROXY_PORT: $(awk -v p=":$(printf '%04X' "$TPROXY_PORT")" 'index($2, p) == length($2) - 4 && $4 == "0A"' /proc/net/tcp6 | wc -l)"
       echo "-- data plane"; sh $DIR/scripts/dataplane.sh status
+      [ "$(cat $RUN/dataplane 2>/dev/null)" = ebpf ] && { echo "-- eBPF network view"; sh $DIR/scripts/ebpf.sh diag | sed -n '/^== ip -4 rule/,$p'; }
       echo "-- panel"; sh $DIR/scripts/web.sh status
       echo "-- profile"; [ -f $DIR/profiles/current ] && echo "current $(cat $DIR/profiles/current) mode $(awk -F= '$1=="mode"{print $2}' $DIR/profiles/$(cat $DIR/profiles/current)/meta 2>/dev/null)" || echo "legacy (settings.ini SUB_URL)"
       [ -s $ERRF ] && echo "last error: $(cat $ERRF)"
