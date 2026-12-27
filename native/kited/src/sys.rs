@@ -56,6 +56,53 @@ pub struct State {
     /// Android's default network as kited last saw it (informational: every uplink is steered)
     #[serde(default)]
     pub default_network: String,
+    /// Rules added besides the IPv4 `iif lo` one (IPv6, and the iif-less downstream rules), so
+    /// `down` removes exactly these.
+    #[serde(default)]
+    pub extra_rules: Vec<SavedRule>,
+    /// `local ::/0 dev lo table <table>` was added (IPv6 feature).
+    #[serde(default)]
+    pub route6_installed: bool,
+    /// Downstream (hotspot / USB tethering) interfaces with kited's ingress filter.
+    #[serde(default)]
+    pub shared: Vec<Attached>,
+    /// Wanted downstream interfaces without a filter (attach failed; retried).
+    #[serde(default)]
+    pub shared_missing: Vec<Missing>,
+    /// Optional features: name -> "off" | "active" | "inactive: why" | "failed: why".
+    #[serde(default)]
+    pub features: BTreeMap<String, String>,
+    /// Downstream interface patterns (HOTSPOT_IFACES) when the hotspot feature is wanted.
+    #[serde(default)]
+    pub shared_patterns: Vec<String>,
+    /// Number of uids in the per-app map (excluding the fixed IPv6 system uids).
+    #[serde(default)]
+    pub uid_count: usize,
+}
+
+/// A fwmark rule kited added (see `netlink::RuleSpec`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedRule {
+    pub family: u8,
+    pub pref: u32,
+    pub mark: u32,
+    pub table: u32,
+    pub iif_lo: bool,
+}
+
+impl SavedRule {
+    pub fn spec(&self) -> crate::netlink::RuleSpec {
+        crate::netlink::RuleSpec {
+            family: self.family,
+            pref: self.pref,
+            mark: self.mark,
+            table: self.table,
+            iif_lo: self.iif_lo,
+        }
+    }
+    pub fn from_spec(r: &crate::netlink::RuleSpec) -> Self {
+        SavedRule { family: r.family, pref: r.pref, mark: r.mark, table: r.table, iif_lo: r.iif_lo }
+    }
 }
 
 fn yes() -> bool {
@@ -130,6 +177,70 @@ pub fn listening(port: u16) -> (bool, bool) {
         })
     };
     (scan(&["/proc/net/tcp", "/proc/net/tcp6"], "0A"), scan(&["/proc/net/udp", "/proc/net/udp6"], "07"))
+}
+
+/// Something listening on TCP / UDP `port` over IPv6 ([::] or ::1), from /proc/net/tcp6 / udp6.
+pub fn listening6(port: u16) -> (bool, bool) {
+    let hex = format!(":{port:04X}");
+    let scan = |f: &str, state: &str| {
+        fs::read_to_string(f)
+            .map(|s| {
+                s.lines().skip(1).any(|l| {
+                    let c: Vec<&str> = l.split_whitespace().collect();
+                    c.len() > 3 && c[1].to_ascii_uppercase().ends_with(&hex) && c[3] == state
+                })
+            })
+            .unwrap_or(false)
+    };
+    (scan("/proc/net/tcp6", "0A"), scan("/proc/net/udp6", "07"))
+}
+
+/// Linux 6.6.0 - 6.6.46: LPM trie map operations may trap on kernels built with UBSAN bounds
+/// checks / FORTIFY (the 0-length `data[0]` key array; fixed by the flexible-array change that
+/// reached 6.6.47). kited keeps its IPv4 bypass LPM (in use since its first release) but adds no
+/// new LPM map, and `probe` warns on these kernels. (inferred risk, see sing-ebpf platforms.md)
+pub fn lpm_risk(release: &str) -> bool {
+    let mut it = release.split(|c: char| !c.is_ascii_digit());
+    let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else { return false };
+    let (Ok(a), Ok(b), Ok(c)) = (a.parse::<u32>(), b.parse::<u32>(), c.parse::<u32>()) else { return false };
+    a == 6 && b == 6 && c <= 46
+}
+
+/// Per-app uid list file written by ebpf.sh: one uid per line (`#` comments and blanks ignored).
+pub fn parse_uids(text: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| l.parse().ok())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Does `name` match one of the HOTSPOT_IFACES patterns (iptables style: `wlan2` exact, `ap+`
+/// prefix)?
+pub fn iface_matches(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('+') {
+        Some(pre) => name.starts_with(pre),
+        None => name == p,
+    })
+}
+
+/// Downstream (hotspot / USB tethering) interfaces to take at ingress: up, Ethernet or raw-IP,
+/// matching a HOTSPOT_IFACES pattern, and not Android's default network (an interface that is
+/// the default network, e.g. a second Wi-Fi used as a station, is an uplink, never a downstream).
+pub fn pick_downstream(patterns: &[String], links: &[Link], default_ifaces: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = links
+        .iter()
+        .filter(|l| l.up && uplink_hwtype(l.hwtype) && l.name != "lo" && iface_matches(patterns, &l.name))
+        .filter(|l| !default_ifaces.contains(&l.name))
+        .map(|l| l.name.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// How the uplinks are chosen.
@@ -244,6 +355,21 @@ pub fn default_network_signature(
         parts.push(format!("{n}#{idx}[{}]", a.join(",")));
     }
     format!("table {table}: {}", parts.join(" "))
+}
+
+/// `pick_ifaces` minus the downstream interfaces taken at ingress (auto mode only).
+pub fn pick_uplinks(
+    mode: &IfaceMode,
+    links: &[Link],
+    routes: &[Route],
+    rules: &[Rule],
+    downstream: &[String],
+) -> Vec<String> {
+    let mut v = pick_ifaces(mode, links, routes, rules);
+    if matches!(mode, IfaceMode::Auto) {
+        v.retain(|n| !downstream.contains(n));
+    }
+    v
 }
 
 pub fn pick_ifaces(mode: &IfaceMode, links: &[Link], _routes: &[Route], _rules: &[Rule]) -> Vec<String> {
@@ -385,6 +511,38 @@ mod tests {
         let m = IfaceMode::parse("wlan0, rmnet_data0,ccmni0");
         assert_eq!(pick_ifaces(&m, &links, &[], &[]), vec!["wlan0"]);
         assert_eq!(IfaceMode::parse("auto"), IfaceMode::Auto);
+    }
+
+    #[test]
+    fn downstream_patterns() {
+        let pats: Vec<String> = "ap+ swlan+ rndis+ ncm+ bt-pan wlan2".split(' ').map(String::from).collect();
+        let mut links = vec![link(1, "lo"), link(20, "wlan0"), link(21, "wlan2"), link(22, "ap0"), link(23, "rndis0")];
+        links.push(link(24, "bt-pan"));
+        links.push(link(25, "bt-pan2"));
+        links[4].up = false;
+        let d = pick_downstream(&pats, &links, &["wlan0".to_string()]);
+        assert_eq!(d, vec!["ap0", "bt-pan", "wlan2"]);
+        // the default network is never a downstream
+        assert_eq!(pick_downstream(&pats, &links, &["wlan2".to_string()]), vec!["ap0", "bt-pan"]);
+        // wlan2 (not auto-excluded) leaves the uplinks while it is a downstream
+        let up = pick_uplinks(&IfaceMode::Auto, &links, &[], &[], &d);
+        // (bt-pan2: auto-excluded prefix, never an uplink)
+        assert_eq!(up, vec!["wlan0"]);
+        // a fixed list is taken as given
+        let fixed = IfaceMode::parse("wlan0,wlan2");
+        assert_eq!(pick_uplinks(&fixed, &links, &[], &[], &d), vec!["wlan0", "wlan2"]);
+        assert!(iface_matches(&pats, "swlan0") && !iface_matches(&pats, "wlan1"));
+    }
+
+    #[test]
+    fn uid_file_and_lpm_kernels() {
+        assert_eq!(parse_uids("10123\n# c\n\n 10050 \n10123\n110123\nx\n"), vec![10050, 10123, 110123]);
+        assert!(lpm_risk("6.6.30-android15-8-g1234"));
+        assert!(lpm_risk("6.6.46"));
+        assert!(!lpm_risk("6.6.47-android15"));
+        assert!(!lpm_risk("6.1.99"));
+        assert!(!lpm_risk("5.10.209-android12-9"));
+        assert!(!lpm_risk("6.12.1"));
     }
 
     #[test]

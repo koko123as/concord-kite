@@ -51,24 +51,44 @@
 //! existing socket for the original tuple first (TCP: anything not LISTEN; UDP: connected and not
 //! wildcard-bound), then the listener. The same pattern as the kernel selftest
 //! tools/testing/selftests/bpf/progs/test_sk_assign.c.
+//!
+//! Optional features, each in programs of its own so that a verifier rejection only switches off
+//! that feature (userspace attaches the best variant that loaded; see steer.rs):
+//!
+//! * `kited_egress_{eth,rawip}_u`  – the base uplink program plus per-app selection:
+//!   `bpf_get_socket_uid(skb)` looked up in `KITED_UID` (APP_MODE bypass/proxy, every Android user).
+//! * `kited_egress_{eth,rawip}_u6` – `_u` plus IPv6: the same path for IPv6 (lo ingress through
+//!   `kited_lo_ingress6`, `ip -6 rule fwmark steer lookup <table>` + `local ::/0 dev lo`).
+//!   IPv6 packets owned by an IPv4 socket are 464XLAT (clat) translations and are left alone.
+//! * `kited_dn_{eth,rawip}[6]`     – clsact INGRESS of a downstream (hotspot / USB tethering)
+//!   interface: a client's packet is given the steer mark (ip rule -> local route) and
+//!   `bpf_sk_assign`ed to the core right there (tc ingress may assign; no redirect needed). On
+//!   Android, netd's mangle INPUT rule for the downstream rewrites the mark after routing, so the
+//!   core's accepted socket inherits netd's local-network mark (tcp_fwmark_accept) and its replies
+//!   go back out of the downstream, as with iptables TPROXY.
+//!
+//! Every program keeps all logic inline (no BPF-to-BPF calls, no tail calls).
 #![no_std]
 #![no_main]
 
 use aya_ebpf::{
     bindings::{
-        __sk_buff, bpf_sock, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4, TC_ACT_OK,
-        TC_ACT_UNSPEC,
+        __sk_buff, bpf_sock, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4,
+        bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 as Tuple6, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
     helpers::{
-        bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp, bpf_sk_release,
-        bpf_skc_lookup_tcp,
+        bpf_get_socket_uid, bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp,
+        bpf_sk_release, bpf_skc_lookup_tcp,
     },
     macros::{classifier, map},
     maps::{lpm_trie::Key, Array, HashMap, LpmTrie, PerCpuArray},
     programs::TcContext,
     EbpfContext,
 };
-use kited_common::{stat, Config, Ipv4Bytes, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP};
+use kited_common::{
+    stat, Config, Ipv4Bytes, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6, UID_MODE_BYPASS, UID_MODE_PROXY,
+    U_BYPASS, U_SELECT, U_SYS6,
+};
 
 #[map]
 static KITED_CONFIG: Array<Config> = Array::with_max_entries(1, 0);
@@ -80,11 +100,20 @@ static KITED_BYPASS: LpmTrie<Ipv4Bytes, u8> = LpmTrie::with_max_entries(1024, 0)
 /// The phone's own IPv4 addresses (network order u32), refreshed by userspace on address events.
 #[map]
 static KITED_LOCAL: HashMap<u32, u8> = HashMap::with_max_entries(256, 0);
+/// The phone's own IPv6 addresses (SLAAC/privacy addresses, IPV6_FAKE's address included).
+/// A hash (exact match), not an LPM trie: no LPM updates for IPv6 (Linux 6.6.0-6.6.46 risk).
+#[map]
+static KITED_LOCAL6: HashMap<[u8; 16], u8> = HashMap::with_max_entries(512, 0);
+/// Per-app selection: uid -> U_* bits.
+#[map]
+static KITED_UID: HashMap<u32, u8> = HashMap::with_max_entries(8192, 0);
 
 const ETH_HLEN: usize = 14;
 const ETH_P_IP_BE: u16 = 0x0800u16.to_be();
+const ETH_P_IPV6_BE: u16 = 0x86ddu16.to_be();
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
+const AF_INET: u32 = 2;
 const BPF_F_INGRESS: u64 = 1;
 const BPF_F_CURRENT_NETNS: u64 = u64::MAX; // (-1L) in uapi/linux/bpf.h
 const BPF_TCP_ESTABLISHED: u32 = 1;
@@ -159,14 +188,110 @@ fn parse_ipv4(ctx: &TcContext, off: usize) -> Parse {
     Parse::Ok(Pkt { proto, saddr, daddr, sport, dport })
 }
 
+/// IPv6 + L4 fields. Addresses as raw network-order bytes.
+struct Pkt6 {
+    proto: u8,
+    saddr: [u8; 16],
+    daddr: [u8; 16],
+    sport: u16,
+    dport: u16,
+}
+
+enum Parse6 {
+    Ok(Pkt6),
+    Other,
+    /// A Fragment header: sk_assign'ed fragments lose the socket in reassembly (skb_orphan), so
+    /// every fragment is left alone.
+    Frag,
+}
+
+/// One IPv6 extension header step: Some((next header, offset after it)) for the headers that may
+/// precede TCP/UDP (hop-by-hop 0, routing 43, destination options 60, AH 51); None to stop.
+#[inline(always)]
+fn ext6(ctx: &TcContext, nh: u8, off: usize) -> Option<(u8, usize)> {
+    let len = match nh {
+        0 | 43 | 60 => (ctx.load::<u8>(off + 1).ok()? as usize + 1) * 8,
+        51 => (ctx.load::<u8>(off + 1).ok()? as usize + 2) * 4,
+        _ => return None,
+    };
+    Some((ctx.load::<u8>(off).ok()?, off + len))
+}
+
+#[inline(always)]
+fn parse_ipv6(ctx: &TcContext, off: usize) -> Parse6 {
+    let Ok(v) = ctx.load::<u8>(off) else { return Parse6::Other };
+    if v >> 4 != 6 {
+        return Parse6::Other;
+    }
+    let Ok(mut nh) = ctx.load::<u8>(off + 6) else { return Parse6::Other };
+    let (Ok(saddr), Ok(daddr)) = (ctx.load::<[u8; 16]>(off + 8), ctx.load::<[u8; 16]>(off + 24)) else {
+        return Parse6::Other;
+    };
+    let mut l4 = off + 40;
+    // at most 4 extension headers, written out (no loop for the verifier to bound)
+    if let Some((n, o)) = ext6(ctx, nh, l4) {
+        (nh, l4) = (n, o);
+        if let Some((n, o)) = ext6(ctx, nh, l4) {
+            (nh, l4) = (n, o);
+            if let Some((n, o)) = ext6(ctx, nh, l4) {
+                (nh, l4) = (n, o);
+                if let Some((n, o)) = ext6(ctx, nh, l4) {
+                    (nh, l4) = (n, o);
+                }
+            }
+        }
+    }
+    if nh == 44 {
+        return Parse6::Frag;
+    }
+    if nh != IPPROTO_TCP && nh != IPPROTO_UDP {
+        return Parse6::Other;
+    }
+    let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(l4), ctx.load::<u16>(l4 + 2)) else {
+        return Parse6::Other;
+    };
+    Parse6::Ok(Pkt6 { proto: nh, saddr, daddr, sport, dport })
+}
+
 #[inline(always)]
 fn is_local(daddr: u32) -> bool {
     // 127.0.0.0/8: first byte of the network-order address
     (daddr.to_ne_bytes()[0] == 127) || unsafe { KITED_LOCAL.get(&daddr).is_some() }
 }
 
-/// SO_MARK of the socket that owns the skb: None when the skb has no socket at all, Some(0) when
-/// it is not a full socket.
+#[inline(always)]
+fn is_bypass4(daddr: u32) -> bool {
+    let key = Key::new(32, daddr.to_ne_bytes());
+    KITED_BYPASS.get(&key).is_some() || is_local(daddr)
+}
+
+/// IPv6 destinations never steered: the phone's own addresses and the iptables data plane's
+/// RESERVED6 minus 64:ff9b::/96 (NAT64 answers ARE steered: the core reaches them, and leaving
+/// them direct would bypass it). Fixed ranges, checked inline (no LPM map):
+/// ::/96 (::, ::1, IPv4-compatible) and ::ffff:0:0/96, 100::/64, 2001:db8::/32, fc00::/7,
+/// fe80::/10, ff00::/8.
+#[inline(always)]
+fn is_bypass6(d: &[u8; 16]) -> bool {
+    if d[0] == 0xff || (d[0] & 0xfe) == 0xfc || (d[0] == 0xfe && (d[1] & 0xc0) == 0x80) {
+        return true;
+    }
+    if d[0] == 0x20 && d[1] == 0x01 && d[2] == 0x0d && d[3] == 0xb8 {
+        return true;
+    }
+    let z6 = d[2] == 0 && d[3] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[7] == 0;
+    if d[0] == 0x01 && d[1] == 0 && z6 {
+        return true;
+    }
+    if d[0] == 0 && d[1] == 0 && z6 && d[8] == 0 && d[9] == 0 {
+        if (d[10] == 0 && d[11] == 0) || (d[10] == 0xff && d[11] == 0xff) {
+            return true;
+        }
+    }
+    unsafe { KITED_LOCAL6.get(d).is_some() }
+}
+
+/// SO_MARK and address family of the socket that owns the skb: None when the skb has no socket
+/// at all, Some((0, 0)) when it is not a full socket.
 ///
 /// `__sk_buff->sk` is a `PTR_TO_SOCK_COMMON_OR_NULL` for tc programs (Linux 5.1+): it must be
 /// NULL-checked before `bpf_sk_fullsock`, whose result (`PTR_TO_SOCKET_OR_NULL`) must be checked
@@ -176,21 +301,53 @@ fn is_local(daddr: u32) -> bool {
 /// Locally generated TCP and UDP (connected or not: ip_make_skb / skb_set_owner_w) carry their
 /// full socket here. Read before `bpf_skb_change_head` (raw-IP), which invalidates skb pointers.
 #[inline(always)]
-fn socket_mark(ctx: &TcContext) -> Option<u32> {
+fn socket_info(ctx: &TcContext) -> Option<(u32, u32)> {
     let sk = unsafe { (*skb(ctx)).__bindgen_anon_2.sk };
     if sk.is_null() {
         return None;
     }
     let full = unsafe { bpf_sk_fullsock(sk) };
     if full.is_null() {
-        return Some(0);
+        return Some((0, 0));
     }
-    Some(unsafe { (*full).mark })
+    Some(unsafe { ((*full).mark, (*full).family) })
 }
 
-/// Egress decision shared by both uplink programs. Returns true when the packet should be steered.
+/// Per-app selection (same meaning as tproxy.sh app_filter): true = leave the packet alone.
+/// `bpf_get_socket_uid` answers the owning full socket's uid (overflowuid 65534 without one, as
+/// `-m owner` does not match such packets either). For IPv6, uid 1000/1001/1029 (U_SYS6) are
+/// always left alone, whatever the mode.
 #[inline(always)]
-fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
+fn uid_skip(ctx: &TcContext, cfg: &Config, v6: bool) -> bool {
+    if cfg.features & F_UID == 0 && !v6 {
+        return false;
+    }
+    let uid = unsafe { bpf_get_socket_uid(skb(ctx)) };
+    let f = unsafe { KITED_UID.get(&uid).copied().unwrap_or(0) };
+    if v6 && f & U_SYS6 != 0 {
+        return true;
+    }
+    if cfg.features & F_UID == 0 {
+        return false;
+    }
+    if cfg.uid_mode == UID_MODE_BYPASS {
+        return f & U_BYPASS != 0;
+    }
+    if cfg.uid_mode == UID_MODE_PROXY {
+        return f & U_SELECT == 0;
+    }
+    false
+}
+
+#[inline(always)]
+fn proto_on(cfg: &Config, proto: u8) -> bool {
+    !((proto == IPPROTO_TCP && cfg.flags & FLAG_TCP == 0) || (proto == IPPROTO_UDP && cfg.flags & FLAG_UDP == 0))
+}
+
+/// Egress decision shared by every uplink program (IPv4). Returns true when the packet should be
+/// steered. `UID`: per-app selection (programs `_u`, `_u6`).
+#[inline(always)]
+fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
     let p = match parse_ipv4(ctx, off) {
         Parse::Ok(p) => p,
         Parse::Other => return false,
@@ -200,7 +357,7 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
             return false;
         }
     };
-    if (p.proto == IPPROTO_TCP && cfg.flags & FLAG_TCP == 0) || (p.proto == IPPROTO_UDP && cfg.flags & FLAG_UDP == 0) {
+    if !proto_on(cfg, p.proto) {
         return false;
     }
     count(stat::SEEN);
@@ -218,13 +375,13 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
     }
     // A forwarded packet (hotspot / USB-tethered client after MASQUERADE) came in on another
     // interface and has no socket; the phone's own packets have ingress_ifindex 0 and their
-    // socket. Shared devices are not taken in eBPF mode (they go direct, as documented):
-    // steering them would hand the core packets with no local socket behind them.
+    // socket. Shared devices are taken at their own ingress (hotspot feature), never here:
+    // steering them at the uplink would hand the core packets with no local socket behind them.
     if unsafe { (*skb(ctx)).ingress_ifindex } != 0 {
         count(stat::BYPASS_FORWARDED);
         return false;
     }
-    let Some(sk_mark) = socket_mark(ctx) else {
+    let Some((sk_mark, _)) = socket_info(ctx) else {
         count(stat::BYPASS_FORWARDED);
         return false;
     };
@@ -233,12 +390,63 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
         count(stat::BYPASS_SK_MARK);
         return false;
     }
+    if UID && uid_skip(ctx, cfg, false) {
+        count(stat::BYPASS_UID);
+        return false;
+    }
     if cfg.flags & FLAG_SKIP_DNS != 0 && p.dport == 53u16.to_be() {
         count(stat::BYPASS_DST);
         return false;
     }
-    let key = Key::new(32, p.daddr.to_ne_bytes());
-    if KITED_BYPASS.get(&key).is_some() || is_local(p.daddr) {
+    if is_bypass4(p.daddr) {
+        count(stat::BYPASS_DST);
+        return false;
+    }
+    true
+}
+
+/// IPv6 egress decision (programs `_u6`, IPv6 feature active).
+#[inline(always)]
+fn should_steer6(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
+    if !proto_on(cfg, p.proto) {
+        return false;
+    }
+    count(stat::SEEN6);
+    let mark = unsafe { (*skb(ctx)).mark };
+    let guard = cfg.core_mark_mask | cfg.steer_mark;
+    if mark & guard != 0 {
+        count(stat::BYPASS_MARK);
+        return false;
+    }
+    if unsafe { (*skb(ctx)).ingress_ifindex } != 0 {
+        count(stat::BYPASS_FORWARDED);
+        return false;
+    }
+    let Some((sk_mark, family)) = socket_info(ctx) else {
+        count(stat::BYPASS_FORWARDED);
+        return false;
+    };
+    if sk_mark & guard != 0 {
+        count(stat::BYPASS_MARK);
+        count(stat::BYPASS_SK_MARK);
+        return false;
+    }
+    // clat (464XLAT) translated an app's IPv4 packet to IPv6 and redirected it here: the skb still
+    // belongs to the app's AF_INET socket. Its IPv4 form was already steered (or chosen direct)
+    // on v4-*; never take the translation.
+    if family == AF_INET {
+        count(stat::BYPASS_CLAT);
+        return false;
+    }
+    if uid_skip(ctx, cfg, true) {
+        count(stat::BYPASS_UID);
+        return false;
+    }
+    if cfg.flags & FLAG_SKIP_DNS != 0 && p.dport == 53u16.to_be() {
+        count(stat::BYPASS_DST);
+        return false;
+    }
+    if is_bypass6(&p.daddr) {
         count(stat::BYPASS_DST);
         return false;
     }
@@ -246,53 +454,135 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
 }
 
 #[inline(always)]
-fn redirect_to_lo(ctx: &TcContext, cfg: &Config) -> i32 {
+fn redirect_to_lo(ctx: &TcContext, cfg: &Config, which: u32) -> i32 {
     unsafe { (*skb(ctx)).mark |= cfg.steer_mark };
-    count(stat::REDIRECTED);
+    count(which);
     // Returns TC_ACT_REDIRECT; skb_do_redirect() runs after the filter returns.
     unsafe { bpf_redirect(cfg.lo_ifindex, BPF_F_INGRESS) as i32 }
 }
 
+/// Make the packet acceptable to lo (Ethernet header with a zero destination MAC) and redirect it.
+#[inline(always)]
+fn steer<const ETH: bool>(ctx: &TcContext, cfg: &Config, ethertype_be: u16, which: u32) -> i32 {
+    if ETH {
+        // Destination MAC := 00:00:00:00:00:00 (lo's dev_addr) so eth_type_trans() on lo yields
+        // PACKET_HOST. bpf_skb_store_bytes makes a cloned (TCP retransmit-queue) header private first.
+        if ctx.store(0, &[0u8; 6], 0).is_err() {
+            count(stat::ERR);
+            return PASS;
+        }
+    } else {
+        // Push a zeroed 14-byte Ethernet header (resets mac_header, keeps network_header) and set
+        // its EtherType; only then does __bpf_redirect_common accept the skb for lo.
+        if ctx.change_head(ETH_HLEN as u32, 0).is_err() {
+            count(stat::ERR);
+            return PASS;
+        }
+        if ctx.store(12, &ethertype_be, 0).is_err() {
+            // header already pushed: the uplink would now send garbage, so drop instead
+            count(stat::ERR);
+            return TC_ACT_SHOT as i32;
+        }
+    }
+    redirect_to_lo(ctx, cfg, which)
+}
+
+/// The packet's EtherType: from the Ethernet header (ETH) or skb->protocol (raw IP). None when
+/// unreadable.
+#[inline(always)]
+fn ethertype<const ETH: bool>(ctx: &TcContext) -> Option<u16> {
+    if ETH {
+        ctx.load::<u16>(12).ok()
+    } else {
+        Some(unsafe { (*skb(ctx)).protocol } as u16)
+    }
+}
+
+/// Uplink egress. `ETH`: Ethernet (else raw IP); `UID`: per-app selection; `V6`: IPv6 arm.
+#[inline(always)]
+fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> i32 {
+    let Some(cfg) = config() else { return PASS };
+    let off = if ETH { ETH_HLEN } else { 0 };
+    let t = if ETH {
+        match ctx.load::<u16>(12) {
+            Ok(t) => t,
+            Err(_) => return PASS,
+        }
+    } else {
+        // skb->protocol is a __be16 in a u32 field
+        let p = unsafe { (*skb(ctx)).protocol };
+        if p == ETH_P_IP_BE as u32 {
+            ETH_P_IP_BE
+        } else if p == ETH_P_IPV6_BE as u32 {
+            ETH_P_IPV6_BE
+        } else {
+            return PASS;
+        }
+    };
+    if t == ETH_P_IP_BE {
+        if !should_steer::<UID>(ctx, &cfg, off) {
+            return PASS;
+        }
+        return steer::<ETH>(ctx, &cfg, ETH_P_IP_BE, stat::REDIRECTED);
+    }
+    if !V6 || t != ETH_P_IPV6_BE || cfg.features & F_V6 == 0 {
+        return PASS;
+    }
+    let fake = (cfg.fake6[0] | cfg.fake6[1] | cfg.fake6[2] | cfg.fake6[3]) != 0;
+    let (go, saddr) = match parse_ipv6(ctx, off) {
+        Parse6::Ok(p) => (should_steer6(ctx, &cfg, &p), Some(p.saddr)),
+        Parse6::Other => (false, ctx.load::<[u8; 16]>(off + 8).ok()),
+        Parse6::Frag => {
+            count(stat::SEEN6);
+            count(stat::BYPASS_FRAG6);
+            (false, ctx.load::<[u8; 16]>(off + 8).ok())
+        }
+    };
+    if go {
+        return steer::<ETH>(ctx, &cfg, ETH_P_IPV6_BE, stat::REDIRECTED6);
+    }
+    // IPV6_FAKE: the fake source address must never leave the phone (it has no route back); the
+    // ip6tables chain rejects such packets first, this only catches what slipped past it
+    if fake {
+        if let Some(s) = saddr {
+            let w: [u32; 4] = unsafe { core::mem::transmute(s) };
+            if w == cfg.fake6 {
+                count(stat::FAKE6_DROP);
+                return TC_ACT_SHOT as i32;
+            }
+        }
+    }
+    PASS
+}
+
 #[classifier]
 pub fn kited_egress_eth(ctx: TcContext) -> i32 {
-    let Some(cfg) = config() else { return PASS };
-    match ctx.load::<u16>(12) {
-        Ok(t) if t == ETH_P_IP_BE => {}
-        _ => return PASS,
-    }
-    if !should_steer(&ctx, &cfg, ETH_HLEN) {
-        return PASS;
-    }
-    // Destination MAC := 00:00:00:00:00:00 (lo's dev_addr) so eth_type_trans() on lo yields
-    // PACKET_HOST. bpf_skb_store_bytes makes a cloned (TCP retransmit-queue) header private first.
-    if ctx.store(0, &[0u8; 6], 0).is_err() {
-        count(stat::ERR);
-        return PASS;
-    }
-    redirect_to_lo(&ctx, &cfg)
+    egress::<true, false, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_rawip(ctx: TcContext) -> i32 {
-    let Some(cfg) = config() else { return PASS };
-    if unsafe { (*skb(&ctx)).protocol } != ETH_P_IP_BE as u32 {
-        return PASS;
-    }
-    if !should_steer(&ctx, &cfg, 0) {
-        return PASS;
-    }
-    // Push a zeroed 14-byte Ethernet header (resets mac_header, keeps network_header) and set
-    // its EtherType; only then does __bpf_redirect_common accept the skb for lo.
-    if ctx.change_head(ETH_HLEN as u32, 0).is_err() {
-        count(stat::ERR);
-        return PASS;
-    }
-    if ctx.store(12, &ETH_P_IP_BE, 0).is_err() {
-        // header already pushed: the uplink would now send garbage, so drop instead
-        count(stat::ERR);
-        return aya_ebpf::bindings::TC_ACT_SHOT as i32;
-    }
-    redirect_to_lo(&ctx, &cfg)
+    egress::<false, false, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_eth_u(ctx: TcContext) -> i32 {
+    egress::<true, true, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_rawip_u(ctx: TcContext) -> i32 {
+    egress::<false, true, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_eth_u6(ctx: TcContext) -> i32 {
+    egress::<true, true, true>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_rawip_u6(ctx: TcContext) -> i32 {
+    egress::<false, true, true>(&ctx)
 }
 
 /// The IPv4 arm of `struct bpf_sock_tuple`, built field by field (no memset: the helpers read
@@ -303,11 +593,12 @@ fn tuple(saddr: u32, daddr: u32, sport: u16, dport: u16) -> Tuple4 {
 }
 
 #[inline(always)]
-fn tp(t: &mut Tuple4) -> *mut bpf_sock_tuple {
-    t as *mut Tuple4 as *mut bpf_sock_tuple
+fn tp<T>(t: &mut T) -> *mut bpf_sock_tuple {
+    t as *mut T as *mut bpf_sock_tuple
 }
 
 const TUPLE4_LEN: u32 = core::mem::size_of::<Tuple4>() as u32;
+const TUPLE6_LEN: u32 = core::mem::size_of::<Tuple6>() as u32;
 
 /// Assign `sk` (a referenced socket from a lookup helper) and release our reference.
 #[inline(always)]
@@ -322,65 +613,204 @@ fn assign(ctx: &TcContext, sk: *mut bpf_sock, which: u32) -> i32 {
     TC_ACT_OK as i32
 }
 
-#[classifier]
-pub fn kited_lo_ingress(ctx: TcContext) -> i32 {
-    let Some(cfg) = config() else { return PASS };
-    let s = skb(&ctx);
-    if unsafe { (*s).mark } & cfg.steer_mark == 0 {
-        return PASS;
-    }
-    if unsafe { (*s).protocol } != ETH_P_IP_BE as u32 {
-        return PASS;
-    }
-    // At tc ingress the BPF classifier pushes mac_len back, so data starts at lo's 14-byte header.
-    let p = match parse_ipv4(&ctx, ETH_HLEN) {
-        Parse::Ok(p) => p,
-        _ => return PASS,
-    };
-    // Replies from the core to apps (TCP children inherit the mark) are addressed to us.
-    if is_local(p.daddr) {
-        return PASS;
-    }
+/// Hand the packet to the core: an existing socket for the ORIGINAL tuple first (TCP: anything
+/// not LISTEN; UDP: connected and not wildcard-bound), else the listener (lookup order of
+/// xt_TPROXY). `orig`/`lis` point at an IPv4 or IPv6 `bpf_sock_tuple` arm of `len` bytes.
+/// Stats: `est` / `lis_ok` / `none` (no listener: the packet goes on, the stack answers RST/ICMP).
+#[inline(always)]
+fn lookup_assign(
+    ctx: &TcContext,
+    proto: u8,
+    v6: bool,
+    orig: *mut bpf_sock_tuple,
+    lis: *mut bpf_sock_tuple,
+    len: u32,
+    est: u32,
+    lis_ok: u32,
+    none: u32,
+) -> i32 {
     let ctxp = ctx.as_ptr();
-    let mut orig = tuple(p.saddr, p.daddr, p.sport, p.dport);
-    let mut lis = tuple(p.saddr, cfg.proxy_ip_be, p.sport, cfg.proxy_port_be);
-
-    if p.proto == IPPROTO_TCP {
-        let sk = unsafe { bpf_skc_lookup_tcp(ctxp, tp(&mut orig), TUPLE4_LEN, BPF_F_CURRENT_NETNS, 0) };
+    if proto == IPPROTO_TCP {
+        let sk = unsafe { bpf_skc_lookup_tcp(ctxp, orig, len, BPF_F_CURRENT_NETNS, 0) };
         if !sk.is_null() {
             if unsafe { (*sk).state } != BPF_TCP_LISTEN {
-                return assign(&ctx, sk, stat::ASSIGNED_EST);
+                return assign(ctx, sk, est);
             }
             unsafe { bpf_sk_release(sk as *mut _) };
         }
-        let sk = unsafe { bpf_sk_lookup_tcp(ctxp, tp(&mut lis), TUPLE4_LEN, BPF_F_CURRENT_NETNS, 0) };
+        let sk = unsafe { bpf_sk_lookup_tcp(ctxp, lis, len, BPF_F_CURRENT_NETNS, 0) };
         if sk.is_null() {
-            count(stat::NO_LISTENER);
+            count(none);
             return TC_ACT_OK as i32;
         }
         if unsafe { (*sk).state } != BPF_TCP_LISTEN {
             unsafe { bpf_sk_release(sk as *mut _) };
-            count(stat::NO_LISTENER);
+            count(none);
             return TC_ACT_OK as i32;
         }
-        return assign(&ctx, sk, stat::ASSIGNED_LISTENER);
+        return assign(ctx, sk, lis_ok);
     }
 
     // UDP
-    let sk = unsafe { bpf_sk_lookup_udp(ctxp, tp(&mut orig), TUPLE4_LEN, BPF_F_CURRENT_NETNS, 0) };
+    let sk = unsafe { bpf_sk_lookup_udp(ctxp, orig, len, BPF_F_CURRENT_NETNS, 0) };
     if !sk.is_null() {
-        let (state, src) = unsafe { ((*sk).state, (*sk).src_ip4) };
-        if state == BPF_TCP_ESTABLISHED && src != 0 {
-            return assign(&ctx, sk, stat::ASSIGNED_EST);
+        let state = unsafe { (*sk).state };
+        let bound = if v6 {
+            let a = unsafe { (*sk).src_ip6 };
+            (a[0] | a[1] | a[2] | a[3]) != 0
+        } else {
+            (unsafe { (*sk).src_ip4 }) != 0
+        };
+        if state == BPF_TCP_ESTABLISHED && bound {
+            return assign(ctx, sk, est);
         }
         unsafe { bpf_sk_release(sk as *mut _) };
     }
-    let sk = unsafe { bpf_sk_lookup_udp(ctxp, tp(&mut lis), TUPLE4_LEN, BPF_F_CURRENT_NETNS, 0) };
+    let sk = unsafe { bpf_sk_lookup_udp(ctxp, lis, len, BPF_F_CURRENT_NETNS, 0) };
     if sk.is_null() {
-        count(stat::NO_LISTENER);
+        count(none);
         return TC_ACT_OK as i32;
     }
-    assign(&ctx, sk, stat::ASSIGNED_LISTENER)
+    assign(ctx, sk, lis_ok)
+}
+
+#[inline(always)]
+fn assign4(ctx: &TcContext, cfg: &Config, p: &Pkt, est: u32, lis_ok: u32, none: u32) -> i32 {
+    let mut orig = tuple(p.saddr, p.daddr, p.sport, p.dport);
+    let mut lis = tuple(p.saddr, cfg.proxy_ip_be, p.sport, cfg.proxy_port_be);
+    lookup_assign(ctx, p.proto, false, tp(&mut orig), tp(&mut lis), TUPLE4_LEN, est, lis_ok, none)
+}
+
+#[inline(always)]
+fn assign6(ctx: &TcContext, cfg: &Config, p: &Pkt6, est: u32, lis_ok: u32, none: u32) -> i32 {
+    let s: [u32; 4] = unsafe { core::mem::transmute(p.saddr) };
+    let d: [u32; 4] = unsafe { core::mem::transmute(p.daddr) };
+    let mut orig = Tuple6 { saddr: s, daddr: d, sport: p.sport, dport: p.dport };
+    let mut lis = Tuple6 { saddr: s, daddr: cfg.proxy_ip6, sport: p.sport, dport: cfg.proxy_port_be };
+    lookup_assign(ctx, p.proto, true, tp(&mut orig), tp(&mut lis), TUPLE6_LEN, est, lis_ok, none)
+}
+
+/// lo ingress. `V6`: also the IPv6 arm (IPv6 feature).
+#[inline(always)]
+fn lo_ingress<const V6: bool>(ctx: &TcContext) -> i32 {
+    let Some(cfg) = config() else { return PASS };
+    let s = skb(ctx);
+    if unsafe { (*s).mark } & cfg.steer_mark == 0 {
+        return PASS;
+    }
+    let proto = unsafe { (*s).protocol };
+    if proto == ETH_P_IP_BE as u32 {
+        // At tc ingress the BPF classifier pushes mac_len back, so data starts at lo's 14-byte header.
+        let p = match parse_ipv4(ctx, ETH_HLEN) {
+            Parse::Ok(p) => p,
+            _ => return PASS,
+        };
+        // Replies from the core to apps (TCP children inherit the mark) are addressed to us.
+        if is_local(p.daddr) {
+            return PASS;
+        }
+        return assign4(ctx, &cfg, &p, stat::ASSIGNED_EST, stat::ASSIGNED_LISTENER, stat::NO_LISTENER);
+    }
+    if !V6 || proto != ETH_P_IPV6_BE as u32 || cfg.features & F_V6 == 0 {
+        return PASS;
+    }
+    let p = match parse_ipv6(ctx, ETH_HLEN) {
+        Parse6::Ok(p) => p,
+        _ => return PASS,
+    };
+    // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered
+    if is_bypass6(&p.daddr) {
+        return PASS;
+    }
+    assign6(ctx, &cfg, &p, stat::ASSIGNED6, stat::ASSIGNED6, stat::NO_LISTENER6)
+}
+
+#[classifier]
+pub fn kited_lo_ingress(ctx: TcContext) -> i32 {
+    lo_ingress::<false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_lo_ingress6(ctx: TcContext) -> i32 {
+    lo_ingress::<true>(&ctx)
+}
+
+/// Downstream (hotspot / USB tethering) ingress: a client's TCP/UDP packet is handed to the core
+/// here, before routing would forward it. Left alone: fragments, DNS (port 53: DNS_HIJACK's nat
+/// PREROUTING rule or the system), destinations in KITED_BYPASS (reserved ranges: the client's
+/// own LAN, DHCP broadcasts) and the phone's own addresses. Everything else gets the steer mark
+/// (ip rule -> table with `local default dev lo`: delivered locally) and the core's socket.
+/// With no listener (core restarting) the packet is still steered and the client gets an RST:
+/// nothing a client sends leaks direct while hotspot proxying is on.
+#[inline(always)]
+fn downstream<const ETH: bool, const V6: bool>(ctx: &TcContext) -> i32 {
+    let Some(cfg) = config() else { return PASS };
+    if cfg.features & F_SHARED == 0 {
+        return PASS;
+    }
+    let off = if ETH { ETH_HLEN } else { 0 };
+    let Some(t) = ethertype::<ETH>(ctx) else { return PASS };
+    if t == ETH_P_IP_BE {
+        let p = match parse_ipv4(ctx, off) {
+            Parse::Ok(p) => p,
+            Parse::Other => return PASS,
+            Parse::Frag => {
+                count(stat::DN_BYPASS);
+                return PASS;
+            }
+        };
+        if !proto_on(&cfg, p.proto) {
+            return PASS;
+        }
+        count(stat::DN_SEEN);
+        if p.dport == 53u16.to_be() || is_bypass4(p.daddr) {
+            count(stat::DN_BYPASS);
+            return PASS;
+        }
+        unsafe { (*skb(ctx)).mark |= cfg.steer_mark };
+        return assign4(ctx, &cfg, &p, stat::DN_ASSIGNED, stat::DN_ASSIGNED, stat::DN_NO_LISTENER);
+    }
+    if !V6 || t != ETH_P_IPV6_BE || cfg.features & F_V6 == 0 {
+        return PASS;
+    }
+    let p = match parse_ipv6(ctx, off) {
+        Parse6::Ok(p) => p,
+        Parse6::Other => return PASS,
+        Parse6::Frag => {
+            count(stat::DN_BYPASS);
+            return PASS;
+        }
+    };
+    if !proto_on(&cfg, p.proto) {
+        return PASS;
+    }
+    count(stat::DN_SEEN);
+    if p.dport == 53u16.to_be() || is_bypass6(&p.daddr) {
+        count(stat::DN_BYPASS);
+        return PASS;
+    }
+    unsafe { (*skb(ctx)).mark |= cfg.steer_mark };
+    assign6(ctx, &cfg, &p, stat::DN_ASSIGNED, stat::DN_ASSIGNED, stat::DN_NO_LISTENER)
+}
+
+#[classifier]
+pub fn kited_dn_eth(ctx: TcContext) -> i32 {
+    downstream::<true, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_dn_rawip(ctx: TcContext) -> i32 {
+    downstream::<false, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_dn_eth6(ctx: TcContext) -> i32 {
+    downstream::<true, true>(&ctx)
+}
+
+#[classifier]
+pub fn kited_dn_rawip6(ctx: TcContext) -> i32 {
+    downstream::<false, true>(&ctx)
 }
 
 #[cfg(not(test))]

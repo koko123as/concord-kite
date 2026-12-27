@@ -1,7 +1,7 @@
 //! Loading the eBPF object, filling its maps, attaching/detaching the tc programs.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use aya::maps::{lpm_trie::Key, Array, HashMap, LpmTrie, MapData, PerCpuArray};
@@ -11,8 +11,9 @@ use aya::programs::tc::{
 use aya::programs::{Link as _, ProgramError, SchedClassifier};
 use aya::Ebpf;
 use kited_common::{
-    stat, Config, Ipv4Bytes, MAP_BYPASS, MAP_CONFIG, MAP_LOCAL, MAP_STATS, PROG_EGRESS_ETH, PROG_EGRESS_RAWIP,
-    PROG_LO_INGRESS,
+    stat, Config, Ipv4Bytes, ALL_PROGS, MAP_BYPASS, MAP_CONFIG, MAP_LOCAL, MAP_LOCAL6, MAP_STATS, MAP_UID, PROG_DN_ETH,
+    PROG_DN_ETH6, PROG_DN_RAWIP, PROG_DN_RAWIP6, PROG_EGRESS_ETH, PROG_EGRESS_ETH_U, PROG_EGRESS_ETH_U6,
+    PROG_EGRESS_RAWIP, PROG_EGRESS_RAWIP_U, PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS, PROG_LO_INGRESS6,
 };
 
 use crate::cidr::Cidr4;
@@ -23,7 +24,125 @@ pub static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"),
 
 /// tc filter handle used for every kited filter (ours are recognised by program name).
 pub const TC_HANDLE: u32 = 0x4b49;
-pub const ALL_PROGS: [&str; 3] = [PROG_EGRESS_ETH, PROG_EGRESS_RAWIP, PROG_LO_INGRESS];
+/// The programs every run needs: without them nothing is steered (exit 4 when rejected).
+pub const BASE_PROGS: [&str; 3] = [PROG_EGRESS_ETH, PROG_EGRESS_RAWIP, PROG_LO_INGRESS];
+/// Uplink egress programs (any of them may be on an uplink, depending on the features).
+pub const EGRESS_PROGS: [&str; 6] = [
+    PROG_EGRESS_ETH,
+    PROG_EGRESS_RAWIP,
+    PROG_EGRESS_ETH_U,
+    PROG_EGRESS_RAWIP_U,
+    PROG_EGRESS_ETH_U6,
+    PROG_EGRESS_RAWIP_U6,
+];
+/// Downstream ingress programs.
+pub const DN_PROGS: [&str; 4] = [PROG_DN_ETH, PROG_DN_RAWIP, PROG_DN_ETH6, PROG_DN_RAWIP6];
+
+/// The optional features a run wants (from the command line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wants {
+    pub uid: bool,
+    pub v6: bool,
+    pub shared: bool,
+}
+
+/// Whether a feature's programs are in place: not wanted, loaded (attached as needed), or
+/// rejected by the verifier / the kernel (text of the first error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ready {
+    Off,
+    Ok,
+    Failed(String),
+}
+
+impl Ready {
+    pub fn ok(&self) -> bool {
+        matches!(self, Ready::Ok)
+    }
+}
+
+/// Per-program load results of one `load()`.
+pub type LoadResults = BTreeMap<&'static str, Result<(), String>>;
+
+/// Ok when every program in `names` loaded, else the first error.
+fn all_loaded(r: &LoadResults, names: &[&str]) -> Result<(), String> {
+    for n in names {
+        match r.get(n) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.clone()),
+            None => return Err(format!("{n} missing from the object")),
+        }
+    }
+    Ok(())
+}
+
+/// The programs a run attaches, picked from what loaded: the uplink variant with every wanted
+/// feature that passed the verifier, the matching lo program and the downstream program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub egress_eth: &'static str,
+    pub egress_rawip: &'static str,
+    pub lo: &'static str,
+    /// downstream ingress programs (hotspot feature ready)
+    pub dn: Option<(&'static str, &'static str)>,
+    pub uid: Ready,
+    pub v6: Ready,
+    pub shared: Ready,
+    /// hotspot clients' IPv6 (needs the IPv6 feature and the `_6` downstream programs)
+    pub shared6: Ready,
+}
+
+/// Pick programs for `w` from the load results. A feature whose programs were rejected is
+/// switched off on its own; the others go on (IPv6 needs `_u6` + lo6, per-app `_u` or `_u6`).
+pub fn choose(w: Wants, r: &LoadResults) -> Choice {
+    let u6 = all_loaded(r, &[PROG_EGRESS_ETH_U6, PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS6]);
+    let u = all_loaded(r, &[PROG_EGRESS_ETH_U, PROG_EGRESS_RAWIP_U]);
+    let v6_ok = w.v6 && u6.is_ok();
+    let (egress_eth, egress_rawip) = if v6_ok {
+        (PROG_EGRESS_ETH_U6, PROG_EGRESS_RAWIP_U6)
+    } else if w.uid && u.is_ok() {
+        (PROG_EGRESS_ETH_U, PROG_EGRESS_RAWIP_U)
+    } else {
+        (PROG_EGRESS_ETH, PROG_EGRESS_RAWIP)
+    };
+    let uid = match (w.uid, egress_eth != PROG_EGRESS_ETH, &u) {
+        (false, _, _) => Ready::Off,
+        (true, true, _) => Ready::Ok,
+        (true, false, Err(e)) => Ready::Failed(e.clone()),
+        (true, false, Ok(())) => Ready::Failed("per-app program not attached".into()),
+    };
+    let v6 = match (w.v6, &u6) {
+        (false, _) => Ready::Off,
+        (true, Ok(())) => Ready::Ok,
+        (true, Err(e)) => Ready::Failed(e.clone()),
+    };
+    let dn4 = all_loaded(r, &[PROG_DN_ETH, PROG_DN_RAWIP]);
+    let dn6 = all_loaded(r, &[PROG_DN_ETH6, PROG_DN_RAWIP6]);
+    let (dn, shared, shared6) = if !w.shared {
+        (None, Ready::Off, Ready::Off)
+    } else if v6_ok && dn6.is_ok() {
+        (Some((PROG_DN_ETH6, PROG_DN_RAWIP6)), Ready::Ok, Ready::Ok)
+    } else if dn4.is_ok() {
+        let s6 = match (v6_ok, &dn6) {
+            (false, _) => Ready::Off,
+            (true, Err(e)) => Ready::Failed(e.clone()),
+            (true, Ok(())) => Ready::Off,
+        };
+        (Some((PROG_DN_ETH, PROG_DN_RAWIP)), Ready::Ok, s6)
+    } else {
+        (None, Ready::Failed(dn4.err().unwrap_or_default()), Ready::Off)
+    };
+    Choice {
+        egress_eth,
+        egress_rawip,
+        lo: if v6_ok { PROG_LO_INGRESS6 } else { PROG_LO_INGRESS },
+        dn,
+        uid,
+        v6,
+        shared,
+        shared6,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,11 +161,17 @@ impl Kind {
             Kind::Rawip
         }
     }
-    fn prog(self) -> &'static str {
-        match self {
-            Kind::Eth => PROG_EGRESS_ETH,
-            Kind::Rawip => PROG_EGRESS_RAWIP,
+}
+
+impl Choice {
+    pub fn egress(&self, k: Kind) -> &'static str {
+        match k {
+            Kind::Eth => self.egress_eth,
+            Kind::Rawip => self.egress_rawip,
         }
+    }
+    pub fn downstream(&self, k: Kind) -> Option<&'static str> {
+        self.dn.map(|(e, r)| if k == Kind::Eth { e } else { r })
     }
 }
 
@@ -56,11 +181,31 @@ pub struct Attached {
     pub ifindex: u32,
     pub kind: Kind,
     pub prio: u16,
+    /// program name on the hook (empty in a state file of an older kited: the base program)
+    #[serde(default)]
+    pub prog: String,
+}
+
+impl Attached {
+    /// The program on the uplink's egress (older state files: the base program for its kind).
+    pub fn egress_prog(&self) -> String {
+        if !self.prog.is_empty() {
+            return self.prog.clone();
+        }
+        match self.kind {
+            Kind::Eth => PROG_EGRESS_ETH.into(),
+            Kind::Rawip => PROG_EGRESS_RAWIP.into(),
+        }
+    }
 }
 
 pub struct Steer {
     bpf: Ebpf,
+    /// programs picked for this run's features
+    pub choice: Choice,
     links: BTreeMap<String, (Attached, SchedClassifierLinkId)>,
+    /// downstream (hotspot / USB tethering) ingress attachments
+    dn: BTreeMap<String, (Attached, SchedClassifierLinkId)>,
     lo_link: Option<(u32, SchedClassifierLinkId)>,
     /// lo's ifindex once lo was attached: lo ingress is wanted for the whole run, so a failed
     /// re-attach is retried on every resync (losing it means every steered packet gets an RST)
@@ -155,18 +300,36 @@ pub fn fail(what: &str, e: &(dyn std::error::Error + 'static)) -> Fail {
     }
 }
 
-/// Load (and verify) every program. Used by `probe` and `up`.
-pub fn load() -> Result<Ebpf, Fail> {
+/// Load (and verify) every program, each on its own: a rejected base program fails the whole
+/// load (nothing could be steered); a rejected feature program is only recorded, and that
+/// feature stays off (see `choose`). Used by `probe` and `up`.
+pub fn load() -> Result<(Ebpf, LoadResults), Fail> {
     let mut bpf = Ebpf::load(BPF_OBJ).map_err(|e| fail("loading eBPF object", &e))?;
+    let mut res = LoadResults::new();
     for name in ALL_PROGS {
-        let p: &mut SchedClassifier = bpf
-            .program_mut(name)
-            .ok_or_else(|| Fail::Error(format!("program {name} missing from object")))?
-            .try_into()
-            .map_err(|e| fail(name, &e))?;
-        p.load().map_err(|e| fail(&format!("verifier rejected {name}"), &e))?;
+        let r = (|| -> Result<(), Fail> {
+            let p: &mut SchedClassifier = bpf
+                .program_mut(name)
+                .ok_or_else(|| Fail::Error(format!("program {name} missing from object")))?
+                .try_into()
+                .map_err(|e| fail(name, &e))?;
+            p.load().map_err(|e| fail(&format!("verifier rejected {name}"), &e))
+        })();
+        match r {
+            Ok(()) => {
+                res.insert(name, Ok(()));
+            }
+            Err(e) if BASE_PROGS.contains(&name) => return Err(e),
+            Err(e) => {
+                // the verifier log is long: its first line and the tail say what failed
+                let m = e.msg();
+                let short =
+                    if m.len() > 600 { format!("{}…{}", &m[..300], &m[m.len() - 280..]) } else { m.to_string() };
+                res.insert(name, Err(short));
+            }
+        }
     }
-    Ok(bpf)
+    Ok((bpf, res))
 }
 
 /// Add clsact to `ifindex`. Ok(true) if we created it, Ok(false) if it already existed.
@@ -180,14 +343,10 @@ pub fn ensure_clsact(ifindex: u32) -> Result<bool, Fail> {
 }
 
 /// Remove every kited filter (matched by program name, so Android's filters are never touched)
-/// from egress of `ifindex` and, for lo, ingress. Returns how many hooks had one.
-pub fn detach_by_name(ifindex: u32, ingress_too: bool) -> usize {
+/// from egress and ingress of `ifindex` (lo, downstream interfaces). Returns how many it removed.
+pub fn detach_by_name(ifindex: u32) -> usize {
     let mut n = 0;
-    let mut hooks = vec![TcAttachType::Egress];
-    if ingress_too {
-        hooks.push(TcAttachType::Ingress);
-    }
-    for hook in hooks {
+    for hook in [TcAttachType::Egress, TcAttachType::Ingress] {
         for name in ALL_PROGS {
             if tc::qdisc_detach_program(ifindex, TcHandle::from(hook), name).is_ok() {
                 n += 1;
@@ -198,9 +357,19 @@ pub fn detach_by_name(ifindex: u32, ingress_too: bool) -> usize {
 }
 
 impl Steer {
-    pub fn new(cfg: Config, bypass: &[Cidr4], prio: u16) -> Result<Self, Fail> {
-        let bpf = load()?;
-        let mut s = Self { bpf, links: BTreeMap::new(), lo_link: None, want_lo: None, prio, reattached: 0 };
+    pub fn new(cfg: Config, bypass: &[Cidr4], prio: u16, wants: Wants) -> Result<Self, Fail> {
+        let (bpf, res) = load()?;
+        let choice = choose(wants, &res);
+        let mut s = Self {
+            bpf,
+            choice,
+            links: BTreeMap::new(),
+            dn: BTreeMap::new(),
+            lo_link: None,
+            want_lo: None,
+            prio,
+            reattached: 0,
+        };
         {
             let mut trie: LpmTrie<&mut MapData, Ipv4Bytes, u8> =
                 LpmTrie::try_from(s.bpf.map_mut(MAP_BYPASS).ok_or_else(|| Fail::Error("bypass map missing".into()))?)
@@ -233,6 +402,37 @@ impl Steer {
         }
         for k in &want {
             h.insert(k, &1, 0).map_err(|e| fail("local map insert", &e))?;
+        }
+        Ok(())
+    }
+
+    /// Replace the KITED_LOCAL6 set with `addrs`.
+    pub fn set_local6(&mut self, addrs: &BTreeSet<Ipv6Addr>) -> Result<(), Fail> {
+        let mut h: HashMap<&mut MapData, [u8; 16], u8> =
+            HashMap::try_from(self.bpf.map_mut(MAP_LOCAL6).ok_or_else(|| Fail::Error("local6 map missing".into()))?)
+                .map_err(|e| fail("local6 map", &e))?;
+        let want: BTreeSet<[u8; 16]> = addrs.iter().map(|a| a.octets()).collect();
+        let have: Vec<[u8; 16]> = h.keys().filter_map(Result::ok).collect();
+        for k in have.iter().filter(|k| !want.contains(*k)) {
+            let _ = h.remove(k);
+        }
+        for k in &want {
+            h.insert(k, &1, 0).map_err(|e| fail("local6 map insert", &e))?;
+        }
+        Ok(())
+    }
+
+    /// Replace the KITED_UID map with `uids` (uid -> U_* bits).
+    pub fn set_uids(&mut self, uids: &BTreeMap<u32, u8>) -> Result<(), Fail> {
+        let mut h: HashMap<&mut MapData, u32, u8> =
+            HashMap::try_from(self.bpf.map_mut(MAP_UID).ok_or_else(|| Fail::Error("uid map missing".into()))?)
+                .map_err(|e| fail("uid map", &e))?;
+        let have: Vec<u32> = h.keys().filter_map(Result::ok).collect();
+        for k in have.iter().filter(|k| !uids.contains_key(k)) {
+            let _ = h.remove(k);
+        }
+        for (k, v) in uids {
+            h.insert(k, v, 0).map_err(|e| fail("uid map insert", &e))?;
         }
         Ok(())
     }
@@ -328,8 +528,9 @@ impl Steer {
     pub fn attach_lo(&mut self, lo_ifindex: u32) -> Result<(), Fail> {
         // wanted from now on, even if this attempt fails (verify_kernel retries it)
         self.want_lo = Some(lo_ifindex);
-        let (id, prio) = self.attach_one(PROG_LO_INGRESS, lo_ifindex, TcAttachType::Ingress)?;
-        log!("attached {PROG_LO_INGRESS} to lo ingress (prio {prio})");
+        let lo_prog = self.choice.lo;
+        let (id, prio) = self.attach_one(lo_prog, lo_ifindex, TcAttachType::Ingress)?;
+        log!("attached {lo_prog} to lo ingress (prio {prio})");
         self.lo_link = Some((lo_ifindex, id));
         Ok(())
     }
@@ -344,12 +545,13 @@ impl Steer {
     /// many tc changes it made (for the caller's own-event suppression).
     pub fn verify_kernel(&mut self) -> usize {
         let mut changes = 0;
+        let lo_prog = self.choice.lo;
         if let Some((lo, _)) = self.lo_link {
-            if present(lo, TcAttachType::Ingress, PROG_LO_INGRESS) == Some(false) {
-                log!("{PROG_LO_INGRESS} is no longer on lo ingress; re-attaching");
+            if present(lo, TcAttachType::Ingress, lo_prog) == Some(false) {
+                log!("{lo_prog} is no longer on lo ingress; re-attaching");
                 // the kernel already dropped it: forget aya's link (no netlink detach)
                 if let Some((_, id)) = self.lo_link.take() {
-                    self.forget_link(PROG_LO_INGRESS, id);
+                    self.forget_link(lo_prog, id);
                 }
             }
         }
@@ -357,15 +559,17 @@ impl Steer {
         if let (Some(lo), true) = (self.want_lo, self.lo_link.is_none()) {
             changes += 1;
             // a kited lo filter we no longer track would make the attach fail with EEXIST
-            if present(lo, TcAttachType::Ingress, PROG_LO_INGRESS) == Some(true)
-                && tc::qdisc_detach_program(lo, TcHandle::from(TcAttachType::Ingress), PROG_LO_INGRESS).is_ok()
-            {
-                log!("removed an untracked {PROG_LO_INGRESS} filter from lo ingress");
+            for p in [PROG_LO_INGRESS, PROG_LO_INGRESS6] {
+                if present(lo, TcAttachType::Ingress, p) == Some(true)
+                    && tc::qdisc_detach_program(lo, TcHandle::from(TcAttachType::Ingress), p).is_ok()
+                {
+                    log!("removed an untracked {p} filter from lo ingress");
+                }
             }
             match ensure_clsact(lo).and_then(|_| self.attach_lo(lo)) {
                 Ok(()) => {
                     self.reattached += 1;
-                    log!("re-attached {PROG_LO_INGRESS} to lo ingress (re-attach #{})", self.reattached);
+                    log!("re-attached {lo_prog} to lo ingress (re-attach #{})", self.reattached);
                 }
                 Err(e) => crate::log_limited!("ERROR re-attaching lo (retried on every resync): {}", e.msg()),
             }
@@ -373,22 +577,22 @@ impl Steer {
         let gone: Vec<Attached> = self
             .links
             .values()
-            .filter(|(a, _)| present(a.ifindex, TcAttachType::Egress, a.kind.prog()) == Some(false))
+            .filter(|(a, _)| present(a.ifindex, TcAttachType::Egress, &a.prog) == Some(false))
             .map(|(a, _)| a.clone())
             .collect();
         for a in gone {
             changes += 1;
-            log!("{} is no longer on {} egress; re-attaching", a.kind.prog(), a.ifname);
+            log!("{} is no longer on {} egress; re-attaching", a.prog, a.ifname);
             // the kernel already dropped it: forget aya's link (no netlink detach)
             if let Some((_, id)) = self.links.remove(&a.ifname) {
-                self.forget_link(a.kind.prog(), id);
+                self.forget_link(&a.prog, id);
             }
             match self.attach_uplink(&a.ifname, a.ifindex, a.kind) {
                 Ok(()) => {
                     self.reattached += 1;
                     log!(
                         "re-attached {} to {} egress (ifindex {}, re-attach #{})",
-                        a.kind.prog(),
+                        a.prog,
                         a.ifname,
                         a.ifindex,
                         self.reattached
@@ -398,6 +602,26 @@ impl Steer {
                 Err(e) => crate::log_limited!("re-attaching {}: {}", a.ifname, e.msg()),
             }
         }
+        let gone: Vec<Attached> = self
+            .dn
+            .values()
+            .filter(|(a, _)| present(a.ifindex, TcAttachType::Ingress, &a.prog) == Some(false))
+            .map(|(a, _)| a.clone())
+            .collect();
+        for a in gone {
+            changes += 1;
+            log!("{} is no longer on {} ingress; re-attaching", a.prog, a.ifname);
+            if let Some((_, id)) = self.dn.remove(&a.ifname) {
+                self.forget_link(&a.prog, id);
+            }
+            match self.attach_downstream(&a.ifname, a.ifindex, a.kind) {
+                Ok(()) => {
+                    self.reattached += 1;
+                    log!("re-attached {} to {} ingress (re-attach #{})", a.prog, a.ifname, self.reattached);
+                }
+                Err(e) => crate::log_limited!("re-attaching downstream {}: {}", a.ifname, e.msg()),
+            }
+        }
         changes
     }
 
@@ -405,8 +629,12 @@ impl Steer {
     /// ifindex: the kernel dropped our filter with the old device) or changed link type, so the
     /// caller attaches the interface as it is now. Returns how many were dropped.
     pub fn forget_stale(&mut self, links: &[Link]) -> usize {
-        let stale: Vec<(Attached, String)> = self
-            .links
+        self.forget_stale_in(links, false) + self.forget_stale_in(links, true)
+    }
+
+    fn forget_stale_in(&mut self, links: &[Link], downstream: bool) -> usize {
+        let map = if downstream { &self.dn } else { &self.links };
+        let stale: Vec<(Attached, String)> = map
             .values()
             .filter_map(|(a, _)| {
                 let why = match links.iter().find(|l| l.name == a.ifname) {
@@ -423,11 +651,19 @@ impl Steer {
         for (a, why) in &stale {
             log!("{}: {why}; dropping the old attachment", a.ifname);
             if links.iter().any(|l| l.index == a.ifindex) {
-                self.detach_uplink(&a.ifname); // same ifindex, other type: really detach it
-            } else if let Some((_, id)) = self.links.remove(&a.ifname) {
-                // device gone: the kernel already dropped the filter; forget aya's link without a
-                // netlink detach (the old ifindex may already belong to another device)
-                self.forget_link(a.kind.prog(), id);
+                // same ifindex, other type: really detach it
+                if downstream {
+                    self.detach_downstream(&a.ifname);
+                } else {
+                    self.detach_uplink(&a.ifname);
+                }
+            } else {
+                let rec = if downstream { self.dn.remove(&a.ifname) } else { self.links.remove(&a.ifname) };
+                if let Some((_, id)) = rec {
+                    // device gone: the kernel already dropped the filter; forget aya's link without
+                    // a netlink detach (the old ifindex may already belong to another device)
+                    self.forget_link(&a.prog, id);
+                }
             }
         }
         stale.len()
@@ -437,28 +673,80 @@ impl Steer {
         if self.links.contains_key(ifname) {
             return Ok(());
         }
-        ensure_clsact(ifindex)?; // never deleted (lo included): others may share it (see README)
-                                 // a kited filter we no longer track (a failed detach, a crashed run, the other program
-                                 // after a link type change) would make the attach fail with EEXIST: remove it first
-        for prog in [PROG_EGRESS_ETH, PROG_EGRESS_RAWIP] {
+        // clsact is never deleted (lo included): others may share it (see README).
+        ensure_clsact(ifindex)?;
+        // a kited filter we no longer track (a failed detach, a crashed run, the other program
+        // after a link type change) would make the attach fail with EEXIST: remove it first
+        for prog in EGRESS_PROGS {
             if present(ifindex, TcAttachType::Egress, prog) == Some(true)
                 && tc::qdisc_detach_program(ifindex, TcHandle::from(TcAttachType::Egress), prog).is_ok()
             {
                 log!("removed a leftover {prog} filter from {ifname} egress");
             }
         }
-        let (id, prio) = self.attach_one(kind.prog(), ifindex, TcAttachType::Egress)?;
-        log!("attached {} to {ifname} egress (ifindex {ifindex}, prio {prio})", kind.prog());
-        self.links.insert(ifname.to_string(), (Attached { ifname: ifname.into(), ifindex, kind, prio }, id));
+        let prog = self.choice.egress(kind);
+        let (id, prio) = self.attach_one(prog, ifindex, TcAttachType::Egress)?;
+        log!("attached {prog} to {ifname} egress (ifindex {ifindex}, prio {prio})");
+        self.links.insert(
+            ifname.to_string(),
+            (Attached { ifname: ifname.into(), ifindex, kind, prio, prog: prog.into() }, id),
+        );
         Ok(())
+    }
+
+    /// Attach the downstream program to the clsact ingress of a hotspot / USB tethering interface.
+    pub fn attach_downstream(&mut self, ifname: &str, ifindex: u32, kind: Kind) -> Result<(), Fail> {
+        if self.dn.contains_key(ifname) {
+            return Ok(());
+        }
+        let Some(prog) = self.choice.downstream(kind) else {
+            return Err(Fail::Unsupported("hotspot programs not loaded".into()));
+        };
+        ensure_clsact(ifindex)?;
+        for p in DN_PROGS {
+            if present(ifindex, TcAttachType::Ingress, p) == Some(true)
+                && tc::qdisc_detach_program(ifindex, TcHandle::from(TcAttachType::Ingress), p).is_ok()
+            {
+                log!("removed a leftover {p} filter from {ifname} ingress");
+            }
+        }
+        let (id, prio) = self.attach_one(prog, ifindex, TcAttachType::Ingress)?;
+        log!("attached {prog} to {ifname} ingress (hotspot/USB tethering, ifindex {ifindex}, prio {prio})");
+        self.dn.insert(
+            ifname.to_string(),
+            (Attached { ifname: ifname.into(), ifindex, kind, prio, prog: prog.into() }, id),
+        );
+        Ok(())
+    }
+
+    pub fn detach_downstream(&mut self, ifname: &str) {
+        let Some((a, id)) = self.dn.remove(ifname) else { return };
+        let prog = a.prog.clone();
+        let r = (|| -> Result<(), String> {
+            let p: &mut SchedClassifier =
+                self.bpf.program_mut(&prog).ok_or("missing")?.try_into().map_err(|e| format!("{e}"))?;
+            p.detach(id).map_err(|e| format!("{e}"))
+        })();
+        match r {
+            Ok(()) => log!("detached {prog} from {ifname} ingress"),
+            Err(e) => log!("detach {prog} from {ifname} ingress: {e} (ignored)"),
+        }
+    }
+
+    pub fn downstream_attached(&self) -> Vec<Attached> {
+        self.dn.values().map(|(a, _)| a.clone()).collect()
+    }
+
+    pub fn downstream_names(&self) -> BTreeSet<String> {
+        self.dn.keys().cloned().collect()
     }
 
     pub fn detach_uplink(&mut self, ifname: &str) {
         let Some((a, id)) = self.links.remove(ifname) else { return };
-        let prog = a.kind.prog();
+        let prog = a.prog.clone();
         let r = (|| -> Result<(), String> {
             let p: &mut SchedClassifier =
-                self.bpf.program_mut(prog).ok_or("missing")?.try_into().map_err(|e| format!("{e}"))?;
+                self.bpf.program_mut(&prog).ok_or("missing")?.try_into().map_err(|e| format!("{e}"))?;
             p.detach(id).map_err(|e| format!("{e}"))
         })();
         match r {
@@ -483,13 +771,18 @@ impl Steer {
         for n in names {
             self.detach_uplink(&n);
         }
+        let names: Vec<String> = self.dn.keys().cloned().collect();
+        for n in names {
+            self.detach_downstream(&n);
+        }
+        let lo_prog = self.choice.lo;
         if let Some((_, id)) = self.lo_link.take() {
-            if let Some(p) = self.bpf.program_mut(PROG_LO_INGRESS) {
+            if let Some(p) = self.bpf.program_mut(lo_prog) {
                 if let Ok(p) = <&mut SchedClassifier>::try_from(p) {
                     let _ = p.detach(id);
                 }
             }
-            log!("detached {PROG_LO_INGRESS} from lo");
+            log!("detached {lo_prog} from lo");
         }
     }
 }
@@ -516,6 +809,50 @@ mod tests {
     // The id kited uses to forget a dropped filter must be the one aya stored at attach time:
     // the same (ifindex, hook, prio, handle) gives the same id; anything else a different one.
     // Building it touches no kernel state (no CAP_BPF/CAP_NET_ADMIN needed).
+    fn res(failed: &[&'static str]) -> LoadResults {
+        ALL_PROGS.iter().map(|p| (*p, if failed.contains(p) { Err(format!("{p} rejected")) } else { Ok(()) })).collect()
+    }
+
+    // Each feature falls back on its own: a rejected program never takes the others down, and a
+    // run without features attaches exactly the base programs (unchanged default behaviour).
+    #[test]
+    fn feature_choice_per_program() {
+        let none = Wants::default();
+        let c = choose(none, &res(&[]));
+        assert_eq!(
+            (c.egress_eth, c.egress_rawip, c.lo, c.dn),
+            (PROG_EGRESS_ETH, PROG_EGRESS_RAWIP, PROG_LO_INGRESS, None)
+        );
+        assert_eq!((c.uid, c.v6, c.shared), (Ready::Off, Ready::Off, Ready::Off));
+        let all = Wants { uid: true, v6: true, shared: true };
+        let c = choose(all, &res(&[]));
+        assert_eq!((c.egress_eth, c.lo), (PROG_EGRESS_ETH_U6, PROG_LO_INGRESS6));
+        assert_eq!(c.dn, Some((PROG_DN_ETH6, PROG_DN_RAWIP6)));
+        assert!(c.uid.ok() && c.v6.ok() && c.shared.ok() && c.shared6.ok());
+        // IPv6 rejected: per-app and hotspot (IPv4) still on
+        let c = choose(all, &res(&[PROG_LO_INGRESS6]));
+        assert_eq!((c.egress_eth, c.lo), (PROG_EGRESS_ETH_U, PROG_LO_INGRESS));
+        assert!(c.uid.ok() && matches!(c.v6, Ready::Failed(_)) && c.shared.ok());
+        assert_eq!(c.dn, Some((PROG_DN_ETH, PROG_DN_RAWIP)));
+        assert_eq!(c.shared6, Ready::Off);
+        // per-app rejected (both variants): base uplink program, IPv6 off with it
+        let c = choose(all, &res(&[PROG_EGRESS_ETH_U, PROG_EGRESS_RAWIP_U6]));
+        assert_eq!(c.egress_eth, PROG_EGRESS_ETH);
+        assert!(matches!(c.uid, Ready::Failed(_)) && matches!(c.v6, Ready::Failed(_)) && c.shared.ok());
+        // hotspot rejected: uplinks unaffected
+        let c = choose(all, &res(&[PROG_DN_ETH, PROG_DN_ETH6]));
+        assert_eq!(c.egress_eth, PROG_EGRESS_ETH_U6);
+        assert_eq!(c.dn, None);
+        assert!(matches!(c.shared, Ready::Failed(_)) && c.v6.ok());
+        // hotspot IPv6 program rejected: hotspot IPv4 on, its IPv6 reported
+        let c = choose(all, &res(&[PROG_DN_RAWIP6]));
+        assert_eq!(c.dn, Some((PROG_DN_ETH, PROG_DN_RAWIP)));
+        assert!(matches!(c.shared6, Ready::Failed(_)));
+        // only IPv6 wanted: the _u6 program runs without per-app selection
+        let c = choose(Wants { v6: true, ..none }, &res(&[]));
+        assert_eq!((c.egress_rawip, c.uid), (PROG_EGRESS_RAWIP_U6, Ready::Off));
+    }
+
     #[test]
     fn link_id_is_stable_and_distinct() {
         assert_eq!(link_id(26, TcAttachType::Egress, 1), link_id(26, TcAttachType::Egress, 1));

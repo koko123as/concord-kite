@@ -4,7 +4,7 @@
 //! qdisc go through aya's own netlink code.)
 use std::io;
 use std::mem::size_of;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 const NLMSG_HDRLEN: usize = 16;
@@ -63,6 +63,11 @@ const RTMGRP_TC: u32 = 0x8;
 const RTMGRP_IPV4_IFADDR: u32 = 0x10;
 const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 const RTMGRP_IPV4_RULE: u32 = 0x80;
+/// IPv6 groups (RTNLGRP_IPV6_IFADDR 9, RTNLGRP_IPV6_ROUTE 11, RTNLGRP_IPV6_RULE 19): only with
+/// the IPv6 feature, so default runs see the same events as before.
+const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+const RTMGRP_IPV6_ROUTE: u32 = 0x400;
+const RTMGRP_IPV6_RULE: u32 = 1 << 18;
 
 #[derive(Debug, Clone)]
 pub struct Link {
@@ -109,6 +114,43 @@ pub struct Rule {
     pub uidrange: bool,
     /// `from PREFIX` / `to PREFIX` selector (non-zero src_len / dst_len)
     pub addr_selector: bool,
+}
+
+/// One of kited's fwmark rules: family, priority, mark (= mask), table, and whether it is limited
+/// to `iif lo` (locally generated / looped-back packets; the downstream rule has no iif).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleSpec {
+    pub family: u8,
+    pub pref: u32,
+    pub mark: u32,
+    pub table: u32,
+    pub iif_lo: bool,
+}
+
+impl RuleSpec {
+    pub fn v4_lo(pref: u32, mark: u32, table: u32) -> Self {
+        RuleSpec { family: libc::AF_INET as u8, pref, mark, table, iif_lo: true }
+    }
+    pub fn describe(&self) -> String {
+        format!(
+            "ip{} rule pref {} fwmark {:#x}/{:#x}{} lookup {}",
+            if self.family == libc::AF_INET6 as u8 { " -6" } else { "" },
+            self.pref,
+            self.mark,
+            self.mark,
+            if self.iif_lo { " iif lo" } else { "" },
+            self.table
+        )
+    }
+    /// Is this rule among `rules` (a dump of the same family)?
+    pub fn present_in(&self, rules: &[Rule]) -> bool {
+        rules.iter().any(|r| {
+            r.prio == self.pref
+                && r.table == self.table
+                && r.fwmark == self.mark
+                && (r.iif.as_deref() == Some("lo")) == self.iif_lo
+        })
+    }
 }
 
 pub struct Nl {
@@ -197,6 +239,11 @@ fn ip_of(d: &[u8]) -> Option<Ipv4Addr> {
     d.get(..4).map(|x| Ipv4Addr::new(x[0], x[1], x[2], x[3]))
 }
 
+fn ip6_of(d: &[u8]) -> Option<Ipv6Addr> {
+    let b: [u8; 16] = d.get(..16)?.try_into().ok()?;
+    Some(Ipv6Addr::from(b))
+}
+
 fn str_of(d: &[u8]) -> String {
     let end = d.iter().position(|&c| c == 0).unwrap_or(d.len());
     String::from_utf8_lossy(&d[..end]).into_owned()
@@ -226,9 +273,14 @@ impl Nl {
         Self::open_groups(0)
     }
 
-    /// Socket subscribed to link, IPv4 address, IPv4 route, IPv4 rule and tc changes.
-    pub fn events() -> io::Result<Self> {
-        let s = Self::open_groups(RTMGRP_LINK | RTMGRP_TC | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV4_RULE)?;
+    /// Socket subscribed to link, IPv4 address, IPv4 route, IPv4 rule and tc changes (and the IPv6
+    /// address/route/rule changes with `v6`).
+    pub fn events(v6: bool) -> io::Result<Self> {
+        let mut g = RTMGRP_LINK | RTMGRP_TC | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV4_RULE;
+        if v6 {
+            g |= RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_RULE;
+        }
+        let s = Self::open_groups(g)?;
         // non-blocking, so drain() can empty it
         unsafe {
             let fl = libc::fcntl(s.fd.as_raw_fd(), libc::F_GETFL);
@@ -384,6 +436,54 @@ impl Nl {
         Ok(v)
     }
 
+    /// (ifindex, address) of every IPv6 address.
+    pub fn addrs6(&mut self) -> io::Result<Vec<(u32, Ipv6Addr)>> {
+        let mut hdr = [0u8; 8]; // ifaddrmsg
+        hdr[0] = libc::AF_INET6 as u8;
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETADDR, &hdr)? {
+            if p.len() < 8 || p[0] != libc::AF_INET6 as u8 {
+                continue;
+            }
+            let index = u32_of(&p[4..8]).unwrap();
+            let mut local = None;
+            let mut addr = None;
+            for (t, d) in attrs(&p[8..]) {
+                match t {
+                    IFA_LOCAL => local = ip6_of(d),
+                    IFA_ADDRESS => addr = ip6_of(d),
+                    _ => {}
+                }
+            }
+            if let Some(a) = local.or(addr) {
+                v.push((index, a));
+            }
+        }
+        Ok(v)
+    }
+
+    /// IPv6 routes of every table (only what kited checks: table, prefix length, type).
+    pub fn routes6(&mut self) -> io::Result<Vec<Route>> {
+        let mut hdr = [0u8; 12]; // rtmsg
+        hdr[0] = libc::AF_INET6 as u8;
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETROUTE, &hdr)? {
+            if p.len() < 12 || p[0] != libc::AF_INET6 as u8 {
+                continue;
+            }
+            let mut r = Route { table: p[4] as u32, dst: None, dst_len: p[1], rtype: p[7], oif: None };
+            for (t, d) in attrs(&p[12..]) {
+                match t {
+                    RTA_TABLE => r.table = u32_of(d).unwrap_or(r.table),
+                    RTA_OIF => r.oif = u32_of(d),
+                    _ => {}
+                }
+            }
+            v.push(r);
+        }
+        Ok(v)
+    }
+
     /// IPv4 routes of every table.
     pub fn routes4(&mut self) -> io::Result<Vec<Route>> {
         let mut hdr = [0u8; 12]; // rtmsg
@@ -408,11 +508,19 @@ impl Nl {
     }
 
     pub fn rules4(&mut self) -> io::Result<Vec<Rule>> {
+        self.rules(libc::AF_INET as u8)
+    }
+
+    pub fn rules6(&mut self) -> io::Result<Vec<Rule>> {
+        self.rules(libc::AF_INET6 as u8)
+    }
+
+    fn rules(&mut self, family: u8) -> io::Result<Vec<Rule>> {
         let mut hdr = [0u8; 12]; // fib_rule_hdr
-        hdr[0] = libc::AF_INET as u8;
+        hdr[0] = family;
         let mut v = Vec::new();
         for p in self.dump(RTM_GETRULE, &hdr)? {
-            if p.len() < 12 || p[0] != libc::AF_INET as u8 {
+            if p.len() < 12 || p[0] != family {
                 continue;
             }
             // fib_rule_hdr: family, dst_len, src_len, tos, table, res1, res2, action, flags
@@ -435,35 +543,61 @@ impl Nl {
         Ok(v)
     }
 
-    fn rule_msg(pref: u32, mark: u32, mask: u32, table: u32, iif: &str) -> Vec<u8> {
+    fn rule_msg(family: u8, pref: u32, mark: u32, mask: u32, table: u32, iif: Option<&str>) -> Vec<u8> {
         let mut b = vec![0u8; 12];
-        b[0] = libc::AF_INET as u8;
+        b[0] = family;
         b[4] = if table < 256 { table as u8 } else { 0 }; // RT_TABLE_UNSPEC + FRA_TABLE for big ids
         b[7] = FR_ACT_TO_TBL;
         push_attr(&mut b, FRA_PRIORITY, &pref.to_ne_bytes());
         push_attr(&mut b, FRA_FWMARK, &mark.to_ne_bytes());
         push_attr(&mut b, FRA_FWMASK, &mask.to_ne_bytes());
         push_attr(&mut b, FRA_TABLE, &table.to_ne_bytes());
-        let mut name = iif.as_bytes().to_vec();
-        name.push(0);
-        push_attr(&mut b, FRA_IIFNAME, &name);
+        if let Some(iif) = iif {
+            let mut name = iif.as_bytes().to_vec();
+            name.push(0);
+            push_attr(&mut b, FRA_IIFNAME, &name);
+        }
         b
     }
 
     /// `ip rule add pref P fwmark M/M iif lo lookup T`
     pub fn add_rule(&mut self, pref: u32, mark: u32, table: u32) -> io::Result<()> {
-        let b = Self::rule_msg(pref, mark, mark, table, "lo");
-        self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &b)
+        self.add_rule_ex(&RuleSpec::v4_lo(pref, mark, table))
     }
 
     pub fn del_rule(&mut self, pref: u32, mark: u32, table: u32) -> io::Result<()> {
-        let b = Self::rule_msg(pref, mark, mark, table, "lo");
+        self.del_rule_ex(&RuleSpec::v4_lo(pref, mark, table))
+    }
+
+    /// `ip [-6] rule add pref P fwmark M/M [iif lo] lookup T`
+    pub fn add_rule_ex(&mut self, r: &RuleSpec) -> io::Result<()> {
+        let b = Self::rule_msg(r.family, r.pref, r.mark, r.mark, r.table, r.iif_lo.then_some("lo"));
+        self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &b)
+    }
+
+    pub fn del_rule_ex(&mut self, r: &RuleSpec) -> io::Result<()> {
+        let b = Self::rule_msg(r.family, r.pref, r.mark, r.mark, r.table, r.iif_lo.then_some("lo"));
         self.request(RTM_DELRULE, 0, &b)
     }
 
+    /// `ip -6 route add local ::/0 dev lo table T`
+    pub fn add_local_route6(&mut self, table: u32, lo_ifindex: u32) -> io::Result<()> {
+        let b = Self::local_route_msg_f(libc::AF_INET6 as u8, table, lo_ifindex);
+        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &b)
+    }
+
+    pub fn del_local_route6(&mut self, table: u32, lo_ifindex: u32) -> io::Result<()> {
+        let b = Self::local_route_msg_f(libc::AF_INET6 as u8, table, lo_ifindex);
+        self.request(RTM_DELROUTE, 0, &b)
+    }
+
     fn local_route_msg(table: u32, lo_ifindex: u32) -> Vec<u8> {
+        Self::local_route_msg_f(libc::AF_INET as u8, table, lo_ifindex)
+    }
+
+    fn local_route_msg_f(family: u8, table: u32, lo_ifindex: u32) -> Vec<u8> {
         let mut b = vec![0u8; 12];
-        b[0] = libc::AF_INET as u8; // family; dst_len 0 = default
+        b[0] = family; // family; dst_len 0 = default
         b[4] = if table < 256 { table as u8 } else { 0 };
         b[5] = RTPROT_STATIC;
         b[6] = RT_SCOPE_HOST;

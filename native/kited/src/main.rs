@@ -8,17 +8,20 @@ mod steer;
 mod sys;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kited_common::{Config, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP};
+use kited_common::{
+    Config, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6, UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS,
+    U_SELECT, U_SYS6,
+};
 use serde_json::json;
 
 use crate::cidr::Cidr4;
-use crate::netlink::Nl;
-use crate::steer::{Kind, Steer};
-use crate::sys::{IfaceMode, State};
+use crate::netlink::{Nl, RuleSpec};
+use crate::steer::{Kind, Ready, Steer, Wants};
+use crate::sys::{IfaceMode, SavedRule, State};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -175,6 +178,15 @@ up options:
   --stale-exit SECS   a wanted uplink (or lo) without its filter for 30 s despite retries gets an
                       in-process rebuild; still missing SECS seconds after that: exit with status 9
                       so the supervisor restarts kited (default 0 = never exit, keep retrying)
+  --uid-mode M        per-app selection: off (default) | bypass (uids in --uid-file are never
+                      steered) | proxy (only uids in --uid-file are steered)
+  --uid-file FILE     one uid per line (every Android user: user*100000+appId); re-read when it
+                      changes (checked on every resync and on SIGHUP)
+  --v6                IPv6 too (needs the core listening on [::]:PORT; uid 1000/1001/1029 stay
+                      direct; 464XLAT translations are left alone)
+  --fake6 ADDR        IPV6_FAKE source address: never let it leave unsteered (with --v6)
+  --shared-ifaces P   hotspot / USB tethering: take clients' TCP/UDP at the ingress of interfaces
+                      matching P (HOTSPOT_IFACES patterns, `ap+` = prefix; space or comma separated)
   --daemon            fork into the background once ready (log to --log)
   --log FILE          daemon log file (default <run-dir>/kited.log)
 ";
@@ -202,6 +214,11 @@ struct Opts {
     stale_exit: u64,
     daemon: bool,
     log_file: Option<PathBuf>,
+    uid_mode: u32,
+    uid_file: Option<PathBuf>,
+    v6: bool,
+    fake6: Option<Ipv6Addr>,
+    shared: Vec<String>,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -237,6 +254,11 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         stale_exit: 0,
         daemon: false,
         log_file: None,
+        uid_mode: 0,
+        uid_file: None,
+        v6: false,
+        fake6: None,
+        shared: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -263,6 +285,24 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--stale-exit" => o.stale_exit = val(a)?.parse().map_err(|_| "bad --stale-exit")?,
             "--daemon" => o.daemon = true,
             "--log" => o.log_file = Some(val(a)?.into()),
+            "--uid-mode" => {
+                o.uid_mode = match val(a)?.as_str() {
+                    "off" | "" => 0,
+                    "bypass" => UID_MODE_BYPASS,
+                    "proxy" => UID_MODE_PROXY,
+                    m => return Err(format!("bad --uid-mode {m:?} (off|bypass|proxy)")),
+                }
+            }
+            "--uid-file" => o.uid_file = Some(val(a)?.into()),
+            "--v6" => o.v6 = true,
+            "--fake6" => o.fake6 = Some(val(a)?.parse().map_err(|_| "bad --fake6")?),
+            "--shared-ifaces" => {
+                o.shared = val(a)?
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .map(String::from)
+                    .collect()
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if o.cmd.is_empty() => o.cmd = s.to_string(),
             s => return Err(format!("unexpected argument {s}")),
@@ -276,6 +316,9 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if matches!(&o.ifaces, IfaceMode::List(v) if v.is_empty()) {
         return Err("--ifaces list is empty".into());
+    }
+    if o.uid_mode != 0 && o.uid_file.is_none() {
+        return Err("--uid-mode needs --uid-file".into());
     }
     Ok(o)
 }
@@ -313,8 +356,44 @@ impl Opts {
             proxy_ip_be: u32::from_ne_bytes(self.proxy_ip.octets()),
             proxy_port_be: self.port.to_be(),
             flags,
+            // switched on by the runner once each feature is attached and usable
+            features: 0,
+            uid_mode: self.uid_mode,
+            proxy_ip6: words6(Ipv6Addr::LOCALHOST),
+            fake6: self.fake6.filter(|_| self.v6).map(words6).unwrap_or([0; 4]),
         }
     }
+
+    fn wants(&self) -> Wants {
+        Wants { uid: self.uid_mode != 0, v6: self.v6, shared: !self.shared.is_empty() }
+    }
+}
+
+/// An IPv6 address as the 4 network-order words the eBPF side compares raw.
+fn words6(a: Ipv6Addr) -> [u32; 4] {
+    let b = a.octets();
+    [0, 1, 2, 3].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]))
+}
+
+/// uid -> U_* bits for KITED_UID: the listed uids (U_BYPASS in bypass mode, U_SELECT in proxy
+/// mode) plus the uids whose IPv6 always stays direct (VoLTE/IMS 1000/1001, clatd 1029), as
+/// tproxy.sh does.
+fn uid_map(mode: u32, uids: &[u32]) -> BTreeMap<u32, u8> {
+    let mut m = BTreeMap::new();
+    let bit = match mode {
+        UID_MODE_BYPASS => U_BYPASS,
+        UID_MODE_PROXY => U_SELECT,
+        _ => 0,
+    };
+    if bit != 0 {
+        for u in uids {
+            m.insert(*u, bit);
+        }
+    }
+    for u in [1000u32, 1001, 1029] {
+        *m.entry(u).or_insert(0) |= U_SYS6;
+    }
+    m
 }
 
 fn require_root() -> Result<(), Fail> {
@@ -340,7 +419,7 @@ fn cleanup(st: &State, run_dir: &Path) {
     if let Ok(mut n) = Nl::open() {
         if let Ok(links) = n.links() {
             for l in &links {
-                let k = steer::detach_by_name(l.index, l.name == "lo");
+                let k = steer::detach_by_name(l.index);
                 if k > 0 {
                     log!("removed {k} kited filter(s) from {}", l.name);
                 }
@@ -353,6 +432,14 @@ fn cleanup(st: &State, run_dir: &Path) {
             if n.del_local_route(st.table, st.lo_ifindex).is_ok() {
                 log!("removed local default route from table {}", st.table);
             }
+        }
+        for r in &st.extra_rules {
+            while n.del_rule_ex(&r.spec()).is_ok() {
+                log!("removed {}", r.spec().describe());
+            }
+        }
+        if st.route6_installed && n.del_local_route6(st.table, st.lo_ifindex).is_ok() {
+            log!("removed local ::/0 route from table {}", st.table);
         }
         // The clsact qdisc on lo stays even when we added it: other programs may have attached
         // filters to it since, and deleting the qdisc would drop theirs too. An empty clsact
@@ -410,6 +497,14 @@ struct Runner {
     last_problem: String,
     /// the current stale episode already had its in-process rebuild
     rebuilt: bool,
+    /// `F_*` bits currently written to the config map (u32::MAX = write on the next update)
+    features: u32,
+    /// modification time of --uid-file at the last load (None = load on the next resync)
+    uid_mtime: Option<std::time::SystemTime>,
+    /// wanted downstream interfaces whose ingress attach failed
+    dn_missing: BTreeMap<String, MissingRec>,
+    /// the IPv6 rule(s) and `local ::/0` route are in place
+    v6_routing: bool,
 }
 
 impl Runner {
@@ -424,14 +519,235 @@ impl Runner {
             last_sig: None,
             last_problem: String::new(),
             rebuilt: false,
+            features: u32::MAX,
+            uid_mtime: None,
+            dn_missing: BTreeMap::new(),
+            v6_routing: false,
         }
+    }
+
+    /// The fwmark rules this run needs besides the IPv4 `iif lo` one: the iif-less rule for
+    /// packets arriving on a downstream interface (hotspot), and the IPv6 rules.
+    fn extra_rule_specs(&self) -> Vec<RuleSpec> {
+        let (pref, mark, table) = (self.o.rule_pref, self.o.steer_mark, self.o.table);
+        let c = &self.steer.choice;
+        let mut v = Vec::new();
+        if c.shared.ok() {
+            v.push(RuleSpec { family: libc::AF_INET as u8, pref, mark, table, iif_lo: false });
+        }
+        if c.v6.ok() {
+            v.push(RuleSpec { family: libc::AF_INET6 as u8, pref, mark, table, iif_lo: true });
+            if c.shared6.ok() {
+                v.push(RuleSpec { family: libc::AF_INET6 as u8, pref, mark, table, iif_lo: false });
+            }
+        }
+        v
+    }
+
+    /// Add the extra rules (and, for IPv6, the `local ::/0 dev lo` route); missing ones are added
+    /// again on every resync. Sets `v6_routing`.
+    fn ensure_extra_routing(&mut self, n: &mut Nl, rules4: &[netlink::Rule], rules6: Option<&[netlink::Rule]>) {
+        let mut v6_ok = true;
+        for r in self.extra_rule_specs() {
+            let is6 = r.family == libc::AF_INET6 as u8;
+            let have = if is6 { rules6.map(|rs| r.present_in(rs)) } else { Some(r.present_in(rules4)) };
+            if have == Some(true) {
+                continue;
+            }
+            let rec = SavedRule::from_spec(&r);
+            if !self.st.extra_rules.contains(&rec) {
+                self.st.extra_rules.push(rec);
+            }
+            match n.add_rule_ex(&r) {
+                Ok(()) => log!("{} added", r.describe()),
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) => {
+                    log_limited!("adding {} failed: {e}", r.describe());
+                    if is6 && r.iif_lo {
+                        v6_ok = false;
+                    }
+                }
+            }
+        }
+        if self.steer.choice.v6.ok() {
+            let have = n
+                .routes6()
+                .map(|rs| rs.iter().any(|r| r.table == self.o.table && r.dst_len == 0 && r.rtype == 2))
+                .unwrap_or(false);
+            if !have {
+                self.st.route6_installed = true;
+                match n.add_local_route6(self.o.table, self.st.lo_ifindex) {
+                    Ok(()) => log!("ip -6 route add local ::/0 dev lo table {}", self.o.table),
+                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                    Err(e) => {
+                        log_limited!("adding local ::/0 route failed: {e}");
+                        v6_ok = false;
+                    }
+                }
+            }
+        }
+        self.v6_routing = self.steer.choice.v6.ok() && v6_ok;
+    }
+
+    /// (Re)load --uid-file into KITED_UID when it changed (or was never loaded).
+    fn load_uids(&mut self) {
+        let Some(f) = self.o.uid_file.clone() else {
+            if self.uid_mtime.is_none() {
+                // only the fixed IPv6 system uids
+                if let Err(e) = self.steer.set_uids(&uid_map(0, &[])) {
+                    log_limited!("writing uid map: {}", e.msg());
+                }
+                self.uid_mtime = Some(std::time::UNIX_EPOCH);
+            }
+            return;
+        };
+        let mtime = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+        if self.uid_mtime.is_some() && mtime == self.uid_mtime {
+            return;
+        }
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| {
+            log_limited!("reading {}: {e} (no app selected)", f.display());
+            String::new()
+        });
+        let uids = sys::parse_uids(&text);
+        match self.steer.set_uids(&uid_map(self.o.uid_mode, &uids)) {
+            Ok(()) => {
+                log!(
+                    "per-app selection ({}): {} uid(s) from {}",
+                    if self.o.uid_mode == UID_MODE_PROXY { "only these are proxied" } else { "these go direct" },
+                    uids.len(),
+                    f.display()
+                );
+                self.st.uid_count = uids.len();
+                self.uid_mtime = Some(mtime.unwrap_or(std::time::UNIX_EPOCH));
+            }
+            Err(e) => log_limited!("writing uid map: {}", e.msg()),
+        }
+    }
+
+    /// Work out which optional features are usable right now, write their bits to the config
+    /// map and tell the supervisor about every change (`feature` events: it applies the shell
+    /// fallback of a feature that is not active).
+    fn update_features(&mut self) {
+        let c = self.steer.choice.clone();
+        let mut bits = 0;
+        let mut st: BTreeMap<String, String> = BTreeMap::new();
+        let ready = |r: &Ready| match r {
+            Ready::Off => Some("off".to_string()),
+            Ready::Failed(e) => Some(format!("failed: {e}")),
+            Ready::Ok => None,
+        };
+        let uid = ready(&c.uid).unwrap_or_else(|| {
+            bits |= F_UID;
+            "active".into()
+        });
+        st.insert("uid".into(), uid);
+        let v6 = ready(&c.v6).unwrap_or_else(|| {
+            if !self.v6_routing {
+                "inactive: ip -6 rule / local ::/0 route could not be added".into()
+            } else if !sys::listening6(self.o.port).0 {
+                format!("inactive: the core does not listen on [::]:{} (TCP)", self.o.port)
+            } else {
+                bits |= F_V6;
+                "active".into()
+            }
+        });
+        st.insert("v6".into(), v6);
+        let shared = ready(&c.shared).unwrap_or_else(|| {
+            bits |= F_SHARED;
+            "active".into()
+        });
+        st.insert("shared".into(), shared);
+        if self.o.v6 && !self.o.shared.is_empty() {
+            let s6 = match &c.shared6 {
+                Ready::Ok if bits & F_V6 != 0 => "active".to_string(),
+                Ready::Ok => "inactive: IPv6 not active".into(),
+                Ready::Failed(e) => format!("failed: {e}"),
+                Ready::Off => "inactive: needs the hotspot and IPv6 features".into(),
+            };
+            st.insert("shared6".into(), s6);
+        }
+        if bits != self.features {
+            let mut cfg = self.o.bpf_config(self.st.lo_ifindex);
+            cfg.features = bits;
+            match self.steer.set_config(cfg) {
+                Ok(()) => self.features = bits,
+                Err(e) => log_limited!("writing config: {}", e.msg()),
+            }
+        }
+        for (k, v) in &st {
+            if self.st.features.get(k) != Some(v) {
+                log!("feature {k}: {v}");
+                let (state, msg) = v.split_once(": ").unwrap_or((v.as_str(), ""));
+                emit(self.o.json, json!({"event": "feature", "name": k, "state": state, "message": msg}));
+            }
+        }
+        self.st.features = st;
+    }
+
+    /// Attach/detach the downstream programs to follow the hotspot / USB tethering interfaces.
+    /// Returns the downstream names (taken out of the uplinks) and how many tc changes it made.
+    fn sync_downstream(&mut self, links: &[netlink::Link], default_ifaces: &[String]) -> (Vec<String>, usize) {
+        if self.steer.choice.dn.is_none() {
+            return (Vec::new(), 0);
+        }
+        let want: BTreeSet<String> = sys::pick_downstream(&self.o.shared, links, default_ifaces).into_iter().collect();
+        let have = self.steer.downstream_names();
+        let mut changes = 0;
+        for gone in have.difference(&want) {
+            changes += 1;
+            self.steer.detach_downstream(gone);
+        }
+        for new in want.difference(&have) {
+            let Some(l) = links.iter().find(|l| &l.name == new) else { continue };
+            changes += 1;
+            match self.steer.attach_downstream(&l.name, l.index, Kind::from_hwtype(l.hwtype)) {
+                Ok(()) => {
+                    self.dn_missing.remove(&l.name);
+                }
+                Err(e) => {
+                    log_limited!(
+                        "ERROR attaching hotspot program to {}: {} (its clients are NOT proxied; retrying)",
+                        l.name,
+                        e.msg()
+                    );
+                    if !self.dn_missing.contains_key(&l.name) {
+                        emit(
+                            self.o.json,
+                            json!({"event": "shared_error", "ifname": l.name, "code": e.code(), "message": e.msg()}),
+                        );
+                    }
+                    let since_unix = self.dn_missing.get(&l.name).map(|m| m.since_unix).unwrap_or_else(sys::now_unix);
+                    self.dn_missing.insert(
+                        l.name.clone(),
+                        MissingRec {
+                            since_unix,
+                            error: e.msg().to_string(),
+                            conflict: matches!(e, Fail::Conflict(_)),
+                            escalate: false,
+                        },
+                    );
+                }
+            }
+        }
+        let attached = self.steer.downstream_names();
+        self.dn_missing.retain(|k, _| want.contains(k) && !attached.contains(k));
+        if want != have {
+            emit(self.o.json, json!({"event": "shared", "ifaces": attached}));
+        }
+        (want.into_iter().collect(), changes)
     }
 
     /// In-process rebuild after a problem outlasted the retries: load the programs afresh (new
     /// aya objects, no remembered links), re-pin the maps, attach lo and every uplink again.
     fn rebuild(&mut self) -> Outcome {
         log!("rebuilding: loading the eBPF programs again and re-attaching everything ({})", self.problem());
-        let new = match Steer::new(self.o.bpf_config(self.st.lo_ifindex), &self.o.bypass_all(), self.o.tc_prio) {
+        let new = match Steer::new(
+            self.o.bpf_config(self.st.lo_ifindex),
+            &self.o.bypass_all(),
+            self.o.tc_prio,
+            self.o.wants(),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 log!("rebuild: loading failed ({}); keeping the current attachments", e.msg());
@@ -451,7 +767,11 @@ impl Runner {
             log!("rebuild: attaching lo failed ({}); retried on every resync", e.msg());
         }
         self.missing.clear();
+        self.dn_missing.clear();
         self.last_choice.clear();
+        // the new maps start empty: features (config bits) and uids are written again
+        self.features = u32::MAX;
+        self.uid_mtime = None;
         let mut out = self.resync();
         out.tc_changes += 1;
         out
@@ -462,6 +782,17 @@ impl Runner {
         self.st.lo_attached = self.steer.lo_ok();
         self.st.missing = self
             .missing
+            .iter()
+            .map(|(k, m)| sys::Missing {
+                ifname: k.clone(),
+                since_unix: m.since_unix,
+                error: m.error.clone(),
+                conflict: m.conflict,
+            })
+            .collect();
+        self.st.shared = self.steer.downstream_attached();
+        self.st.shared_missing = self
+            .dn_missing
             .iter()
             .map(|(k, m)| sys::Missing {
                 ifname: k.clone(),
@@ -535,6 +866,9 @@ impl Runner {
             Err(e) => return Err(Fail::Error(format!("adding local route: {e}"))),
         }
         self.st.route_installed = true;
+        let rules4 = n.rules4().unwrap_or_default();
+        let rules6 = if self.steer.choice.v6.ok() { n.rules6().ok() } else { None };
+        self.ensure_extra_routing(&mut n, &rules4, rules6.as_deref());
         self.save();
         Ok(())
     }
@@ -565,10 +899,20 @@ impl Runner {
         if let Err(e) = self.steer.set_local(&local) {
             log_limited!("updating local addresses: {}", e.msg());
         }
+        if self.steer.choice.v6.ok() {
+            match n.addrs6() {
+                Ok(a6) => {
+                    let local6: BTreeSet<Ipv6Addr> = a6.iter().map(|(_, a)| *a).collect();
+                    if let Err(e) = self.steer.set_local6(&local6) {
+                        log_limited!("updating local IPv6 addresses: {}", e.msg());
+                    }
+                }
+                Err(e) => log_limited!("resync: listing IPv6 addresses: {e}"),
+            }
+        }
+        self.load_uids();
         // keep our rule/route even if something flushed them
-        let rule_ok = rules
-            .iter()
-            .any(|r| r.prio == self.o.rule_pref && r.table == self.o.table && r.fwmark == self.o.steer_mark);
+        let rule_ok = RuleSpec::v4_lo(self.o.rule_pref, self.o.steer_mark, self.o.table).present_in(&rules);
         if !rule_ok {
             match n.add_rule(self.o.rule_pref, self.o.steer_mark, self.o.table) {
                 Ok(()) => log!("ip rule was missing, re-added"),
@@ -581,6 +925,11 @@ impl Runner {
                 Ok(()) => log!("local route was missing, re-added"),
                 Err(e) => log_limited!("local route is missing and re-adding it failed: {e}"),
             }
+        }
+
+        if self.st.rule_installed {
+            let rules6 = if self.steer.choice.v6.ok() { n.rules6().ok() } else { None };
+            self.ensure_extra_routing(&mut n, &rules, rules6.as_deref());
         }
 
         // The sysctls steered packets need on lo: if something reset them, steered packets fail
@@ -596,7 +945,11 @@ impl Runner {
         // lo ingress is re-attached here, every resync until it works
         out.tc_changes += self.steer.verify_kernel();
 
-        let want: BTreeSet<String> = sys::pick_ifaces(&self.o.ifaces, &links, &routes, &rules).into_iter().collect();
+        let dflt = sys::default_ifaces(&links, &routes, &rules);
+        let (downstream, dn_changes) = self.sync_downstream(&links, &dflt);
+        out.tc_changes += dn_changes;
+        let want: BTreeSet<String> =
+            sys::pick_uplinks(&self.o.ifaces, &links, &routes, &rules, &downstream).into_iter().collect();
         let sig = sys::default_network_signature(&links, &routes, &rules, &addrs);
         let choice = match &self.o.ifaces {
             IfaceMode::Auto => {
@@ -680,6 +1033,7 @@ impl Runner {
         } else {
             self.stale_since = None;
         }
+        self.update_features();
         let problem = self.problem();
         if problem != self.last_problem {
             if problem.is_empty() {
@@ -761,8 +1115,25 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
     let mut n = nl()?;
     let lo = lo_ifindex(&mut n)?;
     let bypass = o.bypass_all();
-    let steer = Steer::new(o.bpf_config(lo), &bypass, o.tc_prio)?;
-    log!("eBPF programs loaded and verified");
+    let steer = Steer::new(o.bpf_config(lo), &bypass, o.tc_prio, o.wants())?;
+    {
+        let c = &steer.choice;
+        log!(
+            "eBPF programs loaded and verified; attaching {} / {} / {}{}",
+            c.egress_eth,
+            c.egress_rawip,
+            c.lo,
+            c.dn.map(|(e, r)| format!(" / {e} / {r}")).unwrap_or_default()
+        );
+        for (name, r) in [("per-app selection", &c.uid), ("IPv6", &c.v6), ("hotspot/USB tethering", &c.shared)] {
+            if let Ready::Failed(e) = r {
+                log!("WARNING: {name} is OFF: its eBPF program was rejected ({e}); the rest of the data plane runs");
+            }
+        }
+        if let Ready::Failed(e) = &c.shared6 {
+            log!("WARNING: hotspot clients' IPv6 is not taken: program rejected ({e})");
+        }
+    }
     let st = State {
         version: VERSION.into(),
         pid: std::process::id(),
@@ -781,6 +1152,7 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         bypass: bypass.iter().map(|c| c.to_string()).collect(),
         lo_ifindex: lo,
         pin_dir: o.pin_dir.display().to_string(),
+        shared_patterns: o.shared.clone(),
         ..Default::default()
     };
     let mut r = Runner::new(o.clone(), st, steer);
@@ -829,7 +1201,10 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
     ready(Ok(&r.st));
     emit(
         o.json,
-        json!({"event": "ready", "pid": r.st.pid, "ifaces": r.steer.attached_names(), "missing": r.missing_json()}),
+        json!({
+            "event": "ready", "pid": r.st.pid, "ifaces": r.steer.attached_names(), "missing": r.missing_json(),
+            "shared": r.steer.downstream_names(), "features": r.st.features,
+        }),
     );
     if let LoopEnd::Stale(why) = event_loop(&mut r, first) {
         // Leave every filter, the rule and the route in place (working uplinks stay steered)
@@ -944,7 +1319,7 @@ fn event_loop(r: &mut Runner, first: Outcome) -> LoopEnd {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let sfd = unsafe { libc::signalfd(-1, &set, libc::SFD_CLOEXEC) };
-    let ev = match Nl::events() {
+    let ev = match Nl::events(r.o.v6) {
         Ok(e) => Some(e),
         Err(e) => {
             log!("WARNING: cannot watch netlink events ({e}); uplink changes are picked up every 15 s only");
@@ -1137,6 +1512,13 @@ fn down(o: &Opts) -> Result<(), Fail> {
         if let Ok(mut n) = Nl::open() {
             st.lo_ifindex = lo_ifindex(&mut n).unwrap_or(1);
         }
+        // no state file: also remove the optional rules/route a crashed run may have left
+        let (pref, mark, table) = (st.rule_pref, st.steer_mark, st.table);
+        st.extra_rules = [(libc::AF_INET, false), (libc::AF_INET6, true), (libc::AF_INET6, false)]
+            .iter()
+            .map(|&(f, iif_lo)| SavedRule { family: f as u8, pref, mark, table, iif_lo })
+            .collect();
+        st.route6_installed = true;
     }
     cleanup(&st, &o.run_dir);
     if o.json {
@@ -1152,6 +1534,7 @@ fn status(o: &Opts) -> i32 {
     let running = st.as_ref().is_some_and(|s| sys::pid_is_kited(s.pid));
     let port = st.as_ref().map(|s| s.port).unwrap_or(o.port);
     let (tcp_l, udp_l) = sys::listening(port);
+    let listener6 = sys::listening6(port);
     let pin_dir = st.as_ref().map(|s| PathBuf::from(&s.pin_dir)).unwrap_or_else(|| o.pin_dir.clone());
     let counters = if running { steer::read_stats(&pin_dir) } else { Err("not running".into()) };
     let rule = st.as_ref().and_then(|s| {
@@ -1165,10 +1548,16 @@ fn status(o: &Opts) -> i32 {
     let mut uplink_check = Vec::<serde_json::Value>::new();
     let mut missing = Vec::<serde_json::Value>::new();
     let mut lo_present: Option<bool> = None;
+    let mut shared_check = Vec::<serde_json::Value>::new();
     if let Ok(mut n) = Nl::open() {
         if let (Ok(l), Ok(r), Ok(ru)) = (n.links(), n.routes4(), n.rules4()) {
             let mode = st.as_ref().map(|s| IfaceMode::parse(&s.ifaces_mode)).unwrap_or(IfaceMode::Auto);
-            let want = sys::pick_ifaces(&mode, &l, &r, &ru);
+            let dn: Vec<String> = st
+                .as_ref()
+                .filter(|_| running)
+                .map(|s| sys::pick_downstream(&s.shared_patterns, &l, &sys::default_ifaces(&l, &r, &ru)))
+                .unwrap_or_default();
+            let want = sys::pick_uplinks(&mode, &l, &r, &ru, &dn);
             let rule = sys::android_default_rule(&ru, &r);
             net = json!({
                 "default_rule_pref": rule.map(|x| x.1),
@@ -1179,11 +1568,25 @@ fn status(o: &Opts) -> i32 {
                 })).collect::<Vec<_>>(),
             });
             if let Some(s) = st.as_ref().filter(|_| running) {
-                lo_present = steer::present(
-                    s.lo_ifindex,
-                    aya::programs::tc::TcAttachType::Ingress,
-                    kited_common::PROG_LO_INGRESS,
-                );
+                // either lo program (the IPv6 one when the IPv6 feature is ready)
+                lo_present = [kited_common::PROG_LO_INGRESS, kited_common::PROG_LO_INGRESS6]
+                    .iter()
+                    .map(|p| steer::present(s.lo_ifindex, aya::programs::tc::TcAttachType::Ingress, p))
+                    .reduce(|a, b| match (a, b) {
+                        (Some(x), Some(y)) => Some(x || y),
+                        _ => None,
+                    })
+                    .flatten();
+                for a in &s.shared {
+                    let now = l.iter().find(|x| x.name == a.ifname);
+                    let present =
+                        now.and_then(|x| steer::present(x.index, aya::programs::tc::TcAttachType::Ingress, &a.prog));
+                    shared_check.push(json!({
+                        "ifname": a.ifname, "prog": a.prog, "attached_ifindex": a.ifindex,
+                        "ifindex_now": now.map(|x| x.index), "filter_present": present,
+                        "ok": now.is_some_and(|x| x.index == a.ifindex) && present == Some(true),
+                    }));
+                }
                 for w in want.iter().filter(|w| !s.attached.iter().any(|a| &a.ifname == *w)) {
                     let rec = s.missing.iter().find(|m| &m.ifname == w);
                     missing.push(json!({
@@ -1197,12 +1600,9 @@ fn status(o: &Opts) -> i32 {
             if let Some(s) = st.as_ref().filter(|_| running) {
                 for a in &s.attached {
                     let now = l.iter().find(|x| x.name == a.ifname);
-                    let prog = match a.kind {
-                        Kind::Eth => kited_common::PROG_EGRESS_ETH,
-                        Kind::Rawip => kited_common::PROG_EGRESS_RAWIP,
-                    };
+                    let prog = a.egress_prog();
                     let present =
-                        now.and_then(|x| steer::present(x.index, aya::programs::tc::TcAttachType::Egress, prog));
+                        now.and_then(|x| steer::present(x.index, aya::programs::tc::TcAttachType::Egress, &prog));
                     uplink_check.push(json!({
                         "ifname": a.ifname,
                         "attached_ifindex": a.ifindex,
@@ -1236,6 +1636,11 @@ fn status(o: &Opts) -> i32 {
         "healthy": running && missing.is_empty() && lo_present != Some(false)
             && uplink_check.iter().all(|c| c["ok"].as_bool() == Some(true)),
         "default_network": st.as_ref().filter(|_| running).map(|s| s.default_network.clone()),
+        "features": st.as_ref().filter(|_| running).map(|s| s.features.clone()),
+        "shared": shared_check,
+        "shared_missing": st.as_ref().filter(|_| running).map(|s| s.shared_missing.clone()).unwrap_or_default(),
+        "uid_count": st.as_ref().filter(|_| running).map(|s| s.uid_count),
+        "listener6": {"tcp": listener6.0, "udp": listener6.1},
         "sysctls": sysctls,
         "counters": counters.as_ref().ok(),
         "counters_error": counters.as_ref().err(),
@@ -1256,9 +1661,46 @@ fn status(o: &Opts) -> i32 {
                 "  pid {}  proxy {}:{}  core-mark {:#x}  steer-mark {:#x}  table {}",
                 s.pid, s.proxy_ip, s.port, s.core_mark, s.steer_mark, s.table
             );
-            let ifs: Vec<String> =
-                s.attached.iter().map(|a| format!("{} ({:?}, prio {})", a.ifname, a.kind, a.prio)).collect();
+            let ifs: Vec<String> = s
+                .attached
+                .iter()
+                .map(|a| format!("{} ({:?}, prio {}, {})", a.ifname, a.kind, a.prio, a.egress_prog()))
+                .collect();
             println!("  uplinks: {}", if ifs.is_empty() { "none".into() } else { ifs.join(", ") });
+            for (k, v) in &s.features {
+                let name = match k.as_str() {
+                    "uid" => "per-app selection",
+                    "v6" => "IPv6",
+                    "shared" => "hotspot/USB tethering",
+                    "shared6" => "hotspot clients' IPv6",
+                    _ => k,
+                };
+                println!("  feature {name}: {v}");
+            }
+            if s.features.get("uid").is_some_and(|v| v == "active") {
+                println!("  per-app uids: {}", s.uid_count);
+            }
+            if !s.shared_patterns.is_empty() {
+                let d: Vec<String> = shared_check
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} ({}){}",
+                            c["ifname"].as_str().unwrap_or("?"),
+                            c["prog"].as_str().unwrap_or("?"),
+                            if c["ok"].as_bool() == Some(true) { "" } else { "  <-- STALE" }
+                        )
+                    })
+                    .collect();
+                println!(
+                    "  hotspot/USB interfaces ({}): {}",
+                    s.shared_patterns.join(" "),
+                    if d.is_empty() { "none up".into() } else { d.join(", ") }
+                );
+                for m in &s.shared_missing {
+                    println!("  downstream {}: wanted but NOT attached ({})  <-- STALE", m.ifname, m.error);
+                }
+            }
             println!("  ip rule present: {}", rule.map(|b| b.to_string()).unwrap_or("?".into()));
             if lo_present == Some(false) {
                 println!("  lo ingress filter: MISSING (steered packets cannot reach the core)  <-- STALE");
@@ -1297,7 +1739,7 @@ fn status(o: &Opts) -> i32 {
         } else if st.is_some() {
             println!("  stale state file from a crashed run: run 'kited-ebpf down'");
         }
-        println!("  listener on {port}: tcp={tcp_l} udp={udp_l}");
+        println!("  listener on {port}: tcp={tcp_l} udp={udp_l} (IPv6: tcp={} udp={})", listener6.0, listener6.1);
         match &counters {
             Ok(c) => {
                 for (k, v) in c {
@@ -1332,8 +1774,33 @@ fn probe(o: &Opts) -> i32 {
     let root = unsafe { libc::geteuid() } == 0;
     add("root", root, true, format!("euid {}", unsafe { libc::geteuid() }), exit::PERMISSION);
     add("bpffs", Path::new("/sys/fs/bpf").is_dir(), false, "/sys/fs/bpf (needed for status counters)".into(), 0);
+    if sys::lpm_risk(&rel) {
+        add(
+            "lpm_kernel",
+            false,
+            false,
+            format!("kernel {rel} is in 6.6.0-6.6.46: LPM map updates may fault on UBSAN/FORTIFY builds (KITED_BYPASS is an LPM trie)"),
+            0,
+        );
+    }
     match steer::load() {
-        Ok(_) => add("bpf_load", true, true, "3 tc programs loaded and passed the verifier".into(), 0),
+        Ok((_, res)) => {
+            add("bpf_load", true, true, "base tc programs loaded and passed the verifier".into(), 0);
+            let all = steer::Wants { uid: true, v6: true, shared: true };
+            let c = steer::choose(all, &res);
+            for (name, r, what) in [
+                ("feature_uid", &c.uid, "per-app selection"),
+                ("feature_v6", &c.v6, "IPv6"),
+                ("feature_shared", &c.shared, "hotspot/USB tethering"),
+                ("feature_shared6", &c.shared6, "hotspot clients' IPv6"),
+            ] {
+                let (ok, d) = match r {
+                    Ready::Failed(e) => (false, format!("{what}: program rejected ({e})")),
+                    _ => (true, format!("{what}: programs loaded")),
+                };
+                add(name, ok, false, d, 0);
+            }
+        }
         Err(e) => {
             let code = e.code();
             add(
@@ -1375,6 +1842,10 @@ fn probe(o: &Opts) -> i32 {
     }
     let (t, u) = sys::listening(o.port);
     add("listener", t, false, format!("port {}: tcp={t} udp={u}", o.port), 0);
+    if o.v6 {
+        let (t6, u6) = sys::listening6(o.port);
+        add("listener6", t6, false, format!("[::]:{}: tcp={t6} udp={u6} (IPv6 needs it)", o.port), 0);
+    }
     if let Ok(mut n) = Nl::open() {
         if let (Ok(l), Ok(r), Ok(ru)) = (n.links(), n.routes4(), n.rules4()) {
             let ifs = sys::pick_ifaces(&o.ifaces, &l, &r, &ru);
