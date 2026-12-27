@@ -3,6 +3,7 @@
 //! (scripts/ebpf.sh) starts, supervises and stops it. See README.md for the interface contract
 //! (commands, flags, JSON, exit codes) and ebpf/src/main.rs for the kernel side.
 mod cidr;
+mod fake6;
 mod netlink;
 mod steer;
 mod sys;
@@ -19,9 +20,10 @@ use kited_common::{
 use serde_json::json;
 
 use crate::cidr::Cidr4;
+use crate::fake6::{FAKE6_IFNAME, FAKE6_METRIC};
 use crate::netlink::{Nl, RuleSpec};
 use crate::steer::{Kind, Ready, Steer, Wants};
-use crate::sys::{IfaceMode, SavedRule, State};
+use crate::sys::{Fake6Saved, IfaceMode, SavedRule, State};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -184,7 +186,11 @@ up options:
                       changes (checked on every resync and on SIGHUP)
   --v6                IPv6 too (needs the core listening on [::]:PORT; uid 1000/1001/1029 stay
                       direct; 464XLAT translations are left alone)
-  --fake6 ADDR        IPV6_FAKE source address: never let it leave unsteered (with --v6)
+  --fake6 ADDR        IPV6_FAKE (with --v6): create the dummy link concord6 with ADDR/128 and, in
+                      the routing table of every uplink network without real global IPv6, add
+                      `default dev concord6 src ADDR metric 4096`; apps' IPv6 sent there is
+                      steered at concord6 egress, the rest dies in the dummy (fake6_drop).
+                      Removed again on exit / down. Real interfaces are never touched
   --shared-ifaces P   hotspot / USB tethering: take clients' TCP/UDP at the ingress of interfaces
                       matching P (HOTSPOT_IFACES patterns, `ap+` = prefix; space or comma separated)
   --daemon            fork into the background once ready (log to --log)
@@ -441,6 +447,9 @@ fn cleanup(st: &State, run_dir: &Path) {
         if st.route6_installed && n.del_local_route6(st.table, st.lo_ifindex).is_ok() {
             log!("removed local ::/0 route from table {}", st.table);
         }
+        if let Some(f) = &st.fake6 {
+            undo_fake6(&mut n, f);
+        }
         // The clsact qdisc on lo stays even when we added it: other programs may have attached
         // filters to it since, and deleting the qdisc would drop theirs too. An empty clsact
         // costs nothing.
@@ -459,6 +468,38 @@ fn cleanup(st: &State, run_dir: &Path) {
         let _ = std::fs::remove_dir(d);
     }
     State::remove(run_dir);
+}
+
+/// Remove what `f` records for fake IPv6 (routes, then the dummy link or the address).
+fn undo_fake6(n: &mut Nl, f: &Fake6Saved) {
+    let Ok(links) = n.links() else {
+        log!("fake IPv6 cleanup: cannot list links");
+        return;
+    };
+    for u in fake6::cleanup_plan(f, &links) {
+        let r = match &u {
+            fake6::Undo::Route { table, oif, metric } => n.del_route6_dev(*table, *oif, *metric),
+            fake6::Undo::Addr { ifindex, addr } => n.del_addr6(*ifindex, *addr),
+            fake6::Undo::Link { ifindex } => n.del_link(*ifindex),
+        };
+        match (r, &u) {
+            (Ok(()), fake6::Undo::Link { .. }) => log!("removed fake IPv6 dummy link {}", f.ifname),
+            (Ok(()), _) => log!("removed fake IPv6 {u:?}"),
+            // already gone (a route netd flushed with its table, the link deleted by someone)
+            (Err(e), _) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT) | Some(libc::ENODEV)) => {}
+            (Err(e), _) => log!("fake IPv6 cleanup: {u:?}: {e}"),
+        }
+    }
+}
+
+/// Write one IPv6 sysctl of kited's own dummy link (never of another interface).
+fn fake6_sysctl(key: &str, want: &str) {
+    let path = format!("/proc/sys/net/ipv6/conf/{FAKE6_IFNAME}/{key}");
+    if sys::read_sysctl(&path).is_some_and(|v| v != want) {
+        if let Err(e) = sys::write_sysctl(&path, want) {
+            log_limited!("setting {path}: {e}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- up
@@ -505,6 +546,12 @@ struct Runner {
     dn_missing: BTreeMap<String, MissingRec>,
     /// the IPv6 rule(s) and `local ::/0` route are in place
     v6_routing: bool,
+    /// IPV6_FAKE: ifindex of the dummy link while it is ready (up, fake address on it)
+    fake6_idx: Option<u32>,
+    /// IPV6_FAKE: why the dummy link is not ready (reported as feature fake6 "failed")
+    fake6_err: Option<String>,
+    /// the dummy link cannot be created at all (no CONFIG_DUMMY): not retried
+    fake6_perm: bool,
 }
 
 impl Runner {
@@ -523,6 +570,9 @@ impl Runner {
             uid_mtime: None,
             dn_missing: BTreeMap::new(),
             v6_routing: false,
+            fake6_idx: None,
+            fake6_err: None,
+            fake6_perm: false,
         }
     }
 
@@ -625,10 +675,10 @@ impl Runner {
         }
     }
 
-    /// Work out which optional features are usable right now, write their bits to the config
-    /// map and tell the supervisor about every change (`feature` events: it applies the shell
-    /// fallback of a feature that is not active).
-    fn update_features(&mut self) {
+    /// Work out which optional features are usable right now: their config bits and one state
+    /// line per feature (`publish_features` writes the bits and tells the supervisor about every
+    /// change with `feature` events: it applies the shell fallback of a feature that is not active).
+    fn compute_features(&self) -> (u32, BTreeMap<String, String>) {
         let c = self.steer.choice.clone();
         let mut bits = 0;
         let mut st: BTreeMap<String, String> = BTreeMap::new();
@@ -667,6 +717,11 @@ impl Runner {
             };
             st.insert("shared6".into(), s6);
         }
+        (bits, st)
+    }
+
+    /// Write the feature bits to the config map and emit a `feature` event for every change.
+    fn publish_features(&mut self, bits: u32, st: BTreeMap<String, String>) {
         if bits != self.features {
             let mut cfg = self.o.bpf_config(self.st.lo_ifindex);
             cfg.features = bits;
@@ -683,6 +738,191 @@ impl Runner {
             }
         }
         self.st.features = st;
+    }
+
+    /// IPV6_FAKE: the fake source address when the feature is wanted and kited's IPv6 programs
+    /// loaded (without them nothing could steer what goes into the dummy link).
+    fn fake6_wanted(&self) -> Option<Ipv6Addr> {
+        self.o.fake6.filter(|_| self.o.v6 && self.steer.choice.v6.ok())
+    }
+
+    /// IPV6_FAKE: make sure the dummy link exists, is up and carries the fake address. Recorded in
+    /// the state before it is created, so a crash in between still gets it removed.
+    fn ensure_fake6_link(&mut self, n: &mut Nl) {
+        let Some(fake) = self.fake6_wanted() else {
+            self.fake6_idx = None;
+            return;
+        };
+        if self.fake6_perm {
+            return;
+        }
+        let links = match n.links() {
+            Ok(l) => l,
+            Err(e) => {
+                log_limited!("fake IPv6: listing links: {e} (retrying)");
+                return;
+            }
+        };
+        let mut link = links.iter().find(|l| l.name == FAKE6_IFNAME).cloned();
+        if link.is_none() {
+            self.st.fake6 = Some(Fake6Saved {
+                ifname: FAKE6_IFNAME.into(),
+                addr: fake.to_string(),
+                link_created: true,
+                metric: FAKE6_METRIC,
+                ..Default::default()
+            });
+            self.save();
+            match n.add_dummy_link(FAKE6_IFNAME) {
+                Ok(()) => log!("fake IPv6: created dummy link {FAKE6_IFNAME}"),
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) => {
+                    let perm = fake6::permanent_link_error(&e);
+                    let hint = if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                        " (kernel without dummy interface support, CONFIG_DUMMY)"
+                    } else {
+                        ""
+                    };
+                    let msg = format!("cannot create the dummy link {FAKE6_IFNAME}: {e}{hint}");
+                    log_limited!("fake IPv6 OFF: {msg}{}", if perm { "; not retried" } else { "; retrying" });
+                    self.fake6_err = Some(msg);
+                    self.fake6_perm = perm;
+                    self.fake6_idx = None;
+                    self.st.fake6 = None;
+                    self.save();
+                    return;
+                }
+            }
+            link = n.links().ok().and_then(|l| l.into_iter().find(|l| l.name == FAKE6_IFNAME));
+        }
+        let Some(l) = link else {
+            self.fake6_err = Some(format!("dummy link {FAKE6_IFNAME} not found after creating it"));
+            self.fake6_idx = None;
+            return;
+        };
+        // our own link only: IPv6 on, no router advertisements, no DAD
+        fake6_sysctl("disable_ipv6", "0");
+        fake6_sysctl("accept_ra", "0");
+        fake6_sysctl("accept_dad", "0");
+        if !l.up {
+            if let Err(e) = n.set_link_up(l.index) {
+                log_limited!("fake IPv6: setting {FAKE6_IFNAME} up: {e}");
+            }
+        }
+        let has_addr = n.addrs6().map(|a| a.iter().any(|(i, x)| *i == l.index && *x == fake)).unwrap_or(false);
+        if !has_addr {
+            match n.add_addr6(l.index, fake) {
+                Ok(()) => log!("fake IPv6: {fake}/128 on {FAKE6_IFNAME} (nodad)"),
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) => {
+                    let msg = format!("cannot add {fake}/128 to {FAKE6_IFNAME}: {e}");
+                    log_limited!("fake IPv6 OFF: {msg}; retrying");
+                    self.fake6_err = Some(msg);
+                    self.fake6_idx = None;
+                    return;
+                }
+            }
+        }
+        self.fake6_err = None;
+        self.fake6_idx = Some(l.index);
+        let rec = self.st.fake6.get_or_insert_with(Fake6Saved::default);
+        rec.ifname = FAKE6_IFNAME.into();
+        rec.ifindex = l.index;
+        rec.addr = fake.to_string();
+        rec.link_created = true;
+        rec.metric = FAKE6_METRIC;
+    }
+
+    /// IPV6_FAKE: converge the fake default routes to the networks without real IPv6 (none while
+    /// kited's IPv6 is not active). Returns the feature state ("fake6"), None when not configured.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_fake6_routes(
+        &mut self,
+        n: &mut Nl,
+        v6_active: bool,
+        links: &[netlink::Link],
+        routes4: &[netlink::Route],
+        rules4: &[netlink::Rule],
+        uplinks: &BTreeSet<String>,
+    ) -> Option<String> {
+        if self.o.fake6.is_none() || !self.o.v6 {
+            return None;
+        }
+        let Some(fake) = self.fake6_wanted() else {
+            return Some("inactive: IPv6 programs not loaded".into());
+        };
+        let Some(idx) = self.fake6_idx else {
+            return Some(match &self.fake6_err {
+                Some(e) => format!("failed: {e}"),
+                None => "inactive: dummy link not ready".into(),
+            });
+        };
+        let (routes6, addrs6) = match (n.routes6(), n.addrs6()) {
+            (Ok(r), Ok(a)) => (r, a),
+            (r, a) => {
+                let e = r.err().or(a.err()).map(|e| e.to_string()).unwrap_or_default();
+                log_limited!("fake IPv6: netlink dump failed ({e}); retrying");
+                return self.st.features.get("fake6").cloned();
+            }
+        };
+        let want = if v6_active {
+            fake6::wanted_tables(links, routes4, &routes6, &addrs6, rules4, uplinks, Some(idx), &fake, self.o.table)
+        } else {
+            BTreeSet::new()
+        };
+        let mut have = fake6::present_tables(&routes6, idx);
+        let before = have.clone();
+        for t in before.difference(&want) {
+            match n.del_route6_dev(*t, idx, FAKE6_METRIC) {
+                Ok(()) => {
+                    have.remove(t);
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) => {
+                    have.remove(t);
+                }
+                Err(e) => log_limited!("fake IPv6: removing the default route from table {t}: {e}"),
+            }
+        }
+        for t in want.difference(&before) {
+            match n.add_route6_dev(*t, idx, fake, FAKE6_METRIC) {
+                Ok(()) => {
+                    have.insert(*t);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                    have.insert(*t);
+                }
+                Err(e) => log_limited!("fake IPv6: adding the default route to table {t}: {e} (retrying)"),
+            }
+        }
+        if have != before
+            || self.st.fake6.as_ref().is_some_and(|f| f.tables.iter().copied().collect::<BTreeSet<_>>() != have)
+        {
+            let names: Vec<String> = have
+                .iter()
+                .map(|t| {
+                    let ifs: BTreeSet<&str> = routes4
+                        .iter()
+                        .filter(|r| r.table == *t && r.dst_len == 0)
+                        .filter_map(|r| {
+                            r.oif.and_then(|i| links.iter().find(|l| l.index == i)).map(|l| l.name.as_str())
+                        })
+                        .collect();
+                    format!("{t} ({})", ifs.into_iter().collect::<Vec<_>>().join(","))
+                })
+                .collect();
+            log!(
+                "fake IPv6 default route (dev {FAKE6_IFNAME} src {fake}) in: {}",
+                if names.is_empty() {
+                    "no table (every network has IPv6, or none is up)".into()
+                } else {
+                    names.join(", ")
+                }
+            );
+        }
+        if let Some(f) = self.st.fake6.as_mut() {
+            f.tables = have.into_iter().collect();
+        }
+        Some(if v6_active { "active".into() } else { "inactive: IPv6 not active".into() })
     }
 
     /// Attach/detach the downstream programs to follow the hotspot / USB tethering interfaces.
@@ -884,6 +1124,8 @@ impl Runner {
                 return out;
             }
         };
+        // fake IPv6: the dummy link first, so the dumps below already see it
+        self.ensure_fake6_link(&mut n);
         let (links, routes, rules, addrs) = match (n.links(), n.routes4(), n.rules4(), n.addrs4()) {
             (Ok(l), Ok(rt), Ok(ru), Ok(ad)) => (l, rt, ru, ad),
             (l, rt, ru, ad) => {
@@ -948,8 +1190,14 @@ impl Runner {
         let dflt = sys::default_ifaces(&links, &routes, &rules);
         let (downstream, dn_changes) = self.sync_downstream(&links, &dflt);
         out.tc_changes += dn_changes;
-        let want: BTreeSet<String> =
+        let mut want: BTreeSet<String> =
             sys::pick_uplinks(&self.o.ifaces, &links, &routes, &rules, &downstream).into_iter().collect();
+        // the uplinks proper (fake IPv6 routes go to their networks' tables)
+        let uplinks = want.clone();
+        // kited's own dummy link gets the uplink program too (apps' fake-source IPv6 leaves there)
+        if self.fake6_idx.is_some_and(|i| links.iter().any(|l| l.index == i && l.name == FAKE6_IFNAME)) {
+            want.insert(FAKE6_IFNAME.to_string());
+        }
         let sig = sys::default_network_signature(&links, &routes, &rules, &addrs);
         let choice = match &self.o.ifaces {
             IfaceMode::Auto => {
@@ -1033,7 +1281,11 @@ impl Runner {
         } else {
             self.stale_since = None;
         }
-        self.update_features();
+        let (bits, mut feats) = self.compute_features();
+        if let Some(f) = self.sync_fake6_routes(&mut n, bits & F_V6 != 0, &links, &routes, &rules, &uplinks) {
+            feats.insert("fake6".into(), f);
+        }
+        self.publish_features(bits, feats);
         let problem = self.problem();
         if problem != self.last_problem {
             if problem.is_empty() {
@@ -1098,8 +1350,8 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         log!("cleaning up after a previous run that did not exit cleanly (pid {})", old.pid);
         cleanup(&old, &o.run_dir);
     } else {
-        // filters left by a run whose state file is gone
-        cleanup(&State::default(), &o.run_dir);
+        // filters (and the fake IPv6 dummy link) left by a run whose state file is gone
+        cleanup(&State { fake6: Some(fake6::orphan_record()), ..Default::default() }, &o.run_dir);
     }
     let (tcp_l, udp_l) = sys::listening(o.port);
     if !tcp_l && !o.allow_no_listener {
@@ -1519,6 +1771,7 @@ fn down(o: &Opts) -> Result<(), Fail> {
             .map(|&(f, iif_lo)| SavedRule { family: f as u8, pref, mark, table, iif_lo })
             .collect();
         st.route6_installed = true;
+        st.fake6 = Some(fake6::orphan_record());
     }
     cleanup(&st, &o.run_dir);
     if o.json {
@@ -1557,7 +1810,12 @@ fn status(o: &Opts) -> i32 {
                 .filter(|_| running)
                 .map(|s| sys::pick_downstream(&s.shared_patterns, &l, &sys::default_ifaces(&l, &r, &ru)))
                 .unwrap_or_default();
-            let want = sys::pick_uplinks(&mode, &l, &r, &ru, &dn);
+            let mut want = sys::pick_uplinks(&mode, &l, &r, &ru, &dn);
+            if st.as_ref().filter(|_| running).is_some_and(|s| s.fake6.is_some())
+                && l.iter().any(|x| x.name == FAKE6_IFNAME)
+            {
+                want.push(FAKE6_IFNAME.to_string());
+            }
             let rule = sys::android_default_rule(&ru, &r);
             net = json!({
                 "default_rule_pref": rule.map(|x| x.1),
@@ -1640,6 +1898,7 @@ fn status(o: &Opts) -> i32 {
         "shared": shared_check,
         "shared_missing": st.as_ref().filter(|_| running).map(|s| s.shared_missing.clone()).unwrap_or_default(),
         "uid_count": st.as_ref().filter(|_| running).map(|s| s.uid_count),
+        "fake6": st.as_ref().filter(|_| running).and_then(|s| s.fake6.clone()),
         "listener6": {"tcp": listener6.0, "udp": listener6.1},
         "sysctls": sysctls,
         "counters": counters.as_ref().ok(),
@@ -1673,9 +1932,16 @@ fn status(o: &Opts) -> i32 {
                     "v6" => "IPv6",
                     "shared" => "hotspot/USB tethering",
                     "shared6" => "hotspot clients' IPv6",
+                    "fake6" => "fake IPv6",
                     _ => k,
                 };
                 println!("  feature {name}: {v}");
+            }
+            if let Some(f) = &s.fake6 {
+                println!(
+                    "  fake IPv6: {}#{} {} default route in table(s) {:?} (metric {})",
+                    f.ifname, f.ifindex, f.addr, f.tables, f.metric
+                );
             }
             if s.features.get("uid").is_some_and(|v| v == "active") {
                 println!("  per-app uids: {}", s.uid_count);
@@ -1834,6 +2100,27 @@ fn probe(o: &Opts) -> i32 {
             Some(Err(e)) => add("clsact_lo", false, true, e.msg().to_string(), exit::UNSUPPORTED),
             None => add("clsact_lo", false, true, "no lo".into(), exit::UNSUPPORTED),
         }
+    }
+    if o.fake6.is_some() && o.v6 && root {
+        // IPV6_FAKE needs a dummy link: create a throw-away one and delete it again
+        const PROBE_IF: &str = "kitedprobe6";
+        let r = Nl::open().and_then(|mut n| {
+            let added = n.add_dummy_link(PROBE_IF);
+            if let Some(l) = n.links().ok().and_then(|ls| ls.into_iter().find(|l| l.name == PROBE_IF)) {
+                let _ = n.del_link(l.index);
+            }
+            added.or_else(|e| if e.raw_os_error() == Some(libc::EEXIST) { Ok(()) } else { Err(e) })
+        });
+        add(
+            "dummy_link",
+            r.is_ok(),
+            false,
+            match &r {
+                Ok(()) => "dummy links can be created (fake IPv6)".into(),
+                Err(e) => format!("cannot create a dummy link: {e} (fake IPv6 stays off; CONFIG_DUMMY?)"),
+            },
+            0,
+        );
     }
     for p in
         [sys::SYSCTL_LO_ACCEPT_LOCAL, sys::SYSCTL_LO_RP_FILTER, sys::SYSCTL_ALL_RP_FILTER, sys::SYSCTL_FWMARK_ACCEPT]

@@ -78,6 +78,24 @@ pub struct State {
     /// Number of uids in the per-app map (excluding the fixed IPv6 system uids).
     #[serde(default)]
     pub uid_count: usize,
+    /// IPV6_FAKE: the dummy link, its address and the default routes kited added (removed by
+    /// `down` / the next run's crash cleanup).
+    #[serde(default)]
+    pub fake6: Option<Fake6Saved>,
+}
+
+/// What kited added for fake IPv6 (see `fake6.rs`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fake6Saved {
+    pub ifname: String,
+    /// ifindex when kited last saw the link (0 = not known)
+    pub ifindex: u32,
+    pub addr: String,
+    /// kited created the link (it is deleted on cleanup; otherwise only routes and address go)
+    pub link_created: bool,
+    /// tables holding kited's `default dev <ifname> src <addr> metric <metric>` route
+    pub tables: Vec<u32>,
+    pub metric: u32,
 }
 
 /// A fwmark rule kited added (see `netlink::RuleSpec`).
@@ -273,13 +291,14 @@ impl IfaceMode {
 }
 
 /// Interface names never used as uplinks in auto mode: loopback, VPN tunnels, IMS (VoLTE),
-/// dummies, tethering downstreams and the Qualcomm modem base devices (they carry the rmnet_data*
-/// traffic MAP-encapsulated, never plain IP). clat's `v4-*` interface (464XLAT on IPv6-only mobile
+/// dummies (kited's own fake IPv6 link concord6 included: it is attached explicitly, only while
+/// it is kited's), tethering downstreams and the Qualcomm modem base devices (they carry the
+/// rmnet_data* traffic MAP-encapsulated, never plain IP). clat's `v4-*` interface (464XLAT on IPv6-only mobile
 /// networks) IS an uplink: there the IPv4 default route points at it.
 pub fn auto_excluded(name: &str) -> bool {
     const P: &[&str] =
         &["lo", "tun", "ims", "dummy", "ap", "swlan", "rndis", "ncm", "bt-pan", "p2p", "ifb", "rmnet_ipa", "rmnet_mhi"];
-    P.iter().any(|p| name.starts_with(p))
+    name == crate::fake6::FAKE6_IFNAME || P.iter().any(|p| name.starts_with(p))
 }
 
 /// Link types an uplink program can handle: ARPHRD_ETHER (14-byte MAC header) and the ones whose
@@ -401,7 +420,7 @@ mod tests {
         Rule { prio, table, fwmark, fwmask, iif: iif.map(String::from), action: 1, ..Default::default() }
     }
     fn dflt(table: u32, oif: u32) -> Route {
-        Route { table, dst: None, dst_len: 0, rtype: RTN_UNICAST, oif: Some(oif) }
+        Route { table, dst_len: 0, rtype: RTN_UNICAST, oif: Some(oif), ..Default::default() }
     }
 
     #[test]
@@ -458,7 +477,7 @@ mod tests {
         assert_eq!(default_ifaces(&links, &routes, &rules), vec!["v4-rmnet_data0"]);
         assert_eq!(crate::steer::Kind::from_hwtype(65534), crate::steer::Kind::Rawip);
         assert!(!auto_excluded("v4-rmnet_data0"));
-        for n in ["lo", "tun0", "ims0", "dummy0", "ap0", "swlan0", "rndis0", "ncm0", "bt-pan", "p2p0"] {
+        for n in ["lo", "tun0", "ims0", "dummy0", "ap0", "swlan0", "rndis0", "ncm0", "bt-pan", "p2p0", "concord6"] {
             assert!(auto_excluded(n), "{n}");
         }
     }
@@ -550,10 +569,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kited-test-{}", std::process::id()));
         let mut s = State { pid: 42, table: 2026, ..Default::default() };
         s.sysctl_saved.insert(SYSCTL_LO_ACCEPT_LOCAL.into(), "0".into());
+        s.fake6 = Some(Fake6Saved {
+            ifname: "concord6".into(),
+            ifindex: 77,
+            addr: "2001:db8:c0c0::1".into(),
+            link_created: true,
+            tables: vec![1020, 1030],
+            metric: 4096,
+        });
         s.save(&dir).unwrap();
         let l = State::load(&dir).unwrap();
         assert_eq!(l.pid, 42);
         assert_eq!(l.sysctl_saved.get(SYSCTL_LO_ACCEPT_LOCAL).unwrap(), "0");
+        assert_eq!(l.fake6, s.fake6);
+        // a state file written by r8-fix28 (no fake6 key) still loads
+        fs::write(State::path(&dir), r#"{"version":"0.1.0","pid":7,"started_unix":0,"proxy_ip":"127.0.0.1","port":7893,"core_mark":0,"steer_mark":0,"table":2026,"rule_pref":7990,"tc_prio":1,"ifaces_mode":"auto","tcp":true,"udp":true,"skip_dns":true,"bypass":[],"lo_ifindex":1,"lo_clsact_created":false,"rule_installed":true,"route_installed":true,"sysctl_saved":{},"pin_dir":"","pinned":false,"attached":[]}"#).unwrap();
+        let old = State::load(&dir).unwrap();
+        assert_eq!(old.pid, 7);
+        assert!(old.fake6.is_none());
         State::remove(&dir);
         assert!(State::load(&dir).is_none());
         let _ = fs::remove_dir(&dir);

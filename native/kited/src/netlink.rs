@@ -1,6 +1,7 @@
 //! Minimal synchronous rtnetlink: dump links/addresses/routes/rules, add/delete the fwmark rule
-//! and the `local 0.0.0.0/0 dev lo` route, list the tc filters on a clsact hook, and an event
-//! socket for link/address/route/rule/tc changes. (Attaching tc filters and adding the clsact
+//! and the `local 0.0.0.0/0 dev lo` route, list the tc filters on a clsact hook, create/delete the
+//! fake IPv6 dummy link with its address and per-network default routes, and an event socket for
+//! link/address/route/rule/tc changes. (Attaching tc filters and adding the clsact
 //! qdisc go through aya's own netlink code.)
 use std::io;
 use std::mem::size_of;
@@ -18,7 +19,11 @@ const NLM_F_DUMP: u16 = 0x300;
 /// The dump was interrupted by a change (inconsistent snapshot): treat it as failed and retry.
 const NLM_F_DUMP_INTR: u16 = 0x10;
 
+const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
+const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
@@ -29,10 +34,19 @@ const RTM_GETRULE: u16 = 34;
 const RTM_GETTFILTER: u16 = 46;
 
 const IFLA_IFNAME: u16 = 3;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_INFO_KIND: u16 = 1;
+/// rtattr type flag of a nested attribute (strict kernels require it on IFLA_LINKINFO)
+const NLA_F_NESTED: u16 = 0x8000;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
+const IFA_FLAGS: u16 = 8;
+/// no duplicate address detection: the address is usable (and a valid prefsrc) at once
+pub const IFA_F_NODAD: u32 = 0x02;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
+const RTA_PRIORITY: u16 = 6;
+const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
 const FRA_IIFNAME: u16 = 3;
 const FRA_PRIORITY: u16 = 6;
@@ -78,13 +92,17 @@ pub struct Link {
     pub up: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Route {
     pub table: u32,
     pub dst: Option<Ipv4Addr>,
     pub dst_len: u8,
     pub rtype: u8,
     pub oif: Option<u32>,
+    /// RTA_PRIORITY (metric); 0 when absent
+    pub metric: u32,
+    /// RTA_PREFSRC of an IPv6 route (`src` in `ip -6 route`)
+    pub prefsrc6: Option<Ipv6Addr>,
 }
 
 /// One entry of a tc filter dump on a clsact hook.
@@ -471,11 +489,13 @@ impl Nl {
             if p.len() < 12 || p[0] != libc::AF_INET6 as u8 {
                 continue;
             }
-            let mut r = Route { table: p[4] as u32, dst: None, dst_len: p[1], rtype: p[7], oif: None };
+            let mut r = Route { table: p[4] as u32, dst_len: p[1], rtype: p[7], ..Default::default() };
             for (t, d) in attrs(&p[12..]) {
                 match t {
                     RTA_TABLE => r.table = u32_of(d).unwrap_or(r.table),
                     RTA_OIF => r.oif = u32_of(d),
+                    RTA_PRIORITY => r.metric = u32_of(d).unwrap_or(0),
+                    RTA_PREFSRC => r.prefsrc6 = ip6_of(d),
                     _ => {}
                 }
             }
@@ -493,11 +513,12 @@ impl Nl {
             if p.len() < 12 || p[0] != libc::AF_INET as u8 {
                 continue;
             }
-            let mut r = Route { table: p[4] as u32, dst: None, dst_len: p[1], rtype: p[7], oif: None };
+            let mut r = Route { table: p[4] as u32, dst_len: p[1], rtype: p[7], ..Default::default() };
             for (t, d) in attrs(&p[12..]) {
                 match t {
                     RTA_TABLE => r.table = u32_of(d).unwrap_or(r.table),
                     RTA_OIF => r.oif = u32_of(d),
+                    RTA_PRIORITY => r.metric = u32_of(d).unwrap_or(0),
                     RTA_DST => r.dst = ip_of(d),
                     _ => {}
                 }
@@ -632,6 +653,93 @@ impl Nl {
         let b = Self::local_route_msg(table, lo_ifindex);
         self.request(RTM_DELROUTE, 0, &b)
     }
+
+    /// `ip link add NAME type dummy` and set it up in the same request.
+    pub fn add_dummy_link(&mut self, name: &str) -> io::Result<()> {
+        self.request(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &dummy_link_msg(name))
+    }
+
+    /// `ip link set dev <ifindex> up`
+    pub fn set_link_up(&mut self, ifindex: u32) -> io::Result<()> {
+        self.request(RTM_NEWLINK, 0, &ifinfo_msg(ifindex, libc::IFF_UP as u32, libc::IFF_UP as u32))
+    }
+
+    /// `ip link del dev <ifindex>` (its addresses and routes go with it)
+    pub fn del_link(&mut self, ifindex: u32) -> io::Result<()> {
+        self.request(RTM_DELLINK, 0, &ifinfo_msg(ifindex, 0, 0))
+    }
+
+    /// `ip -6 addr add ADDR/128 dev <ifindex> nodad`
+    pub fn add_addr6(&mut self, ifindex: u32, addr: Ipv6Addr) -> io::Result<()> {
+        self.request(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &addr6_msg(ifindex, addr))
+    }
+
+    pub fn del_addr6(&mut self, ifindex: u32, addr: Ipv6Addr) -> io::Result<()> {
+        self.request(RTM_DELADDR, 0, &addr6_msg(ifindex, addr))
+    }
+
+    /// `ip -6 route add default dev <oif> src SRC metric M table T`
+    pub fn add_route6_dev(&mut self, table: u32, oif: u32, src: Ipv6Addr, metric: u32) -> io::Result<()> {
+        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &route6_dev_msg(table, oif, Some(src), metric))
+    }
+
+    /// `ip -6 route del default dev <oif> metric M table T`
+    pub fn del_route6_dev(&mut self, table: u32, oif: u32, metric: u32) -> io::Result<()> {
+        self.request(RTM_DELROUTE, 0, &route6_dev_msg(table, oif, None, metric))
+    }
+}
+
+/// ifinfomsg { family, pad, type, index, flags, change }
+fn ifinfo_msg(ifindex: u32, flags: u32, change: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 16];
+    b[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+    b[8..12].copy_from_slice(&flags.to_ne_bytes());
+    b[12..16].copy_from_slice(&change.to_ne_bytes());
+    b
+}
+
+/// RTM_NEWLINK body creating an up dummy link: ifinfomsg (IFF_UP) + IFLA_IFNAME +
+/// IFLA_LINKINFO { IFLA_INFO_KIND "dummy" }.
+fn dummy_link_msg(name: &str) -> Vec<u8> {
+    let mut b = ifinfo_msg(0, libc::IFF_UP as u32, libc::IFF_UP as u32);
+    let mut n = name.as_bytes().to_vec();
+    n.push(0);
+    push_attr(&mut b, IFLA_IFNAME, &n);
+    let mut info = Vec::new();
+    push_attr(&mut info, IFLA_INFO_KIND, b"dummy\0");
+    push_attr(&mut b, IFLA_LINKINFO | NLA_F_NESTED, &info);
+    b
+}
+
+/// ifaddrmsg { AF_INET6, prefixlen 128, flags NODAD, scope universe, index } + IFA_LOCAL +
+/// IFA_ADDRESS + IFA_FLAGS.
+fn addr6_msg(ifindex: u32, addr: Ipv6Addr) -> Vec<u8> {
+    let mut b = vec![0u8; 8];
+    b[0] = libc::AF_INET6 as u8;
+    b[1] = 128;
+    b[2] = IFA_F_NODAD as u8;
+    b[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+    push_attr(&mut b, IFA_LOCAL, &addr.octets());
+    push_attr(&mut b, IFA_ADDRESS, &addr.octets());
+    push_attr(&mut b, IFA_FLAGS, &IFA_F_NODAD.to_ne_bytes());
+    b
+}
+
+/// rtmsg for an IPv6 default route through a device (no gateway), optionally with a prefsrc.
+fn route6_dev_msg(table: u32, oif: u32, src: Option<Ipv6Addr>, metric: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 12];
+    b[0] = libc::AF_INET6 as u8; // dst_len 0 = default
+    b[4] = if table < 256 { table as u8 } else { 0 };
+    b[5] = RTPROT_STATIC;
+    b[6] = 0; // RT_SCOPE_UNIVERSE
+    b[7] = RTN_UNICAST;
+    push_attr(&mut b, RTA_TABLE, &table.to_ne_bytes());
+    push_attr(&mut b, RTA_OIF, &oif.to_ne_bytes());
+    push_attr(&mut b, RTA_PRIORITY, &metric.to_ne_bytes());
+    if let Some(s) = src {
+        push_attr(&mut b, RTA_PREFSRC, &s.octets());
+    }
+    b
 }
 
 /// Decode one RTM_NEWTFILTER payload (tcmsg + attributes) that belongs to `ifindex`.
@@ -718,6 +826,47 @@ mod tests {
         d.add(&nl);
         assert_eq!(d, Drained { msgs: 4, other: true, up_links: vec![26] });
         assert!(is_tc_msg(100) && !is_tc_msg(24) && !is_tc_msg(32));
+    }
+
+    #[test]
+    fn dummy_link_request() {
+        let b = dummy_link_msg("concord6");
+        assert_eq!(u32_of(&b[8..12]), Some(libc::IFF_UP as u32));
+        assert_eq!(u32_of(&b[12..16]), Some(libc::IFF_UP as u32));
+        let v: Vec<_> = attrs(&b[16..]).collect();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].0, str_of(v[0].1).as_str()), (IFLA_IFNAME, "concord6"));
+        // attrs() strips NLA_F_NESTED; the raw type keeps it
+        assert_eq!(v[1].0, IFLA_LINKINFO);
+        let raw = u16::from_ne_bytes([b[16 + 16 + 2], b[16 + 16 + 3]]);
+        assert_eq!(raw, IFLA_LINKINFO | NLA_F_NESTED);
+        let kind: Vec<_> = attrs(v[1].1).collect();
+        assert_eq!((kind[0].0, str_of(kind[0].1).as_str()), (IFLA_INFO_KIND, "dummy"));
+    }
+
+    #[test]
+    fn addr6_and_route6_requests() {
+        let a: Ipv6Addr = "2001:db8:c0c0::1".parse().unwrap();
+        let b = addr6_msg(42, a);
+        assert_eq!((b[0], b[1], b[2] as u32, b[3]), (libc::AF_INET6 as u8, 128, IFA_F_NODAD, 0));
+        assert_eq!(u32_of(&b[4..8]), Some(42));
+        let v: Vec<_> = attrs(&b[8..]).collect();
+        assert_eq!(ip6_of(v[0].1), Some(a));
+        assert_eq!(v[2].0, IFA_FLAGS);
+        assert_eq!(u32_of(v[2].1), Some(IFA_F_NODAD));
+
+        let r = route6_dev_msg(1020, 42, Some(a), 4096);
+        assert_eq!((r[0], r[1], r[4], r[7]), (libc::AF_INET6 as u8, 0, 0, RTN_UNICAST));
+        let v: Vec<_> = attrs(&r[12..]).collect();
+        assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), vec![RTA_TABLE, RTA_OIF, RTA_PRIORITY, RTA_PREFSRC]);
+        assert_eq!(u32_of(v[0].1), Some(1020));
+        assert_eq!(u32_of(v[1].1), Some(42));
+        assert_eq!(u32_of(v[2].1), Some(4096));
+        assert_eq!(ip6_of(v[3].1), Some(a));
+        // delete: same route without the prefsrc; small table ids also go in the header
+        let d = route6_dev_msg(100, 42, None, 4096);
+        assert_eq!(d[4], 100);
+        assert_eq!(attrs(&d[12..]).count(), 3);
     }
 
     #[test]
