@@ -3,9 +3,11 @@
 # Outputs are compared by meaning (tests/gen/norm.py parses both sides into canonical JSON, so
 # anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR lines
 # concord.sh shows) and run/skipped.txt are compared exactly.
-# No device: the core used by sanitize is a stub that rejects nodes of "type: bogus".
+# No device: the core used by sanitize is a stub that rejects nodes of "type: bogus" (python3).
 # Run from the repository root:  sh tests/gen.sh   (also under mksh / busybox sh)
-# UPDATE_GOLDEN=1 rewrites tests/gen/golden/ from the current output (review the diff!).
+# UPDATE_GOLDEN=1 rewrites tests/gen/golden/ from the current output (review the diff!); ONLY=case
+# limits a run to one case. The goldens were recorded from the r8-fix29 awk generator; the cases
+# where it was wrong were re-recorded from gen.mjs (see CHANGELOG r8-fix30).
 # shellcheck disable=SC2015
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,7 +34,12 @@ setup() {
   cat > "$D/lib/ld-musl-aarch64.so.1" <<'EOF'
 #!/bin/sh
 while [ $# -gt 0 ]; do [ "$1" = -d ] && d=$2; shift; done
-awk '/^  - / { n++ } /type: *bogus/ && !f { f = n } END { if (f) print "ERROR initial proxy provider v error: proxy " f - 1 " error"; else print "INFO started" }' "$d/p.yaml"
+python3 - "$d/p.yaml" <<'PY'
+import sys, yaml
+px = (yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get("proxies") or []
+bad = [i for i, p in enumerate(px) if isinstance(p, dict) and p.get("type") == "bogus"]
+print("ERROR initial proxy provider v error: proxy %d error" % bad[0] if bad else "INFO started")
+PY
 EOF
   chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
   export DIR="$D" BB="$T/tools/bbwrap" CONCORD_JS_TMP="$T" NO_SUB_DNS= OVERRIDE_NO_DROP=1
@@ -51,6 +58,7 @@ profile() {
 # run_case NAME [EXPECTED_EXIT]
 run_case() {
   _want=${2:-0}
+  [ -n "${ONLY:-}" ] && [ "$ONLY" != "$1" ] && return 0
   ( cd "$D" && sh "$D/scripts/gen.sh" "$T/out.yaml" ) 2> "$T/err.raw"; _rc=$?
   grep -E '^(WARN|INFO|ERROR):' "$T/err.raw" > "$T/err"
   cp "$D/run/skipped.txt" "$T/skipped" 2>/dev/null || : > "$T/skipped"
@@ -83,8 +91,8 @@ setup; cp "$FX/full.yaml" "$D/profile.yaml"; cp "$FX/rules.txt" "$D/override/rul
 # ---------------------------------------------------------------- nodes mode
 setup; profile pa nodes nodes.yaml; set_ini SKIP_BAD_NODES 0; run_case nodes-basic
 setup; profile pa nodes nodes.yaml; run_case nodes-sanitize             # bogus node dropped from the provider file
-cp "$D/run/providers/sub.yaml" "$T/provider.yaml" 2>/dev/null
-grep -q dummy-bad "$T/provider.yaml" && bad "nodes-sanitize: provider file still has the bad node" || ok "nodes-sanitize: provider file cleaned"
+if [ -z "${ONLY:-}" ]; then cp "$D/run/providers/sub.yaml" "$T/provider.yaml" 2>/dev/null
+grep -q dummy-bad "$T/provider.yaml" && bad "nodes-sanitize: provider file still has the bad node" || ok "nodes-sanitize: provider file cleaned"; fi
 setup; profile pa nodes; run_case nodes-not-downloaded
 setup; profile pa nodes nodes.yaml; set_ini SKIP_BAD_NODES 0; set_ini SUB_DNS 1; run_case nodes-sub-dns   # provider's own dns block
 setup; profile pa nodes nodes.yaml; set_ini SKIP_BAD_NODES 0; cp "$FX/rules.txt" "$D/profiles/pa/rules"; run_case nodes-rules
@@ -93,6 +101,7 @@ setup; profile pa nodes nodes.yaml; set_ini SKIP_BAD_NODES 0; cp "$FX/rules.txt"
 setup; profile pf full full.yaml; run_case full-basic
 setup; profile pf full full.yaml; set_ini SUB_DNS 1; run_case full-sub-dns-missing     # no dns block: built-in
 setup; profile pf full full-dns.yaml; set_ini SUB_DNS 1; run_case full-sub-dns          # undefined rule-set dropped
+setup; profile pf full full-dns-flow.yaml; set_ini SUB_DNS 1; run_case full-sub-dns-flow       # flow-style dns block, "rule-set:a,b"
 setup; profile pf full full-dns.yaml; set_ini SUB_DNS 1; export NO_SUB_DNS=1; run_case full-no-sub-dns-env; NO_SUB_DNS=
 setup; profile pf full full-dns.yaml; set_ini SUB_DNS 0; run_case full-sub-dns-off
 setup; profile pf full full.yaml; cp "$FX/rules.txt" "$D/profiles/pf/rules"; run_case full-custom-rules

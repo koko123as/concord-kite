@@ -137,61 +137,16 @@ valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
 # override option (LOG_LEVEL / IPV6 / SNIFFER)
 opt_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$OVR/options" 2>/dev/null; }
 
+# ---- r8-fix30: structured YAML work (scripts/gen.mjs on the bundled QuickJS + js-yaml) ----
+gen_js() { "$DIR/bin/qjs" --stack-size 4096 -m "$DIR/scripts/gen.mjs" "$@"; }
+
 # ---- fix16: drop the nodes the core cannot parse instead of failing the whole profile ----
-# awk: print the top-level proxies: block's items with original index $idx removed, and
-# (when names given) the same names removed from proxy-groups lists. Indices are 0-based.
-SAN_AWK='
-function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-function unq(s) { s = trim(s); if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2); return s }
-function topk(l) { if (l ~ /^[A-Za-z0-9_-]+:/) { sub(/:.*/, "", l); return l } return "" }
-BEGIN { nd = split(drop, d, " "); for (i = 1; i <= nd; i++) D[d[i]] = 1
-        nn = split(names, nm, "\n"); for (i = 1; i <= nn; i++) if (nm[i] != "") N[nm[i]] = 1 }
-{ k = topk($0) }
-k != "" { if (inl) endl(); sec = k; ii = -1; skip = 0; print; next }
-sec == "proxies" {
-  if (ii < 0 && $0 ~ /^[ ]*- /) { match($0, /^[ ]*/); iind = RLENGTH }
-  if (iind != "" && $0 ~ "^" sprintf("%" iind "s", "") "- ") { idx++; skip = (idx - 1) in D }
-  if (!skip) print
-  if (ii < 0 && iind != "") ii = 0
-  next }
-sec == "proxy-groups" && nn > 0 {
-  if ($0 ~ /proxies: *\[/) {
-    pre = $0; sub(/proxies: *\[.*/, "", pre); rest = $0; sub(/.*proxies: *\[/, "", rest)
-    j = index(rest, "]"); lst = substr(rest, 1, j - 1); post = substr(rest, j)
-    m = split(lst, it, ","); out = ""
-    for (x = 1; x <= m; x++) if (!(unq(it[x]) in N)) out = out (out == "" ? "" : ", ") trim(it[x])
-    if (out == "") out = "DIRECT"
-    print pre "proxies: [" out post; next }
-  if ($0 ~ /^ *proxies: *$/) { inl = 1; kept = 0; rem = 0; lind = ""; match($0, /^ */); pind = RLENGTH; print; next }
-  if (inl) { match($0, /^ */); ri = RLENGTH
-    if ($0 ~ /^ *- / && ri >= pind) {
-      if (lind == "") lind = ri
-      v = $0; sub(/^ *- /, "", v); if (unq(v) in N) { rem++; next }
-      kept++ }
-    else if ($0 !~ /^[ \t]*$/) { endl() } }
-  print; next }
-{ if (inl) endl(); print }
-END { if (inl) endl() }
-function endl() { if (!kept && rem) print sprintf("%" (lind == "" ? pind + 2 : lind) "s", "") "- DIRECT"; inl = 0 }'
-
-# names of the top-level proxies items, one per line, in order
-san_names() {
-  awk 'function unq(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s=substr(s,2,length(s)-2); return s }
-    /^[A-Za-z0-9_-]+:/ { sec=$0; sub(/:.*/,"",sec); next }
-    sec=="proxies" {
-      if (iind=="" && $0 ~ /^[ ]*- /) { match($0,/^[ ]*/); iind=RLENGTH }
-      if (iind!="" && $0 ~ "^" sprintf("%" iind "s","") "- ") { if (n) print nm; n++; nm="?" }
-      if (n && nm=="?" && match($0,/name: *("[^"]*"|\047[^\047]*\047|[^,}]*)/)) { v=substr($0,RSTART,RLENGTH); sub(/^name: */,"",v); nm=unq(v) }
-    }
-    END { if (n) print nm }' "$1"
-}
-
 # $1 file (edited in place), $2 file to write the dropped names to. Uses the throw-away core.
 sanitize() {
   : > "$2"
-  grep -q '^proxies:' "$1" || return 0
   _sd=$RUN/san.$$; rm -rf "$_sd"; mkdir -p "$_sd"; chmod 700 "$_sd"
-  awk '/^[A-Za-z0-9_-]+:/ { p = ($0 ~ /^proxies:/) } p' "$1" > "$_sd/all.yaml"
+  # only the top-level proxies, as a file provider (gen.mjs exits 3 when there are none)
+  gen_js proxies "$1" "$_sd/all.yaml" > "$_sd/count" 2> "$_sd/js.err" || { rm -rf "$_sd"; return 0; }
   cat > "$_sd/c.yaml" <<EOF
 mixed-port: 0
 log-level: info
@@ -208,7 +163,7 @@ EOF
   _drop=; _try=99
   if [ -s "$_cf" ] && [ "$(head -n 1 "$_cf")" = "$_sum" ]; then _drop=$(sed -n 2p "$_cf")
   else _try=0; fi
-  _left=$(san_names "$_sd/all.yaml" | awk '{print NR-1}' | tr '\n' ' ')
+  _left=$(awk -v n="$(cat "$_sd/count")" 'BEGIN { for (i = 0; i < n; i++) printf "%d ", i }')
   cp "$_sd/all.yaml" "$_sd/p.yaml"
   while [ $_try -lt 40 ]; do
     _try=$((_try + 1))
@@ -222,13 +177,11 @@ EOF
     # map the index in the reduced list back to the original one
     _o=$(echo $_left | awk -v n="$_n" '{print $(n+1)}'); [ -n "$_o" ] || break
     _drop="$_drop $_o"; _left=$(echo $_left | awk -v o="$_o" '{for(i=1;i<=NF;i++) if ($i!=o) printf "%s ", $i}')
-    awk -v drop="$_drop" -v names= "$SAN_AWK" "$_sd/all.yaml" > "$_sd/p.yaml"
+    gen_js drop "$_sd/all.yaml" "$_sd/p.yaml" "$_drop" 2>> "$_sd/js.err" || break
   done
   [ $_try = 99 ] || printf '%s\n%s\n' "$_sum" "$_drop" > "$_cf"
   if [ -n "$_drop" ]; then
-    _nl=$(san_names "$_sd/all.yaml" | awk -v drop="$_drop" 'BEGIN{n=split(drop,d," "); for(i=1;i<=n;i++) D[d[i]]=1} (NR-1) in D')
-    printf '%s\n' "$_nl" > "$2"
-    awk -v drop="$_drop" -v names="$_nl" "$SAN_AWK" "$1" > "$_sd/out.yaml" && mv -f "$_sd/out.yaml" "$1"
+    gen_js drop "$1" "$_sd/out.yaml" "$_drop" groups > "$2" 2>> "$_sd/js.err" && mv -f "$_sd/out.yaml" "$1"
   fi
   rm -rf "$_sd"
 }

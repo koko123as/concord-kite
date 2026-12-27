@@ -1,0 +1,9 @@
+proxies:
+  - {name: n1, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [n1, DIRECT]}
+rule-providers:
+  cn: {type: http, behavior: domain, url: "https://example.com/cn.yaml", path: ./cn.yaml}
+dns: {enable: true, ipv6: true, nameserver: [223.5.5.5], nameserver-policy: {"rule-set:cn,gone": [119.29.29.29], "rule-set:cn": 1.1.1.1}}
+rules:
+  - MATCH,PROXY

@@ -5,7 +5,7 @@ allow-lan: true
 bind-address: "*"
 routing-mark: 33685504
 external-controller: 127.0.0.1:9090
-secret: "tok123"
+secret: tok123
 external-ui: ui
 log-level: warning
 ipv6: false
@@ -15,18 +15,34 @@ profile:
 keep-alive-interval: 60
 keep-alive-idle: 600
 tcp-concurrent: false
-base-group: &bg
+base-group:
   type: url-test
   url: https://www.gstatic.com/generate_204
   interval: 600
 proxies:
-  - &n1 {name: a1, type: socks5, server: 127.0.0.1, port: 1080}
-  - {<<: *n1, name: a2, port: 1081}
+  - name: a1
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: a2
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
 proxy-groups:
-  - {<<: *bg, name: AUTO, proxies: [a1, a2]}
+  - type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 1800
+    name: AUTO
+    proxies:
+      - a1
+      - a2
+    lazy: true
   - name: PROXY
     type: select
-    proxies: [AUTO, a1, a2]
+    proxies:
+      - AUTO
+      - a1
+      - a2
 rules:
   - MATCH,PROXY
 sniffer:
@@ -36,11 +52,16 @@ sniffer:
   override-destination: true
   sniff:
     TLS:
-      ports: [443, 8443]
+      ports:
+        - 443
+        - 8443
     HTTP:
-      ports: [80, 8080-8880]
+      ports:
+        - 80
+        - 8080-8880
     QUIC:
-      ports: [443]
+      ports:
+        - 443
 dns:
   enable: true
   listen: 0.0.0.0:1153
@@ -49,11 +70,11 @@ dns:
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
     - "*.lan"
-    - "+.local"
-    - "+.msftconnecttest.com"
-    - "+.msftncsi.com"
-    - "time.*.com"
-    - "ntp.*.com"
+    - +.local
+    - +.msftconnecttest.com
+    - +.msftncsi.com
+    - time.*.com
+    - ntp.*.com
   default-nameserver:
     - 223.5.5.5
     - 119.29.29.29
