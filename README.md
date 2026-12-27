@@ -1,59 +1,99 @@
-# Concord TProxy（KernelSU / Magisk / APatch 模块）r8
+# Concord TProxy
 
-- 核心：concord v0.1.1+3 官方 aarch64-musl（未改动），附 Alpine 3.23 的 musl 加载器 + libstdc++/libgcc_s
-- 透明代理：iptables TProxy（7893），DNS 监听 1153，控制器 127.0.0.1:9090（r7 行为全部保留）
-- 面板：http://127.0.0.1:9091/ ，由模块后台（busybox httpd，root，只绑 127.0.0.1）提供；
-  界面基于 zashboard v3.30.0（MIT，许可见 ui/LICENSE），按 FlClash 的用法改成四页：仪表盘 / 代理 / 配置 / 工具
-- 数据目录：/data/adb/concord（升级保留 settings.ini、profile.yaml、profiles/、override/、token）
+KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https://github.com/concord-net/concord)（Rust 写的 Clash 兼容核心）做**透明代理**，不占用系统 VPN 位置，自带一个本地网页面板，用法接近 FlClash。
 
-## 第一次使用
-1. 刷入模块（不用重启）。安装时会生成面板密码 `/data/adb/concord/token`（0600），
-   并把 settings.ini 里的 SUB_URL（如果有）迁移成配置「默认订阅」（仅节点模式）。
-2. 打开面板（已登录）：`su -c 'sh /data/adb/concord/scripts/concord.sh panel'`
-   只看密码：`su -c 'sh /data/adb/concord/scripts/concord.sh token'`
-3. 关闭系统「私人 DNS」。
-4. 在「配置」页添加订阅（URL 或粘贴 YAML），选「完整配置」或「仅节点」，点卡片设为当前。
-5. 仪表盘点「启动」。
+- 核心：Concord 官方 aarch64-musl 构建（未改动），附 musl 加载器和运行库；面板里可一键升级到官方新版，失败自动回退
+- 透明代理：iptables / ip6tables TPROXY，可选 IPv6、热点 / USB 共享代理、按应用分流
+- 面板：`http://127.0.0.1:9091/`，基于 [zashboard](https://github.com/Zephyruso/zashboard)（MIT），改成「仪表盘 / 代理 / 配置 / 工具」四页
+- 数据目录：`/data/adb/concord`（升级模块时保留设置、订阅、覆写和密码）
+
+最新版本见 [Releases](https://github.com/koko123as/concord-kite/releases)，管理器里也会直接提示更新。
+
+## 安装与第一次使用
+
+1. 在 KernelSU / Magisk / APatch 管理器里刷入 Release 中的 zip。安装时会生成面板密码。
+2. 关闭系统设置里的「私人 DNS」。
+3. 打开面板：在管理器里点模块的 WebUI，选「在这里打开面板」或「在浏览器打开」，都会自动登录。也可以在 root 终端运行：
+   ```sh
+   sh /data/adb/concord/scripts/concord.sh panel   # 浏览器打开已登录的面板
+   sh /data/adb/concord/scripts/concord.sh token   # 只显示密码
+   ```
+4. 还没有订阅时核心以直连模式运行（管理器里点 ▶ 启动，或重启手机自动启动）。到「配置」页添加订阅（URL 或粘贴 YAML），设为当前即可生效。
+
+## 功能
+
+### 配置（订阅）
+- 多个配置，点卡片切换，热重载不断网；显示流量、到期时间，可按小时自动更新。
+- 两种模式：
+  - **完整配置**：用订阅自己的分组、规则和规则集。
+  - **仅节点**：只取节点，用模块自带规则（局域网 / GEOSITE cn / GEOIP CN 直连，其余走代理）。
+- 端口、控制器、入站等由模块强制，订阅改不动；订阅 DNS 可选用，核心拒绝时自动退回内置 DNS。
+- 核心解析不了的节点自动跳过并提示，整份订阅不会因此失败。
+- https 订阅默认校验证书（系统证书库），域名经 DoH 解析。
+
+### 覆写
+- **覆写规则**：每个配置单独的自定义规则，插在最前面。
+- **覆写脚本**：写法同 FlClash，`const main = (config) => { …; return config }`，可填代码或远程地址（随订阅更新）。用随包的 QuickJS 以低权限（uid 9999）运行，有 15 秒超时和内存上限；脚本出错只跳过脚本，配置照常应用。
+- 全局选项：日志级别、IPv6、嗅探、是否使用订阅 DNS。
+
+### 修订记录与回滚
+核心每次接受的配置保留最近 10 份，「配置」页可一键回滚。核心拒绝新配置时自动保留正在运行的那份。
+
+### 网络
+- **IPv6**：默认只代理 IPv4，应用的 IPv6 被快速拒绝并回落 IPv4。可开「IPv6 透明代理」；VoLTE（uid 1000-1001）和 464XLAT 不经过。
+- **无 IPv6 网络也走 IPv6（实验）**：给没有 IPv6 的 Wi-Fi 加一个文档前缀假地址（2001:db8:c0c0::1），让应用的 IPv6 经节点出去，适合只有 IPv6 出口的节点；直连的 IPv6 会立刻失败退回 IPv4。
+- **应用分流**：「选中的不走代理」或「只代理选中的」，带应用图标和名称，保存后立即生效，不重启核心。
+- **热点 / USB 共享**：共享出去的设备也走代理。
+- 可选劫持系统 DNS（53 端口转给核心 fake-ip DNS）。
+
+### 稳定与省电
+- 看守进程：核心意外退出时先撤掉规则保持联网，再按退避间隔自动重启。
+- 自动测速组按需测速（`lazy`），间隔不短于设定值；放宽 TCP 保活。
+- 面板后端轻量（busybox httpd + POSIX sh），只监听 127.0.0.1，需要密码，校验 Host / Origin。
+
+### 更新
+- 模块：管理器里直接更新，或面板「升级面板」（下载后核对 sha256 再调管理器安装，重启生效）。
+- 核心：面板「升级核心」从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
+- Geo 数据：默认每 24 小时从 MetaCubeX meta-rules-dat 更新，核对 sha256 后替换并重载。
 
 ## 命令
-`sh /data/adb/concord/scripts/concord.sh start|stop|restart|status|diag|apply|token|panel|web start|stop|status`
-- apply：重新生成配置并热重载（PUT /configs?force=true），控制器不响应才重启核心；核心拒绝时保留正在运行的配置
-- diag：写 /sdcard/concord-diag.txt（已去掉订阅地址和密码）
 
-## 配置模式
-- 完整配置：用订阅自己的分组/规则/规则集。强制 mixed-port 0、tproxy-port 7893、allow-lan true、bind-address "*"、
-  routing-mark 33685504、external-controller 127.0.0.1:9090、secret=面板密码、external-ui ui；删除 tun/listeners/其他入站端口。
-  DNS 默认用模块内置（0.0.0.0:1153，ipv6 false）；打开「使用订阅 DNS」时用订阅的 dns，监听和 ipv6 照样强制，
-  并去掉引用了不存在的规则集的条目；核心若拒绝订阅 DNS，自动退回内置 DNS。
-- 仅节点：profile.yaml 模板（局域网 / GEOSITE cn / GEOIP CN 直连，其余 PROXY），订阅只当 proxy-provider。
-- 覆写：每个配置的自定义规则插在最前（目标分组不存在的规则自动跳过）；日志级别、IPv6、嗅探、订阅 DNS 对所有配置生效。
+```sh
+sh /data/adb/concord/scripts/concord.sh start|stop|restart|status|apply|diag|token|panel
+sh /data/adb/concord/scripts/concord.sh web start|stop|status
+```
 
-## IPv6
-- 默认：只代理 IPv4，应用的 IPv6 被快速拒绝（BLOCK_IPV6=1），应用自动回落 IPv4 走代理。
-- 工具 → 模块设置 →「IPv6 透明代理」（IPV6_TPROXY=1）：应用的 IPv6 也用 ip6tables TPROXY 交给核心，核心 IPv6 自动打开；
-  uid 1000-1001（VoLTE）与 clatd（464XLAT）不经过。核心没有 IPv6 监听或内核不支持时自动跳过，退回拒绝 IPv6。
+- `apply`：重新生成配置并热重载。
+- `diag`：写 `/sdcard/concord-diag.txt`（已去掉订阅地址和密码），反馈问题时附上。
 
-- 「无 IPv6 网络也走 IPv6（实验）」（IPV6_FAKE=1，需 IPV6_TPROXY=1）：给没有 IPv6 的上行网卡（多为 Wi-Fi）加 2001:db8:c0c0::1
-  和 netd 表里的 IPv6 默认路由，后台每 5 秒检查一次（换网自动补/撤）；带这个源地址的包除交给核心外一律立即拒绝，直连 IPv6 快速失败退回 IPv4。
-  该网络有真 IPv6 时自动撤掉。系统把网卡 IPv6 关掉（disable_ipv6=1）时，只为假地址重新打开，并设 accept_ra=0，不接收路由器的地址、路由和 DNS；停止时两项都恢复。`sh /data/adb/concord/scripts/v6fake.sh status` 查看。
+## 端口与路径
 
-## 文件
-- profiles/<id>/{meta,url,config.yaml,rules}，profiles/current
-- override/options（LOG_LEVEL / IPV6 / SNIFFER；SUB_DNS 仍在 settings.ini）
-- run/profile.gen.yaml（当前生成的配置）、run/profile.good.yaml（核心最后一次接受的配置）、run/last_error
-- 日志：run/service.log、run/concord.log、run/web.log
+| 用途 | 值 |
+| --- | --- |
+| TProxy | 7893 |
+| DNS | 1153 |
+| 控制器 | 127.0.0.1:9090（secret 为面板密码） |
+| 面板 | 127.0.0.1:9091 |
+| 核心 gid / routing-mark | 3005 / 33685504 |
 
-## 说明
-- 开机自启只在 root 管理器开机即生效时有效；临时 root 需提权后手动 start（start 会顺带启动面板后台）
-- 核心自身流量 gid 3005 + routing-mark 豁免；策略路由 fwmark 0x1000000 → table 2024，pref 8000
-- r8：多配置管理 + 覆写 + 面板后台（busybox httpd + POSIX sh CGI，X-Token 鉴权，校验 Host/Origin）
+- 设置：`settings.ini`（大部分可在「工具 → 模块设置」改）
+- 配置：`profiles/<id>/`，当前配置 `profiles/current`
+- 生成的配置：`run/profile.gen.yaml`；核心最后接受的：`run/profile.good.yaml`
+- 日志：`run/service.log`、`run/concord.log`、`run/web.log`
 
-## 应用分流（r8-fix11）
-面板「模块设置 → 应用分流」列出已装应用（包名），两种模式：
-- 选中的不走代理（APP_MODE=bypass，列表存在 BYPASS_PACKAGES）
-- 只代理选中的（APP_MODE=proxy，列表存在 PROXY_PACKAGES）；未选中的应用直连，开了劫持 DNS 时它们的 DNS 也不经过核心
-两种模式的勾选各自保存；应用分身（/data/user/999 等）按同一包名一起生效。保存后 iptables 规则立即重新应用，不重启核心。
+## 兼容性
 
-## 更新
-- 模块带 `updateJson`，KernelSU / Magisk / APatch 管理器里会直接提示新版本并从本仓库 Release 安装。
-- 发布：改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签，工作流会做 mksh / busybox 语法检查、打包并发布 Release。
+- arm64 Android；在 Android 16、内核 5.15、KernelSU 上日常使用。
+- 脚本兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
+- 开机自启需要 root 管理器开机即生效；临时 root 需提权后手动启动。
+
+## 发布
+
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会做 mksh / busybox 语法检查、核对面板离线缓存清单、打包并发布 Release。
+
+## 致谢与许可
+
+- [Concord](https://github.com/concord-net/concord) 核心
+- [zashboard](https://github.com/Zephyruso/zashboard) 面板（MIT，见 `files/run/ui/THIRD_PARTY_NOTICES.md`）
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[js-yaml](https://github.com/nodeca/js-yaml)、curl
+- Geo 数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)
