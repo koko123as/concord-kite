@@ -145,6 +145,17 @@ download() {
     [ -n "$_fn" ] && meta_set "$1" name "$(clean_name "${_fn%.yaml}")"
   fi
   rm -f "$_d/dl.hdr"
+  [ -s "$_d/script_url" ] && { fetch_script "$1" || echo "WARN: 覆写脚本下载失败，继续用旧脚本" >&2; }
+  return 0
+}
+
+# fix17: remote override script -> script.js (kept when the new one cannot be downloaded)
+fetch_script() {
+  _d=$PROF/$1; _u=$(head -n 1 "$_d/script_url" 2>/dev/null)
+  [ -n "$_u" ] || return 0
+  vcurl -o "$_d/script.tmp" -- "$_u" 2> "$_d/script.err" && [ -s "$_d/script.tmp" ] || { rm -f "$_d/script.tmp"; return 1; }
+  rm -f "$_d/script.err"; tr -d '\r' < "$_d/script.tmp" > "$_d/script.js"; rm -f "$_d/script.tmp"; chmod 600 "$_d/script.js"
+  meta_set "$1" script_updated "$(date +%s)"
 }
 
 check_url() {
@@ -162,10 +173,11 @@ json_profile() {   # $1 id
   _has=false; [ -s "$_d/config.yaml" ] && _has=true
   _cur=false; [ "$(current_id)" = "$1" ] && _cur=true
   _nr=0; [ -s "$_d/rules" ] && _nr=$(grep -cv '^[[:space:]]*$' "$_d/rules")
-  printf '{"id":"%s","name":%s,"type":"%s","mode":"%s","updated":%s,"interval":%s,"current":%s,"hasConfig":%s,"rules":%s,' \
+  _sc=none; [ -s "$_d/script.js" ] && _sc=local; [ -s "$_d/script_url" ] && _sc=remote
+  printf '{"id":"%s","name":%s,"type":"%s","mode":"%s","updated":%s,"interval":%s,"current":%s,"hasConfig":%s,"rules":%s,"script":"%s",' \
     "$1" "$(json_str "$(meta_get "$1" name)")" "$(meta_get "$1" type)" "$(meta_get "$1" mode)" \
     "$(numv "$(meta_get "$1" updated)")" "$(numv "$(meta_get "$1" interval)")" \
-    "$_cur" "$_has" "$_nr"
+    "$_cur" "$_has" "$_nr" "$_sc"
   if [ -n "$_ui" ]; then
     printf '"userinfo":{"upload":%s,"download":%s,"total":%s,"expire":%s}}' "$(num upload)" "$(num download)" "$(num total)" "$(num expire)"
   else
@@ -255,6 +267,27 @@ case "$1" in
     [ -f "$PROF/$2/config.yaml" ] && cp -f "$PROF/$2/config.yaml" "$PROF/$2/config.bak"
     mv -f "$PROF/$2/edit.tmp" "$PROF/$2/config.yaml"; chmod 600 "$PROF/$2/config.yaml"
     meta_set "$2" updated "$(date +%s)"
+    ;;
+  get-script) need_id "$2"; cat "$PROF/$2/script.js" 2>/dev/null || : ;;
+  get-script-url) need_id "$2"; cat "$PROF/$2/script_url" 2>/dev/null || : ;;
+  put-script)   # code on stdin (empty = remove); $3 = remote url ("" = local only)
+    need_id "$2"; u=$(printf '%s' "$3" | tr -d '\r\n')
+    if [ -n "$u" ]; then
+      case "$u" in https://*|http://*) ;; *) err "脚本地址只支持 http 或 https" ;; esac
+      _old=$(cat "$PROF/$2/script_url" 2>/dev/null)
+      printf '%s\n' "$u" > "$PROF/$2/script_url"; chmod 600 "$PROF/$2/script_url"
+      cat > /dev/null
+      if ! fetch_script "$2"; then
+        _e=$(redact < "$PROF/$2/script.err" 2>/dev/null | tail -n 1); rm -f "$PROF/$2/script.err"
+        if [ -n "$_old" ]; then printf '%s\n' "$_old" > "$PROF/$2/script_url"; else rm -f "$PROF/$2/script_url"; fi
+        err "脚本下载失败，没有改动：${_e:-无响应}"
+      fi
+    else
+      rm -f "$PROF/$2/script_url"
+      tr -d '\r' > "$PROF/$2/script.tmp"
+      if [ -s "$PROF/$2/script.tmp" ]; then mv -f "$PROF/$2/script.tmp" "$PROF/$2/script.js"; chmod 600 "$PROF/$2/script.js"
+      else rm -f "$PROF/$2/script.tmp" "$PROF/$2/script.js"; fi
+    fi
     ;;
   rules) need_id "$2"; cat "$PROF/$2/rules" 2>/dev/null ;;
   put-rules)

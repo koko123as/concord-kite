@@ -68,9 +68,9 @@ apply_json() {
   printf '"apply":{"state":%s,"message":%s}' "$(json_str "$_s")" "$(json_str "$_m")"
 }
 
-SET_KEYS="AUTO_START PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_TPROXY IPV6_FAKE DNS_HIJACK SUB_DNS APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS SUB_UA WEB_AUTO_START WATCHDOG SUB_AUTO_UPDATE SUB_TLS_VERIFY HEALTH_TUNE KEEPALIVE_TUNE HEALTH_MIN_INTERVAL SKIP_BAD_NODES"
+SET_KEYS="AUTO_START PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_TPROXY IPV6_FAKE DNS_HIJACK SUB_DNS APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS SUB_UA WEB_AUTO_START WATCHDOG SUB_AUTO_UPDATE SUB_TLS_VERIFY HEALTH_TUNE KEEPALIVE_TUNE HEALTH_MIN_INTERVAL SKIP_BAD_NODES GEO_AUTO_UPDATE GEO_UPDATE_HOURS"
 # keys added after r8: an install that kept an older settings.ini has no line for them yet
-DEFAULTS="WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1 SKIP_BAD_NODES=1"
+DEFAULTS="WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1 SKIP_BAD_NODES=1 GEO_AUTO_UPDATE=1 GEO_UPDATE_HOURS=24"
 ini_get_d() {
   _v=$(ini_get "$1")
   if [ -z "$_v" ] && ! grep -q "^$1=" "$DIR/settings.ini"; then
@@ -184,6 +184,18 @@ case "$A" in
     text "$(sh "$S/profiles.sh" rules "$ID" 2>/dev/null)"
     ;;
 
+  script)
+    # fix17: per-profile override script; GET -> {code,url}, POST body = code, url= remote address
+    [ -n "$ID" ] || fail "id?"
+    if [ "$REQUEST_METHOD" = POST ]; then
+      lock; save_body; P put-script "$ID" "$(qs url)"; rm -f "$RUN/api.$$.in"
+      [ "$(current_id)" = "$ID" ] && ok "$(apply_json)"
+      ok
+    fi
+    P get-script "$ID"; c=$PO; P get-script-url "$ID"; u=$PO
+    json '200 OK' "{\"ok\":true,\"code\":$(json_str "$c"),\"url\":$(json_str "$u")}"
+    ;;
+
   groups)
     [ -n "$ID" ] || fail "id?"
     P groups "$ID"; json '200 OK' "$PO"
@@ -217,7 +229,8 @@ case "$A" in
         [ -n "$k" ] || continue
         case " $SET_KEYS " in *" $k "*) ;; *) fail "不能修改 $k" ;; esac
         case "$k" in
-          AUTO_START|PROXY_HOTSPOT|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|SUB_DNS|WEB_AUTO_START|WATCHDOG|SUB_AUTO_UPDATE|SUB_TLS_VERIFY|HEALTH_TUNE|KEEPALIVE_TUNE|SKIP_BAD_NODES) case "$v" in 0|1) ;; *) fail "$k 只能是 0 或 1" ;; esac ;;
+          AUTO_START|PROXY_HOTSPOT|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|SUB_DNS|WEB_AUTO_START|WATCHDOG|SUB_AUTO_UPDATE|SUB_TLS_VERIFY|HEALTH_TUNE|KEEPALIVE_TUNE|SKIP_BAD_NODES|GEO_AUTO_UPDATE) case "$v" in 0|1) ;; *) fail "$k 只能是 0 或 1" ;; esac ;;
+          GEO_UPDATE_HOURS) case "$v" in ''|*[!0-9]*) fail "$k 只能是数字" ;; esac; [ ${#v} -le 3 ] && [ "$v" -ge 6 ] && [ "$v" -le 168 ] || fail "$k 要在 6 到 168 小时之间" ;;
           HEALTH_MIN_INTERVAL) case "$v" in ''|*[!0-9]*) fail "$k 只能是数字" ;; esac; [ ${#v} -le 6 ] && [ "$v" -ge 60 ] && [ "$v" -le 86400 ] || fail "$k 要在 60 到 86400 秒之间" ;;
           HOTSPOT_IFACES) case "$v" in *[!A-Za-z0-9+._\ -]*) fail "$k 含不允许的字符" ;; esac ;;
           APP_MODE) case "$v" in bypass|proxy) ;; *) fail "$k 只能是 bypass 或 proxy" ;; esac ;;
@@ -230,12 +243,13 @@ case "$A" in
         ini_set "$k" "$v"; changed="$changed $k"
         case "$TPROXY_KEYS" in *" $k "*) tp=1 ;; esac
         case "$k" in SUB_DNS|HEALTH_TUNE|KEEPALIVE_TUNE|HEALTH_MIN_INTERVAL|SKIP_BAD_NODES) subdns=1 ;; esac
-        [ "$k" = SUB_AUTO_UPDATE ] && upd=1
+        case "$k" in SUB_AUTO_UPDATE|GEO_AUTO_UPDATE) upd=1 ;; esac
         [ "$k" = IPV6_TPROXY ] && rs=1
       done < "$RUN/api.$$.set.in"
       done
       if [ -n "$upd" ]; then
-        if [ "$(ini_get SUB_AUTO_UPDATE)" = 1 ]; then SUB_AUTO_UPDATE=1 sh "$S/updater.sh" start; else sh "$S/updater.sh" stop; fi
+        sh "$S/updater.sh" stop
+        if [ "$(ini_get_d SUB_AUTO_UPDATE)" = 1 ] || [ "$(ini_get_d GEO_AUTO_UPDATE)" = 1 ]; then sh "$S/updater.sh" start; fi
       fi
       res=
       if [ -n "$rs" ] && running; then
@@ -289,6 +303,24 @@ case "$A" in
     ;;
 
   apply) post_only; lock; ok "$(apply_json)" ;;
+
+  revisions)
+    # fix17: profiles the core accepted (newest first); POST op=rollback&ts=N re-applies one
+    if [ "$REQUEST_METHOD" = POST ]; then
+      lock; ts=$(qs ts | tr -cd 0-9); [ -n "$ts" ] || fail "ts?"
+      r=$(sh "$S/concord.sh" rollback "$ts" 2>/dev/null | tail -n 1); st=${r%% *}; m=${r#* }
+      [ "$st" = OK ] && ok "\"message\":$(json_str "$m")"
+      fail "${m:-回滚失败}" '500 Internal Server Error'
+    fi
+    json '200 OK' "$(sh "$S/concord.sh" revisions 2>/dev/null)"
+    ;;
+
+  geo_update)
+    post_only; lock
+    r=$(sh "$S/geo.sh" update force 2>/dev/null | tail -n 1); st=${r%% *}; m=${r#* }
+    [ "$st" = OK ] && ok "\"message\":$(json_str "$m")"
+    fail "${m:-更新失败}" '500 Internal Server Error'
+    ;;
 
   appicon)
     # fix16: launcher icon PNG taken from the APK, cached in run/icons (vector-only icons have none)

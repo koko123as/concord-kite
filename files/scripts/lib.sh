@@ -254,3 +254,31 @@ vcurl() {
   $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 \
     --retry 1 -A "${SUB_UA:-clash.meta}" "$@"
 }
+
+# ---- fix17: FlClash-style override scripts (QuickJS) ------------------------------------
+# run_override IN.yaml SCRIPT.js OUT.yaml ; prints the reason on stderr when it fails.
+# The script runs as uid/gid 9999 (nobody) from a private tmpfs copy, so it cannot touch
+# the module, the subscriptions or anything else that needs root; 15 s and 128 MB at most.
+run_override() {
+  [ -x "$DIR/bin/qjs" ] || { echo "qjs missing" >&2; return 1; }
+  _t=/dev/concord-js.$$; rm -rf "$_t"; mkdir -p "$_t/o" || return 1
+  cp "$DIR/bin/qjs" "$DIR/scripts/override.mjs" "$DIR/scripts/js-yaml.mjs" "$_t/" && cp "$1" "$_t/in.yaml" && cp "$2" "$_t/s.js" || { rm -rf "$_t"; return 1; }
+  chmod 755 "$_t" "$_t/qjs"; chmod 644 "$_t/override.mjs" "$_t/js-yaml.mjs" "$_t/in.yaml" "$_t/s.js"; chmod 777 "$_t/o"
+  _drop=
+  if [ -n "$BB" ] && "$BB" chpst -u 9999:9999 /system/bin/true 2>/dev/null; then _drop="$BB chpst -u 9999:9999"
+  elif [ "$OVERRIDE_NO_DROP" = 1 ]; then _drop=
+  else echo "cannot drop privileges (busybox chpst missing), script not run" >&2; rm -rf "$_t"; return 1; fi
+  # watchdog in plain sh (busybox/toybox timeout is not always there): kill -9 after 15 s
+  $_drop "$_t/qjs" --memory-limit 131072 --stack-size 1024 -m "$_t/override.mjs" "$_t/in.yaml" "$_t/s.js" "$_t/o/out.yaml" 2> "$_t/err" < /dev/null &
+  _jp=$!
+  ( _n=0; while [ $_n -lt 15 ]; do sleep 1; kill -0 $_jp 2>/dev/null || exit 0; _n=$((_n+1)); done
+    kill -9 $_jp 2>/dev/null && : > "$_t/killed" ) > /dev/null 2>&1 &
+  _wp=$!
+  wait $_jp; _rc=$?
+  kill $_wp 2>/dev/null; wait $_wp 2>/dev/null
+  [ -f "$_t/killed" ] && _rc=124
+  if [ $_rc -eq 0 ] && [ -s "$_t/o/out.yaml" ]; then cp "$_t/o/out.yaml" "$3"; rm -rf "$_t"; return 0; fi
+  [ $_rc -eq 124 ] || [ $_rc -eq 143 ] && echo "timed out after 15 s" > "$_t/err"
+  head -n 1 "$_t/err" | redact >&2; [ -s "$_t/err" ] || echo "exit $_rc" >&2
+  rm -rf "$_t"; return 1
+}

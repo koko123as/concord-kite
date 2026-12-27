@@ -17,6 +17,7 @@ up_running() {
 }
 
 once() {
+  [ "${SUB_AUTO_UPDATE:-1}" = 1 ] || return 0
   now=$(date +%s)
   cur=$(current_id)
   for d in "$PROF"/*/; do
@@ -53,13 +54,14 @@ run() {
   while :; do
     for f in "$SVC" "$RUN/concord.log" "$RUN/web.log"; do trim_log "$f"; done
     once
+    sh "$DIR/scripts/geo.sh" update > /dev/null 2>&1   # self-throttled to GEO_UPDATE_HOURS
     sleep $((CHECK * 60))
   done
 }
 
 case "$1" in
   start)
-    [ "${SUB_AUTO_UPDATE:-1}" = 1 ] || exit 0
+    [ "${SUB_AUTO_UPDATE:-1}" = 1 ] || [ "${GEO_AUTO_UPDATE:-1}" = 1 ] || exit 0
     up_running && exit 0
     nohup sh "$0" run < /dev/null > /dev/null 2>&1 &
     ;;

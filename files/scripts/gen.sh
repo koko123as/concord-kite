@@ -169,6 +169,15 @@ esac
 
 grep -Eq '^(proxies|proxy-providers|proxy-groups|rules):' "$W/base" || fail "not a Clash/mihomo YAML profile"
 
+# fix17: the profile's override script (FlClash style: const main = (config) => config)
+if [ -n "$CUR" ] && [ -s "$PROF/$CUR/script.js" ] && [ "$(meta_get "$CUR" script_off)" != 1 ]; then
+  if run_override "$W/base" "$PROF/$CUR/script.js" "$W/base.js" 2> "$W/js.err"; then
+    mv -f "$W/base.js" "$W/base"; echo "INFO: override script applied" >&2
+  else
+    echo "WARN: 覆写脚本未执行（$(head -n 1 "$W/js.err")），配置照常应用" >&2
+  fi
+fi
+
 # fix16: nodes the core cannot parse are dropped (and taken out of the groups) instead of
 # making the core reject the whole profile; the names go to run/skipped.txt for the panel
 : > "$RUN/skipped.txt"
@@ -176,7 +185,7 @@ SAN=; case "$MODE" in full) SAN=$W/base ;; nodes) [ -s "$RUN/providers/sub.yaml"
 if [ -n "$SAN" ] && [ "${SKIP_BAD_NODES:-1}" = 1 ]; then
   sanitize "$SAN" "$RUN/skipped.txt"
   if [ -s "$RUN/skipped.txt" ]; then
-    echo "WARN: skipped $(grep -c . "$RUN/skipped.txt") node(s) the core cannot parse: $(head -n 5 "$RUN/skipped.txt" | tr '\n' ',' | sed 's/,$//')$([ "$(grep -c . "$RUN/skipped.txt")" -gt 5 ] && echo ' ...')" >&2
+    echo "WARN: 已跳过 $(grep -c . "$RUN/skipped.txt") 个核心不支持的节点：$(head -n 5 "$RUN/skipped.txt" | awk 'NR>1{printf "、"}{printf "%s",$0}')$([ "$(grep -c . "$RUN/skipped.txt")" -gt 5 ] && echo ' 等')" >&2
   fi
 fi
 

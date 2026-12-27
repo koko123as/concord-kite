@@ -112,17 +112,49 @@ start_core() {
   log "core started (pid $(cat $PIDF))"
   # remember what the core accepted; a later bad profile falls back to it
   [ "$USE_GOOD" = 1 ] || { cp -f "$RUN/profile.gen.yaml" "$GOOD"; chmod 600 "$GOOD"; rm -f "$ERRF"; }
+  save_rev "$RUN/profile.gen.yaml" start
 }
 
 # Apply the current profile/overrides: hot reload (PUT /configs?force=true), restart when the
 # controller does not answer, keep the running profile when the core rejects the new one.
 # Prints one line: OK ... | SAVED ... | REJECTED <reason> | ERROR <reason>
+# fix17 (borrowed from honk's config revisions): keep the last REV_KEEP profiles the core
+# accepted, so the panel can roll back to one of them
+REVD=$DIR/revisions
+save_rev() {   # $1 file the core just accepted, $2 how (apply|start|rollback)
+  mkdir -p "$REVD"; chmod 700 "$REVD"
+  _new=$(ls "$REVD" 2>/dev/null | grep '\.yaml$' | sort -n | tail -n 1)
+  [ -n "$_new" ] && cmp -s "$1" "$REVD/$_new" && { echo "${_new%.yaml}" > "$RUN/rev.cur"; return 0; }
+  _ts=$(date +%s); [ -e "$REVD/$_ts.yaml" ] && _ts=$((_ts+1))
+  cp -f "$1" "$REVD/$_ts.yaml"; chmod 600 "$REVD/$_ts.yaml"; echo "$_ts" > "$RUN/rev.cur"
+  _c=$(cat "$DIR/profiles/current" 2>/dev/null); _n=
+  [ -n "$_c" ] && _n=$(awk -F= '$1=="name"{sub(/^[^=]*=/,""); print; exit}' "$DIR/profiles/$_c/meta" 2>/dev/null)
+  printf 'how=%s\nprofile=%s\n' "$2" "$_n" > "$REVD/$_ts.meta"; chmod 600 "$REVD/$_ts.meta"
+  ls "$REVD" | grep '\.yaml$' | sort -n | awk -v k="${REV_KEEP:-10}" '{a[NR]=$0} END{for(i=1;i<=NR-k;i++) print a[i]}' \
+    | while read -r _o; do rm -f "$REVD/$_o" "$REVD/${_o%.yaml}.meta"; done
+}
+
+rollback() {   # $1 revision timestamp
+  case "$1" in ''|*[!0-9]*) echo "ERROR bad revision"; return 1 ;; esac
+  [ -s "$REVD/$1.yaml" ] || { echo "ERROR 修订不存在"; return 1; }
+  is_running || { echo "ERROR 核心没有运行"; return 1; }
+  cp -f "$REVD/$1.yaml" "$RUN/profile.next.yaml"; chmod 600 "$RUN/profile.next.yaml"
+  res=$(api PUT "/configs?force=true" "{\"path\":\"$RUN/profile.next.yaml\"}")
+  case "$(printf '%s\n' "$res" | head -n1)" in
+    200|204)
+      mv -f "$RUN/profile.next.yaml" "$RUN/profile.gen.yaml"; cp -f "$RUN/profile.gen.yaml" "$GOOD"; chmod 600 "$GOOD"; rm -f "$ERRF"
+      echo "$1" > "$RUN/rev.cur"
+      log "rolled back to revision $1"; echo "OK 已回滚到 $(date -d "@$1" '+%m-%d %H:%M' 2>/dev/null || echo "$1")（下次应用或重启核心时会重新生成）" ;;
+    *) rm -f "$RUN/profile.next.yaml"; echo "REJECTED 核心没有接受这份修订"; return 2 ;;
+  esac
+}
+
 apply_profile() {
   NEXT=$RUN/profile.next.yaml
   if ! NO_SUB_DNS=$NO_SUB_DNS sh "$DIR/scripts/gen.sh" "$NEXT" 2> "$RUN/gen.err"; then
     m=$(redact < "$RUN/gen.err" | grep ERROR | head -n1); echo "$m" > "$ERRF"; echo "ERROR ${m#ERROR: }"; return 1
   fi
-  warn=$(redact < "$RUN/gen.err" | grep WARN | sed 's/^WARN: //' | tr '\n' ';')
+  warn=$(redact < "$RUN/gen.err" | grep WARN | sed 's/^WARN: //' | awk 'NR>1{printf "；"}{printf "%s",$0}')
   if ! is_running; then
     mv -f "$NEXT" "$RUN/profile.gen.yaml"; echo "SAVED 核心未运行，启动时生效${warn:+；$warn}"; return 0
   fi
@@ -132,6 +164,7 @@ apply_profile() {
   case "$code" in
     200|204)
       mv -f "$NEXT" "$RUN/profile.gen.yaml"; cp -f "$RUN/profile.gen.yaml" "$GOOD"; chmod 600 "$GOOD"; rm -f "$ERRF"
+      save_rev "$RUN/profile.gen.yaml" apply
       log "profile applied (hot reload)"
       echo "OK 已热重载${warn:+；$warn}" ;;
     400)
@@ -182,6 +215,26 @@ case "$1" in
     ;;
   apply)
     apply_profile
+    ;;
+  reload)   # re-read the running profile (and the geo databases) without regenerating it
+    is_running || exit 0
+    res=$(api PUT "/configs?force=true" "{\"path\":\"$RUN/profile.gen.yaml\"}")
+    case "$(printf '%s\n' "$res" | head -n1)" in 200|204) echo "OK" ;; *) echo "ERROR reload"; exit 1 ;; esac
+    ;;
+  rollback)
+    rollback "$2"
+    ;;
+  revisions)   # JSON list, newest first
+    printf '['; first=1; rc=$(cat "$RUN/rev.cur" 2>/dev/null); [ -s "$REVD/$rc.yaml" ] && cmp -s "$REVD/$rc.yaml" "$RUN/profile.gen.yaml" || rc=
+    for f in $(ls "$REVD" 2>/dev/null | grep '\.yaml$' | sort -rn); do
+      ts=${f%.yaml}; how=$(sed -n 's/^how=//p' "$REVD/$ts.meta" 2>/dev/null); pn=$(sed -n 's/^profile=//p' "$REVD/$ts.meta" 2>/dev/null)
+      cur=false
+      if [ -n "$rc" ]; then [ "$ts" = "$rc" ] && cur=true
+      elif cmp -s "$REVD/$f" "$RUN/profile.gen.yaml"; then cur=true; rc=$ts; fi
+      [ $first = 1 ] || printf ','; first=0
+      printf '{"ts":%s,"how":%s,"profile":%s,"size":%s,"current":%s}' "$ts" "$(json_str "$how")" "$(json_str "$pn")" "$(wc -c < "$REVD/$f" | tr -d ' ')" "$cur"
+    done
+    printf ']'
     ;;
   token)
     # Panel password (also the Clash API secret). Shown only when you ask for it.

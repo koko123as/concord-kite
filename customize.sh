@@ -66,6 +66,7 @@ set_perm_recursive $DATA 0 0 0755 0644
 set_perm $DATA/bin/concord 0 0 0755
 set_perm $DATA/bin/gidrun 0 0 0755
 set_perm $DATA/bin/curl 0 0 0755
+set_perm $DATA/bin/qjs 0 0 0755
 set_perm $DATA/lib/ld-musl-aarch64.so.1 0 0 0755
 set_perm_recursive $DATA/scripts 0 0 0755 0755
 set_perm $DATA/www/cgi-bin/api 0 0 0755
