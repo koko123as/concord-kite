@@ -1,5 +1,8 @@
 # Changelog
 
+## r8-fix19
+- KernelSU 管理器里点「打开面板」不再空白：管理器内置网页打不开 http 页面，现在按钮直接在系统浏览器里打开已登录的面板。
+
 ## r8-fix18
 - 修复模块自带 curl 在手机上一律下载失败（`Could not resolve host`）：它用系统 musl 解析域名，而安卓没有 /etc/resolv.conf；现在改走 DoH（223.5.5.5，失败再用 1.1.1.1），重定向的域名也一样。影响「升级面板」「升级核心」、https 订阅、远程覆写脚本和 Geo 更新。
 - 修复证书校验总是失败（`unable to get local issuer certificate`）：安卓证书目录用旧版哈希命名，OpenSSL 3 查不到；现在把系统证书合成一个 PEM 文件再校验，系统证书更新后自动重建。
