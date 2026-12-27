@@ -5,8 +5,10 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use aya::maps::{lpm_trie::Key, Array, HashMap, LpmTrie, MapData, PerCpuArray};
-use aya::programs::tc::{self, NlOptions, SchedClassifierLinkId, TcAttach, TcAttachType, TcHandle};
-use aya::programs::SchedClassifier;
+use aya::programs::tc::{
+    self, NlOptions, SchedClassifierLink, SchedClassifierLinkId, TcAttach, TcAttachType, TcHandle,
+};
+use aya::programs::{Link as _, ProgramError, SchedClassifier};
 use aya::Ebpf;
 use kited_common::{
     stat, Config, Ipv4Bytes, MAP_BYPASS, MAP_CONFIG, MAP_LOCAL, MAP_STATS, PROG_EGRESS_ETH, PROG_EGRESS_RAWIP,
@@ -61,6 +63,8 @@ pub struct Steer {
     links: BTreeMap<String, (Attached, SchedClassifierLinkId)>,
     lo_link: Option<(u32, SchedClassifierLinkId)>,
     prio: u16,
+    /// Filters the kernel dropped and kited put back (shown in the log).
+    reattached: u64,
 }
 
 fn hook_name(hook: TcAttachType) -> &'static str {
@@ -100,6 +104,19 @@ pub fn foreign_at(ifindex: u32, hook: TcAttachType, prio: u16) -> Option<String>
 pub fn present(ifindex: u32, hook: TcAttachType, prog: &str) -> Option<bool> {
     let fs = kernel_filters(ifindex, hook)?;
     Some(fs.iter().any(|f| f.kind == "bpf" && f.name.as_deref() == Some(prog)))
+}
+
+/// The id aya gives the netlink link of a kited filter: (ifindex, parent, priority, handle).
+/// aya keeps every link it attached under this id until it is detached through aya; a second
+/// attach with the same id fails with `ProgramError::AlreadyAttached` even when the kernel has
+/// long dropped the filter (clsact deleted by the Wi-Fi HAL/netd on an AP switch).
+pub fn link_id(ifindex: u32, hook: TcAttachType, prio: u16) -> SchedClassifierLinkId {
+    let l = SchedClassifierLink::attached(ifindex, hook.into(), prio, TcHandle::from(TC_HANDLE), None)
+        .expect("an ifindex needs no lookup");
+    let id = l.id();
+    // dropping a SchedClassifierLink sends a netlink detach; this one only names an id
+    std::mem::forget(l);
+    id
 }
 
 fn os_err(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
@@ -180,7 +197,7 @@ pub fn detach_by_name(ifindex: u32, ingress_too: bool) -> usize {
 impl Steer {
     pub fn new(cfg: Config, bypass: &[Cidr4], prio: u16) -> Result<Self, Fail> {
         let bpf = load()?;
-        let mut s = Self { bpf, links: BTreeMap::new(), lo_link: None, prio };
+        let mut s = Self { bpf, links: BTreeMap::new(), lo_link: None, prio, reattached: 0 };
         {
             let mut trie: LpmTrie<&mut MapData, Ipv4Bytes, u8> =
                 LpmTrie::try_from(s.bpf.map_mut(MAP_BYPASS).ok_or_else(|| Fail::Error("bypass map missing".into()))?)
@@ -229,6 +246,25 @@ impl Steer {
         Ok(())
     }
 
+    /// Drop aya's record of a link whose filter the kernel already removed (deleted clsact,
+    /// deleted filter, device gone), WITHOUT sending a netlink detach: the (prio, handle) slot
+    /// may by now hold a filter we did not put there, and there is nothing of ours left to
+    /// remove. Without this, aya keeps the stale link and every re-attach with the same id
+    /// fails with "the program was already attached" (r8-fix25: no steering after a Wi-Fi AP
+    /// switch until kited was restarted). Returns whether aya still had it.
+    fn forget_link(&mut self, prog: &str, id: SchedClassifierLinkId) -> bool {
+        let Some(p) = self.bpf.program_mut(prog) else { return false };
+        let Ok(p) = <&mut SchedClassifier>::try_from(p) else { return false };
+        match p.take_link(id) {
+            Ok(link) => {
+                // a netlink link (TcAttach::Netlink) owns no fd: forgetting it leaks nothing
+                std::mem::forget(link);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn attach_one(
         &mut self,
         prog: &str,
@@ -252,11 +288,28 @@ impl Steer {
             .ok_or_else(|| Fail::Error(format!("{prog} missing")))?
             .try_into()
             .map_err(|e| fail(prog, &e))?;
-        let attach = TcAttach::Netlink {
+        let attach = || TcAttach::Netlink {
             parent: hook.into(),
             options: NlOptions { priority: prio, handle: TcHandle::from(TC_HANDLE), classid: None },
         };
-        match p.attach(ifindex, attach) {
+        let r = match p.attach(ifindex, attach()) {
+            // aya still holds a link with this id from an earlier attach whose filter the kernel
+            // dropped (aya attached the new filter, saw the duplicate id and detached it again):
+            // forget the stale record and attach once more
+            Err(ProgramError::AlreadyAttached) => {
+                log!("{prog} on ifindex {ifindex} {}: aya still tracked a dropped filter; retrying", hook_name(hook));
+                self.forget_link(prog, link_id(ifindex, hook, prio));
+                let p: &mut SchedClassifier = self
+                    .bpf
+                    .program_mut(prog)
+                    .ok_or_else(|| Fail::Error(format!("{prog} missing")))?
+                    .try_into()
+                    .map_err(|e| fail(prog, &e))?;
+                p.attach(ifindex, attach())
+            }
+            r => r,
+        };
+        match r {
             Ok(id) => Ok((id, prio)),
             Err(e) => {
                 let code = os_err(&e);
@@ -282,10 +335,16 @@ impl Steer {
         if let Some((lo, _)) = self.lo_link {
             if present(lo, TcAttachType::Ingress, PROG_LO_INGRESS) == Some(false) {
                 log!("{PROG_LO_INGRESS} is no longer on lo ingress; re-attaching");
-                self.lo_link = None; // the kernel already dropped it; nothing to detach
-                let r = ensure_clsact(lo).and_then(|_| self.attach_lo(lo));
-                if let Err(e) = r {
-                    log!("re-attaching lo: {}", e.msg());
+                // the kernel already dropped it: forget aya's link (no netlink detach)
+                if let Some((_, id)) = self.lo_link.take() {
+                    self.forget_link(PROG_LO_INGRESS, id);
+                }
+                match ensure_clsact(lo).and_then(|_| self.attach_lo(lo)) {
+                    Ok(()) => {
+                        self.reattached += 1;
+                        log!("re-attached {PROG_LO_INGRESS} to lo ingress (re-attach #{})", self.reattached);
+                    }
+                    Err(e) => log!("re-attaching lo: {}", e.msg()),
                 }
             }
         }
@@ -297,9 +356,22 @@ impl Steer {
             .collect();
         for a in gone {
             log!("{} is no longer on {} egress; re-attaching", a.kind.prog(), a.ifname);
-            self.links.remove(&a.ifname);
-            if let Err(e) = self.attach_uplink(&a.ifname, a.ifindex, a.kind) {
-                log!("re-attaching {}: {}", a.ifname, e.msg());
+            // the kernel already dropped it: forget aya's link (no netlink detach)
+            if let Some((_, id)) = self.links.remove(&a.ifname) {
+                self.forget_link(a.kind.prog(), id);
+            }
+            match self.attach_uplink(&a.ifname, a.ifindex, a.kind) {
+                Ok(()) => {
+                    self.reattached += 1;
+                    log!(
+                        "re-attached {} to {} egress (ifindex {}, re-attach #{})",
+                        a.kind.prog(),
+                        a.ifname,
+                        a.ifindex,
+                        self.reattached
+                    );
+                }
+                Err(e) => log!("re-attaching {}: {}", a.ifname, e.msg()),
             }
         }
     }
@@ -327,8 +399,10 @@ impl Steer {
             log!("{}: {why}; dropping the old attachment", a.ifname);
             if links.iter().any(|l| l.index == a.ifindex) {
                 self.detach_uplink(&a.ifname); // same ifindex, other type: really detach it
-            } else {
-                self.links.remove(&a.ifname); // device gone: the kernel already dropped the filter
+            } else if let Some((_, id)) = self.links.remove(&a.ifname) {
+                // device gone: the kernel already dropped the filter; forget aya's link without a
+                // netlink detach (the old ifindex may already belong to another device)
+                self.forget_link(a.kind.prog(), id);
             }
         }
         stale.len()
@@ -407,4 +481,20 @@ pub fn read_stats(pin_dir: &Path) -> Result<BTreeMap<&'static str, u64>, String>
         out.insert(stat::NAMES[i as usize], v.iter().sum());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The id kited uses to forget a dropped filter must be the one aya stored at attach time:
+    // the same (ifindex, hook, prio, handle) gives the same id; anything else a different one.
+    // Building it touches no kernel state (no CAP_BPF/CAP_NET_ADMIN needed).
+    #[test]
+    fn link_id_is_stable_and_distinct() {
+        assert_eq!(link_id(26, TcAttachType::Egress, 1), link_id(26, TcAttachType::Egress, 1));
+        assert_ne!(link_id(26, TcAttachType::Egress, 1), link_id(27, TcAttachType::Egress, 1));
+        assert_ne!(link_id(1, TcAttachType::Egress, 1), link_id(1, TcAttachType::Ingress, 1));
+        assert_ne!(link_id(26, TcAttachType::Egress, 1), link_id(26, TcAttachType::Egress, 2));
+    }
 }
