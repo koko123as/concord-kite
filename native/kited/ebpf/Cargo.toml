@@ -1,0 +1,29 @@
+[package]
+name = "kited-progs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+kited-common = { path = "../common" }
+
+[[bin]]
+name = "kited-progs"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+panic = "abort"
+overflow-checks = false
+
+[profile.release]
+opt-level = 3
+debug = 2
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

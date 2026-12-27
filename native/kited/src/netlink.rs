@@ -1,0 +1,492 @@
+//! Minimal synchronous rtnetlink: dump links/addresses/routes/rules, add/delete the fwmark rule
+//! and the `local 0.0.0.0/0 dev lo` route, list the tc filters on a clsact hook, and an event
+//! socket for link/address/route/rule/tc changes. (Attaching tc filters and adding the clsact
+//! qdisc go through aya's own netlink code.)
+use std::io;
+use std::mem::size_of;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+const NLMSG_HDRLEN: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
+const NLM_F_ACK: u16 = 4;
+const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_CREATE: u16 = 0x400;
+const NLM_F_DUMP: u16 = 0x300;
+
+const RTM_GETLINK: u16 = 18;
+const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
+const RTM_GETROUTE: u16 = 26;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
+const RTM_GETTFILTER: u16 = 46;
+
+const IFLA_IFNAME: u16 = 3;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_TABLE: u16 = 15;
+const FRA_IIFNAME: u16 = 3;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const TCA_KIND: u16 = 1;
+const TCA_OPTIONS: u16 = 2;
+const TCA_BPF_NAME: u16 = 7;
+
+/// `TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_INGRESS)` / `TC_H_MIN_EGRESS`: the two clsact hooks.
+pub const TC_PARENT_INGRESS: u32 = 0xffff_fff2;
+pub const TC_PARENT_EGRESS: u32 = 0xffff_fff3;
+
+pub const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const RT_SCOPE_HOST: u8 = 254;
+const RTPROT_STATIC: u8 = 4;
+const FR_ACT_TO_TBL: u8 = 1;
+pub const RT_TABLE_MAIN: u32 = 254;
+
+/// Multicast groups for `Nl::events`.
+const RTMGRP_LINK: u32 = 0x1;
+/// qdisc/filter changes (someone deleting our filter or the clsact qdisc triggers a resync)
+const RTMGRP_TC: u32 = 0x8;
+const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+const RTMGRP_IPV4_RULE: u32 = 0x80;
+
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub index: u32,
+    pub name: String,
+    /// ARPHRD_* (1 = Ethernet; 519 = raw IP; 65534 = none; 772 = loopback)
+    pub hwtype: u16,
+    pub up: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub table: u32,
+    pub dst: Option<Ipv4Addr>,
+    pub dst_len: u8,
+    pub rtype: u8,
+    pub oif: Option<u32>,
+}
+
+/// One entry of a tc filter dump on a clsact hook.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// tc priority (`pref`)
+    pub prio: u16,
+    /// filter handle; 0 for the per-priority header entry the kernel emits before the filters
+    pub handle: u32,
+    /// classifier kind, e.g. "bpf", "u32", "matchall"
+    pub kind: String,
+    /// TCA_BPF_NAME of a bpf filter (aya and iproute2 set it to the program/section name)
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Rule {
+    pub prio: u32,
+    pub table: u32,
+    pub fwmark: u32,
+    pub fwmask: u32,
+    pub iif: Option<String>,
+    pub action: u8,
+}
+
+pub struct Nl {
+    fd: OwnedFd,
+    seq: u32,
+}
+
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn push_attr(buf: &mut Vec<u8>, ty: u16, data: &[u8]) {
+    let len = 4 + data.len();
+    buf.extend_from_slice(&(len as u16).to_ne_bytes());
+    buf.extend_from_slice(&ty.to_ne_bytes());
+    buf.extend_from_slice(data);
+    buf.resize(align4(buf.len()), 0);
+}
+
+/// Iterate `(type, payload)` over rtattrs.
+fn attrs(mut b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        if b.len() < 4 {
+            return None;
+        }
+        let len = u16::from_ne_bytes([b[0], b[1]]) as usize;
+        let ty = u16::from_ne_bytes([b[2], b[3]]) & 0x3fff; // strip NLA_F_NESTED/NET_BYTEORDER
+        if len < 4 || len > b.len() {
+            return None;
+        }
+        let data = &b[4..len];
+        b = &b[align4(len).min(b.len())..];
+        Some((ty, data))
+    })
+}
+
+fn u32_of(d: &[u8]) -> Option<u32> {
+    d.get(..4).map(|x| u32::from_ne_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+fn ip_of(d: &[u8]) -> Option<Ipv4Addr> {
+    d.get(..4).map(|x| Ipv4Addr::new(x[0], x[1], x[2], x[3]))
+}
+
+fn str_of(d: &[u8]) -> String {
+    let end = d.iter().position(|&c| c == 0).unwrap_or(d.len());
+    String::from_utf8_lossy(&d[..end]).into_owned()
+}
+
+impl Nl {
+    fn open_groups(groups: u32) -> io::Result<Self> {
+        // SAFETY: plain syscalls on a socket we own.
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        sa.nl_family = libc::AF_NETLINK as u16;
+        sa.nl_groups = groups;
+        let rc = unsafe {
+            libc::bind(fd.as_raw_fd(), &sa as *const _ as *const libc::sockaddr, size_of::<libc::sockaddr_nl>() as u32)
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, seq: 1 })
+    }
+
+    pub fn open() -> io::Result<Self> {
+        Self::open_groups(0)
+    }
+
+    /// Socket subscribed to link, IPv4 address, IPv4 route, IPv4 rule and tc changes.
+    pub fn events() -> io::Result<Self> {
+        let s = Self::open_groups(RTMGRP_LINK | RTMGRP_TC | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV4_RULE)?;
+        // non-blocking, so drain() can empty it
+        unsafe {
+            let fl = libc::fcntl(s.fd.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(s.fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        Ok(s)
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Read and discard everything queued (events only matter as a "something changed" signal).
+    pub fn drain(&self) -> usize {
+        let mut buf = vec![0u8; 65536];
+        let mut n = 0;
+        loop {
+            let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if r <= 0 {
+                // ENOBUFS (overrun) also just means "changed"
+                return n;
+            }
+            n += 1;
+        }
+    }
+
+    fn send(&mut self, ty: u16, flags: u16, body: &[u8]) -> io::Result<u32> {
+        self.seq = self.seq.wrapping_add(1);
+        let mut msg = Vec::with_capacity(NLMSG_HDRLEN + body.len());
+        msg.extend_from_slice(&((NLMSG_HDRLEN + body.len()) as u32).to_ne_bytes());
+        msg.extend_from_slice(&ty.to_ne_bytes());
+        msg.extend_from_slice(&(flags | NLM_F_REQUEST).to_ne_bytes());
+        msg.extend_from_slice(&self.seq.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(body);
+        let r = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(self.seq)
+    }
+
+    /// Collect replies to `seq` until DONE (dump) or the ACK/error (request). Returns payloads
+    /// (after the nlmsghdr) of data messages.
+    fn collect(&self, seq: u32) -> io::Result<Vec<(u16, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            let mut b = &buf[..r as usize];
+            while b.len() >= NLMSG_HDRLEN {
+                let len = u32_of(&b[0..4]).unwrap() as usize;
+                let ty = u16::from_ne_bytes([b[4], b[5]]);
+                let mseq = u32_of(&b[8..12]).unwrap();
+                if len < NLMSG_HDRLEN || len > b.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "short netlink message"));
+                }
+                let payload = &b[NLMSG_HDRLEN..len];
+                b = &b[align4(len).min(b.len())..];
+                if mseq != seq {
+                    continue;
+                }
+                match ty {
+                    NLMSG_DONE => return Ok(out),
+                    NLMSG_ERROR => {
+                        let err = payload.get(..4).map(|x| i32::from_ne_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0);
+                        if err == 0 {
+                            return Ok(out);
+                        }
+                        return Err(io::Error::from_raw_os_error(-err));
+                    }
+                    _ => out.push((ty, payload.to_vec())),
+                }
+            }
+        }
+    }
+
+    fn dump(&mut self, ty: u16, hdr: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let seq = self.send(ty, NLM_F_DUMP, hdr)?;
+        Ok(self.collect(seq)?.into_iter().map(|(_, p)| p).collect())
+    }
+
+    fn request(&mut self, ty: u16, flags: u16, body: &[u8]) -> io::Result<()> {
+        let seq = self.send(ty, flags | NLM_F_ACK, body)?;
+        self.collect(seq).map(|_| ())
+    }
+
+    pub fn links(&mut self) -> io::Result<Vec<Link>> {
+        let hdr = [0u8; 16]; // ifinfomsg, AF_UNSPEC
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETLINK, &hdr)? {
+            if p.len() < 16 {
+                continue;
+            }
+            let hwtype = u16::from_ne_bytes([p[2], p[3]]);
+            let index = u32_of(&p[4..8]).unwrap();
+            let flags = u32_of(&p[8..12]).unwrap();
+            let name = attrs(&p[16..]).find(|(t, _)| *t == IFLA_IFNAME).map(|(_, d)| str_of(d));
+            if let Some(name) = name {
+                v.push(Link { index, name, hwtype, up: flags & libc::IFF_UP as u32 != 0 });
+            }
+        }
+        Ok(v)
+    }
+
+    /// (ifindex, local address) of every IPv4 address.
+    pub fn addrs4(&mut self) -> io::Result<Vec<(u32, Ipv4Addr)>> {
+        let mut hdr = [0u8; 8]; // ifaddrmsg
+        hdr[0] = libc::AF_INET as u8;
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETADDR, &hdr)? {
+            if p.len() < 8 || p[0] != libc::AF_INET as u8 {
+                continue;
+            }
+            let index = u32_of(&p[4..8]).unwrap();
+            let mut local = None;
+            let mut addr = None;
+            for (t, d) in attrs(&p[8..]) {
+                match t {
+                    IFA_LOCAL => local = ip_of(d),
+                    IFA_ADDRESS => addr = ip_of(d),
+                    _ => {}
+                }
+            }
+            if let Some(a) = local.or(addr) {
+                v.push((index, a));
+            }
+        }
+        Ok(v)
+    }
+
+    /// IPv4 routes of every table.
+    pub fn routes4(&mut self) -> io::Result<Vec<Route>> {
+        let mut hdr = [0u8; 12]; // rtmsg
+        hdr[0] = libc::AF_INET as u8;
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETROUTE, &hdr)? {
+            if p.len() < 12 || p[0] != libc::AF_INET as u8 {
+                continue;
+            }
+            let mut r = Route { table: p[4] as u32, dst: None, dst_len: p[1], rtype: p[7], oif: None };
+            for (t, d) in attrs(&p[12..]) {
+                match t {
+                    RTA_TABLE => r.table = u32_of(d).unwrap_or(r.table),
+                    RTA_OIF => r.oif = u32_of(d),
+                    RTA_DST => r.dst = ip_of(d),
+                    _ => {}
+                }
+            }
+            v.push(r);
+        }
+        Ok(v)
+    }
+
+    pub fn rules4(&mut self) -> io::Result<Vec<Rule>> {
+        let mut hdr = [0u8; 12]; // fib_rule_hdr
+        hdr[0] = libc::AF_INET as u8;
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETRULE, &hdr)? {
+            if p.len() < 12 || p[0] != libc::AF_INET as u8 {
+                continue;
+            }
+            let mut r = Rule { table: p[4] as u32, action: p[7], ..Default::default() };
+            for (t, d) in attrs(&p[12..]) {
+                match t {
+                    FRA_PRIORITY => r.prio = u32_of(d).unwrap_or(0),
+                    FRA_TABLE => r.table = u32_of(d).unwrap_or(r.table),
+                    FRA_FWMARK => r.fwmark = u32_of(d).unwrap_or(0),
+                    FRA_FWMASK => r.fwmask = u32_of(d).unwrap_or(0),
+                    FRA_IIFNAME => r.iif = Some(str_of(d)),
+                    _ => {}
+                }
+            }
+            v.push(r);
+        }
+        Ok(v)
+    }
+
+    fn rule_msg(pref: u32, mark: u32, mask: u32, table: u32, iif: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 12];
+        b[0] = libc::AF_INET as u8;
+        b[4] = if table < 256 { table as u8 } else { 0 }; // RT_TABLE_UNSPEC + FRA_TABLE for big ids
+        b[7] = FR_ACT_TO_TBL;
+        push_attr(&mut b, FRA_PRIORITY, &pref.to_ne_bytes());
+        push_attr(&mut b, FRA_FWMARK, &mark.to_ne_bytes());
+        push_attr(&mut b, FRA_FWMASK, &mask.to_ne_bytes());
+        push_attr(&mut b, FRA_TABLE, &table.to_ne_bytes());
+        let mut name = iif.as_bytes().to_vec();
+        name.push(0);
+        push_attr(&mut b, FRA_IIFNAME, &name);
+        b
+    }
+
+    /// `ip rule add pref P fwmark M/M iif lo lookup T`
+    pub fn add_rule(&mut self, pref: u32, mark: u32, table: u32) -> io::Result<()> {
+        let b = Self::rule_msg(pref, mark, mark, table, "lo");
+        self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &b)
+    }
+
+    pub fn del_rule(&mut self, pref: u32, mark: u32, table: u32) -> io::Result<()> {
+        let b = Self::rule_msg(pref, mark, mark, table, "lo");
+        self.request(RTM_DELRULE, 0, &b)
+    }
+
+    fn local_route_msg(table: u32, lo_ifindex: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 12];
+        b[0] = libc::AF_INET as u8; // family; dst_len 0 = default
+        b[4] = if table < 256 { table as u8 } else { 0 };
+        b[5] = RTPROT_STATIC;
+        b[6] = RT_SCOPE_HOST;
+        b[7] = RTN_LOCAL;
+        push_attr(&mut b, RTA_TABLE, &table.to_ne_bytes());
+        push_attr(&mut b, RTA_OIF, &lo_ifindex.to_ne_bytes());
+        b
+    }
+
+    /// `ip route add local 0.0.0.0/0 dev lo table T`
+    pub fn add_local_route(&mut self, table: u32, lo_ifindex: u32) -> io::Result<()> {
+        let b = Self::local_route_msg(table, lo_ifindex);
+        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &b)
+    }
+
+    /// `tc filter show dev <ifindex> ingress|egress`: every filter on one clsact hook, read from
+    /// the kernel (not from what this process remembers). No clsact qdisc: an empty list.
+    pub fn filters(&mut self, ifindex: u32, parent: u32) -> io::Result<Vec<Filter>> {
+        let mut hdr = vec![0u8; 20]; // tcmsg
+        hdr[4..8].copy_from_slice(&(ifindex as i32).to_ne_bytes());
+        hdr[12..16].copy_from_slice(&parent.to_ne_bytes());
+        let mut v = Vec::new();
+        for p in self.dump(RTM_GETTFILTER, &hdr)? {
+            if let Some(f) = parse_filter(&p, ifindex) {
+                v.push(f);
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn del_local_route(&mut self, table: u32, lo_ifindex: u32) -> io::Result<()> {
+        let b = Self::local_route_msg(table, lo_ifindex);
+        self.request(RTM_DELROUTE, 0, &b)
+    }
+}
+
+/// Decode one RTM_NEWTFILTER payload (tcmsg + attributes) that belongs to `ifindex`.
+fn parse_filter(p: &[u8], ifindex: u32) -> Option<Filter> {
+    if p.len() < 20 || u32_of(&p[4..8])? != ifindex {
+        return None;
+    }
+    let handle = u32_of(&p[8..12])?;
+    // tcm_info = TC_H_MAKE(prio << 16, protocol)
+    let prio = (u32_of(&p[16..20])? >> 16) as u16;
+    let mut f = Filter { prio, handle, ..Default::default() };
+    for (t, d) in attrs(&p[20..]) {
+        match t {
+            TCA_KIND => f.kind = str_of(d),
+            TCA_OPTIONS => {
+                f.name = attrs(d).find(|(t, _)| *t == TCA_BPF_NAME).map(|(_, n)| str_of(n));
+            }
+            _ => {}
+        }
+    }
+    Some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_dump_entry() {
+        let mut p = vec![0u8; 20];
+        p[4..8].copy_from_slice(&7i32.to_ne_bytes());
+        p[8..12].copy_from_slice(&0x4b49u32.to_ne_bytes());
+        p[12..16].copy_from_slice(&TC_PARENT_EGRESS.to_ne_bytes());
+        p[16..20].copy_from_slice(&((1u32 << 16) | 0x0300).to_ne_bytes());
+        push_attr(&mut p, TCA_KIND, b"bpf\0");
+        let mut opts = Vec::new();
+        push_attr(&mut opts, TCA_BPF_NAME, b"kited_egress_eth\0");
+        push_attr(&mut p, TCA_OPTIONS, &opts);
+        let f = parse_filter(&p, 7).unwrap();
+        assert_eq!(f.prio, 1);
+        assert_eq!(f.handle, 0x4b49);
+        assert_eq!(f.kind, "bpf");
+        assert_eq!(f.name.as_deref(), Some("kited_egress_eth"));
+        assert!(parse_filter(&p, 8).is_none());
+        assert!(parse_filter(&p[..10], 7).is_none());
+    }
+
+    #[test]
+    fn attr_roundtrip() {
+        let mut b = Vec::new();
+        push_attr(&mut b, FRA_PRIORITY, &7990u32.to_ne_bytes());
+        push_attr(&mut b, FRA_IIFNAME, b"lo\0");
+        push_attr(&mut b, FRA_TABLE, &2026u32.to_ne_bytes());
+        assert_eq!(b.len() % 4, 0);
+        let v: Vec<_> = attrs(&b).collect();
+        assert_eq!(v.len(), 3);
+        assert_eq!(u32_of(v[0].1), Some(7990));
+        assert_eq!(str_of(v[1].1), "lo");
+        assert_eq!(u32_of(v[2].1), Some(2026));
+    }
+
+    #[test]
+    fn truncated_attrs_stop() {
+        let b = [8u8, 0, 1, 0, 1, 2]; // claims 8 bytes, has 6
+        assert_eq!(attrs(&b).count(), 0);
+    }
+}
