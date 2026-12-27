@@ -41,8 +41,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pre=""; case "${GITHUB_REF_NAME}" in *-fix*) pre="--prerelease" ;; esac
-          gh release create "${GITHUB_REF_NAME}" "$ZIP" "$ZIP.sha256" --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md $pre
+          gh release create "${GITHUB_REF_NAME}" "$ZIP" "$ZIP.sha256" --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md
       - uses: actions/upload-artifact@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
