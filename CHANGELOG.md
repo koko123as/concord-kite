@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix28 (unreleased)
+## r8-fix28
 eBPF 数据面补齐 iptables 模式的四项功能（设置项不变、语义一致）。思路参考 NetProxy 所用 sing-box reF1nd / sing-ebpf 的设计（下游 ingress 直接 sk_assign、按 uid 选流、按功能隔离 verifier 失败），代码是自己实现的。iptables 模式行为不变。
 - 应用分流：`APP_MODE`（选中的不走代理 / 只代理选中的）在 eBPF 模式下生效，覆盖所有安卓用户（工作资料、应用分身）。kited 在上行 tc egress 用 `bpf_get_socket_uid()` 查 uid 表；DNS 劫持的 nat 链、IPv6 快速拒绝链、`FAIL_MODE=closed` 拦截链也套用同一份名单（以前 eBPF 模式漏了：被排除应用的 IPv6 被拒绝、只代理模式下其他应用的 DNS 也被劫持）。名单解析逻辑抽到 `scripts/apps.sh`，两种数据面共用。
 - 热点 / USB 共享：`PROXY_HOTSPOT=1` 时在 `HOTSPOT_IFACES` 的网卡 tc ingress 上把客户端的 TCP/UDP 直接交给核心（`bpf_sk_assign`），热点 DNS 劫持、`BLOCK_IPV6` 对热点 IPv6 的拒绝与 iptables 模式相同。当前默认网络的网卡不会被当成下游。
