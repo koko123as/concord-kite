@@ -19,7 +19,7 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 setup() {
   D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
-  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/ebpf.sh" "$REPO/files/scripts/settings.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
+  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/ebpf.sh" "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/ebpf-sup.sh" "$REPO/files/scripts/ebpf-diag.sh" "$REPO/files/scripts/settings.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
   # two apps; com.b is also installed for user 10 (work profile / app clone)
   printf 'com.a 10123 0 /data/user/0/com.a default 3003\ncom.b 10200 0 /data/user/0/com.b default 3003\n' > "$T/packages.list"
   mkdir -p "$T/user/0" "$T/user/10/com.b"
@@ -108,12 +108,12 @@ set_ini() { sed -i "s|^$1=.*|$1=$2|" "$D/settings.ini"; grep -q "^$1=" "$D/setti
 dp() { sh "$D/scripts/ebpf.sh" "$@" > "$T/out" 2>&1; }
 
 # ---------------------------------------------------------------- static checks
-sh -n "$REPO/files/scripts/ebpf.sh" && ok "syntax" || bad "syntax"
+for f in ebpf.sh ebpf-rules.sh ebpf-sup.sh ebpf-diag.sh; do sh -n "$REPO/files/scripts/$f" && ok "syntax $f" || bad "syntax $f"; done
 for f in tproxy.sh dataplane.sh v6fake.sh; do
   [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed (eBPF only)"
 done
 grep -l 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
-  | grep -v '/ebpf.sh$\|/customize.sh$' > "$T/refs"
+  | grep -v '/ebpf.sh$\|/ebpf-rules.sh$\|/customize.sh$' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
 grep -q 'sh $DIR/scripts/ebpf.sh up' "$REPO/files/scripts/concord.sh" && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
   && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/api.rs" && ok "start / supervisor / panel bring up ebpf.sh" || bad "ebpf.sh not called"
@@ -357,7 +357,7 @@ check_has "$T/out" "== IPv4 default routes" "ebpf diag: default routes"
 check_has "$T/out" "== settings" "ebpf diag: settings"
 check_has "$T/out" "kited status stub" "ebpf diag: kited status"
 check_has "$T/out" "== route to 1.1.1.1" "ebpf diag: current gateway"
-grep -q "eth|v4-)" "$REPO/files/scripts/ebpf.sh" && ok "ebpf diag: tc filters of v4-* (464XLAT) listed" || bad "diag v4-*"
+grep -q "eth|v4-)" "$REPO/files/scripts/ebpf-diag.sh" && ok "ebpf diag: tc filters of v4-* (464XLAT) listed" || bad "diag v4-*"
 
 # ---------------------------------------------------------------- refusals (never fall back)
 setup; export KITED_PROBE_RC=4

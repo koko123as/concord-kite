@@ -43,8 +43,8 @@ grep -q 'start|stop|restart|apply|reload|rollback)' "$REPO/files/scripts/concord
   && ok "concord.sh: start/stop/restart/apply/reload/rollback take the lock" || bad "concord.sh: lock missing"
 grep -q 'take_lock try' "$REPO/files/scripts/geo.sh" && ok "geo.sh: automatic update only tries the lock" || bad "geo.sh: no lock"
 grep -q 'take_lock' "$REPO/action.sh" && ok "action.sh takes the lock" || bad "action.sh: no lock"
-awk '/^core_reset\(\)/,/^}/' "$REPO/files/scripts/ebpf.sh" | grep -q take_lock && bad "ebpf.sh core_reset must not take the lock" || ok "ebpf.sh: core_reset runs outside the lock"
-awk '/^run\(\)/,/^}/' "$REPO/files/scripts/ebpf.sh" | grep -q 'unset CONCORD_LOCKED' && ok "ebpf.sh: supervisor drops CONCORD_LOCKED" || bad "ebpf.sh: supervisor keeps CONCORD_LOCKED"
+cat "$REPO"/files/scripts/ebpf*.sh | awk '/^core_reset\(\)/,/^}/'  | grep -q take_lock && bad "ebpf.sh core_reset must not take the lock" || ok "ebpf.sh: core_reset runs outside the lock"
+cat "$REPO"/files/scripts/ebpf*.sh | awk '/^run\(\)/,/^}/'  | grep -q 'unset CONCORD_LOCKED' && ok "ebpf.sh: supervisor drops CONCORD_LOCKED" || bad "ebpf.sh: supervisor keeps CONCORD_LOCKED"
 
 # ---------------------------------------------------------------- api() over curl
 if command -v curl > /dev/null 2>&1 && command -v python3 > /dev/null 2>&1; then
