@@ -62,6 +62,9 @@ pub struct Steer {
     bpf: Ebpf,
     links: BTreeMap<String, (Attached, SchedClassifierLinkId)>,
     lo_link: Option<(u32, SchedClassifierLinkId)>,
+    /// lo's ifindex once lo was attached: lo ingress is wanted for the whole run, so a failed
+    /// re-attach is retried on every resync (losing it means every steered packet gets an RST)
+    want_lo: Option<u32>,
     prio: u16,
     /// Filters the kernel dropped and kited put back (shown in the log).
     reattached: u64,
@@ -197,7 +200,7 @@ pub fn detach_by_name(ifindex: u32, ingress_too: bool) -> usize {
 impl Steer {
     pub fn new(cfg: Config, bypass: &[Cidr4], prio: u16) -> Result<Self, Fail> {
         let bpf = load()?;
-        let mut s = Self { bpf, links: BTreeMap::new(), lo_link: None, prio, reattached: 0 };
+        let mut s = Self { bpf, links: BTreeMap::new(), lo_link: None, want_lo: None, prio, reattached: 0 };
         {
             let mut trie: LpmTrie<&mut MapData, Ipv4Bytes, u8> =
                 LpmTrie::try_from(s.bpf.map_mut(MAP_BYPASS).ok_or_else(|| Fail::Error("bypass map missing".into()))?)
@@ -323,15 +326,24 @@ impl Steer {
     }
 
     pub fn attach_lo(&mut self, lo_ifindex: u32) -> Result<(), Fail> {
+        // wanted from now on, even if this attempt fails (verify_kernel retries it)
+        self.want_lo = Some(lo_ifindex);
         let (id, prio) = self.attach_one(PROG_LO_INGRESS, lo_ifindex, TcAttachType::Ingress)?;
         log!("attached {PROG_LO_INGRESS} to lo ingress (prio {prio})");
         self.lo_link = Some((lo_ifindex, id));
         Ok(())
     }
 
+    /// Is the lo ingress program in place (as far as kited knows after the last verify)?
+    pub fn lo_ok(&self) -> bool {
+        self.want_lo.is_none() || self.lo_link.is_some()
+    }
+
     /// Compare what we think is attached with the kernel and re-attach what someone removed
-    /// (a deleted filter, or a deleted clsact qdisc that took our filters with it).
-    pub fn verify_kernel(&mut self) {
+    /// (a deleted filter, or a deleted clsact qdisc that took our filters with it). Returns how
+    /// many tc changes it made (for the caller's own-event suppression).
+    pub fn verify_kernel(&mut self) -> usize {
+        let mut changes = 0;
         if let Some((lo, _)) = self.lo_link {
             if present(lo, TcAttachType::Ingress, PROG_LO_INGRESS) == Some(false) {
                 log!("{PROG_LO_INGRESS} is no longer on lo ingress; re-attaching");
@@ -339,13 +351,23 @@ impl Steer {
                 if let Some((_, id)) = self.lo_link.take() {
                     self.forget_link(PROG_LO_INGRESS, id);
                 }
-                match ensure_clsact(lo).and_then(|_| self.attach_lo(lo)) {
-                    Ok(()) => {
-                        self.reattached += 1;
-                        log!("re-attached {PROG_LO_INGRESS} to lo ingress (re-attach #{})", self.reattached);
-                    }
-                    Err(e) => log!("re-attaching lo: {}", e.msg()),
+            }
+        }
+        // lo is wanted but not attached (just dropped, or an earlier re-attach failed): retry
+        if let (Some(lo), true) = (self.want_lo, self.lo_link.is_none()) {
+            changes += 1;
+            // a kited lo filter we no longer track would make the attach fail with EEXIST
+            if present(lo, TcAttachType::Ingress, PROG_LO_INGRESS) == Some(true)
+                && tc::qdisc_detach_program(lo, TcHandle::from(TcAttachType::Ingress), PROG_LO_INGRESS).is_ok()
+            {
+                log!("removed an untracked {PROG_LO_INGRESS} filter from lo ingress");
+            }
+            match ensure_clsact(lo).and_then(|_| self.attach_lo(lo)) {
+                Ok(()) => {
+                    self.reattached += 1;
+                    log!("re-attached {PROG_LO_INGRESS} to lo ingress (re-attach #{})", self.reattached);
                 }
+                Err(e) => crate::log_limited!("ERROR re-attaching lo (retried on every resync): {}", e.msg()),
             }
         }
         let gone: Vec<Attached> = self
@@ -355,6 +377,7 @@ impl Steer {
             .map(|(a, _)| a.clone())
             .collect();
         for a in gone {
+            changes += 1;
             log!("{} is no longer on {} egress; re-attaching", a.kind.prog(), a.ifname);
             // the kernel already dropped it: forget aya's link (no netlink detach)
             if let Some((_, id)) = self.links.remove(&a.ifname) {
@@ -371,9 +394,11 @@ impl Steer {
                         self.reattached
                     );
                 }
-                Err(e) => log!("re-attaching {}: {}", a.ifname, e.msg()),
+                // left out of `links`: the caller's want/have diff retries it and reports it
+                Err(e) => crate::log_limited!("re-attaching {}: {}", a.ifname, e.msg()),
             }
         }
+        changes
     }
 
     /// Forget attachments whose interface is gone, was re-created under the same name (new
@@ -453,6 +478,7 @@ impl Steer {
 
     /// Detach everything this process attached (also happens implicitly on drop).
     pub fn detach_all(&mut self) {
+        self.want_lo = None;
         let names: Vec<String> = self.links.keys().cloned().collect();
         for n in names {
             self.detach_uplink(&n);

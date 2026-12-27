@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 use crate::netlink::{Link, Route, Rule, RTN_UNICAST, RT_TABLE_MAIN};
 use crate::steer::Attached;
 
+/// An uplink kited wants to steer but has no filter on (shown by `status` as STALE).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Missing {
+    pub ifname: String,
+    /// unix time of the first failed attach in this episode
+    pub since_unix: u64,
+    pub error: String,
+    /// another filter holds our tc priority there (another transparent proxy): not self-healed
+    pub conflict: bool,
+}
+
 /// Everything `down` needs to undo a run, written atomically to `<run-dir>/state.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
@@ -36,6 +47,19 @@ pub struct State {
     pub pin_dir: String,
     pub pinned: bool,
     pub attached: Vec<Attached>,
+    /// wanted uplinks without a filter right now (attach failed; retried with backoff)
+    #[serde(default)]
+    pub missing: Vec<Missing>,
+    /// false while the lo ingress program is missing (re-attach retried every resync)
+    #[serde(default = "yes")]
+    pub lo_attached: bool,
+    /// Android's default network as kited last saw it (informational: every uplink is steered)
+    #[serde(default)]
+    pub default_network: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl State {
@@ -111,7 +135,12 @@ pub fn listening(port: u16) -> (bool, bool) {
 /// How the uplinks are chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IfaceMode {
-    /// The interface of Android's default network (or the main-table default route elsewhere).
+    /// Every interface that is up and can carry IP traffic out (Ethernet, raw-IP, PPP, or no
+    /// link layer as clat's v4-*), minus loopback/VPN/IMS/tethering downstreams/modem base
+    /// devices, whether it is Android's default network or not (Wi-Fi and mobile both up, per-app
+    /// default networks, apps bound to a network, vendor dual-channel rules, the lingering old
+    /// network after a switch) and before its routes exist. Like the iptables data plane, which
+    /// marks in OUTPUT whatever interface a packet leaves on.
     Auto,
     List(Vec<String>),
 }
@@ -133,10 +162,20 @@ impl IfaceMode {
 }
 
 /// Interface names never used as uplinks in auto mode: loopback, VPN tunnels, IMS (VoLTE),
-/// clat's v4- stacked interfaces, dummies and tethering downstreams.
+/// dummies, tethering downstreams and the Qualcomm modem base devices (they carry the rmnet_data*
+/// traffic MAP-encapsulated, never plain IP). clat's `v4-*` interface (464XLAT on IPv6-only mobile
+/// networks) IS an uplink: there the IPv4 default route points at it.
 pub fn auto_excluded(name: &str) -> bool {
-    const P: &[&str] = &["lo", "tun", "ims", "v4-", "dummy", "ap", "swlan", "rndis", "ncm", "bt-pan", "p2p", "ifb"];
+    const P: &[&str] =
+        &["lo", "tun", "ims", "dummy", "ap", "swlan", "rndis", "ncm", "bt-pan", "p2p", "ifb", "rmnet_ipa", "rmnet_mhi"];
     P.iter().any(|p| name.starts_with(p))
+}
+
+/// Link types an uplink program can handle: ARPHRD_ETHER (14-byte MAC header) and the ones whose
+/// packets start at the IP header: ARPHRD_RAWIP (rmnet), ARPHRD_PPP, ARPHRD_NONE (tun-like: clat's
+/// v4-*, MediaTek ccmni). Tunnels with their own encapsulation (sit, ip6tnl, gre...) are skipped.
+pub fn uplink_hwtype(t: u16) -> bool {
+    matches!(t, 1 | 519 | 512 | 65534)
 }
 
 /// One of netd's default-network rules: `from all fwmark 0x0/0xffff iif lo lookup <table>` with no
@@ -169,19 +208,56 @@ pub fn android_default_table(rules: &[Rule], routes: &[Route]) -> Option<u32> {
     android_default_rule(rules, routes).map(|(t, _)| t)
 }
 
-pub fn pick_ifaces(mode: &IfaceMode, links: &[Link], routes: &[Route], rules: &[Rule]) -> Vec<String> {
-    let name_of = |idx: u32| links.iter().find(|l| l.index == idx && l.up).map(|l| l.name.clone());
+/// Interfaces of the default network (the main table off Android). Informational only: shown by
+/// `status` and used to tell the core that the network changed; steering covers every uplink.
+pub fn default_ifaces(links: &[Link], routes: &[Route], rules: &[Rule]) -> Vec<String> {
+    let table = android_default_table(rules, routes).unwrap_or(RT_TABLE_MAIN);
+    let mut out: Vec<String> = routes
+        .iter()
+        .filter(|r| r.table == table && r.dst_len == 0 && r.rtype == RTN_UNICAST)
+        .filter_map(|r| r.oif.and_then(|i| links.iter().find(|l| l.index == i && l.up)).map(|l| l.name.clone()))
+        .filter(|n| !auto_excluded(n))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// One line naming the default network and its IPv4 addresses. A change of this line (Wi-Fi AP
+/// switch on the same wlan0 included: the address changes) is a network change for the core.
+pub fn default_network_signature(
+    links: &[Link],
+    routes: &[Route],
+    rules: &[Rule],
+    addrs: &[(u32, std::net::Ipv4Addr)],
+) -> String {
+    let ifs = default_ifaces(links, routes, rules);
+    if ifs.is_empty() {
+        return String::new();
+    }
+    let table = android_default_table(rules, routes).unwrap_or(RT_TABLE_MAIN);
+    let mut parts = Vec::new();
+    for n in &ifs {
+        let idx = links.iter().find(|l| &l.name == n).map(|l| l.index).unwrap_or(0);
+        let mut a: Vec<String> = addrs.iter().filter(|(i, _)| *i == idx).map(|(_, a)| a.to_string()).collect();
+        a.sort();
+        parts.push(format!("{n}#{idx}[{}]", a.join(",")));
+    }
+    format!("table {table}: {}", parts.join(" "))
+}
+
+pub fn pick_ifaces(mode: &IfaceMode, links: &[Link], _routes: &[Route], _rules: &[Rule]) -> Vec<String> {
     let mut out: Vec<String> = match mode {
         IfaceMode::List(v) => v.iter().filter(|n| links.iter().any(|l| &l.name == *n && l.up)).cloned().collect(),
-        IfaceMode::Auto => {
-            let table = android_default_table(rules, routes).unwrap_or(RT_TABLE_MAIN);
-            routes
-                .iter()
-                .filter(|r| r.table == table && r.dst_len == 0 && r.rtype == RTN_UNICAST)
-                .filter_map(|r| r.oif.and_then(name_of))
-                .filter(|n| !auto_excluded(n))
-                .collect()
-        }
+        // Every up candidate, not just the default network's interface and not only once it has
+        // a default route: whichever network a packet leaves on, its egress already has our
+        // filter (the approach of attaching per network and following the default network had a
+        // window after every switch and missed non-default networks entirely).
+        IfaceMode::Auto => links
+            .iter()
+            .filter(|l| l.up && uplink_hwtype(l.hwtype) && !auto_excluded(&l.name))
+            .map(|l| l.name.clone())
+            .collect(),
     };
     out.sort();
     out.dedup();
@@ -212,11 +288,68 @@ mod tests {
             rule(16000, 1030, 0x10066, 0x1ffff, Some("lo")),
             rule(17000, 1031, 0x10067, 0x1ffff, None),
         ];
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["wlan0"]);
+        // every up uplink is steered, not only the default network's
         let m = IfaceMode::Auto;
-        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["wlan0"]);
+        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["rmnet_data1", "rmnet_data2", "wlan0"]);
         // Wi-Fi off: netd points the default rule at the mobile table
         rules[0].table = 1030;
-        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["rmnet_data2"]);
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["rmnet_data2"]);
+    }
+
+    #[test]
+    fn wifi_and_mobile_both_steered_down_and_odd_ifaces_skipped() {
+        let mut links = vec![link(1, "lo"), link(20, "wlan0"), link(30, "rmnet_data3"), link(40, "rmnet_data4")];
+        links[2].hwtype = 519;
+        links[3].hwtype = 519;
+        let mut sit = link(50, "sit0");
+        sit.hwtype = 776;
+        let mut ipa = link(60, "rmnet_ipa0");
+        ipa.hwtype = 519;
+        links.extend([sit, ipa, link(70, "dummy0"), link(80, "tun0")]);
+        // only wlan0 has a route yet: rmnet_data4 (up, no route) is attached too, ahead of its routes
+        let routes = vec![dflt(1020, 20)];
+        let rules = vec![rule(31000, 1020, 0, 0xffff, Some("lo"))];
+        let m = IfaceMode::Auto;
+        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["rmnet_data3", "rmnet_data4", "wlan0"]);
+        links[2].up = false;
+        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["rmnet_data4", "wlan0"]);
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["wlan0"]);
+    }
+
+    #[test]
+    fn clat_v4_interface_is_a_rawip_uplink() {
+        // IPv6-only mobile network with 464XLAT: the IPv4 default route points at v4-rmnet_data0
+        // (a tun device, ARPHRD_NONE), the IPv6 one at rmnet_data0
+        let mut v4 = link(31, "v4-rmnet_data0");
+        v4.hwtype = 65534;
+        let mut rm = link(30, "rmnet_data0");
+        rm.hwtype = 519;
+        let links = vec![link(1, "lo"), rm, v4];
+        let routes = vec![dflt(1030, 31)];
+        let rules = vec![rule(31000, 1030, 0, 0xffff, Some("lo"))];
+        assert_eq!(pick_ifaces(&IfaceMode::Auto, &links, &routes, &rules), vec!["rmnet_data0", "v4-rmnet_data0"]);
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["v4-rmnet_data0"]);
+        assert_eq!(crate::steer::Kind::from_hwtype(65534), crate::steer::Kind::Rawip);
+        assert!(!auto_excluded("v4-rmnet_data0"));
+        for n in ["lo", "tun0", "ims0", "dummy0", "ap0", "swlan0", "rndis0", "ncm0", "bt-pan", "p2p0"] {
+            assert!(auto_excluded(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn default_network_signature_follows_address_changes() {
+        let links = vec![link(1, "lo"), link(26, "wlan0"), link(30, "rmnet_data3")];
+        let routes = vec![dflt(1026, 26), dflt(1030, 30)];
+        let rules = vec![rule(31000, 1026, 0, 0xffff, Some("lo"))];
+        let a1 = vec![(26, "10.90.233.43".parse().unwrap()), (30, "10.1.2.3".parse().unwrap())];
+        let a2 = vec![(26, "192.168.1.5".parse().unwrap()), (30, "10.1.2.3".parse().unwrap())];
+        let s1 = default_network_signature(&links, &routes, &rules, &a1);
+        let s2 = default_network_signature(&links, &routes, &rules, &a2);
+        assert_eq!(s1, "table 1026: wlan0#26[10.90.233.43]");
+        // same wlan0 (same ifindex, same table), another AP: still a network change
+        assert_ne!(s1, s2);
+        assert_eq!(default_network_signature(&links, &[], &rules, &a1), "");
     }
 
     #[test]
@@ -228,12 +361,11 @@ mod tests {
         let mut oif = rule(11000, 1030, 0, 0xffff, Some("lo"));
         oif.oif = Some("rmnet_data3".into());
         let mut rules = vec![per_app, oif, rule(31000, 1020, 0, 0xffff, Some("lo"))];
-        let m = IfaceMode::Auto;
-        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["wlan0"]);
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["wlan0"]);
         assert_eq!(android_default_rule(&rules, &routes), Some((1020, 31000)));
         // a default-network rule whose table has no IPv4 default yet: the kernel falls through
         rules.push(rule(30500, 1040, 0, 0xffff, Some("lo")));
-        assert_eq!(pick_ifaces(&m, &links, &routes, &rules), vec!["wlan0"]);
+        assert_eq!(default_ifaces(&links, &routes, &rules), vec!["wlan0"]);
         // nothing has a default route: the first rule is still reported
         assert_eq!(android_default_rule(&rules, &[]), Some((1040, 30500)));
     }
@@ -243,6 +375,7 @@ mod tests {
         let links = vec![link(2, "eth0"), link(5, "tun0")];
         let routes = vec![dflt(254, 2), dflt(254, 5), dflt(100, 2)];
         assert_eq!(pick_ifaces(&IfaceMode::Auto, &links, &routes, &[]), vec!["eth0"]);
+        assert_eq!(default_ifaces(&links, &routes, &[]), vec!["eth0"]);
     }
 
     #[test]

@@ -15,6 +15,8 @@ const NLM_F_ACK: u16 = 4;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_DUMP: u16 = 0x300;
+/// The dump was interrupted by a change (inconsistent snapshot): treat it as failed and retry.
+const NLM_F_DUMP_INTR: u16 = 0x10;
 
 const RTM_GETLINK: u16 = 18;
 const RTM_GETADDR: u16 = 22;
@@ -114,6 +116,50 @@ pub struct Nl {
     seq: u32,
 }
 
+/// What `Nl::drain` read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Drained {
+    pub msgs: usize,
+    /// a non-tc message (link/address/route/rule) or a lost batch
+    pub other: bool,
+    /// ifindexes of RTM_NEWLINK messages with IFF_UP: a new uplink is attached right away
+    pub up_links: Vec<u32>,
+}
+
+/// rtnetlink message types of the tc family: qdisc, class, filter, chain (RTM_NEWQDISC = 36 ..
+/// RTM_GETTFILTER = 46, RTM_NEWCHAIN = 100 .. 102)
+pub fn is_tc_msg(ty: u16) -> bool {
+    (36..=47).contains(&ty) || (100..=103).contains(&ty)
+}
+
+impl Drained {
+    /// Account one datagram of netlink messages.
+    pub fn add(&mut self, mut b: &[u8]) {
+        while b.len() >= NLMSG_HDRLEN {
+            let len = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            let ty = u16::from_ne_bytes([b[4], b[5]]);
+            if len < NLMSG_HDRLEN || len > b.len() {
+                self.other = true;
+                return;
+            }
+            self.msgs += 1;
+            if !is_tc_msg(ty) {
+                self.other = true;
+            }
+            // RTM_NEWLINK (16): ifinfomsg { family u8, pad u8, type u16, index i32, flags u32, .. }
+            if ty == 16 && len >= NLMSG_HDRLEN + 16 {
+                let p = &b[NLMSG_HDRLEN..];
+                let index = u32::from_ne_bytes([p[4], p[5], p[6], p[7]]);
+                let flags = u32::from_ne_bytes([p[8], p[9], p[10], p[11]]);
+                if flags & libc::IFF_UP as u32 != 0 && !self.up_links.contains(&index) {
+                    self.up_links.push(index);
+                }
+            }
+            b = &b[align4(len).min(b.len())..];
+        }
+    }
+}
+
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -196,16 +242,26 @@ impl Nl {
     }
 
     /// Read and discard everything queued (events only matter as a "something changed" signal).
-    pub fn drain(&self) -> usize {
+    /// Says whether anything other than tc (qdisc/filter) changes came in: kited's own attach and
+    /// detach produce tc events, which must not trigger another resync right away.
+    pub fn drain(&self) -> Drained {
         let mut buf = vec![0u8; 65536];
-        let mut n = 0;
+        let mut d = Drained::default();
         loop {
             let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if r <= 0 {
-                // ENOBUFS (overrun) also just means "changed"
-                return n;
+            if r < 0 {
+                // ENOBUFS (overrun): events were lost, so it may have been anything
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS) {
+                    d.msgs += 1;
+                    d.other = true;
+                    continue;
+                }
+                return d;
             }
-            n += 1;
+            if r == 0 {
+                return d;
+            }
+            d.add(&buf[..r as usize]);
         }
     }
 
@@ -229,6 +285,7 @@ impl Nl {
     /// (after the nlmsghdr) of data messages.
     fn collect(&self, seq: u32) -> io::Result<Vec<(u16, Vec<u8>)>> {
         let mut out = Vec::new();
+        let mut intr = false;
         let mut buf = vec![0u8; 65536];
         loop {
             let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -243,6 +300,7 @@ impl Nl {
             while b.len() >= NLMSG_HDRLEN {
                 let len = u32_of(&b[0..4]).unwrap() as usize;
                 let ty = u16::from_ne_bytes([b[4], b[5]]);
+                let flags = u16::from_ne_bytes([b[6], b[7]]);
                 let mseq = u32_of(&b[8..12]).unwrap();
                 if len < NLMSG_HDRLEN || len > b.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "short netlink message"));
@@ -252,7 +310,12 @@ impl Nl {
                 if mseq != seq {
                     continue;
                 }
+                // read the dump to its end so the next request starts clean, then fail it
+                intr |= flags & NLM_F_DUMP_INTR != 0;
                 match ty {
+                    NLMSG_DONE if intr => {
+                        return Err(io::Error::other("netlink dump interrupted by a change (NLM_F_DUMP_INTR)"))
+                    }
                     NLMSG_DONE => return Ok(out),
                     NLMSG_ERROR => {
                         let err = payload.get(..4).map(|x| i32::from_ne_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0);
@@ -494,6 +557,33 @@ mod tests {
         assert_eq!(u32_of(v[0].1), Some(7990));
         assert_eq!(str_of(v[1].1), "lo");
         assert_eq!(u32_of(v[2].1), Some(2026));
+    }
+
+    #[test]
+    fn drained_tells_tc_only_batches_apart() {
+        fn msg(ty: u16) -> Vec<u8> {
+            let mut m = Vec::new();
+            m.extend_from_slice(&20u32.to_ne_bytes());
+            m.extend_from_slice(&ty.to_ne_bytes());
+            m.extend_from_slice(&[0u8; 14]);
+            m
+        }
+        let mut d = Drained::default();
+        // RTM_NEWTFILTER + RTM_DELTFILTER + RTM_NEWQDISC: what kited's own attach produces
+        d.add(&[msg(44), msg(45), msg(36)].concat());
+        assert_eq!(d, Drained { msgs: 3, other: false, up_links: vec![] });
+        // RTM_NEWLINK, ifindex 26, IFF_UP
+        let mut nl = Vec::new();
+        nl.extend_from_slice(&32u32.to_ne_bytes());
+        nl.extend_from_slice(&16u16.to_ne_bytes());
+        nl.extend_from_slice(&[0u8; 10]); // flags, seq, pid
+        nl.extend_from_slice(&[0u8; 4]); // family, pad, type
+        nl.extend_from_slice(&26u32.to_ne_bytes());
+        nl.extend_from_slice(&(libc::IFF_UP as u32).to_ne_bytes());
+        nl.extend_from_slice(&[0u8; 4]); // change
+        d.add(&nl);
+        assert_eq!(d, Drained { msgs: 4, other: true, up_links: vec![26] });
+        assert!(is_tc_msg(100) && !is_tc_msg(24) && !is_tc_msg(32));
     }
 
     #[test]

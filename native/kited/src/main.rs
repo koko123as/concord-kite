@@ -7,7 +7,7 @@ mod netlink;
 mod steer;
 mod sys;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,6 +32,61 @@ macro_rules! log {
 }
 pub(crate) use log;
 
+/// `log!` for lines that can repeat in a loop (retried errors): the same text is written at most
+/// once a minute; the next copy after that says how many were held back.
+macro_rules! log_limited {
+    ($($t:tt)*) => {{
+        let m = format!($($t)*);
+        if let Some(line) = $crate::limit_line(m) {
+            $crate::log!("{}", line);
+        }
+    }};
+}
+pub(crate) use log_limited;
+
+/// How long an identical `log_limited!` line is held back.
+const LOG_REPEAT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Rate limiter behind `log_limited!`: Some(line to write) or None (held back).
+pub fn limit_line(m: String) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<String, (Instant, u32)>>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() > 128 {
+        map.retain(|_, (t, _)| now.duration_since(*t) < LOG_REPEAT_WINDOW * 10);
+    }
+    match map.get_mut(&m) {
+        Some((t, held)) if now.duration_since(*t) < LOG_REPEAT_WINDOW => {
+            *held += 1;
+            None
+        }
+        Some((t, held)) => {
+            let line = if *held > 0 { format!("{m} (+{held} identical lines held back)") } else { m };
+            *t = now;
+            *held = 0;
+            Some(line)
+        }
+        None => {
+            map.insert(m.clone(), (now, 0));
+            Some(m)
+        }
+    }
+}
+
+/// One JSON event line on stdout for the supervisor (`up --json`). A closed pipe (supervisor
+/// gone) must not kill kited: println! would panic on EPIPE, so write errors are ignored.
+fn emit(json_out: bool, v: serde_json::Value) {
+    if json_out {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    }
+}
+
 /// Process exit codes (stable; scripts/ebpf.sh keys off them).
 pub mod exit {
     pub const OK: i32 = 0;
@@ -43,6 +98,10 @@ pub mod exit {
     pub const PERMISSION: i32 = 6;
     pub const NO_LISTENER: i32 = 7;
     pub const CONFLICT: i32 = 8;
+    /// `--stale-exit`: a wanted uplink or lo stayed without its filter that long; the supervisor
+    /// restarts kited (a fresh process rebuilds every attachment). Filters still in place are
+    /// left attached so working uplinks stay steered during the restart.
+    pub const STALE: i32 = 9;
 }
 
 #[derive(Debug)]
@@ -105,13 +164,17 @@ up options:
                       module's iptables marks 0x1000000/0x4000000/0x8000000)
   --table N           routing table for the local route (default 2026)
   --rule-pref N       ip rule priority (default 7990)
-  --ifaces auto|LIST  uplinks (default auto = Android default network; LIST = wlan0,rmnet_data0)
+  --ifaces auto|LIST  uplinks (default auto = every up interface with an IPv4 default route in
+                      any routing table, v4-* (464XLAT) included; LIST = wlan0,rmnet_data0)
   --bypass-cidr LIST  extra destinations to leave alone (repeatable, comma separated)
   --no-default-bypass do not add the reserved ranges and default DNS upstreams
   --steer-dns         also steer port 53 (default: system DNS untouched)
   --no-tcp / --no-udp leave that protocol alone
   --tc-prio N         tc filter priority (default 1); refused if another filter uses it
   --allow-no-listener start even if nothing listens on --port
+  --stale-exit SECS   a wanted uplink (or lo) without its filter for 30 s despite retries gets an
+                      in-process rebuild; still missing SECS seconds after that: exit with status 9
+                      so the supervisor restarts kited (default 0 = never exit, keep retrying)
   --daemon            fork into the background once ready (log to --log)
   --log FILE          daemon log file (default <run-dir>/kited.log)
 ";
@@ -136,6 +199,7 @@ struct Opts {
     udp: bool,
     tc_prio: u16,
     allow_no_listener: bool,
+    stale_exit: u64,
     daemon: bool,
     log_file: Option<PathBuf>,
 }
@@ -170,6 +234,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         udp: true,
         tc_prio: 1,
         allow_no_listener: false,
+        stale_exit: 0,
         daemon: false,
         log_file: None,
     };
@@ -195,6 +260,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-udp" => o.udp = false,
             "--tc-prio" => o.tc_prio = val(a)?.parse().map_err(|_| "bad --tc-prio")?,
             "--allow-no-listener" => o.allow_no_listener = true,
+            "--stale-exit" => o.stale_exit = val(a)?.parse().map_err(|_| "bad --stale-exit")?,
             "--daemon" => o.daemon = true,
             "--log" => o.log_file = Some(val(a)?.into()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -310,20 +376,122 @@ fn cleanup(st: &State, run_dir: &Path) {
 
 // ---------------------------------------------------------------- up
 
+/// A wanted uplink whose attach failed (kept until it is attached or no longer wanted).
+struct MissingRec {
+    since_unix: u64,
+    error: String,
+    conflict: bool,
+    /// an error a fresh kited may not hit (stale aya state, a transient kernel error) rather than
+    /// a lasting refusal (another filter at our tc priority, unsupported device, permission)
+    escalate: bool,
+}
+
+/// What one resync found and did.
+#[derive(Debug, Default, Clone, Copy)]
+struct Outcome {
+    /// tc attach/detach operations attempted (they produce tc netlink events of our own)
+    tc_changes: usize,
+    /// every wanted uplink and lo have their filter
+    healthy: bool,
+}
+
 struct Runner {
     o: Opts,
     st: State,
     steer: Steer,
     /// last logged uplink decision, so every change (and only a change) reaches the log
     last_choice: String,
+    missing: BTreeMap<String, MissingRec>,
+    /// since when an escalating problem (lo or an uplink without its filter) persists
+    stale_since: Option<Instant>,
+    /// default network + its addresses at the last resync (None before the first)
+    last_sig: Option<String>,
+    /// last reported problem text ("" = healthy), so the log/event fires on changes only
+    last_problem: String,
+    /// the current stale episode already had its in-process rebuild
+    rebuilt: bool,
 }
 
 impl Runner {
+    fn new(o: Opts, st: State, steer: Steer) -> Self {
+        Runner {
+            o,
+            st,
+            steer,
+            last_choice: String::new(),
+            missing: BTreeMap::new(),
+            stale_since: None,
+            last_sig: None,
+            last_problem: String::new(),
+            rebuilt: false,
+        }
+    }
+
+    /// In-process rebuild after a problem outlasted the retries: load the programs afresh (new
+    /// aya objects, no remembered links), re-pin the maps, attach lo and every uplink again.
+    fn rebuild(&mut self) -> Outcome {
+        log!("rebuilding: loading the eBPF programs again and re-attaching everything ({})", self.problem());
+        let new = match Steer::new(self.o.bpf_config(self.st.lo_ifindex), &self.o.bypass_all(), self.o.tc_prio) {
+            Ok(s) => s,
+            Err(e) => {
+                log!("rebuild: loading failed ({}); keeping the current attachments", e.msg());
+                return Outcome::default();
+            }
+        };
+        self.steer.detach_all();
+        // the old programs and links go with the old object (filters already detached above)
+        self.steer = new;
+        if self.st.pinned {
+            if let Err(e) = self.steer.pin(&self.o.pin_dir) {
+                log!("rebuild: pinning maps failed ({e}); 'status' counters may be stale");
+            }
+        }
+        let lo = self.st.lo_ifindex;
+        if let Err(e) = steer::ensure_clsact(lo).and_then(|_| self.steer.attach_lo(lo)) {
+            log!("rebuild: attaching lo failed ({}); retried on every resync", e.msg());
+        }
+        self.missing.clear();
+        self.last_choice.clear();
+        let mut out = self.resync();
+        out.tc_changes += 1;
+        out
+    }
+
     fn save(&mut self) {
         self.st.attached = self.steer.attached();
+        self.st.lo_attached = self.steer.lo_ok();
+        self.st.missing = self
+            .missing
+            .iter()
+            .map(|(k, m)| sys::Missing {
+                ifname: k.clone(),
+                since_unix: m.since_unix,
+                error: m.error.clone(),
+                conflict: m.conflict,
+            })
+            .collect();
         if let Err(e) = self.st.save(&self.o.run_dir) {
-            log!("writing state: {e}");
+            log_limited!("writing state: {e}");
         }
+    }
+
+    /// One line naming what is not steered right now; "" when everything wanted is.
+    fn problem(&self) -> String {
+        let mut p: Vec<String> = Vec::new();
+        if !self.steer.lo_ok() {
+            p.push("lo ingress filter missing (steered packets cannot reach the core)".into());
+        }
+        for (k, m) in &self.missing {
+            p.push(format!("{k}: {}{}", if m.conflict { "conflict: " } else { "" }, m.error));
+        }
+        p.join("; ")
+    }
+
+    fn missing_json(&self) -> Vec<serde_json::Value> {
+        self.missing
+            .iter()
+            .map(|(k, m)| json!({"ifname": k, "since_unix": m.since_unix, "conflict": m.conflict, "error": m.error}))
+            .collect()
     }
 
     fn set_sysctl(&mut self, path: &str, want: &str, only_if: Option<&str>) {
@@ -372,28 +540,47 @@ impl Runner {
     }
 
     /// Re-read links/addresses/routes/rules and converge attachments to the wanted uplinks.
-    fn resync(&mut self) {
+    fn resync(&mut self) -> Outcome {
+        let mut out = Outcome::default();
+        let json_out = self.o.json;
         let mut n = match Nl::open() {
             Ok(n) => n,
-            Err(e) => return log!("resync: netlink: {e}"),
+            Err(e) => {
+                log_limited!("resync: netlink: {e} (retrying)");
+                return out;
+            }
         };
-        let (Ok(links), Ok(routes), Ok(rules), Ok(addrs)) = (n.links(), n.routes4(), n.rules4(), n.addrs4()) else {
-            return log!("resync: netlink dump failed, will retry on the next event");
+        let (links, routes, rules, addrs) = match (n.links(), n.routes4(), n.rules4(), n.addrs4()) {
+            (Ok(l), Ok(rt), Ok(ru), Ok(ad)) => (l, rt, ru, ad),
+            (l, rt, ru, ad) => {
+                let e = [l.err(), rt.err(), ru.err(), ad.err()].into_iter().flatten().next();
+                log_limited!(
+                    "resync: netlink dump failed ({}); retrying",
+                    e.map(|e| e.to_string()).unwrap_or_default()
+                );
+                return out;
+            }
         };
         let local: BTreeSet<Ipv4Addr> = addrs.iter().map(|(_, a)| *a).collect();
         if let Err(e) = self.steer.set_local(&local) {
-            log!("updating local addresses: {}", e.msg());
+            log_limited!("updating local addresses: {}", e.msg());
         }
         // keep our rule/route even if something flushed them
         let rule_ok = rules
             .iter()
             .any(|r| r.prio == self.o.rule_pref && r.table == self.o.table && r.fwmark == self.o.steer_mark);
-        if !rule_ok && n.add_rule(self.o.rule_pref, self.o.steer_mark, self.o.table).is_ok() {
-            log!("ip rule was missing, re-added");
+        if !rule_ok {
+            match n.add_rule(self.o.rule_pref, self.o.steer_mark, self.o.table) {
+                Ok(()) => log!("ip rule was missing, re-added"),
+                Err(e) => log_limited!("ip rule is missing and re-adding it failed: {e}"),
+            }
         }
         let route_ok = routes.iter().any(|r| r.table == self.o.table && r.dst_len == 0 && r.rtype == 2);
-        if !route_ok && n.add_local_route(self.o.table, self.st.lo_ifindex).is_ok() {
-            log!("local route was missing, re-added");
+        if !route_ok {
+            match n.add_local_route(self.o.table, self.st.lo_ifindex) {
+                Ok(()) => log!("local route was missing, re-added"),
+                Err(e) => log_limited!("local route is missing and re-adding it failed: {e}"),
+            }
         }
 
         // The sysctls steered packets need on lo: if something reset them, steered packets fail
@@ -405,20 +592,25 @@ impl Runner {
         // an interface re-created under the same name (Wi-Fi HAL, network switch) has a new
         // ifindex and none of our filters: forget the old attachment so it is attached again
         let mut changed = self.steer.forget_stale(&links) > 0;
-        // what the kernel really has, not what we remember (someone may have deleted a filter)
-        self.steer.verify_kernel();
+        // what the kernel really has, not what we remember (someone may have deleted a filter);
+        // lo ingress is re-attached here, every resync until it works
+        out.tc_changes += self.steer.verify_kernel();
 
         let want: BTreeSet<String> = sys::pick_ifaces(&self.o.ifaces, &links, &routes, &rules).into_iter().collect();
+        let sig = sys::default_network_signature(&links, &routes, &rules, &addrs);
         let choice = match &self.o.ifaces {
             IfaceMode::Auto => {
                 let ifs: Vec<String> = want
                     .iter()
                     .map(|n| format!("{n}#{}", links.iter().find(|l| &l.name == n).map(|l| l.index).unwrap_or(0)))
                     .collect();
-                match sys::android_default_rule(&rules, &routes) {
-                    Some((t, p)) => format!("default network: rule pref {p} -> table {t} -> {ifs:?}"),
-                    None => format!("default network: no netd default rule, main table -> {ifs:?}"),
-                }
+                let dn = match sys::android_default_rule(&rules, &routes) {
+                    Some((t, p)) => {
+                        format!("rule pref {p} -> table {t} -> {:?}", sys::default_ifaces(&links, &routes, &rules))
+                    }
+                    None => format!("main table -> {:?}", sys::default_ifaces(&links, &routes, &rules)),
+                };
+                format!("uplinks (every interface with an IPv4 default route): {ifs:?}; default network: {dn}")
             }
             IfaceMode::List(_) => format!("uplinks (fixed list): {want:?}"),
         };
@@ -427,36 +619,93 @@ impl Runner {
             self.last_choice = choice;
         }
         let have = self.steer.attached_names();
-        if want == have {
-            self.save();
-            if changed && self.o.json {
-                println!("{}", json!({"event": "ifaces", "ifaces": self.steer.attached_names()}));
+        if want != have {
+            changed = true;
+            for gone in have.difference(&want) {
+                out.tc_changes += 1;
+                self.steer.detach_uplink(gone);
             }
-            return;
-        }
-        changed = true;
-        for gone in have.difference(&want) {
-            self.steer.detach_uplink(gone);
-        }
-        for new in want.difference(&have) {
-            let Some(l) = links.iter().find(|l| &l.name == new) else { continue };
-            if let Err(e) = self.steer.attach_uplink(&l.name, l.index, Kind::from_hwtype(l.hwtype)) {
-                log!("ERROR attaching {}: {} (this uplink is NOT steered)", l.name, e.msg());
-                if self.o.json {
-                    println!(
-                        "{}",
-                        json!({"event": "attach_error", "ifname": l.name, "code": e.code(), "message": e.msg()})
-                    );
+            for new in want.difference(&have) {
+                let Some(l) = links.iter().find(|l| &l.name == new) else { continue };
+                out.tc_changes += 1;
+                match self.steer.attach_uplink(&l.name, l.index, Kind::from_hwtype(l.hwtype)) {
+                    Ok(()) => {
+                        self.missing.remove(&l.name);
+                    }
+                    Err(e) => {
+                        log_limited!("ERROR attaching {}: {} (this uplink is NOT steered; retrying)", l.name, e.msg());
+                        let conflict = matches!(e, Fail::Conflict(_));
+                        if !self.missing.contains_key(&l.name) {
+                            emit(
+                                json_out,
+                                json!({"event": "attach_error", "ifname": l.name, "code": e.code(), "message": e.msg()}),
+                            );
+                        }
+                        let since_unix = self.missing.get(&l.name).map(|m| m.since_unix).unwrap_or_else(sys::now_unix);
+                        self.missing.insert(
+                            l.name.clone(),
+                            MissingRec {
+                                since_unix,
+                                error: e.msg().to_string(),
+                                conflict,
+                                escalate: matches!(e, Fail::Error(_)),
+                            },
+                        );
+                    }
                 }
             }
+            if want.is_empty() {
+                log!("no uplink right now (offline?); waiting for a default route");
+            }
         }
-        if want.is_empty() {
-            log!("no uplink right now (offline?); waiting for a default network");
+        let attached = self.steer.attached_names();
+        self.missing.retain(|k, _| want.contains(k) && !attached.contains(k));
+
+        // the default network changed (another network, or the same interface with another
+        // address after a Wi-Fi AP switch): the supervisor tells the core to drop its old
+        // connections and DNS cache, which still belong to the previous network
+        self.st.default_network = sig.clone();
+        if let Some(prev) = &self.last_sig {
+            if *prev != sig && !sig.is_empty() {
+                log!("default network changed: {prev:?} -> {sig:?}");
+                emit(json_out, json!({"event": "netchange", "from": prev, "to": sig}));
+            }
+        }
+        self.last_sig = Some(sig);
+
+        let lo_ok = self.steer.lo_ok();
+        out.healthy = lo_ok && self.missing.is_empty();
+        if !lo_ok || self.missing.values().any(|m| m.escalate) {
+            self.stale_since.get_or_insert_with(Instant::now);
+        } else {
+            self.stale_since = None;
+        }
+        let problem = self.problem();
+        if problem != self.last_problem {
+            if problem.is_empty() {
+                log!("every wanted uplink and lo are steered again");
+                emit(json_out, json!({"event": "healthy"}));
+            } else {
+                log!("NOT steered right now: {problem}");
+                emit(
+                    json_out,
+                    json!({
+                        "event": "stale",
+                        "lo": lo_ok,
+                        "missing": self.missing_json(),
+                        // for the supervisor's sh: FAIL_MODE=closed blocks exactly these (all when !lo)
+                        "missing_ifaces": self.missing.keys().cloned().collect::<Vec<_>>().join(" "),
+                        "message": problem,
+                    }),
+                );
+            }
+            self.last_problem = problem;
         }
         self.save();
-        if changed && self.o.json {
-            println!("{}", json!({"event": "ifaces", "ifaces": self.steer.attached_names()}));
+        if changed {
+            emit(json_out, json!({"event": "ifaces", "ifaces": self.steer.attached_names()}));
         }
+        out
     }
 
     fn recheck_sysctls(&mut self) {
@@ -534,10 +783,10 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         pin_dir: o.pin_dir.display().to_string(),
         ..Default::default()
     };
-    let mut r = Runner { o: o.clone(), st, steer, last_choice: String::new() };
+    let mut r = Runner::new(o.clone(), st, steer);
     r.save();
 
-    let res = (|| -> Result<(), Fail> {
+    let res = (|| -> Result<Outcome, Fail> {
         match r.steer.pin(&r.o.pin_dir) {
             Ok(()) => r.st.pinned = true,
             Err(e) => log!("WARNING: pinning maps failed ({e}); 'status' will not show counters"),
@@ -545,32 +794,30 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         r.setup_routing()?;
         r.st.lo_clsact_created = steer::ensure_clsact(lo)?;
         r.save();
+        // lo ingress is required: without it no steered packet reaches the core
         r.steer.attach_lo(lo)?;
-        // Uplinks present at start must attach, or `up` fails (a taken tc priority = exit 8).
-        // Later uplinks (network switches) are attached by resync, which only logs failures.
         let mut n = nl()?;
-        let (links, routes, rules, addrs) = match (n.links(), n.routes4(), n.rules4(), n.addrs4()) {
-            (Ok(l), Ok(rt), Ok(ru), Ok(ad)) => (l, rt, ru, ad),
-            _ => return Err(Fail::Error("netlink dump failed".into())),
-        };
+        let addrs = n.addrs4().map_err(|e| Fail::Error(format!("listing addresses: {e}")))?;
         // the phone's own addresses first, so replies to apps are never taken for new flows
         let local: BTreeSet<Ipv4Addr> = addrs.iter().map(|(_, a)| *a).collect();
         r.steer.set_local(&local)?;
-        for name in sys::pick_ifaces(&r.o.ifaces, &links, &routes, &rules) {
-            if let Some(l) = links.iter().find(|l| l.name == name) {
-                r.steer.attach_uplink(&l.name, l.index, Kind::from_hwtype(l.hwtype))?;
-            }
-        }
-        r.resync();
-        Ok(())
+        // Uplinks are attached by resync, at start as after a network switch: one that fails
+        // (another filter at our tc priority, a device in the middle of a switch) is reported
+        // (status STALE, "stale" event -> run/last_error) and retried with backoff instead of
+        // failing the whole data plane. (`check` refuses up front when another tc program holds
+        // our priority on the default network's interface.)
+        Ok(r.resync())
     })();
-    if let Err(e) = res {
-        r.steer.detach_all();
-        let st = r.st.clone();
-        drop(r);
-        cleanup(&st, &o.run_dir);
-        return Err(e);
-    }
+    let first = match res {
+        Ok(x) => x,
+        Err(e) => {
+            r.steer.detach_all();
+            let st = r.st.clone();
+            drop(r);
+            cleanup(&st, &o.run_dir);
+            return Err(e);
+        }
+    };
     log!(
         "up: proxy {}:{} core-mark {:#x} steer-mark {:#x} uplinks {:?}",
         o.proxy_ip,
@@ -580,18 +827,30 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         r.steer.attached_names()
     );
     ready(Ok(&r.st));
-    if o.json {
-        println!("{}", json!({"event": "ready", "pid": r.st.pid, "ifaces": r.steer.attached_names()}));
+    emit(
+        o.json,
+        json!({"event": "ready", "pid": r.st.pid, "ifaces": r.steer.attached_names(), "missing": r.missing_json()}),
+    );
+    if let LoopEnd::Stale(why) = event_loop(&mut r, first) {
+        // Leave every filter, the rule and the route in place (working uplinks stay steered)
+        // and exit without running destructors (aya would detach on drop). The next kited
+        // cleans up after this run from state.json and attaches everything afresh.
+        log!(
+            "still not steered {}s after the rebuild: {why}; exiting (status 9) so the supervisor restarts kited",
+            o.stale_exit
+        );
+        emit(
+            o.json,
+            json!({"event": "error", "code": exit::STALE, "message": format!("not steered for {}s: {why}", o.stale_exit)}),
+        );
+        std::process::exit(exit::STALE);
     }
-    event_loop(&mut r);
     log!("shutting down");
     r.steer.detach_all();
     let st = r.st.clone();
     drop(r);
     cleanup(&st, &o.run_dir);
-    if o.json {
-        println!("{}", json!({"event": "down"}));
-    }
+    emit(o.json, json!({"event": "down"}));
     log!("down");
     Ok(())
 }
@@ -602,10 +861,79 @@ const RESYNC_DEBOUNCE: Duration = Duration::from_millis(700);
 const RESYNC_MAX_DELAY: Duration = Duration::from_secs(2);
 /// Resync without any event this often (catches missed events; logs only changes).
 const PERIODIC_RESYNC: Duration = Duration::from_secs(15);
+/// tc events arriving this soon after kited's own attach/detach are its own echo: ignored.
+const OWN_EVENT_QUIET: Duration = Duration::from_millis(1500);
+/// A wanted uplink or lo without its filter this long (despite the retries): rebuild in process.
+const REBUILD_AFTER: Duration = Duration::from_secs(30);
+/// kited.log size at which kited asks the supervisor to trim it (`log_big` event).
+const LOG_CAP: u64 = 512 * 1024;
+
+/// Retry delay after `streak` resyncs in a row that failed or had to repair something:
+/// 1, 2, 4, 8, 16, 30 s.
+fn backoff(streak: u32) -> Duration {
+    if streak == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs((1u64 << (streak - 1).min(5)).min(30))
+}
+
+/// Retry/backoff bookkeeping of the event loop.
+#[derive(Debug)]
+struct Pace {
+    /// resyncs in a row that failed or changed something (reset by a quiet, healthy one)
+    streak: u32,
+    /// earliest time the next event-triggered resync may run (damps fights over a filter)
+    not_before: Instant,
+    /// retry while something wanted is missing
+    retry_at: Option<Instant>,
+    /// ignore tc-only netlink batches until then (our own attach/detach)
+    quiet_until: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Pace { streak: 0, not_before: now, retry_at: None, quiet_until: now }
+    }
+
+    fn after(&mut self, out: Outcome, now: Instant) {
+        if out.tc_changes > 0 {
+            self.quiet_until = now + OWN_EVENT_QUIET;
+        }
+        if out.healthy && out.tc_changes == 0 {
+            self.streak = 0;
+        } else {
+            self.streak = (self.streak + 1).min(16);
+        }
+        // a normal network switch (one resync with changes) adds no delay; repeated repairs do
+        self.not_before = now + if self.streak >= 2 { backoff(self.streak - 1) } else { Duration::ZERO };
+        self.retry_at = if out.healthy { None } else { Some(now + backoff(self.streak.max(1))) };
+    }
+
+    /// Should a batch of netlink events trigger a resync?
+    fn wants_events(&self, d: &netlink::Drained, now: Instant) -> bool {
+        d.msgs > 0 && (d.other || now >= self.quiet_until)
+    }
+}
+
+enum LoopEnd {
+    Signal,
+    Stale(String),
+    Error,
+}
+
+/// Size of our stderr (kited.log under the supervisor), when it is a regular file.
+fn stderr_size() -> Option<u64> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(2, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    Some(st.st_size as u64)
+}
 
 /// Block on signals and rtnetlink events; resync 700 ms after the last event of a burst (at most
-/// 2 s after its first event) and every 15 s regardless.
-fn event_loop(r: &mut Runner) {
+/// 2 s after its first event), every 15 s regardless, and with backoff (1 s .. 30 s) while a
+/// wanted uplink or lo has no filter. tc events caused by kited's own attach/detach are ignored.
+fn event_loop(r: &mut Runner, first: Outcome) -> LoopEnd {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::sigemptyset(&mut set);
@@ -619,59 +947,110 @@ fn event_loop(r: &mut Runner) {
     let ev = match Nl::events() {
         Ok(e) => Some(e),
         Err(e) => {
-            log!("WARNING: cannot watch netlink events ({e}); uplink changes will not be followed");
+            log!("WARNING: cannot watch netlink events ({e}); uplink changes are picked up every 15 s only");
             None
         }
     };
+    let stale_exit = (r.o.stale_exit > 0).then(|| Duration::from_secs(r.o.stale_exit));
+    let mut pace = Pace::new(Instant::now());
+    pace.after(first, Instant::now());
     let mut deadline: Option<Instant> = None;
     // first event of the current burst: a steady trickle of events (Wi-Fi scan results arrive as
     // link events) must not postpone the resync forever
     let mut burst: Option<Instant> = None;
     let mut next_periodic = Instant::now() + PERIODIC_RESYNC;
+    let mut log_big_sent: Option<Instant> = None;
     loop {
-        if deadline.is_none() && Instant::now() >= next_periodic {
-            // safety net for missed or overflowed netlink events
-            r.resync();
+        let now = Instant::now();
+        // A problem that outlasted the backoff retries: first rebuild in process (fresh aya
+        // objects), then, if it is still there, exit 9 for the supervisor (`--stale-exit`).
+        match r.stale_since {
+            None => r.rebuilt = false,
+            Some(since) if !r.rebuilt && now.duration_since(since) >= REBUILD_AFTER => {
+                r.rebuilt = true;
+                let out = r.rebuild();
+                pace.after(out, Instant::now());
+                if r.stale_since.is_some() {
+                    // a fresh period before giving up
+                    r.stale_since = Some(Instant::now());
+                }
+                continue;
+            }
+            Some(since) => {
+                if stale_exit.is_some_and(|l| r.rebuilt && now.duration_since(since) >= l) {
+                    return LoopEnd::Stale(r.problem());
+                }
+            }
+        }
+        let due = |t: Option<Instant>| t.is_some_and(|t| now >= t);
+        if due(deadline) || due(pace.retry_at) || (deadline.is_none() && now >= next_periodic) {
+            if !due(deadline) && !due(pace.retry_at) {
+                // periodic: also the moment to look at the log size
+                if stderr_size().is_some_and(|s| s > LOG_CAP)
+                    && log_big_sent.is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
+                {
+                    emit(r.o.json, json!({"event": "log_big"}));
+                    log_big_sent = Some(now);
+                }
+            }
+            deadline = None;
+            burst = None;
+            let out = r.resync();
+            pace.after(out, Instant::now());
             next_periodic = Instant::now() + PERIODIC_RESYNC;
+            // our own attach/detach just queued tc events: read them now, inside the quiet window
+            if let Some(e) = &ev {
+                let d = e.drain();
+                if pace.wants_events(&d, Instant::now()) {
+                    let n = Instant::now();
+                    burst = Some(n);
+                    deadline = Some((n + RESYNC_DEBOUNCE).max(pace.not_before));
+                }
+            }
             continue;
         }
         let mut fds = vec![libc::pollfd { fd: sfd, events: libc::POLLIN, revents: 0 }];
         if let Some(e) = &ev {
             fds.push(libc::pollfd { fd: e.raw_fd(), events: libc::POLLIN, revents: 0 });
         }
-        let wake = deadline.map_or(next_periodic, |d| d.min(next_periodic));
-        let timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32;
+        let mut wake = next_periodic;
+        let stale_wake =
+            r.stale_since.and_then(|s| if !r.rebuilt { Some(s + REBUILD_AFTER) } else { stale_exit.map(|l| s + l) });
+        for t in [deadline, pace.retry_at, stale_wake].into_iter().flatten() {
+            wake = wake.min(t);
+        }
+        let timeout = wake.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32;
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             log!("poll: {}", std::io::Error::last_os_error());
-            return;
+            return LoopEnd::Error;
         }
         if fds[0].revents & libc::POLLIN != 0 {
             let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
             unsafe { libc::read(sfd, (&mut info as *mut libc::signalfd_siginfo).cast(), std::mem::size_of_val(&info)) };
             if info.ssi_signo == libc::SIGHUP as u32 {
                 log!("SIGHUP: resync");
-                r.resync();
+                let out = r.resync();
+                pace.after(out, Instant::now());
                 continue;
             }
             log!("signal {} received", info.ssi_signo);
-            return;
+            return LoopEnd::Signal;
         }
         if fds.len() > 1 && fds[1].revents & libc::POLLIN != 0 {
-            ev.as_ref().map(|e| e.drain());
+            let d = ev.as_ref().map(|e| e.drain()).unwrap_or_default();
             let now = Instant::now();
-            let first = *burst.get_or_insert(now);
-            deadline = Some((now + RESYNC_DEBOUNCE).min(first + RESYNC_MAX_DELAY));
-            continue;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            deadline = None;
-            burst = None;
-            r.resync();
-            next_periodic = Instant::now() + PERIODIC_RESYNC;
+            // an interface just came up that has no filter yet: attach right away (no debounce),
+            // so its first packets are already steered
+            let new_up = d.up_links.iter().any(|i| !r.steer.attached().iter().any(|a| a.ifindex == *i));
+            if pace.wants_events(&d, now) {
+                let first = *burst.get_or_insert(now);
+                let wait = if new_up { now } else { (now + RESYNC_DEBOUNCE).min(first + RESYNC_MAX_DELAY) };
+                deadline = Some(wait.max(pace.not_before));
+            }
         }
     }
 }
@@ -779,10 +1158,13 @@ fn status(o: &Opts) -> i32 {
         Nl::open().ok()?.rules4().ok().map(|rs| rs.iter().any(|r| r.table == s.table && r.fwmark == s.steer_mark))
     });
     // Network view right now, to compare with what kited attached (network-switch problems):
-    // which uplink(s) Android's default network uses, and per attached uplink whether the
-    // interface still has that ifindex and our filter is really on its egress.
+    // which uplinks kited should steer (every interface with an IPv4 default route), which one is
+    // Android's default network, per attached uplink whether the interface still has that ifindex
+    // and our filter is really on its egress, and every wanted uplink (and lo) without a filter.
     let mut net = serde_json::Value::Null;
     let mut uplink_check = Vec::<serde_json::Value>::new();
+    let mut missing = Vec::<serde_json::Value>::new();
+    let mut lo_present: Option<bool> = None;
     if let Ok(mut n) = Nl::open() {
         if let (Ok(l), Ok(r), Ok(ru)) = (n.links(), n.routes4(), n.rules4()) {
             let mode = st.as_ref().map(|s| IfaceMode::parse(&s.ifaces_mode)).unwrap_or(IfaceMode::Auto);
@@ -791,10 +1173,27 @@ fn status(o: &Opts) -> i32 {
             net = json!({
                 "default_rule_pref": rule.map(|x| x.1),
                 "default_table": rule.map(|x| x.0),
+                "default_ifaces": sys::default_ifaces(&l, &r, &ru),
                 "want_ifaces": want.iter().map(|w| json!({
                     "ifname": w, "ifindex": l.iter().find(|x| &x.name == w).map(|x| x.index),
                 })).collect::<Vec<_>>(),
             });
+            if let Some(s) = st.as_ref().filter(|_| running) {
+                lo_present = steer::present(
+                    s.lo_ifindex,
+                    aya::programs::tc::TcAttachType::Ingress,
+                    kited_common::PROG_LO_INGRESS,
+                );
+                for w in want.iter().filter(|w| !s.attached.iter().any(|a| &a.ifname == *w)) {
+                    let rec = s.missing.iter().find(|m| &m.ifname == w);
+                    missing.push(json!({
+                        "ifname": w,
+                        "since_unix": rec.map(|m| m.since_unix),
+                        "conflict": rec.map(|m| m.conflict),
+                        "error": rec.map(|m| m.error.clone()),
+                    }));
+                }
+            }
             if let Some(s) = st.as_ref().filter(|_| running) {
                 for a in &s.attached {
                     let now = l.iter().find(|x| x.name == a.ifname);
@@ -832,6 +1231,11 @@ fn status(o: &Opts) -> i32 {
         "rule_present": rule,
         "network": net,
         "uplink_check": uplink_check,
+        "missing": missing,
+        "lo_filter_present": lo_present,
+        "healthy": running && missing.is_empty() && lo_present != Some(false)
+            && uplink_check.iter().all(|c| c["ok"].as_bool() == Some(true)),
+        "default_network": st.as_ref().filter(|_| running).map(|s| s.default_network.clone()),
         "sysctls": sysctls,
         "counters": counters.as_ref().ok(),
         "counters_error": counters.as_ref().err(),
@@ -856,9 +1260,26 @@ fn status(o: &Opts) -> i32 {
                 s.attached.iter().map(|a| format!("{} ({:?}, prio {})", a.ifname, a.kind, a.prio)).collect();
             println!("  uplinks: {}", if ifs.is_empty() { "none".into() } else { ifs.join(", ") });
             println!("  ip rule present: {}", rule.map(|b| b.to_string()).unwrap_or("?".into()));
+            if lo_present == Some(false) {
+                println!("  lo ingress filter: MISSING (steered packets cannot reach the core)  <-- STALE");
+            }
+            for m in &missing {
+                println!(
+                    "  uplink {}: wanted but NOT attached{}  <-- STALE",
+                    m["ifname"].as_str().unwrap_or("?"),
+                    match m["error"].as_str() {
+                        Some(e) => format!(
+                            " ({}{e}; since {})",
+                            if m["conflict"].as_bool() == Some(true) { "conflict: " } else { "" },
+                            m["since_unix"]
+                        ),
+                        None => " (not tried yet)".into(),
+                    }
+                );
+            }
             for c in &uplink_check {
                 println!(
-                    "  uplink {}: attached ifindex {} / now {} / filter on egress {} / default network {}{}",
+                    "  uplink {}: attached ifindex {} / now {} / filter on egress {} / wanted {}{}",
                     c["ifname"].as_str().unwrap_or("?"),
                     c["attached_ifindex"],
                     c["ifindex_now"],
@@ -867,7 +1288,11 @@ fn status(o: &Opts) -> i32 {
                     if c["ok"].as_bool() == Some(true) { "" } else { "  <-- STALE" }
                 );
             }
-            println!("  default network now: {net}");
+            println!(
+                "  default network (kited): {}",
+                if s.default_network.is_empty() { "none" } else { &s.default_network }
+            );
+            println!("  network now: {net}");
             println!("  sysctls: {}", serde_json::Value::Object(sysctls.clone()));
         } else if st.is_some() {
             println!("  stale state file from a crashed run: run 'kited-ebpf down'");
@@ -965,13 +1390,17 @@ fn probe(o: &Opts) -> i32 {
                 ),
                 0,
             );
+            // Another tc program at our priority on the default network's interface means another
+            // transparent proxy (or tool) is active: refuse. On the other uplinks it is only a
+            // warning: kited steers the rest and reports that one (status / last_error).
+            let dflt = sys::default_ifaces(&l, &r, &ru);
             for name in &ifs {
                 let Some(link) = l.iter().find(|x| &x.name == name) else { continue };
                 let other = steer::foreign_at(link.index, aya::programs::tc::TcAttachType::Egress, o.tc_prio);
                 add(
                     &format!("tc_prio_{name}_egress_free"),
                     other.is_none(),
-                    true,
+                    dflt.contains(name) || matches!(o.ifaces, IfaceMode::List(_)),
                     match &other {
                         Some(f) => format!("tc prio {} on {name} egress is used by {f}", o.tc_prio),
                         None => format!("tc prio {} on {name} egress is free", o.tc_prio),
@@ -1137,6 +1566,50 @@ mod tests {
         let c = o.bpf_config(1);
         assert_eq!(c.flags, FLAG_TCP);
         assert!(o.daemon);
+    }
+
+    #[test]
+    fn backoff_and_pace() {
+        let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        let t = Instant::now();
+        let mut p = Pace::new(t);
+        // one network switch: changes, healthy -> no delay for the next events, no retry
+        p.after(Outcome { tc_changes: 2, healthy: true }, t);
+        assert_eq!((p.streak, p.not_before, p.retry_at), (1, t, None));
+        assert_eq!(p.quiet_until, t + OWN_EVENT_QUIET);
+        // our own tc echo is ignored inside the quiet window, a link/route event is not
+        let tc_only = netlink::Drained { msgs: 2, other: false, up_links: vec![] };
+        let link = netlink::Drained { msgs: 1, other: true, up_links: vec![] };
+        assert!(!p.wants_events(&tc_only, t));
+        assert!(p.wants_events(&link, t));
+        assert!(p.wants_events(&tc_only, t + OWN_EVENT_QUIET));
+        // failing attaches: retries back off, event-triggered resyncs are damped too
+        p.after(Outcome { tc_changes: 1, healthy: false }, t);
+        assert_eq!(p.retry_at, Some(t + Duration::from_secs(2)));
+        assert_eq!(p.not_before, t + Duration::from_secs(1));
+        p.after(Outcome { tc_changes: 1, healthy: false }, t);
+        assert_eq!(p.retry_at, Some(t + Duration::from_secs(4)));
+        // a quiet healthy resync resets everything
+        p.after(Outcome { tc_changes: 0, healthy: true }, t);
+        assert_eq!((p.streak, p.retry_at, p.not_before), (0, None, t));
+    }
+
+    #[test]
+    fn repeated_log_lines_are_held_back() {
+        let m = format!("test line {}", std::process::id());
+        assert_eq!(limit_line(m.clone()).as_deref(), Some(m.as_str()));
+        assert_eq!(limit_line(m.clone()), None);
+        assert_eq!(limit_line(m.clone()), None);
+        assert!(limit_line(format!("{m} other")).is_some());
+    }
+
+    #[test]
+    fn stale_exit_flag() {
+        assert_eq!(parse_args(&args("up")).unwrap().stale_exit, 0);
+        assert_eq!(parse_args(&args("up --stale-exit 30")).unwrap().stale_exit, 30);
+        assert!(parse_args(&args("up --stale-exit x")).is_err());
+        assert_eq!(exit::STALE, 9);
     }
 
     #[test]

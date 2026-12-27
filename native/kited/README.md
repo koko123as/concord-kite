@@ -49,22 +49,41 @@ egress, which made the core's own upstream packets loop back into the core on mo
 socket mark is never rewritten, so the core's routing-mark is always seen there. The gid rule only
 sets `skb->mark`, so it does not survive such a rewrite; the core's routing-mark does. The
 `bypass_sk_mark` counter (a subset of `bypass_mark`) counts packets that only the socket mark
-caught. Forwarded packets and minisockets (SYN-ACK, TIME_WAIT) have no full socket and are judged
-by `skb->mark` alone.
+caught. Minisockets (SYN-ACK, TIME_WAIT) have no full socket and are judged by `skb->mark` alone.
+Forwarded packets (hotspot / USB-tethered clients: `skb->ingress_ifindex != 0`, or no socket at
+all) are never steered (`bypass_forwarded`): shared devices go direct in eBPF mode, as documented.
 
-Uplinks are picked from Android's default-network rule (`from all fwmark 0x0/0xffff iif lo lookup
-<table>` with no `uidrange` / `oif` selector; per-app default networks are ignored, and a table
-without an IPv4 default route falls through to the next such rule, as the kernel does) and
-followed on netlink link/address/route/rule/tc events (resync 700 ms after the last event, at most
-2 s after the first of a burst) plus a resync every 15 s, so Wi-Fi ↔ mobile switches re-attach
-within ~1–2 s. On every resync kited also drops attachments whose interface is gone or was
-re-created under the same name (new ifindex) or changed link type, reads the filters back from the
-kernel and re-attaches any that someone removed, removes leftover kited filters before attaching,
-and sets lo's `accept_local` / `rp_filter` again if something reset them. `status` shows the
-default network as kited sees it now and, per attached uplink, whether its ifindex still matches
-and the filter is still on egress (`STALE` otherwise). IMS, tun, clat `v4-*` and tethering interfaces are never
-used in `auto` mode. kited never deletes a clsact qdisc (lo included); its own filters are found
-by program name, so nobody else's filter is touched.
+Uplinks (`--ifaces auto`): every interface that is up and can carry IP (ARPHRD Ethernet, raw-IP,
+PPP, or none as clat's `v4-*` and MediaTek `ccmni*`), except loopback, `tun*` (VPN), `ims*`,
+`dummy*`, `ifb*`, `p2p*`, tethering downstreams (`ap*`, `swlan*`, `rndis*`, `ncm*`, `bt-pan`) and
+the Qualcomm modem base devices (`rmnet_ipa*`, `rmnet_mhi*`). Not only Android's default network
+and not only once it has routes: Wi-Fi and mobile both up, per-app default networks, apps bound to
+a network, vendor dual-channel rules and the old network lingering after a switch all leave through
+an interface that already carries the filter. On IPv6-only mobile networks (464XLAT) the IPv4
+default route points at `v4-*`, which is attached as a raw-IP uplink at tc prio 1, ahead of clat's
+own program (PRIO_CLAT 4). The default network (netd's `from all fwmark 0x0/0xffff iif lo lookup
+<table>` rule) is still computed, for `status` and to detect a network change.
+
+Resyncs run on netlink link/address/route/rule/tc events (700 ms after the last event, at most 2 s
+after the first of a burst; at once when an interface without a filter comes up) plus every 15 s.
+tc events kited's own attach/detach caused (the next 1.5 s) are ignored, so a resync never triggers
+the next one. On every resync kited drops attachments whose interface is gone, was re-created
+(new ifindex) or changed link type, reads the filters back from the kernel and re-attaches any that
+someone removed (lo ingress included: lo stays wanted for the whole run, so a failed re-attach is
+retried every time), removes leftover kited filters before attaching, re-adds its rule/route and
+sets lo's `accept_local` / `rp_filter` again if something reset them. A wanted uplink that fails to
+attach is recorded as missing (status STALE, `stale` event) and retried with backoff (1, 2, 4, 8,
+16, 30 s; repeated repairs also damp event-triggered resyncs). If lo or an uplink stays missing for
+30 s for a reason a fresh start may cure (not a conflict, unsupported device or permission), kited
+rebuilds in process (loads the programs again, re-pins, re-attaches everything); still missing
+`--stale-exit` seconds after that, it exits with status 9 and leaves its filters in place so the
+supervisor's restart keeps working uplinks steered. When the default network or its address changes
+(also a Wi-Fi AP switch on the same `wlan0`), kited emits `netchange` so the module can reset the
+core's connections. Lines that can repeat (retried errors) are written at most once a minute; when
+stderr (kited.log) passes 512 KiB kited emits `log_big` for the supervisor to trim it. kited never
+deletes a clsact qdisc (lo included); its own filters are found by program name, so nobody else's
+filter is touched. Inspired by the reconcile/backoff design of sing-box reF1nd's eBPF inbound
+(NetProxy), reimplemented here: no code taken from it.
 
 ## Interface
 
@@ -72,7 +91,7 @@ by program name, so nobody else's filter is touched.
 kited up [--port 7893] [--proxy-ip 127.0.0.1] [--mark 0x2000000] [--steer-mark 0x10000000]
          [--table 2026] [--rule-pref 7990] [--ifaces auto|wlan0,rmnet_data0]
          [--bypass-cidr LIST]... [--no-default-bypass] [--steer-dns] [--no-tcp] [--no-udp]
-         [--tc-prio 1] [--allow-no-listener] [--daemon] [--log FILE] [--json]
+         [--tc-prio 1] [--allow-no-listener] [--stale-exit SECS] [--daemon] [--log FILE] [--json]
 kited down    [--json]
 kited status  [--json]
 kited probe   [--json]
@@ -84,19 +103,26 @@ common: --run-dir DIR (default /data/adb/kited; the module uses /data/adb/concor
 - `up` stays in the foreground; SIGTERM/SIGINT tear everything down, SIGHUP forces a resync. With
   `--json`, stdout carries one JSON object per line: `{"event":"ready",...}`,
   `{"event":"ifaces","ifaces":[...]}`, `{"event":"attach_error",...}`,
-  `{"event":"error","code":N,"message":"..."}`, `{"event":"down"}`. Logs go to stderr.
-- `--tc-prio` is used as is: if another filter (not kited's) sits at that priority on lo ingress
-  or on an uplink's egress, `up` fails with exit 8 instead of sharing the priority.
+  `{"event":"stale","lo":bool,"missing":[...],"missing_ifaces":"a b","message":"..."}`,
+  `{"event":"healthy"}`, `{"event":"netchange","from":"...","to":"..."}`, `{"event":"log_big"}`,
+  `{"event":"error","code":N,"message":"..."}`, `{"event":"down"}`. Logs go to stderr, in local
+  time when `TZ` is set (POSIX form, e.g. `LCL-08:00`; the module passes the phone's offset).
+  A closed stdout never stops kited.
+- `--tc-prio` is used as is: another filter (not kited's) at that priority on lo ingress makes
+  `up` fail with exit 8; on an uplink's egress that uplink is left unsteered and reported as a
+  conflict (status, `stale` event) instead of sharing the priority.
 - `down` is idempotent and also cleans up after a crashed/killed instance: it removes kited's
   filters (by program name), its ip rule and route, restores the sysctls it changed and removes
   the pinned maps. It does not remove clsact qdiscs.
 - `status --json`: `running`, `pid`, `ifaces`, `listener`, `rule_present`, `counters`, `config`,
-  `stale_state`, `network` (default rule pref/table and the uplinks it gives now), `uplink_check`
-  (per attached uplink: `attached_ifindex`, `ifindex_now`, `filter_present`, `wanted`, `ok`),
-  `sysctls`.
+  `stale_state`, `network` (default rule pref/table/ifaces and the uplinks wanted now),
+  `uplink_check` (per attached uplink: `attached_ifindex`, `ifindex_now`, `filter_present`,
+  `wanted`, `ok`), `missing` (wanted but not attached, with the last error), `lo_filter_present`,
+  `healthy`, `default_network`, `sysctls`.
 - `probe --json`: `ok` plus `checks[]` (`name`, `ok`, `critical`, `detail`). Critical: root,
   `bpf_load` (programs pass the verifier: needs `bpf_sk_assign`, Linux 5.7+), `clsact_lo`,
-  the tc priority being free on lo ingress and on the current uplinks, the steer mark being unused.
+  the tc priority being free on lo ingress and on the default network's uplink (a warning on the
+  other uplinks), the steer mark being unused.
 
 | exit | meaning |
 |-----:|---------|
@@ -109,11 +135,12 @@ common: --run-dir DIR (default /data/adb/kited; the module uses /data/adb/concor
 | 6 | permission denied (not root / EPERM) |
 | 7 | nothing listens on the proxy port (`up` without `--allow-no-listener`) |
 | 8 | conflict: tc priority or fwmark bit already used by something else |
+| 9 | `--stale-exit`: lo or an uplink stayed without its filter after retries and a rebuild |
 
 ## Scope
 
 IPv4 only (IPv6 passes untouched; the module's `BLOCK_IPV6` fail-fast rules handle it), phone-local
-traffic only (hotspot/USB clients are not steered), no per-app selection, port 53 left alone (the
+traffic only (hotspot/USB clients are not steered: forwarded packets pass), no per-app selection, port 53 left alone (the
 module's `DNS_HIJACK` uses an iptables nat REDIRECT), IPv4 fragments pass direct.
 
 ## Build
