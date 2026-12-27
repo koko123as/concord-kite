@@ -196,6 +196,17 @@ stop_core() {
   log "core stopped"
 }
 
+# state-changing commands hold the state lock (lib.sh); a child of a lock holder (the API running
+# "restart", restart running stop + start) inherits it through CONCORD_LOCKED
+case "$1" in
+  start|stop|restart|apply|reload|rollback)
+    if ! take_lock; then
+      log "$1: busy (state lock held by pid $(cat "$RUN/api.lock/pid" 2>/dev/null))"
+      echo "ERROR 正在执行其他操作，请稍后再试"; exit 1
+    fi
+    trap drop_lock EXIT ;;
+esac
+
 case "$1" in
   start)
     [ "${WEB_AUTO_START:-1}" = 1 ] && sh $DIR/scripts/web.sh start >/dev/null 2>&1

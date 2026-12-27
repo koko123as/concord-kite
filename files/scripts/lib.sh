@@ -64,45 +64,27 @@ redact() {
     print out s }'
 }
 
-# ---------- Clash API (no curl: raw HTTP over nc; token never on a command line) ----------
+# ---------- Clash API over the bundled curl (token from a 0600 header file, never on argv) ----------
 # api METHOD PATH [BODY] -> prints "CODE<newline>BODY" ; returns 0 when a response came back
+# (a 204 prints only the code line). API_MAX_TIME (default 60 s) bounds the whole request.
 api() {
   _m=$1; _p=$2; _b=$3; _w=$RUN/.api.$$
-  rm -rf "$_w"; mkdir -p "$_w" || return 1
-  _len=$(printf '%s' "$_b" | wc -c | tr -d ' ')
-  # The core keeps the socket open after answering and drops a request whose client
-  # half-closes early, so: write through a fifo kept open, poll until the answer is complete
-  # (headers + Content-Length bytes), then close. Timeout 60 s.
-  mkfifo "$_w/in" || { rm -rf "$_w"; return 1; }
-  nc_cmd 127.0.0.1 "$CONTROLLER_PORT" < "$_w/in" > "$_w/out" 2>/dev/null &
-  _ncp=$!
-  exec 3> "$_w/in"
-  { printf '%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n' "$_m" "$_p"
-    # token straight from the file: printf is not a builtin in mksh, so it must not be an argument
-    [ -s "$TOKEN_FILE" ] && { printf 'Authorization: Bearer '; tr -d '\r\n' < "$TOKEN_FILE"; printf '\r\n'; }
-    printf 'Content-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' "$_len" "$_b"
-  } >&3 2>/dev/null
-  _i=0
-  while [ $_i -lt 600 ]; do
-    [ -d "/proc/$_ncp" ] || break
-    if [ -s "$_w/out" ]; then
-      _h=$(awk '{n += length($0) + 1} /^\r?$/ {print n; exit}' "$_w/out")
-      if [ -n "$_h" ]; then
-        _cl=$(awk -F': *' 'tolower($1)=="content-length"{print $2+0; exit} /^\r?$/{exit}' "$_w/out")
-        _tot=$(wc -c < "$_w/out" | tr -d ' ')
-        [ $((_tot - _h)) -ge "${_cl:-0}" ] && break
-      fi
-    fi
-    sleep 0.1; _i=$((_i + 1))
-  done
-  exec 3>&-
-  kill "$_ncp" 2>/dev/null
-  _resp=$(cat "$_w/out" 2>/dev/null); rm -rf "$_w"
-  [ -n "$_resp" ] || return 1
-  printf '%s\n' "$_resp" | awk 'NR==1{print $2; next} body{print; next} /^\r?$/{body=1}'
-}
-nc_cmd() {
-  if [ -n "$BB" ]; then "$BB" nc -w 15 "$@"; else toybox nc -w 15 "$@"; fi
+  rm -rf "$_w"; mkdir -p "$_w" && chmod 700 "$_w" || return 1
+  [ -x "$DIR/bin/curl" ] || { rm -rf "$_w"; return 1; }
+  { printf 'Content-Type: application/json\n'
+    [ -s "$TOKEN_FILE" ] && { printf 'Authorization: Bearer '; tr -d '\r\n' < "$TOKEN_FILE"; printf '\n'; }
+  } > "$_w/h"
+  set -- -q -s -o "$_w/o" -w '%{http_code}' --noproxy '*' --connect-timeout 5 --max-time "${API_MAX_TIME:-60}" \
+    -X "$_m" -H "@$_w/h"
+  case "$_m" in
+    GET|DELETE|HEAD) [ -n "$_b" ] && set -- "$@" --data-binary @- ;;
+    *) set -- "$@" --data-binary @- ;;
+  esac
+  _code=$(printf '%s' "$_b" | "$DIR/bin/curl" "$@" "http://127.0.0.1:$CONTROLLER_PORT$_p" 2>/dev/null)
+  case "$_code" in ''|000) rm -rf "$_w"; return 1 ;; esac
+  printf '%s\n' "$_code"
+  [ -s "$_w/o" ] && awk 1 "$_w/o"
+  rm -rf "$_w"; return 0
 }
 
 # ---------- profiles ----------
@@ -122,18 +104,30 @@ trim_log() {   # $1 file, $2 max bytes (default 524288), keeps the last 1000 lin
 # ask lmkd not to kill a daemon under memory pressure
 protect_pid() { [ -n "$1" ] && echo -1000 > "/proc/$1/oom_score_adj" 2>/dev/null; }
 
-# lock shared by the panel CGI and the subscription updater; stale only when its holder is gone
+# ---------- state lock ----------
+# One lock for everything that changes the module's state (concord.sh start/stop/restart/apply/
+# reload/rollback, geo updates, action.sh, the daemon's API / supervisor / updater). The holder
+# exports CONCORD_LOCKED=<its pid>; a child script that sees its parent's live lock does not take
+# it again (no self-deadlock when the API holds the lock and runs "concord.sh restart").
+# take_lock [try]: wait up to 120 s (try: give up at once when busy). Stale only when its holder
+# is gone. drop_lock releases only a lock this shell took.
 take_lock() {
+  if [ -n "${CONCORD_LOCKED:-}" ]; then
+    _h=$(cat "$RUN/api.lock/pid" 2>/dev/null)
+    if [ "$_h" = "$CONCORD_LOCKED" ] && [ -d "/proc/$_h" ]; then LOCK_MINE=; return 0; fi
+  fi
   _i=0
   while ! mkdir "$RUN/api.lock" 2>/dev/null; do
     _h=$(cat "$RUN/api.lock/pid" 2>/dev/null)
     if [ -n "$_h" ] && [ ! -d "/proc/$_h" ]; then rm -rf "$RUN/api.lock"; continue; fi
+    [ "${1:-}" = try ] && return 1
     _i=$((_i + 1)); [ $_i -gt 480 ] && return 1
     sleep 0.25
   done
   echo $$ > "$RUN/api.lock/pid"
+  CONCORD_LOCKED=$$; export CONCORD_LOCKED; LOCK_MINE=1
 }
-drop_lock() { rm -rf "$RUN/api.lock"; }
+drop_lock() { [ -n "${LOCK_MINE:-}" ] && rm -rf "$RUN/api.lock"; LOCK_MINE=; unset CONCORD_LOCKED; }
 
 current_id() { _c=$(cat "$PROF/current" 2>/dev/null); [ -n "$_c" ] && [ -d "$PROF/$_c" ] && echo "$_c"; }
 # fix21: pid of a live process from a pid file whose cmdline contains $2 (no extra sh)

@@ -568,6 +568,9 @@ give_up() {
 }
 
 run() {
+  # the long-lived supervisor never holds (or inherits) the state lock: its event handlers
+  # (core_reset on netchange, feature fallbacks) run outside it
+  unset CONCORD_LOCKED
   echo $$ > "$SUPF"
   echo -1000 > "/proc/$$/oom_score_adj" 2>/dev/null
   n=0; ns=0; t0=$(date +%s); first=1

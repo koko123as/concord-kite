@@ -1,5 +1,9 @@
 #!/system/bin/sh
 DATA=/data/adb/concord
+. $DATA/scripts/lib.sh
+# hold the state lock across "check status, then start or stop" (concord.sh inherits it)
+take_lock || { echo "Busy: another operation is running, try again in a moment"; exit 1; }
+trap drop_lock EXIT
 if [ "$(sh $DATA/scripts/concord.sh status)" = stopped ]; then
   echo "Starting Concord..."
   sh $DATA/scripts/concord.sh start

@@ -17,6 +17,10 @@ if [ "$2" != force ]; then
   [ -n "$last" ] && [ $((now - last)) -lt $((H * 3600)) ] && exit 0
 fi
 [ "$1" = update ] || { echo "usage: geo.sh update [force]" >&2; exit 2; }
+# state lock (lib.sh): a forced update (panel) waits for it, an automatic one tries later
+if [ "$2" = force ]; then take_lock || { echo "ERROR 正在执行其他操作，请稍后再试"; exit 1; }
+else take_lock try || { echo "ERROR busy"; exit 75; }; fi
+trap 'rm -rf "$W"; drop_lock' EXIT
 
 # local file : remote asset (only files the module already uses are refreshed)
 changed=; failed=; same=
