@@ -43,7 +43,8 @@ pub type Ipv4Bytes = [u8; 4];
 pub mod stat {
     /// IPv4 TCP/UDP packets seen at uplink egress.
     pub const SEEN: u32 = 0;
-    /// Skipped: carried the core's mark (the proxy's own upstream traffic).
+    /// Skipped: carried the core's mark or the steer mark, on skb->mark or on the owning socket's
+    /// SO_MARK (the proxy's own upstream traffic).
     pub const BYPASS_MARK: u32 = 1;
     /// Skipped: destination in a bypass CIDR, a local address, or port 53.
     pub const BYPASS_DST: u32 = 2;
@@ -61,7 +62,10 @@ pub mod stat {
     pub const ASSIGN_ERR: u32 = 8;
     /// Header rewrite / redirect helper failed (packet passed unmodified or dropped by the kernel).
     pub const ERR: u32 = 9;
-    pub const COUNT: u32 = 10;
+    /// Subset of `BYPASS_MARK`: skb->mark had lost the core/steer bit at tc egress (rewritten in
+    /// POSTROUTING or by a qos hook) and only the socket's SO_MARK still had it.
+    pub const BYPASS_SK_MARK: u32 = 10;
+    pub const COUNT: u32 = 11;
 
     pub const NAMES: [&str; COUNT as usize] = [
         "seen",
@@ -74,6 +78,7 @@ pub mod stat {
         "no_listener",
         "assign_err",
         "err",
+        "bypass_sk_mark",
     ];
 }
 

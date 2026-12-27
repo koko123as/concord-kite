@@ -8,7 +8,10 @@
 //! Path of a steered packet (Linux 5.15 behaviour, file:function references are to v5.15):
 //!
 //! 1. An app's packet is routed to the uplink and reaches tc egress (`sch_handle_egress`,
-//!    net/core/dev.c) after netfilter POSTROUTING. If it is eligible we zero the destination MAC
+//!    net/core/dev.c) after netfilter POSTROUTING. Packets whose skb->mark OR owning socket's
+//!    SO_MARK (`bpf_sk_fullsock(skb->sk)->mark`) has a core-mark or steer-mark bit are left alone:
+//!    POSTROUTING may rewrite skb->mark on some uplinks (rmnet), never the socket's mark. The
+//!    check runs before the raw-IP header push. If it is eligible we zero the destination MAC
 //!    (or push a zeroed Ethernet header on a raw-IP device), OR `steer_mark` into skb->mark and
 //!    call `bpf_redirect(lo, BPF_F_INGRESS)`.
 //! 2. `skb_do_redirect` -> `__bpf_redirect` -> `__bpf_redirect_common` (net/core/filter.c):
@@ -55,7 +58,10 @@ use aya_ebpf::{
         __sk_buff, bpf_sock, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4, TC_ACT_OK,
         TC_ACT_UNSPEC,
     },
-    helpers::{bpf_redirect, bpf_sk_assign, bpf_sk_lookup_tcp, bpf_sk_lookup_udp, bpf_sk_release, bpf_skc_lookup_tcp},
+    helpers::{
+        bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp, bpf_sk_release,
+        bpf_skc_lookup_tcp,
+    },
     macros::{classifier, map},
     maps::{lpm_trie::Key, Array, HashMap, LpmTrie, PerCpuArray},
     programs::TcContext,
@@ -158,6 +164,28 @@ fn is_local(daddr: u32) -> bool {
     (daddr.to_ne_bytes()[0] == 127) || unsafe { KITED_LOCAL.get(&daddr).is_some() }
 }
 
+/// SO_MARK of the socket that owns the skb, 0 when there is none we can read.
+///
+/// `__sk_buff->sk` is a `PTR_TO_SOCK_COMMON_OR_NULL` for tc programs (Linux 5.1+): it must be
+/// NULL-checked before `bpf_sk_fullsock`, whose result (`PTR_TO_SOCKET_OR_NULL`) must be checked
+/// again before `bpf_sock->mark` (read from `sk->sk_mark`) may be loaded. No reference is taken, so
+/// nothing to release. Forwarded packets (hotspot) have no socket; request/time-wait minisockets
+/// (SYN-ACK, TIME_WAIT ACK/RST) are not full sockets: both give 0 and only skb->mark counts.
+/// Locally generated TCP and UDP (connected or not: ip_make_skb / skb_set_owner_w) carry their
+/// full socket here.
+#[inline(always)]
+fn socket_mark(ctx: &TcContext) -> u32 {
+    let sk = unsafe { (*skb(ctx)).__bindgen_anon_2.sk };
+    if sk.is_null() {
+        return 0;
+    }
+    let full = unsafe { bpf_sk_fullsock(sk) };
+    if full.is_null() {
+        return 0;
+    }
+    unsafe { (*full).mark }
+}
+
 /// Egress decision shared by both uplink programs. Returns true when the packet should be steered.
 #[inline(always)]
 fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
@@ -174,16 +202,21 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
         return false;
     }
     count(stat::SEEN);
-    // skb->mark at tc egress is the socket's SO_MARK (__ip_queue_xmit / ip_make_skb copy
-    // sk->sk_mark), so the core's routing-mark is visible here.
+    // skb->mark at tc egress normally still is the socket's SO_MARK (__ip_queue_xmit / ip_make_skb
+    // copy sk->sk_mark) plus whatever mangle OUTPUT set (the core-gid rule). Not reliable on every
+    // uplink: a vendor/Android rule in mangle POSTROUTING (or a qos/IPA hook) may overwrite it
+    // before tc egress – seen on rmnet_data* with the core's own upstream packets looping back. So
+    // the owning socket's SO_MARK, which nothing on the way rewrites, is checked as well.
     let mark = unsafe { (*skb(ctx)).mark };
-    if mark & cfg.core_mark_mask != 0 {
+    let guard = cfg.core_mark_mask | cfg.steer_mark;
+    if mark & guard != 0 {
+        // core traffic, or already steered once (never steer twice)
         count(stat::BYPASS_MARK);
         return false;
     }
-    if mark & cfg.steer_mark != 0 {
-        // never steer twice
+    if socket_mark(ctx) & guard != 0 {
         count(stat::BYPASS_MARK);
+        count(stat::BYPASS_SK_MARK);
         return false;
     }
     if cfg.flags & FLAG_SKIP_DNS != 0 && p.dport == 53u16.to_be() {

@@ -362,7 +362,8 @@ pub fn read_stats(pin_dir: &Path) -> Result<BTreeMap<&'static str, u64>, String>
     let map = aya::maps::Map::PerCpuArray(data);
     let arr: PerCpuArray<_, u64> = PerCpuArray::try_from(map).map_err(|e| format!("{e}"))?;
     let mut out = BTreeMap::new();
-    for i in 0..stat::COUNT {
+    // a map pinned by an older kited may be shorter: show what it has
+    for i in 0..stat::COUNT.min(arr.len()) {
         let v = arr.get(&i, 0).map_err(|e| format!("{e}"))?;
         out.insert(stat::NAMES[i as usize], v.iter().sum());
     }
