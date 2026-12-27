@@ -37,6 +37,8 @@ const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
 const FRA_TABLE: u16 = 15;
 const FRA_FWMASK: u16 = 16;
+const FRA_OIFNAME: u16 = 17;
+const FRA_UID_RANGE: u16 = 20;
 const TCA_KIND: u16 = 1;
 const TCA_OPTIONS: u16 = 2;
 const TCA_BPF_NAME: u16 = 7;
@@ -99,6 +101,12 @@ pub struct Rule {
     pub fwmask: u32,
     pub iif: Option<String>,
     pub action: u8,
+    /// `oif NAME` selector (netd's per-interface rules)
+    pub oif: Option<String>,
+    /// `uidrange A-B` selector: the rule only applies to some apps (netd's per-app networks)
+    pub uidrange: bool,
+    /// `from PREFIX` / `to PREFIX` selector (non-zero src_len / dst_len)
+    pub addr_selector: bool,
 }
 
 pub struct Nl {
@@ -344,7 +352,9 @@ impl Nl {
             if p.len() < 12 || p[0] != libc::AF_INET as u8 {
                 continue;
             }
-            let mut r = Rule { table: p[4] as u32, action: p[7], ..Default::default() };
+            // fib_rule_hdr: family, dst_len, src_len, tos, table, res1, res2, action, flags
+            let mut r =
+                Rule { table: p[4] as u32, action: p[7], addr_selector: p[1] != 0 || p[2] != 0, ..Default::default() };
             for (t, d) in attrs(&p[12..]) {
                 match t {
                     FRA_PRIORITY => r.prio = u32_of(d).unwrap_or(0),
@@ -352,6 +362,8 @@ impl Nl {
                     FRA_FWMARK => r.fwmark = u32_of(d).unwrap_or(0),
                     FRA_FWMASK => r.fwmask = u32_of(d).unwrap_or(0),
                     FRA_IIFNAME => r.iif = Some(str_of(d)),
+                    FRA_OIFNAME => r.oif = Some(str_of(d)),
+                    FRA_UID_RANGE => r.uidrange = true,
                     _ => {}
                 }
             }

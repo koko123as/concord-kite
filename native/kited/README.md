@@ -53,9 +53,16 @@ caught. Forwarded packets and minisockets (SYN-ACK, TIME_WAIT) have no full sock
 by `skb->mark` alone.
 
 Uplinks are picked from Android's default-network rule (`from all fwmark 0x0/0xffff iif lo lookup
-<table>`) and followed on netlink link/address/route/rule/tc events, so Wi-Fi ↔ mobile switches
-re-attach within ~1 s. On every resync kited also reads the filters back from the kernel and
-re-attaches any that someone removed. IMS, tun, clat `v4-*` and tethering interfaces are never
+<table>` with no `uidrange` / `oif` selector; per-app default networks are ignored, and a table
+without an IPv4 default route falls through to the next such rule, as the kernel does) and
+followed on netlink link/address/route/rule/tc events (resync 700 ms after the last event, at most
+2 s after the first of a burst) plus a resync every 15 s, so Wi-Fi ↔ mobile switches re-attach
+within ~1–2 s. On every resync kited also drops attachments whose interface is gone or was
+re-created under the same name (new ifindex) or changed link type, reads the filters back from the
+kernel and re-attaches any that someone removed, removes leftover kited filters before attaching,
+and sets lo's `accept_local` / `rp_filter` again if something reset them. `status` shows the
+default network as kited sees it now and, per attached uplink, whether its ifindex still matches
+and the filter is still on egress (`STALE` otherwise). IMS, tun, clat `v4-*` and tethering interfaces are never
 used in `auto` mode. kited never deletes a clsact qdisc (lo included); its own filters are found
 by program name, so nobody else's filter is touched.
 
@@ -84,7 +91,9 @@ common: --run-dir DIR (default /data/adb/kited; the module uses /data/adb/concor
   filters (by program name), its ip rule and route, restores the sysctls it changed and removes
   the pinned maps. It does not remove clsact qdiscs.
 - `status --json`: `running`, `pid`, `ifaces`, `listener`, `rule_present`, `counters`, `config`,
-  `stale_state`.
+  `stale_state`, `network` (default rule pref/table and the uplinks it gives now), `uplink_check`
+  (per attached uplink: `attached_ifindex`, `ifindex_now`, `filter_present`, `wanted`, `ok`),
+  `sysctls`.
 - `probe --json`: `ok` plus `checks[]` (`name`, `ok`, `critical`, `detail`). Critical: root,
   `bpf_load` (programs pass the verifier: needs `bpf_sk_assign`, Linux 5.7+), `clsact_lo`,
   the tc priority being free on lo ingress and on the current uplinks, the steer mark being unused.

@@ -14,7 +14,7 @@ use kited_common::{
 };
 
 use crate::cidr::Cidr4;
-use crate::netlink::{Filter, Nl, TC_PARENT_EGRESS, TC_PARENT_INGRESS};
+use crate::netlink::{Filter, Link, Nl, TC_PARENT_EGRESS, TC_PARENT_INGRESS};
 use crate::{log, Fail};
 
 pub static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/kited.bpf.o"));
@@ -304,11 +304,50 @@ impl Steer {
         }
     }
 
+    /// Forget attachments whose interface is gone, was re-created under the same name (new
+    /// ifindex: the kernel dropped our filter with the old device) or changed link type, so the
+    /// caller attaches the interface as it is now. Returns how many were dropped.
+    pub fn forget_stale(&mut self, links: &[Link]) -> usize {
+        let stale: Vec<(Attached, String)> = self
+            .links
+            .values()
+            .filter_map(|(a, _)| {
+                let why = match links.iter().find(|l| l.name == a.ifname) {
+                    None => "interface is gone".to_string(),
+                    Some(l) if l.index != a.ifindex => {
+                        format!("interface was re-created (ifindex {} -> {})", a.ifindex, l.index)
+                    }
+                    Some(l) if Kind::from_hwtype(l.hwtype) != a.kind => format!("link type changed to {}", l.hwtype),
+                    Some(_) => return None,
+                };
+                Some((a.clone(), why))
+            })
+            .collect();
+        for (a, why) in &stale {
+            log!("{}: {why}; dropping the old attachment", a.ifname);
+            if links.iter().any(|l| l.index == a.ifindex) {
+                self.detach_uplink(&a.ifname); // same ifindex, other type: really detach it
+            } else {
+                self.links.remove(&a.ifname); // device gone: the kernel already dropped the filter
+            }
+        }
+        stale.len()
+    }
+
     pub fn attach_uplink(&mut self, ifname: &str, ifindex: u32, kind: Kind) -> Result<(), Fail> {
         if self.links.contains_key(ifname) {
             return Ok(());
         }
         ensure_clsact(ifindex)?; // never deleted (lo included): others may share it (see README)
+                                 // a kited filter we no longer track (a failed detach, a crashed run, the other program
+                                 // after a link type change) would make the attach fail with EEXIST: remove it first
+        for prog in [PROG_EGRESS_ETH, PROG_EGRESS_RAWIP] {
+            if present(ifindex, TcAttachType::Egress, prog) == Some(true)
+                && tc::qdisc_detach_program(ifindex, TcHandle::from(TcAttachType::Egress), prog).is_ok()
+            {
+                log!("removed a leftover {prog} filter from {ifname} egress");
+            }
+        }
         let (id, prio) = self.attach_one(kind.prog(), ifindex, TcAttachType::Egress)?;
         log!("attached {} to {ifname} egress (ifindex {ifindex}, prio {prio})", kind.prog());
         self.links.insert(ifname.to_string(), (Attached { ifname: ifname.into(), ifindex, kind, prio }, id));

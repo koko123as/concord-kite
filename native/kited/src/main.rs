@@ -314,6 +314,8 @@ struct Runner {
     o: Opts,
     st: State,
     steer: Steer,
+    /// last logged uplink decision, so every change (and only a change) reaches the log
+    last_choice: String,
 }
 
 impl Runner {
@@ -394,15 +396,45 @@ impl Runner {
             log!("local route was missing, re-added");
         }
 
+        // The sysctls steered packets need on lo: if something reset them, steered packets fail
+        // fib_validate_source and are dropped (no connectivity until kited is restarted).
+        if self.st.rule_installed {
+            self.recheck_sysctls();
+        }
+
+        // an interface re-created under the same name (Wi-Fi HAL, network switch) has a new
+        // ifindex and none of our filters: forget the old attachment so it is attached again
+        let mut changed = self.steer.forget_stale(&links) > 0;
         // what the kernel really has, not what we remember (someone may have deleted a filter)
         self.steer.verify_kernel();
 
         let want: BTreeSet<String> = sys::pick_ifaces(&self.o.ifaces, &links, &routes, &rules).into_iter().collect();
+        let choice = match &self.o.ifaces {
+            IfaceMode::Auto => {
+                let ifs: Vec<String> = want
+                    .iter()
+                    .map(|n| format!("{n}#{}", links.iter().find(|l| &l.name == n).map(|l| l.index).unwrap_or(0)))
+                    .collect();
+                match sys::android_default_rule(&rules, &routes) {
+                    Some((t, p)) => format!("default network: rule pref {p} -> table {t} -> {ifs:?}"),
+                    None => format!("default network: no netd default rule, main table -> {ifs:?}"),
+                }
+            }
+            IfaceMode::List(_) => format!("uplinks (fixed list): {want:?}"),
+        };
+        if choice != self.last_choice {
+            log!("{choice}");
+            self.last_choice = choice;
+        }
         let have = self.steer.attached_names();
         if want == have {
             self.save();
+            if changed && self.o.json {
+                println!("{}", json!({"event": "ifaces", "ifaces": self.steer.attached_names()}));
+            }
             return;
         }
+        changed = true;
         for gone in have.difference(&want) {
             self.steer.detach_uplink(gone);
         }
@@ -422,8 +454,34 @@ impl Runner {
             log!("no uplink right now (offline?); waiting for a default network");
         }
         self.save();
-        if self.o.json {
+        if changed && self.o.json {
             println!("{}", json!({"event": "ifaces", "ifaces": self.steer.attached_names()}));
+        }
+    }
+
+    fn recheck_sysctls(&mut self) {
+        for (path, want) in [(sys::SYSCTL_LO_ACCEPT_LOCAL, "1"), (sys::SYSCTL_LO_RP_FILTER, "0")] {
+            match sys::read_sysctl(path) {
+                Some(cur) if cur != want => {
+                    log!("{path} was reset to {cur}; setting {want} again");
+                    match sys::write_sysctl(path, want) {
+                        Ok(()) => {
+                            self.st.sysctl_saved.entry(path.to_string()).or_insert(cur);
+                        }
+                        Err(e) => log!("setting {path}: {e}"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sys::read_sysctl(sys::SYSCTL_ALL_RP_FILTER).as_deref() == Some("1") {
+            log!("{} was set to 1 (strict); setting 2 again", sys::SYSCTL_ALL_RP_FILTER);
+            match sys::write_sysctl(sys::SYSCTL_ALL_RP_FILTER, "2") {
+                Ok(()) => {
+                    self.st.sysctl_saved.entry(sys::SYSCTL_ALL_RP_FILTER.to_string()).or_insert("1".into());
+                }
+                Err(e) => log!("setting {}: {e}", sys::SYSCTL_ALL_RP_FILTER),
+            }
         }
     }
 }
@@ -476,7 +534,7 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
         pin_dir: o.pin_dir.display().to_string(),
         ..Default::default()
     };
-    let mut r = Runner { o: o.clone(), st, steer };
+    let mut r = Runner { o: o.clone(), st, steer, last_choice: String::new() };
     r.save();
 
     let res = (|| -> Result<(), Fail> {
@@ -538,7 +596,15 @@ fn up(o: Opts, ready: &mut dyn FnMut(Result<&State, &Fail>)) -> Result<(), Fail>
     Ok(())
 }
 
-/// Block on signals and rtnetlink events; resync 700 ms after the last event burst.
+/// Quiet time after a netlink event before resyncing.
+const RESYNC_DEBOUNCE: Duration = Duration::from_millis(700);
+/// Longest a resync waits after the first event of a burst, however many events follow.
+const RESYNC_MAX_DELAY: Duration = Duration::from_secs(2);
+/// Resync without any event this often (catches missed events; logs only changes).
+const PERIODIC_RESYNC: Duration = Duration::from_secs(15);
+
+/// Block on signals and rtnetlink events; resync 700 ms after the last event of a burst (at most
+/// 2 s after its first event) and every 15 s regardless.
 fn event_loop(r: &mut Runner) {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
@@ -558,15 +624,23 @@ fn event_loop(r: &mut Runner) {
         }
     };
     let mut deadline: Option<Instant> = None;
+    // first event of the current burst: a steady trickle of events (Wi-Fi scan results arrive as
+    // link events) must not postpone the resync forever
+    let mut burst: Option<Instant> = None;
+    let mut next_periodic = Instant::now() + PERIODIC_RESYNC;
     loop {
+        if deadline.is_none() && Instant::now() >= next_periodic {
+            // safety net for missed or overflowed netlink events
+            r.resync();
+            next_periodic = Instant::now() + PERIODIC_RESYNC;
+            continue;
+        }
         let mut fds = vec![libc::pollfd { fd: sfd, events: libc::POLLIN, revents: 0 }];
         if let Some(e) = &ev {
             fds.push(libc::pollfd { fd: e.raw_fd(), events: libc::POLLIN, revents: 0 });
         }
-        let timeout = match deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()).as_millis() as i32,
-            None => -1,
-        };
+        let wake = deadline.map_or(next_periodic, |d| d.min(next_periodic));
+        let timeout = wake.saturating_duration_since(Instant::now()).as_millis() as i32;
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -588,12 +662,16 @@ fn event_loop(r: &mut Runner) {
         }
         if fds.len() > 1 && fds[1].revents & libc::POLLIN != 0 {
             ev.as_ref().map(|e| e.drain());
-            deadline = Some(Instant::now() + Duration::from_millis(700));
+            let now = Instant::now();
+            let first = *burst.get_or_insert(now);
+            deadline = Some((now + RESYNC_DEBOUNCE).min(first + RESYNC_MAX_DELAY));
             continue;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             deadline = None;
+            burst = None;
             r.resync();
+            next_periodic = Instant::now() + PERIODIC_RESYNC;
         }
     }
 }
@@ -700,6 +778,49 @@ fn status(o: &Opts) -> i32 {
     let rule = st.as_ref().and_then(|s| {
         Nl::open().ok()?.rules4().ok().map(|rs| rs.iter().any(|r| r.table == s.table && r.fwmark == s.steer_mark))
     });
+    // Network view right now, to compare with what kited attached (network-switch problems):
+    // which uplink(s) Android's default network uses, and per attached uplink whether the
+    // interface still has that ifindex and our filter is really on its egress.
+    let mut net = serde_json::Value::Null;
+    let mut uplink_check = Vec::<serde_json::Value>::new();
+    if let Ok(mut n) = Nl::open() {
+        if let (Ok(l), Ok(r), Ok(ru)) = (n.links(), n.routes4(), n.rules4()) {
+            let mode = st.as_ref().map(|s| IfaceMode::parse(&s.ifaces_mode)).unwrap_or(IfaceMode::Auto);
+            let want = sys::pick_ifaces(&mode, &l, &r, &ru);
+            let rule = sys::android_default_rule(&ru, &r);
+            net = json!({
+                "default_rule_pref": rule.map(|x| x.1),
+                "default_table": rule.map(|x| x.0),
+                "want_ifaces": want.iter().map(|w| json!({
+                    "ifname": w, "ifindex": l.iter().find(|x| &x.name == w).map(|x| x.index),
+                })).collect::<Vec<_>>(),
+            });
+            if let Some(s) = st.as_ref().filter(|_| running) {
+                for a in &s.attached {
+                    let now = l.iter().find(|x| x.name == a.ifname);
+                    let prog = match a.kind {
+                        Kind::Eth => kited_common::PROG_EGRESS_ETH,
+                        Kind::Rawip => kited_common::PROG_EGRESS_RAWIP,
+                    };
+                    let present =
+                        now.and_then(|x| steer::present(x.index, aya::programs::tc::TcAttachType::Egress, prog));
+                    uplink_check.push(json!({
+                        "ifname": a.ifname,
+                        "attached_ifindex": a.ifindex,
+                        "ifindex_now": now.map(|x| x.index),
+                        "filter_present": present,
+                        "wanted": want.contains(&a.ifname),
+                        "ok": now.is_some_and(|x| x.index == a.ifindex) && present == Some(true) && want.contains(&a.ifname),
+                    }));
+                }
+            }
+        }
+    }
+    let sysctls: serde_json::Map<String, serde_json::Value> =
+        [sys::SYSCTL_LO_ACCEPT_LOCAL, sys::SYSCTL_LO_RP_FILTER, sys::SYSCTL_ALL_RP_FILTER]
+            .iter()
+            .map(|p| (p.trim_start_matches("/proc/sys/net/ipv4/").to_string(), json!(sys::read_sysctl(p))))
+            .collect();
     let v = json!({
         "version": VERSION,
         "running": running,
@@ -709,6 +830,9 @@ fn status(o: &Opts) -> i32 {
         "ifaces": st.as_ref().filter(|_| running).map(|s| s.attached.clone()).unwrap_or_default(),
         "listener": {"port": port, "tcp": tcp_l, "udp": udp_l},
         "rule_present": rule,
+        "network": net,
+        "uplink_check": uplink_check,
+        "sysctls": sysctls,
         "counters": counters.as_ref().ok(),
         "counters_error": counters.as_ref().err(),
         "config": st.as_ref().map(|s| json!({
@@ -732,6 +856,19 @@ fn status(o: &Opts) -> i32 {
                 s.attached.iter().map(|a| format!("{} ({:?}, prio {})", a.ifname, a.kind, a.prio)).collect();
             println!("  uplinks: {}", if ifs.is_empty() { "none".into() } else { ifs.join(", ") });
             println!("  ip rule present: {}", rule.map(|b| b.to_string()).unwrap_or("?".into()));
+            for c in &uplink_check {
+                println!(
+                    "  uplink {}: attached ifindex {} / now {} / filter on egress {} / default network {}{}",
+                    c["ifname"].as_str().unwrap_or("?"),
+                    c["attached_ifindex"],
+                    c["ifindex_now"],
+                    c["filter_present"],
+                    c["wanted"],
+                    if c["ok"].as_bool() == Some(true) { "" } else { "  <-- STALE" }
+                );
+            }
+            println!("  default network now: {net}");
+            println!("  sysctls: {}", serde_json::Value::Object(sysctls.clone()));
         } else if st.is_some() {
             println!("  stale state file from a crashed run: run 'kited-ebpf down'");
         }
@@ -824,7 +961,7 @@ fn probe(o: &Opts) -> i32 {
                     "{} -> {:?} (android default table: {:?})",
                     o.ifaces.describe(),
                     ifs,
-                    sys::android_default_table(&ru)
+                    sys::android_default_rule(&ru, &r)
                 ),
                 0,
             );
