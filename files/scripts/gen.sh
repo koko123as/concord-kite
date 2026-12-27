@@ -210,8 +210,10 @@ fi
 LOG_LEVEL=$(opt_get LOG_LEVEL); [ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(scalar "$W/base" log-level)
 case "$LOG_LEVEL" in silent|error|warning|info|debug) ;; *) LOG_LEVEL=warning ;; esac
 V6=false; [ "$(opt_get IPV6)" = 1 ] && V6=true
-# IPv6 TProxy hands apps' IPv6 to the core, so the core must speak IPv6
-[ "${IPV6_TPROXY:-0}" = 1 ] && V6=true
+# IPv6 TProxy hands apps' IPv6 to the core, so the core must speak IPv6. Not in eBPF mode: kited
+# takes IPv4 only and apps' IPv6 is rejected there, so AAAA answers and IPv6 dials by the core
+# would only add failed attempts (IPV6_TPROXY is ignored in eBPF mode).
+[ "${IPV6_TPROXY:-0}" = 1 ] && [ "${DATAPLANE:-iptables}" != ebpf ] && V6=true
 SNIFF=$(opt_get SNIFFER); [ -n "$SNIFF" ] || SNIFF=1
 
 # DNS block
