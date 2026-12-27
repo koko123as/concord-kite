@@ -39,7 +39,7 @@ fetch() {
   case "$_url" in https://*|HTTPS://*)
     if [ "${SUB_TLS_VERIFY:-1}" = 1 ]; then
       fetch_core "$1" "$2" "$3" "$_gid" && return 0
-      { cat "$3.core" 2>/dev/null; echo "（https 订阅只用校验证书的方式下载；确实需要时可在 settings.ini 设 SUB_TLS_VERIFY=0）"; } > "$3"
+      { echo "（https 订阅只用校验证书的方式下载；确实需要时可在模块设置关闭「订阅下载校验证书」）"; cat "$3.core" 2>/dev/null; } > "$3"
       rm -f "$3.core"; return 1
     fi ;;
   esac
@@ -129,6 +129,7 @@ download() {
   fi
   mv -f "$_d/dl.tmp" "$_d/config.yaml"; chmod 600 "$_d/config.yaml"
   meta_set "$1" updated "$(date +%s)"
+  touch "$_d/dl.hdr"   # the verified (core) download path writes no headers
   _ui=$(hdr "$_d/dl.hdr" subscription-userinfo | tr -d '\\'); meta_set "$1" userinfo "$_ui"
   _iv=$(hdr "$_d/dl.hdr" profile-update-interval | tr -cd '0-9'); [ -n "$_iv" ] && [ "$(meta_get "$1" interval_user)" != 1 ] && meta_set "$1" interval "$_iv"
   if [ -z "$(meta_get "$1" name)" ]; then
