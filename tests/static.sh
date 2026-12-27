@@ -31,4 +31,16 @@ sys.exit(bad)
 PY
   then ok "panel: service worker precache and imports consistent"; else bad "panel: precache / imports inconsistent"; fi
 else skip "python3 missing: precache check"; fi
+# third-party binaries: pinned in tools/bins.lock, not committed; the core version matches concord.tag
+tag=$(cat "$REPO/files/bin/concord.tag")
+v=$(echo "$tag" | sed 's/^v//; s/+/./g')
+grep -q "^concord|.*/concord-v$v-aarch64-unknown-linux-musl|" "$REPO/tools/bins.lock" && ok "bins.lock concord matches concord.tag ($tag)" || bad "bins.lock concord does not match concord.tag $tag"
+for b in concord curl qjs; do
+  if git -C "$REPO" ls-files --error-unmatch "files/bin/$b" > /dev/null 2>&1; then bad "files/bin/$b is committed (should come from tools/fetch-bins.sh)"; else ok "files/bin/$b not committed"; fi
+  want=$(grep "^$b|" "$REPO/tools/bins.lock" | cut -d'|' -f5)
+  [ ${#want} -eq 64 ] && ok "bins.lock: $b pinned" || bad "bins.lock: $b has no sha256"
+  if [ -f "$REPO/files/bin/$b" ]; then
+    [ "$(sha256sum "$REPO/files/bin/$b" | cut -d' ' -f1)" = "$want" ] && ok "files/bin/$b matches its pinned sha256" || bad "files/bin/$b differs from bins.lock"
+  fi
+done
 summary

@@ -88,45 +88,107 @@ jobs:
             native/kited/dist/kited.sha256
           if-no-files-found: error
 
+  # resident daemon (panel API, core supervision, auto update): static aarch64 musl, std + libc only
+  concordd:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: native/concordd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools file
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target aarch64-unknown-linux-musl
+
+      - name: Format and lints
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --release -- -D clippy::correctness
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/concordd/target
+          key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
+
+      - name: Unit tests
+        run: cargo +stable test --release
+
+      - name: Static binary
+        run: |
+          cargo +stable build --release --target aarch64-unknown-linux-musl
+          BIN=target/aarch64-unknown-linux-musl/release/concordd
+          file "$BIN" | tee /dev/stderr | grep -q 'statically linked'
+          "$BIN" version
+          mkdir -p dist
+          cp "$BIN" dist/concordd
+          (cd dist && sha256sum concordd | tee concordd.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concordd-arm64
+          path: |
+            native/concordd/dist/concordd
+            native/concordd/dist/concordd.sha256
+          if-no-files-found: error
+
   build:
-    needs: kited
-    runs-on: ubuntu-latest
+    needs: [kited, concordd]
+    # arm64 like the phone: the pinned qjs / curl / concord and the daemon run natively in the tests
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: kited-arm64
           path: dist-kited
-      - name: Add kited to the module
+      - uses: actions/download-artifact@v4
+        with:
+          name: concordd-arm64
+          path: dist-concordd
+      - name: Add kited and concordd to the module
         run: |
           (cd dist-kited && sha256sum -c kited.sha256)
+          (cd dist-concordd && sha256sum -c concordd.sha256)
           cp dist-kited/kited files/bin/kited
-          rm -rf dist-kited
-      - name: Syntax check (mksh and busybox sh)
+          cp dist-concordd/concordd files/bin/concordd
+          rm -rf dist-kited dist-concordd
+      - name: Third-party binaries (pinned versions, sha256 checked)
+        run: sh tools/fetch-bins.sh
+      - name: Test tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mksh busybox
+          sudo apt-get install -y -qq mksh busybox python3-yaml curl xz-utils zip
+          command -v gh > /dev/null || sudo apt-get install -y -qq gh
+      - name: Syntax check (mksh and busybox sh)
+        run: |
           fail=0
-          for f in files/scripts/*.sh files/www/cgi-bin/api customize.sh service.sh action.sh uninstall.sh tests/*.sh; do
+          for f in files/scripts/*.sh customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
       - name: Script tests (mksh, busybox sh, dash)
         run: |
-          for s in mksh "busybox sh" dash; do echo "== $s"; $s tests/dataplane.sh || exit 1; done
-      - name: Check panel service worker precache
+          for s in mksh "busybox sh" dash; do
+            for t in static settings lock dataplane gen; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
+          done
+      - name: Panel API contract and daemon tests (concordd)
+        env:
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
         run: |
-          python3 - <<'PY'
-          import re, hashlib, os, sys
-          os.chdir("files/run/ui"); s = open("sw.js", encoding="utf-8").read(); bad = 0
-          for url, rev in re.findall(r'\{url:"([^"]+)",revision:"?([0-9a-f]+|null)"?\}', s):
-              if not os.path.exists(url): print("missing", url); bad = 1; continue
-              if rev != "null" and hashlib.md5(open(url, "rb").read()).hexdigest() != rev: print("stale revision", url); bad = 1
-          for ref in re.findall(r'src="\./(assets/[^"]+)"', open("index.html", encoding="utf-8").read()):
-              if not os.path.exists(ref): print("index.html references missing", ref); bad = 1
-          sys.exit(bad)
-          PY
+          for s in mksh "busybox sh" dash; do echo "== $s tests/api.sh"; $s tests/api.sh || exit 1; done
+          BENCH=1 sh tests/api.sh | grep '^bench'
+          SERVER=cgi BENCH=1 sh tests/api.sh | grep -E '^bench|^passed'
+          sh tests/daemon.sh
       - name: Check version matches tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -135,8 +197,9 @@ jobs:
           grep -q "\"zipUrl\": \".*/${GITHUB_REF_NAME}/concord_tproxy-${GITHUB_REF_NAME}.zip\"" update.json || { echo "update.json zipUrl does not match tag"; exit 1; }
       - name: Package
         run: |
-          chmod 755 files/scripts/*.sh files/www/cgi-bin/api *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
-          test -x files/bin/kited
+          chmod 755 files/scripts/*.sh *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
+          chmod 644 files/bin/concord.tag
+          for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           ref=${GITHUB_REF_NAME//\//-}
           name=concord_tproxy-${ref}.zip
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot

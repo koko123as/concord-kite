@@ -1,2 +1,9 @@
 *.zip
 local.properties
+# third-party binaries: downloaded and verified at build time (tools/fetch-bins.sh, tools/bins.lock)
+/files/bin/concord
+/files/bin/curl
+/files/bin/qjs
+# built in CI
+/files/bin/kited
+/files/bin/concordd
