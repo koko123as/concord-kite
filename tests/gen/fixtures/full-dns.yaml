@@ -1,0 +1,26 @@
+mixed-port: 7890
+mode: rule
+proxies:
+  - {name: n1, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [n1, DIRECT]}
+rule-providers:
+  geosite_cn: {type: http, behavior: domain, url: "https://example.com/a.yaml", path: ./a.yaml}
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  ipv6: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.alidns.com/dns-query
+  nameserver-policy:
+    "rule-set:geosite_cn":
+      - 223.5.5.5
+    "rule-set:missing_set":
+      - 8.8.8.8
+    "+.example.org": 1.1.1.1
+  fallback-filter:
+    geoip: true
+rules:
+  - RULE-SET,geosite_cn,DIRECT
+  - MATCH,PROXY

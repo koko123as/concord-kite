@@ -1,0 +1,6 @@
+﻿proxies:
+  - {name: crlf-1, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [crlf-1]}
+rules:
+  - MATCH,PROXY

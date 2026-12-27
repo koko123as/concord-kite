@@ -288,7 +288,7 @@ vcurl() {
 # the module, the subscriptions or anything else that needs root; 15 s and 128 MB at most.
 run_override() {
   [ -x "$DIR/bin/qjs" ] || { echo "qjs missing" >&2; return 1; }
-  _t=/dev/concord-js.$$; rm -rf "$_t"; mkdir -p "$_t/o" || return 1
+  _t=${CONCORD_JS_TMP:-/dev}/concord-js.$$; rm -rf "$_t"; mkdir -p "$_t/o" || return 1
   cp "$DIR/bin/qjs" "$DIR/scripts/override.mjs" "$DIR/scripts/js-yaml.mjs" "$_t/" && cp "$1" "$_t/in.yaml" && cp "$2" "$_t/s.js" || { rm -rf "$_t"; return 1; }
   chmod 755 "$_t" "$_t/qjs"; chmod 644 "$_t/override.mjs" "$_t/js-yaml.mjs" "$_t/in.yaml" "$_t/s.js"; chmod 777 "$_t/o"
   _drop=

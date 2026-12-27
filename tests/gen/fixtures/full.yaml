@@ -1,0 +1,59 @@
+# full subscription (dummy servers)
+port: 7890
+socks-port: 7891
+mixed-port: 7892
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+external-controller: 0.0.0.0:9090
+secret: "sub-secret"
+profile:
+  store-selected: false
+keep-alive-interval: 15
+tcp-concurrent: true
+tun:
+  enable: true
+  stack: system
+listeners:
+  - {name: in1, type: mixed, port: 1234}
+proxies:
+  - {name: "HK 01", type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: x}
+  - name: JP-02
+    type: trojan
+    server: 127.0.0.1
+    port: 443
+    password: y
+    sni: example.com
+  - {name: 'US 03', type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-0000-0000-000000000000, alterId: 0, cipher: auto}
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - AUTO
+      - "HK 01"
+      - JP-02
+      - US 03
+      - DIRECT
+  - name: AUTO
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    proxies: ["HK 01", JP-02, US 03]
+  - {name: FB, type: fallback, proxies: [JP-02, US 03], url: "https://cp.cloudflare.com", interval: 0, lazy: false}
+  - {name: LB, type: load-balance, proxies: [JP-02, US 03], url: "https://cp.cloudflare.com"}
+  - name: Media
+    type: select
+    proxies: [PROXY, DIRECT]
+rule-providers:
+  cn_domain:
+    type: http
+    behavior: domain
+    url: https://example.com/cn.yaml
+    path: ./rules/cn.yaml
+    interval: 86400
+rules:
+  - RULE-SET,cn_domain,DIRECT
+  - DOMAIN-SUFFIX,google.com,PROXY
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY

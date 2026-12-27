@@ -1,0 +1,14 @@
+base-group: &bg
+  type: url-test
+  url: https://www.gstatic.com/generate_204
+  interval: 600
+proxies:
+  - &n1 {name: a1, type: socks5, server: 127.0.0.1, port: 1080}
+  - {<<: *n1, name: a2, port: 1081}
+proxy-groups:
+  - {<<: *bg, name: AUTO, proxies: [a1, a2]}
+  - name: PROXY
+    type: select
+    proxies: [AUTO, a1, a2]
+rules:
+  - MATCH,PROXY

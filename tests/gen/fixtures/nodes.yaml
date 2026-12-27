@@ -1,0 +1,7 @@
+proxies:
+  - {name: dummy-1, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: dummy-2, type: socks5, server: 127.0.0.1, port: 1081}
+  - {name: dummy-bad, type: bogus, server: 127.0.0.1, port: 1}
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
