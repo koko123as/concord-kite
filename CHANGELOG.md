@@ -1,5 +1,15 @@
 # Changelog
 
+## r8-fix28 (unreleased)
+eBPF 数据面补齐 iptables 模式的四项功能（设置项不变、语义一致）。思路参考 NetProxy 所用 sing-box reF1nd / sing-ebpf 的设计（下游 ingress 直接 sk_assign、按 uid 选流、按功能隔离 verifier 失败），代码是自己实现的。iptables 模式行为不变。
+- 应用分流：`APP_MODE`（选中的不走代理 / 只代理选中的）在 eBPF 模式下生效，覆盖所有安卓用户（工作资料、应用分身）。kited 在上行 tc egress 用 `bpf_get_socket_uid()` 查 uid 表；DNS 劫持的 nat 链、IPv6 快速拒绝链、`FAIL_MODE=closed` 拦截链也套用同一份名单（以前 eBPF 模式漏了：被排除应用的 IPv6 被拒绝、只代理模式下其他应用的 DNS 也被劫持）。名单解析逻辑抽到 `scripts/apps.sh`，两种数据面共用。
+- 热点 / USB 共享：`PROXY_HOTSPOT=1` 时在 `HOTSPOT_IFACES` 的网卡 tc ingress 上把客户端的 TCP/UDP 直接交给核心（`bpf_sk_assign`），热点 DNS 劫持、`BLOCK_IPV6` 对热点 IPv6 的拒绝与 iptables 模式相同。当前默认网络的网卡不会被当成下游。
+- IPv6 透明代理：`IPV6_TPROXY=1` 时 kited 也接管 IPv6（`ip -6 rule` + `local ::/0`），NAT64 地址导入核心，VoLTE / clatd 和 464XLAT 翻译包不动；核心在 `[::]:7893` 监听后才生效，之前及失效时 IPv6 照旧快速拒绝（不直连）。核心在两种数据面下都按 `IPV6_TPROXY` 开 IPv6。
+- 无 IPv6 网络也走 IPv6：kited 的 IPv6 生效后才启动 `v6fake.sh`，配套拒绝链只拒绝 kited 不会接管的伪造源地址包；漏网的由 kited 丢弃（计数 `fake6_drop`）。IPv6 失效时自动停掉。
+- 按功能隔离：每项功能是独立的 eBPF 程序，逐个加载；某项被内核拒绝只关这一项（应用分流 / 热点改用 iptables 兜底，IPv6 快速拒绝），其余照常，原因写进 `kited status`、`ebpf.sh status`、面板提示。没开的功能不加载，基础程序与以前相同。
+- 面板：eBPF 模式下不再把热点、IPv6 透明代理、无 IPv6 走 IPv6 的开关变灰，也不再提示应用分流不生效。
+- `kited status` / `ebpf.sh diag` 增加各功能状态、下游网卡、IPv6 监听、IPv6 规则与路由、`CONCORD_EB_V6FAKE`；新计数 `bypass_uid`、`seen6`、`redirected6`、`assigned6`、`no_listener6`、`bypass_clat`、`bypass_frag6`、`fake6_drop`、`dn_seen`、`dn_assigned`、`dn_no_listener`、`dn_bypass`。`kited probe` 在 6.6.0–6.6.46 内核上提示 LPM 风险。
+
 ## r8-fix27
 只改 eBPF 数据面（iptables 模式不变）。思路参考了 NetProxy 所用 sing-box reF1nd eBPF 入站的重挂 / 退避 / 自愈设计，代码是自己实现的。
 - eBPF 模式不再只挂“默认网络”的网卡：所有 up 的上行网卡（WiFi、移动数据、`eth*`、464XLAT 的 `v4-*`）都挂上，网卡一出现就挂。WiFi 和流量同时在线、按应用默认网络、应用绑定网络、厂商双通道、切网过渡期的流量都不再直连。

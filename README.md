@@ -50,13 +50,13 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 「工具 → 模块设置 → 数据面」或 `settings.ini` 的 `DATAPLANE`（唯一事实源）：
 
 - **iptables**（默认，行为不变）：iptables / ip6tables TPROXY，上面列的功能都支持。
-- **eBPF（实验）**：随包的 `bin/kited`（来自 `native/kited`，CI 构建的静态 aarch64 musl 程序）在上行网卡 tc egress 把本机 IPv4 TCP/UDP 重定向到 lo，再在 lo ingress 用 `bpf_sk_assign()` 交给核心的 TProxy 监听（7893）。不用 iptables TPROXY。
+- **eBPF（实验）**：随包的 `bin/kited`（来自 `native/kited`，CI 构建的静态 aarch64 musl 程序）在上行网卡 tc egress 把本机 TCP/UDP 重定向到 lo，再在 lo ingress 用 `bpf_sk_assign()` 交给核心的 TProxy 监听（7893）。不用 iptables TPROXY。从 r8-fix28 起应用分流、热点 / USB 共享、IPv6 透明代理、「无 IPv6 网络也走 IPv6」在 eBPF 模式下同样生效（见下文「eBPF 的可选功能」）。
 
 **内核要求**：Linux 5.7+（`bpf_sk_assign`），实际上是 Android GKI 5.10 / 5.15 / 6.1 / 6.6；4.19 / 5.4 内核过不了 verifier。需要 clsact（`CONFIG_NET_SCH_INGRESS`、`CONFIG_NET_CLS_BPF`），root 管理器的 su 允许加载 BPF。
 
 **启用流程**：切换前先跑 `kited probe`（加载并校验 eBPF 程序、试建 lo 的 clsact、检查 tc 优先级与 fwmark 位是否被占用），再检查其他透明代理（启用且在运行的 NetProxy、box_for_root / box_for_magisk，别人的 TPROXY 规则，指向 `local default dev lo` 的别人的 fwmark 策略路由）。任何一项不通过都拒绝，原因写进面板提示、`run/last_error` 和 `run/service.log`，**不会自动退回 iptables**。两种数据面互斥：启用一个之前总是先撤掉两个。
 
-**挂哪些网卡**：所有处于 up 状态、能走 IP 的网卡（WiFi `wlan*`、移动数据 `rmnet_data*` / `ccmni*`、`eth*`、纯 IPv6 移动网 464XLAT 的 `v4-*`）都挂上，不只是当前默认网络，也不等路由出现。WiFi 和流量同时在线、按应用的默认网络、应用绑定网络、厂商双通道加速、切网后旧网络的过渡期，流量都会经过已经挂好的网卡。排除 lo、VPN（`tun*`）、IMS、热点 / USB 共享下游、modem 底层设备（`rmnet_ipa*`）。
+**挂哪些网卡**：所有处于 up 状态、能走 IP 的网卡（WiFi `wlan*`、移动数据 `rmnet_data*` / `ccmni*`、`eth*`、纯 IPv6 移动网 464XLAT 的 `v4-*`）都挂上，不只是当前默认网络，也不等路由出现。WiFi 和流量同时在线、按应用的默认网络、应用绑定网络、厂商双通道加速、切网后旧网络的过渡期，流量都会经过已经挂好的网卡。排除 lo、VPN（`tun*`）、IMS、热点 / USB 共享下游（开了热点代理时 `HOTSPOT_IFACES` 里的网卡挂 ingress，不当上行）、modem 底层设备（`rmnet_ipa*`）。
 
 **生命周期**：`kited` 由 `scripts/ebpf.sh` 的小看守拉起，看守读 kited 的事件（不轮询）：
 - 网卡挂不上时 kited 按 1/2/4/8/16/30 秒退避重试，`kited status` 标 `STALE`，原因写进 `run/last_error`；30 秒还不行就在进程内重新加载、重挂一遍；再过 30 秒仍不行就以退出码 9 退出，看守立刻重启它（10 分钟内超过 3 次后不再让它退出，保持重试，已挂上的网卡照常接管）。lo 的过滤器丢了同样每次重试。自己挂载产生的 tc 事件会被忽略，不会再刷屏循环。
@@ -69,14 +69,18 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 **取值**（都在 `settings.ini`）：TProxy 端口 `TPROXY_PORT=7893`；核心豁免 mark `ROUTING_MARK=0x2000000`（核心 routing-mark `0x2020000`），另把核心 gid 3005 的包在 mangle OUTPUT 打上同一 mark 作为第二道豁免（tc 看不到 gid）；kited 同时看包的 `skb->mark` 和所属 socket 的 SO_MARK（有的手机在 mangle POSTROUTING 等处会改写流量接口上的 `skb->mark`，socket 的 mark 不会被改；只靠 socket mark 拦下的包计入 `bypass_sk_mark`）；eBPF 引流 mark `EBPF_STEER_MARK=0x10000000`（不与 iptables 数据面的 `0x1000000` / `0x4000000` / `0x8000000` 及 Android netd 的低位重叠）；路由表 / 优先级 `2026` / `7990`；tc 优先级 `EBPF_TC_PRIO=1`（被别人占用时拒绝启动，不和别人共用）。
 
-**限制**（eBPF 模式）：
-- 只接管本机 IPv4。IPv6 按「快速拒绝 IPv6」处理（`BLOCK_IPV6=1` 时让应用回落 IPv4；开了「IPv6 透明代理」时即使关了快速拒绝也照样拒绝，不让 IPv6 直连，核心也不开 IPv6）；「IPv6 透明代理」「无 IPv6 网络也走 IPv6」不生效。快速拒绝时 IPv6 的 DNS（53 端口）放行，纯 IPv6 网络也能解析；NAT64 地址（`64:ff9b::/96`）不再放行，应用回落 IPv4 后经 `v4-*` 进核心。
-- 排查：`sh /data/adb/concord/scripts/ebpf.sh diag`（kited 状态、想挂 / 已挂 / 没挂上的网卡、当前默认网络和网关、ip rule、默认路由、tc filter（含 `v4-*`）、kited 事件和 kited.log）。
-- 热点 / USB 共享的设备不经过代理（直连）：转发的包（`ingress_ifindex` 非 0 或没有 socket）kited 一律放行，计数 `bypass_forwarded`。
-- 应用分流不生效：所有应用都走代理。
-- 劫持系统 DNS（`DNS_HIJACK=1`）仍然用一条 iptables nat 规则把 53 转到 1153；关闭时 53 直连（kited 不碰 53）。
-- IPv4 分片直连；私有 DNS（DoT 853）按普通 TCP 代理。
-- 面板里不生效的开关会变灰并提示，启动日志也会列出。
+**eBPF 的可选功能**（设置与 iptables 模式相同，语义一致）。每项都是单独的 eBPF 程序：某项被内核（verifier）拒绝时只关掉这一项、改用下面写的兜底，其余照常；没开的功能不加载、不挂载，行为和以前完全一样。`kited status` 的 `feature …` 行、`ebpf.sh status` 和面板首页提示会显示每项是 active / inactive / failed。
+- **应用分流**（`APP_MODE` + 名单，所有安卓用户，uid = 用户×100000 + appId）：上行 tc egress 程序 `_u` 用 `bpf_get_socket_uid()` 查 uid 表；DNS 劫持的 nat 链、IPv6 快速拒绝链、`FAIL_MODE=closed` 的拦截链也套同一份名单（被排除的应用 DNS 走系统、IPv6 直连、不被拦截）。名单每次 kited 启动时重新解析，kited 发现 uid 文件变化会重新加载。root（uid 0）不特殊处理，和 iptables 模式一样。兜底：程序被拒绝时，被排除的应用在 mangle OUTPUT（`CONCORD_EB_APP`）打上核心 mark 让 kited 放过（rmnet 上包 mark 可能被厂商改写，不如 eBPF 可靠）。计数 `bypass_uid`。
+- **热点 / USB 共享**（`PROXY_HOTSPOT=1`，`HOTSPOT_IFACES`，`+` 表示前缀）：在下游网卡的 tc **ingress** 挂 `kited_dn_*`，客户端的 TCP/UDP 在被转发之前打上引流 mark（iif 不限的 `ip rule … lookup 2026`）并 `bpf_sk_assign()` 给核心；发往本机 / 保留网段 / 53 端口的放行（`DNS_HIJACK=1` 时 53 由 nat PREROUTING 转 1153）。是当前默认网络的网卡不会当下游。核心停了时客户端收到 RST，不直连。兜底：程序被拒绝时只给下游网卡加 iptables TPROXY（`CONCORD_EB_SHARE`）。计数 `dn_seen` / `dn_assigned` / `dn_no_listener` / `dn_bypass`。
+- **IPv6 透明代理**（`IPV6_TPROXY=1`）：上行程序 `_u6` 和 `kited_lo_ingress6` 处理 IPv6（扩展头最多 4 层，分片放行），`ip -6 rule fwmark 0x10000000 iif lo lookup 2026` + `local ::/0 dev lo`。放行 fe80::/10、ff00::/8、fc00::/7、2001:db8::/32、100::/64、::/96、::ffff:0:0/96、本机地址；`64:ff9b::/96`（NAT64）**导入核心**。uid 1000/1001（VoLTE）和 1029（clatd）的 IPv6 不导；clat 翻译出来的包（属于 IPv4 socket）不导。核心必须在 `[::]:7893` 监听（核心开 IPv6）；没监听或程序被拒绝时 IPv6 按快速拒绝处理（不直连）。kited 报 IPv6 active 后看守才撤掉快速拒绝链。开了热点时客户端的 IPv6 也由 `kited_dn_*6` 接管。计数 `seen6` / `redirected6` / `assigned6` / `no_listener6` / `bypass_clat` / `bypass_frag6`。
+- **无 IPv6 网络也走 IPv6**（`IPV6_FAKE=1`，需要 IPv6 透明代理）：kited 的 IPv6 active 后看守才启动 `v6fake.sh`（和 iptables 模式同一个脚本），并加 `CONCORD_EB_V6FAKE`：kited 不会接管的伪造源地址包（核心、VoLTE/clatd、被排除的应用、保留目的地址、DNS）立即拒绝，应用回落 IPv4；漏网的由 kited 丢弃（计数 `fake6_drop`，正常应为 0）。IPv6 不再 active 时停掉 v6fake。
+
+**其他限制**（eBPF 模式）：
+- 没开 IPv6 透明代理时 IPv6 按「快速拒绝 IPv6」处理；快速拒绝时 IPv6 的 DNS（53 端口）放行，NAT64 地址不放行（应用回落 IPv4 后经 `v4-*` 进核心）。
+- 排查：`sh /data/adb/concord/scripts/ebpf.sh diag`（kited 状态与各功能状态、想挂 / 已挂 / 没挂上的网卡、下游网卡的 ingress filter、当前默认网络和网关、ip / ip -6 rule、默认路由、tc filter、IPv6 链、kited 事件和 kited.log）。
+- 劫持系统 DNS（`DNS_HIJACK=1`）仍然用 iptables nat 规则把 53 转到 1153；关闭时 53 直连（kited 不碰 53）。
+- IPv4 / IPv6 分片直连；私有 DNS（DoT 853）按普通 TCP 代理。
+- Linux 6.6.0–6.6.46：LPM trie map 在开了 UBSAN/FORTIFY 的构建上有已知缺陷，kited 的 IPv4 目的绕过表是 LPM（从第一版起就是），新功能没有再用 LPM；`kited probe` 在这些内核上给出警告。
 
 排查：`sh /data/adb/concord/scripts/dataplane.sh status`（含 `kited status` 的计数器），`run/kited.log`，`concord.sh diag`。
 

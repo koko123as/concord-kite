@@ -1,6 +1,7 @@
 # kited (eBPF data plane of Concord TProxy)
 
-Steers the phone's own IPv4 TCP/UDP into the concord core's tproxy listener (`127.0.0.1:7893`)
+Steers the phone's own TCP/UDP (IPv4, and IPv6 with `--v6`) and, with `--shared-ifaces`, hotspot /
+USB tethering clients' traffic into the concord core's tproxy listener (`127.0.0.1:7893`)
 with tc eBPF and `bpf_sk_assign()` – no iptables TPROXY. It is the optional `DATAPLANE=ebpf`
 of the module: `files/scripts/ebpf.sh` runs `kited probe`, checks for other transparent proxies,
 then starts `kited up` under a small supervisor and calls `kited down` when the core stops, the
@@ -51,7 +52,8 @@ sets `skb->mark`, so it does not survive such a rewrite; the core's routing-mark
 `bypass_sk_mark` counter (a subset of `bypass_mark`) counts packets that only the socket mark
 caught. Minisockets (SYN-ACK, TIME_WAIT) have no full socket and are judged by `skb->mark` alone.
 Forwarded packets (hotspot / USB-tethered clients: `skb->ingress_ifindex != 0`, or no socket at
-all) are never steered (`bypass_forwarded`): shared devices go direct in eBPF mode, as documented.
+all) are never steered at the uplink (`bypass_forwarded`): with `--shared-ifaces` they are taken
+earlier, at the downstream's ingress (below); without it they go direct.
 
 Uplinks (`--ifaces auto`): every interface that is up and can carry IP (ARPHRD Ethernet, raw-IP,
 PPP, or none as clat's `v4-*` and MediaTek `ccmni*`), except loopback, `tun*` (VPN), `ims*`,
@@ -137,11 +139,25 @@ common: --run-dir DIR (default /data/adb/kited; the module uses /data/adb/concor
 | 8 | conflict: tc priority or fwmark bit already used by something else |
 | 9 | `--stale-exit`: lo or an uplink stayed without its filter after retries and a rebuild |
 
+## Optional features (one eBPF program each)
+
+Every feature has programs of its own; `kited` loads every program separately and attaches the
+best variant that passed the verifier, so a rejected feature is switched off alone (status
+`feature <name>: failed: <verifier error>`, a `feature` JSON event for the supervisor, which
+applies that feature's shell fallback) and the base data plane runs as before. Without a feature
+flag only the three base programs are attached (the behaviour of earlier releases). No program uses
+BPF-to-BPF calls or tail calls (arm64 needs 6.0+ to mix them); everything is inline.
+
+| feature | flag | programs | kernel side |
+| --- | --- | --- | --- |
+| per-app selection | `--uid-mode bypass\|proxy --uid-file F` | `kited_egress_{eth,rawip}_u` | `bpf_get_socket_uid()` → `KITED_UID` (uid → bits: bypass / selected / IPv6-system). Same semantics as `tproxy.sh` `app_filter`; overflowuid (no full socket) matches nothing, as `-m owner` |
+| IPv6 | `--v6 [--fake6 A]` | `kited_egress_{eth,rawip}_u6`, `kited_lo_ingress6` | IPv6 parse (≤ 4 extension headers, fragments pass), v6 `bpf_sk_assign` with listener `[::1]:port`, `ip -6 rule fwmark … iif lo lookup T` + `local ::/0 dev lo table T`; reserved ranges and `KITED_LOCAL6` (hash, no LPM) pass, NAT64 `64:ff9b::/96` is steered; IPv6 owned by an AF_INET socket (clat translation) passes (`bypass_clat`); uid 1000/1001/1029 pass; unsteered packets from `--fake6` are dropped (`fake6_drop`). Active only while the core listens on `[::]:port` |
+| hotspot / USB tethering | `--shared-ifaces PATTERNS` | `kited_dn_{eth,rawip}[6]` on the downstream's clsact **ingress** | mark \|= steer, `bpf_sk_assign` right there (tc ingress may assign), iif-less `ip rule fwmark … lookup T`; local / reserved destinations and port 53 pass. The default network's interface is never a downstream; downstream interfaces are removed from the uplinks |
+
 ## Scope
 
-IPv4 only (IPv6 passes untouched; the module's `BLOCK_IPV6` fail-fast rules handle it), phone-local
-traffic only (hotspot/USB clients are not steered: forwarded packets pass), no per-app selection, port 53 left alone (the
-module's `DNS_HIJACK` uses an iptables nat REDIRECT), IPv4 fragments pass direct.
+Port 53 is left alone (the module's `DNS_HIJACK` uses iptables nat REDIRECT, also for hotspot
+clients), fragments pass direct.
 
 ## Build
 
