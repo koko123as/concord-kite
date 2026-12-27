@@ -48,6 +48,8 @@ if [ -f $DATA/settings.ini ]; then
   grep -q '^IPV6_TPROXY=' $DATA/settings.ini || printf '\n# 1 = apps IPv6 also goes through the core (ip6tables TPROXY)\nIPV6_TPROXY=0\n' >> $DATA/settings.ini
   grep -q '^IPV6_FAKE=' $DATA/settings.ini || printf '# 1 = fake IPv6 on networks without IPv6 (experimental, needs IPV6_TPROXY=1)\nIPV6_FAKE=0\n' >> $DATA/settings.ini
   grep -q '^WEB_AUTO_START=' $DATA/settings.ini || printf '# 1 = start the panel backend at boot / with the core\nWEB_AUTO_START=1\n' >> $DATA/settings.ini
+  grep -q '^DATAPLANE=' $DATA/settings.ini || printf '\n# iptables (default) | ebpf (experimental, tc eBPF; see settings.ini.new for details)\nDATAPLANE=iptables\n' >> $DATA/settings.ini
+  grep -q '^EBPF_STEER_MARK=' $DATA/settings.ini || printf '# eBPF data plane: steer fwmark bit, table, rule priority, tc priority\nEBPF_STEER_MARK=0x10000000\nEBPF_ROUTE_TABLE=2026\nEBPF_RULE_PREF=7990\nEBPF_TC_PRIO=1\n' >> $DATA/settings.ini
 fi
 for f in GeoSite.dat Country.mmdb; do
   [ -f $DATA/run/$f ] || cp -f $MODPATH/files/run/$f $DATA/run/$f
@@ -67,6 +69,7 @@ set_perm $DATA/bin/concord 0 0 0755
 set_perm $DATA/bin/gidrun 0 0 0755
 set_perm $DATA/bin/curl 0 0 0755
 set_perm $DATA/bin/qjs 0 0 0755
+[ -f $DATA/bin/kited ] && set_perm $DATA/bin/kited 0 0 0755
 set_perm $DATA/lib/ld-musl-aarch64.so.1 0 0 0755
 set_perm_recursive $DATA/scripts 0 0 0755 0755
 set_perm $DATA/www/cgi-bin/api 0 0 0755

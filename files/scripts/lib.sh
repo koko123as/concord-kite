@@ -14,6 +14,7 @@ DNS_PORT=${DNS_PORT:-1153}
 CONTROLLER_PORT=${CONTROLLER_PORT:-9090}
 WEB_PORT=${WEB_PORT:-9091}
 ROUTING_MARK=${ROUTING_MARK:-0x2000000}
+DATAPLANE=${DATAPLANE:-iptables}
 SUB_UA=${SUB_UA:-clash.meta}
 
 log() { echo "[$(date '+%F %T')] $*" >> "$SVC"; echo "$*" >&2; }

@@ -3,9 +3,10 @@
 # concord.sh starts the core through "watchdog.sh run" (WATCHDOG=1). The supervisor is the
 # core's parent and blocks in `wait`, so it costs no wake-ups while the core runs.
 # When the core dies unexpectedly:
-#   FAIL_MODE=open (default): take the TProxy rules down first so apps fall back to direct,
+#   FAIL_MODE=open (default): take the data plane down first (iptables rules or the eBPF
+#                             data plane, see dataplane.sh) so apps fall back to direct,
 #                             then restart the core with backoff (2s, 5s, 15s, 60s).
-#   FAIL_MODE=closed:         keep the rules (apps stay offline) and restart with backoff.
+#   FAIL_MODE=closed:         keep the data plane (apps stay offline) and restart with backoff.
 # More than WATCHDOG_MAX crashes within 10 minutes: give up and write run/last_error.
 # Env from concord.sh: GIDRUN (path to gidrun, or empty)
 DIR=/data/adb/concord
@@ -64,7 +65,7 @@ run() {
       while [ $i -lt 30 ] && [ -d "/proc/$p" ] && ! tproxy_listening; do sleep 0.5; i=$((i + 1)); done
       if [ -f "$STOPF" ]; then kill "$p" 2>/dev/null; break; fi
       if [ -d "/proc/$p" ] && tproxy_listening; then
-        sh "$DIR/scripts/tproxy.sh" up < /dev/null > /dev/null 2>&1 && log "core restarted (pid $p), rules up"
+        sh "$DIR/scripts/dataplane.sh" up < /dev/null > /dev/null 2>&1 && log "core restarted (pid $p), data plane up"
       fi
     fi
     wait "$p"
@@ -74,7 +75,7 @@ run() {
     [ $((now - t0)) -gt 600 ] && { n=0; t0=$now; }
     n=$((n + 1))
     log "core exited unexpectedly (status $rc, crash $n in this window)"
-    [ "$MODE" = open ] && sh "$DIR/scripts/tproxy.sh" down < /dev/null > /dev/null 2>&1
+    [ "$MODE" = open ] && sh "$DIR/scripts/dataplane.sh" down < /dev/null > /dev/null 2>&1
     if [ "$n" -gt "$MAX" ]; then
       echo "核心 10 分钟内退出超过 $MAX 次，已停止自动重启" > "$ERRF"
       log "giving up after $n crashes"

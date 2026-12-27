@@ -201,13 +201,15 @@ case "$1" in
     [ "${WEB_AUTO_START:-1}" = 1 ] && sh $DIR/scripts/web.sh start >/dev/null 2>&1
     trim_log "$SVC"
     start_core || { stop_core; exit 1; }
-    sh $DIR/scripts/tproxy.sh up || { sh $DIR/scripts/tproxy.sh down; stop_core; exit 1; }
+    # data plane picked by DATAPLANE (iptables | ebpf); a refused eBPF data plane stops here
+    # with the reason in run/last_error, it never falls back to iptables
+    sh $DIR/scripts/dataplane.sh up || { sh $DIR/scripts/dataplane.sh down; stop_core; exit 1; }
     sh $DIR/scripts/updater.sh start
     log "running. Panel: http://127.0.0.1:$WEB_PORT/"
     ;;
   stop)
     sh $DIR/scripts/watchdog.sh stop
-    sh $DIR/scripts/tproxy.sh down
+    sh $DIR/scripts/dataplane.sh down
     stop_core
     ;;
   restart)
@@ -272,6 +274,7 @@ case "$1" in
       ip6tables -L CONCORD_V6 -nv 2>&1 | tail -n 4
       echo "fake v6 (IPV6_FAKE=${IPV6_FAKE:-0}): $(sh $DIR/scripts/v6fake.sh status 2>&1)"
       echo "core tcp6 listen on $TPROXY_PORT: $(awk -v p=":$(printf '%04X' "$TPROXY_PORT")" 'index($2, p) == length($2) - 4 && $4 == "0A"' /proc/net/tcp6 | wc -l)"
+      echo "-- data plane"; sh $DIR/scripts/dataplane.sh status
       echo "-- panel"; sh $DIR/scripts/web.sh status
       echo "-- profile"; [ -f $DIR/profiles/current ] && echo "current $(cat $DIR/profiles/current) mode $(awk -F= '$1=="mode"{print $2}' $DIR/profiles/$(cat $DIR/profiles/current)/meta 2>/dev/null)" || echo "legacy (settings.ini SUB_URL)"
       [ -s $ERRF ] && echo "last error: $(cat $ERRF)"
