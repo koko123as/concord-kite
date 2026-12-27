@@ -1,0 +1,8 @@
+# Test fixture for subscription download checks (dummy nodes, not real servers)
+proxies:
+  - {name: dummy-1, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: dummy-2, type: socks5, server: 127.0.0.1, port: 1081}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [dummy-1, dummy-2, DIRECT]}
+rules:
+  - MATCH,PROXY

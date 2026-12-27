@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags: ['r*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check (mksh and busybox sh)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mksh busybox
+          fail=0
+          for f in files/scripts/*.sh files/www/cgi-bin/api customize.sh service.sh action.sh uninstall.sh; do
+            mksh -n "$f" || { echo "mksh: $f"; fail=1; }
+            busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
+          done
+          exit $fail
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v=$(sed -n 's/^version=v0.1.1+3-//p' module.prop)
+          [ "$v" = "${GITHUB_REF_NAME}" ] || { echo "module.prop version $v != tag ${GITHUB_REF_NAME}"; exit 1; }
+          grep -q "\"zipUrl\": \".*/${GITHUB_REF_NAME}/concord_tproxy-${GITHUB_REF_NAME}.zip\"" update.json || { echo "update.json zipUrl does not match tag"; exit 1; }
+      - name: Package
+        run: |
+          chmod 755 files/scripts/*.sh files/www/cgi-bin/api *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
+          name=concord_tproxy-${GITHUB_REF_NAME}.zip
+          zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot
+          sha256sum "$name" > "$name.sha256"
+          echo "ZIP=$name" >> "$GITHUB_ENV"
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" "$ZIP" "$ZIP.sha256" --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: concord_tproxy
+          path: concord_tproxy-*.zip*
