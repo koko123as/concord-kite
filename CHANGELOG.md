@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix25（未发布）
+## r8-fix25
 - eBPF 数据面切换网络更稳：kited 记住每个上行网卡的 ifindex，网卡被系统重建（同名、新 ifindex）或链路类型变了就丢掉旧挂载、重新挂到现在的网卡上；挂载前先清掉自己残留的 filter，避免 EEXIST 挂不上。
 - 选上行网卡时只认安卓真正的默认网络规则（`from all fwmark 0x0/0xffff iif lo lookup …`），忽略只对部分应用生效的 `uidrange` / `oif` 规则；该表还没有默认路由时按内核的做法顺延到下一条。
 - netlink 事件不断时 resync 最多推迟 2 秒（原来会被持续的事件一直推迟）；另外每 15 秒自检一次，漏掉事件也能跟上。自检时发现 lo 的 `accept_local` / `rp_filter` 被改回去会重新设置（否则被导到 lo 的包会被丢弃）。
