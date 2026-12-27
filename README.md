@@ -3,7 +3,7 @@
 KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https://github.com/concord-net/concord)（Rust 写的 Clash 兼容核心）做**透明代理**，不占用系统 VPN 位置，自带一个本地网页面板，用法接近 FlClash。
 
 - 核心：Concord 官方 aarch64-musl 构建（未改动），附 musl 加载器和运行库；面板里可一键升级到官方新版，失败自动回退
-- 透明代理：iptables / ip6tables TPROXY，可选 IPv6、热点 / USB 共享代理、按应用分流
+- 透明代理：iptables / ip6tables TPROXY，可选 IPv6、热点 / USB 共享代理、按应用分流；另有实验性的 eBPF 数据面（见下文）
 - 面板：`http://127.0.0.1:9091/`，基于 [zashboard](https://github.com/Zephyruso/zashboard)（MIT），改成「仪表盘 / 代理 / 配置 / 工具」四页
 - 数据目录：`/data/adb/concord`（升级模块时保留设置、订阅、覆写和密码）
 
@@ -46,6 +46,30 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 - **热点 / USB 共享**：共享出去的设备也走代理。
 - 可选劫持系统 DNS（53 端口转给核心 fake-ip DNS）。
 
+### 数据面：iptables 或 eBPF（实验）
+「工具 → 模块设置 → 数据面」或 `settings.ini` 的 `DATAPLANE`（唯一事实源）：
+
+- **iptables**（默认，行为不变）：iptables / ip6tables TPROXY，上面列的功能都支持。
+- **eBPF（实验）**：随包的 `bin/kited`（来自 `native/kited`，CI 构建的静态 aarch64 musl 程序）在上行网卡 tc egress 把本机 IPv4 TCP/UDP 重定向到 lo，再在 lo ingress 用 `bpf_sk_assign()` 交给核心的 TProxy 监听（7893）。不用 iptables TPROXY。
+
+**内核要求**：Linux 5.7+（`bpf_sk_assign`），实际上是 Android GKI 5.10 / 5.15 / 6.1 / 6.6；4.19 / 5.4 内核过不了 verifier。需要 clsact（`CONFIG_NET_SCH_INGRESS`、`CONFIG_NET_CLS_BPF`），root 管理器的 su 允许加载 BPF。
+
+**启用流程**：切换前先跑 `kited probe`（加载并校验 eBPF 程序、试建 lo 的 clsact、检查 tc 优先级与 fwmark 位是否被占用），再检查其他透明代理（启用且在运行的 NetProxy、box_for_root / box_for_magisk，别人的 TPROXY 规则，指向 `local default dev lo` 的别人的 fwmark 策略路由）。任何一项不通过都拒绝，原因写进面板提示、`run/last_error` 和 `run/service.log`，**不会自动退回 iptables**。两种数据面互斥：启用一个之前总是先撤掉两个。
+
+**生命周期**：`kited` 由 `scripts/ebpf.sh` 的小看守拉起（意外退出按 2/5/15/60 秒退避重启）。核心停止、看守在核心崩溃时撤规则（`FAIL_MODE=open`）或切回 iptables 时执行 `kited down`；`FAIL_MODE=closed` 时保留 eBPF（核心不在时应用断网、不泄漏）。`kited down` 只删除自己的 tc filter（按程序名）、ip rule、路由、sysctl 和 pin，不删 clsact qdisc；运行中每次网络事件都对照内核里实际的 filter，被删掉的会重新挂上。
+
+**取值**（都在 `settings.ini`）：TProxy 端口 `TPROXY_PORT=7893`；核心豁免 mark `ROUTING_MARK=0x2000000`（核心 routing-mark `0x2020000`），另把核心 gid 3005 的包在 mangle OUTPUT 打上同一 mark 作为第二道豁免（tc 看不到 gid）；eBPF 引流 mark `EBPF_STEER_MARK=0x10000000`（不与 iptables 数据面的 `0x1000000` / `0x4000000` / `0x8000000` 及 Android netd 的低位重叠）；路由表 / 优先级 `2026` / `7990`；tc 优先级 `EBPF_TC_PRIO=1`（被别人占用时拒绝启动，不和别人共用）。
+
+**限制**（eBPF 模式）：
+- 只接管本机 IPv4。IPv6 按「快速拒绝 IPv6」处理（`BLOCK_IPV6=1` 时让应用回落 IPv4）；「IPv6 透明代理」「无 IPv6 网络也走 IPv6」不生效。
+- 热点 / USB 共享的设备不经过代理（直连）。
+- 应用分流不生效：所有应用都走代理。
+- 劫持系统 DNS（`DNS_HIJACK=1`）仍然用一条 iptables nat 规则把 53 转到 1153；关闭时 53 直连（kited 不碰 53）。
+- IPv4 分片直连；私有 DNS（DoT 853）按普通 TCP 代理。
+- 面板里不生效的开关会变灰并提示，启动日志也会列出。
+
+排查：`sh /data/adb/concord/scripts/dataplane.sh status`（含 `kited status` 的计数器），`run/kited.log`，`concord.sh diag`。
+
 ### 稳定与省电
 - 看守进程：核心意外退出时先撤掉规则保持联网，再按退避间隔自动重启。
 - 自动测速组按需测速（`lazy`），间隔不短于设定值；放宽 TCP 保活。
@@ -61,6 +85,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ```sh
 sh /data/adb/concord/scripts/concord.sh start|stop|restart|status|apply|diag|token|panel
 sh /data/adb/concord/scripts/concord.sh web start|stop|status
+sh /data/adb/concord/scripts/dataplane.sh status|check ebpf
 ```
 
 - `apply`：重新生成配置并热重载。
@@ -85,11 +110,12 @@ sh /data/adb/concord/scripts/concord.sh web start|stop|status
 
 - arm64 Android；在 Android 16、内核 5.15、KernelSU 上日常使用。
 - 脚本兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
+- eBPF 数据面：内核 5.7+（GKI 5.10+）；未在所有机型验证，属实验功能。
 - 开机自启需要 root 管理器开机即生效；临时 root 需提权后手动启动。
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会做 mksh / busybox 语法检查、核对面板离线缓存清单、打包并发布 Release。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited`（静态 aarch64 musl，含格式检查和单元测试），做 mksh / busybox 语法检查、跑 `tests/dataplane.sh`（脚本层测试，用桩替代 iptables / ip / kited，三种 sh 都跑）、核对面板离线缓存清单、打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 
