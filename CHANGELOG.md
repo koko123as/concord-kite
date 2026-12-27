@@ -1,5 +1,9 @@
 # Changelog
 
+## r8-fix26（未发布）
+- 修复 eBPF 数据面切换 WiFi 接入点（或热点、移动数据来回切）后不再走代理、变成直连，只能关掉内核再开才恢复：系统切网时会删掉网卡上的 clsact/filter（网卡 ifindex 不变），kited 发现后去重挂，但 aya 库里还记着旧的挂载（同一网卡、同一优先级），每次重挂都报 `the program was already attached`，`uplinks: none`。现在内核已经删掉的挂载会先从 aya 里丢掉（不再发 netlink 删除，免得误删别人的 filter）再重挂；lo 和网卡消失的情况同样处理；遇到 `already attached` 也会清掉旧记录重试一次。
+- kited.log 在重挂成功时记一行 `re-attached … (re-attach #N)`，方便确认。
+
 ## r8-fix25
 - eBPF 数据面切换网络更稳：kited 记住每个上行网卡的 ifindex，网卡被系统重建（同名、新 ifindex）或链路类型变了就丢掉旧挂载、重新挂到现在的网卡上；挂载前先清掉自己残留的 filter，避免 EEXIST 挂不上。
 - 选上行网卡时只认安卓真正的默认网络规则（`from all fwmark 0x0/0xffff iif lo lookup …`），忽略只对部分应用生效的 `uidrange` / `oif` 规则；该表还没有默认路由时按内核的做法顺延到下一条。
