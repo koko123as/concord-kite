@@ -49,7 +49,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ### 数据面：eBPF
 从 r8-fix29 起只有 eBPF 数据面（iptables TPROXY 数据面、`tproxy.sh` / `dataplane.sh` / `v6fake.sh` 已删除）。随包的 `bin/kited`（来自 `native/kited`，CI 构建的静态 aarch64 musl 程序）在上行网卡 tc egress 把本机 TCP/UDP 重定向到 lo，再在 lo ingress 用 `bpf_sk_assign()` 交给核心的 TProxy 监听（7893）。应用分流、热点 / USB 共享、IPv6 透明代理、「无 IPv6 网络也走 IPv6」见下文「可选功能」。
 
-从旧版本升级：`settings.ini` 里留下的 `DATAPLANE`（包括 `DATAPLANE=iptables`）安装时删除、运行时忽略，一律走 eBPF；旧版本留下的 iptables 规则（`CONCORD_*` 链、`ip rule … table 2024 pref 8000/8001`）和旧 `v6fake.sh` 的假地址 / 改过的 `disable_ipv6`、`accept_ra` 在下一次启动或停止时清理一次。面板「数据面」选项（编译好的面板包里还在）选 iptables 时后端接受但不生效，并提示已忽略。
+从旧版本升级：`settings.ini` 里留下的 `DATAPLANE`（包括 `DATAPLANE=iptables`）安装时删除、运行时忽略，一律走 eBPF；旧版本留下的 iptables 规则（`CONCORD_*` 链、`ip rule … table 2024 pref 8000/8001`）和旧 `v6fake.sh` 的假地址 / 改过的 `disable_ipv6`、`accept_ra` 在下一次启动或停止时清理一次。r8-fix30 起面板里的「数据面」选项已删除（API 仍接受旧面板发来的 `DATAPLANE` 并提示已忽略）。
 
 **内核要求**：Linux 5.7+（`bpf_sk_assign`），实际上是 Android GKI 5.10 / 5.15 / 6.1 / 6.6；4.19 / 5.4 内核过不了 verifier。需要 clsact（`CONFIG_NET_SCH_INGRESS`、`CONFIG_NET_CLS_BPF`），root 管理器的 su 允许加载 BPF。
 
@@ -83,10 +83,19 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 排查：`sh /data/adb/concord/scripts/ebpf.sh status`（含 `kited status` 的计数器），`run/kited.log`，`concord.sh diag`。
 
+### 常驻进程 concordd（r8-fix30）
+`bin/concordd`（`native/concordd`，Rust，只依赖 std + libc，CI 构建的静态 aarch64 musl 程序）一个进程负责三件事，kited 不变：
+- 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；改动类操作仍调用模块脚本并持有状态锁。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
+- 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。
+- 自动更新：按每个订阅的更新间隔和 Geo 数据的周期算出下一次的时间，定时器到点才醒（CLOCK_BOOTTIME，手机休眠也算时间），面板改了设置或配置会重新计算；失败 30 分钟后重试。
+`bin/concordd` 缺失时日志和面板提示里写明，核心不受看守地运行，面板不可用。
+
+### 状态锁
+启动 / 停止 / 重启 / 应用 / 重载 / 回滚、Geo 更新、KernelSU 动作按钮、concordd 的面板改动 / 看守重启 / 自动更新共用一把锁（`run/api.lock`）。持锁者通过环境变量 `CONCORD_LOCKED` 把锁传给它调用的脚本（避免自己等自己）；看守和自动更新只尝试拿锁，拿不到就稍后再试。kited 事件触发的连接重置不拿锁。
+
 ### 稳定与省电
-- 看守进程：核心意外退出时先撤掉规则保持联网，再按退避间隔自动重启。
 - 自动测速组按需测速（`lazy`），间隔不短于设定值；放宽 TCP 保活。
-- 面板后端轻量（busybox httpd + POSIX sh），只监听 127.0.0.1，需要密码，校验 Host / Origin。
+- 配置生成（`scripts/gen.sh` + `scripts/gen.mjs`）用 QuickJS + js-yaml 按结构处理 YAML（锚点 / 合并键按语义展开），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）。
 
 ### 更新
 - 模块：管理器里直接更新，或面板「升级面板」（下载后核对 sha256 再调管理器安装，重启生效）。
@@ -114,10 +123,10 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 | 面板 | 127.0.0.1:9091 |
 | 核心 gid / routing-mark | 3005 / 33685504 |
 
-- 设置：`settings.ini`（大部分可在「工具 → 模块设置」改）
+- 设置：`settings.ini`（大部分可在「工具 → 模块设置」改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移
 - 配置：`profiles/<id>/`，当前配置 `profiles/current`
 - 生成的配置：`run/profile.gen.yaml`；核心最后接受的：`run/profile.good.yaml`
-- 日志：`run/service.log`、`run/concord.log`、`run/web.log`
+- 日志：`run/service.log`、`run/concord.log`、`run/web.log`（concordd）
 
 ## 兼容性
 
@@ -128,7 +137,7 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited`（静态 aarch64 musl，含格式检查和单元测试），做 mksh / busybox 语法检查、跑 `tests/dataplane.sh`（脚本层测试，用桩替代 iptables / ip / kited，三种 sh 都跑）、核对面板离线缓存清单、打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），做 mksh / busybox 语法检查，在 arm64 上用三种 sh 跑 `tests/`（配置生成的金标准用例、面板 API 契约、状态锁与 API 客户端、设置定义与迁移、数据面脚本、concordd 看守与自动更新、面板包静态检查），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 

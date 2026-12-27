@@ -1,5 +1,21 @@
 # Changelog
 
+## r8-fix30（未发布）
+面板后端、看守、自动更新合并为常驻 Rust 进程 concordd；配置生成改为结构化处理；一把状态锁；测试和构建补齐。数据面仍然只有 eBPF。
+- 新常驻进程 `bin/concordd`（`native/concordd`，只依赖 std + libc，静态 aarch64 musl）：
+  - 面板 API 原生处理，不再每个请求起一个 shell（替换 busybox httpd + `www/cgi-bin/api`）。接口、密码 / Host / Origin 校验、状态码、JSON 结构和提示文字与 r8-fix29 相同（`tests/api.sh` 用 r8-fix29 CGI 录下的 90 多个请求逐一核对），编译好的面板包不用改。改动类操作（切换 / 更新配置、应用、启停核心、Geo 更新、升级、诊断）仍调用模块脚本。沙盒里的读接口延迟：status 0.11 ms（CGI 11.3 ms），settings 0.11 ms（5.3 ms），apps 0.11 ms（8.3 ms），profiles 0.13 ms（12.4 ms）（中位数，同一台机器的相对值）。
+  - `index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧版离线缓存（service worker）不会再把旧面板钉住。
+  - 看守（替换 `watchdog.sh`）：核心是 concordd 的子进程，阻塞等待退出；退避、`FAIL_MODE`、`WATCHDOG_MAX` 与以前相同；concordd 自己重启后用 pidfd 接管还在运行的核心。
+  - 自动更新（替换 `updater.sh` 每 10 分钟醒一次的循环）：按订阅间隔和 Geo 周期算出下一次时间，CLOCK_BOOTTIME 定时器到点才醒，面板改设置 / 配置时重新计算；失败 30 分钟后重试，同一任务 30 分钟内不会重复跑。
+  - `bin/concordd` 缺失时写明原因，核心不受看守地运行，面板不可用。
+- 状态锁：启动 / 停止 / 重启 / 应用 / 重载 / 回滚、Geo 更新、动作按钮、concordd 的面板改动 / 看守 / 自动更新共用 `run/api.lock`；持锁者导出 `CONCORD_LOCKED=<pid>`，它调用的脚本不再重复拿锁（不会自己等自己）；看守和自动更新只尝试，忙时稍后重试；kited 事件触发的连接重置不拿锁。
+- Clash API 客户端从手写 nc 改为随包 curl：令牌从 0600 的头文件读（`-H @file`，不出现在命令行），`--max-time`，输出格式不变。
+- 配置生成：`gen.sh` 只挑输入，YAML 处理改为 `scripts/gen.mjs`（QuickJS + js-yaml）按数据结构处理；订阅只解析一次（锚点 / 合并键按语义展开，日期不转换），生成的 `run/profile.gen.yaml` 改为 JSON 格式（YAML 子集，核心直接读取；js-yaml 在 QuickJS 上输出 YAML 和解析一样慢）。和旧 awk 结果按语义逐项对比（`tests/gen.sh` 32 个用例），旧实现错的地方已改正：用合并键继承 `type: url-test` 的组没有调整测速间隔；订阅里单行写法的 `dns: {...}` 被当成没有 DNS；`rule-set:a,b` 只检查了 a。耗时（沙盒 aarch64）：1000 个节点 0.40 s（旧 0.24 s）；1 万个节点 1.6 s / 93 MB（旧 0.10 s）；5 万个节点 7.0 s / 199 MB（旧 0.33 s）。
+- 设置单一定义 `scripts/settings.def`（带 schema 版本）：`settings.ini` 默认文件由它生成，安装时 `settings.sh migrate` 按 `SETTINGS_SCHEMA` 迁移（旧的手写步骤、删除 `DATAPLANE`、补上缺的键和说明，不动用户的值）；面板 API 的可改项 / 只读项 / 默认值 / 校验、`ebpf.sh` 的保留地址段、kited 的默认绕过列表和 DNS 上游都来自它。
+- 面板：删掉模块设置里的「数据面」选择（iptables / eBPF）、说明和 eBPF 警告，没有选项再按数据面变灰；资源文件改名，service worker 会重新下载。
+- 拆分大文件（只搬代码，行为不变）：`kited/src/main.rs` → `args.rs`、`runner.rs`、`state.rs`、`probe.rs`；`ebpf.sh` → `ebpf.sh`、`ebpf-rules.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`。
+- 构建：concord 核心、curl、qjs 不再提交，CI 按 `tools/bins.lock` 下载上游固定版本并核对 sha256（与之前提交的文件逐字节相同）；musl 运行库仍随仓库提交。CI 在 arm64 上用 mksh / busybox sh / dash 跑全部 `tests/`。
+
 ## r8-fix29
 只保留 eBPF 数据面；「无 IPv6 网络也走 IPv6」改由 kited 用 dummy 网卡实现，事件驱动。
 - 删除 iptables TPROXY 数据面：`tproxy.sh`、`dataplane.sh`、设置项 `DATAPLANE` 都去掉了，启动 / 停止 / 看守 / 面板直接调用 `ebpf.sh`。eBPF 检查不通过时模块拒绝启动并写明原因（没有可退回的数据面）。eBPF 数据面自己用的 iptables 辅助规则（核心 gid mark、DNS 劫持、IPv6 快速拒绝、`FAIL_MODE=closed`、应用分流 / 热点兜底）保留。

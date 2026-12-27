@@ -5,7 +5,7 @@ USB tethering clients' traffic into the concord core's tproxy listener (`127.0.0
 with tc eBPF and `bpf_sk_assign()` – no iptables TPROXY. Since r8-fix29 it is the module's only
 data plane: `files/scripts/ebpf.sh` runs `kited probe`, checks for other transparent proxies,
 then starts `kited up` under a small supervisor and calls `kited down` when the core stops or the
-watchdog takes the rules down (`FAIL_MODE=open`).
+watchdog (concordd since r8-fix30) takes the rules down (`FAIL_MODE=open`).
 The binary ships in the module as `bin/kited` (static aarch64 musl, built by CI).
 
 Originally written for SeasonCat's root mode (koko123as/LineCat `services/kited`, root-mode
@@ -168,6 +168,6 @@ zip as `files/bin/kited`. Locally: rustup stable + nightly with `rust-src`,
 (with `KITED_BPF_OBJ` pointing at the built object) runs the unit tests.
 
 Layout: `ebpf/` kernel programs (aya-ebpf, own workspace, `bpfel-unknown-none`), `common/` shared
-map types, `src/` loader/CLI (aya): `main.rs` CLI + lifecycle, `steer.rs` load/attach/verify,
+map types, `src/` loader/CLI (aya): `main.rs` entry, logging, JSON and exit codes, `args.rs` options, `runner.rs` `up` and its event loop, `state.rs` cleanup / `down`, `probe.rs` `status` / `probe`, `steer.rs` load/attach/verify,
 `netlink.rs` rtnetlink (incl. tc filter dump, dummy link / address / route requests), `sys.rs`
 state/sysctl/uplink choice, `fake6.rs` fake IPv6 table choice and cleanup plan, `cidr.rs`.
