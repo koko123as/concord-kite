@@ -42,6 +42,16 @@ The core runs with gid 3005; tc programs cannot see a socket's gid, so the modul
 netfilter rule (`mangle OUTPUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000`) and
 kited sees that mark too (second guard besides the core's SO_MARK).
 
+The egress programs check both `skb->mark` and the owning socket's SO_MARK
+(`bpf_sk_fullsock(skb->sk)->mark`, before the raw-IP header push): on some phones a vendor/Android
+rule in `mangle POSTROUTING` (or a qos/IPA hook) rewrites `skb->mark` on `rmnet_data*` before tc
+egress, which made the core's own upstream packets loop back into the core on mobile data. The
+socket mark is never rewritten, so the core's routing-mark is always seen there. The gid rule only
+sets `skb->mark`, so it does not survive such a rewrite; the core's routing-mark does. The
+`bypass_sk_mark` counter (a subset of `bypass_mark`) counts packets that only the socket mark
+caught. Forwarded packets and minisockets (SYN-ACK, TIME_WAIT) have no full socket and are judged
+by `skb->mark` alone.
+
 Uplinks are picked from Android's default-network rule (`from all fwmark 0x0/0xffff iif lo lookup
 <table>`) and followed on netlink link/address/route/rule/tc events, so Wi-Fi ↔ mobile switches
 re-attach within ~1 s. On every resync kited also reads the filters back from the kernel and

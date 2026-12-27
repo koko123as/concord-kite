@@ -1,5 +1,9 @@
 # Changelog
 
+## r8-fix24（未发布）
+- 修复 eBPF 数据面在移动数据（`rmnet_data*`）下核心自己的出站被 kited 又导回核心（日志里大量 `reject loopback connection`、连接 / DNS 超时）：部分机型在 tc egress 之前（mangle POSTROUTING 或厂商 qos）改写了包的 mark，kited 只看包的 mark 就认不出核心流量。现在同时看所属 socket 的 SO_MARK（核心的 routing-mark 设在 socket 上，不会被改写），任一带核心 mark 或引流 mark 就放行。WiFi 下行为不变。
+- `kited status` 计数新增 `bypass_sk_mark`：只靠 socket mark 才放行的包数（属于 `bypass_mark` 的一部分），不为 0 说明这台机器确实改写了包 mark。
+
 ## r8-fix23
 - 新增实验性 eBPF 数据面（`DATAPLANE=ebpf`，面板「模块设置 → 数据面」）：随包 `bin/kited`（源码 `native/kited`，来自 SeasonCat root-mode 的 kited）用 tc eBPF + `bpf_sk_assign` 把本机 IPv4 交给 TProxy 端口，不用 iptables TPROXY。需要内核 5.7+（GKI 5.10+）。默认仍是 iptables，行为不变。
 - 启用前跑 `kited probe` 并检查其他透明代理（NetProxy、box_for_root、别人的 TPROXY 规则 / 策略路由、被占用的 tc 优先级），不通过就拒绝并说明原因，不自动退回 iptables；两种数据面互斥，切换时先撤旧的。

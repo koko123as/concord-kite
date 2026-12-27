@@ -58,7 +58,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 **生命周期**：`kited` 由 `scripts/ebpf.sh` 的小看守拉起（意外退出按 2/5/15/60 秒退避重启）。核心停止、看守在核心崩溃时撤规则（`FAIL_MODE=open`）或切回 iptables 时执行 `kited down`；`FAIL_MODE=closed` 时保留 eBPF（核心不在时应用断网、不泄漏）。`kited down` 只删除自己的 tc filter（按程序名）、ip rule、路由、sysctl 和 pin，不删 clsact qdisc；运行中每次网络事件都对照内核里实际的 filter，被删掉的会重新挂上。
 
-**取值**（都在 `settings.ini`）：TProxy 端口 `TPROXY_PORT=7893`；核心豁免 mark `ROUTING_MARK=0x2000000`（核心 routing-mark `0x2020000`），另把核心 gid 3005 的包在 mangle OUTPUT 打上同一 mark 作为第二道豁免（tc 看不到 gid）；eBPF 引流 mark `EBPF_STEER_MARK=0x10000000`（不与 iptables 数据面的 `0x1000000` / `0x4000000` / `0x8000000` 及 Android netd 的低位重叠）；路由表 / 优先级 `2026` / `7990`；tc 优先级 `EBPF_TC_PRIO=1`（被别人占用时拒绝启动，不和别人共用）。
+**取值**（都在 `settings.ini`）：TProxy 端口 `TPROXY_PORT=7893`；核心豁免 mark `ROUTING_MARK=0x2000000`（核心 routing-mark `0x2020000`），另把核心 gid 3005 的包在 mangle OUTPUT 打上同一 mark 作为第二道豁免（tc 看不到 gid）；kited 同时看包的 `skb->mark` 和所属 socket 的 SO_MARK（有的手机在 mangle POSTROUTING 等处会改写流量接口上的 `skb->mark`，socket 的 mark 不会被改；只靠 socket mark 拦下的包计入 `bypass_sk_mark`）；eBPF 引流 mark `EBPF_STEER_MARK=0x10000000`（不与 iptables 数据面的 `0x1000000` / `0x4000000` / `0x8000000` 及 Android netd 的低位重叠）；路由表 / 优先级 `2026` / `7990`；tc 优先级 `EBPF_TC_PRIO=1`（被别人占用时拒绝启动，不和别人共用）。
 
 **限制**（eBPF 模式）：
 - 只接管本机 IPv4。IPv6 按「快速拒绝 IPv6」处理（`BLOCK_IPV6=1` 时让应用回落 IPv4）；「IPv6 透明代理」「无 IPv6 网络也走 IPv6」不生效。
