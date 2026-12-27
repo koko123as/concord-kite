@@ -1,5 +1,12 @@
 # Changelog
 
+## r8-fix25（未发布）
+- eBPF 数据面切换网络更稳：kited 记住每个上行网卡的 ifindex，网卡被系统重建（同名、新 ifindex）或链路类型变了就丢掉旧挂载、重新挂到现在的网卡上；挂载前先清掉自己残留的 filter，避免 EEXIST 挂不上。
+- 选上行网卡时只认安卓真正的默认网络规则（`from all fwmark 0x0/0xffff iif lo lookup …`），忽略只对部分应用生效的 `uidrange` / `oif` 规则；该表还没有默认路由时按内核的做法顺延到下一条。
+- netlink 事件不断时 resync 最多推迟 2 秒（原来会被持续的事件一直推迟）；另外每 15 秒自检一次，漏掉事件也能跟上。自检时发现 lo 的 `accept_local` / `rp_filter` 被改回去会重新设置（否则被导到 lo 的包会被丢弃）。
+- eBPF 模式下开了「IPv6 透明代理」（IPV6_TPROXY=1）但关了「快速拒绝 IPv6」时，应用的 IPv6 以前会直连、绕过所选节点；现在一律快速拒绝，让应用改走 IPv4 代理。
+- 诊断：`kited status` 显示当前默认网络（规则优先级、表、网卡 + ifindex）、每个已挂网卡的 ifindex 是否还对得上、filter 是否还在（不对会标 `STALE`）以及 lo 相关 sysctl；kited.log 在默认网络变化时记一行；新增 `sh /data/adb/concord/scripts/ebpf.sh diag`（ip rule、默认路由、tc filter、设置、kited.log），`concord.sh diag` 在 eBPF 模式下也带上这些。
+
 ## r8-fix24
 - 修复 eBPF 数据面在移动数据（`rmnet_data*`）下核心自己的出站被 kited 又导回核心（日志里大量 `reject loopback connection`、连接 / DNS 超时）：部分机型在 tc egress 之前（mangle POSTROUTING 或厂商 qos）改写了包的 mark，kited 只看包的 mark 就认不出核心流量。现在同时看所属 socket 的 SO_MARK（核心的 routing-mark 设在 socket 上，不会被改写），任一带核心 mark 或引流 mark 就放行。WiFi 下行为不变。
 - `kited status` 计数新增 `bypass_sk_mark`：只靠 socket mark 才放行的包数（属于 `bypass_mark` 的一部分），不为 0 说明这台机器确实改写了包 mark。
