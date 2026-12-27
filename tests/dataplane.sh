@@ -16,7 +16,7 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 
 # ---------------------------------------------------------------- fixture
 setup() {
-  D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
+  D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
   cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/dataplane.sh" "$REPO/files/scripts/ebpf.sh" "$D/scripts/"
   cp "$REPO/files/settings.ini" "$D/settings.ini"
@@ -36,13 +36,20 @@ case "\$1" in
     else echo '{"checks":[{"critical":true,"detail":"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign","name":"bpf_load","ok":false},{"critical":true,"detail":"no other ip rule matches","name":"steer_mark_unused","ok":true}],"ok":false,"version":"0.1.0"}'; fi
     exit \$rc ;;
   up)
+    echo "kited-env TZ=\${TZ:-unset}" >> "$T/calls"
     if [ "\${KITED_UP_RC:-0}" != 0 ]; then
       echo "{\"code\":\$KITED_UP_RC,\"event\":\"error\",\"message\":\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"}"
       exit \$KITED_UP_RC
     fi
     echo \$\$ > "$T/kited.up.pid"
     trap 'exit 0' TERM
-    echo '{"event":"ready","ifaces":["wlan0"],"pid":'\$\$'}'
+    n=\$(cat "$T/kited.starts" 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > "$T/kited.starts"
+    echo '{"event":"ready","ifaces":["wlan0"],"missing":[],"pid":'\$\$'}'
+    # first start only: extra events, then optionally exit with KITED_EXIT_AFTER
+    if [ "\$n" = 1 ]; then
+      [ -f "$T/kited.events.in" ] && cat "$T/kited.events.in"
+      if [ -n "\${KITED_EXIT_AFTER:-}" ]; then sleep 0.3; exit "\$KITED_EXIT_AFTER"; fi
+    fi
     while :; do sleep 1; done ;;
   down)
     p=\$(cat "$T/kited.up.pid" 2>/dev/null); [ -n "\$p" ] && kill "\$p" 2>/dev/null; rm -f "$T/kited.up.pid"
@@ -78,8 +85,10 @@ exit 1
 EOF
   chmod 755 "$T/bin/"*
   export PATH="$T/bin:$PATH" DIR="$D" MODULES_DIR="$T/modules" PIDOF_RUNNING="" KITED_PIN_DIR="$T/pin"
-  unset KITED_PROBE_RC KITED_UP_RC
+  unset KITED_PROBE_RC KITED_UP_RC KITED_EXIT_AFTER
 }
+# wait up to $2 tenths of a second for $1 to contain $3
+wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 set_ini() { sed -i "s|^$1=.*|$1=$2|" "$D/settings.ini"; grep -q "^$1=" "$D/settings.ini" || echo "$1=$2" >> "$D/settings.ini"; }
 dp() { sh "$D/scripts/dataplane.sh" "$@" > "$T/out" 2>&1; }
 
@@ -98,6 +107,8 @@ grep -q 'tproxy\.sh"* \(up\|down\)' "$REPO/files/scripts/concord.sh" "$REPO/file
 grep -q 'files/bin/kited' "$REPO/.github/workflows/release.yml" && ok "release workflow packs bin/kited" || bad "release workflow does not pack kited"
 grep -q 'steer_mark: 0x1000_0000' "$REPO/native/kited/src/main.rs" && ok "kited default steer mark is 0x10000000" || bad "kited default steer mark"
 grep -q 'del_clsact' "$REPO/native/kited/src/"*.rs && bad "kited still deletes a clsact qdisc" || ok "kited never deletes a clsact qdisc"
+grep -q '\[ "${IPV6_TPROXY:-0}" = 1 \] && \[ "${DATAPLANE:-iptables}" != ebpf \] && V6=true' "$REPO/files/scripts/gen.sh" \
+  && ok "gen.sh: IPV6_TPROXY makes the core speak IPv6 only outside eBPF mode" || bad "gen.sh IPv6 / DATAPLANE"
 
 # ---------------------------------------------------------------- iptables (default)
 setup
@@ -123,6 +134,12 @@ check_has "$T/calls" "--no-default-bypass --bypass-cidr 0.0.0.0/8,.*,223.5.5.5,1
 check_has "$T/calls" "iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000" "ebpf: core gid gets the core mark (second guard)"
 check_has "$T/calls" "CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153" "ebpf: DNS_HIJACK=1 -> nat 53 to DNS_PORT"
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset" "ebpf: BLOCK_IPV6 fail-fast"
+check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN" "ebpf: IPv6 DNS (udp 53) let through (IPv6-only networks still resolve)"
+check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN" "ebpf: IPv6 DNS (tcp 53) let through"
+check_not "$T/calls" "CONCORD_EB_V6 -d 64:ff9b::/96 -j RETURN" "ebpf: NAT64 64:ff9b::/96 not let through direct (rejected, apps fall back to IPv4)"
+check_has "$T/calls" "kited-env TZ=LCL" "ebpf: kited gets the phone's UTC offset as TZ (local-time log)"
+check_not "$T/calls" "kited up --json .*--allow-no-listener" "ebpf: first start requires the core's listener"
+check_has "$T/calls" "kited up --json .*--stale-exit 30" "ebpf: kited asked to exit 9 when an uplink stays unsteered"
 check_not "$T/calls" "TPROXY" "ebpf: no TPROXY rules"
 [ "$(cat "$D/run/dataplane")" = ebpf ] && ok "ebpf: run/dataplane = ebpf" || bad "ebpf: run/dataplane"
 check_has "$D/run/ebpf.ignored" "热点" "ebpf: hotspot reported as not applied"
@@ -159,6 +176,63 @@ dp up
 check_not "$T/calls" "CONCORD_EB_V6 -p tcp -j REJECT" "ebpf: BLOCK_IPV6=0 + IPV6_TPROXY=0 leaves IPv6 alone (as in iptables mode)"
 dp down
 
+# ---------------------------------------------------------------- supervisor (fix27)
+# a crash after ready is restarted, with --allow-no-listener
+setup; set_ini DATAPLANE ebpf; export KITED_EXIT_AFTER=1
+dp up
+if wait_for "$T/kited.starts" 40 2 && wait_for "$T/calls" 40 "allow-no-listener"; then ok "supervisor: crash after ready -> restarted"; else bad "supervisor: not restarted ($(cat "$T/kited.starts" 2>/dev/null))"; fi
+check_has "$T/calls" "kited up --json .*--allow-no-listener" "supervisor: restart does not require the core's listener"
+check_has "$D/run/service.log" "kited exited unexpectedly (status 1" "supervisor: unexpected exit logged"
+dp down; unset KITED_EXIT_AFTER
+
+# exit 9 (stale after the rebuild): restarted at once, not counted as a crash
+setup; set_ini DATAPLANE ebpf; export KITED_EXIT_AFTER=9
+dp up
+wait_for "$T/kited.starts" 30 2 && ok "supervisor: exit 9 -> restarted" || bad "supervisor: exit 9 not restarted"
+check_has "$D/run/service.log" "kited exited: .*restarting" "supervisor: exit 9 logged"
+check_not "$D/run/service.log" "exited unexpectedly" "supervisor: exit 9 is not a crash"
+dp down; unset KITED_EXIT_AFTER
+
+# unsupported after ready (exit 4): give up, last_error, kited down; FAIL_MODE=closed blocks IPv4
+setup; set_ini DATAPLANE ebpf; set_ini FAIL_MODE closed; export KITED_EXIT_AFTER=4
+dp up; : > "$T/calls"
+if wait_for "$D/run/last_error" 30 "FAIL_MODE=closed"; then ok "give up (exit 4): last_error written"; else bad "give up: last_error $(cat "$D/run/last_error" 2>/dev/null)"; fi
+wait_for "$T/calls" 20 "kited down" && ok "give up: kited down" || bad "give up: kited down not run"
+check_has "$T/calls" "iptables -w 64 -A CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset" "give up + FAIL_MODE=closed: IPv4 egress rejected"
+check_has "$T/calls" "iptables -w 64 -A CONCORD_EB_FC -m owner --gid-owner 3005 -j RETURN" "fail-closed guard: the core is exempt"
+check_has "$T/calls" "iptables -w 64 -I OUTPUT -j CONCORD_EB_FC" "fail-closed guard hooked into OUTPUT"
+: > "$T/calls"; dp down
+check_has "$T/calls" "iptables -w 64 -t filter -X CONCORD_EB_FC" "down: fail-closed guard removed"
+unset KITED_EXIT_AFTER
+
+# FAIL_MODE=open (default) give up: no guard
+setup; set_ini DATAPLANE ebpf; export KITED_EXIT_AFTER=6
+dp up
+wait_for "$D/run/last_error" 30 "直连" && ok "give up + FAIL_MODE=open: last_error says direct" || bad "give up open: $(cat "$D/run/last_error" 2>/dev/null)"
+check_not "$T/calls" "-A CONCORD_EB_FC" "FAIL_MODE=open: no guard"
+dp down; unset KITED_EXIT_AFTER
+
+# events: stale -> last_error + per-uplink guard (closed); healthy -> cleared; netchange -> core reset
+setup; set_ini DATAPLANE ebpf; set_ini FAIL_MODE closed
+cat > "$T/kited.events.in" <<'EOF2'
+{"event":"stale","lo":true,"message":"rmnet_data0: attach failed","missing":[{"ifname":"rmnet_data0"}],"missing_ifaces":"rmnet_data0"}
+EOF2
+dp up
+wait_for "$D/run/last_error" 30 "rmnet_data0: attach failed" && ok "stale event: reason in last_error" || bad "stale event: last_error $(cat "$D/run/last_error" 2>/dev/null)"
+wait_for "$T/calls" 20 "CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT" && ok "stale + FAIL_MODE=closed: only the unsteered uplink is blocked" || bad "stale: no per-uplink guard"
+check_not "$T/calls" "CONCORD_EB_FC -p tcp -j REJECT" "stale: other uplinks not blocked"
+dp down
+setup; set_ini DATAPLANE ebpf; set_ini FAIL_MODE closed
+printf '%s\n' '{"event":"stale","lo":true,"message":"wlan0: x","missing":[{"ifname":"wlan0"}],"missing_ifaces":"wlan0"}' '{"event":"healthy"}' '{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}' > "$T/kited.events.in"
+dp up
+wait_for "$D/run/service.log" 30 "every uplink steered again" && ok "healthy event logged" || bad "healthy event not handled"
+sleep 0.3
+[ ! -f "$D/run/last_error" ] && ok "healthy event: our last_error cleared" || bad "healthy: last_error left: $(cat "$D/run/last_error")"
+check_has "$T/calls" "iptables -w 64 -t filter -X CONCORD_EB_FC" "healthy event: guard removed"
+wait_for "$D/run/service.log" 60 "network changed: core connections closed" && ok "netchange: core connections/DNS reset requested" || bad "netchange not handled"
+dp down
+rm -f "$T/kited.events.in"
+
 # diag: one paste with the network view
 setup; set_ini DATAPLANE ebpf
 sh "$D/scripts/ebpf.sh" diag > "$T/out" 2>&1
@@ -166,6 +240,8 @@ check_has "$T/out" "== ip -4 rule" "ebpf diag: ip rules"
 check_has "$T/out" "== IPv4 default routes" "ebpf diag: default routes"
 check_has "$T/out" "== settings" "ebpf diag: settings"
 check_has "$T/out" "kited status stub" "ebpf diag: kited status"
+check_has "$T/out" "== route to 1.1.1.1" "ebpf diag: current gateway"
+grep -q "eth|v4-)" "$REPO/files/scripts/ebpf.sh" && ok "ebpf diag: tc filters of v4-* (464XLAT) listed" || bad "diag v4-*"
 
 # ---------------------------------------------------------------- refusals (never fall back)
 setup; set_ini DATAPLANE ebpf; export KITED_PROBE_RC=4

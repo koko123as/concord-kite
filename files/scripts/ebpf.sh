@@ -7,7 +7,9 @@
 #   status kited status --json plus the supervisor and the settings eBPF mode ignores
 #   diag   status plus the network view (ip rules, default routes, tc filters, sysctls, kited.log)
 #          for reports from the device
-#   run    (internal) the supervisor started by "up"
+#   run    (internal) the supervisor started by "up": restarts kited, reads its JSON events
+#          (problems -> run/last_error, network change -> core connections/DNS cache reset,
+#          FAIL_MODE=closed guard), all event driven (no polling)
 # Never falls back to iptables by itself: when a check fails nothing is taken over and the
 # reason goes to run/last_error and run/service.log.
 DIR=${DIR:-/data/adb/concord}
@@ -22,6 +24,8 @@ KSTOP=$RUN/ebpf.stopping
 KEV=$RUN/kited.events
 KLOG=$RUN/kited.log
 ERRF=$RUN/last_error
+KRC=$RUN/kited.rc
+FCF=$RUN/ebpf.failclosed
 IGN=$RUN/ebpf.ignored
 MODULES_DIR=${MODULES_DIR:-/data/adb/modules}
 IPT="iptables -w 64"
@@ -57,6 +61,7 @@ exit_reason() {   # kited exit code -> text
     6) echo "权限不足（需要 root，且 SELinux 允许加载 BPF）" ;;
     7) echo "核心没有在 TProxy 端口 $TPROXY_PORT 监听" ;;
     8) echo "资源冲突（tc 优先级或 fwmark 位已被占用）" ;;
+    9) echo "有网卡或 lo 的 eBPF 过滤器重试和重建后仍然挂不上" ;;
     5) echo "kited 已经在运行" ;;
     2) echo "kited 参数错误" ;;
     *) echo "kited 出错（退出码 $1）" ;;
@@ -171,7 +176,12 @@ aux_up() {
     $IP6T -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
     $IP6T -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
     $IP6T -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
-    $IP6T -A CONCORD_EB_V6 -d 64:ff9b::/96 -j RETURN
+    # DNS: on IPv6-only networks (or a carrier that only hands out IPv6 resolvers) the system
+    # resolver must still reach its server; the answers lead to IPv4 through the core anyway
+    $IP6T -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+    $IP6T -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+    # NAT64 (64:ff9b::/96, DNS64 answers on 464XLAT networks) is NOT let through: it would go
+    # direct past the core. Rejected, apps fall back to IPv4, which kited steers on v4-*.
     [ "$GID_OK" = 1 ] && $IP6T -A CONCORD_EB_V6 -m owner --gid-owner "$CORE_GID" -j RETURN
     $IP6T -A CONCORD_EB_V6 -m mark --mark "$RM" -j RETURN
     $IP6T -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
@@ -192,39 +202,150 @@ aux_down() {
   del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6
 }
 
+# ---------- FAIL_MODE=closed guard ----------
+# While kited cannot steer (restarting, given up, or an uplink without its filter), IPv4 that kited
+# would have taken is rejected instead of leaking direct. $1 = "all" or the uplinks to block,
+# "" = remove the guard. Only with FAIL_MODE=closed; FAIL_MODE=open keeps the direct fallback.
+fc_set() {
+  [ "${FAIL_MODE:-open}" = closed ] || return 0
+  [ "$(cat "$FCF" 2>/dev/null)" = "$1" ] && return 0
+  del_chain "$IPT" filter OUTPUT CONCORD_EB_FC
+  rm -f "$FCF"
+  if [ -z "$1" ]; then elog "FAIL_MODE=closed: guard removed (kited is steering)"; return 0; fi
+  _g=$(cat "$RUN/gid_ok" 2>/dev/null || echo 0)
+  $IPT -N CONCORD_EB_FC 2>/dev/null
+  $IPT -A CONCORD_EB_FC -o lo -j RETURN
+  [ "$_g" = 1 ] && $IPT -A CONCORD_EB_FC -m owner --gid-owner "$CORE_GID" -j RETURN
+  $IPT -A CONCORD_EB_FC -m mark --mark "$RM" -j RETURN
+  for _c in $RESERVED4 $DNS_UPSTREAMS; do $IPT -A CONCORD_EB_FC -d "$_c" -j RETURN; done
+  $IPT -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
+  $IPT -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
+  if [ "$1" = all ]; then
+    $IPT -A CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset
+    $IPT -A CONCORD_EB_FC -p udp -j REJECT
+  else
+    for _i in $1; do
+      $IPT -A CONCORD_EB_FC -o "$_i" -p tcp -j REJECT --reject-with tcp-reset
+      $IPT -A CONCORD_EB_FC -o "$_i" -p udp -j REJECT
+    done
+  fi
+  $IPT -I OUTPUT -j CONCORD_EB_FC && echo "$1" > "$FCF"
+  elog "FAIL_MODE=closed: IPv4 to $1 blocked until kited steers it (nothing goes direct)"
+}
+
 # ---------- supervisor ----------
 backoff() { case "$1" in 1) echo 2 ;; 2) echo 5 ;; 3) echo 15 ;; *) echo 60 ;; esac; }
+
+# POSIX TZ for the phone's UTC offset right now (Android's zone comes from persist.sys.timezone;
+# the static musl kited has no zoneinfo, so without this its log would be in UTC)
+tz_posix() {
+  _z=$(date +%z 2>/dev/null)
+  case "$_z" in [+-][0-9][0-9][0-9][0-9]) ;; *) echo UTC0; return 0 ;; esac
+  case "$_z" in -*) _s=+ ;; *) _s=- ;; esac   # POSIX TZ counts west of UTC as positive
+  echo "LCL$_s$(echo "$_z" | cut -c2-3):$(echo "$_z" | cut -c4-5)"
+}
+
+# a text field of a one-line JSON event (no escaped quotes in kited's values)
+ev_field() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
+
+# Default network changed (kited "netchange"): the core's connections and DNS cache belong to the
+# old network. Close them through the Clash API so apps reconnect over the new one at once.
+core_reset() {
+  _l=$RUN/ebpf.reset; _now=$(date +%s)
+  [ -f "$_l" ] && [ $((_now - $(cat "$_l" 2>/dev/null || echo 0))) -lt 30 ] && return 0
+  echo "$_now" > "$_l"
+  sleep 1
+  _c=$(api DELETE /connections 2>/dev/null | head -n 1)
+  _d=$(api POST /cache/dns/flush 2>/dev/null | head -n 1)
+  elog "network changed: core connections closed (HTTP ${_c:-no answer}), DNS cache flushed (HTTP ${_d:-no answer})"
+  rm -f "$_l"
+}
+
+# Reads kited's JSON events while it runs (blocks on the pipe: no wake-ups of its own).
+on_events() {
+  while IFS= read -r _l; do
+    printf '%s\n' "$_l" >> "$KEV"
+    case "$_l" in
+      *'"event":"ready"'*)
+        _p=$(printf '%s' "$_l" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
+        [ -n "$_p" ] && { echo "$_p" > "$RUN/kited.pid"; protect_pid "$_p"; } ;;
+      *'"event":"netchange"'*)
+        core_reset < /dev/null > /dev/null 2>&1 & ;;
+      *'"event":"stale"'*)
+        _m=$(ev_field "$_l" message)
+        elog "WARN: kited: not steered right now: $_m"
+        echo "eBPF 数据面运行中：有网卡没有接管（kited 正在重试）：$_m" > "$ERRF"
+        case "$_l" in
+          *'"lo":false'*) fc_set all ;;
+          *) fc_set "$(ev_field "$_l" missing_ifaces)" ;;
+        esac ;;
+      *'"event":"healthy"'*)
+        elog "kited: every uplink steered again"
+        grep -q '^eBPF 数据面运行中' "$ERRF" 2>/dev/null && rm -f "$ERRF"
+        fc_set "" ;;
+    esac
+    # ready with nothing missing: lift the guard left from a restart (lo is attached once ready;
+    # missing uplinks were already announced by a "stale" event just before)
+    case "$_l" in *'"event":"ready"'*'"missing":[]'*|*'"missing":[]'*'"event":"ready"'*) fc_set "" ;; esac
+    trim_log "$KLOG"
+  done
+}
+
+# kited will not come back (or must not): record it, honour FAIL_MODE, take kited down
+give_up() {
+  if [ "${FAIL_MODE:-open}" = closed ]; then
+    fc_set all
+    echo "$1；FAIL_MODE=closed：IPv4 出站已拦截（不会直连），请在面板重启内核" > "$ERRF"
+  else
+    echo "$1（现在应用直连，不经过代理；请在面板重启内核）" > "$ERRF"
+  fi
+  elog "ERROR: $1 (FAIL_MODE=${FAIL_MODE:-open})"
+  "$KITED" down --run-dir "$KRUN" --pin-dir "$KPIN" >> "$KLOG" 2>&1
+}
 
 run() {
   echo $$ > "$SUPF"
   echo -1000 > "/proc/$$/oom_score_adj" 2>/dev/null
-  n=0; t0=$(date +%s)
+  n=0; ns=0; t0=$(date +%s); first=1
+  _tz=$(tz_posix)
   while :; do
     : > "$KEV"
     trim_log "$KLOG"
-    # shellcheck disable=SC2046
-    "$KITED" up --json $(kited_args) >> "$KEV" 2>> "$KLOG" < /dev/null &
-    p=$!
-    echo "$p" > "$RUN/kited.pid"
-    echo -1000 > "/proc/$p/oom_score_adj" 2>/dev/null
-    wait "$p"; rc=$?
+    rm -f "$KRC" "$KRC.$$"
+    # after the first start: the core may be restarting too (no listener yet), and an uplink that
+    # fails to attach is retried by kited itself; after 3 stale exits in the window kited stays up
+    # and keeps retrying instead (what it does steer stays steered)
+    _x=; [ "$first" = 1 ] || _x="--allow-no-listener"
+    [ "$ns" -lt 3 ] && _x="$_x --stale-exit ${EBPF_STALE_EXIT:-30}"
+    # shellcheck disable=SC2046,SC2086
+    # (exit status through a file named after this supervisor: a pipeline left behind by a killed
+    # supervisor must not overwrite the status of the next one)
+    { TZ=$_tz "$KITED" up --json $(kited_args) $_x 2>> "$KLOG" < /dev/null; echo $? > "$KRC.$$"; } | on_events
+    rc=$(cat "$KRC.$$" 2>/dev/null); rc=${rc:-1}
+    mv -f "$KRC.$$" "$KRC" 2>/dev/null
     [ -f "$KSTOP" ] && break
-    if ! grep -q '"event":"ready"' "$KEV" 2>/dev/null; then
-      # failed to start: "up" reports it; restarting would only repeat the same failure
-      echo "$rc" > "$RUN/kited.rc"; break
-    fi
-    case "$rc" in 2|4|6|8)
-      elog "kited exited ($(exit_reason "$rc")); not restarting"
-      echo "eBPF 数据面已停止：$(exit_reason "$rc")" > "$ERRF"; "$KITED" down --run-dir "$KRUN" --pin-dir "$KPIN" >> "$KLOG" 2>&1; break ;;
-    esac
-    now=$(date +%s); [ $((now - t0)) -gt 600 ] && { n=0; t0=$now; }
-    n=$((n + 1))
-    elog "kited exited unexpectedly (status $rc, $n in this window)"
-    if [ "$n" -gt "${WATCHDOG_MAX:-5}" ]; then
-      echo "eBPF 数据面 10 分钟内退出超过 ${WATCHDOG_MAX:-5} 次，已停止并撤掉 eBPF 规则" > "$ERRF"
-      "$KITED" down --run-dir "$KRUN" --pin-dir "$KPIN" >> "$KLOG" 2>&1
+    if [ "$first" = 1 ] && ! grep -q '"event":"ready"' "$KEV" 2>/dev/null; then
+      # the first start failed: "up" reports it and takes everything down
       break
     fi
+    first=0
+    now=$(date +%s); [ $((now - t0)) -gt 600 ] && { n=0; ns=0; t0=$now; }
+    case "$rc" in
+      2|4|6)
+        # deterministic: a restart would fail the same way
+        give_up "eBPF 数据面已停止：$(exit_reason "$rc")"; break ;;
+      9)
+        ns=$((ns + 1))
+        elog "kited exited: $(exit_reason 9) ($ns in this window); restarting"
+        sleep 1; [ -f "$KSTOP" ] && break; continue ;;
+    esac
+    n=$((n + 1))
+    elog "kited exited unexpectedly (status $rc: $(exit_reason "$rc"), $n in this window)"
+    if [ "$n" -gt "${WATCHDOG_MAX:-5}" ]; then
+      give_up "eBPF 数据面 10 分钟内退出超过 ${WATCHDOG_MAX:-5} 次，已停止（最后一次：$(exit_reason "$rc")）"
+      break
+    fi
+    fc_set all
     sleep "$(backoff "$n")"
     [ -f "$KSTOP" ] && break
   done
@@ -276,7 +397,8 @@ down() {
       --steer-mark "$EBPF_STEER_MARK" --mark "$ROUTING_MARK" >> "$KLOG" 2>&1
   fi
   aux_down
-  rm -f "$SUPF" "$RUN/kited.pid" "$IGN"
+  del_chain "$IPT" filter OUTPUT CONCORD_EB_FC
+  rm -f "$SUPF" "$RUN/kited.pid" "$IGN" "$FCF" "$RUN/ebpf.reset" "$KRC".*
   [ -n "$_was" ] && elog "eBPF data plane down"
   return 0
 }
@@ -294,19 +416,22 @@ diag() {
   status
   echo "== ip -4 rule"; ip -4 rule 2>&1 | head -n 60
   echo "== IPv4 default routes (all tables)"; ip -4 route show table all 2>/dev/null | grep -E '^default' | head -n 20
+  echo "== route to 1.1.1.1 now (gateway / interface of the default network)"; ip -4 route get 1.1.1.1 2>&1 | head -n 2
   echo "== links"; ip -o link 2>/dev/null | awk '{ sub(/@.*/, "", $2); print $1, $2, $3 }' | grep -E ' (lo|wlan|rmnet|ccmni|eth|v4-)' | head -n 30
   echo "== IPv4 addresses"; ip -4 -o addr 2>/dev/null | awk '{ print $2, $4 }'
   if command -v tc > /dev/null 2>&1; then
     echo "== tc filters"; echo "-- lo ingress"; tc filter show dev lo ingress 2>&1 | head -n 10
-    for _i in $(ip -o link 2>/dev/null | awk '{ sub(/:$/, "", $2); sub(/@.*/, "", $2); print $2 }' | grep -E '^(wlan|rmnet_data|ccmni|eth)'); do
+    for _i in $(ip -o link 2>/dev/null | awk '{ sub(/:$/, "", $2); sub(/@.*/, "", $2); print $2 }' | grep -E '^(wlan|rmnet_data|ccmni|eth|v4-)'); do
       _f=$(tc filter show dev "$_i" egress 2>/dev/null | head -n 6)
       [ -n "$_f" ] && { echo "-- $_i egress"; echo "$_f"; }
     done
   else
     echo "== tc: not installed (kited status above reads the filters itself)"
   fi
-  echo "== settings"; grep -E '^(DATAPLANE|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|EBPF_)' "$DIR/settings.ini" 2>/dev/null
+  echo "== settings"; grep -E '^(DATAPLANE|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|FAIL_MODE|EBPF_)' "$DIR/settings.ini" 2>/dev/null
   echo "== ip6tables CONCORD_EB_V6"; $IP6T -S CONCORD_EB_V6 2>&1 | head -n 20
+  [ -f "$FCF" ] && { echo "== FAIL_MODE=closed guard ($(cat "$FCF"))"; $IPT -S CONCORD_EB_FC 2>&1 | head -n 30; }
+  echo "== kited events (last 10)"; tail -n 10 "$KEV" 2>/dev/null
   echo "== kited.log (last 40)"; tail -n 40 "$KLOG" 2>/dev/null
   return 0
 }
