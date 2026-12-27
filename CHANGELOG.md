@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix27 (unreleased)
+## r8-fix27
 只改 eBPF 数据面（iptables 模式不变）。思路参考了 NetProxy 所用 sing-box reF1nd eBPF 入站的重挂 / 退避 / 自愈设计，代码是自己实现的。
 - eBPF 模式不再只挂“默认网络”的网卡：所有 up 的上行网卡（WiFi、移动数据、`eth*`、464XLAT 的 `v4-*`）都挂上，网卡一出现就挂。WiFi 和流量同时在线、按应用默认网络、应用绑定网络、厂商双通道、切网过渡期的流量都不再直连。
 - 纯 IPv6 移动网（464XLAT）：`v4-*` 当作 raw-IP 上行接管 IPv4；快速拒绝链不再放行 `64:ff9b::/96`（DNS64 合成地址），避免直连；IPv6 的 DNS（53）改为放行，只下发 IPv6 DNS 的网络也能解析。
