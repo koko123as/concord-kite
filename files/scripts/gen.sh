@@ -169,6 +169,17 @@ esac
 
 grep -Eq '^(proxies|proxy-providers|proxy-groups|rules):' "$W/base" || fail "not a Clash/mihomo YAML profile"
 
+# fix16: nodes the core cannot parse are dropped (and taken out of the groups) instead of
+# making the core reject the whole profile; the names go to run/skipped.txt for the panel
+: > "$RUN/skipped.txt"
+SAN=; case "$MODE" in full) SAN=$W/base ;; nodes) [ -s "$RUN/providers/sub.yaml" ] && SAN=$RUN/providers/sub.yaml ;; esac
+if [ -n "$SAN" ] && [ "${SKIP_BAD_NODES:-1}" = 1 ]; then
+  sanitize "$SAN" "$RUN/skipped.txt"
+  if [ -s "$RUN/skipped.txt" ]; then
+    echo "WARN: skipped $(grep -c . "$RUN/skipped.txt") node(s) the core cannot parse: $(head -n 5 "$RUN/skipped.txt" | tr '\n' ',' | sed 's/,$//')$([ "$(grep -c . "$RUN/skipped.txt")" -gt 5 ] && echo ' ...')" >&2
+  fi
+fi
+
 # ---------------------------------------------------------------- overrides ---------------
 LOG_LEVEL=$(opt_get LOG_LEVEL); [ -n "$LOG_LEVEL" ] || LOG_LEVEL=$(scalar "$W/base" log-level)
 case "$LOG_LEVEL" in silent|error|warning|info|debug) ;; *) LOG_LEVEL=warning ;; esac

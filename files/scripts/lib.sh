@@ -136,3 +136,121 @@ valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
 
 # override option (LOG_LEVEL / IPV6 / SNIFFER)
 opt_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$OVR/options" 2>/dev/null; }
+
+# ---- fix16: drop the nodes the core cannot parse instead of failing the whole profile ----
+# awk: print the top-level proxies: block's items with original index $idx removed, and
+# (when names given) the same names removed from proxy-groups lists. Indices are 0-based.
+SAN_AWK='
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function unq(s) { s = trim(s); if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2); return s }
+function topk(l) { if (l ~ /^[A-Za-z0-9_-]+:/) { sub(/:.*/, "", l); return l } return "" }
+BEGIN { nd = split(drop, d, " "); for (i = 1; i <= nd; i++) D[d[i]] = 1
+        nn = split(names, nm, "\n"); for (i = 1; i <= nn; i++) if (nm[i] != "") N[nm[i]] = 1 }
+{ k = topk($0) }
+k != "" { if (inl) endl(); sec = k; ii = -1; skip = 0; print; next }
+sec == "proxies" {
+  if (ii < 0 && $0 ~ /^[ ]*- /) { match($0, /^[ ]*/); iind = RLENGTH }
+  if (iind != "" && $0 ~ "^" sprintf("%" iind "s", "") "- ") { idx++; skip = (idx - 1) in D }
+  if (!skip) print
+  if (ii < 0 && iind != "") ii = 0
+  next }
+sec == "proxy-groups" && nn > 0 {
+  if ($0 ~ /proxies: *\[/) {
+    pre = $0; sub(/proxies: *\[.*/, "", pre); rest = $0; sub(/.*proxies: *\[/, "", rest)
+    j = index(rest, "]"); lst = substr(rest, 1, j - 1); post = substr(rest, j)
+    m = split(lst, it, ","); out = ""
+    for (x = 1; x <= m; x++) if (!(unq(it[x]) in N)) out = out (out == "" ? "" : ", ") trim(it[x])
+    if (out == "") out = "DIRECT"
+    print pre "proxies: [" out post; next }
+  if ($0 ~ /^ *proxies: *$/) { inl = 1; kept = 0; rem = 0; lind = ""; match($0, /^ */); pind = RLENGTH; print; next }
+  if (inl) { match($0, /^ */); ri = RLENGTH
+    if ($0 ~ /^ *- / && ri >= pind) {
+      if (lind == "") lind = ri
+      v = $0; sub(/^ *- /, "", v); if (unq(v) in N) { rem++; next }
+      kept++ }
+    else if ($0 !~ /^[ \t]*$/) { endl() } }
+  print; next }
+{ if (inl) endl(); print }
+END { if (inl) endl() }
+function endl() { if (!kept && rem) print sprintf("%" (lind == "" ? pind + 2 : lind) "s", "") "- DIRECT"; inl = 0 }'
+
+# names of the top-level proxies items, one per line, in order
+san_names() {
+  awk 'function unq(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s=substr(s,2,length(s)-2); return s }
+    /^[A-Za-z0-9_-]+:/ { sec=$0; sub(/:.*/,"",sec); next }
+    sec=="proxies" {
+      if (iind=="" && $0 ~ /^[ ]*- /) { match($0,/^[ ]*/); iind=RLENGTH }
+      if (iind!="" && $0 ~ "^" sprintf("%" iind "s","") "- ") { if (n) print nm; n++; nm="?" }
+      if (n && nm=="?" && match($0,/name: *("[^"]*"|\047[^\047]*\047|[^,}]*)/)) { v=substr($0,RSTART,RLENGTH); sub(/^name: */,"",v); nm=unq(v) }
+    }
+    END { if (n) print nm }' "$1"
+}
+
+# $1 file (edited in place), $2 file to write the dropped names to. Uses the throw-away core.
+sanitize() {
+  : > "$2"
+  grep -q '^proxies:' "$1" || return 0
+  _sd=$RUN/san.$$; rm -rf "$_sd"; mkdir -p "$_sd"; chmod 700 "$_sd"
+  awk '/^[A-Za-z0-9_-]+:/ { p = ($0 ~ /^proxies:/) } p' "$1" > "$_sd/all.yaml"
+  cat > "$_sd/c.yaml" <<EOF
+mixed-port: 0
+log-level: info
+ipv6: false
+proxy-providers:
+  v: {type: file, path: ./p.yaml, health-check: {enable: false}}
+proxy-groups:
+  - {name: G, type: select, use: [v], proxies: [DIRECT]}
+rules:
+  - "MATCH,DIRECT"
+EOF
+  # same proxies as last time: reuse the answer instead of starting the core again
+  _sum=$(md5sum < "$_sd/all.yaml" | cut -c1-32); _cf=$RUN/sanitize.cache
+  _drop=; _try=99
+  if [ -s "$_cf" ] && [ "$(head -n 1 "$_cf")" = "$_sum" ]; then _drop=$(sed -n 2p "$_cf")
+  else _try=0; fi
+  _left=$(san_names "$_sd/all.yaml" | awk '{print NR-1}' | tr '\n' ' ')
+  cp "$_sd/all.yaml" "$_sd/p.yaml"
+  while [ $_try -lt 40 ]; do
+    _try=$((_try + 1))
+    "$DIR/lib/ld-musl-aarch64.so.1" --library-path "$DIR/lib" "$DIR/bin/concord" run \
+      -c "$_sd/c.yaml" -d "$_sd" > "$_sd/log" 2>&1 < /dev/null &
+    _p=$!; _i=0
+    while [ $_i -lt 60 ] && [ -d "/proc/$_p" ] && ! grep -q 'started\|ERROR' "$_sd/log"; do sleep 0.1; _i=$((_i + 1)); done
+    kill "$_p" 2>/dev/null; sleep 0.1; kill -9 "$_p" 2>/dev/null; wait "$_p" 2>/dev/null
+    _n=$(sed -n 's/.*initial proxy provider v error: proxy \([0-9][0-9]*\) error.*/\1/p' "$_sd/log" | head -n 1)
+    [ -n "$_n" ] || break
+    # map the index in the reduced list back to the original one
+    _o=$(echo $_left | awk -v n="$_n" '{print $(n+1)}'); [ -n "$_o" ] || break
+    _drop="$_drop $_o"; _left=$(echo $_left | awk -v o="$_o" '{for(i=1;i<=NF;i++) if ($i!=o) printf "%s ", $i}')
+    awk -v drop="$_drop" -v names= "$SAN_AWK" "$_sd/all.yaml" > "$_sd/p.yaml"
+  done
+  [ $_try = 99 ] || printf '%s\n%s\n' "$_sum" "$_drop" > "$_cf"
+  if [ -n "$_drop" ]; then
+    _nl=$(san_names "$_sd/all.yaml" | awk -v drop="$_drop" 'BEGIN{n=split(drop,d," "); for(i=1;i<=n;i++) D[d[i]]=1} (NR-1) in D')
+    printf '%s\n' "$_nl" > "$2"
+    awk -v drop="$_drop" -v names="$_nl" "$SAN_AWK" "$1" > "$_sd/out.yaml" && mv -f "$_sd/out.yaml" "$1"
+  fi
+  rm -rf "$_sd"
+}
+
+# ---- fix16: TLS-verifying downloads with the bundled static curl ----------------------
+# Android keeps its CA store as hashed PEM files; curl/OpenSSL reads them with --capath.
+ca_dirs() {
+  _cd=
+  for _c in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
+    [ -d "$_c" ] && _cd="${_cd:+$_cd:}$_c"
+  done
+  printf '%s' "$_cd"
+}
+# vcurl ARGS... : curl that verifies TLS, resolves through DNS_UPSTREAMS (Android has no
+# /etc/resolv.conf) and runs as the core's gid so the TProxy rules leave it alone
+vcurl() {
+  [ -x "$DIR/bin/curl" ] || return 127
+  _g=; [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _g="$DIR/bin/gidrun"
+  _dns=$(printf '%s' "${DNS_UPSTREAMS:-223.5.5.5 119.29.29.29}" | tr -s ' ' ',' | sed 's/^,//;s/,$//')
+  if [ -n "$CURL_CA_FILE" ]; then set -- --cacert "$CURL_CA_FILE" "$@"
+  else _ca=$(ca_dirs); [ -n "$_ca" ] && set -- --capath "$_ca" "$@"; fi
+  [ -n "$_dns" ] && [ -z "$CURL_NO_DNS" ] && set -- --dns-servers "$_dns" "$@"
+  $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 \
+    --retry 1 -A "${SUB_UA:-clash.meta}" "$@"
+}

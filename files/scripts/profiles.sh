@@ -36,13 +36,19 @@ fetch() {
   _gid=; [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _gid="$DIR/bin/gidrun"
   # fix14: busybox wget does not verify TLS certificates. For https, use the throw-away core
   # (rustls) only, unless SUB_TLS_VERIFY=0 allows the old unverified wget path.
+  # fix16: the bundled curl verifies TLS and keeps the raw bytes (so nodes the core cannot
+  # parse can be skipped later instead of failing the whole download)
+  if vcurl -D "$3" -o "$2" -- "$_url" 2> "$3.curl" && [ -s "$2" ]; then rm -f "$3.curl"; return 0; fi
+  rm -f "$2"
   case "$_url" in https://*|HTTPS://*)
     if [ "${SUB_TLS_VERIFY:-1}" = 1 ]; then
-      fetch_core "$1" "$2" "$3" "$_gid" && return 0
+      fetch_core "$1" "$2" "$3" "$_gid" && { rm -f "$3.curl"; return 0; }
+      head -n 1 "$3.curl" >> "$3.core" 2>/dev/null; rm -f "$3.curl"
       { echo "（https 订阅只用校验证书的方式下载；确实需要时可在模块设置关闭「订阅下载校验证书」）"; cat "$3.core" 2>/dev/null; } > "$3"
       rm -f "$3.core"; return 1
     fi ;;
   esac
+  rm -f "$3.curl"
   $_gid "$BB" wget -Y off -q -S -T 25 -U "$SUB_UA" -O "$2" "$_url" 2> "$3" && [ -s "$2" ] && return 0
   mv -f "$3" "$3.wget" 2>/dev/null
   fetch_core "$1" "$2" "$3" "$_gid" && { rm -f "$3.wget"; return 0; }

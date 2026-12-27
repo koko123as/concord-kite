@@ -68,9 +68,9 @@ apply_json() {
   printf '"apply":{"state":%s,"message":%s}' "$(json_str "$_s")" "$(json_str "$_m")"
 }
 
-SET_KEYS="AUTO_START PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_TPROXY IPV6_FAKE DNS_HIJACK SUB_DNS APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS SUB_UA WEB_AUTO_START WATCHDOG SUB_AUTO_UPDATE SUB_TLS_VERIFY HEALTH_TUNE KEEPALIVE_TUNE HEALTH_MIN_INTERVAL"
+SET_KEYS="AUTO_START PROXY_HOTSPOT HOTSPOT_IFACES BLOCK_IPV6 IPV6_TPROXY IPV6_FAKE DNS_HIJACK SUB_DNS APP_MODE BYPASS_PACKAGES PROXY_PACKAGES DNS_UPSTREAMS SUB_UA WEB_AUTO_START WATCHDOG SUB_AUTO_UPDATE SUB_TLS_VERIFY HEALTH_TUNE KEEPALIVE_TUNE HEALTH_MIN_INTERVAL SKIP_BAD_NODES"
 # keys added after r8: an install that kept an older settings.ini has no line for them yet
-DEFAULTS="WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1"
+DEFAULTS="WATCHDOG=1 SUB_AUTO_UPDATE=1 SUB_TLS_VERIFY=1 HEALTH_TUNE=1 KEEPALIVE_TUNE=1 HEALTH_MIN_INTERVAL=1800 WEB_AUTO_START=1 SKIP_BAD_NODES=1"
 ini_get_d() {
   _v=$(ini_get "$1")
   if [ -z "$_v" ] && ! grep -q "^$1=" "$DIR/settings.ini"; then
@@ -217,7 +217,7 @@ case "$A" in
         [ -n "$k" ] || continue
         case " $SET_KEYS " in *" $k "*) ;; *) fail "不能修改 $k" ;; esac
         case "$k" in
-          AUTO_START|PROXY_HOTSPOT|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|SUB_DNS|WEB_AUTO_START|WATCHDOG|SUB_AUTO_UPDATE|SUB_TLS_VERIFY|HEALTH_TUNE|KEEPALIVE_TUNE) case "$v" in 0|1) ;; *) fail "$k 只能是 0 或 1" ;; esac ;;
+          AUTO_START|PROXY_HOTSPOT|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|SUB_DNS|WEB_AUTO_START|WATCHDOG|SUB_AUTO_UPDATE|SUB_TLS_VERIFY|HEALTH_TUNE|KEEPALIVE_TUNE|SKIP_BAD_NODES) case "$v" in 0|1) ;; *) fail "$k 只能是 0 或 1" ;; esac ;;
           HEALTH_MIN_INTERVAL) case "$v" in ''|*[!0-9]*) fail "$k 只能是数字" ;; esac; [ ${#v} -le 6 ] && [ "$v" -ge 60 ] && [ "$v" -le 86400 ] || fail "$k 要在 60 到 86400 秒之间" ;;
           HOTSPOT_IFACES) case "$v" in *[!A-Za-z0-9+._\ -]*) fail "$k 含不允许的字符" ;; esac ;;
           APP_MODE) case "$v" in bypass|proxy) ;; *) fail "$k 只能是 bypass 或 proxy" ;; esac ;;
@@ -229,7 +229,7 @@ case "$A" in
         [ "$(ini_get_d "$k")" = "$v" ] && grep -q "^$k=" "$DIR/settings.ini" && continue
         ini_set "$k" "$v"; changed="$changed $k"
         case "$TPROXY_KEYS" in *" $k "*) tp=1 ;; esac
-        case "$k" in SUB_DNS|HEALTH_TUNE|KEEPALIVE_TUNE|HEALTH_MIN_INTERVAL) subdns=1 ;; esac
+        case "$k" in SUB_DNS|HEALTH_TUNE|KEEPALIVE_TUNE|HEALTH_MIN_INTERVAL|SKIP_BAD_NODES) subdns=1 ;; esac
         [ "$k" = SUB_AUTO_UPDATE ] && upd=1
         [ "$k" = IPV6_TPROXY ] && rs=1
       done < "$RUN/api.$$.set.in"
@@ -273,10 +273,58 @@ case "$A" in
         printf "%s{\"p\":\"%s\",\"u\":%s,\"s\":%d}", (n++ ? "," : ""), $1, $2, ($1 in sys)
       }' "$RUN/api.$$.sys" /data/system/packages.list > "$RUN/api.$$.apps"
     _a=$(cat "$RUN/api.$$.apps"); rm -f "$RUN/api.$$.sys" "$RUN/api.$$.apps"
+    # fix16: icon cache housekeeping: drop uninstalled apps, anything older than 7 days
+    # (re-extracted on next view, so app updates show up) and keep the folder under 8 MB
+    if [ -d "$RUN/icons" ]; then
+      for _f in "$RUN"/icons/*; do
+        [ -e "$_f" ] || continue; _p=${_f##*/}; _p=${_p%.none}; _p=${_p%.png}
+        grep -q "^$_p " /data/system/packages.list 2>/dev/null || rm -f "$_f"
+      done
+      find "$RUN/icons" -type f -mtime +7 -exec rm -f {} + 2>/dev/null
+      while [ "$(du -sk "$RUN/icons" 2>/dev/null | cut -f1)" -gt 8192 ]; do
+        _o=$(ls -tr "$RUN/icons" | head -n 1); [ -n "$_o" ] || break; rm -f "$RUN/icons/$_o"
+      done
+    fi
     json '200 OK' "{\"apps\":[$_a]}"
     ;;
 
   apply) post_only; lock; ok "$(apply_json)" ;;
+
+  appicon)
+    # fix16: launcher icon PNG taken from the APK, cached in run/icons (vector-only icons have none)
+    p=$(qs p); case "$p" in ''|*[!A-Za-z0-9._]*) fail "bad package" ;; esac
+    ic=$RUN/icons; mkdir -p "$ic"; f=$ic/$p.png
+    if [ ! -s "$f" ] && [ ! -f "$f.none" ]; then
+      apk=$(pm path "$p" 2>/dev/null | head -n 1 | sed 's/^package://' | tr -d '\r')
+      e=
+      if [ -f "$apk" ]; then
+        e=$("$BB" unzip -l "$apk" 2>/dev/null | awk '{print $NF}' \
+          | grep -E '^res/(mipmap|drawable)-[a-z0-9-]*/(ic_launcher|ic_launcher_round|app_icon|icon|ic_app|logo)[a-z0-9_]*\.(png|webp)$' \
+          | awk '{ d=0; if ($0 ~ /xxxhdpi/) d=5; else if ($0 ~ /xxhdpi/) d=4; else if ($0 ~ /xhdpi/) d=3; else if ($0 ~ /hdpi/) d=2; else if ($0 ~ /mdpi/) d=1
+                   r=($0 ~ /round/) ? 0 : 1; print d r " " $0 }' | sort -r | head -n 1 | cut -d' ' -f2)
+      fi
+      if [ -n "$e" ] && "$BB" unzip -p "$apk" "$e" > "$f.tmp" 2>/dev/null && [ -s "$f.tmp" ]; then mv -f "$f.tmp" "$f"
+      else rm -f "$f.tmp"; : > "$f.none"; fi
+    fi
+    [ -s "$f" ] || fail "no icon" '404 Not Found'
+    ct='image/png'; head -c 4 "$f" | grep -q RIFF && ct='image/webp'
+    out '200 OK' "$ct" < "$f"; exit 0
+    ;;
+
+  update)
+    # fix16: module and core updates (scripts/upgrade.sh, TLS-verified downloads)
+    op=$(qs op); ch=$(qs channel); case "$ch" in ''|auto|release|alpha) ;; *) fail "bad channel" ;; esac
+    case "$op" in
+      check|'') json '200 OK' "$(sh "$S/upgrade.sh" check "${ch:-release}" 2>/dev/null)" ;;
+      module|core)
+        post_only; lock
+        r=$(sh "$S/upgrade.sh" "$op" "${ch:-auto}" 2>/dev/null | tail -n 1)
+        st=${r%% *}; m=${r#* }
+        [ "$st" = OK ] && ok "\"message\":$(json_str "$m")"
+        fail "${m:-升级失败}" '500 Internal Server Error' ;;
+      *) fail "bad op" ;;
+    esac
+    ;;
 
   logs)
     case "$(qs f)" in core) f=$RUN/concord.log ;; web) f=$RUN/web.log ;; *) f=$SVC ;; esac

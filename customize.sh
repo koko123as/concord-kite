@@ -8,7 +8,16 @@ ui_print "- Installing Concord TProxy to $DATA"
 mkdir -p $DATA/run $DATA/bin $DATA/lib $DATA/scripts $DATA/www/cgi-bin $DATA/profiles $DATA/override
 
 # Always refresh binaries, scripts, panel
-cp -f $MODPATH/files/bin/* $DATA/bin/
+# a core upgraded from the panel (bin/concord.user) is kept unless this module bundles a newer one
+if [ -f $DATA/bin/concord.user ] && [ -f $DATA/bin/concord ]; then
+  _old=$(cat $DATA/bin/concord.tag 2>/dev/null); _new=$(cat $MODPATH/files/bin/concord.tag 2>/dev/null)
+  _newer=$(awk -v a="$_old" -v b="$_new" 'BEGIN{ gsub(/[^0-9]+/," ",a); gsub(/[^0-9]+/," ",b); na=split(a,x," "); nb=split(b,y," "); n=na>nb?na:nb
+    for(i=1;i<=n;i++){ if(x[i]+0<y[i]+0){print 1; exit} if(x[i]+0>y[i]+0){print 0; exit} } print 0 }')
+  if [ "$_newer" = 1 ]; then rm -f $DATA/bin/concord.user
+  else ui_print "- Keeping the core upgraded from the panel ($_old)"; mv $MODPATH/files/bin/concord $MODPATH/files/bin/concord.keep; mv $MODPATH/files/bin/concord.tag $MODPATH/files/bin/concord.tag.keep; fi
+fi
+cp -f $MODPATH/files/bin/* $DATA/bin/ 2>/dev/null
+rm -f $DATA/bin/concord.keep $DATA/bin/concord.tag.keep
 cp -f $MODPATH/files/lib/* $DATA/lib/
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 cp -f $MODPATH/files/www/cgi-bin/api $DATA/www/cgi-bin/api
@@ -56,6 +65,7 @@ rm -rf $MODPATH/files
 set_perm_recursive $DATA 0 0 0755 0644
 set_perm $DATA/bin/concord 0 0 0755
 set_perm $DATA/bin/gidrun 0 0 0755
+set_perm $DATA/bin/curl 0 0 0755
 set_perm $DATA/lib/ld-musl-aarch64.so.1 0 0 0755
 set_perm_recursive $DATA/scripts 0 0 0755 0755
 set_perm $DATA/www/cgi-bin/api 0 0 0755
