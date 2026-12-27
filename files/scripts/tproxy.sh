@@ -33,37 +33,8 @@ exempt_core() {   # $1 = iptables cmd, $2 = table, $3 = chain
   for d in $DNS_UPSTREAMS; do $1 -t $2 -A $3 -d $d -j RETURN; done
 }
 
-# uids of the listed packages, for every user on the device (main user 0, Flyme app clones 999,
-# work profiles...): uid = user * 100000 + appId
-pkg_uids() {   # $1 = package list
-  users=$(ls /data/user 2>/dev/null | grep -E '^[0-9]+$'); [ -n "$users" ] || users=0
-  for p in $1; do
-    app=$(awk -v p="$p" '$1==p{print $2}' /data/system/packages.list 2>/dev/null)
-    if [ -z "$app" ]; then log "package not found: $p" >&2; continue; fi
-    for u in $users; do
-      if [ "$u" = 0 ]; then echo "$app"
-      elif [ -d "/data/user/$u/$p" ]; then echo $((u * 100000 + app % 100000))
-      fi
-    done
-  done
-}
-
-# Per-app selection. APP_MODE=bypass (default): BYPASS_PACKAGES skip the proxy.
-# APP_MODE=proxy: only PROXY_PACKAGES go through the proxy (bit SEL tags them for one rule).
-SELV=0x8000000
-app_filter() {   # $1 = iptables cmd, $2 = table, $3 = chain
-  if [ "${APP_MODE:-bypass}" = proxy ]; then
-    for uid in $(pkg_uids "$PROXY_PACKAGES"); do
-      $1 -t $2 -A $3 -m owner --uid-owner "$uid" -j MARK --set-xmark $SELV/$SELV
-    done
-    $1 -t $2 -A $3 -m mark ! --mark $SELV/$SELV -j RETURN
-    $1 -t $2 -A $3 -j MARK --set-xmark 0/$SELV
-  else
-    for uid in $(pkg_uids "$BYPASS_PACKAGES"); do
-      $1 -t $2 -A $3 -m owner --uid-owner "$uid" -j RETURN
-    done
-  fi
-}
+# pkg_uids / app_filter (per-app selection), shared with the eBPF data plane
+. $DIR/scripts/apps.sh
 
 up() {
   down >/dev/null 2>&1

@@ -18,7 +18,14 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 setup() {
   D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
-  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/dataplane.sh" "$REPO/files/scripts/ebpf.sh" "$D/scripts/"
+  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/dataplane.sh" "$REPO/files/scripts/ebpf.sh" "$D/scripts/"
+  cat > "$D/scripts/v6fake.sh" <<EOF
+#!/bin/sh
+echo "v6fake \$1" >> "$T/calls"
+EOF
+  # two apps; com.b is also installed for user 10 (work profile / app clone)
+  printf 'com.a 10123 0 /data/user/0/com.a default 3003\ncom.b 10200 0 /data/user/0/com.b default 3003\n' > "$T/packages.list"
+  mkdir -p "$T/user/0" "$T/user/10/com.b"
   cp "$REPO/files/settings.ini" "$D/settings.ini"
   echo 1 > "$D/run/gid_ok"
   cat > "$D/scripts/tproxy.sh" <<EOF
@@ -58,12 +65,22 @@ case "\$1" in
 esac
 EOF
   chmod 755 "$D/bin/kited" "$D/scripts/tproxy.sh"
+  mkdir -p "$T/chains"
   for c in iptables ip6tables; do
     cat > "$T/bin/$c" <<EOF
 #!/bin/sh
 echo "$c \$*" >> "$T/calls"
+# chains created/deleted, so "-S CHAIN" answers whether one exists
+prev=; for a in "\$@"; do
+  case "\$prev" in
+    -N) touch "$T/chains/$c.\$a" ;;
+    -X) rm -f "$T/chains/$c.\$a" ;;
+    -S) [ -f "$T/chains/$c.\$a" ] && exit 0 || exit 1 ;;
+  esac
+  prev=\$a
+done
 case " \$* " in
-  *" -S "*) cat "$T/$c.S" 2>/dev/null ;;
+  *" -S ") cat "$T/$c.S" 2>/dev/null ;;
   *" -D "*) exit 1 ;;   # nothing to delete (callers loop "while -D")
 esac
 exit 0
@@ -74,6 +91,7 @@ EOF
 case "\$*" in
   "-4 rule show") cat "$T/ip4.rules" 2>/dev/null ;;
   "-6 rule show") cat "$T/ip6.rules" 2>/dev/null ;;
+  *"rule del"*) exit 1 ;;   # nothing to delete (callers loop "while ip rule del")
   *"route show table"*) t=\$(echo "\$*" | awk '{print \$NF}'); cat "$T/route.\$t" 2>/dev/null ;;
 esac
 exit 0
@@ -84,7 +102,9 @@ for n in \$PIDOF_RUNNING; do [ "\$n" = "\$1" ] && { echo 4242; exit 0; }; done
 exit 1
 EOF
   chmod 755 "$T/bin/"*
-  export PATH="$T/bin:$PATH" DIR="$D" MODULES_DIR="$T/modules" PIDOF_RUNNING="" KITED_PIN_DIR="$T/pin"
+  rm -f "$T/chains/"*
+  export PATH="$T/bin:$PATH" DIR="$D" MODULES_DIR="$T/modules" PIDOF_RUNNING="" KITED_PIN_DIR="$T/pin" \
+    PKG_LIST="$T/packages.list" USER_DIR="$T/user"
   unset KITED_PROBE_RC KITED_UP_RC KITED_EXIT_AFTER
 }
 # wait up to $2 tenths of a second for $1 to contain $3
@@ -107,8 +127,13 @@ grep -q 'tproxy\.sh"* \(up\|down\)' "$REPO/files/scripts/concord.sh" "$REPO/file
 grep -q 'files/bin/kited' "$REPO/.github/workflows/release.yml" && ok "release workflow packs bin/kited" || bad "release workflow does not pack kited"
 grep -q 'steer_mark: 0x1000_0000' "$REPO/native/kited/src/main.rs" && ok "kited default steer mark is 0x10000000" || bad "kited default steer mark"
 grep -q 'del_clsact' "$REPO/native/kited/src/"*.rs && bad "kited still deletes a clsact qdisc" || ok "kited never deletes a clsact qdisc"
-grep -q '\[ "${IPV6_TPROXY:-0}" = 1 \] && \[ "${DATAPLANE:-iptables}" != ebpf \] && V6=true' "$REPO/files/scripts/gen.sh" \
-  && ok "gen.sh: IPV6_TPROXY makes the core speak IPv6 only outside eBPF mode" || bad "gen.sh IPv6 / DATAPLANE"
+grep -q '^\[ "${IPV6_TPROXY:-0}" = 1 \] && V6=true' "$REPO/files/scripts/gen.sh" \
+  && ok "gen.sh: IPV6_TPROXY makes the core speak IPv6 in both data planes" || bad "gen.sh IPv6 / DATAPLANE"
+r1=$(sed -n 's/^RESERVED6="\([^$]*\)"$/\1/p' "$REPO/files/scripts/tproxy.sh" | head -n 1)
+r2=$(sed -n 's/^RESERVED6="\(.*\)"$/\1/p' "$REPO/files/scripts/ebpf.sh" | head -n 1)
+[ -n "$r1" ] && [ "$r1" = "$r2" ] && ok "RESERVED6 is the same in tproxy.sh and ebpf.sh" || bad "RESERVED6 differs ($r1 / $r2)"
+grep -q '^\. \$DIR/scripts/apps.sh' "$REPO/files/scripts/tproxy.sh" && grep -q 'scripts/apps.sh"' "$REPO/files/scripts/ebpf.sh" \
+  && ok "both data planes share apps.sh (pkg_uids / app_filter)" || bad "apps.sh not shared"
 
 # ---------------------------------------------------------------- iptables (default)
 setup
@@ -142,9 +167,17 @@ check_not "$T/calls" "kited up --json .*--allow-no-listener" "ebpf: first start 
 check_has "$T/calls" "kited up --json .*--stale-exit 30" "ebpf: kited asked to exit 9 when an uplink stays unsteered"
 check_not "$T/calls" "TPROXY" "ebpf: no TPROXY rules"
 [ "$(cat "$D/run/dataplane")" = ebpf ] && ok "ebpf: run/dataplane = ebpf" || bad "ebpf: run/dataplane"
-check_has "$D/run/ebpf.ignored" "热点" "ebpf: hotspot reported as not applied"
-check_has "$D/run/ebpf.ignored" "所有应用都走代理" "ebpf: per-app (proxy list) reported as not applied"
-check_has "$D/run/service.log" "WARN: 代理热点" "ebpf: ignored settings logged"
+check_has "$T/calls" "kited up --json .*--uid-mode proxy --uid-file $D/run/kited/uids" "ebpf: APP_MODE=proxy -> kited per-app selection"
+check_has "$T/calls" "kited up --json .*--shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan" "ebpf: PROXY_HOTSPOT=1 -> kited takes HOTSPOT_IFACES at ingress"
+check_not "$T/calls" "kited up --json .*--v6" "ebpf: IPV6_TPROXY=0 -> no kited IPv6"
+check_not "$D/run/ebpf.ignored" "热点" "ebpf: hotspot no longer reported as ignored"
+check_not "$D/run/ebpf.ignored" "应用分流" "ebpf: per-app no longer reported as ignored"
+check_has "$T/calls" "CONCORD_EB_DNS -m mark ! --mark 0x8000000/0x8000000 -j RETURN" "ebpf: DNS nat chain has the per-app filter (non-selected keep system DNS)"
+check_has "$T/calls" "CONCORD_EB_V6 -m mark ! --mark 0x8000000/0x8000000 -j RETURN" "ebpf: IPv6 fail-fast chain has the per-app filter"
+check_has "$T/calls" "iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153" "ebpf: hotspot DNS -> DNS_PORT (nat PREROUTING)"
+check_has "$T/calls" "ip6tables -w 64 -I FORWARD -i ap+ -j REJECT" "ebpf: BLOCK_IPV6 + hotspot: clients' IPv6 not taken is rejected"
+uids=$(tr '\n' ' ' < "$D/run/kited/uids" 2>/dev/null)
+[ -f "$D/run/kited/uids" ] && [ "$uids" = "" ] && ok "ebpf: proxy mode, empty PROXY_PACKAGES -> empty uid file (nothing proxied, as iptables mode)" || bad "uid file: '$uids'"
 sup=$(cat "$D/run/ebpf.pid" 2>/dev/null)
 [ -n "$sup" ] && [ -d "/proc/$sup" ] && ok "ebpf: supervisor running" || bad "ebpf: supervisor not running"
 : > "$T/calls"
@@ -164,13 +197,53 @@ awk '/kited down/{k=NR} /tproxy up/{t=NR} END{exit !(k && t && k < t)}' "$T/call
 dp down
 
 # ---------------------------------------------------------------- IPv6 in eBPF mode
-# IPV6_TPROXY=1 cannot be honoured by kited (IPv4 only): IPv6 must fail fast, never go direct
-setup; set_ini DATAPLANE ebpf; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 1
+# IPV6_TPROXY=1: until kited reports its IPv6 active, IPv6 fails fast (never direct); once active
+# the fail-fast chain goes and IPV6_FAKE starts (chain + v6fake.sh)
+setup; set_ini DATAPLANE ebpf; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1
+printf '%s\n' '{"event":"feature","name":"v6","state":"active","message":""}' > "$T/kited.events.in"
 dp up
-check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset" "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 still fails IPv6 fast"
+check_has "$T/calls" "kited up --json .*--v6 --fake6 2001:db8:c0c0::1" "ebpf: IPV6_TPROXY/IPV6_FAKE -> kited --v6 --fake6"
+check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset" "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 fails IPv6 fast until kited's IPv6 is active"
 check_has "$D/run/service.log" "IPV6_TPROXY=1 with BLOCK_IPV6=0" "ebpf: forced IPv6 fail-fast logged"
-check_has "$D/run/ebpf.ignored" "不会直连" "ebpf: IPv6 TProxy reported as not applied (no direct IPv6)"
+wait_for "$D/run/service.log" 30 "kited takes apps' IPv6" && ok "v6 active event: handled" || bad "v6 active event not handled"
+check_has "$T/calls" "ip6tables -w 64 -t filter -X CONCORD_EB_V6" "v6 active: fail-fast chain removed"
+wait_for "$T/calls" 20 "v6fake start" && ok "v6 active + IPV6_FAKE: v6fake.sh started" || bad "v6fake not started"
+check_has "$T/calls" "CONCORD_EB_V6FAKE -s 2001:db8:c0c0::1 -m owner --uid-owner 1029 -j REJECT" "IPV6_FAKE chain: clatd's fake-source IPv6 rejected (kited leaves it alone)"
+check_has "$T/calls" "CONCORD_EB_V6FAKE -s 2001:db8:c0c0::1 -d fc00::/7 -j REJECT" "IPV6_FAKE chain: reserved destinations rejected"
+check_not "$T/calls" "CONCORD_EB_V6FAKE -s 2001:db8:c0c0::1 -d 64:ff9b::/96" "IPV6_FAKE chain: NAT64 is steered by kited, not rejected"
+check_has "$T/calls" "CONCORD_EB_V6FAKE -s 2001:db8:c0c0::1 -p tcp --dport 53 -j REJECT" "IPV6_FAKE chain: DNS (not steered) rejected"
+[ "$(cat "$D/run/ebpf.v6" 2>/dev/null)" = active ] && ok "v6 state recorded" || bad "v6 state: $(cat "$D/run/ebpf.v6" 2>/dev/null)"
+: > "$T/calls"; dp down
+check_has "$T/calls" "v6fake stop" "down: v6fake stopped"
+check_has "$T/calls" "ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE" "down: IPV6_FAKE chain removed"
+
+# kited's IPv6 rejected by the verifier: reported, fail fast stays, no fake IPv6
+setup; set_ini DATAPLANE ebpf; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1
+printf '%s\n' '{"event":"feature","name":"v6","state":"failed","message":"verifier rejected kited_lo_ingress6: x"}' > "$T/kited.events.in"
+dp up
+wait_for "$D/run/ebpf.ignored" 30 "IPv6 透明代理" && ok "v6 failed: reported in ebpf.ignored" || bad "v6 failed not reported"
+check_has "$D/run/ebpf.ignored" "不会直连" "v6 failed: IPv6 fails fast, never direct"
+check_has "$D/run/ebpf.ignored" "无 IPv6 网络也走 IPv6" "v6 failed: fake IPv6 reported off"
+check_not "$T/calls" "v6fake start" "v6 failed: v6fake not started"
+[ -f "$T/chains/ip6tables.CONCORD_EB_V6" ] && ok "v6 failed: fail-fast chain kept" || bad "v6 failed: fail-fast chain gone"
 dp down
+
+# per-app and hotspot rejected by the verifier: only those fall back (iptables)
+setup; set_ini DATAPLANE ebpf; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.b"'; set_ini PROXY_HOTSPOT 1
+printf '%s\n' '{"event":"feature","name":"uid","state":"failed","message":"verifier rejected kited_egress_eth_u"}' '{"event":"feature","name":"shared","state":"failed","message":"verifier rejected kited_dn_eth"}' > "$T/kited.events.in"
+dp up
+check_has "$T/calls" "kited up --json .*--uid-mode bypass --uid-file" "bypass list -> kited per-app selection"
+u=$(tr '\n' ' ' < "$D/run/kited/uids" 2>/dev/null)
+[ "$u" = "10123 10200 1010200 " ] && ok "uid file: every package, every user (user 10: 1010200)" || bad "uid file: '$u'"
+wait_for "$T/calls" 30 "CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x2000000/0x2000000" && ok "uid failed: iptables mark fallback for kept-out apps" || bad "uid fallback missing"
+wait_for "$T/calls" 30 "CONCORD_EB_SHARE -p tcp -j TPROXY --on-port 7893" && ok "shared failed: TPROXY fallback on downstream interfaces" || bad "shared fallback missing"
+check_has "$T/calls" "iptables -w 64 -t mangle -I PREROUTING -i ap+ -j CONCORD_EB_SHARE" "shared fallback: only downstream interfaces"
+check_has "$D/run/ebpf.ignored" "应用分流" "uid failed: reported"
+check_has "$D/run/ebpf.ignored" "代理热点" "shared failed: reported"
+: > "$T/calls"; dp down
+check_has "$T/calls" "iptables -w 64 -t mangle -X CONCORD_EB_APP" "down: per-app fallback removed"
+check_has "$T/calls" "iptables -w 64 -t mangle -X CONCORD_EB_SHARE" "down: hotspot fallback removed"
+rm -f "$T/kited.events.in"
 setup; set_ini DATAPLANE ebpf; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 0
 dp up
 check_not "$T/calls" "CONCORD_EB_V6 -p tcp -j REJECT" "ebpf: BLOCK_IPV6=0 + IPV6_TPROXY=0 leaves IPv6 alone (as in iptables mode)"

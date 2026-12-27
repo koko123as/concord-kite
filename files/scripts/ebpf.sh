@@ -9,11 +9,15 @@
 #          for reports from the device
 #   run    (internal) the supervisor started by "up": restarts kited, reads its JSON events
 #          (problems -> run/last_error, network change -> core connections/DNS cache reset,
-#          FAIL_MODE=closed guard), all event driven (no polling)
-# Never falls back to iptables by itself: when a check fails nothing is taken over and the
-# reason goes to run/last_error and run/service.log.
+#          FAIL_MODE=closed guard, optional features -> IPv6 fail-fast / fake IPv6 / per-feature
+#          fallbacks), all event driven (no polling)
+# Never falls back to iptables by itself for the data plane: when a check fails nothing is taken
+# over and the reason goes to run/last_error and run/service.log. Optional features (per-app
+# selection, hotspot/USB tethering, IPv6) are separate eBPF programs: one the kernel rejects is
+# switched off alone (kited "feature" event) and only that feature gets its shell fallback.
 DIR=${DIR:-/data/adb/concord}
 . "$DIR/scripts/lib.sh"
+. "$DIR/scripts/apps.sh"
 
 KITED=${KITED:-$DIR/bin/kited}
 # shellcheck disable=SC2153 # RUN comes from lib.sh
@@ -27,6 +31,10 @@ ERRF=$RUN/last_error
 KRC=$RUN/kited.rc
 FCF=$RUN/ebpf.failclosed
 IGN=$RUN/ebpf.ignored
+FEATF=$RUN/ebpf.features
+UIDF=$KRUN/uids
+V6STF=$RUN/ebpf.v6
+V6FWD=$RUN/ebpf.v6fwd
 MODULES_DIR=${MODULES_DIR:-/data/adb/modules}
 IPT="iptables -w 64"
 IP6T="ip6tables -w 64"
@@ -41,6 +49,10 @@ EBPF_ROUTE_TABLE=${EBPF_ROUTE_TABLE:-2026}
 EBPF_RULE_PREF=${EBPF_RULE_PREF:-7990}
 EBPF_TC_PRIO=${EBPF_TC_PRIO:-1}
 DNS_UPSTREAMS=${DNS_UPSTREAMS:-"223.5.5.5 119.29.29.29 1.12.12.12"}
+HOTSPOT_IFACES=${HOTSPOT_IFACES:-"ap+ swlan+ rndis+ ncm+ bt-pan"}
+FAKE6=${FAKE6:-2001:db8:c0c0::1}
+# same list as tproxy.sh RESERVED6 (kited checks these ranges itself, minus 64:ff9b::/96)
+RESERVED6="::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8"
 # same list as tproxy.sh RESERVED4 (the phone's own addresses are kept by kited itself)
 RESERVED4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
 # marks the iptables data plane uses (tproxy.sh: TPROXY_MARK, D6V, SELV) and netd's low bits
@@ -52,7 +64,22 @@ elog() { echo "[$(date '+%F %T')] ebpf: $*" >> "$SVC"; echo "$*" >&2; }
 
 kited_args() {   # up/probe options, all from settings.ini
   _b=$(echo $RESERVED4 $DNS_UPSTREAMS | tr ' ' ',')
-  echo "--run-dir $KRUN --pin-dir $KPIN --port $TPROXY_PORT --proxy-ip 127.0.0.1 --mark $ROUTING_MARK --steer-mark $EBPF_STEER_MARK --table $EBPF_ROUTE_TABLE --rule-pref $EBPF_RULE_PREF --tc-prio $EBPF_TC_PRIO --no-default-bypass --bypass-cidr $_b"
+  printf '%s' "--run-dir $KRUN --pin-dir $KPIN --port $TPROXY_PORT --proxy-ip 127.0.0.1 --mark $ROUTING_MARK --steer-mark $EBPF_STEER_MARK --table $EBPF_ROUTE_TABLE --rule-pref $EBPF_RULE_PREF --tc-prio $EBPF_TC_PRIO --no-default-bypass --bypass-cidr $_b"
+  # optional features (each its own eBPF program; settings as in the iptables data plane)
+  app_selecting && printf '%s' " --uid-mode ${APP_MODE:-bypass} --uid-file $UIDF"
+  [ "${PROXY_HOTSPOT:-0}" = 1 ] && printf '%s' " --shared-ifaces $(echo $HOTSPOT_IFACES | tr ' ' ',')"
+  if [ "${IPV6_TPROXY:-0}" = 1 ]; then
+    printf '%s' " --v6"
+    [ "${IPV6_FAKE:-0}" = 1 ] && printf '%s' " --fake6 $FAKE6"
+  fi
+  echo
+}
+
+# uids of the selected apps (every Android user) for kited --uid-file, refreshed at every start
+write_uids() {
+  app_selecting || return 0
+  mkdir -p "$KRUN"
+  pkg_uids "$(app_packages)" 2>/dev/null | sort -n -u > "$UIDF.tmp" && mv -f "$UIDF.tmp" "$UIDF"
 }
 
 exit_reason() {   # kited exit code -> text
@@ -103,17 +130,17 @@ conflicts() {
   done
 }
 
-# settings the eBPF data plane does not implement; written to run/ebpf.ignored and the log
+# settings that cannot take effect as set; written to run/ebpf.ignored and the log. Features the
+# kernel rejects at run time are added by the supervisor (feature events).
 ignored() {
-  [ "${PROXY_HOTSPOT:-0}" = 1 ] && echo "代理热点 / USB 共享：eBPF 模式下不接管共享设备（它们直连）"
-  if [ "${APP_MODE:-bypass}" = proxy ]; then
-    echo "应用分流（只代理选中的）：eBPF 模式下不生效，所有应用都走代理"
-  elif [ -n "$(printf '%s' "$BYPASS_PACKAGES" | tr -d ' ')" ]; then
-    echo "应用分流（选中的不走代理）：eBPF 模式下不生效，选中的应用也会走代理"
-  fi
-  [ "${IPV6_TPROXY:-0}" = 1 ] && echo "IPv6 透明代理：eBPF 模式下不生效（只接管 IPv4；应用的 IPv6 一律快速拒绝，改走 IPv4 代理，不会直连）"
-  [ "${IPV6_FAKE:-0}" = 1 ] && echo "无 IPv6 网络也走 IPv6：eBPF 模式下不生效"
+  [ "${IPV6_FAKE:-0}" = 1 ] && [ "${IPV6_TPROXY:-0}" != 1 ] && echo "无 IPv6 网络也走 IPv6：需要同时打开 IPv6 透明代理（IPV6_TPROXY=1），未生效"
   return 0
+}
+
+# one line in run/ebpf.ignored (and the log), once
+ign_add() {
+  grep -qxF "$1" "$IGN" 2>/dev/null && return 0
+  echo "$1" >> "$IGN"; elog "WARN: $1"
 }
 
 check() {
@@ -155,20 +182,49 @@ aux_up() {
     [ "$GID_OK" = 1 ] && $IPT -t nat -A CONCORD_EB_DNS -m owner --gid-owner "$CORE_GID" -j RETURN
     $IPT -t nat -A CONCORD_EB_DNS -m mark --mark "$RM" -j RETURN
     for d in $DNS_UPSTREAMS; do $IPT -t nat -A CONCORD_EB_DNS -d "$d" -j RETURN; done
+    # apps kept out of the proxy keep the system DNS, as in the iptables data plane
+    app_filter "$IPT" nat CONCORD_EB_DNS
     $IPT -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
     $IPT -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
     $IPT -t nat -I OUTPUT -j CONCORD_EB_DNS || return 1
     elog "DNS_HIJACK=1: port 53 -> $DNS_PORT (iptables nat, same as the iptables data plane)"
+    if [ "${PROXY_HOTSPOT:-0}" = 1 ]; then
+      # hotspot / USB clients' DNS (kited leaves port 53 to this rule, as tproxy.sh does)
+      $IPT -t nat -N CONCORD_EB_DNS_PRE
+      for i in $HOTSPOT_IFACES; do
+        $IPT -t nat -A CONCORD_EB_DNS_PRE -i "$i" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+        $IPT -t nat -A CONCORD_EB_DNS_PRE -i "$i" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+      done
+      $IPT -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
+    fi
   fi
 
-  # kited only takes IPv4. With IPV6_TPROXY=1 the user wants apps' IPv6 to go through the core,
-  # which this data plane cannot do: leaving it alone (BLOCK_IPV6=0) would send it direct, past
+  # hotspot clients' IPv6 that is not handed to the core (BLOCK_IPV6, as tproxy.sh v6fwd)
+  if [ "${BLOCK_IPV6:-1}" = 1 ] && [ "${PROXY_HOTSPOT:-0}" = 1 ]; then
+    : > "$V6FWD"
+    for i in $HOTSPOT_IFACES; do
+      $IP6T -I FORWARD -i "$i" -j REJECT 2>/dev/null && echo "$i" >> "$V6FWD"
+    done
+  fi
+  v6ff_set on || return 1
+  return 0
+}
+
+# Fail apps' IPv6 fast (BLOCK_IPV6; also IPV6_TPROXY while kited's IPv6 is not active, so it never
+# goes direct): "on" adds the chain, "off" removes it (kited's IPv6 is active: it takes apps'
+# IPv6 at tc egress, which runs after this OUTPUT chain).
+v6ff_set() {
+  if [ "$1" = off ]; then del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6; return 0; fi
+
+  # With IPV6_TPROXY=1 the user wants apps' IPv6 to go through the core: until kited reports its
+  # IPv6 active (or when it cannot be), leaving it alone (BLOCK_IPV6=0) would send it direct, past
   # the selected node. So that case fails IPv6 fast too, like BLOCK_IPV6=1.
   _v6=${BLOCK_IPV6:-1}
   if [ "$_v6" != 1 ] && [ "${IPV6_TPROXY:-0}" = 1 ]; then
-    _v6=1; elog "IPV6_TPROXY=1 with BLOCK_IPV6=0: IPv6 cannot be proxied in eBPF mode, failing it fast instead of letting it go direct"
+    _v6=1; elog "IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct"
   fi
   if [ "$_v6" = 1 ]; then
+    $IP6T -S CONCORD_EB_V6 > /dev/null 2>&1 && return 0
     # fail IPv6 fast so apps fall back to IPv4 through the core
     $IP6T -N CONCORD_EB_V6
     $IP6T -A CONCORD_EB_V6 -o lo -j RETURN
@@ -182,13 +238,136 @@ aux_up() {
     $IP6T -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
     # NAT64 (64:ff9b::/96, DNS64 answers on 464XLAT networks) is NOT let through: it would go
     # direct past the core. Rejected, apps fall back to IPv4, which kited steers on v4-*.
-    [ "$GID_OK" = 1 ] && $IP6T -A CONCORD_EB_V6 -m owner --gid-owner "$CORE_GID" -j RETURN
+    _g=$(cat "$RUN/gid_ok" 2>/dev/null || echo 0)
+    [ "$_g" = 1 ] && $IP6T -A CONCORD_EB_V6 -m owner --gid-owner "$CORE_GID" -j RETURN
     $IP6T -A CONCORD_EB_V6 -m mark --mark "$RM" -j RETURN
+    # apps kept out of the proxy go direct, IPv6 included (as tproxy.sh)
+    app_filter "$IP6T" filter CONCORD_EB_V6
     $IP6T -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
     $IP6T -A CONCORD_EB_V6 -p udp -j REJECT
     $IP6T -I OUTPUT -j CONCORD_EB_V6 || return 1
   fi
   return 0
+}
+
+# ---------- optional features: what the supervisor does on kited's "feature" events ----------
+# IPv6 active in kited: no fail-fast chain; IPV6_FAKE gets its chain + v6fake.sh. Not active
+# (anymore): fake IPv6 stopped, fail-fast back.
+v6_on() {
+  [ "$(cat "$V6STF" 2>/dev/null)" = active ] && return 0
+  echo active > "$V6STF"; echo 1 > "$RUN/v6tproxy"
+  v6ff_set off
+  elog "IPv6: kited takes apps' IPv6 (fail-fast chain removed)"
+  if [ "${IPV6_FAKE:-0}" = 1 ]; then
+    v6fake_chain
+    sh "$DIR/scripts/v6fake.sh" start < /dev/null > /dev/null 2>&1
+    elog "fake IPv6 for networks without IPv6: on"
+  fi
+}
+
+v6_off() {   # $1 = why (for the log)
+  [ -f "$V6STF" ] || [ "$1" = force ] || { echo inactive > "$V6STF"; return 0; }
+  [ "$(cat "$V6STF" 2>/dev/null)" = inactive ] && return 0
+  echo inactive > "$V6STF"; rm -f "$RUN/v6tproxy"
+  if [ "${IPV6_FAKE:-0}" = 1 ]; then
+    sh "$DIR/scripts/v6fake.sh" stop < /dev/null > /dev/null 2>&1
+    del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6FAKE
+  fi
+  v6ff_set on
+  elog "IPv6: not taken by kited ($1); apps' IPv6 handled by the fail-fast chain / BLOCK_IPV6"
+}
+
+# IPV6_FAKE: anything that would leave with the fake source unsteered is rejected at once, so
+# apps fall back to IPv4 instead of waiting. OUTPUT runs before tc, so this lists exactly what
+# kited leaves alone (the rest is steered); kited also drops (fake6_drop) whatever slips past.
+v6fake_chain() {
+  del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6FAKE
+  _g=$(cat "$RUN/gid_ok" 2>/dev/null || echo 0)
+  _s="-s $FAKE6"
+  $IP6T -N CONCORD_EB_V6FAKE
+  $IP6T -A CONCORD_EB_V6FAKE -o lo -j RETURN
+  [ "$_g" = 1 ] && $IP6T -A CONCORD_EB_V6FAKE $_s -m owner --gid-owner "$CORE_GID" -j REJECT
+  $IP6T -A CONCORD_EB_V6FAKE $_s -m mark --mark "$RM" -j REJECT
+  $IP6T -A CONCORD_EB_V6FAKE $_s -m owner --uid-owner 1000-1001 -j REJECT
+  $IP6T -A CONCORD_EB_V6FAKE $_s -m owner --uid-owner 1029 -j REJECT
+  app_apply_unproxied "$IP6T" filter CONCORD_EB_V6FAKE "$_s" REJECT
+  for c in $RESERVED6; do [ "$c" = 64:ff9b::/96 ] || $IP6T -A CONCORD_EB_V6FAKE $_s -d "$c" -j REJECT; done
+  $IP6T -A CONCORD_EB_V6FAKE $_s -p udp --dport 53 -j REJECT
+  $IP6T -A CONCORD_EB_V6FAKE $_s -p tcp --dport 53 -j REJECT --reject-with tcp-reset
+  $IP6T -I OUTPUT -j CONCORD_EB_V6FAKE
+}
+
+# Per-app selection rejected by the kernel: the apps kept out of the proxy get the core's mark in
+# mangle OUTPUT, which kited skips. (Weaker than kited's own uid match: a vendor rule rewriting
+# skb->mark before tc egress, seen on rmnet, would undo it.)
+app_fallback() {   # on | off
+  del_chain "$IPT" mangle OUTPUT CONCORD_EB_APP
+  [ "$1" = on ] || return 0
+  $IPT -t mangle -N CONCORD_EB_APP
+  app_apply_unproxied "$IPT" mangle CONCORD_EB_APP "" MARK --set-xmark "$RM"
+  $IPT -t mangle -I OUTPUT -j CONCORD_EB_APP && elog "per-app selection: iptables fallback on (mangle CONCORD_EB_APP)"
+}
+
+# Hotspot / USB tethering rejected by the kernel: TPROXY on the downstream interfaces only (the
+# iptables data plane's hotspot rules; the phone's own traffic stays with kited).
+share_fallback() {   # on | off
+  _m="$TPROXY_MARK/$TPROXY_MARK"
+  if [ -f "$RUN/ebpf.share" ]; then
+    for i in $HOTSPOT_IFACES; do while $IPT -t mangle -D PREROUTING -i "$i" -j CONCORD_EB_SHARE 2>/dev/null; do :; done; done
+    $IPT -t mangle -F CONCORD_EB_SHARE 2>/dev/null; $IPT -t mangle -X CONCORD_EB_SHARE 2>/dev/null
+    # (the iptables data plane's rule/table: only ever ours while the eBPF data plane runs)
+    while ip rule del fwmark "$_m" table "$ROUTE_TABLE" pref "$RULE_PREF" 2>/dev/null; do :; done
+    ip route flush table "$ROUTE_TABLE" 2>/dev/null
+    rm -f "$RUN/ebpf.share"
+  fi
+  [ "$1" = on ] || return 0
+  $IPT -t mangle -N CONCORD_EB_SHARE
+  for c in $RESERVED4; do $IPT -t mangle -A CONCORD_EB_SHARE -d "$c" -j RETURN; done
+  $IPT -t mangle -A CONCORD_EB_SHARE -p udp --dport 53 -j RETURN
+  $IPT -t mangle -A CONCORD_EB_SHARE -p tcp --dport 53 -j RETURN
+  if ! $IPT -t mangle -A CONCORD_EB_SHARE -p tcp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_m"; then
+    elog "WARN: hotspot fallback: TPROXY not supported by this kernel; hotspot clients go direct"
+    $IPT -t mangle -F CONCORD_EB_SHARE; $IPT -t mangle -X CONCORD_EB_SHARE; return 1
+  fi
+  $IPT -t mangle -A CONCORD_EB_SHARE -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_m"
+  echo 1 > "$RUN/ebpf.share"
+  ip rule add fwmark "$_m" table "$ROUTE_TABLE" pref "$RULE_PREF"
+  ip route add local default dev lo table "$ROUTE_TABLE"
+  for i in $HOTSPOT_IFACES; do $IPT -t mangle -I PREROUTING -i "$i" -j CONCORD_EB_SHARE; done
+  elog "hotspot/USB tethering: iptables TPROXY fallback on (mangle CONCORD_EB_SHARE)"
+}
+
+# kited "feature" event: $1 name, $2 state (active|inactive|failed|off), $3 message
+on_feature() {
+  _n=$1; _st=$2; _msg=$3
+  { grep -v "^$_n=" "$FEATF" 2>/dev/null; echo "$_n=$_st${_msg:+: $_msg}"; } > "$FEATF.tmp" && mv -f "$FEATF.tmp" "$FEATF"
+  case "$_n" in
+    uid)
+      if [ "$_st" = failed ]; then
+        ign_add "应用分流：内核拒绝了 eBPF 程序（${_msg}），已改用 iptables 标记兜底（rmnet 上可能不可靠）"
+        app_fallback on
+      else app_fallback off; fi ;;
+    shared)
+      if [ "$_st" = failed ]; then
+        if share_fallback on; then
+          ign_add "代理热点 / USB 共享：内核拒绝了 eBPF 程序（${_msg}），已改用 iptables TPROXY 兜底"
+        else
+          ign_add "代理热点 / USB 共享：内核拒绝了 eBPF 程序（${_msg}），iptables TPROXY 也不可用：共享设备直连"
+        fi
+      else share_fallback off; fi ;;
+    shared6)
+      [ "$_st" = failed ] && ign_add "热点设备的 IPv6：内核拒绝了 eBPF 程序（${_msg}），按 BLOCK_IPV6 处理（拒绝或直连）" ;;
+    v6)
+      [ "${IPV6_TPROXY:-0}" = 1 ] || return 0
+      case "$_st" in
+        active) v6_on ;;
+        failed)
+          ign_add "IPv6 透明代理：内核拒绝了 eBPF 程序（${_msg}），应用的 IPv6 一律快速拒绝（改走 IPv4 代理，不会直连）"
+          [ "${IPV6_FAKE:-0}" = 1 ] && ign_add "无 IPv6 网络也走 IPv6：IPv6 透明代理没有生效，未启用"
+          v6_off "$_msg" ;;
+        *) v6_off "${_msg:-$_st}" ;;
+      esac ;;
+  esac
 }
 
 del_chain() {  # $1 cmd $2 table $3 parent $4 chain
@@ -199,7 +378,16 @@ del_chain() {  # $1 cmd $2 table $3 parent $4 chain
 aux_down() {
   del_chain "$IPT" mangle OUTPUT CONCORD_EB_OUT
   del_chain "$IPT" nat OUTPUT CONCORD_EB_DNS
+  del_chain "$IPT" nat PREROUTING CONCORD_EB_DNS_PRE
   del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6
+  if [ -f "$V6STF" ] || [ -f "$RUN/v6fake.pid" ]; then
+    sh "$DIR/scripts/v6fake.sh" stop < /dev/null > /dev/null 2>&1
+  fi
+  del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6FAKE
+  for i in $(cat "$V6FWD" 2>/dev/null); do $IP6T -D FORWARD -i "$i" -j REJECT 2>/dev/null; done
+  app_fallback off
+  share_fallback off
+  rm -f "$V6FWD" "$V6STF" "$FEATF" "$RUN/v6tproxy"
 }
 
 # ---------- FAIL_MODE=closed guard ----------
@@ -217,6 +405,8 @@ fc_set() {
   $IPT -A CONCORD_EB_FC -o lo -j RETURN
   [ "$_g" = 1 ] && $IPT -A CONCORD_EB_FC -m owner --gid-owner "$CORE_GID" -j RETURN
   $IPT -A CONCORD_EB_FC -m mark --mark "$RM" -j RETURN
+  # apps kept out of the proxy were never kited's: they stay direct
+  app_filter "$IPT" filter CONCORD_EB_FC
   for _c in $RESERVED4 $DNS_UPSTREAMS; do $IPT -A CONCORD_EB_FC -d "$_c" -j RETURN; done
   $IPT -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
   $IPT -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
@@ -283,6 +473,10 @@ on_events() {
         elog "kited: every uplink steered again"
         grep -q '^eBPF 数据面运行中' "$ERRF" 2>/dev/null && rm -f "$ERRF"
         fc_set "" ;;
+      *'"event":"feature"'*)
+        on_feature "$(ev_field "$_l" name)" "$(ev_field "$_l" state)" "$(ev_field "$_l" message)" ;;
+      *'"event":"shared_error"'*)
+        elog "WARN: kited: hotspot interface $(ev_field "$_l" ifname) not taken: $(ev_field "$_l" message)" ;;
     esac
     # ready with nothing missing: lift the guard left from a restart (lo is attached once ready;
     # missing uplinks were already announced by a "stale" event just before)
@@ -315,6 +509,7 @@ run() {
     # after the first start: the core may be restarting too (no listener yet), and an uplink that
     # fails to attach is retried by kited itself; after 3 stale exits in the window kited stays up
     # and keeps retrying instead (what it does steer stays steered)
+    write_uids
     _x=; [ "$first" = 1 ] || _x="--allow-no-listener"
     [ "$ns" -lt 3 ] && _x="$_x --stale-exit ${EBPF_STALE_EXIT:-30}"
     # shellcheck disable=SC2046,SC2086
@@ -324,6 +519,8 @@ run() {
     rc=$(cat "$KRC.$$" 2>/dev/null); rc=${rc:-1}
     mv -f "$KRC.$$" "$KRC" 2>/dev/null
     [ -f "$KSTOP" ] && break
+    # kited is gone: its IPv6 with it (fail fast again until the next kited reports it active)
+    [ "${IPV6_TPROXY:-0}" = 1 ] && v6_off "kited exited"
     if [ "$first" = 1 ] && ! grep -q '"event":"ready"' "$KEV" 2>/dev/null; then
       # the first start failed: "up" reports it and takes everything down
       break
@@ -364,6 +561,8 @@ up() {
   fi
   ignored > "$IGN"
   while IFS= read -r _l; do [ -n "$_l" ] && elog "WARN: $_l"; done < "$IGN"
+  rm -f "$FEATF" "$V6STF"
+  write_uids
   aux_up || { elog "ERROR: helper netfilter rules failed"; echo "eBPF 数据面：iptables 辅助规则失败" > "$ERRF"; aux_down; return 1; }
   rm -f "$KSTOP" "$RUN/kited.rc"
   : > "$KEV"
@@ -407,7 +606,8 @@ status() {
   _s=stopped; _p=$(alive "$SUPF" ebpf.sh) && _s="running pid $_p"
   echo "supervisor: $_s"
   [ -x "$KITED" ] && "$KITED" status --run-dir "$KRUN" --pin-dir "$KPIN" 2>&1
-  [ -s "$IGN" ] && { echo "ignored in eBPF mode:"; cat "$IGN"; }
+  [ -s "$FEATF" ] && { echo "features (supervisor view):"; sed 's/^/  /' "$FEATF"; }
+  [ -s "$IGN" ] && { echo "not applied as set in eBPF mode:"; cat "$IGN"; }
   return 0
 }
 
@@ -421,15 +621,22 @@ diag() {
   echo "== IPv4 addresses"; ip -4 -o addr 2>/dev/null | awk '{ print $2, $4 }'
   if command -v tc > /dev/null 2>&1; then
     echo "== tc filters"; echo "-- lo ingress"; tc filter show dev lo ingress 2>&1 | head -n 10
-    for _i in $(ip -o link 2>/dev/null | awk '{ sub(/:$/, "", $2); sub(/@.*/, "", $2); print $2 }' | grep -E '^(wlan|rmnet_data|ccmni|eth|v4-)'); do
+    for _i in $(ip -o link 2>/dev/null | awk '{ sub(/:$/, "", $2); sub(/@.*/, "", $2); print $2 }' | grep -E '^(wlan|rmnet_data|ccmni|eth|v4-|ap|swlan|rndis|ncm|bt-pan)'); do
       _f=$(tc filter show dev "$_i" egress 2>/dev/null | head -n 6)
       [ -n "$_f" ] && { echo "-- $_i egress"; echo "$_f"; }
+      _f=$(tc filter show dev "$_i" ingress 2>/dev/null | head -n 6)
+      [ -n "$_f" ] && { echo "-- $_i ingress"; echo "$_f"; }
     done
   else
     echo "== tc: not installed (kited status above reads the filters itself)"
   fi
-  echo "== settings"; grep -E '^(DATAPLANE|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|FAIL_MODE|EBPF_)' "$DIR/settings.ini" 2>/dev/null
+  echo "== settings"; grep -E '^(DATAPLANE|BLOCK_IPV6|IPV6_TPROXY|IPV6_FAKE|DNS_HIJACK|FAIL_MODE|EBPF_|PROXY_HOTSPOT|HOTSPOT_IFACES|APP_MODE)' "$DIR/settings.ini" 2>/dev/null
+  echo "== per-app uids ($(wc -l < "$UIDF" 2>/dev/null || echo 0))"
+  echo "== ip -6 rule"; ip -6 rule 2>&1 | grep -E "fwmark|lookup $EBPF_ROUTE_TABLE" | head -n 10
+  echo "== ip -6 route table $EBPF_ROUTE_TABLE"; ip -6 route show table "$EBPF_ROUTE_TABLE" 2>&1 | head -n 5
   echo "== ip6tables CONCORD_EB_V6"; $IP6T -S CONCORD_EB_V6 2>&1 | head -n 20
+  echo "== ip6tables CONCORD_EB_V6FAKE"; $IP6T -S CONCORD_EB_V6FAKE 2>&1 | head -n 20
+  echo "== fake IPv6: $(sh "$DIR/scripts/v6fake.sh" status 2>&1)"
   [ -f "$FCF" ] && { echo "== FAIL_MODE=closed guard ($(cat "$FCF"))"; $IPT -S CONCORD_EB_FC 2>&1 | head -n 30; }
   echo "== kited events (last 10)"; tail -n 10 "$KEV" 2>/dev/null
   echo "== kited.log (last 40)"; tail -n 40 "$KLOG" 2>/dev/null

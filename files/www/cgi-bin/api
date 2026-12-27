@@ -281,7 +281,7 @@ case "$A" in
         _dn="iptables 规则"; [ "$_dp" = ebpf ] && _dn="eBPF 数据面"
         if sh "$S/dataplane.sh" up > "$RUN/api.$$.out" 2>&1; then
           res="${_dn}已重新应用"; [ -n "$dpc" ] && res="已切换到${_dn}"
-          [ "$_dp" = ebpf ] && [ -s "$RUN/ebpf.ignored" ] && res="$res；eBPF 模式下不生效：$(awk 'NR>1{printf "；"}{printf "%s",$0}' "$RUN/ebpf.ignored")"
+          [ "$_dp" = ebpf ] && [ -s "$RUN/ebpf.ignored" ] && res="$res；eBPF 模式下未按设置生效：$(awk 'NR>1{printf "；"}{printf "%s",$0}' "$RUN/ebpf.ignored")"
         else
           _why=$(redact < "$RUN/last_error" 2>/dev/null | head -n 1); [ -n "$_why" ] || _why=$(redact < "$RUN/api.$$.out" | tail -n1)
           res="${_dn}应用失败：${_why}"
