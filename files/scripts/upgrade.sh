@@ -9,7 +9,9 @@ DIR=/data/adb/concord
 . $DIR/scripts/lib.sh
 
 MODDIR=${MODDIR:-/data/adb/modules/concord_tproxy}
-UPDATE_JSON=${UPDATE_JSON:-https://raw.githubusercontent.com/koko123as/concord-kite/kite/update.json}
+# the module's own updateJson (module.prop), so a branch move only needs a new module.prop
+[ -n "$UPDATE_JSON" ] || UPDATE_JSON=$(sed -n 's/^updateJson=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
+UPDATE_JSON=${UPDATE_JSON:-https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json}
 CORE_REPO=${CORE_REPO:-concord-net/concord}
 CORE_ASSET_RE=${CORE_ASSET_RE:-'aarch64-unknown-linux-musl$'}
 W=$RUN/upgrade.$$

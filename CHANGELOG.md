@@ -1,5 +1,10 @@
 # Changelog
 
+## r8-fix18
+- 修复模块自带 curl 在手机上一律下载失败（`Could not resolve host`）：它用系统 musl 解析域名，而安卓没有 /etc/resolv.conf；现在改走 DoH（223.5.5.5，失败再用 1.1.1.1），重定向的域名也一样。影响「升级面板」「升级核心」、https 订阅、远程覆写脚本和 Geo 更新。
+- 修复证书校验总是失败（`unable to get local issuer certificate`）：安卓证书目录用旧版哈希命名，OpenSSL 3 查不到；现在把系统证书合成一个 PEM 文件再校验，系统证书更新后自动重建。
+- 「升级面板」读取 module.prop 里的 updateJson，不再写死分支。
+
 ## r8-fix17
 - 覆写脚本（同 FlClash 写法 `const main = (config) => { …; return config }`）：在「编辑配置」里填代码或远程脚本地址，生成配置时在强制字段之前运行；用随包的 QuickJS 以 uid 9999 低权限执行，15 秒 / 128 MB 上限；报错只跳过脚本并在应用结果里提示。远程脚本随订阅一起更新，下载失败保留旧脚本。
 - 配置修订记录：核心每次接受的配置保留最近 REV_KEEP 份（默认 10），「配置」页可一键回滚。

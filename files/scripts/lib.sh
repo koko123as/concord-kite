@@ -242,17 +242,38 @@ ca_dirs() {
   done
   printf '%s' "$_cd"
 }
-# vcurl ARGS... : curl that verifies TLS, resolves through DNS_UPSTREAMS (Android has no
+# fix18: Android names its CA files by OpenSSL's *old* (MD5) subject hash, so OpenSSL 3
+# cannot look them up with --capath ("unable to get local issuer certificate"). Join them
+# into one PEM bundle instead (rebuilt when the system store changes) and use --cacert.
+ca_bundle() {
+  _src=; for _c in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do [ -d "$_c" ] && { _src=$_c; break; }; done
+  [ -n "$_src" ] || return 1
+  _cb=$RUN/cacerts.pem
+  if [ ! -s "$_cb" ] || [ -n "$(find "$_src" -newer "$_cb" 2>/dev/null | head -n 1)" ]; then
+    mkdir -p "$RUN"; cat "$_src"/* > "$_cb.tmp" 2>/dev/null
+    if grep -q 'BEGIN CERTIFICATE' "$_cb.tmp" 2>/dev/null; then mv -f "$_cb.tmp" "$_cb"; chmod 644 "$_cb"; else rm -f "$_cb.tmp"; return 1; fi
+  fi
+  printf '%s' "$_cb"
+}
+# vcurl ARGS... : curl that verifies TLS, resolves names over DoH (Android has no
 # /etc/resolv.conf) and runs as the core's gid so the TProxy rules leave it alone
 vcurl() {
   [ -x "$DIR/bin/curl" ] || return 127
   _g=; [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _g="$DIR/bin/gidrun"
-  _dns=$(printf '%s' "${DNS_UPSTREAMS:-223.5.5.5 119.29.29.29}" | tr -s ' ' ',' | sed 's/^,//;s/,$//')
   if [ -n "$CURL_CA_FILE" ]; then set -- --cacert "$CURL_CA_FILE" "$@"
+  elif _cb=$(ca_bundle); then set -- --cacert "$_cb" "$@"
   else _ca=$(ca_dirs); [ -n "$_ca" ] && set -- --capath "$_ca" "$@"; fi
-  [ -n "$_dns" ] && [ -z "$CURL_NO_DNS" ] && set -- --dns-servers "$_dns" "$@"
-  $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 \
-    --retry 1 -A "${SUB_UA:-clash.meta}" "$@"
+  # fix18: this curl resolves names with musl getaddrinfo, which reads /etc/resolv.conf;
+  # Android has none (falls back to 127.0.0.1:53, nobody there), and --dns-servers only
+  # feeds c-ares HTTPS-RR lookups. So names go through DoH to fixed IPs (redirects too).
+  [ -n "$CURL_NO_DOH" ] && { $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 --retry 1 -A "${SUB_UA:-clash.meta}" "$@"; return $?; }
+  _rc=6
+  for _doh in ${DOH_SERVERS:-https://223.5.5.5/dns-query https://1.1.1.1/dns-query}; do
+    $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 \
+      --retry 1 -A "${SUB_UA:-clash.meta}" --doh-url "$_doh" "$@"
+    _rc=$?; [ $_rc -eq 6 ] || return $_rc
+  done
+  return $_rc
 }
 
 # ---- fix17: FlClash-style override scripts (QuickJS) ------------------------------------
