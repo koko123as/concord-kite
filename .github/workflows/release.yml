@@ -3,26 +3,118 @@ name: release
 on:
   push:
     tags: ['r*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  # eBPF data plane (DATAPLANE=ebpf): static aarch64 musl kited with the eBPF object embedded
+  kited:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: native/kited
+    env:
+      BPF_LINKER_VERSION: v0.13.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools llvm zstd file
+          rustup toolchain install stable --profile minimal --component rustfmt --target aarch64-unknown-linux-musl
+          rustup toolchain install nightly --profile minimal --component rust-src
+          curl -sSfL -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-aarch64-unknown-linux-musl.tar.zst"
+          tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
+          bpf-linker --version
+          rustc +nightly -vV
+
+      - name: Format
+        run: |
+          cargo +stable fmt --all --check
+          rustfmt +stable --edition 2021 --check ebpf/src/main.rs
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/kited/target
+            native/kited/ebpf/target
+          key: kited-${{ runner.arch }}-${{ hashFiles('native/kited/Cargo.lock', 'native/kited/ebpf/Cargo.lock') }}
+
+      - name: Build eBPF object and static binary
+        run: ./build.sh
+
+      - name: Inspect eBPF object
+        run: |
+          OBJ=ebpf/target/bpfel-unknown-none/release/kited-progs
+          llvm-objdump -h "$OBJ"
+          llvm-objdump -t "$OBJ" | grep -E 'kited_|KITED_'
+
+      - name: Unit tests
+        env:
+          KITED_BPF_OBJ: ${{ github.workspace }}/native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs
+        run: cargo +stable test --release
+
+      - name: Package
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/kited-ebpf
+          llvm-strip "$BIN" || strip "$BIN"
+          file "$BIN" | tee /dev/stderr | grep -q 'statically linked'
+          "$BIN" version
+          "$BIN" --help | grep -q 'steer-mark'
+          mkdir -p dist
+          cp "$BIN" dist/kited
+          (cd dist && sha256sum kited | tee kited.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kited-arm64
+          path: |
+            native/kited/dist/kited
+            native/kited/dist/kited.sha256
+          if-no-files-found: error
+
   build:
+    needs: kited
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kited-arm64
+          path: dist-kited
+      - name: Add kited to the module
+        run: |
+          (cd dist-kited && sha256sum -c kited.sha256)
+          cp dist-kited/kited files/bin/kited
+          rm -rf dist-kited
       - name: Syntax check (mksh and busybox sh)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq mksh busybox
           fail=0
-          for f in files/scripts/*.sh files/www/cgi-bin/api customize.sh service.sh action.sh uninstall.sh; do
+          for f in files/scripts/*.sh files/www/cgi-bin/api customize.sh service.sh action.sh uninstall.sh tests/*.sh; do
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
+      - name: Script tests (mksh, busybox sh, dash)
+        run: |
+          for s in mksh "busybox sh" dash; do echo "== $s"; $s tests/dataplane.sh || exit 1; done
       - name: Check panel service worker precache
         run: |
           python3 - <<'PY'
@@ -44,7 +136,9 @@ jobs:
       - name: Package
         run: |
           chmod 755 files/scripts/*.sh files/www/cgi-bin/api *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
-          name=concord_tproxy-${GITHUB_REF_NAME}.zip
+          test -x files/bin/kited
+          ref=${GITHUB_REF_NAME//\//-}
+          name=concord_tproxy-${ref}.zip
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot
           sha256sum "$name" > "$name.sha256"
           echo "ZIP=$name" >> "$GITHUB_ENV"
