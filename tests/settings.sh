@@ -1,0 +1,70 @@
+#!/bin/sh
+# scripts/settings.def is the single definition of the settings: settings.ini defaults, migration
+# of an installed settings.ini, reserved ranges for ebpf.sh / kited.
+# Run from the repository root:  sh tests/settings.sh   (also under mksh / busybox sh)
+# shellcheck disable=SC2015
+set -u
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+. "$REPO/tests/helpers.sh"
+T=$(mktemp -d "${TMPDIR:-/tmp}/set-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+S="sh $REPO/files/scripts/settings.sh"
+
+$S ini > "$T/ini"
+cmp -s "$T/ini" "$REPO/files/settings.ini" && ok "files/settings.ini is generated from settings.def" \
+  || { bad "files/settings.ini differs from 'settings.sh ini' (regenerate it)"; diff "$REPO/files/settings.ini" "$T/ini" | head -n 10; }
+( . "$T/ini" ) && ok "generated settings.ini is valid sh" || bad "generated settings.ini does not source"
+grep -q '^DATAPLANE' "$T/ini" && bad "settings.ini has DATAPLANE" || ok "settings.ini: no DATAPLANE"
+[ "$($S schema)" -ge 2 ] && ok "schema version $($S schema)" || bad "schema"
+[ "$($S default DNS_UPSTREAMS)" = "223.5.5.5 119.29.29.29 1.12.12.12" ] && ok "default DNS_UPSTREAMS" || bad "default DNS_UPSTREAMS: $($S default DNS_UPSTREAMS)"
+case " $($S list RESERVED4) " in *" 192.168.0.0/16 "*) ok "RESERVED4 list" ;; *) bad "RESERVED4: $($S list RESERVED4)" ;; esac
+case " $($S list RESERVED6) " in *" fe80::/10 ff00::/8 "*) ok "RESERVED6 list" ;; *) bad "RESERVED6" ;; esac
+# every key line has a known type and flags; editable ones get a type the API validates
+awk -F' [|] ' '/^#/ || /^@/ || /^[ \t]*$/ { next }
+  NF < 4 { print "bad line: " $0; next }
+  $2 !~ /^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_\/-]+|port|hex|str|ifaces|packages|ipv4list|ua)$/ { print "bad type: " $1 " " $2 }
+  $3 !~ /^(-|(edit|ro|dp|regen|upd|restart)(,(edit|ro|dp|regen|upd|restart))*)$/ { print "bad flags: " $1 " " $3 }' \
+  "$REPO/files/scripts/settings.def" > "$T/lint"
+[ -s "$T/lint" ] && { bad "settings.def lint"; cat "$T/lint"; } || ok "settings.def lint"
+
+# migration of an r8-fix28 style settings.ini: DATAPLANE + its comments dropped, DNS_PORT 1053,
+# missing keys added with their comments, user values kept, second run changes nothing
+cat > "$T/old.ini" <<'INI'
+# old settings
+SUB_URL=""
+AUTO_START=0
+# Data plane:
+#   iptables = old
+DATAPLANE=iptables
+DNS_PORT=1053
+SUB_UA="my-ua"
+HOTSPOT_IFACES="ap+ wlan9"
+INI
+$S migrate "$T/old.ini" > "$T/log"
+check_has "$T/log" "DATAPLANE removed" "migrate: DATAPLANE dropped"
+check_not "$T/old.ini" "DATAPLANE\|iptables = old" "migrate: DATAPLANE and its comment lines gone"
+check_has "$T/old.ini" '^DNS_PORT=1153$' "migrate: DNS_PORT 1053 -> 1153"
+check_has "$T/old.ini" '^DNS_HIJACK=1$' "migrate: missing DNS_HIJACK on an old install = 1 (r5 rule)"
+check_has "$T/old.ini" '^AUTO_START=0$' "migrate: user value kept"
+check_has "$T/old.ini" '^SUB_UA="my-ua"$' "migrate: user UA kept"
+check_has "$T/old.ini" '^HOTSPOT_IFACES="ap+ wlan9"$' "migrate: user ifaces kept"
+check_has "$T/old.ini" '^GEO_UPDATE_HOURS=24$' "migrate: missing key added with its default"
+check_has "$T/old.ini" '^EBPF_STEER_MARK=0x10000000$' "migrate: eBPF keys added"
+check_has "$T/old.ini" 'experimental (needs IPV6_TPROXY=1)' "migrate: added key comes with its comment"
+check_has "$T/old.ini" "^SETTINGS_SCHEMA=$($S schema)\$" "migrate: schema recorded"
+n=$(grep -c '^[A-Z_]*=' "$T/old.ini"); m=$(grep -c '^[A-Z_]*=' "$T/ini")
+[ "$n" = "$m" ] && ok "migrate: same keys as a fresh settings.ini ($n)" || bad "migrate: $n keys, fresh has $m"
+cp "$T/old.ini" "$T/again.ini"; $S migrate "$T/again.ini" > "$T/log2"
+[ -s "$T/log2" ] && bad "migrate: second run changed: $(cat "$T/log2")" || ok "migrate: idempotent"
+cmp -s "$T/old.ini" "$T/again.ini" && ok "migrate: second run leaves the file alone" || bad "migrate: second run rewrote the file"
+cp "$T/ini" "$T/fresh.ini"; $S migrate "$T/fresh.ini" > "$T/log3"
+[ -s "$T/log3" ] && bad "migrate: fresh file changed: $(cat "$T/log3")" || ok "migrate: fresh settings.ini needs nothing"
+( . "$T/old.ini" ) && ok "migrated file is valid sh" || bad "migrated file does not source"
+
+# consumers read the definition instead of their own copies
+grep -q 'settings.sh" list RESERVED4' "$REPO/files/scripts/ebpf.sh" && grep -q 'settings.sh" list RESERVED6' "$REPO/files/scripts/ebpf.sh" \
+  && ok "ebpf.sh reads RESERVED4/6 from settings.def" || bad "ebpf.sh keeps its own reserved lists"
+grep -q '^RESERVED[46]="' "$REPO/files/scripts/ebpf.sh" && bad "ebpf.sh still hard-codes a reserved list" || ok "ebpf.sh: no hard-coded reserved list"
+grep -q 'settings.def' "$REPO/native/kited/build.rs" && ok "kited: DEFAULT_BYPASS generated from settings.def" || bad "kited: own DEFAULT_BYPASS"
+grep -q 'settings.sh migrate' "$REPO/customize.sh" && ok "customize.sh migrates through settings.sh" || bad "customize.sh: hand-written migration"
+summary

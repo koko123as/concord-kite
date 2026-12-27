@@ -44,27 +44,10 @@ for f in settings.ini profile.yaml; do
     cp -f $MODPATH/files/$f $DATA/$f
   fi
 done
-# r3 moved Concord's DNS listener from 1053 to 1153 (1053 is commonly taken by FlClash)
-[ -f $DATA/settings.ini ] && sed -i 's/^DNS_PORT=1053$/DNS_PORT=1153/' $DATA/settings.ini
-# r5: IPv6 fail-fast on by default (old default 0 was never a user choice), subscription DNS switch
+# settings.ini: migrate to the current schema of scripts/settings.def (old renames, DATAPLANE
+# removal, keys added in later versions with their defaults); values the user set are kept
 if [ -f $DATA/settings.ini ]; then
-  grep -q '^DNS_HIJACK=' $DATA/settings.ini || printf '\n# 1 = phone DNS to core fake-ip DNS; 0 = leave DNS to system, sniffer picks route by domain\nDNS_HIJACK=1\n' >> $DATA/settings.ini
-  grep -q '^SUB_DNS=' $DATA/settings.ini || printf '\n# 1 = use the subscription dns block when it has one\nSUB_DNS=1\n' >> $DATA/settings.ini
-  # r8: panel settings (added only when missing; existing values are never touched)
-  grep -q '^SUB_UA=' $DATA/settings.ini || printf '\n# User-Agent used when the panel downloads a subscription\nSUB_UA="clash.meta"\n' >> $DATA/settings.ini
-  grep -q '^WEB_PORT=' $DATA/settings.ini || printf '\n# Panel backend (busybox httpd, root, 127.0.0.1 only)\nWEB_PORT=9091\n' >> $DATA/settings.ini
-  grep -q '^IPV6_TPROXY=' $DATA/settings.ini || printf '\n# 1 = apps IPv6 also goes through the core (kited IPv6)\nIPV6_TPROXY=0\n' >> $DATA/settings.ini
-  grep -q '^IPV6_FAKE=' $DATA/settings.ini || printf '# 1 = fake IPv6 on networks without IPv6 (experimental, needs IPV6_TPROXY=1)\nIPV6_FAKE=0\n' >> $DATA/settings.ini
-  grep -q '^WEB_AUTO_START=' $DATA/settings.ini || printf '# 1 = start the panel backend at boot / with the core\nWEB_AUTO_START=1\n' >> $DATA/settings.ini
-  # r8-fix29: eBPF is the only data plane; drop DATAPLANE and the comment lines right above it
-  if grep -q '^DATAPLANE=' $DATA/settings.ini; then
-    awk '/^#/ { buf = buf $0 "\n"; next }
-      /^DATAPLANE=/ { buf = ""; next }
-      { printf "%s", buf; buf = ""; print }
-      END { printf "%s", buf }' $DATA/settings.ini > $DATA/settings.ini.tmp && mv -f $DATA/settings.ini.tmp $DATA/settings.ini
-    ui_print "- settings.ini: DATAPLANE removed (eBPF is the only data plane)"
-  fi
-  grep -q '^EBPF_STEER_MARK=' $DATA/settings.ini || printf '# eBPF data plane: steer fwmark bit, table, rule priority, tc priority\nEBPF_STEER_MARK=0x10000000\nEBPF_ROUTE_TABLE=2026\nEBPF_RULE_PREF=7990\nEBPF_TC_PRIO=1\n' >> $DATA/settings.ini
+  sh $DATA/scripts/settings.sh migrate $DATA/settings.ini | while IFS= read -r l; do ui_print "- settings.ini: $l"; done
 fi
 for f in GeoSite.dat Country.mmdb; do
   [ -f $DATA/run/$f ] || cp -f $MODPATH/files/run/$f $DATA/run/$f

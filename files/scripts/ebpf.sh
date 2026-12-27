@@ -58,10 +58,12 @@ EBPF_TC_PRIO=${EBPF_TC_PRIO:-1}
 DNS_UPSTREAMS=${DNS_UPSTREAMS:-"223.5.5.5 119.29.29.29 1.12.12.12"}
 HOTSPOT_IFACES=${HOTSPOT_IFACES:-"ap+ swlan+ rndis+ ncm+ bt-pan"}
 FAKE6=${FAKE6:-2001:db8:c0c0::1}
-# reserved IPv6 destinations (kited checks these ranges itself, minus 64:ff9b::/96)
-RESERVED6="::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8"
-# reserved IPv4 destinations (the phone's own addresses are kept by kited itself)
-RESERVED4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
+# reserved destinations, from the single settings definition (scripts/settings.def):
+# IPv6 (kited checks these ranges itself, minus 64:ff9b::/96) and IPv4 (the phone's own addresses
+# are kept by kited itself)
+RESERVED6=$(sh "$DIR/scripts/settings.sh" list RESERVED6)
+RESERVED4=$(sh "$DIR/scripts/settings.sh" list RESERVED4)
+[ -n "$RESERVED4" ] && [ -n "$RESERVED6" ] || { echo "ebpf.sh: reserved ranges missing (scripts/settings.def)" >&2; exit 1; }
 # fwmark bits kited's steer mark must stay clear of: TPROXY_MARK (hotspot TPROXY fallback),
 # 0x4000000 (used by other modules, e.g. D6V), SELV (per-app chains, apps.sh) and netd's low bits
 IPT_MARKS=$(( TPROXY_MARK | 0x4000000 | 0x8000000 | 0x1fffff ))

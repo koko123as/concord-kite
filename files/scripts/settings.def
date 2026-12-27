@@ -1,0 +1,138 @@
+#! Single definition of Concord TProxy's settings (r8-fix30). Read by:
+#!   scripts/settings.sh   settings.ini defaults (files/settings.ini is generated from this file)
+#!                         and the migration of an installed settings.ini (keyed by @schema)
+#!   concordd (panel API)  editable / read-only keys, defaults, validation (embedded at build time)
+#!   ebpf.sh, kited        @list RESERVED4 / RESERVED6, the DNS_UPSTREAMS default
+#! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
+#! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
+#!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
+#!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF data plane)
+#!          regen (re-generate and apply the profile) upd (re-plan auto updates) restart (restart)
+@schema 2
+#! reserved destinations never sent to the core (ebpf.sh helper rules, kited --bypass-cidr)
+@list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
+@list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
+#! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes
+@virtual DATAPLANE ebpf
+# Concord TProxy settings. Edit, then restart (KernelSU action button, or: sh /data/adb/concord/scripts/concord.sh restart)
+
+# r8: subscriptions are managed in the panel (http://127.0.0.1:9091/ -> 配置).
+# Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install
+# when there are no profiles yet. Without profiles, it still replaces __SUB_URL__ in profile.yaml.
+# If you replace profile.yaml with your own full Clash profile, keep:
+#   tproxy-port: 7893 / dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+SUB_URL | str | - | ""
+
+# 1 = start automatically at boot (only when KernelSU itself is active at boot)
+AUTO_START | bool | edit | 1
+
+# Proxy hotspot / USB-tethered clients too
+PROXY_HOTSPOT | bool | edit,dp | 1
+# Tethering interfaces (a trailing + matches a prefix, ap+ = ap0, ap1...). Never add your Wi-Fi
+# uplink (wlan0).
+HOTSPOT_IFACES | ifaces | edit,dp | "ap+ swlan+ rndis+ ncm+ bt-pan"
+
+# 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
+#     System uids 1000/1001 (VoLTE/IMS) are not touched.
+BLOCK_IPV6 | bool | edit,dp | 1
+
+# 1 = send the phone's DNS (port 53) to the core's fake-ip DNS.
+# 0 = leave DNS to the system; the core then finds the real site from the connection itself
+#     (sniffer: TLS SNI / HTTP Host / QUIC), so even a poisoned answer still gets proxied.
+DNS_HIJACK | bool | edit,dp | 0
+
+# 1 = use the subscription's own dns: block (like FlClash) when it has one; 0 = built-in DNS below
+SUB_DNS | bool | edit,regen | 0
+
+# Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
+# proxy = only PROXY_PACKAGES go through the proxy. Package names, space separated.
+APP_MODE | enum:bypass/proxy | edit,dp | "bypass"
+BYPASS_PACKAGES | packages | edit,dp | ""
+PROXY_PACKAGES | packages | edit,dp | ""
+
+# Data plane (how apps' traffic reaches the core's TProxy port): tc eBPF + bpf_sk_assign
+# (bin/kited), the only data plane since r8-fix29 (the iptables TPROXY data plane was removed; a
+# DATAPLANE line kept from an older version is ignored). Needs Linux 5.7+ (in practice GKI 5.10+).
+# Per-app selection, hotspot/USB clients (HOTSPOT_IFACES), IPv6 TProxy (needs the core on
+# [::]:7893) and fake IPv6 are separate parts: one the kernel rejects is switched off alone and
+# falls back (per-app / hotspot: iptables rules; IPv6: fails fast, never direct). DNS_HIJACK works
+# through iptables nat rules. When the base checks fail the module does not start (the reason is
+# shown in the panel and in run/last_error).
+
+# Ports and marks (must match profile.yaml)
+TPROXY_PORT | port | ro | 7893
+DNS_PORT | port | ro | 1153
+CONTROLLER_PORT | port | ro | 9090
+# routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN')
+ROUTING_MARK | hex | ro | 0x2000000
+# fwmark / table / rule priority of the hotspot TPROXY fallback (only used when the kernel rejects
+# kited's hotspot program; also how leftovers of the old iptables data plane are found)
+TPROXY_MARK | hex | ro | 0x1000000
+ROUTE_TABLE | int:1:2147483647 | ro | 2024
+RULE_PREF | int:1:32765 | ro | 8000
+CORE_GID | int:1:65535 | ro | 3005
+# fwmark bit for steered packets (must not overlap the marks above, 0x4000000, 0x8000000 or
+# Android's low bits), its routing table / rule priority, and its tc filter priority (refused when
+# another filter already uses it)
+EBPF_STEER_MARK | hex | ro | 0x10000000
+EBPF_ROUTE_TABLE | int:1:2147483647 | ro | 2026
+EBPF_RULE_PREF | int:1:32765 | ro | 7990
+EBPF_TC_PRIO | int:1:65535 | ro | 1
+# Upstream DNS IPs the core uses; always exempt from redirection
+DNS_UPSTREAMS | ipv4list | edit,dp | "223.5.5.5 119.29.29.29 1.12.12.12"
+
+# 1 = apps' IPv6 also goes through the core (kited's IPv6 program; the core then listens on
+# [::]:7893). uid 1000-1001 (VoLTE) and clatd stay direct. BLOCK_IPV6 then only catches what is
+# not captured; when the kernel rejects the IPv6 program, apps' IPv6 fails fast (never direct).
+IPV6_TPROXY | bool | edit,restart | 0
+# experimental (needs IPV6_TPROXY=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
+# interface concord6 with a fake IPv6 (2001:db8:c0c0::1) and adds an IPv6 default route through it
+# to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
+# Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
+# without it fake IPv6 stays off (reported in the panel). IPv6 the core would not get fails fast
+# and apps fall back to IPv4.
+IPV6_FAKE | bool | edit,dp | 0
+
+# ---- r8 panel ----
+# User-Agent used when the panel downloads a subscription
+SUB_UA | ua | edit | "clash.meta"
+# Panel backend (busybox httpd, root, bound to 127.0.0.1 only)
+WEB_PORT | port | ro | 9091
+# 1 = start the panel backend at boot / with the core, independent of the core
+WEB_AUTO_START | bool | edit | 1
+
+# ---- r8-fix13 watchdog ----
+# 1 = restart the core automatically when it dies (backoff 2s/5s/15s/60s, gives up after
+# WATCHDOG_MAX crashes in 10 minutes)
+WATCHDOG | bool | edit | 1
+# open = take the data plane down while the core is dead (apps go direct, nothing breaks)
+# closed = keep it and block what it would steer (apps stay offline until the core is back;
+#          nothing leaks direct)
+FAIL_MODE | enum:open/closed | - | open
+WATCHDOG_MAX | int:1:100 | - | 5
+
+# ---- r8-fix14 subscriptions ----
+# 1 = https subscriptions are downloaded only with certificate checks (through a throw-away core);
+# 0 = also allow busybox wget, which does NOT verify certificates (old behaviour)
+SUB_TLS_VERIFY | bool | edit | 1
+# 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)
+SUB_AUTO_UPDATE | bool | edit,upd | 1
+SUB_CHECK_MINUTES | int:1:1440 | - | 10
+
+# ---- r8-fix15 battery ----
+# 1 = url-test/fallback/load-balance groups and provider health checks get lazy: true and
+#     an interval of at least HEALTH_MIN_INTERVAL seconds (0 in the profile still means off)
+HEALTH_TUNE | bool | edit,regen | 1
+HEALTH_MIN_INTERVAL | int:60:86400:秒 | edit,regen | 1800
+# 1 = keep-alive-interval 60 / keep-alive-idle 600 / tcp-concurrent false (fewer radio wake-ups)
+KEEPALIVE_TUNE | bool | edit,regen | 1
+
+# 1 = drop nodes the core cannot parse (and take them out of groups) instead of rejecting the profile
+SKIP_BAD_NODES | bool | edit,regen | 1
+
+# ---- r8-fix17 ----
+# 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
+GEO_AUTO_UPDATE | bool | edit,upd | 1
+GEO_UPDATE_HOURS | int:6:168:小时 | edit,upd | 24
+# number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
+REV_KEEP | int:1:100 | - | 10
