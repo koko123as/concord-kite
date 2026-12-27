@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix30（未发布）
+## r8-fix30
 面板后端、看守、自动更新合并为常驻 Rust 进程 concordd；配置生成改为结构化处理；一把状态锁；测试和构建补齐。数据面仍然只有 eBPF。
 - 新常驻进程 `bin/concordd`（`native/concordd`，只依赖 std + libc，静态 aarch64 musl）：
   - 面板 API 原生处理，不再每个请求起一个 shell（替换 busybox httpd + `www/cgi-bin/api`）。接口、密码 / Host / Origin 校验、状态码、JSON 结构和提示文字与 r8-fix29 相同（`tests/api.sh` 用 r8-fix29 CGI 录下的 90 多个请求逐一核对），编译好的面板包不用改。改动类操作（切换 / 更新配置、应用、启停核心、Geo 更新、升级、诊断）仍调用模块脚本。沙盒里的读接口延迟：status 0.11 ms（CGI 11.3 ms），settings 0.11 ms（5.3 ms），apps 0.11 ms（8.3 ms），profiles 0.13 ms（12.4 ms）（中位数，同一台机器的相对值）。
