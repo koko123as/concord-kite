@@ -1,6 +1,6 @@
 # Changelog
 
-## r8-fix29 (unreleased)
+## r8-fix29
 只保留 eBPF 数据面；「无 IPv6 网络也走 IPv6」改由 kited 用 dummy 网卡实现，事件驱动。
 - 删除 iptables TPROXY 数据面：`tproxy.sh`、`dataplane.sh`、设置项 `DATAPLANE` 都去掉了，启动 / 停止 / 看守 / 面板直接调用 `ebpf.sh`。eBPF 检查不通过时模块拒绝启动并写明原因（没有可退回的数据面）。eBPF 数据面自己用的 iptables 辅助规则（核心 gid mark、DNS 劫持、IPv6 快速拒绝、`FAIL_MODE=closed`、应用分流 / 热点兜底）保留。
 - 从旧版本升级：`settings.ini` 里的 `DATAPLANE`（包括 `DATAPLANE=iptables`）安装时删除、运行时忽略，一律走 eBPF；旧版本还在运行时留下的 iptables 规则（`CONCORD_*` 链、`ip rule … lookup 2024 pref 8000/8001`、表 2024）在下一次启动或停止时清理一次。面板包里的「数据面」选项暂时还在：后端接受但不生效，选 iptables 会提示已忽略。
