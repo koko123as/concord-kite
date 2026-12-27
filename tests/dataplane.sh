@@ -125,7 +125,7 @@ grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" && bad "customize.sh still add
   [ $(( EBPF_STEER_MARK & used )) -eq 0 ] && [ "$TPROXY_PORT" = 7893 ] && [ "$EBPF_ROUTE_TABLE" = 2026 ] && [ "$EBPF_RULE_PREF" = 7990 ]
 ) && ok "settings.ini: steer mark free of every other mark bit, port/table/pref" || bad "settings.ini marks"
 grep -q 'files/bin/kited' "$REPO/.github/workflows/release.yml" && ok "release workflow packs bin/kited" || bad "release workflow does not pack kited"
-grep -q 'steer_mark: 0x1000_0000' "$REPO/native/kited/src/main.rs" && ok "kited default steer mark is 0x10000000" || bad "kited default steer mark"
+grep -q 'steer_mark: 0x1000_0000' "$REPO/native/kited/src/"*.rs && ok "kited default steer mark is 0x10000000" || bad "kited default steer mark"
 grep -q 'del_clsact' "$REPO/native/kited/src/"*.rs && bad "kited still deletes a clsact qdisc" || ok "kited never deletes a clsact qdisc"
 grep -q 'FAKE6_IFNAME: &str = "concord6"' "$REPO/native/kited/src/"*.rs && ok "kited manages the concord6 dummy link" || bad "kited concord6"
 # kited writes no IPv6 sysctl of a real interface (only conf/<FAKE6_IFNAME>)
