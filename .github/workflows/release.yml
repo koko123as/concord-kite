@@ -160,6 +160,8 @@ jobs:
           (cd dist-concordd && sha256sum -c concordd.sha256)
           cp dist-kited/kited files/bin/kited
           cp dist-concordd/concordd files/bin/concordd
+          # artifacts do not keep the exec bit; the tests run concordd from here
+          chmod 755 files/bin/kited files/bin/concordd
           rm -rf dist-kited dist-concordd
       - name: Third-party binaries (pinned versions, sha256 checked)
         run: sh tools/fetch-bins.sh
