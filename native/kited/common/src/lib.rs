@@ -65,7 +65,11 @@ pub mod stat {
     /// Subset of `BYPASS_MARK`: skb->mark had lost the core/steer bit at tc egress (rewritten in
     /// POSTROUTING or by a qos hook) and only the socket's SO_MARK still had it.
     pub const BYPASS_SK_MARK: u32 = 10;
-    pub const COUNT: u32 = 11;
+    /// Skipped: a forwarded packet (`skb->ingress_ifindex != 0`, or no owning socket): hotspot /
+    /// USB-tethered clients after MASQUERADE. eBPF mode does not take shared devices; they go
+    /// direct, as documented.
+    pub const BYPASS_FORWARDED: u32 = 11;
+    pub const COUNT: u32 = 12;
 
     pub const NAMES: [&str; COUNT as usize] = [
         "seen",
@@ -79,6 +83,7 @@ pub mod stat {
         "assign_err",
         "err",
         "bypass_sk_mark",
+        "bypass_forwarded",
     ];
 }
 

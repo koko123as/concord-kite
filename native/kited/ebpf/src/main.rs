@@ -10,8 +10,9 @@
 //! 1. An app's packet is routed to the uplink and reaches tc egress (`sch_handle_egress`,
 //!    net/core/dev.c) after netfilter POSTROUTING. Packets whose skb->mark OR owning socket's
 //!    SO_MARK (`bpf_sk_fullsock(skb->sk)->mark`) has a core-mark or steer-mark bit are left alone:
-//!    POSTROUTING may rewrite skb->mark on some uplinks (rmnet), never the socket's mark. The
-//!    check runs before the raw-IP header push. If it is eligible we zero the destination MAC
+//!    POSTROUTING may rewrite skb->mark on some uplinks (rmnet), never the socket's mark. Forwarded
+//!    packets (ingress_ifindex set or no socket: hotspot/tethering clients) are left alone too. These checks run
+//!    before the raw-IP header push. If it is eligible we zero the destination MAC
 //!    (or push a zeroed Ethernet header on a raw-IP device), OR `steer_mark` into skb->mark and
 //!    call `bpf_redirect(lo, BPF_F_INGRESS)`.
 //! 2. `skb_do_redirect` -> `__bpf_redirect` -> `__bpf_redirect_common` (net/core/filter.c):
@@ -164,26 +165,27 @@ fn is_local(daddr: u32) -> bool {
     (daddr.to_ne_bytes()[0] == 127) || unsafe { KITED_LOCAL.get(&daddr).is_some() }
 }
 
-/// SO_MARK of the socket that owns the skb, 0 when there is none we can read.
+/// SO_MARK of the socket that owns the skb: None when the skb has no socket at all, Some(0) when
+/// it is not a full socket.
 ///
 /// `__sk_buff->sk` is a `PTR_TO_SOCK_COMMON_OR_NULL` for tc programs (Linux 5.1+): it must be
 /// NULL-checked before `bpf_sk_fullsock`, whose result (`PTR_TO_SOCKET_OR_NULL`) must be checked
 /// again before `bpf_sock->mark` (read from `sk->sk_mark`) may be loaded. No reference is taken, so
-/// nothing to release. Forwarded packets (hotspot) have no socket; request/time-wait minisockets
-/// (SYN-ACK, TIME_WAIT ACK/RST) are not full sockets: both give 0 and only skb->mark counts.
+/// nothing to release. Forwarded packets (hotspot / USB tethering) have no socket; request/time-wait
+/// minisockets (SYN-ACK, TIME_WAIT ACK/RST) are not full sockets (only skb->mark counts for them).
 /// Locally generated TCP and UDP (connected or not: ip_make_skb / skb_set_owner_w) carry their
-/// full socket here.
+/// full socket here. Read before `bpf_skb_change_head` (raw-IP), which invalidates skb pointers.
 #[inline(always)]
-fn socket_mark(ctx: &TcContext) -> u32 {
+fn socket_mark(ctx: &TcContext) -> Option<u32> {
     let sk = unsafe { (*skb(ctx)).__bindgen_anon_2.sk };
     if sk.is_null() {
-        return 0;
+        return None;
     }
     let full = unsafe { bpf_sk_fullsock(sk) };
     if full.is_null() {
-        return 0;
+        return Some(0);
     }
-    unsafe { (*full).mark }
+    Some(unsafe { (*full).mark })
 }
 
 /// Egress decision shared by both uplink programs. Returns true when the packet should be steered.
@@ -214,7 +216,19 @@ fn should_steer(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
         count(stat::BYPASS_MARK);
         return false;
     }
-    if socket_mark(ctx) & guard != 0 {
+    // A forwarded packet (hotspot / USB-tethered client after MASQUERADE) came in on another
+    // interface and has no socket; the phone's own packets have ingress_ifindex 0 and their
+    // socket. Shared devices are not taken in eBPF mode (they go direct, as documented):
+    // steering them would hand the core packets with no local socket behind them.
+    if unsafe { (*skb(ctx)).ingress_ifindex } != 0 {
+        count(stat::BYPASS_FORWARDED);
+        return false;
+    }
+    let Some(sk_mark) = socket_mark(ctx) else {
+        count(stat::BYPASS_FORWARDED);
+        return false;
+    };
+    if sk_mark & guard != 0 {
         count(stat::BYPASS_MARK);
         count(stat::BYPASS_SK_MARK);
         return false;
