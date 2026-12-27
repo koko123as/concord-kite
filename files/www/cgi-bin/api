@@ -24,9 +24,11 @@ T=$(token)
 [ -n "$T" ] && [ "$HTTP_X_TOKEN" = "$T" ] || { sleep 1; fail "需要密码（token）" '401 Unauthorized'; }
 
 # ---- request ----
-qs() {   # value of query parameter $1, url-decoded
-  _v=$(printf '%s' "$QUERY_STRING" | tr '&' '\n' | awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}')
-  [ -n "$_v" ] && "$BB" httpd -d "$_v" 2>/dev/null
+qs() {   # value of query parameter $1, url-decoded (fix21: split in the shell, decode only when needed)
+  _v=; _ifs=$IFS; IFS='&'; set -f
+  for _kv in $QUERY_STRING; do case "$_kv" in "$1="*) _v=${_kv#*=}; break ;; esac; done
+  IFS=$_ifs; set +f
+  case "$_v" in '') ;; *[%+]*) "$BB" httpd -d "$_v" 2>/dev/null ;; *) printf '%s\n' "$_v" ;; esac
 }
 body() {
   if [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt 0 ] 2>/dev/null; then
@@ -48,7 +50,7 @@ lock() {
 LOCKED=
 trap 'rm -f "$RUN"/api.$$.*; [ -n "$LOCKED" ] && rm -rf "$RUN/api.lock"' EXIT
 
-running() { [ "$(sh "$S/concord.sh" status)" != stopped ]; }
+running() { alive "$RUN/concord.pid" concord > /dev/null; }
 
 # run profiles.sh (stdin from $RUN/api.$$.in when given); output in $PO, error -> fail response
 PO=; PIN=
@@ -93,13 +95,14 @@ ini_set() {   # key value (value already validated)
 
 case "$A" in
   status)
-    st=$(sh "$S/concord.sh" status)
-    r=false; pid=0; case "$st" in running*) r=true; pid=${st##* } ;; esac
+    r=false; pid=$(alive "$RUN/concord.pid" concord) && r=true
+    wd=stopped; _w=$(alive "$RUN/watchdog.pid" watchdog) && wd="running pid $_w"
+    up=stopped; _u=$(alive "$RUN/updater.pid" updater) && up="running pid $_u"
     cur=$(current_id); mode=legacy; name=
     [ -n "$cur" ] && { mode=$(meta_get "$cur" mode); name=$(meta_get "$cur" name); }
-    ver=$(awk -F= '$1=="version"{print $2}' /data/adb/modules/concord_tproxy/module.prop 2>/dev/null)
+    ver=; while IFS= read -r _l; do case "$_l" in version=*) ver=${_l#version=}; break ;; esac; done < /data/adb/modules/concord_tproxy/module.prop 2>/dev/null
     le=; [ -s "$RUN/last_error" ] && le=$(redact < "$RUN/last_error" | head -c 500)
-    json '200 OK' "{\"running\":$r,\"pid\":${pid:-0},\"version\":$(json_str "$ver"),\"controllerPort\":$CONTROLLER_PORT,\"current\":$(json_str "$cur"),\"currentName\":$(json_str "$name"),\"mode\":$(json_str "$mode"),\"lastError\":$(json_str "$le"),\"dnsHijack\":$(json_str "$DNS_HIJACK"),\"watchdog\":$(json_str "$(sh "$S/watchdog.sh" status)"),\"updater\":$(json_str "$(sh "$S/updater.sh" status)")}"
+    json '200 OK' "{\"running\":$r,\"pid\":${pid:-0},\"version\":$(json_str "$ver"),\"controllerPort\":$CONTROLLER_PORT,\"current\":$(json_str "$cur"),\"currentName\":$(json_str "$name"),\"mode\":$(json_str "$mode"),\"lastError\":$(json_str "$le"),\"dnsHijack\":$(json_str "$DNS_HIJACK"),\"watchdog\":$(json_str "$wd"),\"updater\":$(json_str "$up")}"
     ;;
 
   core)
@@ -269,19 +272,25 @@ case "$A" in
       [ -n "$subdns" ] && extra="$extra,$(apply_json)"
       ok "$extra"
     fi
-    printf '{"editable":{' > "$RUN/api.$$.set.json"; first=1
-    for k in $SET_KEYS; do [ $first = 1 ] || printf ',' >> "$RUN/api.$$.set.json"; first=0
-      printf '"%s":%s' "$k" "$(json_str "$(ini_get_d "$k")")" >> "$RUN/api.$$.set.json"; done
-    printf '},"readonly":{' >> "$RUN/api.$$.set.json"; first=1
-    for k in $RO_KEYS; do [ $first = 1 ] || printf ',' >> "$RUN/api.$$.set.json"; first=0
-      printf '"%s":%s' "$k" "$(json_str "$(ini_get "$k")")" >> "$RUN/api.$$.set.json"; done
-    printf '}}' >> "$RUN/api.$$.set.json"
-    json '200 OK' "$(cat "$RUN/api.$$.set.json")"
+    # fix21: one awk instead of two per key
+    json '200 OK' "$(awk -F= -v keys="$SET_KEYS" -v ro="$RO_KEYS" -v defs="$DEFAULTS" '
+      function esc(s,   o, c, i, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c == "\t") o = o "\\t"; else if (c !~ /[[:cntrl:]]/) o = o c } return o }
+      { k=$1; if (k in val) next; v=$0; sub(/^[^=]*=/,"",v); sub(/\r$/,"",v); gsub(/^"|"$/,"",v); val[k]=v }
+      function obj(list, usedef,   n, a, i, k, v, o) { n=split(list,a," "); o=""
+        for (i=1;i<=n;i++) { k=a[i]; v=(k in val)?val[k]:((usedef && (k in dv))?dv[k]:""); o=o (i>1?",":"") "\"" k "\":\"" esc(v) "\"" }
+        return o }
+      END { n=split(defs,d," "); for (i=1;i<=n;i++) { p=index(d[i],"="); dv[substr(d[i],1,p-1)]=substr(d[i],p+1) }
+        printf "{\"editable\":{%s},\"readonly\":{%s}}", obj(keys,1), obj(ro,0) }' "$DIR/settings.ini")"
     ;;
 
   apps)
     # installed apps: package, uid (user 0), system flag; from packages.list + pm for the flag
-    pm list packages -s 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$RUN/api.$$.sys"
+    # fix21: `pm` starts a JVM (about a second); cache its answer until packages.list changes
+    _sp=$RUN/syspkgs
+    if [ ! -s "$_sp" ] || [ /data/system/packages.list -nt "$_sp" ]; then
+      pm list packages -s 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$_sp.tmp" && [ -s "$_sp.tmp" ] && mv -f "$_sp.tmp" "$_sp" || rm -f "$_sp.tmp"
+    fi
+    cp -f "$_sp" "$RUN/api.$$.sys" 2>/dev/null || : > "$RUN/api.$$.sys"
     awk 'NR==FNR{sys[$1]=1; next}
       $1 ~ /^[A-Za-z0-9._]+$/ && $2 ~ /^[0-9]+$/ {
         printf "%s{\"p\":\"%s\",\"u\":%s,\"s\":%d}", (n++ ? "," : ""), $1, $2, ($1 in sys)
@@ -289,11 +298,11 @@ case "$A" in
     _a=$(cat "$RUN/api.$$.apps"); rm -f "$RUN/api.$$.sys" "$RUN/api.$$.apps"
     # fix16: icon cache housekeeping: drop uninstalled apps, anything older than 7 days
     # (re-extracted on next view, so app updates show up) and keep the folder under 8 MB
-    if [ -d "$RUN/icons" ]; then
-      for _f in "$RUN"/icons/*; do
-        [ -e "$_f" ] || continue; _p=${_f##*/}; _p=${_p%.none}; _p=${_p%.png}
-        grep -q "^$_p " /data/system/packages.list 2>/dev/null || rm -f "$_f"
-      done
+    # (fix21: at most every 6 hours, and one awk instead of a grep per icon)
+    if [ -d "$RUN/icons" ] && [ -z "$(find "$RUN/icons.stamp" -mmin -360 2>/dev/null)" ]; then
+      touch "$RUN/icons.stamp"
+      ls "$RUN/icons" 2>/dev/null | awk 'NR==FNR{ok[$1]=1; next} { p=$0; sub(/\.(png|none)$/,"",p); if (!(p in ok)) print }' /data/system/packages.list - \
+        | while IFS= read -r _f; do rm -f "$RUN/icons/$_f"; done
       find "$RUN/icons" -type f -mtime +7 -exec rm -f {} + 2>/dev/null
       while [ "$(du -sk "$RUN/icons" 2>/dev/null | cut -f1)" -gt 8192 ]; do
         _o=$(ls -tr "$RUN/icons" | head -n 1); [ -n "$_o" ] || break; rm -f "$RUN/icons/$_o"

@@ -27,7 +27,7 @@ find_bb() {
 }
 BB=${BB:-$(find_bb)}
 
-token() { cat "$TOKEN_FILE" 2>/dev/null; }
+token() { _tk=; [ -r "$TOKEN_FILE" ] || return 0; IFS= read -r _tk < "$TOKEN_FILE" || [ -n "$_tk" ]; printf '%s' "$_tk"; }
 
 # Random hex token (32 chars) from /dev/urandom
 new_token() {
@@ -40,12 +40,16 @@ core_routing_mark() { echo $(( ROUTING_MARK | 0x20000 )); }
 # ---------- JSON ----------
 # json_str "text" -> "escaped"
 json_str() {
-  printf '%s' "$1" | awk 'BEGIN{ORS=""; printf "\""}
-    { if (NR>1) printf "\\n"
-      s=$0; gsub(/\\/,"\\\\",s); gsub(/"/,"\\\"",s); gsub(/\t/,"\\t",s); gsub(/\r/,"",s)
-      gsub(/[[:cntrl:]]/,"",s)
-      printf "%s", s }
-    END{printf "\""}'
+  # fix21: plain strings (no quote, backslash or control chars) need no awk
+  case "$1" in
+    *[\"\\]*|*[[:cntrl:]]*) ;;
+    *) printf '"%s"' "$1"; return 0 ;;
+  esac
+  # (busybox awk turns "\\\"" in a gsub replacement into a bare quote, so escape char by char)
+  printf '%s' "$1" | awk 'function esc(s,   o, c, i, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c == "\t") o = o "\\t"; else if (c !~ /[[:cntrl:]]/) o = o c } return o }
+    BEGIN { ORS = ""; printf "\"" }
+    { if (NR > 1) printf "\\n"; sub(/\r$/, ""); printf "%s", esc($0) }
+    END { printf "\"" }'
 }
 
 # Strip the subscription address and our token from text before it is logged or shown
@@ -132,6 +136,8 @@ take_lock() {
 drop_lock() { rm -rf "$RUN/api.lock"; }
 
 current_id() { _c=$(cat "$PROF/current" 2>/dev/null); [ -n "$_c" ] && [ -d "$PROF/$_c" ] && echo "$_c"; }
+# fix21: pid of a live process from a pid file whose cmdline contains $2 (no extra sh)
+alive() { [ -f "$1" ] || return 1; _ap=; IFS= read -r _ap < "$1"; [ -n "$_ap" ] && [ -d "/proc/$_ap" ] && grep -q "$2" "/proc/$_ap/cmdline" 2>/dev/null && echo "$_ap"; }
 valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
 
 # override option (LOG_LEVEL / IPV6 / SNIFFER)

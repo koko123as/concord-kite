@@ -166,23 +166,25 @@ check_mode() { case "$1" in full|nodes) ;; *) err "模式只能是 full 或 node
 
 numv() { _n=$(printf '%s' "$1" | tr -cd 0-9); echo "${_n:-0}"; }
 
-json_profile() {   # $1 id
-  _d=$PROF/$1
-  _ui=$(meta_get "$1" userinfo)
-  num() { printf '%s' "$_ui" | tr ';' '\n' | awk -F= -v k="$1" '{gsub(/ /,"")} $1==k{print $2+0; f=1} END{if(!f) print 0}'; }
+json_profile() {   # $1 id ; fix21: one awk per profile instead of ~15 processes
+  _d=$PROF/$1; _m=$_d/meta; [ -f "$_m" ] || _m=/dev/null
   _has=false; [ -s "$_d/config.yaml" ] && _has=true
-  _cur=false; [ "$(current_id)" = "$1" ] && _cur=true
+  [ -n "${_curid+x}" ] || _curid=$(current_id)
+  _cur=false; [ "$_curid" = "$1" ] && _cur=true
   _nr=0; [ -s "$_d/rules" ] && _nr=$(grep -cv '^[[:space:]]*$' "$_d/rules")
   _sc=none; [ -s "$_d/script.js" ] && _sc=local; [ -s "$_d/script_url" ] && _sc=remote
-  printf '{"id":"%s","name":%s,"type":"%s","mode":"%s","updated":%s,"interval":%s,"current":%s,"hasConfig":%s,"rules":%s,"script":"%s",' \
-    "$1" "$(json_str "$(meta_get "$1" name)")" "$(meta_get "$1" type)" "$(meta_get "$1" mode)" \
-    "$(numv "$(meta_get "$1" updated)")" "$(numv "$(meta_get "$1" interval)")" \
-    "$_cur" "$_has" "$_nr" "$_sc"
-  if [ -n "$_ui" ]; then
-    printf '"userinfo":{"upload":%s,"download":%s,"total":%s,"expire":%s}}' "$(num upload)" "$(num download)" "$(num total)" "$(num expire)"
-  else
-    printf '"userinfo":null}'
-  fi
+  awk -v id="$1" -v cur="$_cur" -v has="$_has" -v nr="$_nr" -v sc="$_sc" '
+    function esc(s,   o, c, i, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c == "\t") o = o "\\t"; else if (c !~ /[[:cntrl:]]/) o = o c } return o }
+    function digits(s) { gsub(/[^0-9]/,"",s); return s == "" ? "0" : s }
+    { p=index($0,"="); if (!p) next; k=substr($0,1,p-1); if (!(k in m)) m[k]=substr($0,p+1) }
+    END {
+      printf "{\"id\":\"%s\",\"name\":\"%s\",\"type\":\"%s\",\"mode\":\"%s\",\"updated\":%s,\"interval\":%s,\"current\":%s,\"hasConfig\":%s,\"rules\":%s,\"script\":\"%s\",",
+        id, esc(m["name"]), esc(m["type"]), esc(m["mode"]), digits(m["updated"]), digits(m["interval"]), cur, has, nr, sc
+      if (m["userinfo"] == "") { printf "\"userinfo\":null}"; exit }
+      n=split(m["userinfo"],a,";")
+      for (i=1;i<=n;i++) { q=a[i]; gsub(/ /,"",q); e=index(q,"="); if (!e) continue; kk=substr(q,1,e-1); if (!(kk in u)) u[kk]=substr(q,e+1) }
+      printf "\"userinfo\":{\"upload\":%s,\"download\":%s,\"total\":%s,\"expire\":%s}}", digits(u["upload"]), digits(u["download"]), digits(u["total"]), digits(u["expire"])
+    }' "$_m"
 }
 
 order() { [ -f "$PROF/order" ] && cat "$PROF/order"; for d in "$PROF"/*/; do [ -d "$d" ] && basename "$d"; done; }
