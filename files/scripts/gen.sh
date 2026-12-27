@@ -132,9 +132,26 @@ SRC=
 case "$MODE" in
   legacy)
     if grep -q '__SUB_URL__' "$DIR/profile.yaml"; then
-      [ -n "$SUB_URL" ] || fail "SUB_URL is empty in settings.ini and there is no profile (add one in the panel)"
-      esc=$(printf '%s' "$SUB_URL" | sed -e 's/[\\&#]/\\&/g')
-      sed "s#__SUB_URL__#$esc#" "$DIR/profile.yaml" > "$W/base"
+      if [ -n "$SUB_URL" ]; then
+        esc=$(printf '%s' "$SUB_URL" | sed -e 's/[\\&#]/\\&/g')
+        sed "s#__SUB_URL__#$esc#" "$DIR/profile.yaml" > "$W/base"
+      else
+        # fix22: first install, nothing to proxy yet. Start the core DIRECT-only so the panel
+        # (which needs the controller) can be set up and a profile added; that profile then
+        # hot-reloads over this one.
+        awk "$AWK_TOP"'
+          function flush() { if (g != "") { printf "%s", g; if (!hp) print "    proxies: [DIRECT]" } g = ""; hp = 0 }
+          { k = topkey($0) }
+          k != "" { flush(); inpp = (k == "proxy-providers"); ing = (k == "proxy-groups") }
+          inpp { next }
+          ing && /^  - / { flush() }
+          ing && /^    use:/ { next }
+          ing && /^    proxies:/ { hp = 1 }
+          ing && k == "" { g = g $0 "\n"; next }
+          { print }
+          END { flush() }' "$DIR/profile.yaml" > "$W/base"
+        echo "WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效" >&2
+      fi
     else
       clean "$DIR/profile.yaml" > "$W/base"
     fi
