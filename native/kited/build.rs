@@ -13,7 +13,10 @@ fn main() {
     gen_defaults(&manifest);
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("kited.bpf.o");
     if let Err(e) = fs::copy(&obj, &out) {
-        panic!("eBPF object {} not found ({e}); build it first: cargo xtask build-kited (or set KITED_BPF_OBJ)", obj.display());
+        panic!(
+            "eBPF object {} not found ({e}); build it first: cargo xtask build-kited (or set KITED_BPF_OBJ)",
+            obj.display()
+        );
     }
 }
 
