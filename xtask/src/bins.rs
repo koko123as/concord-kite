@@ -122,13 +122,14 @@ mod tests {
     fn parses_the_lock_file() {
         let pins = parse(&fs::read_to_string(repo().join("tools/bins.lock")).unwrap());
         let names: Vec<&str> = pins.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["concord", "qjs", "curl"]);
+        // (the concord core is built from source: tools/core.lock, cargo xtask build-core)
+        assert_eq!(names, ["qjs", "curl"]);
         for p in &pins {
             assert!(p.url.starts_with("https://"), "{}", p.url);
             assert_eq!(p.dl_sha.len(), 64);
             assert_eq!(p.file_sha.len(), 64);
         }
-        assert_eq!(pins[2].member, "curl");
+        assert_eq!(pins[1].member, "curl");
         assert_eq!(pins[0].member, "raw");
     }
 

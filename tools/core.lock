@@ -1,0 +1,9 @@
+# The concord core the module ships: built from this upstream commit with native/core-patches/*.patch
+# applied and the eBPF data plane (native/core-ebpf) linked in, by `cargo xtask build-core`.
+# Bump: change commit (and version), run `cargo xtask build-core --prepare`; a patch that no longer
+# applies is named with git apply's reason (rebase it, see native/core-patches/README.md).
+repo=https://github.com/concord-net/concord.git
+# main @ 2026-12-25 "refactor(engine): save a host's profile as it was given" (43 commits after v0.1.1+3)
+commit=7305c410cbba7d09e75aef7f9e74c8cf85f375c3
+# what the core and the panel report (files/bin/concord.tag)
+version=v0.1.1+3-main.7305c41

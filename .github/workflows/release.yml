@@ -81,7 +81,7 @@ jobs:
         run: |
           BIN=target/aarch64-unknown-linux-musl/release/kited-ebpf
           llvm-strip "$BIN" || strip "$BIN"
-          file "$BIN" | tee /dev/stderr | grep -q 'statically linked'
+          file "$BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           "$BIN" version
           "$BIN" --help | grep -q 'steer-mark'
           mkdir -p dist
@@ -94,6 +94,74 @@ jobs:
           path: |
             native/kited/dist/kited
             native/kited/dist/kited.sha256
+          if-no-files-found: error
+
+  # the concord core, built from source: tools/core.lock (upstream commit) + native/core-patches,
+  # static aarch64 musl, cross-compiled the way upstream's release workflow does it (musl-cross
+  # gcc/g++ for the C/C++ parts such as BoringSSL), no Go (the optional Tailscale library is skipped)
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      # cross-tools/musl-cross 20261001, the toolchain and checksum upstream's release.yaml pins
+      MUSL_CROSS_SHA256: 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake clang libclang-dev file
+          rustup toolchain install stable --profile minimal
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tools.tar.xz "https://github.com/cross-tools/musl-cross/releases/download/20261001/$TARGET.tar.xz"
+          echo "$MUSL_CROSS_SHA256  tools.tar.xz" | sha256sum -c -
+          tar -xf tools.tar.xz
+          echo "$PWD/$TARGET/bin" >> "$GITHUB_PATH"
+          key=${TARGET//-/_}
+          {
+            echo "CC_$key=$TARGET-gcc"
+            echo "CXX_$key=$TARGET-g++"
+            echo "AR_$key=$TARGET-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
+            echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
+          } >> "$GITHUB_ENV"
+
+      - name: Upstream source and patches
+        run: |
+          cargo +stable xtask build-core --prepare
+          # the toolchain upstream's rust-toolchain.toml names, with only the target the module needs
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' target/core-src/rust-toolchain.toml)
+          echo "upstream toolchain: $ch"
+          rustup toolchain install "$ch" --profile minimal --target "$TARGET"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/core-src/target
+          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch') }}
+          restore-keys: core-
+
+      - name: Build the core (static aarch64 musl)
+        env:
+          OUT: dist-core
+        run: |
+          cargo +stable xtask build-core
+          file dist-core/concord | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+          (cd dist-core && sha256sum concord | tee concord.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-arm64
+          path: |
+            dist-core/concord
+            dist-core/concord.sha256
           if-no-files-found: error
 
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl, std + libc only
@@ -145,7 +213,7 @@ jobs:
         run: |
           cargo +stable build --release --target aarch64-unknown-linux-musl
           BIN=target/aarch64-unknown-linux-musl/release/concordd
-          file "$BIN" | tee /dev/stderr | grep -q 'statically linked'
+          file "$BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           "$BIN" version
           mkdir -p dist
           cp "$BIN" dist/concordd
@@ -189,7 +257,7 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: [kited, concordd, panel]
+    needs: [core, kited, concordd, panel]
     # arm64 like the phone: the pinned qjs / curl / concord and the daemon run natively in the tests
     runs-on: ubuntu-24.04-arm
     steps:
@@ -204,6 +272,10 @@ jobs:
           path: dist-concordd
       - uses: actions/download-artifact@v4
         with:
+          name: core-arm64
+          path: dist-core
+      - uses: actions/download-artifact@v4
+        with:
           name: panel-ui
           path: files/run/ui
       - uses: actions/setup-node@v4
@@ -213,14 +285,16 @@ jobs:
         run: |
           (cd dist-kited && sha256sum -c kited.sha256)
           (cd dist-concordd && sha256sum -c concordd.sha256)
+          (cd dist-core && sha256sum -c concord.sha256)
           cp dist-kited/kited files/bin/kited
           cp dist-concordd/concordd files/bin/concordd
+          cp dist-core/concord files/bin/concord
           # artifacts do not keep the exec bit; the tests run concordd from here
-          chmod 755 files/bin/kited files/bin/concordd
-          rm -rf dist-kited dist-concordd
+          chmod 755 files/bin/kited files/bin/concordd files/bin/concord
+          rm -rf dist-kited dist-concordd dist-core
       - name: Install toolchain (cargo xtask, integration tests)
         run: rustup toolchain install stable --profile minimal
-      - name: Third-party binaries (pinned versions, sha256 checked)
+      - name: Third-party binaries (pinned versions, sha256 checked; the core comes from the core job)
         run: cargo +stable xtask fetch-bins
       - name: Test tools
         run: |

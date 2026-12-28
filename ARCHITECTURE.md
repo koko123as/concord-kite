@@ -13,7 +13,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
 - `bin/kited`（Rust，`native/kited`）是唯一的数据面：tc eBPF + `bpf_sk_assign`。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；concordd 的 `rules.rs`（原 `scripts/ebpf-rules.sh`）只维护 eBPF 配套的 ip / ip6tables 规则。
-- 核心（concord，mihomo 系）是第三方二进制，按 `tools/bins.lock` 固定版本下载，本仓库不修改它。
+- 核心（concord，mihomo 系，GPL-3.0-or-later）从源码构建：上游 concord-net/concord 在 `tools/core.lock` 固定的提交，打上 `native/core-patches/*.patch`，`cargo xtask build-core` 编成静态 aarch64 musl（不用 Go：可选的 Tailscale 库不编，静态核心也加载不了它）。
 - concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
 
 ## 迁移状态（Shell → Rust）
@@ -70,7 +70,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
 - `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端），共用部分在 `tests/common/`（计数与断言、多调用桩 `concord-stub`、网络对端替身、测试 APK、YAML 比较）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
-- `tools/`：只有 `bins.lock`（第三方二进制的固定版本清单）。
+- `tools/`：`bins.lock`（下载的第三方二进制 qjs / curl 的固定版本清单）、`core.lock`（核心的上游仓库、固定提交、版本名）。
+- `native/core-patches/`：对核心的补丁集（`cargo xtask build-core` 按文件名顺序 `git apply`），`README.md` 写怎样改补丁、怎样升级上游提交。
 - `xtask/`：构建与 CI 编排（`cargo xtask build-panel` / `fetch-bins` / `build-kited` / `stackcheck`，见上「开发与 CI 工具」），只在开发机和 CI 上用。
 
 设备（布局自 r8 起不变，本轮不迁移）：
@@ -87,7 +88,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 数据 | 事实源 | 说明 |
 |---|---|---|
 | 模块版本 | `module.prop`（`version` / `versionCode`）+ `update.json` | 发版时一起改，CI 校验 tag 一致 |
-| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本来自 `tools/bins.lock`；`concordd update core` 替换时写，回滚时恢复 `.bak` |
+| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本是 `tools/core.lock` 的 `version`（`build-core` 和静态检查核对两者一致）；`concordd update core` 替换时写，回滚时恢复 `.bak` |
 | 模块更新来源 | `module.prop` 的 `updateJson`（缺省 main 分支的 `update.json`） | `zipUrl` 与 `zipUrl.sha256` 一起下载核对；测试用 `UPDATE_JSON` 覆盖 |
 | 核心更新来源 | GitHub Release `concord-net/concord`（aarch64 musl 资产 + `SHA256SUMS`） | 测试用 `CORE_REPO` / `CORE_ASSET_RE` / `CONCORD_GITHUB_API` 覆盖 |
 | 更新走哪条路 | `settings.ini` 的 `UPDATE_VIA_CORE`（默认 0） | 1 且核心运行时经核心入站 `127.0.0.1:PROBE_PORT`，否则直连（DoH 回退） |
@@ -169,7 +170,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## 构建与发布
 
-- `.github/workflows/release.yml`：kited 任务 `cargo xtask build-kited` + `cargo xtask stackcheck` + 单元测试，concordd 任务构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试，另跑 xtask 的 fmt / clippy / 单元测试），面板任务 `cargo xtask build-panel --no-install`；build 任务在 arm64 上 `cargo xtask fetch-bins`、对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r9` / `r9-fixN` tag 才发布。
+- `.github/workflows/release.yml`：core 任务在 x86_64 上交叉编译核心（`cargo xtask build-core --prepare` 取上游固定提交并打补丁，再 `cargo xtask build-core`；C/C++ 部分用与上游 release.yaml 相同的 musl-cross 20261001 工具链，sha256 固定；缓存 cargo registry / git 和 `target/core-src/target`，键为 `tools/core.lock` + 补丁的哈希），产物 `core-arm64` 由 build 任务放进 `files/bin/concord`；kited 任务 `cargo xtask build-kited` + `cargo xtask stackcheck` + 单元测试，concordd 任务构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试，另跑 xtask 的 fmt / clippy / 单元测试），面板任务 `cargo xtask build-panel --no-install`；build 任务在 arm64 上 `cargo xtask fetch-bins`、对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r9` / `r9-fixN` tag 才发布。
 - concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`；测试专用（dev-dependency，不进二进制）：`regex`、`miniz_oxide`。新增依赖要说明理由和 release 体积变化。
 
 ## 模块管理器入口（`module.rs`）
