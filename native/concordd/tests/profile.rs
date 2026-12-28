@@ -154,12 +154,13 @@ fn normalize(t: &str, port: u16) -> String {
 
 #[test]
 fn profile() {
-    need(&["python3", "curl", "cksum"]);
+    need(&["curl", "cksum"]);
     let mut c = Checks::new("profile");
     let t = Tmp::new("profile");
     let f = repo().join("tests/profile");
     let hp = free_port();
-    let _hs = Bg::spawn(Command::new("python3").arg(f.join("server.py")).arg(hp.to_string()).arg(&f));
+    // the subscription server (common/doubles.rs, was tests/profile/server.py)
+    doubles::subscription_server(hp, &f);
     let h = format!("http://127.0.0.1:{hp}");
     assert!(wait_http(&format!("{h}/sub.yaml"), 50), "server did not start");
 

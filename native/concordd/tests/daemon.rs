@@ -97,19 +97,19 @@ fn daemon() {
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
-    // fake core: listens on the TProxy port until killed (the loader stub runs it)
-    write_exec(
+    // fake core: listens on the TProxy port until killed (the loader, concord-stub role
+    // core-loader, records the call and becomes concord-fake-core)
+    stub_with(
         d.join("lib/ld-musl-aarch64.so.1"),
-        &format!("#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\nexec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {tp})); s.listen(); time.sleep(3600)' concord-fake-core\n"),
+        "core-loader",
+        &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
     write(d.join("bin/concord"), "");
     // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
     // that record their calls
+    // that record their calls (concord-stub role daemon-cmd)
     for s in ["ebpf", "service"] {
-        write_exec(
-            t.join(s),
-            &format!("#!/bin/sh\necho \"{s} $* locked=${{CONCORD_LOCKED:-}}\" >> \"{ts}/calls\"\n[ \"$1 $2\" = \"update pb\" ] && {{ echo \"boom https://sub.example.com/x\" >&2; exit 1; }}\necho OK\n"),
-        );
+        stub_with(t.join(s), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", s)]);
     }
     write(&calls, "");
     // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo
@@ -117,10 +117,8 @@ fn daemon() {
     // address in its message. run/Country.mmdb is there, so the automatic Geo update really
     // downloads (and fails)
     mkdirs(t.join("js"));
-    write_exec(
-        d.join("bin/curl"),
-        &format!("#!/bin/sh\nfor a; do U=$a; done\necho \"profile-dl $U\" >> \"{ts}/calls\"\ncase \"$U\" in */a) echo \"proxies: []\" ;; *) echo \"curl: (22) boom https://sub.example.com/x\" >&2; exit 22 ;; esac\n"),
-    );
+    // (concord-stub role daemon-dl; its settings travel with the copy the profile worker runs)
+    stub_with(d.join("bin/curl"), "daemon-dl", &[("STUB_DIR", &ts)]);
     write(d.join("run/Country.mmdb"), "country v1");
     let mut m = Dm {
         t: t.clone(),
@@ -317,77 +315,45 @@ fn daemon() {
 
     // ---- time limits: nothing a script does can hold a panel request or the state lock forever
     // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app
-    // icons straight from the APK (no BB, no icon cache: tests/apk/mkapk.py), proxy-group icons
+    // icons straight from the APK (no BB, no icon cache: common/apk.rs), proxy-group icons
     let apk = t.join("apk");
-    let o = run(Command::new("python3").arg(repo.join("tests/apk/mkapk.py")).arg(&apk));
-    if o.rc != 0 {
-        c.bad("mkapk.py");
-    }
+    apk::make(&apk);
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
-    let apks = apk.display();
-    write_exec(
-        t.join("fbin/pm"),
-        &format!("#!/bin/sh\necho \"pm $*\" >> \"{ts}/pm.calls\"\n[ \"$*\" = 'list packages -f' ] && for a in chat video plain; do echo \"package:{apks}/$a.apk=com.example.$a\"; done\nexit 0\n"),
-    );
+    stub_with(t.join("fbin/pm"), "daemon-pm", &[("STUB_DIR", &ts), ("STUB_APKS", &apk.display().to_string())]);
     rm(d.join("run/icons"));
     rm(d.join("run/icons.stamp"));
     rm(d.join("run/pkgapks"));
     // bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour
-    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); anything else is
-    // the host's curl
+    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); a Geo download
+    // never ends (with a background child that keeps the output pipe open); anything else is the
+    // host's curl (concord-stub role daemon-curl)
     let real_curl = which("curl").unwrap();
-    write_exec(
+    stub_with(
         d.join("bin/curl"),
-        &format!(
-            r#"#!/bin/sh
-U=; prev=; out=; cfg=
-for a; do case "$a" in *update.json|*update.json.sha256|*/releases*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; [ "$prev" = -K ] && cfg=$a; prev=$a; done
-# a Geo download that never ends, with a background child that keeps the output pipe open
-case "$*" in *country-lite.mmdb*) ( sleep 1001 ) & sleep 1001 ;; esac
-[ -n "$U" ] || exec "{rc}" "$@"
-echo "curl $*" >> "{ts}/curl.calls"; [ -n "$cfg" ] && cat "$cfg" >> "{ts}/curl.calls"
-case "$(cat "{ts}/gh.mode" 2>/dev/null)" in
-  hang) ( sleep 1002 ) & sleep 1002 ;;
-  t28) echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28 ;;
-  dns) echo "curl: (6) Could not resolve host: api.github.com" >&2; exit 6 ;;
-esac
-case "$U" in
-  *update.json) echo '{{"version":"v2","versionCode":100,"zipUrl":"https://x.invalid/m.zip"}}' > "$out" ;;
-  *) echo '[{{"tag_name":"v9.9.9","prerelease":false,"assets":[{{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}}]}}]' > "$out" ;;
-esac
-"#,
-            rc = real_curl.display()
-        ),
+        "daemon-curl",
+        &[("STUB_DIR", &ts), ("STUB_REAL_CURL", &real_curl.display().to_string())],
     );
     write(t.join("gh.mode"), "hang\n");
     write(d.join("bin/concord.tag"), "v0.1.1\n");
     // a fake core that ignores SIGTERM (only SIGKILL ends it)
-    write_exec(
+    stub_with(
         d.join("lib/ld-musl-aarch64.so.1"),
-        &format!("#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\nexec python3 -c 'import signal,socket,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {tp})); s.listen(); time.sleep(3600)' concord-fake-core\n"),
+        "core-loader",
+        &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string()), ("STUB_IGNORE_TERM", "1")],
     );
     // scripts that never end, each with a background child that keeps the output pipe open
-    let b = concordd();
-    let bs = b.display();
-    let ds = d.display();
-    write_exec(
+    // (concord-stub role daemon-service: diag hangs, stop hangs with $T/stop.hang, start / stop
+    // drive the daemon's own core control)
+    stub_with(
         t.join("service"),
-        &format!(
-            r#"#!/bin/sh
-echo "service $* locked=${{CONCORD_LOCKED:-}}" >> "{ts}/calls"
-case "$1" in
-  diag) ( sleep 1003 ) & sleep 1003 ;;
-  stop) [ -f "{ts}/stop.hang" ] && {{ ( sleep 1004 ) & sleep 1004; }}
-        "{bs}" ctl core-stop; rm -f "{ds}/run/concord.pid"; echo 'core stopped' ;;
-  start) "{bs}" ctl core-start '' ;;
-  status) echo stopped ;;
-  apply) echo 'OK 已热重载' ;;
-esac
-exit 0
-"#
-        ),
+        "daemon-service",
+        &[
+            ("STUB_DIR", &ts),
+            ("STUB_DATA", &d.display().to_string()),
+            ("STUB_CONCORDD", &concordd().display().to_string()),
+        ],
     );
     // the automatic Geo update is not due after the restart: only the panel's request meets the
     // hung download
@@ -582,13 +548,10 @@ exit 0
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 2 2\"><rect width=\"2\" height=\"2\"/></svg>",
     );
     let hp = free_port();
-    let mut hs = Bg::spawn(
-        Command::new("python3").args(["-m", "http.server", &hp.to_string(), "--bind", "127.0.0.1"]).current_dir(&www),
-    );
-    sleep(1.0);
+    let hs = http::static_files(hp, &www);
     // bin/gidrun records that a download ran as the core's gid (concordd fetch::icon, no script)
-    write_exec(d.join("bin/gidrun"), &format!("#!/bin/sh\n[ \"$1\" = /system/bin/true ] && exit 0\necho \"gidrun $*\" >> \"{ts}/gidrun.calls\"\nexec \"$@\"\n"));
     let gc = t.join("gidrun.calls");
+    stub_with(d.join("bin/gidrun"), "gidrun", &[("STUB_GIDRUN_LOG", &gc.display().to_string())]);
     write(&gc, "");
     let (code, body) = m.api("GET", &format!("a=groupicon&u=http://127.0.0.1:{hp}/icon.png"));
     c.check(
@@ -604,7 +567,8 @@ exit 0
     c.check(!exists(d.join("scripts/fetchicon.sh")), "groupicon: no fetchicon.sh needed", "fetchicon.sh present");
     // while the core runs the first try is as root (through the TProxy rules, i.e. the core)
     copy(www.join("icon.png"), www.join("icon2.png"));
-    let fc = Bg::spawn(Command::new("python3").args(["-c", "import time; time.sleep(600)", "concord-fake-icon-core"]));
+    stub_with(t.join("concord-fake-icon-core"), "sleep", &[]);
+    let fc = Bg::spawn(Command::new(t.join("concord-fake-icon-core")).arg("600"));
     write(d.join("run/concord.pid"), format!("{}\n", fc.pid()));
     write(&gc, "");
     sleep(0.3);
@@ -637,8 +601,7 @@ exit 0
         "groupicon: SVG served sandboxed",
         format!("groupicon svg: {h}"),
     );
-    hs.0.kill().ok();
-    hs.wait();
+    drop(hs);
     let (code, _) = m.api("GET", &format!("a=groupicon&u=http://127.0.0.1:{hp}/icon.png"));
     c.check(code == "200", "groupicon: served from the cache (source gone)", format!("groupicon cache: {code}"));
     let t0 = Instant::now();
@@ -711,30 +674,34 @@ exit 0
         format!("exitip stopped: {code} {body}"),
     );
     m.api("POST", "a=core&op=start");
-    write(
-        t.join("probe.py"),
-        r#"import socket, sys, base64
-port, mode = int(sys.argv[1]), sys.argv[2]
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
-want = "Basic " + base64.b64encode(b"probe:tok").decode()
-while True:
-    c, _ = s.accept(); req = c.recv(4096).decode("latin1")
-    open(sys.argv[3], "a").write(req.split("\r\n")[0] + "\n")
-    if want not in req:
-        c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
-    elif mode == "down":
-        c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed")
-    elif req.startswith("GET http://ip-api.com/json/"):
-        b = b'{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}'
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
-    else:
-        c.sendall(b"HTTP/1.1 404 Not Found\r\n\r\n")
-    c.close()
-"#,
-    );
+    // the core's probe listener (was probe.py): logs each request line, wants the panel token,
+    // answers the exit lookup ("ok") or fails like a dead node ("down")
     let plog = t.join("probe.log");
-    let probe = |mode: &str| {
-        Bg::spawn(Command::new("python3").arg(t.join("probe.py")).arg(pp.to_string()).arg(mode).arg(&plog))
+    let probe = |mode: &'static str| {
+        let log = plog.clone();
+        let want = format!("Basic {}", b64(b"probe:tok"));
+        http::serve_until_drop(pp, move |mut c| {
+            use std::io::{Read, Write};
+            let mut buf = vec![0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            append(&log, format!("{}\n", req.split("\r\n").next().unwrap_or("")));
+            let ans: Vec<u8> = if !req.contains(&want) {
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec()
+            } else if mode == "down" {
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed".to_vec()
+            } else if req.starts_with("GET http://ip-api.com/json/") {
+                let b = br#"{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}"#;
+                let mut r =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len())
+                        .into_bytes();
+                r.extend_from_slice(b);
+                r
+            } else {
+                b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec()
+            };
+            let _ = c.write_all(&ans);
+        })
     };
     let prb = probe("ok");
     sleep(0.5);

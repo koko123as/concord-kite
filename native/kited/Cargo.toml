@@ -21,7 +21,7 @@ panic = "abort"
 strip = true
 
 # Independent of anything else in the LineCat tree. The eBPF crate (ebpf/) has its own workspace
-# and is built separately for bpfel-unknown-none (see build.sh).
+# and is built separately for bpfel-unknown-none (see `cargo xtask build-kited`, xtask/src/kited.rs).
 [workspace]
 members = [".", "common"]
 exclude = ["ebpf"]

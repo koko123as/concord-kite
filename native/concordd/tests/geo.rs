@@ -13,7 +13,7 @@ fn mkasset(w: &std::path::Path, name: &str, body: &str) {
 
 #[test]
 fn geo() {
-    need(&["python3", "curl"]);
+    need(&["curl"]);
     let mut c = Checks::new("geo");
     let t = Tmp::new("geo");
     let w = t.join("www");
@@ -22,9 +22,7 @@ fn geo() {
     mkasset(&w, "geosite.dat", "geosite v2");
     mkasset(&w, "geoip.dat", "geoip v2");
     let hp = free_port();
-    let _hs = Bg::spawn(
-        Command::new("python3").args(["-m", "http.server", &hp.to_string(), "--bind", "127.0.0.1"]).current_dir(&w),
-    );
+    let _hs = http::static_files(hp, &w);
     assert!(wait_http(&format!("http://127.0.0.1:{hp}/geoip.dat"), 50), "server did not start");
 
     let d = t.join("data");
@@ -37,7 +35,7 @@ fn geo() {
     symlink(which("curl").unwrap(), d.join("bin/curl"));
     // `concordd service` (the core reload after an update): a stub that records its calls
     let stub = t.join("service-stub");
-    write_exec(&stub, &format!("#!/bin/sh\necho \"service $*\" >> \"{}/calls\"\n", t.s()));
+    stub_with(&stub, "record", &[("STUB_DIR", &t.s()), ("STUB_LABEL", "service")]);
     write(d.join("token"), "tok\n");
     let geo = |args: &[&str]| -> Command {
         let mut cmd = Command::new(concordd());

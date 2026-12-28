@@ -1,4 +1,4 @@
-# Third-party binaries the module ships, downloaded at build time (tools/fetch-bins.sh) instead of
+# Third-party binaries the module ships, downloaded at build time (cargo xtask fetch-bins) instead of
 # being committed. One line each: NAME|URL|SHA256 of the download|member (raw = the download
 # itself)|SHA256 of the installed file. Bump a version by changing its line (both hashes).
 # concord core: concord-net/concord release v0.1.1+3 (files/bin/concord.tag must name the same version)

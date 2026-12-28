@@ -139,7 +139,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送与版本后缀相同的标签（`r9`、`r9-fixN`；versionCode `r9`=900、`r9-fixN`=900+N，必须递增）。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），对四个入口脚本做 dash / mksh / busybox 语法检查并用三种 sh 跑入口测试（`tests/entries.sh`），从源码构建面板（`tools/build-panel.sh`，Node 版本固定），在 arm64 上用打包的 concordd 跑 cargo 集成测试（`native/concordd/tests/`：配置生成的金标准用例、订阅、Geo、启停、面板 API 契约、状态锁、设置定义与迁移、数据面、concordd 看守与自动更新、面板包静态检查、headless Chromium 面板端到端），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送与版本后缀相同的标签（`r9`、`r9-fixN`；versionCode `r9`=900、`r9-fixN`=900+N，必须递增）。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 用 `cargo xtask fetch-bins` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），对四个入口脚本做 dash / mksh / busybox 语法检查并用三种 sh 跑入口测试（`tests/entries.sh`），从源码构建面板（`cargo xtask build-panel`，Node 版本固定），在 arm64 上用打包的 concordd 跑 cargo 集成测试（`native/concordd/tests/`：配置生成的金标准用例、订阅、Geo、启停、面板 API 契约、状态锁、设置定义与迁移、数据面、concordd 看守与自动更新、面板包静态检查、headless Chromium 面板端到端），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 

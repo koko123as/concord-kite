@@ -85,7 +85,7 @@ fn lock() {
     // the holder's pid is recorded and passed on: what `concordd ebpf down` (a child of `service
     // stop`) sees (CONCORDD_EBPF_CMD: a stand-in that gets the same arguments)
     let stub = t.join("ebpf-stub");
-    write_exec(&stub, &format!("#!/bin/sh\necho \"locked=$CONCORD_LOCKED holder=$(cat \"$CONCORD_DIR/run/api.lock/pid\")\" > \"{}/child\"\n", t.s()));
+    stub_with(&stub, "lock-child", &[("STUB_DIR", &t.s())]);
     run(svc(&["stop"]).env("CONCORDD_EBPF_CMD", &stub));
     let child = read(t.join("child"));
     let l = Regex::new(r"^locked=([0-9]+) ").unwrap().captures(&child).map(|m| m[1].to_string()).unwrap_or_default();

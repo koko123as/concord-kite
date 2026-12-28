@@ -13,10 +13,22 @@ libc = "0.2"
 # YAML events for the profile generator (gen.rs / yaml.rs); pinned, maintained, YAML 1.2
 saphyr-parser = "=0.5.0"
 
+# the tests' stand-in for the phone's programs (ip, iptables, tc, kited, the sanitize core...), one
+# multi-call binary picked by argv[0]; built with the tests, never shipped (CI copies only
+# concordd into the module)
+[[bin]]
+name = "concord-stub"
+path = "tests/common/stub.rs"
+test = false
+doc = false
+
 [dev-dependencies]
 # integration tests only (tests/*.rs: transcript normalisation, grep-style checks); not in the
 # shipped binary
 regex = { version = "=1.12.2", default-features = false, features = ["std", "unicode-perl"] }
+# deflate for the test APKs and PNGs the tests write (tests/common/apk.rs, was tests/apk/mkapk.py
+# with Python's zlib): pure Rust, maintained (the deflate backend of flate2); not in the binary
+miniz_oxide = "=0.9.1"
 
 [profile.release]
 opt-level = "s"

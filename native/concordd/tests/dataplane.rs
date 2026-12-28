@@ -1,7 +1,9 @@
 //! The data plane (`concordd ebpf` / `concordd apps`, eBPF only since r8-fix29) against golden
 //! output recorded from the old ebpf.sh / ebpf-sup.sh / ebpf-diag.sh / apps.sh, plus targeted
-//! checks. No device and no root: iptables, ip, tc, pidof and bin/kited are stubs that record what
-//! they were asked to do. (Was tests/dataplane.sh.)
+//! checks. No device and no root: iptables, ip, tc, pidof and bin/kited are played by the
+//! multi-call stub (common/stub.rs: symlinks named like the programs) that records what they were
+//! asked to do and answers like the shell stubs the goldens were recorded with. (Was
+//! tests/dataplane.sh.)
 //! The helper netfilter rules (rules.rs, was scripts/ebpf-rules.sh) are covered branch by branch:
 //! STUB_NOISE=1 makes every stub print a line on stdout and stderr (shows which output each caller
 //! drops), STUB_FAIL=ERE makes matching calls fail. UPDATE_GOLDEN=1 rewrites the golden file;
@@ -10,88 +12,6 @@ mod common;
 use common::*;
 use std::path::PathBuf;
 use std::process::Command;
-
-fn kited_stub(t: &str) -> String {
-    format!(
-        r#"#!/bin/sh
-echo "kited $*" >> "{t}/calls"
-case "$1" in
-  probe)
-    rc=${{KITED_PROBE_RC:-0}}
-    if [ "$rc" = 0 ]; then echo '{{"checks":[{{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}}],"ok":true,"version":"0.1.0"}}'
-    else echo '{{"checks":[{{"critical":true,"detail":"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign","name":"bpf_load","ok":false}},{{"critical":true,"detail":"no other ip rule matches","name":"steer_mark_unused","ok":true}}],"ok":false,"version":"0.1.0"}}'; fi
-    exit $rc ;;
-  up)
-    echo "kited-env TZ=${{TZ:-unset}}" >> "{t}/calls"
-    if [ "${{KITED_UP_RC:-0}}" != 0 ]; then
-      echo "{{\"code\":$KITED_UP_RC,\"event\":\"error\",\"message\":\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"}}"
-      exit $KITED_UP_RC
-    fi
-    echo $$ > "{t}/kited.up.pid"
-    trap 'exit 0' TERM
-    n=$(cat "{t}/kited.starts" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "{t}/kited.starts"
-    echo '{{"event":"ready","ifaces":["wlan0"],"missing":[],"pid":'$$'}}'
-    # first start only: extra events, then optionally exit with KITED_EXIT_AFTER
-    if [ "$n" = 1 ]; then
-      [ -f "{t}/kited.events.in" ] && cat "{t}/kited.events.in"
-      if [ -n "${{KITED_EXIT_AFTER:-}}" ]; then sleep 0.3; exit "$KITED_EXIT_AFTER"; fi
-    fi
-    while :; do sleep 1; done ;;
-  down)
-    echo "kited-down-env TZ=${{TZ:-unset}}" >> "{t}/calls"
-    p=$(cat "{t}/kited.up.pid" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "{t}/kited.up.pid"
-    echo '{{"down":true}}' ;;
-  status) echo "kited status stub" ;;
-esac
-"#
-    )
-}
-
-fn ipt_stub(t: &str, c: &str) -> String {
-    format!(
-        r#"#!/bin/sh
-echo "{c} $*" >> "{t}/calls"
-# STUB_NOISE=1: a line on stdout and on stderr for every call (shows which output each caller
-# drops); STUB_FAIL=ERE: calls matching it fail
-[ "${{STUB_NOISE:-0}}" = 1 ] && {{ echo "{c} out: $*"; echo "{c} err: $*" >&2; }}
-if [ -n "${{STUB_FAIL:-}}" ] && printf '%s\n' "{c} $*" | grep -qE -- "$STUB_FAIL"; then echo "{c}: forced failure" >&2; exit 1; fi
-# chains created/deleted, so "-S CHAIN" answers whether one exists
-prev=; for a in "$@"; do
-  case "$prev" in
-    -N) touch "{t}/chains/{c}.$a" ;;
-    -X) rm -f "{t}/chains/{c}.$a" ;;
-    -S) [ -f "{t}/chains/{c}.$a" ] && exit 0 || exit 1 ;;
-  esac
-  prev=$a
-done
-case " $* " in
-  *" -S ") cat "{t}/{c}.S" 2>/dev/null ;;
-  *" -D "*) exit 1 ;;   # nothing to delete (callers loop "while -D")
-esac
-exit 0
-"#
-    )
-}
-
-fn ip_stub(t: &str) -> String {
-    format!(
-        r#"#!/bin/sh
-echo "ip $*" >> "{t}/calls"
-[ "${{STUB_NOISE:-0}}" = 1 ] && {{ echo "ip out: $*"; echo "ip err: $*" >&2; }}
-if [ -n "${{STUB_FAIL:-}}" ] && printf '%s\n' "ip $*" | grep -qE -- "$STUB_FAIL"; then echo "ip: forced failure" >&2; exit 1; fi
-# canned output for a command line: ip.out.<arguments, spaces and slashes as _>
-f="{t}/ip.out.$(echo "$*" | tr ' /' '__')"; [ -f "$f" ] && {{ cat "$f"; exit 0; }}
-case "$*" in
-  "-4 rule show") cat "{t}/ip4.rules" 2>/dev/null ;;
-  "-6 rule show") cat "{t}/ip6.rules" 2>/dev/null ;;
-  *"rule del"*) exit 1 ;;   # nothing to delete (callers loop "while ip rule del")
-  *"route del"*) exit 1 ;;
-  *"route show table"*) t=$(echo "$*" | awk '{{print $NF}}'); cat "{t}/route.$t" 2>/dev/null ;;
-esac
-exit 0
-"#
-    )
-}
 
 struct Dp {
     t: PathBuf,
@@ -118,7 +38,6 @@ impl Dp {
     }
     fn setup(&mut self) {
         let (t, d) = (self.t.clone(), self.d.clone());
-        let ts = self.ts.clone();
         rm(&d);
         rm(t.join("bin"));
         for f in ["calls", "kited.starts", "kited.up.pid"] {
@@ -146,21 +65,16 @@ impl Dp {
         // nothing answers on the controller port (the network-change reset reports "no answer")
         sed_key(&ini, "CONTROLLER_PORT", &self.ctlp.to_string());
         write(d.join("run/gid_ok"), "1\n");
-        // kited stub: probe -> $KITED_PROBE_RC, up -> ready (or $KITED_UP_RC), down -> stop "up"
-        write_exec(d.join("bin/kited"), &kited_stub(&ts));
+        // kited: probe -> $KITED_PROBE_RC, up -> ready (or $KITED_UP_RC; first start: kited.events.in,
+        // then exit $KITED_EXIT_AFTER), down -> stop "up"
+        stub(d.join("bin/kited"));
         mkdirs(t.join("chains"));
-        for c in ["iptables", "ip6tables"] {
-            write_exec(t.join("bin").join(c), &ipt_stub(&ts, c));
+        // iptables / ip6tables: -N / -X / -S CHAIN keep chains/, "-S" prints <name>.S, -D fails;
+        // ip: ip.out.<args> canned answers, ip4.rules / ip6.rules / route.<table>, rule / route
+        // del fail; tc: tc.out.<args>; pidof: names in $PIDOF_RUNNING answer 4242
+        for c in ["iptables", "ip6tables", "ip", "tc", "pidof"] {
+            stub(t.join("bin").join(c));
         }
-        write_exec(t.join("bin/ip"), &ip_stub(&ts));
-        write_exec(
-            t.join("bin/tc"),
-            &format!("#!/bin/sh\necho \"tc $*\" >> \"{ts}/calls\"\nf=\"{ts}/tc.out.$(echo \"$*\" | tr ' /' '__')\"; [ -f \"$f\" ] && cat \"$f\"\nexit 0\n"),
-        );
-        write_exec(
-            t.join("bin/pidof"),
-            &format!("#!/bin/sh\necho \"pidof $*\" >> \"{ts}/calls\"\nfor n in $PIDOF_RUNNING; do [ \"$n\" = \"$1\" ] && {{ echo 4242; exit 0; }}; done\nexit 1\n"),
-        );
         for e in std::fs::read_dir(t.join("modules")).unwrap().flatten() {
             rm(e.path());
         }
@@ -181,6 +95,8 @@ impl Dp {
         let ds = d.display().to_string();
         self.env = vec![
             ("PATH".into(), path),
+            // where the stubs record calls and find canned answers (bin/kited is in the data dir)
+            ("STUB_DIR".into(), self.ts.clone()),
             ("TZ".into(), "UTC0".into()),
             ("DIR".into(), ds.clone()),
             ("MODULES_DIR".into(), p("modules")),
@@ -334,7 +250,6 @@ impl Dp {
 
 #[test]
 fn dataplane() {
-    need(&["python3"]);
     let mut c = Checks::new("dataplane");
     let tmp = Tmp::new("dp");
     let t = tmp.path().to_path_buf();
@@ -1407,22 +1322,19 @@ fn dataplane() {
     // /cache/dns/flush, Bearer token from the token file, the answers' codes logged
     g.setup();
     write(d.join("token"), "tok-dp-7\n");
-    write(
-        t.join("ctl.py"),
-        r#"import http.server, sys
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def one(self):
-        n = int(self.headers.get("Content-Length") or 0); b = self.rfile.read(n).decode() if n else ""
-        with open(sys.argv[2], "a") as f: f.write("%s %s auth=%s body=%s\n" % (self.command, self.path, self.headers.get("Authorization"), b))
-        self.send_response(204 if self.command == "DELETE" else 200); self.send_header("Content-Length", "0"); self.end_headers()
-    do_DELETE = do_POST = do_GET = one
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
-"#,
-    );
     let ctl_log = t.join("ctl.log");
     write(&ctl_log, "");
-    let ctls = Bg::spawn(Command::new("python3").arg(t.join("ctl.py")).arg(g.ctlp.to_string()).arg(&ctl_log));
+    // the controller (was ctl.py, python's http.server): logs method, path, token and body;
+    // 204 for DELETE, 200 otherwise
+    let ctls = {
+        let log = ctl_log.clone();
+        http::serve_until_drop(g.ctlp, move |mut s| {
+            let Some(r) = http::read_request(&mut s) else { return };
+            let auth = r.header("Authorization").unwrap_or("None").to_string();
+            append(&log, format!("{} {} auth={auth} body={}\n", r.method, r.target, String::from_utf8_lossy(&r.body)));
+            http::respond(&mut s, "HTTP/1.0", if r.method == "DELETE" { 204 } else { 200 }, &[], b"");
+        })
+    };
     g.events(&[
         r#"{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}"#,
     ]);

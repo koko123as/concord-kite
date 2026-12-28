@@ -1,11 +1,12 @@
 *.zip
 local.properties
-# third-party binaries: downloaded and verified at build time (tools/fetch-bins.sh, tools/bins.lock)
+# third-party binaries: downloaded and verified at build time (cargo xtask fetch-bins, tools/bins.lock)
 /files/bin/concord
 /files/bin/curl
 /files/bin/qjs
 # built in CI
 /files/bin/kited
 /files/bin/concordd
-# web panel build output (tools/build-panel.sh)
+# web panel build output (cargo xtask build-panel)
 /files/run/ui/
+/xtask/target/

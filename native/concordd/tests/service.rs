@@ -1,36 +1,13 @@
 //! `concordd web` / `concordd service` (and the daemon's guard) against golden output recorded
 //! from the old scripts/web.sh / concord.sh / action.sh: stdout, stderr, exit code, the
 //! service.log lines, the data plane / core calls and the controller requests of every case, with
-//! pids, times, ports and the temp dir normalized. The core is a fake (python: TProxy listener +
-//! controller). UPDATE_GOLDEN=1 rewrites tests/service/golden.txt from the current binary (the
+//! pids, times, ports and the temp dir normalized. The core is a fake (concord-stub roles
+//! core-loader / concord-fake-core: TProxy listener + controller). UPDATE_GOLDEN=1 rewrites tests/service/golden.txt from the current binary (the
 //! old scripts it was recorded from are gone). (Was tests/service.sh.)
 mod common;
 use common::*;
 use std::path::PathBuf;
 use std::process::Command;
-
-const CORE_PY: &str = r#"import http.server, os, socket, sys
-tp, cp, t = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind(("127.0.0.1", tp)); l.listen()
-def pop():
-    q = os.path.join(t, "ctl.queue")
-    try: w = open(q).read().split()
-    except OSError: w = []
-    open(q, "w").write(" ".join(w[1:]))
-    return w[0] if w else "204"
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def do_PUT(self):
-        n = int(self.headers.get("Content-Length") or 0); body = self.rfile.read(n).decode()
-        with open(os.path.join(t, "ctl.log"), "a") as f: f.write("PUT %s auth=%s %s\n" % (self.path, self.headers.get("Authorization"), body))
-        m = pop()
-        if m == "drop": self.close_connection = True; self.connection.close(); return
-        if m.startswith("400"):
-            out = b'{"message":"DNS nameserver bad: x"}' if m == "400dns" else b'{"message":"proxy group G: unknown proxy X"}'
-            self.send_response(400); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out); return
-        self.send_response(int(m)); self.send_header("Content-Length", "0"); self.end_headers()
-http.server.ThreadingHTTPServer(("127.0.0.1", cp), H).serve_forever()
-"#;
 
 struct S {
     t: Tmp,
@@ -150,8 +127,9 @@ impl Drop for WebStop {
     }
 }
 
-fn listen_tcp(port: u16) -> Bg {
-    Bg::spawn(Command::new("python3").arg("-c").arg("import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", int(sys.argv[1]))); s.listen(); time.sleep(600)").arg(port.to_string()))
+/// Another program's listener on the port (held by this process until dropped).
+fn listen_tcp(port: u16) -> std::net::TcpListener {
+    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("bind {port}: {e}"))
 }
 
 fn curl_code(url: &str) -> String {
@@ -160,7 +138,7 @@ fn curl_code(url: &str) -> String {
 
 #[test]
 fn service() {
-    need(&["python3", "curl"]);
+    need(&["curl"]);
     let mut c = Checks::new("service");
     let t = Tmp::new("service");
     let d = t.join("data");
@@ -200,30 +178,19 @@ fn service() {
     // the data plane: a stub that records its calls (ebpf.fail: "up" fails); `concordd service`
     // runs it through CONCORDD_EBPF_CMD; its "ebpf.sh" label keeps the golden recorded from the
     // old scripts
-    write_exec(
-        d.join("scripts/ebpf.sh"),
-        &format!(
-            "#!/bin/sh\necho \"ebpf.sh $1 caller=${{CONCORD_CALLER:-}} locked=${{CONCORD_LOCKED:+yes}}\" >> \"{ts}/calls\"\ncase \"$1\" in\n  up) [ -f \"{ts}/ebpf.fail\" ] && {{ echo \"eBPF refused\"; exit 1; }} ;;\n  status) echo \"eBPF data plane: active (stub)\" ;;\n  diag) echo \"noise\"; echo \"== ip -4 rule\"; echo \"rule line\" ;;\nesac\nexit 0\n"
-        ),
-    );
+    stub_with(d.join("scripts/ebpf.sh"), "service-ebpf", &[("STUB_DIR", &ts)]);
     // bin/gidrun: passes the self test, runs the core as is
-    write_exec(d.join("bin/gidrun"), "#!/bin/sh\n[ \"$1\" = /system/bin/true ] && exit 0\nexec \"$@\"\n");
+    stub_with(d.join("bin/gidrun"), "gidrun", &[]);
     // the core (run through the loader): a TProxy listener and a controller whose PUT /configs
     // answers come from ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty); core.exit:
-    // dies at once, core.reject: rejects the profile once
-    write(t.join("core.py"), CORE_PY);
-    write_exec(
+    // dies at once, core.reject: rejects the profile once (concord-stub roles core-loader /
+    // concord-fake-core)
+    stub_with(
         d.join("lib/ld-musl-aarch64.so.1"),
-        &format!(
-            "#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\n[ -f \"{ts}/core.exit\" ] && {{ echo \"fatal: boom\"; exit 1; }}\n[ -f \"{ts}/core.reject\" ] && {{ rm -f \"{ts}/core.reject\"; echo 'level=error msg=\"config apply failed: proxy X: bad\"'; sleep 0.5; exit 1; }}\nexec python3 \"{ts}/core.py\" {tp} {cp} \"{ts}\" concord-fake-core\n"
-        ),
+        "core-loader",
+        &[("STUB_DIR", &ts), ("STUB_CORE", "controller"), ("STUB_TP", &tp.to_string()), ("STUB_CP", &cp.to_string())],
     );
-    write_exec(
-        t.join("fbin/am"),
-        &format!(
-            "#!/bin/sh\necho \"am $*\" | sed \"s/token=.*/token=<t>/\" >> \"{ts}/calls\"\n[ -f \"{ts}/am.ok\" ]\n"
-        ),
-    );
+    stub_with(t.join("fbin/am"), "am", &[("STUB_DIR", &ts)]);
     copy(concordd(), d.join("bin/concordd"));
     chmod(d.join("bin/concordd"), 0o755);
     let _stop = WebStop(d.join("bin/concordd"), d.clone());
@@ -364,7 +331,7 @@ fn service() {
     s.case("service start (core rejects: last good profile)", |s| s.svc(&["start"]));
     s.svc(&["stop"]);
     rm(s.t.join("calls"));
-    let lst = Bg::spawn(Command::new("python3").arg("-c").arg("import socket,sys,time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"127.0.0.1\", int(sys.argv[1]))); time.sleep(600)").arg(dp.to_string()));
+    let lst = std::net::UdpSocket::bind(("127.0.0.1", dp)).unwrap();
     sleep(0.5);
     s.case("service start (DNS port in use)", |s| s.svc(&["start"]));
     drop(lst);

@@ -27,7 +27,7 @@ fn static_checks() {
     let ui = repo.join("files/run/ui");
     let env1 = |k: &str| std::env::var(k).as_deref() == Ok("1");
 
-    // ---- web panel: source in panel/, built by tools/build-panel.sh into files/run/ui
+    // ---- web panel: source in panel/, built by cargo xtask build-panel into files/run/ui
     let panel = repo.join("panel");
     c.check(
         git_files(&repo, "files/run/ui").is_empty(),
@@ -122,9 +122,9 @@ fn static_checks() {
         let kb: u64 = sh(&format!("du -sk '{}' | cut -f1", ui.display())).trim().parse().unwrap_or(99999);
         c.check(kb < 600, format!("built panel: {kb} KB"), format!("{kb} KB (over 600 KB)"));
     } else if env1("REQUIRE_PANEL") {
-        c.bad("files/run/ui/index.html missing: the panel was not built (tools/build-panel.sh)");
+        c.bad("files/run/ui/index.html missing: the panel was not built (cargo xtask build-panel)");
     } else {
-        c.skip("files/run/ui not built (sh tools/build-panel.sh)");
+        c.skip("files/run/ui not built (cargo xtask build-panel)");
     }
     // third-party binaries: pinned in tools/bins.lock, not committed; the core version matches
     // concord.tag
@@ -141,7 +141,7 @@ fn static_checks() {
         c.check(
             git_files(&repo, &format!("files/bin/{b}")).is_empty(),
             format!("files/bin/{b} not committed"),
-            "is committed (should come from tools/fetch-bins.sh)",
+            "is committed (should come from cargo xtask fetch-bins)",
         );
         let want = lock
             .lines()

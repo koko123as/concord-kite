@@ -1,4 +1,4 @@
-//! Embeds the eBPF object built by `build.sh` (cargo +nightly ... --target bpfel-unknown-none) and
+//! Embeds the eBPF object built by `cargo xtask build-kited` (cargo +nightly ... --target bpfel-unknown-none) and
 //! generates the default bypass list / DNS upstreams from the module's single settings
 //! definition (files/scripts/settings.def: @list RESERVED4, the DNS_UPSTREAMS default).
 use std::{env, fs, path::PathBuf};
@@ -13,7 +13,10 @@ fn main() {
     gen_defaults(&manifest);
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("kited.bpf.o");
     if let Err(e) = fs::copy(&obj, &out) {
-        panic!("eBPF object {} not found ({e}); build it first: ./build.sh (or set KITED_BPF_OBJ)", obj.display());
+        panic!(
+            "eBPF object {} not found ({e}); build it first: cargo xtask build-kited (or set KITED_BPF_OBJ)",
+            obj.display()
+        );
     }
 }
 

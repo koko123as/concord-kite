@@ -53,10 +53,12 @@ jobs:
             ~/.cargo/registry/cache
             native/kited/target
             native/kited/ebpf/target
-          key: kited-${{ runner.arch }}-${{ hashFiles('native/kited/Cargo.lock', 'native/kited/ebpf/Cargo.lock') }}
+            xtask/target
+          key: kited-${{ runner.arch }}-${{ hashFiles('native/kited/Cargo.lock', 'native/kited/ebpf/Cargo.lock', 'xtask/Cargo.lock') }}
 
       - name: Build eBPF object and static binary
-        run: ./build.sh
+        working-directory: .
+        run: cargo +stable xtask build-kited
 
       - name: Inspect eBPF object
         run: |
@@ -67,7 +69,8 @@ jobs:
       # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
       # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
       - name: Check the eBPF object for reads of unwritten stack bytes
-        run: python3 tools/stackcheck.py ebpf/target/bpfel-unknown-none/release/kited-progs
+        working-directory: .
+        run: cargo +stable xtask stackcheck native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs
 
       - name: Unit tests
         env:
@@ -115,6 +118,13 @@ jobs:
         run: |
           cargo +stable fmt --check
           cargo +stable clippy --release -- -D clippy::correctness
+
+      - name: cargo xtask (format, lints, unit tests)
+        working-directory: xtask
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy -- -D clippy::correctness
+          cargo +stable test
 
       - uses: actions/cache@v4
         with:
@@ -165,9 +175,11 @@ jobs:
       - name: Install (lockfile only)
         working-directory: panel
         run: npm ci --no-audit --no-fund
+      - name: Install toolchain (cargo xtask)
+        run: rustup toolchain install stable --profile minimal
       - name: Type check and build
         run: |
-          sh tools/build-panel.sh --no-install
+          cargo +stable xtask build-panel --no-install
           test -f files/run/ui/index.html
           ls -la files/run/ui files/run/ui/assets
       - uses: actions/upload-artifact@v4
@@ -206,17 +218,19 @@ jobs:
           # artifacts do not keep the exec bit; the tests run concordd from here
           chmod 755 files/bin/kited files/bin/concordd
           rm -rf dist-kited dist-concordd
+      - name: Install toolchain (cargo xtask, integration tests)
+        run: rustup toolchain install stable --profile minimal
       - name: Third-party binaries (pinned versions, sha256 checked)
-        run: sh tools/fetch-bins.sh
+        run: cargo +stable xtask fetch-bins
       - name: Test tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mksh busybox python3-yaml curl xz-utils zip
+          sudo apt-get install -y -qq mksh busybox curl xz-utils zip
           command -v gh > /dev/null || sudo apt-get install -y -qq gh
       - name: Syntax check (dash, mksh and busybox sh)
         run: |
           fail=0
-          for f in customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
+          for f in customize.sh service.sh action.sh uninstall.sh tests/*.sh; do
             [ -e "$f" ] || continue
             dash -n "$f" || { echo "dash: $f"; fail=1; }
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
@@ -230,9 +244,8 @@ jobs:
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
         run: |
           for s in mksh "busybox sh" dash; do echo "== $s tests/entries.sh"; $s tests/entries.sh || exit 1; done
-      - name: Install toolchain and Playwright (integration tests)
+      - name: Install Playwright (integration tests)
         run: |
-          rustup toolchain install stable --profile minimal
           python3 -m venv --system-site-packages /tmp/pw
           /tmp/pw/bin/pip install -q playwright==1.49.1
           /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }

@@ -58,8 +58,11 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test` runs the unit tests and the integration tests in `tests/*.rs` (settings, lock,
 static checks, gen, profile, geo, service, api, daemon, dataplane, panel_e2e; `CONCORDD=path` tests
-another build of the binary, `UPDATE_GOLDEN=1` rewrites a golden file). The four module manager
-entries stay a shell test: `sh ../../tests/entries.sh` (dash, mksh, busybox sh).
+another build of the binary, `UPDATE_GOLDEN=1` rewrites a golden file). Their doubles are Rust, in
+`tests/common/`: the phone's programs are the multi-call `concord-stub` (`tests/common/stub.rs`, a
+test-only `[[bin]]` picked by argv[0], calls recorded in `$STUB_DIR/calls`), the network peers run
+in the test process (`doubles.rs`, `http.rs`). The four module manager entries stay a shell test:
+`sh ../../tests/entries.sh` (dash, mksh, busybox sh).
 
 Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,

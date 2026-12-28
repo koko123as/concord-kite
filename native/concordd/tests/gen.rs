@@ -1,9 +1,10 @@
 //! Golden tests for the profile generator (concordd gen): subscription / profile input ->
 //! generated profile.gen.yaml. (Was tests/gen.sh.)
-//! Outputs are compared by meaning (tests/gen/norm.py parses both sides into canonical JSON, so
-//! anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR
+//! Outputs are compared by meaning (common/yaml.rs, was tests/gen/norm.py, parses both sides into
+//! canonical JSON, so anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR
 //! lines `concordd service` shows) and run/skipped.txt are compared exactly.
-//! No device: the core used by sanitize is a stub that rejects nodes of "type: bogus" (python3).
+//! No device: the core used by sanitize is the multi-call stub (common/stub.rs), which rejects
+//! nodes of "type: bogus".
 //! UPDATE_GOLDEN=1 rewrites tests/gen/golden/ from the current output (review the diff!); ONLY=case
 //! limits a run to one case. The goldens were recorded from the r8-fix29 awk generator; the cases
 //! where it was wrong were re-recorded from gen.mjs (see CHANGELOG r8-fix30).
@@ -35,16 +36,6 @@ struct Gen {
     no_sub_dns: bool,
 }
 
-const CORE_STUB: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do [ "$1" = -d ] && d=$2; shift; done
-python3 - "$d/p.yaml" <<'PY'
-import sys, yaml
-px = (yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get("proxies") or []
-bad = [i for i, p in enumerate(px) if isinstance(p, dict) and p.get("type") == "bogus"]
-print("ERROR initial proxy provider v error: proxy %d error" % bad[0] if bad else "INFO started")
-PY
-"#;
-
 impl Gen {
     fn setup(&mut self) {
         let d = &self.d;
@@ -63,7 +54,9 @@ impl Gen {
         write(d.join("token"), "tok123\n");
         write(d.join("override/options"), "LOG_LEVEL=\nIPV6=0\nSNIFFER=1\n");
         symlink(&self.qjs, d.join("bin/qjs"));
-        write_exec(d.join("lib/ld-musl-aarch64.so.1"), CORE_STUB);
+        // the core sanitize runs (lib/ld-musl-aarch64.so.1 bin/concord ... -d DIR): the stub
+        // rejects the first proxy of type bogus in DIR/p.yaml
+        stub(d.join("lib/ld-musl-aarch64.so.1"));
         write(d.join("bin/concord"), "");
         self.no_sub_dns = false;
     }
@@ -132,17 +125,19 @@ impl Gen {
         }
         let mut f = String::new();
         if o.rc == 0 {
-            let norm = repo().join("tests/gen/norm.py");
-            let got = run(Command::new("python3").arg(&norm).arg(&out));
-            if got.rc != 0 {
-                c.bad(format!("{name}: output is not YAML: {}", got.err.lines().next().unwrap_or("")));
-                return;
-            }
-            let want = run(Command::new("python3").arg(&norm).arg(gold.join(format!("{name}.yaml"))));
-            if got.out != want.out {
+            let got = match yaml::norm(&out) {
+                Ok(j) => j,
+                Err(e) => {
+                    c.bad(format!("{name}: output is not YAML: {}", e.lines().next().unwrap_or("")));
+                    return;
+                }
+            };
+            let want =
+                yaml::norm(&gold.join(format!("{name}.yaml"))).unwrap_or_else(|e| format!("golden is not YAML: {e}\n"));
+            if got != want {
                 f.push_str(" output differs");
-                write(t.join("got.json"), &got.out);
-                write(t.join("want.json"), &want.out);
+                write(t.join("got.json"), &got);
+                write(t.join("want.json"), &want);
                 let d = run(Command::new("diff").arg("-u").arg(t.join("want.json")).arg(t.join("got.json")));
                 println!("{}", d.out.lines().take(40).map(|l| format!("     | {l}")).collect::<Vec<_>>().join("\n"));
             }
@@ -170,7 +165,6 @@ impl Gen {
 
 #[test]
 fn gen() {
-    need_pyyaml();
     let mut c = Checks::new("gen");
     let t = Tmp::new("gen");
     let qjs = qjs_tool(&t.join("tools")).expect("no runnable qjs (aarch64 host or qemu-aarch64 needed)");
