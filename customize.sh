@@ -38,7 +38,7 @@ done
 rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_health.awk $DATA/run/stopping
 rm -rf $DATA/www
 # scripts whose work moved into concordd (deleted, not forwarders)
-rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh
+rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
@@ -55,11 +55,6 @@ for f in settings.ini profile.yaml; do
     cp -f $MODPATH/files/$f $DATA/$f
   fi
 done
-# settings.ini: migrate to the current schema of scripts/settings.def (old renames, DATAPLANE
-# removal, keys added in later versions with their defaults); values the user set are kept
-if [ -f $DATA/settings.ini ]; then
-  sh $DATA/scripts/settings.sh migrate $DATA/settings.ini | while IFS= read -r l; do ui_print "- settings.ini: $l"; done
-fi
 for f in GeoSite.dat Country.mmdb; do
   [ -f $DATA/run/$f ] || cp -f $MODPATH/files/run/$f $DATA/run/$f
 done
@@ -88,6 +83,12 @@ set_perm $DATA/token 0 0 0600
 set_perm_recursive $DATA/profiles 0 0 0700 0600
 chmod 600 $DATA/run/*.yaml $DATA/run/providers/* 2>/dev/null
 
+# settings.ini: migrate to the current schema of scripts/settings.def (built into concordd: old
+# renames, DATAPLANE removal, keys added in later versions with their defaults); values the user
+# set are kept (after set_perm: bin/concordd is executable from here on)
+if [ -f $DATA/settings.ini ]; then
+  $DATA/bin/concordd settings migrate $DATA/settings.ini | while IFS= read -r l; do ui_print "- settings.ini: $l"; done
+fi
 # r8: settings.ini SUB_URL -> "默认订阅" profile (nodes mode) when there are no profiles yet
 mig=$(CONCORD_DIR=$DATA $DATA/bin/concordd profile migrate 2>/dev/null)
 [ -n "$mig" ] && ui_print "- Moved SUB_URL to the profile \"默认订阅\" (nodes mode)"

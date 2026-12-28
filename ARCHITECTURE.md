@@ -29,7 +29,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
 | 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
-| 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
+| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`ebpf.sh` 调 `concordd settings list` | 已完成 |
+| Geo 数据更新 | `scripts/geo.sh` | `geo` 模块 |
 | 公共 Shell 函数 | `scripts/lib.sh` | 只剩薄壳仍需要的部分 |
 
 保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
@@ -38,7 +39,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -63,7 +64,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 模块更新来源 | `module.prop` 的 `updateJson`（缺省 main 分支的 `update.json`） | `zipUrl` 与 `zipUrl.sha256` 一起下载核对；测试用 `UPDATE_JSON` 覆盖 |
 | 核心更新来源 | GitHub Release `concord-net/concord`（aarch64 musl 资产 + `SHA256SUMS`） | 测试用 `CORE_REPO` / `CORE_ASSET_RE` / `CONCORD_GITHUB_API` 覆盖 |
 | 更新走哪条路 | `settings.ini` 的 `UPDATE_VIA_CORE`（默认 0） | 1 且核心运行时经核心入站 `127.0.0.1:PROBE_PORT`，否则直连（DoH 回退） |
-| 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验；concordd 编译时嵌入；`settings.ini` 默认文件由它生成 |
+| 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验、保留地址段、迁移的 schema；concordd 编译时嵌入（kited 的 build.rs 也读它）；`files/settings.ini` 由 `concordd settings ini` 生成，已安装的由 `concordd settings migrate` 升级（只补缺的键和按 schema 的旧改名，不动用户值） |
 | 设置值 | `/data/adb/concord/settings.ini` | concordd 按「同名键取第一个」读取；面板通过 API 写入（整行替换） |
 | 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js` / `script_url`），当前配置 `profiles/current`，顺序 `profiles/order` | 只由 `profile.rs` 写；`meta` 是 key=value，不被 source |
 | 覆写选项 | `override/options`（LOG_LEVEL / IPV6 / SNIFFER）、`override/rules` | |

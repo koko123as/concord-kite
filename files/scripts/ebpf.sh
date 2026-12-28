@@ -93,12 +93,13 @@ FAKE6_BAD=
 if [ -n "$FAKE6_RAW" ]; then
   if fake6_valid "$FAKE6_RAW"; then FAKE6=$FAKE6_RAW; else FAKE6_BAD=$FAKE6_RAW; fi
 fi
-# reserved destinations, from the single settings definition (scripts/settings.def):
+# reserved destinations, from the single settings definition (scripts/settings.def, built into
+# bin/concordd):
 # IPv6 (kited checks these ranges itself, minus 64:ff9b::/96) and IPv4 (the phone's own addresses
 # are kept by kited itself)
-RESERVED6=$(sh "$DIR/scripts/settings.sh" list RESERVED6)
-RESERVED4=$(sh "$DIR/scripts/settings.sh" list RESERVED4)
-[ -n "$RESERVED4" ] && [ -n "$RESERVED6" ] || { echo "ebpf.sh: reserved ranges missing (scripts/settings.def)" >&2; exit 1; }
+RESERVED6=$("$CONCORDD" settings list RESERVED6)
+RESERVED4=$("$CONCORDD" settings list RESERVED4)
+[ -n "$RESERVED4" ] && [ -n "$RESERVED6" ] || { echo "ebpf.sh: reserved ranges missing (bin/concordd settings list)" >&2; exit 1; }
 # fwmark bits kited's steer mark must stay clear of: TPROXY_MARK (hotspot TPROXY fallback),
 # 0x4000000 (used by other modules, e.g. D6V), SELV (per-app chains, apps.sh) and netd's low bits
 IPT_MARKS=$(( TPROXY_MARK | 0x4000000 | 0x8000000 | 0x1fffff ))

@@ -21,6 +21,8 @@
 - 订阅管理并入 concordd：`concordd profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-*|put-*|rules|put-rules|groups|migrate`（`profile.rs`），删除 `scripts/profiles.sh`（335 行）。面板接口和自动更新在进程内调用，不再起脚本；安装时的 r7 迁移改为 `concordd profile migrate`，安装脚本顺带删掉设备上已迁走的旧脚本。命令、输入输出、退出码和文案与旧脚本一致：`tests/profile.sh` 用旧 `profiles.sh` 录制 56 条命令的 golden（输出、错误、`profiles/` 目录树与权限），新实现逐条对照通过。
 - 订阅和远程覆写脚本改为降权下载：在 `concordd profile-worker`（本程序和 `bin/curl` 在 `/dev` 下的私有副本）里以 uid 9999 运行（直连用核心的 gid 3005，TProxy 规则放行；经核心那次用 gid 9999），只读 curl 输出的前 20 MB（脚本 4 MB），在 worker 里去 BOM / CR、检查是不是 Clash 配置、取三个响应头；守护进程只把检查过的内容放到位。每次 curl 有连接 / 总时长限制，一次任务 180 秒（`CONCORDD_LIMIT_DOWNLOAD`），全部更新整体 300 秒。concordd 不是 root 时拒绝下载。
 - 行为变化：下载只用自带 curl：先直连，失败且核心在运行时再经核心试一次；不再回退到 busybox wget 和一次性核心下载。`SUB_TLS_VERIFY=0` 现在是 curl 不校验证书（原来是改用不校验证书的 wget）。超过 20 MB 的订阅被拒绝（原来不限）。下载失败的原因改为与检查更新相同的 curl 文案（如「下载失败：主机：服务器返回错误（curl 22：…）」，原来是 wget 的英文原文或「没有返回错误信息」）；远程脚本下载失败同样写明主机和原因。`groups` 不再把找不到 `profile.yaml` 的 grep 报错输出到 stderr。用法提示改为 `usage: concordd profile ...`。
+- 设置并入 concordd：`concordd settings ini|migrate FILE|list NAME|default KEY|schema`（`settings.rs`，定义仍是 `scripts/settings.def`，编译时嵌入），删除 `scripts/settings.sh`（92 行）。安装脚本改为 `bin/concordd settings migrate`（移到 set_perm 之后，保证 concordd 可执行），并删掉设备上的旧 `settings.sh`；`ebpf.sh` 的保留地址段改由 `concordd settings list RESERVED4|RESERVED6` 读取。输出、迁移结果、退出码与旧脚本一致：`tests/settings/` 收了 10 份历代 settings.ini（r7 无结尾换行、r8-fix28、CRLF、空文件、schema 2 的几种 IPv6 假地址组合、比当前新的 schema、空和非数字的 schema 行），旧 `settings.sh` 迁移后的文件和输出作为 golden，新实现逐字节对照通过。
+- 行为变化（设置）：用法提示改为 `usage: concordd settings ...`；文件不存在时报 `concordd settings: FILE missing`；不再读 `SETTINGS_DEF` 环境变量（定义就是编译进去的那份）。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

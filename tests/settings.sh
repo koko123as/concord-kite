@@ -1,18 +1,23 @@
 #!/bin/sh
-# scripts/settings.def is the single definition of the settings: settings.ini defaults, migration
-# of an installed settings.ini, reserved ranges for ebpf.sh / kited.
-# Run from the repository root:  sh tests/settings.sh   (also under mksh / busybox sh)
+# scripts/settings.def is the single definition of the settings (built into concordd): settings.ini
+# defaults, migration of an installed settings.ini, reserved ranges for ebpf.sh / kited.
+# `concordd settings ...` replaced scripts/settings.sh; tests/settings/*.ini are installed files of
+# past versions, *.out / *.log what the old settings.sh made of them (migrated file / its output).
+# Run from the repository root:  sh tests/settings.sh   (CONCORDD=path to the binary; also under
+# mksh / busybox sh)
 # shellcheck disable=SC2015
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/tests/helpers.sh"
+B=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
+[ -x "$B" ] || { echo "concordd binary not found ($B)"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/set-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-S="sh $REPO/files/scripts/settings.sh"
+S="$B settings"
 
 $S ini > "$T/ini"
 cmp -s "$T/ini" "$REPO/files/settings.ini" && ok "files/settings.ini is generated from settings.def" \
-  || { bad "files/settings.ini differs from 'settings.sh ini' (regenerate it)"; diff "$REPO/files/settings.ini" "$T/ini" | head -n 10; }
+  || { bad "files/settings.ini differs from 'concordd settings ini' (regenerate it)"; diff "$REPO/files/settings.ini" "$T/ini" | head -n 10; }
 ( . "$T/ini" ) && ok "generated settings.ini is valid sh" || bad "generated settings.ini does not source"
 grep -q '^DATAPLANE' "$T/ini" && bad "settings.ini has DATAPLANE" || ok "settings.ini: no DATAPLANE"
 [ "$($S schema)" -ge 2 ] && ok "schema version $($S schema)" || bad "schema"
@@ -83,10 +88,32 @@ printf 'IPV6_FAKE=0\nSETTINGS_SCHEMA=2\n' > "$T/v2c.ini"; $S migrate "$T/v2c.ini
 check_not "$T/log6" "IPV6_FAKE:" "migrate 2->3: nothing said when IPV6_FAKE is off"
 [ "$($S default FAKE6_PREFER)" = ipv4 ] && ok "default FAKE6_PREFER=ipv4" || bad "default FAKE6_PREFER"
 
-# consumers read the definition instead of their own copies
-grep -q 'settings.sh" list RESERVED4' "$REPO/files/scripts/ebpf.sh" && grep -q 'settings.sh" list RESERVED6' "$REPO/files/scripts/ebpf.sh" \
-  && ok "ebpf.sh reads RESERVED4/6 from settings.def" || bad "ebpf.sh keeps its own reserved lists"
+# migration samples: installed settings.ini files of past versions, migrated exactly as the old
+# settings.sh did (file byte for byte, output lines, exit status), and a second run changes nothing
+for f in "$REPO"/tests/settings/*.ini; do
+  n=$(basename "$f" .ini)
+  cp "$f" "$T/s.ini"; $S migrate "$T/s.ini" > "$T/s.log" 2>&1; echo "rc=$?" >> "$T/s.log"
+  if cmp -s "$T/s.ini" "$REPO/tests/settings/$n.out" && cmp -s "$T/s.log" "$REPO/tests/settings/$n.log"; then
+    ok "migrate sample $n: same file and output as settings.sh"
+  else
+    bad "migrate sample $n"; diff "$REPO/tests/settings/$n.out" "$T/s.ini" | head -n 10; diff "$REPO/tests/settings/$n.log" "$T/s.log" | head -n 5
+  fi
+  $S migrate "$T/s.ini" > "$T/s2.log" 2>&1
+  if [ -s "$T/s2.log" ]; then bad "migrate sample $n: second run: $(head -n 2 "$T/s2.log")"
+  elif cmp -s "$T/s.ini" "$REPO/tests/settings/$n.out"; then ok "migrate sample $n: idempotent"
+  else bad "migrate sample $n: second run rewrote the file"; fi
+done
+$S migrate "$T/nonexistent.ini" > "$T/o" 2> "$T/e"; rc=$?
+[ "$rc" = 1 ] && [ ! -s "$T/o" ] && grep -q 'missing' "$T/e" && ok "migrate: missing file -> exit 1, nothing on stdout" || bad "migrate missing: rc=$rc $(cat "$T/o" "$T/e")"
+$S bogus > "$T/o" 2> "$T/e"; rc=$?
+[ "$rc" = 2 ] && grep -q '^usage: concordd settings ' "$T/e" && ok "unknown command -> usage, exit 2" || bad "bogus: rc=$rc"
+[ -z "$($S default NO_SUCH_KEY)" ] && [ -z "$($S list NO_SUCH_LIST)" ] && ok "unknown key / list: empty" || bad "unknown key / list printed something"
+
+# consumers read the definition instead of their own copies; settings.sh is gone
+[ -e "$REPO/files/scripts/settings.sh" ] && bad "files/scripts/settings.sh still shipped" || ok "settings.sh removed (concordd settings)"
+grep -q '"$CONCORDD" settings list RESERVED4' "$REPO/files/scripts/ebpf.sh" && grep -q '"$CONCORDD" settings list RESERVED6' "$REPO/files/scripts/ebpf.sh" \
+  && ok "ebpf.sh reads RESERVED4/6 through concordd settings list" || bad "ebpf.sh keeps its own reserved lists"
 grep -q '^RESERVED[46]="' "$REPO/files/scripts/ebpf.sh" && bad "ebpf.sh still hard-codes a reserved list" || ok "ebpf.sh: no hard-coded reserved list"
 grep -q 'settings.def' "$REPO/native/kited/build.rs" && ok "kited: DEFAULT_BYPASS generated from settings.def" || bad "kited: own DEFAULT_BYPASS"
-grep -q 'settings.sh migrate' "$REPO/customize.sh" && ok "customize.sh migrates through settings.sh" || bad "customize.sh: hand-written migration"
+grep -q 'bin/concordd settings migrate' "$REPO/customize.sh" && ok "customize.sh migrates through concordd settings" || bad "customize.sh: hand-written migration"
 summary

@@ -1,8 +1,10 @@
 #! Single definition of Concord TProxy's settings (r8-fix30). Read by:
-#!   scripts/settings.sh   settings.ini defaults (files/settings.ini is generated from this file)
-#!                         and the migration of an installed settings.ini (keyed by @schema)
-#!   concordd (panel API)  editable / read-only keys, defaults, validation (embedded at build time)
-#!   ebpf.sh, kited        @list RESERVED4 / RESERVED6, the DNS_UPSTREAMS default
+#!   concordd              embedded at build time: panel API (editable / read-only keys, defaults,
+#!                         validation), `concordd settings ini` (files/settings.ini is generated
+#!                         from this file), `concordd settings migrate` (an installed settings.ini,
+#!                         keyed by @schema), `concordd settings list|default`
+#!   ebpf.sh, kited        @list RESERVED4 / RESERVED6 (ebpf.sh through concordd settings list),
+#!                         the DNS_UPSTREAMS default
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua

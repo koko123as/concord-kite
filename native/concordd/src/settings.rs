@@ -1,5 +1,6 @@
 //! Settings from the module's single definition (files/scripts/settings.def, embedded at build
-//! time) and the installed settings.ini.
+//! time) and the installed settings.ini; `concordd settings ...` (was scripts/settings.sh) prints the
+//! default settings.ini, migrates an installed one and answers the definition's lists / defaults.
 use std::path::Path;
 
 pub const DEF: &str = include_str!("../../../files/scripts/settings.def");
@@ -266,6 +267,267 @@ pub fn ini_set(path: &Path, key: &str, val: &str) -> std::io::Result<()> {
         out.push_str(&format!("{key}=\"{val}\"\n"));
     }
     crate::util::write_atomic(path, out.as_bytes(), 0o600)
+}
+
+// ------------------------------------------------------------------ concordd settings (was settings.sh)
+
+/// the definition's value field of a `KEY | type | flags | value` line (the old awk:
+/// sub(/^[^|]*[|][^|]*[|][^|]*[|] /, "")), None for lines that are not settings
+fn def_line(line: &str) -> Option<(&str, &str)> {
+    if line.split(" | ").count() < 4 {
+        return None;
+    }
+    let key = line.split(" | ").next().unwrap_or("");
+    let mut rest = line;
+    for _ in 0..3 {
+        rest = &rest[rest.find('|')? + 1..];
+    }
+    Some((key, rest.strip_prefix(' ').unwrap_or(line)))
+}
+
+/// `@schema N`
+pub fn def_schema(def: &str) -> String {
+    def.lines()
+        .find_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("@schema")).then(|| w.next().unwrap_or("").to_string())
+        })
+        .unwrap_or_default()
+}
+
+const SCHEMA_NOTE: &str = "# schema of this file (scripts/settings.def); keep it, the installer migrates from it";
+
+/// `settings ini`: the default settings.ini (files/settings.ini is this output)
+pub fn default_ini(def: &str) -> String {
+    let mut o = String::new();
+    for l in def.lines() {
+        if l.starts_with("#!") || l.starts_with('@') {
+            continue;
+        }
+        if l.starts_with('#') || l.trim_matches([' ', '\t']).is_empty() {
+            o.push_str(l);
+            o.push('\n');
+            continue;
+        }
+        if let Some((k, v)) = def_line(l) {
+            o.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    o.push_str(&format!("\n{SCHEMA_NOTE}\nSETTINGS_SCHEMA={}\n", def_schema(def)));
+    o
+}
+
+/// `settings list NAME`: an `@list NAME a b c` line's items, one space apart
+pub fn def_list(def: &str, name: &str) -> Option<String> {
+    def.lines().find_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        (w.len() >= 2 && w[0] == "@list" && w[1] == name).then(|| w[2..].join(" "))
+    })
+}
+
+/// `settings default KEY`: its value, one leading and one trailing quote removed
+pub fn def_default(def: &str, key: &str) -> Option<String> {
+    def.lines().find_map(|l| {
+        let (k, v) = def_line(l)?;
+        (k == key).then(|| {
+            let v = v.strip_prefix('"').unwrap_or(v);
+            v.strip_suffix('"').unwrap_or(v).to_string()
+        })
+    })
+}
+
+fn has_line(text: &str, f: impl Fn(&str) -> bool) -> bool {
+    text.split_terminator('\n').any(f)
+}
+
+/// every line for which `f` gives a replacement replaced (sed -i 's/^...$/.../'), the rest kept
+/// byte for byte
+fn replace_lines(text: &str, f: impl Fn(&str) -> Option<String>) -> String {
+    let mut o = String::with_capacity(text.len());
+    for (i, l) in text.split('\n').enumerate() {
+        if i > 0 {
+            o.push('\n');
+        }
+        match f(l) {
+            Some(r) => o.push_str(&r),
+            None => o.push_str(l),
+        }
+    }
+    o
+}
+
+/// migration to schema 2 (r8-fix30): what the installer did by hand before settings.def existed
+fn step_2(text: &mut String, log: &mut Vec<String>) {
+    // r3 moved Concord's DNS listener from 1053 to 1153 (1053 is commonly taken by FlClash)
+    if has_line(text, |l| l == "DNS_PORT=1053") {
+        *text = replace_lines(text, |l| (l == "DNS_PORT=1053").then(|| "DNS_PORT=1153".to_string()));
+        log.push("DNS_PORT 1053 -> 1153".into());
+    }
+    // r5 added these as 1 for installs that predate them (their defaults are 0 for new installs)
+    if !has_line(text, |l| l.starts_with("DNS_HIJACK=")) {
+        text.push_str("\n# 1 = phone DNS to core fake-ip DNS; 0 = leave DNS to system, sniffer picks route by domain\nDNS_HIJACK=1\n");
+        log.push("DNS_HIJACK=1 added (r5 default for old installs)".into());
+    }
+    if !has_line(text, |l| l.starts_with("SUB_DNS=")) {
+        text.push_str("\n# 1 = use the subscription dns block when it has one\nSUB_DNS=1\n");
+        log.push("SUB_DNS=1 added (r5 default for old installs)".into());
+    }
+    // r8-fix29: eBPF is the only data plane; drop DATAPLANE and the comment lines right above it
+    if has_line(text, |l| l.starts_with("DATAPLANE=")) {
+        let mut o = String::new();
+        let mut buf = String::new();
+        for l in text.split_terminator('\n') {
+            if l.starts_with('#') {
+                buf.push_str(l);
+                buf.push('\n');
+            } else if l.starts_with("DATAPLANE=") {
+                buf.clear();
+            } else {
+                o.push_str(&buf);
+                buf.clear();
+                o.push_str(l);
+                o.push('\n');
+            }
+        }
+        o.push_str(&buf);
+        *text = o;
+        log.push("DATAPLANE removed (eBPF is the only data plane)".into());
+    }
+}
+
+/// migration to schema 3 (r8-fix31): FAKE6_PREFER / FAKE6 are added like any missing key; a FAKE6
+/// line the user wrote by hand is kept and still wins. Only says what changes for IPV6_FAKE=1.
+fn step_3(text: &mut String, log: &mut Vec<String>) {
+    let on = has_line(text, |l| {
+        let v = l.strip_prefix("IPV6_FAKE=").unwrap_or("x");
+        let v = v.strip_prefix('"').unwrap_or(v);
+        v.strip_suffix('"').unwrap_or(v) == "1"
+    });
+    if !on {
+        return;
+    }
+    let own = has_line(text, |l| l.strip_prefix("FAKE6=").is_some_and(|v| !v.is_empty()))
+        && !has_line(text, |l| l == "FAKE6=\"\"");
+    log.push(if own {
+        "IPV6_FAKE: your own FAKE6 address is kept".into()
+    } else {
+        "IPV6_FAKE: fake IPv6 is now fd00:c0c0::1 (FAKE6_PREFER=ipv4, dual-stack sites use IPv4); FAKE6_PREFER=ipv6 restores 2001:db8:c0c0::1".into()
+    });
+}
+
+/// `settings migrate FILE`: bring an installed settings.ini to the current schema (the steps newer
+/// than its SETTINGS_SCHEMA, then the keys it lacks with the comments above them in the
+/// definition); a value the user set is never touched. One log line per change.
+pub fn migrate_text(def: &str, text: &str) -> (String, Vec<String>) {
+    let mut t = text.to_string();
+    let mut log = Vec::new();
+    let new = def_schema(def);
+    let cur: String = text
+        .split_terminator('\n')
+        .filter_map(|l| l.strip_prefix("SETTINGS_SCHEMA="))
+        .last()
+        .map(|v| v.chars().filter(|c| c.is_ascii_digit()).collect())
+        .filter(|v: &String| !v.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+    let (c, n) = (cur.parse::<u32>().unwrap_or(1), new.parse::<u32>().unwrap_or(0));
+    let mut s = c + 1;
+    while s <= n {
+        match s {
+            2 => step_2(&mut t, &mut log),
+            3 => step_3(&mut t, &mut log),
+            _ => {}
+        }
+        s += 1;
+    }
+    // keys the file lacks, each with the comment lines right above it in the definition
+    let have: std::collections::HashSet<String> = t
+        .split_terminator('\n')
+        .filter_map(|l| {
+            let (k, _) = l.split_once('=')?;
+            let mut b = k.bytes();
+            let first = b.next()?;
+            ((first.is_ascii_alphabetic() || first == b'_') && b.all(|x| x.is_ascii_alphanumeric() || x == b'_'))
+                .then(|| k.to_string())
+        })
+        .collect();
+    let mut add = String::new();
+    let mut c_buf = String::new();
+    for l in def.lines() {
+        if l.starts_with("#!") || l.starts_with('@') {
+            continue;
+        }
+        if l.starts_with('#') {
+            c_buf.push_str(l);
+            c_buf.push('\n');
+            continue;
+        }
+        if l.trim_matches([' ', '\t']).is_empty() {
+            c_buf.clear();
+            continue;
+        }
+        if let Some((k, v)) = def_line(l) {
+            if !have.contains(k) {
+                add.push_str(&format!("\n{c_buf}{k}={v}\n"));
+                log.push(format!("{k} added"));
+            }
+            c_buf.clear();
+        }
+    }
+    t.push_str(&add);
+    if cur != new {
+        if has_line(&t, |l| l.starts_with("SETTINGS_SCHEMA=")) {
+            t = replace_lines(&t, |l| l.starts_with("SETTINGS_SCHEMA=").then(|| format!("SETTINGS_SCHEMA={new}")));
+        } else {
+            t.push_str(&format!("\n{SCHEMA_NOTE}\nSETTINGS_SCHEMA={new}\n"));
+        }
+        log.push(format!("schema {cur} -> {new}"));
+    }
+    (t, log)
+}
+
+const SETTINGS_USAGE: &str = "usage: concordd settings ini | migrate FILE | list NAME | default KEY | schema";
+
+/// `concordd settings ini | migrate FILE | list NAME | default KEY | schema` (was settings.sh;
+/// the definition is the one built in)
+pub fn main(args: &[String]) -> i32 {
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    match a(0) {
+        "ini" => print!("{}", default_ini(DEF)),
+        "schema" => println!("{}", def_schema(DEF)),
+        "list" => {
+            if let Some(v) = def_list(DEF, a(1)) {
+                println!("{v}");
+            }
+        }
+        "default" => {
+            if let Some(v) = def_default(DEF, a(1)) {
+                println!("{v}");
+            }
+        }
+        "migrate" => {
+            let p = Path::new(a(1));
+            let Some(text) = (!a(1).is_empty()).then(|| std::fs::read(p).ok()).flatten() else {
+                eprintln!("concordd settings: {} missing", a(1));
+                return 1;
+            };
+            let (t, log) = migrate_text(DEF, &String::from_utf8_lossy(&text));
+            if t.as_bytes() != text.as_slice() {
+                // in place: the file keeps its owner and mode
+                if let Err(e) = std::fs::write(p, t.as_bytes()) {
+                    eprintln!("concordd settings: {}: {e}", p.display());
+                    return 1;
+                }
+            }
+            for l in log {
+                println!("{l}");
+            }
+        }
+        _ => {
+            eprintln!("{SETTINGS_USAGE}");
+            return 2;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

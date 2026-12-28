@@ -6,6 +6,8 @@
 # Run from the repository root:  sh tests/dataplane.sh   (also under mksh / busybox sh)
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+CONCORDD_BIN=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
+[ -x "$CONCORDD_BIN" ] || { echo "concordd binary not found ($CONCORDD_BIN)"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/dp-test.XXXXXX")
 trap 'pkill -f "$T/" 2>/dev/null; rm -rf "$T"' EXIT
 PASS=0; FAIL=0
@@ -19,7 +21,9 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 setup() {
   D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
-  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/ebpf.sh" "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/ebpf-sup.sh" "$REPO/files/scripts/ebpf-diag.sh" "$REPO/files/scripts/settings.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
+  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/ebpf.sh" "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/ebpf-sup.sh" "$REPO/files/scripts/ebpf-diag.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
+  # ebpf.sh reads the reserved ranges through bin/concordd settings list
+  ln -s "$CONCORDD_BIN" "$D/bin/concordd"
   # two apps; com.b is also installed for user 10 (work profile / app clone)
   printf 'com.a 10123 0 /data/user/0/com.a default 3003\ncom.b 10200 0 /data/user/0/com.b default 3003\n' > "$T/packages.list"
   mkdir -p "$T/user/0" "$T/user/10/com.b"
