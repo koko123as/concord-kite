@@ -4,6 +4,8 @@
 //! a Content-Length body.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Req {
@@ -139,6 +141,64 @@ pub fn serve(port: u16, handle: impl Fn(TcpStream) + Send + Sync + 'static) {
             std::thread::spawn(move || h(s));
         }
     });
+}
+
+/// A server that stops when dropped (the listening socket is closed before `drop` returns, so
+/// the port refuses connections at once): for doubles a test takes down or replaces midway.
+pub struct Server {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // wake the accept loop; it sees the flag and drops the listener
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// `serve` that can be taken down: the server lives until the returned handle is dropped.
+pub fn serve_until_drop(port: u16, handle: impl Fn(TcpStream) + Send + Sync + 'static) -> Server {
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("bind 127.0.0.1:{port}: {e}"));
+    let handle = Arc::new(handle);
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    let thread = std::thread::spawn(move || {
+        for s in l.incoming() {
+            if st.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(s) = s else { continue };
+            let h = handle.clone();
+            std::thread::spawn(move || h(s));
+        }
+    });
+    Server { port, stop, thread: Some(thread) }
+}
+
+/// The files of `dir` over HTTP/1.0, GET only, 404 for anything else (what the tests used
+/// `python3 -m http.server` for: Geo databases, proxy-group icons).
+pub fn static_files(port: u16, dir: &Path) -> Server {
+    let dir = dir.to_path_buf();
+    serve_until_drop(port, move |mut s| {
+        let Some(r) = read_request(&mut s) else { return };
+        let rel = pct_decode(r.path().trim_start_matches('/'));
+        let file = (!rel.split('/').any(|c| c == "..")).then(|| dir.join(&rel)).filter(|p| p.is_file());
+        match (r.method.as_str(), file) {
+            ("GET" | "HEAD", Some(f)) => {
+                let body = std::fs::read(&f).unwrap_or_default();
+                let body = if r.method == "HEAD" { Vec::new() } else { body };
+                respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/octet-stream")], &body)
+            }
+            ("GET" | "HEAD", None) => respond(&mut s, "HTTP/1.0", 404, &[("Content-Type", "text/html")], b"not found"),
+            _ => respond(&mut s, "HTTP/1.0", 501, &[], b""),
+        }
+    })
 }
 
 /// A JSON string literal; `ascii` escapes everything above 0x7e like Python's json.dumps.

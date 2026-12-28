@@ -97,10 +97,12 @@ fn daemon() {
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
-    // fake core: listens on the TProxy port until killed (the loader stub runs it)
-    write_exec(
+    // fake core: listens on the TProxy port until killed (the loader, concord-stub role
+    // core-loader, records the call and becomes concord-fake-core)
+    stub_with(
         d.join("lib/ld-musl-aarch64.so.1"),
-        &format!("#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\nexec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {tp})); s.listen(); time.sleep(3600)' concord-fake-core\n"),
+        "core-loader",
+        &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
     write(d.join("bin/concord"), "");
     // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
@@ -336,9 +338,10 @@ fn daemon() {
     write(t.join("gh.mode"), "hang\n");
     write(d.join("bin/concord.tag"), "v0.1.1\n");
     // a fake core that ignores SIGTERM (only SIGKILL ends it)
-    write_exec(
+    stub_with(
         d.join("lib/ld-musl-aarch64.so.1"),
-        &format!("#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\nexec python3 -c 'import signal,socket,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {tp})); s.listen(); time.sleep(3600)' concord-fake-core\n"),
+        "core-loader",
+        &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string()), ("STUB_IGNORE_TERM", "1")],
     );
     // scripts that never end, each with a background child that keeps the output pipe open
     // (concord-stub role daemon-service: diag hangs, stop hangs with $T/stop.hang, start / stop
@@ -545,10 +548,7 @@ fn daemon() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 2 2\"><rect width=\"2\" height=\"2\"/></svg>",
     );
     let hp = free_port();
-    let mut hs = Bg::spawn(
-        Command::new("python3").args(["-m", "http.server", &hp.to_string(), "--bind", "127.0.0.1"]).current_dir(&www),
-    );
-    sleep(1.0);
+    let hs = http::static_files(hp, &www);
     // bin/gidrun records that a download ran as the core's gid (concordd fetch::icon, no script)
     let gc = t.join("gidrun.calls");
     stub_with(d.join("bin/gidrun"), "gidrun", &[("STUB_GIDRUN_LOG", &gc.display().to_string())]);
@@ -567,7 +567,8 @@ fn daemon() {
     c.check(!exists(d.join("scripts/fetchicon.sh")), "groupicon: no fetchicon.sh needed", "fetchicon.sh present");
     // while the core runs the first try is as root (through the TProxy rules, i.e. the core)
     copy(www.join("icon.png"), www.join("icon2.png"));
-    let fc = Bg::spawn(Command::new("python3").args(["-c", "import time; time.sleep(600)", "concord-fake-icon-core"]));
+    stub_with(t.join("concord-fake-icon-core"), "sleep", &[]);
+    let fc = Bg::spawn(Command::new(t.join("concord-fake-icon-core")).arg("600"));
     write(d.join("run/concord.pid"), format!("{}\n", fc.pid()));
     write(&gc, "");
     sleep(0.3);
@@ -600,8 +601,7 @@ fn daemon() {
         "groupicon: SVG served sandboxed",
         format!("groupicon svg: {h}"),
     );
-    hs.0.kill().ok();
-    hs.wait();
+    drop(hs);
     let (code, _) = m.api("GET", &format!("a=groupicon&u=http://127.0.0.1:{hp}/icon.png"));
     c.check(code == "200", "groupicon: served from the cache (source gone)", format!("groupicon cache: {code}"));
     let t0 = Instant::now();
@@ -674,30 +674,34 @@ fn daemon() {
         format!("exitip stopped: {code} {body}"),
     );
     m.api("POST", "a=core&op=start");
-    write(
-        t.join("probe.py"),
-        r#"import socket, sys, base64
-port, mode = int(sys.argv[1]), sys.argv[2]
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
-want = "Basic " + base64.b64encode(b"probe:tok").decode()
-while True:
-    c, _ = s.accept(); req = c.recv(4096).decode("latin1")
-    open(sys.argv[3], "a").write(req.split("\r\n")[0] + "\n")
-    if want not in req:
-        c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
-    elif mode == "down":
-        c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed")
-    elif req.startswith("GET http://ip-api.com/json/"):
-        b = b'{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}'
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
-    else:
-        c.sendall(b"HTTP/1.1 404 Not Found\r\n\r\n")
-    c.close()
-"#,
-    );
+    // the core's probe listener (was probe.py): logs each request line, wants the panel token,
+    // answers the exit lookup ("ok") or fails like a dead node ("down")
     let plog = t.join("probe.log");
-    let probe = |mode: &str| {
-        Bg::spawn(Command::new("python3").arg(t.join("probe.py")).arg(pp.to_string()).arg(mode).arg(&plog))
+    let probe = |mode: &'static str| {
+        let log = plog.clone();
+        let want = format!("Basic {}", b64(b"probe:tok"));
+        http::serve_until_drop(pp, move |mut c| {
+            use std::io::{Read, Write};
+            let mut buf = vec![0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            append(&log, format!("{}\n", req.split("\r\n").next().unwrap_or("")));
+            let ans: Vec<u8> = if !req.contains(&want) {
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec()
+            } else if mode == "down" {
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed".to_vec()
+            } else if req.starts_with("GET http://ip-api.com/json/") {
+                let b = br#"{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}"#;
+                let mut r =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len())
+                        .into_bytes();
+                r.extend_from_slice(b);
+                r
+            } else {
+                b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec()
+            };
+            let _ = c.write_all(&ans);
+        })
     };
     let prb = probe("ok");
     sleep(0.5);

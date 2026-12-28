@@ -13,7 +13,7 @@ fn mkasset(w: &std::path::Path, name: &str, body: &str) {
 
 #[test]
 fn geo() {
-    need(&["python3", "curl"]);
+    need(&["curl"]);
     let mut c = Checks::new("geo");
     let t = Tmp::new("geo");
     let w = t.join("www");
@@ -22,9 +22,7 @@ fn geo() {
     mkasset(&w, "geosite.dat", "geosite v2");
     mkasset(&w, "geoip.dat", "geoip v2");
     let hp = free_port();
-    let _hs = Bg::spawn(
-        Command::new("python3").args(["-m", "http.server", &hp.to_string(), "--bind", "127.0.0.1"]).current_dir(&w),
-    );
+    let _hs = http::static_files(hp, &w);
     assert!(wait_http(&format!("http://127.0.0.1:{hp}/geoip.dat"), 50), "server did not start");
 
     let d = t.join("data");

@@ -26,6 +26,9 @@
 //! link's bin/), canned answers are read from there too. STUB_NOISE=1 / STUB_FAIL=ERE work as
 //! before for ip / iptables / ip6tables (the ERE goes to grep -E, as it did).
 #[allow(dead_code)]
+#[path = "http.rs"]
+mod http;
+#[allow(dead_code)]
 #[path = "../../src/sha256.rs"]
 mod sha256;
 #[allow(dead_code)]
@@ -618,6 +621,91 @@ fn gidrun(args: &[String]) -> i32 {
     }
 }
 
+// ------------------------------------------------------------------ the fake cores
+
+/// The core loader (lib/ld-musl-aarch64.so.1) of tests/daemon.rs and tests/service.rs: records
+/// the call, then becomes the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
+/// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
+/// core.reject rejects the profile once.
+fn core_loader(args: &[String]) -> i32 {
+    append(&rec_file("calls"), &format!("core {}", star(args)));
+    if cfg("STUB_CORE") == "controller" {
+        if flag("core.exit") {
+            out("fatal: boom\n");
+            return 1;
+        }
+        let rj = rec_file("core.reject");
+        if rj.exists() {
+            let _ = fs::remove_file(&rj);
+            out("level=error msg=\"config apply failed: proxy X: bad\"\n");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            return 1;
+        }
+    }
+    // the same process goes on as "concord-fake-core" (what the tests look for in its command
+    // line; the core's own arguments stay after it)
+    let e = Command::new("/proc/self/exe").arg0("concord-fake-core").args(args).exec();
+    err(&format!("concord-fake-core: {e}\n"));
+    127
+}
+
+extern "C" fn ignore(_: libc::c_int) {}
+
+/// The fake core itself: listens on STUB_TP until killed; STUB_IGNORE_TERM=1 ignores SIGTERM
+/// (only SIGKILL ends it); STUB_CORE=controller also answers PUT /configs on STUB_CP with the
+/// codes queued in $STUB_DIR/ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty),
+/// logging each request to $STUB_DIR/ctl.log.
+fn fake_core() -> i32 {
+    if cfg("STUB_IGNORE_TERM") == "1" {
+        unsafe {
+            libc::signal(libc::SIGTERM, ignore as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        }
+    }
+    let tp: u16 = cfg("STUB_TP").parse().unwrap_or(0);
+    let _l = match std::net::TcpListener::bind(("127.0.0.1", tp)) {
+        Ok(l) => l,
+        Err(e) => {
+            err(&format!("bind 127.0.0.1:{tp}: {e}\n"));
+            return 1;
+        }
+    };
+    if cfg("STUB_CORE") == "controller" {
+        let cp: u16 = cfg("STUB_CP").parse().unwrap_or(0);
+        http::serve(cp, controller);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3600));
+    0
+}
+
+/// The fake core's controller (BaseHTTPRequestHandler of the old python core: HTTP/1.0, 501
+/// for anything but PUT)
+fn controller(mut s: std::net::TcpStream) {
+    let Some(r) = http::read_request(&mut s) else { return };
+    if r.method != "PUT" {
+        return http::respond(&mut s, "HTTP/1.0", 501, &[("Content-Type", "text/html;charset=utf-8")], b"");
+    }
+    let auth = r.header("Authorization").unwrap_or("None").to_string();
+    append(&rec_file("ctl.log"), &format!("PUT {} auth={auth} {}", r.target, String::from_utf8_lossy(&r.body)));
+    // pop the next queued answer
+    let q = rec_file("ctl.queue");
+    let words: Vec<String> = fs::read_to_string(&q).unwrap_or_default().split_whitespace().map(String::from).collect();
+    let _ = fs::write(&q, words.iter().skip(1).cloned().collect::<Vec<_>>().join(" "));
+    let m = words.first().cloned().unwrap_or_else(|| "204".into());
+    if m == "drop" {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if m.starts_with("400") {
+        let body: &[u8] = if m == "400dns" {
+            b"{\"message\":\"DNS nameserver bad: x\"}"
+        } else {
+            b"{\"message\":\"proxy group G: unknown proxy X\"}"
+        };
+        return http::respond(&mut s, "HTTP/1.0", 400, &[], body);
+    }
+    http::respond(&mut s, "HTTP/1.0", m.parse().unwrap_or(500), &[], b"");
+}
+
 // ------------------------------------------------------------------ service
 
 /// tests/service.rs: the data plane (`concordd ebpf`, run from scripts/ebpf.sh so the golden
@@ -824,7 +912,11 @@ fn main() {
     let name = Path::new(&argv0).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let args = &argv[1..];
     let line = args.join(" ");
-    let role = baked().get("STUB_ROLE").cloned().unwrap_or_else(|| name.clone());
+    // the fake core a loader role turned into keeps the baked settings: its name decides first
+    let role = match name.as_str() {
+        "concord-fake-core" => name.clone(),
+        _ => baked().get("STUB_ROLE").cloned().unwrap_or_else(|| name.clone()),
+    };
     let rc = match role.as_str() {
         // tests/geo.rs
         "record" => record(args),
@@ -843,6 +935,8 @@ fn main() {
         "daemon-service" => daemon_service(args),
         // tests/daemon.rs, tests/service.rs
         "gidrun" => gidrun(args),
+        "core-loader" => core_loader(args),
+        "concord-fake-core" => fake_core(),
         // tests/daemon.rs, tests/panel_e2e.rs: a core that only has to be there (its command
         // line names it concord)
         "sleep" => {

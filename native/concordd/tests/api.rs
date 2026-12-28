@@ -32,17 +32,28 @@ if strip(w) != strip(g):
     print("want", json.dumps(strip(w), ensure_ascii=False, sort_keys=True)); print("got ", json.dumps(strip(g), ensure_ascii=False, sort_keys=True)); sys.exit(1)
 "#;
 
-const BENCH_PY: &str = r#"import http.client, sys, time
-port, tok, srv = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-for a in ("status", "settings", "apps", "profiles", "logs"):
-    n = 50; ts = []
-    for _ in range(n):
-        t = time.perf_counter(); c = http.client.HTTPConnection("127.0.0.1", port)
-        c.request("GET", "/cgi-bin/api?a=" + a, headers={"X-Token": tok}); r = c.getresponse(); r.read(); c.close()
-        ts.append((time.perf_counter() - t) * 1000)
-    ts.sort()
-    print("bench %-6s %-9s median %.2f ms  p90 %.2f ms" % (srv, a, ts[n // 2], ts[int(n * 0.9)]))
-"#;
+/// Latency of the read-only answers the panel polls (BENCH=1; was BENCH_PY, Python's
+/// http.client): 50 requests each, one connection per request, median and p90 in ms.
+fn bench(port: u16, tok: &str, srv: &str) {
+    use std::io::{Read, Write};
+    for a in ["status", "settings", "apps", "profiles", "logs"] {
+        let n = 50;
+        let mut ts: Vec<f64> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = std::time::Instant::now();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "GET /cgi-bin/api?a={a} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: identity\r\nX-Token: {tok}\r\nConnection: close\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            let mut body = Vec::new();
+            let _ = c.read_to_end(&mut body);
+            ts.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!("bench {srv:<6} {a:<9} median {:.2} ms  p90 {:.2} ms", ts[n / 2], ts[n * 9 / 10]);
+    }
+}
 
 struct Api {
     t: PathBuf,
@@ -562,8 +573,7 @@ esac
 
     // ---- latency (BENCH=1): in-process client, so the number is the server's own cost
     if std::env::var("BENCH").as_deref() == Ok("1") {
-        let o = run(Command::new("python3").arg("-c").arg(BENCH_PY).arg(port.to_string()).arg(TOK).arg(&server));
-        print!("{}", o.out);
+        bench(port, TOK, &server);
     }
     c.done();
 }

@@ -250,7 +250,6 @@ impl Dp {
 
 #[test]
 fn dataplane() {
-    need(&["python3"]);
     let mut c = Checks::new("dataplane");
     let tmp = Tmp::new("dp");
     let t = tmp.path().to_path_buf();
@@ -1323,22 +1322,19 @@ fn dataplane() {
     // /cache/dns/flush, Bearer token from the token file, the answers' codes logged
     g.setup();
     write(d.join("token"), "tok-dp-7\n");
-    write(
-        t.join("ctl.py"),
-        r#"import http.server, sys
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def one(self):
-        n = int(self.headers.get("Content-Length") or 0); b = self.rfile.read(n).decode() if n else ""
-        with open(sys.argv[2], "a") as f: f.write("%s %s auth=%s body=%s\n" % (self.command, self.path, self.headers.get("Authorization"), b))
-        self.send_response(204 if self.command == "DELETE" else 200); self.send_header("Content-Length", "0"); self.end_headers()
-    do_DELETE = do_POST = do_GET = one
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
-"#,
-    );
     let ctl_log = t.join("ctl.log");
     write(&ctl_log, "");
-    let ctls = Bg::spawn(Command::new("python3").arg(t.join("ctl.py")).arg(g.ctlp.to_string()).arg(&ctl_log));
+    // the controller (was ctl.py, python's http.server): logs method, path, token and body;
+    // 204 for DELETE, 200 otherwise
+    let ctls = {
+        let log = ctl_log.clone();
+        http::serve_until_drop(g.ctlp, move |mut s| {
+            let Some(r) = http::read_request(&mut s) else { return };
+            let auth = r.header("Authorization").unwrap_or("None").to_string();
+            append(&log, format!("{} {} auth={auth} body={}\n", r.method, r.target, String::from_utf8_lossy(&r.body)));
+            http::respond(&mut s, "HTTP/1.0", if r.method == "DELETE" { 204 } else { 200 }, &[], b"");
+        })
+    };
     g.events(&[
         r#"{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}"#,
     ]);
