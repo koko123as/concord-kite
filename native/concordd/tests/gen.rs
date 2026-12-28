@@ -54,10 +54,9 @@ impl Gen {
         write(d.join("token"), "tok123\n");
         write(d.join("override/options"), "LOG_LEVEL=\nIPV6=0\nSNIFFER=1\n");
         symlink(&self.qjs, d.join("bin/qjs"));
-        // the core sanitize runs (lib/ld-musl-aarch64.so.1 bin/concord ... -d DIR): the stub
-        // rejects the first proxy of type bogus in DIR/p.yaml
-        stub(d.join("lib/ld-musl-aarch64.so.1"));
-        write(d.join("bin/concord"), "");
+        // the core sanitize runs (bin/concord run ... -d DIR, the static core directly): the
+        // stub rejects the first proxy of type bogus in DIR/p.yaml
+        stub_with(d.join("bin/concord"), "sanitize-core", &[]);
         self.no_sub_dns = false;
     }
     fn ini(&self, k: &str, v: &str) {

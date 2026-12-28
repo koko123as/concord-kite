@@ -21,6 +21,7 @@
 mod api;
 mod apk;
 mod apps;
+mod corebin;
 mod ebpf;
 mod exitip;
 mod fake6;

@@ -610,11 +610,8 @@ rules:
 fn core_rejects(lay: &Layout, sd: &Path) -> Option<usize> {
     let log = sd.join("log");
     let f = fs::File::create(&log).ok()?;
-    let mut c = Command::new(lay.lib().join("ld-musl-aarch64.so.1"));
-    c.arg("--library-path")
-        .arg(lay.lib())
-        .arg(lay.bin("concord"))
-        .arg("run")
+    let mut c = lay.core_cmd("");
+    c.arg("run")
         .arg("-c")
         .arg(sd.join("c.yaml"))
         .arg("-d")

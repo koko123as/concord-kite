@@ -5,6 +5,7 @@
 //! The device layout is unchanged since r8 (one directory, /data/adb/concord, with the module's
 //! scripts and binaries next to the user's data); see ARCHITECTURE.md.
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -69,9 +70,16 @@ impl Layout {
     pub fn bin(&self, name: &str) -> PathBuf {
         self.dir.join("bin").join(name)
     }
-    /// lib/: the core's musl loader and libraries
-    pub fn lib(&self) -> PathBuf {
-        self.dir.join("lib")
+    /// bin/concord, run directly: the core is a static ELF since it is built from source
+    /// (corebin); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`
+    pub fn core_cmd(&self, wrap: &str) -> Command {
+        if wrap.is_empty() {
+            Command::new(self.bin("concord"))
+        } else {
+            let mut c = Command::new(wrap);
+            c.arg(self.bin("concord"));
+            c
+        }
     }
     pub fn settings_ini(&self) -> PathBuf {
         self.dir.join("settings.ini")

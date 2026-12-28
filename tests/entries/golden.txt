@@ -212,7 +212,7 @@ ui: - Turn OFF Private DNS in system settings
 modpath: files removed
 tree: ./ 755
 tree: ./bin/ 755
-tree: ./bin/concord 755 f24da276e553
+tree: ./bin/concord 755 594fb0d20606
 tree: ./bin/concord.tag 644 ce5755ebccb8
 tree: ./bin/concord.user 644 e3b0c44298fc
 tree: ./bin/concordd 755 (wrapper)
