@@ -24,11 +24,21 @@ echo "core \$*" >> "$T/calls"
 exec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", $TP)); s.listen(); time.sleep(3600)' concord-fake-core
 PY
 chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
-for s in ebpf profiles concord geo; do
+for s in ebpf concord geo; do
   printf '#!/bin/sh\necho "%s.sh $* locked=${CONCORD_LOCKED:-}" >> "%s/calls"\n[ "$1 $2" = "update pb" ] && { echo "boom https://sub.example.com/x" >&2; exit 1; }\necho OK\n' "$s" "$T" > "$D/scripts/$s.sh"
 done
 : > "$T/calls"
-export CONCORD_DIR="$D" CONCORDD_UPDATE_GRACE=0
+# bin/curl for the updater's subscription downloads (concordd profile, in the worker): /a is a
+# profile, anything else fails like curl -f with the address in its message
+mkdir -p "$T/js"
+{
+  echo '#!/bin/sh'
+  echo 'for a; do U=$a; done'
+  echo "echo \"profile-dl \$U\" >> \"$T/calls\""
+  echo 'case "$U" in */a) echo "proxies: []" ;; *) echo "curl: (22) boom https://sub.example.com/x" >&2; exit 22 ;; esac'
+} > "$D/bin/curl"
+chmod 755 "$D/bin/curl"
+export CONCORD_DIR="$D" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 
 "$B" start > "$T/start.out" 2>&1 && ok "start" || { bad "start: $(cat "$T/start.out")"; cat "$D/run/web.log"; exit 1; }
@@ -84,20 +94,23 @@ wait_for "$T/calls" 60 "ebpf.sh up" && ok "adopted core restarted" || bad "adopt
 echo https://sub.example.com/a > "$D/profiles/pa/url"
 printf 'name=A\ninterval=1\nupdated=1000\n' > "$D/profiles/pa/meta"; echo pa > "$D/profiles/current"
 : > "$T/calls"; "$B" ctl replan > /dev/null
-wait_for "$T/calls" 50 "profiles.sh update pa" && ok "updater: due profile updated after a replan" || bad "updater did not run"
+wait_for "$T/calls" 50 "profile-dl https://sub.example.com/a" && ok "updater: due profile updated after a replan (in-process, no script)" || bad "updater did not run"
 wait_for "$T/calls" 30 "concord.sh apply" && ok "updater: current profile applied" || bad "no apply"
 grep -q '^retry_at=0$' "$D/profiles/pa/meta" && ok "updater: retry_at reset" || bad "retry_at"
+[ "$(cat "$D/profiles/pa/config.yaml" 2>/dev/null)" = "proxies: []" ] && ok "updater: downloaded profile in place" || bad "config.yaml: $(cat "$D/profiles/pa/config.yaml" 2>&1)"
 printf 'name=A\ninterval=1\nupdated=1000\n' > "$D/profiles/pa/meta"
 : > "$T/calls"; "$B" ctl replan > /dev/null; sleep 1
-grep -q "profiles.sh update pa" "$T/calls" && bad "updater: same profile run again at once" || ok "updater: a profile that just ran waits (no busy loop)"
+grep -q "profile-dl https://sub.example.com/a" "$T/calls" && bad "updater: same profile run again at once" || ok "updater: a profile that just ran waits (no busy loop)"
 mkdir -p "$D/profiles/pb"; echo https://sub.example.com/b > "$D/profiles/pb/url"; printf 'name=B\ninterval=1\nupdated=1000\n' > "$D/profiles/pb/meta"
 : > "$T/calls"; "$B" ctl replan > /dev/null
-wait_for "$D/run/service.log" 50 "update failed for B: boom <url>" && ok "updater: failure logged (redacted)" || bad "failure not logged"
+wait_for "$D/run/service.log" 50 "update failed for B: 下载失败：sub.example.com：服务器返回错误（curl 22：boom <url>）" && ok "updater: failure logged (host and reason, address redacted)" || bad "failure not logged: $(grep 'failed for B' "$D/run/service.log")"
 sleep 1
-n=$(grep -c "profiles.sh update pb" "$T/calls"); [ "$n" = 1 ] && ok "updater: failed profile waits 30 min (no retry loop)" || bad "updater retried $n times"
+n=$(grep -c "profile-dl https://sub.example.com/b" "$T/calls"); [ "$n" = 1 ] && ok "updater: failed profile waits 30 min (no retry loop)" || bad "updater retried $n times"
 r=$(awk -F= '$1=="retry_at"{print $2}' "$D/profiles/pb/meta"); [ "${r:-0}" -gt "$(date +%s)" ] && ok "updater: retry_at in the future" || bad "retry_at $r"
 n=$(grep -c "geo.sh update" "$T/calls"); [ "$n" -le 1 ] && ok "updater: geo job not repeated ($n)" || bad "geo ran $n times"
 "$B" stop > /dev/null
+# not due when the daemon starts again below (its download would meet the next bin/curl)
+printf 'name=A\ninterval=1\nupdated=%s\n' "$(date +%s)" > "$D/profiles/pa/meta"
 
 # ---- time limits: nothing a script does can hold a panel request or the state lock forever
 # (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app icons

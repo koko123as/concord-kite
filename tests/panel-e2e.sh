@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end test of the web panel (panel/, built into files/run/ui): a real concordd with fake
-# module dirs (like tests/api.sh: heavy scripts are stubs, profiles.sh is real), a mock core
+# module dirs (like tests/api.sh: heavy scripts are stubs, profiles are concordd's own), a mock core
 # controller (tests/panel/mock-controller.mjs), and headless Chromium (Python Playwright) driving
 # the panel through every call path. Fails on any browser console error or unexpected failed
 # request. Needs: CONCORDD (binary), node, python3 with playwright + chromium, curl.
@@ -97,7 +97,8 @@ echo "module installed"
 EOF
 chmod 755 "$T/bin/ksud"
 chmod 755 "$D/scripts/"*.sh
-# subscriptions are downloaded by the real profiles.sh with the host's curl (no DoH; bin/curl above)
+# subscriptions are downloaded by concordd (profile worker, run as the caller here: PROFILE_NO_DROP)
+# with the host's curl (no DoH; bin/curl above)
 cp "$REPO/files/settings.ini" "$D/settings.ini"
 PROBE_PORT=$((WEB_PORT + 20000))
 sed -i -e "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" -e "s/^CONTROLLER_PORT=.*/CONTROLLER_PORT=$CTL_PORT/" -e "s/^PROBE_PORT=.*/PROBE_PORT=$PROBE_PORT/" "$D/settings.ini"
@@ -155,7 +156,8 @@ PIDS="$PIDS $!"
 # scripts find busybox themselves (lib.sh find_bb: KSU / Magisk / APatch paths, then PATH), here
 # the stand-in in PATH
 ln -sf "$T/tools/bbwrap" "$T/bin/busybox"
-PATH="$T/bin:$PATH" CURL_NO_DOH=1 CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
+mkdir -p "$T/js"
+PATH="$T/bin:$PATH" CURL_NO_DOH=1 PROFILE_NO_DROP=1 CONCORD_JS_TMP="$T/js" CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
   CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 \
   "$CONCORDD" serve > "$T/daemon.log" 2>&1 &
 PIDS="$PIDS $!"

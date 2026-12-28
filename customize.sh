@@ -37,6 +37,8 @@ for _o in httpd:httpd updater:updater watchdog:watchdog; do
 done
 rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_health.awk $DATA/run/stopping
 rm -rf $DATA/www
+# scripts whose work moved into concordd (deleted, not forwarders)
+rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
@@ -87,7 +89,7 @@ set_perm_recursive $DATA/profiles 0 0 0700 0600
 chmod 600 $DATA/run/*.yaml $DATA/run/providers/* 2>/dev/null
 
 # r8: settings.ini SUB_URL -> "默认订阅" profile (nodes mode) when there are no profiles yet
-mig=$(DIR=$DATA sh $DATA/scripts/profiles.sh migrate 2>/dev/null)
+mig=$(CONCORD_DIR=$DATA $DATA/bin/concordd profile migrate 2>/dev/null)
 [ -n "$mig" ] && ui_print "- Moved SUB_URL to the profile \"默认订阅\" (nodes mode)"
 
 # start / restart the panel backend now when installing on a running system

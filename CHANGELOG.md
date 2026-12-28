@@ -18,6 +18,9 @@
 - 测试：面板端到端测试的假 GitHub 也提供模块 zip 与 `.sha256`、假 ksud 核对收到的是校验过的 zip，覆盖从检查到安装的完整链路；static 测试只核对 `upgrade.sh` 原样转发参数和退出码；daemon 测试覆盖检查失败写日志、升级失败的原因和锁释放。
 - 代理组图标下载并入 concordd（`fetch::icon`），删除 `scripts/fetchicon.sh`：面板 `a=groupicon` 不再起 Shell。规则不变：连接 5 秒、每次 10 秒、不重试、最大 1 MB；核心运行时先以 root 直连（经 TProxy 规则走核心），再以核心 gid 直连；整个请求不超过 `CONCORDD_LIMIT_ICON`（20 秒）。超过 1 MB 的文件现在由 curl `--max-filesize` 直接拒绝（curl 63，「文件超过大小上限」）。daemon 测试覆盖两条路径、大小上限和不留半截文件。
 - 删除 `scripts/upgrade.sh`（上一步只剩一行转发）：终端直接运行 `/data/adb/concord/bin/concordd update check|module|core`，用法和输出不变。今后迁进 concordd 的脚本直接删除，不留过渡薄壳；static 测试核对已删脚本在设备文件里没有调用者。
+- 订阅管理并入 concordd：`concordd profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-*|put-*|rules|put-rules|groups|migrate`（`profile.rs`），删除 `scripts/profiles.sh`（335 行）。面板接口和自动更新在进程内调用，不再起脚本；安装时的 r7 迁移改为 `concordd profile migrate`，安装脚本顺带删掉设备上已迁走的旧脚本。命令、输入输出、退出码和文案与旧脚本一致：`tests/profile.sh` 用旧 `profiles.sh` 录制 56 条命令的 golden（输出、错误、`profiles/` 目录树与权限），新实现逐条对照通过。
+- 订阅和远程覆写脚本改为降权下载：在 `concordd profile-worker`（本程序和 `bin/curl` 在 `/dev` 下的私有副本）里以 uid 9999 运行（直连用核心的 gid 3005，TProxy 规则放行；经核心那次用 gid 9999），只读 curl 输出的前 20 MB（脚本 4 MB），在 worker 里去 BOM / CR、检查是不是 Clash 配置、取三个响应头；守护进程只把检查过的内容放到位。每次 curl 有连接 / 总时长限制，一次任务 180 秒（`CONCORDD_LIMIT_DOWNLOAD`），全部更新整体 300 秒。concordd 不是 root 时拒绝下载。
+- 行为变化：下载只用自带 curl：先直连，失败且核心在运行时再经核心试一次；不再回退到 busybox wget 和一次性核心下载。`SUB_TLS_VERIFY=0` 现在是 curl 不校验证书（原来是改用不校验证书的 wget）。超过 20 MB 的订阅被拒绝（原来不限）。下载失败的原因改为与检查更新相同的 curl 文案（如「下载失败：主机：服务器返回错误（curl 22：…）」，原来是 wget 的英文原文或「没有返回错误信息」）；远程脚本下载失败同样写明主机和原因。`groups` 不再把找不到 `profile.yaml` 的 grep 报错输出到 stderr。用法提示改为 `usage: concordd profile ...`。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

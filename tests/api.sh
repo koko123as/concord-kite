@@ -104,6 +104,10 @@ start_server() {
         -e "s|/data/adb/modules/concord_tproxy/module.prop|$T/sys/module.prop|g" -e "s|/sdcard/concord-diag.txt|$T/diag.txt|g" -e '1s|^#!/system/bin/sh|#!/bin/sh|' \
         "$REPO/tests/api/cgi-r8-fix29" > "$D/www/cgi-bin/api"
       chmod 755 "$D/www/cgi-bin/api"
+      # the old CGI still calls the scripts that moved into concordd: test-only stand-ins
+      _b=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
+      printf '#!/bin/sh\nCONCORD_DIR="%s" exec "%s" profile "$@"\n' "$D" "$_b" > "$D/scripts/profiles.sh"
+      printf '#!/bin/sh\nCONCORD_DIR="%s" exec "%s" update "$@"\n' "$D" "$_b" > "$D/scripts/upgrade.sh"
       for f in "$D/run/ui"/*; do ln -sf "$f" "$D/www/$(basename "$f")"; done
       printf 'A:127.0.0.1\nD:*\n.js:application/javascript\n' > "$D/www/httpd.conf"
       ( cd "$D/www" && PATH="$T/bin:$PATH" BB="$T/tools/bbwrap" exec busybox httpd -f -p "127.0.0.1:$PORT" -h "$D/www" -c "$D/www/httpd.conf" ) &
@@ -274,7 +278,7 @@ SUB_DNS=0"
 [ "$(cat "$D/override/options")" = "$(printf 'LOG_LEVEL=debug\nIPV6=1\nSNIFFER=0')" ] && ok "options: file written" || bad "options: $(cat "$D/override/options")"
 req options-after GET "$A?a=options"
 
-# profiles (profiles.sh does the work)
+# profiles (concordd's profile module does the work)
 req profile-select-missing POST "$A?a=profile_select&id=zz"
 req profile-select POST "$A?a=profile_select&id=pb"
 [ "$(cat "$D/profiles/current")" = pb ] && ok "profile_select: current switched" || bad "profile_select"

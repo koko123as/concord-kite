@@ -258,10 +258,8 @@ pub enum Limit {
     Check,
     /// one download: subscription, geo databases, module / core upgrade
     Download,
-    /// profiles.sh update-all (one download per profile)
+    /// `profile update-all` (one download per profile, one after the other)
     UpdateAll,
-    /// profiles.sh changes that do not download (set, select, put-*, delete)
-    Profile,
     /// concord.sh apply / rollback (regenerate, override script, reload)
     Apply,
     /// concord.sh start / restart (waits for the core's listener)
@@ -283,7 +281,6 @@ impl Limit {
             Limit::Check => ("CHECK", 30),
             Limit::Download => ("DOWNLOAD", 180),
             Limit::UpdateAll => ("UPDATE_ALL", 300),
-            Limit::Profile => ("PROFILE", 60),
             Limit::Apply => ("APPLY", 90),
             Limit::Start => ("START", 120),
             Limit::Stop => ("STOP", 45),

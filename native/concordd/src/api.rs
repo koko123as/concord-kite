@@ -1,7 +1,7 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
 //! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that need the module's scripts (profiles.sh, concord.sh apply / start / stop, geo.sh,
+//! that need the module's scripts (concord.sh apply / start / stop, geo.sh,
 //! ebpf.sh) still run them, under the state lock; module / core updates are update.rs.
 use std::fs;
 use std::path::Path;
@@ -139,29 +139,27 @@ impl Ctx<'_> {
     fn running(&self) -> bool {
         alive(&self.p.run.join("concord.pid"), "concord").is_some()
     }
-    /// profiles.sh ARGS (stdin optional); its error (last 3 lines, redacted) as a 400 answer
+    /// `profile::run` ARGS (in-process; the caller holds the state lock); its error (last 3
+    /// lines, redacted) as a 400 answer
     fn profiles(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Response> {
-        let l = match args.first().copied().unwrap_or("") {
-            "add-url" | "update" | "set-url" | "put-script" => Limit::Download,
-            "update-all" => Limit::UpdateAll,
-            _ => Limit::Profile,
-        };
-        let o = run_script(self.p, "profiles.sh", args, Some(stdin.unwrap_or(b"")), true, l);
-        let o = in_time(o, "配置操作", l)?;
-        if o.code != 0 {
-            let e = redact(&o.stderr, &self.tok);
-            let e = tail_lines(&e, 3);
-            let mut m: String = e.split('\n').map(|l| format!("{l} ")).collect();
-            if e.is_empty() {
-                m = format!("操作失败：{}", why(&o, &self.tok, 3));
+        match crate::profile::run(self.p, args, stdin.unwrap_or(b"")) {
+            Ok(d) => {
+                if !d.warn.is_empty() {
+                    crate::util::log(self.p, "profile", &redact(&d.warn, &self.tok));
+                }
+                let mut s = String::from_utf8_lossy(&d.out).into_owned();
+                while s.ends_with('\n') {
+                    s.pop();
+                }
+                Ok(s)
             }
-            return Err(bad(&m));
+            Err(e) => {
+                let e = redact(&e, &self.tok);
+                let e = tail_lines(&e, 3);
+                let m: String = e.split('\n').map(|l| format!("{l} ")).collect();
+                Err(bad(&m))
+            }
         }
-        let mut s = o.stdout;
-        while s.ends_with('\n') {
-            s.pop();
-        }
-        Ok(s)
     }
     /// concord.sh apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
@@ -387,88 +385,8 @@ fn core(c: &Ctx) -> R {
 }
 
 // ------------------------------------------------------------------ profiles
-fn esc(s: &str) -> String {
-    let j = json_str(s);
-    j[1..j.len() - 1].to_string()
-}
-
-fn profile_ids(p: &Paths) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for l in cat(&p.prof.join("order")).lines() {
-        ids.push(l.to_string());
-    }
-    let mut dirs: Vec<String> = fs::read_dir(&p.prof)
-        .map(|r| r.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    dirs.sort();
-    ids.extend(dirs);
-    let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|i| seen.insert(i.clone())).filter(|i| valid_id(i) && p.prof.join(i).is_dir()).collect()
-}
-
-fn profile_json(p: &Paths, id: &str, cur: &str) -> String {
-    let d = p.prof.join(id);
-    let meta = read_text(&d.join("meta")).unwrap_or_default();
-    let m = |k: &str| kv_get(&meta, k).unwrap_or_default();
-    let num = |s: String| {
-        let d = digits(&s);
-        let t = d.trim_start_matches('0');
-        if t.is_empty() {
-            "0".to_string()
-        } else {
-            t.to_string()
-        }
-    };
-    let nr = read_text(&d.join("rules")).map(|t| t.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
-    let sc = if nonempty(&d.join("script_url")) {
-        "remote"
-    } else if nonempty(&d.join("script.js")) {
-        "local"
-    } else {
-        "none"
-    };
-    let ui = m("userinfo");
-    let userinfo = if ui.is_empty() {
-        "null".to_string()
-    } else {
-        let mut u: Vec<(String, String)> = Vec::new();
-        for part in ui.split(';') {
-            let q: String = part.chars().filter(|c| *c != ' ').collect();
-            if let Some((k, v)) = q.split_once('=') {
-                if !u.iter().any(|(x, _)| x == k) {
-                    u.push((k.to_string(), v.to_string()));
-                }
-            }
-        }
-        let g = |k: &str| num(u.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default());
-        format!(
-            "{{\"upload\":{},\"download\":{},\"total\":{},\"expire\":{}}}",
-            g("upload"),
-            g("download"),
-            g("total"),
-            g("expire")
-        )
-    };
-    format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\",\"type\":\"{}\",\"mode\":\"{}\",\"updated\":{},\"interval\":{},\"current\":{},\"hasConfig\":{},\"rules\":{},\"script\":\"{}\",\"userinfo\":{}}}",
-        id,
-        esc(&m("name")),
-        esc(&m("type")),
-        esc(&m("mode")),
-        num(m("updated")),
-        num(m("interval")),
-        id == cur,
-        nonempty(&d.join("config.yaml")),
-        nr,
-        sc,
-        userinfo
-    )
-}
-
 fn profiles_list(p: &Paths) -> String {
-    let cur = current_id(p);
-    let items: Vec<String> = profile_ids(p).iter().map(|id| profile_json(p, id, &cur)).collect();
-    format!("[{}]\n", items.join(","))
+    crate::profile::list_json(p)
 }
 
 fn profile_add(c: &Ctx) -> R {
@@ -603,76 +521,12 @@ fn script(c: &Ctx) -> R {
     ))
 }
 
-/// proxy-group names of a profile (profiles.sh groups, the same line rules)
-fn group_names(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut on = false;
-    for raw in text.lines() {
-        let l = raw.trim_end_matches('\r');
-        if let Some(c) = l.chars().next() {
-            if !matches!(c, ' ' | '\t' | '#' | '-') {
-                on = l.starts_with("proxy-groups:");
-                continue;
-            }
-        }
-        if !on {
-            continue;
-        }
-        let Some(pos) = l.find("name:") else { continue };
-        let t = l.trim_start_matches(' ');
-        let lead_ok = {
-            let after_dash = t.strip_prefix('-').map(|r| r.trim_start_matches(' '));
-            match after_dash {
-                Some(r) => r.starts_with("name:") || r.starts_with("{name:") || r.starts_with('{'),
-                None => l.starts_with(' ') && t.starts_with("name:"),
-            }
-        };
-        if !lead_ok {
-            continue;
-        }
-        let v = l[pos + 5..].trim_start_matches([' ', '\t']);
-        let name = if let Some(r) = v.strip_prefix('"') {
-            r.split('"').next().unwrap_or("").to_string()
-        } else if let Some(r) = v.strip_prefix('\'') {
-            r.split('\'').next().unwrap_or("").to_string()
-        } else {
-            let mut s = v.split([',', '}']).next().unwrap_or("").to_string();
-            // sub(/[ \t]+#.*$/, ""): a comment after blanks
-            let b = s.as_bytes();
-            if let Some(i) = (1..b.len()).find(|&i| b[i] == b'#' && (b[i - 1] == b' ' || b[i - 1] == b'\t')) {
-                s.truncate(i);
-            }
-            s.trim_end_matches([' ', '\t']).to_string()
-        };
-        if !name.is_empty() && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    out
-}
-
 fn groups(c: &Ctx) -> R {
     c.need_id()?;
-    let d = c.p.prof.join(&c.id);
-    if !d.is_dir() {
-        return Err(bad("配置不存在 "));
+    match crate::profile::groups_json(c.p, &c.id) {
+        Ok(j) => Ok(json("200 OK", j)),
+        Err(e) => Err(bad(&format!("{e} "))),
     }
-    let meta = read_text(&d.join("meta")).unwrap_or_default();
-    let src = if kv_get(&meta, "mode").as_deref() == Some("full") {
-        d.join("config.yaml")
-    } else {
-        let pf = c.p.dir.join("profile.yaml");
-        if read_text(&pf).map(|t| t.contains("__SUB_URL__")).unwrap_or(false) {
-            pf
-        } else {
-            c.p.script("profile.default.yaml")
-        }
-    };
-    let mut names = group_names(&read_text(&src).unwrap_or_default());
-    names.push("DIRECT".into());
-    names.push("REJECT".into());
-    let items: Vec<String> = names.iter().map(|n| json_str(n)).collect();
-    Ok(json("200 OK", format!("[{}]\n", items.join(","))))
 }
 
 // ------------------------------------------------------------------ options / settings
@@ -1302,11 +1156,5 @@ mod tests {
         assert_eq!(qs("ab=1&a=2", "a"), "2");
         assert_eq!(qs("name=%E6%96%B0+x", "name"), "新 x");
         assert_eq!(qs("a=1", "b"), "");
-    }
-
-    #[test]
-    fn groups_like_profiles_sh() {
-        let y = "proxies:\n  - {name: n1}\nproxy-groups:\n  - name: PROXY\n    type: select\n  - {name: \"A B\", type: url-test}\n  - {name: 'C', type: select}\n  - name: D # note\nrules:\n  - name: X\n";
-        assert_eq!(group_names(y), vec!["PROXY", "A B", "C", "D"]);
     }
 }

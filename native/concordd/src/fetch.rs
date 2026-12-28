@@ -64,7 +64,8 @@ pub fn host(url: &str) -> String {
     r.split(['/', ':', '?']).next().unwrap_or("").to_string()
 }
 
-fn doh_servers(ini: &Ini) -> Vec<String> {
+/// DoH servers (DOH_SERVERS env for tests, else settings, else the two fixed ones)
+pub fn doh_servers(ini: &Ini) -> Vec<String> {
     let v = std::env::var("DOH_SERVERS")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -110,6 +111,24 @@ pub fn why(rc: i32, stderr: &str, host: &str, o: &Opts, doh: &[String], tok: &st
         .or_else(|| red.lines().filter(|l| !l.trim().is_empty()).last().map(str::to_string))
         .unwrap_or_default();
     format!("{host}：{w}（curl {rc}{}）", if cl.is_empty() { String::new() } else { format!("：{cl}") })
+}
+
+/// SUB_UA, else clash.meta (newlines dropped: it goes on curl's command line)
+pub fn user_agent(ini: &Ini) -> String {
+    let u: String = ini.raw("SUB_UA").unwrap_or("").chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    if u.is_empty() {
+        "clash.meta".to_string()
+    } else {
+        u
+    }
+}
+
+/// The CA file curl verifies against: CURL_CA_FILE (tests), else Android's store as one PEM.
+pub fn ca_file(lay: &Layout) -> Option<PathBuf> {
+    match std::env::var_os("CURL_CA_FILE") {
+        Some(f) => Some(PathBuf::from(f)),
+        None => ca_bundle(lay),
+    }
 }
 
 /// Android's CA store as one PEM file (OpenSSL 3 cannot look up Android's old-hash file names),
@@ -167,14 +186,7 @@ pub fn get(lay: &Layout, url: &str, out: &Path, o: &Opts) -> Result<(), Fail> {
     if !curl.is_file() {
         return Err(fail(127, ""));
     }
-    let ua = {
-        let u = ini.raw("SUB_UA").unwrap_or("").to_string();
-        if u.is_empty() {
-            "clash.meta".to_string()
-        } else {
-            u
-        }
-    };
+    let ua = user_agent(&ini);
     // private scratch for the proxy config (-K)
     let sd = lay.scratch(&format!("fetch{}", seq()));
     let _ = fs::remove_dir_all(&sd);
@@ -188,10 +200,8 @@ pub fn get(lay: &Layout, url: &str, out: &Path, o: &Opts) -> Result<(), Fail> {
         o.retry.to_string(),
     ]);
     base.extend(["-A".into(), ua]);
-    if let Ok(f) = std::env::var("CURL_CA_FILE") {
-        base.extend(["--cacert".into(), f]);
-    } else if let Some(cb) = ca_bundle(lay) {
-        base.extend(["--cacert".into(), cb.display().to_string()]);
+    if let Some(f) = ca_file(lay) {
+        base.extend(["--cacert".into(), f.display().to_string()]);
     }
     if let Some(m) = o.max_bytes {
         base.extend(["--max-filesize".into(), m.to_string()]);

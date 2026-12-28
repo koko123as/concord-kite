@@ -70,8 +70,13 @@ pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, not_before: u64) -> Vec<(u64, 
 fn run_profile(p: &Paths, id: &str) {
     let meta = p.prof.join(id).join("meta");
     let name = kv_get(&read_text(&meta).unwrap_or_default(), "name").unwrap_or_default();
-    let o = run_script(p, "profiles.sh", &["update", id], None, true, Limit::Download);
-    if o.code == 0 {
+    let r = crate::profile::run(p, &["update", id], b"");
+    if let Ok(d) = &r {
+        if !d.warn.is_empty() {
+            log(p, "updater", &format!("{name}: {}", redact(&d.warn, &token(p))));
+        }
+    }
+    if r.is_ok() {
         meta_set(&meta, "retry_at", "0");
         log(p, "updater", &format!("updated {name}"));
         if current_id(p) == id {
@@ -81,7 +86,7 @@ fn run_profile(p: &Paths, id: &str) {
         }
     } else {
         meta_set(&meta, "retry_at", &(now_secs() + 1800).to_string());
-        let why = tail_lines(&redact(&o.stderr, &token(p)), 1);
+        let why = tail_lines(&redact(&r.err().unwrap_or_default(), &token(p)), 1);
         log(p, "updater", &format!("update failed for {name}: {why}"));
     }
 }

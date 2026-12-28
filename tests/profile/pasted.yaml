@@ -1,0 +1,6 @@
+proxy-providers:
+  pp: {type: file, path: ./x.yaml}
+proxy-groups:
+  - name: PG
+    type: select
+    use: [pp]

@@ -5,7 +5,7 @@ One process (r8-fix30) for what used to be three shell parts:
 - **panel**: static files from `run/ui` and the panel API (`/cgi-bin/api?a=...`) on
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
   Origin checks, status codes, JSON shapes, messages; `tests/api.sh` holds the recorded answers).
-  Reads never start a process; changes that need the module's scripts (profiles.sh, concord.sh
+  Reads never start a process; changes that need the module's scripts (concord.sh
   apply / start / stop / rollback, geo.sh, ebpf.sh) run them under the state lock.
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
   concord.sh; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
@@ -24,6 +24,10 @@ time.
   (`src/update.rs`); downloads through `bin/curl` (`src/fetch.rs`, the old vcurl rules), sha256 in
   `src/sha256.rs`. The panel API calls it in-process; the terminal runs `bin/concordd update` (no script).
 - **proxy-group icons** (was `fetchicon.sh`): `fetch::icon`, called in-process by `a=groupicon`.
+- **profiles / subscriptions** (was `profiles.sh`): `concordd profile ...` (`src/profile.rs`); the
+  panel API and the updater call it in-process. Downloads run in a worker without root
+  (`concordd profile-worker`: uid 9999, the core's gid 3005 so the TProxy rules skip it; gid 9999
+  for the try through the core), at most 20 MB, curl's time limits and `CONCORDD_LIMIT_DOWNLOAD`.
 
 Dependencies (locked in Cargo.lock): `libc` (already used by kited) for kill / setsid / pidfd_open /
 timerfd / eventfd / poll / localtime_r / setresuid, and `saphyr-parser` (YAML events; pulls
@@ -33,6 +37,7 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | version`.
+Usage: `concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
-`CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60).
+`CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
+`CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev).

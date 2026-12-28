@@ -27,7 +27,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
 | 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`upgrade.sh` 已删，终端直接调 `bin/concordd update` | 已完成 |
 | 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
-| 订阅管理 | `scripts/profiles.sh` | `profile` 模块（下载降权、限大小与时间） |
+| 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
 | 公共 Shell 函数 | `scripts/lib.sh` | 只剩薄壳仍需要的部分 |
@@ -38,7 +38,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -65,7 +65,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 更新走哪条路 | `settings.ini` 的 `UPDATE_VIA_CORE`（默认 0） | 1 且核心运行时经核心入站 `127.0.0.1:PROBE_PORT`，否则直连（DoH 回退） |
 | 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验；concordd 编译时嵌入；`settings.ini` 默认文件由它生成 |
 | 设置值 | `/data/adb/concord/settings.ini` | concordd 按「同名键取第一个」读取；面板通过 API 写入（整行替换） |
-| 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js`），当前配置 `profiles/current`，顺序 `profiles/order` | `meta` 是 key=value，不被 source |
+| 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js` / `script_url`），当前配置 `profiles/current`，顺序 `profiles/order` | 只由 `profile.rs` 写；`meta` 是 key=value，不被 source |
 | 覆写选项 | `override/options`（LOG_LEVEL / IPV6 / SNIFFER）、`override/rules` | |
 | 核心运行的配置 | `run/profile.gen.yaml` | 由 `concordd gen` 生成，可重建；`run/profile.good.yaml` 是核心最后接受的一份 |
 | 订阅节点（nodes 模式） | `run/providers/sub.yaml` | 由生成器从 `profiles/<id>/config.yaml` 派生 |
@@ -80,6 +80,13 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - 输出是 JSON（YAML 1.2 子集），格式同 `JSON.stringify(v, null, 2)`，第一行是生成说明注释。
 - 不可解析节点用一次性核心找出并剔除（`run/sanitize.cache` 按节点内容缓存）；覆写脚本在 QuickJS 上以 JSON 收发，uid/gid 9999、15 秒、128 MB。
 - 给用户看的消息写 stderr（`WARN: ` / `INFO: ` / `ERROR: `），concord.sh 原样展示；改动措辞需同步 `tests/gen/golden/*.err`。
+
+## 订阅 / 配置存储（`concordd profile ...`）
+
+- 命令与原 `profiles.sh` 相同（`list`、`add-url NAME MODE`、`add-yaml NAME MODE`、`update ID`、`update-all`、`delete`、`select`、`set ID name|mode|interval V`、`set-url`、`get-*` / `put-*`、`rules` / `put-rules`、`groups`、`migrate`），stdin / stdout / 退出码与错误文案不变，只有下载失败的原因改成 curl 原因文案（`tests/profile.sh` 的 golden 由旧实现录制，改动处见 CHANGELOG）。面板 API 和自动更新在进程内调用 `profile::run`，持状态锁；终端直接调不拿锁（同旧脚本）。
+- 下载（订阅、远程覆写脚本）在 `concordd profile-worker` 里进行：它是本二进制和 `bin/curl` 在 `/dev` 下的私有副本（`/data/adb` 对非 root 不可进入），启动前降权（原始系统调用 setgroups + setresgid + setresuid，并确认回不到 root）：直连用 uid 9999 / gid 3005（核心的 gid，TProxy 规则放行），附加组 3003（inet）；经核心那次用 gid 9999。worker 读 curl 的 stdout，最多 20 MB（脚本 4 MB），去 BOM / CR、检查是不是 Clash 配置、只取 `subscription-userinfo`、`profile-update-interval`、`content-disposition` 三个头；守护进程只把检查过的字节放到位。非 root 运行时拒绝下载（测试用 `PROFILE_NO_DROP=1`）。
+- 路线：先直连（DoH、CA 校验；`SUB_TLS_VERIFY=0` 时 curl `--insecure`），失败且核心在运行时再经核心试一次；内容被拒（不是配置、超大）不再重试。时限：每次 curl 自己的连接 / 总时长（`PROFILE_CT` / `PROFILE_MT`，默认 15 / 120 秒），一次下载任务 `CONCORDD_LIMIT_DOWNLOAD`（180 秒），`update-all` 整体 `CONCORDD_LIMIT_UPDATE_ALL`（300 秒，到点后剩下的报告未更新）。
+- 不再用 busybox wget 和一次性核心下载（原 fix14 / fix16 的回退）。
 
 ## 模块 / 核心升级（`concordd update check|module|core [auto|release|alpha]`）
 

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by concord.sh, profiles.sh, web.sh, geo.sh, ebpf.sh and action.sh.
+# Sourced by concord.sh, web.sh, geo.sh, ebpf.sh and action.sh.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
 PROF=$DIR/profiles

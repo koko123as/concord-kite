@@ -29,7 +29,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
   - **仅节点**：只取节点，用模块自带规则（局域网 / GEOSITE cn / GEOIP CN 直连，其余走代理）。
 - 端口、控制器、入站等由模块强制，订阅改不动；订阅 DNS 可选用，核心拒绝时自动退回内置 DNS。
 - 核心解析不了的节点自动跳过并提示，整份订阅不会因此失败。
-- https 订阅默认校验证书（系统证书库），域名经 DoH 解析。
+- https 订阅默认校验证书（系统证书库），域名经 DoH 解析。订阅和远程覆写脚本由 concordd 降权下载（不以 root 运行，单个订阅最大 20 MB，有超时）；核心运行时直连失败会再经核心试一次。终端：`/data/adb/concord/bin/concordd profile list|update ID|update-all|...`。
 
 ### 覆写
 - **覆写规则**：每个配置单独的自定义规则，插在最前面。
