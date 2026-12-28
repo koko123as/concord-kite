@@ -1,5 +1,5 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
-//! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
+//! of r8-fix29 (native/concordd/tests/api.rs holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
 //! that start / stop / apply run `concordd service ...` (and `concordd ebpf`) as a child process, under
 //! the state lock; module / core updates are update.rs, Geo updates geo.rs.

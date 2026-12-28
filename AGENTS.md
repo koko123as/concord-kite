@@ -15,15 +15,17 @@
 
 ## 新增命令组 / 接口时
 
-- 同步：concordd CLI 用法（`main.rs` 的 USAGE 与 README）、面板（`panel/src`）、仍在的 Shell 调用方和测试（`tests/api.sh` 契约、`tests/daemon.sh`、`tests/panel-e2e.sh`）。
+- 同步：concordd CLI 用法（`main.rs` 的 USAGE 与 README）、面板（`panel/src`）、入口脚本和测试（`native/concordd/tests/api.rs` 契约、`daemon.rs`、`panel_e2e.rs`，入口变化还有 `tests/entries.sh`）。
 - 面板 API 的 JSON 字段、状态码、错误文案变化时，在提交说明里列出受影响的调用方（Shell / concordd / 面板 / tests）。
 - 给用户看的消息保持中文，生成器的 `WARN/INFO/ERROR` 措辞变化要更新 golden。
 
 ## 验证
 
-- 所有测试在 dash 下跑，CI 里 mksh、busybox sh 也要过：`tests/static.sh`、`settings.sh`、`lock.sh`、`dataplane.sh`、`gen.sh`、`profile.sh`、`geo.sh`、`service.sh`、`entries.sh`、`api.sh`、`daemon.sh`、`panel-e2e.sh`；Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`。编译用 `-j1`。
+- concordd 的行为测试是 cargo 集成测试（`native/concordd/tests/*.rs`，`cargo test` 一起跑）：`settings`、`lock`、`static_checks`、`gen`、`profile`、`geo`、`service`、`api`、`daemon`、`dataplane`、`panel_e2e`。golden 和 fixture 仍在 `tests/<名字>/`；`UPDATE_GOLDEN=1` 重录（看 diff 再提交），`CONCORDD=路径` 测另一个构建（CI 用打包的静态二进制），`REQUIRE_PANEL=1` / `REQUIRE_NODE=1` 让缺面板构建 / node / playwright 时失败而不是跳过。共用的桩、计数（`ok` / `FAIL` 行，`-- --nocapture` 可见）和 grep 式断言在 `tests/common/mod.rs`；手机上的程序（curl、ip、iptables、kited、pm、核心加载器等）仍是测试运行时写进临时目录的小脚本桩。
+- Shell 测试只剩模块管理器入口：`tests/entries.sh`（dash、mksh、busybox sh 都要过），CI 另对四个入口、`tests/*.sh`、`tools/*.sh` 做三种 shell 的 `-n` 语法检查。
+- Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`。编译用 `-j1`。
 - 修缺陷先写能复现的测试；改解析器补 fixture / golden。
-- 守护进程以子进程运行 `concordd service ...` 和 `concordd ebpf ...`；Shell 测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.sh`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.sh`（ip / iptables / tc / kited 桩 + 旧脚本录制的 golden）覆盖。
+- 守护进程以子进程运行 `concordd service ...` 和 `concordd ebpf ...`；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.rs`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.rs`（ip / iptables / tc / kited 桩 + 旧脚本录制的 golden）覆盖。
 - 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令。
 
 ## Git

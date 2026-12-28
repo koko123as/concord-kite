@@ -5,7 +5,7 @@
 //!                    diag|web start|stop|restart|status|action
 //!
 //! Output, exit codes, service.log lines and files written are those of concord.sh
-//! (`tests/service.sh` compares against a golden recorded from it). The panel API, the
+//! (`tests/service.rs` compares against a golden recorded from it). The panel API, the
 //! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
 //! which keeps their time limits (the whole process group is killed at the limit).
 //!
@@ -1174,7 +1174,7 @@ mod tests {
         (port, h)
     }
 
-    // the cases tests/lock.sh checked on lib.sh api (the curl client concordd replaced)
+    // the cases the old tests/lock.sh checked on lib.sh api (the curl client concordd replaced)
     #[test]
     fn clash_like_the_old_api_client() {
         let z = Duration::ZERO;

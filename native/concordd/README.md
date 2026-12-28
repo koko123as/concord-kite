@@ -4,12 +4,12 @@ One process (r8-fix30) for what used to be three shell parts:
 
 - **panel**: static files from `run/ui` and the panel API (`/cgi-bin/api?a=...`) on
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
-  Origin checks, status codes, JSON shapes, messages; `tests/api.sh` holds the recorded answers).
+  Origin checks, status codes, JSON shapes, messages; `tests/api.rs` holds the recorded answers).
   Reads never start a process; changes run `concordd service apply / start / stop / rollback`
   (and `concordd ebpf`) as a child process under the state lock, with a time limit for its process group.
 - **service** (was `concord.sh`): `concordd service start|stop|restart|status|apply|reload|
   rollback|revisions|token|panel|diag|web|action` (`src/service.rs`), same output and service.log
-  lines (`tests/service.sh` golden from the old script).
+  lines (`tests/service.rs` golden from the old script).
 - **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`); a
   tiny `concordd guard` restarts `serve` when it dies unexpectedly (1 s .. 30 s back-off).
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
@@ -23,7 +23,7 @@ One process (r8-fix30) for what used to be three shell parts:
   `concordd ebpf run`, which restarts kited and reads its JSON events) and `concordd apps uids`
   (`src/apps.rs`, per-app selection). The helper netfilter rules (was `ebpf-rules.sh`) are
   `src/rules.rs`, a child module of `ebpf`. Same output, service.log lines, state files and ip /
-  iptables / tc / kited calls as the old scripts (`tests/dataplane.sh` golden).
+  iptables / tc / kited calls as the old scripts (`tests/dataplane.rs` golden).
 
 - **module manager entries** (were the bodies of `customize.sh`, `service.sh`, `uninstall.sh`):
   `concordd install MODPATH [BOOTMODE]` (the installer step; every message one line on stdout,
@@ -56,7 +56,10 @@ timerfd / eventfd / poll / localtime_r / setresuid, and `saphyr-parser` (YAML ev
 small module. Device paths come from `src/paths.rs` (`Layout`).
 
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
-Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
+Tests: `cargo test` runs the unit tests and the integration tests in `tests/*.rs` (settings, lock,
+static checks, gen, profile, geo, service, api, daemon, dataplane, panel_e2e; `CONCORDD=path` tests
+another build of the binary, `UPDATE_GOLDEN=1` rewrites a golden file). The four module manager
+entries stay a shell test: `sh ../../tests/entries.sh` (dash, mksh, busybox sh).
 
 Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,

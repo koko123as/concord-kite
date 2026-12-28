@@ -15,7 +15,7 @@
 //!                         DNS cache reset, FAIL_MODE=closed guard, optional features -> fallbacks)
 //!
 //! Output, exit codes, service.log lines, state files and every ip / iptables / ip6tables / tc /
-//! kited command are those of the old scripts (`tests/dataplane.sh` compares them with a golden
+//! kited command are those of the old scripts (`tests/dataplane.rs` compares them with a golden
 //! recorded from ebpf.sh); only the command name in the caller line and the usage changed.
 //!
 //! The helper netfilter rules (core gid mark, DNS hijack, IPv6 / fake-IPv6 fail-fast, the per-app

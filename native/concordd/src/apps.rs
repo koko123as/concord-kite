@@ -8,7 +8,7 @@
 //! the per-app parts of the eBPF helper chains `rules.rs` builds (DNS hijack, IPv6 fail-fast,
 //! fake IPv6, FAIL_MODE=closed guard, the per-app fallback): they issue exactly the ip(6)tables
 //! commands apps.sh's app_filter / app_apply_unproxied did, in the same order
-//! (`tests/dataplane.sh` compares the call sequence with a golden recorded from apps.sh).
+//! (`tests/dataplane.rs` compares the call sequence with a golden recorded from apps.sh).
 //!
 //!   concordd apps uids            uids of the selected apps, one per line (sorted, unique)
 use std::fs;

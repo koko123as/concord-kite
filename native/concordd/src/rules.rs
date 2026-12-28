@@ -5,7 +5,7 @@
 //!
 //! Every ip / iptables / ip6tables command, its arguments, its order, whether its stdout / stderr
 //! is dropped, the exit status each step looks at, the service.log lines and the state files are
-//! those of the shell functions (`tests/dataplane.sh` compares them with a golden recorded from
+//! those of the shell functions (`tests/dataplane.rs` compares them with a golden recorded from
 //! ebpf-rules.sh, including stubs that print on both streams and fail on purpose). A child module
 //! of `ebpf`: it reads the settings and paths `Eb` derived, like the shell read the variables
 //! ebpf.sh set.

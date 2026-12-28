@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(json_str("a\"b\\c\td"), "\"a\\\"b\\\\c\\td\"");
         assert_eq!(json_str("l1\nl2\r\x01"), "\"l1\\nl2\"");
         assert_eq!(json_str("中文"), "\"中文\"");
-        // (the cases tests/static.sh checked on lib.sh json_str)
+        // (the cases the old tests/static.sh checked on lib.sh json_str)
         assert_eq!(json_str("a\nb"), "\"a\\nb\"");
         assert_eq!(json_str("a\tb"), "\"a\\tb\"");
         assert_eq!(json_str("plain text"), "\"plain text\"");

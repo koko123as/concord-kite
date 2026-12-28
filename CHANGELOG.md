@@ -49,6 +49,13 @@
 - 行为变化：入口不再 source settings.ini，由 concordd 读：同一个键写了多次时第一个生效（以前开机 / 安装时最后一个生效，现在与 concordd 其他地方一致）；settings.ini 不存在时开机什么都不启动并在 stderr 说明（以前 source 失败同样不启动）。新增：`concordd install` 没跑完（concordd 无法执行等）时安装器 `abort`，不再装上一个缺文件的模块；`concordd uninstall` 遇到空 / 相对 / `/` 的 `CONCORD_DIR` 什么都不做、退出 1。开机等待的进程由 `sh service.sh` 的子 shell 变成 `concordd boot`（caller 行里的父进程命令行随之变化）。
 - CI：打包前核对 `files/scripts/` 里只有数据文件（`settings.def`、`override.mjs`、`profile.default.yaml` 都在、没有 `.sh`）。
 
+### 测试迁到 cargo
+- concordd 的行为测试从 Shell 驱动改为 cargo 集成测试（`native/concordd/tests/*.rs`，`cargo test` 一起跑）：`settings`、`lock`、`static_checks`、`gen`、`profile`、`geo`、`service`、`api`、`daemon`、`dataplane`、`panel_e2e`，删除 `tests/` 下对应的 11 个 `.sh`（约 2600 行）。golden 与 fixture 原样复用（`tests/gen/golden`、`tests/api/golden`、`tests/profile/golden.txt`、`tests/geo/golden.txt`、`tests/service/golden.txt`、`tests/dataplane/golden.txt` 一个字节没改），每个检查点一一对应、断言条数不变（逐项计数：静态检查 44、设置 62、锁 13、配置生成 32、订阅 7、Geo 4、启停 18、面板 API 100、看守 100、数据面 191，面板端到端由 `tests/panel/e2e.py` 报告，条数不变）。
+- 测试跑的是构建出的二进制：本地是 cargo 刚编出的，CI 用打包进模块的静态 aarch64 版（`CONCORDD`）；端口改为每次取空闲端口，可与其他测试同时跑；`UPDATE_GOLDEN=1` 照旧重录。手机上的程序（curl、ip / iptables / tc、kited、pm、核心加载器等）仍是运行时写进临时目录的小脚本桩，假服务器仍用 python3 / node。新增测试专用依赖 `regex`（dev-dependency，不进二进制，release 体积不变）。
+- Shell 测试只剩模块管理器入口 `tests/entries.sh`（dash、mksh、busybox sh）；CI 对四个入口、`tests/*.sh`、`tools/*.sh` 做三种 shell 的 `-n` 语法检查（新增 dash）。面板 API 与 r8-fix29 Shell CGI 的对照（`API_SERVER=cgi`）和延迟测量（`BENCH=1`）保留在 `api` 测试里。
+- CI：concordd 任务只跑单元测试并编译集成测试；build 任务装 Rust 后用打包的二进制跑全部集成测试（需要固定版本的 qjs / curl、构建好的面板和 Chromium）。
+- 旧驱动里从旧脚本录制 golden 的 `ORIG=REV` 模式没有迁：被录制的旧脚本已全部删除，golden 已冻结。
+
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。
 - 修复（共同根因）：面板用一个全局「进行中」标记，几乎所有按钮在任何操作进行时都不能点；请求没有超时，一个不返回的请求（诊断）让标记永远不清。concordd 跑脚本也没有时限，挂住的脚本一直占着状态锁，之后每个修改操作要等 120 秒才报「正在执行其他操作」。现在：

@@ -45,7 +45,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
-- `tests/`：Shell 契约与回归测试；`native/*/src` 内为 Rust 单元测试。
+- `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
 - `tools/`：固定版本二进制清单与下载、面板构建。
 
 设备（布局自 r8 起不变，本轮不迁移）：
@@ -136,16 +136,16 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## Shell 约定
 
-- 迁完的脚本直接删除，不留转发薄壳；`tests/static.sh` 核对已删脚本在设备文件里没有调用者。模块管理器入口只调 `bin/concordd`，不留判断、默认值推导或兜底文案。
+- 迁完的脚本直接删除，不留转发薄壳；`native/concordd/tests/static_checks.rs` 核对已删脚本在设备文件里没有调用者。模块管理器入口只调 `bin/concordd`，不留判断、默认值推导或兜底文案。
 
-- 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。所有 Shell 测试在 dash、mksh、busybox sh 下都要通过。
+- 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。入口脚本的测试（`tests/entries.sh`）和语法检查在 dash、mksh、busybox sh 下都要通过。
 - Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。
 - 记录状态变化的触发者：`CONCORD_CALLER` + `service.log` 的 caller 行保留（父进程命令行里的换行等控制字符写成空格，一条记录一行）。
 
 ## 构建与发布
 
-- `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；在 arm64 上用三种 sh 跑 `tests/`，再跑面板端到端测试；推 `r8-fixNN` tag 才发布。
-- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`。新增依赖要说明理由和 release 体积变化。
+- `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；build 任务在 arm64 上对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r8-fixNN` tag 才发布。
+- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`；测试专用（dev-dependency，不进二进制）只有 `regex`。新增依赖要说明理由和 release 体积变化。
 
 ## 模块管理器入口（`module.rs`）
 
