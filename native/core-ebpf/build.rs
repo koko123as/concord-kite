@@ -1,10 +1,75 @@
-//! Generates the default bypass list / DNS upstreams from the module's single settings
-//! definition (files/scripts/settings.def: @list RESERVED4, the DNS_UPSTREAMS default).
-use std::{env, fs, path::PathBuf};
+//! Builds the eBPF programs (ebpf/, own workspace) with nightly + bpf-linker for
+//! bpfel-unknown-none and copies the object into OUT_DIR for `include_bytes_aligned!` (what
+//! `cargo xtask build-kited` did for kited), and generates the default bypass list / DNS upstreams
+//! from the module's single settings definition (files/scripts/settings.def: @list RESERVED4, the
+//! DNS_UPSTREAMS default).
+//!
+//! CORE_EBPF_BPF_OBJ=<object> skips the eBPF build (CI builds the object once, checks it and
+//! passes it here). AYA_BPF_TARGET_ARCH defaults to the crate's own target arch: aya-ebpf picks
+//! the helper/register bindings for the arch the programs will run on.
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     gen_defaults(&manifest);
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=CORE_EBPF_BPF_OBJ");
+    println!("cargo:rerun-if-env-changed=AYA_BPF_TARGET_ARCH");
+    let obj = match env::var_os("CORE_EBPF_BPF_OBJ").filter(|v| !v.is_empty()) {
+        Some(o) => PathBuf::from(o),
+        None => build_bpf(&manifest, &out),
+    };
+    println!("cargo:rerun-if-changed={}", obj.display());
+    if let Err(e) = fs::copy(&obj, out.join("core-ebpf.bpf.o")) {
+        panic!("eBPF object {} ({e})", obj.display());
+    }
+}
+
+/// cargo +nightly build --release -Z build-std=core --target bpfel-unknown-none in ebpf/
+fn build_bpf(manifest: &std::path::Path, out: &std::path::Path) -> PathBuf {
+    let dir = manifest.join("ebpf");
+    for p in ["src", "Cargo.toml", "Cargo.lock", "../common/src", "../common/Cargo.toml"] {
+        println!("cargo:rerun-if-changed={}", dir.join(p).display());
+    }
+    let arch = env::var("AYA_BPF_TARGET_ARCH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_CFG_TARGET_ARCH").unwrap());
+    let target_dir = out.join("bpf");
+    let mut c = Command::new("cargo");
+    c.args(["+nightly", "build", "--release", "-Z", "build-std=core", "--target", "bpfel-unknown-none"])
+        .current_dir(&dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("AYA_BPF_TARGET_ARCH", arch);
+    // the outer build's toolchain and flags must not leak into the nightly BPF build
+    for (k, _) in env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k == "RUSTUP_TOOLCHAIN"
+            || k == "RUSTC"
+            || k == "RUSTDOC"
+            || k == "RUSTC_WRAPPER"
+            || k == "RUSTC_WORKSPACE_WRAPPER"
+            || k == "RUSTFLAGS"
+            || k == "CARGO_ENCODED_RUSTFLAGS"
+            || k == "CARGO_BUILD_TARGET"
+            || k == "CARGO_MAKEFLAGS"
+            || k.starts_with("CARGO_TARGET_")
+            || k.starts_with("CARGO_CFG_")
+            || k.starts_with("CARGO_FEATURE_")
+            || k.starts_with("CARGO_PKG_")
+            || k.starts_with("CARGO_MANIFEST_")
+        {
+            c.env_remove(&k);
+        }
+    }
+    c.env("CARGO_TARGET_DIR", &target_dir);
+    let st = c.status().unwrap_or_else(|e| panic!("running cargo +nightly for the eBPF programs: {e}"));
+    assert!(
+        st.success(),
+        "building the eBPF programs failed ({st}); needs rustup nightly with rust-src and bpf-linker on PATH, \
+         or CORE_EBPF_BPF_OBJ=<prebuilt object>"
+    );
+    target_dir.join("bpfel-unknown-none/release/core-ebpf-progs")
 }
 
 /// `pub const DEFAULT_BYPASS` / `DEFAULT_DNS_UPSTREAMS` from files/scripts/settings.def

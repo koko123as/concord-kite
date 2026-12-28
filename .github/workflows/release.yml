@@ -96,6 +96,52 @@ jobs:
             native/kited/dist/kited.sha256
           if-no-files-found: error
 
+  # concord-core-ebpf: kited's data plane as the library the concord core embeds (two-process
+  # layout); build.rs builds the eBPF object with nightly + bpf-linker, the tests include the
+  # stack check of the embedded object
+  core-ebpf:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: native/core-ebpf
+    env:
+      BPF_LINKER_VERSION: v0.13.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install nightly --profile minimal --component rust-src
+          curl -sSfL -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-aarch64-unknown-linux-musl.tar.zst"
+          tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
+          bpf-linker --version
+
+      - name: Format
+        run: |
+          cargo +stable fmt --all --check
+          rustfmt +stable --edition 2021 --check ebpf/src/main.rs
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/core-ebpf/target
+          key: core-ebpf-${{ runner.arch }}-${{ hashFiles('native/core-ebpf/Cargo.lock', 'native/core-ebpf/ebpf/Cargo.lock') }}
+
+      - name: Build (eBPF object via build.rs)
+        run: cargo +stable build --release -j1
+
+      - name: Unit tests (incl. the stack check of the embedded object)
+        run: cargo +stable test --release -j1
+
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl, std + libc only
   concordd:
     runs-on: ubuntu-24.04-arm

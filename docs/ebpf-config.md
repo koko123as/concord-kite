@@ -149,10 +149,15 @@ groups, plus timers (resync 700 ms after the last event of a burst, at most 2 s 
 every 15 s, backoff 1–30 s), and aya's loads/attaches are blocking syscalls. Run inside a tokio
 task this would need `spawn_blocking` or an `AsyncFd` rewrite of every netlink call, and would tie
 the crate to the core's tokio version. The thread waits on the netlink socket and an eventfd; the
-handle wakes it through the eventfd for `reload`, `status` refreshes and `stop`, and joins it on
-`stop`. Calls from async code are short (a channel send plus an eventfd write; `reload` and `stop`
-wait for the thread's answer, bounded by one resync) and fine from a tokio task; the core may
-still wrap `stop` in `spawn_blocking` at shutdown.
+handle wakes it through the eventfd for `reload`, `resync` (kited's SIGHUP) and `stop`, and joins
+it on `stop`. `status` reads a snapshot the thread publishes after every change (plus the pinned
+counters) and never waits for the thread. A `reload` for a running data plane only queues the new
+options and returns (its outcome shows in `status` and the `restart` / `error` events); `start`,
+a `reload` that starts a stopped data plane, and `stop` block until the thread is ready / gone
+(bounded by one load + attach), so the core calls those from `spawn_blocking`.
+
+The core fills `port` from its own `tproxy-port` before calling `start` / `reload`
+(`cfg.port = Some(cfg.port_or(tproxy_port))`).
 
 ## Building
 
