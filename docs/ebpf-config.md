@@ -1,0 +1,163 @@
+# The core's `ebpf:` section and the concord-core-ebpf API
+
+Since the two-process layout (concordd + concord core), the eBPF data plane that used to be the
+`kited` process is the library crate `native/core-ebpf` (`concord-core-ebpf`, lib
+`concord_core_ebpf`). The concord core links it, reads the top-level `ebpf:` section of its
+profile and runs it; concordd only writes the section and reads `GET /ebpf`.
+
+Kernel objects keep kited's names (programs `kited_*`, maps `KITED_*`, tc handle `0x4b49`, pin
+dir `/sys/fs/bpf/kited`, dummy link `concord6`), so the crate cleans up after an old kited and an
+old kited's `down` cleans up after the crate.
+
+## The section
+
+Keys are kebab-case. Unknown keys are refused (a typo must not fall back to a default). Every
+default is kited's own default for the same flag, so an empty section is `kited up` without
+options. Numbers that are bit masks accept YAML integers or strings (`0x2000000`, `"0x2000000"`).
+Lists accept a YAML list or one string separated by commas / spaces.
+
+```yaml
+tproxy-port: 7893
+ebpf:
+  enable: true                 # default false: the core does not touch eBPF
+  # port: 7893                 # default: the core's tproxy-port, else 7893
+  proxy-ip: 127.0.0.1
+  mark: 0x2000000              # ROUTING_MARK bit(s): never steered
+  steer-mark: 0x10000000       # EBPF_STEER_MARK
+  table: 2026                  # EBPF_TABLE
+  rule-pref: 7990              # EBPF_RULE_PREF
+  tc-prio: 1                   # EBPF_TC_PRIO
+  ifaces: auto                 # or [wlan0, rmnet_data0]
+  exclude-ifaces: []           # patterns, `prefix+`
+  default-bypass: false        # concordd passes RESERVED4 + DNS_UPSTREAMS itself
+  bypass-cidr: 0.0.0.0/8 10.0.0.0/8 223.5.5.5
+  steer-dns: false
+  tcp: true
+  udp: true
+  allow-no-listener: false
+  stale-exit: 30               # EBPF_STALE_EXIT
+  uid-mode: proxy              # off | bypass | proxy   (APP_MODE / per-app selection)
+  uids: [10123, 1010123]       # and/or
+  uid-file: /data/adb/concord/run/ebpf.uids
+  shared-ifaces: ap+ swlan+ rndis+ ncm+ bt-pan   # PROXY_HOTSPOT=1 + HOTSPOT_IFACES
+  v6: true                     # IPV6_TPROXY
+  fake6: fd00:c0c0::1          # IPV6_FAKE=1 + FAKE6 / FAKE6_PREFER
+  run-dir: /data/adb/concord/run/kited
+  pin-dir: /sys/fs/bpf/kited
+  log-file: /data/adb/concord/run/kited.log
+  events-file: /data/adb/concord/run/kited.events
+```
+
+| key | default | kited flag | set by concordd from |
+| --- | --- | --- | --- |
+| `enable` | `false` | (running `kited up`) | `DATAPLANE=ebpf` and the core running |
+| `port` | core `tproxy-port`, else `7893` | `--port` | `TPROXY_PORT` |
+| `proxy-ip` | `127.0.0.1` | `--proxy-ip` | fixed `127.0.0.1` |
+| `mark` | `0x2000000` | `--mark` | `ROUTING_MARK` |
+| `steer-mark` | `0x10000000` | `--steer-mark` | `EBPF_STEER_MARK` |
+| `table` | `2026` | `--table` | `EBPF_TABLE` |
+| `rule-pref` | `7990` | `--rule-pref` | `EBPF_RULE_PREF` |
+| `tc-prio` | `1` | `--tc-prio` | `EBPF_TC_PRIO` |
+| `ifaces` | `auto` | `--ifaces` | (auto) |
+| `exclude-ifaces` | `[]` | new (auto exclusions were built in only) | — |
+| `bypass-cidr` | `[]` | `--bypass-cidr` | `@list RESERVED4` + `DNS_UPSTREAMS` |
+| `default-bypass` | `true` | not `--no-default-bypass` | `false` |
+| `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
+| `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
+| `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
+| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30) |
+| `uid-mode` | `off` | `--uid-mode` | per-app selection mode (`concordd apps`) |
+| `uids` | `[]` | — (new, inline list) | selected apps' uids |
+| `uid-file` | none | `--uid-file` | `run/ebpf.uids` |
+| `shared-ifaces` | `[]` | `--shared-ifaces` | `PROXY_HOTSPOT=1` → `HOTSPOT_IFACES` |
+| `v6` | `false` | `--v6` | `IPV6_TPROXY` |
+| `fake6` | none | `--fake6` | `IPV6_FAKE=1` → `FAKE6` / `FAKE6_PREFER` |
+| `run-dir` | `/data/adb/kited` (Android), `/run/kited` | `--run-dir` | `run/kited` |
+| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `kited_pin` |
+| `log-file` | none (log crate only) | stderr → kited.log | `run/kited.log` |
+| `events-file` | none | `up --json` stdout → kited.events | `run/kited.events` |
+
+Validation (`Config::validate`, kited's argument checks): `steer-mark` non-zero and disjoint from
+`mark`; `tc-prio >= 1`; `port != 0`; `uid-mode` other than `off` needs `uids` or `uid-file`;
+`fake6` not `::/96`, IPv4-mapped, link-local, multicast or a real global address (2000::/3
+outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR.
+
+`stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
+crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
+
+## Rust API
+
+```rust
+use concord_core_ebpf::{Config, Ebpf, Handle, Status, Error, Event, Probe};
+
+Ebpf::start(cfg: Config) -> Result<Handle, Error>
+Ebpf::start_with_events(cfg: Config, sink: Option<EventSink>) -> Result<Handle, Error>
+Ebpf::probe(cfg: &Config) -> Probe          // kited probe --json
+Ebpf::cleanup(cfg: &Config) -> Result<(), Error>   // kited down (idempotent, crash cleanup)
+
+Handle::reload(&self, cfg: Config) -> Result<(), Error>
+Handle::status(&self) -> Status             // Serialize; the body of GET /ebpf
+Handle::stop(self) -> Result<(), Error>     // Drop does the same, errors ignored
+```
+
+- One `Handle` per process; a second `start` fails with `Error::Already`, as does `start` while a
+  kited process from an older module still runs (its pid in `run-dir/state.json`).
+- `start` returns after the first resync: programs loaded, lo ingress attached, uplinks attached
+  (or recorded as missing and retried), maps pinned. `allow-no-listener: false` refuses to start
+  while nothing listens on the port (`Error::NoListener`): the core starts the data plane after
+  its tproxy listener is bound.
+- `reload` takes in place what needs no new programs: uid list, bypass list, `steer-dns`/`tcp`/
+  `udp`, `ifaces`/`exclude-ifaces`, the hotspot pattern list (while hotspot stays on or off),
+  `stale-exit`, `allow-no-listener`. Anything else (port, marks, table, pref, prio, `v6`, `fake6`,
+  `uid-mode` on/off, hotspot on/off, dirs) is a full restart: everything detached, programs loaded
+  again, attached again (`Config::needs_restart`). `enable: false` stops the data plane and keeps
+  the handle (status `running: false`); `enable: true` again starts it.
+- `stop` / `Drop`: every tc filter of ours detached (lo, uplinks, downstreams), ip rules and the
+  local routes in `table` removed (IPv4 and IPv6), the dummy link `concord6` and its routes removed,
+  the sysctls it changed restored, the map pins removed, `state.json` removed, the worker joined.
+  clsact qdiscs are never deleted (others share them).
+- `Error::code()` is kited's exit status for the same failure (1 error, 2 config, 4 unsupported,
+  5 already running, 6 permission, 7 no listener, 8 conflict), so concordd's messages stay.
+
+### Status (`GET /ebpf`)
+
+```json
+{"running":true,"healthy":true,"missing":{},"lo_attached":true,
+ "attached":[{"ifname":"wlan0","ifindex":26,"hook":"egress","prog":"kited_egress_eth_u6","prio":1},
+             {"ifname":"lo","ifindex":1,"hook":"ingress","prog":"kited_lo_ingress6","prio":1}],
+ "features":{"uid":"ok","v6":"ok","shared":"off","shared6":"off","fake6":"ok"},
+ "default_network":"wlan0","counters":{"steered_tcp":1234,"bypass_mark":99},
+ "v6_active":true,"reattached":0,"generation":1,"started_at":1767000000,
+ "last_error":null,"config":{"enable":true,"…":"…"},"events":[{"time":1767000000,"event":"ready"}]}
+```
+
+### Events
+
+The same objects kited printed with `up --json`, plus `time` (unix seconds): `ready`, `ifaces`,
+`attach_error`, `stale` (`lo`, `missing`, `missing_ifaces`, `message`), `healthy`, `netchange`
+(`from`, `to`: the core should close its connections and clear its DNS cache), `feature` (`name`,
+`state`, `message`), `shared`, `error` (`code`, `message`), `restart` (`reason`), `down`. They go
+to the `EventSink` (called on the worker thread; must not block), to `events-file` (one JSON object
+per line) and to the last 32 in `Status::events`. kited's `log_big` is gone: the crate trims
+`log-file` itself at 512 KiB.
+
+## Threading
+
+The crate runs one OS thread of its own (`core-ebpf`) and needs no async runtime. kited's loop is
+blocking by nature: `poll(2)` on an rtnetlink socket subscribed to link/address/route/rule/tc
+groups, plus timers (resync 700 ms after the last event of a burst, at most 2 s after the first,
+every 15 s, backoff 1–30 s), and aya's loads/attaches are blocking syscalls. Run inside a tokio
+task this would need `spawn_blocking` or an `AsyncFd` rewrite of every netlink call, and would tie
+the crate to the core's tokio version. The thread waits on the netlink socket and an eventfd; the
+handle wakes it through the eventfd for `reload`, `status` refreshes and `stop`, and joins it on
+`stop`. Calls from async code are short (a channel send plus an eventfd write; `reload` and `stop`
+wait for the thread's answer, bounded by one resync) and fine from a tokio task; the core may
+still wrap `stop` in `spawn_blocking` at shutdown.
+
+## Building
+
+`build.rs` builds the programs (`ebpf/`, own workspace) with `cargo +nightly build --release
+-Z build-std=core --target bpfel-unknown-none` (bpf-linker on PATH, `AYA_BPF_TARGET_ARCH` = the
+crate's target arch) into `OUT_DIR` and embeds the object with `include_bytes_aligned!`. Set
+`CORE_EBPF_BPF_OBJ` to use an object built elsewhere (CI builds it once and runs the stack check
+on it). Needs rustup with nightly + `rust-src` and `bpf-linker`, as `cargo xtask build-kited` did.
