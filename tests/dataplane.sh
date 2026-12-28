@@ -320,7 +320,7 @@ if [ -n "$ORIG" ] || [ "${GOLDEN_ONLY:-0}" = 1 ]; then echo; echo "passed $PASS,
 
 # ---------------------------------------------------------------- static checks
 sh -n "$REPO/files/scripts/ebpf-rules.sh" && ok "syntax ebpf-rules.sh" || bad "syntax ebpf-rules.sh"
-for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh; do
+for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh; do
   [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed"
 done
 grep -n 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \

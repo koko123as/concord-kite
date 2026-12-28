@@ -58,10 +58,10 @@ for b in concord curl qjs; do
 done
 
 # (JSON strings and the download reasons are concordd's: util::json_str and fetch::why have unit
-# tests; lib.sh no longer writes JSON)
+# tests; lib.sh is gone)
 LT=$(mktemp -d "${TMPDIR:-/tmp}/static-lib.XXXXXX")
 # ---- scripts migrated into concordd are gone, and nothing on the device still calls them
-for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh; do
+for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh; do
   [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
   # (customize.sh may name it once: it deletes the old copy on the device; ebpf-rules.sh's
   # comments still say where its functions came from)

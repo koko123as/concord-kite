@@ -32,7 +32,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
 | 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，service.sh / customize.sh / uninstall.sh / KernelSU 页面直接调 | 已完成 |
-| 公共 Shell 函数 | `scripts/lib.sh`：已无调用者（日志、caller 记录、Clash API、trim_log、tz_posix、alive 都在 concordd 里） | 删除 |
+| 公共 Shell 函数 | 无：`scripts/lib.sh` 已删（日志、caller 记录、Clash API、状态锁、trim_log、tz_posix、alive 都在 concordd 的 `util` / `service` / `web` 里）；旧 CGI 的参考测试用 `tests/api/lib-r8-fix32.sh` | 已完成 |
 
 保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
@@ -108,7 +108,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 ## 核心启停（`concordd service ...`）
 
 - 命令与旧 `concord.sh` 相同：`start`、`stop`、`restart`、`status`、`apply`、`reload`、`rollback TS`、`revisions`、`token`、`panel`、`diag`、`web ...`，另加 `action`（模块管理器的动作按钮，原 action.sh 的逻辑）。stdout、退出码、service.log 行、写的文件与旧脚本一致：`tests/service.sh` 用假核心（python：TProxy 监听 + 控制器）跑 40 多个用例，golden 由旧 `concord.sh` / `action.sh` 录制；只有用法提示、caller 行的命令名（`concordd service X`）和提示里的命令改了。
-- start / stop / restart / apply / reload / rollback 持状态锁（同 lib.sh take_lock：最多等 120 秒，持锁者导出 `CONCORD_LOCKED`，子进程继承），并在 service.log 记 caller 行（`CONCORD_CALLER` 与两级父进程）。
+- start / stop / restart / apply / reload / rollback 持状态锁（同原 lib.sh take_lock：最多等 120 秒，持锁者导出 `CONCORD_LOCKED`，子进程继承），并在 service.log 记 caller 行（`CONCORD_CALLER` 与两级父进程）。
 - 面板、看守调用方和自动更新以子进程运行 `concordd service ...`（`util::run_service`），保留按操作的时限和整组 SIGKILL；测试用 `CONCORDD_SERVICE_CMD` 换成桩。
 - 与核心控制器通信改为进程内 HTTP（`service::clash`，127.0.0.1，Bearer 令牌，连接 5 秒、整体 `API_MAX_TIME` 60 秒），不再经 `bin/curl`；数据面看守的网络切换重置也用它。
 - 数据面是 `concordd ebpf up / down / status / diag`，以子进程调用（`util::ebpf_cmd` / `run_ebpf`），stdio 直通；测试用 `CONCORDD_EBPF_CMD` 换成桩。

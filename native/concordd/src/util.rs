@@ -210,7 +210,7 @@ pub fn trim_log(p: &Path, max: u64) {
 }
 
 // ------------------------------------------------------------------ state lock
-/// The module's state lock (run/api.lock, shared with the scripts, see lib.sh take_lock). Inside
+/// The module's state lock (run/api.lock, the directory the old lib.sh take_lock used). Inside
 /// the daemon one more mutex serializes its own threads, since the directory only names the pid.
 pub struct StateLock {
     inner: Mutex<()>,

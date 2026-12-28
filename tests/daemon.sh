@@ -133,7 +133,6 @@ printf 'com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom
 } > "$T/fbin/pm"
 chmod 755 "$T/fbin/pm"
 rm -rf "$D/run/icons" "$D/run/icons.stamp" "$D/run/pkgapks"
-cp "$REPO/files/scripts/lib.sh" "$D/scripts/"
 # bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour from
 # $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); anything else is the host's curl
 {

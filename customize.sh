@@ -39,7 +39,7 @@ rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_heal
 rm -rf $DATA/www
 # scripts whose work moved into concordd (deleted, not forwarders)
 rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh $DATA/scripts/web.sh $DATA/scripts/concord.sh
-rm -f $DATA/scripts/ebpf.sh $DATA/scripts/ebpf-sup.sh $DATA/scripts/ebpf-diag.sh $DATA/scripts/apps.sh
+rm -f $DATA/scripts/ebpf.sh $DATA/scripts/ebpf-sup.sh $DATA/scripts/ebpf-diag.sh $DATA/scripts/apps.sh $DATA/scripts/lib.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
