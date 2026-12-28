@@ -21,7 +21,7 @@ rm -f $DATA/bin/concord.keep $DATA/bin/concord.tag.keep
 cp -f $MODPATH/files/lib/* $DATA/lib/
 # r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone. Upgrading from
 # a version that had them: their leftovers (rules of a running old version, the old fake IPv6 on
-# real interfaces) are removed once by the next "ebpf.sh down" (run on every start/stop).
+# real interfaces) are removed once by the next "concordd ebpf down" (run on every start/stop).
 if [ -f $DATA/scripts/tproxy.sh ] || [ -f $DATA/scripts/v6fake.sh ]; then
   date +%s > $DATA/run/legacy_iptables.pending
   ui_print "- iptables data plane removed (eBPF only); old rules are cleaned up on the next start"
@@ -39,6 +39,7 @@ rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_heal
 rm -rf $DATA/www
 # scripts whose work moved into concordd (deleted, not forwarders)
 rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh $DATA/scripts/web.sh $DATA/scripts/concord.sh
+rm -f $DATA/scripts/ebpf.sh $DATA/scripts/ebpf-sup.sh $DATA/scripts/ebpf-diag.sh $DATA/scripts/apps.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 

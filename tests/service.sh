@@ -42,7 +42,9 @@ mkdir -p "$D/lib" "$T/fbin" "$T/modules/concord_tproxy"
 printf 'id=concord_tproxy\nversion=r8-fixTEST\nversionCode=99\n' > "$T/modules/concord_tproxy/module.prop"
 # the old scripts talked to the controller through the bundled curl
 ln -s "$(command -v curl)" "$D/bin/curl"
-# the data plane: a stub that records its calls (ebpf.fail: "up" fails)
+# the data plane: a stub that records its calls (ebpf.fail: "up" fails); `concordd service` runs it
+# through CONCORDD_EBPF_CMD, the old concord.sh (ORIG) as scripts/ebpf.sh; its "ebpf.sh" label
+# keeps the golden recorded from the old scripts
 cat > "$D/scripts/ebpf.sh" <<EOF
 #!/bin/sh
 echo "ebpf.sh \$1 caller=\${CONCORD_CALLER:-} locked=\${CONCORD_LOCKED:+yes}" >> "$T/calls"
@@ -101,7 +103,7 @@ fi
 chmod 755 "$D/bin/concordd"
 # the daemon serves the panel only here: no supervisor, no timers
 # (DIR: the old scripts called web.sh with it unset, which only worked on the phone)
-export CONCORD_NO_SUPERVISE=1 TZ=UTC0 CONCORD_DIR=$D DIR=$D CONCORD_DIAG_FILE=$T/diag.txt PATH="$T/fbin:$PATH" \
+export CONCORD_NO_SUPERVISE=1 CONCORDD_EBPF_CMD=$D/scripts/ebpf.sh TZ=UTC0 CONCORD_DIR=$D DIR=$D CONCORD_DIAG_FILE=$T/diag.txt PATH="$T/fbin:$PATH" \
   CONCORD_MODULE_PROP=$T/modules/concord_tproxy/module.prop
 unset CONCORD_LOCKED CONCORD_CALLER
 web() { if [ -n "$ORIG" ]; then DIR=$D sh "$D/scripts/web.sh" "$@"; else CONCORD_DIR=$D "$D/bin/concordd" web "$@"; fi; }

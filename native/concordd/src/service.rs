@@ -9,8 +9,8 @@
 //! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
 //! which keeps their time limits (the whole process group is killed at the limit).
 //!
-//! The eBPF data plane is still `scripts/ebpf.sh` (next step): it runs as a child with the state
-//! lock passed on through CONCORD_LOCKED.
+//! The eBPF data plane is `concordd ebpf` (ebpf.rs): it runs as a child with the state lock passed
+//! on through CONCORD_LOCKED (tests stub it with CONCORDD_EBPF_CMD).
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -179,15 +179,10 @@ impl<'a> Svc<'a> {
     }
 
     // ------------------------------------------------------------------ helpers
-    /// `sh scripts/ebpf.sh ARG` with the terminal's stdout / stderr (not migrated yet)
+    /// `concordd ebpf ARG` with the terminal's stdout / stderr
     fn ebpf(&self, arg: &str) -> i32 {
-        Command::new("sh")
-            .arg(self.p.script("ebpf.sh"))
-            .arg(arg)
-            .env("DIR", &self.p.dir)
-            .status()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(127)
+        let _ = std::io::stdout().flush();
+        crate::util::ebpf_cmd(self.p).arg(arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
     }
 
     /// this binary with `args`, the terminal's stdio unless `quiet`
@@ -793,12 +788,19 @@ impl<'a> Svc<'a> {
             })
             .count();
         push(&format!("core tcp6 listen on {tp}: {n6}"));
-        let ebpf = p.script("ebpf.sh").display().to_string();
+        let eb = |arg: &str| {
+            let mut c = crate::util::ebpf_cmd(p);
+            c.arg(arg);
+            run_limited(c, None, Duration::from_secs(15))
+        };
         push("-- data plane");
-        push(&both(15, "sh", &[&ebpf, "status"], usize::MAX));
+        {
+            let o = eb("status");
+            push(&tail_lines(&format!("{}{}", o.stdout, o.stderr), usize::MAX));
+        }
         push("-- eBPF network view");
         {
-            let o = cap(15, "sh", &[&ebpf, "diag"], None);
+            let o = eb("diag");
             let v: Vec<&str> = o.stdout.lines().skip_while(|l| !l.starts_with("== ip -4 rule")).collect();
             push(&format!("{}{}", o.stderr, v.join("\n")));
         }
@@ -881,7 +883,7 @@ impl<'a> Svc<'a> {
 /// "api:<action>" / "watchdog" / "updater:<job>", action, service.sh boot, customize.sh) and the
 /// two parent processes (pid, name, command line), which name anything that did not say who it
 /// is (a terminal, another app or module).
-fn log_caller(p: &Paths, what: &str) {
+pub fn log_caller(p: &Paths, what: &str) {
     let p1 = unsafe { libc::getppid() } as u32;
     let p2 = ppid_of(p1);
     let who = std::env::var("CONCORD_CALLER").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "(not set)".into());
@@ -899,14 +901,20 @@ fn proc_desc(pid: u32) -> String {
         return format!("{pid} (gone)");
     }
     let comm = cat(Path::new(&format!("/proc/{pid}/comm")));
-    let cl = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cl: String = String::from_utf8_lossy(&cl).replace('\0', " ").chars().take(80).collect();
-    let cl = cl.trim_end_matches(' ');
+    let cl = cmdline_text(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default());
     if cl.is_empty() {
         format!("{pid} {comm}")
     } else {
         format!("{pid} {comm} [{cl}]")
     }
+}
+
+/// A /proc/PID/cmdline as one log line, at most 80 characters: NULs (argument separators),
+/// newlines and other control characters become spaces (`sh -c` scripts span several lines).
+fn cmdline_text(raw: &[u8]) -> String {
+    let s: String =
+        String::from_utf8_lossy(raw).chars().map(|c| if c.is_control() { ' ' } else { c }).take(80).collect();
+    s.trim_end_matches(' ').to_string()
 }
 
 fn ppid_of(pid: u32) -> Option<u32> {
@@ -1098,6 +1106,13 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cmdline_text_is_one_line() {
+        assert_eq!(super::cmdline_text(b"sh\0-c\0a=1\nb='x'\r\tc\0"), "sh -c a=1 b='x'  c");
+        assert_eq!(super::cmdline_text(&[b'x'; 100]).len(), 80);
+        assert_eq!(super::cmdline_text(b""), "");
+    }
+
     use super::*;
 
     #[test]
@@ -1141,5 +1156,55 @@ mod tests {
         let dead = l.local_addr().unwrap().port();
         drop(l);
         assert_eq!(clash(dead, "", "GET", "/", "", Duration::from_secs(2)), None);
+    }
+
+    /// One answer per connection from a stand-in controller: the request it got.
+    fn serve_once(answer: &'static [u8], delay: Duration) -> (u16, std::thread::JoinHandle<String>) {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = c.read(&mut buf).unwrap();
+            std::thread::sleep(delay);
+            let _ = c.write_all(answer);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (port, h)
+    }
+
+    // the cases tests/lock.sh checked on lib.sh api (the curl client concordd replaced)
+    #[test]
+    fn clash_like_the_old_api_client() {
+        let z = Duration::ZERO;
+        // 204: the code, no body; an empty POST still sends Content-Length: 0 (core_reset)
+        let (port, h) = serve_once(b"HTTP/1.1 204 No Content\r\n\r\n", z);
+        assert_eq!(
+            clash(port, "tok-1", "POST", "/cache/dns/flush", "", Duration::from_secs(5)),
+            Some((204, String::new()))
+        );
+        let req = h.join().unwrap();
+        assert!(req.starts_with("POST /cache/dns/flush HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer tok-1\r\n") && req.contains("Content-Length: 0\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
+        // a multi-line body is kept as it came; no token: no Authorization header
+        let (port, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"a\":1}\n{\"b\":2}", z);
+        assert_eq!(
+            clash(port, "", "DELETE", "/connections", "", Duration::from_secs(5)),
+            Some((200, "{\"a\":1}\n{\"b\":2}".into()))
+        );
+        assert!(!h.join().unwrap().contains("Authorization"));
+        // chunked answers are decoded
+        let (port, h) =
+            serve_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", z);
+        assert_eq!(clash(port, "", "GET", "/version", "", Duration::from_secs(5)), Some((200, "abcde".into())));
+        h.join().unwrap();
+        // gives up after the time limit (API_MAX_TIME)
+        let (port, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", Duration::from_secs(3));
+        let t = Instant::now();
+        assert_eq!(clash(port, "", "GET", "/slow", "", Duration::from_secs(1)), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        h.join().unwrap();
     }
 }

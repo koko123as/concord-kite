@@ -3,7 +3,7 @@
 //! core-start | core-stop`). The core is the daemon's child; a thread blocks in wait() on it (an
 //! adopted core from before a daemon restart: poll() on its pidfd), so nothing is polled while it
 //! runs. When it dies unexpectedly:
-//!   FAIL_MODE=open (default): take the eBPF data plane down first (ebpf.sh down) so apps go
+//!   FAIL_MODE=open (default): take the eBPF data plane down first (concordd ebpf down) so apps go
 //!                             direct, then restart the core with backoff (2 s, 5 s, 15 s, 60 s)
 //!   FAIL_MODE=closed:         keep the data plane (apps stay offline) and restart with backoff
 //! More than WATCHDOG_MAX crashes within 10 minutes: give up and write run/last_error.
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
-use crate::util::{alive, log, now_secs, pid_alive, port_listening, protect_pid, run_script, Limit, Paths, STATE_LOCK};
+use crate::util::{alive, log, now_secs, pid_alive, port_listening, protect_pid, run_ebpf, Limit, Paths, STATE_LOCK};
 
 pub enum Ev {
     Start { gidrun: String, reply: Sender<String> },
@@ -211,7 +211,7 @@ impl Sup {
         match what {
             Pending::Crash => {
                 if ini.get("FAIL_MODE") != "closed" {
-                    run_script(&self.p, "ebpf.sh", &["down"], None, true, Limit::Dataplane);
+                    run_ebpf(&self.p, &["down"], true, Limit::Dataplane);
                 }
                 let max = ini.num("WATCHDOG_MAX", 5) as u32;
                 if self.crashes > max {
@@ -237,7 +237,7 @@ impl Sup {
                             std::thread::sleep(Duration::from_millis(500));
                         }
                         if pid_alive(pid) && port_listening(port) {
-                            let o = run_script(&self.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
+                            let o = run_ebpf(&self.p, &["up"], true, Limit::Dataplane);
                             if o.code == 0 {
                                 log(&self.p, "watchdog", &format!("core restarted (pid {pid}), data plane up"));
                             } else {

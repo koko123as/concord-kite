@@ -69,7 +69,10 @@ case "\$U" in
 esac
 EOF
 chmod 755 "$D/bin/curl"
-printf '#!/bin/sh\necho "ebpf.sh $* caller=$CONCORD_CALLER" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
+# `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls (the old CGI runs it as
+# scripts/ebpf.sh)
+printf '#!/bin/sh\necho "ebpf $* caller=$CONCORD_CALLER" >> "%s/calls"\nexit 0\n' "$T" > "$T/ebpf-stub"
+chmod 755 "$T/ebpf-stub"; cp "$T/ebpf-stub" "$D/scripts/ebpf.sh"
 printf '#!/bin/sh\necho "updater.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/updater.sh"
 cp "$REPO/files/settings.ini" "$D/settings.ini"
 sed -i "s/^WEB_PORT=.*/WEB_PORT=$PORT/" "$D/settings.ini"
@@ -138,7 +141,7 @@ SH
       _b=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
       [ -x "$_b" ] || { echo "concordd binary not found ($_b); build native/concordd or set CONCORDD"; exit 1; }
       PATH="$T/bin:$PATH" BB="$T/tools/bbwrap" CONCORD_DIR="$D" CONCORD_PKG_LIST="$T/sys/packages.list" \
-        CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" \
+        CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" CONCORDD_EBPF_CMD="$T/ebpf-stub" \
         "$_b" serve > "$T/daemon.log" 2>&1 &
       SRV_PID=$! ;;
     *) echo "SERVER=cgi|daemon"; exit 2 ;;
@@ -277,12 +280,12 @@ SLEEP_BIN=$(IFS=:; for d in $PATH; do case $d in "$T"*) continue ;; esac; [ -x "
 cp "$SLEEP_BIN" "$T/bin/concord-fake"; "$T/bin/concord-fake" 300 & FAKE=$!; echo $FAKE > "$D/run/concord.pid"
 req status-running GET "$A?a=status" "" "pid"
 req settings-dp-key POST "$A?a=settings" "BLOCK_IPV6=0"
-check_has "$T/calls" "ebpf.sh up" "settings: data plane key re-applies eBPF while the core runs"
+check_has "$T/calls" "ebpf up" "settings: data plane key re-applies eBPF while the core runs"
 if [ "$SERVER" = daemon ]; then
   : > "$T/calls"
   req settings-fake6-prefer POST "$A?a=settings" "FAKE6_PREFER=ipv6"
   grep -q '^FAKE6_PREFER="ipv6"$' "$D/settings.ini" && ok "settings: FAKE6_PREFER written" || bad "settings: FAKE6_PREFER not written"
-  check_has "$T/calls" "ebpf.sh up" "settings: FAKE6_PREFER re-applies eBPF (down with the old address, up with the new)"
+  check_has "$T/calls" "ebpf up" "settings: FAKE6_PREFER re-applies eBPF (down with the old address, up with the new)"
   check_has "$T/calls" "caller=concordd api:settings" "settings: scripts get CONCORD_CALLER=api:settings"
 fi
 kill $FAKE; rm -f "$T/core.running" "$D/run/concord.pid"

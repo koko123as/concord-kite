@@ -227,7 +227,7 @@ pub fn lpm_risk(release: &str) -> bool {
     a == 6 && b == 6 && c <= 46
 }
 
-/// Per-app uid list file written by ebpf.sh: one uid per line (`#` comments and blanks ignored).
+/// Per-app uid list file written by `concordd ebpf`: one uid per line (`#` comments and blanks ignored).
 pub fn parse_uids(text: &str) -> Vec<u32> {
     let mut v: Vec<u32> = text
         .lines()

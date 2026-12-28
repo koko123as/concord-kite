@@ -1,7 +1,7 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
 //! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that start / stop / apply run `concordd service ...` (and ebpf.sh) as a child process, under
+//! that start / stop / apply run `concordd service ...` (and `concordd ebpf`) as a child process, under
 //! the state lock; module / core updates are update.rs, Geo updates geo.rs.
 use std::fs;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, run_service,
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_ebpf, run_service,
     tail_lines, token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
@@ -233,7 +233,7 @@ fn api(p: &Paths, req: &Request) -> R {
     if !id.is_empty() && !valid_id(&id) {
         return Err(bad("bad id"));
     }
-    // the trigger every script this request runs logs (service / ebpf.sh state changes)
+    // the trigger every child this request runs logs (service / ebpf state changes)
     let op = qs(&req.query, "op");
     crate::util::set_caller(&if op.is_empty() { format!("api:{a}") } else { format!("api:{a}:{op}") });
     let c = Ctx { p, req, ini, tok, id };
@@ -671,8 +671,8 @@ fn settings(c: &Ctx) -> R {
         regen = false;
     }
     if tp && c.running() {
-        // ebpf.sh up takes the running data plane down first
-        let o = run_script(c.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
+        // ebpf up takes the running data plane down first
+        let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
         if o.timed_out {
             res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
         } else if o.code == 0 {

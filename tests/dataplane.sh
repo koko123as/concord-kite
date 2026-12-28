@@ -1,6 +1,6 @@
 #!/bin/sh
-# Script-level tests for the data plane (ebpf.sh, the only one since r8-fix29) and the panel API's
-# settings. No device and no root: iptables, ip, pidof and bin/kited are stubs that record what
+# Tests for the data plane (`concordd ebpf` / `concordd apps`, eBPF only since r8-fix29; the old
+# ebpf.sh / ebpf-sup.sh / ebpf-diag.sh / apps.sh are gone) and the panel API's settings. No device and no root: iptables, ip, pidof and bin/kited are stubs that record what
 # they were asked to do.
 # shellcheck disable=SC2015 # "cond && ok || bad": ok always succeeds
 # Run from the repository root:  sh tests/dataplane.sh   (also under mksh / busybox sh)
@@ -8,7 +8,13 @@ set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 CONCORDD_BIN=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
 [ -x "$CONCORDD_BIN" ] || { echo "concordd binary not found ($CONCORDD_BIN)"; exit 1; }
+ORIG=${ORIG:-}
+GOLD=$REPO/tests/dataplane/golden.txt
 T=$(mktemp -d "${TMPDIR:-/tmp}/dp-test.XXXXXX")
+CTLP=$((40000 + $$ % 20000))
+# logs in a fixed zone (kited gets the phone's offset as TZ, LCL-00:00 here)
+export TZ=UTC0
+unset CONCORD_CALLER CONCORD_LOCKED
 trap 'pkill -f "$T/" 2>/dev/null; rm -rf "$T"' EXIT
 PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok   $*"; }
@@ -21,13 +27,19 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 setup() {
   D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
-  cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/apps.sh" "$REPO/files/scripts/ebpf.sh" "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/ebpf-sup.sh" "$REPO/files/scripts/ebpf-diag.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
-  # ebpf.sh reads the reserved ranges through bin/concordd settings list
+  cp "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
+  # ORIG=REV: the scripts concordd ebpf replaced, from that revision (golden recording)
+  if [ -n "$ORIG" ]; then
+    for f in lib.sh apps.sh ebpf.sh ebpf-rules.sh ebpf-sup.sh ebpf-diag.sh; do git -C "$REPO" show "$ORIG:files/scripts/$f" > "$D/scripts/$f"; done
+  fi
+  # the reserved ranges come from bin/concordd settings list (the old ebpf.sh called it too)
   ln -s "$CONCORDD_BIN" "$D/bin/concordd"
   # two apps; com.b is also installed for user 10 (work profile / app clone)
   printf 'com.a 10123 0 /data/user/0/com.a default 3003\ncom.b 10200 0 /data/user/0/com.b default 3003\n' > "$T/packages.list"
   mkdir -p "$T/user/0" "$T/user/10/com.b"
   cp "$REPO/files/settings.ini" "$D/settings.ini"
+  # nothing answers on the controller port (the network-change reset reports "no answer")
+  sed -i "s/^CONTROLLER_PORT=.*/CONTROLLER_PORT=$CTLP/" "$D/settings.ini"
   echo 1 > "$D/run/gid_ok"
   # kited stub: probe -> \$KITED_PROBE_RC, up -> ready (or \$KITED_UP_RC), down -> stop "up"
   cat > "$D/bin/kited" <<EOF
@@ -87,6 +99,8 @@ EOF
   cat > "$T/bin/ip" <<EOF
 #!/bin/sh
 echo "ip \$*" >> "$T/calls"
+# canned output for a command line: ip.out.<arguments, spaces and slashes as _>
+f="$T/ip.out.\$(echo "\$*" | tr ' /' '__')"; [ -f "\$f" ] && { cat "\$f"; exit 0; }
 case "\$*" in
   "-4 rule show") cat "$T/ip4.rules" 2>/dev/null ;;
   "-6 rule show") cat "$T/ip6.rules" 2>/dev/null ;;
@@ -96,32 +110,225 @@ case "\$*" in
 esac
 exit 0
 EOF
+  cat > "$T/bin/tc" <<EOF
+#!/bin/sh
+echo "tc \$*" >> "$T/calls"
+f="$T/tc.out.\$(echo "\$*" | tr ' /' '__')"; [ -f "\$f" ] && cat "\$f"
+exit 0
+EOF
   cat > "$T/bin/pidof" <<EOF
 #!/bin/sh
+echo "pidof \$*" >> "$T/calls"
 for n in \$PIDOF_RUNNING; do [ "\$n" = "\$1" ] && { echo 4242; exit 0; }; done
 exit 1
 EOF
   chmod 755 "$T/bin/"*
-  rm -f "$T/chains/"*
+  rm -rf "$T/modules/"*; rm -f "$T/chains/"* "$T/"ip.out.* "$T/"tc.out.* "$T/kited.events.in" "$T/iptables.S" "$T/ip6tables.S" "$T/ip4.rules" "$T/ip6.rules" "$T/"route.*
   export PATH="$T/bin:$PATH" DIR="$D" MODULES_DIR="$T/modules" PIDOF_RUNNING="" KITED_PIN_DIR="$T/pin" \
-    PKG_LIST="$T/packages.list" USER_DIR="$T/user"
+    PKG_LIST="$T/packages.list" USER_DIR="$T/user" CONCORD_DIR="$D" CONCORD_MODULES_DIR="$T/modules" \
+    CONCORD_KITED_PIN_DIR="$T/pin" CONCORD_PKG_LIST="$T/packages.list" CONCORD_USER_DIR="$T/user"
   unset KITED_PROBE_RC KITED_UP_RC KITED_EXIT_AFTER
 }
 # wait up to $2 tenths of a second for $1 to contain $3
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 set_ini() { sed -i "s|^$1=.*|$1=$2|" "$D/settings.ini"; grep -q "^$1=" "$D/settings.ini" || echo "$1=$2" >> "$D/settings.ini"; }
-dp() { sh "$D/scripts/ebpf.sh" "$@" > "$T/out" 2>&1; }
+ebpf() { if [ -n "$ORIG" ]; then sh "$D/scripts/ebpf.sh" "$@"; else "$D/bin/concordd" ebpf "$@"; fi; }
+dp() { ebpf "$@" > "$T/out" 2>&1; }
+
+# ---------------------------------------------------------------- golden: the old scripts' calls
+# Every case records stdout, stderr, the exit code, the new service.log lines, the ip / iptables /
+# ip6tables / tc / pidof / kited calls in order and the state files, normalized (temp dir, pids,
+# times, the command's name). Recorded from the scripts concordd ebpf replaced:
+#   ORIG=REV UPDATE_GOLDEN=1 sh tests/dataplane.sh
+# (cases with kited events sort their log lines: the supervisor and "up" write them concurrently)
+: > "$T/result"
+gnorm() {
+  sed -e "s|$T|<T>|g" -e 's/pid [0-9][0-9]*/pid <N>/g' -e 's/"pid":[0-9][0-9]*/"pid":<N>/g' \
+    -e 's/^\[[0-9-]* [0-9:]*\]/[<time>]/' -e 's/; parents: .*/; parents: <p>/' \
+    -e 's/\] ebpf\.sh \([a-z-]*\): by /] <ebpf> \1: by /' -e 's/\] concordd ebpf \([a-z-]*\): by /] <ebpf> \1: by /' \
+    -e 's/^usage: [^ ]*ebpf\.sh /usage: <ebpf> /' -e 's/^usage: concordd ebpf /usage: <ebpf> /' -e "s/:$CTLP\b/:<CTL>/g"
+}
+fsize() { cat "$T/calls" "$D/run/service.log" "$D/run/kited.events" 2>/dev/null | wc -c; }
+# wait until nothing writes the call log, service.log or the event file for 0.6 s (at most 15 s)
+settle() { _s=$(fsize); _q=0; _i=0; while [ $_q -lt "${GQ:-6}" ] && [ $_i -lt 150 ]; do sleep 0.1; _z=$(fsize); if [ "$_z" = "$_s" ]; then _q=$((_q + 1)); else _q=0; _s=$_z; fi; _i=$((_i + 1)); done; }
+gcase() {
+  _n=$1; shift
+  _l=0; [ -f "$D/run/service.log" ] && _l=$(wc -l < "$D/run/service.log")
+  : > "$T/calls"
+  "$@" > "$T/go" 2> "$T/ge"; _rc=$?
+  settle
+  {
+    echo "== $_n (exit $_rc)"
+    gnorm < "$T/go" | sed 's/^/out: /'
+    gnorm < "$T/ge" | sed 's/^/err: /'
+    if [ -f "$D/run/service.log" ]; then
+      if [ -f "$T/kited.events.in" ]; then tail -n +"$((_l + 1))" "$D/run/service.log" | gnorm | sort
+      else tail -n +"$((_l + 1))" "$D/run/service.log" | gnorm; fi | sed 's/^/log: /'
+    fi
+    gnorm < "$T/calls" | sed 's/^/call: /'
+    for _f in dataplane last_error ebpf.ignored ebpf.features ebpf.v6 ebpf.v6fwd ebpf.failclosed ebpf.share v6tproxy v6fake.addr kited.rc kited.events ebpf.probe.json kited/uids legacy_iptables.pending; do
+      [ -f "$D/run/$_f" ] && gnorm < "$D/run/$_f" | sed "s|^|file $_f: |"
+    done
+  } >> "$T/result"
+}
+# sends the kited stub's extra events on its first start (one per line)
+events() { printf '%s\n' "$@" > "$T/kited.events.in"; }
+gup() { gcase "$1: up" ebpf up; gcase "$1: status" ebpf status; gcase "$1: down" ebpf down; }
+
+setup
+gcase "check (defaults)" ebpf check
+gcase "ignored (defaults)" ebpf ignored
+gcase "status (stopped)" ebpf status
+gcase "down (nothing running)" ebpf down
+gcase "bad command" ebpf nope
+gcase "no command" ebpf
+setup; export KITED_PROBE_RC=4
+gcase "check (probe fails)" ebpf check
+gcase "up (probe fails)" ebpf up
+unset KITED_PROBE_RC
+setup; mkdir -p "$T/modules/netproxy" "$T/modules/box_for_root" "$T/modules/box4magisk"; touch "$T/modules/box4magisk/disable"; export PIDOF_RUNNING="netproxyd mihomo"
+gcase "check (NetProxy and box running)" ebpf check
+gcase "up (NetProxy running)" ebpf up
+export PIDOF_RUNNING=""
+setup
+echo "-A BOX_EXTERNAL -p tcp -j TPROXY --on-port 9898 --on-ip 0.0.0.0 --tproxy-mark 0x10000000/0xffffffff" > "$T/iptables.S"
+printf '%s\n' "-A CONCORD_TP -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1000000/0x1000000" "-A X6 -p udp -j TPROXY --on-port 1 --tproxy-mark 0x1/0x1" "-A X7 -j TPROXY" > "$T/ip6tables.S"
+printf '8000:\tfrom all fwmark 0x1000000/0x1000000 lookup 2024\n8001:\tfrom all fwmark 0x1000000/0x1000000 lookup 2024\n7990:\tfrom all fwmark 0x10000000/0x10000000 lookup 2026\n9000:\tfrom all fwmark 0x10063/0x1ffff iif lo lookup wlan0\n9999:\tfrom all fwmark 0x10000000/0x10000000 lookup 100\n10000:\tfrom all fwmark 0x40/0x40 lookup main\n' > "$T/ip4.rules"
+printf '9998:\tfrom all fwmark 0x8/0x8 lookup 101\n9997:\tfrom all lookup 102\n' > "$T/ip6.rules"
+echo "local default dev lo scope host" > "$T/route.2024"; echo "default via 192.168.1.1 dev wlan0" > "$T/route.wlan0"
+echo "local default dev lo scope host" > "$T/route.100"; echo "local ::/0 dev lo metric 1024" > "$T/route.101"
+gcase "check (foreign TPROXY rules and TProxy routing)" ebpf check
+setup; set_ini EBPF_STEER_MARK 0x4000000
+gcase "check (steer mark overlaps)" ebpf check
+setup; set_ini EBPF_STEER_MARK 0
+gcase "check (steer mark 0)" ebpf check
+setup; rm -f "$D/bin/kited"
+gcase "check (no kited)" ebpf check
+gcase "up (no kited)" ebpf up
+gcase "status (no kited)" ebpf status
+gcase "down (no kited)" ebpf down
+setup; set_ini IPV6_FAKE 1; set_ini IPV6_TPROXY 0; set_ini FAKE6_PREFER bogus; set_ini FAKE6 2408:8207::5
+gcase "ignored (fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6)" ebpf ignored
+
+# happy path: DNS hijack, hotspot, BLOCK_IPV6, proxy-mode per-app list (two users)
+setup; set_ini DNS_HIJACK 1; set_ini BLOCK_IPV6 1; set_ini PROXY_HOTSPOT 1; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.a com.b com.gone"'
+export CONCORD_CALLER=test-runner; gup "proxy apps + DNS + hotspot"; unset CONCORD_CALLER
+gcase "up again while running" ebpf up
+gcase "down again" ebpf down
+gcase "down when stopped" ebpf down
+# bypass list, FAIL_MODE=closed: stale -> per-uplink guard, healthy -> removed, netchange -> reset
+setup; set_ini DNS_HIJACK 1; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.b com.gone"'; set_ini FAIL_MODE closed
+events '{"event":"stale","lo":true,"message":"wlan0: x","missing":[{"ifname":"wlan0"}],"missing_ifaces":"wlan0 rmnet_data0"}' '{"event":"healthy"}' '{"event":"netchange","from":"a","to":"b"}'
+GQ=16; gcase "bypass apps, fail closed, stale / healthy / netchange: up" ebpf up; GQ=6
+gcase "bypass apps, fail closed: status" ebpf status
+gcase "bypass apps, fail closed: down" ebpf down
+setup; set_ini FAIL_MODE closed; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.b"'
+events '{"event":"stale","lo":false,"message":"lo: gone","missing":[],"missing_ifaces":""}' '{"event":"shared_error","ifname":"ap0","message":"no clsact"}' '{"event":"ready","ifaces":["wlan0"],"missing":[],"pid":1}'
+gup "stale lo, proxy apps, fail closed"
+# IPv6: kited's IPv6 and fake IPv6 active, BLOCK_IPV6=0, bypass and proxy lists
+setup; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.b"'
+events '{"event":"feature","name":"fake6","state":"active","message":"tables 1020"}' '{"event":"feature","name":"v6","state":"active","message":""}'
+gup "IPv6 + fake IPv6 active, bypass apps"
+setup; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini FAKE6_PREFER ipv6; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.a com.b"'
+events '{"event":"feature","name":"v6","state":"active","message":""}' '{"event":"feature","name":"fake6","state":"active","message":""}' '{"event":"feature","name":"fake6","state":"inactive","message":"no route"}' '{"event":"feature","name":"v6","state":"inactive","message":""}' '{"event":"feature","name":"v6","state":"off","message":"x"}'
+gup "IPv6 on / off, fake IPv6 documentation prefix, proxy apps"
+setup; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini FAKE6 fd12:3456::1
+events '{"event":"feature","name":"v6","state":"failed","message":"verifier rejected kited_lo_ingress6: x"}' '{"event":"feature","name":"fake6","state":"failed","message":"cannot create the dummy link concord6"}' '{"event":"feature","name":"shared6","state":"failed","message":"verifier rejected kited_dn_eth6"}'
+gup "IPv6 / fake IPv6 / hotspot IPv6 rejected"
+setup; set_ini IPV6_TPROXY 0; set_ini IPV6_FAKE 0
+events '{"event":"feature","name":"v6","state":"active","message":""}' '{"event":"feature","name":"fake6","state":"active","message":""}'
+gup "IPv6 events while IPv6 is off"
+# FAKE6_PREFER changed while running: the old address's hook goes
+setup; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini FAKE6_PREFER ipv6
+events '{"event":"feature","name":"fake6","state":"active","message":""}' '{"event":"feature","name":"v6","state":"active","message":""}'
+gcase "fake IPv6 switch: up (ipv6)" ebpf up
+set_ini FAKE6_PREFER ipv4; rm -f "$T/kited.starts"
+gcase "fake IPv6 switch: up (ipv4)" ebpf up
+echo "fd99::7" > "$D/run/v6fake.addr"
+gcase "fake IPv6 switch: down" ebpf down
+# per-app and hotspot rejected: iptables fallbacks (bypass and proxy lists)
+setup; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.b"'; set_ini PROXY_HOTSPOT 1
+events '{"event":"feature","name":"uid","state":"failed","message":"verifier rejected kited_egress_eth_u"}' '{"event":"feature","name":"shared","state":"failed","message":"verifier rejected kited_dn_eth"}'
+gup "per-app / hotspot rejected, bypass apps"
+setup; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.b"'; set_ini PROXY_HOTSPOT 1
+events '{"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}' '{"event":"feature","name":"uid","state":"active","message":""}' '{"event":"feature","name":"shared","state":"active","message":""}'
+gup "per-app rejected then active, proxy apps"
+# supervisor: crash after ready (restart), exit 9, give up (exit 4 closed / exit 6 open)
+setup; export KITED_EXIT_AFTER=1
+gcase "crash after ready: up" ebpf up
+wait_for "$T/kited.starts" 60 2; sleep 0.5; settle
+gcase "crash after ready: status" ebpf status
+gcase "crash after ready: down" ebpf down
+setup; export KITED_EXIT_AFTER=9; set_ini IPV6_TPROXY 1
+gcase "exit 9: up" ebpf up
+wait_for "$T/kited.starts" 40 2; sleep 0.5; settle
+gcase "exit 9: down" ebpf down
+setup; export KITED_EXIT_AFTER=4; set_ini FAIL_MODE closed; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a"'
+gcase "give up (exit 4, fail closed): up" ebpf up
+wait_for "$D/run/last_error" 40 "FAIL_MODE=closed"; settle
+gcase "give up (exit 4, fail closed): status" ebpf status
+gcase "give up (exit 4, fail closed): down" ebpf down
+setup; export KITED_EXIT_AFTER=6
+gcase "give up (exit 6, open): up" ebpf up
+wait_for "$D/run/last_error" 40 "直连"; settle
+gcase "give up (exit 6, open): down" ebpf down
+unset KITED_EXIT_AFTER
+# kited refuses at the first start
+setup; export KITED_UP_RC=8
+gcase "kited conflict (exit 8): up" ebpf up
+setup; export KITED_UP_RC=6; set_ini DNS_HIJACK 1
+gcase "kited no permission (exit 6): up" ebpf up
+unset KITED_UP_RC
+# upgrade from the iptables data plane: the leftovers, once
+setup
+echo 999999999 > "$D/run/v6fake.pid"; printf 'wlan0\nconcord6\n' > "$D/run/v6fake.ifaces"; echo 0 > "$D/run/v6fake.en.wlan9"; echo "ap0" > "$D/run/v6fwd"
+printf '5: wlan1    inet6 2001:db8:c0c0::1/128 scope global \\       valid_lft forever\n6: concord6    inet6 2001:db8:c0c0::1/128 scope global\n7: wlan2    inet6 fd00::5/64 scope global\n' > "$T/ip.out.-o_-6_addr"
+date +%s > "$D/run/legacy_iptables.pending"
+gcase "legacy clean-up: up" ebpf up
+gcase "legacy clean-up: down" ebpf down
+setup; set_ini FAKE6 fd77::1; echo 1 > "$D/run/ebpf.share"
+gcase "legacy-down (own FAKE6, hotspot fallback on)" ebpf legacy-down
+# diag: the network view (canned ip / tc answers)
+setup; set_ini APP_MODE proxy
+printf '0:\tfrom all lookup local\n7990:\tfrom all fwmark 0x10000000/0x10000000 lookup 2026\n' > "$T/ip.out.-4_rule"
+printf 'default via 10.0.0.1 dev wlan0 table wlan0 proto static\n10.0.0.0/24 dev wlan0 table wlan0\ndefault dev dummy0 table 1003 proto static\n' > "$T/ip.out.-4_route_show_table_all"
+printf '1.1.1.1 via 10.0.0.1 dev wlan0 table wlan0 src 10.0.0.2 uid 0\n    cache\n' > "$T/ip.out.-4_route_get_1.1.1.1"
+printf '1: lo: <LOOPBACK,UP> mtu 65536 qdisc noqueue state UNKNOWN\n3: dummy0: <BROADCAST> mtu 1500\n26: wlan0: <BROADCAST,UP> mtu 1500 qdisc mq state UP\n30: rmnet_data0@if2: <UP> mtu 1500\n31: v4-rmnet_data0: <UP> mtu 1472\n40: ap0: <UP> mtu 1500\n41: tun0: <UP> mtu 1500\n' > "$T/ip.out.-o_link"
+printf '1: lo    inet 127.0.0.1/8 scope host lo\n26: wlan0    inet 10.0.0.2/24 brd 10.0.0.255 scope global wlan0\n' > "$T/ip.out.-4_-o_addr"
+printf '0:\tfrom all lookup local\n7990:\tfrom all fwmark 0x10000000/0x10000000 lookup 2026\n9000:\tfrom all fwmark 0x10063/0x1ffff lookup wlan0\n' > "$T/ip.out.-6_rule"
+printf 'local default dev lo table 2026\n' > "$T/ip.out.-6_route_show_table_2026"
+printf '50: concord6: <UP> mtu 1280\n    inet6 fd00:c0c0::1/128 scope global\n' > "$T/ip.out.-6_addr_show_dev_concord6"
+printf 'default dev concord6 table 1020 metric 1024\nfe80::/64 dev concord6 proto kernel\nlocal fd00:c0c0::1 dev concord6 table local\nfd00::/8 dev wlan0 table wlan0\n' > "$T/ip.out.-6_route_show_table_all"
+printf 'filter protocol all pref 1 bpf chain 0\nfilter protocol all pref 1 bpf chain 0 handle 0x1 kited_lo_ingress direct-action\n' > "$T/tc.out.filter_show_dev_lo_ingress"
+printf 'filter protocol all pref 1 bpf chain 0 handle 0x4b49 kited_egress_eth direct-action\n' > "$T/tc.out.filter_show_dev_wlan0_egress"
+printf 'filter protocol all pref 1 bpf chain 0 handle 0x1 kited_dn_eth direct-action\n' > "$T/tc.out.filter_show_dev_ap0_ingress"
+mkdir -p "$D/run/kited"; printf '10123\n10200\n' > "$D/run/kited/uids"
+printf '{"event":"ready","pid":7}\n{"event":"healthy"}\n' > "$D/run/kited.events"; printf 'kited line 1\nkited line 2\n' > "$D/run/kited.log"
+echo "wlan0" > "$D/run/ebpf.failclosed"; printf 'v6=active\n' > "$D/run/ebpf.features"; echo "一条" > "$D/run/ebpf.ignored"; echo ebpf > "$D/run/dataplane"
+gcase "diag" ebpf diag
+gcase "status (state files, no supervisor)" ebpf status
+
+if [ "${UPDATE_GOLDEN:-0}" = 1 ]; then
+  mkdir -p "$(dirname "$GOLD")"; cp "$T/result" "$GOLD"; ok "golden written ($GOLD)"
+elif diff -u "$GOLD" "$T/result" > "$T/diff"; then
+  ok "calls, output and state match the golden recorded from the old scripts"
+else
+  bad "differs from the golden:"; sed 's/^/     | /' "$T/diff"
+fi
+# (GOLDEN_ONLY=1: stop here)
+if [ -n "$ORIG" ] || [ "${GOLDEN_ONLY:-0}" = 1 ]; then echo; echo "passed $PASS, failed $FAIL"; [ "$FAIL" -eq 0 ]; exit; fi
 
 # ---------------------------------------------------------------- static checks
-for f in ebpf.sh ebpf-rules.sh ebpf-sup.sh ebpf-diag.sh; do sh -n "$REPO/files/scripts/$f" && ok "syntax $f" || bad "syntax $f"; done
-for f in tproxy.sh dataplane.sh v6fake.sh; do
-  [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed (eBPF only)"
+sh -n "$REPO/files/scripts/ebpf-rules.sh" && ok "syntax ebpf-rules.sh" || bad "syntax ebpf-rules.sh"
+for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh; do
+  [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed"
 done
-grep -l 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
-  | grep -v '/ebpf.sh$\|/ebpf-rules.sh$\|/customize.sh$' > "$T/refs"
+grep -n 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
+  | grep -v '/ebpf-rules.sh:\|/customize.sh:\|tests/dataplane\.sh' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
-grep -q 'self.ebpf("up")' "$REPO/native/concordd/src/service.rs" && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
-  && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/api.rs" && ok "start / supervisor / panel bring up ebpf.sh" || bad "ebpf.sh not called"
+grep -q 'self.ebpf("up")' "$REPO/native/concordd/src/service.rs" && grep -q 'run_ebpf(&self.p, &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
+  && grep -q 'run_ebpf(c.p, &\["up"\]' "$REPO/native/concordd/src/api.rs" && grep -q 'c.arg("ebpf")' "$REPO/native/concordd/src/util.rs" \
+  && ok "start / supervisor / panel bring up concordd ebpf" || bad "concordd ebpf not called"
 grep -q '^DATAPLANE' "$REPO/files/settings.ini" && bad "settings.ini still has DATAPLANE" || ok "settings.ini: no DATAPLANE key"
 grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" && bad "customize.sh still adds DATAPLANE=iptables" || ok "customize.sh no longer adds DATAPLANE"
 (
@@ -138,7 +345,8 @@ grep -n 'net/ipv6/conf' "$REPO/native/kited/src/"*.rs | grep -v 'FAKE6_IFNAME' >
 [ -s "$T/conf" ] && bad "kited names other IPv6 sysctls: $(cat "$T/conf")" || ok "kited touches IPv6 sysctls of its own concord6 only"
 grep -q 'setting(&ini, "IPV6_TPROXY", "0") == "1"' "$REPO/native/concordd/src/gen.rs" \
   && ok "gen: IPV6_TPROXY makes the core speak IPv6" || bad "gen IPv6"
-grep -q 'scripts/apps.sh"' "$REPO/files/scripts/ebpf.sh" && ok "ebpf.sh uses apps.sh (pkg_uids / app_filter)" || bad "apps.sh not used"
+grep -q '^use crate::apps' "$REPO/native/concordd/src/ebpf.rs" && grep -q 'pub fn pkg_uids' "$REPO/native/concordd/src/apps.rs" \
+  && ok "concordd ebpf uses apps.rs (pkg_uids / app_filter)" || bad "apps.rs not used"
 
 # ---------------------------------------------------------------- upgrade: DATAPLANE=iptables kept
 setup; set_ini DATAPLANE iptables
@@ -258,7 +466,7 @@ fake6_up ipv6 '""'
 check_has "$T/calls" "kited up --json .*--v6 --fake6 2001:db8:c0c0::1" "FAKE6_PREFER=ipv6: the documentation address (old behaviour)"
 wait_for "$T/calls" 20 "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" && ok "FAKE6_PREFER=ipv6: hook for 2001:db8:c0c0::1" || bad "FAKE6_PREFER=ipv6: hook"
 [ "$(cat "$D/run/v6fake.addr" 2>/dev/null)" = 2001:db8:c0c0::1 ] && ok "applied fake address recorded in run/v6fake.addr" || bad "run/v6fake.addr: $(cat "$D/run/v6fake.addr" 2>/dev/null)"
-# the panel switches to ipv4 while running: ebpf.sh up (= down with the recorded address, up anew)
+# the panel switches to ipv4 while running: concordd ebpf up (= down with the recorded address, up anew)
 set_ini FAKE6_PREFER ipv4; : > "$T/calls"; rm -f "$T/kited.starts"   # (the stub sends its events on a first start only)
 dp up
 check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" "switch ipv6 -> ipv4: the old address's hook removed"
@@ -272,7 +480,7 @@ dp down
 check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s fd99::7 -j CONCORD_EB_V6FAKE" "down: hook removed for the recorded address"
 check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" "down: both built-in addresses cleaned too"
 [ ! -f "$D/run/v6fake.addr" ] && ok "down: run/v6fake.addr removed" || bad "down: run/v6fake.addr left"
-check_has "$D/run/service.log" "ebpf.sh down: by" "down: who stopped the data plane is logged"
+check_has "$D/run/service.log" "concordd ebpf down: by" "down: who stopped the data plane is logged"
 # a valid own FAKE6 wins; an invalid one is ignored with a warning
 fake6_up ipv4 fd12:3456::1
 check_has "$T/calls" "kited up --json .*--fake6 fd12:3456::1" "FAKE6 (valid ULA) replaces FAKE6_PREFER"
@@ -344,11 +552,11 @@ wait_for "$D/run/kited.events" 30 '"event":"ready"' || true
 sleep 0.5
 n=$(grep -c "package not found: com.gone" "$D/run/service.log")
 [ "$n" = 1 ] && ok "missing package reported once per start" || bad "missing package reported $n times"
-check_has "$D/run/service.log" "ebpf.sh up: by test-runner; parents: " "start logged with its trigger (CONCORD_CALLER) and parent processes"
+check_has "$D/run/service.log" "concordd ebpf up: by test-runner; parents: " "start logged with its trigger (CONCORD_CALLER) and parent processes"
 u=$(tr '\n' ' ' < "$D/run/kited/uids" 2>/dev/null)
 [ "$u" = "10123 " ] && ok "uid file still written by up" || bad "uid file: '$u'"
 dp down
-check_has "$D/run/service.log" "ebpf.sh down: by (not set); parents: [0-9]" "no CONCORD_CALLER: parents still name the caller"
+check_has "$D/run/service.log" "concordd ebpf down: by (not set); parents: [0-9]" "no CONCORD_CALLER: parents still name the caller"
 
 # ---------------------------------------------------------------- supervisor (fix27)
 # a crash after ready is restarted, with --allow-no-listener
@@ -405,17 +613,43 @@ sleep 0.3
 check_has "$T/calls" "iptables -w 64 -t filter -X CONCORD_EB_FC" "healthy event: guard removed"
 wait_for "$D/run/service.log" 60 "network changed: core connections closed" && ok "netchange: core connections/DNS reset requested" || bad "netchange not handled"
 dp down
+# the reset reaches the core's controller (a stand-in here): DELETE /connections, POST
+# /cache/dns/flush, Bearer token from the token file, the answers' codes logged
+if command -v python3 > /dev/null 2>&1; then
+  setup; echo tok-dp-7 > "$D/token"
+  cat > "$T/ctl.py" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def one(self):
+        n = int(self.headers.get("Content-Length") or 0); b = self.rfile.read(n).decode() if n else ""
+        with open(sys.argv[2], "a") as f: f.write("%s %s auth=%s body=%s\n" % (self.command, self.path, self.headers.get("Authorization"), b))
+        self.send_response(204 if self.command == "DELETE" else 200); self.send_header("Content-Length", "0"); self.end_headers()
+    do_DELETE = do_POST = do_GET = one
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  : > "$T/ctl.log"; python3 "$T/ctl.py" "$CTLP" "$T/ctl.log" & CTLS=$!
+  printf '%s\n' '{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}' > "$T/kited.events.in"
+  sleep 0.5; dp up
+  wait_for "$D/run/service.log" 60 "network changed: core connections closed (HTTP 204), DNS cache flushed (HTTP 200)" \
+    && ok "netchange: the controller's answers logged" || bad "netchange: $(grep 'network changed' "$D/run/service.log")"
+  check_has "$T/ctl.log" "DELETE /connections auth=Bearer tok-dp-7 body=$" "netchange: DELETE /connections with the token"
+  check_has "$T/ctl.log" "POST /cache/dns/flush auth=Bearer tok-dp-7 body=$" "netchange: POST /cache/dns/flush with the token, empty body"
+  dp down; kill "$CTLS" 2> /dev/null; wait "$CTLS" 2> /dev/null
+else
+  echo "skip netchange against a stand-in controller (no python3)"
+fi
 rm -f "$T/kited.events.in"
 
 # diag: one paste with the network view
 setup
-sh "$D/scripts/ebpf.sh" diag > "$T/out" 2>&1
+ebpf diag > "$T/out" 2>&1
 check_has "$T/out" "== ip -4 rule" "ebpf diag: ip rules"
 check_has "$T/out" "== IPv4 default routes" "ebpf diag: default routes"
 check_has "$T/out" "== settings" "ebpf diag: settings"
 check_has "$T/out" "kited status stub" "ebpf diag: kited status"
 check_has "$T/out" "== route to 1.1.1.1" "ebpf diag: current gateway"
-grep -q "eth|v4-)" "$REPO/files/scripts/ebpf-diag.sh" && ok "ebpf diag: tc filters of v4-* (464XLAT) listed" || bad "diag v4-*"
+grep -q '" eth", " v4-"' "$REPO/native/concordd/src/ebpf.rs" && grep -q '"eth", "v4-",' "$REPO/native/concordd/src/ebpf.rs" && ok "ebpf diag: tc filters of v4-* (464XLAT) listed" || bad "diag v4-*"
 
 # ---------------------------------------------------------------- refusals (never fall back)
 setup; export KITED_PROBE_RC=4

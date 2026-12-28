@@ -1,6 +1,6 @@
 //! kited: the eBPF data plane of the Concord TProxy module (concord-kite). Sends local IPv4
 //! TCP/UDP into the concord core's tproxy listener with tc eBPF (no iptables TPROXY). The module
-//! (scripts/ebpf.sh) starts, supervises and stops it. See README.md for the interface contract
+//! (`concordd ebpf`) starts, supervises and stops it. See README.md for the interface contract
 //! (commands, flags, JSON, exit codes) and ebpf/src/main.rs for the kernel side.
 mod args;
 mod cidr;
@@ -105,7 +105,7 @@ fn emit(json_out: bool, v: serde_json::Value) {
     }
 }
 
-/// Process exit codes (stable; scripts/ebpf.sh keys off them).
+/// Process exit codes (stable; `concordd ebpf` keys off them).
 pub mod exit {
     pub const OK: i32 = 0;
     pub const ERROR: i32 = 1;

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by ebpf.sh and its helpers (the rest moved into bin/concordd).
+# No longer sourced by the module (the data plane moved into bin/concordd); removed next.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
 TOKEN_FILE=$DIR/token
@@ -15,7 +15,7 @@ ROUTING_MARK=${ROUTING_MARK:-0x2000000}
 
 log() { echo "[$(date '+%F %T')] $*" >> "$SVC"; echo "$*" >&2; }
 
-# Who triggered a state change (ebpf.sh up/down; `concordd service` logs its own), one line in
+# Who triggered a state change (unused: `concordd service` and `concordd ebpf` log their own), one line in
 # service.log only: CONCORD_CALLER (concordd "api:<action>" / "watchdog" / "updater:<job>",
 # action.sh, service.sh boot, customize.sh) and the two parent processes (pid, name, command line),
 # which name anything that did not say who it is (a terminal, another app or module).
@@ -26,7 +26,7 @@ proc_desc() {   # $1 pid
   echo "$1 $_pc${_pl:+ [$_pl]}"
 }
 ppid_of() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $2 }'; }
-log_caller() {   # $1 what ("ebpf.sh up")
+log_caller() {   # $1 what (e.g. "concordd service start")
   _p1=$PPID; _p2=$(ppid_of "$_p1")
   echo "[$(date '+%F %T')] $1: by ${CONCORD_CALLER:-(not set)}; parents: $(proc_desc "$_p1")${_p2:+ <- $(proc_desc "$_p2")}" >> "$SVC"
 }

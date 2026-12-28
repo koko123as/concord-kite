@@ -304,7 +304,7 @@ pub enum Limit {
     Start,
     /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
-    /// ebpf.sh up / down
+    /// concordd ebpf up / down
     Dataplane,
     /// quick reads (service status, pm)
     Quick,
@@ -355,19 +355,28 @@ fn caller() -> String {
     CALLER.with(|c| c.borrow().clone())
 }
 
-/// Run `sh SCRIPT args` with the module's env and a time limit; `locked` passes the lock to the
-/// child (CONCORD_LOCKED=<daemon pid>) so it does not wait for the lock the daemon holds.
-pub fn run_script<S: AsRef<OsStr>>(
-    p: &Paths,
-    script: &str,
-    args: &[S],
-    stdin: Option<&[u8]>,
-    locked: bool,
-    limit: Limit,
-) -> Out {
-    let mut c = Command::new("sh");
-    c.arg(p.script(script)).args(args);
-    run_child(p, script, c, args, stdin, locked, limit)
+/// Run `concordd ebpf args` (the data plane: up / down) with a time limit and its own process
+/// group. Tests put a stub in its place with CONCORDD_EBPF_CMD (a program that gets the same
+/// arguments).
+pub fn run_ebpf<S: AsRef<OsStr>>(p: &Paths, args: &[S], locked: bool, limit: Limit) -> Out {
+    let c = ebpf_cmd(p);
+    let mut c = c;
+    c.args(args);
+    run_child(p, "ebpf", c, args, None, locked, limit)
+}
+
+/// `concordd ebpf` (or the test stub CONCORDD_EBPF_CMD), with CONCORD_DIR set
+pub fn ebpf_cmd(p: &Paths) -> Command {
+    let mut c = match std::env::var_os("CONCORDD_EBPF_CMD") {
+        Some(stub) => Command::new(stub),
+        None => {
+            let mut c = Command::new(self_exe(p));
+            c.arg("ebpf");
+            c
+        }
+    };
+    c.env("CONCORD_DIR", &p.dir);
+    c
 }
 
 /// Run `concordd service args` (this binary; the start / stop / apply / diag work that keeps its

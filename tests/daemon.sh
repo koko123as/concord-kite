@@ -24,11 +24,12 @@ echo "core \$*" >> "$T/calls"
 exec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", $TP)); s.listen(); time.sleep(3600)' concord-fake-core
 PY
 chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
-# the data plane script and `concordd service` (CONCORDD_SERVICE_CMD): stubs that record their calls
-for s in ebpf.sh service; do
+# `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs that
+# record their calls
+for s in ebpf service; do
   printf '#!/bin/sh\necho "%s $* locked=${CONCORD_LOCKED:-}" >> "%s/calls"\n[ "$1 $2" = "update pb" ] && { echo "boom https://sub.example.com/x" >&2; exit 1; }\necho OK\n' "$s" "$T" > "$T/$s"
 done
-mv "$T/ebpf.sh" "$D/scripts/ebpf.sh"; chmod 755 "$D/scripts/ebpf.sh" "$T/service"
+chmod 755 "$T/ebpf" "$T/service"
 : > "$T/calls"
 # bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo databases in
 # concordd geo): /a is a profile, anything else fails like curl -f with the address in its message.
@@ -42,7 +43,7 @@ mkdir -p "$T/js"
 } > "$D/bin/curl"
 chmod 755 "$D/bin/curl"
 printf 'country v1' > "$D/run/Country.mmdb"
-export CONCORD_DIR="$D" CONCORDD_SERVICE_CMD="$T/service" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
+export CONCORD_DIR="$D" CONCORDD_SERVICE_CMD="$T/service" CONCORDD_EBPF_CMD="$T/ebpf" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 
 "$B" web start > "$T/start.out" 2>&1 && ok "start" || { bad "start: $(cat "$T/start.out")"; cat "$D/run/web.log"; exit 1; }
@@ -60,19 +61,19 @@ grep -q concord-fake-core "/proc/$P1/cmdline" && ok "core runs (pid file written
 case "$("$B" ctl core-start "")" in "OK running $P1") ok "core-start while running: no second core" ;; *) bad "second core-start" ;; esac
 curl -s -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?a=status" | grep -q "\"watchdog\":\"running pid $(cat "$D/run/concordd.pid")\"" && ok "api status: watchdog running" || bad "api status watchdog"
 : > "$T/calls"; kill -9 "$P1"
-wait_for "$T/calls" 30 "ebpf.sh down locked=" && ok "crash (FAIL_MODE=open): data plane down" || bad "crash: no ebpf.sh down"
+wait_for "$T/calls" 30 "ebpf down locked=" && ok "crash (FAIL_MODE=open): data plane down" || bad "crash: no ebpf down"
 check_has "$D/run/service.log" "core exited unexpectedly (status -1, crash 1" "crash logged"
-wait_for "$T/calls" 60 "ebpf.sh up" && ok "core restarted after the backoff, data plane up" || bad "no restart"
+wait_for "$T/calls" 60 "ebpf up" && ok "core restarted after the backoff, data plane up" || bad "no restart"
 P2=$(cat "$D/run/concord.pid"); [ "$P2" != "$P1" ] && ok "new core pid" || bad "same pid"
 grep -q "locked=$(cat "$D/run/concordd.pid")" "$T/calls" && ok "scripts run with the daemon's lock (CONCORD_LOCKED)" || bad "lock not passed"
 [ -d "$D/run/api.lock" ] && bad "lock left behind" || ok "lock released after the restart"
 # lock busy: the restart waits
 mkdir "$D/run/api.lock"; echo $$ > "$D/run/api.lock/pid"
 : > "$T/calls"; kill -9 "$P2"; sleep 1.5
-grep -q "ebpf.sh down" "$T/calls" && bad "ran while the lock was held" || ok "lock busy: crash handling waits"
+grep -q "ebpf down" "$T/calls" && bad "ran while the lock was held" || ok "lock busy: crash handling waits"
 rm -rf "$D/run/api.lock"
-wait_for "$T/calls" 80 "ebpf.sh down" && ok "lock free again: crash handled (retry)" || bad "no retry after the lock was freed"
-wait_for "$T/calls" 120 "ebpf.sh up" && ok "restarted after the retry" || bad "no restart after the retry"
+wait_for "$T/calls" 80 "ebpf down" && ok "lock free again: crash handled (retry)" || bad "no retry after the lock was freed"
+wait_for "$T/calls" 120 "ebpf up" && ok "restarted after the retry" || bad "no restart after the retry"
 # more than WATCHDOG_MAX crashes: give up
 P3=$(cat "$D/run/concord.pid"); : > "$T/calls"; kill -9 "$P3"
 wait_for "$D/run/last_error" 120 "已停止自动重启" && ok "gives up after WATCHDOG_MAX crashes" || bad "did not give up"
@@ -81,7 +82,7 @@ r=$("$B" ctl core-start ""); P4=$(cat "$D/run/concord.pid")
 : > "$T/calls"; "$B" ctl core-stop | grep -q '^OK' && ok "core-stop" || bad "core-stop"
 sleep 2.5
 [ -d "/proc/$P4" ] && bad "core still running" || ok "core stopped"
-grep -q "ebpf.sh" "$T/calls" && bad "stop treated as a crash" || ok "stop is not a crash"
+grep -q "^ebpf " "$T/calls" && bad "stop treated as a crash" || ok "stop is not a crash"
 [ -f "$D/run/concord.pid" ] && bad "pid file left" || ok "pid file removed"
 # daemon restart adopts a running core
 r=$("$B" ctl core-start ""); P5=$(cat "$D/run/concord.pid")
@@ -90,8 +91,8 @@ r=$("$B" ctl core-start ""); P5=$(cat "$D/run/concord.pid")
 "$B" web start > /dev/null; sleep 0.5
 check_has "$D/run/service.log" "watching the running core (pid $P5)" "restarted daemon adopts the core (pidfd)"
 : > "$T/calls"; kill -9 "$P5"
-wait_for "$T/calls" 40 "ebpf.sh down" && ok "adopted core's crash noticed" || bad "adopted core crash missed"
-wait_for "$T/calls" 60 "ebpf.sh up" && ok "adopted core restarted" || bad "adopted core not restarted"
+wait_for "$T/calls" 40 "ebpf down" && ok "adopted core's crash noticed" || bad "adopted core crash missed"
+wait_for "$T/calls" 60 "ebpf up" && ok "adopted core restarted" || bad "adopted core not restarted"
 "$B" ctl core-stop > /dev/null
 
 # ---- updater: due profile updated at once (grace 0), failure retried later, no busy loop

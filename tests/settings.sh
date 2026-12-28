@@ -1,6 +1,6 @@
 #!/bin/sh
 # scripts/settings.def is the single definition of the settings (built into concordd): settings.ini
-# defaults, migration of an installed settings.ini, reserved ranges for ebpf.sh / kited.
+# defaults, migration of an installed settings.ini, reserved ranges for concordd ebpf / kited.
 # `concordd settings ...` replaced scripts/settings.sh; tests/settings/*.ini are installed files of
 # past versions, *.out / *.log what the old settings.sh made of them (migrated file / its output).
 # Run from the repository root:  sh tests/settings.sh   (CONCORDD=path to the binary; also under
@@ -111,9 +111,10 @@ $S bogus > "$T/o" 2> "$T/e"; rc=$?
 
 # consumers read the definition instead of their own copies; settings.sh is gone
 [ -e "$REPO/files/scripts/settings.sh" ] && bad "files/scripts/settings.sh still shipped" || ok "settings.sh removed (concordd settings)"
-grep -q '"$CONCORDD" settings list RESERVED4' "$REPO/files/scripts/ebpf.sh" && grep -q '"$CONCORDD" settings list RESERVED6' "$REPO/files/scripts/ebpf.sh" \
-  && ok "ebpf.sh reads RESERVED4/6 through concordd settings list" || bad "ebpf.sh keeps its own reserved lists"
-grep -q '^RESERVED[46]="' "$REPO/files/scripts/ebpf.sh" && bad "ebpf.sh still hard-codes a reserved list" || ok "ebpf.sh: no hard-coded reserved list"
+E=$REPO/native/concordd/src/ebpf.rs
+grep -q 'settings::def_list(settings::DEF, "RESERVED4")' "$E" && grep -q 'settings::def_list(settings::DEF, "RESERVED6")' "$E" \
+  && ok "concordd ebpf reads RESERVED4/6 from the settings definition" || bad "concordd ebpf keeps its own reserved lists"
+grep -q '"10\.0\.0\.0/8\|"192\.168\.0\.0/16' "$E" && bad "concordd ebpf hard-codes a reserved range" || ok "concordd ebpf: no hard-coded reserved list"
 grep -q 'settings.def' "$REPO/native/kited/build.rs" && ok "kited: DEFAULT_BYPASS generated from settings.def" || bad "kited: own DEFAULT_BYPASS"
 grep -q 'bin/concordd settings migrate' "$REPO/customize.sh" && ok "customize.sh migrates through concordd settings" || bad "customize.sh: hand-written migration"
 summary

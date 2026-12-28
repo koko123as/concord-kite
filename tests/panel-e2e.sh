@@ -93,7 +93,8 @@ case "\$U" in
 esac
 EOF
 chmod 755 "$D/bin/curl"; echo v0.1.1+3 > "$D/bin/concord.tag"
-printf '#!/bin/sh\necho "ebpf.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
+# `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls
+printf '#!/bin/sh\necho "ebpf $*" >> "%s/calls"\nexit 0\n' "$T" > "$T/ebpf-stub"; chmod 755 "$T/ebpf-stub"
 # the root manager's installer for the module upgrade (concordd update module): records the call,
 # checks it got the verified zip
 cat > "$T/bin/ksud" <<EOF
@@ -165,7 +166,7 @@ PIDS="$PIDS $!"
 # and the scripts need no busybox
 mkdir -p "$T/js"
 PATH="$T/bin:$PATH" CURL_NO_DOH=1 PROFILE_NO_DROP=1 CONCORD_JS_TMP="$T/js" CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
-  CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" \
+  CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" CONCORDD_EBPF_CMD="$T/ebpf-stub" \
   "$CONCORDD" serve > "$T/daemon.log" 2>&1 &
 PIDS="$PIDS $!"
 i=0; while [ $i -lt 50 ]; do curl -s -o /dev/null "http://127.0.0.1:$WEB_PORT/" && curl -s -o /dev/null "http://127.0.0.1:$CTL_PORT/version" && break; sleep 0.1; i=$((i + 1)); done

@@ -410,7 +410,8 @@ fn worker(lay: &Layout, url: &str, kind: Kind, route: Route, deadline: Instant) 
         let io = |e: std::io::Error| format!("下载准备失败：{e}");
         fs::create_dir_all(t.join("w")).map_err(io)?;
         fs::set_permissions(&t, fs::Permissions::from_mode(0o755)).map_err(io)?;
-        let exe = std::env::current_exe().map_err(io)?;
+        // the installed bin/concordd (after a module upgrade /proc/self/exe names the deleted old copy)
+        let exe = util::self_exe(lay);
         fs::copy(&exe, t.join("concordd")).map_err(io)?;
         fs::copy(&curl, t.join("curl")).map_err(io)?;
         fs::set_permissions(t.join("concordd"), fs::Permissions::from_mode(0o755)).map_err(io)?;

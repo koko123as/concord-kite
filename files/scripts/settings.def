@@ -3,15 +3,15 @@
 #!                         validation), `concordd settings ini` (files/settings.ini is generated
 #!                         from this file), `concordd settings migrate` (an installed settings.ini,
 #!                         keyed by @schema), `concordd settings list|default`
-#!   ebpf.sh, kited        @list RESERVED4 / RESERVED6 (ebpf.sh through concordd settings list),
-#!                         the DNS_UPSTREAMS default
+#!   concordd ebpf, kited  @list RESERVED4 / RESERVED6 (concordd ebpf from the embedded copy, the
+#!                         helper rules through it), the DNS_UPSTREAMS default
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF data plane)
 #!          regen (re-generate and apply the profile) upd (re-plan auto updates) restart (restart)
 @schema 3
-#! reserved destinations never sent to the core (ebpf.sh helper rules, kited --bypass-cidr)
+#! reserved destinations never sent to the core (eBPF helper rules, kited --bypass-cidr)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
 #! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes

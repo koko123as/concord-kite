@@ -21,6 +21,12 @@ pub struct Layout {
     /// run/service.log
     pub svc: PathBuf,
     pub pkg_list: PathBuf,
+    /// /data/user: one directory per Android user (per-app uids of every user)
+    pub user_dir: PathBuf,
+    /// /data/adb/modules: other modules (transparent proxies that conflict with ours)
+    pub modules_dir: PathBuf,
+    /// kited's bpffs pins
+    pub kited_pin: PathBuf,
     pub module_prop: PathBuf,
     pub diag_file: PathBuf,
 }
@@ -39,6 +45,9 @@ impl Layout {
             token: dir.join("token"),
             svc: run.join("service.log"),
             pkg_list: env("CONCORD_PKG_LIST", "/data/system/packages.list"),
+            user_dir: env("CONCORD_USER_DIR", "/data/user"),
+            modules_dir: env("CONCORD_MODULES_DIR", "/data/adb/modules"),
+            kited_pin: env("CONCORD_KITED_PIN_DIR", "/sys/fs/bpf/concord_kited"),
             module_prop: env("CONCORD_MODULE_PROP", "/data/adb/modules/concord_tproxy/module.prop"),
             diag_file: env("CONCORD_DIAG_FILE", "/sdcard/concord-diag.txt"),
             run,

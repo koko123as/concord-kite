@@ -7,8 +7,7 @@
 ```text
 面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API）
 终端 / 模块管理器入口（customize.sh、service.sh、action.sh、uninstall.sh） → bin/concordd（命令组）
-（迁移期间：仍未迁的 scripts/ebpf*.sh、apps.sh；concordd 以子进程调用 ebpf.sh）
-concordd → bin/kited（eBPF 数据面，JSON 事件）
+concordd ebpf → bin/kited（eBPF 数据面，JSON 事件）、scripts/ebpf-rules.sh（配套 ip / ip6tables 规则，未迁）
 concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
 
@@ -29,11 +28,11 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
 | 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
 | 核心启停 / 应用 / 回滚 / 诊断 | `concordd service ...`（`service.rs`）+ `supervisor.rs`；`concord.sh` 已删，action.sh / service.sh / uninstall.sh / 面板 / 自动更新直接调 | 已完成 |
-| 数据面看守 | `scripts/ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`（concordd service 以子进程调用） | `ebpf` 模块（下一步） |
-| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`ebpf.sh` 调 `concordd settings list` | 已完成 |
+| 数据面启停 / 看守 / 诊断 | `concordd ebpf check / up / down / status / diag / ignored / legacy-down`（`ebpf.rs`，看守是 `concordd ebpf run`）+ 按应用分流 `concordd apps uids / filter / apply-unproxied`（`apps.rs`）；`ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh` 已删 | 已完成；配套规则 `ebpf-rules.sh` 仍是 Shell（后续移植） |
+| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
 | 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，service.sh / customize.sh / uninstall.sh / KernelSU 页面直接调 | 已完成 |
-| 公共 Shell 函数 | `scripts/lib.sh`：只剩 ebpf*.sh / apps.sh 用到的部分（日志、caller 记录、Clash API、trim_log、tz_posix、alive；JSON、redact、状态锁、wd、daemon_ensure 等随 concord.sh / action.sh 迁走已删） | 随剩余脚本迁走继续删减 |
+| 公共 Shell 函数 | `scripts/lib.sh`：已无调用者（日志、caller 记录、Clash API、trim_log、tz_posix、alive 都在 concordd 里） | 删除 |
 
 保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
@@ -41,7 +40,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -111,8 +110,16 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - 命令与旧 `concord.sh` 相同：`start`、`stop`、`restart`、`status`、`apply`、`reload`、`rollback TS`、`revisions`、`token`、`panel`、`diag`、`web ...`，另加 `action`（模块管理器的动作按钮，原 action.sh 的逻辑）。stdout、退出码、service.log 行、写的文件与旧脚本一致：`tests/service.sh` 用假核心（python：TProxy 监听 + 控制器）跑 40 多个用例，golden 由旧 `concord.sh` / `action.sh` 录制；只有用法提示、caller 行的命令名（`concordd service X`）和提示里的命令改了。
 - start / stop / restart / apply / reload / rollback 持状态锁（同 lib.sh take_lock：最多等 120 秒，持锁者导出 `CONCORD_LOCKED`，子进程继承），并在 service.log 记 caller 行（`CONCORD_CALLER` 与两级父进程）。
 - 面板、看守调用方和自动更新以子进程运行 `concordd service ...`（`util::run_service`），保留按操作的时限和整组 SIGKILL；测试用 `CONCORDD_SERVICE_CMD` 换成桩。
-- 与核心控制器通信改为进程内 HTTP（`service::clash`，127.0.0.1，Bearer 令牌，连接 5 秒、整体 `API_MAX_TIME` 60 秒），不再经 `bin/curl`；ebpf-sup.sh 仍用 lib.sh `api`。
-- 数据面仍是 `scripts/ebpf.sh up / down / status / diag`（下一步迁移），以子进程调用，stdio 直通。
+- 与核心控制器通信改为进程内 HTTP（`service::clash`，127.0.0.1，Bearer 令牌，连接 5 秒、整体 `API_MAX_TIME` 60 秒），不再经 `bin/curl`；数据面看守的网络切换重置也用它。
+- 数据面是 `concordd ebpf up / down / status / diag`，以子进程调用（`util::ebpf_cmd` / `run_ebpf`），stdio 直通；测试用 `CONCORDD_EBPF_CMD` 换成桩。
+
+## eBPF 数据面（`concordd ebpf ...`、`concordd apps ...`）
+
+- 命令与旧 `ebpf.sh` 相同：`check`、`up`、`down`、`status`、`diag`、`ignored`、`legacy-down`；`run` 是 `up` 起的看守（内部）。stdout / stderr、退出码、service.log 行、`run/` 下的状态文件，以及按顺序的每条 ip / iptables / ip6tables / tc / pidof / kited 调用，都与旧脚本一致：`tests/dataplane.sh` 的 golden 段（68 例，`tests/dataplane/golden.txt`，由旧脚本录制，三种 sh 下逐字相同）逐例对照；只有用法提示和 caller 行的命令名（`concordd ebpf up: by …`）改了。
+- 配套 netfilter 规则仍在 `scripts/ebpf-rules.sh`（行为不变）：concordd 以 `sh -c '. ebpf-rules.sh; 函数 …'` 调用其中的函数，环境与旧 `ebpf.sh` 给的相同（settings.ini 的值、默认值与推导值、路径）；函数回调的 `elog` / `ign_add` / `alive` / `app_filter` / `app_apply_unproxied` 转回 `concordd ebpf log|ignored-add|alive`、`concordd apps filter|apply-unproxied`。
+- 按领域拆模块（参照 NetProxy `internal/inbound/applications.go`）：`ebpf.rs` 管 kited 的探测 / 启停 / 看守 / 事件 / 诊断，`apps.rs` 管包名 → 所有安卓用户的 uid、按应用的 iptables 链。
+- `kited probe` 仍是外部程序，concordd 解析它输出的 JSON 报告（参照 NetProxy `internal/host/ebpf.go` 的 RunProbe / ParseProbeReport）。
+- 看守与旧版一样 nohup 式脱离（不 setsid），不持有也不传递状态锁（启动时去掉 `CONCORD_LOCKED`）；网络切换时的连接 / DNS 缓存重置在锁外进行。`down` 也认得旧版本的 `sh ebpf.sh run` 看守（升级后第一次停止能把它停掉）。
 
 ## 守护进程自身（`concordd web ...`、`concordd guard`）
 
@@ -132,7 +139,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。所有 Shell 测试在 dash、mksh、busybox sh 下都要通过。
 - Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。
-- 记录状态变化的触发者：`CONCORD_CALLER` + `service.log` 的 caller 行保留。
+- 记录状态变化的触发者：`CONCORD_CALLER` + `service.log` 的 caller 行保留（父进程命令行里的换行等控制字符写成空格，一条记录一行）。
 
 ## 构建与发布
 

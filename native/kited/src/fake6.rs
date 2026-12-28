@@ -24,7 +24,7 @@ pub const FAKE6_IFNAME: &str = "concord6";
 pub const FAKE6_METRIC: u32 = 4096;
 const RT_TABLE_LOCAL: u32 = 255;
 
-/// The built-in fake addresses (ebpf.sh FAKE6_PREFER): a ULA, so that by RFC 6724 dual-stack
+/// The built-in fake addresses (FAKE6_PREFER in concordd ebpf): a ULA, so that by RFC 6724 dual-stack
 /// destinations are reached over IPv4 (default), or the documentation prefix, which source
 /// address selection treats like a global address (apps prefer IPv6).
 pub const FAKE6_ULA: &str = "fd00:c0c0::1";
@@ -38,7 +38,7 @@ pub fn is_real_global6(a: &Ipv6Addr, fake: &Ipv6Addr) -> bool {
     a != fake && (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
 }
 
-/// Whether `a` can be the fake source address (same rule as ebpf.sh fake6_valid): not ::/96
+/// Whether `a` can be the fake source address (same rule as concordd ebpf / settings::fake6_ok): not ::/96
 /// (::, ::1, IPv4-compatible), not ::ffff:0:0/96, link-local or multicast, and not a real global
 /// address (2000::/3 outside 2001:db8::/32), which would hide a real network's IPv6.
 pub fn fake_addr_ok(a: &Ipv6Addr) -> Result<(), &'static str> {

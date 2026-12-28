@@ -18,7 +18,7 @@ pub enum Kind {
     Packages,
     Ipv4List,
     Ua,
-    /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address ebpf.sh accepts as fake source
+    /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address `concordd ebpf` accepts as fake source
     Fake6,
     Other,
 }
@@ -172,11 +172,11 @@ impl Def {
     }
 }
 
-/// The built-in fake IPv6 addresses (ebpf.sh FAKE6_ULA / FAKE6_DOC).
+/// The built-in fake IPv6 addresses (the old ebpf.sh FAKE6_ULA / FAKE6_DOC).
 pub const FAKE6_ULA: &str = "fd00:c0c0::1";
 pub const FAKE6_DOC: &str = "2001:db8:c0c0::1";
 
-/// Same rule as ebpf.sh fake6_valid and kited's fake_addr_ok: an IPv6 address that is not ::/96,
+/// Same rule as the old ebpf.sh fake6_valid (ebpf.rs) and kited's fake_addr_ok: an IPv6 address that is not ::/96,
 /// ::ffff:0:0/96, link-local, multicast, or real global (2000::/3 outside 2001:db8::/32).
 pub fn fake6_ok(v: &str) -> bool {
     let Ok(a) = v.parse::<std::net::Ipv6Addr>() else { return false };
@@ -188,7 +188,7 @@ pub fn fake6_ok(v: &str) -> bool {
         || ((s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)))
 }
 
-/// The fake IPv6 address ebpf.sh passes to kited for these settings (FAKE6 when valid, else by
+/// The fake IPv6 address `concordd ebpf` passes to kited for these settings (FAKE6 when valid, else by
 /// FAKE6_PREFER).
 pub fn fake6_configured(ini: &Ini) -> String {
     let raw = ini.get("FAKE6");

@@ -6,10 +6,10 @@ One process (r8-fix30) for what used to be three shell parts:
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
   Origin checks, status codes, JSON shapes, messages; `tests/api.sh` holds the recorded answers).
   Reads never start a process; changes run `concordd service apply / start / stop / rollback`
-  (and ebpf.sh) as a child process under the state lock, with a time limit for its process group.
+  (and `concordd ebpf`) as a child process under the state lock, with a time limit for its process group.
 - **service** (was `concord.sh`): `concordd service start|stop|restart|status|apply|reload|
   rollback|revisions|token|panel|diag|web|action` (`src/service.rs`), same output and service.log
-  lines (`tests/service.sh` golden from the old script); the data plane is still `ebpf.sh`.
+  lines (`tests/service.sh` golden from the old script).
 - **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`); a
   tiny `concordd guard` restarts `serve` when it dies unexpectedly (1 s .. 30 s back-off).
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
@@ -18,12 +18,17 @@ One process (r8-fix30) for what used to be three shell parts:
 - **auto update** (was `updater.sh`): due times from `profiles/*/meta` and `run/geo.stamp`, one
   timerfd on CLOCK_BOOTTIME plus an eventfd the API pokes after a change.
 
-kited stays the eBPF data plane; `ebpf.sh` keeps supervising it and reading its JSON events.
+- **eBPF data plane** (was `ebpf.sh` / `ebpf-sup.sh` / `ebpf-diag.sh` / `apps.sh`): `concordd ebpf
+  check|up|down|status|diag|ignored|legacy-down` (`src/ebpf.rs`; `up` starts the supervisor
+  `concordd ebpf run`, which restarts kited and reads its JSON events) and `concordd apps
+  uids|filter|apply-unproxied` (`src/apps.rs`, per-app selection). Same output, service.log lines,
+  state files and ip / iptables / tc / kited calls as the old scripts (`tests/dataplane.sh` golden).
+  The helper netfilter rules are still `scripts/ebpf-rules.sh`, run through `sh -c`.
 
 Settings keys, defaults and validation come from `files/scripts/settings.def`, embedded at build
 time. `concordd settings ini | migrate FILE | list NAME | default KEY | schema` (was
 `settings.sh`, `src/settings.rs`): the default settings.ini, the installer's migration of an
-installed one, the reserved ranges ebpf.sh reads.
+installed one, the reserved ranges (`concordd ebpf` uses the embedded copy).
 
 - **profile generation** (was `gen.sh` + `gen.mjs` on QuickJS + js-yaml): `concordd gen OUT`
   (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); `concordd service` calls it.
@@ -46,7 +51,9 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids|filter|apply-unproxied | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
-`CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev).
+`CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev),
+`CONCORD_USER_DIR` / `CONCORD_MODULES_DIR` / `CONCORD_KITED_PIN_DIR` (data plane paths),
+`CONCORDD_EBPF_CMD` / `CONCORDD_SERVICE_CMD` (stubs for `concordd ebpf` / `concordd service` children).

@@ -68,7 +68,7 @@ pub fn ensure_tz() {
     std::env::set_var("TZ", tz_posix(&z));
 }
 
-fn tz_posix(z: &str) -> String {
+pub fn tz_posix(z: &str) -> String {
     let b = z.as_bytes();
     if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(u8::is_ascii_digit) {
         return "UTC0".into();
