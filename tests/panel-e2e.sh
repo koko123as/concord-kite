@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end test of the web panel (panel/, built into files/run/ui): a real concordd with fake
-# module dirs (like tests/api.sh: heavy scripts are stubs, profiles are concordd's own), a mock core
+# module dirs (like tests/api.sh: heavy `concordd service` commands are stubs, profiles are concordd's own), a mock core
 # controller (tests/panel/mock-controller.mjs), and headless Chromium (Python Playwright) driving
 # the panel through every call path. Fails on any browser console error or unexpected failed
 # request. Needs: CONCORDD (binary), node, python3 with playwright + chromium, curl.
@@ -33,14 +33,14 @@ cp "$REPO/files/scripts/profile.default.yaml" "$D/scripts/" 2>/dev/null
 cp -R "$UI" "$D/run/ui"
 # the fake core: a copy of sleep named concord (status reads /proc/PID/cmdline)
 cp "$(command -v sleep)" "$T/bin/concord"
-sed "s|^DIR=/data/adb/concord$|DIR=$D|" "$REPO/files/scripts/concord.sh" > "$D/scripts/concord.real.sh"
-cat > "$D/scripts/concord.sh" <<EOF
+# `concordd service` (CONCORDD_SERVICE_CMD): heavy commands are stubs, revisions and diag are real
+cat > "$T/service-stub" <<EOF
 #!/bin/sh
-echo "concord.sh \$*" >> "$T/calls"
+echo "service \$*" >> "$T/calls"
 start() { "$T/bin/concord" 100000 > /dev/null 2>&1 & echo \$! > "$D/run/concord.pid"; echo "core started"; }
 stop() { [ -f "$D/run/concord.pid" ] && kill "\$(cat "$D/run/concord.pid")" 2>/dev/null; rm -f "$D/run/concord.pid"; echo "core stopped"; }
 case "\$1" in
-  revisions) exec sh "$D/scripts/concord.real.sh" revisions ;;
+  revisions) exec "$CONCORDD" service revisions ;;
   status) if [ -f "$D/run/concord.pid" ]; then echo "running pid \$(cat "$D/run/concord.pid")"; else echo stopped; fi ;;
   apply) echo "OK 已热重载" ;;
   start) start ;;
@@ -50,10 +50,11 @@ case "\$1" in
   # the real report (fake toybox / ip / ping in $T/bin: UDP nc never answers, no -q), or one that
   # never ends while $T/diag.hang exists
   diag) [ -f "$T/diag.hang" ] && { ( sleep 1003 ) & sleep 1003; }
-        exec sh "$D/scripts/concord.real.sh" diag ;;
+        exec "$CONCORDD" service diag ;;
 esac
 exit 0
 EOF
+chmod 755 "$T/service-stub"
 # bin/curl: a fake GitHub for concordd's updates (update.json / releases / the module zip and its
 # .sha256) and for the Geo release (newer Country.mmdb / GeoSite.dat than run/ has, with their
 # .sha256sum; concordd geo): answers at once, hangs ($T/check.hang), fails for both parts ($T/check.fail) or for the
@@ -125,7 +126,7 @@ case "\$*" in
 esac
 EOF
 chmod 755 "$T/bin/pm"
-# what concord.sh diag runs: a toybox nc without -q whose UDP query never gets an answer (the
+# what `concordd service diag` runs: a toybox nc without -q whose UDP query never gets an answer (the
 # r8-fix31 hang), TCP probes refused; ip / iptables / ping answer at once
 cat > "$T/bin/toybox" <<'EOF'
 #!/bin/sh
@@ -164,7 +165,7 @@ PIDS="$PIDS $!"
 # and the scripts need no busybox
 mkdir -p "$T/js"
 PATH="$T/bin:$PATH" CURL_NO_DOH=1 PROFILE_NO_DROP=1 CONCORD_JS_TMP="$T/js" CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
-  CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 \
+  CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" \
   "$CONCORDD" serve > "$T/daemon.log" 2>&1 &
 PIDS="$PIDS $!"
 i=0; while [ $i -lt 50 ]; do curl -s -o /dev/null "http://127.0.0.1:$WEB_PORT/" && curl -s -o /dev/null "http://127.0.0.1:$CTL_PORT/version" && break; sleep 0.1; i=$((i + 1)); done

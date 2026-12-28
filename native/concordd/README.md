@@ -5,10 +5,15 @@ One process (r8-fix30) for what used to be three shell parts:
 - **panel**: static files from `run/ui` and the panel API (`/cgi-bin/api?a=...`) on
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
   Origin checks, status codes, JSON shapes, messages; `tests/api.sh` holds the recorded answers).
-  Reads never start a process; changes that need the module's scripts (concord.sh
-  apply / start / stop / rollback, ebpf.sh) run them under the state lock.
+  Reads never start a process; changes run `concordd service apply / start / stop / rollback`
+  (and ebpf.sh) as a child process under the state lock, with a time limit for its process group.
+- **service** (was `concord.sh`): `concordd service start|stop|restart|status|apply|reload|
+  rollback|revisions|token|panel|diag|web|action` (`src/service.rs`), same output and service.log
+  lines (`tests/service.sh` golden from the old script); the data plane is still `ebpf.sh`.
+- **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`); a
+  tiny `concordd guard` restarts `serve` when it dies unexpectedly (1 s .. 30 s back-off).
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
-  concord.sh; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
+  `concordd service`; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
   a daemon restart is adopted through its pidfd.
 - **auto update** (was `updater.sh`): due times from `profiles/*/meta` and `run/geo.stamp`, one
   timerfd on CLOCK_BOOTTIME plus an eventfd the API pokes after a change.
@@ -21,7 +26,7 @@ time. `concordd settings ini | migrate FILE | list NAME | default KEY | schema` 
 installed one, the reserved ranges ebpf.sh reads.
 
 - **profile generation** (was `gen.sh` + `gen.mjs` on QuickJS + js-yaml): `concordd gen OUT`
-  (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); concord.sh calls it.
+  (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); `concordd service` calls it.
 - **module / core updates** (was `upgrade.sh`): `concordd update check|module|core [CHANNEL]`
   (`src/update.rs`); downloads through `bin/curl` (`src/fetch.rs`, the old vcurl rules), sha256 in
   `src/sha256.rs`. The panel API calls it in-process; the terminal runs `bin/concordd update` (no script).
@@ -41,7 +46,7 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | start | guard | web start|stop|restart|status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
 `CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev).

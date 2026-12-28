@@ -1,0 +1,1145 @@
+//! The `service` command group (replaces scripts/concord.sh): start / stop / restart the core and
+//! the eBPF data plane, apply / reload / roll back the profile, the diagnosis report.
+//!
+//!   concordd service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|
+//!                    diag|web start|stop|restart|status|action
+//!
+//! Output, exit codes, service.log lines and files written are those of concord.sh
+//! (`tests/service.sh` compares against a golden recorded from it). The panel API, the
+//! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
+//! which keeps their time limits (the whole process group is killed at the limit).
+//!
+//! The eBPF data plane is still `scripts/ebpf.sh` (next step): it runs as a child with the state
+//! lock passed on through CONCORD_LOCKED.
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::settings::Ini;
+use crate::util::{
+    alive, cat, kv_get, local_time, nonempty, now_secs, port_listening, protect_pid, read_text, redact, run_limited,
+    tail_lines, trim_log, udp_bound, Paths,
+};
+use crate::web;
+
+const USAGE: &str = "usage: concordd service start|stop|restart|status|diag|apply|token|panel|web start|stop|status";
+
+struct Svc<'a> {
+    p: &'a Paths,
+    ini: Ini,
+    tok: String,
+    no_sub_dns: bool,
+    use_good: bool,
+    /// stdout captured instead of printed (apply's retry, whose lines are rewritten)
+    cap: Option<Vec<String>>,
+    lock_mine: bool,
+}
+
+fn chmod(p: &Path, mode: u32) {
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+}
+
+fn copy600(from: &Path, to: &Path) {
+    let _ = fs::copy(from, to);
+    chmod(to, 0o600);
+}
+
+/// `$(cat file)` for a file that may hold several lines
+fn cat_or(p: &Path, d: &str) -> String {
+    match read_text(p) {
+        Some(_) => cat(p),
+        None => d.to_string(),
+    }
+}
+
+impl<'a> Svc<'a> {
+    fn new(p: &'a Paths) -> Self {
+        let ini = Ini::load(&p.settings_ini());
+        // the whole token file without line breaks (what lib.sh api put in the header)
+        let tok = read_text(&p.token).map(|t| t.replace(['\r', '\n'], "")).unwrap_or_default();
+        Svc {
+            p,
+            ini,
+            tok,
+            no_sub_dns: std::env::var("NO_SUB_DNS").map(|v| v == "1").unwrap_or(false),
+            use_good: std::env::var("USE_GOOD").map(|v| v == "1").unwrap_or(false),
+            cap: None,
+            lock_mine: false,
+        }
+    }
+
+    /// a setting as the sourced settings.ini gave it ("" when unset)
+    fn sv(&self, k: &str) -> String {
+        self.ini.raw(k).unwrap_or("").to_string()
+    }
+    /// `${K:-d}`
+    fn svd(&self, k: &str, d: &str) -> String {
+        match self.ini.raw(k) {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => d.to_string(),
+        }
+    }
+    fn port(&self, k: &str, d: u64) -> u64 {
+        self.svd(k, &d.to_string()).trim().parse().unwrap_or(d)
+    }
+
+    fn run(&self) -> PathBuf {
+        self.p.run.clone()
+    }
+    fn pidf(&self) -> PathBuf {
+        self.p.run.join("concord.pid")
+    }
+    fn logf(&self) -> PathBuf {
+        self.p.run.join("concord.log")
+    }
+    fn good(&self) -> PathBuf {
+        self.p.run.join("profile.good.yaml")
+    }
+    fn errf(&self) -> PathBuf {
+        self.p.run.join("last_error")
+    }
+    fn genf(&self) -> PathBuf {
+        self.p.run.join("profile.gen.yaml")
+    }
+    fn revd(&self) -> PathBuf {
+        self.p.dir.join("revisions")
+    }
+
+    // ------------------------------------------------------------------ output
+    fn say(&mut self, line: &str) {
+        match &mut self.cap {
+            Some(v) => v.push(line.to_string()),
+            None => println!("{line}"),
+        }
+    }
+    fn append_svc(&self, line: &str) {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.p.svc) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    /// concord.sh log: "[time] msg" on stdout and in service.log
+    fn log(&mut self, msg: &str) {
+        let l = format!("[{}] {msg}", local_time());
+        self.say(&l);
+        self.append_svc(&l);
+    }
+    /// `... | tee -a service.log` (no time stamp)
+    fn tee(&mut self, line: &str) {
+        self.say(line);
+        self.append_svc(line);
+    }
+
+    fn is_running(&self) -> bool {
+        alive(&self.pidf(), "concord").is_some()
+    }
+
+    // ------------------------------------------------------------------ the state lock
+    /// lib.sh take_lock (wait up to 120 s); the holder's children inherit it (CONCORD_LOCKED).
+    fn take_lock(&mut self) -> bool {
+        let dir = self.p.run.join("api.lock");
+        if let Ok(h) = std::env::var("CONCORD_LOCKED") {
+            let cur = cat(&dir.join("pid"));
+            if !h.is_empty() && cur == h && Path::new(&format!("/proc/{cur}")).exists() {
+                self.lock_mine = false;
+                return true;
+            }
+        }
+        let mut i = 0;
+        loop {
+            if fs::create_dir(&dir).is_ok() {
+                break;
+            }
+            let h = cat(&dir.join("pid"));
+            if !h.is_empty() && !Path::new(&format!("/proc/{h}")).exists() {
+                let _ = fs::remove_dir_all(&dir);
+                continue;
+            }
+            i += 1;
+            if i > 480 {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let me = std::process::id();
+        let _ = fs::write(dir.join("pid"), format!("{me}\n"));
+        std::env::set_var("CONCORD_LOCKED", me.to_string());
+        self.lock_mine = true;
+        true
+    }
+    fn drop_lock(&mut self) {
+        if self.lock_mine {
+            let _ = fs::remove_dir_all(self.p.run.join("api.lock"));
+            self.lock_mine = false;
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+    /// `sh scripts/ebpf.sh ARG` with the terminal's stdout / stderr (not migrated yet)
+    fn ebpf(&self, arg: &str) -> i32 {
+        Command::new("sh")
+            .arg(self.p.script("ebpf.sh"))
+            .arg(arg)
+            .env("DIR", &self.p.dir)
+            .status()
+            .map(|s| s.code().unwrap_or(1))
+            .unwrap_or(127)
+    }
+
+    /// this binary with `args`, the terminal's stdio unless `quiet`
+    fn me(&self, args: &[&str], quiet: bool) -> i32 {
+        let mut c = Command::new(crate::util::self_exe(self.p));
+        c.args(args).env("CONCORD_DIR", &self.p.dir);
+        if quiet {
+            c.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        c.status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
+    }
+
+    /// `concordd gen OUT 2> run/gen.err`
+    fn gen(&self, out: &Path) -> bool {
+        let err = match fs::File::create(self.run().join("gen.err")) {
+            Ok(f) => Stdio::from(f),
+            Err(_) => Stdio::null(),
+        };
+        let mut c = Command::new(crate::util::self_exe(self.p));
+        c.arg("gen").arg(out).env("CONCORD_DIR", &self.p.dir).stderr(err);
+        if self.no_sub_dns {
+            c.env("NO_SUB_DNS", "1");
+        } else {
+            c.env("NO_SUB_DNS", "");
+        }
+        c.status().map(|s| s.success()).unwrap_or(false)
+    }
+    fn gen_err(&self) -> String {
+        redact(&read_text(&self.run().join("gen.err")).unwrap_or_default(), &self.tok)
+    }
+    fn gen_first(&self, what: &str) -> String {
+        self.gen_err().lines().find(|l| l.contains(what)).unwrap_or("").to_string()
+    }
+
+    /// one request to the core's controller (lib.sh api): (status, body) when it answered
+    fn api(&self, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
+        let port = self.port("CONTROLLER_PORT", 9090) as u16;
+        let max = std::env::var("API_MAX_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+        clash(port, &self.tok, method, path, body, Duration::from_secs(max))
+    }
+
+    // ------------------------------------------------------------------ profile
+    /// run/profile.gen.yaml from the current profile; USE_GOOD starts from the last accepted one
+    fn make_profile(&mut self) -> bool {
+        let (gen, good) = (self.genf(), self.good());
+        if self.use_good && nonempty(&good) {
+            copy600(&good, &gen);
+            return true;
+        }
+        if !self.gen(&gen) {
+            let m = self.gen_first("ERROR");
+            self.log(&format!("ERROR: {m}"));
+            let _ = fs::write(self.errf(), format!("{m}\n"));
+            return false;
+        }
+        for l in self.gen_err().lines().map(str::to_string).collect::<Vec<_>>() {
+            if !l.is_empty() {
+                self.log(&format!("profile: {l}"));
+            }
+        }
+        chmod(&gen, 0o600);
+        true
+    }
+
+    /// keep the last REV_KEEP profiles the core accepted (the panel can roll back to them)
+    fn save_rev(&self, file: &Path, how: &str) {
+        let revd = self.revd();
+        let _ = fs::create_dir_all(&revd);
+        chmod(&revd, 0o700);
+        let list = |d: &Path| -> Vec<u64> {
+            let mut v: Vec<u64> = fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    e.file_name().to_str().and_then(|n| n.strip_suffix(".yaml")).and_then(|n| n.parse().ok())
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let cur = self.run().join("rev.cur");
+        if let Some(n) = list(&revd).last() {
+            if fs::read(file).ok().is_some_and(|a| fs::read(revd.join(format!("{n}.yaml"))).ok() == Some(a)) {
+                let _ = fs::write(&cur, format!("{n}\n"));
+                return;
+            }
+        }
+        let mut ts = now_secs();
+        if revd.join(format!("{ts}.yaml")).exists() {
+            ts += 1;
+        }
+        copy600(file, &revd.join(format!("{ts}.yaml")));
+        let _ = fs::write(&cur, format!("{ts}\n"));
+        let c = cat(&self.p.prof.join("current"));
+        let n = if c.is_empty() {
+            String::new()
+        } else {
+            kv_get(&read_text(&self.p.profile_file(&c, "meta")).unwrap_or_default(), "name").unwrap_or_default()
+        };
+        let meta = revd.join(format!("{ts}.meta"));
+        let _ = fs::write(&meta, format!("how={how}\nprofile={n}\n"));
+        chmod(&meta, 0o600);
+        let keep: usize = self.svd("REV_KEEP", "10").parse().unwrap_or(10);
+        let all = list(&revd);
+        for o in all.iter().take(all.len().saturating_sub(keep)) {
+            let _ = fs::remove_file(revd.join(format!("{o}.yaml")));
+            let _ = fs::remove_file(revd.join(format!("{o}.meta")));
+        }
+    }
+
+    // ------------------------------------------------------------------ core
+    fn start_core(&mut self) -> bool {
+        if self.is_running() {
+            let m = format!("core already running (pid {})", cat(&self.pidf()));
+            self.log(&m);
+            return true;
+        }
+        if !self.make_profile() {
+            return false;
+        }
+        // kill stale cores (e.g. started twice) that would hold the ports
+        let pat = format!("{} run", self.p.bin("concord").display());
+        let me = std::process::id();
+        for pid in procs_matching(&pat) {
+            if pid != me {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let (dns, tp, ctl) =
+            (self.port("DNS_PORT", 1153), self.port("TPROXY_PORT", 7893), self.port("CONTROLLER_PORT", 9090));
+        for prt in [dns, tp, ctl] {
+            if port_listening(prt) || udp_bound(prt) {
+                self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));
+                return false;
+            }
+        }
+        unsafe {
+            let r = libc::rlimit { rlim_cur: 65535, rlim_max: 65535 };
+            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        }
+        let logf = self.logf();
+        let _ = fs::write(&logf, "");
+        // Run with gid 3005 (bin/gidrun: setgroups+setresgid, keeps uid 0) so the rules can exempt
+        // every socket of the core, including DNS and downloads.
+        let gidrun_bin = self.p.bin("gidrun");
+        let gid_ok = Command::new(&gidrun_bin)
+            .arg("/system/bin/true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let gidrun = if gid_ok {
+            gidrun_bin.display().to_string()
+        } else {
+            self.log("WARNING: gidrun failed; exempting core by routing-mark and DNS_UPSTREAMS only");
+            String::new()
+        };
+        let _ = fs::write(self.run().join("gid_ok"), if gid_ok { "1\n" } else { "0\n" });
+        let _ = fs::remove_file(self.pidf());
+        let watchdog = self.svd("WATCHDOG", "1") == "1";
+        let p = self.p;
+        if watchdog
+            && web::ensure(p, &|m| {
+                // (the daemon's start error, logged like concord.sh did)
+                let l = format!("[{}] {m}", local_time());
+                println!("{l}");
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p.svc) {
+                    let _ = writeln!(f, "{l}");
+                }
+            })
+        {
+            // concordd supervises the core (its child; a thread blocks in wait(), no polling)
+            let r = match web::ctl(self.p, &format!("core-start {gidrun}")) {
+                Ok(a) => a,
+                Err(e) => format!("ERROR {e}"),
+            };
+            if !r.starts_with("OK") {
+                self.log(&format!("ERROR: supervisor did not start the core: {r}"));
+                return false;
+            }
+            if !nonempty(&self.pidf()) {
+                self.log("ERROR: supervisor did not start the core");
+                return false;
+            }
+        } else {
+            if watchdog {
+                self.log("WARNING: the core runs without supervision (concordd not available)");
+            }
+            let lib = self.p.lib();
+            let ld = lib.join("ld-musl-aarch64.so.1");
+            let mut c = if gidrun.is_empty() {
+                Command::new(&ld)
+            } else {
+                let mut c = Command::new(&gidrun);
+                c.arg(&ld);
+                c
+            };
+            let out = fs::OpenOptions::new().create(true).append(true).open(&logf);
+            c.arg("--library-path")
+                .arg(&lib)
+                .arg(self.p.bin("concord"))
+                .arg("run")
+                .arg("-c")
+                .arg(self.genf())
+                .arg("-d")
+                .arg(self.run())
+                .stdin(Stdio::null());
+            if let Ok(f) = out {
+                if let Ok(g) = f.try_clone() {
+                    c.stdout(f).stderr(g);
+                }
+            }
+            // nohup: the core keeps running when the terminal goes away
+            unsafe {
+                c.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+            match c.spawn() {
+                Ok(ch) => {
+                    let _ = fs::write(self.pidf(), format!("{}\n", ch.id()));
+                    protect_pid(ch.id());
+                }
+                Err(_) => {
+                    let _ = fs::write(self.pidf(), "\n");
+                }
+            }
+        }
+        let rejected = |t: &str| t.contains("config apply failed") || t.contains("invalid_params");
+        let mut i = 0;
+        while i < 40 {
+            let lt = read_text(&logf).unwrap_or_default();
+            // fix15: a profile the core refuses makes it exit at once ("invalid_params"); treat it
+            // like "config apply failed" so the built-in DNS / last good profile fallbacks still run
+            // (a second look: right after the start the core may be between two execs, gidrun ->
+            // loader -> core, when its command line reads empty)
+            let gone = !self.is_running() && {
+                std::thread::sleep(Duration::from_millis(100));
+                !self.is_running()
+            };
+            if gone && !lt.lines().any(rejected) {
+                self.log(&format!("ERROR: core exited, see {}", logf.display()));
+                let t = tail_lines(&lt, 20);
+                if !t.is_empty() {
+                    self.say(&t);
+                }
+                return false;
+            }
+            if port_listening(tp) && port_listening(ctl) {
+                break;
+            }
+            if let Some(l) = lt.lines().find(|l| rejected(l)) {
+                self.log("ERROR: core rejected the profile:");
+                let l = redact(l, &self.tok);
+                self.tee(&l);
+                let _ = fs::write(self.errf(), format!("{l}\n"));
+                self.core_kill();
+                if self.sv("SUB_DNS") == "1" && !self.no_sub_dns && !self.use_good {
+                    self.log("retrying with the built-in DNS");
+                    self.no_sub_dns = true;
+                    return self.start_core();
+                }
+                if !self.use_good && nonempty(&self.good()) {
+                    self.log("starting with the last profile the core accepted");
+                    self.use_good = true;
+                    return self.start_core();
+                }
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(if i < 10 { 100 } else { 500 }));
+            i += 1;
+        }
+        if !port_listening(tp) {
+            self.log(&format!("ERROR: tproxy port {tp} not listening"));
+            return false;
+        }
+        let m = format!("core started (pid {})", cat(&self.pidf()));
+        self.log(&m);
+        // remember what the core accepted; a later bad profile falls back to it
+        if !self.use_good {
+            copy600(&self.genf(), &self.good());
+            let _ = fs::remove_file(self.errf());
+        }
+        self.save_rev(&self.genf(), "start");
+        true
+    }
+
+    /// the core down: through its supervisor when concordd runs it, by pid otherwise
+    fn core_kill(&mut self) {
+        if web::running(self.p).is_some() {
+            let _ = web::ctl(self.p, "core-stop");
+        }
+        if self.is_running() {
+            let pid: i32 = cat(&self.pidf()).trim().parse().unwrap_or(0);
+            if pid > 0 {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                std::thread::sleep(Duration::from_secs(1));
+                if self.is_running() {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+        let _ = fs::remove_file(self.pidf());
+    }
+
+    fn stop_core(&mut self) {
+        self.core_kill();
+        self.log("core stopped");
+    }
+
+    fn start(&mut self) -> i32 {
+        let watchdog = self.svd("WATCHDOG", "1") == "1";
+        // the panel and the supervisor are one daemon (concordd); start_core needs it for WATCHDOG=1
+        if self.svd("WEB_AUTO_START", "1") == "1" || watchdog {
+            let p = self.p;
+            web::ensure(p, &|m| {
+                let l = format!("[{}] {m}", local_time());
+                println!("{l}");
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p.svc) {
+                    let _ = writeln!(f, "{l}");
+                }
+            });
+        }
+        trim_log(&self.p.svc, 524288);
+        if !self.start_core() {
+            self.stop_core();
+            return 1;
+        }
+        // the eBPF data plane (the only one since r8-fix29): when it is refused the module does not
+        // start; the reason is in run/last_error (there is nothing to fall back to)
+        if self.ebpf("up") != 0 {
+            self.ebpf("down");
+            self.stop_core();
+            return 1;
+        }
+        // auto update timers: re-planned by concordd
+        if web::running(self.p).is_some() {
+            let _ = web::ctl(self.p, "replan");
+        }
+        let port = self.port("WEB_PORT", 9091);
+        self.log(&format!("running. Panel: http://127.0.0.1:{port}/"));
+        0
+    }
+
+    fn stop(&mut self) -> i32 {
+        if web::running(self.p).is_some() {
+            let _ = web::ctl(self.p, "core-stop");
+        }
+        self.ebpf("down");
+        self.stop_core();
+        0
+    }
+
+    // ------------------------------------------------------------------ apply / reload / rollback
+    /// Apply the current profile / overrides: hot reload (PUT /configs?force=true), restart when
+    /// the controller does not answer, keep the running profile when the core rejects the new one.
+    /// One line: OK ... | SAVED ... | REJECTED <reason> | ERROR <reason>
+    fn apply(&mut self) -> i32 {
+        let next = self.run().join("profile.next.yaml");
+        if !self.gen(&next) {
+            let m = self.gen_first("ERROR");
+            let _ = fs::write(self.errf(), format!("{m}\n"));
+            self.say(&format!("ERROR {}", m.strip_prefix("ERROR: ").unwrap_or(&m)));
+            return 1;
+        }
+        let warn: Vec<String> = self
+            .gen_err()
+            .lines()
+            .filter(|l| l.contains("WARN"))
+            .map(|l| l.strip_prefix("WARN: ").unwrap_or(l).to_string())
+            .collect();
+        let warn = warn.join("；");
+        let w = if warn.is_empty() { String::new() } else { format!("；{warn}") };
+        if !self.is_running() {
+            let _ = fs::rename(&next, self.genf());
+            self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
+            return 0;
+        }
+        let res = self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", next.display()));
+        match res {
+            Some((200 | 204, _)) => {
+                let _ = fs::rename(&next, self.genf());
+                copy600(&self.genf(), &self.good());
+                let _ = fs::remove_file(self.errf());
+                self.save_rev(&self.genf(), "apply");
+                self.log("profile applied (hot reload)");
+                self.say(&format!("OK 已热重载{w}"));
+                0
+            }
+            Some((400, body)) => {
+                let body = body.trim_end_matches('\n').to_string();
+                let mut msg = redact(&message_of(&body), &self.tok);
+                if msg.is_empty() {
+                    msg = redact(&body, &self.tok);
+                }
+                let _ = fs::remove_file(&next);
+                let dnsish = ["dns", "DNS", "nameserver", "rule-set", "fake-ip"].iter().any(|k| msg.contains(k));
+                if self.sv("SUB_DNS") == "1" && !self.no_sub_dns && dnsish {
+                    self.log(&format!("core rejected the profile ({msg}), retrying with the built-in DNS"));
+                    self.no_sub_dns = true;
+                    let outer = self.cap.replace(Vec::new());
+                    self.apply();
+                    let lines = std::mem::replace(&mut self.cap, outer).unwrap_or_default();
+                    for l in lines {
+                        let l = match l.strip_prefix("OK ") {
+                            Some(r) => format!("OK 订阅 DNS 被拒，已用内置 DNS；{r}"),
+                            None => l,
+                        };
+                        self.say(&l);
+                    }
+                    // (the exit status of the old `apply | sed` pipeline)
+                    return 0;
+                }
+                let _ = fs::write(self.errf(), format!("{msg}\n"));
+                self.log(&format!("core rejected the profile, kept the running one: {msg}"));
+                self.say(&format!("REJECTED {msg}"));
+                2
+            }
+            other => {
+                let code = other.map(|(c, _)| c.to_string()).unwrap_or_else(|| "no answer".into());
+                self.log(&format!("controller did not take the profile ({code}), restarting the core"));
+                let _ = fs::rename(&next, self.genf());
+                if self.me(&["service", "restart"], true) == 0 {
+                    if nonempty(&self.errf()) {
+                        self.say(&format!("REJECTED {}（已回退到上一份可用配置）", cat(&self.errf())));
+                        return 2;
+                    }
+                    self.say(&format!("OK 已重启核心{w}"));
+                    0
+                } else {
+                    self.say(&format!("ERROR 重启失败：{}", cat(&self.errf())));
+                    1
+                }
+            }
+        }
+    }
+
+    fn rollback(&mut self, ts: &str) -> i32 {
+        if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
+            self.say("ERROR bad revision");
+            return 1;
+        }
+        let rev = self.revd().join(format!("{ts}.yaml"));
+        if !nonempty(&rev) {
+            self.say("ERROR 修订不存在");
+            return 1;
+        }
+        if !self.is_running() {
+            self.say("ERROR 核心没有运行");
+            return 1;
+        }
+        let next = self.run().join("profile.next.yaml");
+        copy600(&rev, &next);
+        match self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", next.display())) {
+            Some((200 | 204, _)) => {
+                let _ = fs::rename(&next, self.genf());
+                copy600(&self.genf(), &self.good());
+                let _ = fs::remove_file(self.errf());
+                let _ = fs::write(self.run().join("rev.cur"), format!("{ts}\n"));
+                self.log(&format!("rolled back to revision {ts}"));
+                let when = ts.parse::<i64>().ok().map(|t| strftime(t, "%m-%d %H:%M")).unwrap_or_else(|| ts.to_string());
+                self.say(&format!("OK 已回滚到 {when}（下次应用或重启核心时会重新生成）"));
+                0
+            }
+            _ => {
+                let _ = fs::remove_file(&next);
+                self.say("REJECTED 核心没有接受这份修订");
+                2
+            }
+        }
+    }
+
+    /// re-read the running profile (and the geo databases) without regenerating it
+    fn reload(&mut self) -> i32 {
+        if !self.is_running() {
+            return 0;
+        }
+        let gen = self.genf();
+        match self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", gen.display())) {
+            Some((200 | 204, _)) => {
+                self.say("OK");
+                0
+            }
+            _ => {
+                self.say("ERROR reload");
+                1
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ status / diag
+    fn status_line(&self) -> String {
+        if self.is_running() {
+            format!("running pid {}", cat(&self.pidf()))
+        } else {
+            "stopped".into()
+        }
+    }
+
+    /// The diagnosis report: every probe has its own cap (the whole process group is killed at
+    /// it), so the report always finishes. Written to CONCORD_DIAG_FILE (/sdcard/concord-diag.txt)
+    /// and printed.
+    fn diag(&mut self) -> i32 {
+        let p = self.p;
+        let g = p.bin("gidrun").display().to_string();
+        let nq: Vec<&str> = {
+            let o = cap(5, "toybox", &["nc", "--help"], None);
+            if format!("{}{}", o.stdout, o.stderr).contains("-q") {
+                vec!["-q", "2"]
+            } else {
+                vec![]
+            }
+        };
+        let mut r: Vec<String> = Vec::new();
+        let mut push = |s: &str| {
+            if !s.is_empty() {
+                r.push(s.trim_end_matches('\n').to_string());
+            }
+        };
+        let date = cap(5, "date", &[], None).stdout.trim_end().to_string();
+        let ver: Vec<String> = read_text(&p.module_prop)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("version="))
+            .map(str::to_string)
+            .collect();
+        push(&format!("== {date} {}", ver.join("\n")));
+        push(&self.status_line());
+        let nc = |secs: u64, pre: &[&str], w: &str, host: &str, port: &str| -> String {
+            let mut a: Vec<&str> = pre[1..].to_vec();
+            a.push("nc");
+            a.extend(nq.iter());
+            a.extend(["-w", w, host, port]);
+            let o = cap(secs, pre[0], &a, Some(b"\n"));
+            format!("{}{}", o.stderr, if o.code == 0 { "OK" } else { "FAIL" })
+        };
+        let core_gid = self.sv("CORE_GID");
+        push(&format!("-- 1 bypass core (gid {core_gid}) -> 223.5.5.5:443"));
+        push(&nc(7, &[&g, "/system/bin/toybox"], "5", "223.5.5.5", "443"));
+        push("-- 2 via core -> 223.6.6.6:443");
+        push(&nc(7, &["toybox"], "5", "223.6.6.6", "443"));
+        push("-- 3 via core -> www.baidu.com:443");
+        push(&nc(7, &["toybox"], "5", "www.baidu.com", "443"));
+        push("-- 4 via core -> www.google.com:443");
+        push(&nc(10, &["toybox"], "8", "www.google.com", "443"));
+        push("-- 5 system DNS (fresh names)");
+        for h in ["www.qq.com", "www.bilibili.com", "www.youtube.com"] {
+            let o = cap(5, "ping", &["-c", "1", "-W", "3", h], None);
+            let all = format!("{}{}", o.stdout, o.stderr);
+            push(all.lines().next().unwrap_or(""));
+        }
+        let q: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x05baidu\x03com\x00\x00\x01\x00\x01";
+        let dns_port = self.port("DNS_PORT", 1153).to_string();
+        let udp = |host: &str, port: &str| -> String {
+            let mut a = vec!["nc", "-u"];
+            a.extend(nq.iter());
+            a.extend(["-w", "3", host, port]);
+            let o = cap(5, "toybox", &a, Some(q));
+            format!("{}{}", o.stderr, tail_lines(&od(o.stdout.as_bytes()), 2))
+        };
+        push(&format!("-- 6 raw query to core 127.0.0.1:{dns_port} (answer ends in c6 12 .. .. = 198.18.x.x)"));
+        push(&udp("127.0.0.1", &dns_port));
+        push("-- 7 raw query to 192.168.1.1:53 as root (goes through the DNS redirect)");
+        push(&udp("192.168.1.1", "53"));
+        let both = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
+            let o = cap(secs, prog, a, None);
+            tail_lines(&format!("{}{}", o.stdout, o.stderr), n)
+        };
+        let head = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
+            let o = cap(secs, prog, a, None);
+            let h: Vec<&str> = o.stdout.lines().take(n).collect();
+            format!("{}{}", o.stderr, h.join("\n"))
+        };
+        push("-- 8 dns rule counters");
+        push(&both(10, "iptables", &["-t", "nat", "-L", "CONCORD_EB_DNS", "-nv"], 3));
+        push("-- ip rule");
+        push(&head(10, "ip", &["rule"], 30));
+        let v6act = cat_or(&p.run.join("v6tproxy"), "0");
+        push(&format!("-- ipv6 (IPV6_TPROXY={}, active={v6act})", self.svd("IPV6_TPROXY", "0")));
+        push(&head(10, "ip", &["-6", "rule"], 12));
+        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6", "-nv"], 4));
+        let f6: Vec<String> = read_text(&p.run.join("ebpf.features"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("fake6="))
+            .map(str::to_string)
+            .collect();
+        let f6 = if f6.is_empty() { "no kited event".to_string() } else { f6.join("\n") };
+        push(&format!("fake v6 (IPV6_FAKE={}): {f6}", self.svd("IPV6_FAKE", "0")));
+        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6FAKE", "-nv"], 4));
+        let tp = self.port("TPROXY_PORT", 7893);
+        let hex = format!(":{tp:04X}");
+        let n6 = read_text(Path::new("/proc/net/tcp6"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                c.len() > 3 && c[1].ends_with(&hex) && c[3] == "0A"
+            })
+            .count();
+        push(&format!("core tcp6 listen on {tp}: {n6}"));
+        let ebpf = p.script("ebpf.sh").display().to_string();
+        push("-- data plane");
+        push(&both(15, "sh", &[&ebpf, "status"], usize::MAX));
+        push("-- eBPF network view");
+        {
+            let o = cap(15, "sh", &[&ebpf, "diag"], None);
+            let v: Vec<&str> = o.stdout.lines().skip_while(|l| !l.starts_with("== ip -4 rule")).collect();
+            push(&format!("{}{}", o.stderr, v.join("\n")));
+        }
+        push("-- panel");
+        push(&web::status_line(p));
+        push("-- profile");
+        let curf = p.prof.join("current");
+        if curf.is_file() {
+            let c = cat(&curf);
+            let mode = read_text(&p.profile_file(&c, "meta"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once('=').filter(|(k, _)| *k == "mode").map(|(_, v)| v.to_string()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            push(&format!("current {c} mode {mode}"));
+        } else {
+            push("legacy (settings.ini SUB_URL)");
+        }
+        if nonempty(&self.errf()) {
+            push(&format!("last error: {}", cat(&self.errf())));
+        }
+        push("-- log");
+        push(&tail_lines(&read_text(&self.logf()).unwrap_or_default(), 30));
+        let mut text = redact(&r.join("\n"), &self.tok);
+        text.push('\n');
+        let _ = fs::write(&p.diag_file, &text);
+        print!("{text}");
+        0
+    }
+
+    fn panel(&mut self) -> i32 {
+        self.me(&["web", "start"], true);
+        let port = self.port("WEB_PORT", 9091);
+        let url = format!("http://127.0.0.1:{port}/#/?token={}", cat(&self.p.token));
+        let opened = Command::new("am")
+            .args(["start", "-a", "android.intent.action.VIEW", "-d", &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if opened {
+            self.say(&format!("opened http://127.0.0.1:{port}/"));
+        } else {
+            self.say(&format!(
+                "open http://127.0.0.1:{port}/ in a browser (password: /data/adb/concord/bin/concordd service token)"
+            ));
+        }
+        0
+    }
+
+    /// The module manager's action button: start when stopped, stop when running, then the
+    /// state of the core, the data plane and the panel.
+    fn action(&mut self) -> i32 {
+        if !self.take_lock() {
+            self.say("Busy: another operation is running, try again in a moment");
+            return 1;
+        }
+        if self.status_line() == "stopped" {
+            self.say("Starting Concord...");
+            self.me(&["service", "start"], false);
+        } else {
+            self.say("Stopping Concord...");
+            self.me(&["service", "stop"], false);
+        }
+        let s = self.status_line();
+        self.say(&s);
+        self.ebpf("status");
+        let w = web::status_line(self.p);
+        self.say(&w);
+        let port = self.port("WEB_PORT", 9091);
+        self.say(&format!("Panel: http://127.0.0.1:{port}/  (sign in: /data/adb/concord/bin/concordd service panel)"));
+        0
+    }
+}
+
+/// Who triggered a state change, one line in service.log only: CONCORD_CALLER (concordd
+/// "api:<action>" / "watchdog" / "updater:<job>", action, service.sh boot, customize.sh) and the
+/// two parent processes (pid, name, command line), which name anything that did not say who it
+/// is (a terminal, another app or module).
+fn log_caller(p: &Paths, what: &str) {
+    let p1 = unsafe { libc::getppid() } as u32;
+    let p2 = ppid_of(p1);
+    let who = std::env::var("CONCORD_CALLER").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "(not set)".into());
+    let mut line = format!("[{}] {what}: by {who}; parents: {}", local_time(), proc_desc(p1));
+    if let Some(p2) = p2 {
+        line.push_str(&format!(" <- {}", proc_desc(p2)));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p.svc) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn proc_desc(pid: u32) -> String {
+    if fs::metadata(format!("/proc/{pid}/stat")).is_err() {
+        return format!("{pid} (gone)");
+    }
+    let comm = cat(Path::new(&format!("/proc/{pid}/comm")));
+    let cl = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let cl: String = String::from_utf8_lossy(&cl).replace('\0', " ").chars().take(80).collect();
+    let cl = cl.trim_end_matches(' ');
+    if cl.is_empty() {
+        format!("{pid} {comm}")
+    } else {
+        format!("{pid} {comm} [{cl}]")
+    }
+}
+
+fn ppid_of(pid: u32) -> Option<u32> {
+    let s = read_text(Path::new(&format!("/proc/{pid}/stat")))?;
+    let rest = &s[s.rfind(") ")? + 2..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// pids whose command line (arguments joined by spaces) contains `pat` (pgrep -f)
+fn procs_matching(pat: &str) -> Vec<u32> {
+    let mut v = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(cl) = fs::read(e.path().join("cmdline")) else { continue };
+        let cl = String::from_utf8_lossy(&cl).replace('\0', " ");
+        if cl.contains(pat) {
+            v.push(pid);
+        }
+    }
+    v
+}
+
+/// The message of the controller's 400 answer, the way concord.sh read it:
+/// sed -n 's/.*"message":"\(.*\)".*/\1/p' on each line.
+fn message_of(body: &str) -> String {
+    let mut out = Vec::new();
+    for l in body.lines() {
+        let Some(i) = l.rfind("\"message\":\"") else { continue };
+        let rest = &l[i + 11..];
+        if let Some(q) = rest.rfind('"') {
+            out.push(rest[..q].to_string());
+        }
+    }
+    out.join("\n")
+}
+
+/// `od -An -tx1`: 16 bytes a line, " xx" each; a line equal to the one before becomes "*"
+fn od(b: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut prev: Option<&[u8]> = None;
+    let mut star = false;
+    for ch in b.chunks(16) {
+        if ch.len() == 16 && prev == Some(ch) {
+            if !star {
+                out.push("*".into());
+                star = true;
+            }
+            continue;
+        }
+        star = false;
+        prev = Some(ch);
+        out.push(ch.iter().map(|x| format!(" {x:02x}")).collect());
+    }
+    out.join("\n")
+}
+
+fn strftime(t: i64, fmt: &str) -> String {
+    let tt = t as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&tt, &mut tm) };
+    let mut buf = [0u8; 64];
+    let f = std::ffi::CString::new(fmt).unwrap_or_default();
+    let n = unsafe { libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), f.as_ptr(), &tm) };
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// run a probe with a cap (its whole process group is killed at the deadline)
+fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::util::Out {
+    let mut c = Command::new(prog);
+    c.args(args);
+    run_limited(c, stdin, Duration::from_secs(secs))
+}
+
+/// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
+/// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
+pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Duration) -> Option<(u16, String)> {
+    let deadline = Instant::now() + max;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5).min(max)).ok()?;
+    let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    let _ = s.set_write_timeout(Some(left()));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n");
+    if !tok.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+    s.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut b = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let _ = s.set_read_timeout(Some(left()));
+        match s.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&b[..n]),
+            Err(_) => return None,
+        }
+        if raw.len() > 16 << 20 {
+            break;
+        }
+    }
+    let he = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..he]).into_owned();
+    let code: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    let mut bd = raw[he + 4..].to_vec();
+    if head.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    }) {
+        bd = crate::exitip::dechunk(&bd);
+    }
+    Some((code, String::from_utf8_lossy(&bd).into_owned()))
+}
+
+pub fn main(p: &Paths, args: &[String]) -> i32 {
+    // started from the panel: keep the request (token header, query) out of the core's environment
+    for k in [
+        "HTTP_X_TOKEN",
+        "HTTP_COOKIE",
+        "QUERY_STRING",
+        "CONTENT_LENGTH",
+        "CONTENT_TYPE",
+        "REQUEST_METHOD",
+        "HTTP_ORIGIN",
+        "HTTP_REFERER",
+    ] {
+        std::env::remove_var(k);
+    }
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let arg = args.get(1).map(String::as_str).unwrap_or("");
+    let mut s = Svc::new(p);
+    // state-changing commands hold the state lock; a child of a lock holder (the API running
+    // "restart", restart running stop + start) inherits it through CONCORD_LOCKED
+    if matches!(cmd, "start" | "stop" | "restart" | "apply" | "reload" | "rollback") {
+        if !s.take_lock() {
+            let h = cat(&p.run.join("api.lock/pid"));
+            s.log(&format!("{cmd}: busy (state lock held by pid {h})"));
+            s.say("ERROR 正在执行其他操作，请稍后再试");
+            return 1;
+        }
+        let what =
+            if arg.is_empty() { format!("concordd service {cmd}") } else { format!("concordd service {cmd} {arg}") };
+        log_caller(p, &what);
+    }
+    let code = match cmd {
+        "start" => s.start(),
+        "stop" => s.stop(),
+        "restart" => {
+            s.me(&["service", "stop"], false);
+            std::thread::sleep(Duration::from_secs(1));
+            s.me(&["service", "start"], false)
+        }
+        "apply" => s.apply(),
+        "reload" => s.reload(),
+        "rollback" => s.rollback(arg),
+        "revisions" => {
+            print!("{}", crate::api::revisions_json(p));
+            0
+        }
+        "token" => match fs::read(&p.token) {
+            Ok(b) => {
+                let _ = std::io::stdout().write_all(&b);
+                0
+            }
+            Err(e) => {
+                eprintln!("concordd service token: {}: {e}", p.token.display());
+                1
+            }
+        },
+        "panel" => s.panel(),
+        "web" => web::main(p, &args[1..]),
+        "diag" => s.diag(),
+        "status" => {
+            let l = s.status_line();
+            s.say(&l);
+            0
+        }
+        "action" => s.action(),
+        _ => {
+            println!("{USAGE}");
+            1
+        }
+    };
+    s.drop_lock();
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_like_sed() {
+        assert_eq!(message_of(r#"{"message":"proxy group G: unknown proxy X"}"#), "proxy group G: unknown proxy X");
+        assert_eq!(message_of(r#"{"a":"b"}"#), "");
+        // greedy like sed: the last "message":" and the last quote
+        assert_eq!(message_of(r#"{"message":"x","message":"y"}"#), "y");
+        assert_eq!(message_of("{\"message\":\"a\\\"b\"}"), "a\\\"b");
+    }
+
+    #[test]
+    fn od_like_od() {
+        assert_eq!(od(b"\x12\x34"), " 12 34");
+        let z = [0u8; 48];
+        assert_eq!(od(&z), format!("{}\n*", " 00".repeat(16)));
+        assert_eq!(od(b""), "");
+    }
+
+    #[test]
+    fn clash_request_and_answers() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = c.read(&mut buf).unwrap();
+            c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"message\":1}")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let r = clash(port, "tk", "PUT", "/configs?force=true", "{\"path\":\"/x\"}", Duration::from_secs(5));
+        assert_eq!(r, Some((400, "{\"message\":1}".to_string())));
+        let req = h.join().unwrap();
+        assert!(req.starts_with("PUT /configs?force=true HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer tk\r\n"));
+        assert!(req.ends_with("\r\n\r\n{\"path\":\"/x\"}"));
+        // nothing listening: no answer
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = l.local_addr().unwrap().port();
+        drop(l);
+        assert_eq!(clash(dead, "", "GET", "/", "", Duration::from_secs(2)), None);
+    }
+}

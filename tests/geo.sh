@@ -31,9 +31,10 @@ mkdir -p "$D/bin" "$D/run" "$D/scripts"
 cp "$REPO/files/settings.ini" "$D/settings.ini"
 echo "GEO_BASE_URL=\"http://127.0.0.1:$HP\"" >> "$D/settings.ini"
 ln -s "$(command -v curl)" "$D/bin/curl"
-printf '#!/bin/sh\necho "concord.sh $*" >> "%s/calls"\n' "$T" > "$D/scripts/concord.sh"; chmod 755 "$D/scripts/concord.sh"
+# `concordd service` (the core reload after an update): a stub that records its calls
+printf '#!/bin/sh\necho "service $*" >> "%s/calls"\n' "$T" > "$T/service-stub"; chmod 755 "$T/service-stub"
 echo tok > "$D/token"
-export CONCORD_DIR="$D" CURL_NO_DOH=1
+export CONCORD_DIR="$D" CURL_NO_DOH=1 CONCORDD_SERVICE_CMD="$T/service-stub"
 OUT=$T/transcript
 
 G() {

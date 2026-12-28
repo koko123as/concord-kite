@@ -76,7 +76,7 @@ pub fn jfield(body: &str, k: &str) -> String {
     o
 }
 
-fn dechunk(b: &[u8]) -> Vec<u8> {
+pub fn dechunk(b: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
     let mut i = 0;
     while i < b.len() {

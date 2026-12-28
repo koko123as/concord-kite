@@ -23,6 +23,7 @@
 
 - 所有测试在 dash 下跑，CI 里 mksh、busybox sh 也要过：`tests/static.sh`、`settings.sh`、`lock.sh`、`dataplane.sh`、`gen.sh`、`profile.sh`、`geo.sh`、`service.sh`、`api.sh`、`daemon.sh`、`panel-e2e.sh`；Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`。编译用 `-j1`。
 - 修缺陷先写能复现的测试；改解析器补 fixture / golden。
+- 守护进程以子进程运行 `concordd service ...`；Shell 测试里用 `CONCORDD_SERVICE_CMD=<桩>` 换掉它（只给测试用），真实行为由 `tests/service.sh`（假核心 + 旧脚本录制的 golden）覆盖。
 - 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令。
 
 ## Git

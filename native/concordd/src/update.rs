@@ -16,7 +16,7 @@ use crate::fetch::{self, Opts};
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
 use crate::settings::Ini;
-use crate::util::{self, kv_get, log, read_text, run_script, Limit};
+use crate::util::{self, kv_get, log, read_text, run_service, Limit};
 
 const DEFAULT_UPDATE_JSON: &str = "https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json";
 
@@ -372,12 +372,12 @@ pub fn module(lay: &Layout) -> Result<String, String> {
 }
 
 fn core_status_running(lay: &Layout) -> bool {
-    let o = run_script(lay, "concord.sh", &["status"], None, true, Limit::Quick);
+    let o = run_service(lay, &["status"], true, Limit::Quick);
     o.stdout.lines().any(|l| l.starts_with("running"))
 }
 
 /// Swap in the newer core; a core that does not start is rolled back. `locked`: the caller holds
-/// the state lock (the panel API), so concord.sh does not wait for it.
+/// the state lock (the panel API), so `service restart` does not wait for it.
 pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
     let o = opts(lay, false);
     let w = Work::new(lay, "core");
@@ -427,12 +427,12 @@ pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
     let _ = fs::write(&tagf, format!("{}\n", ci.tag));
     let _ = fs::write(lay.bin("concord.user"), "");
     if was {
-        let r = run_script(lay, "concord.sh", &["restart"], None, locked, Limit::Start);
+        let r = run_service(lay, &["restart"], locked, Limit::Start);
         if r.code != 0 || !core_status_running(lay) {
             let _ = fs::rename(&bak, &bin);
             let _ = fs::rename(&tagbak, &tagf);
             let _ = fs::remove_file(lay.bin("concord.user"));
-            let _ = run_script(lay, "concord.sh", &["restart"], None, locked, Limit::Start);
+            let _ = run_service(lay, &["restart"], locked, Limit::Start);
             log(lay, "upgrade", &format!("core {} did not start, rolled back to {}", ci.tag, ci.installed));
             return Err(format!("新核心 {} 启动失败，已回退到 {}", ci.tag, ci.installed));
         }

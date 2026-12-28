@@ -141,9 +141,20 @@ pub fn port_listening(port: u64) -> bool {
 }
 
 /// A UDP socket is bound to local port `port`.
-#[allow(dead_code)]
 pub fn udp_bound(port: u64) -> bool {
     port_state(&["/proc/net/udp", "/proc/net/udp6"], port, "07")
+}
+
+/// This program for a child process: the installed bin/concordd when there is one (a module
+/// upgrade replaces the file while the daemon runs; /proc/self/exe would then name the deleted
+/// old copy), else the running binary (tests run it from the build directory).
+pub fn self_exe(p: &Paths) -> PathBuf {
+    let b = p.bin("concordd");
+    if b.is_file() {
+        b
+    } else {
+        std::env::current_exe().unwrap_or_else(|_| "concordd".into())
+    }
 }
 
 pub fn pid_alive(pid: u32) -> bool {
@@ -279,7 +290,7 @@ pub struct Out {
 /// CONCORDD_LIMIT_<NAME>=SECONDS.
 #[derive(Clone, Copy, Debug)]
 pub enum Limit {
-    /// concord.sh diag (every probe has its own 3-8 s cap)
+    /// service diag (every probe has its own 5-15 s cap)
     Diag,
     /// the update check (update.rs: module and core read in parallel)
     Check,
@@ -287,15 +298,15 @@ pub enum Limit {
     Download,
     /// `profile update-all` (one download per profile, one after the other)
     UpdateAll,
-    /// concord.sh apply / rollback (regenerate, override script, reload)
+    /// service apply / rollback (regenerate, override script, reload)
     Apply,
-    /// concord.sh start / restart (waits for the core's listener)
+    /// service start / restart (waits for the core's listener)
     Start,
-    /// concord.sh stop (supervisor stop, kill -9 fallback, data plane down)
+    /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
     /// ebpf.sh up / down
     Dataplane,
-    /// quick reads (concord.sh status, pm)
+    /// quick reads (service status, pm)
     Quick,
     /// one proxy-group icon download
     Icon,
@@ -355,7 +366,37 @@ pub fn run_script<S: AsRef<OsStr>>(
     limit: Limit,
 ) -> Out {
     let mut c = Command::new("sh");
-    c.arg(p.script(script)).args(args).env("DIR", &p.dir);
+    c.arg(p.script(script)).args(args);
+    run_child(p, script, c, args, stdin, locked, limit)
+}
+
+/// Run `concordd service args` (this binary; the start / stop / apply / diag work that keeps its
+/// own time limit and process group) like a script. Tests put a stub in its place with
+/// CONCORDD_SERVICE_CMD (a program that gets the same arguments).
+pub fn run_service<S: AsRef<OsStr>>(p: &Paths, args: &[S], locked: bool, limit: Limit) -> Out {
+    let c = match std::env::var_os("CONCORDD_SERVICE_CMD") {
+        Some(stub) => Command::new(stub),
+        None => {
+            let mut c = Command::new(self_exe(p));
+            c.arg("service");
+            c
+        }
+    };
+    let mut c = c;
+    c.args(args).env("CONCORD_DIR", &p.dir);
+    run_child(p, "service", c, args, None, locked, limit)
+}
+
+fn run_child<S: AsRef<OsStr>>(
+    p: &Paths,
+    what: &str,
+    mut c: Command,
+    args: &[S],
+    stdin: Option<&[u8]>,
+    locked: bool,
+    limit: Limit,
+) -> Out {
+    c.env("DIR", &p.dir);
     for k in ["HTTP_X_TOKEN", "HTTP_COOKIE", "QUERY_STRING", "CONTENT_LENGTH", "CONTENT_TYPE", "REQUEST_METHOD"] {
         c.env_remove(k);
     }
@@ -370,7 +411,7 @@ pub fn run_script<S: AsRef<OsStr>>(
     }
     let o = run_limited(c, stdin, limit.dur());
     if o.timed_out {
-        log(p, "concordd", &format!("{script} {} timed out after {} s, killed", arg_line(args), limit.secs()));
+        log(p, "concordd", &format!("{what} {} timed out after {} s, killed", arg_line(args), limit.secs()));
     }
     o
 }
@@ -522,6 +563,10 @@ mod tests {
         assert_eq!(json_str("a\"b\\c\td"), "\"a\\\"b\\\\c\\td\"");
         assert_eq!(json_str("l1\nl2\r\x01"), "\"l1\\nl2\"");
         assert_eq!(json_str("中文"), "\"中文\"");
+        // (the cases tests/static.sh checked on lib.sh json_str)
+        assert_eq!(json_str("a\nb"), "\"a\\nb\"");
+        assert_eq!(json_str("a\tb"), "\"a\\tb\"");
+        assert_eq!(json_str("plain text"), "\"plain text\"");
     }
 
     #[test]

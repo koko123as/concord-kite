@@ -2,7 +2,7 @@
 //! honk's geodata). Only databases the module already has in run/ are refreshed, each from the
 //! MetaCubeX meta-rules-dat release (GEO_BASE_URL overrides it) together with its .sha256sum; a
 //! database is replaced only when the download matches its checksum and differs from the one in
-//! place. After a change the running core reloads its profile (concord.sh reload).
+//! place. After a change the running core reloads its profile (`concordd service reload`).
 //!
 //! `concordd geo update [force]` prints one line "OK message" / "ERROR message" (exit 0 / 1);
 //! without force it does nothing until GEO_UPDATE_HOURS have passed (and only with
@@ -16,7 +16,7 @@ use crate::fetch::{self, Opts};
 use crate::paths::Layout;
 use crate::settings::Ini;
 use crate::sha256;
-use crate::util::{self, cat, digits, log, run_script, Limit, STATE_LOCK};
+use crate::util::{self, cat, digits, log, run_service, Limit, STATE_LOCK};
 
 const BASE: &str = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
 /// largest database accepted (the release's biggest, geoip.dat, is a few tens of MB at most)
@@ -125,7 +125,7 @@ pub fn update(lay: &Layout, force: bool, deadline: Instant) -> Result<Option<Str
     if !changed.is_empty() {
         log(lay, "geo", &format!("updated{changed}"));
         // the core reads the databases when it loads a profile: reload the running one
-        let _ = run_script(lay, "concord.sh", &["reload"], None, true, Limit::Apply);
+        let _ = run_service(lay, &["reload"], true, Limit::Apply);
     }
     if !failed.is_empty() {
         let w = if why.is_empty() { "sha256 不匹配".to_string() } else { why };

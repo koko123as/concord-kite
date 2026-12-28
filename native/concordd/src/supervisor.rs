@@ -1,4 +1,4 @@
-//! Core supervision (replaces watchdog.sh). concord.sh still builds the profile, checks ports and
+//! Core supervision (replaces watchdog.sh). `concordd service` builds the profile, checks ports and
 //! handles a rejected profile; it asks the daemon to start and stop the core (`concordd ctl
 //! core-start | core-stop`). The core is the daemon's child; a thread blocks in wait() on it (an
 //! adopted core from before a daemon restart: poll() on its pidfd), so nothing is polled while it

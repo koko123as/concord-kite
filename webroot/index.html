@@ -8,11 +8,11 @@
 <a id="a" href="http://127.0.0.1:9091/">在这里打开面板</a>
 <button id="b">在浏览器打开面板（自动登录）</button>
 <p id="s"></p>
-<p>两个按钮都会自动登录。也可以在 root 终端运行 <code>sh /data/adb/concord/scripts/concord.sh panel</code>；<code>concord.sh token</code> 只显示密码。</p>
+<p>两个按钮都会自动登录。也可以在 root 终端运行 <code>/data/adb/concord/bin/concordd service panel</code>；<code>concordd service token</code> 只显示密码。</p>
 <script>
 (function () {
   var s = document.getElementById('s');
-  var cmd = 'sh /data/adb/concord/scripts/concord.sh panel';
+  var cmd = '/data/adb/concord/bin/concordd service panel';
   // in-manager link: sign in automatically when the manager can read the token
   document.getElementById('a').onclick = function (ev) {
     if (!window.ksu || typeof window.ksu.exec !== 'function') return;

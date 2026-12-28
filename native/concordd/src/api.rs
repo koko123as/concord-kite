@@ -1,7 +1,7 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
 //! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that need the module's scripts (concord.sh apply / start / stop, ebpf.sh) still run them, under
+//! that start / stop / apply run `concordd service ...` (and ebpf.sh) as a child process, under
 //! the state lock; module / core updates are update.rs, Geo updates geo.rs.
 use std::fs;
 use std::path::Path;
@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, tail_lines,
-    token, valid_id, Limit, Out, Paths, STATE_LOCK,
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, run_service,
+    tail_lines, token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -161,9 +161,9 @@ impl Ctx<'_> {
             }
         }
     }
-    /// concord.sh apply -> "apply":{"state":..,"message":..}
+    /// service apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
-        let o = run_script(self.p, "concord.sh", &["apply"], None, true, Limit::Apply);
+        let o = run_service(self.p, &["apply"], true, Limit::Apply);
         let last = if o.timed_out {
             format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
         } else {
@@ -233,7 +233,7 @@ fn api(p: &Paths, req: &Request) -> R {
     if !id.is_empty() && !valid_id(&id) {
         return Err(bad("bad id"));
     }
-    // the trigger every script this request runs logs (concord.sh / ebpf.sh state changes)
+    // the trigger every script this request runs logs (service / ebpf.sh state changes)
     let op = qs(&req.query, "op");
     crate::util::set_caller(&if op.is_empty() { format!("api:{a}") } else { format!("api:{a}:{op}") });
     let c = Ctx { p, req, ini, tok, id };
@@ -344,7 +344,7 @@ fn core(c: &Ctx) -> R {
         return Err(bad("bad op"));
     }
     let l = if op == "stop" { Limit::Stop } else { Limit::Start };
-    let o = run_script(c.p, "concord.sh", &[op.as_str()], None, true, l);
+    let o = run_service(c.p, &[op.as_str()], true, l);
     if o.timed_out {
         crate::updater::wake();
         let what = match op.as_str() {
@@ -361,8 +361,8 @@ fn core(c: &Ctx) -> R {
     let st = match alive(&c.p.run.join("concord.pid"), "concord") {
         Some(pid) => format!("running pid {pid}"),
         None => {
-            // the stub-friendly path: ask concord.sh like the CGI did
-            let s = run_script(c.p, "concord.sh", &["status"], None, true, Limit::Quick).stdout;
+            // the stub-friendly path: ask `service status` like the CGI asked concord.sh
+            let s = run_service(c.p, &["status"], true, Limit::Quick).stdout;
             let s = s.trim_end().to_string();
             if s.is_empty() {
                 "stopped".into()
@@ -376,7 +376,7 @@ fn core(c: &Ctx) -> R {
         Ok(ok(&format!("\"status\":{},\"message\":{}", json_str(&st), json_str(&msg))))
     } else {
         let m = if msg.is_empty() {
-            format!("concord.sh {op} 失败（退出码 {}，没有输出）", o.code)
+            format!("concordd service {op} 失败（退出码 {}，没有输出）", o.code)
         } else {
             msg
         };
@@ -652,7 +652,7 @@ fn settings(c: &Ctx) -> R {
     let mut res = String::new();
     if rs && c.running() {
         // core IPv6 + listener + ip6tables all change: full restart
-        let o = run_script(c.p, "concord.sh", &["restart"], None, true, Limit::Start);
+        let o = run_service(c.p, &["restart"], true, Limit::Start);
         let all = format!("{}{}", o.stdout, o.stderr);
         if o.timed_out {
             res = format!("核心重启超时（{} 秒），已终止", Limit::Start.secs());
@@ -1016,8 +1016,7 @@ fn revisions(c: &Ctx) -> R {
         if ts.is_empty() {
             return Err(bad("ts?"));
         }
-        let o =
-            in_time(run_script(c.p, "concord.sh", &["rollback", &ts], None, true, Limit::Apply), "回滚", Limit::Apply)?;
+        let o = in_time(run_service(c.p, &["rollback", &ts], true, Limit::Apply), "回滚", Limit::Apply)?;
         return script_result(&o, "回滚失败", &c.tok);
     }
     Ok(json("200 OK", revisions_json(c.p)))
@@ -1144,7 +1143,7 @@ fn diag(c: &Ctx) -> R {
     static DIAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_g) = DIAG.try_lock() else { return Err(fail("诊断正在进行，请稍后再试", "409 Conflict")) };
     let _ = fs::remove_file(&c.p.diag_file);
-    let o = run_script(c.p, "concord.sh", &["diag"], None, false, Limit::Diag);
+    let o = run_service(c.p, &["diag"], false, Limit::Diag);
     if o.timed_out {
         return Err(timeout("诊断", Limit::Diag));
     }

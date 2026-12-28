@@ -3,7 +3,7 @@
 # input -> generated profile.gen.yaml. CONCORDD=path to the binary.
 # Outputs are compared by meaning (tests/gen/norm.py parses both sides into canonical JSON, so
 # anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR lines
-# concord.sh shows) and run/skipped.txt are compared exactly.
+# `concordd service` shows) and run/skipped.txt are compared exactly.
 # No device: the core used by sanitize is a stub that rejects nodes of "type: bogus" (python3).
 # Run from the repository root:  sh tests/gen.sh   (also under mksh / busybox sh)
 # UPDATE_GOLDEN=1 rewrites tests/gen/golden/ from the current output (review the diff!); ONLY=case

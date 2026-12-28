@@ -24,9 +24,11 @@ echo "core \$*" >> "$T/calls"
 exec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", $TP)); s.listen(); time.sleep(3600)' concord-fake-core
 PY
 chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
-for s in ebpf concord; do
-  printf '#!/bin/sh\necho "%s.sh $* locked=${CONCORD_LOCKED:-}" >> "%s/calls"\n[ "$1 $2" = "update pb" ] && { echo "boom https://sub.example.com/x" >&2; exit 1; }\necho OK\n' "$s" "$T" > "$D/scripts/$s.sh"
+# the data plane script and `concordd service` (CONCORDD_SERVICE_CMD): stubs that record their calls
+for s in ebpf.sh service; do
+  printf '#!/bin/sh\necho "%s $* locked=${CONCORD_LOCKED:-}" >> "%s/calls"\n[ "$1 $2" = "update pb" ] && { echo "boom https://sub.example.com/x" >&2; exit 1; }\necho OK\n' "$s" "$T" > "$T/$s"
 done
+mv "$T/ebpf.sh" "$D/scripts/ebpf.sh"; chmod 755 "$D/scripts/ebpf.sh" "$T/service"
 : > "$T/calls"
 # bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo databases in
 # concordd geo): /a is a profile, anything else fails like curl -f with the address in its message.
@@ -40,11 +42,11 @@ mkdir -p "$T/js"
 } > "$D/bin/curl"
 chmod 755 "$D/bin/curl"
 printf 'country v1' > "$D/run/Country.mmdb"
-export CONCORD_DIR="$D" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
+export CONCORD_DIR="$D" CONCORDD_SERVICE_CMD="$T/service" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 
-"$B" start > "$T/start.out" 2>&1 && ok "start" || { bad "start: $(cat "$T/start.out")"; cat "$D/run/web.log"; exit 1; }
-"$B" start | grep -q 'panel running pid' && ok "start again: already running" || bad "second start"
+"$B" web start > "$T/start.out" 2>&1 && ok "start" || { bad "start: $(cat "$T/start.out")"; cat "$D/run/web.log"; exit 1; }
+"$B" web start | grep -q 'panel running pid' && ok "start again: already running" || bad "second start"
 "$B" web status | grep -q "running pid .* on 127.0.0.1:$WP" && ok "status" || bad "status"
 "$B" ctl ping | grep -q '^OK' && ok "ctl ping" || bad "ctl ping"
 # the terminal calls concordd update directly (scripts/upgrade.sh is gone): a bad channel is refused
@@ -85,7 +87,7 @@ grep -q "ebpf.sh" "$T/calls" && bad "stop treated as a crash" || ok "stop is not
 r=$("$B" ctl core-start ""); P5=$(cat "$D/run/concord.pid")
 "$B" web stop > /dev/null; sleep 0.3
 [ -d "/proc/$P5" ] && ok "core survives a daemon stop" || bad "core died with the daemon"
-"$B" start > /dev/null; sleep 0.5
+"$B" web start > /dev/null; sleep 0.5
 check_has "$D/run/service.log" "watching the running core (pid $P5)" "restarted daemon adopts the core (pidfd)"
 : > "$T/calls"; kill -9 "$P5"
 wait_for "$T/calls" 40 "ebpf.sh down" && ok "adopted core's crash noticed" || bad "adopted core crash missed"
@@ -97,7 +99,7 @@ echo https://sub.example.com/a > "$D/profiles/pa/url"
 printf 'name=A\ninterval=1\nupdated=1000\n' > "$D/profiles/pa/meta"; echo pa > "$D/profiles/current"
 : > "$T/calls"; "$B" ctl replan > /dev/null
 wait_for "$T/calls" 50 "profile-dl https://sub.example.com/a" && ok "updater: due profile updated after a replan (in-process, no script)" || bad "updater did not run"
-wait_for "$T/calls" 30 "concord.sh apply" && ok "updater: current profile applied" || bad "no apply"
+wait_for "$T/calls" 30 "service apply" && ok "updater: current profile applied" || bad "no apply"
 grep -q '^retry_at=0$' "$D/profiles/pa/meta" && ok "updater: retry_at reset" || bad "retry_at"
 [ "$(cat "$D/profiles/pa/config.yaml" 2>/dev/null)" = "proxies: []" ] && ok "updater: downloaded profile in place" || bad "config.yaml: $(cat "$D/profiles/pa/config.yaml" 2>&1)"
 printf 'name=A\ninterval=1\nupdated=1000\n' > "$D/profiles/pa/meta"
@@ -161,7 +163,7 @@ chmod 755 "$D/bin/curl"; echo hang > "$T/gh.mode"; echo v0.1.1 > "$D/bin/concord
 # scripts that never end, each with a background child that keeps the output pipe open
 {
   echo '#!/bin/sh'
-  echo "echo \"concord.sh \$* locked=\${CONCORD_LOCKED:-}\" >> \"$T/calls\""
+  echo "echo \"service \$* locked=\${CONCORD_LOCKED:-}\" >> \"$T/calls\""
   echo 'case "$1" in'
   echo '  diag) ( sleep 1003 ) & sleep 1003 ;;'
   echo "  stop) [ -f \"$T/stop.hang\" ] && { ( sleep 1004 ) & sleep 1004; }"
@@ -171,13 +173,13 @@ chmod 755 "$D/bin/curl"; echo hang > "$T/gh.mode"; echo v0.1.1 > "$D/bin/concord
   echo "  apply) echo 'OK 已热重载' ;;"
   echo 'esac'
   echo 'exit 0'
-} > "$D/scripts/concord.sh"
-chmod 755 "$D/scripts/"*.sh "$D/lib/ld-musl-aarch64.so.1"
+} > "$T/service"
+chmod 755 "$D/scripts/"*.sh "$T/service" "$D/lib/ld-musl-aarch64.so.1"
 # the automatic Geo update is not due after the restart: only the panel's request meets the hung
 # download (otherwise it would wait for the updater's own hung run first)
 date +%s > "$D/run/geo.stamp"
 export CONCORD_PKG_LIST="$T/pk.list" CONCORDD_LIMIT_DOWNLOAD=3 CONCORDD_LIMIT_DIAG=6 CONCORDD_LIMIT_CHECK=3 CONCORDD_LIMIT_STOP=4 CURL_NO_DOH=1
-PATH="$T/fbin:$PATH" "$B" start > /dev/null 2>&1 || bad "daemon restart for the time limit tests"
+PATH="$T/fbin:$PATH" "$B" web start > /dev/null 2>&1 || bad "daemon restart for the time limit tests"
 api() { _m=$1; shift; curl -s -m 30 -o "$T/body" -w '%{http_code}' -X "$_m" -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?$1"; }
 msecs() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 no_lock() { [ ! -d "$D/run/api.lock" ]; }
@@ -208,11 +210,11 @@ DP=$!; sleep 0.5
 t0=$(msecs); c=$(api POST "a=core&op=start"); t1=$(msecs)
 [ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "core start during a hung diagnosis ($((t1 - t0)) ms)" || bad "core start during diag: $c in $((t1 - t0)) ms $(cat "$T/body")"
 # the pause button during a hung diagnosis: not held behind it (the diagnosis takes no state
-# lock), concord.sh stop really runs and the answer comes in time
+# lock), `service stop` really runs and the answer comes in time
 : > "$T/calls"; sleep 0.5
 t0=$(msecs); c=$(api POST "a=core&op=stop"); t1=$(msecs)
 [ "$c" = 200 ] && [ $((t1 - t0)) -lt 4000 ] && ok "pause during a hung diagnosis answered ($((t1 - t0)) ms)" || bad "stop during diag: $c in $((t1 - t0)) ms $(cat "$T/body")"
-grep -q "^concord.sh stop locked=" "$T/calls" && ok "pause during a hung diagnosis ran concord.sh stop" || bad "concord.sh stop not called during diag: $(cat "$T/calls")"
+grep -q "^service stop locked=" "$T/calls" && ok "pause during a hung diagnosis ran service stop" || bad "service stop not called during diag: $(cat "$T/calls")"
 kill -0 $DP 2> /dev/null && ok "the diagnosis was still running meanwhile" || bad "diag ended before the stop test"
 wait $DP
 [ "$(cat "$T/diag.code")" = 504 ] && ok "hung diagnosis: 504 at its limit" || bad "diag: $(cat "$T/diag.code")"

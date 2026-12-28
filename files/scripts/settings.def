@@ -16,7 +16,7 @@
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
 #! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes
 @virtual DATAPLANE ebpf
-# Concord TProxy settings. Edit, then restart (KernelSU action button, or: sh /data/adb/concord/scripts/concord.sh restart)
+# Concord TProxy settings. Edit, then restart (KernelSU action button, or: /data/adb/concord/bin/concordd service restart)
 
 # r8: subscriptions are managed in the panel (http://127.0.0.1:9091/ -> 配置).
 # Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install

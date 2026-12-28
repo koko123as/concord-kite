@@ -6,7 +6,7 @@ stamp: yes
 rc=0
 out: OK 已更新: Country.mmdb，核心已重载
 err: geo: updated Country.mmdb
-call: concord.sh reload
+call: service reload
 log: geo: updated Country.mmdb
 stamp: yes
 db: Country.mmdb 644 country v2
@@ -32,7 +32,7 @@ rc=1
 out: ERROR 更新失败: GeoSite.dat(sha256)（已更新: GeoIP.dat）；sha256 不匹配
 err: geo: updated GeoIP.dat
 err: geo: failed GeoSite.dat(sha256): sha256 不匹配
-call: concord.sh reload
+call: service reload
 log: geo: updated GeoIP.dat
 log: geo: failed GeoSite.dat(sha256): sha256 不匹配
 stamp: yes

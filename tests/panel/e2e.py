@@ -15,7 +15,7 @@ DATA = os.environ["DATA"]
 CALLS = os.environ["CALLS"]
 CTL_CALLS = os.environ["CTL_CALLS"]
 SHOTS = os.environ.get("SHOTS", "")
-FLAGS = os.environ.get("FLAGS", "")  # flag files that make concord.sh diag / stop, the update check (fake curl) hang
+FLAGS = os.environ.get("FLAGS", "")  # flag files that make `concordd service` diag / stop, the update check (fake curl) hang
 BASE = f"http://127.0.0.1:{PORT}/"
 
 failures = 0
@@ -178,7 +178,7 @@ def main():
         check(page.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None, "login: right password opens the dashboard")
         check(page.evaluate("localStorage.getItem('concord/token')") == TOKEN, "login: token kept in localStorage concord/token")
 
-        # token in the URL (concord.sh panel)
+        # token in the URL (concordd service panel)
         page.evaluate("localStorage.clear()")
         page.goto(BASE + "#/?token=" + TOKEN)
         page.wait_for_selector(".bar-title >> text=仪表盘")
@@ -337,7 +337,7 @@ def main():
         shot("10-revisions")
         page.locator(".row").nth(1).click()
         page.locator(".dialog .btn", has_text="回滚").click()
-        check(wait_for(lambda: calls_has("concord.sh rollback")), "profiles: rollback (revisions POST)")
+        check(wait_for(lambda: calls_has("service rollback")), "profiles: rollback (revisions POST)")
         back()
         # delete
         page.locator(".profile-item", has_text="Pasted").locator("[aria-label='更多']").click()
@@ -372,7 +372,7 @@ def main():
         shot("13-resources")
         page.locator(".btn", has_text="全部更新").click()
         check(banner("已更新: Country.mmdb GeoSite.dat，核心已重载"), "resources: geo update (geo_update, concordd geo: newer databases)")
-        check(wait_for(lambda: calls_has("concord.sh reload")), "resources: core reloaded after the geo update")
+        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the geo update")
         page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
         back()
@@ -408,7 +408,7 @@ def main():
         check(read(CALLS).count("ebpf.sh up") > n0, "settings: data plane re-applied after a dp key")
         text_setting("网络", "共享网卡", "HOTSPOT_IFACES", "ap+ rndis+")
         toggle("网络", "IPv6 透明代理", "IPV6_TPROXY")
-        check(calls_has("concord.sh restart"), "settings: IPV6_TPROXY restarts the core")
+        check(calls_has("service restart"), "settings: IPV6_TPROXY restarts the core")
         # fake IPv6 off: the priority tile is there but disabled, no status block
         if ini("IPV6_FAKE") != "1":
             check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
@@ -548,10 +548,10 @@ def main():
         check(read(os.path.join(DATA, "profiles", pid[0], "url")).strip() == long_url, "edit: long URL written")
         # the pause button meanwhile
         tab("仪表盘")
-        n = read(CALLS).count("concord.sh stop")
+        n = read(CALLS).count("service stop")
         page.locator(".power").click()
         check(banner("已停止", 15000), "hung: pause works while a diagnosis hangs")
-        check(read(CALLS).count("concord.sh stop") > n, "hung: concord.sh stop really ran")
+        check(read(CALLS).count("service stop") > n, "hung: service stop really ran")
         check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "hung: status refreshed from the module")
         page.locator(".power").click()
         check(banner("已启动", 15000), "hung: start works while a diagnosis hangs")
@@ -562,7 +562,7 @@ def main():
         shot("21a-diag-timeout")
         flag("diag.hang", False)
         page.locator(".op-retry").click()
-        # the real concord.sh diag: a UDP query that never gets an answer is cut off, the report ends
+        # the real `concordd service diag`: a UDP query that never gets an answer is cut off, the report ends
         check(wait_for(lambda: page.locator(".pre", has_text="-- 6 raw query").count() > 0 and page.locator(".pre", has_text="-- log").count() > 0, 45), "diag: real report finishes although nc never returns (wd / time limits)")
         check(page.locator(".pre", has_text="FAIL").count() > 0, "diag: failed probes reported")
         shot("21-diag")
@@ -615,9 +615,9 @@ def main():
         open_tool("关于")
         page.wait_for_selector("text=TPROXY_PORT")
         shot("22-about")
-        n = read(CALLS).count("concord.sh restart")
+        n = read(CALLS).count("service restart")
         row("重启核心").click()
-        check(wait_for(lambda: read(CALLS).count("concord.sh restart") > n), "about: restart core (core op=restart)")
+        check(wait_for(lambda: read(CALLS).count("service restart") > n), "about: restart core (core op=restart)")
         idle()
         row("重新生成并应用配置").click()
         check(wait_for(lambda: page.locator(".banner", has_text="热重载").count() > 0), "about: apply (apply)")

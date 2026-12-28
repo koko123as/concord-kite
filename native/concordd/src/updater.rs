@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_script, tail_lines, token,
+    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
     trim_log, valid_id, Limit, Paths, STATE_LOCK,
 };
 
@@ -80,7 +80,7 @@ fn run_profile(p: &Paths, id: &str) {
         meta_set(&meta, "retry_at", "0");
         log(p, "updater", &format!("updated {name}"));
         if current_id(p) == id {
-            let a = run_script(p, "concord.sh", &["apply"], None, true, Limit::Apply);
+            let a = run_service(p, &["apply"], true, Limit::Apply);
             let last = tail_lines(&a.stdout, 1);
             log(p, "updater", &format!("apply: {}", last.split(' ').next().unwrap_or("")));
         }

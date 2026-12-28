@@ -78,10 +78,6 @@ fn tz_posix(z: &str) -> String {
     format!("LCL{s}{}:{}", &z[1..3], &z[3..5])
 }
 
-fn exe() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| "concordd".into())
-}
-
 fn web_log(p: &Paths) -> (Stdio, Stdio) {
     match std::fs::OpenOptions::new().create(true).append(true).open(p.run.join("web.log")) {
         Ok(f) => match f.try_clone() {
@@ -115,7 +111,7 @@ pub fn daemon_start(p: &Paths) -> Result<u32, String> {
         unsafe { libc::kill(g as i32, libc::SIGUSR1) };
     } else {
         let (o, e) = web_log(p);
-        let mut c = Command::new(exe());
+        let mut c = Command::new(crate::util::self_exe(p));
         c.arg("guard").stdin(Stdio::null()).stdout(o).stderr(e).env_remove("CONCORD_LOCKED");
         unsafe {
             c.pre_exec(|| {
@@ -190,7 +186,7 @@ pub fn guard(p: &Paths) -> i32 {
     let mut delay = 1u64;
     while !STOP.load(Ordering::SeqCst) {
         let t0 = Instant::now();
-        let mut c = Command::new(exe());
+        let mut c = Command::new(crate::util::self_exe(p));
         c.arg("serve").stdin(Stdio::null()).env_remove("CONCORD_LOCKED");
         let mut child = match c.spawn() {
             Ok(ch) => ch,

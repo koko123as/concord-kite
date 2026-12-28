@@ -120,7 +120,7 @@ done
 grep -l 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
   | grep -v '/ebpf.sh$\|/ebpf-rules.sh$\|/customize.sh$' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
-grep -q 'sh $DIR/scripts/ebpf.sh up' "$REPO/files/scripts/concord.sh" && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
+grep -q 'self.ebpf("up")' "$REPO/native/concordd/src/service.rs" && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
   && grep -q '"ebpf.sh", &\["up"\]' "$REPO/native/concordd/src/api.rs" && ok "start / supervisor / panel bring up ebpf.sh" || bad "ebpf.sh not called"
 grep -q '^DATAPLANE' "$REPO/files/settings.ini" && bad "settings.ini still has DATAPLANE" || ok "settings.ini: no DATAPLANE key"
 grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" && bad "customize.sh still adds DATAPLANE=iptables" || ok "customize.sh no longer adds DATAPLANE"

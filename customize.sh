@@ -38,7 +38,7 @@ done
 rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_health.awk $DATA/run/stopping
 rm -rf $DATA/www
 # scripts whose work moved into concordd (deleted, not forwarders)
-rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh $DATA/scripts/web.sh
+rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh $DATA/scripts/web.sh $DATA/scripts/concord.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
@@ -102,6 +102,6 @@ if [ "$BOOTMODE" = true ]; then
 fi
 
 ui_print "- Panel: http://127.0.0.1:9091/"
-ui_print "  open it signed in: su -c 'sh $DATA/scripts/concord.sh panel'"
-ui_print "  password only:     su -c 'sh $DATA/scripts/concord.sh token'"
+ui_print "  open it signed in: su -c '$DATA/bin/concordd service panel'"
+ui_print "  password only:     su -c '$DATA/bin/concordd service token'"
 ui_print "- Turn OFF Private DNS in system settings"

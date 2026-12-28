@@ -5,7 +5,7 @@
 //!       subscription used as a proxy provider only (r7 behaviour);
 //!   no profiles at all              -> r7 behaviour exactly (SUB_URL / profile.yaml).
 //! Env: NO_SUB_DNS=1 forces the built-in DNS. Messages for the user go to stderr as
-//! "WARN: " / "INFO: " / "ERROR: " lines, which concord.sh shows; exit 1 on an error.
+//! "WARN: " / "INFO: " / "ERROR: " lines, which `concordd service` shows; exit 1 on an error.
 //!
 //! YAML is read as data (yaml.rs); the output is JSON (valid YAML 1.2, read by the core as is).
 //! The profile's override script still runs on the bundled QuickJS (scripts/override.mjs): it

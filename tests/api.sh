@@ -5,8 +5,9 @@
 #   SERVER=cgi:              busybox httpd + the shell CGI of r8-fix29 (tests/api/cgi-r8-fix29),
 #                            how the golden answers were recorded
 # JSON bodies are compared by meaning (python3 json, key order free); keys listed for a case are
-# only checked for presence (random ids). Heavy scripts (concord.sh start/apply) are stubs that
-# record their calls; the module / core update and the Geo update talk to a fake bin/curl (it
+# only checked for presence (random ids). Heavy commands (`concordd service start/apply`) are a stub that
+# records its calls (CONCORDD_SERVICE_CMD; the old CGI runs it as scripts/concord.sh); the module /
+# core update and the Geo update talk to a fake bin/curl (it
 # serves the databases already in run/, so the Geo answer stays "已是最新").
 # UPDATE_GOLDEN=1 rewrites tests/api/golden/ (only with SERVER=cgi).  BENCH=1 prints latencies.
 # shellcheck disable=SC2015
@@ -30,13 +31,13 @@ D=$T/data
 mkdir -p "$D/scripts" "$D/run/ui/assets" "$D/profiles" "$D/override" "$D/www/cgi-bin" "$D/revisions" "$T/bin" "$T/sys"
 cp "$REPO"/files/scripts/*.sh "$REPO"/files/scripts/*.mjs "$REPO"/files/scripts/*.awk "$D/scripts/" 2>/dev/null
 [ -f "$REPO/files/scripts/settings.def" ] && cp "$REPO/files/scripts/settings.def" "$D/scripts/"
-sed "s|^DIR=/data/adb/concord$|DIR=$D|" "$REPO/files/scripts/concord.sh" > "$D/scripts/concord.real.sh"
-# heavy commands are stubs; revisions (read only) is the real script
-cat > "$D/scripts/concord.sh" <<EOF
+# heavy commands are stubs; revisions (read only) is the real one
+CONCORDD_BIN=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
+cat > "$T/service-stub" <<EOF
 #!/bin/sh
-echo "concord.sh \$*" >> "$T/calls"
+echo "service \$*" >> "$T/calls"
 case "\$1" in
-  revisions) exec sh "$D/scripts/concord.real.sh" revisions ;;
+  revisions) CONCORD_DIR="$D" exec "$CONCORDD_BIN" service revisions ;;
   status) if [ -f "$T/core.running" ]; then echo "running pid 4242"; else echo stopped; fi ;;
   apply) echo "SAVED 核心未运行，启动时生效" ;;
   start) touch "$T/core.running"; echo "core started" ;;
@@ -47,6 +48,7 @@ case "\$1" in
 esac
 exit 0
 EOF
+chmod 755 "$T/service-stub"; cp "$T/service-stub" "$D/scripts/concord.sh"
 # bin/curl: a fake GitHub for concordd's update module (update.json / releases) and concordd geo
 mkdir -p "$D/bin"; echo v0.1.1+3 > "$D/bin/concord.tag"
 cat > "$D/bin/curl" <<EOF
@@ -136,7 +138,7 @@ SH
       _b=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
       [ -x "$_b" ] || { echo "concordd binary not found ($_b); build native/concordd or set CONCORDD"; exit 1; }
       PATH="$T/bin:$PATH" BB="$T/tools/bbwrap" CONCORD_DIR="$D" CONCORD_PKG_LIST="$T/sys/packages.list" \
-        CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 \
+        CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 CONCORDD_SERVICE_CMD="$T/service-stub" \
         "$_b" serve > "$T/daemon.log" 2>&1 &
       SRV_PID=$! ;;
     *) echo "SERVER=cgi|daemon"; exit 2 ;;
@@ -268,7 +270,7 @@ GEO_UPDATE_HOURS=48"
 grep -q '^SUB_UA="test-ua"$' "$D/settings.ini" && grep -q '^GEO_UPDATE_HOURS="48"$' "$D/settings.ini" && ok "settings: values written quoted" || bad "settings: not written"
 req settings-after GET "$A?a=settings" "" "WEB_PORT"
 req settings-subdns POST "$A?a=settings" "SUB_DNS=1"
-check_has "$T/calls" "concord.sh apply" "settings: SUB_DNS change applies the profile"
+check_has "$T/calls" "service apply" "settings: SUB_DNS change applies the profile"
 : > "$T/calls"; touch "$T/core.running"
 # a real sleep binary (busybox sh may answer `command -v sleep` with its builtin applet name)
 SLEEP_BIN=$(IFS=:; for d in $PATH; do case $d in "$T"*) continue ;; esac; [ -x "$d/sleep" ] && { echo "$d/sleep"; break; }; done)

@@ -15,8 +15,8 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 2. 关闭系统设置里的「私人 DNS」。
 3. 打开面板：在管理器里点模块的 WebUI，选「在这里打开面板」或「在浏览器打开」，都会自动登录。也可以在 root 终端运行：
    ```sh
-   sh /data/adb/concord/scripts/concord.sh panel   # 浏览器打开已登录的面板
-   sh /data/adb/concord/scripts/concord.sh token   # 只显示密码
+   /data/adb/concord/bin/concordd service panel   # 浏览器打开已登录的面板
+   /data/adb/concord/bin/concordd service token   # 只显示密码
    ```
 4. 还没有订阅时核心以直连模式运行（管理器里点 ▶ 启动，或重启手机自动启动）。到「配置」页添加订阅（URL 或粘贴 YAML），设为当前即可生效。
 
@@ -81,11 +81,11 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 - IPv4 / IPv6 分片直连；私有 DNS（DoT 853）按普通 TCP 代理。
 - Linux 6.6.0–6.6.46：LPM trie map 在开了 UBSAN/FORTIFY 的构建上有已知缺陷，kited 的 IPv4 目的绕过表是 LPM（从第一版起就是），新功能没有再用 LPM；`kited probe` 在这些内核上给出警告。
 
-排查：`sh /data/adb/concord/scripts/ebpf.sh status`（含 `kited status` 的计数器），`run/kited.log`，`concord.sh diag`。
+排查：`sh /data/adb/concord/scripts/ebpf.sh status`（含 `kited status` 的计数器），`run/kited.log`，`/data/adb/concord/bin/concordd service diag`。
 
 ### 常驻进程 concordd（r8-fix30）
 `bin/concordd`（`native/concordd`，Rust，只依赖 std + libc，CI 构建的静态 aarch64 musl 程序）一个进程负责三件事，kited 不变：
-- 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；改动类操作仍调用模块脚本并持有状态锁。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
+- 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；启动 / 停止 / 应用等改动以子进程运行 `concordd service ...` 并持有状态锁（到时整组终止）。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
 - 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。concordd 自己由一个极小的看门进程（`concordd guard`）拉起：面板进程被杀（lmkd、崩溃）时按 1/2/4…30 秒退避重新启动，`concordd web stop` 才真正停止。
 - 自动更新：按每个订阅的更新间隔和 Geo 数据的周期算出下一次的时间，定时器到点才醒（CLOCK_BOOTTIME，手机休眠也算时间），面板改了设置或配置会重新计算；失败 30 分钟后重试。
 `bin/concordd` 缺失时日志和面板提示里写明，核心不受看守地运行，面板不可用。
@@ -106,12 +106,13 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ## 命令
 
 ```sh
-sh /data/adb/concord/scripts/concord.sh start|stop|restart|status|apply|diag|token|panel
+/data/adb/concord/bin/concordd service start|stop|restart|status|apply|reload|rollback TS|revisions|diag|token|panel
 /data/adb/concord/bin/concordd web start|stop|restart|status
 sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 ```
 
 - `apply`：重新生成配置并热重载。
+- 以前的 `sh /data/adb/concord/scripts/concord.sh <命令>` 和 `web.sh` 已删除，用法和输出相同，只是入口改为 `bin/concordd service <命令>` / `bin/concordd web <命令>`。
 - `diag`：写 `/sdcard/concord-diag.txt`（已去掉订阅地址和密码），反馈问题时附上。
 
 ## 端口与路径
