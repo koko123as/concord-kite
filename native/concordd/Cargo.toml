@@ -17,6 +17,9 @@ saphyr-parser = "=0.5.0"
 # integration tests only (tests/*.rs: transcript normalisation, grep-style checks); not in the
 # shipped binary
 regex = { version = "=1.12.2", default-features = false, features = ["std", "unicode-perl"] }
+# deflate for the test APKs and PNGs the tests write (tests/common/apk.rs, was tests/apk/mkapk.py
+# with Python's zlib): pure Rust, maintained (the deflate backend of flate2); not in the binary
+miniz_oxide = "=0.9.1"
 
 [profile.release]
 opt-level = "s"

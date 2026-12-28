@@ -1,9 +1,10 @@
 //! End-to-end test of the web panel (panel/, built into files/run/ui): a real concordd with fake
 //! module dirs (like tests/api.rs: heavy `concordd service` commands are stubs, profiles are
-//! concordd's own), a mock core controller (tests/panel/mock-controller.mjs), and headless
+//! concordd's own), a mock core controller and the core's probe listener (common/doubles.rs, in
+//! this process; were tests/panel/mock-controller.mjs and mock-probe.py), and headless
 //! Chromium (Python Playwright, tests/panel/e2e.py) driving the panel through every call path.
 //! Fails on any browser console error or unexpected failed request. (Was tests/panel-e2e.sh.)
-//! Needs the built panel, node, python3 with playwright + chromium, curl. Without them the test
+//! Needs the built panel, python3 with playwright + chromium, curl. Without them the test
 //! is skipped, unless REQUIRE_PANEL=1 (CI).
 //!   SHOTS=DIR     also save screenshots (390x844, light and dark) to DIR
 //!   SERVE=SECONDS only keep the servers up (for looking at the panel by hand)
@@ -22,8 +23,8 @@ fn panel_e2e() {
     let playwright = have("python3") && run(Command::new("python3").args(["-c", "import playwright"])).rc == 0;
     let missing = if !ui.join("index.html").is_file() {
         Some("files/run/ui/index.html missing: build the panel first (cargo xtask build-panel)")
-    } else if !have("node") || !have("curl") {
-        Some("node and curl are needed")
+    } else if !have("curl") {
+        Some("curl is needed")
     } else if !playwright {
         Some("python3 playwright is needed (pip install playwright && python3 -m playwright install chromium)")
     } else {
@@ -101,13 +102,11 @@ exit 0
     // ($T/check.fail) or for the core only ($T/check.partial); anything else (subscriptions) is
     // the host's curl
     let real_curl = which("curl").unwrap().display().to_string();
-    let mkzip = r#"import hashlib, sys, zipfile
-with zipfile.ZipFile(sys.argv[1], "w") as z:
-    z.writestr("module.prop", "id=concord_tproxy\nversion=r8-fix31\nversionCode=100\n")
-with open(sys.argv[1], "rb") as f, open(sys.argv[1] + ".sha256", "w") as o:
-    o.write(hashlib.sha256(f.read()).hexdigest() + "  m.zip\n")
-"#;
-    assert_eq!(run(Command::new("python3").arg("-c").arg(mkzip).arg(t.join("gh/m.zip"))).rc, 0, "making m.zip failed");
+    // the module update: a zip holding module.prop (stored) and its sha256 file
+    let mzip =
+        apk::zip_with(&[("module.prop", b"id=concord_tproxy\nversion=r8-fix31\nversionCode=100\n".to_vec())], |_| true);
+    write(t.join("gh/m.zip.sha256"), format!("{}  m.zip\n", sha256_hex(&mzip)));
+    write(t.join("gh/m.zip"), mzip);
     write_exec(
         d.join("bin/curl"),
         &format!(
@@ -156,13 +155,9 @@ esac
     write(t.join("sys/module.prop"), "id=concord_tproxy\nversion=v0.1.1+3-r8-fixE2E\nversionCode=99\n");
     write(t.join("sys/packages.list"), "com.example.chat 10123 0 /data/user/0/com.example.chat default 3003\ncom.android.settings 1000 0 /data/system default 3003\ncom.example.video 10200 0 /data/user/0/com.example.video default 3003\n");
     write(d.join("run/syspkgs"), "com.android.settings\n");
-    // icons and labels come from test APKs (tests/apk/mkapk.py) through a fake pm: no BB, no icon
+    // icons and labels come from test APKs (common/apk.rs) through a fake pm: no BB, no icon
     // cache (chat: PNG + label 聊天, video: adaptive icon -> WebP, settings: framework icon -> none)
-    assert_eq!(
-        run(Command::new("python3").arg(repo.join("tests/apk/mkapk.py")).arg(t.join("apk"))).rc,
-        0,
-        "mkapk.py failed"
-    );
+    apk::make(&t.join("apk"));
     write_exec(
         t.join("bin/pm"),
         &format!(
@@ -202,26 +197,11 @@ esac
     write(t.join("ctl-calls"), "");
 
     // ---- servers
-    let mut servers = vec![
-        Bg::spawn(
-            Command::new("node")
-                .arg(repo.join("tests/panel/mock-controller.mjs"))
-                .arg(ctl.to_string())
-                .arg(TOK)
-                .arg(t.join("ctl-calls"))
-                .arg(repo.join("tests/gen/fixtures/full.yaml")),
-        ),
-        // the core's probe listener: the exit address follows the node selected in PROXY
-        Bg::spawn(
-            Command::new("python3")
-                .arg(repo.join("tests/panel/mock-probe.py"))
-                .arg(probe.to_string())
-                .arg(TOK)
-                .arg(ctl.to_string())
-                .arg(&t)
-                .arg(t.join("probe.log")),
-        ),
-    ];
+    let mock =
+        doubles::MockController::start(ctl, TOK, &t.join("ctl-calls"), &repo.join("tests/gen/fixtures/full.yaml"));
+    // the core's probe listener: the exit address follows the node selected in PROXY
+    doubles::mock_probe(probe, TOK, mock, &t, &t.join("probe.log"));
+    let mut servers = Vec::new();
     // no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug)
     let path = format!("{}:{}", t.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let daemon_log = t.join("daemon.log");

@@ -317,12 +317,9 @@ fn daemon() {
 
     // ---- time limits: nothing a script does can hold a panel request or the state lock forever
     // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app
-    // icons straight from the APK (no BB, no icon cache: tests/apk/mkapk.py), proxy-group icons
+    // icons straight from the APK (no BB, no icon cache: common/apk.rs), proxy-group icons
     let apk = t.join("apk");
-    let o = run(Command::new("python3").arg(repo.join("tests/apk/mkapk.py")).arg(&apk));
-    if o.rc != 0 {
-        c.bad("mkapk.py");
-    }
+    apk::make(&apk);
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
