@@ -4,6 +4,7 @@
 //! core's gid through bin/gidrun so the TProxy rules leave it alone; or, when asked, through the
 //! core's loopback HTTP listener (PROBE_PORT) with the panel token as its password, given to curl
 //! in a 0600 config file (-K), never on the command line.
+//! Proxy-group icons for the panel come through `icon` (scripts/fetchicon.sh before).
 //! Test hooks (env): CURL_NO_DOH=1, CURL_CA_FILE=PATH, VCURL_NO_GID=1, DOH_SERVERS="URL ...".
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,12 +29,26 @@ pub struct Opts {
     pub via_core: bool,
     /// the whole job ends here (several downloads share it); past it a download fails at once
     pub deadline: Option<std::time::Instant>,
+    /// largest body accepted (curl --max-filesize; a bigger one fails with curl 63)
+    pub max_bytes: Option<u64>,
+    /// direct, but as root instead of the core's gid: the TProxy rules then send it through the
+    /// core (used while the core runs, before the plain direct try)
+    pub as_root: bool,
 }
 
 impl Opts {
     /// subscription / module / core downloads (vcurl defaults)
     pub fn download() -> Opts {
-        Opts { ct: 15, mt: 120, retry: 1, headers: Vec::new(), via_core: false, deadline: None }
+        Opts {
+            ct: 15,
+            mt: 120,
+            retry: 1,
+            headers: Vec::new(),
+            via_core: false,
+            deadline: None,
+            max_bytes: None,
+            as_root: false,
+        }
     }
 }
 
@@ -76,6 +91,7 @@ pub fn why(rc: i32, stderr: &str, host: &str, o: &Opts, doh: &[String], tok: &st
         28 => format!("超时（连接 {} 秒 / 总共 {} 秒）", o.ct, o.mt),
         35 => "TLS 握手失败（连接被干扰或重置）".into(),
         52 | 56 => "连接被重置或没有回应".into(),
+        63 => "文件超过大小上限".into(),
         60 | 77 => "证书校验失败（系统时间不对或连接被劫持）".into(),
         22 => "服务器返回错误".into(),
         127 => "找不到 bin/curl".into(),
@@ -177,6 +193,9 @@ pub fn get(lay: &Layout, url: &str, out: &Path, o: &Opts) -> Result<(), Fail> {
     } else if let Some(cb) = ca_bundle(lay) {
         base.extend(["--cacert".into(), cb.display().to_string()]);
     }
+    if let Some(m) = o.max_bytes {
+        base.extend(["--max-filesize".into(), m.to_string()]);
+    }
     for h in &o.headers {
         base.extend(["-H".into(), h.clone()]);
     }
@@ -199,7 +218,7 @@ pub fn get(lay: &Layout, url: &str, out: &Path, o: &Opts) -> Result<(), Fail> {
         }
         base.extend(["-x".into(), format!("http://127.0.0.1:{port}"), "-K".into(), cfg.display().to_string()]);
     } else {
-        runner = gidrun(lay);
+        runner = if o.as_root { None } else { gidrun(lay) };
         if std::env::var_os("CURL_NO_DOH").is_none() {
             dohs = doh.iter().cloned().map(Some).collect();
         }
@@ -258,6 +277,48 @@ fn seq() -> u64 {
     N.fetch_add(1, Ordering::SeqCst)
 }
 
+/// One proxy-group icon for the panel (was scripts/fetchicon.sh): short limits (5 s to connect,
+/// 10 s per try, no retry, at most 1 MB; ICON_CT / ICON_MT override), the whole call ends by
+/// `deadline`. The icons usually sit on GitHub raw / jsDelivr: while the core runs first as root
+/// (the TProxy rules send it through the core), then direct as the core's gid like every other
+/// download. `out` holds a non-empty body on success and is removed on failure.
+pub fn icon(lay: &Layout, url: &str, out: &Path, deadline: std::time::Instant) -> Result<(), Fail> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(Fail { why: "bad url".into() });
+    }
+    let n = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+    let mut o = Opts {
+        ct: n("ICON_CT", 5),
+        mt: n("ICON_MT", 10),
+        retry: 0,
+        headers: Vec::new(),
+        via_core: false,
+        deadline: Some(deadline),
+        max_bytes: Some(1 << 20),
+        as_root: false,
+    };
+    let try_get = |o: &Opts| {
+        let r = get(lay, url, out, o);
+        match r {
+            Ok(()) if fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false) => Ok(()),
+            Ok(()) => Err(Fail { why: format!("{}：返回空文件", host(url)) }),
+            Err(e) => Err(e),
+        }
+    };
+    if core_running(lay) {
+        o.as_root = true;
+        if try_get(&o).is_ok() {
+            return Ok(());
+        }
+        o.as_root = false;
+    }
+    let r = try_get(&o);
+    if r.is_err() {
+        let _ = fs::remove_file(out);
+    }
+    r
+}
+
 /// Whether the core runs (its pid file names a live concord process).
 pub fn core_running(lay: &Layout) -> bool {
     util::alive(&lay.run.join("concord.pid"), "concord").is_some()
@@ -269,7 +330,16 @@ mod tests {
 
     #[test]
     fn why_like_curl_why() {
-        let o = Opts { ct: 8, mt: 20, retry: 0, headers: vec![], via_core: false, deadline: None };
+        let o = Opts {
+            ct: 8,
+            mt: 20,
+            retry: 0,
+            headers: vec![],
+            via_core: false,
+            deadline: None,
+            max_bytes: None,
+            as_root: false,
+        };
         let w = why(28, "curl: (28) Connection timed out after 8001 milliseconds\n", "api.github.com", &o, &[], "");
         assert_eq!(
             w,

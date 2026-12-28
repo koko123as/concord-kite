@@ -25,6 +25,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 配置生成 | `concordd gen`（`gen.rs` / `yaml.rs` / `json.rs`） | 已完成 |
 | 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
 | 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`scripts/upgrade.sh` 只 exec | 已完成 |
+| 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
 | 订阅管理 | `scripts/profiles.sh` | `profile` 模块（下载降权、限大小与时间） |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
@@ -83,6 +84,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - 面板 `a=update` 在进程内调用 `update.rs`，终端经 `scripts/upgrade.sh`（只 exec）调用；输出：check 为 JSON `{"module":{…},"core":{…}}`，每部分是 `{installed, latest, available}` 或 `{error, detail}`；升级为一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1）。
 - check：两部分并行，每次连接 8 秒、每部分 20 秒（`CHECK_CT` / `CHECK_MT`）、不重试，整体不超过 `CONCORDD_LIMIT_CHECK`；不拿状态锁；接口总是 200，失败写 `service.log`（`upgrade: check failed: …`）。
+- 代理组图标（`a=groupicon`）也经 `fetch::icon`：5 / 10 秒、不重试、最大 1 MB，核心运行时先 root 直连（走核心）再以核心 gid 直连，缓存在 `run/groupicons`。
 - 下载一律经 `fetch.rs` 调 `bin/curl`（gidrun、CA、DoH 回退、`curl_why` 文案、统一 deadline）；经核心时用 `-x 127.0.0.1:PROBE_PORT`，凭据写 0600 的 `-K` 文件，不上命令行。
 - module：严格核对 `zipUrl.sha256`、确认 zip 含 `module.prop`，再用 ksud / apd / magisk 安装（重启生效）。core：核对 `SHA256SUMS`、试跑 `--version`，替换后核心起不来就回滚。两者持状态锁。
 

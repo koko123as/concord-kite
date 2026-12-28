@@ -111,7 +111,7 @@ printf 'com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom
 } > "$T/fbin/pm"
 chmod 755 "$T/fbin/pm"
 rm -rf "$D/run/icons" "$D/run/icons.stamp" "$D/run/pkgapks"
-cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/fetchicon.sh" "$D/scripts/"
+cp "$REPO/files/scripts/lib.sh" "$D/scripts/"
 # bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour from
 # $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); anything else is the host's curl
 {
@@ -237,8 +237,24 @@ printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2"><rect width="2
 HP=$((WP + 7))
 ( cd "$T/www" && exec python3 -m http.server "$HP" --bind 127.0.0.1 > /dev/null 2>&1 ) &
 HS=$!; sleep 1
+# bin/gidrun records that a download ran as the core's gid (concordd fetch::icon, no script)
+printf '#!/bin/sh\n[ "$1" = /system/bin/true ] && exit 0\necho "gidrun $*" >> "%s/gidrun.calls"\nexec "$@"\n' "$T" > "$D/bin/gidrun"
+chmod 755 "$D/bin/gidrun"; : > "$T/gidrun.calls"
 c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/icon.png")
 [ "$c" = 200 ] && cmp -s "$T/body" "$T/www/icon.png" && ok "groupicon: downloaded and served" || bad "groupicon: $c $(head -c 200 "$T/body")"
+grep -q "icon.png" "$T/gidrun.calls" && ok "groupicon: core stopped -> direct as the core's gid" || bad "groupicon: gidrun not used: $(cat "$T/gidrun.calls")"
+[ -e "$D/scripts/fetchicon.sh" ] && bad "fetchicon.sh present" || ok "groupicon: no fetchicon.sh needed"
+# while the core runs the first try is as root (through the TProxy rules, i.e. the core)
+cp "$T/www/icon.png" "$T/www/icon2.png"
+python3 -c 'import time; time.sleep(600)' concord-fake-icon-core & FC=$!
+echo "$FC" > "$D/run/concord.pid"; : > "$T/gidrun.calls"; sleep 0.3
+c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/icon2.png")
+[ "$c" = 200 ] && [ ! -s "$T/gidrun.calls" ] && ok "groupicon: core running -> root first, no gidrun" || bad "groupicon via core: $c $(cat "$T/gidrun.calls")"
+kill "$FC"; wait "$FC" 2>/dev/null; rm -f "$D/run/concord.pid" "$D/bin/gidrun"
+# more than 1 MB is refused (curl --max-filesize), nothing partial kept
+{ printf '\211PNG\r\n\032\n'; head -c 1100000 /dev/zero; } > "$T/www/big.png"
+c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/big.png"); [ "$c" = 404 ] && ok "groupicon: over 1 MB refused" || bad "groupicon big: $c"
+ls "$D/run/groupicons/"*.tmp > /dev/null 2>&1 && bad "groupicon: partial file left" || ok "groupicon: no partial file left"
 curl -s -D "$T/h" -o /dev/null -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?a=groupicon&u=http://127.0.0.1:$HP/i.svg"
 grep -qi '^content-type: image/svg+xml' "$T/h" && grep -qi '^content-security-policy: .*sandbox' "$T/h" && ok "groupicon: SVG served sandboxed" || bad "groupicon svg: $(cat "$T/h")"
 kill $HS; wait $HS 2>/dev/null

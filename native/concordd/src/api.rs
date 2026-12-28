@@ -1068,7 +1068,7 @@ fn extract_icon(apk: &Path, am: u64, f: &Path, none: &Path, lab: &Path) {
 
 // ------------------------------------------------------------------ proxy-group icons
 /// `icon:` of a proxy group (an http(s) address, usually GitHub raw / jsDelivr): fetched once by
-/// fetchicon.sh with short time limits (through the core when it runs, then direct), kept in
+/// `fetch::icon` with short time limits (through the core when it runs, then direct), kept in
 /// run/groupicons, served from this origin so the panel needs no outside access. A failure is
 /// remembered for an hour; the panel shows the group's first letter meanwhile.
 fn groupicon(c: &Ctx) -> R {
@@ -1090,11 +1090,10 @@ fn groupicon(c: &Ctx) -> R {
         let _g = FETCH.lock();
         if !nonempty(&f) {
             let tmp = dir.join(format!("{key}.tmp"));
-            let o =
-                run_script(c.p, "fetchicon.sh", &[u.as_str(), tmp.to_str().unwrap_or("")], None, false, Limit::Icon);
+            let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
-            if o.code == 0 && !o.timed_out && crate::apk::image_type(&data).is_some() {
+            if ok && crate::apk::image_type(&data).is_some() {
                 let _ = fs::write(&f, &data);
                 let _ = fs::remove_file(&none);
             } else {

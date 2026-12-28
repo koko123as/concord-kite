@@ -102,6 +102,8 @@ fn opts(lay: &Layout, check: bool) -> Opts {
             headers: Vec::new(),
             via_core: false,
             deadline: None,
+            max_bytes: None,
+            as_root: false,
         }
     } else {
         // an upgrade's downloads share one deadline (CONCORDD_LIMIT_DOWNLOAD, 180 s)
