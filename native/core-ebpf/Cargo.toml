@@ -1,0 +1,29 @@
+[package]
+name = "concord-core-ebpf"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Concord TProxy (concord-kite) eBPF data plane as a library for the concord core: tc steering into its tproxy listener"
+publish = false
+
+[lib]
+name = "concord_core_ebpf"
+
+[dependencies]
+aya = { version = "0.16", default-features = false }
+core-ebpf-common = { path = "common", features = ["user"] }
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+serde_yaml = "0.9"
+
+# Independent of the module's other crates (concordd, xtask) and of the concord core, which
+# depends on it by path. The eBPF programs (ebpf/) have their own workspace and are built for
+# bpfel-unknown-none by build.rs.
+[workspace]
+members = [".", "common"]
+exclude = ["ebpf"]
