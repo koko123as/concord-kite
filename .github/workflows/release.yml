@@ -64,6 +64,11 @@ jobs:
           llvm-objdump -h "$OBJ"
           llvm-objdump -t "$OBJ" | grep -E 'kited_|KITED_'
 
+      # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
+      # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
+      - name: Check the eBPF object for reads of unwritten stack bytes
+        run: python3 tools/stackcheck.py ebpf/target/bpfel-unknown-none/release/kited-progs
+
       - name: Unit tests
         env:
           KITED_BPF_OBJ: ${{ github.workspace }}/native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs

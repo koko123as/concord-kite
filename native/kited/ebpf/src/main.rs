@@ -78,7 +78,7 @@ use aya_ebpf::{
     },
     helpers::{
         bpf_get_socket_uid, bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp,
-        bpf_sk_release, bpf_skc_lookup_tcp,
+        bpf_sk_release, bpf_skb_load_bytes, bpf_skc_lookup_tcp,
     },
     macros::{classifier, map},
     maps::{lpm_trie::Key, Array, HashMap, LpmTrie, PerCpuArray},
@@ -189,20 +189,58 @@ fn parse_ipv4(ctx: &TcContext, off: usize) -> Parse {
 }
 
 /// IPv6 + L4 fields. Addresses as raw network-order bytes.
+///
+/// Filled in place in a caller's zeroed buffer (`Pkt6::zeroed`), never returned by value inside an
+/// enum: Linux before 6.3 (GKI 5.10 / 5.15 / 6.1) rejects any read of a stack byte that was not
+/// written first, even under CAP_BPF ("invalid read from stack off -23+0 size 1"). r8-fix30's
+/// `let (Ok(saddr), Ok(daddr)) = (load, load)` evaluated both loads first; on the path where the
+/// first one failed LLVM still copied its (unwritten) buffer, and the verifier cannot tell that
+/// path is dead (a "!= 0" on the helper's return value is not a range it tracks), so every IPv6
+/// program was rejected there. `#[repr(C)]` with explicit padding: copying a Pkt6 reads no
+/// uninitialised padding byte either.
+#[repr(C, align(8))]
 struct Pkt6 {
-    proto: u8,
     saddr: [u8; 16],
     daddr: [u8; 16],
     sport: u16,
     dport: u16,
+    proto: u8,
+    _pad: [u8; 3],
 }
 
-enum Parse6 {
-    Ok(Pkt6),
-    Other,
-    /// A Fragment header: sk_assign'ed fragments lose the socket in reassembly (skb_orphan), so
-    /// every fragment is left alone.
-    Frag,
+impl Pkt6 {
+    /// Zero all 40 bytes of `buf` in place (five 8-byte volatile stores) and hand it out. Built in
+    /// place on purpose: a zero initialiser that is then moved becomes a call to `memset` in
+    /// .text (a BPF-to-BPF call; every program here is kept inline).
+    #[inline(always)]
+    fn zeroed_in(buf: &mut core::mem::MaybeUninit<Pkt6>) -> &mut Pkt6 {
+        let q = buf.as_mut_ptr() as *mut u64;
+        unsafe {
+            core::ptr::write_volatile(q, 0);
+            core::ptr::write_volatile(q.add(1), 0);
+            core::ptr::write_volatile(q.add(2), 0);
+            core::ptr::write_volatile(q.add(3), 0);
+            core::ptr::write_volatile(q.add(4), 0);
+            &mut *buf.as_mut_ptr()
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Pkt6>() == 40);
+
+/// `parse_ipv6` results (plain integers: no enum payload to copy).
+const P6_OK: u8 = 0;
+/// Not IPv6 TCP/UDP (or unreadable): none of our business.
+const P6_OTHER: u8 = 1;
+/// A Fragment header: sk_assign'ed fragments lose the socket in reassembly (skb_orphan), so
+/// every fragment is left alone.
+const P6_FRAG: u8 = 2;
+
+/// 16 packet bytes at `off` straight into `dst` (already initialised by the caller), constant
+/// length. False when the packet is shorter (`dst` is then left as it was, i.e. zero).
+#[inline(always)]
+fn load16(ctx: &TcContext, off: usize, dst: &mut [u8; 16]) -> bool {
+    unsafe { bpf_skb_load_bytes(ctx.as_ptr() as *const _, off as u32, dst.as_mut_ptr() as *mut _, 16) == 0 }
 }
 
 /// One IPv6 extension header step: Some((next header, offset after it)) for the headers that may
@@ -217,16 +255,23 @@ fn ext6(ctx: &TcContext, nh: u8, off: usize) -> Option<(u8, usize)> {
     Some((ctx.load::<u8>(off).ok()?, off + len))
 }
 
+/// Parse the IPv6 header at `off` into `p` (a zeroed `Pkt6`): P6_OK / P6_OTHER / P6_FRAG. Every
+/// load is checked before the next one (no tuple of loads), and `p.saddr` is filled as soon as the
+/// fixed header is known to be IPv6, also for P6_FRAG and non-TCP/UDP packets (the fake-IPv6
+/// source check needs it).
 #[inline(always)]
-fn parse_ipv6(ctx: &TcContext, off: usize) -> Parse6 {
-    let Ok(v) = ctx.load::<u8>(off) else { return Parse6::Other };
+fn parse_ipv6(ctx: &TcContext, off: usize, p: &mut Pkt6) -> u8 {
+    let Ok(v) = ctx.load::<u8>(off) else { return P6_OTHER };
     if v >> 4 != 6 {
-        return Parse6::Other;
+        return P6_OTHER;
     }
-    let Ok(mut nh) = ctx.load::<u8>(off + 6) else { return Parse6::Other };
-    let (Ok(saddr), Ok(daddr)) = (ctx.load::<[u8; 16]>(off + 8), ctx.load::<[u8; 16]>(off + 24)) else {
-        return Parse6::Other;
-    };
+    let Ok(mut nh) = ctx.load::<u8>(off + 6) else { return P6_OTHER };
+    if !load16(ctx, off + 8, &mut p.saddr) {
+        return P6_OTHER;
+    }
+    if !load16(ctx, off + 24, &mut p.daddr) {
+        return P6_OTHER;
+    }
     let mut l4 = off + 40;
     // at most 4 extension headers, written out (no loop for the verifier to bound)
     if let Some((n, o)) = ext6(ctx, nh, l4) {
@@ -242,15 +287,17 @@ fn parse_ipv6(ctx: &TcContext, off: usize) -> Parse6 {
         }
     }
     if nh == 44 {
-        return Parse6::Frag;
+        return P6_FRAG;
     }
     if nh != IPPROTO_TCP && nh != IPPROTO_UDP {
-        return Parse6::Other;
+        return P6_OTHER;
     }
-    let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(l4), ctx.load::<u16>(l4 + 2)) else {
-        return Parse6::Other;
-    };
-    Parse6::Ok(Pkt6 { proto: nh, saddr, daddr, sport, dport })
+    let Ok(sport) = ctx.load::<u16>(l4) else { return P6_OTHER };
+    let Ok(dport) = ctx.load::<u16>(l4 + 2) else { return P6_OTHER };
+    p.proto = nh;
+    p.sport = sport;
+    p.dport = dport;
+    P6_OK
 }
 
 #[inline(always)]
@@ -529,27 +576,24 @@ fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> 
         return PASS;
     }
     let fake = (cfg.fake6[0] | cfg.fake6[1] | cfg.fake6[2] | cfg.fake6[3]) != 0;
-    let (go, saddr) = match parse_ipv6(ctx, off) {
-        Parse6::Ok(p) => (should_steer6(ctx, &cfg, &p), Some(p.saddr)),
-        Parse6::Other => (false, ctx.load::<[u8; 16]>(off + 8).ok()),
-        Parse6::Frag => {
-            count(stat::SEEN6);
-            count(stat::BYPASS_FRAG6);
-            (false, ctx.load::<[u8; 16]>(off + 8).ok())
-        }
-    };
-    if go {
+    let mut buf = core::mem::MaybeUninit::<Pkt6>::uninit();
+    let p = Pkt6::zeroed_in(&mut buf);
+    let r = parse_ipv6(ctx, off, p);
+    if r == P6_FRAG {
+        count(stat::SEEN6);
+        count(stat::BYPASS_FRAG6);
+    }
+    if r == P6_OK && should_steer6(ctx, &cfg, p) {
         return steer::<ETH>(ctx, &cfg, ETH_P_IPV6_BE, stat::REDIRECTED6);
     }
     // IPV6_FAKE: the fake source address must never leave the phone (it has no route back); the
-    // ip6tables chain rejects such packets first, this only catches what slipped past it
+    // ip6tables chain rejects such packets first, this only catches what slipped past it. p.saddr
+    // is the packet's source, or zero when unreadable (never equal to a configured fake address).
     if fake {
-        if let Some(s) = saddr {
-            let w: [u32; 4] = unsafe { core::mem::transmute(s) };
-            if w == cfg.fake6 {
-                count(stat::FAKE6_DROP);
-                return TC_ACT_SHOT as i32;
-            }
+        let w: [u32; 4] = unsafe { core::mem::transmute(p.saddr) };
+        if w == cfg.fake6 {
+            count(stat::FAKE6_DROP);
+            return TC_ACT_SHOT as i32;
         }
     }
     PASS
@@ -714,10 +758,11 @@ fn lo_ingress<const V6: bool>(ctx: &TcContext) -> i32 {
     if !V6 || proto != ETH_P_IPV6_BE as u32 || cfg.features & F_V6 == 0 {
         return PASS;
     }
-    let p = match parse_ipv6(ctx, ETH_HLEN) {
-        Parse6::Ok(p) => p,
-        _ => return PASS,
-    };
+    let mut buf = core::mem::MaybeUninit::<Pkt6>::uninit();
+    let p = Pkt6::zeroed_in(&mut buf);
+    if parse_ipv6(ctx, ETH_HLEN, p) != P6_OK {
+        return PASS;
+    }
     // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered
     if is_bypass6(&p.daddr) {
         return PASS;
@@ -773,14 +818,16 @@ fn downstream<const ETH: bool, const V6: bool>(ctx: &TcContext) -> i32 {
     if !V6 || t != ETH_P_IPV6_BE || cfg.features & F_V6 == 0 {
         return PASS;
     }
-    let p = match parse_ipv6(ctx, off) {
-        Parse6::Ok(p) => p,
-        Parse6::Other => return PASS,
-        Parse6::Frag => {
+    let mut buf = core::mem::MaybeUninit::<Pkt6>::uninit();
+    let p = Pkt6::zeroed_in(&mut buf);
+    match parse_ipv6(ctx, off, p) {
+        P6_OK => {}
+        P6_FRAG => {
             count(stat::DN_BYPASS);
             return PASS;
         }
-    };
+        _ => return PASS,
+    }
     if !proto_on(&cfg, p.proto) {
         return PASS;
     }
