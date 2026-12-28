@@ -1,0 +1,304 @@
+import { useEffect, useState } from 'preact/hooks';
+import { post } from '../api';
+import {
+  getConfigs,
+  getProxyProviders,
+  groupDelay,
+  healthcheckProvider,
+  lastDelay,
+  proxyDelay,
+  type Proxy,
+  type ProxyProvider,
+  selectProxy,
+  updateProxyProvider,
+} from '../clash';
+import { orderedGroups, patchProxy, refreshProxies, refreshStatus, useProxies, useRunning } from '../data';
+import { ago, bytes } from '../fmt';
+import { go } from '../router';
+import { run, toast } from '../store';
+import { Icon } from '../ui/icons';
+import { Button, Chip, Empty, IconButton, ListItem, Page, SearchField, Section, SelectionBadge, Spinner } from '../ui/kit';
+
+const OPEN_KEY = 'concord/proxies-open';
+function loadOpen(): string[] {
+  try {
+    return JSON.parse(localStorage.getItem(OPEN_KEY) || '[]');
+  } catch {
+    return [];
+  }
+}
+
+// delays tested in this session (name -> ms, 0 = timed out); falls back to the core's history
+const delays = new Map<string, number>();
+const testing = new Set<string>();
+
+export function Delay(props: { name: string; proxy?: Proxy; onTest?: () => void; busy?: boolean }) {
+  const d = delays.has(props.name) ? delays.get(props.name) : lastDelay(props.proxy);
+  if (props.busy) return <Spinner size={16} />;
+  let cls = 'none';
+  let text: string | preact.JSX.Element = <Icon name="bolt" size={16} />;
+  if (d !== undefined) {
+    if (d <= 0) {
+      cls = 'bad';
+      text = '超时';
+    } else {
+      cls = d < 600 ? 'good' : 'slow';
+      text = `${d} ms`;
+    }
+  }
+  return (
+    <span
+      class={`delay delay-btn ${cls}`}
+      role="button"
+      title="延迟测试"
+      onClick={(e) => {
+        e.stopPropagation();
+        props.onTest?.();
+      }}
+    >
+      {text}
+    </span>
+  );
+}
+
+function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boolean; toggle: () => void; filter: string }) {
+  const g = props.group;
+  const [, setN] = useState(0);
+  const rerender = () => setN((n) => n + 1);
+  const members = (g.all || []).filter((n) => !props.filter || n.toLowerCase().includes(props.filter.toLowerCase()));
+  const selectable = g.type === 'Selector';
+  const testGroup = async () => {
+    if (testing.has(g.name)) return;
+    testing.add(g.name);
+    rerender();
+    try {
+      const r = await groupDelay(g.name, g.testUrl || undefined);
+      for (const n of g.all || []) delays.set(n, r && typeof r[n] === 'number' ? r[n] : 0);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      testing.delete(g.name);
+      rerender();
+      refreshProxies();
+    }
+  };
+  const testOne = async (n: string) => {
+    testing.add(`p:${n}`);
+    rerender();
+    try {
+      const r = await proxyDelay(n, g.testUrl || undefined);
+      delays.set(n, r?.delay || 0);
+    } catch {
+      delays.set(n, 0);
+    } finally {
+      testing.delete(`p:${n}`);
+      rerender();
+    }
+  };
+  const select = async (n: string) => {
+    if (!selectable) {
+      toast(`${g.name} 是自动选择的策略组（${g.type}），不能手动选择`);
+      return;
+    }
+    if (g.now === n) return;
+    const prev = g.now;
+    patchProxy(g.name, { now: n });
+    try {
+      await selectProxy(g.name, n);
+    } catch (e) {
+      patchProxy(g.name, { now: prev });
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    }
+  };
+  const locate = () => {
+    const el = document.querySelector(`[data-proxy="${CSS.escape(g.name + '\u0000' + (g.now || ''))}"]`);
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  };
+  if (props.filter && !members.length && !g.name.toLowerCase().includes(props.filter.toLowerCase())) return null;
+  return (
+    <div>
+      <button class={`group-head ${props.open ? 'open' : ''}`} onClick={props.toggle} aria-expanded={props.open}>
+        <span class="mono-tile">{[...g.name][0]}</span>
+        <span class="group-sum">
+          <b>{g.name}</b>
+          {g.now && <span>{g.now}</span>}
+        </span>
+        <span class="group-actions">
+          {props.open ? (
+            <span class="tonal-group">
+              <IconButton icon="locate" label="定位" onClick={locate} />
+              {testing.has(g.name) ? (
+                <span class="icon-btn">
+                  <Spinner size={20} />
+                </span>
+              ) : (
+                <IconButton icon="bolt" label="延迟测试" onClick={testGroup} />
+              )}
+            </span>
+          ) : (
+            <span class="group-type">{g.type}</span>
+          )}
+          <span class="icon-btn">
+            <Icon name="caretDown" size={20} class={`caret ${props.open ? 'open' : ''}`} />
+          </span>
+        </span>
+      </button>
+      {props.open && (
+        <div class="proxy-grid">
+          {members.map((n) => {
+            const p = props.all[n];
+            const on = g.now === n;
+            return (
+              <button key={n} class={`proxy-card ${on ? 'selected' : ''}`} data-proxy={g.name + '\u0000' + n} onClick={() => select(n)}>
+                <span class="proxy-top">
+                  <span class="proxy-name">{n}</span>
+                  {on && <SelectionBadge size={22} />}
+                </span>
+                <span class="proxy-desc">
+                  <span class="proxy-type">{p?.type || ''}</span>
+                  <Delay name={n} proxy={p} busy={testing.has(`p:${n}`) || testing.has(g.name)} onTest={() => testOne(n)} />
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Proxies() {
+  const running = useRunning();
+  const { proxies, loaded } = useProxies();
+  const [open, setOpen] = useState<string[]>(loadOpen);
+  const [mode, setMode] = useState('rule');
+  const [q, setQ] = useState('');
+  const [search, setSearch] = useState(false);
+  useEffect(() => {
+    if (running)
+      getConfigs()
+        .then((c) => c?.mode && setMode(String(c.mode).toLowerCase()))
+        .catch(() => {});
+  }, [running]);
+  const groups = orderedGroups(proxies, mode === 'global');
+  const toggle = (n: string) => {
+    const next = open.includes(n) ? open.filter((x) => x !== n) : [...open, n];
+    setOpen(next);
+    try {
+      localStorage.setItem(OPEN_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+  };
+  const start = async () => {
+    await run('正在启动', () => post('core', { op: 'start' }));
+    await refreshStatus();
+  };
+  return (
+    <Page
+      title="代理"
+      actions={
+        running
+          ? [
+              { icon: 'search', label: '搜索', onClick: () => (setSearch(!search), setQ('')) },
+              { icon: 'resources', label: '代理集合', onClick: () => go('proxies', 'providers') },
+            ]
+          : []
+      }
+    >
+      {!running ? (
+        <Empty icon="proxies" title="核心没有运行" desc="启动后可以在这里选择节点、测试延迟">
+          <Button icon="power" onClick={start}>
+            启动
+          </Button>
+        </Empty>
+      ) : !loaded ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : !groups.length ? (
+        <Empty icon="layers" title="没有策略组" desc="当前配置里没有可选择的策略组" />
+      ) : (
+        <div class="proxies-wrap">
+          {search && (
+            <div style={{ marginBottom: '4px' }}>
+              <SearchField value={q} onInput={setQ} placeholder="搜索节点" />
+            </div>
+          )}
+          {groups.map((g) => (
+            <GroupBlock key={g.name} group={g} all={proxies} open={open.includes(g.name) || !!q} toggle={() => toggle(g.name)} filter={q} />
+          ))}
+        </div>
+      )}
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------- proxy providers (FlClash: 代理集合)
+export function Providers() {
+  const running = useRunning();
+  const [list, setList] = useState<ProxyProvider[] | null>(null);
+  const [busy, setBusy] = useState('');
+  const load = () =>
+    getProxyProviders()
+      .then((r) => setList(Object.values(r.providers || {}).filter((p) => p.vehicleType !== 'Compatible')))
+      .catch((e) => (setList([]), toast(e.message, 'error')));
+  useEffect(() => {
+    if (running) load();
+  }, [running]);
+  const act = async (name: string, kind: 'update' | 'check') => {
+    setBusy(name + kind);
+    try {
+      if (kind === 'update') await updateProxyProvider(name);
+      else await healthcheckProvider(name);
+      toast(kind === 'update' ? `${name} 已更新` : `${name} 已测试`, 'success');
+      await load();
+      refreshProxies();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <Page title="代理集合" sub>
+      {!running ? (
+        <Empty icon="resources" title="核心没有运行" />
+      ) : list === null ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : !list.length ? (
+        <Empty icon="resources" title="暂无数据" desc="当前配置没有代理集合（proxy-providers）" />
+      ) : (
+        <Section>
+          {list.map((p) => {
+            const si = p.subscriptionInfo;
+            const sub = [`${p.proxies?.length || 0} 个节点`, p.vehicleType, p.updatedAt ? ago(Math.floor(Date.parse(p.updatedAt) / 1000)) : '', si && si.Total ? `${bytes(si.Upload + si.Download)} / ${bytes(si.Total)}` : '']
+              .filter(Boolean)
+              .join(' · ');
+            return (
+              <ListItem
+                key={p.name}
+                icon="resources"
+                title={p.name}
+                subtitle={sub}
+                trailing={
+                  <span style={{ display: 'flex', gap: '2px' }}>
+                    <IconButton icon="bolt" label="测试" spin={busy === p.name + 'check'} disabled={!!busy} onClick={() => act(p.name, 'check')} />
+                    {p.vehicleType === 'HTTP' && <IconButton icon="sync" label="更新" spin={busy === p.name + 'update'} disabled={!!busy} onClick={() => act(p.name, 'update')} />}
+                  </span>
+                }
+              />
+            );
+          })}
+        </Section>
+      )}
+      {list && list.length > 0 && (
+        <p class="section-footer">
+          <Chip>{list.length}</Chip> 个代理集合
+        </p>
+      )}
+    </Page>
+  );
+}

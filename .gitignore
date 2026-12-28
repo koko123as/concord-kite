@@ -7,3 +7,5 @@ local.properties
 # built in CI
 /files/bin/kited
 /files/bin/concordd
+# web panel build output (tools/build-panel.sh)
+/files/run/ui/

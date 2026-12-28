@@ -1,0 +1,22 @@
+{
+  "name": "concord-panel",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Concord TProxy web panel (FlClash-styled), built into files/run/ui",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "preact": "10.29.8"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vite": "6.4.6"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

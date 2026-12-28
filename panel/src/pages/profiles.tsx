@@ -1,0 +1,559 @@
+import { useEffect, useState } from 'preact/hooks';
+import { getJson, getText, post, type Profile, type Revision } from '../api';
+import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
+import { ago, bytes, dateTime, daysLeft } from '../fmt';
+import { back, go } from '../router';
+import { run, toast, useStore } from '../store';
+import { Icon } from '../ui/icons';
+import {
+  Button,
+  Chip,
+  confirmDialog,
+  Empty,
+  Field,
+  IconButton,
+  inputDialog,
+  ListItem,
+  openSheet,
+  optionsSheet,
+  Page,
+  Section,
+  Segmented,
+  SelectionBadge,
+  SheetHeader,
+  Spinner,
+} from '../ui/kit';
+
+function applyToast(r?: { apply?: { state: string; message: string }; message?: string }, ok = '已保存') {
+  if (!r) return;
+  const a = r.apply;
+  if (a && /^ERROR/.test(a.state)) toast(a.message || '应用失败', 'error');
+  else toast(a?.message || r.message || ok, 'success');
+}
+
+async function after() {
+  await Promise.all([refreshProfiles(), refreshStatus()]);
+  refreshProxies();
+}
+
+// ---------------------------------------------------------------- add / edit sheets
+function AddSheet(props: { close: () => void }) {
+  const [kind, setKind] = useState<'url' | 'yaml'>('url');
+  const [name, setName] = useState('');
+  const [url, setUrl] = useState('');
+  const [yaml, setYaml] = useState('');
+  const [mode, setMode] = useState<'full' | 'nodes'>('full');
+  const busy = useStore((s) => s.busy);
+  const valid = kind === 'url' ? /^https?:\/\/\S+$/i.test(url.trim()) : yaml.trim().length > 0;
+  const pickFile = () => {
+    const i = document.createElement('input');
+    i.type = 'file';
+    i.accept = '.yaml,.yml,.txt,text/*';
+    i.onchange = () => {
+      const f = i.files?.[0];
+      if (!f) return;
+      f.text().then((t) => {
+        setYaml(t);
+        if (!name) setName(f.name.replace(/\.(ya?ml|txt)$/i, ''));
+      });
+    };
+    i.click();
+  };
+  const save = async () => {
+    const r = await run('正在添加配置', () => post('profile_add', { kind, name: name.trim(), mode }, kind === 'url' ? url.trim() : yaml));
+    if (r?.ok) {
+      props.close();
+      applyToast(r, '已添加');
+      after();
+    }
+  };
+  return (
+    <>
+      <SheetHeader
+        title="添加配置"
+        onClose={props.close}
+        action={
+          <Button disabled={!valid || !!busy} onClick={save}>
+            {busy ? '添加中…' : '保存'}
+          </Button>
+        }
+      />
+      <div class="sheet-body">
+        <Segmented
+          value={kind}
+          onChange={setKind}
+          options={[
+            { value: 'url', label: 'URL', icon: 'link' },
+            { value: 'yaml', label: '文件', icon: 'file' },
+          ]}
+        />
+        <div style={{ height: '16px' }} />
+        <Field label="名称" value={name} onInput={setName} placeholder={kind === 'url' ? '留空时用订阅里的名称' : '本地配置'} />
+        {kind === 'url' ? (
+          <Field label="URL" value={url} onInput={setUrl} placeholder="https://…" autofocus mono error={url && !valid ? '请输入 http(s) 链接' : ''} />
+        ) : (
+          <>
+            <Field label="配置内容（YAML）" value={yaml} onInput={setYaml} multiline rows={10} mono placeholder="粘贴 Clash / mihomo 配置" />
+            <div class="gap-top">
+              <Button kind="tonal" icon="file" onClick={pickFile}>
+                选择文件
+              </Button>
+            </div>
+          </>
+        )}
+        <div class="field gap-top">
+          <span class="field-label">使用方式</span>
+          <Segmented
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: 'full', label: '完整配置' },
+              { value: 'nodes', label: '仅节点' },
+            ]}
+          />
+          <span class="field-hint">{mode === 'full' ? '使用配置里的策略组和规则' : '只取节点，套用模块自带的策略组和规则'}</span>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function EditSheet(props: { p: Profile; close: () => void }) {
+  const p = props.p;
+  const [name, setName] = useState(p.name);
+  const [url, setUrl] = useState('');
+  const [url0, setUrl0] = useState('');
+  const [iv, setIv] = useState(String(p.interval || 0));
+  const [mode, setMode] = useState(p.mode === 'nodes' ? 'nodes' : 'full');
+  const busy = useStore((s) => s.busy);
+  useEffect(() => {
+    if (p.type === 'url')
+      getJson<{ url: string }>('profile_get', { id: p.id })
+        .then((r) => {
+          setUrl(r.url || '');
+          setUrl0(r.url || '');
+        })
+        .catch(() => {});
+  }, []);
+  const ivBad = !/^\d{1,4}$/.test(iv) || Number(iv) > 8760;
+  const urlBad = p.type === 'url' && !!url && !/^https?:\/\/\S+$/i.test(url.trim());
+  const save = async () => {
+    const q: Record<string, string> = { id: p.id };
+    if (name.trim() && name.trim() !== p.name) q.name = name.trim();
+    if (mode !== p.mode) q.mode = mode;
+    if (p.type === 'url' && iv !== String(p.interval || 0)) q.interval = iv;
+    const body = p.type === 'url' && url.trim() !== url0 ? url.trim() : '';
+    if (Object.keys(q).length === 1 && !body) {
+      props.close();
+      return;
+    }
+    const r = await run('正在保存', () => post('profile_set', q, body));
+    if (r?.ok) {
+      props.close();
+      applyToast(r);
+      after();
+    }
+  };
+  return (
+    <>
+      <SheetHeader
+        title="编辑配置"
+        onClose={props.close}
+        action={
+          <Button disabled={!!busy || ivBad || urlBad || !name.trim()} onClick={save}>
+            保存
+          </Button>
+        }
+      />
+      <div class="sheet-body">
+        <Field label="名称" value={name} onInput={setName} />
+        {p.type === 'url' && (
+          <>
+            <Field label="URL" value={url} onInput={setUrl} mono error={urlBad ? '请输入 http(s) 链接' : ''} />
+            <Field label="自动更新间隔（小时，0 = 关闭）" value={iv} onInput={(v) => setIv(v.replace(/\D/g, ''))} type="text" error={ivBad ? '0 到 8760' : ''} />
+          </>
+        )}
+        <div class="field gap-top">
+          <span class="field-label">使用方式</span>
+          <Segmented
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: 'full', label: '完整配置' },
+              { value: 'nodes', label: '仅节点' },
+            ]}
+          />
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------- profile list (FlClash's ProfileItem)
+function subtitle(p: Profile): string {
+  const ui = p.userinfo;
+  if (p.type === 'url' && ui && ui.total > 0) return `${bytes(ui.upload + ui.download)} / ${bytes(ui.total)}`;
+  return `${p.type === 'url' ? '远程' : '本地'} · ${p.mode === 'full' ? '完整配置' : '仅节点'}`;
+}
+
+async function profileMenu(p: Profile) {
+  const opts = [
+    { value: 'edit', label: '编辑', icon: 'edit' },
+    ...(p.type === 'url' ? [{ value: 'sync', label: '同步', icon: 'sync' }] : []),
+    { value: 'rules', label: '自定义规则', icon: 'rule', sub: p.rules ? `${p.rules} 条` : undefined },
+    { value: 'script', label: '脚本', icon: 'code', sub: p.script === 'remote' ? '远程' : p.script === 'local' ? '本地' : undefined },
+    { value: 'yaml', label: p.type === 'url' ? '查看配置文件' : '编辑配置文件', icon: 'eye' },
+    ...(p.type === 'url' ? [{ value: 'copy', label: '复制链接', icon: 'copy' }] : []),
+    { value: 'delete', label: '删除', icon: 'trash', danger: true },
+  ];
+  const v = await optionsSheet({ title: p.name, options: opts });
+  if (!v) return;
+  if (v === 'edit') openSheet((c) => <EditSheet p={p} close={c} />);
+  else if (v === 'sync') {
+    const r = await run('正在更新配置', () => post('profile_update', { id: p.id }));
+    if (r?.ok) applyToast(r, '已更新');
+    after();
+  } else if (v === 'rules' || v === 'script' || v === 'yaml') go('profiles', v, p.id);
+  else if (v === 'copy') {
+    try {
+      const r = await getJson<{ url: string }>('profile_get', { id: p.id });
+      await navigator.clipboard.writeText(r.url);
+      toast('已复制', 'success');
+    } catch {
+      toast('复制失败', 'error');
+    }
+  } else if (v === 'delete') {
+    if (!(await confirmDialog({ title: '提示', message: `确定删除配置「${p.name}」？`, confirmText: '删除', destructive: true }))) return;
+    const r = await run('正在删除', () => post('profile_delete', { id: p.id }));
+    if (r?.ok) applyToast(r, '已删除');
+    after();
+  }
+}
+
+function ProfileItem(props: { p: Profile }) {
+  const p = props.p;
+  const busy = useStore((s) => s.busy);
+  const ui = p.userinfo;
+  const select = async () => {
+    if (p.current) return;
+    const r = await run('正在切换配置', () => post('profile_select', { id: p.id }));
+    if (r?.ok) applyToast(r, '已切换');
+    after();
+  };
+  const exp = ui?.expire ? daysLeft(ui.expire) : null;
+  return (
+    <button
+      class={`profile-item pressable ${p.current ? 'selected' : ''}`}
+      onClick={select}
+      disabled={!!busy && busy !== ''}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        profileMenu(p);
+      }}
+    >
+      <span class="profile-main">
+        <span class="profile-title">
+          <b>{p.name}</b>
+          {exp !== null && <Chip tone={exp <= 0 ? 'error' : exp <= 7 ? 'warning' : 'plain'}>{exp <= 0 ? '已过期' : `${exp} 天`}</Chip>}
+        </span>
+        <span class="profile-sub">{subtitle(p)}</span>
+      </span>
+      <span class="profile-trail">
+        {busy === '正在切换配置' && !p.current ? null : <span>{ago(p.updated)}</span>}
+        {p.current && <SelectionBadge size={24} />}
+        <IconButton icon="more" label="更多" onClick={() => profileMenu(p)} />
+      </span>
+    </button>
+  );
+}
+
+export function Profiles() {
+  const { profiles, loaded } = useProfiles();
+  const busy = useStore((s) => s.busy);
+  const add = () => openSheet((c) => <AddSheet close={c} />);
+  const updateAll = async () => {
+    const r = await run('正在更新全部配置', () => post('profile_update'));
+    if (r?.ok) applyToast(r, '已全部更新');
+    after();
+  };
+  const hasUrl = profiles.some((p) => p.type === 'url');
+  return (
+    <Page
+      title="配置"
+      actions={[
+        ...(hasUrl ? [{ icon: 'sync', label: '全部更新', onClick: updateAll, disabled: !!busy, spin: busy === '正在更新全部配置' }] : []),
+        { icon: 'history', label: '修订记录', onClick: () => go('profiles', 'revisions') },
+        { icon: 'plus', label: '添加配置', onClick: add },
+      ]}
+    >
+      {!loaded ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : !profiles.length ? (
+        <Empty icon="profiles" title="没有配置" desc="添加一个订阅链接或配置文件">
+          <Button icon="plus" onClick={add}>
+            添加配置
+          </Button>
+        </Empty>
+      ) : (
+        <div class="profiles-grid">
+          {profiles.map((p) => (
+            <ProfileItem key={p.id} p={p} />
+          ))}
+        </div>
+      )}
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------- custom rules (FlClash: 扩展 -> 规则)
+const RULE_TYPES = ['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX', 'GEOSITE', 'IP-CIDR', 'IP-CIDR6', 'IP-SUFFIX', 'GEOIP', 'SRC-IP-CIDR', 'DST-PORT', 'SRC-PORT', 'PROCESS-NAME', 'RULE-SET', 'MATCH'];
+
+function RulesPage(props: { id: string }) {
+  const { profiles } = useProfiles();
+  const p = profiles.find((x) => x.id === props.id);
+  const [lines, setLines] = useState<string[] | null>(null);
+  const [groups, setGroups] = useState<string[]>([]);
+  const [raw, setRaw] = useState<string | null>(null);
+  const busy = useStore((s) => s.busy);
+  useEffect(() => {
+    getText('rules', { id: props.id })
+      .then((t) => setLines(t.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim())))
+      .catch((e) => (setLines([]), toast(e.message, 'error')));
+    getJson<string[]>('groups', { id: props.id })
+      .then(setGroups)
+      .catch(() => {});
+  }, [props.id]);
+  const save = async (next: string[]) => {
+    const r = await run('正在保存规则', () => post('rules', { id: props.id }, next.join('\n')));
+    if (r?.ok) {
+      setLines(next);
+      applyToast(r);
+      refreshProfiles();
+      return true;
+    }
+    return false;
+  };
+  const edit = async (idx: number | null) => {
+    const cur = idx === null ? '' : lines![idx];
+    const f = cur.split(',');
+    let type = idx === null ? 'DOMAIN-SUFFIX' : f[0];
+    if (idx === null) {
+      const t = await optionsSheet({ title: '规则类型', options: RULE_TYPES.map((x) => ({ value: x, label: x })), value: type });
+      if (!t) return;
+      type = t;
+    }
+    let payload = '';
+    if (type !== 'MATCH') {
+      const v = await inputDialog({ title: type, label: '内容', value: idx === null ? '' : f[1] || '', placeholder: type.startsWith('IP') ? '1.2.3.0/24' : 'example.com', validate: (s) => (s.includes(',') || !s.trim() ? '不能为空，也不能含逗号' : '') });
+      if (v === undefined) return;
+      payload = v.trim();
+    }
+    const target = await optionsSheet({ title: '目标', options: groups.map((g) => ({ value: g, label: g })), value: f[f.length - 1] });
+    if (!target) return;
+    const line = type === 'MATCH' ? `MATCH,${target}` : `${type},${payload},${target}`;
+    const next = [...lines!];
+    if (idx === null) next.unshift(line);
+    else next[idx] = line;
+    save(next);
+  };
+  const rowMenu = async (idx: number) => {
+    const v = await optionsSheet({
+      title: lines![idx],
+      options: [
+        { value: 'edit', label: '编辑', icon: 'edit' },
+        { value: 'up', label: '上移', icon: 'up' },
+        { value: 'delete', label: '删除', icon: 'trash', danger: true },
+      ],
+    });
+    if (v === 'edit') edit(idx);
+    else if (v === 'up' && idx > 0) {
+      const n = [...lines!];
+      [n[idx - 1], n[idx]] = [n[idx], n[idx - 1]];
+      save(n);
+    } else if (v === 'delete') save(lines!.filter((_, i) => i !== idx));
+  };
+  return (
+    <Page
+      title="自定义规则"
+      sub
+      actions={
+        raw === null
+          ? [
+              { icon: 'code', label: '编辑文本', onClick: () => setRaw((lines || []).join('\n')) },
+              { icon: 'plus', label: '添加规则', onClick: () => edit(null), disabled: lines === null },
+            ]
+          : []
+      }
+    >
+      {p && <p class="counter">{p.name} · 排在配置自带规则前面，目标不在这个配置里的规则会被跳过</p>}
+      {lines === null ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : raw !== null ? (
+        <>
+          <Field label="每行一条，例如 DOMAIN-SUFFIX,example.com,DIRECT" value={raw} onInput={setRaw} multiline rows={16} mono />
+          <div class="save-bar">
+            <Button kind="tonal" onClick={() => setRaw(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={!!busy}
+              onClick={async () => {
+                if (await save(raw.split('\n').map((l) => l.trim()).filter(Boolean))) setRaw(null);
+              }}
+            >
+              保存
+            </Button>
+          </div>
+        </>
+      ) : !lines.length ? (
+        <Empty icon="rule" title="没有自定义规则">
+          <Button icon="plus" onClick={() => edit(null)}>
+            添加规则
+          </Button>
+        </Empty>
+      ) : (
+        <Section>
+          {lines.map((l, i) => {
+            const f = l.split(',');
+            return (
+              <ListItem
+                key={i + l}
+                class="no-lead"
+                title={f.length > 2 ? f[1] : f[0]}
+                subtitle={`${f[0]} → ${f[f.length - 1]}`}
+                onClick={() => rowMenu(i)}
+                chevron
+              />
+            );
+          })}
+        </Section>
+      )}
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------- script / yaml
+function ScriptPage(props: { id: string }) {
+  const [code, setCode] = useState<string | null>(null);
+  const [url, setUrl] = useState('');
+  const busy = useStore((s) => s.busy);
+  useEffect(() => {
+    getJson<{ code: string; url: string }>('script', { id: props.id })
+      .then((r) => {
+        setCode(r.code || '');
+        setUrl(r.url || '');
+      })
+      .catch((e) => (setCode(''), toast(e.message, 'error')));
+  }, [props.id]);
+  const save = async () => {
+    const r = await run('正在保存脚本', () => post('script', { id: props.id, url: url.trim() }, code || ''));
+    if (r?.ok) {
+      applyToast(r);
+      refreshProfiles();
+    }
+  };
+  return (
+    <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || !!busy }]}>
+      {code === null ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : (
+        <>
+          <Field label="远程脚本 URL（留空则用下面的代码）" value={url} onInput={setUrl} mono placeholder="https://…/script.js" />
+          <Field label="代码：function main(config) { return config }" value={code} onInput={setCode} multiline rows={18} mono />
+        </>
+      )}
+    </Page>
+  );
+}
+
+function YamlPage(props: { id: string }) {
+  const { profiles } = useProfiles();
+  const p = profiles.find((x) => x.id === props.id);
+  const [text, setText] = useState<string | null>(null);
+  const busy = useStore((s) => s.busy);
+  useEffect(() => {
+    getText('profile_yaml', { id: props.id })
+      .then(setText)
+      .catch((e) => (setText(''), toast(e.message, 'error')));
+  }, [props.id]);
+  const save = async () => {
+    const r = await run('正在保存配置文件', () => post('profile_yaml', { id: props.id }, text || ''));
+    if (r?.ok) {
+      applyToast(r);
+      after();
+    }
+  };
+  const editable = p?.type !== 'url';
+  return (
+    <Page title={p?.name || '配置文件'} sub actions={editable ? [{ icon: 'check', label: '保存', onClick: save, disabled: text === null || !!busy }] : []}>
+      {text === null ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : editable ? (
+        <Field label="config.yaml" value={text} onInput={setText} multiline rows={24} mono />
+      ) : (
+        <>
+          <p class="counter">订阅下载的配置（只读，更新订阅时会被替换）</p>
+          <pre class="pre">{text || '（空）'}</pre>
+        </>
+      )}
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------- revisions
+function RevisionsPage() {
+  const [list, setList] = useState<Revision[] | null>(null);
+  const load = () =>
+    getJson<Revision[]>('revisions')
+      .then(setList)
+      .catch((e) => (setList([]), toast(e.message, 'error')));
+  useEffect(() => {
+    load();
+  }, []);
+  const how: Record<string, string> = { apply: '应用', start: '启动', rollback: '回滚', reload: '热重载' };
+  const rollback = async (r: Revision) => {
+    if (r.current) return;
+    if (!(await confirmDialog({ title: '回滚', message: `回滚到 ${dateTime(r.ts)} 的配置？下次应用或重启核心时会重新生成。`, confirmText: '回滚' }))) return;
+    const res = await run('正在回滚', () => post('revisions', { ts: r.ts }));
+    if (res?.ok) toast(res.message || '已回滚', 'success');
+    load();
+    refreshProxies();
+  };
+  return (
+    <Page title="修订记录" sub>
+      <p class="counter">核心接受过的配置，点一条回滚</p>
+      {list === null ? (
+        <div class="loading-full">
+          <Spinner size={32} />
+        </div>
+      ) : !list.length ? (
+        <Empty icon="history" title="暂无数据" />
+      ) : (
+        <Section>
+          {list.map((r) => (
+            <ListItem key={r.ts} icon="history" title={dateTime(r.ts)} subtitle={[how[r.how] || r.how, r.profile, bytes(r.size)].filter(Boolean).join(' · ')} checked={r.current} onClick={() => rollback(r)} />
+          ))}
+        </Section>
+      )}
+    </Page>
+  );
+}
+
+export function ProfilePage(props: { page: string; arg: string }) {
+  if (props.page === 'rules') return <RulesPage id={props.arg} />;
+  if (props.page === 'script') return <ScriptPage id={props.arg} />;
+  if (props.page === 'yaml') return <YamlPage id={props.arg} />;
+  if (props.page === 'revisions') return <RevisionsPage />;
+  back();
+  return null;
+}
+
+export { Icon };
