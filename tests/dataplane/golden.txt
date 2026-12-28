@@ -3241,3 +3241,1565 @@ file kited.events: {"event":"ready","pid":<N>}
 file kited.events: {"event":"healthy"}
 file kited/uids: 10123
 file kited/uids: 10200
+== rules, noise: proxy apps + DNS + hotspot + IPv6 fail-fast: up (exit 0)
+out: iptables out: -w 64 -t mangle -N CONCORD_EB_OUT
+out: iptables out: -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+out: iptables out: -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+out: iptables out: -w 64 -t nat -N CONCORD_EB_DNS
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m owner --gid-owner 3005 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m mark --mark 0x2000000/0x2000000 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -d 223.5.5.5 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -d 119.29.29.29 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -j MARK --set-xmark 0/0x8000000
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
+out: iptables out: -w 64 -t nat -N CONCORD_EB_DNS_PRE
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
+out: iptables out: -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
+out: ip6tables out: -w 64 -I FORWARD -i ap+ -j REJECT
+out: ip6tables out: -w 64 -I FORWARD -i swlan+ -j REJECT
+out: ip6tables out: -w 64 -I FORWARD -i rndis+ -j REJECT
+out: ip6tables out: -w 64 -I FORWARD -i ncm+ -j REJECT
+out: ip6tables out: -w 64 -I FORWARD -i bt-pan -j REJECT
+out: ip6tables out: -w 64 -N CONCORD_EB_V6
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+out: ip6tables out: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+out: ip6tables out: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+out: ip6tables out: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+out: ip6tables out: -w 64 -t filter -A CONCORD_EB_V6 -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+out: ip6tables out: -w 64 -t filter -A CONCORD_EB_V6 -j MARK --set-xmark 0/0x8000000
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+out: ip6tables out: -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+out: ip6tables out: -w 64 -I OUTPUT -j CONCORD_EB_V6
+err: iptables err: -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+err: iptables err: -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+err: iptables err: -w 64 -t nat -N CONCORD_EB_DNS
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m owner --gid-owner 3005 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m mark --mark 0x2000000/0x2000000 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -d 223.5.5.5 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -d 119.29.29.29 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -j MARK --set-xmark 0/0x8000000
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
+err: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+err: iptables err: -w 64 -t nat -N CONCORD_EB_DNS_PRE
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
+err: iptables err: -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
+err: ip6tables err: -w 64 -N CONCORD_EB_V6
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+err: ip6tables err: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+err: ip6tables err: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+err: ip6tables err: -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+err: ip6tables err: -w 64 -t filter -A CONCORD_EB_V6 -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+err: ip6tables err: -w 64 -t filter -A CONCORD_EB_V6 -j MARK --set-xmark 0/0x8000000
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+err: ip6tables err: -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+err: ip6tables err: -w 64 -I OUTPUT -j CONCORD_EB_V6
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode proxy --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t nat -N CONCORD_EB_DNS
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --gid-owner 3005 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -j MARK --set-xmark 0/0x8000000
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -N CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -j MARK --set-xmark 0/0x8000000
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode proxy --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --stale-exit 30
+call: kited-env TZ=LCL-00:00
+file dataplane: ebpf
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules, noise: proxy apps + DNS + hotspot + IPv6 fail-fast: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules, noise: proxy apps + DNS + hotspot + IPv6 fail-fast: down (exit 0)
+out: iptables out: -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+out: iptables out: -w 64 -t mangle -F CONCORD_EB_OUT
+out: iptables out: -w 64 -t mangle -X CONCORD_EB_OUT
+out: iptables out: -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+out: iptables out: -w 64 -t nat -F CONCORD_EB_DNS
+out: iptables out: -w 64 -t nat -X CONCORD_EB_DNS
+out: iptables out: -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+out: iptables out: -w 64 -t nat -F CONCORD_EB_DNS_PRE
+out: iptables out: -w 64 -t nat -X CONCORD_EB_DNS_PRE
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+out: ip6tables out: -w 64 -t filter -F CONCORD_EB_V6
+out: ip6tables out: -w 64 -t filter -X CONCORD_EB_V6
+out: ip6tables out: -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -t filter -F CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -t filter -X CONCORD_EB_V6FAKE
+out: ip6tables out: -w 64 -D FORWARD -i ap+ -j REJECT
+out: ip6tables out: -w 64 -D FORWARD -i swlan+ -j REJECT
+out: ip6tables out: -w 64 -D FORWARD -i rndis+ -j REJECT
+out: ip6tables out: -w 64 -D FORWARD -i ncm+ -j REJECT
+out: ip6tables out: -w 64 -D FORWARD -i bt-pan -j REJECT
+out: iptables out: -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+out: iptables out: -w 64 -t mangle -F CONCORD_EB_APP
+out: iptables out: -w 64 -t mangle -X CONCORD_EB_APP
+out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+out: iptables out: -w 64 -t filter -F CONCORD_EB_FC
+out: iptables out: -w 64 -t filter -X CONCORD_EB_FC
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules, noise: legacy-down (exit 0)
+out: iptables out: -w 64 -t mangle -D PREROUTING -j CONCORD_PRE
+out: iptables out: -w 64 -t mangle -F CONCORD_PRE
+out: iptables out: -w 64 -t mangle -X CONCORD_PRE
+out: iptables out: -w 64 -t mangle -D OUTPUT -j CONCORD_OUT
+out: iptables out: -w 64 -t mangle -F CONCORD_OUT
+out: iptables out: -w 64 -t mangle -X CONCORD_OUT
+out: iptables out: -w 64 -t mangle -F CONCORD_TP
+out: iptables out: -w 64 -t mangle -X CONCORD_TP
+out: iptables out: -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD_DIVERT
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD6_DIVERT
+out: iptables out: -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD_DIVERT
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD6_DIVERT
+out: iptables out: -w 64 -t mangle -F CONCORD_DIVERT
+out: iptables out: -w 64 -t mangle -X CONCORD_DIVERT
+out: iptables out: -w 64 -t nat -D OUTPUT -j CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -F CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -X CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -D PREROUTING -j CONCORD_DNS_PRE
+out: iptables out: -w 64 -t nat -F CONCORD_DNS_PRE
+out: iptables out: -w 64 -t nat -X CONCORD_DNS_PRE
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_V6
+out: ip6tables out: -w 64 -t filter -F CONCORD_V6
+out: ip6tables out: -w 64 -t filter -X CONCORD_V6
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t filter -F CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t filter -X CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -j CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -D OUTPUT -j CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_TP
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_TP
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_DIVERT
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_DIVERT
+out: ip out: rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+out: ip out: -6 rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+out: ip out: -6 rule del fwmark 0x4000000/0x4000000 table 2024 pref 8001
+out: ip out: route flush table 2024
+out: ip out: -6 route flush table 2024
+err: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
+log: [<time>] ebpf: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
+call: iptables -w 64 -t mangle -D PREROUTING -j CONCORD_PRE
+call: iptables -w 64 -t mangle -F CONCORD_PRE
+call: iptables -w 64 -t mangle -X CONCORD_PRE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_OUT
+call: iptables -w 64 -t mangle -F CONCORD_OUT
+call: iptables -w 64 -t mangle -X CONCORD_OUT
+call: iptables -w 64 -t mangle -F CONCORD_TP
+call: iptables -w 64 -t mangle -X CONCORD_TP
+call: iptables -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD_DIVERT
+call: ip6tables -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD6_DIVERT
+call: iptables -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD_DIVERT
+call: ip6tables -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD6_DIVERT
+call: iptables -w 64 -t mangle -F CONCORD_DIVERT
+call: iptables -w 64 -t mangle -X CONCORD_DIVERT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -F CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -X CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_V6
+call: ip6tables -w 64 -t filter -F CONCORD_V6
+call: ip6tables -w 64 -t filter -X CONCORD_V6
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_V6FAKE
+call: ip6tables -w 64 -t mangle -D PREROUTING -j CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -F CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -X CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -D OUTPUT -j CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -F CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -X CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -F CONCORD6_TP
+call: ip6tables -w 64 -t mangle -X CONCORD6_TP
+call: ip6tables -w 64 -t mangle -F CONCORD6_DIVERT
+call: ip6tables -w 64 -t mangle -X CONCORD6_DIVERT
+call: ip rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip -6 rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip -6 rule del fwmark 0x4000000/0x4000000 table 2024 pref 8001
+call: ip route flush table 2024
+call: ip -6 route flush table 2024
+call: ip -o -6 addr
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: hotspot TPROXY fallback unavailable, repeated features: up (exit 0)
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+log: [<time>] ebpf: WARN: hotspot fallback: TPROXY not supported by this kernel; hotspot clients go direct
+log: [<time>] ebpf: WARN: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
+log: [<time>] ebpf: WARN: 应用分流：内核拒绝了 eBPF 程序（again），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+log: [<time>] ebpf: WARN: 应用分流：内核拒绝了 eBPF 程序（verifier rejected），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
+log: [<time>] ebpf: per-app selection: iptables fallback on (mangle CONCORD_EB_APP)
+log: [<time>] ebpf: per-app selection: iptables fallback on (mangle CONCORD_EB_APP)
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode bypass --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --v6 --fake6 fd00:c0c0::1
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10123 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10200 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode bypass --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --v6 --fake6 fd00:c0c0::1 --stale-exit 30
+call: kited-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t mangle -N CONCORD_EB_APP
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 10200 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 1010200 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -N CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p udp --dport 53 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1000000/0x1000000
+call: iptables -w 64 -t mangle -F CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -X CONCORD_EB_SHARE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -N CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --gid-owner 3005 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m mark --mark 0x2000000/0x2000000 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1000-1001 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1029 -j REJECT
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6FAKE -m owner --uid-owner 10123 -j REJECT
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6FAKE -m owner --uid-owner 10200 -j REJECT
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6FAKE -m owner --uid-owner 1010200 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::/128 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::1/128 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::ffff:0:0/96 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d 100::/64 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d 2001:db8::/32 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fc00::/7 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fe80::/10 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ff00::/8 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p udp --dport 53 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p tcp --dport 53 -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t mangle -N CONCORD_EB_APP
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 10200 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 1010200 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_APP
+file dataplane: ebpf
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（verifier rejected），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.ignored: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（again），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.features: shared=failed: no sk_assign
+file ebpf.features: fake6=active
+file ebpf.features: v6=active
+file ebpf.features: other=active: m
+file ebpf.features: uid=failed: again
+file ebpf.v6: active
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file v6tproxy: 1
+file v6fake.addr: fd00:c0c0::1
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"no sk_assign"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"other","state":"active","message":"m"}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"again"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: hotspot TPROXY fallback unavailable, repeated features: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+out: features (supervisor view):
+out:   shared=failed: no sk_assign
+out:   fake6=active
+out:   v6=active
+out:   other=active: m
+out:   uid=failed: again
+out: not applied as set in eBPF mode:
+out: 应用分流：内核拒绝了 eBPF 程序（verifier rejected），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+out: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
+out: 应用分流：内核拒绝了 eBPF 程序（again），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（verifier rejected），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.ignored: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（again），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.features: shared=failed: no sk_assign
+file ebpf.features: fake6=active
+file ebpf.features: v6=active
+file ebpf.features: other=active: m
+file ebpf.features: uid=failed: again
+file ebpf.v6: active
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file v6tproxy: 1
+file v6fake.addr: fd00:c0c0::1
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"no sk_assign"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"other","state":"active","message":"m"}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"again"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: hotspot TPROXY fallback unavailable, repeated features: down (exit 0)
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"no sk_assign"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"active","message":""}
+file kited.events: {"event":"feature","name":"other","state":"active","message":"m"}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"again"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: gidrun not working, fail closed, IPv6 forced fail-fast: up (exit 0)
+err: WARN: gidrun not working; the core is exempt by its routing-mark only
+err: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+err: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until kited steers it (nothing goes direct)
+log: [<time>] ebpf: FAIL_MODE=closed: guard removed (kited is steering)
+log: [<time>] ebpf: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+log: [<time>] ebpf: WARN: gidrun not working; the core is exempt by its routing-mark only
+log: [<time>] ebpf: WARN: kited: not steered right now: x
+log: [<time>] ebpf: WARN: kited: not steered right now: x
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link; t)
+log: [<time>] ebpf: kited: every uplink steered again
+log: [<time>] ebpf: kited: every uplink steered again
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode bypass --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --v6 --fake6 fd00:c0c0::1
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t nat -N CONCORD_EB_DNS
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -N CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10200 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode bypass --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --v6 --fake6 fd00:c0c0::1 --stale-exit 30
+call: kited-env TZ=LCL-00:00
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -N CONCORD_EB_FC
+call: iptables -w 64 -A CONCORD_EB_FC -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p udp -j REJECT
+call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -N CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m mark --mark 0x2000000/0x2000000 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1000-1001 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1029 -j REJECT
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6FAKE -m owner --uid-owner 10200 -j REJECT
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6FAKE -m owner --uid-owner 1010200 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::/128 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::1/128 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ::ffff:0:0/96 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d 100::/64 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d 2001:db8::/32 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fc00::/7 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fe80::/10 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ff00::/8 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p udp --dport 53 -j REJECT
+call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p tcp --dport 53 -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file dataplane: ebpf
+file ebpf.features: fake6=active: t
+file ebpf.features: v6=inactive
+file ebpf.v6: inactive
+file v6fake.addr: fd00:c0c0::1
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":"t"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: gidrun not working, fail closed, IPv6 forced fail-fast: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+out: features (supervisor view):
+out:   fake6=active: t
+out:   v6=inactive
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.features: fake6=active: t
+file ebpf.features: v6=inactive
+file ebpf.v6: inactive
+file v6fake.addr: fd00:c0c0::1
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":"t"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: gidrun not working, fail closed, IPv6 forced fail-fast: down (exit 0)
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}
+file kited.events: {"event":"feature","name":"fake6","state":"active","message":"t"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"healthy"}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file kited.events: {"event":"feature","name":"v6","state":"inactive","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10200
+file kited/uids: 1010200
+== rules: owner match fails, one hotspot FORWARD reject fails: up (exit 0)
+err: iptables: forced failure
+err: WARN: owner match failed; the core is exempt by its routing-mark only
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: WARN: owner match failed; the core is exempt by its routing-mark only
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --stale-exit 30
+call: kited-env TZ=LCL-00:00
+file dataplane: ebpf
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: owner match fails, one hotspot FORWARD reject fails: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: owner match fails, one hotspot FORWARD reject fails: down (exit 0)
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: OUTPUT hook fails: up (exit 1)
+err: iptables: forced failure
+err: ERROR: helper netfilter rules failed
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: ERROR: helper netfilter rules failed
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+file last_error: eBPF 数据面：iptables 辅助规则失败
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: DNS hook fails: up (exit 1)
+err: iptables: forced failure
+err: ERROR: helper netfilter rules failed
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: ERROR: helper netfilter rules failed
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t nat -N CONCORD_EB_DNS
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --gid-owner 3005 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
+call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+file last_error: eBPF 数据面：iptables 辅助规则失败
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: IPv6 fail-fast hook fails: up (exit 1)
+err: ip6tables: forced failure
+err: ERROR: helper netfilter rules failed
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: ERROR: helper netfilter rules failed
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+file last_error: eBPF 数据面：iptables 辅助规则失败
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: per-app fallback hook fails: up (exit 0)
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: WARN: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode proxy --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
+call: ip6tables -w 64 -S CONCORD_EB_V6
+call: ip6tables -w 64 -N CONCORD_EB_V6
+call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d fe80::/10 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -d ff00::/8 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1000-1001 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --uid-owner 1029 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m owner --gid-owner 3005 -j RETURN
+call: ip6tables -w 64 -A CONCORD_EB_V6 -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -j MARK --set-xmark 0/0x8000000
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
+call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
+call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --uid-mode proxy --uid-file <T>/data/run/kited/uids --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --stale-exit 30
+call: kited-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t mangle -N CONCORD_EB_APP
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -m mark ! --mark 0x8000000/0x8000000 -j MARK --set-xmark 0x2000000/0x2000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_APP -j MARK --set-xmark 0/0x8000000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_APP
+file dataplane: ebpf
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.features: uid=failed: x
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"x"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+== rules: per-app fallback hook fails: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+out: features (supervisor view):
+out:   uid=failed: x
+out: not applied as set in eBPF mode:
+out: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
+file ebpf.features: uid=failed: x
+file ebpf.v6fwd: ap+
+file ebpf.v6fwd: swlan+
+file ebpf.v6fwd: rndis+
+file ebpf.v6fwd: ncm+
+file ebpf.v6fwd: bt-pan
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"x"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+== rules: per-app fallback hook fails: down (exit 0)
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
+call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"uid","state":"failed","message":"x"}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+file kited/uids: 10123
+== rules: no IPv6 chain, hotspot fallback on then off: up (exit 0)
+err: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] <ebpf> up: by (not set); parents: <p>
+log: [<time>] ebpf: WARN: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（x），已改用 iptables TPROXY 兜底
+log: [<time>] ebpf: eBPF data plane up: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+log: [<time>] ebpf: hotspot/USB tethering: iptables TPROXY fallback on (mangle CONCORD_EB_SHARE)
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: kited probe --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan
+call: iptables -w 64 -t mangle -S
+call: ip6tables -w 64 -t mangle -S
+call: ip -4 rule show
+call: ip -6 rule show
+call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
+call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
+call: kited up --json --run-dir <T>/data/run/kited --pin-dir <T>/pin --port 7893 --proxy-ip 127.0.0.1 --mark 0x2000000 --steer-mark 0x10000000 --table 2026 --rule-pref 7990 --tc-prio 1 --no-default-bypass --bypass-cidr 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,223.5.5.5,119.29.29.29,1.12.12.12 --shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan --stale-exit 30
+call: kited-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -N CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p udp --dport 53 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1000000/0x1000000
+call: iptables -w 64 -t mangle -A CONCORD_EB_SHARE -p udp -j TPROXY --on-port 7893 --tproxy-mark 0x1000000/0x1000000
+call: ip rule add fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip route add local default dev lo table 2024
+call: iptables -w 64 -t mangle -I PREROUTING -i ap+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -I PREROUTING -i swlan+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -I PREROUTING -i rndis+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -I PREROUTING -i ncm+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -I PREROUTING -i bt-pan -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -D PREROUTING -i ap+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -D PREROUTING -i swlan+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -D PREROUTING -i rndis+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -D PREROUTING -i ncm+ -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -D PREROUTING -i bt-pan -j CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -F CONCORD_EB_SHARE
+call: iptables -w 64 -t mangle -X CONCORD_EB_SHARE
+call: ip rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip route flush table 2024
+file dataplane: ebpf
+file ebpf.ignored: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（x），已改用 iptables TPROXY 兜底
+file ebpf.features: shared=active
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"x"}
+file kited.events: {"event":"feature","name":"shared","state":"active","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: no IPv6 chain, hotspot fallback on then off: status (exit 0)
+out: dataplane: ebpf (active: ebpf)
+out: supervisor: running pid <N>
+out: kited status stub
+out: features (supervisor view):
+out:   shared=active
+out: not applied as set in eBPF mode:
+out: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（x），已改用 iptables TPROXY 兜底
+call: kited status --run-dir <T>/data/run/kited --pin-dir <T>/pin
+file dataplane: ebpf
+file ebpf.ignored: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（x），已改用 iptables TPROXY 兜底
+file ebpf.features: shared=active
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"x"}
+file kited.events: {"event":"feature","name":"shared","state":"active","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules: no IPv6 chain, hotspot fallback on then off: down (exit 0)
+err: eBPF data plane down
+log: [<time>] <ebpf> down: by (not set); parents: <p>
+log: [<time>] ebpf: eBPF data plane down
+call: kited down --run-dir <T>/data/run/kited --pin-dir <T>/pin --table 2026 --rule-pref 7990 --steer-mark 0x10000000 --mark 0x2000000
+call: kited-down-env TZ=LCL-00:00
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
+call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_EB_DNS
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_EB_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_EB_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
+call: iptables -w 64 -t mangle -F CONCORD_EB_APP
+call: iptables -w 64 -t mangle -X CONCORD_EB_APP
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+file kited.events: {"event":"ready","ifaces":["wlan0"],"missing":[],"pid":<N>}
+file kited.events: {"event":"feature","name":"shared","state":"failed","message":"x"}
+file kited.events: {"event":"feature","name":"shared","state":"active","message":""}
+file ebpf.probe.json: {"checks":[{"critical":true,"detail":"3 tc programs loaded","name":"bpf_load","ok":true}],"ok":true,"version":"0.1.0"}
+== rules, noise: legacy-down (FAKE6 = the old address, several interfaces) (exit 0)
+out: iptables out: -w 64 -t mangle -D PREROUTING -j CONCORD_PRE
+out: iptables out: -w 64 -t mangle -F CONCORD_PRE
+out: iptables out: -w 64 -t mangle -X CONCORD_PRE
+out: iptables out: -w 64 -t mangle -D OUTPUT -j CONCORD_OUT
+out: iptables out: -w 64 -t mangle -F CONCORD_OUT
+out: iptables out: -w 64 -t mangle -X CONCORD_OUT
+out: iptables out: -w 64 -t mangle -F CONCORD_TP
+out: iptables out: -w 64 -t mangle -X CONCORD_TP
+out: iptables out: -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD_DIVERT
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD6_DIVERT
+out: iptables out: -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD_DIVERT
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD6_DIVERT
+out: iptables out: -w 64 -t mangle -F CONCORD_DIVERT
+out: iptables out: -w 64 -t mangle -X CONCORD_DIVERT
+out: iptables out: -w 64 -t nat -D OUTPUT -j CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -F CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -X CONCORD_DNS_OUT
+out: iptables out: -w 64 -t nat -D PREROUTING -j CONCORD_DNS_PRE
+out: iptables out: -w 64 -t nat -F CONCORD_DNS_PRE
+out: iptables out: -w 64 -t nat -X CONCORD_DNS_PRE
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_V6
+out: ip6tables out: -w 64 -t filter -F CONCORD_V6
+out: ip6tables out: -w 64 -t filter -X CONCORD_V6
+out: ip6tables out: -w 64 -t filter -D OUTPUT -j CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t filter -F CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t filter -X CONCORD_V6FAKE
+out: ip6tables out: -w 64 -t mangle -D PREROUTING -j CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_PRE
+out: ip6tables out: -w 64 -t mangle -D OUTPUT -j CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_OUT
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_TP
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_TP
+out: ip6tables out: -w 64 -t mangle -F CONCORD6_DIVERT
+out: ip6tables out: -w 64 -t mangle -X CONCORD6_DIVERT
+out: ip out: rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+out: ip out: -6 rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+out: ip out: -6 rule del fwmark 0x4000000/0x4000000 table 2024 pref 8001
+out: ip out: route flush table 2024
+out: ip out: -6 route flush table 2024
+out: ip out: -6 route del default dev rmnet0 table rmnet0 src 2001:db8:c0c0::1
+out: ip out: -6 route del default dev rmnet0 table rmnet0 metric 4096
+out: ip out: -6 addr del 2001:db8:c0c0::1/128 dev rmnet0
+out: ip out: -6 route del default dev wlan1 table wlan1 src 2001:db8:c0c0::1
+out: ip out: -6 route del default dev wlan1 table wlan1 metric 4096
+out: ip out: -6 addr del 2001:db8:c0c0::1/128 dev wlan1
+err: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
+log: [<time>] ebpf: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
+call: iptables -w 64 -t mangle -D PREROUTING -j CONCORD_PRE
+call: iptables -w 64 -t mangle -F CONCORD_PRE
+call: iptables -w 64 -t mangle -X CONCORD_PRE
+call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_OUT
+call: iptables -w 64 -t mangle -F CONCORD_OUT
+call: iptables -w 64 -t mangle -X CONCORD_OUT
+call: iptables -w 64 -t mangle -F CONCORD_TP
+call: iptables -w 64 -t mangle -X CONCORD_TP
+call: iptables -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD_DIVERT
+call: ip6tables -w 64 -t mangle -D PREROUTING -p tcp -m socket --transparent -j CONCORD6_DIVERT
+call: iptables -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD_DIVERT
+call: ip6tables -w 64 -t mangle -D PREROUTING -p udp -m socket --transparent -j CONCORD6_DIVERT
+call: iptables -w 64 -t mangle -F CONCORD_DIVERT
+call: iptables -w 64 -t mangle -X CONCORD_DIVERT
+call: iptables -w 64 -t nat -D OUTPUT -j CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -F CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -X CONCORD_DNS_OUT
+call: iptables -w 64 -t nat -D PREROUTING -j CONCORD_DNS_PRE
+call: iptables -w 64 -t nat -F CONCORD_DNS_PRE
+call: iptables -w 64 -t nat -X CONCORD_DNS_PRE
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_V6
+call: ip6tables -w 64 -t filter -F CONCORD_V6
+call: ip6tables -w 64 -t filter -X CONCORD_V6
+call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_V6FAKE
+call: ip6tables -w 64 -t filter -F CONCORD_V6FAKE
+call: ip6tables -w 64 -t filter -X CONCORD_V6FAKE
+call: ip6tables -w 64 -t mangle -D PREROUTING -j CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -F CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -X CONCORD6_PRE
+call: ip6tables -w 64 -t mangle -D OUTPUT -j CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -F CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -X CONCORD6_OUT
+call: ip6tables -w 64 -t mangle -F CONCORD6_TP
+call: ip6tables -w 64 -t mangle -X CONCORD6_TP
+call: ip6tables -w 64 -t mangle -F CONCORD6_DIVERT
+call: ip6tables -w 64 -t mangle -X CONCORD6_DIVERT
+call: ip rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip -6 rule del fwmark 0x1000000/0x1000000 table 2024 pref 8000
+call: ip -6 rule del fwmark 0x4000000/0x4000000 table 2024 pref 8001
+call: ip route flush table 2024
+call: ip -6 route flush table 2024
+call: ip -o -6 addr
+call: ip -6 route del default dev rmnet0 table rmnet0 src 2001:db8:c0c0::1
+call: ip -6 route del default dev rmnet0 table rmnet0 metric 4096
+call: ip -6 addr del 2001:db8:c0c0::1/128 dev rmnet0
+call: ip -6 route del default dev wlan1 table wlan1 src 2001:db8:c0c0::1
+call: ip -6 route del default dev wlan1 table wlan1 metric 4096
+call: ip -6 addr del 2001:db8:c0c0::1/128 dev wlan1

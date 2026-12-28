@@ -80,6 +80,10 @@ EOF
     cat > "$T/bin/$c" <<EOF
 #!/bin/sh
 echo "$c \$*" >> "$T/calls"
+# STUB_NOISE=1: a line on stdout and on stderr for every call (shows which output each caller
+# drops); STUB_FAIL=ERE: calls matching it fail
+[ "\${STUB_NOISE:-0}" = 1 ] && { echo "$c out: \$*"; echo "$c err: \$*" >&2; }
+if [ -n "\${STUB_FAIL:-}" ] && printf '%s\\n' "$c \$*" | grep -qE -- "\$STUB_FAIL"; then echo "$c: forced failure" >&2; exit 1; fi
 # chains created/deleted, so "-S CHAIN" answers whether one exists
 prev=; for a in "\$@"; do
   case "\$prev" in
@@ -99,6 +103,8 @@ EOF
   cat > "$T/bin/ip" <<EOF
 #!/bin/sh
 echo "ip \$*" >> "$T/calls"
+[ "\${STUB_NOISE:-0}" = 1 ] && { echo "ip out: \$*"; echo "ip err: \$*" >&2; }
+if [ -n "\${STUB_FAIL:-}" ] && printf '%s\\n' "ip \$*" | grep -qE -- "\$STUB_FAIL"; then echo "ip: forced failure" >&2; exit 1; fi
 # canned output for a command line: ip.out.<arguments, spaces and slashes as _>
 f="$T/ip.out.\$(echo "\$*" | tr ' /' '__')"; [ -f "\$f" ] && { cat "\$f"; exit 0; }
 case "\$*" in
@@ -127,7 +133,7 @@ EOF
   export PATH="$T/bin:$PATH" DIR="$D" MODULES_DIR="$T/modules" PIDOF_RUNNING="" KITED_PIN_DIR="$T/pin" \
     PKG_LIST="$T/packages.list" USER_DIR="$T/user" CONCORD_DIR="$D" CONCORD_MODULES_DIR="$T/modules" \
     CONCORD_KITED_PIN_DIR="$T/pin" CONCORD_PKG_LIST="$T/packages.list" CONCORD_USER_DIR="$T/user"
-  unset KITED_PROBE_RC KITED_UP_RC KITED_EXIT_AFTER
+  unset KITED_PROBE_RC KITED_UP_RC KITED_EXIT_AFTER STUB_NOISE STUB_FAIL
 }
 # wait up to $2 tenths of a second for $1 to contain $3
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
@@ -307,6 +313,39 @@ printf '{"event":"ready","pid":7}\n{"event":"healthy"}\n' > "$D/run/kited.events
 echo "wlan0" > "$D/run/ebpf.failclosed"; printf 'v6=active\n' > "$D/run/ebpf.features"; echo "一条" > "$D/run/ebpf.ignored"; echo ebpf > "$D/run/dataplane"
 gcase "diag" ebpf diag
 gcase "status (state files, no supervisor)" ebpf status
+
+# ---- the helper netfilter rules (scripts/ebpf-rules.sh), every branch; recorded from it:
+# STUB_NOISE shows which output of each command is dropped, STUB_FAIL makes commands fail
+setup; set_ini DNS_HIJACK 1; set_ini BLOCK_IPV6 1; set_ini PROXY_HOTSPOT 1; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.a com.b"'
+export STUB_NOISE=1
+gup "rules, noise: proxy apps + DNS + hotspot + IPv6 fail-fast"
+gcase "rules, noise: legacy-down" ebpf legacy-down
+unset STUB_NOISE
+setup; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.b"'; set_ini PROXY_HOTSPOT 1; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1
+export STUB_FAIL='TPROXY --on-port'
+events '{"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}' '{"event":"feature","name":"shared","state":"failed","message":"no sk_assign"}' '{"event":"feature","name":"fake6","state":"active","message":""}' '{"event":"feature","name":"v6","state":"active","message":""}' '{"event":"feature","name":"v6","state":"active","message":""}' '{"event":"feature","name":"other","state":"active","message":"m"}' '{"event":"feature","name":"uid","state":"failed","message":"again"}'
+gup "rules: hotspot TPROXY fallback unavailable, repeated features"
+setup; echo 0 > "$D/run/gid_ok"; set_ini DNS_HIJACK 1; set_ini FAIL_MODE closed; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini BLOCK_IPV6 0; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.b"'
+events '{"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}' '{"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}' '{"event":"feature","name":"fake6","state":"active","message":"t"}' '{"event":"healthy"}' '{"event":"healthy"}' '{"event":"feature","name":"v6","state":"inactive","message":""}' '{"event":"feature","name":"v6","state":"inactive","message":""}'
+GQ=16; gup "rules: gidrun not working, fail closed, IPv6 forced fail-fast"; GQ=6
+setup; set_ini PROXY_HOTSPOT 1; export STUB_FAIL='CONCORD_EB_OUT -m owner|FORWARD -i swlan\+'
+gup "rules: owner match fails, one hotspot FORWARD reject fails"
+setup; export STUB_FAIL='mangle -I OUTPUT -j CONCORD_EB_OUT'
+gcase "rules: OUTPUT hook fails: up" ebpf up
+setup; set_ini DNS_HIJACK 1; export STUB_FAIL='nat -I OUTPUT -j CONCORD_EB_DNS'
+gcase "rules: DNS hook fails: up" ebpf up
+setup; export STUB_FAIL='-I OUTPUT -j CONCORD_EB_V6$'
+gcase "rules: IPv6 fail-fast hook fails: up" ebpf up
+setup; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.a"'; export STUB_FAIL='-I OUTPUT -j CONCORD_EB_APP'
+events '{"event":"feature","name":"uid","state":"failed","message":"x"}'
+gup "rules: per-app fallback hook fails"
+setup; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 0; set_ini PROXY_HOTSPOT 1
+events '{"event":"feature","name":"shared","state":"failed","message":"x"}' '{"event":"feature","name":"shared","state":"active","message":""}'
+gup "rules: no IPv6 chain, hotspot fallback on then off"
+setup; set_ini FAKE6 2001:db8:c0c0::1; echo 999999999 > "$D/run/v6fake.pid"; printf '7\n' > "$D/run/v6fake.en.wlan8"; printf 'x\n' > "$D/run/v6fake.en.wlan7"; : > "$D/run/v6fake.en.rmnet0"
+printf '5: wlan1    inet6 2001:db8:c0c0::1/128 scope global\n5: wlan1    inet6 2001:db8:c0c0::1/128 scope global\n3: rmnet0    inet6 2001:db8:c0c0::1/128 scope global\n' > "$T/ip.out.-o_-6_addr"
+export STUB_NOISE=1
+gcase "rules, noise: legacy-down (FAKE6 = the old address, several interfaces)" ebpf legacy-down
 
 if [ "${UPDATE_GOLDEN:-0}" = 1 ]; then
   mkdir -p "$(dirname "$GOLD")"; cp "$T/result" "$GOLD"; ok "golden written ($GOLD)"
