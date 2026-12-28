@@ -4,7 +4,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 - 核心：Concord 官方 aarch64-musl 构建（未改动），附 musl 加载器和运行库；面板里可一键升级到官方新版，失败自动回退
 - 透明代理：tc eBPF + `bpf_sk_assign`（`bin/kited`），可选 IPv6、热点 / USB 共享代理、按应用分流（见下文「数据面」）；从 r8-fix29 起这是唯一的数据面，iptables TPROXY 数据面已移除
-- 面板：`http://127.0.0.1:9091/`，基于 [zashboard](https://github.com/Zephyruso/zashboard)（MIT），改成「仪表盘 / 代理 / 配置 / 工具」四页
+- 面板：`http://127.0.0.1:9091/`，界面仿 FlClash（仪表盘 / 代理 / 配置 / 工具，手机底部导航、宽屏侧边栏，跟随系统深浅色），源码在 `panel/`（Preact + Vite + TypeScript），CI 构建进模块
 - 数据目录：`/data/adb/concord`（升级模块时保留设置、订阅、覆写和密码）
 
 最新版本见 [Releases](https://github.com/koko123as/concord-kite/releases)，管理器里也会直接提示更新。
@@ -42,7 +42,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ### 网络
 - **IPv6**：默认只代理 IPv4，应用的 IPv6 被快速拒绝并回落 IPv4。可开「IPv6 透明代理」；VoLTE（uid 1000-1001）和 464XLAT 不经过。
 - **无 IPv6 网络也走 IPv6（实验）**：kited 建一块 dummy 网卡 `concord6`，带文档前缀假地址（2001:db8:c0c0::1），在没有 IPv6 的网络的路由表里加一条经它出去的 IPv6 默认路由，让应用的 IPv6 经节点出去，适合只有 IPv6 出口的节点；直连的 IPv6 会立刻失败退回 IPv4。不改真实网卡。
-- **应用分流**：「选中的不走代理」或「只代理选中的」，带应用图标和名称，保存后立即生效，不重启核心。
+- **应用分流**：「选中的不走代理」或「只代理选中的」，在「工具 → 访问控制」里选（黑名单模式 / 白名单模式，带应用图标和包名），保存后立即生效，不重启核心。
 - **热点 / USB 共享**：共享出去的设备也走代理。
 - 可选劫持系统 DNS（53 端口转给核心 fake-ip DNS）。
 
@@ -98,8 +98,8 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 - 配置生成（`scripts/gen.sh` + `scripts/gen.mjs`）用 QuickJS + js-yaml 按结构处理 YAML（锚点 / 合并键按语义展开），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）。
 
 ### 更新
-- 模块：管理器里直接更新，或面板「升级面板」（下载后核对 sha256 再调管理器安装，重启生效）。
-- 核心：面板「升级核心」从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
+- 模块：管理器里直接更新，或面板「工具 → 更新」升级模块（下载后核对 sha256 再调管理器安装，重启生效）。
+- 核心：面板「工具 → 更新」升级核心，从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
 - Geo 数据：默认每 24 小时从 MetaCubeX meta-rules-dat 更新，核对 sha256 后替换并重载。
 
 ## 命令
@@ -123,7 +123,7 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 | 面板 | 127.0.0.1:9091 |
 | 核心 gid / routing-mark | 3005 / 33685504 |
 
-- 设置：`settings.ini`（大部分可在「工具 → 模块设置」改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移
+- 设置：`settings.ini`（大部分可在面板「工具」的 网络 / DNS / 访问控制 / 覆写 / 常规 / 更新 里改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移
 - 配置：`profiles/<id>/`，当前配置 `profiles/current`
 - 生成的配置：`run/profile.gen.yaml`；核心最后接受的：`run/profile.good.yaml`
 - 日志：`run/service.log`、`run/concord.log`、`run/web.log`（concordd）
@@ -137,11 +137,11 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），做 mksh / busybox 语法检查，在 arm64 上用三种 sh 跑 `tests/`（配置生成的金标准用例、面板 API 契约、状态锁与 API 客户端、设置定义与迁移、数据面脚本、concordd 看守与自动更新、面板包静态检查），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），做 mksh / busybox 语法检查，在 arm64 上用三种 sh 跑 `tests/`（配置生成的金标准用例、面板 API 契约、状态锁与 API 客户端、设置定义与迁移、数据面脚本、concordd 看守与自动更新、面板包静态检查），从源码构建面板（`tools/build-panel.sh`，Node 版本固定）并用 headless Chromium 跑面板端到端测试（`tests/panel-e2e.sh`），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 
 - [Concord](https://github.com/concord-net/concord) 核心
-- [zashboard](https://github.com/Zephyruso/zashboard) 面板（MIT，见 `files/run/ui/THIRD_PARTY_NOTICES.md`）
+- 面板界面参考 [FlClash](https://github.com/concord-net/FlClash) 的布局和默认配色（代码和图标为本仓库自写）；用到 [Preact](https://preactjs.com)（MIT）
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[js-yaml](https://github.com/nodeca/js-yaml)、curl
 - Geo 数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)
