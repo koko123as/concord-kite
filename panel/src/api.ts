@@ -119,6 +119,25 @@ export interface Status {
   dnsHijack: string;
   watchdog: string;
   updater: string;
+  /** fake IPv6 (IPV6_FAKE) state; added in r8-fix31, absent from older modules */
+  fake6?: Fake6Status;
+}
+export interface Fake6Status {
+  enabled: boolean;
+  prefer: 'ipv4' | 'ipv6';
+  /** the address the settings ask for */
+  configured: string;
+  /** the address kited applied ('' while not running / not active) */
+  address: string;
+  /** supervisor's feature line: active | inactive: ... | failed: ... ('' = no event yet) */
+  state: string;
+  /** kernel can create the dummy link (probe); null = not probed */
+  dummyLink: boolean | null;
+  tables: number[];
+  /** "TABLE (iface,...)" per table carrying the fake default route */
+  nets: string[];
+  fake6Drop: number | null;
+  redirected6: number | null;
 }
 export interface UserInfo {
   upload: number;

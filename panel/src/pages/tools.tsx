@@ -107,12 +107,67 @@ function NetworkPage() {
       <Section title="IPv6" icon="ipv6">
         <Bool k="IPV6_TPROXY" title="IPv6 透明代理" sub="应用的 IPv6 也交给核心（会重启核心）" />
         <Bool k="IPV6_FAKE" title="虚拟 IPv6" sub="实验性：没有 IPv6 的网络上建 concord6 虚拟网卡（需要 IPv6 透明代理）" />
+        <Fake6Prefer />
         <Bool k="BLOCK_IPV6" title="阻止 IPv6" sub="没被接管的 IPv6 快速失败，让应用改用 IPv4" />
       </Section>
+      <Fake6Status />
       <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
         <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
       </Section>
     </Page>
+  );
+}
+
+// ---------------------------------------------------------------- fake IPv6 (IPV6_FAKE)
+const FAKE6_OPTS = [
+  { value: 'ipv4', label: '优先 IPv4（推荐）', sub: '假地址 fd00:c0c0::1（ULA）：双栈网站走 IPv4，只有 IPv6 的网站仍走虚拟 IPv6' },
+  { value: 'ipv6', label: '优先 IPv6', sub: '假地址 2001:db8:c0c0::1：应用优先用 IPv6（旧行为）' },
+];
+
+/** FlClash's "IPv6 优先级" tile: which fake address concord6 gets. Meaningful with IPV6_FAKE=1. */
+function Fake6Prefer() {
+  const { get, save, s } = useSettings();
+  const busy = useStore((x) => x.busy);
+  const on = get('IPV6_FAKE') === '1';
+  const v = get('FAKE6_PREFER') || 'ipv4';
+  const cur = FAKE6_OPTS.find((o) => o.value === v);
+  const pick = async () => {
+    const n = await optionsSheet({ title: 'IPv6 优先级 / 假 IPv6 地址类型', options: FAKE6_OPTS, value: v });
+    if (n && n !== v) save('FAKE6_PREFER', n);
+  };
+  return (
+    <ListItem
+      title="IPv6 优先级"
+      subtitle={on ? '假 IPv6 地址类型，修改后重新应用数据面' : '打开「虚拟 IPv6」后生效'}
+      value={cur ? cur.label.replace('（推荐）', '') : v}
+      chevron
+      disabled={!s || !on || !!busy}
+      onClick={pick}
+    />
+  );
+}
+
+function fake6State(st: string): string {
+  if (!st) return '还没有状态（数据面未运行）';
+  if (st === 'active') return '已生效';
+  if (st.startsWith('failed')) return `失败：${st.replace(/^failed:?\s*/, '')}`;
+  return `未生效：${st.replace(/^inactive:?\s*/, '') || st}`;
+}
+
+/** Read-only view of what kited applied for fake IPv6 (status API fake6). */
+function Fake6Status() {
+  const f = useStore((s) => s.status?.fake6);
+  if (!f || !f.enabled) return null;
+  const n = (x: number | null) => (x === null || x === undefined ? '—' : String(x));
+  return (
+    <Section title="虚拟 IPv6 状态" icon="activity" footer="fake6_drop 是没被接管、在虚拟网卡里丢掉的包，正常应为 0；redirected6 是交给核心的 IPv6 包。">
+      <ListItem title="状态" subtitle={fake6State(f.state)} />
+      <ListItem title="内核支持 dummy 网卡" value={f.dummyLink === null ? '未检测' : f.dummyLink ? '支持' : '不支持'} />
+      <ListItem title="当前假地址" subtitle={f.address || '（未生效）'} value={f.configured && f.address && f.configured !== f.address ? `设置为 ${f.configured}，重新应用后生效` : undefined} />
+      <ListItem title="带假默认路由的网络" subtitle={f.nets.length ? f.nets.join('，') : f.tables.length ? f.tables.join('，') : '无（都有真实 IPv6，或没有网络）'} />
+      <ListItem title="fake6_drop" value={n(f.fake6Drop)} />
+      <ListItem title="redirected6" value={n(f.redirected6)} />
+    </Section>
   );
 }
 

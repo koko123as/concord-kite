@@ -366,7 +366,37 @@ def main():
         text_setting("网络", "共享网卡", "HOTSPOT_IFACES", "ap+ rndis+")
         toggle("网络", "IPv6 透明代理", "IPV6_TPROXY")
         check(calls_has("concord.sh restart"), "settings: IPV6_TPROXY restarts the core")
+        # fake IPv6 off: the priority tile is there but disabled, no status block
+        if ini("IPV6_FAKE") != "1":
+            check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
+            check(page.locator(".group-title, .section-title", has_text="虚拟 IPv6 状态").count() == 0 and page.locator("text=虚拟 IPv6 状态").count() == 0, "fake6: no status block while off")
+        # what kited would have applied (status API fake6 reads these files)
+        os.makedirs(os.path.join(DATA, "run/kited"), exist_ok=True)
+        with open(os.path.join(DATA, "run/kited/state.json"), "w") as f:
+            json.dump({"pid": os.getpid(), "pin_dir": "/nonexistent", "fake6": {"ifname": "concord6", "ifindex": 90, "addr": "fd00:c0c0::1", "link_created": True, "tables": [1020], "metric": 4096, "nets": ["1020 (wlan0)"]}}, f)
+        with open(os.path.join(DATA, "run/ebpf.features"), "w") as f:
+            f.write("v6=active\nfake6=active\n")
+        with open(os.path.join(DATA, "run/ebpf.probe.json"), "w") as f:
+            f.write('{"checks":[{"name":"dummy_link","ok":true,"critical":false}],"ok":true}\n')
         toggle("网络", "虚拟 IPv6", "IPV6_FAKE")
+        if ini("IPV6_FAKE") == "1":
+            check(wait_for(lambda: page.locator("text=虚拟 IPv6 状态").count() > 0, 10), "fake6: status block shown when 虚拟 IPv6 is on")
+            check(page.locator(".row", has_text="当前假地址").locator("text=fd00:c0c0::1").count() > 0, "fake6: current fake address shown")
+            check(page.locator("text=1020 (wlan0)").count() > 0, "fake6: networks with the fake default route shown")
+            check(page.locator(".row", has_text="内核支持 dummy 网卡").locator("text=支持").count() > 0, "fake6: dummy link support shown")
+            check(page.locator(".row", has_text="状态").locator("text=已生效").count() > 0, "fake6: feature state shown")
+            n0 = read(CALLS).count("ebpf.sh up")
+            row("IPv6 优先级").click()
+            page.locator(".sheet .row", has_text="优先 IPv6").first.click()
+            check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv6"), "settings: 网络 / IPv6 优先级 -> 优先 IPv6 (FAKE6_PREFER=ipv6)")
+            idle()
+            check(read(CALLS).count("ebpf.sh up") > n0, "fake6: changing the priority re-applies the data plane")
+            check(wait_for(lambda: page.locator(".row", has_text="当前假地址").locator("text=重新应用后生效").count() > 0, 10), "fake6: pending address change shown (settings vs applied)")
+            shot("15b-network-fake6")
+            row("IPv6 优先级").click()
+            page.locator(".sheet .row", has_text="优先 IPv4").first.click()
+            check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv4"), "settings: 网络 / IPv6 优先级 -> 优先 IPv4（推荐） (FAKE6_PREFER=ipv4)")
+            idle()
         toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
