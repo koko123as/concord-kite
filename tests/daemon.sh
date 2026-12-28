@@ -256,7 +256,7 @@ c=$(api POST "a=update&op=core")
 # ---- exit address through the core's probe listener (fake listener checks the proxy request)
 PP=$((WP + 9)); sed -i "s/^PROBE_PORT=.*/PROBE_PORT=$PP/" "$D/settings.ini"
 "$B" ctl core-stop > /dev/null 2>&1; rm -f "$D/run/concord.pid"
-c=$(api GET "a=exitip"); [ "$c" = 409 ] && grep -q '"detail":"核心未运行"' "$T/body" && ok "exitip: core stopped -> 409 with the reason" || bad "exitip stopped: $c $(cat "$T/body")"
+c=$(api GET "a=exitip"); [ "$c" = 200 ] && grep -q '"running":false' "$T/body" && ok "exitip: core stopped -> running:false (not an error answer)" || bad "exitip stopped: $c $(cat "$T/body")"
 api POST "a=core&op=start" > /dev/null
 cat > "$T/probe.py" <<'PY'
 import socket, sys, base64

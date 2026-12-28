@@ -42,7 +42,8 @@ function lookupIp(key: string, force = false): Promise<IpState> {
   if (!force && ipState.key === key && Date.now() - ipState.at < 300000) return Promise.resolve(ipState);
   if (ipFlight && ipFlight.key === key && !force) return ipFlight.p;
   const p = getJson<ExitIp>('exitip')
-    .then((j) => ({ key, at: Date.now(), info: j?.ip ? j : null, error: j?.ip ? '' : '出口查询没有返回地址' }))
+    // running:false: the core stopped / restarted as we asked; the next status poll changes the key
+    .then((j) => ({ key, at: j?.running === false ? 0 : Date.now(), info: j?.ip ? j : null, error: j?.ip || j?.running === false ? '' : '出口查询没有返回地址' }))
     .catch((e) => ({ key, at: Date.now(), info: null, error: e instanceof Error ? e.message : String(e) }))
     .then((r) => {
       if (ipFlight?.p === p) ipFlight = null;

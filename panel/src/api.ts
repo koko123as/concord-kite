@@ -293,6 +293,9 @@ export function applyFailed(a?: ApplyInfo): boolean {
 /** a=exitip: the core's exit address, looked up through the core (concordd exitip.rs) */
 export interface ExitIp {
   ok: boolean;
+  /** false when the core was not running at the time of the request */
+  running?: boolean;
+  error?: string;
   ip: string;
   country?: string;
   countryCode?: string;

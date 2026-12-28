@@ -1284,7 +1284,8 @@ fn check_json(stdout: &str) -> Option<String> {
 /// a=exitip: the core's exit address, looked up through the core (crate::exitip)
 fn exitip(c: &Ctx) -> R {
     if !c.running() {
-        return Err(fail_d("出口查询失败", "核心未运行", "409 Conflict"));
+        // not a failure of the lookup: the panel asks right as the core stops or restarts
+        return Ok(json("200 OK", "{\"ok\":false,\"running\":false,\"error\":\"核心未运行\"}".into()));
     }
     let port = c.ini.num("PROBE_PORT", 7894) as u16;
     match crate::exitip::lookup(port, &c.tok, Duration::from_secs(10), crate::exitip::PROVIDERS) {
