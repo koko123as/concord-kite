@@ -1,4 +1,4 @@
-concord-kite: feature ebpf (Linux/Android) runs kite/core-ebpf with concord run: start, reload, stop, GET /ebpf
+concord-kite: feature ebpf (Linux/Android) runs kite/core-ebpf with concord run: start, reload, stop, GET /ebpf, network reset on netchange
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 79e217c..7e2d1c9 100644
@@ -166,14 +166,17 @@ index 7213bbc..ab9d6ea 100644
  
 diff --git a/bins/desktop/src/kite_ebpf.rs b/bins/desktop/src/kite_ebpf.rs
 new file mode 100644
-index 0000000..5a27cf1
+index 0000000..ec7acc9
 --- /dev/null
 +++ b/bins/desktop/src/kite_ebpf.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,231 @@
 +//! concord-kite: the eBPF data plane (`kite/core-ebpf`, feature `ebpf`, Linux / Android only),
 +//! run with the core: started once `concord run` has started (its tproxy listener is bound),
 +//! given the profile's `ebpf:` section again after every reload (SIGHUP, `PUT` / `PATCH
 +//! /configs`), stopped before the core shuts down, and shown by the controller as `GET /ebpf`.
++//! When the crate reports that Android's default network changed (event `netchange`), the core
++//! resets its network as for an interface change (`Engine::reset_network`: connections closed,
++//! DNS cache and resolver connections dropped), since those belong to the network it left.
 +//!
 +//! The section is read from the working `config.yaml` (the profile in force), else from `-c`.
 +//! `port` falls back to the profile's `tproxy-port`. A section that does not parse, or a data
@@ -184,7 +187,12 @@ index 0000000..5a27cf1
 +pub use imp::{reloaded, start, stop};
 +
 +#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
-+pub async fn start(_home: &std::path::Path, _config: Option<&std::path::Path>) {}
++pub async fn start(
++    _home: &std::path::Path,
++    _config: Option<&std::path::Path>,
++    _engine: &std::sync::Arc<concord_engine::Engine>,
++) {
++}
 +
 +#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
 +pub fn reloaded() {}
@@ -195,9 +203,10 @@ index 0000000..5a27cf1
 +#[cfg(all(feature = "ebpf", any(target_os = "linux", target_os = "android")))]
 +mod imp {
 +    use std::path::{Path, PathBuf};
-+    use std::sync::{Mutex, OnceLock};
++    use std::sync::{Arc, Mutex, OnceLock};
 +
-+    use concord_core_ebpf::{Config, Ebpf, Handle, Status};
++    use concord_core_ebpf::{Config, Ebpf, Event, Handle, Status};
++    use concord_engine::Engine;
 +    use serde_json::Value;
 +
 +    struct Slot {
@@ -211,6 +220,32 @@ index 0000000..5a27cf1
 +    static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
 +    /// the working config.yaml and the `-c` profile
 +    static FILES: OnceLock<(PathBuf, Option<PathBuf>)> = OnceLock::new();
++    /// the engine to reset on `netchange`, and the runtime that does it
++    static ENGINE: OnceLock<(Arc<Engine>, tokio::runtime::Handle)> = OnceLock::new();
++
++    /// `netchange`: the default network is another one (not the first reading at start).
++    fn network_changed(event: &Event) -> Option<(&str, &str)> {
++        if event.name != "netchange" {
++            return None;
++        }
++        fn field<'a>(event: &'a Event, key: &str) -> &'a str {
++            event.fields.get(key).and_then(Value::as_str).unwrap_or("")
++        }
++        Some((field(event, "from"), field(event, "to")))
++    }
++
++    /// Called on the crate's worker thread: hand the reset to the runtime and return.
++    fn on_event(event: &Event) {
++        let Some((from, to)) = network_changed(event) else {
++            return;
++        };
++        let Some((engine, runtime)) = ENGINE.get() else {
++            return;
++        };
++        eprintln!("[INFO] ebpf: default network changed ({from} -> {to}): resetting the network");
++        let engine = Arc::clone(engine);
++        drop(runtime.spawn(async move { engine.reset_network() }));
++    }
 +
 +    /// The `ebpf:` section of the profile in force, `port` filled from `tproxy-port`.
 +    fn read_section() -> Result<Config, String> {
@@ -281,7 +316,7 @@ index 0000000..5a27cf1
 +        let result = if let Some(handle) = &slot.handle {
 +            handle.reload(config)
 +        } else {
-+            Ebpf::start(config).map(|handle| {
++            Ebpf::start_with_events(config, Some(Box::new(on_event))).map(|handle| {
 +                slot.handle = Some(handle);
 +            })
 +        };
@@ -294,9 +329,10 @@ index 0000000..5a27cf1
 +        }
 +    }
 +
-+    pub async fn start(home: &Path, config: Option<&Path>) {
++    pub async fn start(home: &Path, config: Option<&Path>, engine: &Arc<Engine>) {
 +        let config = config.map(|c| std::path::absolute(c).unwrap_or_else(|_| c.to_path_buf()));
 +        let _ = FILES.set((home.join("config.yaml"), config));
++        let _ = ENGINE.set((Arc::clone(engine), tokio::runtime::Handle::current()));
 +        concord_controller::kite::set_hooks(concord_controller::kite::Hooks {
 +            ebpf_status: status,
 +            reloaded,
@@ -347,6 +383,22 @@ index 0000000..5a27cf1
 +            assert_eq!(c.port, Some(concord_core_ebpf::DEFAULT_PORT));
 +            assert!(section_of(&root("ebpf:\n  enabel: true\n")).is_err());
 +        }
++
++        fn event(json: &str) -> Event {
++            serde_json::from_str(json).unwrap()
++        }
++
++        #[test]
++        fn a_network_change_and_other_events() {
++            let e = event(r#"{"time":1,"event":"netchange","from":"wlan0","to":"rmnet_data0"}"#);
++            assert_eq!(network_changed(&e), Some(("wlan0", "rmnet_data0")));
++            let e = event(r#"{"time":1,"event":"netchange"}"#);
++            assert_eq!(network_changed(&e), Some(("", "")));
++            for name in ["ready", "stale", "healthy", "ifaces", "down"] {
++                let e = event(&format!(r#"{{"time":1,"event":"{name}"}}"#));
++                assert_eq!(network_changed(&e), None);
++            }
++        }
 +    }
 +}
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
@@ -362,14 +414,14 @@ index 4f9df49..f334746 100644
  
  use std::io::BufRead;
 diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
-index 863b723..007aebd 100644
+index 863b723..c7d61fb 100644
 --- a/bins/desktop/src/standalone.rs
 +++ b/bins/desktop/src/standalone.rs
 @@ -126,6 +126,7 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
          None => ExitCode::SUCCESS,
          Some(Ok(home)) => {
              eprintln!("[INFO] started");
-+            super::kite_ebpf::start(&home, options.config.as_deref()).await;
++            super::kite_ebpf::start(&home, options.config.as_deref(), control.engine()).await;
              serve(&control, &options, &home, terminated, hangup).await;
              ExitCode::SUCCESS
          }
