@@ -61,6 +61,14 @@ impl S {
         for line in s.lines() {
             let mut l = rules_all[0].0.replace_all(line, rules_all[0].1).into_owned();
             l = l.replacen(&self.t.s(), "<T>", usize::MAX);
+            // a profile's size as if the temp dir were <T>: the generated profile's ebpf: section
+            // names files under the data directory
+            if let Some(m) = r(r#""size":([0-9]+)"#).captures(&l) {
+                let k = read(self.d.join("run/profile.gen.yaml")).matches(&self.t.s()).count();
+                let n: usize = m[1].parse().unwrap_or(0);
+                let n = n.saturating_sub(k * (self.t.s().len() - "<T>".len()));
+                l = l.replacen(&m[0], &format!("\"size\":{n}"), 1);
+            }
             l = r(&format!(r":{wp}\b")).replace(&l, ":<WEB>").into_owned();
             l = l.replacen(&format!("port {wp} "), "port <WEB> ", 1);
             l = r(&format!(r"\b{tp}\b")).replace(&l, "<TP>").into_owned();

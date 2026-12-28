@@ -32,6 +32,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::apps::{self, Sel};
+use crate::json::{Map, Value};
 use crate::settings::{self, Ini, FAKE6_DOC, FAKE6_ULA};
 use crate::util::{alive, cat, local_time, now_secs, protect_pid, read_text, self_exe, trim_log, Paths};
 
@@ -407,6 +408,56 @@ impl Eb {
             }
         }
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    // ------------------------------------------------------------------ the core's ebpf: section
+    /// The concord core's top-level `ebpf:` section (docs/ebpf-config.md): the options `kited up`
+    /// gets (`kited_args`), from two sources. From settings.ini: the port, marks, table, rule
+    /// preference, tc priority, the bypass list (RESERVED4 + DNS_UPSTREAMS), hotspot sharing, IPv6
+    /// and fake IPv6, the stale timeout. From the per-app selection (`concordd apps`): `uid-mode`
+    /// and the selected apps' uids, inline and in `uid-file` (written here too, so an empty
+    /// selection in proxy mode is still a valid section).
+    pub fn core_section(&self) -> Value {
+        let num = |s: &str| Value::Num(shnum(s) as f64);
+        let hex = |s: &str| Value::Str(format!("0x{:x}", shnum(s)));
+        let words = |s: &str| Value::Arr(s.split_whitespace().map(Value::str).collect());
+        let mut m = Map::new();
+        // settings.ini
+        m.insert("enable", Value::Bool(true));
+        m.insert("port", num(&self.tproxy_port));
+        m.insert("proxy-ip", Value::str("127.0.0.1"));
+        m.insert("mark", hex(&self.routing_mark));
+        m.insert("steer-mark", hex(&self.steer_mark));
+        m.insert("table", num(&self.ebpf_table));
+        m.insert("rule-pref", num(&self.ebpf_pref));
+        m.insert("tc-prio", num(&self.tc_prio));
+        m.insert("ifaces", Value::str("auto"));
+        m.insert("default-bypass", Value::Bool(false));
+        m.insert("bypass-cidr", words(&format!("{} {}", self.reserved4, self.dns_upstreams)));
+        m.insert("stale-exit", num(self.d("EBPF_STALE_EXIT", "30").split_whitespace().next().unwrap_or("30")));
+        let hotspot = self.on("PROXY_HOTSPOT");
+        m.insert("shared-ifaces", if hotspot { words(&self.hotspot_ifaces) } else { Value::Arr(Vec::new()) });
+        let v6 = self.on("IPV6_TPROXY");
+        m.insert("v6", Value::Bool(v6));
+        if v6 && self.on("IPV6_FAKE") {
+            m.insert("fake6", Value::str(self.fake6.clone()));
+        }
+        m.insert("run-dir", Value::str(Self::s(&self.krun())));
+        m.insert("pin-dir", Value::str(Self::s(&self.p.kited_pin)));
+        m.insert("log-file", Value::str(Self::s(&self.run("kited.log"))));
+        m.insert("events-file", Value::str(Self::s(&self.run("kited.events"))));
+        // the per-app selection
+        if self.sel.selecting() {
+            m.insert("uid-mode", Value::str(if self.sel.proxy_mode { "proxy" } else { "bypass" }));
+            let uids = apps::selected_uids(&self.p, &self.sel, false);
+            m.insert("uids", Value::Arr(uids.iter().filter_map(|u| u.parse::<f64>().ok()).map(Value::Num).collect()));
+            self.write_uids(false);
+            m.insert("uid-file", Value::str(Self::s(&self.uidf())));
+        } else {
+            m.insert("uid-mode", Value::str("off"));
+            m.insert("uids", Value::Arr(Vec::new()));
+        }
+        Value::Obj(m)
     }
 
     /// TZ for kited: the phone's UTC offset as a POSIX zone (kited is static musl without
