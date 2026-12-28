@@ -52,11 +52,10 @@ export PATH="$T/bin:$PATH"
 
 # the module zip as the installer extracted it to MODPATH
 modpath() {
-  rm -rf "$M"; mkdir -p "$M/files/bin" "$M/files/lib" "$M/files/scripts" "$M/files/run/ui/assets"
+  rm -rf "$M"; mkdir -p "$M/files/bin" "$M/files/scripts" "$M/files/run/ui/assets"
   cp "$T/wrap" "$M/files/bin/concordd"
   for b in concord kited curl qjs gidrun; do echo "$b new" > "$M/files/bin/$b"; done
   echo "${1:-v1.19.20}" > "$M/files/bin/concord.tag"
-  echo musl > "$M/files/lib/ld-musl-aarch64.so.1"
   cp "$REPO/files/scripts/settings.def" "$REPO/files/scripts/override.mjs" "$REPO/files/scripts/profile.default.yaml" "$M/files/scripts/"
   echo '<html></html>' > "$M/files/run/ui/index.html"; echo 'x()' > "$M/files/run/ui/assets/index-1.js"
   echo geosite > "$M/files/run/GeoSite.dat"; echo mmdb > "$M/files/run/Country.mmdb"
@@ -152,8 +151,10 @@ modpath
 case_ "install: again, BOOTMODE=false" install false arm64
 # upgrade from an old version: r7 settings (SUB_URL, migrated), untouched template profile, the
 # removed iptables data plane, the scripts moved into concordd, old daemons (killed), a core
-# upgraded from the panel that is older than the bundled one, the panel start failing
-fresh; modpath; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$D/www" "$D/override"
+# upgraded from the panel that is older than the bundled one, the musl loader and libraries of
+# the old dynamic core (lib/, removed), the panel start failing
+fresh; modpath; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$D/www" "$D/override" "$D/lib"
+for l in ld-musl-aarch64.so.1 libgcc_s.so.1 libstdc++.so.6; do echo old > "$D/lib/$l"; done
 cp "$REPO/tests/settings/r7-no-newline.ini" "$D/settings.ini"; printf '\nSUB_URL="https://example.invalid/sub"\n' >> "$D/settings.ini"
 echo 'proxies: __SUB_URL__' > "$D/profile.yaml"
 for s in tproxy.sh dataplane.sh v6fake.sh watchdog.sh updater.sh tune_health.awk upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh ebpf-rules.sh; do echo old > "$D/scripts/$s"; done

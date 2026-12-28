@@ -82,7 +82,7 @@ fn daemon() {
     let t = tmp.path().to_path_buf();
     let ts = tmp.s();
     let d = t.join("data");
-    for s in ["scripts", "bin", "lib", "run", "profiles/pa"] {
+    for s in ["scripts", "bin", "run", "profiles/pa"] {
         mkdirs(d.join(s));
     }
     mkdirs(t.join("calls.d"));

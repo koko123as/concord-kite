@@ -40,7 +40,7 @@ impl Gen {
     fn setup(&mut self) {
         let d = &self.d;
         rm(d);
-        for s in ["scripts", "bin", "lib", "run", "profiles", "override"] {
+        for s in ["scripts", "bin", "run", "profiles", "override"] {
             mkdirs(d.join(s));
         }
         let repo = repo();

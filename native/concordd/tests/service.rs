@@ -153,7 +153,7 @@ fn service() {
     let ps = free_ports(4);
     let ports = [ps[0], ps[1], ps[2], ps[3]];
     let [wp, tp, dp, cp] = ports;
-    for s in ["run", "bin", "scripts", "profiles", "override", "lib"] {
+    for s in ["run", "bin", "scripts", "profiles", "override"] {
         mkdirs(d.join(s));
     }
     mkdirs(t.join("fbin"));

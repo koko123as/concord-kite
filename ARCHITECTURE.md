@@ -77,7 +77,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - `/data/adb/modules/concord_tproxy/`：模块目录（`module.prop`、`service.sh`、`action.sh`、`uninstall.sh`）。
 - `/data/adb/concord/`：程序与用户数据同处一个目录：
-  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`（数据文件）；
+  - `bin/`（concordd、kited、concord、curl、qjs、gidrun；核心是静态 ELF、直接执行，不再有 `lib/` 的 musl 加载器和运行库）、`scripts/`（数据文件）；
   - `settings.ini`、`profile.yaml`、`token`、`profiles/`、`override/`（用户数据）；
   - `run/`（运行状态、日志、生成的配置、缓存，可重建）。
 - 所有这些路径只在 `native/concordd/src/paths.rs` 的 `Layout` 里推导；测试用 `CONCORD_DIR` 等环境变量注入临时目录。
@@ -175,7 +175,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 ## 模块管理器入口（`module.rs`）
 
 - `customize.sh`（安装器 source）：`[ "$ARCH" = arm64 ] || abort`；`set_perm` 给 `$MODPATH/files/bin/concordd` 加执行位（解压出来是 0644）；`concordd install "$MODPATH" "$BOOTMODE"` 的每行输出交给 `ui_print`；`$MODPATH/files` 还在（concordd 没跑到复制完）就 `abort`。
-- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / lib / scripts / 面板；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
+- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / scripts / 面板（旧版本留下的 `lib/` 删除）；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
 - `service.sh`：`/data/adb/concord/bin/concordd boot &`。`concordd boot`：settings.ini 不存在就报错退出（旧脚本 source 失败也是到此为止）；模块被禁用（模块目录有 `disable`）就退出；等 `sys.boot_completed=1`（每 2 秒查一次）再等 10 秒；`WEB_AUTO_START`（默认 1）为 1 起 `concordd web start`，`AUTO_START` 为 1 起 `concordd service start`，两者都带 `CONCORD_CALLER="service.sh boot"`（service.log 的 caller 行不变）。
 - `action.sh`：`CONCORD_CALLER=action.sh exec .../concordd service action`。
 - `uninstall.sh`：`exec .../concordd uninstall`：`service stop`、`web stop`，删除数据目录；`CONCORD_DIR` 为空、相对路径或 `/` 时什么都不做、退出 1。

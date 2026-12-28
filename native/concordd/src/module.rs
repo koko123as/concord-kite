@@ -191,7 +191,7 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     let run = &p.run;
     let mbin = files.join("bin");
     say(&format!("- Installing Concord TProxy to {}", data.display()));
-    for d in ["run", "bin", "lib", "scripts", "profiles", "override"] {
+    for d in ["run", "bin", "scripts", "profiles", "override"] {
         let _ = fs::create_dir_all(data.join(d));
     }
 
@@ -218,7 +218,9 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     cp_glob(&mbin, &bin, true);
     let _ = fs::remove_file(bin.join("concord.keep"));
     let _ = fs::remove_file(bin.join("concord.tag.keep"));
-    cp_glob(&files.join("lib"), &data.join("lib"), false);
+    // the core is a static ELF built from source: the musl loader and libraries upstream's dynamic
+    // release needed (lib/) are no longer shipped, an older install's copy goes
+    rm_rf(&data.join("lib"));
 
     let scripts = data.join("scripts");
     // r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone; their
@@ -303,7 +305,6 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
             set_perm(&bin.join(b), 0, 0, 0o755);
         }
     }
-    set_perm(&data.join("lib/ld-musl-aarch64.so.1"), 0, 0, 0o755);
     set_perm_recursive(&scripts, 0, 0, 0o755, 0o755);
     for f in ["settings.ini", "profile.yaml", "token"] {
         set_perm(&data.join(f), 0, 0, 0o600);
