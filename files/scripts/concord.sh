@@ -210,7 +210,8 @@ case "$1" in
       log "$1: busy (state lock held by pid $(cat "$RUN/api.lock/pid" 2>/dev/null))"
       echo "ERROR 正在执行其他操作，请稍后再试"; exit 1
     fi
-    trap drop_lock EXIT ;;
+    trap drop_lock EXIT
+    log_caller "concord.sh $1${2:+ $2}" ;;
 esac
 
 case "$1" in

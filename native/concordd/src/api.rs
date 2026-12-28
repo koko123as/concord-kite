@@ -165,6 +165,9 @@ fn api(p: &Paths, req: &Request) -> R {
     if !id.is_empty() && !valid_id(&id) {
         return Err(bad("bad id"));
     }
+    // the trigger every script this request runs logs (concord.sh / ebpf.sh state changes)
+    let op = qs(&req.query, "op");
+    crate::util::set_caller(&if op.is_empty() { format!("api:{a}") } else { format!("api:{a}:{op}") });
     let c = Ctx { p, req, ini, tok, id };
     match a.as_str() {
         "status" => status(&c),

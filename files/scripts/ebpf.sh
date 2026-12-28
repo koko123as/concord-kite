@@ -86,10 +86,10 @@ kited_args() {   # up/probe options, all from settings.ini
 }
 
 # uids of the selected apps (every Android user) for kited --uid-file, refreshed at every start
-write_uids() {
+write_uids() {   # $1 = report (log packages that are not installed; "up" only)
   app_selecting || return 0
   mkdir -p "$KRUN"
-  pkg_uids "$(app_packages)" 2>/dev/null | sort -n -u > "$UIDF.tmp" && mv -f "$UIDF.tmp" "$UIDF"
+  pkg_uids "$(app_packages)" "${1:-}" 2>/dev/null | sort -n -u > "$UIDF.tmp" && mv -f "$UIDF.tmp" "$UIDF"
 }
 
 exit_reason() {   # kited exit code -> text
@@ -186,7 +186,7 @@ up() {
   ignored > "$IGN"
   while IFS= read -r _l; do [ -n "$_l" ] && elog "WARN: $_l"; done < "$IGN"
   rm -f "$FEATF" "$V6STF"
-  write_uids
+  write_uids report
   aux_up || { elog "ERROR: helper netfilter rules failed"; echo "eBPF 数据面：iptables 辅助规则失败" > "$ERRF"; aux_down; return 1; }
   rm -f "$KSTOP" "$RUN/kited.rc"
   : > "$KEV"
@@ -238,8 +238,8 @@ down() {
 
 case "$1" in
   check) check ;;
-  up) up ;;
-  down) down ;;
+  up) log_caller "ebpf.sh up"; up ;;
+  down) log_caller "ebpf.sh down"; down ;;
   status) status ;;
   diag) diag ;;
   run) run ;;

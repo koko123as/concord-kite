@@ -324,6 +324,7 @@ pub fn start(p: Arc<Paths>) {
         }
     }
     std::thread::spawn(move || loop {
+        crate::util::set_caller("watchdog");
         let ev = match s.pending {
             Some((_, at)) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(ev) => Some(ev),

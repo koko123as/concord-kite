@@ -294,6 +294,20 @@ dp up
 check_not "$T/calls" "CONCORD_EB_V6 -p tcp -j REJECT" "ebpf: BLOCK_IPV6=0 + IPV6_TPROXY=0 leaves IPv6 alone (as in iptables mode)"
 dp down
 
+# a package that is not installed is reported once per start (r8-fix31: it was three times: "up",
+# the supervisor's first kited start, the fail-fast chain); every start logs who asked for it
+setup; set_ini APP_MODE bypass; set_ini BYPASS_PACKAGES '"com.a com.gone"'; set_ini BLOCK_IPV6 1; set_ini DNS_HIJACK 1
+CONCORD_CALLER="test-runner" dp up
+wait_for "$D/run/kited.events" 30 '"event":"ready"' || true
+sleep 0.5
+n=$(grep -c "package not found: com.gone" "$D/run/service.log")
+[ "$n" = 1 ] && ok "missing package reported once per start" || bad "missing package reported $n times"
+check_has "$D/run/service.log" "ebpf.sh up: by test-runner; parents: " "start logged with its trigger (CONCORD_CALLER) and parent processes"
+u=$(tr '\n' ' ' < "$D/run/kited/uids" 2>/dev/null)
+[ "$u" = "10123 " ] && ok "uid file still written by up" || bad "uid file: '$u'"
+dp down
+check_has "$D/run/service.log" "ebpf.sh down: by (not set); parents: [0-9]" "no CONCORD_CALLER: parents still name the caller"
+
 # ---------------------------------------------------------------- supervisor (fix27)
 # a crash after ready is restarted, with --allow-no-listener
 setup; export KITED_EXIT_AFTER=1

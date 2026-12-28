@@ -278,6 +278,21 @@ pub struct Out {
     pub stderr: String,
 }
 
+thread_local! {
+    /// Who this thread runs scripts for (CONCORD_CALLER of the scripts it starts: "api:<action>",
+    /// "watchdog", "updater:<job>"); the scripts log it with every state change.
+    static CALLER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Name the trigger of the scripts this thread runs from now on.
+pub fn set_caller(who: &str) {
+    CALLER.with(|c| *c.borrow_mut() = who.to_string());
+}
+
+fn caller() -> String {
+    CALLER.with(|c| c.borrow().clone())
+}
+
 /// Run `sh SCRIPT args` with the module's env; `locked` passes the lock to the child
 /// (CONCORD_LOCKED=<daemon pid>) so it does not wait for the lock the daemon holds.
 pub fn run_script<S: AsRef<OsStr>>(p: &Paths, script: &str, args: &[S], stdin: Option<&[u8]>, locked: bool) -> Out {
@@ -286,6 +301,10 @@ pub fn run_script<S: AsRef<OsStr>>(p: &Paths, script: &str, args: &[S], stdin: O
     for k in ["HTTP_X_TOKEN", "HTTP_COOKIE", "QUERY_STRING", "CONTENT_LENGTH", "CONTENT_TYPE", "REQUEST_METHOD"] {
         c.env_remove(k);
     }
+    // always set: the daemon itself may have inherited a CONCORD_CALLER from the shell that
+    // started it, which must not be passed on as the trigger of its own work
+    let who = caller();
+    c.env("CONCORD_CALLER", if who.is_empty() { "concordd".to_string() } else { format!("concordd {who}") });
     if locked {
         c.env("CONCORD_LOCKED", std::process::id().to_string());
     } else {

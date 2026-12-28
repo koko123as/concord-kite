@@ -83,7 +83,8 @@ run() {
     # after the first start: the core may be restarting too (no listener yet), and an uplink that
     # fails to attach is retried by kited itself; after 3 stale exits in the window kited stays up
     # and keeps retrying instead (what it does steer stays steered)
-    write_uids
+    # (the first start uses the list "up" has just written; later starts refresh it)
+    [ "$first" = 1 ] || write_uids
     _x=; [ "$first" = 1 ] || _x="--allow-no-listener"
     [ "$ns" -lt 3 ] && _x="$_x --stale-exit ${EBPF_STALE_EXIT:-30}"
     # shellcheck disable=SC2046,SC2086

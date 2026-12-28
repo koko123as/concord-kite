@@ -8,11 +8,13 @@ USER_DIR=${USER_DIR:-/data/user}
 
 # uids of the listed packages, for every user on the device (main user 0, Flyme app clones 999,
 # work profiles...): uid = user * 100000 + appId
-pkg_uids() {   # $1 = package list
+# A missing package is logged only by the call that writes kited's uid list ("report"; once per
+# start); the helper chains and the supervisor's refreshes look the same list up quietly.
+pkg_uids() {   # $1 = package list, $2 = report (log missing packages)
   users=$(ls "$USER_DIR" 2>/dev/null | grep -E '^[0-9]+$'); [ -n "$users" ] || users=0
   for p in $1; do
     app=$(awk -v p="$p" '$1==p{print $2}' "$PKG_LIST" 2>/dev/null)
-    if [ -z "$app" ]; then log "package not found: $p" >&2; continue; fi
+    if [ -z "$app" ]; then [ "${2:-}" = report ] && log "package not found: $p" >&2; continue; fi
     for u in $users; do
       if [ "$u" = 0 ]; then echo "$app"
       elif [ -d "$USER_DIR/$u/$p" ]; then echo $((u * 100000 + app % 100000))

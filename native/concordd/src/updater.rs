@@ -134,8 +134,12 @@ pub fn start(p: Arc<Paths>) {
             for (_, job) in jobs.iter().filter(|(d, _)| *d <= now) {
                 ran.insert(format!("{job:?}"), now);
                 match job {
-                    Job::Profile(id) => run_profile(&p, id),
+                    Job::Profile(id) => {
+                        crate::util::set_caller(&format!("updater:profile {id}"));
+                        run_profile(&p, id)
+                    }
                     Job::Geo => {
+                        crate::util::set_caller("updater:geo");
                         let o = run_script(&p, "geo.sh", &["update"], None, true);
                         if o.code != 0 {
                             geo_retry = now_secs() + 1800;

@@ -1,5 +1,7 @@
 #!/system/bin/sh
 DATA=/data/adb/concord
+# the KernelSU / Magisk / APatch action button (logged with every start/stop it causes)
+export CONCORD_CALLER=action.sh
 . $DATA/scripts/lib.sh
 # hold the state lock across "check status, then start or stop" (concord.sh inherits it)
 take_lock || { echo "Busy: another operation is running, try again in a moment"; exit 1; }

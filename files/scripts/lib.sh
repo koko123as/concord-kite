@@ -18,6 +18,23 @@ SUB_UA=${SUB_UA:-clash.meta}
 
 log() { echo "[$(date '+%F %T')] $*" >> "$SVC"; echo "$*" >&2; }
 
+# Who triggered a state change (concord.sh start/stop/restart/apply/reload/rollback, ebpf.sh
+# up/down), one line in service.log only: CONCORD_CALLER (concordd "api:<action>" / "watchdog" /
+# "updater:<job>", action.sh, service.sh boot, customize.sh) and the two parent processes (pid,
+# name, command line), which name anything that did not say who it is (a terminal, another app or
+# module).
+proc_desc() {   # $1 pid
+  [ -r "/proc/$1/stat" ] || { echo "$1 (gone)"; return 0; }
+  _pc=$(cat "/proc/$1/comm" 2>/dev/null)
+  _pl=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | cut -c1-80 | sed 's/ *$//')
+  echo "$1 $_pc${_pl:+ [$_pl]}"
+}
+ppid_of() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $2 }'; }
+log_caller() {   # $1 what ("concord.sh restart")
+  _p1=$PPID; _p2=$(ppid_of "$_p1")
+  echo "[$(date '+%F %T')] $1: by ${CONCORD_CALLER:-(not set)}; parents: $(proc_desc "$_p1")${_p2:+ <- $(proc_desc "$_p2")}" >> "$SVC"
+}
+
 # busybox: KernelSU, Magisk, APatch, then PATH
 find_bb() {
   for b in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
