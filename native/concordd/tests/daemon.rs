@@ -206,7 +206,8 @@ fn daemon() {
         "scripts run with the daemon's lock (CONCORD_LOCKED)",
         "lock not passed",
     );
-    c.check(m.no_lock(), "lock released after the restart", "lock left behind");
+    // the stub logs "ebpf up" while the watchdog still holds the lock: give it a moment to drop it
+    c.check(wait_until(30, || m.no_lock()), "lock released after the restart", "lock left behind");
     // lock busy: the restart waits
     mkdirs(d.join("run/api.lock"));
     write(d.join("run/api.lock/pid"), format!("{}\n", std::process::id()));
