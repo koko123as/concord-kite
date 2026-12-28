@@ -267,7 +267,7 @@ log: [<time>] <svc> start: by (not set); parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 == service stop (supervised) (exit 0)
 out: [<time>] core stopped

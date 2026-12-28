@@ -192,8 +192,8 @@ fn service() {
     // the core: a TProxy listener and a controller whose PUT /configs answers come from
     // ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty); core.exit: dies at once,
     // core.reject: rejects the profile once (concord-stub roles core-loader / concord-fake-core).
-    // `concordd service` runs the static core directly (bin/concord); the daemon's supervisor
-    // (the supervised case) still goes through the loader
+    // `concordd service` and the daemon's supervisor (the supervised case) both run the static
+    // core directly (bin/concord)
     let core_cfg = [
         ("STUB_DIR", ts.as_str()),
         ("STUB_CORE", "controller"),
@@ -201,7 +201,6 @@ fn service() {
         ("STUB_CP", &cp.to_string()),
     ];
     stub_with(d.join("bin/concord"), "core-loader", &core_cfg);
-    stub_with(d.join("lib/ld-musl-aarch64.so.1"), "core-loader", &core_cfg);
     stub_with(t.join("fbin/am"), "am", &[("STUB_DIR", &ts)]);
     copy(concordd(), d.join("bin/concordd"));
     chmod(d.join("bin/concordd"), 0o755);

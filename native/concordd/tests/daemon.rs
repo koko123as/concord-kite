@@ -97,14 +97,14 @@ fn daemon() {
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
-    // fake core: listens on the TProxy port until killed (the loader, concord-stub role
-    // core-loader, records the call and becomes concord-fake-core)
+    // fake core: listens on the TProxy port until killed (bin/concord, the static core the
+    // supervisor runs directly: concord-stub role core-loader records the call and becomes
+    // concord-fake-core)
     stub_with(
-        d.join("lib/ld-musl-aarch64.so.1"),
+        d.join("bin/concord"),
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
-    write(d.join("bin/concord"), "");
     // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
     // that record their calls
     // that record their calls (concord-stub role daemon-cmd)
@@ -196,6 +196,13 @@ fn daemon() {
         "crash: no ebpf down",
     );
     c.has(&slog, "core exited unexpectedly (status -1, crash 1", "crash logged");
+    // Ebpf::cleanup in the daemon before the FAIL_MODE handling (fails without root here: the
+    // attempt and its outcome are logged either way)
+    c.check(
+        Regex::new(r"core exited: eBPF cleanup (done|failed: )").unwrap().is_match(&read(&slog)),
+        "crash: the core's eBPF leftovers cleaned up by the daemon (Ebpf::cleanup)",
+        "crash: no eBPF cleanup",
+    );
     c.check(wait_for(&calls, 60, "ebpf up"), "core restarted after the backoff, data plane up", "no restart");
     let p2 = m.pid("concord.pid");
     c.check(p2 != p1, "new core pid", "same pid");
@@ -339,7 +346,7 @@ fn daemon() {
     write(d.join("bin/concord.tag"), "v0.1.1\n");
     // a fake core that ignores SIGTERM (only SIGKILL ends it)
     stub_with(
-        d.join("lib/ld-musl-aarch64.so.1"),
+        d.join("bin/concord"),
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string()), ("STUB_IGNORE_TERM", "1")],
     );

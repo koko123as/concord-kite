@@ -635,19 +635,15 @@ fn gidrun(args: &[String]) -> i32 {
 
 // ------------------------------------------------------------------ the fake cores
 
-/// The core of tests/daemon.rs and tests/service.rs: bin/concord run directly (the static core),
-/// or lib/ld-musl-aarch64.so.1 where the supervisor still runs the core through the loader.
-/// Records the call (`core ARGS` as the loader, `core PATH ARGS` as the core itself), then becomes
+/// The core of tests/daemon.rs and tests/service.rs: bin/concord, run directly (the static core,
+/// by `concordd service` and by the daemon's supervisor alike). Records the call
+/// (`core PATH ARGS`), then becomes
 /// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
 /// core.reject rejects the profile once.
 fn core_loader(args: &[String]) -> i32 {
     let me = std::env::args().next().unwrap_or_default();
-    if me.ends_with("/ld-musl-aarch64.so.1") {
-        append(&rec_file("calls"), &format!("core {}", star(args)));
-    } else {
-        append(&rec_file("calls"), &format!("core {me} {}", star(args)));
-    }
+    append(&rec_file("calls"), &format!("core {me} {}", star(args)));
     if cfg("STUB_CORE") == "controller" {
         if flag("core.exit") {
             out("fatal: boom\n");

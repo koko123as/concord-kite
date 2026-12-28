@@ -96,7 +96,8 @@ jobs:
             native/kited/dist/kited.sha256
           if-no-files-found: error
 
-  # resident daemon (panel API, core supervision, auto update): static aarch64 musl, std + libc only
+  # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
+  # saphyr-parser and concord-core-ebpf (git, cleanup only: no eBPF object, no nightly)
   concordd:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
