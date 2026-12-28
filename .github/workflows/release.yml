@@ -223,17 +223,19 @@ jobs:
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
-      - name: Script tests (mksh, busybox sh, dash)
+      - name: Module manager entries (mksh, busybox sh, dash)
         env:
-          # tests/dataplane.sh concordd ebpf, tests/entries.sh the four module manager entries
-          # (concordd install / boot / uninstall)
+          # tests/entries.sh: the four entry scripts as the module manager runs them (sourced /
+          # run by its shell) and what they hand to concordd install / boot / uninstall
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
         run: |
-          for s in mksh "busybox sh" dash; do
-            for t in dataplane entries; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
-          done
-      - name: Install toolchain (integration tests)
-        run: rustup toolchain install stable --profile minimal
+          for s in mksh "busybox sh" dash; do echo "== $s tests/entries.sh"; $s tests/entries.sh || exit 1; done
+      - name: Install toolchain and Playwright (integration tests)
+        run: |
+          rustup toolchain install stable --profile minimal
+          python3 -m venv --system-site-packages /tmp/pw
+          /tmp/pw/bin/pip install -q playwright==1.49.1
+          /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }
       - uses: actions/cache@v4
         with:
           path: |
@@ -244,30 +246,20 @@ jobs:
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:
-          # native/concordd/tests/*.rs; they run the static aarch64 binary that ships, not the one
-          # cargo builds
+          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, geo, service,
+          # api (panel API contract), daemon, dataplane, panel_e2e (headless Chromium); they run
+          # the static aarch64 binary that ships, not the one cargo builds
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |
           node --version
+          export PATH=/tmp/pw/bin:$PATH SHOTS=$RUNNER_TEMP/panel-shots
           cargo +stable test --release --tests -- --nocapture
-      - name: Panel API contract and daemon tests (concordd)
-        env:
-          CONCORDD: ${{ github.workspace }}/files/bin/concordd
-        run: |
-          for s in mksh "busybox sh" dash; do echo "== $s tests/api.sh"; $s tests/api.sh || exit 1; done
-          BENCH=1 sh tests/api.sh | grep '^bench'
-          SERVER=cgi BENCH=1 sh tests/api.sh | grep -E '^bench|^passed'
-          sh tests/daemon.sh
-      - name: Panel end-to-end test (concordd + mock core controller + headless Chromium)
-        env:
-          CONCORDD: ${{ github.workspace }}/files/bin/concordd
-        run: |
-          python3 -m venv /tmp/pw
-          /tmp/pw/bin/pip install -q playwright==1.49.1
-          /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }
-          PATH=/tmp/pw/bin:$PATH SHOTS=$RUNNER_TEMP/panel-shots sh tests/panel-e2e.sh
+          BENCH=1 cargo +stable test --release --test api -- --nocapture | grep '^bench'
+          # the frozen r8-fix29 shell CGI the API goldens were recorded from (busybox httpd): for
+          # comparison only
+          API_SERVER=cgi BENCH=1 cargo +stable test --release --test api -- --nocapture | grep -E '^bench|passed'
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}
         with:

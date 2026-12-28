@@ -1,6 +1,6 @@
 // A stand-in for the core's Clash-compatible external controller, for the panel end-to-end test
-// (tests/panel-e2e.sh). Node only, no packages. Serves the routes the panel uses, the websocket
-// streams (traffic / memory / logs / connections) and a subscription file, with mihomo-style
+// (native/concordd/tests/panel_e2e.rs). Node only, no packages. Serves the routes the panel uses,
+// the websocket streams (traffic / memory / logs / connections) and a subscription file, with mihomo-style
 // CORS and secret checks. Every request is appended to CALLS (one JSON line each).
 // Usage: node mock-controller.mjs PORT SECRET CALLS SUB_FILE
 import { createServer } from 'node:http';

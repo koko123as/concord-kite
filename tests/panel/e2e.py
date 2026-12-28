@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Drives the panel in headless Chromium against concordd + the mock controller (tests/panel-e2e.sh
-sets the environment). Prints `ok ...` / `FAIL ...` lines; exits non-zero on any failure."""
+"""Drives the panel in headless Chromium against concordd + the mock controller
+(native/concordd/tests/panel_e2e.rs sets the environment). Prints `ok ...` / `FAIL ...` lines; exits non-zero on any failure."""
 import json
 import os
 import re
