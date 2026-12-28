@@ -7,12 +7,18 @@ pub const DEF: &str = include_str!("../../../files/scripts/settings.def");
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Bool,
-    Int { min: u64, max: u64, unit: String },
+    Int {
+        min: u64,
+        max: u64,
+        unit: String,
+    },
     Enum(Vec<String>),
     Ifaces,
     Packages,
     Ipv4List,
     Ua,
+    /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address ebpf.sh accepts as fake source
+    Fake6,
     Other,
 }
 
@@ -74,6 +80,7 @@ impl Def {
                 "packages" => Kind::Packages,
                 "ipv4list" => Kind::Ipv4List,
                 "ua" => Kind::Ua,
+                "fake6" => Kind::Fake6,
                 t if t.starts_with("int:") => {
                     let p: Vec<&str> = t.splitn(4, ':').collect();
                     Kind::Int {
@@ -152,9 +159,42 @@ impl Def {
                     Ok(())
                 }
             }
+            Kind::Fake6 => {
+                if v.is_empty() || fake6_ok(v) {
+                    Ok(())
+                } else {
+                    Err(format!("{k} 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址）"))
+                }
+            }
             Kind::Other => Ok(()),
         }
     }
+}
+
+/// The built-in fake IPv6 addresses (ebpf.sh FAKE6_ULA / FAKE6_DOC).
+pub const FAKE6_ULA: &str = "fd00:c0c0::1";
+pub const FAKE6_DOC: &str = "2001:db8:c0c0::1";
+
+/// Same rule as ebpf.sh fake6_valid and kited's fake_addr_ok: an IPv6 address that is not ::/96,
+/// ::ffff:0:0/96, link-local, multicast, or real global (2000::/3 outside 2001:db8::/32).
+pub fn fake6_ok(v: &str) -> bool {
+    let Ok(a) = v.parse::<std::net::Ipv6Addr>() else { return false };
+    let s = a.segments();
+    !(s[..6].iter().all(|&x| x == 0)
+        || (s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff)
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xff00) == 0xff00
+        || ((s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)))
+}
+
+/// The fake IPv6 address ebpf.sh passes to kited for these settings (FAKE6 when valid, else by
+/// FAKE6_PREFER).
+pub fn fake6_configured(ini: &Ini) -> String {
+    let raw = ini.get("FAKE6");
+    if !raw.is_empty() && fake6_ok(&raw) {
+        return raw;
+    }
+    if ini.get("FAKE6_PREFER") == "ipv6" { FAKE6_DOC } else { FAKE6_ULA }.to_string()
 }
 
 /// The installed settings.ini: first assignment of each key, one pair of quotes removed, CR
@@ -263,6 +303,26 @@ mod tests {
         assert!(v("HOTSPOT_IFACES", "ap+ rndis0 bt-pan").is_ok());
         assert!(v("BYPASS_PACKAGES", "com.a com/b").is_err());
         assert!(v("GEO_UPDATE_HOURS", "168").is_ok());
+    }
+
+    #[test]
+    fn fake6_setting() {
+        let d = Def::get();
+        let p = d.key("FAKE6_PREFER").unwrap();
+        assert!(p.edit && p.dp && p.default == "ipv4");
+        assert_eq!(d.validate(p, "auto").unwrap_err(), "FAKE6_PREFER 只能是 ipv4 或 ipv6");
+        let f = d.key("FAKE6").unwrap();
+        assert!(!f.edit && f.kind == Kind::Fake6 && f.default.is_empty());
+        for ok in ["", "fd00:c0c0::1", "2001:db8:c0c0::1", "fd12::5"] {
+            assert!(d.validate(f, ok).is_ok(), "{ok}");
+        }
+        for bad in ["::", "::1", "fe80::1", "ff02::1", "2408:8207::5", "::ffff:1.2.3.4", "1.2.3.4", "x"] {
+            assert!(d.validate(f, bad).is_err(), "{bad}");
+        }
+        assert_eq!(fake6_configured(&Ini::parse("")), FAKE6_ULA);
+        assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\n")), FAKE6_DOC);
+        assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\nFAKE6=\"fd99::9\"\n")), "fd99::9");
+        assert_eq!(fake6_configured(&Ini::parse("FAKE6=2408::1\n")), FAKE6_ULA);
     }
 
     #[test]

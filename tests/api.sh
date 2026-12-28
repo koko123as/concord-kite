@@ -48,7 +48,7 @@ exit 0
 EOF
 printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK 已是最新"\n' "$T" > "$D/scripts/geo.sh"
 printf '#!/bin/sh\necho "upgrade.sh $*" >> "%s/calls"\ncase "$1" in check) echo '"'"'{"module":{"current":"r8-fix29","latest":"r8-fix29","new":false},"core":{"current":"v0.1.1+3","latest":"v0.1.1+3","new":false}}'"'"' ;; *) echo "ERROR 网络不可用" ;; esac\n' "$T" > "$D/scripts/upgrade.sh"
-printf '#!/bin/sh\necho "ebpf.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
+printf '#!/bin/sh\necho "ebpf.sh $* caller=$CONCORD_CALLER" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
 printf '#!/bin/sh\necho "updater.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/updater.sh"
 cp "$REPO/files/settings.ini" "$D/settings.ini"
 sed -i "s/^WEB_PORT=.*/WEB_PORT=$PORT/" "$D/settings.ini"
@@ -134,15 +134,16 @@ req() {
   [ "$_ct" = "$(sed -n 2p "$GOLD/$_n.meta")" ] || _f="$_f content-type '$_ct', want '$(sed -n 2p "$GOLD/$_n.meta")'"
   case "$_ct" in
     application/json*)
-      python3 - "$GOLD/$_n.body" "$T/body" "$_ign" > "$T/cmp" 2>&1 <<'PY' || _f="$_f body: $(head -c 400 "$T/cmp")"
+      python3 - "$GOLD/$_n.body" "$T/body" "$_ign" "$NEW_KEYS" > "$T/cmp" 2>&1 <<'PY' || _f="$_f body: $(head -c 400 "$T/cmp")"
 import json, sys
 want, got, ign = sys.argv[1], sys.argv[2], [k for k in sys.argv[3].split(",") if k]
+new = [k for k in sys.argv[4].split(",") if k]
 def load(p):
     with open(p, encoding="utf-8") as f: return json.load(f)
 w, g = load(want), load(got)
 def strip(o):
     if isinstance(o, dict):
-        return {k: ("<present>" if k in ign else strip(v)) for k, v in o.items()}
+        return {k: ("<present>" if k in ign else strip(v)) for k, v in o.items() if k not in new}
     if isinstance(o, list): return [strip(x) for x in o]
     return o
 if strip(w) != strip(g):
@@ -157,6 +158,10 @@ PY
   if [ -z "$_f" ]; then ok "$_n"; else bad "$_n:$_f"; fi
 }
 A=/cgi-bin/api
+# keys concordd added after the shell CGI the goldens were recorded with (additions only): not
+# compared when SERVER=cgi (that CGI is frozen at r8-fix29)
+NEW_KEYS=
+[ "$SERVER" = cgi ] && NEW_KEYS="fake6,FAKE6_PREFER"
 
 # access checks
 H_TOKEN=; req auth-no-token GET "$A?a=status"
@@ -212,6 +217,10 @@ req settings-ua-dollar POST "$A?a=settings" 'SUB_UA=a$b'
 req settings-ua-empty POST "$A?a=settings" "SUB_UA="
 req settings-ifaces POST "$A?a=settings" "HOTSPOT_IFACES=ap+ wl;an"
 req settings-pkgs POST "$A?a=settings" "BYPASS_PACKAGES=com.a com/b"
+if [ "$SERVER" = daemon ]; then   # r8-fix31 keys (the r8-fix29 CGI does not know them)
+  req settings-fake6-prefer-bad POST "$A?a=settings" "FAKE6_PREFER=auto"
+  req settings-fake6-raw POST "$A?a=settings" "FAKE6=fd00::1"
+fi
 req settings-dataplane POST "$A?a=settings" "DATAPLANE=iptables"
 grep -q '^DATAPLANE' "$D/settings.ini" && bad "settings: DATAPLANE written" || ok "settings: DATAPLANE never written"
 req settings-write POST "$A?a=settings" "SUB_UA=test-ua
@@ -229,6 +238,13 @@ cp "$SLEEP_BIN" "$T/bin/concord-fake"; "$T/bin/concord-fake" 300 & FAKE=$!; echo
 req status-running GET "$A?a=status" "" "pid"
 req settings-dp-key POST "$A?a=settings" "BLOCK_IPV6=0"
 check_has "$T/calls" "ebpf.sh up" "settings: data plane key re-applies eBPF while the core runs"
+if [ "$SERVER" = daemon ]; then
+  : > "$T/calls"
+  req settings-fake6-prefer POST "$A?a=settings" "FAKE6_PREFER=ipv6"
+  grep -q '^FAKE6_PREFER="ipv6"$' "$D/settings.ini" && ok "settings: FAKE6_PREFER written" || bad "settings: FAKE6_PREFER not written"
+  check_has "$T/calls" "ebpf.sh up" "settings: FAKE6_PREFER re-applies eBPF (down with the old address, up with the new)"
+  check_has "$T/calls" "caller=concordd api:settings" "settings: scripts get CONCORD_CALLER=api:settings"
+fi
 kill $FAKE; rm -f "$T/core.running" "$D/run/concord.pid"
 req settings-crlf POST "$A?a=settings" "$(printf 'KEEPALIVE_TUNE=0\r\n')"
 grep -q '^KEEPALIVE_TUNE="0"$' "$D/settings.ini" && ok "settings: CRLF body" || bad "settings: CRLF body"

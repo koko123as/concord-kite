@@ -9,6 +9,7 @@
 //! usage: concordd serve | start | stop | status | ctl COMMAND [ARG]
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)
 mod api;
+mod fake6;
 mod http;
 mod settings;
 mod supervisor;
