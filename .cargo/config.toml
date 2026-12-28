@@ -1,0 +1,5 @@
+# `cargo xtask <command>` (run from the repository root): the build / CI orchestration that used to
+# be tools/build-panel.sh, tools/fetch-bins.sh, native/kited/build.sh and
+# native/kited/tools/stackcheck.py. See xtask/src/main.rs.
+[alias]
+xtask = "run --quiet --manifest-path xtask/Cargo.toml --"

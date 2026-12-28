@@ -164,8 +164,11 @@ clients), fragments pass direct.
 
 CI: `.github/workflows/release.yml` job `kited` (artifact `kited-arm64`), packaged into the module
 zip as `files/bin/kited`. Locally: rustup stable + nightly with `rust-src`,
-`rustup target add aarch64-unknown-linux-musl`, `bpf-linker`, then `./build.sh`. `cargo test`
-(with `KITED_BPF_OBJ` pointing at the built object) runs the unit tests.
+`rustup target add aarch64-unknown-linux-musl`, `bpf-linker`, then `cargo xtask build-kited` from the
+repository root (`xtask/src/kited.rs`; `TARGET`, `BPF_TARGET_DIR` as before). `cargo test` (with
+`KITED_BPF_OBJ` pointing at the built object) runs the unit tests; `cargo xtask stackcheck
+native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs` checks the object for reads of
+unwritten stack bytes (Linux < 6.3 rejects them).
 
 Layout: `ebpf/` kernel programs (aya-ebpf, own workspace, `bpfel-unknown-none`), `common/` shared
 map types, `src/` loader/CLI (aya): `main.rs` entry, logging, JSON and exit codes, `args.rs` options, `runner.rs` `up` and its event loop, `state.rs` cleanup / `down`, `probe.rs` `status` / `probe`, `steer.rs` load/attach/verify,

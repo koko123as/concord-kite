@@ -21,7 +21,7 @@ fn panel_e2e() {
     let required = std::env::var("REQUIRE_PANEL").as_deref() == Ok("1");
     let playwright = have("python3") && run(Command::new("python3").args(["-c", "import playwright"])).rc == 0;
     let missing = if !ui.join("index.html").is_file() {
-        Some("files/run/ui/index.html missing: build the panel first (sh tools/build-panel.sh)")
+        Some("files/run/ui/index.html missing: build the panel first (cargo xtask build-panel)")
     } else if !have("node") || !have("curl") {
         Some("node and curl are needed")
     } else if !playwright {
