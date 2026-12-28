@@ -7,41 +7,43 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/tests/helpers.sh"
 UI=$REPO/files/run/ui
 
-# panel bundle: the data plane selector is gone (eBPF is the only data plane since r8-fix29)
+# ---- web panel: source in panel/, built by tools/build-panel.sh into files/run/ui (not committed)
+PANEL=$REPO/panel
+if git -C "$REPO" ls-files --error-unmatch files/run/ui > /dev/null 2>&1 || [ -n "$(git -C "$REPO" ls-files files/run/ui)" ]; then bad "files/run/ui is committed (build output)"; else ok "files/run/ui not committed"; fi
+[ -f "$PANEL/package-lock.json" ] && ok "panel: package-lock.json committed" || bad "panel: no package-lock.json"
+if grep -E '"[~^><=*]|"latest"' "$PANEL/package.json" | grep -qvE '"(node|name|version|type|description|private)"'; then bad "panel: a dependency version is not pinned exactly"; else ok "panel: dependency versions pinned"; fi
+# the data plane is eBPF only: no selector, no iptables data plane option anywhere in the panel
 for pat in 'DATAPLANE' 'iptables（默认）' 'eBPF（实验）' '只接管本机 IPv4' 'eBPF 模式下这些设置不生效'; do
-  if grep -rqF -- "$pat" "$UI"; then bad "panel bundle still contains '$pat'"; else ok "panel bundle: no '$pat'"; fi
+  if grep -rqF -- "$pat" "$PANEL/src" "$PANEL/index.html"; then bad "panel source contains '$pat'"; else ok "panel source: no '$pat'"; fi
 done
-grep -qF 'disabled:!0' "$UI"/assets/index-*.js 2>/dev/null && grep -o '.\{80\}disabled:!0' "$UI"/assets/index-*.js | grep -qi 'toggle' \
-  && bad "panel bundle: a settings toggle is hard-disabled" || ok "panel bundle: no settings toggle hard-disabled"
-# panel bundle: every JS file parses (a hand patch of the compiled bundle broke the whole panel in
-# r8-fix30). node is required in CI (REQUIRE_NODE=1); elsewhere the check is skipped without it
-if command -v node > /dev/null 2>&1; then
-  _js_bad=0
-  for f in "$UI"/assets/*.js "$UI"/sw.js "$UI"/registerSW.js "$UI"/workbox-*.js; do
-    [ -f "$f" ] || continue
-    node --check --input-type=module < "$f" > /dev/null 2>&1 || node --check --input-type=commonjs < "$f" > /dev/null 2>&1 || { echo "  syntax error: ${f#"$REPO"/}"; _js_bad=1; }
+grep -rqi 'iptables' "$PANEL/src" && bad "panel source mentions iptables" || ok "panel source: no iptables option"
+if [ -f "$UI/index.html" ]; then
+  for pat in 'DATAPLANE=' 'iptables（默认）' 'eBPF（实验）'; do
+    if grep -rqF -- "$pat" "$UI"; then bad "built panel contains '$pat'"; else ok "built panel: no '$pat'"; fi
   done
-  [ "$_js_bad" = 0 ] && ok "panel bundle: every JS file parses" || bad "panel bundle: JS syntax error"
-elif [ "${REQUIRE_NODE:-0}" = 1 ]; then bad "node missing: panel JS syntax check is required"
-else skip "node missing: panel JS syntax check"; fi
-# every precached file exists with the recorded revision, index.html points at existing assets
-if command -v python3 > /dev/null 2>&1; then
-  if python3 - "$UI" <<'PY'
-import re, hashlib, os, sys
-os.chdir(sys.argv[1]); s = open("sw.js", encoding="utf-8").read(); bad = 0
-for url, rev in re.findall(r'\{url:"([^"]+)",revision:"?([0-9a-f]+|null)"?\}', s):
-    if not os.path.exists(url): print("missing", url); bad = 1; continue
-    if rev != "null" and hashlib.md5(open(url, "rb").read()).hexdigest() != rev: print("stale revision", url); bad = 1
-for ref in re.findall(r'src="\./(assets/[^"]+)"', open("index.html", encoding="utf-8").read()):
-    if not os.path.exists(ref): print("index.html references missing", ref); bad = 1
-for f in os.listdir("assets"):
-    if f.endswith(".js"):
-        for ref in re.findall(r'(?:from|import\()\s*["`\x27]\./([A-Za-z0-9_.-]+\.js)', open("assets/" + f, encoding="utf-8").read()):
-            if not os.path.exists("assets/" + ref): print(f, "imports missing", ref); bad = 1
-sys.exit(bad)
-PY
-  then ok "panel: service worker precache and imports consistent"; else bad "panel: precache / imports inconsistent"; fi
-else skip "python3 missing: precache check"; fi
+  # every JS file parses (a hand patch of the old compiled bundle broke the whole panel in
+  # r8-fix30). node is required in CI (REQUIRE_NODE=1); elsewhere the check is skipped without it
+  if command -v node > /dev/null 2>&1; then
+    _js_bad=0
+    for f in "$UI"/assets/*.js "$UI"/sw.js; do
+      [ -f "$f" ] || continue
+      node --check --input-type=module < "$f" > /dev/null 2>&1 || node --check --input-type=commonjs < "$f" > /dev/null 2>&1 || { echo "  syntax error: ${f#"$REPO"/}"; _js_bad=1; }
+    done
+    [ "$_js_bad" = 0 ] && ok "built panel: every JS file parses" || bad "built panel: JS syntax error"
+  elif [ "${REQUIRE_NODE:-0}" = 1 ]; then bad "node missing: panel JS syntax check is required"
+  else skip "node missing: panel JS syntax check"; fi
+  # index.html points at files that exist; no leftover of the old panel (zashboard)
+  _miss=
+  for ref in $(sed -n 's/.*\(src\|href\)="\.\/\([^"]*\)".*/\2/p' "$UI/index.html" | tr ' ' '\n'); do [ -f "$UI/$ref" ] || _miss="$_miss $ref"; done
+  [ -z "$_miss" ] && ok "built panel: index.html references exist" || bad "built panel: index.html references missing:$_miss"
+  grep -q 'assets/index-[A-Za-z0-9_-]*\.js' "$UI/index.html" && ok "built panel: hashed entry script" || bad "built panel: no hashed entry script in index.html"
+  for old in registerSW.js manifest.webmanifest THIRD_PARTY_NOTICES.md; do [ -e "$UI/$old" ] && bad "built panel: old panel file $old" || ok "built panel: no $old"; done
+  ls "$UI"/workbox-*.js > /dev/null 2>&1 && bad "built panel: old workbox file" || ok "built panel: no workbox"
+  # old installs: the zashboard service worker is replaced by one that clears caches and unregisters
+  grep -q 'unregister()' "$UI/sw.js" 2>/dev/null && grep -q 'caches.delete' "$UI/sw.js" && ok "built panel: sw.js removes the old service worker" || bad "built panel: sw.js missing or not the cleanup worker"
+  _kb=$(du -sk "$UI" | cut -f1); [ "$_kb" -lt 600 ] && ok "built panel: ${_kb} KB" || bad "built panel: ${_kb} KB (over 600 KB)"
+elif [ "${REQUIRE_PANEL:-0}" = 1 ]; then bad "files/run/ui/index.html missing: the panel was not built (tools/build-panel.sh)"
+else skip "files/run/ui not built (sh tools/build-panel.sh)"; fi
 # third-party binaries: pinned in tools/bins.lock, not committed; the core version matches concord.tag
 tag=$(cat "$REPO/files/bin/concord.tag")
 v=$(echo "$tag" | sed 's/^v//; s/+/./g')

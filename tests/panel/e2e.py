@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""Drives the panel in headless Chromium against concordd + the mock controller (tests/panel-e2e.sh
+sets the environment). Prints `ok ...` / `FAIL ...` lines; exits non-zero on any failure."""
+import json
+import os
+import re
+import sys
+import time
+
+from playwright.sync_api import sync_playwright
+
+PORT = os.environ["WEB_PORT"]
+TOKEN = os.environ["TOKEN"]
+DATA = os.environ["DATA"]
+CALLS = os.environ["CALLS"]
+CTL_CALLS = os.environ["CTL_CALLS"]
+SHOTS = os.environ.get("SHOTS", "")
+BASE = f"http://127.0.0.1:{PORT}/"
+
+failures = 0
+
+
+def ok(m):
+    print("ok   " + m, flush=True)
+
+
+def fail(m):
+    global failures
+    failures += 1
+    print("FAIL " + m, flush=True)
+
+
+def check(cond, m):
+    (ok if cond else fail)(m)
+    return cond
+
+
+def wait_for(fn, timeout=12.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return False
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def ini(key):
+    m = re.search(rf'^{key}="?([^"\n]*)"?$', read(os.path.join(DATA, "settings.ini")), re.M)
+    return m.group(1) if m else None
+
+
+def calls_has(s):
+    return s in read(CALLS)
+
+
+def ctl(pred):
+    for line in read(CTL_CALLS).splitlines():
+        try:
+            if pred(json.loads(line)):
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def profile_dirs():
+    root = os.path.join(DATA, "profiles")
+    return [d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]
+
+
+def main():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, color_scheme="light")
+        page = ctx.new_page()
+        console_errors, bad_responses, failed_requests = [], [], []
+        expected = {"wrong-token": 0}
+
+        def on_console(msg):
+            if msg.type == "error":
+                console_errors.append(msg.text)
+
+        no_content = set()
+
+        def on_response(r):
+            if r.status == 204:
+                no_content.add((r.request.method, r.url))
+            if r.status < 400:
+                return
+            u = r.url
+            if "/cgi-bin/api?a=status" in u and r.status == 401 and r.request.headers.get("x-token") == "wrong-token":
+                expected["wrong-token"] += 1
+                return
+            # the API's documented "this app has no icon" answer
+            if "/cgi-bin/api?a=appicon" in u and r.status == 404:
+                return
+            bad_responses.append(f"{r.status} {r.request.method} {u}")
+
+        page.on("console", on_console)
+        page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
+        page.on("response", on_response)
+        page.on("requestfailed", lambda r: failed_requests.append((r.method, r.url, r.failure)))
+        # the exit-IP lookup goes to the internet on a phone; answer it here
+        page.route("https://ipinfo.io/**", lambda route: route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=json.dumps({"ip": "203.0.113.42", "country": "JP", "city": "Tokyo", "org": "AS64500 Example Broadband"})))
+
+        def shot(name, full=False):
+            if SHOTS:
+                os.makedirs(SHOTS, exist_ok=True)
+                page.wait_for_timeout(350)
+                page.screenshot(path=os.path.join(SHOTS, f"{name}.png"), full_page=full)
+
+        def banner(text, timeout=12000):
+            try:
+                page.locator(".banner", has_text=text).first.wait_for(timeout=timeout)
+                return True
+            except Exception:
+                return False
+
+        def idle():
+            page.wait_for_function("!document.documentElement.dataset.busy", timeout=30000)
+            page.wait_for_timeout(150)
+
+        def tab(label):
+            page.locator(".dock-item", has_text=label).click()
+            page.wait_for_timeout(250)
+
+        def open_tool(title):
+            tab("工具")
+            page.locator(".row", has_text=re.compile("^" + re.escape(title))).first.click()
+            page.wait_for_timeout(300)
+
+        def back():
+            page.locator(".bar-btn[aria-label='返回']").click()
+            page.wait_for_timeout(250)
+
+        def row(title):
+            return page.locator(".row", has=page.locator(".row-title", has_text=re.compile("^" + re.escape(title) + "$"))).first
+
+        # ------------------------------------------------------------ login
+        page.goto(BASE)
+        page.locator("input[name=token]").wait_for()
+        shot("00-login")
+        page.fill("input[name=token]", "wrong-token")
+        page.get_by_role("button", name="登录").click()
+        check(page.locator(".field-hint", has_text="密码不对").first.is_visible() or page.wait_for_selector("text=密码不对", timeout=5000) is not None, "login: wrong password refused")
+        page.fill("input[name=token]", TOKEN)
+        page.get_by_role("button", name="登录").click()
+        check(page.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None, "login: right password opens the dashboard")
+        check(page.evaluate("localStorage.getItem('concord/token')") == TOKEN, "login: token kept in localStorage concord/token")
+
+        # token in the URL (concord.sh panel)
+        page.evaluate("localStorage.clear()")
+        page.goto(BASE + "#/?token=" + TOKEN)
+        page.wait_for_selector(".bar-title >> text=仪表盘")
+        check(page.evaluate("localStorage.getItem('concord/token')") == TOKEN and "token" not in page.url, "login: #/?token= signs in and leaves the URL")
+
+        # ------------------------------------------------------------ status + start
+        page.wait_for_selector(".status-card >> text=未运行")
+        ok("status: stopped core shown")
+        shot("01-dashboard-stopped")
+        page.locator(".power").click()
+        check(banner("已启动"), "core: start")
+        check(wait_for(lambda: page.locator(".status-card >> text=运行中").count() > 0), "status: running after start")
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "WS" and c.get("p") == "/traffic")), "streams: traffic websocket opened")
+        check(wait_for(lambda: page.locator(".speed-block .figure").first.inner_text().strip() not in ("0B/s", "0\nB/s", "0")), "dashboard: live upload speed shown")
+        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.42").count() > 0), "dashboard: exit IP card")
+        check(wait_for(lambda: page.locator(".mini-row", has_text="PROXY").count() > 0), "dashboard: proxy groups card")
+        page.wait_for_timeout(1500)
+        shot("02-dashboard")
+        shot("02b-dashboard-full", full=True)
+
+        # outbound mode
+        page.locator(".seg", has_text="全局").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and c.get("p") == "/configs" and (c.get("b") or {}).get("mode") == "global")), "mode: PATCH /configs global")
+        page.locator(".seg", has_text="规则").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule")
+
+        # ------------------------------------------------------------ proxies
+        tab("代理")
+        page.wait_for_selector(".group-head >> text=PROXY")
+        shot("03-proxies-folded")
+        page.locator(".group-head", has_text="PROXY").first.click()
+        page.wait_for_selector(".proxy-card >> text=JP-02")
+        page.locator(".proxy-card", has_text="JP-02").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/proxies/PROXY" and (c.get("b") or {}).get("name") == "JP-02")), "proxies: select node (PUT /proxies/PROXY)")
+        check(wait_for(lambda: "selected" in (page.locator(".proxy-card", has_text="JP-02").get_attribute("class") or "")), "proxies: selection shown")
+        page.locator(".group-head", has_text="PROXY").first.locator("[aria-label='延迟测试']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/group/PROXY/delay")), "proxies: group delay test")
+        check(wait_for(lambda: page.locator(".proxy-card", has_text="JP-02").locator(".delay.bad").count() > 0), "proxies: timeout shown for a node without delay")
+        page.locator(".proxy-card", has_text="HK 01").locator(".delay").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/proxies/HK 01/delay")), "proxies: single node delay test")
+        check(wait_for(lambda: page.locator(".proxy-card", has_text="HK 01").locator(".delay", has_text="88 ms").count() > 0), "proxies: delay value shown")
+        page.locator(".proxy-card", has_text="US 03").click()
+        page.wait_for_timeout(400)
+        shot("04-proxies")
+        page.locator(".bar-btn[aria-label='代理集合']").click()
+        page.wait_for_selector(".row >> text=sub1")
+        page.locator(".row", has_text="sub1").locator("[aria-label='测试']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/providers/proxies/sub1/healthcheck")), "providers: health check")
+        page.locator(".row", has_text="sub1").locator("[aria-label='更新']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/proxies/sub1")), "providers: update")
+        shot("05-providers")
+        back()
+
+        # ------------------------------------------------------------ profiles
+        tab("配置")
+        page.wait_for_selector(".profile-item >> text=机场 A")
+        shot("06-profiles")
+        page.locator(".bar-btn[aria-label='添加配置']").click()
+        page.locator(".sheet input").nth(0).fill("E2E")
+        page.locator(".sheet input").nth(1).fill(f"http://127.0.0.1:{int(PORT) + 10000}/sub.yaml")
+        shot("07-profile-add")
+        page.locator(".sheet .btn", has_text="保存").click()
+        check(banner(re.compile("热重载|已添加")), "profiles: add by URL (profile_add, real download)")
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/sub.yaml")), "profiles: subscription downloaded")
+        page.wait_for_selector(".profile-item >> text=E2E")
+        # add pasted YAML
+        page.locator(".bar-btn[aria-label='添加配置']").click()
+        page.locator(".sheet .seg", has_text="文件").click()
+        page.locator(".sheet input").nth(0).fill("Pasted")
+        page.locator(".sheet textarea").fill(read(os.path.join(DATA, "profiles/pa/config.yaml")))
+        page.locator(".sheet .seg", has_text="仅节点").click()
+        page.locator(".sheet .btn", has_text="保存").click()
+        check(wait_for(lambda: page.locator(".profile-item", has_text="Pasted").count() > 0), "profiles: add pasted YAML (nodes mode)")
+        idle()
+        # select
+        page.locator(".profile-item", has_text="E2E").click()
+        check(wait_for(lambda: "selected" in (page.locator(".profile-item", has_text="E2E").get_attribute("class") or "")), "profiles: select (profile_select)")
+        idle()
+        # edit
+        page.locator(".profile-item", has_text="E2E").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="编辑").click()
+        page.wait_for_selector(".sheet .field-input")
+        page.wait_for_timeout(500)
+        page.locator(".sheet input").nth(0).fill("E2E-2")
+        page.locator(".sheet input").nth(2).fill("12")
+        shot("08-profile-edit")
+        page.locator(".sheet .btn", has_text="保存").click()
+        check(wait_for(lambda: page.locator(".profile-item", has_text="E2E-2").count() > 0), "profiles: edit name (profile_set)")
+        pid = [d for d in profile_dirs() if "name=E2E-2" in read(os.path.join(DATA, "profiles", d, "meta"))]
+        check(bool(pid) and "interval=12" in read(os.path.join(DATA, "profiles", pid[0], "meta")), "profiles: edit interval round-trips")
+        idle()
+        # sync
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="同步").click()
+        check(banner(re.compile("热重载|已更新")), "profiles: sync (profile_update)")
+        idle()
+        # update all
+        page.locator(".bar-btn[aria-label='全部更新']").click()
+        check(banner(re.compile("热重载|已全部更新")), "profiles: update all")
+        idle()
+        # rules (raw edit + list)
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="自定义规则").click()
+        page.wait_for_selector(".bar-title >> text=自定义规则")
+        page.locator(".bar-btn[aria-label='编辑文本']").click()
+        page.locator("textarea").fill("DOMAIN-SUFFIX,e2e.example,DIRECT\nMATCH,PROXY")
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: page.locator(".row", has_text="e2e.example").count() > 0), "profiles: custom rules saved")
+        check("DOMAIN-SUFFIX,e2e.example,DIRECT" in read(os.path.join(DATA, "profiles", pid[0], "rules")), "profiles: rules file written")
+        shot("09-rules")
+        back()
+        # script
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="脚本").click()
+        page.wait_for_selector("textarea")
+        page.locator("textarea").fill("const main = (c) => c")
+        page.locator(".bar-btn[aria-label='保存']").click()
+        check(wait_for(lambda: "const main" in read(os.path.join(DATA, "profiles", pid[0], "script.js"))), "profiles: script saved")
+        back()
+        # yaml (view for URL profiles, edit for pasted)
+        page.locator(".profile-item", has_text="Pasted").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="编辑配置文件").click()
+        page.wait_for_selector("textarea")
+        txt = page.locator("textarea").input_value()
+        page.locator("textarea").fill(txt + "\n# e2e edit\n")
+        page.locator(".bar-btn[aria-label='保存']").click()
+        pasted = [d for d in profile_dirs() if "name=Pasted" in read(os.path.join(DATA, "profiles", d, "meta"))]
+        check(bool(pasted) and wait_for(lambda: "# e2e edit" in read(os.path.join(DATA, "profiles", pasted[0], "config.yaml"))), "profiles: YAML edited (profile_yaml)")
+        back()
+        # revisions
+        page.locator(".bar-btn[aria-label='修订记录']").click()
+        page.wait_for_selector(".row-title >> text=/\\d\\d-\\d\\d \\d\\d:\\d\\d/")
+        shot("10-revisions")
+        page.locator(".row").nth(1).click()
+        page.locator(".dialog .btn", has_text="回滚").click()
+        check(wait_for(lambda: calls_has("concord.sh rollback")), "profiles: rollback (revisions POST)")
+        back()
+        # delete
+        page.locator(".profile-item", has_text="Pasted").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="删除").click()
+        page.locator(".dialog .btn", has_text="删除").click()
+        check(wait_for(lambda: page.locator(".profile-item", has_text="Pasted").count() == 0), "profiles: delete (profile_delete)")
+        idle()
+        shot("06b-profiles")
+
+        # ------------------------------------------------------------ tools: requests / rules / resources / logs
+        tab("工具")
+        shot("11-tools")
+        shot("11b-tools-full", full=True)
+        open_tool("请求")
+        page.wait_for_selector(".conn >> text=host1.example.com")
+        shot("12-requests")
+        page.locator(".conn", has_text="host1.example.com").locator("[aria-label='关闭连接']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "DELETE" and c.get("p") == "/connections/c1")), "requests: close one connection")
+        page.locator(".conn", has_text="host2.example.com").click()
+        page.wait_for_selector(".sheet >> text=连接详情")
+        shot("12b-request-detail")
+        page.locator(".sheet .bar-btn[aria-label='关闭']").click()
+        page.locator(".bar-btn[aria-label='关闭全部']").click()
+        page.locator(".dialog .btn", has_text="关闭").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "DELETE" and c.get("p") == "/connections")), "requests: close all")
+        back()
+        open_tool("规则")
+        check(wait_for(lambda: page.locator(".row", has_text="example.com").count() > 0), "rules: core rules listed (/rules)")
+        back()
+        open_tool("资源")
+        page.wait_for_selector(".row >> text=Country.mmdb")
+        shot("13-resources")
+        page.locator(".btn", has_text="全部更新").click()
+        check(banner("Geo 数据已更新"), "resources: geo update (geo_update)")
+        page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
+        back()
+        open_tool("日志")
+        check(wait_for(lambda: page.locator(".log-item").count() > 0), "logs: core log websocket")
+        page.locator(".seg", has_text="debug").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "WS" and c.get("p") == "/logs" and "level=debug" in c.get("q", ""))), "logs: level change reconnects")
+        shot("14-logs")
+        back()
+
+        # ------------------------------------------------------------ settings round trips
+        def toggle(page_title, title, key):
+            before = ini(key)
+            row(title).click()
+            want = "0" if before == "1" else "1"
+            good = wait_for(lambda: ini(key) == want)
+            idle()
+            sw = row(title).locator(".switch")
+            ui_on = "on" in (sw.get_attribute("class") or "")
+            check(good and ui_on == (want == "1"), f"settings: {page_title} / {title} ({key} {before} -> {want})")
+
+        def text_setting(page_title, title, key, value):
+            row(title).click()
+            page.locator(".dialog input, .dialog textarea").first.fill(value)
+            page.locator(".dialog .btn", has_text="确定").click()
+            check(wait_for(lambda: ini(key) == value), f"settings: {page_title} / {title} ({key}={value})")
+            idle()
+
+        open_tool("网络")
+        shot("15-network")
+        n0 = read(CALLS).count("ebpf.sh up")
+        toggle("网络", "代理热点 / USB 共享", "PROXY_HOTSPOT")
+        check(read(CALLS).count("ebpf.sh up") > n0, "settings: data plane re-applied after a dp key")
+        text_setting("网络", "共享网卡", "HOTSPOT_IFACES", "ap+ rndis+")
+        toggle("网络", "IPv6 透明代理", "IPV6_TPROXY")
+        check(calls_has("concord.sh restart"), "settings: IPV6_TPROXY restarts the core")
+        toggle("网络", "虚拟 IPv6", "IPV6_FAKE")
+        toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
+        text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
+        back()
+        open_tool("DNS")
+        toggle("DNS", "接管 DNS", "DNS_HIJACK")
+        toggle("DNS", "使用订阅的 DNS", "SUB_DNS")
+        shot("16-dns")
+        back()
+        open_tool("覆写")
+        shot("17-override")
+        row("日志等级").click()
+        page.locator(".sheet .row", has_text="debug").click()
+        check(wait_for(lambda: "LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 日志等级 (options LOG_LEVEL)")
+        idle()
+        row("IPv6").click()
+        check(wait_for(lambda: "IPV6=1" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / IPv6 (options IPV6)")
+        idle()
+        row("域名嗅探").click()
+        check(wait_for(lambda: "SNIFFER=0" in read(os.path.join(DATA, "override/options"))), "settings: 覆写 / 域名嗅探 (options SNIFFER)")
+        idle()
+        check("LOG_LEVEL=debug" in read(os.path.join(DATA, "override/options")), "settings: options keep the other values")
+        toggle("覆写", "健康检查优化", "HEALTH_TUNE")
+        text_setting("覆写", "最短检查间隔", "HEALTH_MIN_INTERVAL", "3600")
+        toggle("覆写", "保活优化", "KEEPALIVE_TUNE")
+        toggle("覆写", "跳过无效节点", "SKIP_BAD_NODES")
+        back()
+        open_tool("常规")
+        shot("18-general")
+        toggle("常规", "开机自启", "AUTO_START")
+        toggle("常规", "面板后台开机自启", "WEB_AUTO_START")
+        toggle("常规", "核心守护", "WATCHDOG")
+        text_setting("常规", "User-Agent", "SUB_UA", "clash.meta e2e")
+        toggle("常规", "校验证书", "SUB_TLS_VERIFY")
+        back()
+        open_tool("更新")
+        toggle("更新", "自动更新订阅", "SUB_AUTO_UPDATE")
+        toggle("更新", "自动更新 Geo 数据", "GEO_AUTO_UPDATE")
+        text_setting("更新", "Geo 更新间隔", "GEO_UPDATE_HOURS", "48")
+        page.locator(".btn", has_text="检查更新").click()
+        check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
+        page.locator(".row", has_text="模块").locator(".btn", has_text="升级").click()
+        page.locator(".dialog .btn", has_text="升级").click()
+        check(wait_for(lambda: calls_has("upgrade.sh module")), "update: module upgrade (update op=module)")
+        idle()
+        shot("19-update")
+        back()
+
+        # the settings API agrees with settings.ini (nothing sent that it would refuse)
+        s = page.evaluate("fetch('/cgi-bin/api?a=settings',{headers:{'X-Token':localStorage.getItem('concord/token')}}).then(r=>r.json())")
+        check(s["editable"]["SUB_UA"] == "clash.meta e2e" and s["editable"]["GEO_UPDATE_HOURS"] == "48", "settings: GET settings returns the saved values")
+        check(not re.search(r"^DATAPLANE=", read(os.path.join(DATA, "settings.ini")), re.M), "settings: no DATAPLANE written")
+
+        # ------------------------------------------------------------ access control
+        open_tool("访问控制")
+        page.wait_for_selector(".row >> text=com.example.chat")
+        page.locator(".seg", has_text="白名单模式").click()
+        page.locator(".row", has_text="com.example.chat").click()
+        shot("20-access")
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: ini("APP_MODE") == "proxy" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: whitelist mode + package saved")
+        idle()
+        page.locator(".seg", has_text="黑名单模式").click()
+        page.locator(".row", has_text="com.example.video").click()
+        page.locator(".save-bar .btn", has_text="保存").click()
+        check(wait_for(lambda: ini("APP_MODE") == "bypass" and ini("BYPASS_PACKAGES") == "com.example.video" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: blacklist saved, whitelist kept")
+        idle()
+        check(wait_for(lambda: page.locator("img.app-icon[src^='blob:']").count() > 0), "access: app icon loaded (appicon)")
+        back()
+
+        # ------------------------------------------------------------ diag / module logs / about
+        open_tool("诊断")
+        row("运行诊断").click()
+        check(wait_for(lambda: page.locator(".pre", has_text="diag report").count() > 0), "diag: report shown (diag)")
+        shot("21-diag")
+        back()
+        open_tool("模块日志")
+        check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
+        page.locator(".seg", has_text="核心").click()
+        check(wait_for(lambda: page.locator(".pre", has_text="core line 1").count() > 0), "module logs: core log file")
+        page.locator(".seg", has_text="面板").click()
+        page.wait_for_timeout(600)
+        back()
+        open_tool("关于")
+        page.wait_for_selector("text=TPROXY_PORT")
+        shot("22-about")
+        n = read(CALLS).count("concord.sh restart")
+        row("重启核心").click()
+        check(wait_for(lambda: read(CALLS).count("concord.sh restart") > n), "about: restart core (core op=restart)")
+        idle()
+        row("重新生成并应用配置").click()
+        check(wait_for(lambda: page.locator(".banner", has_text="热重载").count() > 0), "about: apply (apply)")
+        idle()
+        back()
+
+        # ------------------------------------------------------------ theme + dark screenshots
+        open_tool("主题")
+        row("深色").click()
+        page.wait_for_timeout(300)
+        check(page.evaluate("document.documentElement.dataset.theme") == "dark", "theme: dark")
+        back()
+        tab("仪表盘")
+        page.wait_for_timeout(1200)
+        shot("30-dark-dashboard")
+        tab("代理")
+        shot("31-dark-proxies")
+        tab("配置")
+        shot("32-dark-profiles")
+        tab("工具")
+        shot("33-dark-tools")
+        open_tool("主题")
+        row("自动").click()
+        back()
+
+        # ------------------------------------------------------------ stop + logout
+        tab("仪表盘")
+        page.locator(".power").click()
+        check(banner("已停止"), "core: stop")
+        check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "status: stopped after stop")
+        page.wait_for_timeout(500)
+        open_tool("退出登录")
+        page.locator(".dialog .btn", has_text="退出").click()
+        check(page.wait_for_selector("input[name=token]", timeout=5000) is not None, "logout: back to the login form")
+
+        # wide layout (sidebar)
+        if SHOTS:
+            page.fill("input[name=token]", TOKEN)
+            page.get_by_role("button", name="登录").click()
+            page.wait_for_selector(".bar-title")
+            page.set_viewport_size({"width": 1280, "height": 860})
+            page.locator(".side-item", has_text="仪表盘").click()
+            page.wait_for_timeout(1200)
+            shot("40-wide-dashboard")
+            page.locator(".side-item", has_text="代理").click()
+            page.wait_for_timeout(600)
+            shot("41-wide-proxies")
+
+        page.wait_for_timeout(500)
+        check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
+        check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
+        # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
+        # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine
+        real_failed = [f"{m} {u} {why}" for m, u, why in failed_requests if not ((m, u) in no_content and "ERR_ABORTED" in str(why))]
+        check(not real_failed, "network: no failed requests" + ("" if not real_failed else ": " + "; ".join(real_failed[:8])))
+        # Chromium also prints each 4xx/5xx response as a console error; those are judged above
+        errs = [e for e in console_errors if not e.startswith("Failed to load resource")]
+        check(not errs, "console: no errors" + ("" if not errs else ": " + " | ".join(errs[:8])))
+        browser.close()
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # a step that timed out
+        fail(f"step failed: {type(e).__name__}: {str(e).splitlines()[0][:300]}")
+        sys.exit(1)
