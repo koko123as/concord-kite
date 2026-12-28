@@ -1,7 +1,20 @@
 # Changelog
 
 ## 未发布
-面板换成仿 FlClash 的新界面，从源码构建。
+面板换成仿 FlClash 的新界面，从源码构建；修复 IPv6 eBPF 程序在 Linux 6.3 以前的内核上被拒绝；假 IPv6 地址可选，双栈网站默认走 IPv4。
+- 修复（kited）：IPv6 透明代理的 eBPF 程序（`kited_egress_{eth,rawip}_u6`、`kited_lo_ingress6`、`kited_dn_{eth,rawip}6`）在 Linux 6.3 以前的内核（GKI 5.10 / 5.15 / 6.1，例如 5.15.119-android13）上被验证器拒绝（`invalid read from stack off -23+0 size 1`），于是 IPv6 透明代理失败、「无 IPv6 网络也走 IPv6」也不生效。原因：IPv6 头解析一次取源 / 目的地址两个值，第一个读取失败的那条路径上 LLVM 仍复制了没写过的栈缓冲区；这条路径实际走不到，但旧内核的验证器证明不了（6.3 起有特权的加载者可以读未初始化的栈，所以新内核不报）。现在每次读取先判断再继续，地址直接读进清零的缓冲区，解析结果不再以带填充字节的枚举传递。新增 `native/kited/tools/stackcheck.py`：对编好的 eBPF 对象做「读栈之前必须先写」的全路径检查（比验证器更严，能复现原来的报错位置），CI 每次构建都跑。
+- kited：程序被验证器拒绝时，完整日志写到 `run/kited/verifier-<程序名>.log`（事件和 kited.log 里仍是截短的，附上文件路径）；截短不再可能切在多字节字符中间。
+- `kited down` 也带上手机时区（之前「stopping pid」那行是 UTC 时间）。
+- 日志：`concord.sh start/stop/restart/apply/reload/rollback` 和 `ebpf.sh up/down` 每次在 service.log 记一行触发者：`CONCORD_CALLER`（concordd 的 `api:<接口>`、`watchdog`、`updater:<任务>`，动作按钮 `action.sh`，开机 `service.sh boot`）和两级父进程（pid、进程名、命令行），没有声明自己的调用方（终端、其他应用或模块）也能看出来。
+- 应用分流名单里没装的应用，每次启动只提示一次（之前 3 次：启动、看守第一次拉起 kited、快速拒绝链各查一次）。
+- 「无 IPv6 网络也走 IPv6」的假地址可选（新设置 `FAKE6_PREFER`，面板「工具 → 网络 → IPv6 优先级」）：
+  - `ipv4`（默认，推荐）：`fd00:c0c0::1`（ULA）。按 RFC 6724 的地址选择，ULA 源地址对全局目的地址比不过 IPv4，所以同时有 IPv4 和 IPv6 的网站走 IPv4；只有 IPv6 的网站（如 ipv6.google.com）仍走虚拟 IPv6 经节点出去。
+  - `ipv6`：`2001:db8:c0c0::1`（文档前缀，地址选择当作全局地址），应用优先 IPv6，即 r8-fix30 的行为。
+  - 高级：`FAKE6` 可以手填自己的假地址（ULA、2001:db8::/32 等非公网地址），优先于 `FAKE6_PREFER`；`::`、`::1`、链路本地、组播、IPv4 映射和真实公网地址（2000::/3 中 2001:db8::/32 以外）会被拒绝并改用 `FAKE6_PREFER` 的地址（面板「未按设置生效」里写明）。kited `--fake6` 也做同样的检查。
+  - 出口只走 IPv6 的 VPS 节点不受影响：核心拿到的是域名（开着嗅探时从 TLS SNI / HTTP Host / QUIC 取得，或 fake-ip DNS），由节点自己解析和连接，应用这边走 IPv4 还是 IPv6 都一样。
+  - 运行中切换：面板保存后重新应用数据面（先按旧地址拆、再按新地址建）。kited 按 state.json 记录的地址删 dummy 网卡和路由；IPv6 快速拒绝链挂在 OUTPUT 上的 `-s <假地址>` 规则按 `run/v6fake.addr` 记录的地址删除，两个内置地址也都清一遍，不会留下旧规则；dummy 网卡上如果残留别的假地址，kited 启动时删掉。
+  - 设置 schema 3：已安装的 `settings.ini` 安装时补上 `FAKE6_PREFER="ipv4"` 和空的 `FAKE6`（带说明），用户自己写的 `FAKE6` 保留；之前开着 `IPV6_FAKE` 的安装，假地址由 2001:db8:c0c0::1 变为 fd00:c0c0::1（迁移日志里写明，想要原来的行为选「优先 IPv6」）。
+  - 面板「网络」页新增「虚拟 IPv6 状态」（开启虚拟 IPv6 时显示）：状态、内核是否支持 dummy 网卡、当前假地址（和设置不一致时提示重新应用后生效）、带假默认路由的网络（路由表和网卡）、`fake6_drop`、`redirected6`。来自状态接口新增的 `fake6` 字段（只增加字段，旧字段不变；计数由 concordd 直接读 kited 固定的统计表）。
 - 面板重写（`panel/`，Preact + Vite + TypeScript，依赖版本锁定在 `package-lock.json`）：外观照 FlClash（默认朱红配色、页面 / 卡片 / 色块分层、大圆角、分组列表、底部悬浮导航；宽屏用侧边栏；跟随系统深浅色，可在「工具 → 主题」固定），页面：仪表盘（状态 / 启停、网络速度、出站模式、当前配置、策略组、内存、连接）、代理（策略组折叠列表、选择节点、延迟测试、代理集合）、配置（添加 URL / 文件、切换、编辑、同步、自定义规则、脚本、配置文件、修订记录回滚、删除）、工具（请求、规则、资源、日志；内核：网络、DNS、访问控制、覆写；设置：主题、常规、更新；其他：诊断、模块日志、关于）。模块原有的设置项都在，数据面固定 eBPF，没有任何 iptables 数据面选项。
 - 删除编译好的 zashboard 面板包（5.2 MB，含背景图、地球、字体）；新面板约 120 KB。`files/run/ui` 不再提交，CI 用固定版本的 Node 构建（`tools/build-panel.sh`），打进模块 zip。
 - 旧面板的离线缓存：新面板带一个只做清理的 `sw.js`（清空缓存、注销自己、刷新页面），页面加载时也会注销旧的 service worker。
