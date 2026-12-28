@@ -15,6 +15,7 @@ DATA = os.environ["DATA"]
 CALLS = os.environ["CALLS"]
 CTL_CALLS = os.environ["CTL_CALLS"]
 SHOTS = os.environ.get("SHOTS", "")
+FLAGS = os.environ.get("FLAGS", "")  # flag files that make concord.sh diag / stop, upgrade.sh check hang
 BASE = f"http://127.0.0.1:{PORT}/"
 
 failures = 0
@@ -74,6 +75,14 @@ def ctl(pred):
     return False
 
 
+def flag(name, on=True):
+    p = os.path.join(FLAGS, name)
+    if on:
+        open(p, "w").close()
+    elif os.path.exists(p):
+        os.remove(p)
+
+
 def profile_dirs():
     root = os.path.join(DATA, "profiles")
     return [d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]
@@ -85,7 +94,7 @@ def main():
         ctx = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, color_scheme="light")
         page = ctx.new_page()
         console_errors, bad_responses, failed_requests = [], [], []
-        expected = {"wrong-token": 0}
+        expected = {"wrong-token": 0, "504": []}
 
         def on_console(msg):
             if msg.type == "error":
@@ -102,8 +111,12 @@ def main():
             if "/cgi-bin/api?a=status" in u and r.status == 401 and r.request.headers.get("x-token") == "wrong-token":
                 expected["wrong-token"] += 1
                 return
-            # the API's documented "this app has no icon" answer
-            if "/cgi-bin/api?a=appicon" in u and r.status == 404:
+            # the API's documented "this app / group has no icon" answer
+            if ("/cgi-bin/api?a=appicon" in u or "/cgi-bin/api?a=groupicon" in u) and r.status == 404:
+                return
+            # the time limit answers the hung-action tests provoke on purpose (counted below)
+            if r.status == 504 and re.search(r"a=(diag|update|core)\b", u):
+                expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
 
@@ -189,6 +202,12 @@ def main():
         # ------------------------------------------------------------ proxies
         tab("代理")
         page.wait_for_selector(".group-head >> text=PROXY")
+        # proxy-group icons: PROXY's icon loads (through concordd, same origin), AUTO's address
+        # answers 404 -> first letter, GLOBAL has none -> first letter
+        check(wait_for(lambda: page.evaluate("""() => { const i = [...document.querySelectorAll('.group-head')].find(h => h.textContent.includes('PROXY') && !h.textContent.includes('GLOBAL'))?.querySelector('img.group-icon');
+            return !!i && i.src.startsWith('blob:') && i.complete && i.naturalWidth > 0 }""")), "proxies: group icon shown (icon: from /proxies, via groupicon)")
+        check(wait_for(lambda: ctl(lambda c: c.get("p") == "/icons/proxy.png")), "proxies: group icon fetched by the module, not the browser")
+        check(wait_for(lambda: page.locator(".group-head", has_text="AUTO").locator(".mono-tile").count() == 1 and ctl(lambda c: c.get("p") == "/icons/missing.png")), "proxies: icon that cannot load -> first letter")
         shot("03-proxies-folded")
         page.locator(".group-head", has_text="PROXY").first.click()
         page.wait_for_selector(".proxy-card >> text=JP-02")
@@ -463,15 +482,86 @@ def main():
         page.locator(".save-bar .btn", has_text="保存").click()
         check(wait_for(lambda: ini("APP_MODE") == "bypass" and ini("BYPASS_PACKAGES") == "com.example.video" and ini("PROXY_PACKAGES") == "com.example.chat"), "access: blacklist saved, whitelist kept")
         idle()
-        check(wait_for(lambda: page.locator("img.app-icon[src^='blob:']").count() > 0), "access: app icon loaded (appicon)")
+        check(wait_for(lambda: page.locator("img.app-icon[src^='blob:']").count() >= 2), "access: app icons read from the APKs (appicon, no BB, no cache)")
+        row("显示系统应用").click()  # com.android.settings: framework icon only -> placeholder
+        check(wait_for(lambda: page.evaluate("""() => { const r = [...document.querySelectorAll('.row')].filter(x => x.querySelector('.checkbox'));
+            return r.length >= 3 && r.every(x => { const i = x.querySelector('img.app-icon'); const s = i && getComputedStyle(i);
+              return i && i.getAttribute('src') && s.visibility !== 'hidden' && s.display !== 'none' && i.complete && i.naturalWidth > 0 }) }""")), "access: every row has a visible icon or the placeholder")
+        check(page.locator(".row-title", has_text="聊天").count() > 0, "access: app label from the APK shown (聊天)")
+        shot("20b-access-icons")
         back()
 
         # ------------------------------------------------------------ diag / module logs / about
+        # ------------------------------------------------------------ hung actions (r8-fix31 on the phone:
+        # a diagnosis that never ended kept every button grey and the save button dead)
         open_tool("诊断")
+        flag("diag.hang")
         row("运行诊断").click()
-        check(wait_for(lambda: page.locator(".pre", has_text="diag report").count() > 0), "diag: report shown (diag)")
+        check(wait_for(lambda: page.locator(".row-title", has_text="正在诊断…").count() > 0, 5), "hung: diagnosis running")
+        back()
+        # another page's form saves meanwhile: interval 0, full -> nodes, a long URL
+        tab("配置")
+        page.locator(".profile-item", has_text="E2E-2").locator("[aria-label='更多']").click()
+        page.locator(".sheet .row", has_text="编辑").click()
+        page.wait_for_selector(".sheet .field-input")
+        check(wait_for(lambda: page.locator(".sheet input").nth(1).input_value().startswith("http"), 8), "edit: current URL loaded (profile_get)")
+        save_btn = page.locator(".sheet .btn", has_text="保存")
+        check(save_btn.is_disabled(), "edit: save disabled while nothing changed")
+        page.locator(".sheet input").nth(0).fill("")
+        check(page.locator(".sheet .field-hint, .sheet .field-error", has_text="名称不能为空").count() > 0 and save_btn.is_disabled(), "edit: empty name shown as an error, save disabled")
+        long_url = f"http://127.0.0.1:{int(PORT) + 10000}/sub.yaml?token=" + "a1b2c3d4" * 80
+        page.locator(".sheet input").nth(0).fill("E2E-3")
+        page.locator(".sheet input").nth(1).fill(long_url)
+        page.locator(".sheet input").nth(2).fill("0")
+        page.locator(".sheet .seg", has_text="仅节点").click()
+        check("正在诊断" in (page.evaluate("document.documentElement.dataset.busy") or "") and save_btn.is_enabled(), "edit: save enabled while a diagnosis hangs")
+        save_btn.click()
+        check(wait_for(lambda: page.locator(".profile-item", has_text="E2E-3").count() > 0, 15), "edit: saved during the hung diagnosis")
+        meta = read(os.path.join(DATA, "profiles", pid[0], "meta"))
+        check(all(k in meta.splitlines() for k in ["name=E2E-3", "interval=0", "interval_user=1", "mode=nodes"]), "edit: meta written (name, interval=0, interval_user, mode)")
+        check(read(os.path.join(DATA, "profiles", pid[0], "url")).strip() == long_url, "edit: long URL written")
+        # the pause button meanwhile
+        tab("仪表盘")
+        n = read(CALLS).count("concord.sh stop")
+        page.locator(".power").click()
+        check(banner("已停止", 15000), "hung: pause works while a diagnosis hangs")
+        check(read(CALLS).count("concord.sh stop") > n, "hung: concord.sh stop really ran")
+        check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "hung: status refreshed from the module")
+        page.locator(".power").click()
+        check(banner("已启动", 15000), "hung: start works while a diagnosis hangs")
+        # the diagnosis ends at its limit with an error and a retry
+        open_tool("诊断")
+        check(wait_for(lambda: page.locator(".op-error", has_text="诊断超时").count() > 0, 40), "hung: diagnosis times out with an error")
+        check("正在诊断" not in (page.evaluate("document.documentElement.dataset.busy") or ""), "hung: busy marker cleared after the timeout")
+        shot("21a-diag-timeout")
+        flag("diag.hang", False)
+        page.locator(".op-retry").click()
+        # the real concord.sh diag: a UDP query that never gets an answer is cut off, the report ends
+        check(wait_for(lambda: page.locator(".pre", has_text="-- 6 raw query").count() > 0 and page.locator(".pre", has_text="-- log").count() > 0, 45), "diag: real report finishes although nc never returns (wd / time limits)")
+        check(page.locator(".pre", has_text="FAIL").count() > 0, "diag: failed probes reported")
         shot("21-diag")
         back()
+        # update check that never answers: error + retry, then it works
+        open_tool("更新")
+        flag("check.hang")
+        page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
+        check(wait_for(lambda: page.locator(".op-error", has_text="检查更新超时").count() > 0, 20), "hung: update check times out with an error")
+        flag("check.hang", False)
+        page.locator(".op-retry").click()
+        check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0, 15), "update: retry after the error works")
+        back()
+        # pause whose script hangs: error + retry on the dashboard, status from the module
+        tab("仪表盘")
+        flag("stop.hang")
+        page.locator(".power").click()
+        check(wait_for(lambda: page.locator(".op-error", has_text="停止核心超时").count() > 0, 20), "hung: pause times out with an error and a retry")
+        check(page.locator(".status-card >> text=运行中").count() > 0 and page.locator(".power").is_enabled(), "hung: still running, button usable again")
+        shot("02c-pause-timeout")
+        flag("stop.hang", False)
+        page.locator(".op-retry").click()
+        check(banner("已停止", 15000), "pause: retry works")
+        page.locator(".power").click()
+        check(banner("已启动", 15000), "core: started again")
         open_tool("模块日志")
         check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
         page.locator(".seg", has_text="核心").click()
@@ -535,6 +625,7 @@ def main():
 
         page.wait_for_timeout(500)
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
+        check(sorted(expected["504"]) == ["core", "diag", "update"], f"network: the provoked time limit answers only ({expected['504']})")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine

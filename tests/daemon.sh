@@ -95,4 +95,136 @@ n=$(grep -c "profiles.sh update pb" "$T/calls"); [ "$n" = 1 ] && ok "updater: fa
 r=$(awk -F= '$1=="retry_at"{print $2}' "$D/profiles/pb/meta"); [ "${r:-0}" -gt "$(date +%s)" ] && ok "updater: retry_at in the future" || bad "retry_at $r"
 n=$(grep -c "geo.sh update" "$T/calls"); [ "$n" -le 1 ] && ok "updater: geo job not repeated ($n)" || bad "geo ran $n times"
 "$B" stop > /dev/null
+
+# ---- time limits: nothing a script does can hold a panel request or the state lock forever
+# (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app icons
+# straight from the APK (no BB, no icon cache: tests/apk/mkapk.py), proxy-group icons
+unset BB 2> /dev/null || true
+python3 "$REPO/tests/apk/mkapk.py" "$T/apk" || bad "mkapk.py"
+mkdir -p "$T/fbin" "$T/www"
+printf 'com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n' > "$T/pk.list"
+{
+  echo '#!/bin/sh'
+  echo "echo \"pm \$*\" >> \"$T/pm.calls\""
+  echo "[ \"\$*\" = 'list packages -f' ] && for a in chat video plain; do echo \"package:$T/apk/\$a.apk=com.example.\$a\"; done"
+  echo 'exit 0'
+} > "$T/fbin/pm"
+chmod 755 "$T/fbin/pm"
+rm -rf "$D/run/icons" "$D/run/icons.stamp" "$D/run/pkgapks"
+cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/fetchicon.sh" "$D/scripts/"
+ln -sf "$(command -v curl)" "$D/bin/curl"
+# a fake core that ignores SIGTERM (only SIGKILL ends it)
+{
+  echo '#!/bin/sh'
+  echo "echo \"core \$*\" >> \"$T/calls\""
+  echo "exec python3 -c 'import signal,socket,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", $TP)); s.listen(); time.sleep(3600)' concord-fake-core"
+} > "$D/lib/ld-musl-aarch64.so.1"
+# scripts that never end, each with a background child that keeps the output pipe open
+printf '#!/bin/sh\n( sleep 1001 ) & sleep 1001\n' > "$D/scripts/geo.sh"
+printf '#!/bin/sh\ncase "$1" in check) ( sleep 1002 ) & sleep 1002 ;; *) echo "OK x" ;; esac\n' > "$D/scripts/upgrade.sh"
+{
+  echo '#!/bin/sh'
+  echo "echo \"concord.sh \$* locked=\${CONCORD_LOCKED:-}\" >> \"$T/calls\""
+  echo 'case "$1" in'
+  echo '  diag) ( sleep 1003 ) & sleep 1003 ;;'
+  echo "  stop) [ -f \"$T/stop.hang\" ] && { ( sleep 1004 ) & sleep 1004; }"
+  echo "        \"$B\" ctl core-stop; rm -f \"$D/run/concord.pid\"; echo 'core stopped' ;;"
+  echo "  start) \"$B\" ctl core-start '' ;;"
+  echo '  status) echo stopped ;;'
+  echo "  apply) echo 'OK 已热重载' ;;"
+  echo 'esac'
+  echo 'exit 0'
+} > "$D/scripts/concord.sh"
+chmod 755 "$D/scripts/"*.sh "$D/lib/ld-musl-aarch64.so.1"
+export CONCORD_PKG_LIST="$T/pk.list" CONCORDD_LIMIT_DOWNLOAD=3 CONCORDD_LIMIT_DIAG=6 CONCORDD_LIMIT_CHECK=3 CONCORDD_LIMIT_STOP=4 CURL_NO_DOH=1
+PATH="$T/fbin:$PATH" "$B" start > /dev/null 2>&1 || bad "daemon restart for the time limit tests"
+api() { _m=$1; shift; curl -s -m 30 -o "$T/body" -w '%{http_code}' -X "$_m" -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?$1"; }
+msecs() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+no_lock() { [ ! -d "$D/run/api.lock" ]; }
+gone() { sleep 0.3; ! pgrep -f "$1" > /dev/null; }
+
+# a download that never ends: 504 at its limit, the lock is free right after
+t0=$(msecs); c=$(api POST "a=geo_update"); t1=$(msecs)
+[ "$c" = 504 ] && ok "hung geo_update: 504" || bad "hung geo_update: $c $(cat "$T/body")"
+[ $((t1 - t0)) -lt 7000 ] && ok "hung geo_update answered at its limit ($((t1 - t0)) ms)" || bad "geo_update took $((t1 - t0)) ms"
+grep -q '"error":"更新 Geo 数据超时（3 秒），已终止"' "$T/body" && ok "timeout answer names what timed out" || bad "timeout body: $(cat "$T/body")"
+no_lock && ok "lock released after the timeout" || bad "lock left after the timeout"
+gone "sleep 1001" && ok "whole process group killed (background child too)" || bad "hung script's process group still alive"
+t0=$(msecs); c=$(api POST "a=apply"); t1=$(msecs)
+[ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "next locked action runs at once ($((t1 - t0)) ms)" || bad "apply after timeout: $c in $((t1 - t0)) ms"
+check_has "$D/run/service.log" "geo.sh update force timed out after 3 s, killed" "timeout logged"
+
+# update check that never answers: 504 with error and detail, no lock involved
+c=$(api GET "a=update&op=check")
+[ "$c" = 504 ] && grep -q '"error":"检查更新超时' "$T/body" && grep -q '"detail":' "$T/body" && ok "hung update check: 504 {error, detail}" || bad "update check: $c $(cat "$T/body")"
+gone "sleep 1002" && ok "update check processes killed" || bad "update check processes left"
+
+# a diagnosis that hangs takes no state lock: start / stop still work meanwhile
+( api POST "a=diag" > "$T/diag.code" ) &
+DP=$!; sleep 0.5
+t0=$(msecs); c=$(api POST "a=core&op=start"); t1=$(msecs)
+[ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "core start during a hung diagnosis ($((t1 - t0)) ms)" || bad "core start during diag: $c in $((t1 - t0)) ms $(cat "$T/body")"
+# the pause button during a hung diagnosis: not held behind it (the diagnosis takes no state
+# lock), concord.sh stop really runs and the answer comes in time
+: > "$T/calls"; sleep 0.5
+t0=$(msecs); c=$(api POST "a=core&op=stop"); t1=$(msecs)
+[ "$c" = 200 ] && [ $((t1 - t0)) -lt 4000 ] && ok "pause during a hung diagnosis answered ($((t1 - t0)) ms)" || bad "stop during diag: $c in $((t1 - t0)) ms $(cat "$T/body")"
+grep -q "^concord.sh stop locked=" "$T/calls" && ok "pause during a hung diagnosis ran concord.sh stop" || bad "concord.sh stop not called during diag: $(cat "$T/calls")"
+kill -0 $DP 2> /dev/null && ok "the diagnosis was still running meanwhile" || bad "diag ended before the stop test"
+wait $DP
+[ "$(cat "$T/diag.code")" = 504 ] && ok "hung diagnosis: 504 at its limit" || bad "diag: $(cat "$T/diag.code")"
+api POST "a=core&op=start" > /dev/null
+gone "sleep 1003" && ok "diag processes killed (a hung nc cannot stay)" || bad "diag processes left"
+c=$(api POST "a=diag"); [ "$c" = 504 ] && ok "a diagnosis can run again" || bad "second diag: $c"
+
+# stop while the core ignores SIGTERM: the supervisor SIGKILLs it, answer in time, lock free
+sleep 0.5; P=$(cat "$D/run/concord.pid" 2>/dev/null)
+[ -n "$P" ] && [ -d "/proc/$P" ] && ok "core running (ignores SIGTERM)" || bad "no core to stop"
+t0=$(msecs); c=$(api POST "a=core&op=stop"); t1=$(msecs)
+[ "$c" = 200 ] && [ $((t1 - t0)) -lt 5000 ] && ok "stop with a core that ignores SIGTERM: $((t1 - t0)) ms" || bad "stop: $c in $((t1 - t0)) ms $(cat "$T/body")"
+sleep 0.3
+if [ -n "$P" ] && [ -d "/proc/$P" ] && ! grep -q ') Z ' "/proc/$P/stat" 2>/dev/null; then bad "core survived the stop"; else ok "core killed (SIGKILL after 1 s)"; fi
+no_lock && ok "lock released after the stop" || bad "lock left after the stop"
+# stop whose script hangs (kited / data plane down stuck): 504 at the limit, lock free
+api POST "a=core&op=start" > /dev/null; touch "$T/stop.hang"
+t0=$(msecs); c=$(api POST "a=core&op=stop"); t1=$(msecs)
+[ "$c" = 504 ] && [ $((t1 - t0)) -lt 8000 ] && ok "hung stop: 504 after $((t1 - t0)) ms" || bad "hung stop: $c in $((t1 - t0)) ms"
+grep -q '停止核心超时' "$T/body" && ok "hung stop: message" || bad "hung stop body: $(cat "$T/body")"
+no_lock && ok "lock released after the hung stop" || bad "lock left after the hung stop"
+gone "sleep 1004" && ok "hung stop processes killed" || bad "hung stop processes left"
+rm -f "$T/stop.hang"; "$B" ctl core-stop > /dev/null
+
+# app icons: no BB in the environment, no cached icons, a fake pm and real (test) APKs
+c=$(api GET "a=appicon&p=com.example.chat")
+[ "$c" = 200 ] && cmp -s "$T/body" "$T/apk/expect/chat.icon" && ok "appicon: obfuscated names, xxxhdpi bitmap chosen" || bad "appicon chat: $c"
+curl -s -D "$T/h" -o /dev/null -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?a=appicon&p=com.example.chat"
+grep -qi '^x-app-label: %E8%81%8A%E5%A4%A9' "$T/h" && ok "appicon: zh-CN label (X-App-Label)" || bad "label header: $(grep -i label "$T/h")"
+c=$(api GET "a=appicon&p=com.example.video")
+[ "$c" = 200 ] && cmp -s "$T/body" "$T/apk/expect/video.icon" && ok "appicon: adaptive icon -> foreground WebP (sparse table)" || bad "appicon video: $c"
+c=$(api GET "a=appicon&p=com.example.plain"); [ "$c" = 404 ] && ok "appicon: framework icon -> 404 (panel placeholder)" || bad "appicon plain: $c"
+n=$(grep -c "list packages -f" "$T/pm.calls"); [ "$n" = 1 ] && ok "pm list packages -f once for all icons" || bad "pm list -f ran $n times"
+grep -q "pm path" "$T/pm.calls" && bad "pm path per package" || ok "no pm path per package"
+c=$(api GET "a=apps"); grep -q '"n":"聊天"' "$T/body" && grep -q '"n":"Video Player"' "$T/body" && ok "apps: labels from the APKs" || bad "apps labels: $(cat "$T/body")"
+grep -q "$(stat -c %Y "$T/apk/plain.apk")" "$D/run/icons/com.example.plain.png.none" && ok "no-icon cache records the APK's mtime" || bad ".none content: $(cat "$D/run/icons/com.example.plain.png.none")"
+# an app update (new APK mtime) is read again
+cp "$T/apk/chat.apk" "$T/apk/plain.apk"; touch -d '2030-01-01' "$T/apk/plain.apk"
+c=$(api GET "a=appicon&p=com.example.plain"); [ "$c" = 200 ] && ok "updated APK read again despite the no-icon cache" || bad "after update: $c"
+
+# proxy-group icons: fetched once, cached, same origin; failures remembered, bad URLs refused
+cp "$T/apk/expect/chat.icon" "$T/www/icon.png"
+printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2"><rect width="2" height="2"/></svg>' > "$T/www/i.svg"
+HP=$((WP + 7))
+( cd "$T/www" && exec python3 -m http.server "$HP" --bind 127.0.0.1 > /dev/null 2>&1 ) &
+HS=$!; sleep 1
+c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/icon.png")
+[ "$c" = 200 ] && cmp -s "$T/body" "$T/www/icon.png" && ok "groupicon: downloaded and served" || bad "groupicon: $c $(head -c 200 "$T/body")"
+curl -s -D "$T/h" -o /dev/null -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?a=groupicon&u=http://127.0.0.1:$HP/i.svg"
+grep -qi '^content-type: image/svg+xml' "$T/h" && grep -qi '^content-security-policy: .*sandbox' "$T/h" && ok "groupicon: SVG served sandboxed" || bad "groupicon svg: $(cat "$T/h")"
+kill $HS; wait $HS 2>/dev/null
+c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/icon.png"); [ "$c" = 200 ] && ok "groupicon: served from the cache (source gone)" || bad "groupicon cache: $c"
+t0=$(msecs); c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/missing.png"); t1=$(msecs)
+[ "$c" = 404 ] && ok "groupicon: unreachable -> 404 ($((t1 - t0)) ms)" || bad "groupicon unreachable: $c"
+ls "$D/run/groupicons/"*.none > /dev/null 2>&1 && ok "groupicon: failure remembered" || bad "groupicon: no .none"
+c=$(api GET "a=groupicon&u=file:///etc/passwd"); [ "$c" = 400 ] && ok "groupicon: non-http URL refused" || bad "groupicon file url: $c"
+"$B" stop > /dev/null
 summary

@@ -10,6 +10,8 @@ import { appendFileSync, readFileSync } from 'node:fs';
 const [port, secret, callsFile, subFile] = process.argv.slice(2);
 const log = (o) => appendFileSync(callsFile, JSON.stringify(o) + '\n');
 
+// a 4x4 PNG (zlib-compressed RGB), the icon of the PROXY group
+const ICON_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGPQqLgDRwzEcQBekhfB6VjiUQAAAABJRU5ErkJggg==', 'base64');
 const node = (name, type, delay) => ({ name, type, udp: true, history: delay ? [{ time: new Date().toISOString(), delay }] : [] });
 const proxies = {
   'HK 01': node('HK 01', 'Shadowsocks', 120),
@@ -17,8 +19,10 @@ const proxies = {
   'US 03': node('US 03', 'Vmess', 780),
   DIRECT: node('DIRECT', 'Direct'),
   REJECT: node('REJECT', 'Reject'),
-  PROXY: { name: 'PROXY', type: 'Selector', now: 'HK 01', all: ['AUTO', 'HK 01', 'JP-02', 'US 03', 'DIRECT'], history: [], udp: true },
-  AUTO: { name: 'AUTO', type: 'URLTest', now: 'HK 01', all: ['HK 01', 'JP-02', 'US 03'], history: [], udp: true },
+  // the core returns each group's `icon:` (concord crates/controller shapes.rs group()); one that
+  // loads, one whose address answers 404 (the panel falls back to the first letter)
+  PROXY: { name: 'PROXY', type: 'Selector', now: 'HK 01', all: ['AUTO', 'HK 01', 'JP-02', 'US 03', 'DIRECT'], history: [], udp: true, icon: `http://127.0.0.1:${port}/icons/proxy.png` },
+  AUTO: { name: 'AUTO', type: 'URLTest', now: 'HK 01', all: ['HK 01', 'JP-02', 'US 03'], history: [], udp: true, icon: `http://127.0.0.1:${port}/icons/missing.png` },
   GLOBAL: { name: 'GLOBAL', type: 'Selector', now: 'PROXY', all: ['PROXY', 'AUTO', 'DIRECT', 'REJECT'], history: [], udp: true },
 };
 let mode = 'rule';
@@ -77,6 +81,15 @@ const server = createServer(async (req, res) => {
     res.setHeader('subscription-userinfo', 'upload=1048576; download=5242880; total=107374182400; expire=1900000000');
     res.setHeader('Content-Type', 'text/yaml');
     return res.end(readFileSync(subFile));
+  }
+  // proxy-group icons (`icon:` in proxy-groups), fetched by concordd (api groupicon), no secret
+  if (path.startsWith('/icons/')) {
+    log({ m: req.method, p: path });
+    if (path === '/icons/proxy.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      return res.end(ICON_PNG);
+    }
+    return send(res, 404, { message: 'not found' });
   }
   if (!authed(req, url)) return send(res, 401, { message: 'Unauthorized' });
   const b = ['PUT', 'PATCH', 'POST'].includes(req.method) ? await body(req) : undefined;

@@ -44,15 +44,18 @@ case "\$1" in
   status) if [ -f "$D/run/concord.pid" ]; then echo "running pid \$(cat "$D/run/concord.pid")"; else echo stopped; fi ;;
   apply) echo "OK 已热重载" ;;
   start) start ;;
-  stop) stop ;;
+  stop) [ -f "$T/stop.hang" ] && { ( sleep 1004 ) & sleep 1004; }; stop ;;
   restart) stop > /dev/null; start ;;
   rollback) echo "OK 已回滚到 \$2" ;;
-  diag) printf 'diag report\\n-- 1 bypass core OK\\n' > "$T/diag.txt" ;;
+  # the real report (fake toybox / ip / ping in $T/bin: UDP nc never answers, no -q), or one that
+  # never ends while $T/diag.hang exists
+  diag) [ -f "$T/diag.hang" ] && { ( sleep 1003 ) & sleep 1003; }
+        exec sh "$D/scripts/concord.real.sh" diag ;;
 esac
 exit 0
 EOF
 printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK Geo 数据已更新"\n' "$T" > "$D/scripts/geo.sh"
-printf '#!/bin/sh\necho "upgrade.sh $*" >> "%s/calls"\ncase "$1" in check) echo '"'"'{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"installed":"v0.1.1+3","latest":"v0.1.1+3","available":false}}'"'"' ;; module) echo "OK 模块已下载，重启后生效" ;; *) echo "OK 核心已是最新" ;; esac\n' "$T" > "$D/scripts/upgrade.sh"
+printf '#!/bin/sh\necho "upgrade.sh $*" >> "%s/calls"\ncase "$1" in check) [ -f "%s/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }; echo '"'"'{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"installed":"v0.1.1+3","latest":"v0.1.1+3","available":false}}'"'"' ;; module) echo "OK 模块已下载，重启后生效" ;; *) echo "OK 核心已是最新" ;; esac\n' "$T" "$T" > "$D/scripts/upgrade.sh"
 printf '#!/bin/sh\necho "ebpf.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
 chmod 755 "$D/scripts/"*.sh
 # subscriptions are downloaded by the real profiles.sh with the host's curl (no DoH)
@@ -64,11 +67,31 @@ printf 'LOG_LEVEL=info\nIPV6=0\nSNIFFER=1\n' > "$D/override/options"
 printf 'id=concord_tproxy\nversion=v0.1.1+3-r8-fixE2E\nversionCode=99\n' > "$T/sys/module.prop"
 printf 'com.example.chat 10123 0 /data/user/0/com.example.chat default 3003\ncom.android.settings 1000 0 /data/system default 3003\ncom.example.video 10200 0 /data/user/0/com.example.video default 3003\n' > "$T/sys/packages.list"
 printf 'com.android.settings\n' > "$D/run/syspkgs"; touch "$D/run/syspkgs"
-printf '#!/bin/sh\necho "pm $*" >> "%s/calls"\ncase "$1 $2" in "list packages") echo package:com.android.settings ;; esac\n' "$T" > "$T/bin/pm"; chmod 755 "$T/bin/pm"
-mkdir -p "$D/run/icons"; cp "$REPO/panel/public/favicon.svg" "$T/x.svg"
-# a real 1x1 PNG icon for one app, none for the others
-printf '\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\001\000\000\000\001\010\006\000\000\000\037\025\304\211\000\000\000\rIDATx\234c\370\317\300\360\037\000\005\000\001\377\211\231=\035\000\000\000\000IEND\256B`\202' > "$D/run/icons/com.example.chat.png"
-: > "$D/run/icons/com.example.video.png.none"; : > "$D/run/icons/com.android.settings.png.none"; touch "$D/run/icons.stamp"
+# icons and labels come from test APKs (tests/apk/mkapk.py) through a fake pm: no BB, no icon
+# cache (chat: PNG + label 聊天, video: adaptive icon -> WebP, settings: framework icon -> none)
+python3 "$REPO/tests/apk/mkapk.py" "$T/apk" || { echo "mkapk.py failed"; exit 1; }
+cat > "$T/bin/pm" <<EOF
+#!/bin/sh
+echo "pm \$*" >> "$T/calls"
+case "\$*" in
+  "list packages -s") echo package:com.android.settings ;;
+  "list packages -f") echo "package:$T/apk/chat.apk=com.example.chat"; echo "package:$T/apk/video.apk=com.example.video"; echo "package:$T/apk/plain.apk=com.android.settings" ;;
+esac
+EOF
+chmod 755 "$T/bin/pm"
+# what concord.sh diag runs: a toybox nc without -q whose UDP query never gets an answer (the
+# r8-fix31 hang), TCP probes refused; ip / iptables / ping answer at once
+cat > "$T/bin/toybox" <<'EOF'
+#!/bin/sh
+[ "$1" = nc ] || exit 1
+shift
+case " $* " in *" --help "*) echo "usage: nc [-46ELlntUu] [-pWw #] [-s addr] {IPADDR PORTNUM|-f FILENAME}"; exit 0 ;; esac
+case " $* " in *" -u "*) exec sleep 1000 ;; esac
+echo "nc: connect: Connection refused" >&2; exit 1
+EOF
+for c in ip iptables ip6tables; do printf '#!/bin/sh\necho "fake %s $*"\n' "$c" > "$T/bin/$c"; done
+printf '#!/bin/sh\necho "PING $4: unknown host"; exit 2\n' > "$T/bin/ping"
+chmod 755 "$T/bin/toybox" "$T/bin/ip" "$T/bin/iptables" "$T/bin/ip6tables" "$T/bin/ping"
 mkdir -p "$D/profiles/pa"
 printf 'name=机场 A\ntype=url\nmode=full\nupdated=1766800000\ninterval=24\nuserinfo=upload=1073741824; download=21474836480; total=107374182400; expire=1900000000\n' > "$D/profiles/pa/meta"
 echo "http://127.0.0.1:$CTL_PORT/sub.yaml" > "$D/profiles/pa/url"
@@ -86,7 +109,11 @@ printf '[2026-12-28 10:00:00] module started\n' > "$D/run/service.log"
 # ---------------------------------------------------------------- servers
 node "$REPO/tests/panel/mock-controller.mjs" "$CTL_PORT" "$TOK" "$T/ctl-calls" "$REPO/tests/gen/fixtures/full.yaml" > "$T/mock.log" 2>&1 &
 PIDS="$PIDS $!"
-PATH="$T/bin:$PATH" BB="$T/tools/bbwrap" CURL_NO_DOH=1 CONCORD_DIR="$D" CONCORD_PKG_LIST="$T/sys/packages.list" \
+# no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug). The
+# scripts find busybox themselves (lib.sh find_bb: KSU / Magisk / APatch paths, then PATH), here
+# the stand-in in PATH
+ln -sf "$T/tools/bbwrap" "$T/bin/busybox"
+PATH="$T/bin:$PATH" CURL_NO_DOH=1 CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
   CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 \
   "$CONCORDD" serve > "$T/daemon.log" 2>&1 &
 PIDS="$PIDS $!"
@@ -97,7 +124,7 @@ i=0; while [ $i -lt 50 ]; do curl -s -o /dev/null "http://127.0.0.1:$WEB_PORT/" 
 if [ -n "${SERVE:-}" ]; then echo "panel http://127.0.0.1:$WEB_PORT/#/?token=$TOK (data $D)"; sleep "$SERVE"; exit 0; fi
 
 # ---------------------------------------------------------------- browser
-WEB_PORT=$WEB_PORT TOKEN=$TOK DATA=$D CALLS=$T/calls CTL_CALLS=$T/ctl-calls SHOTS=${SHOTS:-} \
+WEB_PORT=$WEB_PORT TOKEN=$TOK DATA=$D CALLS=$T/calls FLAGS=$T CTL_CALLS=$T/ctl-calls SHOTS=${SHOTS:-} \
   python3 "$REPO/tests/panel/e2e.py" > "$T/e2e.out" 2>&1
 rc=$?
 while IFS= read -r l; do
