@@ -52,6 +52,7 @@ case "\$1" in
     fi
     while :; do sleep 1; done ;;
   down)
+    echo "kited-down-env TZ=\${TZ:-unset}" >> "$T/calls"
     p=\$(cat "$T/kited.up.pid" 2>/dev/null); [ -n "\$p" ] && kill "\$p" 2>/dev/null; rm -f "$T/kited.up.pid"
     echo '{"down":true}' ;;
   status) echo "kited status stub" ;;
@@ -188,6 +189,7 @@ check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETU
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN" "ebpf: IPv6 DNS (tcp 53) let through"
 check_not "$T/calls" "CONCORD_EB_V6 -d 64:ff9b::/96 -j RETURN" "ebpf: NAT64 64:ff9b::/96 not let through direct (rejected, apps fall back to IPv4)"
 check_has "$T/calls" "kited-env TZ=LCL" "ebpf: kited gets the phone's UTC offset as TZ (local-time log)"
+check_has "$T/calls" "kited-down-env TZ=LCL" "ebpf: kited down gets the TZ too (its \"stopping pid\" line in local time)"
 check_not "$T/calls" "kited up --json .*--allow-no-listener" "ebpf: first start requires the core's listener"
 check_has "$T/calls" "kited up --json .*--stale-exit 30" "ebpf: kited asked to exit 9 when an uplink stays unsteered"
 check_not "$T/calls" "TPROXY" "ebpf: no TPROXY rules"

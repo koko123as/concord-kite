@@ -217,8 +217,10 @@ down() {
   _was=; [ -f "$KRUN/state.json" ] && _was=1
   _s=$(alive "$SUPF" ebpf.sh) && { kill "$_s" 2>/dev/null; _was=1; }
   # kited removes only what it added (its filters by name, rule, route, sysctls, pins)
+  # (with the phone's TZ like "up": kited is static musl without zoneinfo, its kited.log lines
+  # would be in UTC otherwise)
   if [ -x "$KITED" ]; then
-    "$KITED" down --run-dir "$KRUN" --pin-dir "$KPIN" --table "$EBPF_ROUTE_TABLE" --rule-pref "$EBPF_RULE_PREF" \
+    TZ=$(tz_posix) "$KITED" down --run-dir "$KRUN" --pin-dir "$KPIN" --table "$EBPF_ROUTE_TABLE" --rule-pref "$EBPF_RULE_PREF" \
       --steer-mark "$EBPF_STEER_MARK" --mark "$ROUTING_MARK" >> "$KLOG" 2>&1
   fi
   aux_down
