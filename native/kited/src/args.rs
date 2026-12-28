@@ -46,7 +46,10 @@ up options:
                       the routing table of every uplink network without real global IPv6, add
                       `default dev concord6 src ADDR metric 4096`; apps' IPv6 sent there is
                       steered at concord6 egress, the rest dies in the dummy (fake6_drop).
-                      Removed again on exit / down. Real interfaces are never touched
+                      Removed again on exit / down. Real interfaces are never touched.
+                      ADDR: fd00:c0c0::1 (ULA: dual-stack sites go IPv4) or 2001:db8:c0c0::1
+                      (apps prefer IPv6); ::, ::1, link-local, multicast, IPv4-mapped and real
+                      global addresses (2000::/3 outside 2001:db8::/32) are refused
   --shared-ifaces P   hotspot / USB tethering: take clients' TCP/UDP at the ingress of interfaces
                       matching P (HOTSPOT_IFACES patterns, `ap+` = prefix; space or comma separated)
   --daemon            fork into the background once ready (log to --log)
@@ -157,7 +160,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Opts, String> {
             }
             "--uid-file" => o.uid_file = Some(val(a)?.into()),
             "--v6" => o.v6 = true,
-            "--fake6" => o.fake6 = Some(val(a)?.parse().map_err(|_| "bad --fake6")?),
+            "--fake6" => {
+                let v = val(a)?;
+                let ip: Ipv6Addr = v.parse().map_err(|_| format!("bad --fake6 {v:?} (an IPv6 address)"))?;
+                crate::fake6::fake_addr_ok(&ip).map_err(|why| format!("bad --fake6 {v}: {why}"))?;
+                o.fake6 = Some(ip);
+            }
             "--shared-ifaces" => {
                 o.shared = val(a)?
                     .split(|c: char| c == ',' || c.is_whitespace())

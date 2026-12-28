@@ -314,7 +314,16 @@ impl Runner {
                 log_limited!("fake IPv6: setting {FAKE6_IFNAME} up: {e}");
             }
         }
-        let has_addr = n.addrs6().map(|a| a.iter().any(|(i, x)| *i == l.index && *x == fake)).unwrap_or(false);
+        let addrs = n.addrs6().unwrap_or_default();
+        // an address left by a run with another FAKE6_PREFER / FAKE6 (the link survived): removed,
+        // so the routes' source and the dummy never disagree
+        for old in fake6::stale_addrs(&addrs, l.index, &fake) {
+            match n.del_addr6(l.index, old) {
+                Ok(()) => log!("fake IPv6: removed the old address {old} from {FAKE6_IFNAME}"),
+                Err(e) => log_limited!("fake IPv6: removing {old} from {FAKE6_IFNAME}: {e}"),
+            }
+        }
+        let has_addr = addrs.iter().any(|(i, x)| *i == l.index && *x == fake);
         if !has_addr {
             match n.add_addr6(l.index, fake) {
                 Ok(()) => log!("fake IPv6: {fake}/128 on {FAKE6_IFNAME} (nodad)"),
@@ -399,22 +408,20 @@ impl Runner {
                 Err(e) => log_limited!("fake IPv6: adding the default route to table {t}: {e} (retrying)"),
             }
         }
+        let names: Vec<String> = have
+            .iter()
+            .map(|t| {
+                let ifs: BTreeSet<&str> = routes4
+                    .iter()
+                    .filter(|r| r.table == *t && r.dst_len == 0)
+                    .filter_map(|r| r.oif.and_then(|i| links.iter().find(|l| l.index == i)).map(|l| l.name.as_str()))
+                    .collect();
+                format!("{t} ({})", ifs.into_iter().collect::<Vec<_>>().join(","))
+            })
+            .collect();
         if have != before
             || self.st.fake6.as_ref().is_some_and(|f| f.tables.iter().copied().collect::<BTreeSet<_>>() != have)
         {
-            let names: Vec<String> = have
-                .iter()
-                .map(|t| {
-                    let ifs: BTreeSet<&str> = routes4
-                        .iter()
-                        .filter(|r| r.table == *t && r.dst_len == 0)
-                        .filter_map(|r| {
-                            r.oif.and_then(|i| links.iter().find(|l| l.index == i)).map(|l| l.name.as_str())
-                        })
-                        .collect();
-                    format!("{t} ({})", ifs.into_iter().collect::<Vec<_>>().join(","))
-                })
-                .collect();
             log!(
                 "fake IPv6 default route (dev {FAKE6_IFNAME} src {fake}) in: {}",
                 if names.is_empty() {
@@ -426,6 +433,7 @@ impl Runner {
         }
         if let Some(f) = self.st.fake6.as_mut() {
             f.tables = have.into_iter().collect();
+            f.nets = names;
         }
         Some(if v6_active { "active".into() } else { "inactive: IPv6 not active".into() })
     }

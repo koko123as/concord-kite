@@ -24,11 +24,52 @@ pub const FAKE6_IFNAME: &str = "concord6";
 pub const FAKE6_METRIC: u32 = 4096;
 const RT_TABLE_LOCAL: u32 = 255;
 
+/// The built-in fake addresses (ebpf.sh FAKE6_PREFER): a ULA, so that by RFC 6724 dual-stack
+/// destinations are reached over IPv4 (default), or the documentation prefix, which source
+/// address selection treats like a global address (apps prefer IPv6).
+pub const FAKE6_ULA: &str = "fd00:c0c0::1";
+pub const FAKE6_DOC: &str = "2001:db8:c0c0::1";
+
 /// A real global IPv6 address: in 2000::/3, not the fake address and not in the documentation
-/// prefix 2001:db8::/32 (where the fake address lives; never a real network's address).
+/// prefix 2001:db8::/32 (never a real network's address). A ULA fake address (fc00::/7) is outside
+/// 2000::/3 anyway, so it never makes a network look IPv6-capable either.
 pub fn is_real_global6(a: &Ipv6Addr, fake: &Ipv6Addr) -> bool {
     let s = a.segments();
     a != fake && (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
+/// Whether `a` can be the fake source address (same rule as ebpf.sh fake6_valid): not ::/96
+/// (::, ::1, IPv4-compatible), not ::ffff:0:0/96, link-local or multicast, and not a real global
+/// address (2000::/3 outside 2001:db8::/32), which would hide a real network's IPv6.
+pub fn fake_addr_ok(a: &Ipv6Addr) -> Result<(), &'static str> {
+    let s = a.segments();
+    if s[..6].iter().all(|&x| x == 0) {
+        return Err("::/96 (unspecified, loopback or IPv4-compatible)");
+    }
+    if s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff {
+        return Err("an IPv4-mapped address");
+    }
+    if (s[0] & 0xffc0) == 0xfe80 {
+        return Err("link-local");
+    }
+    if (s[0] & 0xff00) == 0xff00 {
+        return Err("multicast");
+    }
+    if is_real_global6(a, &Ipv6Addr::UNSPECIFIED) {
+        return Err("a real global address (2000::/3 outside 2001:db8::/32)");
+    }
+    Ok(())
+}
+
+/// Addresses on kited's dummy link other than the fake one (and link-local): left by an earlier
+/// run with another FAKE6_PREFER / FAKE6 when the link survived. Removed, so the link never carries
+/// two fake sources.
+pub fn stale_addrs(addrs6: &[(u32, Ipv6Addr)], ifindex: u32, fake: &Ipv6Addr) -> Vec<Ipv6Addr> {
+    addrs6
+        .iter()
+        .filter(|(i, a)| *i == ifindex && a != fake && (a.segments()[0] & 0xffc0) != 0xfe80)
+        .map(|(_, a)| *a)
+        .collect()
 }
 
 /// The interface behind a clat (464XLAT) interface: `v4-rmnet_data0` -> `rmnet_data0`.
@@ -227,6 +268,7 @@ mod tests {
             link_created: true,
             tables: vec![1020, 1030],
             metric: FAKE6_METRIC,
+            ..Default::default()
         };
         // re-created under another ifindex: found by name
         let links = vec![link(1, "lo"), link(20, "wlan0"), link(91, FAKE6_IFNAME)];
@@ -253,6 +295,65 @@ mod tests {
         assert!(cleanup_plan(&saved, &links[..2]).is_empty());
         // no state file: the link by name
         assert_eq!(cleanup_plan(&orphan_record(), &links), vec![Undo::Link { ifindex: 91 }]);
+    }
+
+    #[test]
+    fn fake_address_rules() {
+        for a in [FAKE6_ULA, FAKE6_DOC, "fd12:3456::1", "2001:db8::1", "100::1"] {
+            assert!(fake_addr_ok(&a.parse().unwrap()).is_ok(), "{a}");
+        }
+        for a in
+            ["::", "::1", "::1.2.3.4", "::ffff:1.2.3.4", "fe80::1", "febf::1", "ff02::1", "2408:8207::5", "3fff::1"]
+        {
+            assert!(fake_addr_ok(&a.parse().unwrap()).is_err(), "{a}");
+        }
+    }
+
+    /// FAKE6_PREFER=ipv4: the ULA fake address. The decisions are the same as with the
+    /// documentation address: the fake address never counts as real IPv6, a network with only
+    /// ULA addresses is still faked, a real global address or RA route still turns it off.
+    #[test]
+    fn ula_fake_address() {
+        let f: Ipv6Addr = FAKE6_ULA.parse().unwrap();
+        assert!(!is_real_global6(&f, &f));
+        assert!(!is_real_global6(&FAKE6_DOC.parse().unwrap(), &f));
+        assert!(is_real_global6(&"2408:8207::5".parse().unwrap(), &f));
+        let links = vec![link(1, "lo"), link(20, "wlan0"), link(90, FAKE6_IFNAME)];
+        let routes4 = vec![dflt(1020, 20)];
+        let rules = vec![netd_rule(1020)];
+        let up = set(&["wlan0"]);
+        let addrs6 = vec![(90, f), (20, "fd12::3".parse().unwrap()), (20, "fe80::1".parse().unwrap())];
+        let w = wanted_tables(&links, &routes4, &[], &addrs6, &rules, &up, Some(90), &f, 2026);
+        assert_eq!(w, [1020].into_iter().collect());
+        // the fake ULA on the dummy itself must not count (the dummy is no uplink, but even on one)
+        let on_wlan = vec![(20, f)];
+        assert_eq!(wanted_tables(&links, &routes4, &[], &on_wlan, &rules, &up, Some(90), &f, 2026), w);
+        let real = vec![(20, "240e:1:2::3".parse().unwrap())];
+        assert!(wanted_tables(&links, &routes4, &[], &real, &rules, &up, Some(90), &f, 2026).is_empty());
+        assert!(wanted_tables(&links, &routes4, &[dflt(1020, 20)], &addrs6, &rules, &up, Some(90), &f, 2026).is_empty());
+        // switching FAKE6_PREFER while the link survived: the old address goes, link-local stays
+        let a = vec![
+            (90, FAKE6_DOC.parse().unwrap()),
+            (90, f),
+            (90, "fe80::5".parse().unwrap()),
+            (20, "fd12::3".parse().unwrap()),
+        ];
+        assert_eq!(stale_addrs(&a, 90, &f), vec![FAKE6_DOC.parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(stale_addrs(&a, 90, &FAKE6_DOC.parse().unwrap()), vec![f]);
+        // cleanup with a ULA record
+        let saved = Fake6Saved {
+            ifname: FAKE6_IFNAME.into(),
+            ifindex: 90,
+            addr: FAKE6_ULA.into(),
+            link_created: false,
+            tables: vec![1020],
+            metric: FAKE6_METRIC,
+            ..Default::default()
+        };
+        assert_eq!(
+            cleanup_plan(&saved, &links),
+            vec![Undo::Route { table: 1020, oif: 90, metric: 4096 }, Undo::Addr { ifindex: 90, addr: f }]
+        );
     }
 
     #[test]

@@ -96,6 +96,9 @@ pub struct Fake6Saved {
     /// tables holding kited's `default dev <ifname> src <addr> metric <metric>` route
     pub tables: Vec<u32>,
     pub metric: u32,
+    /// the same tables as "TABLE (iface,...)" for status / the panel (r8-fix31; absent before)
+    #[serde(default)]
+    pub nets: Vec<String>,
 }
 
 /// A fwmark rule kited added (see `netlink::RuleSpec`).
@@ -576,6 +579,7 @@ mod tests {
             link_created: true,
             tables: vec![1020, 1030],
             metric: 4096,
+            nets: vec!["1020 (wlan0)".into()],
         });
         s.save(&dir).unwrap();
         let l = State::load(&dir).unwrap();

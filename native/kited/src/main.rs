@@ -336,6 +336,16 @@ mod tests {
         assert!(parse_args(&args("up --bypass-cidr 1.2.3.4/40")).is_err());
         assert!(parse_args(&args("up --bogus")).is_err());
         assert!(parse_args(&args("up down")).is_err());
+        // --fake6: a usable fake source only (ULA / documentation prefix)
+        for bad in ["::1", "fe80::1", "ff02::1", "2408:8207::5", "x"] {
+            assert!(parse_args(&args(&format!("up --v6 --fake6 {bad}"))).is_err(), "{bad}");
+        }
+        for good in ["fd00:c0c0::1", "2001:db8:c0c0::1"] {
+            assert_eq!(
+                parse_args(&args(&format!("up --v6 --fake6 {good}"))).unwrap().fake6,
+                Some(good.parse().unwrap())
+            );
+        }
         assert_eq!(parse_u32("0x10").unwrap(), 16);
     }
 }
