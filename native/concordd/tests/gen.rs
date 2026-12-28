@@ -3,7 +3,8 @@
 //! Outputs are compared by meaning (common/yaml.rs, was tests/gen/norm.py, parses both sides into
 //! canonical JSON, so anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR
 //! lines `concordd service` shows) and run/skipped.txt are compared exactly.
-//! No device: the core used by sanitize is a stub that rejects nodes of "type: bogus" (python3).
+//! No device: the core used by sanitize is the multi-call stub (common/stub.rs), which rejects
+//! nodes of "type: bogus".
 //! UPDATE_GOLDEN=1 rewrites tests/gen/golden/ from the current output (review the diff!); ONLY=case
 //! limits a run to one case. The goldens were recorded from the r8-fix29 awk generator; the cases
 //! where it was wrong were re-recorded from gen.mjs (see CHANGELOG r8-fix30).
@@ -35,16 +36,6 @@ struct Gen {
     no_sub_dns: bool,
 }
 
-const CORE_STUB: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do [ "$1" = -d ] && d=$2; shift; done
-python3 - "$d/p.yaml" <<'PY'
-import sys, yaml
-px = (yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}).get("proxies") or []
-bad = [i for i, p in enumerate(px) if isinstance(p, dict) and p.get("type") == "bogus"]
-print("ERROR initial proxy provider v error: proxy %d error" % bad[0] if bad else "INFO started")
-PY
-"#;
-
 impl Gen {
     fn setup(&mut self) {
         let d = &self.d;
@@ -63,7 +54,9 @@ impl Gen {
         write(d.join("token"), "tok123\n");
         write(d.join("override/options"), "LOG_LEVEL=\nIPV6=0\nSNIFFER=1\n");
         symlink(&self.qjs, d.join("bin/qjs"));
-        write_exec(d.join("lib/ld-musl-aarch64.so.1"), CORE_STUB);
+        // the core sanitize runs (lib/ld-musl-aarch64.so.1 bin/concord ... -d DIR): the stub
+        // rejects the first proxy of type bogus in DIR/p.yaml
+        stub(d.join("lib/ld-musl-aarch64.so.1"));
         write(d.join("bin/concord"), "");
         self.no_sub_dns = false;
     }

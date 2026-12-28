@@ -225,7 +225,7 @@ jobs:
       - name: Test tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mksh busybox python3-yaml curl xz-utils zip
+          sudo apt-get install -y -qq mksh busybox curl xz-utils zip
           command -v gh > /dev/null || sudo apt-get install -y -qq gh
       - name: Syntax check (dash, mksh and busybox sh)
         run: |

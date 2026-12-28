@@ -336,6 +336,12 @@ pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
     std::os::unix::fs::symlink(target.as_ref(), link.as_ref()).unwrap();
 }
 
+/// A phone program played by the multi-call stub (common/stub.rs, binary concord-stub): a
+/// symlink named like the program; the name picks what it records and answers.
+pub fn stub(link: impl AsRef<Path>) {
+    symlink(env!("CARGO_BIN_EXE_concord-stub"), link);
+}
+
 /// touch -d: set a file's mtime (seconds since the epoch).
 pub fn set_mtime(p: impl AsRef<Path>, secs: i64) {
     let f = fs::OpenOptions::new().write(true).open(p.as_ref()).unwrap();
