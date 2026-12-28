@@ -125,7 +125,11 @@ jobs:
           key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
 
       - name: Unit tests
-        run: cargo +stable test --release
+        # (the integration tests in tests/ need the pinned qjs / curl, the panel and Chromium:
+        # the build job runs them against the packed binary)
+        run: |
+          cargo +stable test --release --bins
+          cargo +stable test --release --tests --no-run
 
       - name: Static binary
         run: |
@@ -209,27 +213,45 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq mksh busybox python3-yaml curl xz-utils zip
           command -v gh > /dev/null || sudo apt-get install -y -qq gh
-      - name: Syntax check (mksh and busybox sh)
+      - name: Syntax check (dash, mksh and busybox sh)
         run: |
           fail=0
           for f in customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
+            [ -e "$f" ] || continue
+            dash -n "$f" || { echo "dash: $f"; fail=1; }
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
       - name: Script tests (mksh, busybox sh, dash)
         env:
-          # tests/gen.sh runs the profile generator (concordd gen), tests/profile.sh the profile store,
-          # tests/settings.sh concordd settings, tests/geo.sh concordd geo, tests/service.sh concordd web,
-          # tests/entries.sh the four module manager entries (concordd install / boot / uninstall)
+          # tests/dataplane.sh concordd ebpf, tests/entries.sh the four module manager entries
+          # (concordd install / boot / uninstall)
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
+        run: |
+          for s in mksh "busybox sh" dash; do
+            for t in dataplane entries; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
+          done
+      - name: Install toolchain (integration tests)
+        run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/concordd/target
+          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
+      - name: Integration tests (cargo, against the packed concordd)
+        working-directory: native/concordd
+        env:
+          # native/concordd/tests/*.rs; they run the static aarch64 binary that ships, not the one
+          # cargo builds
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |
           node --version
-          for s in mksh "busybox sh" dash; do
-            for t in static settings lock dataplane gen profile geo service entries; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
-          done
+          cargo +stable test --release --tests -- --nocapture
       - name: Panel API contract and daemon tests (concordd)
         env:
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
