@@ -1,10 +1,8 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by concord.sh, web.sh, geo.sh, ebpf.sh and action.sh.
+# Sourced by concord.sh, web.sh, ebpf.sh (and its helpers) and action.sh.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
-PROF=$DIR/profiles
-OVR=$DIR/override
 TOKEN_FILE=$DIR/token
 SVC=$RUN/service.log
 
@@ -14,7 +12,6 @@ DNS_PORT=${DNS_PORT:-1153}
 CONTROLLER_PORT=${CONTROLLER_PORT:-9090}
 WEB_PORT=${WEB_PORT:-9091}
 ROUTING_MARK=${ROUTING_MARK:-0x2000000}
-SUB_UA=${SUB_UA:-clash.meta}
 
 log() { echo "[$(date '+%F %T')] $*" >> "$SVC"; echo "$*" >&2; }
 
@@ -34,15 +31,6 @@ log_caller() {   # $1 what ("concord.sh restart")
   _p1=$PPID; _p2=$(ppid_of "$_p1")
   echo "[$(date '+%F %T')] $1: by ${CONCORD_CALLER:-(not set)}; parents: $(proc_desc "$_p1")${_p2:+ <- $(proc_desc "$_p2")}" >> "$SVC"
 }
-
-# busybox: KernelSU, Magisk, APatch, then PATH
-find_bb() {
-  for b in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
-    [ -x "$b" ] && { echo "$b"; return 0; }
-  done
-  command -v busybox 2>/dev/null
-}
-BB=${BB:-$(find_bb)}
 
 token() { _tk=; [ -r "$TOKEN_FILE" ] || return 0; IFS= read -r _tk < "$TOKEN_FILE" || [ -n "$_tk" ]; printf '%s' "$_tk"; }
 
@@ -110,13 +98,6 @@ api() {
   rm -rf "$_w"; return 0
 }
 
-# ---------- profiles ----------
-# meta files are key=value, never sourced
-meta_get() { [ -f "$PROF/$1/meta" ] && awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$PROF/$1/meta"; }
-meta_set() {
-  _f=$PROF/$1/meta; touch "$_f"
-  awk -F= -v k="$2" -v v="$3" 'BEGIN{d=0} $1==k{print k "=" v; d=1; next} {print} END{if(!d) print k "=" v}' "$_f" > "$_f.tmp" && mv -f "$_f.tmp" "$_f"
-}
 # keep a log file small without breaking writers that hold it open (O_APPEND)
 trim_log() {   # $1 file, $2 max bytes (default 524288), keeps the last 1000 lines
   [ -f "$1" ] || return 0
@@ -150,7 +131,7 @@ protect_pid() { [ -n "$1" ] && echo -1000 > "/proc/$1/oom_score_adj" 2>/dev/null
 
 # ---------- state lock ----------
 # One lock for everything that changes the module's state (concord.sh start/stop/restart/apply/
-# reload/rollback, geo updates, action.sh, the daemon's API / supervisor / updater). The holder
+# reload/rollback, action.sh, the daemon's API / supervisor / updater, concordd geo). The holder
 # exports CONCORD_LOCKED=<its pid>; a child script that sees its parent's live lock does not take
 # it again (no self-deadlock when the API holds the lock and runs "concord.sh restart").
 # take_lock [try]: wait up to 120 s (try: give up at once when busy). Stale only when its holder
@@ -173,81 +154,8 @@ take_lock() {
 }
 drop_lock() { [ -n "${LOCK_MINE:-}" ] && rm -rf "$RUN/api.lock"; LOCK_MINE=; unset CONCORD_LOCKED; }
 
-current_id() { _c=$(cat "$PROF/current" 2>/dev/null); [ -n "$_c" ] && [ -d "$PROF/$_c" ] && echo "$_c"; }
 # fix21: pid of a live process from a pid file whose cmdline contains $2 (no extra sh)
 alive() { [ -f "$1" ] || return 1; _ap=; IFS= read -r _ap < "$1"; [ -n "$_ap" ] && [ -d "/proc/$_ap" ] && grep -q "$2" "/proc/$_ap/cmdline" 2>/dev/null && echo "$_ap"; }
-valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
-
-# override option (LOG_LEVEL / IPV6 / SNIFFER)
-opt_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$OVR/options" 2>/dev/null; }
-
-# ---- fix16: TLS-verifying downloads with the bundled static curl ----------------------
-# Android keeps its CA store as hashed PEM files; curl/OpenSSL reads them with --capath.
-ca_dirs() {
-  _cd=
-  for _c in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
-    [ -d "$_c" ] && _cd="${_cd:+$_cd:}$_c"
-  done
-  printf '%s' "$_cd"
-}
-# fix18: Android names its CA files by OpenSSL's *old* (MD5) subject hash, so OpenSSL 3
-# cannot look them up with --capath ("unable to get local issuer certificate"). Join them
-# into one PEM bundle instead (rebuilt when the system store changes) and use --cacert.
-ca_bundle() {
-  _src=; for _c in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do [ -d "$_c" ] && { _src=$_c; break; }; done
-  [ -n "$_src" ] || return 1
-  _cb=$RUN/cacerts.pem
-  if [ ! -s "$_cb" ] || [ -n "$(find "$_src" -newer "$_cb" 2>/dev/null | head -n 1)" ]; then
-    mkdir -p "$RUN"; cat "$_src"/* > "$_cb.tmp" 2>/dev/null
-    if grep -q 'BEGIN CERTIFICATE' "$_cb.tmp" 2>/dev/null; then mv -f "$_cb.tmp" "$_cb"; chmod 644 "$_cb"; else rm -f "$_cb.tmp"; return 1; fi
-  fi
-  printf '%s' "$_cb"
-}
-# vcurl ARGS... : curl that verifies TLS, resolves names over DoH (Android has no
-# /etc/resolv.conf) and runs as the core's gid so the TProxy rules leave it alone.
-# Limits (defaults for downloads): VCURL_CT connect seconds, VCURL_MT seconds per attempt,
-# VCURL_RETRY retries; VCURL_NO_GID=1 runs as root (through the TProxy rules, i.e. the core).
-vcurl() {
-  [ -x "$DIR/bin/curl" ] || return 127
-  _g=; [ "${VCURL_NO_GID:-0}" != 1 ] && [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _g="$DIR/bin/gidrun"
-  _lim="--connect-timeout ${VCURL_CT:-15} --max-time ${VCURL_MT:-120} --retry ${VCURL_RETRY:-1}"
-  if [ -n "$CURL_CA_FILE" ]; then set -- --cacert "$CURL_CA_FILE" "$@"
-  elif _cb=$(ca_bundle); then set -- --cacert "$_cb" "$@"
-  else _ca=$(ca_dirs); [ -n "$_ca" ] && set -- --capath "$_ca" "$@"; fi
-  # fix18: this curl resolves names with musl getaddrinfo, which reads /etc/resolv.conf;
-  # Android has none (falls back to 127.0.0.1:53, nobody there), and --dns-servers only
-  # feeds c-ares HTTPS-RR lookups. So names go through DoH to fixed IPs (redirects too).
-  # shellcheck disable=SC2086 # $_lim is a list of options
-  [ -n "$CURL_NO_DOH" ] && { $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' $_lim -A "${SUB_UA:-clash.meta}" "$@"; return $?; }
-  _rc=6
-  for _doh in ${DOH_SERVERS:-https://223.5.5.5/dns-query https://1.1.1.1/dns-query}; do
-    # shellcheck disable=SC2086
-    $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' $_lim \
-      -A "${SUB_UA:-clash.meta}" --doh-url "$_doh" "$@"
-    _rc=$?; [ $_rc -eq 6 ] || return $_rc
-  done
-  return $_rc
-}
-
-# curl_why RC ERRFILE HOST : one line saying why a vcurl failed, in words, with curl's own message
-# (the "curl: (N) ..." line, redacted) and the host, for the panel and service.log
-curl_why() {
-  case "$1" in
-    6) _cw="域名解析失败（DoH ${DOH_SERVERS:-223.5.5.5 / 1.1.1.1} 都不可用）" ;;
-    7) _cw="无法连接服务器（被拒绝或网络不通）" ;;
-    28) _cw="超时（连接 ${VCURL_CT:-15} 秒 / 总共 ${VCURL_MT:-120} 秒）" ;;
-    35) _cw="TLS 握手失败（连接被干扰或重置）" ;;
-    52|56) _cw="连接被重置或没有回应" ;;
-    60|77) _cw="证书校验失败（系统时间不对或连接被劫持）" ;;
-    22) _cw="服务器返回错误" ;;
-    127) _cw="找不到 bin/curl" ;;
-    124) _cw="超时，已终止" ;;
-    *) _cw="下载失败" ;;
-  esac
-  _cl=$(grep 'curl: ([0-9]*)' "$2" 2>/dev/null | tail -n 1 | redact | sed 's/^curl: ([0-9]*) //')
-  [ -n "$_cl" ] || _cl=$(redact < "$2" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1)
-  printf '%s：%s（curl %s%s）' "$3" "$_cw" "$1" "${_cl:+：$_cl}"
-}
 
 # wd SECONDS CMD ARGS... : run CMD, kill -9 it after SECONDS (busybox / toybox timeout is not
 # always there); stdin stays CMD's own. 124 when it was killed.

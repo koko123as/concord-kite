@@ -219,14 +219,15 @@ jobs:
           exit $fail
       - name: Script tests (mksh, busybox sh, dash)
         env:
-          # tests/gen.sh runs the profile generator (concordd gen), tests/profile.sh the profile store
+          # tests/gen.sh runs the profile generator (concordd gen), tests/profile.sh the profile store,
+          # tests/settings.sh concordd settings, tests/geo.sh concordd geo
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |
           node --version
           for s in mksh "busybox sh" dash; do
-            for t in static settings lock dataplane gen profile; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
+            for t in static settings lock dataplane gen profile geo; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
           done
       - name: Panel API contract and daemon tests (concordd)
         env:

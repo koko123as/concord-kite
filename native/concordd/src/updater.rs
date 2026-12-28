@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
 use crate::timer::Waiter;
@@ -145,8 +145,8 @@ pub fn start(p: Arc<Paths>) {
                     }
                     Job::Geo => {
                         crate::util::set_caller("updater:geo");
-                        let o = run_script(&p, "geo.sh", &["update"], None, true, Limit::Download);
-                        if o.code != 0 {
+                        // a failure is in service.log already (geo: failed ...)
+                        if crate::geo::update(&p, false, Instant::now() + Limit::Download.dur()).is_err() {
                             geo_retry = now_secs() + 1800;
                         }
                     }

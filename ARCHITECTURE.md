@@ -12,7 +12,7 @@ concordd → bin/kited（eBPF 数据面，JSON 事件）
 concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
 
-- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
+- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
 - `bin/kited`（Rust，`native/kited`）是唯一的数据面：tc eBPF + `bpf_sk_assign`。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；`scripts/ebpf-rules.sh` 只维护 eBPF 配套的 ip / ip6tables 规则。
 - 核心（concord，mihomo 系）是第三方二进制，按 `tools/bins.lock` 固定版本下载，本仓库不修改它。
 - concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
@@ -30,8 +30,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`ebpf.sh` 调 `concordd settings list` | 已完成 |
-| Geo 数据更新 | `scripts/geo.sh` | `geo` 模块 |
-| 公共 Shell 函数 | `scripts/lib.sh` | 只剩薄壳仍需要的部分 |
+| Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
+| 公共 Shell 函数 | `scripts/lib.sh`：只剩仍在的 concord.sh / web.sh / ebpf*.sh / action.sh 用到的部分（下载 vcurl / CA / curl_why、订阅 meta、busybox 查找等已删，由 concordd 承担） | 随剩余脚本迁走继续删减 |
 
 保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
@@ -39,7 +39,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -96,6 +96,13 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - 代理组图标（`a=groupicon`）也经 `fetch::icon`：5 / 10 秒、不重试、最大 1 MB，核心运行时先 root 直连（走核心）再以核心 gid 直连，缓存在 `run/groupicons`。
 - 下载一律经 `fetch.rs` 调 `bin/curl`（gidrun、CA、DoH 回退、`curl_why` 文案、统一 deadline）；经核心时用 `-x 127.0.0.1:PROBE_PORT`，凭据写 0600 的 `-K` 文件，不上命令行。
 - module：严格核对 `zipUrl.sha256`、确认 zip 含 `module.prop`，再用 ksud / apd / magisk 安装（重启生效）。core：核对 `SHA256SUMS`、试跑 `--version`，替换后核心起不来就回滚。两者持状态锁。
+
+## Geo 数据更新（`concordd geo update [force]`）
+
+- 只更新 `run/` 里已有的数据库（`Country.mmdb`、`GeoSite.dat`、`GeoIP.dat`、`geoip.metadb`），来源是 MetaCubeX meta-rules-dat 的 latest release（`GEO_BASE_URL` 可覆盖），每个文件连同 `.sha256sum` 一起下载；校验不符不替换，与现有文件相同不动，替换用同目录 rename。有更新时 `concord.sh reload` 让运行中的核心重读。
+- 输出一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1），文案与旧 `geo.sh` 相同（`tests/geo/golden.txt` 由旧脚本录制）。不带 force 时只在 `GEO_AUTO_UPDATE=1` 且距 `run/geo.stamp` 超过 `GEO_UPDATE_HOURS`（6–168，默认 24）时运行；全部成功才写 stamp。
+- 下载经 `fetch.rs`（与升级相同的 curl 规则：gidrun、CA、DoH 回退、curl 原因文案），数据库最大 64 MB、校验文件 4 KB，所有下载共用一个 deadline（`CONCORDD_LIMIT_DOWNLOAD`，180 秒）。
+- 锁：面板 `a=geo_update` 和自动更新在持状态锁时进程内调用（面板到时返回 504「更新 Geo 数据超时」并写 service.log）；终端运行时自己拿锁（force 最多等 120 秒，自动只试一次，忙时 `ERROR busy` 退出码 75；`CONCORD_LOCKED` 指向活着的持锁者时不再拿）。
 
 ## 事务与锁
 

@@ -24,12 +24,13 @@ echo "core \$*" >> "$T/calls"
 exec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", $TP)); s.listen(); time.sleep(3600)' concord-fake-core
 PY
 chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
-for s in ebpf concord geo; do
+for s in ebpf concord; do
   printf '#!/bin/sh\necho "%s.sh $* locked=${CONCORD_LOCKED:-}" >> "%s/calls"\n[ "$1 $2" = "update pb" ] && { echo "boom https://sub.example.com/x" >&2; exit 1; }\necho OK\n' "$s" "$T" > "$D/scripts/$s.sh"
 done
 : > "$T/calls"
-# bin/curl for the updater's subscription downloads (concordd profile, in the worker): /a is a
-# profile, anything else fails like curl -f with the address in its message
+# bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo databases in
+# concordd geo): /a is a profile, anything else fails like curl -f with the address in its message.
+# run/Country.mmdb is there, so the automatic Geo update really downloads (and fails)
 mkdir -p "$T/js"
 {
   echo '#!/bin/sh'
@@ -38,6 +39,7 @@ mkdir -p "$T/js"
   echo 'case "$U" in */a) echo "proxies: []" ;; *) echo "curl: (22) boom https://sub.example.com/x" >&2; exit 22 ;; esac'
 } > "$D/bin/curl"
 chmod 755 "$D/bin/curl"
+printf 'country v1' > "$D/run/Country.mmdb"
 export CONCORD_DIR="$D" CONCORDD_UPDATE_GRACE=0 CONCORD_JS_TMP="$T/js" PROFILE_NO_DROP=1 CURL_NO_DOH=1
 wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null && return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
 
@@ -107,7 +109,8 @@ wait_for "$D/run/service.log" 50 "update failed for B: 下载失败：sub.exampl
 sleep 1
 n=$(grep -c "profile-dl https://sub.example.com/b" "$T/calls"); [ "$n" = 1 ] && ok "updater: failed profile waits 30 min (no retry loop)" || bad "updater retried $n times"
 r=$(awk -F= '$1=="retry_at"{print $2}' "$D/profiles/pb/meta"); [ "${r:-0}" -gt "$(date +%s)" ] && ok "updater: retry_at in the future" || bad "retry_at $r"
-n=$(grep -c "geo.sh update" "$T/calls"); [ "$n" -le 1 ] && ok "updater: geo job not repeated ($n)" || bad "geo ran $n times"
+n=$(grep -c "profile-dl .*/country-lite.mmdb" "$T/calls"); [ "$n" -le 1 ] && ok "updater: failed geo job not repeated ($n downloads)" || bad "geo downloaded $n times"
+check_has "$D/run/service.log" "geo: failed Country.mmdb: github.com：服务器返回错误（curl 22：boom <url>）" "updater: geo failure logged in-process (host and curl's reason)"
 "$B" stop > /dev/null
 # not due when the daemon starts again below (its download would meet the next bin/curl)
 printf 'name=A\ninterval=1\nupdated=%s\n' "$(date +%s)" > "$D/profiles/pa/meta"
@@ -134,6 +137,8 @@ cp "$REPO/files/scripts/lib.sh" "$D/scripts/"
   echo '#!/bin/sh'
   echo 'U=; prev=; out=; cfg='
   echo 'for a; do case "$a" in *update.json|*update.json.sha256|*/releases*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; [ "$prev" = -K ] && cfg=$a; prev=$a; done'
+  echo '# a Geo download that never ends, with a background child that keeps the output pipe open'
+  echo 'case "$*" in *country-lite.mmdb*) ( sleep 1001 ) & sleep 1001 ;; esac'
   echo "[ -n \"\$U\" ] || exec \"$(command -v curl)\" \"\$@\""
   echo "echo \"curl \$*\" >> \"$T/curl.calls\"; [ -n \"\$cfg\" ] && cat \"\$cfg\" >> \"$T/curl.calls\""
   echo "case \"\$(cat \"$T/gh.mode\" 2>/dev/null)\" in"
@@ -154,7 +159,6 @@ chmod 755 "$D/bin/curl"; echo hang > "$T/gh.mode"; echo v0.1.1 > "$D/bin/concord
   echo "exec python3 -c 'import signal,socket,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", $TP)); s.listen(); time.sleep(3600)' concord-fake-core"
 } > "$D/lib/ld-musl-aarch64.so.1"
 # scripts that never end, each with a background child that keeps the output pipe open
-printf '#!/bin/sh\n( sleep 1001 ) & sleep 1001\n' > "$D/scripts/geo.sh"
 {
   echo '#!/bin/sh'
   echo "echo \"concord.sh \$* locked=\${CONCORD_LOCKED:-}\" >> \"$T/calls\""
@@ -169,6 +173,9 @@ printf '#!/bin/sh\n( sleep 1001 ) & sleep 1001\n' > "$D/scripts/geo.sh"
   echo 'exit 0'
 } > "$D/scripts/concord.sh"
 chmod 755 "$D/scripts/"*.sh "$D/lib/ld-musl-aarch64.so.1"
+# the automatic Geo update is not due after the restart: only the panel's request meets the hung
+# download (otherwise it would wait for the updater's own hung run first)
+date +%s > "$D/run/geo.stamp"
 export CONCORD_PKG_LIST="$T/pk.list" CONCORDD_LIMIT_DOWNLOAD=3 CONCORDD_LIMIT_DIAG=6 CONCORDD_LIMIT_CHECK=3 CONCORDD_LIMIT_STOP=4 CURL_NO_DOH=1
 PATH="$T/fbin:$PATH" "$B" start > /dev/null 2>&1 || bad "daemon restart for the time limit tests"
 api() { _m=$1; shift; curl -s -m 30 -o "$T/body" -w '%{http_code}' -X "$_m" -H "X-Token: tok" "http://127.0.0.1:$WP/cgi-bin/api?$1"; }
@@ -182,13 +189,12 @@ t0=$(msecs); c=$(api POST "a=geo_update"); t1=$(msecs)
 [ $((t1 - t0)) -lt 7000 ] && ok "hung geo_update answered at its limit ($((t1 - t0)) ms)" || bad "geo_update took $((t1 - t0)) ms"
 grep -q '"error":"更新 Geo 数据超时（3 秒），已终止"' "$T/body" && ok "timeout answer names what timed out" || bad "timeout body: $(cat "$T/body")"
 no_lock && ok "lock released after the timeout" || bad "lock left after the timeout"
-# (the updater's own automatic geo.sh update may hang on the same stub meanwhile; it has the same
-# 3 s limit, so wait that long before calling anything left over)
+# (the curl of the hung download and its background child are killed with their process group)
 gone_within() { _i=0; while [ $_i -lt "$2" ]; do pgrep -f "$1" > /dev/null || return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
-gone_within "sleep 1001" 45 && ok "whole process group killed (background child too)" || bad "hung script's process group still alive"
+gone_within "sleep 1001" 45 && ok "whole process group killed (background child too)" || bad "hung download's process group still alive"
 t0=$(msecs); c=$(api POST "a=apply"); t1=$(msecs)
 [ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "next locked action runs at once ($((t1 - t0)) ms)" || bad "apply after timeout: $c in $((t1 - t0)) ms"
-check_has "$D/run/service.log" "geo.sh update force timed out after 3 s, killed" "timeout logged"
+check_has "$D/run/service.log" "geo update force timed out after 3 s, killed" "timeout logged"
 
 # update check whose downloads never answer: each part says it did not finish in time, no lock
 t0=$(msecs); c=$(api GET "a=update&op=check"); t1=$(msecs)

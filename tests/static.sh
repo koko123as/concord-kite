@@ -57,7 +57,8 @@ for b in concord curl qjs; do
   fi
 done
 
-# ---- lib.sh JSON strings and download reasons (under each test shell)
+# ---- lib.sh JSON strings (under each test shell); the download reasons (old curl_why) are
+# concordd's now (fetch.rs, unit test why_like_curl_why)
 LT=$(mktemp -d "${TMPDIR:-/tmp}/static-lib.XXXXXX")
 mkdir -p "$LT/run" "$LT/scripts" "$LT/bin" "$LT/m"
 cp "$REPO/files/scripts/lib.sh" "$LT/scripts/"; : > "$LT/settings.ini"
@@ -65,15 +66,12 @@ cp "$REPO/files/scripts/lib.sh" "$LT/scripts/"; : > "$LT/settings.ini"
   printf '%s\n' "$(json_str 'a
 b')" > "$LT/r.nl"
   printf '%s\n' "$(json_str "$(printf 'a\tb')")" > "$LT/r.tab"
-  printf '%s\n' "$(json_str 'plain text')" > "$LT/r.plain"
-  echo 'curl: (28) Connection timed out after 8001 milliseconds' > "$LT/err"
-  VCURL_CT=8 VCURL_MT=20; curl_why 28 "$LT/err" api.github.com > "$LT/r.why" )
+  printf '%s\n' "$(json_str 'plain text')" > "$LT/r.plain" )
 [ "$(cat "$LT/r.nl")" = '"a\nb"' ] && ok "json_str: newline escaped (one JSON line)" || bad "json_str newline: $(cat "$LT/r.nl")"
 [ "$(cat "$LT/r.tab")" = '"a\tb"' ] && ok "json_str: tab escaped" || bad "json_str tab: $(cat "$LT/r.tab")"
 [ "$(cat "$LT/r.plain")" = '"plain text"' ] && ok "json_str: plain string" || bad "json_str plain: $(cat "$LT/r.plain")"
-[ "$(cat "$LT/r.why")" = 'api.github.com：超时（连接 8 秒 / 总共 20 秒）（curl 28：Connection timed out after 8001 milliseconds）' ] && ok "curl_why: host, reason in words, curl's message" || bad "curl_why: $(cat "$LT/r.why")"
 # ---- scripts migrated into concordd are gone, and nothing on the device still calls them
-for g in upgrade.sh fetchicon.sh profiles.sh settings.sh; do
+for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh; do
   [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
   # (customize.sh may name it once: it deletes the old copy on the device)
   if grep -rn "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" 2>/dev/null \

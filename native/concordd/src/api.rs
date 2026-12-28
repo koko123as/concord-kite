@@ -1,8 +1,8 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
 //! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that need the module's scripts (concord.sh apply / start / stop, geo.sh,
-//! ebpf.sh) still run them, under the state lock; module / core updates are update.rs.
+//! that need the module's scripts (concord.sh apply / start / stop, ebpf.sh) still run them, under
+//! the state lock; module / core updates are update.rs, Geo updates geo.rs.
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -1042,13 +1042,23 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
     Err(fail_d(dflt, &why(o, tok, 3), "500 Internal Server Error"))
 }
 
+/// `geo::update` in-process; downloads that run past CONCORDD_LIMIT_DOWNLOAD are killed and the
+/// answer is the same 504 as for a script that timed out
 fn geo_update(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
-    let o = run_script(c.p, "geo.sh", &["update", "force"], None, true, Limit::Download);
+    let l = Limit::Download;
+    let t0 = std::time::Instant::now();
+    let r = crate::geo::update(c.p, true, t0 + l.dur());
     crate::updater::wake();
-    let o = in_time(o, "更新 Geo 数据", Limit::Download)?;
-    script_result(&o, "更新 Geo 数据失败", &c.tok)
+    match r {
+        Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m.unwrap_or_default())))),
+        Err(_) if t0.elapsed() >= l.dur() => {
+            crate::util::log(c.p, "concordd", &format!("geo update force timed out after {} s, killed", l.secs()));
+            Err(timeout("更新 Geo 数据", l))
+        }
+        Err(e) => Err(fail(&redact(&e, &c.tok), "500 Internal Server Error")),
+    }
 }
 
 fn update(c: &Ctx) -> R {

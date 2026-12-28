@@ -17,6 +17,7 @@ mod exitip;
 mod fake6;
 mod fetch;
 mod gen;
+mod geo;
 mod http;
 mod json;
 mod paths;
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use crate::util::{alive, log, Paths};
 
-const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn sock(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.sock")
@@ -224,6 +225,7 @@ fn main() {
         Some("update") => update::main(&p, &args[1..]),
         Some("profile") => profile::main(&p, &args[1..]),
         Some("settings") => settings::main(&args[1..]),
+        Some("geo") => geo::main(&p, &args[1..]),
         Some("profile-worker") => profile::worker_main(),
         Some("version") => {
             println!("concordd {}", env!("CARGO_PKG_VERSION"));

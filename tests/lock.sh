@@ -41,7 +41,8 @@ check_has "$T/e" nested "lock: CONCORD_LOCKED is exported to child scripts"
 # the state-changing commands hold the lock; ebpf.sh's supervisor never inherits it
 grep -q 'start|stop|restart|apply|reload|rollback)' "$REPO/files/scripts/concord.sh" && grep -A2 'start|stop|restart|apply|reload|rollback)' "$REPO/files/scripts/concord.sh" | grep -q take_lock \
   && ok "concord.sh: start/stop/restart/apply/reload/rollback take the lock" || bad "concord.sh: lock missing"
-grep -q 'take_lock try' "$REPO/files/scripts/geo.sh" && ok "geo.sh: automatic update only tries the lock" || bad "geo.sh: no lock"
+# (Geo updates are concordd geo now: tests/geo.sh checks that an automatic run only tries the lock
+# and that a run under its holder does not take it again)
 grep -q 'take_lock' "$REPO/action.sh" && ok "action.sh takes the lock" || bad "action.sh: no lock"
 cat "$REPO"/files/scripts/ebpf*.sh | awk '/^core_reset\(\)/,/^}/'  | grep -q take_lock && bad "ebpf.sh core_reset must not take the lock" || ok "ebpf.sh: core_reset runs outside the lock"
 cat "$REPO"/files/scripts/ebpf*.sh | awk '/^run\(\)/,/^}/'  | grep -q 'unset CONCORD_LOCKED' && ok "ebpf.sh: supervisor drops CONCORD_LOCKED" || bad "ebpf.sh: supervisor keeps CONCORD_LOCKED"

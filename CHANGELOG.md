@@ -23,6 +23,10 @@
 - 行为变化：下载只用自带 curl：先直连，失败且核心在运行时再经核心试一次；不再回退到 busybox wget 和一次性核心下载。`SUB_TLS_VERIFY=0` 现在是 curl 不校验证书（原来是改用不校验证书的 wget）。超过 20 MB 的订阅被拒绝（原来不限）。下载失败的原因改为与检查更新相同的 curl 文案（如「下载失败：主机：服务器返回错误（curl 22：…）」，原来是 wget 的英文原文或「没有返回错误信息」）；远程脚本下载失败同样写明主机和原因。`groups` 不再把找不到 `profile.yaml` 的 grep 报错输出到 stderr。用法提示改为 `usage: concordd profile ...`。
 - 设置并入 concordd：`concordd settings ini|migrate FILE|list NAME|default KEY|schema`（`settings.rs`，定义仍是 `scripts/settings.def`，编译时嵌入），删除 `scripts/settings.sh`（92 行）。安装脚本改为 `bin/concordd settings migrate`（移到 set_perm 之后，保证 concordd 可执行），并删掉设备上的旧 `settings.sh`；`ebpf.sh` 的保留地址段改由 `concordd settings list RESERVED4|RESERVED6` 读取。输出、迁移结果、退出码与旧脚本一致：`tests/settings/` 收了 10 份历代 settings.ini（r7 无结尾换行、r8-fix28、CRLF、空文件、schema 2 的几种 IPv6 假地址组合、比当前新的 schema、空和非数字的 schema 行），旧 `settings.sh` 迁移后的文件和输出作为 golden，新实现逐字节对照通过。
 - 行为变化（设置）：用法提示改为 `usage: concordd settings ...`；文件不存在时报 `concordd settings: FILE missing`；不再读 `SETTINGS_DEF` 环境变量（定义就是编译进去的那份）。
+- Geo 数据更新并入 concordd：`concordd geo update [force]`（`geo.rs`），删除 `scripts/geo.sh`；面板「资源 → 全部更新」和自动更新在进程内调用，不再起脚本，安装脚本删掉设备上的旧 `geo.sh`。规则不变：只更新已有的数据库、对照 `.sha256sum`、相同不替换、有更新时重载核心、全部成功才记时间。输出、退出码和文案与旧脚本一致（`tests/geo.sh` 的 golden 由旧 `geo.sh` 录制，只有用法提示不同）。下载经 `fetch.rs`（与检查更新相同的 curl 规则和失败原因文案）。
+- `lib.sh` 删去已无 Shell 调用者的部分：`vcurl`、`ca_dirs`、`ca_bundle`、`curl_why`（文案由 concordd `fetch.rs` 的单元测试覆盖）、`meta_get` / `meta_set`、`current_id`、`valid_id`、`opt_get`、`find_bb` / `BB`、`PROF` / `OVR`、`SUB_UA` 默认值。
+- 行为变化（Geo）：数据库超过 64 MB、校验文件超过 4 KB 时拒绝（原来不限；目前最大的 geoip.dat 约 17 MB）；面板更新失败时原因直接在 `error` 里，不再另附脚本 stderr 作 `detail`；面板请求到时（180 秒）由 concordd 终止 curl 并返回 504，service.log 记 `geo update force timed out after N s, killed`；用法提示改为 `usage: concordd geo update [force]`。
+- 测试：新增 `tests/geo.sh`（假 Geo release，9 次运行逐字节对照旧脚本录制的 golden，另测状态锁：自动更新忙时 `ERROR busy`、持锁者的子进程不重复拿锁），CI 三种 Shell 都跑；api 测试的假 curl 提供与 run/ 相同的数据库（仍是「已是最新」），daemon 测试的挂起改由 Geo 下载产生、自动更新失败写日志，面板端到端测试真正下载两个新数据库并确认核心重载。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

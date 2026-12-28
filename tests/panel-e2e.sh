@@ -54,9 +54,9 @@ case "\$1" in
 esac
 exit 0
 EOF
-printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK Geo 数据已更新"\n' "$T" > "$D/scripts/geo.sh"
 # bin/curl: a fake GitHub for concordd's updates (update.json / releases / the module zip and its
-# .sha256): answers at once, hangs ($T/check.hang), fails for both parts ($T/check.fail) or for the
+# .sha256) and for the Geo release (newer Country.mmdb / GeoSite.dat than run/ has, with their
+# .sha256sum; concordd geo): answers at once, hangs ($T/check.hang), fails for both parts ($T/check.fail) or for the
 # core only ($T/check.partial); anything else (subscriptions) is the host's curl
 REAL_CURL=$(command -v curl)
 # the newer module the fake update.json points at: a zip with a module.prop, and its sha256
@@ -71,9 +71,15 @@ MKZIP
 cat > "$D/bin/curl" <<EOF
 #!/bin/sh
 U=; prev=; out=
-for a; do case "\$a" in *update.json|*/releases*|*/m.zip|*/m.zip.sha256) U=\$a ;; esac; [ "\$prev" = -o ] && out=\$a; prev=\$a; done
+for a; do case "\$a" in *update.json|*/releases*|*/m.zip|*/m.zip.sha256|*/country-lite.mmdb*|*/geosite.dat*) U=\$a ;; esac; [ "\$prev" = -o ] && out=\$a; prev=\$a; done
 [ -n "\$U" ] || exec "$REAL_CURL" "\$@"
 echo "curl \$U" >> "$T/calls"
+case "\$U" in
+  */country-lite.mmdb) printf 'country v2' > "\$out"; exit 0 ;;
+  */geosite.dat) printf 'geosite v2' > "\$out"; exit 0 ;;
+  */country-lite.mmdb.sha256sum) printf 'country v2' | sha256sum > "\$out"; exit 0 ;;
+  */geosite.dat.sha256sum) printf 'geosite v2' | sha256sum > "\$out"; exit 0 ;;
+esac
 [ -f "$T/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }
 t28() { echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28; }
 [ -f "$T/check.fail" ] && t28
@@ -142,6 +148,8 @@ printf 'mixed-port: 0\n# rev a\n' > "$D/revisions/1766000000.yaml"; printf 'how=
 printf 'mixed-port: 0\n# rev b\n' > "$D/revisions/1766100000.yaml"; printf 'how=start\nprofile=机场 A\n' > "$D/revisions/1766100000.meta"
 cp "$D/revisions/1766100000.yaml" "$D/run/profile.gen.yaml"; echo 1766100000 > "$D/run/rev.cur"
 head -c 2000 /dev/zero > "$D/run/Country.mmdb"; head -c 5000 /dev/zero > "$D/run/GeoSite.dat"
+# the automatic Geo update is not due (only the panel's 全部更新 downloads the newer databases)
+date +%s > "$D/run/geo.stamp"
 printf 'core line 1\ncore line 2\n' > "$D/run/concord.log"
 printf '[2026-12-28 10:00:00] module started\n' > "$D/run/service.log"
 : > "$T/calls"; : > "$T/ctl-calls"
@@ -152,10 +160,8 @@ PIDS="$PIDS $!"
 # the core's probe listener: the exit address follows the node selected in PROXY
 python3 "$REPO/tests/panel/mock-probe.py" "$PROBE_PORT" "$TOK" "$CTL_PORT" "$T" "$T/probe.log" > "$T/probe.out" 2>&1 &
 PIDS="$PIDS $!"
-# no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug). The
-# scripts find busybox themselves (lib.sh find_bb: KSU / Magisk / APatch paths, then PATH), here
-# the stand-in in PATH
-ln -sf "$T/tools/bbwrap" "$T/bin/busybox"
+# no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug); concordd
+# and the scripts need no busybox
 mkdir -p "$T/js"
 PATH="$T/bin:$PATH" CURL_NO_DOH=1 PROFILE_NO_DROP=1 CONCORD_JS_TMP="$T/js" CONCORD_DIR="$D" CONCORDD_LIMIT_DIAG=25 CONCORDD_LIMIT_CHECK=4 CONCORDD_LIMIT_STOP=4 CONCORD_PKG_LIST="$T/sys/packages.list" \
   CONCORD_MODULE_PROP="$T/sys/module.prop" CONCORD_DIAG_FILE="$T/diag.txt" CONCORD_NO_SUPERVISE=1 \

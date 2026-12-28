@@ -5,8 +5,9 @@
 #   SERVER=cgi:              busybox httpd + the shell CGI of r8-fix29 (tests/api/cgi-r8-fix29),
 #                            how the golden answers were recorded
 # JSON bodies are compared by meaning (python3 json, key order free); keys listed for a case are
-# only checked for presence (random ids). Heavy scripts (concord.sh start/apply, geo.sh) are stubs
-# that record their calls; the module / core update talks to a fake bin/curl.
+# only checked for presence (random ids). Heavy scripts (concord.sh start/apply) are stubs that
+# record their calls; the module / core update and the Geo update talk to a fake bin/curl (it
+# serves the databases already in run/, so the Geo answer stays "已是最新").
 # UPDATE_GOLDEN=1 rewrites tests/api/golden/ (only with SERVER=cgi).  BENCH=1 prints latencies.
 # shellcheck disable=SC2015
 set -u
@@ -46,8 +47,7 @@ case "\$1" in
 esac
 exit 0
 EOF
-printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK 已是最新"\n' "$T" > "$D/scripts/geo.sh"
-# bin/curl: a fake GitHub for concordd's update module (update.json / releases)
+# bin/curl: a fake GitHub for concordd's update module (update.json / releases) and concordd geo
 mkdir -p "$D/bin"; echo v0.1.1+3 > "$D/bin/concord.tag"
 cat > "$D/bin/curl" <<EOF
 #!/bin/sh
@@ -55,6 +55,12 @@ U=; prev=; out=
 for a; do case "\$a" in http*) U=\$a ;; esac; [ "\$prev" = -o ] && out=\$a; prev=\$a; done
 echo "curl \$U" >> "$T/calls"
 case "\$U" in
+  # Geo release: the same bytes as run/Country.mmdb / run/GeoSite.dat below, and their checksums (before
+  # */releases*: the Geo release is under github.com/.../releases/download/latest)
+  */country-lite.mmdb) head -c 1000 /dev/zero > "\$out" ;;
+  */geosite.dat) head -c 2500 /dev/zero > "\$out" ;;
+  */country-lite.mmdb.sha256sum) head -c 1000 /dev/zero | sha256sum > "\$out" ;;
+  */geosite.dat.sha256sum) head -c 2500 /dev/zero | sha256sum > "\$out" ;;
   *update.json) echo '{"version":"v0.1.1+3-r8-fixTEST","versionCode":99,"zipUrl":"https://x.invalid/m.zip"}' > "\$out" ;;
   */releases*) echo '[{"tag_name":"v0.1.1+3","prerelease":false,"assets":[{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}]}]' > "\$out" ;;
   *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
@@ -104,10 +110,24 @@ start_server() {
         -e "s|/data/adb/modules/concord_tproxy/module.prop|$T/sys/module.prop|g" -e "s|/sdcard/concord-diag.txt|$T/diag.txt|g" -e '1s|^#!/system/bin/sh|#!/bin/sh|' \
         "$REPO/tests/api/cgi-r8-fix29" > "$D/www/cgi-bin/api"
       chmod 755 "$D/www/cgi-bin/api"
+      # ... and lib.sh helpers it used that only the migrated scripts needed (test-only copies of
+      # the r8-fix32 lib.sh ones, sourced right after lib.sh)
+      cat > "$T/cgi-compat.sh" <<'SH'
+PROF=$DIR/profiles
+OVR=$DIR/override
+SUB_UA=${SUB_UA:-clash.meta}
+meta_get() { [ -f "$PROF/$1/meta" ] && awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$PROF/$1/meta"; }
+current_id() { _c=$(cat "$PROF/current" 2>/dev/null); [ -n "$_c" ] && [ -d "$PROF/$_c" ] && echo "$_c"; }
+valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
+opt_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$OVR/options" 2>/dev/null; }
+SH
+      sed -i "s|^\. \"\$DIR/scripts/lib.sh\"\$|&; . \"$T/cgi-compat.sh\"|" "$D/www/cgi-bin/api"
+      grep -q 'cgi-compat.sh' "$D/www/cgi-bin/api" || { echo "cgi: lib.sh line not found"; exit 1; }
       # the old CGI still calls the scripts that moved into concordd: test-only stand-ins
       _b=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
       printf '#!/bin/sh\nCONCORD_DIR="%s" exec "%s" profile "$@"\n' "$D" "$_b" > "$D/scripts/profiles.sh"
       printf '#!/bin/sh\nCONCORD_DIR="%s" exec "%s" update "$@"\n' "$D" "$_b" > "$D/scripts/upgrade.sh"
+      printf '#!/bin/sh\nCONCORD_DIR="%s" exec "%s" geo "$@"\n' "$D" "$_b" > "$D/scripts/geo.sh"
       for f in "$D/run/ui"/*; do ln -sf "$f" "$D/www/$(basename "$f")"; done
       printf 'A:127.0.0.1\nD:*\n.js:application/javascript\n' > "$D/www/httpd.conf"
       ( cd "$D/www" && PATH="$T/bin:$PATH" BB="$T/tools/bbwrap" exec busybox httpd -f -p "127.0.0.1:$PORT" -h "$D/www" -c "$D/www/httpd.conf" ) &
