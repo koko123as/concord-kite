@@ -3,7 +3,7 @@ import { getJson, getText, post, type Profile, type Revision } from '../api';
 import { refreshProfiles, refreshProxies, refreshStatus, useProfiles } from '../data';
 import { ago, bytes, dateTime, daysLeft } from '../fmt';
 import { back, go } from '../router';
-import { run, toast, useStore } from '../store';
+import { run, runOr, toast, usePending } from '../store';
 import { Icon } from '../ui/icons';
 import {
   Button,
@@ -43,7 +43,7 @@ function AddSheet(props: { close: () => void }) {
   const [url, setUrl] = useState('');
   const [yaml, setYaml] = useState('');
   const [mode, setMode] = useState<'full' | 'nodes'>('full');
-  const busy = useStore((s) => s.busy);
+  const adding = usePending().includes('正在添加配置');
   const valid = kind === 'url' ? /^https?:\/\/\S+$/i.test(url.trim()) : yaml.trim().length > 0;
   const pickFile = () => {
     const i = document.createElement('input');
@@ -73,8 +73,8 @@ function AddSheet(props: { close: () => void }) {
         title="添加配置"
         onClose={props.close}
         action={
-          <Button disabled={!valid || !!busy} onClick={save}>
-            {busy ? '添加中…' : '保存'}
+          <Button disabled={!valid || adding} onClick={save}>
+            {adding ? '添加中…' : '保存'}
           </Button>
         }
       />
@@ -123,35 +123,54 @@ function EditSheet(props: { p: Profile; close: () => void }) {
   const [name, setName] = useState(p.name);
   const [url, setUrl] = useState('');
   const [url0, setUrl0] = useState('');
+  const [urlErr, setUrlErr] = useState('');
   const [iv, setIv] = useState(String(p.interval || 0));
   const [mode, setMode] = useState(p.mode === 'nodes' ? 'nodes' : 'full');
-  const busy = useStore((s) => s.busy);
+  // this form's own save; other module actions (a diagnosis, an update ...) do not block it
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState('');
+  const loadUrl = () => {
+    setUrlErr('');
+    getJson<{ url: string }>('profile_get', { id: p.id })
+      .then((r) => {
+        setUrl(r.url || '');
+        setUrl0(r.url || '');
+      })
+      .catch((e) => setUrlErr(e instanceof Error ? e.message : String(e)));
+  };
   useEffect(() => {
-    if (p.type === 'url')
-      getJson<{ url: string }>('profile_get', { id: p.id })
-        .then((r) => {
-          setUrl(r.url || '');
-          setUrl0(r.url || '');
-        })
-        .catch(() => {});
+    if (p.type === 'url') loadUrl();
   }, []);
+  const nameBad = !name.trim();
   const ivBad = !/^\d{1,4}$/.test(iv) || Number(iv) > 8760;
   const urlBad = p.type === 'url' && !!url && !/^https?:\/\/\S+$/i.test(url.trim());
-  const save = async () => {
+  const changes = () => {
     const q: Record<string, string> = { id: p.id };
     if (name.trim() && name.trim() !== p.name) q.name = name.trim();
     if (mode !== p.mode) q.mode = mode;
     if (p.type === 'url' && iv !== String(p.interval || 0)) q.interval = iv;
-    const body = p.type === 'url' && url.trim() !== url0 ? url.trim() : '';
-    if (Object.keys(q).length === 1 && !body) {
+    const body = p.type === 'url' && url.trim() !== url0 && url.trim() ? url.trim() : '';
+    return { q, body, dirty: Object.keys(q).length > 1 || !!body };
+  };
+  const { dirty } = changes();
+  const invalid = nameBad || ivBad || urlBad;
+  const save = async () => {
+    const { q, body, dirty } = changes();
+    if (!dirty) {
       props.close();
       return;
     }
-    const r = await run('正在保存', () => post('profile_set', q, body));
-    if (r?.ok) {
+    setSaving(true);
+    setSaveErr('');
+    const r = await runOr('正在保存配置 ' + p.id, () => post('profile_set', q, body));
+    setSaving(false);
+    if (r.ok && r.value?.ok) {
       props.close();
-      applyToast(r);
+      applyToast(r.value);
       after();
+    } else if (!r.ok) {
+      setSaveErr(r.error);
+      toast(r.error, 'error');
     }
   };
   return (
@@ -160,17 +179,25 @@ function EditSheet(props: { p: Profile; close: () => void }) {
         title="编辑配置"
         onClose={props.close}
         action={
-          <Button disabled={!!busy || ivBad || urlBad || !name.trim()} onClick={save}>
-            保存
+          <Button disabled={saving || invalid || !dirty} onClick={save}>
+            {saving ? '保存中…' : '保存'}
           </Button>
         }
       />
       <div class="sheet-body">
-        <Field label="名称" value={name} onInput={setName} />
+        <Field label="名称" value={name} onInput={setName} error={nameBad ? '名称不能为空' : ''} />
         {p.type === 'url' && (
           <>
-            <Field label="URL" value={url} onInput={setUrl} mono error={urlBad ? '请输入 http(s) 链接' : ''} />
-            <Field label="自动更新间隔（小时，0 = 关闭）" value={iv} onInput={(v) => setIv(v.replace(/\D/g, ''))} type="text" error={ivBad ? '0 到 8760' : ''} />
+            <Field label="URL" value={url} onInput={setUrl} mono error={urlBad ? '请输入 http(s) 链接' : ''} placeholder={urlErr ? '没有读到当前链接，留空则不修改' : ''} />
+            {urlErr && (
+              <div class="op-error" role="alert">
+                <span>读取订阅链接失败：{urlErr}</span>
+                <button class="op-retry" onClick={loadUrl}>
+                  重试
+                </button>
+              </div>
+            )}
+            <Field label="自动更新间隔（小时，0 = 关闭）" value={iv} onInput={(v) => setIv(v.replace(/\D/g, ''))} type="text" error={ivBad ? '请输入 0 到 8760 的整数' : ''} />
           </>
         )}
         <div class="field gap-top">
@@ -184,6 +211,15 @@ function EditSheet(props: { p: Profile; close: () => void }) {
             ]}
           />
         </div>
+        {saveErr && !saving && (
+          <div class="op-error gap-top" role="alert">
+            <span>保存失败：{saveErr}</span>
+            <button class="op-retry" onClick={save}>
+              重试
+            </button>
+          </div>
+        )}
+        {!dirty && !invalid && <p class="field-hint gap-top">没有改动</p>}
       </div>
     </>
   );
@@ -232,7 +268,7 @@ async function profileMenu(p: Profile) {
 
 function ProfileItem(props: { p: Profile }) {
   const p = props.p;
-  const busy = useStore((s) => s.busy);
+  const switching = usePending().includes('正在切换配置');
   const ui = p.userinfo;
   const select = async () => {
     if (p.current) return;
@@ -245,7 +281,7 @@ function ProfileItem(props: { p: Profile }) {
     <button
       class={`profile-item pressable ${p.current ? 'selected' : ''}`}
       onClick={select}
-      disabled={!!busy && busy !== ''}
+      disabled={switching}
       onContextMenu={(e) => {
         e.preventDefault();
         profileMenu(p);
@@ -259,7 +295,7 @@ function ProfileItem(props: { p: Profile }) {
         <span class="profile-sub">{subtitle(p)}</span>
       </span>
       <span class="profile-trail">
-        {busy === '正在切换配置' && !p.current ? null : <span>{ago(p.updated)}</span>}
+        {switching && !p.current ? null : <span>{ago(p.updated)}</span>}
         {p.current && <SelectionBadge size={24} />}
         <IconButton icon="more" label="更多" onClick={() => profileMenu(p)} />
       </span>
@@ -269,7 +305,7 @@ function ProfileItem(props: { p: Profile }) {
 
 export function Profiles() {
   const { profiles, loaded } = useProfiles();
-  const busy = useStore((s) => s.busy);
+  const updatingAll = usePending().includes('正在更新全部配置');
   const add = () => openSheet((c) => <AddSheet close={c} />);
   const updateAll = async () => {
     const r = await run('正在更新全部配置', () => post('profile_update'));
@@ -281,7 +317,7 @@ export function Profiles() {
     <Page
       title="配置"
       actions={[
-        ...(hasUrl ? [{ icon: 'sync', label: '全部更新', onClick: updateAll, disabled: !!busy, spin: busy === '正在更新全部配置' }] : []),
+        ...(hasUrl ? [{ icon: 'sync', label: '全部更新', onClick: updateAll, disabled: updatingAll, spin: updatingAll }] : []),
         { icon: 'history', label: '修订记录', onClick: () => go('profiles', 'revisions') },
         { icon: 'plus', label: '添加配置', onClick: add },
       ]}
@@ -316,7 +352,7 @@ function RulesPage(props: { id: string }) {
   const [lines, setLines] = useState<string[] | null>(null);
   const [groups, setGroups] = useState<string[]>([]);
   const [raw, setRaw] = useState<string | null>(null);
-  const busy = useStore((s) => s.busy);
+  const savingRules = usePending().includes('正在保存规则');
   useEffect(() => {
     getText('rules', { id: props.id })
       .then((t) => setLines(t.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim())))
@@ -400,7 +436,7 @@ function RulesPage(props: { id: string }) {
               取消
             </Button>
             <Button
-              disabled={!!busy}
+              disabled={savingRules}
               onClick={async () => {
                 if (await save(raw.split('\n').map((l) => l.trim()).filter(Boolean))) setRaw(null);
               }}
@@ -440,7 +476,7 @@ function RulesPage(props: { id: string }) {
 function ScriptPage(props: { id: string }) {
   const [code, setCode] = useState<string | null>(null);
   const [url, setUrl] = useState('');
-  const busy = useStore((s) => s.busy);
+  const savingScript = usePending().includes('正在保存脚本');
   useEffect(() => {
     getJson<{ code: string; url: string }>('script', { id: props.id })
       .then((r) => {
@@ -457,7 +493,7 @@ function ScriptPage(props: { id: string }) {
     }
   };
   return (
-    <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || !!busy }]}>
+    <Page title="脚本" sub actions={[{ icon: 'check', label: '保存', onClick: save, disabled: code === null || savingScript }]}>
       {code === null ? (
         <div class="loading-full">
           <Spinner size={32} />
@@ -476,7 +512,7 @@ function YamlPage(props: { id: string }) {
   const { profiles } = useProfiles();
   const p = profiles.find((x) => x.id === props.id);
   const [text, setText] = useState<string | null>(null);
-  const busy = useStore((s) => s.busy);
+  const savingYaml = usePending().includes('正在保存配置文件');
   useEffect(() => {
     getText('profile_yaml', { id: props.id })
       .then(setText)
@@ -491,7 +527,7 @@ function YamlPage(props: { id: string }) {
   };
   const editable = p?.type !== 'url';
   return (
-    <Page title={p?.name || '配置文件'} sub actions={editable ? [{ icon: 'check', label: '保存', onClick: save, disabled: text === null || !!busy }] : []}>
+    <Page title={p?.name || '配置文件'} sub actions={editable ? [{ icon: 'check', label: '保存', onClick: save, disabled: text === null || savingYaml }] : []}>
       {text === null ? (
         <div class="loading-full">
           <Spinner size={32} />

@@ -17,6 +17,7 @@ import { ago, bytes } from '../fmt';
 import { go } from '../router';
 import { run, toast } from '../store';
 import { Icon } from '../ui/icons';
+import { GroupIcon } from '../ui/groupicon';
 import { Button, Chip, Empty, IconButton, ListItem, Page, SearchField, Section, SelectionBadge, Spinner } from '../ui/kit';
 
 const OPEN_KEY = 'concord/proxies-open';
@@ -118,7 +119,7 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
   return (
     <div>
       <button class={`group-head ${props.open ? 'open' : ''}`} onClick={props.toggle} aria-expanded={props.open}>
-        <span class="mono-tile">{[...g.name][0]}</span>
+        <GroupIcon name={g.name} icon={g.icon} />
         <span class="group-sum">
           <b>{g.name}</b>
           {g.now && <span>{g.now}</span>}

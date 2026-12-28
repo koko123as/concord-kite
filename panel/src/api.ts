@@ -38,8 +38,43 @@ function qs(q: Query): string {
     .join('&');
 }
 
+/**
+ * How long the panel waits for an answer, per action: the daemon's own time limit for the
+ * script behind it (native/concordd/src/util.rs Limit) plus its 20 s wait for the state lock and
+ * a margin. Reads answer at once.
+ */
+export function timeoutFor(a: string, q: Query = {}, post = false): number {
+  const s = (sec: number) => (sec + 30) * 1000;
+  switch (a) {
+    case 'diag':
+      return s(60);
+    case 'update':
+      return q.op === 'module' || q.op === 'core' ? s(180) : s(30);
+    case 'profile_add':
+      return s(180 + 90);
+    case 'profile_update':
+      return q.id ? s(180 + 90) : s(300 + 90);
+    case 'geo_update':
+      return s(180);
+    case 'core':
+      return q.op === 'stop' ? s(45) : s(120 + 15);
+    case 'settings':
+      return post ? s(120 + 90) : 20000;
+    case 'groupicon':
+      return s(20);
+    case 'appicon':
+      return 30000;
+    default:
+      // profile_set / select / delete / yaml / rules / script / options / apply / revisions
+      return post ? s(60 + 90) : 20000;
+  }
+}
+
 async function raw(a: string, q: Query = {}, body?: string, token = getToken()): Promise<Response> {
   const post = body !== undefined;
+  const ms = timeoutFor(a, q, post);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
   let r: Response;
   try {
     r = await fetch(`/cgi-bin/api?${qs({ a, ...q })}`, {
@@ -47,10 +82,14 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
       headers: { 'X-Token': token, ...(post ? { 'Content-Type': 'text/plain;charset=utf-8' } : {}) },
       body: post ? body : undefined,
       cache: 'no-store',
+      signal: ac.signal,
     });
   } catch {
+    clearTimeout(timer);
+    if (ac.signal.aborted) throw new ApiError(`模块后台 ${Math.round(ms / 1000)} 秒没有回应，已放弃这次请求`, 0);
     throw new ApiError(`无法连接模块后台（${location.host}）`, 0);
   }
+  clearTimeout(timer);
   if (r.status === 401) {
     setState({ auth: 'login' });
     throw new ApiError('需要密码（token）', 401);
@@ -68,6 +107,29 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
   return r;
 }
 
+/** An image the API serves (app / proxy-group icon) as a blob, with the token header an <img>
+ * cannot send; null when there is none. Never hangs (time limit as for any request). */
+export async function getImage(a: string, q: Query): Promise<{ blob: Blob | null; label: string }> {
+  const ms = timeoutFor(a, q);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    const r = await fetch(`/cgi-bin/api?${qs({ a, ...q })}`, { headers: { 'X-Token': getToken() }, signal: ac.signal });
+    let label = '';
+    try {
+      label = decodeURIComponent(r.headers.get('x-app-label') || '');
+    } catch {
+      /* not encoded */
+    }
+    const ok = r.ok && (r.headers.get('content-type') || '').startsWith('image/');
+    return { blob: ok ? await r.blob() : null, label };
+  } catch {
+    return { blob: null, label: '' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function getJson<T>(a: string, q: Query = {}): Promise<T> {
   return (await raw(a, q)).json() as Promise<T>;
 }
@@ -83,11 +145,15 @@ export async function postText(a: string, q: Query = {}, body = ''): Promise<str
 
 /** Checks a password without touching the stored one. */
 export async function tryToken(t: string): Promise<boolean> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 20000);
   try {
-    const r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store' });
+    const r = await fetch('/cgi-bin/api?a=status', { headers: { 'X-Token': t }, cache: 'no-store', signal: ac.signal });
     return r.ok;
   } catch {
     throw new ApiError(`无法连接模块后台（${location.host}）`, 0);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -172,6 +238,8 @@ export interface AppEntry {
   p: string;
   u: number;
   s: number;
+  /** the app's label, once its icon was read from the APK */
+  n?: string;
 }
 export interface Revision {
   ts: number;
@@ -196,6 +264,9 @@ export interface UpdatePart {
 export interface UpdateCheck {
   module?: UpdatePart;
   core?: UpdatePart;
+  /** the whole check failed (timeout, no answer) */
+  error?: string;
+  detail?: string;
 }
 
 /** A human line for an apply result ("SAVED ..." / "OK ..." / "ERROR ..."). */

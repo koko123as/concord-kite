@@ -4,8 +4,9 @@ import { getConfigs, setMode } from '../clash';
 import { orderedGroups, refreshProfiles, refreshStatus, useLive, useProfiles, useProxies, useRunning } from '../data';
 import { bytes, bytesParts, daysLeft, speedParts } from '../fmt';
 import { go, switchTab } from '../router';
-import { run, toast, useStore } from '../store';
+import { run, runOr, toast, usePending, useStore } from '../store';
 import { Icon } from '../ui/icons';
+import { GroupIcon } from '../ui/groupicon';
 import { Card, Chip, IconButton, InfoHeader, Page, Progress, Segmented, Spinner } from '../ui/kit';
 
 // ---------------------------------------------------------------- status (FlClash's current outbound card)
@@ -51,10 +52,14 @@ function cookiePath(r = 50, lobes = 8, depth = 0.08): string {
 const COOKIE = cookiePath();
 const BLOB = cookiePath(48, 5, 0.12);
 
+/** the module actions that start / stop the core (one at a time) */
+const CORE_OPS = ['正在启动', '正在停止', '正在重启核心'];
+
 function StatusCard() {
   const st = useStore((s) => s.status);
-  const busy = useStore((s) => s.busy);
+  const pending = usePending();
   const running = !!st?.running;
+  const [opErr, setOpErr] = useState('');
   const [ip, setIp] = useState<IpInfo | null>(ipCache?.info || null);
   useEffect(() => {
     let live = true;
@@ -64,13 +69,21 @@ function StatusCard() {
     };
   }, [running]);
   const failed = !running && !!st?.lastError;
+  const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
+    if (coreBusy) return;
     const op = running ? 'stop' : 'start';
-    const r = await run(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }));
+    setOpErr('');
+    const r = await runOr(op === 'start' ? '正在启动' : '正在停止', () => post('core', { op }));
+    // what the daemon really did, whatever the answer was
     await refreshStatus();
-    if (r?.ok) toast(op === 'start' ? '已启动' : '已停止', 'success');
+    if (r.ok && r.value?.ok) toast(op === 'start' ? '已启动' : '已停止', 'success');
+    else if (!r.ok) {
+      const msg = `${op === 'start' ? '启动' : '停止'}失败：${r.error}`;
+      setOpErr(msg);
+      toast(msg, 'error');
+    }
   };
-  const coreBusy = busy === '正在启动' || busy === '正在停止';
   return (
     <Card class="status-card span2">
       <svg class="status-blob" viewBox="0 0 100 100" aria-hidden="true">
@@ -104,7 +117,7 @@ function StatusCard() {
             <Chip tone={running ? 'success' : 'plain'}>eBPF</Chip>
           </div>
         </div>
-        <button class={`power ${coreBusy ? 'busy' : ''}`} aria-label={running ? '停止' : '启动'} disabled={!!busy} onClick={toggle}>
+        <button class={`power ${coreBusy ? 'busy' : ''}`} aria-label={running ? '停止' : '启动'} aria-busy={coreBusy} disabled={coreBusy} onClick={toggle}>
           {running ? (
             <svg class="shape" viewBox="0 0 100 100" aria-hidden="true">
               <path d={COOKIE} fill="currentColor" />
@@ -118,6 +131,14 @@ function StatusCard() {
           {coreBusy ? <Spinner size={30} /> : <Icon name={running ? 'pause' : 'power'} />}
         </button>
       </div>
+      {opErr && !coreBusy && (
+        <div class="op-error" role="alert">
+          <span>{opErr}</span>
+          <button class="op-retry" onClick={toggle}>
+            重试
+          </button>
+        </div>
+      )}
       <div class="status-meta">
         <div>
           <div class="meta-label">配置</div>
@@ -232,7 +253,7 @@ function ModeCard() {
 // ---------------------------------------------------------------- profile
 function ProfileCard() {
   const { profiles } = useProfiles();
-  const busy = useStore((s) => s.busy);
+  const updating = usePending().includes('正在更新配置');
   const cur = profiles.find((p) => p.current);
   const ui = cur?.userinfo;
   const used = ui ? ui.upload + ui.download : 0;
@@ -245,7 +266,7 @@ function ProfileCard() {
   return (
     <Card class="span2">
       <InfoHeader icon="profiles" title="配置">
-        {cur?.type === 'url' && <IconButton icon="sync" label="更新" spin={busy === '正在更新配置'} disabled={!!busy} onClick={update} />}
+        {cur?.type === 'url' && <IconButton icon="sync" label="更新" spin={updating} disabled={updating} onClick={update} />}
         <IconButton icon="chevronRight" label="配置" onClick={() => switchTab('profiles')} />
       </InfoHeader>
       {cur ? (
@@ -299,7 +320,7 @@ function GroupsCard() {
         {!running && <div class="muted small">核心没有运行</div>}
         {groups.slice(0, 4).map((g) => (
           <button key={g.name} class="mini-row" onClick={() => switchTab('proxies')}>
-            <span class="mono-tile">{[...g.name][0]}</span>
+            <GroupIcon name={g.name} icon={g.icon} />
             <span class="mini-main">
               <b>{g.name}</b>
               <span>{g.now || g.type}</span>

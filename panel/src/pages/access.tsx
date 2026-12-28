@@ -2,17 +2,26 @@
 //   白名单模式 = APP_MODE=proxy  (only PROXY_PACKAGES go through the proxy)
 //   黑名单模式 = APP_MODE=bypass (BYPASS_PACKAGES go direct, everything else through the proxy)
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { getJson, getToken, type AppEntry } from '../api';
+import { getImage, getJson, type AppEntry } from '../api';
 import { back } from '../router';
 import { saveSettings, useSettings } from '../settings';
-import { toast, useStore } from '../store';
+import { toast, usePending } from '../store';
 import { Icon } from '../ui/icons';
 import { Button, Empty, ListItem, optionsSheet, Page, SearchField, Section, Segmented, Spinner, Switch } from '../ui/kit';
 
 const split = (s: string) => s.split(/\s+/).filter(Boolean);
 
-// icons: fetched with the token header (an <img> cannot send it), 4 at a time, as they scroll in
+// icons: fetched with the token header (an <img> cannot send it), 4 at a time, as they scroll in.
+// Every row shows the placeholder until (unless) the app's own icon arrives; a failed or missing
+// icon keeps the placeholder, never an empty space.
+const PLACEHOLDER =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="13" fill="#8a8f98" fill-opacity=".18"/><g fill="#8a8f98"><rect x="12" y="12" width="10" height="10" rx="3"/><rect x="26" y="12" width="10" height="10" rx="3"/><rect x="12" y="26" width="10" height="10" rx="3"/><rect x="26" y="26" width="10" height="10" rx="5"/></g></svg>',
+  );
 const iconCache = new Map<string, string>();
+const labelCache = new Map<string, string>();
+let onLabel: ((p: string, l: string) => void) | null = null;
 const queue: HTMLImageElement[] = [];
 let active = 0;
 function pump() {
@@ -20,16 +29,15 @@ function pump() {
     const el = queue.shift()!;
     const p = el.dataset.p!;
     active++;
-    fetch(`/cgi-bin/api?a=appicon&p=${encodeURIComponent(p)}`, { headers: { 'X-Token': getToken() } })
-      .then((r) => (r.ok && (r.headers.get('content-type') || '').startsWith('image/') ? r.blob() : null))
-      .then((b) => {
-        const u = b ? URL.createObjectURL(b) : '';
+    getImage('appicon', { p })
+      .then(({ blob, label }) => {
+        const u = blob ? URL.createObjectURL(blob) : '';
         iconCache.set(p, u);
         if (u) el.src = u;
-        else el.style.visibility = 'hidden';
-      })
-      .catch(() => {
-        el.style.visibility = 'hidden';
+        if (label) {
+          labelCache.set(p, label);
+          onLabel?.(p, label);
+        }
       })
       .finally(() => {
         active--;
@@ -59,19 +67,38 @@ function AppIcon(props: { p: string }) {
     if (!el) return;
     const c = iconCache.get(props.p);
     if (c !== undefined) {
-      if (c) el.src = c;
-      else el.style.visibility = 'hidden';
+      el.src = c || PLACEHOLDER;
       return;
     }
-    io?.observe(el);
-    return () => io?.unobserve(el);
+    el.src = PLACEHOLDER;
+    if (!io) {
+      queue.push(el);
+      pump();
+      return;
+    }
+    io.observe(el);
+    return () => io.unobserve(el);
   }, [props.p]);
-  return <img ref={ref} class="app-icon" data-p={props.p} alt="" />;
+  // a broken image (bad bytes) falls back to the placeholder too
+  return (
+    <img
+      ref={ref}
+      class="app-icon"
+      data-p={props.p}
+      src={PLACEHOLDER}
+      alt=""
+      onError={(e) => {
+        const el = e.currentTarget as HTMLImageElement;
+        if (el.src !== PLACEHOLDER) el.src = PLACEHOLDER;
+      }}
+    />
+  );
 }
 
 export function Access() {
   const { s } = useSettings();
-  const busy = useStore((x) => x.busy);
+  const saving = usePending().includes('正在保存设置');
+  const [labels, setLabels] = useState<Record<string, string>>({});
   const [apps, setApps] = useState<AppEntry[] | null>(null);
   const [mode, setMode] = useState<'bypass' | 'proxy'>('bypass');
   const [sel, setSel] = useState<{ bypass: Set<string>; proxy: Set<string> }>({ bypass: new Set(), proxy: new Set() });
@@ -87,8 +114,20 @@ export function Access() {
     setSel({ bypass: new Set(split(s.editable.BYPASS_PACKAGES || '')), proxy: new Set(split(s.editable.PROXY_PACKAGES || '')) });
   }, [s]);
   useEffect(() => {
+    onLabel = (p, l) => setLabels((x) => (x[p] === l ? x : { ...x, [p]: l }));
+    return () => {
+      onLabel = null;
+    };
+  }, []);
+  useEffect(() => {
     getJson<{ apps: AppEntry[] }>('apps')
-      .then((r) => setApps(r.apps || []))
+      .then((r) => {
+        const l: Record<string, string> = {};
+        for (const a of r.apps || []) if (a.n) l[a.p] = a.n;
+        for (const [p, n] of labelCache) l[p] = n;
+        setLabels(l);
+        setApps(r.apps || []);
+      })
       .catch((e) => (setApps([]), toast(e.message, 'error')));
   }, []);
 
@@ -100,12 +139,13 @@ export function Access() {
       if (seen.has(a.p)) return false; // one row per package (every user / profile shares it)
       seen.add(a.p);
       if (!showSys && a.s && !cur.has(a.p)) return false;
-      return !qq || a.p.toLowerCase().includes(qq);
+      return !qq || a.p.toLowerCase().includes(qq) || (labels[a.p] || '').toLowerCase().includes(qq);
     });
     // selected packages that are not installed (any more) stay visible so they can be removed
     for (const p of cur) if (!seen.has(p) && (!qq || p.includes(qq))) l.push({ p, u: -1, s: 0 });
-    return l.sort((a, b) => (sort === 'selected' ? Number(cur.has(b.p)) - Number(cur.has(a.p)) : 0) || a.p.localeCompare(b.p));
-  }, [apps, q, showSys, cur, sort, mode]);
+    const name = (a: AppEntry) => labels[a.p] || a.p;
+    return l.sort((a, b) => (sort === 'selected' ? Number(cur.has(b.p)) - Number(cur.has(a.p)) : 0) || name(a).localeCompare(name(b)));
+  }, [apps, q, showSys, cur, sort, mode, labels]);
 
   const toggle = (p: string) => {
     const n = new Set(cur);
@@ -172,7 +212,7 @@ export function Access() {
         <p class="counter" style={{ padding: '0 4px' }}>
           {mode === 'proxy' ? '只有选中的应用走代理' : '选中的应用不走代理，其余都走代理'} · 已选 {cur.size} 个
         </p>
-        <SearchField value={q} onInput={setQ} placeholder="搜索包名" />
+        <SearchField value={q} onInput={setQ} placeholder="搜索应用名或包名" />
       </div>
       <Section>
         <ListItem icon="filter" title="显示系统应用" onClick={() => setShowSys(!showSys)} trailing={<Switch value={showSys} />} />
@@ -190,7 +230,7 @@ export function Access() {
             <ListItem
               key={a.p}
               leading={<AppIcon p={a.p} />}
-              title={a.p.split('.').slice(-1)[0] || a.p}
+              title={labels[a.p] || a.p.split('.').slice(-1)[0] || a.p}
               subtitle={a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`}
               onClick={() => toggle(a.p)}
               trailing={
@@ -207,8 +247,8 @@ export function Access() {
           <Button kind="tonal" onClick={discard}>
             放弃
           </Button>
-          <Button onClick={save} disabled={!!busy}>
-            {busy === '正在保存设置' ? '保存中…' : '保存'}
+          <Button onClick={save} disabled={saving}>
+            {saving ? '保存中…' : '保存'}
           </Button>
         </div>
       )}

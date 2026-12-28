@@ -71,7 +71,7 @@ export async function loadOptions() {
 export async function saveOptions(patch: Partial<Options>): Promise<boolean> {
   const cur = { LOG_LEVEL: 'info', IPV6: '0', SNIFFER: '1', ...(opts || {}), ...patch } as Options;
   const body = [`LOG_LEVEL=${cur.LOG_LEVEL || 'info'}`, `IPV6=${cur.IPV6 === '1' ? 1 : 0}`, `SNIFFER=${cur.SNIFFER === '0' ? 0 : 1}`].join('\n') + '\n';
-  const r = await run('正在保存', () => post('options', {}, body));
+  const r = await run('正在保存覆写', () => post('options', {}, body));
   await loadOptions();
   if (!r?.ok) return false;
   const failed = r.apply && /^ERROR/.test(r.apply.state);

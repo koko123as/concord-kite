@@ -3,12 +3,12 @@ import { getJson, post, type Resource } from '../api';
 import { getRuleProviders, type RuleProvider, updateRuleProvider } from '../clash';
 import { useRunning } from '../data';
 import { ago, bytes, dateTime } from '../fmt';
-import { run, toast, useStore } from '../store';
+import { run, toast, usePending } from '../store';
 import { Button, IconButton, ListItem, Page, Section, Spinner } from '../ui/kit';
 
 export function Resources() {
   const running = useRunning();
-  const busy = useStore((s) => s.busy);
+  const geoBusy = usePending().includes('正在更新 Geo 数据');
   const [files, setFiles] = useState<Resource[] | null>(null);
   const [rp, setRp] = useState<RuleProvider[]>([]);
   const [rpBusy, setRpBusy] = useState('');
@@ -49,8 +49,8 @@ export function Resources() {
         title="外部资源"
         icon="resources"
         trailing={
-          <Button kind="text" onClick={updateGeo} disabled={!!busy}>
-            {busy === '正在更新 Geo 数据' ? '更新中…' : '全部更新'}
+          <Button kind="text" onClick={updateGeo} disabled={geoBusy}>
+            {geoBusy ? '更新中…' : '全部更新'}
           </Button>
         }
         footer="来自 MetaCubeX meta-rules-dat，sha256 校验后替换。"

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { getJson, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
-import { run, setState, setTheme, toast, useStore, type ThemeMode } from '../store';
+import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
 import { Button, confirmDialog, Empty, inputDialog, ListItem, optionsSheet, Page, Section, Segmented, Spinner, SwitchItem } from '../ui/kit';
 import { Providers } from './proxies';
@@ -56,8 +56,8 @@ function useBool(k: string) {
 
 function Bool(props: { k: string; title: string; sub?: string; icon?: string; disabled?: boolean }) {
   const b = useBool(props.k);
-  const busy = useStore((s) => s.busy);
-  return <SwitchItem icon={props.icon} title={props.title} subtitle={props.sub} value={b.value} onChange={b.set} disabled={!b.ready || !!busy || props.disabled} />;
+  const saving = usePending().includes('正在保存设置');
+  return <SwitchItem icon={props.icon} title={props.title} subtitle={props.sub} value={b.value} onChange={b.set} disabled={!b.ready || saving || props.disabled} />;
 }
 
 function TextSetting(props: { k: string; title: string; icon?: string; sub?: string; hint?: string; validate?: (v: string) => string; mono?: boolean; multiline?: boolean }) {
@@ -127,7 +127,7 @@ const FAKE6_OPTS = [
 /** FlClash's "IPv6 优先级" tile: which fake address concord6 gets. Meaningful with IPV6_FAKE=1. */
 function Fake6Prefer() {
   const { get, save, s } = useSettings();
-  const busy = useStore((x) => x.busy);
+  const saving = usePending().includes('正在保存设置');
   const on = get('IPV6_FAKE') === '1';
   const v = get('FAKE6_PREFER') || 'ipv4';
   const cur = FAKE6_OPTS.find((o) => o.value === v);
@@ -141,7 +141,7 @@ function Fake6Prefer() {
       subtitle={on ? '假 IPv6 地址类型，修改后重新应用数据面' : '打开「虚拟 IPv6」后生效'}
       value={cur ? cur.label.replace('（推荐）', '') : v}
       chevron
-      disabled={!s || !on || !!busy}
+      disabled={!s || !on || saving}
       onClick={pick}
     />
   );
@@ -187,7 +187,7 @@ function DnsPage() {
 // ---------------------------------------------------------------- override (core options + profile tuning)
 function OverridePage() {
   const o = useOptions();
-  const busy = useStore((s) => s.busy);
+  const savingOpt = usePending().includes('正在保存覆写');
   const levels = ['silent', 'error', 'warning', 'info', 'debug'];
   const pickLevel = async () => {
     const v = await optionsSheet({ title: '日志等级', options: levels.map((l) => ({ value: l, label: l })), value: o?.LOG_LEVEL || 'info' });
@@ -197,8 +197,8 @@ function OverridePage() {
     <Page title="覆写" sub>
       <Section title="常规" icon="settings">
         <ListItem title="日志等级" value={o?.LOG_LEVEL || 'info'} chevron disabled={!o} onClick={pickLevel} />
-        <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || !!busy} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
-        <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || !!busy} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
+        <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
+        <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
       </Section>
       <Section title="省电" icon="battery" footer="修改后会重新生成并应用配置。">
         <Bool k="HEALTH_TUNE" title="健康检查优化" sub="url-test / fallback 组懒检查，并放宽检查间隔" />
@@ -236,20 +236,41 @@ function partText(p?: UpdatePart): string {
   return p.available ? `可更新：${p.installed} → ${p.latest}` : `已是最新（${p.installed || p.latest || ''}）`;
 }
 
+// the last check / diagnosis outlives the page (it can finish while another page is open)
+type Kept<T> = { value: T | null; error: string };
+const keptCheck: Kept<UpdateCheck> = { value: null, error: '' };
+const keptDiag: Kept<string> = { value: null, error: '' };
+const keptL = new Set<() => void>();
+function useKept() {
+  const [, bump] = useState(0);
+  useEffect(() => {
+    const l = () => bump((n) => n + 1);
+    keptL.add(l);
+    return () => {
+      keptL.delete(l);
+    };
+  }, []);
+}
+async function keep<T>(k: Kept<T>, label: string, fn: () => Promise<T>) {
+  k.error = '';
+  keptL.forEach((l) => l());
+  const r = await runOr(label, fn);
+  if (r.ok) k.value = r.value;
+  else {
+    k.value = null;
+    k.error = r.error;
+  }
+  keptL.forEach((l) => l());
+}
+
 function UpdatePage() {
-  const busy = useStore((s) => s.busy);
-  const [chk, setChk] = useState<UpdateCheck | null>(null);
-  const [checking, setChecking] = useState(false);
-  const check = async () => {
-    setChecking(true);
-    try {
-      setChk(await getJson<UpdateCheck>('update', { op: 'check' }));
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e), 'error');
-    } finally {
-      setChecking(false);
-    }
-  };
+  const pending = usePending();
+  useKept();
+  const chk = keptCheck.value;
+  const err = keptCheck.error;
+  const checking = pending.includes('正在检查更新');
+  const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' })));
+  const upgrading = pending.includes('正在升级模块') || pending.includes('正在升级核心');
   const upgrade = async (op: 'module' | 'core') => {
     if (!(await confirmDialog({ title: op === 'module' ? '升级模块' : '升级核心', message: op === 'module' ? '下载新版模块并安装，重启手机后生效。' : '下载新版核心并替换，失败会自动退回。', confirmText: '升级' }))) return;
     const r = await run(op === 'module' ? '正在升级模块' : '正在升级核心', () => post('update', { op }));
@@ -257,6 +278,8 @@ function UpdatePage() {
     refreshStatus();
     check();
   };
+  const sub = (p?: UpdatePart, first = false) => (checking ? '检查中…' : err ? (first ? `检查失败：${err}` : ' ') : partText(p) || (first ? '点「检查更新」' : ' '));
+  const failed = !!err || !!chk?.module?.error || !!chk?.core?.error;
   return (
     <Page title="更新" sub>
       <Section title="自动更新" icon="clock">
@@ -264,10 +287,18 @@ function UpdatePage() {
         <Bool k="GEO_AUTO_UPDATE" title="自动更新 Geo 数据" sub="Country.mmdb / GeoSite.dat（sha256 校验）" />
         <IntSetting k="GEO_UPDATE_HOURS" title="Geo 更新间隔" min={6} max={168} unit="小时" />
       </Section>
-      <Section title="版本" icon="update" trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={partText(chk?.module) || '点「检查更新」'} trailing={chk?.module?.available ? <Button onClick={() => upgrade('module')} disabled={!!busy}>升级</Button> : undefined} />
-        <ListItem title="核心" subtitle={partText(chk?.core) || ' '} trailing={chk?.core?.available ? <Button onClick={() => upgrade('core')} disabled={!!busy}>升级</Button> : undefined} />
+      <Section title="版本" icon="update" trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
+        <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={() => upgrade('module')} disabled={upgrading}>升级</Button> : undefined} />
+        <ListItem title="核心" subtitle={sub(chk?.core || undefined)} trailing={chk?.core?.available ? <Button onClick={() => upgrade('core')} disabled={upgrading}>升级</Button> : undefined} />
       </Section>
+      {err && !checking && (
+        <div class="op-error gap-top" role="alert">
+          <span>检查更新失败：{err}</span>
+          <button class="op-retry" onClick={check}>
+            重试
+          </button>
+        </div>
+      )}
     </Page>
   );
 }
@@ -294,12 +325,11 @@ function ThemePage() {
 
 // ---------------------------------------------------------------- diagnostics / module logs / about
 function DiagPage() {
-  const [text, setText] = useState('');
-  const busy = useStore((s) => s.busy);
-  const runDiag = async () => {
-    const t = await run('正在诊断', () => postText('diag'));
-    if (t !== undefined) setText(t);
-  };
+  useKept();
+  const text = keptDiag.value || '';
+  const err = keptDiag.error;
+  const running = usePending().includes('正在诊断');
+  const runDiag = () => (running ? Promise.resolve() : keep(keptDiag, '正在诊断', () => postText('diag')));
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
@@ -310,10 +340,18 @@ function DiagPage() {
   };
   return (
     <Page title="诊断" sub actions={text ? [{ icon: 'copy', label: '复制', onClick: copy }] : []}>
-      <Section footer="检查核心、数据面、DNS 和网络连通性，结果同时保存在 /sdcard/concord-diag.txt。">
-        <ListItem icon="activity" title={busy === '正在诊断' ? '正在诊断…' : '运行诊断'} trailing={busy === '正在诊断' ? <Spinner size={22} /> : undefined} onClick={runDiag} disabled={!!busy} chevron={busy !== '正在诊断'} />
+      <Section footer="检查核心、数据面、DNS 和网络连通性（每项有时限，整份报告最多约 1 分钟），结果同时保存在 /sdcard/concord-diag.txt。">
+        <ListItem icon="activity" title={running ? '正在诊断…' : err ? '重新诊断' : '运行诊断'} trailing={running ? <Spinner size={22} /> : undefined} onClick={runDiag} disabled={running} chevron={!running} />
       </Section>
-      {text && <pre class="pre gap-top">{text}</pre>}
+      {err && !running && (
+        <div class="op-error gap-top" role="alert">
+          <span>诊断失败：{err}</span>
+          <button class="op-retry" onClick={runDiag}>
+            重试
+          </button>
+        </div>
+      )}
+      {text && !running && <pre class="pre gap-top">{text}</pre>}
     </Page>
   );
 }
@@ -348,7 +386,7 @@ function AboutPage() {
   const st = useStore((s) => s.status);
   const running = useRunning();
   const { s } = useSettings();
-  const busy = useStore((x) => x.busy);
+  const pending = usePending();
   const coreOp = async (op: 'restart') => {
     const r = await run('正在重启核心', () => post('core', { op }));
     if (r?.ok) toast('核心已重启', 'success');
@@ -368,8 +406,8 @@ function AboutPage() {
         <ListItem title="自动更新" value={st?.updater?.startsWith('running') ? '运行中' : '已停止'} />
       </Section>
       <Section title="操作" icon="terminal">
-        <ListItem icon="restart" title="重启核心" disabled={!running || !!busy} onClick={() => coreOp('restart')} />
-        <ListItem icon="sync" title="重新生成并应用配置" disabled={!!busy} onClick={apply} />
+        <ListItem icon="restart" title={pending.includes('正在重启核心') ? '正在重启核心…' : '重启核心'} disabled={!running || pending.some((p) => ['正在启动', '正在停止', '正在重启核心'].includes(p))} onClick={() => coreOp('restart')} />
+        <ListItem icon="sync" title={pending.includes('正在应用配置') ? '正在应用配置…' : '重新生成并应用配置'} disabled={pending.includes('正在应用配置')} onClick={apply} />
       </Section>
       <Section title="固定参数" icon="lock" footer="这些值只能在 settings.ini 里修改。">
         {s ? Object.entries(s.readonly).map(([k, v]) => <ListItem key={k} class="no-lead" title={k} value={v} />) : <ListItem title="加载中…" />}
