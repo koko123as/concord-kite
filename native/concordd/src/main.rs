@@ -10,6 +10,7 @@
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)
 mod api;
 mod apk;
+mod exitip;
 mod fake6;
 mod http;
 mod settings;

@@ -7,6 +7,14 @@ routing-mark: 33685504
 external-controller: 127.0.0.1:9090
 secret: tok123
 external-ui: ui
+listeners:
+  - name: concord-probe
+    type: http
+    port: 7894
+    listen: 127.0.0.1
+    users:
+      - username: probe
+        password: tok123
 log-level: warning
 ipv6: false
 profile:

@@ -149,7 +149,10 @@ t0=$(msecs); c=$(api POST "a=geo_update"); t1=$(msecs)
 [ $((t1 - t0)) -lt 7000 ] && ok "hung geo_update answered at its limit ($((t1 - t0)) ms)" || bad "geo_update took $((t1 - t0)) ms"
 grep -q '"error":"更新 Geo 数据超时（3 秒），已终止"' "$T/body" && ok "timeout answer names what timed out" || bad "timeout body: $(cat "$T/body")"
 no_lock && ok "lock released after the timeout" || bad "lock left after the timeout"
-gone "sleep 1001" && ok "whole process group killed (background child too)" || bad "hung script's process group still alive"
+# (the updater's own automatic geo.sh update may hang on the same stub meanwhile; it has the same
+# 3 s limit, so wait that long before calling anything left over)
+gone_within() { _i=0; while [ $_i -lt "$2" ]; do pgrep -f "$1" > /dev/null || return 0; sleep 0.1; _i=$((_i + 1)); done; return 1; }
+gone_within "sleep 1001" 45 && ok "whole process group killed (background child too)" || bad "hung script's process group still alive"
 t0=$(msecs); c=$(api POST "a=apply"); t1=$(msecs)
 [ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "next locked action runs at once ($((t1 - t0)) ms)" || bad "apply after timeout: $c in $((t1 - t0)) ms"
 check_has "$D/run/service.log" "geo.sh update force timed out after 3 s, killed" "timeout logged"
@@ -226,5 +229,67 @@ t0=$(msecs); c=$(api GET "a=groupicon&u=http://127.0.0.1:$HP/missing.png"); t1=$
 [ "$c" = 404 ] && ok "groupicon: unreachable -> 404 ($((t1 - t0)) ms)" || bad "groupicon unreachable: $c"
 ls "$D/run/groupicons/"*.none > /dev/null 2>&1 && ok "groupicon: failure remembered" || bad "groupicon: no .none"
 c=$(api GET "a=groupicon&u=file:///etc/passwd"); [ "$c" = 400 ] && ok "groupicon: non-http URL refused" || bad "groupicon file url: $c"
+
+# ---- errors carry their reason (detail) to the panel
+# update check that dies without an answer (a shell error): 502 with the script's stderr and exit code
+printf '#!/bin/sh\necho "partial output"\necho "upgrade.sh: line 9: wd: not found" >&2\nexit 2\n' > "$D/scripts/upgrade.sh"
+c=$(api GET "a=update&op=check")
+[ "$c" = 502 ] && grep -q '"error":"检查更新失败（upgrade.sh 没有给出结果）"' "$T/body" && ok "check without an answer: 502 + error" || bad "check no answer: $c $(cat "$T/body")"
+grep -q '"detail":"[^"]*wd: not found[^"]*退出码 2' "$T/body" && ok "check without an answer: detail = stderr + exit code" || bad "check detail: $(cat "$T/body")"
+check_has "$D/run/service.log" "upgrade.sh check: no answer: upgrade.sh: line 9: wd: not found" "check failure logged with its reason"
+# an answer with a raw newline inside a string (older mksh json_str): still one valid JSON answer
+cat > "$D/scripts/upgrade.sh" <<'SH'
+#!/bin/sh
+printf '{"module":{"installed":"v1\nx","latest":"v1","available":false},"core":{"error":"无法读取核心 Release","detail":"api.github.com：超时\tcurl 28"}}\n'
+SH
+c=$(api GET "a=update&op=check")
+[ "$c" = 200 ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["module"]["installed"]=="v1\nx" and "curl 28" in j["core"]["detail"]' "$T/body" && ok "check answer with a raw newline made valid JSON" || bad "raw newline: $c $(cat "$T/body")"
+# a module upgrade that dies without "OK/ERROR ..." : 500 with curl's message as detail
+printf '#!/bin/sh\necho "curl: (28) Connection timed out after 8001 milliseconds" >&2\nexit 1\n' > "$D/scripts/upgrade.sh"
+c=$(api POST "a=update&op=module")
+[ "$c" = 500 ] && grep -q '"error":"升级模块失败"' "$T/body" && grep -q '"detail":"curl: (28) Connection timed out' "$T/body" && ok "upgrade without a result line: error + detail" || bad "upgrade detail: $c $(cat "$T/body")"
+# ERROR line plus stderr: the script's reason as error, stderr as detail
+printf '#!/bin/sh\necho "curl: (6) Could not resolve host" >&2\necho "ERROR 下载核心失败：github.com：域名解析失败"\nexit 1\n' > "$D/scripts/upgrade.sh"
+c=$(api POST "a=update&op=core")
+[ "$c" = 500 ] && grep -q '"error":"下载核心失败：github.com：域名解析失败"' "$T/body" && grep -q '"detail":"curl: (6)' "$T/body" && ok "upgrade ERROR line + stderr detail" || bad "upgrade error line: $c $(cat "$T/body")"
+
+# ---- exit address through the core's probe listener (fake listener checks the proxy request)
+PP=$((WP + 9)); sed -i "s/^PROBE_PORT=.*/PROBE_PORT=$PP/" "$D/settings.ini"
+"$B" ctl core-stop > /dev/null 2>&1; rm -f "$D/run/concord.pid"
+c=$(api GET "a=exitip"); [ "$c" = 409 ] && grep -q '"detail":"核心未运行"' "$T/body" && ok "exitip: core stopped -> 409 with the reason" || bad "exitip stopped: $c $(cat "$T/body")"
+api POST "a=core&op=start" > /dev/null
+cat > "$T/probe.py" <<'PY'
+import socket, sys, base64
+port, mode = int(sys.argv[1]), sys.argv[2]
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
+want = "Basic " + base64.b64encode(b"probe:tok").decode()
+while True:
+    c, _ = s.accept(); req = c.recv(4096).decode("latin1")
+    open(sys.argv[3], "a").write(req.split("\r\n")[0] + "\n")
+    if want not in req:
+        c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+    elif mode == "down":
+        c.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed")
+    elif req.startswith("GET http://ip-api.com/json/"):
+        b = b'{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}'
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+    else:
+        c.sendall(b"HTTP/1.1 404 Not Found\r\n\r\n")
+    c.close()
+PY
+python3 "$T/probe.py" "$PP" ok "$T/probe.log" & PRB=$!; sleep 0.5
+c=$(api GET "a=exitip")
+[ "$c" = 200 ] && grep -q '"ip":"203.0.113.7"' "$T/body" && grep -q '"countryCode":"SG"' "$T/body" && grep -q '"org":"Example Net"' "$T/body" && ok "exitip: through the core's probe listener" || bad "exitip: $c $(cat "$T/body")"
+grep -q '^GET http://ip-api.com/json/' "$T/probe.log" && ok "exitip: absolute-form proxy request with the panel token" || bad "probe log: $(cat "$T/probe.log")"
+kill $PRB; wait $PRB 2>/dev/null
+python3 "$T/probe.py" "$PP" down "$T/probe.log" & PRB=$!; sleep 0.5
+c=$(api GET "a=exitip")
+[ "$c" = 502 ] && grep -q '"error":"出口查询失败"' "$T/body" && grep -q 'HTTP 502' "$T/body" && grep -q 'dial failed' "$T/body" && ok "exitip: node down -> 502 with the core's answer" || bad "exitip down: $c $(cat "$T/body")"
+kill $PRB; wait $PRB 2>/dev/null
+c=$(api GET "a=exitip")
+[ "$c" = 502 ] && grep -q "127.0.0.1:$PP 没有打开" "$T/body" && ok "exitip: no listener -> says the port and what to do" || bad "exitip refused: $c $(cat "$T/body")"
+check_has "$D/run/service.log" "exitip: " "exitip failure logged"
+"$B" ctl core-stop > /dev/null 2>&1
+
 "$B" stop > /dev/null
 summary
