@@ -1,0 +1,94 @@
+# Concord TProxy 跨组件架构与契约
+
+本文记录各组件的边界、文件布局、唯一事实源和实现约束，按改动领域查阅。仓库协作约定见 [AGENTS.md](AGENTS.md)。
+
+## 系统边界
+
+```text
+面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API）
+终端 / action.sh / service.sh → scripts/*.sh 薄壳 → bin/concordd（命令组）
+concordd → bin/kited（eBPF 数据面，JSON 事件）
+concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆写脚本）
+```
+
+- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新、配置生成（`concordd gen`）。终端、面板和模块管理器的入口最终都落到它。
+- `bin/kited`（Rust，`native/kited`）是唯一的数据面：tc eBPF + `bpf_sk_assign`。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；`scripts/ebpf-rules.sh` 只维护 eBPF 配套的 ip / ip6tables 规则。
+- 核心（concord，mihomo 系）是第三方二进制，按 `tools/bins.lock` 固定版本下载，本仓库不修改它。
+- concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
+
+## 迁移状态（Shell → Rust）
+
+目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：Shell 只负责定位并 exec 二进制，`scripts/` 不承载运行时业务。当前进度：
+
+| 领域 | 现在 | 目标 |
+|---|---|---|
+| 配置生成 | `concordd gen`（`gen.rs` / `yaml.rs` / `json.rs`） | 已完成 |
+| 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
+| 模块 / 核心升级 | `scripts/upgrade.sh` | `update` 模块 + `concordd update` |
+| 订阅管理 | `scripts/profiles.sh` | `profile` 模块（下载降权、限大小与时间） |
+| 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
+| 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
+| 公共 Shell 函数 | `scripts/lib.sh` | 只剩薄壳仍需要的部分 |
+
+不迁：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口）、`ebpf-rules.sh`、覆写脚本的 QuickJS、面板、核心。
+
+## 文件布局
+
+源码：
+
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`gen` + `yaml` + `json`（配置生成）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
+- `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
+- `panel/`：面板源码，构建产物进 `files/run/ui`。
+- `tests/`：Shell 契约与回归测试；`native/*/src` 内为 Rust 单元测试。
+- `tools/`：固定版本二进制清单与下载、面板构建。
+
+设备（布局自 r8 起不变，本轮不迁移）：
+
+- `/data/adb/modules/concord_tproxy/`：模块目录（`module.prop`、`service.sh`、`action.sh`、`uninstall.sh`）。
+- `/data/adb/concord/`：程序与用户数据同处一个目录：
+  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`；
+  - `settings.ini`、`profile.yaml`、`token`、`profiles/`、`override/`（用户数据）；
+  - `run/`（运行状态、日志、生成的配置、缓存，可重建）。
+- 所有这些路径只在 `native/concordd/src/paths.rs` 的 `Layout` 里推导；测试用 `CONCORD_DIR` 等环境变量注入临时目录。
+
+## 唯一事实源
+
+| 数据 | 事实源 | 说明 |
+|---|---|---|
+| 模块版本 | `module.prop`（`version` / `versionCode`）+ `update.json` | 发版时一起改，CI 校验 tag 一致 |
+| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本来自 `tools/bins.lock` |
+| 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验；concordd 编译时嵌入；`settings.ini` 默认文件由它生成 |
+| 设置值 | `/data/adb/concord/settings.ini` | concordd 按「同名键取第一个」读取；面板通过 API 写入（整行替换） |
+| 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js`），当前配置 `profiles/current`，顺序 `profiles/order` | `meta` 是 key=value，不被 source |
+| 覆写选项 | `override/options`（LOG_LEVEL / IPV6 / SNIFFER）、`override/rules` | |
+| 核心运行的配置 | `run/profile.gen.yaml` | 由 `concordd gen` 生成，可重建；`run/profile.good.yaml` 是核心最后接受的一份 |
+| 订阅节点（nodes 模式） | `run/providers/sub.yaml` | 由生成器从 `profiles/<id>/config.yaml` 派生 |
+| 被跳过的节点 | `run/skipped.txt` | 生成器写，面板读 |
+| 运行状态 | `run/*.pid`、`run/api.lock`、`run/last_error`、`run/service.log` | 状态锁见下 |
+| 实时核心状态 | 核心 Clash API（127.0.0.1:CONTROLLER_PORT） | 策略组选择、连接、流量 |
+
+## 配置生成（`concordd gen OUT`）
+
+- 输入选择：没有配置 → r7 行为（`profile.yaml` / `SUB_URL`）；当前配置 `mode=full` → 订阅自己的完整配置；否则 nodes 模式（模板 + 订阅作 file provider）。
+- YAML 按数据解析（saphyr-parser 事件 + `yaml.rs`）：YAML 1.2 core schema 标量、不转日期、锚点 / 别名（展开总量有上限）、合并键 `<<`（显式键优先、多个来源先到先得）、重复键后者覆盖、BOM / CRLF、只允许一个文档。
+- 输出是 JSON（YAML 1.2 子集），格式同 `JSON.stringify(v, null, 2)`，第一行是生成说明注释。
+- 不可解析节点用一次性核心找出并剔除（`run/sanitize.cache` 按节点内容缓存）；覆写脚本在 QuickJS 上以 JSON 收发，uid/gid 9999、15 秒、128 MB。
+- 给用户看的消息写 stderr（`WARN: ` / `INFO: ` / `ERROR: `），concord.sh 原样展示；改动措辞需同步 `tests/gen/golden/*.err`。
+
+## 事务与锁
+
+- 改变模块状态的操作（启停、应用、回滚、Geo 更新、面板改动、看守和自动更新）共用 `run/api.lock`；持锁者导出 `CONCORD_LOCKED=<pid>`，子进程不重复拿锁。看守和自动更新只尝试，忙时稍后重试。
+- concordd 运行的子进程都在独立进程组里、带按操作区分的时限（`util::Limit`），超时整组 SIGKILL 并释放锁。
+- 文件写入用同目录临时文件 + rename（`util::write_atomic`），配置与凭据 0600。
+
+## Shell 约定
+
+- 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。所有 Shell 测试在 dash、mksh、busybox sh 下都要通过。
+- Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。
+- 记录状态变化的触发者：`CONCORD_CALLER` + `service.log` 的 caller 行保留。
+
+## 构建与发布
+
+- `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；在 arm64 上用三种 sh 跑 `tests/`，再跑面板端到端测试；推 `r8-fixNN` tag 才发布。
+- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`。新增依赖要说明理由和 release 体积变化。
