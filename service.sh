@@ -1,12 +1,4 @@
 #!/system/bin/sh
-DATA=/data/adb/concord
-. $DATA/settings.ini
-[ -f /data/adb/modules/concord_tproxy/disable ] && exit 0
-(
-  until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
-  sleep 10
-  export CONCORD_CALLER="service.sh boot"
-  # panel backend first, independent of the core
-  [ "${WEB_AUTO_START:-1}" = 1 ] && $DATA/bin/concordd web start
-  [ "$AUTO_START" = 1 ] && $DATA/bin/concordd service start
-) &
+# late_start service: `concordd boot` waits for the boot to complete, then starts the panel backend
+# (WEB_AUTO_START) and the core (AUTO_START); in the background so the boot goes on
+/data/adb/concord/bin/concordd boot &

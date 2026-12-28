@@ -198,6 +198,20 @@ pub fn fake6_configured(ini: &Ini) -> String {
     if ini.get("FAKE6_PREFER") == "ipv6" { FAKE6_DOC } else { FAKE6_ULA }.to_string()
 }
 
+/// `concordd settings migrate FILE`: FILE brought to the current schema in place (it keeps its
+/// owner and mode); the lines that say what changed, or the error message.
+pub fn migrate_file(file: &str) -> Result<Vec<String>, String> {
+    let p = Path::new(file);
+    let Some(text) = (!file.is_empty()).then(|| std::fs::read(p).ok()).flatten() else {
+        return Err(format!("concordd settings: {file} missing"));
+    };
+    let (t, log) = migrate_text(DEF, &String::from_utf8_lossy(&text));
+    if t.as_bytes() != text.as_slice() {
+        std::fs::write(p, t.as_bytes()).map_err(|e| format!("concordd settings: {}: {e}", p.display()))?;
+    }
+    Ok(log)
+}
+
 /// The installed settings.ini: first assignment of each key, one pair of quotes removed, CR
 /// dropped (what the shell API's ini_get and settings reader did).
 #[derive(Clone, Debug, Default)]
@@ -504,24 +518,17 @@ pub fn main(args: &[String]) -> i32 {
                 println!("{v}");
             }
         }
-        "migrate" => {
-            let p = Path::new(a(1));
-            let Some(text) = (!a(1).is_empty()).then(|| std::fs::read(p).ok()).flatten() else {
-                eprintln!("concordd settings: {} missing", a(1));
-                return 1;
-            };
-            let (t, log) = migrate_text(DEF, &String::from_utf8_lossy(&text));
-            if t.as_bytes() != text.as_slice() {
-                // in place: the file keeps its owner and mode
-                if let Err(e) = std::fs::write(p, t.as_bytes()) {
-                    eprintln!("concordd settings: {}: {e}", p.display());
-                    return 1;
+        "migrate" => match migrate_file(a(1)) {
+            Ok(log) => {
+                for l in log {
+                    println!("{l}");
                 }
             }
-            for l in log {
-                println!("{l}");
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
             }
-        }
+        },
         _ => {
             eprintln!("{SETTINGS_USAGE}");
             return 2;

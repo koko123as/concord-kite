@@ -63,9 +63,9 @@ LT=$(mktemp -d "${TMPDIR:-/tmp}/static-lib.XXXXXX")
 # ---- scripts migrated into concordd are gone, and nothing on the device still calls them
 for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh ebpf-rules.sh; do
   [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
-  # (customize.sh may name it once: it deletes the old copy on the device)
-  if grep -rnwF "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" 2>/dev/null \
-      | grep -v "customize.sh:.*rm -f .*scripts/$g" > "$LT/refs"; then
+  # (concordd install deletes the old copy on the device: module.rs MIGRATED)
+  grep -q "^    \"$g\",\$" "$REPO/native/concordd/src/module.rs" || bad "$g: concordd install does not delete the old copy (module.rs MIGRATED)"
+  if grep -rnwF "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" 2>/dev/null > "$LT/refs"; then
     bad "$g still called: $(head -n 3 "$LT/refs")"
   else ok "$g: removed, no caller left (concordd does it)"; fi
 done

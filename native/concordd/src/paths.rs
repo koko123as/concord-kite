@@ -4,7 +4,7 @@
 //!
 //! The device layout is unchanged since r8 (one directory, /data/adb/concord, with the module's
 //! scripts and binaries next to the user's data); see ARCHITECTURE.md.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -55,7 +55,13 @@ impl Layout {
         }
     }
 
-    /// scripts/<name> (the module's shell entry points and data files)
+    /// the module's own directory under the module manager (/data/adb/modules/concord_tproxy:
+    /// module.prop, the entry scripts, the `disable` flag)
+    pub fn module_dir(&self) -> PathBuf {
+        self.module_prop.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// scripts/<name> (the module's data files: settings.def, override.mjs, the default profile)
     pub fn script(&self, name: &str) -> PathBuf {
         self.dir.join("scripts").join(name)
     }

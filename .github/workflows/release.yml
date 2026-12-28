@@ -220,14 +220,15 @@ jobs:
       - name: Script tests (mksh, busybox sh, dash)
         env:
           # tests/gen.sh runs the profile generator (concordd gen), tests/profile.sh the profile store,
-          # tests/settings.sh concordd settings, tests/geo.sh concordd geo, tests/service.sh concordd web
+          # tests/settings.sh concordd settings, tests/geo.sh concordd geo, tests/service.sh concordd web,
+          # tests/entries.sh the four module manager entries (concordd install / boot / uninstall)
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |
           node --version
           for s in mksh "busybox sh" dash; do
-            for t in static settings lock dataplane gen profile geo service; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
+            for t in static settings lock dataplane gen profile geo service entries; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
           done
       - name: Panel API contract and daemon tests (concordd)
         env:
@@ -263,6 +264,9 @@ jobs:
           chmod 644 files/bin/concord.tag
           for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }
+          # files/scripts holds data files only (concordd install copies them; no shell left)
+          for f in settings.def override.mjs profile.default.yaml; do test -s files/scripts/$f || { echo "files/scripts/$f missing"; exit 1; }; done
+          if ls files/scripts/*.sh > /dev/null 2>&1; then echo "shell scripts in files/scripts: $(ls files/scripts/*.sh)"; exit 1; fi
           ref=${GITHUB_REF_NAME//\//-}
           name=concord_tproxy-${ref}.zip
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot

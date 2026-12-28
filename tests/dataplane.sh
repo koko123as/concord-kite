@@ -362,13 +362,13 @@ for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.
   [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed"
 done
 grep -n 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
-  | grep -v '/rules.rs:\|/customize.sh:\|tests/dataplane\.sh' > "$T/refs"
+  | grep -v '/rules.rs:\|/module.rs:\|tests/dataplane\.sh' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
 grep -q 'self.ebpf("up")' "$REPO/native/concordd/src/service.rs" && grep -q 'run_ebpf(&self.p, &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
   && grep -q 'run_ebpf(c.p, &\["up"\]' "$REPO/native/concordd/src/api.rs" && grep -q 'c.arg("ebpf")' "$REPO/native/concordd/src/util.rs" \
   && ok "start / supervisor / panel bring up concordd ebpf" || bad "concordd ebpf not called"
 grep -q '^DATAPLANE' "$REPO/files/settings.ini" && bad "settings.ini still has DATAPLANE" || ok "settings.ini: no DATAPLANE key"
-grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" && bad "customize.sh still adds DATAPLANE=iptables" || ok "customize.sh no longer adds DATAPLANE"
+grep -q 'DATAPLANE=iptables' "$REPO/customize.sh" "$REPO/native/concordd/src/module.rs" && bad "the installer still adds DATAPLANE=iptables" || ok "the installer no longer adds DATAPLANE"
 (
   . "$REPO/files/settings.ini"
   used=$(( TPROXY_MARK | ROUTING_MARK | 0x20000 | 0x4000000 | 0x8000000 | 0x1fffff ))

@@ -116,5 +116,5 @@ grep -q 'settings::def_list(settings::DEF, "RESERVED4")' "$E" && grep -q 'settin
   && ok "concordd ebpf reads RESERVED4/6 from the settings definition" || bad "concordd ebpf keeps its own reserved lists"
 grep -q '"10\.0\.0\.0/8\|"192\.168\.0\.0/16' "$E" && bad "concordd ebpf hard-codes a reserved range" || ok "concordd ebpf: no hard-coded reserved list"
 grep -q 'settings.def' "$REPO/native/kited/build.rs" && ok "kited: DEFAULT_BYPASS generated from settings.def" || bad "kited: own DEFAULT_BYPASS"
-grep -q 'bin/concordd settings migrate' "$REPO/customize.sh" && ok "customize.sh migrates through concordd settings" || bad "customize.sh: hand-written migration"
+grep -q 'crate::settings::migrate_file(' "$REPO/native/concordd/src/module.rs" && ok "concordd install migrates through concordd settings" || bad "concordd install: hand-written migration"
 summary
