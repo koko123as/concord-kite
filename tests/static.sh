@@ -56,4 +56,29 @@ for b in concord curl qjs; do
     [ "$(sha256sum "$REPO/files/bin/$b" | cut -d' ' -f1)" = "$want" ] && ok "files/bin/$b matches its pinned sha256" || bad "files/bin/$b differs from bins.lock"
   fi
 done
+
+# ---- lib.sh JSON strings and download reasons, upgrade.sh check answer (under each test shell)
+LT=$(mktemp -d "${TMPDIR:-/tmp}/static-lib.XXXXXX")
+mkdir -p "$LT/run" "$LT/scripts" "$LT/bin" "$LT/m"
+cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/upgrade.sh" "$LT/scripts/"; : > "$LT/settings.ini"
+printf 'version=r8-test\nversionCode=1\nupdateJson=https://raw.githubusercontent.com/x/y/main/update.json\n' > "$LT/m/module.prop"
+echo v0.1.1 > "$LT/bin/concord.tag"
+printf '#!/bin/sh\necho "curl: (28) Connection timed out after 8001 milliseconds" >&2\nexit 28\n' > "$LT/bin/curl"; chmod 755 "$LT/bin/curl"
+( DIR=$LT; . "$LT/scripts/lib.sh"
+  printf '%s\n' "$(json_str 'a
+b')" > "$LT/r.nl"
+  printf '%s\n' "$(json_str "$(printf 'a\tb')")" > "$LT/r.tab"
+  printf '%s\n' "$(json_str 'plain text')" > "$LT/r.plain"
+  echo 'curl: (28) Connection timed out after 8001 milliseconds' > "$LT/err"
+  VCURL_CT=8 VCURL_MT=20; curl_why 28 "$LT/err" api.github.com > "$LT/r.why" )
+[ "$(cat "$LT/r.nl")" = '"a\nb"' ] && ok "json_str: newline escaped (one JSON line)" || bad "json_str newline: $(cat "$LT/r.nl")"
+[ "$(cat "$LT/r.tab")" = '"a\tb"' ] && ok "json_str: tab escaped" || bad "json_str tab: $(cat "$LT/r.tab")"
+[ "$(cat "$LT/r.plain")" = '"plain text"' ] && ok "json_str: plain string" || bad "json_str plain: $(cat "$LT/r.plain")"
+[ "$(cat "$LT/r.why")" = 'api.github.com：超时（连接 8 秒 / 总共 20 秒）（curl 28：Connection timed out after 8001 milliseconds）' ] && ok "curl_why: host, reason in words, curl's message" || bad "curl_why: $(cat "$LT/r.why")"
+DIR=$LT MODDIR=$LT/m CURL_NO_DOH=1 sh "$LT/scripts/upgrade.sh" check > "$LT/check.out" 2> /dev/null
+if python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); m,c=j["module"],j["core"]; assert m["error"] and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert "api.github.com" in c["detail"] and "超时" in c["detail"], c' "$LT/check.out" 2> "$LT/py.err"; then
+  ok "upgrade.sh check: each part says its host and curl's reason"
+else bad "upgrade.sh check: $(cat "$LT/check.out") $(cat "$LT/py.err")"; fi
+grep -q 'upgrade: check failed: module' "$LT/run/service.log" 2> /dev/null && ok "upgrade.sh check: failure in service.log" || bad "upgrade.sh check: not logged"
+rm -rf "$LT"
 summary

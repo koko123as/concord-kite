@@ -34,6 +34,35 @@ fn ok(extra: &str) -> Response {
 fn fail(msg: &str, status: &'static str) -> Response {
     json(status, format!("{{\"ok\":false,\"error\":{}}}", json_str(msg)))
 }
+/// an error with the underlying reason (script stderr, curl's message, the exit code) as `detail`;
+/// the panel shows both
+fn fail_d(msg: &str, detail: &str, status: &'static str) -> Response {
+    if detail.trim().is_empty() || detail.trim() == msg {
+        return fail(msg, status);
+    }
+    json(status, format!("{{\"ok\":false,\"error\":{},\"detail\":{}}}", json_str(msg), json_str(detail.trim())))
+}
+/// the last `n` non-empty lines of a script's stderr (then stdout), redacted, on one line, and its
+/// exit code: why a script failed when it printed no "ERROR ..." line of its own
+fn why(o: &Out, tok: &str, n: usize) -> String {
+    let pick = |t: &str| -> String {
+        let r = redact(t, tok);
+        let v: Vec<&str> = r.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        v[v.len().saturating_sub(n)..].join(" | ")
+    };
+    let mut w = pick(&o.stderr);
+    if w.is_empty() {
+        w = pick(&o.stdout);
+    }
+    if o.code != 0 {
+        w = if w.is_empty() { format!("退出码 {}", o.code) } else { format!("{w}（退出码 {}）", o.code) };
+    }
+    if w.is_empty() {
+        "脚本没有任何输出".into()
+    } else {
+        w
+    }
+}
 fn bad(msg: &str) -> Response {
     fail(msg, "400 Bad Request")
 }
@@ -45,7 +74,7 @@ fn timeout(what: &str, l: Limit) -> Response {
         format!(
             "{{\"ok\":false,\"error\":{},\"detail\":{},\"timeout\":{}}}",
             json_str(&format!("{what}超时（{} 秒），已终止", l.secs())),
-            json_str(&format!("timed out after {} s", l.secs())),
+            json_str(&format!("脚本 {} 秒内没有结束，已连同它启动的进程一起终止（service.log 有记录）", l.secs())),
             l.secs()
         ),
     )
@@ -124,7 +153,7 @@ impl Ctx<'_> {
             let e = tail_lines(&e, 3);
             let mut m: String = e.split('\n').map(|l| format!("{l} ")).collect();
             if e.is_empty() {
-                m = "操作失败".into();
+                m = format!("操作失败：{}", why(&o, &self.tok, 3));
             }
             return Err(bad(&m));
         }
@@ -140,7 +169,13 @@ impl Ctx<'_> {
         let last = if o.timed_out {
             format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
         } else {
-            tail_lines(&o.stdout, 1)
+            let l = tail_lines(o.stdout.trim_end(), 1);
+            if l.trim().is_empty() {
+                // no "STATE message" line at all: the script died early, say why
+                format!("ERROR 生成并应用配置失败：{}", why(&o, &self.tok, 3))
+            } else {
+                l
+            }
         };
         let (st, m) = match last.split_once(' ') {
             Some((a, b)) => (a.to_string(), b.to_string()),
@@ -234,6 +269,7 @@ fn api(p: &Paths, req: &Request) -> R {
         "logs" => logs(&c),
         "resources" => Ok(json("200 OK", resources(p))),
         "diag" => diag(&c),
+        "exitip" => exitip(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
     }
 }
@@ -280,7 +316,7 @@ fn status(c: &Ctx) -> R {
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
@@ -294,7 +330,9 @@ fn status(c: &Ctx) -> R {
             json_str(&c.ini.raw("DNS_HIJACK").unwrap_or("").to_string()),
             json_str(&wd),
             json_str(&up),
-            crate::fake6::status_json(p, &c.ini)
+            crate::fake6::status_json(p, &c.ini),
+            // when the running profile was last generated: the panel reads groups / mode again
+            mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
         ),
     ))
 }
@@ -321,7 +359,7 @@ fn core(c: &Ctx) -> R {
     let all = format!("{}{}", o.stdout, o.stderr);
     let r = redact(&all, &c.tok);
     let msg: String = tail_lines(&r, 4).split('\n').map(|l| format!("{l} ")).collect();
-    let msg = if r.is_empty() { String::new() } else { msg };
+    let msg = if r.trim().is_empty() { String::new() } else { msg };
     let st = match alive(&c.p.run.join("concord.pid"), "concord") {
         Some(pid) => format!("running pid {pid}"),
         None => {
@@ -339,7 +377,12 @@ fn core(c: &Ctx) -> R {
     if o.code == 0 {
         Ok(ok(&format!("\"status\":{},\"message\":{}", json_str(&st), json_str(&msg))))
     } else {
-        Err(fail(&msg, "500 Internal Server Error"))
+        let m = if msg.is_empty() {
+            format!("concord.sh {op} 失败（退出码 {}，没有输出）", o.code)
+        } else {
+            msg
+        };
+        Err(fail(&m, "500 Internal Server Error"))
     }
 }
 
@@ -1122,22 +1165,28 @@ fn revisions(c: &Ctx) -> R {
         }
         let o =
             in_time(run_script(c.p, "concord.sh", &["rollback", &ts], None, true, Limit::Apply), "回滚", Limit::Apply)?;
-        return script_result(&o.stdout, "回滚失败");
+        return script_result(&o, "回滚失败", &c.tok);
     }
     Ok(json("200 OK", revisions_json(c.p)))
 }
 
 /// "OK message" / "ERROR message" last line of a script -> ok / 500
-fn script_result(stdout: &str, dflt: &str) -> R {
-    let r = tail_lines(stdout, 1);
+fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
+    let r = tail_lines(o.stdout.trim_end(), 1);
     let (st, m) = match r.split_once(' ') {
         Some((a, b)) => (a, b.to_string()),
-        None => (r.as_str(), r.clone()),
+        None => (r.as_str(), String::new()),
     };
     if st == "OK" {
         return Ok(ok(&format!("\"message\":{}", json_str(&m))));
     }
-    Err(fail(if m.is_empty() { dflt } else { &m }, "500 Internal Server Error"))
+    if st == "ERROR" && !m.is_empty() {
+        // the script's own reason; its stderr (curl's message and the like) as detail
+        let d = if o.stderr.trim().is_empty() { String::new() } else { why(o, tok, 2) };
+        return Err(fail_d(&m, &d, "500 Internal Server Error"));
+    }
+    // no "OK/ERROR ..." line: the script died early (syntax error, missing tool, killed)
+    Err(fail_d(dflt, &why(o, tok, 3), "500 Internal Server Error"))
 }
 
 fn geo_update(c: &Ctx) -> R {
@@ -1146,7 +1195,7 @@ fn geo_update(c: &Ctx) -> R {
     let o = run_script(c.p, "geo.sh", &["update", "force"], None, true, Limit::Download);
     crate::updater::wake();
     let o = in_time(o, "更新 Geo 数据", Limit::Download)?;
-    script_result(&o.stdout, "更新失败")
+    script_result(&o, "更新 Geo 数据失败", &c.tok)
 }
 
 fn update(c: &Ctx) -> R {
@@ -1161,22 +1210,16 @@ fn update(c: &Ctx) -> R {
             // no state lock: a check changes nothing
             let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false, Limit::Check);
             let o = in_time(o, "检查更新", Limit::Check)?;
-            let mut s = o.stdout;
-            while s.ends_with('\n') {
-                s.pop();
+            match check_json(&o.stdout) {
+                Some(s) => Ok(json("200 OK", s)),
+                None => {
+                    // the script printed no answer: say why (its stderr / last output / exit code),
+                    // in service.log too, so a device report can be read without the panel
+                    let w = why(&o, &c.tok, 3);
+                    crate::util::log(c.p, "concordd", &format!("upgrade.sh check: no answer: {w}"));
+                    Err(fail_d("检查更新失败（upgrade.sh 没有给出结果）", &w, "502 Bad Gateway"))
+                }
             }
-            let s = tail_lines(&s, 1);
-            if !s.starts_with('{') {
-                let why = tail_lines(&redact(&o.stderr, &c.tok), 1);
-                return Err(json(
-                    "502 Bad Gateway",
-                    format!(
-                        "{{\"ok\":false,\"error\":\"检查更新失败\",\"detail\":{}}}",
-                        json_str(if why.is_empty() { "upgrade.sh check 没有输出" } else { &why })
-                    ),
-                ));
-            }
-            Ok(json("200 OK", s))
         }
         "module" | "core" => {
             c.post_only()?;
@@ -1184,9 +1227,80 @@ fn update(c: &Ctx) -> R {
             let ch = if ch.is_empty() { "auto" } else { &ch };
             let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true, Limit::Download);
             let o = in_time(o, if op == "module" { "升级模块" } else { "升级核心" }, Limit::Download)?;
-            script_result(&o.stdout, "升级失败")
+            script_result(&o, if op == "module" { "升级模块失败" } else { "升级核心失败" }, &c.tok)
         }
         _ => Err(bad("bad op")),
+    }
+}
+
+/// The JSON object upgrade.sh check printed, from its first line that opens one to the end of the
+/// output, made valid: a raw newline / tab / control byte inside a string (a shell whose json_str
+/// let one through, a multi-line `concord --version`) is escaped instead of failing the whole
+/// check. None when there is no balanced object.
+fn check_json(stdout: &str) -> Option<String> {
+    let start = stdout
+        .find("{\"module\"")
+        .or_else(|| stdout.lines().find(|l| l.starts_with('{')).and_then(|l| stdout.find(l)))?;
+    let mut o = String::new();
+    let (mut ins, mut esc, mut depth) = (false, false, 0i32);
+    for ch in stdout[start..].chars() {
+        if ins {
+            if esc {
+                esc = false;
+                o.push(ch);
+            } else if ch == '\\' {
+                esc = true;
+                o.push(ch);
+            } else if ch == '"' {
+                ins = false;
+                o.push(ch);
+            } else if ch == '\n' {
+                o.push_str("\\n");
+            } else if ch == '\t' {
+                o.push_str("\\t");
+            } else if !ch.is_control() {
+                o.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => ins = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            c if c.is_whitespace() => continue,
+            _ => {}
+        }
+        o.push(ch);
+        if depth == 0 {
+            return Some(o);
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// a=exitip: the core's exit address, looked up through the core (crate::exitip)
+fn exitip(c: &Ctx) -> R {
+    if !c.running() {
+        // not a failure of the lookup: the panel asks right as the core stops or restarts
+        return Ok(json("200 OK", "{\"ok\":false,\"running\":false,\"error\":\"核心未运行\"}".into()));
+    }
+    let port = c.ini.num("PROBE_PORT", 7894) as u16;
+    match crate::exitip::lookup(port, &c.tok, Duration::from_secs(10), crate::exitip::PROVIDERS) {
+        Ok(i) => Ok(json("200 OK", crate::exitip::to_json(&i, port))),
+        Err(e) => {
+            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+            // one line per new reason, not one per dashboard poll
+            if let Ok(mut l) = LAST.lock() {
+                if *l != e {
+                    crate::util::log(c.p, "concordd", &format!("exitip: {e}"));
+                    *l = e.clone();
+                }
+            }
+            Err(fail_d("出口查询失败", &redact(&e, &c.tok), "502 Bad Gateway"))
+        }
     }
 }
 
@@ -1239,6 +1353,21 @@ fn diag(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_answer_is_made_valid() {
+        let good = "{\"module\":{\"installed\":\"a\"},\"core\":{\"error\":\"x\",\"detail\":\"y\"}}\n";
+        assert_eq!(check_json(good).unwrap(), good.trim_end());
+        // a raw newline / tab inside a string (older mksh json_str, multi-line --version)
+        let raw =
+            "noise\n{\"module\":{\"installed\":\"v1\nbuilt x\"},\n\"core\":{\"error\":\"e\",\"detail\":\"a\tb\"}}\n";
+        assert_eq!(
+            check_json(raw).unwrap(),
+            "{\"module\":{\"installed\":\"v1\\nbuilt x\"},\"core\":{\"error\":\"e\",\"detail\":\"a\\tb\"}}"
+        );
+        assert!(check_json("ERROR x\n").is_none());
+        assert!(check_json("{\"module\":{\"installed\":\"cut").is_none());
+    }
 
     #[test]
     fn query_values() {

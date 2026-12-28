@@ -118,8 +118,8 @@ T=$(token)
     "$(json_str "$TPL")" "$(json_str "$DNS_SRC")" "$(json_str "$RULES_FILE")"
   printf '"logLevel":%s,"ipv6":%s,"sniffer":%s,"subDns":%s,"noSubDns":%s,"keepalive":%s,"healthTune":%s,"healthMin":%s,' \
     "$(json_str "$(opt_get LOG_LEVEL)")" "$V6" "$([ "$SNIFF" = 1 ] && echo true || echo false)" "$SUBDNS" "$NOSUB" "$KA" "$HT" "$_min"
-  printf '"tproxyPort":%s,"dnsPort":%s,"controllerPort":%s,"routingMark":%s,"secret":' \
-    "$(num "$TPROXY_PORT")" "$(num "$DNS_PORT")" "$(num "$CONTROLLER_PORT")" "$(core_routing_mark)"
+  printf '"tproxyPort":%s,"dnsPort":%s,"controllerPort":%s,"probePort":%s,"routingMark":%s,"secret":' \
+    "$(num "$TPROXY_PORT")" "$(num "$DNS_PORT")" "$(num "$CONTROLLER_PORT")" "$(num "${PROBE_PORT:-7894}")" "$(core_routing_mark)"
   json_str "$T"; printf '}\n'
 } > "$W/params.json"
 chmod 600 "$W/params.json"

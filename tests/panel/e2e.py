@@ -114,6 +114,11 @@ def main():
             # the API's documented "this app / group has no icon" answer
             if ("/cgi-bin/api?a=appicon" in u or "/cgi-bin/api?a=groupicon" in u) and r.status == 404:
                 return
+            # the failures the error-path tests provoke on purpose (exit address down, check without
+            # an answer)
+            if r.status == 502 and re.search(r"a=(exitip|update)\b", u):
+                expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
+                return
             # the time limit answers the hung-action tests provoke on purpose (counted below)
             if r.status == 504 and re.search(r"a=(diag|update|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
@@ -124,8 +129,9 @@ def main():
         page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
         page.on("response", on_response)
         page.on("requestfailed", lambda r: failed_requests.append((r.method, r.url, r.failure)))
-        # the exit-IP lookup goes to the internet on a phone; answer it here
-        page.route("https://ipinfo.io/**", lambda route: route.fulfill(status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"}, body=json.dumps({"ip": "203.0.113.42", "country": "JP", "city": "Tokyo", "org": "AS64500 Example Broadband"})))
+        # the exit address is looked up by concordd through the core (mock-probe.py), never by the
+        # browser: any request to an IP service from the page is a failure
+        page.route("https://ipinfo.io/**", lambda route: (failed_requests.append(("GET", route.request.url, "browser asked ipinfo.io")), route.abort()))
 
         def shot(name, full=False):
             if SHOTS:
@@ -187,7 +193,8 @@ def main():
         check(wait_for(lambda: page.locator(".status-card >> text=运行中").count() > 0), "status: running after start")
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "WS" and c.get("p") == "/traffic")), "streams: traffic websocket opened")
         check(wait_for(lambda: page.locator(".speed-block .figure").first.inner_text().strip() not in ("0B/s", "0\nB/s", "0")), "dashboard: live upload speed shown")
-        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.42").count() > 0), "dashboard: exit IP card")
+        check(wait_for(lambda: page.locator(".status-big", has_text=re.compile(r"203\.0\.113\.")).count() > 0), "dashboard: exit IP card (looked up through the core)")
+        check(wait_for(lambda: page.locator(".status-meta .meta-value", has_text="Example Net").count() > 0), "dashboard: organisation shown")
         check(wait_for(lambda: page.locator(".mini-row", has_text="PROXY").count() > 0), "dashboard: proxy groups card")
         page.wait_for_timeout(1500)
         shot("02-dashboard")
@@ -231,6 +238,22 @@ def main():
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/proxies/sub1")), "providers: update")
         shot("05-providers")
         back()
+        # the node selected last (US 03) is the exit the dashboard shows: looked up again on a switch
+        tab("仪表盘")
+        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.3").count() > 0), "dashboard: exit IP follows the selected node (looked up again)")
+        check(page.locator(".status-meta .meta-value", has_text="Example Net US 03").count() > 0, "dashboard: organisation of the selected node")
+        # the node fails: the reason is shown, not a dash; retry works once it is back
+        flag("exitip.down")
+        page.locator(".seg", has_text="全局").click()
+        check(wait_for(lambda: page.locator(".status-ip-error", has_text="HTTP 502").count() > 0, 15), "dashboard: exit lookup failure shows the core's answer")
+        check(page.locator(".status-big", has_text="查询失败").count() > 0, "dashboard: failed lookup says so instead of a dash")
+        shot("02d-exitip-error")
+        flag("exitip.down", False)
+        page.locator(".status-ip-error .op-retry").click()
+        check(wait_for(lambda: page.locator(".status-big", has_text="203.0.113.3").count() > 0, 15), "dashboard: exit lookup retry")
+        page.locator(".seg", has_text="规则").click()
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule after the exit tests")
+        check("ipinfo.io" not in json.dumps(failed_requests), "dashboard: the browser never asks an IP service itself")
 
         # ------------------------------------------------------------ profiles
         tab("配置")
@@ -549,6 +572,21 @@ def main():
         flag("check.hang", False)
         page.locator(".op-retry").click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0, 15), "update: retry after the error works")
+        # a check that dies without an answer: the daemon's reason (stderr, exit code) is shown,
+        # both rows say the check failed (none left empty)
+        flag("check.fail")
+        page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
+        check(wait_for(lambda: page.locator(".op-error", has_text="wd: not found").count() > 0, 15), "update: failed check shows the real reason (detail)")
+        check(page.locator(".op-error", has_text="退出码 2").count() > 0, "update: failed check shows the exit code")
+        check(page.locator(".row", has_text="核心").locator("text=检查失败").count() > 0, "update: core row not empty when the check failed")
+        shot("19b-update-failed")
+        flag("check.fail", False)
+        # only the core part fails: the module row shows its version, the core row its own reason
+        flag("check.partial")
+        page.locator(".op-error", has_text="wd: not found").locator(".op-retry").click()
+        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, 15), "update: core part's own error with curl's reason")
+        check(page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, "update: module part still shown when the core part fails")
+        flag("check.partial", False)
         back()
         # pause whose script hangs: error + retry on the dashboard, status from the module
         tab("仪表盘")

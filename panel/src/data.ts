@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { getJson, type Profile, type Status } from './api';
 import { getState, setState, useStore } from './store';
-import { stream, type ConnSnapshot, getProxies, type Proxy } from './clash';
+import { stream, type ConnSnapshot, getConfigs, getProxies, type Proxy } from './clash';
 
 export async function refreshStatus(): Promise<Status | null> {
   try {
@@ -25,6 +25,18 @@ export function startStatusPoll() {
 
 export function useRunning(): boolean {
   return useStore((s) => !!s.status?.running);
+}
+
+/**
+ * Which core instance and profile the panel is looking at: changes when the core starts, restarts
+ * (new pid) or another profile is selected. Everything read from the core's controller (groups,
+ * selected nodes, mode, exit address) is read again when it changes.
+ */
+export function coreKey(s = getState().status): string {
+  return s?.running ? `${s.pid || 0}:${s.current || ''}:${s.configAt || 0}` : '';
+}
+export function useCoreKey(): string {
+  return useStore((s) => coreKey(s.status));
 }
 
 // ---------------------------------------------------------------- live core streams
@@ -102,21 +114,33 @@ export function useLive(): Live {
 // ---------------------------------------------------------------- proxies (shared by dashboard / proxies page)
 let proxies: Record<string, Proxy> = {};
 let proxiesLoaded = false;
+let proxiesError = '';
+let proxiesKey = '';
 const proxL = new Set<() => void>();
 
 export async function refreshProxies(): Promise<void> {
-  if (!getState().status?.running) {
+  const key = coreKey();
+  if (!key) {
     proxies = {};
     proxiesLoaded = false;
+    proxiesError = '';
+    proxiesKey = '';
     proxL.forEach((l) => l());
     return;
   }
   try {
-    proxies = (await getProxies()).proxies || {};
+    const p = (await getProxies()).proxies || {};
+    // an answer from a core that has since been replaced is not this one's
+    if (coreKey() !== key) return;
+    proxies = p;
     proxiesLoaded = true;
-  } catch {
-    proxies = {};
-    proxiesLoaded = false;
+    proxiesError = '';
+    proxiesKey = key;
+  } catch (e) {
+    // keep what the same core said last; say why there is nothing new
+    if (proxiesKey !== key) proxies = {};
+    proxiesLoaded = proxiesKey === key;
+    proxiesError = `读取策略组失败：${e instanceof Error ? e.message : String(e)}`;
   }
   proxL.forEach((l) => l());
 }
@@ -127,8 +151,8 @@ export function patchProxy(name: string, p: Partial<Proxy>) {
   proxL.forEach((l) => l());
 }
 
-export function useProxies(): { proxies: Record<string, Proxy>; loaded: boolean } {
-  const running = useRunning();
+export function useProxies(): { proxies: Record<string, Proxy>; loaded: boolean; error: string } {
+  const key = useCoreKey();
   const [, setN] = useState(0);
   useEffect(() => {
     const l = () => setN((n) => n + 1);
@@ -137,8 +161,57 @@ export function useProxies(): { proxies: Record<string, Proxy>; loaded: boolean 
     return () => {
       proxL.delete(l);
     };
-  }, [running]);
-  return { proxies, loaded: proxiesLoaded };
+  }, [key]);
+  return { proxies, loaded: proxiesLoaded, error: proxiesError };
+}
+
+/** The selected node of every group, one string: changes whenever any selection changes. */
+export function selectionKey(all: Record<string, Proxy>): string {
+  return Object.keys(all)
+    .filter((n) => Array.isArray(all[n].all))
+    .sort()
+    .map((n) => `${n}=${all[n].now || ''}`)
+    .join('|');
+}
+
+// ---------------------------------------------------------------- outbound mode (shared: dashboard / proxies page)
+let coreMode = '';
+let coreModeError = '';
+const modeL = new Set<() => void>();
+export async function refreshMode(): Promise<void> {
+  const key = coreKey();
+  if (!key) {
+    coreMode = '';
+    coreModeError = '';
+  } else {
+    try {
+      const c = await getConfigs();
+      if (coreKey() !== key) return;
+      coreMode = String(c?.mode || 'rule').toLowerCase();
+      coreModeError = '';
+    } catch (e) {
+      coreModeError = `读取出站模式失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  modeL.forEach((l) => l());
+}
+export function setCoreModeLocal(m: string) {
+  coreMode = m;
+  coreModeError = '';
+  modeL.forEach((l) => l());
+}
+export function useMode(): { mode: string; error: string } {
+  const key = useCoreKey();
+  const [, setN] = useState(0);
+  useEffect(() => {
+    const l = () => setN((n) => n + 1);
+    modeL.add(l);
+    refreshMode();
+    return () => {
+      modeL.delete(l);
+    };
+  }, [key]);
+  return { mode: coreMode, error: coreModeError };
 }
 
 /** Groups in the order of GLOBAL's list (as Clash dashboards show them), GLOBAL itself last. */
@@ -157,14 +230,19 @@ let profiles: Profile[] = [];
 let profilesLoaded = false;
 const profL = new Set<() => void>();
 
+let profilesError = '';
 export async function refreshProfiles(): Promise<void> {
   try {
     profiles = await getJson<Profile[]>('profiles');
     profilesLoaded = true;
-  } catch {
-    /* banner elsewhere */
+    profilesError = '';
+  } catch (e) {
+    profilesError = `读取配置列表失败：${e instanceof Error ? e.message : String(e)}`;
   }
   profL.forEach((l) => l());
+}
+export function profilesErr(): string {
+  return profilesError;
 }
 
 export function useProfiles(): { profiles: Profile[]; loaded: boolean } {

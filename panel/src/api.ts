@@ -6,9 +6,15 @@ const TOKEN_KEY = 'concord/token';
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
-    super(message);
+  /** the daemon's underlying reason (script stderr, curl's message, exit code), when it gave one */
+  detail: string;
+  /** the daemon's short message without the detail */
+  short: string;
+  constructor(message: string, status: number, detail = '') {
+    super(detail && detail !== message ? `${message}：${detail}` : message);
     this.status = status;
+    this.detail = detail;
+    this.short = message;
   }
 }
 
@@ -64,6 +70,8 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       return s(20);
     case 'appicon':
       return 30000;
+    case 'exitip':
+      return 25000;
     default:
       // profile_set / select / delete / yaml / rules / script / options / apply / revisions
       return post ? s(60 + 90) : 20000;
@@ -96,13 +104,15 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
   }
   if (!r.ok) {
     let msg = `请求失败（HTTP ${r.status}）`;
+    let detail = '';
     try {
       const j = await r.json();
       if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim();
+      if (j && typeof j.detail === 'string') detail = j.detail.trim();
     } catch {
       /* not json */
     }
-    throw new ApiError(msg, r.status);
+    throw new ApiError(msg, r.status, detail);
   }
   return r;
 }
@@ -180,6 +190,8 @@ export interface Status {
   controllerPort: number;
   current: string;
   currentName: string;
+  /** mtime of the generated profile the core runs (changes on apply / reload) */
+  configAt?: number;
   mode: string;
   lastError: string;
   dnsHijack: string;
@@ -276,4 +288,19 @@ export function applyText(a?: ApplyInfo): string {
 }
 export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && /^(ERROR|FAIL)/.test(a.state);
+}
+
+/** a=exitip: the core's exit address, looked up through the core (concordd exitip.rs) */
+export interface ExitIp {
+  ok: boolean;
+  /** false when the core was not running at the time of the request */
+  running?: boolean;
+  error?: string;
+  ip: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
+  org?: string;
+  source?: string;
+  via?: string;
 }

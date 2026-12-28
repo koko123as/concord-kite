@@ -160,8 +160,9 @@ PY
 A=/cgi-bin/api
 # keys concordd added after the shell CGI the goldens were recorded with (additions only): not
 # compared when SERVER=cgi (that CGI is frozen at r8-fix29)
-NEW_KEYS=
-[ "$SERVER" = cgi ] && NEW_KEYS="fake6,FAKE6_PREFER"
+# configAt (the generated profile's mtime) depends on when the test ran: present, never compared
+NEW_KEYS=configAt
+[ "$SERVER" = cgi ] && NEW_KEYS="fake6,FAKE6_PREFER,configAt,PROBE_PORT"
 
 # access checks
 H_TOKEN=; req auth-no-token GET "$A?a=status"

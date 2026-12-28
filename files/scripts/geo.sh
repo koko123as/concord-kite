@@ -23,12 +23,14 @@ else take_lock try || { echo "ERROR busy"; exit 75; }; fi
 trap 'rm -rf "$W"; drop_lock' EXIT
 
 # local file : remote asset (only files the module already uses are refreshed)
-changed=; failed=; same=
+changed=; failed=; same=; why=
 for pair in Country.mmdb:country-lite.mmdb GeoSite.dat:geosite.dat GeoIP.dat:geoip.dat geoip.metadb:geoip.metadb; do
   l=${pair%%:*}; r=${pair#*:}
   [ -f "$RUN/$l" ] || continue
-  if ! vcurl -o "$W/$r" -- "$BASE/$r" 2> "$W/err" || ! vcurl -o "$W/$r.sha" -- "$BASE/$r.sha256sum" 2>> "$W/err"; then
-    failed="$failed $l"; continue
+  vcurl -o "$W/$r" -- "$BASE/$r" 2> "$W/err" && vcurl -o "$W/$r.sha" -- "$BASE/$r.sha256sum" 2> "$W/err"
+  _rc=$?
+  if [ $_rc -ne 0 ]; then
+    failed="$failed $l"; why=$(curl_why $_rc "$W/err" "$(printf '%s' "$BASE" | sed 's#^[a-z]*://##; s#[/:?].*##')"); continue
   fi
   want=$(cut -d' ' -f1 "$W/$r.sha" | tr -cd '0-9a-f'); got=$(sha256sum "$W/$r" | cut -d' ' -f1)
   if [ ${#want} -ne 64 ] || [ "$want" != "$got" ]; then failed="$failed $l(sha256)"; continue; fi
@@ -43,8 +45,8 @@ if [ -n "$changed" ]; then
   sh "$DIR/scripts/concord.sh" reload > /dev/null 2>&1
 fi
 if [ -n "$failed" ]; then
-  log "geo: failed${failed}: $(redact < "$W/err" | tail -n 1)"
-  echo "ERROR 更新失败:${failed}${changed:+（已更新:$changed）}"; exit 1
+  log "geo: failed${failed}: ${why:-sha256 不匹配}"
+  echo "ERROR 更新失败:${failed}${changed:+（已更新:$changed）}；${why:-sha256 不匹配}"; exit 1
 fi
 [ -n "$changed" ] && { echo "OK 已更新:${changed}，核心已重载"; exit 0; }
 echo "OK 已是最新"

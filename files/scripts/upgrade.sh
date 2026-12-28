@@ -4,7 +4,7 @@
 #   upgrade.sh module           -> download the newer module zip, verify sha256, install (reboot to apply)
 #   upgrade.sh core [CHANNEL]   -> CHANNEL auto|release|alpha; swap in the newer core, roll back if it does not start
 # All downloads go through vcurl (TLS verified). Prints one line "OK message" or "ERROR message".
-DIR=/data/adb/concord
+DIR=${DIR:-/data/adb/concord}
 . $DIR/settings.ini
 . $DIR/scripts/lib.sh
 
@@ -33,7 +33,7 @@ vlt() {
 }
 
 module_info() {
-  vcurl -o "$W/update.json" -- "$UPDATE_JSON" 2> "$W/err" || return 1
+  vcurl -o "$W/update.json" -- "$UPDATE_JSON" 2> "$W/err" || { WHY=$(curl_why $? "$W/err" "$(url_host "$UPDATE_JSON")"); return 1; }
   M_VER=$(jval "$W/update.json" version); M_CODE=$(jval "$W/update.json" versionCode | tr -cd 0-9)
   M_ZIP=$(jval "$W/update.json" zipUrl)
   I_VER=$(prop version); I_CODE=$(prop versionCode | tr -cd 0-9)
@@ -45,7 +45,7 @@ module_info() {
 core_info() {
   ch=${1:-release}; [ "$ch" = auto ] && ch=release
   vcurl -H 'Accept: application/vnd.github+json' -o "$W/rel.json" -- \
-    "https://api.github.com/repos/$CORE_REPO/releases?per_page=10" 2> "$W/err" || return 1
+    "https://api.github.com/repos/$CORE_REPO/releases?per_page=10" 2> "$W/err" || { WHY=$(curl_why $? "$W/err" api.github.com); return 1; }
   # flatten to "tag|prerelease|asset-url" lines (the API output is one field per line)
   # compact or pretty JSON: one field per line either way
   tr ',' '\n' < "$W/rel.json" | awk -v re="$CORE_ASSET_RE" '
@@ -58,12 +58,17 @@ core_info() {
   else line=$(grep -v '|sums|' "$W/rel.txt" | grep '|0|' | head -n 1); fi
   C_TAG=${line%%\|*}; C_URL=${line##*\|}
   C_SUMS=$(grep "^$C_TAG|.|sums|" "$W/rel.txt" | head -n 1 | sed 's/.*|sums|//')
-  C_CUR=$(cat "$DIR/bin/concord.tag" 2>/dev/null); [ -n "$C_CUR" ] || C_CUR="v$("$DIR/lib/ld-musl-aarch64.so.1" --library-path "$DIR/lib" "$DIR/bin/concord" --version 2>/dev/null)"
+  # first line only: `concord --version` may print more, which would break the JSON answer
+  C_CUR=$(head -n 1 "$DIR/bin/concord.tag" 2>/dev/null | tr -d '\r'); [ -n "$C_CUR" ] || C_CUR="v$("$DIR/lib/ld-musl-aarch64.so.1" --library-path "$DIR/lib" "$DIR/bin/concord" --version 2>/dev/null | head -n 1 | sed 's/^[^0-9]*//')"
   C_NEW=false; [ -n "$C_TAG" ] && [ "$(vlt "$C_CUR" "$C_TAG")" = 1 ] && C_NEW=true
   return 0
 }
 
-err_line() { redact < "$W/err" 2>/dev/null | tail -n 1; }
+# why the last vcurl failed (curl_why, set by module_info / core_info), else the last stderr line
+err_line() { [ -n "$WHY" ] && { printf '%s' "$WHY"; return 0; }; redact < "$W/err" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1; }
+# vcurl into $W/err; on failure WHY says why (curl_why) for err_line
+vget() { WHY=; vcurl "$@" 2> "$W/err"; _vr=$?; [ $_vr -eq 0 ] && return 0; eval "_vu=\${$#}"; WHY=$(curl_why $_vr "$W/err" "$(url_host "$_vu")"); return $_vr; }
+url_host() { printf '%s' "$1" | sed 's#^[a-z]*://##; s#[/:?].*##'; }
 
 case "$1" in
   check)
@@ -88,8 +93,10 @@ case "$1" in
     pc_=$!
     wait $pm_ $pc_
     m=$(cat "$W/m.out" 2>/dev/null); c=$(cat "$W/c.out" 2>/dev/null)
-    case "$m" in \"*) ;; *) m="\"error\":\"无法读取 update.json\",\"detail\":$(json_str "超时（${LIM} 秒）或网络不可用")" ;; esac
-    case "$c" in \"*) ;; *) c="\"error\":\"无法读取核心 Release\",\"detail\":$(json_str "超时（${LIM} 秒）或网络不可用")" ;; esac
+    case "$m" in \"*) ;; *) m="\"error\":\"无法读取 update.json\",\"detail\":$(json_str "$(url_host "$UPDATE_JSON")：${LIM} 秒内没有完成（直连 GitHub，网络慢或被拦截）")" ;; esac
+    case "$c" in \"*) ;; *) c="\"error\":\"无法读取核心 Release\",\"detail\":$(json_str "api.github.com：${LIM} 秒内没有完成（直连 GitHub，网络慢或被拦截）")" ;; esac
+    # one line in service.log per failed part, so a device report shows the reason without the panel
+    case "$m$c" in *'"error"'*) log "upgrade: check failed: module {$m} core {$c}" 2>/dev/null ;; esac
     echo "{\"module\":{$m},\"core\":{$c}}"
     ;;
 
@@ -97,8 +104,8 @@ case "$1" in
     module_info || out ERROR "读取 update.json 失败：$(err_line)"
     [ "$M_NEW" = true ] || out OK "模块已是最新（$I_VER）"
     case "$M_ZIP" in https://*) ;; *) out ERROR "update.json 里的下载地址无效" ;; esac
-    vcurl -o "$W/m.zip" -- "$M_ZIP" 2> "$W/err" || out ERROR "下载模块失败：$(err_line)"
-    vcurl -o "$W/m.sha256" -- "$M_ZIP.sha256" 2> "$W/err" || out ERROR "下载校验文件失败：$(err_line)"
+    vget -o "$W/m.zip" -- "$M_ZIP" || out ERROR "下载模块失败：$(err_line)"
+    vget -o "$W/m.sha256" -- "$M_ZIP.sha256" || out ERROR "下载校验文件失败：$(err_line)"
     want=$(cut -d' ' -f1 "$W/m.sha256" | tr -cd '0-9a-f'); got=$(sha256sum "$W/m.zip" | cut -d' ' -f1)
     [ ${#want} -eq 64 ] && [ "$want" = "$got" ] || out ERROR "sha256 不匹配，已放弃安装"
     unzip -l "$W/m.zip" 2>/dev/null | grep -q ' module.prop$' || "$BB" unzip -l "$W/m.zip" 2>/dev/null | grep -q ' module.prop$' \
@@ -120,9 +127,9 @@ case "$1" in
     core_info "${2:-release}" || out ERROR "读取核心 Release 失败：$(err_line)"
     [ -n "$C_URL" ] || out ERROR "Release 里没有 aarch64 musl 核心"
     [ "$C_NEW" = true ] || out OK "核心已是最新（$C_CUR）"
-    vcurl -o "$W/core.dl" -- "$C_URL" 2> "$W/err" || out ERROR "下载核心失败：$(err_line)"
+    vget -o "$W/core.dl" -- "$C_URL" || out ERROR "下载核心失败：$(err_line)"
     if [ -n "$C_SUMS" ]; then
-      vcurl -o "$W/sums" -- "$C_SUMS" 2> "$W/err" || out ERROR "下载 SHA256SUMS 失败：$(err_line)"
+      vget -o "$W/sums" -- "$C_SUMS" || out ERROR "下载 SHA256SUMS 失败：$(err_line)"
       want=$(grep " \*\{0,1\}${C_URL##*/}\$" "$W/sums" | cut -d' ' -f1); got=$(sha256sum "$W/core.dl" | cut -d' ' -f1)
       [ -n "$want" ] && [ "$want" = "$got" ] || out ERROR "核心 sha256 不匹配，已放弃"
     fi

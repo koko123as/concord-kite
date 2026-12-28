@@ -173,6 +173,11 @@ function build(paramsF, outF) {
     ipv6: v6,
     profile: { 'store-selected': true, 'store-fake-ip': true },
   };
+  // the panel's exit-address lookup (concordd exitip.rs) goes through the core here: HTTP only,
+  // 127.0.0.1 only, the panel token as password, routed by the rules like any app
+  if (P.probePort > 0) {
+    out.listeners = [{ name: 'concord-probe', type: 'http', port: P.probePort, listen: '127.0.0.1', users: [{ username: 'probe', password: String(P.secret) }] }];
+  }
   const drop = new Set(P.keepalive ? DROP.concat(KEEPALIVE_DROP) : DROP);
   if (P.keepalive) Object.assign(out, { 'keep-alive-interval': 60, 'keep-alive-idle': 600, 'tcp-concurrent': false });
   for (const [k, v] of Object.entries(b)) if (!drop.has(k)) out[k] = v;
