@@ -9,6 +9,7 @@
 //! usage: concordd serve | start | stop | status | ctl COMMAND [ARG]
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)
 mod api;
+mod apk;
 mod fake6;
 mod http;
 mod settings;
@@ -67,8 +68,11 @@ fn ctl_server(p: Arc<Paths>) {
                     } else {
                         supervisor::Ev::Stop { reply: tx }
                     };
+                    // a stop is SIGTERM + 1 s + SIGKILL; when the supervisor is busy with a crash
+                    // restart, concord.sh kills the core itself after this answer
+                    let wait = Duration::from_secs(if cmd == "core-stop" { 15 } else { 60 });
                     if supervisor::send(ev) {
-                        rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| "ERROR no answer".into())
+                        rx.recv_timeout(wait).unwrap_or_else(|_| "ERROR no answer".into())
                     } else {
                         "ERROR supervision is off".into()
                     }
@@ -83,7 +87,7 @@ fn ctl_server(p: Arc<Paths>) {
 
 fn ctl(p: &Paths, cmd: &str) -> Result<String, String> {
     let mut s = UnixStream::connect(sock(p)).map_err(|e| format!("concordd is not running ({e})"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(if cmd.starts_with("core-stop") { 20 } else { 90 })));
     writeln!(s, "{cmd}").map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).map_err(|e| e.to_string())?;

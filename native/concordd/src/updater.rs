@@ -12,7 +12,7 @@ use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
     cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_script, tail_lines, token,
-    trim_log, valid_id, Paths, STATE_LOCK,
+    trim_log, valid_id, Limit, Paths, STATE_LOCK,
 };
 
 static WAITER: OnceLock<Waiter> = OnceLock::new();
@@ -70,12 +70,12 @@ pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, not_before: u64) -> Vec<(u64, 
 fn run_profile(p: &Paths, id: &str) {
     let meta = p.prof.join(id).join("meta");
     let name = kv_get(&read_text(&meta).unwrap_or_default(), "name").unwrap_or_default();
-    let o = run_script(p, "profiles.sh", &["update", id], None, true);
+    let o = run_script(p, "profiles.sh", &["update", id], None, true, Limit::Download);
     if o.code == 0 {
         meta_set(&meta, "retry_at", "0");
         log(p, "updater", &format!("updated {name}"));
         if current_id(p) == id {
-            let a = run_script(p, "concord.sh", &["apply"], None, true);
+            let a = run_script(p, "concord.sh", &["apply"], None, true, Limit::Apply);
             let last = tail_lines(&a.stdout, 1);
             log(p, "updater", &format!("apply: {}", last.split(' ').next().unwrap_or("")));
         }
@@ -140,7 +140,7 @@ pub fn start(p: Arc<Paths>) {
                     }
                     Job::Geo => {
                         crate::util::set_caller("updater:geo");
-                        let o = run_script(&p, "geo.sh", &["update"], None, true);
+                        let o = run_script(&p, "geo.sh", &["update"], None, true, Limit::Download);
                         if o.code != 0 {
                             geo_retry = now_secs() + 1800;
                         }

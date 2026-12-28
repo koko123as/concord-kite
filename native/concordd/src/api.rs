@@ -11,7 +11,7 @@ use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
     alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, tail_lines,
-    token, valid_id, Paths, STATE_LOCK,
+    token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -36,6 +36,27 @@ fn fail(msg: &str, status: &'static str) -> Response {
 }
 fn bad(msg: &str) -> Response {
     fail(msg, "400 Bad Request")
+}
+/// a script that ran into its time limit (killed with its process group, the lock is released
+/// when the handler returns): 504 with what it was doing
+fn timeout(what: &str, l: Limit) -> Response {
+    json(
+        "504 Gateway Timeout",
+        format!(
+            "{{\"ok\":false,\"error\":{},\"detail\":{},\"timeout\":{}}}",
+            json_str(&format!("{what}超时（{} 秒），已终止", l.secs())),
+            json_str(&format!("timed out after {} s", l.secs())),
+            l.secs()
+        ),
+    )
+}
+/// Err(504) when the script timed out
+fn in_time(o: Out, what: &str, l: Limit) -> Result<Out, Response> {
+    if o.timed_out {
+        Err(timeout(what, l))
+    } else {
+        Ok(o)
+    }
 }
 
 /// Value of query parameter `k` (first match), url-decoded.
@@ -91,7 +112,13 @@ impl Ctx<'_> {
     }
     /// profiles.sh ARGS (stdin optional); its error (last 3 lines, redacted) as a 400 answer
     fn profiles(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Response> {
-        let o = run_script(self.p, "profiles.sh", args, Some(stdin.unwrap_or(b"")), true);
+        let l = match args.first().copied().unwrap_or("") {
+            "add-url" | "update" | "set-url" | "put-script" => Limit::Download,
+            "update-all" => Limit::UpdateAll,
+            _ => Limit::Profile,
+        };
+        let o = run_script(self.p, "profiles.sh", args, Some(stdin.unwrap_or(b"")), true, l);
+        let o = in_time(o, "配置操作", l)?;
         if o.code != 0 {
             let e = redact(&o.stderr, &self.tok);
             let e = tail_lines(&e, 3);
@@ -109,8 +136,12 @@ impl Ctx<'_> {
     }
     /// concord.sh apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
-        let o = run_script(self.p, "concord.sh", &["apply"], None, true);
-        let last = tail_lines(&o.stdout, 1);
+        let o = run_script(self.p, "concord.sh", &["apply"], None, true, Limit::Apply);
+        let last = if o.timed_out {
+            format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
+        } else {
+            tail_lines(&o.stdout, 1)
+        };
         let (st, m) = match last.split_once(' ') {
             Some((a, b)) => (a.to_string(), b.to_string()),
             None => (last.clone(), String::new()),
@@ -120,9 +151,13 @@ impl Ctx<'_> {
     }
 }
 
+/// how long a request waits for the state lock before answering 409 (every holder now has a
+/// time limit, so a short wait is enough and the panel learns at once that something else runs)
+const LOCK_WAIT: Duration = Duration::from_secs(20);
+
 macro_rules! lock {
     ($c:expr) => {
-        match STATE_LOCK.take($c.p, Duration::from_secs(120)) {
+        match STATE_LOCK.take($c.p, LOCK_WAIT) {
             Some(g) => g,
             None => return Err(fail("正在执行其他操作，请稍后再试", "409 Conflict")),
         }
@@ -194,6 +229,7 @@ fn api(p: &Paths, req: &Request) -> R {
         "revisions" => revisions(&c),
         "geo_update" => geo_update(&c),
         "appicon" => appicon(&c),
+        "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
         "resources" => Ok(json("200 OK", resources(p))),
@@ -271,7 +307,17 @@ fn core(c: &Ctx) -> R {
     if !matches!(op.as_str(), "start" | "stop" | "restart") {
         return Err(bad("bad op"));
     }
-    let o = run_script(c.p, "concord.sh", &[op.as_str()], None, true);
+    let l = if op == "stop" { Limit::Stop } else { Limit::Start };
+    let o = run_script(c.p, "concord.sh", &[op.as_str()], None, true, l);
+    if o.timed_out {
+        crate::updater::wake();
+        let what = match op.as_str() {
+            "stop" => "停止核心",
+            "start" => "启动核心",
+            _ => "重启核心",
+        };
+        return Err(timeout(what, l));
+    }
     let all = format!("{}{}", o.stdout, o.stderr);
     let r = redact(&all, &c.tok);
     let msg: String = tail_lines(&r, 4).split('\n').map(|l| format!("{l} ")).collect();
@@ -280,7 +326,7 @@ fn core(c: &Ctx) -> R {
         Some(pid) => format!("running pid {pid}"),
         None => {
             // the stub-friendly path: ask concord.sh like the CGI did
-            let s = run_script(c.p, "concord.sh", &["status"], None, true).stdout;
+            let s = run_script(c.p, "concord.sh", &["status"], None, true, Limit::Quick).stdout;
             let s = s.trim_end().to_string();
             if s.is_empty() {
                 "stopped".into()
@@ -709,9 +755,11 @@ fn settings(c: &Ctx) -> R {
     let mut res = String::new();
     if rs && c.running() {
         // core IPv6 + listener + ip6tables all change: full restart
-        let o = run_script(c.p, "concord.sh", &["restart"], None, true);
+        let o = run_script(c.p, "concord.sh", &["restart"], None, true, Limit::Start);
         let all = format!("{}{}", o.stdout, o.stderr);
-        if o.code == 0 {
+        if o.timed_out {
+            res = format!("核心重启超时（{} 秒），已终止", Limit::Start.secs());
+        } else if o.code == 0 {
             res = "核心已重启".into();
             if all.contains("IPv6 TProxy up") {
                 res.push_str("，IPv6 透明代理已启用");
@@ -727,8 +775,10 @@ fn settings(c: &Ctx) -> R {
     }
     if tp && c.running() {
         // ebpf.sh up takes the running data plane down first
-        let o = run_script(c.p, "ebpf.sh", &["up"], None, true);
-        if o.code == 0 {
+        let o = run_script(c.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
+        if o.timed_out {
+            res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
+        } else if o.code == 0 {
             res = "eBPF 数据面已重新应用".into();
             let ign = cat(&c.p.run.join("ebpf.ignored"));
             if !ign.is_empty() {
@@ -763,11 +813,10 @@ fn apps(p: &Paths) -> String {
     let stale = !nonempty(&sp) || mtime(&p.pkg_list).unwrap_or(0) > mtime(&sp).unwrap_or(0);
     if stale {
         // `pm` starts a JVM (about a second); its answer is cached until packages.list changes
-        if let Ok(o) = std::process::Command::new("pm").args(["list", "packages", "-s"]).output() {
-            let s: String = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim_end_matches('\r').trim_start_matches("package:").to_string() + "\n")
-                .collect();
+        {
+            let o = pm(&["list", "packages", "-s"]);
+            let s: String =
+                o.lines().map(|l| l.trim_end_matches('\r').trim_start_matches("package:").to_string() + "\n").collect();
             if !s.trim().is_empty() {
                 let _ = crate::util::write_atomic(&sp, s.as_bytes(), 0o644);
             }
@@ -787,8 +836,14 @@ fn apps(p: &Paths) -> String {
         {
             continue;
         }
+        // the app's label once its icon was read from the APK (run/icons/<pkg>.label)
+        let n = read_text(&p.run.join("icons").join(format!("{pk}.label")))
+            .and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string()))
+            .filter(|l| !l.is_empty())
+            .map(|l| format!(",\"n\":{}", json_str(&l)))
+            .unwrap_or_default();
         items.push(format!(
-            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}}}",
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}}}",
             uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
             sys.contains(pk) as u8
         ));
@@ -814,7 +869,12 @@ fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
     for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let pkg = name.strip_suffix(".png").or_else(|| name.strip_suffix(".none")).unwrap_or(&name).to_string();
+        let pkg = name
+            .strip_suffix(".png")
+            .or_else(|| name.strip_suffix(".none"))
+            .or_else(|| name.strip_suffix(".label"))
+            .unwrap_or(&name)
+            .to_string();
         let pkg = pkg.strip_suffix(".png").unwrap_or(&pkg).to_string();
         let mt = mtime(&path).unwrap_or(0);
         if !known.contains(&pkg) || now.saturating_sub(mt) > 7 * 86400 {
@@ -843,37 +903,174 @@ fn appicon(c: &Ctx) -> R {
     let _ = fs::create_dir_all(&ic);
     let f = ic.join(format!("{pkg}.png"));
     let none = ic.join(format!("{pkg}.png.none"));
-    if !nonempty(&f) && !none.exists() {
-        // cache miss: launcher icon PNG / WebP from the APK (pm + unzip, as before)
-        extract_icon(c.p, &pkg, &f, &none);
+    let lab = ic.join(format!("{pkg}.label"));
+    let apk = apk_path(c.p, &pkg);
+    let am = apk.as_deref().and_then(mtime).unwrap_or(0);
+    // a cached answer holds while the APK is the same file (an app update changes its mtime)
+    let fresh_png = nonempty(&f) && mtime(&f).unwrap_or(0) >= am;
+    let fresh_none = none.exists() && {
+        let t = cat(&none);
+        apk.is_none() || t.trim() == am.to_string()
+    };
+    if !fresh_png && !fresh_none {
+        if let Some(a) = apk.as_deref() {
+            extract_icon(a, am, &f, &none, &lab);
+        } else {
+            let _ = fs::write(&none, "");
+        }
     }
-    let Ok(data) = fs::read(&f) else { return Err(fail("no icon", "404 Not Found")) };
-    if data.is_empty() {
-        return Err(fail("no icon", "404 Not Found"));
+    let label = read_text(&lab).and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string())).unwrap_or_default();
+    let with_label = |mut r: Response| {
+        if !label.is_empty() {
+            r.headers.push(("X-App-Label", crate::http::percent_encode(&label)));
+        }
+        r
+    };
+    let data = fs::read(&f).unwrap_or_default();
+    if data.is_empty() || (none.exists() && !nonempty(&f)) {
+        return Err(with_label(fail("no icon", "404 Not Found")));
     }
-    let ct = if data.starts_with(b"RIFF") { "image/webp" } else { "image/png" };
-    Ok(out("200 OK", ct, data))
+    let ct = crate::apk::image_type(&data).unwrap_or("image/png");
+    Ok(with_label(out("200 OK", ct, data)))
 }
 
-fn extract_icon(p: &Paths, pkg: &str, f: &Path, none: &Path) {
-    let script = r#"apk=$(pm path "$1" 2>/dev/null | head -n 1 | sed 's/^package://' | tr -d '\r'); e=
-if [ -f "$apk" ]; then
-  e=$("$BB" unzip -l "$apk" 2>/dev/null | awk '{print $NF}' \
-    | grep -E '^res/(mipmap|drawable)-[a-z0-9-]*/(ic_launcher|ic_launcher_round|app_icon|icon|ic_app|logo)[a-z0-9_]*\.(png|webp)$' \
-    | awk '{ d=0; if ($0 ~ /xxxhdpi/) d=5; else if ($0 ~ /xxhdpi/) d=4; else if ($0 ~ /xhdpi/) d=3; else if ($0 ~ /hdpi/) d=2; else if ($0 ~ /mdpi/) d=1
-             r=($0 ~ /round/) ? 0 : 1; print d r " " $0 }' | sort -r | head -n 1 | cut -d' ' -f2)
-fi
-if [ -n "$e" ] && "$BB" unzip -p "$apk" "$e" > "$2.tmp" 2>/dev/null && [ -s "$2.tmp" ]; then mv -f "$2.tmp" "$2"
-else rm -f "$2.tmp"; : > "$3"; fi"#;
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .arg("icon")
-        .arg(pkg)
-        .arg(f)
-        .arg(none)
-        .env("DIR", &p.dir)
-        .status();
+/// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
+/// packages.list changes), `pm path` for one that is not in the list, /data/app last
+fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
+    let cache = p.run.join("pkgapks");
+    let stale = !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
+    let find = |t: &str| {
+        t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
+    };
+    let mut text = cat(&cache);
+    if stale || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
+        let o = pm(&["list", "packages", "-f"]);
+        let mut s = String::new();
+        for l in o.lines() {
+            let l = l.trim_end_matches('\r').trim_start_matches("package:");
+            if let Some((path, name)) = l.rsplit_once('=') {
+                if path.ends_with(".apk") && !name.is_empty() && !name.contains(' ') {
+                    s.push_str(&format!("{name} {path}\n"));
+                }
+            }
+        }
+        if !s.is_empty() {
+            let _ = crate::util::write_atomic(&cache, s.as_bytes(), 0o644);
+            text = s;
+        } else {
+            // remember the attempt (no busy retries when pm cannot answer)
+            let _ = crate::util::write_atomic(&cache, text.as_bytes(), 0o644);
+        }
+    }
+    if let Some(a) = find(&text).filter(|a| a.is_file()) {
+        return Some(a);
+    }
+    let o = pm(&["path", pkg]);
+    if let Some(a) =
+        o.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("package:")).map(std::path::PathBuf::from)
+    {
+        if a.is_file() {
+            return Some(a);
+        }
+    }
+    // /data/app/<pkg>-*/base.apk, /data/app/~~*/<pkg>-*/base.apk
+    let app = std::path::Path::new("/data/app");
+    let pre = format!("{pkg}-");
+    for e in fs::read_dir(app).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&pre) {
+            let b = e.path().join("base.apk");
+            if b.is_file() {
+                return Some(b);
+            }
+        } else if n.starts_with("~~") {
+            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                if e2.file_name().to_string_lossy().starts_with(&pre) {
+                    let b = e2.path().join("base.apk");
+                    if b.is_file() {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `pm ARGS` (starts a JVM, about a second) with a time limit; its stdout
+fn pm(args: &[&str]) -> String {
+    let mut c = std::process::Command::new("pm");
+    c.args(args);
+    crate::util::run_limited(c, None, Limit::Quick.dur()).stdout
+}
+
+fn extract_icon(apk: &Path, am: u64, f: &Path, none: &Path, lab: &Path) {
+    let info = crate::apk::app_info(apk);
+    if let Some(l) = info.as_ref().and_then(|i| i.label.as_ref()) {
+        let _ = fs::write(lab, format!("{am}\n{}\n", l.replace('\n', " ")));
+    }
+    match info.and_then(|i| i.icon) {
+        Some(b) => {
+            let tmp = f.with_extension("png.tmp");
+            if fs::write(&tmp, &b).is_ok() && fs::rename(&tmp, f).is_ok() {
+                let _ = fs::remove_file(none);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(f);
+            let _ = fs::write(none, format!("{am}\n"));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ proxy-group icons
+/// `icon:` of a proxy group (an http(s) address, usually GitHub raw / jsDelivr): fetched once by
+/// fetchicon.sh with short time limits (through the core when it runs, then direct), kept in
+/// run/groupicons, served from this origin so the panel needs no outside access. A failure is
+/// remembered for an hour; the panel shows the group's first letter meanwhile.
+fn groupicon(c: &Ctx) -> R {
+    let u = c.q("u");
+    if !(u.starts_with("https://") || u.starts_with("http://"))
+        || u.len() > 2048
+        || u.bytes().any(|b| b <= b' ' || b == b'"' || b == b'\'' || b == b'\\' || b == 0x7f)
+    {
+        return Err(bad("bad url"));
+    }
+    let dir = c.p.run.join("groupicons");
+    let _ = fs::create_dir_all(&dir);
+    let key = format!("{:016x}", fnv64(u.as_bytes()));
+    let f = dir.join(format!("{key}.img"));
+    let none = dir.join(format!("{key}.none"));
+    let now = crate::util::now_secs();
+    if !nonempty(&f) && !(none.exists() && now.saturating_sub(mtime(&none).unwrap_or(0)) < 3600) {
+        static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = FETCH.lock();
+        if !nonempty(&f) {
+            let tmp = dir.join(format!("{key}.tmp"));
+            let o =
+                run_script(c.p, "fetchicon.sh", &[u.as_str(), tmp.to_str().unwrap_or("")], None, false, Limit::Icon);
+            let data = fs::read(&tmp).unwrap_or_default();
+            let _ = fs::remove_file(&tmp);
+            if o.code == 0 && !o.timed_out && crate::apk::image_type(&data).is_some() {
+                let _ = fs::write(&f, &data);
+                let _ = fs::remove_file(&none);
+            } else {
+                let _ = fs::write(&none, "");
+            }
+        }
+    }
+    let data = fs::read(&f).unwrap_or_default();
+    let Some(ct) = crate::apk::image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    let mut r = out("200 OK", ct, data);
+    // an SVG opened by itself must not run anything on this origin
+    r.headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".into()));
+    r.headers.push(("Cache-Control", "private, max-age=86400".into()));
+    r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
+    Ok(r)
+}
+
+fn fnv64(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 // ------------------------------------------------------------------ revisions / logs / resources
@@ -923,7 +1120,8 @@ fn revisions(c: &Ctx) -> R {
         if ts.is_empty() {
             return Err(bad("ts?"));
         }
-        let o = run_script(c.p, "concord.sh", &["rollback", &ts], None, true);
+        let o =
+            in_time(run_script(c.p, "concord.sh", &["rollback", &ts], None, true, Limit::Apply), "回滚", Limit::Apply)?;
         return script_result(&o.stdout, "回滚失败");
     }
     Ok(json("200 OK", revisions_json(c.p)))
@@ -945,8 +1143,9 @@ fn script_result(stdout: &str, dflt: &str) -> R {
 fn geo_update(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
-    let o = run_script(c.p, "geo.sh", &["update", "force"], None, true);
+    let o = run_script(c.p, "geo.sh", &["update", "force"], None, true, Limit::Download);
     crate::updater::wake();
+    let o = in_time(o, "更新 Geo 数据", Limit::Download)?;
     script_result(&o.stdout, "更新失败")
 }
 
@@ -959,10 +1158,23 @@ fn update(c: &Ctx) -> R {
     match op.as_str() {
         "check" | "" => {
             let ch = if ch.is_empty() { "release" } else { &ch };
-            let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false);
+            // no state lock: a check changes nothing
+            let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false, Limit::Check);
+            let o = in_time(o, "检查更新", Limit::Check)?;
             let mut s = o.stdout;
             while s.ends_with('\n') {
                 s.pop();
+            }
+            let s = tail_lines(&s, 1);
+            if !s.starts_with('{') {
+                let why = tail_lines(&redact(&o.stderr, &c.tok), 1);
+                return Err(json(
+                    "502 Bad Gateway",
+                    format!(
+                        "{{\"ok\":false,\"error\":\"检查更新失败\",\"detail\":{}}}",
+                        json_str(if why.is_empty() { "upgrade.sh check 没有输出" } else { &why })
+                    ),
+                ));
             }
             Ok(json("200 OK", s))
         }
@@ -970,7 +1182,8 @@ fn update(c: &Ctx) -> R {
             c.post_only()?;
             let _g = lock!(c);
             let ch = if ch.is_empty() { "auto" } else { &ch };
-            let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true);
+            let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true, Limit::Download);
+            let o = in_time(o, if op == "module" { "升级模块" } else { "升级核心" }, Limit::Download)?;
             script_result(&o.stdout, "升级失败")
         }
         _ => Err(bad("bad op")),
@@ -1006,9 +1219,16 @@ fn resources(p: &Paths) -> String {
 
 fn diag(c: &Ctx) -> R {
     c.post_only()?;
-    let _g = lock!(c);
-    run_script(c.p, "concord.sh", &["diag"], None, true);
-    let t = read_text(&c.p.diag_file).unwrap_or_default();
+    // a report is a read: no state lock, so a slow probe never blocks start / stop / save; one
+    // report at a time
+    static DIAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_g) = DIAG.try_lock() else { return Err(fail("诊断正在进行，请稍后再试", "409 Conflict")) };
+    let _ = fs::remove_file(&c.p.diag_file);
+    let o = run_script(c.p, "concord.sh", &["diag"], None, false, Limit::Diag);
+    if o.timed_out {
+        return Err(timeout("诊断", Limit::Diag));
+    }
+    let t = read_text(&c.p.diag_file).unwrap_or_else(|| o.stdout.clone());
     let mut s = redact(&t, &c.tok);
     while s.ends_with('\n') {
         s.pop();

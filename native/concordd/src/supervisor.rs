@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
-use crate::util::{alive, log, now_secs, pid_alive, protect_pid, run_script, Paths, STATE_LOCK};
+use crate::util::{alive, log, now_secs, pid_alive, protect_pid, run_script, Limit, Paths, STATE_LOCK};
 
 pub enum Ev {
     Start { gidrun: String, reply: Sender<String> },
@@ -225,7 +225,7 @@ impl Sup {
         match what {
             Pending::Crash => {
                 if ini.get("FAIL_MODE") != "closed" {
-                    run_script(&self.p, "ebpf.sh", &["down"], None, true);
+                    run_script(&self.p, "ebpf.sh", &["down"], None, true, Limit::Dataplane);
                 }
                 let max = ini.num("WATCHDOG_MAX", 5) as u32;
                 if self.crashes > max {
@@ -251,7 +251,7 @@ impl Sup {
                             std::thread::sleep(Duration::from_millis(500));
                         }
                         if pid_alive(pid) && tproxy_listening(port) {
-                            let o = run_script(&self.p, "ebpf.sh", &["up"], None, true);
+                            let o = run_script(&self.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
                             if o.code == 0 {
                                 log(&self.p, "watchdog", &format!("core restarted (pid {pid}), data plane up"));
                             } else {

@@ -276,6 +276,67 @@ pub struct Out {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// the deadline passed and the whole process group was killed
+    pub timed_out: bool,
+}
+
+/// Time limits of the scripts the daemon runs, by kind of work. A script still running at its
+/// limit is killed with its whole process group (kill -9), so a hung `nc`, `curl`, `kited` or
+/// core can never keep the state lock or a panel request forever. Tests shorten a limit with
+/// CONCORDD_LIMIT_<NAME>=SECONDS.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    /// concord.sh diag (every probe has its own 3-8 s cap)
+    Diag,
+    /// upgrade.sh check (two short requests in parallel)
+    Check,
+    /// one download: subscription, geo databases, module / core upgrade
+    Download,
+    /// profiles.sh update-all (one download per profile)
+    UpdateAll,
+    /// profiles.sh changes that do not download (set, select, put-*, delete)
+    Profile,
+    /// concord.sh apply / rollback (regenerate, override script, reload)
+    Apply,
+    /// concord.sh start / restart (waits for the core's listener)
+    Start,
+    /// concord.sh stop (supervisor stop, kill -9 fallback, data plane down)
+    Stop,
+    /// ebpf.sh up / down
+    Dataplane,
+    /// quick reads (concord.sh status, pm)
+    Quick,
+    /// one proxy-group icon download
+    Icon,
+}
+
+impl Limit {
+    fn name_secs(self) -> (&'static str, u64) {
+        match self {
+            Limit::Diag => ("DIAG", 60),
+            Limit::Check => ("CHECK", 30),
+            Limit::Download => ("DOWNLOAD", 180),
+            Limit::UpdateAll => ("UPDATE_ALL", 300),
+            Limit::Profile => ("PROFILE", 60),
+            Limit::Apply => ("APPLY", 90),
+            Limit::Start => ("START", 120),
+            Limit::Stop => ("STOP", 45),
+            Limit::Dataplane => ("DATAPLANE", 60),
+            Limit::Quick => ("QUICK", 15),
+            Limit::Icon => ("ICON", 20),
+        }
+    }
+    pub fn secs(self) -> u64 {
+        let (n, d) = self.name_secs();
+        std::env::var(format!("CONCORDD_LIMIT_{n}"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(d)
+    }
+    pub fn dur(self) -> Duration {
+        Duration::from_secs(self.secs())
+    }
 }
 
 thread_local! {
@@ -293,9 +354,16 @@ fn caller() -> String {
     CALLER.with(|c| c.borrow().clone())
 }
 
-/// Run `sh SCRIPT args` with the module's env; `locked` passes the lock to the child
-/// (CONCORD_LOCKED=<daemon pid>) so it does not wait for the lock the daemon holds.
-pub fn run_script<S: AsRef<OsStr>>(p: &Paths, script: &str, args: &[S], stdin: Option<&[u8]>, locked: bool) -> Out {
+/// Run `sh SCRIPT args` with the module's env and a time limit; `locked` passes the lock to the
+/// child (CONCORD_LOCKED=<daemon pid>) so it does not wait for the lock the daemon holds.
+pub fn run_script<S: AsRef<OsStr>>(
+    p: &Paths,
+    script: &str,
+    args: &[S],
+    stdin: Option<&[u8]>,
+    locked: bool,
+    limit: Limit,
+) -> Out {
     let mut c = Command::new("sh");
     c.arg(p.script(script)).args(args).env("DIR", &p.dir);
     for k in ["HTTP_X_TOKEN", "HTTP_COOKIE", "QUERY_STRING", "CONTENT_LENGTH", "CONTENT_TYPE", "REQUEST_METHOD"] {
@@ -310,11 +378,39 @@ pub fn run_script<S: AsRef<OsStr>>(p: &Paths, script: &str, args: &[S], stdin: O
     } else {
         c.env_remove("CONCORD_LOCKED");
     }
+    let o = run_limited(c, stdin, limit.dur());
+    if o.timed_out {
+        log(p, "concordd", &format!("{script} {} timed out after {} s, killed", arg_line(args), limit.secs()));
+    }
+    o
+}
+
+fn arg_line<S: AsRef<OsStr>>(args: &[S]) -> String {
+    let v: Vec<String> = args.iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
+    v.join(" ")
+}
+
+/// Run a command in its own process group with a deadline. Output is collected by reader
+/// threads; once the child has exited (or was killed) the readers get one more second, so a
+/// background process that kept the pipes open (a daemon a script started) cannot hold the
+/// caller either. At the deadline the whole group gets SIGKILL.
+pub fn run_limited(mut c: Command, stdin: Option<&[u8]>, limit: Duration) -> Out {
+    use std::os::unix::process::CommandExt;
+    use std::sync::{mpsc, Arc};
+    c.process_group(0);
     c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return Out { code: 127, stdout: String::new(), stderr: format!("cannot run {script}: {e}") },
+        Err(e) => {
+            return Out {
+                code: 127,
+                stdout: String::new(),
+                stderr: format!("cannot run {:?}: {e}", c.get_program()),
+                timed_out: false,
+            }
+        }
     };
+    let pgid = child.id() as i32;
     if let Some(data) = stdin {
         if let Some(mut si) = child.stdin.take() {
             let d = data.to_vec();
@@ -323,22 +419,60 @@ pub fn run_script<S: AsRef<OsStr>>(p: &Paths, script: &str, args: &[S], stdin: O
             });
         }
     }
-    let mut so = Vec::new();
-    let mut se = Vec::new();
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let t = std::thread::spawn(move || {
-        if let Some(e) = err.as_mut() {
-            let _ = e.read_to_end(&mut se);
-        }
-        se
-    });
-    if let Some(o) = out.as_mut() {
-        let _ = o.read_to_end(&mut so);
+    let so = Arc::new(Mutex::new(Vec::new()));
+    let se = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    fn reader<R: Read + Send + 'static>(r: Option<R>, buf: Arc<Mutex<Vec<u8>>>, done: mpsc::Sender<()>) {
+        std::thread::spawn(move || {
+            if let Some(mut r) = r {
+                let mut b = [0u8; 8192];
+                loop {
+                    match r.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut v) = buf.lock() {
+                                // a runaway script cannot fill the daemon's memory
+                                if v.len() < 4 << 20 {
+                                    v.extend_from_slice(&b[..n]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
     }
-    let se = t.join().unwrap_or_default();
-    let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    Out { code, stdout: String::from_utf8_lossy(&so).into_owned(), stderr: String::from_utf8_lossy(&se).into_owned() }
+    reader(child.stdout.take(), so.clone(), done_tx.clone());
+    reader(child.stderr.take(), se.clone(), done_tx);
+    let deadline = Instant::now() + limit;
+    let mut timed_out = false;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(1),
+            Ok(None) => {}
+            Err(_) => break 1,
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            break 124;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // both readers at EOF, or one more second for output still in flight
+    let grace = Instant::now() + Duration::from_secs(1);
+    for _ in 0..2 {
+        if done_rx.recv_timeout(grace.saturating_duration_since(Instant::now())).is_err() {
+            break;
+        }
+    }
+    let take = |b: &Arc<Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&b.lock().map(|v| v.clone()).unwrap_or_default()).into_owned()
+    };
+    Out { code, stdout: take(&so), stderr: take(&se), timed_out }
 }
 
 /// First line of `key=value` meta files (profiles/<id>/meta, override/options), "" when absent.
@@ -419,5 +553,44 @@ mod tests {
         assert!(!valid_id("../x"));
         assert!(!valid_id(""));
         assert!(!valid_id("abcdefghijklmnopq"));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_kills_the_whole_group() {
+        let mut c = Command::new("sh");
+        // a child that never ends and a grandchild holding stdout
+        c.arg("-c").arg("echo started; (sleep 600) & sleep 600");
+        let t = Instant::now();
+        let o = run_limited(c, None, Duration::from_millis(500));
+        assert!(o.timed_out);
+        assert_eq!(o.code, 124);
+        assert!(o.stdout.contains("started"));
+        assert!(t.elapsed() < Duration::from_secs(4), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn background_holding_the_pipe_does_not_block() {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg("(sleep 5) & echo done");
+        let t = Instant::now();
+        let o = run_limited(c, None, Duration::from_secs(30));
+        assert!(!o.timed_out);
+        assert_eq!(o.code, 0);
+        assert_eq!(o.stdout.trim(), "done");
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn stdin_and_exit_code() {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg("cat; exit 3");
+        let o = run_limited(c, Some(b"abc"), Duration::from_secs(10));
+        assert_eq!(o.code, 3);
+        assert_eq!(o.stdout, "abc");
     }
 }
