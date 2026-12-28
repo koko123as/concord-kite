@@ -12,6 +12,10 @@
 - 配置生成改为 `concordd gen OUT`（Rust，`native/concordd/src/gen.rs`），删除 `scripts/gen.sh`、`scripts/gen.mjs` 和 `scripts/js-yaml.mjs`（3851 行）。YAML 由 saphyr-parser 0.5（锁定版本）解析，规则与原来的 js-yaml CORE_SCHEMA + 合并键一致：锚点 / 别名展开（别名展开总量有上限，防别名炸弹）、`<<` 合并键（显式键优先、多个来源先到先得）、不转换日期、重复键后者覆盖、BOM / CRLF、只允许一个文档。输出仍是同样的 JSON 格式；`tests/gen.sh` 32 个用例逐项语义对比全部通过，基准测试输出与旧实现逐字节相同。不可解析节点的剔除（sanitize）和覆写脚本也在 Rust 里：覆写脚本仍在自带 QuickJS 上运行（uid/gid 9999、15 秒、128 MB），现在以 JSON 收发配置；用户脚本本来就拿不到 js-yaml，接口不变（`main(config)`）。
 - 耗时（沙盒 aarch64，静态 musl 构建，full 模式，不含 sanitize）：1000 个节点 0.02 s / 6 MB（旧 0.17 s / 29 MB）；1 万个节点 0.10 s / 15 MB（旧 1.14 s / 63 MB）；5 万个节点 0.50 s / 67 MB（旧 5.98 s / 179 MB）。
 - 设备路径集中到 `paths::Layout`（`native/concordd/src/paths.rs`），设备上的目录布局不变。
+- 模块 / 核心升级改为 `concordd update check|module|core [auto|release|alpha]`（`update.rs`，下载 `fetch.rs`，校验 `sha256.rs`）。`scripts/upgrade.sh` 只剩一行 `exec concordd update "$@"`（原 158 行），终端用法不变；面板的检查 / 升级在 concordd 进程内完成，不再起脚本。下载规则沿用原 vcurl（自带 curl、gidrun、CA、DoH 回退、失败原因文案、统一时限）；模块严格核对 `.sha256` 并确认 zip 里有 `module.prop`（concordd 自己读 zip，不再依赖 unzip / busybox），用 ksud / apd / magisk 安装；核心核对 `SHA256SUMS`、试跑、起不来自动回退。
+- 新设置 `UPDATE_VIA_CORE`（默认 0，面板「工具 → 更新 → 检查更新 / 升级经核心」）：打开后核心运行时，检查更新和升级经核心的本机入站（`PROBE_PORT`，按规则和所选节点）访问 GitHub；凭据写进 0600 的 curl 配置文件，不出现在命令行。
+- 行为变化：检查更新接口总是返回 200，挂起或失败由每一行自己写明原因（原来整体挂起时是 504「检查更新超时」）；`upgrade.sh` 不再读 `DIR` / `MODDIR` 环境变量，改用 `CONCORD_DIR` / `CONCORD_MODULE_PROP`（与 concordd 一致），`bin/concordd` 缺失时由 Shell 直接报「not found」；非法渠道参数直接报错退出（退出码 2）。
+- 测试：面板端到端测试的假 GitHub 也提供模块 zip 与 `.sha256`、假 ksud 核对收到的是校验过的 zip，覆盖从检查到安装的完整链路；static 测试只核对 `upgrade.sh` 原样转发参数和退出码；daemon 测试覆盖检查失败写日志、升级失败的原因和锁释放。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

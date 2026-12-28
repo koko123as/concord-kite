@@ -100,6 +100,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ### 更新
 - 模块：管理器里直接更新，或面板「工具 → 更新」升级模块（下载后核对 sha256 再调管理器安装，重启生效）。
 - 核心：面板「工具 → 更新」升级核心，从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
+- 检查更新 / 升级默认直连 GitHub；「工具 → 更新 → 检查更新 / 升级经核心」打开后，核心运行时经核心的本机入站（按规则和所选节点）访问。终端：`sh /data/adb/concord/scripts/upgrade.sh check|module|core`（等同 `concordd update ...`）。
 - Geo 数据：默认每 24 小时从 MetaCubeX meta-rules-dat 更新，核对 sha256 后替换并重载。
 
 ## 命令

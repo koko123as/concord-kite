@@ -55,29 +55,49 @@ esac
 exit 0
 EOF
 printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK Geo 数据已更新"\n' "$T" > "$D/scripts/geo.sh"
-# upgrade.sh: check answers at once, hangs ($T/check.hang), dies without an answer ($T/check.fail:
-# the screenshot's "检查更新失败" with the real reason on stderr) or fails for the core only
-# ($T/check.partial)
-cat > "$D/scripts/upgrade.sh" <<EOF
+# bin/curl: a fake GitHub for concordd's updates (update.json / releases / the module zip and its
+# .sha256): answers at once, hangs ($T/check.hang), fails for both parts ($T/check.fail) or for the
+# core only ($T/check.partial); anything else (subscriptions) is the host's curl
+REAL_CURL=$(command -v curl)
+# the newer module the fake update.json points at: a zip with a module.prop, and its sha256
+mkdir -p "$T/gh"
+python3 - "$T/gh/m.zip" <<'MKZIP' || { echo "making m.zip failed"; exit 1; }
+import hashlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("module.prop", "id=concord_tproxy\nversion=r8-fix31\nversionCode=100\n")
+with open(sys.argv[1], "rb") as f, open(sys.argv[1] + ".sha256", "w") as o:
+    o.write(hashlib.sha256(f.read()).hexdigest() + "  m.zip\n")
+MKZIP
+cat > "$D/bin/curl" <<EOF
 #!/bin/sh
-echo "upgrade.sh \$*" >> "$T/calls"
-case "\$1" in
-  check)
-    [ -f "$T/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }
-    [ -f "$T/check.fail" ] && { echo "partial"; echo "upgrade.sh: line 9: wd: not found" >&2; exit 2; }
-    if [ -f "$T/check.partial" ]; then
-      echo '{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"error":"无法读取核心 Release","detail":"api.github.com：超时（连接 8 秒 / 总共 20 秒）（curl 28：Connection timed out after 8001 milliseconds）"}}'
-    else
-      echo '{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"installed":"v0.1.1+3","latest":"v0.1.1+3","available":false}}'
-    fi ;;
-  module) echo "OK 模块已下载，重启后生效" ;;
-  *) echo "OK 核心已是最新" ;;
+U=; prev=; out=
+for a; do case "\$a" in *update.json|*/releases*|*/m.zip|*/m.zip.sha256) U=\$a ;; esac; [ "\$prev" = -o ] && out=\$a; prev=\$a; done
+[ -n "\$U" ] || exec "$REAL_CURL" "\$@"
+echo "curl \$U" >> "$T/calls"
+[ -f "$T/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }
+t28() { echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28; }
+[ -f "$T/check.fail" ] && t28
+case "\$U" in
+  *update.json) echo '{"version":"r8-fix31","versionCode":100,"zipUrl":"https://x.invalid/m.zip"}' > "\$out" ;;
+  */m.zip) cp "$T/gh/m.zip" "\$out" ;;
+  */m.zip.sha256) cp "$T/gh/m.zip.sha256" "\$out" ;;
+  *) [ -f "$T/check.partial" ] && t28
+     echo '[{"tag_name":"v0.1.1+3","prerelease":false,"assets":[{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}]}]' > "\$out" ;;
 esac
 EOF
+chmod 755 "$D/bin/curl"; echo v0.1.1+3 > "$D/bin/concord.tag"
 printf '#!/bin/sh\necho "ebpf.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
+# the root manager's installer for the module upgrade (concordd update module): records the call,
+# checks it got the verified zip
+cat > "$T/bin/ksud" <<EOF
+#!/bin/sh
+echo "ksud \$1 \$2" >> "$T/calls"
+[ "\$1 \$2" = "module install" ] && cmp -s "\$3" "$T/gh/m.zip" || { echo "ksud: bad call \$*"; exit 1; }
+echo "module installed"
+EOF
+chmod 755 "$T/bin/ksud"
 chmod 755 "$D/scripts/"*.sh
-# subscriptions are downloaded by the real profiles.sh with the host's curl (no DoH)
-ln -s "$(command -v curl)" "$D/bin/curl"
+# subscriptions are downloaded by the real profiles.sh with the host's curl (no DoH; bin/curl above)
 cp "$REPO/files/settings.ini" "$D/settings.ini"
 PROBE_PORT=$((WEB_PORT + 20000))
 sed -i -e "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" -e "s/^CONTROLLER_PORT=.*/CONTROLLER_PORT=$CTL_PORT/" -e "s/^PROBE_PORT=.*/PROBE_PORT=$PROBE_PORT/" "$D/settings.ini"

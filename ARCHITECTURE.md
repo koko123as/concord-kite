@@ -8,23 +8,23 @@
 面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API）
 终端 / action.sh / service.sh → scripts/*.sh 薄壳 → bin/concordd（命令组）
 concordd → bin/kited（eBPF 数据面，JSON 事件）
-concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆写脚本）
+concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
 
-- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新、配置生成（`concordd gen`）。终端、面板和模块管理器的入口最终都落到它。
+- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
 - `bin/kited`（Rust，`native/kited`）是唯一的数据面：tc eBPF + `bpf_sk_assign`。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；`scripts/ebpf-rules.sh` 只维护 eBPF 配套的 ip / ip6tables 规则。
 - 核心（concord，mihomo 系）是第三方二进制，按 `tools/bins.lock` 固定版本下载，本仓库不修改它。
 - concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
 
 ## 迁移状态（Shell → Rust）
 
-目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：Shell 只负责定位并 exec 二进制，`scripts/` 不承载运行时业务。当前进度：
+目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：能用 Rust 的都用 Rust，Shell 只负责定位并 exec 二进制（薄壳不留逻辑：`exec "${CONCORDD:-/data/adb/concord/bin/concordd}" <命令组> "$@"`），`scripts/` 不承载运行时业务。当前进度：
 
 | 领域 | 现在 | 目标 |
 |---|---|---|
 | 配置生成 | `concordd gen`（`gen.rs` / `yaml.rs` / `json.rs`） | 已完成 |
 | 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
-| 模块 / 核心升级 | `scripts/upgrade.sh` | `update` 模块 + `concordd update` |
+| 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`scripts/upgrade.sh` 只 exec | 已完成 |
 | 订阅管理 | `scripts/profiles.sh` | `profile` 模块（下载降权、限大小与时间） |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
@@ -36,7 +36,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`gen` + `yaml` + `json`（配置生成）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -57,7 +57,10 @@ concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆
 | 数据 | 事实源 | 说明 |
 |---|---|---|
 | 模块版本 | `module.prop`（`version` / `versionCode`）+ `update.json` | 发版时一起改，CI 校验 tag 一致 |
-| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本来自 `tools/bins.lock` |
+| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本来自 `tools/bins.lock`；`concordd update core` 替换时写，回滚时恢复 `.bak` |
+| 模块更新来源 | `module.prop` 的 `updateJson`（缺省 main 分支的 `update.json`） | `zipUrl` 与 `zipUrl.sha256` 一起下载核对；测试用 `UPDATE_JSON` 覆盖 |
+| 核心更新来源 | GitHub Release `concord-net/concord`（aarch64 musl 资产 + `SHA256SUMS`） | 测试用 `CORE_REPO` / `CORE_ASSET_RE` / `CONCORD_GITHUB_API` 覆盖 |
+| 更新走哪条路 | `settings.ini` 的 `UPDATE_VIA_CORE`（默认 0） | 1 且核心运行时经核心入站 `127.0.0.1:PROBE_PORT`，否则直连（DoH 回退） |
 | 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验；concordd 编译时嵌入；`settings.ini` 默认文件由它生成 |
 | 设置值 | `/data/adb/concord/settings.ini` | concordd 按「同名键取第一个」读取；面板通过 API 写入（整行替换） |
 | 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js`），当前配置 `profiles/current`，顺序 `profiles/order` | `meta` 是 key=value，不被 source |
@@ -76,6 +79,13 @@ concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆
 - 不可解析节点用一次性核心找出并剔除（`run/sanitize.cache` 按节点内容缓存）；覆写脚本在 QuickJS 上以 JSON 收发，uid/gid 9999、15 秒、128 MB。
 - 给用户看的消息写 stderr（`WARN: ` / `INFO: ` / `ERROR: `），concord.sh 原样展示；改动措辞需同步 `tests/gen/golden/*.err`。
 
+## 模块 / 核心升级（`concordd update check|module|core [auto|release|alpha]`）
+
+- 面板 `a=update` 在进程内调用 `update.rs`，终端经 `scripts/upgrade.sh`（只 exec）调用；输出：check 为 JSON `{"module":{…},"core":{…}}`，每部分是 `{installed, latest, available}` 或 `{error, detail}`；升级为一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1）。
+- check：两部分并行，每次连接 8 秒、每部分 20 秒（`CHECK_CT` / `CHECK_MT`）、不重试，整体不超过 `CONCORDD_LIMIT_CHECK`；不拿状态锁；接口总是 200，失败写 `service.log`（`upgrade: check failed: …`）。
+- 下载一律经 `fetch.rs` 调 `bin/curl`（gidrun、CA、DoH 回退、`curl_why` 文案、统一 deadline）；经核心时用 `-x 127.0.0.1:PROBE_PORT`，凭据写 0600 的 `-K` 文件，不上命令行。
+- module：严格核对 `zipUrl.sha256`、确认 zip 含 `module.prop`，再用 ksud / apd / magisk 安装（重启生效）。core：核对 `SHA256SUMS`、试跑 `--version`，替换后核心起不来就回滚。两者持状态锁。
+
 ## 事务与锁
 
 - 改变模块状态的操作（启停、应用、回滚、Geo 更新、面板改动、看守和自动更新）共用 `run/api.lock`；持锁者导出 `CONCORD_LOCKED=<pid>`，子进程不重复拿锁。看守和自动更新只尝试，忙时稍后重试。
@@ -83,6 +93,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里）、bin/qjs（只跑覆
 - 文件写入用同目录临时文件 + rename（`util::write_atomic`），配置与凭据 0600。
 
 ## Shell 约定
+
+- 薄壳只做参数转发（`exec concordd <命令组> "$@"`），不留判断、默认值推导或兜底文案；必须留在 Shell 的逻辑在脚本里写明原因。
 
 - 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。所有 Shell 测试在 dash、mksh、busybox sh 下都要通过。
 - Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。

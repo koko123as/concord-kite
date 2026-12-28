@@ -15,7 +15,7 @@ DATA = os.environ["DATA"]
 CALLS = os.environ["CALLS"]
 CTL_CALLS = os.environ["CTL_CALLS"]
 SHOTS = os.environ.get("SHOTS", "")
-FLAGS = os.environ.get("FLAGS", "")  # flag files that make concord.sh diag / stop, upgrade.sh check hang
+FLAGS = os.environ.get("FLAGS", "")  # flag files that make concord.sh diag / stop, the update check (fake curl) hang
 BASE = f"http://127.0.0.1:{PORT}/"
 
 failures = 0
@@ -114,13 +114,13 @@ def main():
             # the API's documented "this app / group has no icon" answer
             if ("/cgi-bin/api?a=appicon" in u or "/cgi-bin/api?a=groupicon" in u) and r.status == 404:
                 return
-            # the failures the error-path tests provoke on purpose (exit address down, check without
-            # an answer)
-            if r.status == 502 and re.search(r"a=(exitip|update)\b", u):
+            # the failure the error-path tests provoke on purpose (exit address down); the update
+            # check always answers 200 with each part's own error
+            if r.status == 502 and re.search(r"a=exitip\b", u):
                 expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
                 return
             # the time limit answers the hung-action tests provoke on purpose (counted below)
-            if r.status == 504 and re.search(r"a=(diag|update|core)\b", u):
+            if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
@@ -481,7 +481,9 @@ def main():
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
         page.locator(".row", has_text="模块").locator(".btn", has_text="升级").click()
         page.locator(".dialog .btn", has_text="升级").click()
-        check(wait_for(lambda: calls_has("upgrade.sh module")), "update: module upgrade (update op=module)")
+        check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")
+        check(calls_has("curl https://x.invalid/m.zip.sha256"), "update: module upgrade fetched the zip's sha256")
+        check(banner("重启手机后生效"), "update: module upgrade says a reboot applies it")
         idle()
         shot("19-update")
         back()
@@ -564,29 +566,31 @@ def main():
         check(page.locator(".pre", has_text="FAIL").count() > 0, "diag: failed probes reported")
         shot("21-diag")
         back()
-        # update check that never answers: error + retry, then it works
+        # update check whose downloads never answer: each row says it did not finish in time, the
+        # retry works
         open_tool("更新")
         flag("check.hang")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
-        check(wait_for(lambda: page.locator(".op-error", has_text="检查更新超时").count() > 0, 20), "hung: update check times out with an error")
+        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=秒内没有完成").count() > 0, 20), "hung: update check rows say they did not finish in time")
+        check(page.locator(".row", has_text="模块").locator("text=秒内没有完成").count() > 0, "hung: module row has its own reason")
         flag("check.hang", False)
-        page.locator(".op-retry").click()
+        page.locator(".btn", has_text="重试").first.click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0, 15), "update: retry after the error works")
-        # a check that dies without an answer: the daemon's reason (stderr, exit code) is shown,
-        # both rows say the check failed (none left empty)
+        # both parts fail: each row shows its host and curl's reason (none left empty)
         flag("check.fail")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
-        check(wait_for(lambda: page.locator(".op-error", has_text="wd: not found").count() > 0, 15), "update: failed check shows the real reason (detail)")
-        check(page.locator(".op-error", has_text="退出码 2").count() > 0, "update: failed check shows the exit code")
-        check(page.locator(".row", has_text="核心").locator("text=检查失败").count() > 0, "update: core row not empty when the check failed")
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=curl 28").count() > 0, 15), "update: failed module part shows curl's reason")
+        check(page.locator(".row", has_text="核心").locator("text=api.github.com").count() > 0, "update: failed core part names its host")
         shot("19b-update-failed")
         flag("check.fail", False)
         # only the core part fails: the module row shows its version, the core row its own reason
         flag("check.partial")
-        page.locator(".op-error", has_text="wd: not found").locator(".op-retry").click()
-        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, 15), "update: core part's own error with curl's reason")
-        check(page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, "update: module part still shown when the core part fails")
+        page.locator(".btn", has_text="重试").first.click()
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, 15), "update: module part still shown when the core part fails")
+        check(page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, "update: core part's own error with curl's reason")
         flag("check.partial", False)
+        # the switch for updates through the core is on this page
+        check(page.locator(".row", has_text="检查更新 / 升级经核心").count() > 0, "update: via-core switch shown")
         back()
         # pause whose script hangs: error + retry on the dashboard, status from the module
         tab("仪表盘")
@@ -663,7 +667,7 @@ def main():
 
         page.wait_for_timeout(500)
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
-        check(sorted(expected["504"]) == ["core", "diag", "update"], f"network: the provoked time limit answers only ({expected['504']})")
+        check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine

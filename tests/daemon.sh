@@ -112,7 +112,25 @@ printf 'com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom
 chmod 755 "$T/fbin/pm"
 rm -rf "$D/run/icons" "$D/run/icons.stamp" "$D/run/pkgapks"
 cp "$REPO/files/scripts/lib.sh" "$REPO/files/scripts/fetchicon.sh" "$D/scripts/"
-ln -sf "$(command -v curl)" "$D/bin/curl"
+# bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour from
+# $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); anything else is the host's curl
+{
+  echo '#!/bin/sh'
+  echo 'U=; prev=; out=; cfg='
+  echo 'for a; do case "$a" in *update.json|*update.json.sha256|*/releases*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; [ "$prev" = -K ] && cfg=$a; prev=$a; done'
+  echo "[ -n \"\$U\" ] || exec \"$(command -v curl)\" \"\$@\""
+  echo "echo \"curl \$*\" >> \"$T/curl.calls\"; [ -n \"\$cfg\" ] && cat \"\$cfg\" >> \"$T/curl.calls\""
+  echo "case \"\$(cat \"$T/gh.mode\" 2>/dev/null)\" in"
+  echo '  hang) ( sleep 1002 ) & sleep 1002 ;;'
+  echo '  t28) echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28 ;;'
+  echo '  dns) echo "curl: (6) Could not resolve host: api.github.com" >&2; exit 6 ;;'
+  echo esac
+  echo 'case "$U" in'
+  echo '  *update.json) echo '"'"'{"version":"v2","versionCode":100,"zipUrl":"https://x.invalid/m.zip"}'"'"' > "$out" ;;'
+  echo '  *) echo '"'"'[{"tag_name":"v9.9.9","prerelease":false,"assets":[{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}]}]'"'"' > "$out" ;;'
+  echo esac
+} > "$D/bin/curl"
+chmod 755 "$D/bin/curl"; echo hang > "$T/gh.mode"; echo v0.1.1 > "$D/bin/concord.tag"
 # a fake core that ignores SIGTERM (only SIGKILL ends it)
 {
   echo '#!/bin/sh'
@@ -121,7 +139,6 @@ ln -sf "$(command -v curl)" "$D/bin/curl"
 } > "$D/lib/ld-musl-aarch64.so.1"
 # scripts that never end, each with a background child that keeps the output pipe open
 printf '#!/bin/sh\n( sleep 1001 ) & sleep 1001\n' > "$D/scripts/geo.sh"
-printf '#!/bin/sh\ncase "$1" in check) ( sleep 1002 ) & sleep 1002 ;; *) echo "OK x" ;; esac\n' > "$D/scripts/upgrade.sh"
 {
   echo '#!/bin/sh'
   echo "echo \"concord.sh \$* locked=\${CONCORD_LOCKED:-}\" >> \"$T/calls\""
@@ -157,10 +174,11 @@ t0=$(msecs); c=$(api POST "a=apply"); t1=$(msecs)
 [ "$c" = 200 ] && [ $((t1 - t0)) -lt 3000 ] && ok "next locked action runs at once ($((t1 - t0)) ms)" || bad "apply after timeout: $c in $((t1 - t0)) ms"
 check_has "$D/run/service.log" "geo.sh update force timed out after 3 s, killed" "timeout logged"
 
-# update check that never answers: 504 with error and detail, no lock involved
-c=$(api GET "a=update&op=check")
-[ "$c" = 504 ] && grep -q '"error":"检查更新超时' "$T/body" && grep -q '"detail":' "$T/body" && ok "hung update check: 504 {error, detail}" || bad "update check: $c $(cat "$T/body")"
-gone "sleep 1002" && ok "update check processes killed" || bad "update check processes left"
+# update check whose downloads never answer: each part says it did not finish in time, no lock
+t0=$(msecs); c=$(api GET "a=update&op=check"); t1=$(msecs)
+[ "$c" = 200 ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert all("3 秒内没有完成" in j[k]["detail"] for k in ("module","core")), j' "$T/body" && ok "hung update check: each part {error, detail}" || bad "update check: $c $(cat "$T/body")"
+[ $((t1 - t0)) -lt 7000 ] && ok "hung update check answered at its limit ($((t1 - t0)) ms)" || bad "update check took $((t1 - t0)) ms"
+gone "sleep 1002" && ok "update check downloads killed" || bad "update check processes left"
 
 # a diagnosis that hangs takes no state lock: start / stop still work meanwhile
 ( api POST "a=diag" > "$T/diag.code" ) &
@@ -231,27 +249,24 @@ ls "$D/run/groupicons/"*.none > /dev/null 2>&1 && ok "groupicon: failure remembe
 c=$(api GET "a=groupicon&u=file:///etc/passwd"); [ "$c" = 400 ] && ok "groupicon: non-http URL refused" || bad "groupicon file url: $c"
 
 # ---- errors carry their reason (detail) to the panel
-# update check that dies without an answer (a shell error): 502 with the script's stderr and exit code
-printf '#!/bin/sh\necho "partial output"\necho "upgrade.sh: line 9: wd: not found" >&2\nexit 2\n' > "$D/scripts/upgrade.sh"
+# each part says its host and curl's reason in words; failures in service.log
+echo t28 > "$T/gh.mode"
 c=$(api GET "a=update&op=check")
-[ "$c" = 502 ] && grep -q '"error":"检查更新失败（upgrade.sh 没有给出结果）"' "$T/body" && ok "check without an answer: 502 + error" || bad "check no answer: $c $(cat "$T/body")"
-grep -q '"detail":"[^"]*wd: not found[^"]*退出码 2' "$T/body" && ok "check without an answer: detail = stderr + exit code" || bad "check detail: $(cat "$T/body")"
-check_has "$D/run/service.log" "upgrade.sh check: no answer: upgrade.sh: line 9: wd: not found" "check failure logged with its reason"
-# an answer with a raw newline inside a string (older mksh json_str): still one valid JSON answer
-cat > "$D/scripts/upgrade.sh" <<'SH'
-#!/bin/sh
-printf '{"module":{"installed":"v1\nx","latest":"v1","available":false},"core":{"error":"无法读取核心 Release","detail":"api.github.com：超时\tcurl 28"}}\n'
-SH
-c=$(api GET "a=update&op=check")
-[ "$c" = 200 ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["module"]["installed"]=="v1\nx" and "curl 28" in j["core"]["detail"]' "$T/body" && ok "check answer with a raw newline made valid JSON" || bad "raw newline: $c $(cat "$T/body")"
-# a module upgrade that dies without "OK/ERROR ..." : 500 with curl's message as detail
-printf '#!/bin/sh\necho "curl: (28) Connection timed out after 8001 milliseconds" >&2\nexit 1\n' > "$D/scripts/upgrade.sh"
+if [ "$c" = 200 ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); m,c=j["module"],j["core"]; assert m["error"]=="无法读取 update.json" and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert c["error"]=="无法读取核心 Release" and "api.github.com" in c["detail"] and "超时（连接 8 秒 / 总共 20 秒）" in c["detail"], c' "$T/body"; then
+  ok "update check: each part says its host and curl's reason"
+else bad "update check parts: $c $(cat "$T/body")"; fi
+check_has "$D/run/service.log" "upgrade: check failed: module" "update check failure in service.log"
+grep -q -- '--doh-url' "$T/curl.calls" && bad "CURL_NO_DOH ignored" || ok "update check: CURL_NO_DOH honoured"
 c=$(api POST "a=update&op=module")
-[ "$c" = 500 ] && grep -q '"error":"升级模块失败"' "$T/body" && grep -q '"detail":"curl: (28) Connection timed out' "$T/body" && ok "upgrade without a result line: error + detail" || bad "upgrade detail: $c $(cat "$T/body")"
-# ERROR line plus stderr: the script's reason as error, stderr as detail
-printf '#!/bin/sh\necho "curl: (6) Could not resolve host" >&2\necho "ERROR 下载核心失败：github.com：域名解析失败"\nexit 1\n' > "$D/scripts/upgrade.sh"
+[ "$c" = 500 ] && grep -q '"error":"读取 update.json 失败：raw.githubusercontent.com：超时' "$T/body" && ok "module upgrade: the reason with host and curl's message" || bad "module upgrade: $c $(cat "$T/body")"
+echo dns > "$T/gh.mode"
 c=$(api POST "a=update&op=core")
-[ "$c" = 500 ] && grep -q '"error":"下载核心失败：github.com：域名解析失败"' "$T/body" && grep -q '"detail":"curl: (6)' "$T/body" && ok "upgrade ERROR line + stderr detail" || bad "upgrade error line: $c $(cat "$T/body")"
+[ "$c" = 500 ] && grep -q '"error":"读取核心 Release 失败：api.github.com：域名解析失败' "$T/body" && grep -q 'Could not resolve host' "$T/body" && ok "core upgrade: DNS failure in words" || bad "core upgrade: $c $(cat "$T/body")"
+no_lock && ok "lock released after a failed upgrade" || bad "lock left after an upgrade"
+echo ok > "$T/gh.mode"
+c=$(api GET "a=update&op=check&channel=alpha")
+[ "$c" = 200 ] && python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["module"]=={"installed":"","latest":"v2","available":True}, j; assert j["core"]["latest"]=="v9.9.9" and j["core"]["available"] is True, j' "$T/body" && ok "update check: versions from update.json and the releases" || bad "update check ok: $c $(cat "$T/body")"
+c=$(api GET "a=update&op=check&channel=beta"); [ "$c" = 400 ] && ok "update check: bad channel refused" || bad "bad channel: $c"
 
 # ---- exit address through the core's probe listener (fake listener checks the proxy request)
 PP=$((WP + 9)); sed -i "s/^PROBE_PORT=.*/PROBE_PORT=$PP/" "$D/settings.ini"
@@ -289,7 +304,17 @@ kill $PRB; wait $PRB 2>/dev/null
 c=$(api GET "a=exitip")
 [ "$c" = 502 ] && grep -q "127.0.0.1:$PP 没有打开" "$T/body" && ok "exitip: no listener -> says the port and what to do" || bad "exitip refused: $c $(cat "$T/body")"
 check_has "$D/run/service.log" "exitip: " "exitip failure logged"
-"$B" ctl core-stop > /dev/null 2>&1
+# UPDATE_VIA_CORE=1 with the core running: the update requests go to the probe listener, the token
+# only in curl's -K config file, never on its command line
+sed -i 's/^UPDATE_VIA_CORE=.*/UPDATE_VIA_CORE=1/' "$D/settings.ini"; : > "$T/curl.calls"
+c=$(api GET "a=update&op=check")
+[ "$c" = 200 ] && grep -q -- "-x http://127.0.0.1:$PP -K " "$T/curl.calls" && ok "update via core: through the probe listener (-x, -K)" || bad "update via core: $c $(cat "$T/curl.calls")"
+grep -q 'proxy-user = "probe:tok"' "$T/curl.calls" && ok "update via core: credentials in the -K file" || bad "no proxy-user in -K file: $(cat "$T/curl.calls")"
+grep '^curl ' "$T/curl.calls" | grep -q 'probe:tok' && bad "token on curl's command line" || ok "update via core: token not on the command line"
+"$B" ctl core-stop > /dev/null 2>&1; rm -f "$D/run/concord.pid"; : > "$T/curl.calls"
+c=$(api GET "a=update&op=check")
+[ "$c" = 200 ] && ! grep -q -- ' -x ' "$T/curl.calls" && ok "update via core: direct while the core is stopped" || bad "via core while stopped: $(cat "$T/curl.calls")"
+sed -i 's/^UPDATE_VIA_CORE=.*/UPDATE_VIA_CORE=0/' "$D/settings.ini"
 
 "$B" stop > /dev/null
 summary

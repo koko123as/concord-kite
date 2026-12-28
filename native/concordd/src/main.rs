@@ -7,6 +7,7 @@
 //! shell keeps install, boot and the eBPF helper rules.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
+//!   - module / core updates: `concordd update check|module|core` (update.rs; replaces upgrade.sh)
 //!
 //! usage: concordd serve | start | stop | status | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)
@@ -14,13 +15,16 @@ mod api;
 mod apk;
 mod exitip;
 mod fake6;
+mod fetch;
 mod gen;
 mod http;
 mod json;
 mod paths;
 mod settings;
+mod sha256;
 mod supervisor;
 mod timer;
+mod update;
 mod updater;
 mod util;
 mod yaml;
@@ -35,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use crate::util::{alive, log, Paths};
 
-const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | version";
+const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | version";
 
 fn sock(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.sock")
@@ -216,6 +220,7 @@ fn main() {
             }
         },
         Some("gen") => gen::main(&p, &args[1..]),
+        Some("update") => update::main(&p, &args[1..]),
         Some("version") => {
             println!("concordd {}", env!("CARGO_PKG_VERSION"));
             0

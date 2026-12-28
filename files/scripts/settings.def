@@ -145,5 +145,8 @@ SKIP_BAD_NODES | bool | edit,regen | 1
 # 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
 GEO_AUTO_UPDATE | bool | edit,upd | 1
 GEO_UPDATE_HOURS | int:6:168:小时 | edit,upd | 24
+# 1 = the module / core update check and upgrades go through the core (its loopback HTTP listener on
+# PROBE_PORT, routed by the rules like any app) while it runs; 0 = directly (DoH, as the core's gid)
+UPDATE_VIA_CORE | bool | edit | 0
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP | int:1:100 | - | 10

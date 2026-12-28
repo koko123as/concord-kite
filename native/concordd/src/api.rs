@@ -2,7 +2,7 @@
 //! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
 //! that need the module's scripts (profiles.sh, concord.sh apply / start / stop, geo.sh,
-//! upgrade.sh, ebpf.sh) still run them, under the state lock.
+//! ebpf.sh) still run them, under the state lock; module / core updates are update.rs.
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -1207,78 +1207,21 @@ fn update(c: &Ctx) -> R {
     match op.as_str() {
         "check" | "" => {
             let ch = if ch.is_empty() { "release" } else { &ch };
-            // no state lock: a check changes nothing
-            let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false, Limit::Check);
-            let o = in_time(o, "检查更新", Limit::Check)?;
-            match check_json(&o.stdout) {
-                Some(s) => Ok(json("200 OK", s)),
-                None => {
-                    // the script printed no answer: say why (its stderr / last output / exit code),
-                    // in service.log too, so a device report can be read without the panel
-                    let w = why(&o, &c.tok, 3);
-                    crate::util::log(c.p, "concordd", &format!("upgrade.sh check: no answer: {w}"));
-                    Err(fail_d("检查更新失败（upgrade.sh 没有给出结果）", &w, "502 Bad Gateway"))
-                }
-            }
+            // no state lock: a check changes nothing; both parts are bounded (update.rs)
+            Ok(json("200 OK", crate::update::check(c.p, ch)))
         }
         "module" | "core" => {
             c.post_only()?;
             let _g = lock!(c);
             let ch = if ch.is_empty() { "auto" } else { &ch };
-            let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true, Limit::Download);
-            let o = in_time(o, if op == "module" { "升级模块" } else { "升级核心" }, Limit::Download)?;
-            script_result(&o, if op == "module" { "升级模块失败" } else { "升级核心失败" }, &c.tok)
+            let r = if op == "module" { crate::update::module(c.p) } else { crate::update::core(c.p, ch, true) };
+            match r {
+                Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
+                Err(e) => Err(fail(&e, "500 Internal Server Error")),
+            }
         }
         _ => Err(bad("bad op")),
     }
-}
-
-/// The JSON object upgrade.sh check printed, from its first line that opens one to the end of the
-/// output, made valid: a raw newline / tab / control byte inside a string (a shell whose json_str
-/// let one through, a multi-line `concord --version`) is escaped instead of failing the whole
-/// check. None when there is no balanced object.
-fn check_json(stdout: &str) -> Option<String> {
-    let start = stdout
-        .find("{\"module\"")
-        .or_else(|| stdout.lines().find(|l| l.starts_with('{')).and_then(|l| stdout.find(l)))?;
-    let mut o = String::new();
-    let (mut ins, mut esc, mut depth) = (false, false, 0i32);
-    for ch in stdout[start..].chars() {
-        if ins {
-            if esc {
-                esc = false;
-                o.push(ch);
-            } else if ch == '\\' {
-                esc = true;
-                o.push(ch);
-            } else if ch == '"' {
-                ins = false;
-                o.push(ch);
-            } else if ch == '\n' {
-                o.push_str("\\n");
-            } else if ch == '\t' {
-                o.push_str("\\t");
-            } else if !ch.is_control() {
-                o.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' => ins = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth -= 1,
-            c if c.is_whitespace() => continue,
-            _ => {}
-        }
-        o.push(ch);
-        if depth == 0 {
-            return Some(o);
-        }
-        if depth < 0 {
-            return None;
-        }
-    }
-    None
 }
 
 /// a=exitip: the core's exit address, looked up through the core (crate::exitip)
@@ -1353,21 +1296,6 @@ fn diag(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn check_answer_is_made_valid() {
-        let good = "{\"module\":{\"installed\":\"a\"},\"core\":{\"error\":\"x\",\"detail\":\"y\"}}\n";
-        assert_eq!(check_json(good).unwrap(), good.trim_end());
-        // a raw newline / tab inside a string (older mksh json_str, multi-line --version)
-        let raw =
-            "noise\n{\"module\":{\"installed\":\"v1\nbuilt x\"},\n\"core\":{\"error\":\"e\",\"detail\":\"a\tb\"}}\n";
-        assert_eq!(
-            check_json(raw).unwrap(),
-            "{\"module\":{\"installed\":\"v1\\nbuilt x\"},\"core\":{\"error\":\"e\",\"detail\":\"a\\tb\"}}"
-        );
-        assert!(check_json("ERROR x\n").is_none());
-        assert!(check_json("{\"module\":{\"installed\":\"cut").is_none());
-    }
 
     #[test]
     fn query_values() {

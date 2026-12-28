@@ -7,7 +7,7 @@
 - **不加回任何 iptables 数据面选项。** 数据面只有 eBPF（`bin/kited`）；`scripts/ebpf-rules.sh` 里的 eBPF 配套 ip / ip6tables 规则保留，不改其行为。
 - **不改 concord 核心。** 核心按 `tools/bins.lock` 固定版本下载并校验 sha256。
 - **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
-- **Shell 不放业务。** `scripts/` 下的脚本只负责定位并 exec `bin/concordd`（或保持模块管理器要求的入口）；新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐步搬走，搬的时候先建立输入输出对照测试再删旧实现。
+- **能用 Rust 的都用 Rust，Shell 只留必要部分。** `scripts/` 下的脚本只负责定位并 exec `bin/concordd`（或保持模块管理器要求的入口）；薄壳形如 `exec "${CONCORDD:-/data/adb/concord/bin/concordd}" update "$@"`，不留逻辑，非留不可的写明原因；新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐步搬走，搬的时候先建立输入输出对照测试再删旧实现。
 - **设备路径只经 `paths::Layout` 推导。** 不在业务代码里拼 `/data/adb/concord/...`；测试通过 `CONCORD_DIR` 等环境变量注入目录。设备上的目录布局不做迁移，除非用户明确要求。
 - **依赖最少、锁版本。** concordd 新增 crate 需说明理由，选仍在维护的库（YAML 不用 serde_yaml / serde_yml），在 PR 里写明 musl release 体积变化。常驻进程不内置 TLS，下载调用 `bin/curl`。
 - **不可信内容要限量。** 订阅、下载、覆写脚本：限制大小和时间，能降权就降权运行。

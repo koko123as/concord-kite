@@ -5,8 +5,8 @@
 #   SERVER=cgi:              busybox httpd + the shell CGI of r8-fix29 (tests/api/cgi-r8-fix29),
 #                            how the golden answers were recorded
 # JSON bodies are compared by meaning (python3 json, key order free); keys listed for a case are
-# only checked for presence (random ids). Heavy scripts (concord.sh start/apply, geo.sh,
-# upgrade.sh) are stubs that record their calls.
+# only checked for presence (random ids). Heavy scripts (concord.sh start/apply, geo.sh) are stubs
+# that record their calls; the module / core update talks to a fake bin/curl.
 # UPDATE_GOLDEN=1 rewrites tests/api/golden/ (only with SERVER=cgi).  BENCH=1 prints latencies.
 # shellcheck disable=SC2015
 set -u
@@ -47,7 +47,20 @@ esac
 exit 0
 EOF
 printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK 已是最新"\n' "$T" > "$D/scripts/geo.sh"
-printf '#!/bin/sh\necho "upgrade.sh $*" >> "%s/calls"\ncase "$1" in check) echo '"'"'{"module":{"current":"r8-fix29","latest":"r8-fix29","new":false},"core":{"current":"v0.1.1+3","latest":"v0.1.1+3","new":false}}'"'"' ;; *) echo "ERROR 网络不可用" ;; esac\n' "$T" > "$D/scripts/upgrade.sh"
+# bin/curl: a fake GitHub for concordd's update module (update.json / releases)
+mkdir -p "$D/bin"; echo v0.1.1+3 > "$D/bin/concord.tag"
+cat > "$D/bin/curl" <<EOF
+#!/bin/sh
+U=; prev=; out=
+for a; do case "\$a" in http*) U=\$a ;; esac; [ "\$prev" = -o ] && out=\$a; prev=\$a; done
+echo "curl \$U" >> "$T/calls"
+case "\$U" in
+  *update.json) echo '{"version":"v0.1.1+3-r8-fixTEST","versionCode":99,"zipUrl":"https://x.invalid/m.zip"}' > "\$out" ;;
+  */releases*) echo '[{"tag_name":"v0.1.1+3","prerelease":false,"assets":[{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}]}]' > "\$out" ;;
+  *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
+esac
+EOF
+chmod 755 "$D/bin/curl"
 printf '#!/bin/sh\necho "ebpf.sh $* caller=$CONCORD_CALLER" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
 printf '#!/bin/sh\necho "updater.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/updater.sh"
 cp "$REPO/files/settings.ini" "$D/settings.ini"

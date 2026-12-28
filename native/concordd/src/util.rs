@@ -254,7 +254,7 @@ pub struct Out {
 pub enum Limit {
     /// concord.sh diag (every probe has its own 3-8 s cap)
     Diag,
-    /// upgrade.sh check (two short requests in parallel)
+    /// the update check (update.rs: module and core read in parallel)
     Check,
     /// one download: subscription, geo databases, module / core upgrade
     Download,

@@ -6,7 +6,7 @@ One process (r8-fix30) for what used to be three shell parts:
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
   Origin checks, status codes, JSON shapes, messages; `tests/api.sh` holds the recorded answers).
   Reads never start a process; changes that need the module's scripts (profiles.sh, concord.sh
-  apply / start / stop / rollback, geo.sh, upgrade.sh, ebpf.sh) run them under the state lock.
+  apply / start / stop / rollback, geo.sh, ebpf.sh) run them under the state lock.
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
   concord.sh; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
   a daemon restart is adopted through its pidfd.
@@ -20,6 +20,9 @@ time.
 
 - **profile generation** (was `gen.sh` + `gen.mjs` on QuickJS + js-yaml): `concordd gen OUT`
   (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); concord.sh calls it.
+- **module / core updates** (was `upgrade.sh`): `concordd update check|module|core [CHANNEL]`
+  (`src/update.rs`); downloads through `bin/curl` (`src/fetch.rs`, the old vcurl rules), sha256 in
+  `src/sha256.rs`. The panel API calls it in-process; `scripts/upgrade.sh` only execs it.
 
 Dependencies (locked in Cargo.lock): `libc` (already used by kited) for kill / setsid / pidfd_open /
 timerfd / eventfd / poll / localtime_r / setresuid, and `saphyr-parser` (YAML events; pulls
