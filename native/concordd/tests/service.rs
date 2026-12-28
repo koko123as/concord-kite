@@ -200,14 +200,9 @@ fn service() {
     // the data plane: a stub that records its calls (ebpf.fail: "up" fails); `concordd service`
     // runs it through CONCORDD_EBPF_CMD; its "ebpf.sh" label keeps the golden recorded from the
     // old scripts
-    write_exec(
-        d.join("scripts/ebpf.sh"),
-        &format!(
-            "#!/bin/sh\necho \"ebpf.sh $1 caller=${{CONCORD_CALLER:-}} locked=${{CONCORD_LOCKED:+yes}}\" >> \"{ts}/calls\"\ncase \"$1\" in\n  up) [ -f \"{ts}/ebpf.fail\" ] && {{ echo \"eBPF refused\"; exit 1; }} ;;\n  status) echo \"eBPF data plane: active (stub)\" ;;\n  diag) echo \"noise\"; echo \"== ip -4 rule\"; echo \"rule line\" ;;\nesac\nexit 0\n"
-        ),
-    );
+    stub_with(d.join("scripts/ebpf.sh"), "service-ebpf", &[("STUB_DIR", &ts)]);
     // bin/gidrun: passes the self test, runs the core as is
-    write_exec(d.join("bin/gidrun"), "#!/bin/sh\n[ \"$1\" = /system/bin/true ] && exit 0\nexec \"$@\"\n");
+    stub_with(d.join("bin/gidrun"), "gidrun", &[]);
     // the core (run through the loader): a TProxy listener and a controller whose PUT /configs
     // answers come from ctl.queue (204 | 400 | 400dns | 500 | drop; 204 when empty); core.exit:
     // dies at once, core.reject: rejects the profile once
@@ -218,12 +213,7 @@ fn service() {
             "#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\n[ -f \"{ts}/core.exit\" ] && {{ echo \"fatal: boom\"; exit 1; }}\n[ -f \"{ts}/core.reject\" ] && {{ rm -f \"{ts}/core.reject\"; echo 'level=error msg=\"config apply failed: proxy X: bad\"'; sleep 0.5; exit 1; }}\nexec python3 \"{ts}/core.py\" {tp} {cp} \"{ts}\" concord-fake-core\n"
         ),
     );
-    write_exec(
-        t.join("fbin/am"),
-        &format!(
-            "#!/bin/sh\necho \"am $*\" | sed \"s/token=.*/token=<t>/\" >> \"{ts}/calls\"\n[ -f \"{ts}/am.ok\" ]\n"
-        ),
-    );
+    stub_with(t.join("fbin/am"), "am", &[("STUB_DIR", &ts)]);
     copy(concordd(), d.join("bin/concordd"));
     chmod(d.join("bin/concordd"), 0o755);
     let _stop = WebStop(d.join("bin/concordd"), d.clone());

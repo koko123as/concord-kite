@@ -342,6 +342,27 @@ pub fn stub(link: impl AsRef<Path>) {
     symlink(env!("CARGO_BIN_EXE_concord-stub"), link);
 }
 
+/// A stand-in that needs settings (the paths the old `#!/bin/sh` stubs had written into them): a
+/// copy of the multi-call stub at `link` with `STUB_ROLE=role` and the settings appended to the
+/// file (the stub reads them back from /proc/self/exe, see stub.rs `baked`). They travel with the
+/// file when concordd copies it (the profile worker's private bin/curl) and work where the
+/// caller clears the environment; the stub does not pass them on to what it runs.
+pub fn stub_with(link: impl AsRef<Path>, role: &str, settings: &[(&str, &str)]) {
+    let mut b = fs::read(env!("CARGO_BIN_EXE_concord-stub")).expect("concord-stub");
+    let mut conf = format!("STUB_ROLE={role}\n");
+    for (k, v) in settings {
+        assert!(!v.contains('\n'), "stub setting {k} has a newline");
+        conf.push_str(&format!("{k}={v}\n"));
+    }
+    b.extend_from_slice(conf.as_bytes());
+    b.extend_from_slice(b"CSTUBENV");
+    b.extend_from_slice(&(conf.len() as u64).to_le_bytes());
+    let link = link.as_ref();
+    rm(link);
+    write(link, b);
+    chmod(link, 0o755);
+}
+
 /// touch -d: set a file's mtime (seconds since the epoch).
 pub fn set_mtime(p: impl AsRef<Path>, secs: i64) {
     let f = fs::OpenOptions::new().write(true).open(p.as_ref()).unwrap();

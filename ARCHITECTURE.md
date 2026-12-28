@@ -57,7 +57,9 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - xtask 必须在仓库根目录运行（`.cargo/config.toml` 的别名按当前目录找 `xtask/Cargo.toml`）；它有自己的 `Cargo.lock`、`rustfmt.toml`（与 concordd 相同，因为用 `#[path]` 引入 `native/concordd/src/sha256.rs`），没有第三方依赖。
 - `concord-stub`：`native/concordd/Cargo.toml` 的 `[[bin]]`（`test = false`），随 `cargo test` 编译，CI 只把 `concordd` 放进模块。测试用 `common::stub(路径)` 软链它，按 argv[0] 选角色；`$STUB_DIR` 指定记录目录（缺省为链接所在 `bin/` 的上一级目录，不在 `bin/` 里时为链接自己的目录），调用按行追加到 `$STUB_DIR/calls`，预置应答（`ip.out.<参数>`、`tc.out.<参数>`、`*.S` 等）也从那里读；`STUB_NOISE=1` / `STUB_FAIL=扩展正则` 作用于 ip / iptables / ip6tables。角色的输出与被替换的脚本逐字节相同，golden 不重录。
 - 测试专用依赖（dev-dependency）：`regex`、`miniz_oxide`（`=0.9.1`，纯 Rust，flate2 的 deflate 后端）；都不进发布二进制。
-- 还没迁完的：api / daemon / service / panel_e2e / geo / lock 里按场景写的 Shell 桩，以及 service / daemon / dataplane / geo / api 里内联的 Python 假进程（假核心、监听器、`http.server`、基准）。保持 Shell 的：dataplane 的 `v6fake.sh`（测 concordd 认得旧版 sh 看守），api 对照用的冻结 CGI（`tests/api/cgi-r8-fix29`）及它以 `sh` 调用的脚本。
+- 按场景的桩（api / daemon / service / panel_e2e / geo / lock 原来的 `#!/bin/sh`：service / ebpf 桩、pm、ksud、curl 包装、gidrun、ping、toybox nc、am、拷成 `bin/concord` 的 sleep）也是 concord-stub 的角色，用 `common::stub_with` 放置：复制一份 stub，`STUB_ROLE` 和设置（`STUB_DIR`、`STUB_DATA`、`STUB_CONCORDD`、`STUB_REAL_CURL` 等，即旧脚本里写死的路径）追加在文件尾（`CSTUBENV` 尾标），stub 从 `/proc/self/exe` 读回；设置随文件被 concordd 复制（profile worker 以空环境运行私有的 `bin/curl`）仍有效，且不传给 stub 运行的程序（exec 回 concordd、主机 curl）。
+- 保持 Shell 的：dataplane 的 `v6fake.sh`（测 concordd 认得旧版 sh 看守），api 对照用的冻结 CGI（`tests/api/cgi-r8-fix29`）及它以 `sh` 调用的 `scripts/*.sh`、busybox 替身 `bbwrap`。
+- 还没迁完的：service / daemon / dataplane / geo / api 里内联的 Python 假进程（假核心、监听器、`http.server`、基准）。
 
 ## 文件布局
 

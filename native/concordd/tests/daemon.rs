@@ -105,11 +105,9 @@ fn daemon() {
     write(d.join("bin/concord"), "");
     // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
     // that record their calls
+    // that record their calls (concord-stub role daemon-cmd)
     for s in ["ebpf", "service"] {
-        write_exec(
-            t.join(s),
-            &format!("#!/bin/sh\necho \"{s} $* locked=${{CONCORD_LOCKED:-}}\" >> \"{ts}/calls\"\n[ \"$1 $2\" = \"update pb\" ] && {{ echo \"boom https://sub.example.com/x\" >&2; exit 1; }}\necho OK\n"),
-        );
+        stub_with(t.join(s), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", s)]);
     }
     write(&calls, "");
     // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo
@@ -117,10 +115,8 @@ fn daemon() {
     // address in its message. run/Country.mmdb is there, so the automatic Geo update really
     // downloads (and fails)
     mkdirs(t.join("js"));
-    write_exec(
-        d.join("bin/curl"),
-        &format!("#!/bin/sh\nfor a; do U=$a; done\necho \"profile-dl $U\" >> \"{ts}/calls\"\ncase \"$U\" in */a) echo \"proxies: []\" ;; *) echo \"curl: (22) boom https://sub.example.com/x\" >&2; exit 22 ;; esac\n"),
-    );
+    // (concord-stub role daemon-dl; its settings travel with the copy the profile worker runs)
+    stub_with(d.join("bin/curl"), "daemon-dl", &[("STUB_DIR", &ts)]);
     write(d.join("run/Country.mmdb"), "country v1");
     let mut m = Dm {
         t: t.clone(),
@@ -323,40 +319,19 @@ fn daemon() {
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
-    let apks = apk.display();
-    write_exec(
-        t.join("fbin/pm"),
-        &format!("#!/bin/sh\necho \"pm $*\" >> \"{ts}/pm.calls\"\n[ \"$*\" = 'list packages -f' ] && for a in chat video plain; do echo \"package:{apks}/$a.apk=com.example.$a\"; done\nexit 0\n"),
-    );
+    stub_with(t.join("fbin/pm"), "daemon-pm", &[("STUB_DIR", &ts), ("STUB_APKS", &apk.display().to_string())]);
     rm(d.join("run/icons"));
     rm(d.join("run/icons.stamp"));
     rm(d.join("run/pkgapks"));
     // bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour
-    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); anything else is
-    // the host's curl
+    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); a Geo download
+    // never ends (with a background child that keeps the output pipe open); anything else is the
+    // host's curl (concord-stub role daemon-curl)
     let real_curl = which("curl").unwrap();
-    write_exec(
+    stub_with(
         d.join("bin/curl"),
-        &format!(
-            r#"#!/bin/sh
-U=; prev=; out=; cfg=
-for a; do case "$a" in *update.json|*update.json.sha256|*/releases*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; [ "$prev" = -K ] && cfg=$a; prev=$a; done
-# a Geo download that never ends, with a background child that keeps the output pipe open
-case "$*" in *country-lite.mmdb*) ( sleep 1001 ) & sleep 1001 ;; esac
-[ -n "$U" ] || exec "{rc}" "$@"
-echo "curl $*" >> "{ts}/curl.calls"; [ -n "$cfg" ] && cat "$cfg" >> "{ts}/curl.calls"
-case "$(cat "{ts}/gh.mode" 2>/dev/null)" in
-  hang) ( sleep 1002 ) & sleep 1002 ;;
-  t28) echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28 ;;
-  dns) echo "curl: (6) Could not resolve host: api.github.com" >&2; exit 6 ;;
-esac
-case "$U" in
-  *update.json) echo '{{"version":"v2","versionCode":100,"zipUrl":"https://x.invalid/m.zip"}}' > "$out" ;;
-  *) echo '[{{"tag_name":"v9.9.9","prerelease":false,"assets":[{{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}}]}}]' > "$out" ;;
-esac
-"#,
-            rc = real_curl.display()
-        ),
+        "daemon-curl",
+        &[("STUB_DIR", &ts), ("STUB_REAL_CURL", &real_curl.display().to_string())],
     );
     write(t.join("gh.mode"), "hang\n");
     write(d.join("bin/concord.tag"), "v0.1.1\n");
@@ -366,25 +341,16 @@ esac
         &format!("#!/bin/sh\necho \"core $*\" >> \"{ts}/calls\"\nexec python3 -c 'import signal,socket,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {tp})); s.listen(); time.sleep(3600)' concord-fake-core\n"),
     );
     // scripts that never end, each with a background child that keeps the output pipe open
-    let b = concordd();
-    let bs = b.display();
-    let ds = d.display();
-    write_exec(
+    // (concord-stub role daemon-service: diag hangs, stop hangs with $T/stop.hang, start / stop
+    // drive the daemon's own core control)
+    stub_with(
         t.join("service"),
-        &format!(
-            r#"#!/bin/sh
-echo "service $* locked=${{CONCORD_LOCKED:-}}" >> "{ts}/calls"
-case "$1" in
-  diag) ( sleep 1003 ) & sleep 1003 ;;
-  stop) [ -f "{ts}/stop.hang" ] && {{ ( sleep 1004 ) & sleep 1004; }}
-        "{bs}" ctl core-stop; rm -f "{ds}/run/concord.pid"; echo 'core stopped' ;;
-  start) "{bs}" ctl core-start '' ;;
-  status) echo stopped ;;
-  apply) echo 'OK 已热重载' ;;
-esac
-exit 0
-"#
-        ),
+        "daemon-service",
+        &[
+            ("STUB_DIR", &ts),
+            ("STUB_DATA", &d.display().to_string()),
+            ("STUB_CONCORDD", &concordd().display().to_string()),
+        ],
     );
     // the automatic Geo update is not due after the restart: only the panel's request meets the
     // hung download
@@ -584,8 +550,8 @@ exit 0
     );
     sleep(1.0);
     // bin/gidrun records that a download ran as the core's gid (concordd fetch::icon, no script)
-    write_exec(d.join("bin/gidrun"), &format!("#!/bin/sh\n[ \"$1\" = /system/bin/true ] && exit 0\necho \"gidrun $*\" >> \"{ts}/gidrun.calls\"\nexec \"$@\"\n"));
     let gc = t.join("gidrun.calls");
+    stub_with(d.join("bin/gidrun"), "gidrun", &[("STUB_GIDRUN_LOG", &gc.display().to_string())]);
     write(&gc, "");
     let (code, body) = m.api("GET", &format!("a=groupicon&u=http://127.0.0.1:{hp}/icon.png"));
     c.check(

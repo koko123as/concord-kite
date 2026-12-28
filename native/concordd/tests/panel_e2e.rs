@@ -70,31 +70,15 @@ fn panel_e2e() {
     }
     let cp = run(Command::new("cp").arg("-R").arg(&ui).arg(d.join("run/ui")));
     assert_eq!(cp.rc, 0, "cp ui");
-    // the fake core: a copy of sleep named concord (status reads /proc/PID/cmdline)
-    copy(which("sleep").unwrap(), t.join("bin/concord"));
+    // the fake core: the stub's sleep role named concord (status reads /proc/PID/cmdline)
+    stub_with(t.join("bin/concord"), "sleep", &[]);
     // `concordd service` (CONCORDD_SERVICE_CMD): heavy commands are stubs, revisions and diag
-    // are real
-    write_exec(
+    // are real (concord-stub role panel-service: the core is bin/concord above; $T/stop.hang,
+    // $T/diag.hang make stop / diag hang)
+    stub_with(
         t.join("service-stub"),
-        &format!(
-            r#"#!/bin/sh
-echo "service $*" >> "{ts}/calls"
-start() {{ "{ts}/bin/concord" 100000 > /dev/null 2>&1 & echo $! > "{ds}/run/concord.pid"; echo "core started"; }}
-stop() {{ [ -f "{ds}/run/concord.pid" ] && kill "$(cat "{ds}/run/concord.pid")" 2>/dev/null; rm -f "{ds}/run/concord.pid"; echo "core stopped"; }}
-case "$1" in
-  revisions) exec "{cbs}" service revisions ;;
-  status) if [ -f "{ds}/run/concord.pid" ]; then echo "running pid $(cat "{ds}/run/concord.pid")"; else echo stopped; fi ;;
-  apply) echo "OK 已热重载" ;;
-  start) start ;;
-  stop) [ -f "{ts}/stop.hang" ] && {{ ( sleep 1004 ) & sleep 1004; }}; stop ;;
-  restart) stop > /dev/null; start ;;
-  rollback) echo "OK 已回滚到 $2" ;;
-  diag) [ -f "{ts}/diag.hang" ] && {{ ( sleep 1003 ) & sleep 1003; }}
-        exec "{cbs}" service diag ;;
-esac
-exit 0
-"#
-        ),
+        "panel-service",
+        &[("STUB_DIR", &ts), ("STUB_DATA", &ds), ("STUB_CONCORDD", &cbs)],
     );
     // bin/curl: a fake GitHub for concordd's updates (update.json / releases / the module zip
     // and its .sha256) and for the Geo release (newer Country.mmdb / GeoSite.dat than run/ has,
@@ -107,42 +91,14 @@ exit 0
         apk::zip_with(&[("module.prop", b"id=concord_tproxy\nversion=r8-fix31\nversionCode=100\n".to_vec())], |_| true);
     write(t.join("gh/m.zip.sha256"), format!("{}  m.zip\n", sha256_hex(&mzip)));
     write(t.join("gh/m.zip"), mzip);
-    write_exec(
-        d.join("bin/curl"),
-        &format!(
-            r#"#!/bin/sh
-U=; prev=; out=
-for a; do case "$a" in *update.json|*/releases*|*/m.zip|*/m.zip.sha256|*/country-lite.mmdb*|*/geosite.dat*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; prev=$a; done
-[ -n "$U" ] || exec "{real_curl}" "$@"
-echo "curl $U" >> "{ts}/calls"
-case "$U" in
-  */country-lite.mmdb) printf 'country v2' > "$out"; exit 0 ;;
-  */geosite.dat) printf 'geosite v2' > "$out"; exit 0 ;;
-  */country-lite.mmdb.sha256sum) printf 'country v2' | sha256sum > "$out"; exit 0 ;;
-  */geosite.dat.sha256sum) printf 'geosite v2' | sha256sum > "$out"; exit 0 ;;
-esac
-[ -f "{ts}/check.hang" ] && {{ ( sleep 1002 ) & sleep 1002; }}
-t28() {{ echo "curl: (28) Connection timed out after 8001 milliseconds" >&2; exit 28; }}
-[ -f "{ts}/check.fail" ] && t28
-case "$U" in
-  *update.json) echo '{{"version":"r8-fix31","versionCode":100,"zipUrl":"https://x.invalid/m.zip"}}' > "$out" ;;
-  */m.zip) cp "{ts}/gh/m.zip" "$out" ;;
-  */m.zip.sha256) cp "{ts}/gh/m.zip.sha256" "$out" ;;
-  *) [ -f "{ts}/check.partial" ] && t28
-     echo '[{{"tag_name":"v0.1.1+3","prerelease":false,"assets":[{{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}}]}}]' > "$out" ;;
-esac
-"#
-        ),
-    );
+    // (concord-stub role panel-curl; its settings travel with the copy the profile worker runs)
+    stub_with(d.join("bin/curl"), "panel-curl", &[("STUB_DIR", &ts), ("STUB_REAL_CURL", &real_curl)]);
     write(d.join("bin/concord.tag"), "v0.1.1+3\n");
     // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls
-    write_exec(t.join("ebpf-stub"), &format!("#!/bin/sh\necho \"ebpf $*\" >> \"{ts}/calls\"\nexit 0\n"));
+    stub_with(t.join("ebpf-stub"), "record", &[("STUB_DIR", &ts), ("STUB_LABEL", "ebpf")]);
     // the root manager's installer for the module upgrade (concordd update module): records the
     // call, checks it got the verified zip
-    write_exec(
-        t.join("bin/ksud"),
-        &format!("#!/bin/sh\necho \"ksud $1 $2\" >> \"{ts}/calls\"\n[ \"$1 $2\" = \"module install\" ] && cmp -s \"$3\" \"{ts}/gh/m.zip\" || {{ echo \"ksud: bad call $*\"; exit 1; }}\necho \"module installed\"\n"),
-    );
+    stub_with(t.join("bin/ksud"), "ksud", &[("STUB_DIR", &ts)]);
     // subscriptions are downloaded by concordd (profile worker, run as the caller here:
     // PROFILE_NO_DROP) with the host's curl (no DoH; bin/curl above)
     let ini = d.join("settings.ini");
@@ -158,22 +114,14 @@ esac
     // icons and labels come from test APKs (common/apk.rs) through a fake pm: no BB, no icon
     // cache (chat: PNG + label 聊天, video: adaptive icon -> WebP, settings: framework icon -> none)
     apk::make(&t.join("apk"));
-    write_exec(
-        t.join("bin/pm"),
-        &format!(
-            "#!/bin/sh\necho \"pm $*\" >> \"{ts}/calls\"\ncase \"$*\" in\n  \"list packages -s\") echo package:com.android.settings ;;\n  \"list packages -f\") echo \"package:{ts}/apk/chat.apk=com.example.chat\"; echo \"package:{ts}/apk/video.apk=com.example.video\"; echo \"package:{ts}/apk/plain.apk=com.android.settings\" ;;\nesac\n"
-        ),
-    );
+    stub_with(t.join("bin/pm"), "panel-pm", &[("STUB_DIR", &ts)]);
     // what `concordd service diag` runs: a toybox nc without -q whose UDP query never gets an
     // answer (the r8-fix31 hang), TCP probes refused; ip / iptables / ping answer at once
-    write_exec(
-        t.join("bin/toybox"),
-        "#!/bin/sh\n[ \"$1\" = nc ] || exit 1\nshift\ncase \" $* \" in *\" --help \"*) echo \"usage: nc [-46ELlntUu] [-pWw #] [-s addr] {IPADDR PORTNUM|-f FILENAME}\"; exit 0 ;; esac\ncase \" $* \" in *\" -u \"*) exec sleep 1000 ;; esac\necho \"nc: connect: Connection refused\" >&2; exit 1\n",
-    );
+    stub_with(t.join("bin/toybox"), "toybox", &[]);
     for cmd in ["ip", "iptables", "ip6tables"] {
-        write_exec(t.join("bin").join(cmd), &format!("#!/bin/sh\necho \"fake {cmd} $*\"\n"));
+        stub_with(t.join("bin").join(cmd), "panel-net", &[]);
     }
-    write_exec(t.join("bin/ping"), "#!/bin/sh\necho \"PING $4: unknown host\"; exit 2\n");
+    stub(t.join("bin/ping"));
     mkdirs(d.join("profiles/pa"));
     write(d.join("profiles/pa/meta"), "name=机场 A\ntype=url\nmode=full\nupdated=1766800000\ninterval=24\nuserinfo=upload=1073741824; download=21474836480; total=107374182400; expire=1900000000\n");
     write(d.join("profiles/pa/url"), format!("http://127.0.0.1:{ctl}/sub.yaml\n"));

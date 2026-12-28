@@ -174,39 +174,28 @@ fn api() {
     }
     let cb = concordd();
     let ds = d.display().to_string();
-    // heavy commands are stubs; revisions (read only) is the real one
+    // heavy commands are stubs; revisions (read only) is the real one (concord-stub role
+    // api-service). The old CGI runs `sh scripts/concord.sh`, so its copy stays a shell script.
+    stub_with(
+        t.join("service-stub"),
+        "api-service",
+        &[("STUB_DIR", &ts), ("STUB_DATA", &ds), ("STUB_CONCORDD", &cb.display().to_string())],
+    );
     let stub = format!(
         "#!/bin/sh\necho \"service $*\" >> \"{ts}/calls\"\ncase \"$1\" in\n  revisions) CONCORD_DIR=\"{ds}\" exec \"{cb}\" service revisions ;;\n  status) if [ -f \"{ts}/core.running\" ]; then echo \"running pid 4242\"; else echo stopped; fi ;;\n  apply) echo \"SAVED 核心未运行，启动时生效\" ;;\n  start) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  stop) rm -f \"{ts}/core.running\"; echo \"core stopped\" ;;\n  restart) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  rollback) echo \"OK 已回滚到 $2\" ;;\n  diag) echo \"diag report\" > \"{ts}/diag.txt\" ;;\nesac\nexit 0\n",
         cb = cb.display()
     );
-    write_exec(t.join("service-stub"), &stub);
     write_exec(d.join("scripts/concord.sh"), &stub);
     // bin/curl: a fake GitHub for concordd's update module (update.json / releases) and concordd geo
     mkdirs(d.join("bin"));
     write(d.join("bin/concord.tag"), "v0.1.1+3\n");
-    write_exec(
-        d.join("bin/curl"),
-        &format!(
-            r#"#!/bin/sh
-U=; prev=; out=
-for a; do case "$a" in http*) U=$a ;; esac; [ "$prev" = -o ] && out=$a; prev=$a; done
-echo "curl $U" >> "{ts}/calls"
-case "$U" in
-  */country-lite.mmdb) head -c 1000 /dev/zero > "$out" ;;
-  */geosite.dat) head -c 2500 /dev/zero > "$out" ;;
-  */country-lite.mmdb.sha256sum) head -c 1000 /dev/zero | sha256sum > "$out" ;;
-  */geosite.dat.sha256sum) head -c 2500 /dev/zero | sha256sum > "$out" ;;
-  *update.json) echo '{{"version":"v0.1.1+3-r8-fixTEST","versionCode":99,"zipUrl":"https://x.invalid/m.zip"}}' > "$out" ;;
-  */releases*) echo '[{{"tag_name":"v0.1.1+3","prerelease":false,"assets":[{{"browser_download_url":"https://x.invalid/c-aarch64-unknown-linux-musl"}}]}}]' > "$out" ;;
-  *) echo "curl: (6) Could not resolve host" >&2; exit 6 ;;
-esac
-"#
-        ),
-    );
-    // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls (the old CGI runs it as
-    // scripts/ebpf.sh)
+    // (concord-stub role api-curl: Geo databases the same as run/ has, update.json, releases;
+    // any other address fails like curl (6))
+    stub_with(d.join("bin/curl"), "api-curl", &[("STUB_DIR", &ts)]);
+    // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls (concord-stub role
+    // api-ebpf; the old CGI runs `sh scripts/ebpf.sh`, which stays a shell script)
+    stub_with(t.join("ebpf-stub"), "api-ebpf", &[("STUB_DIR", &ts)]);
     let ebpf = format!("#!/bin/sh\necho \"ebpf $* caller=$CONCORD_CALLER\" >> \"{ts}/calls\"\nexit 0\n");
-    write_exec(t.join("ebpf-stub"), &ebpf);
     write_exec(d.join("scripts/ebpf.sh"), &ebpf);
     write_exec(d.join("scripts/updater.sh"), &format!("#!/bin/sh\necho \"updater.sh $*\" >> \"{ts}/calls\"\nexit 0\n"));
     let ini = d.join("settings.ini");
@@ -219,10 +208,7 @@ esac
     set_mtime(t.join("sys/packages.list"), 1767225600); // 2026-01-01 00:00:00 UTC
     write(d.join("run/syspkgs"), "com.android.x\n");
     set_mtime(d.join("run/syspkgs"), 1767312000); // 2026-01-02
-    write_exec(
-        t.join("bin/pm"),
-        &format!("#!/bin/sh\necho \"pm $*\" >> \"{ts}/calls\"\ncase \"$1 $2\" in \"list packages\") echo package:com.android.x ;; \"path com.c\") echo package:/nonexistent.apk ;; esac\n"),
-    );
+    stub_with(t.join("bin/pm"), "api-pm", &[("STUB_DIR", &ts)]);
     // profiles: one URL profile (current, with rules and a remote script), one pasted file
     let fx = repo.join("tests/gen/fixtures");
     mkdirs(d.join("profiles/pa"));

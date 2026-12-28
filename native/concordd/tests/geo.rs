@@ -37,7 +37,7 @@ fn geo() {
     symlink(which("curl").unwrap(), d.join("bin/curl"));
     // `concordd service` (the core reload after an update): a stub that records its calls
     let stub = t.join("service-stub");
-    write_exec(&stub, &format!("#!/bin/sh\necho \"service $*\" >> \"{}/calls\"\n", t.s()));
+    stub_with(&stub, "record", &[("STUB_DIR", &t.s()), ("STUB_LABEL", "service")]);
     write(d.join("token"), "tok\n");
     let geo = |args: &[&str]| -> Command {
         let mut cmd = Command::new(concordd());
