@@ -39,7 +39,11 @@
 - 行为变化：service.log 的 caller 行写 `concordd ebpf up: by …`（原来是 `ebpf.sh up: by …`）；caller 行里父进程命令行中的换行和其他控制字符写成空格（原来 `sh -c` 多行脚本会把一条记录拆成几行）；用法提示改为 `usage: concordd ebpf …`；终端排障改为 `/data/adb/concord/bin/concordd ebpf status|check|diag`。网络切换时的核心连接 / DNS 缓存重置改为进程内 HTTP（`service::clash`，不再经 `bin/curl`）。`down` 也能停掉旧版本留下的 `sh ebpf.sh run` 看守。
 - 修复：订阅下载的降权 worker 复制自身时优先用安装的 `bin/concordd`（模块升级后 `/proc/self/exe` 指向已删除的旧文件，原来会导致升级后到重启前订阅下载失败）。
 - 测试：daemon / api / 面板端到端 / lock / service 测试的数据面桩改由 `CONCORDD_EBPF_CMD` 注入；lock 测试原来测 `lib.sh api` 的部分改为 concordd 单元测试（`service::clash`：204、多行正文、chunked、空 POST、超时）和 dataplane 测试中网络切换对假控制器的请求（方法、路径、Bearer 令牌、应答码写进日志）。
-- 删除 `scripts/lib.sh`：最后的调用者（`ebpf.sh` / `apps.sh`）已迁走，日志、caller 记录、Clash API、`trim_log`、`tz_posix`、`alive` 都在 concordd 里；安装脚本删掉设备上的旧文件。`files/scripts/` 只剩 `ebpf-rules.sh` 和数据文件。api 测试的旧 CGI 参考模式（`SERVER=cgi`，不进 CI）改用随 r8-fix32 发布的 lib.sh 的测试专用副本 `tests/api/lib-r8-fix32.sh`。
+- 删除 `scripts/lib.sh`：最后的调用者（`ebpf.sh` / `apps.sh`）已迁走，日志、caller 记录、Clash API、`trim_log`、`tz_posix`、`alive` 都在 concordd 里；安装脚本删掉设备上的旧文件。`files/scripts/` 只剩 `ebpf-rules.sh` 和数据文件（之后 `ebpf-rules.sh` 也移进 concordd）。api 测试的旧 CGI 参考模式（`SERVER=cgi`，不进 CI）改用随 r8-fix32 发布的 lib.sh 的测试专用副本 `tests/api/lib-r8-fix32.sh`。
+
+- eBPF 配套 netfilter 规则移植到 concordd（`rules.rs`，`ebpf` 的子模块），删除 `scripts/ebpf-rules.sh`（337 行）：不再为每次启停、每个 kited 事件起 `sh` 并回调 `concordd ebpf log|ignored-add|alive`、`concordd apps filter|apply-unproxied`（这几个内部命令一并去掉）；安装时删掉设备上的旧文件。每条 ip / iptables / ip6tables 命令、参数、顺序、哪路输出被丢弃、退出码的用法、service.log 行和状态文件与旧脚本一致：`tests/dataplane.sh` 的 golden 新增 23 例（91 例），覆盖规则的每个分支（gidrun 不可用、owner 匹配失败、各挂钩失败、热点 TPROXY 兜底不可用、重复事件、FAIL_MODE 按网卡拦截、旧遗留清理的多网卡 / 自定义 FAKE6），桩在 stdout / stderr 都打印、按正则故意失败，由旧脚本录制，新实现逐字一致。
+- 行为变化（推断影响极小）：kited 事件消息里的反斜杠原样写进 `run/ebpf.features`（旧脚本的 `echo` 在 dash 下会解释转义）；规则命令不存在时不再有 shell 的 `not found` 提示（退出码照旧按失败处理）。
+- CI：`files/scripts/` 下已没有 Shell 脚本，语法检查和打包的 chmod 不再列它。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

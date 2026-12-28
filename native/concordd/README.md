@@ -20,10 +20,10 @@ One process (r8-fix30) for what used to be three shell parts:
 
 - **eBPF data plane** (was `ebpf.sh` / `ebpf-sup.sh` / `ebpf-diag.sh` / `apps.sh`): `concordd ebpf
   check|up|down|status|diag|ignored|legacy-down` (`src/ebpf.rs`; `up` starts the supervisor
-  `concordd ebpf run`, which restarts kited and reads its JSON events) and `concordd apps
-  uids|filter|apply-unproxied` (`src/apps.rs`, per-app selection). Same output, service.log lines,
-  state files and ip / iptables / tc / kited calls as the old scripts (`tests/dataplane.sh` golden).
-  The helper netfilter rules are still `scripts/ebpf-rules.sh`, run through `sh -c`.
+  `concordd ebpf run`, which restarts kited and reads its JSON events) and `concordd apps uids`
+  (`src/apps.rs`, per-app selection). The helper netfilter rules (was `ebpf-rules.sh`) are
+  `src/rules.rs`, a child module of `ebpf`. Same output, service.log lines, state files and ip /
+  iptables / tc / kited calls as the old scripts (`tests/dataplane.sh` golden).
 
 Settings keys, defaults and validation come from `files/scripts/settings.def`, embedded at build
 time. `concordd settings ini | migrate FILE | list NAME | default KEY | schema` (was
@@ -51,7 +51,7 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids|filter|apply-unproxied | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
 `CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev),

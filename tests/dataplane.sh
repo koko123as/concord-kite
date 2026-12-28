@@ -27,7 +27,7 @@ check_not() { if has "$1" "$2"; then bad "$3 ('$2' found in $(basename "$1"))"; 
 setup() {
   D=${T:?}/data; rm -rf "$D" "${T:?}/bin" "$T/calls" "$T/kited.starts" "$T/kited.up.pid"; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$T/bin" "$T/modules"
   : > "$T/calls"
-  cp "$REPO/files/scripts/ebpf-rules.sh" "$REPO/files/scripts/settings.def" "$D/scripts/"
+  cp "$REPO/files/scripts/settings.def" "$D/scripts/"
   # ORIG=REV: the scripts concordd ebpf replaced, from that revision (golden recording)
   if [ -n "$ORIG" ]; then
     for f in lib.sh apps.sh ebpf.sh ebpf-rules.sh ebpf-sup.sh ebpf-diag.sh; do git -C "$REPO" show "$ORIG:files/scripts/$f" > "$D/scripts/$f"; done
@@ -314,7 +314,7 @@ echo "wlan0" > "$D/run/ebpf.failclosed"; printf 'v6=active\n' > "$D/run/ebpf.fea
 gcase "diag" ebpf diag
 gcase "status (state files, no supervisor)" ebpf status
 
-# ---- the helper netfilter rules (scripts/ebpf-rules.sh), every branch; recorded from it:
+# ---- the helper netfilter rules (were scripts/ebpf-rules.sh), every branch; recorded from it:
 # STUB_NOISE shows which output of each command is dropped, STUB_FAIL makes commands fail
 setup; set_ini DNS_HIJACK 1; set_ini BLOCK_IPV6 1; set_ini PROXY_HOTSPOT 1; set_ini APP_MODE proxy; set_ini PROXY_PACKAGES '"com.a com.b"'
 export STUB_NOISE=1
@@ -358,12 +358,11 @@ fi
 if [ -n "$ORIG" ] || [ "${GOLDEN_ONLY:-0}" = 1 ]; then echo; echo "passed $PASS, failed $FAIL"; [ "$FAIL" -eq 0 ]; exit; fi
 
 # ---------------------------------------------------------------- static checks
-sh -n "$REPO/files/scripts/ebpf-rules.sh" && ok "syntax ebpf-rules.sh" || bad "syntax ebpf-rules.sh"
-for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh; do
+for f in tproxy.sh dataplane.sh v6fake.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh ebpf-rules.sh; do
   [ -e "$REPO/files/scripts/$f" ] && bad "scripts/$f still shipped" || ok "scripts/$f removed"
 done
 grep -n 'dataplane\.sh\|tproxy\.sh\|v6fake\.sh' "$REPO/files/scripts/"*.sh "$REPO/native/concordd/src/"*.rs "$REPO"/*.sh 2>/dev/null \
-  | grep -v '/ebpf-rules.sh:\|/customize.sh:\|tests/dataplane\.sh' > "$T/refs"
+  | grep -v '/rules.rs:\|/customize.sh:\|tests/dataplane\.sh' > "$T/refs"
 [ -s "$T/refs" ] && bad "scripts still call the removed scripts: $(tr '\n' ' ' < "$T/refs")" || ok "nothing calls tproxy.sh / dataplane.sh / v6fake.sh (only the upgrade clean-up names them)"
 grep -q 'self.ebpf("up")' "$REPO/native/concordd/src/service.rs" && grep -q 'run_ebpf(&self.p, &\["up"\]' "$REPO/native/concordd/src/supervisor.rs" \
   && grep -q 'run_ebpf(c.p, &\["up"\]' "$REPO/native/concordd/src/api.rs" && grep -q 'c.arg("ebpf")' "$REPO/native/concordd/src/util.rs" \

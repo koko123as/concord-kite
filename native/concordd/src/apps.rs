@@ -5,20 +5,13 @@
 //!
 //! The uids of the selected packages (every Android user: main user 0, app clones, work
 //! profiles; uid = user * 100000 + appId) go to kited's --uid-file. The two iptables helpers are
-//! the per-app parts of the eBPF helper chains that scripts/ebpf-rules.sh builds (DNS hijack,
-//! IPv6 fail-fast, fake IPv6, FAIL_MODE=closed guard, the per-app fallback): ebpf-rules.sh runs
-//! them as `concordd apps filter|apply-unproxied ...`, and they issue exactly the ip(6)tables
+//! the per-app parts of the eBPF helper chains `rules.rs` builds (DNS hijack, IPv6 fail-fast,
+//! fake IPv6, FAIL_MODE=closed guard, the per-app fallback): they issue exactly the ip(6)tables
 //! commands apps.sh's app_filter / app_apply_unproxied did, in the same order
 //! (`tests/dataplane.sh` compares the call sequence with a golden recorded from apps.sh).
 //!
 //!   concordd apps uids            uids of the selected apps, one per line (sorted, unique)
-//!   concordd apps filter CMD TABLE CHAIN
-//!   concordd apps apply-unproxied CMD TABLE CHAIN MATCH TARGET...
-//!
-//! CMD is the iptables command with its options as one word ("iptables -w 64"), MATCH extra match
-//! arguments as one word ("" for none), like the shell functions took them.
 use std::fs;
-use std::process::Command;
 
 use crate::settings::Ini;
 use crate::util::{local_time, read_text, Paths};
@@ -150,33 +143,25 @@ fn log_line(p: &Paths, msg: &str) {
     }
 }
 
-/// run one iptables command: CMD's words, then the arguments; its exit status
-fn ipt(cmd: &[&str], args: &[&str]) -> i32 {
-    let Some((prog, pre)) = cmd.split_first() else { return 127 };
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    Command::new(prog).args(pre).args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
-}
+/// The iptables command of a helper chain: its arguments after the command's own words ("-t",
+/// TABLE, ...); true when it exits 0. `rules.rs` passes one that runs it with the output the
+/// chain's other commands get.
+pub type Ipt<'a> = &'a dyn Fn(&[&str]) -> bool;
 
 /// app_filter: apps kept out of the proxy RETURN, the rest falls through to the chain's next
 /// rules (bit SELV tags the selected apps for one rule in proxy mode).
-pub fn filter(p: &Paths, sel: &Sel, cmd: &str, table: &str, chain: &str) -> i32 {
-    let c: Vec<&str> = cmd.split_whitespace().collect();
-    let mut rc = 0;
+pub fn filter(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str) {
     if sel.proxy_mode {
         for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(
-                &c,
-                &["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()],
-            );
+            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
         }
-        ipt(&c, &["-t", table, "-A", chain, "-m", "mark", "!", "--mark", &sv(), "-j", "RETURN"]);
-        rc = ipt(&c, &["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
+        ipt(&["-t", table, "-A", chain, "-m", "mark", "!", "--mark", &sv(), "-j", "RETURN"]);
+        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
     } else {
         for uid in pkg_uids(p, &sel.bypass).0 {
-            rc = ipt(&c, &["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "RETURN"]);
+            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "RETURN"]);
         }
     }
-    rc
 }
 
 fn sv() -> String {
@@ -184,39 +169,31 @@ fn sv() -> String {
 }
 
 /// app_apply_unproxied: TARGET (e.g. REJECT, or MARK --set-xmark M/M) for the packets of the
-/// apps kept out of the proxy, with the extra match arguments in `extra` (one word, split).
-pub fn apply_unproxied(p: &Paths, sel: &Sel, cmd: &str, table: &str, chain: &str, extra: &str, target: &[&str]) -> i32 {
-    let c: Vec<&str> = cmd.split_whitespace().collect();
-    let m: Vec<&str> = extra.split_whitespace().collect();
-    let mut rc = 0;
+/// apps kept out of the proxy, with the extra match arguments `extra`.
+pub fn apply_unproxied(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str, extra: &[&str], target: &[&str]) {
     if sel.proxy_mode {
         for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(
-                &c,
-                &["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()],
-            );
+            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
         }
         let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-        a.extend(&m);
+        a.extend(extra);
         let s = sv();
         a.extend(["-m", "mark", "!", "--mark", &s, "-j"]);
         a.extend(target);
-        ipt(&c, &a);
-        rc = ipt(&c, &["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
+        ipt(&a);
+        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
     } else {
         for uid in pkg_uids(p, &sel.bypass).0 {
             let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-            a.extend(&m);
+            a.extend(extra);
             a.extend(["-m", "owner", "--uid-owner", &uid, "-j"]);
             a.extend(target);
-            rc = ipt(&c, &a);
+            ipt(&a);
         }
     }
-    rc
 }
 
-const USAGE: &str =
-    "usage: concordd apps uids | filter CMD TABLE CHAIN | apply-unproxied CMD TABLE CHAIN MATCH TARGET...";
+const USAGE: &str = "usage: concordd apps uids";
 
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     let sel = Sel::from_ini(&Ini::load(&p.settings_ini()));
@@ -229,10 +206,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
                 }
             }
             0
-        }
-        ["filter", cmd, table, chain] => filter(p, &sel, cmd, table, chain),
-        ["apply-unproxied", cmd, table, chain, extra, target @ ..] if !target.is_empty() => {
-            apply_unproxied(p, &sel, cmd, table, chain, extra, target)
         }
         _ => {
             eprintln!("{USAGE}");

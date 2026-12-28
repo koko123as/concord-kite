@@ -212,7 +212,7 @@ jobs:
       - name: Syntax check (mksh and busybox sh)
         run: |
           fail=0
-          for f in files/scripts/*.sh customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
+          for f in customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
@@ -259,7 +259,7 @@ jobs:
           grep -q "\"zipUrl\": \".*/${GITHUB_REF_NAME}/concord_tproxy-${GITHUB_REF_NAME}.zip\"" update.json || { echo "update.json zipUrl does not match tag"; exit 1; }
       - name: Package
         run: |
-          chmod 755 files/scripts/*.sh *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
+          chmod 755 *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
           chmod 644 files/bin/concord.tag
           for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }

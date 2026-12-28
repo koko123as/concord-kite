@@ -18,11 +18,12 @@
 //! kited command are those of the old scripts (`tests/dataplane.sh` compares them with a golden
 //! recorded from ebpf.sh); only the command name in the caller line and the usage changed.
 //!
-//! The helper netfilter rules are still `scripts/ebpf-rules.sh` (ported later): its functions
-//! (aux_up, aux_down, del_chain, fc_set, on_feature, v6_off, legacy_down) run in `sh` with the
-//! environment ebpf.sh gave them (the settings plus the paths and values it derived), and the
-//! helpers they called come back here: elog / ign_add / alive (`concordd ebpf log|ignored-add|
-//! alive`) and the per-app chain parts (`concordd apps filter|apply-unproxied`).
+//! The helper netfilter rules (core gid mark, DNS hijack, IPv6 / fake-IPv6 fail-fast, the per-app
+//! and hotspot fallbacks, the FAIL_MODE=closed guard, the old data plane's leftovers) are the
+//! child module `rules` (`rules.rs`, was scripts/ebpf-rules.sh).
+#[path = "rules.rs"]
+mod rules;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -35,16 +36,8 @@ use crate::settings::{self, Ini, FAKE6_DOC, FAKE6_ULA};
 use crate::util::{alive, cat, local_time, now_secs, protect_pid, read_text, self_exe, trim_log, Paths};
 
 const USAGE: &str = "usage: concordd ebpf check|up|down|status|diag|legacy-down";
-const IPT: &str = "iptables -w 64";
-const IP6T: &str = "ip6tables -w 64";
-
-/// What the helper functions of ebpf-rules.sh call back (the shell has no other way to reach them).
-const PRELUDE: &str = r#"elog() { "$CONCORDD" ebpf log "$*"; }
-ign_add() { "$CONCORDD" ebpf ignored-add "$1"; }
-alive() { "$CONCORDD" ebpf alive "$1" "$2"; }
-app_filter() { "$CONCORDD" apps filter "$@"; }
-app_apply_unproxied() { "$CONCORDD" apps apply-unproxied "$@"; }
-"#;
+pub(crate) const IPT: &str = "iptables -w 64";
+pub(crate) const IP6T: &str = "ip6tables -w 64";
 
 /// Shell arithmetic of a setting: 0x.. hex, 0.. octal, decimal (anything else 0).
 pub fn shnum(s: &str) -> i64 {
@@ -384,93 +377,6 @@ impl Eb {
         self.elog(&format!("WARN: {l}"));
     }
 
-    // ------------------------------------------------------------------ ebpf-rules.sh
-    /// The environment ebpf.sh gave the helper functions: every setting as sourcing settings.ini
-    /// set it, the defaults and derived values, the paths.
-    fn rules_env(&self) -> Vec<(String, String)> {
-        let mut e: Vec<(String, String)> = self.ini.vals.clone();
-        let r = |f: &str| Self::s(&self.run(f));
-        let set = [
-            ("TPROXY_PORT", self.tproxy_port.clone()),
-            ("DNS_PORT", self.d("DNS_PORT", "1153")),
-            ("CONTROLLER_PORT", self.d("CONTROLLER_PORT", "9090")),
-            ("WEB_PORT", self.d("WEB_PORT", "9091")),
-            ("ROUTING_MARK", self.routing_mark.clone()),
-            ("TPROXY_MARK", self.tproxy_mark.clone()),
-            ("ROUTE_TABLE", self.route_table.clone()),
-            ("RULE_PREF", self.rule_pref.clone()),
-            ("CORE_GID", self.d("CORE_GID", "3005")),
-            ("EBPF_STEER_MARK", self.steer_mark.clone()),
-            ("EBPF_ROUTE_TABLE", self.ebpf_table.clone()),
-            ("EBPF_RULE_PREF", self.ebpf_pref.clone()),
-            ("EBPF_TC_PRIO", self.tc_prio.clone()),
-            ("DNS_UPSTREAMS", self.dns_upstreams.clone()),
-            ("HOTSPOT_IFACES", self.hotspot_ifaces.clone()),
-            ("FAKE6", self.fake6.clone()),
-            ("FAKE6_RAW", self.fake6_raw.clone()),
-            ("FAKE6_BAD", self.fake6_bad.clone()),
-            ("FAKE6_ULA", FAKE6_ULA.to_string()),
-            ("FAKE6_DOC", FAKE6_DOC.to_string()),
-            ("RESERVED4", self.reserved4.clone()),
-            ("RESERVED6", self.reserved6.clone()),
-            ("IPT_MARKS", self.ipt_marks().to_string()),
-            ("RM", self.rm()),
-            ("CRM", self.crm()),
-            ("SELV", apps::SELV.to_string()),
-            ("IPT", IPT.to_string()),
-            ("IP6T", IP6T.to_string()),
-            ("DIR", Self::s(&self.p.dir)),
-            ("CONCORD_DIR", Self::s(&self.p.dir)),
-            ("RUN", Self::s(&self.p.run)),
-            ("SVC", Self::s(&self.p.svc)),
-            ("TOKEN_FILE", Self::s(&self.p.token)),
-            ("CONCORDD", Self::s(&self_exe(&self.p))),
-            ("KITED", Self::s(&self.kited())),
-            ("KRUN", Self::s(&self.krun())),
-            ("KPIN", Self::s(&self.p.kited_pin)),
-            ("UIDF", Self::s(&self.uidf())),
-            ("MODULES_DIR", Self::s(&self.p.modules_dir)),
-            ("SUPF", r("ebpf.pid")),
-            ("KSTOP", r("ebpf.stopping")),
-            ("KEV", r("kited.events")),
-            ("KLOG", r("kited.log")),
-            ("ERRF", r("last_error")),
-            ("KRC", r("kited.rc")),
-            ("FCF", r("ebpf.failclosed")),
-            ("IGN", r("ebpf.ignored")),
-            ("FEATF", r("ebpf.features")),
-            ("V6STF", r("ebpf.v6")),
-            ("V6FWD", r("ebpf.v6fwd")),
-            ("V6FAKE_ADDR", r("v6fake.addr")),
-            ("LEGACY", r("legacy_iptables.pending")),
-        ];
-        for (k, v) in set {
-            e.retain(|(x, _)| x != k);
-            e.push((k.to_string(), v));
-        }
-        e
-    }
-
-    /// Run functions of scripts/ebpf-rules.sh (`sh -c '. ebpf-rules.sh; FUNC ARGS'`, several
-    /// separated by ";" in `script`); the exit status of the last.
-    fn rules(&self, script: &str, args: &[&str]) -> i32 {
-        let _ = std::io::stdout().flush();
-        let mut c = Command::new("sh");
-        c.arg("-c")
-            .arg(format!("{PRELUDE}. \"$0\" || exit 1\n{script}"))
-            .arg(self.p.script("ebpf-rules.sh"))
-            .args(args)
-            .envs(self.rules_env())
-            .stdin(Stdio::null());
-        if self.quiet.get() {
-            c.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        c.status().map(code_of).unwrap_or(127)
-    }
-    fn rule(&self, func: &str, args: &[&str]) -> i32 {
-        self.rules(&format!("{func} \"$@\""), args)
-    }
-
     // ------------------------------------------------------------------ kited
     /// up / probe options, all from settings.ini (a string split into words, like the shell did)
     fn kited_args(&self) -> Vec<String> {
@@ -719,10 +625,10 @@ impl Eb {
         let _ = fs::remove_file(self.run("ebpf.features"));
         let _ = fs::remove_file(self.run("ebpf.v6"));
         self.write_uids(true);
-        if self.rule("aux_up", &[]) != 0 {
+        if !self.aux_up() {
             self.elog("ERROR: helper netfilter rules failed");
             let _ = fs::write(&errf, "eBPF 数据面：iptables 辅助规则失败\n");
-            self.rule("aux_down", &[]);
+            self.aux_down(false);
             return 1;
         }
         let _ = fs::remove_file(self.run("ebpf.stopping"));
@@ -788,7 +694,7 @@ impl Eb {
     pub fn down(&self) -> i32 {
         let _ = fs::write(self.run("ebpf.stopping"), "");
         if self.run("legacy_iptables.pending").is_file() {
-            self.rule("legacy_down", &[]);
+            self.legacy_down();
         }
         let mut was = self.krun().join("state.json").is_file();
         if let Some(s) = self.sup_pid() {
@@ -817,7 +723,7 @@ impl Eb {
             .collect();
             self.kited_logged(&a, true);
         }
-        self.rules("aux_down; del_chain \"$IPT\" filter OUTPUT CONCORD_EB_FC", &[]);
+        self.aux_down(true);
         for f in ["ebpf.pid", "kited.pid", "ebpf.ignored", "ebpf.failclosed", "ebpf.reset", "dataplane"] {
             let _ = fs::remove_file(self.run(f));
         }
@@ -837,7 +743,7 @@ impl Eb {
         let fm = self.d("FAIL_MODE", "open");
         let errf = self.run("last_error");
         if fm == "closed" {
-            self.rule("fc_set", &["all"]);
+            self.fc_set("all");
             let _ =
                 fs::write(&errf, format!("{why}；FAIL_MODE=closed：IPv4 出站已拦截（不会直连），请在面板重启内核\n"));
         } else {
@@ -903,18 +809,18 @@ impl Eb {
             self.elog(&format!("WARN: kited: not steered right now: {m}"));
             let _ = fs::write(&errf, format!("eBPF 数据面运行中：有网卡没有接管（kited 正在重试）：{m}\n"));
             if l.contains("\"lo\":false") {
-                self.rule("fc_set", &["all"]);
+                self.fc_set("all");
             } else {
-                self.rule("fc_set", &[&ev_field(l, "missing_ifaces")]);
+                self.fc_set(&ev_field(l, "missing_ifaces"));
             }
         } else if l.contains("\"event\":\"healthy\"") {
             self.elog("kited: every uplink steered again");
             if read_text(&errf).is_some_and(|t| t.lines().any(|x| x.starts_with("eBPF 数据面运行中"))) {
                 let _ = fs::remove_file(&errf);
             }
-            self.rule("fc_set", &[""]);
+            self.fc_set("");
         } else if l.contains("\"event\":\"feature\"") {
-            self.rule("on_feature", &[&ev_field(l, "name"), &ev_field(l, "state"), &ev_field(l, "message")]);
+            self.on_feature(&ev_field(l, "name"), &ev_field(l, "state"), &ev_field(l, "message"));
         } else if l.contains("\"event\":\"shared_error\"") {
             self.elog(&format!(
                 "WARN: kited: hotspot interface {} not taken: {}",
@@ -924,7 +830,7 @@ impl Eb {
         }
         // ready with nothing missing: lift the guard left from a restart
         if l.contains("\"event\":\"ready\"") && l.contains("\"missing\":[]") {
-            self.rule("fc_set", &[""]);
+            self.fc_set("");
         }
         trim_log(&self.run("kited.log"), 524288);
     }
@@ -1000,7 +906,7 @@ impl Eb {
             }
             // kited is gone: its IPv6 with it (fail fast again until the next kited reports it)
             if self.on("IPV6_TPROXY") {
-                self.rule("v6_off", &["kited exited"]);
+                self.v6_off("kited exited");
             }
             if first && !read_text(&kev).is_some_and(|t| t.contains("\"event\":\"ready\"")) {
                 // the first start failed: "up" reports it and takes everything down
@@ -1043,7 +949,7 @@ impl Eb {
                 ));
                 break;
             }
-            self.rule("fc_set", &["all"]);
+            self.fc_set("all");
             std::thread::sleep(Duration::from_secs(match n {
                 1 => 2,
                 2 => 5,
@@ -1199,7 +1105,6 @@ impl Eb {
 
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     let cmd = args.first().map(String::as_str).unwrap_or("");
-    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     let e = Eb::new(p);
     if e.reserved4.is_empty() || e.reserved6.is_empty() {
         eprintln!("concordd ebpf: reserved ranges missing (settings.def)");
@@ -1245,23 +1150,10 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             }
             0
         }
-        "legacy-down" => e.rule("legacy_down", &[]),
-        // (internal: the helpers scripts/ebpf-rules.sh calls back)
-        "log" => {
-            e.elog(arg(1));
+        "legacy-down" => {
+            e.legacy_down();
             0
         }
-        "ignored-add" => {
-            e.ign_add(arg(1));
-            0
-        }
-        "alive" => match alive(Path::new(arg(1)), arg(2)) {
-            Some(pid) => {
-                println!("{pid}");
-                0
-            }
-            None => 1,
-        },
         _ => {
             println!("{USAGE}");
             1

@@ -61,12 +61,11 @@ done
 # tests; lib.sh is gone)
 LT=$(mktemp -d "${TMPDIR:-/tmp}/static-lib.XXXXXX")
 # ---- scripts migrated into concordd are gone, and nothing on the device still calls them
-for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh; do
+for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh ebpf-rules.sh; do
   [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
-  # (customize.sh may name it once: it deletes the old copy on the device; ebpf-rules.sh's
-  # comments still say where its functions came from)
+  # (customize.sh may name it once: it deletes the old copy on the device)
   if grep -rnwF "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" 2>/dev/null \
-      | grep -v "customize.sh:.*rm -f .*scripts/$g" | grep -v '/files/scripts/ebpf-rules\.sh:[0-9]*:#' > "$LT/refs"; then
+      | grep -v "customize.sh:.*rm -f .*scripts/$g" > "$LT/refs"; then
     bad "$g still called: $(head -n 3 "$LT/refs")"
   else ok "$g: removed, no caller left (concordd does it)"; fi
 done

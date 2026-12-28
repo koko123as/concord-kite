@@ -4,7 +4,7 @@
 
 ## 硬约束
 
-- **不加回任何 iptables 数据面选项。** 数据面只有 eBPF（`bin/kited`）；`scripts/ebpf-rules.sh` 里的 eBPF 配套 ip / ip6tables 规则保留，不改其行为。
+- **不加回任何 iptables 数据面选项。** 数据面只有 eBPF（`bin/kited`）；concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则保留，不改其行为。
 - **不改 concord 核心。** 核心按 `tools/bins.lock` 固定版本下载并校验 sha256。
 - **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
 - **全部用 Rust，Shell 只剩模块管理器的四个入口。** 目标是仓库里的 Shell 只有 `customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`（各一两行，只调 `bin/concordd`）；迁进 concordd 的脚本直接删除，不留过渡薄壳，所有调用方（其他脚本、concordd、面板、文档、测试）改为直接调 concordd 子命令（终端用法写 `/data/adb/concord/bin/concordd <命令组> ...`）。新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐个搬走：先建立输入输出对照测试，再删旧实现。
