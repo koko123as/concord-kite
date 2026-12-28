@@ -154,7 +154,8 @@ fn static_checks() {
         if b == "concord" {
             let commit = lock_val("commit");
             c.check(
-                commit.len() == 40 && commit.bytes().all(|x| x.is_ascii_hexdigit())
+                commit.len() == 40
+                    && commit.bytes().all(|x| x.is_ascii_hexdigit())
                     && !lock.lines().any(|l| l.starts_with("concord|")),
                 "core.lock: concord pinned to an upstream commit (not a prebuilt download)",
                 "core.lock has no commit, or bins.lock still pins a prebuilt core",
