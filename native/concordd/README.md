@@ -22,7 +22,7 @@ time.
   (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); concord.sh calls it.
 - **module / core updates** (was `upgrade.sh`): `concordd update check|module|core [CHANNEL]`
   (`src/update.rs`); downloads through `bin/curl` (`src/fetch.rs`, the old vcurl rules), sha256 in
-  `src/sha256.rs`. The panel API calls it in-process; `scripts/upgrade.sh` only execs it.
+  `src/sha256.rs`. The panel API calls it in-process; the terminal runs `bin/concordd update` (no script).
 - **proxy-group icons** (was `fetchicon.sh`): `fetch::icon`, called in-process by `a=groupicon`.
 
 Dependencies (locked in Cargo.lock): `libc` (already used by kited) for kill / setsid / pidfd_open /

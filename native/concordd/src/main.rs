@@ -7,7 +7,7 @@
 //! shell keeps install, boot and the eBPF helper rules.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
-//!   - module / core updates: `concordd update check|module|core` (update.rs; replaces upgrade.sh)
+//!   - module / core updates: `concordd update check|module|core` (update.rs; upgrade.sh is gone)
 //!
 //! usage: concordd serve | start | stop | status | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)

@@ -265,7 +265,7 @@ export interface Resource {
   size: number;
   mtime: number;
 }
-/** upgrade.sh check: each part is {installed, latest, available} or {error, detail} */
+/** concordd update check: each part is {installed, latest, available} or {error, detail} */
 export interface UpdatePart {
   installed?: string;
   latest?: string;

@@ -35,6 +35,9 @@ wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null &
 "$B" start | grep -q 'panel running pid' && ok "start again: already running" || bad "second start"
 "$B" status | grep -q "running pid .* on 127.0.0.1:$WP" && ok "status" || bad "status"
 "$B" ctl ping | grep -q '^OK' && ok "ctl ping" || bad "ctl ping"
+# the terminal calls concordd update directly (scripts/upgrade.sh is gone): a bad channel is refused
+"$B" update core 'al pha' > "$T/up.out" 2>&1; rc=$?
+[ "$rc" = 2 ] && grep -q 'bad channel al pha' "$T/up.out" && ok "update: bad channel -> exit 2 with usage" || bad "update bad channel: rc=$rc $(cat "$T/up.out")"
 
 # ---- supervision
 r=$("$B" ctl core-start ""); case "$r" in "OK "*) ok "core-start: $r" ;; *) bad "core-start: $r" ;; esac

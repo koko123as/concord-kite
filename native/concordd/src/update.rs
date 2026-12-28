@@ -441,7 +441,7 @@ pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
     Ok(format!("核心已升级到 {}{}", ci.tag, if was { "，已重启" } else { "" }))
 }
 
-/// `concordd update check|module|core [auto|release|alpha]` (upgrade.sh forwards here): check prints
+/// `concordd update check|module|core [auto|release|alpha]` (run from the terminal; upgrade.sh is gone): check prints
 /// the JSON answer, the upgrades one line "OK message" / "ERROR message".
 pub fn main(lay: &Layout, args: &[String]) -> i32 {
     let ch = args.get(1).map(String::as_str).unwrap_or("");

@@ -72,9 +72,12 @@ b')" > "$LT/r.nl"
 [ "$(cat "$LT/r.tab")" = '"a\tb"' ] && ok "json_str: tab escaped" || bad "json_str tab: $(cat "$LT/r.tab")"
 [ "$(cat "$LT/r.plain")" = '"plain text"' ] && ok "json_str: plain string" || bad "json_str plain: $(cat "$LT/r.plain")"
 [ "$(cat "$LT/r.why")" = 'api.github.com：超时（连接 8 秒 / 总共 20 秒）（curl 28：Connection timed out after 8001 milliseconds）' ] && ok "curl_why: host, reason in words, curl's message" || bad "curl_why: $(cat "$LT/r.why")"
-# ---- upgrade.sh is only a forwarder: arguments, output and exit status are concordd update's
-printf '#!/bin/sh\nprintf "[%%s]" "$@"; echo\nexit 3\n' > "$LT/bin/concordd"; chmod 755 "$LT/bin/concordd"
-CONCORDD=$LT/bin/concordd sh "$REPO/files/scripts/upgrade.sh" core 'al pha' > "$LT/up.out" 2>&1; rc=$?
-[ "$(cat "$LT/up.out")" = "[update][core][al pha]" ] && [ "$rc" = 3 ] && ok "upgrade.sh: exec concordd update with the arguments as given" || bad "upgrade.sh: rc=$rc $(cat "$LT/up.out")"
+# ---- scripts migrated into concordd are gone, and nothing on the device still calls them
+for g in upgrade.sh fetchicon.sh; do
+  [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
+  if grep -rn "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" > "$LT/refs" 2>/dev/null; then
+    bad "$g still called: $(head -n 3 "$LT/refs")"
+  else ok "$g: removed, no caller left (concordd does it)"; fi
+done
 rm -rf "$LT"
 summary

@@ -17,6 +17,7 @@
 - 行为变化：检查更新接口总是返回 200，挂起或失败由每一行自己写明原因（原来整体挂起时是 504「检查更新超时」）；`upgrade.sh` 不再读 `DIR` / `MODDIR` 环境变量，改用 `CONCORD_DIR` / `CONCORD_MODULE_PROP`（与 concordd 一致），`bin/concordd` 缺失时由 Shell 直接报「not found」；非法渠道参数直接报错退出（退出码 2）。
 - 测试：面板端到端测试的假 GitHub 也提供模块 zip 与 `.sha256`、假 ksud 核对收到的是校验过的 zip，覆盖从检查到安装的完整链路；static 测试只核对 `upgrade.sh` 原样转发参数和退出码；daemon 测试覆盖检查失败写日志、升级失败的原因和锁释放。
 - 代理组图标下载并入 concordd（`fetch::icon`），删除 `scripts/fetchicon.sh`：面板 `a=groupicon` 不再起 Shell。规则不变：连接 5 秒、每次 10 秒、不重试、最大 1 MB；核心运行时先以 root 直连（经 TProxy 规则走核心），再以核心 gid 直连；整个请求不超过 `CONCORDD_LIMIT_ICON`（20 秒）。超过 1 MB 的文件现在由 curl `--max-filesize` 直接拒绝（curl 63，「文件超过大小上限」）。daemon 测试覆盖两条路径、大小上限和不留半截文件。
+- 删除 `scripts/upgrade.sh`（上一步只剩一行转发）：终端直接运行 `/data/adb/concord/bin/concordd update check|module|core`，用法和输出不变。今后迁进 concordd 的脚本直接删除，不留过渡薄壳；static 测试核对已删脚本在设备文件里没有调用者。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

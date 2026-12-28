@@ -6,7 +6,8 @@
 
 ```text
 面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API）
-终端 / action.sh / service.sh → scripts/*.sh 薄壳 → bin/concordd（命令组）
+终端 / 模块管理器入口（customize.sh、service.sh、action.sh、uninstall.sh） → bin/concordd（命令组）
+（迁移期间：仍未迁的 scripts/*.sh → bin/concordd）
 concordd → bin/kited（eBPF 数据面，JSON 事件）
 concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
@@ -18,20 +19,20 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## 迁移状态（Shell → Rust）
 
-目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：能用 Rust 的都用 Rust，Shell 只负责定位并 exec 二进制（薄壳不留逻辑：`exec "${CONCORDD:-/data/adb/concord/bin/concordd}" <命令组> "$@"`），`scripts/` 不承载运行时业务。当前进度：
+目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：全部用 Rust：最终 Shell 只剩模块管理器的四个入口（`customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`，各一两行只调 `bin/concordd`）；迁完的脚本直接删除、不留过渡薄壳，调用方改为直接调 concordd 子命令。当前进度：
 
 | 领域 | 现在 | 目标 |
 |---|---|---|
 | 配置生成 | `concordd gen`（`gen.rs` / `yaml.rs` / `json.rs`） | 已完成 |
 | 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
-| 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`scripts/upgrade.sh` 只 exec | 已完成 |
+| 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`upgrade.sh` 已删，终端直接调 `bin/concordd update` | 已完成 |
 | 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
 | 订阅管理 | `scripts/profiles.sh` | `profile` 模块（下载降权、限大小与时间） |
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 / Geo | `scripts/settings.sh`、`geo.sh` | `settings` / `geo` 模块 |
 | 公共 Shell 函数 | `scripts/lib.sh` | 只剩薄壳仍需要的部分 |
 
-不迁：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口）、`ebpf-rules.sh`、覆写脚本的 QuickJS、面板、核心。
+保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
 ## 文件布局
 
@@ -82,7 +83,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## 模块 / 核心升级（`concordd update check|module|core [auto|release|alpha]`）
 
-- 面板 `a=update` 在进程内调用 `update.rs`，终端经 `scripts/upgrade.sh`（只 exec）调用；输出：check 为 JSON `{"module":{…},"core":{…}}`，每部分是 `{installed, latest, available}` 或 `{error, detail}`；升级为一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1）。
+- 面板 `a=update` 在进程内调用 `update.rs`，终端直接运行 `bin/concordd update`；输出：check 为 JSON `{"module":{…},"core":{…}}`，每部分是 `{installed, latest, available}` 或 `{error, detail}`；升级为一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1）。
 - check：两部分并行，每次连接 8 秒、每部分 20 秒（`CHECK_CT` / `CHECK_MT`）、不重试，整体不超过 `CONCORDD_LIMIT_CHECK`；不拿状态锁；接口总是 200，失败写 `service.log`（`upgrade: check failed: …`）。
 - 代理组图标（`a=groupicon`）也经 `fetch::icon`：5 / 10 秒、不重试、最大 1 MB，核心运行时先 root 直连（走核心）再以核心 gid 直连，缓存在 `run/groupicons`。
 - 下载一律经 `fetch.rs` 调 `bin/curl`（gidrun、CA、DoH 回退、`curl_why` 文案、统一 deadline）；经核心时用 `-x 127.0.0.1:PROBE_PORT`，凭据写 0600 的 `-K` 文件，不上命令行。
@@ -96,7 +97,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## Shell 约定
 
-- 薄壳只做参数转发（`exec concordd <命令组> "$@"`），不留判断、默认值推导或兜底文案；必须留在 Shell 的逻辑在脚本里写明原因。
+- 迁完的脚本直接删除，不留转发薄壳；`tests/static.sh` 核对已删脚本在设备文件里没有调用者。模块管理器入口只调 `bin/concordd`，不留判断、默认值推导或兜底文案。
 
 - 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。所有 Shell 测试在 dash、mksh、busybox sh 下都要通过。
 - Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。
