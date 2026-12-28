@@ -1,17 +1,60 @@
-//! The data plane (`concordd ebpf` / `concordd apps`, eBPF only since r8-fix29) against golden
-//! output recorded from the old ebpf.sh / ebpf-sup.sh / ebpf-diag.sh / apps.sh, plus targeted
-//! checks. No device and no root: iptables, ip, tc, pidof and bin/kited are played by the
-//! multi-call stub (common/stub.rs: symlinks named like the programs) that records what they were
-//! asked to do and answers like the shell stubs the goldens were recorded with. (Was
+//! The data plane's concordd side against golden output plus targeted checks: the helper netfilter
+//! rules (`concordd service rules up|down`, rules.rs, recorded from the old ebpf-rules.sh), the
+//! core's `GET /ebpf` that `up`, `concordd ebpf status|diag` and the daemon read (the eBPF data
+//! plane runs inside the concord core since the two-process change; kited and `concordd ebpf run`
+//! are gone), and what concordd rebuilds from that status (FAIL_MODE=closed guard, last_error,
+//! feature fallbacks; was driven by kited's JSON events). No device and no root: iptables, ip, tc
+//! and pidof are played by the multi-call stub (common/stub.rs: symlinks named like the programs)
+//! that records what they were asked to do; the core's controller is a stand-in that answers
+//! `GET /ebpf` with $T/ebpf.json (404 without it, no answer with $T/ctl.off). (Was
 //! tests/dataplane.sh.)
-//! The helper netfilter rules (rules.rs, was scripts/ebpf-rules.sh) are covered branch by branch:
-//! STUB_NOISE=1 makes every stub print a line on stdout and stderr (shows which output each caller
-//! drops), STUB_FAIL=ERE makes matching calls fail. UPDATE_GOLDEN=1 rewrites the golden file;
-//! GOLDEN_ONLY=1 stops after the golden comparison.
+//! The helper rules are covered branch by branch: STUB_NOISE=1 makes every stub print a line on
+//! stdout and stderr (shows which output each caller drops), STUB_FAIL=ERE makes matching calls
+//! fail. UPDATE_GOLDEN=1 rewrites the golden file; GOLDEN_ONLY=1 stops after the golden comparison.
 mod common;
 use common::*;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// core-ebpf's `Status` as `GET /ebpf` serves it: running, lo hooked or not, the unsteered
+/// interfaces (a JSON object ifname -> error), the features (a JSON object name -> state line)
+/// and the last error (JSON: null or a string).
+fn status(running: bool, lo: bool, missing: &str, features: &str, last_error: &str) -> String {
+    let attached = if running {
+        let mut a =
+            String::from(r#"{"ifname":"wlan0","ifindex":26,"hook":"egress","prog":"kited_egress_eth","prio":1}"#);
+        if lo {
+            a.push_str(r#",{"ifname":"lo","ifindex":1,"hook":"ingress","prog":"kited_lo_ingress","prio":1}"#);
+        }
+        a
+    } else {
+        String::new()
+    };
+    let healthy = running && lo && missing == "{}";
+    format!(
+        concat!(
+            r#"{{"running":{},"healthy":{},"missing":{},"lo_attached":{},"attached":[{}],"features":{},"#,
+            r#""default_network":"wlan0","counters":{{"steered_tcp":12,"bypass_mark":3}},"v6_active":false,"#,
+            r#""reattached":0,"generation":1,"started_at":1767000000,"last_error":{},"config":{{"enable":true}},"#,
+            r#""events":[{{"time":1767000000,"event":"ready","pid":7}},{{"time":1767000001,"event":"healthy"}}]}}"#
+        ),
+        running,
+        healthy,
+        missing,
+        lo && running,
+        attached,
+        features,
+        last_error
+    )
+}
+
+fn ok_status() -> String {
+    status(true, true, "{}", "{}", "null")
+}
+
+fn with_features(f: &str) -> String {
+    status(true, true, "{}", f, "null")
+}
 
 struct Dp {
     t: PathBuf,
@@ -20,7 +63,6 @@ struct Dp {
     ctlp: u16,
     env: Vec<(String, String)>,
     result: String,
-    gq: u32,
 }
 
 impl Dp {
@@ -40,7 +82,7 @@ impl Dp {
         let (t, d) = (self.t.clone(), self.d.clone());
         rm(&d);
         rm(t.join("bin"));
-        for f in ["calls", "kited.starts", "kited.up.pid"] {
+        for f in ["calls", "ctl.log", "ctl.off"] {
             rm(t.join(f));
         }
         for s in ["scripts", "bin", "run"] {
@@ -49,6 +91,7 @@ impl Dp {
         mkdirs(t.join("bin"));
         mkdirs(t.join("modules"));
         write(self.calls(), "");
+        write(t.join("ctl.log"), "");
         let repo = repo();
         copy(repo.join("files/scripts/settings.def"), d.join("scripts/settings.def"));
         // the reserved ranges come from bin/concordd settings list (the old ebpf.sh called it too)
@@ -62,12 +105,12 @@ impl Dp {
         mkdirs(t.join("user/10/com.b"));
         let ini = d.join("settings.ini");
         copy(repo.join("files/settings.ini"), &ini);
-        // nothing answers on the controller port (the network-change reset reports "no answer")
+        // the core's controller: the stand-in on this port (GET /ebpf -> $T/ebpf.json)
         sed_key(&ini, "CONTROLLER_PORT", &self.ctlp.to_string());
         write(d.join("run/gid_ok"), "1\n");
-        // kited: probe -> $KITED_PROBE_RC, up -> ready (or $KITED_UP_RC; first start: kited.events.in,
-        // then exit $KITED_EXIT_AFTER), down -> stop "up"
-        stub(d.join("bin/kited"));
+        write(d.join("token"), "tok-dp-7\n");
+        // the core's data plane: running, every uplink and lo steered, no feature events
+        self.core(Some(&ok_status()));
         mkdirs(t.join("chains"));
         // iptables / ip6tables: -N / -X / -S CHAIN keep chains/, "-S" prints <name>.S, -D fails;
         // ip: ip.out.<args> canned answers, ip4.rules / ip6.rules / route.<table>, rule / route
@@ -87,7 +130,7 @@ impl Dp {
                 rm(e.path());
             }
         }
-        for f in ["kited.events.in", "iptables.S", "ip6tables.S", "ip4.rules", "ip6.rules"] {
+        for f in ["iptables.S", "ip6tables.S", "ip4.rules", "ip6.rules"] {
             rm(t.join(f));
         }
         let p = |s: &str| t.join(s).display().to_string();
@@ -95,13 +138,12 @@ impl Dp {
         let ds = d.display().to_string();
         self.env = vec![
             ("PATH".into(), path),
-            // where the stubs record calls and find canned answers (bin/kited is in the data dir)
+            // where the stubs record calls and find canned answers
             ("STUB_DIR".into(), self.ts.clone()),
             ("TZ".into(), "UTC0".into()),
             ("DIR".into(), ds.clone()),
             ("MODULES_DIR".into(), p("modules")),
             ("PIDOF_RUNNING".into(), String::new()),
-            ("KITED_PIN_DIR".into(), p("pin")),
             ("PKG_LIST".into(), p("packages.list")),
             ("USER_DIR".into(), p("user")),
             ("CONCORD_DIR".into(), ds),
@@ -109,23 +151,32 @@ impl Dp {
             ("CONCORD_KITED_PIN_DIR".into(), p("pin")),
             ("CONCORD_PKG_LIST".into(), p("packages.list")),
             ("CONCORD_USER_DIR".into(), p("user")),
+            // how long "up" waits for the core's data plane (15 s on the phone)
+            ("CONCORD_EBPF_WAIT".into(), "2".into()),
         ];
     }
     fn ini(&self, k: &str, v: &str) {
         set_ini(&self.d.join("settings.ini"), k, v);
     }
-    fn ebpf_cmd(&self, args: &[&str]) -> Command {
+    /// what the core's GET /ebpf answers: this body (200), or 404 (None)
+    fn core(&self, body: Option<&str>) {
+        match body {
+            Some(b) => write(self.tj("ebpf.json"), b),
+            None => rm(self.tj("ebpf.json")),
+        }
+    }
+    /// `concordd service rules up|down` (the helper rules), `concordd ebpf ...` for anything else
+    fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(self.d.join("bin/concordd"));
-        c.arg("ebpf").args(args);
-        for k in [
-            "CONCORD_CALLER",
-            "CONCORD_LOCKED",
-            "KITED_PROBE_RC",
-            "KITED_UP_RC",
-            "KITED_EXIT_AFTER",
-            "STUB_NOISE",
-            "STUB_FAIL",
-        ] {
+        match args.first() {
+            Some(&"up") | Some(&"down") | Some(&"rules") => {
+                c.args(["service", "rules"]).args(args.iter().filter(|a| **a != "rules"));
+            }
+            _ => {
+                c.arg("ebpf").args(args);
+            }
+        }
+        for k in ["CONCORD_CALLER", "CONCORD_LOCKED", "STUB_NOISE", "STUB_FAIL"] {
             c.env_remove(k);
         }
         for (k, v) in &self.env {
@@ -134,7 +185,7 @@ impl Dp {
         c
     }
     fn ebpf(&self, args: &[&str]) -> Out {
-        run(&mut self.ebpf_cmd(args))
+        run(&mut self.cmd(args))
     }
     /// dp: run, output (stdout + stderr) in $T/out; true on success
     fn dp(&self, args: &[&str]) -> bool {
@@ -142,8 +193,18 @@ impl Dp {
         write(self.tj("out"), o.both());
         o.rc == 0
     }
-    fn events(&self, ev: &[&str]) {
-        write(self.tj("kited.events.in"), ev.iter().map(|e| format!("{e}\n")).collect::<String>());
+    /// `concordd serve` (no supervisor, no updater; the eBPF watcher every 100 ms), until dropped
+    fn serve(&self) -> Serve {
+        let wp = free_port();
+        self.ini("WEB_PORT", &wp.to_string());
+        let mut c = Command::new(self.d.join("bin/concordd"));
+        c.arg("serve");
+        for (k, v) in &self.env {
+            c.env(k, v);
+        }
+        c.env("CONCORD_NO_SUPERVISE", "1").env("CONCORD_EBPF_POLL_MS", "100");
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        Serve(Bg::spawn(&mut c))
     }
     fn gnorm(&self, s: &str) -> String {
         let r = |p: &str| Regex::new(p).unwrap();
@@ -154,45 +215,18 @@ impl Dp {
             l = r(r#""pid":[0-9]+"#).replace_all(&l, "\"pid\":<N>").into_owned();
             l = r(r"^\[[0-9-]* [0-9:]*\]").replace(&l, "[<time>]").into_owned();
             l = r(r"; parents: .*").replace(&l, "; parents: <p>").into_owned();
-            l = r(r"\] ebpf\.sh ([a-z-]*): by ").replace(&l, "] <ebpf> $1: by ").into_owned();
-            l = r(r"\] concordd ebpf ([a-z-]*): by ").replace(&l, "] <ebpf> $1: by ").into_owned();
-            l = r(r"^usage: [^ ]*ebpf\.sh ").replace(&l, "usage: <ebpf> ").into_owned();
-            l = r(r"^usage: concordd ebpf ").replace(&l, "usage: <ebpf> ").into_owned();
+            l = r(r"\] concordd service rules ([a-z-]*): by ").replace(&l, "] <rules> $1: by ").into_owned();
             l = r(&format!(r":{}\b", self.ctlp)).replace_all(&l, ":<CTL>").into_owned();
             out.push_str(&l);
             out.push('\n');
         }
         out
     }
-    fn fsize(&self) -> u64 {
-        ["calls", "data/run/service.log", "data/run/kited.events"]
-            .iter()
-            .map(|f| std::fs::metadata(self.t.join(f)).map(|m| m.len()).unwrap_or(0))
-            .sum()
-    }
-    /// wait until nothing writes the call log, service.log or the event file for GQ tenths of a
-    /// second (at most 15 s)
-    fn settle(&self) {
-        let mut s = self.fsize();
-        let (mut q, mut i) = (0, 0);
-        while q < self.gq && i < 150 {
-            sleep(0.1);
-            let z = self.fsize();
-            if z == s {
-                q += 1;
-            } else {
-                q = 0;
-                s = z;
-            }
-            i += 1;
-        }
-    }
     fn gcase(&mut self, name: &str, args: &[&str]) {
         let log = self.d.join("run/service.log");
         let l0 = read(&log).lines().count();
         write(self.calls(), "");
         let o = self.ebpf(args);
-        self.settle();
         let mut r = format!("== {name} (exit {})\n", o.rc);
         for l in self.gnorm(&o.out).lines() {
             r.push_str(&format!("out: {l}\n"));
@@ -202,13 +236,7 @@ impl Dp {
         }
         if log.is_file() {
             let new: String = read(&log).lines().skip(l0).map(|l| format!("{l}\n")).collect();
-            let mut lines: Vec<String> = self.gnorm(&new).lines().map(String::from).collect();
-            // (cases with kited events sort their log lines: the supervisor and "up" write them
-            // concurrently; sort(1) in the C locale)
-            if self.tj("kited.events.in").is_file() {
-                lines.sort();
-            }
-            for l in lines {
+            for l in self.gnorm(&new).lines() {
                 r.push_str(&format!("log: {l}\n"));
             }
         }
@@ -223,12 +251,10 @@ impl Dp {
             "ebpf.v6",
             "ebpf.v6fwd",
             "ebpf.failclosed",
+            "ebpf.stale",
             "ebpf.share",
             "v6tproxy",
             "v6fake.addr",
-            "kited.rc",
-            "kited.events",
-            "ebpf.probe.json",
             "kited/uids",
             "legacy_iptables.pending",
         ] {
@@ -248,20 +274,44 @@ impl Dp {
     }
 }
 
+/// a `concordd serve` that is stopped when dropped
+struct Serve(Bg);
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        kill(self.0.pid(), "TERM");
+        let _ = self.0.wait();
+    }
+}
+
+/// The core's controller (a stand-in): `GET /ebpf` answers $T/ebpf.json (404 when it is not
+/// there), nothing at all while $T/ctl.off exists; every request is logged to $T/ctl.log with its
+/// Authorization header.
+fn controller(port: u16, t: PathBuf) -> http::Server {
+    http::serve_until_drop(port, move |mut s| {
+        if t.join("ctl.off").exists() {
+            return;
+        }
+        let Some(r) = http::read_request(&mut s) else { return };
+        let auth = r.header("Authorization").unwrap_or("None").to_string();
+        append(t.join("ctl.log"), format!("{} {} auth={auth}\n", r.method, r.target));
+        match (r.method.as_str(), r.path(), std::fs::read(t.join("ebpf.json"))) {
+            ("GET", "/ebpf", Ok(b)) => {
+                http::respond(&mut s, "HTTP/1.1", 200, &[("Content-Type", "application/json")], &b)
+            }
+            _ => http::respond(&mut s, "HTTP/1.1", 404, &[], b"not found"),
+        }
+    })
+}
+
 #[test]
 fn dataplane() {
     let mut c = Checks::new("dataplane");
     let tmp = Tmp::new("dp");
     let t = tmp.path().to_path_buf();
-    let mut g = Dp {
-        t: t.clone(),
-        ts: tmp.s(),
-        d: t.join("data"),
-        ctlp: free_port(),
-        env: vec![],
-        result: String::new(),
-        gq: 6,
-    };
+    let mut g =
+        Dp { t: t.clone(), ts: tmp.s(), d: t.join("data"), ctlp: free_port(), env: vec![], result: String::new() };
+    let _ctl = controller(g.ctlp, t.clone());
     let repo = repo();
     let src = |f: &str| repo.join("native/concordd/src").join(f);
     let calls = g.calls();
@@ -270,28 +320,42 @@ fn dataplane() {
     let le = d.join("run/last_error");
     let ign = d.join("run/ebpf.ignored");
     let out = t.join("out");
+    let ctl_log = t.join("ctl.log");
+    let feats = d.join("run/ebpf.features");
+    let fcf = d.join("run/ebpf.failclosed");
 
     // ---------------------------------------------------------------- golden
     g.setup();
-    g.gcase("check (defaults)", &["check"]);
-    g.gcase("ignored (defaults)", &["ignored"]);
-    g.gcase("status (stopped)", &["status"]);
+    g.gcase("status (helper rules down)", &["status"]);
     g.gcase("down (nothing running)", &["down"]);
-    g.gcase("bad command", &["nope"]);
-    g.gcase("no command", &[]);
+    g.gcase("rules: bad command", &["rules", "nope"]);
+    g.gcase("rules: no command", &["rules"]);
+    g.gcase("ebpf: bad command (only status / diag left)", &["up-old"]);
+    g.gcase("ebpf: no command", &[]);
+    write(t.join("ctl.off"), "");
+    g.gcase("status (core not answering)", &["status"]);
+    g.gcase("up (core not answering)", &["up"]);
+    rm(t.join("ctl.off"));
     g.setup();
-    g.setenv("KITED_PROBE_RC", Some("4"));
-    g.gcase("check (probe fails)", &["check"]);
-    g.gcase("up (probe fails)", &["up"]);
-    g.setenv("KITED_PROBE_RC", None);
+    g.core(None);
+    g.gcase("status (core without eBPF hooks: 404)", &["status"]);
+    g.gcase("up (core without eBPF hooks: 404)", &["up"]);
+    g.setup();
+    g.core(Some(&status(
+        false,
+        false,
+        "{}",
+        "{}",
+        "\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"",
+    )));
+    g.gcase("up (the core's data plane failed to start)", &["up"]);
     g.setup();
     for m in ["netproxy", "box_for_root", "box4magisk"] {
         mkdirs(t.join("modules").join(m));
     }
     write(t.join("modules/box4magisk/disable"), "");
     g.setenv("PIDOF_RUNNING", Some("netproxyd mihomo"));
-    g.gcase("check (NetProxy and box running)", &["check"]);
-    g.gcase("up (NetProxy running)", &["up"]);
+    g.gcase("up (NetProxy and box running)", &["up"]);
     g.setenv("PIDOF_RUNNING", Some(""));
     g.setup();
     write(
@@ -308,25 +372,19 @@ fn dataplane() {
     write(t.join("route.wlan0"), "default via 192.168.1.1 dev wlan0\n");
     write(t.join("route.100"), "local default dev lo scope host\n");
     write(t.join("route.101"), "local ::/0 dev lo metric 1024\n");
-    g.gcase("check (foreign TPROXY rules and TProxy routing)", &["check"]);
+    g.gcase("up (foreign TPROXY rules and TProxy routing)", &["up"]);
     g.setup();
     g.ini("EBPF_STEER_MARK", "0x4000000");
-    g.gcase("check (steer mark overlaps)", &["check"]);
+    g.gcase("up (steer mark overlaps)", &["up"]);
     g.setup();
     g.ini("EBPF_STEER_MARK", "0");
-    g.gcase("check (steer mark 0)", &["check"]);
-    g.setup();
-    rm(d.join("bin/kited"));
-    g.gcase("check (no kited)", &["check"]);
-    g.gcase("up (no kited)", &["up"]);
-    g.gcase("status (no kited)", &["status"]);
-    g.gcase("down (no kited)", &["down"]);
+    g.gcase("up (steer mark 0)", &["up"]);
     g.setup();
     g.ini("IPV6_FAKE", "1");
     g.ini("IPV6_TPROXY", "0");
     g.ini("FAKE6_PREFER", "bogus");
     g.ini("FAKE6", "2408:8207::5");
-    g.gcase("ignored (fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6)", &["ignored"]);
+    g.gup("fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6");
 
     // happy path: DNS hijack, hotspot, BLOCK_IPV6, proxy-mode per-app list (two users)
     g.setup();
@@ -341,44 +399,36 @@ fn dataplane() {
     g.gcase("up again while running", &["up"]);
     g.gcase("down again", &["down"]);
     g.gcase("down when stopped", &["down"]);
-    // bypass list, FAIL_MODE=closed: stale -> per-uplink guard, healthy -> removed, netchange ->
-    // reset
+    // bypass list, FAIL_MODE=closed: two uplinks without their filter -> per-uplink guard
     g.setup();
     g.ini("DNS_HIJACK", "1");
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.a com.b com.gone\"");
     g.ini("FAIL_MODE", "closed");
-    g.events(&[
-        r#"{"event":"stale","lo":true,"message":"wlan0: x","missing":[{"ifname":"wlan0"}],"missing_ifaces":"wlan0 rmnet_data0"}"#,
-        r#"{"event":"healthy"}"#,
-        r#"{"event":"netchange","from":"a","to":"b"}"#,
-    ]);
-    g.gq = 16;
-    g.gcase("bypass apps, fail closed, stale / healthy / netchange: up", &["up"]);
-    g.gq = 6;
-    g.gcase("bypass apps, fail closed: status", &["status"]);
-    g.gcase("bypass apps, fail closed: down", &["down"]);
+    g.core(Some(&status(
+        true,
+        true,
+        r#"{"wlan0":"x","rmnet_data0":"attach failed"}"#,
+        "{}",
+        "\"wlan0: x; rmnet_data0: attach failed\"",
+    )));
+    g.gup("bypass apps, fail closed, two uplinks not steered");
+    // lo not hooked: everything blocked; a hotspot downstream without its filter is no uplink
     g.setup();
     g.ini("FAIL_MODE", "closed");
     g.ini("APP_MODE", "proxy");
     g.ini("PROXY_PACKAGES", "\"com.b\"");
-    g.events(&[
-        r#"{"event":"stale","lo":false,"message":"lo: gone","missing":[],"missing_ifaces":""}"#,
-        r#"{"event":"shared_error","ifname":"ap0","message":"no clsact"}"#,
-        r#"{"event":"ready","ifaces":["wlan0"],"missing":[],"pid":1}"#,
-    ]);
-    g.gup("stale lo, proxy apps, fail closed");
-    // IPv6: kited's IPv6 and fake IPv6 active, BLOCK_IPV6=0, bypass and proxy lists
+    g.ini("PROXY_HOTSPOT", "1");
+    g.core(Some(&status(true, false, r#"{"ap0":"no clsact"}"#, "{}", "null")));
+    g.gup("lo not hooked, hotspot downstream missing, proxy apps, fail closed");
+    // IPv6: the core's IPv6 and fake IPv6 active, BLOCK_IPV6=0, bypass and proxy lists
     g.setup();
     g.ini("BLOCK_IPV6", "0");
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.a com.b\"");
-    g.events(&[
-        r#"{"event":"feature","name":"fake6","state":"active","message":"tables 1020"}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-    ]);
+    g.core(Some(&with_features(r#"{"fake6":"active: tables 1020","v6":"active"}"#)));
     g.gup("IPv6 + fake IPv6 active, bypass apps");
     g.setup();
     g.ini("IPV6_TPROXY", "1");
@@ -386,44 +436,27 @@ fn dataplane() {
     g.ini("FAKE6_PREFER", "ipv6");
     g.ini("APP_MODE", "proxy");
     g.ini("PROXY_PACKAGES", "\"com.a com.b\"");
-    g.events(&[
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"fake6","state":"inactive","message":"no route"}"#,
-        r#"{"event":"feature","name":"v6","state":"inactive","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"off","message":"x"}"#,
-    ]);
-    g.gup("IPv6 on / off, fake IPv6 documentation prefix, proxy apps");
+    g.core(Some(&with_features(r#"{"v6":"off: x","fake6":"inactive: no route"}"#)));
+    g.gup("IPv6 off, fake IPv6 inactive, documentation prefix, proxy apps");
     g.setup();
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
     g.ini("FAKE6", "fd12:3456::1");
-    g.events(&[
-        r#"{"event":"feature","name":"v6","state":"failed","message":"verifier rejected kited_lo_ingress6: x"}"#,
-        r#"{"event":"feature","name":"fake6","state":"failed","message":"cannot create the dummy link concord6"}"#,
-        r#"{"event":"feature","name":"shared6","state":"failed","message":"verifier rejected kited_dn_eth6"}"#,
-    ]);
+    g.core(Some(&with_features(r#"{"v6":"failed: verifier rejected kited_lo_ingress6: x","fake6":"failed: cannot create the dummy link concord6","shared6":"failed: verifier rejected kited_dn_eth6"}"#)));
     g.gup("IPv6 / fake IPv6 / hotspot IPv6 rejected");
     g.setup();
     g.ini("IPV6_TPROXY", "0");
     g.ini("IPV6_FAKE", "0");
-    g.events(&[
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-    ]);
-    g.gup("IPv6 events while IPv6 is off");
+    g.core(Some(&with_features(r#"{"v6":"active","fake6":"active"}"#)));
+    g.gup("IPv6 features while IPv6 is off");
     // FAKE6_PREFER changed while running: the old address's hook goes
     g.setup();
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
     g.ini("FAKE6_PREFER", "ipv6");
-    g.events(&[
-        r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-    ]);
+    g.core(Some(&with_features(r#"{"fake6":"active","v6":"active"}"#)));
     g.gcase("fake IPv6 switch: up (ipv6)", &["up"]);
     g.ini("FAKE6_PREFER", "ipv4");
-    rm(t.join("kited.starts"));
     g.gcase("fake IPv6 switch: up (ipv4)", &["up"]);
     write(d.join("run/v6fake.addr"), "fd99::7\n");
     g.gcase("fake IPv6 switch: down", &["down"]);
@@ -432,65 +465,21 @@ fn dataplane() {
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.a com.b\"");
     g.ini("PROXY_HOTSPOT", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"uid","state":"failed","message":"verifier rejected kited_egress_eth_u"}"#,
-        r#"{"event":"feature","name":"shared","state":"failed","message":"verifier rejected kited_dn_eth"}"#,
-    ]);
+    g.core(Some(&with_features(
+        r#"{"uid":"failed: verifier rejected kited_egress_eth_u","shared":"failed: verifier rejected kited_dn_eth"}"#,
+    )));
     g.gup("per-app / hotspot rejected, bypass apps");
     g.setup();
     g.ini("APP_MODE", "proxy");
     g.ini("PROXY_PACKAGES", "\"com.b\"");
     g.ini("PROXY_HOTSPOT", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}"#,
-        r#"{"event":"feature","name":"uid","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"shared","state":"active","message":""}"#,
-    ]);
-    g.gup("per-app rejected then active, proxy apps");
-    // supervisor: crash after ready (restart), exit 9, give up (exit 4 closed / exit 6 open)
-    let starts = t.join("kited.starts");
+    g.core(Some(&with_features(r#"{"uid":"active","shared":"active"}"#)));
+    g.gup("per-app and hotspot active, proxy apps");
+    // the core refuses at the start: no permission, with DNS hijack (the helper rules go again)
     g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("1"));
-    g.gcase("crash after ready: up", &["up"]);
-    wait_for(&starts, 60, "2");
-    sleep(0.5);
-    g.settle();
-    g.gcase("crash after ready: status", &["status"]);
-    g.gcase("crash after ready: down", &["down"]);
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("9"));
-    g.ini("IPV6_TPROXY", "1");
-    g.gcase("exit 9: up", &["up"]);
-    wait_for(&starts, 40, "2");
-    sleep(0.5);
-    g.settle();
-    g.gcase("exit 9: down", &["down"]);
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("4"));
-    g.ini("FAIL_MODE", "closed");
-    g.ini("APP_MODE", "bypass");
-    g.ini("BYPASS_PACKAGES", "\"com.a\"");
-    g.gcase("give up (exit 4, fail closed): up", &["up"]);
-    wait_for(&le, 40, "FAIL_MODE=closed");
-    g.settle();
-    g.gcase("give up (exit 4, fail closed): status", &["status"]);
-    g.gcase("give up (exit 4, fail closed): down", &["down"]);
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("6"));
-    g.gcase("give up (exit 6, open): up", &["up"]);
-    wait_for(&le, 40, "直连");
-    g.settle();
-    g.gcase("give up (exit 6, open): down", &["down"]);
-    g.setenv("KITED_EXIT_AFTER", None);
-    // kited refuses at the first start
-    g.setup();
-    g.setenv("KITED_UP_RC", Some("8"));
-    g.gcase("kited conflict (exit 8): up", &["up"]);
-    g.setup();
-    g.setenv("KITED_UP_RC", Some("6"));
     g.ini("DNS_HIJACK", "1");
-    g.gcase("kited no permission (exit 6): up", &["up"]);
-    g.setenv("KITED_UP_RC", None);
+    g.core(Some(&status(false, false, "{}", "{}", "\"permission denied: loading kited_lo_ingress (SELinux?)\"")));
+    g.gcase("the core's data plane: no permission: up", &["up"]);
     // upgrade from the iptables data plane: the leftovers, once
     g.setup();
     write(d.join("run/v6fake.pid"), "999999999\n");
@@ -507,7 +496,8 @@ fn dataplane() {
     g.setup();
     g.ini("FAKE6", "fd77::1");
     write(d.join("run/ebpf.share"), "1\n");
-    g.gcase("legacy-down (own FAKE6, hotspot fallback on)", &["legacy-down"]);
+    write(d.join("run/legacy_iptables.pending"), format!("{}\n", now()));
+    g.gcase("legacy clean-up on down (own FAKE6, hotspot fallback on)", &["down"]);
     // diag: the network view (canned ip / tc answers)
     g.setup();
     g.ini("APP_MODE", "proxy");
@@ -548,14 +538,20 @@ fn dataplane() {
         "filter protocol all pref 1 bpf chain 0 handle 0x1 kited_dn_eth direct-action\n",
     );
     write(d.join("run/kited/uids"), "10123\n10200\n");
-    write(d.join("run/kited.events"), "{\"event\":\"ready\",\"pid\":7}\n{\"event\":\"healthy\"}\n");
-    write(d.join("run/kited.log"), "kited line 1\nkited line 2\n");
+    write(d.join("run/concord.log"), "[INFO] core started\n[ERROR] ebpf (8): tc priority 1 is used\n[INFO] ebpf: default network changed (a -> b): resetting the network\n");
     write(d.join("run/ebpf.failclosed"), "wlan0\n");
     write(d.join("run/ebpf.features"), "v6=active\n");
     write(&ign, "一条\n");
     write(d.join("run/dataplane"), "ebpf\n");
+    g.core(Some(&status(
+        true,
+        true,
+        r#"{"rmnet_data0":"attach failed: EBUSY"}"#,
+        r#"{"uid":"active","v6":"inactive: the core does not listen on [::]:7893 (TCP)"}"#,
+        "\"rmnet_data0: attach failed: EBUSY\"",
+    )));
     g.gcase("diag", &["diag"]);
-    g.gcase("status (state files, no supervisor)", &["status"]);
+    g.gcase("status (state files, an uplink not steered)", &["status"]);
 
     // ---- the helper netfilter rules (were scripts/ebpf-rules.sh), every branch; recorded from
     // it: STUB_NOISE shows which output of each command is dropped, STUB_FAIL makes commands fail
@@ -567,7 +563,8 @@ fn dataplane() {
     g.ini("PROXY_PACKAGES", "\"com.a com.b\"");
     g.setenv("STUB_NOISE", Some("1"));
     g.gup("rules, noise: proxy apps + DNS + hotspot + IPv6 fail-fast");
-    g.gcase("rules, noise: legacy-down", &["legacy-down"]);
+    write(d.join("run/legacy_iptables.pending"), format!("{}\n", now()));
+    g.gcase("rules, noise: legacy clean-up on down", &["down"]);
     g.setenv("STUB_NOISE", None);
     g.setup();
     g.ini("APP_MODE", "bypass");
@@ -576,16 +573,10 @@ fn dataplane() {
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
     g.setenv("STUB_FAIL", Some("TPROXY --on-port"));
-    g.events(&[
-        r#"{"event":"feature","name":"uid","state":"failed","message":"verifier rejected"}"#,
-        r#"{"event":"feature","name":"shared","state":"failed","message":"no sk_assign"}"#,
-        r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"other","state":"active","message":"m"}"#,
-        r#"{"event":"feature","name":"uid","state":"failed","message":"again"}"#,
-    ]);
-    g.gup("rules: hotspot TPROXY fallback unavailable, repeated features");
+    g.core(Some(&with_features(
+        r#"{"uid":"failed: again","shared":"failed: no sk_assign","fake6":"active","v6":"active","other":"active: m"}"#,
+    )));
+    g.gup("rules: hotspot TPROXY fallback unavailable, unknown feature");
     g.setenv("STUB_FAIL", None);
     g.setup();
     write(d.join("run/gid_ok"), "0\n");
@@ -596,18 +587,14 @@ fn dataplane() {
     g.ini("BLOCK_IPV6", "0");
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.b\"");
-    g.events(&[
-        r#"{"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}"#,
-        r#"{"event":"stale","lo":true,"message":"x","missing":[],"missing_ifaces":"wlan0 rmnet_data0"}"#,
-        r#"{"event":"feature","name":"fake6","state":"active","message":"t"}"#,
-        r#"{"event":"healthy"}"#,
-        r#"{"event":"healthy"}"#,
-        r#"{"event":"feature","name":"v6","state":"inactive","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"inactive","message":""}"#,
-    ]);
-    g.gq = 16;
+    g.core(Some(&status(
+        true,
+        true,
+        r#"{"wlan0":"x","rmnet_data0":"x"}"#,
+        r#"{"fake6":"active: t","v6":"inactive"}"#,
+        "\"x\"",
+    )));
     g.gup("rules: gidrun not working, fail closed, IPv6 forced fail-fast");
-    g.gq = 6;
     g.setup();
     g.ini("PROXY_HOTSPOT", "1");
     g.setenv("STUB_FAIL", Some(r"CONCORD_EB_OUT -m owner|FORWARD -i swlan\+"));
@@ -626,18 +613,15 @@ fn dataplane() {
     g.ini("APP_MODE", "proxy");
     g.ini("PROXY_PACKAGES", "\"com.a\"");
     g.setenv("STUB_FAIL", Some("-I OUTPUT -j CONCORD_EB_APP"));
-    g.events(&[r#"{"event":"feature","name":"uid","state":"failed","message":"x"}"#]);
+    g.core(Some(&with_features(r#"{"uid":"failed: x"}"#)));
     g.gup("rules: per-app fallback hook fails");
     g.setenv("STUB_FAIL", None);
     g.setup();
     g.ini("BLOCK_IPV6", "0");
     g.ini("IPV6_TPROXY", "0");
     g.ini("PROXY_HOTSPOT", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"shared","state":"failed","message":"x"}"#,
-        r#"{"event":"feature","name":"shared","state":"active","message":""}"#,
-    ]);
-    g.gup("rules: no IPv6 chain, hotspot fallback on then off");
+    g.core(Some(&with_features(r#"{"shared":"failed: x"}"#)));
+    g.gup("rules: no IPv6 chain, hotspot fallback on");
     g.setup();
     g.ini("FAKE6", "2001:db8:c0c0::1");
     write(d.join("run/v6fake.pid"), "999999999\n");
@@ -648,8 +632,9 @@ fn dataplane() {
         t.join("ip.out.-o_-6_addr"),
         "5: wlan1    inet6 2001:db8:c0c0::1/128 scope global\n5: wlan1    inet6 2001:db8:c0c0::1/128 scope global\n3: rmnet0    inet6 2001:db8:c0c0::1/128 scope global\n",
     );
+    write(d.join("run/legacy_iptables.pending"), format!("{}\n", now()));
     g.setenv("STUB_NOISE", Some("1"));
-    g.gcase("rules, noise: legacy-down (FAKE6 = the old address, several interfaces)", &["legacy-down"]);
+    g.gcase("rules, noise: legacy clean-up (FAKE6 = the old address, several interfaces)", &["down"]);
     g.setenv("STUB_NOISE", None);
 
     let gold = repo.join("tests/dataplane/golden.txt");
@@ -658,7 +643,7 @@ fn dataplane() {
         &mut c,
         &gold,
         &result,
-        "calls, output and state match the golden recorded from the old scripts",
+        "calls, output and state match the golden (helper rules recorded from the old scripts)",
         "differs from the golden:",
     );
     if std::env::var("GOLDEN_ONLY").as_deref() == Ok("1") {
@@ -693,9 +678,9 @@ fn dataplane() {
         read(src("service.rs")).contains("self.ebpf(\"up\")")
             && read(src("supervisor.rs")).contains("run_ebpf(&self.p, &[\"up\"]")
             && read(src("api.rs")).contains("run_ebpf(c.p, &[\"up\"]")
-            && read(src("util.rs")).contains("c.arg(\"ebpf\")"),
-        "start / supervisor / panel bring up concordd ebpf",
-        "concordd ebpf not called",
+            && read(src("util.rs")).contains("c.args([\"service\", \"rules\"])"),
+        "start / supervisor / panel bring up the helper rules (concordd service rules up)",
+        "concordd service rules not called",
     );
     c.not(&repo.join("files/settings.ini"), "^DATAPLANE", "settings.ini: no DATAPLANE key");
     let installer = format!("{}{}", read(repo.join("customize.sh")), read(src("module.rs")));
@@ -712,7 +697,22 @@ fn dataplane() {
         "settings.ini: steer mark free of every other mark bit, port/table/pref",
         "settings.ini marks",
     );
-    c.has(&repo.join(".github/workflows/release.yml"), "files/bin/kited", "release workflow packs bin/kited");
+    let e = read(src("ebpf.rs"));
+    c.check(
+        !e.contains("bin(\"kited\")") && !e.contains("\"ebpf\", \"run\"") && !e.contains("fn supervise"),
+        "concordd starts no kited and no `concordd ebpf run` supervisor",
+        "ebpf.rs still runs kited or its supervisor",
+    );
+    c.check(
+        e.contains("\"GET\", \"/ebpf\""),
+        "the data plane's state comes from the core's GET /ebpf",
+        "ebpf.rs does not read GET /ebpf",
+    );
+    c.check(
+        read(src("main.rs")).contains("ebpf::watch::start(p.clone())"),
+        "serve follows the core's data plane (watch.rs)",
+        "the watcher is not started",
+    );
     let kited_src: String = std::fs::read_dir(repo.join("native/kited/src"))
         .unwrap()
         .flatten()
@@ -763,7 +763,7 @@ fn dataplane() {
         "DATAPLANE=iptables (kept from an old settings.ini): eBPF comes up anyway",
         format!("up failed: {}", read(&out)),
     );
-    c.has(&calls, "kited up --json", "DATAPLANE=iptables: kited started");
+    c.has(&ctl_log, "GET /ebpf", "DATAPLANE=iptables: the core's eBPF data plane asked for");
     c.not(&calls, "TPROXY", "DATAPLANE=iptables: no TPROXY rules");
     c.check(
         read(d.join("run/dataplane")).trim() == "ebpf",
@@ -825,7 +825,21 @@ fn dataplane() {
     c.not(&calls, "CONCORD_DIVERT", "upgrade: second down does not repeat the clean-up");
     drop(watcher);
 
-    // ---------------------------------------------------------------- ebpf happy path
+    // an r9 kited and its `concordd ebpf run` supervisor left running across an in-place upgrade:
+    // "down" stops them (they would fight the core over the same hooks)
+    g.setup();
+    write(t.join("old/kited"), "#!/bin/sh\nwhile :; do sleep 1; done\n");
+    chmod(t.join("old/kited"), 0o755);
+    let mut oldk = Bg::spawn(&mut Command::new(t.join("old/kited")));
+    sleep(0.2);
+    write(d.join("run/kited.pid"), format!("{}\n", oldk.pid()));
+    g.dp(&["down"]);
+    sleep(0.3);
+    c.check(!oldk.alive(), "upgrade: an old kited still running is stopped", "upgrade: old kited left running");
+    c.check(!exists(d.join("run/kited.pid")), "upgrade: its pid file removed", "upgrade: kited.pid left");
+    c.has(&slog, "eBPF data plane down", "upgrade: stopping it logged");
+
+    // ---------------------------------------------------------------- eBPF happy path
     g.setup();
     g.ini("DNS_HIJACK", "1");
     g.ini("BLOCK_IPV6", "1");
@@ -834,19 +848,14 @@ fn dataplane() {
     let up = g.dp(&["up"]);
     c.check(up, "ebpf: up succeeds", format!("ebpf: up failed: {}", read(&out)));
     for (p, m) in [
-        ("kited down --run-dir", "ebpf: anything left from before taken down first"),
-        ("kited probe --json", "ebpf: kited probe before up"),
-        ("kited up --json", "ebpf: kited up"),
-        ("--steer-mark 0x10000000", "ebpf: steer mark from settings"),
-        ("--mark 0x2000000 ", "ebpf: core exempt mark = ROUTING_MARK"),
-        ("--port 7893 ", "ebpf: tproxy port from settings"),
-        ("--table 2026 --rule-pref 7990 --tc-prio 1", "ebpf: table / pref / tc prio from settings"),
-        ("--no-default-bypass --bypass-cidr 0.0.0.0/8,.*,223.5.5.5,119.29.29.29,1.12.12.12", "ebpf: bypass = RESERVED4 + DNS_UPSTREAMS"),
         ("iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000", "ebpf: core gid gets the core mark (second guard)"),
         ("CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153", "ebpf: DNS_HIJACK=1 -> nat 53 to DNS_PORT"),
         ("ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset", "ebpf: BLOCK_IPV6 fail-fast"),
         ("ip6tables -w 64 -A CONCORD_EB_V6 -p udp --dport 53 -j RETURN", "ebpf: IPv6 DNS (udp 53) let through (IPv6-only networks still resolve)"),
         ("ip6tables -w 64 -A CONCORD_EB_V6 -p tcp --dport 53 -j RETURN", "ebpf: IPv6 DNS (tcp 53) let through"),
+        ("iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT", "ebpf: helper chain hooked into mangle OUTPUT"),
+        ("iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS", "ebpf: DNS chain hooked into nat OUTPUT"),
+        ("iptables -w 64 -t mangle -X CONCORD_EB_OUT", "ebpf: up takes the helper rules down first"),
     ] {
         c.has(&calls, p, m);
     }
@@ -855,27 +864,18 @@ fn dataplane() {
         "CONCORD_EB_V6 -d 64:ff9b::/96 -j RETURN",
         "ebpf: NAT64 64:ff9b::/96 not let through direct (rejected, apps fall back to IPv4)",
     );
-    c.has(&calls, "kited-env TZ=LCL", "ebpf: kited gets the phone's UTC offset as TZ (local-time log)");
+    c.has(&ctl_log, "GET /ebpf auth=Bearer tok-dp-7$", "ebpf: up asks the core's GET /ebpf with the panel token");
     c.has(
-        &calls,
-        "kited-down-env TZ=LCL",
-        "ebpf: kited down gets the TZ too (its \"stopping pid\" line in local time)",
+        &slog,
+        "eBPF data plane up (in the core): attached \\[wlan0 egress, lo ingress\\], missing \\[\\], generation 1",
+        "ebpf: the core's hooks logged",
     );
-    c.not(&calls, "kited up --json .*--allow-no-listener", "ebpf: first start requires the core's listener");
-    c.has(&calls, "kited up --json .*--stale-exit 30", "ebpf: kited asked to exit 9 when an uplink stays unsteered");
+    c.not(&calls, "kited", "ebpf: no kited is run");
     c.not(&calls, "TPROXY", "ebpf: no TPROXY rules");
     c.check(read(d.join("run/dataplane")).trim() == "ebpf", "ebpf: run/dataplane = ebpf", "ebpf: run/dataplane");
-    c.has(
-        &calls,
-        &format!("kited up --json .*--uid-mode proxy --uid-file {}/run/kited/uids", d.display()),
-        "ebpf: APP_MODE=proxy -> kited per-app selection",
-    );
-    c.has(
-        &calls,
-        "kited up --json .*--shared-ifaces ap+,swlan+,rndis+,ncm+,bt-pan",
-        "ebpf: PROXY_HOTSPOT=1 -> kited takes HOTSPOT_IFACES at ingress",
-    );
-    c.not(&calls, "kited up --json .*--v6", "ebpf: IPV6_TPROXY=0 -> no kited IPv6");
+    c.check(!exists(d.join("run/ebpf.pid")), "ebpf: no supervisor pid file", "ebpf: run/ebpf.pid written");
+    c.check(!exists(&feats), "ebpf: no features reported, none applied", format!("features: {}", read(&feats)));
+    c.check(!exists(&le), "ebpf: no last_error", format!("last_error: {}", read(&le)));
     c.not(&ign, "热点", "ebpf: hotspot no longer reported as ignored");
     c.not(&ign, "应用分流", "ebpf: per-app no longer reported as ignored");
     c.has(
@@ -905,55 +905,66 @@ fn dataplane() {
         "ebpf: proxy mode, empty PROXY_PACKAGES -> empty uid file (nothing proxied, as iptables mode)",
         format!("uid file: '{uids}'"),
     );
-    let sup = read(d.join("run/ebpf.pid")).trim().to_string();
-    c.check(proc_alive(&sup), "ebpf: supervisor running", "ebpf: supervisor not running");
+    // status: the core's view and the helper rules
+    g.dp(&["status"]);
+    c.has(&out, "dataplane: ebpf in the core (helper rules: ebpf)", "status: helper rules up");
+    c.has(&out, "core: running yes, healthy yes, lo ingress attached, IPv6 inactive", "status: the core's data plane");
+    c.has(&out, "  wlan0 egress kited_egress_eth prio 1", "status: attached hooks listed");
+    c.has(&out, "counters: steered_tcp=12 bypass_mark=3", "status: the core's counters");
     write(&calls, "");
     g.dp(&["down"]);
-    c.has(&calls, "kited down --run-dir", "ebpf down: kited down");
     c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_OUT", "ebpf down: helper chain removed");
     c.has(&calls, "ip6tables -w 64 -t filter -X CONCORD_EB_V6", "ebpf down: IPv6 chain removed");
-    sleep(0.3);
-    c.check(!sup.is_empty() && !proc_alive(&sup), "ebpf down: supervisor gone", "ebpf down: supervisor still running");
-    c.check(!exists(t.join("kited.up.pid")), "ebpf down: kited up process stopped", "ebpf down: kited still up");
+    c.not(&calls, "kited", "ebpf down: no kited down (the core takes its own data plane down)");
     c.check(!exists(d.join("run/dataplane")), "ebpf down: run/dataplane cleared", "ebpf down: run/dataplane left");
+    g.dp(&["status"]);
+    c.has(&out, "helper rules: none", "status after down: helper rules down");
+
+    // "up" waits for the core: not running yet, then running
+    g.setup();
+    g.core(Some(&status(false, false, "{}", "{}", "null")));
+    let core_later = {
+        let f = g.tj("ebpf.json");
+        let body = ok_status();
+        std::thread::spawn(move || {
+            sleep(0.8);
+            write(f, body);
+        })
+    };
+    let up = g.dp(&["up"]);
+    let _ = core_later.join();
+    c.check(up, "up waits until the core reports its data plane running", format!("up: {}", read(&out)));
+    c.check(count(&ctl_log, "GET /ebpf") > 1, "up asked the core again while it was starting", "up asked once");
+    g.dp(&["down"]);
 
     // ---------------------------------------------------------------- IPv6 in eBPF mode
-    // IPV6_TPROXY=1: until kited reports its IPv6 active, IPv6 fails fast (never direct); once
-    // active the fail-fast chain goes. IPV6_FAKE is kited's (concord6 dummy link, feature
-    // "fake6"): the supervisor only adds the fail-fast chain for the fake source while kited
-    // reports it active.
-    let feats = d.join("run/ebpf.features");
+    // IPV6_TPROXY=1: until the core reports its IPv6 active, IPv6 fails fast (never direct); once
+    // active the fail-fast chain goes. IPV6_FAKE is the core's (concord6 dummy link, feature
+    // "fake6"): concordd only adds the fail-fast chain for the fake source while the core reports
+    // it active.
     g.setup();
     g.ini("BLOCK_IPV6", "0");
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"fake6","state":"active","message":"tables 1020"}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-    ]);
+    g.core(Some(&with_features(r#"{"fake6":"active: tables 1020","v6":"active"}"#)));
     g.dp(&["up"]);
     c.has(
         &calls,
-        "kited up --json .*--v6 --fake6 fd00:c0c0::1",
-        "ebpf: IPV6_TPROXY/IPV6_FAKE -> kited --v6 --fake6 (FAKE6_PREFER=ipv4 default: the ULA)",
-    );
-    c.has(
-        &calls,
         "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset",
-        "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 fails IPv6 fast until kited's IPv6 is active",
+        "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 fails IPv6 fast until the core's IPv6 is active",
     );
     c.has(&slog, "IPV6_TPROXY=1 with BLOCK_IPV6=0", "ebpf: forced IPv6 fail-fast logged");
-    c.check(wait_for(&slog, 30, "kited takes apps' IPv6"), "v6 active event: handled", "v6 active event not handled");
+    c.has(&slog, "kited takes apps' IPv6", "v6 active: handled");
     c.has(&calls, "ip6tables -w 64 -t filter -X CONCORD_EB_V6", "v6 active: fail-fast chain removed");
-    c.check(
-        wait_for(&calls, 20, "ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE"),
-        "fake6 active: fast-fail chain for the fake source hooked into OUTPUT",
-        "fake6 chain not hooked",
+    c.has(
+        &calls,
+        "ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE",
+        "fake6 active: fast-fail chain for the fake source (FAKE6_PREFER=ipv4: the ULA) hooked into OUTPUT",
     );
     c.has(
         &calls,
         "ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1029 -j REJECT",
-        "IPV6_FAKE chain: clatd's fake-source IPv6 rejected (kited leaves it alone)",
+        "IPV6_FAKE chain: clatd's fake-source IPv6 rejected (the core leaves it alone)",
     );
     c.has(
         &calls,
@@ -965,78 +976,59 @@ fn dataplane() {
         "ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fc00::/7 -j REJECT",
         "IPV6_FAKE chain: reserved destinations rejected",
     );
-    c.not(&calls, "CONCORD_EB_V6FAKE -d 64:ff9b::/96", "IPV6_FAKE chain: NAT64 is steered by kited, not rejected");
+    c.not(&calls, "CONCORD_EB_V6FAKE -d 64:ff9b::/96", "IPV6_FAKE chain: NAT64 is steered by the core, not rejected");
     c.has(
         &calls,
         "ip6tables -w 64 -A CONCORD_EB_V6FAKE -p tcp --dport 53 -j REJECT",
         "IPV6_FAKE chain: DNS (not steered) rejected",
     );
-    c.not(&calls, "v6fake", "no v6fake.sh, no shell watcher (kited is event driven)");
+    c.not(&calls, "v6fake", "no v6fake.sh, no shell watcher");
     c.not(&calls, "disable_ipv6\\|accept_ra", "real interfaces' IPv6 sysctls untouched");
-    c.has(&feats, "fake6=active", "fake6 state recorded");
+    c.has(&feats, "fake6=active: tables 1020", "fake6 state recorded");
     let v6 = read(d.join("run/ebpf.v6"));
     c.check(v6.trim() == "active", "v6 state recorded", format!("v6 state: {v6}"));
     write(&calls, "");
     g.dp(&["down"]);
     c.has(&calls, "ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE", "down: IPV6_FAKE chain removed");
-    c.has(&calls, "kited down --run-dir", "down: kited down (removes concord6, its address and routes)");
+    c.check(!exists(&feats), "down: applied features forgotten", "down: run/ebpf.features left");
 
-    // FAKE6_PREFER / FAKE6 (r8-fix31): which fake address kited gets; the OUTPUT hook is removed
-    // for the address it was added with (run/v6fake.addr), so a change while running leaves
-    // nothing behind
+    // FAKE6_PREFER / FAKE6 (r8-fix31): which fake address the chain matches; the OUTPUT hook is
+    // removed for the address it was added with (run/v6fake.addr), so a change while running
+    // leaves nothing behind (the core gets the address from gen's ebpf: section)
     let fake6_up = |g: &mut Dp, prefer: &str, fake6: &str| {
         g.setup();
         g.ini("IPV6_TPROXY", "1");
         g.ini("IPV6_FAKE", "1");
         g.ini("FAKE6_PREFER", prefer);
         g.ini("FAKE6", fake6);
-        g.events(&[
-            r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-            r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        ]);
+        g.core(Some(&with_features(r#"{"fake6":"active","v6":"active"}"#)));
         g.dp(&["up"]);
     };
     let addr = d.join("run/v6fake.addr");
     fake6_up(&mut g, "ipv6", "\"\"");
     c.has(
         &calls,
-        "kited up --json .*--v6 --fake6 2001:db8:c0c0::1",
-        "FAKE6_PREFER=ipv6: the documentation address (old behaviour)",
-    );
-    c.check(
-        wait_for(&calls, 20, "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE"),
-        "FAKE6_PREFER=ipv6: hook for 2001:db8:c0c0::1",
-        "FAKE6_PREFER=ipv6: hook",
+        "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE",
+        "FAKE6_PREFER=ipv6: hook for the documentation address (old behaviour)",
     );
     c.check(
         read(&addr).trim() == "2001:db8:c0c0::1",
         "applied fake address recorded in run/v6fake.addr",
         format!("run/v6fake.addr: {}", read(&addr)),
     );
-    // the panel switches to ipv4 while running: concordd ebpf up (= down with the recorded
-    // address, up anew)
+    // the panel switches to ipv4 while running: concordd service rules up (= down with the
+    // recorded address, up anew)
     g.ini("FAKE6_PREFER", "ipv4");
     write(&calls, "");
-    rm(&starts); // (the stub sends its events on a first start only)
     g.dp(&["up"]);
     c.has(
         &calls,
         "ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE",
         "switch ipv6 -> ipv4: the old address's hook removed",
     );
-    c.has(
-        &calls,
-        "kited down --run-dir",
-        "switch: kited down first (its state removes the old concord6 address and routes)",
-    );
-    c.has(&calls, "kited up --json .*--fake6 fd00:c0c0::1", "switch: kited up with the new address");
+    c.has(&calls, "-I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE", "switch: hook for the new address");
     c.check(
-        wait_for(&calls, 20, "-I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE"),
-        "switch: hook for the new address",
-        "switch: new hook",
-    );
-    c.check(
-        wait_for(&addr, 20, "fd00:c0c0::1"),
+        read(&addr).trim() == "fd00:c0c0::1",
         "switch: run/v6fake.addr updated",
         format!("switch: v6fake.addr {}", read(&addr)),
     );
@@ -1055,79 +1047,44 @@ fn dataplane() {
         "down: both built-in addresses cleaned too",
     );
     c.check(!exists(&addr), "down: run/v6fake.addr removed", "down: run/v6fake.addr left");
-    c.has(&slog, "concordd ebpf down: by", "down: who stopped the data plane is logged");
+    c.has(&slog, "concordd service rules down: by", "down: who stopped the data plane is logged");
     // a valid own FAKE6 wins; an invalid one is ignored with a warning
     fake6_up(&mut g, "ipv4", "fd12:3456::1");
-    c.has(&calls, "kited up --json .*--fake6 fd12:3456::1", "FAKE6 (valid ULA) replaces FAKE6_PREFER");
+    c.has(&calls, "-I OUTPUT -s fd12:3456::1 -j CONCORD_EB_V6FAKE", "FAKE6 (valid ULA) replaces FAKE6_PREFER");
     g.dp(&["down"]);
     fake6_up(&mut g, "ipv6", "2408:8207::5");
     c.has(
         &calls,
-        "kited up --json .*--fake6 2001:db8:c0c0::1",
+        "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE",
         "FAKE6 = real global address: ignored, FAKE6_PREFER used",
     );
     c.has(&ign, "FAKE6=2408:8207::5 不能用作假 IPv6 地址", "invalid FAKE6 reported");
     g.dp(&["down"]);
     fake6_up(&mut g, "ipv4", "fe80::1");
-    c.has(&calls, "kited up --json .*--fake6 fd00:c0c0::1", "FAKE6 = link-local: ignored");
+    c.has(&calls, "-I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE", "FAKE6 = link-local: ignored");
     g.dp(&["down"]);
 
     // fake6 failed (no dummy support): reported, no chain, real interfaces untouched
     g.setup();
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"fake6","state":"failed","message":"cannot create the dummy link concord6: Operation not supported (no CONFIG_DUMMY?)"}"#,
-    ]);
+    g.core(Some(&with_features(
+        r#"{"v6":"active","fake6":"failed: cannot create the dummy link concord6: Operation not supported (no CONFIG_DUMMY?)"}"#,
+    )));
     g.dp(&["up"]);
-    c.check(
-        wait_for(&ign, 30, "无 IPv6 网络也走 IPv6"),
-        "fake6 failed: reported in ebpf.ignored",
-        "fake6 failed not reported",
-    );
-    c.has(&ign, "CONFIG_DUMMY", "fake6 failed: kited's reason shown");
+    c.has(&ign, "无 IPv6 网络也走 IPv6", "fake6 failed: reported in ebpf.ignored");
+    c.has(&ign, "CONFIG_DUMMY", "fake6 failed: the core's reason shown");
     c.has(&ign, "没有改动真实网卡", "fake6 failed: says real interfaces are not touched");
     c.not(&calls, "-I OUTPUT -s .* -j CONCORD_EB_V6FAKE", "fake6 failed: no fake-source chain");
     g.dp(&["down"]);
 
-    // kited exits: IPv6 fails fast again, the fake-source chain goes with kited's IPv6
+    // the core's IPv6 rejected by the verifier: reported, fail fast stays, no fake IPv6
     g.setup();
     g.ini("IPV6_TPROXY", "1");
     g.ini("IPV6_FAKE", "1");
-    g.setenv("KITED_EXIT_AFTER", Some("1"));
-    g.events(&[
-        r#"{"event":"feature","name":"fake6","state":"active","message":""}"#,
-        r#"{"event":"feature","name":"v6","state":"active","message":""}"#,
-    ]);
+    g.core(Some(&with_features(r#"{"v6":"failed: verifier rejected kited_lo_ingress6: x"}"#)));
     g.dp(&["up"]);
-    c.check(
-        wait_for(&slog, 40, "not taken by kited (kited exited)"),
-        "kited exit: IPv6 fail-fast back",
-        "kited exit: v6_off not run",
-    );
-    c.check(
-        !exists(t.join("chains/ip6tables.CONCORD_EB_V6FAKE")),
-        "kited exit: fake-source chain removed (fail-fast chain covers the gap)",
-        "kited exit: fake chain left",
-    );
-    c.check(
-        exists(t.join("chains/ip6tables.CONCORD_EB_V6")),
-        "kited exit: fail-fast chain on",
-        "kited exit: fail-fast chain missing",
-    );
-    g.dp(&["down"]);
-    g.setenv("KITED_EXIT_AFTER", None);
-
-    // kited's IPv6 rejected by the verifier: reported, fail fast stays, no fake IPv6
-    g.setup();
-    g.ini("IPV6_TPROXY", "1");
-    g.ini("IPV6_FAKE", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"v6","state":"failed","message":"verifier rejected kited_lo_ingress6: x"}"#,
-    ]);
-    g.dp(&["up"]);
-    c.check(wait_for(&ign, 30, "IPv6 透明代理"), "v6 failed: reported in ebpf.ignored", "v6 failed not reported");
+    c.has(&ign, "IPv6 透明代理", "v6 failed: reported in ebpf.ignored");
     c.has(&ign, "不会直连", "v6 failed: IPv6 fails fast, never direct");
     c.has(&ign, "无 IPv6 网络也走 IPv6", "v6 failed: fake IPv6 reported off");
     c.not(&calls, "-I OUTPUT -s .* -j CONCORD_EB_V6FAKE", "v6 failed: no fake-source chain");
@@ -1143,27 +1100,25 @@ fn dataplane() {
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.a com.b\"");
     g.ini("PROXY_HOTSPOT", "1");
-    g.events(&[
-        r#"{"event":"feature","name":"uid","state":"failed","message":"verifier rejected kited_egress_eth_u"}"#,
-        r#"{"event":"feature","name":"shared","state":"failed","message":"verifier rejected kited_dn_eth"}"#,
-    ]);
+    g.core(Some(&with_features(
+        r#"{"uid":"failed: verifier rejected kited_egress_eth_u","shared":"failed: verifier rejected kited_dn_eth"}"#,
+    )));
     g.dp(&["up"]);
-    c.has(&calls, "kited up --json .*--uid-mode bypass --uid-file", "bypass list -> kited per-app selection");
     let u = read(&uids_f).replace('\n', " ");
     c.check(
         u == "10123 10200 1010200 ",
         "uid file: every package, every user (user 10: 1010200)",
         format!("uid file: '{u}'"),
     );
-    c.check(
-        wait_for(&calls, 30, "CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x2000000/0x2000000"),
+    c.has(
+        &calls,
+        "CONCORD_EB_APP -m owner --uid-owner 10123 -j MARK --set-xmark 0x2000000/0x2000000",
         "uid failed: iptables mark fallback for kept-out apps",
-        "uid fallback missing",
     );
-    c.check(
-        wait_for(&calls, 30, "CONCORD_EB_SHARE -p tcp -j TPROXY --on-port 7893"),
+    c.has(
+        &calls,
+        "CONCORD_EB_SHARE -p tcp -j TPROXY --on-port 7893",
         "shared failed: TPROXY fallback on downstream interfaces",
-        "shared fallback missing",
     );
     c.has(
         &calls,
@@ -1176,7 +1131,6 @@ fn dataplane() {
     g.dp(&["down"]);
     c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_APP", "down: per-app fallback removed");
     c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_SHARE", "down: hotspot fallback removed");
-    rm(t.join("kited.events.in"));
     g.setup();
     g.ini("BLOCK_IPV6", "0");
     g.ini("IPV6_TPROXY", "0");
@@ -1188,21 +1142,18 @@ fn dataplane() {
     );
     g.dp(&["down"]);
 
-    // a package that is not installed is reported once per start (r8-fix31: it was three times:
-    // "up", the supervisor's first kited start, the fail-fast chain); every start logs who asked
+    // a package that is not installed is reported once per start; every start logs who asked
     g.setup();
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.a com.gone\"");
     g.ini("BLOCK_IPV6", "1");
     g.ini("DNS_HIJACK", "1");
-    run(g.ebpf_cmd(&["up"]).env("CONCORD_CALLER", "test-runner"));
-    wait_for(&d.join("run/kited.events"), 30, "\"event\":\"ready\"");
-    sleep(0.5);
+    run(g.cmd(&["up"]).env("CONCORD_CALLER", "test-runner"));
     let n = count(&slog, "package not found: com.gone");
     c.check(n == 1, "missing package reported once per start", format!("missing package reported {n} times"));
     c.has(
         &slog,
-        "concordd ebpf up: by test-runner; parents: ",
+        "concordd service rules up: by test-runner; parents: ",
         "start logged with its trigger (CONCORD_CALLER) and parent processes",
     );
     let u = read(&uids_f).replace('\n', " ");
@@ -1210,226 +1161,287 @@ fn dataplane() {
     g.dp(&["down"]);
     c.has(
         &slog,
-        "concordd ebpf down: by (not set); parents: [0-9]",
+        "concordd service rules down: by (not set); parents: [0-9]",
         "no CONCORD_CALLER: parents still name the caller",
     );
 
-    // ---------------------------------------------------------------- supervisor (fix27)
-    // a crash after ready is restarted, with --allow-no-listener
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("1"));
-    g.dp(&["up"]);
-    let restarted = wait_for(&starts, 40, "2") && wait_for(&calls, 40, "allow-no-listener");
-    c.check(
-        restarted,
-        "supervisor: crash after ready -> restarted",
-        format!("supervisor: not restarted ({})", read(&starts)),
-    );
-    c.has(&calls, "kited up --json .*--allow-no-listener", "supervisor: restart does not require the core's listener");
-    c.has(&slog, "kited exited unexpectedly (status 1", "supervisor: unexpected exit logged");
-    g.dp(&["down"]);
-    g.setenv("KITED_EXIT_AFTER", None);
-
-    // exit 9 (stale after the rebuild): restarted at once, not counted as a crash
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("9"));
-    g.dp(&["up"]);
-    c.check(wait_for(&starts, 30, "2"), "supervisor: exit 9 -> restarted", "supervisor: exit 9 not restarted");
-    c.has(&slog, "kited exited: .*restarting", "supervisor: exit 9 logged");
-    c.not(&slog, "exited unexpectedly", "supervisor: exit 9 is not a crash");
-    g.dp(&["down"]);
-    g.setenv("KITED_EXIT_AFTER", None);
-
-    // unsupported after ready (exit 4): give up, last_error, kited down; FAIL_MODE=closed blocks
-    // IPv4
+    // ---------------------------------------------------------------- following the core (serve)
+    // FAIL_MODE=closed: an uplink without its filter -> last_error + a guard for that uplink only;
+    // all steered again -> guard removed, our last_error cleared; lo not hooked -> everything
+    // blocked; the core gone -> everything blocked, IPv6 fails fast again; back -> guard removed
     g.setup();
     g.ini("FAIL_MODE", "closed");
-    g.setenv("KITED_EXIT_AFTER", Some("4"));
-    g.dp(&["up"]);
+    g.ini("IPV6_TPROXY", "1");
+    g.core(Some(&with_features(r#"{"v6":"active"}"#)));
+    c.check(g.dp(&["up"]), "watch: helper rules up", format!("up: {}", read(&out)));
+    c.check(
+        read(d.join("run/ebpf.v6")).trim() == "active",
+        "watch: the core's IPv6 applied at up",
+        "watch: v6 not applied",
+    );
+    let srv = g.serve();
+    g.core(Some(&status(
+        true,
+        true,
+        r#"{"rmnet_data0":"attach failed"}"#,
+        r#"{"v6":"active"}"#,
+        "\"rmnet_data0: attach failed\"",
+    )));
+    c.check(
+        wait_for(&le, 50, "rmnet_data0: attach failed"),
+        "watch: an unsteered uplink -> the core's reason in last_error",
+        format!("watch: last_error {}", read(&le)),
+    );
+    c.check(
+        wait_for(&calls, 30, "CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT"),
+        "watch: FAIL_MODE=closed blocks only the unsteered uplink",
+        "watch: no per-uplink guard",
+    );
+    c.not(&calls, "CONCORD_EB_FC -p tcp -j REJECT", "watch: other uplinks not blocked");
+    c.check(read(&fcf).trim() == "rmnet_data0", "watch: guard state recorded", format!("failclosed: {}", read(&fcf)));
+    c.has(&slog, "WARN: core: not steered right now: rmnet_data0: attach failed", "watch: problem logged");
     write(&calls, "");
+    g.core(Some(&with_features(r#"{"v6":"active"}"#)));
     c.check(
-        wait_for(&le, 30, "FAIL_MODE=closed"),
-        "give up (exit 4): last_error written",
-        format!("give up: last_error {}", read(&le)),
-    );
-    c.check(wait_for(&calls, 20, "kited down"), "give up: kited down", "give up: kited down not run");
-    c.has(
-        &calls,
-        "iptables -w 64 -A CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset",
-        "give up + FAIL_MODE=closed: IPv4 egress rejected",
-    );
-    c.has(
-        &calls,
-        "iptables -w 64 -A CONCORD_EB_FC -m owner --gid-owner 3005 -j RETURN",
-        "fail-closed guard: the core is exempt",
-    );
-    c.has(&calls, "iptables -w 64 -I OUTPUT -j CONCORD_EB_FC", "fail-closed guard hooked into OUTPUT");
-    write(&calls, "");
-    g.dp(&["down"]);
-    c.has(&calls, "iptables -w 64 -t filter -X CONCORD_EB_FC", "down: fail-closed guard removed");
-    g.setenv("KITED_EXIT_AFTER", None);
-
-    // FAIL_MODE=open (default) give up: no guard
-    g.setup();
-    g.setenv("KITED_EXIT_AFTER", Some("6"));
-    g.dp(&["up"]);
-    c.check(
-        wait_for(&le, 30, "直连"),
-        "give up + FAIL_MODE=open: last_error says direct",
-        format!("give up open: {}", read(&le)),
-    );
-    c.not(&calls, "-A CONCORD_EB_FC", "FAIL_MODE=open: no guard");
-    g.dp(&["down"]);
-    g.setenv("KITED_EXIT_AFTER", None);
-
-    // events: stale -> last_error + per-uplink guard (closed); healthy -> cleared; netchange ->
-    // core reset
-    g.setup();
-    g.ini("FAIL_MODE", "closed");
-    g.events(&[r#"{"event":"stale","lo":true,"message":"rmnet_data0: attach failed","missing":[{"ifname":"rmnet_data0"}],"missing_ifaces":"rmnet_data0"}"#]);
-    g.dp(&["up"]);
-    c.check(
-        wait_for(&le, 30, "rmnet_data0: attach failed"),
-        "stale event: reason in last_error",
-        format!("stale event: last_error {}", read(&le)),
+        wait_for(&slog, 50, "every uplink steered again"),
+        "watch: all steered again logged",
+        "watch: healthy not seen",
     );
     c.check(
-        wait_for(&calls, 20, "CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT"),
-        "stale + FAIL_MODE=closed: only the unsteered uplink is blocked",
-        "stale: no per-uplink guard",
+        wait_until(30, || !exists(&le)),
+        "watch: our last_error cleared",
+        format!("last_error left: {}", read(&le)),
     );
-    c.not(&calls, "CONCORD_EB_FC -p tcp -j REJECT", "stale: other uplinks not blocked");
-    g.dp(&["down"]);
-    g.setup();
-    g.ini("FAIL_MODE", "closed");
-    g.events(&[
-        r#"{"event":"stale","lo":true,"message":"wlan0: x","missing":[{"ifname":"wlan0"}],"missing_ifaces":"wlan0"}"#,
-        r#"{"event":"healthy"}"#,
-        r#"{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}"#,
-    ]);
-    g.dp(&["up"]);
-    c.check(wait_for(&slog, 30, "every uplink steered again"), "healthy event logged", "healthy event not handled");
-    sleep(0.3);
-    c.check(!exists(&le), "healthy event: our last_error cleared", format!("healthy: last_error left: {}", read(&le)));
-    c.has(&calls, "iptables -w 64 -t filter -X CONCORD_EB_FC", "healthy event: guard removed");
-    c.check(
-        wait_for(&slog, 60, "network changed: core connections closed"),
-        "netchange: core connections/DNS reset requested",
-        "netchange not handled",
-    );
-    g.dp(&["down"]);
-    // the reset reaches the core's controller (a stand-in here): DELETE /connections, POST
-    // /cache/dns/flush, Bearer token from the token file, the answers' codes logged
-    g.setup();
-    write(d.join("token"), "tok-dp-7\n");
-    let ctl_log = t.join("ctl.log");
-    write(&ctl_log, "");
-    // the controller (was ctl.py, python's http.server): logs method, path, token and body;
-    // 204 for DELETE, 200 otherwise
-    let ctls = {
-        let log = ctl_log.clone();
-        http::serve_until_drop(g.ctlp, move |mut s| {
-            let Some(r) = http::read_request(&mut s) else { return };
-            let auth = r.header("Authorization").unwrap_or("None").to_string();
-            append(&log, format!("{} {} auth={auth} body={}\n", r.method, r.target, String::from_utf8_lossy(&r.body)));
-            http::respond(&mut s, "HTTP/1.0", if r.method == "DELETE" { 204 } else { 200 }, &[], b"");
-        })
-    };
-    g.events(&[
-        r#"{"event":"netchange","from":"table 1026: wlan0#26[10.0.0.2]","to":"table 1030: rmnet_data0#30[10.1.1.1]"}"#,
-    ]);
+    c.has(&calls, "iptables -w 64 -t filter -X CONCORD_EB_FC", "watch: guard removed");
+    c.check(!exists(&fcf), "watch: guard state cleared", "watch: failclosed left");
+    let l0 = count(&slog, "every uplink steered again");
+    let n_fc = count(&calls, "CONCORD_EB_FC");
     sleep(0.5);
-    g.dp(&["up"]);
     c.check(
-        wait_for(&slog, 60, "network changed: core connections closed (HTTP 204), DNS cache flushed (HTTP 200)"),
-        "netchange: the controller's answers logged",
-        format!("netchange: {:?}", read(&slog).lines().filter(|l| l.contains("network changed")).collect::<Vec<_>>()),
+        count(&slog, "every uplink steered again") == l0 && count(&calls, "CONCORD_EB_FC") == n_fc,
+        "watch: an unchanged status changes nothing",
+        "watch: repeated work on an unchanged status",
     );
-    c.has(&ctl_log, "DELETE /connections auth=Bearer tok-dp-7 body=$", "netchange: DELETE /connections with the token");
-    c.has(
-        &ctl_log,
-        "POST /cache/dns/flush auth=Bearer tok-dp-7 body=$",
-        "netchange: POST /cache/dns/flush with the token, empty body",
+    write(&calls, "");
+    g.core(Some(&status(true, false, "{}", r#"{"v6":"active"}"#, "null")));
+    c.check(
+        wait_for(&calls, 30, "CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset"),
+        "watch: lo not hooked -> all IPv4 blocked",
+        "watch: lo missing not guarded",
+    );
+    write(&calls, "");
+    g.core(Some(&with_features(r#"{"v6":"active"}"#)));
+    c.check(wait_until(30, || !exists(&fcf)), "watch: lo back -> guard removed", "watch: guard left after lo is back");
+    write(&calls, "");
+    write(t.join("ctl.off"), "");
+    c.check(
+        wait_for(&calls, 40, "CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset"),
+        "watch: the core not answering -> all IPv4 blocked (nothing goes direct)",
+        "watch: core gone not guarded",
+    );
+    c.check(
+        wait_for(&slog, 30, "not taken by kited (the core's eBPF data plane is not running)"),
+        "watch: the core gone -> IPv6 fails fast again",
+        "watch: v6_off not run",
+    );
+    c.check(
+        exists(t.join("chains/ip6tables.CONCORD_EB_V6")),
+        "watch: fail-fast chain back while the core is gone",
+        "watch: fail-fast chain missing",
+    );
+    c.has(&slog, "WARN: core: eBPF data plane not running", "watch: the core gone logged");
+    rm(t.join("ctl.off"));
+    c.check(wait_until(40, || !exists(&fcf)), "watch: the core back -> guard removed", "watch: guard left");
+    c.check(
+        wait_until(30, || read(d.join("run/ebpf.v6")).trim() == "active"),
+        "watch: the core's IPv6 active again -> fail-fast chain removed",
+        "watch: v6 not re-applied",
+    );
+    // a start / stop holds the state lock: the watcher leaves the rules alone meanwhile
+    let holder = Bg::spawn(Command::new("sleep").arg("30"));
+    // (the watcher takes and drops the lock on every pass: retry until the holder's pid stays)
+    for _ in 0..20 {
+        mkdirs(d.join("run/api.lock"));
+        write(d.join("run/api.lock/pid"), format!("{}\n", holder.pid()));
+        sleep(0.25);
+        if read(d.join("run/api.lock/pid")).trim() == holder.pid().to_string() {
+            break;
+        }
+    }
+    write(&calls, "");
+    g.core(Some(&status(true, false, "{}", r#"{"v6":"active"}"#, "null")));
+    sleep(0.8);
+    c.not(&calls, "CONCORD_EB_FC", "watch: state lock held -> no change");
+    rm(d.join("run/api.lock"));
+    drop(holder);
+    c.check(
+        wait_for(&calls, 30, "CONCORD_EB_FC -p tcp -j REJECT"),
+        "watch: lock free again -> the change is applied",
+        "watch: change not applied after the lock",
+    );
+    // the helper rules down: the watcher stops asking
+    g.dp(&["down"]);
+    // (a pass already under way finishes; the module's callers run down under the state lock)
+    sleep(0.3);
+    let n0 = count(&ctl_log, "GET /ebpf");
+    write(&calls, "");
+    sleep(0.8);
+    c.check(
+        count(&ctl_log, "GET /ebpf") == n0 && !has(&calls, "CONCORD_EB_FC"),
+        "watch: helper rules down -> the core is not asked, nothing changed",
+        format!("watch: {} requests after down", count(&ctl_log, "GET /ebpf") - n0),
+    );
+    drop(srv);
+
+    // a feature the core gives up at run time: its fallback follows; FAIL_MODE=open: no guard
+    g.setup();
+    g.ini("APP_MODE", "bypass");
+    g.ini("BYPASS_PACKAGES", "\"com.a\"");
+    g.core(Some(&with_features(r#"{"uid":"active"}"#)));
+    g.dp(&["up"]);
+    let srv = g.serve();
+    write(&calls, "");
+    g.core(Some(&status(true, true, r#"{"wlan0":"x"}"#, r#"{"uid":"failed: verifier rejected"}"#, "\"wlan0: x\"")));
+    c.check(
+        wait_for(&calls, 40, "iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_APP"),
+        "watch: per-app selection given up at run time -> iptables fallback",
+        "watch: no per-app fallback",
+    );
+    c.check(
+        wait_for(&le, 30, "wlan0: x"),
+        "watch: FAIL_MODE=open still reports the problem",
+        "watch: open: no last_error",
+    );
+    c.not(&calls, "-A CONCORD_EB_FC", "watch: FAIL_MODE=open: no guard");
+    write(&calls, "");
+    g.core(Some(&with_features(r#"{"uid":"active"}"#)));
+    c.check(
+        wait_for(&calls, 40, "iptables -w 64 -t mangle -X CONCORD_EB_APP"),
+        "watch: per-app selection back -> fallback removed",
+        "watch: fallback left",
+    );
+    c.check(
+        wait_until(30, || read(&feats).contains("uid=active")),
+        "watch: applied feature recorded",
+        "watch: features",
     );
     g.dp(&["down"]);
-    drop(ctls);
-    rm(t.join("kited.events.in"));
+    drop(srv);
 
-    // diag: one paste with the network view
+    // ---------------------------------------------------------------- diag / status
     g.setup();
+    write(d.join("run/concord.log"), "[INFO] started\n[ERROR] ebpf (8): tc priority 1 is used\n");
     g.dp(&["diag"]);
     c.has(&out, "== ip -4 rule", "ebpf diag: ip rules");
     c.has(&out, "== IPv4 default routes", "ebpf diag: default routes");
     c.has(&out, "== settings", "ebpf diag: settings");
-    c.has(&out, "kited status stub", "ebpf diag: kited status");
+    c.has(&out, "core: running yes", "ebpf diag: the core's status");
     c.has(&out, "== route to 1.1.1.1", "ebpf diag: current gateway");
+    c.has(&out, r#"{"time":1767000001,"event":"healthy"}"#, "ebpf diag: the core's last events");
+    c.has(&out, "ebpf (8): tc priority 1 is used", "ebpf diag: the core's eBPF log lines");
+    c.not(&out, "\\[INFO\\] started", "ebpf diag: other core log lines left out");
     let e = read(src("ebpf.rs"));
     c.check(
         e.contains("\" eth\", \" v4-\"") && e.contains("\"eth\", \"v4-\","),
         "ebpf diag: tc filters of v4-* (464XLAT) listed",
         "diag v4-*",
     );
+    write(t.join("ctl.off"), "");
+    g.dp(&["status"]);
+    c.has(&out, "core: 核心的控制接口没有响应", "status: the core not answering said so");
+    rm(t.join("ctl.off"));
+    g.core(None);
+    g.dp(&["status"]);
+    c.has(&out, "404", "status: a core without eBPF hooks said so");
+    let o = g.ebpf(&["up-old"]);
+    c.check(
+        o.rc == 1 && o.out.contains("usage: concordd ebpf status|diag"),
+        "concordd ebpf: only status / diag",
+        o.both(),
+    );
+    let o = g.ebpf(&["rules", "run"]);
+    c.check(
+        o.rc == 1 && o.out.contains("usage: concordd service rules up|down"),
+        "service rules: only up / down",
+        o.both(),
+    );
 
     // ---------------------------------------------------------------- refusals (never fall back)
     g.setup();
-    g.setenv("KITED_PROBE_RC", Some("4"));
-    c.check(!g.dp(&["up"]), "probe fail: up refused", "probe fail: up should fail");
-    c.not(&calls, "kited up", "probe fail: kited not started");
-    c.has(&le, "内核或设备不支持", "probe fail: reason in last_error");
-    c.has(&le, "模块拒绝启动", "probe fail: last_error says the module refuses to start");
-    c.has(&le, "bpf_sk_assign", "probe fail: kited's failed check in last_error");
-    c.not(&le, "steer_mark_unused", "probe fail: passed checks not listed as reasons");
-    c.has(&slog, "eBPF data plane refused", "probe fail: logged");
-    g.setenv("KITED_PROBE_RC", None);
+    g.core(None);
+    c.check(!g.dp(&["up"]), "core without eBPF: up refused", "core without eBPF: up should fail");
+    c.has(&le, "GET /ebpf 返回 404", "core without eBPF: reason in last_error");
+    c.has(&le, "模块拒绝启动", "core without eBPF: last_error says the module refuses to start");
+    c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_OUT", "core without eBPF: helper rules removed again");
+    c.check(!exists(d.join("run/dataplane")), "core without eBPF: run/dataplane not written", "dataplane written");
+    c.has(&slog, "the core's eBPF data plane is not running", "core without eBPF: logged");
 
     g.setup();
-    g.setenv("KITED_UP_RC", Some("8"));
-    c.check(!g.dp(&["up"]), "kited conflict (exit 8): up refused", "kited conflict: up should fail");
-    c.has(&le, "资源冲突", "kited conflict: reason in last_error");
-    c.has(&le, "already used by another filter", "kited conflict: kited's message in last_error");
-    c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_OUT", "kited conflict: helper rules removed again");
-    g.setenv("KITED_UP_RC", None);
+    g.core(Some(&status(
+        false,
+        false,
+        "{}",
+        "{}",
+        "\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"",
+    )));
+    let t0 = std::time::Instant::now();
+    c.check(!g.dp(&["up"]), "the core's start failed: up refused", "start failure: up should fail");
+    c.check(
+        t0.elapsed().as_secs_f64() < 1.8,
+        "the core's start failed: refused without waiting",
+        "start failure: waited",
+    );
+    c.has(&le, "already used by another filter", "start failure: the core's message in last_error");
+    c.has(&calls, "iptables -w 64 -t mangle -X CONCORD_EB_OUT", "start failure: helper rules removed again");
+
+    g.setup();
+    write(t.join("ctl.off"), "");
+    c.check(!g.dp(&["up"]), "core not answering: up refused", "core not answering: up should fail");
+    c.has(&le, "核心的控制接口没有响应", "core not answering: reason in last_error");
+    rm(t.join("ctl.off"));
 
     g.setup();
     mkdirs(t.join("modules/netproxy"));
     g.setenv("PIDOF_RUNNING", Some("netproxyd"));
     c.check(!g.dp(&["up"]), "NetProxy running: up refused", "NetProxy running: up should fail");
     c.has(&le, "netproxy", "NetProxy running: named in last_error");
+    c.has(&slog, "eBPF data plane refused", "NetProxy running: logged");
+    c.not(&ctl_log, "GET /ebpf", "refused before the core is asked");
     write(t.join("modules/netproxy/disable"), "");
-    c.check(g.dp(&["check"]), "NetProxy disabled: no conflict", format!("NetProxy disabled: {}", read(&out)));
+    c.check(g.dp(&["up"]), "NetProxy disabled: no conflict", format!("NetProxy disabled: {}", read(&out)));
+    g.dp(&["down"]);
     rm(t.join("modules/netproxy"));
     mkdirs(t.join("modules/box_for_root"));
     g.setenv("PIDOF_RUNNING", Some("mihomo"));
-    c.check(!g.dp(&["check"]), "box_for_root running: refused", "box_for_root + mihomo should conflict");
+    c.check(!g.dp(&["up"]), "box_for_root running: refused", "box_for_root + mihomo should conflict");
     g.setenv("PIDOF_RUNNING", Some(""));
-    c.check(
-        g.dp(&["check"]),
-        "box_for_root installed but not running: no conflict",
-        format!("box idle: {}", read(&out)),
-    );
+    c.check(g.dp(&["up"]), "box_for_root installed but not running: no conflict", format!("box idle: {}", read(&out)));
+    g.dp(&["down"]);
 
     g.setup();
     write(
         t.join("iptables.S"),
         "-A BOX_EXTERNAL -p tcp -j TPROXY --on-port 9898 --on-ip 0.0.0.0 --tproxy-mark 0x10000000/0xffffffff\n",
     );
-    c.check(!g.dp(&["check"]), "foreign TPROXY rule: refused", "foreign TPROXY rule should conflict");
+    c.check(!g.dp(&["up"]), "foreign TPROXY rule: refused", "foreign TPROXY rule should conflict");
     write(t.join("iptables.S"), "-A CONCORD_TP -p tcp -j TPROXY --on-port 7893 --tproxy-mark 0x1000000/0x1000000\n");
     c.check(
-        g.dp(&["check"]),
+        g.dp(&["up"]),
         "own TPROXY rule (leftover of the old iptables data plane): no conflict",
         format!("own TPROXY rule: {}", read(&out)),
     );
+    g.dp(&["down"]);
 
     g.setup();
     write(t.join("ip4.rules"), "8000:\tfrom all fwmark 0x1000000/0x1000000 lookup 2024\n9000:\tfrom all fwmark 0x10063/0x1ffff iif lo lookup wlan0\n");
     write(t.join("route.2024"), "local default dev lo scope host\n");
     write(t.join("route.wlan0"), "default via 192.168.1.1 dev wlan0\n");
-    c.check(g.dp(&["check"]), "own ip rule + Android rules: no conflict", format!("own ip rule: {}", read(&out)));
+    c.check(g.dp(&["up"]), "own ip rule + Android rules: no conflict", format!("own ip rule: {}", read(&out)));
+    g.dp(&["down"]);
     append(t.join("ip4.rules"), "9999:\tfrom all fwmark 0x10000000/0x10000000 lookup 100\n");
     write(t.join("route.100"), "local default dev lo scope host\n");
     c.check(
-        !g.dp(&["check"]),
+        !g.dp(&["up"]),
         "foreign TProxy routing (fwmark -> local default dev lo): refused",
         "foreign TProxy routing should conflict",
     );
@@ -1437,12 +1449,8 @@ fn dataplane() {
 
     g.setup();
     g.ini("EBPF_STEER_MARK", "0x4000000");
-    c.check(!g.dp(&["check"]), "steer mark overlapping 0x4000000: refused", "overlapping steer mark should be refused");
-
-    g.setup();
-    rm(d.join("bin/kited"));
-    c.check(!g.dp(&["up"]), "missing kited: up refused", "missing kited: up should fail");
-    c.has(&le, "没有 kited", "missing kited: reason in last_error");
+    c.check(!g.dp(&["up"]), "steer mark overlapping 0x4000000: refused", "overlapping steer mark should be refused");
+    c.has(&le, "EBPF_STEER_MARK=0x4000000", "steer mark: named in last_error");
     // (panel API: the DATAPLANE no-op is covered by tests/api.rs against concordd)
     c.done();
 }

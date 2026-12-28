@@ -3,10 +3,11 @@
 //!     (replaces busybox httpd + the shell CGI, which started a shell per request)
 //!   - core supervision (replaces watchdog.sh)
 //!   - subscription / geo auto-update on timers (replaces updater.sh's sleep loop)
-//! kited stays the eBPF data plane; `concordd ebpf` starts and supervises it and reads its JSON
-//! events (ebpf.rs; ebpf.sh / ebpf-sup.sh / ebpf-diag.sh are gone), per-app selection is
-//! `concordd apps` (apps.rs; apps.sh is gone), the helper netfilter rules rules.rs (ebpf-rules.sh is
-//! gone). The shell keeps only the module manager's entry points.
+//! The eBPF data plane runs inside the concord core (no kited process): `concordd ebpf status|diag`
+//! read it from the core's `GET /ebpf` (ebpf.rs), its helper netfilter rules are `concordd service
+//! rules up|down` (rules.rs, unchanged), and serve follows `GET /ebpf` to keep the FAIL_MODE=closed
+//! guard and the feature fallbacks in step (watch.rs). Per-app selection is `concordd apps`
+//! (apps.rs). The shell keeps only the module manager's entry points.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
 //!   - module / core updates: `concordd update check|module|core` (update.rs; upgrade.sh is gone)
@@ -51,7 +52,7 @@ use std::time::Duration;
 
 use crate::util::{log, Paths};
 
-const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn ctl_server(p: Arc<Paths>) {
     let path = web::sock(&p);
@@ -113,6 +114,11 @@ fn serve(p: Arc<Paths>) -> i32 {
     if supervise {
         supervisor::start(p.clone());
         updater::start(p.clone());
+    }
+    // the core's eBPF data plane, followed while the helper rules are up (tests: with
+    // CONCORD_EBPF_POLL_MS even without supervision)
+    if supervise || std::env::var_os("CONCORD_EBPF_POLL_MS").is_some() {
+        ebpf::watch::start(p.clone());
     }
     {
         let p = p.clone();
