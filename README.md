@@ -86,7 +86,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ### 常驻进程 concordd（r8-fix30）
 `bin/concordd`（`native/concordd`，Rust，只依赖 std + libc，CI 构建的静态 aarch64 musl 程序）一个进程负责三件事，kited 不变：
 - 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；启动 / 停止 / 应用等改动以子进程运行 `concordd service ...` 并持有状态锁（到时整组终止）。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
-- 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。concordd 自己由一个极小的看门进程（`concordd guard`）拉起：面板进程被杀（lmkd、崩溃）时按 1/2/4…30 秒退避重新启动，`concordd web stop` 才真正停止。
+- 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。concordd 自己被杀（lmkd、崩溃）后不再自动拉起（r9 的看门进程 `concordd guard` 已撤回），面板、看守和自动更新停到下次 `concordd web start` / `service start` 或重启手机，核心不受影响。
 - 自动更新：按每个订阅的更新间隔和 Geo 数据的周期算出下一次的时间，定时器到点才醒（CLOCK_BOOTTIME，手机休眠也算时间），面板改了设置或配置会重新计算；失败 30 分钟后重试。
 `bin/concordd` 缺失时日志和面板提示里写明，核心不受看守地运行，面板不可用。
 
@@ -99,7 +99,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ### 更新
 - 模块：管理器里直接更新，或面板「工具 → 更新」升级模块（下载后核对 sha256 再调管理器安装，重启生效）。
-- 核心：面板「工具 → 更新」升级核心，从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
+- 核心：随模块更新（上游固定提交 + 本仓库补丁构建，见「核心的源码」）。上游官方 Release 是动态链接、不带 eBPF 的，不能替换模块的核心，`concordd update core` 会拒绝并说明原因，面板不再提供升级核心。
 - 检查更新 / 升级默认直连 GitHub；「工具 → 更新 → 检查更新 / 升级经核心」打开后，核心运行时经核心的本机入站（按规则和所选节点）访问。终端：`/data/adb/concord/bin/concordd update check|module|core`。
 - Geo 数据：默认每 24 小时从 MetaCubeX meta-rules-dat 更新，核对 sha256 后替换并重载。
 
@@ -139,11 +139,16 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送与版本后缀相同的标签（`r9`、`r9-fixN`；versionCode `r9`=900、`r9-fixN`=900+N，必须递增）。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 用 `cargo xtask fetch-bins` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），对四个入口脚本做 dash / mksh / busybox 语法检查并用三种 sh 跑入口测试（`tests/entries.sh`），从源码构建面板（`cargo xtask build-panel`，Node 版本固定），在 arm64 上用打包的 concordd 跑 cargo 集成测试（`native/concordd/tests/`：配置生成的金标准用例、订阅、Geo、启停、面板 API 契约、状态锁、设置定义与迁移、数据面、concordd 看守与自动更新、面板包静态检查、headless Chromium 面板端到端），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送与版本后缀相同的标签（`r9`、`r9-fixN`；versionCode `r9`=900、`r9-fixN`=900+N，必须递增）。工作流会从源码构建 concord 核心（`tools/core.lock` + `native/core-patches`，`cargo xtask build-core`）、`native/core-ebpf`、`native/kited`（过渡期）和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 用 `cargo xtask fetch-bins` 下载并核对固定版本的 curl、qjs（sha256，不再提交到仓库），对四个入口脚本做 dash / mksh / busybox 语法检查并用三种 sh 跑入口测试（`tests/entries.sh`），从源码构建面板（`cargo xtask build-panel`，Node 版本固定），在 arm64 上用打包的 concordd 跑 cargo 集成测试（`native/concordd/tests/`：配置生成的金标准用例、订阅、Geo、启停、面板 API 契约、状态锁、设置定义与迁移、数据面、concordd 看守与自动更新、面板包静态检查、headless Chromium 面板端到端），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 
-- [Concord](https://github.com/concord-net/concord) 核心
+- [Concord](https://github.com/concord-net/concord) 核心（GPL-3.0-or-later）
+
+### 核心的源码（GPL）
+模块里的 `bin/concord` 不是上游的发布物，而是本仓库构建的：**核心 = 上游 concord-net/concord 在 `tools/core.lock` 固定的提交 + 本仓库 `native/core-patches/*.patch` + 补丁引入的 `native/core-ebpf`**，由 `cargo xtask build-core` 编成静态 aarch64 musl（`CORE_FEATURES=ebpf`；不含 Tailscale）。`bin/concord.tag` 写的版本名（如 `v0.1.1+3-main.7305c41`）带上游提交的前 7 位。
+
+每个发布物（Release 里的模块 zip）都附这份 README 作为源码说明：对应的完整源码是本仓库同名 tag（`r9-fixN`）下的 `tools/core.lock`、`native/core-patches/`、`native/core-ebpf/` 和上游仓库的那个提交；按 `native/core-patches/README.md` 用 `cargo xtask build-core` 可以重新构建。核心以 GPL-3.0-or-later 分发，补丁与 `native/core-ebpf` 同样是 GPL-3.0-or-later。
 - 面板界面参考 [FlClash](https://github.com/concord-net/FlClash) 的布局和默认配色（代码和图标为本仓库自写）；用到 [Preact](https://preactjs.com)（MIT）
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[saphyr-parser](https://github.com/saphyr-rs/saphyr)、curl
 - Geo 数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)

@@ -4,8 +4,9 @@
 
 ## 硬约束
 
-- **不加回任何 iptables 数据面选项。** 数据面只有 eBPF（`bin/kited`）；concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则保留，不改其行为。
-- **核心从源码构建，改动只以补丁集存在。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（尽量小，每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不再下载预编译核心。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate 都在本仓库源码里。
+- **运行时只有两个常驻进程：concordd 和 concord 核心。** 不加回 kited 进程、`concordd ebpf run`、`concordd guard` 或别的看门 / 辅助常驻进程；concordd 崩溃后不自动拉起（用户已接受）。核心不 fork 上游仓库（见下一条）。集成分支上 `native/kited` 及其管理是过渡残留，按 PR #20 删除，不要在上面加功能。
+- **不加回任何 iptables 数据面选项。** 数据面只有 eBPF：`native/core-ebpf`（`concord-core-ebpf`），由核心按生成配置的 `ebpf:` 段加载（`docs/ebpf-config.md`）；内核对象名（`kited_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`）不改。concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则与策略路由保留，不改其行为。
+- **核心从源码构建，改动只以补丁集存在。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（尽量小，每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不再下载预编译核心。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate（`native/core-ebpf`）都在本仓库源码里，发布物（模块 zip）的 README 写明对应源码（上游提交 + 补丁 + 本仓库 tag）；改核心相关的东西时保持这条说明准确。concordd 对 `native/core-ebpf` 是路径依赖，两边用同一份源码。
 - **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
 - **全部用 Rust，Shell 只剩模块管理器的四个入口。** 仓库里的设备侧 Shell 只有 `customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`（只调 `bin/concordd`；customize.sh 只保留安装器约定所必需的几行：架构检查、`set_perm`、`ui_print`、`abort`），入口的业务在 concordd `module.rs`（`concordd install` / `boot` / `uninstall`），入口不 source settings.ini；迁进 concordd 的脚本直接删除，不留过渡薄壳，所有调用方（其他脚本、concordd、面板、文档、测试）改为直接调 concordd 子命令（终端用法写 `/data/adb/concord/bin/concordd <命令组> ...`）。新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐个搬走：先建立输入输出对照测试，再删旧实现。
 - **设备路径只经 `paths::Layout` 推导。** 不在业务代码里拼 `/data/adb/concord/...`；测试通过 `CONCORD_DIR` 等环境变量注入目录。设备上的目录布局不做迁移，除非用户明确要求。
@@ -32,14 +33,14 @@
   - Python 只剩 Playwright（`tests/panel/e2e.py`）和 api / daemon 里按语义比较 JSON 的断言（`JSON_CMP`、`json_ok`）。
 - Shell 测试只剩模块管理器入口：`tests/entries.sh`（dash、mksh、busybox sh 都要过），CI 另对四个入口和 `tests/*.sh` 做三种 shell 的 `-n` 语法检查。
 - 开发 / CI 工具是 `cargo xtask`（`xtask/`，在仓库根目录运行）：`build-panel [--no-install]`、`fetch-bins`、`build-kited`、`stackcheck 对象 [程序...]`，取代了 `tools/build-panel.sh`、`tools/fetch-bins.sh`、`native/kited/build.sh`、`native/kited/tools/stackcheck.py`（行为、下载地址、输出路径和提示相同）。不再加 Shell / Python 构建脚本；xtask 有自己的 fmt / clippy / 单元测试（CI 的 concordd 任务），`rustfmt.toml` 与 concordd 相同（它用 `#[path]` 引入 `sha256.rs`）。
-- Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`（concordd、kited、xtask 各自）。编译用 `-j1`。
+- Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`（concordd、core-ebpf、kited（过渡期）、xtask 各自）。编译用 `-j1`。整个核心不必本地编（CI 的 core 任务编）。
 - 修缺陷先写能复现的测试；改解析器补 fixture / golden。
 - 守护进程以子进程运行 `concordd service ...` 和 `concordd ebpf ...`；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.rs`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.rs`（ip / iptables / tc / kited 桩 + 旧脚本录制的 golden）覆盖。
 - 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令。
 
 ## Git
 
-- 提交身份 `fk-box bot <bot@fk-box>`，Conventional Commits（`feat`、`fix`、`refactor`、`docs`、`ci`、`chore`，scope 用组件名如 `concordd`、`kited`、`panel`、`scripts`）。
+- 提交身份 `fk-box bot <bot@fk-box>`，Conventional Commits（`feat`、`fix`、`refactor`、`docs`、`ci`、`chore`，scope 用组件名如 `concordd`、`core`、`core-ebpf`、`panel`、`scripts`）。
 - `git add` 写明路径；不加 Co-authored-by；不 force push。
 - 一次提交一个主题；多文件或有运行时影响的提交要写 body（行为变化、影响范围、验证结果）。
 - PR 以 draft 打开；不合并、不打 tag、不发版，除非用户明确要求。

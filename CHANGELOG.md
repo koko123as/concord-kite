@@ -2,6 +2,14 @@
 
 ## 未发布
 
+### 两进程（进行中，未发版）
+- 目标：运行时只剩两个常驻进程（参考 NetProxy-Magisk 的 netproxyd + sing-box）：`concordd`（面板接口、订阅调度、网络监听、统计、核心管理）和 concord 核心（代理和分流，同时加载、管理 eBPF 数据面）。去掉 kited 进程、`concordd ebpf run` 看守和 `concordd guard`；核心停止后只剩 concordd。
+- **撤回 r9 的「concordd 崩溃后自动拉起」**：看门进程 `concordd guard` 删除，`concordd web start` 直接起 `concordd serve`（新会话、oom_score_adj -1000）。concordd 被杀 / 崩溃后面板、核心看守和自动更新停到下次 `concordd web start` / `service start` 或重启手机；核心不受影响，下次 serve 会接管它。升级后还在运行的 r9 看门进程在第一次 `web stop` 时一并停掉。
+- eBPF 数据面从 kited 进程搬进库 `native/core-ebpf`，由打了补丁的核心加载（配置生成写 `ebpf:` 段，订阅自带的 `ebpf:` 段丢弃；状态见核心 `GET /ebpf`；网络切换时核心自己关连接、清 DNS 缓存）。内核里的程序名、tc handle、pin 目录不变，旧 kited 与新核心能互相清理。核心异常退出（含被 SIGKILL / OOM）后 concordd 先清掉 eBPF，再按 `FAIL_MODE` 处理。
+- 核心是静态程序，concordd 直接执行它，`lib/`（musl 加载器和运行库）不再随包，安装时删除旧版本留下的 `lib/`。
+- 核心随模块更新：上游官方发布物是动态链接、不带 eBPF 的，`concordd update core` 会拒绝替换并说明原因，面板「工具 → 更新」去掉了升级核心按钮；以前从面板升级过的上游核心在安装时被换回随包的核心。
+- 未完成：concordd 里 kited 的管理和 `concordd ebpf up/run`、`native/kited`、CI 的 kited 任务还在，删除后才能发版（在那之前补丁核心和 kited 不能同时运行）。以上全部未在真机验证。
+
 ### 核心
 - 核心改为从源码构建：上游 concord-net/concord main 固定提交 `7305c410`（2026-12-25，v0.1.1+3 之后 43 个提交）加本仓库 `native/core-patches/` 的补丁，`cargo xtask build-core` 编成静态 aarch64 musl（不再下载预编译的 v0.1.1+3 发布物，`tools/bins.lock` 不再有核心）。版本名 `v0.1.1+3-main.7305c41`。不含可选的 Tailscale 库（静态核心加载不了，构建也不用 Go）。核心是 GPL-3.0-or-later，补丁与构建方法都在本仓库源码里。
 
