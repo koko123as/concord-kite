@@ -3,7 +3,7 @@
 Steers the phone's own TCP/UDP (IPv4, and IPv6 with `--v6`) and, with `--shared-ifaces`, hotspot /
 USB tethering clients' traffic into the concord core's tproxy listener (`127.0.0.1:7893`)
 with tc eBPF and `bpf_sk_assign()` – no iptables TPROXY. Since r8-fix29 it is the module's only
-data plane: `files/scripts/ebpf.sh` runs `kited probe`, checks for other transparent proxies,
+data plane: `concordd ebpf` (native/concordd/src/ebpf.rs) runs `kited probe`, checks for other transparent proxies,
 then starts `kited up` under a small supervisor and calls `kited down` when the core stops or the
 watchdog (concordd since r8-fix30) takes the rules down (`FAIL_MODE=open`).
 The binary ships in the module as `bin/kited` (static aarch64 musl, built by CI).
@@ -150,7 +150,7 @@ BPF-to-BPF calls or tail calls (arm64 needs 6.0+ to mix them); everything is inl
 
 | feature | flag | programs | kernel side |
 | --- | --- | --- | --- |
-| per-app selection | `--uid-mode bypass\|proxy --uid-file F` | `kited_egress_{eth,rawip}_u` | `bpf_get_socket_uid()` → `KITED_UID` (uid → bits: bypass / selected / IPv6-system). Same semantics as `apps.sh` `app_filter`; overflowuid (no full socket) matches nothing, as `-m owner` |
+| per-app selection | `--uid-mode bypass\|proxy --uid-file F` | `kited_egress_{eth,rawip}_u` | `bpf_get_socket_uid()` → `KITED_UID` (uid → bits: bypass / selected / IPv6-system). Same semantics as `concordd apps filter` (was apps.sh `app_filter`); overflowuid (no full socket) matches nothing, as `-m owner` |
 | IPv6 | `--v6 [--fake6 A]` | `kited_egress_{eth,rawip}_u6`, `kited_lo_ingress6` | IPv6 parse (≤ 4 extension headers, fragments pass), v6 `bpf_sk_assign` with listener `[::1]:port`, `ip -6 rule fwmark … iif lo lookup T` + `local ::/0 dev lo table T`; reserved ranges and `KITED_LOCAL6` (hash, no LPM) pass, NAT64 `64:ff9b::/96` is steered; IPv6 owned by an AF_INET socket (clat translation) passes (`bypass_clat`); uid 1000/1001/1029 pass; unsteered packets from `--fake6` are dropped (`fake6_drop`). Active only while the core listens on `[::]:port` |
 | fake IPv6 | `--v6 --fake6 A` | the uplink program on the dummy link `concord6` | kited creates `concord6` (RTM_NEWLINK kind dummy, up), `A/128 nodad` on it, and `default dev concord6 src A metric 4096` in the table of every uplink network without real global IPv6 (no 2000::/3 address on its interfaces – for `v4-X` also on `X` – and no other IPv6 default route in that table), only while IPv6 is active; event driven (same resync), recorded in state.json `fake6` and removed on exit / `down` (no state file: the link by name). Only `concord6`'s own IPv6 sysctls are written. No dummy support: feature `fake6` failed, nothing faked. `probe --fake6` checks dummy support |
 | hotspot / USB tethering | `--shared-ifaces PATTERNS` | `kited_dn_{eth,rawip}[6]` on the downstream's clsact **ingress** | mark \|= steer, `bpf_sk_assign` right there (tc ingress may assign), iif-less `ip rule fwmark … lookup T`; local / reserved destinations and port 53 pass. The default network's interface is never a downstream; downstream interfaces are removed from the uplinks |

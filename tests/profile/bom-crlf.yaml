@@ -1,0 +1,4 @@
+﻿proxies:
+  - {name: b1, type: socks5, server: 192.0.2.3, port: 1}
+proxy-groups:
+  - {name: G1, type: select, proxies: [b1]}

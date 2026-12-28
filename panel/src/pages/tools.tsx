@@ -294,6 +294,9 @@ function UpdatePage() {
         <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={() => upgrade('module')} disabled={upgrading}>升级</Button> : undefined} />
         <ListItem title="核心" subtitle={sub(chk?.core || undefined)} trailing={chk?.core?.available ? <Button onClick={() => upgrade('core')} disabled={upgrading}>升级</Button> : undefined} />
       </Section>
+      <Section title="网络" icon="globe">
+        <Bool k="UPDATE_VIA_CORE" title="检查更新 / 升级经核心" sub="开：核心运行时经核心的本机入站（按规则和所选节点）访问 GitHub；关：直连" />
+      </Section>
       {err && !checking && (
         <div class="op-error gap-top" role="alert">
           <span>{err}</span>

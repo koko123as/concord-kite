@@ -125,7 +125,11 @@ jobs:
           key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
 
       - name: Unit tests
-        run: cargo +stable test --release
+        # (the integration tests in tests/ need the pinned qjs / curl, the panel and Chromium:
+        # the build job runs them against the packed binary)
+        run: |
+          cargo +stable test --release --bins
+          cargo +stable test --release --tests --no-run
 
       - name: Static binary
         run: |
@@ -209,39 +213,53 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq mksh busybox python3-yaml curl xz-utils zip
           command -v gh > /dev/null || sudo apt-get install -y -qq gh
-      - name: Syntax check (mksh and busybox sh)
+      - name: Syntax check (dash, mksh and busybox sh)
         run: |
           fail=0
-          for f in files/scripts/*.sh customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
+          for f in customize.sh service.sh action.sh uninstall.sh tests/*.sh tools/*.sh; do
+            [ -e "$f" ] || continue
+            dash -n "$f" || { echo "dash: $f"; fail=1; }
             mksh -n "$f" || { echo "mksh: $f"; fail=1; }
             busybox sh -n "$f" || { echo "busybox: $f"; fail=1; }
           done
           exit $fail
-      - name: Script tests (mksh, busybox sh, dash)
+      - name: Module manager entries (mksh, busybox sh, dash)
         env:
+          # tests/entries.sh: the four entry scripts as the module manager runs them (sourced /
+          # run by its shell) and what they hand to concordd install / boot / uninstall
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
+        run: |
+          for s in mksh "busybox sh" dash; do echo "== $s tests/entries.sh"; $s tests/entries.sh || exit 1; done
+      - name: Install toolchain and Playwright (integration tests)
+        run: |
+          rustup toolchain install stable --profile minimal
+          python3 -m venv --system-site-packages /tmp/pw
+          /tmp/pw/bin/pip install -q playwright==1.49.1
+          /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/concordd/target
+          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
+      - name: Integration tests (cargo, against the packed concordd)
+        working-directory: native/concordd
+        env:
+          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, geo, service,
+          # api (panel API contract), daemon, dataplane, panel_e2e (headless Chromium); they run
+          # the static aarch64 binary that ships, not the one cargo builds
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |
           node --version
-          for s in mksh "busybox sh" dash; do
-            for t in static settings lock dataplane gen; do echo "== $s tests/$t.sh"; $s tests/$t.sh || exit 1; done
-          done
-      - name: Panel API contract and daemon tests (concordd)
-        env:
-          CONCORDD: ${{ github.workspace }}/files/bin/concordd
-        run: |
-          for s in mksh "busybox sh" dash; do echo "== $s tests/api.sh"; $s tests/api.sh || exit 1; done
-          BENCH=1 sh tests/api.sh | grep '^bench'
-          SERVER=cgi BENCH=1 sh tests/api.sh | grep -E '^bench|^passed'
-          sh tests/daemon.sh
-      - name: Panel end-to-end test (concordd + mock core controller + headless Chromium)
-        env:
-          CONCORDD: ${{ github.workspace }}/files/bin/concordd
-        run: |
-          python3 -m venv /tmp/pw
-          /tmp/pw/bin/pip install -q playwright==1.49.1
-          /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }
-          PATH=/tmp/pw/bin:$PATH SHOTS=$RUNNER_TEMP/panel-shots sh tests/panel-e2e.sh
+          export PATH=/tmp/pw/bin:$PATH SHOTS=$RUNNER_TEMP/panel-shots
+          cargo +stable test --release --tests -- --nocapture
+          BENCH=1 cargo +stable test --release --test api -- --nocapture | grep '^bench'
+          # the frozen r8-fix29 shell CGI the API goldens were recorded from (busybox httpd): for
+          # comparison only
+          API_SERVER=cgi BENCH=1 cargo +stable test --release --test api -- --nocapture | grep -E '^bench|passed'
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}
         with:
@@ -256,10 +274,13 @@ jobs:
           grep -q "\"zipUrl\": \".*/${GITHUB_REF_NAME}/concord_tproxy-${GITHUB_REF_NAME}.zip\"" update.json || { echo "update.json zipUrl does not match tag"; exit 1; }
       - name: Package
         run: |
-          chmod 755 files/scripts/*.sh *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
+          chmod 755 *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
           chmod 644 files/bin/concord.tag
           for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }
+          # files/scripts holds data files only (concordd install copies them; no shell left)
+          for f in settings.def override.mjs profile.default.yaml; do test -s files/scripts/$f || { echo "files/scripts/$f missing"; exit 1; }; done
+          if ls files/scripts/*.sh > /dev/null 2>&1; then echo "shell scripts in files/scripts: $(ls files/scripts/*.sh)"; exit 1; fi
           ref=${GITHUB_REF_NAME//\//-}
           name=concord_tproxy-${ref}.zip
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot

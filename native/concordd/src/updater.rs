@@ -6,12 +6,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_script, tail_lines, token,
+    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
     trim_log, valid_id, Limit, Paths, STATE_LOCK,
 };
 
@@ -70,18 +70,23 @@ pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, not_before: u64) -> Vec<(u64, 
 fn run_profile(p: &Paths, id: &str) {
     let meta = p.prof.join(id).join("meta");
     let name = kv_get(&read_text(&meta).unwrap_or_default(), "name").unwrap_or_default();
-    let o = run_script(p, "profiles.sh", &["update", id], None, true, Limit::Download);
-    if o.code == 0 {
+    let r = crate::profile::run(p, &["update", id], b"");
+    if let Ok(d) = &r {
+        if !d.warn.is_empty() {
+            log(p, "updater", &format!("{name}: {}", redact(&d.warn, &token(p))));
+        }
+    }
+    if r.is_ok() {
         meta_set(&meta, "retry_at", "0");
         log(p, "updater", &format!("updated {name}"));
         if current_id(p) == id {
-            let a = run_script(p, "concord.sh", &["apply"], None, true, Limit::Apply);
+            let a = run_service(p, &["apply"], true, Limit::Apply);
             let last = tail_lines(&a.stdout, 1);
             log(p, "updater", &format!("apply: {}", last.split(' ').next().unwrap_or("")));
         }
     } else {
         meta_set(&meta, "retry_at", &(now_secs() + 1800).to_string());
-        let why = tail_lines(&redact(&o.stderr, &token(p)), 1);
+        let why = tail_lines(&redact(&r.err().unwrap_or_default(), &token(p)), 1);
         log(p, "updater", &format!("update failed for {name}: {why}"));
     }
 }
@@ -140,8 +145,8 @@ pub fn start(p: Arc<Paths>) {
                     }
                     Job::Geo => {
                         crate::util::set_caller("updater:geo");
-                        let o = run_script(&p, "geo.sh", &["update"], None, true, Limit::Download);
-                        if o.code != 0 {
+                        // a failure is in service.log already (geo: failed ...)
+                        if crate::geo::update(&p, false, Instant::now() + Limit::Download.dur()).is_err() {
                             geo_retry = now_secs() + 1800;
                         }
                     }

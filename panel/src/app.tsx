@@ -59,7 +59,7 @@ function Login() {
         >
           <img class="login-logo" src="./favicon.svg" alt="" />
           <p class="login-sub">输入面板密码（token）</p>
-          <Field label="密码" name="token" type="password" value={v} onInput={setV} autofocus error={err} hint="root 终端运行 concord.sh token 查看；concord.sh panel 会直接打开已登录的面板" />
+          <Field label="密码" name="token" type="password" value={v} onInput={setV} autofocus error={err} hint="root 终端运行 /data/adb/concord/bin/concordd service token 查看；concordd service panel 会直接打开已登录的面板" />
         </DialogBox>
       </form>
     </div>

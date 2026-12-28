@@ -4,7 +4,7 @@ import { setToken } from './api';
 import { refreshStatus } from './data';
 import './styles.css';
 
-// `concord.sh panel` and the KernelSU page open #/?token=...: keep it and drop it from the URL
+// `concordd service panel` and the KernelSU page open #/?token=...: keep it and drop it from the URL
 // (also while the panel is open: the browser may reuse the tab, which only changes the hash)
 function takeToken(): boolean {
   const h = location.hash;

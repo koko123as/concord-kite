@@ -1,8 +1,8 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
-//! of r8-fix29 (tests/api.sh holds its recorded answers): token / Host / Origin checks, status
+//! of r8-fix29 (native/concordd/tests/api.rs holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that need the module's scripts (profiles.sh, concord.sh apply / start / stop, geo.sh,
-//! upgrade.sh, ebpf.sh) still run them, under the state lock.
+//! that start / stop / apply run `concordd service ...` (and `concordd ebpf`) as a child process, under
+//! the state lock; module / core updates are update.rs, Geo updates geo.rs.
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_script, tail_lines,
-    token, valid_id, Limit, Out, Paths, STATE_LOCK,
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_ebpf, run_service,
+    tail_lines, token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -139,33 +139,31 @@ impl Ctx<'_> {
     fn running(&self) -> bool {
         alive(&self.p.run.join("concord.pid"), "concord").is_some()
     }
-    /// profiles.sh ARGS (stdin optional); its error (last 3 lines, redacted) as a 400 answer
+    /// `profile::run` ARGS (in-process; the caller holds the state lock); its error (last 3
+    /// lines, redacted) as a 400 answer
     fn profiles(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, Response> {
-        let l = match args.first().copied().unwrap_or("") {
-            "add-url" | "update" | "set-url" | "put-script" => Limit::Download,
-            "update-all" => Limit::UpdateAll,
-            _ => Limit::Profile,
-        };
-        let o = run_script(self.p, "profiles.sh", args, Some(stdin.unwrap_or(b"")), true, l);
-        let o = in_time(o, "配置操作", l)?;
-        if o.code != 0 {
-            let e = redact(&o.stderr, &self.tok);
-            let e = tail_lines(&e, 3);
-            let mut m: String = e.split('\n').map(|l| format!("{l} ")).collect();
-            if e.is_empty() {
-                m = format!("操作失败：{}", why(&o, &self.tok, 3));
+        match crate::profile::run(self.p, args, stdin.unwrap_or(b"")) {
+            Ok(d) => {
+                if !d.warn.is_empty() {
+                    crate::util::log(self.p, "profile", &redact(&d.warn, &self.tok));
+                }
+                let mut s = String::from_utf8_lossy(&d.out).into_owned();
+                while s.ends_with('\n') {
+                    s.pop();
+                }
+                Ok(s)
             }
-            return Err(bad(&m));
+            Err(e) => {
+                let e = redact(&e, &self.tok);
+                let e = tail_lines(&e, 3);
+                let m: String = e.split('\n').map(|l| format!("{l} ")).collect();
+                Err(bad(&m))
+            }
         }
-        let mut s = o.stdout;
-        while s.ends_with('\n') {
-            s.pop();
-        }
-        Ok(s)
     }
-    /// concord.sh apply -> "apply":{"state":..,"message":..}
+    /// service apply -> "apply":{"state":..,"message":..}
     fn apply_json(&self) -> String {
-        let o = run_script(self.p, "concord.sh", &["apply"], None, true, Limit::Apply);
+        let o = run_service(self.p, &["apply"], true, Limit::Apply);
         let last = if o.timed_out {
             format!("ERROR 生成并应用配置超时（{} 秒），已终止", Limit::Apply.secs())
         } else {
@@ -235,7 +233,7 @@ fn api(p: &Paths, req: &Request) -> R {
     if !id.is_empty() && !valid_id(&id) {
         return Err(bad("bad id"));
     }
-    // the trigger every script this request runs logs (concord.sh / ebpf.sh state changes)
+    // the trigger every child this request runs logs (service / ebpf state changes)
     let op = qs(&req.query, "op");
     crate::util::set_caller(&if op.is_empty() { format!("api:{a}") } else { format!("api:{a}:{op}") });
     let c = Ctx { p, req, ini, tok, id };
@@ -346,7 +344,7 @@ fn core(c: &Ctx) -> R {
         return Err(bad("bad op"));
     }
     let l = if op == "stop" { Limit::Stop } else { Limit::Start };
-    let o = run_script(c.p, "concord.sh", &[op.as_str()], None, true, l);
+    let o = run_service(c.p, &[op.as_str()], true, l);
     if o.timed_out {
         crate::updater::wake();
         let what = match op.as_str() {
@@ -363,8 +361,8 @@ fn core(c: &Ctx) -> R {
     let st = match alive(&c.p.run.join("concord.pid"), "concord") {
         Some(pid) => format!("running pid {pid}"),
         None => {
-            // the stub-friendly path: ask concord.sh like the CGI did
-            let s = run_script(c.p, "concord.sh", &["status"], None, true, Limit::Quick).stdout;
+            // the stub-friendly path: ask `service status` like the CGI asked concord.sh
+            let s = run_service(c.p, &["status"], true, Limit::Quick).stdout;
             let s = s.trim_end().to_string();
             if s.is_empty() {
                 "stopped".into()
@@ -378,7 +376,7 @@ fn core(c: &Ctx) -> R {
         Ok(ok(&format!("\"status\":{},\"message\":{}", json_str(&st), json_str(&msg))))
     } else {
         let m = if msg.is_empty() {
-            format!("concord.sh {op} 失败（退出码 {}，没有输出）", o.code)
+            format!("concordd service {op} 失败（退出码 {}，没有输出）", o.code)
         } else {
             msg
         };
@@ -387,88 +385,8 @@ fn core(c: &Ctx) -> R {
 }
 
 // ------------------------------------------------------------------ profiles
-fn esc(s: &str) -> String {
-    let j = json_str(s);
-    j[1..j.len() - 1].to_string()
-}
-
-fn profile_ids(p: &Paths) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for l in cat(&p.prof.join("order")).lines() {
-        ids.push(l.to_string());
-    }
-    let mut dirs: Vec<String> = fs::read_dir(&p.prof)
-        .map(|r| r.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    dirs.sort();
-    ids.extend(dirs);
-    let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|i| seen.insert(i.clone())).filter(|i| valid_id(i) && p.prof.join(i).is_dir()).collect()
-}
-
-fn profile_json(p: &Paths, id: &str, cur: &str) -> String {
-    let d = p.prof.join(id);
-    let meta = read_text(&d.join("meta")).unwrap_or_default();
-    let m = |k: &str| kv_get(&meta, k).unwrap_or_default();
-    let num = |s: String| {
-        let d = digits(&s);
-        let t = d.trim_start_matches('0');
-        if t.is_empty() {
-            "0".to_string()
-        } else {
-            t.to_string()
-        }
-    };
-    let nr = read_text(&d.join("rules")).map(|t| t.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
-    let sc = if nonempty(&d.join("script_url")) {
-        "remote"
-    } else if nonempty(&d.join("script.js")) {
-        "local"
-    } else {
-        "none"
-    };
-    let ui = m("userinfo");
-    let userinfo = if ui.is_empty() {
-        "null".to_string()
-    } else {
-        let mut u: Vec<(String, String)> = Vec::new();
-        for part in ui.split(';') {
-            let q: String = part.chars().filter(|c| *c != ' ').collect();
-            if let Some((k, v)) = q.split_once('=') {
-                if !u.iter().any(|(x, _)| x == k) {
-                    u.push((k.to_string(), v.to_string()));
-                }
-            }
-        }
-        let g = |k: &str| num(u.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default());
-        format!(
-            "{{\"upload\":{},\"download\":{},\"total\":{},\"expire\":{}}}",
-            g("upload"),
-            g("download"),
-            g("total"),
-            g("expire")
-        )
-    };
-    format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\",\"type\":\"{}\",\"mode\":\"{}\",\"updated\":{},\"interval\":{},\"current\":{},\"hasConfig\":{},\"rules\":{},\"script\":\"{}\",\"userinfo\":{}}}",
-        id,
-        esc(&m("name")),
-        esc(&m("type")),
-        esc(&m("mode")),
-        num(m("updated")),
-        num(m("interval")),
-        id == cur,
-        nonempty(&d.join("config.yaml")),
-        nr,
-        sc,
-        userinfo
-    )
-}
-
 fn profiles_list(p: &Paths) -> String {
-    let cur = current_id(p);
-    let items: Vec<String> = profile_ids(p).iter().map(|id| profile_json(p, id, &cur)).collect();
-    format!("[{}]\n", items.join(","))
+    crate::profile::list_json(p)
 }
 
 fn profile_add(c: &Ctx) -> R {
@@ -603,76 +521,12 @@ fn script(c: &Ctx) -> R {
     ))
 }
 
-/// proxy-group names of a profile (profiles.sh groups, the same line rules)
-fn group_names(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut on = false;
-    for raw in text.lines() {
-        let l = raw.trim_end_matches('\r');
-        if let Some(c) = l.chars().next() {
-            if !matches!(c, ' ' | '\t' | '#' | '-') {
-                on = l.starts_with("proxy-groups:");
-                continue;
-            }
-        }
-        if !on {
-            continue;
-        }
-        let Some(pos) = l.find("name:") else { continue };
-        let t = l.trim_start_matches(' ');
-        let lead_ok = {
-            let after_dash = t.strip_prefix('-').map(|r| r.trim_start_matches(' '));
-            match after_dash {
-                Some(r) => r.starts_with("name:") || r.starts_with("{name:") || r.starts_with('{'),
-                None => l.starts_with(' ') && t.starts_with("name:"),
-            }
-        };
-        if !lead_ok {
-            continue;
-        }
-        let v = l[pos + 5..].trim_start_matches([' ', '\t']);
-        let name = if let Some(r) = v.strip_prefix('"') {
-            r.split('"').next().unwrap_or("").to_string()
-        } else if let Some(r) = v.strip_prefix('\'') {
-            r.split('\'').next().unwrap_or("").to_string()
-        } else {
-            let mut s = v.split([',', '}']).next().unwrap_or("").to_string();
-            // sub(/[ \t]+#.*$/, ""): a comment after blanks
-            let b = s.as_bytes();
-            if let Some(i) = (1..b.len()).find(|&i| b[i] == b'#' && (b[i - 1] == b' ' || b[i - 1] == b'\t')) {
-                s.truncate(i);
-            }
-            s.trim_end_matches([' ', '\t']).to_string()
-        };
-        if !name.is_empty() && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    out
-}
-
 fn groups(c: &Ctx) -> R {
     c.need_id()?;
-    let d = c.p.prof.join(&c.id);
-    if !d.is_dir() {
-        return Err(bad("配置不存在 "));
+    match crate::profile::groups_json(c.p, &c.id) {
+        Ok(j) => Ok(json("200 OK", j)),
+        Err(e) => Err(bad(&format!("{e} "))),
     }
-    let meta = read_text(&d.join("meta")).unwrap_or_default();
-    let src = if kv_get(&meta, "mode").as_deref() == Some("full") {
-        d.join("config.yaml")
-    } else {
-        let pf = c.p.dir.join("profile.yaml");
-        if read_text(&pf).map(|t| t.contains("__SUB_URL__")).unwrap_or(false) {
-            pf
-        } else {
-            c.p.script("profile.default.yaml")
-        }
-    };
-    let mut names = group_names(&read_text(&src).unwrap_or_default());
-    names.push("DIRECT".into());
-    names.push("REJECT".into());
-    let items: Vec<String> = names.iter().map(|n| json_str(n)).collect();
-    Ok(json("200 OK", format!("[{}]\n", items.join(","))))
 }
 
 // ------------------------------------------------------------------ options / settings
@@ -798,7 +652,7 @@ fn settings(c: &Ctx) -> R {
     let mut res = String::new();
     if rs && c.running() {
         // core IPv6 + listener + ip6tables all change: full restart
-        let o = run_script(c.p, "concord.sh", &["restart"], None, true, Limit::Start);
+        let o = run_service(c.p, &["restart"], true, Limit::Start);
         let all = format!("{}{}", o.stdout, o.stderr);
         if o.timed_out {
             res = format!("核心重启超时（{} 秒），已终止", Limit::Start.secs());
@@ -817,8 +671,8 @@ fn settings(c: &Ctx) -> R {
         regen = false;
     }
     if tp && c.running() {
-        // ebpf.sh up takes the running data plane down first
-        let o = run_script(c.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
+        // ebpf up takes the running data plane down first
+        let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
         if o.timed_out {
             res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
         } else if o.code == 0 {
@@ -1068,7 +922,7 @@ fn extract_icon(apk: &Path, am: u64, f: &Path, none: &Path, lab: &Path) {
 
 // ------------------------------------------------------------------ proxy-group icons
 /// `icon:` of a proxy group (an http(s) address, usually GitHub raw / jsDelivr): fetched once by
-/// fetchicon.sh with short time limits (through the core when it runs, then direct), kept in
+/// `fetch::icon` with short time limits (through the core when it runs, then direct), kept in
 /// run/groupicons, served from this origin so the panel needs no outside access. A failure is
 /// remembered for an hour; the panel shows the group's first letter meanwhile.
 fn groupicon(c: &Ctx) -> R {
@@ -1090,11 +944,10 @@ fn groupicon(c: &Ctx) -> R {
         let _g = FETCH.lock();
         if !nonempty(&f) {
             let tmp = dir.join(format!("{key}.tmp"));
-            let o =
-                run_script(c.p, "fetchicon.sh", &[u.as_str(), tmp.to_str().unwrap_or("")], None, false, Limit::Icon);
+            let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
-            if o.code == 0 && !o.timed_out && crate::apk::image_type(&data).is_some() {
+            if ok && crate::apk::image_type(&data).is_some() {
                 let _ = fs::write(&f, &data);
                 let _ = fs::remove_file(&none);
             } else {
@@ -1163,8 +1016,7 @@ fn revisions(c: &Ctx) -> R {
         if ts.is_empty() {
             return Err(bad("ts?"));
         }
-        let o =
-            in_time(run_script(c.p, "concord.sh", &["rollback", &ts], None, true, Limit::Apply), "回滚", Limit::Apply)?;
+        let o = in_time(run_service(c.p, &["rollback", &ts], true, Limit::Apply), "回滚", Limit::Apply)?;
         return script_result(&o, "回滚失败", &c.tok);
     }
     Ok(json("200 OK", revisions_json(c.p)))
@@ -1189,13 +1041,23 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
     Err(fail_d(dflt, &why(o, tok, 3), "500 Internal Server Error"))
 }
 
+/// `geo::update` in-process; downloads that run past CONCORDD_LIMIT_DOWNLOAD are killed and the
+/// answer is the same 504 as for a script that timed out
 fn geo_update(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
-    let o = run_script(c.p, "geo.sh", &["update", "force"], None, true, Limit::Download);
+    let l = Limit::Download;
+    let t0 = std::time::Instant::now();
+    let r = crate::geo::update(c.p, true, t0 + l.dur());
     crate::updater::wake();
-    let o = in_time(o, "更新 Geo 数据", Limit::Download)?;
-    script_result(&o, "更新 Geo 数据失败", &c.tok)
+    match r {
+        Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m.unwrap_or_default())))),
+        Err(_) if t0.elapsed() >= l.dur() => {
+            crate::util::log(c.p, "concordd", &format!("geo update force timed out after {} s, killed", l.secs()));
+            Err(timeout("更新 Geo 数据", l))
+        }
+        Err(e) => Err(fail(&redact(&e, &c.tok), "500 Internal Server Error")),
+    }
 }
 
 fn update(c: &Ctx) -> R {
@@ -1207,78 +1069,21 @@ fn update(c: &Ctx) -> R {
     match op.as_str() {
         "check" | "" => {
             let ch = if ch.is_empty() { "release" } else { &ch };
-            // no state lock: a check changes nothing
-            let o = run_script(c.p, "upgrade.sh", &["check", ch], None, false, Limit::Check);
-            let o = in_time(o, "检查更新", Limit::Check)?;
-            match check_json(&o.stdout) {
-                Some(s) => Ok(json("200 OK", s)),
-                None => {
-                    // the script printed no answer: say why (its stderr / last output / exit code),
-                    // in service.log too, so a device report can be read without the panel
-                    let w = why(&o, &c.tok, 3);
-                    crate::util::log(c.p, "concordd", &format!("upgrade.sh check: no answer: {w}"));
-                    Err(fail_d("检查更新失败（upgrade.sh 没有给出结果）", &w, "502 Bad Gateway"))
-                }
-            }
+            // no state lock: a check changes nothing; both parts are bounded (update.rs)
+            Ok(json("200 OK", crate::update::check(c.p, ch)))
         }
         "module" | "core" => {
             c.post_only()?;
             let _g = lock!(c);
             let ch = if ch.is_empty() { "auto" } else { &ch };
-            let o = run_script(c.p, "upgrade.sh", &[op.as_str(), ch], None, true, Limit::Download);
-            let o = in_time(o, if op == "module" { "升级模块" } else { "升级核心" }, Limit::Download)?;
-            script_result(&o, if op == "module" { "升级模块失败" } else { "升级核心失败" }, &c.tok)
+            let r = if op == "module" { crate::update::module(c.p) } else { crate::update::core(c.p, ch, true) };
+            match r {
+                Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
+                Err(e) => Err(fail(&e, "500 Internal Server Error")),
+            }
         }
         _ => Err(bad("bad op")),
     }
-}
-
-/// The JSON object upgrade.sh check printed, from its first line that opens one to the end of the
-/// output, made valid: a raw newline / tab / control byte inside a string (a shell whose json_str
-/// let one through, a multi-line `concord --version`) is escaped instead of failing the whole
-/// check. None when there is no balanced object.
-fn check_json(stdout: &str) -> Option<String> {
-    let start = stdout
-        .find("{\"module\"")
-        .or_else(|| stdout.lines().find(|l| l.starts_with('{')).and_then(|l| stdout.find(l)))?;
-    let mut o = String::new();
-    let (mut ins, mut esc, mut depth) = (false, false, 0i32);
-    for ch in stdout[start..].chars() {
-        if ins {
-            if esc {
-                esc = false;
-                o.push(ch);
-            } else if ch == '\\' {
-                esc = true;
-                o.push(ch);
-            } else if ch == '"' {
-                ins = false;
-                o.push(ch);
-            } else if ch == '\n' {
-                o.push_str("\\n");
-            } else if ch == '\t' {
-                o.push_str("\\t");
-            } else if !ch.is_control() {
-                o.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' => ins = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth -= 1,
-            c if c.is_whitespace() => continue,
-            _ => {}
-        }
-        o.push(ch);
-        if depth == 0 {
-            return Some(o);
-        }
-        if depth < 0 {
-            return None;
-        }
-    }
-    None
 }
 
 /// a=exitip: the core's exit address, looked up through the core (crate::exitip)
@@ -1338,7 +1143,7 @@ fn diag(c: &Ctx) -> R {
     static DIAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_g) = DIAG.try_lock() else { return Err(fail("诊断正在进行，请稍后再试", "409 Conflict")) };
     let _ = fs::remove_file(&c.p.diag_file);
-    let o = run_script(c.p, "concord.sh", &["diag"], None, false, Limit::Diag);
+    let o = run_service(c.p, &["diag"], false, Limit::Diag);
     if o.timed_out {
         return Err(timeout("诊断", Limit::Diag));
     }
@@ -1355,31 +1160,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_answer_is_made_valid() {
-        let good = "{\"module\":{\"installed\":\"a\"},\"core\":{\"error\":\"x\",\"detail\":\"y\"}}\n";
-        assert_eq!(check_json(good).unwrap(), good.trim_end());
-        // a raw newline / tab inside a string (older mksh json_str, multi-line --version)
-        let raw =
-            "noise\n{\"module\":{\"installed\":\"v1\nbuilt x\"},\n\"core\":{\"error\":\"e\",\"detail\":\"a\tb\"}}\n";
-        assert_eq!(
-            check_json(raw).unwrap(),
-            "{\"module\":{\"installed\":\"v1\\nbuilt x\"},\"core\":{\"error\":\"e\",\"detail\":\"a\\tb\"}}"
-        );
-        assert!(check_json("ERROR x\n").is_none());
-        assert!(check_json("{\"module\":{\"installed\":\"cut").is_none());
-    }
-
-    #[test]
     fn query_values() {
         assert_eq!(qs("a=status&id=pa", "id"), "pa");
         assert_eq!(qs("ab=1&a=2", "a"), "2");
         assert_eq!(qs("name=%E6%96%B0+x", "name"), "新 x");
         assert_eq!(qs("a=1", "b"), "");
-    }
-
-    #[test]
-    fn groups_like_profiles_sh() {
-        let y = "proxies:\n  - {name: n1}\nproxy-groups:\n  - name: PROXY\n    type: select\n  - {name: \"A B\", type: url-test}\n  - {name: 'C', type: select}\n  - name: D # note\nrules:\n  - name: X\n";
-        assert_eq!(group_names(y), vec!["PROXY", "A B", "C", "D"]);
     }
 }

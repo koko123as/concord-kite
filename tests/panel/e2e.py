@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Drives the panel in headless Chromium against concordd + the mock controller (tests/panel-e2e.sh
-sets the environment). Prints `ok ...` / `FAIL ...` lines; exits non-zero on any failure."""
+"""Drives the panel in headless Chromium against concordd + the mock controller
+(native/concordd/tests/panel_e2e.rs sets the environment). Prints `ok ...` / `FAIL ...` lines; exits non-zero on any failure."""
 import json
 import os
 import re
@@ -15,7 +15,7 @@ DATA = os.environ["DATA"]
 CALLS = os.environ["CALLS"]
 CTL_CALLS = os.environ["CTL_CALLS"]
 SHOTS = os.environ.get("SHOTS", "")
-FLAGS = os.environ.get("FLAGS", "")  # flag files that make concord.sh diag / stop, upgrade.sh check hang
+FLAGS = os.environ.get("FLAGS", "")  # flag files that make `concordd service` diag / stop, the update check (fake curl) hang
 BASE = f"http://127.0.0.1:{PORT}/"
 
 failures = 0
@@ -114,13 +114,13 @@ def main():
             # the API's documented "this app / group has no icon" answer
             if ("/cgi-bin/api?a=appicon" in u or "/cgi-bin/api?a=groupicon" in u) and r.status == 404:
                 return
-            # the failures the error-path tests provoke on purpose (exit address down, check without
-            # an answer)
-            if r.status == 502 and re.search(r"a=(exitip|update)\b", u):
+            # the failure the error-path tests provoke on purpose (exit address down); the update
+            # check always answers 200 with each part's own error
+            if r.status == 502 and re.search(r"a=exitip\b", u):
                 expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
                 return
             # the time limit answers the hung-action tests provoke on purpose (counted below)
-            if r.status == 504 and re.search(r"a=(diag|update|core)\b", u):
+            if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
                 return
             bad_responses.append(f"{r.status} {r.request.method} {u}")
@@ -178,7 +178,7 @@ def main():
         check(page.wait_for_selector(".bar-title >> text=仪表盘", timeout=8000) is not None, "login: right password opens the dashboard")
         check(page.evaluate("localStorage.getItem('concord/token')") == TOKEN, "login: token kept in localStorage concord/token")
 
-        # token in the URL (concord.sh panel)
+        # token in the URL (concordd service panel)
         page.evaluate("localStorage.clear()")
         page.goto(BASE + "#/?token=" + TOKEN)
         page.wait_for_selector(".bar-title >> text=仪表盘")
@@ -337,7 +337,7 @@ def main():
         shot("10-revisions")
         page.locator(".row").nth(1).click()
         page.locator(".dialog .btn", has_text="回滚").click()
-        check(wait_for(lambda: calls_has("concord.sh rollback")), "profiles: rollback (revisions POST)")
+        check(wait_for(lambda: calls_has("service rollback")), "profiles: rollback (revisions POST)")
         back()
         # delete
         page.locator(".profile-item", has_text="Pasted").locator("[aria-label='更多']").click()
@@ -371,7 +371,8 @@ def main():
         page.wait_for_selector(".row >> text=Country.mmdb")
         shot("13-resources")
         page.locator(".btn", has_text="全部更新").click()
-        check(banner("Geo 数据已更新"), "resources: geo update (geo_update)")
+        check(banner("已更新: Country.mmdb GeoSite.dat，核心已重载"), "resources: geo update (geo_update, concordd geo: newer databases)")
+        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the geo update")
         page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
         back()
@@ -402,12 +403,12 @@ def main():
 
         open_tool("网络")
         shot("15-network")
-        n0 = read(CALLS).count("ebpf.sh up")
+        n0 = read(CALLS).count("ebpf up")
         toggle("网络", "代理热点 / USB 共享", "PROXY_HOTSPOT")
-        check(read(CALLS).count("ebpf.sh up") > n0, "settings: data plane re-applied after a dp key")
+        check(read(CALLS).count("ebpf up") > n0, "settings: data plane re-applied after a dp key")
         text_setting("网络", "共享网卡", "HOTSPOT_IFACES", "ap+ rndis+")
         toggle("网络", "IPv6 透明代理", "IPV6_TPROXY")
-        check(calls_has("concord.sh restart"), "settings: IPV6_TPROXY restarts the core")
+        check(calls_has("service restart"), "settings: IPV6_TPROXY restarts the core")
         # fake IPv6 off: the priority tile is there but disabled, no status block
         if ini("IPV6_FAKE") != "1":
             check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
@@ -427,12 +428,12 @@ def main():
             check(page.locator("text=1020 (wlan0)").count() > 0, "fake6: networks with the fake default route shown")
             check(page.locator(".row", has_text="内核支持 dummy 网卡").locator("text=支持").count() > 0, "fake6: dummy link support shown")
             check(page.locator(".row", has_text="状态").locator("text=已生效").count() > 0, "fake6: feature state shown")
-            n0 = read(CALLS).count("ebpf.sh up")
+            n0 = read(CALLS).count("ebpf up")
             row("IPv6 优先级").click()
             page.locator(".sheet .row", has_text="优先 IPv6").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv6"), "settings: 网络 / IPv6 优先级 -> 优先 IPv6 (FAKE6_PREFER=ipv6)")
             idle()
-            check(read(CALLS).count("ebpf.sh up") > n0, "fake6: changing the priority re-applies the data plane")
+            check(read(CALLS).count("ebpf up") > n0, "fake6: changing the priority re-applies the data plane")
             check(wait_for(lambda: page.locator(".row", has_text="当前假地址").locator("text=重新应用后生效").count() > 0, 10), "fake6: pending address change shown (settings vs applied)")
             shot("15b-network-fake6")
             row("IPv6 优先级").click()
@@ -481,7 +482,9 @@ def main():
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
         page.locator(".row", has_text="模块").locator(".btn", has_text="升级").click()
         page.locator(".dialog .btn", has_text="升级").click()
-        check(wait_for(lambda: calls_has("upgrade.sh module")), "update: module upgrade (update op=module)")
+        check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")
+        check(calls_has("curl https://x.invalid/m.zip.sha256"), "update: module upgrade fetched the zip's sha256")
+        check(banner("重启手机后生效"), "update: module upgrade says a reboot applies it")
         idle()
         shot("19-update")
         back()
@@ -545,10 +548,10 @@ def main():
         check(read(os.path.join(DATA, "profiles", pid[0], "url")).strip() == long_url, "edit: long URL written")
         # the pause button meanwhile
         tab("仪表盘")
-        n = read(CALLS).count("concord.sh stop")
+        n = read(CALLS).count("service stop")
         page.locator(".power").click()
         check(banner("已停止", 15000), "hung: pause works while a diagnosis hangs")
-        check(read(CALLS).count("concord.sh stop") > n, "hung: concord.sh stop really ran")
+        check(read(CALLS).count("service stop") > n, "hung: service stop really ran")
         check(wait_for(lambda: page.locator(".status-card >> text=未运行").count() > 0), "hung: status refreshed from the module")
         page.locator(".power").click()
         check(banner("已启动", 15000), "hung: start works while a diagnosis hangs")
@@ -559,34 +562,36 @@ def main():
         shot("21a-diag-timeout")
         flag("diag.hang", False)
         page.locator(".op-retry").click()
-        # the real concord.sh diag: a UDP query that never gets an answer is cut off, the report ends
+        # the real `concordd service diag`: a UDP query that never gets an answer is cut off, the report ends
         check(wait_for(lambda: page.locator(".pre", has_text="-- 6 raw query").count() > 0 and page.locator(".pre", has_text="-- log").count() > 0, 45), "diag: real report finishes although nc never returns (wd / time limits)")
         check(page.locator(".pre", has_text="FAIL").count() > 0, "diag: failed probes reported")
         shot("21-diag")
         back()
-        # update check that never answers: error + retry, then it works
+        # update check whose downloads never answer: each row says it did not finish in time, the
+        # retry works
         open_tool("更新")
         flag("check.hang")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
-        check(wait_for(lambda: page.locator(".op-error", has_text="检查更新超时").count() > 0, 20), "hung: update check times out with an error")
+        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=秒内没有完成").count() > 0, 20), "hung: update check rows say they did not finish in time")
+        check(page.locator(".row", has_text="模块").locator("text=秒内没有完成").count() > 0, "hung: module row has its own reason")
         flag("check.hang", False)
-        page.locator(".op-retry").click()
+        page.locator(".btn", has_text="重试").first.click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0, 15), "update: retry after the error works")
-        # a check that dies without an answer: the daemon's reason (stderr, exit code) is shown,
-        # both rows say the check failed (none left empty)
+        # both parts fail: each row shows its host and curl's reason (none left empty)
         flag("check.fail")
         page.locator(".btn", has_text=re.compile("检查更新|重试")).first.click()
-        check(wait_for(lambda: page.locator(".op-error", has_text="wd: not found").count() > 0, 15), "update: failed check shows the real reason (detail)")
-        check(page.locator(".op-error", has_text="退出码 2").count() > 0, "update: failed check shows the exit code")
-        check(page.locator(".row", has_text="核心").locator("text=检查失败").count() > 0, "update: core row not empty when the check failed")
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=curl 28").count() > 0, 15), "update: failed module part shows curl's reason")
+        check(page.locator(".row", has_text="核心").locator("text=api.github.com").count() > 0, "update: failed core part names its host")
         shot("19b-update-failed")
         flag("check.fail", False)
         # only the core part fails: the module row shows its version, the core row its own reason
         flag("check.partial")
-        page.locator(".op-error", has_text="wd: not found").locator(".op-retry").click()
-        check(wait_for(lambda: page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, 15), "update: core part's own error with curl's reason")
-        check(page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, "update: module part still shown when the core part fails")
+        page.locator(".btn", has_text="重试").first.click()
+        check(wait_for(lambda: page.locator(".row", has_text="模块").locator("text=可更新").count() > 0, 15), "update: module part still shown when the core part fails")
+        check(page.locator(".row", has_text="核心").locator("text=curl 28").count() > 0, "update: core part's own error with curl's reason")
         flag("check.partial", False)
+        # the switch for updates through the core is on this page
+        check(page.locator(".row", has_text="检查更新 / 升级经核心").count() > 0, "update: via-core switch shown")
         back()
         # pause whose script hangs: error + retry on the dashboard, status from the module
         tab("仪表盘")
@@ -610,9 +615,9 @@ def main():
         open_tool("关于")
         page.wait_for_selector("text=TPROXY_PORT")
         shot("22-about")
-        n = read(CALLS).count("concord.sh restart")
+        n = read(CALLS).count("service restart")
         row("重启核心").click()
-        check(wait_for(lambda: read(CALLS).count("concord.sh restart") > n), "about: restart core (core op=restart)")
+        check(wait_for(lambda: read(CALLS).count("service restart") > n), "about: restart core (core op=restart)")
         idle()
         row("重新生成并应用配置").click()
         check(wait_for(lambda: page.locator(".banner", has_text="热重载").count() > 0), "about: apply (apply)")
@@ -663,7 +668,7 @@ def main():
 
         page.wait_for_timeout(500)
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
-        check(sorted(expected["504"]) == ["core", "diag", "update"], f"network: the provoked time limit answers only ({expected['504']})")
+        check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine

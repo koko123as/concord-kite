@@ -1,0 +1,327 @@
+== install: fresh, BOOTMODE=true (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - Generated the panel password (<T>/data/token)
+ui: - Panel backend started
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+call: concordd web restart caller=<unset>
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 341426d7b5b8
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 228d26ecff81
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 c8f972856d3b
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 91cf4f9e209a
+tree: ./token 600 <32 hex>
+== install: fresh, BOOTMODE=false (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - Generated the panel password (<T>/data/token)
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 341426d7b5b8
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 228d26ecff81
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 c8f972856d3b
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 91cf4f9e209a
+tree: ./token 600 <32 hex>
+== install: again, BOOTMODE=false (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - Kept your settings.ini (new default saved as settings.ini.new)
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 341426d7b5b8
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 228d26ecff81
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 c8f972856d3b
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 91cf4f9e209a
+tree: ./settings.ini.new 644 91cf4f9e209a
+tree: ./token 600 <32 hex>
+== install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - iptables data plane removed (eBPF only); old rules are cleaned up on the next start
+ui: - Kept your settings.ini (new default saved as settings.ini.new)
+ui: - settings.ini: DNS_PORT 1053 -> 1153
+ui: - settings.ini: SUB_DNS=1 added (r5 default for old installs)
+ui: - settings.ini: DATAPLANE removed (eBPF is the only data plane)
+ui: - settings.ini: AUTO_START added
+ui: - settings.ini: PROXY_HOTSPOT added
+ui: - settings.ini: HOTSPOT_IFACES added
+ui: - settings.ini: BLOCK_IPV6 added
+ui: - settings.ini: APP_MODE added
+ui: - settings.ini: BYPASS_PACKAGES added
+ui: - settings.ini: PROXY_PACKAGES added
+ui: - settings.ini: TPROXY_PORT added
+ui: - settings.ini: CONTROLLER_PORT added
+ui: - settings.ini: PROBE_PORT added
+ui: - settings.ini: ROUTING_MARK added
+ui: - settings.ini: TPROXY_MARK added
+ui: - settings.ini: ROUTE_TABLE added
+ui: - settings.ini: RULE_PREF added
+ui: - settings.ini: CORE_GID added
+ui: - settings.ini: EBPF_STEER_MARK added
+ui: - settings.ini: EBPF_ROUTE_TABLE added
+ui: - settings.ini: EBPF_RULE_PREF added
+ui: - settings.ini: EBPF_TC_PRIO added
+ui: - settings.ini: DNS_UPSTREAMS added
+ui: - settings.ini: IPV6_TPROXY added
+ui: - settings.ini: IPV6_FAKE added
+ui: - settings.ini: FAKE6_PREFER added
+ui: - settings.ini: FAKE6 added
+ui: - settings.ini: SUB_UA added
+ui: - settings.ini: WEB_PORT added
+ui: - settings.ini: WEB_AUTO_START added
+ui: - settings.ini: WATCHDOG added
+ui: - settings.ini: FAIL_MODE added
+ui: - settings.ini: WATCHDOG_MAX added
+ui: - settings.ini: SUB_TLS_VERIFY added
+ui: - settings.ini: SUB_AUTO_UPDATE added
+ui: - settings.ini: SUB_CHECK_MINUTES added
+ui: - settings.ini: HEALTH_TUNE added
+ui: - settings.ini: HEALTH_MIN_INTERVAL added
+ui: - settings.ini: KEEPALIVE_TUNE added
+ui: - settings.ini: SKIP_BAD_NODES added
+ui: - settings.ini: GEO_AUTO_UPDATE added
+ui: - settings.ini: GEO_UPDATE_HOURS added
+ui: - settings.ini: UPDATE_VIA_CORE added
+ui: - settings.ini: REV_KEEP added
+ui: - settings.ini: schema 1 -> 3
+ui: - Moved SUB_URL to the profile "默认订阅" (nodes mode)
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+call: concordd web restart caller=<unset>
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 341426d7b5b8
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 4bf5eb77105d
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./profiles/current 600 <id>
+tree: ./profiles/order 600 <id>
+tree: ./profiles/<id>/ 700
+tree: ./profiles/<id>/meta 600 e9cf6e3374c3
+tree: ./profiles/<id>/url 600 0d53bea5a392
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 78051faade05
+tree: ./run/legacy_iptables.pending 644 <time>
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 2519b8245cac
+tree: ./settings.ini.new 644 91cf4f9e209a
+tree: ./token 600 tok
+upgrade: old httpd killed
+== install: panel-upgraded core newer than the bundled one (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - Keeping the core upgraded from the panel (v1.19.10)
+ui: - Generated the panel password (<T>/data/token)
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 f24da276e553
+tree: ./bin/concord.tag 644 ce5755ebccb8
+tree: ./bin/concord.user 644 e3b0c44298fc
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 228d26ecff81
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 c8f972856d3b
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 91cf4f9e209a
+tree: ./token 600 <32 hex>
+== install: WEB_AUTO_START=0, BOOTMODE=true (exit 0)
+ui: - Installing Concord TProxy to <T>/data
+ui: - Kept your settings.ini (new default saved as settings.ini.new)
+ui: - Generated the panel password (<T>/data/token)
+ui: - Panel: http://127.0.0.1:9091/
+ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
+ui:   password only:     su -c '<T>/data/bin/concordd service token'
+ui: - Turn OFF Private DNS in system settings
+modpath: files removed
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 341426d7b5b8
+tree: ./bin/concordd 755 (wrapper)
+tree: ./bin/curl 755 777ce7a95bca
+tree: ./bin/gidrun 755 566d321d8113
+tree: ./bin/kited 755 3ab572a4236e
+tree: ./bin/qjs 755 fa617e14bdeb
+tree: ./lib/ 755
+tree: ./lib/ld-musl-aarch64.so.1 755 ce6b5ae9b5fc
+tree: ./override/ 755
+tree: ./override/options 644 228d26ecff81
+tree: ./profile.yaml 600 df98b2ce4f39
+tree: ./profiles/ 700
+tree: ./run/ 755
+tree: ./run/Country.mmdb 644 ba89f803b8c5
+tree: ./run/GeoSite.dat 644 c8f972856d3b
+tree: ./run/ui/ 755
+tree: ./run/ui/assets/ 755
+tree: ./run/ui/assets/index-1.js 644 fba09b703208
+tree: ./run/ui/index.html 644 b0693dc92f76
+tree: ./scripts/ 755
+tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
+tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
+tree: ./scripts/settings.def 755 bdd6c7ab31da
+tree: ./settings.ini 600 3a8d62278c19
+tree: ./settings.ini.new 644 91cf4f9e209a
+tree: ./token 600 <32 hex>
+== install: not arm64 (exit 1)
+abort: ! arm64 only
+modpath: files left
+tree: no data directory
+== boot: defaults (AUTO_START=1, WEB_AUTO_START=1) (exit 0)
+call: getprop sys.boot_completed
+call: getprop sys.boot_completed
+call: getprop sys.boot_completed
+call: concordd web start caller=service.sh boot
+call: concordd service start caller=service.sh boot
+modpath: files left
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concordd 755 (wrapper)
+tree: ./settings.ini 644 91cf4f9e209a
+== boot: AUTO_START=0 (exit 0)
+call: getprop sys.boot_completed
+call: concordd web start caller=service.sh boot
+modpath: files left
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concordd 755 (wrapper)
+tree: ./settings.ini 644 9775acad0064
+== boot: WEB_AUTO_START=0, AUTO_START quoted (exit 0)
+call: getprop sys.boot_completed
+call: concordd service start caller=service.sh boot
+modpath: files left
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concordd 755 (wrapper)
+tree: ./settings.ini 644 dac338931158
+== boot: module disabled (exit 0)
+modpath: files left
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concordd 755 (wrapper)
+tree: ./settings.ini 644 91cf4f9e209a
+== action (exit 0)
+call: concordd service action caller=action.sh
+modpath: files left
+tree: ./ 755
+tree: ./bin/ 755
+tree: ./bin/concordd 755 (wrapper)
+== uninstall (exit 0)
+call: concordd service stop caller=<unset>
+call: concordd web stop caller=<unset>
+modpath: files left
+tree: no data directory

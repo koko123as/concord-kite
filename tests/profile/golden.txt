@@ -1,0 +1,630 @@
+## profile [list]
+rc=0
+out: []
+tree: order= current=
+## profile [add-url] [] [nodes]
+rc=0
+out: P1
+tree: order=P1  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name=机场 Z
+tree:   meta: type=url
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=6
+tree:   url: http://HOST/sub.yaml?token=s3cret
+## profile [add-url] [Mine] [full]
+rc=0
+out: P2
+tree: order=P1 P2  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name=机场 Z
+tree:   meta: type=url
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=6
+tree:   url: http://HOST/sub.yaml?token=s3cret
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+## profile [add-url] [B] [full]
+rc=1
+err: 下载到的不是 Clash/mihomo 配置（可能是 base64 节点列表，试试在模块设置里换 UA，或用订阅转换）
+tree: (unchanged)
+## profile [add-url] [E] [full]
+rc=1
+err: 下载失败：127.0.0.1：返回空内容
+tree: (unchanged)
+## profile [add-url] [C] [full]
+rc=1
+err: 地址要以 http:// 或 https:// 开头
+tree: (unchanged)
+## profile [add-url] [C] [full]
+rc=1
+err: 地址里有不允许的字符
+tree: (unchanged)
+## profile [add-url] [D] [weird]
+rc=1
+err: 模式只能是 full 或 nodes
+tree: (unchanged)
+## profile [add-yaml] [] [nodes]
+rc=0
+out: P3
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name=机场 Z
+tree:   meta: type=url
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=6
+tree:   url: http://HOST/sub.yaml?token=s3cret
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [add-yaml] [X] [full]
+rc=1
+err: 不是 Clash/mihomo 配置（需要 proxies 或 proxy-providers）
+tree: (unchanged)
+## profile [list]
+rc=0
+out: [{"id":"P1","name":"机场 Z","type":"url","mode":"nodes","updated":NOW,"interval":6,"current":true,"hasConfig":true,"rules":0,"script":"none","userinfo":{"upload":10,"download":20,"total":1000,"expire":1900000000}},{"id":"P2","name":"Mine","type":"url","mode":"full","updated":NOW,"interval":0,"current":false,"hasConfig":true,"rules":0,"script":"none","userinfo":null},{"id":"P3","name":"本地配置","type":"file","mode":"nodes","updated":NOW,"interval":0,"current":false,"hasConfig":true,"rules":0,"script":"none","userinfo":null}]
+tree: (unchanged)
+## profile [set] [P1] [name] [ new\na me ]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=6
+tree:   url: http://HOST/sub.yaml?token=s3cret
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [set] [P1] [name] []
+rc=1
+err: 名称不能为空
+tree: (unchanged)
+## profile [set] [P1] [mode] [full]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=6
+tree:   url: http://HOST/sub.yaml?token=s3cret
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [set] [P1] [mode] [weird]
+rc=1
+err: 模式只能是 full 或 nodes
+tree: (unchanged)
+## profile [set] [P1] [interval] [12h]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub.yaml?token=s3cret
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [set] [P1] [interval] [99999]
+rc=1
+err: 间隔最多 8760 小时
+tree: (unchanged)
+## profile [set] [P1] [color] [red]
+rc=1
+err: unknown key
+tree: (unchanged)
+## profile [set] [zz] [name] [x]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [set-url] [P1]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=10; download=20; total=1000; expire=1900000000
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [set-url] [P1]
+rc=1
+err: 地址要以 http:// 或 https:// 开头
+tree: (unchanged)
+## profile [get-url] [P1]
+rc=0
+out: http://HOST/sub2.yaml
+tree: (unchanged)
+## profile [update] [P1]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.yaml 600 408069955
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [update] [P3]
+rc=1
+err: 这个配置不是 URL 订阅
+tree: (unchanged)
+## profile [update] [zz]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [update] [../x]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [get-yaml] [P2]
+rc=0
+out: proxies:
+out:   - {name: b1, type: socks5, server: 192.0.2.3, port: 1}
+out: proxy-groups:
+out:   - {name: G1, type: select, proxies: [b1]}
+tree: (unchanged)
+## profile [put-yaml] [P2]
+rc=1
+err: 不是 Clash/mihomo 配置（需要 proxies 或 proxy-providers）
+tree: (unchanged)
+## profile [put-yaml] [P2]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [put-rules] [P2]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [rules] [P2]
+rc=0
+out: DOMAIN,x.example,DIRECT
+out: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+out: MATCH,PROXY
+tree: (unchanged)
+## profile [put-script] [P2] []
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   script.js 600 99686041
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [get-script] [P2]
+rc=0
+out: const main = (config) => {
+out:   return config;
+out: };
+tree: (unchanged)
+## profile [put-script] [P2] []
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [put-script] [P1] [http://HOST/script.js]
+rc=0
+tree: order=P1 P2 P3  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   meta: script_updated=NOW
+tree:   script.js 600 99686041
+tree:   script_url: http://HOST/script.js
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [get-script-url] [P1]
+rc=0
+out: http://HOST/script.js
+tree: (unchanged)
+## profile [get-script] [P1]
+rc=0
+out: const main = (config) => {
+out:   return config;
+out: };
+tree: (unchanged)
+## profile [put-script] [P1] [http://HOST/missing.js]
+rc=1
+err: 脚本下载失败，没有改动：127.0.0.1：服务器返回错误（curl 22：The requested URL returned error: 404）
+tree: (unchanged)
+## profile [put-script] [P1] [ftp://x.example/s.js]
+rc=1
+err: 脚本地址只支持 http 或 https
+tree: (unchanged)
+## profile [update] [P1]
+rc=0
+tree: (unchanged)
+## profile [groups] [P1]
+rc=0
+out: ["节点选择","Auto","Quoted","DIRECT","REJECT"]
+tree: (unchanged)
+## profile [groups] [P3]
+rc=0
+out: ["PROXY","AUTO","DIRECT","REJECT"]
+tree: (unchanged)
+## profile [groups] [zz]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [select] [P3]
+rc=0
+tree: order=P1 P2 P3  current=P3
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   meta: script_updated=NOW
+tree:   script.js 600 99686041
+tree:   script_url: http://HOST/script.js
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/bom.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [select] [zz]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [set-url] [P2]
+rc=0
+tree: order=P1 P2 P3  current=P3
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   meta: script_updated=NOW
+tree:   script.js 600 99686041
+tree:   script_url: http://HOST/script.js
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/missing.yaml
+tree: P3/ 700
+tree:   config.yaml 600 4103721185
+tree:   meta: name=本地配置
+tree:   meta: type=file
+tree:   meta: mode=nodes
+tree:   meta: updated=NOW
+## profile [update-all]
+rc=1
+err: Mine: 下载失败：127.0.0.1：服务器返回错误（curl 22：The requested URL returned error: 404）
+tree: (unchanged)
+## profile [delete] [P3]
+rc=0
+tree: order=P1 P2  current=P1
+tree: P1/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name= newna me 
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=upload=1; download=2; total=3; expire=4
+tree:   meta: interval=12
+tree:   meta: interval_user=1
+tree:   meta: script_updated=NOW
+tree:   script.js 600 99686041
+tree:   script_url: http://HOST/script.js
+tree:   url: http://HOST/sub2.yaml
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/missing.yaml
+## profile [delete] [zz]
+rc=1
+err: 配置不存在
+tree: (unchanged)
+## profile [list]
+rc=0
+out: [{"id":"P1","name":" newna me ","type":"url","mode":"full","updated":NOW,"interval":12,"current":true,"hasConfig":true,"rules":0,"script":"remote","userinfo":{"upload":1,"download":2,"total":3,"expire":4}},{"id":"P2","name":"Mine","type":"url","mode":"full","updated":NOW,"interval":0,"current":false,"hasConfig":true,"rules":3,"script":"none","userinfo":null}]
+tree: (unchanged)
+## profile [delete] [P1]
+rc=0
+tree: order=P2  current=P2
+tree: P2/ 700
+tree:   config.bak 600 408069955
+tree:   config.yaml 600 4103721185
+tree:   meta: name=Mine
+tree:   meta: type=url
+tree:   meta: mode=full
+tree:   meta: updated=NOW
+tree:   meta: userinfo=
+tree:   rules: DOMAIN,x.example,DIRECT
+tree:   rules: IP-CIDR,192.0.2.0/24,REJECT,no-resolve
+tree:   rules: MATCH,PROXY
+tree:   url: http://HOST/missing.yaml
+## profile [delete] [P2]
+rc=0
+tree: order= current=
+## profile [list]
+rc=0
+out: []
+tree: (unchanged)
+## profile [bogus]
+rc=1
+err: usage: concordd profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate
+tree: (unchanged)
+## profile [migrate]
+rc=0
+out: P4
+tree: order=P4  current=P4
+tree: P4/ 700
+tree:   config.yaml 600 33930850
+tree:   meta: name=默认订阅
+tree:   meta: type=url
+tree:   meta: mode=nodes
+tree:   meta: updated=1767323045
+tree:   url: http://HOST/sub.yaml
+## profile [migrate]
+rc=0
+tree: (unchanged)

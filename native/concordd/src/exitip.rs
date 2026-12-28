@@ -1,5 +1,5 @@
 //! Exit address of the core, as the dashboard's status card shows it (FlClash's current outbound
-//! card). The lookup goes through the core itself: gen.mjs gives every generated profile a
+//! card). The lookup goes through the core itself: the generator (gen.rs) gives every generated profile a
 //! loopback-only HTTP listener (`listeners: concord-probe`, PROBE_PORT, 127.0.0.1, user `probe`
 //! with the panel token as password), and this module sends a plain-HTTP request to an IP service
 //! through it. The core routes that request like any app's (rules, mode, the selected node of the
@@ -76,7 +76,7 @@ pub fn jfield(body: &str, k: &str) -> String {
     o
 }
 
-fn dechunk(b: &[u8]) -> Vec<u8> {
+pub fn dechunk(b: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
     let mut i = 0;
     while i < b.len() {

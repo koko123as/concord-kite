@@ -1,9 +1,9 @@
-//! Core supervision (replaces watchdog.sh). concord.sh still builds the profile, checks ports and
+//! Core supervision (replaces watchdog.sh). `concordd service` builds the profile, checks ports and
 //! handles a rejected profile; it asks the daemon to start and stop the core (`concordd ctl
 //! core-start | core-stop`). The core is the daemon's child; a thread blocks in wait() on it (an
 //! adopted core from before a daemon restart: poll() on its pidfd), so nothing is polled while it
 //! runs. When it dies unexpectedly:
-//!   FAIL_MODE=open (default): take the eBPF data plane down first (ebpf.sh down) so apps go
+//!   FAIL_MODE=open (default): take the eBPF data plane down first (concordd ebpf down) so apps go
 //!                             direct, then restart the core with backoff (2 s, 5 s, 15 s, 60 s)
 //!   FAIL_MODE=closed:         keep the data plane (apps stay offline) and restart with backoff
 //! More than WATCHDOG_MAX crashes within 10 minutes: give up and write run/last_error.
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
-use crate::util::{alive, log, now_secs, pid_alive, protect_pid, run_script, Limit, Paths, STATE_LOCK};
+use crate::util::{alive, log, now_secs, pid_alive, port_listening, protect_pid, run_ebpf, Limit, Paths, STATE_LOCK};
 
 pub enum Ev {
     Start { gidrun: String, reply: Sender<String> },
@@ -69,20 +69,6 @@ struct Sup {
     crashes: u32,
     t0: u64,
     pending: Option<(Pending, Instant)>,
-}
-
-fn tproxy_listening(port: u64) -> bool {
-    let hex = format!(":{:04X}", port);
-    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|f| {
-        fs::read_to_string(f)
-            .map(|t| {
-                t.lines().skip(1).any(|l| {
-                    let c: Vec<&str> = l.split_whitespace().collect();
-                    c.len() > 3 && c[1].to_ascii_uppercase().ends_with(&hex) && c[3] == "0A"
-                })
-            })
-            .unwrap_or(false)
-    })
 }
 
 impl Sup {
@@ -225,7 +211,7 @@ impl Sup {
         match what {
             Pending::Crash => {
                 if ini.get("FAIL_MODE") != "closed" {
-                    run_script(&self.p, "ebpf.sh", &["down"], None, true, Limit::Dataplane);
+                    run_ebpf(&self.p, &["down"], true, Limit::Dataplane);
                 }
                 let max = ini.num("WATCHDOG_MAX", 5) as u32;
                 if self.crashes > max {
@@ -247,11 +233,11 @@ impl Sup {
                         let port = ini.num("TPROXY_PORT", 7893);
                         let t = Instant::now();
                         // the new core's listener (bounded wait right after the start)
-                        while t.elapsed() < Duration::from_secs(15) && pid_alive(pid) && !tproxy_listening(port) {
+                        while t.elapsed() < Duration::from_secs(15) && pid_alive(pid) && !port_listening(port) {
                             std::thread::sleep(Duration::from_millis(500));
                         }
-                        if pid_alive(pid) && tproxy_listening(port) {
-                            let o = run_script(&self.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
+                        if pid_alive(pid) && port_listening(port) {
+                            let o = run_ebpf(&self.p, &["up"], true, Limit::Dataplane);
                             if o.code == 0 {
                                 log(&self.p, "watchdog", &format!("core restarted (pid {pid}), data plane up"));
                             } else {

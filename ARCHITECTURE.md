@@ -1,0 +1,159 @@
+# Concord TProxy 跨组件架构与契约
+
+本文记录各组件的边界、文件布局、唯一事实源和实现约束，按改动领域查阅。仓库协作约定见 [AGENTS.md](AGENTS.md)。
+
+## 系统边界
+
+```text
+面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API）
+终端 / 模块管理器入口（customize.sh、service.sh、action.sh、uninstall.sh） → bin/concordd（命令组）
+concordd ebpf → bin/kited（eBPF 数据面，JSON 事件）、ip / iptables / ip6tables（配套规则，`rules.rs`）
+concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
+```
+
+- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
+- `bin/kited`（Rust，`native/kited`）是唯一的数据面：tc eBPF + `bpf_sk_assign`。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；concordd 的 `rules.rs`（原 `scripts/ebpf-rules.sh`）只维护 eBPF 配套的 ip / ip6tables 规则。
+- 核心（concord，mihomo 系）是第三方二进制，按 `tools/bins.lock` 固定版本下载，本仓库不修改它。
+- concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
+
+## 迁移状态（Shell → Rust）
+
+目标与 NetProxy-Magisk 的 netproxyd 同构（只参考结构，不引入其代码或工具链）：全部用 Rust：最终 Shell 只剩模块管理器的四个入口（`customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`，各一两行只调 `bin/concordd`）；迁完的脚本直接删除、不留过渡薄壳，调用方改为直接调 concordd 子命令。当前进度：
+
+| 领域 | 现在 | 目标 |
+|---|---|---|
+| 配置生成 | `concordd gen`（`gen.rs` / `yaml.rs` / `json.rs`） | 已完成 |
+| 设备路径 | `paths::Layout`（`paths.rs`） | 新代码必须经 Layout；旧代码逐步迁 |
+| 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`upgrade.sh` 已删，终端直接调 `bin/concordd update` | 已完成 |
+| 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
+| 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
+| 核心启停 / 应用 / 回滚 / 诊断 | `concordd service ...`（`service.rs`）+ `supervisor.rs`；`concord.sh` 已删，action.sh / service.sh / uninstall.sh / 面板 / 自动更新直接调 | 已完成 |
+| 数据面启停 / 看守 / 诊断 | `concordd ebpf check / up / down / status / diag / ignored / legacy-down`（`ebpf.rs`，看守是 `concordd ebpf run`）+ 按应用分流 `concordd apps uids`（`apps.rs`）+ 配套 netfilter 规则（`rules.rs`，`ebpf` 的子模块）；`ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`、`ebpf-rules.sh` 已删 | 已完成 |
+| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，`concordd install` 进程内迁移 settings.ini，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
+| Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
+| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，`concordd boot` / `install` / `uninstall`、KernelSU 页面直接调 | 已完成 |
+| 模块管理器入口 | `concordd install MODPATH [BOOTMODE]` / `boot` / `uninstall`（`module.rs`）；`customize.sh` 只剩架构检查、给 concordd 加执行位、把它的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行调 concordd | 已完成 |
+| 公共 Shell 函数 | 无：`scripts/lib.sh` 已删（日志、caller 记录、Clash API、状态锁、trim_log、tz_posix、alive 都在 concordd 的 `util` / `service` / `web` 里）；旧 CGI 的参考测试用 `tests/api/lib-r8-fix32.sh` | 已完成 |
+
+保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口；已压到只调 concordd，customize.sh 因被安装器 source、要用它的 `abort` / `set_perm` / `ui_print` 而多几行）。仓库里已没有其他设备侧 Shell。Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
+
+## 文件布局
+
+源码：
+
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
+- `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
+- `panel/`：面板源码，构建产物进 `files/run/ui`。
+- `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
+- `tools/`：固定版本二进制清单与下载、面板构建。
+
+设备（布局自 r8 起不变，本轮不迁移）：
+
+- `/data/adb/modules/concord_tproxy/`：模块目录（`module.prop`、`service.sh`、`action.sh`、`uninstall.sh`）。
+- `/data/adb/concord/`：程序与用户数据同处一个目录：
+  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`（数据文件）；
+  - `settings.ini`、`profile.yaml`、`token`、`profiles/`、`override/`（用户数据）；
+  - `run/`（运行状态、日志、生成的配置、缓存，可重建）。
+- 所有这些路径只在 `native/concordd/src/paths.rs` 的 `Layout` 里推导；测试用 `CONCORD_DIR` 等环境变量注入临时目录。
+
+## 唯一事实源
+
+| 数据 | 事实源 | 说明 |
+|---|---|---|
+| 模块版本 | `module.prop`（`version` / `versionCode`）+ `update.json` | 发版时一起改，CI 校验 tag 一致 |
+| 核心版本 | `bin/concord.tag`（面板升级过的核心另有 `bin/concord.user` 标记） | 默认版本来自 `tools/bins.lock`；`concordd update core` 替换时写，回滚时恢复 `.bak` |
+| 模块更新来源 | `module.prop` 的 `updateJson`（缺省 main 分支的 `update.json`） | `zipUrl` 与 `zipUrl.sha256` 一起下载核对；测试用 `UPDATE_JSON` 覆盖 |
+| 核心更新来源 | GitHub Release `concord-net/concord`（aarch64 musl 资产 + `SHA256SUMS`） | 测试用 `CORE_REPO` / `CORE_ASSET_RE` / `CONCORD_GITHUB_API` 覆盖 |
+| 更新走哪条路 | `settings.ini` 的 `UPDATE_VIA_CORE`（默认 0） | 1 且核心运行时经核心入站 `127.0.0.1:PROBE_PORT`，否则直连（DoH 回退） |
+| 设置定义 | `scripts/settings.def`（带 schema 版本） | 键、默认值、校验、保留地址段、迁移的 schema；concordd 编译时嵌入（kited 的 build.rs 也读它）；`files/settings.ini` 由 `concordd settings ini` 生成，已安装的由 `concordd settings migrate` 升级（只补缺的键和按 schema 的旧改名，不动用户值） |
+| 设置值 | `/data/adb/concord/settings.ini` | concordd 按「同名键取第一个」读取；面板通过 API 写入（整行替换） |
+| 订阅 / 配置 | `profiles/<id>/`（`meta`、`url`、`config.yaml`、`rules`、`script.js` / `script_url`），当前配置 `profiles/current`，顺序 `profiles/order` | 只由 `profile.rs` 写；`meta` 是 key=value，不被 source |
+| 覆写选项 | `override/options`（LOG_LEVEL / IPV6 / SNIFFER）、`override/rules` | |
+| 核心运行的配置 | `run/profile.gen.yaml` | 由 `concordd gen` 生成，可重建；`run/profile.good.yaml` 是核心最后接受的一份 |
+| 订阅节点（nodes 模式） | `run/providers/sub.yaml` | 由生成器从 `profiles/<id>/config.yaml` 派生 |
+| 被跳过的节点 | `run/skipped.txt` | 生成器写，面板读 |
+| 运行状态 | `run/*.pid`、`run/api.lock`、`run/last_error`、`run/service.log` | 状态锁见下 |
+| 实时核心状态 | 核心 Clash API（127.0.0.1:CONTROLLER_PORT） | 策略组选择、连接、流量 |
+
+## 配置生成（`concordd gen OUT`）
+
+- 输入选择：没有配置 → r7 行为（`profile.yaml` / `SUB_URL`）；当前配置 `mode=full` → 订阅自己的完整配置；否则 nodes 模式（模板 + 订阅作 file provider）。
+- YAML 按数据解析（saphyr-parser 事件 + `yaml.rs`）：YAML 1.2 core schema 标量、不转日期、锚点 / 别名（展开总量有上限）、合并键 `<<`（显式键优先、多个来源先到先得）、重复键后者覆盖、BOM / CRLF、只允许一个文档。
+- 输出是 JSON（YAML 1.2 子集），格式同 `JSON.stringify(v, null, 2)`，第一行是生成说明注释。
+- 不可解析节点用一次性核心找出并剔除（`run/sanitize.cache` 按节点内容缓存）；覆写脚本在 QuickJS 上以 JSON 收发，uid/gid 9999、15 秒、128 MB。
+- 给用户看的消息写 stderr（`WARN: ` / `INFO: ` / `ERROR: `），`concordd service` 原样展示；改动措辞需同步 `tests/gen/golden/*.err`。
+
+## 订阅 / 配置存储（`concordd profile ...`）
+
+- 命令与原 `profiles.sh` 相同（`list`、`add-url NAME MODE`、`add-yaml NAME MODE`、`update ID`、`update-all`、`delete`、`select`、`set ID name|mode|interval V`、`set-url`、`get-*` / `put-*`、`rules` / `put-rules`、`groups`、`migrate`），stdin / stdout / 退出码与错误文案不变，只有下载失败的原因改成 curl 原因文案（`tests/profile.sh` 的 golden 由旧实现录制，改动处见 CHANGELOG）。面板 API 和自动更新在进程内调用 `profile::run`，持状态锁；终端直接调不拿锁（同旧脚本）。
+- 下载（订阅、远程覆写脚本）在 `concordd profile-worker` 里进行：它是本二进制和 `bin/curl` 在 `/dev` 下的私有副本（`/data/adb` 对非 root 不可进入），启动前降权（原始系统调用 setgroups + setresgid + setresuid，并确认回不到 root）：直连用 uid 9999 / gid 3005（核心的 gid，TProxy 规则放行），附加组 3003（inet）；经核心那次用 gid 9999。worker 读 curl 的 stdout，最多 20 MB（脚本 4 MB），去 BOM / CR、检查是不是 Clash 配置、只取 `subscription-userinfo`、`profile-update-interval`、`content-disposition` 三个头；守护进程只把检查过的字节放到位。非 root 运行时拒绝下载（测试用 `PROFILE_NO_DROP=1`）。
+- 路线：先直连（DoH、CA 校验；`SUB_TLS_VERIFY=0` 时 curl `--insecure`），失败且核心在运行时再经核心试一次；内容被拒（不是配置、超大）不再重试。时限：每次 curl 自己的连接 / 总时长（`PROFILE_CT` / `PROFILE_MT`，默认 15 / 120 秒），一次下载任务 `CONCORDD_LIMIT_DOWNLOAD`（180 秒），`update-all` 整体 `CONCORDD_LIMIT_UPDATE_ALL`（300 秒，到点后剩下的报告未更新）。
+- 不再用 busybox wget 和一次性核心下载（原 fix14 / fix16 的回退）。
+
+## 模块 / 核心升级（`concordd update check|module|core [auto|release|alpha]`）
+
+- 面板 `a=update` 在进程内调用 `update.rs`，终端直接运行 `bin/concordd update`；输出：check 为 JSON `{"module":{…},"core":{…}}`，每部分是 `{installed, latest, available}` 或 `{error, detail}`；升级为一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1）。
+- check：两部分并行，每次连接 8 秒、每部分 20 秒（`CHECK_CT` / `CHECK_MT`）、不重试，整体不超过 `CONCORDD_LIMIT_CHECK`；不拿状态锁；接口总是 200，失败写 `service.log`（`upgrade: check failed: …`）。
+- 代理组图标（`a=groupicon`）也经 `fetch::icon`：5 / 10 秒、不重试、最大 1 MB，核心运行时先 root 直连（走核心）再以核心 gid 直连，缓存在 `run/groupicons`。
+- 下载一律经 `fetch.rs` 调 `bin/curl`（gidrun、CA、DoH 回退、`curl_why` 文案、统一 deadline）；经核心时用 `-x 127.0.0.1:PROBE_PORT`，凭据写 0600 的 `-K` 文件，不上命令行。
+- module：严格核对 `zipUrl.sha256`、确认 zip 含 `module.prop`，再用 ksud / apd / magisk 安装（重启生效）。core：核对 `SHA256SUMS`、试跑 `--version`，替换后核心起不来就回滚。两者持状态锁。
+
+## Geo 数据更新（`concordd geo update [force]`）
+
+- 只更新 `run/` 里已有的数据库（`Country.mmdb`、`GeoSite.dat`、`GeoIP.dat`、`geoip.metadb`），来源是 MetaCubeX meta-rules-dat 的 latest release（`GEO_BASE_URL` 可覆盖），每个文件连同 `.sha256sum` 一起下载；校验不符不替换，与现有文件相同不动，替换用同目录 rename。有更新时 `concordd service reload` 让运行中的核心重读。
+- 输出一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1），文案与旧 `geo.sh` 相同（`tests/geo/golden.txt` 由旧脚本录制）。不带 force 时只在 `GEO_AUTO_UPDATE=1` 且距 `run/geo.stamp` 超过 `GEO_UPDATE_HOURS`（6–168，默认 24）时运行；全部成功才写 stamp。
+- 下载经 `fetch.rs`（与升级相同的 curl 规则：gidrun、CA、DoH 回退、curl 原因文案），数据库最大 64 MB、校验文件 4 KB，所有下载共用一个 deadline（`CONCORDD_LIMIT_DOWNLOAD`，180 秒）。
+- 锁：面板 `a=geo_update` 和自动更新在持状态锁时进程内调用（面板到时返回 504「更新 Geo 数据超时」并写 service.log）；终端运行时自己拿锁（force 最多等 120 秒，自动只试一次，忙时 `ERROR busy` 退出码 75；`CONCORD_LOCKED` 指向活着的持锁者时不再拿）。
+
+## 核心启停（`concordd service ...`）
+
+- 命令与旧 `concord.sh` 相同：`start`、`stop`、`restart`、`status`、`apply`、`reload`、`rollback TS`、`revisions`、`token`、`panel`、`diag`、`web ...`，另加 `action`（模块管理器的动作按钮，原 action.sh 的逻辑）。stdout、退出码、service.log 行、写的文件与旧脚本一致：`tests/service.sh` 用假核心（python：TProxy 监听 + 控制器）跑 40 多个用例，golden 由旧 `concord.sh` / `action.sh` 录制；只有用法提示、caller 行的命令名（`concordd service X`）和提示里的命令改了。
+- start / stop / restart / apply / reload / rollback 持状态锁（同原 lib.sh take_lock：最多等 120 秒，持锁者导出 `CONCORD_LOCKED`，子进程继承），并在 service.log 记 caller 行（`CONCORD_CALLER` 与两级父进程）。
+- 面板、看守调用方和自动更新以子进程运行 `concordd service ...`（`util::run_service`），保留按操作的时限和整组 SIGKILL；测试用 `CONCORDD_SERVICE_CMD` 换成桩。
+- 与核心控制器通信改为进程内 HTTP（`service::clash`，127.0.0.1，Bearer 令牌，连接 5 秒、整体 `API_MAX_TIME` 60 秒），不再经 `bin/curl`；数据面看守的网络切换重置也用它。
+- 数据面是 `concordd ebpf up / down / status / diag`，以子进程调用（`util::ebpf_cmd` / `run_ebpf`），stdio 直通；测试用 `CONCORDD_EBPF_CMD` 换成桩。
+
+## eBPF 数据面（`concordd ebpf ...`、`concordd apps ...`）
+
+- 命令与旧 `ebpf.sh` 相同：`check`、`up`、`down`、`status`、`diag`、`ignored`、`legacy-down`；`run` 是 `up` 起的看守（内部）。stdout / stderr、退出码、service.log 行、`run/` 下的状态文件，以及按顺序的每条 ip / iptables / ip6tables / tc / pidof / kited 调用，都与旧脚本一致：`tests/dataplane.sh` 的 golden 段（91 例，`tests/dataplane/golden.txt`，由旧脚本录制，三种 sh 下逐字相同）逐例对照；只有用法提示和 caller 行的命令名（`concordd ebpf up: by …`）改了。
+- 配套 netfilter 规则（核心 gid 标记、DNS 劫持、IPv6 / 假 IPv6 快速失败、按应用 / 热点兜底、FAIL_MODE=closed 拦截、旧 iptables 数据面遗留清理）在 `rules.rs`（`ebpf` 的子模块，原 `scripts/ebpf-rules.sh` 逐函数移植）：每条 ip / iptables / ip6tables 命令的参数、顺序、哪路输出被丢弃（`2>/dev/null` / `>/dev/null`）、看哪一步的退出码、service.log 行和状态文件都与旧脚本一致。`tests/dataplane.sh` 的 golden 另有 23 例专测规则的每个分支（桩在两路输出上都打印、按正则故意失败），由旧脚本录制。不得在这里加 iptables 数据面选项；热点的 TPROXY 兜底只在内核拒绝 eBPF 程序时启用（原有行为）。
+- 按领域拆模块（参照 NetProxy `internal/inbound/applications.go`）：`ebpf.rs` 管 kited 的探测 / 启停 / 看守 / 事件 / 诊断，`apps.rs` 管包名 → 所有安卓用户的 uid、按应用的 iptables 链。
+- `kited probe` 仍是外部程序，concordd 解析它输出的 JSON 报告（参照 NetProxy `internal/host/ebpf.go` 的 RunProbe / ParseProbeReport）。
+- 看守与旧版一样 nohup 式脱离（不 setsid），不持有也不传递状态锁（启动时去掉 `CONCORD_LOCKED`）；网络切换时的连接 / DNS 缓存重置在锁外进行。`down` 也认得旧版本的 `sh ebpf.sh run` 看守（升级后第一次停止能把它停掉）。
+
+## 守护进程自身（`concordd web ...`、`concordd guard`）
+
+- `concordd web start`（service.sh 开机、安装、KernelSU 页面）：没有令牌就生成（0600）；面板端口被别的程序占着时报错退出；否则起 `concordd guard`（新会话、oom_score_adj -1000），guard 再起 `concordd serve`（面板、核心看守、自动更新，写 `run/concordd.pid`）。输出与旧 `web.sh` 相同（`tests/service.sh` 的 golden 由旧脚本录制）。
+- guard 只做一件事：阻塞等待 serve 退出；状态 0 或被 SIGTERM 结束时自己也退出，其余（SIGKILL、panic=abort、崩溃）按 1、2、4…最多 30 秒退避重启，运行满 1 分钟后退避复位（同 NetProxy netproxyd 的 API host 重试曲线）。等待期间再次 `web start` 会用 SIGUSR1 叫醒它立即重启，不会起第二个 guard。核心在自己的会话里，serve 重启后按 `WATCHDOG=1` 接管（pidfd）。
+- `concordd web stop` 先 SIGTERM guard（它转发给 serve），再 SIGTERM serve，最多等 2 秒，删除 pid 文件和控制套接字。
+
+## 事务与锁
+
+- 改变模块状态的操作（启停、应用、回滚、Geo 更新、面板改动、看守和自动更新）共用 `run/api.lock`；持锁者导出 `CONCORD_LOCKED=<pid>`，子进程不重复拿锁。看守和自动更新只尝试，忙时稍后重试。
+- concordd 运行的子进程都在独立进程组里、带按操作区分的时限（`util::Limit`），超时整组 SIGKILL 并释放锁。
+- 文件写入用同目录临时文件 + rename（`util::write_atomic`），配置与凭据 0600。
+
+## Shell 约定
+
+- 迁完的脚本直接删除，不留转发薄壳；`native/concordd/tests/static_checks.rs` 核对已删脚本在设备文件里没有调用者。模块管理器入口只调 `bin/concordd`，不留判断、默认值推导或兜底文案。
+
+- 面向 Android `/system/bin/sh`（mksh）、busybox ash、toybox sh；只写 POSIX 语法。入口脚本的测试（`tests/entries.sh`）和语法检查在 dash、mksh、busybox sh 下都要通过。
+- Shell 不放新的业务逻辑；新能力加在 concordd 的对应模块，Shell 入口只转发。
+- 记录状态变化的触发者：`CONCORD_CALLER` + `service.log` 的 caller 行保留（父进程命令行里的换行等控制字符写成空格，一条记录一行）。
+
+## 构建与发布
+
+- `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；build 任务在 arm64 上对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r8-fixNN` tag 才发布。
+- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`；测试专用（dev-dependency，不进二进制）只有 `regex`。新增依赖要说明理由和 release 体积变化。
+
+## 模块管理器入口（`module.rs`）
+
+- `customize.sh`（安装器 source）：`[ "$ARCH" = arm64 ] || abort`；`set_perm` 给 `$MODPATH/files/bin/concordd` 加执行位（解压出来是 0644）；`concordd install "$MODPATH" "$BOOTMODE"` 的每行输出交给 `ui_print`；`$MODPATH/files` 还在（concordd 没跑到复制完）就 `abort`。
+- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / lib / scripts / 面板；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
+- `service.sh`：`/data/adb/concord/bin/concordd boot &`。`concordd boot`：settings.ini 不存在就报错退出（旧脚本 source 失败也是到此为止）；模块被禁用（模块目录有 `disable`）就退出；等 `sys.boot_completed=1`（每 2 秒查一次）再等 10 秒；`WEB_AUTO_START`（默认 1）为 1 起 `concordd web start`，`AUTO_START` 为 1 起 `concordd service start`，两者都带 `CONCORD_CALLER="service.sh boot"`（service.log 的 caller 行不变）。
+- `action.sh`：`CONCORD_CALLER=action.sh exec .../concordd service action`。
+- `uninstall.sh`：`exec .../concordd uninstall`：`service stop`、`web stop`，删除数据目录；`CONCORD_DIR` 为空、相对路径或 `/` 时什么都不做、退出 1。
+- settings.ini 只由 concordd 读（`settings::Ini`，同一个键出现多次时第一个生效，和 concordd 其他地方一致）；入口脚本都不再 source 它（旧 service.sh / customize.sh source 时最后一个生效）。
+- 测试：`tests/entries.sh` 模拟安装器（`ui_print` / `abort` / `set_perm`）、`getprop` 和 `sleep`，golden 由旧入口脚本录制（`ORIG=<旧版本> UPDATE_GOLDEN=1`）：安装器输出、数据目录的文件 / 权限 / 内容、开机等待、启动的每条 `concordd web|service` 命令及其 caller、卸载清理；另测重复键、安装失败 abort、卸载拒绝危险目录、入口脚本的行数。
+

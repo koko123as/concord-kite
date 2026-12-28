@@ -1,0 +1,14 @@
+mixed-port: 7890
+proxies:
+  - {name: n1, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: n2, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies: [n1, n2]
+  - {name: "Auto", type: url-test, proxies: [n1, n2]}
+  - name: 'Quoted'   # comment
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,节点选择

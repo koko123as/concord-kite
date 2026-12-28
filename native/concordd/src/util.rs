@@ -8,41 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Where everything lives. Defaults are the device paths; tests override them through the env.
-#[derive(Clone, Debug)]
-pub struct Paths {
-    pub dir: PathBuf,
-    pub run: PathBuf,
-    pub prof: PathBuf,
-    pub ovr: PathBuf,
-    pub token: PathBuf,
-    pub svc: PathBuf,
-    pub pkg_list: PathBuf,
-    pub module_prop: PathBuf,
-    pub diag_file: PathBuf,
-}
-
-impl Paths {
-    pub fn from_env() -> Self {
-        let env = |k: &str, d: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(d));
-        let dir = env("CONCORD_DIR", "/data/adb/concord");
-        let run = dir.join("run");
-        Paths {
-            prof: dir.join("profiles"),
-            ovr: dir.join("override"),
-            token: dir.join("token"),
-            svc: run.join("service.log"),
-            pkg_list: env("CONCORD_PKG_LIST", "/data/system/packages.list"),
-            module_prop: env("CONCORD_MODULE_PROP", "/data/adb/modules/concord_tproxy/module.prop"),
-            diag_file: env("CONCORD_DIAG_FILE", "/sdcard/concord-diag.txt"),
-            run,
-            dir,
-        }
-    }
-    pub fn script(&self, name: &str) -> PathBuf {
-        self.dir.join("scripts").join(name)
-    }
-}
+pub use crate::paths::Layout as Paths;
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -153,6 +119,44 @@ pub fn alive(pidfile: &Path, needle: &str) -> Option<u32> {
     cmd.windows(needle.len()).any(|w| w == needle).then_some(pid)
 }
 
+/// A socket of /proc/net/<files> bound to local port `port` in state `st` (the local-address
+/// column only; "0A" = TCP LISTEN, "07" = UDP bound).
+fn port_state(files: &[&str], port: u64, st: &str) -> bool {
+    let hex = format!(":{:04X}", port);
+    files.iter().any(|f| {
+        fs::read_to_string(f)
+            .map(|t| {
+                t.lines().skip(1).any(|l| {
+                    let c: Vec<&str> = l.split_whitespace().collect();
+                    c.len() > 3 && c[1].to_ascii_uppercase().ends_with(&hex) && c[3] == st
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// A TCP socket listens on local port `port`.
+pub fn port_listening(port: u64) -> bool {
+    port_state(&["/proc/net/tcp", "/proc/net/tcp6"], port, "0A")
+}
+
+/// A UDP socket is bound to local port `port`.
+pub fn udp_bound(port: u64) -> bool {
+    port_state(&["/proc/net/udp", "/proc/net/udp6"], port, "07")
+}
+
+/// This program for a child process: the installed bin/concordd when there is one (a module
+/// upgrade replaces the file while the daemon runs; /proc/self/exe would then name the deleted
+/// old copy), else the running binary (tests run it from the build directory).
+pub fn self_exe(p: &Paths) -> PathBuf {
+    let b = p.bin("concordd");
+    if b.is_file() {
+        b
+    } else {
+        std::env::current_exe().unwrap_or_else(|_| "concordd".into())
+    }
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -206,7 +210,7 @@ pub fn trim_log(p: &Path, max: u64) {
 }
 
 // ------------------------------------------------------------------ state lock
-/// The module's state lock (run/api.lock, shared with the scripts, see lib.sh take_lock). Inside
+/// The module's state lock (run/api.lock, the directory the old lib.sh take_lock used). Inside
 /// the daemon one more mutex serializes its own threads, since the directory only names the pid.
 pub struct StateLock {
     inner: Mutex<()>,
@@ -286,25 +290,23 @@ pub struct Out {
 /// CONCORDD_LIMIT_<NAME>=SECONDS.
 #[derive(Clone, Copy, Debug)]
 pub enum Limit {
-    /// concord.sh diag (every probe has its own 3-8 s cap)
+    /// service diag (every probe has its own 5-15 s cap)
     Diag,
-    /// upgrade.sh check (two short requests in parallel)
+    /// the update check (update.rs: module and core read in parallel)
     Check,
     /// one download: subscription, geo databases, module / core upgrade
     Download,
-    /// profiles.sh update-all (one download per profile)
+    /// `profile update-all` (one download per profile, one after the other)
     UpdateAll,
-    /// profiles.sh changes that do not download (set, select, put-*, delete)
-    Profile,
-    /// concord.sh apply / rollback (regenerate, override script, reload)
+    /// service apply / rollback (regenerate, override script, reload)
     Apply,
-    /// concord.sh start / restart (waits for the core's listener)
+    /// service start / restart (waits for the core's listener)
     Start,
-    /// concord.sh stop (supervisor stop, kill -9 fallback, data plane down)
+    /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
-    /// ebpf.sh up / down
+    /// concordd ebpf up / down
     Dataplane,
-    /// quick reads (concord.sh status, pm)
+    /// quick reads (service status, pm)
     Quick,
     /// one proxy-group icon download
     Icon,
@@ -317,7 +319,6 @@ impl Limit {
             Limit::Check => ("CHECK", 30),
             Limit::Download => ("DOWNLOAD", 180),
             Limit::UpdateAll => ("UPDATE_ALL", 300),
-            Limit::Profile => ("PROFILE", 60),
             Limit::Apply => ("APPLY", 90),
             Limit::Start => ("START", 120),
             Limit::Stop => ("STOP", 45),
@@ -354,18 +355,57 @@ fn caller() -> String {
     CALLER.with(|c| c.borrow().clone())
 }
 
-/// Run `sh SCRIPT args` with the module's env and a time limit; `locked` passes the lock to the
-/// child (CONCORD_LOCKED=<daemon pid>) so it does not wait for the lock the daemon holds.
-pub fn run_script<S: AsRef<OsStr>>(
+/// Run `concordd ebpf args` (the data plane: up / down) with a time limit and its own process
+/// group. Tests put a stub in its place with CONCORDD_EBPF_CMD (a program that gets the same
+/// arguments).
+pub fn run_ebpf<S: AsRef<OsStr>>(p: &Paths, args: &[S], locked: bool, limit: Limit) -> Out {
+    let c = ebpf_cmd(p);
+    let mut c = c;
+    c.args(args);
+    run_child(p, "ebpf", c, args, None, locked, limit)
+}
+
+/// `concordd ebpf` (or the test stub CONCORDD_EBPF_CMD), with CONCORD_DIR set
+pub fn ebpf_cmd(p: &Paths) -> Command {
+    let mut c = match std::env::var_os("CONCORDD_EBPF_CMD") {
+        Some(stub) => Command::new(stub),
+        None => {
+            let mut c = Command::new(self_exe(p));
+            c.arg("ebpf");
+            c
+        }
+    };
+    c.env("CONCORD_DIR", &p.dir);
+    c
+}
+
+/// Run `concordd service args` (this binary; the start / stop / apply / diag work that keeps its
+/// own time limit and process group) like a script. Tests put a stub in its place with
+/// CONCORDD_SERVICE_CMD (a program that gets the same arguments).
+pub fn run_service<S: AsRef<OsStr>>(p: &Paths, args: &[S], locked: bool, limit: Limit) -> Out {
+    let c = match std::env::var_os("CONCORDD_SERVICE_CMD") {
+        Some(stub) => Command::new(stub),
+        None => {
+            let mut c = Command::new(self_exe(p));
+            c.arg("service");
+            c
+        }
+    };
+    let mut c = c;
+    c.args(args).env("CONCORD_DIR", &p.dir);
+    run_child(p, "service", c, args, None, locked, limit)
+}
+
+fn run_child<S: AsRef<OsStr>>(
     p: &Paths,
-    script: &str,
+    what: &str,
+    mut c: Command,
     args: &[S],
     stdin: Option<&[u8]>,
     locked: bool,
     limit: Limit,
 ) -> Out {
-    let mut c = Command::new("sh");
-    c.arg(p.script(script)).args(args).env("DIR", &p.dir);
+    c.env("DIR", &p.dir);
     for k in ["HTTP_X_TOKEN", "HTTP_COOKIE", "QUERY_STRING", "CONTENT_LENGTH", "CONTENT_TYPE", "REQUEST_METHOD"] {
         c.env_remove(k);
     }
@@ -380,7 +420,7 @@ pub fn run_script<S: AsRef<OsStr>>(
     }
     let o = run_limited(c, stdin, limit.dur());
     if o.timed_out {
-        log(p, "concordd", &format!("{script} {} timed out after {} s, killed", arg_line(args), limit.secs()));
+        log(p, "concordd", &format!("{what} {} timed out after {} s, killed", arg_line(args), limit.secs()));
     }
     o
 }
@@ -532,6 +572,10 @@ mod tests {
         assert_eq!(json_str("a\"b\\c\td"), "\"a\\\"b\\\\c\\td\"");
         assert_eq!(json_str("l1\nl2\r\x01"), "\"l1\\nl2\"");
         assert_eq!(json_str("中文"), "\"中文\"");
+        // (the cases the old tests/static.sh checked on lib.sh json_str)
+        assert_eq!(json_str("a\nb"), "\"a\\nb\"");
+        assert_eq!(json_str("a\tb"), "\"a\\tb\"");
+        assert_eq!(json_str("plain text"), "\"plain text\"");
     }
 
     #[test]

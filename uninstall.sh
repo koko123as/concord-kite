@@ -1,4 +1,3 @@
 #!/system/bin/sh
-sh /data/adb/concord/scripts/concord.sh stop
-sh /data/adb/concord/scripts/web.sh stop
-rm -rf /data/adb/concord
+# module removed: `concordd uninstall` stops the core and the panel backend, removes /data/adb/concord
+exec /data/adb/concord/bin/concordd uninstall

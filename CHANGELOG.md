@@ -1,12 +1,124 @@
 # Changelog
 
-## 未发布
+## r9（2026-12-29）
+模块换代：除 KernelSU / Magisk 要求的 4 个入口（customize.sh、service.sh、action.sh、uninstall.sh，各只剩几行）外，所有脚本都并入常驻程序 `bin/concordd`（Rust），设备上已没有其他 Shell 脚本。面板、透明代理和设置项的用法不变，**终端命令和少数下载 / 设置规则有变化，升级前请看「升级注意」**。同时包含面板第二轮真机修复（检查更新的错误原因、出口 IP 经节点查询等）。版本号从 `r8-fixNN` 改为 `r9`（versionCode 900，管理器会正常提示更新；以后的修复版是 `r9-fixN` / 900+N）。
+
+### 升级注意（请先看）
+- **终端命令改了**。旧脚本已删除，没有转发：
+
+  | 以前 | 现在 |
+  |---|---|
+  | `sh /data/adb/concord/scripts/concord.sh start / stop / restart / status / apply / reload / rollback / panel / token / diag` | `/data/adb/concord/bin/concordd service start / stop / …`（子命令相同） |
+  | `concord.sh web …` / `web.sh start / stop / status` | `concordd web start / stop / restart / status` |
+  | `upgrade.sh check / module / core` | `concordd update check / module / core [auto / release / alpha]` |
+  | `ebpf.sh status / check / diag` | `concordd ebpf status / check / diag` |
+  | `geo.sh update [force]` | `concordd geo update [force]` |
+  | `profiles.sh …`、`settings.sh …` | `concordd profile …`、`concordd settings …` |
+  | `concordd start / stop / status` | `concordd web start / stop / status` |
+
+  自己写的脚本、Tasker 任务或其他模块里调用了旧路径的，请改成新命令。动作按钮、开机自启、KernelSU 管理器页面已经改好，不用动。
+- **订阅最大 20 MB**（远程覆写脚本 4 MB）。超过会拒绝并提示，以前不限。Geo 数据库最大 64 MB。
+- **下载只用自带 curl**：先直连，失败且核心在运行时再经核心试一次；不再回退到 busybox wget 或临时起一个核心下载。`SUB_TLS_VERIFY=0` 现在表示 curl 不校验证书。下载失败的提示改成统一的中文原因（域名解析 / 连接 / 超时 / TLS / 证书 + curl 原文）。
+- **settings.ini 里同一个键写了多次时，第一个生效**，开机、安装、面板和所有命令都一样。以前开机 / 安装脚本用 `.` 读取，是最后一个生效。手工编辑过 settings.ini 的，请检查有没有重复的键，删掉多余的。
+- 升级后第一次生成配置（启动 / 应用）时，会重新检查一遍订阅节点能否被核心解析（剔除不可解析节点用的缓存换了校验方式），节点多时这一次会慢几秒；之后照旧用缓存。
+- service.log 里记录触发者的行改为 `concordd service restart: by …`、`concordd ebpf up: by …`（以前是 `concord.sh …` / `ebpf.sh …`）；按这些文字过滤日志的，请改一下。
+- 检查更新接口总是返回结果，模块和核心两行各自写明成功或失败原因（以前整体超时会显示「检查更新超时」）。
+- 从 r8 任一版本直接刷入即可。安装时会删除设备上已不用的旧脚本；旧版本还在运行的 eBPF 看守会在第一次停止或启动时一并停掉。
+
+### 新增
+- concordd 自己崩溃（被系统杀掉、异常退出）后自动拉起：由极小的看门进程 `concordd guard` 按 1、2、4…30 秒退避重启，重启后接管仍在运行的核心。以前 concordd 一旦退出，面板、核心看守和自动更新都会停到下次手动启动。
+- 设置「检查更新 / 升级经核心」（`UPDATE_VIA_CORE`，默认关，面板「工具 → 更新」）：打开后核心运行时，检查更新和升级经核心按规则 / 所选节点访问 GitHub，适合直连 GitHub 不通的网络。
+- 仪表盘的出口 IP / 组织改由模块经核心查询（核心本机入站 `PROBE_PORT`，默认 7894，只监听 127.0.0.1），显示的是所选节点真实的出口；切换节点、模式、配置或重启核心后自动重新查询，失败显示原因和「重试」。
+- 安装时 concordd 没能跑完（无法执行等）会直接中止安装，不再装上一个缺文件的模块。
+
+### 修复
+- 检查更新只显示「检查更新失败：检查更新失败」、核心一行为空：现在每一部分写明失败的主机和原因，同时写进 service.log。
+- 面板所有接口错误都显示「错误：详细原因」（脚本输出、curl 原因、退出码），不再只有泛化文案。
+- 仪表盘出口 IP 总是「—」或显示直连的地址（以前是浏览器自己请求 ipinfo.io，是否经代理取决于浏览器）。
+- 策略组读取失败时代理页一直转圈、仪表盘为空：现在显示原因和重试；核心重启 / 切换配置 / 重新应用后重新读取策略组和出站模式，旧核心的应答不会覆盖新的；全局模式下仪表盘先显示 GLOBAL；单节点测速超时显示「超时」，其他错误给出原因。
+- 模块升级后、重启手机前订阅下载失败。
+- 启动时偶尔误报「core exited」（刚起的核心进程短时间读不到命令行）。
+- 诊断某一项超时时只杀了直接子进程，可能留下挂住的探测；现在终止整个进程组。
+- service.log 记录触发者时，父进程命令行里的换行会把一条记录拆成几行。
+- 卸载时先检查数据目录路径再停服务，空 / 相对 / `/` 的路径什么都不删。
+
+### 性能
+- 生成配置快约 10 倍、内存少一半以上（沙盒 aarch64：1 万个节点 0.10 s / 15 MB，旧 1.14 s / 63 MB；5 万个节点 0.50 s / 67 MB，旧 5.98 s / 179 MB）。
+- 面板的订阅管理、设置、Geo 更新、检查更新、图标下载都在进程内完成，不再每次起 Shell；eBPF 配套的 ip / ip6tables 规则也由 concordd 直接下发，启停和网络切换时不再起 `sh`。
+
+### 安全
+- 订阅和远程覆写脚本在降权进程里下载（uid 9999，私有副本），只把检查过、确认是 Clash 配置的内容交给主进程。
+- 与核心控制器的通信改为进程内 HTTP，面板密码不经命令行传递。
+
+### 开发
+- concordd 的行为测试全部迁成 cargo 集成测试（`native/concordd/tests/`，golden 原样复用、检查数逐项不减）；Shell 测试只剩四个入口的 `tests/entries.sh`（dash / mksh / busybox sh）。
+
+### 真机检查建议（升级后花 5 分钟）
+1. 刷入后重启，打开面板：仪表盘状态为运行中，出口 IP 显示节点所在地；切换一个节点，出口 IP 随之变化。
+2. 动作按钮停止 / 启动各点一次，面板状态跟着变；`/data/adb/concord/run/service.log` 里能看到 `concordd service stop: by action.sh` 之类的行。
+3. root 终端运行 `/data/adb/concord/bin/concordd service status` 和 `/data/adb/concord/bin/concordd ebpf status`：核心运行、kited 挂上了当前上行网卡、没有 `STALE`。
+4. WiFi ↔ 移动数据来回切一次，网页仍然走代理（出口 IP 不变成本地）。开了热点 / IPv6 透明代理 / 按应用分流的，各试一下对应场景。
+5. 面板「配置」里手动更新一次订阅；「资源 → 全部更新」一次；「工具 → 更新 → 检查更新」看两行结果。
+6. 在 root 终端 `kill` 掉 concordd（`pidof concordd`），几秒后面板应能重新打开，核心不中断。
+7. 检查 `settings.ini` 有没有重复的键；检查自己的脚本里有没有 `concord.sh`、`upgrade.sh`、`ebpf.sh` 等旧路径。
+8. 有问题时附上 `concordd service diag` 的输出和 `run/service.log`、`run/kited/kited.log`。
+
+### 详细改动
+#### 面板第二轮真机修复
 修复真机上检查更新只显示「检查更新失败：检查更新失败」、核心一行为空，仪表盘出口 IP / 组织总是「—」或显示直连的地址；全面排查错误被吞、只显示泛化文案的地方。
 - 修复：面板只取后端 JSON 的 `error`，`detail`（脚本 stderr、curl 原因、退出码）被丢掉；现在所有接口错误都显示 `error：detail`。
 - 修复（检查更新）：`upgrade.sh check` 没给出结果时（脚本早退、输出里夹着原始换行等），concordd 只回泛化文案。现在：结果 JSON 从输出里找出并修正（字符串里的原始换行 / 制表符转义）；真没有结果时返回脚本 stderr 最后几行和退出码，同时写进 service.log。`lib.sh json_str` 对换行 / 回车 / 制表符单独判断（不依赖 `[[:cntrl:]]`）；`concord --version` 只取第一行。每个部分失败时写明主机和原因（`curl_why`：域名解析 / 连接 / 超时 / TLS / 证书，附 curl 原文），失败也写进 service.log。两部分各自显示结果或原因，整体失败时两行都写「检查失败」，原因在下方。
 - 修复（出口 IP）：原来是浏览器直接请求 `https://ipinfo.io`，是否经代理取决于浏览器本身有没有被代理、广告拦截，失败被吞成「—」，缓存只按「是否运行」。现在由 concordd 经核心查询：生成的配置多一个只监听 127.0.0.1 的 HTTP 入站 `concord-probe`（`PROBE_PORT`，默认 7894，用户 `probe`、密码为面板密码），concordd 通过它请求 `http://ip-api.com/json`（备用 Cloudflare trace），核心按规则 / 模式 / 所选节点转发；核心、配置、模式或任一策略组所选节点变化时重新查询（另外每 5 分钟）；失败显示原因和「重试」。
 - 修复：策略组读取失败时代理页一直转圈、仪表盘为空，现在显示原因和重试；核心重启 / 切换配置 / 重新应用后重新读取策略组和出站模式（状态接口新增 `configAt`），旧核心的应答不会覆盖新的；仪表盘与代理页共用出站模式，全局模式下仪表盘先显示 GLOBAL；核心控制接口请求有超时；单节点测速只把超时显示为「超时」，其他错误给出原因；Geo 更新失败写明原因；升级、回滚、生成并应用等脚本没有输出结果时返回 stderr 和退出码。
 - 测试：daemon 测试覆盖无结果的检查更新、带原始换行的结果、升级失败的 detail、经假核心入站的出口查询和三种失败；static 测试覆盖 `json_str`、`curl_why` 和真实 `upgrade.sh check` 的失败结果；面板端到端测试覆盖出口 IP 随所选节点变化、出口查询失败与重试、检查更新失败 / 部分失败的显示。
+
+#### Shell 业务迁到 Rust（concordd 单一原生宿主）
+- 配置生成改为 `concordd gen OUT`（Rust，`native/concordd/src/gen.rs`），删除 `scripts/gen.sh`、`scripts/gen.mjs` 和 `scripts/js-yaml.mjs`（3851 行）。YAML 由 saphyr-parser 0.5（锁定版本）解析，规则与原来的 js-yaml CORE_SCHEMA + 合并键一致：锚点 / 别名展开（别名展开总量有上限，防别名炸弹）、`<<` 合并键（显式键优先、多个来源先到先得）、不转换日期、重复键后者覆盖、BOM / CRLF、只允许一个文档。输出仍是同样的 JSON 格式；`tests/gen.sh` 32 个用例逐项语义对比全部通过，基准测试输出与旧实现逐字节相同。不可解析节点的剔除（sanitize）和覆写脚本也在 Rust 里：覆写脚本仍在自带 QuickJS 上运行（uid/gid 9999、15 秒、128 MB），现在以 JSON 收发配置；用户脚本本来就拿不到 js-yaml，接口不变（`main(config)`）。
+- 耗时（沙盒 aarch64，静态 musl 构建，full 模式，不含 sanitize）：1000 个节点 0.02 s / 6 MB（旧 0.17 s / 29 MB）；1 万个节点 0.10 s / 15 MB（旧 1.14 s / 63 MB）；5 万个节点 0.50 s / 67 MB（旧 5.98 s / 179 MB）。
+- 设备路径集中到 `paths::Layout`（`native/concordd/src/paths.rs`），设备上的目录布局不变。
+- 模块 / 核心升级改为 `concordd update check|module|core [auto|release|alpha]`（`update.rs`，下载 `fetch.rs`，校验 `sha256.rs`）。`scripts/upgrade.sh` 只剩一行 `exec concordd update "$@"`（原 158 行），终端用法不变；面板的检查 / 升级在 concordd 进程内完成，不再起脚本。下载规则沿用原 vcurl（自带 curl、gidrun、CA、DoH 回退、失败原因文案、统一时限）；模块严格核对 `.sha256` 并确认 zip 里有 `module.prop`（concordd 自己读 zip，不再依赖 unzip / busybox），用 ksud / apd / magisk 安装；核心核对 `SHA256SUMS`、试跑、起不来自动回退。
+- 新设置 `UPDATE_VIA_CORE`（默认 0，面板「工具 → 更新 → 检查更新 / 升级经核心」）：打开后核心运行时，检查更新和升级经核心的本机入站（`PROBE_PORT`，按规则和所选节点）访问 GitHub；凭据写进 0600 的 curl 配置文件，不出现在命令行。
+- 行为变化：检查更新接口总是返回 200，挂起或失败由每一行自己写明原因（原来整体挂起时是 504「检查更新超时」）；`upgrade.sh` 不再读 `DIR` / `MODDIR` 环境变量，改用 `CONCORD_DIR` / `CONCORD_MODULE_PROP`（与 concordd 一致），`bin/concordd` 缺失时由 Shell 直接报「not found」；非法渠道参数直接报错退出（退出码 2）。
+- 测试：面板端到端测试的假 GitHub 也提供模块 zip 与 `.sha256`、假 ksud 核对收到的是校验过的 zip，覆盖从检查到安装的完整链路；static 测试只核对 `upgrade.sh` 原样转发参数和退出码；daemon 测试覆盖检查失败写日志、升级失败的原因和锁释放。
+- 代理组图标下载并入 concordd（`fetch::icon`），删除 `scripts/fetchicon.sh`：面板 `a=groupicon` 不再起 Shell。规则不变：连接 5 秒、每次 10 秒、不重试、最大 1 MB；核心运行时先以 root 直连（经 TProxy 规则走核心），再以核心 gid 直连；整个请求不超过 `CONCORDD_LIMIT_ICON`（20 秒）。超过 1 MB 的文件现在由 curl `--max-filesize` 直接拒绝（curl 63，「文件超过大小上限」）。daemon 测试覆盖两条路径、大小上限和不留半截文件。
+- 删除 `scripts/upgrade.sh`（上一步只剩一行转发）：终端直接运行 `/data/adb/concord/bin/concordd update check|module|core`，用法和输出不变。今后迁进 concordd 的脚本直接删除，不留过渡薄壳；static 测试核对已删脚本在设备文件里没有调用者。
+- 订阅管理并入 concordd：`concordd profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-*|put-*|rules|put-rules|groups|migrate`（`profile.rs`），删除 `scripts/profiles.sh`（335 行）。面板接口和自动更新在进程内调用，不再起脚本；安装时的 r7 迁移改为 `concordd profile migrate`，安装脚本顺带删掉设备上已迁走的旧脚本。命令、输入输出、退出码和文案与旧脚本一致：`tests/profile.sh` 用旧 `profiles.sh` 录制 56 条命令的 golden（输出、错误、`profiles/` 目录树与权限），新实现逐条对照通过。
+- 订阅和远程覆写脚本改为降权下载：在 `concordd profile-worker`（本程序和 `bin/curl` 在 `/dev` 下的私有副本）里以 uid 9999 运行（直连用核心的 gid 3005，TProxy 规则放行；经核心那次用 gid 9999），只读 curl 输出的前 20 MB（脚本 4 MB），在 worker 里去 BOM / CR、检查是不是 Clash 配置、取三个响应头；守护进程只把检查过的内容放到位。每次 curl 有连接 / 总时长限制，一次任务 180 秒（`CONCORDD_LIMIT_DOWNLOAD`），全部更新整体 300 秒。concordd 不是 root 时拒绝下载。
+- 行为变化：下载只用自带 curl：先直连，失败且核心在运行时再经核心试一次；不再回退到 busybox wget 和一次性核心下载。`SUB_TLS_VERIFY=0` 现在是 curl 不校验证书（原来是改用不校验证书的 wget）。超过 20 MB 的订阅被拒绝（原来不限）。下载失败的原因改为与检查更新相同的 curl 文案（如「下载失败：主机：服务器返回错误（curl 22：…）」，原来是 wget 的英文原文或「没有返回错误信息」）；远程脚本下载失败同样写明主机和原因。`groups` 不再把找不到 `profile.yaml` 的 grep 报错输出到 stderr。用法提示改为 `usage: concordd profile ...`。
+- 设置并入 concordd：`concordd settings ini|migrate FILE|list NAME|default KEY|schema`（`settings.rs`，定义仍是 `scripts/settings.def`，编译时嵌入），删除 `scripts/settings.sh`（92 行）。安装脚本改为 `bin/concordd settings migrate`（移到 set_perm 之后，保证 concordd 可执行），并删掉设备上的旧 `settings.sh`；`ebpf.sh` 的保留地址段改由 `concordd settings list RESERVED4|RESERVED6` 读取。输出、迁移结果、退出码与旧脚本一致：`tests/settings/` 收了 10 份历代 settings.ini（r7 无结尾换行、r8-fix28、CRLF、空文件、schema 2 的几种 IPv6 假地址组合、比当前新的 schema、空和非数字的 schema 行），旧 `settings.sh` 迁移后的文件和输出作为 golden，新实现逐字节对照通过。
+- 行为变化（设置）：用法提示改为 `usage: concordd settings ...`；文件不存在时报 `concordd settings: FILE missing`；不再读 `SETTINGS_DEF` 环境变量（定义就是编译进去的那份）。
+- Geo 数据更新并入 concordd：`concordd geo update [force]`（`geo.rs`），删除 `scripts/geo.sh`；面板「资源 → 全部更新」和自动更新在进程内调用，不再起脚本，安装脚本删掉设备上的旧 `geo.sh`。规则不变：只更新已有的数据库、对照 `.sha256sum`、相同不替换、有更新时重载核心、全部成功才记时间。输出、退出码和文案与旧脚本一致（`tests/geo.sh` 的 golden 由旧 `geo.sh` 录制，只有用法提示不同）。下载经 `fetch.rs`（与检查更新相同的 curl 规则和失败原因文案）。
+- `lib.sh` 删去已无 Shell 调用者的部分：`vcurl`、`ca_dirs`、`ca_bundle`、`curl_why`（文案由 concordd `fetch.rs` 的单元测试覆盖）、`meta_get` / `meta_set`、`current_id`、`valid_id`、`opt_get`、`find_bb` / `BB`、`PROF` / `OVR`、`SUB_UA` 默认值。
+- 面板后端启停并入 concordd：`concordd web start|stop|restart|status`（`web.rs`），删除 `scripts/web.sh`；service.sh、customize.sh、uninstall.sh、action.sh、KernelSU 页面和 concord.sh 改为直接调用。输出、退出码、service.log 记录与旧脚本一致（新增 `tests/service.sh`，golden 由旧 `web.sh` 录制），只有用法提示改为 `usage: concordd web ...`。
+- 新增：concordd 自身崩溃后自动拉起。`web start` 起一个极小的看门进程 `concordd guard`，由它运行 `concordd serve`；serve 被 lmkd 杀掉、panic 或崩溃时按 1、2、4…30 秒退避重启（运行满 1 分钟复位），`web stop`（SIGTERM）才真正停止；重启后的 serve 接管仍在运行的核心。原来 concordd 一旦退出，面板、核心看守和自动更新都会停到下次手动启动。
+- 核心启停并入 concordd：`concordd service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|web ...`（`service.rs`），删除 `scripts/concord.sh`（320 行）。action.sh 只剩一行 `CONCORD_CALLER=action.sh exec bin/concordd service action`（判断启停、持锁、打印状态都在 Rust 里），service.sh、uninstall.sh、安装脚本、KernelSU 页面、面板登录提示、settings.ini 注释改为直接调用 `bin/concordd service ...`；面板接口、看守调用方、自动更新、Geo 更新后的重载以子进程运行 `concordd service`（保留按操作的时限和整组终止）。concord.sh 原来调用的 `ebpf.sh up/down/status/diag` 仍以子进程调用（下一步迁移）。
+- 输出、退出码、service.log 行和写的文件与旧脚本一致：`tests/service.sh` 用假核心（TProxy 监听 + 控制器，可模拟 204 / 400 / DNS 被拒 / 500 / 不应答、核心立即退出、拒绝配置、端口被占、数据面拒绝）跑 46 个用例，golden 由旧 `concord.sh` / `action.sh` 录制；`lock.sh` 的状态锁用例改为测 `concordd service`（等待持锁者、子进程继承 `CONCORD_LOCKED`、他人的 `CONCORD_LOCKED` 不放行、陈旧锁回收、导出给子脚本）。
+- 行为变化：service.log 的 caller 行写 `concordd service restart: by …`（原来是 `concord.sh restart: by …`）；用法提示改为 `usage: concordd service …`；`panel` 打不开浏览器时提示 `/data/adb/concord/bin/concordd service token`；动作按钮最后一行提示 `concordd service panel`，端口取 `WEB_PORT`（原来写死 9091）。与核心控制器的通信改为进程内 HTTP（不再经 `bin/curl`）。启动时如果刚起的核心进程在 exec 之间读不到命令行，会再看一次（100 毫秒），不再误报「core exited」。诊断里每个探测的时限到了会终止它的整个进程组（原来只杀直接子进程），命令不存在时报告里是 concordd 的错误文案而不是 shell 的 `not found`。
+- `lib.sh` 删去 concord.sh / web.sh / action.sh 专用的部分：`token`、`new_token`、`json_str`、`redact`、`daemon_running`、`daemon_ensure`、状态锁 `take_lock` / `drop_lock`、`wd`；`json_str` 的用例移到 concordd 的单元测试。
+- 行为变化（命令行）：`concordd start` 去掉（守护进程只由 `concordd web start` 或 `service start` 拉起）；`concordd stop` / `concordd status` 去掉，改为 `concordd web stop` / `concordd web status`（`web status` 退出码总是 0，同旧 `web.sh`）。
+- 行为变化（Geo）：数据库超过 64 MB、校验文件超过 4 KB 时拒绝（原来不限；目前最大的 geoip.dat 约 17 MB）；面板更新失败时原因直接在 `error` 里，不再另附脚本 stderr 作 `detail`；面板请求到时（180 秒）由 concordd 终止 curl 并返回 504，service.log 记 `geo update force timed out after N s, killed`；用法提示改为 `usage: concordd geo update [force]`。
+- 测试：新增 `tests/geo.sh`（假 Geo release，9 次运行逐字节对照旧脚本录制的 golden，另测状态锁：自动更新忙时 `ERROR busy`、持锁者的子进程不重复拿锁），CI 三种 Shell 都跑；api 测试的假 curl 提供与 run/ 相同的数据库（仍是「已是最新」），daemon 测试的挂起改由 Geo 下载产生、自动更新失败写日志，面板端到端测试真正下载两个新数据库并确认核心重载。
+- eBPF 数据面并入 concordd：`concordd ebpf check|up|down|status|diag|ignored|legacy-down`（`ebpf.rs`，看守是 `concordd ebpf run`）和 `concordd apps uids|filter|apply-unproxied`（`apps.rs`，按应用分流），删除 `scripts/ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`（共 531 行）；`concordd service` 的启停 / 诊断、核心看守、面板改设置后的重新应用直接调 `concordd ebpf`，安装脚本删掉设备上的旧脚本。配套 ip / ip6tables 规则仍是 `scripts/ebpf-rules.sh`（行为不变，concordd 以 `sh -c` 调用其中的函数）。`kited probe` 仍是外部程序，由 concordd 解析它的 JSON 报告；看守与以前一样 nohup 式脱离、不持有状态锁。
+- 输出、退出码、service.log 行、`run/` 下的状态文件和每条 ip / iptables / ip6tables / tc / pidof / kited 调用（按顺序）与旧脚本一致：`tests/dataplane.sh` 新增 golden 段，68 个用例（启停、各项功能、应用分流、热点、假 IPv6、FAIL_MODE、kited 事件、拒绝启动、升级遗留清理、诊断）由旧脚本录制，dash / mksh / busybox sh 下逐字对照通过。
+- 行为变化：service.log 的 caller 行写 `concordd ebpf up: by …`（原来是 `ebpf.sh up: by …`）；caller 行里父进程命令行中的换行和其他控制字符写成空格（原来 `sh -c` 多行脚本会把一条记录拆成几行）；用法提示改为 `usage: concordd ebpf …`；终端排障改为 `/data/adb/concord/bin/concordd ebpf status|check|diag`。网络切换时的核心连接 / DNS 缓存重置改为进程内 HTTP（`service::clash`，不再经 `bin/curl`）。`down` 也能停掉旧版本留下的 `sh ebpf.sh run` 看守。
+- 修复：订阅下载的降权 worker 复制自身时优先用安装的 `bin/concordd`（模块升级后 `/proc/self/exe` 指向已删除的旧文件，原来会导致升级后到重启前订阅下载失败）。
+- 测试：daemon / api / 面板端到端 / lock / service 测试的数据面桩改由 `CONCORDD_EBPF_CMD` 注入；lock 测试原来测 `lib.sh api` 的部分改为 concordd 单元测试（`service::clash`：204、多行正文、chunked、空 POST、超时）和 dataplane 测试中网络切换对假控制器的请求（方法、路径、Bearer 令牌、应答码写进日志）。
+- 删除 `scripts/lib.sh`：最后的调用者（`ebpf.sh` / `apps.sh`）已迁走，日志、caller 记录、Clash API、`trim_log`、`tz_posix`、`alive` 都在 concordd 里；安装脚本删掉设备上的旧文件。`files/scripts/` 只剩 `ebpf-rules.sh` 和数据文件（之后 `ebpf-rules.sh` 也移进 concordd）。api 测试的旧 CGI 参考模式（`SERVER=cgi`，不进 CI）改用随 r8-fix32 发布的 lib.sh 的测试专用副本 `tests/api/lib-r8-fix32.sh`。
+
+- eBPF 配套 netfilter 规则移植到 concordd（`rules.rs`，`ebpf` 的子模块），删除 `scripts/ebpf-rules.sh`（337 行）：不再为每次启停、每个 kited 事件起 `sh` 并回调 `concordd ebpf log|ignored-add|alive`、`concordd apps filter|apply-unproxied`（这几个内部命令一并去掉）；安装时删掉设备上的旧文件。每条 ip / iptables / ip6tables 命令、参数、顺序、哪路输出被丢弃、退出码的用法、service.log 行和状态文件与旧脚本一致：`tests/dataplane.sh` 的 golden 新增 23 例（91 例），覆盖规则的每个分支（gidrun 不可用、owner 匹配失败、各挂钩失败、热点 TPROXY 兜底不可用、重复事件、FAIL_MODE 按网卡拦截、旧遗留清理的多网卡 / 自定义 FAKE6），桩在 stdout / stderr 都打印、按正则故意失败，由旧脚本录制，新实现逐字一致。
+- 行为变化（推断影响极小）：kited 事件消息里的反斜杠原样写进 `run/ebpf.features`（旧脚本的 `echo` 在 dash 下会解释转义）；规则命令不存在时不再有 shell 的 `not found` 提示（退出码照旧按失败处理）。
+- CI：`files/scripts/` 下已没有 Shell 脚本，语法检查和打包的 chmod 不再列它。
+- 模块管理器的入口压薄，业务移进 concordd（`module.rs`）：`concordd install MODPATH [BOOTMODE]`（原 customize.sh 的全部步骤：保留面板升级过的较新核心、复制程序 / 脚本 / 面板、旧版本遗留清理、保留用户文件并另存新默认、生成令牌、权限与 SELinux 上下文、settings.ini 迁移、r7 SUB_URL 迁移、运行中安装时重启面板后端）、`concordd boot`（原 service.sh：等开机完成再等 10 秒，按 `WEB_AUTO_START` / `AUTO_START` 起面板后端和核心，service.log 的 caller 仍是 `service.sh boot`）、`concordd uninstall`（原 uninstall.sh：停核心和面板后端，删数据目录）。`customize.sh` 只剩架构检查、`set_perm`、把 concordd 的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行。设备侧已没有其他 Shell。
+- 安装器输出、数据目录里每个文件的权限和内容、开机等待、启动的每条命令及 caller、卸载清理与旧入口脚本一致：新增 `tests/entries.sh`（模拟安装器、`getprop`、`sleep`；13 个场景含全新安装、重复安装、从 r7 / r8-fix28 升级、保留较新的面板升级核心、`WEB_AUTO_START=0`、非 arm64、开机的几种设置、模块禁用、动作按钮、卸载），golden 由旧入口脚本录制，dash / mksh / busybox sh 逐字一致，CI 三种 Shell 都跑。
+- 行为变化：入口不再 source settings.ini，由 concordd 读：同一个键写了多次时第一个生效（以前开机 / 安装时最后一个生效，现在与 concordd 其他地方一致）；settings.ini 不存在时开机什么都不启动并在 stderr 说明（以前 source 失败同样不启动）。新增：`concordd install` 没跑完（concordd 无法执行等）时安装器 `abort`，不再装上一个缺文件的模块；`concordd uninstall` 遇到空 / 相对 / `/` 的 `CONCORD_DIR` 什么都不做、退出 1。开机等待的进程由 `sh service.sh` 的子 shell 变成 `concordd boot`（caller 行里的父进程命令行随之变化）。
+- CI：打包前核对 `files/scripts/` 里只有数据文件（`settings.def`、`override.mjs`、`profile.default.yaml` 都在、没有 `.sh`）。
+
+#### 测试迁到 cargo
+- concordd 的行为测试从 Shell 驱动改为 cargo 集成测试（`native/concordd/tests/*.rs`，`cargo test` 一起跑）：`settings`、`lock`、`static_checks`、`gen`、`profile`、`geo`、`service`、`api`、`daemon`、`dataplane`、`panel_e2e`，删除 `tests/` 下对应的 11 个 `.sh`（约 2600 行）。golden 与 fixture 原样复用（`tests/gen/golden`、`tests/api/golden`、`tests/profile/golden.txt`、`tests/geo/golden.txt`、`tests/service/golden.txt`、`tests/dataplane/golden.txt` 一个字节没改），每个检查点一一对应、断言条数不变（逐项计数：静态检查 44、设置 62、锁 13、配置生成 32、订阅 7、Geo 4、启停 18、面板 API 100、看守 100、数据面 191，面板端到端由 `tests/panel/e2e.py` 报告，条数不变）。
+- 测试跑的是构建出的二进制：本地是 cargo 刚编出的，CI 用打包进模块的静态 aarch64 版（`CONCORDD`）；端口改为每次取空闲端口，可与其他测试同时跑；`UPDATE_GOLDEN=1` 照旧重录。手机上的程序（curl、ip / iptables / tc、kited、pm、核心加载器等）仍是运行时写进临时目录的小脚本桩，假服务器仍用 python3 / node。新增测试专用依赖 `regex`（dev-dependency，不进二进制，release 体积不变）。
+- Shell 测试只剩模块管理器入口 `tests/entries.sh`（dash、mksh、busybox sh）；CI 对四个入口、`tests/*.sh`、`tools/*.sh` 做三种 shell 的 `-n` 语法检查（新增 dash）。面板 API 与 r8-fix29 Shell CGI 的对照（`API_SERVER=cgi`）和延迟测量（`BENCH=1`）保留在 `api` 测试里。
+- CI：concordd 任务只跑单元测试并编译集成测试；build 任务装 Rust 后用打包的二进制跑全部集成测试（需要固定版本的 qjs / curl、构建好的面板和 Chromium）。
+- 旧驱动里从旧脚本录制 golden 的 `ORIG=REV` 模式没有迁：被录制的旧脚本已全部删除，golden 已冻结。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

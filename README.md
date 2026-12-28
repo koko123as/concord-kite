@@ -15,8 +15,8 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 2. 关闭系统设置里的「私人 DNS」。
 3. 打开面板：在管理器里点模块的 WebUI，选「在这里打开面板」或「在浏览器打开」，都会自动登录。也可以在 root 终端运行：
    ```sh
-   sh /data/adb/concord/scripts/concord.sh panel   # 浏览器打开已登录的面板
-   sh /data/adb/concord/scripts/concord.sh token   # 只显示密码
+   /data/adb/concord/bin/concordd service panel   # 浏览器打开已登录的面板
+   /data/adb/concord/bin/concordd service token   # 只显示密码
    ```
 4. 还没有订阅时核心以直连模式运行（管理器里点 ▶ 启动，或重启手机自动启动）。到「配置」页添加订阅（URL 或粘贴 YAML），设为当前即可生效。
 
@@ -29,7 +29,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
   - **仅节点**：只取节点，用模块自带规则（局域网 / GEOSITE cn / GEOIP CN 直连，其余走代理）。
 - 端口、控制器、入站等由模块强制，订阅改不动；订阅 DNS 可选用，核心拒绝时自动退回内置 DNS。
 - 核心解析不了的节点自动跳过并提示，整份订阅不会因此失败。
-- https 订阅默认校验证书（系统证书库），域名经 DoH 解析。
+- https 订阅默认校验证书（系统证书库），域名经 DoH 解析。订阅和远程覆写脚本由 concordd 降权下载（不以 root 运行，单个订阅最大 20 MB，有超时）；核心运行时直连失败会再经核心试一次。终端：`/data/adb/concord/bin/concordd profile list|update ID|update-all|...`。
 
 ### 覆写
 - **覆写规则**：每个配置单独的自定义规则，插在最前面。
@@ -57,7 +57,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 **挂哪些网卡**：所有处于 up 状态、能走 IP 的网卡（WiFi `wlan*`、移动数据 `rmnet_data*` / `ccmni*`、`eth*`、纯 IPv6 移动网 464XLAT 的 `v4-*`）都挂上，不只是当前默认网络，也不等路由出现。WiFi 和流量同时在线、按应用的默认网络、应用绑定网络、厂商双通道加速、切网后旧网络的过渡期，流量都会经过已经挂好的网卡。排除 lo、VPN（`tun*`）、IMS、dummy（kited 自己的 `concord6` 单独挂）、热点 / USB 共享下游（开了热点代理时 `HOTSPOT_IFACES` 里的网卡挂 ingress，不当上行）、modem 底层设备（`rmnet_ipa*`）。
 
-**生命周期**：`kited` 由 `scripts/ebpf.sh` 的小看守拉起，看守读 kited 的事件（不轮询）：
+**生命周期**：`kited` 由 `concordd ebpf` 的小看守（`concordd ebpf run`）拉起，看守读 kited 的事件（不轮询）：
 - 网卡挂不上时 kited 按 1/2/4/8/16/30 秒退避重试，`kited status` 标 `STALE`，原因写进 `run/last_error`；30 秒还不行就在进程内重新加载、重挂一遍；再过 30 秒仍不行就以退出码 9 退出，看守立刻重启它（10 分钟内超过 3 次后不再让它退出，保持重试，已挂上的网卡照常接管）。lo 的过滤器丢了同样每次重试。自己挂载产生的 tc 事件会被忽略，不会再刷屏循环。
 - 默认网络变化（包括同一个 `wlan0` 换了 WiFi）时，看守通过 Clash API 关闭核心的旧连接（`DELETE /connections`）并清空 DNS 缓存（`POST /cache/dns/flush`），应用马上在新网络上重连。
 - kited 意外退出按 2/5/15/60 秒退避重启，重启时不要求核心已在监听；10 分钟内超过 `WATCHDOG_MAX` 次，或遇到内核不支持 / 权限不足（退出码 4/6）才停止，停止时写 `run/last_error` 并执行 `kited down`。
@@ -68,7 +68,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 **取值**（都在 `settings.ini`）：TProxy 端口 `TPROXY_PORT=7893`；核心豁免 mark `ROUTING_MARK=0x2000000`（核心 routing-mark `0x2020000`），另把核心 gid 3005 的包在 mangle OUTPUT 打上同一 mark 作为第二道豁免（tc 看不到 gid）；kited 同时看包的 `skb->mark` 和所属 socket 的 SO_MARK（有的手机在 mangle POSTROUTING 等处会改写流量接口上的 `skb->mark`，socket 的 mark 不会被改；只靠 socket mark 拦下的包计入 `bypass_sk_mark`）；eBPF 引流 mark `EBPF_STEER_MARK=0x10000000`（不与热点 TPROXY 兜底的 `0x1000000`、其他模块常用的 `0x4000000`、应用分流链的 `0x8000000` 及 Android netd 的低位重叠）；路由表 / 优先级 `2026` / `7990`；tc 优先级 `EBPF_TC_PRIO=1`（被别人占用时拒绝启动，不和别人共用）。
 
-**可选功能**。每项都是单独的 eBPF 程序（假 IPv6 是 kited 的一部分）：某项被内核（verifier）拒绝时只关掉这一项、改用下面写的兜底，其余照常；没开的功能不加载、不挂载，行为和以前完全一样。`kited status` 的 `feature …` 行、`ebpf.sh status` 和面板首页提示会显示每项是 active / inactive / failed。
+**可选功能**。每项都是单独的 eBPF 程序（假 IPv6 是 kited 的一部分）：某项被内核（verifier）拒绝时只关掉这一项、改用下面写的兜底，其余照常；没开的功能不加载、不挂载，行为和以前完全一样。`kited status` 的 `feature …` 行、`concordd ebpf status` 和面板首页提示会显示每项是 active / inactive / failed。
 - **应用分流**（`APP_MODE` + 名单，所有安卓用户，uid = 用户×100000 + appId）：上行 tc egress 程序 `_u` 用 `bpf_get_socket_uid()` 查 uid 表；DNS 劫持的 nat 链、IPv6 快速拒绝链、`FAIL_MODE=closed` 的拦截链也套同一份名单（被排除的应用 DNS 走系统、IPv6 直连、不被拦截）。名单每次 kited 启动时重新解析，kited 发现 uid 文件变化会重新加载。root（uid 0）不特殊处理。兜底：程序被拒绝时，被排除的应用在 mangle OUTPUT（`CONCORD_EB_APP`）打上核心 mark 让 kited 放过（rmnet 上包 mark 可能被厂商改写，不如 eBPF 可靠）。计数 `bypass_uid`。
 - **热点 / USB 共享**（`PROXY_HOTSPOT=1`，`HOTSPOT_IFACES`，`+` 表示前缀）：在下游网卡的 tc **ingress** 挂 `kited_dn_*`，客户端的 TCP/UDP 在被转发之前打上引流 mark（iif 不限的 `ip rule … lookup 2026`）并 `bpf_sk_assign()` 给核心；发往本机 / 保留网段 / 53 端口的放行（`DNS_HIJACK=1` 时 53 由 nat PREROUTING 转 1153）。是当前默认网络的网卡不会当下游。核心停了时客户端收到 RST，不直连。兜底：程序被拒绝时只给下游网卡加 iptables TPROXY（`CONCORD_EB_SHARE`）。计数 `dn_seen` / `dn_assigned` / `dn_no_listener` / `dn_bypass`。
 - **IPv6 透明代理**（`IPV6_TPROXY=1`）：上行程序 `_u6` 和 `kited_lo_ingress6` 处理 IPv6（扩展头最多 4 层，分片放行），`ip -6 rule fwmark 0x10000000 iif lo lookup 2026` + `local ::/0 dev lo`。放行 fe80::/10、ff00::/8、fc00::/7、2001:db8::/32、100::/64、::/96、::ffff:0:0/96、本机地址；`64:ff9b::/96`（NAT64）**导入核心**。uid 1000/1001（VoLTE）和 1029（clatd）的 IPv6 不导；clat 翻译出来的包（属于 IPv4 socket）不导。核心必须在 `[::]:7893` 监听（核心开 IPv6）；没监听或程序被拒绝时 IPv6 按快速拒绝处理（不直连）。kited 报 IPv6 active 后看守才撤掉快速拒绝链。开了热点时客户端的 IPv6 也由 `kited_dn_*6` 接管。计数 `seen6` / `redirected6` / `assigned6` / `no_listener6` / `bypass_clat` / `bypass_frag6`。
@@ -76,17 +76,17 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 **其他限制**：
 - 没开 IPv6 透明代理时 IPv6 按「快速拒绝 IPv6」处理；快速拒绝时 IPv6 的 DNS（53 端口）放行，NAT64 地址不放行（应用回落 IPv4 后经 `v4-*` 进核心）。
-- 排查：`sh /data/adb/concord/scripts/ebpf.sh diag`（kited 状态与各功能状态、想挂 / 已挂 / 没挂上的网卡、下游网卡的 ingress filter、当前默认网络和网关、ip / ip -6 rule、默认路由、tc filter、IPv6 链、kited 事件和 kited.log）。
+- 排查：`/data/adb/concord/bin/concordd ebpf diag`（kited 状态与各功能状态、想挂 / 已挂 / 没挂上的网卡、下游网卡的 ingress filter、当前默认网络和网关、ip / ip -6 rule、默认路由、tc filter、IPv6 链、kited 事件和 kited.log）。
 - 劫持系统 DNS（`DNS_HIJACK=1`）仍然用 iptables nat 规则把 53 转到 1153；关闭时 53 直连（kited 不碰 53）。
 - IPv4 / IPv6 分片直连；私有 DNS（DoT 853）按普通 TCP 代理。
 - Linux 6.6.0–6.6.46：LPM trie map 在开了 UBSAN/FORTIFY 的构建上有已知缺陷，kited 的 IPv4 目的绕过表是 LPM（从第一版起就是），新功能没有再用 LPM；`kited probe` 在这些内核上给出警告。
 
-排查：`sh /data/adb/concord/scripts/ebpf.sh status`（含 `kited status` 的计数器），`run/kited.log`，`concord.sh diag`。
+排查：`/data/adb/concord/bin/concordd ebpf status`（含 `kited status` 的计数器），`run/kited.log`，`/data/adb/concord/bin/concordd service diag`。
 
 ### 常驻进程 concordd（r8-fix30）
 `bin/concordd`（`native/concordd`，Rust，只依赖 std + libc，CI 构建的静态 aarch64 musl 程序）一个进程负责三件事，kited 不变：
-- 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；改动类操作仍调用模块脚本并持有状态锁。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
-- 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。
+- 面板：直接提供 `run/ui` 和面板 API（127.0.0.1:9091，`/cgi-bin/api` 接口、密码 / Host / Origin 校验、返回的 JSON 与以前的 CGI 相同），读操作不再每个请求起一个 shell；启动 / 停止 / 应用等改动以子进程运行 `concordd service ...` 并持有状态锁（到时整组终止）。`index.html`、`sw.js`、`registerSW.js`、manifest 带 `Cache-Control: no-cache`，旧的离线缓存不会再把旧面板钉住。
+- 看守：核心是 concordd 的子进程，阻塞等待它退出（不轮询）；意外退出时 `FAIL_MODE=open` 先撤掉 eBPF 数据面保持联网，再按 2/5/15/60 秒退避重启，10 分钟内超过 `WATCHDOG_MAX` 次就停止并写 `last_error`。concordd 重启后会接管仍在运行的核心（pidfd）。concordd 自己由一个极小的看门进程（`concordd guard`）拉起：面板进程被杀（lmkd、崩溃）时按 1/2/4…30 秒退避重新启动，`concordd web stop` 才真正停止。
 - 自动更新：按每个订阅的更新间隔和 Geo 数据的周期算出下一次的时间，定时器到点才醒（CLOCK_BOOTTIME，手机休眠也算时间），面板改了设置或配置会重新计算；失败 30 分钟后重试。
 `bin/concordd` 缺失时日志和面板提示里写明，核心不受看守地运行，面板不可用。
 
@@ -95,22 +95,24 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ### 稳定与省电
 - 自动测速组按需测速（`lazy`），间隔不短于设定值；放宽 TCP 保活。
-- 配置生成（`scripts/gen.sh` + `scripts/gen.mjs`）用 QuickJS + js-yaml 按结构处理 YAML（锚点 / 合并键按语义展开），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）。
+- 配置生成（`concordd gen`，Rust，YAML 由 saphyr-parser 解析）按结构处理 YAML（锚点 / 合并键按语义展开，不转换日期），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）；覆写脚本仍在自带 QuickJS 上运行，以 JSON 收发配置。
 
 ### 更新
 - 模块：管理器里直接更新，或面板「工具 → 更新」升级模块（下载后核对 sha256 再调管理器安装，重启生效）。
 - 核心：面板「工具 → 更新」升级核心，从 concord-net/concord 官方 Release 下载，核对 SHA256SUMS，先试运行再替换，启动失败自动回退；升级模块时保留面板升级过的较新核心。
+- 检查更新 / 升级默认直连 GitHub；「工具 → 更新 → 检查更新 / 升级经核心」打开后，核心运行时经核心的本机入站（按规则和所选节点）访问。终端：`/data/adb/concord/bin/concordd update check|module|core`。
 - Geo 数据：默认每 24 小时从 MetaCubeX meta-rules-dat 更新，核对 sha256 后替换并重载。
 
 ## 命令
 
 ```sh
-sh /data/adb/concord/scripts/concord.sh start|stop|restart|status|apply|diag|token|panel
-sh /data/adb/concord/scripts/concord.sh web start|stop|status
-sh /data/adb/concord/scripts/ebpf.sh status|check|diag
+/data/adb/concord/bin/concordd service start|stop|restart|status|apply|reload|rollback TS|revisions|diag|token|panel
+/data/adb/concord/bin/concordd web start|stop|restart|status
+/data/adb/concord/bin/concordd ebpf status|check|diag
 ```
 
 - `apply`：重新生成配置并热重载。
+- 以前的 `sh /data/adb/concord/scripts/concord.sh <命令>`、`web.sh` 和 `ebpf.sh` 已删除（`scripts/` 里只剩数据文件），用法和输出相同，只是入口改为 `bin/concordd service <命令>` / `bin/concordd web <命令>` / `bin/concordd ebpf <命令>`。
 - `diag`：写 `/sdcard/concord-diag.txt`（已去掉订阅地址和密码），反馈问题时附上。
 
 ## 端口与路径
@@ -123,7 +125,7 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 | 面板 | 127.0.0.1:9091 |
 | 核心 gid / routing-mark | 3005 / 33685504 |
 
-- 设置：`settings.ini`（大部分可在面板「工具」的 网络 / DNS / 访问控制 / 覆写 / 常规 / 更新 里改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移
+- 设置：`settings.ini`（大部分可在面板「工具」的 网络 / DNS / 访问控制 / 覆写 / 常规 / 更新 里改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移。settings.ini 只由 concordd 读：同一个键写了多次时第一个生效（开机自启的 `AUTO_START` / `WEB_AUTO_START` 也是；以前开机脚本 source 它时最后一个生效）
 - 配置：`profiles/<id>/`，当前配置 `profiles/current`
 - 生成的配置：`run/profile.gen.yaml`；核心最后接受的：`run/profile.good.yaml`
 - 日志：`run/service.log`、`run/concord.log`、`run/web.log`（concordd）
@@ -131,17 +133,17 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 ## 兼容性
 
 - arm64 Android；在 Android 16、内核 5.15、KernelSU 上日常使用。
-- 脚本兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
+- 设备上的 Shell 只剩模块管理器的四个入口（`customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`，只调 `bin/concordd install|boot|service action|uninstall`），兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
 - 数据面（eBPF）：内核 5.7+（GKI 5.10+），更老的内核上模块拒绝启动；未在所有机型验证。
 - 开机自启需要 root 管理器开机即生效；临时 root 需提权后手动启动。
 
 ## 发布
 
-修改 `module.prop` 的 version / versionCode 和 `update.json`，推送 `r8-fixNN` 标签。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），做 mksh / busybox 语法检查，在 arm64 上用三种 sh 跑 `tests/`（配置生成的金标准用例、面板 API 契约、状态锁与 API 客户端、设置定义与迁移、数据面脚本、concordd 看守与自动更新、面板包静态检查），从源码构建面板（`tools/build-panel.sh`，Node 版本固定）并用 headless Chromium 跑面板端到端测试（`tests/panel-e2e.sh`），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
+修改 `module.prop` 的 version / versionCode 和 `update.json`，推送与版本后缀相同的标签（`r9`、`r9-fixN`；versionCode `r9`=900、`r9-fixN`=900+N，必须递增）。工作流会构建 `native/kited` 和 `native/concordd`（静态 aarch64 musl，含格式检查和单元测试），按 `tools/bins.lock` 下载并核对固定版本的 concord 核心、curl、qjs（sha256，不再提交到仓库），对四个入口脚本做 dash / mksh / busybox 语法检查并用三种 sh 跑入口测试（`tests/entries.sh`），从源码构建面板（`tools/build-panel.sh`，Node 版本固定），在 arm64 上用打包的 concordd 跑 cargo 集成测试（`native/concordd/tests/`：配置生成的金标准用例、订阅、Geo、启停、面板 API 契约、状态锁、设置定义与迁移、数据面、concordd 看守与自动更新、面板包静态检查、headless Chromium 面板端到端），打包并发布 Release。PR 也会跑同样的构建和测试（不发布）。
 
 ## 致谢与许可
 
 - [Concord](https://github.com/concord-net/concord) 核心
 - 面板界面参考 [FlClash](https://github.com/concord-net/FlClash) 的布局和默认配色（代码和图标为本仓库自写）；用到 [Preact](https://preactjs.com)（MIT）
-- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[js-yaml](https://github.com/nodeca/js-yaml)、curl
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[saphyr-parser](https://github.com/saphyr-rs/saphyr)、curl
 - Geo 数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)
