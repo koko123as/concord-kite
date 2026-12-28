@@ -166,10 +166,10 @@ index 7213bbc..ab9d6ea 100644
  
 diff --git a/bins/desktop/src/kite_ebpf.rs b/bins/desktop/src/kite_ebpf.rs
 new file mode 100644
-index 0000000..ec7acc9
+index 0000000..b84315a
 --- /dev/null
 +++ b/bins/desktop/src/kite_ebpf.rs
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,260 @@
 +//! concord-kite: the eBPF data plane (`kite/core-ebpf`, feature `ebpf`, Linux / Android only),
 +//! run with the core: started once `concord run` has started (its tproxy listener is bound),
 +//! given the profile's `ebpf:` section again after every reload (SIGHUP, `PUT` / `PATCH
@@ -178,7 +178,10 @@ index 0000000..ec7acc9
 +//! resets its network as for an interface change (`Engine::reset_network`: connections closed,
 +//! DNS cache and resolver connections dropped), since those belong to the network it left.
 +//!
-+//! The section is read from the working `config.yaml` (the profile in force), else from `-c`.
++//! At start the section is read from the `-c` profile when there is one: a profile the core
++//! refused (it then runs the built-in default) does not overwrite the working `config.yaml`, whose
++//! old section must not take over. After a reload it is read from the working `config.yaml` the
++//! core just saved (the profile in force), else from `-c`.
 +//! `port` falls back to the profile's `tproxy-port`. A section that does not parse, or a data
 +//! plane that fails to start, is logged and shown in `GET /ebpf` (`last_error`); the core runs on.
 +//! Every call into the crate blocks (load, attach, join), so it runs on a blocking thread.
@@ -247,14 +250,19 @@ index 0000000..ec7acc9
 +        drop(runtime.spawn(async move { engine.reset_network() }));
 +    }
 +
++    /// The file the section is read from: at start the `-c` profile when given (the working copy
++    /// may be left over from an earlier run), after a reload the working copy when it exists.
++    fn source<'a>(working: &'a Path, started: Option<&'a Path>, at_start: bool) -> &'a Path {
++        match started {
++            Some(started) if at_start || !working.is_file() => started,
++            _ => working,
++        }
++    }
++
 +    /// The `ebpf:` section of the profile in force, `port` filled from `tproxy-port`.
-+    fn read_section() -> Result<Config, String> {
++    fn read_section(at_start: bool) -> Result<Config, String> {
 +        let (working, started) = FILES.get().ok_or("not started")?;
-+        let file = if working.is_file() {
-+            working
-+        } else {
-+            started.as_ref().unwrap_or(working)
-+        };
++        let file = source(working, started.as_deref(), at_start);
 +        let bytes = std::fs::read(file).map_err(|err| format!("{}: {err}", file.display()))?;
 +        let document = concord_config::raw::read_document(&bytes)
 +            .map_err(|err| format!("{}: {err}", file.display()))?;
@@ -297,14 +305,14 @@ index 0000000..ec7acc9
 +    }
 +
 +    /// Start, or apply the section again (blocking).
-+    fn apply() {
++    fn apply(at_start: bool) {
 +        let mut guard = SLOT.lock().unwrap_or_else(|e| e.into_inner());
 +        let slot = guard.get_or_insert_with(|| Slot {
 +            handle: None,
 +            config: Config::default(),
 +            error: None,
 +        });
-+        let config = match read_section() {
++        let config = match read_section(at_start) {
 +            Ok(config) => config,
 +            Err(err) => {
 +                eprintln!("[ERROR] ebpf: {err}");
@@ -337,13 +345,13 @@ index 0000000..ec7acc9
 +            ebpf_status: status,
 +            reloaded,
 +        });
-+        let _ = tokio::task::spawn_blocking(apply).await;
++        let _ = tokio::task::spawn_blocking(|| apply(true)).await;
 +    }
 +
 +    /// The profile changed: read the section again (returns at once).
 +    pub fn reloaded() {
 +        if FILES.get().is_some() && tokio::runtime::Handle::try_current().is_ok() {
-+            drop(tokio::task::spawn_blocking(apply));
++            drop(tokio::task::spawn_blocking(|| apply(false)));
 +        }
 +    }
 +
@@ -382,6 +390,27 @@ index 0000000..ec7acc9
 +            assert!(!c.enable);
 +            assert_eq!(c.port, Some(concord_core_ebpf::DEFAULT_PORT));
 +            assert!(section_of(&root("ebpf:\n  enabel: true\n")).is_err());
++        }
++
++        #[test]
++        fn the_file_read_at_start_and_after_a_reload() {
++            let name = format!("kite-ebpf-source-{}", std::process::id());
++            let dir = std::env::temp_dir().join(name);
++            std::fs::create_dir_all(&dir).unwrap();
++            let working = dir.join("config.yaml");
++            let started = dir.join("profile.gen.yaml");
++            let _ = std::fs::remove_file(&working);
++            // no working copy yet: `-c` either way
++            assert_eq!(source(&working, Some(started.as_path()), true), started.as_path());
++            assert_eq!(source(&working, Some(started.as_path()), false), started.as_path());
++            // a working copy, maybe left over: `-c` at start, the working copy after a reload
++            std::fs::write(&working, "ebpf:\n  enable: true\n").unwrap();
++            assert_eq!(source(&working, Some(started.as_path()), true), started.as_path());
++            assert_eq!(source(&working, Some(started.as_path()), false), working.as_path());
++            // no `-c`: the working copy
++            assert_eq!(source(&working, None, true), working.as_path());
++            assert_eq!(source(&working, None, false), working.as_path());
++            let _ = std::fs::remove_dir_all(&dir);
 +        }
 +
 +        fn event(json: &str) -> Event {
