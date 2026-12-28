@@ -272,20 +272,29 @@ case "$1" in
     shift; sh "$DIR/scripts/web.sh" "$@"
     ;;
   diag)
-    O=/sdcard/concord-diag.txt; G=$DIR/bin/gidrun
+    # every probe has its own cap (wd: kill -9 when it is over; nc -q: quit after EOF on stdin,
+    # without it toybox nc waits forever for a UDP answer), so the report always finishes
+    O=${CONCORD_DIAG_FILE:-/sdcard/concord-diag.txt}; G=$DIR/bin/gidrun
+    NQ=; toybox nc --help 2>&1 | grep -q -- '-q' && NQ="-q 2"
     {
       echo "== $(date) $(grep ^version= $DIR/../modules/concord_tproxy/module.prop 2>/dev/null)"
       sh "$0" status
-      echo "-- 1 bypass core (gid $CORE_GID) -> 223.5.5.5:443"; echo | $G /system/bin/toybox nc -w 5 223.5.5.5 443 && echo OK || echo FAIL
-      echo "-- 2 via core -> 223.6.6.6:443"; echo | toybox nc -w 5 223.6.6.6 443 && echo OK || echo FAIL
-      echo "-- 3 via core -> www.baidu.com:443"; echo | toybox nc -w 5 www.baidu.com 443 && echo OK || echo FAIL
-      echo "-- 4 via core -> www.google.com:443"; echo | toybox nc -w 8 www.google.com 443 && echo OK || echo FAIL
-      echo "-- 5 system DNS (fresh names)"; for h in www.qq.com www.bilibili.com www.youtube.com; do ping -c 1 -W 3 $h 2>&1 | head -n 1; done
+      # shellcheck disable=SC2086 # $NQ is an option list
+      echo "-- 1 bypass core (gid $CORE_GID) -> 223.5.5.5:443"; echo | wd 7 $G /system/bin/toybox nc $NQ -w 5 223.5.5.5 443 > /dev/null && echo OK || echo FAIL
+      # shellcheck disable=SC2086
+      echo "-- 2 via core -> 223.6.6.6:443"; echo | wd 7 toybox nc $NQ -w 5 223.6.6.6 443 > /dev/null && echo OK || echo FAIL
+      # shellcheck disable=SC2086
+      echo "-- 3 via core -> www.baidu.com:443"; echo | wd 7 toybox nc $NQ -w 5 www.baidu.com 443 > /dev/null && echo OK || echo FAIL
+      # shellcheck disable=SC2086
+      echo "-- 4 via core -> www.google.com:443"; echo | wd 10 toybox nc $NQ -w 8 www.google.com 443 > /dev/null && echo OK || echo FAIL
+      echo "-- 5 system DNS (fresh names)"; for h in www.qq.com www.bilibili.com www.youtube.com; do wd 5 ping -c 1 -W 3 $h 2>&1 | head -n 1; done
       Q='\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x05baidu\x03com\x00\x00\x01\x00\x01'
       echo "-- 6 raw query to core 127.0.0.1:$DNS_PORT (answer ends in c6 12 .. .. = 198.18.x.x)"
-      printf "$Q" | toybox nc -u -w 3 127.0.0.1 $DNS_PORT | od -An -tx1 | tail -n 2
+      # shellcheck disable=SC2086
+      printf "$Q" | wd 5 toybox nc -u $NQ -w 3 127.0.0.1 $DNS_PORT | od -An -tx1 | tail -n 2
       echo "-- 7 raw query to 192.168.1.1:53 as root (goes through the DNS redirect)"
-      printf "$Q" | toybox nc -u -w 3 192.168.1.1 53 | od -An -tx1 | tail -n 2
+      # shellcheck disable=SC2086
+      printf "$Q" | wd 5 toybox nc -u $NQ -w 3 192.168.1.1 53 | od -An -tx1 | tail -n 2
       echo "-- 8 dns rule counters"; iptables -t nat -L CONCORD_EB_DNS -nv 2>&1 | tail -n 3
       echo "-- ip rule"; ip rule | head -n 30
       echo "-- ipv6 (IPV6_TPROXY=${IPV6_TPROXY:-0}, active=$(cat $RUN/v6tproxy 2>/dev/null || echo 0))"
@@ -294,9 +303,9 @@ case "$1" in
       echo "fake v6 (IPV6_FAKE=${IPV6_FAKE:-0}): $(grep '^fake6=' $RUN/ebpf.features 2>/dev/null || echo 'no kited event')"
       ip6tables -L CONCORD_EB_V6FAKE -nv 2>&1 | tail -n 4
       echo "core tcp6 listen on $TPROXY_PORT: $(awk -v p=":$(printf '%04X' "$TPROXY_PORT")" 'index($2, p) == length($2) - 4 && $4 == "0A"' /proc/net/tcp6 | wc -l)"
-      echo "-- data plane"; sh $DIR/scripts/ebpf.sh status
-      echo "-- eBPF network view"; sh $DIR/scripts/ebpf.sh diag | sed -n '/^== ip -4 rule/,$p'
-      echo "-- panel"; sh $DIR/scripts/web.sh status
+      echo "-- data plane"; wd 15 sh $DIR/scripts/ebpf.sh status
+      echo "-- eBPF network view"; wd 15 sh $DIR/scripts/ebpf.sh diag | sed -n '/^== ip -4 rule/,$p'
+      echo "-- panel"; wd 10 sh $DIR/scripts/web.sh status
       echo "-- profile"; [ -f $DIR/profiles/current ] && echo "current $(cat $DIR/profiles/current) mode $(awk -F= '$1=="mode"{print $2}' $DIR/profiles/$(cat $DIR/profiles/current)/meta 2>/dev/null)" || echo "legacy (settings.ini SUB_URL)"
       [ -s $ERRF ] && echo "last error: $(cat $ERRF)"
       echo "-- log"; tail -n 30 $LOG

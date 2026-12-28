@@ -247,24 +247,45 @@ ca_bundle() {
   printf '%s' "$_cb"
 }
 # vcurl ARGS... : curl that verifies TLS, resolves names over DoH (Android has no
-# /etc/resolv.conf) and runs as the core's gid so the TProxy rules leave it alone
+# /etc/resolv.conf) and runs as the core's gid so the TProxy rules leave it alone.
+# Limits (defaults for downloads): VCURL_CT connect seconds, VCURL_MT seconds per attempt,
+# VCURL_RETRY retries; VCURL_NO_GID=1 runs as root (through the TProxy rules, i.e. the core).
 vcurl() {
   [ -x "$DIR/bin/curl" ] || return 127
-  _g=; [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _g="$DIR/bin/gidrun"
+  _g=; [ "${VCURL_NO_GID:-0}" != 1 ] && [ -x "$DIR/bin/gidrun" ] && "$DIR/bin/gidrun" /system/bin/true 2>/dev/null && _g="$DIR/bin/gidrun"
+  _lim="--connect-timeout ${VCURL_CT:-15} --max-time ${VCURL_MT:-120} --retry ${VCURL_RETRY:-1}"
   if [ -n "$CURL_CA_FILE" ]; then set -- --cacert "$CURL_CA_FILE" "$@"
   elif _cb=$(ca_bundle); then set -- --cacert "$_cb" "$@"
   else _ca=$(ca_dirs); [ -n "$_ca" ] && set -- --capath "$_ca" "$@"; fi
   # fix18: this curl resolves names with musl getaddrinfo, which reads /etc/resolv.conf;
   # Android has none (falls back to 127.0.0.1:53, nobody there), and --dns-servers only
   # feeds c-ares HTTPS-RR lookups. So names go through DoH to fixed IPs (redirects too).
-  [ -n "$CURL_NO_DOH" ] && { $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 --retry 1 -A "${SUB_UA:-clash.meta}" "$@"; return $?; }
+  # shellcheck disable=SC2086 # $_lim is a list of options
+  [ -n "$CURL_NO_DOH" ] && { $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' $_lim -A "${SUB_UA:-clash.meta}" "$@"; return $?; }
   _rc=6
   for _doh in ${DOH_SERVERS:-https://223.5.5.5/dns-query https://1.1.1.1/dns-query}; do
-    $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' --connect-timeout 15 --max-time 120 \
-      --retry 1 -A "${SUB_UA:-clash.meta}" --doh-url "$_doh" "$@"
+    # shellcheck disable=SC2086
+    $_g "$DIR/bin/curl" -q -fsSL --proto '=https,http' $_lim \
+      -A "${SUB_UA:-clash.meta}" --doh-url "$_doh" "$@"
     _rc=$?; [ $_rc -eq 6 ] || return $_rc
   done
   return $_rc
+}
+
+# wd SECONDS CMD ARGS... : run CMD, kill -9 it after SECONDS (busybox / toybox timeout is not
+# always there); stdin stays CMD's own. 124 when it was killed.
+wd() {
+  _ws=$1; shift
+  "$@" <&0 &
+  _wj=$!
+  _wf=$RUN/wd.$$.$_wj
+  ( _n=0; while [ $_n -lt "$_ws" ]; do sleep 1; kill -0 $_wj 2>/dev/null || exit 0; _n=$((_n+1)); done
+    kill -9 $_wj 2>/dev/null && : > "$_wf" ) > /dev/null 2>&1 < /dev/null &
+  _ww=$!
+  wait $_wj; _wr=$?
+  kill $_ww 2>/dev/null; wait $_ww 2>/dev/null
+  [ -f "$_wf" ] && { rm -f "$_wf"; _wr=124; }
+  return $_wr
 }
 
 # ---- fix17: FlClash-style override scripts (QuickJS) ------------------------------------

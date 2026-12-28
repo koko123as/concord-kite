@@ -67,14 +67,29 @@ err_line() { redact < "$W/err" 2>/dev/null | tail -n 1; }
 
 case "$1" in
   check)
-    m='"error":"无法读取 update.json"'
-    if module_info; then
-      m="\"installed\":$(json_str "$I_VER"),\"latest\":$(json_str "$M_VER"),\"available\":$M_NEW"
-    else m="$m,\"detail\":$(json_str "$(err_line)")"; fi
-    c='"error":"无法读取核心 Release"'
-    if core_info "${2:-release}"; then
-      c="\"installed\":$(json_str "$C_CUR"),\"latest\":$(json_str "$C_TAG"),\"available\":$C_NEW"
-    else c="$c,\"detail\":$(json_str "$(err_line)")"; fi
+    # the panel waits for this: short limits (8 s to connect, 20 s per part, no retry), module
+    # and core read in parallel, each part {installed, latest, available} or {error, detail}
+    VCURL_CT=${CHECK_CT:-8}; VCURL_MT=${CHECK_MT:-20}; VCURL_RETRY=0; export VCURL_CT VCURL_MT VCURL_RETRY
+    LIM=$((VCURL_MT + 2))
+    part_module() {
+      if module_info; then
+        echo "\"installed\":$(json_str "$I_VER"),\"latest\":$(json_str "$M_VER"),\"available\":$M_NEW"
+      else echo "\"error\":\"无法读取 update.json\",\"detail\":$(json_str "$(err_line)")"; fi
+    }
+    part_core() {
+      if core_info "$1"; then
+        echo "\"installed\":$(json_str "$C_CUR"),\"latest\":$(json_str "$C_TAG"),\"available\":$C_NEW"
+      else echo "\"error\":\"无法读取核心 Release\",\"detail\":$(json_str "$(err_line)")"; fi
+    }
+    # each part in its own work dir (W is shared otherwise)
+    ( W=$W/m; mkdir -p "$W"; wd "$LIM" part_module > "$W.out" 2>/dev/null ) < /dev/null &
+    pm_=$!
+    ( W=$W/c; mkdir -p "$W"; wd "$LIM" part_core "${2:-release}" > "$W.out" 2>/dev/null ) < /dev/null &
+    pc_=$!
+    wait $pm_ $pc_
+    m=$(cat "$W/m.out" 2>/dev/null); c=$(cat "$W/c.out" 2>/dev/null)
+    case "$m" in \"*) ;; *) m="\"error\":\"无法读取 update.json\",\"detail\":$(json_str "超时（${LIM} 秒）或网络不可用")" ;; esac
+    case "$c" in \"*) ;; *) c="\"error\":\"无法读取核心 Release\",\"detail\":$(json_str "超时（${LIM} 秒）或网络不可用")" ;; esac
     echo "{\"module\":{$m},\"core\":{$c}}"
     ;;
 
