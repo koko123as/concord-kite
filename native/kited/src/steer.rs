@@ -300,6 +300,46 @@ pub fn fail(what: &str, e: &(dyn std::error::Error + 'static)) -> Fail {
     }
 }
 
+/// Where `load` keeps the whole verifier log of a rejected program (`verifier-<prog>.log`; set
+/// to the run dir by `up` / `probe`). The event and kited.log only carry a shortened copy.
+pub static VERIFIER_LOG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The first `head` and last `tail` bytes of a long message (on char boundaries), with the path
+/// of the file holding all of it.
+pub fn shorten(m: &str, head: usize, tail: usize, full: Option<&std::path::Path>) -> String {
+    if m.len() <= head + tail + 20 {
+        return m.to_string();
+    }
+    let mut h = head;
+    while !m.is_char_boundary(h) {
+        h -= 1;
+    }
+    let mut t = m.len() - tail;
+    while !m.is_char_boundary(t) {
+        t += 1;
+    }
+    match full {
+        Some(f) => format!("{} … [{} bytes cut; whole log: {}] … {}", &m[..h], t - h, f.display(), &m[t..]),
+        None => format!("{} … [{} bytes cut] … {}", &m[..h], t - h, &m[t..]),
+    }
+}
+
+/// Keep (or, after a successful load, remove) the whole verifier log of `prog`.
+fn keep_verifier_log(prog: &str, msg: Option<&str>) -> Option<std::path::PathBuf> {
+    let dir = VERIFIER_LOG_DIR.get()?;
+    let f = dir.join(format!("verifier-{prog}.log"));
+    match msg {
+        Some(m) => {
+            let _ = std::fs::create_dir_all(dir);
+            std::fs::write(&f, format!("{m}\n")).ok().map(|_| f)
+        }
+        None => {
+            let _ = std::fs::remove_file(&f);
+            None
+        }
+    }
+}
+
 /// Load (and verify) every program, each on its own: a rejected base program fails the whole
 /// load (nothing could be steered); a rejected feature program is only recorded, and that
 /// feature stays off (see `choose`). Used by `probe` and `up`.
@@ -317,15 +357,17 @@ pub fn load() -> Result<(Ebpf, LoadResults), Fail> {
         })();
         match r {
             Ok(()) => {
+                keep_verifier_log(name, None);
                 res.insert(name, Ok(()));
             }
-            Err(e) if BASE_PROGS.contains(&name) => return Err(e),
             Err(e) => {
-                // the verifier log is long: its first line and the tail say what failed
-                let m = e.msg();
-                let short =
-                    if m.len() > 600 { format!("{}…{}", &m[..300], &m[m.len() - 280..]) } else { m.to_string() };
-                res.insert(name, Err(short));
+                // the verifier log is long: kept whole in a file; its start and tail (which
+                // say what failed) go into the event and the log
+                let full = keep_verifier_log(name, Some(e.msg()));
+                if BASE_PROGS.contains(&name) {
+                    return Err(e);
+                }
+                res.insert(name, Err(shorten(e.msg(), 300, 600, full.as_deref())));
             }
         }
     }
@@ -805,6 +847,16 @@ pub fn read_stats(pin_dir: &Path) -> Result<BTreeMap<&'static str, u64>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_message_shortened_on_char_boundaries() {
+        let m = format!("{}é{}", "a".repeat(299), "b".repeat(2000));
+        let s = shorten(&m, 300, 600, Some(std::path::Path::new("/run/v.log")));
+        assert!(s.starts_with(&"a".repeat(299)));
+        assert!(s.contains("whole log: /run/v.log"));
+        assert!(s.ends_with(&"b".repeat(600)));
+        assert_eq!(shorten("short", 300, 600, None), "short");
+    }
 
     // The id kited uses to forget a dropped filter must be the one aya stored at attach time:
     // the same (ifindex, hook, prio, handle) gives the same id; anything else a different one.

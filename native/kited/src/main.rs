@@ -188,7 +188,10 @@ fn main() {
             exit::OK
         }
         "status" => status(&o),
-        "probe" => probe(&o),
+        "probe" => {
+            let _ = steer::VERIFIER_LOG_DIR.set(o.run_dir.clone());
+            probe(&o)
+        }
         "down" => match down(&o) {
             Ok(()) => exit::OK,
             Err(e) => {
@@ -197,6 +200,7 @@ fn main() {
             }
         },
         "up" => {
+            let _ = steer::VERIFIER_LOG_DIR.set(o.run_dir.clone());
             let mut pipe = None;
             if o.daemon {
                 if let Err(e) = require_root() {
