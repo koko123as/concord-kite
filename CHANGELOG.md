@@ -1,5 +1,13 @@
 # Changelog
 
+## 未发布
+只改开发和 CI 用的工具与测试，模块内容（刷入手机的文件）不变，不需要更新。
+
+### 开发
+- 构建与 CI 脚本改成 `cargo xtask`（在仓库根目录运行）：`tools/build-panel.sh` → `cargo xtask build-panel [--no-install]`，`tools/fetch-bins.sh` → `cargo xtask fetch-bins`，`native/kited/build.sh` → `cargo xtask build-kited`，`native/kited/tools/stackcheck.py` → `cargo xtask stackcheck`；行为、下载地址、校验和输出路径不变。
+- 测试替身改成 Rust：订阅服务器、模拟核心控制器、核心探测入站（原 `server.py`、`mock-controller.mjs`、`mock-probe.py`）在 `native/concordd/tests/common/doubles.rs`，测试 APK（原 `mkapk.py`）在 `apk.rs`，配置生成的 YAML 比较（原 `norm.py`）在 `yaml.rs`；新增测试专用依赖 `miniz_oxide`（不进发布的二进制）。
+- 多调用桩 `concord-stub`（`tests/common/stub.rs`）按 argv[0] 扮演数据面测试里的 ip / iptables / ip6tables / tc / pidof / kited 和生成器剔除节点用的一次性核心，调用记录在 `$STUB_DIR/calls`；golden 不变、检查数不减。
+
 ## r9（2026-12-29）
 模块换代：除 KernelSU / Magisk 要求的 4 个入口（customize.sh、service.sh、action.sh、uninstall.sh，各只剩几行）外，所有脚本都并入常驻程序 `bin/concordd`（Rust），设备上已没有其他 Shell 脚本。面板、透明代理和设置项的用法不变，**终端命令和少数下载 / 设置规则有变化，升级前请看「升级注意」**。同时包含面板第二轮真机修复（检查更新的错误原因、出口 IP 经节点查询等）。版本号从 `r8-fixNN` 改为 `r9`（versionCode 900，管理器会正常提示更新；以后的修复版是 `r9-fixN` / 900+N）。
 

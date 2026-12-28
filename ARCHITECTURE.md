@@ -35,7 +35,29 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 模块管理器入口 | `concordd install MODPATH [BOOTMODE]` / `boot` / `uninstall`（`module.rs`）；`customize.sh` 只剩架构检查、给 concordd 加执行位、把它的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行调 concordd | 已完成 |
 | 公共 Shell 函数 | 无：`scripts/lib.sh` 已删（日志、caller 记录、Clash API、状态锁、trim_log、tz_posix、alive 都在 concordd 的 `util` / `service` / `web` 里）；旧 CGI 的参考测试用 `tests/api/lib-r8-fix32.sh` | 已完成 |
 
-保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口；已压到只调 concordd，customize.sh 因被安装器 source、要用它的 `abort` / `set_perm` / `ui_print` 而多几行）。仓库里已没有其他设备侧 Shell。Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
+保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口；已压到只调 concordd，customize.sh 因被安装器 source、要用它的 `abort` / `set_perm` / `ui_print` 而多几行）。仓库里已没有其他设备侧 Shell。不迁：覆写脚本的 QuickJS、面板、核心。
+
+### 开发与 CI 工具（不进模块）
+
+同样只用 Rust：构建编排是 `cargo xtask`（参照 NetProxy 单一宿主 + 命令组的做法，一个 xtask 二进制按子命令分模块），测试替身在 `native/concordd/tests/common/`。迁移对照：
+
+| 以前 | 现在 |
+|---|---|
+| `tools/build-panel.sh` | `cargo xtask build-panel [--no-install]`（`xtask/src/panel.rs`）：`npm ci`（`--no-install` 跳过）+ `npm run build`，产物进 `files/run/ui` |
+| `tools/fetch-bins.sh` | `cargo xtask fetch-bins`（`xtask/src/bins.rs`）：按 `tools/bins.lock` 下载、核对两道 sha256，放进 `files/bin`（`OUT=目录` 另放） |
+| `native/kited/build.sh` | `cargo xtask build-kited`（`xtask/src/kited.rs`）：nightly + bpf-linker 编 eBPF 对象，再 stable 编静态 `kited-ebpf`；`TARGET`、`BPF_TARGET_DIR`、`CARGO_TARGET_DIR` 照旧；嵌套的 cargo 去掉了 `cargo run` 设的 `CARGO_*` / `RUSTUP_TOOLCHAIN` |
+| `native/kited/tools/stackcheck.py` | `cargo xtask stackcheck 对象 [程序...]`（`xtask/src/stackcheck.rs`）：检查 eBPF 程序读未写过的栈字节（GKI 5.15 的验证器会拒绝） |
+| `tests/profile/server.py` | `doubles::subscription_server`（`tests/common/doubles.rs`） |
+| `tests/panel/mock-controller.mjs` | `doubles::MockController`（含 websocket） |
+| `tests/panel/mock-probe.py` | `doubles::mock_probe` |
+| `tests/apk/mkapk.py` | `tests/common/apk.rs`（deflate 用 `miniz_oxide`） |
+| `tests/gen/norm.py` | `tests/common/yaml.rs` |
+| dataplane 测试写的 ip / iptables / ip6tables / tc / pidof / kited 桩、gen 测试的 sanitize 核心桩（`#!/bin/sh`） | `concord-stub` 的同名角色（`tests/common/stub.rs`） |
+
+- xtask 必须在仓库根目录运行（`.cargo/config.toml` 的别名按当前目录找 `xtask/Cargo.toml`）；它有自己的 `Cargo.lock`、`rustfmt.toml`（与 concordd 相同，因为用 `#[path]` 引入 `native/concordd/src/sha256.rs`），没有第三方依赖。
+- `concord-stub`：`native/concordd/Cargo.toml` 的 `[[bin]]`（`test = false`），随 `cargo test` 编译，CI 只把 `concordd` 放进模块。测试用 `common::stub(路径)` 软链它，按 argv[0] 选角色；`$STUB_DIR` 指定记录目录（缺省为链接所在 `bin/` 的上一级目录，不在 `bin/` 里时为链接自己的目录），调用按行追加到 `$STUB_DIR/calls`，预置应答（`ip.out.<参数>`、`tc.out.<参数>`、`*.S` 等）也从那里读；`STUB_NOISE=1` / `STUB_FAIL=扩展正则` 作用于 ip / iptables / ip6tables。角色的输出与被替换的脚本逐字节相同，golden 不重录。
+- 测试专用依赖（dev-dependency）：`regex`、`miniz_oxide`（`=0.9.1`，纯 Rust，flate2 的 deflate 后端）；都不进发布二进制。
+- 还没迁完的：api / daemon / service / panel_e2e / geo / lock 里按场景写的 Shell 桩，以及 service / daemon / dataplane / geo / api 里内联的 Python 假进程（假核心、监听器、`http.server`、基准）。保持 Shell 的：dataplane 的 `v6fake.sh`（测 concordd 认得旧版 sh 看守），api 对照用的冻结 CGI（`tests/api/cgi-r8-fix29`）及它以 `sh` 调用的脚本。
 
 ## 文件布局
 
@@ -45,8 +67,9 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
-- `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
-- `tools/`：固定版本二进制清单与下载、面板构建。
+- `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端），共用部分在 `tests/common/`（计数与断言、多调用桩 `concord-stub`、网络对端替身、测试 APK、YAML 比较）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
+- `tools/`：只有 `bins.lock`（第三方二进制的固定版本清单）。
+- `xtask/`：构建与 CI 编排（`cargo xtask build-panel` / `fetch-bins` / `build-kited` / `stackcheck`，见上「开发与 CI 工具」），只在开发机和 CI 上用。
 
 设备（布局自 r8 起不变，本轮不迁移）：
 
@@ -144,8 +167,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## 构建与发布
 
-- `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；build 任务在 arm64 上对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r8-fixNN` tag 才发布。
-- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`；测试专用（dev-dependency，不进二进制）只有 `regex`。新增依赖要说明理由和 release 体积变化。
+- `.github/workflows/release.yml`：kited 任务 `cargo xtask build-kited` + `cargo xtask stackcheck` + 单元测试，concordd 任务构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试，另跑 xtask 的 fmt / clippy / 单元测试），面板任务 `cargo xtask build-panel --no-install`；build 任务在 arm64 上 `cargo xtask fetch-bins`、对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r9` / `r9-fixN` tag 才发布。
+- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`；测试专用（dev-dependency，不进二进制）：`regex`、`miniz_oxide`。新增依赖要说明理由和 release 体积变化。
 
 ## 模块管理器入口（`module.rs`）
 

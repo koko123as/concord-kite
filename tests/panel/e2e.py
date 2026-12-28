@@ -129,7 +129,7 @@ def main():
         page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
         page.on("response", on_response)
         page.on("requestfailed", lambda r: failed_requests.append((r.method, r.url, r.failure)))
-        # the exit address is looked up by concordd through the core (mock-probe.py), never by the
+        # the exit address is looked up by concordd through the core (doubles::mock_probe), never by the
         # browser: any request to an IP service from the page is a failure
         page.route("https://ipinfo.io/**", lambda route: (failed_requests.append(("GET", route.request.url, "browser asked ipinfo.io")), route.abort()))
 
