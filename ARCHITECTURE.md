@@ -29,20 +29,21 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
 | 核心启停 / 应用 / 回滚 / 诊断 | `concordd service ...`（`service.rs`）+ `supervisor.rs`；`concord.sh` 已删，action.sh / service.sh / uninstall.sh / 面板 / 自动更新直接调 | 已完成 |
 | 数据面启停 / 看守 / 诊断 | `concordd ebpf check / up / down / status / diag / ignored / legacy-down`（`ebpf.rs`，看守是 `concordd ebpf run`）+ 按应用分流 `concordd apps uids`（`apps.rs`）+ 配套 netfilter 规则（`rules.rs`，`ebpf` 的子模块）；`ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`、`ebpf-rules.sh` 已删 | 已完成 |
-| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
+| 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，`concordd install` 进程内迁移 settings.ini，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
-| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，service.sh / customize.sh / uninstall.sh / KernelSU 页面直接调 | 已完成 |
+| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，`concordd boot` / `install` / `uninstall`、KernelSU 页面直接调 | 已完成 |
+| 模块管理器入口 | `concordd install MODPATH [BOOTMODE]` / `boot` / `uninstall`（`module.rs`）；`customize.sh` 只剩架构检查、给 concordd 加执行位、把它的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行调 concordd | 已完成 |
 | 公共 Shell 函数 | 无：`scripts/lib.sh` 已删（日志、caller 记录、Clash API、状态锁、trim_log、tz_posix、alive 都在 concordd 的 `util` / `service` / `web` 里）；旧 CGI 的参考测试用 `tests/api/lib-r8-fix32.sh` | 已完成 |
 
-保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 已移植为 `rules.rs`；Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
+保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口；已压到只调 concordd，customize.sh 因被安装器 source、要用它的 `abort` / `set_perm` / `ui_print` 而多几行）。仓库里已没有其他设备侧 Shell。Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
 ## 文件布局
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
-- `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
+- `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
 - `tests/`：Shell 契约与回归测试；`native/*/src` 内为 Rust 单元测试。
 - `tools/`：固定版本二进制清单与下载、面板构建。
@@ -51,7 +52,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - `/data/adb/modules/concord_tproxy/`：模块目录（`module.prop`、`service.sh`、`action.sh`、`uninstall.sh`）。
 - `/data/adb/concord/`：程序与用户数据同处一个目录：
-  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`；
+  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`（数据文件）；
   - `settings.ini`、`profile.yaml`、`token`、`profiles/`、`override/`（用户数据）；
   - `run/`（运行状态、日志、生成的配置、缓存，可重建）。
 - 所有这些路径只在 `native/concordd/src/paths.rs` 的 `Layout` 里推导；测试用 `CONCORD_DIR` 等环境变量注入临时目录。
@@ -145,3 +146,14 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - `.github/workflows/release.yml`：kited、concordd 各自构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试），面板从源码构建；在 arm64 上用三种 sh 跑 `tests/`，再跑面板端到端测试；推 `r8-fixNN` tag 才发布。
 - concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`。新增依赖要说明理由和 release 体积变化。
+
+## 模块管理器入口（`module.rs`）
+
+- `customize.sh`（安装器 source）：`[ "$ARCH" = arm64 ] || abort`；`set_perm` 给 `$MODPATH/files/bin/concordd` 加执行位（解压出来是 0644）；`concordd install "$MODPATH" "$BOOTMODE"` 的每行输出交给 `ui_print`；`$MODPATH/files` 还在（concordd 没跑到复制完）就 `abort`。
+- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / lib / scripts / 面板；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
+- `service.sh`：`/data/adb/concord/bin/concordd boot &`。`concordd boot`：settings.ini 不存在就报错退出（旧脚本 source 失败也是到此为止）；模块被禁用（模块目录有 `disable`）就退出；等 `sys.boot_completed=1`（每 2 秒查一次）再等 10 秒；`WEB_AUTO_START`（默认 1）为 1 起 `concordd web start`，`AUTO_START` 为 1 起 `concordd service start`，两者都带 `CONCORD_CALLER="service.sh boot"`（service.log 的 caller 行不变）。
+- `action.sh`：`CONCORD_CALLER=action.sh exec .../concordd service action`。
+- `uninstall.sh`：`exec .../concordd uninstall`：`service stop`、`web stop`，删除数据目录；`CONCORD_DIR` 为空、相对路径或 `/` 时什么都不做、退出 1。
+- settings.ini 只由 concordd 读（`settings::Ini`，同一个键出现多次时第一个生效，和 concordd 其他地方一致）；入口脚本都不再 source 它（旧 service.sh / customize.sh source 时最后一个生效）。
+- 测试：`tests/entries.sh` 模拟安装器（`ui_print` / `abort` / `set_perm`）、`getprop` 和 `sleep`，golden 由旧入口脚本录制（`ORIG=<旧版本> UPDATE_GOLDEN=1`）：安装器输出、数据目录的文件 / 权限 / 内容、开机等待、启动的每条 `concordd web|service` 命令及其 caller、卸载清理；另测重复键、安装失败 abort、卸载拒绝危险目录、入口脚本的行数。
+

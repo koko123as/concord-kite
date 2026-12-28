@@ -44,6 +44,10 @@
 - eBPF 配套 netfilter 规则移植到 concordd（`rules.rs`，`ebpf` 的子模块），删除 `scripts/ebpf-rules.sh`（337 行）：不再为每次启停、每个 kited 事件起 `sh` 并回调 `concordd ebpf log|ignored-add|alive`、`concordd apps filter|apply-unproxied`（这几个内部命令一并去掉）；安装时删掉设备上的旧文件。每条 ip / iptables / ip6tables 命令、参数、顺序、哪路输出被丢弃、退出码的用法、service.log 行和状态文件与旧脚本一致：`tests/dataplane.sh` 的 golden 新增 23 例（91 例），覆盖规则的每个分支（gidrun 不可用、owner 匹配失败、各挂钩失败、热点 TPROXY 兜底不可用、重复事件、FAIL_MODE 按网卡拦截、旧遗留清理的多网卡 / 自定义 FAKE6），桩在 stdout / stderr 都打印、按正则故意失败，由旧脚本录制，新实现逐字一致。
 - 行为变化（推断影响极小）：kited 事件消息里的反斜杠原样写进 `run/ebpf.features`（旧脚本的 `echo` 在 dash 下会解释转义）；规则命令不存在时不再有 shell 的 `not found` 提示（退出码照旧按失败处理）。
 - CI：`files/scripts/` 下已没有 Shell 脚本，语法检查和打包的 chmod 不再列它。
+- 模块管理器的入口压薄，业务移进 concordd（`module.rs`）：`concordd install MODPATH [BOOTMODE]`（原 customize.sh 的全部步骤：保留面板升级过的较新核心、复制程序 / 脚本 / 面板、旧版本遗留清理、保留用户文件并另存新默认、生成令牌、权限与 SELinux 上下文、settings.ini 迁移、r7 SUB_URL 迁移、运行中安装时重启面板后端）、`concordd boot`（原 service.sh：等开机完成再等 10 秒，按 `WEB_AUTO_START` / `AUTO_START` 起面板后端和核心，service.log 的 caller 仍是 `service.sh boot`）、`concordd uninstall`（原 uninstall.sh：停核心和面板后端，删数据目录）。`customize.sh` 只剩架构检查、`set_perm`、把 concordd 的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行。设备侧已没有其他 Shell。
+- 安装器输出、数据目录里每个文件的权限和内容、开机等待、启动的每条命令及 caller、卸载清理与旧入口脚本一致：新增 `tests/entries.sh`（模拟安装器、`getprop`、`sleep`；13 个场景含全新安装、重复安装、从 r7 / r8-fix28 升级、保留较新的面板升级核心、`WEB_AUTO_START=0`、非 arm64、开机的几种设置、模块禁用、动作按钮、卸载），golden 由旧入口脚本录制，dash / mksh / busybox sh 逐字一致，CI 三种 Shell 都跑。
+- 行为变化：入口不再 source settings.ini，由 concordd 读：同一个键写了多次时第一个生效（以前开机 / 安装时最后一个生效，现在与 concordd 其他地方一致）；settings.ini 不存在时开机什么都不启动并在 stderr 说明（以前 source 失败同样不启动）。新增：`concordd install` 没跑完（concordd 无法执行等）时安装器 `abort`，不再装上一个缺文件的模块；`concordd uninstall` 遇到空 / 相对 / `/` 的 `CONCORD_DIR` 什么都不做、退出 1。开机等待的进程由 `sh service.sh` 的子 shell 变成 `concordd boot`（caller 行里的父进程命令行随之变化）。
+- CI：打包前核对 `files/scripts/` 里只有数据文件（`settings.def`、`override.mjs`、`profile.default.yaml` 都在、没有 `.sh`）。
 
 ## r8-fix32（2026-12-28）
 修复真机上面板按钮一直灰、诊断永远「正在诊断…」、检查更新永远「检查中…」、暂停没反应、访问控制部分应用没图标、策略组没有图标。

@@ -112,7 +112,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ```
 
 - `apply`：重新生成配置并热重载。
-- 以前的 `sh /data/adb/concord/scripts/concord.sh <命令>`、`web.sh` 和 `ebpf.sh` 已删除，用法和输出相同，只是入口改为 `bin/concordd service <命令>` / `bin/concordd web <命令>` / `bin/concordd ebpf <命令>`。
+- 以前的 `sh /data/adb/concord/scripts/concord.sh <命令>`、`web.sh` 和 `ebpf.sh` 已删除（`scripts/` 里只剩数据文件），用法和输出相同，只是入口改为 `bin/concordd service <命令>` / `bin/concordd web <命令>` / `bin/concordd ebpf <命令>`。
 - `diag`：写 `/sdcard/concord-diag.txt`（已去掉订阅地址和密码），反馈问题时附上。
 
 ## 端口与路径
@@ -125,7 +125,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 | 面板 | 127.0.0.1:9091 |
 | 核心 gid / routing-mark | 3005 / 33685504 |
 
-- 设置：`settings.ini`（大部分可在面板「工具」的 网络 / DNS / 访问控制 / 覆写 / 常规 / 更新 里改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移
+- 设置：`settings.ini`（大部分可在面板「工具」的 网络 / DNS / 访问控制 / 覆写 / 常规 / 更新 里改）；所有设置项的类型、默认值、校验和保留地址段统一定义在 `scripts/settings.def`，安装时按 `SETTINGS_SCHEMA` 迁移。settings.ini 只由 concordd 读：同一个键写了多次时第一个生效（开机自启的 `AUTO_START` / `WEB_AUTO_START` 也是；以前开机脚本 source 它时最后一个生效）
 - 配置：`profiles/<id>/`，当前配置 `profiles/current`
 - 生成的配置：`run/profile.gen.yaml`；核心最后接受的：`run/profile.good.yaml`
 - 日志：`run/service.log`、`run/concord.log`、`run/web.log`（concordd）
@@ -133,7 +133,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 ## 兼容性
 
 - arm64 Android；在 Android 16、内核 5.15、KernelSU 上日常使用。
-- 脚本兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
+- 设备上的 Shell 只剩模块管理器的四个入口（`customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`，只调 `bin/concordd install|boot|service action|uninstall`），兼容 mksh 和 busybox sh；不依赖系统 curl、xt_addrtype。
 - 数据面（eBPF）：内核 5.7+（GKI 5.10+），更老的内核上模块拒绝启动；未在所有机型验证。
 - 开机自启需要 root 管理器开机即生效；临时 root 需提权后手动启动。
 

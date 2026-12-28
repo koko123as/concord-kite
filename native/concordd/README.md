@@ -25,6 +25,13 @@ One process (r8-fix30) for what used to be three shell parts:
   `src/rules.rs`, a child module of `ebpf`. Same output, service.log lines, state files and ip /
   iptables / tc / kited calls as the old scripts (`tests/dataplane.sh` golden).
 
+- **module manager entries** (were the bodies of `customize.sh`, `service.sh`, `uninstall.sh`):
+  `concordd install MODPATH [BOOTMODE]` (the installer step; every message one line on stdout,
+  customize.sh hands each to `ui_print`), `concordd boot` (late_start: waits for
+  `sys.boot_completed`, then `web start` / `service start` per `WEB_AUTO_START` / `AUTO_START`,
+  caller "service.sh boot"), `concordd uninstall` (stop, then remove the data directory)
+  (`src/module.rs`; `tests/entries.sh` golden from the old entry scripts).
+
 Settings keys, defaults and validation come from `files/scripts/settings.def`, embedded at build
 time. `concordd settings ini | migrate FILE | list NAME | default KEY | schema` (was
 `settings.sh`, `src/settings.rs`): the default settings.ini, the installer's migration of an
@@ -51,9 +58,10 @@ small module. Device paths come from `src/paths.rs` (`Layout`).
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
 `CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev),
 `CONCORD_USER_DIR` / `CONCORD_MODULES_DIR` / `CONCORD_KITED_PIN_DIR` (data plane paths),
 `CONCORDD_EBPF_CMD` / `CONCORDD_SERVICE_CMD` (stubs for `concordd ebpf` / `concordd service` children).
+`CONCORDD_BOOT_POLL_MS` / `CONCORDD_BOOT_DELAY_MS` (`concordd boot`'s 2 s poll and 10 s delay).
