@@ -5,12 +5,15 @@
 //!   build-panel [--no-install]   panel/ (npm ci, npm run build) -> files/run/ui
 //!   fetch-bins                   tools/bins.lock -> files/bin (OUT=dir to put them elsewhere)
 //!   build-kited                  eBPF object (nightly + bpf-linker) + static aarch64 kited-ebpf
+//!   build-core [--prepare]       the concord core from source: tools/core.lock + native/core-patches
+//!                                (static aarch64 musl, files/bin/concord)
 //!   stackcheck OBJECT [PROG...]  reads of unwritten stack bytes in kited's eBPF object
 //!
 //! Each replaces a shell script of the same job with the same behaviour (download addresses,
 //! checks, output paths, arguments, messages): tools/build-panel.sh, tools/fetch-bins.sh,
 //! native/kited/build.sh, native/kited/tools/stackcheck.py.
 mod bins;
+mod core;
 mod kited;
 mod panel;
 #[allow(dead_code)]
@@ -25,6 +28,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   build-panel [--no-install]   build panel/ into files/run/ui (npm ci unless --no-install, npm run build)
   fetch-bins                   download the pinned binaries of tools/bins.lock into files/bin (OUT=dir)
   build-kited                  build the eBPF object and the static kited-ebpf (TARGET, BPF_TARGET_DIR)
+  build-core [--prepare]       build the concord core from tools/core.lock + native/core-patches into files/bin
+                               (CORE_SRC_DIR, TARGET, OUT, CORE_FEATURES, CORE_JOBS; --prepare: source only)
   stackcheck OBJECT [PROG...]  check kited's eBPF programs for reads of unwritten stack bytes";
 
 /// The repository root (xtask/ is one level below it).
@@ -83,6 +88,7 @@ fn main() {
         Some("build-panel") => panel::build(rest),
         Some("fetch-bins") => bins::fetch(rest),
         Some("build-kited") => kited::build(rest),
+        Some("build-core") => core::build(rest),
         Some("stackcheck") => exit(stackcheck::main(rest)),
         Some("-h" | "--help" | "help") => println!("{USAGE}"),
         _ => {

@@ -1,7 +1,14 @@
 # Changelog
 
 ## 未发布
-只改开发和 CI 用的工具与测试，模块内容（刷入手机的文件）不变，不需要更新。
+
+### 核心
+- 核心改为从源码构建：上游 concord-net/concord main 固定提交 `7305c410`（2026-12-25，v0.1.1+3 之后 43 个提交）加本仓库 `native/core-patches/` 的补丁，`cargo xtask build-core` 编成静态 aarch64 musl（不再下载预编译的 v0.1.1+3 发布物，`tools/bins.lock` 不再有核心）。版本名 `v0.1.1+3-main.7305c41`。不含可选的 Tailscale 库（静态核心加载不了，构建也不用 Go）。核心是 GPL-3.0-or-later，补丁与构建方法都在本仓库源码里。
+
+### 开发
+- `cargo xtask build-core [--prepare]`：按 `tools/core.lock` 取上游提交、按顺序打补丁（打不上时报出补丁名、提交和 git 的原因）、编译并确认是静态 ELF，放进 `files/bin/concord`（`OUT=` 另放）。CI 新增 core 任务（交叉编译 + 缓存），build 任务用它的产物。
+
+以下只改开发和 CI 用的工具与测试：
 
 ### 开发
 - 构建与 CI 脚本改成 `cargo xtask`（在仓库根目录运行）：`tools/build-panel.sh` → `cargo xtask build-panel [--no-install]`，`tools/fetch-bins.sh` → `cargo xtask fetch-bins`，`native/kited/build.sh` → `cargo xtask build-kited`，`native/kited/tools/stackcheck.py` → `cargo xtask stackcheck`；行为、下载地址、校验和输出路径不变。

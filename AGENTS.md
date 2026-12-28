@@ -5,7 +5,7 @@
 ## 硬约束
 
 - **不加回任何 iptables 数据面选项。** 数据面只有 eBPF（`bin/kited`）；concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则保留，不改其行为。
-- **不改 concord 核心。** 核心按 `tools/bins.lock` 固定版本下载并校验 sha256。
+- **核心从源码构建，改动只以补丁集存在。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（尽量小，每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不再下载预编译核心。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate 都在本仓库源码里。
 - **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
 - **全部用 Rust，Shell 只剩模块管理器的四个入口。** 仓库里的设备侧 Shell 只有 `customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`（只调 `bin/concordd`；customize.sh 只保留安装器约定所必需的几行：架构检查、`set_perm`、`ui_print`、`abort`），入口的业务在 concordd `module.rs`（`concordd install` / `boot` / `uninstall`），入口不 source settings.ini；迁进 concordd 的脚本直接删除，不留过渡薄壳，所有调用方（其他脚本、concordd、面板、文档、测试）改为直接调 concordd 子命令（终端用法写 `/data/adb/concord/bin/concordd <命令组> ...`）。新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐个搬走：先建立输入输出对照测试，再删旧实现。
 - **设备路径只经 `paths::Layout` 推导。** 不在业务代码里拼 `/data/adb/concord/...`；测试通过 `CONCORD_DIR` 等环境变量注入目录。设备上的目录布局不做迁移，除非用户明确要求。

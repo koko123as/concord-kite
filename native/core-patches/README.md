@@ -1,0 +1,30 @@
+# Patches to the concord core
+
+The module's core is upstream [concord-net/concord](https://github.com/concord-net/concord) (GPL-3.0-or-later)
+at the commit pinned in `tools/core.lock`, with the `*.patch` files here applied in name order and
+built by `cargo xtask build-core` (static `aarch64-unknown-linux-musl`, no Go: the optional
+Tailscale library is not built). The patches stay as small as possible; everything the module adds
+lives in this repository (`native/core-ebpf` is copied into the checkout as `kite/core-ebpf`).
+
+Each patch starts with a one-line description, then `git diff` output against the pinned commit.
+
+## Changing or adding a patch
+
+    cargo xtask build-core --prepare          # target/core-src = pinned commit + patches
+    cd target/core-src                        # edit, build, test there
+    git diff -- <files of one patch> > ../../native/core-patches/NNNN-topic.patch
+    # (new files: `git add -N FILE` first; put the description line back on top)
+
+## Moving to a newer upstream commit
+
+Change `commit=` (and `version=`, and `files/bin/concord.tag` to match) in `tools/core.lock`, then
+`cargo xtask build-core --prepare`. A patch that no longer applies stops it with the patch's name,
+the commit and `git apply`'s reason: rebase that patch on the new commit as above.
+`Cargo.lock` hunks are regenerated with `cargo metadata` in the prepared tree.
+
+## The patches
+
+| patch | what it changes upstream |
+| --- | --- |
+| `0001-controller-ebpf-hooks.patch` | `crates/controller`: a new `kite` module with two hooks the binary sets; `GET /ebpf` answers with the first (404 without it), a successful `PUT` / `PATCH /configs` calls the second. |
+| `0002-desktop-ebpf.patch` | workspace `exclude` gets `kite`; `bins/desktop` gets feature `ebpf` (optional `kite/core-ebpf` on Linux / Android only, `concord-config`) and the new module `kite_ebpf.rs`: `concord run` starts the data plane after the core started, re-reads the profile's `ebpf:` section after SIGHUP and controller reloads (`Handle::reload`), stops it before the core shuts down, serves `Handle::status()` as `GET /ebpf`, and on the crate's `netchange` event (Android's default network changed) calls `Engine::reset_network` (connections closed, DNS cache and resolver connections dropped, as upstream does for an interface change); `Cargo.lock` gains the crate's packages. Built with `CORE_FEATURES=ebpf` and `CORE_EBPF_BPF_OBJ` (CI builds the eBPF object, since `kite/core-ebpf` is copied without `ebpf/`). |
