@@ -1,4 +1,4 @@
-//! `concordd web` / `concordd service` (and the daemon's guard) against golden output recorded
+//! `concordd web` / `concordd service` (and how the daemon runs: own session, no watcher) against golden output recorded
 //! from the old scripts/web.sh / concord.sh / action.sh: stdout, stderr, exit code, the
 //! service.log lines, the data plane / core calls and the controller requests of every case, with
 //! pids, times, ports and the temp dir normalized. The core is a fake (concord-stub roles
@@ -363,62 +363,83 @@ fn service() {
         "output differs from the golden:",
     );
 
-    // ---- guard (new: nothing to record)
+    // ---- the daemon has no watcher process (new: nothing to record). These checks replace the
+    // r9 guard's seven (restart after SIGKILL, back-off wake-up, one guard only): serve is started
+    // directly in its own session with oom_score_adj -1000, and nothing restarts it.
+    let live = |pid: &str| {
+        proc_alive(pid) && !read(format!("/proc/{pid}/stat")).rsplit(')').next().unwrap_or("").starts_with(" Z")
+    };
     s.web(&["start"]);
     let pidf = d.join("run/concordd.pid");
     let s1 = read(&pidf).trim().to_string();
-    let g = read(d.join("run/concordd.guard.pid")).trim().to_string();
-    c.check(proc_alive(&g), format!("guard running (pid {g})"), "no guard process");
+    let stat = read(format!("/proc/{s1}/stat"));
+    // fields after "(comm)": state ppid pgrp session
+    let f: Vec<String> = stat.rsplit(')').next().unwrap_or("").split_whitespace().map(String::from).collect();
+    c.check(
+        live(&s1) && f.get(3).map(String::as_str) == Some(s1.as_str()),
+        format!("web start: serve (pid {s1}) leads its own session"),
+        format!("stat: {stat}"),
+    );
+    let ppid = f.get(1).cloned().unwrap_or_default();
+    let pcmd = read(format!("/proc/{ppid}/cmdline")).replace('\0', " ");
+    c.check(
+        !pcmd.contains("concordd") && !d.join("run/concordd.guard.pid").exists(),
+        "web start: no guard process (serve's parent is not concordd)",
+        format!("parent {ppid}: {pcmd}"),
+    );
+    let adj = read(format!("/proc/{s1}/oom_score_adj")).trim().to_string();
+    let mine = read("/proc/self/oom_score_adj").trim().to_string();
+    let root = run(Command::new("id").arg("-u")).out.trim() == "0";
+    c.check(
+        if root { adj == "-1000" } else { adj.parse::<i32>().unwrap_or(1) <= mine.parse::<i32>().unwrap_or(0) },
+        format!("serve's oom_score_adj: {adj} (-1000 as root; not root here: not above the caller's {mine})"),
+        format!("oom_score_adj {adj}"),
+    );
     kill(&s1, "9");
-    let mut s2 = String::new();
-    for _ in 0..50 {
-        s2 = read(&pidf).trim().to_string();
-        if !s2.is_empty()
+    sleep(1.5);
+    let again = read(&pidf).trim().to_string();
+    c.check(
+        !live(&s1) && (again.is_empty() || again == s1 || !live(&again)),
+        "serve killed (SIGKILL): nothing starts it again",
+        format!("pid file {again}"),
+    );
+    c.check(
+        s.web(&["status"]).out.trim() == "panel stopped",
+        "web status after the crash: panel stopped (stale pid file)",
+        "",
+    );
+    let r = s.web(&["start"]);
+    let s2 = read(&pidf).trim().to_string();
+    c.check(
+        r.rc == 0
             && s2 != s1
-            && proc_alive(&s2)
-            && run(Command::new("curl").args(["-s", "-o", "/dev/null", &web_url])).rc == 0
-        {
-            break;
+            && live(&s2)
+            && run(Command::new("curl").args(["-s", "-o", "/dev/null", &web_url])).rc == 0,
+        format!("web start after the crash: a new serve ({s1} -> {s2}), panel answers"),
+        format!("rc {} pid {s2}", r.rc),
+    );
+    // an r9 guard left running from before an upgrade: web stop ends it (it would start serve
+    // again otherwise)
+    let lg = s.t.join("legacy/concordd");
+    stub_with(&lg, "sleep", &[]);
+    let mut g = Command::new(&lg).arg("60").spawn().unwrap();
+    write(d.join("run/concordd.guard.pid"), format!("{}\n", g.id()));
+    s.web(&["stop"]);
+    let gone = (0..20).any(|_| {
+        if let Ok(Some(_)) = g.try_wait() {
+            return true;
         }
         sleep(0.1);
+        false
+    });
+    if !gone {
+        let _ = g.kill();
+        let _ = g.wait();
     }
     c.check(
-        !s2.is_empty() && s2 != s1,
-        format!("serve killed (SIGKILL): the guard started it again ({s1} -> {s2})"),
-        "serve not restarted after SIGKILL",
+        gone && !live(&s2) && !d.join("run/concordd.guard.pid").exists(),
+        "web stop: serve and an r9 guard left from before an upgrade both end",
+        "guard or serve still running",
     );
-    c.has(
-        &d.join("run/service.log"),
-        &format!("serve (pid {s1}) died (signal 9); restarting in 1 s"),
-        "guard: the crash is logged",
-    );
-    s.web(&["stop"]);
-    sleep(1.5);
-    c.check(!proc_alive(&g), "web stop ends the guard", "guard still running after web stop");
-    c.check(
-        !(pidf.is_file() && proc_alive(read(&pidf).trim())),
-        "web stop: serve not restarted",
-        "serve restarted after web stop",
-    );
-    // the guard waits before a restart; a start meanwhile wakes it instead of starting a second
-    // guard
-    s.web(&["start"]);
-    let g = read(d.join("run/concordd.guard.pid")).trim().to_string();
-    let s1 = read(&pidf).trim().to_string();
-    kill(&s1, "9");
-    sleep(0.2);
-    let s2 = read(&pidf).trim().to_string();
-    if !s2.is_empty() {
-        kill(&s2, "9");
-    }
-    sleep(0.2);
-    c.check(s.web(&["start"]).rc == 0, "start while the guard waits (2 s back-off)", "");
-    let guards = run(Command::new("pgrep").arg("-fc").arg(format!("{} guard", d.join("bin/concordd").display()))).out;
-    c.check(
-        read(d.join("run/concordd.guard.pid")).trim() == g && guards.trim() == "1",
-        "one guard only",
-        format!("guards: {guards}"),
-    );
-    s.web(&["stop"]);
     c.done();
 }

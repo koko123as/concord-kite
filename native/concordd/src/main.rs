@@ -11,12 +11,12 @@
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
 //!   - module / core updates: `concordd update check|module|core` (update.rs; upgrade.sh is gone)
 //!
-//!   - its own lifecycle: `concordd web start|stop|restart|status` and the guard that restarts
-//!     `serve` after a crash (web.rs; web.sh is gone)
+//!   - its own lifecycle: `concordd web start|stop|restart|status` (web.rs; web.sh is gone): `serve`
+//!     runs in its own session with oom_score_adj -1000; nothing restarts it after a crash
 //!
 //!   - start / stop / apply / diagnosis: `concordd service ...` (service.rs; concord.sh is gone)
 //!
-//! usage: concordd serve | guard | web ... | service ... | ctl COMMAND [ARG] | gen OUT
+//! usage: concordd serve | web ... | service ... | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by `concordd service`)
 mod api;
 mod apk;
@@ -51,7 +51,7 @@ use std::time::Duration;
 
 use crate::util::{log, Paths};
 
-const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn ctl_server(p: Arc<Paths>) {
     let path = web::sock(&p);
@@ -134,7 +134,6 @@ fn main() {
     let p = Arc::new(Paths::from_env());
     let code = match args.first().map(String::as_str) {
         Some("serve") => serve(p),
-        Some("guard") => web::guard(&p),
         Some("service") => {
             web::ensure_tz();
             service::main(&p, &args[1..])

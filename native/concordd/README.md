@@ -10,8 +10,8 @@ One process (r8-fix30) for what used to be three shell parts:
 - **service** (was `concord.sh`): `concordd service start|stop|restart|status|apply|reload|
   rollback|revisions|token|panel|diag|web|action` (`src/service.rs`), same output and service.log
   lines (`tests/service.rs` golden from the old script).
-- **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`); a
-  tiny `concordd guard` restarts `serve` when it dies unexpectedly (1 s .. 30 s back-off).
+- **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`):
+  `serve` runs in its own session with oom_score_adj -1000; nothing restarts it after a crash.
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
   `concordd service`; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
   a daemon restart is adopted through its pidfd.
@@ -64,7 +64,7 @@ test-only `[[bin]]` picked by argv[0], calls recorded in `$STUB_DIR/calls`), the
 in the test process (`doubles.rs`, `http.rs`). The four module manager entries stay a shell test:
 `sh ../../tests/entries.sh` (dash, mksh, busybox sh).
 
-Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
 `CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev),

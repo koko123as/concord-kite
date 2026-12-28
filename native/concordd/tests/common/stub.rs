@@ -938,7 +938,7 @@ fn main() {
         "core-loader" => core_loader(args),
         "concord-fake-core" => fake_core(),
         // tests/daemon.rs, tests/panel_e2e.rs: a core that only has to be there (its command
-        // line names it concord)
+        // line names it concord); tests/service.rs: an r9 guard left from before an upgrade
         "sleep" => {
             std::thread::sleep(std::time::Duration::from_secs_f64(arg(args, 0).parse().unwrap_or(0.0)));
             0
