@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { post } from '../api';
 import {
-  getConfigs,
+  CoreError,
   getProxyProviders,
   groupDelay,
   healthcheckProvider,
@@ -12,7 +12,7 @@ import {
   selectProxy,
   updateProxyProvider,
 } from '../clash';
-import { orderedGroups, patchProxy, refreshProxies, refreshStatus, useProxies, useRunning } from '../data';
+import { orderedGroups, patchProxy, refreshProxies, refreshStatus, useMode, useProxies, useRunning } from '../data';
 import { ago, bytes } from '../fmt';
 import { go } from '../router';
 import { run, toast } from '../store';
@@ -89,8 +89,13 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
     try {
       const r = await proxyDelay(n, g.testUrl || undefined);
       delays.set(n, r?.delay || 0);
-    } catch {
+    } catch (e) {
+      // the core answers 504/408 (or "Timeout") for a node that did not answer in time: that is
+      // the result. Anything else (core gone, unknown node) is an error, said as one.
+      const st = e instanceof CoreError ? e.status : 0;
+      const m = e instanceof Error ? e.message : String(e);
       delays.set(n, 0);
+      if (st !== 504 && st !== 408 && !/timeout/i.test(m)) toast(`${n} 测试失败：${m}`, 'error');
     } finally {
       testing.delete(`p:${n}`);
       rerender();
@@ -170,17 +175,11 @@ function GroupBlock(props: { group: Proxy; all: Record<string, Proxy>; open: boo
 
 export function Proxies() {
   const running = useRunning();
-  const { proxies, loaded } = useProxies();
+  const { proxies, loaded, error } = useProxies();
   const [open, setOpen] = useState<string[]>(loadOpen);
-  const [mode, setMode] = useState('rule');
+  const mode = useMode().mode || 'rule';
   const [q, setQ] = useState('');
   const [search, setSearch] = useState(false);
-  useEffect(() => {
-    if (running)
-      getConfigs()
-        .then((c) => c?.mode && setMode(String(c.mode).toLowerCase()))
-        .catch(() => {});
-  }, [running]);
   const groups = orderedGroups(proxies, mode === 'global');
   const toggle = (n: string) => {
     const next = open.includes(n) ? open.filter((x) => x !== n) : [...open, n];
@@ -211,6 +210,12 @@ export function Proxies() {
         <Empty icon="proxies" title="核心没有运行" desc="启动后可以在这里选择节点、测试延迟">
           <Button icon="power" onClick={start}>
             启动
+          </Button>
+        </Empty>
+      ) : !loaded && error ? (
+        <Empty icon="info" title="读取策略组失败" desc={error}>
+          <Button icon="sync" onClick={() => refreshProxies()}>
+            重试
           </Button>
         </Empty>
       ) : !loaded ? (

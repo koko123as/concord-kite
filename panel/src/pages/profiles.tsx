@@ -255,8 +255,8 @@ async function profileMenu(p: Profile) {
       const r = await getJson<{ url: string }>('profile_get', { id: p.id });
       await navigator.clipboard.writeText(r.url);
       toast('已复制', 'success');
-    } catch {
-      toast('复制失败', 'error');
+    } catch (e) {
+      toast(`复制失败：${e instanceof Error ? e.message : String(e)}`, 'error');
     }
   } else if (v === 'delete') {
     if (!(await confirmDialog({ title: '提示', message: `确定删除配置「${p.name}」？`, confirmText: '删除', destructive: true }))) return;
@@ -359,7 +359,7 @@ function RulesPage(props: { id: string }) {
       .catch((e) => (setLines([]), toast(e.message, 'error')));
     getJson<string[]>('groups', { id: props.id })
       .then(setGroups)
-      .catch(() => {});
+      .catch((e) => toast(`读取策略组名失败（规则目标只能手填）：${e instanceof Error ? e.message : String(e)}`, 'error'));
   }, [props.id]);
   const save = async (next: string[]) => {
     const r = await run('正在保存规则', () => post('rules', { id: props.id }, next.join('\n')));

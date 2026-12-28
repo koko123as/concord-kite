@@ -278,7 +278,10 @@ function UpdatePage() {
     refreshStatus();
     check();
   };
-  const sub = (p?: UpdatePart, first = false) => (checking ? '检查中…' : err ? (first ? `检查失败：${err}` : ' ') : partText(p) || (first ? '点「检查更新」' : ' '));
+  // each row says its own result: a part that failed shows its reason, the other its version; when
+  // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
+  const sub = (p?: UpdatePart, first = false) =>
+    checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : first ? '点「检查更新」' : '—');
   const failed = !!err || !!chk?.module?.error || !!chk?.core?.error;
   return (
     <Page title="更新" sub>
@@ -293,7 +296,7 @@ function UpdatePage() {
       </Section>
       {err && !checking && (
         <div class="op-error gap-top" role="alert">
-          <span>检查更新失败：{err}</span>
+          <span>{err}</span>
           <button class="op-retry" onClick={check}>
             重试
           </button>

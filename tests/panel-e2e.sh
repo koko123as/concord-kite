@@ -55,13 +55,32 @@ esac
 exit 0
 EOF
 printf '#!/bin/sh\necho "geo.sh $*" >> "%s/calls"\necho "OK Geo 数据已更新"\n' "$T" > "$D/scripts/geo.sh"
-printf '#!/bin/sh\necho "upgrade.sh $*" >> "%s/calls"\ncase "$1" in check) [ -f "%s/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }; echo '"'"'{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"installed":"v0.1.1+3","latest":"v0.1.1+3","available":false}}'"'"' ;; module) echo "OK 模块已下载，重启后生效" ;; *) echo "OK 核心已是最新" ;; esac\n' "$T" "$T" > "$D/scripts/upgrade.sh"
+# upgrade.sh: check answers at once, hangs ($T/check.hang), dies without an answer ($T/check.fail:
+# the screenshot's "检查更新失败" with the real reason on stderr) or fails for the core only
+# ($T/check.partial)
+cat > "$D/scripts/upgrade.sh" <<EOF
+#!/bin/sh
+echo "upgrade.sh \$*" >> "$T/calls"
+case "\$1" in
+  check)
+    [ -f "$T/check.hang" ] && { ( sleep 1002 ) & sleep 1002; }
+    [ -f "$T/check.fail" ] && { echo "partial"; echo "upgrade.sh: line 9: wd: not found" >&2; exit 2; }
+    if [ -f "$T/check.partial" ]; then
+      echo '{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"error":"无法读取核心 Release","detail":"api.github.com：超时（连接 8 秒 / 总共 20 秒）（curl 28：Connection timed out after 8001 milliseconds）"}}'
+    else
+      echo '{"module":{"installed":"r8-fix30","latest":"r8-fix31","available":true},"core":{"installed":"v0.1.1+3","latest":"v0.1.1+3","available":false}}'
+    fi ;;
+  module) echo "OK 模块已下载，重启后生效" ;;
+  *) echo "OK 核心已是最新" ;;
+esac
+EOF
 printf '#!/bin/sh\necho "ebpf.sh $*" >> "%s/calls"\nexit 0\n' "$T" > "$D/scripts/ebpf.sh"
 chmod 755 "$D/scripts/"*.sh
 # subscriptions are downloaded by the real profiles.sh with the host's curl (no DoH)
 ln -s "$(command -v curl)" "$D/bin/curl"
 cp "$REPO/files/settings.ini" "$D/settings.ini"
-sed -i -e "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" -e "s/^CONTROLLER_PORT=.*/CONTROLLER_PORT=$CTL_PORT/" "$D/settings.ini"
+PROBE_PORT=$((WEB_PORT + 20000))
+sed -i -e "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" -e "s/^CONTROLLER_PORT=.*/CONTROLLER_PORT=$CTL_PORT/" -e "s/^PROBE_PORT=.*/PROBE_PORT=$PROBE_PORT/" "$D/settings.ini"
 echo "$TOK" > "$D/token"
 printf 'LOG_LEVEL=info\nIPV6=0\nSNIFFER=1\n' > "$D/override/options"
 printf 'id=concord_tproxy\nversion=v0.1.1+3-r8-fixE2E\nversionCode=99\n' > "$T/sys/module.prop"
@@ -108,6 +127,9 @@ printf '[2026-12-28 10:00:00] module started\n' > "$D/run/service.log"
 
 # ---------------------------------------------------------------- servers
 node "$REPO/tests/panel/mock-controller.mjs" "$CTL_PORT" "$TOK" "$T/ctl-calls" "$REPO/tests/gen/fixtures/full.yaml" > "$T/mock.log" 2>&1 &
+PIDS="$PIDS $!"
+# the core's probe listener: the exit address follows the node selected in PROXY
+python3 "$REPO/tests/panel/mock-probe.py" "$PROBE_PORT" "$TOK" "$CTL_PORT" "$T" "$T/probe.log" > "$T/probe.out" 2>&1 &
 PIDS="$PIDS $!"
 # no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug). The
 # scripts find busybox themselves (lib.sh find_bb: KSU / Magisk / APatch paths, then PATH), here

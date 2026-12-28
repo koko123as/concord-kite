@@ -21,8 +21,17 @@ export class CoreError extends Error {
   }
 }
 
+/** how long a controller request may take: a group's delay test runs its nodes in parallel, each
+ * up to TEST_TIMEOUT; everything else answers at once */
+function limitFor(path: string): number {
+  return /\/delay\?|\/healthcheck$/.test(path) ? TEST_TIMEOUT + 25000 : /^\/providers\/.*$/.test(path) ? 60000 : 15000;
+}
+
 export async function req<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
   let r: Response;
+  const ms = limitFor(path);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
   try {
     r = await fetch(base() + path, {
       method,
@@ -32,15 +41,19 @@ export async function req<T = unknown>(method: string, path: string, body?: unkn
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: 'no-store',
+      signal: ac.signal,
     });
   } catch {
-    throw new CoreError('无法连接核心（核心没有运行？）', 0);
+    clearTimeout(timer);
+    if (ac.signal.aborted) throw new CoreError(`核心 ${Math.round(ms / 1000)} 秒没有回应（${method} ${path.split('?')[0]}）`, 0);
+    throw new CoreError(`无法连接核心控制接口 ${base()}（核心没有运行或正在重启？）`, 0);
   }
+  clearTimeout(timer);
   if (!r.ok) {
     let m = `核心返回 HTTP ${r.status}`;
     try {
       const j = await r.json();
-      if (j?.message) m = String(j.message);
+      if (j?.message) m = `${String(j.message)}（HTTP ${r.status}）`;
     } catch {
       /* empty */
     }

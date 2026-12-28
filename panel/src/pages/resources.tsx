@@ -3,7 +3,7 @@ import { getJson, post, type Resource } from '../api';
 import { getRuleProviders, type RuleProvider, updateRuleProvider } from '../clash';
 import { useRunning } from '../data';
 import { ago, bytes, dateTime } from '../fmt';
-import { run, toast, usePending } from '../store';
+import { getState, run, toast, usePending } from '../store';
 import { Button, IconButton, ListItem, Page, Section, Spinner } from '../ui/kit';
 
 export function Resources() {
@@ -19,7 +19,11 @@ export function Resources() {
   const loadRp = () =>
     getRuleProviders()
       .then((r) => setRp(Object.values(r.providers || {})))
-      .catch(() => setRp([]));
+      .catch((e) => {
+        setRp([]);
+        // no core, no rule providers: only an error of a running core is worth saying
+        if (getState().status?.running) toast(`读取规则集合失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+      });
   useEffect(() => {
     load();
   }, []);

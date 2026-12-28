@@ -1,7 +1,21 @@
 import { useEffect, useState } from 'preact/hooks';
-import { post } from '../api';
-import { getConfigs, setMode } from '../clash';
-import { orderedGroups, refreshProfiles, refreshStatus, useLive, useProfiles, useProxies, useRunning } from '../data';
+import { type ExitIp, getJson, post } from '../api';
+import { setMode } from '../clash';
+import {
+  orderedGroups,
+  profilesErr,
+  refreshMode,
+  refreshProfiles,
+  refreshStatus,
+  selectionKey,
+  setCoreModeLocal,
+  useCoreKey,
+  useLive,
+  useMode,
+  useProfiles,
+  useProxies,
+  useRunning,
+} from '../data';
 import { bytes, bytesParts, daysLeft, speedParts } from '../fmt';
 import { go, switchTab } from '../router';
 import { run, runOr, toast, usePending, useStore } from '../store';
@@ -10,33 +24,68 @@ import { GroupIcon } from '../ui/groupicon';
 import { Card, Chip, IconButton, InfoHeader, Page, Progress, Segmented, Spinner } from '../ui/kit';
 
 // ---------------------------------------------------------------- status (FlClash's current outbound card)
-interface IpInfo {
-  ip: string;
-  country?: string;
-  city?: string;
-  org?: string;
+// The exit address is looked up by the daemon THROUGH the core (a=exitip: concordd sends a plain
+// HTTP request to an IP service via the core's loopback probe listener), so it is what the core's
+// rules and the selected nodes give, whether or not the browser itself is proxied. It is looked up
+// again whenever the core, its profile, the mode or any group's selected node changes, and every
+// 5 minutes while the page is open. A failure shows its reason instead of a dash.
+interface IpState {
+  key: string;
+  at: number;
+  info: ExitIp | null;
+  error: string;
+}
+let ipState: IpState = { key: '', at: 0, info: null, error: '' };
+let ipFlight: { key: string; p: Promise<IpState> } | null = null;
+
+function lookupIp(key: string, force = false): Promise<IpState> {
+  if (!force && ipState.key === key && Date.now() - ipState.at < 300000) return Promise.resolve(ipState);
+  if (ipFlight && ipFlight.key === key && !force) return ipFlight.p;
+  const p = getJson<ExitIp>('exitip')
+    .then((j) => ({ key, at: Date.now(), info: j?.ip ? j : null, error: j?.ip ? '' : '出口查询没有返回地址' }))
+    .catch((e) => ({ key, at: Date.now(), info: null, error: e instanceof Error ? e.message : String(e) }))
+    .then((r) => {
+      if (ipFlight?.p === p) ipFlight = null;
+      ipState = r;
+      return r;
+    });
+  ipFlight = { key, p };
+  return p;
 }
 
-let ipCache: { at: number; running: boolean; info: IpInfo | null } | null = null;
-
-async function lookupIp(running: boolean): Promise<IpInfo | null> {
-  if (ipCache && ipCache.running === running && Date.now() - ipCache.at < 120000) return ipCache.info;
-  let info: IpInfo | null = null;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 6000);
-  try {
-    const r = await fetch('https://ipinfo.io/json', { signal: ctl.signal, cache: 'no-store' });
-    if (r.ok) {
-      const j = await r.json();
-      if (j?.ip) info = { ip: j.ip, country: j.country, city: j.city, org: typeof j.org === 'string' ? j.org.replace(/^AS\d+\s+/, '') : undefined };
-    }
-  } catch {
-    info = null;
-  } finally {
-    clearTimeout(t);
-  }
-  ipCache = { at: Date.now(), running, info };
-  return info;
+function useExitIp(running: boolean): { info: ExitIp | null; error: string; loading: boolean; retry: () => void } {
+  const core = useCoreKey();
+  const { proxies } = useProxies();
+  const { mode } = useMode();
+  const key = running ? `${core}|${mode}|${selectionKey(proxies)}` : '';
+  const [st, setSt] = useState<IpState>(ipState);
+  const [loading, setLoading] = useState(false);
+  const go = (force = false) => {
+    if (!key) return;
+    let live = true;
+    setLoading(true);
+    lookupIp(key, force).then((r) => {
+      if (!live) return;
+      setSt(r);
+      setLoading(false);
+    });
+    return () => {
+      live = false;
+    };
+  };
+  useEffect(() => {
+    if (!key) return;
+    // a selection that changed a moment ago: give the core a breath before asking
+    const t = setTimeout(() => go(), 300);
+    const iv = setInterval(() => document.visibilityState === 'visible' && go(), 300000);
+    return () => {
+      clearTimeout(t);
+      clearInterval(iv);
+    };
+  }, [key]);
+  if (!running) return { info: null, error: '', loading: false, retry: () => {} };
+  const fresh = st.key === key;
+  return { info: fresh ? st.info : null, error: fresh ? st.error : '', loading: loading || !fresh, retry: () => go(true) };
 }
 
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */
@@ -60,14 +109,9 @@ function StatusCard() {
   const pending = usePending();
   const running = !!st?.running;
   const [opErr, setOpErr] = useState('');
-  const [ip, setIp] = useState<IpInfo | null>(ipCache?.info || null);
-  useEffect(() => {
-    let live = true;
-    lookupIp(running).then((i) => live && setIp(i));
-    return () => {
-      live = false;
-    };
-  }, [running]);
+  const exit = useExitIp(running);
+  const ip = exit.info;
+  const org = ip?.org ? ip.org.replace(/^AS\d+\s+/, '') : '';
   const failed = !running && !!st?.lastError;
   const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
@@ -109,11 +153,19 @@ function StatusCard() {
       <div class="status-body">
         <div class="status-info">
           <div class="status-ip">
-            <span class="status-flag">{ip?.country || <Icon name="globe" size={22} />}</span>
-            <span class="status-big">{ip?.ip || (running ? '—' : 'Concord')}</span>
+            <span class="status-flag" title={ip?.country || ''}>{ip?.countryCode || <Icon name="globe" size={22} />}</span>
+            <span class="status-big">{!running ? 'Concord' : ip?.ip || (exit.loading ? '查询中…' : exit.error ? '查询失败' : '—')}</span>
           </div>
+          {running && exit.error && !exit.loading && (
+            <div class="op-error status-ip-error" role="alert">
+              <span>{exit.error}</span>
+              <button class="op-retry" onClick={exit.retry}>
+                重试
+              </button>
+            </div>
+          )}
           <div class="status-chips">
-            {ip?.city && <Chip>{ip.city}</Chip>}
+            {(ip?.city || ip?.country) && <Chip>{ip?.city || ip?.country}</Chip>}
             <Chip tone={running ? 'success' : 'plain'}>eBPF</Chip>
           </div>
         </div>
@@ -146,7 +198,7 @@ function StatusCard() {
         </div>
         <div style={{ minWidth: 0 }}>
           <div class="meta-label">组织</div>
-          <div class="meta-value">{ip?.org || '—'}</div>
+          <div class="meta-value" title={ip?.via ? `经 ${ip.via} 查询（${ip.source || ''}）` : ''}>{!running ? '—' : org || (exit.loading ? '查询中…' : exit.error ? '查询失败' : '—')}</div>
         </div>
       </div>
     </Card>
@@ -215,22 +267,18 @@ function SpeedCard() {
 // ---------------------------------------------------------------- outbound mode
 function ModeCard() {
   const running = useRunning();
-  const [mode, setM] = useState('rule');
-  useEffect(() => {
-    if (!running) return;
-    getConfigs()
-      .then((c) => c?.mode && setM(String(c.mode).toLowerCase()))
-      .catch(() => {});
-  }, [running]);
+  const { mode: cur, error } = useMode();
+  const mode = cur || 'rule';
   const change = async (m: string) => {
     const prev = mode;
-    setM(m);
+    setCoreModeLocal(m);
     try {
       await setMode(m);
     } catch (e) {
-      setM(prev);
-      toast(e instanceof Error ? e.message : String(e), 'error');
+      setCoreModeLocal(prev);
+      toast(`切换出站模式失败：${e instanceof Error ? e.message : String(e)}`, 'error');
     }
+    refreshMode();
   };
   return (
     <Card class="mode-card span2">
@@ -246,6 +294,14 @@ function ModeCard() {
           { value: 'direct', label: '直连', icon: 'direct' },
         ]}
       />
+      {running && error && (
+        <div class="op-error" role="alert">
+          <span>{error}</span>
+          <button class="op-retry" onClick={() => refreshMode()}>
+            重试
+          </button>
+        </div>
+      )}
     </Card>
   );
 }
@@ -269,7 +325,14 @@ function ProfileCard() {
         {cur?.type === 'url' && <IconButton icon="sync" label="更新" spin={updating} disabled={updating} onClick={update} />}
         <IconButton icon="chevronRight" label="配置" onClick={() => switchTab('profiles')} />
       </InfoHeader>
-      {cur ? (
+      {!cur && profilesErr() ? (
+        <div class="usage-line">
+          <span class="error-text">{profilesErr()}</span>
+          <button class="btn btn-text" onClick={() => refreshProfiles()}>
+            重试
+          </button>
+        </div>
+      ) : cur ? (
         <>
           <div class="profile-card-name">
             <b>{cur.name}</b>
@@ -308,8 +371,10 @@ function ProfileCard() {
 // ---------------------------------------------------------------- proxy groups
 function GroupsCard() {
   const running = useRunning();
-  const { proxies } = useProxies();
-  const groups = orderedGroups(proxies);
+  const { proxies, error } = useProxies();
+  const { mode } = useMode();
+  // global mode routes everything through GLOBAL: show it first, as the proxies page does
+  const groups = mode === 'global' && proxies.GLOBAL ? [proxies.GLOBAL, ...orderedGroups(proxies)] : orderedGroups(proxies);
   return (
     <Card class="span2">
       <InfoHeader icon="layers" title="策略组">
@@ -318,6 +383,7 @@ function GroupsCard() {
       </InfoHeader>
       <div class="mini-rows">
         {!running && <div class="muted small">核心没有运行</div>}
+        {running && error && <div class="error-text small">{error}</div>}
         {groups.slice(0, 4).map((g) => (
           <button key={g.name} class="mini-row" onClick={() => switchTab('proxies')}>
             <GroupIcon name={g.name} icon={g.icon} />
