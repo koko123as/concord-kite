@@ -108,14 +108,23 @@ jobs:
       TARGET: aarch64-unknown-linux-musl
       # cross-tools/musl-cross 20261001, the toolchain and checksum upstream's release.yaml pins
       MUSL_CROSS_SHA256: 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
+      # native/core-patches 0002: the eBPF data plane (kite/core-ebpf) in the core
+      CORE_FEATURES: ebpf
+      BPF_LINKER_VERSION: v0.13.0
     steps:
       - uses: actions/checkout@v4
 
       - name: Install toolchains
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake clang libclang-dev file
+          sudo apt-get install -y -qq cmake clang libclang-dev file zstd
           rustup toolchain install stable --profile minimal
+          # the eBPF programs: nightly + rust-src + bpf-linker, as in the core-ebpf job
+          rustup toolchain install nightly --profile minimal --component rust-src
+          curl -sSfL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
+          bpf-linker --version
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o tools.tar.xz "https://github.com/cross-tools/musl-cross/releases/download/20261001/$TARGET.tar.xz"
           echo "$MUSL_CROSS_SHA256  tools.tar.xz" | sha256sum -c -
@@ -138,6 +147,19 @@ jobs:
           echo "upstream toolchain: $ch"
           rustup toolchain install "$ch" --profile minimal --target "$TARGET"
 
+      # kite/core-ebpf is copied without ebpf/ (build.rs could not build the programs there):
+      # the object is built here, for the arch the core runs on, and handed to build.rs
+      - name: eBPF object (aarch64)
+        working-directory: native/core-ebpf/ebpf
+        env:
+          AYA_BPF_TARGET_ARCH: aarch64
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bpf
+        run: |
+          cargo +nightly build --release -Z build-std=core --target bpfel-unknown-none
+          obj="$CARGO_TARGET_DIR/bpfel-unknown-none/release/core-ebpf-progs"
+          file "$obj"
+          echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
+
       - uses: actions/cache@v4
         with:
           path: |
@@ -145,7 +167,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/core-src/target
-          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch') }}
+          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/src/**', 'native/core-ebpf/common/**') }}
           restore-keys: core-
 
       - name: Build the core (static aarch64 musl)

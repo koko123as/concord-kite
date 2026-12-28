@@ -21,3 +21,10 @@ Change `commit=` (and `version=`, and `files/bin/concord.tag` to match) in `tool
 `cargo xtask build-core --prepare`. A patch that no longer applies stops it with the patch's name,
 the commit and `git apply`'s reason: rebase that patch on the new commit as above.
 `Cargo.lock` hunks are regenerated with `cargo metadata` in the prepared tree.
+
+## The patches
+
+| patch | what it changes upstream |
+| --- | --- |
+| `0001-controller-ebpf-hooks.patch` | `crates/controller`: a new `kite` module with two hooks the binary sets; `GET /ebpf` answers with the first (404 without it), a successful `PUT` / `PATCH /configs` calls the second. |
+| `0002-desktop-ebpf.patch` | workspace `exclude` gets `kite`; `bins/desktop` gets feature `ebpf` (optional `kite/core-ebpf` on Linux / Android only, `concord-config`) and the new module `kite_ebpf.rs`: `concord run` starts the data plane after the core started, re-reads the profile's `ebpf:` section after SIGHUP and controller reloads (`Handle::reload`), stops it before the core shuts down, and serves `Handle::status()` as `GET /ebpf`; `Cargo.lock` gains the crate's packages. Built with `CORE_FEATURES=ebpf` and `CORE_EBPF_BPF_OBJ` (CI builds the eBPF object, since `kite/core-ebpf` is copied without `ebpf/`). |

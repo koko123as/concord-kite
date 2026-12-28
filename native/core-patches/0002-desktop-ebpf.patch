@@ -1,0 +1,395 @@
+concord-kite: feature ebpf (Linux/Android) runs kite/core-ebpf with concord run: start, reload, stop, GET /ebpf
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 79e217c..7e2d1c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -324,6 +324,12 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "assert_matches"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
++
+ [[package]]
+ name = "async-channel"
+ version = "2.5.0"
+@@ -419,6 +425,36 @@ dependencies = [
+  "pkg-config",
+ ]
+ 
++[[package]]
++name = "aya"
++version = "0.16.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3c193744eaa31250fd29ceb101a85219ae3cc26ea595a2cdb848df5a866cf19e"
++dependencies = [
++ "assert_matches",
++ "aya-obj",
++ "bitflags 2.13.2",
++ "hashbrown 0.17.1",
++ "libc",
++ "log",
++ "object",
++ "once_cell",
++ "scopeguard",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "aya-obj"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "66254e485eda05c8ab20b83fb55ea4bde22a8436981f435e35cffa5e6aa6196d"
++dependencies = [
++ "bytes",
++ "log",
++ "object",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "base16ct"
+ version = "1.0.0"
+@@ -1102,12 +1138,27 @@ dependencies = [
+  "tracing-subscriber",
+ ]
+ 
++[[package]]
++name = "concord-core-ebpf"
++version = "0.1.0"
++dependencies = [
++ "aya",
++ "core-ebpf-common",
++ "libc",
++ "log",
++ "serde",
++ "serde_json",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "concord-desktop"
+ version = "0.1.1"
+ dependencies = [
+  "concord-api",
++ "concord-config",
+  "concord-controller",
++ "concord-core-ebpf",
+  "concord-engine",
+  "concord-ipc",
+  "concord-platform",
+@@ -1871,6 +1922,13 @@ dependencies = [
+  "futures",
+ ]
+ 
++[[package]]
++name = "core-ebpf-common"
++version = "0.1.0"
++dependencies = [
++ "aya",
++]
++
+ [[package]]
+ name = "core-foundation"
+ version = "0.10.1"
+@@ -4290,6 +4348,18 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "object"
++version = "0.40.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
++dependencies = [
++ "crc32fast",
++ "hashbrown 0.17.1",
++ "indexmap",
++ "memchr",
++]
++
+ [[package]]
+ name = "oid-registry"
+ version = "0.8.1"
+@@ -4820,7 +4890,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
+ dependencies = [
+  "heck",
+- "itertools 0.13.0",
++ "itertools 0.14.0",
+  "log",
+  "multimap",
+  "petgraph",
+diff --git a/Cargo.toml b/Cargo.toml
+index 6e23a3f..8023d9b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,7 +39,7 @@ members = [
+     "tools/bench",
+     "xtask",
+ ]
+-exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
++exclude = ["kite", "vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+ 
+ [workspace.package]
+ version = "0.1.1"
+diff --git a/bins/desktop/Cargo.toml b/bins/desktop/Cargo.toml
+index 7213bbc..ab9d6ea 100644
+--- a/bins/desktop/Cargo.toml
++++ b/bins/desktop/Cargo.toml
+@@ -16,9 +16,12 @@ doc = false
+ [features]
+ debug = ["concord-api/debug"]
+ jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
++# concord-kite: the eBPF data plane in the core (Linux / Android; elsewhere a no-op)
++ebpf = ["dep:concord-config", "dep:concord-core-ebpf"]
+ 
+ [dependencies]
+ concord-api = { workspace = true }
++concord-config = { workspace = true, optional = true }
+ concord-controller = { workspace = true }
+ concord-engine = { workspace = true, features = ["script"] }
+ concord-ipc = { workspace = true }
+@@ -43,6 +46,9 @@ tempfile = { workspace = true }
+ [target.'cfg(unix)'.dependencies]
+ libc = { workspace = true }
+ 
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
++concord-core-ebpf = { path = "../../kite/core-ebpf", optional = true }
++
+ [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+ tikv-jemallocator = { workspace = true, optional = true }
+ 
+diff --git a/bins/desktop/src/kite_ebpf.rs b/bins/desktop/src/kite_ebpf.rs
+new file mode 100644
+index 0000000..5a27cf1
+--- /dev/null
++++ b/bins/desktop/src/kite_ebpf.rs
+@@ -0,0 +1,179 @@
++//! concord-kite: the eBPF data plane (`kite/core-ebpf`, feature `ebpf`, Linux / Android only),
++//! run with the core: started once `concord run` has started (its tproxy listener is bound),
++//! given the profile's `ebpf:` section again after every reload (SIGHUP, `PUT` / `PATCH
++//! /configs`), stopped before the core shuts down, and shown by the controller as `GET /ebpf`.
++//!
++//! The section is read from the working `config.yaml` (the profile in force), else from `-c`.
++//! `port` falls back to the profile's `tproxy-port`. A section that does not parse, or a data
++//! plane that fails to start, is logged and shown in `GET /ebpf` (`last_error`); the core runs on.
++//! Every call into the crate blocks (load, attach, join), so it runs on a blocking thread.
++
++#[cfg(all(feature = "ebpf", any(target_os = "linux", target_os = "android")))]
++pub use imp::{reloaded, start, stop};
++
++#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
++pub async fn start(_home: &std::path::Path, _config: Option<&std::path::Path>) {}
++
++#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
++pub fn reloaded() {}
++
++#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
++pub async fn stop() {}
++
++#[cfg(all(feature = "ebpf", any(target_os = "linux", target_os = "android")))]
++mod imp {
++    use std::path::{Path, PathBuf};
++    use std::sync::{Mutex, OnceLock};
++
++    use concord_core_ebpf::{Config, Ebpf, Handle, Status};
++    use serde_json::Value;
++
++    struct Slot {
++        handle: Option<Handle>,
++        /// the section last read (shown while no handle runs)
++        config: Config,
++        /// the last start / reload / parse error, cleared by the next success
++        error: Option<String>,
++    }
++
++    static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
++    /// the working config.yaml and the `-c` profile
++    static FILES: OnceLock<(PathBuf, Option<PathBuf>)> = OnceLock::new();
++
++    /// The `ebpf:` section of the profile in force, `port` filled from `tproxy-port`.
++    fn read_section() -> Result<Config, String> {
++        let (working, started) = FILES.get().ok_or("not started")?;
++        let file = if working.is_file() {
++            working
++        } else {
++            started.as_ref().unwrap_or(working)
++        };
++        let bytes = std::fs::read(file).map_err(|err| format!("{}: {err}", file.display()))?;
++        let document = concord_config::raw::read_document(&bytes)
++            .map_err(|err| format!("{}: {err}", file.display()))?;
++        section_of(&document.root)
++    }
++
++    fn section_of(root: &serde_json::Map<String, Value>) -> Result<Config, String> {
++        let mut config: Config = match root.get("ebpf") {
++            None | Some(Value::Null) => Config::default(),
++            Some(value) => {
++                serde_json::from_value(value.clone()).map_err(|err| format!("ebpf: {err}"))?
++            }
++        };
++        let tproxy = match root.get("tproxy-port") {
++            Some(Value::Number(n)) => n.as_u64(),
++            Some(Value::String(s)) => s.trim().parse().ok(),
++            _ => None,
++        };
++        let tproxy = tproxy
++            .and_then(|p| u16::try_from(p).ok())
++            .filter(|p| *p != 0);
++        config.port = Some(config.port_or(tproxy));
++        Ok(config)
++    }
++
++    fn status() -> Option<Value> {
++        let guard = SLOT.lock().unwrap_or_else(|e| e.into_inner());
++        let slot = guard.as_ref()?;
++        let mut status = match &slot.handle {
++            Some(handle) => handle.status(),
++            None => Status {
++                config: slot.config.clone(),
++                ..Status::default()
++            },
++        };
++        if status.last_error.is_none() {
++            status.last_error = slot.error.clone();
++        }
++        serde_json::to_value(status).ok()
++    }
++
++    /// Start, or apply the section again (blocking).
++    fn apply() {
++        let mut guard = SLOT.lock().unwrap_or_else(|e| e.into_inner());
++        let slot = guard.get_or_insert_with(|| Slot {
++            handle: None,
++            config: Config::default(),
++            error: None,
++        });
++        let config = match read_section() {
++            Ok(config) => config,
++            Err(err) => {
++                eprintln!("[ERROR] ebpf: {err}");
++                slot.error = Some(err);
++                return;
++            }
++        };
++        slot.config = config.clone();
++        let result = if let Some(handle) = &slot.handle {
++            handle.reload(config)
++        } else {
++            Ebpf::start(config).map(|handle| {
++                slot.handle = Some(handle);
++            })
++        };
++        match result {
++            Ok(()) => slot.error = None,
++            Err(err) => {
++                eprintln!("[ERROR] ebpf ({}): {err}", err.code());
++                slot.error = Some(err.to_string());
++            }
++        }
++    }
++
++    pub async fn start(home: &Path, config: Option<&Path>) {
++        let config = config.map(|c| std::path::absolute(c).unwrap_or_else(|_| c.to_path_buf()));
++        let _ = FILES.set((home.join("config.yaml"), config));
++        concord_controller::kite::set_hooks(concord_controller::kite::Hooks {
++            ebpf_status: status,
++            reloaded,
++        });
++        let _ = tokio::task::spawn_blocking(apply).await;
++    }
++
++    /// The profile changed: read the section again (returns at once).
++    pub fn reloaded() {
++        if FILES.get().is_some() && tokio::runtime::Handle::try_current().is_ok() {
++            drop(tokio::task::spawn_blocking(apply));
++        }
++    }
++
++    pub async fn stop() {
++        let handle = SLOT
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .as_mut()
++            .and_then(|s| s.handle.take());
++        if let Some(handle) = handle {
++            let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
++        }
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        fn root(yaml: &str) -> serde_json::Map<String, Value> {
++            concord_config::raw::read_document(yaml.as_bytes())
++                .unwrap()
++                .root
++        }
++
++        #[test]
++        fn the_section_and_its_port() {
++            let c = section_of(&root(
++                "tproxy-port: 7999\nebpf:\n  enable: true\n  mark: 0x2000000\n",
++            ))
++            .unwrap();
++            assert!(c.enable);
++            assert_eq!(c.port, Some(7999));
++            let c = section_of(&root("tproxy-port: 7999\nebpf:\n  port: 7000\n")).unwrap();
++            assert_eq!(c.port, Some(7000));
++            let c = section_of(&root("mixed-port: 7890\n")).unwrap();
++            assert!(!c.enable);
++            assert_eq!(c.port, Some(concord_core_ebpf::DEFAULT_PORT));
++            assert!(section_of(&root("ebpf:\n  enabel: true\n")).is_err());
++        }
++    }
++}
+diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
+index 4f9df49..f334746 100644
+--- a/bins/desktop/src/main.rs
++++ b/bins/desktop/src/main.rs
+@@ -5,6 +5,7 @@
+ //! `check`.
+ 
+ mod check;
++mod kite_ebpf;
+ mod standalone;
+ 
+ use std::io::BufRead;
+diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
+index 863b723..007aebd 100644
+--- a/bins/desktop/src/standalone.rs
++++ b/bins/desktop/src/standalone.rs
+@@ -126,6 +126,7 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
+         None => ExitCode::SUCCESS,
+         Some(Ok(home)) => {
+             eprintln!("[INFO] started");
++            super::kite_ebpf::start(&home, options.config.as_deref()).await;
+             serve(&control, &options, &home, terminated, hangup).await;
+             ExitCode::SUCCESS
+         }
+@@ -134,6 +135,7 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
+             ExitCode::FAILURE
+         }
+     };
++    super::kite_ebpf::stop().await;
+     controller_stop.cancel();
+     let _ = controller.await;
+     super::shut_down(&control).await;
+@@ -236,7 +238,10 @@ async fn serve(
+             reloaded = load(control, options, home) => reloaded,
+         };
+         match reloaded {
+-            Ok(()) => eprintln!("[INFO] reloaded the config"),
++            Ok(()) => {
++                eprintln!("[INFO] reloaded the config");
++                super::kite_ebpf::reloaded();
++            }
+             Err(message) => eprintln!("[ERROR] reload: {message}"),
+         }
+     }
