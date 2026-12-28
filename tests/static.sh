@@ -13,6 +13,17 @@ for pat in 'DATAPLANE' 'iptables（默认）' 'eBPF（实验）' '只接管本�
 done
 grep -qF 'disabled:!0' "$UI"/assets/index-*.js 2>/dev/null && grep -o '.\{80\}disabled:!0' "$UI"/assets/index-*.js | grep -qi 'toggle' \
   && bad "panel bundle: a settings toggle is hard-disabled" || ok "panel bundle: no settings toggle hard-disabled"
+# panel bundle: every JS file parses (a hand patch of the compiled bundle broke the whole panel in
+# r8-fix30). node is required in CI (REQUIRE_NODE=1); elsewhere the check is skipped without it
+if command -v node > /dev/null 2>&1; then
+  _js_bad=0
+  for f in "$UI"/assets/*.js "$UI"/sw.js "$UI"/registerSW.js "$UI"/workbox-*.js; do
+    [ -f "$f" ] || continue
+    node --check --input-type=module < "$f" > /dev/null 2>&1 || node --check --input-type=commonjs < "$f" > /dev/null 2>&1 || { echo "  syntax error: ${f#"$REPO"/}"; _js_bad=1; }
+  done
+  [ "$_js_bad" = 0 ] && ok "panel bundle: every JS file parses" || bad "panel bundle: JS syntax error"
+elif [ "${REQUIRE_NODE:-0}" = 1 ]; then bad "node missing: panel JS syntax check is required"
+else skip "node missing: panel JS syntax check"; fi
 # every precached file exists with the recorded revision, index.html points at existing assets
 if command -v python3 > /dev/null 2>&1; then
   if python3 - "$UI" <<'PY'
