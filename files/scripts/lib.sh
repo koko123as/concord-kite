@@ -55,11 +55,17 @@ new_token() {
 core_routing_mark() { echo $(( ROUTING_MARK | 0x20000 )); }
 
 # ---------- JSON ----------
+_JS_NL='
+'
+_JS_CR=$(printf '\r')
+_JS_TAB=$(printf '\t')
 # json_str "text" -> "escaped"
 json_str() {
-  # fix21: plain strings (no quote, backslash or control chars) need no awk
+  # fix21: plain strings (no quote, backslash or control chars) need no awk. Newline, CR and tab
+  # are named on their own: a shell without [[:class:]] in case patterns (older mksh) would let
+  # them through raw and break the JSON line.
   case "$1" in
-    *[\"\\]*|*[[:cntrl:]]*) ;;
+    *[\"\\]*|*"$_JS_NL"*|*"$_JS_CR"*|*"$_JS_TAB"*|*[[:cntrl:]]*) ;;
     *) printf '"%s"' "$1"; return 0 ;;
   esac
   # (busybox awk turns "\\\"" in a gsub replacement into a bare quote, so escape char by char)
@@ -270,6 +276,26 @@ vcurl() {
     _rc=$?; [ $_rc -eq 6 ] || return $_rc
   done
   return $_rc
+}
+
+# curl_why RC ERRFILE HOST : one line saying why a vcurl failed, in words, with curl's own message
+# (the "curl: (N) ..." line, redacted) and the host, for the panel and service.log
+curl_why() {
+  case "$1" in
+    6) _cw="域名解析失败（DoH ${DOH_SERVERS:-223.5.5.5 / 1.1.1.1} 都不可用）" ;;
+    7) _cw="无法连接服务器（被拒绝或网络不通）" ;;
+    28) _cw="超时（连接 ${VCURL_CT:-15} 秒 / 总共 ${VCURL_MT:-120} 秒）" ;;
+    35) _cw="TLS 握手失败（连接被干扰或重置）" ;;
+    52|56) _cw="连接被重置或没有回应" ;;
+    60|77) _cw="证书校验失败（系统时间不对或连接被劫持）" ;;
+    22) _cw="服务器返回错误" ;;
+    127) _cw="找不到 bin/curl" ;;
+    124) _cw="超时，已终止" ;;
+    *) _cw="下载失败" ;;
+  esac
+  _cl=$(grep 'curl: ([0-9]*)' "$2" 2>/dev/null | tail -n 1 | redact | sed 's/^curl: ([0-9]*) //')
+  [ -n "$_cl" ] || _cl=$(redact < "$2" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1)
+  printf '%s：%s（curl %s%s）' "$3" "$_cw" "$1" "${_cl:+：$_cl}"
 }
 
 # wd SECONDS CMD ARGS... : run CMD, kill -9 it after SECONDS (busybox / toybox timeout is not
