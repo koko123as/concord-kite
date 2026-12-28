@@ -46,6 +46,17 @@ step_2() {   # $1 file
   fi
 }
 
+# 3 (r8-fix31): FAKE6_PREFER / FAKE6 are added like any missing key (FAKE6_PREFER=ipv4); a FAKE6
+# line the user wrote by hand is kept and still wins. Only says what changes for IPV6_FAKE=1.
+step_3() {   # $1 file
+  grep -q '^IPV6_FAKE="\{0,1\}1"\{0,1\}$' "$1" || return 0
+  if grep -q '^FAKE6=..*' "$1" && ! grep -q '^FAKE6=""$' "$1"; then
+    echo "IPV6_FAKE: your own FAKE6 address is kept"
+  else
+    echo "IPV6_FAKE: fake IPv6 is now fd00:c0c0::1 (FAKE6_PREFER=ipv4, dual-stack sites use IPv4); FAKE6_PREFER=ipv6 restores 2001:db8:c0c0::1"
+  fi
+}
+
 migrate() {
   _f=$1; [ -f "$_f" ] || { echo "settings.sh: $_f missing" >&2; return 1; }
   _new=$(schema)

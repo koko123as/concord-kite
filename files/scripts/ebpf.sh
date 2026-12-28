@@ -39,6 +39,8 @@ FEATF=$RUN/ebpf.features
 UIDF=$KRUN/uids
 V6STF=$RUN/ebpf.v6
 V6FWD=$RUN/ebpf.v6fwd
+# the fake IPv6 source the CONCORD_EB_V6FAKE hook in OUTPUT was added with
+V6FAKE_ADDR=$RUN/v6fake.addr
 # written by customize.sh when upgrading from a version with the iptables data plane (<= r8-fix28):
 # the next "down" (also run by "up") removes that data plane's leftovers once
 LEGACY=$RUN/legacy_iptables.pending
@@ -57,7 +59,40 @@ EBPF_RULE_PREF=${EBPF_RULE_PREF:-7990}
 EBPF_TC_PRIO=${EBPF_TC_PRIO:-1}
 DNS_UPSTREAMS=${DNS_UPSTREAMS:-"223.5.5.5 119.29.29.29 1.12.12.12"}
 HOTSPOT_IFACES=${HOTSPOT_IFACES:-"ap+ swlan+ rndis+ ncm+ bt-pan"}
-FAKE6=${FAKE6:-2001:db8:c0c0::1}
+# IPV6_FAKE's address: FAKE6_PREFER=ipv4 -> a ULA (RFC 6724: a ULA source loses to IPv4 for a
+# global destination, so dual-stack sites use IPv4), ipv6 -> the documentation prefix (looks
+# global, apps prefer IPv6). A valid FAKE6 (advanced) replaces it; an invalid one is ignored.
+FAKE6_ULA=fd00:c0c0::1
+FAKE6_DOC=2001:db8:c0c0::1
+# a usable fake IPv6 source: a plain IPv6 address that is not ::/96 (::, ::1, IPv4-compatible),
+# ::ffff:0:0/96, link-local, multicast, or real global (2000::/3 outside 2001:db8::/32)
+fake6_valid() {
+  printf '%s\n' "$1" | awk '
+    function hex(h,   i, n, c) { n = 0; h = tolower(h)
+      for (i = 1; i <= length(h); i++) { c = index("0123456789abcdef", substr(h, i, 1)); if (!c) return -1; n = n * 16 + c - 1 }
+      return n }
+    { a = $0
+      if (a !~ /^[0-9A-Fa-f:]+$/ || a ~ /:::/ || length(a) < 2) exit 1
+      d = gsub(/::/, "::", a); if (d > 1) exit 1
+      if (d == 1) { split(a, lr, "::"); nl = (lr[1] == "") ? 0 : split(lr[1], l, ":"); nr = (lr[2] == "") ? 0 : split(lr[2], r, ":")
+        if (nl + nr > 7) exit 1
+        n = 0; for (i = 1; i <= nl; i++) g[++n] = l[i]; for (i = nl + nr; i < 8; i++) g[++n] = "0"; for (i = 1; i <= nr; i++) g[++n] = r[i]
+      } else { if (split(a, g, ":") != 8) exit 1 }
+      for (i = 1; i <= 8; i++) { if (length(g[i]) < 1 || length(g[i]) > 4) exit 1; v[i] = hex(g[i]); if (v[i] < 0) exit 1 }
+      z = 1; for (i = 1; i <= 6; i++) if (v[i]) z = 0
+      if (z) exit 1                                            # ::/96
+      if (!v[1] && !v[2] && !v[3] && !v[4] && !v[5] && v[6] == 65535) exit 1   # ::ffff:0:0/96
+      if (int(v[1] / 64) == 1018) exit 1                       # fe80::/10
+      if (int(v[1] / 256) == 255) exit 1                       # ff00::/8
+      if (int(v[1] / 8192) == 1 && !(v[1] == 8193 && v[2] == 3512)) exit 1     # 2000::/3 but 2001:db8::/32
+      exit 0 }'
+}
+FAKE6_RAW=${FAKE6:-}
+case "${FAKE6_PREFER:-ipv4}" in ipv6) FAKE6=$FAKE6_DOC ;; *) FAKE6=$FAKE6_ULA ;; esac
+FAKE6_BAD=
+if [ -n "$FAKE6_RAW" ]; then
+  if fake6_valid "$FAKE6_RAW"; then FAKE6=$FAKE6_RAW; else FAKE6_BAD=$FAKE6_RAW; fi
+fi
 # reserved destinations, from the single settings definition (scripts/settings.def):
 # IPv6 (kited checks these ranges itself, minus 64:ff9b::/96) and IPv4 (the phone's own addresses
 # are kept by kited itself)
@@ -144,6 +179,10 @@ conflicts() {
 # kernel rejects at run time are added by the supervisor (feature events).
 ignored() {
   [ "${IPV6_FAKE:-0}" = 1 ] && [ "${IPV6_TPROXY:-0}" != 1 ] && echo "无 IPv6 网络也走 IPv6：需要同时打开 IPv6 透明代理（IPV6_TPROXY=1），未生效"
+  if [ "${IPV6_FAKE:-0}" = 1 ]; then
+    case "${FAKE6_PREFER:-ipv4}" in ipv4|ipv6) ;; *) echo "FAKE6_PREFER=${FAKE6_PREFER} 无效（只能是 ipv4 或 ipv6），按 ipv4 处理" ;; esac
+    [ -n "$FAKE6_BAD" ] && echo "FAKE6=$FAKE6_BAD 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址），改用 $FAKE6"
+  fi
   return 0
 }
 

@@ -8,7 +8,7 @@
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF data plane)
 #!          regen (re-generate and apply the profile) upd (re-plan auto updates) restart (restart)
-@schema 2
+@schema 3
 #! reserved destinations never sent to the core (ebpf.sh helper rules, kited --bypass-cidr)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
@@ -86,12 +86,21 @@ DNS_UPSTREAMS | ipv4list | edit,dp | "223.5.5.5 119.29.29.29 1.12.12.12"
 # not captured; when the kernel rejects the IPv6 program, apps' IPv6 fails fast (never direct).
 IPV6_TPROXY | bool | edit,restart | 0
 # experimental (needs IPV6_TPROXY=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
-# interface concord6 with a fake IPv6 (2001:db8:c0c0::1) and adds an IPv6 default route through it
+# interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
 # to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
 # without it fake IPv6 stays off (reported in the panel). IPv6 the core would not get fails fast
 # and apps fall back to IPv4.
 IPV6_FAKE | bool | edit,dp | 0
+# Which fake IPv6 address concord6 gets, and so whether dual-stack sites use IPv4 or IPv6:
+#   ipv4 = fd00:c0c0::1 (a ULA): by RFC 6724 a ULA source loses to IPv4 for a global destination,
+#          so sites with both IPv4 and IPv6 use IPv4; IPv6-only sites still use the fake IPv6
+#   ipv6 = 2001:db8:c0c0::1 (documentation prefix, looks global): apps prefer IPv6 (r8-fix30)
+FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp | "ipv4"
+# advanced: your own fake IPv6 address instead of the one FAKE6_PREFER picks (empty = FAKE6_PREFER).
+# Must be a ULA (fc00::/7), in 2001:db8::/32 or another non-global address; ::, ::1, link-local,
+# multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).
+FAKE6 | fake6 | - | ""
 
 # ---- r8 panel ----
 # User-Agent used when the panel downloads a subscription

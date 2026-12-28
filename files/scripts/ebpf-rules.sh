@@ -117,9 +117,15 @@ v6_off() {   # $1 = why (for the log)
 # kited leaves alone is rejected here first (OUTPUT runs before tc): the core, VoLTE/clatd, apps
 # kept out of the proxy, reserved destinations, DNS. kited counts what still reaches the dummy
 # unsteered (fake6_drop, normally 0). "on" (re)builds the chain, "off" removes it.
+# The OUTPUT hook matches the fake source address: it is removed for the address it was added with
+# (run/v6fake.addr, written before the hook), the current one and both built-in ones, so changing
+# FAKE6_PREFER / FAKE6 while running never leaves a stale hook behind.
 v6fake_chain() {
-  while $IP6T -D OUTPUT -s "$FAKE6" -j CONCORD_EB_V6FAKE 2>/dev/null; do :; done
+  for _a in $(cat "$V6FAKE_ADDR" 2>/dev/null) "$FAKE6" "$FAKE6_ULA" "$FAKE6_DOC"; do
+    while $IP6T -D OUTPUT -s "$_a" -j CONCORD_EB_V6FAKE 2>/dev/null; do :; done
+  done
   del_chain "$IP6T" filter OUTPUT CONCORD_EB_V6FAKE
+  rm -f "$V6FAKE_ADDR"
   [ "$1" = on ] || return 0
   _g=$(cat "$RUN/gid_ok" 2>/dev/null || echo 0)
   $IP6T -N CONCORD_EB_V6FAKE
@@ -132,6 +138,7 @@ v6fake_chain() {
   for c in $RESERVED6; do [ "$c" = 64:ff9b::/96 ] || $IP6T -A CONCORD_EB_V6FAKE -d "$c" -j REJECT; done
   $IP6T -A CONCORD_EB_V6FAKE -p udp --dport 53 -j REJECT
   $IP6T -A CONCORD_EB_V6FAKE -p tcp --dport 53 -j REJECT --reject-with tcp-reset
+  echo "$FAKE6" > "$V6FAKE_ADDR"
   $IP6T -I OUTPUT -s "$FAKE6" -j CONCORD_EB_V6FAKE
 }
 
@@ -274,11 +281,13 @@ legacy_down() {
   fi
   # old v6fake.sh: watcher, fake address/routes on real interfaces, sysctls it changed
   _w=$(alive "$RUN/v6fake.pid" v6fake) && kill -9 "$_w" 2>/dev/null
-  for _i in $(cat "$RUN/v6fake.ifaces" 2>/dev/null) $(ip -o -6 addr 2>/dev/null | awk -v a="$FAKE6/128" '$4 == a {print $2}' | sort -u); do
+  # (its address was 2001:db8:c0c0::1 unless FAKE6 was set by hand)
+  _old6=$FAKE6_DOC; [ -n "$FAKE6_RAW" ] && [ "$FAKE6_RAW" != "$FAKE6_DOC" ] && _old6="$_old6 $FAKE6_RAW"
+  for _i in $(cat "$RUN/v6fake.ifaces" 2>/dev/null) $(ip -o -6 addr 2>/dev/null | awk -v a="$_old6" 'BEGIN { n = split(a, x, " "); for (i = 1; i <= n; i++) w[x[i] "/128"] = 1 } $4 in w {print $2}' | sort -u); do
     [ "$_i" = concord6 ] && continue
-    ip -6 route del default dev "$_i" table "$_i" src "$FAKE6" 2>/dev/null
+    for _a in $_old6; do ip -6 route del default dev "$_i" table "$_i" src "$_a" 2>/dev/null; done
     while ip -6 route del default dev "$_i" table "$_i" metric 4096 2>/dev/null; do :; done
-    ip -6 addr del "$FAKE6/128" dev "$_i" 2>/dev/null
+    for _a in $_old6; do ip -6 addr del "$_a/128" dev "$_i" 2>/dev/null; done
   done
   for _f in "$RUN"/v6fake.en.*; do
     [ -f "$_f" ] || continue

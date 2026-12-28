@@ -224,12 +224,12 @@ sleep 0.3
 setup; set_ini BLOCK_IPV6 0; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1
 printf '%s\n' '{"event":"feature","name":"fake6","state":"active","message":"tables 1020"}' '{"event":"feature","name":"v6","state":"active","message":""}' > "$T/kited.events.in"
 dp up
-check_has "$T/calls" "kited up --json .*--v6 --fake6 2001:db8:c0c0::1" "ebpf: IPV6_TPROXY/IPV6_FAKE -> kited --v6 --fake6"
+check_has "$T/calls" "kited up --json .*--v6 --fake6 fd00:c0c0::1" "ebpf: IPV6_TPROXY/IPV6_FAKE -> kited --v6 --fake6 (FAKE6_PREFER=ipv4 default: the ULA)"
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset" "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 fails IPv6 fast until kited's IPv6 is active"
 check_has "$D/run/service.log" "IPV6_TPROXY=1 with BLOCK_IPV6=0" "ebpf: forced IPv6 fail-fast logged"
 wait_for "$D/run/service.log" 30 "kited takes apps' IPv6" && ok "v6 active event: handled" || bad "v6 active event not handled"
 check_has "$T/calls" "ip6tables -w 64 -t filter -X CONCORD_EB_V6" "v6 active: fail-fast chain removed"
-wait_for "$T/calls" 20 "ip6tables -w 64 -I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" && ok "fake6 active: fast-fail chain for the fake source hooked into OUTPUT" || bad "fake6 chain not hooked"
+wait_for "$T/calls" 20 "ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE" && ok "fake6 active: fast-fail chain for the fake source hooked into OUTPUT" || bad "fake6 chain not hooked"
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --uid-owner 1029 -j REJECT" "IPV6_FAKE chain: clatd's fake-source IPv6 rejected (kited leaves it alone)"
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6FAKE -m owner --gid-owner 3005 -j REJECT" "IPV6_FAKE chain: the core's fake-source IPv6 rejected"
 check_has "$T/calls" "ip6tables -w 64 -A CONCORD_EB_V6FAKE -d fc00::/7 -j REJECT" "IPV6_FAKE chain: reserved destinations rejected"
@@ -243,6 +243,44 @@ check_has "$D/run/ebpf.features" "fake6=active" "fake6 state recorded"
 check_has "$T/calls" "ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE" "down: IPV6_FAKE chain removed"
 check_has "$T/calls" "kited down --run-dir" "down: kited down (removes concord6, its address and routes)"
 
+# FAKE6_PREFER / FAKE6 (r8-fix31): which fake address kited gets; the OUTPUT hook is removed for
+# the address it was added with (run/v6fake.addr), so a change while running leaves nothing behind
+fake6_up() {   # $1 = FAKE6_PREFER, $2 = FAKE6
+  setup; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1; set_ini FAKE6_PREFER "$1"; set_ini FAKE6 "$2"
+  printf '%s\n' '{"event":"feature","name":"fake6","state":"active","message":""}' '{"event":"feature","name":"v6","state":"active","message":""}' > "$T/kited.events.in"
+  dp up
+}
+fake6_up ipv6 '""'
+check_has "$T/calls" "kited up --json .*--v6 --fake6 2001:db8:c0c0::1" "FAKE6_PREFER=ipv6: the documentation address (old behaviour)"
+wait_for "$T/calls" 20 "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" && ok "FAKE6_PREFER=ipv6: hook for 2001:db8:c0c0::1" || bad "FAKE6_PREFER=ipv6: hook"
+[ "$(cat "$D/run/v6fake.addr" 2>/dev/null)" = 2001:db8:c0c0::1 ] && ok "applied fake address recorded in run/v6fake.addr" || bad "run/v6fake.addr: $(cat "$D/run/v6fake.addr" 2>/dev/null)"
+# the panel switches to ipv4 while running: ebpf.sh up (= down with the recorded address, up anew)
+set_ini FAKE6_PREFER ipv4; : > "$T/calls"; rm -f "$T/kited.starts"   # (the stub sends its events on a first start only)
+dp up
+check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" "switch ipv6 -> ipv4: the old address's hook removed"
+check_has "$T/calls" "kited down --run-dir" "switch: kited down first (its state removes the old concord6 address and routes)"
+check_has "$T/calls" "kited up --json .*--fake6 fd00:c0c0::1" "switch: kited up with the new address"
+wait_for "$T/calls" 20 "-I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE" && ok "switch: hook for the new address" || bad "switch: new hook"
+wait_for "$D/run/v6fake.addr" 20 "fd00:c0c0::1" && ok "switch: run/v6fake.addr updated" || bad "switch: v6fake.addr $(cat "$D/run/v6fake.addr" 2>/dev/null)"
+# FAKE6 changed by hand to an address the module never knew, then down: the recorded one goes
+echo "fd99::7" > "$D/run/v6fake.addr"; : > "$T/calls"
+dp down
+check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s fd99::7 -j CONCORD_EB_V6FAKE" "down: hook removed for the recorded address"
+check_has "$T/calls" "ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" "down: both built-in addresses cleaned too"
+[ ! -f "$D/run/v6fake.addr" ] && ok "down: run/v6fake.addr removed" || bad "down: run/v6fake.addr left"
+check_has "$D/run/service.log" "ebpf.sh down: by" "down: who stopped the data plane is logged"
+# a valid own FAKE6 wins; an invalid one is ignored with a warning
+fake6_up ipv4 fd12:3456::1
+check_has "$T/calls" "kited up --json .*--fake6 fd12:3456::1" "FAKE6 (valid ULA) replaces FAKE6_PREFER"
+dp down
+fake6_up ipv6 2408:8207::5
+check_has "$T/calls" "kited up --json .*--fake6 2001:db8:c0c0::1" "FAKE6 = real global address: ignored, FAKE6_PREFER used"
+check_has "$D/run/ebpf.ignored" "FAKE6=2408:8207::5 不能用作假 IPv6 地址" "invalid FAKE6 reported"
+dp down
+fake6_up ipv4 fe80::1
+check_has "$T/calls" "kited up --json .*--fake6 fd00:c0c0::1" "FAKE6 = link-local: ignored"
+dp down
+
 # fake6 failed (no dummy support): reported, no chain, real interfaces untouched
 setup; set_ini IPV6_TPROXY 1; set_ini IPV6_FAKE 1
 printf '%s\n' '{"event":"feature","name":"v6","state":"active","message":""}' '{"event":"feature","name":"fake6","state":"failed","message":"cannot create the dummy link concord6: Operation not supported (no CONFIG_DUMMY?)"}' > "$T/kited.events.in"
@@ -250,7 +288,7 @@ dp up
 wait_for "$D/run/ebpf.ignored" 30 "无 IPv6 网络也走 IPv6" && ok "fake6 failed: reported in ebpf.ignored" || bad "fake6 failed not reported"
 check_has "$D/run/ebpf.ignored" "CONFIG_DUMMY" "fake6 failed: kited's reason shown"
 check_has "$D/run/ebpf.ignored" "没有改动真实网卡" "fake6 failed: says real interfaces are not touched"
-check_not "$T/calls" "-I OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE" "fake6 failed: no fake-source chain"
+check_not "$T/calls" "-I OUTPUT -s .* -j CONCORD_EB_V6FAKE" "fake6 failed: no fake-source chain"
 dp down
 
 # kited exits: IPv6 fails fast again, the fake-source chain goes with kited's IPv6
@@ -269,7 +307,7 @@ dp up
 wait_for "$D/run/ebpf.ignored" 30 "IPv6 透明代理" && ok "v6 failed: reported in ebpf.ignored" || bad "v6 failed not reported"
 check_has "$D/run/ebpf.ignored" "不会直连" "v6 failed: IPv6 fails fast, never direct"
 check_has "$D/run/ebpf.ignored" "无 IPv6 网络也走 IPv6" "v6 failed: fake IPv6 reported off"
-check_not "$T/calls" "-I OUTPUT -s 2001:db8:c0c0::1" "v6 failed: no fake-source chain"
+check_not "$T/calls" "-I OUTPUT -s .* -j CONCORD_EB_V6FAKE" "v6 failed: no fake-source chain"
 [ -f "$T/chains/ip6tables.CONCORD_EB_V6" ] && ok "v6 failed: fail-fast chain kept" || bad "v6 failed: fail-fast chain gone"
 dp down
 

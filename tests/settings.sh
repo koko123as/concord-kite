@@ -22,7 +22,7 @@ case " $($S list RESERVED6) " in *" fe80::/10 ff00::/8 "*) ok "RESERVED6 list" ;
 # every key line has a known type and flags; editable ones get a type the API validates
 awk -F' [|] ' '/^#/ || /^@/ || /^[ \t]*$/ { next }
   NF < 4 { print "bad line: " $0; next }
-  $2 !~ /^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_\/-]+|port|hex|str|ifaces|packages|ipv4list|ua)$/ { print "bad type: " $1 " " $2 }
+  $2 !~ /^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_\/-]+|port|hex|str|ifaces|packages|ipv4list|ua|fake6)$/ { print "bad type: " $1 " " $2 }
   $3 !~ /^(-|(edit|ro|dp|regen|upd|restart)(,(edit|ro|dp|regen|upd|restart))*)$/ { print "bad flags: " $1 " " $3 }' \
   "$REPO/files/scripts/settings.def" > "$T/lint"
 [ -s "$T/lint" ] && { bad "settings.def lint"; cat "$T/lint"; } || ok "settings.def lint"
@@ -60,6 +60,28 @@ cmp -s "$T/old.ini" "$T/again.ini" && ok "migrate: second run leaves the file al
 cp "$T/ini" "$T/fresh.ini"; $S migrate "$T/fresh.ini" > "$T/log3"
 [ -s "$T/log3" ] && bad "migrate: fresh file changed: $(cat "$T/log3")" || ok "migrate: fresh settings.ini needs nothing"
 ( . "$T/old.ini" ) && ok "migrated file is valid sh" || bad "migrated file does not source"
+
+# r8-fix31 (schema 3): FAKE6_PREFER added with its default (ipv4 = ULA fake address); a FAKE6 line
+# written by hand is kept; the change of the fake address is reported for IPV6_FAKE=1
+check_has "$T/old.ini" '^FAKE6_PREFER="ipv4"$' "migrate: FAKE6_PREFER added (ipv4)"
+check_has "$T/old.ini" '^FAKE6=""$' "migrate: FAKE6 added empty (FAKE6_PREFER decides)"
+check_has "$T/old.ini" 'RFC 6724' "migrate: FAKE6_PREFER comes with its comment"
+cat > "$T/v2.ini" <<'INI'
+IPV6_TPROXY=1
+IPV6_FAKE=1
+FAKE6=fd12:3456::1
+SETTINGS_SCHEMA=2
+INI
+$S migrate "$T/v2.ini" > "$T/log4"
+check_has "$T/v2.ini" '^FAKE6=fd12:3456::1$' "migrate 2->3: user's FAKE6 kept"
+[ "$(grep -c '^FAKE6=' "$T/v2.ini")" = 1 ] && ok "migrate 2->3: no second FAKE6 line" || bad "migrate 2->3: FAKE6 twice"
+check_has "$T/log4" "your own FAKE6 address is kept" "migrate 2->3: says the own address stays"
+printf 'IPV6_FAKE=1\nSETTINGS_SCHEMA=2\n' > "$T/v2b.ini"; $S migrate "$T/v2b.ini" > "$T/log5"
+check_has "$T/log5" "fd00:c0c0::1 (FAKE6_PREFER=ipv4" "migrate 2->3: IPV6_FAKE=1 install told about the new default address"
+check_has "$T/v2b.ini" '^FAKE6_PREFER="ipv4"$' "migrate 2->3: existing install gets the default ipv4"
+printf 'IPV6_FAKE=0\nSETTINGS_SCHEMA=2\n' > "$T/v2c.ini"; $S migrate "$T/v2c.ini" > "$T/log6"
+check_not "$T/log6" "IPV6_FAKE:" "migrate 2->3: nothing said when IPV6_FAKE is off"
+[ "$($S default FAKE6_PREFER)" = ipv4 ] && ok "default FAKE6_PREFER=ipv4" || bad "default FAKE6_PREFER"
 
 # consumers read the definition instead of their own copies
 grep -q 'settings.sh" list RESERVED4' "$REPO/files/scripts/ebpf.sh" && grep -q 'settings.sh" list RESERVED6' "$REPO/files/scripts/ebpf.sh" \
