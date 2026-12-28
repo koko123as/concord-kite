@@ -15,5 +15,5 @@ else
 fi
 sh $DATA/scripts/concord.sh status
 sh $DATA/scripts/ebpf.sh status
-sh $DATA/scripts/web.sh status
+$DATA/bin/concordd web status
 echo "Panel: http://127.0.0.1:9091/  (sign in: sh $DATA/scripts/concord.sh panel)"

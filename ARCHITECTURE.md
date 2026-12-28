@@ -31,7 +31,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 核心启停 / 数据面看守 | `scripts/concord.sh`、`ebpf.sh`、`ebpf-sup.sh` + `supervisor.rs` | `service` / `ebpf` 模块，`concord.sh` 只转发 |
 | 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，安装脚本调 `bin/concordd settings migrate`，`ebpf.sh` 调 `concordd settings list` | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
-| 公共 Shell 函数 | `scripts/lib.sh`：只剩仍在的 concord.sh / web.sh / ebpf*.sh / action.sh 用到的部分（下载 vcurl / CA / curl_why、订阅 meta、busybox 查找等已删，由 concordd 承担） | 随剩余脚本迁走继续删减 |
+| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，service.sh / customize.sh / uninstall.sh / KernelSU 页面直接调 | 已完成 |
+| 公共 Shell 函数 | `scripts/lib.sh`：只剩仍在的 concord.sh / ebpf*.sh / action.sh 用到的部分（下载 vcurl / CA / curl_why、订阅 meta、busybox 查找等已删，由 concordd 承担） | 随剩余脚本迁走继续删减 |
 
 保留为 Shell：`customize.sh`、`service.sh`、`uninstall.sh`、`action.sh`（模块管理器要求 Shell 入口，最终各压到一两行只调 concordd）。`ebpf-rules.sh` 的移植和 Shell 测试迁到 cargo 在后续阶段做。不迁：覆写脚本的 QuickJS、面板、核心。
 
@@ -39,7 +40,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：设备上的 Shell 入口与数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -103,6 +104,12 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - 输出一行 `OK 消息` / `ERROR 消息`（退出码 0 / 1），文案与旧 `geo.sh` 相同（`tests/geo/golden.txt` 由旧脚本录制）。不带 force 时只在 `GEO_AUTO_UPDATE=1` 且距 `run/geo.stamp` 超过 `GEO_UPDATE_HOURS`（6–168，默认 24）时运行；全部成功才写 stamp。
 - 下载经 `fetch.rs`（与升级相同的 curl 规则：gidrun、CA、DoH 回退、curl 原因文案），数据库最大 64 MB、校验文件 4 KB，所有下载共用一个 deadline（`CONCORDD_LIMIT_DOWNLOAD`，180 秒）。
 - 锁：面板 `a=geo_update` 和自动更新在持状态锁时进程内调用（面板到时返回 504「更新 Geo 数据超时」并写 service.log）；终端运行时自己拿锁（force 最多等 120 秒，自动只试一次，忙时 `ERROR busy` 退出码 75；`CONCORD_LOCKED` 指向活着的持锁者时不再拿）。
+
+## 守护进程自身（`concordd web ...`、`concordd guard`）
+
+- `concordd web start`（service.sh 开机、安装、KernelSU 页面）：没有令牌就生成（0600）；面板端口被别的程序占着时报错退出；否则起 `concordd guard`（新会话、oom_score_adj -1000），guard 再起 `concordd serve`（面板、核心看守、自动更新，写 `run/concordd.pid`）。输出与旧 `web.sh` 相同（`tests/service.sh` 的 golden 由旧脚本录制）。
+- guard 只做一件事：阻塞等待 serve 退出；状态 0 或被 SIGTERM 结束时自己也退出，其余（SIGKILL、panic=abort、崩溃）按 1、2、4…最多 30 秒退避重启，运行满 1 分钟后退避复位（同 NetProxy netproxyd 的 API host 重试曲线）。等待期间再次 `web start` 会用 SIGUSR1 叫醒它立即重启，不会起第二个 guard。核心在自己的会话里，serve 重启后按 `WATCHDOG=1` 接管（pidfd）。
+- `concordd web stop` 先 SIGTERM guard（它转发给 serve），再 SIGTERM serve，最多等 2 秒，删除 pid 文件和控制套接字。
 
 ## 事务与锁
 

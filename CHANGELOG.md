@@ -25,6 +25,9 @@
 - 行为变化（设置）：用法提示改为 `usage: concordd settings ...`；文件不存在时报 `concordd settings: FILE missing`；不再读 `SETTINGS_DEF` 环境变量（定义就是编译进去的那份）。
 - Geo 数据更新并入 concordd：`concordd geo update [force]`（`geo.rs`），删除 `scripts/geo.sh`；面板「资源 → 全部更新」和自动更新在进程内调用，不再起脚本，安装脚本删掉设备上的旧 `geo.sh`。规则不变：只更新已有的数据库、对照 `.sha256sum`、相同不替换、有更新时重载核心、全部成功才记时间。输出、退出码和文案与旧脚本一致（`tests/geo.sh` 的 golden 由旧 `geo.sh` 录制，只有用法提示不同）。下载经 `fetch.rs`（与检查更新相同的 curl 规则和失败原因文案）。
 - `lib.sh` 删去已无 Shell 调用者的部分：`vcurl`、`ca_dirs`、`ca_bundle`、`curl_why`（文案由 concordd `fetch.rs` 的单元测试覆盖）、`meta_get` / `meta_set`、`current_id`、`valid_id`、`opt_get`、`find_bb` / `BB`、`PROF` / `OVR`、`SUB_UA` 默认值。
+- 面板后端启停并入 concordd：`concordd web start|stop|restart|status`（`web.rs`），删除 `scripts/web.sh`；service.sh、customize.sh、uninstall.sh、action.sh、KernelSU 页面和 concord.sh 改为直接调用。输出、退出码、service.log 记录与旧脚本一致（新增 `tests/service.sh`，golden 由旧 `web.sh` 录制），只有用法提示改为 `usage: concordd web ...`。
+- 新增：concordd 自身崩溃后自动拉起。`web start` 起一个极小的看门进程 `concordd guard`，由它运行 `concordd serve`；serve 被 lmkd 杀掉、panic 或崩溃时按 1、2、4…30 秒退避重启（运行满 1 分钟复位），`web stop`（SIGTERM）才真正停止；重启后的 serve 接管仍在运行的核心。原来 concordd 一旦退出，面板、核心看守和自动更新都会停到下次手动启动。
+- 行为变化（命令行）：`concordd stop` / `concordd status` 去掉，改为 `concordd web stop` / `concordd web status`（`web status` 退出码总是 0，同旧 `web.sh`）。
 - 行为变化（Geo）：数据库超过 64 MB、校验文件超过 4 KB 时拒绝（原来不限；目前最大的 geoip.dat 约 17 MB）；面板更新失败时原因直接在 `error` 里，不再另附脚本 stderr 作 `detail`；面板请求到时（180 秒）由 concordd 终止 curl 并返回 504，service.log 记 `geo update force timed out after N s, killed`；用法提示改为 `usage: concordd geo update [force]`。
 - 测试：新增 `tests/geo.sh`（假 Geo release，9 次运行逐字节对照旧脚本录制的 golden，另测状态锁：自动更新忙时 `ERROR busy`、持锁者的子进程不重复拿锁），CI 三种 Shell 都跑；api 测试的假 curl 提供与 run/ 相同的数据库（仍是「已是最新」），daemon 测试的挂起改由 Geo 下载产生、自动更新失败写日志，面板端到端测试真正下载两个新数据库并确认核心重载。
 

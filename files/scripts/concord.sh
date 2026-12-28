@@ -264,12 +264,12 @@ case "$1" in
     ;;
   panel)
     # open the panel in the default browser, already signed in (logcat only shows host:port)
-    sh "$DIR/scripts/web.sh" start >/dev/null 2>&1
+    "$CONCORDD" web start >/dev/null 2>&1
     am start -a android.intent.action.VIEW -d "http://127.0.0.1:$WEB_PORT/#/?token=$(cat "$TOKEN_FILE")" >/dev/null 2>&1 \
       && echo "opened http://127.0.0.1:$WEB_PORT/" || echo "open http://127.0.0.1:$WEB_PORT/ in a browser (password: concord.sh token)"
     ;;
   web)
-    shift; sh "$DIR/scripts/web.sh" "$@"
+    shift; "$CONCORDD" web "$@"
     ;;
   diag)
     # every probe has its own cap (wd: kill -9 when it is over; nc -q: quit after EOF on stdin,
@@ -305,7 +305,7 @@ case "$1" in
       echo "core tcp6 listen on $TPROXY_PORT: $(awk -v p=":$(printf '%04X' "$TPROXY_PORT")" 'index($2, p) == length($2) - 4 && $4 == "0A"' /proc/net/tcp6 | wc -l)"
       echo "-- data plane"; wd 15 sh $DIR/scripts/ebpf.sh status
       echo "-- eBPF network view"; wd 15 sh $DIR/scripts/ebpf.sh diag | sed -n '/^== ip -4 rule/,$p'
-      echo "-- panel"; wd 10 sh $DIR/scripts/web.sh status
+      echo "-- panel"; wd 10 "$CONCORDD" web status
       echo "-- profile"; [ -f $DIR/profiles/current ] && echo "current $(cat $DIR/profiles/current) mode $(awk -F= '$1=="mode"{print $2}' $DIR/profiles/$(cat $DIR/profiles/current)/meta 2>/dev/null)" || echo "legacy (settings.ini SUB_URL)"
       [ -s $ERRF ] && echo "last error: $(cat $ERRF)"
       echo "-- log"; tail -n 30 $LOG

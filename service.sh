@@ -7,6 +7,6 @@ DATA=/data/adb/concord
   sleep 10
   export CONCORD_CALLER="service.sh boot"
   # panel backend first, independent of the core
-  [ "${WEB_AUTO_START:-1}" = 1 ] && sh $DATA/scripts/web.sh start
+  [ "${WEB_AUTO_START:-1}" = 1 ] && $DATA/bin/concordd web start
   [ "$AUTO_START" = 1 ] && sh $DATA/scripts/concord.sh start
 ) &

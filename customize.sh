@@ -38,7 +38,7 @@ done
 rm -f $DATA/scripts/watchdog.sh $DATA/scripts/updater.sh $DATA/scripts/tune_health.awk $DATA/run/stopping
 rm -rf $DATA/www
 # scripts whose work moved into concordd (deleted, not forwarders)
-rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh
+rm -f $DATA/scripts/upgrade.sh $DATA/scripts/fetchicon.sh $DATA/scripts/profiles.sh $DATA/scripts/settings.sh $DATA/scripts/geo.sh $DATA/scripts/web.sh
 cp -f $MODPATH/files/scripts/* $DATA/scripts/
 rm -rf $DATA/run/ui && cp -R $MODPATH/files/run/ui $DATA/run/ui
 
@@ -97,7 +97,7 @@ mig=$(CONCORD_DIR=$DATA $DATA/bin/concordd profile migrate 2>/dev/null)
 if [ "$BOOTMODE" = true ]; then
   . $DATA/settings.ini
   if [ "${WEB_AUTO_START:-1}" = 1 ]; then
-    sh $DATA/scripts/web.sh restart >/dev/null 2>&1 && ui_print "- Panel backend started"
+    $DATA/bin/concordd web restart >/dev/null 2>&1 && ui_print "- Panel backend started"
   fi
 fi
 

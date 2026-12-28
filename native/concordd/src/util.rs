@@ -119,6 +119,33 @@ pub fn alive(pidfile: &Path, needle: &str) -> Option<u32> {
     cmd.windows(needle.len()).any(|w| w == needle).then_some(pid)
 }
 
+/// A socket of /proc/net/<files> bound to local port `port` in state `st` (the local-address
+/// column only; "0A" = TCP LISTEN, "07" = UDP bound).
+fn port_state(files: &[&str], port: u64, st: &str) -> bool {
+    let hex = format!(":{:04X}", port);
+    files.iter().any(|f| {
+        fs::read_to_string(f)
+            .map(|t| {
+                t.lines().skip(1).any(|l| {
+                    let c: Vec<&str> = l.split_whitespace().collect();
+                    c.len() > 3 && c[1].to_ascii_uppercase().ends_with(&hex) && c[3] == st
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// A TCP socket listens on local port `port`.
+pub fn port_listening(port: u64) -> bool {
+    port_state(&["/proc/net/tcp", "/proc/net/tcp6"], port, "0A")
+}
+
+/// A UDP socket is bound to local port `port`.
+#[allow(dead_code)]
+pub fn udp_bound(port: u64) -> bool {
+    port_state(&["/proc/net/udp", "/proc/net/udp6"], port, "07")
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }

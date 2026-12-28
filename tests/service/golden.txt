@@ -1,0 +1,25 @@
+== web status (stopped) (exit 0)
+out: panel stopped
+== web start (no token yet) (exit 0)
+out: panel running pid <N>
+err: web: panel on http://127.0.0.1:<WEB>/
+log: [<time>] concordd: started (pid <N>), panel on http://127.0.0.1:<WEB>/
+log: [<time>] web: panel on http://127.0.0.1:<WEB>/
+== web start (running) (exit 0)
+out: panel running pid <N>
+== web status (running) (exit 0)
+out: panel running pid <N> on 127.0.0.1:<WEB>
+== web restart (exit 0)
+out: panel running pid <N>
+err: web: panel on http://127.0.0.1:<WEB>/
+log: [<time>] concordd: started (pid <N>), panel on http://127.0.0.1:<WEB>/
+log: [<time>] web: panel on http://127.0.0.1:<WEB>/
+== web stop (exit 0)
+out: panel stopped
+== web stop (stopped) (exit 0)
+out: panel stopped
+== web start (port in use) (exit 1)
+err: web: port <WEB> already in use
+log: [<time>] web: port <WEB> already in use
+== web bad command (exit 1)
+out: usage: <web> start|stop|restart|status

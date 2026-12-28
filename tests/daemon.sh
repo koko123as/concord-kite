@@ -45,7 +45,7 @@ wait_for() { _i=0; while [ $_i -lt "$2" ]; do grep -q -- "$3" "$1" 2>/dev/null &
 
 "$B" start > "$T/start.out" 2>&1 && ok "start" || { bad "start: $(cat "$T/start.out")"; cat "$D/run/web.log"; exit 1; }
 "$B" start | grep -q 'panel running pid' && ok "start again: already running" || bad "second start"
-"$B" status | grep -q "running pid .* on 127.0.0.1:$WP" && ok "status" || bad "status"
+"$B" web status | grep -q "running pid .* on 127.0.0.1:$WP" && ok "status" || bad "status"
 "$B" ctl ping | grep -q '^OK' && ok "ctl ping" || bad "ctl ping"
 # the terminal calls concordd update directly (scripts/upgrade.sh is gone): a bad channel is refused
 "$B" update core 'al pha' > "$T/up.out" 2>&1; rc=$?
@@ -83,7 +83,7 @@ grep -q "ebpf.sh" "$T/calls" && bad "stop treated as a crash" || ok "stop is not
 [ -f "$D/run/concord.pid" ] && bad "pid file left" || ok "pid file removed"
 # daemon restart adopts a running core
 r=$("$B" ctl core-start ""); P5=$(cat "$D/run/concord.pid")
-"$B" stop > /dev/null; sleep 0.3
+"$B" web stop > /dev/null; sleep 0.3
 [ -d "/proc/$P5" ] && ok "core survives a daemon stop" || bad "core died with the daemon"
 "$B" start > /dev/null; sleep 0.5
 check_has "$D/run/service.log" "watching the running core (pid $P5)" "restarted daemon adopts the core (pidfd)"
@@ -111,7 +111,7 @@ n=$(grep -c "profile-dl https://sub.example.com/b" "$T/calls"); [ "$n" = 1 ] && 
 r=$(awk -F= '$1=="retry_at"{print $2}' "$D/profiles/pb/meta"); [ "${r:-0}" -gt "$(date +%s)" ] && ok "updater: retry_at in the future" || bad "retry_at $r"
 n=$(grep -c "profile-dl .*/country-lite.mmdb" "$T/calls"); [ "$n" -le 1 ] && ok "updater: failed geo job not repeated ($n downloads)" || bad "geo downloaded $n times"
 check_has "$D/run/service.log" "geo: failed Country.mmdb: github.com：服务器返回错误（curl 22：boom <url>）" "updater: geo failure logged in-process (host and curl's reason)"
-"$B" stop > /dev/null
+"$B" web stop > /dev/null
 # not due when the daemon starts again below (its download would meet the next bin/curl)
 printf 'name=A\ninterval=1\nupdated=%s\n' "$(date +%s)" > "$D/profiles/pa/meta"
 
@@ -354,5 +354,5 @@ c=$(api GET "a=update&op=check")
 [ "$c" = 200 ] && ! grep -q -- ' -x ' "$T/curl.calls" && ok "update via core: direct while the core is stopped" || bad "via core while stopped: $(cat "$T/curl.calls")"
 sed -i 's/^UPDATE_VIA_CORE=.*/UPDATE_VIA_CORE=0/' "$D/settings.ini"
 
-"$B" stop > /dev/null
+"$B" web stop > /dev/null
 summary

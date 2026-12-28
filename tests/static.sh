@@ -71,7 +71,7 @@ b')" > "$LT/r.nl"
 [ "$(cat "$LT/r.tab")" = '"a\tb"' ] && ok "json_str: tab escaped" || bad "json_str tab: $(cat "$LT/r.tab")"
 [ "$(cat "$LT/r.plain")" = '"plain text"' ] && ok "json_str: plain string" || bad "json_str plain: $(cat "$LT/r.plain")"
 # ---- scripts migrated into concordd are gone, and nothing on the device still calls them
-for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh; do
+for g in upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh; do
   [ -e "$REPO/files/scripts/$g" ] && bad "files/scripts/$g still shipped"
   # (customize.sh may name it once: it deletes the old copy on the device)
   if grep -rn "$g" "$REPO/files" "$REPO/customize.sh" "$REPO/service.sh" "$REPO/action.sh" "$REPO/uninstall.sh" 2>/dev/null \

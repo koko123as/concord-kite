@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by concord.sh, web.sh, ebpf.sh (and its helpers) and action.sh.
+# Sourced by concord.sh, ebpf.sh (and its helpers) and action.sh.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
 TOKEN_FILE=$DIR/token

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
-use crate::util::{alive, log, now_secs, pid_alive, protect_pid, run_script, Limit, Paths, STATE_LOCK};
+use crate::util::{alive, log, now_secs, pid_alive, port_listening, protect_pid, run_script, Limit, Paths, STATE_LOCK};
 
 pub enum Ev {
     Start { gidrun: String, reply: Sender<String> },
@@ -69,20 +69,6 @@ struct Sup {
     crashes: u32,
     t0: u64,
     pending: Option<(Pending, Instant)>,
-}
-
-fn tproxy_listening(port: u64) -> bool {
-    let hex = format!(":{:04X}", port);
-    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|f| {
-        fs::read_to_string(f)
-            .map(|t| {
-                t.lines().skip(1).any(|l| {
-                    let c: Vec<&str> = l.split_whitespace().collect();
-                    c.len() > 3 && c[1].to_ascii_uppercase().ends_with(&hex) && c[3] == "0A"
-                })
-            })
-            .unwrap_or(false)
-    })
 }
 
 impl Sup {
@@ -247,10 +233,10 @@ impl Sup {
                         let port = ini.num("TPROXY_PORT", 7893);
                         let t = Instant::now();
                         // the new core's listener (bounded wait right after the start)
-                        while t.elapsed() < Duration::from_secs(15) && pid_alive(pid) && !tproxy_listening(port) {
+                        while t.elapsed() < Duration::from_secs(15) && pid_alive(pid) && !port_listening(port) {
                             std::thread::sleep(Duration::from_millis(500));
                         }
-                        if pid_alive(pid) && tproxy_listening(port) {
+                        if pid_alive(pid) && port_listening(port) {
                             let o = run_script(&self.p, "ebpf.sh", &["up"], None, true, Limit::Dataplane);
                             if o.code == 0 {
                                 log(&self.p, "watchdog", &format!("core restarted (pid {pid}), data plane up"));
