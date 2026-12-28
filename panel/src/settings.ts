@@ -27,8 +27,15 @@ function resultText(r: OkResult): string {
 export async function saveSettings(patch: Record<string, string>): Promise<boolean> {
   const lines = Object.entries(patch).map(([k, v]) => `${k}=${v}`);
   if (!lines.length) return true;
-  const r = await run('正在保存设置', () => post('settings', {}, lines.join('\n') + '\n'));
-  await loadSettings();
+  // the busy marker stays until the saved values are read back, so a switch never shows the old
+  // value after its action ended
+  const r = await run('正在保存设置', async () => {
+    try {
+      return await post('settings', {}, lines.join('\n') + '\n');
+    } finally {
+      await loadSettings();
+    }
+  });
   refreshStatus();
   if (!r?.ok) return false;
   const msg = resultText(r);
@@ -71,8 +78,13 @@ export async function loadOptions() {
 export async function saveOptions(patch: Partial<Options>): Promise<boolean> {
   const cur = { LOG_LEVEL: 'info', IPV6: '0', SNIFFER: '1', ...(opts || {}), ...patch } as Options;
   const body = [`LOG_LEVEL=${cur.LOG_LEVEL || 'info'}`, `IPV6=${cur.IPV6 === '1' ? 1 : 0}`, `SNIFFER=${cur.SNIFFER === '0' ? 0 : 1}`].join('\n') + '\n';
-  const r = await run('正在保存覆写', () => post('options', {}, body));
-  await loadOptions();
+  const r = await run('正在保存覆写', async () => {
+    try {
+      return await post('options', {}, body);
+    } finally {
+      await loadOptions();
+    }
+  });
   if (!r?.ok) return false;
   const failed = r.apply && /^ERROR/.test(r.apply.state);
   toast(r.apply?.message || '已保存', failed ? 'error' : 'success');
