@@ -132,8 +132,8 @@ grep -q 'FAKE6_IFNAME: &str = "concord6"' "$REPO/native/kited/src/"*.rs && ok "k
 # kited writes no IPv6 sysctl of a real interface (only conf/<FAKE6_IFNAME>)
 grep -n 'net/ipv6/conf' "$REPO/native/kited/src/"*.rs | grep -v 'FAKE6_IFNAME' > "$T/conf"
 [ -s "$T/conf" ] && bad "kited names other IPv6 sysctls: $(cat "$T/conf")" || ok "kited touches IPv6 sysctls of its own concord6 only"
-grep -q '^\[ "${IPV6_TPROXY:-0}" = 1 \] && V6=true' "$REPO/files/scripts/gen.sh" \
-  && ok "gen.sh: IPV6_TPROXY makes the core speak IPv6" || bad "gen.sh IPv6"
+grep -q 'setting(&ini, "IPV6_TPROXY", "0") == "1"' "$REPO/native/concordd/src/gen.rs" \
+  && ok "gen: IPV6_TPROXY makes the core speak IPv6" || bad "gen IPv6"
 grep -q 'scripts/apps.sh"' "$REPO/files/scripts/ebpf.sh" && ok "ebpf.sh uses apps.sh (pkg_uids / app_filter)" || bad "apps.sh not used"
 
 # ---------------------------------------------------------------- upgrade: DATAPLANE=iptables kept

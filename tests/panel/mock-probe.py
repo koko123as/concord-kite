@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The core's loopback probe listener (gen.mjs `listeners: concord-probe`) for the panel e2e test:
+"""The core's loopback probe listener (concordd gen: `listeners: concord-probe`) for the panel e2e test:
 answers concordd's exit-address lookup (concordd exitip.rs) the way the core would route it, i.e.
 by the node selected in the mock controller's PROXY group. FLAGS/exitip.down makes the "node" fail.
   mock-probe.py PORT TOKEN CONTROLLER_PORT FLAGS_DIR LOG"""

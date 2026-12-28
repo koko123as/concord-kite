@@ -95,7 +95,7 @@ KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https
 
 ### 稳定与省电
 - 自动测速组按需测速（`lazy`），间隔不短于设定值；放宽 TCP 保活。
-- 配置生成（`scripts/gen.sh` + `scripts/gen.mjs`）用 QuickJS + js-yaml 按结构处理 YAML（锚点 / 合并键按语义展开），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）。
+- 配置生成（`concordd gen`，Rust，YAML 由 saphyr-parser 解析）按结构处理 YAML（锚点 / 合并键按语义展开，不转换日期），生成的 `run/profile.gen.yaml` 是 JSON 格式（YAML 的子集，核心直接读取）；覆写脚本仍在自带 QuickJS 上运行，以 JSON 收发配置。
 
 ### 更新
 - 模块：管理器里直接更新，或面板「工具 → 更新」升级模块（下载后核对 sha256 再调管理器安装，重启生效）。
@@ -143,5 +143,5 @@ sh /data/adb/concord/scripts/ebpf.sh status|check|diag
 
 - [Concord](https://github.com/concord-net/concord) 核心
 - 面板界面参考 [FlClash](https://github.com/concord-net/FlClash) 的布局和默认配色（代码和图标为本仓库自写）；用到 [Preact](https://preactjs.com)（MIT）
-- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[js-yaml](https://github.com/nodeca/js-yaml)、curl
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)、[saphyr-parser](https://github.com/saphyr-rs/saphyr)、curl
 - Geo 数据来自 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)

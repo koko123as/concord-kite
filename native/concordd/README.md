@@ -18,13 +18,17 @@ kited stays the eBPF data plane; `ebpf.sh` keeps supervising it and reading its 
 Settings keys, defaults and validation come from `files/scripts/settings.def`, embedded at build
 time.
 
-Dependencies: std and `libc` (already used by kited) for kill / setsid / pidfd_open / timerfd /
-eventfd / poll / localtime_r. No HTTP, JSON or async crates: the API is small and its JSON is
-written by hand to match the old CGI byte for byte where it matters.
+- **profile generation** (was `gen.sh` + `gen.mjs` on QuickJS + js-yaml): `concordd gen OUT`
+  (`src/gen.rs`, YAML in `src/yaml.rs`, JSON in `src/json.rs`); concord.sh calls it.
+
+Dependencies (locked in Cargo.lock): `libc` (already used by kited) for kill / setsid / pidfd_open /
+timerfd / eventfd / poll / localtime_r / setresuid, and `saphyr-parser` (YAML events; pulls
+`arraydeque` and `thiserror`) for the profile generator. No HTTP or async crates; JSON is our own
+small module. Device paths come from `src/paths.rs` (`Layout`).
 
 Build: `cargo build --release --target aarch64-unknown-linux-musl` (CI: `.github/workflows/release.yml`).
 Tests: `cargo test`, `tests/api.sh`, `tests/daemon.sh` (CONCORDD=path to the binary).
 
-Usage: `concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | version`.
+Usage: `concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60).

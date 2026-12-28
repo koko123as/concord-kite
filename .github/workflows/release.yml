@@ -219,6 +219,8 @@ jobs:
           exit $fail
       - name: Script tests (mksh, busybox sh, dash)
         env:
+          # tests/gen.sh runs the profile generator (concordd gen)
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
           REQUIRE_NODE: "1"
           REQUIRE_PANEL: "1"
         run: |

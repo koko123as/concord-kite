@@ -6,18 +6,24 @@
 //! kited stays the eBPF data plane; ebpf.sh keeps supervising it and reading its JSON events. The
 //! shell keeps install, boot and the eBPF helper rules.
 //!
-//! usage: concordd serve | start | stop | status | ctl COMMAND [ARG]
+//!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
+//!
+//! usage: concordd serve | start | stop | status | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by concord.sh)
 mod api;
 mod apk;
 mod exitip;
 mod fake6;
+mod gen;
 mod http;
+mod json;
+mod paths;
 mod settings;
 mod supervisor;
 mod timer;
 mod updater;
 mod util;
+mod yaml;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -29,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::util::{alive, log, Paths};
 
-const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | version";
+const USAGE: &str = "usage: concordd serve | start | stop | status | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | gen OUT | gen check FILE | gen json FILE | version";
 
 fn sock(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.sock")
@@ -209,6 +215,7 @@ fn main() {
                 3
             }
         },
+        Some("gen") => gen::main(&p, &args[1..]),
         Some("version") => {
             println!("concordd {}", env!("CARGO_PKG_VERSION"));
             0

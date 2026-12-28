@@ -1,5 +1,6 @@
 #!/bin/sh
-# Golden tests for scripts/gen.sh: subscription / profile input -> generated profile.gen.yaml.
+# Golden tests for the profile generator (concordd gen, was scripts/gen.sh): subscription / profile
+# input -> generated profile.gen.yaml. CONCORDD=path to the binary.
 # Outputs are compared by meaning (tests/gen/norm.py parses both sides into canonical JSON, so
 # anchors / merge keys / quoting / key order do not matter); stderr (the WARN / INFO / ERROR lines
 # concord.sh shows) and run/skipped.txt are compared exactly.
@@ -18,6 +19,8 @@ FX=$REPO/tests/gen/fixtures
 GOLD=$REPO/tests/gen/golden
 mkdir -p "$GOLD"
 command -v python3 > /dev/null 2>&1 && python3 -c 'import yaml' 2> /dev/null || { echo "python3 with PyYAML is needed"; exit 1; }
+CONCORDD=${CONCORDD:-$REPO/native/concordd/target/release/concordd}
+[ -x "$CONCORDD" ] || { echo "concordd binary not found ($CONCORDD); build native/concordd or set CONCORDD"; exit 1; }
 make_tools "$T/tools"
 [ "$QJS_OK" = 1 ] || { echo "no runnable qjs (aarch64 host or qemu-aarch64 needed)"; exit 1; }
 
@@ -42,9 +45,10 @@ print("ERROR initial proxy provider v error: proxy %d error" % bad[0] if bad els
 PY
 EOF
   chmod 755 "$D/lib/ld-musl-aarch64.so.1"; : > "$D/bin/concord"
-  export DIR="$D" BB="$T/tools/bbwrap" CONCORD_JS_TMP="$T" NO_SUB_DNS= OVERRIDE_NO_DROP=1
+  export CONCORD_DIR="$D" CONCORD_JS_TMP="$T" NO_SUB_DNS= OVERRIDE_NO_DROP=1
 }
-set_ini() { sed -i "s|^$1=.*|$1=$2|" "$D/settings.ini"; grep -q "^$1=" "$D/settings.ini" || echo "$1=$2" >> "$D/settings.ini"; }
+# (the value goes through sed: & and | escaped, so it lands as written)
+set_ini() { _v=$(printf '%s' "$2" | sed 's/[&|\\]/\\&/g'); sed -i "s|^$1=.*|$1=$_v|" "$D/settings.ini"; grep -q "^$1=" "$D/settings.ini" || echo "$1=$2" >> "$D/settings.ini"; }
 set_opt() { sed -i "s|^$1=.*|$1=$2|" "$D/override/options"; }
 # profile ID MODE [FIXTURE]: a downloaded profile (no fixture: URL only, not downloaded yet)
 profile() {
@@ -59,7 +63,7 @@ profile() {
 run_case() {
   _want=${2:-0}
   [ -n "${ONLY:-}" ] && [ "$ONLY" != "$1" ] && return 0
-  ( cd "$D" && sh "$D/scripts/gen.sh" "$T/out.yaml" ) 2> "$T/err.raw"; _rc=$?
+  ( cd "$D" && "$CONCORDD" gen "$T/out.yaml" ) 2> "$T/err.raw"; _rc=$?
   grep -E '^(WARN|INFO|ERROR):' "$T/err.raw" > "$T/err"
   cp "$D/run/skipped.txt" "$T/skipped" 2>/dev/null || : > "$T/skipped"
   if [ "$_rc" != "$_want" ]; then bad "$1: exit $_rc, want $_want"; sed 's/^/     | /' "$T/err.raw" | tail -n 5; return; fi

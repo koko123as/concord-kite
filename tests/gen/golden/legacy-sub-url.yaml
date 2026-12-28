@@ -27,7 +27,7 @@ mode: rule
 proxy-providers:
   sub:
     type: http
-    url: "https://sub.example.com/x?a=1SUB_URL=b=2#frag"
+    url: "https://sub.example.com/x?a=1&b=2#frag"
     interval: 86400
     path: ./providers/sub.yaml
     health-check:

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Shared helpers for Concord TProxy (POSIX sh: mksh / busybox ash / toybox sh).
-# Sourced by concord.sh, gen.sh, profiles.sh, web.sh, geo.sh, ebpf.sh and action.sh.
+# Sourced by concord.sh, profiles.sh, web.sh, geo.sh, ebpf.sh and action.sh.
 DIR=${DIR:-/data/adb/concord}
 RUN=$DIR/run
 PROF=$DIR/profiles
@@ -181,55 +181,6 @@ valid_id() { case "$1" in ''|*[!a-z0-9]*) return 1 ;; esac; [ ${#1} -le 16 ]; }
 # override option (LOG_LEVEL / IPV6 / SNIFFER)
 opt_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$OVR/options" 2>/dev/null; }
 
-# ---- r8-fix30: structured YAML work (scripts/gen.mjs on the bundled QuickJS + js-yaml) ----
-gen_js() { "$DIR/bin/qjs" --stack-size 4096 -m "$DIR/scripts/gen.mjs" "$@"; }
-
-# ---- fix16: drop the nodes the core cannot parse instead of failing the whole profile ----
-# $1 file (edited in place), $2 file to write the dropped names to. Uses the throw-away core.
-sanitize() {
-  : > "$2"
-  _sd=$RUN/san.$$; rm -rf "$_sd"; mkdir -p "$_sd"; chmod 700 "$_sd"
-  # only the top-level proxies, as a file provider (gen.mjs exits 3 when there are none)
-  gen_js proxies "$1" "$_sd/all.yaml" > "$_sd/count" 2> "$_sd/js.err" || { rm -rf "$_sd"; return 0; }
-  cat > "$_sd/c.yaml" <<EOF
-mixed-port: 0
-log-level: info
-ipv6: false
-proxy-providers:
-  v: {type: file, path: ./p.yaml, health-check: {enable: false}}
-proxy-groups:
-  - {name: G, type: select, use: [v], proxies: [DIRECT]}
-rules:
-  - "MATCH,DIRECT"
-EOF
-  # same proxies as last time: reuse the answer instead of starting the core again
-  _sum=$(md5sum < "$_sd/all.yaml" | cut -c1-32); _cf=$RUN/sanitize.cache
-  _drop=; _try=99
-  if [ -s "$_cf" ] && [ "$(head -n 1 "$_cf")" = "$_sum" ]; then _drop=$(sed -n 2p "$_cf")
-  else _try=0; fi
-  _left=$(awk -v n="$(cat "$_sd/count")" 'BEGIN { for (i = 0; i < n; i++) printf "%d ", i }')
-  cp "$_sd/all.yaml" "$_sd/p.yaml"
-  while [ $_try -lt 40 ]; do
-    _try=$((_try + 1))
-    "$DIR/lib/ld-musl-aarch64.so.1" --library-path "$DIR/lib" "$DIR/bin/concord" run \
-      -c "$_sd/c.yaml" -d "$_sd" > "$_sd/log" 2>&1 < /dev/null &
-    _p=$!; _i=0
-    while [ $_i -lt 60 ] && [ -d "/proc/$_p" ] && ! grep -q 'started\|ERROR' "$_sd/log"; do sleep 0.1; _i=$((_i + 1)); done
-    kill "$_p" 2>/dev/null; sleep 0.1; kill -9 "$_p" 2>/dev/null; wait "$_p" 2>/dev/null
-    _n=$(sed -n 's/.*initial proxy provider v error: proxy \([0-9][0-9]*\) error.*/\1/p' "$_sd/log" | head -n 1)
-    [ -n "$_n" ] || break
-    # map the index in the reduced list back to the original one
-    _o=$(echo $_left | awk -v n="$_n" '{print $(n+1)}'); [ -n "$_o" ] || break
-    _drop="$_drop $_o"; _left=$(echo $_left | awk -v o="$_o" '{for(i=1;i<=NF;i++) if ($i!=o) printf "%s ", $i}')
-    gen_js drop "$_sd/all.yaml" "$_sd/p.yaml" "$_drop" 2>> "$_sd/js.err" || break
-  done
-  [ $_try = 99 ] || printf '%s\n%s\n' "$_sum" "$_drop" > "$_cf"
-  if [ -n "$_drop" ]; then
-    gen_js drop "$1" "$_sd/out.yaml" "$_drop" groups > "$2" 2>> "$_sd/js.err" && mv -f "$_sd/out.yaml" "$1"
-  fi
-  rm -rf "$_sd"
-}
-
 # ---- fix16: TLS-verifying downloads with the bundled static curl ----------------------
 # Android keeps its CA store as hashed PEM files; curl/OpenSSL reads them with --capath.
 ca_dirs() {
@@ -312,32 +263,4 @@ wd() {
   kill $_ww 2>/dev/null; wait $_ww 2>/dev/null
   [ -f "$_wf" ] && { rm -f "$_wf"; _wr=124; }
   return $_wr
-}
-
-# ---- fix17: FlClash-style override scripts (QuickJS) ------------------------------------
-# run_override IN.yaml SCRIPT.js OUT.yaml ; prints the reason on stderr when it fails.
-# The script runs as uid/gid 9999 (nobody) from a private tmpfs copy, so it cannot touch
-# the module, the subscriptions or anything else that needs root; 15 s and 128 MB at most.
-run_override() {
-  [ -x "$DIR/bin/qjs" ] || { echo "qjs missing" >&2; return 1; }
-  _t=${CONCORD_JS_TMP:-/dev}/concord-js.$$; rm -rf "$_t"; mkdir -p "$_t/o" || return 1
-  cp "$DIR/bin/qjs" "$DIR/scripts/override.mjs" "$DIR/scripts/js-yaml.mjs" "$_t/" && cp "$1" "$_t/in.yaml" && cp "$2" "$_t/s.js" || { rm -rf "$_t"; return 1; }
-  chmod 755 "$_t" "$_t/qjs"; chmod 644 "$_t/override.mjs" "$_t/js-yaml.mjs" "$_t/in.yaml" "$_t/s.js"; chmod 777 "$_t/o"
-  _drop=
-  if [ -n "$BB" ] && "$BB" chpst -u 9999:9999 /system/bin/true 2>/dev/null; then _drop="$BB chpst -u 9999:9999"
-  elif [ "$OVERRIDE_NO_DROP" = 1 ]; then _drop=
-  else echo "cannot drop privileges (busybox chpst missing), script not run" >&2; rm -rf "$_t"; return 1; fi
-  # watchdog in plain sh (busybox/toybox timeout is not always there): kill -9 after 15 s
-  $_drop "$_t/qjs" --memory-limit 131072 --stack-size 1024 -m "$_t/override.mjs" "$_t/in.yaml" "$_t/s.js" "$_t/o/out.yaml" 2> "$_t/err" < /dev/null &
-  _jp=$!
-  ( _n=0; while [ $_n -lt 15 ]; do sleep 1; kill -0 $_jp 2>/dev/null || exit 0; _n=$((_n+1)); done
-    kill -9 $_jp 2>/dev/null && : > "$_t/killed" ) > /dev/null 2>&1 &
-  _wp=$!
-  wait $_jp; _rc=$?
-  kill $_wp 2>/dev/null; wait $_wp 2>/dev/null
-  [ -f "$_t/killed" ] && _rc=124
-  if [ $_rc -eq 0 ] && [ -s "$_t/o/out.yaml" ]; then cp "$_t/o/out.yaml" "$3"; rm -rf "$_t"; return 0; fi
-  [ $_rc -eq 124 ] || [ $_rc -eq 143 ] && echo "timed out after 15 s" > "$_t/err"
-  head -n 1 "$_t/err" | redact >&2; [ -s "$_t/err" ] || echo "exit $_rc" >&2
-  rm -rf "$_t"; return 1
 }

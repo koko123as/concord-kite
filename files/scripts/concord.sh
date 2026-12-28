@@ -35,13 +35,13 @@ udp_bound() {
   cat /proc/net/udp /proc/net/udp6 2>/dev/null | awk -v h=":$hex" 'toupper($2) ~ h"$" && $4=="07" {f=1} END {exit !f}'
 }
 
-# Build run/profile.gen.yaml from the current profile (scripts/gen.sh; r7 behaviour when no
+# Build run/profile.gen.yaml from the current profile (concordd gen; r7 behaviour when no
 # profile exists). USE_GOOD=1 starts from the last profile the core accepted instead.
 make_profile() {
   if [ "$USE_GOOD" = 1 ] && [ -s "$GOOD" ]; then
     cp -f "$GOOD" "$RUN/profile.gen.yaml"; chmod 600 "$RUN/profile.gen.yaml"; return 0
   fi
-  if ! NO_SUB_DNS=$NO_SUB_DNS sh "$DIR/scripts/gen.sh" "$RUN/profile.gen.yaml" 2> "$RUN/gen.err"; then
+  if ! CONCORD_DIR=$DIR NO_SUB_DNS=$NO_SUB_DNS "$CONCORDD" gen "$RUN/profile.gen.yaml" 2> "$RUN/gen.err"; then
     log "ERROR: $(redact < "$RUN/gen.err" | grep ERROR | head -n1)"
     redact < "$RUN/gen.err" | grep ERROR | head -n1 > "$ERRF"
     return 1
@@ -152,7 +152,7 @@ rollback() {   # $1 revision timestamp
 
 apply_profile() {
   NEXT=$RUN/profile.next.yaml
-  if ! NO_SUB_DNS=$NO_SUB_DNS sh "$DIR/scripts/gen.sh" "$NEXT" 2> "$RUN/gen.err"; then
+  if ! CONCORD_DIR=$DIR NO_SUB_DNS=$NO_SUB_DNS "$CONCORDD" gen "$NEXT" 2> "$RUN/gen.err"; then
     m=$(redact < "$RUN/gen.err" | grep ERROR | head -n1); echo "$m" > "$ERRF"; echo "ERROR ${m#ERROR: }"; return 1
   fi
   warn=$(redact < "$RUN/gen.err" | grep WARN | sed 's/^WARN: //' | awk 'NR>1{printf "；"}{printf "%s",$0}')

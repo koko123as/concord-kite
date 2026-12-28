@@ -8,41 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Where everything lives. Defaults are the device paths; tests override them through the env.
-#[derive(Clone, Debug)]
-pub struct Paths {
-    pub dir: PathBuf,
-    pub run: PathBuf,
-    pub prof: PathBuf,
-    pub ovr: PathBuf,
-    pub token: PathBuf,
-    pub svc: PathBuf,
-    pub pkg_list: PathBuf,
-    pub module_prop: PathBuf,
-    pub diag_file: PathBuf,
-}
-
-impl Paths {
-    pub fn from_env() -> Self {
-        let env = |k: &str, d: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(d));
-        let dir = env("CONCORD_DIR", "/data/adb/concord");
-        let run = dir.join("run");
-        Paths {
-            prof: dir.join("profiles"),
-            ovr: dir.join("override"),
-            token: dir.join("token"),
-            svc: run.join("service.log"),
-            pkg_list: env("CONCORD_PKG_LIST", "/data/system/packages.list"),
-            module_prop: env("CONCORD_MODULE_PROP", "/data/adb/modules/concord_tproxy/module.prop"),
-            diag_file: env("CONCORD_DIAG_FILE", "/sdcard/concord-diag.txt"),
-            run,
-            dir,
-        }
-    }
-    pub fn script(&self, name: &str) -> PathBuf {
-        self.dir.join("scripts").join(name)
-    }
-}
+pub use crate::paths::Layout as Paths;
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
