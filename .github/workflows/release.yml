@@ -140,8 +140,35 @@ jobs:
             native/concordd/dist/concordd.sha256
           if-no-files-found: error
 
+  # web panel (panel/): built from source with a pinned Node, shipped as files/run/ui
+  panel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+          cache: npm
+          cache-dependency-path: panel/package-lock.json
+      - name: Install (lockfile only)
+        working-directory: panel
+        run: npm ci --no-audit --no-fund
+      - name: Type check and build
+        run: |
+          sh tools/build-panel.sh --no-install
+          test -f files/run/ui/index.html
+          ls -la files/run/ui files/run/ui/assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-ui
+          path: files/run/ui
+          if-no-files-found: error
+
   build:
-    needs: [kited, concordd]
+    needs: [kited, concordd, panel]
     # arm64 like the phone: the pinned qjs / curl / concord and the daemon run natively in the tests
     runs-on: ubuntu-24.04-arm
     steps:
@@ -154,6 +181,13 @@ jobs:
         with:
           name: concordd-arm64
           path: dist-concordd
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel-ui
+          path: files/run/ui
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
       - name: Add kited and concordd to the module
         run: |
           (cd dist-kited && sha256sum -c kited.sha256)
@@ -181,6 +215,7 @@ jobs:
       - name: Script tests (mksh, busybox sh, dash)
         env:
           REQUIRE_NODE: "1"
+          REQUIRE_PANEL: "1"
         run: |
           node --version
           for s in mksh "busybox sh" dash; do
@@ -194,6 +229,20 @@ jobs:
           BENCH=1 sh tests/api.sh | grep '^bench'
           SERVER=cgi BENCH=1 sh tests/api.sh | grep -E '^bench|^passed'
           sh tests/daemon.sh
+      - name: Panel end-to-end test (concordd + mock core controller + headless Chromium)
+        env:
+          CONCORDD: ${{ github.workspace }}/files/bin/concordd
+        run: |
+          python3 -m venv /tmp/pw
+          /tmp/pw/bin/pip install -q playwright==1.49.1
+          /tmp/pw/bin/python -m playwright install --with-deps chromium > /tmp/pw-install.log 2>&1 || { tail -n 30 /tmp/pw-install.log; exit 1; }
+          PATH=/tmp/pw/bin:$PATH SHOTS=$RUNNER_TEMP/panel-shots sh tests/panel-e2e.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: panel-screenshots
+          path: ${{ runner.temp }}/panel-shots
+          if-no-files-found: ignore
       - name: Check version matches tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -205,6 +254,7 @@ jobs:
           chmod 755 files/scripts/*.sh *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
           chmod 644 files/bin/concord.tag
           for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
+          test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }
           ref=${GITHUB_REF_NAME//\//-}
           name=concord_tproxy-${ref}.zip
           zip -qr -X "$name" META-INF README.md CHANGELOG.md action.sh customize.sh files module.prop service.sh uninstall.sh webroot
