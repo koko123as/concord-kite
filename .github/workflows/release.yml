@@ -232,7 +232,8 @@ jobs:
       - name: Unit tests (incl. the stack check of the embedded object)
         run: cargo +stable test --release -j1
 
-  # resident daemon (panel API, core supervision, auto update): static aarch64 musl, std + libc only
+  # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
+  # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -268,7 +269,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             native/concordd/target
-          key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
+          key: concordd-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/common/Cargo.toml') }}
 
       - name: Unit tests
         # (the integration tests in tests/ need the pinned qjs / curl, the panel and Chromium:
@@ -397,7 +398,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             native/concordd/target
-          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock') }}
+          key: concordd-tests-${{ runner.arch }}-${{ hashFiles('native/concordd/Cargo.lock', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/common/Cargo.toml') }}
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:
@@ -429,10 +430,12 @@ jobs:
           grep -q "\"zipUrl\": \".*/${GITHUB_REF_NAME}/concord_tproxy-${GITHUB_REF_NAME}.zip\"" update.json || { echo "update.json zipUrl does not match tag"; exit 1; }
       - name: Package
         run: |
-          chmod 755 *.sh files/bin/* files/lib/ld-musl-aarch64.so.1
+          chmod 755 *.sh files/bin/*
           chmod 644 files/bin/concord.tag
           for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }
+          # the core is static (built from source): no musl loader / libraries ship
+          test ! -e files/lib || { echo "files/lib must not ship (static core)"; exit 1; }
           # files/scripts holds data files only (concordd install copies them; no shell left)
           for f in settings.def override.mjs profile.default.yaml; do test -s files/scripts/$f || { echo "files/scripts/$f missing"; exit 1; }; done
           if ls files/scripts/*.sh > /dev/null 2>&1; then echo "shell scripts in files/scripts: $(ls files/scripts/*.sh)"; exit 1; fi

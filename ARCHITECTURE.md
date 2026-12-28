@@ -31,7 +31,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 数据面启停 / 看守 / 诊断 | `concordd ebpf check / up / down / status / diag / ignored / legacy-down`（`ebpf.rs`，看守是 `concordd ebpf run`）+ 按应用分流 `concordd apps uids`（`apps.rs`）+ 配套 netfilter 规则（`rules.rs`，`ebpf` 的子模块）；`ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`、`ebpf-rules.sh` 已删 | 已完成 |
 | 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，`concordd install` 进程内迁移 settings.ini，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
-| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`，含看门进程 `concordd guard`）；`web.sh` 已删，`concordd boot` / `install` / `uninstall`、KernelSU 页面直接调 | 已完成 |
+| 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`）；`web.sh` 已删，`concordd boot` / `install` / `uninstall`、KernelSU 页面直接调 | 已完成 |
 | 模块管理器入口 | `concordd install MODPATH [BOOTMODE]` / `boot` / `uninstall`（`module.rs`）；`customize.sh` 只剩架构检查、给 concordd 加执行位、把它的输出逐行交给 `ui_print`、失败时 `abort`；`service.sh`、`uninstall.sh`、`action.sh` 各一行调 concordd | 已完成 |
 | 公共 Shell 函数 | 无：`scripts/lib.sh` 已删（日志、caller 记录、Clash API、状态锁、trim_log、tz_posix、alive 都在 concordd 的 `util` / `service` / `web` 里）；旧 CGI 的参考测试用 `tests/api/lib-r8-fix32.sh` | 已完成 |
 
@@ -65,7 +65,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、看门进程 guard、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（eBPF 数据面启停、看守、kited 事件、诊断，`concordd ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
 - `native/kited/`：eBPF 数据面（含 `ebpf/` 程序）。
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
@@ -78,7 +78,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 - `/data/adb/modules/concord_tproxy/`：模块目录（`module.prop`、`service.sh`、`action.sh`、`uninstall.sh`）。
 - `/data/adb/concord/`：程序与用户数据同处一个目录：
-  - `bin/`（concordd、kited、concord、curl、qjs、gidrun）、`lib/`（核心的 musl 加载器）、`scripts/`（数据文件）；
+  - `bin/`（concordd、kited、concord、curl、qjs、gidrun；核心是静态 ELF、直接执行，不再有 `lib/` 的 musl 加载器和运行库）、`scripts/`（数据文件）；
   - `settings.ini`、`profile.yaml`、`token`、`profiles/`、`override/`（用户数据）；
   - `run/`（运行状态、日志、生成的配置、缓存，可重建）。
 - 所有这些路径只在 `native/concordd/src/paths.rs` 的 `Layout` 里推导；测试用 `CONCORD_DIR` 等环境变量注入临时目录。
@@ -148,11 +148,11 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - `kited probe` 仍是外部程序，concordd 解析它输出的 JSON 报告（参照 NetProxy `internal/host/ebpf.go` 的 RunProbe / ParseProbeReport）。
 - 看守与旧版一样 nohup 式脱离（不 setsid），不持有也不传递状态锁（启动时去掉 `CONCORD_LOCKED`）；网络切换时的连接 / DNS 缓存重置在锁外进行。`down` 也认得旧版本的 `sh ebpf.sh run` 看守（升级后第一次停止能把它停掉）。
 
-## 守护进程自身（`concordd web ...`、`concordd guard`）
+## 守护进程自身（`concordd web ...`）
 
-- `concordd web start`（service.sh 开机、安装、KernelSU 页面）：没有令牌就生成（0600）；面板端口被别的程序占着时报错退出；否则起 `concordd guard`（新会话、oom_score_adj -1000），guard 再起 `concordd serve`（面板、核心看守、自动更新，写 `run/concordd.pid`）。输出与旧 `web.sh` 相同（`tests/service.sh` 的 golden 由旧脚本录制）。
-- guard 只做一件事：阻塞等待 serve 退出；状态 0 或被 SIGTERM 结束时自己也退出，其余（SIGKILL、panic=abort、崩溃）按 1、2、4…最多 30 秒退避重启，运行满 1 分钟后退避复位（同 NetProxy netproxyd 的 API host 重试曲线）。等待期间再次 `web start` 会用 SIGUSR1 叫醒它立即重启，不会起第二个 guard。核心在自己的会话里，serve 重启后按 `WATCHDOG=1` 接管（pidfd）。
-- `concordd web stop` 先 SIGTERM guard（它转发给 serve），再 SIGTERM serve，最多等 2 秒，删除 pid 文件和控制套接字。
+- `concordd web start`（service.sh 开机、安装、KernelSU 页面）：没有令牌就生成（0600）；面板端口被别的程序占着时报错退出；否则直接起 `concordd serve`（面板、核心看守、自动更新，写 `run/concordd.pid`），新会话（setsid）、oom_score_adj -1000，同 NetProxy 起 netproxyd 的方式。输出与旧 `web.sh` 相同（`tests/service.sh` 的 golden 由旧脚本录制）。
+- 没有看门进程：serve 崩溃（被杀、panic=abort）后不自动拉起，面板、核心看守和自动更新停到下次 `web start` / `service start`（用户接受，同 NetProxy netproxyd）。核心在自己的会话里不受影响，下次 serve 按 `WATCHDOG=1` 接管（pidfd）。
+- `concordd web stop` SIGTERM serve，最多等 2 秒，删除 pid 文件和控制套接字；r9 的看门进程 `concordd guard`（`run/concordd.guard.pid`）若在升级后还在运行，也一并 SIGTERM，免得它再起 serve。
 
 ## 事务与锁
 
@@ -176,7 +176,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 ## 模块管理器入口（`module.rs`）
 
 - `customize.sh`（安装器 source）：`[ "$ARCH" = arm64 ] || abort`；`set_perm` 给 `$MODPATH/files/bin/concordd` 加执行位（解压出来是 0644）；`concordd install "$MODPATH" "$BOOTMODE"` 的每行输出交给 `ui_print`；`$MODPATH/files` 还在（concordd 没跑到复制完）就 `abort`。
-- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / lib / scripts / 面板；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
+- `concordd install`：与旧 customize.sh 逐步相同：建目录；面板升级过的核心（`bin/concord.user`）比随包的新就保留（版本号按数字段比较）；复制 bin / scripts / 面板（旧版本留下的 `lib/` 删除）；旧版本遗留的清理（iptables 数据面标记 `run/legacy_iptables.pending`、SIGKILL 旧 httpd / updater / watchdog、删已迁进 concordd 的脚本，列表是 `module.rs` 的 `MIGRATED`）；保留用户文件（新默认存为 `*.new`，未改过的模板 profile 直接换新）；生成令牌（0600）；`set_perm` 同安装器（属主、权限、SELinux `system_file`）；settings.ini 迁移、r7 `SUB_URL` 迁成配置；系统运行中（`BOOTMODE=true`）且 `WEB_AUTO_START` 为 1 时 `concordd web restart`。
 - `service.sh`：`/data/adb/concord/bin/concordd boot &`。`concordd boot`：settings.ini 不存在就报错退出（旧脚本 source 失败也是到此为止）；模块被禁用（模块目录有 `disable`）就退出；等 `sys.boot_completed=1`（每 2 秒查一次）再等 10 秒；`WEB_AUTO_START`（默认 1）为 1 起 `concordd web start`，`AUTO_START` 为 1 起 `concordd service start`，两者都带 `CONCORD_CALLER="service.sh boot"`（service.log 的 caller 行不变）。
 - `action.sh`：`CONCORD_CALLER=action.sh exec .../concordd service action`。
 - `uninstall.sh`：`exec .../concordd uninstall`：`service stop`、`web stop`，删除数据目录；`CONCORD_DIR` 为空、相对路径或 `/` 时什么都不做、退出 1。

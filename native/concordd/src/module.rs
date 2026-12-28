@@ -176,22 +176,11 @@ fn set_perm_recursive(dir: &Path, uid: u32, gid: u32, dmode: u32, fmode: u32) {
 }
 
 /// a version tag newer than another: the digit runs compared as numbers, a missing one is 0
-/// (customize.sh's awk)
+/// (customize.sh's awk); a build of main (v0.1.1+3-main.7305c41) is newer than the release it
+/// follows, and of two builds of different commits after the same release the new one wins
+/// (corebin::tag_cmp)
 fn tag_newer(old: &str, new: &str) -> bool {
-    let nums = |s: &str| -> Vec<f64> {
-        s.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(|w| w.parse().unwrap_or(0.0)).collect()
-    };
-    let (x, y) = (nums(old), nums(new));
-    for i in 0..x.len().max(y.len()) {
-        let (a, b) = (x.get(i).copied().unwrap_or(0.0), y.get(i).copied().unwrap_or(0.0));
-        if a < b {
-            return true;
-        }
-        if a > b {
-            return false;
-        }
-    }
-    false
+    matches!(crate::corebin::tag_cmp(old, new), Some(std::cmp::Ordering::Less) | None)
 }
 
 // ---------------------------------------------------------------- install
@@ -202,7 +191,7 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     let run = &p.run;
     let mbin = files.join("bin");
     say(&format!("- Installing Concord TProxy to {}", data.display()));
-    for d in ["run", "bin", "lib", "scripts", "profiles", "override"] {
+    for d in ["run", "bin", "scripts", "profiles", "override"] {
         let _ = fs::create_dir_all(data.join(d));
     }
 
@@ -211,7 +200,14 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     if bin.join("concord.user").is_file() && bin.join("concord").is_file() {
         let old = sub(&bin.join("concord.tag"));
         let new = sub(&mbin.join("concord.tag"));
+        // the module's core is static with the eBPF data plane; a core upgraded from the panel
+        // before that (upstream's dynamic release) is replaced whatever its version
+        let usable =
+            || crate::corebin::inspect(&bin.join("concord")).is_ok_and(|i| crate::corebin::refuse(&i).is_none());
         if tag_newer(&old, &new) {
+            let _ = fs::remove_file(bin.join("concord.user"));
+        } else if !usable() {
+            say(&format!("- Replacing the core upgraded from the panel ({old}): not a static core with eBPF"));
             let _ = fs::remove_file(bin.join("concord.user"));
         } else {
             say(&format!("- Keeping the core upgraded from the panel ({old})"));
@@ -222,7 +218,9 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     cp_glob(&mbin, &bin, true);
     let _ = fs::remove_file(bin.join("concord.keep"));
     let _ = fs::remove_file(bin.join("concord.tag.keep"));
-    cp_glob(&files.join("lib"), &data.join("lib"), false);
+    // the core is a static ELF built from source: the musl loader and libraries upstream's dynamic
+    // release needed (lib/) are no longer shipped, an older install's copy goes
+    rm_rf(&data.join("lib"));
 
     let scripts = data.join("scripts");
     // r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone; their
@@ -307,7 +305,6 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
             set_perm(&bin.join(b), 0, 0, 0o755);
         }
     }
-    set_perm(&data.join("lib/ld-musl-aarch64.so.1"), 0, 0, 0o755);
     set_perm_recursive(&scripts, 0, 0, 0o755, 0o755);
     for f in ["settings.ini", "profile.yaml", "token"] {
         set_perm(&data.join(f), 0, 0, 0o600);
@@ -477,6 +474,10 @@ mod tests {
         assert!(tag_newer("", "v1"));
         assert!(!tag_newer("alpha-2", "alpha"));
         assert!(tag_newer("v1.19.17+3", "v1.19.17+4"));
+        assert!(tag_newer("v0.1.1+3", "v0.1.1+3-main.7305c41"));
+        assert!(!tag_newer("v0.1.1+3-main.7305c41", "v0.1.1+3"));
+        assert!(tag_newer("v0.1.1+3-main.1234abc", "v0.1.1+3-main.7305c41"));
+        assert!(!tag_newer("v0.1.1+3-main.7305c41", "v0.1.1+3-main.7305c41"));
     }
 
     #[test]

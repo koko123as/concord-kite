@@ -2,7 +2,7 @@
 
 KernelSU / Magisk / APatch 模块：在 Android（arm64）上用 [Concord](https://github.com/concord-net/concord)（Rust 写的 Clash 兼容核心）做**透明代理**，不占用系统 VPN 位置，自带一个本地网页面板，用法接近 FlClash。
 
-- 核心：Concord 官方 aarch64-musl 构建（未改动），附 musl 加载器和运行库；面板里可一键升级到官方新版，失败自动回退
+- 核心：上游 Concord 固定提交加本仓库补丁、从源码构建的静态 aarch64 程序（不再附 musl 加载器和运行库），随模块更新
 - 透明代理：tc eBPF + `bpf_sk_assign`（`bin/kited`），可选 IPv6、热点 / USB 共享代理、按应用分流（见下文「数据面」）；从 r8-fix29 起这是唯一的数据面，iptables TPROXY 数据面已移除
 - 面板：`http://127.0.0.1:9091/`，界面仿 FlClash（仪表盘 / 代理 / 配置 / 工具，手机底部导航、宽屏侧边栏，跟随系统深浅色），源码在 `panel/`（Preact + Vite + TypeScript），CI 构建进模块
 - 数据目录：`/data/adb/concord`（升级模块时保留设置、订阅、覆写和密码）

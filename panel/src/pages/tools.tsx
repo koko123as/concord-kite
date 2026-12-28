@@ -229,11 +229,21 @@ function GeneralPage() {
   );
 }
 
-// ---------------------------------------------------------------- update (auto updates + module / core upgrade)
+// ---------------------------------------------------------------- update (auto updates + module upgrade)
+// The core ships with the module (upstream's pinned commit + the module's patches, static, with the
+// eBPF data plane): `concordd update core` refuses upstream's own releases, so the core row only
+// reports the check and the core is updated by upgrading the module.
+const CORE_WITH_MODULE = '核心随模块发布（上游固定版本 + 模块补丁，内置 eBPF 数据面），升级模块即更新核心；上游发布的核心不能直接替换。';
 function partText(p?: UpdatePart): string {
   if (!p) return '';
   if (p.error) return p.error + (p.detail ? `：${p.detail}` : '');
   return p.available ? `可更新：${p.installed} → ${p.latest}` : `已是最新（${p.installed || p.latest || ''}）`;
+}
+/** the core row: upstream's newer release is news, not an upgrade (it comes with a module update) */
+function coreText(p?: UpdatePart): string {
+  if (!p) return '';
+  if (p.error || !p.available) return partText(p);
+  return `当前 ${p.installed}，上游已发布 ${p.latest}（随模块更新）`;
 }
 
 // the last check / diagnosis outlives the page (it can finish while another page is open)
@@ -270,18 +280,18 @@ function UpdatePage() {
   const err = keptCheck.error;
   const checking = pending.includes('正在检查更新');
   const check = () => (checking ? Promise.resolve() : keep(keptCheck, '正在检查更新', () => getJson<UpdateCheck>('update', { op: 'check' })));
-  const upgrading = pending.includes('正在升级模块') || pending.includes('正在升级核心');
-  const upgrade = async (op: 'module' | 'core') => {
-    if (!(await confirmDialog({ title: op === 'module' ? '升级模块' : '升级核心', message: op === 'module' ? '下载新版模块并安装，重启手机后生效。' : '下载新版核心并替换，失败会自动退回。', confirmText: '升级' }))) return;
-    const r = await run(op === 'module' ? '正在升级模块' : '正在升级核心', () => post('update', { op }));
+  const upgrading = pending.includes('正在升级模块');
+  const upgrade = async () => {
+    if (!(await confirmDialog({ title: '升级模块', message: '下载新版模块并安装（核心随模块更新），重启手机后生效。', confirmText: '升级' }))) return;
+    const r = await run('正在升级模块', () => post('update', { op: 'module' }));
     if (r?.ok) toast(r.message || '完成', 'success');
     refreshStatus();
     check();
   };
   // each row says its own result: a part that failed shows its reason, the other its version; when
   // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
-  const sub = (p?: UpdatePart, first = false) =>
-    checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : first ? '点「检查更新」' : '—');
+  const sub = (p?: UpdatePart, first = false, text = partText) =>
+    checking ? '检查中…' : err ? '检查失败（原因见下方）' : text(p) || (chk ? '没有结果' : first ? '点「检查更新」' : '—');
   const failed = !!err || !!chk?.module?.error || !!chk?.core?.error;
   return (
     <Page title="更新" sub>
@@ -290,9 +300,9 @@ function UpdatePage() {
         <Bool k="GEO_AUTO_UPDATE" title="自动更新 Geo 数据" sub="Country.mmdb / GeoSite.dat（sha256 校验）" />
         <IntSetting k="GEO_UPDATE_HOURS" title="Geo 更新间隔" min={6} max={168} unit="小时" />
       </Section>
-      <Section title="版本" icon="update" trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={() => upgrade('module')} disabled={upgrading}>升级</Button> : undefined} />
-        <ListItem title="核心" subtitle={sub(chk?.core || undefined)} trailing={chk?.core?.available ? <Button onClick={() => upgrade('core')} disabled={upgrading}>升级</Button> : undefined} />
+      <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
+        <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
+        <ListItem title="核心" subtitle={sub(chk?.core || undefined, false, coreText)} />
       </Section>
       <Section title="网络" icon="globe">
         <Bool k="UPDATE_VIA_CORE" title="检查更新 / 升级经核心" sub="开：核心运行时经核心的本机入站（按规则和所选节点）访问 GitHub；关：直连" />

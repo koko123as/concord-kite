@@ -2,20 +2,27 @@
 //! handles a rejected profile; it asks the daemon to start and stop the core (`concordd ctl
 //! core-start | core-stop`). The core is the daemon's child; a thread blocks in wait() on it (an
 //! adopted core from before a daemon restart: poll() on its pidfd), so nothing is polled while it
-//! runs. When it dies unexpectedly:
-//!   FAIL_MODE=open (default): take the eBPF data plane down first (concordd ebpf down) so apps go
-//!                             direct, then restart the core with backoff (2 s, 5 s, 15 s, 60 s)
-//!   FAIL_MODE=closed:         keep the data plane (apps stay offline) and restart with backoff
+//! runs. When it dies unexpectedly, first Ebpf::cleanup (concord-core-ebpf): the core runs the
+//! eBPF data plane in-process and takes it down in its Drop, which a SIGKILL or an OOM kill never
+//! runs, so its tc filters (kited_*, handle 0x4b49), ip rule / local routes, sysctls, fake IPv6
+//! link and pins (the profile's ebpf: pin-dir) would be left behind; then by FAIL_MODE:
+//!   FAIL_MODE=open (default): take the data plane's helper rules down (concordd ebpf down) so apps
+//!                             go direct, then restart the core with backoff (2 s, 5 s, 15 s, 60 s)
+//!   FAIL_MODE=closed:         keep the helper rules (apps stay offline) and restart with backoff
 //! More than WATCHDOG_MAX crashes within 10 minutes: give up and write run/last_error.
 //! Every step that changes state takes the state lock without waiting; when it is busy (someone
 //! is starting / stopping the module) the step is retried 5 s later.
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use concord_core_ebpf::{Config as EbpfConfig, Ebpf};
+
+use crate::json::Value;
 use crate::settings::Ini;
 use crate::util::{alive, log, now_secs, pid_alive, port_listening, protect_pid, run_ebpf, Limit, Paths, STATE_LOCK};
 
@@ -80,25 +87,15 @@ impl Sup {
 
     fn spawn_core(&mut self) -> Result<u32, String> {
         let p = &self.p;
-        let lib = p.dir.join("lib");
-        let ld = lib.join("ld-musl-aarch64.so.1");
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(p.run.join("concord.log"))
             .map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
-        let mut c = if self.gidrun.is_empty() {
-            Command::new(&ld)
-        } else {
-            let mut c = Command::new(&self.gidrun);
-            c.arg(&ld);
-            c
-        };
-        c.arg("--library-path")
-            .arg(&lib)
-            .arg(p.dir.join("bin/concord"))
-            .arg("run")
+        // the static core, directly (bin/concord; with bin/gidrun in front for its group)
+        let mut c = p.core_cmd(&self.gidrun);
+        c.arg("run")
             .arg("-c")
             .arg(p.run.join("profile.gen.yaml"))
             .arg("-d")
@@ -170,6 +167,15 @@ impl Sup {
                 && !fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false)
             {
                 unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                // killed: its Drop did not take the eBPF data plane down
+                let t = Instant::now();
+                while pid_alive(pid)
+                    && !fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s.contains(") Z ")).unwrap_or(false)
+                    && t.elapsed() < Duration::from_secs(1)
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ebpf_cleanup(&self.p, "core killed");
             }
         }
         self.pid = 0;
@@ -210,6 +216,8 @@ impl Sup {
         let ini = Ini::load(&self.p.dir.join("settings.ini"));
         match what {
             Pending::Crash => {
+                // what the dead core's Drop would have removed, whatever FAIL_MODE says
+                ebpf_cleanup(&self.p, "core exited");
                 if ini.get("FAIL_MODE") != "closed" {
                     run_ebpf(&self.p, &["down"], true, Limit::Dataplane);
                 }
@@ -287,6 +295,66 @@ impl Sup {
             }
         }
     }
+}
+
+/// "0x10000000" or "4096" (the ebpf: section writes marks in hex, numbers as numbers)
+fn num_u32(v: Option<&Value>) -> Option<u32> {
+    match v? {
+        Value::Num(n) if *n >= 0.0 && *n <= u32::MAX as f64 => Some(*n as u32),
+        Value::Str(s) => {
+            let s = s.trim();
+            match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => s.parse().ok(),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What Ebpf::cleanup needs of the `ebpf:` section the core ran with (run/profile.gen.yaml, from
+/// gen): the state directory, the pin directory, the table, the rule priority and the marks; the
+/// crate's defaults (with run/kited and the module's pin directory) where the profile has none.
+fn cleanup_config(p: &Paths) -> EbpfConfig {
+    let mut c =
+        EbpfConfig { run_dir: Some(p.run.join("kited")), pin_dir: p.kited_pin.clone(), ..EbpfConfig::default() };
+    let sec = fs::read_to_string(p.run.join("profile.gen.yaml"))
+        .ok()
+        .and_then(|t| crate::yaml::load(&t).ok())
+        .and_then(|v| v.get("ebpf").cloned());
+    let Some(s) = sec else { return c };
+    let dir = |k: &str| s.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(d) = dir("run-dir") {
+        c.run_dir = Some(d);
+    }
+    if let Some(d) = dir("pin-dir") {
+        c.pin_dir = d;
+    }
+    if let Some(n) = num_u32(s.get("table")) {
+        c.table = n;
+    }
+    if let Some(n) = num_u32(s.get("rule-pref")) {
+        c.rule_pref = n;
+    }
+    if let Some(n) = num_u32(s.get("steer-mark")) {
+        c.steer_mark = n;
+    }
+    if let Some(n) = num_u32(s.get("mark")) {
+        c.mark = n;
+    }
+    c
+}
+
+/// Ebpf::cleanup once the core is gone (concord-core-ebpf, the code the core runs the data plane
+/// with): its filters on every interface by program name, its ip rules and routes, sysctls, the
+/// fake IPv6 link, the pins. The daemon does it because it outlives the core, as netproxyd
+/// removes sing-box's rules itself after sing-box exits.
+fn ebpf_cleanup(p: &Paths, why: &str) {
+    let msg = match Ebpf::cleanup(&cleanup_config(p)) {
+        Ok(()) => format!("{why}: eBPF cleanup done"),
+        Err(e) => format!("{why}: eBPF cleanup failed: {e}"),
+    };
+    log(p, "watchdog", &msg);
 }
 
 pub fn start(p: Arc<Paths>) {

@@ -82,7 +82,7 @@ fn daemon() {
     let t = tmp.path().to_path_buf();
     let ts = tmp.s();
     let d = t.join("data");
-    for s in ["scripts", "bin", "lib", "run", "profiles/pa"] {
+    for s in ["scripts", "bin", "run", "profiles/pa"] {
         mkdirs(d.join(s));
     }
     mkdirs(t.join("calls.d"));
@@ -97,14 +97,14 @@ fn daemon() {
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
-    // fake core: listens on the TProxy port until killed (the loader, concord-stub role
-    // core-loader, records the call and becomes concord-fake-core)
+    // fake core: listens on the TProxy port until killed (bin/concord, the static core the
+    // supervisor runs directly: concord-stub role core-loader records the call and becomes
+    // concord-fake-core)
     stub_with(
-        d.join("lib/ld-musl-aarch64.so.1"),
+        d.join("bin/concord"),
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
-    write(d.join("bin/concord"), "");
     // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
     // that record their calls
     // that record their calls (concord-stub role daemon-cmd)
@@ -196,6 +196,13 @@ fn daemon() {
         "crash: no ebpf down",
     );
     c.has(&slog, "core exited unexpectedly (status -1, crash 1", "crash logged");
+    // Ebpf::cleanup in the daemon before the FAIL_MODE handling (fails without root here: the
+    // attempt and its outcome are logged either way)
+    c.check(
+        Regex::new(r"core exited: eBPF cleanup (done|failed: )").unwrap().is_match(&read(&slog)),
+        "crash: the core's eBPF leftovers cleaned up by the daemon (Ebpf::cleanup)",
+        "crash: no eBPF cleanup",
+    );
     c.check(wait_for(&calls, 60, "ebpf up"), "core restarted after the backoff, data plane up", "no restart");
     let p2 = m.pid("concord.pid");
     c.check(p2 != p1, "new core pid", "same pid");
@@ -339,7 +346,7 @@ fn daemon() {
     write(d.join("bin/concord.tag"), "v0.1.1\n");
     // a fake core that ignores SIGTERM (only SIGKILL ends it)
     stub_with(
-        d.join("lib/ld-musl-aarch64.so.1"),
+        d.join("bin/concord"),
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string()), ("STUB_IGNORE_TERM", "1")],
     );
@@ -661,6 +668,26 @@ fn daemon() {
     );
     let (code, _) = m.api("GET", "a=update&op=check&channel=beta");
     c.check(code == "400", "update check: bad channel refused", format!("bad channel: {code}"));
+    // core upgrade: upstream's release assets are dynamically linked and have no eBPF data plane;
+    // the module's static core stays (the fake GitHub serves $T/gh.asset as the asset)
+    let core0 = std::fs::read(d.join("bin/concord")).unwrap_or_default();
+    for (dynamic, why, what) in [
+        (true, "v9.9.9 的核心是动态链接的上游发布版", "dynamic"),
+        (false, "v9.9.9 的核心不带 eBPF 数据面", "static without eBPF"),
+    ] {
+        std::fs::write(t.join("gh.asset"), fake_core_elf(dynamic, false)).unwrap();
+        let (code, body) = m.api("POST", "a=update&op=core");
+        c.check(
+            code == "500"
+                && body.contains(why)
+                && std::fs::read(d.join("bin/concord")).unwrap_or_default() == core0
+                && !d.join("bin/concord.user").exists()
+                && m.no_lock(),
+            format!("core upgrade: an upstream asset ({what}) refused, the core kept"),
+            format!("core upgrade {what}: {code} {body}"),
+        );
+    }
+    rm(t.join("gh.asset"));
 
     // ---- exit address through the core's probe listener (fake listener checks the proxy request)
     let pp = free_port();

@@ -374,25 +374,10 @@ impl<'a> Svc<'a> {
             if watchdog {
                 self.log("WARNING: the core runs without supervision (concordd not available)");
             }
-            let lib = self.p.lib();
-            let ld = lib.join("ld-musl-aarch64.so.1");
-            let mut c = if gidrun.is_empty() {
-                Command::new(&ld)
-            } else {
-                let mut c = Command::new(&gidrun);
-                c.arg(&ld);
-                c
-            };
+            // the static core, directly (no musl loader)
+            let mut c = self.p.core_cmd(&gidrun);
             let out = fs::OpenOptions::new().create(true).append(true).open(&logf);
-            c.arg("--library-path")
-                .arg(&lib)
-                .arg(self.p.bin("concord"))
-                .arg("run")
-                .arg("-c")
-                .arg(self.genf())
-                .arg("-d")
-                .arg(self.run())
-                .stdin(Stdio::null());
+            c.arg("run").arg("-c").arg(self.genf()).arg("-d").arg(self.run()).stdin(Stdio::null());
             if let Ok(f) = out {
                 if let Ok(g) = f.try_clone() {
                     c.stdout(f).stderr(g);
@@ -422,7 +407,7 @@ impl<'a> Svc<'a> {
             // fix15: a profile the core refuses makes it exit at once ("invalid_params"); treat it
             // like "config apply failed" so the built-in DNS / last good profile fallbacks still run
             // (a second look: right after the start the core may be between two execs, gidrun ->
-            // loader -> core, when its command line reads empty)
+            // core, when its command line reads empty)
             let gone = !self.is_running() && {
                 std::thread::sleep(Duration::from_millis(100));
                 !self.is_running()
