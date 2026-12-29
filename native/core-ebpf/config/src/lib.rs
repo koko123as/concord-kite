@@ -21,7 +21,7 @@ pub mod duration;
 // pub mod inbound;
 pub mod options;
 pub mod policy;
-// pub mod pre_match;
+pub mod pre_match;
 pub mod prefix;
 
 pub use prefix::Prefix;
