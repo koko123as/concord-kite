@@ -75,6 +75,10 @@ name = "core-ebpf-abi"
 version = "0.1.0"
 
 [[package]]
+name = "core-ebpf-asm"
+version = "0.1.0"
+
+[[package]]
 name = "core-ebpf-common"
 version = "0.1.0"
 dependencies = [
