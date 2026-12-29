@@ -27,6 +27,7 @@ pub mod pre_match;
 pub mod prefix;
 pub mod runtime_diagnostics;
 pub mod tc_cleanup;
+pub mod tools;
 
 pub use prefix::Prefix;
 
