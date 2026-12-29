@@ -3,7 +3,9 @@
 //! which aya-ebpf cannot express) assembled from offsets the loader resolves in kernel BTF.
 //!
 //! * [`insn`] – the label-resolving assembler (`asm.Instructions`).
+//! * [`self_bypass`] – `self_bypass.go` (`sb_self_*`, kernel TGID probe).
 //!
 //! Kernel program names come from `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`.
 
 pub mod insn;
+pub mod self_bypass;
