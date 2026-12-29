@@ -874,6 +874,68 @@ fn lookup_udp_socket_direct(skb: Skb, control: &TcControl, key: &TcAssignKey) ->
     sk_lookup_udp(skb, &mut tuple, size)
 }
 
+/// tc.bpf.c::sing_ebpf_sk_lookup_udp
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "sk_lookup")]
+pub extern "C" fn sing_ebpf_sk_lookup_udp(ctx: *mut bpf_sk_lookup) -> u32 {
+    use core::ptr::{addr_of, read_volatile};
+    let protocol = unsafe { read_volatile(addr_of!((*ctx).protocol)) };
+    if protocol != UDP as u32 {
+        return SK_PASS;
+    }
+    let control = load_control();
+    if control.is_null() || unsafe { (*control).enabled } == 0 {
+        return SK_PASS;
+    }
+    let control = unsafe { &*control };
+    let family = unsafe { read_volatile(addr_of!((*ctx).family)) };
+    let mut flow = empty_key();
+    flow.protocol = UDP;
+    let remote_port = unsafe { read_volatile(addr_of!((*ctx).remote_port)) };
+    let local_port = unsafe { read_volatile(addr_of!((*ctx).local_port)) };
+    if family == AF_INET as u32 {
+        flow.family = AF_INET;
+        let r = unsafe { read_volatile(addr_of!((*ctx).remote_ip4)) }.to_ne_bytes();
+        let l = unsafe { read_volatile(addr_of!((*ctx).local_ip4)) }.to_ne_bytes();
+        flow.source_addr[..4].copy_from_slice(&r);
+        flow.destination_addr[..4].copy_from_slice(&l);
+    } else if family == AF_INET6 as u32 {
+        flow.family = AF_INET6;
+        let mut r = [0u32; 4];
+        let mut l = [0u32; 4];
+        let mut i = 0;
+        while i < 4 {
+            r[i] = unsafe { read_volatile(addr_of!((*ctx).remote_ip6[i])) };
+            l[i] = unsafe { read_volatile(addr_of!((*ctx).local_ip6[i])) };
+            i += 1;
+        }
+        flow.source_addr = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>(r) };
+        flow.destination_addr = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>(l) };
+    } else {
+        return SK_PASS;
+    }
+    flow.source_port = network_order16(remote_port);
+    flow.destination_port = local_port as u16;
+    flow.interface_index = 0;
+    let published = tc_udp_lookup.lookup(&flow);
+    if published.is_null() || unsafe { (*published).network_generation } != control.network_generation {
+        return SK_PASS;
+    }
+    let listener = if family == AF_INET as u32 { LISTENER_UDP4 } else { LISTENER_UDP6 };
+    let socket = tc_listener_sockets.lookup(&listener).cast::<bpf_sock>();
+    if socket.is_null() {
+        increment_stat(S::SOCKET_LOOKUP_FAILURE);
+        return SK_DROP;
+    }
+    let result = unsafe { h::bpf_sk_assign(ctx.cast(), socket.cast(), 0) };
+    sk_release(socket);
+    if result != 0 {
+        increment_stat(S::SK_ASSIGN_FAILURE);
+        return SK_DROP;
+    }
+    SK_PASS
+}
+
 /// tc.bpf.c::source_mac_equal
 #[inline(always)]
 fn source_mac_equal(left: &[u8; 6], right: &[u8; 6]) -> bool {
