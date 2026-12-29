@@ -210,4 +210,10 @@ prog!("cgroup/connect6_cookie_udp", sb_ebpf_conn6_cookie_udp, bpf_sock_addr, |c|
     true,
     Mode::UdpOnly
 ));
+prog!("cgroup/connect6_mapped_cookie", sb_ebpf_conn6_mapped_cookie, bpf_sock_addr, |c| handle_v6(
+    c,
+    true,
+    false,
+    Mode::Auto
+));
 license!();
