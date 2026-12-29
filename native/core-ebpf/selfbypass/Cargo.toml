@@ -8,3 +8,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# asm_parity_tests: byte parity with the shared assembler before switching to it.
+core-ebpf-asm = { path = "../asm" }
