@@ -511,6 +511,9 @@ textarea.field-input { font-size: 14px; line-height: 20px; min-height: 120px; }
 .spark { display: block; width: calc(100% + 28px); margin: 6px -14px 0; height: 48px; color: var(--primary); }
 
 .mode-card .segs { margin-top: 14px; }
+.mode-note { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 0; padding: 10px 12px; border-radius: 14px; background: color-mix(in srgb, var(--primary, #6750a4) 10%, transparent); color: var(--on-surface-variant, inherit); font-size: 13px; line-height: 18px; }
+.mode-note > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.mode-note svg { flex: none; margin-top: 1px; }
 .profile-card-name { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 14px; }
 .profile-card-name b { font-size: 17px; line-height: 22px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .profile-card-name span { font-size: 13px; color: var(--on-surface-variant); white-space: nowrap; }

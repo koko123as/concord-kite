@@ -513,6 +513,14 @@ def main():
         n0 = read(CALLS).count("service apply")
         text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 家里")
         check(read(CALLS).count("service apply") == n0, "wifi-direct: saving the list regenerates nothing")
+        # findings F2-3: a name with spaces between single quotes, its spaces kept as they are
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 'My  Cafe 5G' 家里")
+        row("Wi-Fi 名称").click()
+        page.locator(".dialog input, .dialog textarea").first.fill("Home 'My Cafe")
+        check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-direct: a quote left open is refused")
+        page.locator(".dialog .btn", has_text="取消").click()
+        idle()
+        check(ini("WIFI_DIRECT_SSIDS") == "Home 'My  Cafe 5G' 家里", "wifi-direct: refused value not saved")
         check(wait_for(lambda: page.locator(".row", has_text="已自动切到直连").locator("text=/家里/").count() > 0, 10), "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)")
         shot("15e-network-wifi-direct")
         with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
@@ -689,6 +697,20 @@ def main():
         check(banner("已停止", 15000), "pause: retry works")
         page.locator(".power").click()
         check(banner("已启动", 15000), "core: started again")
+        # findings F2-5: the 出站模式 card says when the direct mode was set by Wi-Fi auto direct
+        # (status wifiDirect from run/wifi_direct.json) and when a manual choice paused it
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": True, "prevMode": "global", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        page.locator(".mode-card .seg", has_text="直连").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动直连").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names Wi-Fi auto direct as the source of direct (F2-5)")
+        shot("02d-mode-wifi-direct")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 10), "mode: no source note while the mode is not the automatic direct")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": False, "prevMode": "", "manual": True, "ssidFor": "家里", "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="已手动选择").count() > 0, 15), "mode: card says a manual choice paused Wi-Fi auto direct")
+        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no note without Wi-Fi auto direct")
         open_tool("模块日志")
         check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
         page.locator(".seg", has_text="核心").click()

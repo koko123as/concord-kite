@@ -266,6 +266,26 @@ impl Ini {
     pub fn num(&self, k: &str, d: u64) -> u64 {
         self.get(k).trim().parse().unwrap_or(d)
     }
+
+    /// The core's external controller port, the one way every caller that dials it (or tells the
+    /// panel where it is) reads it (findings F1-4: service.rs `api`, ebpf.rs `Eb::core`,
+    /// wifidirect.rs, the status API's controllerPort each had their own parse, and out of range
+    /// they disagreed: 70000 was 4464 in one, 9090 in another, 65535 in the third). CONTROLLER_PORT,
+    /// the definition's default when the key is missing; empty, not a number or outside 1–65535:
+    /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from the same key.)
+    pub fn controller_port(&self) -> u16 {
+        port_value(&self.get("CONTROLLER_PORT"), CONTROLLER_PORT_DEFAULT)
+    }
+}
+
+pub const CONTROLLER_PORT_DEFAULT: u16 = 9090;
+
+/// A TCP / UDP port from a settings value: 1–65535, else `d`.
+pub fn port_value(v: &str, d: u16) -> u16 {
+    match v.trim().parse::<u32>() {
+        Ok(n @ 1..=65535) => n as u16,
+        _ => d,
+    }
 }
 
 /// gsub(/^"|"$/, "") : a leading and a trailing quote, each independently
@@ -573,6 +593,39 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_port_one_reading() {
+        // findings F1-4
+        let port = |t: &str| Ini::parse(t).controller_port();
+        assert_eq!(port("CONTROLLER_PORT=9191\n"), 9191);
+        assert_eq!(port("CONTROLLER_PORT=\" 9192 \"\n"), 9192);
+        assert_eq!(port("CONTROLLER_PORT=65535\n"), 65535);
+        assert_eq!(port("CONTROLLER_PORT=1\n"), 1);
+        // missing: settings.def's default; empty / junk / out of range: 9090
+        assert_eq!(port(""), Def::get().key("CONTROLLER_PORT").unwrap().default.parse::<u16>().unwrap());
+        for bad in [
+            "CONTROLLER_PORT=\n",
+            "CONTROLLER_PORT=abc\n",
+            "CONTROLLER_PORT=0\n",
+            "CONTROLLER_PORT=70000\n",
+            "CONTROLLER_PORT=-1\n",
+        ] {
+            assert_eq!(port(bad), CONTROLLER_PORT_DEFAULT, "{bad:?}");
+        }
+        assert_eq!(port_value("8080", 1), 8080);
+        assert_eq!(port_value("65536", 7), 7);
+        // the callers that dial the controller read it only through Ini::controller_port
+        for (name, src) in [
+            ("service.rs", include_str!("service.rs")),
+            ("ebpf.rs", include_str!("ebpf.rs")),
+            ("wifidirect.rs", include_str!("wifidirect.rs")),
+            ("api.rs", include_str!("api.rs")),
+        ] {
+            let own = ["(\"CONTROLLER_PORT\", 9090)", "(\"CONTROLLER_PORT\", \"9090\")"];
+            assert!(!own.iter().any(|x| src.contains(x)), "{name} parses CONTROLLER_PORT itself");
+        }
+    }
 
     #[test]
     fn definition_parses() {

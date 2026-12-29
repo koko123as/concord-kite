@@ -223,6 +223,61 @@ fn wifi_direct() {
         state(&d),
     );
 
+    // ---- findings F2-4: the Wi-Fi name is read outside the state lock: a slow `dumpsys wifi`
+    // (system_server busy; up to 5 s each for cmd and dumpsys) never keeps run/api.lock held, so
+    // a start / stop / apply from the panel is not kept waiting by it
+    write(t.join("wifi.dumpsys.slow"), "1500");
+    let n = count(&t.join("calls"), "^dumpsys wifi");
+    c.check(
+        wait_until(50, || count(&t.join("calls"), "^dumpsys wifi") > n),
+        "slow dumpsys wifi: asked",
+        read(t.join("calls")),
+    );
+    let mut held = 0;
+    for _ in 0..16 {
+        if exists(d.join("run/api.lock")) {
+            held += 1;
+        }
+        sleep(0.05);
+    }
+    c.check(
+        held == 0 && !has(&t.join("calls"), "^dumpsys done"),
+        "slow dumpsys wifi: the state lock is free while it runs",
+        format!("api.lock seen {held} times\n{}", read(t.join("calls"))),
+    );
+    c.check(wait_until(50, || has(&t.join("calls"), "^dumpsys done")), "slow dumpsys wifi: answered", "");
+    std::fs::remove_file(t.join("wifi.dumpsys.slow")).unwrap();
+    sleep(0.5);
+    c.check(
+        state(&d).contains("\"ssid\":\"家里\"") && state(&d).contains("\"active\":true") && patches(&t, "rule") == 1,
+        "slow dumpsys wifi: the pass still completes (家里, still direct)",
+        state(&d),
+    );
+
+    // ---- findings F2-3: a name with spaces, written between single quotes in the setting
+    set_ini(&ini, "WIFI_DIRECT_SSIDS", "\"Home 家里 'My Cafe 5G'\"");
+    write(
+        t.join("wifi.dumpsys"),
+        "  mWifiInfo SSID: \"My Cafe 5G\", BSSID: aa:cc, Supplicant state: COMPLETED, RSSI: -55\n",
+    );
+    write(t.join("net"), "table 1020: wlan0#30[192.168.1.8]");
+    c.check(
+        wait_until(30, || state(&d).contains("\"ssid\":\"My Cafe 5G\"")),
+        "SSID with spaces read (My Cafe 5G)",
+        state(&d),
+    );
+    sleep(0.8);
+    c.check(
+        state(&d).contains("\"active\":true") && patches(&t, "rule") == 1,
+        "'My Cafe 5G' (quoted, with spaces) is on the list: still direct, nothing restored",
+        format!("{}\n{}", state(&d), read(t.join("ctl.log"))),
+    );
+    c.check(
+        state(&d).contains("\"list\":\"Home 家里 'My Cafe 5G'\""),
+        "state: the list as the setting writes it",
+        state(&d),
+    );
+
     // ---- the list emptied: the old mode back, the state forgotten
     set_ini(&ini, "WIFI_DIRECT_SSIDS", "\"\"");
     c.check(wait_until(30, || patches(&t, "rule") == 2), "list emptied: mode restored", read(t.join("ctl.log")));
