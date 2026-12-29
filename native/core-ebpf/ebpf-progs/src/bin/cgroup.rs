@@ -65,6 +65,124 @@ map!(cgroup_udp_token_reverse: ListenerKey => UdpTokenReverseValue = BPF_MAP_TYP
 #[cfg(not(feature = "cg-sk-storage"))]
 map!(cgroup_udp_peer: UdpPeerKey => UdpPeerValue = BPF_MAP_TYPE_HASH as u32, 1, 0);
 // Original destination of each redirected TCP socket, by socket cookie, for
+/// cgroup.bpf.c::handle_v6
+#[inline(always)]
+fn handle_v6(raw: *mut bpf_sock_addr, connect_hook: bool, enable_native_ipv6: bool, mode: Mode) -> i32 {
+    let ctx = SockAddr(raw);
+    let config = control();
+    if config.is_null() {
+        return 1;
+    }
+    let config = unsafe { &*config };
+    if is_direct_self_bypassed(config) {
+        return 1;
+    }
+    let mut address = ctx.user_ip6();
+    let Some(protocol) = select_protocol(ctx, connect_hook, mode) else { return 1 };
+    if !protocol_selected(config, protocol) {
+        return 1;
+    }
+    let mut port = network_order16(ctx.user_port());
+    let cookie = socket_cookie(ctx.as_void());
+    if is_cookie_bypassed(cookie) {
+        return 1;
+    }
+    if mark_bypassed(ctx, config) {
+        return 1;
+    }
+    let missing_destination = (address[0] | address[1] | address[2] | address[3]) == 0 || port == 0;
+    if !connect_hook && restore_connected_token(ctx, cookie, true, missing_destination) {
+        return 1;
+    }
+    if !connect_hook {
+        let _ = restore_udp_peer_for_empty_v6(ctx, cookie, &mut address, &mut port);
+    }
+    let connected_udp = connect_hook && protocol == UDP;
+    if ipv4_mapped(&address) {
+        if config.flags & F::IPV4 == 0 {
+            return 1;
+        }
+        return handle_ipv4_destination(ctx, config, connect_hook, protocol, address[3], port, cookie, true);
+    }
+    if !enable_native_ipv6 {
+        return 1;
+    }
+    if config.flags & F::IPV6 == 0 {
+        return 1;
+    }
+    if !connect_hook {
+        let _ = restore_udp_peer_v6(ctx, cookie, &mut address, &mut port);
+    }
+    if service_port(protocol, port) {
+        return 1;
+    }
+    let bytes = words_to_bytes(&address);
+    if ipv6_safety_bypass(&bytes) {
+        return 1;
+    }
+    // Another backend sharing this socket's cgroup hooks already redirected it.
+    if ipv6_redirect_token(&bytes) {
+        return 1;
+    }
+    let force_intercept = config.flags & F::FORCE_INTERCEPT_IPV6 != 0 && cgroup_force::force_ipv6(&bytes);
+    let action = port_action(config, protocol, port);
+    let priority_intercept = action == PORT_INTERCEPT;
+    let selected_intercept = (action & !PORT_AFTER_SELECTORS) == PORT_INTERCEPT;
+    if !force_intercept && (action & !PORT_AFTER_SELECTORS) == PORT_PASS {
+        return 1;
+    }
+    if connected_udp {
+        reset_connected_udp(cookie);
+        store_udp_peer_v6(ctx, cookie, &address, port);
+    }
+    let flow_address = bytes;
+    // UID policy is per socket operation; do not let a cached UDP proxy
+    // decision bypass respect_policy for a different policy owner.
+    if !force_intercept && !priority_intercept && uid_bypassed(config) {
+        return 1;
+    }
+    if !connect_hook {
+        let cached = flow_action(ctx, config, AF_INET6, protocol, port, &flow_address, cookie, false);
+        if cached == FlowCache::Proxy || (!force_intercept && !selected_intercept && cached == FlowCache::Bypass) {
+            return 1;
+        }
+    }
+    if !force_intercept && !selected_intercept {
+        if config.flags & F::HOST_IPV6 != 0 && host_ipv6(&address) {
+            return 1;
+        }
+        if config.flags & F::BYPASS_IPV6 != 0 && bypass_ipv6_cidr(&address) {
+            if !connect_hook {
+                flow_store(config, AF_INET6, protocol, port, &flow_address, cookie, UDP_FLOW_ACTION_BYPASS, None);
+            }
+            return 1;
+        }
+    }
+    let mut listener = ListenerKey { family: 0, protocol: 0, listener_port: 0, token_addr: [0; 16] };
+    let original = original(AF_INET6, protocol, port, bytes, cookie, connected_udp);
+    if !token_v6(config, &mut listener, &original, &address, protocol, cookie) {
+        return 0;
+    }
+    if connected_udp && !store_connected_udp_token(config, cookie, &listener) {
+        cgroup_udp_redirect.delete(&listener);
+        return 0;
+    }
+    if !connect_hook && protocol == UDP {
+        flow_store(config, AF_INET6, protocol, port, &flow_address, cookie, UDP_FLOW_ACTION_PROXY, Some(&listener));
+    }
+    if connected_udp {
+        watch_udp_release(config, cookie);
+    }
+    if connect_hook && protocol == TCP {
+        store_tcp_peer_v6(ctx, cookie, &address, port);
+    }
+    if rewrite_v6(ctx, &listener) {
+        1
+    } else {
+        0
+    }
+}
+
 macro_rules! prog {
     ($section:literal, $name:ident, $ctx:ty, |$c:ident| $body:expr) => {
         #[unsafe(no_mangle)]
@@ -79,4 +197,5 @@ prog!("cgroup/connect4_cookie", sb_ebpf_conn4_cookie, bpf_sock_addr, |c| handle_
 prog!("cgroup/connect4_cookie_tcp", sb_ebpf_conn4_cookie_tcp, bpf_sock_addr, |c| handle_v4(c, true, Mode::TcpOnly));
 prog!("cgroup/connect4_cookie_udp", sb_ebpf_conn4_cookie_udp, bpf_sock_addr, |c| handle_v4(c, true, Mode::UdpOnly));
 prog!("cgroup/sendmsg4_cookie", sb_ebpf_udp4_cookie, bpf_sock_addr, |c| handle_v4(c, false, Mode::Auto));
+prog!("cgroup/connect6_cookie", sb_ebpf_conn6_cookie, bpf_sock_addr, |c| handle_v6(c, true, true, Mode::Auto));
 license!();
