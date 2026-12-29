@@ -168,11 +168,8 @@ fn rules_of(cfg: &Map) -> Vec<Rule> {
 pub fn apply(cfg: &mut Map, mode: CnMode, ctx: &Ctx) -> (CnState, Plan) {
     let pl = plan(&rules_of(cfg), ctx);
     let gate = crate::cngate::profile_gate_with(cfg, &|i, _| pl.covers(i));
-    let warnings = if mode == CnMode::Loose {
-        crate::cngate::loose_warnings_with(cfg, &|i, _| pl.covers(i))
-    } else {
-        Vec::new()
-    };
+    let warnings =
+        if mode == CnMode::Loose { crate::cngate::loose_warnings_with(cfg, &|i, _| pl.covers(i)) } else { Vec::new() };
     let st = CnState { mode, gate, warnings };
     if let Some(Value::Obj(eb)) = cfg.get_mut("ebpf") {
         crate::cngate::apply_section(eb, &st);
@@ -303,7 +300,10 @@ mod tests {
         // the covered rule still counts as covered either way
         assert!(plan(&r, &c).covers(1));
         assert_eq!(
-            Plan::default().status_json(&CnState { mode: CnMode::Off, gate: Ok(()), warnings: Vec::new() }).matches("uidRules").count(),
+            Plan::default()
+                .status_json(&CnState { mode: CnMode::Off, gate: Ok(()), warnings: Vec::new() })
+                .matches("uidRules")
+                .count(),
             0
         );
     }
