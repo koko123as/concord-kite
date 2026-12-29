@@ -18,11 +18,13 @@ pub mod action_policy;
 pub mod android_uid;
 pub mod config;
 pub mod duration;
+pub mod factory;
 pub mod inbound;
 pub mod options;
 pub mod policy;
 pub mod pre_match;
 pub mod prefix;
+pub mod redirect;
 pub mod ruleset;
 
 pub use prefix::Prefix;
