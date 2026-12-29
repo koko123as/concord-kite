@@ -46,11 +46,13 @@ copied without `ebpf/`).
 | --- | --- | --- |
 | `0001-ext-registry.patch` | `crates/common`: new `ext.rs` (+ `serde_json` dependency) | `install(Extensions)` once per process; `ListenerFactory` / `ListenerSpec` / `ParseEnv`, `ExtensionListener` (initialize / start / close), `ListenerDeps` (`FlowHandler`, `ListenerDns`, `EngineHooks`, routing mark), `EngineHooks` / `EngineEvent` / `RuleProviderView` / `RuleView`, `SocketHook` / `SocketRole`, `DiagnosticsHook`, `ToolCommand`, `on_exit` |
 | `0002-listener-factory-engine-hooks.patch` | `crates/config/src/listener/{mod,parse}.rs` (`ListenerKind::Extension`, `parse_listener` asks the factory before `unsupport proxy type`, `from_general_with` / `read_with` carry `ParseEnv`), `crates/config/src/profile.rs` (fake-ip ranges, rule-provider names), `crates/engine/src/ext.rs` (new: `Hooks`, event bus, `ExtensionListeners`), `inbounds.rs`, `engine/listeners.rs` (`ListenerSet::hand_over` reconciles them, `stop` closes them first), `engine/reconcile.rs`, `engine.rs` (`Arc::new_cyclic`, `reset_network` → network change), `engine/install.rs` (`Reloaded` after `settle`), `engine/update.rs` (`ModeChanged`), `engine/views.rs` (`RuleStatusChanged`), `resources/rule_providers.rs` (`RuleProviderUpdated`), `crates/rules/src/ruleset/mod.rs` (`RuleSet::destination_ranges`) | listener factory, engine hooks, listener-level `dns-hijack` (tun's `DnsMatcher` + `tunnel.live_dns()`) |
-| `0003-socket-hook.patch` | `crates/net/src/sockets.rs` (`Sockets::route`: every outbound / UDP / listener / ICMP / foreign socket, released when routing it fails), `crates/inbound/src/bind.rs`, `crates/platform/src/{tproxy_udp,listen}.rs`, `crates/engine/src/dns_server.rs`, `crates/tun/src/redirect/listener.rs`, `crates/controller/src/lib.rs` | socket registration |
+| `0003-socket-hook.patch` | `crates/net/src/sockets.rs` (`Sockets::route`: every outbound / UDP / listener / ICMP / foreign socket, released when routing it fails), `crates/inbound/src/{bind,listeners,socks_udp}.rs`, `crates/platform/src/{tproxy_udp,listen}.rs`, `crates/engine/src/dns_server.rs`, `crates/tun/src/redirect/{listener,runtime}.rs`, `crates/controller/src/lib.rs` | socket registration; listening sockets keep their `Registered` beside them (`Port`, `DedicatedRelay`, `DnsServer`, `AutoRedirect`, the controller's serve loop) and report it released when they close |
 | `0004-controller-diagnostics.patch` | `crates/controller/src/routes.rs` | optional `GET /<route>` (decision 2026-12-30: diagnostics go through `concord tools ebpf status`) |
 | `0005-desktop-tools-install.patch` | `Cargo.toml` (`exclude` += `kite`), `Cargo.lock`, `bins/desktop/{Cargo.toml,src/main.rs,src/extensions.rs,src/standalone.rs}` | install from feature `ebpf` (`kite/core-ebpf/ext`); `concord tools <name> …` (before `run`, refused when setuid like `run` / `-t`); exit hooks after `standalone::run` shut down |
 
-Deviations from the draft `docs/engine-hooks.rs` (judgment calls, to confirm): the raw listener is the
+`docs/engine-hooks.rs` is `ext.rs` of `0001` verbatim (decided 2026-12-30: the socket hook takes its
+shape from `0001`; code that needs core types lives in `native/core-ebpf/ext`). Where it differs from
+the S0 draft: the raw listener is the
 `serde_json::Map` the config crate already holds (no `RawListener` trait); flows go to concord's own
 `FlowHandler` instead of a new `InboundSink` / `PacketConn`; extension listeners are reconciled by the
 engine's `ListenerSet`, not inside `concord_inbound::Listeners::reconcile_with` (they bind no core
@@ -64,8 +66,12 @@ TODO:
   B1 crate (`cargo metadata` in the prepared tree).
 - Flows of an extension listener carry `InboundKind` of the extension's choosing (no `ebpf` kind
   upstream; `IN-TYPE` matching shows what it picks, e.g. `TProxy`).
-- A socket that closes normally is not reported to `SocketHook::released`; the extension's record must
-  die with the socket (e.g. a `BPF_MAP_TYPE_SK_STORAGE` entry). DNS upstream sockets come through
+- `register_socket` returns `Registered` (decided 2026-12-30): a listening socket reports `released` when
+  it closes (its holder drops the guard; the release can come a little before the descriptor is closed
+  by a serving task that is still winding down). Other sockets that close normally are not reported
+  (`TransparentReply` calls `Registered::forget`; `Sockets::route` drops the token once routed, also for
+  `listen_tcp`, which has no caller outside tests); the extension's record for them must die with the
+  socket (e.g. a `BPF_MAP_TYPE_SK_STORAGE` entry). DNS upstream sockets come through
   `Sockets::route` as `Outbound` (no separate `Dns` role yet); the controller listener is registered
   after tokio binds it.
 - In a full apply the extension listener starts before the new config's rule providers are in force;

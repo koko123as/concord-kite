@@ -14,10 +14,10 @@ index e373458..489907d 100644
  concord-test-support = { workspace = true }
 diff --git a/crates/common/src/ext.rs b/crates/common/src/ext.rs
 new file mode 100644
-index 0000000..529078f
+index 0000000..6c30f97
 --- /dev/null
 +++ b/crates/common/src/ext.rs
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,419 @@
 +//! Extension points a binary can fill before the engine starts: listener types the core does not
 +//! know, hooks into the engine's life, a callback for every socket the core creates, extra
 +//! controller routes, `concord tools <name>` subcommands, and work to do before the process exits.
@@ -280,8 +280,9 @@ index 0000000..529078f
 +
 +/// Called for every socket the core creates, after it exists and before its first bind,
 +/// connect or send. An error keeps the socket from being used, as a refused protection does.
-+/// `released` is called when the core gives up a socket before using it (a failed setup);
-+/// a socket that closes normally is not reported, so what `created` records must go away
++/// `released` is called when the core gives up a socket before using it (a failed setup) and
++/// when a listening socket ([`SocketRole::Listener`], held as a [`Registered`]) closes; any other
++/// socket that closes normally is not reported, so what `created` records for it must go away
 +/// with the socket by itself.
 +pub trait SocketHook: Send + Sync + 'static {
 +    fn created(&self, socket: RawSock, role: SocketRole) -> io::Result<SocketToken>;
@@ -343,18 +344,47 @@ index 0000000..529078f
 +    }
 +}
 +
-+/// [`socket_created`] for a socket the caller keeps either way when the hook accepts it.
++/// A socket the installed hook accepted, with the token `created` returned. Kept beside the
++/// socket for as long as the socket lives: dropping it hands the token to `released`.
++/// [`forget`](Registered::forget) drops the token unreported, for a socket whose record goes
++/// away with it. Without a hook it holds nothing.
++#[must_use = "dropping it reports the socket released"]
++#[derive(Debug, Default)]
++pub struct Registered(Option<SocketToken>);
++
++impl Registered {
++    /// Nothing registered.
++    pub fn none() -> Self {
++        Registered(None)
++    }
++
++    /// Lets the token go without reporting the socket released.
++    pub fn forget(mut self) {
++        self.0 = None;
++    }
++}
++
++impl Drop for Registered {
++    fn drop(&mut self) {
++        socket_released(self.0.take());
++    }
++}
++
++/// [`socket_created`], the token kept in a [`Registered`].
 +#[cfg(unix)]
-+pub fn register_socket(socket: &impl std::os::fd::AsRawFd, role: SocketRole) -> io::Result<()> {
-+    socket_created(RawSock::from(socket.as_raw_fd()), role).map(drop)
++pub fn register_socket(
++    socket: &impl std::os::fd::AsRawFd,
++    role: SocketRole,
++) -> io::Result<Registered> {
++    socket_created(RawSock::from(socket.as_raw_fd()), role).map(Registered)
 +}
 +
 +#[cfg(windows)]
 +pub fn register_socket(
 +    socket: &impl std::os::windows::io::AsRawSocket,
 +    role: SocketRole,
-+) -> io::Result<()> {
-+    socket_created(socket.as_raw_socket() as RawSock, role).map(drop)
++) -> io::Result<Registered> {
++    socket_created(socket.as_raw_socket() as RawSock, role).map(Registered)
 +}
 +
 +pub fn socket_released(token: Option<SocketToken>) {
@@ -402,6 +432,8 @@ index 0000000..529078f
 +        assert!(diagnostics("anything").is_none());
 +        assert!(tool("anything").is_none());
 +        assert!(matches!(socket_created(-1, SocketRole::Outbound), Ok(None)));
++        drop(Registered::none());
++        Registered::default().forget();
 +        run_exit_hooks();
 +    }
 +}
