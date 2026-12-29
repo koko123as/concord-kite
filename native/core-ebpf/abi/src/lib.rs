@@ -9,8 +9,8 @@
 //! * [`abi`] – `native/abi.h` (cgroup data plane, shared metadata bits, LPM keys).
 //! * [`force`] – `native/force_intercept_policy.h` (force-intercept keys, port actions).
 //! * [`private_address`] – `native/private_address.h` (safety bypass, IPv6 token marker).
-//! Not yet ported (next commits): `tc`, `shared_network`, `icmp`, `private_lookup`, `map_count`,
-//! `self_bypass` / `process`, `maps`, `programs`, `asm`.
+//! * [`tc`], [`shared_network`], [`misc`] (`icmp`, `private_lookup`, `map_count`).
+//! Not yet ported (next commits): `self_bypass` / `process`, `maps`, `programs`, `asm`.
 //!
 //! * `tc` – `native/tc.bpf.c` + `native/tc_isolation.h` structs and constants.
 //! * `shared_network` – `native/shared_network.h`.
@@ -30,6 +30,10 @@
 pub mod abi;
 pub mod force;
 pub mod private_address;
+pub mod tc;
+pub mod shared_network;
+pub mod misc;
+pub use misc::{icmp, map_count, private_lookup};
 
 /// `AF_INET` (`AF_INET_VALUE` in the C sources).
 pub const AF_INET: u8 = 2;
