@@ -7,14 +7,19 @@
 //! * [`kernel_btf`] – the running kernel's BTF (`/sys/kernel/btf/vmlinux`): the struct offsets
 //!   and kfunc / iterator ids `core-ebpf-asm::map_count` is assembled from (what cilium/ebpf's
 //!   CO-RE and kfunc resolution give `map_count.go::readKernelMapCounts`);
+//! * [`plan`] – the capacity plans of the Go backends as [`Plan`]s;
+//! * [`load`] – the rewritten object into aya, with map replacements;
 //! * [`elf`], [`btf`], [`btf_ext`] – the object formats underneath.
 
 pub mod btf;
 pub mod btf_ext;
 pub mod elf;
 pub mod kernel_btf;
+pub mod load;
+pub mod plan;
 pub mod rewrite;
 
+pub use load::{load, LoadError, Replacement};
 pub use rewrite::{rewrite, MapOverride, Plan, ProgramSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

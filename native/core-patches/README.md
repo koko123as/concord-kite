@@ -53,9 +53,9 @@ Settled S0 decisions (Q1–Q12 "follow NetProxy", `docs/ebpf-config.md` §13) th
 
 | patch | upstream files | extension point |
 | --- | --- | --- |
-| `0001-ext-registry.patch` | `crates/common`: new `ext.rs` (+ `serde_json` dependency) | `install(Extensions)` once per process; `ListenerFactory` / `ListenerSpec` / `ParseEnv`, `ExtensionListener` (initialize / start / close), `ListenerDeps` (`FlowHandler`, `ListenerDns`, `EngineHooks`, routing mark), `EngineHooks` / `EngineEvent` / `RuleProviderView` / `RuleView`, `SocketHook` / `SocketRole`, `DiagnosticsHook`, `ToolCommand`, `on_exit` |
+| `0001-ext-registry.patch` | `crates/common`: new `ext.rs` (+ `serde_json` dependency) | `install(Extensions)` once per process; `ListenerFactory` / `ListenerSpec` / `ParseEnv`, `ExtensionListener` (initialize / start / close), `ListenerDeps` (`FlowHandler`, `ListenerDns`, `EngineHooks`, routing mark), `EngineHooks` / `EngineEvent` / `RuleProviderView` / `RuleView`, `SocketHook` (`created` / `released`, and `before_connect` / `redial_after` with no-op defaults) / `SocketRole`, `DiagnosticsHook`, `ToolCommand`, `on_exit` |
 | `0002-listener-factory-engine-hooks.patch` | `crates/config/src/listener/{mod,parse}.rs` (`ListenerKind::Extension`, `parse_listener` asks the factory before `unsupport proxy type`, `from_general_with` / `read_with` carry `ParseEnv`), `crates/config/src/profile.rs` (fake-ip ranges, rule-provider names), `crates/engine/src/ext.rs` (new: `Hooks`, event bus, `ExtensionListeners`), `inbounds.rs`, `engine/listeners.rs` (`ListenerSet::hand_over` reconciles them, `stop` closes them first), `engine/reconcile.rs`, `engine.rs` (`Arc::new_cyclic`, `reset_network` → network change), `engine/install.rs` (`Reloaded` after `settle`), `engine/update.rs` (`ModeChanged`), `engine/views.rs` (`RuleStatusChanged`), `resources/rule_providers.rs` (`RuleProviderUpdated`), `crates/rules/src/ruleset/mod.rs` (`RuleSet::destination_ranges`) | listener factory, engine hooks, listener-level `dns-hijack` (tun's `DnsMatcher` + `tunnel.live_dns()`) |
-| `0003-socket-hook.patch` | `crates/net/src/sockets.rs` (`Sockets::route`: every outbound / UDP / listener / ICMP / foreign socket, released when routing it fails), `crates/inbound/src/{bind,listeners,socks_udp}.rs`, `crates/platform/src/{tproxy_udp,listen}.rs`, `crates/engine/src/dns_server.rs`, `crates/tun/src/redirect/{listener,runtime}.rs`, `crates/controller/src/lib.rs` | socket registration; listening sockets keep their `Registered` beside them (`Port`, `DedicatedRelay`, `DnsServer`, `AutoRedirect`, the controller's serve loop) and report it released when they close |
+| `0003-socket-hook.patch` | `crates/net/src/sockets.rs` (`Sockets::route`: every outbound / UDP / listener / ICMP / foreign socket, released when routing it fails; `listen_tcp` keeps its registration through `route_kept`), `crates/common/src/outbound.rs` (`SocketFactory::listen_tcp` returns `(TcpListener, ext::Registered)`), `crates/proxy/src/easytier/{underlay,sockets,host}.rs` (EasyTier's `Listener` holds it) and their tests, `crates/inbound/src/{bind,listeners,socks_udp}.rs`, `crates/platform/src/{tproxy_udp,listen}.rs`, `crates/engine/src/dns_server.rs`, `crates/tun/src/redirect/{listener,runtime}.rs`, `crates/controller/src/lib.rs` | socket registration; listening sockets keep their `Registered` beside them (`Port`, `DedicatedRelay`, `DnsServer`, `AutoRedirect`, the controller's serve loop, EasyTier's node `Listener`) and report it released when they close; outbound TCP: `Sockets::open_tcp` calls `before_connect` once the socket is routed, `connect_tcp` / `connect_endpoint` redial while `redial_after` asks, `CONNECT_RETRIES` (3) times then once more (sing-box `common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry`) |
 | `0004-controller-diagnostics.patch` | `crates/controller/src/routes.rs` | optional `GET /<route>` (decision 2026-12-30: diagnostics go through `concord tools ebpf status`) |
 | `0005-desktop-tools-install.patch` | `Cargo.toml` (`exclude` += `kite`), `Cargo.lock`, `bins/desktop/{Cargo.toml,src/main.rs,src/extensions.rs,src/standalone.rs}` | install from feature `ebpf` (`kite/core-ebpf/ext`); `concord tools <name> …` (before `run`, refused when setuid like `run` / `-t`); exit hooks after `standalone::run` shut down |
 
@@ -66,7 +66,9 @@ the S0 draft: the raw listener is the
 `FlowHandler` instead of a new `InboundSink` / `PacketConn`; extension listeners are reconciled by the
 engine's `ListenerSet`, not inside `concord_inbound::Listeners::reconcile_with` (they bind no core
 socket); the mode type is upstream's `TunnelMode` mapped to `ext::Mode`; `RuleView` has no children /
-params; socket roles are `Outbound / Dns / Listener / TransparentReply / Icmp`.
+params; socket roles are `Outbound / Listener / TransparentReply / Icmp` (the draft's `Dns` was removed
+2026-12-30: sing-box dials DNS upstreams with its ordinary dialer and sing-ebpf `SocketRegistry` has no
+roles, so DNS upstream and NTP sockets are `Outbound`).
 
 TODO:
 - `cargo test -p concord-common -p concord-config -p concord-engine` of the prepared tree (the build
@@ -78,11 +80,30 @@ TODO:
 - `register_socket` returns `Registered` (decided 2026-12-30): a listening socket reports `released` when
   it closes (its holder drops the guard; the release can come a little before the descriptor is closed
   by a serving task that is still winding down). Other sockets that close normally are not reported
-  (`TransparentReply` calls `Registered::forget`; `Sockets::route` drops the token once routed, also for
-  `listen_tcp`, which has no caller outside tests); the extension's record for them must die with the
+  (`TransparentReply` calls `Registered::forget`; `Sockets::route` drops the token once routed);
+  `Sockets::listen_tcp` (EasyTier's direct / manual-connect listeners) keeps its `Registered` too
+  (decided 2026-12-30, plan A of docs/next-gaps/02); the extension's record for them must die with the
   socket (e.g. a `BPF_MAP_TYPE_SK_STORAGE` entry). DNS upstream sockets come through
-  `Sockets::route` as `Outbound` (no separate `Dns` role yet); the controller listener is registered
+  `Sockets::route` as `Outbound`, as upstream's do; the controller listener is registered
   after tokio binds it.
+- `EngineHooks::need_find_process` under `find-process-mode: strict` is
+  `RouteProgram::demands().process` of the runtime in force (decided 2026-12-30, gap 3 of
+  docs/next-gaps/02; sing-box `route/router.go::NeedFindProcess`): process conditions inside
+  logical rules, sub-rules and the rule sets the rules use (their current contents) count. A rule
+  disabled at run time still counts (more lookups, none missed). Its engine-level tests (classical
+  rule set with `PROCESS-NAME` → true, `AND` with `PROCESS-NAME` → true, only `DOMAIN-SUFFIX` → false,
+  rule set updated without process lines → false) need the engine's test harness
+  (`crate::engine::tests::running`, private to `engine`), so they wait for the core unit-test job.
+- Tests touched by removing `SocketRole::Dns` (principle 2: upstream has no such role): the second
+  `created` of `native/core-ebpf/selfbypass/src/tests.rs::hook_roundtrip` passed `Dns` and now passes
+  `Outbound` (same assertion: the hook ignores the role); no core test used `Dns`. No test was deleted.
+- Outbound port reservation (decided 2026-12-30, docs/next-gaps/01: NetProxy's bundled reF1nd
+  sing-box runs it under local `socket_assign`): the hook binds the source port in `before_connect`
+  (`native/core-ebpf/selfbypass/src/outbound_port.rs`, from sing-box
+  `common/dialer/ebpf_outbound_port_linux.go`) and asks for a redial on `EADDRNOTAVAIL`. concord's
+  `SockOpts` has no bind address, `IP_BIND_ADDRESS_NO_PORT` or netns, so upstream's three exclusions
+  never apply; only TCP is offered. As upstream, a TFO connection whose first write fails with
+  `EADDRNOTAVAIL` is not redialed (the handshake is deferred past `connect_endpoint`).
 - In a full apply the extension listener starts before the new config's rule providers are in force;
   it gets `Reloaded` once they are and `RuleProviderUpdated` after each load.
 - `RuleProviderView::destination_cidrs` reads `ipcidr` sets and the bare ranges of mixed lists only;

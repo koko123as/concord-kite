@@ -720,6 +720,36 @@ fn parse_flow(
     PARSE_PASS
 }
 
+/// [`parse_flow`] results for the local / shared classifiers.
+#[repr(C)]
+struct ParsedFlow {
+    key: TcAssignKey,
+    source_mac: [u8; 6],
+    flags: u8,
+}
+
+const PARSE_ETHERNET: u32 = 1;
+const PARSE_PULL: u32 = 2;
+
+/// [`parse_flow`] out of line for the local / shared classifiers (divergence from tc.bpf.c,
+/// where parse_flow is INLINE): inlined, its scratch sits in the frame that also calls the
+/// NOINLINE prepare_isolated, and the aya build's combined stack (240 + 304 = 544 bytes)
+/// exceeds the verifier's 512. BPF calls take at most five arguments, hence the struct and
+/// the packed mode bits.
+#[inline(never)]
+fn parse_flow_isolated(skb: Skb, control: &TcControl, ipv6_flag: u32, mode: u32, out: &mut ParsedFlow) -> i32 {
+    parse_flow(
+        skb,
+        control,
+        ipv6_flag,
+        mode & PARSE_ETHERNET != 0,
+        mode & PARSE_PULL != 0,
+        &mut out.key,
+        &mut out.source_mac,
+        Some(&mut out.flags),
+    )
+}
+
 /// tc.bpf.c::parse_pass
 #[inline(always)]
 fn parse_pass(parsed: i32, fragment_stat: u32) -> i32 {
@@ -1433,12 +1463,11 @@ fn local_egress_mark(skb: Skb, ethernet: bool, track_process: bool) -> i32 {
             index += 1;
         }
     }
-    let mut key = empty_key();
-    let mut source_mac = [0u8; 6];
-    let mut flags = 0u8;
+    let mut p = ParsedFlow { key: empty_key(), source_mac: [0u8; 6], flags: 0 };
     // Parse before the socket-metadata lookup; fragments are still counted only after the
     // self-bypass check.
-    let parsed = parse_flow(skb, control, F::LOCAL_IPV6, ethernet, false, &mut key, &mut source_mac, Some(&mut flags));
+    let parsed = parse_flow_isolated(skb, control, F::LOCAL_IPV6, if ethernet { PARSE_ETHERNET } else { 0 }, &mut p);
+    let ParsedFlow { key, source_mac: _, flags } = p;
     if parsed == PARSE_PASS {
         return TC_ACT_UNSPEC;
     }
@@ -1492,10 +1521,10 @@ fn shared_isolated(skb: Skb, ethernet: bool, peer: bool, udp_peer_only: bool) ->
     if control.enabled == 0 || control.delivery_ifindex == 0 {
         return TC_ACT_UNSPEC;
     }
-    let mut key = empty_key();
-    let mut source_mac = [0u8; 6];
-    let mut flags = 0u8;
-    let parsed = parse_flow(skb, control, F::SHARED_IPV6, ethernet, true, &mut key, &mut source_mac, Some(&mut flags));
+    let mut p = ParsedFlow { key: empty_key(), source_mac: [0u8; 6], flags: 0 };
+    let mode = PARSE_PULL | if ethernet { PARSE_ETHERNET } else { 0 };
+    let parsed = parse_flow_isolated(skb, control, F::SHARED_IPV6, mode, &mut p);
+    let ParsedFlow { key, source_mac, flags } = p;
     if parsed != PARSE_FLOW {
         return parse_pass(parsed, S::SHARED_FRAGMENT_PASS);
     }

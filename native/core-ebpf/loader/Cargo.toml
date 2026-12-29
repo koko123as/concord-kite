@@ -10,12 +10,13 @@ publish = false
 name = "core_ebpf_loader"
 
 [dependencies]
+# load: the rewritten object goes to aya (map replacements through temporary pins).
+aya = { version = "0.16", default-features = false }
 core-ebpf-asm = { path = "../asm" }
 
 [dev-dependencies]
 # Parses the rewritten fixtures the way the loader will (program/map names, map definitions,
 # relocations, func_info / line_info).
 aya-obj = "0.6"
-aya = { version = "0.16", default-features = false }
 libc = "0.2"
 core-ebpf-abi = { path = "../abi" }

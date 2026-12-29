@@ -86,13 +86,13 @@ fn unidentified_winner_skips_cleanup() {
 #[test]
 fn hook_roundtrip() {
     let (b, set) = sb();
-    let h = SelfBypassHook(b.clone());
+    let h = SelfBypassHook::new(b.clone());
     let t = h.created(7, SocketRole::Outbound).unwrap();
     assert_eq!(t, SocketToken(1007));
     h.released(t);
     assert!(set.lock().unwrap().is_empty());
     b.set_lifecycle(LIFECYCLE_CONFIGURED | LIFECYCLE_REGISTRATION);
-    let t = h.created(8, SocketRole::Dns).unwrap();
+    let t = h.created(8, SocketRole::Outbound).unwrap();
     assert_eq!(t, SocketToken(0));
     assert!(set.lock().unwrap().contains(&1008));
 }

@@ -83,7 +83,7 @@ pub const MAPS: &[MapSpec] = &[
     m("tc_udp_lookup", "sb_tc_udplook", Some(Hash), None, NP),
     m("tc_assignment_claim", "sb_tc_claim", Some(Hash), None, NP),
     m("tc_stats", "sb_tc_stats", Some(PerCpuArray), None, 0),
-    m("tc_uid_policy", "sb_tc_uid", Some(LpmTrie), None, 0),
+    m("tc_uid_policy", "sb_tc_uid", Some(LpmTrie), None, NP),
     m("tc_local_bypass_ipv4", "sb_tc_lbypass4", Some(LpmTrie), None, NP),
     m("tc_local_bypass_ipv6", "sb_tc_lbypass6", Some(LpmTrie), None, NP),
     m("tc_shared_bypass_ipv4", "sb_tc_sbypass4", Some(LpmTrie), None, NP),
