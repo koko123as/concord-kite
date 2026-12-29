@@ -420,6 +420,9 @@ impl CnState {
             Ok(()) => (String::new(), 0, String::new()),
             Err(r) => (r.to_string(), r.index(), r.rule().to_string()),
         };
+        // loose mode is active whatever the gate says: its reason is what strict mode would hit,
+        // not "国内直连不开启" next to `"active":true`
+        let reason = if self.mode == CnMode::Loose && !reason.is_empty() { loose_reason(&reason) } else { reason };
         let warnings: Vec<String> = self.warnings.iter().map(|w| json_str(w)).collect();
         format!(
             "{{\"enabled\":{},\"mode\":{},\"active\":{},\"gateOk\":{},\"reason\":{},\"index\":{},\"rule\":{},\"warnings\":[{}]}}",
@@ -433,6 +436,13 @@ impl CnState {
             warnings.join(",")
         )
     }
+}
+
+/// A strict-gate reason worded for loose mode (which is on regardless).
+fn loose_reason(r: &str) -> String {
+    let r = r.trim_end_matches('。').trim_end();
+    let r = r.strip_suffix("，国内直连不开启").or_else(|| r.strip_suffix("国内直连不开启")).unwrap_or(r);
+    format!("宽松档已生效；严格档下：{}，不会开启", r.trim_end_matches('，'))
 }
 
 /// The `ebpf:` section's direct-cn fields for this state: `direct-cn: true` with the two list
@@ -780,5 +790,22 @@ mod tests {
         assert_eq!(j.get("warnings"), Some(&Value::Arr(Vec::new())));
         let strict = CnState { mode: CnMode::Strict, gate: Ok(()), warnings: Vec::new() };
         assert!(strict.to_json().contains("\"mode\":\"strict\""));
+    }
+
+    #[test]
+    fn loose_reason_does_not_say_off() {
+        let rules = ["DOMAIN,a.com,Proxy", "GEOIP,CN,DIRECT"];
+        let st = apply(&mut cfg(None, &rules, true), CnMode::Loose);
+        assert!(st.active());
+        let j = crate::json::parse(&st.to_json()).unwrap();
+        let r = j.get("reason").and_then(Value::as_str).unwrap().to_string();
+        assert!(!r.contains("不开启") && r.starts_with("宽松档已生效；严格档下：第 1 条规则"), "{r}");
+        assert_eq!(j.get("index"), Some(&Value::Num(1.0)));
+        // strict keeps the gate's own words
+        let st = apply(&mut cfg(None, &rules, true), CnMode::Strict);
+        let j = crate::json::parse(&st.to_json()).unwrap();
+        assert!(j.get("reason").and_then(Value::as_str).unwrap().contains("国内直连不开启"));
+        assert_eq!(loose_reason("x，国内直连不开启"), "宽松档已生效；严格档下：x，不会开启");
+        assert_eq!(loose_reason("y"), "宽松档已生效；严格档下：y，不会开启");
     }
 }
