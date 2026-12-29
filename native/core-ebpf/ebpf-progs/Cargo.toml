@@ -36,6 +36,10 @@ path = "src/lib.rs"
 name = "private_lookup"
 path = "src/bin/private_lookup.rs"
 
+[[bin]]
+name = "cgroup"
+path = "src/bin/cgroup.rs"
+
 [profile.dev]
 opt-level = 3
 debug = false
