@@ -16,7 +16,7 @@
 
 // pub mod action_policy;
 // pub mod android_uid;
-// pub mod config;
+pub mod config;
 pub mod duration;
 // pub mod inbound;
 pub mod options;
