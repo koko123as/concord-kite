@@ -3173,6 +3173,7 @@ out: EBPF_RULE_PREF=7990
 out: EBPF_TC_PRIO=1
 out: IPV6_TPROXY=0
 out: IPV6_FAKE=0
+out: EBPF_DIRECT_CN=0
 out: FAIL_MODE=open
 out: == per-app uids (2)
 out: == ip -6 rule
