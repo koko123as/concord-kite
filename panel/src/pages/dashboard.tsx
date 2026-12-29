@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { type ExitIp, getJson, post } from '../api';
+import { type ExitIp, type WifiDirectStatus, getJson, post } from '../api';
 import { setMode } from '../clash';
 import {
   orderedGroups,
@@ -266,10 +266,25 @@ function SpeedCard() {
 }
 
 // ---------------------------------------------------------------- outbound mode
+const MODE_NAMES: Record<string, string> = { rule: '规则', global: '全局', direct: '直连' };
+
+/** Where the mode came from, when Wi-Fi auto direct (status wifiDirect) set or paused it; '' else. */
+export function modeSource(mode: string, w: WifiDirectStatus | null | undefined): string {
+  if (!w) return '';
+  const on = w.ssid ? `Wi-Fi「${w.ssid}」` : '当前 Wi-Fi';
+  if (w.active && mode === 'direct') {
+    const back = w.prevMode || 'rule';
+    return `由 Wi-Fi 自动直连切换：${on}在名单里，离开后恢复「${MODE_NAMES[back] || back}」。在这里手动切换后，离开这个 Wi-Fi 前不再自动切换。`;
+  }
+  if (w.manual) return `已手动选择，Wi-Fi 自动直连在离开${on}前暂停。`;
+  return '';
+}
+
 function ModeCard() {
   const running = useRunning();
   const { mode: cur, error } = useMode();
   const mode = cur || 'rule';
+  const note = modeSource(mode, useStore((s) => s.status?.wifiDirect));
   const change = async (m: string) => {
     const prev = mode;
     setCoreModeLocal(m);
@@ -295,6 +310,12 @@ function ModeCard() {
           { value: 'direct', label: '直连', icon: 'direct' },
         ]}
       />
+      {running && note && (
+        <div class="mode-note">
+          <Icon name="globe" size={16} />
+          <span>{note}</span>
+        </div>
+      )}
       {running && error && (
         <div class="op-error" role="alert">
           <span>{error}</span>

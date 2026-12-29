@@ -677,6 +677,20 @@ def main():
         check(banner("已停止", 15000), "pause: retry works")
         page.locator(".power").click()
         check(banner("已启动", 15000), "core: started again")
+        # findings F2-5: the 出站模式 card says when the direct mode was set by Wi-Fi auto direct
+        # (status wifiDirect from run/wifi_direct.json) and when a manual choice paused it
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": True, "prevMode": "global", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        page.locator(".mode-card .seg", has_text="直连").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动直连").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names Wi-Fi auto direct as the source of direct (F2-5)")
+        shot("02d-mode-wifi-direct")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 10), "mode: no source note while the mode is not the automatic direct")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": False, "prevMode": "", "manual": True, "ssidFor": "家里", "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="已手动选择").count() > 0, 15), "mode: card says a manual choice paused Wi-Fi auto direct")
+        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no note without Wi-Fi auto direct")
         open_tool("模块日志")
         check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
         page.locator(".seg", has_text="核心").click()
