@@ -236,4 +236,54 @@ prog!("cgroup/sendmsg6_mapped_cookie", sb_ebpf_udp6_mapped_cookie, bpf_sock_addr
     Mode::Auto
 ));
 
+/// The `(network_order32(token) & ~host_mask) != prefix` test of recv/peer.
+#[inline(always)]
+fn ipv4_token(config: &CgroupControl, token: u32) -> bool {
+    (network_order32(token) & !config.redirect_ipv4_host_mask) == config.redirect_ipv4_prefix
+}
+
+#[inline(always)]
+fn ipv6_prefix_matches(config: &CgroupControl, address: &[u32; 4]) -> bool {
+    let p = config.redirect_ipv6_prefix;
+    let p0 = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
+    let p1 = u32::from_ne_bytes([p[4], p[5], p[6], p[7]]);
+    address[0] == p0 && address[1] == p1
+}
+
+/// cgroup.bpf.c::recv_v4
+#[inline(always)]
+fn recv_v4(raw: *mut bpf_sock_addr) -> i32 {
+    let ctx = SockAddr(raw);
+    let config = control();
+    if config.is_null() {
+        return 1;
+    }
+    let config = unsafe { &*config };
+    let destination = ctx.user_ip4();
+    if config.flags & F::IPV4 == 0 {
+        return 1;
+    }
+    if !ipv4_token(config, destination) {
+        return 1;
+    }
+    let key = ListenerKey {
+        family: AF_INET,
+        protocol: UDP,
+        listener_port: network_order16(ctx.user_port()),
+        token_addr: v4_addr(destination),
+    };
+    let original = cgroup_udp_redirect.lookup(&key);
+    if original.is_null() {
+        return 1;
+    }
+    let original = unsafe { &*original };
+    if original.family != AF_INET {
+        return 1;
+    }
+    ctx.set_user_ip4(u32::from_ne_bytes([original.addr[0], original.addr[1], original.addr[2], original.addr[3]]));
+    ctx.set_user_port(network_order16(original.port));
+    1
+}
+
+prog!("cgroup/recvmsg4", sb_ebpf_urcv4_c, bpf_sock_addr, |c| recv_v4(c));
 license!();
