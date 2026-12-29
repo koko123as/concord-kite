@@ -254,6 +254,30 @@ fn wifi_direct() {
         state(&d),
     );
 
+    // ---- findings F2-3: a name with spaces, written between single quotes in the setting
+    set_ini(&ini, "WIFI_DIRECT_SSIDS", "\"Home 家里 'My Cafe 5G'\"");
+    write(
+        t.join("wifi.dumpsys"),
+        "  mWifiInfo SSID: \"My Cafe 5G\", BSSID: aa:cc, Supplicant state: COMPLETED, RSSI: -55\n",
+    );
+    write(t.join("net"), "table 1020: wlan0#30[192.168.1.8]");
+    c.check(
+        wait_until(30, || state(&d).contains("\"ssid\":\"My Cafe 5G\"")),
+        "SSID with spaces read (My Cafe 5G)",
+        state(&d),
+    );
+    sleep(0.8);
+    c.check(
+        state(&d).contains("\"active\":true") && patches(&t, "rule") == 1,
+        "'My Cafe 5G' (quoted, with spaces) is on the list: still direct, nothing restored",
+        format!("{}\n{}", state(&d), read(t.join("ctl.log"))),
+    );
+    c.check(
+        state(&d).contains("\"list\":\"Home 家里 'My Cafe 5G'\""),
+        "state: the list as the setting writes it",
+        state(&d),
+    );
+
     // ---- the list emptied: the old mode back, the state forgotten
     set_ini(&ini, "WIFI_DIRECT_SSIDS", "\"\"");
     c.check(wait_until(30, || patches(&t, "rule") == 2), "list emptied: mode restored", read(t.join("ctl.log")));

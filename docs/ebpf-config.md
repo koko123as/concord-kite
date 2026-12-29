@@ -322,5 +322,9 @@ settings.ini `WIFI_DIRECT_SSIDS`, and puts the previous mode back when it leaves
 not touched: in `direct` mode the core still receives what the programs steer to it and dials it
 directly, and the CN direct tables keep sending mainland destinations direct, which matches
 `direct`. State and the reason a name could not be read are in `run/wifi_direct.json`, shown as
-`wifiDirect` by the panel's status API.
+`wifiDirect` by the panel's status API. Names are separated by spaces; a name with spaces in it
+goes between single quotes (`Home 'My Cafe 5G' 家里`; a quote opens a name only at the start of a
+word and closes it only before a space or the end, so `Bob's` needs none). The Wi-Fi name is read
+without the module's state lock (`cmd wifi status` / `dumpsys wifi` can take seconds); the lock
+is taken only to switch the mode.
 

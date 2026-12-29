@@ -493,6 +493,14 @@ def main():
         n0 = read(CALLS).count("service apply")
         text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 家里")
         check(read(CALLS).count("service apply") == n0, "wifi-direct: saving the list regenerates nothing")
+        # findings F2-3: a name with spaces between single quotes, its spaces kept as they are
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 'My  Cafe 5G' 家里")
+        row("Wi-Fi 名称").click()
+        page.locator(".dialog input, .dialog textarea").first.fill("Home 'My Cafe")
+        check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-direct: a quote left open is refused")
+        page.locator(".dialog .btn", has_text="取消").click()
+        idle()
+        check(ini("WIFI_DIRECT_SSIDS") == "Home 'My  Cafe 5G' 家里", "wifi-direct: refused value not saved")
         check(wait_for(lambda: page.locator(".row", has_text="已自动切到直连").locator("text=/家里/").count() > 0, 10), "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)")
         shot("15e-network-wifi-direct")
         with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:

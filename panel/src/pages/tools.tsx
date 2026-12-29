@@ -61,13 +61,14 @@ function Bool(props: { k: string; title: string; sub?: string; icon?: string; di
   return <SwitchItem icon={props.icon} title={props.title} subtitle={props.sub} value={b.value} onChange={b.set} disabled={!b.ready || saving || props.disabled} />;
 }
 
-function TextSetting(props: { k: string; title: string; icon?: string; sub?: string; hint?: string; validate?: (v: string) => string; mono?: boolean; multiline?: boolean }) {
+function TextSetting(props: { k: string; title: string; icon?: string; sub?: string; hint?: string; validate?: (v: string) => string; mono?: boolean; multiline?: boolean; keepSpaces?: boolean }) {
   const { get, save, s } = useSettings();
   const v = get(props.k);
   const edit = async () => {
     const n = await inputDialog({ title: props.title, label: props.k, value: v, hint: props.hint, validate: props.validate, mono: props.mono, multiline: props.multiline });
     if (n === undefined || n.trim() === v) return;
-    save(props.k, n.trim().replace(/\s+/g, ' '));
+    // keepSpaces: the spaces inside a quoted value are part of it (Wi-Fi names)
+    save(props.k, props.keepSpaces ? n.trim() : n.trim().replace(/\s+/g, ' '));
   };
   return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
 }
@@ -89,8 +90,41 @@ function IntSetting(props: { k: string; title: string; icon?: string; min: numbe
 }
 
 const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
-const ssids = (v: string) =>
-  /["`$\\]/.test(v) ? '不能有引号、反引号、$ 或反斜杠' : v.trim().split(/\s+/).some((x) => new TextEncoder().encode(x).length > 32) ? '每个名称最多 32 字节' : '';
+/** WIFI_DIRECT_SSIDS split into names, as concordd's wifidirect.rs parse_ssids: separated by
+ * spaces, a name with spaces between single quotes (a quote opens a name only at the start of a
+ * word and closes it only before a space or the end, so `Bob's` stays one word); null when a
+ * quote is left open. */
+function parseSsids(raw: string): string[] | null {
+  const out: string[] = [];
+  let i = 0;
+  const sp = (c: string | undefined) => c !== undefined && /\s/.test(c);
+  while (i < raw.length) {
+    if (sp(raw[i])) {
+      i++;
+      continue;
+    }
+    let name: string;
+    if (raw[i] === "'") {
+      let j = i + 1;
+      while (j < raw.length && !(raw[j] === "'" && (j + 1 === raw.length || sp(raw[j + 1])))) j++;
+      if (j >= raw.length) return null;
+      name = raw.slice(i + 1, j);
+      i = j + 1;
+    } else {
+      const s0 = i;
+      while (i < raw.length && !sp(raw[i])) i++;
+      name = raw.slice(s0, i);
+    }
+    if (name) out.push(name);
+  }
+  return out;
+}
+const ssids = (v: string) => {
+  if (/["`$\\]/.test(v)) return '不能有双引号、反引号、$ 或反斜杠';
+  const names = parseSsids(v);
+  if (!names) return "单引号没有闭合（含空格的名称写成 'My Wi-Fi'）";
+  return names.some((x) => new TextEncoder().encode(x).length > 32) ? '每个名称最多 32 字节' : '';
+};
 const ifaces = (v: string) => (/^[A-Za-z0-9+._ -]+$/.test(v) ? '' : '只能有字母、数字和 + . _ -');
 
 // ---------------------------------------------------------------- network (eBPF data plane)
@@ -117,7 +151,7 @@ function NetworkPage() {
       <CnDirectSection />
       <LocalPlaneSection />
       <Section title="Wi-Fi 自动直连" icon="globe" footer="连上名单里的 Wi-Fi 时核心切到直连模式，离开后恢复原来的模式；期间手动改过模式就不再自动切换，直到离开这个 Wi-Fi。Android 10 起未开启定位时系统可能隐藏 Wi-Fi 名称。">
-        <TextSetting k="WIFI_DIRECT_SSIDS" title="Wi-Fi 名称" hint="空格分隔，留空关闭；名称里不能有空格和引号" validate={ssids} />
+        <TextSetting k="WIFI_DIRECT_SSIDS" title="Wi-Fi 名称" hint="空格分隔，留空关闭；名称里有空格时用单引号括起来，例如 Home 'My Cafe 5G'" validate={ssids} keepSpaces />
         <WifiDirectState />
       </Section>
       <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">

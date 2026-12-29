@@ -66,20 +66,83 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The SSIDs of the setting (space separated, duplicates dropped, order kept).
+/// The setting split into names: separated by spaces; a name with spaces in it is written
+/// between single quotes (`Home 'My Cafe 5G' 家里`, findings F2-3). A quote opens a name only at
+/// the start of a word and closes it only before a space or the end, so an apostrophe inside a
+/// name (`Bob's`) is kept as it is and `'Bob's iPhone'` is one name. Err: a quote left open.
+/// (Empty names `''` are dropped.)
+pub fn parse_ssids(raw: &str) -> Result<Vec<String>, String> {
+    let c: Vec<char> = raw.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let name: String;
+        if c[i] == '\'' {
+            // quoted: up to a quote followed by a space or the end
+            let start = i + 1;
+            let mut j = start;
+            loop {
+                if j >= c.len() {
+                    return Err(c[i..].iter().collect());
+                }
+                if c[j] == '\'' && (j + 1 == c.len() || c[j + 1].is_whitespace()) {
+                    break;
+                }
+                j += 1;
+            }
+            name = c[start..j].iter().collect();
+            i = j + 1;
+        } else {
+            let start = i;
+            while i < c.len() && !c[i].is_whitespace() {
+                i += 1;
+            }
+            name = c[start..i].iter().collect();
+        }
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// The SSIDs of the setting (see `parse_ssids`; duplicates dropped, order kept). A quote left
+/// open (which `validate` refuses) takes the rest as one name.
 pub fn ssid_list(raw: &str) -> Vec<String> {
+    let names = parse_ssids(raw).unwrap_or_else(|open| {
+        let head = &raw[..raw.len() - open.len()];
+        let mut v = parse_ssids(head).unwrap_or_default();
+        let rest = open.trim_start_matches('\'');
+        if !rest.is_empty() {
+            v.push(rest.to_string());
+        }
+        v
+    });
     let mut v: Vec<String> = Vec::new();
-    for s in raw.split_whitespace() {
-        if !v.iter().any(|x| x == s) {
-            v.push(s.to_string());
+    for s in names {
+        if !v.contains(&s) {
+            v.push(s);
         }
     }
     v
 }
 
+/// The names written back the way the setting takes them (a name with a space quoted): one
+/// string that changes whenever the list does (the state file's `list`, the log).
+pub fn ssid_join(list: &[String]) -> String {
+    let q: Vec<String> =
+        list.iter().map(|s| if s.chars().any(char::is_whitespace) { format!("'{s}'") } else { s.clone() }).collect();
+    q.join(" ")
+}
+
 /// The setting's own check (settings.def kind `ssids`): it is written into settings.ini between
-/// double quotes, so no quote, backtick, `$`, backslash or control character; an SSID is at most
-/// 32 bytes.
+/// double quotes, so no double quote, backtick, `$`, backslash or control character; names are
+/// split by `parse_ssids` (a name with spaces between single quotes) and each is at most 32
+/// bytes.
 pub fn validate(k: &str, v: &str) -> Result<(), String> {
     if v.chars().any(|c| c.is_control() || "\"`$\\".contains(c)) {
         return Err(format!("{k} 含不允许的字符（引号、反引号、$、反斜杠或控制字符）"));
@@ -87,7 +150,9 @@ pub fn validate(k: &str, v: &str) -> Result<(), String> {
     if v.len() > 1024 {
         return Err(format!("{k} 太长（最多 1024 字节）"));
     }
-    if let Some(s) = v.split_whitespace().find(|s| s.len() > 32) {
+    let names =
+        parse_ssids(v).map_err(|open| format!("{k} 里的单引号没有闭合：{open}（含空格的名称写成 'My Wi-Fi'）"))?;
+    if let Some(s) = names.iter().find(|s| s.len() > 32) {
         return Err(format!("{k} 里的「{s}」超过 32 字节，不是有效的 Wi-Fi 名称"));
     }
     Ok(())
@@ -552,7 +617,7 @@ pub fn tick(p: &Paths, core: &Core) {
     let stp = stamp(p);
     let Some(mode) = core_mode(p, &ini) else { return };
     let net = core.default_network();
-    let want = list.join(" ");
+    let want = ssid_join(&list);
     let t = now();
     let fresh = st.checked == 0
         || net != st.net
@@ -891,6 +956,41 @@ mod tests {
         assert!(validate("K", "a\tb").is_err());
         assert!(validate("K", &"x".repeat(33)).is_err());
         assert!(validate("K", &"x".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn names_with_spaces() {
+        // findings F2-3: a name with spaces between single quotes
+        assert_eq!(ssid_list("Home 'My Cafe 5G' 家里"), l(&["Home", "My Cafe 5G", "家里"]));
+        assert_eq!(ssid_list("'Home'"), l(&["Home"]));
+        assert_eq!(ssid_list("  'a  b'   'a  b' c"), l(&["a  b", "c"]));
+        // an apostrophe inside a name is kept; quoted, a name may hold one too
+        assert_eq!(ssid_list("Bob's 'Bob's iPhone'"), l(&["Bob's", "Bob's iPhone"]));
+        assert_eq!(ssid_list("it's"), l(&["it's"]));
+        // a quote closes only before a space or the end
+        assert_eq!(ssid_list("'x'y z'"), l(&["x'y z"]));
+        // empty quotes dropped
+        assert_eq!(ssid_list("'' Home"), l(&["Home"]));
+        // a quote left open: refused by validate, read as the rest
+        assert!(parse_ssids("Home 'My Cafe").is_err());
+        assert_eq!(ssid_list("Home 'My Cafe"), l(&["Home", "My Cafe"]));
+        assert!(validate("K", "Home 'My Cafe").is_err());
+        assert!(validate("K", "Home 'My Cafe 5G' 家里").is_ok());
+        assert!(validate("K", "Bob's 'Bob's iPhone'").is_ok());
+        // 32 bytes counts the name, not the quotes or the words
+        assert!(validate("K", &format!("'{} {}'", "x".repeat(15), "y".repeat(16))).is_ok());
+        assert!(validate("K", &format!("'{} {}'", "x".repeat(16), "y".repeat(16))).is_err());
+        // written back the same way
+        let v = l(&["Home", "My Cafe 5G", "家里"]);
+        assert_eq!(ssid_join(&v), "Home 'My Cafe 5G' 家里");
+        assert_eq!(ssid_list(&ssid_join(&v)), v);
+        // a list that differs only in where the spaces split is another list
+        assert_ne!(ssid_join(&l(&["a b"])), ssid_join(&l(&["a", "b"])));
+        // a Wi-Fi with spaces in its name matches
+        let list = ssid_list("'My Cafe 5G'");
+        let (set, st) = decide(&State::default(), &list, &on("My Cafe 5G"), "rule", "s");
+        assert_eq!(set.as_deref(), Some("direct"));
+        assert_eq!(st.ssid_for, "My Cafe 5G");
     }
 
     #[test]
