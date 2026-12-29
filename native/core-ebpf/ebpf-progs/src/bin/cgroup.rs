@@ -1301,5 +1301,55 @@ fn peer_v4(raw: *mut bpf_sock_addr) -> i32 {
     1
 }
 
+/// cgroup.bpf.c::peer_v6
+#[inline(always)]
+fn peer_v6(raw: *mut bpf_sock_addr, enable_native_ipv6: bool) -> i32 {
+    let ctx = SockAddr(raw);
+    let config = control();
+    if config.is_null() {
+        return 1;
+    }
+    let config = unsafe { &*config };
+    if network_order16(ctx.user_port()) != config.listener_port {
+        return 1;
+    }
+    let address = ctx.user_ip6();
+    if ipv4_mapped(&address) {
+        if config.flags & F::IPV4 == 0 {
+            return 1;
+        }
+        if !ipv4_token(config, address[3]) {
+            return 1;
+        }
+        let peer = redirected_peer(ctx, AF_INET);
+        if peer.is_null() {
+            return 1;
+        }
+        let peer = unsafe { &*peer };
+        let a = u32::from_ne_bytes([peer.addr[0], peer.addr[1], peer.addr[2], peer.addr[3]]);
+        ctx.set_user_ip6(&[0, 0, IPV4_MAPPED_WORD, a]);
+        ctx.set_user_port(network_order16(peer.port));
+        return 1;
+    }
+    if !enable_native_ipv6 {
+        return 1;
+    }
+    if config.flags & F::IPV6 == 0 {
+        return 1;
+    }
+    if !ipv6_prefix_matches(config, &address) {
+        return 1;
+    }
+    let peer = redirected_peer(ctx, AF_INET6);
+    if peer.is_null() {
+        return 1;
+    }
+    let peer = unsafe { &*peer };
+    ctx.set_user_ip6(&bytes_to_words(&peer.addr));
+    ctx.set_user_port(network_order16(peer.port));
+    1
+}
+
 prog!("cgroup/getpeername4", sb_ebpf_peer4_c, bpf_sock_addr, |c| peer_v4(c));
+prog!("cgroup/getpeername6", sb_ebpf_peer6_c, bpf_sock_addr, |c| peer_v6(c, true));
 license!();
