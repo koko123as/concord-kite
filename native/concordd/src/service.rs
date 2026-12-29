@@ -614,7 +614,23 @@ impl<'a> Svc<'a> {
                 self.say(&format!("REJECTED {msg}"));
                 2
             }
+            Some((code, body)) if code != 401 => {
+                // the controller answered but did not take it (404, 5xx ...): a restart would
+                // start the core on a profile nobody checked; keep the running one
+                let body = body.trim_end_matches('\n').to_string();
+                let mut msg = redact(&message_of(&body), &self.tok);
+                if msg.is_empty() {
+                    msg = redact(&body, &self.tok).chars().take(300).collect();
+                }
+                let _ = fs::remove_file(&next);
+                let line = if msg.is_empty() { format!("HTTP {code}") } else { format!("HTTP {code} {msg}") };
+                let _ = fs::write(self.errf(), format!("{line}\n"));
+                self.log(&format!("controller did not take the profile ({line}), kept the running one"));
+                self.say(&format!("REJECTED {line}"));
+                2
+            }
             other => {
+                // no answer, or 401 (the token the core has is not ours): restart it
                 let code = other.map(|(c, _)| c.to_string()).unwrap_or_else(|| "no answer".into());
                 self.log(&format!("controller did not take the profile ({code}), restarting the core"));
                 let _ = fs::rename(&next, self.genf());

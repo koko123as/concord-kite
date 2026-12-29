@@ -454,6 +454,16 @@ fn service() {
     );
     rm(&ej);
     rm(&ea);
+    // a controller error other than 401 (F1-2): REJECTED with the code, the running profile and
+    // core kept (no restart)
+    let pid0 = read(d.join("run/concord.pid"));
+    write(&ctlq, "500\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("REJECTED HTTP 500") && read(d.join("run/concord.pid")) == pid0 && s.core_up(),
+        "apply: controller 500 is REJECTED, core not restarted",
+        format!("apply (controller 500): rc {} {}", o.rc, o.both()),
+    );
     s.setenv("CONCORD_EBPF_RELOAD_WAIT", None);
     s.setenv("CONCORD_EBPF_WAIT", None);
     rm(s.t.join("ctl.log"));
