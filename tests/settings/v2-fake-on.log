@@ -44,5 +44,6 @@ GEO_AUTO_UPDATE added
 GEO_UPDATE_HOURS added
 UPDATE_VIA_CORE added
 REV_KEEP added
+EBPF_LOCAL_PLANE added
 schema 2 -> 4
 rc=0

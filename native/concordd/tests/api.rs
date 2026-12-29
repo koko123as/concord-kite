@@ -347,8 +347,11 @@ esac
     // keys concordd added after the shell CGI the goldens were recorded with (additions only):
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
-    let new_keys =
-        if server == "cgi" { "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN" } else { "configAt" };
+    let new_keys = if server == "cgi" {
+        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,EBPF_LOCAL_PLANE"
+    } else {
+        "configAt"
+    };
     let mut a = Api {
         t: t.clone(),
         port,

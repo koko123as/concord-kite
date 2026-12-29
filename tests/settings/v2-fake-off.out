@@ -155,3 +155,10 @@ UPDATE_VIA_CORE=0
 
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP=10
+
+# experimental (R3-5): how the eBPF data plane takes the phone's own traffic. tc = per packet at
+# the uplinks (default); cgroup = cgroup v2 socket hooks decide at connect() / sendmsg() with the
+# same per-app list, direct lists and DNS rule, the uplinks only move what they chose. Needs Linux
+# 5.7+ and cgroup v2: without them the data plane does not start (no fallback to tc). Hotspot / USB
+# tethering clients always go through tc.
+EBPF_LOCAL_PLANE="tc"
