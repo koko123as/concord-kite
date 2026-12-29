@@ -10,7 +10,8 @@
 //! Modules: [`self_bypass`] (the full `SelfBypass`: map / storage lifecycle, cgroup hook
 //! selection and fallback, diagnostics), [`process_tracker`], [`selection`] (backend selection
 //! model), [`kernel`] (the `bpf(2)` traits), [`memory`] (in-memory kernel), [`procfs`] (real
-//! `/proc` and `SO_COOKIE`), [`direct`], [`cgroup_mark`], [`error`].
+//! `/proc` and `SO_COOKIE`), [`direct`], [`cgroup_mark`], [`error`], [`asm`] (instruction builder)
+//! and [`programs`] (the hand-assembled cgroup programs).
 
 use std::collections::HashSet;
 use std::io;
@@ -190,6 +191,7 @@ impl SelfBypassMode {
         matches!(self, Self::CgroupSocket | Self::CgroupSocketAddr | Self::CgroupSocketAddrRelease | Self::DirectTgid)
     }
 }
+pub mod asm;
 pub mod cgroup_mark;
 #[cfg(test)]
 mod cgroup_mark_tests;
