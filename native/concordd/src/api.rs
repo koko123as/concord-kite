@@ -321,7 +321,7 @@ fn status(c: &Ctx) -> R {
             json_str(&ver),
             json_str(&dpa),
             json_str(&ign),
-            c.ini.num("CONTROLLER_PORT", 9090),
+            c.ini.controller_port(),
             json_str(&cur),
             json_str(&name),
             json_str(&mode),

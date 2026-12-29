@@ -221,7 +221,7 @@ impl<'a> Svc<'a> {
 
     /// one request to the core's controller (lib.sh api): (status, body) when it answered
     fn api(&self, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
-        let port = self.port("CONTROLLER_PORT", 9090) as u16;
+        let port = self.ini.controller_port();
         let max = std::env::var("API_MAX_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
         clash(port, &self.tok, method, path, body, Duration::from_secs(max))
     }
@@ -316,7 +316,7 @@ impl<'a> Svc<'a> {
         }
         std::thread::sleep(Duration::from_millis(500));
         let (dns, tp, ctl) =
-            (self.port("DNS_PORT", 1153), self.port("TPROXY_PORT", 7893), self.port("CONTROLLER_PORT", 9090));
+            (self.port("DNS_PORT", 1153), self.port("TPROXY_PORT", 7893), self.ini.controller_port() as u64);
         for prt in [dns, tp, ctl] {
             if port_listening(prt) || udp_bound(prt) {
                 self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));

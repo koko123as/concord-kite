@@ -644,7 +644,7 @@ impl Eb {
     // ------------------------------------------------------------------ the core
     /// `GET /ebpf` on the core's controller (CONTROLLER_PORT, the panel token as its secret)
     pub fn core(&self) -> Core {
-        let port: u16 = self.d("CONTROLLER_PORT", "9090").trim().parse().unwrap_or(9090);
+        let port = self.ini.controller_port();
         let tok = read_text(&self.p.token).map(|t| t.replace(['\r', '\n'], "")).unwrap_or_default();
         Core::from_answer(crate::service::clash(port, &tok, "GET", "/ebpf", "", Duration::from_secs(3)))
     }

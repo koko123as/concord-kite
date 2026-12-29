@@ -574,7 +574,7 @@ pub fn mark_reload(p: &Paths) {
 }
 
 fn ctl(p: &Paths, ini: &Ini) -> (u16, String) {
-    let port = ini.num("CONTROLLER_PORT", 9090).min(65535) as u16;
+    let port = ini.controller_port();
     let tok = read_text(&p.token).map(|t| t.replace(['\r', '\n'], "")).unwrap_or_default();
     (port, tok)
 }
