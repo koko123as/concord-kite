@@ -41,9 +41,9 @@ out: usage: concordd service rules up|down
 == rules: no command (exit 1)
 out: usage: concordd service rules up|down
 == ebpf: bad command (only status / diag left) (exit 1)
-out: usage: concordd ebpf status|diag
+out: usage: concordd ebpf status|diag|probe [--json]
 == ebpf: no command (exit 1)
-out: usage: concordd ebpf status|diag
+out: usage: concordd ebpf status|diag|probe [--json]
 == status (core not answering) (exit 0)
 out: dataplane: ebpf in the core (helper rules: none)
 out: core: 核心的控制接口没有响应（核心没有运行）
