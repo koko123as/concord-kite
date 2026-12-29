@@ -17,14 +17,22 @@
 pub mod action_policy;
 pub mod android_uid;
 pub mod config;
+pub mod diagnostic;
+pub mod diagnostics_render;
 pub mod duration;
+pub mod events;
 pub mod factory;
 pub mod inbound;
+pub mod kernel_probe;
 pub mod options;
 pub mod policy;
 pub mod pre_match;
 pub mod prefix;
 pub mod redirect;
+pub mod runtime_diagnostics;
+pub mod tc_cleanup;
+pub mod tools;
+pub mod warning_limiter;
 
 pub use prefix::Prefix;
 

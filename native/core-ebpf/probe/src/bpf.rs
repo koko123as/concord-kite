@@ -1,0 +1,314 @@
+//! Raw `bpf(2)` feature probes, the way cilium/ebpf's `features` package does them.
+//!
+//! Ported from cilium/ebpf (the library sing-ebpf @ c897f17c110c probes with)
+//! `features/map.go::{HaveMapType, createMapTypeAttr}`, `features/prog.go::{HaveProgramType,
+//! HaveProgramHelper, createProgLoadAttr}` and sing-ebpf `internal/core/kernel_compat.go::
+//! probeLPMTrieUpdate`. Every object is closed before returning; nothing is attached.
+
+use core_ebpf_config::kernel_probe::{BpfHelper, BpfMapType, BpfProgramType, ProbeError, ProbeErrorKind};
+use std::os::fd::{FromRawFd, OwnedFd};
+
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+const BPF_PROG_LOAD: libc::c_long = 5;
+
+const BPF_F_NO_PREALLOC: u32 = 1;
+
+// uapi/linux/bpf.h
+const BPF_MAP_TYPE_HASH: u32 = 1;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
+const BPF_MAP_TYPE_SOCKMAP: u32 = 15;
+
+const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+const BPF_PROG_TYPE_CGROUP_SOCK: u32 = 9;
+const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
+const BPF_PROG_TYPE_SK_LOOKUP: u32 = 30;
+
+const BPF_CGROUP_INET4_CONNECT: u32 = 10;
+const BPF_SK_LOOKUP: u32 = 36;
+
+/// The size of `union bpf_attr` passed; larger than every field used, zero-filled.
+const ATTR_SIZE: usize = 128;
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Go `unix.Errno.Error()` text for the errnos the probe meets.
+pub fn errno_text(e: i32) -> String {
+    match e {
+        libc::EPERM => "operation not permitted".into(),
+        libc::ENOENT => "no such file or directory".into(),
+        libc::ESRCH => "no such process".into(),
+        libc::E2BIG => "argument list too long".into(),
+        libc::EACCES => "permission denied".into(),
+        libc::EFAULT => "bad address".into(),
+        libc::EBUSY => "device or resource busy".into(),
+        libc::ENODEV => "no such device".into(),
+        libc::EINVAL => "invalid argument".into(),
+        libc::ENOMEM => "cannot allocate memory".into(),
+        libc::ENOSYS => "function not implemented".into(),
+        libc::ENOPROTOOPT => "protocol not available".into(),
+        libc::EOPNOTSUPP => "operation not supported".into(),
+        524 => "unknown error 524".into(),
+        other => std::io::Error::from_raw_os_error(other).to_string(),
+    }
+}
+
+/// A raw errno as a probe error, with `context: <errno text>`.
+pub fn errno_error(context: &str, e: i32) -> ProbeError {
+    ProbeError::errno(e, format!("{context}: {}", errno_text(e)))
+}
+
+fn not_supported(what: &str) -> ProbeError {
+    // cilium internal.ErrNotSupported wrapped by the feature name
+    ProbeError::new(ProbeErrorKind::NotSupported, format!("{what}: not supported"))
+}
+
+fn sys_bpf(cmd: libc::c_long, attr: &mut [u8; ATTR_SIZE]) -> Result<i64, i32> {
+    // SAFETY: attr is a valid, writable buffer of ATTR_SIZE bytes for the kernel to read.
+    let r = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_mut_ptr(), ATTR_SIZE as libc::c_uint) };
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok(r as i64)
+    }
+}
+
+fn put_u32(attr: &mut [u8; ATTR_SIZE], off: usize, v: u32) {
+    attr[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+}
+fn put_u64(attr: &mut [u8; ATTR_SIZE], off: usize, v: u64) {
+    attr[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+}
+
+/// BPF_MAP_CREATE: (map_type, key_size, value_size, max_entries, map_flags).
+pub fn map_create(map_type: u32, key: u32, value: u32, max: u32, flags: u32) -> Result<OwnedFd, i32> {
+    let mut attr = [0u8; ATTR_SIZE];
+    put_u32(&mut attr, 0, map_type);
+    put_u32(&mut attr, 4, key);
+    put_u32(&mut attr, 8, value);
+    put_u32(&mut attr, 12, max);
+    put_u32(&mut attr, 16, flags);
+    let fd = sys_bpf(BPF_MAP_CREATE, &mut attr)?;
+    // SAFETY: the kernel returned a new file descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// BPF_MAP_UPDATE_ELEM with BPF_ANY.
+pub fn map_update(fd: &OwnedFd, key: &[u8], value: &[u8]) -> Result<(), i32> {
+    use std::os::fd::AsRawFd;
+    let mut attr = [0u8; ATTR_SIZE];
+    put_u32(&mut attr, 0, fd.as_raw_fd() as u32);
+    put_u64(&mut attr, 8, key.as_ptr() as u64);
+    put_u64(&mut attr, 16, value.as_ptr() as u64);
+    put_u64(&mut attr, 24, 0);
+    sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(|_| ())
+}
+
+/// One BPF instruction.
+#[derive(Clone, Copy)]
+pub struct Insn {
+    pub code: u8,
+    pub regs: u8,
+    pub off: i16,
+    pub imm: i32,
+}
+
+impl Insn {
+    /// `r0 = 0` (BPF_ALU64 | BPF_MOV | BPF_K)
+    pub const MOV_R0_0: Insn = Insn { code: 0xb7, regs: 0, off: 0, imm: 0 };
+    /// `exit` (BPF_JMP | BPF_EXIT)
+    pub const EXIT: Insn = Insn { code: 0x95, regs: 0, off: 0, imm: 0 };
+    /// `call helper` (BPF_JMP | BPF_CALL)
+    pub fn call(helper: i32) -> Insn {
+        Insn { code: 0x85, regs: 0, off: 0, imm: helper }
+    }
+    fn encode(self) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = self.code;
+        b[1] = self.regs;
+        b[2..4].copy_from_slice(&self.off.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.imm.to_ne_bytes());
+        b
+    }
+}
+
+/// BPF_PROG_LOAD; on failure the errno and the verifier log (when `with_log`).
+pub fn prog_load(prog_type: u32, expected_attach_type: u32, insns: &[Insn], with_log: bool) -> Result<OwnedFd, (i32, String)> {
+    let code: Vec<u8> = insns.iter().flat_map(|i| i.encode()).collect();
+    let license = b"GPL\0";
+    let mut log = vec![0u8; if with_log { 4096 } else { 0 }];
+    let mut attr = [0u8; ATTR_SIZE];
+    put_u32(&mut attr, 0, prog_type);
+    put_u32(&mut attr, 4, insns.len() as u32);
+    put_u64(&mut attr, 8, code.as_ptr() as u64);
+    put_u64(&mut attr, 16, license.as_ptr() as u64);
+    if with_log {
+        put_u32(&mut attr, 24, 1); // log_level
+        put_u32(&mut attr, 28, log.len() as u32);
+        put_u64(&mut attr, 32, log.as_mut_ptr() as u64);
+    }
+    // kern_version @40, prog_flags @44, prog_name @48..64, prog_ifindex @64
+    put_u32(&mut attr, 68, expected_attach_type);
+    match sys_bpf(BPF_PROG_LOAD, &mut attr) {
+        // SAFETY: the kernel returned a new file descriptor we own.
+        Ok(fd) => Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
+        Err(e) => {
+            let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
+            Err((e, String::from_utf8_lossy(&log[..end]).into_owned()))
+        }
+    }
+}
+
+/// cilium features/map.go::createMapTypeAttr — (type, key, value, max, flags).
+pub fn map_type_attr(map: BpfMapType) -> (u32, u32, u32, u32, u32) {
+    match map {
+        BpfMapType::Array => (BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0),
+        BpfMapType::Hash => (BPF_MAP_TYPE_HASH, 4, 4, 1, 0),
+        BpfMapType::LruHash => (BPF_MAP_TYPE_LRU_HASH, 4, 4, 1, 0),
+        BpfMapType::PerCpuArray => (BPF_MAP_TYPE_PERCPU_ARRAY, 4, 4, 1, 0),
+        // an LPM key is a 4-byte prefix length plus data; tries must not preallocate
+        BpfMapType::LpmTrie => (BPF_MAP_TYPE_LPM_TRIE, 8, 8, 1, BPF_F_NO_PREALLOC),
+        BpfMapType::SockMap => (BPF_MAP_TYPE_SOCKMAP, 4, 4, 1, 0),
+    }
+}
+
+/// cilium features/prog.go: program type and the expected attach type its probe needs.
+pub fn program_type_attr(program: BpfProgramType) -> (u32, u32) {
+    match program {
+        BpfProgramType::SchedCls => (BPF_PROG_TYPE_SCHED_CLS, 0),
+        BpfProgramType::CgroupSock => (BPF_PROG_TYPE_CGROUP_SOCK, 0),
+        BpfProgramType::CgroupSockAddr => (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT),
+        BpfProgramType::SkLookup => (BPF_PROG_TYPE_SK_LOOKUP, BPF_SK_LOOKUP),
+    }
+}
+
+/// uapi/linux/bpf.h helper ids.
+pub fn helper_id(helper: BpfHelper) -> i32 {
+    use BpfHelper::*;
+    match helper {
+        MapLookupElem => 1,
+        MapUpdateElem => 2,
+        MapDeleteElem => 3,
+        KtimeGetNs => 5,
+        SkbStoreBytes => 9,
+        L3CsumReplace => 10,
+        L4CsumReplace => 11,
+        GetCurrentPidTgid => 14,
+        GetCurrentUidGid => 15,
+        Redirect => 23,
+        SkbLoadBytes => 26,
+        CsumDiff => 28,
+        SkbChangeType => 32,
+        SkbPullData => 39,
+        SkbChangeHead => 43,
+        GetSocketCookie => 46,
+        GetSocketUid => 47,
+        SkLookupUdp => 85,
+        SkRelease => 86,
+        SkcLookupTcp => 99,
+        SkAssign => 124,
+        KtimeGetCoarseNs => 160,
+    }
+}
+
+/// cilium features/map.go::HaveMapType — EINVAL / E2BIG mean the type is unknown.
+pub fn classify_map_create(map: BpfMapType, result: Result<(), i32>) -> Result<(), ProbeError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("map type {}", map.as_str()))),
+        Err(e) => Err(errno_error(&format!("map type {}", map.as_str()), e)),
+    }
+}
+
+/// cilium features/prog.go::HaveProgramType — EINVAL / E2BIG mean the type is unknown.
+pub fn classify_prog_type_load(program: BpfProgramType, result: Result<(), i32>) -> Result<(), ProbeError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("program type {}", program.as_str()))),
+        Err(e) => Err(errno_error(&format!("program type {}", program.as_str()), e)),
+    }
+}
+
+/// cilium features/prog.go::HaveProgramHelper — EACCES / E2BIG mean the helper exists (the
+/// probe's arguments were rejected); EINVAL with an unknown-function verifier message means it
+/// does not.
+pub fn classify_helper_load(program: BpfProgramType, helper: BpfHelper, result: Result<(), (i32, String)>) -> Result<(), ProbeError> {
+    let what = format!("{} for program type {}", helper.as_str(), program.as_str());
+    match result {
+        Ok(()) => Ok(()),
+        Err((libc::EACCES | libc::E2BIG, _)) => Ok(()),
+        Err((libc::EINVAL, log))
+            if log.contains("invalid func ") || log.contains("unknown func ") || log.contains("cannot call") || log.contains("cannot use helper") =>
+        {
+            Err(not_supported(&what))
+        }
+        Err((e, _)) => Err(errno_error(&what, e)),
+    }
+}
+
+pub fn have_map_type(map: BpfMapType) -> Result<(), ProbeError> {
+    let (t, k, v, m, f) = map_type_attr(map);
+    classify_map_create(map, map_create(t, k, v, m, f).map(drop))
+}
+
+pub fn have_program_type(program: BpfProgramType) -> Result<(), ProbeError> {
+    let (t, attach) = program_type_attr(program);
+    classify_prog_type_load(program, prog_load(t, attach, &[Insn::MOV_R0_0, Insn::EXIT], false).map(drop).map_err(|(e, _)| e))
+}
+
+pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result<(), ProbeError> {
+    let (t, attach) = program_type_attr(program);
+    let insns = [Insn::call(helper_id(helper)), Insn::MOV_R0_0, Insn::EXIT];
+    classify_helper_load(program, helper, prog_load(t, attach, &insns, true).map(drop))
+}
+
+/// kernel_compat.go::probeLPMTrieUpdate — a real one-entry LPM trie update.
+pub fn probe_lpm_trie_update() -> Result<(), String> {
+    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC).map_err(|e| format!("map create: {}", errno_text(e)))?;
+    let mut key = [0u8; 8];
+    key[..4].copy_from_slice(&32u32.to_ne_bytes());
+    key[4..].copy_from_slice(&[192, 0, 2, 1]);
+    map_update(&fd, &key, &[1]).map_err(|e| format!("update: {}", errno_text(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifications_follow_cilium() {
+        assert_eq!(classify_map_create(BpfMapType::SockMap, Err(libc::EINVAL)).unwrap_err().kind, ProbeErrorKind::NotSupported);
+        let e = classify_map_create(BpfMapType::LpmTrie, Err(libc::EPERM)).unwrap_err();
+        assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EPERM));
+        assert_eq!(e.message, "map type LPMTrie: operation not permitted");
+        assert_eq!(classify_prog_type_load(BpfProgramType::SkLookup, Err(libc::E2BIG)).unwrap_err().kind, ProbeErrorKind::NotSupported);
+        assert!(classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EACCES, "R1 type=ctx".into()))).is_ok());
+        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EINVAL, "0: (85) call unknown#124\ninvalid func unknown#124\n".into())))
+            .unwrap_err();
+        assert_eq!(e.kind, ProbeErrorKind::NotSupported);
+        assert_eq!(e.message, "bpf_sk_assign for program type SchedCLS: not supported");
+        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EINVAL, "something else".into()))).unwrap_err();
+        assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EINVAL));
+    }
+
+    #[test]
+    fn instruction_encoding() {
+        assert_eq!(Insn::call(124).encode(), [0x85, 0, 0, 0, 124, 0, 0, 0]);
+        assert_eq!(Insn::MOV_R0_0.encode(), [0xb7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(Insn::EXIT.encode(), [0x95, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ids_and_attrs() {
+        assert_eq!(helper_id(BpfHelper::KtimeGetCoarseNs), 160);
+        assert_eq!(helper_id(BpfHelper::SkcLookupTcp), 99);
+        assert_eq!(map_type_attr(BpfMapType::LpmTrie), (11, 8, 8, 1, 1));
+        assert_eq!(program_type_attr(BpfProgramType::CgroupSockAddr), (18, 10));
+        assert_eq!(program_type_attr(BpfProgramType::SkLookup), (30, 36));
+    }
+}

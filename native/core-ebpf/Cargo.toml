@@ -28,5 +28,5 @@ serde_yaml = "0.9"
 # bpfel-unknown-none by build.rs. ext/ (the extensions the core installs) depends on the core
 # itself and is only built inside it.
 [workspace]
-members = [".", "common", "config", "runtime-core"]
+members = [".", "common", "config", "probe", "runtime-core"]
 exclude = ["ebpf", "ext"]

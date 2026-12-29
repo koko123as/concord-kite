@@ -1,0 +1,17 @@
+[package]
+name = "core-ebpf-probe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf kernel capability prober: the system side of `concord tools ebpf status` (raw bpf(2), rtnetlink, procfs)"
+publish = false
+
+[lib]
+name = "core_ebpf_probe"
+path = "src/lib.rs"
+
+# No build script and no eBPF object: `cargo test -p core-ebpf-probe` needs no nightly / bpf-linker.
+# Loading the exact selected objects is delegated to an ObjectLoader the loader crate provides.
+[dependencies]
+core-ebpf-config = { path = "../config" }
+libc = "0.2"
