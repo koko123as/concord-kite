@@ -11,3 +11,9 @@ name = "core_ebpf_loader"
 
 [dependencies]
 core-ebpf-asm = { path = "../asm" }
+
+[dev-dependencies]
+# Parses the rewritten fixtures the way the loader will (program/map names, map definitions,
+# relocations, func_info / line_info).
+aya-obj = "0.6"
+core-ebpf-abi = { path = "../abi" }

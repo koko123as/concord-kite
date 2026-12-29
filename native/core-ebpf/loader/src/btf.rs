@@ -47,7 +47,7 @@ pub struct Type {
 
 /// A `struct btf_member` / `btf_var_secinfo` / `btf_param` style 3×u32 or 2×u32 record.
 fn words(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))
 }
 
 impl Type {
@@ -68,7 +68,7 @@ impl Type {
     /// bitfield size << 24 | bits with `kind_flag`).
     pub fn members(&self) -> Vec<(u32, u32, u32)> {
         let w: Vec<u32> = words(&self.extra).collect();
-        w.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+        w.as_chunks::<3>().0.iter().map(|c| (c[0], c[1], c[2])).collect()
     }
     pub fn set_members(&mut self, m: &[(u32, u32, u32)]) {
         self.extra = m.iter().flat_map(|&(a, b, c)| [a, b, c]).flat_map(u32::to_le_bytes).collect();

@@ -86,6 +86,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-loader"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "aya-obj",
+ "core-ebpf-abi",
+ "core-ebpf-asm",
+ "libc",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -31,6 +31,47 @@ fn rd(b: &[u8], o: usize) -> Result<u32, Error> {
         .ok_or_else(|| Error::Btf("truncated .BTF.ext".into()))
 }
 
+/// Each table's per-section headers: (position of `sec_name_off`, section name).
+fn section_headers(ext: &[u8], btf: &Btf) -> Result<Vec<(usize, String)>, Error> {
+    if ext.len() < 8 || u16::from_le_bytes([ext[0], ext[1]]) != MAGIC {
+        return Err(Error::Btf("bad .BTF.ext magic".into()));
+    }
+    let hdr_len = rd(ext, 4)? as usize;
+    let mut tables = vec![(rd(ext, 8)?, rd(ext, 12)?), (rd(ext, 16)?, rd(ext, 20)?)];
+    if hdr_len >= 32 {
+        tables.push((rd(ext, 24)?, rd(ext, 28)?));
+    }
+    let mut out = Vec::new();
+    for (off, len) in tables {
+        if len == 0 {
+            continue;
+        }
+        let base = hdr_len + off as usize;
+        let end = base + len as usize;
+        let rec_size = rd(ext, base)? as usize;
+        let mut o = base + 4;
+        while o < end {
+            out.push((o, btf.str_at(rd(ext, o)?)?.to_owned()));
+            o += 8 + rd(ext, o + 4)? as usize * rec_size;
+        }
+    }
+    Ok(out)
+}
+
+/// Points the records of section `old` at section name `new` (added to the BTF strings).
+pub fn rename_section(ext: &mut [u8], btf: &mut Btf, old: &str, new: &str) -> Result<usize, Error> {
+    let heads = section_headers(ext, btf)?;
+    let off = btf.add_string(new);
+    let mut n = 0;
+    for (pos, name) in heads {
+        if name == old {
+            ext[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Every record of section `sec_name`.
 pub fn records(ext: &[u8], btf: &Btf, sec_name: &str) -> Result<Vec<Record>, Error> {
     if ext.len() < 8 || u16::from_le_bytes([ext[0], ext[1]]) != MAGIC {

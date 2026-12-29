@@ -238,6 +238,13 @@ impl Elf {
         self.sections.len() - 1
     }
 
+    /// Renames section `idx` (the old name string stays in `.shstrtab`, unreferenced).
+    pub fn rename_section(&mut self, idx: usize, name: &str) {
+        let off = push_str(&mut self.sections[self.shstrndx].data, name);
+        self.sections[idx].hdr.name = off;
+        self.sections[idx].name = name.to_owned();
+    }
+
     /// Serializes the object: section contents in order (each at its alignment), then the
     /// section header table.
     pub fn write(&self) -> Vec<u8> {
@@ -250,7 +257,7 @@ impl Elf {
                 continue;
             }
             let align = h.addralign.max(1) as usize;
-            while out.len() % align != 0 {
+            while !out.len().is_multiple_of(align) {
                 out.push(0);
             }
             h.offset = out.len() as u64;
@@ -260,7 +267,7 @@ impl Elf {
             }
             hdrs.push(h);
         }
-        while out.len() % 8 != 0 {
+        while !out.len().is_multiple_of(8) {
             out.push(0);
         }
         let shoff = out.len() as u64;

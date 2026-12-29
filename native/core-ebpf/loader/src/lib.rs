@@ -12,6 +12,9 @@
 pub mod btf;
 pub mod btf_ext;
 pub mod elf;
+pub mod rewrite;
+
+pub use rewrite::{rewrite, MapOverride, Plan, ProgramSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
