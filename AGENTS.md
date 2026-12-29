@@ -4,10 +4,13 @@
 
 ## 硬约束
 
-- **运行时只有两个常驻进程：concordd 和 concord 核心。** 不加回 kited 进程、`concordd ebpf run`、`concordd guard` 或别的看门 / 辅助常驻进程；concordd 崩溃后不自动拉起（用户已接受）。核心不 fork 上游仓库（见下一条）。`native/kited` 已删；数据面的辅助规则是内部命令 `concordd service rules up|down`，跟随核心状态的是 serve 里的 `watch.rs`（线程，不是进程）。
-- **不加回任何 iptables 数据面选项。** 数据面只有 eBPF：`native/core-ebpf`（`concord-core-ebpf`），由核心按生成配置的 `ebpf:` 段加载（`docs/ebpf-config.md`）；内核对象名（`kited_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`）不改。concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则与策略路由保留，不改其行为。
-- **核心从源码构建，改动只以补丁集存在。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（尽量小，每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不再下载预编译核心。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate（`native/core-ebpf`）都在本仓库源码里，发布物（模块 zip）的 README 写明对应源码（上游提交 + 补丁 + 本仓库 tag）；改核心相关的东西时保持这条说明准确。concordd 对 `native/core-ebpf` 是路径依赖，两边用同一份源码。
-- **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
+- **运行时只有两个常驻进程：concordd 和 concord 核心。** 不加回 kited 进程、`concordd ebpf run`、`concordd guard` 或别的看门 / 辅助常驻进程；concordd 崩溃后不自动拉起（用户已接受）。核心崩溃后 concordd 不做清理、不退避重启（已删除；遗留由下次核心启动的回收处理，同 sing-box）。
+- **eBPF 入站与 reF1nd sing-box 完全一致。** 行为与实现逻辑照 reF1nd/sing-box `reF1nd-testing-next`（分析基准 `8fcc403`）与 reF1nd/sing-ebpf（`c897f17c110c`）逐文件移植到 Rust：字段、默认值、校验与报错、判决顺序、数据面、防回环、进程跟踪、预匹配、UDP NAT、generation、启停顺序与回滚、关闭失败重试、遗留回收与 instance slot、能力检查与拒绝、诊断与预检，全部一次做完，没有「首期不做」。提交说明写对应的上游文件与函数；移植模块同时移植上游单测的意图。唯一有意保留的差异是 `local.fake6`。两个原版核心本身就不同的（规则语言、出站模式、YAML 格式、重载模型、API 传输）保持 concord 原样；契约见 `docs/ebpf-config.md`，未决点按其中「待定（Qn）」处理，用户答复前不擅自定。
+- **eBPF 是核心的入站。** 配置是 concord `listeners:` 里的 `type: ebpf`（name 固定 `kite-ebpf`），没有顶层 `ebpf:` 段；订阅自带的 listener 丢弃。数据面代码全在 `native/core-ebpf`。
+- **concordd 不执行 `ip` / `iptables` / `ip6tables` / `tc`。** concordd 只生成配置、启停核心、面板；不改路由、不碰 netfilter、cgroup、bpffs、fake6 网卡；`GET /ebpf` 只做展示。不加回任何 iptables 数据面或兜底（分应用 mangle、热点 TPROXY、DNS REDIRECT、gid 标记、IPv6 fail-fast）。FAIL_MODE 及其 iptables 拦截例外作废（FAIL_MODE 已删除）。
+- **内核对象名照 sing-box 运行时分配。** 程序 / map 名、TC filter 身份与优先级、instance slot、路由偏好等与 sing-ebpf 字节级一致，不自起名字、不 pin。旧 kited 的 `kited_*` / `KITED_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`、表 2026 / pref 7990 的 fwmark 规则只用于一次性清理，不得再创建。
+- **核心从源码构建，改动只以补丁集存在；核心不 fork。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不下载预编译核心。补丁约定：只加 eBPF 入站需要的**通用扩展点**（listener 工厂、engine hooks、socket 注册钩子、诊断钩子、预检子命令、listener 级 dns-hijack；草案 `docs/engine-hooks.rs`），扩展点本身不含 eBPF 语义；补丁可以跨多个 crate（用户已同意）；不给 concord 加它原本没有、且与 eBPF 入站无关的语义（如新的规则目标、新的出站模式）。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate（`native/core-ebpf`）都在本仓库源码里，发布物（模块 zip）的 README 写明对应源码（上游提交 + 补丁 + 本仓库 tag）；改核心相关的东西时保持这条说明准确。
+- **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；sing-box / sing-ebpf 的 Go 与 C 是移植对象，逐文件对照改写为 Rust（BPF 的实现形态待定 Q7，默认 aya-ebpf Rust）。
 - **全部用 Rust，Shell 只剩模块管理器的四个入口。** 仓库里的设备侧 Shell 只有 `customize.sh`、`service.sh`、`action.sh`、`uninstall.sh`（只调 `bin/concordd`；customize.sh 只保留安装器约定所必需的几行：架构检查、`set_perm`、`ui_print`、`abort`），入口的业务在 concordd `module.rs`（`concordd install` / `boot` / `uninstall`），入口不 source settings.ini；迁进 concordd 的脚本直接删除，不留过渡薄壳，所有调用方（其他脚本、concordd、面板、文档、测试）改为直接调 concordd 子命令（终端用法写 `/data/adb/concord/bin/concordd <命令组> ...`）。新的业务逻辑写进 concordd 的领域模块。仍在 Shell 里的旧逻辑按 ARCHITECTURE.md 的迁移表逐个搬走：先建立输入输出对照测试，再删旧实现。
 - **设备路径只经 `paths::Layout` 推导。** 不在业务代码里拼 `/data/adb/concord/...`；测试通过 `CONCORD_DIR` 等环境变量注入目录。设备上的目录布局不做迁移，除非用户明确要求。
 - **依赖最少、锁版本。** concordd 新增 crate 需说明理由，选仍在维护的库（YAML 不用 serde_yaml / serde_yml），在 PR 里写明 musl release 体积变化。常驻进程不内置 TLS，下载调用 `bin/curl`。
@@ -35,12 +38,15 @@
 - 开发 / CI 工具是 `cargo xtask`（`xtask/`，在仓库根目录运行）：`build-panel [--no-install]`、`fetch-bins`、`build-core [--prepare]`、`stackcheck 对象 [程序...]`，取代了 `tools/build-panel.sh`、`tools/fetch-bins.sh`、`native/kited/tools/stackcheck.py`（行为、下载地址、输出路径和提示相同）；`build-kited` 已随 kited 删除（eBPF 程序由 `native/core-ebpf/build.rs` 编）。不再加 Shell / Python 构建脚本；xtask 有自己的 fmt / clippy / 单元测试（CI 的 concordd 任务），`rustfmt.toml` 与 concordd 相同（它用 `#[path]` 引入 `sha256.rs`）。
 - Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`（concordd、core-ebpf、xtask 各自）。编译用 `-j1`。整个核心不必本地编（CI 的 core 任务编）。
 - 修缺陷先写能复现的测试；改解析器补 fixture / golden。
-- 守护进程以子进程运行 `concordd service ...`、数据面辅助规则 `concordd service rules up|down` 和 `concordd ebpf status|diag`（`util::run_ebpf`）；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.rs`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.rs`（ip / iptables / tc 桩、模拟核心 `GET /ebpf`；golden 源自旧脚本，去掉 kited 调用后重录）覆盖。
-- 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令。
+- 守护进程以子进程运行 `concordd service ...` 和 `concordd ebpf status|diag`（只读核心 `GET /ebpf` 并展示）；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用）。`concordd service rules up|down`、`rules.rs`、`watch.rs` 及 `tests/dataplane.rs` 里驱动 ip / iptables / tc 桩的用例随 brief「一、4」删除（B3）；concordd 新代码不得再调用这些桩所扮演的命令，静态检查（`static_checks.rs`）要核对 concordd 二进制不再执行 `ip` / `iptables` / `ip6tables` / `tc`。
+- 测试只迁移或增加、不删减：删掉功能的用例在新位置要有同意图的用例，映射表写 `native/concordd/tests/MIGRATION.md`；移植的每个 sing-ebpf / sing-box 模块同时移植其单测意图（测试名在提交说明里对上上游测试名）。需要 root / netns / 真加载 BPF 的上游测试怎么跑待定（Q11）。
+- 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令（SELinux 是否允许核心 unshare(CLONE_NEWNET) 与建 veth / netkit、netd 占用的 cgroup 钩子、kill -9 后重启的遗留回收、切网与热点开关后的 TCP / UDP、多用户 / 工作资料 uid、三种 DNS 模式、首次升级的 r9 遗留清理）。
+- CI 只手动派发 `release.yml`（workflow_dispatch）；同分支新派发会取消旧 run，等跑完再派；不同分支可并行；`API_SERVER=cgi` 对比步的 4 项失败不计。CI 红加新的 fix 提交，同一失败 3 轮不过就停下汇报。
 
 ## Git
 
 - 提交身份 `fk-box bot <bot@fk-box>`，Conventional Commits（`feat`、`fix`、`refactor`、`docs`、`ci`、`chore`，scope 用组件名如 `concordd`、`core`、`core-ebpf`、`panel`、`scripts`）。
-- `git add` 写明路径；不加 Co-authored-by；不 force push。
+- `git add` 写明路径；不加 Co-authored-by；不 force push；不发 PR 评论。
+- 移植提交的 body 写对应的上游文件与函数（如 `protocol/ebpf/config.go::normalizeBypassMarks`、sing-ebpf `internal/core/tc.go`）。
 - 一次提交一个主题；多文件或有运行时影响的提交要写 body（行为变化、影响范围、验证结果）。
 - PR 以 draft 打开；不合并、不打 tag、不发版，除非用户明确要求。

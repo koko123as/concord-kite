@@ -4,29 +4,60 @@
 
 ## 系统边界
 
-运行时目标是两个常驻进程（同 NetProxy-Magisk 的 netproxyd + sing-box）：
+> S0 契约（目标结构）。eBPF 入站的字段与行为见 [docs/ebpf-config.md](docs/ebpf-config.md)，
+> settings.ini schema 6 见 [docs/settings-schema-6.md](docs/settings-schema-6.md)，核心扩展点草案见
+> [docs/engine-hooks.rs](docs/engine-hooks.rs)。下文写的是 B1–B4 完成后的形态；main 上仍是 r9 的旧实现
+> （顶层 `ebpf:` 段、`rules.rs`、`watch.rs` 等），由各分支替换。
+
+运行时是两个常驻进程（同 NetProxy-Magisk 的 netproxyd + sing-box）：
 
 | 进程 | 程序 | 职责 |
 |---|---|---|
-| concordd（`concordd serve`） | `bin/concordd`（`native/concordd`） | 面板 HTTP API、订阅 / Geo 自动更新、网络监听、统计、核心启停与看守、eBPF 配套 ip / ip6tables 规则（`rules.rs`）、核心退出后的 eBPF 清理（`Ebpf::cleanup`） |
-| concord 核心（`concord run`） | `bin/concord`（上游固定提交 + `native/core-patches`，静态） | 代理与分流；链接 `native/core-ebpf`，按配置的 `ebpf:` 段加载、管理、重载 eBPF 数据面，`GET /ebpf` 报告状态 |
+| concordd（`concordd serve`） | `bin/concordd`（`native/concordd`） | 面板 HTTP API、订阅 / Geo 自动更新、设置、配置生成（含 `kite-ebpf` listener 与 `kite-*` rule-providers）、核心启停；只读展示核心的 `GET /ebpf` 与 `concord tools ebpf status` |
+| concord 核心（`concord run`） | `bin/concord`（上游固定提交 + `native/core-patches`，静态） | 代理与分流；链接 `native/core-ebpf`，`type: ebpf` listener 就是 eBPF 入站（照 reF1nd sing-box `protocol/ebpf` + sing-ebpf），随 listener 生命周期建拆全部内核状态（BPF 程序 / map、私有 netns 与交付链路、重定向路由、fake6 dummy） |
 
-- 核心停止后只剩 concordd。concordd 自己崩溃后不自动拉起（r9 的看门进程 `concordd guard` 已撤回，用户接受，同 netproxyd）。
-- 没有 `concordd guard`、没有 `concordd ebpf run`、没有 kited 进程（`native/kited` 已删）。数据面的辅助规则是内部命令 `concordd service rules up|down`；concordd serve 在规则生效期间每 2 秒读一次核心的 `GET /ebpf`（`watch.rs`，不是独立进程），重建原来由 kited 事件驱动的 FAIL_MODE=closed 拦截、`run/last_error` 和各功能的兜底；网络切换时关连接、清 DNS 缓存由核心自己做（补丁 0002）。
+- 耦合方式照 sing-box：eBPF 是核心的一种入站，不是核心外的组件。concordd 不执行 `ip` / `iptables` /
+  `ip6tables` / `tc`，不碰路由、netfilter、cgroup、bpffs，不做核心崩溃后的清理，也不退避重启核心。
+- 核心停止后只剩 concordd。核心被 SIGKILL 后的内核遗留由下一次核心启动时的回收处理（instance slot
+  归属证明，照 sing-ebpf）。concordd 自己崩溃后不自动拉起（用户接受，同 netproxyd）。
+- 没有 `concordd guard`、`concordd ebpf run`、kited 进程、`concordd service rules`、`watch.rs` 轮询。
 
 ```text
 面板（panel/，Preact） → HTTP（127.0.0.1:WEB_PORT /cgi-bin/api） → concordd → concord 核心（Clash API、GET /ebpf）
 终端 / 模块管理器入口（customize.sh、service.sh、action.sh、uninstall.sh） → bin/concordd（命令组）
-concord 核心 → concord-core-ebpf（eBPF 数据面，tc + bpf_sk_assign，配置 = 生成配置的 ebpf: 段）
-concordd → ip / iptables / ip6tables（eBPF 配套规则，`rules.rs`）、concord-core-ebpf（只用 Ebpf::cleanup）
+concordd → bin/concord tools ebpf status --json（只读预检）
+concord 核心 ─ listeners: [type: ebpf] → concord-core-ebpf（local: cgroup / socket_assign；shared: socket_assign / packet_rewrite）
+           ─ 扩展点补丁（listener 工厂、engine hooks、socket 注册、诊断、预检子命令、listener 级 dns-hijack）
 concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qjs（只跑覆写脚本）
 ```
 
-- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心看守、订阅 / Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成（`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
-- 数据面只有 tc eBPF + `bpf_sk_assign`，代码在 `native/core-ebpf`（crate `concord-core-ebpf`，原 kited 的数据面，内核对象名 `kited_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited` 不变），由核心加载（`docs/ebpf-config.md`：`ebpf:` 段与 API）。iptables TPROXY 数据面已在 r8-fix29 删除，不得加回；concordd 的 `rules.rs`（原 `scripts/ebpf-rules.sh`）只维护 eBPF 配套的 ip / ip6tables 规则与策略路由。
-- 核心（concord，mihomo 系，GPL-3.0-or-later）从源码构建：上游 concord-net/concord 在 `tools/core.lock` 固定的提交，打上 `native/core-patches/*.patch`（0001 控制器加 `kite` 钩子与 `GET /ebpf`，0002 `ebpf` feature：随核心启停数据面、SIGHUP / 控制器重载时 `Handle::reload`、netchange 事件时重置网络），`cargo xtask build-core` 编成静态 aarch64 musl（`CORE_FEATURES=ebpf`；不用 Go：可选的 Tailscale 库不编，静态核心也加载不了它）。不 fork 上游。
-- concordd 执行核心一律经 `paths::Layout::core_cmd`（`bin/concord …` 或 `bin/gidrun bin/concord …`），核心是静态 ELF，不再有 `lib/` 的 musl 加载器；核心异常退出时 supervisor 先调 `Ebpf::cleanup`（SIGKILL / OOM 时核心的 Drop 不执行），再按 `FAIL_MODE` 处理（参考 netproxyd 在 sing-box 退出后自己清理规则）。
+- `bin/concordd`（Rust，`native/concordd`）是模块唯一的原生管理宿主：面板 HTTP API、核心启停、订阅 /
+  Geo 自动更新（`concordd profile` / `concordd geo`）、设置（`concordd settings`）、配置生成
+  （`concordd gen`）、模块 / 核心升级（`concordd update`）。终端、面板和模块管理器的入口最终都落到它。
+- 数据面只有 eBPF，代码在 `native/core-ebpf`（crate `concord-core-ebpf`），逐文件对照 reF1nd/sing-box
+  `reF1nd-testing-next`（`8fcc403`）的 `protocol/ebpf/*`、`route/network_ebpf.go`、
+  `common/dialer/ebpf_self_bypass_linux.go`、`internal/ebpfcleanup`、`box_ebpf_cleanup.go` 与
+  reF1nd/sing-ebpf（`c897f17c110c`）移植。内核对象名照 sing-ebpf 运行时分配；旧 kited 的 `kited_*`、
+  tc handle `0x4b49`、`/sys/fs/bpf/kited` 只用于一次性清理（待定 Q9）。唯一有意保留的差异是
+  `local.fake6`。iptables 数据面与全部 iptables 兜底已删除，不得加回。
+- 核心（concord，mihomo 系，GPL-3.0-or-later）从源码构建：上游 concord-net/concord 在 `tools/core.lock`
+  固定的提交，打上 `native/core-patches/*.patch`，`cargo xtask build-core` 编成静态 aarch64 musl
+  （`CORE_FEATURES=ebpf`；不用 Go）。核心不 fork；补丁只加 eBPF 入站需要的通用扩展点，可跨多个 crate
+  （计划见 `native/core-patches/README.md`）。
+- concordd 执行核心一律经 `paths::Layout::core_cmd`（`bin/concord …` 或 `bin/gidrun bin/concord …`）。
 - concordd 不内置 TLS：下载一律调用随包的 `bin/curl`；覆写脚本一律在随包 `bin/qjs` 上以 uid/gid 9999 运行。
+
+### 与两个原版核心的分工（brief「一、3」）
+
+| 方面 | 照 sing-box | 保持 concord |
+|---|---|---|
+| eBPF 入站字段、默认值、校验与报错 | ✔（字段名 kebab-case） | YAML 与 listener 位置 |
+| 数据面、判决顺序、防回环、进程跟踪、UDP NAT、generation、生命周期、能力检查 | ✔ | — |
+| 路由规则预匹配 | 算法 ✔ | 作用于 concord 规则；映射与 bypass 等价物待定（Q1–Q3） |
+| DNS | 内核侧 dns_mode ✔ | 送进核心的 53 由 concord dns-hijack 应答（listener 级 dns-hijack 补丁） |
+| 规则集 | 原位改 map、LIFO 回滚 ✔ | 来源是 concord rule-providers |
+| 出站模式 rule / global / direct、重载模型 | — | ✔ |
+| 诊断与预检 | 内容 / schema ✔、`tools ebpf status` 子命令 ✔ | 传输用 concord 原有 API（待定 Q4） |
 
 ## 迁移状态（Shell → Rust）
 
@@ -39,8 +70,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 | 模块 / 核心升级 | `concordd update`（`update.rs` / `fetch.rs` / `sha256.rs`）；`upgrade.sh` 已删，终端直接调 `bin/concordd update` | 已完成 |
 | 代理组图标下载 | `fetch::icon`（`fetch.rs`），面板 `a=groupicon` 进程内调用；`fetchicon.sh` 已删 | 已完成 |
 | 订阅管理 | `concordd profile`（`profile.rs`，下载在降权的 `profile-worker` 里）；`profiles.sh` 已删 | 已完成 |
-| 核心启停 / 应用 / 回滚 / 诊断 | `concordd service ...`（`service.rs`）+ `supervisor.rs`；`concord.sh` 已删，action.sh / service.sh / uninstall.sh / 面板 / 自动更新直接调 | 已完成 |
-| 数据面启停 / 看守 / 诊断 | `concordd ebpf status / diag` + 内部 `concordd service rules up / down`（`ebpf.rs`，跟随核心的 `watch.rs`）+ 按应用分流 `concordd apps uids`（`apps.rs`）+ 配套 netfilter 规则（`rules.rs`，`ebpf` 的子模块）；`ebpf.sh`、`ebpf-sup.sh`、`ebpf-diag.sh`、`apps.sh`、`ebpf-rules.sh` 已删 | 两进程：数据面由核心加载（`native/core-ebpf`）；`concordd ebpf` 只剩 `status` / `diag`（读核心 `GET /ebpf`），辅助规则是 `concordd service rules up|down`，跟随核心状态的是 `watch.rs`；`check` / `up` / `down` / `run` / `ignored` / `legacy-down` 与 kited 管理已删 |
+| 核心启停 / 应用 / 回滚 / 诊断 | `concordd service ...`（`service.rs`）+ `supervisor.rs`（只拉起与 pidfd 接管，崩溃清理与退避重启删除）；`concord.sh` 已删，action.sh / service.sh / uninstall.sh / 面板 / 自动更新直接调 | 已完成 |
+| 数据面 / 诊断 | r9：`concordd ebpf status / diag` + `concordd service rules up / down`（`rules.rs`、`watch.rs`）+ `apps.rs` 的 iptables 链；Shell 版已删 | eBPF 是核心的 `type: ebpf` listener；concordd 只生成配置、只读展示 `GET /ebpf` 与 `concord tools ebpf status`；`rules.rs`、`watch.rs`、`service rules` 删除（B3） |
 | 设置 | `concordd settings ini / migrate / list / default / schema`（`settings.rs`）；`settings.sh` 已删，`concordd install` 进程内迁移 settings.ini，`concordd ebpf` 直接读嵌入的保留地址段 | 已完成 |
 | Geo 数据更新 | `concordd geo update [force]`（`geo.rs`，下载经 `fetch.rs`）；`geo.sh` 已删，面板 `a=geo_update` 和自动更新在进程内调用 | 已完成 |
 | 面板后端启停 | `concordd web start / stop / restart / status`（`web.rs`）；`web.sh` 已删，`concordd boot` / `install` / `uninstall`、KernelSU 页面直接调 | 已完成 |
@@ -77,8 +108,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 源码：
 
-- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、`concordd web`）、`supervisor`（核心看守）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（核心 eBPF 数据面的状态与诊断 `concordd ebpf status|diag`、辅助规则 `concordd service rules up|down`、`watch` 跟随 `GET /ebpf`）、`apps`（按应用分流的 uid 与配套规则，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
-- `native/core-ebpf/`：eBPF 数据面库（`concord-core-ebpf` + `common/`，`ebpf/` 是 bpfel 程序，独立 workspace），核心经补丁以 `kite/core-ebpf` 链接，concordd 以路径依赖（`path = "../core-ebpf"`，只用 cleanup，不嵌 eBPF 对象）链接；`docs/ebpf-config.md` 写 `ebpf:` 段和 API。
+- `native/concordd/`：管理宿主。按领域分模块：`paths`（布局）、`api` + `http`（面板接口）、`profile`（订阅 / 配置存储与降权下载）、`gen` + `yaml` + `json`（配置生成）、`update` + `fetch` + `sha256`（模块 / 核心升级、经 `bin/curl` 下载）、`geo`（Geo 数据库更新）、`service`（核心启停、应用 / 重载 / 回滚、诊断、动作按钮，`concordd service`）、`web`（守护进程自身启停、`concordd web`）、`supervisor`（跟踪核心进程：记录退出原因，不清理、不重启）、`updater` + `timer`（自动更新调度）、`settings`（settings.def / settings.ini，`concordd settings`）、`module`（模块管理器入口：安装、开机、卸载）、`ebpf`（只读展示核心的 `GET /ebpf` 与预检，`concordd ebpf status|diag`）、`apps`（包名 → 各安卓用户 uid，`concordd apps`）、`apk`（应用图标与名称）、`exitip`（出口地址）、`fake6`、`util`（锁、受限子进程、日志）。
+- `native/core-ebpf/`：eBPF 入站库（`concord-core-ebpf` + `common/`，`ebpf/` 是 bpfel 程序，独立 workspace），逐文件对应 sing-box `protocol/ebpf` 与 sing-ebpf；核心经补丁以 `kite/core-ebpf` 链接并通过扩展点注册 `type: ebpf` 工厂。concordd 不再依赖它（r9 只为 `Ebpf::cleanup`，随崩溃清理删除）。`docs/ebpf-config.md` 写 listener 字段与行为。
 - `files/scripts/`：只有数据文件（`settings.def`、`profile.default.yaml`、`override.mjs`），没有 Shell；四个入口脚本在仓库根目录（打包进模块目录）。
 - `panel/`：面板源码，构建产物进 `files/run/ui`。
 - `native/concordd/tests/`：concordd 的集成测试（cargo，跑构建出的二进制：设置、锁、静态检查、配置生成、订阅、Geo、启停、面板 API 契约、看守与时限、数据面、面板端到端），共用部分在 `tests/common/`（计数与断言、多调用桩 `concord-stub`、网络对端替身、测试 APK、YAML 比较）；`tests/`：它们的 golden 与 fixture，以及唯一的 Shell 测试 `tests/entries.sh`（模块管理器入口）；`native/*/src` 内为 Rust 单元测试。
@@ -150,21 +181,36 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 - start / stop / restart / apply / reload / rollback 持状态锁（同原 lib.sh take_lock：最多等 120 秒，持锁者导出 `CONCORD_LOCKED`，子进程继承），并在 service.log 记 caller 行（`CONCORD_CALLER` 与两级父进程）。
 - 面板、看守调用方和自动更新以子进程运行 `concordd service ...`（`util::run_service`），保留按操作的时限和整组 SIGKILL；测试用 `CONCORDD_SERVICE_CMD` 换成桩。
 - 与核心控制器通信改为进程内 HTTP（`service::clash`，127.0.0.1，Bearer 令牌，连接 5 秒、整体 `API_MAX_TIME` 60 秒），不再经 `bin/curl`；`concordd ebpf status|diag` 读 `GET /ebpf` 也用它（网络切换时的连接 / DNS 缓存重置已移进核心）。
-- 数据面在核心里；辅助规则 `concordd service rules up|down` 和状态 `concordd ebpf status|diag` 以子进程调用（`util::ebpf_cmd` / `run_ebpf`：`up` / `down` 映射到 `service rules`，其余到 `ebpf`），stdio 直通；测试用 `CONCORDD_EBPF_CMD` 换成桩。
+- 数据面在核心里（`type: ebpf` listener）；`concordd ebpf status|diag` 以子进程调用（`util::run_ebpf`），只读、stdio 直通；测试用 `CONCORDD_EBPF_CMD` 换成桩。`service start` 前的预检调 `concord tools ebpf status --json`。没有 `service rules`。
 
-## eBPF 数据面（核心内，`concordd ebpf status|diag`、`concordd service rules up|down`、`concordd apps ...`）
+## eBPF 入站（核心内，`type: ebpf` listener）
 
-- 数据面（tc eBPF + `bpf_sk_assign`）是 `native/core-ebpf`，由核心按生成配置的 `ebpf:` 段（`gen` 写，`ebpf::Eb::core_section`；订阅自带的丢弃）启停与重载，状态是核心的 `GET /ebpf`（core-ebpf 的 `Status`；404 = 没有 eBPF 钩子的核心）。`concordd ebpf` 只剩 `status` / `diag`，都读 `GET /ebpf`（外部控制器，Bearer = 面板令牌）。
-- `concordd service rules up`（内部：service start、看守重启核心后、面板）：设置与其他透明代理检查、忽略的设置、uid 文件、`rules.rs` 的辅助规则，然后最多等 15 秒让核心报告数据面运行，按它的报告应用；核心报告失败时拒绝并把原因写进 `run/last_error`。`down`：撤辅助规则、一次性的旧 iptables 遗留清理，并按 pid 停掉就地升级后仍在运行的 r9 kited / `concordd ebpf run` 看守。`tests/dataplane.rs` 的 golden 已重录（没有 kited 调用、没有 kited.events / kited.rc / ebpf.probe.json 段，用例改为驱动核心状态）。
-- `serve` 在辅助规则生效（`run/dataplane`）期间每 2 秒读 `GET /ebpf`（`watch.rs`，`CONCORD_EBPF_POLL_MS` 供测试），每次只试一次状态锁，忙则跳过：FAIL_MODE=closed 按网卡拦截（lo 未挂上或数据面未运行 / 不应答时全部拦截）、上行网卡未接管时写 `run/last_error`、功能状态变化时切换兜底（uid、shared、shared6、v6、fake6）。
-- 核心异常退出（含 SIGKILL / OOM，核心的 Drop 不执行）时 supervisor 先调 `Ebpf::cleanup`（按生成配置的 `ebpf:` 段的 run-dir / pin-dir），FAIL_MODE=open 再 `service rules down`（应用直连），closed 保留规则（应用断网），然后退避重启并 `service rules up`。
-- 配套 netfilter 规则（核心 gid 标记、DNS 劫持、IPv6 / 假 IPv6 快速失败、按应用 / 热点兜底、FAIL_MODE=closed 拦截、旧 iptables 数据面遗留清理）在 `rules.rs`（`ebpf` 的子模块，原 `scripts/ebpf-rules.sh` 逐函数移植）：每条 ip / iptables / ip6tables 命令的参数、顺序、哪路输出被丢弃（`2>/dev/null` / `>/dev/null`）、看哪一步的退出码、service.log 行和状态文件都与旧脚本一致。`tests/dataplane.sh` 的 golden 另有 23 例专测规则的每个分支（桩在两路输出上都打印、按正则故意失败），由旧脚本录制。不得在这里加 iptables 数据面选项；热点的 TPROXY 兜底只在内核拒绝 eBPF 程序时启用（原有行为）。
-- 按领域拆模块（参照 NetProxy `internal/inbound/applications.go`）：`ebpf.rs` 管读核心状态、辅助规则的启停与兜底、诊断，`watch.rs` 跟随核心，`apps.rs` 管包名 → 所有安卓用户的 uid、按应用的 iptables 链。
+- 配置：concordd `gen` 写 `listeners:` 里 name 固定 `kite-ebpf` 的 `type: ebpf`（字段见
+  `docs/ebpf-config.md`），以及 `kite-bypass`（RESERVED4 / RESERVED6 / DNS_UPSTREAMS）、`kite-cn`
+  （EBPF_BYPASS_CN=1，从 Country.mmdb 抽 CN 网段）两个 rule-providers。订阅自带的 listeners 与顶层
+  `ebpf:` 丢弃。两路显式投影 `data-plane: socket_assign`；禁用的一路只写 `enabled: false`（同 NetProxy）。
+- uid：`用户ID:包名` 由 concordd 在启动 / reload 时解析成 `include-uid` / `exclude-uid`；不带用户 ID 的包名
+  写 `include-package` / `exclude-package` 由核心按 sing-box 解析；不热刷新。
+- 生命周期随 listener：`initialize` / `start` / `close` 照 sing-box `lifecycle_start.go` / `lifecycle_close.go`；
+  重载时规格不变则保留、变了则关旧建新（concord 重载模型）；切网经 engine hooks 在
+  `Engine::reset_network` 之后通知（sing-box `InterfaceUpdated`）。
+- 状态与诊断：核心的 `GET /ebpf`（内容照 sing-box `EBPFRuntimeDiagnostics`，未知不显示为 0；传输待定 Q4）。
+  concordd `ebpf status|diag` 与面板只展示，不据此改系统状态。
+- 预检：`concord tools ebpf status [--json]`（照 `cmd_tools_ebpf.go`，只读）；concordd `service start` 前和
+  面板诊断页调用它。`cleanup-tc` / `reclaim` 照搬为显式维护工具，concordd 不自动调用。
+- 能力拒绝照 sing-ebpf `ProbeKernel`（含 6.6.0–6.6.46 LPM 拒绝），不回退到 iptables；拒绝时 listener
+  启动失败，核心记 `ServiceFault`，concordd 把原因写进 `run/last_error` 并在面板展示。
+- 按领域拆模块（core-ebpf，逐文件对应上游；具体模块表由 B1a 定）：配置与策略编译、local cgroup、
+  local socket_assign、shared packet_rewrite / socket_assign、生命周期与回收、防回环与进程跟踪、预匹配与规则集、
+  UDP NAT、诊断与预检、fake6。concordd 侧：`gen`（listener 与 rule-providers）、`apps`（包名 → uid，
+  iptables 部分删除）、`mmdb`（`kite-cn` 来源）、`ebpf`（只读展示）。
+- 已删除（sing-box 没有）：`rules.rs`、`watch.rs`、`cngate.rs`、`cnx.rs`、`wifidirect.rs`、supervisor 的
+  崩溃清理与退避重启、FAIL_MODE、BLOCK_IPV6、热点通配（`HOTSPOT_IFACES` 的 `+` 迁移时展开为固定列表）。
 
 ## 守护进程自身（`concordd web ...`）
 
 - `concordd web start`（service.sh 开机、安装、KernelSU 页面）：没有令牌就生成（0600）；面板端口被别的程序占着时报错退出；否则直接起 `concordd serve`（面板、核心看守、自动更新，写 `run/concordd.pid`），新会话（setsid）、oom_score_adj -1000，同 NetProxy 起 netproxyd 的方式。输出与旧 `web.sh` 相同（`tests/service.sh` 的 golden 由旧脚本录制）。
-- 没有看门进程：serve 崩溃（被杀、panic=abort）后不自动拉起，面板、核心看守和自动更新停到下次 `web start` / `service start`（用户接受，同 NetProxy netproxyd）。核心在自己的会话里不受影响，下次 serve 按 `WATCHDOG=1` 接管（pidfd）。
+- 没有看门进程：serve 崩溃（被杀、panic=abort）后不自动拉起，面板、核心看守和自动更新停到下次 `web start` / `service start`（用户接受，同 NetProxy netproxyd）。核心在自己的会话里不受影响，下次 serve 用 pidfd 接管跟踪（WATCHDOG 已退役，核心退出后不自动重启）。
 - `concordd web stop` SIGTERM serve，最多等 2 秒，删除 pid 文件和控制套接字；r9 的看门进程 `concordd guard`（`run/concordd.guard.pid`）若在升级后还在运行，也一并 SIGTERM，免得它再起 serve。
 
 ## 事务与锁
@@ -183,8 +229,8 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
 
 ## 构建与发布
 
-- `.github/workflows/release.yml`：core 任务在 x86_64 上交叉编译核心（`cargo xtask build-core --prepare` 取上游固定提交并打补丁，再 `cargo xtask build-core`；C/C++ 部分用与上游 release.yaml 相同的 musl-cross 20261001 工具链，sha256 固定；缓存 cargo registry / git 和 `target/core-src/target`，键为 `tools/core.lock` + 补丁的哈希），带 `CORE_FEATURES=ebpf`，eBPF 对象先单独编好经 `CORE_EBPF_BPF_OBJ` 传入，并对它做 llvm-objdump 检查和 `cargo xtask stackcheck`（原 kited 任务的检查），产物 `core-arm64` 由 build 任务放进 `files/bin/concord`；core-ebpf 任务（arm64）编库与 eBPF 对象、跑单元测试（含嵌入对象的栈检查）；concordd 任务构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试，另跑 xtask 的 fmt / clippy / 单元测试），面板任务 `cargo xtask build-panel --no-install`；build 任务（依赖 core、core-ebpf、concordd、面板）在 arm64 上 `cargo xtask fetch-bins`、对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r9` / `r9-fixN` tag 才发布。打包时 `files/bin/kited`、`files/lib` 存在即失败。
-- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`、`concord-core-ebpf`（路径依赖，带入 aya 等，只为 `Ebpf::cleanup`；`.cargo/config.toml` 让它嵌空的 eBPF 对象，concordd 构建不需要 nightly / bpf-linker）；测试专用（dev-dependency，不进二进制）：`regex`、`miniz_oxide`。新增依赖要说明理由和 release 体积变化。
+- `.github/workflows/release.yml`：core 任务在 x86_64 上交叉编译核心（`cargo xtask build-core --prepare` 取上游固定提交并打补丁，再 `cargo xtask build-core`；C/C++ 部分用与上游 release.yaml 相同的 musl-cross 20261001 工具链，sha256 固定；缓存 cargo registry / git 和 `target/core-src/target`，键为 `tools/core.lock` + 补丁的哈希），带 `CORE_FEATURES=ebpf`，eBPF 对象先单独编好经 `CORE_EBPF_BPF_OBJ` 传入，并对它做 llvm-objdump 检查和 `cargo xtask stackcheck`（原 kited 任务的检查；检查的对象名随 B1 改为 sing-ebpf 的运行时名，实现形态待定 Q7），产物 `core-arm64` 由 build 任务放进 `files/bin/concord`；core-ebpf 任务（arm64）编库与 eBPF 对象、跑单元测试（含嵌入对象的栈检查）；concordd 任务构建静态 aarch64 musl（含 fmt / clippy correctness / 单元测试，另跑 xtask 的 fmt / clippy / 单元测试），面板任务 `cargo xtask build-panel --no-install`；build 任务（依赖 core、core-ebpf、concordd、面板）在 arm64 上 `cargo xtask fetch-bins`、对入口脚本做三种 sh 的语法检查、跑 `tests/entries.sh`（三种 sh），再用打包的 concordd 跑 cargo 集成测试（含面板端到端，headless Chromium）；推 `r9` / `r9-fixN` tag 才发布。打包时 `files/bin/kited`、`files/lib` 存在即失败。
+- concordd 的依赖保持最少并锁版本（`Cargo.lock`）：`libc`、`saphyr-parser`（r9 的 `concord-core-ebpf` 路径依赖只为 `Ebpf::cleanup`，随崩溃清理删除，B3）；测试专用（dev-dependency，不进二进制）：`regex`、`miniz_oxide`。新增依赖要说明理由和 release 体积变化。
 
 ## 模块管理器入口（`module.rs`）
 
