@@ -126,23 +126,50 @@ fn static_checks() {
     } else {
         c.skip("files/run/ui not built (cargo xtask build-panel)");
     }
-    // third-party binaries: pinned in tools/bins.lock, not committed; the core version matches
-    // concord.tag
+    // third-party binaries: pinned in tools/bins.lock, not committed; the core is built from
+    // source (cargo xtask build-core): tools/core.lock pins the upstream commit and names the
+    // version concord.tag carries
     let tag = read(repo.join("files/bin/concord.tag")).trim().to_string();
-    let v = tag.trim_start_matches('v').replace('+', ".");
-    let lock = read(repo.join("tools/bins.lock"));
-    let want_line = format!("/concord-v{v}-aarch64-unknown-linux-musl|");
+    let core_lock = read(repo.join("tools/core.lock"));
+    let lock_val = |k: &str| {
+        core_lock
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string))
+            .unwrap_or_default()
+    };
     c.check(
-        lock.lines().any(|l| l.starts_with("concord|") && l.contains(&want_line)),
-        format!("bins.lock concord matches concord.tag ({tag})"),
-        format!("bins.lock concord does not match concord.tag {tag}"),
+        lock_val("version") == tag,
+        format!("core.lock version matches concord.tag ({tag})"),
+        format!("core.lock version {} does not match concord.tag {tag}", lock_val("version")),
     );
+    let lock = read(repo.join("tools/bins.lock"));
     for b in ["concord", "curl", "qjs"] {
         c.check(
             git_files(&repo, &format!("files/bin/{b}")).is_empty(),
             format!("files/bin/{b} not committed"),
-            "is committed (should come from cargo xtask fetch-bins)",
+            "is committed (should come from cargo xtask fetch-bins / build-core)",
         );
+        let f = repo.join(format!("files/bin/{b}"));
+        if b == "concord" {
+            let commit = lock_val("commit");
+            c.check(
+                commit.len() == 40
+                    && commit.bytes().all(|x| x.is_ascii_hexdigit())
+                    && !lock.lines().any(|l| l.starts_with("concord|")),
+                "core.lock: concord pinned to an upstream commit (not a prebuilt download)",
+                "core.lock has no commit, or bins.lock still pins a prebuilt core",
+            );
+            if f.is_file() {
+                let b = std::fs::read(&f).unwrap();
+                // ELF64 LE: no PT_INTERP program header (static, as the module runs it)
+                let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+                let phoff = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+                let interp = (0..u16_at(56)).any(|i| b[phoff + i * u16_at(54)..][..4] == 3u32.to_le_bytes());
+                c.check(&b[..4] == b"\x7fELF" && !interp, "files/bin/concord is a static ELF", "is not a static ELF");
+            }
+            continue;
+        }
         let want = lock
             .lines()
             .find(|l| l.starts_with(&format!("{b}|")))
@@ -150,7 +177,6 @@ fn static_checks() {
             .unwrap_or("")
             .to_string();
         c.check(want.len() == 64, format!("bins.lock: {b} pinned"), "no sha256");
-        let f = repo.join(format!("files/bin/{b}"));
         if f.is_file() {
             c.check(
                 sha256_hex(&std::fs::read(&f).unwrap()) == want,

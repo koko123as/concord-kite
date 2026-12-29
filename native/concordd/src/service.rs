@@ -9,8 +9,9 @@
 //! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
 //! which keeps their time limits (the whole process group is killed at the limit).
 //!
-//! The eBPF data plane is `concordd ebpf` (ebpf.rs): it runs as a child with the state lock passed
-//! on through CONCORD_LOCKED (tests stub it with CONCORDD_EBPF_CMD).
+//! The eBPF data plane runs inside the core; its helper netfilter rules are `concordd service rules
+//! up|down` (ebpf.rs / rules.rs), run as a child with the state lock passed on through
+//! CONCORD_LOCKED, its state `concordd ebpf status` (tests stub both with CONCORDD_EBPF_CMD).
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -179,10 +180,11 @@ impl<'a> Svc<'a> {
     }
 
     // ------------------------------------------------------------------ helpers
-    /// `concordd ebpf ARG` with the terminal's stdout / stderr
+    /// the data plane's ARG (up / down: `concordd service rules ARG`, status: `concordd ebpf
+    /// status`) with the terminal's stdout / stderr
     fn ebpf(&self, arg: &str) -> i32 {
         let _ = std::io::stdout().flush();
-        crate::util::ebpf_cmd(self.p).arg(arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
+        crate::util::ebpf_cmd(self.p, arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
     }
 
     /// this binary with `args`, the terminal's stdio unless `quiet`
@@ -374,25 +376,10 @@ impl<'a> Svc<'a> {
             if watchdog {
                 self.log("WARNING: the core runs without supervision (concordd not available)");
             }
-            let lib = self.p.lib();
-            let ld = lib.join("ld-musl-aarch64.so.1");
-            let mut c = if gidrun.is_empty() {
-                Command::new(&ld)
-            } else {
-                let mut c = Command::new(&gidrun);
-                c.arg(&ld);
-                c
-            };
+            // the static core, directly (no musl loader)
+            let mut c = self.p.core_cmd(&gidrun);
             let out = fs::OpenOptions::new().create(true).append(true).open(&logf);
-            c.arg("--library-path")
-                .arg(&lib)
-                .arg(self.p.bin("concord"))
-                .arg("run")
-                .arg("-c")
-                .arg(self.genf())
-                .arg("-d")
-                .arg(self.run())
-                .stdin(Stdio::null());
+            c.arg("run").arg("-c").arg(self.genf()).arg("-d").arg(self.run()).stdin(Stdio::null());
             if let Ok(f) = out {
                 if let Ok(g) = f.try_clone() {
                     c.stdout(f).stderr(g);
@@ -422,7 +409,7 @@ impl<'a> Svc<'a> {
             // fix15: a profile the core refuses makes it exit at once ("invalid_params"); treat it
             // like "config apply failed" so the built-in DNS / last good profile fallbacks still run
             // (a second look: right after the start the core may be between two execs, gidrun ->
-            // loader -> core, when its command line reads empty)
+            // core, when its command line reads empty)
             let gone = !self.is_running() && {
                 std::thread::sleep(Duration::from_millis(100));
                 !self.is_running()
@@ -789,8 +776,7 @@ impl<'a> Svc<'a> {
             .count();
         push(&format!("core tcp6 listen on {tp}: {n6}"));
         let eb = |arg: &str| {
-            let mut c = crate::util::ebpf_cmd(p);
-            c.arg(arg);
+            let c = crate::util::ebpf_cmd(p, arg);
             run_limited(c, None, Duration::from_secs(15))
         };
         push("-- data plane");
@@ -1095,6 +1081,8 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             0
         }
         "action" => s.action(),
+        // internal: the helper netfilter rules around the core's eBPF data plane
+        "rules" => crate::ebpf::rules_main(p, &args[1..]),
         _ => {
             println!("{USAGE}");
             1

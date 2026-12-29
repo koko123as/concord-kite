@@ -1,8 +1,7 @@
-# Third-party binaries the module ships, downloaded at build time (cargo xtask fetch-bins) instead of
+# Third-party binaries the module ships (the concord core is built from source instead: tools/core.lock,
+# cargo xtask build-core), downloaded at build time (cargo xtask fetch-bins) instead of
 # being committed. One line each: NAME|URL|SHA256 of the download|member (raw = the download
 # itself)|SHA256 of the installed file. Bump a version by changing its line (both hashes).
-# concord core: concord-net/concord release v0.1.1+3 (files/bin/concord.tag must name the same version)
-concord|https://github.com/concord-net/concord/releases/download/v0.1.1%2B3/concord-v0.1.1.3-aarch64-unknown-linux-musl|05bb3193f2be25218bdc68857bb457c1333444fcf826c213e30964d8f2698a12|raw|05bb3193f2be25218bdc68857bb457c1333444fcf826c213e30964d8f2698a12
 # QuickJS-ng 0.19.0 (quickjs-ng/quickjs release asset, static aarch64)
 qjs|https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-aarch64|c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12|raw|c2169b136a273bd2663285eced4f6a192ed2d1786bc29e3e24b723dbd4ddbf12
 # curl 8.24.0 static (stunnel/static-curl release, musl aarch64 tarball, member curl)

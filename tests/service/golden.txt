@@ -48,7 +48,7 @@ log: [<time>] <svc> start: by (not set); parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 == service status (running) (exit 0)
 out: running pid <N>
@@ -101,7 +101,7 @@ out: REJECTED 核心没有接受这份修订
 log: [<time>] <svc> rollback <ts>: by (not set); parents: <p>
 ctl: PUT /configs?force=true auth=Bearer <tok> {"path":"<T>/data/run/profile.next.yaml"}
 == service revisions (exit 0)
-out: [{"ts":<ts>,"how":"start","profile":"","size":2416,"current":true}]
+out: [{"ts":<ts>,"how":"start","profile":"","size":3327,"current":true}]
 == service apply (controller does not answer: restart) (exit 0)
 out: [<time>] controller did not take the profile (no answer), restarting the core
 out: OK 已重启核心；还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
@@ -115,7 +115,7 @@ log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
 call: ebpf.sh down caller= locked=yes
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 ctl: PUT /configs?force=true auth=Bearer <tok> {"path":"<T>/data/run/profile.next.yaml"}
 == service panel (no browser) (exit 0)
@@ -167,7 +167,7 @@ log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
 call: ebpf.sh down caller= locked=yes
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 == service stop (exit 0)
 out: [<time>] core stopped
@@ -194,7 +194,7 @@ log: [<time>] <svc> start: by (not set); parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] ERROR: core exited, see <T>/data/run/concord.log
 log: [<time>] core stopped
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 == service start (core rejects: last good profile) (exit 0)
 out: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 out: [<time>] ERROR: core rejected the profile:
@@ -209,8 +209,8 @@ log: level=error msg="config apply failed: proxy X: bad"
 log: [<time>] starting with the last profile the core accepted
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 == service start (DNS port in use) (exit 1)
 out: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
@@ -229,7 +229,7 @@ log: [<time>] <svc> start: by (not set); parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] core started (pid <N>)
 log: [<time>] core stopped
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 call: ebpf.sh down caller= locked=yes
 == action (start) (exit 0)
@@ -245,7 +245,7 @@ log: [<time>] <svc> start: by action.sh; parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller=action.sh locked=yes
 call: ebpf.sh status caller=action.sh locked=yes
 == action (stop) (exit 0)
@@ -267,7 +267,7 @@ log: [<time>] <svc> start: by (not set); parents: <p>
 log: [<time>] profile: WARN: 还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
 log: [<time>] core started (pid <N>)
 log: [<time>] running. Panel: http://127.0.0.1:<WEB>/
-call: core --library-path <T>/data/lib <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
+call: core <T>/data/bin/concord run -c <T>/data/run/profile.gen.yaml -d <T>/data/run
 call: ebpf.sh up caller= locked=yes
 == service stop (supervised) (exit 0)
 out: [<time>] core stopped

@@ -11,9 +11,7 @@
 //!
 //! By name (symlinks, common::stub):
 //!
-//!   ip, iptables, ip6tables, tc, pidof, kited   the data plane's commands (tests/dataplane.rs)
-//!   ld-musl-aarch64.so.1                        the one-shot core the generator's sanitize runs
-//!                                               (tests/gen.rs): rejects proxies of type bogus
+//!   ip, iptables, ip6tables, tc, pidof          the helper rules' commands (tests/dataplane.rs)
 //!   ping                                        no network: `PING <host>: unknown host`, 2
 //!
 //! Baked roles (common::stub_with: a copy of this binary with its settings appended, so they hold
@@ -180,74 +178,6 @@ fn ip(t: &Path, args: &[String], line: &str) -> i32 {
         _ => {}
     }
     0
-}
-
-extern "C" fn exit0(_: libc::c_int) {
-    unsafe { libc::_exit(0) }
-}
-
-fn kited(t: &Path, args: &[String]) -> i32 {
-    let calls = t.join("calls");
-    let tz = std::env::var("TZ").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "unset".into());
-    match args.first().map(String::as_str) {
-        Some("probe") => {
-            let rc = std::env::var("KITED_PROBE_RC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "0".into());
-            if rc == "0" {
-                out("{\"checks\":[{\"critical\":true,\"detail\":\"3 tc programs loaded\",\"name\":\"bpf_load\",\"ok\":true}],\"ok\":true,\"version\":\"0.1.0\"}\n");
-            } else {
-                out("{\"checks\":[{\"critical\":true,\"detail\":\"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign\",\"name\":\"bpf_load\",\"ok\":false},{\"critical\":true,\"detail\":\"no other ip rule matches\",\"name\":\"steer_mark_unused\",\"ok\":true}],\"ok\":false,\"version\":\"0.1.0\"}\n");
-            }
-            rc.parse().unwrap_or(2)
-        }
-        Some("up") => {
-            append(&calls, &format!("kited-env TZ={tz}"));
-            let up_rc = std::env::var("KITED_UP_RC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "0".into());
-            if up_rc != "0" {
-                out(&format!("{{\"code\":{up_rc},\"event\":\"error\",\"message\":\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"}}\n"));
-                return up_rc.parse().unwrap_or(2);
-            }
-            let pid = std::process::id();
-            let _ = fs::write(t.join("kited.up.pid"), format!("{pid}\n"));
-            // trap 'exit 0' TERM
-            unsafe {
-                libc::signal(libc::SIGTERM, exit0 as extern "C" fn(libc::c_int) as libc::sighandler_t);
-            }
-            let n =
-                fs::read_to_string(t.join("kited.starts")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)
-                    + 1;
-            let _ = fs::write(t.join("kited.starts"), format!("{n}\n"));
-            out(&format!("{{\"event\":\"ready\",\"ifaces\":[\"wlan0\"],\"missing\":[],\"pid\":{pid}}}\n"));
-            // first start only: extra events, then optionally exit with KITED_EXIT_AFTER
-            if n == 1 {
-                cat(&t.join("kited.events.in"));
-                let after = env("KITED_EXIT_AFTER");
-                if !after.is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    return after.parse().unwrap_or(2);
-                }
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-        }
-        Some("down") => {
-            append(&calls, &format!("kited-down-env TZ={tz}"));
-            let p = fs::read_to_string(t.join("kited.up.pid")).unwrap_or_default();
-            if let Ok(pid) = p.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            let _ = fs::remove_file(t.join("kited.up.pid"));
-            out("{\"down\":true}\n");
-            0
-        }
-        Some("status") => {
-            out("kited status stub\n");
-            0
-        }
-        _ => 0,
-    }
 }
 
 fn pidof(args: &[String]) -> i32 {
@@ -531,13 +461,18 @@ fn daemon_pm(args: &[String]) -> i32 {
 }
 
 /// tests/daemon.rs: bin/curl, a fake GitHub (behaviour from $STUB_DIR/gh.mode: hang | t28 |
-/// dns | ok; argv and the -K config recorded); a Geo download never ends; anything else is the
-/// host's curl
+/// dns | ok; argv and the -K config recorded; a core release asset is $STUB_DIR/gh.asset); a Geo
+/// download never ends; anything else is the host's curl
 fn daemon_curl(args: &[String]) -> i32 {
     let u = args
         .iter()
         .rev()
-        .find(|a| a.ends_with("update.json") || a.ends_with("update.json.sha256") || a.contains("/releases"))
+        .find(|a| {
+            a.ends_with("update.json")
+                || a.ends_with("update.json.sha256")
+                || a.contains("/releases")
+                || a.ends_with("-aarch64-unknown-linux-musl")
+        })
         .cloned()
         .unwrap_or_default();
     let (o, k) = (after(args, "-o"), after(args, "-K"));
@@ -568,7 +503,16 @@ fn daemon_curl(args: &[String]) -> i32 {
         }
         _ => {}
     }
-    let ok = if u.ends_with("update.json") {
+    let ok = if u.ends_with("-aarch64-unknown-linux-musl") {
+        // a core release asset: $STUB_DIR/gh.asset
+        match fs::read(rec_file("gh.asset")) {
+            Ok(b) => write_out(&o, &b),
+            Err(_) => {
+                err("curl: (22) The requested URL returned error: 404\n");
+                return 22;
+            }
+        }
+    } else if u.ends_with("update.json") {
         write_out(&o, b"{\"version\":\"v2\",\"versionCode\":100,\"zipUrl\":\"https://x.invalid/m.zip\"}\n")
     } else {
         write_out(&o, b"[{\"tag_name\":\"v9.9.9\",\"prerelease\":false,\"assets\":[{\"browser_download_url\":\"https://x.invalid/c-aarch64-unknown-linux-musl\"}]}]\n")
@@ -623,12 +567,15 @@ fn gidrun(args: &[String]) -> i32 {
 
 // ------------------------------------------------------------------ the fake cores
 
-/// The core loader (lib/ld-musl-aarch64.so.1) of tests/daemon.rs and tests/service.rs: records
-/// the call, then becomes the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
+/// The core of tests/daemon.rs and tests/service.rs: bin/concord, run directly (the static core,
+/// by `concordd service` and by the daemon's supervisor alike). Records the call
+/// (`core PATH ARGS`), then becomes
+/// the fake core (STUB_CORE=listen: a TProxy listener; =controller: the
 /// listener and a controller). tests/service.rs's flags: $STUB_DIR/core.exit dies at once,
 /// core.reject rejects the profile once.
 fn core_loader(args: &[String]) -> i32 {
-    append(&rec_file("calls"), &format!("core {}", star(args)));
+    let me = std::env::args().next().unwrap_or_default();
+    append(&rec_file("calls"), &format!("core {me} {}", star(args)));
     if cfg("STUB_CORE") == "controller" {
         if flag("core.exit") {
             out("fatal: boom\n");
@@ -938,7 +885,7 @@ fn main() {
         "core-loader" => core_loader(args),
         "concord-fake-core" => fake_core(),
         // tests/daemon.rs, tests/panel_e2e.rs: a core that only has to be there (its command
-        // line names it concord)
+        // line names it concord); tests/service.rs: an r9 guard left from before an upgrade
         "sleep" => {
             std::thread::sleep(std::time::Duration::from_secs_f64(arg(args, 0).parse().unwrap_or(0.0)));
             0
@@ -957,9 +904,11 @@ fn main() {
             0
         }
         "ping" => ping(args),
-        // tests/gen.rs, tests/dataplane.rs (by name)
-        "ld-musl-aarch64.so.1" => sanitize_core(args),
-        "ip" | "iptables" | "ip6tables" | "tc" | "pidof" | "kited" => {
+        // tests/gen.rs: the one-shot core (bin/concord) the generator's sanitize runs, rejects
+        // proxies of type bogus
+        "sanitize-core" => sanitize_core(args),
+        // tests/dataplane.rs (by name)
+        "ip" | "iptables" | "ip6tables" | "tc" | "pidof" => {
             let t = stub_dir(&argv0);
             append(&t.join("calls"), &format!("{name} {line}"));
             match name.as_str() {
@@ -969,7 +918,6 @@ fn main() {
                     0
                 }
                 "pidof" => pidof(args),
-                "kited" => kited(&t, args),
                 n => iptables(&t, n, args, &line),
             }
         }

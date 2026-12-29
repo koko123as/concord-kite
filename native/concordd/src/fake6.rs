@@ -8,9 +8,9 @@ use std::path::Path;
 use crate::settings::{fake6_configured, Ini};
 use crate::util::{json_str, pid_alive, read_text, Paths};
 
-/// kited's statistics indices (native/kited/common: `pub const NAME: u32 = N;`), read from its
-/// source so the two never disagree.
-const KITED_COMMON: &str = include_str!("../../kited/common/src/lib.rs");
+/// The data plane's statistics indices (native/core-ebpf/common, kited's indices unchanged:
+/// `pub const NAME: u32 = N;`), read from its source so the two never disagree.
+const KITED_COMMON: &str = include_str!("../../core-ebpf/common/src/lib.rs");
 
 fn stat_index(name: &str) -> Option<u32> {
     let pat = format!("pub const {name}: u32 = ");

@@ -2,20 +2,18 @@
 //!
 //!   concordd web start | stop | restart | status    (same output as web.sh had)
 //!
-//! Process tree after `web start` (or any daemon start: `service start`, the boot entry):
+//! `web start` (or any daemon start: `service start`, the boot entry) starts `concordd serve`
+//! (panel / API, core supervision, auto updates; writes run/concordd.pid) directly, in a new
+//! session with oom_score_adj -1000, the way NetProxy starts netproxyd. Nothing restarts it when it
+//! dies (killed, a panic): the panel is gone until the next `web start` / `service start`. The
+//! core outlives `serve` (it is in its own session) and the next `serve` adopts it.
 //!
-//!   concordd guard   (setsid; blocks in wait(), oom_score_adj -1000)
-//!     └─ concordd serve   (panel / API, core supervision, auto updates; writes run/concordd.pid)
-//!
-//! The guard restarts `serve` when it dies unexpectedly (killed by lmkd, a panic, a crash) with a
-//! doubling delay of 1 s up to 30 s, reset after a minute of uptime (the same retry curve NetProxy's
-//! netproxyd uses for its API host). A normal exit (status 0) or SIGTERM (`web stop`) ends the
-//! guard too. The core outlives `serve` (it is in its own session) and the next `serve` adopts it.
+//! r9 had a watcher process (`concordd guard`) between them; `web stop` still ends one left
+//! running from before an upgrade (run/concordd.guard.pid), so it cannot start `serve` again.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::settings::Ini;
@@ -29,7 +27,9 @@ fn pidfile(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.pid")
 }
 
-fn guardfile(p: &Paths) -> std::path::PathBuf {
+/// r9's watcher process (`concordd guard`, removed): only so `web stop` ends one left from before
+/// an upgrade
+fn legacy_guardfile(p: &Paths) -> std::path::PathBuf {
     p.run.join("concordd.guard.pid")
 }
 
@@ -99,28 +99,25 @@ fn wait_ping(p: &Paths, d: Duration) -> bool {
     false
 }
 
-/// Start the daemon when it is not running (guard + serve); its pid once the control socket
-/// answers. Errors name what went wrong (written to run/web.log by the caller).
+/// Start the daemon when it is not running (`concordd serve` in a new session); its pid once the
+/// control socket answers. Errors name what went wrong (written to run/web.log by the caller).
 pub fn daemon_start(p: &Paths) -> Result<u32, String> {
     if let Some(pid) = running(p) {
         return Ok(pid);
     }
     let _ = std::fs::create_dir_all(&p.run);
-    if let Some(g) = alive(&guardfile(p), "concordd") {
-        // the guard is waiting to restart serve after a crash: now
-        unsafe { libc::kill(g as i32, libc::SIGUSR1) };
-    } else {
-        let (o, e) = web_log(p);
-        let mut c = Command::new(crate::util::self_exe(p));
-        c.arg("guard").stdin(Stdio::null()).stdout(o).stderr(e).env_remove("CONCORD_LOCKED");
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        c.spawn().map_err(|e| format!("cannot start concordd: {e}"))?;
+    let (o, e) = web_log(p);
+    let mut c = Command::new(crate::util::self_exe(p));
+    c.arg("serve").stdin(Stdio::null()).stdout(o).stderr(e).env_remove("CONCORD_LOCKED");
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
     }
+    let child = c.spawn().map_err(|e| format!("cannot start concordd: {e}"))?;
+    // serve sets it itself too; here so it holds from the first instant
+    protect_pid(child.id());
     // started: the control socket answers (bounded wait right after the start)
     if wait_ping(p, Duration::from_secs(5)) {
         if let Some(pid) = running(p) {
@@ -130,104 +127,24 @@ pub fn daemon_start(p: &Paths) -> Result<u32, String> {
     Err("concordd did not start, see run/web.log".into())
 }
 
-/// Stop the daemon (guard first, so it does not restart serve). Quiet.
+/// Stop the daemon (an r9 guard left from before an upgrade first, so it does not start serve
+/// again). Quiet.
 pub fn daemon_stop(p: &Paths) {
-    let g = alive(&guardfile(p), "concordd");
+    let g = alive(&legacy_guardfile(p), "concordd");
+    if let Some(g) = g {
+        unsafe { libc::kill(g as i32, libc::SIGTERM) };
+    }
     let s = running(p);
-    for pid in [g, s].into_iter().flatten() {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if let Some(s) = s {
+        unsafe { libc::kill(s as i32, libc::SIGTERM) };
     }
     let t = Instant::now();
     while [g, s].into_iter().flatten().any(pid_alive) && t.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = std::fs::remove_file(pidfile(p));
-    let _ = std::fs::remove_file(guardfile(p));
+    let _ = std::fs::remove_file(legacy_guardfile(p));
     let _ = std::fs::remove_file(sock(p));
-}
-
-// ------------------------------------------------------------------ guard
-static CHILD: AtomicI32 = AtomicI32::new(0);
-static STOP: AtomicBool = AtomicBool::new(false);
-static KICK: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_term(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-    let c = CHILD.load(Ordering::SeqCst);
-    if c > 0 {
-        unsafe { libc::kill(c, libc::SIGTERM) };
-    }
-}
-
-extern "C" fn on_usr1(_: libc::c_int) {
-    KICK.store(true, Ordering::SeqCst);
-}
-
-fn guard_log(p: &Paths, msg: &str) {
-    crate::util::log(p, "concordd", msg);
-}
-
-/// `concordd guard`: run `concordd serve` and start it again when it dies unexpectedly.
-pub fn guard(p: &Paths) -> i32 {
-    let me = std::process::id();
-    protect_pid(me);
-    let gf = guardfile(p);
-    let _ = std::fs::write(&gf, format!("{me}\n"));
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as usize;
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        let mut su: libc::sigaction = std::mem::zeroed();
-        su.sa_sigaction = on_usr1 as extern "C" fn(libc::c_int) as usize;
-        libc::sigaction(libc::SIGUSR1, &su, std::ptr::null_mut());
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
-    }
-    let mut delay = 1u64;
-    while !STOP.load(Ordering::SeqCst) {
-        let t0 = Instant::now();
-        let mut c = Command::new(crate::util::self_exe(p));
-        c.arg("serve").stdin(Stdio::null()).env_remove("CONCORD_LOCKED");
-        let mut child = match c.spawn() {
-            Ok(ch) => ch,
-            Err(e) => {
-                guard_log(p, &format!("guard: cannot start serve: {e}"));
-                break;
-            }
-        };
-        CHILD.store(child.id() as i32, Ordering::SeqCst);
-        if STOP.load(Ordering::SeqCst) {
-            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        }
-        let st = child.wait();
-        CHILD.store(0, Ordering::SeqCst);
-        if STOP.load(Ordering::SeqCst) {
-            break;
-        }
-        let how = match st {
-            Ok(s) if s.code() == Some(0) => break,
-            Ok(s) if s.signal() == Some(libc::SIGTERM) => break,
-            Ok(s) => match (s.code(), s.signal()) {
-                (Some(c), _) => format!("exit status {c}"),
-                (_, Some(sig)) => format!("signal {sig}"),
-                _ => "unknown status".into(),
-            },
-            Err(e) => format!("wait failed: {e}"),
-        };
-        if t0.elapsed() >= Duration::from_secs(60) {
-            delay = 1;
-        }
-        guard_log(p, &format!("serve (pid {}) died ({how}); restarting in {delay} s", child.id()));
-        let until = Instant::now() + Duration::from_secs(delay);
-        while Instant::now() < until && !STOP.load(Ordering::SeqCst) && !KICK.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        delay = (delay * 2).min(30);
-    }
-    if crate::util::cat(&gf).trim() == me.to_string() {
-        let _ = std::fs::remove_file(&gf);
-    }
-    0
 }
 
 // ------------------------------------------------------------------ web command group

@@ -1,0 +1,92 @@
+concord-kite: external controller hooks for the module's eBPF data plane (GET /ebpf, a note after PUT/PATCH /configs)
+
+diff --git a/crates/controller/src/kite.rs b/crates/controller/src/kite.rs
+new file mode 100644
+index 0000000..3a8cf3c
+--- /dev/null
++++ b/crates/controller/src/kite.rs
+@@ -0,0 +1,33 @@
++//! concord-kite: the two hooks the module's core sets (its eBPF data plane lives in the binary,
++//! `bins/desktop/src/kite_ebpf.rs`): the body of `GET /ebpf`, and a note that the controller
++//! changed the profile (`PUT` / `PATCH /configs`) so the data plane reads its `ebpf:` section again.
++//! Without hooks `GET /ebpf` is 404 and nothing else changes.
++
++use std::sync::OnceLock;
++
++use serde_json::Value;
++
++pub struct Hooks {
++    /// The body of `GET /ebpf`; called on a blocking thread.
++    pub ebpf_status: fn() -> Option<Value>,
++    /// The profile in force changed through the controller.
++    pub reloaded: fn(),
++}
++
++static HOOKS: OnceLock<Hooks> = OnceLock::new();
++
++/// Set once; later calls are ignored.
++pub fn set_hooks(hooks: Hooks) {
++    let _ = HOOKS.set(hooks);
++}
++
++pub(crate) async fn ebpf_status() -> Option<Value> {
++    let status = HOOKS.get()?.ebpf_status;
++    tokio::task::spawn_blocking(status).await.ok().flatten()
++}
++
++pub(crate) fn reloaded() {
++    if let Some(hooks) = HOOKS.get() {
++        (hooks.reloaded)();
++    }
++}
+diff --git a/crates/controller/src/lib.rs b/crates/controller/src/lib.rs
+index 4e98217..91233c4 100644
+--- a/crates/controller/src/lib.rs
++++ b/crates/controller/src/lib.rs
+@@ -4,6 +4,7 @@
+ //! state beyond its listener and the sessions on it.
+ 
+ mod http;
++pub mod kite;
+ mod patch;
+ mod routes;
+ mod shapes;
+diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
+index 54447d3..56cf225 100644
+--- a/crates/controller/src/routes.rs
++++ b/crates/controller/src/routes.rs
+@@ -76,6 +76,10 @@ impl Routes {
+                 empty(StatusCode::NO_CONTENT)
+             }
+             (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
++            (&Method::GET, ["ebpf"]) => match crate::kite::ebpf_status().await {
++                Some(status) => json(&status),
++                None => not_found_text(),
++            },
+             (&Method::GET, ["ui", ..]) if self.ui.is_some() => not_found_text(),
+             (_, ["ui", ..]) if self.ui.is_some() => method_not_allowed(),
+             (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
+@@ -528,7 +532,10 @@ impl Routes {
+             .config_update_as(Origin::Controller, update)
+             .await
+         {
+-            Ok(_) => empty(StatusCode::NO_CONTENT),
++            Ok(_) => {
++                crate::kite::reloaded();
++                empty(StatusCode::NO_CONTENT)
++            }
+             Err(err) => error(StatusCode::BAD_REQUEST, &err.message),
+         }
+     }
+@@ -559,7 +566,10 @@ impl Routes {
+             .reload_profile_forcing(Origin::Controller, reload, force)
+             .await
+         {
+-            Ok(_) => empty(StatusCode::NO_CONTENT),
++            Ok(_) => {
++                crate::kite::reloaded();
++                empty(StatusCode::NO_CONTENT)
++            }
+             Err(err) => error(StatusCode::BAD_REQUEST, &err.message),
+         }
+     }

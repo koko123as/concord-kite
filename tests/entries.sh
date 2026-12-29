@@ -52,16 +52,24 @@ export PATH="$T/bin:$PATH"
 
 # the module zip as the installer extracted it to MODPATH
 modpath() {
-  rm -rf "$M"; mkdir -p "$M/files/bin" "$M/files/lib" "$M/files/scripts" "$M/files/run/ui/assets"
+  rm -rf "$M"; mkdir -p "$M/files/bin" "$M/files/scripts" "$M/files/run/ui/assets"
   cp "$T/wrap" "$M/files/bin/concordd"
-  for b in concord kited curl qjs gidrun; do echo "$b new" > "$M/files/bin/$b"; done
+  for b in concord curl qjs gidrun; do echo "$b new" > "$M/files/bin/$b"; done
   echo "${1:-v1.19.20}" > "$M/files/bin/concord.tag"
-  echo musl > "$M/files/lib/ld-musl-aarch64.so.1"
   cp "$REPO/files/scripts/settings.def" "$REPO/files/scripts/override.mjs" "$REPO/files/scripts/profile.default.yaml" "$M/files/scripts/"
   echo '<html></html>' > "$M/files/run/ui/index.html"; echo 'x()' > "$M/files/run/ui/assets/index-1.js"
   echo geosite > "$M/files/run/GeoSite.dat"; echo mmdb > "$M/files/run/Country.mmdb"
   cp "$REPO/files/settings.ini" "$REPO/files/profile.yaml" "$M/files/"
   cp "$T/customize.sh" "$M/customize.sh"
+}
+# a core as concordd's corebin reads it: an aarch64 ELF64 header and one program header, PT_INTERP
+# with $1=dynamic (upstream's release assets), else static with the eBPF data plane's name
+zeros() { _z=0; while [ $_z -lt "$1" ]; do printf '\000'; _z=$((_z + 1)); done; }
+fake_core() {
+  printf '\177ELF\002\001\001'; zeros 9; printf '\003\000\267\000\001'; zeros 11; printf '\100'; zeros 19
+  printf '\100\000\070\000\001'; zeros 7
+  if [ "${1:-}" = dynamic ]; then printf '\003'; else printf '\001'; fi; zeros 55
+  [ "${1:-}" = dynamic ] || printf 'kited_lo_ingress'
 }
 fresh() { rm -rf "$D" "$MD" "$T/calls" "$T/ui" "$T/boot.n" "$T/boot.after" "$T/wrap.rc"; mkdir -p "$MD"; : > "$T/calls"; printf 'id=concord_tproxy\n' > "$MD/module.prop"; }
 dbin() { mkdir -p "$D/bin"; cp "$T/wrap" "$D/bin/concordd"; }   # an installed module
@@ -143,8 +151,11 @@ modpath
 case_ "install: again, BOOTMODE=false" install false arm64
 # upgrade from an old version: r7 settings (SUB_URL, migrated), untouched template profile, the
 # removed iptables data plane, the scripts moved into concordd, old daemons (killed), a core
-# upgraded from the panel that is older than the bundled one, the panel start failing
-fresh; modpath; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$D/www" "$D/override"
+# upgraded from the panel that is older than the bundled one, the musl loader and libraries of
+# the old dynamic core (lib/, removed), r9's kited (bin/kited, removed), the panel start failing
+fresh; modpath; mkdir -p "$D/scripts" "$D/bin" "$D/run" "$D/www" "$D/override" "$D/lib"
+for l in ld-musl-aarch64.so.1 libgcc_s.so.1 libstdc++.so.6; do echo old > "$D/lib/$l"; done
+echo old > "$D/bin/kited"
 cp "$REPO/tests/settings/r7-no-newline.ini" "$D/settings.ini"; printf '\nSUB_URL="https://example.invalid/sub"\n' >> "$D/settings.ini"
 echo 'proxies: __SUB_URL__' > "$D/profile.yaml"
 for s in tproxy.sh dataplane.sh v6fake.sh watchdog.sh updater.sh tune_health.awk upgrade.sh fetchicon.sh profiles.sh settings.sh geo.sh web.sh concord.sh ebpf.sh ebpf-sup.sh ebpf-diag.sh apps.sh lib.sh ebpf-rules.sh; do echo old > "$D/scripts/$s"; done
@@ -156,8 +167,9 @@ printf 'tok' > "$D/token"; echo kept > "$D/run/GeoSite.dat"; printf 'LOG_LEVEL=d
 echo 1 > "$T/wrap.rc"
 case_ "install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails" install true arm64
 sleep_ 0.2; if [ -d "/proc/$hp" ] && grep -q httpd "/proc/$hp/cmdline" 2>/dev/null; then echo "upgrade: old httpd still running" >> "$T/result"; kill "$hp"; else echo "upgrade: old httpd killed" >> "$T/result"; fi
-# a core upgraded from the panel that is newer than the bundled one is kept
-fresh; modpath v1.19.3; mkdir -p "$D/bin"; echo "core user" > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
+# a core upgraded from the panel that is newer than the bundled one is kept (a static core with
+# the eBPF data plane)
+fresh; modpath v1.19.3; mkdir -p "$D/bin"; fake_core > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
 case_ "install: panel-upgraded core newer than the bundled one" install false arm64
 # WEB_AUTO_START=0: no panel start
 fresh; modpath; mkdir -p "$D"; cp "$REPO/files/settings.ini" "$D/settings.ini"; set_ini WEB_AUTO_START 0
@@ -215,6 +227,11 @@ for _d in / data; do
   : > "$T/calls"; ( cd "$T" && CONCORD_DIR=$_d "$T/wrap" uninstall > "$T/out" 2>&1 ); _rc=$?
   [ "$_rc" = 1 ] && [ ! -s "$T/calls" ] && grep -q 'refusing' "$T/out" && ok "uninstall: CONCORD_DIR=$_d refused, nothing stopped" || bad "uninstall with CONCORD_DIR=$_d (exit $_rc): $(cat "$T/calls" "$T/out")"
 done
+# a core upgraded from the panel before the static core (upstream's dynamic release) is replaced
+# even when its version is newer
+fresh; modpath v1.19.3; mkdir -p "$D/bin"; fake_core dynamic > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
+install false arm64
+[ "$(cat "$D/bin/concord")" = "concord new" ] && [ ! -e "$D/bin/concord.user" ] && grep -q '^ui: - Replacing the core upgraded from the panel (v1.19.10): not a static core with eBPF' "$T/ui" && ok "install: a dynamic core upgraded from the panel is replaced by the bundled one, even when newer" || bad "install: dynamic panel core: $(cat "$T/ui")"
 "$CONCORDD" install > /dev/null 2>&1; [ $? = 2 ] && ok "install without MODPATH: usage, exit 2" || bad "install usage"
 
 # the entries are thin: only the installer's conventions and one concordd call each
