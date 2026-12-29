@@ -19,6 +19,7 @@ pub mod android_uid;
 pub mod config;
 pub mod duration;
 pub mod factory;
+pub mod fakeip_icmp;
 pub mod inbound;
 pub mod options;
 pub mod policy;
