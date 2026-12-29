@@ -4,15 +4,12 @@
 //! - `internal/core/cgroup_mount.go::{DetectProcessCgroup2Path, detectTaskCgroup2Path,
 //!   DetectCgroup2Root, detectCgroup2MountFromFile, detectCgroup2MountEntry,
 //!   resolveProcessCgroup2Path, unescapeMountInfoPath}`
-//! - `internal/core/kernel_compat.go::{checkLPMTriePolicyCompatibility, probeLPMTrieUpdate,
-//!   detectLPMTrieKernelSafety, knownUnsafeLPMTrieRelease, lpmTrieFlexibleKeyFix}`
+//! - `internal/core/kernel_compat.go` LPM trie gate: re-exported from core-ebpf-probe.
 //!
 //! The cgroup runtime (B1c) needs the same detection; until a shared crate exists it lives
 //! here (REMAINING.md item 5).
 
 use std::path::{Component, Path, PathBuf};
-
-use crate::bpf_permission::leading_version_number;
 
 /// cgroup_mount.go::cgroup2Mount
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -118,107 +115,12 @@ pub fn detect_cgroup2_root() -> Result<String, String> {
     Ok(detect_cgroup2_mount_entry(&read_mountinfo()?)?.path)
 }
 
-/// kernel_compat.go::lpmTrieFlexibleKeyFix
-pub const LPM_TRIE_FLEXIBLE_KEY_FIX: &str = "bpf_lpm_trie_key_u8";
-
-/// kernel_compat.go::knownUnsafeLPMTrieRelease (6.6.0 – 6.6.46)
-pub fn known_unsafe_lpm_trie_release(release: &str) -> bool {
-    let version = release.split('-').next().unwrap_or("");
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() < 3 {
-        return false;
-    }
-    matches!(
-        (leading_version_number(parts[0]), leading_version_number(parts[1]), leading_version_number(parts[2])),
-        (Some(6), Some(6), Some(patch)) if patch < 47
-    )
-}
-
-/// kernel_compat.go::lpmTrieKernelSafety
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LpmTrieKernelSafety {
-    pub release: String,
-    pub unsafe_release: bool,
-}
-
-/// kernel_compat.go::detectLPMTrieKernelSafety with the sources passed in: BTF carrying the fix's
-/// type name is the positive signal; without BTF a release in the range fails closed.
-pub fn lpm_trie_kernel_safety(
-    release: Option<&str>,
-    vmlinux_btf: impl FnOnce() -> Option<Vec<u8>>,
-) -> LpmTrieKernelSafety {
-    let Some(release) = release else {
-        return LpmTrieKernelSafety::default();
-    };
-    let release = release.trim().to_string();
-    let mut safety = LpmTrieKernelSafety { release, unsafe_release: false };
-    if !known_unsafe_lpm_trie_release(&safety.release) {
-        return safety;
-    }
-    let fixed = vmlinux_btf().is_some_and(|btf| {
-        btf.windows(LPM_TRIE_FLEXIBLE_KEY_FIX.len()).any(|w| w == LPM_TRIE_FLEXIBLE_KEY_FIX.as_bytes())
-    });
-    safety.unsafe_release = !fixed;
-    safety
-}
-
-/// kernel_compat.go::checkLPMTriePolicyCompatibility with the safety and probe passed in.
-pub fn check_lpm_trie_policy_compatibility_with(
-    scope: &str,
-    entries: usize,
-    safety: &LpmTrieKernelSafety,
-    probe: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if entries == 0 {
-        return Ok(());
-    }
-    if safety.unsafe_release {
-        return Err(format!(
-            "refusing to update {scope} LPM trie on kernel {}: this release may panic under the Linux LPM trie UBSAN defect; \
-             update to 6.6.47 or a kernel containing {LPM_TRIE_FLEXIBLE_KEY_FIX}",
-            safety.release
-        ));
-    }
-    probe().map_err(|e| format!("probe {scope} LPM trie update: {e}"))
-}
-
-/// kernel_compat.go::checkLPMTriePolicyCompatibility (detection and probe run once per process).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn check_lpm_trie_policy_compatibility(scope: &str, entries: usize) -> Result<(), String> {
-    use std::sync::OnceLock;
-    static SAFETY: OnceLock<LpmTrieKernelSafety> = OnceLock::new();
-    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
-    if entries == 0 {
-        return Ok(());
-    }
-    let safety = SAFETY.get_or_init(|| {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-        lpm_trie_kernel_safety(release.as_deref(), || std::fs::read("/sys/kernel/btf/vmlinux").ok())
-    });
-    check_lpm_trie_policy_compatibility_with(scope, entries, safety, || {
-        PROBE.get_or_init(probe_lpm_trie_update).clone()
-    })
-}
-
-/// kernel_compat.go::probeLPMTrieUpdate
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn probe_lpm_trie_update() -> Result<(), String> {
-    use crate::sys::{map_type, MapFd, MapSpec, BPF_ANY, BPF_F_NO_PREALLOC};
-    let map = MapFd::create(&MapSpec {
-        name: "sb_lpm_probe",
-        map_type: map_type::LPM_TRIE,
-        key_size: 8,
-        value_size: 1,
-        max_entries: 1,
-        flags: BPF_F_NO_PREALLOC,
-        btf: None,
-    })
-    .map_err(|e| e.to_string())?;
-    let mut key = [0u8; 8];
-    key[..4].copy_from_slice(&32u32.to_ne_bytes());
-    key[4..].copy_from_slice(&[192, 0, 2, 1]);
-    map.update(&key, &[1], BPF_ANY).map_err(|e| e.to_string())
-}
+// kernel_compat.go::{checkLPMTriePolicyCompatibility, probeLPMTrieUpdate,
+// detectLPMTrieKernelSafety, knownUnsafeLPMTrieRelease, lpmTrieFlexibleKeyFix}: the single
+// process-wide copy is core-ebpf-probe's (one sync.Once pair shared with the kernel probe and
+// every other LPM writer, as upstream).
+pub use core_ebpf_probe::kernel_compat::check_lpm_trie_policy_compatibility;
+pub use core_ebpf_probe::{known_unsafe_lpm_trie_release, LPM_TRIE_FLEXIBLE_KEY_FIX};
 
 #[cfg(test)]
 mod tests {
@@ -268,48 +170,6 @@ mod tests {
         );
         assert!(resolve_process_cgroup2_path(&sub, "/appsx").is_err());
     }
-
-    // kernel_compat_test.go: affected range is 6.6.0 – 6.6.46.
-    #[test]
-    fn unsafe_lpm_releases() {
-        for (release, want) in [
-            ("6.6.0", true),
-            ("6.6.46-android15-8", true),
-            ("6.6.47", false),
-            ("6.1.75-android14-11", false),
-            ("6.7.1", false),
-            ("6.6", false),
-            ("", false),
-        ] {
-            assert_eq!(known_unsafe_lpm_trie_release(release), want, "{release:?}");
-        }
-    }
-
-    #[test]
-    fn lpm_safety_uses_btf_as_positive_signal() {
-        let fixed = lpm_trie_kernel_safety(Some("6.6.30\n"), || Some(b"..bpf_lpm_trie_key_u8..".to_vec()));
-        assert!(!fixed.unsafe_release);
-        let no_btf = lpm_trie_kernel_safety(Some("6.6.30"), || None);
-        assert!(no_btf.unsafe_release);
-        assert_eq!(no_btf.release, "6.6.30");
-        assert!(!lpm_trie_kernel_safety(Some("6.1.1"), || panic!("BTF read outside the range")).unsafe_release);
-        assert_eq!(lpm_trie_kernel_safety(None, || None), LpmTrieKernelSafety::default());
-    }
-
-    #[test]
-    fn lpm_policy_check() {
-        let unsafe_k = LpmTrieKernelSafety { release: "6.6.30".into(), unsafe_release: true };
-        assert_eq!(
-            check_lpm_trie_policy_compatibility_with("eBPF process UID policy", 3, &unsafe_k, || Ok(())).unwrap_err(),
-            "refusing to update eBPF process UID policy LPM trie on kernel 6.6.30: this release may panic under the Linux \
-             LPM trie UBSAN defect; update to 6.6.47 or a kernel containing bpf_lpm_trie_key_u8"
-        );
-        assert!(check_lpm_trie_policy_compatibility_with("x", 0, &unsafe_k, || panic!("probed")).is_ok());
-        let safe = LpmTrieKernelSafety::default();
-        assert_eq!(
-            check_lpm_trie_policy_compatibility_with("x", 1, &safe, || Err("operation not permitted".into()))
-                .unwrap_err(),
-            "probe x LPM trie update: operation not permitted"
-        );
-    }
+    // The LPM trie tests (unsafe_lpm_releases, lpm_safety_uses_btf_as_positive_signal,
+    // lpm_policy_check) moved to core-ebpf-probe with the single copy of the check.
 }

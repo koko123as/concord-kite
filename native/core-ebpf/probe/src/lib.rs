@@ -16,6 +16,7 @@
 
 pub mod bpf;
 pub mod cgroup;
+pub mod kernel_compat;
 pub mod netlink;
 pub mod tc;
 
@@ -182,8 +183,9 @@ pub fn detect_lpm_trie_kernel_safety(release: Option<&str>, btf: Option<&[u8]>) 
     (release.to_string(), !fixed)
 }
 
-/// kernel_compat.go::checkLPMTriePolicyCompatibility(scope, entries) with the given probe.
-pub fn check_lpm_trie_policy_compatibility(
+/// kernel_compat.go::checkLPMTriePolicyCompatibility(scope, entries) with the safety and probe
+/// given; the process-wide gate is [`kernel_compat::check_lpm_trie_policy_compatibility`].
+pub fn check_lpm_trie_policy_compatibility_with(
     scope: &str,
     entries: usize,
     safety: (String, bool),
@@ -285,13 +287,9 @@ impl<L: ObjectLoader> KernelProber for SystemProber<L> {
         bpf::have_program_helper(program, helper)
     }
     fn lpm_trie_policy_compatibility(&mut self) -> Result<(), String> {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-        let btf = release
-            .as_deref()
-            .filter(|r| known_unsafe_lpm_trie_release(r.trim()))
-            .and_then(|_| std::fs::read("/sys/kernel/btf/vmlinux").ok());
-        let safety = detect_lpm_trie_kernel_safety(release.as_deref(), btf.as_deref());
-        check_lpm_trie_policy_compatibility("policy", 1, safety, bpf::probe_lpm_trie_update)
+        // kernel_probe.go::probeLPMTrieUpdateSafety shares the process-wide sync.Once pair with
+        // every LPM writer.
+        kernel_compat::check_lpm_trie_policy_compatibility(kernel_compat::scope::PROBE, 1)
     }
     fn socket_option(&mut self, probe: SocketOptionProbe) -> Result<(), ProbeError> {
         probe_socket_option(probe)
@@ -342,6 +340,17 @@ mod tests {
             ("6.6", false),
             ("6.6.30+", true),
             ("x.6.30", false),
+            // merged from core-ebpf-selfbypass kernel_compat.rs::unsafe_lpm_releases and
+            // core-ebpf-runtime-core kernel.rs::known_unsafe_lpm_trie_release_table
+            ("6.6.46-android15-8", true),
+            ("6.6.30-android15-8-g9d08353fa520", true),
+            ("6.6.46+", true),
+            ("6.6.99-vendor", false),
+            ("6.1.75-android14-11", false),
+            ("6.1.107", false),
+            ("6.7.1", false),
+            ("unknown", false),
+            ("", false),
         ] {
             assert_eq!(known_unsafe_lpm_trie_release(release), want, "{release}");
         }
@@ -361,19 +370,19 @@ mod tests {
         assert_eq!(detect_lpm_trie_kernel_safety(None, None), (String::new(), false));
 
         let refused =
-            check_lpm_trie_policy_compatibility("policy", 1, ("6.6.30".into(), true), || panic!("must not probe"));
+            check_lpm_trie_policy_compatibility_with("policy", 1, ("6.6.30".into(), true), || panic!("must not probe"));
         assert_eq!(
             refused.unwrap_err(),
             "refusing to update policy LPM trie on kernel 6.6.30: this release may panic under the Linux LPM trie UBSAN defect; update to 6.6.47 or a kernel containing bpf_lpm_trie_key_u8"
         );
         assert_eq!(
-            check_lpm_trie_policy_compatibility("policy", 1, ("6.1.0".into(), false), || Err(
+            check_lpm_trie_policy_compatibility_with("policy", 1, ("6.1.0".into(), false), || Err(
                 "update: operation not permitted".into()
             ))
             .unwrap_err(),
             "probe policy LPM trie update: update: operation not permitted"
         );
-        assert!(check_lpm_trie_policy_compatibility("policy", 0, ("6.6.30".into(), true), || panic!()).is_ok());
+        assert!(check_lpm_trie_policy_compatibility_with("policy", 0, ("6.6.30".into(), true), || panic!()).is_ok());
     }
 
     #[test]
