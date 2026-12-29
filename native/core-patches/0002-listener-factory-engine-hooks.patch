@@ -373,10 +373,10 @@ index 9bf4f44..5cfa4a7 100644
  
 diff --git a/crates/engine/src/ext.rs b/crates/engine/src/ext.rs
 new file mode 100644
-index 0000000..2d77d18
+index 0000000..93e232c
 --- /dev/null
 +++ b/crates/engine/src/ext.rs
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,422 @@
 +//! The engine's side of `concord_common::ext`: the hooks an extension's listener reads the
 +//! engine through, the bus that tells extensions what changed, and the listeners of an
 +//! extension's type, which the extension runs itself.
@@ -545,8 +545,12 @@ index 0000000..2d77d18
 +        self.routing_mark.store(mark, Ordering::Relaxed);
 +    }
 +
-+    fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
-+        self.engine.upgrade()?.runtime()
++    /// The options of the config in force; the defaults once the engine is gone.
++    fn live(&self) -> concord_tunnel::LiveOptions {
++        self.engine
++            .upgrade()
++            .map(|engine| engine.env.tunnel.live())
++            .unwrap_or_default()
 +    }
 +}
 +
@@ -557,11 +561,7 @@ index 0000000..2d77d18
 +
 +impl EngineHooks for Hooks {
 +    fn mode(&self) -> Mode {
-+        let live = self
-+            .runtime()
-+            .map(|runtime| runtime.live())
-+            .unwrap_or_default();
-+        mode_of(live.mode)
++        mode_of(self.live().mode)
 +    }
 +
 +    fn rules(&self) -> Vec<RuleView> {
@@ -620,10 +620,7 @@ index 0000000..2d77d18
 +    }
 +
 +    fn need_find_process(&self) -> bool {
-+        let Some(runtime) = self.runtime() else {
-+            return false;
-+        };
-+        match runtime.live().find_process_mode {
++        match self.live().find_process_mode {
 +            FindProcessMode::Always => true,
 +            FindProcessMode::Off => false,
 +            FindProcessMode::Strict => self
