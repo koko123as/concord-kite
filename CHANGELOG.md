@@ -3,9 +3,12 @@
 ## 未发布
 
 ### 新增
+- **国内直连三档**（`EBPF_DIRECT_CN` 0 关 / 1 严格 / 2 宽松，settings schema 4 → 5，已装的 1 保持严格）：宽松档参考 NetProxy 的 geoip:cn 提前绕过，国内 IP 总在 eBPF 层直连，规则顺序门槛只给告警；`run/cn_direct.json`（状态接口 `cnDirect`）新增 `mode`、`warnings`，面板 工具 → 网络 → 国内直连 改为三档选择并列出被覆盖的规则；全局模式下宽松档国内 IP 仍直连。
+- **按应用 uid 保留进程规则**：分应用名单支持 `用户ID:包名`（工作资料 / 应用分身），包名解析为每个 Android 用户的 uid；`GEOIP,CN,DIRECT` 之前的 `PROCESS-NAME,<包名>` / `UID,<n>` 规则在严格档不再挡住国内直连、在宽松档不再列为被覆盖，这些 uid 写进 `run/kited/cn_exclude_uids.txt`，核心 `ebpf:` 段 `direct-cn-exclude-uid-file`，其国内流量仍交给核心按规则走（tc 档与 cgroup 档一致）。`cnDirect` 有覆盖时多 `uidRules` / `excludeUids`；GET /ebpf `cn_exclude_count`，计数器 `cn_excluded`。
+- **本机接管方式（实验性）**：`EBPF_LOCAL_PLANE`（`tc` 默认 / `cgroup`）。cgroup 档用 cgroup v2 套接字钩子（connect4/6、sendmsg4/6）按与 tc 档相同的名单、直连表和 DNS 规则在 connect() / sendmsg() 时判定，上行口只搬运被判定的包；需要 Linux 5.7+ 与 cgroup v2，不满足时数据面不启动（不回退 tc）；热点 / USB 共享客户端始终走 tc。默认 tc，生成的配置与数据面不变。无 iptables。
 - **Wi-Fi 自动直连**（`WIFI_DIRECT_SSIDS`，空格分隔的 Wi-Fi 名称，默认空=关闭；面板 工具 → 网络 → Wi-Fi 自动直连）：默认网络是名单里的 Wi-Fi 时，concordd 经核心控制接口把模式切到 `direct`，离开后恢复切换前的模式。期间手动改过模式（面板或其他客户端）就不再覆盖，直到离开这个 Wi-Fi；核心重载 / 重启带回配置里的模式时会重新切到直连。SSID 依次从内核 nl80211、`cmd wifi status`、`dumpsys wifi` 读取；Android 10 起未开启定位时系统给出 `<unknown ssid>`，状态里说明原因并保持原状态。状态接口新增 `wifiDirect`。数据面不变：直连模式下流量照旧经 eBPF 交给核心，由核心直连；国内直连等 eBPF 快路径不受影响。未在真机验证。
-- eBPF 能力诊断：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
-- 启动前预检：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
+- **eBPF 能力诊断**：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
+- **启动前预检**：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
 
 ## r9-fix2（2026-12-29）
 
