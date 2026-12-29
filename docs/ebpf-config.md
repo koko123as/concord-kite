@@ -205,8 +205,8 @@ local:
   （`DnsMatcher` + `DnsHijack` = `Resolver`）。补丁只让 ebpf listener 也能用：listener 上的
   `dns-hijack` 列表与 `tun.dns-hijack` 同语法同语义，命中的 TCP / UDP 流直接交给核心 DNS 应答，
   不进规则；未命中的 53 像其他流量一样走规则。
-- concordd：`EBPF_LOCAL_DNS_MODE` 或 `EBPF_SHARED_DNS_MODE` 不是 `off` 时写 `dns-hijack: [any:53]`，
-  两者都是 `off` 时不写。
+- concordd：运行时投影后（实际模式 `direct` 时启用路径的 dns-mode 已投影为 `off`，§12.3）任一启用路径的
+  dns-mode 不是 `off` 时写 `dns-hijack: [any:53]`，都是 `off` 时不写。
 
 ## 7. `bypass-rule-set` 与 concord rule-providers
 
