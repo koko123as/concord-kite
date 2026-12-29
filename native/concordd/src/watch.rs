@@ -47,13 +47,9 @@ pub fn tick(p: &Paths) {
         }
         c
     };
-    // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the core's mode follows the Wi-Fi it is on. Run
-    // after the state lock is let go: reading the Wi-Fi name may call `cmd wifi status` and
-    // `dumpsys wifi` (up to 5 s each) and the core's controller; wifidirect::tick takes the lock
-    // again only for the switch itself (findings F2-4).
-    if matches!(c, super::Core::Up(_)) {
-        crate::wifidirect::tick(p, &c);
-    }
+    // (Wi-Fi auto direct moved out: the Wi-Fi policy follows rtnetlink / nl80211 events in its own
+    // thread, wifipolicy.rs)
+    let _ = c;
 }
 
 /// What says the installed apps changed: the mtimes of packages.list, /data/user_de and each
