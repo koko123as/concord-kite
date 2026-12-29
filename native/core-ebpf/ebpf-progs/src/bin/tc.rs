@@ -1280,4 +1280,5 @@ fn local_egress_mark(skb: Skb, ethernet: bool, track_process: bool) -> i32 {
 }
 
 classifier!("classifier/local_egress_ethernet_isolated", sing_ebpf_tc_local_ethernet_isolated, |s| local_egress_mark(s, true, false));
+classifier!("classifier/local_egress_raw_ip_isolated", sing_ebpf_tc_local_raw_isolated, |s| local_egress_mark(s, false, false));
 license!();
