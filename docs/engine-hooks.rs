@@ -1,4 +1,5 @@
-//! S0 草案：kite eBPF 入站需要的 concord 通用扩展点（不参与编译）。
+//! S0 契约（定稿，2026-12-30）：kite eBPF 入站需要的 concord 通用扩展点（不参与编译；B2 按此写补丁，
+//! 签名细节可随上游代码调整，语义以本文件和 docs/ebpf-config.md 为准）。
 //!
 //! 约定（AGENTS.md「补丁约定」）：核心不 fork；这些定义以 `native/core-patches/*.patch` 加进
 //! concord 上游（`tools/core.lock` 固定的提交），补丁可以跨多个 crate，但只加通用扩展点，
@@ -10,9 +11,9 @@
 //! | 扩展点 | 定义放在 | 接线 |
 //! |---|---|---|
 //! | ① listener 工厂 | `crates/common/src/ext.rs`（新） | `crates/config/src/listener/parse.rs::parse_listener`（未知 `type` 先查已注册工厂，再报 `unsupport proxy type`）、`listener/mod.rs::ListenerKind::Extension`、`crates/engine/src/inbounds.rs::service`、`crates/inbound/src/listener.rs::Service::Extension`、`listeners.rs::reconcile_with` |
-//! | ② engine hooks | 同上 | `crates/engine/src/engine.rs`（`reset_network` 之后、模式切换、`reload_profile_forcing` / `config_update_as` 成功后）、`crates/engine/src/resources/rule_providers.rs`（provider 更新）、`crates/controller/src/routes.rs`（`PATCH /rules/disable`） |
+//! | ② engine hooks | 同上 | `crates/engine/src/engine.rs`（`reset_network` 之后、`reload_profile_forcing` / `config_update_as` 成功后）、`crates/engine/src/resources/rule_providers.rs`（provider 更新）。不接模式切换与 `PATCH /rules/disable`：预匹配对 concord 恒为空前缀（Q1–Q3 定案，docs/ebpf-config.md §8） |
 //! | ③ socket 注册钩子 | 同上 | `crates/net/src/sockets.rs`（`new_tcp_socket`、`bind_udp*`、`listen_tcp`）、`crates/net/src/held.rs`、`crates/dns/src/dialer.rs`、`crates/inbound/src/bind.rs`、`crates/platform/src/tproxy_udp.rs::bind_foreign`、`crates/engine/src/dns_server.rs`、`crates/platform/src/listen.rs`、`crates/controller/src/lib.rs`、`crates/platform/src/icmp.rs`、`crates/tun/src/redirect/listener.rs` |
-//! | ④ 诊断钩子 | 同上 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的诊断钩子（现补丁 0001 的 `GET /ebpf` 改为经此钩子；传输形式待定 Q4） |
+//! | ④ 诊断钩子（可选） | 同上 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的诊断钩子。Q4 定案（照 NetProxy）：主诊断路径是 concordd 执行 ⑤ 的 `concord tools ebpf status --json` 并经 concordd API 暴露，B2 可以不做本钩子；做则只供展示 |
 //! | ⑤ 预检子命令 | 同上 | `bins/desktop/src/main.rs::main`：`run` 分支之前加 `tools <name> …` 分支（否则落入嵌入模式等 token） |
 //! | ⑥ listener 级 dns-hijack | `crates/tun/src/dns.rs` 的 `DnsMatcher` 移到 / 再导出到 `crates/common/src/dns_relay.rs` | `ListenerDeps::dns` 给 `tunnel.live_dns()`（与 `crates/engine/src/tun.rs` 给 tun 的同一个 `Arc<dyn DnsHijack>`） |
 //!
@@ -23,7 +24,7 @@
 //! sing-box 对照：`adapter.Inbound` + `inbound.Register`（①）、`adapter.NetworkManager` /
 //! `adapter.Router` / `adapter.RuleSet` / `adapter.InterfaceUpdateListener`（②）、
 //! `route/network_ebpf.go` + `common/dialer/ebpf_self_bypass_linux.go`（③）、
-//! `adapter.EBPFDiagnosticsProvider`（④）、`cmd/sing-box/cmd_tools_ebpf.go`（⑤）。
+//! `adapter.EBPFDiagnosticsProvider`（④，可选）、`cmd/sing-box/cmd_tools_ebpf.go`（⑤）。
 
 use std::any::Any;
 use std::ffi::OsString;
@@ -160,37 +161,14 @@ pub trait InboundSink: Send + Sync {
 // ② engine hooks（核心 → 扩展的查询与通知）
 // =====================================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Rule,
-    Global,
-    Direct,
-}
-
-/// 一条 concord 规则的结构化视图（只读快照）。预匹配用；映射哪些条件可静态判定是扩展的事（待定 Q2）。
-#[derive(Clone, Debug)]
-pub struct RuleView {
-    pub index: usize,
-    pub enabled: bool,
-    /// 规则类型原文（`IP-CIDR`、`DST-PORT`、`RULE-SET`、`AND` …）。
-    pub kind: String,
-    pub payload: String,
-    /// 目标（`DIRECT`、`REJECT-DROP`、组名…）。
-    pub target: String,
-    /// `no-resolve`、`src` 等附加参数原文。
-    pub params: Vec<String>,
-    /// 逻辑规则的子规则。
-    pub children: Vec<RuleView>,
-}
+// 不提供出站模式与规则快照：concord 的出站模式（rule / global / direct）等同 NetProxy 主配置首条
+// `clash_mode: Direct` 规则，是预匹配的屏障，sing-box `compilePacketPolicy` 对 concord 规则恒产出空前缀
+// （docs/ebpf-config.md §8）。sing-box 的 `RouteRuleStatusSource` 因此没有对应物。
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     /// 配置重载成功（`PUT` / `PATCH /configs`、SIGHUP）。规格未变的扩展 listener 收到它后重读快照。
     Reloaded,
-    /// `PATCH /configs` 改了 mode（待定 Q3）。
-    ModeChanged(Mode),
-    /// `PATCH /rules/disable` 改了规则启停（sing-box `RouteRuleStatusSource`）。
-    RuleStatusChanged,
     /// 名为 `name` 的 rule-provider 内容更新完成。
     RuleProviderUpdated { name: String },
 }
@@ -207,8 +185,6 @@ pub trait RuleProviderView: Send + Sync {
 }
 
 pub trait EngineHooks: Send + Sync + 'static {
-    fn mode(&self) -> Mode;
-    fn rules(&self) -> Vec<RuleView>;
     fn rule_provider(&self, name: &str) -> Option<Arc<dyn RuleProviderView>>;
     /// 订阅 `EngineEvent`。回调在核心的任务里排队、出锁后按序投递（sing-ebpf runtime 的可重入约定），
     /// 扩展不得在回调里同步调用会回到引擎锁的方法。sing-box：先订阅再读快照，防止漏更新。
@@ -252,14 +228,15 @@ pub trait SocketHook: Send + Sync + 'static {
 }
 
 // =====================================================================================
-// ④ 诊断钩子
+// ④ 诊断钩子（可选）
 // =====================================================================================
 
 pub trait DiagnosticsHook: Send + Sync + 'static {
     /// 路径段名（`"ebpf"` → `GET /ebpf`）。
     fn route(&self) -> &'static str;
     /// `deep` = sing-box `EBPFDiagnosticsRequest.deep`（附内核运行时：程序与 map 占用）。
-    /// None = 当前没有该扩展的 listener（控制器回 404，与现补丁 0001 一致）。传输形式待定（Q4）。
+    /// None = 当前没有该扩展的 listener（控制器回 404，与现补丁 0001 一致）。
+    /// 可选扩展点（Q4 定案）：concordd 不依赖它，面板诊断走 `concord tools ebpf status --json`。
     fn snapshot(&self, deep: bool) -> Option<serde_json::Value>;
 }
 
@@ -284,6 +261,7 @@ pub struct Extensions {
     pub listeners: Vec<Arc<dyn ListenerFactory>>,
     /// ③ 进程级：在引擎建出第一个 socket 之前就位（sing-box 在 NetworkManager 构造时准备 SelfBypass）。
     pub socket_hook: Option<Arc<dyn SocketHook>>,
+    /// ④ 可选；空 = 控制器不加路由。
     pub diagnostics: Vec<Arc<dyn DiagnosticsHook>>,
     pub tools: Vec<Arc<dyn ToolCommand>>,
     /// 进程退出前的清理（sing-box `box_ebpf_cleanup.go`）：`standalone::run` 返回前调用。
