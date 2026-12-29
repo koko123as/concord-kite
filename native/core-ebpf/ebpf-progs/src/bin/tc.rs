@@ -1284,4 +1284,58 @@ classifier!("classifier/local_egress_raw_ip_isolated", sing_ebpf_tc_local_raw_is
 classifier!("classifier/local_egress_ethernet_isolated_process", sing_ebpf_tc_local_ethernet_isolated_process, |s| local_egress_mark(s, true, true));
 classifier!("classifier/local_egress_raw_ip_isolated_process", sing_ebpf_tc_local_raw_isolated_process, |s| local_egress_mark(s, false, true));
 
+/// tc.bpf.c::shared_isolated
+#[inline(always)]
+fn shared_isolated(skb: Skb, ethernet: bool, peer: bool, udp_peer_only: bool) -> i32 {
+    let control = load_control();
+    if control.is_null() {
+        return TC_ACT_UNSPEC;
+    }
+    let control = unsafe { &*control };
+    if control.enabled == 0 || control.delivery_ifindex == 0 {
+        return TC_ACT_UNSPEC;
+    }
+    let mut key = empty_key();
+    let mut source_mac = [0u8; 6];
+    let mut flags = 0u8;
+    let parsed = parse_flow(skb, control, F::SHARED_IPV6, ethernet, true, &mut key, &mut source_mac, Some(&mut flags));
+    if parsed != PARSE_FLOW {
+        return parse_pass(parsed, S::SHARED_FRAGMENT_PASS);
+    }
+    if !ethernet && control.flags & (F::INCLUDE_SOURCE_MAC | F::EXCLUDE_SOURCE_MAC) != 0 {
+        return TC_ACT_UNSPEC;
+    }
+    let decision = shared_decision(control, &key, &source_mac);
+    if decision == PORT_PASS {
+        return TC_ACT_UNSPEC;
+    }
+    if decision == PORT_DROP_SELECTED {
+        return TC_ACT_SHOT;
+    }
+    let action = prepare_isolated(
+        skb,
+        control,
+        &key,
+        0,
+        PATH_SHARED as u32 | if ethernet { RETURN_ETHERNET } else { 0 } | assignment_record(&key, flags),
+    );
+    if action != TC_ACT_REDIRECT {
+        return action;
+    }
+    // Peer redirection resumes ingress without running the veth transmit path. Keep VLAN
+    // handling on the normal path, including hardware tags.
+    let target = control.delivery_ifindex;
+    let protocol = skb.protocol() as u16;
+    if peer
+        && (!udp_peer_only || key.protocol == UDP)
+        && target & DELIVERY_PEER != 0
+        && skb.vlan_present() == 0
+        && (protocol == network_order16(ETH_P_IP) || protocol == network_order16(ETH_P_IPV6))
+    {
+        return unsafe { h::bpf_redirect_peer(target & !DELIVERY_PEER, 0) as i32 };
+    }
+    unsafe { h::bpf_redirect(target & !DELIVERY_PEER, 0) as i32 }
+}
+
+classifier!("classifier/shared_ingress_ethernet_peer", sing_ebpf_tc_shared_ethernet_peer, |s| shared_isolated(s, true, true, false));
 license!();
