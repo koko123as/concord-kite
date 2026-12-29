@@ -26,6 +26,7 @@ pub mod pre_match;
 pub mod prefix;
 pub mod redirect;
 pub mod ruleset;
+pub mod udp;
 
 pub use prefix::Prefix;
 
