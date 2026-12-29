@@ -415,6 +415,48 @@ fn service() {
         "preflight passed: warning logged, report saved",
         format!("preflight passed: log {new_log}"),
     );
+    // a hot reload the core took but its eBPF data plane did not (F1-1): GET /ebpf before the
+    // PUT runs, after it reports the error -> no "已热重载", ERROR with the reason, exit 1, the
+    // reason in run/last_error; a data plane that keeps running after the reload stays OK.
+    // Outside the golden transcript.
+    s.setenv("CONCORD_EBPF_RELOAD_WAIT", Some("1"));
+    s.setenv("CONCORD_EBPF_WAIT", Some("2"));
+    let ej = s.t.join("ebpf.json");
+    let ea = s.t.join("ebpf.after.json");
+    write(&ej, r#"{"running":true,"generation":1,"last_error":null}"#);
+    write(&ea, r#"{"running":false,"generation":2,"last_error":"cgroup socket plane: kernel 5.4 < 5.7"}"#);
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 1
+            && !o.out.contains("已热重载")
+            && o.out.contains("ERROR 核心已接受配置，但 eBPF 数据面没有接受：cgroup socket plane: kernel 5.4 < 5.7"),
+        "apply: data plane error after the hot reload is reported, not 已热重载",
+        format!("apply (data plane refused): rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("eBPF 数据面：cgroup socket plane"),
+        "apply: data plane error in run/last_error",
+        format!("apply (data plane refused): last_error {}", read(d.join("run/last_error"))),
+    );
+    write(&ej, r#"{"running":true,"generation":2,"last_error":null}"#);
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 0 && o.out.contains("OK 已热重载"),
+        "apply: data plane still running after the hot reload: OK",
+        format!("apply (data plane ok): rc {} {}", o.rc, o.both()),
+    );
+    write(&ea, r#"{"running":false,"generation":3,"last_error":"restart failed"}"#);
+    let o = s.svc(&["reload"]);
+    c.check(
+        o.rc == 1 && o.out.contains("eBPF 数据面没有接受：restart failed"),
+        "reload: data plane error after the hot reload is reported",
+        format!("reload (data plane refused): rc {} {}", o.rc, o.both()),
+    );
+    rm(&ej);
+    rm(&ea);
+    s.setenv("CONCORD_EBPF_RELOAD_WAIT", None);
+    s.setenv("CONCORD_EBPF_WAIT", None);
+    rm(s.t.join("ctl.log"));
     s.svc(&["stop"]);
     s.setenv("CONCORD_EBPF_PROBE_FILE", None);
     rm(d.join("run/ebpf.probe.json"));

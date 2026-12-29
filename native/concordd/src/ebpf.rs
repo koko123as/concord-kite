@@ -664,6 +664,35 @@ impl Eb {
         }
     }
 
+    /// After the core took a hot reload (PUT /configs 2xx): wait for the data plane to take the
+    /// new `ebpf:` section and say when it did not. Polls GET /ebpf until the generation moves on
+    /// and the data plane runs again (a restarting reload, CONCORD_EBPF_WAIT seconds at most) or a
+    /// new last_error shows up; an in-place reload keeps the generation, so that wait is short
+    /// (CONCORD_EBPF_RELOAD_WAIT seconds, 2 by default). None: nothing to report (also when the
+    /// core had no eBPF data plane before the reload).
+    pub fn after_reload(&self, before: &Core) -> Option<String> {
+        if !matches!(before, Core::Up(_)) {
+            return None;
+        }
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let (short, long) = (env("CONCORD_EBPF_RELOAD_WAIT", 2), env("CONCORD_EBPF_WAIT", 15));
+        let t = Instant::now();
+        loop {
+            let c = self.core();
+            let moved = generation(&c) != generation(before);
+            let e = c.last_error();
+            let fresh = !e.is_empty() && e != before.last_error();
+            let waited = t.elapsed();
+            if fresh
+                || (moved && (c.running() || !e.is_empty()))
+                || waited >= Duration::from_secs(if moved { long } else { short })
+            {
+                return reload_verdict(before, &c);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// One line for the log: the hooks the core attached and what is missing.
     fn summary(c: &Core) -> String {
         let Some(v) = c.status() else { return String::new() };
@@ -1102,6 +1131,28 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+fn generation(c: &Core) -> Option<String> {
+    c.status().and_then(|v| v.get("generation")).map(Value::js_string)
+}
+
+/// What a hot reload left the data plane with (`before`/`after`: GET /ebpf before the reload
+/// and once it settled): Some(error) when the core reports a new error, or its data plane is
+/// not running with an error after the reload. Only a data plane that answered before counts;
+/// an answer that is no status after it is not judged (no false alarm on a slow controller).
+pub fn reload_verdict(before: &Core, after: &Core) -> Option<String> {
+    if !matches!(before, Core::Up(_)) || !matches!(after, Core::Up(_)) {
+        return None;
+    }
+    let e = after.last_error();
+    if e.is_empty() {
+        return None;
+    }
+    if e != before.last_error() || !after.running() {
+        return Some(e);
+    }
+    None
+}
+
 /// settings.ini EBPF_LOCAL_PLANE as the `ebpf:` section's `local-plane`: Some("cgroup") for the
 /// experimental cgroup socket plane, None for `tc` (the default, the key is left out) and
 /// anything else (settings.def only allows tc / cgroup).
@@ -1133,6 +1184,27 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(d.join("settings.ini"), ini).unwrap();
         Eb::new(&Paths { dir: d, run, ..Paths::from_env() })
+    }
+
+    #[test]
+    fn reload_verdict_reports_data_plane_errors() {
+        let ok = up(r#"{"running":true,"generation":1}"#);
+        // the core has no eBPF data plane: nothing to judge
+        assert_eq!(reload_verdict(&Core::NoHooks, &up(r#"{"running":false,"last_error":"x"}"#)), None);
+        assert_eq!(reload_verdict(&ok, &Core::Down), None);
+        // took it: still running, no error
+        assert_eq!(reload_verdict(&ok, &up(r#"{"running":true,"generation":2}"#)), None);
+        // a restarting reload that failed: down with the error
+        let failed = up(r#"{"running":false,"generation":2,"last_error":"cgroup v2 needs Linux 5.7"}"#);
+        assert_eq!(reload_verdict(&ok, &failed).as_deref(), Some("cgroup v2 needs Linux 5.7"));
+        // an in-place reload that kept the previous tables but reported a new error
+        let kept = up(r#"{"running":true,"generation":1,"last_error":"reload: direct tables"}"#);
+        assert_eq!(reload_verdict(&ok, &kept).as_deref(), Some("reload: direct tables"));
+        // the same old error on a running data plane is not this reload's
+        assert_eq!(reload_verdict(&kept, &kept), None);
+        // still down with the old error: the reload did not bring it back
+        let down = up(r#"{"running":false,"generation":3,"last_error":"e"}"#);
+        assert_eq!(reload_verdict(&down, &down).as_deref(), Some("e"));
     }
 
     #[test]

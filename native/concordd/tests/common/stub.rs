@@ -635,14 +635,24 @@ fn fake_core() -> i32 {
 }
 
 /// The fake core's controller (BaseHTTPRequestHandler of the old python core: HTTP/1.0, 501
-/// for anything but PUT)
+/// for anything but PUT). GET /ebpf answers $STUB_DIR/ebpf.json when it exists (not logged;
+/// 501 without it, as before); a PUT puts $STUB_DIR/ebpf.after.json in its place (the data
+/// plane's state after the reload).
 fn controller(mut s: std::net::TcpStream) {
     let Some(r) = http::read_request(&mut s) else { return };
+    if r.method == "GET" && r.target == "/ebpf" {
+        if let Ok(b) = fs::read(rec_file("ebpf.json")) {
+            return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], &b);
+        }
+    }
     if r.method != "PUT" {
         return http::respond(&mut s, "HTTP/1.0", 501, &[("Content-Type", "text/html;charset=utf-8")], b"");
     }
     let auth = r.header("Authorization").unwrap_or("None").to_string();
     append(&rec_file("ctl.log"), &format!("PUT {} auth={auth} {}", r.target, String::from_utf8_lossy(&r.body)));
+    if rec_file("ebpf.after.json").is_file() {
+        let _ = fs::rename(rec_file("ebpf.after.json"), rec_file("ebpf.json"));
+    }
     // pop the next queued answer
     let q = rec_file("ctl.queue");
     let words: Vec<String> = fs::read_to_string(&q).unwrap_or_default().split_whitespace().map(String::from).collect();

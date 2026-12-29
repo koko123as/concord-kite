@@ -568,6 +568,8 @@ impl<'a> Svc<'a> {
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
@@ -576,6 +578,9 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 self.save_rev(&self.genf(), "apply");
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused("profile applied (hot reload)", &e);
+                }
                 self.log("profile applied (hot reload)");
                 self.say(&format!("OK 已热重载{w}"));
                 0
@@ -628,6 +633,17 @@ impl<'a> Svc<'a> {
         }
     }
 
+    /// The core took the profile (its routing is in effect, so nothing is rolled back) but its
+    /// eBPF data plane reported an error for the new `ebpf:` section: no "已热重载", the error in
+    /// run/last_error and the log, exit 1.
+    fn data_plane_refused(&mut self, what: &str, e: &str) -> i32 {
+        let e = redact(e, &self.tok);
+        let _ = fs::write(self.errf(), format!("eBPF 数据面：{e}\n"));
+        self.log(&format!("{what}, but the eBPF data plane reported: {e}"));
+        self.say(&format!("ERROR 核心已接受配置，但 eBPF 数据面没有接受：{e}"));
+        1
+    }
+
     fn rollback(&mut self, ts: &str) -> i32 {
         if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
             self.say("ERROR bad revision");
@@ -644,6 +660,8 @@ impl<'a> Svc<'a> {
         }
         let next = self.run().join("profile.next.yaml");
         copy600(&rev, &next);
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
                 crate::wifidirect::mark_reload(self.p);
@@ -651,6 +669,9 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 let _ = fs::write(self.run().join("rev.cur"), format!("{ts}\n"));
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused(&format!("rolled back to revision {ts}"), &e);
+                }
                 self.log(&format!("rolled back to revision {ts}"));
                 let when = ts.parse::<i64>().ok().map(|t| strftime(t, "%m-%d %H:%M")).unwrap_or_else(|| ts.to_string());
                 self.say(&format!("OK 已回滚到 {when}（下次应用或重启核心时会重新生成）"));
@@ -670,9 +691,14 @@ impl<'a> Svc<'a> {
             return 0;
         }
         let gen = self.genf();
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
                 crate::wifidirect::mark_reload(self.p);
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused("profile reloaded", &e);
+                }
                 self.say("OK");
                 0
             }
