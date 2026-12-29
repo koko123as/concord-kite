@@ -206,13 +206,23 @@ export interface Status {
   /** Wi-Fi policy (schema 6 WIFI_POLICY_*): what concordd's last pass saw and did; absent until
    * concordd reports it (the panel then shows no mode source) */
   wifiPolicy?: WifiPolicyStatus | null;
-  /** EBPF_LOCAL_PLANE and, on cgroup, what the running core reported for its socket hooks
-   * (`active`, `off`, `failed: why`; "" when not known); absent from older modules */
+  /** schema 6 EBPF_LOCAL_DATA_PLANE / EBPF_LOCAL_ENABLED and, on cgroup, what the running core
+   * reported for its socket hooks (`active`, `off`, `failed: why`; "" when not known); absent from
+   * older modules */
   localPlane?: LocalPlaneStatus;
 }
+/** status.localPlane (schema 6). Older modules send `setting: 'tc'` (EBPF_LOCAL_PLANE), which the
+ *  5→6 migration renamed to `socket_assign`; read it through {@link localPlaneSetting}. */
 export interface LocalPlaneStatus {
-  setting: 'tc' | 'cgroup' | string;
+  /** EBPF_LOCAL_DATA_PLANE */
+  setting: 'socket_assign' | 'cgroup' | string;
+  /** EBPF_LOCAL_ENABLED; absent = enabled (schema 6 default 1) */
+  enabled?: boolean;
   state: string;
+}
+/** The schema 6 data plane a status localPlane names (legacy `tc` → `socket_assign`). */
+export function localPlaneSetting(lp: LocalPlaneStatus): 'socket_assign' | 'cgroup' | string {
+  return lp.setting === 'tc' ? 'socket_assign' : lp.setting;
 }
 /** status.wifiPolicy: every field optional, the panel shows only what is there. */
 export interface WifiPolicyStatus {

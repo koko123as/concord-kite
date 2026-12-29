@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'preact/hooks';
-import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { EBPF_PRECHECK_NOTE, ebpfDiagnostics, getJson, localPlaneSetting, type WifiPolicyStatus, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
 import { Button, confirmDialog, Empty, inputDialog, ListItem, optionsSheet, Page, Section, Segmented, Spinner, SwitchItem } from '../ui/kit';
+import { MODE_NAMES } from './dashboard';
 import { Providers } from './proxies';
 import { Access } from './access';
 import { Logs } from './logs';
@@ -165,6 +166,46 @@ const WIFI_MODE_OPTS = [
   { value: 'whitelist', label: '白名单', sub: '只有名单里的 Wi-Fi 保持代理，其余 Wi-Fi 切到直连' },
 ];
 
+/** What the running core says about the cgroup socket hooks (status localPlane.state). */
+export function localPlaneState(state: string): { ok: boolean; text: string } {
+  if (state === 'active') return { ok: true, text: '已生效：本机流量由 cgroup 套接字钩子接管' };
+  if (state.startsWith('failed')) {
+    const why = state.replace(/^failed:?\s*/, '');
+    return { ok: false, text: `cgroup 钩子挂载失败${why ? `：${why}` : ''}。本机流量没有被接管，不会自动回退；可改回 socket_assign` };
+  }
+  if (state === 'off') return { ok: false, text: '核心没有启用 cgroup 套接字钩子，本机流量没有被接管' };
+  return { ok: true, text: '等待核心报告状态' };
+}
+
+/** 网络 → 本机 → cgroup 接管状态: shown only while the core runs, the local path is on and both the
+ *  saved EBPF_LOCAL_DATA_PLANE and the status report say cgroup (socket_assign has no extra state). */
+function LocalPlaneState() {
+  const lp = useStore((st) => st.status?.localPlane);
+  const running = useRunning();
+  const { get } = useSettings();
+  if (!running || !lp || lp.enabled === false || localPlaneSetting(lp) !== 'cgroup') return null;
+  if (get('EBPF_LOCAL_ENABLED') !== '1' || get('EBPF_LOCAL_DATA_PLANE') !== 'cgroup') return null;
+  const r = localPlaneState(lp.state);
+  return <ListItem class={r.ok ? undefined : 'danger'} icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={r.text} />;
+}
+
+/** status.wifiPolicy as one line: what concordd's last pass saw and did. */
+export function wifiPolicyText(w: WifiPolicyStatus | null | undefined): string {
+  if (!w) return '等待模块报告';
+  if (!w.enabled) return '未开启';
+  const list = w.mode === 'whitelist' ? '白名单' : '黑名单';
+  const where = w.wifi === false ? '当前非 Wi-Fi 网络' : w.ssid ? `Wi-Fi「${w.ssid}」` : '当前 Wi-Fi（名称未知）';
+  const act = w.active ? '实际模式已切到直连' : `使用默认模式${w.defaultMode ? `「${MODE_NAMES[w.defaultMode] || w.defaultMode}」` : ''}`;
+  return `${list}：${where}，${act}${w.note ? `。${w.note}` : ''}`;
+}
+
+function WifiPolicyState() {
+  const running = useRunning();
+  const w = useStore((s) => s.status?.wifiPolicy);
+  if (!running || w === undefined) return null;
+  return <ListItem title="状态" subtitle={wifiPolicyText(w)} />;
+}
+
 /** An enum key of settings.def shown as one row with an options sheet. */
 export function EnumSetting(props: { k: string; title: string; sub?: string; options: { value: string; label: string; sub?: string }[]; fallback: string; disabled?: boolean }) {
   const { get, save, s } = useSettings();
@@ -193,6 +234,7 @@ function NetworkPage() {
       <Section title="本机" icon="shield" footer="本机应用的流量由核心内的 eBPF 入站接管；修改后重新生成配置并重载核心，已有连接可能中断。">
         <Bool k="EBPF_LOCAL_ENABLED" title="接管本机流量" />
         <EnumSetting k="EBPF_LOCAL_DATA_PLANE" title="数据面" options={LOCAL_PLANE_OPTS} fallback="socket_assign" disabled={!localOn} />
+        <LocalPlaneState />
         <EnumSetting k="EBPF_LOCAL_DNS_MODE" title="DNS 模式" options={DNS_OPTS} fallback="respect_policy" disabled={!localOn} />
         <Bool k="EBPF_LOCAL_IPV6" title="IPv6" sub="同时接管 IPv6" disabled={!localOn} />
         <Bool k="EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS" title="绕过私有地址" disabled={!localOn} />
@@ -254,6 +296,7 @@ function WifiPolicySection() {
         <TextSetting k="WIFI_BLACKLIST" title="黑名单" hint="空格分隔；名称里有空格时用单引号括起来" validate={ssids} keepSpaces />
       )}
       <Bool k="WIFI_PROXY_ON_NON_WIFI" title="非 Wi-Fi 时代理" sub="移动数据或有线网络下使用默认模式；关闭则切到直连" disabled={!on} />
+      <WifiPolicyState />
     </Section>
   );
 }

@@ -266,7 +266,7 @@ function SpeedCard() {
 }
 
 // ---------------------------------------------------------------- outbound mode
-const MODE_NAMES: Record<string, string> = { rule: '规则', global: '全局', direct: '直连' };
+export const MODE_NAMES: Record<string, string> = { rule: '规则', global: '全局', direct: '直连' };
 
 /** Where the mode came from, when the Wi-Fi policy (optional status wifiPolicy) switched it to
  * direct; '' when concordd does not report it or the policy is not acting. */
