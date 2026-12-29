@@ -17,6 +17,7 @@
 pub mod bpf;
 pub mod cgroup;
 pub mod netlink;
+pub mod tc;
 
 use core_ebpf_config::kernel_probe::{
     BpfHelper, BpfMapType, BpfProgramType, KernelProbePlan, KernelProber, ProbeError, ProbeLink, ProbeObject, Rlimit,
