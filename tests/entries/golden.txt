@@ -188,7 +188,7 @@ tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
 tree: ./scripts/settings.def 755 c05056039277
-tree: ./settings.ini 600 6cfe600da05c
+tree: ./settings.ini 600 ed90a9c77b88
 tree: ./settings.ini.new 644 a28ac329c975
 tree: ./token 600 tok
 upgrade: old httpd killed
