@@ -37,10 +37,15 @@ pub const MAPS: &[MapSpec] = &[
     m("cgroup_socket_bypass", "sb_cg_sock_byp", Some(LruHash), None, 0),
     m("cgroup_bypass_port", "sb_cg_byp_port", Some(Hash), None, NP),
     m("cgroup_uid_policy", "sb_cg_uid", Some(LpmTrie), None, NP),
+    m("cgroup_bypass_ipv4", "sb_cg_bypass4", Some(LpmTrie), None, NP),
+    m("cgroup_bypass_ipv6", "sb_cg_bypass6", Some(LpmTrie), None, NP),
+    m("cgroup_host_ipv4", "sb_cg_host4", Some(Hash), None, NP),
+    m("cgroup_host_ipv6", "sb_cg_host6", Some(Hash), None, NP),
     m("cgroup_udp_release_watch", "sb_cg_rel_watch", Some(Hash), None, NP),
     m("cgroup_udp_release_stats", "sb_cg_rel_stat", Some(PerCpuArray), Some(crate::abi::cgroup_stat::COUNT), 0),
     m("cgroup_udp_release_events", "sb_cg_rel_evt", Some(RingBuf), Some(crate::abi::CGROUP_UDP_RELEASE_RING_SIZE), 0),
-    m("cgroup_socket_peer", "sb_cg_sk_peer", Some(SkStorage), Some(0), NP),
+    // SB_EBPF_USE_SK_STORAGE variants only (cgroup_maps.go: key 4, value 20).
+    m("cgroup_socket_peer_storage", "sb_cg_sk_peer", Some(SkStorage), Some(0), NP),
     m("cgroup_tcp_peer", "sb_cg_tcp_peer", Some(LruHash), None, 0),
     m("cgroup_udp_peer", "sb_cg_peer", None, None, 0),
     m("icmp_echo_reply_control", "sb_icmp_ctl", Some(Array), Some(1), 0),
@@ -52,15 +57,16 @@ pub const MAPS: &[MapSpec] = &[
     m("private_control_map", "sb_private_ctl", Some(Array), Some(1), 0),
     m("private_listeners", "sb_private_sock", Some(SockMap), Some(4), 0),
     m("private_entry_map", "sb_private_gate", Some(Array), Some(1), 0),
-    // self_bypass.go::createMap / createStorage
-    m("sb_self_sockets", "sb_self_sockets", Some(Hash), None, NP),
-    m("sb_self_store", "sb_self_store", Some(SkStorage), Some(0), NP),
+    // tc.go::newTC tc_self_sockets / tc_self_storage (tc_storage.bpf.c only, key 4, value 4);
+    // self_bypass.go::createMap / createStorage create the same kernel maps, which replace
+    // these at load time.
+    m("tc_self_sockets", "sb_self_sockets", Some(Hash), None, NP),
+    m("tc_self_storage", "sb_self_store", Some(SkStorage), Some(0), NP),
     // process_tracker.go::NewProcessTracker
     m("sb_proc_owner", "sb_proc_owner", Some(LruHash), None, 0),
     m("sb_proc_stats", "sb_proc_stats", Some(PerCpuArray), Some(crate::process::STAT_COUNT), 0),
     m("sb_proc_uid", "sb_proc_uid", Some(LpmTrie), None, NP),
-    // tc.go::newTC map overrides and shared_network_backend.go overrides (tc_self_sockets /
-    // tc_self_storage reuse sb_self_sockets / sb_self_store above).
+    // tc.go::newTC map overrides and shared_network_backend.go overrides.
     m("tc_control", "sb_tc_ctl", Some(Array), Some(1), 0),
     m("tc_bypass_marks", "sb_tc_byp_mark", Some(Array), Some(1), 0),
     m("tc_listener_sockets", "sb_tc_listen", Some(SockMap), Some(4), 0),
@@ -88,6 +94,9 @@ pub const MAPS: &[MapSpec] = &[
     m("shared_flow_by_original", "sb_sh_orig", Some(Hash), None, NP),
     m("shared_bypass_flow", "sb_sh_bypass", Some(LruHash), None, 0),
     m("shared_flow_by_token", "sb_sh_token", Some(Hash), None, NP),
+    // shared_network_backend.go::createSharedBypassMap: declared as hash, created as LPM trie.
+    m("shared_bypass_ipv4", "sb_sh_bypass4", Some(LpmTrie), None, NP),
+    m("shared_bypass_ipv6", "sb_sh_bypass6", Some(LpmTrie), None, NP),
     m("shared_host_ipv4", "sb_sh_host4", Some(Hash), None, NP),
     m("shared_host_ipv6", "sb_sh_host6", Some(Hash), None, NP),
     m("shared_include_source_ipv4", "sb_sh_inc4", Some(LpmTrie), None, NP),
