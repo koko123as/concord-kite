@@ -48,6 +48,10 @@ path = "src/bin/tc.rs"
 name = "shared_network"
 path = "src/bin/shared_network.rs"
 
+[[bin]]
+name = "icmp_echo_reply"
+path = "src/bin/icmp_echo_reply.rs"
+
 [profile.dev]
 opt-level = 3
 debug = false
