@@ -159,6 +159,53 @@ jobs:
       - name: Build (eBPF object via build.rs)
         run: cargo +stable build --release -j1
 
+      # core-ebpf-progs (sing-ebpf native/*.bpf.c in aya-ebpf): every object the loader takes,
+      # the 16 cgroup.bpf.c variants (cgroup_program.go::cgroupObjectVariants names) and tc_storage,
+      # into one directory for the full-build ABI table check below
+      - name: BPF objects (ebpf-progs, all variants)
+        working-directory: native/core-ebpf/ebpf-progs
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bpf-progs
+        run: |
+          out="$RUNNER_TEMP/bpf-objs"
+          mkdir -p "$out"
+          rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
+          build() { cargo +nightly build --release -j1 -Z build-std=core --target bpfel-unknown-none "$@"; }
+          build --bins
+          for b in private_lookup tc shared_network icmp_echo_reply; do cp "$rel/$b" "$out/$b.o"; done
+          build --bin tc --features tc-storage
+          cp "$rel/tc" "$out/tc_storage.o"
+          for i in $(seq 0 15); do
+            f=() n=cgroup
+            (( i & 1 )) && f+=(cg-direct-tgid) n+=_tgid
+            (( i & 2 )) && f+=(cg-mark-bypass) n+=_mark
+            (( i & 4 )) && f+=(cg-sk-storage) n+=_storage
+            (( i & 8 )) && f+=(cg-coarse-time) n+=_coarse
+            build --bin cgroup --features "$(IFS=,; echo "${f[*]}")"
+            cp "$rel/cgroup" "$out/$n.o"
+          done
+          ls -l "$out"
+          # no build-host path or user name in the objects (BTF line_info file names)
+          if strings -a "$out"/*.o | grep -E "$HOME|$GITHUB_WORKSPACE|$RUNNER_TEMP|runner"; then
+            echo "build-host paths in the BPF objects" >&2; exit 1
+          fi
+          echo "KITE_EBPF_OBJ_DIR=$out" >> "$GITHUB_ENV"
+
+      # abi / asm / loader unit and fixture tests (not part of the root package's cargo test),
+      # then the full-build ABI table check on the objects built above
+      - name: Loader tests (unprivileged) and ABI tables (full build)
+        run: |
+          cargo +stable test --release -j1 -p core-ebpf-abi -p core-ebpf-asm -p core-ebpf-loader
+          cargo +stable test --release -j1 -p core-ebpf-loader --test abi_tables -- --ignored
+
+      # core-ebpf-loader: the rewritten objects through the running kernel's verifier (real
+      # bpf(2)); cargo stays the runner user, only the test binary runs under sudo
+      - name: Loader tests (privileged, sudo)
+        run: >-
+          cargo +stable test --release -j1 -p core-ebpf-loader --test privileged
+          --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
+          -- --ignored --test-threads=1
+
       - name: Unit tests (incl. the stack check of the embedded object)
         run: cargo +stable test --release -j1
 
