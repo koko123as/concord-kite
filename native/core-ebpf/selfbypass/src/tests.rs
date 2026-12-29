@@ -9,7 +9,11 @@ impl CookieMap for FakeMap {
         Ok(())
     }
     fn delete(&self, c: u64) -> io::Result<()> {
-        if self.0.lock().unwrap().remove(&c) { Ok(()) } else { Err(io::Error::from_raw_os_error(2)) }
+        if self.0.lock().unwrap().remove(&c) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(2))
+        }
     }
 }
 struct FdCookie;

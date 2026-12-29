@@ -77,8 +77,5 @@ fn mark_probe_hooks() {
     assert_eq!(cgroup_mark_probe_hooks(false, false), vec![Inet4Connect]);
     assert_eq!(cgroup_mark_probe_hooks(false, true), vec![Inet4Connect, Inet6Connect]);
     assert_eq!(cgroup_mark_probe_hooks(true, false), vec![Inet4Connect, Udp4Sendmsg]);
-    assert_eq!(
-        cgroup_mark_probe_hooks(true, true),
-        vec![Inet4Connect, Inet6Connect, Udp4Sendmsg, Udp6Sendmsg]
-    );
+    assert_eq!(cgroup_mark_probe_hooks(true, true), vec![Inet4Connect, Inet6Connect, Udp4Sendmsg, Udp6Sendmsg]);
 }
