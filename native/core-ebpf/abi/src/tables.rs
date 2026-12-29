@@ -1,4 +1,4 @@
-//! Map and program name tables (partial): sing-ebpf `internal/core/cgroup_maps.go`
+//! Map and program name tables: sing-ebpf `internal/core/cgroup_maps.go`
 //! `cgroupMapOverrides`, `icmp_echo_reply_backend.go`, `map_count.go`, `process_tracker.go`
 //! and `program_name.go`. `capacity: None` means the Go loader sizes the map at runtime
 //! (from the capacity plan / UDP layout); `map_type: None` means the type depends on the
@@ -46,10 +46,12 @@ pub const MAPS: &[MapSpec] = &[
     m("icmp_echo_reply_control", "sb_icmp_ctl", Some(Array), Some(1), 0),
     m("icmp_echo_reply_stats", "sb_icmp_stat", Some(PerCpuArray), Some(crate::icmp::STAT_COUNT), 0),
     m("count_requests", "sb_count_req", Some(Hash), Some(crate::map_count::COUNT_REQUESTS_ENTRIES), 0),
-    // private_lookup.bpf.c maps: no rename found in the Go loader (unverified).
-    m("private_control_map", "private_control_map", Some(Array), Some(1), 0),
-    m("private_listeners", "private_listeners", Some(SockMap), Some(4), 0),
-    m("private_entry_map", "private_entry_map", Some(Array), Some(1), 0),
+    // private_lookup.bpf.c maps, renamed by tc.go::LoadPrivateLookup. The control map and the
+    // listener sockmap are replaced by tc_control / tc_listener_sockets (MapReplacements), so
+    // only sb_private_gate is created by that object.
+    m("private_control_map", "sb_private_ctl", Some(Array), Some(1), 0),
+    m("private_listeners", "sb_private_sock", Some(SockMap), Some(4), 0),
+    m("private_entry_map", "sb_private_gate", Some(Array), Some(1), 0),
     // self_bypass.go::createMap / createStorage
     m("sb_self_sockets", "sb_self_sockets", Some(Hash), None, NP),
     m("sb_self_store", "sb_self_store", Some(SkStorage), Some(0), NP),
@@ -120,60 +122,81 @@ pub struct ProgramSpec {
     pub section: &'static str,
     /// C function name in the object.
     pub c_function: &'static str,
-    /// Kernel name the loader gives it; `None` = not renamed by the Go loader (verified only
-    /// for cgroup programs, which keep their C name; TC/ICMP/shared mapping to the
-    /// `program_name.go` names is still to be cross-checked).
-    pub kernel_name: Option<&'static str>,
+    /// Kernel name the Go loader gives it (`programSelection.kernelProgramName`, from
+    /// `program_name.go`, `tc.go`, `shared_network_backend.go`, `icmp_echo_reply_backend.go`).
+    /// Several sections share one name because the loader picks exactly one of them.
+    /// Cgroup programs get `_<slot hex>` appended for instance slots other than 0
+    /// (`cgroup_attachment.go::cgroupKernelProgramName`).
+    pub kernel_name: &'static str,
 }
-const fn p(s: &'static str, f: &'static str, k: Option<&'static str>) -> ProgramSpec {
+const fn p(s: &'static str, f: &'static str, k: &'static str) -> ProgramSpec {
     ProgramSpec { section: s, c_function: f, kernel_name: k }
 }
 
-/// Programs of the C objects, sections from the real `SEC()` lines (`native/*.bpf.c`) and
-/// cgroup programs from `internal/bpfgen/cgroup_bpfeb.go`.
+/// Programs of the C objects, sections from the real `SEC()` lines (`native/*.bpf.c`,
+/// `native/tc_isolation.h`), kernel names from `cgroup_backend.go::cgroupProgramDefinitions` +
+/// `cgroup_program.go::cgroupProgramSection` (cgroup), `tc.go::loadTCResources`,
+/// `tc.go::useDirectTCPListenersLocked`, `tc.go::LoadPrivateLookup`, the netkit loader in
+/// `tc.go` (`sb_nk_*`), `tc_redirect.go` / `tc_transport_integration.go` (peer variants share
+/// the shared-ethernet name), `shared_network_backend.go` and `icmp_echo_reply_backend.go`.
 pub const PROGRAMS: &[ProgramSpec] = &[
-    // cgroup.bpf.c
-    p("cgroup/connect4_cookie", "sb_ebpf_conn4_cookie", None),
-    p("cgroup/connect4_cookie_tcp", "sb_ebpf_conn4_cookie_tcp", None),
-    p("cgroup/connect4_cookie_udp", "sb_ebpf_conn4_cookie_udp", None),
-    p("cgroup/sendmsg4_cookie", "sb_ebpf_udp4_cookie", None),
-    p("cgroup/connect6_cookie", "sb_ebpf_conn6_cookie", None),
-    p("cgroup/connect6_cookie_tcp", "sb_ebpf_conn6_cookie_tcp", None),
-    p("cgroup/connect6_cookie_udp", "sb_ebpf_conn6_cookie_udp", None),
-    p("cgroup/connect6_mapped_cookie", "sb_ebpf_conn6_mapped_cookie", None),
-    p("cgroup/connect6_mapped_cookie_tcp", "sb_ebpf_conn6_mapped_cookie_tcp", None),
-    p("cgroup/connect6_mapped_cookie_udp", "sb_ebpf_conn6_mapped_cookie_udp", None),
-    p("cgroup/sendmsg6_cookie", "sb_ebpf_udp6_cookie", None),
-    p("cgroup/sendmsg6_mapped_cookie", "sb_ebpf_udp6_mapped_cookie", None),
-    p("cgroup/recvmsg4", "sb_ebpf_urcv4_c", None),
-    p("cgroup/recvmsg6", "sb_ebpf_urcv6_c", None),
-    p("cgroup/recvmsg6_mapped", "sb_ebpf_urcv6_mapped_c", None),
-    p("cgroup/getpeername4", "sb_ebpf_peer4_c", None),
-    p("cgroup/getpeername6", "sb_ebpf_peer6_c", None),
-    p("cgroup/getpeername6_mapped", "sb_ebpf_peer6_mapped_c", None),
-    p("cgroup/sock_release_cookie", "sb_ebpf_rel_cookie", Some("sb_ebpf_rel")),
-    p("cgroup/sock_release_notify", "sb_ebpf_rel_notify", None),
-    // tc.bpf.c
-    p("sk_lookup", "sing_ebpf_sk_lookup_udp", None),
-    p("classifier/local_egress_ethernet_isolated", "sing_ebpf_tc_local_ethernet_isolated", None),
-    p("classifier/local_egress_raw_ip_isolated", "sing_ebpf_tc_local_raw_isolated", None),
-    p("classifier/local_egress_ethernet_isolated_process", "sing_ebpf_tc_local_ethernet_isolated_process", None),
-    p("classifier/local_egress_raw_ip_isolated_process", "sing_ebpf_tc_local_raw_isolated_process", None),
-    p("classifier/shared_ingress_ethernet_udp_peer", "sing_ebpf_tc_shared_ethernet_udp_peer", None),
-    p("classifier/shared_ingress_ethernet_peer", "sing_ebpf_tc_shared_ethernet_peer", None),
-    p("classifier/shared_ingress_ethernet_isolated", "sing_ebpf_tc_shared_ethernet_isolated", None),
-    p("classifier/shared_ingress_raw_ip_isolated", "sing_ebpf_tc_shared_raw_isolated", None),
+    // cgroup.bpf.c (all 16 object variants)
+    p("cgroup/connect4_cookie", "sb_ebpf_conn4_cookie", "sb_ebpf_conn4"),
+    p("cgroup/connect4_cookie_tcp", "sb_ebpf_conn4_cookie_tcp", "sb_ebpf_conn4"),
+    p("cgroup/connect4_cookie_udp", "sb_ebpf_conn4_cookie_udp", "sb_ebpf_conn4"),
+    p("cgroup/sendmsg4_cookie", "sb_ebpf_udp4_cookie", "sb_ebpf_udp4"),
+    p("cgroup/connect6_cookie", "sb_ebpf_conn6_cookie", "sb_ebpf_conn6"),
+    p("cgroup/connect6_cookie_tcp", "sb_ebpf_conn6_cookie_tcp", "sb_ebpf_conn6"),
+    p("cgroup/connect6_cookie_udp", "sb_ebpf_conn6_cookie_udp", "sb_ebpf_conn6"),
+    p("cgroup/connect6_mapped_cookie", "sb_ebpf_conn6_mapped_cookie", "sb_ebpf_conn6"),
+    p("cgroup/connect6_mapped_cookie_tcp", "sb_ebpf_conn6_mapped_cookie_tcp", "sb_ebpf_conn6"),
+    p("cgroup/connect6_mapped_cookie_udp", "sb_ebpf_conn6_mapped_cookie_udp", "sb_ebpf_conn6"),
+    p("cgroup/sendmsg6_cookie", "sb_ebpf_udp6_cookie", "sb_ebpf_udp6"),
+    p("cgroup/sendmsg6_mapped_cookie", "sb_ebpf_udp6_mapped_cookie", "sb_ebpf_udp6"),
+    p("cgroup/recvmsg4", "sb_ebpf_urcv4_c", "sb_ebpf_urcv4"),
+    p("cgroup/recvmsg6", "sb_ebpf_urcv6_c", "sb_ebpf_urcv6"),
+    p("cgroup/recvmsg6_mapped", "sb_ebpf_urcv6_mapped_c", "sb_ebpf_urcv6"),
+    p("cgroup/getpeername4", "sb_ebpf_peer4_c", "sb_ebpf_peer4"),
+    p("cgroup/getpeername6", "sb_ebpf_peer6_c", "sb_ebpf_peer6"),
+    p("cgroup/getpeername6_mapped", "sb_ebpf_peer6_mapped_c", "sb_ebpf_peer6"),
+    // Both release programs load as `sb_ebpf_rel`; `sb_ebpf_rel_notify` is only the
+    // diagnostic label `cgroup_runtime.go::udpStateDiagnosticsLocked` reports for the notify
+    // variant, never a kernel name (it would not fit the 15-byte limit).
+    p("cgroup/sock_release_cookie", "sb_ebpf_rel_cookie", "sb_ebpf_rel"),
+    p("cgroup/sock_release_notify", "sb_ebpf_rel_notify", "sb_ebpf_rel"),
+    // tc.bpf.c / tc_storage.bpf.c (+ tc_isolation.h)
+    p("sk_lookup", "sing_ebpf_sk_lookup_udp", "sb_udp_lookup"),
+    p("classifier/local_egress_ethernet_isolated", "sing_ebpf_tc_local_ethernet_isolated", "sb_tc_local_l2"),
+    p("classifier/local_egress_raw_ip_isolated", "sing_ebpf_tc_local_raw_isolated", "sb_tc_local_l3"),
+    p("classifier/local_egress_ethernet_isolated_process", "sing_ebpf_tc_local_ethernet_isolated_process", "sb_tc_local_l2"),
+    p("classifier/local_egress_raw_ip_isolated_process", "sing_ebpf_tc_local_raw_isolated_process", "sb_tc_local_l3"),
+    // Only in tc.bpf.c (not tc_storage.bpf.c): integration-harness trial.
+    p("classifier/shared_ingress_ethernet_udp_peer", "sing_ebpf_tc_shared_ethernet_udp_peer", "sb_tc_share_l2"),
+    p("classifier/shared_ingress_ethernet_peer", "sing_ebpf_tc_shared_ethernet_peer", "sb_tc_share_l2"),
+    p("classifier/shared_ingress_ethernet_isolated", "sing_ebpf_tc_shared_ethernet_isolated", "sb_tc_share_l2"),
+    p("classifier/shared_ingress_raw_ip_isolated", "sing_ebpf_tc_shared_raw_isolated", "sb_tc_share_l3"),
+    p("classifier/isolated_delivery", "sing_ebpf_tc_isolated_delivery", "sb_tc_deliver"),
+    p("classifier/isolated_delivery_legacy", "sing_ebpf_tc_isolated_delivery_legacy", "sb_tc_deliver"),
+    p("classifier/isolated_delivery_udp", "sing_ebpf_tc_isolated_delivery_udp", "sb_tc_deliver"),
+    p("classifier/isolated_delivery_direct", "sing_ebpf_tc_isolated_delivery_direct", "sb_tc_deliver"),
+    p("classifier/isolated_delivery_udp_direct", "sing_ebpf_tc_isolated_delivery_udp_direct", "sb_tc_deliver"),
+    p("classifier/isolated_delivery_sk_lookup", "sing_ebpf_tc_isolated_delivery_sk_lookup", "sb_tc_sklup"),
+    p("classifier/isolated_delivery_sk_lookup_udp", "sing_ebpf_tc_isolated_delivery_sk_lookup_udp", "sb_tc_sklup"),
+    p("classifier/isolated_netkit_delivery", "sing_ebpf_netkit_delivery", "sb_nk_deliver"),
+    // tc path uses `sb_tc_return`; the netkit loader loads the same section as `sb_nk_return`.
+    p("classifier/isolated_return", "sing_ebpf_tc_isolated_return", "sb_tc_return"),
+    p("classifier/netkit_reserved_return", "sing_ebpf_netkit_reserved_return", "sb_nk_return"),
     // shared_network.bpf.c
-    p("classifier/ingress", "sing_ebpf_shared_ingress", Some("sb_share_in")),
-    p("classifier/egress", "sing_ebpf_shared_egress", Some("sb_share_out")),
+    p("classifier/ingress", "sing_ebpf_shared_ingress", "sb_share_in"),
+    p("classifier/egress", "sing_ebpf_shared_egress", "sb_share_out"),
     // icmp_echo_reply.bpf.c
-    p("classifier/icmp_echo_reply_local_reply_ethernet", "sing_ebpf_icmp_echo_reply_local_reply_ethernet", Some("sb_icmp_lcl_e")),
-    p("classifier/icmp_echo_reply_local_reply_raw_ip", "sing_ebpf_icmp_echo_reply_local_reply_raw_ip", Some("sb_icmp_lcl_r")),
-    p("classifier/icmp_echo_reply_shared_reply_ethernet", "sing_ebpf_icmp_echo_reply_shared_reply_ethernet", Some("sb_icmp_shr_e")),
-    p("classifier/icmp_echo_reply_shared_reply_raw_ip", "sing_ebpf_icmp_echo_reply_shared_reply_raw_ip", Some("sb_icmp_shr_r")),
+    p("classifier/icmp_echo_reply_local_reply_ethernet", "sing_ebpf_icmp_echo_reply_local_reply_ethernet", "sb_icmp_lcl_e"),
+    p("classifier/icmp_echo_reply_local_reply_raw_ip", "sing_ebpf_icmp_echo_reply_local_reply_raw_ip", "sb_icmp_lcl_r"),
+    p("classifier/icmp_echo_reply_shared_reply_ethernet", "sing_ebpf_icmp_echo_reply_shared_reply_ethernet", "sb_icmp_shr_e"),
+    p("classifier/icmp_echo_reply_shared_reply_raw_ip", "sing_ebpf_icmp_echo_reply_shared_reply_raw_ip", "sb_icmp_shr_r"),
     // map_count.bpf.c / private_lookup.bpf.c
-    p("iter/bpf_map", "sing_ebpf_map_count", Some("sb_map_count")),
-    p("sk_lookup", "sing_ebpf_private_lookup", None),
+    p("iter/bpf_map", "sing_ebpf_map_count", "sb_map_count"),
+    p("sk_lookup", "sing_ebpf_private_lookup", "sb_private_lkup"),
 ];
 
 /// Programs sing-ebpf assembles in Go (`asm`), kernel names from `program_name.go`
@@ -185,15 +208,15 @@ pub const ASM_PROGRAM_NAMES: &[&str] = &[
     "sb_rel_probe", "sb_hook_allow",
 ];
 
-#[allow(dead_code)]
+const _: () = assert!(all_short(0));
+const _: () = assert!(all_short_p(0));
 const fn all_short(i: usize) -> bool {
     if i == MAPS.len() { return true; }
     MAPS[i].kernel_name.len() <= 15 && all_short(i + 1)
 }
-#[allow(dead_code)]
 const fn all_short_p(i: usize) -> bool {
     if i == PROGRAMS.len() { return true; }
-    (match PROGRAMS[i].kernel_name { Some(k) => k.len() <= 15, None => true }) && all_short_p(i + 1)
+    PROGRAMS[i].kernel_name.len() <= 15 && all_short_p(i + 1)
 }
 
 #[cfg(test)]
@@ -205,6 +228,5 @@ mod tests {
         assert!(v.iter().filter(|n| n.starts_with("sb_")).all(|n| n.len() <= 15));
         v.sort();
         let n = v.len(); v.dedup(); assert_eq!(n, v.len());
-        let _ = (all_short, all_short_p);
     }
 }

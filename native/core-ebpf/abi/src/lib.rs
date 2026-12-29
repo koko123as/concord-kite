@@ -10,7 +10,6 @@
 //! * [`force`] – `native/force_intercept_policy.h` (force-intercept keys, port actions).
 //! * [`private_address`] – `native/private_address.h` (safety bypass, IPv6 token marker).
 //! * [`tc`], [`shared_network`], [`misc`] (`icmp`, `private_lookup`, `map_count`).
-//! Not yet ported (next commits): `self_bypass` / `process`, `maps`, `programs`, `asm`.
 //!
 //! * `tc` – `native/tc.bpf.c` + `native/tc_isolation.h` structs and constants.
 //! * `shared_network` – `native/shared_network.h`.

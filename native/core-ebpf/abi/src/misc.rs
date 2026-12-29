@@ -28,8 +28,11 @@ pub mod private_lookup {
     pub const LISTENER_TCP6: u32 = 1;
     pub const LISTENER_UDP4: u32 = 2;
     pub const LISTENER_UDP6: u32 = 3;
-    /// `private_control_map` declared value size (larger than the struct; upstream reads the
-    /// first 24 bytes).
+    /// `private_control_map` declared value size. Upstream decision (private_lookup.bpf.c
+    /// comment + `tc.go::LoadPrivateLookup`): the map is replaced by `tc_control`, whose value
+    /// is the 32-byte `struct sb_tc_control`, so the declaration keeps 32 bytes (map
+    /// replacement requires equal value sizes) while the program only reads the 24-byte
+    /// [`PrivateControl`] prefix.
     pub const CONTROL_MAP_VALUE_SIZE: u32 = 32;
     /// `struct private_control`.
     #[repr(C)]
