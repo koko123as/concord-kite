@@ -1514,6 +1514,11 @@ fn kernel_probe_scope_title(scope: &str) -> &str {
     }
 }
 
+/// kernel_probe_render.go::writeKernelProbeReport's "Runtime feature probe" line, describing what
+/// this Rust port actually does (upstream names cilium/ebpf, which is not used here).
+pub const RUNTIME_FEATURE_PROBE_LINE: &str =
+    "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)";
+
 /// kernel_probe_render.go::WriteKernelProbeReport
 pub fn write_kernel_probe_report(report: &KernelProbeReport) -> String {
     let mut w = String::new();
@@ -1530,7 +1535,9 @@ pub fn write_kernel_probe_report(report: &KernelProbeReport) -> String {
         report.network.join(","),
         report.ipv6
     );
-    let _ = writeln!(w, "Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool, or tc dependency)");
+    // Upstream prints "cilium/ebpf direct bpf(2) probes"; this port has no cilium/ebpf: the probes
+    // are raw bpf(2) calls ported from its features package plus rtnetlink (core-ebpf-probe).
+    let _ = writeln!(w, "{RUNTIME_FEATURE_PROBE_LINE}");
     let _ = writeln!(w, "The probe does not attach programs or change qdiscs, routes, sysctls, or traffic.");
     if report.exact_object_load {
         let _ = writeln!(w, "It also loads and closes the exact selected eBPF objects without attaching them; a real startup remains required for attachment and network setup.");
@@ -1765,7 +1772,7 @@ pub(crate) mod tests {
         for expected in [
             "kernel: 5.7.0-test",
             "ipv6: true",
-            "cilium/ebpf direct bpf(2) probes",
+            "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)",
             "does not load the exact selected eBPF objects",
             "PASS",
             "UNKNOWN",
