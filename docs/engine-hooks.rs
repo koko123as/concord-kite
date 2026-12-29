@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | ① listener 工厂 | 0002 | `crates/config/src/listener/{mod,parse}.rs`（`ListenerKind::Extension`，`parse_listener` 未知 `type` 先查已注册工厂，再报 `unsupport proxy type`；`ParseEnv` 来自 `profile.rs`）、`crates/engine/src/ext.rs`（新：`Hooks`、事件总线、`ExtensionListeners`）、`engine/listeners.rs`（`ListenerSet::hand_over` 协调、`stop` 先关扩展 listener） |
 //! | ② engine hooks | 0002 | `engine.rs`（`Arc::new_cyclic`、`reset_network` 之后发网络变化）、`engine/install.rs`（`settle` 后 `Reloaded`）、`engine/update.rs`（`ModeChanged`）、`engine/views.rs`（`RuleStatusChanged`）、`resources/rule_providers.rs`（`RuleProviderUpdated`）、`crates/rules/src/ruleset/mod.rs`（`RuleSet::destination_ranges`） |
-//! | ③ socket 注册钩子 | 0003 | `crates/net/src/sockets.rs::Sockets::route`（出站 / UDP / ICMP / 外来 socket / `listen_tcp`，路由失败时 released）、`crates/inbound/src/{bind,listeners,socks_udp}.rs`、`crates/platform/src/{listen,tproxy_udp}.rs`、`crates/engine/src/dns_server.rs`、`crates/controller/src/lib.rs`、`crates/tun/src/redirect/{listener,runtime}.rs` |
+//! | ③ socket 注册钩子 | 0003 | `crates/net/src/sockets.rs::Sockets::route`（出站 / UDP / ICMP / 外来 socket / `listen_tcp`，路由失败时 released）、`crates/inbound/src/{bind,listeners,socks_udp}.rs`、`crates/platform/src/{listen,tproxy_udp}.rs`、`crates/engine/src/dns_server.rs`、`crates/controller/src/lib.rs`、`crates/tun/src/redirect/{listener,runtime}.rs`；出站 TCP：`Sockets::open_tcp` 路由后、connect 前调 `before_connect`，`connect_tcp` / `connect_endpoint` 按 `redial_after` 重拨 `CONNECT_RETRIES`（3）+1 次（sing-box `common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry`、`ebpf_outbound_port_linux.go::appendEBPFOutboundPortReservation`） |
 //! | ④ 诊断路由（可选） | 0004 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的 `DiagnosticsHook`（定案：诊断走 `concord tools ebpf status --json`） |
 //! | ⑤ `concord tools <name>`、退出钩子、安装 | 0005 | `bins/desktop/src/{main,extensions,standalone}.rs`：feature `ebpf` 安装 `concord_core_ebpf_ext::extensions()`（`native/core-ebpf/ext`）；`run` 分支之前处理 `tools`；`standalone::run` 关停后跑 `on_exit` |
 //! | ⑥ listener 级 dns-hijack | 0001 / 0002 | `ListenerDeps::dns`（`ListenerDns`：tun 的 `DnsMatcher` 规则 + `tunnel.live_dns()`） |
@@ -21,7 +21,8 @@
 //! `Outbound / Dns / Listener / TransparentReply / Icmp`；`register_socket` 返回 `Registered`
 //! 保留 token，监听 socket（`SocketRole::Listener`）关闭时 drop 它即调用 `released`；
 //! `TransparentReply` 用 `Registered::forget`（记录随 socket 消失）。依赖核心类型的代码放在
-//! `native/core-ebpf/ext` 子 crate。
+//! `native/core-ebpf/ext` 子 crate。`SocketHook::before_connect` / `redial_after`（默认空操作）供出站
+//! 端口预留（NetProxy 打包的 reF1nd sing-box 在 local socket_assign 下启用，见 docs/next-gaps/01）。
 //!
 //! sing-box 对照：`adapter.Inbound` + `inbound.Register`（①）、`adapter.NetworkManager` /
 //! `adapter.Router` / `adapter.RuleSet` / `adapter.InterfaceUpdateListener`（②）、
@@ -299,7 +300,26 @@ pub struct SocketToken(pub u64);
 pub trait SocketHook: Send + Sync + 'static {
     fn created(&self, socket: RawSock, role: SocketRole) -> io::Result<SocketToken>;
     fn released(&self, token: SocketToken);
+    /// An outbound TCP socket after it is routed (protection, interface, mark) and before it
+    /// connects; `ipv6` is its family. The hook may bind its local port here. An error fails the
+    /// dial (and is offered to [`redial_after`](SocketHook::redial_after)). The default does
+    /// nothing.
+    fn before_connect(&self, socket: RawSock, ipv6: bool) -> io::Result<()> {
+        let _ = (socket, ipv6);
+        Ok(())
+    }
+    /// Whether an outbound TCP dial that failed with `err` (setting up its socket or connecting
+    /// it) is made again on a new socket; the core redials at most [`CONNECT_RETRIES`] times,
+    /// then once more. The default never redials.
+    fn redial_after(&self, err: &io::Error) -> bool {
+        let _ = err;
+        false
+    }
 }
+
+/// How many times an outbound TCP dial is made again while [`SocketHook::redial_after`] asks for
+/// it, before the last attempt.
+pub const CONNECT_RETRIES: usize = 3;
 
 // ---------------------------------------------------------------------------------------------
 // Controller routes, subcommands, exit
@@ -354,6 +374,21 @@ pub fn socket_created(socket: RawSock, role: SocketRole) -> io::Result<Option<So
         Some(hook) => hook.created(socket, role).map(Some),
         None => Ok(None),
     }
+}
+
+/// The installed hook's [`SocketHook::before_connect`]; `Ok(())` without a hook.
+pub fn before_connect(socket: RawSock, ipv6: bool) -> io::Result<()> {
+    match installed().and_then(|ext| ext.socket_hook.as_ref()) {
+        Some(hook) => hook.before_connect(socket, ipv6),
+        None => Ok(()),
+    }
+}
+
+/// The installed hook's [`SocketHook::redial_after`]; `false` without a hook.
+pub fn redial_after(err: &io::Error) -> bool {
+    installed()
+        .and_then(|ext| ext.socket_hook.as_ref())
+        .is_some_and(|hook| hook.redial_after(err))
 }
 
 /// A socket the installed hook accepted, with the token `created` returned. Kept beside the
@@ -417,7 +452,10 @@ pub fn tool(name: &str) -> Option<&'static Arc<dyn ToolCommand>> {
 }
 
 pub fn run_exit_hooks() {
-    for hook in installed().map(|ext| ext.on_exit.as_slice()).unwrap_or_default() {
+    for hook in installed()
+        .map(|ext| ext.on_exit.as_slice())
+        .unwrap_or_default()
+    {
         hook();
     }
 }
@@ -444,6 +482,8 @@ mod tests {
         assert!(diagnostics("anything").is_none());
         assert!(tool("anything").is_none());
         assert!(matches!(socket_created(-1, SocketRole::Outbound), Ok(None)));
+        assert!(before_connect(-1, false).is_ok());
+        assert!(!redial_after(&io::Error::from_raw_os_error(99)));
         drop(Registered::none());
         Registered::default().forget();
         run_exit_hooks();

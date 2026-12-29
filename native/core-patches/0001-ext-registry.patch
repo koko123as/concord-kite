@@ -14,10 +14,10 @@ index e373458..489907d 100644
  concord-test-support = { workspace = true }
 diff --git a/crates/common/src/ext.rs b/crates/common/src/ext.rs
 new file mode 100644
-index 0000000..6c30f97
+index 0000000..a8c107e
 --- /dev/null
 +++ b/crates/common/src/ext.rs
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,458 @@
 +//! Extension points a binary can fill before the engine starts: listener types the core does not
 +//! know, hooks into the engine's life, a callback for every socket the core creates, extra
 +//! controller routes, `concord tools <name>` subcommands, and work to do before the process exits.
@@ -287,7 +287,26 @@ index 0000000..6c30f97
 +pub trait SocketHook: Send + Sync + 'static {
 +    fn created(&self, socket: RawSock, role: SocketRole) -> io::Result<SocketToken>;
 +    fn released(&self, token: SocketToken);
++    /// An outbound TCP socket after it is routed (protection, interface, mark) and before it
++    /// connects; `ipv6` is its family. The hook may bind its local port here. An error fails the
++    /// dial (and is offered to [`redial_after`](SocketHook::redial_after)). The default does
++    /// nothing.
++    fn before_connect(&self, socket: RawSock, ipv6: bool) -> io::Result<()> {
++        let _ = (socket, ipv6);
++        Ok(())
++    }
++    /// Whether an outbound TCP dial that failed with `err` (setting up its socket or connecting
++    /// it) is made again on a new socket; the core redials at most [`CONNECT_RETRIES`] times,
++    /// then once more. The default never redials.
++    fn redial_after(&self, err: &io::Error) -> bool {
++        let _ = err;
++        false
++    }
 +}
++
++/// How many times an outbound TCP dial is made again while [`SocketHook::redial_after`] asks for
++/// it, before the last attempt.
++pub const CONNECT_RETRIES: usize = 3;
 +
 +// ---------------------------------------------------------------------------------------------
 +// Controller routes, subcommands, exit
@@ -342,6 +361,21 @@ index 0000000..6c30f97
 +        Some(hook) => hook.created(socket, role).map(Some),
 +        None => Ok(None),
 +    }
++}
++
++/// The installed hook's [`SocketHook::before_connect`]; `Ok(())` without a hook.
++pub fn before_connect(socket: RawSock, ipv6: bool) -> io::Result<()> {
++    match installed().and_then(|ext| ext.socket_hook.as_ref()) {
++        Some(hook) => hook.before_connect(socket, ipv6),
++        None => Ok(()),
++    }
++}
++
++/// The installed hook's [`SocketHook::redial_after`]; `false` without a hook.
++pub fn redial_after(err: &io::Error) -> bool {
++    installed()
++        .and_then(|ext| ext.socket_hook.as_ref())
++        .is_some_and(|hook| hook.redial_after(err))
 +}
 +
 +/// A socket the installed hook accepted, with the token `created` returned. Kept beside the
@@ -405,7 +439,10 @@ index 0000000..6c30f97
 +}
 +
 +pub fn run_exit_hooks() {
-+    for hook in installed().map(|ext| ext.on_exit.as_slice()).unwrap_or_default() {
++    for hook in installed()
++        .map(|ext| ext.on_exit.as_slice())
++        .unwrap_or_default()
++    {
 +        hook();
 +    }
 +}
@@ -432,6 +469,8 @@ index 0000000..6c30f97
 +        assert!(diagnostics("anything").is_none());
 +        assert!(tool("anything").is_none());
 +        assert!(matches!(socket_created(-1, SocketRole::Outbound), Ok(None)));
++        assert!(before_connect(-1, false).is_ok());
++        assert!(!redial_after(&io::Error::from_raw_os_error(99)));
 +        drop(Registered::none());
 +        Registered::default().forget();
 +        run_exit_hooks();

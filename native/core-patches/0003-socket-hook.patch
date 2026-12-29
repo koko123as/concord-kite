@@ -354,7 +354,7 @@ index e54cd7d..818289a 100644
      }
  
 diff --git a/crates/net/src/sockets.rs b/crates/net/src/sockets.rs
-index 30d2923..a909257 100644
+index 30d2923..33b135b 100644
 --- a/crates/net/src/sockets.rs
 +++ b/crates/net/src/sockets.rs
 @@ -7,6 +7,7 @@ use std::time::Duration;
@@ -374,13 +374,19 @@ index 30d2923..a909257 100644
          let any = match dst {
              IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
              IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-@@ -212,10 +213,20 @@ impl Sockets {
+@@ -212,10 +213,26 @@ impl Sockets {
          }
      }
  
 -    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
 -        if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
-+    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr, role: SocketRole) -> io::Result<()> {
++    fn route(
++        &self,
++        socket: &Socket,
++        opts: &SockOpts,
++        dest: IpAddr,
++        role: SocketRole,
++    ) -> io::Result<()> {
 +        let raw = raw_socket_of(socket);
 +        if self.held.guard(&*self.platform, raw) == Protection::Refused {
              return Err(io_error("the host did not keep the socket out of its VPN"));
@@ -397,16 +403,41 @@ index 30d2923..a909257 100644
          if let Some((name, index)) = self.resolve_interface(opts, dest)? {
              bind_to_interface(socket, &name, index, dest.is_ipv6())?;
          }
-@@ -259,7 +270,7 @@ impl Sockets {
+@@ -259,13 +276,32 @@ impl Sockets {
      fn open_tcp(&self, endpoint: SocketAddr, opts: &SockOpts) -> io::Result<Socket> {
          self.check_pressure()?;
          let socket = Self::new_tcp_socket(opts, domain_of(endpoint.ip()))?;
 -        self.route(&socket, opts, endpoint.ip())?;
 +        self.route(&socket, opts, endpoint.ip(), SocketRole::Outbound)?;
          Self::configure_tcp(&socket, opts)?;
++        // sing-box common/dialer/default.go::NewDefault appends its control functions (the
++        // eBPF outbound port reservation among them) to run here: routed, not yet connected.
++        concord_common::ext::before_connect(raw_socket_of(&socket).0, endpoint.is_ipv6())?;
          socket.set_nonblocking(true)?;
          Ok(socket)
-@@ -332,7 +343,9 @@ impl SocketFactory for Sockets {
+     }
+ }
+ 
++/// Makes an outbound TCP dial again while the installed socket hook asks for it, each time on a
++/// new socket: sing-box common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry.
++async fn redialed<T, F, Fut>(mut dial: F) -> io::Result<T>
++where
++    F: FnMut() -> Fut,
++    Fut: std::future::Future<Output = io::Result<T>>,
++{
++    for _ in 0..concord_common::ext::CONNECT_RETRIES {
++        match dial().await {
++            Err(err) if concord_common::ext::redial_after(&err) => {}
++            done => return done,
++        }
++    }
++    dial().await
++}
++
+ struct EchoRequest {
+     v6: bool,
+     identifier: u16,
+@@ -332,15 +368,20 @@ impl SocketFactory for Sockets {
          opts: &SockOpts,
      ) -> io::Result<()> {
          let dest = dest.unwrap_or(if ipv6 { ANY_GLOBAL_V6 } else { ANY_GLOBAL_V4 });
@@ -417,7 +448,52 @@ index 30d2923..a909257 100644
      }
  
      async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
-@@ -369,7 +382,7 @@ impl SocketFactory for Sockets {
+         let endpoint = self.ip4p(target);
+-        let socket = self.open_tcp(endpoint, opts)?;
+-        TcpSocket::from_std_stream(socket.into())
+-            .connect(endpoint)
+-            .await
++        redialed(move || async move {
++            let socket = self.open_tcp(endpoint, opts)?;
++            TcpSocket::from_std_stream(socket.into())
++                .connect(endpoint)
++                .await
++        })
++        .await
+     }
+ 
+     async fn connect_stream(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
+@@ -352,24 +393,27 @@ impl SocketFactory for Sockets {
+         endpoint: SocketAddr,
+         opts: &SockOpts,
+     ) -> io::Result<BoxStream> {
+-        let mut socket = self.open_tcp(endpoint, opts)?;
+-        if opts.tfo {
+-            match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
+-                Start::FastOpen(stream) => return Ok(Box::new(stream)),
+-                Start::Connect(plain) => socket = plain,
++        redialed(move || async move {
++            let mut socket = self.open_tcp(endpoint, opts)?;
++            if opts.tfo {
++                match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
++                    Start::FastOpen(stream) => return Ok(Box::new(stream) as BoxStream),
++                    Start::Connect(plain) => socket = plain,
++                }
+             }
+-        }
+-        let stream = TcpSocket::from_std_stream(socket.into())
+-            .connect(endpoint)
+-            .await?;
+-        Ok(Box::new(stream))
++            let stream = TcpSocket::from_std_stream(socket.into())
++                .connect(endpoint)
++                .await?;
++            Ok(Box::new(stream) as BoxStream)
++        })
++        .await
+     }
+ 
+     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
          let peer = unmap(peer);
          self.check_pressure()?;
          let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
@@ -426,7 +502,7 @@ index 30d2923..a909257 100644
          prepare_udp_socket(&socket)?;
          if opts.tunnel_udp_buffers {
              grow_udp_buffers(&socket, self.udp_buffer);
-@@ -387,7 +400,7 @@ impl SocketFactory for Sockets {
+@@ -387,7 +431,7 @@ impl SocketFactory for Sockets {
          let local = unmap_socket(local);
          self.check_pressure()?;
          let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
@@ -435,7 +511,7 @@ index 30d2923..a909257 100644
          prepare_udp_socket(&socket)?;
          if opts.tunnel_udp_buffers {
              grow_udp_buffers(&socket, self.udp_buffer);
-@@ -406,7 +419,7 @@ impl SocketFactory for Sockets {
+@@ -406,7 +450,7 @@ impl SocketFactory for Sockets {
          let local = unmap_socket(local);
          self.check_pressure()?;
          let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
@@ -444,6 +520,113 @@ index 30d2923..a909257 100644
          // On Windows SO_REUSEADDR lets another socket take a port that is in use.
          #[cfg(unix)]
          {
+@@ -1065,4 +1109,106 @@ mod tests {
+         peer.read_exact(&mut buf).await.unwrap();
+         assert_eq!(&buf, b"ping");
+     }
++
++    /// A socket hook installed once for this test binary. It counts what it is called for and
++    /// fails `before_connect` only on a thread that armed it, so every other test sees a hook
++    /// that lets its sockets through.
++    mod hook {
++        use std::cell::Cell;
++        use std::io;
++        use std::sync::{Arc, Once};
++
++        use concord_common::ext::{self, RawSock, SocketHook, SocketRole, SocketToken};
++
++        thread_local! {
++            pub(super) static COLLISIONS: Cell<usize> = const { Cell::new(0) };
++            pub(super) static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
++            pub(super) static RELEASED: Cell<usize> = const { Cell::new(0) };
++        }
++
++        fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
++            counter.with(|count| count.set(count.get() + 1));
++        }
++
++        struct Counting;
++
++        impl SocketHook for Counting {
++            fn created(&self, _: RawSock, _: SocketRole) -> io::Result<SocketToken> {
++                Ok(SocketToken(1))
++            }
++
++            fn released(&self, _: SocketToken) {
++                bump(&RELEASED);
++            }
++
++            fn before_connect(&self, _: RawSock, _: bool) -> io::Result<()> {
++                bump(&ATTEMPTS);
++                COLLISIONS.with(|left| match left.get() {
++                    0 => Ok(()),
++                    n => {
++                        left.set(n - 1);
++                        Err(io::ErrorKind::AddrNotAvailable.into())
++                    }
++                })
++            }
++
++            fn redial_after(&self, err: &io::Error) -> bool {
++                err.kind() == io::ErrorKind::AddrNotAvailable
++            }
++        }
++
++        pub(super) fn install() {
++            static ONCE: Once = Once::new();
++            ONCE.call_once(|| {
++                let hooks = ext::Extensions {
++                    socket_hook: Some(Arc::new(Counting)),
++                    ..Default::default()
++                };
++                assert!(
++                    ext::install(hooks).is_ok(),
++                    "nothing else installs extensions here"
++                );
++            });
++        }
++
++        pub(super) fn take(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
++            counter.with(Cell::take)
++        }
++    }
++
++    #[tokio::test]
++    async fn a_dial_the_hook_asks_to_redo_is_made_again_three_times_then_once_more() {
++        hook::install();
++        let factory = sockets(&Arc::new(FakePlatform::default()));
++        let opts = SockOpts::default();
++        let (listener, addr) = loopback_listener().await;
++        let _accepting = tokio::spawn(async move {
++            loop {
++                drop(listener.accept().await);
++            }
++        });
++        hook::take(&hook::ATTEMPTS);
++
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES));
++        factory.connect_tcp(addr, &opts).await.unwrap();
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES));
++        factory.connect_stream(addr, &opts).await.unwrap();
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++
++        hook::COLLISIONS.with(|left| left.set(concord_common::ext::CONNECT_RETRIES + 1));
++        let err = factory.connect_tcp(addr, &opts).await.unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
++        assert_eq!(
++            hook::take(&hook::ATTEMPTS),
++            concord_common::ext::CONNECT_RETRIES + 1
++        );
++        hook::COLLISIONS.with(|left| left.set(0));
++    }
+ }
 diff --git a/crates/platform/src/listen.rs b/crates/platform/src/listen.rs
 index 8320131..f0b487b 100644
 --- a/crates/platform/src/listen.rs
