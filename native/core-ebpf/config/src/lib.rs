@@ -30,6 +30,7 @@ pub mod prefix;
 pub mod runtime_diagnostics;
 pub mod tc_cleanup;
 pub mod tools;
+pub mod warning_limiter;
 
 pub use prefix::Prefix;
 
