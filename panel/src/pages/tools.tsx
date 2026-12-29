@@ -206,7 +206,7 @@ function cnDirectText(v: string, c: CnDirectStatus | null | undefined): string {
 /** Loose mode's warnings hold rule lines (「第 N 条规则…」), a 「另有 K 条…」 line for the rules
  *  past the list's cap, and notes that are no rule (the profile's mode, no GEOIP,CN,DIRECT):
  *  the title counts the rules, not the lines. */
-export function overriddenRules(warnings: string[]): number {
+function overriddenRules(warnings: string[]): number {
   let n = 0;
   for (const w of warnings) {
     if (w.startsWith('第 ')) n += 1;
@@ -269,7 +269,20 @@ const PLANE_OPTS = [
 
 /** 网络 → 本机接管方式: EBPF_LOCAL_PLANE (saving it restarts the core; the start's eBPF
  * preflight refuses cgroup when the kernel lacks it, see 工具 → eBPF 诊断). */
+/** What the running core says about the cgroup socket hooks (status localPlane.state). */
+function localPlaneState(state: string): { ok: boolean; text: string } {
+  if (state === 'active') return { ok: true, text: '已生效：本机流量由 cgroup 套接字钩子接管' };
+  if (state.startsWith('failed')) {
+    const why = state.replace(/^failed:?\s*/, '');
+    return { ok: false, text: `cgroup 钩子挂载失败${why ? `：${why}` : ''}。本机流量没有被接管；可改回 tc` };
+  }
+  if (state === 'off') return { ok: false, text: '核心没有启用 cgroup 套接字钩子，本机流量没有被接管' };
+  return { ok: true, text: '等待核心报告状态' };
+}
+
 function LocalPlaneSection() {
+  const lp = useStore((st) => st.status?.localPlane);
+  const running = useRunning();
   const { get, save, s } = useSettings();
   const saving = usePending().includes('正在保存设置');
   const v = get('EBPF_LOCAL_PLANE') === 'cgroup' ? 'cgroup' : 'tc';
@@ -281,6 +294,10 @@ function LocalPlaneSection() {
   return (
     <Section title="本机接管方式" icon="shield" footer="修改后核心重启；切换会中断现有连接。热点 / USB 共享客户端始终走 tc。先在「工具 → eBPF 诊断」确认 cgroup 套接字钩子可用。">
       <ListItem title="本机接管方式" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '').replace('（实验性）', '') : v} chevron disabled={!s || saving} onClick={pick} />
+      {running && lp && lp.setting === 'cgroup' && (() => {
+        const r = localPlaneState(lp.state);
+        return <ListItem icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={<span class={r.ok ? undefined : 'cn-warning'}>{r.text}</span>} />;
+      })()}
     </Section>
   );
 }

@@ -1131,6 +1131,28 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+/// The status API's `localPlane`: the setting (EBPF_LOCAL_PLANE, tc / cgroup) and, on cgroup,
+/// what the running core reported for its socket hooks (GET /ebpf features.cgroup, which the
+/// daemon keeps in run/ebpf.features: `active`, `off`, `failed: why`; "" when not known yet or
+/// on tc).
+pub fn local_plane_status(p: &Paths, ini: &Ini) -> String {
+    let cg = local_plane(ini.raw("EBPF_LOCAL_PLANE").unwrap_or("tc")).is_some();
+    let state = if cg {
+        read_text(&p.run.join("ebpf.features"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("cgroup=").map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{{\"setting\":{},\"state\":{}}}",
+        crate::util::json_str(if cg { "cgroup" } else { "tc" }),
+        crate::util::json_str(&state)
+    )
+}
+
 fn generation(c: &Core) -> Option<String> {
     c.status().and_then(|v| v.get("generation")).map(Value::js_string)
 }
@@ -1184,6 +1206,23 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(d.join("settings.ini"), ini).unwrap();
         Eb::new(&Paths { dir: d, run, ..Paths::from_env() })
+    }
+
+    #[test]
+    fn local_plane_status_reads_the_cgroup_feature() {
+        let d = std::env::temp_dir().join(format!("concordd-lps-{}", std::process::id()));
+        let run = d.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let p = Paths { dir: d.clone(), run: run.clone(), ..Paths::from_env() };
+        let tc = Ini::parse("EBPF_LOCAL_PLANE=tc\n");
+        let cg = Ini::parse("EBPF_LOCAL_PLANE=cgroup\n");
+        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":""}"#);
+        std::fs::write(run.join("ebpf.features"), "v6=active\ncgroup=failed: attach connect4: EPERM\n").unwrap();
+        assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":"failed: attach connect4: EPERM"}"#);
+        // tc: a cgroup line left from before the switch is not shown
+        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

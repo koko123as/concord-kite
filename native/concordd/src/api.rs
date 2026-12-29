@@ -315,7 +315,7 @@ fn status(c: &Ctx) -> R {
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiDirect\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiDirect\":{},\"localPlane\":{},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
@@ -334,6 +334,7 @@ fn status(c: &Ctx) -> R {
             crate::cngate::status_json(&p.run),
             // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list, the Wi-Fi seen, who set the mode (wifidirect.rs)
             crate::wifidirect::status_json(p, &c.ini),
+            crate::ebpf::local_plane_status(p, &c.ini),
             // when the running profile was last generated: the panel reads groups / mode again
             mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
         ),
