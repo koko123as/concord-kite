@@ -18,16 +18,24 @@ pub mod stat {
     pub const COUNT: u32 = 4;
 }
 
-/// `SB_SHARED_FLAG_*` (the subset defined with explicit bits in the header).
+/// `SB_SHARED_FLAG_*` (`sb_shared_control.flags`).
 pub mod flag {
+    pub const IPV4: u32 = 1 << 0;
+    pub const IPV6: u32 = 1 << 1;
     pub const TCP: u32 = 1 << 2;
     pub const UDP: u32 = 1 << 3;
+    pub const HOST_IPV4: u32 = 1 << 5;
+    pub const HOST_IPV6: u32 = 1 << 6;
+    pub const BYPASS_IPV4: u32 = 1 << 7;
+    pub const BYPASS_IPV6: u32 = 1 << 8;
     pub const INCLUDE_SOURCE: u32 = 1 << 9;
     pub const EXCLUDE_SOURCE: u32 = 1 << 10;
     pub const INCLUDE_SOURCE_MAC: u32 = 1 << 11;
     pub const EXCLUDE_SOURCE_MAC: u32 = 1 << 12;
     pub const DEFAULT_BYPASS: u32 = 1 << 13;
     pub const BYPASS_FLOW_CACHE: u32 = 1 << 14;
+    pub const FORCE_INTERCEPT_IPV4: u32 = 1 << 16;
+    pub const FORCE_INTERCEPT_IPV6: u32 = 1 << 17;
 }
 
 #[repr(C)]

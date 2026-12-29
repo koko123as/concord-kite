@@ -6,7 +6,13 @@ use core::mem::size_of;
 /// `icmp_echo_reply.bpf.c`.
 pub mod icmp {
     use super::size_of;
+    /// `SB_ICMP_ECHO_REPLY_FLAG_*` (`sb_icmp_echo_reply_control.flags`).
     pub const FLAG_ENABLED: u32 = 1 << 0;
+    pub const FLAG_IPV4: u32 = 1 << 1;
+    pub const FLAG_LOCAL_IPV6: u32 = 1 << 2;
+    pub const FLAG_SHARED_IPV6: u32 = 1 << 3;
+    pub const FLAG_FORCE_INTERCEPT_IPV4: u32 = 1 << 4;
+    pub const FLAG_FORCE_INTERCEPT_IPV6: u32 = 1 << 5;
     pub const STAT_REPLY: u32 = 0;
     pub const STAT_PASS_THROUGH: u32 = 1;
     pub const STAT_REWRITE_FAILURE: u32 = 2;
