@@ -246,7 +246,7 @@ local:
 
 ## 9. 生命周期与核心扩展点
 
-接口定义草案见 `docs/engine-hooks.rs`（落点参照 concord 上游 `crates/config/src/listener/parse.rs`、
+接口定义见 `docs/engine-hooks.rs`（与补丁 `0001-ext-registry.patch` 的 `crates/common/src/ext.rs` 一致；落点参照 concord 上游 `crates/config/src/listener/parse.rs`、
 `crates/engine/src/inbounds.rs`、`crates/inbound/src/listener.rs`、`crates/tun/src/dns.rs`、
 `crates/net/src/sockets.rs`、`crates/platform/src/lib.rs`、`crates/controller/src/routes.rs`、
 `bins/desktop/src/main.rs`）。
