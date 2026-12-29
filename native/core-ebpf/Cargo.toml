@@ -25,7 +25,8 @@ serde_yaml = "0.9"
 
 # Independent of the module's other crates (concordd, xtask) and of the concord core, which
 # depends on it by path. The eBPF programs (ebpf/) have their own workspace and are built for
-# bpfel-unknown-none by build.rs.
+# bpfel-unknown-none by build.rs. ext/ (the extensions the core installs) depends on the core
+# itself and is only built inside it.
 [workspace]
 members = [".", "common", "config", "runtime-core"]
-exclude = ["ebpf"]
+exclude = ["ebpf", "ext"]

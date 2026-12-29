@@ -1,280 +1,451 @@
-//! S0 契约（定稿，2026-12-30）：kite eBPF 入站需要的 concord 通用扩展点（不参与编译；B2 按此写补丁，
-//! 签名细节可随上游代码调整，语义以本文件和 docs/ebpf-config.md 为准）。
+//! concord 通用扩展点（不参与编译）：内容与 `native/core-patches/0001-ext-registry.patch` 新增的
+//! `crates/common/src/ext.rs` 逐字一致，以补丁为准；改扩展点时先改补丁，再把这里同步。
 //!
-//! 约定（AGENTS.md「补丁约定」）：核心不 fork；这些定义以 `native/core-patches/*.patch` 加进
+//! 约定（AGENTS.md「补丁约定」）：核心不 fork；扩展点以 `native/core-patches/*.patch` 加进
 //! concord 上游（`tools/core.lock` 固定的提交），补丁可以跨多个 crate，但只加通用扩展点，
 //! eBPF 逻辑全部在 `native/core-ebpf`（构建时复制为 checkout 里的 `kite/core-ebpf`）。
 //! 扩展点对 eBPF 一无所知：名字、类型、注释里都不出现 eBPF 语义，别的扩展也能用。
 //!
-//! 落点（concord 上游路径，参照 g0/inventory.md 第 4 节）：
+//! 落点（concord 上游路径）：
 //!
-//! | 扩展点 | 定义放在 | 接线 |
+//! | 扩展点 | 补丁 | 接线 |
 //! |---|---|---|
-//! | ① listener 工厂 | `crates/common/src/ext.rs`（新） | `crates/config/src/listener/parse.rs::parse_listener`（未知 `type` 先查已注册工厂，再报 `unsupport proxy type`）、`listener/mod.rs::ListenerKind::Extension`、`crates/engine/src/inbounds.rs::service`、`crates/inbound/src/listener.rs::Service::Extension`、`listeners.rs::reconcile_with` |
-//! | ② engine hooks | 同上 | `crates/engine/src/engine.rs`（`reset_network` 之后、`reload_profile_forcing` / `config_update_as` 成功后）、`crates/engine/src/resources/rule_providers.rs`（provider 更新）。不接模式切换与 `PATCH /rules/disable`：预匹配对 concord 恒为空前缀（Q1–Q3 定案，docs/ebpf-config.md §8） |
-//! | ③ socket 注册钩子 | 同上 | `crates/net/src/sockets.rs`（`new_tcp_socket`、`bind_udp*`、`listen_tcp`）、`crates/net/src/held.rs`、`crates/dns/src/dialer.rs`、`crates/inbound/src/bind.rs`、`crates/platform/src/tproxy_udp.rs::bind_foreign`、`crates/engine/src/dns_server.rs`、`crates/platform/src/listen.rs`、`crates/controller/src/lib.rs`、`crates/platform/src/icmp.rs`、`crates/tun/src/redirect/listener.rs` |
-//! | ④ 诊断钩子（可选） | 同上 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的诊断钩子。Q4 定案（照 NetProxy）：主诊断路径是 concordd 执行 ⑤ 的 `concord tools ebpf status --json` 并经 concordd API 暴露，B2 可以不做本钩子；做则只供展示 |
-//! | ⑤ 预检子命令 | 同上 | `bins/desktop/src/main.rs::main`：`run` 分支之前加 `tools <name> …` 分支（否则落入嵌入模式等 token） |
-//! | ⑥ listener 级 dns-hijack | `crates/tun/src/dns.rs` 的 `DnsMatcher` 移到 / 再导出到 `crates/common/src/dns_relay.rs` | `ListenerDeps::dns` 给 `tunnel.live_dns()`（与 `crates/engine/src/tun.rs` 给 tun 的同一个 `Arc<dyn DnsHijack>`） |
+//! | ① listener 工厂 | 0002 | `crates/config/src/listener/{mod,parse}.rs`（`ListenerKind::Extension`，`parse_listener` 未知 `type` 先查已注册工厂，再报 `unsupport proxy type`；`ParseEnv` 来自 `profile.rs`）、`crates/engine/src/ext.rs`（新：`Hooks`、事件总线、`ExtensionListeners`）、`engine/listeners.rs`（`ListenerSet::hand_over` 协调、`stop` 先关扩展 listener） |
+//! | ② engine hooks | 0002 | `engine.rs`（`Arc::new_cyclic`、`reset_network` 之后发网络变化）、`engine/install.rs`（`settle` 后 `Reloaded`）、`engine/update.rs`（`ModeChanged`）、`engine/views.rs`（`RuleStatusChanged`）、`resources/rule_providers.rs`（`RuleProviderUpdated`）、`crates/rules/src/ruleset/mod.rs`（`RuleSet::destination_ranges`） |
+//! | ③ socket 注册钩子 | 0003 | `crates/net/src/sockets.rs::Sockets::route`（出站 / UDP / ICMP / 外来 socket / `listen_tcp`，路由失败时 released）、`crates/inbound/src/{bind,listeners,socks_udp}.rs`、`crates/platform/src/{listen,tproxy_udp}.rs`、`crates/engine/src/dns_server.rs`、`crates/controller/src/lib.rs`、`crates/tun/src/redirect/{listener,runtime}.rs` |
+//! | ④ 诊断路由（可选） | 0004 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的 `DiagnosticsHook`（定案：诊断走 `concord tools ebpf status --json`） |
+//! | ⑤ `concord tools <name>`、退出钩子、安装 | 0005 | `bins/desktop/src/{main,extensions,standalone}.rs`：feature `ebpf` 安装 `concord_core_ebpf_ext::extensions()`（`native/core-ebpf/ext`）；`run` 分支之前处理 `tools`；`standalone::run` 关停后跑 `on_exit` |
+//! | ⑥ listener 级 dns-hijack | 0001 / 0002 | `ListenerDeps::dns`（`ListenerDns`：tun 的 `DnsMatcher` 规则 + `tunnel.live_dns()`） |
 //!
-//! 安装：`bins/desktop/src/main.rs` 在解析参数之后、`standalone::run` / `check::run` 之前调用
-//! `concord_common::ext::install(Extensions { .. })`（feature `ebpf` 时由 `kite_ebpf.rs` 构造）。
-//! 没装扩展的核心行为与上游完全相同。
+//! 定案（2026-12-30）：socket 钩子按补丁 0001 定型——`RawSock` + 5 个角色
+//! `Outbound / Dns / Listener / TransparentReply / Icmp`；`register_socket` 返回 `Registered`
+//! 保留 token，监听 socket（`SocketRole::Listener`）关闭时 drop 它即调用 `released`；
+//! `TransparentReply` 用 `Registered::forget`（记录随 socket 消失）。依赖核心类型的代码放在
+//! `native/core-ebpf/ext` 子 crate。
 //!
 //! sing-box 对照：`adapter.Inbound` + `inbound.Register`（①）、`adapter.NetworkManager` /
 //! `adapter.Router` / `adapter.RuleSet` / `adapter.InterfaceUpdateListener`（②）、
 //! `route/network_ebpf.go` + `common/dialer/ebpf_self_bypass_linux.go`（③）、
-//! `adapter.EBPFDiagnosticsProvider`（④，可选）、`cmd/sing-box/cmd_tools_ebpf.go`（⑤）。
+//! `adapter.EBPFDiagnosticsProvider`（④）、`cmd/sing-box/cmd_tools_ebpf.go`（⑤）。
+//!
+//! ---- 以下为 crates/common/src/ext.rs（补丁 0001）原文 ----
+//!
+//! Extension points a binary can fill before the engine starts: listener types the core does not
+//! know, hooks into the engine's life, a callback for every socket the core creates, extra
+//! controller routes, `concord tools <name>` subcommands, and work to do before the process exits.
+//!
+//! Nothing here knows what an extension does. A core whose binary installs nothing behaves exactly
+//! as one without this module: every call site checks [`installed`] and skips.
 
 use std::any::Any;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, OnceLock};
 
-/// 扩展返回的错误：只需可显示、可跨线程。
+/// What an extension returns when it refuses or fails; shown to the user as it is.
 pub type ExtError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// 取消订阅：drop 即注销（对应 sing-box 回调的 unregister 闭包）。
+/// Ends a subscription when dropped.
 pub struct Subscription(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Subscription {
+    pub fn new(cancel: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Subscription(Some(Box::new(cancel)))
+    }
+
+    /// A subscription with nothing to end.
+    pub fn none() -> Self {
+        Subscription(None)
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f()
+        if let Some(cancel) = self.0.take() {
+            cancel();
         }
     }
 }
 
-// =====================================================================================
-// ① listener 工厂
-// =====================================================================================
-
-/// listener 的原始 YAML 映射（已去掉 `name` / `type`），值用 concord-config 现有的值树类型
-/// （`crates/config/src/raw.rs` 的 `Value`；此处写作关联类型以免草案绑死名字）。
-pub trait RawListener: Send + Sync {
-    fn keys(&self) -> Vec<String>;
-    /// 按 YAML 原样转成 JSON 值树（核心-ebpf 用 serde 反序列化，未知字段拒绝）。
-    fn to_json(&self) -> serde_json::Value;
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Subscription")
+    }
 }
 
-/// 解析期能拿到的、来自同一份配置的信息（不访问运行时）。
-pub struct ParseEnv<'a> {
-    /// `dns.fake-ip-range` / `dns.fake-ip-range6`（未配置为 None）。sing-box 从 FakeIP store 读。
-    pub fake_ip_v4: Option<(std::net::Ipv4Addr, u8)>,
-    pub fake_ip_v6: Option<(std::net::Ipv6Addr, u8)>,
-    /// `rule-providers` 的名字集合：`bypass-rule-set` 引用不存在的名字在解析期报错（sing-box NewInbound 第 15 步）。
-    pub rule_provider_names: &'a [String],
-    /// 运行平台（sing-box 的 `runtime.GOOS`，`include-package` 等只在 android 合法）。
+// ---------------------------------------------------------------------------------------------
+// Listener types
+// ---------------------------------------------------------------------------------------------
+
+/// What a listener factory may read from the rest of the same profile while it parses.
+#[derive(Clone, Debug, Default)]
+pub struct ParseEnv {
+    /// `dns.fake-ip-range`, when set.
+    pub fake_ip_v4: Option<(Ipv4Addr, u8)>,
+    /// `dns.fake-ip-range6`, when set.
+    pub fake_ip_v6: Option<(Ipv6Addr, u8)>,
+    /// The names of the profile's `rule-providers`.
+    pub rule_provider_names: Vec<String>,
+    /// The operating system the core runs on (`std::env::consts::OS`).
     pub os: &'static str,
-    /// 本配置中同类型扩展 listener 的个数（core-ebpf 用来实现「至多一个、名字固定」）。
+    /// How many listeners of this factory's type the profile has.
     pub same_type_count: usize,
 }
 
-/// 解析后的规格：可比较（重载时决定保留还是关旧建新）、可调试打印。
+/// A listener of an extension's type, parsed. The engine keeps a running listener across a
+/// reload while its new spec is [`same_as`](ListenerSpec::same_as) the old one.
 pub trait ListenerSpec: Send + Sync + fmt::Debug + Any {
     fn same_as(&self, other: &dyn ListenerSpec) -> bool;
+
     fn as_any(&self) -> &dyn Any;
-    /// ⑥：listener 自带的 dns-hijack 列表（`tun.dns-hijack` 同语法）。空 = 不劫持。
+
+    /// The listener's own `dns-hijack` entries, in `tun.dns-hijack`'s syntax; empty hijacks
+    /// nothing.
     fn dns_hijack(&self) -> &[String] {
         &[]
     }
 }
 
-/// 注册到核心的工厂。`type_name` 不能与 `LISTENER_TYPES` 里的内置类型重名。
+/// A listener type an extension serves, by its `type` in `listeners`.
 pub trait ListenerFactory: Send + Sync + 'static {
+    /// Never one of the types the core serves itself.
     fn type_name(&self) -> &'static str;
 
-    /// 配置期：纯解析与校验（sing-box `NewInbound` 中不触碰运行时的部分，顺序照搬）。
-    /// 返回 Err 时整份配置失败，错误文本原样给用户（与 `parse_listener` 的硬错误同级）。
-    fn parse(&self, name: &str, raw: &dyn RawListener, env: &ParseEnv<'_>)
-        -> Result<Arc<dyn ListenerSpec>, ExtError>;
+    /// The listener's map as written, `name` and `type` included. An error fails the whole
+    /// profile, like any other invalid listener.
+    fn parse(
+        &self,
+        name: &str,
+        raw: &serde_json::Map<String, serde_json::Value>,
+        env: &ParseEnv,
+    ) -> Result<Arc<dyn ListenerSpec>, ExtError>;
 
-    /// 构造实例（还不启动）。sing-box `NewInbound` 剩余部分：拿 engine hooks、socket 注册表等。
-    /// 没有 engine hooks → `missing network manager`；需要 self-bypass 而注册表未准备 →
-    /// `eBPF self-bypass sockets were not prepared`（文本由扩展自己给）。
-    fn build(&self, name: &str, spec: Arc<dyn ListenerSpec>, deps: ListenerDeps)
-        -> Result<Arc<dyn ExtensionListener>, ExtError>;
+    /// A listener for `spec`, not yet initialized.
+    #[cfg(feature = "io")]
+    fn build(
+        &self,
+        name: &str,
+        spec: Arc<dyn ListenerSpec>,
+        deps: ListenerDeps,
+    ) -> Result<Arc<dyn ExtensionListener>, ExtError>;
 }
 
-/// 核心给扩展 listener 的依赖。
+/// What the engine gives a listener it builds.
+#[cfg(feature = "io")]
 #[derive(Clone)]
 pub struct ListenerDeps {
-    /// 连接入口：把接管到的 TCP / UDP 交给 concord 的规则与出站（`ListenCtx::tcp_meta` + `hand_off`）。
-    pub sink: Arc<dyn InboundSink>,
-    /// ⑥：核心 DNS 应答者（`tunnel.live_dns()`，与 tun 相同）。spec.dns_hijack() 为空时也给，扩展不用即可。
-    pub dns: Arc<dyn concord_common_dns_relay::DnsHijack>,
-    /// ②
+    /// Where the listener hands the flows it accepts: the rules and outbounds of the config in
+    /// force, as every other listener does.
+    pub handler: Arc<dyn crate::FlowHandler>,
+    /// The listener's `dns-hijack`, when its spec names any.
+    pub dns: Option<ListenerDns>,
     pub engine: Arc<dyn EngineHooks>,
-    /// ③：进程级 socket 注册表（由扩展在 install 时提供、核心各处回调）。扩展从这里拿回自己的实现。
-    pub sockets: Option<Arc<dyn SocketHook>>,
+    /// The listener's `routing-mark`.
+    pub routing_mark: u32,
 }
 
-/// 生命周期：照 sing-box 的 `Start(StageInitialize)` / `Start(StageStart)` / `Close`。
-/// 核心在 `Listeners::reconcile_with` 里调用：新建 → initialize → start；规格变了或被删 → close；
-/// 规格相同（`same_as`）→ 不动。close 返回 Err 时核心记日志并丢弃句柄——失败保留与重试是扩展
-/// 自己的事（sing-box `internal/ebpfcleanup` 也在入站自己那边）。
+/// A listener's `dns-hijack`: the destinations it names, matched as TUN matches its own, and the
+/// engine's resolver, which answers them as it answers TUN's.
+#[cfg(feature = "io")]
+#[derive(Clone)]
+pub struct ListenerDns {
+    pub matches: Arc<dyn Fn(std::net::SocketAddr) -> bool + Send + Sync>,
+    pub resolver: Arc<dyn crate::dns_relay::DnsHijack>,
+}
+
+#[cfg(feature = "io")]
+impl ListenerDns {
+    /// How long TUN waits for the next query on a hijacked stream.
+    pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    pub fn matches(&self, dst: std::net::SocketAddr) -> bool {
+        (self.matches)(dst)
+    }
+
+    /// The answer to one datagram; `None` when it carries no question.
+    pub async fn answer_datagram(&self, query: &[u8]) -> Option<Vec<u8>> {
+        crate::dns_relay::answer_datagram(&*self.resolver, query, crate::dns_relay::DNS_TIMEOUT)
+            .await
+    }
+
+    /// Answers the length-prefixed queries of a stream until it ends.
+    pub async fn serve_stream<S>(&self, stream: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        crate::dns_relay::serve_stream(
+            stream,
+            &*self.resolver,
+            Some(Self::READ_TIMEOUT),
+            crate::dns_relay::DNS_TIMEOUT,
+        )
+        .await;
+    }
+}
+
+impl fmt::Debug for dyn ExtensionListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExtensionListener")
+    }
+}
+
+/// A running listener of an extension. The engine initializes then starts a new one, closes one
+/// whose spec changed or that the profile dropped, and leaves one whose spec stayed the same.
+/// `start` cleans up after itself when it fails; a failed `close` is logged and the listener
+/// dropped, so any retry is the extension's own.
 pub trait ExtensionListener: Send + Sync + 'static {
     fn initialize(&self) -> Result<(), ExtError>;
-    /// 失败时扩展已自行回滚（`combineStartError(err, cleanupStartFailure())`）；核心记 `ServiceFault`。
     fn start(&self) -> Result<(), ExtError>;
     fn close(&self) -> Result<(), ExtError>;
 }
 
-/// 交给 concord 的一条流的元数据（映射到 concord `FlowMeta`，补丁负责转换）。
-pub struct InboundMeta {
-    pub inbound_name: String,      // "kite-ebpf"
-    pub inbound_type: &'static str, // "ebpf"（IN-TYPE）
-    pub source: SocketAddr,
-    pub destination: SocketAddr,
-    /// 进程信息（sing-box `lookupProcessInfo`：cookie → tracker → 缓存的 pid 查找）。None = 让 concord 按
-    /// `find-process-mode` 自己找。
-    pub process: Option<ProcessOwner>,
-    /// shared 下客户端的 MAC（concord 无 SRC-MAC 规则，只进连接元数据 / 日志）。
-    pub source_mac: Option<[u8; 6]>,
-    /// ⑥ 命中 dns-hijack：核心直接 DNS 应答，不进规则。
-    pub dns_hijack: bool,
+// ---------------------------------------------------------------------------------------------
+// Engine hooks
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Rule,
+    Global,
+    Direct,
 }
 
-pub struct ProcessOwner {
-    pub pid: u32,
-    pub uid: u32,
-    pub path: Option<String>,
-    pub package: Option<String>,
+/// One rule of the config in force, as the controller lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleView {
+    pub index: usize,
+    /// `IP-CIDR`, `DST-PORT`, `RULE-SET`, `MATCH`, …
+    pub kind: String,
+    pub payload: String,
+    pub target: String,
+    pub disabled: bool,
 }
 
-/// UDP「连接」：扩展自己维护 NAT 会话与回包（sing-box `udp_nat.go`），核心只读写报文。
-pub trait PacketConn: Send + Sync {
-    fn recv(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
-    fn send(&self, buf: &[u8], from: SocketAddr) -> io::Result<usize>;
-    fn set_timeout(&self, idle: Duration);
-    fn close(&self);
-}
-
-pub trait InboundSink: Send + Sync {
-    fn tcp(&self, meta: InboundMeta, stream: tokio::net::TcpStream);
-    fn udp(&self, meta: InboundMeta, conn: Box<dyn PacketConn>);
-}
-
-// =====================================================================================
-// ② engine hooks（核心 → 扩展的查询与通知）
-// =====================================================================================
-
-// 不提供出站模式与规则快照：concord 的出站模式（rule / global / direct）等同 NetProxy 主配置首条
-// `clash_mode: Direct` 规则，是预匹配的屏障，sing-box `compilePacketPolicy` 对 concord 规则恒产出空前缀
-// （docs/ebpf-config.md §8）。sing-box 的 `RouteRuleStatusSource` 因此没有对应物。
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineEvent {
-    /// 配置重载成功（`PUT` / `PATCH /configs`、SIGHUP）。规格未变的扩展 listener 收到它后重读快照。
+    /// A new config is in force (controller, signal or host).
     Reloaded,
-    /// 名为 `name` 的 rule-provider 内容更新完成。
+    /// The mode changed without a reload.
+    ModeChanged(Mode),
+    /// Rules were disabled or enabled through the controller.
+    RuleStatusChanged,
+    /// The named rule provider loaded new content.
     RuleProviderUpdated { name: String },
 }
 
-/// rule-provider 的只读视图（sing-box `adapter.RuleSet` 中入站用到的部分）。
+/// A rule provider of the config in force, read-only.
 pub trait RuleProviderView: Send + Sync {
     fn name(&self) -> &str;
-    /// `ipcidr` / `classical` / `domain`。
-    fn behavior(&self) -> &str;
-    /// 只取目的 IP CIDR（sing-box `ExtractIPSet`，映射见 docs/ebpf-config.md §7）。
+    /// `domain`, `ipcidr` or `classical`.
+    fn behavior(&self) -> &'static str;
+    /// The destination ranges it holds as prefixes: the whole set for `ipcidr`, the bare
+    /// ranges of a mixed list for `classical`; empty for `domain`.
     fn destination_cidrs(&self) -> Vec<(IpAddr, u8)>;
-    /// 集合里每条都是纯目的 CIDR 时返回 Some（sing-box `StaticDestinationPrefixes`），否则 None。
+    /// `Some` only when every entry is a destination range (`ipcidr`).
     fn static_destination_prefixes(&self) -> Option<Vec<(IpAddr, u8)>>;
 }
 
+/// The engine, as an extension sees it. Callbacks run on a task of the engine's, outside its
+/// locks, in the order the events happened; one must not wait on the engine.
 pub trait EngineHooks: Send + Sync + 'static {
+    fn mode(&self) -> Mode;
+    fn rules(&self) -> Vec<RuleView>;
     fn rule_provider(&self, name: &str) -> Option<Arc<dyn RuleProviderView>>;
-    /// 订阅 `EngineEvent`。回调在核心的任务里排队、出锁后按序投递（sing-ebpf runtime 的可重入约定），
-    /// 扩展不得在回调里同步调用会回到引擎锁的方法。sing-box：先订阅再读快照，防止漏更新。
+    /// Subscribe before reading what the events announce, so no change is missed between.
     fn subscribe(&self, on_event: Box<dyn Fn(EngineEvent) + Send + Sync>) -> Subscription;
-    /// 默认网络切换：`Engine::reset_network` 关完连接、清完 DNS 缓存**之后**调用
-    /// （sing-box `InterfaceUpdateListener.InterfaceUpdated`，唯一的清流边界）。
+    /// Called after the engine reset its network: connections closed, DNS cache dropped.
     fn subscribe_network_change(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Subscription;
-    /// 扩展检测到 Android 默认网络变化时请核心重置网络（现补丁 0002 的 netchange → reset_network）。
+    /// Asks the engine to reset its network, as it does when the default interface changes.
     fn reset_network(&self);
-    /// 路由是否需要进程信息（`find-process-mode` 与规则里的 PROCESS-* / UID）；sing-box `NeedFindProcess`。
+    /// Whether routing reads the process of a flow (`find-process-mode`, process rules).
     fn need_find_process(&self) -> bool;
-    /// 核心出站 `routing-mark`。
+    /// The profile's `routing-mark`; 0 when unset.
     fn routing_mark(&self) -> u32;
 }
 
-// =====================================================================================
-// ③ socket 注册钩子（自身防回环）
-// =====================================================================================
+// ---------------------------------------------------------------------------------------------
+// Sockets the core creates
+// ---------------------------------------------------------------------------------------------
+
+/// A socket as `stream::RawSocket` holds it: the descriptor on Unix, the `SOCKET` on Windows.
+pub type RawSock = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketRole {
-    OutboundTcp,
-    OutboundUdp,
-    DnsUpstream,
+    /// A connection or datagram socket toward a destination or a node.
+    Outbound,
+    /// A socket toward a DNS upstream.
+    Dns,
+    /// A listening socket of a listener, `dns.listen` or the controller.
     Listener,
-    TproxyReply,
-    Controller,
+    /// A socket that answers a transparent client from the address it asked for.
+    TransparentReply,
+    /// An ICMP echo socket.
     Icmp,
-    Other,
 }
 
-/// 注册结果：注销时交回（sing-box 地址钩子模式下的 cookie 影子，拨号失败要用它删除影子）。
+/// What `created` returned, handed back to `released`.
+#[derive(Debug, PartialEq, Eq)]
 pub struct SocketToken(pub u64);
 
-/// concord 自建的每个 socket 在**创建后、首个 connect / sendmsg / bind 之前**调用 `created`；
-/// 关闭时、或拨号失败放弃该 socket 时调用 `released`。注册失败的出站 socket 不得使用
-/// （同 `Protection::Refused`），注销按注册的逆序（LIFO）。没装钩子时核心零开销跳过。
+/// Called for every socket the core creates, after it exists and before its first bind,
+/// connect or send. An error keeps the socket from being used, as a refused protection does.
+/// `released` is called when the core gives up a socket before using it (a failed setup) and
+/// when a listening socket ([`SocketRole::Listener`], held as a [`Registered`]) closes; any other
+/// socket that closes normally is not reported, so what `created` records for it must go away
+/// with the socket by itself.
 pub trait SocketHook: Send + Sync + 'static {
-    fn created(&self, fd: std::os::fd::RawFd, role: SocketRole) -> io::Result<SocketToken>;
+    fn created(&self, socket: RawSock, role: SocketRole) -> io::Result<SocketToken>;
     fn released(&self, token: SocketToken);
 }
 
-// =====================================================================================
-// ④ 诊断钩子（可选）
-// =====================================================================================
+// ---------------------------------------------------------------------------------------------
+// Controller routes, subcommands, exit
+// ---------------------------------------------------------------------------------------------
 
+/// A `GET /<route>` the controller serves for an extension.
 pub trait DiagnosticsHook: Send + Sync + 'static {
-    /// 路径段名（`"ebpf"` → `GET /ebpf`）。
     fn route(&self) -> &'static str;
-    /// `deep` = sing-box `EBPFDiagnosticsRequest.deep`（附内核运行时：程序与 map 占用）。
-    /// None = 当前没有该扩展的 listener（控制器回 404，与现补丁 0001 一致）。
-    /// 可选扩展点（Q4 定案）：concordd 不依赖它，面板诊断走 `concord tools ebpf status --json`。
+    /// The body; `None` answers 404. `deep` is set by the `deep` query parameter. Called on a
+    /// blocking thread.
     fn snapshot(&self, deep: bool) -> Option<serde_json::Value>;
 }
 
-// =====================================================================================
-// ⑤ 预检子命令
-// =====================================================================================
-
+/// `concord tools <name> …`.
 pub trait ToolCommand: Send + Sync + 'static {
-    /// `concord tools <name> …` 的 name（`"ebpf"`）。
     fn name(&self) -> &'static str;
-    /// argv 从 name 之后开始。只读预检不得挂载或改路由（`status`）；维护命令（`cleanup-tc --apply`、
-    /// `reclaim`）照 sing-box 由用户显式调用。返回进程退出码。
+    /// The arguments after the name; returns the exit code.
     fn run(&self, args: Vec<OsString>) -> i32;
 }
-
-// =====================================================================================
-// 安装
-// =====================================================================================
 
 #[derive(Default)]
 pub struct Extensions {
     pub listeners: Vec<Arc<dyn ListenerFactory>>,
-    /// ③ 进程级：在引擎建出第一个 socket 之前就位（sing-box 在 NetworkManager 构造时准备 SelfBypass）。
     pub socket_hook: Option<Arc<dyn SocketHook>>,
-    /// ④ 可选；空 = 控制器不加路由。
     pub diagnostics: Vec<Arc<dyn DiagnosticsHook>>,
     pub tools: Vec<Arc<dyn ToolCommand>>,
-    /// 进程退出前的清理（sing-box `box_ebpf_cleanup.go`）：`standalone::run` 返回前调用。
+    /// Run in order before the process exits from `concord run`.
     pub on_exit: Vec<Box<dyn Fn() + Send + Sync>>,
 }
 
-/// 只能调一次（OnceLock）；第二次返回 Err。
-pub fn install(_ext: Extensions) -> Result<(), Extensions> {
-    unimplemented!("草案")
+static INSTALLED: OnceLock<Extensions> = OnceLock::new();
+
+/// Once per process, before the engine is created; a second call hands its argument back.
+pub fn install(extensions: Extensions) -> Result<(), Extensions> {
+    INSTALLED.set(extensions)
 }
 
-// 草案里引用的 concord 模块名占位。
-mod concord_common_dns_relay {
-    /// = `concord_common::dns_relay::DnsHijack`（crates/common/src/dns_relay.rs:19）。
-    pub trait DnsHijack: Send + Sync + 'static {}
+pub fn installed() -> Option<&'static Extensions> {
+    INSTALLED.get()
+}
+
+pub fn listener_factory(type_name: &str) -> Option<&'static Arc<dyn ListenerFactory>> {
+    installed()?
+        .listeners
+        .iter()
+        .find(|factory| factory.type_name() == type_name)
+}
+
+/// The installed hook's verdict on a new socket; `Ok(None)` without a hook.
+pub fn socket_created(socket: RawSock, role: SocketRole) -> io::Result<Option<SocketToken>> {
+    match installed().and_then(|ext| ext.socket_hook.as_ref()) {
+        Some(hook) => hook.created(socket, role).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A socket the installed hook accepted, with the token `created` returned. Kept beside the
+/// socket for as long as the socket lives: dropping it hands the token to `released`.
+/// [`forget`](Registered::forget) drops the token unreported, for a socket whose record goes
+/// away with it. Without a hook it holds nothing.
+#[must_use = "dropping it reports the socket released"]
+#[derive(Debug, Default)]
+pub struct Registered(Option<SocketToken>);
+
+impl Registered {
+    /// Nothing registered.
+    pub fn none() -> Self {
+        Registered(None)
+    }
+
+    /// Lets the token go without reporting the socket released.
+    pub fn forget(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        socket_released(self.0.take());
+    }
+}
+
+/// [`socket_created`], the token kept in a [`Registered`].
+#[cfg(unix)]
+pub fn register_socket(
+    socket: &impl std::os::fd::AsRawFd,
+    role: SocketRole,
+) -> io::Result<Registered> {
+    socket_created(RawSock::from(socket.as_raw_fd()), role).map(Registered)
+}
+
+#[cfg(windows)]
+pub fn register_socket(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    role: SocketRole,
+) -> io::Result<Registered> {
+    socket_created(socket.as_raw_socket() as RawSock, role).map(Registered)
+}
+
+pub fn socket_released(token: Option<SocketToken>) {
+    if let (Some(token), Some(hook)) = (token, installed().and_then(|e| e.socket_hook.as_ref())) {
+        hook.released(token);
+    }
+}
+
+pub fn diagnostics(route: &str) -> Option<&'static Arc<dyn DiagnosticsHook>> {
+    installed()?
+        .diagnostics
+        .iter()
+        .find(|hook| hook.route() == route)
+}
+
+pub fn tool(name: &str) -> Option<&'static Arc<dyn ToolCommand>> {
+    installed()?.tools.iter().find(|tool| tool.name() == name)
+}
+
+pub fn run_exit_hooks() {
+    for hook in installed().map(|ext| ext.on_exit.as_slice()).unwrap_or_default() {
+        hook();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subscription_ends_once_when_dropped() {
+        let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = ended.clone();
+        drop(Subscription::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(Subscription::none());
+    }
+
+    #[test]
+    fn nothing_installed_finds_nothing_and_lets_every_socket_through() {
+        // The test binary installs nothing.
+        assert!(listener_factory("anything").is_none());
+        assert!(diagnostics("anything").is_none());
+        assert!(tool("anything").is_none());
+        assert!(matches!(socket_created(-1, SocketRole::Outbound), Ok(None)));
+        drop(Registered::none());
+        Registered::default().forget();
+        run_exit_hooks();
+    }
 }

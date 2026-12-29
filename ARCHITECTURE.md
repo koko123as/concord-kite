@@ -5,7 +5,7 @@
 ## 系统边界
 
 > S0 契约（目标结构）。eBPF 入站的字段与行为见 [docs/ebpf-config.md](docs/ebpf-config.md)，
-> settings.ini schema 6 见 [docs/settings-schema-6.md](docs/settings-schema-6.md)，核心扩展点草案见
+> settings.ini schema 6 见 [docs/settings-schema-6.md](docs/settings-schema-6.md)，核心扩展点见
 > [docs/engine-hooks.rs](docs/engine-hooks.rs)。G0 的 Q1–Q12 已定案（按 NetProxy，定案表见 ebpf-config §13）。
 > 下文写的是 B1–B4 完成后的形态；main 上仍是 r9 的旧实现
 > （顶层 `ebpf:` 段、`rules.rs`、`watch.rs` 等），由各分支替换。

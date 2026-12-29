@@ -1,0 +1,273 @@
+concord-kite: bins/desktop installs the extensions of feature ebpf (kite/core-ebpf/ext: concord_core_ebpf_ext::extensions()), adds 'concord tools <name> ...' and runs the exit hooks after 'concord run'
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 79e217c..f303f21 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -324,6 +324,12 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "assert_matches"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
++
+ [[package]]
+ name = "async-channel"
+ version = "2.5.0"
+@@ -419,6 +425,36 @@ dependencies = [
+  "pkg-config",
+ ]
+ 
++[[package]]
++name = "aya"
++version = "0.16.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3c193744eaa31250fd29ceb101a85219ae3cc26ea595a2cdb848df5a866cf19e"
++dependencies = [
++ "assert_matches",
++ "aya-obj",
++ "bitflags 2.13.2",
++ "hashbrown 0.17.1",
++ "libc",
++ "log",
++ "object",
++ "once_cell",
++ "scopeguard",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "aya-obj"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "66254e485eda05c8ab20b83fb55ea4bde22a8436981f435e35cffa5e6aa6196d"
++dependencies = [
++ "bytes",
++ "log",
++ "object",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "base16ct"
+ version = "1.0.0"
+@@ -1026,6 +1062,7 @@ dependencies = [
+  "hyper",
+  "pin-project-lite",
+  "ruzstd",
++ "serde_json",
+  "thiserror 2.0.21",
+  "time",
+  "tokio",
+@@ -1102,12 +1139,35 @@ dependencies = [
+  "tracing-subscriber",
+ ]
+ 
++[[package]]
++name = "concord-core-ebpf"
++version = "0.1.0"
++dependencies = [
++ "aya",
++ "core-ebpf-common",
++ "libc",
++ "log",
++ "serde",
++ "serde_json",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "concord-core-ebpf-ext"
++version = "0.1.0"
++dependencies = [
++ "concord-common",
++ "concord-core-ebpf",
++]
++
+ [[package]]
+ name = "concord-desktop"
+ version = "0.1.1"
+ dependencies = [
+  "concord-api",
++ "concord-common",
+  "concord-controller",
++ "concord-core-ebpf-ext",
+  "concord-engine",
+  "concord-ipc",
+  "concord-platform",
+@@ -1871,6 +1931,13 @@ dependencies = [
+  "futures",
+ ]
+ 
++[[package]]
++name = "core-ebpf-common"
++version = "0.1.0"
++dependencies = [
++ "aya",
++]
++
+ [[package]]
+ name = "core-foundation"
+ version = "0.10.1"
+@@ -4290,6 +4357,18 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "object"
++version = "0.40.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
++dependencies = [
++ "crc32fast",
++ "hashbrown 0.17.1",
++ "indexmap",
++ "memchr",
++]
++
+ [[package]]
+ name = "oid-registry"
+ version = "0.8.1"
+@@ -4820,7 +4899,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
+ dependencies = [
+  "heck",
+- "itertools 0.13.0",
++ "itertools 0.14.0",
+  "log",
+  "multimap",
+  "petgraph",
+diff --git a/Cargo.toml b/Cargo.toml
+index 6e23a3f..8023d9b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -39,7 +39,7 @@ members = [
+     "tools/bench",
+     "xtask",
+ ]
+-exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
++exclude = ["kite", "vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+ 
+ [workspace.package]
+ version = "0.1.1"
+diff --git a/bins/desktop/Cargo.toml b/bins/desktop/Cargo.toml
+index 7213bbc..573e2b0 100644
+--- a/bins/desktop/Cargo.toml
++++ b/bins/desktop/Cargo.toml
+@@ -16,9 +16,12 @@ doc = false
+ [features]
+ debug = ["concord-api/debug"]
+ jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
++# The extensions of `kite/core-ebpf` (Linux / Android; elsewhere nothing is installed).
++ebpf = ["dep:concord-core-ebpf-ext"]
+ 
+ [dependencies]
+ concord-api = { workspace = true }
++concord-common = { workspace = true, features = ["io"] }
+ concord-controller = { workspace = true }
+ concord-engine = { workspace = true, features = ["script"] }
+ concord-ipc = { workspace = true }
+@@ -43,6 +46,9 @@ tempfile = { workspace = true }
+ [target.'cfg(unix)'.dependencies]
+ libc = { workspace = true }
+ 
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
++concord-core-ebpf-ext = { path = "../../kite/core-ebpf/ext", optional = true }
++
+ [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+ tikv-jemallocator = { workspace = true, optional = true }
+ 
+diff --git a/bins/desktop/src/extensions.rs b/bins/desktop/src/extensions.rs
+new file mode 100644
+index 0000000..9e17f98
+--- /dev/null
++++ b/bins/desktop/src/extensions.rs
+@@ -0,0 +1,30 @@
++//! What the binary installs into `concord_common::ext` before anything reads it: the extensions
++//! of the crates its features link in. Without such a feature nothing is installed and the core
++//! behaves as upstream's.
++
++#[cfg(all(feature = "ebpf", any(target_os = "linux", target_os = "android")))]
++pub fn install() {
++    if concord_common::ext::install(concord_core_ebpf_ext::extensions()).is_err() {
++        eprintln!("[WARN] extensions were installed already");
++    }
++}
++
++#[cfg(not(all(feature = "ebpf", any(target_os = "linux", target_os = "android"))))]
++pub fn install() {}
++
++pub const TOOLS_USAGE: &str = "Usage: concord tools <name> [arguments...]\n";
++
++/// `concord tools <name> …`: the subcommand an extension registered under `name`.
++pub fn tools(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
++    let Some(name) = args.next() else {
++        eprint!("[ERROR] missing tool name\n\n{TOOLS_USAGE}");
++        return std::process::ExitCode::FAILURE;
++    };
++    let name = name.to_string_lossy();
++    let Some(tool) = concord_common::ext::tool(&name) else {
++        eprint!("[ERROR] unknown tool: {name}\n\n{TOOLS_USAGE}");
++        return std::process::ExitCode::FAILURE;
++    };
++    let code = tool.run(args.collect());
++    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
++}
+diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
+index 4f9df49..02a95c5 100644
+--- a/bins/desktop/src/main.rs
++++ b/bins/desktop/src/main.rs
+@@ -2,9 +2,10 @@
+ //! from its standard input, dials the socket the app listens on, proves both ends
+ //! hold the token, then speaks length-prefixed JSON frames until that connection ends.
+ //! `concord run` runs a profile without an app; see `standalone`. `concord -t` checks one; see
+-//! `check`.
++//! `check`. `concord tools <name>` runs a subcommand an installed extension registered.
+ 
+ mod check;
++mod extensions;
+ mod standalone;
+ 
+ use std::io::BufRead;
+@@ -44,12 +45,15 @@ pub static MALLOC_CONF: Option<&'static libc::c_char> = Some({
+ fn main() -> ExitCode {
+     #[cfg(unix)]
+     concord_platform::unblock_control_signals();
++    extensions::install();
+     let mut args = std::env::args().skip(1);
+     let Some(first) = args.next() else {
+         eprintln!("Arguments error");
+         return ExitCode::FAILURE;
+     };
+-    if concord_platform::is_setuid_elevated() && (first == "-t" || first == "run") {
++    if concord_platform::is_setuid_elevated()
++        && (first == "-t" || first == "run" || first == "tools")
++    {
+         eprintln!("[ERROR] standalone modes are disabled when running setuid");
+         return ExitCode::FAILURE;
+     }
+@@ -66,6 +70,9 @@ fn main() -> ExitCode {
+             }
+         };
+     }
++    if first == "tools" {
++        return extensions::tools(std::env::args_os().skip(2));
++    }
+     if first == "run" {
+         return match standalone::parse(args) {
+             Ok(standalone::Command::Run(options)) => block_on(|| async {
+diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
+index 863b723..5472738 100644
+--- a/bins/desktop/src/standalone.rs
++++ b/bins/desktop/src/standalone.rs
+@@ -137,6 +137,7 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
+     controller_stop.cancel();
+     let _ = controller.await;
+     super::shut_down(&control).await;
++    concord_common::ext::run_exit_hooks();
+     code
+ }
+ 

@@ -1,0 +1,18 @@
+[package]
+name = "concord-core-ebpf-ext"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "What the concord core installs into concord_common::ext from kite/core-ebpf (feature ebpf of bins/desktop)"
+publish = false
+
+[lib]
+name = "concord_core_ebpf_ext"
+
+# Built only inside the prepared concord source (cargo xtask build-core copies native/core-ebpf to
+# kite/core-ebpf): concord-common is the core's own crate, so this crate is excluded from the
+# workspace in ../Cargo.toml and never built on its own. The rest of native/core-ebpf stays
+# independent of the core.
+[dependencies]
+concord-common = { path = "../../../crates/common" }
+concord-core-ebpf = { path = ".." }
