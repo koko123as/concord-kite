@@ -32,10 +32,12 @@ pub mod pre_match;
 pub mod prefix;
 pub mod redirect;
 pub mod ruleset;
+pub mod ruleset_retry;
 pub mod runtime_diagnostics;
 pub mod tc_cleanup;
 pub mod tools;
 pub mod udp;
+pub mod udp_session;
 pub mod warning_limiter;
 
 pub use prefix::Prefix;

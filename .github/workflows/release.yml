@@ -221,6 +221,13 @@ jobs:
           --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
           -- --ignored --test-threads=1
 
+      # core-ebpf-maps (raw map ops, batch, scan) and core-ebpf-probe (netlink RTM_GETROUTE in a
+      # throwaway netns): unprivileged, then the #[ignore] privileged ones under sudo
+      - name: Maps and probe tests (unprivileged, then privileged sudo)
+        run: |
+          cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe
+          cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
+
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:

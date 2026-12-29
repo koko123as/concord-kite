@@ -7,4 +7,5 @@ pub mod cleanup;
 pub mod kernel;
 pub mod lifecycle;
 pub mod ownership;
+pub mod retry;
 pub mod start;
