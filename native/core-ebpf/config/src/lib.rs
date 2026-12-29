@@ -23,6 +23,7 @@ pub mod options;
 pub mod policy;
 pub mod pre_match;
 pub mod prefix;
+pub mod redirect;
 
 pub use prefix::Prefix;
 
