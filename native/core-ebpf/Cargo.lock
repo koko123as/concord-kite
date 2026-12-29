@@ -88,6 +88,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-runtime-core"
+version = "0.1.0"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
