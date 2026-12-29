@@ -429,4 +429,6 @@ macro_rules! classifier {
 classifier!("classifier/icmp_echo_reply_local_reply_ethernet", sing_ebpf_icmp_echo_reply_local_reply_ethernet, |s| local_reply(s, true));
 classifier!("classifier/icmp_echo_reply_local_reply_raw_ip", sing_ebpf_icmp_echo_reply_local_reply_raw_ip, |s| local_reply(s, false));
 classifier!("classifier/icmp_echo_reply_shared_reply_ethernet", sing_ebpf_icmp_echo_reply_shared_reply_ethernet, |s| shared_reply(s, true));
+classifier!("classifier/icmp_echo_reply_shared_reply_raw_ip", sing_ebpf_icmp_echo_reply_shared_reply_raw_ip, |s| shared_reply(s, false));
+
 license!();
