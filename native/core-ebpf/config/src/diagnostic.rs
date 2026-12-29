@@ -185,6 +185,119 @@ pub fn format_probe_output(r: &ProbeReport, probe_err: Option<&str>) -> String {
     b.trim().to_string()
 }
 
+/// eBPF 能力检查所需的运行参数。
+///
+/// 移植自 NetProxy src/netproxyd/internal/inbound/diagnostic.go::ProbeOptions。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbeOptions {
+    pub requested_mode: String,
+    pub core_mode: String,
+    pub local_data_plane: String,
+    pub shared_data_plane: String,
+    pub network: Vec<String>,
+    pub ipv6: bool,
+    pub interface: String,
+    pub cgroup_path: String,
+    pub fakeip_icmp: bool,
+}
+
+fn data_plane_or_default(value: &str) -> String {
+    if value.is_empty() {
+        "socket_assign".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// 根据当前 eBPF 配置解析能力检查范围与数据平面。
+///
+/// 移植自 NetProxy src/netproxyd/internal/inbound/diagnostic.go::ResolveProbeOptions。
+pub fn resolve_probe_options(
+    config: &crate::options::EbpfListenerOptions,
+    requested_mode: &str,
+) -> Result<ProbeOptions, String> {
+    let (local_enabled, shared_enabled) = config.effective_enablement();
+    let mut requested = requested_mode.trim().to_lowercase();
+    if requested.is_empty() {
+        requested = "configured".to_string();
+    }
+    let core_mode = if requested == "configured" {
+        if local_enabled && shared_enabled {
+            "all".to_string()
+        } else if shared_enabled {
+            "shared".to_string()
+        } else {
+            "local".to_string()
+        }
+    } else {
+        requested.clone()
+    };
+    match core_mode.as_str() {
+        "all" | "local" | "shared" => {}
+        _ => return Err(format!("eBPF 检查范围无效: {requested_mode}")),
+    }
+    let local_v6 = config.local.ipv6.unwrap_or(true);
+    let shared_v6 = config.shared.ipv6.unwrap_or(true);
+    let ipv6 = match core_mode.as_str() {
+        "shared" => shared_v6,
+        "all" => local_v6 || shared_v6,
+        _ => local_v6,
+    };
+    Ok(ProbeOptions {
+        requested_mode: requested,
+        core_mode,
+        local_data_plane: data_plane_or_default(&config.local.data_plane),
+        shared_data_plane: data_plane_or_default(&config.shared.data_plane),
+        network: config.network.build(),
+        ipv6,
+        interface: config.shared.interface.0.first().cloned().unwrap_or_default(),
+        cgroup_path: config.local.cgroup_path.clone(),
+        fakeip_icmp: config.fakeip_icmp == "reply",
+    })
+}
+
+impl ProbeOptions {
+    /// 返回 `concord tools ebpf status` 的参数（不含程序名 `concord`）。
+    ///
+    /// 移植自 NetProxy src/netproxyd/internal/inbound/diagnostic.go::ProbeOptions.Args。
+    pub fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["tools", "ebpf", "status", "--mode", self.core_mode.as_str()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let local = self.core_mode == "all" || self.core_mode == "local";
+        let shared = self.core_mode == "all" || self.core_mode == "shared";
+        if local {
+            args.push("--local-data-plane".into());
+            args.push(self.local_data_plane.clone());
+            if self.local_data_plane == "cgroup" && !self.cgroup_path.is_empty() {
+                args.push("--cgroup-path".into());
+                args.push(self.cgroup_path.clone());
+            }
+        }
+        if shared {
+            args.push("--shared-data-plane".into());
+            args.push(self.shared_data_plane.clone());
+        }
+        if !self.network.is_empty() {
+            args.push("--network".into());
+            args.push(self.network.join(","));
+        }
+        if !self.ipv6 {
+            args.push("--ipv6=false".into());
+        }
+        if self.fakeip_icmp {
+            args.push("--fakeip-icmp".into());
+        }
+        if shared && !self.interface.is_empty() {
+            args.push("--interface".into());
+            args.push(self.interface.clone());
+        }
+        args.push("--json".into());
+        args
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +343,57 @@ mod tests {
         assert!(format_probe_output(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
         r.summary.required_failures = 1;
         assert!(format_probe_output(&r, None).starts_with("结论: 当前检测范围缺少必要的 eBPF 能力"));
+    }
+
+    // NetProxy diagnostic.go::ResolveProbeOptions / ProbeOptions.Args
+    #[test]
+    fn resolve_probe_options_configured_default_local() {
+        let cfg = crate::options::EbpfListenerOptions::default();
+        let o = resolve_probe_options(&cfg, "").unwrap();
+        assert_eq!(o.requested_mode, "configured");
+        assert_eq!(o.core_mode, "local");
+        assert_eq!(o.local_data_plane, "socket_assign");
+        assert_eq!(o.network, vec!["tcp", "udp"]);
+        assert!(o.ipv6);
+        assert_eq!(
+            o.args(),
+            vec!["tools", "ebpf", "status", "--mode", "local", "--local-data-plane", "socket_assign", "--network", "tcp,udp", "--json"]
+        );
+    }
+
+    #[test]
+    fn resolve_probe_options_all_and_shared() {
+        let mut cfg = crate::options::EbpfListenerOptions::default();
+        cfg.local.enabled = Some(true);
+        cfg.local.data_plane = "cgroup".into();
+        cfg.local.cgroup_path = "/sys/fs/cgroup/x".into();
+        cfg.local.ipv6 = Some(false);
+        cfg.shared.enabled = Some(true);
+        cfg.shared.interface = crate::options::Listable(vec!["wlan0".into(), "eth0".into()]);
+        cfg.shared.ipv6 = Some(false);
+        cfg.fakeip_icmp = "reply".into();
+        cfg.network = crate::options::NetworkList(vec!["tcp".into()]);
+        let o = resolve_probe_options(&cfg, " Configured ").unwrap();
+        assert_eq!(o.core_mode, "all");
+        assert_eq!(
+            o.args(),
+            vec![
+                "tools", "ebpf", "status", "--mode", "all", "--local-data-plane", "cgroup", "--cgroup-path",
+                "/sys/fs/cgroup/x", "--shared-data-plane", "socket_assign", "--network", "tcp", "--ipv6=false",
+                "--fakeip-icmp", "--interface", "wlan0", "--json"
+            ]
+        );
+        let o = resolve_probe_options(&cfg, "shared").unwrap();
+        assert_eq!(o.core_mode, "shared");
+        assert!(!o.args().iter().any(|a| a == "--local-data-plane"));
+        cfg.shared.ipv6 = None;
+        assert!(resolve_probe_options(&cfg, "all").unwrap().ipv6);
+        assert!(!resolve_probe_options(&cfg, "local").unwrap().ipv6);
+    }
+
+    #[test]
+    fn resolve_probe_options_rejects_unknown_mode() {
+        let cfg = crate::options::EbpfListenerOptions::default();
+        assert_eq!(resolve_probe_options(&cfg, "Bogus").unwrap_err(), "eBPF 检查范围无效: Bogus");
     }
 }
