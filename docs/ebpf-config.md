@@ -1,8 +1,9 @@
 # eBPF 入站：`type: ebpf` listener 契约
 
-> S0 契约草稿。本文是 B1a–B4 的共同依据：配置字段、默认值、校验与报错、concordd 怎样投影、
-> 核心对象与清理、诊断与预检。标「待定（Qn）」的地方在用户答复前不实现，只按「建议」预留接口；
-> 待定清单见文末。
+> S0 契约（定稿，2026-12-30）。本文是 B1a–B4 的共同依据：配置字段、默认值、校验与报错、concordd
+> 怎样投影、核心对象与清理、诊断与预检。G0 提出的 Q1–Q12 已由用户定案：「完全按照 NetProxy 的逻辑」
+> （NetProxy-Project/NetProxy main，2026-12-29 推送），NetProxy 直接用上游 Go / C 核心而无对照的几项按
+> 原建议；定案表与依据见文末 §13。仍待用户确认的只剩 Q9 的 r9 iptables 链清理方式（§10）。
 >
 > 上游基准（「照搬」都以这两处源码为准，提交说明写对应的上游文件与函数）：
 >
@@ -28,7 +29,10 @@
 - 已删除（sing-box 没有）：顶层 `ebpf:` 段、`direct-cn*` / 严格档国内直连 / cngate、FAIL_MODE、
   全部 iptables 兜底、kited 的 lo 重定向架构（`steer-mark` / `table` / `rule-pref` / `proxy-ip` /
   `ifaces` / `exclude-ifaces` / `stale-exit` / `allow-no-listener` / `pin-dir` / `run-dir` /
-  `log-file` / `events-file` / `uid-file` 热重读）、Wi-Fi 自动直连、BLOCK_IPV6。
+  `log-file` / `events-file` / `uid-file` 热重读）、旧的 Wi-Fi 自动直连实现（`WIFI_DIRECT_SSIDS` /
+  `wifidirect.rs`）、BLOCK_IPV6。
+- Wi-Fi 自动切换不在删除之列：按 NetProxy `docs/guide/wifi-policy.md` 的语义由 concordd 恢复（§12.4），
+  它只切核心的出站模式，不碰 eBPF 入站本身。
 
 ## 2. 位置与唯一性
 
@@ -184,10 +188,12 @@ local:
     （2000::/3 中 2001:db8::/32 以外）拒绝 → `local.fake6 <地址>: <原因>`
   - 与 FakeIP v6 段或选中的 v6 重定向前缀重叠 → `local.fake6 overlaps <前缀>`
   - 内核没有 dummy（`CONFIG_DUMMY`）→ 启动期能力错误（Start 失败、回滚），不静默关掉
-- 与 BPF 的关系：**待定（Q6）**。建议：BPF 程序里不再有任何 fake6 逻辑（删 `FAKE6_DROP`，上游程序
-  一字不改），没被接管的 fake6 流量进 dummy 自然丢弃。
-- 与 local socket_assign 的配合：**待定（Q8）**。建议：fake6 开启时把同一个 local egress 程序额外
-  挂到 `concord6`，诊断里单列 role；local=cgroup 时不需要（connect() 时已改写）。
+- 与 BPF 的关系（Q6 已定案）：BPF 程序里没有任何 fake6 逻辑（不保留 `FAKE6_DROP`，上游程序逐文件照搬、
+  不为 fake6 改动），没被接管的 fake6 流量进 dummy 自然丢弃。依据：NetProxy 没有 fake6（kite 唯一有意
+  差异），无可对照，按原建议。
+- 与 local socket_assign 的配合（Q8 已定案）：fake6 开启且 local=socket_assign 时，把同一个 local egress
+  程序额外挂到 `concord6`，诊断的 attachments 里单列 role（`fake6`）；local=cgroup 时不需要（connect()
+  时已改写）。依据同 Q6。
 - concordd 投影：`IPV6_FAKE=1` 时写 `local.fake6`，地址由 `FAKE6_PREFER`（ipv4 → `fd00:c0c0::1`，
   ipv6 → `2001:db8:c0c0::1`）或有效的 `FAKE6` 决定（规则同现在的 `settings::fake6_ok`）。
 
@@ -215,7 +221,7 @@ local:
   | provider | behavior / 来源 | 何时引用 |
   |---|---|---|
   | `kite-bypass` | `ipcidr`，`type: file`，`run/providers/kite-bypass.txt`：`RESERVED4` + `RESERVED6` + `DNS_UPSTREAMS` | 总是（local 与 shared 的 `bypass-rule-set` 第一项） |
-  | `kite-cn` | `ipcidr`，`type: file`，`run/providers/kite-cn.txt`：从 `Country.mmdb` 抽 CN v4 / v6（`mmdb.rs` 的抽取保留） | `EBPF_BYPASS_CN=1` 时 |
+  | `kite-cn` | `ipcidr`，`type: file`，`run/providers/kite-cn.txt`：从 `Country.mmdb` 抽 CN v4 / v6（`mmdb.rs` 的抽取保留） | local：`EBPF_LOCAL_BYPASS_CN=1`；shared：`EBPF_SHARED_BYPASS_CN=1`（新装两者默认 1，对应 NetProxy `android.json` 两路 `bypass_rule_set: ["geoip/cn"]`） |
 
   Geo 更新后 concordd 重写 `kite-cn.txt` 并请核心刷新该 provider（Clash API `PUT /providers/rules/kite-cn`，推断 concord 已有）；
   其余由核心的 provider 回调走原位更新。
@@ -226,23 +232,29 @@ local:
 - 算法照 `pre_match.go::compilePacketPolicy` / `apply`：只编译有序前缀；只含静态包条件；遇第一条不可
   静态判定的规则即停；端口规则跳过 53、超容量整条回退并停；出现过 drop 后不再收无端口规则；非双协议
   的无端口规则即停；cgroup 上不写 drop 但占位遮蔽后面的 bypass。作用对象是 concord 规则（核心差异）。
-- **待定（Q1）bypass 动作的等价物。** 建议 A：concord 没有「内核旁路」目标，预匹配只产出前导的
-  `REJECT-DROP` 端口丢弃（条件照 sing-box reject `method=drop`：带端口、之前没有源条件或集合），
-  其他目标（含 `DIRECT`）即停；`sharedBypassFlowCachePossible` 的规则分支恒为 false。不新增语义。
-  备选 B：前缀里的 `DIRECT` 当 bypass（这些流不进核心：连接列表、统计、`interface-name`、
-  `routing-mark` 失效，与 sing-box 不同）。不建议 C：补丁新增 `BYPASS` 目标。
-- **待定（Q2）concord 规则 → 静态包条件映射。** 建议：`NETWORK` → network；`DST-PORT` → port /
-  port_range；`IP-CIDR` / `IP-CIDR6`（非 src）→ 目的 ip_cidr；`SRC-IP-CIDR` → 源 ip_cidr；`RULE-SET` →
-  rule_set（仅 `ipcidr`，或全部是非源 IP-CIDR 的 classical）；`IN-NAME` / `IN-TYPE` → inbound（匹配
-  `kite-ebpf` / `ebpf`）。不可静态判定、遇到即停：`SRC-PORT`、`GEOIP`（含 `GEOIP,LAN`，**不**当
-  ip_is_private）、`IP-ASN`、`IP-SUFFIX`、`DOMAIN*`、`GEOSITE`、`PROCESS*`、`UID`、`AND` / `OR` / `NOT`、
-  `SUB-RULE`、`SCRIPT`、`MATCH` 及其他全部。concord 没有 `SRC-MAC`，源 MAC 预匹配恒空。`sniffer:` 启用且
-  `override-destination` 生效时 IP 类条件视为不可静态判定。
-- **待定（Q3）出站模式的影响。** 建议：只在 `rule` 模式编译预匹配；`global` / `direct` 下预匹配为空
-  （inbound 自身选项照常）；模式切换（`PATCH /configs`）与规则启停（`PATCH /rules/disable`）经
-  engine hooks 回调，触发与 sing-box `RouteRuleStatusSource` 相同的重编译。
-- 在 Q1–Q3 答复前，B1g 只实现与 Q 无关的部分（算法框架、端口 / 前缀编码、容量回退），映射表留空
-  （= 预匹配为空，等价于「第一条规则即停」）。
+- 对 concord 输出恒为空前缀（Q1 / Q2 / Q3 已定案，按 NetProxy）。理由：
+  - NetProxy 主配置 `route.rules` 的第一条固定是 `{"clash_mode": "Direct", "action": "route", "outbound": "direct"}`，
+    排在 sniff / hijack-dns 之前（NetProxy `docs/config/routing.md`「出站模式」：自定义配置要使用网络匹配时
+    保留首条直连规则；`ARCHITECTURE.md`「出站模式与网络策略」：Direct 必须先于 DNS 劫持路由）。
+    `clash_mode` 不是静态包条件，sing-box 的 `compilePacketPolicy` 遇到它即停，所以 NetProxy 实际的
+    预匹配为空，提前绕过只靠入站自身的 `bypass_private_address` / `bypass_rule_set` / `bypass_port(_range)`
+    （推断：由 routing.md 与 sing-box 预匹配算法合起来得出，未在真机抓取 NetProxy 的编译结果）。
+  - concord 的出站模式（`rule` / `global` / `direct`）在规则之前生效，作用等同这条首规则：任何一条
+    concord 规则能否命中都取决于运行时的模式，不是静态包条件。因此把 concord 规则序列送进照搬的算法时，
+    第一条即是屏障，结果恒为空前缀。
+- 由此：
+  - Q1：不需要 sing-box `bypass` 动作的等价物，不给 concord 加新目标，`sharedBypassFlowCachePossible`
+    的规则分支恒为 false。
+  - Q2：不需要 concord 规则 → 静态包条件的映射表。预匹配算法（`pre_match.go` 全部函数）与其上游单测照搬
+    到 core-ebpf（单测用 sing-box 形态的规则输入，保证算法本身逐条一致）；core-ebpf 把 concord 规则交给它时
+    在第一条之前放一个屏障，`docs/engine-hooks.rs` 的 `RuleView` 因此不再需要（engine hooks 不提供规则快照）。
+  - Q3：模式切换不触发预匹配重编译，规则启停（`PATCH /rules/disable`）也不触发；`EngineEvent::ModeChanged` /
+    `RuleStatusChanged` 不需要。
+- 出站模式与 eBPF 入站的关系照 NetProxy `ARCHITECTURE.md`「出站模式与网络策略」：
+  - `global`（NetProxy `Proxy`）不能覆盖提前绕过：`bypass-private-address` / `bypass-rule-set` / `bypass-port`
+    在内核里先于核心生效，模式管不到。
+  - `direct` 时由 concordd 在运行时把启用的 eBPF 路径的 `dns-mode` 投影为 `off`（不改 settings.ini 里保存的
+    偏好；NetProxy `internal/inbound/runtime.go::WithDNSBypass`），见 §12.3。
 
 ## 9. 生命周期与核心扩展点
 
