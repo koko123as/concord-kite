@@ -668,7 +668,15 @@ mod tests {
         let b = i.build_candidate_policy(PacketPolicy::default(), &whole, &[], true, false).unwrap();
         assert_eq!(a.local_fingerprint, b.local_fingerprint);
         assert_eq!(a.local_fingerprint.destinations, vec![CidrDecision::new(p("10.0.0.0/8"), Decision::PASS)]);
-        let c = i.build_candidate_policy(PacketPolicy::default(), &compile_bypass_cidr_decisions(&[p("10.0.0.0/9")]), &[], true, false).unwrap();
+        let c = i
+            .build_candidate_policy(
+                PacketPolicy::default(),
+                &compile_bypass_cidr_decisions(&[p("10.0.0.0/9")]),
+                &[],
+                true,
+                false,
+            )
+            .unwrap();
         assert_ne!(a.local_fingerprint, c.local_fingerprint);
 
         // sources merged to their minimal prefix list, MACs sorted and deduplicated, ports sorted
