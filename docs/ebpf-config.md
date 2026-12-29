@@ -252,3 +252,15 @@ The core fills `port` from its own `tproxy-port` before calling `start` / `reloa
 crate's target arch) into `OUT_DIR` and embeds the object with `include_bytes_aligned!`. Set
 `CORE_EBPF_BPF_OBJ` to use an object built elsewhere (CI builds it once and runs the stack check
 on it). Needs rustup with nightly + `rust-src` and `bpf-linker`, as `cargo xtask build-kited` did.
+
+## Wi-Fi auto direct (WIFI_DIRECT_SSIDS)
+
+Not part of the `ebpf:` section: concordd's watcher (the pass that reads `GET /ebpf` every 2 s
+while the helper rules are up) switches the core's mode with `PATCH /configs {"mode":"direct"}`
+while Android's default network (`default_network` in `GET /ebpf`) is a Wi-Fi whose SSID is in
+settings.ini `WIFI_DIRECT_SSIDS`, and puts the previous mode back when it leaves. The data plane is
+not touched: in `direct` mode the core still receives what the programs steer to it and dials it
+directly, and the CN direct tables keep sending mainland destinations direct, which matches
+`direct`. State and the reason a name could not be read are in `run/wifi_direct.json`, shown as
+`wifiDirect` by the panel's status API.
+

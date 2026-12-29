@@ -202,6 +202,36 @@ export interface Status {
   /** eBPF CN direct (EBPF_DIRECT_CN) as the last profile generation decided; null before the
    * first generation, absent from older modules */
   cnDirect?: CnDirectStatus | null;
+  /** Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list and what the daemon's last pass saw and did;
+   * absent from older modules */
+  wifiDirect?: WifiDirectStatus;
+}
+export interface WifiDirectStatus {
+  /** WIFI_DIRECT_SSIDS is not empty */
+  enabled: boolean;
+  ssids: string[];
+  /** the default network is a Wi-Fi */
+  wifi: boolean;
+  iface: string;
+  /** '' when not on Wi-Fi or the name could not be read */
+  ssid: string;
+  /** nl80211 / cmd / dumpsys */
+  ssidSource: string;
+  matched: boolean;
+  /** the core is in direct because of this */
+  active: boolean;
+  /** someone chose another mode on this Wi-Fi: left alone until it is left */
+  manual: boolean;
+  /** 'auto' | 'user' | '' */
+  modeBy: string;
+  /** the mode put back on leaving */
+  prevMode: string;
+  /** why the name could not be read (Android 10+ hides it without location) */
+  note: string;
+  error: string;
+  checkedAt: number;
+  last: string;
+  lastAt: number;
 }
 export interface CnDirectStatus {
   /** settings.ini EBPF_DIRECT_CN at that generation was not 0 */

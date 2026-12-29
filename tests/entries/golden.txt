@@ -30,8 +30,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 1d486e1b585c
 tree: ./token 600 <32 hex>
 == install: fresh, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -63,8 +63,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 1d486e1b585c
 tree: ./token 600 <32 hex>
 == install: again, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -96,9 +96,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 78078b2b45c1
-tree: ./settings.ini.new 644 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 1d486e1b585c
+tree: ./settings.ini.new 644 1d486e1b585c
 tree: ./token 600 <32 hex>
 == install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -149,6 +149,7 @@ ui: - settings.ini: GEO_AUTO_UPDATE added
 ui: - settings.ini: GEO_UPDATE_HOURS added
 ui: - settings.ini: UPDATE_VIA_CORE added
 ui: - settings.ini: REV_KEEP added
+ui: - settings.ini: WIFI_DIRECT_SSIDS added
 ui: - settings.ini: schema 1 -> 5
 ui: - Moved SUB_URL to the profile "默认订阅" (nodes mode)
 ui: - Panel: http://127.0.0.1:9091/
@@ -185,9 +186,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 3bc04ef3b742
-tree: ./settings.ini.new 644 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 6cfe600da05c
+tree: ./settings.ini.new 644 1d486e1b585c
 tree: ./token 600 tok
 upgrade: old httpd killed
 == install: panel-upgraded core newer than the bundled one (exit 0)
@@ -222,8 +223,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 1d486e1b585c
 tree: ./token 600 <32 hex>
 == install: WEB_AUTO_START=0, BOOTMODE=true (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -256,9 +257,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 3f53d46c2664
-tree: ./settings.ini 600 634286dc5f08
-tree: ./settings.ini.new 644 78078b2b45c1
+tree: ./scripts/settings.def 755 74346aa0f7c1
+tree: ./settings.ini 600 2360d6a33823
+tree: ./settings.ini.new 644 1d486e1b585c
 tree: ./token 600 <32 hex>
 == install: not arm64 (exit 1)
 abort: ! arm64 only
@@ -274,7 +275,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 78078b2b45c1
+tree: ./settings.ini 644 1d486e1b585c
 == boot: AUTO_START=0 (exit 0)
 call: getprop sys.boot_completed
 call: concordd web start caller=service.sh boot
@@ -282,7 +283,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 b4b8b4a6a5c5
+tree: ./settings.ini 644 05ac88d0e1fa
 == boot: WEB_AUTO_START=0, AUTO_START quoted (exit 0)
 call: getprop sys.boot_completed
 call: concordd service start caller=service.sh boot
@@ -290,13 +291,13 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 6ba677b7cf4c
+tree: ./settings.ini 644 d568fe7710cd
 == boot: module disabled (exit 0)
 modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 78078b2b45c1
+tree: ./settings.ini 644 1d486e1b585c
 == action (exit 0)
 call: concordd service action caller=action.sh
 modpath: files left

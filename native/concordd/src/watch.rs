@@ -6,7 +6,7 @@
 //! keeps its data plane's state in `GET /ebpf` instead, which is what is rebuilt from here.)
 //! Each pass tries the state lock once and skips when someone holds it (a start, stop or apply
 //! changes the rules itself and ends with them consistent), so it never races `service rules
-//! down` into leaving a guard behind.
+//! down` into leaving a guard behind. The same pass drives Wi-Fi auto direct (wifidirect.rs).
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +33,10 @@ pub fn tick(p: &Paths) {
     e.quiet.set(true);
     let c = e.core();
     e.sync(&c);
+    // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the core's mode follows the Wi-Fi it is on
+    if matches!(c, super::Core::Up(_)) {
+        crate::wifidirect::tick(p, &c);
+    }
 }
 
 pub fn start(p: Arc<Paths>) {

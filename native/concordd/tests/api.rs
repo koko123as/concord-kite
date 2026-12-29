@@ -347,8 +347,11 @@ esac
     // keys concordd added after the shell CGI the goldens were recorded with (additions only):
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
-    let new_keys =
-        if server == "cgi" { "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN" } else { "configAt" };
+    let new_keys = if server == "cgi" {
+        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,wifiDirect,WIFI_DIRECT_SSIDS"
+    } else {
+        "configAt"
+    };
     let mut a = Api {
         t: t.clone(),
         port,
@@ -403,6 +406,24 @@ esac
         write(&cn, "not json\n");
         a.get(&mut c, "status", &q("a=status"));
         rm(&cn);
+        // Wi-Fi auto direct: status wifiDirect is the setting plus what the daemon's last pass saw
+        // and did (run/wifi_direct.json, wifidirect.rs): switched here (modeBy auto) with the mode
+        // to restore, and the hidden-SSID note of Android 10+
+        let ini0 = read(d.join("settings.ini"));
+        set_ini(&d.join("settings.ini"), "WIFI_DIRECT_SSIDS", "\"Home 家里-5G\"");
+        let wd = d.join("run/wifi_direct.json");
+        write(
+            &wd,
+            "{\"active\":true,\"prevMode\":\"rule\",\"stamp\":\"1/2/3\",\"manual\":false,\"ssidFor\":\"家里-5G\",\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"家里-5G\",\"source\":\"nl80211\",\"note\":\"\",\"net\":\"table 1020: wlan0#30[192.168.1.5]\",\"list\":\"Home 家里-5G\",\"checked\":1798454101,\"last\":\"direct\",\"lastAt\":1798454101,\"error\":\"\"}\n",
+        );
+        a.get(&mut c, "status-wifi-direct", &q("a=status"));
+        write(
+            &wd,
+            "{\"active\":false,\"manual\":false,\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"\",\"note\":\"系统隐藏了 Wi-Fi 名称（<unknown ssid>）\",\"checked\":1798454101}\n",
+        );
+        a.get(&mut c, "status-wifi-hidden", &q("a=status"));
+        rm(&wd);
+        write(d.join("settings.ini"), ini0);
     }
     a.req(&mut c, "settings", "GET", &q("a=settings"), "", "WEB_PORT");
     for (n, s) in [
@@ -496,6 +517,25 @@ esac
             "settings: EBPF_DIRECT_CN not written",
         );
         c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN change re-generates the profile");
+        // WIFI_DIRECT_SSIDS: no quote / $ / backtick / backslash (settings.ini quotes it), 32 bytes
+        // per SSID; a change neither regenerates nor touches the data plane (the daemon's next pass
+        // reads it)
+        a.post(&mut c, "settings-wifi-direct-bad", &q("a=settings"), "WIFI_DIRECT_SSIDS=a\"b");
+        c.not(&ini, "^WIFI_DIRECT_SSIDS=\"a", "settings: bad WIFI_DIRECT_SSIDS not written");
+        a.post(&mut c, "settings-wifi-direct-long", &q("a=settings"), &format!("WIFI_DIRECT_SSIDS={}", "x".repeat(33)));
+        write(&calls, "");
+        a.post(&mut c, "settings-wifi-direct", &q("a=settings"), "WIFI_DIRECT_SSIDS=Home 家里-5G");
+        c.check(
+            has(&ini, "^WIFI_DIRECT_SSIDS=\"Home 家里-5G\"$"),
+            "settings: WIFI_DIRECT_SSIDS written",
+            "settings: WIFI_DIRECT_SSIDS not written",
+        );
+        c.check(
+            !has(&calls, "service apply") && !has(&calls, "ebpf up"),
+            "settings: WIFI_DIRECT_SSIDS change applies nothing (read by the daemon)",
+            read(&calls),
+        );
+        a.post(&mut c, "settings-wifi-direct-off", &q("a=settings"), "WIFI_DIRECT_SSIDS=");
     }
     write(&calls, "");
     write(t.join("core.running"), "");

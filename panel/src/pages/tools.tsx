@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, getText, post, postText, setToken, type CnDirectStatus, type UpdateCheck, type UpdatePart } from '../api';
+import { getJson, getText, post, postText, setToken, type CnDirectStatus, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -88,6 +88,8 @@ function IntSetting(props: { k: string; title: string; icon?: string; min: numbe
 }
 
 const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
+const ssids = (v: string) =>
+  /["`$\\]/.test(v) ? '不能有引号、反引号、$ 或反斜杠' : v.trim().split(/\s+/).some((x) => new TextEncoder().encode(x).length > 32) ? '每个名称最多 32 字节' : '';
 const ifaces = (v: string) => (/^[A-Za-z0-9+._ -]+$/.test(v) ? '' : '只能有字母、数字和 + . _ -');
 
 // ---------------------------------------------------------------- network (eBPF data plane)
@@ -112,6 +114,10 @@ function NetworkPage() {
       </Section>
       <Fake6Status />
       <CnDirectSection />
+      <Section title="Wi-Fi 自动直连" icon="globe" footer="连上名单里的 Wi-Fi 时核心切到直连模式，离开后恢复原来的模式；期间手动改过模式就不再自动切换，直到离开这个 Wi-Fi。Android 10 起未开启定位时系统可能隐藏 Wi-Fi 名称。">
+        <TextSetting k="WIFI_DIRECT_SSIDS" title="Wi-Fi 名称" hint="空格分隔，留空关闭；名称里不能有空格和引号" validate={ssids} />
+        <WifiDirectState />
+      </Section>
       <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
         <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
       </Section>
@@ -225,6 +231,25 @@ function CnDirectSection() {
       {loose && c && cnMode(c) === 'loose' && warnings.length === 0 && <ListItem title="被覆盖的规则" subtitle="没有：GEOIP,CN,DIRECT 之前没有会改变国内 IP 去向的规则" />}
     </Section>
   );
+}
+
+// ---------------------------------------------------------------- Wi-Fi auto direct (WIFI_DIRECT_SSIDS)
+function wifiDirectText(w: WifiDirectStatus | null | undefined): string {
+  if (!w || !w.enabled) return '未开启';
+  if (w.error) return `切换失败：${w.error}`;
+  if (!w.checkedAt) return '等待检测（核心运行时检测）';
+  if (w.wifi && !w.ssid) return w.note || '读不到 Wi-Fi 名称';
+  const net = w.wifi ? `当前 Wi-Fi「${w.ssid}」` : '当前不是 Wi-Fi';
+  if (w.active) return `${net}，已自动切到直连（离开后恢复 ${w.prevMode || 'rule'}）`;
+  if (w.manual) return `${net}，模式已被手动修改，离开这个 Wi-Fi 前不自动切换`;
+  if (w.matched) return `${net}，在名单里（核心已是直连）`;
+  return `${net}，不在名单里`;
+}
+
+/** Read-only: what the daemon saw and did (status API wifiDirect). */
+function WifiDirectState() {
+  const w = useStore((s) => s.status?.wifiDirect);
+  return <ListItem title="状态" subtitle={wifiDirectText(w)} />;
 }
 
 function DnsPage() {

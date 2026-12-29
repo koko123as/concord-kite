@@ -164,3 +164,10 @@ GEO_UPDATE_HOURS | int:6:168:小时 | edit,upd | 24
 UPDATE_VIA_CORE | bool | edit | 0
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP | int:1:100 | - | 10
+
+# ---- R3-4 Wi-Fi auto direct ----
+# Wi-Fi names (SSIDs, space separated; empty = off): while the phone's default network is one of
+# them the core is switched to direct mode, and back to the mode it had when the phone leaves it.
+# A mode chosen by hand meanwhile is left alone until the phone leaves that Wi-Fi. Since Android 10
+# the name may be hidden while location is off (the panel says so; nothing is switched then).
+WIFI_DIRECT_SSIDS | ssids | edit | ""

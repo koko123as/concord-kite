@@ -471,6 +471,23 @@ def main():
         cn_pick("关闭", "0")
         check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
         check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")
+        # Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list (saved without regenerating anything, the
+        # daemon reads it) and what its last pass saw and did (status API wifiDirect reads
+        # run/wifi_direct.json)
+        check(row("Wi-Fi 名称").count() > 0, "wifi-direct: list on 网络")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": True, "prevMode": "rule", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        n0 = read(CALLS).count("service apply")
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 家里")
+        check(read(CALLS).count("service apply") == n0, "wifi-direct: saving the list regenerates nothing")
+        check(wait_for(lambda: page.locator(".row", has_text="已自动切到直连").locator("text=/家里/").count() > 0, 10), "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)")
+        shot("15e-network-wifi-direct")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": False, "manual": False, "wifi": True, "iface": "wlan0", "ssid": "", "note": "系统隐藏了 Wi-Fi 名称（<unknown ssid>）：请打开系统定位", "checked": 1798454101}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="请打开系统定位").count() > 0, 10), "wifi-direct: hidden SSID reason shown (Android 10+ location)")
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "")
+        check(wait_for(lambda: page.locator(".row", has_text="未开启").count() > 0, 10), "wifi-direct: off when the list is empty")
+        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
         toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
