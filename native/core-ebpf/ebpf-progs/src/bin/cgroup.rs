@@ -1354,4 +1354,48 @@ prog!("cgroup/getpeername4", sb_ebpf_peer4_c, bpf_sock_addr, |c| peer_v4(c));
 prog!("cgroup/getpeername6", sb_ebpf_peer6_c, bpf_sock_addr, |c| peer_v6(c, true));
 prog!("cgroup/getpeername6_mapped", sb_ebpf_peer6_mapped_c, bpf_sock_addr, |c| peer_v6(c, false));
 
+/// cgroup.bpf.c::release_socket_cookie
+#[inline(always)]
+fn release_socket_cookie(cookie: u64, released_at_ns: u64) -> i32 {
+    if cookie == 0 {
+        return 1;
+    }
+    let listener = cgroup_udp_token.lookup(&cookie);
+    if !listener.is_null() {
+        let listener = unsafe { &*listener };
+        let original = cgroup_udp_redirect.lookup(listener);
+        if !original.is_null() {
+            let mut recovery = unsafe { *original };
+            // UDP redirect values do not otherwise use created_at_ns.  Stamp
+            // recovery entries with monotonic ktime so userspace can reclaim
+            // entries that never receive a late packet.
+            recovery.created_at_ns = if released_at_ns != 0 { released_at_ns } else { flow_time_ns() };
+            if cgroup_udp_recovery.update(listener, &recovery, 0) != 0 {
+                increment_cgroup_stat(S::UDP_RECOVERY_FAILURE);
+            }
+        }
+        cgroup_udp_redirect.delete(listener);
+        cgroup_udp_token_reverse.delete(listener);
+        cgroup_udp_token.delete(&cookie);
+    }
+    // Every socket in the cgroup is released through here, while only
+    // redirected TCP and connected UDP sockets own peer entries.
+    #[cfg(not(feature = "cg-sk-storage"))]
+    {
+        delete_present(&cgroup_udp_peer, &UdpPeerKey { cookie });
+        delete_present(&cgroup_tcp_peer, &UdpPeerKey { cookie });
+    }
+    // Direct-TGID objects never publish cookie self-bypass metadata.
+    #[cfg(not(feature = "cg-direct-tgid"))]
+    delete_present(&cgroup_socket_bypass, &cookie);
+    1
+}
+
+/// cgroup.bpf.c::release_socket
+#[inline(always)]
+fn release_socket(ctx: *mut bpf_sock) -> i32 {
+    release_socket_cookie(socket_cookie(ctx.cast()), 0)
+}
+
+prog!("cgroup/sock_release_cookie", sb_ebpf_rel_cookie, bpf_sock, |c| release_socket(c));
 license!();
