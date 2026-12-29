@@ -25,5 +25,5 @@ serde_yaml = "0.9"
 # depends on it by path. The eBPF programs (ebpf/) have their own workspace and are built for
 # bpfel-unknown-none by build.rs.
 [workspace]
-members = [".", "common"]
+members = [".", "common", "config"]
 exclude = ["ebpf"]
