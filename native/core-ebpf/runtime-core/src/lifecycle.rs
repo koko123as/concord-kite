@@ -35,7 +35,7 @@ impl Resources {
         if self.hooks.is_empty() {
             errs.extend(close_all(&mut self.dependencies));
         }
-        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+        crate::cleanup::join_errors(errs.into_iter().map(Some)).map_or(Ok(()), Err)
     }
 }
 
@@ -51,11 +51,12 @@ fn close_all(list: &mut Vec<Box<dyn Resource>>) -> Vec<String> {
     errs
 }
 
-/// lifecycle_start.go::combineStartError.
+/// lifecycle_start.go::combineStartError: `E.Errors(startErr, E.Cause(cleanupErr, "cleanup eBPF inbound"))`.
 pub fn combine_start_error(start_err: String, cleanup_err: Option<String>) -> String {
     match cleanup_err {
         None => start_err,
-        Some(c) => format!("{start_err}; cleanup eBPF inbound: {c}"),
+        Some(c) => crate::cleanup::join_errors([Some(start_err), Some(crate::cleanup::cause(c, "cleanup eBPF inbound"))])
+            .unwrap_or_default(),
     }
 }
 
@@ -97,7 +98,8 @@ impl RetryRegistry {
             }
             res.retains()
         });
-        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+        crate::cleanup::join_errors(errs.into_iter().map(Some))
+            .map_or(Ok(()), |e| Err(crate::cleanup::cause(e, "clean up resources retained by a previous eBPF inbound")))
     }
     pub fn len(&self) -> usize {
         self.retained.len()
@@ -200,7 +202,7 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert_eq!(err, "attach cgroup: EPERM; cleanup eBPF inbound: tc: busy");
+        assert_eq!(err, "(attach cgroup: EPERM | cleanup eBPF inbound: tc: busy)");
         assert!(r.retains());
         assert_eq!(combine_start_error("a".into(), None), "a");
     }
