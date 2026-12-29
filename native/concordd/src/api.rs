@@ -314,7 +314,7 @@ fn status(c: &Ctx) -> R {
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiPolicy\":{},\"localPlane\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsMode\":{{\"local\":{},\"shared\":{}}},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiPolicy\":{},\"localPlane\":{},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
@@ -325,7 +325,10 @@ fn status(c: &Ctx) -> R {
             json_str(&name),
             json_str(&mode),
             json_str(&le),
-            json_str(&c.ini.raw("DNS_HIJACK").unwrap_or("").to_string()),
+            // the saved eBPF DNS preference per path (was dnsHijack, DNS_HIJACK; gen projects off
+            // while the actual mode is direct)
+            json_str(&c.ini.get("EBPF_LOCAL_DNS_MODE")),
+            json_str(&c.ini.get("EBPF_SHARED_DNS_MODE")),
             json_str(&wd),
             json_str(&up),
             crate::fake6::status_json(p, &c.ini),

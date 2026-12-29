@@ -164,12 +164,10 @@ fn service() {
     // no automatic Geo update (no network here); the panel / supervisor only where a case asks
     for (k, v) in [
         ("WEB_PORT", wp.to_string()),
-        ("TPROXY_PORT", tp.to_string()),
         ("DNS_PORT", dp.to_string()),
         ("CONTROLLER_PORT", cp.to_string()),
         ("GEO_AUTO_UPDATE", "0".into()),
         ("WEB_AUTO_START", "0".into()),
-        ("WATCHDOG", "0".into()),
     ] {
         sed_key(&ini, k, &v);
     }
@@ -443,15 +441,14 @@ fn service() {
     rm(s.t.join("ctl.log"));
     s.case("action (start)", |s| s.action());
     s.case("action (stop)", |s| s.action());
-    // supervised by the daemon (WATCHDOG=1): the core is started and stopped through it
+    // supervised by the daemon (always, since schema 6 retired WATCHDOG; the other cases run the
+    // core directly through the test-only CONCORD_NO_SUPERVISE): started and stopped through it
     s.setenv("CONCORD_NO_SUPERVISE", None);
-    s.ini("WATCHDOG", "1");
     s.ini("WEB_AUTO_START", "1");
     s.case("service start (supervised)", |s| s.svc(&["start"]));
     s.case("service stop (supervised)", |s| s.svc(&["stop"]));
     s.web(&["stop"]);
     s.setenv("CONCORD_NO_SUPERVISE", Some("1"));
-    s.ini("WATCHDOG", "0");
     s.ini("WEB_AUTO_START", "0");
 
     // ---- golden

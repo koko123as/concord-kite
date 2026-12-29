@@ -91,9 +91,7 @@ fn daemon() {
     copy(repo.join("files/settings.ini"), &ini);
     let ps = free_ports(2);
     let (tp, wp) = (ps[0], ps[1]);
-    sed_key(&ini, "TPROXY_PORT", &tp.to_string());
     sed_key(&ini, "WEB_PORT", &wp.to_string());
-    sed_key(&ini, "WATCHDOG_MAX", "2");
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
@@ -192,55 +190,35 @@ fn daemon() {
         "api status: watchdog running",
         "api status watchdog",
     );
+    // a crash is reported, not handled (NetProxy lifecycle.go unexpectedExit; schema 6 retired
+    // WATCHDOG / WATCHDOG_MAX / FAIL_MODE): no data plane command, no eBPF clean-up by the daemon
+    // (the core's eBPF inbound reclaims at its next start), no restart
     write(&calls, "");
     kill(&p1, "9");
     c.check(
-        wait_for(&calls, 30, "ebpf down locked="),
-        "crash (FAIL_MODE=open): data plane down",
-        "crash: no ebpf down",
+        wait_for(&slog, 30, "core exited unexpectedly (status -1); not restarted"),
+        "crash logged",
+        "crash not logged",
     );
-    c.has(&slog, "core exited unexpectedly (status -1, crash 1", "crash logged");
-    // Ebpf::cleanup in the daemon before the FAIL_MODE handling (fails without root here: the
-    // attempt and its outcome are logged either way)
     c.check(
-        Regex::new(r"core exited: eBPF cleanup (done|failed: )").unwrap().is_match(&read(&slog)),
-        "crash: the core's eBPF leftovers cleaned up by the daemon (Ebpf::cleanup)",
-        "crash: no eBPF cleanup",
+        wait_for(&d.join("run/last_error"), 10, "核心意外退出"),
+        "crash: run/last_error says the core exited and was not restarted",
+        "crash: no last_error",
     );
-    c.check(wait_for(&calls, 60, "ebpf up"), "core restarted after the backoff, data plane up", "no restart");
+    c.check(wait_until(10, || !exists(d.join("run/concord.pid"))), "crash: pid file removed", "crash: pid file left");
+    sleep(3.0);
+    c.check(!has(&calls, "^ebpf "), "crash: no data plane command (no rules down / up)", read(&calls));
+    c.check(!file_grep(&slog, "eBPF cleanup"), "crash: no eBPF clean-up in the daemon", "crash: daemon cleaned up");
+    c.check(
+        !file_grep(&slog, "core restarted") && m.b(&["ctl", "core-start", ""]).out.starts_with("OK "),
+        "crash: not restarted (core-start starts a new one)",
+        "crash: restarted",
+    );
     let p2 = m.pid("concord.pid");
     c.check(p2 != p1, "new core pid", "same pid");
-    c.check(
-        file_grep(&calls, &format!("locked={}", m.pid("concordd.pid"))),
-        "scripts run with the daemon's lock (CONCORD_LOCKED)",
-        "lock not passed",
-    );
-    // the stub logs "ebpf up" while the watchdog still holds the lock: give it a moment to drop it
-    c.check(wait_until(30, || m.no_lock()), "lock released after the restart", "lock left behind");
-    // lock busy: the restart waits
-    mkdirs(d.join("run/api.lock"));
-    write(d.join("run/api.lock/pid"), format!("{}\n", std::process::id()));
-    write(&calls, "");
-    kill(&p2, "9");
-    sleep(1.5);
-    c.check(!file_grep(&calls, "ebpf down"), "lock busy: crash handling waits", "ran while the lock was held");
-    rm(d.join("run/api.lock"));
-    c.check(
-        wait_for(&calls, 80, "ebpf down"),
-        "lock free again: crash handled (retry)",
-        "no retry after the lock was freed",
-    );
-    c.check(wait_for(&calls, 120, "ebpf up"), "restarted after the retry", "no restart after the retry");
-    // more than WATCHDOG_MAX crashes: give up
-    let p3 = m.pid("concord.pid");
-    write(&calls, "");
-    kill(&p3, "9");
-    c.check(
-        wait_for(&d.join("run/last_error"), 120, "已停止自动重启"),
-        "gives up after WATCHDOG_MAX crashes",
-        "did not give up",
-    );
-    // stop: no restart
+    c.check(wait_until(30, || m.no_lock()), "no lock left behind", "lock left behind");
+    // stop: not a crash
+    m.b(&["ctl", "core-stop"]);
     m.b(&["ctl", "core-start", ""]);
     let p4 = m.pid("concord.pid");
     write(&calls, "");
@@ -260,9 +238,12 @@ fn daemon() {
     c.has(&slog, &format!("watching the running core (pid {p5})"), "restarted daemon adopts the core (pidfd)");
     write(&calls, "");
     kill(&p5, "9");
-    c.check(wait_for(&calls, 40, "ebpf down"), "adopted core's crash noticed", "adopted core crash missed");
-    c.check(wait_for(&calls, 60, "ebpf up"), "adopted core restarted", "adopted core not restarted");
-    m.b(&["ctl", "core-stop"]);
+    c.check(
+        wait_for(&slog, 40, "core exited unexpectedly (status -1); not restarted"),
+        "adopted core's crash noticed",
+        "adopted core crash missed",
+    );
+    c.check(!has(&calls, "^ebpf "), "adopted core's crash: no data plane command", read(&calls));
 
     // ---- updater: due profile updated at once (grace 0), failure retried later, no busy loop
     write(d.join("profiles/pa/url"), "https://sub.example.com/a\n");

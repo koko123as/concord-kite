@@ -91,7 +91,6 @@ pub struct Params {
     pub sniffer: bool,
     pub sub_dns: bool,
     pub no_sub_dns: bool,
-    pub tproxy_port: f64,
     pub dns_port: f64,
     pub controller_port: f64,
     pub probe_port: f64,
@@ -486,7 +485,6 @@ pub fn build(p: &Params, src: Sources) -> R<(String, crate::cngate::CnState, cra
 
     let mut out = Map::new();
     out.insert("mixed-port", Value::Num(0.0));
-    out.insert("tproxy-port", Value::Num(p.tproxy_port));
     out.insert("allow-lan", Value::Bool(true));
     out.insert("bind-address", Value::str("*"));
     out.insert("routing-mark", Value::Num(p.routing_mark));
@@ -746,7 +744,12 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     // the profile's own mode (subscription / override script; build() keeps it): the default mode
     // when none was chosen in the panel (mode.rs)
     let prof_mode = crate::mode::norm(base_v.get("mode").and_then(Value::as_str).unwrap_or(""));
-    let ipv6 = opt_get(lay, "IPV6") == "1" || setting(&ini, "IPV6_TPROXY", "0") == "1";
+    // the core speaks IPv6 when the override asks, or when an enabled eBPF path takes IPv6 to it
+    // (EBPF_LOCAL_IPV6 / EBPF_SHARED_IPV6; was IPV6_TPROXY, retired in schema 6)
+    let path_v6 = |en: &str, en_d: &str, v6: &str| setting(&ini, en, en_d) == "1" && setting(&ini, v6, "1") == "1";
+    let ipv6 = opt_get(lay, "IPV6") == "1"
+        || path_v6("EBPF_LOCAL_ENABLED", "1", "EBPF_LOCAL_IPV6")
+        || path_v6("EBPF_SHARED_ENABLED", "0", "EBPF_SHARED_IPV6");
     let sniff = opt_get(lay, "SNIFFER");
     let p = Params {
         mode: mode.to_string(),
@@ -755,7 +758,6 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         sniffer: sniff.is_empty() || sniff == "1",
         sub_dns: setting(&ini, "SUB_DNS", "") == "1",
         no_sub_dns: std::env::var("NO_SUB_DNS").as_deref() == Ok("1"),
-        tproxy_port: num_of(&setting(&ini, "TPROXY_PORT", "7893")),
         dns_port: num_of(&setting(&ini, "DNS_PORT", "1153")),
         // the reading concordd dials the controller with (1-65535, else 9090), findings F1-4
         controller_port: f64::from(ini.controller_port()),

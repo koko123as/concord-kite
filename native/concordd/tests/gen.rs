@@ -245,8 +245,11 @@ fn gen() {
     g.opt("IPV6", "1");
     g.case(&mut c, "full-ipv6-option", 0);
     full(&mut g, "full.yaml");
-    g.ini("IPV6_TPROXY", "1");
-    g.case(&mut c, "full-ipv6-tproxy", 0);
+    // schema 6: the core speaks IPv6 when an enabled eBPF path takes IPv6 (was IPV6_TPROXY=1);
+    // here both paths' IPv6 off, so only the override's IPV6 would turn it on
+    g.ini("EBPF_LOCAL_IPV6", "0");
+    g.ini("EBPF_SHARED_IPV6", "0");
+    g.case(&mut c, "full-ipv6-paths-off", 0);
     full(&mut g, "full.yaml");
     g.opt("SNIFFER", "0");
     g.case(&mut c, "full-sniffer-off", 0);
@@ -295,19 +298,19 @@ fn gen() {
     full(&mut g, "full.yaml");
     g.ini("APP_MODE", "bypass");
     g.ini("BYPASS_PACKAGES", "\"com.example.video\"");
-    g.ini("PROXY_HOTSPOT", "0");
+    g.ini("EBPF_SHARED_ENABLED", "0");
     g.case(&mut c, "ebpf-apps-bypass-no-hotspot", 0);
     full(&mut g, "full.yaml");
-    g.ini("PROXY_HOTSPOT", "1");
-    g.ini("HOTSPOT_IFACES", "\"ap+ rndis+\"");
-    g.ini("IPV6_TPROXY", "1");
+    g.ini("EBPF_SHARED_ENABLED", "1");
+    g.ini("EBPF_SHARED_INTERFACE", "\"ap0 rndis0\"");
+    g.ini("EBPF_LOCAL_IPV6", "1");
+    g.ini("EBPF_SHARED_IPV6", "1");
     g.ini("IPV6_FAKE", "1");
     g.ini("FAKE6_PREFER", "ipv6");
-    g.ini("TPROXY_PORT", "7999");
     g.ini("ROUTING_MARK", "0x4000000");
-    g.ini("EBPF_TC_PRIO", "3");
+    g.ini("EBPF_TC_PRIORITY", "3");
     g.ini("DNS_UPSTREAMS", "\"1.1.1.1\"");
-    g.case(&mut c, "ebpf-settings", 0); // hotspot, IPv6 + fake IPv6, own port / mark / prio / DNS
+    g.case(&mut c, "ebpf-settings", 0); // shared path, IPv6 + fake IPv6, own mark / prio / DNS
     full(&mut g, "full-ebpf.yaml");
     g.case(&mut c, "ebpf-from-subscription-dropped", 0); // the subscription's own ebpf: is replaced
 

@@ -315,9 +315,10 @@ impl<'a> Svc<'a> {
             }
         }
         std::thread::sleep(Duration::from_millis(500));
-        let (dns, tp, ctl) =
-            (self.port("DNS_PORT", 1153), self.port("TPROXY_PORT", 7893), self.ini.controller_port() as u64);
-        for prt in [dns, tp, ctl] {
+        // schema 6: the core has no tproxy-port (the eBPF inbound makes its own listeners, TPROXY_PORT
+        // is retired); it is ready when its controller answers (NetProxy waitForServiceReady)
+        let (dns, ctl) = (self.port("DNS_PORT", 1153), self.ini.controller_port() as u64);
+        for prt in [dns, ctl] {
             if port_listening(prt) || udp_bound(prt) {
                 self.log(&format!("ERROR: port {prt} already in use by another app (FlClash/other VPN?). Close it or change the port in settings.ini and profile.yaml"));
                 return false;
@@ -347,9 +348,12 @@ impl<'a> Svc<'a> {
         };
         let _ = fs::write(self.run().join("gid_ok"), if gid_ok { "1\n" } else { "0\n" });
         let _ = fs::remove_file(self.pidf());
-        let watchdog = self.svd("WATCHDOG", "1") == "1";
+        // concordd always owns the core (WATCHDOG retired in schema 6: there is no restart to switch
+        // off; NetProxy's netproxyd owns sing-box the same way). CONCORD_NO_SUPERVISE (tests only, as
+        // for `concordd serve`): the core runs directly
         let p = self.p;
-        if watchdog
+        let supervise = std::env::var_os("CONCORD_NO_SUPERVISE").is_none();
+        if supervise
             && web::ensure(p, &|m| {
                 // (the daemon's start error, logged like concord.sh did)
                 let l = format!("[{}] {m}", local_time());
@@ -373,7 +377,7 @@ impl<'a> Svc<'a> {
                 return false;
             }
         } else {
-            if watchdog {
+            if supervise {
                 self.log("WARNING: the core runs without supervision (concordd not available)");
             }
             // the static core, directly (no musl loader)
@@ -422,7 +426,7 @@ impl<'a> Svc<'a> {
                 }
                 return false;
             }
-            if port_listening(tp) && port_listening(ctl) {
+            if port_listening(ctl) {
                 break;
             }
             if let Some(l) = lt.lines().find(|l| rejected(l)) {
@@ -446,8 +450,8 @@ impl<'a> Svc<'a> {
             std::thread::sleep(Duration::from_millis(if i < 10 { 100 } else { 500 }));
             i += 1;
         }
-        if !port_listening(tp) {
-            self.log(&format!("ERROR: tproxy port {tp} not listening"));
+        if !port_listening(ctl) {
+            self.log(&format!("ERROR: controller port {ctl} not listening"));
             return false;
         }
         let m = format!("core started (pid {})", cat(&self.pidf()));
@@ -485,9 +489,9 @@ impl<'a> Svc<'a> {
     }
 
     fn start(&mut self) -> i32 {
-        let watchdog = self.svd("WATCHDOG", "1") == "1";
-        // the panel and the supervisor are one daemon (concordd); start_core needs it for WATCHDOG=1
-        if self.svd("WEB_AUTO_START", "1") == "1" || watchdog {
+        // the panel and the supervisor are one daemon (concordd); start_core needs it unless the
+        // core runs unsupervised (CONCORD_NO_SUPERVISE, tests only)
+        if self.svd("WEB_AUTO_START", "1") == "1" || std::env::var_os("CONCORD_NO_SUPERVISE").is_none() {
             let p = self.p;
             web::ensure(p, &|m| {
                 let l = format!("[{}] {m}", local_time());
@@ -806,8 +810,11 @@ impl<'a> Svc<'a> {
         push(&both(10, "iptables", &["-t", "nat", "-L", "CONCORD_EB_DNS", "-nv"], 3));
         push("-- ip rule");
         push(&head(10, "ip", &["rule"], 30));
-        let v6act = cat_or(&p.run.join("v6tproxy"), "0");
-        push(&format!("-- ipv6 (IPV6_TPROXY={}, active={v6act})", self.svd("IPV6_TPROXY", "0")));
+        push(&format!(
+            "-- ipv6 (EBPF_LOCAL_IPV6={}, EBPF_SHARED_IPV6={})",
+            self.ini.get("EBPF_LOCAL_IPV6"),
+            self.ini.get("EBPF_SHARED_IPV6")
+        ));
         push(&head(10, "ip", &["-6", "rule"], 12));
         push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6", "-nv"], 4));
         let f6: Vec<String> = read_text(&p.run.join("ebpf.features"))
@@ -819,17 +826,6 @@ impl<'a> Svc<'a> {
         let f6 = if f6.is_empty() { "no kited event".to_string() } else { f6.join("\n") };
         push(&format!("fake v6 (IPV6_FAKE={}): {f6}", self.svd("IPV6_FAKE", "0")));
         push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6FAKE", "-nv"], 4));
-        let tp = self.port("TPROXY_PORT", 7893);
-        let hex = format!(":{tp:04X}");
-        let n6 = read_text(Path::new("/proc/net/tcp6"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| {
-                let c: Vec<&str> = l.split_whitespace().collect();
-                c.len() > 3 && c[1].ends_with(&hex) && c[3] == "0A"
-            })
-            .count();
-        push(&format!("core tcp6 listen on {tp}: {n6}"));
         let eb = |arg: &str| {
             let c = crate::util::ebpf_cmd(p, arg);
             run_limited(c, None, Duration::from_secs(15))

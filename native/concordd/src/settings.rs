@@ -982,9 +982,8 @@ mod tests {
         // ebpfprobe preflight (deleted in b3)
         let lp = d.key("EBPF_LOCAL_DATA_PLANE").unwrap();
         assert!(lp.edit && lp.regen && !lp.restart);
-        assert!(d.key("BLOCK_IPV6").unwrap().dp);
-        // helper rules only: no profile change
-        assert!(!d.key("BLOCK_IPV6").unwrap().regen);
+        // schema 6: no key re-applies helper rules any more (BLOCK_IPV6, the last dp key, retired)
+        assert!(!d.keys.iter().any(|k| k.dp), "a dp key is left");
         // DNS (was DNS_HIJACK, helper rules only) is now the listener's dns_mode: regen
         for k in ["EBPF_LOCAL_DNS_MODE", "EBPF_SHARED_DNS_MODE"] {
             let key = d.key(k).unwrap();
@@ -1157,7 +1156,19 @@ mod tests {
         // docs/settings-schema-6.md §1: @retired keys are not in the definition; migration keeps the
         // user's line and value and logs one INFO line each
         let d = Def::get();
-        for k in ["SUB_TLS_VERIFY", "HEALTH_TUNE", "HEALTH_MIN_INTERVAL", "KEEPALIVE_TUNE", "SKIP_BAD_NODES", "UPDATE_VIA_CORE"] {
+        for k in [
+            "SUB_TLS_VERIFY",
+            "HEALTH_TUNE",
+            "HEALTH_MIN_INTERVAL",
+            "KEEPALIVE_TUNE",
+            "SKIP_BAD_NODES",
+            "UPDATE_VIA_CORE",
+            "BLOCK_IPV6",
+            "FAIL_MODE",
+            "WATCHDOG",
+            "WATCHDOG_MAX",
+            "TPROXY_PORT",
+        ] {
             assert!(d.key(k).is_none(), "{k} still defined");
             assert!(d.retired.iter().any(|(r, why)| r == k && !why.is_empty()), "{k} not @retired");
         }

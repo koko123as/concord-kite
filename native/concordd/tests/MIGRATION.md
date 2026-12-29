@@ -142,3 +142,43 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 ## b3：dataplane golden
 
 `tests/dataplane/golden.txt` 本就落后于 6191bab / schema 6（失败输出只显示前 80 行 diff，故基线看到的只是 FORWARD REJECT）。重录后差异全部是 b3 已做的删除：r9 `FORWARD -j REJECT` 与 `run/ebpf.v6fwd`（改由 customize.sh 一次清理）、热点 `CONCORD_EB_DNS_PRE` 重定向、旧键回显（DNS_HIJACK、EBPF_DIRECT_CN、EBPF_LOCAL_PLANE、EBPF_TC_PRIO、IPV6_TPROXY、HOTSPOT_IFACES、PROXY_HOTSPOT）、`ebpf probe` 用法。用例数不变；rules.rs 其余 iptables 调用随第 5 步删除。
+
+## b3：tests/api.rs 迁到 schema 6 键
+
+| 原用例（golden） | 新用例（golden） | 说明 |
+|---|---|---|
+| `status-wifi-direct`、`status-wifi-hidden`（写 `run/wifi_direct.json`，断言 `wifiDirect`） | `status-wifi-policy`、`status-wifi-hidden`（写 `run/mode.json`，断言 `wifiPolicy`） | 设 `WIFI_POLICY_ENABLED=1`、`WIFI_BLACKLIST`；隐藏 SSID 的提示改为 wifipolicy.rs 的「读不到 … 的 Wi-Fi 名称（nl80211 没有给出），保持当前模式」 |
+| `settings-ifaces`（`HOTSPOT_IFACES=ap+ wl;an`） | 同名（`EBPF_SHARED_INTERFACE=ap+ wl;an`） | 类型 ifnames，同样拒绝 |
+| `settings-direct-cn-bad`（`EBPF_DIRECT_CN=3`） | `settings-bypass-cn-bad`（`EBPF_LOCAL_BYPASS_CN=2`） | 开关只收 0 / 1 |
+| `settings-direct-cn-loose`（`EBPF_DIRECT_CN=2` 宽松档 regen） | `settings-bypass-cn-shared`（`EBPF_SHARED_BYPASS_CN=0` regen） | 宽松 / 严格两档随 cngate 删除；同意图：改动走 service apply |
+| `settings-direct-cn`（`EBPF_DIRECT_CN=1` regen） | `settings-bypass-cn`（`EBPF_LOCAL_BYPASS_CN=0` regen） | 同上 |
+| `settings-wifi-direct-bad` / `-long` / （写入） / `-off`（`WIFI_DIRECT_SSIDS`） | `settings-wifi-blacklist-bad` / `-long` / `settings-wifi-blacklist` / `settings-wifi-blacklist-off`（`WIFI_BLACKLIST`） | 同一套名单语法与 32 字节校验；不 apply、不 ebpf up |
+| （无） | `settings-wifi-policy-on`、`settings-wifi-policy-mode-bad` | 新增：`WIFI_POLICY_ENABLED` / `WIFI_POLICY_MODE` 改动不重新生成；枚举校验 |
+| `settings-fake6-prefer`："re-applies eBPF"（ebpf up）、`CONCORD_CALLER` 经 ebpf 桩断言 | 同名：反向断言不 ebpf up；`CONCORD_CALLER` 改由 api-service 桩记录（`service … caller=`） | schema 6 没有辅助规则，fake6 属 listener |
+| `settings-ebpf-hotspot`（`PROXY_HOTSPOT=0`，先 apply 后 ebpf up） | `settings-ebpf-shared`（`EBPF_SHARED_ENABLED=1`，只 apply） | 同上；`settings-ebpf-app-mode`、`settings-ebpf-dns-upstreams` 同样改断言；新增 `settings-ebpf-dns-mode`（`EBPF_LOCAL_DNS_MODE=hijack`） |
+| `settings-dp-key`（`BLOCK_IPV6=0` → ebpf up） | `settings-retired-key`（`BLOCK_IPV6=0` → 400「不能修改」、未写入、不 ebpf up） | BLOCK_IPV6 第 4 步退役（最后一个 dp 键） |
+| `status*` golden 的 `dnsHijack`（读 `DNS_HIJACK`） | `dnsMode: {local, shared}`（`EBPF_LOCAL_DNS_MODE` / `EBPF_SHARED_DNS_MODE`） | 旧键读取删除；面板改读留给 b4 |
+| API_SERVER=cgi 的新增键列表（`EBPF_DIRECT_CN`、`wifiDirect`、`WIFI_DIRECT_SSIDS`、`EBPF_LOCAL_PLANE`） | 换成 schema 6 键名 | cgi 对比步本就不计这些差异 |
+
+`settings*`、`status*` 其余 golden 按 concordd 的回答重录（退役键与改名键从 editable / readonly 里消失）。
+
+## b3 第 4 步：退役 TPROXY_PORT、BLOCK_IPV6、FAIL_MODE、WATCHDOG、WATCHDOG_MAX
+
+`settings.def` 改为 `@retired`（docs/settings-schema-6.md §2.4）；`retired_keys_logged_kept_and_ignored` 加这 5 键。行为：
+
+- gen 不再写 `tproxy-port`（订阅里的仍被丢弃）；核心 `ipv6` 由 override `IPV6=1` 或「启用的路径且其 `EBPF_*_IPV6=1`」决定（原 `IPV6_TPROXY=1`；推断：这是 IPV6_TPROXY「让核心讲 IPv6」的直接继承）。
+- `service start` 不再检查 / 等待 TProxy 端口，以控制器端口监听为就绪（NetProxy waitForServiceReady 以 Service API 就绪）；报错改为 `controller port N not listening`。
+- 核心总由 concordd 托管（原 WATCHDOG=1 的行为）；`CONCORD_NO_SUPERVISE`（仅测试，同 `concordd serve`）时直接运行。
+- supervisor：意外退出只记 service.log 与 run/last_error、删 pid 文件，不重启、不拆辅助规则、不做 Ebpf::cleanup（NetProxy lifecycle.go unexpectedExit 只上报；遗留由核心 eBPF 入站下次启动回收）。
+- status `dnsHijack` → `dnsMode`；diag 的 `IPV6_TPROXY` / tcp6 监听行改报 `EBPF_LOCAL_IPV6` / `EBPF_SHARED_IPV6`。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `tests/daemon.rs` "crash (FAIL_MODE=open): data plane down"、"crash: the core's eBPF leftovers cleaned up by the daemon (Ebpf::cleanup)" | 改为反向断言 "crash: no data plane command (no rules down / up)"、"crash: no eBPF clean-up in the daemon" |
+| `tests/daemon.rs` "core restarted after the backoff, data plane up"、"scripts run with the daemon's lock (CONCORD_LOCKED)"、"lock released after the restart"、"lock busy: crash handling waits"、"lock free again: crash handled (retry)"、"restarted after the retry"、"gives up after WATCHDOG_MAX crashes"、"adopted core restarted" | 删除：NetProxy 不自动重启 sing-box（WATCHDOG / WATCHDOG_MAX 退役），没有要等锁的崩溃处理；新增 "crash: run/last_error says …"、"crash: pid file removed"、"crash: not restarted (core-start starts a new one)"、"no lock left behind"、"adopted core's crash: no data plane command"；"crash logged"、"new core pid"、"adopted core's crash noticed" 保留（日志改为 `…; not restarted`）。CONCORD_LOCKED 传递仍由 api / service 用例覆盖 |
+| `tests/daemon.rs`、`tests/service.rs` 里设 `TPROXY_PORT`、`WATCHDOG`、`WATCHDOG_MAX` | 删除这些设置（键已退役）；假核心仍按 `STUB_TP` 监听 |
+| `src/settings.rs` `definition_parses`：`BLOCK_IPV6` 是 dp、不是 regen | 改为「没有任何 dp 键」 |
+| `tests/gen.rs` `full-ipv6-tproxy`（`IPV6_TPROXY=1`） | `full-ipv6-paths-off`（两路 `EBPF_*_IPV6=0`，核心 `ipv6` 只随 override） |
+| `tests/gen.rs` `ebpf-settings` 的 `PROXY_HOTSPOT` / `HOTSPOT_IFACES` / `IPV6_TPROXY` / `TPROXY_PORT` / `EBPF_TC_PRIO`，`ebpf-apps-bypass-no-hotspot` 的 `PROXY_HOTSPOT` | 改用 `EBPF_SHARED_ENABLED`、`EBPF_SHARED_INTERFACE`（精确名）、`EBPF_LOCAL_IPV6` / `EBPF_SHARED_IPV6`、`EBPF_TC_PRIORITY`；TPROXY_PORT 退役不再设 |
+| `tests/settings/*.out` / `*.log` | 重录：迁移不再补 5 个退役键，旧装里的行保留并各写一行 INFO |
+| `tests/gen/golden/*` | 重录：去掉 `tproxy-port`；`ipv6` 随启用路径（新装默认 local IPv6=1 → true） |

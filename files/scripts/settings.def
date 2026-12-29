@@ -28,6 +28,11 @@
 @retired KEEPALIVE_TUNE | 已删除：不再改写 keep-alive / tcp-concurrent（NetProxy 没有）
 @retired SKIP_BAD_NODES | 已删除：核心不能解析的节点不再被跳过，配置原样交给核心校验（NetProxy 没有）
 @retired UPDATE_VIA_CORE | 已删除：模块更新检查直接下载（核心更新已删除，NetProxy 没有经核心更新）
+@retired BLOCK_IPV6 | 已删除：IPv6 快速失败属 iptables 兜底（eBPF 入站按 EBPF_LOCAL_IPV6 / EBPF_SHARED_IPV6 接管 IPv6）
+@retired FAIL_MODE | 已删除：sing-box 没有（核心退出时不再拦截或拆除辅助规则）
+@retired WATCHDOG | 已删除：核心意外退出只记录、不自动重启（NetProxy 不重启 sing-box）
+@retired WATCHDOG_MAX | 已删除：核心不再自动重启（NetProxy 不重启 sing-box）
+@retired TPROXY_PORT | 已删除：eBPF 入站自建内部监听，核心不再开 tproxy-port
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
@@ -41,15 +46,12 @@
 # Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install
 # when there are no profiles yet. Without profiles, it still replaces __SUB_URL__ in profile.yaml.
 # If you replace profile.yaml with your own full Clash profile, keep:
-#   tproxy-port: 7893 / dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   (concordd writes them itself; a tproxy-port there is dropped, the eBPF inbound has its own)
 SUB_URL | str | - | ""
 
 # 1 = start automatically at boot (only when KernelSU itself is active at boot)
 AUTO_START | bool | edit | 1
-
-# 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
-#     System uids 1000/1001 (VoLTE/IMS) are not touched.
-BLOCK_IPV6 | bool | edit,dp | 1
 
 # 1 = use the subscription's own dns: block (like FlClash) when it has one; 0 = built-in DNS below
 SUB_DNS | bool | edit,regen | 0
@@ -64,17 +66,12 @@ PROXY_PACKAGES | packages | edit,regen | ""
 # shared path is on. With include and EBPF_LOCAL_INCLUDE_ANDROID_USER set, that list must name user 0.
 ROOT_POLICY | enum:default/include/exclude | edit,regen | "include"
 
-# Data plane (how apps' traffic reaches the core's TProxy port): tc eBPF + bpf_sk_assign
-# (bin/kited), the only data plane since r8-fix29 (the iptables TPROXY data plane was removed; a
-# DATAPLANE line kept from an older version is ignored). Needs Linux 5.7+ (in practice GKI 5.10+).
-# Per-app selection, hotspot/USB clients (EBPF_SHARED_INTERFACE), IPv6 TProxy (needs the core on
-# [::]:7893) and fake IPv6 are separate parts: one the kernel rejects is switched off alone and
-# falls back (per-app / hotspot: iptables rules; IPv6: fails fast, never direct). DNS_HIJACK works
-# through iptables nat rules. When the base checks fail the module does not start (the reason is
-# shown in the panel and in run/last_error).
+# Data plane: the core's eBPF inbound (listener kite-ebpf, the EBPF_* keys below; sing-box ebpf
+# inbound), the only data plane. A DATAPLANE line kept from an older version is ignored. When the
+# kernel cannot run it the core does not start (the reason is shown in the panel and in
+# run/last_error).
 
 # Ports and marks (must match profile.yaml)
-TPROXY_PORT | port | ro | 7893
 DNS_PORT | port | ro | 1153
 CONTROLLER_PORT | port | ro | 9090
 # the panel's exit-address lookup goes through the core on this port (HTTP, 127.0.0.1 only)
@@ -121,16 +118,6 @@ SUB_UA | ua | edit | "clash.meta"
 WEB_PORT | port | ro | 9091
 # 1 = start the panel backend at boot / with the core, independent of the core
 WEB_AUTO_START | bool | edit | 1
-
-# ---- r8-fix13 watchdog ----
-# 1 = restart the core automatically when it dies (backoff 2s/5s/15s/60s, gives up after
-# WATCHDOG_MAX crashes in 10 minutes)
-WATCHDOG | bool | edit | 1
-# open = take the data plane down while the core is dead (apps go direct, nothing breaks)
-# closed = keep it and block what it would steer (apps stay offline until the core is back;
-#          nothing leaks direct)
-FAIL_MODE | enum:open/closed | - | open
-WATCHDOG_MAX | int:1:100 | - | 5
 
 # ---- r8-fix14 subscriptions ----
 # 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)
