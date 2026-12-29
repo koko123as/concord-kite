@@ -14,7 +14,7 @@
 //! Each ported item names its upstream `file::function` in a comment next to it; tests carry the
 //! upstream test names. Contract: docs/ebpf-config.md.
 
-// pub mod action_policy;
+pub mod action_policy;
 pub mod android_uid;
 pub mod config;
 pub mod duration;
