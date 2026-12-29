@@ -220,7 +220,7 @@ index 68ce5db..fe51435 100644
  
      let profile = privileged_port::close_in(Profile {
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index efbe789..6443e29 100644
+index efbe789..8385b57 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -220,6 +220,8 @@ pub struct Engine {
@@ -242,7 +242,7 @@ index efbe789..6443e29 100644
              status,
              route,
              env,
-@@ -394,7 +397,7 @@ impl Engine {
+@@ -394,10 +397,14 @@ impl Engine {
          }
      }
  
@@ -251,7 +251,14 @@ index efbe789..6443e29 100644
          self.env.tunnel.runtime()
      }
  
-@@ -571,6 +574,7 @@ impl Engine {
++    pub(crate) fn rule_providers(&self) -> Option<Arc<crate::resources::RuleProviders>> {
++        self.resources.rule_providers()
++    }
++
+     pub(crate) fn outbounds(&self) -> Option<Arc<Outbounds>> {
+         self.runtime().map(|runtime| runtime.outbounds.clone())
+     }
+@@ -571,6 +578,7 @@ impl Engine {
              outbounds.link_changed();
          }
          self.route.reset();
@@ -364,6 +371,437 @@ index 9bf4f44..5cfa4a7 100644
          }
      }
  
+diff --git a/crates/engine/src/ext.rs b/crates/engine/src/ext.rs
+new file mode 100644
+index 0000000..2d77d18
+--- /dev/null
++++ b/crates/engine/src/ext.rs
+@@ -0,0 +1,425 @@
++//! The engine's side of `concord_common::ext`: the hooks an extension's listener reads the
++//! engine through, the bus that tells extensions what changed, and the listeners of an
++//! extension's type, which the extension runs itself.
++//!
++//! With nothing installed every function here returns at once: no thread is started, no event
++//! is queued and no listener of an extension's type can have parsed.
++
++use std::convert::Infallible;
++use std::io;
++use std::net::{IpAddr, SocketAddr};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::mpsc;
++use std::sync::{Arc, Mutex, OnceLock, Weak};
++
++use concord_common::ext::{
++    EngineEvent, EngineHooks, ExtensionListener, ListenerDeps, ListenerDns, Mode,
++    RuleProviderView, RuleView, Subscription,
++};
++use concord_common::dns_relay::DnsHijack;
++use concord_common::sync::lock;
++use concord_common::{FindProcessMode, FlowHandler, TunnelMode};
++use concord_config::listener::ExtensionDef;
++use concord_config::provider::RuleBehavior;
++use concord_rules::{Behavior, RuleSet};
++
++use crate::engine::Engine;
++use crate::faults::{Service, ServiceFault};
++
++pub(crate) fn mode_of(mode: TunnelMode) -> Mode {
++    match mode {
++        TunnelMode::Rule => Mode::Rule,
++        TunnelMode::Global => Mode::Global,
++        TunnelMode::Direct => Mode::Direct,
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Event bus
++// ---------------------------------------------------------------------------------------------
++
++enum Message {
++    Event(EngineEvent),
++    NetworkChanged,
++}
++
++type OnEvent = Arc<dyn Fn(EngineEvent) + Send + Sync>;
++type OnNetworkChange = Arc<dyn Fn() + Send + Sync>;
++
++#[derive(Default)]
++struct Subscribers {
++    next: u64,
++    events: Vec<(u64, OnEvent)>,
++    network: Vec<(u64, OnNetworkChange)>,
++}
++
++struct Bus {
++    subscribers: Mutex<Subscribers>,
++    queue: Mutex<mpsc::Sender<Message>>,
++}
++
++static BUS: OnceLock<Arc<Bus>> = OnceLock::new();
++
++/// The bus, and the thread that delivers its messages in the order they were sent, outside
++/// every lock of the engine's.
++fn bus() -> &'static Arc<Bus> {
++    BUS.get_or_init(|| {
++        let (queue, messages) = mpsc::channel::<Message>();
++        let bus = Arc::new(Bus {
++            subscribers: Mutex::new(Subscribers::default()),
++            queue: Mutex::new(queue),
++        });
++        let delivering = bus.clone();
++        let spawned = std::thread::Builder::new()
++            .name("concord-ext-events".into())
++            .spawn(move || {
++                for message in messages {
++                    deliver(&delivering, message);
++                }
++            });
++        if let Err(err) = spawned {
++            tracing::error!("extension events are not delivered: {err}");
++        }
++        bus
++    })
++}
++
++fn deliver(bus: &Bus, message: Message) {
++    match message {
++        Message::Event(event) => {
++            let callbacks: Vec<OnEvent> = lock(&bus.subscribers)
++                .events
++                .iter()
++                .map(|(_, callback)| callback.clone())
++                .collect();
++            for callback in callbacks {
++                callback(event.clone());
++            }
++        }
++        Message::NetworkChanged => {
++            let callbacks: Vec<OnNetworkChange> = lock(&bus.subscribers)
++                .network
++                .iter()
++                .map(|(_, callback)| callback.clone())
++                .collect();
++            for callback in callbacks {
++                callback();
++            }
++        }
++    }
++}
++
++fn send(message: Message) {
++    if concord_common::ext::installed().is_none() {
++        return;
++    }
++    let _ = lock(&bus().queue).send(message);
++}
++
++/// Tells the installed extensions what changed in the engine.
++pub(crate) fn notify(event: EngineEvent) {
++    send(Message::Event(event));
++}
++
++/// Tells the installed extensions the engine reset its network.
++pub(crate) fn notify_network_changed() {
++    send(Message::NetworkChanged);
++}
++
++fn subscribe_with(add: impl FnOnce(&mut Subscribers, u64)) -> Subscription {
++    let bus = bus().clone();
++    let id = {
++        let mut subscribers = lock(&bus.subscribers);
++        let id = subscribers.next;
++        subscribers.next += 1;
++        add(&mut subscribers, id);
++        id
++    };
++    Subscription::new(move || {
++        let mut subscribers = lock(&bus.subscribers);
++        subscribers.events.retain(|(other, _)| *other != id);
++        subscribers.network.retain(|(other, _)| *other != id);
++    })
++}
++
++// ---------------------------------------------------------------------------------------------
++// Hooks
++// ---------------------------------------------------------------------------------------------
++
++/// The engine as an extension sees it. Holds the engine weakly: an extension keeps its hooks as
++/// long as it likes without keeping the engine alive.
++pub(crate) struct Hooks {
++    engine: Weak<Engine>,
++    routing_mark: AtomicU32,
++}
++
++impl Hooks {
++    pub(crate) fn new(engine: Weak<Engine>) -> Arc<Self> {
++        Arc::new(Hooks {
++            engine,
++            routing_mark: AtomicU32::new(0),
++        })
++    }
++
++    /// The profile's `routing-mark` of the config in force.
++    pub(crate) fn set_routing_mark(&self, mark: u32) {
++        self.routing_mark.store(mark, Ordering::Relaxed);
++    }
++
++    fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
++        self.engine.upgrade()?.runtime()
++    }
++}
++
++/// Rule kinds that read the process of a flow.
++fn reads_process(kind: &str) -> bool {
++    kind.starts_with("PROCESS-") || kind == "UID"
++}
++
++impl EngineHooks for Hooks {
++    fn mode(&self) -> Mode {
++        let live = self
++            .runtime()
++            .map(|runtime| runtime.live())
++            .unwrap_or_default();
++        mode_of(live.mode)
++    }
++
++    fn rules(&self) -> Vec<RuleView> {
++        let Some(engine) = self.engine.upgrade() else {
++            return Vec::new();
++        };
++        engine
++            .rules()
++            .into_iter()
++            .enumerate()
++            .map(|(index, rule)| RuleView {
++                index,
++                kind: rule.kind,
++                payload: rule.payload,
++                target: rule.target,
++                disabled: rule.disabled,
++            })
++            .collect()
++    }
++
++    fn rule_provider(&self, name: &str) -> Option<Arc<dyn RuleProviderView>> {
++        let providers = self.engine.upgrade()?.rule_providers()?;
++        let provider = providers.get(name)?;
++        let set: Arc<RuleSet> = Arc::clone(&*provider.handle.load());
++        let behavior = match provider.def.behavior {
++            Some(RuleBehavior::Domain) => "domain",
++            Some(RuleBehavior::IpCidr) => "ipcidr",
++            Some(RuleBehavior::Classical) => "classical",
++            None => match set.behavior() {
++                Behavior::Domain => "domain",
++                Behavior::IpCidr => "ipcidr",
++                Behavior::Classical => "classical",
++            },
++        };
++        Some(Arc::new(ProviderSnapshot {
++            name: provider.def.name.clone(),
++            behavior,
++            set,
++        }))
++    }
++
++    fn subscribe(&self, on_event: Box<dyn Fn(EngineEvent) + Send + Sync>) -> Subscription {
++        let on_event: OnEvent = Arc::from(on_event);
++        subscribe_with(move |subscribers, id| subscribers.events.push((id, on_event)))
++    }
++
++    fn subscribe_network_change(&self, on_change: Box<dyn Fn() + Send + Sync>) -> Subscription {
++        let on_change: OnNetworkChange = Arc::from(on_change);
++        subscribe_with(move |subscribers, id| subscribers.network.push((id, on_change)))
++    }
++
++    fn reset_network(&self) {
++        if let Some(engine) = self.engine.upgrade() {
++            engine.reset_network();
++        }
++    }
++
++    fn need_find_process(&self) -> bool {
++        let Some(runtime) = self.runtime() else {
++            return false;
++        };
++        match runtime.live().find_process_mode {
++            FindProcessMode::Always => true,
++            FindProcessMode::Off => false,
++            FindProcessMode::Strict => self
++                .rules()
++                .iter()
++                .any(|rule| !rule.disabled && reads_process(&rule.kind)),
++        }
++    }
++
++    fn routing_mark(&self) -> u32 {
++        self.routing_mark.load(Ordering::Relaxed)
++    }
++}
++
++/// A rule provider's content when it was asked for.
++struct ProviderSnapshot {
++    name: String,
++    behavior: &'static str,
++    set: Arc<RuleSet>,
++}
++
++impl ProviderSnapshot {
++    fn ranges(&self) -> Vec<(IpAddr, u8)> {
++        let mut prefixes = Vec::new();
++        if let Some(ranges) = self.set.destination_ranges() {
++            let _ = ranges.try_prefixes(|prefix| {
++                prefixes.push(prefix);
++                Ok::<(), Infallible>(())
++            });
++        }
++        prefixes
++    }
++}
++
++impl RuleProviderView for ProviderSnapshot {
++    fn name(&self) -> &str {
++        &self.name
++    }
++
++    fn behavior(&self) -> &'static str {
++        self.behavior
++    }
++
++    fn destination_cidrs(&self) -> Vec<(IpAddr, u8)> {
++        self.ranges()
++    }
++
++    fn static_destination_prefixes(&self) -> Option<Vec<(IpAddr, u8)>> {
++        matches!(self.set.behavior(), Behavior::IpCidr).then(|| self.ranges())
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Listeners of an extension's type
++// ---------------------------------------------------------------------------------------------
++
++/// A listener of the profile whose `type` an extension serves.
++#[derive(Clone, Debug)]
++pub(crate) struct ExtensionInbound {
++    pub name: String,
++    pub def: ExtensionDef,
++    pub routing_mark: u32,
++}
++
++/// What the engine hands the listeners it builds.
++#[derive(Clone)]
++pub(crate) struct ExtensionEnv {
++    pub handler: Arc<dyn FlowHandler>,
++    pub resolver: Arc<dyn DnsHijack>,
++    pub hooks: Arc<Hooks>,
++}
++
++struct Running {
++    inbound: ExtensionInbound,
++    listener: Arc<dyn ExtensionListener>,
++}
++
++impl Running {
++    fn same(&self, wanted: &ExtensionInbound) -> bool {
++        self.inbound.name == wanted.name
++            && self.inbound.routing_mark == wanted.routing_mark
++            && self.inbound.def == wanted.def
++    }
++
++    fn close(self) {
++        if let Err(err) = self.listener.close() {
++            tracing::error!("listener {} did not close: {err}", self.inbound.name);
++        }
++    }
++}
++
++/// The running listeners of an extension's type. A reload leaves one whose spec stayed the same,
++/// closes one whose spec changed or that the profile dropped, and builds, initializes and starts
++/// the new ones.
++#[derive(Default)]
++pub(crate) struct ExtensionListeners {
++    running: Vec<Running>,
++}
++
++fn fault(name: &str, message: String) -> ServiceFault {
++    ServiceFault {
++        service: Service::Listener(Arc::from(name)),
++        address: String::new(),
++        kind: io::ErrorKind::Other,
++        message,
++    }
++}
++
++impl ExtensionListeners {
++    /// Returns the faults of the listeners that did not start.
++    pub(crate) fn reconcile(
++        &mut self,
++        wanted: &[ExtensionInbound],
++        env: &ExtensionEnv,
++    ) -> Vec<ServiceFault> {
++        let (kept, gone): (Vec<Running>, Vec<Running>) = std::mem::take(&mut self.running)
++            .into_iter()
++            .partition(|running| wanted.iter().any(|want| running.same(want)));
++        for running in gone {
++            running.close();
++        }
++        self.running = kept;
++        let mut faults = Vec::new();
++        for want in wanted {
++            if self.running.iter().any(|running| running.same(want)) {
++                continue;
++            }
++            match start(want, env) {
++                Ok(listener) => self.running.push(Running {
++                    inbound: want.clone(),
++                    listener,
++                }),
++                Err(message) => {
++                    let message = format!("listener {} is not started: {message}", want.name);
++                    tracing::error!("{message}");
++                    faults.push(fault(&want.name, message));
++                }
++            }
++        }
++        faults
++    }
++
++    /// Closes every running listener.
++    pub(crate) fn stop(&mut self) {
++        for running in std::mem::take(&mut self.running) {
++            running.close();
++        }
++    }
++}
++
++fn start(want: &ExtensionInbound, env: &ExtensionEnv) -> Result<Arc<dyn ExtensionListener>, String> {
++    let factory = concord_common::ext::listener_factory(want.def.type_name)
++        .ok_or_else(|| format!("no extension serves type {}", want.def.type_name))?;
++    let spec = want.def.spec.clone();
++    let hijack = spec.dns_hijack();
++    let dns = if hijack.is_empty() {
++        None
++    } else {
++        let matcher = concord_tun::DnsMatcher::parse(hijack.iter().map(String::as_str))
++            .map_err(|err| err.to_string())?;
++        Some(ListenerDns {
++            matches: Arc::new(move |dst: SocketAddr| matcher.matches(dst)),
++            resolver: env.resolver.clone(),
++        })
++    };
++    let deps = ListenerDeps {
++        handler: env.handler.clone(),
++        dns,
++        engine: env.hooks.clone(),
++        routing_mark: want.routing_mark,
++    };
++    let listener = factory
++        .build(&want.name, spec, deps)
++        .map_err(|err| err.to_string())?;
++    listener.initialize().map_err(|err| err.to_string())?;
++    listener.start().map_err(|err| err.to_string())?;
++    Ok(listener)
++}
 diff --git a/crates/engine/src/inbounds.rs b/crates/engine/src/inbounds.rs
 index 9ba08b1..7ad4803 100644
 --- a/crates/engine/src/inbounds.rs
