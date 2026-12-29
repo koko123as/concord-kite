@@ -18,6 +18,7 @@ pub mod action_policy;
 pub mod android_uid;
 pub mod config;
 pub mod diagnostic;
+pub mod diagnostics_render;
 pub mod duration;
 pub mod events;
 pub mod inbound;
