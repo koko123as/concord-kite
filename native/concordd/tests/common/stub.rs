@@ -344,7 +344,7 @@ fn lock_child() -> i32 {
 
 /// tests/api.rs: `concordd service` with the heavy commands stubbed, revisions the real one
 fn api_service(args: &[String]) -> i32 {
-    append(&rec_file("calls"), &format!("service {}", star(args)));
+    append(&rec_file("calls"), &format!("service {} caller={}", star(args), env("CONCORD_CALLER")));
     let running = rec_file("core.running");
     match arg(args, 0) {
         "revisions" => {
