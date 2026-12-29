@@ -104,7 +104,9 @@ pub fn validate_ebpf_listeners<'a>(listeners: impl IntoIterator<Item = (&'a str,
     Ok(())
 }
 
-/// Same rule as `core-ebpf` `fake6::fake_addr_ok` / concordd `settings::fake6_ok`.
+/// The one fake6 address rule (docs/ebpf-config.md §5): `core-ebpf` `fake6::fake_addr_ok` and concordd
+/// `settings::fake6_ok` call this. Refuses ::/96, ::ffff:0:0/96, link-local, multicast and real global
+/// addresses (2000::/3 outside 2001:db8::/32).
 pub fn fake6_addr_ok(a: &Ipv6Addr) -> std::result::Result<(), &'static str> {
     let s = a.segments();
     if s[..6].iter().all(|&x| x == 0) {
