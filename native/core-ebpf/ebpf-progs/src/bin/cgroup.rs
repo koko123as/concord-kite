@@ -229,4 +229,11 @@ prog!("cgroup/connect6_mapped_cookie_udp", sb_ebpf_conn6_mapped_cookie_udp, bpf_
     Mode::UdpOnly
 ));
 prog!("cgroup/sendmsg6_cookie", sb_ebpf_udp6_cookie, bpf_sock_addr, |c| handle_v6(c, false, true, Mode::Auto));
+prog!("cgroup/sendmsg6_mapped_cookie", sb_ebpf_udp6_mapped_cookie, bpf_sock_addr, |c| handle_v6(
+    c,
+    false,
+    false,
+    Mode::Auto
+));
+
 license!();
