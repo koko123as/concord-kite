@@ -1,0 +1,14 @@
+mixed-port: 7890
+mode: rule
+proxies:
+  - {name: n1, type: socks5, server: node.example.net, port: 1080}
+proxy-groups:
+  - {name: 节点选择, type: select, proxies: [n1, DIRECT]}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - "https://dns.google/dns-query#节点选择"
+    - "https://cloudflare-dns.com/dns-query#节点选择&h3=true"
+rules:
+  - MATCH,节点选择

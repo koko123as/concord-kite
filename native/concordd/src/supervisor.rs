@@ -109,10 +109,18 @@ impl Sup {
         for k in ["HTTP_X_TOKEN", "QUERY_STRING", "CONCORD_LOCKED"] {
             c.env_remove(k);
         }
-        // the core must not die with the daemon (a daemon restart adopts it)
+        // the core must not die with the daemon (a daemon restart adopts it); it gets the open-file
+        // limit `service start` sets for itself (the daemon may have been started before that)
         unsafe {
             c.pre_exec(|| {
                 libc::setsid();
+                let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+                    if let Some((cur, max)) = nofile_raise(r.rlim_cur as u64, r.rlim_max as u64, CORE_NOFILE) {
+                        let n = libc::rlimit { rlim_cur: cur as libc::rlim_t, rlim_max: max as libc::rlim_t };
+                        libc::setrlimit(libc::RLIMIT_NOFILE, &n);
+                    }
+                }
                 Ok(())
             });
         }
@@ -304,6 +312,16 @@ impl Sup {
     }
 }
 
+/// The open-file limit the core runs with: `service start` sets 65535 for itself and the core it
+/// starts unsupervised; the supervised core is the daemon's child and gets it here.
+pub const CORE_NOFILE: u64 = 65535;
+
+/// (soft, hard) that bring the soft open-file limit up to `want`; None when it is there already (a
+/// limit is never lowered).
+pub fn nofile_raise(cur: u64, max: u64, want: u64) -> Option<(u64, u64)> {
+    (cur < want).then(|| (want, max.max(want)))
+}
+
 /// "0x10000000" or "4096" (the ebpf: section writes marks in hex, numbers as numbers)
 fn num_u32(v: Option<&Value>) -> Option<u32> {
     match v? {
@@ -406,4 +424,17 @@ pub fn start(p: Arc<Paths>) {
             s.run_pending();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nofile_is_raised_never_lowered() {
+        assert_eq!(nofile_raise(1024, 4096, CORE_NOFILE), Some((65535, 65535)));
+        assert_eq!(nofile_raise(32768, 1 << 20, CORE_NOFILE), Some((65535, 1 << 20)));
+        assert_eq!(nofile_raise(65535, 65535, CORE_NOFILE), None);
+        assert_eq!(nofile_raise(1 << 20, 1 << 20, CORE_NOFILE), None);
+    }
 }
