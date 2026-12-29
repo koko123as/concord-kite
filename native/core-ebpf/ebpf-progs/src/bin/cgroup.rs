@@ -216,4 +216,10 @@ prog!("cgroup/connect6_mapped_cookie", sb_ebpf_conn6_mapped_cookie, bpf_sock_add
     false,
     Mode::Auto
 ));
+prog!("cgroup/connect6_mapped_cookie_tcp", sb_ebpf_conn6_mapped_cookie_tcp, bpf_sock_addr, |c| handle_v6(
+    c,
+    true,
+    false,
+    Mode::TcpOnly
+));
 license!();
