@@ -988,7 +988,8 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         health_min: if hm.is_empty() { 1800.0 } else { hm.parse().unwrap_or(1800.0) },
         tproxy_port: num_of(&setting(&ini, "TPROXY_PORT", "7893")),
         dns_port: num_of(&setting(&ini, "DNS_PORT", "1153")),
-        controller_port: num_of(&setting(&ini, "CONTROLLER_PORT", "9090")),
+        // the reading concordd dials the controller with (1-65535, else 9090), findings F1-4
+        controller_port: f64::from(ini.controller_port()),
         probe_port: num_of(&setting(&ini, "PROBE_PORT", "7894")),
         routing_mark: routing_mark(&setting(&ini, "ROUTING_MARK", "0x2000000")),
         secret: util::token(lay),

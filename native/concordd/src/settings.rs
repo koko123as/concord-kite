@@ -272,7 +272,7 @@ impl Ini {
     /// wifidirect.rs, the status API's controllerPort each had their own parse, and out of range
     /// they disagreed: 70000 was 4464 in one, 9090 in another, 65535 in the third). CONTROLLER_PORT,
     /// the definition's default when the key is missing; empty, not a number or outside 1–65535:
-    /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from the same key.)
+    /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from this too.)
     pub fn controller_port(&self) -> u16 {
         port_value(&self.get("CONTROLLER_PORT"), CONTROLLER_PORT_DEFAULT)
     }
@@ -621,8 +621,9 @@ mod tests {
             ("ebpf.rs", include_str!("ebpf.rs")),
             ("wifidirect.rs", include_str!("wifidirect.rs")),
             ("api.rs", include_str!("api.rs")),
+            ("gen.rs", include_str!("gen.rs")),
         ] {
-            let own = ["(\"CONTROLLER_PORT\", 9090)", "(\"CONTROLLER_PORT\", \"9090\")"];
+            let own = ["(\"CONTROLLER_PORT\", 9090)", "\"CONTROLLER_PORT\", \"9090\")"];
             assert!(!own.iter().any(|x| src.contains(x)), "{name} parses CONTROLLER_PORT itself");
         }
     }

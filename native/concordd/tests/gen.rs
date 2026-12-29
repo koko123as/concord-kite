@@ -593,6 +593,33 @@ fn gen() {
             &y,
         );
         g.ini("EBPF_LOCAL_PLANE", "\"tc\"");
+        // CONTROLLER_PORT: external-controller is written from the same reading concordd dials
+        // (Ini::controller_port, 1-65535 else 9090), never 127.0.0.1:0 or a wrapped port
+        let ctl = |y: &str| {
+            y.lines()
+                .find(|l| l.contains("external-controller") && !l.contains("external-controller-"))
+                .map(|l| {
+                    l.chars()
+                        .filter(|c| !c.is_whitespace() && *c != '"')
+                        .collect::<String>()
+                        .trim_end_matches(',')
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+        for (v, want) in
+            [("9091", "9091"), ("\"9092\"", "9092"), ("0", "9090"), ("70000", "9090"), ("junk", "9090"), ("", "9090")]
+        {
+            full(&mut g, "full.yaml");
+            g.ini("CONTROLLER_PORT", v);
+            gen_cn(&g);
+            let y = read(&out);
+            c.check(
+                ctl(&y) == format!("external-controller:127.0.0.1:{want}"),
+                format!("controller port: CONTROLLER_PORT={v:?} -> external-controller 127.0.0.1:{want}"),
+                ctl(&y),
+            );
+        }
     }
 
     // ---- errors
