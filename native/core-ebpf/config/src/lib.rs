@@ -25,6 +25,7 @@ pub mod options;
 pub mod policy;
 pub mod pre_match;
 pub mod prefix;
+pub mod runtime_diagnostics;
 
 pub use prefix::Prefix;
 
