@@ -14,10 +14,10 @@ index e373458..489907d 100644
  concord-test-support = { workspace = true }
 diff --git a/crates/common/src/ext.rs b/crates/common/src/ext.rs
 new file mode 100644
-index 0000000..fb4e09b
+index 0000000..cf637de
 --- /dev/null
 +++ b/crates/common/src/ext.rs
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,462 @@
 +//! Extension points a binary can fill before the engine starts: listener types the core does not
 +//! know, hooks into the engine's life, a callback for every socket the core creates, extra
 +//! controller routes, `concord tools <name>` subcommands, and work to do before the process exits.
@@ -262,10 +262,9 @@ index 0000000..fb4e09b
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum SocketRole {
-+    /// A connection or datagram socket toward a destination or a node.
++    /// A connection or datagram socket toward a destination or a node, DNS upstreams and NTP
++    /// included.
 +    Outbound,
-+    /// A socket toward a DNS upstream.
-+    Dns,
 +    /// A listening socket of a listener, `dns.listen` or the controller.
 +    Listener,
 +    /// A socket that answers a transparent client from the address it asked for.

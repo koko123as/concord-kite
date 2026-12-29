@@ -21,11 +21,11 @@ use std::sync::{Arc, Mutex};
 /// `ext::RawSock` from core patch 0001.
 pub type RawSock = i64;
 
-/// `ext::SocketRole` from core patch 0001.
+/// `ext::SocketRole` from core patch 0001 (no DNS role: sing-box dials DNS upstreams with the
+/// ordinary dialer and sing-ebpf `SocketRegistry::RegisterSocket` takes no role).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketRole {
     Outbound,
-    Dns,
     Listener,
     TransparentReply,
     Icmp,

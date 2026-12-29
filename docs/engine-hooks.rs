@@ -17,8 +17,8 @@
 //! | ⑤ `concord tools <name>`、退出钩子、安装 | 0005 | `bins/desktop/src/{main,extensions,standalone}.rs`：feature `ebpf` 安装 `concord_core_ebpf_ext::extensions()`（`native/core-ebpf/ext`）；`run` 分支之前处理 `tools`；`standalone::run` 关停后跑 `on_exit` |
 //! | ⑥ listener 级 dns-hijack | 0001 / 0002 | `ListenerDeps::dns`（`ListenerDns`：tun 的 `DnsMatcher` 规则 + `tunnel.live_dns()`） |
 //!
-//! 定案（2026-12-30）：socket 钩子按补丁 0001 定型——`RawSock` + 5 个角色
-//! `Outbound / Dns / Listener / TransparentReply / Icmp`；`register_socket` 返回 `Registered`
+//! 定案（2026-12-30）：socket 钩子按补丁 0001 定型——`RawSock` + 4 个角色
+//! `Outbound / Listener / TransparentReply / Icmp`（`Dns` 已删：上游无此概念，DNS 上游与 NTP 为 `Outbound`）；`register_socket` 返回 `Registered`
 //! 保留 token，监听 socket（`SocketRole::Listener`）关闭时 drop 它即调用 `released`；
 //! `TransparentReply` 用 `Registered::forget`（记录随 socket 消失）。依赖核心类型的代码放在
 //! `native/core-ebpf/ext` 子 crate。`SocketHook::before_connect` / `redial_after`（默认空操作）供出站
@@ -275,10 +275,9 @@ pub type RawSock = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketRole {
-    /// A connection or datagram socket toward a destination or a node.
+    /// A connection or datagram socket toward a destination or a node, DNS upstreams and NTP
+    /// included.
     Outbound,
-    /// A socket toward a DNS upstream.
-    Dns,
     /// A listening socket of a listener, `dns.listen` or the controller.
     Listener,
     /// A socket that answers a transparent client from the address it asked for.

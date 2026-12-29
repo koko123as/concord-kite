@@ -61,7 +61,7 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
    core-ebpf-config `policy` 合并为一份；`selection` 模块挪到共享 crate（tc / cgroup / shared runtime 也用）；
    `SocketRole` / `RawSock` / `SocketToken` 改为直接用核心 `concord_common::ext`。
 6. **契约差异（已定案，2026-12-30）**：socket 钩子按补丁 0001 定型（`created(RawSock, role)`，5 个角色
-   Outbound / Dns / Listener / TransparentReply / Icmp），`docs/engine-hooks.rs` 跟随补丁；0001 的 `register_socket`
+   Outbound / Listener / TransparentReply / Icmp；`Dns` 2026-12-30 删除，上游无此概念），`docs/engine-hooks.rs` 跟随补丁；0001 的 `register_socket`
    保留 token，监听 socket 关闭时 `released`。本 crate 的 `SocketRole` / `SelfBypassHook` 已与之一致。
 7. **与 `native/core-ebpf/asm`（feat/b1-bpf-programs，`core-ebpf-asm`）重复**：
    - 重复点（确认，逐函数对照）：本 crate `asm.rs`（指令构造器 + `marshal`）≙ `core-ebpf-asm::insn`

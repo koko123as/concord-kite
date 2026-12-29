@@ -92,7 +92,7 @@ fn hook_roundtrip() {
     h.released(t);
     assert!(set.lock().unwrap().is_empty());
     b.set_lifecycle(LIFECYCLE_CONFIGURED | LIFECYCLE_REGISTRATION);
-    let t = h.created(8, SocketRole::Dns).unwrap();
+    let t = h.created(8, SocketRole::Outbound).unwrap();
     assert_eq!(t, SocketToken(0));
     assert!(set.lock().unwrap().contains(&1008));
 }

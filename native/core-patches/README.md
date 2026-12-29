@@ -66,7 +66,9 @@ the S0 draft: the raw listener is the
 `FlowHandler` instead of a new `InboundSink` / `PacketConn`; extension listeners are reconciled by the
 engine's `ListenerSet`, not inside `concord_inbound::Listeners::reconcile_with` (they bind no core
 socket); the mode type is upstream's `TunnelMode` mapped to `ext::Mode`; `RuleView` has no children /
-params; socket roles are `Outbound / Dns / Listener / TransparentReply / Icmp`.
+params; socket roles are `Outbound / Listener / TransparentReply / Icmp` (the draft's `Dns` was removed
+2026-12-30: sing-box dials DNS upstreams with its ordinary dialer and sing-ebpf `SocketRegistry` has no
+roles, so DNS upstream and NTP sockets are `Outbound`).
 
 TODO:
 - `cargo test -p concord-common -p concord-config -p concord-engine` of the prepared tree (the build
@@ -82,8 +84,11 @@ TODO:
   `Sockets::listen_tcp` (EasyTier's direct / manual-connect listeners) keeps its `Registered` too
   (decided 2026-12-30, plan A of docs/next-gaps/02); the extension's record for them must die with the
   socket (e.g. a `BPF_MAP_TYPE_SK_STORAGE` entry). DNS upstream sockets come through
-  `Sockets::route` as `Outbound` (no separate `Dns` role yet); the controller listener is registered
+  `Sockets::route` as `Outbound`, as upstream's do; the controller listener is registered
   after tokio binds it.
+- Tests touched by removing `SocketRole::Dns` (principle 2: upstream has no such role): the second
+  `created` of `native/core-ebpf/selfbypass/src/tests.rs::hook_roundtrip` passed `Dns` and now passes
+  `Outbound` (same assertion: the hook ignores the role); no core test used `Dns`. No test was deleted.
 - Outbound port reservation (decided 2026-12-30, docs/next-gaps/01: NetProxy's bundled reF1nd
   sing-box runs it under local `socket_assign`): the hook binds the source port in `before_connect`
   (`native/core-ebpf/selfbypass/src/outbound_port.rs`, from sing-box
