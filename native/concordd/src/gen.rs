@@ -1003,7 +1003,7 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         secret: util::token(lay),
         direct_cn: crate::cngate::CnMode::parse(&setting(&ini, "EBPF_DIRECT_CN", "0")),
         // settings.ini (ports, marks, IPv6, hotspot) and the per-app selection (apps)
-        ebpf: crate::ebpf::Eb::new(lay).core_section(),
+        ebpf: eb_from_settings(lay, &ini, mode),
         cnx: crate::cnx::Ctx::from_device(lay, &crate::apps::Sel::from_ini(&ini)),
     };
     let rules_file = if cur.is_empty() { lay.ovr.join("rules") } else { lay.profile_file(&cur, "rules") };
@@ -1011,6 +1011,15 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     let tpl_v = tpl()?;
     let (mut text, mut cn, mut cnx) =
         build(&p, Sources { base: base_v, tpl: &tpl_v, dns_src: dns_src.as_deref(), rules })?;
+    // kite-bypass / kite-cn rule-providers the kite-ebpf listener's bypass-rule-set names (§12)
+    if matches!(&p.ebpf, Value::Obj(_)) {
+        let ups: Vec<String> = setting(&ini, "DNS_UPSTREAMS", "").split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        let (rp, body) = kite_providers(&ups);
+        if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-bypass.txt"), body.as_bytes(), 0o644) {
+            warn(&format!("WARN: kite-bypass 网段未写出：{e}"));
+        }
+        text = with_providers(&text, rp)?;
+    }
     // the uids excluded from the CN direct networks (direct-cn-exclude-uid-file), resolved again
     // at every generation; only while direct-cn is active (the core reads it only then). The
     // core takes a missing or unreadable file as "nobody excluded", so when it cannot be written
@@ -1075,6 +1084,88 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         0o644,
     );
     Ok(())
+}
+
+/// `text` (build()'s output, header line kept) with `rp`'s entries merged into `rule-providers`
+fn with_providers(text: &str, rp: Value) -> R<String> {
+    let (head, body) = text.split_at(text.find('\n').map_or(0, |i| i + 1));
+    let mut m = match json::parse(body) {
+        Ok(Value::Obj(m)) => m,
+        _ => return Err("generated profile cannot be read back".into()),
+    };
+    let mut cur = match m.get("rule-providers") {
+        Some(Value::Obj(c)) => c.clone(),
+        _ => Map::new(),
+    };
+    if let Value::Obj(add) = rp {
+        for (k, v) in add.iter() {
+            cur.insert(k.as_str(), v.clone());
+        }
+    }
+    m.insert("rule-providers", Value::Obj(cur));
+    Ok(json::pretty_after(head.to_string(), &Value::Obj(m)))
+}
+
+fn flag(ini: &Ini, k: &str, d: &str) -> bool {
+    setting(ini, k, d) == "1"
+}
+
+fn words(ini: &Ini, k: &str) -> Vec<String> {
+    setting(ini, k, "").split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// EbSpec from settings.ini EBPF_* / ROOT_POLICY / APP_MODE (docs/ebpf-config.md §12); the
+/// per-app lists resolved by apps.rs::pkg_uids (entries not installed: a WARN line)
+fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
+    let sel = crate::apps::Sel::from_ini(ini);
+    let list = if sel.proxy_mode { &sel.proxy } else { &sel.bypass };
+    let (got, missing) = crate::apps::pkg_uids(lay, list);
+    if !missing.is_empty() {
+        warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
+    }
+    let mut uids: Vec<u32> = got.iter().filter_map(|u| u.parse().ok()).collect();
+    uids.sort_unstable();
+    uids.dedup();
+    let path = |pre: &str, en: &str, dns: &str| EbPath {
+        enabled: flag(ini, &format!("{pre}_ENABLED"), en),
+        data_plane: setting(ini, &format!("{pre}_DATA_PLANE"), "socket_assign"),
+        dns_mode: setting(ini, &format!("{pre}_DNS_MODE"), dns),
+        ipv6: flag(ini, &format!("{pre}_IPV6"), "0"),
+        bypass_private: flag(ini, &format!("{pre}_BYPASS_PRIVATE_ADDRESS"), "1"),
+        bypass_cn: flag(ini, &format!("{pre}_BYPASS_CN"), "0"),
+        bypass_rule_set: words(ini, &format!("{pre}_BYPASS_RULE_SET")),
+        interface: words(ini, &format!("{pre}_INTERFACE")),
+    };
+    let mut network = words(ini, "EBPF_NETWORK");
+    if network.is_empty() {
+        network = vec!["tcp".into(), "udp".into()];
+    }
+    let mut shared = path("EBPF_SHARED", "1", "hijack");
+    shared.data_plane = setting(ini, "EBPF_SHARED_DATA_PLANE", "socket_assign");
+    EbSpec {
+        network,
+        udp_timeout: num_of(&setting(ini, "EBPF_UDP_TIMEOUT", "300")),
+        tc_priority: num_of(&setting(ini, "EBPF_TC_PRIORITY", "1")),
+        routing_mark: routing_mark(&setting(ini, "ROUTING_MARK", "0x2000000")) as u64,
+        local: path("EBPF_LOCAL", "1", "respect_policy"),
+        shared,
+        whitelist: sel.proxy_mode,
+        uids,
+        include_android_user: words(ini, "EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
+        root_policy: setting(ini, "ROOT_POLICY", "default"),
+        direct: false,
+    }
+}
+
+/// p.ebpf: the kite-ebpf listener (Null, with a WARN, when the settings cannot be projected)
+fn eb_from_settings(lay: &Layout, ini: &Ini, _mode: &str) -> Value {
+    match ebpf_listener(&eb_spec(lay, ini)) {
+        Ok(v) => v,
+        Err(e) => {
+            warn(&format!("WARN: eBPF 监听器未生成：{e}"));
+            Value::Null
+        }
+    }
 }
 
 /// The generated profile again with no process rule covered by uid exclusion
