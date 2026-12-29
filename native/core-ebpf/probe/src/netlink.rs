@@ -1,9 +1,14 @@
 //! The read-only rtnetlink queries of the preflight: `LinkList`, `LinkByName` and `QdiscList`, as
-//! sing-ebpf calls them through vishvananda/netlink (`internal/core/kernel_probe.go`). Requests
-//! only; nothing here creates or changes a link, a qdisc or a filter.
+//! sing-ebpf calls them through vishvananda/netlink (`internal/core/kernel_probe.go`), and
+//! `RouteGet` for sing-box `protocol/ebpf/fakeip_icmp_route.go`. Requests only; nothing here
+//! creates or changes a link, a route, a qdisc or a filter (the privileged test's setup helpers do,
+//! inside a throwaway network namespace).
 
 use crate::bpf::errno_text;
+use core_ebpf_config::fakeip_icmp::{self, ResolvedRoute, RouteLookup};
 use core_ebpf_config::kernel_probe::{ProbeError, ProbeLink};
+use core_ebpf_config::Prefix;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const NLMSG_HDRLEN: usize = 16;
@@ -13,6 +18,8 @@ const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWLINK: u16 = 16;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
 const RTM_GETQDISC: u16 = 38;
 const RTM_NEWQDISC: u16 = 36;
 const IFLA_ADDRESS: u16 = 1;
@@ -21,6 +28,11 @@ const TCA_KIND: u16 = 1;
 const IFF_UP: u32 = 1;
 const IFINFOMSG_LEN: usize = 16;
 const TCMSG_LEN: usize = 20;
+const RTMSG_LEN: usize = 12;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_MULTIPATH: u16 = 9;
+const RTNH_LEN: usize = 8;
 
 fn align4(n: usize) -> usize {
     (n + 3) & !3
@@ -303,6 +315,104 @@ pub fn qdisc_kinds(index: i32) -> Result<Vec<String>, NlError> {
         .collect())
 }
 
+/// vishvananda/netlink `deserializeRoute`, the part `interfaceRoutesIPv6Prefix` reads: the
+/// output interface (`RTA_OIF`) and the interfaces of the `RTA_MULTIPATH` next hops.
+pub fn parse_route(payload: &[u8]) -> Option<ResolvedRoute> {
+    if payload.len() < RTMSG_LEN {
+        return None;
+    }
+    let mut route = ResolvedRoute::default();
+    for (t, data) in attributes(payload, RTMSG_LEN) {
+        match t {
+            RTA_OIF if data.len() >= 4 => route.link_index = u32::from_ne_bytes(data[..4].try_into().ok()?),
+            RTA_MULTIPATH => {
+                // struct rtnexthop { u16 len; u8 flags; u8 hops; i32 ifindex; } + attributes
+                let mut off = 0;
+                while off + RTNH_LEN <= data.len() {
+                    let len = u16::from_ne_bytes(data[off..off + 2].try_into().ok()?) as usize;
+                    if len < RTNH_LEN || off + len > data.len() {
+                        break;
+                    }
+                    route.multipath.push(u32::from_ne_bytes(data[off + 4..off + 8].try_into().ok()?));
+                    off += align4(len);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(route)
+}
+
+/// The RTM_GETROUTE request vishvananda/netlink `RouteGet(destination)` sends: an `rtmsg` of the
+/// destination's family with a full-length `dst_len`, and `RTA_DST`.
+pub fn route_get_request_parts(destination: IpAddr) -> ([u8; RTMSG_LEN], Vec<u8>) {
+    let mut fixed = [0u8; RTMSG_LEN];
+    let data = match destination {
+        IpAddr::V4(a) => {
+            fixed[0] = libc::AF_INET as u8;
+            fixed[1] = 32;
+            a.octets().to_vec()
+        }
+        IpAddr::V6(a) => {
+            fixed[0] = libc::AF_INET6 as u8;
+            fixed[1] = 128;
+            a.octets().to_vec()
+        }
+    };
+    (fixed, data)
+}
+
+/// vishvananda/netlink `RouteGet(destination)`: the routes the kernel selects for one address.
+pub fn route_get(destination: IpAddr) -> Result<Vec<ResolvedRoute>, NlError> {
+    let (fixed, data) = route_get_request_parts(destination);
+    Ok(request_messages(RTM_GETROUTE, NLM_F_REQUEST, &fixed, &[(RTA_DST, &data)])?
+        .iter()
+        .filter(|(t, _)| *t == RTM_NEWROUTE)
+        .filter_map(|(_, p)| parse_route(p))
+        .collect())
+}
+
+/// sing-box `protocol/ebpf/fakeip_icmp_route.go::interfaceRoutesIPv6Prefix`'s kernel half: resolve
+/// the masked prefix address; ENETUNREACH / EHOSTUNREACH mean "no route", not an error. Whether the
+/// routes leave through the interface is `fakeip_icmp::routes_leave_via`.
+pub fn resolve_prefix_route(prefix: &Prefix) -> RouteLookup {
+    match route_get(fakeip_icmp::route_probe_address(prefix)) {
+        Ok(routes) => RouteLookup::Routes(routes),
+        Err(e) if matches!(e.errno, Some(libc::ENETUNREACH) | Some(libc::EHOSTUNREACH)) => RouteLookup::Unreachable,
+        Err(e) => RouteLookup::Failed(e.message),
+    }
+}
+
+/// sing-box `protocol/ebpf/fakeip_icmp_route.go::interfaceRoutesIPv6Prefix(link, prefix)`.
+pub fn interface_routes_ipv6_prefix(link_index: u32, prefix: &Prefix) -> Result<bool, String> {
+    match resolve_prefix_route(prefix) {
+        RouteLookup::Routes(routes) => Ok(fakeip_icmp::routes_leave_via(&routes, link_index)),
+        RouteLookup::Unreachable => Ok(false),
+        RouteLookup::Failed(e) => {
+            Err(format!("resolve IPv6 route to {}: {e}", fakeip_icmp::route_probe_address(prefix)))
+        }
+    }
+}
+
+/// sing-box `protocol/ebpf/fakeip_icmp_route.go::warnIfLocalFakeIPICMPIPv6Unroutable`: the WARN
+/// line for the inbound's interface warning limiter (`interfaceWarnings.fakeIPICMPRoute`), if any.
+/// Diagnostic only: it never blocks startup or reconciliation. A local interface that cannot be
+/// resolved returns None (the topology warning covers it).
+pub fn local_fakeip_icmp_ipv6_route_warning(
+    local_interface: &str,
+    fakeip_icmp_reply: bool,
+    local_ipv6: bool,
+    fakeip_v6: Option<Prefix>,
+) -> Option<String> {
+    if !fakeip_icmp::local_ipv6_route_check_needed(local_interface, fakeip_icmp_reply, local_ipv6, fakeip_v6) {
+        return None;
+    }
+    let prefix = fakeip_v6?;
+    let (index, _) = link_by_name(local_interface).ok()?;
+    let lookup = resolve_prefix_route(&prefix);
+    fakeip_icmp::local_ipv6_route_warning(local_interface, &prefix, &lookup, index as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +491,200 @@ mod tests {
         assert_eq!(parse_qdisc_kind(&p, 6), None);
     }
 
+    fn route_payload(attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut p = vec![0u8; RTMSG_LEN];
+        p[0] = libc::AF_INET6 as u8;
+        for a in attrs {
+            p.extend_from_slice(a);
+        }
+        p
+    }
+
+    fn nexthop(ifindex: i32) -> Vec<u8> {
+        let mut v = (RTNH_LEN as u16).to_ne_bytes().to_vec();
+        v.extend_from_slice(&[0, 0]);
+        v.extend_from_slice(&ifindex.to_ne_bytes());
+        v
+    }
+
+    // vishvananda deserializeRoute: RTA_OIF is LinkIndex, RTA_MULTIPATH next hops their LinkIndex.
+    #[test]
+    fn route_payload_parsing() {
+        let p = route_payload(&[
+            attr(RTA_DST, &[0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            attr(RTA_OIF, &7u32.to_ne_bytes()),
+        ]);
+        assert_eq!(parse_route(&p), Some(ResolvedRoute { link_index: 7, multipath: vec![] }));
+        let mut mp = nexthop(3);
+        mp.extend(nexthop(9));
+        let p = route_payload(&[attr(RTA_MULTIPATH, &mp)]);
+        assert_eq!(parse_route(&p), Some(ResolvedRoute { link_index: 0, multipath: vec![3, 9] }));
+        assert_eq!(parse_route(&[0; 4]), None);
+    }
+
+    #[test]
+    fn route_get_request_layout() {
+        let (fixed, data) = route_get_request_parts("fc00::".parse().unwrap());
+        assert_eq!((fixed[0], fixed[1]), (libc::AF_INET6 as u8, 128));
+        assert_eq!(data.len(), 16);
+        let (fixed, data) = route_get_request_parts("198.18.0.0".parse().unwrap());
+        assert_eq!((fixed[0], fixed[1], data), (libc::AF_INET as u8, 32, vec![198, 18, 0, 0]));
+        let msg = build_request(RTM_GETROUTE, NLM_F_REQUEST, 1, &fixed, &[(RTA_DST, &[198, 18, 0, 0])]);
+        assert_eq!(msg.len(), 16 + 12 + 8);
+    }
+
+    /// Setup helpers of the privileged test (fakeip_icmp_route_test.go uses vishvananda/netlink
+    /// LinkAdd/LinkSetUp/AddrAdd/RouteAdd/RouteDel); only ever run in a fresh network namespace.
+    mod setup {
+        use super::super::*;
+
+        const NLM_F_ACK: u16 = 4;
+        const NLM_F_EXCL: u16 = 0x200;
+        const NLM_F_CREATE: u16 = 0x400;
+        const RTM_DELROUTE: u16 = 25;
+        const RTM_NEWADDR: u16 = 20;
+        const IFLA_LINKINFO: u16 = 18;
+        const IFLA_INFO_KIND: u16 = 1;
+        const IFLA_INFO_DATA: u16 = 2;
+        const VETH_INFO_PEER: u16 = 1;
+        const IFA_LOCAL: u16 = 2;
+        const IFA_ADDRESS: u16 = 1;
+        const RTA_GATEWAY: u16 = 5;
+
+        fn nest(t: u16, parts: &[u8]) -> Vec<u8> {
+            let mut v = ((4 + parts.len()) as u16).to_ne_bytes().to_vec();
+            v.extend_from_slice(&(t | 0x8000).to_ne_bytes());
+            v.extend_from_slice(parts);
+            v.resize(align4(v.len()), 0);
+            v
+        }
+
+        fn plain(t: u16, data: &[u8]) -> Vec<u8> {
+            let mut v = ((4 + data.len()) as u16).to_ne_bytes().to_vec();
+            v.extend_from_slice(&t.to_ne_bytes());
+            v.extend_from_slice(data);
+            v.resize(align4(v.len()), 0);
+            v
+        }
+
+        fn ack(msg_type: u16, flags: u16, fixed: &[u8]) -> Result<(), NlError> {
+            request_messages(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, fixed, &[]).map(drop)
+        }
+
+        fn cstr(name: &str) -> Vec<u8> {
+            let mut v = name.as_bytes().to_vec();
+            v.push(0);
+            v
+        }
+
+        /// netlink.LinkAdd(&netlink.Veth{Name: name, PeerName: peer})
+        pub fn veth_add(name: &str, peer: &str) -> Result<(), NlError> {
+            let mut peer_info = vec![0u8; IFINFOMSG_LEN];
+            peer_info.extend(plain(IFLA_IFNAME, &cstr(peer)));
+            let data = nest(IFLA_INFO_DATA, &nest(VETH_INFO_PEER, &peer_info));
+            let mut info = plain(IFLA_INFO_KIND, b"veth");
+            info.extend(data);
+            let mut fixed = vec![0u8; IFINFOMSG_LEN];
+            fixed.extend(plain(IFLA_IFNAME, &cstr(name)));
+            fixed.extend(nest(IFLA_LINKINFO, &info));
+            ack(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &fixed)
+        }
+
+        /// netlink.LinkSetUp
+        pub fn link_set_up(index: i32) -> Result<(), NlError> {
+            let mut fixed = vec![0u8; IFINFOMSG_LEN];
+            fixed[4..8].copy_from_slice(&index.to_ne_bytes());
+            fixed[8..12].copy_from_slice(&IFF_UP.to_ne_bytes());
+            fixed[12..16].copy_from_slice(&IFF_UP.to_ne_bytes());
+            ack(RTM_NEWLINK, 0, &fixed)
+        }
+
+        /// netlink.AddrAdd (IPv6, with IFA_F_NODAD so it is usable at once)
+        pub fn addr_add_v6(index: i32, addr: std::net::Ipv6Addr, prefix_len: u8) -> Result<(), NlError> {
+            let mut fixed = vec![libc::AF_INET6 as u8, prefix_len, 0x02 /* IFA_F_NODAD */, 0];
+            fixed.extend_from_slice(&index.to_ne_bytes());
+            fixed.extend(plain(IFA_LOCAL, &addr.octets()));
+            fixed.extend(plain(IFA_ADDRESS, &addr.octets()));
+            ack(RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &fixed)
+        }
+
+        fn route_msg(index: i32, dst: Option<(std::net::Ipv6Addr, u8)>, gw: Option<std::net::Ipv6Addr>) -> Vec<u8> {
+            // rtmsg: family, dst_len, src_len, tos, table=main, protocol=boot, scope, type=unicast, flags
+            let scope = if gw.is_some() {
+                0
+            } else {
+                253 /* RT_SCOPE_LINK */
+            };
+            let mut fixed = vec![libc::AF_INET6 as u8, dst.map_or(0, |d| d.1), 0, 0, 254, 3, scope, 1, 0, 0, 0, 0];
+            if let Some((d, _)) = dst {
+                fixed.extend(plain(RTA_DST, &d.octets()));
+            }
+            if let Some(g) = gw {
+                fixed.extend(plain(RTA_GATEWAY, &g.octets()));
+            }
+            fixed.extend(plain(RTA_OIF, &(index as u32).to_ne_bytes()));
+            fixed
+        }
+
+        /// netlink.RouteAdd
+        pub fn route_add(
+            index: i32,
+            dst: Option<(std::net::Ipv6Addr, u8)>,
+            gw: Option<std::net::Ipv6Addr>,
+        ) -> Result<(), NlError> {
+            ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &route_msg(index, dst, gw))
+        }
+
+        /// netlink.RouteDel
+        pub fn route_del(index: i32, dst: Option<(std::net::Ipv6Addr, u8)>) -> Result<(), NlError> {
+            ack(RTM_DELROUTE, 0, &route_msg(index, dst, None))
+        }
+    }
+
+    /// sing-box fakeip_icmp_route_test.go::TestInterfaceRoutesIPv6Prefix: exact kernel route
+    /// selection rather than inferring FakeIP reachability from unrelated addresses. Creates a
+    /// veth pair in a fresh network namespace (a dedicated thread, as enterTestNetworkNamespace).
+    /// Run with KITE_EBPF_PRIV=1 cargo test -p core-ebpf-probe -- --ignored.
+    #[test]
+    #[ignore]
+    fn interface_routes_ipv6_prefix_selects_the_kernel_route() {
+        if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+            eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs CAP_NET_ADMIN / CAP_SYS_ADMIN)");
+            return;
+        }
+        std::thread::spawn(|| {
+            // SAFETY: unshare on this thread only; the thread ends with the test.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "unshare(CLONE_NEWNET)");
+            let fakeip = Prefix::must("fc00::/18");
+            setup::veth_add("sbicmprt0", "sbicmprt1").expect("create veth pair");
+            let (self_index, _) = link_by_name("sbicmprt0").expect("find veth");
+            setup::link_set_up(self_index).expect("bring up veth");
+            let (peer_index, _) = link_by_name("sbicmprt1").expect("find veth peer");
+            setup::link_set_up(peer_index).expect("bring up veth peer");
+            let me = self_index as u32;
+
+            // only the link-local /64 the kernel installs: not routable
+            assert_eq!(interface_routes_ipv6_prefix(me, &fakeip), Ok(false), "link-local only");
+
+            setup::addr_add_v6(self_index, "2001:db8::1".parse().unwrap(), 64).expect("assign a global address");
+            assert_eq!(interface_routes_ipv6_prefix(me, &fakeip), Ok(false), "unrelated global route only");
+
+            let dst = Some(("fc00::".parse().unwrap(), 18));
+            setup::route_add(peer_index, dst, None).expect("add FakeIP route through wrong interface");
+            assert_eq!(interface_routes_ipv6_prefix(me, &fakeip), Ok(false), "route uses another interface");
+            setup::route_del(peer_index, dst).expect("remove FakeIP route through wrong interface");
+
+            setup::route_add(self_index, dst, None).expect("add matching FakeIP route");
+            assert_eq!(interface_routes_ipv6_prefix(me, &fakeip), Ok(true), "matching route");
+            setup::route_del(self_index, dst).expect("remove matching FakeIP route");
+
+            setup::route_add(self_index, None, Some("fe80::1".parse().unwrap())).expect("add a default route");
+            assert_eq!(interface_routes_ipv6_prefix(me, &fakeip), Ok(true), "default route");
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Talks to the kernel; read-only. Run with KITE_EBPF_PRIV=1 cargo test -- --ignored.
     #[test]
     #[ignore]
@@ -389,7 +693,7 @@ mod tests {
         let (index, link) = link_by_name("lo").unwrap();
         assert!(index > 0);
         assert_eq!(link.encap_type, "loopback");
-        assert_eq!(link_by_name("kite-no-such-link").unwrap_err().message, "Link not found");
+        assert_eq!(link_by_name("kite-nolink0").unwrap_err().message, "Link not found");
         qdisc_kinds(index).unwrap();
     }
 }
