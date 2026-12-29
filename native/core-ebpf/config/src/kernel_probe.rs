@@ -672,12 +672,40 @@ fn probe_common_capabilities(
 
     probe_map_type(report, p, "common", Required, BpfMapType::Array, "Stores runtime controls.");
     if need_socket_assignment || need_packet_rewrite || need_cgroup {
-        probe_map_type(report, p, "common", Required, BpfMapType::Hash, "Stores source MAC, host-address, and port policies.");
-        probe_map_type(report, p, "common", Required, BpfMapType::LruHash, "Stores bounded flow, redirect, and socket metadata.");
-        probe_map_type(report, p, "common", Required, BpfMapType::LpmTrie, "Stores UID, source CIDR, and destination bypass policies.");
+        probe_map_type(
+            report,
+            p,
+            "common",
+            Required,
+            BpfMapType::Hash,
+            "Stores source MAC, host-address, and port policies.",
+        );
+        probe_map_type(
+            report,
+            p,
+            "common",
+            Required,
+            BpfMapType::LruHash,
+            "Stores bounded flow, redirect, and socket metadata.",
+        );
+        probe_map_type(
+            report,
+            p,
+            "common",
+            Required,
+            BpfMapType::LpmTrie,
+            "Stores UID, source CIDR, and destination bypass policies.",
+        );
     }
     if need_packet_rewrite || need_socket_assignment {
-        probe_map_type(report, p, "shared", Required, BpfMapType::PerCpuArray, "Provides per-CPU TC counters and packet-rewrite scratch.");
+        probe_map_type(
+            report,
+            p,
+            "shared",
+            Required,
+            BpfMapType::PerCpuArray,
+            "Provides per-CPU TC counters and packet-rewrite scratch.",
+        );
     }
     if plan.enable_tcp && need_socket_assignment {
         probe_map_type(
@@ -716,7 +744,10 @@ fn probe_common_capabilities(
     if need_socket_assignment {
         for helper in [
             (H::Redirect, "Transfers original tuples across the private veth and back to their original interface."),
-            (H::SkbStoreBytes, "Updates Ethernet framing only; socket-assignment IP addresses and ports remain unchanged."),
+            (
+                H::SkbStoreBytes,
+                "Updates Ethernet framing only; socket-assignment IP addresses and ports remain unchanged.",
+            ),
             (H::SkbChangeHead, "Adds delivery Ethernet framing for raw-IP interfaces."),
             (H::SkbChangeType, "Marks isolated delivery and return packets as PACKET_HOST."),
             (H::KtimeGetNs, "Timestamps TC assignment and independently retained return-route state."),
@@ -746,10 +777,41 @@ fn probe_common_capabilities(
     }
     if need_self_bypass {
         // Optional: userspace socket-cookie registration is the fallback.
-        probe_program_type(report, p, "local", Performance, P::CgroupSock, "Registers and releases consumer socket cookies for self-bypass.");
-        probe_program_helper(report, p, "local", Performance, P::CgroupSock, H::GetSocketCookie, "Identifies sockets for the optional cgroup self-bypass tracker.");
-        probe_program_helper(report, p, "local", Performance, P::CgroupSock, H::MapUpdateElem, "Registers socket cookies in the optional cgroup self-bypass tracker.");
-        probe_program_helper(report, p, "local", Performance, P::CgroupSock, H::MapDeleteElem, "Releases socket cookies in the optional cgroup self-bypass tracker.");
+        probe_program_type(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            "Registers and releases consumer socket cookies for self-bypass.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            H::GetSocketCookie,
+            "Identifies sockets for the optional cgroup self-bypass tracker.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            H::MapUpdateElem,
+            "Registers socket cookies in the optional cgroup self-bypass tracker.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            H::MapDeleteElem,
+            "Releases socket cookies in the optional cgroup self-bypass tracker.",
+        );
         if plan.local_cgroup {
             probe_program_type(
                 report,
@@ -798,8 +860,24 @@ fn probe_common_capabilities(
             P::CgroupSock,
             "Removes socket process ownership at release; the bounded LRU owner map remains the fallback.",
         );
-        probe_program_helper(report, p, "local", Performance, P::CgroupSock, H::GetSocketCookie, "Identifies the process-owner entry to remove at socket release.");
-        probe_program_helper(report, p, "local", Performance, P::CgroupSock, H::MapDeleteElem, "Removes released sockets from the process-owner map.");
+        probe_program_helper(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            H::GetSocketCookie,
+            "Identifies the process-owner entry to remove at socket release.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "local",
+            Performance,
+            P::CgroupSock,
+            H::MapDeleteElem,
+            "Removes released sockets from the process-owner map.",
+        );
     }
     if plan.enable_tcp && need_socket_assignment {
         helpers.push((H::SkcLookupTcp, "Finds transparent TCP listeners and established sockets."));
@@ -813,9 +891,33 @@ fn probe_common_capabilities(
             P::SkLookup,
             "Selects the registered UDP listener during private-namespace socket lookup; TC delivery remains the fallback.",
         );
-        probe_program_helper(report, p, "common", Performance, P::SkLookup, H::MapLookupElem, "Reads the UDP listener SOCKMAP.");
-        probe_program_helper(report, p, "common", Performance, P::SkLookup, H::SkAssign, "Assigns the redirected datagram to the transparent UDP listener.");
-        probe_program_helper(report, p, "common", Performance, P::SkLookup, H::SkRelease, "Releases the selected listener reference.");
+        probe_program_helper(
+            report,
+            p,
+            "common",
+            Performance,
+            P::SkLookup,
+            H::MapLookupElem,
+            "Reads the UDP listener SOCKMAP.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "common",
+            Performance,
+            P::SkLookup,
+            H::SkAssign,
+            "Assigns the redirected datagram to the transparent UDP listener.",
+        );
+        probe_program_helper(
+            report,
+            p,
+            "common",
+            Performance,
+            P::SkLookup,
+            H::SkRelease,
+            "Releases the selected listener reference.",
+        );
         helpers.push((H::SkLookupUdp, "Finds the transparent UDP listener."));
     }
     if (plan.enable_tcp || plan.enable_udp) && need_socket_assignment {
@@ -885,17 +987,32 @@ fn probe_socket_capabilities(
         report_feature_result(report, "common", Required, feature, detail, r);
     };
     if enable_tcp {
-        probe(report, "IPv4 transparent TCP sockets", S::Ipv4TransparentTcp, "Transparent TCP listeners and socket assignment.");
+        probe(
+            report,
+            "IPv4 transparent TCP sockets",
+            S::Ipv4TransparentTcp,
+            "Transparent TCP listeners and socket assignment.",
+        );
     }
     if enable_udp {
-        probe(report, "IPv4 transparent UDP sockets", S::Ipv4TransparentUdp, "Transparent UDP listeners and reply sockets.");
+        probe(
+            report,
+            "IPv4 transparent UDP sockets",
+            S::Ipv4TransparentUdp,
+            "Transparent UDP listeners and reply sockets.",
+        );
         probe(
             report,
             "SO_REUSEADDR socket option",
             S::Ipv4ReuseAddr,
             "Allows transparent UDP reply sockets to bind their original source address.",
         );
-        probe(report, "IPv4 packet information", S::Ipv4PacketInfo, "Receives the local address of intercepted UDP packets.");
+        probe(
+            report,
+            "IPv4 packet information",
+            S::Ipv4PacketInfo,
+            "Receives the local address of intercepted UDP packets.",
+        );
         probe(
             report,
             "IPv4 original destination",
@@ -907,10 +1024,20 @@ fn probe_socket_capabilities(
         return;
     }
     if enable_tcp {
-        probe(report, "IPv6 transparent TCP sockets", S::Ipv6TransparentTcp, "Transparent IPv6 TCP listeners and socket assignment.");
+        probe(
+            report,
+            "IPv6 transparent TCP sockets",
+            S::Ipv6TransparentTcp,
+            "Transparent IPv6 TCP listeners and socket assignment.",
+        );
     }
     if enable_udp {
-        probe(report, "IPv6 transparent UDP sockets", S::Ipv6TransparentUdp, "Transparent IPv6 UDP listeners and reply sockets.");
+        probe(
+            report,
+            "IPv6 transparent UDP sockets",
+            S::Ipv6TransparentUdp,
+            "Transparent IPv6 UDP listeners and reply sockets.",
+        );
     }
     probe(report, "IPv6-only listeners", S::Ipv6Only, "Keeps the IPv6 listener separate from the IPv4 listener.");
     if enable_udp {
@@ -920,7 +1047,12 @@ fn probe_socket_capabilities(
             S::Ipv6ReuseAddr,
             "Allows transparent IPv6 UDP reply sockets to bind their original source address.",
         );
-        probe(report, "IPv6 packet information", S::Ipv6PacketInfo, "Receives the local address of intercepted IPv6 UDP packets.");
+        probe(
+            report,
+            "IPv6 packet information",
+            S::Ipv6PacketInfo,
+            "Receives the local address of intercepted IPv6 UDP packets.",
+        );
         probe(
             report,
             "IPv6 original destination",
@@ -956,7 +1088,9 @@ pub fn memlock_probe_result(
         detail.push_str(&short_probe_error(&e.message));
         detail.push('.');
     }
-    detail.push_str(" EPERM from subsequent BPF probes may be inconclusive on kernels that charge BPF objects against this limit.");
+    detail.push_str(
+        " EPERM from subsequent BPF probes may be inconclusive on kernels that charge BPF objects against this limit.",
+    );
     (Warn, detail)
 }
 
@@ -981,7 +1115,13 @@ fn probe_bpf_jit(report: &mut KernelProbeReport, p: &mut dyn KernelProber) {
                     "The JIT is disabled; interpreting packet-path programs can substantially reduce throughput.",
                 );
             } else {
-                report.add(Pass, "common", Performance, "BPF JIT", &format!("The kernel reports bpf_jit_enable={value}."));
+                report.add(
+                    Pass,
+                    "common",
+                    Performance,
+                    "BPF JIT",
+                    &format!("The kernel reports bpf_jit_enable={value}."),
+                );
             }
         }
     }
@@ -1276,7 +1416,14 @@ fn probe_icmp_echo_reply_capabilities(report: &mut KernelProbeReport, p: &mut dy
         "icmp_echo_reply reply facilities",
         "Answers ForceIntercept-destined ICMP Echo Requests in place on the same TC classifiers local/shared interception already attaches.",
     );
-    probe_map_type(report, p, SCOPE, Required, BpfMapType::PerCpuArray, "Provides per-CPU packet scratch storage and reply counters.");
+    probe_map_type(
+        report,
+        p,
+        SCOPE,
+        Required,
+        BpfMapType::PerCpuArray,
+        "Provides per-CPU packet scratch storage and reply counters.",
+    );
     for (helper, detail) in [
         (H::SkbStoreBytes, "Writes the swapped addresses and Echo Reply type into packet data."),
         (H::L3CsumReplace, "Patches the IPv4 header checksum after swapping source and destination for a reply."),
@@ -1811,7 +1958,10 @@ pub(crate) mod tests {
         assert_eq!(v["findings"][1]["reason"], "unsupported");
         assert!(v["findings"][0].get("reason").is_none());
         // The NetProxy-side parser (concordd) accepts what the tool writes.
-        let parsed = crate::diagnostic::parse_probe_report(&out.replace("\"shared\",\n  \"network\"", "\"shared\",\n  \"shared_data_plane\": \"socket_assign\",\n  \"network\""));
+        let parsed = crate::diagnostic::parse_probe_report(&out.replace(
+            "\"shared\",\n  \"network\"",
+            "\"shared\",\n  \"shared_data_plane\": \"socket_assign\",\n  \"network\"",
+        ));
         assert!(parsed.is_ok(), "{parsed:?}");
     }
 
@@ -1828,8 +1978,7 @@ pub(crate) mod tests {
     // kernel_probe_test.go::TestParseKernelProbeNetwork
     #[test]
     fn parse_kernel_probe_network_cases() {
-        let (tcp, udp, network) =
-            parse_kernel_probe_network(&["udp".into(), "tcp".into(), "udp".into()]).unwrap();
+        let (tcp, udp, network) = parse_kernel_probe_network(&["udp".into(), "tcp".into(), "udp".into()]).unwrap();
         assert!(tcp && udp);
         assert_eq!(network.join(","), "tcp,udp");
         assert_eq!(parse_kernel_probe_network(&["icmp".into()]).unwrap_err(), "invalid eBPF probe network: icmp");
@@ -1958,7 +2107,10 @@ pub(crate) mod tests {
         assert_eq!(redirects, 1);
         assert!(r.findings.iter().any(|f| f.feature == "bpf_get_socket_uid for SchedCLS" && f.scope == "common"));
         assert!(r.findings.iter().any(|f| f.feature == "IPv6 original destination"));
-        assert!(r.findings.iter().any(|f| f.feature == "BPF JIT" && f.detail == "The kernel reports bpf_jit_enable=1."));
+        assert!(r
+            .findings
+            .iter()
+            .any(|f| f.feature == "BPF JIT" && f.detail == "The kernel reports bpf_jit_enable=1."));
         assert!(r.findings.iter().any(|f| f.feature == "local TC interface" && f.status == Warn));
         assert_eq!(p.loaded, vec![ProbeObject::Tc]);
         assert!(r.exact_object_load);
@@ -2012,8 +2164,13 @@ pub(crate) mod tests {
         assert_eq!(r.mode, KernelProbeMode::All);
         let cg = r.findings.iter().find(|f| f.feature == "cgroup path").unwrap();
         assert_eq!(cg.status, Pass);
-        assert!(cg.detail.starts_with("Using /sys/fs/cgroup/uid_0 on the cgroup v2 hierarchy mounted at /sys/fs/cgroup;"));
-        assert!(r.findings.iter().any(|f| f.feature == "cgroup local program facilities" && f.detail.starts_with("TCP use")));
+        assert!(cg
+            .detail
+            .starts_with("Using /sys/fs/cgroup/uid_0 on the cgroup v2 hierarchy mounted at /sys/fs/cgroup;"));
+        assert!(r
+            .findings
+            .iter()
+            .any(|f| f.feature == "cgroup local program facilities" && f.detail.starts_with("TCP use")));
         assert!(!r.findings.iter().any(|f| f.feature.starts_with("IPv6")));
         assert!(!r.findings.iter().any(|f| f.feature == "bpf_ktime_get_coarse_ns for CGroupSockAddr"));
         // packet rewrite alone puts the SchedCLS helpers in the shared scope
@@ -2022,7 +2179,10 @@ pub(crate) mod tests {
         assert_eq!((w.status, w.detail.as_str()), (Pass, "The interface uses supported l2 framing (ether)."));
         let rm = r.findings.iter().find(|f| f.feature == "TC interface framing rmnet0").unwrap();
         assert_eq!(rm.status, Fail);
-        assert_eq!(rm.detail, "The interface uses rawip encapsulation: shared packet_rewrite requires Ethernet framing");
+        assert_eq!(
+            rm.detail,
+            "The interface uses rawip encapsulation: shared packet_rewrite requires Ethernet framing"
+        );
         let ap = r.findings.iter().find(|f| f.feature == "interface ap0").unwrap();
         assert_eq!((ap.status, ap.reason.as_str()), (Warn, "temporarily_unavailable"));
         // configured cgroup path that is missing fails

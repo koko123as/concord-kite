@@ -31,7 +31,10 @@ pub fn detect_cgroup2_mount_entry(mountinfo: &str) -> Result<Cgroup2Mount, Strin
         }
         let root = unescape_mount_info_path(left[3]);
         let path = unescape_mount_info_path(left[4]);
-        if best.path.is_empty() || (root == "/" && best.root != "/") || (root == best.root && path.len() < best.path.len()) {
+        if best.path.is_empty()
+            || (root == "/" && best.root != "/")
+            || (root == best.root && path.len() < best.path.len())
+        {
             best = Cgroup2Mount { root, path };
         }
     }
@@ -133,14 +136,20 @@ mod tests {
         assert_eq!(detect_cgroup2_mount_entry(two_roots).unwrap().path, "/b");
         let escaped = "1 0 0:1 / /mnt/cg\\040two rw - cgroup2 c rw\n";
         assert_eq!(detect_cgroup2_mount_entry(escaped).unwrap().path, "/mnt/cg two");
-        assert_eq!(detect_cgroup2_mount_entry("41 24 0:27 / /dev/cpuctl rw - cgroup none rw\n").unwrap_err(), "cgroup2 is not mounted");
+        assert_eq!(
+            detect_cgroup2_mount_entry("41 24 0:27 / /dev/cpuctl rw - cgroup none rw\n").unwrap_err(),
+            "cgroup2 is not mounted"
+        );
     }
 
     #[test]
     fn process_path_resolution() {
         assert_eq!(task_cgroup2_path(ANDROID, "1:cpu:/\n0::/uid_0/pid_123\n").unwrap(), "/sys/fs/cgroup/uid_0/pid_123");
         assert_eq!(task_cgroup2_path(ANDROID, "0::/\n").unwrap(), "/sys/fs/cgroup");
-        assert_eq!(task_cgroup2_path(ANDROID, "1:cpu:/\n").unwrap_err(), "process is not attached to a cgroup v2 hierarchy");
+        assert_eq!(
+            task_cgroup2_path(ANDROID, "1:cpu:/\n").unwrap_err(),
+            "process is not attached to a cgroup v2 hierarchy"
+        );
 
         let nested = Cgroup2Mount { root: "/apps".into(), path: "/dev/cg2_bpf".into() };
         assert_eq!(resolve_process_cgroup2_path(&nested, "/apps/x/../y").unwrap(), "/dev/cg2_bpf/y");

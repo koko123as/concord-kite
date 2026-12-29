@@ -116,7 +116,12 @@ pub fn attributes(payload: &[u8], fixed_len: usize) -> Vec<(u16, &[u8])> {
     out
 }
 
-pub fn request_messages(msg_type: u16, flags: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> Result<Vec<NlMessage>, NlError> {
+pub fn request_messages(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+) -> Result<Vec<NlMessage>, NlError> {
     // SAFETY: plain socket(2); the fd is owned below.
     let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
     if fd < 0 {
@@ -164,7 +169,10 @@ pub fn request_messages(msg_type: u16, flags: u16, fixed: &[u8], attrs: &[(u16, 
 /// netlink `LinkList` (RTM_GETLINK dump).
 pub fn link_list() -> Result<usize, NlError> {
     let fixed = [0u8; IFINFOMSG_LEN];
-    Ok(request_messages(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[])?.iter().filter(|(t, _)| *t == RTM_NEWLINK).count())
+    Ok(request_messages(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[])?
+        .iter()
+        .filter(|(t, _)| *t == RTM_NEWLINK)
+        .count())
 }
 
 /// vishvananda/netlink `encapType`: the ARPHRD value as the link's EncapType text.

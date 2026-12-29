@@ -155,7 +155,12 @@ impl EbpfRuntimeDiagnostics {
         let n = &u.nat;
         lines.push(format!(
             "UDP relay writes: calls={} batches={} packets={} busy_drops={} too_large={} reply_rejected={}",
-            n.write_calls, n.write_batches, n.write_packets, n.send_busy_drops, n.send_too_large_drops, n.reply_rejected_drops
+            n.write_calls,
+            n.write_batches,
+            n.write_packets,
+            n.send_busy_drops,
+            n.send_too_large_drops,
+            n.reply_rejected_drops
         ));
         lines.push(format!(
             "UDP NAT: active={} created={} capacity_evictions={} queue_depth={} queue_bytes={}/{} queue_drops={} socket_release_events={} socket_release_matched={} pending_release_capacity_rejected={} redirect_admission_failures={} udp_token_admission_failures={} udp_token_reverse_failures={} udp_peer_admission_failures={} tcp_peer_admission_failures={} udp_recovery_admission_failures={}",
@@ -331,7 +336,10 @@ mod tests {
         }];
         d.local.data_plane = "cgroup".into();
         let text = d.write_text();
-        assert!(text.contains("Counters: unavailable (tc: stats map closed)\nfakeip_icmp counters: unavailable\n"), "{text}");
+        assert!(
+            text.contains("Counters: unavailable (tc: stats map closed)\nfakeip_icmp counters: unavailable\n"),
+            "{text}"
+        );
         assert!(!text.contains("tc_socket_lookup_failures=0"));
         assert!(text.contains("Cgroup UDP recovery: kernel_ringbuf_drops=unknown userspace_queue_overflows=0\n"));
     }

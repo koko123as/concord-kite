@@ -138,7 +138,12 @@ impl Insn {
 }
 
 /// BPF_PROG_LOAD; on failure the errno and the verifier log (when `with_log`).
-pub fn prog_load(prog_type: u32, expected_attach_type: u32, insns: &[Insn], with_log: bool) -> Result<OwnedFd, (i32, String)> {
+pub fn prog_load(
+    prog_type: u32,
+    expected_attach_type: u32,
+    insns: &[Insn],
+    with_log: bool,
+) -> Result<OwnedFd, (i32, String)> {
     let code: Vec<u8> = insns.iter().flat_map(|i| i.encode()).collect();
     let license = b"GPL\0";
     let mut log = vec![0u8; if with_log { 4096 } else { 0 }];
@@ -237,13 +242,20 @@ pub fn classify_prog_type_load(program: BpfProgramType, result: Result<(), i32>)
 /// cilium features/prog.go::HaveProgramHelper — EACCES / E2BIG mean the helper exists (the
 /// probe's arguments were rejected); EINVAL with an unknown-function verifier message means it
 /// does not.
-pub fn classify_helper_load(program: BpfProgramType, helper: BpfHelper, result: Result<(), (i32, String)>) -> Result<(), ProbeError> {
+pub fn classify_helper_load(
+    program: BpfProgramType,
+    helper: BpfHelper,
+    result: Result<(), (i32, String)>,
+) -> Result<(), ProbeError> {
     let what = format!("{} for program type {}", helper.as_str(), program.as_str());
     match result {
         Ok(()) => Ok(()),
         Err((libc::EACCES | libc::E2BIG, _)) => Ok(()),
         Err((libc::EINVAL, log))
-            if log.contains("invalid func ") || log.contains("unknown func ") || log.contains("cannot call") || log.contains("cannot use helper") =>
+            if log.contains("invalid func ")
+                || log.contains("unknown func ")
+                || log.contains("cannot call")
+                || log.contains("cannot use helper") =>
         {
             Err(not_supported(&what))
         }
@@ -258,7 +270,10 @@ pub fn have_map_type(map: BpfMapType) -> Result<(), ProbeError> {
 
 pub fn have_program_type(program: BpfProgramType) -> Result<(), ProbeError> {
     let (t, attach) = program_type_attr(program);
-    classify_prog_type_load(program, prog_load(t, attach, &[Insn::MOV_R0_0, Insn::EXIT], false).map(drop).map_err(|(e, _)| e))
+    classify_prog_type_load(
+        program,
+        prog_load(t, attach, &[Insn::MOV_R0_0, Insn::EXIT], false).map(drop).map_err(|(e, _)| e),
+    )
 }
 
 pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result<(), ProbeError> {
@@ -269,7 +284,8 @@ pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result
 
 /// kernel_compat.go::probeLPMTrieUpdate — a real one-entry LPM trie update.
 pub fn probe_lpm_trie_update() -> Result<(), String> {
-    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC).map_err(|e| format!("map create: {}", errno_text(e)))?;
+    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC)
+        .map_err(|e| format!("map create: {}", errno_text(e)))?;
     let mut key = [0u8; 8];
     key[..4].copy_from_slice(&32u32.to_ne_bytes());
     key[4..].copy_from_slice(&[192, 0, 2, 1]);
@@ -282,17 +298,37 @@ mod tests {
 
     #[test]
     fn classifications_follow_cilium() {
-        assert_eq!(classify_map_create(BpfMapType::SockMap, Err(libc::EINVAL)).unwrap_err().kind, ProbeErrorKind::NotSupported);
+        assert_eq!(
+            classify_map_create(BpfMapType::SockMap, Err(libc::EINVAL)).unwrap_err().kind,
+            ProbeErrorKind::NotSupported
+        );
         let e = classify_map_create(BpfMapType::LpmTrie, Err(libc::EPERM)).unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EPERM));
         assert_eq!(e.message, "map type LPMTrie: operation not permitted");
-        assert_eq!(classify_prog_type_load(BpfProgramType::SkLookup, Err(libc::E2BIG)).unwrap_err().kind, ProbeErrorKind::NotSupported);
-        assert!(classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EACCES, "R1 type=ctx".into()))).is_ok());
-        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EINVAL, "0: (85) call unknown#124\ninvalid func unknown#124\n".into())))
-            .unwrap_err();
+        assert_eq!(
+            classify_prog_type_load(BpfProgramType::SkLookup, Err(libc::E2BIG)).unwrap_err().kind,
+            ProbeErrorKind::NotSupported
+        );
+        assert!(classify_helper_load(
+            BpfProgramType::SchedCls,
+            BpfHelper::SkAssign,
+            Err((libc::EACCES, "R1 type=ctx".into()))
+        )
+        .is_ok());
+        let e = classify_helper_load(
+            BpfProgramType::SchedCls,
+            BpfHelper::SkAssign,
+            Err((libc::EINVAL, "0: (85) call unknown#124\ninvalid func unknown#124\n".into())),
+        )
+        .unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::NotSupported);
         assert_eq!(e.message, "bpf_sk_assign for program type SchedCLS: not supported");
-        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EINVAL, "something else".into()))).unwrap_err();
+        let e = classify_helper_load(
+            BpfProgramType::SchedCls,
+            BpfHelper::SkAssign,
+            Err((libc::EINVAL, "something else".into())),
+        )
+        .unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EINVAL));
     }
 

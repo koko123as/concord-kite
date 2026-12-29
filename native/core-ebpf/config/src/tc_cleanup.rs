@@ -262,9 +262,8 @@ pub fn cleanup_stale_tc_filters<S: TcCleanupSystem>(
     if interface_name.is_empty() {
         return Err("TC cleanup requires an interface name".into());
     }
-    let index = sys
-        .link_index(interface_name)
-        .map_err(|e| format!("find interface {interface_name:?}: {}", e.message))?;
+    let index =
+        sys.link_index(interface_name).map_err(|e| format!("find interface {interface_name:?}: {}", e.message))?;
     let mut report = TcCleanupReport {
         interface: interface_name.to_string(),
         interface_index: index,
@@ -277,7 +276,11 @@ pub fn cleanup_stale_tc_filters<S: TcCleanupSystem>(
         let slot = match sys.acquire_slot(&tc_interface_slot_name(index, slot_index), slot_index) {
             Ok(slot) => slot,
             Err(SlotError::Busy) => {
-                report.slots.push(TcCleanupSlotResult { index: slot_index, status: "busy".into(), error: String::new() });
+                report.slots.push(TcCleanupSlotResult {
+                    index: slot_index,
+                    status: "busy".into(),
+                    error: String::new(),
+                });
                 continue;
             }
             Err(SlotError::Other(e)) => {
@@ -308,7 +311,12 @@ pub fn cleanup_stale_tc_filters<S: TcCleanupSystem>(
 }
 
 /// tc_cleanup.go::inspectTCCleanupSlot
-fn inspect_tc_cleanup_slot<S: TcCleanupSystem>(sys: &mut S, report: &mut TcCleanupReport, link_index: i32, slot: usize) {
+fn inspect_tc_cleanup_slot<S: TcCleanupSystem>(
+    sys: &mut S,
+    report: &mut TcCleanupReport,
+    link_index: i32,
+    slot: usize,
+) {
     for parent in [HANDLE_MIN_INGRESS, HANDLE_MIN_EGRESS] {
         let direction = tc_cleanup_direction(parent);
         let filters = match sys.filter_list(link_index, parent) {
@@ -415,7 +423,11 @@ mod tests {
             for generation in 0..TC_FILTER_GENERATIONS {
                 for role in TcFilterRole::ALL {
                     let identity = tc_slot_filter(slot, generation, role);
-                    assert_eq!(tc_cleanup_identity(slot, &identity.name), Some(identity), "{slot} {generation} {role:?}");
+                    assert_eq!(
+                        tc_cleanup_identity(slot, &identity.name),
+                        Some(identity),
+                        "{slot} {generation} {role:?}"
+                    );
                 }
             }
         }
@@ -510,12 +522,22 @@ mod tests {
         let index = 9;
         let own = tc_slot_filter(0, 0, TcFilterRole::Shared);
         let other_slot = tc_slot_filter(2, 0, TcFilterRole::Shared);
-        let foreign = TcFilter { link_index: index, parent: HANDLE_MIN_INGRESS, handle: 1, info: 0, kind: "u32".into(), bpf_name: None };
+        let foreign = TcFilter {
+            link_index: index,
+            parent: HANDLE_MIN_INGRESS,
+            handle: 1,
+            info: 0,
+            kind: "u32".into(),
+            bpf_name: None,
+        };
         let gone = tc_slot_filter(0, 1, TcFilterRole::RewriteIngress);
         let make = || Fake {
             index,
             filters: [
-                (HANDLE_MIN_INGRESS, Ok(vec![bpf(index, &own), bpf(index, &other_slot), foreign.clone(), bpf(index, &gone)])),
+                (
+                    HANDLE_MIN_INGRESS,
+                    Ok(vec![bpf(index, &own), bpf(index, &other_slot), foreign.clone(), bpf(index, &gone)]),
+                ),
                 (HANDLE_MIN_EGRESS, Err(NetlinkError::new(Some(2), "no such file or directory"))),
             ]
             .into(),
@@ -575,7 +597,10 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.slot == 7 && f.reason == "acquire_slot"));
         assert!(report.findings.iter().any(|f| f.slot == 1 && f.reason == "release_slot" && f.error == "close failed"));
         assert!(report.findings.iter().any(|f| f.slot == 0 && f.reason == "list_filters" && f.direction == "ingress"));
-        assert!(report.findings.iter().any(|f| f.slot == 0 && f.reason == "delete_filter" && f.error == "device or resource busy"));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.slot == 0 && f.reason == "delete_filter" && f.error == "device or resource busy"));
         assert_eq!(tc_cleanup_report_error(&report).unwrap(), "TC cleanup could not inspect slot 7: permission denied");
 
         let mut only_findings = report.clone();

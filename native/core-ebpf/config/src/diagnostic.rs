@@ -56,13 +56,11 @@ pub fn parse_probe_report(raw: &str) -> Result<ProbeReport, String> {
     if raw.trim().is_empty() {
         return Err("concord 未返回 eBPF JSON 诊断报告".into());
     }
-    let r: ProbeReport = serde_json::from_str(raw)
-        .map_err(|e| format!("解析 concord eBPF JSON 诊断报告失败: {e}"))?;
+    let r: ProbeReport = serde_json::from_str(raw).map_err(|e| format!("解析 concord eBPF JSON 诊断报告失败: {e}"))?;
     if !matches!(r.mode.as_str(), "all" | "local" | "shared") {
         return Err(format!("concord eBPF JSON 诊断报告模式无效: {:?}", r.mode));
     }
-    if matches!(r.mode.as_str(), "all" | "local")
-        && !matches!(r.local_data_plane.as_str(), "cgroup" | "socket_assign")
+    if matches!(r.mode.as_str(), "all" | "local") && !matches!(r.local_data_plane.as_str(), "cgroup" | "socket_assign")
     {
         return Err(format!("concord eBPF JSON 诊断报告本机数据平面无效: {:?}", r.local_data_plane));
     }
@@ -149,11 +147,8 @@ pub fn format_probe_output(r: &ProbeReport, probe_err: Option<&str>) -> String {
     }
     let _ = writeln!(b, "网络协议: {}", r.network.join("/").to_uppercase());
     let _ = writeln!(b, "IPv6: {}", if r.ipv6 { "检测" } else { "不检测" });
-    let _ = writeln!(
-        b,
-        "\n检查统计: 通过 {} 项，警告 {} 项，失败 {} 项，未确认 {} 项",
-        s.pass, s.warn, s.fail, s.unknown
-    );
+    let _ =
+        writeln!(b, "\n检查统计: 通过 {} 项，警告 {} 项，失败 {} 项，未确认 {} 项", s.pass, s.warn, s.fail, s.unknown);
     for f in &r.findings {
         let status = match f.status.as_str() {
             "PASS" => continue,
@@ -261,10 +256,8 @@ impl ProbeOptions {
     ///
     /// 移植自 NetProxy src/netproxyd/internal/inbound/diagnostic.go::ProbeOptions.Args。
     pub fn args(&self) -> Vec<String> {
-        let mut args: Vec<String> = ["tools", "ebpf", "status", "--mode", self.core_mode.as_str()]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut args: Vec<String> =
+            ["tools", "ebpf", "status", "--mode", self.core_mode.as_str()].iter().map(|s| s.to_string()).collect();
         let local = self.core_mode == "all" || self.core_mode == "local";
         let shared = self.core_mode == "all" || self.core_mode == "shared";
         if local {
@@ -356,10 +349,7 @@ mod tests {
             assert_eq!(parse_probe_report(&OK.replace(from, to)).unwrap_err(), want);
         }
         let shared = OK.replace(r#""mode":"local""#, r#""mode":"shared""#);
-        assert_eq!(
-            parse_probe_report(&shared).unwrap_err(),
-            r#"concord eBPF JSON 诊断报告共享数据平面无效: """#
-        );
+        assert_eq!(parse_probe_report(&shared).unwrap_err(), r#"concord eBPF JSON 诊断报告共享数据平面无效: """#);
     }
 
     #[test]
@@ -384,7 +374,18 @@ mod tests {
         assert!(o.ipv6);
         assert_eq!(
             o.args(),
-            vec!["tools", "ebpf", "status", "--mode", "local", "--local-data-plane", "socket_assign", "--network", "tcp,udp", "--json"]
+            vec![
+                "tools",
+                "ebpf",
+                "status",
+                "--mode",
+                "local",
+                "--local-data-plane",
+                "socket_assign",
+                "--network",
+                "tcp,udp",
+                "--json"
+            ]
         );
     }
 
@@ -405,9 +406,24 @@ mod tests {
         assert_eq!(
             o.args(),
             vec![
-                "tools", "ebpf", "status", "--mode", "all", "--local-data-plane", "cgroup", "--cgroup-path",
-                "/sys/fs/cgroup/x", "--shared-data-plane", "socket_assign", "--network", "tcp", "--ipv6=false",
-                "--fakeip-icmp", "--interface", "wlan0", "--json"
+                "tools",
+                "ebpf",
+                "status",
+                "--mode",
+                "all",
+                "--local-data-plane",
+                "cgroup",
+                "--cgroup-path",
+                "/sys/fs/cgroup/x",
+                "--shared-data-plane",
+                "socket_assign",
+                "--network",
+                "tcp",
+                "--ipv6=false",
+                "--fakeip-icmp",
+                "--interface",
+                "wlan0",
+                "--json"
             ]
         );
         let o = resolve_probe_options(&cfg, "shared").unwrap();

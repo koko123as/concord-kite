@@ -69,12 +69,7 @@ impl Timestamp {
         let days = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
         let (y, m, d) = civil_from_days(days);
-        let mut s = format!(
-            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
-            rem / 3600,
-            (rem % 3600) / 60,
-            rem % 60
-        );
+        let mut s = format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60);
         if nanos != 0 {
             let frac = format!("{nanos:09}");
             s.push('.');
@@ -643,7 +638,11 @@ impl EbpfKernelRuntimeDiagnostics {
     pub fn unknown(observed_at: Timestamp, error: impl Into<String>) -> Self {
         EbpfKernelRuntimeDiagnostics {
             observed_at,
-            map_occupancy: EbpfMapOccupancyDiagnostics { status: "unknown".into(), error: error.into(), ..Default::default() },
+            map_occupancy: EbpfMapOccupancyDiagnostics {
+                status: "unknown".into(),
+                error: error.into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -660,9 +659,7 @@ pub fn attachment_has_role(attachments: &[EbpfAttachmentDiagnostics], role: &str
 
 /// diagnostics_snapshot.go::attachmentHasInterface
 pub fn attachment_has_interface(attachments: &[EbpfAttachmentDiagnostics], interface_name: &str, role: &str) -> bool {
-    attachments
-        .iter()
-        .any(|a| a.interface_name == interface_name && (a.role == role || a.role == "local+shared"))
+    attachments.iter().any(|a| a.interface_name == interface_name && (a.role == role || a.role == "local+shared"))
 }
 
 /// diagnostics_snapshot.go::deriveDiagnosticsState
@@ -1174,7 +1171,12 @@ mod tests {
 
     #[test]
     fn udp_nat_add_sums_every_field() {
-        let one = EbpfUdpNatDiagnostics { active_sessions: 1, queue_bytes: 2, udp_recovery_admission_failures: 3, ..Default::default() };
+        let one = EbpfUdpNatDiagnostics {
+            active_sessions: 1,
+            queue_bytes: 2,
+            udp_recovery_admission_failures: 3,
+            ..Default::default()
+        };
         let mut sum = one.clone();
         sum.add(&one);
         assert_eq!((sum.active_sessions, sum.queue_bytes, sum.udp_recovery_admission_failures), (2, 4, 6));

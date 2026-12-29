@@ -44,7 +44,9 @@ pub fn parse_filter(payload: &[u8]) -> Option<TcFilter> {
         attrs
             .iter()
             .find(|(t, _)| *t == TCA_OPTIONS)
-            .and_then(|(_, nested)| attributes(nested, 0).into_iter().find(|(t, _)| *t == TCA_BPF_NAME).map(|(_, d)| c_string(d)))
+            .and_then(|(_, nested)| {
+                attributes(nested, 0).into_iter().find(|(t, _)| *t == TCA_BPF_NAME).map(|(_, d)| c_string(d))
+            })
             .unwrap_or_default()
     });
     Some(TcFilter { link_index: u(4) as i32, handle: u(8), parent: u(12), info: u(16), kind, bpf_name })

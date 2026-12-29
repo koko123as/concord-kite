@@ -14,7 +14,9 @@
 //! `cleanup-tc` / `reclaim` is printed. Errors go to stderr as `[ERROR] <upstream text>` (the core
 //! binary's own spelling); argument errors are followed by the usage.
 
-use crate::kernel_probe::{write_kernel_probe_report, write_kernel_probe_report_json, KernelProbeOptions, KernelProbeReport};
+use crate::kernel_probe::{
+    write_kernel_probe_report, write_kernel_probe_report_json, KernelProbeOptions, KernelProbeReport,
+};
 use crate::tc_cleanup::{tc_cleanup_report_error, TcCleanupReport};
 use serde::Serialize;
 use std::io::Write;
@@ -61,22 +63,94 @@ struct FlagSpec {
 }
 
 const STATUS_FLAGS: &[FlagSpec] = &[
-    FlagSpec { name: "mode", kind: Kind::String, default: Some("all"), value_name: "string", usage: "Data path to inspect: all, local, or shared" },
-    FlagSpec { name: "local-data-plane", kind: Kind::String, default: None, value_name: "string", usage: "Local data plane: socket_assign or cgroup (empty uses --mode)" },
-    FlagSpec { name: "shared-data-plane", kind: Kind::String, default: None, value_name: "string", usage: "Shared data plane: socket_assign or packet_rewrite (empty uses --mode)" },
-    FlagSpec { name: "network", kind: Kind::StringSlice, default: Some("[tcp,udp]"), value_name: "strings", usage: "Protocols to inspect: tcp, udp, or tcp,udp" },
-    FlagSpec { name: "interface", kind: Kind::String, default: None, value_name: "string", usage: "Configured shared interface" },
-    FlagSpec { name: "local-interface", kind: Kind::String, default: None, value_name: "string", usage: "Interface to inspect for local TC (read-only)" },
-    FlagSpec { name: "cgroup-path", kind: Kind::String, default: None, value_name: "string", usage: "Cgroup v2 path to inspect for local cgroup (empty uses the current process cgroup)" },
-    FlagSpec { name: "ipv6", kind: Kind::Bool, default: Some("true"), value_name: "", usage: "Inspect IPv6 support for the selected data path" },
+    FlagSpec {
+        name: "mode",
+        kind: Kind::String,
+        default: Some("all"),
+        value_name: "string",
+        usage: "Data path to inspect: all, local, or shared",
+    },
+    FlagSpec {
+        name: "local-data-plane",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Local data plane: socket_assign or cgroup (empty uses --mode)",
+    },
+    FlagSpec {
+        name: "shared-data-plane",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Shared data plane: socket_assign or packet_rewrite (empty uses --mode)",
+    },
+    FlagSpec {
+        name: "network",
+        kind: Kind::StringSlice,
+        default: Some("[tcp,udp]"),
+        value_name: "strings",
+        usage: "Protocols to inspect: tcp, udp, or tcp,udp",
+    },
+    FlagSpec {
+        name: "interface",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Configured shared interface",
+    },
+    FlagSpec {
+        name: "local-interface",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Interface to inspect for local TC (read-only)",
+    },
+    FlagSpec {
+        name: "cgroup-path",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Cgroup v2 path to inspect for local cgroup (empty uses the current process cgroup)",
+    },
+    FlagSpec {
+        name: "ipv6",
+        kind: Kind::Bool,
+        default: Some("true"),
+        value_name: "",
+        usage: "Inspect IPv6 support for the selected data path",
+    },
     FlagSpec { name: "json", kind: Kind::Bool, default: None, value_name: "", usage: "Write the report as JSON" },
-    FlagSpec { name: "fakeip-icmp", kind: Kind::Bool, default: None, value_name: "", usage: "Also inspect fakeip_icmp=reply support" },
-    FlagSpec { name: "process-tracking", kind: Kind::Bool, default: None, value_name: "", usage: "Also inspect optional process tracking support" },
+    FlagSpec {
+        name: "fakeip-icmp",
+        kind: Kind::Bool,
+        default: None,
+        value_name: "",
+        usage: "Also inspect fakeip_icmp=reply support",
+    },
+    FlagSpec {
+        name: "process-tracking",
+        kind: Kind::Bool,
+        default: None,
+        value_name: "",
+        usage: "Also inspect optional process tracking support",
+    },
 ];
 
 const CLEANUP_TC_FLAGS: &[FlagSpec] = &[
-    FlagSpec { name: "interface", kind: Kind::String, default: None, value_name: "string", usage: "Interface to inspect (required)" },
-    FlagSpec { name: "apply", kind: Kind::Bool, default: None, value_name: "", usage: "Delete exact stale sing-ebpf TC filters (default: preview only)" },
+    FlagSpec {
+        name: "interface",
+        kind: Kind::String,
+        default: None,
+        value_name: "string",
+        usage: "Interface to inspect (required)",
+    },
+    FlagSpec {
+        name: "apply",
+        kind: Kind::Bool,
+        default: None,
+        value_name: "",
+        usage: "Delete exact stale sing-ebpf TC filters (default: preview only)",
+    },
 ];
 
 const RECLAIM_FLAGS: &[FlagSpec] = &[FlagSpec {
@@ -238,7 +312,8 @@ fn parse_flags(sub: &Subcommand, args: &[String]) -> Result<Parsed, String> {
     if let Some(first) = positional.first() {
         return Err(format!("unknown command {first:?} for \"{COMMAND_PATH} {}\"", sub.name));
     }
-    let missing: Vec<String> = sub.required.iter().filter(|r| values.get(r).is_none()).map(|r| format!("\"{r}\"")).collect();
+    let missing: Vec<String> =
+        sub.required.iter().filter(|r| values.get(r).is_none()).map(|r| format!("\"{r}\"")).collect();
     if !missing.is_empty() {
         return Err(format!("required flag(s) {} not set", missing.join(", ")));
     }
@@ -410,7 +485,12 @@ fn run_cleanup_tc(v: &Values, tools: &mut dyn EbpfTools, stdout: &mut dyn Write)
 }
 
 /// `concord tools ebpf <args>`: runs the subcommand and returns the exit code.
-pub fn run_ebpf_tool(args: &[String], tools: &mut dyn EbpfTools, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+pub fn run_ebpf_tool(
+    args: &[String],
+    tools: &mut dyn EbpfTools,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let Some(first) = args.first() else {
         let _ = stdout.write_all(ebpf_help().as_bytes());
         return 0;
@@ -581,10 +661,9 @@ mod tests {
         assert_eq!(o.network, vec!["tcp".to_string()]);
         assert!(!o.enable_ipv6 && o.icmp_echo_reply && o.need_process_tracking && o.verify_object_load);
         // the JSON is what concordd's parser accepts
-        let parsed = crate::diagnostic::parse_probe_report(&out.replace(
-            "\"mode\": \"local\",",
-            "\"mode\": \"local\",\n  \"local_data_plane\": \"cgroup\",",
-        ));
+        let parsed = crate::diagnostic::parse_probe_report(
+            &out.replace("\"mode\": \"local\",", "\"mode\": \"local\",\n  \"local_data_plane\": \"cgroup\","),
+        );
         assert!(parsed.is_ok(), "{parsed:?}");
     }
 
@@ -600,7 +679,13 @@ mod tests {
     #[test]
     fn status_required_issue_exits_1_after_the_report() {
         let mut report = passing_report();
-        report.add(KernelProbeStatus::Fail, "local", KernelProbeImportance::Required, "cgroup hooks", "permission denied");
+        report.add(
+            KernelProbeStatus::Fail,
+            "local",
+            KernelProbeImportance::Required,
+            "cgroup hooks",
+            "permission denied",
+        );
         report.add(KernelProbeStatus::Unknown, "local", KernelProbeImportance::Required, "x", "y");
         let mut t = Fake { report, ..Default::default() };
         let (code, out, err) = run(&["status", "--json"], &mut t);
@@ -627,7 +712,10 @@ mod tests {
             (&["status", "--bogus"][..], "unknown flag: --bogus"),
             (&["status", "--mode"][..], "flag needs an argument: --mode"),
             (&["status", "--ipv6", "false"][..], "unknown command \"false\" for \"concord tools ebpf status\""),
-            (&["status", "--json=maybe"][..], "invalid argument \"maybe\" for \"--json\" flag: strconv.ParseBool: parsing \"maybe\": invalid syntax"),
+            (
+                &["status", "--json=maybe"][..],
+                "invalid argument \"maybe\" for \"--json\" flag: strconv.ParseBool: parsing \"maybe\": invalid syntax",
+            ),
             (&["status", "-mode"][..], "unknown shorthand flag: 'm' in -mode"),
             (&["cleanup-tc"][..], "required flag(s) \"interface\" not set"),
             (&["reclaim", "--", "x"][..], "unknown command \"x\" for \"concord tools ebpf reclaim\""),
@@ -652,10 +740,18 @@ mod tests {
         assert!(out.contains("  status      Inspect eBPF inbound kernel support\n"));
         let (code, out, _) = run(&["status", "-h"], &mut t);
         assert_eq!(code, 0);
-        assert!(out.starts_with("Inspect eBPF inbound kernel support\n\nUsage:\n  concord tools ebpf status [flags]\n\nFlags:\n"));
-        assert!(out.contains("      --mode string                Data path to inspect: all, local, or shared (default \"all\")\n"));
-        assert!(out.contains("      --network strings            Protocols to inspect: tcp, udp, or tcp,udp (default [tcp,udp])\n"));
-        assert!(out.contains("      --ipv6                       Inspect IPv6 support for the selected data path (default true)\n"));
+        assert!(out.starts_with(
+            "Inspect eBPF inbound kernel support\n\nUsage:\n  concord tools ebpf status [flags]\n\nFlags:\n"
+        ));
+        assert!(out.contains(
+            "      --mode string                Data path to inspect: all, local, or shared (default \"all\")\n"
+        ));
+        assert!(out.contains(
+            "      --network strings            Protocols to inspect: tcp, udp, or tcp,udp (default [tcp,udp])\n"
+        ));
+        assert!(out.contains(
+            "      --ipv6                       Inspect IPv6 support for the selected data path (default true)\n"
+        ));
         assert!(out.contains("  -h, --help                       help for status\n"));
         let (code, out, _) = run(&["cleanup-tc", "--help"], &mut t);
         assert_eq!(code, 0);

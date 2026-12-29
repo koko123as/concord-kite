@@ -275,7 +275,11 @@ pub fn inbound_start_event(d: &EbpfRuntimeDiagnostics) -> String {
     let active: Vec<AttachmentLogSummary> = d
         .attachments
         .iter()
-        .map(|a| AttachmentLogSummary { interface: a.interface_name.clone(), role: a.role.clone(), mechanism: a.mechanism.clone() })
+        .map(|a| AttachmentLogSummary {
+            interface: a.interface_name.clone(),
+            role: a.role.clone(),
+            mechanism: a.mechanism.clone(),
+        })
         .collect();
     let fakeip_icmp = if d.fakeip_icmp_reply {
         let covered: Vec<String> = d
@@ -306,7 +310,6 @@ pub fn inbound_start_event(d: &EbpfRuntimeDiagnostics) -> String {
     ebpf_structured_event("inbound_start", fields)
 }
 
-
 /// The level an event is logged at (the `eBPF ` prefix and the logger are the caller's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventLevel {
@@ -332,7 +335,10 @@ pub fn attachment_equal(a: &EbpfAttachmentDiagnostics, b: &EbpfAttachmentDiagnos
 }
 
 /// `slices.EqualFunc(previous, current, AttachmentInfo.Equal)`; a nil and an empty list are equal.
-pub fn attachments_equal(previous: Option<&[EbpfAttachmentDiagnostics]>, current: Option<&[EbpfAttachmentDiagnostics]>) -> bool {
+pub fn attachments_equal(
+    previous: Option<&[EbpfAttachmentDiagnostics]>,
+    current: Option<&[EbpfAttachmentDiagnostics]>,
+) -> bool {
     let (p, c) = (previous.unwrap_or(&[]), current.unwrap_or(&[]));
     p.len() == c.len() && p.iter().zip(c).all(|(a, b)| attachment_equal(a, b))
 }
@@ -391,7 +397,10 @@ pub fn shared_attachments_changed_event(
     if attachments_equal(previous, current) {
         return None;
     }
-    Some(ebpf_structured_event("shared_attachments_changed", fields_of([("previous", field(&previous)), ("current", field(&current))])))
+    Some(ebpf_structured_event(
+        "shared_attachments_changed",
+        fields_of([("previous", field(&previous)), ("current", field(&current))]),
+    ))
 }
 
 /// interface_reconcile.go::reconcileInterfaces — the `tc_network_restored` event (Info), logged
@@ -615,7 +624,10 @@ mod tests {
             ..Default::default()
         }];
         let message = inbound_start_event(&d);
-        assert!(message.contains(r#""active_attachments":[{"interface":"eth0","role":"local","mechanism":"tcx"}]"#), "{message}");
+        assert!(
+            message.contains(r#""active_attachments":[{"interface":"eth0","role":"local","mechanism":"tcx"}]"#),
+            "{message}"
+        );
         assert!(message.contains(r#""fakeip_icmp":"eth0(local)""#), "{message}");
         d.fakeip_icmp_reply = false;
         assert!(inbound_start_event(&d).contains(r#""fakeip_icmp":"off""#));

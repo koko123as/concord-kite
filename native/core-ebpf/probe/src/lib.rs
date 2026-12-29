@@ -126,7 +126,10 @@ pub fn raise_memlock_limit() -> Result<(), ProbeError> {
     // SAFETY: getrlimit fills the struct.
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut r) } != 0 {
         let e = last_errno();
-        return Err(ProbeError::errno(unlimited, format!("{} | read memlock limit: {}", unlimited_err.message, bpf::errno_text(e))));
+        return Err(ProbeError::errno(
+            unlimited,
+            format!("{} | read memlock limit: {}", unlimited_err.message, bpf::errno_text(e)),
+        ));
     }
     if r.rlim_cur < r.rlim_max {
         if let Err(e) = setrlimit_memlock(r.rlim_max, r.rlim_max) {
@@ -173,7 +176,9 @@ pub fn detect_lpm_trie_kernel_safety(release: Option<&str>, btf: Option<&[u8]>) 
     if !known_unsafe_lpm_trie_release(release) {
         return (release.to_string(), false);
     }
-    let fixed = btf.is_some_and(|data| data.windows(LPM_TRIE_FLEXIBLE_KEY_FIX.len()).any(|w| w == LPM_TRIE_FLEXIBLE_KEY_FIX.as_bytes()));
+    let fixed = btf.is_some_and(|data| {
+        data.windows(LPM_TRIE_FLEXIBLE_KEY_FIX.len()).any(|w| w == LPM_TRIE_FLEXIBLE_KEY_FIX.as_bytes())
+    });
     (release.to_string(), !fixed)
 }
 
@@ -230,7 +235,13 @@ pub fn probe_socket_option(probe: SocketOptionProbe) -> Result<(), ProbeError> {
     let one: libc::c_int = 1;
     // SAFETY: one outlives the call.
     let r = unsafe {
-        libc::setsockopt(fd, level, option, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t)
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
     };
     let err = (r != 0).then(last_errno);
     // SAFETY: fd is ours.
@@ -341,18 +352,25 @@ mod tests {
     #[test]
     fn lpm_trie_safety_fails_closed_without_btf_evidence() {
         assert_eq!(detect_lpm_trie_kernel_safety(Some("6.6.30\n"), None), ("6.6.30".into(), true));
-        assert_eq!(detect_lpm_trie_kernel_safety(Some("6.6.30"), Some(b"xx bpf_lpm_trie_key_u8 yy")), ("6.6.30".into(), false));
+        assert_eq!(
+            detect_lpm_trie_kernel_safety(Some("6.6.30"), Some(b"xx bpf_lpm_trie_key_u8 yy")),
+            ("6.6.30".into(), false)
+        );
         assert_eq!(detect_lpm_trie_kernel_safety(Some("6.6.30"), Some(b"bpf_lpm_trie_key")), ("6.6.30".into(), true));
         assert_eq!(detect_lpm_trie_kernel_safety(Some("6.1.0"), None), ("6.1.0".into(), false));
         assert_eq!(detect_lpm_trie_kernel_safety(None, None), (String::new(), false));
 
-        let refused = check_lpm_trie_policy_compatibility("policy", 1, ("6.6.30".into(), true), || panic!("must not probe"));
+        let refused =
+            check_lpm_trie_policy_compatibility("policy", 1, ("6.6.30".into(), true), || panic!("must not probe"));
         assert_eq!(
             refused.unwrap_err(),
             "refusing to update policy LPM trie on kernel 6.6.30: this release may panic under the Linux LPM trie UBSAN defect; update to 6.6.47 or a kernel containing bpf_lpm_trie_key_u8"
         );
         assert_eq!(
-            check_lpm_trie_policy_compatibility("policy", 1, ("6.1.0".into(), false), || Err("update: operation not permitted".into())).unwrap_err(),
+            check_lpm_trie_policy_compatibility("policy", 1, ("6.1.0".into(), false), || Err(
+                "update: operation not permitted".into()
+            ))
+            .unwrap_err(),
             "probe policy LPM trie update: update: operation not permitted"
         );
         assert!(check_lpm_trie_policy_compatibility("policy", 0, ("6.6.30".into(), true), || panic!()).is_ok());
@@ -360,8 +378,14 @@ mod tests {
 
     #[test]
     fn socket_option_arguments() {
-        assert_eq!(socket_option_args(SocketOptionProbe::Ipv4TransparentTcp), (libc::AF_INET, libc::SOCK_STREAM, 0, 19));
-        assert_eq!(socket_option_args(SocketOptionProbe::Ipv6OriginalDestination), (libc::AF_INET6, libc::SOCK_DGRAM, 41, 74));
+        assert_eq!(
+            socket_option_args(SocketOptionProbe::Ipv4TransparentTcp),
+            (libc::AF_INET, libc::SOCK_STREAM, 0, 19)
+        );
+        assert_eq!(
+            socket_option_args(SocketOptionProbe::Ipv6OriginalDestination),
+            (libc::AF_INET6, libc::SOCK_DGRAM, 41, 74)
+        );
         assert_eq!(socket_option_args(SocketOptionProbe::Ipv6PacketInfo), (libc::AF_INET6, libc::SOCK_DGRAM, 41, 49));
     }
 
