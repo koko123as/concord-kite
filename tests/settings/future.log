@@ -43,5 +43,5 @@ GEO_AUTO_UPDATE added
 GEO_UPDATE_HOURS added
 UPDATE_VIA_CORE added
 REV_KEEP added
-schema 9 -> 4
+schema 9 -> 5
 rc=0

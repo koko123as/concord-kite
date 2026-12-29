@@ -394,6 +394,12 @@ esac
             "{\"enabled\":true,\"active\":false,\"gateOk\":false,\"reason\":\"第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":2,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\"}\n",
         );
         a.get(&mut c, "status-cn-direct", &q("a=status"));
+        // loose mode (EBPF_DIRECT_CN=2): mode and the overridden rules (warnings) pass through
+        write(
+            &cn,
+            "{\"enabled\":true,\"mode\":\"loose\",\"active\":true,\"gateOk\":false,\"reason\":\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":1,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\",\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连\"]}\n",
+        );
+        a.get(&mut c, "status-cn-loose", &q("a=status"));
         write(&cn, "not json\n");
         a.get(&mut c, "status", &q("a=status"));
         rm(&cn);
@@ -470,10 +476,18 @@ esac
     a.post(&mut c, "settings-subdns", &q("a=settings"), "SUB_DNS=1");
     c.has(&calls, "service apply", "settings: SUB_DNS change applies the profile");
     if daemon {
-        // EBPF_DIRECT_CN (schema 4): 0 / 1 only; a change re-generates the profile (regen), since
-        // direct-cn lives in its ebpf: section
-        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=2");
-        c.not(&ini, "^EBPF_DIRECT_CN=\"2\"", "settings: bad EBPF_DIRECT_CN not written");
+        // EBPF_DIRECT_CN (schema 5): 0 off / 1 strict / 2 loose; a change re-generates the profile
+        // (regen), since direct-cn lives in its ebpf: section
+        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=3");
+        c.not(&ini, "^EBPF_DIRECT_CN=\"3\"", "settings: bad EBPF_DIRECT_CN not written");
+        write(&calls, "");
+        a.post(&mut c, "settings-direct-cn-loose", &q("a=settings"), "EBPF_DIRECT_CN=2");
+        c.check(
+            has(&ini, "^EBPF_DIRECT_CN=\"2\"$"),
+            "settings: EBPF_DIRECT_CN=2 (loose) written",
+            "settings: EBPF_DIRECT_CN=2 not written",
+        );
+        c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN loose re-generates the profile");
         write(&calls, "");
         a.post(&mut c, "settings-direct-cn", &q("a=settings"), "EBPF_DIRECT_CN=1");
         c.check(

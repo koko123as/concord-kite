@@ -429,6 +429,27 @@ fn step_3(text: &mut String, log: &mut Vec<String>) {
     });
 }
 
+/// migration to schema 5 (r3-1): EBPF_DIRECT_CN goes from a bool (0 / 1) to 0 off / 1 strict /
+/// 2 loose. 0 and 1 mean what they meant; any other value the old generator took as off (it only
+/// checked for "1") becomes 0, so the switch does what it did before. The comment above it is
+/// the old one until the user edits it; the panel and `settings list` show the new meaning.
+fn step_5(text: &mut String, log: &mut Vec<String>) {
+    let val = |l: &str| -> Option<String> {
+        let v = l.strip_prefix("EBPF_DIRECT_CN=")?.trim();
+        Some(v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v).trim().to_string())
+    };
+    let cur = text.split_terminator('\n').find_map(|l| val(l.trim_end_matches('\r')));
+    match cur.as_deref() {
+        None | Some("0") | Some("2") => {}
+        Some("1") => log.push("EBPF_DIRECT_CN=1 kept (1 = strict; 2 = loose is new)".into()),
+        Some(v) => {
+            let v = v.to_string();
+            *text = replace_lines(text, |l| val(l.trim_end_matches('\r')).map(|_| "EBPF_DIRECT_CN=0".to_string()));
+            log.push(format!("EBPF_DIRECT_CN {v:?} -> 0 (it was off; 0 off, 1 strict, 2 loose)"));
+        }
+    }
+}
+
 /// `settings migrate FILE`: bring an installed settings.ini to the current schema (the steps newer
 /// than its SETTINGS_SCHEMA, then the keys it lacks with the comments above them in the
 /// definition); a value the user set is never touched. One log line per change.
@@ -449,6 +470,7 @@ pub fn migrate_text(def: &str, text: &str) -> (String, Vec<String>) {
         match s {
             2 => step_2(&mut t, &mut log),
             3 => step_3(&mut t, &mut log),
+            5 => step_5(&mut t, &mut log),
             _ => {}
         }
         s += 1;
@@ -609,6 +631,51 @@ mod tests {
         assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\n")), FAKE6_DOC);
         assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\nFAKE6=\"fd99::9\"\n")), "fd99::9");
         assert_eq!(fake6_configured(&Ini::parse("FAKE6=2408::1\n")), FAKE6_ULA);
+    }
+
+    #[test]
+    fn direct_cn_setting_is_three_way() {
+        let d = Def::get();
+        let k = d.key("EBPF_DIRECT_CN").unwrap();
+        assert!(k.edit && k.regen && k.default == "0");
+        assert_eq!(k.kind, Kind::Enum(vec!["0".into(), "1".into(), "2".into()]));
+        for ok in ["0", "1", "2"] {
+            assert!(d.validate(k, ok).is_ok(), "{ok}");
+        }
+        assert_eq!(d.validate(k, "3").unwrap_err(), "EBPF_DIRECT_CN 只能是 0 或 1 或 2");
+        assert!(d.validate(k, "true").is_err());
+        assert!(d.schema >= 5);
+    }
+
+    #[test]
+    fn schema_5_keeps_the_direct_cn_value() {
+        let def = DEF;
+        let m = |t: &str| migrate_text(def, t);
+        // 0 / 1 (the old bool) and 2 stay as the user set them
+        for (v, line) in [
+            ("0", "EBPF_DIRECT_CN=0"),
+            ("1", "EBPF_DIRECT_CN=1"),
+            ("\"1\"", "EBPF_DIRECT_CN=\"1\""),
+            ("2", "EBPF_DIRECT_CN=2"),
+        ] {
+            let (t, log) = m(&format!("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN={v}\n"));
+            assert!(t.lines().any(|l| l == line), "{v}: {t}");
+            assert_eq!(t.lines().filter(|l| l.starts_with("EBPF_DIRECT_CN=")).count(), 1, "{t}");
+            assert!(log.iter().any(|l| l == "schema 4 -> 5"), "{log:?}");
+            assert_eq!(log.iter().any(|l| l.contains("kept (1 = strict")), v.contains('1'), "{v}: {log:?}");
+        }
+        // a value the old generator read as off becomes 0
+        let (t, log) = m("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=\"true\"\n");
+        assert!(t.lines().any(|l| l == "EBPF_DIRECT_CN=0"), "{t}");
+        assert!(log.iter().any(|l| l.starts_with("EBPF_DIRECT_CN \"true\" -> 0")), "{log:?}");
+        // a schema 3 file without the key gets the default, nothing else
+        let (t, log) = m("SETTINGS_SCHEMA=3\n");
+        assert!(t.lines().any(|l| l == "EBPF_DIRECT_CN=0"), "{t}");
+        assert!(!log.iter().any(|l| l.contains("kept") || l.contains("-> 0")), "{log:?}");
+        // already at schema 5: the step does not run again
+        let (t2, log2) = m(&t);
+        assert_eq!(t2, t);
+        assert!(log2.is_empty(), "{log2:?}");
     }
 
     #[test]

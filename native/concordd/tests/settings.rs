@@ -131,13 +131,32 @@ fn settings() {
     c.has(&old, "^EBPF_DIRECT_CN=0$", "migrate: EBPF_DIRECT_CN added off");
     c.has(&old, "GEOIP,CN,DIRECT before any rule", "migrate: EBPF_DIRECT_CN comes with its comment");
     c.check(schema.parse::<u32>().unwrap_or(0) >= 4, "schema 4+ (EBPF_DIRECT_CN)", format!("schema {schema}"));
+    // schema 5 (r3-1): EBPF_DIRECT_CN is 0 off / 1 strict / 2 loose; an installed 1 stays 1, a
+    // value the old generator read as off becomes 0, and the new comment explains the three modes
+    c.check(
+        schema.parse::<u32>().unwrap_or(0) >= 5,
+        "schema 5+ (EBPF_DIRECT_CN three-way)",
+        format!("schema {schema}"),
+    );
+    c.has(&ini, "2 = loose", "settings.ini: EBPF_DIRECT_CN comment names loose mode");
+    let cn = t.join("cn.ini");
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=1\n");
+    let cn_log = s(&["migrate", cn.to_str().unwrap()]).out;
+    c.has(&cn, "^EBPF_DIRECT_CN=1$", "migrate 4 -> 5: EBPF_DIRECT_CN=1 (strict) kept");
+    c.check(cn_log.contains("EBPF_DIRECT_CN=1 kept"), "migrate 4 -> 5: says 1 is strict now", &cn_log);
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=2\n");
+    s(&["migrate", cn.to_str().unwrap()]);
+    c.has(&cn, "^EBPF_DIRECT_CN=2$", "migrate 4 -> 5: EBPF_DIRECT_CN=2 kept");
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=yes\n");
+    s(&["migrate", cn.to_str().unwrap()]);
+    c.has(&cn, "^EBPF_DIRECT_CN=0$", "migrate 4 -> 5: an off value the old switch ignored becomes 0");
     let v3 = t.join("v3.ini");
     write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
     let log7 = t.join("log7");
     write(&log7, s(&["migrate", v3.to_str().unwrap()]).out);
     c.has(&v3, "^EBPF_DIRECT_CN=1$", "migrate 3->4: user's EBPF_DIRECT_CN kept");
     c.check(count(&v3, "^EBPF_DIRECT_CN=") == 1, "migrate 3->4: no second EBPF_DIRECT_CN line", "twice");
-    c.has(&log7, "^schema 3 -> 4$", "migrate 3->4: schema step logged");
+    c.has(&log7, "^schema 3 -> [4-9]$", "migrate 3->4: schema step logged");
     c.not(&log7, "EBPF_DIRECT_CN added", "migrate 3->4: nothing added for a key already there");
     let v3b = t.join("v3b.ini");
     write(&v3b, "SETTINGS_SCHEMA=3\n");
