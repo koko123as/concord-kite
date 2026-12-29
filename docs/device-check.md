@@ -1,0 +1,349 @@
+# 真机验证清单（handoff 第六节第 6 条）：可执行的 adb / su 命令
+
+> 2026-12-30 起草（对照代理，未在真机上跑过；所有「期望」都是推断，跑完把实际结果填进 §9 的记录表）。
+> 对应 6 项：① SELinux 是否允许 `unshare(CLONE_NEWNET)` 与建 veth / netkit；② netd 占用 cgroup 钩子；③ `kill -9` 后重启回收；
+> ④ 切网与热点开关后 TCP/UDP；⑤ 多用户 / 工作资料 uid；⑥ DNS 三种模式抓包；⑦ 首次升级清理 r9 遗留。
+>
+> 前提：
+> - 一台已 root 的 arm64 Android（Magisk / KernelSU / APatch 任一），USB 调试已开，`adb devices` 可见；主机有 bash 与 `adb`。
+> - 第 ①②⑦ 项可在**任何版本**的模块上跑（只读 / 只建临时网卡）；第 ③④⑤⑥ 项要求装的是 eBPF 数据面已接入核心的构建
+>   （`docs/next-gaps/03-b1bcd-wiring-checklist.md` 第 4 节第 3 步之后），否则 `concord tools ebpf status --json` 不存在、没有 TC 挂载可查。
+> - 可选工具（Android 不自带，按需推到 `/data/local/tmp`，静态 arm64）：`tcpdump`（第 ⑥ 项必需）、`bpftool`（第 ② 项更精确）。
+>   busybox 用 root 管理器自带的：Magisk `/data/adb/magisk/busybox`，KernelSU `/data/adb/ksu/bin/busybox`，APatch `/data/adb/ap/bin/busybox`。
+> - 路径与端口照模块现状（确认，读 `native/concordd/src/{paths,settings,web,gen}.rs`）：数据目录 `/data/adb/concord`，核心
+>   `/data/adb/concord/bin/concord`，宿主 `/data/adb/concord/bin/concordd`，设置 `/data/adb/concord/settings.ini`，控制器
+>   `127.0.0.1:${CONTROLLER_PORT:-9090}`，密钥 `/data/adb/concord/token` 首行，面板 `WEB_PORT` 默认 9091，核心日志 `run/concord.log`，
+>   服务日志 `run/service.log`，模块目录 `/data/adb/modules/concord_tproxy`。
+> - 硬规则提醒：本清单里的 `ip` / `tc` / `iptables` 命令只用于**人工检查**，不得写进模块（设备 Shell 只有 4 个入口脚本、concordd 不执行 ip/iptables/tc）。
+
+## 0. 主机侧辅助函数（先在主机 bash 里粘贴）
+
+```bash
+LOG=ck-device-check-$(date +%Y%m%d-%H%M%S).log
+# 把 here-doc 当作 root 脚本在手机上跑，输出同时记到 $LOG
+dev() {
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp"
+  adb push "$tmp" /data/local/tmp/ck-step.sh >/dev/null && rm -f "$tmp"
+  echo "===== $(date '+%F %T') $1" | tee -a "$LOG"
+  adb shell su -c 'sh /data/local/tmp/ck-step.sh' 2>&1 | tee -a "$LOG"
+}
+```
+
+手机侧公共变量（每段脚本开头都 source 一次）：
+
+```bash
+dev "common vars" <<'EOF'
+cat > /data/local/tmp/ck-env.sh <<'ENV'
+C=/data/adb/concord
+CORE=$C/bin/concord
+CDD=$C/bin/concordd
+INI=$C/settings.ini
+CTRL=$(sed -n 's/^CONTROLLER_PORT="\{0,1\}\([0-9]*\).*/\1/p' $INI); CTRL=${CTRL:-9090}
+TOKEN=$(head -n1 $C/token 2>/dev/null)
+for b in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do [ -x $b ] && BB=$b && break; done
+CURL=$C/bin/curl; [ -x $CURL ] || CURL=curl
+api() { $CURL -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$CTRL$1"; }
+defif() { ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p'; }
+# 第 4 节用：数据面在内核与路由里留下的一切
+snap() {
+  IF=$(defif); echo "## tc $IF";      tc filter show dev $IF ingress 2>&1; tc filter show dev $IF egress 2>&1
+  for i in concord6 $(sed -n 's/^EBPF_SHARED_INTERFACE="\{0,1\}\([^"]*\).*/\1/p' $INI); do
+    echo "## tc $i"; tc filter show dev $i ingress 2>&1; tc filter show dev $i egress 2>&1; done
+  echo "## links";  ip -o link | grep -Ei 'veth|netkit|concord|sb_' 
+  echo "## rules";  ip rule; ip -6 rule
+  echo "## routes"; ip route show table all | grep -vE ' table (local|main) ' | head -n 40
+  ip -6 route show table all | grep -vE ' table (local|main) ' | head -n 40
+  echo "## bpffs";  ls -R /sys/fs/bpf 2>/dev/null | grep -Ei 'concord|kite|sb_' | head -n 40
+  echo "## route_localnet"; for f in /proc/sys/net/ipv4/conf/*/route_localnet; do v=$(cat $f); [ "$v" != 0 ] && echo "$f=$v"; done
+}
+ENV
+. /data/local/tmp/ck-env.sh; echo "CTRL=$CTRL BB=$BB CURL=$CURL defif=$(defif)"
+EOF
+```
+
+## 1. 环境采集（每台机先跑一次，结果贴进记录表）
+
+```bash
+dev "env" <<'EOF'
+. /data/local/tmp/ck-env.sh
+getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk
+getprop ro.build.version.security_patch; uname -a
+echo "selinux=$(getenforce)  su-context=$(cat /proc/self/attr/current)"
+magisk -v 2>/dev/null; ksud -V 2>/dev/null; apd -V 2>/dev/null
+cat /data/adb/modules/concord_tproxy/module.prop 2>/dev/null | grep -E '^(version|versionCode)='
+$CDD version 2>/dev/null; cat $C/bin/concord.tag 2>/dev/null
+grep -E ' (cgroup2|bpf) ' /proc/mounts
+ls -l /sys/kernel/btf/vmlinux 2>&1
+[ -r /proc/config.gz ] && zcat /proc/config.gz | grep -E '^CONFIG_(BPF_SYSCALL|BPF_JIT|CGROUP_BPF|NET_CLS_BPF|NET_ACT_BPF|NET_SCH_INGRESS|VETH|NETKIT|NET_NS|BPF_EVENTS|DEBUG_INFO_BTF|BPF_LSM)='
+pid=$(pidof concord); [ -n "$pid" ] && echo "core pid=$pid context=$(cat /proc/$pid/attr/current) uid=$(stat -c %u /proc/$pid)"
+[ -x $CORE ] && $CORE tools ebpf status --json 2>&1 | head -c 4000; echo
+EOF
+```
+
+## 2. 第 ① 项：SELinux 下 `unshare(CLONE_NEWNET)`、veth、netkit
+
+socket_assign 依赖它们（`config/src/kernel_probe.rs` 第 764 行文案：需要 `CONFIG_NET_NS`、`CONFIG_VETH`、unshare/setns 的
+`CAP_SYS_ADMIN`、veth/路由的 `CAP_NET_ADMIN`，启动时验证，确认）。在 su 的上下文里跑；若第 1 节显示核心进程上下文与 su 上下文不同，
+第 2.4 步用核心的上下文复测。
+
+```bash
+dev "unshare/veth/netkit" <<'EOF'
+. /data/local/tmp/ck-env.sh
+dmesg -c >/dev/null 2>&1   # 清空，便于只看本次的 avc
+echo "--- 2.1 unshare -n"
+unshare -n sh -c 'echo inside-netns; ip -o link' ; echo "rc=$?"
+echo "--- 2.2 veth in init netns"
+ip link add ck_v0 type veth peer name ck_v1; echo "rc=$?"
+ip -o link show ck_v0; ip link del ck_v0 2>/dev/null
+echo "--- 2.3 veth peer moved into a new netns (what the TC delivery path does)"
+unshare -n sleep 20 & P=$!; sleep 1
+ip link add ck_v0 type veth peer name ck_v1 && ip link set ck_v1 netns $P; echo "move rc=$?"
+nsenter -t $P -n ip -o link; echo "nsenter rc=$?"
+ip link del ck_v0 2>/dev/null; kill $P 2>/dev/null
+echo "--- 2.4 netkit (kernel >= 6.7 and an iproute2 that knows it)"
+ip link add ck_nk0 type netkit 2>&1; echo "rc=$?"; ip link del ck_nk0 2>/dev/null
+echo "--- avc denials"
+dmesg | grep -i 'avc: *denied' | tail -n 30
+logcat -d -b all 2>/dev/null | grep -i 'avc: *denied' | grep -Ei 'unshare|netns|veth|netkit|sys_admin|net_admin|bpf' | tail -n 30
+EOF
+```
+
+期望（推断）：2.1 只看到 `lo`；2.2 / 2.3 rc=0，nsenter 里看到 `ck_v1`；2.4 在 6.1 / 6.6 GKI 上报 `Unknown device type` 或 `Operation not supported`
+（netkit 不是必需，`kernel_probe.rs` 写明「no netkit, redirect_peer or TCX requirement」）；avc 为空。任一 rc≠0 或出现 avc，记录完整报错与 avc 行。
+核心上下文复测（若与 su 不同）：`runcon <核心上下文> unshare -n true`（`runcon` 可能被策略拒绝，拒绝本身也要记录）。
+
+## 3. 第 ② 项：netd 占用的 cgroup 钩子
+
+```bash
+dev "netd cgroup hooks" <<'EOF'
+. /data/local/tmp/ck-env.sh
+CG=$(sed -n 's/^[^ ]* \([^ ]*\) cgroup2 .*/\1/p' /proc/mounts | head -n1); echo "cgroup2 root=$CG"
+ls /sys/fs/bpf | head -n 50
+ls /sys/fs/bpf/netd_shared 2>/dev/null | grep -E '^prog_' | head -n 40
+ls /sys/fs/bpf 2>/dev/null | grep -E '^prog_netd' | head -n 40
+BT=/data/local/tmp/bpftool
+if [ -x $BT ]; then
+  $BT cgroup show "$CG"          # attach type / flags (multi | override) / prog name
+  $BT cgroup tree "$CG" | head -n 80
+  $BT prog show | grep -E 'cgroup_(skb|sock|sock_addr|sockopt)' | head -n 60
+else
+  echo "no bpftool: rely on 'concord tools ebpf status --json' below"
+fi
+[ -x $CORE ] && $CORE tools ebpf status --json --local-data-plane cgroup 2>&1 | head -c 6000; echo
+dumpsys netd 2>/dev/null | head -n 40
+EOF
+```
+
+记录：根 cgroup 上已挂哪些附着类型（`ingress`、`egress`、`sock_create`、`connect4/6`、`sendmsg4/6`、`getsockopt` 等）、各自是 `multi` 还是独占；
+本模块 local cgroup 数据面与 self-bypass 用到的附着点是否与之冲突（sing-ebpf `internal/core/cgroup_netd.go` 的替换 / 共存路径即为此准备；03 文档 c.3）。
+期望（推断）：Android 12+ 的 netd 在根 cgroup 挂 `cgroup_skb` ingress/egress 与 `cgroup_sock` create，多为 `multi`。
+
+## 4. 第 ③ 项：`kill -9` 后重启的回收
+
+先记基线，再分别对核心与 concordd 做 `kill -9`，比较残留与重启后的重复挂载。
+
+```bash
+dev "kill -9 baseline" <<'EOF'
+. /data/local/tmp/ck-env.sh
+IF=$(defif); echo "default if=$IF"
+snap > /data/local/tmp/ck-before.txt 2>&1; cat /data/local/tmp/ck-before.txt
+EOF
+
+dev "kill -9 core" <<'EOF'
+. /data/local/tmp/ck-env.sh
+kill -9 $(pidof concord); sleep 2
+echo "--- right after kill (what the kernel keeps)"; pidof concord || echo "core gone"
+IF=$(defif); tc filter show dev $IF egress 2>&1 | head -n 20
+sleep 20
+echo "--- after supervisor restart"; echo "pids: $(pidof concord concordd)"; tail -n 40 $C/run/concord.log
+tail -n 20 $C/run/service.log
+EOF
+```
+
+重启完成后取第二份快照并比较：
+
+```bash
+dev "kill -9 compare" <<'EOF'
+. /data/local/tmp/ck-env.sh
+snap > /data/local/tmp/ck-after.txt 2>&1
+diff /data/local/tmp/ck-before.txt /data/local/tmp/ck-after.txt && echo "IDENTICAL"
+IF=$(defif); [ -x $CORE ] && $CORE tools ebpf cleanup-tc --interface $IF 2>&1   # 不带 --apply：只列出陈旧过滤器
+[ -x $CORE ] && $CORE tools ebpf reclaim 2>&1 | head -n 40   # 会真的回收陈旧资源，所以放在 diff 之后；输出应为空
+$CURL -sS -o /dev/null -w 'tcp %{http_code} %{time_total}s\n' https://www.gstatic.com/generate_204
+EOF
+```
+
+再对宿主做一次：`adb shell su -c 'kill -9 $(pidof concordd)'`，等 `service.sh` 不会自动重拉时用 `adb shell su -c '/data/adb/concord/bin/concordd boot &'`
+（或面板 / action 按钮启动），然后重复 baseline 比较。期望（推断）：核心被杀后 TC 过滤器、bpffs 无 pin 的 map 随进程消失或在重启的
+`initialize`（`ReclaimRedirectRoutes`、`ReclaimSharedRewriteLocalnet`、`closeTCDataPlane`）里被回收；重启后过滤器数量与基线相同、无重复；
+`cleanup-tc` 不列出任何陈旧项；`generate_204` 返回 204。
+
+## 5. 第 ④ 项：切网与热点开关后的 TCP / UDP
+
+每次状态切换后跑同一组探测（TCP：`generate_204`；UDP：busybox `ntpd` 查询 NTP；DNS：busybox `nslookup`），并从控制器
+`/connections` 看流是否经核心（有记录 = 被接管）。
+
+```bash
+cat > /tmp/ck-probe.sh <<'EOF'
+. /data/local/tmp/ck-env.sh
+echo "defif=$(defif)"
+$CURL -sS -m 10 -o /dev/null -w 'tcp4 %{http_code} %{time_total}s\n' https://www.gstatic.com/generate_204
+$CURL -6 -sS -m 10 -o /dev/null -w 'tcp6 %{http_code} %{time_total}s\n' https://www.gstatic.com/generate_204 2>&1
+$BB ntpd -n -q -p time.google.com 2>&1 | tail -n 2; echo "udp-ntp rc=$?"
+$BB nslookup www.example.com 8.8.8.8 2>&1 | tail -n 3
+api /connections | tr '{' '\n' | grep -E '"network":"(tcp|udp)"' | grep -Eo '"(network|type|destinationPort|host|sourceIP)":"[^"]*"' | paste -sd' ' | head -c 1500; echo
+EOF
+probe() { dev "probe: $1" < /tmp/ck-probe.sh; }
+
+probe "baseline"
+adb shell su -c 'svc wifi disable'; sleep 8; probe "wifi off (mobile data)"
+adb shell su -c 'svc wifi enable';  sleep 12; probe "wifi back"
+adb shell su -c 'svc data disable'; sleep 5; probe "data off"
+adb shell su -c 'svc data enable';  sleep 5
+adb shell su -c 'cmd connectivity airplane-mode enable';  sleep 5
+adb shell su -c 'cmd connectivity airplane-mode disable'; sleep 15; probe "after airplane"
+```
+
+热点（shared 路径；新装默认 shared 关，测试前打开并 apply）：
+
+```bash
+dev "enable shared for the test" <<'EOF'
+. /data/local/tmp/ck-env.sh
+cp $INI /data/local/tmp/ck-settings.bak
+sed -i 's/^EBPF_SHARED_ENABLED=.*/EBPF_SHARED_ENABLED=1/' $INI
+$CDD service apply; sleep 5; $CDD service status
+EOF
+adb shell su -c 'cmd wifi start-softap ckTest wpa2 ck12345678'; sleep 8   # Android 11+；厂商 ROM 可能需在设置里手动开
+probe "hotspot on"
+# 另一台设备连 ckTest，在它上面打开 https://www.gstatic.com/generate_204 与任意 UDP 应用（如视频通话 / NTP），然后：
+dev "hotspot clients seen by core" <<'EOF'
+. /data/local/tmp/ck-env.sh
+ip -o addr show | grep -E 'wlan[1-9]|ap0|swlan'
+api /connections | tr '{' '\n' | grep -Eo '"sourceIP":"[^"]*"' | sort | uniq -c
+EOF
+adb shell su -c 'cmd wifi stop-softap'; sleep 5; probe "hotspot off"
+dev "restore settings" <<'EOF'
+. /data/local/tmp/ck-env.sh
+cp /data/local/tmp/ck-settings.bak $INI && $CDD service apply
+EOF
+```
+
+期望（推断）：每次切换后 30 秒内 tcp4 返回 204、udp-ntp rc=0、`/connections` 有对应流；热点开启后控制器里出现热点网段的 `sourceIP`
+（热点接口名需与 `EBPF_SHARED_INTERFACE` 一致，默认 `wlan2`，不一致时记录实际名）；关热点后 local 不受影响。任何一步失败时附上
+`tail -n 80 $C/run/concord.log`。
+
+## 6. 第 ⑤ 项：多用户 / 工作资料的 uid
+
+Android uid = userId × 100000 + appId（Android 规则；concordd `apps uids` 的投影是否覆盖所有用户以实测为准，推断）。
+
+```bash
+dev "users and uids" <<'EOF'
+. /data/local/tmp/ck-env.sh
+pm list users
+for u in $(pm list users | sed -n 's/.*{\([0-9]*\):.*/\1/p'); do
+  echo "## user $u"; pm list packages -U --user $u 2>/dev/null | grep -E 'chrome|webview|browser' | head -n 5
+done
+$CDD apps uids 2>&1 | head -n 40
+grep -E '^(ROOT_POLICY|APP_|EBPF_LOCAL_INCLUDE_ANDROID_USER)' $INI
+EOF
+```
+
+没有工作资料时可临时建一个（部分 ROM 需要 DPC，失败就记录「无法创建」）：
+
+```bash
+adb shell su -c 'pm create-user --profileOf 0 --managed ckwork'      # 记下返回的 userId，例如 10
+adb shell su -c 'am start-user 10; pm install-existing --user 10 com.android.chrome'
+```
+
+用目标 uid 发流量并看核心是否接管（Magisk 的 `su <uid>` 可切 uid；KernelSU / APatch 若不支持，改为在该用户里打开浏览器访问
+`https://www.gstatic.com/generate_204`）：
+
+```bash
+dev "traffic as other uids" <<'EOF'
+. /data/local/tmp/ck-env.sh
+for uid in 2000 1010123; do   # 2000=shell；1010123 换成上面查到的工作资料应用 uid
+  su $uid -c "$CURL -sS -m 8 -o /dev/null -w 'uid $uid tcp %{http_code}\n' https://www.gstatic.com/generate_204" 2>&1
+done
+api /connections | tr '{' '\n' | grep -Eo '"(uid|process|processPath|sourceIP)":"?[^",]*' | paste -sd' ' | head -c 1500; echo
+EOF
+```
+
+期望（推断）：分应用名单（黑 / 白名单）对工作资料 uid 生效与否符合 `ROOT_POLICY` / 应用设置的投影（docs/ebpf-config.md §12.2）；
+`root_policy` 只投影 uid 0（定案）。记录每个 uid 是否出现在 `/connections` 与其 `uid` 字段。
+
+## 7. 第 ⑥ 项：DNS 三种模式抓包
+
+需要 `/data/local/tmp/tcpdump`。对 local 路径依次设 `EBPF_LOCAL_DNS_MODE=hijack|respect_policy|off`，每种 apply 后抓默认接口上的
+53/853 端口，同时触发三类查询：应用直连明文 DNS（busybox nslookup 指定 8.8.8.8 与 223.5.5.5）、系统解析器（`ping -c1`，经 netd
+DnsResolver）。先关掉「私人 DNS」以免全走 853：`settings put global private_dns_mode off`（测完恢复原值）。
+
+```bash
+for mode in hijack respect_policy off; do
+dev "dns mode $mode" <<EOF
+. /data/local/tmp/ck-env.sh
+OLD_PD=\$(settings get global private_dns_mode); settings put global private_dns_mode off
+sed -i 's/^EBPF_LOCAL_DNS_MODE=.*/EBPF_LOCAL_DNS_MODE="$mode"/' \$INI
+\$CDD service apply; sleep 6
+IF=\$(defif)
+/data/local/tmp/tcpdump -ni \$IF -c 40 -w /data/local/tmp/ck-dns-$mode.pcap 'port 53 or port 853' & T=\$!
+sleep 1
+\$BB nslookup www.example.com 8.8.8.8 >/dev/null 2>&1
+\$BB nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1
+ping -c1 -W2 www.wikipedia.org >/dev/null 2>&1
+sleep 4; kill \$T 2>/dev/null; sleep 1
+/data/local/tmp/tcpdump -nr /data/local/tmp/ck-dns-$mode.pcap 2>/dev/null | head -n 40
+settings put global private_dns_mode \$OLD_PD
+EOF
+done
+adb pull /data/local/tmp/ck-dns-hijack.pcap /data/local/tmp/ck-dns-respect_policy.pcap /data/local/tmp/ck-dns-off.pcap .
+```
+
+期望（推断，按 docs/ebpf-config.md 与上游 `dns_mode` 语义）：
+- `hijack`：发往 8.8.8.8 / 223.5.5.5 的明文 53 **不**出现在默认接口上；出现的只有核心自己的上游查询（`DNS_UPSTREAMS` 默认
+  223.5.5.5 / 119.29.29.29 / 1.12.12.12，经自绕过直出）。
+- `respect_policy`：按规则走——直连目标（如国内 223.5.5.5、私有地址）照常明文出站，其余被接管进代理（默认接口上看不到其明文 53）。
+- `off`：所有明文 53 原样出现在默认接口上。
+- 另测一次出站模式 Direct（面板或 `concordd service` 切模式）：无论 `EBPF_LOCAL_DNS_MODE` 为何，运行时投影为 `off`（定案）。
+测完把 `EBPF_LOCAL_DNS_MODE` 改回 `respect_policy` 并 apply（新装默认）。shared 路径（默认 `hijack`）可在第 5 节开热点时用同样命令抓热点接口。
+
+## 8. 第 ⑦ 项：首次升级清理 r9 遗留
+
+只在**仍装着 r9（`versionCode=903` 一类）且系统已运行**的机器上测（清理只在 `BOOTMODE=true` 的安装时执行，确认 b3-settings
+`customize.sh`；重启后 iptables 本就清空）。
+
+```bash
+dev "r9 leftovers before upgrade" <<'EOF'
+for ipt in iptables ip6tables; do for t in mangle nat filter; do
+  n=$($ipt -w -t $t -S 2>/dev/null | grep -c CONCORD_EB_); echo "$ipt $t CONCORD_EB_ lines=$n"; done; done
+cat /data/adb/concord/run/ebpf.v6fwd 2>/dev/null
+ip6tables -w -S FORWARD 2>/dev/null | grep REJECT
+ls /sys/fs/bpf/concord_kited 2>&1 | head
+EOF
+adb push concord_tproxy-<新版本>.zip /data/local/tmp/ck-new.zip
+adb shell su -c 'magisk --install-module /data/local/tmp/ck-new.zip || ksud module install /data/local/tmp/ck-new.zip || apd module install /data/local/tmp/ck-new.zip'
+dev "r9 leftovers after upgrade (before reboot)" <<'EOF'
+for ipt in iptables ip6tables; do for t in mangle nat filter; do
+  n=$($ipt -w -t $t -S 2>/dev/null | grep -c CONCORD_EB_); echo "$ipt $t CONCORD_EB_ lines=$n"; done; done
+ls /data/adb/concord/run/ebpf.v6fwd 2>&1
+ls /sys/fs/bpf/concord_kited 2>&1 | head
+EOF
+```
+
+期望：升级后、重启前所有 `CONCORD_EB_` 行数为 0，`run/ebpf.v6fwd` 不存在，FORWARD 里记录过的 REJECT 行已删；旧 kited 的
+bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后消失——只记录其存在与否，不算失败。
+
+## 9. 记录表（每台机一份，填完贴回 handoff / PR）
+
+| 项 | 机型 / Android / 内核 / root 方案 | 结果（通过 / 失败 / 不适用） | 关键输出或报错（含 avc） | 日志 |
+|---|---|---|---|---|
+| 环境 | | | `getenforce`、su 上下文、核心上下文、`CONFIG_*` | `$LOG` |
+| ① unshare / veth / netkit | | | | |
+| ② netd cgroup 钩子 | | | 附着类型与 multi/override | |
+| ③ kill -9 回收（核心 / concordd） | | | before/after diff、`cleanup-tc` 输出 | |
+| ④ 切网 / 热点 TCP/UDP | | | 每个状态的 tcp4/tcp6/udp/dns 与 `/connections` | |
+| ⑤ 多用户 / 工作资料 uid | | | 各 uid 是否被接管 | |
+| ⑥ DNS 三模式 | | | 三个 pcap 的摘要；Direct 模式结论 | `ck-dns-*.pcap` |
+| ⑦ r9 遗留清理 | | | 升级前后 `CONCORD_EB_` 计数 | |
+
+收尾：`adb shell su -c 'rm -f /data/local/tmp/ck-*'`（保留已 pull 的 pcap 与主机侧 `$LOG`）。
