@@ -165,6 +165,19 @@ fn settings() {
     write(&vw, "WIFI_DIRECT_SSIDS=\"Home Office-5G\"\nSETTINGS_SCHEMA=4\n");
     let _ = s(&["migrate", vw.to_str().unwrap()]);
     c.has(&vw, "^WIFI_DIRECT_SSIDS=\"Home Office-5G\"$", "migrate: the user's WIFI_DIRECT_SSIDS kept");
+    // EBPF_LOCAL_PLANE (experimental cgroup socket plane, core-ebpf cgroup.rs): tc by default, so
+    // the data plane stays per packet at the uplinks unless the user picks cgroup; added like any
+    // missing key with its comment, no schema step of its own (the schema number is settled when
+    // the parallel settings changes are integrated); a value the user set is kept
+    c.check(s(&["default", "EBPF_LOCAL_PLANE"]).out.trim_end() == "tc", "default EBPF_LOCAL_PLANE=tc", "");
+    c.has(&ini, "^EBPF_LOCAL_PLANE=\"tc\"$", "settings.ini: EBPF_LOCAL_PLANE=\"tc\"");
+    c.has(&old, "^EBPF_LOCAL_PLANE=\"tc\"$", "migrate: EBPF_LOCAL_PLANE added as tc");
+    c.has(&old, "cgroup v2 socket hooks", "migrate: EBPF_LOCAL_PLANE comes with its comment");
+    let vl = t.join("vl.ini");
+    write(&vl, "EBPF_LOCAL_PLANE=\"cgroup\"\nSETTINGS_SCHEMA=4\n");
+    let _ = s(&["migrate", vl.to_str().unwrap()]);
+    c.has(&vl, "^EBPF_LOCAL_PLANE=\"cgroup\"$", "migrate: the user's EBPF_LOCAL_PLANE kept");
+    c.check(count(&vl, "^EBPF_LOCAL_PLANE=") == 1, "migrate: no second EBPF_LOCAL_PLANE line", "twice");
     let v3 = t.join("v3.ini");
     write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
     let log7 = t.join("log7");

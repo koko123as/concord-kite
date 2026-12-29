@@ -348,7 +348,7 @@ esac
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
     let new_keys = if server == "cgi" {
-        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,wifiDirect,WIFI_DIRECT_SSIDS"
+        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,wifiDirect,WIFI_DIRECT_SSIDS,EBPF_LOCAL_PLANE"
     } else {
         "configAt"
     };

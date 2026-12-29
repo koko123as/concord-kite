@@ -45,5 +45,6 @@ GEO_UPDATE_HOURS added
 UPDATE_VIA_CORE added
 REV_KEEP added
 WIFI_DIRECT_SSIDS added
+EBPF_LOCAL_PLANE added
 schema 2 -> 5
 rc=0
