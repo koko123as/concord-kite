@@ -33,6 +33,7 @@ pub mod private_address;
 pub mod tc;
 pub mod shared_network;
 pub mod misc;
+pub mod tables;
 pub use misc::{icmp, map_count, private_lookup};
 
 /// `AF_INET` (`AF_INET_VALUE` in the C sources).
