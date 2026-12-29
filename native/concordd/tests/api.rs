@@ -234,7 +234,7 @@ fn api() {
     copy(fx.join("nodes.yaml"), d.join("profiles/pb/config.yaml"));
     write(d.join("profiles/order"), "pa\npb\n");
     write(d.join("profiles/current"), "pa\n");
-    // logs, resources, revisions, icons
+    // logs, resources, revisions
     write(d.join("run/concord.log"), "core line 1\ncore line 2\ncore line 3\n");
     write(d.join("run/Country.mmdb"), vec![0u8; 1000]);
     write(d.join("run/GeoSite.dat"), vec![0u8; 2500]);
@@ -246,10 +246,6 @@ fn api() {
     write(d.join("revisions/1766100000.meta"), "how=start\nprofile=\n");
     copy(d.join("revisions/1766100000.yaml"), d.join("run/profile.gen.yaml"));
     write(d.join("run/rev.cur"), "1766100000\n");
-    write(d.join("run/icons/com.a.png"), b"\x89PNG\r\n\x1a\nfakepng");
-    write(d.join("run/icons/com.b.png.none"), "");
-    write(d.join("run/icons/com.w.png"), "RIFFxxxxWEBP");
-    write(d.join("run/icons.stamp"), "");
     write(d.join("run/ui/index.html"), "<!doctype html><title>panel</title>\n");
     write(d.join("run/ui/assets/app.js"), "console.log(1)\n");
     let orig_ini = read(&ini);
@@ -443,11 +439,6 @@ esac
         ("resources", "a=resources"),
         ("revisions", "a=revisions"),
         ("apps", "a=apps"),
-        ("appicon-png", "a=appicon&p=com.a"),
-        ("appicon-webp", "a=appicon&p=com.w"),
-        ("appicon-none", "a=appicon&p=com.b"),
-        ("appicon-bad", "a=appicon&p=../x"),
-        ("appicon-noapk", "a=appicon&p=com.c"),
         ("update-check", "a=update&op=check"),
     ] {
         a.get(&mut c, n, &q(s));

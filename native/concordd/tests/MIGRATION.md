@@ -89,3 +89,16 @@
 | `tests/daemon.rs` "core upgrade: an upstream asset (dynamic / static without eBPF) refused, the core kept"、`tests/common/mod.rs::fake_core_elf` | 删除：没有核心替换 |
 | `tests/api.rs` `update-bad-channel` 及 golden | 删除（同上）；`update-check.body` 去掉 core 部分 |
 | `tests/entries.sh` "panel-upgraded core newer than the bundled one"（golden 中 "Keeping the core upgraded from the panel"）、"a dynamic core upgraded from the panel is replaced…" | 迁移：静态 / 动态两种面板升级核心都被随包核心替换，ui 文案 "the core comes with the module"（`tests/entries/golden.txt` 本就落后于 schema 6，未重录，见 b3 报告） |
+
+## b3：删除 apk.rs（APK 图标 / 应用名读取；NetProxy 没有）
+
+`src/apk.rs`（zip / inflate / 二进制 XML / resources.arsc 读取）、`?a=appicon`、`run/icons` 缓存与清理、`?a=apps` 的 `n`（应用名）删除。`image_type` 移到 `api.rs`（代理组图标仍用），模块 zip 是否含 module.prop 改用 `update.rs::zip_has`（只读 EOCD 与中央目录）。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `src/apk.rs` `inflate_fixed_and_stored` | 删除：不再解压 APK |
+| `src/apk.rs` `image_types` | 迁移到 `src/api.rs` `image_types` |
+| （无）模块 zip 校验 | 新增 `src/update.rs` `module_zip_needs_module_prop` |
+| `tests/daemon.rs` "appicon: obfuscated names…"、"appicon: zh-CN label (X-App-Label)"、"appicon: adaptive icon -> foreground WebP"、"appicon: framework icon -> 404"、"pm list packages -f once for all icons"、"no pm path per package"、"apps: labels from the APKs"、"no-icon cache records the APK's mtime"、"updated APK read again despite the no-icon cache" | 删除（APK 图标与应用名读取已删除）；新增反向断言 "appicon: gone (unknown action)"；代理组图标的测试图片改由 `common/apk.rs::png` 生成 |
+| `tests/api.rs` `appicon-png`、`appicon-webp`、`appicon-none`、`appicon-bad`、`appicon-noapk` 及 golden | 删除（同上） |
+| `tests/panel_e2e.rs` 仍用 `apk::make` 列出测试应用（图标显示为占位） | 留给 b4（面板去掉图标请求） |

@@ -261,7 +261,6 @@ fn api(p: &Paths, req: &Request) -> R {
         }
         "revisions" => revisions(&c),
         "geo_update" => geo_update(&c),
-        "appicon" => appicon(&c),
         "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
@@ -721,7 +720,7 @@ fn settings(c: &Ctx) -> R {
     Ok(ok(&extra))
 }
 
-// ------------------------------------------------------------------ apps / icons
+// ------------------------------------------------------------------ apps
 fn apps(p: &Paths) -> String {
     let sp = p.run.join("syspkgs");
     let stale = !nonempty(&sp) || mtime(&p.pkg_list).unwrap_or(0) > mtime(&sp).unwrap_or(0);
@@ -750,179 +749,25 @@ fn apps(p: &Paths) -> String {
         .collect();
     others.sort_unstable();
     let mut items = Vec::new();
-    let mut known = std::collections::HashSet::new();
     for l in list.lines() {
         let mut f = l.split_whitespace();
         let (Some(pk), Some(uid)) = (f.next(), f.next()) else { continue };
-        known.insert(pk.to_string());
         if !pk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
             || !uid.bytes().all(|b| b.is_ascii_digit())
         {
             continue;
         }
-        // the app's label once its icon was read from the APK (run/icons/<pkg>.label)
-        let n = read_text(&p.run.join("icons").join(format!("{pk}.label")))
-            .and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string()))
-            .filter(|l| !l.is_empty())
-            .map(|l| format!(",\"n\":{}", json_str(&l)))
-            .unwrap_or_default();
         // other users that have it (`us`, only when there are any)
         let us: Vec<String> =
             others.iter().filter(|u| crate::apps::installed(p, &u.to_string(), pk)).map(|u| u.to_string()).collect();
         let us = if us.is_empty() { String::new() } else { format!(",\"us\":[{}]", us.join(",")) };
         items.push(format!(
-            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}{us}}}",
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{us}}}",
             uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
             sys.contains(pk) as u8
         ));
     }
-    icon_housekeeping(p, &known);
     format!("{{\"apps\":[{}]}}", items.join(","))
-}
-
-/// drop icons of uninstalled apps, anything older than 7 days, keep the folder under 8 MB; at
-/// most every 6 hours
-fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
-    let ic = p.run.join("icons");
-    if !ic.is_dir() {
-        return;
-    }
-    let stamp = p.run.join("icons.stamp");
-    let now = crate::util::now_secs();
-    if mtime(&stamp).map(|t| now.saturating_sub(t) < 360 * 60).unwrap_or(false) {
-        return;
-    }
-    let _ = fs::write(&stamp, "");
-    let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
-    for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
-        let path = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        let pkg = name
-            .strip_suffix(".png")
-            .or_else(|| name.strip_suffix(".none"))
-            .or_else(|| name.strip_suffix(".label"))
-            .unwrap_or(&name)
-            .to_string();
-        let pkg = pkg.strip_suffix(".png").unwrap_or(&pkg).to_string();
-        let mt = mtime(&path).unwrap_or(0);
-        if !known.contains(&pkg) || now.saturating_sub(mt) > 7 * 86400 {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        files.push((mt, fs::metadata(&path).map(|m| m.len()).unwrap_or(0), path));
-    }
-    files.sort();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    for (_, sz, path) in files {
-        if total <= 8 * 1024 * 1024 {
-            break;
-        }
-        let _ = fs::remove_file(&path);
-        total -= sz;
-    }
-}
-
-fn appicon(c: &Ctx) -> R {
-    let pkg = c.q("p");
-    if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
-        return Err(bad("bad package"));
-    }
-    let ic = c.p.run.join("icons");
-    let _ = fs::create_dir_all(&ic);
-    let f = ic.join(format!("{pkg}.png"));
-    let none = ic.join(format!("{pkg}.png.none"));
-    let lab = ic.join(format!("{pkg}.label"));
-    let apk = apk_path(c.p, &pkg);
-    let am = apk.as_deref().and_then(mtime).unwrap_or(0);
-    // a cached answer holds while the APK is the same file (an app update changes its mtime)
-    let fresh_png = nonempty(&f) && mtime(&f).unwrap_or(0) >= am;
-    let fresh_none = none.exists() && {
-        let t = cat(&none);
-        apk.is_none() || t.trim() == am.to_string()
-    };
-    if !fresh_png && !fresh_none {
-        if let Some(a) = apk.as_deref() {
-            extract_icon(a, am, &f, &none, &lab);
-        } else {
-            let _ = fs::write(&none, "");
-        }
-    }
-    let label = read_text(&lab).and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string())).unwrap_or_default();
-    let with_label = |mut r: Response| {
-        if !label.is_empty() {
-            r.headers.push(("X-App-Label", crate::http::percent_encode(&label)));
-        }
-        r
-    };
-    let data = fs::read(&f).unwrap_or_default();
-    if data.is_empty() || (none.exists() && !nonempty(&f)) {
-        return Err(with_label(fail("no icon", "404 Not Found")));
-    }
-    let ct = crate::apk::image_type(&data).unwrap_or("image/png");
-    Ok(with_label(out("200 OK", ct, data)))
-}
-
-/// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
-/// packages.list changes), `pm path` for one that is not in the list, /data/app last
-fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
-    let cache = p.run.join("pkgapks");
-    let stale = !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
-    let find = |t: &str| {
-        t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
-    };
-    let mut text = cat(&cache);
-    if stale || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
-        let o = pm(&["list", "packages", "-f"]);
-        let mut s = String::new();
-        for l in o.lines() {
-            let l = l.trim_end_matches('\r').trim_start_matches("package:");
-            if let Some((path, name)) = l.rsplit_once('=') {
-                if path.ends_with(".apk") && !name.is_empty() && !name.contains(' ') {
-                    s.push_str(&format!("{name} {path}\n"));
-                }
-            }
-        }
-        if !s.is_empty() {
-            let _ = crate::util::write_atomic(&cache, s.as_bytes(), 0o644);
-            text = s;
-        } else {
-            // remember the attempt (no busy retries when pm cannot answer)
-            let _ = crate::util::write_atomic(&cache, text.as_bytes(), 0o644);
-        }
-    }
-    if let Some(a) = find(&text).filter(|a| a.is_file()) {
-        return Some(a);
-    }
-    let o = pm(&["path", pkg]);
-    if let Some(a) =
-        o.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("package:")).map(std::path::PathBuf::from)
-    {
-        if a.is_file() {
-            return Some(a);
-        }
-    }
-    // /data/app/<pkg>-*/base.apk, /data/app/~~*/<pkg>-*/base.apk
-    let app = std::path::Path::new("/data/app");
-    let pre = format!("{pkg}-");
-    for e in fs::read_dir(app).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&pre) {
-            let b = e.path().join("base.apk");
-            if b.is_file() {
-                return Some(b);
-            }
-        } else if n.starts_with("~~") {
-            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                if e2.file_name().to_string_lossy().starts_with(&pre) {
-                    let b = e2.path().join("base.apk");
-                    if b.is_file() {
-                        return Some(b);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// `pm ARGS` (starts a JVM, about a second) with a time limit; its stdout
@@ -930,25 +775,6 @@ fn pm(args: &[&str]) -> String {
     let mut c = std::process::Command::new("pm");
     c.args(args);
     crate::util::run_limited(c, None, Limit::Quick.dur()).stdout
-}
-
-fn extract_icon(apk: &Path, am: u64, f: &Path, none: &Path, lab: &Path) {
-    let info = crate::apk::app_info(apk);
-    if let Some(l) = info.as_ref().and_then(|i| i.label.as_ref()) {
-        let _ = fs::write(lab, format!("{am}\n{}\n", l.replace('\n', " ")));
-    }
-    match info.and_then(|i| i.icon) {
-        Some(b) => {
-            let tmp = f.with_extension("png.tmp");
-            if fs::write(&tmp, &b).is_ok() && fs::rename(&tmp, f).is_ok() {
-                let _ = fs::remove_file(none);
-            }
-        }
-        None => {
-            let _ = fs::remove_file(f);
-            let _ = fs::write(none, format!("{am}\n"));
-        }
-    }
 }
 
 // ------------------------------------------------------------------ proxy-group icons
@@ -978,7 +804,7 @@ fn groupicon(c: &Ctx) -> R {
             let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
-            if ok && crate::apk::image_type(&data).is_some() {
+            if ok && image_type(&data).is_some() {
                 let _ = fs::write(&f, &data);
                 let _ = fs::remove_file(&none);
             } else {
@@ -987,13 +813,31 @@ fn groupicon(c: &Ctx) -> R {
         }
     }
     let data = fs::read(&f).unwrap_or_default();
-    let Some(ct) = crate::apk::image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    let Some(ct) = image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
     let mut r = out("200 OK", ct, data);
     // an SVG opened by itself must not run anything on this origin
     r.headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".into()));
     r.headers.push(("Cache-Control", "private, max-age=86400".into()));
     r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
     Ok(r)
+}
+
+/// Content type of an image by its first bytes (the formats the panel shows; was apk.rs)
+fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if b.starts_with(b"\0\0\x01\0") {
+        Some("image/x-icon")
+    } else {
+        let head = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
+        head.contains("<svg").then_some("image/svg+xml")
+    }
 }
 
 fn fnv64(b: &[u8]) -> u64 {
@@ -1292,6 +1136,15 @@ fn mode(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_types() {
+        // (was apk.rs image_types) the group icons the panel shows
+        assert_eq!(image_type(b"\x89PNG\r\n"), Some("image/png"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"<?xml version='1.0'?><svg xmlns="), Some("image/svg+xml"));
+        assert_eq!(image_type(b"<html>"), None);
+    }
 
     #[test]
     fn script_lines_ok_error_rejected() {

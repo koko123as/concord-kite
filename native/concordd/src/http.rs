@@ -155,19 +155,6 @@ pub fn static_file(paths: &Paths, url: &str) -> Response {
 }
 
 /// %XX and + decoding of a query value or path
-/// UTF-8 text for a header value: everything but unreserved ASCII as %XX
-pub fn percent_encode(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            o.push(b as char);
-        } else {
-            o.push_str(&format!("%{b:02X}"));
-        }
-    }
-    o
-}
-
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());

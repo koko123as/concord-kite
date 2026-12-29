@@ -215,6 +215,32 @@ fn fetch_hex(f: &Path) -> Option<String> {
     crate::sha256::file_hex(f).ok()
 }
 
+/// Whether a zip file's central directory names `name` (the module zip must carry module.prop; the
+/// root manager's installer reads the rest). Only the end-of-central-directory record and the
+/// central directory headers are read (was apk.rs's zip reader).
+fn zip_has(path: &Path, name: &str) -> bool {
+    let Ok(d) = fs::read(path) else { return false };
+    let u16le = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32le = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    // EOCD: PK\5\6, at most 22 + 65535 bytes from the end
+    let lo = d.len().saturating_sub(22 + 0xffff);
+    let Some(e) = (lo..d.len().saturating_sub(21)).rev().find(|&i| d[i..].starts_with(b"PK\x05\x06")) else {
+        return false;
+    };
+    let (Some(n), Some(mut o)) = (u16le(e + 10), u32le(e + 16)) else { return false };
+    for _ in 0..n {
+        if !d.get(o..).is_some_and(|r| r.starts_with(b"PK\x01\x02")) {
+            return false;
+        }
+        let (Some(nl), Some(xl), Some(cl)) = (u16le(o + 28), u16le(o + 30), u16le(o + 32)) else { return false };
+        if d.get(o + 46..o + 46 + nl) == Some(name.as_bytes()) {
+            return true;
+        }
+        o += 46 + nl + xl + cl;
+    }
+    false
+}
+
 /// Download the newer module, check it, install it with the root manager's own installer.
 pub fn module(lay: &Layout) -> Result<String, String> {
     let o = opts(false);
@@ -240,7 +266,7 @@ pub fn module(lay: &Layout) -> Result<String, String> {
     if !sha_ok(&want, &zip) {
         return Err("sha256 不匹配，已放弃安装".into());
     }
-    if !crate::apk::Zip::open(&zip).is_some_and(|z| z.has("module.prop")) {
+    if !zip_has(&zip, "module.prop") {
         return Err("下载到的不是模块 zip".into());
     }
     let mut c = if let Some(k) = find_cmd("ksud", &["/data/adb/ksud"]) {
@@ -298,6 +324,43 @@ pub fn main(lay: &Layout, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_zip_needs_module_prop() {
+        // a stored zip with one entry `name` (no data): local header, central directory, EOCD
+        let zip = |name: &str| {
+            let n = name.as_bytes();
+            let mut z = Vec::new();
+            z.extend_from_slice(b"PK\x03\x04");
+            z.extend_from_slice(&[0u8; 22]);
+            z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(n);
+            let cd = z.len() as u32;
+            z.extend_from_slice(b"PK\x01\x02");
+            z.extend_from_slice(&[0u8; 24]);
+            z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0u8; 16]);
+            z.extend_from_slice(n);
+            let cl = z.len() as u32 - cd;
+            z.extend_from_slice(b"PK\x05\x06");
+            z.extend_from_slice(&[0u8; 4]);
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&cl.to_le_bytes());
+            z.extend_from_slice(&cd.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z
+        };
+        let t = std::env::temp_dir().join(format!("concordd-zip-{}", std::process::id()));
+        fs::write(&t, zip("module.prop")).unwrap();
+        assert!(zip_has(&t, "module.prop"));
+        fs::write(&t, zip("other.txt")).unwrap();
+        assert!(!zip_has(&t, "module.prop"));
+        fs::write(&t, b"not a zip").unwrap();
+        assert!(!zip_has(&t, "module.prop"));
+        let _ = fs::remove_file(&t);
+    }
 
     #[test]
     fn release_metadata_like_latest_release() {

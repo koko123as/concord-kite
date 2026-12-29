@@ -321,10 +321,9 @@ fn daemon() {
     write(d.join("profiles/pa/meta"), format!("name=A\ninterval=1\nupdated={}\n", now()));
 
     // ---- time limits: nothing a script does can hold a panel request or the state lock forever
-    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app
-    // icons straight from the APK (no BB, no icon cache: common/apk.rs), proxy-group icons
+    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy),
+    // proxy-group icons
     let apk = t.join("apk");
-    apk::make(&apk);
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
@@ -502,54 +501,15 @@ fn daemon() {
     rm(t.join("stop.hang"));
     m.b(&["ctl", "core-stop"]);
 
-    // app icons: no BB in the environment, no cached icons, a fake pm and real (test) APKs
+    // app icons from the APKs are gone (apk.rs deleted: NetProxy has no APK icon reader); the panel
+    // shows its placeholder
     let body_bytes = || std::fs::read(t.join("body")).unwrap_or_default();
-    let exp = |n: &str| std::fs::read(apk.join("expect").join(n)).unwrap_or_default();
     let (code, _) = m.api("GET", "a=appicon&p=com.example.chat");
-    c.check(
-        code == "200" && body_bytes() == exp("chat.icon"),
-        "appicon: obfuscated names, xxxhdpi bitmap chosen",
-        format!("appicon chat: {code}"),
-    );
-    let h = m.headers("a=appicon&p=com.example.chat");
-    c.check(
-        h.to_ascii_lowercase().contains("x-app-label: %e8%81%8a%e5%a4%a9"),
-        "appicon: zh-CN label (X-App-Label)",
-        format!("label header: {h}"),
-    );
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.video");
-    c.check(
-        code == "200" && body_bytes() == exp("video.icon"),
-        "appicon: adaptive icon -> foreground WebP (sparse table)",
-        format!("appicon video: {code}"),
-    );
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
-    c.check(code == "404", "appicon: framework icon -> 404 (panel placeholder)", format!("appicon plain: {code}"));
-    let pmc = t.join("pm.calls");
-    let n = count(&pmc, "list packages -f");
-    c.check(n == 1, "pm list packages -f once for all icons", format!("pm list -f ran {n} times"));
-    c.check(!file_grep(&pmc, "pm path"), "no pm path per package", "pm path per package");
-    let (_, body) = m.api("GET", "a=apps");
-    c.check(
-        body.contains("\"n\":\"聊天\"") && body.contains("\"n\":\"Video Player\""),
-        "apps: labels from the APKs",
-        format!("apps labels: {body}"),
-    );
-    let none = read(d.join("run/icons/com.example.plain.png.none"));
-    c.check(
-        none.contains(&mtime(apk.join("plain.apk")).to_string()),
-        "no-icon cache records the APK's mtime",
-        format!(".none content: {none}"),
-    );
-    // an app update (new APK mtime) is read again
-    copy(apk.join("chat.apk"), apk.join("plain.apk"));
-    set_mtime(apk.join("plain.apk"), 1893456000); // 2030-01-01
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
-    c.check(code == "200", "updated APK read again despite the no-icon cache", format!("after update: {code}"));
+    c.check(code == "404", "appicon: gone (unknown action)", format!("appicon: {code}"));
 
     // proxy-group icons: fetched once, cached, same origin; failures remembered, bad URLs refused
     let www = t.join("www");
-    copy(apk.join("expect/chat.icon"), www.join("icon.png"));
+    write(www.join("icon.png"), apk::png([200, 40, 40], 48));
     write(
         www.join("i.svg"),
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 2 2\"><rect width=\"2\" height=\"2\"/></svg>",

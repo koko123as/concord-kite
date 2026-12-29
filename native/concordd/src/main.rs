@@ -20,7 +20,6 @@
 //! usage: concordd serve | web ... | service ... | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by `concordd service`)
 mod api;
-mod apk;
 mod apps;
 mod cngate;
 mod cnx;
