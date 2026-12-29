@@ -134,6 +134,8 @@ pub struct TcFilter {
     pub link_index: i32,
     pub parent: u32,
     pub handle: u32,
+    /// The raw `tcm_info` (priority << 16 | protocol) a delete addresses the filter by.
+    pub info: u32,
     /// netlink `Filter.Type()` ("bpf", "u32", ...).
     pub kind: String,
     /// `Some(name)` when the filter is a `*netlink.BpfFilter` (its `Name`, possibly empty).
@@ -379,6 +381,7 @@ mod tests {
             link_index,
             parent: identity.parent,
             handle: u32::from(identity.handle),
+            info: 0x0001_0003,
             kind: "bpf".into(),
             bpf_name: Some(identity.name.clone()),
         }
@@ -507,7 +510,7 @@ mod tests {
         let index = 9;
         let own = tc_slot_filter(0, 0, TcFilterRole::Shared);
         let other_slot = tc_slot_filter(2, 0, TcFilterRole::Shared);
-        let foreign = TcFilter { link_index: index, parent: HANDLE_MIN_INGRESS, handle: 1, kind: "u32".into(), bpf_name: None };
+        let foreign = TcFilter { link_index: index, parent: HANDLE_MIN_INGRESS, handle: 1, info: 0, kind: "u32".into(), bpf_name: None };
         let gone = tc_slot_filter(0, 1, TcFilterRole::RewriteIngress);
         let make = || Fake {
             index,
