@@ -50,6 +50,10 @@ SUB_DNS | bool | edit,regen | 0
 APP_MODE | enum:bypass/proxy | edit,dp,regen | "bypass"
 BYPASS_PACKAGES | packages | edit,dp,regen | ""
 PROXY_PACKAGES | packages | edit,dp,regen | ""
+# [root_policy] Root (UID 0 on this phone only): default = left to the per-app selection; include =
+# always through the proxy; exclude = always direct (NetProxy root_policy). Not applied when only the
+# shared path is on. With include and EBPF_LOCAL_INCLUDE_ANDROID_USER set, that list must name user 0.
+ROOT_POLICY | enum:default/include/exclude | edit,regen | "include"
 
 # Data plane (how apps' traffic reaches the core's TProxy port): tc eBPF + bpf_sk_assign
 # (bin/kited), the only data plane since r8-fix29 (the iptables TPROXY data plane was removed; a
@@ -148,14 +152,24 @@ UPDATE_VIA_CORE | bool | edit | 0
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP | int:1:100 | - | 10
 
-# ---- R3-4 Wi-Fi auto direct ----
-# Wi-Fi names (SSIDs, space separated; empty = off): while the phone's default network is one of
-# them the core is switched to direct mode, and back to the mode it had when the phone leaves it.
-# A name with spaces goes between single quotes: Home 'My Cafe 5G' (an apostrophe inside a name,
-# as in Bob's, needs none).
-# A mode chosen by hand meanwhile is left alone until the phone leaves that Wi-Fi. Since Android 10
-# the name may be hidden while location is off (the panel says so; nothing is switched then).
-WIFI_DIRECT_SSIDS | ssids | edit | ""
+# ---- schema 6: Wi-Fi policy (NetProxy netproxy.json wifi, docs/guide/wifi-policy.md) ----
+#! was WIFI_DIRECT_SSIDS (R3-4 Wi-Fi auto direct): the 5 -> 6 migration renames it to WIFI_BLACKLIST
+#! and sets WIFI_POLICY_ENABLED=1 when it was not empty (the old behaviour: a list means on)
+# [wifi.enabled] 1 = while the phone's actual default uplink is a Wi-Fi the lists pick, the core
+# switches to direct mode (eBPF DNS taken over off for that time) and back to the default mode when
+# it leaves. The core keeps running; no node is picked. Off keeps both lists.
+WIFI_POLICY_ENABLED | bool | edit | 0
+# [wifi.mode] blacklist = direct on a Wi-Fi in WIFI_BLACKLIST; whitelist = direct on a Wi-Fi not
+# in WIFI_WHITELIST (an empty whitelist sends every Wi-Fi direct)
+WIFI_POLICY_MODE | enum:blacklist/whitelist | edit | "blacklist"
+# [wifi.blacklist] / [wifi.whitelist] Wi-Fi names (SSIDs, space separated, exact match: case and
+# spaces count). A name with spaces goes between single quotes: Home 'My Cafe 5G' (an apostrophe
+# inside a name, as in Bob's, needs none).
+WIFI_BLACKLIST | ssids | edit | ""
+WIFI_WHITELIST | ssids | edit | ""
+# [wifi.proxy_on_non_wifi] with the policy on, a non-Wi-Fi uplink (mobile data, Ethernet):
+# 1 = default mode, 0 = direct. The hotspot itself is not an uplink; an unknown network changes nothing.
+WIFI_PROXY_ON_NON_WIFI | bool | edit | 1
 
 
 # ---- schema 6: the core's eBPF inbound (sing-box ebpf inbound: option/ebpf.go,

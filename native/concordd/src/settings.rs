@@ -671,6 +671,7 @@ fn has_key(text: &str, key: &str) -> bool {
 ///   HOTSPOT_IFACES                -> EBPF_SHARED_INTERFACE (wildcards expanded, an INFO line)
 ///   EBPF_DIRECT_CN 1 / 2          -> EBPF_LOCAL_BYPASS_CN=1 and EBPF_SHARED_BYPASS_CN=1 (else 0)
 ///   EBPF_TC_PRIO                  -> EBPF_TC_PRIORITY (the value as it is)
+///   WIFI_DIRECT_SSIDS             -> WIFI_BLACKLIST (as it is); WIFI_POLICY_ENABLED 1 when not empty
 /// Kept as they are: ROUTING_MARK (also the inbound's bypass_mark), DNS_UPSTREAMS and the
 /// definition's RESERVED4 / RESERVED6 (the kite-bypass rule set), IPV6_FAKE / FAKE6_PREFER / FAKE6.
 /// Returns the new keys' values for the missing-key pass.
@@ -750,6 +751,16 @@ fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
     if let Some(v) = take(text, log, "EBPF_TC_PRIO", &["EBPF_TC_PRIORITY"]) {
         let prio = v.clone().unwrap_or_else(|| "1".into());
         put(text, log, "EBPF_TC_PRIORITY", prio, from("EBPF_TC_PRIO", &v, "1"));
+    }
+
+    // R3-4 Wi-Fi auto direct -> NetProxy wifi policy (docs/settings-schema-6.md §2.2): the list is
+    // the blacklist as it is; the old behaviour was "a list means on", so a non-empty list turns
+    // the policy on (WIFI_POLICY_MODE keeps its blacklist default from the missing-key pass)
+    if let Some(v) = take(text, log, "WIFI_DIRECT_SSIDS", &["WIFI_BLACKLIST", "WIFI_POLICY_ENABLED"]) {
+        let list = v.clone().unwrap_or_default();
+        let on = if list.trim().is_empty() { "0" } else { "1" };
+        put(text, log, "WIFI_POLICY_ENABLED", on.into(), from("WIFI_DIRECT_SSIDS", &v, "\"\""));
+        put(text, log, "WIFI_BLACKLIST", list, from("WIFI_DIRECT_SSIDS", &v, "\"\""));
     }
     set
 }
@@ -1404,6 +1415,74 @@ mod tests {
         let (t, _) = m6("EBPF_LOCAL_DNS_MODE=\"off\"\nEBPF_SHARED_DNS_MODE=\"off\"\nDNS_HIJACK=1\n");
         assert_eq!(vals(&t, "DNS_HIJACK"), ["1"]);
         assert_eq!(vals(&t, "EBPF_LOCAL_DNS_MODE"), ["\"off\""]);
+    }
+
+    #[test]
+    fn schema_6_wifi_direct_becomes_blacklist() {
+        // docs/settings-schema-6.md §5 v5-wifi-direct: a list means on, names kept as they are
+        let (t, log) = m6("WIFI_DIRECT_SSIDS=\"Home 'My Cafe 5G'\"\n");
+        assert_eq!(vals(&t, "WIFI_BLACKLIST"), ["\"Home 'My Cafe 5G'\""]);
+        assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["1"]);
+        assert_eq!(vals(&t, "WIFI_POLICY_MODE"), ["\"blacklist\""]);
+        assert_eq!(vals(&t, "WIFI_WHITELIST"), ["\"\""]);
+        assert_eq!(vals(&t, "WIFI_PROXY_ON_NON_WIFI"), ["1"]);
+        assert!(vals(&t, "WIFI_DIRECT_SSIDS").is_empty(), "{t}");
+        assert!(log.iter().any(|l| l.starts_with("WIFI_POLICY_ENABLED=1 (from WIFI_DIRECT_SSIDS")), "{log:?}");
+        // the enable line sits above the blacklist (definition order)
+        let e = t.find("WIFI_POLICY_ENABLED=").unwrap();
+        let b = t.find("WIFI_BLACKLIST=").unwrap();
+        assert!(e < b, "{t}");
+        // empty or unset (v5-defaults): policy off, empty blacklist
+        for body in ["WIFI_DIRECT_SSIDS=\"\"\n", "WIFI_DIRECT_SSIDS=\n", ""] {
+            let (t, _) = m6(body);
+            assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["0"], "{body:?}: {t}");
+            assert_eq!(vals(&t, "WIFI_BLACKLIST"), ["\"\""], "{body:?}: {t}");
+            assert!(vals(&t, "WIFI_DIRECT_SSIDS").is_empty(), "{t}");
+        }
+        // both new keys set by hand: the old line stays as a retired line
+        let (t, log) = m6("WIFI_POLICY_ENABLED=0\nWIFI_BLACKLIST=\"Work\"\nWIFI_DIRECT_SSIDS=\"Home\"\n");
+        assert_eq!(vals(&t, "WIFI_DIRECT_SSIDS"), ["\"Home\""]);
+        assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["0"]);
+        assert_eq!(vals(&t, "WIFI_BLACKLIST"), ["\"Work\""]);
+        assert!(log.iter().any(|l| l.starts_with("INFO: WIFI_DIRECT_SSIDS left as a retired line")), "{log:?}");
+        // the enable key set by hand: kept, the list still moves
+        let (t, _) = m6("WIFI_POLICY_ENABLED=0\nWIFI_DIRECT_SSIDS=\"Home\"\n");
+        assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["0"]);
+        assert_eq!(vals(&t, "WIFI_BLACKLIST"), ["\"Home\""]);
+        // idempotent
+        let (t, _) = m6("WIFI_DIRECT_SSIDS=\"Home\"\n");
+        let (t2, log2) = migrate_text(DEF, &t);
+        assert_eq!(t2, t);
+        assert!(log2.is_empty(), "{log2:?}");
+    }
+
+    #[test]
+    fn schema_6_root_policy_and_wifi_keys_defined() {
+        let d = Def::parse(DEF);
+        for (k, v) in [
+            ("ROOT_POLICY", "\"include\""),
+            ("WIFI_POLICY_ENABLED", "0"),
+            ("WIFI_POLICY_MODE", "\"blacklist\""),
+            ("WIFI_BLACKLIST", "\"\""),
+            ("WIFI_WHITELIST", "\"\""),
+            ("WIFI_PROXY_ON_NON_WIFI", "1"),
+        ] {
+            assert!(d.key(k).is_some(), "{k} missing from settings.def");
+            let (t, _) = m6("");
+            assert_eq!(vals(&t, k), [v], "{k}: {t}");
+        }
+        assert!(d.key("WIFI_DIRECT_SSIDS").is_none());
+        // ROOT_POLICY takes the three values only
+        let rk = d.key("ROOT_POLICY").unwrap();
+        let ok = |v: &str| d.validate(rk, v).is_ok();
+        assert!(ok("default") && ok("include") && ok("exclude"));
+        assert!(!ok("root"));
+        let wk = d.key("WIFI_POLICY_MODE").unwrap();
+        let ok = |v: &str| d.validate(wk, v).is_ok();
+        assert!(ok("blacklist") && ok("whitelist") && !ok("off"));
+        // a user's ROOT_POLICY is never touched by the migration
+        let (t, _) = m6("ROOT_POLICY=\"exclude\"\n");
+        assert_eq!(vals(&t, "ROOT_POLICY"), ["\"exclude\""]);
     }
 
     #[test]
