@@ -8,12 +8,13 @@
 //! - `internal/core/process_tracker.go::{processTrackerReleaseInstructions,
 //!   processTrackerInstructions, processTrackerIncrementStatInstructions,
 //!   processTrackerPolicyMetadata}`
+//! - `internal/core/cgroup_mark_probe.go::cgroupMarkProbeInstructions`
 //!
 //! Map arguments are kernel map FDs, `-1` for an absent map, exactly as upstream; the loader
 //! encodes them with [`crate::asm::marshal`] and loads the bytes under the name and attach type
 //! of the [`ProgramSpec`].
 
-use crate::asm::{self, helper, Insn, Size, R0, R1, R2, R3, R4, R5, R6, RFP};
+use crate::asm::{self, helper, Insn, Size, R0, R1, R2, R3, R4, R5, R6, R7, RFP};
 use crate::kernel::ProgramSpec;
 use crate::process_tracker::{
     process_tracker_policy_metadata, STAT_METADATA_UPDATE_FAILURE, STAT_OWNER_UPDATE_FAILURE,
@@ -266,6 +267,43 @@ pub fn process_tracker_instructions(
     ));
     insns.extend([asm::mov_imm(R0, 1).with_symbol("allow"), asm::ret()]);
     insns
+}
+
+/// cgroup_mark_probe.go::cgroupMarkProbeValue
+pub const CGROUP_MARK_PROBE_VALUE: i32 = 0x1234_5678;
+
+/// cgroup_mark_probe.go::cgroupMarkProbeInstructions — for the probe socket (`cookie`) only,
+/// read `SO_MARK` with `bpf_getsockopt` and store `{called = 1, status}` in the probe array
+/// (`status` is `-EINVAL` when the mark read back differs); every socket is allowed.
+pub fn cgroup_mark_probe_instructions(map_fd: i32, cookie: u64) -> Vec<Insn> {
+    vec![
+        asm::mov_reg(R6, R1),
+        asm::call(helper::GET_SOCKET_COOKIE),
+        asm::load_imm64(R1, cookie as i64),
+        asm::jne_reg(R0, R1, "allow"),
+        asm::mov_reg(R1, R6),
+        asm::mov_imm(R2, libc::SOL_SOCKET),
+        asm::mov_imm(R3, libc::SO_MARK),
+        asm::mov_reg(R4, RFP),
+        asm::add_imm(R4, -4),
+        asm::mov_imm(R5, 4),
+        asm::call(helper::GETSOCKOPT),
+        asm::mov_reg(R7, R0),
+        asm::jne_imm(R0, 0, "save"),
+        asm::load_mem(R0, RFP, -4, Size::Word),
+        asm::jeq_imm(R0, CGROUP_MARK_PROBE_VALUE, "save"),
+        asm::mov_imm(R7, -libc::EINVAL),
+        asm::store_imm(RFP, -8, 0, Size::Word).with_symbol("save"),
+        asm::load_map_ptr(R1, map_fd),
+        asm::mov_reg(R2, RFP),
+        asm::add_imm(R2, -8),
+        asm::call(helper::MAP_LOOKUP_ELEM),
+        asm::jeq_imm(R0, 0, "allow"),
+        asm::store_imm(R0, 0, 1, Size::Word),
+        asm::store_mem(R0, 4, R7, Size::Word),
+        asm::mov_imm(R0, 1).with_symbol("allow"),
+        asm::ret(),
+    ]
 }
 
 impl ProgramSpec {

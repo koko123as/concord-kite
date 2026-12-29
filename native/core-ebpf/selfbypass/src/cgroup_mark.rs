@@ -135,8 +135,10 @@ pub fn prepare_cgroup_bypass_marks(
     if normalized.is_empty() {
         return Ok(normalized);
     }
-    probe
-        .probe(enable_udp, enable_ipv6)
-        .map_err(MarkError::Unsupported)?;
+    probe.probe(enable_udp, enable_ipv6).map_err(MarkError::Unsupported)?;
     Ok(normalized)
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[path = "cgroup_mark_integration_tests.rs"]
+mod integration_tests;

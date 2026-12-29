@@ -191,3 +191,25 @@ fn program_spec_selects_the_upstream_builder() {
         process_tracker_release_instructions(1, -1)
     );
 }
+
+// cgroup_mark_probe.go::cgroupMarkProbeInstructions (no upstream unit test; the probe runs in
+// cgroup_mark_integration_test.go). Checks the shape the kernel loads: the 64-bit cookie
+// immediate, SOL_SOCKET / SO_MARK arguments and the result written through the array slot.
+#[test]
+fn cgroup_mark_probe_instructions_shape() {
+    let cookie = 0x1122_3344_5566_7788u64;
+    let insns = cgroup_mark_probe_instructions(7, cookie);
+    assembles("cgroup mark probe", &insns);
+    assert_eq!(calls(&insns, helper::GETSOCKOPT), 1);
+    assert_eq!(calls(&insns, helper::GET_SOCKET_COOKIE), 1);
+    assert_eq!(calls(&insns, helper::MAP_LOOKUP_ELEM), 1);
+    let bytes = marshal(&insns, ByteOrder::Little).unwrap();
+    // mov r6,r1 (8) + call (8), then lddw r1, cookie: low word at +4, high word at +12.
+    assert_eq!(&bytes[16..18], &[0x18, 0x01]);
+    assert_eq!(&bytes[20..24], &0x5566_7788u32.to_le_bytes());
+    assert_eq!(&bytes[28..32], &0x1122_3344u32.to_le_bytes());
+    assert!(insns.iter().any(|i| i.constant == libc::SO_MARK as i64 && i.dst == asm::Reg(3)));
+    assert!(insns.iter().any(|i| i.constant == CGROUP_MARK_PROBE_VALUE as i64));
+    assert!(insns.iter().any(|i| i.is_load_map_ptr() && i.constant == 7));
+    assert_eq!(insns.last().unwrap().op, jmp::EXIT | 0x05);
+}

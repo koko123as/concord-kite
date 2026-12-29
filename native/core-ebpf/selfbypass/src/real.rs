@@ -10,6 +10,7 @@
 //!   sb_proc_uid), newProcessTrackerProgram, newProcessTrackerReleaseProgram,
 //!   populateUIDPolicyMap, LookupOwner, Stats}`
 //! - cilium `features.HaveProgramHelper(CGroupSockAddr, FnGetCurrentPidTgid)` as a load probe.
+//! - `internal/core/cgroup_mark_probe.go::probeCgroupMarkSupport` ([`SysMarkProbe`]).
 
 use std::any::Any;
 use std::io;
@@ -316,6 +317,168 @@ pub fn kernel_current_tgid() -> io::Result<u32> {
         return Err(new(format!("kernel TGID out of range: {tgid}")));
     }
     Ok(tgid)
+}
+
+/// cilium `features.HaveProgramHelper(programType, helper)`: a minimal program calling the
+/// helper is loaded; only a verifier verdict that the function is unknown means unsupported
+/// (argument complaints still prove the helper exists). `ErrorKind::Unsupported` when missing.
+pub fn have_program_helper(program_type: u32, attach: AttachType, helper_id: i32) -> io::Result<()> {
+    let insns = [asm::call(helper_id), asm::mov_imm(R0, 0), asm::ret()];
+    let memlock_err = raise_memlock_limit().err();
+    match load_program("", program_type, Some(attach), &insns) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let text = e.to_string();
+            if text.contains("invalid func") || text.contains("unknown func") {
+                Err(io::Error::new(io::ErrorKind::Unsupported, format!("helper {helper_id}: {text}")))
+            } else if crate::cgroup_attach::errno_of(&e) == Some(libc::EPERM) {
+                Err(explain_bpf_permission_error(e, memlock_err.as_ref()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// cgroup_mark_probe.go::probeCgroupMarkSupport — the real [`crate::cgroup_mark::MarkProbe`].
+/// Linux 5.10 lets connect programs call getsockopt but implements neither SO_MARK there nor
+/// the helper in sendmsg programs, so a helper probe alone cannot establish mark bypass: the
+/// probe loads every selected hook, attaches the connect4 one (multi only, never displacing an
+/// owner) to the calling thread's cgroup and reads `SO_MARK` of a private socket back.
+/// Unsupported kernels answer `ErrorKind::Unsupported` (cilium `ErrNotSupported`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SysMarkProbe;
+
+impl crate::cgroup_mark::MarkProbe for SysMarkProbe {
+    fn probe(&self, enable_udp: bool, enable_ipv6: bool) -> io::Result<()> {
+        probe_cgroup_mark_support(enable_udp, enable_ipv6)
+    }
+}
+
+fn mark_hook_attach_type(hook: crate::cgroup_mark::CgroupHook) -> AttachType {
+    use crate::cgroup_mark::CgroupHook as H;
+    match hook {
+        H::Inet4Connect => AttachType::Inet4Connect,
+        H::Inet6Connect => AttachType::Inet6Connect,
+        H::Udp4Sendmsg => AttachType::Udp4Sendmsg,
+        H::Udp6Sendmsg => AttachType::Udp6Sendmsg,
+    }
+}
+
+fn unsupported(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+/// cgroup_mark_probe.go::probeCgroupMarkSupport
+pub fn probe_cgroup_mark_support(enable_udp: bool, enable_ipv6: bool) -> io::Result<()> {
+    have_program_helper(prog_type::CGROUP_SOCK_ADDR, AttachType::Inet4Connect, helper::GETSOCKOPT)?;
+    let result_map = create_map(&MapSpec {
+        name: "",
+        map_type: map_type::ARRAY,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 1,
+        flags: 0,
+        btf: None,
+    })?;
+    // Sockets inherit the creating thread's cgroup (Rust threads stay on their OS thread). Do
+    // not move any task or attach to the configured interception scope just to test this.
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| cause(e, "open process mount info"))?;
+    let thread_cgroup =
+        std::fs::read_to_string("/proc/thread-self/cgroup").map_err(|e| cause(e, "read process cgroup"))?;
+    let path = crate::kernel_compat::task_cgroup2_path(&mountinfo, &thread_cgroup).map_err(new)?;
+    let fd = socket(libc::AF_INET, libc::SOCK_DGRAM)?;
+    let mark: libc::c_int = crate::programs::CGROUP_MARK_PROBE_VALUE;
+    // SAFETY: setsockopt with a c_int option value.
+    let r = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cookie = crate::procfs::so_cookie(fd.as_raw_fd() as RawSock)?;
+    let insns = crate::programs::cgroup_mark_probe_instructions(result_map.fd(), cookie);
+    let mut programs = Vec::new();
+    let mut connect = None;
+    for hook in crate::cgroup_mark::cgroup_mark_probe_hooks(enable_udp, enable_ipv6) {
+        let attach = mark_hook_attach_type(hook);
+        let program = match load_program("", prog_type::CGROUP_SOCK_ADDR, Some(attach), &insns) {
+            Ok(p) => p,
+            Err(e) => {
+                // A verifier log (ErrnoMessage) or EINVAL: the hook cannot read SO_MARK.
+                let verifier = e.get_ref().is_some_and(|i| i.is::<crate::cgroup_attach::ErrnoMessage>());
+                if verifier || crate::cgroup_attach::errno_of(&e) == Some(libc::EINVAL) {
+                    return Err(unsupported(format!(
+                        "not supported: bpf_getsockopt(SO_MARK) on {}: {e}",
+                        attach.cilium_name()
+                    )));
+                }
+                return Err(e);
+            }
+        };
+        if attach == AttachType::Inet4Connect {
+            connect = Some(program);
+        } else {
+            programs.push(program);
+        }
+    }
+    let connect = connect.ok_or_else(|| new("cgroup SO_MARK probe has no connect4 hook"))?;
+    // Multi-only attachment never displaces an existing cgroup owner. Every socket is allowed
+    // unchanged; only the private cookie writes the result.
+    let mut attached = attach_cgroup_program(
+        Arc::new(SysCgroupOps),
+        &path,
+        connect.into_raw(),
+        AttachType::Inet4Connect,
+        AttachPolicy::Shared,
+    )
+    .map_err(|e| cause(e, "attach cgroup SO_MARK probe"))?;
+    let result = (|| {
+        // UDP connect invokes the hook without sending a packet; its routing outcome is
+        // irrelevant, the option is read before route lookup.
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = crate::self_bypass::PROBE_PORT.to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        // SAFETY: connect with a sockaddr_in of its own size.
+        let r = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                &addr as *const _ as *const libc::sockaddr,
+                std::mem::size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        let connect_err = if r == 0 { "<nil>".to_string() } else { io::Error::last_os_error().to_string() };
+        let mut value = [0u8; 8];
+        result_map.lookup(&0u32.to_ne_bytes(), &mut value)?;
+        let called = u32::from_ne_bytes(value[..4].try_into().unwrap());
+        let status = i32::from_ne_bytes(value[4..].try_into().unwrap());
+        if called == 0 {
+            return Err(new(format!("cgroup SO_MARK probe did not observe its socket (connect: {connect_err})")));
+        }
+        if status != 0 {
+            return Err(unsupported(format!(
+                "not supported: bpf_getsockopt(SO_MARK) returned {}",
+                io::Error::from_raw_os_error(-status)
+            )));
+        }
+        Ok(())
+    })();
+    let close = attached.close();
+    drop(programs);
+    // E.Errors(retErr, attached.Close())
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), Err(c)) => Err(c),
+        (Err(e), Err(c)) => Err(io::Error::new(e.kind(), format!("({e} | {c})"))),
+    }
 }
 
 /// The real kernel.

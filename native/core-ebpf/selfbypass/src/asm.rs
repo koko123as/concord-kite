@@ -19,6 +19,7 @@ pub const R3: Reg = Reg(3);
 pub const R4: Reg = Reg(4);
 pub const R5: Reg = Reg(5);
 pub const R6: Reg = Reg(6);
+pub const R7: Reg = Reg(7);
 /// cilium `asm.RFP` (R10, the read-only frame pointer).
 pub const RFP: Reg = Reg(10);
 
@@ -59,6 +60,7 @@ pub mod helper {
     pub const GET_CURRENT_UID_GID: i32 = 15;
     pub const GET_SOCKET_COOKIE: i32 = 46;
     pub const SK_STORAGE_GET: i32 = 107;
+    pub const GETSOCKOPT: i32 = 57;
 }
 
 // Instruction classes and operation bits (include/uapi/linux/bpf.h, bpf_common.h).
@@ -261,6 +263,11 @@ pub fn ja(label: &str) -> Insn {
 /// `asm.LoadMapPtr(dst, fd)`: `lddw dst, map_fd` with `BPF_PSEUDO_MAP_FD`.
 pub fn load_map_ptr(dst: Reg, fd: i32) -> Insn {
     Insn::new(CLASS_LD | MODE_IMM | Size::DWord.bits(), dst, Reg(PSEUDO_MAP_FD), 0, fd as u32 as i64)
+}
+
+/// `asm.LoadImm(dst, imm, asm.DWord)`: a plain `lddw dst, imm64`.
+pub fn load_imm64(dst: Reg, imm: i64) -> Insn {
+    Insn::new(CLASS_LD | MODE_IMM | Size::DWord.bits(), dst, R0, 0, imm)
 }
 
 /// `asm.LoadMem(dst, src, off, size)`
