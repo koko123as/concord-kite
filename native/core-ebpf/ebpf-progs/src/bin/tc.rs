@@ -1203,6 +1203,7 @@ classifier!("classifier/isolated_delivery_legacy", sing_ebpf_tc_isolated_deliver
 classifier!("classifier/isolated_delivery_udp", sing_ebpf_tc_isolated_delivery_udp, |s| isolated_delivery(s, true, true, false, true));
 classifier!("classifier/isolated_delivery_sk_lookup", sing_ebpf_tc_isolated_delivery_sk_lookup, |s| isolated_delivery(s, false, false, true, true));
 classifier!("classifier/isolated_delivery_sk_lookup_udp", sing_ebpf_tc_isolated_delivery_sk_lookup_udp, |s| isolated_delivery(s, true, true, true, true));
+classifier!("classifier/isolated_delivery_direct", sing_ebpf_tc_isolated_delivery_direct, |s| isolated_delivery(s, true, false, false, false));
 // ---- tc.bpf.c entry programs ----
 
 /// tc.bpf.c::local_egress_mark
