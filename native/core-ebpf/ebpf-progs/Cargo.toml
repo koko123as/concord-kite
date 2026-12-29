@@ -44,6 +44,10 @@ path = "src/bin/cgroup.rs"
 name = "tc"
 path = "src/bin/tc.rs"
 
+[[bin]]
+name = "shared_network"
+path = "src/bin/shared_network.rs"
+
 [profile.dev]
 opt-level = 3
 debug = false
