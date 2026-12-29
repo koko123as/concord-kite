@@ -92,11 +92,7 @@ pub fn tracker_instructions(
     .collect();
     p.extend(increment_stat_instructions(stats_map_fd, STAT_OWNER_UPDATE_FAILURE, "owner_update_failure", "policy").0);
     if policy_uid_map_fd < 0 || metadata_map_fd < 0 {
-        p.extend([
-            Alu::Mov.reg(Reg::R0, Reg::R0).sym("policy"),
-            Alu::Mov.imm(Reg::R0, 1).sym("allow"),
-            exit(),
-        ]);
+        p.extend([Alu::Mov.reg(Reg::R0, Reg::R0).sym("policy"), Alu::Mov.imm(Reg::R0, 1).sym("allow"), exit()]);
         return p;
     }
     p.extend([

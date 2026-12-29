@@ -178,12 +178,22 @@ mod tests {
         // reach the second union through a typedef to exercise skip_mods
         let td = {
             let n = b.add_string("md_map_t");
-            b.add_type(Type { name_off: n, info: Type::info(btf::KIND_TYPEDEF, 0, false), size_type: u2, extra: vec![] })
+            b.add_type(Type {
+                name_off: n,
+                info: Type::info(btf::KIND_TYPEDEF, 0, false),
+                size_type: u2,
+                extra: vec![],
+            })
         };
         let a1 = member(&mut b, "", u1, 0);
         let a2 = member(&mut b, "", td, 64);
         st(&mut b, "bpf_iter__bpf_map", btf::KIND_STRUCT, 16, false, &[a1, a2]);
-        let proto = b.add_type(Type { name_off: 0, info: Type::info(btf::KIND_FUNC_PROTO, 0, false), size_type: s64, extra: vec![] });
+        let proto = b.add_type(Type {
+            name_off: 0,
+            info: Type::info(btf::KIND_FUNC_PROTO, 0, false),
+            size_type: s64,
+            extra: vec![],
+        });
         func(&mut b, "bpf_map_sum_elem_count", proto);
         func(&mut b, "bpf_iter_bpf_map", proto);
         b.to_bytes()
@@ -195,7 +205,14 @@ mod tests {
         let l = k.map_count_layout().unwrap();
         assert_eq!(
             l,
-            MapCountLayout { iter_meta: 0, iter_map: 8, meta_seq: 0, map_id: 88, map_max_entries: 36, map_elem_count: 232 }
+            MapCountLayout {
+                iter_meta: 0,
+                iter_map: 8,
+                meta_seq: 0,
+                map_id: 88,
+                map_max_entries: 36,
+                map_elem_count: 232
+            }
         );
         assert_eq!(l, MapCountLayout::with_map_fields(88, 36, 232));
     }
@@ -254,6 +271,9 @@ mod tests {
     fn host_vmlinux_parses_when_present() {
         let Ok(k) = KernelBtf::load() else { return };
         assert!(k.member_offset("bpf_map", "id").is_ok());
-        assert_eq!(Btf::parse(&std::fs::read(VMLINUX).unwrap()).unwrap().to_bytes().len(), std::fs::read(VMLINUX).unwrap().len());
+        assert_eq!(
+            Btf::parse(&std::fs::read(VMLINUX).unwrap()).unwrap().to_bytes().len(),
+            std::fs::read(VMLINUX).unwrap().len()
+        );
     }
 }

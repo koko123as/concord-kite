@@ -151,7 +151,14 @@ fn classic_map_converted_to_sk_storage_creates() {
     let mut plan = table_plan(CGROUP);
     plan.maps.insert(
         "cgroup_udp_peer".into(),
-        MapOverride { name: "sb_cg_sk_peer".into(), map_type: BPF_MAP_TYPE_SK_STORAGE, max_entries: 0, flags: BPF_F_NO_PREALLOC, key_size: 4, value_size: 20 },
+        MapOverride {
+            name: "sb_cg_sk_peer".into(),
+            map_type: BPF_MAP_TYPE_SK_STORAGE,
+            max_entries: 0,
+            flags: BPF_F_NO_PREALLOC,
+            key_size: 4,
+            value_size: 20,
+        },
     );
     plan.programs = vec![sel("cgroup/sendmsg4_cookie", "sb_ebpf_udp4")];
     let bytes = rewrite::rewrite(CGROUP, &plan).unwrap();

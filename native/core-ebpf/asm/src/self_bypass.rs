@@ -82,13 +82,10 @@ pub fn release_instructions(map_fd: i32) -> Program {
 /// self_bypass.go::socketCookieDeleteInstructions: deletes the socket cookie from every map
 /// (`fd < 0` skipped); maps evict independently, so a missing entry never skips the others.
 pub fn socket_cookie_delete_instructions(map_fds: &[i32]) -> Program {
-    let mut p: Program = [
-        call(func::GET_SOCKET_COOKIE),
-        Jmp::JEq.imm(Reg::R0, 0, "allow"),
-        store_mem(RFP, -8, Reg::R0, Size::DWord),
-    ]
-    .into_iter()
-    .collect();
+    let mut p: Program =
+        [call(func::GET_SOCKET_COOKIE), Jmp::JEq.imm(Reg::R0, 0, "allow"), store_mem(RFP, -8, Reg::R0, Size::DWord)]
+            .into_iter()
+            .collect();
     for &fd in map_fds {
         if fd < 0 {
             continue;

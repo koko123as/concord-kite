@@ -6,7 +6,16 @@
 
 /// Kernel map types used by the tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MapType { Hash, Array, PerCpuArray, LruHash, LpmTrie, RingBuf, SkStorage, SockMap }
+pub enum MapType {
+    Hash,
+    Array,
+    PerCpuArray,
+    LruHash,
+    LpmTrie,
+    RingBuf,
+    SkStorage,
+    SockMap,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapSpec {
@@ -177,7 +186,11 @@ pub const PROGRAMS: &[ProgramSpec] = &[
     p("sk_lookup", "sing_ebpf_sk_lookup_udp", "sb_udp_lookup"),
     p("classifier/local_egress_ethernet_isolated", "sing_ebpf_tc_local_ethernet_isolated", "sb_tc_local_l2"),
     p("classifier/local_egress_raw_ip_isolated", "sing_ebpf_tc_local_raw_isolated", "sb_tc_local_l3"),
-    p("classifier/local_egress_ethernet_isolated_process", "sing_ebpf_tc_local_ethernet_isolated_process", "sb_tc_local_l2"),
+    p(
+        "classifier/local_egress_ethernet_isolated_process",
+        "sing_ebpf_tc_local_ethernet_isolated_process",
+        "sb_tc_local_l2",
+    ),
     p("classifier/local_egress_raw_ip_isolated_process", "sing_ebpf_tc_local_raw_isolated_process", "sb_tc_local_l3"),
     // Only in tc.bpf.c (not tc_storage.bpf.c): integration-harness trial.
     p("classifier/shared_ingress_ethernet_udp_peer", "sing_ebpf_tc_shared_ethernet_udp_peer", "sb_tc_share_l2"),
@@ -199,10 +212,22 @@ pub const PROGRAMS: &[ProgramSpec] = &[
     p("classifier/ingress", "sing_ebpf_shared_ingress", "sb_share_in"),
     p("classifier/egress", "sing_ebpf_shared_egress", "sb_share_out"),
     // icmp_echo_reply.bpf.c
-    p("classifier/icmp_echo_reply_local_reply_ethernet", "sing_ebpf_icmp_echo_reply_local_reply_ethernet", "sb_icmp_lcl_e"),
+    p(
+        "classifier/icmp_echo_reply_local_reply_ethernet",
+        "sing_ebpf_icmp_echo_reply_local_reply_ethernet",
+        "sb_icmp_lcl_e",
+    ),
     p("classifier/icmp_echo_reply_local_reply_raw_ip", "sing_ebpf_icmp_echo_reply_local_reply_raw_ip", "sb_icmp_lcl_r"),
-    p("classifier/icmp_echo_reply_shared_reply_ethernet", "sing_ebpf_icmp_echo_reply_shared_reply_ethernet", "sb_icmp_shr_e"),
-    p("classifier/icmp_echo_reply_shared_reply_raw_ip", "sing_ebpf_icmp_echo_reply_shared_reply_raw_ip", "sb_icmp_shr_r"),
+    p(
+        "classifier/icmp_echo_reply_shared_reply_ethernet",
+        "sing_ebpf_icmp_echo_reply_shared_reply_ethernet",
+        "sb_icmp_shr_e",
+    ),
+    p(
+        "classifier/icmp_echo_reply_shared_reply_raw_ip",
+        "sing_ebpf_icmp_echo_reply_shared_reply_raw_ip",
+        "sb_icmp_shr_r",
+    ),
     // map_count.bpf.c / private_lookup.bpf.c
     p("iter/bpf_map", "sing_ebpf_map_count", "sb_map_count"),
     p("sk_lookup", "sing_ebpf_private_lookup", "sb_private_lkup"),
@@ -211,20 +236,33 @@ pub const PROGRAMS: &[ProgramSpec] = &[
 /// Programs sing-ebpf assembles in Go (`asm`), kernel names from `program_name.go`
 /// (self_bypass.go / process_tracker.go / tc.go hooks).
 pub const ASM_PROGRAM_NAMES: &[&str] = &[
-    "sb_self_create", "sb_self_release", "sb_self_conn4", "sb_self_conn6",
-    "sb_self_send4", "sb_self_send6",
-    "sb_proc_conn4", "sb_proc_conn6", "sb_proc_send4", "sb_proc_send6", "sb_proc_release",
-    "sb_rel_probe", "sb_hook_allow",
+    "sb_self_create",
+    "sb_self_release",
+    "sb_self_conn4",
+    "sb_self_conn6",
+    "sb_self_send4",
+    "sb_self_send6",
+    "sb_proc_conn4",
+    "sb_proc_conn6",
+    "sb_proc_send4",
+    "sb_proc_send6",
+    "sb_proc_release",
+    "sb_rel_probe",
+    "sb_hook_allow",
 ];
 
 const _: () = assert!(all_short(0));
 const _: () = assert!(all_short_p(0));
 const fn all_short(i: usize) -> bool {
-    if i == MAPS.len() { return true; }
+    if i == MAPS.len() {
+        return true;
+    }
     MAPS[i].kernel_name.len() <= 15 && all_short(i + 1)
 }
 const fn all_short_p(i: usize) -> bool {
-    if i == PROGRAMS.len() { return true; }
+    if i == PROGRAMS.len() {
+        return true;
+    }
     PROGRAMS[i].kernel_name.len() <= 15 && all_short_p(i + 1)
 }
 
@@ -236,6 +274,8 @@ mod tests {
         let mut v: Vec<_> = MAPS.iter().map(|m| m.kernel_name).collect();
         assert!(v.iter().filter(|n| n.starts_with("sb_")).all(|n| n.len() <= 15));
         v.sort();
-        let n = v.len(); v.dedup(); assert_eq!(n, v.len());
+        let n = v.len();
+        v.dedup();
+        assert_eq!(n, v.len());
     }
 }
