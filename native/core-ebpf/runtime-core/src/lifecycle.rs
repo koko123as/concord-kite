@@ -55,8 +55,10 @@ fn close_all(list: &mut Vec<Box<dyn Resource>>) -> Vec<String> {
 pub fn combine_start_error(start_err: String, cleanup_err: Option<String>) -> String {
     match cleanup_err {
         None => start_err,
-        Some(c) => crate::cleanup::join_errors([Some(start_err), Some(crate::cleanup::cause(c, "cleanup eBPF inbound"))])
-            .unwrap_or_default(),
+        Some(c) => {
+            crate::cleanup::join_errors([Some(start_err), Some(crate::cleanup::cause(c, "cleanup eBPF inbound"))])
+                .unwrap_or_default()
+        }
     }
 }
 

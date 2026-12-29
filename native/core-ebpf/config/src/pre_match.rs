@@ -393,7 +393,10 @@ pub(crate) mod tests {
         vec![
             rule(vec![RuleItem::Inbound(vec!["another".into()])], RuleAction::Reject { drop: false }),
             rule(vec![RuleItem::Inbound(vec!["in".into()]), cidr("203.0.113.0/24")], bypass()),
-            rule(vec![net("udp"), port(&[53, 443]), RuleItem::PortRange { source: false, ranges: vec![(65534, 65535)] }], bypass()),
+            rule(
+                vec![net("udp"), port(&[53, 443]), RuleItem::PortRange { source: false, ranges: vec![(65534, 65535)] }],
+                bypass(),
+            ),
             rule(vec![RuleItem::IpCidr { source: true, prefixes: vec![p("192.0.2.0/24")] }], bypass()),
             rule(vec![], RuleAction::Other),
             rule(vec![port(&[123])], bypass()),
@@ -430,11 +433,21 @@ pub(crate) mod tests {
             // ip_cidr on udp only: the prefix maps have no protocol dimension
             rule(vec![cidr("192.0.2.0/24"), net("udp")], bypass()),
             // invert
-            PreMatchRule { disabled: false, shape: RuleShape::Default { invert: true, items: vec![port(&[80])] }, action: bypass() },
+            PreMatchRule {
+                disabled: false,
+                shape: RuleShape::Default { invert: true, items: vec![port(&[80])] },
+                action: bypass(),
+            },
             // override_port
-            rule(vec![port(&[80])], RuleAction::Bypass { outbound: false, override_address: false, override_port: true }),
+            rule(
+                vec![port(&[80])],
+                RuleAction::Bypass { outbound: false, override_address: false, override_port: true },
+            ),
             // outbound
-            rule(vec![port(&[80])], RuleAction::Bypass { outbound: true, override_address: false, override_port: false }),
+            rule(
+                vec![port(&[80])],
+                RuleAction::Bypass { outbound: true, override_address: false, override_port: false },
+            ),
             // the whole port range exceeds the port capacity
             rule(vec![RuleItem::PortRange { source: false, ranges: vec![(1, 65535)] }], bypass()),
             // sniff
@@ -454,10 +467,12 @@ pub(crate) mod tests {
     // reference is collected; StaticDestinationPrefixes on the set contents belongs to B1g)
     #[test]
     fn test_static_packet_rule_set() {
-        let rules = vec![rule(vec![RuleItem::RuleSet { ip_cidr_match_source: false, sets: vec!["geo".into()] }], bypass())];
+        let rules =
+            vec![rule(vec![RuleItem::RuleSet { ip_cidr_match_source: false, sets: vec!["geo".into()] }], bypass())];
         let pp = compile_packet_policy(&rules, "in", true, true);
         assert_eq!(pp.sets, ["geo"]);
-        let rules = vec![rule(vec![RuleItem::RuleSet { ip_cidr_match_source: true, sets: vec!["geo".into()] }], bypass())];
+        let rules =
+            vec![rule(vec![RuleItem::RuleSet { ip_cidr_match_source: true, sets: vec!["geo".into()] }], bypass())];
         assert!(compile_packet_policy(&rules, "in", true, true).sets.is_empty());
     }
 
@@ -466,8 +481,10 @@ pub(crate) mod tests {
     fn test_static_packet_port_order() {
         let drop_rule = rule(vec![net("udp"), port(&[443])], drop());
         let pass_rule = rule(vec![port(&[443])], bypass());
-        for (first, second, want_drop) in [(drop_rule.clone(), pass_rule.clone(), true), (pass_rule, drop_rule, false)] {
-            let pp = compile_packet_policy(&[first, second, rule(vec![cidr("203.0.113.0/24")], bypass())], "in", true, true);
+        for (first, second, want_drop) in [(drop_rule.clone(), pass_rule.clone(), true), (pass_rule, drop_rule, false)]
+        {
+            let pp =
+                compile_packet_policy(&[first, second, rule(vec![cidr("203.0.113.0/24")], bypass())], "in", true, true);
             assert!(pp.destinations.is_empty());
             // planes: cgroup (local, no TC), socket_assign (local, TC), packet_rewrite (shared, TC)
             for (shared, tc, cgroup) in [(false, false, true), (false, true, false), (true, true, false)] {
@@ -509,7 +526,12 @@ pub(crate) mod tests {
         }
         let pp = compile_packet_policy(&[rule(vec![port(&[443])], drop())], "in", true, true);
         let mut scope = ActionScope {
-            destination_port: vec![PortDecision { protocol: PROTOCOL_TCP, port: 443, action: Decision::PASS, ..Default::default() }],
+            destination_port: vec![PortDecision {
+                protocol: PROTOCOL_TCP,
+                port: 443,
+                action: Decision::PASS,
+                ..Default::default()
+            }],
             ..Default::default()
         };
         pp.apply(&mut scope, false, true);
@@ -549,7 +571,12 @@ pub(crate) mod tests {
     fn disabled_rules_are_skipped_and_private_expands() {
         let mut first = PreMatchRule::barrier();
         first.disabled = true;
-        let pp = compile_packet_policy(&[first, rule(vec![RuleItem::IpIsPrivate { source: false }], bypass())], "in", true, true);
+        let pp = compile_packet_policy(
+            &[first, rule(vec![RuleItem::IpIsPrivate { source: false }], bypass())],
+            "in",
+            true,
+            true,
+        );
         let got: Vec<String> = pp.destinations.iter().map(|p| p.to_string()).collect();
         // 0.0.0.0/8 and the public 100.64.0.0/10 are left out (upstream N.IsPublicAddr filter)
         assert_eq!(

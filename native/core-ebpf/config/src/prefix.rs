@@ -292,7 +292,9 @@ mod tests {
 
     #[test]
     fn public_addr() {
-        for (a, public) in [("10.0.0.0", false), ("100.64.0.0", true), ("0.0.0.0", false), ("fc00::", false), ("8.8.8.8", true)] {
+        for (a, public) in
+            [("10.0.0.0", false), ("100.64.0.0", true), ("0.0.0.0", false), ("fc00::", false), ("8.8.8.8", true)]
+        {
             assert_eq!(is_public_addr(&a.parse().unwrap()), public, "{a}");
         }
     }

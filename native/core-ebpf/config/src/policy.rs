@@ -249,30 +249,29 @@ fn compile_action_scope(scope: &ActionScope, name: &str) -> Result<CompiledActio
         compile_uid_action_policy(&scope.uid, scope.default).map_err(|e| e.cause(format!("{name} UID policy")))?;
     result.uid_entries = entries;
     result.uid_default_bypass = default_bypass;
-    let compile_prefixes = |rules: &[CidrDecision], action: Decision, echo_only: bool| -> Result<DualStackCidrPrefixes> {
-        let mut prefixes = Vec::new();
-        for rule in rules {
-            if !rule.action.valid() {
-                return Err(Error::new(format!("invalid {name} CIDR decision")));
+    let compile_prefixes =
+        |rules: &[CidrDecision], action: Decision, echo_only: bool| -> Result<DualStackCidrPrefixes> {
+            let mut prefixes = Vec::new();
+            for rule in rules {
+                if !rule.action.valid() {
+                    return Err(Error::new(format!("invalid {name} CIDR decision")));
+                }
+                if rule.action == action && (!echo_only || rule.echo_reply) {
+                    prefixes.push(rule.prefix);
+                }
             }
-            if rule.action == action && (!echo_only || rule.echo_reply) {
-                prefixes.push(rule.prefix);
+            let (ipv4, ipv6) = compile_cidr_prefixes(&prefixes);
+            if ipv4.len() > MAX_DESTINATION_CIDR_POLICY_ENTRIES || ipv6.len() > MAX_DESTINATION_CIDR_POLICY_ENTRIES {
+                return Err(Error::new(format!("{name} CIDR policy exceeds map capacity")));
             }
-        }
-        let (ipv4, ipv6) = compile_cidr_prefixes(&prefixes);
-        if ipv4.len() > MAX_DESTINATION_CIDR_POLICY_ENTRIES || ipv6.len() > MAX_DESTINATION_CIDR_POLICY_ENTRIES {
-            return Err(Error::new(format!("{name} CIDR policy exceeds map capacity")));
-        }
-        Ok(DualStackCidrPrefixes { ipv4, ipv6 })
-    };
+            Ok(DualStackCidrPrefixes { ipv4, ipv6 })
+        };
     result.include_source = compile_prefixes(&scope.source_cidr, Decision::INTERCEPT, false)?;
     result.exclude_source = compile_prefixes(&scope.source_cidr, Decision::PASS, false)?;
     result.force = compile_prefixes(&scope.destination_cidr, Decision::INTERCEPT, false)?;
     result.bypass = compile_prefixes(&scope.destination_cidr, Decision::PASS, false)?;
     if scope.source_cidr.iter().any(|r| r.echo_reply) {
-        return Err(Error::new(format!(
-            "invalid {name} source CIDR decision: echo reply applies to destinations"
-        )));
+        return Err(Error::new(format!("invalid {name} source CIDR decision: echo reply applies to destinations")));
     }
     if scope.destination_cidr.iter().any(|r| r.echo_reply && r.action != Decision::INTERCEPT) {
         return Err(Error::new(format!("invalid {name} destination CIDR decision: echo reply requires intercept")));
@@ -327,7 +326,10 @@ fn canonicalize_mac_addresses(addresses: Vec<MacAddress>) -> Vec<MacAddress> {
 
 /// sing-ebpf `internal/core/policy.go::compileUIDActionPolicy`: (LPM keys of the exceptions to the
 /// default, default is bypass).
-pub fn compile_uid_action_policy(decisions: &[UidDecision], default_action: Decision) -> Result<(Vec<UidLpmKey>, bool)> {
+pub fn compile_uid_action_policy(
+    decisions: &[UidDecision],
+    default_action: Decision,
+) -> Result<(Vec<UidLpmKey>, bool)> {
     if !default_action.valid() {
         return Err(Error::new("invalid eBPF UID default action"));
     }
@@ -543,8 +545,10 @@ mod tests {
     // sing-ebpf internal/core/policy_test.go::TestCompileHostAddresses
     #[test]
     fn test_compile_host_addresses() {
-        let addrs: Vec<IpAddr> =
-            ["2001:db8::2", "192.0.2.2", "::ffff:192.0.2.1", "2001:db8::1", "192.0.2.2"].iter().map(|s| s.parse().unwrap()).collect();
+        let addrs: Vec<IpAddr> = ["2001:db8::2", "192.0.2.2", "::ffff:192.0.2.1", "2001:db8::1", "192.0.2.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
         let (v4, v6) = compile_host_addresses(&addrs);
         assert_eq!(v4, vec![[192, 0, 2, 1], [192, 0, 2, 2]]);
         let a1: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
@@ -603,22 +607,28 @@ mod tests {
     // sing-ebpf internal/core/policy_test.go::TestCompileExcludeOnlyUIDPolicy
     #[test]
     fn test_compile_exclude_only_uid_policy() {
-        let (e, bypass) =
-            compile_uid_action_policy(&[UidDecision { start: 1000, end: 1999, action: Decision::PASS }], Decision::INTERCEPT)
-                .unwrap();
+        let (e, bypass) = compile_uid_action_policy(
+            &[UidDecision { start: 1000, end: 1999, action: Decision::PASS }],
+            Decision::INTERCEPT,
+        )
+        .unwrap();
         assert!(!bypass && uid_matches(1500, &e) && !uid_matches(2000, &e));
     }
 
     // sing-ebpf internal/core/policy_test.go::TestCompileUID1052UsesConfiguredPolicy
     #[test]
     fn test_compile_uid1052_uses_configured_policy() {
-        let (e, bypass) =
-            compile_uid_action_policy(&[UidDecision { start: 1052, end: 1052, action: Decision::PASS }], Decision::INTERCEPT)
-                .unwrap();
+        let (e, bypass) = compile_uid_action_policy(
+            &[UidDecision { start: 1052, end: 1052, action: Decision::PASS }],
+            Decision::INTERCEPT,
+        )
+        .unwrap();
         assert!(!bypass && uid_matches(1052, &e));
-        let (e, bypass) =
-            compile_uid_action_policy(&[UidDecision { start: 1052, end: 1052, action: Decision::INTERCEPT }], Decision::PASS)
-                .unwrap();
+        let (e, bypass) = compile_uid_action_policy(
+            &[UidDecision { start: 1052, end: 1052, action: Decision::INTERCEPT }],
+            Decision::PASS,
+        )
+        .unwrap();
         assert!(bypass && uid_matches(1052, &e));
     }
 
@@ -697,7 +707,12 @@ mod tests {
         compile_action_policy(&ActionPolicy {
             local: ActionScope {
                 default: Decision::PASS,
-                destination_port: vec![PortDecision { protocol: T, port: 443, action: Decision::INTERCEPT, ..Default::default() }],
+                destination_port: vec![PortDecision {
+                    protocol: T,
+                    port: 443,
+                    action: Decision::INTERCEPT,
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             ..Default::default()
@@ -802,7 +817,13 @@ mod tests {
                 for after in [false, true] {
                     let scope = ActionScope {
                         default: Decision::PASS,
-                        destination_port: vec![PortDecision { protocol: U, port, action, after_selectors: after, drop_if_selected: false }],
+                        destination_port: vec![PortDecision {
+                            protocol: U,
+                            port,
+                            action,
+                            after_selectors: after,
+                            drop_if_selected: false,
+                        }],
                         ..Default::default()
                     };
                     let policy = compile_action_policy(&ActionPolicy { local: scope.clone(), shared: scope }).unwrap();
@@ -845,7 +866,13 @@ mod tests {
     // rejection "selected port drop requires a TC local data plane" belongs to PrepareCgroup, B1c)
     #[test]
     fn test_selected_port_drop() {
-        let mut port = PortDecision { protocol: U, port: 443, action: Decision::INTERCEPT, after_selectors: false, drop_if_selected: true };
+        let mut port = PortDecision {
+            protocol: U,
+            port: 443,
+            action: Decision::INTERCEPT,
+            after_selectors: false,
+            drop_if_selected: true,
+        };
         let compile = |p: PortDecision| {
             compile_action_policy(&ActionPolicy {
                 local: ActionScope { default: Decision::INTERCEPT, destination_port: vec![p], ..Default::default() },
@@ -869,10 +896,15 @@ mod tests {
         let exact = MarkMatch { mark: 0xff, mask: 0xffffffff };
         assert_eq!(normalize_library_bypass_marks(&[tailscale, exact, tailscale]).unwrap(), vec![tailscale, exact]);
         assert!(normalize_library_bypass_marks(&[]).unwrap().is_empty());
-        for bad in [MarkMatch { mark: 0, mask: 0 }, MarkMatch { mark: 0x80000, mask: 0 }, MarkMatch { mark: 0x80001, mask: 0xff0000 }] {
+        for bad in [
+            MarkMatch { mark: 0, mask: 0 },
+            MarkMatch { mark: 0x80000, mask: 0 },
+            MarkMatch { mark: 0x80001, mask: 0xff0000 },
+        ] {
             assert!(normalize_library_bypass_marks(&[bad]).is_err());
         }
-        let too_many: Vec<MarkMatch> = (0..=MAX_BYPASS_MARKS as u32).map(|i| MarkMatch { mark: i + 1, mask: 0xffffffff }).collect();
+        let too_many: Vec<MarkMatch> =
+            (0..=MAX_BYPASS_MARKS as u32).map(|i| MarkMatch { mark: i + 1, mask: 0xffffffff }).collect();
         assert!(normalize_library_bypass_marks(&too_many).is_err());
     }
 

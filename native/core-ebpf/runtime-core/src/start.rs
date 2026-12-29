@@ -135,7 +135,9 @@ pub fn needs_lpm_policy(cfg: &StartConfig) -> bool {
     {
         return true;
     }
-    if (local && fake_ip_force_intercept_required(cfg, false)) || (shared && fake_ip_force_intercept_required(cfg, true)) {
+    if (local && fake_ip_force_intercept_required(cfg, false))
+        || (shared && fake_ip_force_intercept_required(cfg, true))
+    {
         return true;
     }
     if (cfg.local_socket_assign() || cfg.local_cgroup()) && (p.local_include_uid > 0 || p.local_exclude_uid > 0) {

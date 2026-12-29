@@ -274,7 +274,12 @@ mod tests {
     #[test]
     fn test_resolve_android_uid_policy() {
         let mut pm = TestPackageManager::default();
-        for (p, id) in [("com.example.include", 10001), ("com.example.shared", 10002), ("com.example.peer", 10002), ("com.example.exclude", 10003)] {
+        for (p, id) in [
+            ("com.example.include", 10001),
+            ("com.example.shared", 10002),
+            ("com.example.peer", 10002),
+            ("com.example.exclude", 10003),
+        ] {
             pm.id_by_package.insert(p.into(), id);
         }
         pm.packages_by_id.insert(10001, vec!["com.example.include".into()]);

@@ -25,8 +25,7 @@ pub trait SelfBypassClaimer {
     fn claim(&self, instance: u64) -> bool;
 }
 
-pub const ERR_SELF_BYPASS_RELEASED: &str =
-    "eBPF self-bypass was released before the inbound initialized";
+pub const ERR_SELF_BYPASS_RELEASED: &str = "eBPF self-bypass was released before the inbound initialized";
 
 /// lifecycle_start.go::claimSelfBypass
 pub fn claim_self_bypass(
@@ -82,8 +81,7 @@ pub fn initialize(
     claim_self_bypass(plan.has_self_bypass, claimer, instance)?;
     sys.retry_retained()?;
     if plan.needs_stale_reclaim() {
-        sys.reclaim_redirect_routes()
-            .map_err(|e| format!("reclaim stale eBPF redirect routes: {e}"))?;
+        sys.reclaim_redirect_routes().map_err(|e| format!("reclaim stale eBPF redirect routes: {e}"))?;
         sys.reclaim_shared_rewrite_localnet()
             .map_err(|e| format!("reclaim stale eBPF route_localnet settings: {e}"))?;
     }
@@ -123,13 +121,7 @@ impl<S: RecoveryScheduler> Default for CgroupRecovery<S> {
 impl<S: RecoveryScheduler> CgroupRecovery<S> {
     /// startCgroupRecoveryScheduler. `has_backend`/`udp_timeout_positive` gate it; a second
     /// start while one runs drops the new scheduler unstarted. Returns true if started.
-    pub fn start(
-        &self,
-        has_backend: bool,
-        udp_timeout_positive: bool,
-        mut scheduler: S,
-        ringbuf: bool,
-    ) -> bool {
+    pub fn start(&self, has_backend: bool, udp_timeout_positive: bool, mut scheduler: S, ringbuf: bool) -> bool {
         if !has_backend || !udp_timeout_positive {
             return false;
         }

@@ -33,11 +33,7 @@ pub fn known_unsafe_lpm_trie_release(release: &str) -> bool {
     if parts.len() < 3 {
         return false;
     }
-    match (
-        leading_version_number(parts[0]),
-        leading_version_number(parts[1]),
-        leading_version_number(parts[2]),
-    ) {
+    match (leading_version_number(parts[0]), leading_version_number(parts[1]), leading_version_number(parts[2])) {
         (Some(6), Some(6), Some(patch)) => patch < 47,
         _ => false,
     }
@@ -60,10 +56,7 @@ pub fn detect_lpm_trie_kernel_safety(host: &dyn KernelHost) -> LpmTrieKernelSafe
     if !known_unsafe_lpm_trie_release(&safety.release) {
         return safety;
     }
-    let fixed = host
-        .vmlinux_btf()
-        .map(|btf| contains(&btf, LPM_TRIE_FLEXIBLE_KEY_FIX.as_bytes()))
-        .unwrap_or(false);
+    let fixed = host.vmlinux_btf().map(|btf| contains(&btf, LPM_TRIE_FLEXIBLE_KEY_FIX.as_bytes())).unwrap_or(false);
     safety.unsafe_ = !fixed;
     safety
 }
@@ -144,10 +137,7 @@ pub fn classify_probe_error(err: Option<ProbeError>) -> ProbeStatus {
 }
 
 /// kernel_probe.go::memlockProbeResult.
-pub fn memlock_probe_result(
-    limit: Result<(u64, u64), String>,
-    raise_err: Option<&str>,
-) -> (ProbeStatus, String) {
+pub fn memlock_probe_result(limit: Result<(u64, u64), String>, raise_err: Option<&str>) -> (ProbeStatus, String) {
     match limit {
         Err(read_err) => {
             let mut d = format!("The process limit could not be read: {read_err}");

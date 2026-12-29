@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 
 use crate::consts::{ANDROID_USER_RANGE, MAX_BYPASS_MARKS, PROTOCOL_TCP, PROTOCOL_UDP, TC_POLICY_PORT_CAPACITY};
-use crate::options::{parse_uint_base0, EbpfListenerOptions, EbpfLocalOptions, EbpfMarkMatch, EbpfSharedOptions, OptPrefix};
+use crate::options::{
+    parse_uint_base0, EbpfListenerOptions, EbpfLocalOptions, EbpfMarkMatch, EbpfSharedOptions, OptPrefix,
+};
 use crate::policy::{MacAddress, MarkMatch, UidRange};
 use crate::prefix::{prefixes_overlap, Prefix};
 use crate::{Error, Result};
@@ -95,8 +97,11 @@ pub fn new_data_plane_plan(local_enabled: bool, local: &str, shared_enabled: boo
         plan.local = if local == LOCAL_DATA_PLANE_CGROUP { DataPlaneKind::Cgroup } else { DataPlaneKind::SocketAssign };
     }
     if shared_enabled {
-        plan.shared =
-            if shared == SHARED_DATA_PLANE_PACKET_REWRITE { DataPlaneKind::PacketRewrite } else { DataPlaneKind::SocketAssign };
+        plan.shared = if shared == SHARED_DATA_PLANE_PACKET_REWRITE {
+            DataPlaneKind::PacketRewrite
+        } else {
+            DataPlaneKind::SocketAssign
+        };
     }
     plan
 }
@@ -275,7 +280,8 @@ pub fn validate_fakeip_icmp(
     }
     let has_local_tc = local_enabled && local_data_plane == LOCAL_DATA_PLANE_SOCKET_ASSIGN;
     let has_shared = shared_enabled
-        && (shared_data_plane == SHARED_DATA_PLANE_SOCKET_ASSIGN || shared_data_plane == SHARED_DATA_PLANE_PACKET_REWRITE);
+        && (shared_data_plane == SHARED_DATA_PLANE_SOCKET_ASSIGN
+            || shared_data_plane == SHARED_DATA_PLANE_PACKET_REWRITE);
     if has_local_tc || has_shared {
         return Ok(());
     }
@@ -681,19 +687,28 @@ mod tests {
         let sd = EbpfSharedOptions::default;
         assert!(validate_shared_options(false, &EbpfSharedOptions { interface: s(&["ap0"]), ..sd() }).is_err());
         assert!(validate_local_options(false, &EbpfLocalOptions { data_plane: "cgroup".into(), ..d() }).is_err());
-        assert!(validate_shared_options(false, &EbpfSharedOptions { data_plane: "packet_rewrite".into(), ..sd() }).is_err());
+        assert!(
+            validate_shared_options(false, &EbpfSharedOptions { data_plane: "packet_rewrite".into(), ..sd() }).is_err()
+        );
         assert!(validate_shared_options(false, &EbpfSharedOptions { ipv6: Some(false), ..sd() }).is_err());
-        assert!(validate_shared_options(false, &EbpfSharedOptions { bypass_private_address: Some(false), ..sd() }).is_err());
-        assert!(validate_shared_options(false, &EbpfSharedOptions { allow_default_upstream_interface: true, ..sd() }).is_err());
+        assert!(
+            validate_shared_options(false, &EbpfSharedOptions { bypass_private_address: Some(false), ..sd() }).is_err()
+        );
+        assert!(validate_shared_options(false, &EbpfSharedOptions { allow_default_upstream_interface: true, ..sd() })
+            .is_err());
         assert!(validate_shared_options(false, &EbpfSharedOptions { bypass_rule_set: s(&["rules"]), ..sd() }).is_err());
         // kite: local.fake6 in the same scope rule
         assert_eq!(
-            validate_local_fake6_scope(false, &EbpfLocalOptions { fake6: Some("fd00:c0c0::1".into()), ..d() }).unwrap_err().0,
+            validate_local_fake6_scope(false, &EbpfLocalOptions { fake6: Some("fd00:c0c0::1".into()), ..d() })
+                .unwrap_err()
+                .0,
             "local.fake6 requires local interception"
         );
         // error order: the first matching upstream check wins
         assert_eq!(
-            validate_local_options(false, &EbpfLocalOptions { cgroup_path: "/x".into(), ipv6: Some(true), ..d() }).unwrap_err().0,
+            validate_local_options(false, &EbpfLocalOptions { cgroup_path: "/x".into(), ipv6: Some(true), ..d() })
+                .unwrap_err()
+                .0,
             "local.cgroup-path requires local interception"
         );
     }
@@ -702,22 +717,52 @@ mod tests {
     #[test]
     fn test_validate_port_policy_capacity() {
         let half = (TC_POLICY_PORT_CAPACITY / 2) as u16;
-        validate_port_policy_capacity("local bypass-port", &[PortRange { start: 1, end: half }], DNS_MODE_OFF, true, true).unwrap();
-        let e = validate_port_policy_capacity("local bypass-port", &[PortRange { start: 1, end: half + 1 }], DNS_MODE_OFF, true, true)
-            .unwrap_err();
-        assert_eq!(e.0, "local bypass-port expands to 4098 port policy entries, exceeding eBPF TC port policy capacity 4096");
+        validate_port_policy_capacity(
+            "local bypass-port",
+            &[PortRange { start: 1, end: half }],
+            DNS_MODE_OFF,
+            true,
+            true,
+        )
+        .unwrap();
+        let e = validate_port_policy_capacity(
+            "local bypass-port",
+            &[PortRange { start: 1, end: half + 1 }],
+            DNS_MODE_OFF,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.0,
+            "local bypass-port expands to 4098 port policy entries, exceeding eBPF TC port policy capacity 4096"
+        );
     }
 
     // sing-box protocol/ebpf/inbound_test.go::TestNormalizeBypassMarks
     #[test]
     fn test_normalize_bypass_marks() {
         let m = |mark, mask| EbpfMarkMatch { mark: FwMark(mark), mask: FwMark(mask) };
-        let rules = normalize_bypass_marks(&[m(0x40000000, 0xf0000000), m(0x42, 0xffffffff), m(0x40000000, 0xf0000000)]).unwrap();
-        assert_eq!(rules, vec![MarkMatch { mark: 0x40000000, mask: 0xf0000000 }, MarkMatch { mark: 0x42, mask: 0xffffffff }]);
-        assert_eq!(normalize_bypass_marks(&[m(1, 0)]).unwrap_err().0, "invalid local.bypass-mark: mask must be non-zero");
-        assert_eq!(normalize_bypass_marks(&[m(0x10, 0x0f)]).unwrap_err().0, "invalid local.bypass-mark: mark has bits outside mask");
+        let rules =
+            normalize_bypass_marks(&[m(0x40000000, 0xf0000000), m(0x42, 0xffffffff), m(0x40000000, 0xf0000000)])
+                .unwrap();
+        assert_eq!(
+            rules,
+            vec![MarkMatch { mark: 0x40000000, mask: 0xf0000000 }, MarkMatch { mark: 0x42, mask: 0xffffffff }]
+        );
+        assert_eq!(
+            normalize_bypass_marks(&[m(1, 0)]).unwrap_err().0,
+            "invalid local.bypass-mark: mask must be non-zero"
+        );
+        assert_eq!(
+            normalize_bypass_marks(&[m(0x10, 0x0f)]).unwrap_err().0,
+            "invalid local.bypass-mark: mark has bits outside mask"
+        );
         let too_many: Vec<_> = (0..=MAX_BYPASS_MARKS as u32).map(|i| m(i, 0xffffffff)).collect();
-        assert_eq!(normalize_bypass_marks(&too_many).unwrap_err().0, "local.bypass-mark exceeds maximum entries: 17 > 16");
+        assert_eq!(
+            normalize_bypass_marks(&too_many).unwrap_err().0,
+            "local.bypass-mark exceeds maximum entries: 17 > 16"
+        );
     }
 
     // sing-box protocol/ebpf/inbound_test.go::TestNormalizeLocalDataPlane
@@ -733,12 +778,24 @@ mod tests {
                 "cgroup",
                 "/sys/fs/cgroup/sing-box",
             ),
-            (EbpfLocalOptions { cgroup_path: "/sys/fs/cgroup/sing-box".into(), ..d() }, "cgroup", "/sys/fs/cgroup/sing-box"),
+            (
+                EbpfLocalOptions { cgroup_path: "/sys/fs/cgroup/sing-box".into(), ..d() },
+                "cgroup",
+                "/sys/fs/cgroup/sing-box",
+            ),
             (EbpfLocalOptions { cgroup_path: "/sys/fs/cgroup//a/../b/".into(), ..d() }, "cgroup", "/sys/fs/cgroup/b"),
             (EbpfLocalOptions { netns_filter: Some(false), ..d() }, "cgroup", ""),
-            (EbpfLocalOptions { data_plane: "socket_assign".into(), netns_filter: Some(false), ..d() }, "socket_assign", ""),
+            (
+                EbpfLocalOptions { data_plane: "socket_assign".into(), netns_filter: Some(false), ..d() },
+                "socket_assign",
+                "",
+            ),
             (EbpfLocalOptions { netns_filter: Some(true), ..d() }, "cgroup", ""),
-            (EbpfLocalOptions { data_plane: "socket_assign".into(), netns_filter: Some(true), ..d() }, "socket_assign", ""),
+            (
+                EbpfLocalOptions { data_plane: "socket_assign".into(), netns_filter: Some(true), ..d() },
+                "socket_assign",
+                "",
+            ),
         ] {
             let (p, c) = normalize_local_data_plane(&o).unwrap();
             assert_eq!((p, c.as_str()), (plane, path), "{o:?}");
@@ -751,9 +808,13 @@ mod tests {
             assert!(normalize_local_data_plane(&o).is_err(), "{o:?}");
         }
         assert_eq!(
-            normalize_local_data_plane(&EbpfLocalOptions { data_plane: "socket_assign".into(), cgroup_path: "/a".into(), ..d() })
-                .unwrap_err()
-                .0,
+            normalize_local_data_plane(&EbpfLocalOptions {
+                data_plane: "socket_assign".into(),
+                cgroup_path: "/a".into(),
+                ..d()
+            })
+            .unwrap_err()
+            .0,
             "local.cgroup-path requires local.data-plane=cgroup"
         );
     }
@@ -761,7 +822,8 @@ mod tests {
     // sing-box protocol/ebpf/selection_test.go::TestLegacyTCNameRequiresMigration
     #[test]
     fn test_legacy_tc_name_requires_migration() {
-        let e = normalize_local_data_plane(&EbpfLocalOptions { data_plane: "tc".into(), ..Default::default() }).unwrap_err();
+        let e = normalize_local_data_plane(&EbpfLocalOptions { data_plane: "tc".into(), ..Default::default() })
+            .unwrap_err();
         assert_eq!(e.0, "unknown local.data-plane: tc");
     }
 
@@ -774,20 +836,24 @@ mod tests {
     // sing-box protocol/ebpf/inbound_test.go::TestParsePortRanges
     #[test]
     fn test_parse_port_ranges() {
-        let r = parse_port_ranges(
-            "local.bypass-port",
-            &[443, 80],
-            &["8000:8002".into(), "81:82".into(), "82:83".into()],
-        )
-        .unwrap();
+        let r =
+            parse_port_ranges("local.bypass-port", &[443, 80], &["8000:8002".into(), "81:82".into(), "82:83".into()])
+                .unwrap();
         assert_eq!(
             r,
-            vec![PortRange { start: 80, end: 83 }, PortRange { start: 443, end: 443 }, PortRange { start: 8000, end: 8002 }]
+            vec![
+                PortRange { start: 80, end: 83 },
+                PortRange { start: 443, end: 443 },
+                PortRange { start: 8000, end: 8002 }
+            ]
         );
         for bad in ["0:1", "2:1", "1", "1:65536"] {
             assert!(parse_port_ranges("local.bypass-port", &[], &[bad.into()]).is_err(), "{bad}");
         }
-        assert_eq!(parse_port_ranges("local.bypass-port", &[0], &[]).unwrap_err().0, "local.bypass-port contains port 0");
+        assert_eq!(
+            parse_port_ranges("local.bypass-port", &[0], &[]).unwrap_err().0,
+            "local.bypass-port contains port 0"
+        );
         assert_eq!(parse_port_ranges("x", &[], &["1".into()]).unwrap_err().0, "x invalid range: 1");
         assert_eq!(parse_port_ranges("x", &[], &["0:1".into()]).unwrap_err().0, "x invalid range start: 0:1");
         assert_eq!(parse_port_ranges("x", &[], &["2:1".into()]).unwrap_err().0, "x invalid range end: 2:1");
@@ -806,18 +872,27 @@ mod tests {
         assert_eq!(normalize_enablement(Some(true), None).unwrap(), (true, false));
         assert_eq!(normalize_enablement(None, Some(true)).unwrap(), (false, true));
         assert_eq!(normalize_enablement(Some(true), Some(true)).unwrap(), (true, true));
-        assert_eq!(normalize_enablement(Some(false), None).unwrap_err().0, "local.enabled or shared.enabled must be enabled");
+        assert_eq!(
+            normalize_enablement(Some(false), None).unwrap_err().0,
+            "local.enabled or shared.enabled must be enabled"
+        );
         assert!(normalize_enablement(None, Some(false)).is_err());
     }
 
     // sing-box protocol/ebpf/inbound_test.go::TestNormalizeSharedDataPlane
     #[test]
     fn test_normalize_shared_data_plane() {
-        for (i, o) in [("", "packet_rewrite"), ("socket_assign", "socket_assign"), ("packet_rewrite", "packet_rewrite")] {
-            assert_eq!(normalize_shared_data_plane(&EbpfSharedOptions { data_plane: i.into(), ..Default::default() }).unwrap(), o);
+        for (i, o) in [("", "packet_rewrite"), ("socket_assign", "socket_assign"), ("packet_rewrite", "packet_rewrite")]
+        {
+            assert_eq!(
+                normalize_shared_data_plane(&EbpfSharedOptions { data_plane: i.into(), ..Default::default() }).unwrap(),
+                o
+            );
         }
         assert_eq!(
-            normalize_shared_data_plane(&EbpfSharedOptions { data_plane: "invalid".into(), ..Default::default() }).unwrap_err().0,
+            normalize_shared_data_plane(&EbpfSharedOptions { data_plane: "invalid".into(), ..Default::default() })
+                .unwrap_err()
+                .0,
             "unknown shared.data-plane: invalid"
         );
     }
@@ -845,7 +920,9 @@ mod tests {
     // sing-box protocol/ebpf/inbound_test.go::TestNormalizeDNSMode
     #[test]
     fn test_normalize_dns_mode() {
-        for (i, o) in [("", "respect_policy"), ("hijack", "hijack"), ("respect_policy", "respect_policy"), ("off", "off")] {
+        for (i, o) in
+            [("", "respect_policy"), ("hijack", "hijack"), ("respect_policy", "respect_policy"), ("off", "off")]
+        {
             assert_eq!(normalize_dns_mode(i).unwrap(), o);
         }
         for bad in ["disabled", "respect_bypass", "respect_bypass_hijack"] {
@@ -880,7 +957,13 @@ mod tests {
     // sing-box protocol/ebpf/fakeip_icmp_config_test.go::TestNormalizeFakeIPICMP
     #[test]
     fn test_normalize_fakeip_icmp() {
-        for (mode, enabled, err) in [("", false, false), ("off", false, false), ("reply", true, false), ("REPLY", false, true), ("on", false, true)] {
+        for (mode, enabled, err) in [
+            ("", false, false),
+            ("off", false, false),
+            ("reply", true, false),
+            ("REPLY", false, true),
+            ("on", false, true),
+        ] {
             let r = normalize_fakeip_icmp(mode);
             assert_eq!(r.is_err(), err, "{mode}");
             if let Ok(v) = r {

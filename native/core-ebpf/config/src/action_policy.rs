@@ -2,7 +2,9 @@
 //! FakeIP, bypass-exclude, DNS-mode and port semantics into final sing-ebpf actions
 //! (`policy::ActionPolicy`), then `policy::compile_action_policy`. Plus the pure
 //! `lifecycle_start.go::needsLPMPolicy` and the data-plane selectors of `inbound.go`.
-use crate::config::{DataPlaneKind, DataPlanePlan, LocalUidPolicy, PortRange, DNS_MODE_HIJACK, DNS_MODE_OFF, DNS_MODE_RESPECT_POLICY};
+use crate::config::{
+    DataPlaneKind, DataPlanePlan, LocalUidPolicy, PortRange, DNS_MODE_HIJACK, DNS_MODE_OFF, DNS_MODE_RESPECT_POLICY,
+};
 use crate::consts::{PROTOCOL_TCP, PROTOCOL_UDP};
 use crate::policy::{
     compile_action_policy, subtract_uid_ranges, ActionPolicy, ActionScope, CidrDecision, CompiledPolicy, Decision,
@@ -77,7 +79,8 @@ impl PolicyInputs {
     pub fn compile_process_uid_policy(&self) -> (Vec<UidDecision>, Decision) {
         if self.local_policy.include_uid_configured {
             let inc = subtract_uid_ranges(&self.local_policy.include_uid, &self.local_policy.exclude_uid);
-            let d = inc.iter().map(|u| UidDecision { start: u.start, end: u.end, action: Decision::INTERCEPT }).collect();
+            let d =
+                inc.iter().map(|u| UidDecision { start: u.start, end: u.end, action: Decision::INTERCEPT }).collect();
             return (d, Decision::PASS);
         }
         let d = self
@@ -96,7 +99,13 @@ impl PolicyInputs {
 
     /// sing-box `action_policy.go::Inbound.compileActionPolicy`
     pub fn compile_action_policy(&self) -> Result<CompiledPolicyCandidate> {
-        self.build_candidate_policy(self.pre_match.clone(), &[], &[], self.local_has_rule_sets, self.shared_has_rule_sets)
+        self.build_candidate_policy(
+            self.pre_match.clone(),
+            &[],
+            &[],
+            self.local_has_rule_sets,
+            self.shared_has_rule_sets,
+        )
     }
 
     /// sing-box `action_policy.go::Inbound.buildCandidatePolicy`
@@ -136,7 +145,8 @@ impl PolicyInputs {
             self.enable_tcp,
             self.enable_udp,
         );
-        policy.shared.default = shared_source_default(self.shared_include_source_cidr.len(), self.shared_include_mac.len());
+        policy.shared.default =
+            shared_source_default(self.shared_include_source_cidr.len(), self.shared_include_mac.len());
         for p in &self.shared_include_source_cidr {
             policy.shared.source_cidr.push(CidrDecision::new(*p, Decision::INTERCEPT));
         }
@@ -329,7 +339,13 @@ pub fn append_destination_policy(
 
 /// sing-box `action_policy.go::appendPortDecisions`
 pub fn append_port_decisions(scope: &mut ActionScope, bypass: &[PortRange], dns_mode: &str, tcp: bool, udp: bool) {
-    let d = |protocol, port, action, after| PortDecision { protocol, port, action, after_selectors: after, drop_if_selected: false };
+    let d = |protocol, port, action, after| PortDecision {
+        protocol,
+        port,
+        action,
+        after_selectors: after,
+        drop_if_selected: false,
+    };
     for r in bypass {
         for port in r.start..=r.end {
             if port == 53 && dns_mode != DNS_MODE_OFF {
@@ -397,7 +413,12 @@ mod tests {
     fn test_private_bypass_options_remain_independent() {
         for local in [false, true] {
             for shared in [false, true] {
-                let mut i = PolicyInputs { shared_bypass_private: shared, enable_tcp: true, enable_udp: true, ..Default::default() };
+                let mut i = PolicyInputs {
+                    shared_bypass_private: shared,
+                    enable_tcp: true,
+                    enable_udp: true,
+                    ..Default::default()
+                };
                 i.local_policy.bypass_private_address = local;
                 let c = i.compile_action_policy().unwrap();
                 for (enabled, d) in [(local, &c.local_initial_destinations), (shared, &c.shared_initial_destinations)] {
@@ -460,7 +481,17 @@ mod tests {
     #[test]
     fn test_append_destination_policy_forces_bypass_exclude() {
         let mut s = ActionScope::default();
-        append_destination_policy(&mut s, true, &[], DNS_MODE_RESPECT_POLICY, None, None, &[p("100.64.0.0/10")], true, true);
+        append_destination_policy(
+            &mut s,
+            true,
+            &[],
+            DNS_MODE_RESPECT_POLICY,
+            None,
+            None,
+            &[p("100.64.0.0/10")],
+            true,
+            true,
+        );
         assert!(s.destination_cidr.contains(&CidrDecision::new(p("100.64.0.0/10"), Decision::INTERCEPT)));
     }
 
@@ -523,7 +554,8 @@ mod tests {
                                     shared_ipv6: s6,
                                     ..Default::default()
                                 };
-                                let want = le && local == "socket_assign" && l6 || se && shared == "socket_assign" && s6;
+                                let want =
+                                    le && local == "socket_assign" && l6 || se && shared == "socket_assign" && s6;
                                 assert_eq!(i.socket_assign_ipv6_enabled(), want);
                             }
                         }
