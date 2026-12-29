@@ -203,6 +203,24 @@ function cnDirectText(v: string, c: CnDirectStatus | null | undefined): string {
 
 /** 网络 → 国内直连: the three-way EBPF_DIRECT_CN choice (like Fake6Prefer), what the last
  * generation decided (status API cnDirect) and, in loose mode, the rules it overrides. */
+/** Loose mode's warnings hold rule lines (「第 N 条规则…」), a 「另有 K 条…」 line for the rules
+ *  past the list's cap, and notes that are no rule (the profile's mode, no GEOIP,CN,DIRECT):
+ *  the title counts the rules, not the lines. */
+export function overriddenRules(warnings: string[]): number {
+  let n = 0;
+  for (const w of warnings) {
+    if (w.startsWith('第 ')) n += 1;
+    const m = /^另有 (\d+) 条/.exec(w);
+    if (m) n += Number(m[1]);
+  }
+  return n;
+}
+
+function overriddenTitle(warnings: string[]): string {
+  const n = overriddenRules(warnings);
+  return n > 0 ? `被覆盖的规则（${n}）` : `注意事项（${warnings.length}）`;
+}
+
 function CnDirectSection() {
   const { get, save, s } = useSettings();
   const saving = usePending().includes('正在保存设置');
@@ -237,7 +255,7 @@ function CnDirectSection() {
       {strictGlobal && <ListItem icon="close" title="当前是全局模式" subtitle="严格档按规则模式生成：运行中切到全局后，国内 IP 仍在 eBPF 层直连，与核心的模式不一致。要国内 IP 也走代理，请切回规则模式或关闭国内直连。" />}
       {uidRules.length > 0 && <ListItem title={`按应用交给核心的规则（${uidRules.length} 条，${c?.excludeUids ?? 0} 个 uid）`} subtitle={<>{uidRules.map((r) => <div key={r.index} class="cn-warning">{`第 ${r.index} 条「${r.rule}」`}</div>)}</>} />}
       {loose && <ListItem title="全局模式" subtitle="全局模式下国内 IP 仍直连（eBPF 层先放行，核心的模式管不到）" />}
-      {loose && warnings.length > 0 && <ListItem title={`被覆盖的规则（${warnings.length}）`} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}
+      {loose && warnings.length > 0 && <ListItem title={overriddenTitle(warnings)} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}
       {loose && c && cnMode(c) === 'loose' && warnings.length === 0 && <ListItem title="被覆盖的规则" subtitle="没有：GEOIP,CN,DIRECT 之前没有会改变国内 IP 去向的规则" />}
     </Section>
   );
