@@ -270,18 +270,18 @@ local:
 | `Start(StageStart)` → `startInbound` | `ExternalListener::start`：20 步照 `lifecycle_start.go`；失败 = `combineStartError(err, cleanupStartFailure())` |
 | `Close` | `ExternalListener::close`：`retainForRetry` → `closeResources`（固定顺序与屏障，任一后端仍在就不拆重定向路由与 self-bypass）→ 无保留才 `releaseRetained` |
 | `NetworkManager` 切网 → `InterfaceUpdated` | engine hooks：`Engine::reset_network` 关完连接之后回调 listener 的 `interface_updated`（唯一清流边界） |
-| `router.RuleSet` / `RouteRuleStatusSource` | engine hooks：provider 快照 + 更新回调、规则快照 + 状态回调、当前模式 |
+| `router.RuleSet` | engine hooks：provider 快照 + 更新回调（`RouteRuleStatusSource` / 规则快照 / 模式不需要：预匹配对 concord 恒为空前缀，§8） |
 | `NetworkManager.EBPFSelfBypass` / dialer 注册 | socket 注册钩子：concord 自建 socket（出站 TCP / UDP、DNS 上游、入站监听、TProxy 回包、控制器、ICMP 等）创建后注册 cookie，关闭 / 拨号失败时注销 |
 | `router.NeedFindProcess` / ProcessInfo | engine hooks：concord `find-process-mode` 与规则里 PROCESS-* / UID 条件 → `need_find_process`；连接元数据带进程信息 |
-| `GetEBPFDiagnostics` | 诊断钩子（§11） |
+| `GetEBPFDiagnostics` | 可选的诊断钩子（§11）；主诊断路径是 concordd 执行预检子命令 |
 | `sing-box tools ebpf …` | 预检子命令扩展点（§11） |
 
 - 重载：concord 的重载模型保持原样（核心差异）。配置重载后 `kite-ebpf` 的规格（归一化后的字段）
   不变则 listener 原样保留，只经 engine hooks 收到规则 / provider / 模式变化；规格变了则先 `close`
   旧的再 `initialize` + `start` 新的（等价于 sing-box 整箱重启该入站）。不再有 `Handle::reload`。
 - 启动失败：listener 内部照 sing-box 回滚；核心进程按 concord 的 listener 故障模型继续运行并记
-  `ServiceFault`（`listener kite-ebpf is not started`），诊断报 `state` 与原因（核心差异：sing-box
-  整箱启动失败）。两者对流量的结果相同：没有任何接管。
+  `ServiceFault`（`listener kite-ebpf is not started`），原因写核心日志，concordd 记入 `run/last_error`
+  并在面板展示（核心差异：sing-box 整箱启动失败）。两者对流量的结果相同：没有任何接管。
 - 关闭失败登记重试（`internal/ebpfcleanup`）与启动回收遗留、instance slot 归属证明照 sing-box /
   sing-ebpf；`box_ebpf_cleanup.go` 的进程退出清理挂在核心退出路径上（`standalone::run` 返回前）。
 - concordd 不做崩溃后清理：核心被 SIGKILL 后，遗留由下一次核心启动的回收（slot 归属证明）处理，与
@@ -294,12 +294,22 @@ local:
   互认。不 pin 到 bpffs（只为与 netd 共存时用到 bpffs）。
 - 旧 kited 的 `kited_*` / `KITED_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`、fwmark 规则（表 2026、
   pref 7990、`EBPF_STEER_MARK`）与 `local 0.0.0.0/0 dev lo`、r9 的 `concord6` 只用于**一次性清理**，
-  不再创建。清理由谁、何时执行：**待定（Q9）**，见文末。
+  不再创建。
+- 一次性清理（Q9 已定案，NetProxy 无对应遗留，按原建议）：内核对象——tc handle `0x4b49` 的 filter、
+  `/sys/fs/bpf/kited`、表 2026 / pref 7990 的 fwmark 规则与该表路由、`local 0.0.0.0/0 dev lo`、r9 的
+  `concord6`——由 core-ebpf 在首次 `initialize` 用 netlink / bpf 系统调用清理一次，只用旧默认值
+  （steer mark `0x10000000`、表 2026、pref 7990，不读 settings.ini 的退役行），完成后写
+  `run/legacy-kited.done`，之后不再执行；concordd 只删自己的旧文件（`run/kited/` 等）。
+- r9 的 iptables 链（`CONCORD_EB_*` 及其在 mangle / nat 内置链里的跳转）：**待用户确认**。
+  建议：`customize.sh` 在升级安装时一次性删除（设备 Shell 只允许四个入口脚本，iptables 又不能由
+  concordd 执行；安装在系统运行中进行时，这是唯一能在本次开机内清掉它们的位置），只删跳转与这些
+  命名链、命令失败忽略，不加任何新规则。备选：不清理，靠模块升级必经的重启自然消失（iptables 不跨
+  重启），代价是升级到重启之间旧链仍在。用户确认前 B3 / customize.sh 都不实现这一项。
 - 统计不再读 pin 的 map，改走诊断（§11）。
 
 ## 11. 诊断、预检与能力检查
 
-- 内容与 schema 照 sing-box：`EBPFRuntimeDiagnostics`（`adapter/ebpf.go`；`schema_version`、
+- 运行时诊断内容（core-ebpf 内部维护，供日志与可选诊断钩子使用）与 schema 照 sing-box：`EBPFRuntimeDiagnostics`（`adapter/ebpf.go`；`schema_version`、
   `instance_id`、`state`：normal / waiting_for_interface / recovering / needs_attention、`attachments`、
   `counters`、`local` / `shared`、`self_bypass`、`tc`、`udp`、`recovery`、`policy`、`counter_samples`），
   `deriveCurrentIssue` / `deriveDiagnosticsState` 的判定顺序、500ms 合并、计数器样本带有效性与实例
@@ -308,26 +318,36 @@ local:
 - 结构化日志事件照搬（`cgroup_runtime`、`tc_runtime`、`tc_local_waiting`、`tc_local_restored`、
   `shared_active`、`shared_waiting`、`shared_attachments_changed`、`tc_attachments_changed`、
   `tc_network_restored`，`name {json}` 形式，10s 限流）。
-- **待定（Q4）诊断传输。** 建议：沿用补丁 0001 的 Clash REST，`GET /ebpf` 返回 `EBPFRuntimeDiagnostics`
-  （等价 `GetEBPFDiagnostics` 的普通请求），`GET /ebpf?deep=true` 另附 `EBPFKernelRuntimeDiagnostics`
-  （等价请求字段 `deep`）；不走 JSON-RPC（`concord run` 不开 JSON-RPC）。无钩子的核心仍 404。
-  concordd 的 `GET /ebpf` 只做展示（`concordd ebpf status|diag`、面板），不据此改任何系统状态。
+- 诊断传输（Q4 已定案，按 NetProxy）：NetProxy 只有宿主 API `POST /api/v1/diagnostics/ebpf`，内部执行
+  `sing-box tools ebpf status --mode … --json`，解析 `ProbeReport` 输出可读文本，显式 `--raw` 才返回原始 JSON；
+  预检通过不代表已挂载，实际接管以启动日志 / 请求记录为准（NetProxy `internal/inbound/diagnostic.go::
+  ResolveProbeOptions` / `Args` / `RunProbe` / `ParseProbeReport`，`ARCHITECTURE.md`「入站与应用策略」）。kite 对应：
+  - concordd 执行 `concord tools ebpf status --json`（参数由当前 settings 投影，规则同 `ResolveProbeOptions`：
+    mode 由两路启用推出 all / local / shared，local 带 `--local-data-plane`（cgroup 且有路径时带 `--cgroup-path`），
+    shared 带 `--shared-data-plane` 与第一个 `--interface`，`--network`，IPv6 为假时 `--ipv6=false`，
+    `fakeip-icmp=reply` 时 `--fakeip-icmp`），按 `ParseProbeReport` 的校验解析（mode、数据面、`preflight`、
+    `result ∈ preflight_passed / inconclusive / unsupported`、finding 状态 ∈ PASS / WARN / FAIL / UNKNOWN），
+    经 concordd 自己的 API 暴露：默认给可读中文文本，显式 raw 才给原始 JSON；面板「eBPF 诊断」显示可读文本。
+  - 文案明确「预检通过 ≠ 已接管」；实际状态看核心日志里的结构化事件（`tc_runtime` 等，照搬、写日志）。
+  - 核心不必新增运行时 `GET /ebpf`：补丁里的诊断钩子（`docs/engine-hooks.rs` ④）降为**可选**扩展点，
+    B2 可以不做；若做，内容照 `EBPFRuntimeDiagnostics`，仍只供展示。concordd 不据诊断改任何系统状态。
 - 预检：核心子命令，照 `cmd_tools_ebpf.go`：
   - `concord tools ebpf status [--mode all|local|shared] [--local-data-plane …] [--shared-data-plane …]
     [--network tcp,udp] [--interface …] [--local-interface …] [--cgroup-path …] [--ipv6=bool] [--json]
     [--fakeip-icmp] [--process-tracking]`：`ProbeKernel` 报告（`WriteKernelProbeReport[JSON]`），只读，不挂载、不改路由。
   - `concord tools ebpf cleanup-tc --interface X [--apply]`、`concord tools ebpf reclaim [--cgroup-path …]`：
     照搬为显式维护工具；concordd 不自动调用。
-  - concordd 的 `service start` 前预检与面板「eBPF 诊断」改为调 `concord tools ebpf status --json`，
-    参数由当前 settings 投影。
+  - concordd 的 `service start` 前预检与面板「eBPF 诊断」都调 `concord tools ebpf status --json`（见上）。
 - 能力检查照 `checkKernelCapabilities`：`KernelProbeOptions`（mode、两路数据面、network、shared 接口、
   cgroup-path、默认接口、IPv6、`NeedLPMPolicy`、`NeedProcessTracking`、ICMPEchoReply），`RequiredError()`
   非空 → `probe eBPF kernel capabilities`，Start 失败。6.6.0–6.6.46 在需要 LPM 时没有
   `bpf_lpm_trie_key_u8` 的 BTF 证据就拒绝，无绕过开关。SOCKMAP / SK_LOOKUP / SK_STORAGE / TCX / netkit /
   coarse time / redirect_peer / batch 等可选能力各按上游回退。
-- map 占用诊断的 `map_count` 对象：**待定（Q5）**。建议 A：Rust 手拼指令、运行时从
-  `/sys/kernel/btf/vmlinux` 解析 kfunc id；做不出来退到 C：用上游扫描兜底（`map_occupancy.go`），
-  `map_count` 报「本机不可用」。
+- map 占用诊断的 `map_count` 对象（Q5 已定案，NetProxy 直接用上游核心、无对照，按原建议）：Rust 手拼
+  指令、运行时从 `/sys/kernel/btf/vmlinux` 解析 kfunc id；做不出来时用上游扫描兜底（`map_occupancy.go`），
+  `map_count` 报「本机不可用」（`available: false`，未知不显示为 0）。
+- BPF 实现形态（Q7 已定案，按原建议）：aya-ebpf Rust 逐文件重写上游 C（Go asm 程序用 Rust 原始指令移植），
+  只出 bpfel；验证器行为靠 CI 与真机重验。依据：硬规则 Rust only；NetProxy 用上游 C + Go asm，不可照搬。
 
 ## 12. concordd 投影（settings → listener）
 
