@@ -10,6 +10,9 @@
 - **eBPF 能力诊断**：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
 - **启动前预检**：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
 
+### 修复
+- 严格档国内直连在运行中经核心控制接口切到全局（`PATCH /configs`）后，国内 IP 仍在 eBPF 层直连、绕过核心：现在严格档生成的 `ebpf:` 段带 `direct-cn-modes: [rule, direct]`，核心每次重载（含 `PATCH /configs`）按当前模式取用，全局模式下关掉国内直连（`GET /ebpf` 显示 `direct-cn: false`），切回规则模式自动恢复；Wi-Fi 自动直连切到的 direct 模式保持国内直连。宽松档不变（任何模式都直连）。面板的严格档全局警告保留。未在真机验证。
+
 ## r9-fix2（2026-12-29）
 
 ### 修复

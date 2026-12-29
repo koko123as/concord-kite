@@ -187,10 +187,13 @@ crate restarts the data plane itself (event `restart`, `reason: stale`) and keep
 `direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
 run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
 settings.ini `EBPF_DIRECT_CN` picks the mode: `0` off (default), `1` strict, `2` loose. In strict
-mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`; otherwise
-the section gets `direct-cn: false` and no file fields. In loose mode (NetProxy's
+mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`, together
+with `direct-cn-modes: [rule, direct]`, so the core turns CN direct off when it is switched to
+`global` at run time (`PATCH /configs`) and on again back in `rule` (in `direct` every destination
+goes direct anyway, which keeps Wi-Fi auto direct as it was); otherwise the section gets
+`direct-cn: false` and no file fields. In loose mode (NetProxy's
 `bypass_rule_set: ["geoip/cn"]`: matching traffic never enters ordinary routing and Proxy mode
-cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say;
+cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say, without `direct-cn-modes` (every core mode);
 the gate is still computed and every rule it would stop at becomes a warning. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
 doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
 reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address

@@ -41,6 +41,10 @@ pub const STATUS_FILE: &str = "cn_direct.json";
 /// The CN lists the core reads (relative to the module directory; see CONTRACT / write_cn_lists).
 pub const DIRECT_V4_FILE: &str = "run/kited/cn4.txt";
 pub const DIRECT_V6_FILE: &str = "run/kited/cn6.txt";
+/// `direct-cn-modes` in strict mode: the core modes in which the gate's proof still holds (in
+/// `direct` every destination goes direct anyway). The core turns `direct-cn` off in any other mode
+/// it is switched to at run time (`PATCH /configs` to `global`), and on again back in `rule`.
+pub const STRICT_CORE_MODES: [&str; 2] = ["rule", "direct"];
 
 /// settings.ini EBPF_DIRECT_CN: 0 off, 1 strict (only when the rule-order gate passes), 2 loose
 /// (always, the gate only warns). Anything else is off, as the old bool switch read it.
@@ -446,7 +450,8 @@ fn loose_reason(r: &str) -> String {
 }
 
 /// The `ebpf:` section's direct-cn fields for this state: `direct-cn: true` with the two list
-/// files when active, else `direct-cn: false` and no file fields.
+/// files when active (strict mode adds `direct-cn-modes: [rule, direct]`, loose mode applies in
+/// every mode), else `direct-cn: false` and no file fields.
 pub fn apply_section(eb: &mut Map, st: &CnState) {
     if st.active() {
         eb.insert("direct-cn", Value::Bool(true));
@@ -456,6 +461,11 @@ pub fn apply_section(eb: &mut Map, st: &CnState) {
         eb.insert("direct-cn", Value::Bool(false));
         eb.remove("direct-v4-file");
         eb.remove("direct-v6-file");
+    }
+    if st.active() && st.mode == CnMode::Strict {
+        eb.insert("direct-cn-modes", Value::Arr(STRICT_CORE_MODES.iter().map(|m| Value::str(*m)).collect()));
+    } else {
+        eb.remove("direct-cn-modes");
     }
 }
 
@@ -639,17 +649,28 @@ mod tests {
         assert_eq!(eb(&on).get("direct-cn"), Some(&Value::Bool(true)));
         assert_eq!(eb(&on).get("direct-v4-file").and_then(Value::as_str), Some(DIRECT_V4_FILE));
         assert_eq!(eb(&on).get("direct-v6-file").and_then(Value::as_str), Some(DIRECT_V6_FILE));
+        // strict: only while the core runs in rule (or direct) mode (F3-1: PATCH /configs to global)
+        assert_eq!(eb(&on).get("direct-cn-modes"), Some(&Value::Arr(vec![Value::str("rule"), Value::str("direct")])));
         // setting off: false, no file fields, gate still reported
         let mut off = cfg(Some("rule"), &rules, true);
         let st = apply(&mut off, CnMode::Off);
         assert!(!st.active() && st.gate.is_ok());
         assert_eq!(eb(&off).get("direct-cn"), Some(&Value::Bool(false)));
         assert!(eb(&off).get("direct-v4-file").is_none() && eb(&off).get("direct-v6-file").is_none());
+        assert!(eb(&off).get("direct-cn-modes").is_none());
         // setting on, gate closed
         let mut bad = cfg(None, &["DOMAIN-SUFFIX,x.com,Proxy", "GEOIP,CN,DIRECT"], true);
         let st = apply(&mut bad, CnMode::Strict);
         assert!(!st.active());
         assert_eq!(eb(&bad).get("direct-cn"), Some(&Value::Bool(false)));
+        assert!(eb(&bad).get("direct-cn-modes").is_none());
+        // a stale direct-cn-modes (an earlier strict generation) is removed when the gate closes
+        let mut stale = cfg(None, &["DOMAIN-SUFFIX,x.com,Proxy", "GEOIP,CN,DIRECT"], true);
+        if let Some(Value::Obj(e)) = stale.get_mut("ebpf") {
+            e.insert("direct-cn-modes", Value::str("rule"));
+        }
+        apply(&mut stale, CnMode::Strict);
+        assert!(eb(&stale).get("direct-cn-modes").is_none());
         // not rule mode
         let mut g = cfg(Some("Global"), &rules, true);
         assert_eq!(apply(&mut g, CnMode::Strict).gate, Err(GateReason::Mode("Global".into())));
@@ -708,6 +729,7 @@ mod tests {
         assert_eq!(eb(&c).get("direct-cn"), Some(&Value::Bool(true)));
         assert_eq!(eb(&c).get("direct-v4-file").and_then(Value::as_str), Some(DIRECT_V4_FILE));
         assert_eq!(eb(&c).get("direct-v6-file").and_then(Value::as_str), Some(DIRECT_V6_FILE));
+        assert!(eb(&c).get("direct-cn-modes").is_none(), "loose: CN direct in every core mode");
         assert_eq!(st.warnings.len(), 2, "{:?}", st.warnings);
         assert!(
             st.warnings[0].starts_with("第 1 条规则「GEOSITE,category-ads-all,REJECT」（拦截规则）"),
@@ -735,6 +757,7 @@ mod tests {
         assert!(st.active());
         assert_eq!(st.gate, Err(GateReason::Mode("global".into())));
         assert_eq!(eb(&g).get("direct-cn"), Some(&Value::Bool(true)));
+        assert!(eb(&g).get("direct-cn-modes").is_none());
         assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
         assert!(st.warnings[0].contains("global 模式") && st.warnings[0].contains("仍在 eBPF 层直连"));
     }
