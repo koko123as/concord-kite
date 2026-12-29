@@ -350,6 +350,80 @@ fn service() {
     write(&ebpf_fail, "");
     s.case("service start (data plane refused)", |s| s.svc(&["start"]));
     rm(&ebpf_fail);
+    // eBPF capability preflight (ebpfprobe.rs) with a saved probe instead of the kernel: missing
+    // required capabilities stop the start before the core runs, with the reason in service.log,
+    // run/last_error and run/ebpf.probe.json; nothing falls back. Outside the golden transcript.
+    let chk =
+        |n: &str, ok: bool| format!("{{\"name\":\"{n}\",\"ok\":{ok},\"critical\":false,\"detail\":\"{n} detail\"}}");
+    let probe = |lpm6: bool| {
+        let cs: Vec<String> = [
+            ("kernel", true),
+            ("root", true),
+            ("tc_prog", true),
+            ("clsact_lo", true),
+            ("lpm_v4", true),
+            ("lpm_v6", lpm6),
+            ("btf", false),
+            ("cgroup_sock", true),
+        ]
+        .iter()
+        .map(|(n, ok)| chk(n, *ok))
+        .collect();
+        format!("{{\"ok\":true,\"checks\":[{}]}}", cs.join(","))
+    };
+    let le = d.join("run/last_error");
+    let le_keep = std::fs::read(&le).ok();
+    let pf = s.t.join("probe.json");
+    write(&pf, probe(false));
+    s.setenv("CONCORD_EBPF_PROBE_FILE", Some(&pf.display().to_string()));
+    let l0 = read(d.join("run/service.log")).lines().count();
+    let o = s.svc(&["start"]);
+    let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
+    c.check(
+        o.rc != 0 && !s.core_up(),
+        "preflight: start refused, no core",
+        format!("preflight: rc {} core {}", o.rc, s.core_up()),
+    );
+    c.check(
+        new_log.contains("ERROR: eBPF 能力不足，模块不启动（不会自动降级）：IPv6 直连表（LPM trie）：lpm_v6 detail"),
+        "preflight: reason in service.log",
+        format!("preflight: log {new_log}"),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("eBPF 能力不足") && !new_log.contains("core started"),
+        "preflight: reason in run/last_error, core never started",
+        format!("preflight: last_error {}", read(d.join("run/last_error"))),
+    );
+    let pj = read(d.join("run/ebpf.probe.json"));
+    c.check(
+        pj.contains("\"lpm_v6\":false") && pj.contains("\"ok\":false") && pj.contains("\"checks\":["),
+        "preflight: run/ebpf.probe.json written",
+        format!("preflight: probe file {pj}"),
+    );
+    write(&pf, probe(true));
+    let l0 = read(d.join("run/service.log")).lines().count();
+    let o = s.svc(&["start"]);
+    let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
+    c.check(
+        o.rc == 0 && s.core_up(),
+        "preflight passed: core started",
+        format!("preflight passed: rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        new_log.contains("eBPF 能力预检通过，注意：BTF：btf detail")
+            && read(d.join("run/ebpf.probe.json")).contains("\"ok\":true"),
+        "preflight passed: warning logged, report saved",
+        format!("preflight passed: log {new_log}"),
+    );
+    s.svc(&["stop"]);
+    s.setenv("CONCORD_EBPF_PROBE_FILE", None);
+    rm(d.join("run/ebpf.probe.json"));
+    match le_keep {
+        Some(b) => write(&le, b),
+        None => rm(&le),
+    }
+    rm(s.t.join("calls"));
+    rm(s.t.join("ctl.log"));
     s.case("action (start)", |s| s.action());
     s.case("action (stop)", |s| s.action());
     // supervised by the daemon (WATCHDOG=1): the core is started and stopped through it

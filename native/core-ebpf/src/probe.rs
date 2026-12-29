@@ -29,33 +29,53 @@ pub(crate) fn probe(o: &Opts) -> (bool, i32, Vec<serde_json::Value>) {
             0,
         );
     }
-    match steer::load() {
-        Ok((_, res)) => {
-            add("bpf_load", true, true, "base tc programs loaded and passed the verifier".into(), 0);
-            let all = steer::Wants { uid: true, v6: true, shared: true };
-            let c = steer::choose(all, &res);
-            for (name, r, what) in [
-                ("feature_uid", &c.uid, "per-app selection"),
-                ("feature_v6", &c.v6, "IPv6"),
-                ("feature_shared", &c.shared, "hotspot/USB tethering"),
-                ("feature_shared6", &c.shared6, "hotspot clients' IPv6"),
-            ] {
-                let (ok, d) = match r {
-                    Ready::Failed(e) => (false, format!("{what}: program rejected ({e})")),
-                    _ => (true, format!("{what}: programs loaded")),
-                };
-                add(name, ok, false, d, 0);
+    // the raw kernel capabilities (no eBPF object needed: also where none is embedded)
+    for (name, r) in [
+        ("tc_prog", caps::tc_prog()),
+        ("lpm_v4", caps::lpm(false)),
+        ("lpm_v6", caps::lpm(true)),
+        ("btf", caps::btf()),
+        ("cgroup_sock", caps::cgroup_sock(root)),
+    ] {
+        let (ok, d) = match r {
+            Ok(d) => (true, d),
+            Err(d) => (false, d),
+        };
+        add(name, ok, false, d, 0);
+    }
+    if steer::BPF_OBJ.is_empty() {
+        // concordd links this crate without the object (cleanup and probe only): the programs
+        // themselves are loaded and verified by the core when it starts
+        add("bpf_object", false, false, "这个进程没有内嵌 eBPF 对象：数据面程序在核心启动时由核心加载和校验".into(), 0);
+    } else {
+        match steer::load() {
+            Ok((_, res)) => {
+                add("bpf_load", true, true, "base tc programs loaded and passed the verifier".into(), 0);
+                let all = steer::Wants { uid: true, v6: true, shared: true };
+                let c = steer::choose(all, &res);
+                for (name, r, what) in [
+                    ("feature_uid", &c.uid, "per-app selection"),
+                    ("feature_v6", &c.v6, "IPv6"),
+                    ("feature_shared", &c.shared, "hotspot/USB tethering"),
+                    ("feature_shared6", &c.shared6, "hotspot clients' IPv6"),
+                ] {
+                    let (ok, d) = match r {
+                        Ready::Failed(e) => (false, format!("{what}: program rejected ({e})")),
+                        _ => (true, format!("{what}: programs loaded")),
+                    };
+                    add(name, ok, false, d, 0);
+                }
             }
-        }
-        Err(e) => {
-            let code = e.code();
-            add(
-                "bpf_load",
-                false,
-                true,
-                e.msg().to_string(),
-                if code == exit::PERMISSION { code } else { exit::UNSUPPORTED },
-            );
+            Err(e) => {
+                let code = e.code();
+                add(
+                    "bpf_load",
+                    false,
+                    true,
+                    e.msg().to_string(),
+                    if code == exit::PERMISSION { code } else { exit::UNSUPPORTED },
+                );
+            }
         }
     }
     if root {
@@ -166,4 +186,31 @@ pub(crate) fn probe(o: &Opts) -> (bool, i32, Vec<serde_json::Value>) {
     }
     let ok = fatal.is_none();
     (ok, fatal.unwrap_or(exit::OK), checks)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Config, Ebpf};
+
+    // every probe reports the raw kernel capabilities, and either the object's load result or
+    // that no object is embedded (never both); without root nothing is changed on the host
+    #[test]
+    fn probe_reports_the_capabilities() {
+        let p = Ebpf::probe(&Config { enable: true, ..Config::default() });
+        let names: Vec<&str> = p.checks.iter().map(|c| c.name.as_str()).collect();
+        for n in ["kernel", "root", "tc_prog", "lpm_v4", "lpm_v6", "btf", "cgroup_sock"] {
+            assert!(names.contains(&n), "{n} missing from {names:?}");
+        }
+        let obj = names.iter().filter(|n| **n == "bpf_load" || **n == "bpf_object").count();
+        assert_eq!(obj, 1, "{names:?}");
+        for c in &p.checks {
+            assert!(!c.detail.is_empty(), "{c:?}");
+            if ["tc_prog", "lpm_v4", "lpm_v6", "btf", "cgroup_sock", "bpf_object"].contains(&c.name.as_str()) {
+                assert!(!c.critical, "{c:?}: capability checks never decide the core's own probe exit");
+            }
+        }
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!p.ok, "an unprivileged probe is never ok");
+        }
+    }
 }

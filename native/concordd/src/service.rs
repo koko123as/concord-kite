@@ -498,6 +498,22 @@ impl<'a> Svc<'a> {
             });
         }
         trim_log(&self.p.svc, 524288);
+        // eBPF capability preflight before the core starts (ebpfprobe.rs): missing required
+        // capabilities stop here with the reason in service.log and run/last_error; nothing
+        // switches to another plane on its own (NetProxy: "能力不足不会自动切换")
+        if !self.is_running() {
+            if let Some(r) = crate::ebpfprobe::preflight(self.p) {
+                if !r.ok {
+                    let m = crate::ebpfprobe::refusal(&r);
+                    self.log(&format!("ERROR: {m}"));
+                    let _ = fs::write(self.errf(), format!("{m}\n"));
+                    return 1;
+                }
+                if !r.warnings.is_empty() {
+                    self.log(&format!("eBPF 能力预检通过，注意：{}", r.warnings.join("；")));
+                }
+            }
+        }
         if !self.start_core() {
             self.stop_core();
             return 1;
