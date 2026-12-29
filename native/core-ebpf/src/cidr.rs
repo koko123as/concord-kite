@@ -1,6 +1,6 @@
-//! IPv4 CIDR parsing for the bypass list.
+//! IPv4 / IPv6 CIDR parsing for the direct (bypass) tables.
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cidr4 {
@@ -35,6 +35,45 @@ impl Cidr4 {
 }
 
 impl fmt::Display for Cidr4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+/// An IPv6 network for the `KITED_DIRECT6` trie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cidr6 {
+    /// Network address with host bits cleared.
+    pub addr: Ipv6Addr,
+    pub len: u8,
+}
+
+impl Cidr6 {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let (ip, len) = match s.split_once('/') {
+            Some((ip, len)) => {
+                let len: u8 = len.parse().map_err(|_| format!("bad prefix length in {s:?}"))?;
+                (ip, len)
+            }
+            None => (s, 128),
+        };
+        if len > 128 {
+            return Err(format!("prefix length > 128 in {s:?}"));
+        }
+        let ip: Ipv6Addr = ip.parse().map_err(|_| format!("not an IPv6 address: {s:?}"))?;
+        let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+        Ok(Self { addr: Ipv6Addr::from(u128::from(ip) & mask), len })
+    }
+
+    #[allow(dead_code)] // used by tests
+    pub fn contains(&self, ip: Ipv6Addr) -> bool {
+        let mask = if self.len == 0 { 0 } else { u128::MAX << (128 - self.len) };
+        u128::from(ip) & mask == u128::from(self.addr)
+    }
+}
+
+impl fmt::Display for Cidr6 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.addr, self.len)
     }
@@ -85,5 +124,22 @@ mod tests {
             Cidr4::parse(s).unwrap();
         }
         assert!(parse_list("1.1.1.1,bad").is_err());
+    }
+
+    #[test]
+    fn v6_parses_normalises_and_contains() {
+        let c = Cidr6::parse("240e:1234:5678::1/20").unwrap();
+        assert_eq!(c.to_string(), "240e:1000::/20");
+        assert!(c.contains("240e:1fff::1".parse().unwrap()));
+        assert!(!c.contains("240e:2000::1".parse().unwrap()));
+        assert_eq!(Cidr6::parse("2001:db8::1").unwrap().len, 128);
+        assert!(Cidr6::parse("::/0").unwrap().contains("2400:3200::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn v6_rejects_garbage() {
+        for bad in ["", "1.2.3.4/8", "2001:db8::/129", "2001:db8::/x", "gggg::/16"] {
+            assert!(Cidr6::parse(bad).is_err(), "{bad}");
+        }
     }
 }

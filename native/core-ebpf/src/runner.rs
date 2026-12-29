@@ -502,6 +502,7 @@ impl Runner {
         let new = match Steer::new(
             self.o.bpf_config(self.st.lo_ifindex),
             &self.o.bypass_all(),
+            &[],
             self.o.tc_prio,
             self.o.wants(),
         ) {
@@ -571,9 +572,9 @@ impl Runner {
         self.o = n;
         if bypass_changed {
             let b = self.o.bypass_all();
-            match self.steer.set_bypass(&b) {
+            match self.steer.set_direct(&b, &[]) {
                 Ok(()) => self.st.bypass = b.iter().map(|c| c.to_string()).collect(),
-                Err(e) => log!("reload: bypass map: {}", e.msg()),
+                Err(e) => log!("reload: direct tables (kept the previous generation): {}", e.msg()),
             }
         }
         self.st.tcp = self.o.tcp;
@@ -921,7 +922,7 @@ pub(crate) fn up(
     let mut n = nl()?;
     let lo = lo_ifindex(&mut n)?;
     let bypass = o.bypass_all();
-    let steer = Steer::new(o.bpf_config(lo), &bypass, o.tc_prio, o.wants())?;
+    let steer = Steer::new(o.bpf_config(lo), &bypass, &[], o.tc_prio, o.wants())?;
     {
         let c = &steer.choice;
         log!(

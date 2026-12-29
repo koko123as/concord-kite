@@ -5,7 +5,11 @@
 /// Map and program names. Userspace looks them up by these exact strings.
 pub const MAP_CONFIG: &str = "KITED_CONFIG";
 pub const MAP_STATS: &str = "KITED_STATS";
-pub const MAP_BYPASS: &str = "KITED_BYPASS";
+/// Direct (never steered) destinations, IPv4 and IPv6: each an ARRAY_OF_MAPS with one slot that
+/// points at the current generation's LPM trie (bypass CIDRs, reserved ranges, DNS upstreams, and
+/// later the geoip:cn ranges). A reload fills a fresh trie and swaps the slot.
+pub const MAP_DIRECT4: &str = "KITED_DIRECT4";
+pub const MAP_DIRECT6: &str = "KITED_DIRECT6";
 pub const MAP_LOCAL: &str = "KITED_LOCAL";
 pub const PROG_EGRESS_ETH: &str = "kited_egress_eth";
 pub const PROG_EGRESS_RAWIP: &str = "kited_egress_rawip";
@@ -95,9 +99,21 @@ pub const FLAG_SKIP_DNS: u16 = 1 << 0;
 pub const FLAG_TCP: u16 = 1 << 1;
 pub const FLAG_UDP: u16 = 1 << 2;
 
-/// Key of `KITED_BYPASS` (LPM trie): prefix length then the IPv4 address in network order.
-/// Must match `aya_ebpf::maps::lpm_trie::Key<[u8; 4]>` (u32 prefix + data, packed).
+/// Key data of the `KITED_DIRECT4` inner trie: the IPv4 address in network order, after the u32
+/// prefix length of `lpm_trie::Key` (packed).
 pub type Ipv4Bytes = [u8; 4];
+/// Key data of the `KITED_DIRECT6` inner trie: the IPv6 address in network order.
+pub type Ipv6Bytes = [u8; 16];
+
+/// max_entries of every direct trie (the BTF inner-map template and each generation userspace
+/// creates use the same value, so the kernel's inner-map compatibility check never depends on the
+/// 5.10 max_entries relaxation). LPM tries are always BPF_F_NO_PREALLOC: the limit costs nothing
+/// until entries are inserted, and a node is ~50-60 bytes. Sized for geoip:cn: about 8-9k merged
+/// IPv4 networks and a few thousand merged IPv6 networks, several times that unmerged in some
+/// databases, plus the bypass list; 1 << 17 leaves ample room for either family.
+pub const DIRECT_MAX: u32 = 1 << 17;
+/// Map flags of the direct tries (template and generations must match exactly).
+pub const DIRECT_FLAGS: u32 = 1; // BPF_F_NO_PREALLOC
 
 /// Indices into the per-CPU `KITED_STATS` array.
 pub mod stat {
