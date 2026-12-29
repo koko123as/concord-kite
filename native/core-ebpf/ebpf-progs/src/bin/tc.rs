@@ -1206,6 +1206,22 @@ classifier!("classifier/isolated_delivery_sk_lookup_udp", sing_ebpf_tc_isolated_
 classifier!("classifier/isolated_delivery_direct", sing_ebpf_tc_isolated_delivery_direct, |s| isolated_delivery(s, true, false, false, false));
 classifier!("classifier/isolated_delivery_udp_direct", sing_ebpf_tc_isolated_delivery_udp_direct, |s| isolated_delivery(s, true, true, false, false));
 
+// Native netkit runs before the packet crosses the namespace boundary; socket assignment waits
+// for the peer namespace's SK_LOOKUP. Only the selecting programs set the magic.
+classifier!("classifier/isolated_netkit_delivery", sing_ebpf_netkit_delivery, |skb| {
+    let control = load_control();
+    if control.is_null() || unsafe { (*control).enabled } == 0 || skb.cb(0) != DELIVERY_MAGIC {
+        return TC_ACT_SHOT;
+    }
+    skb.set_cb(0, 0);
+    skb.set_cb(1, 0);
+    if !set_packet_host(skb) {
+        return TC_ACT_SHOT;
+    }
+    skb.set_mark(unsafe { (*control).routing_mark });
+    TC_ACT_OK
+});
+
 // ---- tc.bpf.c entry programs ----
 
 /// tc.bpf.c::local_egress_mark
