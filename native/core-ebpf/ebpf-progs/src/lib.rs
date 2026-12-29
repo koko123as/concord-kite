@@ -9,6 +9,8 @@
 //! keeps the upstream section and function names (`core-ebpf-abi::tables::PROGRAMS`).
 #![no_std]
 
+pub mod ctx;
+pub mod force;
 pub mod maps;
 pub mod net;
 
