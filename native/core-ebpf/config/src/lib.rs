@@ -33,6 +33,7 @@ pub mod redirect;
 pub mod ruleset;
 pub mod runtime_diagnostics;
 pub mod tc_cleanup;
+pub mod tc_flags;
 pub mod tools;
 pub mod udp;
 pub mod warning_limiter;

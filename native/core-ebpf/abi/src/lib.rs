@@ -10,6 +10,8 @@
 //! * [`force`] – `native/force_intercept_policy.h` (force-intercept keys, port actions).
 //! * [`private_address`] – `native/private_address.h` (safety bypass, IPv6 token marker).
 //! * [`tc`], [`shared_network`], [`misc`] (`icmp`, `private_lookup`, `map_count`).
+//! * [`policy_vector`] – `internal/core/policy_vector.go` (the policy vector encoded into each
+//!   backend's control flags).
 //!
 //! * `tc` – `native/tc.bpf.c` + `native/tc_isolation.h` structs and constants.
 //! * `shared_network` – `native/shared_network.h`.
@@ -29,6 +31,7 @@
 pub mod abi;
 pub mod force;
 pub mod misc;
+pub mod policy_vector;
 pub mod private_address;
 pub mod process;
 pub mod shared_network;
