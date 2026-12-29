@@ -1,0 +1,53 @@
+[package]
+name = "core-ebpf-progs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf BPF programs: reF1nd/sing-ebpf c897f17c110c native/*.bpf.c ported to aya-ebpf (bpfel only)"
+publish = false
+
+# One binary per upstream object. The section and function names are the upstream SEC() lines
+# and C function names, so the loader can apply the same kernel-name / map-type rewrites the
+# Go loader applies (core-ebpf-abi::tables).
+#
+# cgroup.bpf.c is built in 16 variants (native/cgroup_*.bpf.c) from four features, one per
+# preprocessor switch; tc_storage.bpf.c is tc with `tc-storage`.
+[features]
+default = []
+# SB_EBPF_DIRECT_TGID
+cg-direct-tgid = []
+# SB_EBPF_CGROUP_MARK_BYPASS
+cg-mark-bypass = []
+# SB_EBPF_USE_SK_STORAGE
+cg-sk-storage = []
+# SB_EBPF_USE_COARSE_TIME
+cg-coarse-time = []
+# SB_TC_SELF_BYPASS_STORAGE (tc_storage.bpf.c)
+tc-storage = []
+
+[dependencies]
+aya-ebpf = "0.3"
+core-ebpf-abi = { path = "../abi" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "private_lookup"
+path = "src/bin/private_lookup.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+panic = "abort"
+overflow-checks = false
+
+[profile.release]
+opt-level = 3
+debug = 2
+panic = "abort"
+codegen-units = 1
+lto = true
+
+# Own workspace: built only for bpfel-unknown-none with nightly -Z build-std=core.
+[workspace]
