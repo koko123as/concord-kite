@@ -4,7 +4,7 @@
 
 ## 硬约束
 
-- **运行时只有两个常驻进程：concordd 和 concord 核心。** 不加回 kited 进程、`concordd ebpf run`、`concordd guard` 或别的看门 / 辅助常驻进程；concordd 崩溃后不自动拉起（用户已接受）。核心不 fork 上游仓库（见下一条）。集成分支上 `native/kited` 及其管理是过渡残留，按 PR #20 删除，不要在上面加功能。
+- **运行时只有两个常驻进程：concordd 和 concord 核心。** 不加回 kited 进程、`concordd ebpf run`、`concordd guard` 或别的看门 / 辅助常驻进程；concordd 崩溃后不自动拉起（用户已接受）。核心不 fork 上游仓库（见下一条）。`native/kited` 已删；数据面的辅助规则是内部命令 `concordd service rules up|down`，跟随核心状态的是 serve 里的 `watch.rs`（线程，不是进程）。
 - **不加回任何 iptables 数据面选项。** 数据面只有 eBPF：`native/core-ebpf`（`concord-core-ebpf`），由核心按生成配置的 `ebpf:` 段加载（`docs/ebpf-config.md`）；内核对象名（`kited_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`）不改。concordd `rules.rs`（原 `scripts/ebpf-rules.sh`）里的 eBPF 配套 ip / ip6tables 规则与策略路由保留，不改其行为。
 - **核心从源码构建，改动只以补丁集存在。** 核心是上游 concord-net/concord 在 `tools/core.lock` 固定提交的源码，加上 `native/core-patches/*.patch`（尽量小，每个开头一行说明），由 `cargo xtask build-core` 编成静态 aarch64 musl；不 fork、不改上游仓库，不再下载预编译核心。升级上游提交：改 `tools/core.lock`（和 `files/bin/concord.tag`），补丁打不上时按报错重做那个补丁（见 `native/core-patches/README.md`）。核心是 GPL-3.0-or-later：补丁和随核心编译的 crate（`native/core-ebpf`）都在本仓库源码里，发布物（模块 zip）的 README 写明对应源码（上游提交 + 补丁 + 本仓库 tag）；改核心相关的东西时保持这条说明准确。concordd 对 `native/core-ebpf` 是路径依赖，两边用同一份源码。
 - **只用 Rust 写原生代码。** 不引入 Go 或其他语言的代码、工具链和依赖；参考其他项目只参考结构。
@@ -24,7 +24,7 @@
 
 - concordd 的行为测试是 cargo 集成测试（`native/concordd/tests/*.rs`，`cargo test` 一起跑）：`settings`、`lock`、`static_checks`、`gen`、`profile`、`geo`、`service`、`api`、`daemon`、`dataplane`、`panel_e2e`。golden 和 fixture 仍在 `tests/<名字>/`；`UPDATE_GOLDEN=1` 重录（看 diff 再提交），`CONCORDD=路径` 测另一个构建（CI 用打包的静态二进制），`REQUIRE_PANEL=1` / `REQUIRE_NODE=1` 让缺面板构建 / node / playwright 时失败而不是跳过。共用的计数（`ok` / `FAIL` 行，`-- --nocapture` 可见）、grep 式断言和放置桩的函数在 `tests/common/mod.rs`。
 - 测试替身只用 Rust（`tests/common/`），不写新的 `#!/bin/sh` 桩、Python 或 Node 脚本：
-  - 手机上的程序由多调用桩 `concord-stub` 扮演（`tests/common/stub.rs`，`Cargo.toml` 里的 `[[bin]]`，随测试编译、不进模块）：测试用 `common::stub(路径)` 把它按程序名软链进临时目录，按 argv[0] 选角色（ip、iptables、ip6tables、tc、pidof、kited；生成器剔除节点用的一次性核心是烘焙角色 `sanitize-core`，放在 `bin/concord`），调用按行追加到 `$STUB_DIR/calls`（不设时为链接所在 `bin/` 的上一级目录，链接不在 `bin/` 里时为它自己的目录），预置的应答也从那里读；ip / iptables / ip6tables 还认 `STUB_NOISE=1`（两路输出各打一行）和 `STUB_FAIL=扩展正则`（命中的调用失败）。每个角色的输出与它替换的旧脚本逐字节相同，旧脚本录的 golden 不动。新的桩加成 concord-stub 的角色（源码不要放在 `tests/<目录>/main.rs`，否则会被 cargo 当成集成测试）。
+  - 手机上的程序由多调用桩 `concord-stub` 扮演（`tests/common/stub.rs`，`Cargo.toml` 里的 `[[bin]]`，随测试编译、不进模块）：测试用 `common::stub(路径)` 把它按程序名软链进临时目录，按 argv[0] 选角色（ip、iptables、ip6tables、tc、pidof；生成器剔除节点用的一次性核心是烘焙角色 `sanitize-core`，放在 `bin/concord`），调用按行追加到 `$STUB_DIR/calls`（不设时为链接所在 `bin/` 的上一级目录，链接不在 `bin/` 里时为它自己的目录），预置的应答也从那里读；ip / iptables / ip6tables 还认 `STUB_NOISE=1`（两路输出各打一行）和 `STUB_FAIL=扩展正则`（命中的调用失败）。每个角色的输出与它替换的旧脚本逐字节相同，旧脚本录的 golden 不动。新的桩加成 concord-stub 的角色（源码不要放在 `tests/<目录>/main.rs`，否则会被 cargo 当成集成测试）。
   - 网络对端是测试进程里的线程：`tests/common/doubles.rs`（订阅服务器、模拟核心控制器含 websocket、核心探测入站）、`tests/common/http.rs`（最小 HTTP/1.x）；测试用 APK / PNG 由 `tests/common/apk.rs` 生成，配置生成的 golden 用 `tests/common/yaml.rs` 按语义比较。
   - 测试专用依赖（dev-dependency，不进发布二进制）：`regex`、`miniz_oxide`（`apk.rs` 的 deflate）。
   - 需要路径等设置的桩（按场景应答、靠标志文件切换行为、exec 回 concordd、要被按命令行找到的假核心）用 `common::stub_with(路径, 角色, &[(键, 值)])`：复制一份 concord-stub，把 `STUB_ROLE=角色` 和设置写在文件尾（stub 从 `/proc/self/exe` 读回）。设置随文件走：concordd 复制它（profile worker 的私有 `bin/curl`）或清空环境时仍有效，也不会传给 stub 运行的程序。常用设置：`STUB_DIR`（记录目录，即测试的临时目录）、`STUB_DATA`（数据目录）、`STUB_CONCORDD`（被测的 concordd）、`STUB_REAL_CURL`（主机的 curl）。角色清单见 `stub.rs` 的 `main`，每个角色注明服务哪个测试。
@@ -32,10 +32,10 @@
   - 必须是独立进程、按命令行被找到的假程序也是角色：假核心 `core-loader`（`bin/concord`，核心是静态 ELF，`concordd service` 和 supervisor 都直接执行）记下调用后以 `concord-fake-core` 的名字继续（TProxy 监听，`STUB_CORE=controller` 时再加控制器 PUT /configs，应答来自 `$STUB_DIR/ctl.queue`），`sleep` 角色当只需存在的核心。其余假服务（Geo / 图标下载源、核心控制器、探测入站）是测试进程里的线程：`http::serve_until_drop`（丢弃句柄即关端口）、`http::static_files`。
   - Python 只剩 Playwright（`tests/panel/e2e.py`）和 api / daemon 里按语义比较 JSON 的断言（`JSON_CMP`、`json_ok`）。
 - Shell 测试只剩模块管理器入口：`tests/entries.sh`（dash、mksh、busybox sh 都要过），CI 另对四个入口和 `tests/*.sh` 做三种 shell 的 `-n` 语法检查。
-- 开发 / CI 工具是 `cargo xtask`（`xtask/`，在仓库根目录运行）：`build-panel [--no-install]`、`fetch-bins`、`build-kited`、`stackcheck 对象 [程序...]`，取代了 `tools/build-panel.sh`、`tools/fetch-bins.sh`、`native/kited/build.sh`、`native/kited/tools/stackcheck.py`（行为、下载地址、输出路径和提示相同）。不再加 Shell / Python 构建脚本；xtask 有自己的 fmt / clippy / 单元测试（CI 的 concordd 任务），`rustfmt.toml` 与 concordd 相同（它用 `#[path]` 引入 `sha256.rs`）。
-- Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`（concordd、core-ebpf、kited（过渡期）、xtask 各自）。编译用 `-j1`。整个核心不必本地编（CI 的 core 任务编）。
+- 开发 / CI 工具是 `cargo xtask`（`xtask/`，在仓库根目录运行）：`build-panel [--no-install]`、`fetch-bins`、`build-core [--prepare]`、`stackcheck 对象 [程序...]`，取代了 `tools/build-panel.sh`、`tools/fetch-bins.sh`、`native/kited/tools/stackcheck.py`（行为、下载地址、输出路径和提示相同）；`build-kited` 已随 kited 删除（eBPF 程序由 `native/core-ebpf/build.rs` 编）。不再加 Shell / Python 构建脚本；xtask 有自己的 fmt / clippy / 单元测试（CI 的 concordd 任务），`rustfmt.toml` 与 concordd 相同（它用 `#[path]` 引入 `sha256.rs`）。
+- Rust：`cargo test`、`cargo fmt --check`、`cargo clippy -- -D clippy::correctness`（concordd、core-ebpf、xtask 各自）。编译用 `-j1`。整个核心不必本地编（CI 的 core 任务编）。
 - 修缺陷先写能复现的测试；改解析器补 fixture / golden。
-- 守护进程以子进程运行 `concordd service ...` 和 `concordd ebpf ...`；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.rs`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.rs`（ip / iptables / tc / kited 桩 + 旧脚本录制的 golden）覆盖。
+- 守护进程以子进程运行 `concordd service ...`、数据面辅助规则 `concordd service rules up|down` 和 `concordd ebpf status|diag`（`util::run_ebpf`）；测试里用 `CONCORDD_SERVICE_CMD=<桩>`、`CONCORDD_EBPF_CMD=<桩>` 换掉它们（只给测试用），真实行为由 `tests/service.rs`（假核心 + 旧脚本录制的 golden）和 `tests/dataplane.rs`（ip / iptables / tc 桩、模拟核心 `GET /ebpf`；golden 源自旧脚本，去掉 kited 调用后重录）覆盖。
 - 真机相关（KernelSU、eBPF、热点、多用户）无法在 CI 验证的，在汇报里写明需要的真机验证命令。
 
 ## Git
