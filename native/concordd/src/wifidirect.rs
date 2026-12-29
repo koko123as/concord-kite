@@ -109,6 +109,14 @@ pub fn default_ifaces(sig: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the default network moved to other interfaces between two signatures (`old`, `new`).
+/// Only the interface names count: an address or route change on the same interface (DHCP
+/// renew, `wlan0#30[192.168.1.5]` to `wlan0#30[192.168.1.6]`) is the same network. An empty
+/// `old` (first pass) is not a move.
+pub fn ifaces_moved(old: &str, new: &str) -> bool {
+    !old.trim().is_empty() && default_ifaces(old) != default_ifaces(new)
+}
+
 /// A Wi-Fi (802.11 station) interface: it has a phy in sysfs, or is named like one (wlan*).
 pub fn wireless(name: &str) -> bool {
     let sys = Path::new("/sys/class/net").join(name);
@@ -346,9 +354,10 @@ pub fn decide(st: &State, list: &[String], seen: &Seen, mode: &str, stamp: &str)
     decide_on(st, list, seen, mode, stamp, false)
 }
 
-/// `decide` knowing whether the default network changed since the last pass (`moved`): a Wi-Fi
-/// whose name cannot be read keeps the automatic direct mode only on the same network; on another
-/// one (roamed to a Wi-Fi with a hidden name) the old mode is put back, fail-safe towards the proxy.
+/// `decide` knowing whether the default network moved to another interface since the last pass
+/// (`moved`, see `ifaces_moved`): a Wi-Fi whose name cannot be read keeps the automatic direct
+/// mode on the same interface (an address change is not a move); on another interface the old
+/// mode is put back, fail-safe towards the proxy.
 pub fn decide_on(
     st: &State,
     list: &[String],
@@ -487,7 +496,7 @@ pub fn tick(p: &Paths, core: &Core) {
         || Duration::from_secs(t.saturating_sub(st.checked)) >= poll();
     let seen = if fresh { observe(&net) } else { st.seen() };
     let stp = stamp(p);
-    let moved = !st.net.is_empty() && net != st.net;
+    let moved = ifaces_moved(&st.net, &net);
     let (set, mut n) = decide_on(&st, &list, &seen, &mode, &stp, moved);
     n.net = net;
     n.list = want;
@@ -753,6 +762,26 @@ mod tests {
         assert!(validate("K", "a\tb").is_err());
         assert!(validate("K", &"x".repeat(33)).is_err());
         assert!(validate("K", &"x".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn moved_only_when_the_interface_changes() {
+        // same interface, another address (DHCP renew): not a move, a hidden name stays direct
+        assert!(!ifaces_moved("table 1020: wlan0#30[192.168.1.5]", "table 1020: wlan0#30[192.168.1.6]"));
+        assert!(!ifaces_moved("table 1020: wlan0#30[192.168.1.5]", "table 1021: wlan0#30[192.168.1.5]"));
+        // first pass: nothing to compare with
+        assert!(!ifaces_moved("", "table 1020: wlan0#30[192.168.1.5]"));
+        // another interface: a move
+        assert!(ifaces_moved("table 1020: wlan0#30[192.168.1.5]", "table 1022: wlan1#31[10.1.0.3]"));
+        assert!(ifaces_moved("table 1020: wlan0#30[192.168.1.5]", "table 1021: rmnet_data0#12[10.0.0.2]"));
+        assert!(ifaces_moved("table 1020: wlan0#30[192.168.1.5]", ""));
+        // with decide_on: an address change on wlan0 with the name hidden keeps direct
+        let list = l(&["Home"]);
+        let (_, st) = decide(&State::default(), &list, &on("Home"), "rule", "s");
+        let moved = ifaces_moved("table 1020: wlan0#30[192.168.1.5]", "table 1020: wlan0#30[192.168.1.6]");
+        let (set, kept) = decide_on(&st, &list, &hidden(), "direct", "s", moved);
+        assert_eq!(set, None);
+        assert!(kept.active);
     }
 
     #[test]
