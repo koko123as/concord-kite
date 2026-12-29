@@ -54,32 +54,32 @@ pub struct ProbeSummary {
 /// diagnostic.go::ParseProbeReport
 pub fn parse_probe_report(raw: &str) -> Result<ProbeReport, String> {
     if raw.trim().is_empty() {
-        return Err("sing-box 未返回 eBPF JSON 诊断报告".into());
+        return Err("concord 未返回 eBPF JSON 诊断报告".into());
     }
     let r: ProbeReport = serde_json::from_str(raw)
-        .map_err(|e| format!("解析 sing-box eBPF JSON 诊断报告失败: {e}"))?;
+        .map_err(|e| format!("解析 concord eBPF JSON 诊断报告失败: {e}"))?;
     if !matches!(r.mode.as_str(), "all" | "local" | "shared") {
-        return Err(format!("sing-box eBPF JSON 诊断报告模式无效: {:?}", r.mode));
+        return Err(format!("concord eBPF JSON 诊断报告模式无效: {:?}", r.mode));
     }
     if matches!(r.mode.as_str(), "all" | "local")
         && !matches!(r.local_data_plane.as_str(), "cgroup" | "socket_assign")
     {
-        return Err(format!("sing-box eBPF JSON 诊断报告本机数据平面无效: {:?}", r.local_data_plane));
+        return Err(format!("concord eBPF JSON 诊断报告本机数据平面无效: {:?}", r.local_data_plane));
     }
     if matches!(r.mode.as_str(), "all" | "shared")
         && !matches!(r.shared_data_plane.as_str(), "packet_rewrite" | "socket_assign")
     {
-        return Err(format!("sing-box eBPF JSON 诊断报告共享数据平面无效: {:?}", r.shared_data_plane));
+        return Err(format!("concord eBPF JSON 诊断报告共享数据平面无效: {:?}", r.shared_data_plane));
     }
     if !r.preflight {
-        return Err("sing-box 未返回 eBPF 能力预检报告".into());
+        return Err("concord 未返回 eBPF 能力预检报告".into());
     }
     if !matches!(r.result.as_str(), "preflight_passed" | "inconclusive" | "unsupported") {
-        return Err(format!("sing-box eBPF JSON 诊断报告结论无效: {:?}", r.result));
+        return Err(format!("concord eBPF JSON 诊断报告结论无效: {:?}", r.result));
     }
     for f in &r.findings {
         if !matches!(f.status.as_str(), "PASS" | "WARN" | "FAIL" | "UNKNOWN") {
-            return Err(format!("sing-box eBPF 检查项状态无效: {:?}", f.status));
+            return Err(format!("concord eBPF 检查项状态无效: {:?}", f.status));
         }
     }
     Ok(r)
@@ -333,6 +333,33 @@ mod tests {
         ] {
             assert!(parse_probe_report(&OK.replace(from, to)).is_err(), "{to}");
         }
+    }
+
+    #[test]
+    fn parse_errors_name_concord() {
+        // NetProxy diagnostic.go::ParseProbeReport texts with "sing-box" replaced by "concord"
+        // (docs/ebpf-config.md §3: only names that exist in sing-box alone are replaced).
+        assert_eq!(parse_probe_report(" ").unwrap_err(), "concord 未返回 eBPF JSON 诊断报告");
+        assert!(parse_probe_report("{").unwrap_err().starts_with("解析 concord eBPF JSON 诊断报告失败: "));
+        let cases = [
+            (r#""mode":"local""#, r#""mode":"x""#, r#"concord eBPF JSON 诊断报告模式无效: "x""#),
+            (
+                r#""local_data_plane":"socket_assign""#,
+                r#""local_data_plane":"packet_rewrite""#,
+                r#"concord eBPF JSON 诊断报告本机数据平面无效: "packet_rewrite""#,
+            ),
+            (r#""preflight":true"#, r#""preflight":false"#, "concord 未返回 eBPF 能力预检报告"),
+            (r#""result":"preflight_passed""#, r#""result":"ok""#, r#"concord eBPF JSON 诊断报告结论无效: "ok""#),
+            (r#""status":"WARN""#, r#""status":"MAYBE""#, r#"concord eBPF 检查项状态无效: "MAYBE""#),
+        ];
+        for (from, to, want) in cases {
+            assert_eq!(parse_probe_report(&OK.replace(from, to)).unwrap_err(), want);
+        }
+        let shared = OK.replace(r#""mode":"local""#, r#""mode":"shared""#);
+        assert_eq!(
+            parse_probe_report(&shared).unwrap_err(),
+            r#"concord eBPF JSON 诊断报告共享数据平面无效: """#
+        );
     }
 
     #[test]
