@@ -1338,4 +1338,5 @@ fn shared_isolated(skb: Skb, ethernet: bool, peer: bool, udp_peer_only: bool) ->
 }
 
 classifier!("classifier/shared_ingress_ethernet_peer", sing_ebpf_tc_shared_ethernet_peer, |s| shared_isolated(s, true, true, false));
+classifier!("classifier/shared_ingress_ethernet_isolated", sing_ebpf_tc_shared_ethernet_isolated, |s| shared_isolated(s, true, false, false));
 license!();
