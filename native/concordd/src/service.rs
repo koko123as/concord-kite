@@ -525,6 +525,9 @@ impl<'a> Svc<'a> {
             self.stop_core();
             return 1;
         }
+        // the profile was generated for the actual mode (dns-mode off in direct): only the core's
+        // mode is brought to it, no second reload (docs/ebpf-config.md §12.3)
+        crate::mode::calibrate(self.p);
         // auto update timers: re-planned by concordd
         if web::running(self.p).is_some() {
             let _ = web::ctl(self.p, "replan");
@@ -573,7 +576,8 @@ impl<'a> Svc<'a> {
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
@@ -681,7 +685,8 @@ impl<'a> Svc<'a> {
         let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
@@ -712,7 +717,8 @@ impl<'a> Svc<'a> {
         let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
-                crate::wifidirect::mark_reload(self.p);
+                // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
+                crate::mode::calibrate(self.p);
                 if let Some(e) = eb.after_reload(&before) {
                     return self.data_plane_refused("profile reloaded", &e);
                 }
