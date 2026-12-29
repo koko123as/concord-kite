@@ -78,4 +78,5 @@ macro_rules! prog {
 prog!("cgroup/connect4_cookie", sb_ebpf_conn4_cookie, bpf_sock_addr, |c| handle_v4(c, true, Mode::Auto));
 prog!("cgroup/connect4_cookie_tcp", sb_ebpf_conn4_cookie_tcp, bpf_sock_addr, |c| handle_v4(c, true, Mode::TcpOnly));
 prog!("cgroup/connect4_cookie_udp", sb_ebpf_conn4_cookie_udp, bpf_sock_addr, |c| handle_v4(c, true, Mode::UdpOnly));
+prog!("cgroup/sendmsg4_cookie", sb_ebpf_udp4_cookie, bpf_sock_addr, |c| handle_v4(c, false, Mode::Auto));
 license!();
