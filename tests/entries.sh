@@ -44,6 +44,7 @@ cat > "$T/wrap" <<EOF
 #!/bin/sh
 case "\$1" in
   web|service) echo "concordd \$* caller=\${CONCORD_CALLER-<unset>}" >> "$T/calls"; exit "\$(cat "$T/wrap.rc" 2>/dev/null || echo 0)" ;;
+  boot) echo \$\$ > "$T/boot.pid" ;;   # service.sh's background boot: its pid (exec keeps it)
 esac
 exec "$CONCORDD" "\$@"
 EOF
@@ -178,7 +179,11 @@ fresh; modpath
 case_ "install: not arm64" install true x86_64
 
 # service.sh: waits for the boot, then the panel backend and (AUTO_START=1) the core
-boot() { $SH "$T/service.sh" > "$T/out" 2>&1; }
+# service.sh runs `concordd boot &`: wait until that process has exited (at most 10 s), so a slow
+# runner cannot end settle's quiet window before the boot's web / service calls are recorded
+# (no pid after 2 s: an entry that does not run `concordd boot`, e.g. ORIG's old service.sh)
+boot_wait() { _i=0; while [ $_i -lt 100 ]; do _bp=$(cat "$T/boot.pid" 2>/dev/null); if [ -n "$_bp" ]; then [ -d "/proc/$_bp" ] || return 0; elif [ $_i -ge 20 ]; then return 0; fi; sleep_ 0.1; _i=$((_i + 1)); done; }
+boot() { rm -f "$T/boot.pid"; $SH "$T/service.sh" > "$T/out" 2>&1; boot_wait; }
 fresh; dbin; cp "$REPO/files/settings.ini" "$D/settings.ini"; echo 2 > "$T/boot.after"
 case_ "boot: defaults (AUTO_START=1, WEB_AUTO_START=1)" boot
 fresh; dbin; cp "$REPO/files/settings.ini" "$D/settings.ini"; set_ini AUTO_START 0
@@ -209,14 +214,14 @@ fi
 # settings.ini is read by concordd (first assignment of a key wins, as everywhere in concordd);
 # the old service.sh / customize.sh sourced it (the last one won)
 fresh; dbin; cp "$REPO/files/settings.ini" "$D/settings.ini"; set_ini AUTO_START 0; echo AUTO_START=1 >> "$D/settings.ini"; echo WEB_AUTO_START=0 >> "$D/settings.ini"
-$SH "$T/service.sh" > "$T/out" 2>&1; settle
+boot; settle
 grep -q 'web start' "$T/calls" && ! grep -q 'service start' "$T/calls" && ok "boot: repeated keys, the first one counts (AUTO_START=0, WEB_AUTO_START=1)" || bad "boot: repeated keys: $(cat "$T/calls")"
 fresh; modpath; mkdir -p "$D"; cp "$REPO/files/settings.ini" "$D/settings.ini"; set_ini WEB_AUTO_START 0; echo WEB_AUTO_START=1 >> "$D/settings.ini"
 install true arm64
 ! grep -q 'web restart' "$T/calls" && ok "install: repeated WEB_AUTO_START, the first one (0) counts" || bad "install: repeated keys: $(cat "$T/calls")"
 # no settings.ini: nothing starts (the old service.sh stopped at sourcing it), the reason on stderr
 fresh; dbin
-$SH "$T/service.sh" > "$T/out" 2>&1; settle
+boot; settle
 [ ! -s "$T/calls" ] && grep -q 'settings.ini missing' "$T/out" && ok "boot: no settings.ini: nothing started, reason printed" || bad "boot without settings.ini: $(cat "$T/calls" "$T/out")"
 # concordd install that cannot run (or stops before the copy is done): the installer aborts
 fresh; modpath; printf '#!/bin/sh\necho "- Installing" ; exit 1\n' > "$M/files/bin/concordd"
