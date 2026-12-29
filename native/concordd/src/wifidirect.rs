@@ -4,8 +4,12 @@
 //! 自动切换", host/network.go networkPolicy: the data plane stays as it is and only the core's
 //! routing becomes Direct.)
 //!
-//! Driven by the daemon's eBPF watcher (`watch.rs`, under the state lock, only while the helper
-//! rules are up): every pass reads the core's mode (`GET /configs`); the SSID is read again when
+//! Driven by the daemon's eBPF watcher (`watch.rs`, after its data plane sync, only while the
+//! helper rules are up). The reading (the core's mode, the Wi-Fi name: nl80211, `cmd`, `dumpsys`,
+//! together up to ~15 s on a busy phone) is done without the state lock; the lock is taken again,
+//! once and without waiting, only for the decision, the switch and the state file, and the pass
+//! is dropped when a start / stop / apply holds it or reloaded the core meanwhile (findings F2-4).
+//! Every pass reads the core's mode (`GET /configs`); the SSID is read again when
 //! the core's `GET /ebpf` reports another default network (its netchange signature) and at least
 //! every CONCORD_WIFI_POLL_MS (30 s). The mode is switched through the core's external controller
 //! (`PATCH /configs {"mode":...}`), the way the panel switches it.
@@ -531,7 +535,7 @@ fn set_mode(p: &Paths, ini: &Ini, mode: &str) -> Result<(), String> {
     }
 }
 
-/// One pass of the daemon (watch.rs, after the data plane sync).
+/// One pass of the daemon (watch.rs, after the data plane sync, called without the state lock).
 pub fn tick(p: &Paths, core: &Core) {
     let f = p.run.join(STATE_FILE);
     let ini = Ini::load(&p.settings_ini());
@@ -544,6 +548,8 @@ pub fn tick(p: &Paths, core: &Core) {
         }
         return;
     }
+    // ---- reading, without the state lock (external commands, the core's controller)
+    let stp = stamp(p);
     let Some(mode) = core_mode(p, &ini) else { return };
     let net = core.default_network();
     let want = list.join(" ");
@@ -553,7 +559,14 @@ pub fn tick(p: &Paths, core: &Core) {
         || want != st.list
         || Duration::from_secs(t.saturating_sub(st.checked)) >= poll();
     let seen = if fresh { observe(&net) } else { st.seen() };
-    let stp = stamp(p);
+    // ---- deciding and switching, under the state lock (tried once: a start / stop / apply that
+    // holds it changes the core itself; this pass is dropped and the next one reads again)
+    let Some(_g) = crate::util::STATE_LOCK.take(p, Duration::ZERO) else { return };
+    // the helper rules taken down, or the core restarted / reloaded while reading: the mode read
+    // is stale, read again next pass
+    if !p.run.join("dataplane").is_file() || stamp(p) != stp {
+        return;
+    }
     let moved = ifaces_moved(&st.net, &net);
     let (set, mut n) = decide_at(&st, &list, &seen, &mode, &stp, moved, t, leave_hold());
     n.net = net;

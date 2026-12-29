@@ -6,7 +6,8 @@
 //! keeps its data plane's state in `GET /ebpf` instead, which is what is rebuilt from here.)
 //! Each pass tries the state lock once and skips when someone holds it (a start, stop or apply
 //! changes the rules itself and ends with them consistent), so it never races `service rules
-//! down` into leaving a guard behind. The same pass drives Wi-Fi auto direct (wifidirect.rs).
+//! down` into leaving a guard behind. The same pass then drives Wi-Fi auto direct (wifidirect.rs)
+//! with the lock let go: it reads the Wi-Fi name without it and takes it again only to switch.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -24,22 +25,29 @@ pub fn tick(p: &Paths) {
     if !dp.is_file() {
         return;
     }
-    let Some(_g) = STATE_LOCK.take(p, Duration::ZERO) else { return };
-    // (a stop may have taken the rules down while this pass waited for nothing)
-    if !dp.is_file() {
-        return;
-    }
-    let e = Eb::new(p);
-    e.quiet.set(true);
-    let c = e.core();
-    e.sync(&c);
-    // the device's apps changed (install, reinstall with a new appId, a clone or work profile):
-    // resolve the uid file and the CN exclude file again; the core follows both by mtime
-    if apps_changed(p) {
-        e.write_uids(false);
-        crate::cnx::refresh(p, &crate::cnx::Ctx::from_device(p, &e.sel));
-    }
-    // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the core's mode follows the Wi-Fi it is on
+    let c = {
+        let Some(_g) = STATE_LOCK.take(p, Duration::ZERO) else { return };
+        // (a stop may have taken the rules down while this pass waited for nothing)
+        if !dp.is_file() {
+            return;
+        }
+        let e = Eb::new(p);
+        e.quiet.set(true);
+        let c = e.core();
+        e.sync(&c);
+        // the device's apps changed (install, reinstall with a new appId, a clone or work
+        // profile): resolve the uid file and the CN exclude file again; the core follows both
+        // by mtime
+        if apps_changed(p) {
+            e.write_uids(false);
+            crate::cnx::refresh(p, &crate::cnx::Ctx::from_device(p, &e.sel));
+        }
+        c
+    };
+    // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the core's mode follows the Wi-Fi it is on. Run
+    // after the state lock is let go: reading the Wi-Fi name may call `cmd wifi status` and
+    // `dumpsys wifi` (up to 5 s each) and the core's controller; wifidirect::tick takes the lock
+    // again only for the switch itself (findings F2-4).
     if matches!(c, super::Core::Up(_)) {
         crate::wifidirect::tick(p, &c);
     }

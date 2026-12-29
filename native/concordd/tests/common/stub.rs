@@ -874,10 +874,18 @@ fn ping(args: &[String]) -> i32 {
 }
 
 /// tests/wifi_direct.rs: `cmd wifi status` / `dumpsys wifi` answer $STUB_DIR/wifi.<name> (nothing
-/// when it is missing: an Android without that command), each call recorded in $STUB_DIR/calls
+/// when it is missing: an Android without that command), each call recorded in $STUB_DIR/calls;
+/// $STUB_DIR/wifi.<name>.slow (milliseconds) makes it answer that late (a busy system_server),
+/// with `<name> done` recorded after the wait
 fn wifi_fw(argv0: &str, name: &str, args: &[String]) -> i32 {
     let t = stub_dir(argv0);
     append(&t.join("calls"), &format!("{name} {}", args.join(" ")));
+    let slow =
+        std::fs::read_to_string(t.join(format!("wifi.{name}.slow"))).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(ms) = slow {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        append(&t.join("calls"), &format!("{name} done"));
+    }
     cat(&t.join(format!("wifi.{name}")));
     0
 }
