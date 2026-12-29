@@ -1222,6 +1222,114 @@ classifier!("classifier/isolated_netkit_delivery", sing_ebpf_netkit_delivery, |s
     TC_ACT_OK
 });
 
+/// tc_isolation.h::isolated_return
+#[inline(always)]
+fn isolated_return(skb: Skb, reserve_headroom: bool) -> i32 {
+    let control = load_control();
+    if control.is_null() || unsafe { (*control).enabled } == 0 {
+        return TC_ACT_SHOT;
+    }
+    let control = unsafe { &*control };
+    let mut flow = empty_key();
+    let mut mac = [0u8; 6];
+    let mut fragment = Fragment::default();
+    let data = skb.data();
+    let end = skb.data_end();
+    let mut protocol = 0u16;
+    let mut offset = 0u32;
+    if !parse_ethernet(data, end, &mut protocol, &mut offset, &mut mac) {
+        return TC_ACT_SHOT;
+    }
+    if protocol == ETH_P_IP {
+        if fill_ipv4_key(data, end, offset, control, &mut flow, Some(&mut fragment), None) != PARSE_FLOW {
+            return TC_ACT_SHOT;
+        }
+    } else if protocol == ETH_P_IPV6 {
+        if fill_ipv6_key(data, end, offset, control, &mut flow, Some(&mut fragment), None) != PARSE_FLOW {
+            return TC_ACT_SHOT;
+        }
+    } else {
+        return TC_ACT_SHOT;
+    }
+    // Only fragments use the fragment key.
+    let now = ktime_get_ns();
+    let entry = if fragment.state == 2 {
+        let mut fragment_key = flow;
+        fragment_key.source_port = 0;
+        fragment_key.destination_port = 0;
+        fragment_key.interface_index = fragment.id;
+        let entry = tc_return_frag.lookup(&fragment_key);
+        if entry.is_null() {
+            increment_stat(S::RETURN_FRAGMENT_MISSING);
+            return TC_ACT_SHOT;
+        }
+        if now.wrapping_sub(unsafe { (*entry).last_seen_ns }) > 2_000_000_000 {
+            increment_stat(S::RETURN_FRAGMENT_EXPIRED);
+            return TC_ACT_SHOT;
+        }
+        entry
+    } else {
+        let entry = tc_return.lookup(&flow);
+        if entry.is_null() {
+            increment_stat(S::RETURN_FLOW_MISSING);
+            return TC_ACT_SHOT;
+        }
+        entry
+    };
+    let entry = unsafe { &mut *entry };
+    if (entry.network_generation & RETURN_NETWORK_MASK) != (control.network_generation & RETURN_NETWORK_MASK) {
+        increment_stat(S::RETURN_GENERATION_MISMATCH);
+        return TC_ACT_SHOT;
+    }
+    if fragment.state != 2 {
+        refresh_tc_activity(&mut entry.last_seen_ns, now);
+    }
+    if fragment.state == 1 {
+        let mut cached = *entry;
+        cached.last_seen_ns = now;
+        let mut fragment_key = flow;
+        fragment_key.source_port = 0;
+        fragment_key.destination_port = 0;
+        fragment_key.interface_index = fragment.id;
+        if tc_return_frag.update(&fragment_key, &cached, BPF_ANY) != 0 {
+            increment_stat(S::RETURN_UPDATE_FAILURE);
+            return TC_ACT_SHOT;
+        }
+    }
+    // Read the route once: the entry stays valid under RCU.
+    let flags = entry.flags;
+    let ifindex = entry.ifindex;
+    if flags & RETURN_ETHERNET != 0 {
+        // Destination and source MAC are adjacent: rewrite both in one store.
+        let d = entry.destination_mac;
+        let s = entry.source_mac;
+        let addresses = [d[0], d[1], d[2], d[3], d[4], d[5], s[0], s[1], s[2], s[3], s[4], s[5]];
+        if unsafe { h::bpf_skb_store_bytes(skb.0, 0, addresses.as_ptr().cast(), 12, 0) } != 0 {
+            return TC_ACT_SHOT;
+        }
+    }
+    if !set_packet_host(skb) {
+        return TC_ACT_SHOT;
+    }
+    skb.set_mark(0);
+    // bpf_redirect skips the stack's skb_cow_head(); Broadcom DHD stalls its AC_BE flow ring
+    // on veth replies without room for its msgbuf header. Grow then shrink to reserve it.
+    if reserve_headroom
+        && (flags & 0xff) as u8 == PATH_SHARED
+        && unsafe {
+            h::bpf_skb_adjust_room(skb.0, SHARED_RETURN_HEADROOM as i32, BPF_ADJ_ROOM_NET, BPF_F_ADJ_ROOM_FIXED_GSO as u64)
+        } == 0
+        && unsafe {
+            h::bpf_skb_adjust_room(skb.0, -(SHARED_RETURN_HEADROOM as i32), BPF_ADJ_ROOM_NET, BPF_F_ADJ_ROOM_FIXED_GSO as u64)
+        } != 0
+    {
+        return TC_ACT_SHOT;
+    }
+    let redirect_flags = if (flags & 0xff) as u8 == PATH_DELIVERY { BPF_F_INGRESS as u64 } else { 0 };
+    unsafe { h::bpf_redirect(ifindex, redirect_flags) as i32 }
+}
+
+classifier!("classifier/isolated_return", sing_ebpf_tc_isolated_return, |s| isolated_return(s, true));
 // ---- tc.bpf.c entry programs ----
 
 /// tc.bpf.c::local_egress_mark
