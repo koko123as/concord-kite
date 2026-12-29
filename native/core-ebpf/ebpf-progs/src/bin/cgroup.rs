@@ -352,4 +352,6 @@ fn recv_v6(raw: *mut bpf_sock_addr, enable_native_ipv6: bool) -> i32 {
 
 prog!("cgroup/recvmsg4", sb_ebpf_urcv4_c, bpf_sock_addr, |c| recv_v4(c));
 prog!("cgroup/recvmsg6", sb_ebpf_urcv6_c, bpf_sock_addr, |c| recv_v6(c, true));
+prog!("cgroup/recvmsg6_mapped", sb_ebpf_urcv6_mapped_c, bpf_sock_addr, |c| recv_v6(c, false));
+
 license!();
