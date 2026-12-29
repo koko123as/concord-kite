@@ -119,6 +119,11 @@ def main():
             if r.status == 502 and re.search(r"a=exitip\b", u):
                 expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
                 return
+            # strict CN direct in global mode reads the core's GET /ebpf (F3-1); the mock controller
+            # has no such route, so the panel falls back to its generic note (counted below)
+            if r.status == 404 and r.request.method == "GET" and re.search(r"//127\.0\.0\.1:\d+/ebpf$", u):
+                expected["ebpf-404"] = expected.get("ebpf-404", 0) + 1
+                return
             # the time limit answers the hung-action tests provoke on purpose (counted below)
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
@@ -205,6 +210,37 @@ def main():
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and c.get("p") == "/configs" and (c.get("b") or {}).get("mode") == "global")), "mode: PATCH /configs global")
         page.locator(".seg", has_text="规则").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PATCH" and (c.get("b") or {}).get("mode") == "rule")), "mode: back to rule")
+
+        # strict CN direct and a core switched to global at run time (F3-1): the core pauses CN
+        # direct (direct-cn-modes: [rule, direct]); the mock has no GET /ebpf, so the panel says
+        # what the core does in global mode without claiming the state it read. Here, while the
+        # core runs (the mode buttons are disabled otherwise).
+        cn_file = os.path.join(DATA, "run/cn_direct.json")
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": []}, f, ensure_ascii=False)
+        def patches(mode):
+            return sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and f'"mode":"{mode}"' in l.replace(" ", ""))
+        open_tool("网络")
+        check(wait_for(lambda: page.locator(".row", has_text="重新生成配置后生效").count() > 0, 10), "cn-direct: the strict generation is read (status cnDirect; setting still off)")
+        check(page.locator(".row", has_text="当前是全局模式").count() == 0, "cn-direct: no global-mode note in rule mode (strict)")
+        back()  # the dock is hidden on a tool page
+        tab("仪表盘")
+        n_global = patches("global")
+        page.locator(".seg", has_text="全局").click()
+        check(wait_for(lambda: patches("global") > n_global), "cn-direct: core switched to global")
+        open_tool("网络")
+        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").locator("text=/切回规则模式后自动恢复/").count() > 0, 10), "cn-direct: strict + global says the core pauses CN direct until rule mode")
+        check(page.locator("text=/国内 IP 仍在 eBPF 层直连/").count() == 0, "cn-direct: strict + global no longer claims CN IPs stay direct")
+        back()  # the dock is hidden on a tool page
+        tab("仪表盘")
+        n_rule = patches("rule")
+        page.locator(".seg", has_text="规则").click()
+        check(wait_for(lambda: patches("rule") > n_rule), "cn-direct: core back to rule")
+        open_tool("网络")
+        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").count() == 0, 10), "cn-direct: global-mode note gone back in rule mode")
+        os.remove(cn_file)
+        back()
+        tab("仪表盘")
 
         # ------------------------------------------------------------ proxies
         tab("代理")
@@ -440,21 +476,75 @@ def main():
             page.locator(".sheet .row", has_text="优先 IPv4").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv4"), "settings: 网络 / IPv6 优先级 -> 优先 IPv4（推荐） (FAKE6_PREFER=ipv4)")
             idle()
-        # eBPF CN direct (EBPF_DIRECT_CN): the switch, and what the last generation decided with its
-        # reason (status API cnDirect reads run/cn_direct.json)
-        check(row("国内 IP 直连").count() > 0, "cn-direct: switch on 网络")
-        with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
-            json.dump({"enabled": True, "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY"}, f, ensure_ascii=False)
+        # eBPF CN direct (EBPF_DIRECT_CN 0 off / 1 strict / 2 loose): the three-way choice, what the
+        # last generation decided with its reason (status API cnDirect reads run/cn_direct.json)
+        # and, in loose mode, the overridden rules and the global-mode note
+        cn_file = os.path.join(DATA, "run/cn_direct.json")
+        check(row("国内 IP 直连").count() > 0, "cn-direct: choice on 网络")
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "strict", "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": []}, f, ensure_ascii=False)
+        def cn_pick(label, value):
+            row("国内 IP 直连").click()
+            page.locator(".sheet .row", has_text=label).first.click()
+            check(wait_for(lambda: ini("EBPF_DIRECT_CN") == value), f"settings: 网络 / 国内 IP 直连 -> {label} (EBPF_DIRECT_CN={value})")
+            idle()
         n0 = read(CALLS).count("service apply")
-        toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
-        if ini("EBPF_DIRECT_CN") == "1":
-            check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
-            check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
-            shot("15c-network-cn-direct")
-            with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
-                json.dump({"enabled": True, "active": True, "gateOk": True, "reason": "", "index": 0, "rule": ""}, f)
-            toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
-            check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
+        cn_pick("严格", "1")
+        check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
+        check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
+        check(page.locator("text=全局模式下国内 IP 仍直连").count() == 0, "cn-direct: no global-mode note in strict mode")
+        shot("15c-network-cn-direct")
+        # loose: always active, the rules it overrides listed, global mode does not stop it
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连"]}, f, ensure_ascii=False)
+        n0 = read(CALLS).count("service apply")
+        cn_pick("宽松", "2")
+        check(read(CALLS).count("service apply") > n0, "cn-direct: loose re-generates the profile")
+        check(wait_for(lambda: page.locator(".row", has_text="已生效（宽松）").count() > 0, 10), "cn-direct: loose shown as active")
+        check(page.locator("text=全局模式下国内 IP 仍直连").count() > 0, "cn-direct: loose says global mode still sends CN IPs direct")
+        check(page.locator(".row", has_text="被覆盖的规则（1）").locator("text=/DOMAIN-SUFFIX,google.com,PROXY/").count() > 0, "cn-direct: loose lists the overridden rule (status cnDirect warnings)")
+        shot("15d-network-cn-loose")
+        # the title counts rules, not lines: the mode note is no rule, 「另有 K 条」 adds K (P3)
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心", "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "第 3 条规则「DOMAIN-SUFFIX,youtube.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "另有 3 条规则同样对国内 IP 不再生效"]}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="被覆盖的规则（5）").count() > 0, 10), "cn-direct: loose counts the overridden rules, not the warning lines")
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心"]}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="注意事项（1）").count() > 0, 10), "cn-direct: loose notes without rules are not counted as rules")
+        cn_pick("关闭", "0")
+        check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
+        check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")
+        # process rules handed to the core by uid (#31 cnx: cnDirect uidRules / excludeUids)
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": [], "uidRules": [{"index": 1, "rule": "PROCESS-NAME,com.example.vpn,前置节点"}], "excludeUids": 2}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="按应用交给核心的规则（1 条，2 个 uid）").locator("text=/com.example.vpn/").count() > 0, 10), "cn-direct: uid-covered process rules listed (status cnDirect uidRules)")
+        # EBPF_LOCAL_PLANE: the choice is on 网络 (tc by default)
+        check(row("本机接管方式").count() > 0 and ini("EBPF_LOCAL_PLANE") == "tc", "local-plane: choice on 网络, tc by default")
+        # Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list (saved without regenerating anything, the
+        # daemon reads it) and what its last pass saw and did (status API wifiDirect reads
+        # run/wifi_direct.json)
+        check(row("Wi-Fi 名称").count() > 0, "wifi-direct: list on 网络")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": True, "prevMode": "rule", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        n0 = read(CALLS).count("service apply")
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 家里")
+        check(read(CALLS).count("service apply") == n0, "wifi-direct: saving the list regenerates nothing")
+        # findings F2-3: a name with spaces between single quotes, its spaces kept as they are
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "Home 'My  Cafe 5G' 家里")
+        row("Wi-Fi 名称").click()
+        page.locator(".dialog input, .dialog textarea").first.fill("Home 'My Cafe")
+        check(wait_for(lambda: page.locator(".dialog", has_text="单引号没有闭合").count() > 0, 5) and page.locator(".dialog .btn", has_text="确定").is_disabled(), "wifi-direct: a quote left open is refused")
+        page.locator(".dialog .btn", has_text="取消").click()
+        idle()
+        check(ini("WIFI_DIRECT_SSIDS") == "Home 'My  Cafe 5G' 家里", "wifi-direct: refused value not saved")
+        check(wait_for(lambda: page.locator(".row", has_text="已自动切到直连").locator("text=/家里/").count() > 0, 10), "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)")
+        shot("15e-network-wifi-direct")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": False, "manual": False, "wifi": True, "iface": "wlan0", "ssid": "", "note": "系统隐藏了 Wi-Fi 名称（<unknown ssid>）：请打开系统定位", "checked": 1798454101}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="请打开系统定位").count() > 0, 10), "wifi-direct: hidden SSID reason shown (Android 10+ location)")
+        text_setting("网络", "Wi-Fi 名称", "WIFI_DIRECT_SSIDS", "")
+        check(wait_for(lambda: page.locator(".row", has_text="未开启").count() > 0, 10), "wifi-direct: off when the list is empty")
+        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
         toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()
@@ -623,6 +713,20 @@ def main():
         check(banner("已停止", 15000), "pause: retry works")
         page.locator(".power").click()
         check(banner("已启动", 15000), "core: started again")
+        # findings F2-5: the 出站模式 card says when the direct mode was set by Wi-Fi auto direct
+        # (status wifiDirect from run/wifi_direct.json) and when a manual choice paused it
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": True, "prevMode": "global", "manual": False, "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        page.locator(".mode-card .seg", has_text="直连").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="Wi-Fi 自动直连").locator("text=/家里.*全局/").count() > 0, 15), "mode: card names Wi-Fi auto direct as the source of direct (F2-5)")
+        shot("02d-mode-wifi-direct")
+        page.locator(".mode-card .seg", has_text="规则").click()
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 10), "mode: no source note while the mode is not the automatic direct")
+        with open(os.path.join(DATA, "run/wifi_direct.json"), "w") as f:
+            json.dump({"active": False, "prevMode": "", "manual": True, "ssidFor": "家里", "wifi": True, "iface": "wlan0", "ssid": "家里", "source": "nl80211", "note": "", "checked": 1798454101, "last": "direct", "lastAt": 1798454101, "error": ""}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".mode-card .mode-note", has_text="已手动选择").count() > 0, 15), "mode: card says a manual choice paused Wi-Fi auto direct")
+        os.remove(os.path.join(DATA, "run/wifi_direct.json"))
+        check(wait_for(lambda: page.locator(".mode-card .mode-note").count() == 0, 15), "mode: no note without Wi-Fi auto direct")
         open_tool("模块日志")
         check(wait_for(lambda: page.locator(".pre", has_text="module started").count() > 0), "module logs: service log")
         page.locator(".seg", has_text="核心").click()
@@ -687,6 +791,7 @@ def main():
         page.wait_for_timeout(500)
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
         check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
+        check(expected.get("ebpf-404", 0) >= 1, f"network: strict + global asked the core's GET /ebpf ({expected.get('ebpf-404', 0)} x 404 from the mock)")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine

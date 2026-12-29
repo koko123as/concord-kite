@@ -34,6 +34,7 @@ ebpf:
   direct-cn: true              # CN networks go direct in eBPF (default false)
   direct-v4-file: run/kited/cn4.txt   # relative = to the module directory
   direct-v6-file: run/kited/cn6.txt
+  direct-cn-modes: [rule, direct]     # core modes direct-cn applies in (default: every mode)
   steer-dns: false
   tcp: true
   udp: true
@@ -65,9 +66,11 @@ ebpf:
 | `exclude-ifaces` | `[]` | new (auto exclusions were built in only) | — |
 | `bypass-cidr` | `[]` | `--bypass-cidr` | `@list RESERVED4` + `DNS_UPSTREAMS` |
 | `default-bypass` | `true` | not `--no-default-bypass` | `false` |
-| `direct-cn` | `false` | — (new) | CN direct switch (see below) |
+| `direct-cn` | `false` | `EBPF_DIRECT_CN` 1 + gate, or 2 | CN direct switch (see below) |
 | `direct-v4-file` | none | — (new) | `run/kited/cn4.txt` |
 | `direct-v6-file` | none | — (new) | `run/kited/cn6.txt` |
+| `direct-cn-exclude-uid-file` | none | — (new) | `run/kited/cn_exclude_uids.txt` (see below) |
+| `direct-cn-modes` | `[]` (every mode) | — (new) | `[rule, direct]` in strict mode, unset in loose mode (see below) |
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
@@ -86,7 +89,8 @@ ebpf:
 Validation (`Config::validate`, kited's argument checks): `steer-mark` non-zero and disjoint from
 `mark`; `tc-prio >= 1`; `port != 0`; `uid-mode` other than `off` needs `uids` or `uid-file`;
 `fake6` not `::/96`, IPv4-mapped, link-local, multicast or a real global address (2000::/3
-outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR.
+outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR; every
+`direct-cn-modes` entry `rule`, `global` or `direct`.
 
 ### CN direct (`direct-cn`)
 
@@ -108,6 +112,72 @@ networks of `direct-v6-file`. Destinations in them are never steered to the core
   `direct-cn`. The same happens when the kernel refuses to fill the tables with them (at start
   the programs are loaded again without them; on reload the bypass list alone is tried).
 - `validate()` does not look at the files, so a bad file never makes the core refuse the section.
+- `direct-cn-modes` (a list, or a string of words): the core's modes (`rule` / `global` /
+  `direct`, as `GET /configs` reports `mode`) in which `direct-cn` applies; empty or unset = every
+  mode. The core takes the section for the mode it runs in (`Config::for_core_mode`), at start and
+  after every reload, `PATCH /configs` included: in a mode not listed `direct-cn` is off (the
+  files and the other fields stay), and `GET /ebpf` shows `direct-cn: false`; back in a listed
+  mode it is on again. Both are taken in place (a new direct-table generation).
+
+### CN direct exclusion by uid (`direct-cn-exclude-uid-file`)
+
+One uid per line (`#` comments and blank lines ignored, a line that is not a uid is skipped with a
+warning). For these uids a destination that is direct **only because it is a CN network** is
+steered to the core like any other, so the core's own rules decide (a process rule before
+`GEOIP,CN,DIRECT`, such as `PROCESS-NAME,com.app,Proxy`, sees the app). Reserved ranges, DNS
+upstreams, `bypass-cidr` and the phone's own addresses stay direct for every uid. Hotspot clients
+have no uid and are not affected.
+
+- The direct tries carry why an entry is direct (value `DIRECT_ALWAYS` = 1, `DIRECT_CN` = 2); a CN
+  network inside an always entry is left out of the trie, so the longest match is the always
+  entry. The uplink programs look up `bpf_get_socket_uid()` in `KITED_UID` only on a CN-only hit
+  (bit `U_CNX`); the IPv6 lo ingress assigns such a steered packet to the core. Counter
+  `cn_excluded`.
+- Read only while CN networks are in the tables; relative paths as for `direct-v4-file`. Not set,
+  missing or unreadable: nobody is excluded, a `WARNING` in `log-file`, never fatal. The file is
+  re-read when it changes (checked on every resync, at least every 15 s) and on reload; the field
+  itself is taken in place. `state.json` / `GET /ebpf` report `cn_exclude_count`.
+- concordd writes the file (see below) and the field whenever `direct-cn` is on.
+
+### Local plane (`local-plane`, experimental)
+
+```yaml
+ebpf:
+  local-plane: cgroup          # tc (default) | cgroup   (settings.ini EBPF_LOCAL_PLANE)
+  # cgroup-path: /sys/fs/cgroup   # absolute, only with cgroup; default: the cgroup2 mount
+```
+
+`tc` (default) is the data plane above: every packet of the phone's own apps is judged at uplink
+tc egress. `cgroup` moves that decision to the socket: cgroup v2 sock_addr hooks
+(`kited_connect4/6` at connect() of TCP and connected UDP, `kited_sendmsg4/6` at each sendmsg()
+of an unconnected UDP socket) decide with the same maps and meaning as the tc path (marks,
+`tcp`/`udp`, `steer-dns`, the per-app list with the calling process's uid, uid 1000/1001/1029 for
+IPv6, `KITED_DIRECT4/6` with `bypass-cidr` / reserved ranges / DNS upstreams / `direct-cn`, the
+phone's own addresses, IPv6 only while the IPv6 feature is active) and record a steer verdict in
+`KITED_SOCK` (LRU hash, 65536 entries: socket cookie + destination). They never rewrite the
+address and always allow the call. The uplink programs of this plane (`kited_egress_{eth,rawip}_c`)
+keep the mark / forwarded checks and steer a packet only when its socket has a verdict for its
+destination; the packet then goes the tc plane's way (redirect to lo ingress, `kited_lo_ingress[6]`
+assigns it to the core), so the core still sees TPROXY-style original destinations. Hotspot / USB
+tethering clients always stay on the downstream tc programs; no iptables.
+
+- Needs Linux 5.7+ (the hooks are bpf links, released with the process: a crashed core leaves no
+  hook behind) and cgroup v2 (`cgroup-path`, else the cgroup2 mount from /proc/self/mountinfo,
+  `/sys/fs/cgroup` preferred). The hooks are attached with BPF_F_ALLOW_MULTI next to Android's own
+  programs. A missing capability, a rejected program or a refused attach fails the start
+  (`Error::Unsupported` / `Conflict`, the message says why); there is **no fallback to tc**.
+- Only sockets that pass a hook after it was attached are steered: connections opened before the
+  switch, and sockets of processes outside `cgroup-path`, stay direct (stat `cg_no_verdict`).
+  Decisions are per socket: a later change of the per-app list or the direct tables applies to new
+  sockets (and to the next datagram of an unconnected UDP socket).
+- `cgroup-path` must be absolute and is refused without `local-plane: cgroup`. Changing either key
+  is a full restart. The tc plane loads none of the plane's programs (`KITED_SOCK` gets 1 entry).
+- `GET /ebpf` `features.cgroup`: `active`, or `failed: …` (only with `local-plane: cgroup`);
+  counters `cg_steer`, `cg_direct`, `cg_no_verdict`.
+- Inferred, not verified on a device: the hooks use the uid of the process calling connect() /
+  sendmsg(), the tc plane the socket's owner uid (they differ only for sockets handed to another
+  uid, e.g. netd's DNS on behalf of apps, and port 53 is left alone by default); TCP Fast Open
+  (sendto with MSG_FASTOPEN) may bypass the connect hook on some kernels.
 
 `stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
 crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
@@ -116,20 +186,65 @@ crate restarts the data plane itself (event `restart`, `reason: stale`) and keep
 
 `direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
 run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
-concordd writes it only when settings.ini `EBPF_DIRECT_CN=1` (default 0) **and** the generated
-profile passes `cngate::cn_direct_gate`; otherwise the section gets `direct-cn: false` and no file
-fields. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
+settings.ini `EBPF_DIRECT_CN` picks the mode: `0` off (default), `1` strict, `2` loose. In strict
+mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`, together
+with `direct-cn-modes: [rule, direct]`, so the core turns CN direct off when it is switched to
+`global` at run time (`PATCH /configs`) and on again back in `rule` (in `direct` every destination
+goes direct anyway, which keeps Wi-Fi auto direct as it was); otherwise the section gets
+`direct-cn: false` and no file fields. In loose mode (NetProxy's
+`bypass_rule_set: ["geoip/cn"]`: matching traffic never enters ordinary routing and Proxy mode
+cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say, without `direct-cn-modes` (every core mode);
+the gate is still computed and every rule it would stop at becomes a warning. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
 doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
 reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address
 another target. Rules targeting the built-in `DIRECT`, `GEOIP` of another country and `IP-CIDR` /
 `IP-CIDR6` inside `RESERVED4` / `RESERVED6` do not count; everything else with another target
 does (domain / `GEOSITE` / `RULE-SET` / IP / process / port / source / logic rules, `REJECT`,
 any proxy group, even one holding only `DIRECT`), as does a `MATCH` before it. Each generation
-writes the outcome to `run/cn_direct.json` (`enabled`, `active`, `gateOk`, `reason`, `index`,
-`rule`), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
+writes the outcome to `run/cn_direct.json` (`enabled`, `mode` = `off` / `strict` / `loose`,
+`active`, `gateOk`, `reason`, `index`, `rule`, `warnings` = in loose mode the rules, and a
+non-rule profile mode, that no longer apply to CN addresses, at most 20 plus a count), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
 The two list files come from `run/Country.mmdb` (`mmdb::write_cn_lists`, CN IPv4 and IPv6
 networks, merged): `concordd geo update` rewrites them when the database changed, and a
 generation that turns `direct-cn` on writes them when they are missing.
+
+Process rules (`cnx.rs`): a rule before `GEOIP,CN,DIRECT` whose target is not `DIRECT` and that
+names apps the data plane can tell apart by uid — `PROCESS-NAME,<package>` (a package found in
+`/data/system/packages.list`; its uid for every Android user that has it) or `UID,<n>` — is not a
+barrier: each generation writes those uids to `run/kited/cn_exclude_uids.txt` and the section
+gets `direct-cn-exclude-uid-file: run/kited/cn_exclude_uids.txt`, so those apps' CN traffic still
+reaches the core and its rules (honk routing.md: a process predicate is decided first, by the
+kernel's uid, so it is not a barrier to the destination-only decision of every other app). Apps
+the per-app selection keeps out of the proxy anyway are left out of the file (exclusion first).
+`PROCESS-PATH`, regex forms, a package that is not installed and a rule with `src` stay barriers.
+`run/cn_direct.json` lists the covered rules in `uidRules` and the uid count in `excludeUids`
+(present only when there are any). The core takes a missing or unreadable exclude file as "nobody
+excluded", so the generation does not count on a file it could not write: when writing it fails
+and there are uids to exclude, the covered rules are barriers again (strict mode closes the gate on
+the first, loose mode lists them as overridden), the section drops `direct-cn-exclude-uid-file`
+and a `WARN` says why. While direct-cn is active with covered rules, the watch writes the file
+again when it goes missing. The uids are resolved again at every generation (start,
+apply, reload), so a reinstalled app or a new clone / work profile is picked up then.
+
+## Capability probe
+
+`Ebpf::probe(&cfg)` returns the checks of the old `kited probe` plus raw kernel capability checks
+that need no embedded eBPF object (`caps.rs`, all non-critical in the probe itself): `tc_prog`
+(a BPF_PROG_TYPE_SCHED_CLS program loads), `lpm_v4` / `lpm_v6` (an LPM trie with
+BPF_F_NO_PREALLOC, one update + delete, inside a 1-slot ARRAY_OF_MAPS, as the direct tables),
+`btf` (BPF_BTF_LOAD; the detail says whether /sys/kernel/btf/vmlinux exists) and `cgroup_sock`
+(cgroup v2 mounted, connect4 / connect6 / sendmsg4 / sendmsg6 programs load, the cgroup plane's hooks; as root also
+attached to and detached from a throw-away child cgroup). Without an embedded object (concordd)
+`bpf_load` is replaced by a non-critical `bpf_object` line.
+
+concordd: `concordd ebpf probe [--json]` and the panel API `a=ebpf_probe` answer
+`{tc, lpm_v4, lpm_v6, cgroup_sock, btf, kernel, ok, reasons[], plane, conclusion, warnings[], items[], checks[], at}`
+and save it to `run/ebpf.probe.json` (the fake IPv6 status reads `dummy_link` from `checks`).
+Required: root, tc (classifier + clsact on lo), LPM v4 and v6, no tc priority / fwmark conflict,
+and `cgroup_sock` only with `EBPF_LOCAL_PLANE=cgroup`. `concordd service start` runs the probe
+(as root, while the core is not running) before it starts the core; a missing required
+capability stops the start with the reason in service.log and run/last_error. Nothing switches to
+another plane on its own.
 
 ## Rust API
 
@@ -214,3 +329,19 @@ The core fills `port` from its own `tproxy-port` before calling `start` / `reloa
 crate's target arch) into `OUT_DIR` and embeds the object with `include_bytes_aligned!`. Set
 `CORE_EBPF_BPF_OBJ` to use an object built elsewhere (CI builds it once and runs the stack check
 on it). Needs rustup with nightly + `rust-src` and `bpf-linker`, as `cargo xtask build-kited` did.
+
+## Wi-Fi auto direct (WIFI_DIRECT_SSIDS)
+
+Not part of the `ebpf:` section: concordd's watcher (the pass that reads `GET /ebpf` every 2 s
+while the helper rules are up) switches the core's mode with `PATCH /configs {"mode":"direct"}`
+while Android's default network (`default_network` in `GET /ebpf`) is a Wi-Fi whose SSID is in
+settings.ini `WIFI_DIRECT_SSIDS`, and puts the previous mode back when it leaves. The data plane is
+not touched: in `direct` mode the core still receives what the programs steer to it and dials it
+directly, and the CN direct tables keep sending mainland destinations direct, which matches
+`direct`. State and the reason a name could not be read are in `run/wifi_direct.json`, shown as
+`wifiDirect` by the panel's status API. Names are separated by spaces; a name with spaces in it
+goes between single quotes (`Home 'My Cafe 5G' 家里`; a quote opens a name only at the start of a
+word and closes it only before a space or the end, so `Bob's` needs none). The Wi-Fi name is read
+without the module's state lock (`cmd wifi status` / `dumpsys wifi` can take seconds); the lock
+is taken only to switch the mode.
+

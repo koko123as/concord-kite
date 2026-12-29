@@ -20,6 +20,8 @@ pub enum Kind {
     Ua,
     /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address `concordd ebpf` accepts as fake source
     Fake6,
+    /// WIFI_DIRECT_SSIDS: space separated Wi-Fi names (wifidirect.rs validate)
+    Ssids,
     Other,
 }
 
@@ -82,6 +84,7 @@ impl Def {
                 "ipv4list" => Kind::Ipv4List,
                 "ua" => Kind::Ua,
                 "fake6" => Kind::Fake6,
+                "ssids" => Kind::Ssids,
                 t if t.starts_with("int:") => {
                     let p: Vec<&str> = t.splitn(4, ':').collect();
                     Kind::Int {
@@ -145,9 +148,16 @@ impl Def {
             Kind::Ifaces => only(&|c| c.is_ascii_alphanumeric() || "+._ -".contains(c))
                 .then_some(())
                 .ok_or(format!("{k} 含不允许的字符")),
-            Kind::Packages => only(&|c| c.is_ascii_alphanumeric() || "._ ".contains(c))
-                .then_some(())
-                .ok_or(format!("{k} 含不允许的字符")),
+            // `package` (every user) or `user:package` (one Android user)
+            Kind::Packages => {
+                if !only(&|c| c.is_ascii_alphanumeric() || "._ :".contains(c)) {
+                    Err(format!("{k} 含不允许的字符"))
+                } else if v.split_whitespace().any(|w| crate::apps::Entry::parse(w).is_none()) {
+                    Err(format!("{k} 每项要是 包名 或 用户ID:包名"))
+                } else {
+                    Ok(())
+                }
+            }
             Kind::Ipv4List => only(&|c| c.is_ascii_digit() || c == '.' || c == ' ')
                 .then_some(())
                 .ok_or(format!("{k} 只能填 IPv4 地址")),
@@ -167,6 +177,7 @@ impl Def {
                     Err(format!("{k} 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址）"))
                 }
             }
+            Kind::Ssids => crate::wifidirect::validate(k, v),
             Kind::Other => Ok(()),
         }
     }
@@ -254,6 +265,26 @@ impl Ini {
 
     pub fn num(&self, k: &str, d: u64) -> u64 {
         self.get(k).trim().parse().unwrap_or(d)
+    }
+
+    /// The core's external controller port, the one way every caller that dials it (or tells the
+    /// panel where it is) reads it (findings F1-4: service.rs `api`, ebpf.rs `Eb::core`,
+    /// wifidirect.rs, the status API's controllerPort each had their own parse, and out of range
+    /// they disagreed: 70000 was 4464 in one, 9090 in another, 65535 in the third). CONTROLLER_PORT,
+    /// the definition's default when the key is missing; empty, not a number or outside 1–65535:
+    /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from this too.)
+    pub fn controller_port(&self) -> u16 {
+        port_value(&self.get("CONTROLLER_PORT"), CONTROLLER_PORT_DEFAULT)
+    }
+}
+
+pub const CONTROLLER_PORT_DEFAULT: u16 = 9090;
+
+/// A TCP / UDP port from a settings value: 1–65535, else `d`.
+pub fn port_value(v: &str, d: u16) -> u16 {
+    match v.trim().parse::<u32>() {
+        Ok(n @ 1..=65535) => n as u16,
+        _ => d,
     }
 }
 
@@ -429,6 +460,27 @@ fn step_3(text: &mut String, log: &mut Vec<String>) {
     });
 }
 
+/// migration to schema 5 (r3-1): EBPF_DIRECT_CN goes from a bool (0 / 1) to 0 off / 1 strict /
+/// 2 loose. 0 and 1 mean what they meant; any other value the old generator took as off (it only
+/// checked for "1") becomes 0, so the switch does what it did before. The comment above it is
+/// the old one until the user edits it; the panel and `settings list` show the new meaning.
+fn step_5(text: &mut String, log: &mut Vec<String>) {
+    let val = |l: &str| -> Option<String> {
+        let v = l.strip_prefix("EBPF_DIRECT_CN=")?.trim();
+        Some(v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v).trim().to_string())
+    };
+    let cur = text.split_terminator('\n').find_map(|l| val(l.trim_end_matches('\r')));
+    match cur.as_deref() {
+        None | Some("0") | Some("2") => {}
+        Some("1") => log.push("EBPF_DIRECT_CN=1 kept (1 = strict; 2 = loose is new)".into()),
+        Some(v) => {
+            let v = v.to_string();
+            *text = replace_lines(text, |l| val(l.trim_end_matches('\r')).map(|_| "EBPF_DIRECT_CN=0".to_string()));
+            log.push(format!("EBPF_DIRECT_CN {v:?} -> 0 (it was off; 0 off, 1 strict, 2 loose)"));
+        }
+    }
+}
+
 /// `settings migrate FILE`: bring an installed settings.ini to the current schema (the steps newer
 /// than its SETTINGS_SCHEMA, then the keys it lacks with the comments above them in the
 /// definition); a value the user set is never touched. One log line per change.
@@ -449,6 +501,7 @@ pub fn migrate_text(def: &str, text: &str) -> (String, Vec<String>) {
         match s {
             2 => step_2(&mut t, &mut log),
             3 => step_3(&mut t, &mut log),
+            5 => step_5(&mut t, &mut log),
             _ => {}
         }
         s += 1;
@@ -542,6 +595,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn controller_port_one_reading() {
+        // findings F1-4
+        let port = |t: &str| Ini::parse(t).controller_port();
+        assert_eq!(port("CONTROLLER_PORT=9191\n"), 9191);
+        assert_eq!(port("CONTROLLER_PORT=\" 9192 \"\n"), 9192);
+        assert_eq!(port("CONTROLLER_PORT=65535\n"), 65535);
+        assert_eq!(port("CONTROLLER_PORT=1\n"), 1);
+        // missing: settings.def's default; empty / junk / out of range: 9090
+        assert_eq!(port(""), Def::get().key("CONTROLLER_PORT").unwrap().default.parse::<u16>().unwrap());
+        for bad in [
+            "CONTROLLER_PORT=\n",
+            "CONTROLLER_PORT=abc\n",
+            "CONTROLLER_PORT=0\n",
+            "CONTROLLER_PORT=70000\n",
+            "CONTROLLER_PORT=-1\n",
+        ] {
+            assert_eq!(port(bad), CONTROLLER_PORT_DEFAULT, "{bad:?}");
+        }
+        assert_eq!(port_value("8080", 1), 8080);
+        assert_eq!(port_value("65536", 7), 7);
+        // the callers that dial the controller read it only through Ini::controller_port
+        for (name, src) in [
+            ("service.rs", include_str!("service.rs")),
+            ("ebpf.rs", include_str!("ebpf.rs")),
+            ("wifidirect.rs", include_str!("wifidirect.rs")),
+            ("api.rs", include_str!("api.rs")),
+            ("gen.rs", include_str!("gen.rs")),
+        ] {
+            let own = ["(\"CONTROLLER_PORT\", 9090)", "\"CONTROLLER_PORT\", \"9090\")"];
+            assert!(!own.iter().any(|x| src.contains(x)), "{name} parses CONTROLLER_PORT itself");
+        }
+    }
+
+    #[test]
     fn definition_parses() {
         let d = Def::get();
         assert!(d.schema >= 2);
@@ -554,6 +641,11 @@ mod tests {
         assert!(d.key("WEB_PORT").unwrap().ro);
         assert_eq!(d.key("HOTSPOT_IFACES").unwrap().default, "ap+ swlan+ rndis+ ncm+ bt-pan");
         assert!(d.key("IPV6_TPROXY").unwrap().restart);
+        // EBPF_LOCAL_PLANE: saving it restarts the core, so `service start`'s eBPF preflight
+        // (ebpfprobe) refuses cgroup on a kernel without it instead of a hot reload that leaves
+        // the data plane down (findings-core F5-2)
+        let lp = d.key("EBPF_LOCAL_PLANE").unwrap();
+        assert!(lp.edit && lp.regen && lp.restart);
         assert!(d.key("BLOCK_IPV6").unwrap().dp);
         // helper rules only: no profile change
         assert!(!d.key("BLOCK_IPV6").unwrap().regen && !d.key("DNS_HIJACK").unwrap().regen);
@@ -588,6 +680,11 @@ mod tests {
         assert_eq!(v("SUB_UA", "a$b").unwrap_err(), "SUB_UA 含不允许的字符");
         assert!(v("HOTSPOT_IFACES", "ap+ rndis0 bt-pan").is_ok());
         assert!(v("BYPASS_PACKAGES", "com.a com/b").is_err());
+        // per-user entries (NetProxy's 用户ID:包名) next to bare package names
+        assert!(v("BYPASS_PACKAGES", "com.a 0:com.b 10:com.b").is_ok());
+        assert!(v("PROXY_PACKAGES", "").is_ok());
+        assert_eq!(v("PROXY_PACKAGES", "x:com.a").unwrap_err(), "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名");
+        assert!(v("PROXY_PACKAGES", ":com.a").is_err() && v("PROXY_PACKAGES", "10:").is_err());
         assert!(v("GEO_UPDATE_HOURS", "168").is_ok());
     }
 
@@ -609,6 +706,51 @@ mod tests {
         assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\n")), FAKE6_DOC);
         assert_eq!(fake6_configured(&Ini::parse("FAKE6_PREFER=ipv6\nFAKE6=\"fd99::9\"\n")), "fd99::9");
         assert_eq!(fake6_configured(&Ini::parse("FAKE6=2408::1\n")), FAKE6_ULA);
+    }
+
+    #[test]
+    fn direct_cn_setting_is_three_way() {
+        let d = Def::get();
+        let k = d.key("EBPF_DIRECT_CN").unwrap();
+        assert!(k.edit && k.regen && k.default == "0");
+        assert_eq!(k.kind, Kind::Enum(vec!["0".into(), "1".into(), "2".into()]));
+        for ok in ["0", "1", "2"] {
+            assert!(d.validate(k, ok).is_ok(), "{ok}");
+        }
+        assert_eq!(d.validate(k, "3").unwrap_err(), "EBPF_DIRECT_CN 只能是 0 或 1 或 2");
+        assert!(d.validate(k, "true").is_err());
+        assert!(d.schema >= 5);
+    }
+
+    #[test]
+    fn schema_5_keeps_the_direct_cn_value() {
+        let def = DEF;
+        let m = |t: &str| migrate_text(def, t);
+        // 0 / 1 (the old bool) and 2 stay as the user set them
+        for (v, line) in [
+            ("0", "EBPF_DIRECT_CN=0"),
+            ("1", "EBPF_DIRECT_CN=1"),
+            ("\"1\"", "EBPF_DIRECT_CN=\"1\""),
+            ("2", "EBPF_DIRECT_CN=2"),
+        ] {
+            let (t, log) = m(&format!("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN={v}\n"));
+            assert!(t.lines().any(|l| l == line), "{v}: {t}");
+            assert_eq!(t.lines().filter(|l| l.starts_with("EBPF_DIRECT_CN=")).count(), 1, "{t}");
+            assert!(log.iter().any(|l| l == "schema 4 -> 5"), "{log:?}");
+            assert_eq!(log.iter().any(|l| l.contains("kept (1 = strict")), v.contains('1'), "{v}: {log:?}");
+        }
+        // a value the old generator read as off becomes 0
+        let (t, log) = m("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=\"true\"\n");
+        assert!(t.lines().any(|l| l == "EBPF_DIRECT_CN=0"), "{t}");
+        assert!(log.iter().any(|l| l.starts_with("EBPF_DIRECT_CN \"true\" -> 0")), "{log:?}");
+        // a schema 3 file without the key gets the default, nothing else
+        let (t, log) = m("SETTINGS_SCHEMA=3\n");
+        assert!(t.lines().any(|l| l == "EBPF_DIRECT_CN=0"), "{t}");
+        assert!(!log.iter().any(|l| l.contains("kept") || l.contains("-> 0")), "{log:?}");
+        // already at schema 5: the step does not run again
+        let (t2, log2) = m(&t);
+        assert_eq!(t2, t);
+        assert!(log2.is_empty(), "{log2:?}");
     }
 
     #[test]

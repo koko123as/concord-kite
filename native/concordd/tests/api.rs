@@ -347,8 +347,11 @@ esac
     // keys concordd added after the shell CGI the goldens were recorded with (additions only):
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
-    let new_keys =
-        if server == "cgi" { "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN" } else { "configAt" };
+    let new_keys = if server == "cgi" {
+        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,wifiDirect,WIFI_DIRECT_SSIDS,EBPF_LOCAL_PLANE,localPlane"
+    } else {
+        "configAt"
+    };
     let mut a = Api {
         t: t.clone(),
         port,
@@ -394,9 +397,33 @@ esac
             "{\"enabled\":true,\"active\":false,\"gateOk\":false,\"reason\":\"第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":2,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\"}\n",
         );
         a.get(&mut c, "status-cn-direct", &q("a=status"));
+        // loose mode (EBPF_DIRECT_CN=2): mode and the overridden rules (warnings) pass through
+        write(
+            &cn,
+            "{\"enabled\":true,\"mode\":\"loose\",\"active\":true,\"gateOk\":false,\"reason\":\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":1,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\",\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连\"]}\n",
+        );
+        a.get(&mut c, "status-cn-loose", &q("a=status"));
         write(&cn, "not json\n");
         a.get(&mut c, "status", &q("a=status"));
         rm(&cn);
+        // Wi-Fi auto direct: status wifiDirect is the setting plus what the daemon's last pass saw
+        // and did (run/wifi_direct.json, wifidirect.rs): switched here (modeBy auto) with the mode
+        // to restore, and the hidden-SSID note of Android 10+
+        let ini0 = read(d.join("settings.ini"));
+        set_ini(&d.join("settings.ini"), "WIFI_DIRECT_SSIDS", "\"Home 家里-5G\"");
+        let wd = d.join("run/wifi_direct.json");
+        write(
+            &wd,
+            "{\"active\":true,\"prevMode\":\"rule\",\"stamp\":\"1/2/3\",\"manual\":false,\"ssidFor\":\"家里-5G\",\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"家里-5G\",\"source\":\"nl80211\",\"note\":\"\",\"net\":\"table 1020: wlan0#30[192.168.1.5]\",\"list\":\"Home 家里-5G\",\"checked\":1798454101,\"last\":\"direct\",\"lastAt\":1798454101,\"error\":\"\"}\n",
+        );
+        a.get(&mut c, "status-wifi-direct", &q("a=status"));
+        write(
+            &wd,
+            "{\"active\":false,\"manual\":false,\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"\",\"note\":\"系统隐藏了 Wi-Fi 名称（<unknown ssid>）\",\"checked\":1798454101}\n",
+        );
+        a.get(&mut c, "status-wifi-hidden", &q("a=status"));
+        rm(&wd);
+        write(d.join("settings.ini"), ini0);
     }
     a.req(&mut c, "settings", "GET", &q("a=settings"), "", "WEB_PORT");
     for (n, s) in [
@@ -470,10 +497,18 @@ esac
     a.post(&mut c, "settings-subdns", &q("a=settings"), "SUB_DNS=1");
     c.has(&calls, "service apply", "settings: SUB_DNS change applies the profile");
     if daemon {
-        // EBPF_DIRECT_CN (schema 4): 0 / 1 only; a change re-generates the profile (regen), since
-        // direct-cn lives in its ebpf: section
-        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=2");
-        c.not(&ini, "^EBPF_DIRECT_CN=\"2\"", "settings: bad EBPF_DIRECT_CN not written");
+        // EBPF_DIRECT_CN (schema 5): 0 off / 1 strict / 2 loose; a change re-generates the profile
+        // (regen), since direct-cn lives in its ebpf: section
+        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=3");
+        c.not(&ini, "^EBPF_DIRECT_CN=\"3\"", "settings: bad EBPF_DIRECT_CN not written");
+        write(&calls, "");
+        a.post(&mut c, "settings-direct-cn-loose", &q("a=settings"), "EBPF_DIRECT_CN=2");
+        c.check(
+            has(&ini, "^EBPF_DIRECT_CN=\"2\"$"),
+            "settings: EBPF_DIRECT_CN=2 (loose) written",
+            "settings: EBPF_DIRECT_CN=2 not written",
+        );
+        c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN loose re-generates the profile");
         write(&calls, "");
         a.post(&mut c, "settings-direct-cn", &q("a=settings"), "EBPF_DIRECT_CN=1");
         c.check(
@@ -482,6 +517,25 @@ esac
             "settings: EBPF_DIRECT_CN not written",
         );
         c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN change re-generates the profile");
+        // WIFI_DIRECT_SSIDS: no quote / $ / backtick / backslash (settings.ini quotes it), 32 bytes
+        // per SSID; a change neither regenerates nor touches the data plane (the daemon's next pass
+        // reads it)
+        a.post(&mut c, "settings-wifi-direct-bad", &q("a=settings"), "WIFI_DIRECT_SSIDS=a\"b");
+        c.not(&ini, "^WIFI_DIRECT_SSIDS=\"a", "settings: bad WIFI_DIRECT_SSIDS not written");
+        a.post(&mut c, "settings-wifi-direct-long", &q("a=settings"), &format!("WIFI_DIRECT_SSIDS={}", "x".repeat(33)));
+        write(&calls, "");
+        a.post(&mut c, "settings-wifi-direct", &q("a=settings"), "WIFI_DIRECT_SSIDS=Home 家里-5G");
+        c.check(
+            has(&ini, "^WIFI_DIRECT_SSIDS=\"Home 家里-5G\"$"),
+            "settings: WIFI_DIRECT_SSIDS written",
+            "settings: WIFI_DIRECT_SSIDS not written",
+        );
+        c.check(
+            !has(&calls, "service apply") && !has(&calls, "ebpf up"),
+            "settings: WIFI_DIRECT_SSIDS change applies nothing (read by the daemon)",
+            read(&calls),
+        );
+        a.post(&mut c, "settings-wifi-direct-off", &q("a=settings"), "WIFI_DIRECT_SSIDS=");
     }
     write(&calls, "");
     write(t.join("core.running"), "");
@@ -569,6 +623,36 @@ esac
     a.post(&mut c, "update-module", &q("a=update&op=module"), "");
     a.post(&mut c, "core-restart", &q("a=core&op=restart"), "");
     a.post(&mut c, "diag", &q("a=diag"), "");
+    if daemon {
+        // eBPF capability diagnosis (a=ebpf_probe): `concordd ebpf probe --json` relayed as it is
+        // (GET and POST, no state lock); a probe that does not answer JSON is a 500 with its stderr
+        let probe = |method: &str| {
+            run(Command::new("curl")
+                .args(["-s", "-w", "\n%{http_code}", "-X", method, "-H", &format!("X-Token: {TOK}")])
+                .arg(format!("http://127.0.0.1:{port}{}", q("a=ebpf_probe"))))
+            .out
+        };
+        write(&calls, "");
+        let r = probe("GET");
+        c.check(
+            r.ends_with("\n200")
+                && r.contains("\"tc\":true")
+                && r.contains("\"reasons\":[]")
+                && r.contains("\"cgroup_sock\":false"),
+            "ebpf_probe: the probe's JSON",
+            format!("ebpf_probe: {r}"),
+        );
+        c.has(&calls, "ebpf probe --json caller=.*api:ebpf_probe", "ebpf_probe: runs concordd ebpf probe --json");
+        c.check(probe("POST").ends_with("\n200"), "ebpf_probe: POST too", "ebpf_probe: POST refused");
+        write(t.join("probe.fail"), "");
+        let r = probe("GET");
+        c.check(
+            r.ends_with("\n500") && r.contains("eBPF 诊断失败") && r.contains("probe crashed"),
+            "ebpf_probe: a failing probe is an error with its reason",
+            format!("ebpf_probe failing: {r}"),
+        );
+        rm(t.join("probe.fail"));
+    }
 
     // static panel files (same server)
     let base = format!("http://127.0.0.1:{port}");

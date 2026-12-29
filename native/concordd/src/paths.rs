@@ -42,6 +42,9 @@ pub struct Layout {
     pub pkg_list: PathBuf,
     /// /data/user: one directory per Android user (per-app uids of every user)
     pub user_dir: PathBuf,
+    /// /data/user_de: the device-encrypted twin of /data/user (readable before the user unlocks,
+    /// e.g. a paused work profile; its package directories have their real names)
+    pub user_de_dir: PathBuf,
     /// /data/adb/modules: other modules (transparent proxies that conflict with ours)
     pub modules_dir: PathBuf,
     /// kited's bpffs pins
@@ -65,6 +68,7 @@ impl Layout {
             svc: run.join("service.log"),
             pkg_list: env("CONCORD_PKG_LIST", "/data/system/packages.list"),
             user_dir: env("CONCORD_USER_DIR", "/data/user"),
+            user_de_dir: env("CONCORD_USER_DE_DIR", "/data/user_de"),
             modules_dir: env("CONCORD_MODULES_DIR", "/data/adb/modules"),
             kited_pin: env("CONCORD_KITED_PIN_DIR", "/sys/fs/bpf/concord_kited"),
             module_prop: env("CONCORD_MODULE_PROP", "/data/adb/modules/concord_tproxy/module.prop"),

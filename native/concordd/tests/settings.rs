@@ -40,7 +40,7 @@ fn settings() {
     c.check(r6.contains(" fe80::/10 ff00::/8 "), "RESERVED6 list", &r6);
     // every key line has a known type and flags; editable ones get a type the API validates
     let ty = Regex::new(
-        r"^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_/-]+|port|hex|str|ifaces|packages|ipv4list|ua|fake6)$",
+        r"^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_/-]+|port|hex|str|ifaces|packages|ipv4list|ua|fake6|ssids)$",
     )
     .unwrap();
     let fl = Regex::new(r"^(-|(edit|ro|dp|regen|upd|restart)(,(edit|ro|dp|regen|upd|restart))*)$").unwrap();
@@ -79,6 +79,14 @@ fn settings() {
     c.has(&old, "^GEO_UPDATE_HOURS=24$", "migrate: missing key added with its default");
     c.has(&old, "^EBPF_STEER_MARK=0x10000000$", "migrate: eBPF keys added");
     c.has(&old, "experimental (needs IPV6_TPROXY=1)", "migrate: added key comes with its comment");
+    // WIFI_DIRECT_SSIDS: the comment names the single-quote form for names with spaces (F2-3), in
+    // the shipped settings.ini and in what migration adds from settings.def
+    c.has(
+        &repo.join("files/settings.ini"),
+        "between single quotes: Home 'My Cafe 5G'",
+        "settings.ini: WIFI_DIRECT_SSIDS comment names the quoted form",
+    );
+    c.has(&old, "between single quotes: Home 'My Cafe 5G'", "migrate: WIFI_DIRECT_SSIDS comment names the quoted form");
     c.has(&old, &format!("^SETTINGS_SCHEMA={schema}$"), "migrate: schema recorded");
     let n = count(&old, "^[A-Z_]*=");
     let m = count(&ini, "^[A-Z_]*=");
@@ -131,13 +139,60 @@ fn settings() {
     c.has(&old, "^EBPF_DIRECT_CN=0$", "migrate: EBPF_DIRECT_CN added off");
     c.has(&old, "GEOIP,CN,DIRECT before any rule", "migrate: EBPF_DIRECT_CN comes with its comment");
     c.check(schema.parse::<u32>().unwrap_or(0) >= 4, "schema 4+ (EBPF_DIRECT_CN)", format!("schema {schema}"));
+    // schema 5 (r3-1): EBPF_DIRECT_CN is 0 off / 1 strict / 2 loose; an installed 1 stays 1, a
+    // value the old generator read as off becomes 0, and the new comment explains the three modes
+    c.check(
+        schema.parse::<u32>().unwrap_or(0) >= 5,
+        "schema 5+ (EBPF_DIRECT_CN three-way)",
+        format!("schema {schema}"),
+    );
+    c.has(&ini, "2 = loose", "settings.ini: EBPF_DIRECT_CN comment names loose mode");
+    let cn = t.join("cn.ini");
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=1\n");
+    let cn_log = s(&["migrate", cn.to_str().unwrap()]).out;
+    c.has(&cn, "^EBPF_DIRECT_CN=1$", "migrate 4 -> 5: EBPF_DIRECT_CN=1 (strict) kept");
+    c.check(cn_log.contains("EBPF_DIRECT_CN=1 kept"), "migrate 4 -> 5: says 1 is strict now", &cn_log);
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=2\n");
+    s(&["migrate", cn.to_str().unwrap()]);
+    c.has(&cn, "^EBPF_DIRECT_CN=2$", "migrate 4 -> 5: EBPF_DIRECT_CN=2 kept");
+    write(&cn, "SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=yes\n");
+    s(&["migrate", cn.to_str().unwrap()]);
+    c.has(&cn, "^EBPF_DIRECT_CN=0$", "migrate 4 -> 5: an off value the old switch ignored becomes 0");
+    // WIFI_DIRECT_SSIDS (Wi-Fi auto direct, wifidirect.rs): empty (off) by default, added like
+    // any missing key with its comment, no schema step of its own (the schema number is settled
+    // when the parallel settings changes are integrated)
+    c.check(
+        s(&["default", "WIFI_DIRECT_SSIDS"]).out.trim_end().is_empty(),
+        "default WIFI_DIRECT_SSIDS empty (off)",
+        "",
+    );
+    c.has(&ini, "^WIFI_DIRECT_SSIDS=\"\"$", "settings.ini: WIFI_DIRECT_SSIDS=\"\"");
+    c.has(&old, "^WIFI_DIRECT_SSIDS=\"\"$", "migrate: WIFI_DIRECT_SSIDS added empty");
+    c.has(&old, "switched to direct mode", "migrate: WIFI_DIRECT_SSIDS comes with its comment");
+    let vw = t.join("vw.ini");
+    write(&vw, "WIFI_DIRECT_SSIDS=\"Home Office-5G\"\nSETTINGS_SCHEMA=4\n");
+    let _ = s(&["migrate", vw.to_str().unwrap()]);
+    c.has(&vw, "^WIFI_DIRECT_SSIDS=\"Home Office-5G\"$", "migrate: the user's WIFI_DIRECT_SSIDS kept");
+    // EBPF_LOCAL_PLANE (experimental cgroup socket plane, core-ebpf cgroup.rs): tc by default, so
+    // the data plane stays per packet at the uplinks unless the user picks cgroup; added like any
+    // missing key with its comment, no schema step of its own (the schema number is settled when
+    // the parallel settings changes are integrated); a value the user set is kept
+    c.check(s(&["default", "EBPF_LOCAL_PLANE"]).out.trim_end() == "tc", "default EBPF_LOCAL_PLANE=tc", "");
+    c.has(&ini, "^EBPF_LOCAL_PLANE=\"tc\"$", "settings.ini: EBPF_LOCAL_PLANE=\"tc\"");
+    c.has(&old, "^EBPF_LOCAL_PLANE=\"tc\"$", "migrate: EBPF_LOCAL_PLANE added as tc");
+    c.has(&old, "cgroup v2 socket hooks", "migrate: EBPF_LOCAL_PLANE comes with its comment");
+    let vl = t.join("vl.ini");
+    write(&vl, "EBPF_LOCAL_PLANE=\"cgroup\"\nSETTINGS_SCHEMA=4\n");
+    let _ = s(&["migrate", vl.to_str().unwrap()]);
+    c.has(&vl, "^EBPF_LOCAL_PLANE=\"cgroup\"$", "migrate: the user's EBPF_LOCAL_PLANE kept");
+    c.check(count(&vl, "^EBPF_LOCAL_PLANE=") == 1, "migrate: no second EBPF_LOCAL_PLANE line", "twice");
     let v3 = t.join("v3.ini");
     write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
     let log7 = t.join("log7");
     write(&log7, s(&["migrate", v3.to_str().unwrap()]).out);
     c.has(&v3, "^EBPF_DIRECT_CN=1$", "migrate 3->4: user's EBPF_DIRECT_CN kept");
     c.check(count(&v3, "^EBPF_DIRECT_CN=") == 1, "migrate 3->4: no second EBPF_DIRECT_CN line", "twice");
-    c.has(&log7, "^schema 3 -> 4$", "migrate 3->4: schema step logged");
+    c.has(&log7, "^schema 3 -> [4-9]$", "migrate 3->4: schema step logged");
     c.not(&log7, "EBPF_DIRECT_CN added", "migrate 3->4: nothing added for a key already there");
     let v3b = t.join("v3b.ini");
     write(&v3b, "SETTINGS_SCHEMA=3\n");

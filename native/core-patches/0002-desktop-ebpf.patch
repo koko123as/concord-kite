@@ -1,4 +1,4 @@
-concord-kite: feature ebpf (Linux/Android) runs kite/core-ebpf with concord run: start, reload, stop, GET /ebpf, network reset on netchange
+concord-kite: feature ebpf (Linux/Android) runs kite/core-ebpf with concord run: start, reload (section taken for the core mode), stop, GET /ebpf, network reset on netchange
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 79e217c..7e2d1c9 100644
@@ -166,10 +166,10 @@ index 7213bbc..ab9d6ea 100644
  
 diff --git a/bins/desktop/src/kite_ebpf.rs b/bins/desktop/src/kite_ebpf.rs
 new file mode 100644
-index 0000000..b84315a
+index 0000000..86db17b
 --- /dev/null
 +++ b/bins/desktop/src/kite_ebpf.rs
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,299 @@
 +//! concord-kite: the eBPF data plane (`kite/core-ebpf`, feature `ebpf`, Linux / Android only),
 +//! run with the core: started once `concord run` has started (its tproxy listener is bound),
 +//! given the profile's `ebpf:` section again after every reload (SIGHUP, `PUT` / `PATCH
@@ -182,7 +182,11 @@ index 0000000..b84315a
 +//! refused (it then runs the built-in default) does not overwrite the working `config.yaml`, whose
 +//! old section must not take over. After a reload it is read from the working `config.yaml` the
 +//! core just saved (the profile in force), else from `-c`.
-+//! `port` falls back to the profile's `tproxy-port`. A section that does not parse, or a data
++//! `port` falls back to the profile's `tproxy-port`. The section is taken for the core's current
++//! mode (`Config::for_core_mode`): with `direct-cn-modes` set (concordd's strict CN mode writes
++//! `rule, direct`), `direct-cn` is off while the core runs in a mode not listed, such as `global`
++//! after `PATCH /configs`, whose `reloaded` call applies it, and on again back in `rule`.
++//! A section that does not parse, or a data
 +//! plane that fails to start, is logged and shown in `GET /ebpf` (`last_error`); the core runs on.
 +//! Every call into the crate blocks (load, attach, join), so it runs on a blocking thread.
 +
@@ -259,6 +263,15 @@ index 0000000..b84315a
 +        }
 +    }
 +
++    /// The core's mode now (`rule` / `global` / `direct`); `None` before a profile is applied.
++    /// Called on a blocking thread (`Handle::block_on` must not run on a runtime worker).
++    fn core_mode() -> Option<&'static str> {
++        let (engine, runtime) = ENGINE.get()?;
++        runtime
++            .block_on(engine.general())
++            .map(|general| general.mode.as_str())
++    }
++
 +    /// The `ebpf:` section of the profile in force, `port` filled from `tproxy-port`.
 +    fn read_section(at_start: bool) -> Result<Config, String> {
 +        let (working, started) = FILES.get().ok_or("not started")?;
@@ -319,6 +332,18 @@ index 0000000..b84315a
 +                slot.error = Some(err);
 +                return;
 +            }
++        };
++        // read under the slot's lock, so the last of several quick reloads applies the last mode
++        let mode = core_mode();
++        let config = match mode {
++            Some(mode) if config.direct_cn && !config.direct_cn_applies_in(mode) => {
++                eprintln!(
++                    "[INFO] ebpf: core mode {mode}: direct-cn off (direct-cn-modes: {})",
++                    config.direct_cn_modes.join(", ")
++                );
++                config.for_core_mode(Some(mode))
++            }
++            _ => config,
 +        };
 +        slot.config = config.clone();
 +        let result = if let Some(handle) = &slot.handle {
@@ -390,6 +415,20 @@ index 0000000..b84315a
 +            assert!(!c.enable);
 +            assert_eq!(c.port, Some(concord_core_ebpf::DEFAULT_PORT));
 +            assert!(section_of(&root("ebpf:\n  enabel: true\n")).is_err());
++        }
++
++        #[test]
++        fn strict_cn_direct_follows_the_core_mode() {
++            let c = section_of(&root(
++                "ebpf:\n  enable: true\n  direct-cn: true\n  direct-cn-modes: [rule, direct]\n",
++            ))
++            .unwrap();
++            assert!(c.for_core_mode(Some("rule")).direct_cn);
++            assert!(c.for_core_mode(Some("direct")).direct_cn);
++            assert!(!c.for_core_mode(Some("global")).direct_cn);
++            assert!(c.for_core_mode(None).direct_cn);
++            let loose = section_of(&root("ebpf:\n  enable: true\n  direct-cn: true\n")).unwrap();
++            assert!(loose.for_core_mode(Some("global")).direct_cn);
 +        }
 +
 +        #[test]

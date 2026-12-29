@@ -23,8 +23,10 @@ mod api;
 mod apk;
 mod apps;
 mod cngate;
+mod cnx;
 mod corebin;
 mod ebpf;
+mod ebpfprobe;
 mod exitip;
 mod fake6;
 mod fetch;
@@ -45,6 +47,7 @@ mod update;
 mod updater;
 mod util;
 mod web;
+mod wifidirect;
 mod yaml;
 
 use std::io::{BufRead, BufReader, Write};

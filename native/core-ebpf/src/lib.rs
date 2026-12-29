@@ -18,7 +18,10 @@
 
 mod api;
 mod args;
+mod caps;
+mod cgroup;
 mod cidr;
+mod cnx;
 mod config;
 mod fake6;
 mod netlink;
@@ -176,11 +179,42 @@ impl Fail {
 // ---------------------------------------------------------------- main
 
 pub use api::{Attachment, Ebpf, Error, Event, EventSink, Probe, ProbeCheck, Status};
-pub use config::{Config, Ifaces, UidMode, DEFAULT_PORT};
+pub use config::{Config, Ifaces, LocalPlane, UidMode, DEFAULT_PORT};
 pub use worker::Handle;
 
 #[cfg(test)]
 mod tests {
+
+    // local-plane: cgroup reaches the run options and the program choice; switching it restarts
+    #[test]
+    fn cgroup_plane_options() {
+        let tc = crate::config::Config::default();
+        let cg = crate::config::Config { local_plane: crate::config::LocalPlane::Cgroup, ..tc.clone() };
+        let o_tc = crate::args::Opts::from_config(&tc, None).unwrap();
+        let o_cg = crate::args::Opts::from_config(&cg, None).unwrap();
+        assert!(!o_tc.cgroup && !o_tc.wants().cgroup);
+        assert!(o_cg.cgroup && o_cg.wants().cgroup && o_cg.cgroup_path.is_none());
+        assert!(o_tc.needs_restart(&o_cg) && o_cg.needs_restart(&o_tc));
+        let p = crate::config::Config { cgroup_path: Some("/sys/fs/cgroup/a".into()), ..cg.clone() };
+        let o_p = crate::args::Opts::from_config(&p, None).unwrap();
+        assert!(o_cg.needs_restart(&o_p));
+        assert_eq!(o_p.cgroup_path.as_deref(), Some(std::path::Path::new("/sys/fs/cgroup/a")));
+        // the config map is the same on both planes (the hooks read the tc plane's flags and marks)
+        assert_eq!(o_tc.bpf_config(1), o_cg.bpf_config(1));
+        // a bad cgroup-path never reaches the data plane
+        let bad = crate::config::Config { cgroup_path: Some("rel".into()), ..cg };
+        assert!(crate::args::Opts::from_config(&bad, None).is_err());
+    }
+
+    #[test]
+    fn cgroup_feature_line() {
+        use crate::runner::cgroup_state;
+        assert_eq!(cgroup_state(&Ready::Ok, true), "active");
+        assert!(cgroup_state(&Ready::Ok, false).starts_with("failed: the cgroup hooks are not attached"));
+        assert_eq!(cgroup_state(&Ready::Failed("x rejected".into()), false), "failed: x rejected");
+        assert_eq!(cgroup_state(&Ready::Off, false), "off");
+    }
+
     use super::*;
     use core_ebpf_common::DIRECT_MAX;
 
@@ -242,6 +276,45 @@ mod tests {
         assert_eq!(o.bypass_all().len(), 2, "state.json keeps the bypass list only");
         assert_eq!(o.direct6, vec![Cidr6::parse("240e::/18").unwrap()]);
         assert_eq!(o.cn_summary(), "2 IPv4 / 1 IPv6 CN networks go direct");
+    }
+
+    #[test]
+    fn direct_tables_tag_cn_networks_apart() {
+        use core_ebpf_common::{DIRECT_ALWAYS, DIRECT_CN};
+        let mut o = parse_args(&args("up --no-default-bypass --bypass-cidr 10.0.0.0/8,223.5.5.5")).unwrap();
+        o.set_cn(cn(&["1.0.1.0/24", "10.1.0.0/16", "223.5.0.0/16"], &["240e::/18"]));
+        let t: Vec<String> = o.direct4_tagged().iter().map(|(c, v)| format!("{c}={v}")).collect();
+        // 10.1.0.0/16 lies inside the bypass 10.0.0.0/8: left out, the bypass entry answers
+        assert_eq!(t, ["1.0.1.0/24=2", "10.0.0.0/8=1", "223.5.0.0/16=2", "223.5.5.5/32=1"]);
+        assert!(o.direct6_tagged().iter().all(|(_, v)| *v == DIRECT_CN));
+        o.drop_cn();
+        assert!(o.direct4_tagged().iter().all(|(_, v)| *v == DIRECT_ALWAYS) && o.direct6_tagged().is_empty());
+        // uid map: the selection's bit, the IPv6 system uids, U_CNX for the excluded uids
+        let m = state::uid_map(core_ebpf_common::UID_MODE_BYPASS, &[10123], &[10123, 10200, 1000]);
+        assert_eq!(m[&10123], core_ebpf_common::U_BYPASS | core_ebpf_common::U_CNX);
+        assert_eq!(m[&10200], core_ebpf_common::U_CNX);
+        assert_eq!(m[&1000], core_ebpf_common::U_SYS6 | core_ebpf_common::U_CNX);
+        assert_eq!(state::uid_map(0, &[], &[]).len(), 3);
+    }
+
+    #[test]
+    fn cn_exclude_file_from_the_section() {
+        let c = config::Config {
+            direct_cn_exclude_uid_file: Some(PathBuf::from("/data/adb/concord/run/kited/cn_exclude_uids.txt")),
+            ..config::Config::default()
+        };
+        let o = Opts::from_config(&c, None).unwrap();
+        assert_eq!(o.cn_exclude_file, Some(PathBuf::from("/data/adb/concord/run/kited/cn_exclude_uids.txt")));
+        // relative: below the module directory, like the CN lists; empty = not set
+        let o = Opts::from_config(
+            &config::Config { direct_cn_exclude_uid_file: Some(PathBuf::from("run/kited/x.txt")), ..c.clone() },
+            None,
+        )
+        .unwrap();
+        assert!(o.cn_exclude_file.unwrap().ends_with("run/kited/x.txt"));
+        let o =
+            Opts::from_config(&config::Config { direct_cn_exclude_uid_file: Some(PathBuf::new()), ..c }, None).unwrap();
+        assert_eq!(o.cn_exclude_file, None);
     }
 
     #[test]

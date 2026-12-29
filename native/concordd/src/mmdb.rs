@@ -43,10 +43,11 @@ pub struct CnNets {
     pub v6: Vec<(u128, u8)>,
 }
 
-/// Whether the core's eBPF direct-cn is on (placeholder: the settings switch only; the rule
-/// order gate joins it later). The switch is `ebpf_direct_cn`, "1" or "true"; off by default.
+/// Whether the core's eBPF direct-cn may be on (the settings switch only; the rule-order gate is
+/// the generator's). The switch is `EBPF_DIRECT_CN` (or `ebpf_direct_cn`): "1" / "true" (strict)
+/// or "2" (loose); off by default.
 pub fn direct_cn_active(settings: &Ini) -> bool {
-    let on = |v: Option<&str>| matches!(v.map(str::trim), Some("1") | Some("true"));
+    let on = |v: Option<&str>| matches!(v.map(str::trim), Some("1") | Some("2") | Some("true"));
     on(settings.raw("ebpf_direct_cn")) || on(settings.raw("EBPF_DIRECT_CN"))
 }
 
@@ -886,6 +887,10 @@ mod tests {
         assert!(direct_cn_active(&Ini::parse("ebpf_direct_cn=1\n")));
         assert!(direct_cn_active(&Ini::parse("ebpf_direct_cn=\"true\"\n")));
         assert!(direct_cn_active(&Ini::parse("EBPF_DIRECT_CN=\"1\"\n")));
+        // loose mode (EBPF_DIRECT_CN=2) needs the CN lists too
+        assert!(direct_cn_active(&Ini::parse("EBPF_DIRECT_CN=\"2\"\n")));
+        assert!(direct_cn_active(&Ini::parse("EBPF_DIRECT_CN=2\n")));
+        assert!(!direct_cn_active(&Ini::parse("EBPF_DIRECT_CN=3\n")));
     }
 
     /// the database the module ships (files/run/Country.mmdb), when it is a real MaxMind DB

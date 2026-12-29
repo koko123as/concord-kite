@@ -375,6 +375,16 @@ fn api_service(args: &[String]) -> i32 {
 /// tests/api.rs: `concordd ebpf`
 fn api_ebpf(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("ebpf {} caller={}", star(args), env("CONCORD_CALLER")));
+    // `concordd ebpf probe --json` (a=ebpf_probe): a capable kernel, or a failing probe
+    if arg(args, 0) == "probe" {
+        if rec_file("probe.fail").exists() {
+            eprintln!("probe crashed");
+            return 1;
+        }
+        println!(
+            "{{\"tc\":true,\"lpm_v4\":true,\"lpm_v6\":true,\"cgroup_sock\":false,\"btf\":true,\"kernel\":\"5.15.148 aarch64\",\"ok\":true,\"reasons\":[],\"conclusion\":\"eBPF 能力预检通过，但有注意事项\",\"checks\":[]}}"
+        );
+    }
     0
 }
 
@@ -625,14 +635,24 @@ fn fake_core() -> i32 {
 }
 
 /// The fake core's controller (BaseHTTPRequestHandler of the old python core: HTTP/1.0, 501
-/// for anything but PUT)
+/// for anything but PUT). GET /ebpf answers $STUB_DIR/ebpf.json when it exists (not logged;
+/// 501 without it, as before); a PUT puts $STUB_DIR/ebpf.after.json in its place (the data
+/// plane's state after the reload).
 fn controller(mut s: std::net::TcpStream) {
     let Some(r) = http::read_request(&mut s) else { return };
+    if r.method == "GET" && r.target == "/ebpf" {
+        if let Ok(b) = fs::read(rec_file("ebpf.json")) {
+            return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], &b);
+        }
+    }
     if r.method != "PUT" {
         return http::respond(&mut s, "HTTP/1.0", 501, &[("Content-Type", "text/html;charset=utf-8")], b"");
     }
     let auth = r.header("Authorization").unwrap_or("None").to_string();
     append(&rec_file("ctl.log"), &format!("PUT {} auth={auth} {}", r.target, String::from_utf8_lossy(&r.body)));
+    if rec_file("ebpf.after.json").is_file() {
+        let _ = fs::rename(rec_file("ebpf.after.json"), rec_file("ebpf.json"));
+    }
     // pop the next queued answer
     let q = rec_file("ctl.queue");
     let words: Vec<String> = fs::read_to_string(&q).unwrap_or_default().split_whitespace().map(String::from).collect();
@@ -853,6 +873,23 @@ fn ping(args: &[String]) -> i32 {
     2
 }
 
+/// tests/wifi_direct.rs: `cmd wifi status` / `dumpsys wifi` answer $STUB_DIR/wifi.<name> (nothing
+/// when it is missing: an Android without that command), each call recorded in $STUB_DIR/calls;
+/// $STUB_DIR/wifi.<name>.slow (milliseconds) makes it answer that late (a busy system_server),
+/// with `<name> done` recorded after the wait
+fn wifi_fw(argv0: &str, name: &str, args: &[String]) -> i32 {
+    let t = stub_dir(argv0);
+    append(&t.join("calls"), &format!("{name} {}", args.join(" ")));
+    let slow =
+        std::fs::read_to_string(t.join(format!("wifi.{name}.slow"))).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(ms) = slow {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        append(&t.join("calls"), &format!("{name} done"));
+    }
+    cat(&t.join(format!("wifi.{name}")));
+    0
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let argv0 = argv.first().cloned().unwrap_or_default();
@@ -907,6 +944,8 @@ fn main() {
         // tests/gen.rs: the one-shot core (bin/concord) the generator's sanitize runs, rejects
         // proxies of type bogus
         "sanitize-core" => sanitize_core(args),
+        // tests/wifi_direct.rs (by name): Android's `cmd wifi status` / `dumpsys wifi`
+        "cmd" | "dumpsys" => wifi_fw(&argv0, &name, args),
         // tests/dataplane.rs (by name)
         "ip" | "iptables" | "ip6tables" | "tc" | "pidof" => {
             let t = stub_dir(&argv0);

@@ -1,5 +1,23 @@
 # Changelog
 
+## r9-fix3（2026-12-29）
+
+### 新增
+- **国内直连三档**（`EBPF_DIRECT_CN` 0 关 / 1 严格 / 2 宽松，settings schema 4 → 5，已装的 1 保持严格）：宽松档参考 NetProxy 的 geoip:cn 提前绕过，国内 IP 总在 eBPF 层直连，规则顺序门槛只给告警；`run/cn_direct.json`（状态接口 `cnDirect`）新增 `mode`、`warnings`，面板 工具 → 网络 → 国内直连 改为三档选择并列出被覆盖的规则；全局模式下宽松档国内 IP 仍直连。
+- **按应用 uid 保留进程规则**：分应用名单支持 `用户ID:包名`（工作资料 / 应用分身），包名解析为每个 Android 用户的 uid；`GEOIP,CN,DIRECT` 之前的 `PROCESS-NAME,<包名>` / `UID,<n>` 规则在严格档不再挡住国内直连、在宽松档不再列为被覆盖，这些 uid 写进 `run/kited/cn_exclude_uids.txt`，核心 `ebpf:` 段 `direct-cn-exclude-uid-file`，其国内流量仍交给核心按规则走（tc 档与 cgroup 档一致）。`cnDirect` 有覆盖时多 `uidRules` / `excludeUids`；GET /ebpf `cn_exclude_count`，计数器 `cn_excluded`。
+- **本机接管方式（实验性）**：`EBPF_LOCAL_PLANE`（`tc` 默认 / `cgroup`）。cgroup 档用 cgroup v2 套接字钩子（connect4/6、sendmsg4/6）按与 tc 档相同的名单、直连表和 DNS 规则在 connect() / sendmsg() 时判定，上行口只搬运被判定的包；需要 Linux 5.7+ 与 cgroup v2，不满足时数据面不启动（不回退 tc）；热点 / USB 共享客户端始终走 tc。默认 tc，生成的配置与数据面不变。无 iptables。
+- **Wi-Fi 自动直连**（`WIFI_DIRECT_SSIDS`，空格分隔的 Wi-Fi 名称，默认空=关闭；面板 工具 → 网络 → Wi-Fi 自动直连）：默认网络是名单里的 Wi-Fi 时，concordd 经核心控制接口把模式切到 `direct`，离开后恢复切换前的模式。期间手动改过模式（面板或其他客户端）就不再覆盖，直到离开这个 Wi-Fi；核心重载 / 重启带回配置里的模式时会重新切到直连。SSID 依次从内核 nl80211、`cmd wifi status`、`dumpsys wifi` 读取；Android 10 起未开启定位时系统给出 `<unknown ssid>`，状态里说明原因并保持原状态。状态接口新增 `wifiDirect`。数据面不变：直连模式下流量照旧经 eBPF 交给核心，由核心直连；国内直连等 eBPF 快路径不受影响。未在真机验证。
+- **eBPF 能力诊断**：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
+- **启动前预检**：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
+
+### 修复
+- 严格档国内直连在运行中经核心控制接口切到全局（`PATCH /configs`）后，国内 IP 仍在 eBPF 层直连、绕过核心：现在严格档生成的 `ebpf:` 段带 `direct-cn-modes: [rule, direct]`，核心每次重载（含 `PATCH /configs`）按当前模式取用，全局模式下关掉国内直连（`GET /ebpf` 显示 `direct-cn: false`），切回规则模式自动恢复；Wi-Fi 自动直连切到的 direct 模式保持国内直连。宽松档不变（任何模式都直连）。面板「网络 → 国内直连」在严格档、核心处于全局模式时读核心的 `GET /ebpf` 显示实际状态：核心已暂停国内直连时说明切回规则模式后自动恢复；核心仍在直连（重载未完成或旧核心）时才给警告。未在真机验证。
+- 国内直连按 uid 保留进程规则时，排除文件 `run/kited/cn_exclude_uids.txt` 写不出来，门槛以前照样放行，而核心把缺失的文件当作「谁都不排除」，这些应用的国内流量会绕过规则直连。现在写入失败（且有 uid 要排除）时，这些进程规则重新算作阻挡：严格档关闭国内直连并写明是第几条规则，宽松档把它们列为被覆盖，`ebpf:` 段不再写 `direct-cn-exclude-uid-file`，生成日志给出 `WARN`。运行中文件被删时，看守下一轮就重写，不再等应用列表变化。
+- Wi-Fi 自动直连在 eBPF 看守持有状态锁时读 Wi-Fi 名称（`cmd wifi status`、`dumpsys wifi`、nl80211 和控制接口调用），繁忙手机上最坏约 16 秒占住锁，面板的启动 / 停止 / 应用要等或返回 409：现在看守同步完数据面就放锁，Wi-Fi 名称和核心模式在锁外读取，只有切换本身（一次 `PATCH /configs`，最多 3 秒）再拿锁；期间有人持锁、规则已撤或核心重载过就放弃这一轮，下一轮重读（F2-4）。
+- `WIFI_DIRECT_SSIDS` 以前按每个空格拆分，名称含空格的 Wi-Fi 永远匹配不上：现在含空格的名称用单引号括起来，如 `Home 'My Cafe 5G' 家里`；单引号只在词首开始、在空格或末尾前结束，名称里的撇号（`Bob's`）不用括，原有设置读法不变；单引号没闭合时设置被拒绝，32 字节上限按名称计；settings.ini 里的注释写明这种写法（F2-3）。
+- 仪表盘「出站模式」卡片在 Wi-Fi 自动直连切到直连时写明来源（哪个 Wi-Fi、离开后恢复成什么模式、手动切换会暂停自动切换），手动选过时说明自动切换暂停到离开这个 Wi-Fi（F2-5）。
+- 读控制接口端口的几处写法不一致，`CONTROLLER_PORT` 超出 1–65535 时各自得到不同端口（70000 被截成 4464、回退 9090 或钳到 65535）：现在 concordd 拨核心控制接口、状态接口的 `controllerPort` 和生成配置里的 `external-controller` 都由同一处读取，非法值回退 9090（以前 0 或非数字会写出 `127.0.0.1:0`）；合法设置行为不变（F1-4）。
+
 ## r9-fix2（2026-12-29）
 
 ### 修复

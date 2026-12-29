@@ -41,9 +41,9 @@ out: usage: concordd service rules up|down
 == rules: no command (exit 1)
 out: usage: concordd service rules up|down
 == ebpf: bad command (only status / diag left) (exit 1)
-out: usage: concordd ebpf status|diag
+out: usage: concordd ebpf status|diag|probe [--json]
 == ebpf: no command (exit 1)
-out: usage: concordd ebpf status|diag
+out: usage: concordd ebpf status|diag|probe [--json]
 == status (core not answering) (exit 0)
 out: dataplane: ebpf in the core (helper rules: none)
 out: core: 核心的控制接口没有响应（核心没有运行）
@@ -2887,6 +2887,7 @@ out: IPV6_TPROXY=0
 out: IPV6_FAKE=0
 out: EBPF_DIRECT_CN=0
 out: FAIL_MODE=open
+out: EBPF_LOCAL_PLANE="tc"
 out: == per-app uids (2)
 out: == ip -6 rule
 out: 7990:	from all fwmark 0x10000000/0x10000000 lookup 2026

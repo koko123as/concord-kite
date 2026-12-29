@@ -268,6 +268,7 @@ fn api(p: &Paths, req: &Request) -> R {
         "resources" => Ok(json("200 OK", resources(p))),
         "diag" => diag(&c),
         "exitip" => exitip(&c),
+        "ebpf_probe" => ebpf_probe(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
     }
 }
@@ -314,13 +315,13 @@ fn status(c: &Ctx) -> R {
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiDirect\":{},\"localPlane\":{},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
             json_str(&dpa),
             json_str(&ign),
-            c.ini.num("CONTROLLER_PORT", 9090),
+            c.ini.controller_port(),
             json_str(&cur),
             json_str(&name),
             json_str(&mode),
@@ -331,6 +332,9 @@ fn status(c: &Ctx) -> R {
             crate::fake6::status_json(p, &c.ini),
             // the rule-order gate of eBPF CN direct, as the last generation decided (cngate.rs)
             crate::cngate::status_json(&p.run),
+            // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list, the Wi-Fi seen, who set the mode (wifidirect.rs)
+            crate::wifidirect::status_json(p, &c.ini),
+            crate::ebpf::local_plane_status(p, &c.ini),
             // when the running profile was last generated: the panel reads groups / mode again
             mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
         ),
@@ -728,6 +732,16 @@ fn apps(p: &Paths) -> String {
     let sys: std::collections::HashSet<String> =
         cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
     let list = read_text(&p.pkg_list).unwrap_or_default();
+    // Android users besides the main one (work profile, app clones): the per-user selection
+    // (`user:package` entries) needs to know which of them have each app
+    let mut others: Vec<u32> = fs::read_dir(&p.user_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .filter(|u| *u != 0)
+        .collect();
+    others.sort_unstable();
     let mut items = Vec::new();
     let mut known = std::collections::HashSet::new();
     for l in list.lines() {
@@ -745,8 +759,12 @@ fn apps(p: &Paths) -> String {
             .filter(|l| !l.is_empty())
             .map(|l| format!(",\"n\":{}", json_str(&l)))
             .unwrap_or_default();
+        // other users that have it (`us`, only when there are any)
+        let us: Vec<String> =
+            others.iter().filter(|u| crate::apps::installed(p, &u.to_string(), pk)).map(|u| u.to_string()).collect();
+        let us = if us.is_empty() { String::new() } else { format!(",\"us\":[{}]", us.join(",")) };
         items.push(format!(
-            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}}}",
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}{us}}}",
             uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
             sys.contains(pk) as u8
         ));
@@ -1160,6 +1178,29 @@ fn diag(c: &Ctx) -> R {
         s.pop();
     }
     Ok(text(s))
+}
+
+/// eBPF capability diagnosis (`concordd ebpf probe --json`, ebpfprobe.rs): `{tc, lpm_v4, lpm_v6,
+/// cgroup_sock, btf, kernel, ok, reasons[], conclusion, warnings[], items[], checks[], at}`. A read
+/// (no state lock, GET or POST); run in a child with a cap, one at a time. `ok:false` is a normal
+/// answer (200): the reasons are the content.
+fn ebpf_probe(c: &Ctx) -> R {
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_g) = PROBE.try_lock() else {
+        return Err(fail("eBPF 诊断正在进行，请稍后再试", "409 Conflict"));
+    };
+    let o = run_ebpf(c.p, &["probe", "--json"], false, Limit::Quick);
+    if o.timed_out {
+        return Err(timeout("eBPF 诊断", Limit::Quick));
+    }
+    match crate::json::parse(o.stdout.trim()) {
+        Ok(v) if v.get("ok").is_some() => Ok(json("200 OK", crate::json::compact(&v))),
+        _ => {
+            let why = o.stderr.trim();
+            let d = if why.is_empty() { format!("退出码 {}", o.code) } else { why.to_string() };
+            Err(fail_d("eBPF 诊断失败", &d, "500 Internal Server Error"))
+        }
+    }
 }
 
 #[cfg(test)]

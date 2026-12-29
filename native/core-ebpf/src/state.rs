@@ -12,7 +12,9 @@ pub(crate) fn words6(a: Ipv6Addr) -> [u32; 4] {
 /// uid -> U_* bits for KITED_UID: the listed uids (U_BYPASS in bypass mode, U_SELECT in proxy
 /// mode) plus the uids whose IPv6 always stays direct (VoLTE/IMS 1000/1001, clatd 1029), as
 /// tproxy.sh does.
-pub(crate) fn uid_map(mode: u32, uids: &[u32]) -> BTreeMap<u32, u8> {
+/// The KITED_UID map: the per-app selection's bit for `uids`, `U_SYS6` for the IPv6 system uids,
+/// `U_CNX` for the uids excluded from the CN direct networks (`cnx`).
+pub(crate) fn uid_map(mode: u32, uids: &[u32], cnx: &[u32]) -> BTreeMap<u32, u8> {
     let mut m = BTreeMap::new();
     let bit = match mode {
         UID_MODE_BYPASS => U_BYPASS,
@@ -26,6 +28,9 @@ pub(crate) fn uid_map(mode: u32, uids: &[u32]) -> BTreeMap<u32, u8> {
     }
     for u in [1000u32, 1001, 1029] {
         *m.entry(u).or_insert(0) |= U_SYS6;
+    }
+    for u in cnx {
+        *m.entry(*u).or_insert(0) |= core_ebpf_common::U_CNX;
     }
     m
 }

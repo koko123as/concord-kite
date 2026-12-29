@@ -350,6 +350,142 @@ fn service() {
     write(&ebpf_fail, "");
     s.case("service start (data plane refused)", |s| s.svc(&["start"]));
     rm(&ebpf_fail);
+    // eBPF capability preflight (ebpfprobe.rs) with a saved probe instead of the kernel: missing
+    // required capabilities stop the start before the core runs, with the reason in service.log,
+    // run/last_error and run/ebpf.probe.json; nothing falls back. Outside the golden transcript.
+    let chk =
+        |n: &str, ok: bool| format!("{{\"name\":\"{n}\",\"ok\":{ok},\"critical\":false,\"detail\":\"{n} detail\"}}");
+    let probe = |lpm6: bool| {
+        let cs: Vec<String> = [
+            ("kernel", true),
+            ("root", true),
+            ("tc_prog", true),
+            ("clsact_lo", true),
+            ("lpm_v4", true),
+            ("lpm_v6", lpm6),
+            ("btf", false),
+            ("cgroup_sock", true),
+        ]
+        .iter()
+        .map(|(n, ok)| chk(n, *ok))
+        .collect();
+        format!("{{\"ok\":true,\"checks\":[{}]}}", cs.join(","))
+    };
+    let le = d.join("run/last_error");
+    let le_keep = std::fs::read(&le).ok();
+    let pf = s.t.join("probe.json");
+    write(&pf, probe(false));
+    s.setenv("CONCORD_EBPF_PROBE_FILE", Some(&pf.display().to_string()));
+    let l0 = read(d.join("run/service.log")).lines().count();
+    let o = s.svc(&["start"]);
+    let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
+    c.check(
+        o.rc != 0 && !s.core_up(),
+        "preflight: start refused, no core",
+        format!("preflight: rc {} core {}", o.rc, s.core_up()),
+    );
+    c.check(
+        new_log.contains("ERROR: eBPF 能力不足，模块不启动（不会自动降级）：IPv6 直连表（LPM trie）：lpm_v6 detail"),
+        "preflight: reason in service.log",
+        format!("preflight: log {new_log}"),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("eBPF 能力不足") && !new_log.contains("core started"),
+        "preflight: reason in run/last_error, core never started",
+        format!("preflight: last_error {}", read(d.join("run/last_error"))),
+    );
+    let pj = read(d.join("run/ebpf.probe.json"));
+    c.check(
+        pj.contains("\"lpm_v6\":false") && pj.contains("\"ok\":false") && pj.contains("\"checks\":["),
+        "preflight: run/ebpf.probe.json written",
+        format!("preflight: probe file {pj}"),
+    );
+    write(&pf, probe(true));
+    let l0 = read(d.join("run/service.log")).lines().count();
+    let o = s.svc(&["start"]);
+    let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
+    c.check(
+        o.rc == 0 && s.core_up(),
+        "preflight passed: core started",
+        format!("preflight passed: rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        new_log.contains("eBPF 能力预检通过，注意：BTF：btf detail")
+            && read(d.join("run/ebpf.probe.json")).contains("\"ok\":true"),
+        "preflight passed: warning logged, report saved",
+        format!("preflight passed: log {new_log}"),
+    );
+    // a hot reload the core took but its eBPF data plane did not (F1-1): GET /ebpf before the
+    // PUT runs, after it reports the error -> no "已热重载", ERROR with the reason, exit 1, the
+    // reason in run/last_error; a data plane that keeps running after the reload stays OK.
+    // Outside the golden transcript.
+    s.setenv("CONCORD_EBPF_RELOAD_WAIT", Some("1"));
+    s.setenv("CONCORD_EBPF_WAIT", Some("2"));
+    let ej = s.t.join("ebpf.json");
+    let ea = s.t.join("ebpf.after.json");
+    write(&ej, r#"{"running":true,"generation":1,"last_error":null}"#);
+    write(&ea, r#"{"running":false,"generation":2,"last_error":"cgroup socket plane: kernel 5.4 < 5.7"}"#);
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 1
+            && !o.out.contains("已热重载")
+            && o.out.contains("ERROR 核心已接受配置，但 eBPF 数据面没有接受：cgroup socket plane: kernel 5.4 < 5.7"),
+        "apply: data plane error after the hot reload is reported, not 已热重载",
+        format!("apply (data plane refused): rc {} {}", o.rc, o.both()),
+    );
+    c.check(
+        read(d.join("run/last_error")).contains("eBPF 数据面：cgroup socket plane"),
+        "apply: data plane error in run/last_error",
+        format!("apply (data plane refused): last_error {}", read(d.join("run/last_error"))),
+    );
+    write(&ej, r#"{"running":true,"generation":2,"last_error":null}"#);
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 0 && o.out.contains("OK 已热重载"),
+        "apply: data plane still running after the hot reload: OK",
+        format!("apply (data plane ok): rc {} {}", o.rc, o.both()),
+    );
+    write(&ea, r#"{"running":false,"generation":3,"last_error":"restart failed"}"#);
+    let o = s.svc(&["reload"]);
+    c.check(
+        o.rc == 1 && o.out.contains("eBPF 数据面没有接受：restart failed"),
+        "reload: data plane error after the hot reload is reported",
+        format!("reload (data plane refused): rc {} {}", o.rc, o.both()),
+    );
+    rm(&ej);
+    rm(&ea);
+    // a controller error other than 401 (F1-2): REJECTED with the code, the running profile and
+    // core kept (no restart)
+    let pid0 = read(d.join("run/concord.pid"));
+    write(&ctlq, "500\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("REJECTED HTTP 500") && read(d.join("run/concord.pid")) == pid0 && s.core_up(),
+        "apply: controller 500 is REJECTED, core not restarted",
+        format!("apply (controller 500): rc {} {}", o.rc, o.both()),
+    );
+    // DNS rejected and the built-in DNS rejected too (F1-3): the second try's REJECTED status
+    s.ini("SUB_DNS", "1");
+    write(&ctlq, "400dns 400\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("REJECTED") && !o.out.contains("OK"),
+        "apply: built-in DNS rejected too: exit 2",
+        format!("apply (DNS retry rejected): rc {} {}", o.rc, o.both()),
+    );
+    s.ini("SUB_DNS", "0");
+    s.setenv("CONCORD_EBPF_RELOAD_WAIT", None);
+    s.setenv("CONCORD_EBPF_WAIT", None);
+    rm(s.t.join("ctl.log"));
+    s.svc(&["stop"]);
+    s.setenv("CONCORD_EBPF_PROBE_FILE", None);
+    rm(d.join("run/ebpf.probe.json"));
+    match le_keep {
+        Some(b) => write(&le, b),
+        None => rm(&le),
+    }
+    rm(s.t.join("calls"));
+    rm(s.t.join("ctl.log"));
     s.case("action (start)", |s| s.action());
     s.case("action (stop)", |s| s.action());
     // supervised by the daemon (WATCHDOG=1): the core is started and stopped through it

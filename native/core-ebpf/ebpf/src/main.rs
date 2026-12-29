@@ -67,28 +67,44 @@
 //!   core's accepted socket inherits netd's local-network mark (tcp_fwmark_accept) and its replies
 //!   go back out of the downstream, as with iptables TPROXY.
 //!
+//! Cgroup socket plane (`local-plane: cgroup`, experimental, phone's own traffic only):
+//!
+//! * `kited_connect{4,6}` / `kited_sendmsg{4,6}` – cgroup v2 sock_addr hooks (attached to the
+//!   cgroup v2 root or `cgroup-path`). At connect() (TCP, connected UDP) and at each sendmsg() of
+//!   an unconnected UDP socket they decide once, with the same maps and the same meaning as the
+//!   tc path (KITED_CONFIG flags and marks, KITED_UID with the calling process's uid, KITED_DIRECT4/6,
+//!   KITED_LOCAL/6, port 53), whether the socket's packets to that destination go to the core, and
+//!   record a steer verdict in KITED_SOCK (socket cookie + destination). They never rewrite the
+//!   address and always allow the call.
+//! * `kited_egress_{eth,rawip}_c` – the uplink programs of that plane: after the mark / forwarded
+//!   checks they steer a packet only when its socket has a verdict for the packet's destination
+//!   (one hash lookup instead of the per-packet uid / LPM lookups), and move it exactly like the
+//!   tc plane (redirect to lo ingress, `kited_lo_ingress[6]` assigns it to the core). Hotspot
+//!   clients stay with the downstream programs.
+//!
 //! Every program keeps all logic inline (no BPF-to-BPF calls, no tail calls).
 #![no_std]
 #![no_main]
 
 use aya_ebpf::{
     bindings::{
-        __sk_buff, bpf_sock, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4,
+        __sk_buff, bpf_sock, bpf_sock_addr, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 as Tuple6, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
     btf_maps::{ArrayOfMaps, LpmTrie},
     helpers::{
-        bpf_get_socket_uid, bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp,
-        bpf_sk_release, bpf_skb_load_bytes, bpf_skc_lookup_tcp,
+        bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_get_socket_uid, bpf_redirect, bpf_sk_assign,
+        bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp, bpf_sk_release, bpf_skb_load_bytes, bpf_skc_lookup_tcp,
     },
-    macros::{btf_map, classifier, map},
-    maps::{lpm_trie::Key, Array, HashMap, PerCpuArray},
-    programs::TcContext,
+    macros::{btf_map, cgroup_sock_addr, classifier, map},
+    maps::{lpm_trie::Key, Array, HashMap, LruHashMap, PerCpuArray},
+    programs::{SockAddrContext, TcContext},
     EbpfContext,
 };
 use core_ebpf_common::{
-    stat, Config, Ipv4Bytes, Ipv6Bytes, DIRECT_MAX, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6,
-    UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS, U_SELECT, U_SYS6,
+    stat, Config, Ipv4Bytes, Ipv6Bytes, SockKey, DIRECT_ALWAYS, DIRECT_CN, DIRECT_MAX, FLAG_SKIP_DNS, FLAG_TCP,
+    FLAG_UDP, F_SHARED, F_UID, F_V6, SOCK_MAX, UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS, U_CNX, U_SELECT, U_SYS6,
+    V_STEER,
 };
 
 #[map]
@@ -117,6 +133,11 @@ static KITED_LOCAL6: HashMap<[u8; 16], u8> = HashMap::with_max_entries(512, 0);
 /// Per-app selection: uid -> U_* bits.
 #[map]
 static KITED_UID: HashMap<u32, u8> = HashMap::with_max_entries(8192, 0);
+
+/// Cgroup plane: steer verdicts (socket cookie + destination -> V_STEER) written by the cgroup
+/// hooks, read by the `_c` uplink programs. Userspace loads it with 1 entry for the tc plane.
+#[map]
+static KITED_SOCK: LruHashMap<SockKey, u32> = LruHashMap::with_max_entries(SOCK_MAX, 0);
 
 const ETH_HLEN: usize = 14;
 const ETH_P_IP_BE: u16 = 0x0800u16.to_be();
@@ -316,14 +337,57 @@ fn is_local(daddr: u32) -> bool {
     (daddr.to_ne_bytes()[0] == 127) || unsafe { KITED_LOCAL.get(&daddr).is_some() }
 }
 
+/// Why an IPv4 destination is direct: 0 = not direct, `DIRECT_ALWAYS` (the phone's own
+/// addresses, bypass CIDRs, reserved ranges, DNS upstreams) or `DIRECT_CN` (a CN network only).
+#[inline(always)]
+fn direct4(daddr: u32) -> u8 {
+    if is_local(daddr) {
+        return DIRECT_ALWAYS;
+    }
+    let key = Key::new(32, daddr.to_ne_bytes());
+    match KITED_DIRECT4.get(0) {
+        Some(t) => match t.get(&key) {
+            Some(v) => *v,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
 #[inline(always)]
 fn is_bypass4(daddr: u32) -> bool {
-    let key = Key::new(32, daddr.to_ne_bytes());
-    let direct = match KITED_DIRECT4.get(0) {
-        Some(t) => t.get(&key).is_some(),
-        None => false,
-    };
-    direct || is_local(daddr)
+    direct4(daddr) != 0
+}
+
+/// The direct decision of the phone's own packets: a `DIRECT_CN` hit is steered after all when
+/// the owning socket's uid is excluded from the CN direct networks (`U_CNX` in KITED_UID).
+#[inline(always)]
+fn direct_for_socket(ctx: &TcContext, v: u8) -> bool {
+    if v == 0 {
+        return false;
+    }
+    if v & DIRECT_ALWAYS == 0 && v & DIRECT_CN != 0 {
+        let uid = unsafe { bpf_get_socket_uid(skb(ctx)) };
+        return direct_for_uid(uid, v);
+    }
+    true
+}
+
+/// `direct_for_socket` for a known uid (the cgroup hooks pass the calling process's uid): a
+/// `DIRECT_CN`-only hit is steered when the uid has `U_CNX`.
+#[inline(always)]
+fn direct_for_uid(uid: u32, v: u8) -> bool {
+    if v == 0 {
+        return false;
+    }
+    if v & DIRECT_ALWAYS == 0 && v & DIRECT_CN != 0 {
+        let f = unsafe { KITED_UID.get(&uid).copied().unwrap_or(0) };
+        if f & U_CNX != 0 {
+            count(stat::CN_EXCLUDED);
+            return false;
+        }
+    }
+    true
 }
 
 /// IPv6 destinations never steered: the phone's own addresses and the iptables data plane's
@@ -333,29 +397,39 @@ fn is_bypass4(daddr: u32) -> bool {
 /// fe80::/10, ff00::/8. Then the current `KITED_DIRECT6` generation (IPv6 bypass CIDRs,
 /// geoip:cn when enabled).
 #[inline(always)]
-fn is_bypass6(d: &[u8; 16]) -> bool {
+fn direct6(d: &[u8; 16]) -> u8 {
     if d[0] == 0xff || (d[0] & 0xfe) == 0xfc || (d[0] == 0xfe && (d[1] & 0xc0) == 0x80) {
-        return true;
+        return DIRECT_ALWAYS;
     }
     if d[0] == 0x20 && d[1] == 0x01 && d[2] == 0x0d && d[3] == 0xb8 {
-        return true;
+        return DIRECT_ALWAYS;
     }
     let z6 = d[2] == 0 && d[3] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[7] == 0;
     if d[0] == 0x01 && d[1] == 0 && z6 {
-        return true;
+        return DIRECT_ALWAYS;
     }
     if d[0] == 0 && d[1] == 0 && z6 && d[8] == 0 && d[9] == 0 {
         if (d[10] == 0 && d[11] == 0) || (d[10] == 0xff && d[11] == 0xff) {
-            return true;
+            return DIRECT_ALWAYS;
         }
+    }
+    // the phone's own addresses before the trie: a global address inside a CN network stays direct
+    // for every uid
+    if unsafe { KITED_LOCAL6.get(d).is_some() } {
+        return DIRECT_ALWAYS;
     }
     let key = Key::new(128, *d);
     if let Some(t) = KITED_DIRECT6.get(0) {
-        if t.get(&key).is_some() {
-            return true;
+        if let Some(v) = t.get(&key) {
+            return *v;
         }
     }
-    unsafe { KITED_LOCAL6.get(d).is_some() }
+    0
+}
+
+#[inline(always)]
+fn is_bypass6(d: &[u8; 16]) -> bool {
+    direct6(d) != 0
 }
 
 /// SO_MARK and address family of the socket that owns the skb: None when the skb has no socket
@@ -415,7 +489,7 @@ fn proto_on(cfg: &Config, proto: u8) -> bool {
 /// Egress decision shared by every uplink program (IPv4). Returns true when the packet should be
 /// steered. `UID`: per-app selection (programs `_u`, `_u6`).
 #[inline(always)]
-fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
+fn should_steer<const UID: bool, const CG: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> bool {
     let p = match parse_ipv4(ctx, off) {
         Parse::Ok(p) => p,
         Parse::Other => return false,
@@ -458,6 +532,14 @@ fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> b
         count(stat::BYPASS_SK_MARK);
         return false;
     }
+    // cgroup plane: the socket's hook already decided (uid, destination, DNS)
+    if CG {
+        if cg_verdict(ctx, p.proto, [p.daddr, 0, 0, 0], p.dport, 4) {
+            return true;
+        }
+        count(stat::CG_NO_VERDICT);
+        return false;
+    }
     if UID && uid_skip(ctx, cfg, false) {
         count(stat::BYPASS_UID);
         return false;
@@ -466,7 +548,7 @@ fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> b
         count(stat::BYPASS_DST);
         return false;
     }
-    if is_bypass4(p.daddr) {
+    if direct_for_socket(ctx, direct4(p.daddr)) {
         count(stat::BYPASS_DST);
         return false;
     }
@@ -475,8 +557,14 @@ fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> b
 
 /// IPv6 egress decision (programs `_u6`, IPv6 feature active).
 #[inline(always)]
-fn should_steer6(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
+fn should_steer6<const CG: bool>(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
     if !proto_on(cfg, p.proto) {
+        return false;
+    }
+    // the cgroup plane's `_c` programs always parse IPv6; with the IPv6 feature off the hooks
+    // record no IPv6 verdict, so leave the packet before counting it (as the tc plane's non-V6
+    // programs never see it)
+    if CG && cfg.features & F_V6 == 0 {
         return false;
     }
     count(stat::SEEN6);
@@ -506,6 +594,14 @@ fn should_steer6(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
         count(stat::BYPASS_CLAT);
         return false;
     }
+    if CG {
+        let d: [u32; 4] = unsafe { core::mem::transmute(p.daddr) };
+        if cg_verdict(ctx, p.proto, d, p.dport, 6) {
+            return true;
+        }
+        count(stat::CG_NO_VERDICT);
+        return false;
+    }
     if uid_skip(ctx, cfg, true) {
         count(stat::BYPASS_UID);
         return false;
@@ -514,7 +610,7 @@ fn should_steer6(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
         count(stat::BYPASS_DST);
         return false;
     }
-    if is_bypass6(&p.daddr) {
+    if direct_for_socket(ctx, direct6(&p.daddr)) {
         count(stat::BYPASS_DST);
         return false;
     }
@@ -566,9 +662,10 @@ fn ethertype<const ETH: bool>(ctx: &TcContext) -> Option<u16> {
     }
 }
 
-/// Uplink egress. `ETH`: Ethernet (else raw IP); `UID`: per-app selection; `V6`: IPv6 arm.
+/// Uplink egress. `ETH`: Ethernet (else raw IP); `UID`: per-app selection; `V6`: IPv6 arm;
+/// `CG`: cgroup plane (steer only sockets with a KITED_SOCK verdict).
 #[inline(always)]
-fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> i32 {
+fn egress<const ETH: bool, const UID: bool, const V6: bool, const CG: bool>(ctx: &TcContext) -> i32 {
     let Some(cfg) = config() else { return PASS };
     let off = if ETH { ETH_HLEN } else { 0 };
     let t = if ETH {
@@ -588,7 +685,7 @@ fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> 
         }
     };
     if t == ETH_P_IP_BE {
-        if !should_steer::<UID>(ctx, &cfg, off) {
+        if !should_steer::<UID, CG>(ctx, &cfg, off) {
             return PASS;
         }
         return steer::<ETH>(ctx, &cfg, ETH_P_IP_BE, stat::REDIRECTED);
@@ -604,7 +701,7 @@ fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> 
         count(stat::SEEN6);
         count(stat::BYPASS_FRAG6);
     }
-    if r == P6_OK && should_steer6(ctx, &cfg, p) {
+    if r == P6_OK && should_steer6::<CG>(ctx, &cfg, p) {
         return steer::<ETH>(ctx, &cfg, ETH_P_IPV6_BE, stat::REDIRECTED6);
     }
     // IPV6_FAKE: the fake source address must never leave the phone (it has no route back); the
@@ -622,32 +719,202 @@ fn egress<const ETH: bool, const UID: bool, const V6: bool>(ctx: &TcContext) -> 
 
 #[classifier]
 pub fn kited_egress_eth(ctx: TcContext) -> i32 {
-    egress::<true, false, false>(&ctx)
+    egress::<true, false, false, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_rawip(ctx: TcContext) -> i32 {
-    egress::<false, false, false>(&ctx)
+    egress::<false, false, false, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_eth_u(ctx: TcContext) -> i32 {
-    egress::<true, true, false>(&ctx)
+    egress::<true, true, false, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_rawip_u(ctx: TcContext) -> i32 {
-    egress::<false, true, false>(&ctx)
+    egress::<false, true, false, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_eth_u6(ctx: TcContext) -> i32 {
-    egress::<true, true, true>(&ctx)
+    egress::<true, true, true, false>(&ctx)
 }
 
 #[classifier]
 pub fn kited_egress_rawip_u6(ctx: TcContext) -> i32 {
-    egress::<false, true, true>(&ctx)
+    egress::<false, true, true, false>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_eth_c(ctx: TcContext) -> i32 {
+    egress::<true, false, true, true>(&ctx)
+}
+
+#[classifier]
+pub fn kited_egress_rawip_c(ctx: TcContext) -> i32 {
+    egress::<false, false, true, true>(&ctx)
+}
+
+// ---------------------------------------------------------------- cgroup socket plane
+
+/// Zero all 32 bytes of `buf` in place (four 8-byte volatile stores, no memset call) and hand it
+/// out: a key whose every byte is written (Linux < 6.3 rejects reads of unwritten stack bytes).
+#[inline(always)]
+fn sock_key_in(buf: &mut core::mem::MaybeUninit<SockKey>) -> &mut SockKey {
+    let q = buf.as_mut_ptr() as *mut u64;
+    unsafe {
+        core::ptr::write_volatile(q, 0);
+        core::ptr::write_volatile(q.add(1), 0);
+        core::ptr::write_volatile(q.add(2), 0);
+        core::ptr::write_volatile(q.add(3), 0);
+        &mut *buf.as_mut_ptr()
+    }
+}
+
+/// `_c` uplink programs: does the packet's socket have a steer verdict for this destination?
+#[inline(always)]
+fn cg_verdict(ctx: &TcContext, proto: u8, addr: [u32; 4], port: u16, family: u8) -> bool {
+    let mut buf = core::mem::MaybeUninit::<SockKey>::uninit();
+    let k = sock_key_in(&mut buf);
+    k.cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    k.addr = addr;
+    k.port = port;
+    k.family = family;
+    k.proto = proto;
+    unsafe { KITED_SOCK.get(k).is_some() }
+}
+
+/// Per-app selection for a uid (the cgroup hooks pass the calling process's uid): the meaning of
+/// `uid_skip`, true = leave the socket alone.
+#[inline(always)]
+fn cg_uid_skip(cfg: &Config, uid: u32, v6: bool) -> bool {
+    if cfg.features & F_UID == 0 && !v6 {
+        return false;
+    }
+    let f = unsafe { KITED_UID.get(&uid).copied().unwrap_or(0) };
+    if v6 && f & U_SYS6 != 0 {
+        return true;
+    }
+    if cfg.features & F_UID == 0 {
+        return false;
+    }
+    if cfg.uid_mode == UID_MODE_BYPASS {
+        return f & U_BYPASS != 0;
+    }
+    if cfg.uid_mode == UID_MODE_PROXY {
+        return f & U_SELECT == 0;
+    }
+    false
+}
+
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d`), network-order words.
+#[inline(always)]
+fn mapped4(a: &[u32; 4]) -> bool {
+    a[0] == 0 && a[1] == 0 && a[2] == u32::from_ne_bytes([0, 0, 0xff, 0xff])
+}
+
+/// The cgroup hooks (connect4/6, sendmsg4/6): decide for the socket and this destination with the
+/// tc path's rules and record a steer verdict, or remove a stale one when it now goes direct.
+/// Never rewrites the address; always allows the call (returns 1). `V6`: an AF_INET6 hook (the
+/// destination may be IPv4-mapped: then it is decided as IPv4).
+#[inline(always)]
+fn sock_hook<const V6: bool>(ctx: &SockAddrContext) -> i32 {
+    let Some(cfg) = config() else { return 1 };
+    let sa: *mut bpf_sock_addr = ctx.sock_addr;
+    let proto = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*sa).protocol)) };
+    if proto != IPPROTO_TCP as u32 && proto != IPPROTO_UDP as u32 {
+        return 1;
+    }
+    let proto = proto as u8;
+    if !proto_on(&cfg, proto) {
+        return 1;
+    }
+    // network byte order in the low 16 bits
+    let port = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_port)) } as u16;
+    let mut buf = core::mem::MaybeUninit::<SockKey>::uninit();
+    let k = sock_key_in(&mut buf);
+    k.port = port;
+    k.proto = proto;
+    let mut v6 = false;
+    if V6 {
+        let a = unsafe {
+            [
+                core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_ip6[0])),
+                core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_ip6[1])),
+                core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_ip6[2])),
+                core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_ip6[3])),
+            ]
+        };
+        if mapped4(&a) {
+            k.family = 4;
+            k.addr[0] = a[3];
+        } else {
+            // IPv6 is steered only while the IPv6 feature is active (as on the tc path)
+            if cfg.features & F_V6 == 0 {
+                return 1;
+            }
+            k.family = 6;
+            k.addr = a;
+            v6 = true;
+        }
+    } else {
+        k.family = 4;
+        k.addr[0] = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*sa).user_ip4)) };
+    }
+    // the core's own sockets (routing-mark) and anything already carrying the steer mark
+    let sk = unsafe { (*sa).__bindgen_anon_1.sk };
+    if !sk.is_null() && unsafe { (*sk).mark } & (cfg.core_mark_mask | cfg.steer_mark) != 0 {
+        return 1;
+    }
+    k.cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    let uid = bpf_get_current_uid_gid() as u32;
+    let direct = if cg_uid_skip(&cfg, uid, v6) {
+        true
+    } else if cfg.flags & FLAG_SKIP_DNS != 0 && port == 53u16.to_be() {
+        true
+    } else if v6 {
+        // a CN-only hit stays steered for a uid excluded from the CN direct networks (U_CNX),
+        // as on the tc path
+        let d: [u8; 16] = unsafe { core::mem::transmute(k.addr) };
+        direct_for_uid(uid, direct6(&d))
+    } else {
+        direct_for_uid(uid, direct4(k.addr[0]))
+    };
+    if direct {
+        count(stat::CG_DIRECT);
+        // a verdict from before a list change (unconnected UDP, a re-connect) must not steer
+        let _ = KITED_SOCK.remove(k);
+        return 1;
+    }
+    count(stat::CG_STEER);
+    if unsafe { KITED_SOCK.get(k).is_none() } {
+        // a u32 on the stack, fully written (not a pointer into .rodata)
+        let v: u32 = V_STEER;
+        let _ = KITED_SOCK.insert(k, &v, 0);
+    }
+    1
+}
+
+#[cgroup_sock_addr(connect4)]
+pub fn kited_connect4(ctx: SockAddrContext) -> i32 {
+    sock_hook::<false>(&ctx)
+}
+
+#[cgroup_sock_addr(connect6)]
+pub fn kited_connect6(ctx: SockAddrContext) -> i32 {
+    sock_hook::<true>(&ctx)
+}
+
+#[cgroup_sock_addr(sendmsg4)]
+pub fn kited_sendmsg4(ctx: SockAddrContext) -> i32 {
+    sock_hook::<false>(&ctx)
+}
+
+#[cgroup_sock_addr(sendmsg6)]
+pub fn kited_sendmsg6(ctx: SockAddrContext) -> i32 {
+    sock_hook::<true>(&ctx)
 }
 
 /// The IPv4 arm of `struct bpf_sock_tuple`, built field by field (no memset: the helpers read
@@ -784,8 +1051,10 @@ fn lo_ingress<const V6: bool>(ctx: &TcContext) -> i32 {
     if parse_ipv6(ctx, ETH_HLEN, p) != P6_OK {
         return PASS;
     }
-    // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered
-    if is_bypass6(&p.daddr) {
+    // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered.
+    // A CN network is: a uid excluded from the CN direct networks (U_CNX) gets it steered, and
+    // the packet must reach the core here.
+    if direct6(&p.daddr) & DIRECT_ALWAYS != 0 {
         return PASS;
     }
     assign6(ctx, &cfg, &p, stat::ASSIGNED6, stat::ASSIGNED6, stat::NO_LISTENER6)

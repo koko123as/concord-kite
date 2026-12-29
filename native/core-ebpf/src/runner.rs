@@ -42,6 +42,8 @@ pub(crate) struct Runner {
     pub(crate) features: u32,
     /// modification time of --uid-file at the last load (None = load on the next resync)
     pub(crate) uid_mtime: Option<std::time::SystemTime>,
+    /// modification times of --uid-file and the CN exclude file at the last load
+    pub(crate) uid_sig: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
     /// wanted downstream interfaces whose ingress attach failed
     pub(crate) dn_missing: BTreeMap<String, MissingRec>,
     /// the IPv6 rule(s) and `local ::/0` route are in place
@@ -68,6 +70,7 @@ impl Runner {
             rebuilt: false,
             features: u32::MAX,
             uid_mtime: None,
+            uid_sig: (None, None),
             dn_missing: BTreeMap::new(),
             v6_routing: false,
             fake6_idx: None,
@@ -144,37 +147,55 @@ impl Runner {
         self.v6_routing = self.steer.choice.v6.ok() && v6_ok;
     }
 
-    /// (Re)load --uid-file into KITED_UID when it changed (or was never loaded).
+    /// (Re)load --uid-file and the CN exclude file (`direct-cn-exclude-uid-file`, only while CN
+    /// networks are direct) into KITED_UID when either changed (or was never loaded).
     pub(crate) fn load_uids(&mut self) {
-        let Some(f) = self.o.uid_file.clone() else {
-            if self.uid_mtime.is_none() {
-                // only the fixed IPv6 system uids
-                if let Err(e) = self.steer.set_uids(&uid_map(0, &[])) {
-                    log_limited!("writing uid map: {}", e.msg());
-                }
-                self.uid_mtime = Some(std::time::UNIX_EPOCH);
-            }
-            return;
+        let mt = |f: &Option<std::path::PathBuf>| {
+            f.as_ref().and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
         };
-        let mtime = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
-        if self.uid_mtime.is_some() && mtime == self.uid_mtime {
+        let cnx_file = self.o.cn_exclude_file.clone().filter(|_| self.o.has_cn());
+        let sig = (mt(&self.o.uid_file), mt(&cnx_file));
+        if self.uid_mtime.is_some() && sig == self.uid_sig {
             return;
         }
-        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| {
-            log_limited!("reading {}: {e} (no app selected)", f.display());
-            String::new()
-        });
-        let uids = sys::parse_uids(&text);
-        match self.steer.set_uids(&uid_map(self.o.uid_mode, &uids)) {
+        let uids = match &self.o.uid_file {
+            Some(f) => sys::parse_uids(&std::fs::read_to_string(f).unwrap_or_else(|e| {
+                log_limited!("reading {}: {e} (no app selected)", f.display());
+                String::new()
+            })),
+            None => Vec::new(),
+        };
+        let cnx = match &cnx_file {
+            Some(f) => {
+                let (v, w) = crate::cnx::read_uids(f);
+                if let Some(w) = w {
+                    log_limited!("WARNING: {w}");
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        match self.steer.set_uids(&uid_map(self.o.uid_mode, &uids, &cnx)) {
             Ok(()) => {
-                log!(
-                    "per-app selection ({}): {} uid(s) from {}",
-                    if self.o.uid_mode == UID_MODE_PROXY { "only these are proxied" } else { "these go direct" },
-                    uids.len(),
-                    f.display()
-                );
+                if let Some(f) = &self.o.uid_file {
+                    log!(
+                        "per-app selection ({}): {} uid(s) from {}",
+                        if self.o.uid_mode == UID_MODE_PROXY { "only these are proxied" } else { "these go direct" },
+                        uids.len(),
+                        f.display()
+                    );
+                }
+                if let Some(f) = &cnx_file {
+                    log!(
+                        "CN direct networks: {} uid(s) excluded (steered to the core) from {}",
+                        cnx.len(),
+                        f.display()
+                    );
+                }
                 self.st.uid_count = uids.len();
-                self.uid_mtime = Some(mtime.unwrap_or(std::time::UNIX_EPOCH));
+                self.st.cn_exclude_count = cnx.len();
+                self.uid_mtime = Some(sig.0.unwrap_or(std::time::UNIX_EPOCH));
+                self.uid_sig = sig;
             }
             Err(e) => log_limited!("writing uid map: {}", e.msg()),
         }
@@ -213,6 +234,9 @@ impl Runner {
             "active".into()
         });
         st.insert("shared".into(), shared);
+        if self.o.cgroup {
+            st.insert("cgroup".into(), cgroup_state(&c.cgroup, self.steer.cgroup_attached()));
+        }
         if self.o.v6 && !self.o.shared.is_empty() {
             let s6 = match &c.shared6 {
                 Ready::Ok if bits & F_V6 != 0 => "active".to_string(),
@@ -523,6 +547,14 @@ impl Runner {
         if let Err(e) = steer::ensure_clsact(lo).and_then(|_| self.steer.attach_lo(lo)) {
             log!("rebuild: attaching lo failed ({}); retried on every resync", e.msg());
         }
+        if self.o.cgroup {
+            let r = crate::cgroup::resolve(self.o.cgroup_path.as_deref())
+                .map_err(Fail::Unsupported)
+                .and_then(|p| self.steer.attach_cgroup(&p));
+            if let Err(e) = r {
+                log!("rebuild: attaching the cgroup hooks failed ({}); local traffic is not steered", e.msg());
+            }
+        }
         self.missing.clear();
         self.dn_missing.clear();
         self.last_choice.clear();
@@ -575,7 +607,7 @@ impl Runner {
         let old = (self.o.bypass.clone(), self.o.default_bypass, self.o.direct_cn4.clone(), self.o.direct6.clone());
         self.o = n;
         if direct_changed {
-            let mut r = self.steer.set_direct(&self.o.direct4(), &self.o.direct6);
+            let mut r = self.steer.set_direct(&self.o.direct4_tagged(), &self.o.direct6_tagged());
             if let Err(e) = &r {
                 if self.o.has_cn() {
                     log!(
@@ -583,7 +615,7 @@ impl Runner {
                         e.msg()
                     );
                     self.o.drop_cn();
-                    r = self.steer.set_direct(&self.o.direct4(), &[]);
+                    r = self.steer.set_direct(&self.o.direct4_tagged(), &[]);
                 }
             }
             match r {
@@ -912,15 +944,25 @@ pub(crate) enum UpEnd {
     Restart(Box<Opts>, &'static str),
 }
 
+/// The `cgroup` feature line (cgroup plane only): its programs loaded and every hook attached.
+pub(crate) fn cgroup_state(r: &Ready, attached: bool) -> String {
+    match (r, attached) {
+        (Ready::Ok, true) => "active".into(),
+        (Ready::Ok, false) => "failed: the cgroup hooks are not attached (local traffic is not steered)".into(),
+        (Ready::Failed(e), _) => format!("failed: {e}"),
+        (Ready::Off, _) => "off".into(),
+    }
+}
+
 /// Load the programs with the direct tables filled from `o`: the bypass list plus the CN networks
 /// (`direct-cn`). When that fails while CN networks are in, they are left out (a warning) and the
 /// programs are loaded again without them, so the CN lists never keep the data plane down.
 pub(crate) fn new_steer(o: &mut Opts, lo: u32) -> Result<Steer, Fail> {
-    match Steer::new(o.bpf_config(lo), &o.direct4(), &o.direct6, o.tc_prio, o.wants()) {
+    match Steer::new(o.bpf_config(lo), &o.direct4_tagged(), &o.direct6_tagged(), o.tc_prio, o.wants()) {
         Err(e) if o.has_cn() => {
             log!("WARNING: direct-cn: loading with the CN networks failed ({}); loading without them", e.msg());
             o.drop_cn();
-            Steer::new(o.bpf_config(lo), &o.direct4(), &[], o.tc_prio, o.wants())
+            Steer::new(o.bpf_config(lo), &o.direct4_tagged(), &[], o.tc_prio, o.wants())
         }
         r => r,
     }
@@ -953,6 +995,14 @@ pub(crate) fn up(
         log!("WARNING: no UDP socket on port {}; UDP will get ICMP port unreachable", o.port);
     }
 
+    // cgroup plane: its cgroup v2 directory first; no capability, no start (no fallback to tc)
+    let cg_path = if o.cgroup {
+        let p = crate::cgroup::resolve(o.cgroup_path.as_deref()).map_err(Fail::Unsupported)?;
+        log!("local plane: cgroup (experimental), hooks on {}", p.display());
+        Some(p)
+    } else {
+        None
+    };
     let mut n = nl()?;
     let lo = lo_ifindex(&mut n)?;
     let steer = new_steer(&mut o, lo)?;
@@ -1009,6 +1059,10 @@ pub(crate) fn up(
         r.save();
         // lo ingress is required: without it no steered packet reaches the core
         r.steer.attach_lo(lo)?;
+        // the cgroup plane decides sockets in its hooks: required as well
+        if let Some(p) = &cg_path {
+            r.steer.attach_cgroup(p)?;
+        }
         let mut n = nl()?;
         let addrs = n.addrs4().map_err(|e| Fail::Error(format!("listing addresses: {e}")))?;
         // the phone's own addresses first, so replies to apps are never taken for new flows
