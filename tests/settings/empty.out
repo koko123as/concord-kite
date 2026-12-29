@@ -27,7 +27,7 @@ HOTSPOT_IFACES="ap+ swlan+ rndis+ ncm+ bt-pan"
 BLOCK_IPV6=1
 
 # Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
-# proxy = only PROXY_PACKAGES go through the proxy. Package names, space separated.
+# proxy = only PROXY_PACKAGES go through the proxy. Space separated: 包名 (every Android user) or 用户ID:包名 (that user only, e.g. 10:com.example.app for user 10).
 APP_MODE="bypass"
 
 BYPASS_PACKAGES=""

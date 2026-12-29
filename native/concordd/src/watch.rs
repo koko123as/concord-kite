@@ -38,6 +38,9 @@ pub fn tick(p: &Paths) {
     if apps_changed(p) {
         e.write_uids(false);
         crate::cnx::refresh(p, &crate::cnx::Ctx::from_device(p, &e.sel));
+    } else if crate::cnx::missing(p) {
+        // the CN exclude file went missing while the generation relies on it (X3)
+        crate::cnx::refresh(p, &crate::cnx::Ctx::from_device(p, &e.sel));
     }
     // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the core's mode follows the Wi-Fi it is on
     if matches!(c, super::Core::Up(_)) {

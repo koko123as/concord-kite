@@ -1000,7 +1000,33 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     let rules_file = if cur.is_empty() { lay.ovr.join("rules") } else { lay.profile_file(&cur, "rules") };
     let rules = if nonempty(&rules_file) { read_text(&rules_file) } else { None };
     let tpl_v = tpl()?;
-    let (text, cn, cnx) = build(&p, Sources { base: base_v, tpl: &tpl_v, dns_src: dns_src.as_deref(), rules })?;
+    let (mut text, mut cn, mut cnx) =
+        build(&p, Sources { base: base_v, tpl: &tpl_v, dns_src: dns_src.as_deref(), rules })?;
+    // the uids excluded from the CN direct networks (direct-cn-exclude-uid-file), resolved again
+    // at every generation; only while direct-cn is active (the core reads it only then). The
+    // core takes a missing or unreadable file as "nobody excluded", so when it cannot be written
+    // the covered process rules are not covered (X3): strict mode closes the gate on them, loose
+    // mode lists them as overridden, instead of letting those apps' CN traffic go direct.
+    let xdir = lay.run.join("kited");
+    let xf = xdir.join("cn_exclude_uids.txt");
+    if cn.active() {
+        let w = fs::create_dir_all(&xdir).and_then(|_| util::write_atomic(&xf, cnx.file_text().as_bytes(), 0o644));
+        if let Err(e) = w {
+            if cnx.uids.is_empty() {
+                warn(&format!("WARN: 国内直连排除 uid 未写出：{e}"));
+            } else {
+                warn(&format!(
+                    "WARN: 国内直连排除 uid 未写出：{e}；{} 条进程规则不按 uid 交给核心，按普通规则处理",
+                    cnx.rules.len()
+                ));
+                (text, cn, cnx) = uncover(&text, cn.mode)?;
+                let _ = fs::remove_file(&xf);
+            }
+        }
+    }
+    if !cn.active() && xf.exists() {
+        let _ = fs::remove_file(&xf);
+    }
     match cn.mode {
         crate::cngate::CnMode::Strict => {
             if let Err(r) = &cn.gate {
@@ -1025,18 +1051,6 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
             }
         }
     }
-    // the uids excluded from the CN direct networks (direct-cn-exclude-uid-file), resolved again
-    // at every generation; only while direct-cn is active (the core reads it only then)
-    let xf = lay.run.join("kited").join("cn_exclude_uids.txt");
-    if cn.active() {
-        if fs::create_dir_all(lay.run.join("kited")).is_ok() {
-            if let Err(e) = util::write_atomic(&xf, cnx.file_text().as_bytes(), 0o644) {
-                warn(&format!("WARN: 国内直连排除 uid 未写出：{e}"));
-            }
-        }
-    } else if xf.exists() {
-        let _ = fs::remove_file(&xf);
-    }
     if cn.active() && !cnx.rules.is_empty() {
         warn(&format!(
             "INFO: 国内直连：{} 条进程规则按应用 uid 交给核心（{} 个 uid）",
@@ -1052,6 +1066,18 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         0o644,
     );
     Ok(())
+}
+
+/// The generated profile again with no process rule covered by uid exclusion
+/// (cnx::apply_uncovered, X3): `text` is build()'s output, its header line kept.
+fn uncover(text: &str, mode: crate::cngate::CnMode) -> R<(String, crate::cngate::CnState, crate::cnx::Plan)> {
+    let (head, body) = text.split_at(text.find('\n').map_or(0, |i| i + 1));
+    let mut m = match json::parse(body) {
+        Ok(Value::Obj(m)) => m,
+        _ => return Err("generated profile cannot be read back".into()),
+    };
+    let (cn, cnx) = crate::cnx::apply_uncovered(&mut m, mode);
+    Ok((json::pretty_after(head.to_string(), &Value::Obj(m)), cn, cnx))
 }
 
 /// `concordd gen OUT`

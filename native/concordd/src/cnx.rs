@@ -167,6 +167,23 @@ fn rules_of(cfg: &Map) -> Vec<Rule> {
 /// `direct-cn-exclude-uid-file` in the `ebpf:` section.
 pub fn apply(cfg: &mut Map, mode: CnMode, ctx: &Ctx) -> (CnState, Plan) {
     let pl = plan(&rules_of(cfg), ctx);
+    apply_plan(cfg, mode, pl)
+}
+
+/// cngate::apply as if no process rule were covered (X3): the exclude file the covered rules
+/// rely on could not be written, and the core takes a missing or unreadable file as "nobody
+/// excluded", so those apps' CN traffic would go direct past their rules. Their rules are
+/// barriers again (strict: the gate closes on the first; loose: they are warnings), and the
+/// section no longer names the file.
+pub fn apply_uncovered(cfg: &mut Map, mode: CnMode) -> (CnState, Plan) {
+    let r = apply_plan(cfg, mode, Plan::default());
+    if let Some(Value::Obj(eb)) = cfg.get_mut("ebpf") {
+        eb.remove("direct-cn-exclude-uid-file");
+    }
+    r
+}
+
+fn apply_plan(cfg: &mut Map, mode: CnMode, pl: Plan) -> (CnState, Plan) {
     let gate = crate::cngate::profile_gate_with(cfg, &|i, _| pl.covers(i));
     let warnings =
         if mode == CnMode::Loose { crate::cngate::loose_warnings_with(cfg, &|i, _| pl.covers(i)) } else { Vec::new() };
@@ -202,20 +219,38 @@ pub fn refreshed_text(status: &str, ctx: &Ctx) -> Option<String> {
     Some(plan(&rules, ctx).file_text())
 }
 
-/// Re-resolve run/kited/cn_exclude_uids.txt now (the watch, when the device's apps changed):
-/// only while the file exists (direct-cn active); true when it was rewritten. The core follows
-/// the file by its mtime, so no reload is needed.
-pub fn refresh(p: &Paths, ctx: &Ctx) -> bool {
+/// The last generation turned direct-cn on with covered process rules (run/cn_direct.json says
+/// `"active":true` and lists `uidRules`): the exclude file must exist while that holds.
+fn needs_file(status: &str) -> bool {
+    crate::json::parse(status.trim()).is_ok_and(|v| {
+        v.get("active") == Some(&Value::Bool(true))
+            && v.get("uidRules").and_then(Value::as_arr).is_some_and(|a| !a.is_empty())
+    })
+}
+
+/// The exclude file is missing while the last generation relies on it (X3): the watch writes it
+/// again at once instead of waiting for the next change of the device's apps.
+pub fn missing(p: &Paths) -> bool {
     let xf = p.run.join("kited").join("cn_exclude_uids.txt");
-    if !xf.is_file() {
+    !xf.is_file() && needs_file(&crate::util::read_text(&p.run.join(crate::cngate::STATUS_FILE)).unwrap_or_default())
+}
+
+/// Re-resolve run/kited/cn_exclude_uids.txt now (the watch, when the device's apps changed or
+/// the file went missing): only while the last generation has direct-cn active with covered
+/// rules (a missing file is written again: the core would take it as "nobody excluded", X3);
+/// true when it was (re)written. The core follows the file by its mtime, so no reload is needed.
+pub fn refresh(p: &Paths, ctx: &Ctx) -> bool {
+    let dir = p.run.join("kited");
+    let xf = dir.join("cn_exclude_uids.txt");
+    let st = crate::util::read_text(&p.run.join(crate::cngate::STATUS_FILE)).unwrap_or_default();
+    if !needs_file(&st) {
         return false;
     }
-    let st = crate::util::read_text(&p.run.join(crate::cngate::STATUS_FILE)).unwrap_or_default();
     let Some(text) = refreshed_text(&st, ctx) else { return false };
     if crate::util::read_text(&xf).as_deref() == Some(text.as_str()) {
         return false;
     }
-    crate::util::write_atomic(&xf, text.as_bytes(), 0o644).is_ok()
+    std::fs::create_dir_all(&dir).is_ok() && crate::util::write_atomic(&xf, text.as_bytes(), 0o644).is_ok()
 }
 
 #[cfg(test)]
@@ -238,6 +273,63 @@ mod tests {
         // no covered rule, or not a status: nothing to refresh
         assert_eq!(refreshed_text(r#"{"enabled":true,"active":true}"#, &c), None);
         assert_eq!(refreshed_text("", &c), None);
+    }
+
+    #[test]
+    fn uncovered_rules_are_barriers_again() {
+        // X3: the exclude file could not be written, so the covered rule must not let the gate
+        // through (strict) nor drop out of the warnings (loose)
+        let r = ["PROCESS-NAME,com.tencent.mm,Proxy", "GEOIP,CN,DIRECT", "MATCH,Proxy"];
+        let mut m = cfg(&r);
+        let (st, pl) = apply(&mut m, CnMode::Strict, &ctx());
+        assert!(st.active() && pl.covers(1));
+        let (st, pl) = apply_uncovered(&mut m, CnMode::Strict);
+        assert!(!st.active() && pl.rules.is_empty() && pl.uids.is_empty());
+        assert_eq!(st.gate.as_ref().err().map(|e| e.index()), Some(1));
+        let Some(Value::Obj(eb)) = m.get("ebpf") else { panic!() };
+        assert_eq!(eb.get("direct-cn"), Some(&Value::Bool(false)));
+        assert!(eb.get("direct-cn-exclude-uid-file").is_none());
+        let mut m = cfg(&r);
+        let _ = apply(&mut m, CnMode::Loose, &ctx());
+        let (st, _) = apply_uncovered(&mut m, CnMode::Loose);
+        assert!(st.active());
+        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
+        assert!(st.warnings[0].starts_with("第 1 条规则"), "{:?}", st.warnings);
+        let Some(Value::Obj(eb)) = m.get("ebpf") else { panic!() };
+        assert_eq!(eb.get("direct-cn"), Some(&Value::Bool(true)));
+        assert!(eb.get("direct-cn-exclude-uid-file").is_none());
+    }
+
+    #[test]
+    fn a_missing_exclude_file_is_written_again() {
+        // X3: the core takes a missing file as "nobody excluded"; while the last generation has
+        // direct-cn active with covered rules the watch writes it again
+        let d = std::env::temp_dir().join(format!("concordd-cnx-{}-missing", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut p = Paths::from_env();
+        p.run = d.join("run");
+        std::fs::create_dir_all(&p.run).unwrap();
+        let xf = p.run.join("kited").join("cn_exclude_uids.txt");
+        let status = p.run.join(crate::cngate::STATUS_FILE);
+        let on = r#"{"enabled":true,"mode":"strict","active":true,"uidRules":[{"index":1,"rule":"UID,10500,Proxy"}],"excludeUids":1}"#;
+        // no status yet, or direct-cn off: nothing needed, nothing written
+        assert!(!missing(&p) && !refresh(&p, &ctx()));
+        std::fs::write(&status, on.replace("\"active\":true", "\"active\":false")).unwrap();
+        assert!(!missing(&p) && !refresh(&p, &ctx()) && !xf.exists());
+        // active with a covered rule and no file (run/kited gone too): written again
+        std::fs::write(&status, on).unwrap();
+        assert!(missing(&p));
+        assert!(refresh(&p, &ctx()));
+        assert!(!missing(&p));
+        assert!(std::fs::read_to_string(&xf).unwrap().ends_with("\n10500\n"));
+        // unchanged: not rewritten
+        assert!(!refresh(&p, &ctx()));
+        // active without covered rules: no file needed
+        std::fs::remove_file(&xf).unwrap();
+        std::fs::write(&status, r#"{"enabled":true,"mode":"strict","active":true}"#).unwrap();
+        assert!(!missing(&p) && !refresh(&p, &ctx()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn rules(v: &[&str]) -> Vec<Rule> {
