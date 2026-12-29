@@ -119,6 +119,11 @@ def main():
             if r.status == 502 and re.search(r"a=exitip\b", u):
                 expected.setdefault("502", []).append(re.search(r"a=(\w+)", u).group(1))
                 return
+            # strict CN direct in global mode reads the core's GET /ebpf (F3-1); the mock controller
+            # has no such route, so the panel falls back to its generic note (counted below)
+            if r.status == 404 and r.request.method == "GET" and re.search(r"//127\.0\.0\.1:\d+/ebpf$", u):
+                expected["ebpf-404"] = expected.get("ebpf-404", 0) + 1
+                return
             # the time limit answers the hung-action tests provoke on purpose (counted below)
             if r.status == 504 and re.search(r"a=(diag|core)\b", u):
                 expected["504"].append(re.search(r"a=(\w+)", u).group(1))
@@ -786,6 +791,7 @@ def main():
         page.wait_for_timeout(500)
         check(expected["wrong-token"] == 1, "network: exactly one 401 (the wrong password)")
         check(sorted(expected["504"]) == ["core", "diag"], f"network: the provoked time limit answers only ({expected['504']})")
+        check(expected.get("ebpf-404", 0) >= 1, f"network: strict + global asked the core's GET /ebpf ({expected.get('ebpf-404', 0)} x 404 from the mock)")
         check(not bad_responses, "network: no unexpected 4xx/5xx" + ("" if not bad_responses else ": " + "; ".join(bad_responses[:8])))
         # Chromium reports the empty body of a 204 answer (the controller's usual reply to PUT /
         # PATCH / DELETE) as net::ERR_ABORTED although fetch() resolved with 204; those are fine
