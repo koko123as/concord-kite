@@ -10,6 +10,10 @@ import { Icon } from '../ui/icons';
 import { Button, Empty, ListItem, optionsSheet, Page, SearchField, Section, Segmented, Spinner, Switch } from '../ui/kit';
 
 const split = (s: string) => s.split(/\s+/).filter(Boolean);
+// an entry is `package` (every Android user) or `user:package` (that user only: 0 main user,
+// 10 work profile, 999 app clones...)
+const pkgOf = (e: string) => (e.includes(':') ? e.slice(e.indexOf(':') + 1) : e);
+const userName = (u: number) => (u === 0 ? '主用户' : `用户 ${u}`);
 
 // icons: fetched with the token header (an <img> cannot send it), 4 at a time, as they scroll in.
 // Every row shows the placeholder until (unless) the app's own icon arrives; a failed or missing
@@ -132,25 +136,41 @@ export function Access() {
   }, []);
 
   const cur = sel[mode];
+  // packages with any entry (bare or per user)
+  const curPkgs = useMemo(() => new Set([...cur].map(pkgOf)), [cur]);
+  const usersOf = (p: string) => [...cur].filter((e) => e.includes(':') && pkgOf(e) === p).map((e) => Number(e.split(':')[0]));
   const shown = useMemo(() => {
     const qq = q.toLowerCase();
     const seen = new Set<string>();
     const l = (apps || []).filter((a) => {
       if (seen.has(a.p)) return false; // one row per package (every user / profile shares it)
       seen.add(a.p);
-      if (!showSys && a.s && !cur.has(a.p)) return false;
+      if (!showSys && a.s && !curPkgs.has(a.p)) return false;
       return !qq || a.p.toLowerCase().includes(qq) || (labels[a.p] || '').toLowerCase().includes(qq);
     });
     // selected packages that are not installed (any more) stay visible so they can be removed
-    for (const p of cur) if (!seen.has(p) && (!qq || p.includes(qq))) l.push({ p, u: -1, s: 0 });
+    for (const p of curPkgs) if (!seen.has(p) && (!qq || p.includes(qq))) (seen.add(p), l.push({ p, u: -1, s: 0 }));
     const name = (a: AppEntry) => labels[a.p] || a.p;
-    return l.sort((a, b) => (sort === 'selected' ? Number(cur.has(b.p)) - Number(cur.has(a.p)) : 0) || name(a).localeCompare(name(b)));
-  }, [apps, q, showSys, cur, sort, mode, labels]);
+    return l.sort((a, b) => (sort === 'selected' ? Number(curPkgs.has(b.p)) - Number(curPkgs.has(a.p)) : 0) || name(a).localeCompare(name(b)));
+  }, [apps, q, showSys, cur, curPkgs, sort, mode, labels]);
 
+  // the row: any entry for the package -> remove them all; none -> the package for every user
   const toggle = (p: string) => {
     const n = new Set(cur);
-    if (n.has(p)) n.delete(p);
+    if (curPkgs.has(p)) [...n].forEach((e) => pkgOf(e) === p && n.delete(e));
     else n.add(p);
+    setSel({ ...sel, [mode]: n });
+    setDirty(true);
+  };
+  // one user's chip (apps in a work profile / clone): `user:package`; every user picked = the bare package
+  const toggleUser = (a: AppEntry, u: number) => {
+    const all = [0, ...(a.us || [])];
+    const n = new Set(cur);
+    let on = n.has(a.p) ? all : usersOf(a.p);
+    [...n].forEach((e) => pkgOf(e) === a.p && n.delete(e));
+    on = on.includes(u) ? on.filter((x) => x !== u) : [...on, u];
+    if (on.length === all.length) n.add(a.p);
+    else on.forEach((x) => n.add(`${x}:${a.p}`));
     setSel({ ...sel, [mode]: n });
     setDirty(true);
   };
@@ -171,9 +191,10 @@ export function Access() {
     if (!v) return;
     if (v === 'sort') return setSort(sort === 'selected' ? 'name' : 'selected');
     const n = new Set(cur);
-    if (v === 'all') shown.forEach((a) => n.add(a.p));
+    const drop = (p: string) => [...n].forEach((e) => pkgOf(e) === p && n.delete(e));
+    if (v === 'all') shown.forEach((a) => (drop(a.p), n.add(a.p)));
     else if (v === 'none') n.clear();
-    else shown.forEach((a) => (n.has(a.p) ? n.delete(a.p) : n.add(a.p)));
+    else shown.forEach((a) => (curPkgs.has(a.p) ? drop(a.p) : n.add(a.p)));
     setSel({ ...sel, [mode]: n });
     setDirty(true);
   };
@@ -210,7 +231,7 @@ export function Access() {
           ]}
         />
         <p class="counter" style={{ padding: '0 4px' }}>
-          {mode === 'proxy' ? '只有选中的应用走代理' : '选中的应用不走代理，其余都走代理'} · 已选 {cur.size} 个
+          {mode === 'proxy' ? '只有选中的应用走代理' : '选中的应用不走代理，其余都走代理'} · 已选 {curPkgs.size} 个
         </p>
         <SearchField value={q} onInput={setQ} placeholder="搜索应用名或包名" />
       </div>
@@ -226,20 +247,45 @@ export function Access() {
         <Empty icon="apps" title="暂无数据" />
       ) : (
         <Section>
-          {shown.map((a) => (
-            <ListItem
-              key={a.p}
-              leading={<AppIcon p={a.p} />}
-              title={labels[a.p] || a.p.split('.').slice(-1)[0] || a.p}
-              subtitle={a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`}
-              onClick={() => toggle(a.p)}
-              trailing={
-                <span class={`checkbox ${cur.has(a.p) ? 'on' : ''}`}>
-                  {cur.has(a.p) && <Icon name="check" size={16} />}
-                </span>
-              }
-            />
-          ))}
+          {shown.map((a) => {
+            const per = usersOf(a.p);
+            const all = cur.has(a.p);
+            const multi = !!a.us?.length || per.length > 0;
+            const users = [...new Set([0, ...(a.us || []), ...per])].sort((x, y) => x - y);
+            return (
+              <div key={a.p} class="access-app">
+                <ListItem
+                  leading={<AppIcon p={a.p} />}
+                  title={labels[a.p] || a.p.split('.').slice(-1)[0] || a.p}
+                  subtitle={
+                    (a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`) +
+                    (multi ? (all ? ' · 所有用户' : per.length ? ` · ${per.map(userName).join('、')}` : '') : '')
+                  }
+                  onClick={() => toggle(a.p)}
+                  trailing={
+                    <span class={`checkbox ${all || per.length ? 'on' : ''}`} data-partial={!all && per.length ? '1' : undefined}>
+                      {all && <Icon name="check" size={16} />}
+                      {!all && per.length > 0 && <Icon name="remove" size={16} />}
+                    </span>
+                  }
+                />
+                {multi && (
+                  <div class="access-users" style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', padding: '0 16px 10px 72px' }}>
+                    {users.map((u) => (
+                      <button
+                        type="button"
+                        class={`chip ${all || per.includes(u) ? 'chip-primary' : ''}`}
+                        data-user={u}
+                        onClick={() => toggleUser(a, u)}
+                      >
+                        {userName(u)}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </Section>
       )}
       {dirty && (

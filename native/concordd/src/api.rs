@@ -728,6 +728,16 @@ fn apps(p: &Paths) -> String {
     let sys: std::collections::HashSet<String> =
         cat(&sp).lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).collect();
     let list = read_text(&p.pkg_list).unwrap_or_default();
+    // Android users besides the main one (work profile, app clones): the per-user selection
+    // (`user:package` entries) needs to know which of them have each app
+    let mut others: Vec<u32> = fs::read_dir(&p.user_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .filter(|u| *u != 0)
+        .collect();
+    others.sort_unstable();
     let mut items = Vec::new();
     let mut known = std::collections::HashSet::new();
     for l in list.lines() {
@@ -745,8 +755,12 @@ fn apps(p: &Paths) -> String {
             .filter(|l| !l.is_empty())
             .map(|l| format!(",\"n\":{}", json_str(&l)))
             .unwrap_or_default();
+        // other users that have it (`us`, only when there are any)
+        let us: Vec<String> =
+            others.iter().filter(|u| p.user_dir.join(u.to_string()).join(pk).is_dir()).map(|u| u.to_string()).collect();
+        let us = if us.is_empty() { String::new() } else { format!(",\"us\":[{}]", us.join(",")) };
         items.push(format!(
-            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}}}",
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}{us}}}",
             uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
             sys.contains(pk) as u8
         ));
