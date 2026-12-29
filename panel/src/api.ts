@@ -207,6 +207,13 @@ export interface Status {
   /** Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list and what the daemon's last pass saw and did;
    * absent from older modules */
   wifiDirect?: WifiDirectStatus;
+  /** EBPF_LOCAL_PLANE and, on cgroup, what the running core reported for its socket hooks
+   * (`active`, `off`, `failed: why`; "" when not known); absent from older modules */
+  localPlane?: LocalPlaneStatus;
+}
+export interface LocalPlaneStatus {
+  setting: 'tc' | 'cgroup' | string;
+  state: string;
 }
 export interface WifiDirectStatus {
   /** WIFI_DIRECT_SSIDS is not empty */

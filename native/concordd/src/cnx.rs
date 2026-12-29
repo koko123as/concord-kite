@@ -182,10 +182,63 @@ pub fn apply(cfg: &mut Map, mode: CnMode, ctx: &Ctx) -> (CnState, Plan) {
     (st, pl)
 }
 
+/// The exclude file's text for the covered rules a generation recorded (run/cn_direct.json's
+/// `uidRules`), resolved again with `ctx`: None when the status names no covered rule (nothing
+/// to keep fresh). Between generations an app may be reinstalled (a new appId) or installed for
+/// another user (a clone, the work profile): the rules stay what the generation proved, only
+/// their uids move.
+pub fn refreshed_text(status: &str, ctx: &Ctx) -> Option<String> {
+    let v = crate::json::parse(status.trim()).ok()?;
+    let rules: Vec<Rule> = v
+        .get("uidRules")
+        .and_then(Value::as_arr)?
+        .iter()
+        .filter_map(|r| r.get("rule").and_then(Value::as_str))
+        .map(Rule::parse)
+        .collect();
+    if rules.is_empty() {
+        return None;
+    }
+    Some(plan(&rules, ctx).file_text())
+}
+
+/// Re-resolve run/kited/cn_exclude_uids.txt now (the watch, when the device's apps changed):
+/// only while the file exists (direct-cn active); true when it was rewritten. The core follows
+/// the file by its mtime, so no reload is needed.
+pub fn refresh(p: &Paths, ctx: &Ctx) -> bool {
+    let xf = p.run.join("kited").join("cn_exclude_uids.txt");
+    if !xf.is_file() {
+        return false;
+    }
+    let st = crate::util::read_text(&p.run.join(crate::cngate::STATUS_FILE)).unwrap_or_default();
+    let Some(text) = refreshed_text(&st, ctx) else { return false };
+    if crate::util::read_text(&xf).as_deref() == Some(text.as_str()) {
+        return false;
+    }
+    crate::util::write_atomic(&xf, text.as_bytes(), 0o644).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cngate::GateReason;
+
+    #[test]
+    fn refreshed_text_follows_new_uids() {
+        let st = r#"{"enabled":true,"mode":"strict","active":true,"uidRules":[{"index":1,"rule":"PROCESS-NAME,com.arman.firefoxvpn,前置节点"}],"excludeUids":2}"#;
+        // reinstalled: a new appId, and a clone in user 10
+        let mut c = Ctx::default();
+        c.fixed.insert("com.arman.firefoxvpn".into(), vec![10300, 1010300]);
+        let t = refreshed_text(st, &c).unwrap();
+        assert!(t.ends_with("10300\n1010300\n"), "{t}");
+        assert!(!t.contains("10234"), "{t}");
+        // uninstalled: nothing left to exclude (the file stays, empty)
+        let t = refreshed_text(st, &Ctx::default()).unwrap();
+        assert_eq!(t.lines().filter(|l| !l.starts_with('#')).count(), 0, "{t}");
+        // no covered rule, or not a status: nothing to refresh
+        assert_eq!(refreshed_text(r#"{"enabled":true,"active":true}"#, &c), None);
+        assert_eq!(refreshed_text("", &c), None);
+    }
 
     fn rules(v: &[&str]) -> Vec<Rule> {
         v.iter().map(|s| Rule::parse(s)).collect()

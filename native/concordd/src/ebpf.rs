@@ -493,6 +493,15 @@ impl Eb {
             },
             run_dir: Some(self.krun()),
             pin_dir: self.p.kited_pin.clone(),
+            // the plane the core section asks for (`local-plane`, the same reading as
+            // core_section): cgroup makes the probe check the socket hooks where the core would
+            // attach them; settings.ini has no cgroup-path, so the core resolves it (None) too
+            local_plane: if local_plane(&self.local_plane()).is_some() {
+                concord_core_ebpf::LocalPlane::Cgroup
+            } else {
+                concord_core_ebpf::LocalPlane::Tc
+            },
+            cgroup_path: None,
             ..concord_core_ebpf::Config::default()
         }
     }
@@ -650,6 +659,35 @@ impl Eb {
             let failed = matches!(c, Core::Up(_)) && !c.running() && !c.last_error().is_empty();
             if c.running() || failed || t.elapsed() >= Duration::from_secs(secs) {
                 return c;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// After the core took a hot reload (PUT /configs 2xx): wait for the data plane to take the
+    /// new `ebpf:` section and say when it did not. Polls GET /ebpf until the generation moves on
+    /// and the data plane runs again (a restarting reload, CONCORD_EBPF_WAIT seconds at most) or a
+    /// new last_error shows up; an in-place reload keeps the generation, so that wait is short
+    /// (CONCORD_EBPF_RELOAD_WAIT seconds, 2 by default). None: nothing to report (also when the
+    /// core had no eBPF data plane before the reload).
+    pub fn after_reload(&self, before: &Core) -> Option<String> {
+        if !matches!(before, Core::Up(_)) {
+            return None;
+        }
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let (short, long) = (env("CONCORD_EBPF_RELOAD_WAIT", 2), env("CONCORD_EBPF_WAIT", 15));
+        let t = Instant::now();
+        loop {
+            let c = self.core();
+            let moved = generation(&c) != generation(before);
+            let e = c.last_error();
+            let fresh = !e.is_empty() && e != before.last_error();
+            let waited = t.elapsed();
+            if fresh
+                || (moved && (c.running() || !e.is_empty()))
+                || waited >= Duration::from_secs(if moved { long } else { short })
+            {
+                return reload_verdict(before, &c);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -1093,6 +1131,50 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+/// The status API's `localPlane`: the setting (EBPF_LOCAL_PLANE, tc / cgroup) and, on cgroup,
+/// what the running core reported for its socket hooks (GET /ebpf features.cgroup, which the
+/// daemon keeps in run/ebpf.features: `active`, `off`, `failed: why`; "" when not known yet or
+/// on tc).
+pub fn local_plane_status(p: &Paths, ini: &Ini) -> String {
+    let cg = local_plane(ini.raw("EBPF_LOCAL_PLANE").unwrap_or("tc")).is_some();
+    let state = if cg {
+        read_text(&p.run.join("ebpf.features"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("cgroup=").map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{{\"setting\":{},\"state\":{}}}",
+        crate::util::json_str(if cg { "cgroup" } else { "tc" }),
+        crate::util::json_str(&state)
+    )
+}
+
+fn generation(c: &Core) -> Option<String> {
+    c.status().and_then(|v| v.get("generation")).map(Value::js_string)
+}
+
+/// What a hot reload left the data plane with (`before`/`after`: GET /ebpf before the reload
+/// and once it settled): Some(error) when the core reports a new error, or its data plane is
+/// not running with an error after the reload. Only a data plane that answered before counts;
+/// an answer that is no status after it is not judged (no false alarm on a slow controller).
+pub fn reload_verdict(before: &Core, after: &Core) -> Option<String> {
+    if !matches!(before, Core::Up(_)) || !matches!(after, Core::Up(_)) {
+        return None;
+    }
+    let e = after.last_error();
+    if e.is_empty() {
+        return None;
+    }
+    if e != before.last_error() || !after.running() {
+        return Some(e);
+    }
+    None
+}
+
 /// settings.ini EBPF_LOCAL_PLANE as the `ebpf:` section's `local-plane`: Some("cgroup") for the
 /// experimental cgroup socket plane, None for `tc` (the default, the key is left out) and
 /// anything else (settings.def only allows tc / cgroup).
@@ -1117,6 +1199,65 @@ mod tests {
     }
 
     use super::*;
+
+    fn eb_with(name: &str, ini: &str) -> Eb {
+        let d = std::env::temp_dir().join(format!("concordd-eb-{name}-{}", std::process::id()));
+        let run = d.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(d.join("settings.ini"), ini).unwrap();
+        Eb::new(&Paths { dir: d, run, ..Paths::from_env() })
+    }
+
+    #[test]
+    fn local_plane_status_reads_the_cgroup_feature() {
+        let d = std::env::temp_dir().join(format!("concordd-lps-{}", std::process::id()));
+        let run = d.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let p = Paths { dir: d.clone(), run: run.clone(), ..Paths::from_env() };
+        let tc = Ini::parse("EBPF_LOCAL_PLANE=tc\n");
+        let cg = Ini::parse("EBPF_LOCAL_PLANE=cgroup\n");
+        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":""}"#);
+        std::fs::write(run.join("ebpf.features"), "v6=active\ncgroup=failed: attach connect4: EPERM\n").unwrap();
+        assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":"failed: attach connect4: EPERM"}"#);
+        // tc: a cgroup line left from before the switch is not shown
+        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reload_verdict_reports_data_plane_errors() {
+        let ok = up(r#"{"running":true,"generation":1}"#);
+        // the core has no eBPF data plane: nothing to judge
+        assert_eq!(reload_verdict(&Core::NoHooks, &up(r#"{"running":false,"last_error":"x"}"#)), None);
+        assert_eq!(reload_verdict(&ok, &Core::Down), None);
+        // took it: still running, no error
+        assert_eq!(reload_verdict(&ok, &up(r#"{"running":true,"generation":2}"#)), None);
+        // a restarting reload that failed: down with the error
+        let failed = up(r#"{"running":false,"generation":2,"last_error":"cgroup v2 needs Linux 5.7"}"#);
+        assert_eq!(reload_verdict(&ok, &failed).as_deref(), Some("cgroup v2 needs Linux 5.7"));
+        // an in-place reload that kept the previous tables but reported a new error
+        let kept = up(r#"{"running":true,"generation":1,"last_error":"reload: direct tables"}"#);
+        assert_eq!(reload_verdict(&ok, &kept).as_deref(), Some("reload: direct tables"));
+        // the same old error on a running data plane is not this reload's
+        assert_eq!(reload_verdict(&kept, &kept), None);
+        // still down with the old error: the reload did not bring it back
+        let down = up(r#"{"running":false,"generation":3,"last_error":"e"}"#);
+        assert_eq!(reload_verdict(&down, &down).as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn probe_config_follows_local_plane() {
+        use concord_core_ebpf::LocalPlane;
+        let cg = eb_with("cg", "EBPF_LOCAL_PLANE=cgroup\n").probe_config();
+        assert_eq!((cg.local_plane, cg.cgroup_path.clone()), (LocalPlane::Cgroup, None));
+        let sp = eb_with("sp", "EBPF_LOCAL_PLANE=\"cgroup\"\n").probe_config();
+        assert_eq!(sp.local_plane, LocalPlane::Cgroup);
+        let tc = eb_with("tc", "EBPF_LOCAL_PLANE=tc\n").probe_config();
+        assert_eq!((tc.local_plane, tc.cgroup_path), (LocalPlane::Tc, None));
+        let bad = eb_with("bad", "EBPF_LOCAL_PLANE=iptables\n").probe_config();
+        assert_eq!(bad.local_plane, LocalPlane::Tc);
+    }
 
     fn up(body: &str) -> Core {
         Core::from_answer(Some((200, body.to_string())))

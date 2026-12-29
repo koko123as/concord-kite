@@ -568,6 +568,8 @@ impl<'a> Svc<'a> {
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
@@ -576,6 +578,9 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 self.save_rev(&self.genf(), "apply");
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused("profile applied (hot reload)", &e);
+                }
                 self.log("profile applied (hot reload)");
                 self.say(&format!("OK 已热重载{w}"));
                 0
@@ -592,7 +597,7 @@ impl<'a> Svc<'a> {
                     self.log(&format!("core rejected the profile ({msg}), retrying with the built-in DNS"));
                     self.no_sub_dns = true;
                     let outer = self.cap.replace(Vec::new());
-                    self.apply();
+                    let rc = self.apply();
                     let lines = std::mem::replace(&mut self.cap, outer).unwrap_or_default();
                     for l in lines {
                         let l = match l.strip_prefix("OK ") {
@@ -601,15 +606,32 @@ impl<'a> Svc<'a> {
                         };
                         self.say(&l);
                     }
-                    // (the exit status of the old `apply | sed` pipeline)
-                    return 0;
+                    // the second try's status (the old `apply | sed` pipeline always gave 0,
+                    // which told a caller "applied" when the built-in DNS was rejected too)
+                    return rc;
                 }
                 let _ = fs::write(self.errf(), format!("{msg}\n"));
                 self.log(&format!("core rejected the profile, kept the running one: {msg}"));
                 self.say(&format!("REJECTED {msg}"));
                 2
             }
+            Some((code, body)) if code != 401 => {
+                // the controller answered but did not take it (404, 5xx ...): a restart would
+                // start the core on a profile nobody checked; keep the running one
+                let body = body.trim_end_matches('\n').to_string();
+                let mut msg = redact(&message_of(&body), &self.tok);
+                if msg.is_empty() {
+                    msg = redact(&body, &self.tok).chars().take(300).collect();
+                }
+                let _ = fs::remove_file(&next);
+                let line = if msg.is_empty() { format!("HTTP {code}") } else { format!("HTTP {code} {msg}") };
+                let _ = fs::write(self.errf(), format!("{line}\n"));
+                self.log(&format!("controller did not take the profile ({line}), kept the running one"));
+                self.say(&format!("REJECTED {line}"));
+                2
+            }
             other => {
+                // no answer, or 401 (the token the core has is not ours): restart it
                 let code = other.map(|(c, _)| c.to_string()).unwrap_or_else(|| "no answer".into());
                 self.log(&format!("controller did not take the profile ({code}), restarting the core"));
                 let _ = fs::rename(&next, self.genf());
@@ -628,6 +650,17 @@ impl<'a> Svc<'a> {
         }
     }
 
+    /// The core took the profile (its routing is in effect, so nothing is rolled back) but its
+    /// eBPF data plane reported an error for the new `ebpf:` section: no "已热重载", the error in
+    /// run/last_error and the log, exit 1.
+    fn data_plane_refused(&mut self, what: &str, e: &str) -> i32 {
+        let e = redact(e, &self.tok);
+        let _ = fs::write(self.errf(), format!("eBPF 数据面：{e}\n"));
+        self.log(&format!("{what}, but the eBPF data plane reported: {e}"));
+        self.say(&format!("ERROR 核心已接受配置，但 eBPF 数据面没有接受：{e}"));
+        1
+    }
+
     fn rollback(&mut self, ts: &str) -> i32 {
         if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
             self.say("ERROR bad revision");
@@ -644,6 +677,8 @@ impl<'a> Svc<'a> {
         }
         let next = self.run().join("profile.next.yaml");
         copy600(&rev, &next);
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
                 crate::wifidirect::mark_reload(self.p);
@@ -651,6 +686,9 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 let _ = fs::write(self.run().join("rev.cur"), format!("{ts}\n"));
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused(&format!("rolled back to revision {ts}"), &e);
+                }
                 self.log(&format!("rolled back to revision {ts}"));
                 let when = ts.parse::<i64>().ok().map(|t| strftime(t, "%m-%d %H:%M")).unwrap_or_else(|| ts.to_string());
                 self.say(&format!("OK 已回滚到 {when}（下次应用或重启核心时会重新生成）"));
@@ -670,9 +708,14 @@ impl<'a> Svc<'a> {
             return 0;
         }
         let gen = self.genf();
+        let eb = crate::ebpf::Eb::new(self.p);
+        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
                 crate::wifidirect::mark_reload(self.p);
+                if let Some(e) = eb.after_reload(&before) {
+                    return self.data_plane_refused("profile reloaded", &e);
+                }
                 self.say("OK");
                 0
             }
@@ -993,14 +1036,14 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
     run_limited(c, stdin, Duration::from_secs(secs))
 }
 
-/// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
-/// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
 /// The body of `PUT /configs` for a profile file: `{"path":"..."}` with the path JSON-escaped
 /// (a CONCORD_DIR with a quote or backslash broke the request before)
 fn reload_body(p: &Path) -> String {
     format!("{{\"path\":{}}}", crate::util::json_str(&p.display().to_string()))
 }
 
+/// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
+/// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
 pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Duration) -> Option<(u16, String)> {
     let deadline = Instant::now() + max;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

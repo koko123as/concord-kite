@@ -8,6 +8,8 @@
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
+#!          | fake6 (an IPv6 address for fake IPv6) | ssids (Wi-Fi names, space separated)
+#!   packages: `包名` (every Android user) or `用户ID:包名` (one user, e.g. 10:com.a), space separated
 #!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF helper rules)
 #!          regen (re-generate and apply the profile: every key the core's ebpf: section is made
 #!          from has it, so the core reloads its data plane) upd (re-plan auto updates)

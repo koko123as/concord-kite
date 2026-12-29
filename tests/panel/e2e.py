@@ -468,6 +468,13 @@ def main():
         check(page.locator("text=全局模式下国内 IP 仍直连").count() > 0, "cn-direct: loose says global mode still sends CN IPs direct")
         check(page.locator(".row", has_text="被覆盖的规则（1）").locator("text=/DOMAIN-SUFFIX,google.com,PROXY/").count() > 0, "cn-direct: loose lists the overridden rule (status cnDirect warnings)")
         shot("15d-network-cn-loose")
+        # the title counts rules, not lines: the mode note is no rule, 「另有 K 条」 adds K (P3)
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心", "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "第 3 条规则「DOMAIN-SUFFIX,youtube.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连", "另有 3 条规则同样对国内 IP 不再生效"]}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="被覆盖的规则（5）").count() > 0, 10), "cn-direct: loose counts the overridden rules, not the warning lines")
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": ["配置是 global 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心"]}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="注意事项（1）").count() > 0, 10), "cn-direct: loose notes without rules are not counted as rules")
         cn_pick("关闭", "0")
         check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
         check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")

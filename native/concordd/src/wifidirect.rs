@@ -49,6 +49,15 @@ fn poll() -> Duration {
     Duration::from_millis(ms)
 }
 
+/// How long the phone must stay off the Wi-Fi before the old mode is put back / a manual choice
+/// is dropped (debounce for roaming, a reconnect, a moment on mobile data):
+/// CONCORD_WIFI_LEAVE_MS, else 10 s, at most one Wi-Fi poll interval.
+fn leave_hold() -> u64 {
+    let ms = std::env::var("CONCORD_WIFI_LEAVE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let ms = ms.unwrap_or_else(|| 10_000.min(poll().as_millis() as u64));
+    ms.div_ceil(1000)
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -275,6 +284,8 @@ pub struct State {
     pub last: String,
     pub last_at: u64,
     pub error: String,
+    /// unix seconds of the first reading off the Wi-Fi (0: on it); see `leave_hold`
+    pub left_since: u64,
 }
 
 impl State {
@@ -304,6 +315,7 @@ impl State {
             last: s("last"),
             last_at: n("lastAt"),
             error: s("error"),
+            left_since: n("leftSince"),
         }
     }
     pub fn to_json(&self) -> String {
@@ -324,6 +336,9 @@ impl State {
         m.insert("last", Value::str(&self.last));
         m.insert("lastAt", Value::Num(self.last_at as f64));
         m.insert("error", Value::str(&self.error));
+        if self.left_since != 0 {
+            m.insert("leftSince", Value::Num(self.left_since as f64));
+        }
         json::compact(&Value::Obj(m))
     }
     fn seen(&self) -> Seen {
@@ -366,10 +381,40 @@ pub fn decide_on(
     stamp: &str,
     moved: bool,
 ) -> (Option<String>, State) {
+    decide_at(st, list, seen, mode, stamp, moved, 0, 0)
+}
+
+/// `decide_on` with a debounce: leaving the Wi-Fi (the automatic direct mode put back, a manual
+/// choice dropped) only counts once the phone has been off it for `hold` seconds since the first
+/// such reading (`now`: unix seconds). A short drop (roaming, reconnecting, a moment on mobile
+/// data) keeps the state; back on the Wi-Fi the count starts over. Taking a Wi-Fi off the list
+/// is not debounced.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_at(
+    st: &State,
+    list: &[String],
+    seen: &Seen,
+    mode: &str,
+    stamp: &str,
+    moved: bool,
+    now: u64,
+    hold: u64,
+) -> (Option<String>, State) {
     let mut n = st.clone();
     n.set_seen(seen);
     let unreadable = seen.wifi && seen.ssid.is_none();
     let here = seen.ssid.as_deref().filter(|s| seen.wifi && list.iter().any(|x| x == s));
+    let listed = list.iter().any(|x| *x == st.ssid_for);
+    // off the Wi-Fi long enough to count (sets / keeps the start of the count in `n`)
+    let gone = |n: &mut State| -> bool {
+        if !listed || hold == 0 {
+            return true;
+        }
+        if n.left_since == 0 {
+            n.left_since = now;
+        }
+        now.saturating_sub(n.left_since) >= hold
+    };
     if n.active {
         if !is_direct(mode) {
             if stamp != st.stamp {
@@ -385,19 +430,27 @@ pub fn decide_on(
                 }
                 n.prev_mode.clear();
                 n.ssid_for.clear();
+                n.left_since = 0;
                 return (None, n);
             }
             // someone chose this mode: theirs until the phone leaves the Wi-Fi
             n.active = false;
             n.manual = true;
             n.prev_mode.clear();
+            n.left_since = 0;
             return (None, n);
         }
         if here.is_some() || (unreadable && !list.is_empty() && !moved) {
             // still there (or cannot tell on the same network: keep it as it is)
+            n.left_since = 0;
+            return (None, n);
+        }
+        if !gone(&mut n) {
+            // off it only for a moment so far
             return (None, n);
         }
         // left the Wi-Fi (or the list no longer has it): put the old mode back
+        n.left_since = 0;
         let back = if n.prev_mode.trim().is_empty() { "rule".to_string() } else { n.prev_mode.clone() };
         n.active = false;
         n.prev_mode.clear();
@@ -410,10 +463,15 @@ pub fn decide_on(
             return (None, n);
         }
         if here != Some(n.ssid_for.as_str()) {
+            if !gone(&mut n) {
+                return (None, n);
+            }
             // left the Wi-Fi the manual choice was made on: automatic again (nothing restored)
+            n.left_since = 0;
             n.manual = false;
             n.ssid_for.clear();
         } else {
+            n.left_since = 0;
             return (None, n);
         }
     }
@@ -497,7 +555,7 @@ pub fn tick(p: &Paths, core: &Core) {
     let seen = if fresh { observe(&net) } else { st.seen() };
     let stp = stamp(p);
     let moved = ifaces_moved(&st.net, &net);
-    let (set, mut n) = decide_on(&st, &list, &seen, &mode, &stp, moved);
+    let (set, mut n) = decide_at(&st, &list, &seen, &mode, &stp, moved, t, leave_hold());
     n.net = net;
     n.list = want;
     if fresh {
@@ -747,6 +805,64 @@ mod tests {
     }
     fn mobile() -> Seen {
         Seen::default()
+    }
+
+    #[test]
+    fn short_drop_keeps_the_direct_mode() {
+        let list = l(&["Home"]);
+        let (set, st) = decide_at(&State::default(), &list, &on("Home"), "rule", "s1", false, 100, 10);
+        assert_eq!(set.as_deref(), Some("direct"));
+        // a moment on mobile data: kept, the count starts
+        let (set, st) = decide_at(&st, &list, &mobile(), "direct", "s1", true, 103, 10);
+        assert_eq!(set, None);
+        assert!(st.active && st.left_since == 103, "{st:?}");
+        // back on the Wi-Fi before the hold: still direct, count reset
+        let (set, st) = decide_at(&st, &list, &on("Home"), "direct", "s1", true, 108, 10);
+        assert_eq!(set, None);
+        assert!(st.active && st.left_since == 0, "{st:?}");
+        // off it for the whole hold: the old mode is put back
+        let (set, st) = decide_at(&st, &list, &mobile(), "direct", "s1", true, 120, 10);
+        assert_eq!(set, None);
+        let (set, st) = decide_at(&st, &list, &mobile(), "direct", "s1", false, 125, 10);
+        assert_eq!(set, None);
+        let (set, st) = decide_at(&st, &list, &mobile(), "direct", "s1", false, 130, 10);
+        assert_eq!(set.as_deref(), Some("rule"));
+        assert!(!st.active && st.left_since == 0, "{st:?}");
+        // the state file keeps the count only while it runs
+        assert!(!st.to_json().contains("leftSince"));
+    }
+
+    #[test]
+    fn short_drop_keeps_a_manual_choice() {
+        let list = l(&["Home"]);
+        let (_, st) = decide_at(&State::default(), &list, &on("Home"), "rule", "s1", false, 100, 10);
+        // the user picks global on the panel: manual
+        let (set, st) = decide_at(&st, &list, &on("Home"), "global", "s1", false, 101, 10);
+        assert!(set.is_none() && st.manual);
+        // a reconnect: still manual, and not switched back to direct when it is back
+        let (_, st) = decide_at(&st, &list, &mobile(), "global", "s1", true, 102, 10);
+        assert!(st.manual, "{st:?}");
+        let (set, st) = decide_at(&st, &list, &on("Home"), "global", "s1", true, 104, 10);
+        assert!(set.is_none() && st.manual && st.left_since == 0, "{st:?}");
+        // really gone: automatic again
+        let (_, st) = decide_at(&st, &list, &mobile(), "global", "s1", true, 110, 10);
+        let (_, st) = decide_at(&st, &list, &mobile(), "global", "s1", false, 121, 10);
+        assert!(!st.manual, "{st:?}");
+    }
+
+    #[test]
+    fn taking_the_wifi_off_the_list_is_not_debounced() {
+        let (_, st) = decide_at(&State::default(), &l(&["Home"]), &on("Home"), "rule", "s1", false, 100, 10);
+        let (set, st) = decide_at(&st, &l(&["Office"]), &on("Home"), "direct", "s1", false, 101, 10);
+        assert_eq!(set.as_deref(), Some("rule"));
+        assert!(!st.active);
+        // the state file round-trips the count
+        let mut c = State { left_since: 77, ..State::default() };
+        c.active = true;
+        let f = std::env::temp_dir().join(format!("concordd-wd-left-{}", std::process::id()));
+        std::fs::write(&f, c.to_json()).unwrap();
+        assert_eq!(State::load(&f).left_since, 77);
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
