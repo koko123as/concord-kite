@@ -455,3 +455,7 @@ fn rollback(tracker: ProcessTracker, startup: io::Error) -> (Option<ProcessTrack
     }
     (None, join([Some(startup), close]).expect("non-empty"))
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[path = "process_tracker_integration_tests.rs"]
+mod integration_tests;
