@@ -242,3 +242,7 @@ impl SelfBypassMode {
 pub mod cgroup_mark;
 #[cfg(test)]
 mod cgroup_mark_tests;
+pub mod error;
+pub mod selection;
+#[cfg(test)]
+mod selection_tests;
