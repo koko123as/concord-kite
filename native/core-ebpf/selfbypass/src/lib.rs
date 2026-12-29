@@ -196,3 +196,43 @@ impl<R: SocketRegistry> SelfBypassHook<R> {
 
 #[cfg(test)]
 mod tests;
+
+/// sing-ebpf `SelfBypassMode` (the historical composite summary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfBypassMode {
+    Userspace,
+    CgroupSocket,
+    CgroupSocketAddrRelease,
+    UserspaceRelease,
+    CgroupSocketAddr,
+    DirectTgid,
+}
+
+impl SelfBypassMode {
+    /// self_bypass.go::SelfBypassMode.String
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CgroupSocket => "cgroup_socket_cookie",
+            Self::CgroupSocketAddr => "cgroup_socket_addr",
+            Self::CgroupSocketAddrRelease => "cgroup_socket_addr_release",
+            Self::UserspaceRelease => "userspace_socket_cookie_release",
+            Self::DirectTgid => "direct_tgid",
+            Self::Userspace => "userspace_socket_cookie",
+        }
+    }
+    /// self_bypass.go::SelfBypassMode.CleanupMode
+    pub fn cleanup_mode(self) -> &'static str {
+        match self {
+            Self::CgroupSocket | Self::CgroupSocketAddrRelease => "socket_release",
+            Self::DirectTgid => "none",
+            _ => "userspace_unregister",
+        }
+    }
+    /// self_bypass.go::SelfBypass.CgroupAttached
+    pub fn cgroup_attached(self) -> bool {
+        matches!(
+            self,
+            Self::CgroupSocket | Self::CgroupSocketAddr | Self::CgroupSocketAddrRelease | Self::DirectTgid
+        )
+    }
+}

@@ -92,3 +92,20 @@ fn hook_roundtrip() {
     assert_eq!(t, SocketToken(0));
     assert!(set.lock().unwrap().contains(&1008));
 }
+
+#[test]
+fn self_bypass_modes() {
+    use SelfBypassMode::*;
+    for (m, name, cleanup, cg) in [
+        (Userspace, "userspace_socket_cookie", "userspace_unregister", false),
+        (CgroupSocket, "cgroup_socket_cookie", "socket_release", true),
+        (CgroupSocketAddr, "cgroup_socket_addr", "userspace_unregister", true),
+        (CgroupSocketAddrRelease, "cgroup_socket_addr_release", "socket_release", true),
+        (UserspaceRelease, "userspace_socket_cookie_release", "userspace_unregister", false),
+        (DirectTgid, "direct_tgid", "none", true),
+    ] {
+        assert_eq!(m.as_str(), name);
+        assert_eq!(m.cleanup_mode(), cleanup);
+        assert_eq!(m.cgroup_attached(), cg);
+    }
+}
