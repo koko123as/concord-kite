@@ -493,6 +493,15 @@ impl Eb {
             },
             run_dir: Some(self.krun()),
             pin_dir: self.p.kited_pin.clone(),
+            // the plane the core section asks for (`local-plane`, the same reading as
+            // core_section): cgroup makes the probe check the socket hooks where the core would
+            // attach them; settings.ini has no cgroup-path, so the core resolves it (None) too
+            local_plane: if local_plane(&self.local_plane()).is_some() {
+                concord_core_ebpf::LocalPlane::Cgroup
+            } else {
+                concord_core_ebpf::LocalPlane::Tc
+            },
+            cgroup_path: None,
             ..concord_core_ebpf::Config::default()
         }
     }
@@ -1117,6 +1126,27 @@ mod tests {
     }
 
     use super::*;
+
+    fn eb_with(name: &str, ini: &str) -> Eb {
+        let d = std::env::temp_dir().join(format!("concordd-eb-{name}-{}", std::process::id()));
+        let run = d.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(d.join("settings.ini"), ini).unwrap();
+        Eb::new(&Paths { dir: d, run, ..Paths::from_env() })
+    }
+
+    #[test]
+    fn probe_config_follows_local_plane() {
+        use concord_core_ebpf::LocalPlane;
+        let cg = eb_with("cg", "EBPF_LOCAL_PLANE=cgroup\n").probe_config();
+        assert_eq!((cg.local_plane, cg.cgroup_path.clone()), (LocalPlane::Cgroup, None));
+        let sp = eb_with("sp", "EBPF_LOCAL_PLANE=\"cgroup\"\n").probe_config();
+        assert_eq!(sp.local_plane, LocalPlane::Cgroup);
+        let tc = eb_with("tc", "EBPF_LOCAL_PLANE=tc\n").probe_config();
+        assert_eq!((tc.local_plane, tc.cgroup_path), (LocalPlane::Tc, None));
+        let bad = eb_with("bad", "EBPF_LOCAL_PLANE=iptables\n").probe_config();
+        assert_eq!(bad.local_plane, LocalPlane::Tc);
+    }
 
     fn up(body: &str) -> Core {
         Core::from_answer(Some((200, body.to_string())))
