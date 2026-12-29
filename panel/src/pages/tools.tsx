@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { getJson, getText, post, postText, setToken, type CnDirectStatus, type EbpfProbe, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
+import { getEbpf } from '../clash';
 import { refreshStatus, useMode, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -221,6 +222,34 @@ function overriddenTitle(warnings: string[]): string {
   return n > 0 ? `被覆盖的规则（${n}）` : `注意事项（${warnings.length}）`;
 }
 
+/** Whether the running core applies direct-cn now (GET /ebpf config.direct-cn), read while `on`
+ *  (strict mode, core in global mode); null when unknown (not asked, older core, request failed).
+ *  Read once more after a moment: PATCH /configs reloads the core's data plane asynchronously. */
+function useCoreDirectCn(on: boolean): boolean | null {
+  const [v, setV] = useState<boolean | null>(null);
+  useEffect(() => {
+    setV(null);
+    if (!on) return;
+    let live = true;
+    const read = () =>
+      getEbpf()
+        .then((e) => {
+          const d = e?.config?.['direct-cn'];
+          if (live) setV(typeof d === 'boolean' ? d : null);
+        })
+        .catch(() => {
+          if (live) setV(null);
+        });
+    read();
+    const t = setTimeout(read, 2500);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [on]);
+  return v;
+}
+
 function CnDirectSection() {
   const { get, save, s } = useSettings();
   const saving = usePending().includes('正在保存设置');
@@ -237,8 +266,10 @@ function CnDirectSection() {
   const running = useRunning();
   const { mode: coreMode } = useMode();
   // strict mode is decided at generation for rule mode; a mode switched at run time (panel, other
-  // clients, Wi-Fi auto direct) does not regenerate, so CN IPs stay direct in global mode
-  const strictGlobal = running && c && cnMode(c) === 'strict' && c.active && coreMode === 'global';
+  // clients) does not regenerate, but the section carries direct-cn-modes: [rule, direct] and the
+  // core turns direct-cn off in global mode (F3-1); GET /ebpf says what the core actually applied
+  const strictGlobal = !!(running && c && cnMode(c) === 'strict' && c.active && coreMode === 'global');
+  const coreCn = useCoreDirectCn(strictGlobal);
   const uidRules = c && c.active ? (c.uidRules ?? []) : [];
   return (
     <Section
@@ -252,7 +283,8 @@ function CnDirectSection() {
     >
       <ListItem title="国内 IP 直连" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving} onClick={pick} />
       <ListItem title="状态" subtitle={cnDirectText(v, c)} />
-      {strictGlobal && <ListItem icon="close" title="当前是全局模式" subtitle="严格档按规则模式生成：运行中切到全局后，国内 IP 仍在 eBPF 层直连，与核心的模式不一致。要国内 IP 也走代理，请切回规则模式或关闭国内直连。" />}
+      {strictGlobal && coreCn === true && <ListItem icon="close" title="当前是全局模式" subtitle="核心仍在 eBPF 层直连国内 IP（GET /ebpf：direct-cn 开），与全局模式不一致，可能是核心还没重载完或核心版本过旧。要国内 IP 也走代理，请关闭国内直连。" />}
+      {strictGlobal && coreCn !== true && <ListItem title="当前是全局模式" subtitle={`${coreCn === false ? '核心已暂停国内直连' : '严格档在全局模式下由核心暂停国内直连'}，国内 IP 也走核心；切回规则模式后自动恢复。`} />}
       {uidRules.length > 0 && <ListItem title={`按应用交给核心的规则（${uidRules.length} 条，${c?.excludeUids ?? 0} 个 uid）`} subtitle={<>{uidRules.map((r) => <div key={r.index} class="cn-warning">{`第 ${r.index} 条「${r.rule}」`}</div>)}</>} />}
       {loose && <ListItem title="全局模式" subtitle="全局模式下国内 IP 仍直连（eBPF 层先放行，核心的模式管不到）" />}
       {loose && warnings.length > 0 && <ListItem title={overriddenTitle(warnings)} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}

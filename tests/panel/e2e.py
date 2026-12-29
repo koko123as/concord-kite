@@ -482,6 +482,26 @@ def main():
         with open(cn_file, "w") as f:
             json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": [], "uidRules": [{"index": 1, "rule": "PROCESS-NAME,com.example.vpn,前置节点"}], "excludeUids": 2}, f, ensure_ascii=False)
         check(wait_for(lambda: page.locator(".row", has_text="按应用交给核心的规则（1 条，2 个 uid）").locator("text=/com.example.vpn/").count() > 0, 10), "cn-direct: uid-covered process rules listed (status cnDirect uidRules)")
+        # strict mode and a core switched to global at run time (F3-1): the core pauses CN direct
+        # (direct-cn-modes: [rule, direct]); the mock has no GET /ebpf, so the panel says what the
+        # core does in global mode without claiming the state it read
+        check(page.locator(".row", has_text="当前是全局模式").count() == 0, "cn-direct: no global-mode note in rule mode (strict)")
+        def patches(mode):
+            return sum(1 for l in read(CTL_CALLS).splitlines() if '"PATCH"' in l and f'"mode":"{mode}"' in l.replace(" ", ""))
+        tab("仪表盘")
+        n_global = patches("global")
+        page.locator(".seg", has_text="全局").click()
+        check(wait_for(lambda: patches("global") > n_global), "cn-direct: core switched to global")
+        open_tool("网络")
+        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").locator("text=/切回规则模式后自动恢复/").count() > 0, 10), "cn-direct: strict + global says the core pauses CN direct until rule mode")
+        check(page.locator("text=/国内 IP 仍在 eBPF 层直连/").count() == 0, "cn-direct: strict + global no longer claims CN IPs stay direct")
+        check(wait_for(lambda: ctl(lambda c: c.get("m") == "GET" and c.get("p") == "/ebpf"), 10), "cn-direct: strict + global reads the core's GET /ebpf")
+        tab("仪表盘")
+        n_rule = patches("rule")
+        page.locator(".seg", has_text="规则").click()
+        check(wait_for(lambda: patches("rule") > n_rule), "cn-direct: core back to rule")
+        open_tool("网络")
+        check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").count() == 0, 10), "cn-direct: global-mode note gone back in rule mode")
         # EBPF_LOCAL_PLANE: the choice is on 网络 (tc by default)
         check(row("本机接管方式").count() > 0 and ini("EBPF_LOCAL_PLANE") == "tc", "local-plane: choice on 网络, tc by default")
         # Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list (saved without regenerating anything, the
