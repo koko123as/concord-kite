@@ -47,7 +47,12 @@ pub fn routes_leave_via(routes: &[ResolvedRoute], link_index: u32) -> bool {
 }
 
 /// sing-box `fakeip_icmp_route.go::warnIfLocalFakeIPICMPIPv6Unroutable`: the WARN line, if any.
-pub fn local_ipv6_route_warning(local_interface: &str, fakeip_v6: &Prefix, lookup: &RouteLookup, link_index: u32) -> Option<String> {
+pub fn local_ipv6_route_warning(
+    local_interface: &str,
+    fakeip_v6: &Prefix,
+    lookup: &RouteLookup,
+    link_index: u32,
+) -> Option<String> {
     match lookup {
         RouteLookup::Failed(err) => Some(format!(
             "inspect local IPv6 route for fakeip-icmp on interface {local_interface}: resolve IPv6 route to {}: {err}",
@@ -73,7 +78,10 @@ mod tests {
         assert!(!local_ipv6_route_check_needed("wlan0", false, true, Some(f6)));
         assert!(!local_ipv6_route_check_needed("wlan0", true, true, None));
         assert_eq!(route_probe_address(&f6).to_string(), "fc00::");
-        let routes = vec![ResolvedRoute { link_index: 3, multipath: vec![] }, ResolvedRoute { link_index: 0, multipath: vec![5, 7] }];
+        let routes = vec![
+            ResolvedRoute { link_index: 3, multipath: vec![] },
+            ResolvedRoute { link_index: 0, multipath: vec![5, 7] },
+        ];
         assert!(routes_leave_via(&routes, 3) && routes_leave_via(&routes, 7) && !routes_leave_via(&routes, 4));
         assert_eq!(local_ipv6_route_warning("wlan0", &f6, &RouteLookup::Routes(routes.clone()), 7), None);
         let w = local_ipv6_route_warning("wlan0", &f6, &RouteLookup::Unreachable, 7).unwrap();
@@ -83,5 +91,26 @@ mod tests {
             local_ipv6_route_warning("wlan0", &f6, &RouteLookup::Failed("EPERM".into()), 4).unwrap(),
             "inspect local IPv6 route for fakeip-icmp on interface wlan0: resolve IPv6 route to fc00::: EPERM"
         );
+    }
+
+    // sing-box protocol/ebpf/fakeip_icmp_route_test.go::TestInterfaceRoutesIPv6Prefix, the decision over
+    // what RTM_GETROUTE returned (the netns/veth setup is the runtime's): unreachable and unrelated or
+    // wrong-interface routes are not routable, a matching or default route through the link is.
+    #[test]
+    fn test_interface_routes_ipv6_prefix() {
+        let f6 = Prefix::must("fc00::/18");
+        let (self_link, peer) = (4, 5);
+        // only link-local: the kernel reports no route
+        let lookup = RouteLookup::Unreachable;
+        assert!(local_ipv6_route_warning("sbicmprt0", &f6, &lookup, self_link).is_some());
+        // route through the peer
+        let wrong = RouteLookup::Routes(vec![ResolvedRoute { link_index: peer, multipath: vec![] }]);
+        assert!(local_ipv6_route_warning("sbicmprt0", &f6, &wrong, self_link).is_some());
+        // matching FakeIP route or default route through the link
+        let ok = RouteLookup::Routes(vec![ResolvedRoute { link_index: self_link, multipath: vec![] }]);
+        assert_eq!(local_ipv6_route_warning("sbicmprt0", &f6, &ok, self_link), None);
+        // multipath next hop through the link
+        let mp = RouteLookup::Routes(vec![ResolvedRoute { link_index: 0, multipath: vec![peer, self_link] }]);
+        assert_eq!(local_ipv6_route_warning("sbicmprt0", &f6, &mp, self_link), None);
     }
 }

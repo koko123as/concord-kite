@@ -640,4 +640,190 @@ mod tests {
         assert_eq!(policy_backend_names(false, true, true), vec!["TC", "cgroup"]);
         assert_eq!(policy_backend_names(true, false, true), vec!["packet_rewrite"]);
     }
+
+    fn pass(s: &str) -> CidrDecision {
+        CidrDecision::new(Prefix::must(s), Decision::PASS)
+    }
+
+    /// A backend that records every apply in a shared log (`name` alone) and fails the listed calls.
+    struct Logged<'a> {
+        name: &'static str,
+        fail: Vec<usize>,
+        calls: usize,
+        log: &'a std::cell::RefCell<Vec<&'static str>>,
+    }
+    impl<'a> Logged<'a> {
+        fn new(name: &'static str, fail: &[usize], log: &'a std::cell::RefCell<Vec<&'static str>>) -> Self {
+            Logged { name, fail: fail.to_vec(), calls: 0, log }
+        }
+    }
+    impl PolicyBackend for Logged<'_> {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn apply(&mut self, _policy: &[CidrDecision]) -> std::result::Result<(), String> {
+            self.calls += 1;
+            self.log.borrow_mut().push(self.name);
+            if self.fail.contains(&self.calls) {
+                return Err(format!("{} failed", self.name));
+            }
+            Ok(())
+        }
+    }
+
+    /// State with a confirmed `previous` policy at version 5 and every named backend at 5.
+    fn state_at_5(previous: &[CidrDecision], backends: &[&str]) -> BypassRuleSetState {
+        BypassRuleSetState {
+            policy: previous.to_vec(),
+            policy_version: 5,
+            expected_policy: previous.to_vec(),
+            expected_version: 5,
+            inconsistent: false,
+            backends: backends.iter().map(|b| (b.to_string(), BackendVersion { version: 5, known: true })).collect(),
+        }
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestRevertBypassCIDRBackendsRevertsMostRecentFirst
+    #[test]
+    fn test_revert_bypass_cidr_backends_reverts_most_recent_first() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let (mut tc, mut cg, mut sh) =
+            (Logged::new("TC", &[], &log), Logged::new("cgroup", &[], &log), Logged::new("shared", &[], &log));
+        let mut last = Logged::new("last", &[1], &log);
+        let mut st = BypassRuleSetState::default();
+        let mut warned = 0;
+        let e = apply_rule_set_policy_to_backends(
+            &mut st,
+            "local.bypass-rule-set",
+            &[pass("10.0.0.0/8")],
+            &mut [&mut tc, &mut cg, &mut sh, &mut last],
+            |_| warned += 1,
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "last failed");
+        assert_eq!(warned, 0, "no revert should fail in this case");
+        assert_eq!(*log.borrow(), ["TC", "cgroup", "shared", "last", "shared", "cgroup", "TC"]);
+        assert!(!st.inconsistent);
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestRevertBypassCIDRBackendsReportsEveryFailedPath
+    #[test]
+    fn test_revert_bypass_cidr_backends_reports_every_failed_path() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut tc = Logged::new("TC", &[2], &log);
+        let mut cg = Logged::new("cgroup", &[], &log);
+        let mut sh = Logged::new("shared", &[2], &log);
+        let mut last = Logged::new("last", &[1], &log);
+        let mut st = BypassRuleSetState::default();
+        let mut warned = Vec::new();
+        let e = apply_rule_set_policy_to_backends(
+            &mut st,
+            "local.bypass-rule-set",
+            &[pass("10.0.0.0/8")],
+            &mut [&mut tc, &mut cg, &mut sh, &mut last],
+            |w| warned.push(w),
+        )
+        .unwrap_err();
+        // both failures reported, in revert order, although TC is tried after cgroup succeeded
+        assert_eq!(e.0, "local.bypass-rule-set left inconsistent on: shared, TC: last failed");
+        assert_eq!(
+            warned,
+            ["local.bypass-rule-set: revert shared: shared failed", "local.bypass-rule-set: revert TC: TC failed"]
+        );
+        assert!(st.inconsistent);
+        assert!(!st.backends["shared"].known && !st.backends["TC"].known && st.backends["cgroup"].known);
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestApplyBypassCIDRPolicyRevertsAnEarlierBackendWhenALaterOneFails
+    #[test]
+    fn test_apply_bypass_cidr_policy_reverts_an_earlier_backend_when_a_later_one_fails() {
+        let previous = vec![pass("10.0.0.0/8")];
+        let next = vec![pass("192.168.0.0/16")];
+        let mut tc = Backend::new("TC");
+        tc.current = previous.clone();
+        let mut cg = Backend::new("cgroup");
+        cg.fail_on = Some(1);
+        let mut st = state_at_5(&previous, &["TC"]);
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc, &mut cg], |_| {})
+            .unwrap_err();
+        assert!(!st.inconsistent, "TC's own revert had no reason to fail");
+        assert_eq!(st.policy, previous);
+        assert_eq!(tc.current, previous, "TC reverted to the previous policy");
+        assert_eq!(st.policy_version, 5, "a fully reverted attempt does not advance the version");
+        assert_eq!(st.expected_version, 6);
+        assert_eq!(st.backends["TC"], BackendVersion { version: 5, known: true });
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestApplyBypassCIDRPolicyLeavesBackendVersionOnFailedRevert
+    #[test]
+    fn test_apply_bypass_cidr_policy_leaves_backend_version_on_failed_revert() {
+        let previous = vec![pass("10.0.0.0/8")];
+        let next = vec![pass("192.168.0.0/16")];
+        let mut tc = Backend::new("TC");
+        tc.fail_on = Some(2); // the revert
+        let mut cg = Backend::new("cgroup");
+        cg.fail_on = Some(1);
+        let mut st = state_at_5(&previous, &["TC"]);
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc, &mut cg], |_| {})
+            .unwrap_err();
+        assert!(st.inconsistent);
+        assert_eq!(st.policy_version, 5);
+        // the last confirmed point (its own forward apply), not confirmed now
+        assert_eq!(st.backends["TC"], BackendVersion { version: 6, known: false });
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestApplyBypassCIDRPolicyVersionUnchangedForIdenticalContent
+    #[test]
+    fn test_apply_bypass_cidr_policy_version_unchanged_for_identical_content() {
+        let policy = vec![pass("192.168.0.0/16")];
+        let mut tc = Backend::new("TC");
+        let mut st = BypassRuleSetState::default();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &policy, &mut [&mut tc], |_| {}).unwrap();
+        let first = st.policy_version;
+        assert_ne!(first, 0, "the first apply advances the version");
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &policy, &mut [&mut tc], |_| {}).unwrap();
+        assert_eq!(st.policy_version, first);
+        let changed = vec![pass("10.0.0.0/8")];
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &changed, &mut [&mut tc], |_| {}).unwrap();
+        assert_eq!(st.policy_version, first + 1);
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestApplyBypassCIDRPolicySucceedsAcrossRealBackends
+    // (the real TC backend replaced by the in-memory one)
+    #[test]
+    fn test_apply_bypass_cidr_policy_succeeds_across_backends() {
+        let next = vec![pass("192.168.0.0/16")];
+        let mut tc = Backend::new("TC");
+        let mut st = state_at_5(&[], &["TC"]);
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc], |_| {}).unwrap();
+        assert_eq!(st.policy, next);
+        assert!(!st.inconsistent);
+        assert_eq!(st.policy_version, 6);
+        assert_eq!(st.backends["TC"], BackendVersion { version: 6, known: true });
+    }
+
+    // sing-box protocol/ebpf/inbound_policy_test.go::TestBypassRuleSetExpectedVersionTracksTheLatestAttemptEvenOnFailure
+    #[test]
+    fn test_bypass_rule_set_expected_version_tracks_the_latest_attempt_even_on_failure() {
+        let mut tc = Backend::new("TC");
+        let mut cg = Backend::new("cgroup");
+        cg.fail_on = Some(usize::MAX);
+        let broken = |cg: &mut Backend| cg.fail_on = Some(cg.calls + 1);
+        let mut st = BypassRuleSetState::default();
+        let first = vec![pass("10.0.0.0/8")];
+        broken(&mut cg);
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &first, &mut [&mut tc, &mut cg], |_| {})
+            .unwrap_err();
+        assert_eq!((st.expected_version, st.policy_version), (1, 0));
+        let second = vec![pass("172.16.0.0/12")];
+        broken(&mut cg);
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &second, &mut [&mut tc, &mut cg], |_| {})
+            .unwrap_err();
+        assert_eq!((st.expected_version, st.policy_version), (2, 0));
+        // the cgroup backend goes away: the retry of the latest expected content succeeds
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &second, &mut [&mut tc], |_| {}).unwrap();
+        assert_eq!(st.policy_version, st.expected_version);
+        assert_eq!(st.policy_version, 2);
+        assert_eq!(st.policy, second);
+    }
 }

@@ -288,7 +288,10 @@ mod tests {
         use sockopt::*;
         let off = udp_fragment_sockopts(false, UdpNetwork::Dual);
         assert_eq!(off.len(), 2);
-        assert_eq!((off[0].level, off[0].name, off[0].value, off[0].ignore_eopnotsupp), (IPPROTO_IP, IP_MTU_DISCOVER, 2, true));
+        assert_eq!(
+            (off[0].level, off[0].name, off[0].value, off[0].ignore_eopnotsupp),
+            (IPPROTO_IP, IP_MTU_DISCOVER, 2, true)
+        );
         assert_eq!((off[1].level, off[1].name, off[1].value), (IPPROTO_IPV6, IPV6_MTU_DISCOVER, 2));
         let on = udp_fragment_sockopts(true, UdpNetwork::V4);
         assert_eq!(on.len(), 1);
@@ -352,5 +355,31 @@ mod tests {
         assert_eq!(r.pending_len(), 1);
         r.close();
         assert_eq!(r.release_socket(5002, t0), ReleaseOutcome::Ignored);
+    }
+
+    // sing-box protocol/ebpf/udp_nat_test.go::TestUDPNATSeparatesEqualSourcesByKernelIdentity (the key
+    // part): equal sources with different socket cookies, scopes or ingress interfaces are separate
+    // sessions.
+    #[test]
+    fn test_udp_nat_separates_equal_sources_by_kernel_identity() {
+        use std::collections::HashSet;
+        let first = key(UdpSessionScope::LocalTc, 1);
+        let second = key(UdpSessionScope::LocalTc, 2);
+        let shared = UdpSessionKey { scope: UdpSessionScope::SharedTc, ..first };
+        let other_if = UdpSessionKey { interface_index: 9, ..shared };
+        let keys: HashSet<UdpSessionKey> = [first, second, shared, other_if, first].into_iter().collect();
+        assert_eq!(keys.len(), 4);
+    }
+
+    // sing-box protocol/ebpf/udp_nat_test.go::TestUDPNATSocketReleaseDoesNotCloseTCConnection
+    #[test]
+    fn test_udp_nat_socket_release_does_not_close_tc_connection() {
+        let t0 = Instant::now();
+        let mut r: SocketReleaseRegistry<u32> = SocketReleaseRegistry::default();
+        for scope in [UdpSessionScope::LocalTc, UdpSessionScope::SharedTc, UdpSessionScope::SharedRewrite] {
+            assert!(r.register(&key(scope, 42), 1, t0));
+        }
+        assert_eq!(r.release_socket(42, t0), ReleaseOutcome::Pending);
+        assert_eq!((r.events, r.matched), (1, 0));
     }
 }
