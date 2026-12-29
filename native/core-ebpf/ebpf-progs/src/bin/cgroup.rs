@@ -15,8 +15,8 @@ use core_ebpf_progs::{
     abi::{
         abi::{
             cgroup_flag as F, cgroup_stat as S, CgroupControl, Ipv4LpmKey, Ipv6LpmKey, ListenerKey, OriginalDst,
-            PortKey, UdpFlowKey, UdpFlowValue, UdpPeerKey, UdpPeerValue, UdpReleaseEvent, UdpTokenReverseValue,
-            UidLpmKey, mix32, ORIGINAL_DST_FLAG_CONNECTED_UDP, REDIRECT_TOKEN_ATTEMPTS, SOCKET_METADATA_SELF_BYPASS,
+            PortKey, UdpFlowKey, UdpFlowValue, UdpPeerValue, UdpReleaseEvent, UdpTokenReverseValue,
+            UidLpmKey, mix32, ORIGINAL_DST_FLAG_CONNECTED_UDP, REDIRECT_TOKEN_ATTEMPTS,
             TOKEN_V4_SEED_STEP, TOKEN_V6_SEED1_SALT, TOKEN_V6_SEED1_STEP, UDP_FLOW_ACTION_BYPASS,
             UDP_FLOW_ACTION_PROXY,
         },
@@ -36,6 +36,10 @@ use core_ebpf_progs::{
 
 #[cfg(feature = "cg-sk-storage")]
 use core_ebpf_progs::abi::abi::SocketPeerStorage;
+#[cfg(not(feature = "cg-direct-tgid"))]
+use core_ebpf_progs::abi::abi::SOCKET_METADATA_SELF_BYPASS;
+#[cfg(not(feature = "cg-sk-storage"))]
+use core_ebpf_progs::abi::abi::UdpPeerKey;
 
 const SOL_SOCKET_VALUE: i32 = 1;
 const SO_MARK_VALUE: i32 = 36;
