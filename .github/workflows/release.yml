@@ -162,6 +162,18 @@ jobs:
       - name: Unit tests (incl. the stack check of the embedded object)
         run: cargo +stable test --release -j1
 
+      # core-ebpf-selfbypass: unprivileged tests, then the #[ignore] privileged ones (real bpf(2),
+      # cgroup v2 attach; they move the test process between cgroups, so one thread, as root).
+      # cargo stays the runner user; only the test binary runs under sudo.
+      - name: Self-bypass tests (unprivileged)
+        run: cargo +stable test --release -j1 -p core-ebpf-selfbypass
+
+      - name: Self-bypass tests (privileged, sudo)
+        run: >-
+          cargo +stable test --release -j1 -p core-ebpf-selfbypass
+          --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
+          -- --ignored --test-threads=1
+
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:
