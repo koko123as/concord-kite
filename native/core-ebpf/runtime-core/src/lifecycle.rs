@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One owned kernel/runtime resource. `close` returning Err means it is still held.
-pub trait Resource {
+pub trait Resource: Send {
     fn name(&self) -> &str;
     fn close(&mut self) -> Result<(), String>;
 }
@@ -129,12 +129,40 @@ impl Generation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+pub(crate) mod test_cells {
+    /// `Cell` / `RefCell` that are `Send` (lifecycle::Resource requires it).
+    #[derive(Default)]
+    pub(crate) struct SCell<T: Copy>(std::sync::Mutex<T>);
+    impl<T: Copy> SCell<T> {
+        pub(crate) fn new(v: T) -> Self {
+            SCell(std::sync::Mutex::new(v))
+        }
+        pub(crate) fn get(&self) -> T {
+            *self.0.lock().unwrap()
+        }
+        pub(crate) fn set(&self, v: T) {
+            *self.0.lock().unwrap() = v;
+        }
+    }
+    #[derive(Default)]
+    pub(crate) struct SRef<T>(std::sync::Mutex<T>);
+    impl<T> SRef<T> {
+        pub(crate) fn borrow(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+        pub(crate) fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+    }
+}
 
-    type Log = Rc<RefCell<Vec<String>>>;
+#[cfg(test)]
+mod tests {
+    use super::test_cells::SRef;
+    use super::*;
+    use std::sync::Arc;
+
+    type Log = Arc<SRef<Vec<String>>>;
     struct Fake {
         name: &'static str,
         fail_times: usize,
