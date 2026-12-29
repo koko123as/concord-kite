@@ -29,6 +29,7 @@ mod gen;
 mod geo;
 mod http;
 mod json;
+mod mmdb;
 mod module;
 mod paths;
 mod profile;
