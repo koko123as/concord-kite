@@ -391,7 +391,7 @@ impl Ini {
 
     /// The core's external controller port, the one way every caller that dials it (or tells the
     /// panel where it is) reads it (findings F1-4: service.rs `api`, ebpf.rs `Eb::core`,
-    /// wifidirect.rs (now mode.rs), the status API's controllerPort each had their own parse, and out of range
+    /// the old Wi-Fi auto direct (now mode.rs), the status API's controllerPort each had their own parse, and out of range
     /// they disagreed: 70000 was 4464 in one, 9090 in another, 65535 in the third). CONTROLLER_PORT,
     /// the definition's default when the key is missing; empty, not a number or outside 1–65535:
     /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from this too.)

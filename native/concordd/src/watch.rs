@@ -6,8 +6,7 @@
 //! keeps its data plane's state in `GET /ebpf` instead, which is what is rebuilt from here.)
 //! Each pass tries the state lock once and skips when someone holds it (a start, stop or apply
 //! changes the rules itself and ends with them consistent), so it never races `service rules
-//! down` into leaving a guard behind. The same pass then drives Wi-Fi auto direct (wifidirect.rs)
-//! with the lock let go: it reads the Wi-Fi name without it and takes it again only to switch.
+//! down` into leaving a guard behind. (Wi-Fi switching is wifipolicy.rs, event driven.)
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 

@@ -49,7 +49,6 @@ mod update;
 mod updater;
 mod util;
 mod web;
-mod wifidirect;
 mod wifipolicy;
 mod yaml;
 

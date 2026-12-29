@@ -42,3 +42,34 @@
 | `src/profile.rs` SUB_TLS_VERIFY=0 的 `--insecure`（无专门用例） | SUB_TLS_VERIFY 删除：订阅下载一律校验证书 |
 
 迁移（非删除）：`tests/api.rs` `settings-interval` 改用 `GEO_UPDATE_HOURS=5`（唯一剩下的可编辑整数键），`settings-crlf` 改用 `GEO_AUTO_UPDATE=0\r`，golden 按 concordd 的回答改写；`tests/api/golden/settings.body`、`settings-after.body` 去掉退役键。`tests/gen/golden/*` 重录（keep-alive-interval / keep-alive-idle / tcp-concurrent 不再写入）。注意：API_SERVER=cgi 对比步（r8-fix29 shell CGI）仍认这些键，`settings*` 用例在该步会多出失败。
+
+## b3：wifidirect.rs → wifipolicy.rs（NetProxy internal/worker/network_wifi_unix.go、network_events_unix.go）
+
+`src/wifidirect.rs`（r9 Wi-Fi 自动直连：轮询 `GET /ebpf` 默认网络、`cmd wifi status` / `dumpsys wifi` 读 SSID、`PATCH /configs` 改核心模式）已在 b3-settings 2b054e1 起不再被调用（watch.rs 不再驱动它），本提交删除源文件与端到端用例 `tests/wifi_direct.rs`。各断言的去向：
+
+| `tests/wifi_direct.rs` 断言 | 新位置 / 删除原因 |
+|---|---|
+| "Cafe is not on the list: mode left alone"、"Home: core switched to direct"、"left the Wi-Fi: mode restored to rule"、"back home: direct again" | `src/wifipolicy.rs` `wifi_policy_blacklist_and_whitelist`（黑名单命中才 direct，离开恢复默认模式）；模式恢复走 `src/mode.rs` `mode_actual_follows_policy_then_saved_then_profile` |
+| "state: the Wi-Fi seen"、"state: active"、"state: not active after leaving" | `status.wifiPolicy`（`api.rs`，字段 active / ssid / wifi）；判定在 `wifipolicy.rs::decide`（同上用例） |
+| "state: the mode to restore (rule)"、"state: global to restore"、"the user's global stays" | `src/mode.rs` `mode_state_round_trip_and_defaults`：NetProxy 把默认模式持久化（run/mode.json），Wi-Fi 策略只改实际模式，不再记录 prevMode |
+| "manual mode change recorded (manual)"、"manual choice kept while on that Wi-Fi"、"leaving clears the manual mark"、"nothing restored over the manual choice"、"restart is not a manual change" | 删除：NetProxy 没有「手动改模式标记」，面板切模式即改默认模式（`?a=mode`，mode.go::ApplyMode），无需 manual 标记 |
+| "core restarted: direct again"、"profile reloaded: direct again" | `service.rs` start / apply / reload 后调用 `mode::calibrate`（b3-settings 7d3ab4f）；用例 `mode_actual_follows_policy_then_saved_then_profile` |
+| "reads the SSID with cmd wifi status"、"SSID from dumpsys wifi"、"hidden SSID: dumpsys wifi asked too"、"slow dumpsys wifi: answered"、"hidden SSID: the location note in the state" | 删除：NetProxy 经 nl80211 读 SSID，不执行 cmd / dumpsys（brief 三：concordd 不执行外部命令读网络）；nl80211 解析见 `wifipolicy.rs` `nl80211_messages`，读不到 SSID 保持现状见 `wifi_policy_non_wifi_unknown_and_off` |
+| "hidden SSID: still direct"、"hidden SSID: nothing restored" | `wifi_policy_non_wifi_unknown_and_off`（读不到名字：None = 保持） |
+| "service.log says why the mode changed" | `wifipolicy.rs` 切换时写 service.log（`wifi-policy:` 行；无独立用例，推断由 b4 / 集成端到端覆盖） |
+| "list emptied: mode restored"、"list emptied: state file removed"、"off: the core's mode is not polled" | `wifi_policy_non_wifi_unknown_and_off`（关闭 = 默认模式）；事件驱动（rtnetlink + nl80211），不轮询 `GET /configs`，见 `default_network_rule`、`rtnl_message_parse` |
+| 名单含空格 / 引号 | `names_with_spaces`、`list_and_validation` |
+
+`src/wifidirect.rs` 单元用例的去向：
+
+| 原单元用例 | 新位置 / 删除原因 |
+|---|---|
+| `list_and_validation`、`names_with_spaces` | `src/wifipolicy.rs` 同名用例（WIFI_BLACKLIST / WIFI_WHITELIST 同一套名单语法与 32 字节校验） |
+| `nl80211_messages` | `src/wifipolicy.rs` `nl80211_messages` |
+| `default_network_interfaces`、`moved_only_when_the_interface_changes` | `src/wifipolicy.rs` `default_network_rule`、`rtnl_message_parse`（默认网络改由 rtnetlink 事件判定，不再解析核心 `GET /ebpf` 的签名） |
+| `switches_on_and_back`、`global_is_restored_too`、`list_emptied_restores` | `src/wifipolicy.rs` `wifi_policy_blacklist_and_whitelist`、`wifi_policy_non_wifi_unknown_and_off`；恢复的是 run/mode.json 的默认模式：`src/mode.rs` `mode_actual_follows_policy_then_saved_then_profile` |
+| `unreadable_name_keeps_the_state`、`unreadable_name_on_another_network_restores` | `wifi_policy_non_wifi_unknown_and_off`（读不到 SSID：保持现状，NetProxy network_wifi_unix.go） |
+| `state_round_trip` | `src/mode.rs` `mode_state_round_trip_and_defaults`（状态改存 run/mode.json） |
+| `manual_choice_is_not_overridden`、`short_drop_keeps_a_manual_choice`、`direct_by_hand_is_not_taken_over`、`reload_or_restart_switches_again` | 删除：NetProxy 没有手动标记与 prevMode，面板切模式即改默认模式（mode.go::ApplyMode），重载后由 `mode::calibrate` 校准 |
+| `short_drop_keeps_the_direct_mode`、`taking_the_wifi_off_the_list_is_not_debounced` | 删除：NetProxy 事件驱动无离开去抖（network_events_unix.go 每个事件重新判定） |
+| `framework_answers`（`cmd wifi status` / `dumpsys wifi` 解析） | 删除：NetProxy 只经 nl80211 读 SSID，concordd 不执行 cmd / dumpsys |
