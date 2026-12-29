@@ -104,6 +104,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-abi"
+version = "0.1.0"
+
+[[package]]
 name = "core-ebpf-common"
 version = "0.1.0"
 dependencies = [
@@ -114,6 +118,7 @@ dependencies = [
 name = "core-ebpf-config"
 version = "0.1.0"
 dependencies = [
+ "core-ebpf-abi",
  "serde",
  "serde_json",
 ]
