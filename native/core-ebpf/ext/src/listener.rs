@@ -1,0 +1,262 @@
+//! A running `type: ebpf` listener (native/core-patches 0001 `ext::ExtensionListener`): sing-box
+//! `protocol/ebpf/lifecycle_start.go::Start` (`StartStateInitialize`, then `StartStateStart`
+//! → `startInbound`) and `lifecycle_close.go::{Close, cleanupStartFailure, closeResources}`, with
+//! the retry registration of `lifecycle_retry.go` on the process-wide registry
+//! (`core_ebpf_runtime_core::cleanup::global`, sing-box `internal/ebpfcleanup`).
+//!
+//! concord drops a listener whose `initialize` or `start` failed without closing it (patch 0002
+//! `ExtensionListeners::reconcile`), where sing-box's lifecycle scope closes it; so both close
+//! what they acquired themselves before returning the error.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use concord_common::ext::{ExtError, ExtensionListener, ListenerDeps};
+use core_ebpf_config::config::DataPlaneKind;
+use core_ebpf_config::inbound::InboundSpec;
+use core_ebpf_runtime_core::claim::{self, InitializePlan, InitializeSys, SelfBypassClaimer};
+use core_ebpf_runtime_core::cleanup::{self, CleanupEntry};
+use core_ebpf_runtime_core::lifecycle::{combine_start_error, Resources};
+use core_ebpf_runtime_core::start::{start_inbound, RuntimeState, StartOnce};
+use core_ebpf_selfbypass::self_bypass::SelfBypassCgroupConfig;
+
+use crate::executor::{start_config, EbpfExecutor, StartState};
+use crate::socket_hook::{network, Tracker};
+
+fn next_instance() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What one instance owns (sing-box `Inbound.inboundResources` and the lifecycle fields).
+struct Owned {
+    resources: Resources,
+    /// `inboundResources.selfBypass`; `None` once closed.
+    self_bypass: Option<Tracker>,
+    /// `Inbound.selfBypassCgroup`
+    self_bypass_cgroup: bool,
+    /// udp_nat.go `idleUDPNATService` start-once (the service itself is B1d).
+    udp_nat: StartOnce,
+    redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
+    start: StartState,
+    runtime: RuntimeState,
+}
+
+struct Inner {
+    id: u64,
+    name: String,
+    spec: InboundSpec,
+    deps: ListenerDeps,
+    owned: Mutex<Owned>,
+}
+
+pub struct EbpfListener(Arc<Inner>);
+
+impl EbpfListener {
+    pub fn new(name: &str, spec: InboundSpec, deps: ListenerDeps, self_bypass: Option<Tracker>) -> Self {
+        EbpfListener(Arc::new(Inner {
+            id: next_instance(),
+            name: name.to_string(),
+            spec,
+            deps,
+            owned: Mutex::new(Owned {
+                resources: Resources::default(),
+                self_bypass,
+                self_bypass_cgroup: false,
+                udp_nat: StartOnce::default(),
+                redirect: None,
+                start: StartState::default(),
+                runtime: RuntimeState::default(),
+            }),
+        }))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, Owned> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn local_socket_assign(&self) -> bool {
+        self.spec.data_planes.local == DataPlaneKind::SocketAssign
+    }
+    fn local_cgroup(&self) -> bool {
+        self.spec.data_planes.local == DataPlaneKind::Cgroup
+    }
+    fn shared_rewrite(&self) -> bool {
+        self.spec.data_planes.shared == DataPlaneKind::PacketRewrite
+    }
+
+    /// lifecycle_close.go::closeResources: hooks first; the dependencies, the self-bypass
+    /// included, only once every hook has detached.
+    fn close_resources(&self, owned: &mut Owned) -> Result<(), String> {
+        owned.start.subscriptions.clear();
+        owned.udp_nat.close();
+        let resources_err = owned.resources.close().err();
+        if !owned.resources.hooks.is_empty() {
+            return resources_err.map_or(Ok(()), Err);
+        }
+        let mut self_bypass_err = None;
+        if let Some(tracker) = owned.self_bypass.take() {
+            network().clear(&tracker);
+            tracker.set_local_socket_assign(false);
+            let bypass = tracker.registry();
+            self_bypass_err = bypass.close().err().map(|e| e.to_string());
+            if !bypass.is_closed() {
+                if self_bypass_err.is_none() {
+                    self_bypass_err = Some("eBPF self-bypass remained open after close".into());
+                }
+                owned.self_bypass = Some(tracker);
+            } else {
+                owned.self_bypass_cgroup = false;
+            }
+        }
+        cleanup::join_errors([resources_err, self_bypass_err]).map_or(Ok(()), Err)
+    }
+
+    fn retains(owned: &Owned) -> bool {
+        owned.resources.retains() || owned.self_bypass.is_some()
+    }
+
+    /// lifecycle_close.go::Close.
+    fn close(self: &Arc<Self>) -> Result<(), String> {
+        let entry: Arc<dyn CleanupEntry> = self.clone();
+        cleanup::global().retain(&entry);
+        let mut owned = self.lock();
+        let result = self.close_resources(&mut owned);
+        if !Self::retains(&owned) {
+            cleanup::global().release(&entry);
+        }
+        result
+    }
+
+    /// The StartStateInitialize branch of lifecycle_start.go::Start.
+    fn initialize(&self) -> Result<(), String> {
+        let mut owned = self.lock();
+        let tracker = owned.self_bypass.clone();
+        let plan = InitializePlan {
+            has_self_bypass: tracker.is_some(),
+            local_cgroup: self.local_cgroup(),
+            shared_rewrite: self.shared_rewrite(),
+        };
+        let claimer = tracker.as_ref().map(|t| Claimer(t));
+        claim::initialize(plan, claimer.as_ref().map(|c| c as &dyn SelfBypassClaimer), self.id, &mut System)?;
+        // ebpf_self_bypass_linux.go::PrepareEBPFSelfBypass → SetEBPFLocalSocketAssign: outbound
+        // TCP source ports are reserved while local socket assignment runs.
+        if let Some(t) = &tracker {
+            t.set_local_socket_assign(self.local_socket_assign());
+        }
+        if self.spec.udp_nat {
+            owned.udp_nat.start();
+        }
+        if self.local_cgroup() || self.shared_rewrite() {
+            // redirect_route.go::selectRedirectPrefixes; the route-conflict check reads the routing
+            // table, which comes with the redirect routes (B1b b.5).
+            let prefixes = core_ebpf_config::redirect::select_redirect_prefixes(&self.spec, |_, _| Ok(()))
+                .map_err(|e| e.to_string())?;
+            owned.redirect = Some(prefixes);
+        }
+        if self.spec.data_planes.local_enabled() {
+            if let Some(t) = &tracker {
+                if !owned.self_bypass_cgroup {
+                    // lifecycle_start.go::startSelfBypass
+                    match t.registry().attach_cgroup(SelfBypassCgroupConfig {
+                        enable_tcp: self.spec.enable_tcp,
+                        enable_udp: self.spec.enable_udp,
+                        enable_ipv6: self.spec.local_ipv6,
+                        direct: self.local_cgroup(),
+                        enable_socket_storage: self.local_socket_assign(),
+                    }) {
+                        Ok(()) => owned.self_bypass_cgroup = true,
+                        Err(e) => {
+                            log::debug!("eBPF cgroup self-bypass unavailable; using socket-cookie registration: {e}")
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The StartStateStart branch: startInbound, then combineStartError(cleanupStartFailure).
+    fn start(&self) -> Result<(), String> {
+        let mut guard = self.lock();
+        let owned = &mut *guard;
+        let cfg = start_config(&self.spec, &self.deps);
+        let mut exec = EbpfExecutor {
+            spec: &self.spec,
+            deps: &self.deps,
+            self_bypass: owned.self_bypass.as_ref(),
+            state: &mut owned.start,
+            runtime: owned.runtime,
+        };
+        // start_inbound closes `resources` itself when a stage fails.
+        let result = start_inbound(&cfg, &mut exec, &mut owned.resources);
+        owned.runtime = exec.runtime;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => Err(combine_start_error(e, self.close_resources(owned).err())),
+        }
+    }
+}
+
+impl CleanupEntry for Inner {
+    fn close_entry(self: Arc<Self>) -> Result<(), String> {
+        Inner::close(&self)
+    }
+}
+
+/// route/network_ebpf.go::ClaimEBPFSelfBypass for this instance's tracker.
+struct Claimer<'a>(&'a Tracker);
+
+impl SelfBypassClaimer for Claimer<'_> {
+    fn claim(&self, _instance: u64) -> bool {
+        network().claim(self.0)
+    }
+}
+
+/// The initialize phase's system calls.
+struct System;
+
+impl InitializeSys for System {
+    fn retry_retained(&mut self) -> Result<(), String> {
+        cleanup::global().retry_retained_inbounds()
+    }
+    /// commonEBPF.ReclaimRedirectRoutes (B1b b.5).
+    fn reclaim_redirect_routes(&mut self) -> Result<(), String> {
+        Err(core_ebpf_tools::not_wired("reclaim eBPF redirect routes"))
+    }
+    /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6).
+    fn reclaim_shared_rewrite_localnet(&mut self) -> Result<(), String> {
+        Err(core_ebpf_tools::not_wired("restore eBPF route_localnet"))
+    }
+}
+
+impl ExtensionListener for EbpfListener {
+    fn initialize(&self) -> Result<(), ExtError> {
+        self.0.initialize().map_err(|e| {
+            // sing-box's lifecycle scope closes the inbound after a failed initialize.
+            match self.0.close() {
+                Ok(()) => e,
+                Err(c) => combine_start_error(e, Some(c)),
+            }
+            .into()
+        })
+    }
+
+    fn start(&self) -> Result<(), ExtError> {
+        self.0.start().map_err(|e| {
+            // Whatever the rollback could not release stays registered for a later retry.
+            let _ = self.0.close();
+            e.into()
+        })
+    }
+
+    fn close(&self) -> Result<(), ExtError> {
+        self.0.close().map_err(Into::into)
+    }
+}

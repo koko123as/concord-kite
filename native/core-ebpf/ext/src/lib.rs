@@ -4,9 +4,17 @@
 //! follows it). The B1 crates stay independent of the core; the adapters live here
 //! (docs/integration-ext-plan.md §2, docs/next-gaps/03-b1bcd-wiring-checklist.md §0).
 //!
-//! Registered so far: `concord tools ebpf` ([`EbpfTool`], sing-box `cmd/sing-box/cmd_tools_ebpf.go`)
-//! and the exit hook ([`retry_retained_on_exit`], sing-box `box_ebpf_cleanup.go`). The `type: ebpf`
-//! listener factory and the socket hook follow (checklist 0.2–0.5).
+//! Registered: the `type: ebpf` listener factory ([`factory::EbpfFactory`], sing-box
+//! `include/ebpf.go::registerEBPFInbound`), the socket hook ([`socket_hook::SocketHookAdapter`],
+//! sing-box `route/network_ebpf.go` + `common/dialer/ebpf_self_bypass_linux.go`), `concord tools
+//! ebpf` ([`EbpfTool`], sing-box `cmd/sing-box/cmd_tools_ebpf.go`) and the exit hook
+//! ([`retry_retained_on_exit`], sing-box `box_ebpf_cleanup.go`).
+
+pub mod android;
+pub mod executor;
+pub mod factory;
+pub mod listener;
+pub mod socket_hook;
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -39,6 +47,8 @@ pub fn retry_retained_on_exit() {
 /// starts.
 pub fn extensions() -> Extensions {
     Extensions {
+        listeners: vec![Arc::new(factory::EbpfFactory)],
+        socket_hook: Some(Arc::new(socket_hook::SocketHookAdapter)),
         tools: vec![Arc::new(EbpfTool)],
         on_exit: vec![Box::new(retry_retained_on_exit)],
         ..Extensions::default()
