@@ -65,7 +65,7 @@ ebpf:
 | `exclude-ifaces` | `[]` | new (auto exclusions were built in only) | — |
 | `bypass-cidr` | `[]` | `--bypass-cidr` | `@list RESERVED4` + `DNS_UPSTREAMS` |
 | `default-bypass` | `true` | not `--no-default-bypass` | `false` |
-| `direct-cn` | `false` | — (new) | CN direct switch (see below) |
+| `direct-cn` | `false` | `EBPF_DIRECT_CN` 1 + gate, or 2 | CN direct switch (see below) |
 | `direct-v4-file` | none | — (new) | `run/kited/cn4.txt` |
 | `direct-v6-file` | none | — (new) | `run/kited/cn6.txt` |
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
@@ -116,17 +116,21 @@ crate restarts the data plane itself (event `restart`, `reason: stale`) and keep
 
 `direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
 run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
-concordd writes it only when settings.ini `EBPF_DIRECT_CN=1` (default 0) **and** the generated
-profile passes `cngate::cn_direct_gate`; otherwise the section gets `direct-cn: false` and no file
-fields. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
+settings.ini `EBPF_DIRECT_CN` picks the mode: `0` off (default), `1` strict, `2` loose. In strict
+mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`; otherwise
+the section gets `direct-cn: false` and no file fields. In loose mode (NetProxy's
+`bypass_rule_set: ["geoip/cn"]`: matching traffic never enters ordinary routing and Proxy mode
+cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say;
+the gate is still computed and every rule it would stop at becomes a warning. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
 doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
 reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address
 another target. Rules targeting the built-in `DIRECT`, `GEOIP` of another country and `IP-CIDR` /
 `IP-CIDR6` inside `RESERVED4` / `RESERVED6` do not count; everything else with another target
 does (domain / `GEOSITE` / `RULE-SET` / IP / process / port / source / logic rules, `REJECT`,
 any proxy group, even one holding only `DIRECT`), as does a `MATCH` before it. Each generation
-writes the outcome to `run/cn_direct.json` (`enabled`, `active`, `gateOk`, `reason`, `index`,
-`rule`), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
+writes the outcome to `run/cn_direct.json` (`enabled`, `mode` = `off` / `strict` / `loose`,
+`active`, `gateOk`, `reason`, `index`, `rule`, `warnings` = in loose mode the rules, and a
+non-rule profile mode, that no longer apply to CN addresses, at most 20 plus a count), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
 The two list files come from `run/Country.mmdb` (`mmdb::write_cn_lists`, CN IPv4 and IPv6
 networks, merged): `concordd geo update` rewrites them when the database changed, and a
 generation that turns `direct-cn` on writes them when they are missing.

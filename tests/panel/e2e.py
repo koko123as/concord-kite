@@ -440,21 +440,37 @@ def main():
             page.locator(".sheet .row", has_text="优先 IPv4").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv4"), "settings: 网络 / IPv6 优先级 -> 优先 IPv4（推荐） (FAKE6_PREFER=ipv4)")
             idle()
-        # eBPF CN direct (EBPF_DIRECT_CN): the switch, and what the last generation decided with its
-        # reason (status API cnDirect reads run/cn_direct.json)
-        check(row("国内 IP 直连").count() > 0, "cn-direct: switch on 网络")
-        with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
-            json.dump({"enabled": True, "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY"}, f, ensure_ascii=False)
+        # eBPF CN direct (EBPF_DIRECT_CN 0 off / 1 strict / 2 loose): the three-way choice, what the
+        # last generation decided with its reason (status API cnDirect reads run/cn_direct.json)
+        # and, in loose mode, the overridden rules and the global-mode note
+        cn_file = os.path.join(DATA, "run/cn_direct.json")
+        check(row("国内 IP 直连").count() > 0, "cn-direct: choice on 网络")
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "strict", "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": []}, f, ensure_ascii=False)
+        def cn_pick(label, value):
+            row("国内 IP 直连").click()
+            page.locator(".sheet .row", has_text=label).first.click()
+            check(wait_for(lambda: ini("EBPF_DIRECT_CN") == value), f"settings: 网络 / 国内 IP 直连 -> {label} (EBPF_DIRECT_CN={value})")
+            idle()
         n0 = read(CALLS).count("service apply")
-        toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
-        if ini("EBPF_DIRECT_CN") == "1":
-            check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
-            check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
-            shot("15c-network-cn-direct")
-            with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
-                json.dump({"enabled": True, "active": True, "gateOk": True, "reason": "", "index": 0, "rule": ""}, f)
-            toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
-            check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
+        cn_pick("严格", "1")
+        check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
+        check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
+        check(page.locator("text=全局模式下国内 IP 仍直连").count() == 0, "cn-direct: no global-mode note in strict mode")
+        shot("15c-network-cn-direct")
+        # loose: always active, the rules it overrides listed, global mode does not stop it
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "loose", "active": True, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY", "warnings": ["第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连"]}, f, ensure_ascii=False)
+        n0 = read(CALLS).count("service apply")
+        cn_pick("宽松", "2")
+        check(read(CALLS).count("service apply") > n0, "cn-direct: loose re-generates the profile")
+        check(wait_for(lambda: page.locator(".row", has_text="已生效（宽松）").count() > 0, 10), "cn-direct: loose shown as active")
+        check(page.locator("text=全局模式下国内 IP 仍直连").count() > 0, "cn-direct: loose says global mode still sends CN IPs direct")
+        check(page.locator(".row", has_text="被覆盖的规则（1）").locator("text=/DOMAIN-SUFFIX,google.com,PROXY/").count() > 0, "cn-direct: loose lists the overridden rule (status cnDirect warnings)")
+        shot("15d-network-cn-loose")
+        cn_pick("关闭", "0")
+        check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
+        check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")
         toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()

@@ -204,9 +204,11 @@ export interface Status {
   cnDirect?: CnDirectStatus | null;
 }
 export interface CnDirectStatus {
-  /** settings.ini EBPF_DIRECT_CN at that generation */
+  /** settings.ini EBPF_DIRECT_CN at that generation was not 0 */
   enabled: boolean;
-  /** the core's ebpf: section got direct-cn: true (enabled and the rule-order gate passed) */
+  /** EBPF_DIRECT_CN at that generation: 0 off / 1 strict / 2 loose; absent from older modules */
+  mode?: 'off' | 'strict' | 'loose';
+  /** the core's ebpf: section got direct-cn: true (strict: the rule-order gate passed; loose: always) */
   active: boolean;
   /** GEOIP,CN,DIRECT comes before every rule that could route a CN address elsewhere */
   gateOk: boolean;
@@ -215,6 +217,8 @@ export interface CnDirectStatus {
   /** 1-based position of that rule (0 = not one rule) */
   index: number;
   rule: string;
+  /** loose mode: rules (and a non-rule profile mode) that no longer apply to CN addresses */
+  warnings?: string[];
 }
 export interface Fake6Status {
   enabled: boolean;

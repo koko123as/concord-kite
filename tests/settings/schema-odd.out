@@ -1,5 +1,5 @@
-SETTINGS_SCHEMA=4
-SETTINGS_SCHEMA=4
+SETTINGS_SCHEMA=5
+SETTINGS_SCHEMA=5
 DNS_HIJACK=1
 
 # r8: subscriptions are managed in the panel (http://127.0.0.1:9091/ -> 配置).
@@ -96,10 +96,14 @@ FAKE6_PREFER="ipv4"
 FAKE6=""
 
 # experimental: mainland-China destinations (Country.mmdb CN, IPv4 and IPv6) go direct in the eBPF
-# data plane and never reach the core. Only applied when the profile runs in rule mode and its
-# rules reach GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
-# GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it stays off
-# and the panel says which rule stops it.
+# data plane and never reach the core.
+#   0 = off
+#   1 = strict: only when the profile runs in rule mode and its rules reach
+#       GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
+#       GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it
+#       stays off and the panel says which rule stops it
+#   2 = loose: always, whatever the rules say; rules that would have sent a CN address elsewhere
+#       no longer apply to it (the panel lists them), and global mode still sends CN IPs direct
 EBPF_DIRECT_CN=0
 
 # ---- r8 panel ----

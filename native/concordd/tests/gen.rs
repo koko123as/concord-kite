@@ -416,6 +416,62 @@ fn gen() {
             "cn-gate: global mode -> direct-cn: false with the reason",
             status(&g),
         );
+        // ---- loose mode (EBPF_DIRECT_CN=2, NetProxy bypass_rule_set geoip/cn): direct-cn: true
+        // whatever the rules and the mode say; the rules it overrides become warnings
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "2");
+        write(g.d.join("profiles/pf/rules"), "DOMAIN-SUFFIX,google.com,PROXY\n");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        let st = status(&g);
+        c.check(
+            o.rc == 0 && y.contains("\"direct-cn\": true"),
+            "cn-loose: domain rule first -> still direct-cn: true",
+            &y,
+        );
+        c.check(
+            y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
+                && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
+            "cn-loose: both CN list files in the ebpf: section",
+            &y,
+        );
+        c.check(
+            st.contains("\"mode\":\"loose\"")
+                && st.contains("\"active\":true")
+                && st.contains("\"gateOk\":false")
+                && st.contains("\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」"),
+            "cn-loose: status has mode loose, the gate result and the overridden rule as a warning",
+            &st,
+        );
+        c.check(o.err.contains("WARN: 国内直连（宽松）"), "cn-loose: overridden rules are a WARN line", o.both());
+        // loose mode is not bound by global mode either
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "\"2\"");
+        write(&cfg, read(&cfg).replace("mode: rule", "mode: global"));
+        gen_cn(&g);
+        let st = status(&g);
+        c.check(
+            read(&out).contains("\"direct-cn\": true") && st.contains("global 模式：国内 IP 仍在 eBPF 层直连"),
+            "cn-loose: global mode -> direct-cn: true, with a warning",
+            &st,
+        );
+        // a clean profile in loose mode: no warnings; strict and off report their mode too
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "2");
+        let o = gen_cn(&g);
+        let st = status(&g);
+        c.check(
+            st.contains("\"mode\":\"loose\"") && st.contains("\"warnings\":[]") && !o.err.contains("宽松"),
+            "cn-loose: nothing overridden -> no warnings",
+            &st,
+        );
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        gen_cn(&g);
+        c.check(status(&g).contains("\"mode\":\"strict\""), "cn-gate: status mode strict for 1", status(&g));
+        full(&mut g, "cn-gate.yaml");
+        gen_cn(&g);
+        c.check(status(&g).contains("\"mode\":\"off\""), "cn-gate: status mode off by default", status(&g));
         // every profile gets concordd's ebpf: section, so direct-cn is always decided there
         full(&mut g, "full.yaml");
         g.ini("EBPF_DIRECT_CN", "1");

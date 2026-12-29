@@ -111,10 +111,7 @@ function NetworkPage() {
         <Bool k="BLOCK_IPV6" title="阻止 IPv6" sub="没被接管的 IPv6 快速失败，让应用改用 IPv4" />
       </Section>
       <Fake6Status />
-      <Section title="国内直连" icon="globe" footer="规则里 GEOIP,CN,DIRECT 之前没有可能把国内 IP 分到代理的规则（域名、GEOSITE、规则集、IP、进程、端口、REJECT、策略组）时才生效，修改后重新生成配置。">
-        <Bool k="EBPF_DIRECT_CN" title="国内 IP 直连" sub="实验性：国内 IPv4 / IPv6 在 eBPF 层直连，不经过核心" />
-        <CnDirectState />
-      </Section>
+      <CnDirectSection />
       <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
         <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
       </Section>
@@ -176,19 +173,58 @@ function Fake6Status() {
 }
 
 // ---------------------------------------------------------------- eBPF CN direct (EBPF_DIRECT_CN)
-function cnDirectText(on: boolean, c: CnDirectStatus | null | undefined): string {
+const CN_OPTS = [
+  { value: '0', label: '关闭', sub: '国内 IP 照常交给核心按规则分流' },
+  { value: '1', label: '严格（推荐）', sub: '规则里 GEOIP,CN,DIRECT 之前没有可能把国内 IP 分到代理的规则时才生效，结果和核心一致' },
+  { value: '2', label: '宽松', sub: '不看规则：国内 IP 总在 eBPF 层直连，不进核心；之前的规则对国内 IP 不再生效，全局模式也覆盖不了' },
+];
+const CN_MODE: Record<string, CnDirectStatus['mode']> = { '0': 'off', '1': 'strict', '2': 'loose' };
+
+/** the mode the last generation used ('off' / 'strict' / 'loose'); older modules only say enabled */
+const cnMode = (c: CnDirectStatus) => c.mode ?? (c.enabled ? 'strict' : 'off');
+
+function cnDirectText(v: string, c: CnDirectStatus | null | undefined): string {
+  const on = v !== '0';
   if (!c) return on ? '重新生成配置后显示' : '还没有生成过配置';
-  if (c.enabled !== on) return on ? '已打开，重新生成配置后生效' : '已关闭，重新生成配置后生效';
+  if (cnMode(c) !== CN_MODE[v]) return on ? '已修改，重新生成配置后生效' : '已关闭，重新生成配置后生效';
+  if (cnMode(c) === 'loose') return '已生效（宽松）：国内 IP 总在 eBPF 层直连，不经过核心';
   if (c.active) return '已生效：国内 IP 在 eBPF 层直连';
   if (!c.gateOk) return `${on ? '未生效' : '打开后也不会生效'}：${c.reason}`;
   return on ? '未生效' : '规则顺序满足条件，打开后生效';
 }
 
-/** Read-only: what the last generation decided for direct-cn and why (status API cnDirect). */
-function CnDirectState() {
-  const { get } = useSettings();
-  const c = useStore((s) => s.status?.cnDirect);
-  return <ListItem title="状态" subtitle={cnDirectText(get('EBPF_DIRECT_CN') === '1', c)} />;
+/** 网络 → 国内直连: the three-way EBPF_DIRECT_CN choice (like Fake6Prefer), what the last
+ * generation decided (status API cnDirect) and, in loose mode, the rules it overrides. */
+function CnDirectSection() {
+  const { get, save, s } = useSettings();
+  const saving = usePending().includes('正在保存设置');
+  const c = useStore((st) => st.status?.cnDirect);
+  const raw = get('EBPF_DIRECT_CN') || '0';
+  const v = CN_MODE[raw] ? raw : '0';
+  const cur = CN_OPTS.find((o) => o.value === v);
+  const pick = async () => {
+    const n = await optionsSheet({ title: '国内 IP 直连', options: CN_OPTS, value: v });
+    if (n && n !== v) save('EBPF_DIRECT_CN', n);
+  };
+  const loose = v === '2';
+  const warnings = c && cnMode(c) === 'loose' ? (c.warnings ?? []) : [];
+  return (
+    <Section
+      title="国内直连"
+      icon="globe"
+      footer={
+        loose
+          ? '宽松：参考 NetProxy 的 geoip/cn 提前绕过。国内 IP 不进核心、不查规则；全局模式下国内 IP 仍直连。修改后重新生成配置。'
+          : '实验性：国内 IPv4 / IPv6 在 eBPF 层直连，不经过核心。严格模式只在规则顺序满足时生效；修改后重新生成配置。'
+      }
+    >
+      <ListItem title="国内 IP 直连" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving} onClick={pick} />
+      <ListItem title="状态" subtitle={cnDirectText(v, c)} />
+      {loose && <ListItem title="全局模式" subtitle="全局模式下国内 IP 仍直连（eBPF 层先放行，核心的模式管不到）" />}
+      {loose && warnings.length > 0 && <ListItem title={`被覆盖的规则（${warnings.length}）`} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}
+      {loose && c && cnMode(c) === 'loose' && warnings.length === 0 && <ListItem title="被覆盖的规则" subtitle="没有：GEOIP,CN,DIRECT 之前没有会改变国内 IP 去向的规则" />}
+    </Section>
+  );
 }
 
 function DnsPage() {

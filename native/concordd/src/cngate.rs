@@ -21,6 +21,14 @@
 //!
 //! The generator (gen.rs) runs the gate on the rules of the profile it writes; the outcome goes
 //! into run/cn_direct.json, which the status API reports (`cnDirect`) and the panel shows.
+//!
+//! EBPF_DIRECT_CN picks one of three modes (CnMode): 0 off, 1 strict (the gate above decides),
+//! 2 loose. Loose is NetProxy's `bypass_rule_set: ["geoip/cn"]` (docs/config/ebpf.md: matching
+//! traffic never enters ordinary routing, and Proxy mode cannot override the early bypass): CN
+//! destinations go direct in the kernel whatever the rules and the profile's mode say. The gate
+//! is still computed; in loose mode the rules it would have stopped at (every rule before
+//! GEOIP,CN,DIRECT that could give a CN address another target) become `warnings`, so the panel
+//! can say which rules no longer apply to CN addresses.
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -33,6 +41,37 @@ pub const STATUS_FILE: &str = "cn_direct.json";
 /// The CN lists the core reads (relative to the module directory; see CONTRACT / write_cn_lists).
 pub const DIRECT_V4_FILE: &str = "run/kited/cn4.txt";
 pub const DIRECT_V6_FILE: &str = "run/kited/cn6.txt";
+
+/// settings.ini EBPF_DIRECT_CN: 0 off, 1 strict (only when the rule-order gate passes), 2 loose
+/// (always, the gate only warns). Anything else is off, as the old bool switch read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CnMode {
+    Off,
+    Strict,
+    Loose,
+}
+
+impl CnMode {
+    /// a settings.ini value (quotes and blanks around it allowed): "1" strict, "2" loose, else off
+    pub fn parse(v: &str) -> CnMode {
+        let v = v.trim();
+        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v).trim();
+        match v {
+            "1" => CnMode::Strict,
+            "2" => CnMode::Loose,
+            _ => CnMode::Off,
+        }
+    }
+
+    /// run/cn_direct.json `mode`
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CnMode::Off => "off",
+            CnMode::Strict => "strict",
+            CnMode::Loose => "loose",
+        }
+    }
+}
 
 /// One Clash rule, split into its type, payload, target and options.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,18 +305,88 @@ pub fn profile_gate(cfg: &Map) -> Result<(), GateReason> {
     cn_direct_gate(&rules)
 }
 
+/// at most this many rule warnings are listed; the rest are counted in one more line
+pub const MAX_WARNINGS: usize = 20;
+
+/// Loose mode: what no longer applies to CN addresses because the kernel sends them direct before
+/// the core sees them. Every rule before the first GEOIP,CN,DIRECT that the gate would stop at
+/// (a MATCH ends the list), plus a note when the profile is not in rule mode or has no
+/// GEOIP,CN,DIRECT at all. Empty when nothing is overridden.
+pub fn loose_warnings(cfg: &Map) -> Vec<String> {
+    let mut w = Vec::new();
+    if let Some(m) = cfg.get("mode").and_then(Value::as_str) {
+        if !m.trim().eq_ignore_ascii_case("rule") {
+            w.push(format!("配置是 {} 模式：国内 IP 仍在 eBPF 层直连，不按这个模式走核心", m.trim()));
+        }
+    }
+    let rules: Vec<Rule> = match cfg.get("rules") {
+        Some(Value::Arr(a)) => a.iter().map(Rule::from_value).collect(),
+        _ => Vec::new(),
+    };
+    let mut listed = 0usize;
+    let mut more = 0usize;
+    let mut push = |w: &mut Vec<String>, s: String| {
+        if listed < MAX_WARNINGS {
+            w.push(s);
+            listed += 1;
+        } else {
+            more += 1;
+        }
+    };
+    let mut anchored = false;
+    let mut ended = false;
+    for (i, r) in rules.iter().enumerate() {
+        if r.is_anchor() {
+            anchored = true;
+            break;
+        }
+        if r.kind == "MATCH" {
+            if r.target != "DIRECT" {
+                push(&mut w, format!("第 {} 条规则「{}」：国内 IP 不再走它，直接直连", i + 1, r.raw));
+            }
+            ended = true;
+            break;
+        }
+        if r.target == "DIRECT" && !r.kind.is_empty() {
+            continue;
+        }
+        if let Some(what) = barrier(r) {
+            push(&mut w, format!("第 {} 条规则「{}」（{what}）：对国内 IP 不再生效，国内 IP 直接直连", i + 1, r.raw));
+        }
+    }
+    if more > 0 {
+        w.push(format!("另有 {more} 条规则同样对国内 IP 不再生效"));
+    }
+    if !anchored && !ended {
+        w.push("规则里没有 GEOIP,CN,DIRECT：原本不直连的国内 IP 现在也直连".to_string());
+    }
+    w
+}
+
 /// What the generator decided for one profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CnState {
     /// settings.ini EBPF_DIRECT_CN
-    pub enabled: bool,
+    pub mode: CnMode,
+    /// the rule-order gate (computed in every mode; only strict mode is bound by it)
     pub gate: Result<(), GateReason>,
+    /// loose mode: rules (and the profile mode) the early direct overrides for CN addresses
+    pub warnings: Vec<String>,
 }
 
 impl CnState {
-    /// `settings.ebpf_direct_cn && gate.is_ok()`: what the `ebpf:` section gets as direct-cn
+    /// the switch is not off
+    pub fn enabled(&self) -> bool {
+        self.mode != CnMode::Off
+    }
+
+    /// what the `ebpf:` section gets as direct-cn: strict needs the gate, loose does not
     pub fn active(&self) -> bool {
-        self.enabled && self.gate.is_ok()
+        match self.mode {
+            CnMode::Off => false,
+            CnMode::Strict => self.gate.is_ok(),
+            CnMode::Loose => true,
+        }
     }
 
     /// run/cn_direct.json (the status API's `cnDirect`)
@@ -286,14 +395,17 @@ impl CnState {
             Ok(()) => (String::new(), 0, String::new()),
             Err(r) => (r.to_string(), r.index(), r.rule().to_string()),
         };
+        let warnings: Vec<String> = self.warnings.iter().map(|w| json_str(w)).collect();
         format!(
-            "{{\"enabled\":{},\"active\":{},\"gateOk\":{},\"reason\":{},\"index\":{},\"rule\":{}}}",
-            self.enabled,
+            "{{\"enabled\":{},\"mode\":{},\"active\":{},\"gateOk\":{},\"reason\":{},\"index\":{},\"rule\":{},\"warnings\":[{}]}}",
+            self.enabled(),
+            json_str(self.mode.as_str()),
             self.active(),
             self.gate.is_ok(),
             json_str(&reason),
             index,
-            json_str(&rule)
+            json_str(&rule),
+            warnings.join(",")
         )
     }
 }
@@ -312,10 +424,11 @@ pub fn apply_section(eb: &mut Map, st: &CnState) {
     }
 }
 
-/// The gate for this profile, applied to its `ebpf:` section when it has one (a profile without
-/// one is left alone).
-pub fn apply(cfg: &mut Map, enabled: bool) -> CnState {
-    let st = CnState { enabled, gate: profile_gate(cfg) };
+/// The gate for this profile (and in loose mode its warnings), applied to its `ebpf:` section
+/// when it has one (a profile without one is left alone).
+pub fn apply(cfg: &mut Map, mode: CnMode) -> CnState {
+    let warnings = if mode == CnMode::Loose { loose_warnings(cfg) } else { Vec::new() };
+    let st = CnState { mode, gate: profile_gate(cfg), warnings };
     if let Some(Value::Obj(eb)) = cfg.get_mut("ebpf") {
         apply_section(eb, &st);
     }
@@ -486,34 +599,38 @@ mod tests {
     fn section_follows_setting_and_gate() {
         let rules = ["GEOIP,CN,DIRECT", "MATCH,Proxy"];
         let mut on = cfg(None, &rules, true);
-        let st = apply(&mut on, true);
+        let st = apply(&mut on, CnMode::Strict);
         assert!(st.active());
         assert_eq!(eb(&on).get("direct-cn"), Some(&Value::Bool(true)));
         assert_eq!(eb(&on).get("direct-v4-file").and_then(Value::as_str), Some(DIRECT_V4_FILE));
         assert_eq!(eb(&on).get("direct-v6-file").and_then(Value::as_str), Some(DIRECT_V6_FILE));
         // setting off: false, no file fields, gate still reported
         let mut off = cfg(Some("rule"), &rules, true);
-        let st = apply(&mut off, false);
+        let st = apply(&mut off, CnMode::Off);
         assert!(!st.active() && st.gate.is_ok());
         assert_eq!(eb(&off).get("direct-cn"), Some(&Value::Bool(false)));
         assert!(eb(&off).get("direct-v4-file").is_none() && eb(&off).get("direct-v6-file").is_none());
         // setting on, gate closed
         let mut bad = cfg(None, &["DOMAIN-SUFFIX,x.com,Proxy", "GEOIP,CN,DIRECT"], true);
-        let st = apply(&mut bad, true);
+        let st = apply(&mut bad, CnMode::Strict);
         assert!(!st.active());
         assert_eq!(eb(&bad).get("direct-cn"), Some(&Value::Bool(false)));
         // not rule mode
         let mut g = cfg(Some("Global"), &rules, true);
-        assert_eq!(apply(&mut g, true).gate, Err(GateReason::Mode("Global".into())));
+        assert_eq!(apply(&mut g, CnMode::Strict).gate, Err(GateReason::Mode("Global".into())));
         // no ebpf: section: nothing added
         let mut none = cfg(None, &rules, false);
-        assert!(apply(&mut none, true).active());
+        assert!(apply(&mut none, CnMode::Strict).active());
         assert!(none.get("ebpf").is_none());
     }
 
     #[test]
     fn status_file_round_trip() {
-        let st = CnState { enabled: true, gate: gate(&["DOMAIN,a.com,Proxy", "GEOIP,CN,DIRECT"]) };
+        let st = CnState {
+            mode: CnMode::Strict,
+            gate: gate(&["DOMAIN,a.com,Proxy", "GEOIP,CN,DIRECT"]),
+            warnings: Vec::new(),
+        };
         let j = crate::json::parse(&st.to_json()).unwrap();
         assert_eq!(j.get("enabled"), Some(&Value::Bool(true)));
         assert_eq!(j.get("active"), Some(&Value::Bool(false)));
@@ -529,5 +646,114 @@ mod tests {
         std::fs::write(d.join(STATUS_FILE), "garbage").unwrap();
         assert_eq!(status_json(&d), "null");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mode_parses_old_and_new_values() {
+        assert_eq!(CnMode::parse("0"), CnMode::Off);
+        assert_eq!(CnMode::parse("1"), CnMode::Strict);
+        assert_eq!(CnMode::parse("\"1\""), CnMode::Strict);
+        assert_eq!(CnMode::parse(" 2 "), CnMode::Loose);
+        assert_eq!(CnMode::parse("\"2\""), CnMode::Loose);
+        // what the old bool switch did not take as on stays off
+        for v in ["", "3", "true", "yes", "01", "\"\""] {
+            assert_eq!(CnMode::parse(v), CnMode::Off, "{v:?}");
+        }
+        assert_eq!([CnMode::Off.as_str(), CnMode::Strict.as_str(), CnMode::Loose.as_str()], ["off", "strict", "loose"]);
+    }
+
+    #[test]
+    fn loose_is_active_whatever_the_gate_says() {
+        let rules =
+            ["GEOSITE,category-ads-all,REJECT", "DOMAIN-SUFFIX,google.com,Proxy", "GEOIP,CN,DIRECT", "MATCH,Proxy"];
+        let mut c = cfg(None, &rules, true);
+        let st = apply(&mut c, CnMode::Loose);
+        assert!(st.active() && st.enabled());
+        assert!(st.gate.is_err(), "the gate is still computed");
+        assert_eq!(eb(&c).get("direct-cn"), Some(&Value::Bool(true)));
+        assert_eq!(eb(&c).get("direct-v4-file").and_then(Value::as_str), Some(DIRECT_V4_FILE));
+        assert_eq!(eb(&c).get("direct-v6-file").and_then(Value::as_str), Some(DIRECT_V6_FILE));
+        assert_eq!(st.warnings.len(), 2, "{:?}", st.warnings);
+        assert!(
+            st.warnings[0].starts_with("第 1 条规则「GEOSITE,category-ads-all,REJECT」（拦截规则）"),
+            "{:?}",
+            st.warnings
+        );
+        assert!(st.warnings[1].contains("第 2 条规则「DOMAIN-SUFFIX,google.com,Proxy」（域名类规则）"));
+        assert!(st.warnings[1].contains("对国内 IP 不再生效"));
+        // the same profile in strict mode: closed, no warnings
+        let mut s2 = cfg(None, &rules, true);
+        let st = apply(&mut s2, CnMode::Strict);
+        assert!(!st.active() && st.warnings.is_empty());
+        assert_eq!(eb(&s2).get("direct-cn"), Some(&Value::Bool(false)));
+        // off: nothing, whatever the rules
+        let mut o = cfg(None, &rules, true);
+        let st = apply(&mut o, CnMode::Off);
+        assert!(!st.active() && !st.enabled() && st.warnings.is_empty());
+    }
+
+    #[test]
+    fn loose_overrides_global_mode() {
+        // NetProxy: Proxy (global) mode cannot override the early bypass
+        let mut g = cfg(Some("global"), &["GEOIP,CN,DIRECT", "MATCH,Proxy"], true);
+        let st = apply(&mut g, CnMode::Loose);
+        assert!(st.active());
+        assert_eq!(st.gate, Err(GateReason::Mode("global".into())));
+        assert_eq!(eb(&g).get("direct-cn"), Some(&Value::Bool(true)));
+        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
+        assert!(st.warnings[0].contains("global 模式") && st.warnings[0].contains("仍在 eBPF 层直连"));
+    }
+
+    #[test]
+    fn loose_warnings_cover_match_missing_anchor_and_overflow() {
+        let w = |mode: Option<&str>, rules: &[&str]| loose_warnings(&cfg(mode, rules, false));
+        // a clean profile: nothing overridden
+        assert!(
+            w(None, &["DOMAIN-SUFFIX,cn,DIRECT", "GEOIP,CN,DIRECT", "DOMAIN,a.com,Proxy", "MATCH,Proxy"]).is_empty()
+        );
+        assert!(w(Some("rule"), &["GEOIP,US,Proxy", "IP-CIDR,10.0.0.0/8,Proxy", "GEOIP,CN,DIRECT"]).is_empty());
+        // MATCH before the anchor: it no longer gets CN addresses; nothing after it is listed
+        let m = w(None, &["DOMAIN,a.com,Proxy", "MATCH,Proxy", "GEOIP,CN,DIRECT", "DOMAIN,b.com,Proxy"]);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m[1].starts_with("第 2 条规则「MATCH,Proxy」"), "{m:?}");
+        // MATCH,DIRECT changes nothing
+        assert!(w(None, &["MATCH,DIRECT"]).is_empty());
+        // no anchor and no MATCH
+        let n = w(None, &["DOMAIN,a.com,Proxy"]);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n[1].contains("没有 GEOIP,CN,DIRECT"));
+        assert_eq!(w(None, &[]).len(), 1);
+        // more than MAX_WARNINGS rules: the rest counted in one line
+        let many: Vec<String> = (0..MAX_WARNINGS + 5).map(|i| format!("DOMAIN,d{i}.com,Proxy")).collect();
+        let mut rules: Vec<&str> = many.iter().map(String::as_str).collect();
+        rules.push("GEOIP,CN,DIRECT");
+        let o = w(None, &rules);
+        assert_eq!(o.len(), MAX_WARNINGS + 1, "{o:?}");
+        assert_eq!(o[MAX_WARNINGS], "另有 5 条规则同样对国内 IP 不再生效");
+    }
+
+    #[test]
+    fn status_file_has_mode_and_warnings() {
+        let mut c = cfg(None, &["DOMAIN,a.com,Proxy", "GEOIP,CN,DIRECT"], true);
+        let st = apply(&mut c, CnMode::Loose);
+        let j = crate::json::parse(&st.to_json()).unwrap();
+        assert_eq!(j.get("mode").and_then(Value::as_str), Some("loose"));
+        assert_eq!(j.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(j.get("active"), Some(&Value::Bool(true)));
+        assert_eq!(j.get("gateOk"), Some(&Value::Bool(false)));
+        assert!(j.get("reason").and_then(Value::as_str).unwrap().contains("第 1 条规则"));
+        match j.get("warnings") {
+            Some(Value::Arr(a)) => {
+                assert_eq!(a.len(), 1);
+                assert!(a[0].as_str().unwrap().contains("DOMAIN,a.com,Proxy"));
+            }
+            o => panic!("warnings: {o:?}"),
+        }
+        let off = CnState { mode: CnMode::Off, gate: Ok(()), warnings: Vec::new() };
+        let j = crate::json::parse(&off.to_json()).unwrap();
+        assert_eq!(j.get("mode").and_then(Value::as_str), Some("off"));
+        assert_eq!(j.get("warnings"), Some(&Value::Arr(Vec::new())));
+        let strict = CnState { mode: CnMode::Strict, gate: Ok(()), warnings: Vec::new() };
+        assert!(strict.to_json().contains("\"mode\":\"strict\""));
     }
 }
