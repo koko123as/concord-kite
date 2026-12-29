@@ -1018,6 +1018,13 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-bypass.txt"), body.as_bytes(), 0o644) {
             warn(&format!("WARN: kite-bypass 网段未写出：{e}"));
         }
+        let cn_body = kite_cn_from_lists(&lay.run);
+        if cn_body.is_empty() {
+            warn("WARN: kite-cn 网段来源（run/kited/cn4.txt、cn6.txt / Country.mmdb）取不到，写出空文件");
+        }
+        if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-cn.txt"), cn_body.as_bytes(), 0o644) {
+            warn(&format!("WARN: kite-cn 网段未写出：{e}"));
+        }
         text = with_providers(&text, rp)?;
     }
     // the uids excluded from the CN direct networks (direct-cn-exclude-uid-file), resolved again
@@ -1106,6 +1113,7 @@ fn with_providers(text: &str, rp: Value) -> R<String> {
     Ok(json::pretty_after(head.to_string(), &Value::Obj(m)))
 }
 
+#[allow(dead_code)]
 fn flag(ini: &Ini, k: &str, d: &str) -> bool {
     setting(ini, k, d) == "1"
 }
@@ -1126,13 +1134,17 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     let mut uids: Vec<u32> = got.iter().filter_map(|u| u.parse().ok()).collect();
     uids.sort_unstable();
     uids.dedup();
-    let path = |pre: &str, en: &str, dns: &str| EbPath {
-        enabled: flag(ini, &format!("{pre}_ENABLED"), en),
-        data_plane: setting(ini, &format!("{pre}_DATA_PLANE"), "socket_assign"),
-        dns_mode: setting(ini, &format!("{pre}_DNS_MODE"), dns),
-        ipv6: flag(ini, &format!("{pre}_IPV6"), "0"),
-        bypass_private: flag(ini, &format!("{pre}_BYPASS_PRIVATE_ADDRESS"), "1"),
-        bypass_cn: flag(ini, &format!("{pre}_BYPASS_CN"), "0"),
+    // keys missing from settings.ini fall back to settings.def's fresh-install defaults
+    let def = |k: &str| crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default();
+    let sv = |k: &str| setting(ini, k, &def(k));
+    let fl = |k: &str| sv(k) == "1";
+    let path = |pre: &str| EbPath {
+        enabled: fl(&format!("{pre}_ENABLED")),
+        data_plane: sv(&format!("{pre}_DATA_PLANE")),
+        dns_mode: sv(&format!("{pre}_DNS_MODE")),
+        ipv6: fl(&format!("{pre}_IPV6")),
+        bypass_private: fl(&format!("{pre}_BYPASS_PRIVATE_ADDRESS")),
+        bypass_cn: fl(&format!("{pre}_BYPASS_CN")),
         bypass_rule_set: words(ini, &format!("{pre}_BYPASS_RULE_SET")),
         interface: words(ini, &format!("{pre}_INTERFACE")),
     };
@@ -1140,21 +1152,55 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     if network.is_empty() {
         network = vec!["tcp".into(), "udp".into()];
     }
-    let mut shared = path("EBPF_SHARED", "1", "hijack");
-    shared.data_plane = setting(ini, "EBPF_SHARED_DATA_PLANE", "socket_assign");
+    let shared = path("EBPF_SHARED");
     EbSpec {
         network,
         udp_timeout: num_of(&setting(ini, "EBPF_UDP_TIMEOUT", "300")),
         tc_priority: num_of(&setting(ini, "EBPF_TC_PRIORITY", "1")),
         routing_mark: routing_mark(&setting(ini, "ROUTING_MARK", "0x2000000")) as u64,
-        local: path("EBPF_LOCAL", "1", "respect_policy"),
+        local: path("EBPF_LOCAL"),
         shared,
         whitelist: sel.proxy_mode,
         uids,
         include_android_user: words(ini, "EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
         root_policy: setting(ini, "ROOT_POLICY", "default"),
-        direct: false,
+        direct: saved_direct(&lay.run),
     }
+}
+
+/// The actual outbound mode as concordd saved it: run/wifi_direct.json says the core was put in
+/// `direct` (Wi-Fi auto direct, wifidirect.rs::State) and nobody chose another mode since.
+/// TODO(B3): a `direct` chosen by hand over the controller is not saved anywhere yet, so it
+/// reads false here (generation does not ask the live core).
+fn saved_direct(run: &Path) -> bool {
+    let st = crate::wifidirect::State::load(&run.join(crate::wifidirect::STATE_FILE));
+    st.active && !st.manual
+}
+
+/// kite-cn ipcidr body: run/kited/cn4.txt + cn6.txt (written from Country.mmdb when missing);
+/// empty when neither source is there
+fn kite_cn_from_lists(run: &Path) -> String {
+    let dir = run.join("kited");
+    let db = run.join("Country.mmdb");
+    if (!dir.join("cn4.txt").is_file() || !dir.join("cn6.txt").is_file()) && db.is_file() {
+        if let Err(e) = crate::mmdb::write_cn_lists(&db, &dir) {
+            warn(&format!("WARN: 国内网段未从 Country.mmdb 写出：{e}"));
+        }
+    }
+    let parts: Vec<String> = ["cn4.txt", "cn6.txt"].iter().filter_map(|f| read_text(&dir.join(f))).collect();
+    merge_cidr_lists(&parts)
+}
+
+/// ipcidr text lists merged in order: blank and `#` lines dropped, repeats kept once
+pub fn merge_cidr_lists(parts: &[String]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let out: Vec<&str> = parts
+        .iter()
+        .flat_map(|p| p.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && seen.insert(*l))
+        .collect();
+    if out.is_empty() { String::new() } else { out.join("\n") + "\n" }
 }
 
 /// p.ebpf: the kite-ebpf listener (Null, with a WARN, when the settings cannot be projected)
@@ -1412,6 +1458,37 @@ mod tests {
         assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
         assert!(v.contains(r#""bypass-rule-set":["kite-bypass","kite-cn"]"#), "{v}");
         assert!(v.contains(r#""dns-hijack":["any:53"]"#), "{v}");
+    }
+
+    #[test]
+    fn gen_settings_to_listener_defaults() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-eb-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let lay = Layout::at(d.clone(), |_, v| PathBuf::from(v));
+        // an empty settings.ini: every EBPF_* key falls back to settings.def
+        let s = eb_spec(&lay, &Ini::parse(""));
+        assert!(!s.shared.enabled && s.local.enabled, "{s:?}");
+        assert!(s.local.ipv6 && s.shared.ipv6 && s.local.bypass_cn && s.shared.bypass_cn, "{s:?}");
+        assert!(!s.direct);
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""shared":{"enabled":false}"#), "{v}");
+        assert!(v.contains(r#""ipv6":true"#) && v.contains(r#""bypass-rule-set":["kite-bypass","kite-cn"]"#), "{v}");
+        // a key that is set wins over the default
+        let s = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_IPV6=0\nEBPF_LOCAL_BYPASS_CN=0\n"));
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""ipv6":false"#) && v.contains(r#""bypass-rule-set":["kite-bypass"]"#), "{v}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gen_kite_providers_merge() {
+        let (rp, bypass) = kite_providers(&["223.5.5.5".into(), "udp://[2400:3200::1]:53".into()]);
+        let rp = json::compact(&rp);
+        assert!(rp.contains(r#""path":"./providers/kite-bypass.txt""#) && rp.contains(r#""path":"./providers/kite-cn.txt""#), "{rp}");
+        assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("10.0.0.0/8\n"), "{bypass}");
+        let cn = merge_cidr_lists(&["1.0.1.0/24\n# c\n\n1.0.2.0/23\n".into(), "1.0.1.0/24\n240e::/20\n".into()]);
+        assert_eq!(cn, "1.0.1.0/24\n1.0.2.0/23\n240e::/20\n");
+        assert_eq!(merge_cidr_lists(&[]), "");
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl Layout {
         Layout::at(env("CONCORD_DIR", "/data/adb/concord"), env)
     }
 
-    fn at(dir: PathBuf, env: impl Fn(&str, &str) -> PathBuf) -> Self {
+    pub(crate) fn at(dir: PathBuf, env: impl Fn(&str, &str) -> PathBuf) -> Self {
         let run = dir.join("run");
         Layout {
             prof: dir.join("profiles"),
