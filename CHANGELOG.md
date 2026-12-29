@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发版
+
+### 新增
+- eBPF 能力诊断：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
+- 启动前预检：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
+
 ## r9-fix2（2026-12-29）
 
 ### 修复
