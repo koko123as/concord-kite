@@ -40,7 +40,7 @@ impl Gen {
     fn setup(&mut self) {
         let d = &self.d;
         rm(d);
-        for s in ["scripts", "bin", "lib", "run", "profiles", "override"] {
+        for s in ["scripts", "bin", "run", "profiles", "override"] {
             mkdirs(d.join(s));
         }
         let repo = repo();
@@ -54,10 +54,9 @@ impl Gen {
         write(d.join("token"), "tok123\n");
         write(d.join("override/options"), "LOG_LEVEL=\nIPV6=0\nSNIFFER=1\n");
         symlink(&self.qjs, d.join("bin/qjs"));
-        // the core sanitize runs (lib/ld-musl-aarch64.so.1 bin/concord ... -d DIR): the stub
-        // rejects the first proxy of type bogus in DIR/p.yaml
-        stub(d.join("lib/ld-musl-aarch64.so.1"));
-        write(d.join("bin/concord"), "");
+        // the core sanitize runs (bin/concord run ... -d DIR, the static core directly): the
+        // stub rejects the first proxy of type bogus in DIR/p.yaml
+        stub_with(d.join("bin/concord"), "sanitize-core", &[]);
         self.no_sub_dns = false;
     }
     fn ini(&self, k: &str, v: &str) {
@@ -98,7 +97,14 @@ impl Gen {
             .env("CONCORD_DIR", &self.d)
             .env("CONCORD_JS_TMP", t.path())
             .env("NO_SUB_DNS", if self.no_sub_dns { "1" } else { "" })
-            .env("OVERRIDE_NO_DROP", "1"));
+            .env("OVERRIDE_NO_DROP", "1")
+            // the per-app selection's sources (the ebpf: section's uids)
+            .env("CONCORD_PKG_LIST", t.join("packages.list"))
+            .env("CONCORD_USER_DIR", t.join("users")));
+        // the ebpf: section names files under the data directory: the device's path in the golden
+        if o.rc == 0 && out.is_file() {
+            write(&out, read(&out).replace(&self.d.display().to_string(), "/data/adb/concord"));
+        }
         let lvl = Regex::new(r"^(WARN|INFO|ERROR):").unwrap();
         let err: String = o.err.lines().filter(|l| lvl.is_match(l)).map(|l| format!("{l}\n")).collect();
         let skipped = read(self.d.join("run/skipped.txt"));
@@ -283,6 +289,41 @@ fn gen() {
     write(g.d.join("profiles/pf/script.js"), "const main = (c) => { throw new Error(\"boom\") }\n");
     g.case(&mut c, "full-override-error", 0);
 
+    // ---- the core's ebpf: section (docs/ebpf-config.md): settings.ini and the per-app selection
+    write(g.t.join("packages.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\n");
+    // users 0 and 10 (a work profile with the chat app only)
+    mkdirs(g.t.join("users/0"));
+    mkdirs(g.t.join("users/10/com.example.chat"));
+    full(&mut g, "full.yaml");
+    g.ini("APP_MODE", "proxy");
+    g.ini("PROXY_PACKAGES", "\"com.example.chat com.example.gone\"");
+    g.case(&mut c, "ebpf-apps-proxy", 0); // uid-mode proxy, the chat app's uids in users 0 and 10
+    if only.is_empty() {
+        c.check(
+            read(g.d.join("run/kited/uids")) == "10100\n1010100\n",
+            "ebpf-apps-proxy: uid-file written with the selected apps' uids",
+            format!("run/kited/uids: {:?}", read(g.d.join("run/kited/uids"))),
+        );
+    }
+    full(&mut g, "full.yaml");
+    g.ini("APP_MODE", "bypass");
+    g.ini("BYPASS_PACKAGES", "\"com.example.video\"");
+    g.ini("PROXY_HOTSPOT", "0");
+    g.case(&mut c, "ebpf-apps-bypass-no-hotspot", 0);
+    full(&mut g, "full.yaml");
+    g.ini("PROXY_HOTSPOT", "1");
+    g.ini("HOTSPOT_IFACES", "\"ap+ rndis+\"");
+    g.ini("IPV6_TPROXY", "1");
+    g.ini("IPV6_FAKE", "1");
+    g.ini("FAKE6_PREFER", "ipv6");
+    g.ini("TPROXY_PORT", "7999");
+    g.ini("ROUTING_MARK", "0x4000000");
+    g.ini("EBPF_TC_PRIO", "3");
+    g.ini("DNS_UPSTREAMS", "\"1.1.1.1\"");
+    g.case(&mut c, "ebpf-settings", 0); // hotspot, IPv6 + fake IPv6, own port / mark / prio / DNS
+    full(&mut g, "full-ebpf.yaml");
+    g.case(&mut c, "ebpf-from-subscription-dropped", 0); // the subscription's own ebpf: is replaced
+
     // ---- eBPF CN direct (cngate.rs): direct-cn in the ebpf: section only with EBPF_DIRECT_CN=1 and
     // GEOIP,CN,DIRECT before any rule that could route a CN address elsewhere; the outcome and
     // its reason in run/cn_direct.json (status API cnDirect)
@@ -361,11 +402,15 @@ fn gen() {
             "cn-gate: global mode -> direct-cn: false with the reason",
             status(&g),
         );
-        // a profile without an ebpf: section is left alone (status still written)
+        // every profile gets concordd's ebpf: section, so direct-cn is always decided there
         full(&mut g, "full.yaml");
         g.ini("EBPF_DIRECT_CN", "1");
         gen_cn(&g);
-        c.check(!read(&out).contains("direct-cn"), "cn-gate: no ebpf: section -> nothing added", "direct-cn added");
+        c.check(
+            read(&out).contains("\"direct-cn\""),
+            "cn-gate: concordd's ebpf: section always says direct-cn",
+            read(&out),
+        );
         c.check(status(&g).contains("\"enabled\":true"), "cn-gate: status written for every generation", status(&g));
     }
 

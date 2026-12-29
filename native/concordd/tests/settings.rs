@@ -211,7 +211,11 @@ fn settings() {
         "concordd ebpf keeps its own reserved lists",
     );
     c.not(&e, "\"10\\.0\\.0\\.0/8\\|\"192\\.168\\.0\\.0/16", "concordd ebpf: no hard-coded reserved list");
-    c.has(&repo.join("native/kited/build.rs"), "settings.def", "kited: DEFAULT_BYPASS generated from settings.def");
+    c.has(
+        &repo.join("native/core-ebpf/build.rs"),
+        "settings.def",
+        "core-ebpf: DEFAULT_BYPASS generated from settings.def",
+    );
     c.check(
         read(repo.join("native/concordd/src/module.rs")).contains("crate::settings::migrate_file("),
         "concordd install migrates through concordd settings",

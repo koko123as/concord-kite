@@ -1,6 +1,6 @@
 //! Builds the eBPF programs (ebpf/, own workspace) with nightly + bpf-linker for
 //! bpfel-unknown-none and copies the object into OUT_DIR for `include_bytes_aligned!` (what
-//! `cargo xtask build-kited` did for kited), and generates the default bypass list / DNS upstreams
+//! the removed `cargo xtask build-kited` did for kited), and generates the default bypass list / DNS upstreams
 //! from the module's single settings definition (files/scripts/settings.def: @list RESERVED4, the
 //! DNS_UPSTREAMS default).
 //!

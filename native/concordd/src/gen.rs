@@ -4,6 +4,10 @@
 //!   current profile in "nodes" mode -> the template (profile.yaml or the built-in one), the
 //!       subscription used as a proxy provider only (r7 behaviour);
 //!   no profiles at all              -> r7 behaviour exactly (SUB_URL / profile.yaml).
+//! Every mode gets the top-level `ebpf:` section the core runs the eBPF data plane from
+//! (docs/ebpf-config.md, `ebpf::Eb::core_section`): settings.ini gives the port, marks, table,
+//! priorities, bypass list, hotspot and IPv6 options, the per-app selection (`concordd apps`) the
+//! uid mode and uids (also written to run/kited/uids); a profile's own `ebpf:` is dropped.
 //! Env: NO_SUB_DNS=1 forces the built-in DNS. Messages for the user go to stderr as
 //! "WARN: " / "INFO: " / "ERROR: " lines, which `concordd service` shows; exit 1 on an error.
 //!
@@ -99,6 +103,8 @@ pub struct Params {
     /// settings.ini EBPF_DIRECT_CN: the `ebpf:` section may send CN destinations direct when the
     /// rule-order gate allows it (cngate.rs)
     pub direct_cn: bool,
+    /// the top-level `ebpf:` section (ebpf::Eb::core_section; Null: none)
+    pub ebpf: Value,
 }
 
 /// settings.ini value (the shell sourced it, so the env stood in for a missing key); empty means
@@ -224,6 +230,8 @@ const DROP: &[&str] = &[
     "vmess-config",
     "shadowsocks-config",
     "profile",
+    // the eBPF data plane is the module's (concordd writes it from settings.ini and the apps)
+    "ebpf",
 ];
 const KEEPALIVE_DROP: &[&str] = &["keep-alive-interval", "keep-alive-idle", "disable-keep-alive", "tcp-concurrent"];
 const LEVELS: &[&str] = &["silent", "error", "warning", "info", "debug"];
@@ -492,6 +500,10 @@ pub fn build(p: &Params, src: Sources) -> R<(String, crate::cngate::CnState)> {
         l.insert("users", Value::Arr(vec![Value::Obj(user)]));
         out.insert("listeners", Value::Arr(vec![Value::Obj(l)]));
     }
+    // the core runs the eBPF data plane from this section (docs/ebpf-config.md)
+    if p.ebpf != Value::Null {
+        out.insert("ebpf", p.ebpf.clone());
+    }
     if p.keepalive {
         out.insert("keep-alive-interval", Value::Num(60.0));
         out.insert("keep-alive-idle", Value::Num(600.0));
@@ -617,11 +629,8 @@ rules:
 fn core_rejects(lay: &Layout, sd: &Path) -> Option<usize> {
     let log = sd.join("log");
     let f = fs::File::create(&log).ok()?;
-    let mut c = Command::new(lay.lib().join("ld-musl-aarch64.so.1"));
-    c.arg("--library-path")
-        .arg(lay.lib())
-        .arg(lay.bin("concord"))
-        .arg("run")
+    let mut c = lay.core_cmd("");
+    c.arg("run")
         .arg("-c")
         .arg(sd.join("c.yaml"))
         .arg("-d")
@@ -931,6 +940,8 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         routing_mark: routing_mark(&setting(&ini, "ROUTING_MARK", "0x2000000")),
         secret: util::token(lay),
         direct_cn: setting(&ini, "EBPF_DIRECT_CN", "0") == "1",
+        // settings.ini (ports, marks, IPv6, hotspot) and the per-app selection (apps)
+        ebpf: crate::ebpf::Eb::new(lay).core_section(),
     };
     let rules_file = if cur.is_empty() { lay.ovr.join("rules") } else { lay.profile_file(&cur, "rules") };
     let rules = if nonempty(&rules_file) { read_text(&rules_file) } else { None };

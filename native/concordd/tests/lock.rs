@@ -1,5 +1,5 @@
-//! State lock (concordd service: take / inherit / stale; concordd ebpf: never taken by the
-//! supervisor or the network-change reset). (Was tests/lock.sh.)
+//! State lock (concordd service: take / inherit / stale; concordd service rules: takes none;
+//! the daemon's core watch only tries it). (Was tests/lock.sh.)
 mod common;
 use common::*;
 use std::process::Command;
@@ -116,29 +116,18 @@ fn lock() {
         "action.sh: concordd service action takes the lock",
         "action: no lock",
     );
+    // the helper rules run under their caller's lock (service start / stop, the supervisor, the
+    // panel) and never take it themselves; the daemon's watch of the core's data plane tries it
+    // once per pass and skips while someone holds it
     let e = repo.join("native/concordd/src/ebpf.rs");
-    c.not(&e, "take_lock\\|STATE_LOCK", "concordd ebpf: core_reset and the supervisor run outside the lock");
-    // awk '/fn supervise\(/,/^    }$/': the supervisor's body drops CONCORD_LOCKED
-    let es = read(&e);
-    let body: String = es
-        .lines()
-        .skip_while(|l| !l.contains("fn supervise("))
-        .scan(false, |end, l| {
-            if *end {
-                return None;
-            }
-            if l == "    }" {
-                *end = true;
-            }
-            Some(format!("{l}\n"))
-        })
-        .collect();
+    c.not(&e, "take_lock\\|STATE_LOCK", "concordd service rules / ebpf status take no lock of their own");
+    let w = read(repo.join("native/concordd/src/watch.rs"));
     c.check(
-        body.contains("remove_var(\"CONCORD_LOCKED\")"),
-        "concordd ebpf: supervisor drops CONCORD_LOCKED",
-        "supervisor keeps CONCORD_LOCKED",
+        w.contains("STATE_LOCK.take(p, Duration::ZERO)") && !w.contains("take_lock"),
+        "the core watch tries the state lock without waiting",
+        "watch.rs does not try the lock",
     );
     // (the Clash API client is concordd's in-process service::clash, covered by its unit tests;
-    // tests/dataplane checks the network-change reset `concordd ebpf` sends to a stand-in)
+    // tests/dataplane checks the GET /ebpf it sends to a stand-in)
     c.done();
 }

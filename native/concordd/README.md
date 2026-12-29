@@ -6,24 +6,26 @@ One process (r8-fix30) for what used to be three shell parts:
   `127.0.0.1:WEB_PORT`, answered natively with the contract of the r8-fix29 CGI (token / Host /
   Origin checks, status codes, JSON shapes, messages; `tests/api.rs` holds the recorded answers).
   Reads never start a process; changes run `concordd service apply / start / stop / rollback`
-  (and `concordd ebpf`) as a child process under the state lock, with a time limit for its process group.
+  (and `concordd service rules`) as a child process under the state lock, with a time limit for its process group.
 - **service** (was `concord.sh`): `concordd service start|stop|restart|status|apply|reload|
   rollback|revisions|token|panel|diag|web|action` (`src/service.rs`), same output and service.log
   lines (`tests/service.rs` golden from the old script).
-- **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`); a
-  tiny `concordd guard` restarts `serve` when it dies unexpectedly (1 s .. 30 s back-off).
+- **its own lifecycle** (was `web.sh`): `concordd web start|stop|restart|status` (`src/web.rs`):
+  `serve` runs in its own session with oom_score_adj -1000; nothing restarts it after a crash.
 - **core supervision** (was `watchdog.sh`): `concordd ctl core-start [GIDRUN]` / `core-stop` from
   `concordd service`; the core is the daemon's child and a thread blocks in `wait()`; a core that outlives
   a daemon restart is adopted through its pidfd.
 - **auto update** (was `updater.sh`): due times from `profiles/*/meta` and `run/geo.stamp`, one
   timerfd on CLOCK_BOOTTIME plus an eventfd the API pokes after a change.
 
-- **eBPF data plane** (was `ebpf.sh` / `ebpf-sup.sh` / `ebpf-diag.sh` / `apps.sh`): `concordd ebpf
-  check|up|down|status|diag|ignored|legacy-down` (`src/ebpf.rs`; `up` starts the supervisor
-  `concordd ebpf run`, which restarts kited and reads its JSON events) and `concordd apps uids`
-  (`src/apps.rs`, per-app selection). The helper netfilter rules (was `ebpf-rules.sh`) are
-  `src/rules.rs`, a child module of `ebpf`. Same output, service.log lines, state files and ip /
-  iptables / tc / kited calls as the old scripts (`tests/dataplane.rs` golden).
+- **eBPF data plane**: it runs inside the concord core (no kited process). `concordd ebpf
+  status|diag` (`src/ebpf.rs`) read it from the core's `GET /ebpf` (external controller, core-ebpf's
+  `Status`); its helper netfilter rules (was `ebpf-rules.sh`, `src/rules.rs`, unchanged) are
+  `concordd service rules up|down` (internal: service start / stop, the supervisor, the panel; `up`
+  waits for the core's data plane), and `serve` follows `GET /ebpf` while they are up
+  (`src/watch.rs`): FAIL_MODE=closed guard, last_error, feature fallbacks. `concordd apps uids`
+  (`src/apps.rs`, per-app selection). Same helper-rule calls as the old scripts
+  (`tests/dataplane.rs` golden, re-recorded without the kited calls).
 
 - **module manager entries** (were the bodies of `customize.sh`, `service.sh`, `uninstall.sh`):
   `concordd install MODPATH [BOOTMODE]` (the installer step; every message one line on stdout,
@@ -64,10 +66,12 @@ test-only `[[bin]]` picked by argv[0], calls recorded in `$STUB_DIR/calls`), the
 in the test process (`doubles.rs`, `http.rs`). The four module manager entries stay a shell test:
 `sh ../../tests/entries.sh` (dash, mksh, busybox sh).
 
-Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | guard | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf check|up|down|status|diag|ignored|legacy-down | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
+Usage: `concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update ... | geo update [force] | settings ... | profile ... | version`.
 Env for tests: `CONCORD_DIR`, `CONCORD_PKG_LIST`, `CONCORD_MODULE_PROP`, `CONCORD_DIAG_FILE`,
 `CONCORD_NO_SUPERVISE=1`, `CONCORDD_UPDATE_GRACE` (seconds, default 60), `PROFILE_NO_DROP=1` and
 `CONCORD_JS_TMP` (profile worker without the privilege drop, scratch elsewhere than /dev),
 `CONCORD_USER_DIR` / `CONCORD_MODULES_DIR` / `CONCORD_KITED_PIN_DIR` (data plane paths),
-`CONCORDD_EBPF_CMD` / `CONCORDD_SERVICE_CMD` (stubs for `concordd ebpf` / `concordd service` children).
+`CONCORDD_EBPF_CMD` / `CONCORDD_SERVICE_CMD` (stubs for the data plane's `up` / `down` / `status`
+children and `concordd service`), `CONCORD_EBPF_WAIT` (seconds `rules up` waits for the core's data
+plane, default 15), `CONCORD_EBPF_POLL_MS` (the daemon's `GET /ebpf` interval, default 2000).
 `CONCORDD_BOOT_POLL_MS` / `CONCORDD_BOOT_DELAY_MS` (`concordd boot`'s 2 s poll and 10 s delay).

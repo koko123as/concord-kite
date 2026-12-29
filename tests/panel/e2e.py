@@ -495,6 +495,9 @@ def main():
         text_setting("更新", "Geo 更新间隔", "GEO_UPDATE_HOURS", "48")
         page.locator(".btn", has_text="检查更新").click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
+        # the core ships with the module: no upgrade button on its row, the section says so
+        check(page.locator(".row", has_text="核心").locator(".btn", has_text="升级").count() == 0, "update: no core upgrade button (the core ships with the module)")
+        check(page.locator(".section-footer", has_text="核心随模块发布").count() > 0, "update: the section says the core comes with the module")
         page.locator(".row", has_text="模块").locator(".btn", has_text="升级").click()
         page.locator(".dialog .btn", has_text="升级").click()
         check(wait_for(lambda: calls_has("ksud module install")), "update: module upgrade (update op=module) installs the verified zip")

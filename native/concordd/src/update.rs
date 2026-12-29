@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::corebin;
 use crate::fetch::{self, Opts};
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
@@ -46,23 +47,11 @@ fn update_json_url(lay: &Layout) -> String {
     }
 }
 
-/// true when version a < b, comparing the numeric parts in order (v0.1.1+3 -> 0 1 1 3)
+/// true when version a < b: the release parts as numbers (v0.1.1+3 -> 0 1 1 3), a build of main
+/// (v0.1.1+3-main.7305c41) after the release it follows; never for two builds of different commits
+/// (corebin::tag_cmp)
 pub fn vlt(a: &str, b: &str) -> bool {
-    let nums = |s: &str| -> Vec<u64> {
-        s.split(|c: char| !c.is_ascii_digit())
-            .filter(|x| !x.is_empty())
-            .map(|x| x.parse().unwrap_or(u64::MAX))
-            .collect()
-    };
-    let (x, y) = (nums(a), nums(b));
-    for i in 0..x.len().max(y.len()) {
-        let p = x.get(i).copied().unwrap_or(0);
-        let q = y.get(i).copied().unwrap_or(0);
-        if p != q {
-            return p < q;
-        }
-    }
-    false
+    corebin::tag_cmp(a, b) == Some(std::cmp::Ordering::Less)
 }
 
 /// A private work directory, removed when dropped.
@@ -174,13 +163,14 @@ fn core_version(lay: &Layout) -> String {
     if !tag.is_empty() {
         return tag;
     }
-    let v = run_core_version(lay, &lay.bin("concord"));
+    let v = run_core_version(&lay.bin("concord"));
     format!("v{}", v.trim_start_matches(|c: char| !c.is_ascii_digit()))
 }
 
-fn run_core_version(lay: &Layout, bin: &Path) -> String {
-    let mut c = std::process::Command::new(lay.lib().join("ld-musl-aarch64.so.1"));
-    c.arg("--library-path").arg(lay.lib()).arg(bin).arg("--version");
+/// `CORE --version`, run directly: the module's core is a static ELF (corebin)
+fn run_core_version(bin: &Path) -> String {
+    let mut c = std::process::Command::new(bin);
+    c.arg("--version");
     let o = util::run_limited(c, None, Duration::from_secs(10));
     o.stdout.lines().next().unwrap_or("").to_string()
 }
@@ -410,7 +400,14 @@ pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dl, fs::Permissions::from_mode(0o755));
     }
-    let v = run_core_version(lay, &dl);
+    // upstream's release assets are dynamically linked and have no eBPF data plane: the module's
+    // core is a static build with it (cargo xtask build-core), updated with the module
+    let info = corebin::inspect(&dl).map_err(|e| format!("下载到的核心无法识别（{e}），已放弃"))?;
+    if let Some(why) = corebin::refuse(&info) {
+        log(lay, "upgrade", &format!("core {} refused: {why}", ci.tag));
+        return Err(format!("{} 的核心{why}，不能替换模块内置的静态核心；核心随模块更新，已放弃", ci.tag));
+    }
+    let v = run_core_version(&dl);
     let first = v.split('.').next().unwrap_or("");
     if !(v.contains('.') && !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit())) {
         return Err("新核心无法运行（缺少库或架构不对），已放弃".into());
@@ -484,6 +481,10 @@ mod tests {
         assert!(!vlt("v0.1.10", "v0.1.9"));
         assert!(!vlt("v1.0", "v1.0.0"));
         assert!(vlt("", "v1"));
+        assert!(vlt("v0.1.1+3", "v0.1.1+3-main.7305c41"));
+        assert!(!vlt("v0.1.1+3-main.7305c41", "v0.1.1+3"));
+        assert!(vlt("v0.1.1+3-main.7305c41", "v0.1.1+4"));
+        assert!(!vlt("v0.1.1+3-main.7305c41", "v0.1.1+3-main.1234abc"));
         assert!(asset_matches("x/concord-aarch64-unknown-linux-musl", "aarch64-unknown-linux-musl$"));
         assert!(!asset_matches("x/concord-aarch64-unknown-linux-musl.gz", "aarch64-unknown-linux-musl$"));
     }

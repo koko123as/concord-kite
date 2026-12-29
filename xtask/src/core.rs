@@ -289,8 +289,8 @@ mod tests {
         for p in patches(&root.join("native/core-patches")) {
             assert!(fs::read_to_string(&p).unwrap().contains("diff --git"), "{}", p.display());
         }
-        let files = crate_files(&root.join("native/kited"));
-        assert!(files.iter().any(|f| f == Path::new("src/main.rs")));
+        let files = crate_files(&root.join("native/core-ebpf"));
+        assert!(files.iter().any(|f| f == Path::new("src/lib.rs")));
         assert!(!files.iter().any(|f| f.starts_with("ebpf") || f.starts_with("target")));
     }
 

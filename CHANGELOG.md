@@ -1,6 +1,17 @@
 # Changelog
 
-## 未发布
+## r9-fix1（2026-12-29）
+
+### 两进程（未发版）
+- 目标：运行时只剩两个常驻进程（参考 NetProxy-Magisk 的 netproxyd + sing-box）：`concordd`（面板接口、订阅调度、网络监听、统计、核心管理）和 concord 核心（代理和分流，同时加载、管理 eBPF 数据面）。去掉 kited 进程、`concordd ebpf run` 看守和 `concordd guard`；核心停止后只剩 concordd。
+- **撤回 r9 的「concordd 崩溃后自动拉起」**：看门进程 `concordd guard` 删除，`concordd web start` 直接起 `concordd serve`（新会话、oom_score_adj -1000）。concordd 被杀 / 崩溃后面板、核心看守和自动更新停到下次 `concordd web start` / `service start` 或重启手机；核心不受影响，下次 serve 会接管它。升级后还在运行的 r9 看门进程在第一次 `web stop` 时一并停掉。
+- eBPF 数据面从 kited 进程搬进库 `native/core-ebpf`，由打了补丁的核心加载（配置生成写 `ebpf:` 段，订阅自带的 `ebpf:` 段丢弃；状态见核心 `GET /ebpf`；网络切换时核心自己关连接、清 DNS 缓存）。内核里的程序名、tc handle、pin 目录不变，旧 kited 与新核心能互相清理。核心异常退出（含被 SIGKILL / OOM）后 concordd 先清掉 eBPF，再按 `FAIL_MODE` 处理。
+- 核心是静态程序，concordd 直接执行它，`lib/`（musl 加载器和运行库）不再随包，安装时删除旧版本留下的 `lib/`。
+- 核心随模块更新：上游官方发布物是动态链接、不带 eBPF 的，`concordd update core` 会拒绝替换并说明原因，面板「工具 → 更新」去掉了升级核心按钮；以前从面板升级过的上游核心在安装时被换回随包的核心。
+- **终端命令变化**：`concordd ebpf` 只剩 `status` / `diag`（读核心的 `GET /ebpf`）；`check` / `up` / `down` / `ignored` / `legacy-down` 删除，eBPF 配套 ip / ip6tables 规则由内部命令 `concordd service rules up|down` 下发（规则本身不变，`service start / stop` 和看守自动调用）。`run/kited.events`、`run/kited.rc`、`run/ebpf.probe.json` 不再生成。
+- concordd 在规则生效期间每 2 秒读一次核心的数据面状态，`FAIL_MODE=closed` 的按网卡拦截、`last_error` 提示和各功能（按应用分流、热点、IPv6、假 IPv6）的兜底跟着核心的状态变化（以前跟着 kited 的事件）。
+- 模块不再带 `bin/kited`，安装时删除旧版本留下的；就地升级后仍在运行的 r9 kited / 看守在第一次停止或启动时按 pid 停掉。
+- 以上全部未在真机验证。
 
 ### 核心
 - 核心改为从源码构建：上游 concord-net/concord main 固定提交 `7305c410`（2026-12-25，v0.1.1+3 之后 43 个提交）加本仓库 `native/core-patches/` 的补丁，`cargo xtask build-core` 编成静态 aarch64 musl（不再下载预编译的 v0.1.1+3 发布物，`tools/bins.lock` 不再有核心）。版本名 `v0.1.1+3-main.7305c41`。不含可选的 Tailscale 库（静态核心加载不了，构建也不用 Go）。核心是 GPL-3.0-or-later，补丁与构建方法都在本仓库源码里。
@@ -9,6 +20,9 @@
 - `cargo xtask build-core [--prepare]`：按 `tools/core.lock` 取上游提交、按顺序打补丁（打不上时报出补丁名、提交和 git 的原因）、编译并确认是静态 ELF，放进 `files/bin/concord`（`OUT=` 另放）。CI 新增 core 任务（交叉编译 + 缓存），build 任务用它的产物。
 
 以下只改开发和 CI 用的工具与测试：
+
+### 开发（两进程）
+- `native/kited` 和 `cargo xtask build-kited` 删除；CI 的 kited 任务删除，它对 eBPF 对象的检查（llvm-objdump、`cargo xtask stackcheck`）移到 core 任务，对核心嵌入的对象运行；打包时出现 `files/bin/kited` 即失败。测试里读 kited 源码的检查改读 `native/core-ebpf`，检查数不变。
 
 ### 开发
 - 构建与 CI 脚本改成 `cargo xtask`（在仓库根目录运行）：`tools/build-panel.sh` → `cargo xtask build-panel [--no-install]`，`tools/fetch-bins.sh` → `cargo xtask fetch-bins`，`native/kited/build.sh` → `cargo xtask build-kited`，`native/kited/tools/stackcheck.py` → `cargo xtask stackcheck`；行为、下载地址、校验和输出路径不变。
