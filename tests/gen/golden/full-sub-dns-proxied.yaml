@@ -39,6 +39,7 @@
     "tc-prio": 1,
     "ifaces": "auto",
     "default-bypass": false,
+    "direct-cn": false,
     "bypass-cidr": [
       "0.0.0.0/8",
       "10.0.0.0/8",
