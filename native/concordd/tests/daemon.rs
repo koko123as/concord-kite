@@ -157,12 +157,12 @@ fn daemon() {
     let st = m.b(&["web", "status"]).out;
     c.check(Regex::new(&format!("running pid .* on 127.0.0.1:{wp}")).unwrap().is_match(&st), "status", &st);
     c.check(m.b(&["ctl", "ping"]).out.starts_with("OK"), "ctl ping", "");
-    // the terminal calls concordd update directly (scripts/upgrade.sh is gone): a bad channel is
-    // refused
-    let o = m.b(&["update", "core", "al pha"]);
+    // the terminal calls concordd update directly (scripts/upgrade.sh is gone); the core has no
+    // update of its own any more (NetProxy has none): `update core` is refused with the usage
+    let o = m.b(&["update", "core"]);
     c.check(
-        o.rc == 2 && o.both().contains("bad channel al pha"),
-        "update: bad channel -> exit 2 with usage",
+        o.rc == 2 && o.both().contains("usage: concordd update check|module"),
+        "update core: gone (usage, exit 2)",
         format!("rc={} {}", o.rc, o.both()),
     );
 
@@ -416,8 +416,8 @@ fn daemon() {
     let ms = elapsed_ms(t0);
     c.check(
         code == "200"
-            && json_ok(&body, r#"assert all("3 秒内没有完成" in j[k]["detail"] for k in ("module","core")), j"#),
-        "hung update check: each part {error, detail}",
+            && json_ok(&body, r#"assert "3 秒内没有完成" in j["module"]["detail"] and "core" not in j, j"#),
+        "hung update check: {error, detail}",
         format!("update check: {code} {body}"),
     );
     c.check(
@@ -632,9 +632,9 @@ fn daemon() {
         code == "200"
             && json_ok(
                 &body,
-                r#"m,c=j["module"],j["core"]; assert m["error"]=="无法读取 update.json" and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert c["error"]=="无法读取核心 Release" and "api.github.com" in c["detail"] and "超时（连接 8 秒 / 总共 20 秒）" in c["detail"], c"#,
+                r#"m=j["module"]; assert m["error"]=="无法读取 update.json" and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert "core" not in j, j"#,
             ),
-        "update check: each part says its host and curl's reason",
+        "update check: says its host and curl's reason",
         format!("update check parts: {code} {body}"),
     );
     c.has(&slog, "upgrade: check failed: module", "update check failure in service.log");
@@ -646,48 +646,28 @@ fn daemon() {
         format!("module upgrade: {code} {body}"),
     );
     write(t.join("gh.mode"), "dns\n");
-    let (code, body) = m.api("POST", "a=update&op=core");
+    let (code, body) = m.api("POST", "a=update&op=module");
     c.check(
         code == "500"
-            && body.contains("\"error\":\"读取核心 Release 失败：api.github.com：域名解析失败")
+            && body.contains("\"error\":\"读取 update.json 失败：raw.githubusercontent.com：域名解析失败")
             && body.contains("Could not resolve host"),
-        "core upgrade: DNS failure in words",
-        format!("core upgrade: {code} {body}"),
+        "module upgrade: DNS failure in words",
+        format!("module upgrade dns: {code} {body}"),
     );
     c.check(m.no_lock(), "lock released after a failed upgrade", "lock left after an upgrade");
     write(t.join("gh.mode"), "ok\n");
-    let (code, body) = m.api("GET", "a=update&op=check&channel=alpha");
+    let (code, body) = m.api("GET", "a=update&op=check");
     c.check(
         code == "200"
             && json_ok(
                 &body,
-                r#"assert j["module"]=={"installed":"","latest":"v2","available":True}, j; assert j["core"]["latest"]=="v9.9.9" and j["core"]["available"] is True, j"#,
+                r#"assert j=={"module":{"installed":"","latest":"v2","available":True}}, j"#,
             ),
-        "update check: versions from update.json and the releases",
+        "update check: versions from update.json",
         format!("update check ok: {code} {body}"),
     );
-    let (code, _) = m.api("GET", "a=update&op=check&channel=beta");
-    c.check(code == "400", "update check: bad channel refused", format!("bad channel: {code}"));
-    // core upgrade: upstream's release assets are dynamically linked and have no eBPF data plane;
-    // the module's static core stays (the fake GitHub serves $T/gh.asset as the asset)
-    let core0 = std::fs::read(d.join("bin/concord")).unwrap_or_default();
-    for (dynamic, why, what) in [
-        (true, "v9.9.9 的核心是动态链接的上游发布版", "dynamic"),
-        (false, "v9.9.9 的核心不带 eBPF 数据面", "static without eBPF"),
-    ] {
-        std::fs::write(t.join("gh.asset"), fake_core_elf(dynamic, false)).unwrap();
-        let (code, body) = m.api("POST", "a=update&op=core");
-        c.check(
-            code == "500"
-                && body.contains(why)
-                && std::fs::read(d.join("bin/concord")).unwrap_or_default() == core0
-                && !d.join("bin/concord.user").exists()
-                && m.no_lock(),
-            format!("core upgrade: an upstream asset ({what}) refused, the core kept"),
-            format!("core upgrade {what}: {code} {body}"),
-        );
-    }
-    rm(t.join("gh.asset"));
+    let (code, _) = m.api("POST", "a=update&op=core");
+    c.check(code == "400", "core upgrade: gone (bad op)", format!("op=core: {code}"));
 
     // ---- exit address through the core's probe listener (fake listener checks the proxy request)
     let pp = free_port();

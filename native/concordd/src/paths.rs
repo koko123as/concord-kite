@@ -93,7 +93,7 @@ impl Layout {
         self.dir.join("bin").join(name)
     }
     /// bin/concord, run directly: the core is a static ELF since it is built from source
-    /// (corebin); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`.
+    /// (a static ELF); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`.
     /// SSL_CERT_DIR names Android's CA store (ANDROID_CA_DIRS), which the core reads next to the CA
     /// bundle it embeds (r9-fix1 had neither and failed every TLS handshake with UnknownIssuer).
     pub fn core_cmd(&self, wrap: &str) -> Command {

@@ -449,7 +449,6 @@ esac
         ("appicon-bad", "a=appicon&p=../x"),
         ("appicon-noapk", "a=appicon&p=com.c"),
         ("update-check", "a=update&op=check"),
-        ("update-bad-channel", "a=update&channel=beta"),
     ] {
         a.get(&mut c, n, &q(s));
     }

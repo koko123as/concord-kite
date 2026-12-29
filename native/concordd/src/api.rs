@@ -1093,23 +1093,14 @@ fn geo_update(c: &Ctx) -> R {
 }
 
 fn update(c: &Ctx) -> R {
-    let op = c.q("op");
-    let ch = c.q("channel");
-    if !matches!(ch.as_str(), "" | "auto" | "release" | "alpha") {
-        return Err(bad("bad channel"));
-    }
-    match op.as_str() {
-        "check" | "" => {
-            let ch = if ch.is_empty() { "release" } else { &ch };
-            // no state lock: a check changes nothing; both parts are bounded (update.rs)
-            Ok(json("200 OK", crate::update::check(c.p, ch)))
-        }
-        "module" | "core" => {
+    // the core has no update of its own (NetProxy has none): only the module's check and upgrade
+    match c.q("op").as_str() {
+        // no state lock: a check changes nothing; it is bounded (update.rs)
+        "check" | "" => Ok(json("200 OK", crate::update::check(c.p))),
+        "module" => {
             c.post_only()?;
             let _g = lock!(c);
-            let ch = if ch.is_empty() { "auto" } else { &ch };
-            let r = if op == "module" { crate::update::module(c.p) } else { crate::update::core(c.p, ch, true) };
-            match r {
+            match crate::update::module(c.p) {
                 Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
                 Err(e) => Err(fail(&e, "500 Internal Server Error")),
             }

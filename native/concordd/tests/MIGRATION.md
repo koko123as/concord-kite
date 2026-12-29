@@ -73,3 +73,19 @@
 | `manual_choice_is_not_overridden`、`short_drop_keeps_a_manual_choice`、`direct_by_hand_is_not_taken_over`、`reload_or_restart_switches_again` | 删除：NetProxy 没有手动标记与 prevMode，面板切模式即改默认模式（mode.go::ApplyMode），重载后由 `mode::calibrate` 校准 |
 | `short_drop_keeps_the_direct_mode`、`taking_the_wifi_off_the_list_is_not_debounced` | 删除：NetProxy 事件驱动无离开去抖（network_events_unix.go 每个事件重新判定） |
 | `framework_answers`（`cmd wifi status` / `dumpsys wifi` 解析） | 删除：NetProxy 只经 nl80211 读 SSID，concordd 不执行 cmd / dumpsys |
+## b3：删除核心单独更新（NetProxy 没有；brief 二.2）
+
+`update.rs::core` / `core_info` / `CoreInfo` / `vlt`、`concordd update core`、`?a=update&op=core`、`&channel=`（只用于核心 Release 通道）、`corebin.rs`（只为核心替换前识别上游动态发布版）、安装时保留面板升级核心（`bin/concord.user`）的逻辑一并删除；核心只随模块更新。模块更新检查保留并对齐 NetProxy `internal/httpapi/updates.go::latestRelease`：只读 update.json 元数据，12 秒、至多 16 KiB、version 1–64 字符、versionCode ≥ 1。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `src/corebin.rs` `elf_kinds`、`tags` | 删除：corebin.rs 随核心更新删除 |
+| `src/module.rs` `tags_like_the_awk` | 删除：`tag_newer` 只用于判断面板升级的核心是否比随包核心新 |
+| `src/update.rs` `versions`（vlt、asset_matches） | 删除：只用于核心 Release；新增 `release_metadata_like_latest_release`（latestRelease 的 version / versionCode 校验） |
+| `tests/daemon.rs` "update: bad channel -> exit 2 with usage" | 改为反向断言 "update core: gone (usage, exit 2)" |
+| `tests/daemon.rs` "hung update check: each part {error, detail}"、"update check: each part says its host and curl's reason"、"update check: versions from update.json and the releases" | 迁移：只剩 module 部分，并断言回答里没有 core |
+| `tests/daemon.rs` "core upgrade: DNS failure in words" | 迁移为 "module upgrade: DNS failure in words"（同一 DNS 失败文案经模块更新路径） |
+| `tests/daemon.rs` "update check: bad channel refused" | 删除：channel 只选核心 Release 通道，随核心更新删除；新增反向断言 "core upgrade: gone (bad op)" |
+| `tests/daemon.rs` "core upgrade: an upstream asset (dynamic / static without eBPF) refused, the core kept"、`tests/common/mod.rs::fake_core_elf` | 删除：没有核心替换 |
+| `tests/api.rs` `update-bad-channel` 及 golden | 删除（同上）；`update-check.body` 去掉 core 部分 |
+| `tests/entries.sh` "panel-upgraded core newer than the bundled one"（golden 中 "Keeping the core upgraded from the panel"）、"a dynamic core upgraded from the panel is replaced…" | 迁移：静态 / 动态两种面板升级核心都被随包核心替换，ui 文案 "the core comes with the module"（`tests/entries/golden.txt` 本就落后于 schema 6，未重录，见 b3 报告） |

@@ -10,7 +10,7 @@
 //! (apps.rs). The shell keeps only the module manager's entry points.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
-//!   - module / core updates: `concordd update check|module|core` (update.rs; upgrade.sh is gone)
+//!   - module update: `concordd update check|module` (update.rs; upgrade.sh is gone; the core comes with the module)
 //!
 //!   - its own lifecycle: `concordd web start|stop|restart|status` (web.rs; web.sh is gone): `serve`
 //!     runs in its own session with oom_score_adj -1000; nothing restarts it after a crash
@@ -24,7 +24,6 @@ mod apk;
 mod apps;
 mod cngate;
 mod cnx;
-mod corebin;
 mod ebpf;
 mod ebpfdiag;
 mod ebpfprobe;
@@ -60,7 +59,7 @@ use std::time::Duration;
 
 use crate::util::{log, Paths};
 
-const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn ctl_server(p: Arc<Paths>) {
     let path = web::sock(&p);
