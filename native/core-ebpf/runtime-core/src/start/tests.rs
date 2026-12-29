@@ -3,15 +3,15 @@
 
 use super::*;
 use crate::kernel::{ProbeLevel, ProbeReport, ProbeStatus};
+use crate::lifecycle::test_cells::{SCell, SRef};
 use crate::lifecycle::{Resource, Resources, RetryRegistry};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
 struct Fake {
     name: String,
-    fails_left: Rc<Cell<u32>>,
-    closed: Rc<Cell<bool>>,
-    log: Rc<RefCell<Vec<String>>>,
+    fails_left: Arc<SCell<u32>>,
+    closed: Arc<SCell<bool>>,
+    log: Arc<SRef<Vec<String>>>,
 }
 
 impl Resource for Fake {
@@ -29,9 +29,10 @@ impl Resource for Fake {
     }
 }
 
-fn fake(name: &str, fails: u32, log: &Rc<RefCell<Vec<String>>>) -> (Box<dyn Resource>, Rc<Cell<bool>>) {
-    let closed = Rc::new(Cell::new(false));
-    let f = Fake { name: name.into(), fails_left: Rc::new(Cell::new(fails)), closed: closed.clone(), log: log.clone() };
+fn fake(name: &str, fails: u32, log: &Arc<SRef<Vec<String>>>) -> (Box<dyn Resource>, Arc<SCell<bool>>) {
+    let closed = Arc::new(SCell::new(false));
+    let f =
+        Fake { name: name.into(), fails_left: Arc::new(SCell::new(fails)), closed: closed.clone(), log: log.clone() };
     (Box::new(f), closed)
 }
 
@@ -41,12 +42,12 @@ struct Exec {
     ran: Vec<StartStage>,
     rt: RuntimeState,
     fail_at: Option<StartStage>,
-    log: Rc<RefCell<Vec<String>>>,
+    log: Arc<SRef<Vec<String>>>,
 }
 
 impl Exec {
     fn new(fail_at: Option<StartStage>) -> Self {
-        Exec { ran: vec![], rt: RuntimeState::default(), fail_at, log: Rc::default() }
+        Exec { ran: vec![], rt: RuntimeState::default(), fail_at, log: Arc::default() }
     }
 }
 
@@ -265,7 +266,7 @@ fn needs_lpm_policy_reserves_for_rule_sets_and_scopes_by_plane() {
 // lifecycle_retry_test.go::TestRetainedInboundRetriedBeforeNextStart
 #[test]
 fn retained_inbound_retried_before_next_start() {
-    let log = Rc::default();
+    let log = Arc::default();
     let (r, closed) = fake("tc", 1, &log);
     let mut reg = RetryRegistry::default();
     let res = Resources { hooks: vec![r], dependencies: vec![] };
@@ -278,7 +279,7 @@ fn retained_inbound_retried_before_next_start() {
 // lifecycle_retry_test.go::TestStartFailsWhileRetainedResourcesRemain
 #[test]
 fn start_fails_while_retained_resources_remain() {
-    let log = Rc::default();
+    let log = Arc::default();
     let (r, _) = fake("tc", 2, &log);
     let mut reg = RetryRegistry::default();
     assert!(reg.close_instance(1, Resources { hooks: vec![r], dependencies: vec![] }).is_err());
@@ -291,7 +292,7 @@ fn start_fails_while_retained_resources_remain() {
 // TestCloseProcessTrackerOwnerRetainsFailedCleanup / TestInboundRetainsTCRuntimeAfterFailedClose
 #[test]
 fn failed_close_keeps_owner_until_retry_succeeds() {
-    let log = Rc::default();
+    let log = Arc::default();
     let (r, closed) = fake("shared", 1, &log);
     let mut res = Resources { hooks: vec![r], dependencies: vec![] };
     assert!(res.close().is_err());

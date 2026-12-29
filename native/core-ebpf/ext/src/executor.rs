@@ -1,0 +1,384 @@
+//! The 25 stages of sing-box `protocol/ebpf/lifecycle_start.go::startInbound`
+//! (`core_ebpf_runtime_core::start::StartStage::ORDER`), run by `start::start_inbound`.
+//!
+//! Wired here: the stages that need no data plane of their own (the default-interface warning
+//! reset, the previous TC data plane, the Android UID policy, the policy subscriptions and the
+//! initial policy, the kernel probe, the process tracker, the startup summary). The TC, cgroup,
+//! shared rewrite and UDP reply stages (B1b / B1c / B1d, docs/next-gaps/03) refuse with
+//! [`not_wired`] until their crates land, so a listener that needs them fails to start instead of
+//! running without a data plane.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use concord_common::ext::{EngineEvent, ListenerDeps};
+use core_ebpf_config::action_policy::{CompiledPolicyCandidate, PolicyInputs};
+use core_ebpf_config::config::LocalUidPolicy;
+use core_ebpf_config::inbound::InboundSpec;
+use core_ebpf_config::kernel_probe as probe_cfg;
+use core_ebpf_config::pre_match::PacketPolicy;
+use core_ebpf_runtime_core::kernel::{ProbeLevel, ProbeReport, ProbeStatus};
+use core_ebpf_runtime_core::lifecycle::{Resource, Resources};
+use core_ebpf_runtime_core::start::{
+    check_kernel_capabilities, KernelProbeDataPlane, KernelProbeMode, KernelProbeOptions, RuntimeState, StartConfig,
+    StartExecutor, StartStage,
+};
+use core_ebpf_selfbypass::process_tracker::{
+    Decision as TrackerDecision, ProcessTracker, ProcessTrackerConfig, UidDecision as TrackerUidDecision,
+};
+
+use crate::android::{android_users, PackagesList};
+use crate::socket_hook::Tracker;
+
+/// The error of a start stage whose data plane is not ported yet.
+pub fn not_wired(stage: StartStage) -> String {
+    format!("eBPF {stage:?}: not available in this build")
+}
+
+/// What the start stages leave on the listener (sing-box `Inbound` fields they write).
+#[derive(Default)]
+pub struct StartState {
+    /// android_uid.go::resolveAndroidUIDPolicy writes `i.localPolicy`.
+    pub local_policy: Option<LocalUidPolicy>,
+    /// inbound_policy.go `ruleStatusUnregister` / the rule-set subscriptions.
+    pub subscriptions: Vec<concord_common::ext::Subscription>,
+    /// Set by the subscriptions, read by `wakePolicyUpdateIfDirty`.
+    pub policy_dirty: Arc<AtomicBool>,
+    /// prepareInitialPolicyLocked → commitInitialPolicyCandidateLocked.
+    pub candidate: Option<CompiledPolicyCandidate>,
+    pub confirmed: Option<CompiledPolicyCandidate>,
+}
+
+/// One instance's stage runner (sing-box: the `*Inbound` receiver of `startInbound`).
+pub struct EbpfExecutor<'a> {
+    pub spec: &'a InboundSpec,
+    pub deps: &'a ListenerDeps,
+    pub self_bypass: Option<&'a Tracker>,
+    pub state: &'a mut StartState,
+    pub runtime: RuntimeState,
+}
+
+/// The StartConfig of a spec: the fields of sing-box's `Inbound` the stage selection reads.
+pub fn start_config(spec: &InboundSpec, deps: &ListenerDeps) -> StartConfig {
+    use core_ebpf_config::config::DataPlaneKind;
+    use core_ebpf_runtime_core::start::{LocalDataPlane, PolicyInputs as RtPolicy, SharedDataPlane};
+    let local = match spec.data_planes.local {
+        DataPlaneKind::SocketAssign => LocalDataPlane::SocketAssign,
+        DataPlaneKind::Cgroup => LocalDataPlane::Cgroup,
+        _ => LocalDataPlane::Off,
+    };
+    let shared = match spec.data_planes.shared {
+        DataPlaneKind::SocketAssign => SharedDataPlane::SocketAssign,
+        DataPlaneKind::PacketRewrite => SharedDataPlane::PacketRewrite,
+        _ => SharedDataPlane::Off,
+    };
+    let policy = &spec.local_policy;
+    StartConfig {
+        local,
+        shared,
+        enable_tcp: spec.enable_tcp,
+        enable_udp: spec.enable_udp,
+        local_ipv6: spec.local_ipv6,
+        shared_ipv6: spec.shared_ipv6,
+        android_uid_options: spec.android_uid_options.is_some(),
+        router_needs_find_process: deps.engine.need_find_process(),
+        // concord has no platform connection-owner finder (sing-box PlatformInterface).
+        use_platform_process_finder: false,
+        shared_interfaces: spec.shared_options.interface.clone(),
+        cgroup_path: spec.data_planes.cgroup_path.clone(),
+        policy: RtPolicy {
+            // concord's pre-match is always empty (docs/ebpf-config.md, settled).
+            pre_match_destinations: 0,
+            pre_match_sources: 0,
+            pre_match_ports: 0,
+            pre_match_source_mac: 0,
+            local_bypass_exclude: spec.local_bypass_exclude.len(),
+            shared_bypass_exclude: spec.shared_bypass_exclude.len(),
+            local_bypass_private: policy.bypass_private_address,
+            shared_bypass_private: spec.shared_bypass_private,
+            local_include_uid: policy.include_uid.len(),
+            local_include_uid_configured: policy.include_uid_configured,
+            local_exclude_uid: policy.exclude_uid.len(),
+            shared_include_source_cidr: spec.shared_options.include_source_cidr.len(),
+            shared_exclude_source_cidr: spec.shared_options.exclude_source_cidr.len(),
+            shared_include_mac: spec.shared_include_mac.len(),
+            shared_exclude_mac: spec.shared_exclude_mac.len(),
+            local_bypass_port: spec.local_bypass_port.len(),
+            shared_bypass_port: spec.shared_bypass_port.len(),
+            local_dns_off: spec.local_dns_mode == "off",
+            shared_dns_off: spec.shared_dns_mode == "off",
+            local_bypass_rule_sets: !spec.local_bypass_rule_set.is_empty(),
+            shared_bypass_rule_sets: !spec.shared_bypass_rule_set.is_empty(),
+            fake_ip_ipv4: spec.fakeip_v4.is_some(),
+            fake_ip_ipv6: spec.fakeip_v6.is_some(),
+            fake_ip_icmp_reply: spec.fakeip_icmp_reply,
+        },
+    }
+}
+
+/// action_policy.go `Inbound` fields → the compiler's inputs.
+pub fn policy_inputs(spec: &InboundSpec, local_policy: &LocalUidPolicy) -> PolicyInputs {
+    PolicyInputs {
+        data_planes: spec.data_planes.clone(),
+        enable_tcp: spec.enable_tcp,
+        enable_udp: spec.enable_udp,
+        local_dns_mode: spec.local_dns_mode.to_string(),
+        shared_dns_mode: spec.shared_dns_mode.to_string(),
+        local_ipv6: spec.local_ipv6,
+        shared_ipv6: spec.shared_ipv6,
+        local_policy: local_policy.clone(),
+        shared_bypass_private: spec.shared_bypass_private,
+        local_bypass_port: spec.local_bypass_port.clone(),
+        shared_bypass_port: spec.shared_bypass_port.clone(),
+        local_bypass_exclude: spec.local_bypass_exclude.clone(),
+        shared_bypass_exclude: spec.shared_bypass_exclude.clone(),
+        shared_include_source_cidr: spec.shared_options.include_source_cidr.clone(),
+        shared_exclude_source_cidr: spec.shared_options.exclude_source_cidr.clone(),
+        shared_include_mac: spec.shared_include_mac.clone(),
+        shared_exclude_mac: spec.shared_exclude_mac.clone(),
+        fakeip_v4: spec.fakeip_v4,
+        fakeip_v6: spec.fakeip_v6,
+        fakeip_icmp_reply: spec.fakeip_icmp_reply,
+        pre_match: PacketPolicy::default(),
+        local_has_rule_sets: !spec.local_bypass_rule_set.is_empty(),
+        shared_has_rule_sets: !spec.shared_bypass_rule_set.is_empty(),
+    }
+}
+
+fn plane_str(p: Option<KernelProbeDataPlane>) -> String {
+    match p {
+        Some(KernelProbeDataPlane::SocketAssign) => "socket_assign",
+        Some(KernelProbeDataPlane::Cgroup) => "cgroup",
+        Some(KernelProbeDataPlane::PacketRewrite) => "packet_rewrite",
+        None => "",
+    }
+    .to_string()
+}
+
+/// lifecycle_start.go::checkKernelCapabilities → `commonEBPF.ProbeKernel` (the config crate's port,
+/// on `core_ebpf_probe::SystemProber`), its report as runtime-core's.
+pub fn probe_kernel(o: &KernelProbeOptions) -> Result<ProbeReport, String> {
+    let options = probe_cfg::KernelProbeOptions {
+        mode: Some(
+            match o.mode {
+                KernelProbeMode::All => "all",
+                KernelProbeMode::Local => "local",
+                KernelProbeMode::Shared => "shared",
+            }
+            .to_string(),
+        ),
+        local_data_plane: plane_str(o.local_data_plane),
+        shared_data_plane: plane_str(o.shared_data_plane),
+        network: o.network.iter().map(|s| s.to_string()).collect(),
+        interface_names: o.interface_names.clone(),
+        local_interface: o.local_interface.clone(),
+        cgroup_path: o.cgroup_path.clone(),
+        enable_ipv6: o.enable_ipv6,
+        need_lpm_policy: o.need_lpm_policy,
+        need_process_tracking: o.need_process_tracking,
+        verify_object_load: false,
+        icmp_echo_reply: o.icmp_echo_reply,
+    };
+    let report =
+        probe_cfg::probe_kernel(&options, &mut core_ebpf_probe::SystemProber::<core_ebpf_probe::NoObjects>::default())?;
+    let mut out = ProbeReport::default();
+    for f in &report.findings {
+        let status = match f.status {
+            probe_cfg::KernelProbeStatus::Pass => ProbeStatus::Pass,
+            probe_cfg::KernelProbeStatus::Warn => ProbeStatus::Warn,
+            probe_cfg::KernelProbeStatus::Fail => ProbeStatus::Fail,
+            probe_cfg::KernelProbeStatus::Unknown => ProbeStatus::Unknown,
+        };
+        let level = match f.importance {
+            probe_cfg::KernelProbeImportance::Required => ProbeLevel::Required,
+            probe_cfg::KernelProbeImportance::Performance => ProbeLevel::Performance,
+        };
+        out.add(status, &f.scope, level, &f.feature, &f.detail);
+    }
+    Ok(out)
+}
+
+/// The process tracker as a closeable dependency (lifecycle_close.go::closeProcessTrackerOwner).
+pub struct TrackerResource(pub ProcessTracker);
+
+impl Resource for TrackerResource {
+    fn name(&self) -> &str {
+        "eBPF process tracker"
+    }
+    fn close(&mut self) -> Result<(), String> {
+        let err = self.0.close().err().map(|e| e.to_string());
+        if self.0.is_closed() {
+            return err.map_or(Ok(()), Err);
+        }
+        Err(err.unwrap_or_else(|| "eBPF process tracker remained open after close".into()))
+    }
+}
+
+impl EbpfExecutor<'_> {
+    fn local_policy(&self) -> &LocalUidPolicy {
+        self.state.local_policy.as_ref().unwrap_or(&self.spec.local_policy)
+    }
+
+    /// android_uid.go::resolveAndroidUIDPolicy: once per start, from `packages.list` and
+    /// `/data/user`.
+    fn resolve_android_uid_policy(&mut self) -> Result<(), String> {
+        let Some(options) = &self.spec.android_uid_options else { return Ok(()) };
+        let mut policy = self.spec.local_policy.clone();
+        let packages = PackagesList::read();
+        let users = android_users();
+        let log = core_ebpf_config::android_uid::resolve_android_uid_policy(
+            options,
+            &mut policy,
+            packages.as_ref().map(|p| p as &dyn core_ebpf_config::android_uid::PackageManager),
+            users.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        for line in log.warn {
+            log::warn!("{line}");
+        }
+        for line in log.debug {
+            log::debug!("{line}");
+        }
+        self.state.local_policy = Some(policy);
+        Ok(())
+    }
+
+    /// inbound_policy.go::startPolicySubscriptions: the route rule status callback, here every
+    /// engine event that can change what the bypass rule sets hold.
+    fn start_policy_subscriptions(&mut self) {
+        self.state.subscriptions.clear();
+        let dirty = self.state.policy_dirty.clone();
+        let sub = self.deps.engine.subscribe(Box::new(move |event| match event {
+            EngineEvent::Reloaded | EngineEvent::RuleStatusChanged | EngineEvent::RuleProviderUpdated { .. } => {
+                dirty.store(true, Ordering::SeqCst);
+            }
+            EngineEvent::ModeChanged(_) => {}
+        }));
+        self.state.subscriptions.push(sub);
+    }
+
+    /// inbound_policy.go::prepareInitialPolicyLocked (`buildCandidatePolicy` with the rule sets'
+    /// current destination ranges).
+    fn compile_initial_policy(&mut self) -> Result<(), String> {
+        let inputs = policy_inputs(self.spec, self.local_policy());
+        let local = rule_set_destinations(self.deps, &self.spec.local_bypass_rule_set);
+        let shared = rule_set_destinations(self.deps, &self.spec.shared_bypass_rule_set);
+        let candidate = inputs
+            .build_candidate_policy(
+                PacketPolicy::default(),
+                &local,
+                &shared,
+                inputs.local_has_rule_sets,
+                inputs.shared_has_rule_sets,
+            )
+            .map_err(|e| e.to_string())?;
+        self.state.candidate = Some(candidate);
+        Ok(())
+    }
+
+    /// lifecycle_start.go::startProcessTracker.
+    fn start_process_tracker(&mut self, resources: &mut Resources) -> Result<(), String> {
+        if !self.spec.data_planes.local_enabled() || !self.deps.engine.need_find_process() {
+            return Ok(());
+        }
+        let (decisions, default) = policy_inputs(self.spec, self.local_policy()).compile_process_uid_policy();
+        let metadata_map_fd = self.self_bypass.and_then(|t| t.registry().prepared_map_fd().ok());
+        let config = ProcessTrackerConfig {
+            enable_tcp: self.spec.enable_tcp,
+            enable_udp: self.spec.enable_udp,
+            enable_ipv6: self.spec.local_ipv6,
+            uid_decisions: decisions
+                .iter()
+                .map(|d| TrackerUidDecision { start: d.start, end: d.end, action: TrackerDecision(d.action.0) })
+                .collect(),
+            default: TrackerDecision(default.0),
+            metadata_map_fd,
+        };
+        let kernel = core_ebpf_selfbypass::real::SysKernel::default();
+        match ProcessTracker::attach(&kernel, &config, std::env::consts::OS) {
+            Ok(tracker) => {
+                resources.dependencies.push(Box::new(TrackerResource(tracker)));
+                Ok(())
+            }
+            Err((Some(partial), e)) => {
+                resources.dependencies.push(Box::new(TrackerResource(partial)));
+                Err(format!("rollback partial eBPF process tracker: {e}"))
+            }
+            Err((None, e)) => {
+                log::debug!("eBPF cgroup process tracking unavailable; using userspace process search: {e}");
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The destination ranges of the named rule providers, as bypass decisions
+/// (ruleset.rs `scope_rule_set_prefixes` / `decisions_for`).
+fn rule_set_destinations(deps: &ListenerDeps, names: &[String]) -> Vec<core_ebpf_config::policy::CidrDecision> {
+    use core_ebpf_config::policy::Decision;
+    use core_ebpf_config::prefix::Prefix;
+    let mut prefixes = Vec::new();
+    for name in names {
+        let Some(provider) = deps.engine.rule_provider(name) else { continue };
+        for (addr, bits) in provider.destination_cidrs() {
+            if let Some(p) = Prefix::new(addr, bits) {
+                prefixes.push(p);
+            }
+        }
+    }
+    core_ebpf_config::ruleset::decisions_for(&prefixes, Decision::PASS)
+}
+
+impl StartExecutor for EbpfExecutor<'_> {
+    fn run(&mut self, stage: StartStage, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
+        use StartStage::*;
+        match stage {
+            // interface_events.go defaultInterfaceState.reset: the monitor (B1b b.8) keeps it.
+            ResetDefaultInterfaceWarnings => Ok(()),
+            // lifecycle_resources.go::closeTCDataPlane: nothing is held before B1b.
+            ReclaimPreviousTcDataPlane => Ok(()),
+            ResolveAndroidUidPolicy => self.resolve_android_uid_policy(),
+            StartPolicySubscriptions => {
+                self.start_policy_subscriptions();
+                Ok(())
+            }
+            CompileInitialPolicy => self.compile_initial_policy(),
+            CommitInitialPolicy => {
+                self.state.confirmed = self.state.candidate.take();
+                Ok(())
+            }
+            // The default interface comes with the interface monitor (B1b b.8); until then the
+            // probe inspects no local interface.
+            CheckKernelCapabilities => check_kernel_capabilities(cfg, "", probe_kernel),
+            StartProcessTracker => self.start_process_tracker(resources),
+            // inbound_policy.go::recordInitialPolicyBackendsLocked: no backend exists before B1b/B1c.
+            RecordInitialPolicyBackends => Ok(()),
+            WakePolicyUpdateIfDirty => Ok(()),
+            LogCgroupRuntime | LogTcRuntime => Ok(()),
+            LogStartupSummary => {
+                log::info!(
+                    "eBPF inbound started: local {}, shared {}",
+                    self.spec.data_planes.local.as_str(),
+                    self.spec.data_planes.shared.as_str()
+                );
+                Ok(())
+            }
+            StartTcListeners
+            | StartCgroupDataPlane
+            | SetupLocalRoutes
+            | StartTcDataPlane
+            | StartSharedRewriteDataPlane
+            | AttachCgroupBackend
+            | StartCgroupRecoveryScheduler
+            | StartCgroupUdpReleaseReader
+            | EnableTcBackend
+            | StartTcAssignmentJanitor
+            | StartTcInterfaceMonitor
+            | StartUdpReplySweeper => Err(not_wired(stage)),
+        }
+    }
+
+    fn runtime(&self) -> RuntimeState {
+        self.runtime
+    }
+}
