@@ -597,7 +597,7 @@ impl<'a> Svc<'a> {
                     self.log(&format!("core rejected the profile ({msg}), retrying with the built-in DNS"));
                     self.no_sub_dns = true;
                     let outer = self.cap.replace(Vec::new());
-                    self.apply();
+                    let rc = self.apply();
                     let lines = std::mem::replace(&mut self.cap, outer).unwrap_or_default();
                     for l in lines {
                         let l = match l.strip_prefix("OK ") {
@@ -606,8 +606,9 @@ impl<'a> Svc<'a> {
                         };
                         self.say(&l);
                     }
-                    // (the exit status of the old `apply | sed` pipeline)
-                    return 0;
+                    // the second try's status (the old `apply | sed` pipeline always gave 0,
+                    // which told a caller "applied" when the built-in DNS was rejected too)
+                    return rc;
                 }
                 let _ = fs::write(self.errf(), format!("{msg}\n"));
                 self.log(&format!("core rejected the profile, kept the running one: {msg}"));

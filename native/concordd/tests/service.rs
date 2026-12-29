@@ -464,6 +464,16 @@ fn service() {
         "apply: controller 500 is REJECTED, core not restarted",
         format!("apply (controller 500): rc {} {}", o.rc, o.both()),
     );
+    // DNS rejected and the built-in DNS rejected too (F1-3): the second try's REJECTED status
+    s.ini("SUB_DNS", "1");
+    write(&ctlq, "400dns 400\n");
+    let o = s.svc(&["apply"]);
+    c.check(
+        o.rc == 2 && o.out.contains("REJECTED") && !o.out.contains("OK"),
+        "apply: built-in DNS rejected too: exit 2",
+        format!("apply (DNS retry rejected): rc {} {}", o.rc, o.both()),
+    );
+    s.ini("SUB_DNS", "0");
     s.setenv("CONCORD_EBPF_RELOAD_WAIT", None);
     s.setenv("CONCORD_EBPF_WAIT", None);
     rm(s.t.join("ctl.log"));
