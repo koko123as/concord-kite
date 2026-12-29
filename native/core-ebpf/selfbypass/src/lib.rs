@@ -196,6 +196,9 @@ impl<R: SocketRegistry> SelfBypassHook<R> {
 
 #[cfg(test)]
 mod tests;
+pub mod direct;
+#[cfg(test)]
+mod direct_tests;
 
 /// sing-ebpf `SelfBypassMode` (the historical composite summary).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
