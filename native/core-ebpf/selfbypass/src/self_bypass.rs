@@ -1334,3 +1334,7 @@ impl SocketRegistry for SelfBypass {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[path = "self_bypass_integration_tests.rs"]
+mod integration_tests;

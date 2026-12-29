@@ -201,6 +201,8 @@ pub mod error;
 pub mod kernel;
 pub mod kernel_compat;
 pub mod memory;
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod priv_test_support;
 pub mod process_tracker;
 #[cfg(test)]
 mod process_tracker_tests;
