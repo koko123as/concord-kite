@@ -1,0 +1,15 @@
+[package]
+name = "core-ebpf-abi"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Kernel/user ABI of the kite-ebpf BPF programs (sing-ebpf native/*.h layouts, map and program tables, raw-instruction programs)"
+publish = false
+
+# no_std and dependency-free: the BPF programs (ebpf-progs/, next commits) depend on it for the
+# map key/value layouts. A `user` feature (aya::Pod impls, raw-instruction programs) comes with
+# the loader-facing modules.
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
