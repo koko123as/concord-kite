@@ -129,3 +129,8 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `tests/daemon.rs` "exitip: core stopped -> running:false"、"exitip: through the core's probe listener"、"exitip: absolute-form proxy request with the panel token"、"exitip: node down -> 502…"、"exitip: no listener -> says the port…"、"exitip failure logged" | 删除（功能删除）；新增反向断言 "exitip: gone (unknown action)" |
 | `tests/api.rs` "ebpf_probe: the probe's JSON"、"runs concordd ebpf probe --json"、"POST too"、"a failing probe is an error with its reason" | 删除（功能删除）；新增反向断言 "ebpf_probe: gone (unknown action)"；按需诊断见 `?a=ebpf_diag` 用例 |
 | `tests/service.rs` "preflight: start refused, no core"、"reason in service.log"、"reason in run/last_error"、"run/ebpf.probe.json written"、"preflight passed: core started"、"warning logged, report saved" | 改为反向断言 "no preflight: start not refused by a failing probe, nothing probed" |
+
+## b3：gen golden 重录（listener 投影）
+
+基线确认（b3-settings @c3e2a60 本地跑）：`tests/gen.rs` 全部 golden 本就落后于 1e46de3 / a54762c 起的 listener 投影（gen 输出改为 JSON 文本、去掉顶层 `ebpf:`）。`UPDATE_GOLDEN=1` 重录 28 个 `tests/gen/golden/*.yaml` 与 `ebpf-apps-proxy.err`；逐文件按 YAML 语义比对，差异只在 `ebpf`（删）、`listeners`（加 kite-ebpf）、`rule-providers`（加 kite-bypass / kite-cn）、`keep-alive-*` / `tcp-concurrent`（KEEPALIVE_TUNE 退役不再写）、`proxy-groups`（HEALTH_TUNE 退役不再改 lazy / interval，16 个）。用例数不变。
+仍失败、留待第 5 步随 cngate / cnx / ebpf.rs 删除处理的断言：`cn-gate:*`、`cn-loose:*`、`cnx:*`、`cnx-loose:*`、`local-plane: EBPF_LOCAL_PLANE=cgroup`、`ebpf-apps-proxy: uid-file written`（都断言旧 `ebpf:` 段 / run/kited 文件）。
