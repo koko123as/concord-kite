@@ -42,7 +42,7 @@ concordd → bin/curl（所有下载，TLS 在 curl 里；`fetch.rs`）、bin/qj
   `common/dialer/ebpf_self_bypass_linux.go`、`internal/ebpfcleanup`、`box_ebpf_cleanup.go` 与
   reF1nd/sing-ebpf（`c897f17c110c`）移植。内核对象名照 sing-ebpf 运行时分配；旧 kited 的 `kited_*`、
   tc handle `0x4b49`、`/sys/fs/bpf/kited` 只用于 core-ebpf 首次 initialize 的一次性清理（Q9 定案；r9 iptables
-  遗留的清理方式待用户确认，见 ebpf-config §10）。唯一有意保留的差异是
+  遗留由 customize.sh 升级安装时一次删除，见 ebpf-config §10）。唯一有意保留的差异是
   `local.fake6`。iptables 数据面与全部 iptables 兜底已删除，不得加回。
 - 核心（concord，mihomo 系，GPL-3.0-or-later）从源码构建：上游 concord-net/concord 在 `tools/core.lock`
   固定的提交，打上 `native/core-patches/*.patch`，`cargo xtask build-core` 编成静态 aarch64 musl

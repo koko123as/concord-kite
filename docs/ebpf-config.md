@@ -3,7 +3,7 @@
 > S0 契约（定稿，2026-12-30）。本文是 B1a–B4 的共同依据：配置字段、默认值、校验与报错、concordd
 > 怎样投影、核心对象与清理、诊断与预检。G0 提出的 Q1–Q12 已由用户定案：「完全按照 NetProxy 的逻辑」
 > （NetProxy-Project/NetProxy main，2026-12-29 推送），NetProxy 直接用上游 Go / C 核心而无对照的几项按
-> 原建议；定案表与依据见文末 §13。仍待用户确认的只剩 Q9 的 r9 iptables 链清理方式（§10）。
+> 原建议；定案表与依据见文末 §13。Q9 的 r9 iptables 链清理方式已由用户确认（§10）。
 >
 > 上游基准（「照搬」都以这两处源码为准，提交说明写对应的上游文件与函数）：
 >
@@ -301,7 +301,7 @@ local:
   （steer mark `0x10000000`、表 2026、pref 7990，不读 settings.ini 的退役行），完成后写
   `run/legacy-kited.done`，之后不再执行；concordd 只删自己的旧文件（`run/kited/` 等）。
 - r9 的 iptables 遗留（r9 `rules.rs::aux_down` 拆的那一套：iptables / ip6tables 的 mangle / nat / filter 表里
-  `CONCORD_EB_*` 命名链及其在内置链的跳转、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 记录的 FORWARD REJECT）：**待用户确认**。
+  `CONCORD_EB_*` 命名链及其在内置链的跳转、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 记录的 FORWARD REJECT）：**已确认（用户 2026-12-30）**：`customize.sh` 在升级安装时一次删除，命令失败忽略，不加任何新规则。
   建议：`customize.sh` 在升级安装时一次性删除（设备 Shell 只允许四个入口脚本，iptables 又不能由
   concordd 执行；安装在系统运行中进行时，这是唯一能在本次开机内清掉它们的位置），只删跳转与这些
   命名链 / 规则、命令失败忽略，不加任何新规则。备选：不清理，靠模块升级必经的重启自然消失（iptables 不跨
@@ -475,7 +475,7 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
 | Q6 | fake6 的 BPF 兜底 | 不保留 `FAKE6_DROP`，BPF 无 fake6 逻辑 | NetProxy 无 fake6（kite 唯一有意差异），按原建议 | §5 |
 | Q7 | BPF 实现形态 | aya-ebpf Rust 逐文件重写，只出 bpfel | NetProxy 用上游 C + Go asm；kite 硬规则 Rust only | §11、AGENTS.md |
 | Q8 | fake6 与 local socket_assign | local egress 程序额外挂 `concord6`，诊断单列 role | 同 Q6 | §5 |
-| Q9 | 旧 kited / r9 遗留清理 | 内核对象由 core-ebpf 首次 initialize 清理一次、写 `run/legacy-kited.done`；**r9 iptables 链待用户确认**（建议 customize.sh 升级时一次删除） | NetProxy 无对应遗留，按原建议 | §10 |
+| Q9 | 旧 kited / r9 遗留清理 | 内核对象由 core-ebpf 首次 initialize 清理一次、写 `run/legacy-kited.done`；r9 iptables 链由 customize.sh 升级时一次删除（用户已确认） | NetProxy 无对应遗留，按原建议 | §10 |
 | Q10 | schema 6 新装默认 | 照 android.json：local 开 / shared 关；两路 socket_assign；local `respect_policy`、shared `hijack`；两路 IPv6、私有地址绕过、`kite-cn`（= `geoip/cn`）；shared 接口 `wlan2`；5m / 优先级 1 / tcp+udp；`ROOT_POLICY=include`。迁移按用户原值 | `src/defaults/inbound/android.json`；`ARCHITECTURE.md`「eBPF 与 TUN」「入站与应用策略」 | §12.1、settings 文档 |
 | Q11 | 特权上游测试 | release.yml 加 sudo 集成测试 job，其余 `#[ignore]` + `KITE_EBPF_PRIV=1` | NetProxy 无对照，按原建议 | AGENTS.md「验证」 |
 | Q12 | `testing/checksumoffload` | 移植为 `cargo xtask` 子命令，不进模块 | NetProxy 无对照，按原建议 | B1d |
