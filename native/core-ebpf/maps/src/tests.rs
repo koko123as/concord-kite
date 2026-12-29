@@ -181,7 +181,13 @@ fn fallback_scan_resumes_and_skips_vanished_values() {
             None => Err(Errno(libc::ENOENT)),
         }
     };
-    let lookup = |k: &u32, v: &mut u32| if *k == 4 { Err(Errno(libc::ENOENT)) } else { Ok(*v = k * 2) };
+    let lookup = |k: &u32, v: &mut u32| {
+        if *k == 4 {
+            return Err(Errno(libc::ENOENT));
+        }
+        *v = k * 2;
+        Ok(())
+    };
     let mut scratch = MapScanScratch::<u32, u32>::new();
     let mut seen = Vec::new();
     let first = scratch.scan_fallback(next_key, lookup, 64, 6, |k, v| seen.push((k, v))).unwrap();
