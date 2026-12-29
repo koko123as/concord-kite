@@ -499,14 +499,13 @@ impl Runner {
     /// aya objects, no remembered links), re-pin the maps, attach lo and every uplink again.
     pub(crate) fn rebuild(&mut self) -> Outcome {
         log!("rebuilding: loading the eBPF programs again and re-attaching everything ({})", self.problem());
-        let new = match Steer::new(
-            self.o.bpf_config(self.st.lo_ifindex),
-            &self.o.bypass_all(),
-            &[],
-            self.o.tc_prio,
-            self.o.wants(),
-        ) {
-            Ok(s) => s,
+        // the options change only with the new programs (CN networks left out when refused)
+        let mut o = self.o.clone();
+        let new = match new_steer(&mut o, self.st.lo_ifindex) {
+            Ok(s) => {
+                self.o = o;
+                s
+            }
             Err(e) => {
                 log!("rebuild: loading failed ({}); keeping the current attachments", e.msg());
                 return Outcome::default();
@@ -566,15 +565,36 @@ impl Runner {
     }
 
     /// A reload that needs no new programs (`Opts::needs_restart` false): take the options,
-    /// rewrite the bypass map, write the config map and the uid map again on the next resync.
+    /// install a new generation of the direct tables when the bypass list or the CN networks
+    /// (switch or file contents) changed, write the config map and the uid map again on the next
+    /// resync.
     pub(crate) fn apply_in_place(&mut self, n: Opts) {
-        let bypass_changed = n.bypass_all() != self.o.bypass_all();
+        let direct_changed = self.o.direct_changed(&n);
+        // what the direct tables hold now, put back when the new generation cannot be installed
+        // (so the next reload compares against what the kernel really has)
+        let old = (self.o.bypass.clone(), self.o.default_bypass, self.o.direct_cn4.clone(), self.o.direct6.clone());
         self.o = n;
-        if bypass_changed {
-            let b = self.o.bypass_all();
-            match self.steer.set_direct(&b, &[]) {
-                Ok(()) => self.st.bypass = b.iter().map(|c| c.to_string()).collect(),
-                Err(e) => log!("reload: direct tables (kept the previous generation): {}", e.msg()),
+        if direct_changed {
+            let mut r = self.steer.set_direct(&self.o.direct4(), &self.o.direct6);
+            if let Err(e) = &r {
+                if self.o.has_cn() {
+                    log!(
+                        "WARNING: reload: the direct tables refused the CN networks ({}); trying without them",
+                        e.msg()
+                    );
+                    self.o.drop_cn();
+                    r = self.steer.set_direct(&self.o.direct4(), &[]);
+                }
+            }
+            match r {
+                Ok(()) => {
+                    self.st.bypass = self.o.bypass_all().iter().map(|c| c.to_string()).collect();
+                    log!("reload: direct tables replaced ({})", self.o.cn_summary());
+                }
+                Err(e) => {
+                    log!("reload: direct tables (kept the previous generation): {}", e.msg());
+                    (self.o.bypass, self.o.default_bypass, self.o.direct_cn4, self.o.direct6) = old;
+                }
             }
         }
         self.st.tcp = self.o.tcp;
@@ -892,8 +912,22 @@ pub(crate) enum UpEnd {
     Restart(Box<Opts>, &'static str),
 }
 
+/// Load the programs with the direct tables filled from `o`: the bypass list plus the CN networks
+/// (`direct-cn`). When that fails while CN networks are in, they are left out (a warning) and the
+/// programs are loaded again without them, so the CN lists never keep the data plane down.
+pub(crate) fn new_steer(o: &mut Opts, lo: u32) -> Result<Steer, Fail> {
+    match Steer::new(o.bpf_config(lo), &o.direct4(), &o.direct6, o.tc_prio, o.wants()) {
+        Err(e) if o.has_cn() => {
+            log!("WARNING: direct-cn: loading with the CN networks failed ({}); loading without them", e.msg());
+            o.drop_cn();
+            Steer::new(o.bpf_config(lo), &o.direct4(), &[], o.tc_prio, o.wants())
+        }
+        r => r,
+    }
+}
+
 pub(crate) fn up(
-    o: Opts,
+    mut o: Opts,
     ready: &mut dyn FnMut(Result<&State, &Fail>),
     ctl: &crate::worker::Ctl,
 ) -> Result<UpEnd, Fail> {
@@ -921,8 +955,8 @@ pub(crate) fn up(
 
     let mut n = nl()?;
     let lo = lo_ifindex(&mut n)?;
+    let steer = new_steer(&mut o, lo)?;
     let bypass = o.bypass_all();
-    let steer = Steer::new(o.bpf_config(lo), &bypass, &[], o.tc_prio, o.wants())?;
     {
         let c = &steer.choice;
         log!(
