@@ -853,6 +853,15 @@ fn ping(args: &[String]) -> i32 {
     2
 }
 
+/// tests/wifi_direct.rs: `cmd wifi status` / `dumpsys wifi` answer $STUB_DIR/wifi.<name> (nothing
+/// when it is missing: an Android without that command), each call recorded in $STUB_DIR/calls
+fn wifi_fw(argv0: &str, name: &str, args: &[String]) -> i32 {
+    let t = stub_dir(argv0);
+    append(&t.join("calls"), &format!("{name} {}", args.join(" ")));
+    cat(&t.join(format!("wifi.{name}")));
+    0
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let argv0 = argv.first().cloned().unwrap_or_default();
@@ -907,6 +916,8 @@ fn main() {
         // tests/gen.rs: the one-shot core (bin/concord) the generator's sanitize runs, rejects
         // proxies of type bogus
         "sanitize-core" => sanitize_core(args),
+        // tests/wifi_direct.rs (by name): Android's `cmd wifi status` / `dumpsys wifi`
+        "cmd" | "dumpsys" => wifi_fw(&argv0, &name, args),
         // tests/dataplane.rs (by name)
         "ip" | "iptables" | "ip6tables" | "tc" | "pidof" => {
             let t = stub_dir(&argv0);

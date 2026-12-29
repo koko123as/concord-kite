@@ -555,6 +555,7 @@ impl<'a> Svc<'a> {
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
+                crate::wifidirect::mark_reload(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
@@ -629,6 +630,7 @@ impl<'a> Svc<'a> {
         copy600(&rev, &next);
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
+                crate::wifidirect::mark_reload(self.p);
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
@@ -654,6 +656,7 @@ impl<'a> Svc<'a> {
         let gen = self.genf();
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
+                crate::wifidirect::mark_reload(self.p);
                 self.say("OK");
                 0
             }

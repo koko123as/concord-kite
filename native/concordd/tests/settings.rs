@@ -40,7 +40,7 @@ fn settings() {
     c.check(r6.contains(" fe80::/10 ff00::/8 "), "RESERVED6 list", &r6);
     // every key line has a known type and flags; editable ones get a type the API validates
     let ty = Regex::new(
-        r"^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_/-]+|port|hex|str|ifaces|packages|ipv4list|ua|fake6)$",
+        r"^(bool|int:[0-9]+:[0-9]+(:.*)?|enum:[A-Za-z0-9_/-]+|port|hex|str|ifaces|packages|ipv4list|ua|fake6|ssids)$",
     )
     .unwrap();
     let fl = Regex::new(r"^(-|(edit|ro|dp|regen|upd|restart)(,(edit|ro|dp|regen|upd|restart))*)$").unwrap();
@@ -131,6 +131,21 @@ fn settings() {
     c.has(&old, "^EBPF_DIRECT_CN=0$", "migrate: EBPF_DIRECT_CN added off");
     c.has(&old, "GEOIP,CN,DIRECT before any rule", "migrate: EBPF_DIRECT_CN comes with its comment");
     c.check(schema.parse::<u32>().unwrap_or(0) >= 4, "schema 4+ (EBPF_DIRECT_CN)", format!("schema {schema}"));
+    // WIFI_DIRECT_SSIDS (Wi-Fi auto direct, wifidirect.rs): empty (off) by default, added like
+    // any missing key with its comment, no schema step of its own (the schema number is settled
+    // when the parallel settings changes are integrated)
+    c.check(
+        s(&["default", "WIFI_DIRECT_SSIDS"]).out.trim_end().is_empty(),
+        "default WIFI_DIRECT_SSIDS empty (off)",
+        "",
+    );
+    c.has(&ini, "^WIFI_DIRECT_SSIDS=\"\"$", "settings.ini: WIFI_DIRECT_SSIDS=\"\"");
+    c.has(&old, "^WIFI_DIRECT_SSIDS=\"\"$", "migrate: WIFI_DIRECT_SSIDS added empty");
+    c.has(&old, "switched to direct mode", "migrate: WIFI_DIRECT_SSIDS comes with its comment");
+    let vw = t.join("vw.ini");
+    write(&vw, "WIFI_DIRECT_SSIDS=\"Home Office-5G\"\nSETTINGS_SCHEMA=4\n");
+    let _ = s(&["migrate", vw.to_str().unwrap()]);
+    c.has(&vw, "^WIFI_DIRECT_SSIDS=\"Home Office-5G\"$", "migrate: the user's WIFI_DIRECT_SSIDS kept");
     let v3 = t.join("v3.ini");
     write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
     let log7 = t.join("log7");

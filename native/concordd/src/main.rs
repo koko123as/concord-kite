@@ -45,6 +45,7 @@ mod update;
 mod updater;
 mod util;
 mod web;
+mod wifidirect;
 mod yaml;
 
 use std::io::{BufRead, BufReader, Write};

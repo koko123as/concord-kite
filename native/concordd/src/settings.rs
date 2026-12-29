@@ -20,6 +20,8 @@ pub enum Kind {
     Ua,
     /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address `concordd ebpf` accepts as fake source
     Fake6,
+    /// WIFI_DIRECT_SSIDS: space separated Wi-Fi names (wifidirect.rs validate)
+    Ssids,
     Other,
 }
 
@@ -82,6 +84,7 @@ impl Def {
                 "ipv4list" => Kind::Ipv4List,
                 "ua" => Kind::Ua,
                 "fake6" => Kind::Fake6,
+                "ssids" => Kind::Ssids,
                 t if t.starts_with("int:") => {
                     let p: Vec<&str> = t.splitn(4, ':').collect();
                     Kind::Int {
@@ -167,6 +170,7 @@ impl Def {
                     Err(format!("{k} 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址）"))
                 }
             }
+            Kind::Ssids => crate::wifidirect::validate(k, v),
             Kind::Other => Ok(()),
         }
     }

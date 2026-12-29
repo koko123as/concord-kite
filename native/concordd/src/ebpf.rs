@@ -175,6 +175,10 @@ impl Core {
     pub fn running(&self) -> bool {
         self.status().is_some_and(|v| flag(v, "running"))
     }
+    /// the core's default network signature (`table 1020: wlan0#30[192.168.1.5]`, "" when unknown)
+    pub fn default_network(&self) -> String {
+        self.status().and_then(|v| v.get("default_network")).and_then(Value::as_str).unwrap_or("").to_string()
+    }
     /// the core's last start / reload / steering error
     pub fn last_error(&self) -> String {
         self.status().and_then(|v| v.get("last_error")).and_then(Value::as_str).unwrap_or("").to_string()
