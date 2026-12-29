@@ -1381,4 +1381,11 @@ pub extern "C" fn sing_ebpf_shared_ingress(skb: *mut __sk_buff) -> i32 {
     classify_ingress(Skb(skb))
 }
 
+/// shared_network.bpf.c::sing_ebpf_shared_egress
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier/egress")]
+pub extern "C" fn sing_ebpf_shared_egress(skb: *mut __sk_buff) -> i32 {
+    classify_egress(Skb(skb))
+}
+
 license!();
