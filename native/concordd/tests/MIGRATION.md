@@ -138,3 +138,7 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 ## b3：service golden
 
 `tests/common/stub.rs` 假核心控制接口补 `GET /configs`（回 `{"mode":"rule"}`），供 7d3ab4f 起 `mode::calibrate` 在 start / apply / reload 后读取；不补则每次都多出"读不到核心模式，未校准"日志。`tests/service/golden.txt` 重录，唯一差异是修订记录里生成配置的 size（3351 → 3305，KEEPALIVE_TUNE 退役后不再写 keep-alive 三行）。用例数不变。
+
+## b3：dataplane golden
+
+`tests/dataplane/golden.txt` 本就落后于 6191bab / schema 6（失败输出只显示前 80 行 diff，故基线看到的只是 FORWARD REJECT）。重录后差异全部是 b3 已做的删除：r9 `FORWARD -j REJECT` 与 `run/ebpf.v6fwd`（改由 customize.sh 一次清理）、热点 `CONCORD_EB_DNS_PRE` 重定向、旧键回显（DNS_HIJACK、EBPF_DIRECT_CN、EBPF_LOCAL_PLANE、EBPF_TC_PRIO、IPV6_TPROXY、HOTSPOT_IFACES、PROXY_HOTSPOT）、`ebpf probe` 用法。用例数不变；rules.rs 其余 iptables 调用随第 5 步删除。

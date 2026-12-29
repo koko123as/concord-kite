@@ -41,9 +41,9 @@ out: usage: concordd service rules up|down
 == rules: no command (exit 1)
 out: usage: concordd service rules up|down
 == ebpf: bad command (only status / diag left) (exit 1)
-out: usage: concordd ebpf status|diag|probe [--json]
+out: usage: concordd ebpf status|diag [--json]
 == ebpf: no command (exit 1)
-out: usage: concordd ebpf status|diag|probe [--json]
+out: usage: concordd ebpf status|diag [--json]
 == status (core not answering) (exit 0)
 out: dataplane: ebpf in the core (helper rules: none)
 out: core: 核心的控制接口没有响应（核心没有运行）
@@ -85,11 +85,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -122,11 +117,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -178,11 +168,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -215,11 +200,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -268,11 +248,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -305,11 +280,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -515,11 +485,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -538,11 +503,6 @@ file dataplane: ebpf
 file ebpf.ignored: 无 IPv6 网络也走 IPv6：需要同时打开 IPv6 透明代理（IPV6_TPROXY=1），未生效
 file ebpf.ignored: FAKE6_PREFER=bogus 无效（只能是 ipv4 或 ipv6），按 ipv4 处理
 file ebpf.ignored: FAKE6=2408:8207::5 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址），改用 fd00:c0c0::1
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6: status (exit 0)
 out: dataplane: ebpf in the core (helper rules: ebpf)
 out: core: running yes, healthy yes, lo ingress attached, IPv6 inactive
@@ -560,11 +520,6 @@ file dataplane: ebpf
 file ebpf.ignored: 无 IPv6 网络也走 IPv6：需要同时打开 IPv6 透明代理（IPV6_TPROXY=1），未生效
 file ebpf.ignored: FAKE6_PREFER=bogus 无效（只能是 ipv4 或 ipv6），按 ipv4 处理
 file ebpf.ignored: FAKE6=2408:8207::5 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址），改用 fd00:c0c0::1
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6: down (exit 0)
 err: eBPF data plane down (helper rules removed)
 log: [<time>] <rules> down: by (not set); parents: <p>
@@ -587,11 +542,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -988,23 +938,6 @@ call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j RE
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
-call: iptables -w 64 -t nat -N CONCORD_EB_DNS_PRE
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -1090,11 +1023,6 @@ call: iptables -w 64 -t filter -X CONCORD_EB_FC
 call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
 file dataplane: ebpf
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：wlan0: x; rmnet_data0: attach failed
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file ebpf.failclosed: wlan0 rmnet_data0
 file ebpf.stale: wlan0 rmnet_data0
 file kited/uids: 10123
@@ -1115,11 +1043,6 @@ out:   rmnet_data0: attach failed
 out: counters: steered_tcp=12 bypass_mark=3
 file dataplane: ebpf
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：wlan0: x; rmnet_data0: attach failed
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file ebpf.failclosed: wlan0 rmnet_data0
 file ebpf.stale: wlan0 rmnet_data0
 file kited/uids: 10123
@@ -1147,11 +1070,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -1532,11 +1450,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -1566,11 +1479,6 @@ file dataplane: ebpf
 file ebpf.features: v6=off: x
 file ebpf.features: fake6=inactive: no route
 file ebpf.v6: inactive
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -1593,11 +1501,6 @@ file dataplane: ebpf
 file ebpf.features: v6=off: x
 file ebpf.features: fake6=inactive: no route
 file ebpf.v6: inactive
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -1623,11 +1526,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -1686,11 +1584,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -1720,11 +1613,6 @@ file ebpf.features: v6=failed: verifier rejected kited_lo_ingress6: x
 file ebpf.features: fake6=failed: cannot create the dummy link concord6
 file ebpf.features: shared6=failed: verifier rejected kited_dn_eth6
 file ebpf.v6: inactive
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == IPv6 / fake IPv6 / hotspot IPv6 rejected: status (exit 0)
 out: dataplane: ebpf in the core (helper rules: ebpf)
 out: core: running yes, healthy yes, lo ingress attached, IPv6 inactive
@@ -1756,11 +1644,6 @@ file ebpf.features: v6=failed: verifier rejected kited_lo_ingress6: x
 file ebpf.features: fake6=failed: cannot create the dummy link concord6
 file ebpf.features: shared6=failed: verifier rejected kited_dn_eth6
 file ebpf.v6: inactive
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == IPv6 / fake IPv6 / hotspot IPv6 rejected: down (exit 0)
 err: eBPF data plane down (helper rules removed)
 log: [<time>] <rules> down: by (not set); parents: <p>
@@ -1783,11 +1666,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -1835,11 +1713,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -1857,11 +1730,6 @@ call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
 file dataplane: ebpf
 file ebpf.features: v6=active
 file ebpf.features: fake6=active
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == IPv6 features while IPv6 is off: status (exit 0)
 out: dataplane: ebpf in the core (helper rules: ebpf)
 out: core: running yes, healthy yes, lo ingress attached, IPv6 inactive
@@ -1880,11 +1748,6 @@ out:   fake6=active
 file dataplane: ebpf
 file ebpf.features: v6=active
 file ebpf.features: fake6=active
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == IPv6 features while IPv6 is off: down (exit 0)
 err: eBPF data plane down (helper rules removed)
 log: [<time>] <rules> down: by (not set); parents: <p>
@@ -1907,11 +1770,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -1963,11 +1821,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -2012,11 +1865,6 @@ file dataplane: ebpf
 file ebpf.features: fake6=active
 file ebpf.features: v6=active
 file ebpf.v6: active
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file v6tproxy: 1
 file v6fake.addr: 2001:db8:c0c0::1
 == fake IPv6 switch: up (ipv4) (exit 0)
@@ -2047,11 +1895,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -2068,11 +1911,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -2117,11 +1955,6 @@ file dataplane: ebpf
 file ebpf.features: fake6=active
 file ebpf.features: v6=active
 file ebpf.v6: active
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file v6tproxy: 1
 file v6fake.addr: fd00:c0c0::1
 == fake IPv6 switch: down (exit 0)
@@ -2147,11 +1980,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -2539,23 +2367,6 @@ call: iptables -w 64 -t nat -A CONCORD_EB_DNS -d 1.12.12.12 -j RETURN
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
-call: iptables -w 64 -t nat -N CONCORD_EB_DNS_PRE
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -2588,11 +2399,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -2691,11 +2497,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -2711,11 +2512,6 @@ call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
 call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
 file dataplane: ebpf
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 == legacy clean-up: down (exit 0)
 err: eBPF data plane down (helper rules removed)
 log: [<time>] <rules> down: by (not set); parents: <p>
@@ -2738,11 +2534,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -2874,20 +2665,48 @@ out: filter protocol all pref 1 bpf chain 0 handle 0x4b49 kited_egress_eth direc
 out: -- ap0 ingress
 out: filter protocol all pref 1 bpf chain 0 handle 0x1 kited_dn_eth direct-action
 out: == settings
-out: PROXY_HOTSPOT=1
-out: HOTSPOT_IFACES="ap+ swlan+ rndis+ ncm+ bt-pan"
 out: BLOCK_IPV6=1
-out: DNS_HIJACK=0
 out: APP_MODE=proxy
 out: EBPF_STEER_MARK=0x10000000
 out: EBPF_ROUTE_TABLE=2026
 out: EBPF_RULE_PREF=7990
-out: EBPF_TC_PRIO=1
-out: IPV6_TPROXY=0
 out: IPV6_FAKE=0
-out: EBPF_DIRECT_CN=0
 out: FAIL_MODE=open
-out: EBPF_LOCAL_PLANE="tc"
+out: EBPF_NETWORK="tcp udp"
+out: EBPF_UDP_TIMEOUT=300
+out: EBPF_UDP_FRAGMENT=0
+out: EBPF_TC_PRIORITY=1
+out: EBPF_FAKEIP_ICMP="off"
+out: EBPF_LOCAL_ENABLED=1
+out: EBPF_LOCAL_DATA_PLANE="socket_assign"
+out: EBPF_LOCAL_DNS_MODE="respect_policy"
+out: EBPF_LOCAL_CGROUP_PATH=""
+out: EBPF_LOCAL_NETNS_FILTER=0
+out: EBPF_LOCAL_BYPASS_MARK=""
+out: EBPF_LOCAL_IPV6=1
+out: EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=1
+out: EBPF_LOCAL_BYPASS_CN=1
+out: EBPF_LOCAL_BYPASS_RULE_SET=""
+out: EBPF_LOCAL_BYPASS_EXCLUDE=""
+out: EBPF_LOCAL_BYPASS_PORT=""
+out: EBPF_LOCAL_BYPASS_PORT_RANGE=""
+out: EBPF_LOCAL_INCLUDE_ANDROID_USER=""
+out: EBPF_SHARED_ENABLED=0
+out: EBPF_SHARED_INTERFACE="wlan2"
+out: EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0
+out: EBPF_SHARED_DATA_PLANE="socket_assign"
+out: EBPF_SHARED_DNS_MODE="hijack"
+out: EBPF_SHARED_IPV6=1
+out: EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=1
+out: EBPF_SHARED_BYPASS_CN=1
+out: EBPF_SHARED_BYPASS_RULE_SET=""
+out: EBPF_SHARED_BYPASS_EXCLUDE=""
+out: EBPF_SHARED_INCLUDE_SOURCE_CIDR=""
+out: EBPF_SHARED_EXCLUDE_SOURCE_CIDR=""
+out: EBPF_SHARED_INCLUDE_MAC_ADDRESS=""
+out: EBPF_SHARED_EXCLUDE_MAC_ADDRESS=""
+out: EBPF_SHARED_BYPASS_PORT=""
+out: EBPF_SHARED_BYPASS_PORT_RANGE=""
 out: == per-app uids (2)
 out: == ip -6 rule
 out: 7990:	from all fwmark 0x10000000/0x10000000 lookup 2026
@@ -3679,18 +3498,6 @@ call: iptables -w 64 -t nat -A CONCORD_EB_DNS -m owner --uid-owner 1010200 -j RE
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p udp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -A CONCORD_EB_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1153
 call: iptables -w 64 -t nat -I OUTPUT -j CONCORD_EB_DNS
-call: iptables -w 64 -t nat -N CONCORD_EB_DNS_PRE
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ap+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i swlan+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i rndis+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i ncm+ -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p udp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -A CONCORD_EB_DNS_PRE -i bt-pan -p tcp --dport 53 -j REDIRECT --to-ports 1153
-call: iptables -w 64 -t nat -I PREROUTING -j CONCORD_EB_DNS_PRE
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -4150,11 +3957,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -4187,11 +3989,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
@@ -4237,11 +4034,6 @@ call: ip -6 rule show
 call: iptables -w 64 -t mangle -N CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -A CONCORD_EB_OUT -m owner --gid-owner 3005 -j MARK --set-xmark 0x2020000/0x2020000
 call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_OUT
-call: ip6tables -w 64 -I FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -I FORWARD -i bt-pan -j REJECT
 call: ip6tables -w 64 -S CONCORD_EB_V6
 call: ip6tables -w 64 -N CONCORD_EB_V6
 call: ip6tables -w 64 -A CONCORD_EB_V6 -o lo -j RETURN
@@ -4270,11 +4062,6 @@ call: iptables -w 64 -t mangle -I OUTPUT -j CONCORD_EB_APP
 file dataplane: ebpf
 file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
 file ebpf.features: uid=failed: x
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file kited/uids: 10123
 == rules: per-app fallback hook fails: status (exit 0)
 out: dataplane: ebpf in the core (helper rules: ebpf)
@@ -4294,11 +4081,6 @@ out: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标�
 file dataplane: ebpf
 file ebpf.ignored: 应用分流：内核拒绝了 eBPF 程序（x），已改用 iptables 标记兜底（rmnet 上可能不可靠）
 file ebpf.features: uid=failed: x
-file ebpf.v6fwd: ap+
-file ebpf.v6fwd: swlan+
-file ebpf.v6fwd: rndis+
-file ebpf.v6fwd: ncm+
-file ebpf.v6fwd: bt-pan
 file kited/uids: 10123
 == rules: per-app fallback hook fails: down (exit 0)
 err: eBPF data plane down (helper rules removed)
@@ -4322,11 +4104,6 @@ call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -D OUTPUT -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -F CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -t filter -X CONCORD_EB_V6FAKE
-call: ip6tables -w 64 -D FORWARD -i ap+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i swlan+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i rndis+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i ncm+ -j REJECT
-call: ip6tables -w 64 -D FORWARD -i bt-pan -j REJECT
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_APP
 call: iptables -w 64 -t mangle -F CONCORD_EB_APP
 call: iptables -w 64 -t mangle -X CONCORD_EB_APP
