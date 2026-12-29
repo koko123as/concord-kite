@@ -179,8 +179,7 @@ impl<R: SocketRegistry> SelfBypassHook<R> {
         if !self.local_socket_assign() {
             return Ok(());
         }
-        let fd = libc::c_int::try_from(socket)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fd = libc::c_int::try_from(socket).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         outbound_port::reserve_outbound_port(fd, ipv6, &self.ports)
     }
 

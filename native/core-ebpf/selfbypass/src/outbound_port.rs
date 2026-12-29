@@ -37,18 +37,8 @@ pub fn outbound_port_collided(reserves: bool, tcp: bool, err: &io::Error) -> boo
 /// `reserveEBPFOutboundPort`: binds `socket` (a TCP socket of the family `ipv6` says) to a
 /// reserved port of the wildcard address. The error keeps its OS code, so a bind that ends in
 /// `EADDRNOTAVAIL` still reads as a collision.
-pub fn reserve_outbound_port(
-    socket: libc::c_int,
-    ipv6: bool,
-    ports: &OutboundPortSequence,
-) -> io::Result<()> {
-    bind_outbound_port(socket, ports, |fd, port| {
-        if ipv6 {
-            bind_any_v6(fd, port)
-        } else {
-            bind_any_v4(fd, port)
-        }
-    })
+pub fn reserve_outbound_port(socket: libc::c_int, ipv6: bool, ports: &OutboundPortSequence) -> io::Result<()> {
+    bind_outbound_port(socket, ports, |fd, port| if ipv6 { bind_any_v6(fd, port) } else { bind_any_v4(fd, port) })
 }
 
 /// `bindEBPFOutboundPort`: up to [`OUTBOUND_PORT_ATTEMPTS`] ports without `SO_REUSEADDR`, then as
@@ -74,8 +64,7 @@ pub fn bind_outbound_port(
                     }
                     return Ok(());
                 }
-                Err(err)
-                    if matches!(err.raw_os_error(), Some(libc::EADDRINUSE | libc::EACCES)) => {}
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EADDRINUSE | libc::EACCES)) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -186,8 +175,7 @@ pub fn read_local_port_range() -> io::Result<(u16, u16)> {
 
 /// The parsing half of `readLocalPortRange`.
 pub fn parse_local_port_range(content: &str) -> io::Result<(u16, u16)> {
-    let unexpected =
-        || io::Error::new(io::ErrorKind::InvalidData, format!("unexpected local port range: {content}"));
+    let unexpected = || io::Error::new(io::ErrorKind::InvalidData, format!("unexpected local port range: {content}"));
     let fields: Vec<&str> = content.split_whitespace().collect();
     let [low, high] = fields[..] else {
         return Err(unexpected());
@@ -308,9 +296,7 @@ pub(crate) struct PortPermutation {
 fn random_u32() -> u32 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos() as u64),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64),
     );
     hasher.finish() as u32
 }

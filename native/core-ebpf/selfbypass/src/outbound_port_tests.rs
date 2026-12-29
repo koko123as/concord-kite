@@ -9,9 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::outbound_port::{
-    bind_outbound_port, bind_any_v4, bind_v4, outbound_port_collided, parse_reserved_ports,
-    port_reserved, read_local_port_range, OutboundPortSequence, PortPermutation, PortRange,
-    OUTBOUND_PORT_RETRIES,
+    bind_any_v4, bind_outbound_port, bind_v4, outbound_port_collided, parse_reserved_ports, port_reserved,
+    read_local_port_range, OutboundPortSequence, PortPermutation, PortRange, OUTBOUND_PORT_RETRIES,
 };
 use crate::{SelfBypassHook, SocketRegistration, SocketRegistry};
 
@@ -54,9 +53,7 @@ fn local_port(fd: &OwnedFd) -> u16 {
     // SAFETY: sockaddr_in is plain data; getsockname writes at most len bytes.
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockname(fd.as_raw_fd(), (&mut sa as *mut libc::sockaddr_in).cast(), &mut len)
-    };
+    let rc = unsafe { libc::getsockname(fd.as_raw_fd(), (&mut sa as *mut libc::sockaddr_in).cast(), &mut len) };
     assert_eq!(rc, 0, "getsockname: {}", io::Error::last_os_error());
     u16::from_be(sa.sin_port)
 }
@@ -65,9 +62,8 @@ fn int_option(fd: &OwnedFd, level: libc::c_int, name: libc::c_int) -> io::Result
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: value is int-sized and len says so.
-    let rc = unsafe {
-        libc::getsockopt(fd.as_raw_fd(), level, name, (&mut value as *mut libc::c_int).cast(), &mut len)
-    };
+    let rc =
+        unsafe { libc::getsockopt(fd.as_raw_fd(), level, name, (&mut value as *mut libc::c_int).cast(), &mut len) };
     if rc == 0 {
         Ok(value)
     } else {
@@ -75,12 +71,7 @@ fn int_option(fd: &OwnedFd, level: libc::c_int, name: libc::c_int) -> io::Result
     }
 }
 
-fn set_int_option(
-    fd: &OwnedFd,
-    level: libc::c_int,
-    name: libc::c_int,
-    value: libc::c_int,
-) -> io::Result<()> {
+fn set_int_option(fd: &OwnedFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
     // SAFETY: value is int-sized and the size says so.
     let rc = unsafe {
         libc::setsockopt(
@@ -111,19 +102,13 @@ fn port_permutation_visits_every_number_once() {
         let mut in_order = 0u32;
         for index in 0..size {
             let value = permutation.at(index);
-            assert!(
-                value < size && !seen[value as usize],
-                "size {size}: {value} came up twice or is out of range"
-            );
+            assert!(value < size && !seen[value as usize], "size {size}: {value} came up twice or is out of range");
             seen[value as usize] = true;
             if value == index {
                 in_order += 1;
             }
         }
-        assert!(
-            !(size > 1000 && in_order > size / 100),
-            "size {size}: {in_order} numbers kept their place"
-        );
+        assert!(!(size > 1000 && in_order > size / 100), "size {size}: {in_order} numbers kept their place");
     }
 }
 
@@ -148,9 +133,7 @@ fn outbound_port_sequence() {
     let mut seen = std::collections::HashSet::new();
     while (seen.len() as u32) < size {
         let port = ports.next();
-        let ok = port.is_some_and(|port| {
-            !seen.contains(&port) && port >= low && port <= high && port % 2 != low % 2
-        });
+        let ok = port.is_some_and(|port| !seen.contains(&port) && port >= low && port <= high && port % 2 != low % 2);
         assert!(ok, "port {port:?} after {} of {low}-{high}", seen.len());
         seen.insert(port.unwrap());
     }
@@ -169,10 +152,7 @@ fn outbound_port_sequence() {
 #[test]
 fn parse_reserved_ports_reads_single_ports_and_ranges() {
     let reserved = parse_reserved_ports("8080,9000-9010\n");
-    assert_eq!(
-        reserved,
-        [PortRange { low: 8080, high: 8080 }, PortRange { low: 9000, high: 9010 }]
-    );
+    assert_eq!(reserved, [PortRange { low: 8080, high: 8080 }, PortRange { low: 9000, high: 9010 }]);
     for (port, expected) in [(8079, false), (8080, true), (9000, true), (9010, true), (9011, false)] {
         assert_eq!(port_reserved(&reserved, port), expected, "port {port}");
     }
@@ -199,15 +179,12 @@ fn outbound_ports_are_shared_once_none_is_free() {
     let mut connect = |destination: u16| {
         let fd = tcp4_socket();
         ports.state().refreshed = Some(Instant::now());
-        let result = bind_outbound_port(fd.as_raw_fd(), &ports, bind)
-            .and_then(|()| connect_loopback(&fd, destination));
+        let result = bind_outbound_port(fd.as_raw_fd(), &ports, bind).and_then(|()| connect_loopback(&fd, destination));
         held.push(fd);
         result
     };
-    let listeners: Vec<TcpListener> =
-        (0..2).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    let destinations: Vec<u16> =
-        listeners.iter().map(|listener| listener.local_addr().unwrap().port()).collect();
+    let listeners: Vec<TcpListener> = (0..2).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let destinations: Vec<u16> = listeners.iter().map(|listener| listener.local_addr().unwrap().port()).collect();
     if let Err(err) = connect(destinations[0]) {
         eprintln!("skipped: port {PORT} is not free here: {err}");
         return;
@@ -255,10 +232,7 @@ impl SocketRegistry for NoRegistry {
 /// reproduced with the hook's `redial_after` and the core's retry count.
 #[test]
 fn outbound_port_collision_retries_only_for_socket_assign() {
-    fn redialed<T>(
-        hook: &SelfBypassHook<NoRegistry>,
-        mut dial: impl FnMut() -> io::Result<T>,
-    ) -> io::Result<T> {
+    fn redialed<T>(hook: &SelfBypassHook<NoRegistry>, mut dial: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         for _ in 0..OUTBOUND_PORT_RETRIES {
             match dial() {
                 Err(err) if hook.redial_after(&err) => {}
@@ -267,9 +241,7 @@ fn outbound_port_collision_retries_only_for_socket_assign() {
         }
         dial()
     }
-    for (name, enabled, want) in
-        [("socket_assign", true, OUTBOUND_PORT_RETRIES + 1), ("disabled", false, 1)]
-    {
+    for (name, enabled, want) in [("socket_assign", true, OUTBOUND_PORT_RETRIES + 1), ("disabled", false, 1)] {
         let hook = SelfBypassHook::new(Arc::new(NoRegistry));
         hook.set_local_socket_assign(enabled);
         let mut calls = 0;
@@ -302,10 +274,7 @@ fn reserved_port_is_skipped_by_connect() {
     let ports = OutboundPortSequence::default();
     bind_outbound_port(fd.as_raw_fd(), &ports, bind_any_v4).unwrap();
     let reserved = local_port(&fd);
-    assert!(
-        reserved >= low && reserved <= high,
-        "reserved port {reserved} outside of {low}-{high}"
-    );
+    assert!(reserved >= low && reserved <= high, "reserved port {reserved} outside of {low}-{high}");
     let reuse = int_option(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR).unwrap_or(0);
     assert_eq!(reuse, 1, "the port could not be shared later");
 
