@@ -87,7 +87,7 @@ pub struct Entry<'a> {
 }
 
 /// the largest Android user id whose uids fit (user * 100000 + 99999 <= i32::MAX)
-pub const MAX_USER: u32 = 21474;
+pub const MAX_USER: u32 = 21473;
 
 /// a package name as Android allows it (letters, digits, `.`, `_`)
 pub fn valid_pkg(s: &str) -> bool {
@@ -330,7 +330,8 @@ mod tests {
 
     #[test]
     fn entries_user_fits_a_uid() {
-        assert_eq!(Entry::parse("21474:com.a"), Some(Entry { user: Some(MAX_USER), pkg: "com.a" }));
+        assert_eq!(Entry::parse("21473:com.a"), Some(Entry { user: Some(MAX_USER), pkg: "com.a" }));
+        assert_eq!(Entry::parse("21474:com.a"), None);
         assert_eq!(Entry::parse("21475:com.a"), None);
         assert_eq!(Entry::parse("42950:com.a"), None);
         assert!(MAX_USER as u64 * 100000 + 99999 <= i32::MAX as u64);
