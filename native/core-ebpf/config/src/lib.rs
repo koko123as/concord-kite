@@ -20,6 +20,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod duration;
 pub mod inbound;
+pub mod kernel_probe;
 pub mod options;
 pub mod policy;
 pub mod pre_match;
