@@ -670,8 +670,12 @@ fn settings(c: &Ctx) -> R {
         tp = false;
         regen = false;
     }
+    // a key the core's ebpf: section is made from (regen): the profile is generated and applied
+    // first, so the core reloads its data plane with it before the helper rules follow (apply
+    // after `rules up` left the core on the old section until something else applied)
+    let applied = if regen { Some(c.apply_json()) } else { None };
     if tp && c.running() {
-        // ebpf up takes the running data plane down first
+        // `service rules up` takes the helper rules down first
         let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
         if o.timed_out {
             res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
@@ -697,9 +701,9 @@ fn settings(c: &Ctx) -> R {
         );
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
-    if regen {
+    if let Some(a) = applied {
         extra.push(',');
-        extra.push_str(&c.apply_json());
+        extra.push_str(&a);
     }
     Ok(ok(&extra))
 }
