@@ -440,6 +440,21 @@ def main():
             page.locator(".sheet .row", has_text="优先 IPv4").first.click()
             check(wait_for(lambda: ini("FAKE6_PREFER") == "ipv4"), "settings: 网络 / IPv6 优先级 -> 优先 IPv4（推荐） (FAKE6_PREFER=ipv4)")
             idle()
+        # eBPF CN direct (EBPF_DIRECT_CN): the switch, and what the last generation decided with its
+        # reason (status API cnDirect reads run/cn_direct.json)
+        check(row("国内 IP 直连").count() > 0, "cn-direct: switch on 网络")
+        with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
+            json.dump({"enabled": True, "active": False, "gateOk": False, "reason": "第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启", "index": 2, "rule": "DOMAIN-SUFFIX,google.com,PROXY"}, f, ensure_ascii=False)
+        n0 = read(CALLS).count("service apply")
+        toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
+        if ini("EBPF_DIRECT_CN") == "1":
+            check(read(CALLS).count("service apply") > n0, "cn-direct: switching it re-generates the profile")
+            check(wait_for(lambda: page.locator(".row", has_text="未生效").locator("text=/第 2 条规则/").count() > 0, 10), "cn-direct: reason with the rule shown (status cnDirect)")
+            shot("15c-network-cn-direct")
+            with open(os.path.join(DATA, "run/cn_direct.json"), "w") as f:
+                json.dump({"enabled": True, "active": True, "gateOk": True, "reason": "", "index": 0, "rule": ""}, f)
+            toggle("网络", "国内 IP 直连", "EBPF_DIRECT_CN")
+            check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
         toggle("网络", "阻止 IPv6", "BLOCK_IPV6")
         text_setting("网络", "上游 DNS 地址", "DNS_UPSTREAMS", "223.5.5.5 1.12.12.12")
         back()

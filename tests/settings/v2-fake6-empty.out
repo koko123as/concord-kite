@@ -1,7 +1,7 @@
 IPV6_FAKE=1
 FAKE6=""
 FAKE6=fd00::5
-SETTINGS_SCHEMA=3
+SETTINGS_SCHEMA=4
 
 # r8: subscriptions are managed in the panel (http://127.0.0.1:9091/ -> 配置).
 # Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install
@@ -87,6 +87,13 @@ IPV6_TPROXY=0
 #          so sites with both IPv4 and IPv6 use IPv4; IPv6-only sites still use the fake IPv6
 #   ipv6 = 2001:db8:c0c0::1 (documentation prefix, looks global): apps prefer IPv6 (r8-fix30)
 FAKE6_PREFER="ipv4"
+
+# experimental: mainland-China destinations (Country.mmdb CN, IPv4 and IPv6) go direct in the eBPF
+# data plane and never reach the core. Only applied when the profile runs in rule mode and its
+# rules reach GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
+# GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it stays off
+# and the panel says which rule stops it.
+EBPF_DIRECT_CN=0
 
 # ---- r8 panel ----
 # User-Agent used when the panel downloads a subscription

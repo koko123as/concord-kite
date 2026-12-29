@@ -10,7 +10,7 @@
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF data plane)
 #!          regen (re-generate and apply the profile) upd (re-plan auto updates) restart (restart)
-@schema 3
+@schema 4
 #! reserved destinations never sent to the core (eBPF helper rules, kited --bypass-cidr)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
@@ -105,6 +105,12 @@ FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp | "ipv4"
 # Must be a ULA (fc00::/7), in 2001:db8::/32 or another non-global address; ::, ::1, link-local,
 # multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).
 FAKE6 | fake6 | - | ""
+# experimental: mainland-China destinations (Country.mmdb CN, IPv4 and IPv6) go direct in the eBPF
+# data plane and never reach the core. Only applied when the profile runs in rule mode and its
+# rules reach GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
+# GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it stays off
+# and the panel says which rule stops it.
+EBPF_DIRECT_CN | bool | edit,regen | 0
 
 # ---- r8 panel ----
 # User-Agent used when the panel downloads a subscription
