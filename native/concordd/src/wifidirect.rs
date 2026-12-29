@@ -343,6 +343,20 @@ fn is_direct(mode: &str) -> bool {
 /// One decision: the mode to switch the core to (None: leave it) and the state after it.
 /// `list`: the setting's SSIDs; `mode`: the core's mode now; `stamp`: its reload stamp now.
 pub fn decide(st: &State, list: &[String], seen: &Seen, mode: &str, stamp: &str) -> (Option<String>, State) {
+    decide_on(st, list, seen, mode, stamp, false)
+}
+
+/// `decide` knowing whether the default network changed since the last pass (`moved`): a Wi-Fi
+/// whose name cannot be read keeps the automatic direct mode only on the same network; on another
+/// one (roamed to a Wi-Fi with a hidden name) the old mode is put back, fail-safe towards the proxy.
+pub fn decide_on(
+    st: &State,
+    list: &[String],
+    seen: &Seen,
+    mode: &str,
+    stamp: &str,
+    moved: bool,
+) -> (Option<String>, State) {
     let mut n = st.clone();
     n.set_seen(seen);
     let unreadable = seen.wifi && seen.ssid.is_none();
@@ -370,8 +384,8 @@ pub fn decide(st: &State, list: &[String], seen: &Seen, mode: &str, stamp: &str)
             n.prev_mode.clear();
             return (None, n);
         }
-        if here.is_some() || (unreadable && !list.is_empty()) {
-            // still there (or cannot tell: keep it as it is)
+        if here.is_some() || (unreadable && !list.is_empty() && !moved) {
+            // still there (or cannot tell on the same network: keep it as it is)
             return (None, n);
         }
         // left the Wi-Fi (or the list no longer has it): put the old mode back
@@ -473,7 +487,8 @@ pub fn tick(p: &Paths, core: &Core) {
         || Duration::from_secs(t.saturating_sub(st.checked)) >= poll();
     let seen = if fresh { observe(&net) } else { st.seen() };
     let stp = stamp(p);
-    let (set, mut n) = decide(&st, &list, &seen, &mode, &stp);
+    let moved = !st.net.is_empty() && net != st.net;
+    let (set, mut n) = decide_on(&st, &list, &seen, &mode, &stp, moved);
     n.net = net;
     n.list = want;
     if fresh {
@@ -797,6 +812,22 @@ mod tests {
         let (_, st) = decide(&State::default(), &list, &on("Home"), "global", "s");
         let (set, _) = decide(&st, &list, &on("Cafe"), "direct", "s");
         assert_eq!(set.as_deref(), Some("global"));
+    }
+
+    #[test]
+    fn unreadable_name_on_another_network_restores() {
+        // findings-core F2-1: switched on Home, then the name is hidden
+        let list = l(&["Home"]);
+        let (_, st) = decide(&State::default(), &list, &on("Home"), "rule", "s");
+        assert!(st.active);
+        // same network, name hidden: kept as it is
+        let (set, kept) = decide_on(&st, &list, &hidden(), "direct", "s", false);
+        assert_eq!(set, None);
+        assert!(kept.active);
+        // another network with a hidden name: the old mode comes back
+        let (set, back) = decide_on(&st, &list, &hidden(), "direct", "s", true);
+        assert_eq!(set.as_deref(), Some("rule"));
+        assert!(!back.active && back.prev_mode.is_empty());
     }
 
     #[test]
