@@ -86,6 +86,14 @@ TODO:
   socket (e.g. a `BPF_MAP_TYPE_SK_STORAGE` entry). DNS upstream sockets come through
   `Sockets::route` as `Outbound`, as upstream's do; the controller listener is registered
   after tokio binds it.
+- `EngineHooks::need_find_process` under `find-process-mode: strict` is
+  `RouteProgram::demands().process` of the runtime in force (decided 2026-12-30, gap 3 of
+  docs/next-gaps/02; sing-box `route/router.go::NeedFindProcess`): process conditions inside
+  logical rules, sub-rules and the rule sets the rules use (their current contents) count. A rule
+  disabled at run time still counts (more lookups, none missed). Its engine-level tests (classical
+  rule set with `PROCESS-NAME` → true, `AND` with `PROCESS-NAME` → true, only `DOMAIN-SUFFIX` → false,
+  rule set updated without process lines → false) need the engine's test harness
+  (`crate::engine::tests::running`, private to `engine`), so they wait for the core unit-test job.
 - Tests touched by removing `SocketRole::Dns` (principle 2: upstream has no such role): the second
   `created` of `native/core-ebpf/selfbypass/src/tests.rs::hook_roundtrip` passed `Dns` and now passes
   `Outbound` (same assertion: the hook ignores the role); no core test used `Dns`. No test was deleted.
