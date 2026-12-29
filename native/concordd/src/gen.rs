@@ -779,12 +779,14 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-bypass.txt"), body.as_bytes(), 0o644) {
             warn(&format!("WARN: kite-bypass 网段未写出：{e}"));
         }
-        let cn_body = kite_cn_from_lists(&lay.run);
-        if cn_body.is_empty() {
-            warn("WARN: kite-cn 网段来源（run/kited/cn4.txt、cn6.txt / Country.mmdb）取不到，写出空文件");
-        }
-        if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-cn.txt"), cn_body.as_bytes(), 0o644) {
-            warn(&format!("WARN: kite-cn 网段未写出：{e}"));
+        // kite-cn: MetaCubeX meta-rules-dat geo/geoip/cn.list (NetProxy's geoip/cn), downloaded
+        // with the bundled curl by the updater (kitecn.rs; due at once while the file is missing,
+        // then daily); gen never waits on the network: until the first download the file is empty
+        let cnf = crate::kitecn::file(lay);
+        if !cnf.is_file() {
+            if let Err(e) = util::write_atomic(&cnf, b"", 0o644) {
+                warn(&format!("WARN: kite-cn 网段未写出：{e}"));
+            }
         }
         text = with_providers(&text, rp)?;
     }
@@ -825,17 +827,6 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
             cn.warnings[0]
         )),
         _ => {}
-    }
-    // the core reads the CN lists named in ebpf: (run/kited/cn4.txt, cn6.txt); geo update keeps
-    // them fresh, this only writes them when missing (the switch was just turned on)
-    if cn.active() {
-        let dir = lay.run.join("kited");
-        let db = lay.run.join("Country.mmdb");
-        if (!dir.join("cn4.txt").is_file() || !dir.join("cn6.txt").is_file()) && db.is_file() {
-            if let Err(e) = crate::mmdb::write_cn_lists(&db, &dir) {
-                warn(&format!("WARN: 国内直连网段未写出：{e}"));
-            }
-        }
     }
     if cn.active() && !cnx.rules.is_empty() {
         warn(&format!(
@@ -954,32 +945,6 @@ fn hex_or_dec(s: &str) -> Option<u32> {
         Some(h) => u32::from_str_radix(h, 16).ok(),
         None => s.parse().ok(),
     }
-}
-
-/// kite-cn ipcidr body: run/kited/cn4.txt + cn6.txt (written from Country.mmdb when missing);
-/// empty when neither source is there
-fn kite_cn_from_lists(run: &Path) -> String {
-    let dir = run.join("kited");
-    let db = run.join("Country.mmdb");
-    if (!dir.join("cn4.txt").is_file() || !dir.join("cn6.txt").is_file()) && db.is_file() {
-        if let Err(e) = crate::mmdb::write_cn_lists(&db, &dir) {
-            warn(&format!("WARN: 国内网段未从 Country.mmdb 写出：{e}"));
-        }
-    }
-    let parts: Vec<String> = ["cn4.txt", "cn6.txt"].iter().filter_map(|f| read_text(&dir.join(f))).collect();
-    merge_cidr_lists(&parts)
-}
-
-/// ipcidr text lists merged in order: blank and `#` lines dropped, repeats kept once
-pub fn merge_cidr_lists(parts: &[String]) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let out: Vec<&str> = parts
-        .iter()
-        .flat_map(|p| p.lines())
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && seen.insert(*l))
-        .collect();
-    if out.is_empty() { String::new() } else { out.join("\n") + "\n" }
 }
 
 /// p.ebpf: the kite-ebpf listener. A setting it cannot project (Root policy / include-android-user
@@ -1362,9 +1327,6 @@ mod tests {
         let rp = json::compact(&rp);
         assert!(rp.contains(r#""path":"./providers/kite-bypass.txt""#) && rp.contains(r#""path":"./providers/kite-cn.txt""#), "{rp}");
         assert!(bypass.starts_with("223.5.5.5/32\n") && bypass.contains("10.0.0.0/8\n"), "{bypass}");
-        let cn = merge_cidr_lists(&["1.0.1.0/24\n# c\n\n1.0.2.0/23\n".into(), "1.0.1.0/24\n240e::/20\n".into()]);
-        assert_eq!(cn, "1.0.1.0/24\n1.0.2.0/23\n240e::/20\n");
-        assert_eq!(merge_cidr_lists(&[]), "");
     }
 
     #[test]

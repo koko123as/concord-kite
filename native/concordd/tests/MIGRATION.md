@@ -102,3 +102,15 @@
 | `tests/daemon.rs` "appicon: obfuscated names…"、"appicon: zh-CN label (X-App-Label)"、"appicon: adaptive icon -> foreground WebP"、"appicon: framework icon -> 404"、"pm list packages -f once for all icons"、"no pm path per package"、"apps: labels from the APKs"、"no-icon cache records the APK's mtime"、"updated APK read again despite the no-icon cache" | 删除（APK 图标与应用名读取已删除）；新增反向断言 "appicon: gone (unknown action)"；代理组图标的测试图片改由 `common/apk.rs::png` 生成 |
 | `tests/api.rs` `appicon-png`、`appicon-webp`、`appicon-none`、`appicon-bad`、`appicon-noapk` 及 golden | 删除（同上） |
 | `tests/panel_e2e.rs` 仍用 `apk::make` 列出测试应用（图标显示为占位） | 留给 b4（面板去掉图标请求） |
+
+## b3：kite-cn 改从 MetaCubeX meta-rules-dat 下载，删除 mmdb.rs
+
+NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs`（sing-box 二进制规则集）。concord 读文本规则集，故取同仓库 `meta` 分支同路径的 `geo/geoip/cn.list`（`https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list`，每行一个 IPv4 / IPv6 网段）。新模块 `src/kitecn.rs`：只用打包的 curl（`fetch::get`）下载到 `run/providers/kite-cn.txt`，逐行校验为网段且不少于 1000 条才替换；updater 在任一路径 `*_BYPASS_CN=1` 时于文件缺失 / 为空时立即、此后每天刷新一次（sing-box 远程规则集默认 update_interval 1d），变化后 `service reload`。gen 不再联网，文件缺失时写空文件。`src/mmdb.rs`（从 Country.mmdb 抽 CN 网段写 run/kited/cn4.txt、cn6.txt）、`geo.rs::cn_lists`、`gen.rs::kite_cn_from_lists` / `merge_cidr_lists` 及 gen 里旧 direct-cn 列表写出删除。Country.mmdb 仍随包、仍由 geo 更新（供核心的 GEOIP 规则）。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `src/mmdb.rs` `extracts_cn_v4_and_v6_with_aliases_once`、`record_sizes_28_and_32_decode_the_same`、`ipv4_only_database`、`rejects_garbage_and_truncation`、`merge_sorts_dedups_and_joins`、`writes_lists_atomically`、`direct_cn_switch_defaults_off`、`shipped_country_mmdb` | 删除：不再从 mmdb 抽网段；新增 `src/kitecn.rs` `kite_cn_list`（网段校验、去重、至少 1000 条、拒绝 HTML） |
+| `src/gen.rs` `gen_kite_providers_merge` 中 `merge_cidr_lists` 三条断言 | 删除（函数随 mmdb 来源删除）；provider 路径断言保留 |
+| `tests/geo.rs` "direct-cn: new Country.mmdb -> updated, core reloaded"、"direct-cn: cn4.txt only IPv4 CIDRs, cn6.txt only IPv6 CIDRs"、"direct-cn: service.log counts the lists"、"direct-cn: no IPv4-mapped / 6to4 / Teredo alias in cn6.txt"、"direct-cn: same database, lists present -> no rewrite, no reload"、"direct-cn: a missing list is written again and the core reloads"、"direct-cn: no temporary files left in run/kited"、"direct-cn off: the database is updated, no lists written" | 删除：geo 更新不再写 CN 列表（kite-cn 由 kitecn.rs 下载） |
+| `src/updater.rs` `plan_from_files` | 迁移：加 kite-cn 任务（缺文件立即、否则 stamp + 1 天、失败退避） |
+| （无）订阅失败重试 | 新增 `src/updater.rs` `retry_like_netproxy_worker`：照 NetProxy worker.go workerRetryDelay / classifyWorkerError（网络类 1 分钟起翻倍至 1 小时，其余 15 分钟起翻倍至 6 小时；原固定 30 分钟） |

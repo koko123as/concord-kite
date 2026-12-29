@@ -1,8 +1,11 @@
-//! Subscription and geo database auto-update (replaces updater.sh's 10-minute sleep loop). The
-//! thread computes the next due time from the profiles (meta interval / updated / retry_at) and
-//! geo.stamp and sleeps until then (timer.rs: CLOCK_BOOTTIME timer, woken early whenever the panel
-//! changes a setting or a profile). A failed download keeps the old file and is retried after 30
-//! minutes; a busy state lock postpones the run by a minute.
+//! Subscription, geo database and kite-cn auto-update (replaces updater.sh's 10-minute sleep loop).
+//! The thread computes the next due time from the profiles (meta interval / updated / retry_at),
+//! geo.stamp and kite-cn.stamp and sleeps until then (timer.rs: CLOCK_BOOTTIME timer, woken early
+//! whenever the panel changes a setting or a profile). A failed subscription keeps the old file and
+//! is retried like NetProxy src/netproxyd/internal/worker/worker.go (workerRetryDelay,
+//! classifyWorkerError): a network failure after 1 min doubling up to 1 h, any other after 15 min
+//! doubling up to 6 h (meta retry_n counts the attempts); a busy state lock postpones the run by a
+//! minute. kite-cn (kitecn.rs) is refreshed daily while a path bypasses it.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -34,10 +37,35 @@ pub fn active() -> bool {
 pub enum Job {
     Profile(String),
     Geo,
+    KiteCn,
+}
+
+/// worker.go workerRetryDelay: base doubled per attempt up to max (transient 1 min .. 1 h,
+/// permanent 15 min .. 6 h), in seconds
+pub fn retry_delay(attempt: u64, transient: bool) -> u64 {
+    let (base, max) = if transient { (60, 3600) } else { (15 * 60, 6 * 3600) };
+    let mut d: u64 = base;
+    for _ in 1..attempt.max(1) {
+        if d >= max {
+            break;
+        }
+        d = if d > max / 2 { max } else { d * 2 };
+    }
+    d.min(max)
+}
+
+/// worker.go classifyWorkerError: timeouts and network failures (connection, DNS, an HTTP request
+/// that did not get through) are transient; the rest (a bad subscription, conversion) permanent.
+/// concordd's failures are messages (fetch.rs curl_why), so the words decide.
+pub fn transient(why: &str) -> bool {
+    let w = why.to_ascii_lowercase();
+    ["超时", "timeout", "timed out", "连接", "connection", "域名解析", "dns", "curl 6", "curl 7", "curl 28", "curl 35", "curl 52", "curl 56"]
+        .iter()
+        .any(|k| w.contains(k))
 }
 
 /// What is due and when (unix seconds), from the files the panel and the scripts keep.
-pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, not_before: u64) -> Vec<(u64, Job)> {
+pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, kitecn_retry: u64, not_before: u64) -> Vec<(u64, Job)> {
     let mut v = Vec::new();
     if ini.get("SUB_AUTO_UPDATE") == "1" {
         let mut dirs: Vec<PathBuf> =
@@ -63,6 +91,14 @@ pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, not_before: u64) -> Vec<(u64, 
         let last = digits(&cat(&p.run.join("geo.stamp"))).parse::<u64>().unwrap_or(0);
         v.push(((last + h * 3600).max(geo_retry).max(not_before), Job::Geo));
     }
+    // kite-cn while a path bypasses it (EBPF_*_BYPASS_CN, settings.def default 1)
+    let on = |k: &str| match ini.raw(k) {
+        Some(v) => v.trim_matches('"') == "1",
+        None => crate::settings::def_default(crate::settings::DEF, k).as_deref() == Some("1"),
+    };
+    if on("EBPF_LOCAL_BYPASS_CN") || on("EBPF_SHARED_BYPASS_CN") {
+        v.push((crate::kitecn::next_due(p).max(kitecn_retry).max(not_before), Job::KiteCn));
+    }
     v.sort_by_key(|x| x.0);
     v
 }
@@ -78,6 +114,7 @@ fn run_profile(p: &Paths, id: &str) {
     }
     if r.is_ok() {
         meta_set(&meta, "retry_at", "0");
+        meta_set(&meta, "retry_n", "0");
         log(p, "updater", &format!("updated {name}"));
         if current_id(p) == id {
             let a = run_service(p, &["apply"], true, Limit::Apply);
@@ -85,9 +122,13 @@ fn run_profile(p: &Paths, id: &str) {
             log(p, "updater", &format!("apply: {}", last.split(' ').next().unwrap_or("")));
         }
     } else {
-        meta_set(&meta, "retry_at", &(now_secs() + 1800).to_string());
         let why = tail_lines(&redact(&r.err().unwrap_or_default(), &token(p)), 1);
-        log(p, "updater", &format!("update failed for {name}: {why}"));
+        let m = read_text(&meta).unwrap_or_default();
+        let n = digits(&kv_get(&m, "retry_n").unwrap_or_default()).parse::<u64>().unwrap_or(0) + 1;
+        let delay = retry_delay(n, transient(&why));
+        meta_set(&meta, "retry_n", &n.to_string());
+        meta_set(&meta, "retry_at", &(now_secs() + delay).to_string());
+        log(p, "updater", &format!("update failed for {name}: {why}（{} 分钟后重试）", delay / 60));
     }
 }
 
@@ -103,6 +144,8 @@ pub fn start(p: Arc<Paths>) {
     std::thread::spawn(move || {
         let w = WAITER.get().expect("set above");
         let mut geo_retry = 0u64;
+        let mut kitecn_retry = 0u64;
+        let mut kitecn_n = 0u64;
         let mut busy_until = 0u64;
         // a job that ran is not run again within 30 minutes, whatever its files say (a script
         // that succeeds without moving its due time must not make this a busy loop)
@@ -112,7 +155,7 @@ pub fn start(p: Arc<Paths>) {
                 trim_log(&f, 524288);
             }
             let ini = Ini::load(&p.dir.join("settings.ini"));
-            let mut jobs = plan(&p, &ini, geo_retry, not_before.max(busy_until));
+            let mut jobs = plan(&p, &ini, geo_retry, kitecn_retry, not_before.max(busy_until));
             for (due, job) in jobs.iter_mut() {
                 if let Some(t) = ran.get(&format!("{job:?}")) {
                     *due = (*due).max(t + 1800);
@@ -150,6 +193,23 @@ pub fn start(p: Arc<Paths>) {
                             geo_retry = now_secs() + 1800;
                         }
                     }
+                    Job::KiteCn => {
+                        crate::util::set_caller("updater:kite-cn");
+                        // a failure is in service.log already (kite-cn: update failed ...)
+                        match crate::kitecn::update(&p, Instant::now() + Limit::Download.dur()) {
+                            Ok(changed) => {
+                                kitecn_retry = 0;
+                                kitecn_n = 0;
+                                if changed {
+                                    let _ = run_service(&p, &["reload"], true, Limit::Apply);
+                                }
+                            }
+                            Err(e) => {
+                                kitecn_n += 1;
+                                kitecn_retry = now_secs() + retry_delay(kitecn_n, transient(&e));
+                            }
+                        }
+                    }
                 }
             }
             // a change made from the panel while we ran is planned in the next round (its
@@ -180,8 +240,8 @@ mod tests {
         fs::write(t.join("run/geo.stamp"), "5000\n").unwrap();
         std::env::set_var("CONCORD_DIR", &t);
         let p = Paths::from_env();
-        let ini = Ini::parse("SUB_AUTO_UPDATE=1\nGEO_AUTO_UPDATE=1\nGEO_UPDATE_HOURS=3\n");
-        let v = plan(&p, &ini, 0, 0);
+        let ini = Ini::parse("SUB_AUTO_UPDATE=1\nGEO_AUTO_UPDATE=1\nGEO_UPDATE_HOURS=3\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
+        let v = plan(&p, &ini, 0, 0, 0);
         assert_eq!(
             v,
             vec![
@@ -190,8 +250,32 @@ mod tests {
                 (999999, Job::Profile("pc".into()))
             ]
         );
+        let ini = Ini::parse("SUB_AUTO_UPDATE=0\nGEO_AUTO_UPDATE=0\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
+        assert!(plan(&p, &ini, 0, 0, 0).is_empty());
+        // kite-cn (default on): due now while run/providers/kite-cn.txt is missing, else a day after
+        // kite-cn.stamp
         let ini = Ini::parse("SUB_AUTO_UPDATE=0\nGEO_AUTO_UPDATE=0\n");
-        assert!(plan(&p, &ini, 0, 0).is_empty());
+        assert_eq!(plan(&p, &ini, 0, 0, 0), vec![(0, Job::KiteCn)]);
+        fs::create_dir_all(t.join("run/providers")).unwrap();
+        fs::write(t.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n").unwrap();
+        fs::write(t.join("run/kite-cn.stamp"), "7000\n").unwrap();
+        assert_eq!(plan(&p, &ini, 0, 0, 0), vec![(7000 + 86400, Job::KiteCn)]);
+        assert_eq!(plan(&p, &ini, 0, 99999999, 0), vec![(99999999, Job::KiteCn)]);
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn retry_like_netproxy_worker() {
+        // worker.go workerRetryDelay
+        assert_eq!(retry_delay(1, true), 60);
+        assert_eq!(retry_delay(2, true), 120);
+        assert_eq!(retry_delay(7, true), 3600);
+        assert_eq!(retry_delay(30, true), 3600);
+        assert_eq!(retry_delay(0, false), 900);
+        assert_eq!(retry_delay(3, false), 3600);
+        assert_eq!(retry_delay(6, false), 6 * 3600);
+        assert!(transient("下载失败：sub.example.com：超时（连接 15 秒 / 总共 120 秒）"));
+        assert!(transient("sub.example.com：域名解析失败（curl 6）"));
+        assert!(!transient("下载失败：sub.example.com：服务器返回错误（curl 22：boom <url>）"));
     }
 }
