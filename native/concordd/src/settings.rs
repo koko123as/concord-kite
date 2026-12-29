@@ -37,6 +37,8 @@ pub enum Kind {
     PortRanges,
     /// 48-bit MAC addresses (sing-box include / exclude_mac_address)
     Macs,
+    /// non-negative 32-bit integers (sing-box local.include_android_user)
+    Ints,
     Other,
 }
 
@@ -107,6 +109,7 @@ impl Def {
                 "ports" => Kind::Ports,
                 "portranges" => Kind::PortRanges,
                 "macs" => Kind::Macs,
+                "ints" => Kind::Ints,
                 t if t.starts_with("int:") => {
                     let p: Vec<&str> = t.splitn(4, ':').collect();
                     Kind::Int {
@@ -238,6 +241,11 @@ impl Def {
                 .then_some(())
                 .ok_or(format!("{k} 每项要是 起:止（1 到 65535，起不大于止）")),
             Kind::Macs => v.split_whitespace().all(mac_ok).then_some(()).ok_or(format!("{k} 每项要是 48 位 MAC 地址")),
+            Kind::Ints => v
+                .split_whitespace()
+                .all(|w| w.len() <= 10 && w.bytes().all(|b| b.is_ascii_digit()) && w.parse::<u32>().is_ok())
+                .then_some(())
+                .ok_or(format!("{k} 每项要是 0 到 4294967295 的整数")),
             Kind::Other => Ok(()),
         }
     }
@@ -649,23 +657,36 @@ fn has_key(text: &str, key: &str) -> bool {
 }
 
 /// migration to schema 6 (B3): the eBPF data plane becomes the core's eBPF inbound (sing-box
-/// option/ebpf.go, protocol/ebpf/config.go), so the keys that fed the old ebpf: section are
-/// renamed to the inbound's fields. Only renames: what the user set means what it meant (an old
-/// key left out of the file counts as its old default, the value the old reader took), a new key
-/// the file already has is left alone. The new keys are written where the definition puts them,
-/// with its comments; the keys without an old one come with the definition's defaults.
+/// option/ebpf.go, protocol/ebpf/config.go; new-install values as NetProxy
+/// src/defaults/inbound/android.json), so the keys that fed the old ebpf: section are renamed to
+/// the inbound's fields (docs/settings-schema-6.md §2.2). Only renames: what the user set means what
+/// it meant (an old key left out of the file counts as its old default, the value the old reader
+/// took); the new-install defaults only fill keys nothing maps to. When every new key an old one
+/// maps to is already in the file (written by hand), nothing is overwritten and the old line stays
+/// as a retired line. The new keys are written where the definition puts them, with its comments.
 ///   EBPF_LOCAL_PLANE tc / cgroup  -> EBPF_LOCAL_DATA_PLANE socket_assign / cgroup
+///   DNS_HIJACK 1 / else           -> EBPF_LOCAL_DNS_MODE and EBPF_SHARED_DNS_MODE hijack / off
 ///   IPV6_TPROXY                   -> EBPF_LOCAL_IPV6 and EBPF_SHARED_IPV6
 ///   PROXY_HOTSPOT                 -> EBPF_SHARED_ENABLED
 ///   HOTSPOT_IFACES                -> EBPF_SHARED_INTERFACE (wildcards expanded, an INFO line)
-///   EBPF_DIRECT_CN 1 / 2          -> EBPF_BYPASS_CN=1 (0 and anything else -> 0)
+///   EBPF_DIRECT_CN 1 / 2          -> EBPF_LOCAL_BYPASS_CN=1 and EBPF_SHARED_BYPASS_CN=1 (else 0)
 ///   EBPF_TC_PRIO                  -> EBPF_TC_PRIORITY (the value as it is)
 /// Kept as they are: ROUTING_MARK (also the inbound's bypass_mark), DNS_UPSTREAMS and the
-/// definition's RESERVED4 / RESERVED6 (the kite-bypass rule set), IPV6_FAKE / FAKE6_PREFER /
-/// FAKE6, DNS_HIJACK (its mapping to dns_mode is not decided yet).
+/// definition's RESERVED4 / RESERVED6 (the kite-bypass rule set), IPV6_FAKE / FAKE6_PREFER / FAKE6.
 /// Returns the new keys' values for the missing-key pass.
 fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
     let mut set: Vec<(String, String)> = Vec::new();
+    // one old key: its value (None when unset), or no rename at all when every new key it maps to
+    // is in the file already (the old line is then left where it is)
+    let take = |text: &mut String, log: &mut Vec<String>, old: &str, new: &[&str]| -> Option<Option<String>> {
+        if new.iter().all(|k| has_key(text, k)) {
+            if has_key(text, old) {
+                log.push(format!("INFO: {old} left as a retired line ({} already set)", new.join(", ")));
+            }
+            return None;
+        }
+        Some(take_key(text, old))
+    };
     let mut put = |text: &str, log: &mut Vec<String>, key: &str, val: String, why: String| {
         if has_key(text, key) {
             log.push(format!("{key} kept as set ({why} dropped)"));
@@ -678,46 +699,58 @@ fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
         Some(v) => format!("from {old}={v:?}"),
         None => format!("{old} unset, its default {d}"),
     };
+    let word = |v: &Option<String>| v.as_deref().map(|x| x.trim().trim_matches('"').trim().to_string());
 
-    let v = take_key(text, "EBPF_LOCAL_PLANE");
-    // the old reader (ebpf.rs local_plane): cgroup, anything else is tc
-    let plane = match v.as_deref().map(|x| x.trim().trim_matches('"').trim()) {
-        Some("cgroup") => "cgroup",
-        _ => "socket_assign",
-    };
-    put(text, log, "EBPF_LOCAL_DATA_PLANE", plane.into(), from("EBPF_LOCAL_PLANE", &v, "tc"));
+    if let Some(v) = take(text, log, "EBPF_LOCAL_PLANE", &["EBPF_LOCAL_DATA_PLANE"]) {
+        // the old reader (ebpf.rs local_plane): cgroup, anything else is tc
+        let plane = if word(&v).as_deref() == Some("cgroup") { "cgroup" } else { "socket_assign" };
+        put(text, log, "EBPF_LOCAL_DATA_PLANE", plane.into(), from("EBPF_LOCAL_PLANE", &v, "tc"));
+    }
 
-    let v = take_key(text, "IPV6_TPROXY");
-    let on = if v.as_deref() == Some("1") { "1" } else { "0" };
-    put(text, log, "EBPF_LOCAL_IPV6", on.into(), from("IPV6_TPROXY", &v, "0"));
-    put(text, log, "EBPF_SHARED_IPV6", on.into(), from("IPV6_TPROXY", &v, "0"));
+    if let Some(v) = take(text, log, "DNS_HIJACK", &["EBPF_LOCAL_DNS_MODE", "EBPF_SHARED_DNS_MODE"]) {
+        // the old reader (rules.rs): "1" hijacks, anything else leaves DNS alone
+        let mode = if word(&v).as_deref() == Some("1") { "hijack" } else { "off" };
+        put(text, log, "EBPF_LOCAL_DNS_MODE", mode.into(), from("DNS_HIJACK", &v, "0"));
+        put(text, log, "EBPF_SHARED_DNS_MODE", mode.into(), from("DNS_HIJACK", &v, "0"));
+    }
 
-    let v = take_key(text, "PROXY_HOTSPOT");
-    let on = if v.as_deref().unwrap_or("1") == "1" { "1" } else { "0" };
-    put(text, log, "EBPF_SHARED_ENABLED", on.into(), from("PROXY_HOTSPOT", &v, "1"));
+    if let Some(v) = take(text, log, "IPV6_TPROXY", &["EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]) {
+        let on = if v.as_deref() == Some("1") { "1" } else { "0" };
+        put(text, log, "EBPF_LOCAL_IPV6", on.into(), from("IPV6_TPROXY", &v, "0"));
+        put(text, log, "EBPF_SHARED_IPV6", on.into(), from("IPV6_TPROXY", &v, "0"));
+    }
+
+    if let Some(v) = take(text, log, "PROXY_HOTSPOT", &["EBPF_SHARED_ENABLED"]) {
+        let on = if v.as_deref().unwrap_or("1") == "1" { "1" } else { "0" };
+        put(text, log, "EBPF_SHARED_ENABLED", on.into(), from("PROXY_HOTSPOT", &v, "1"));
+    }
 
     const OLD_IFACES: &str = "ap+ swlan+ rndis+ ncm+ bt-pan";
-    let v = take_key(text, "HOTSPOT_IFACES");
-    let (names, wild) = expand_shared_ifaces(v.as_deref().unwrap_or(OLD_IFACES));
-    if wild && !has_key(text, "EBPF_SHARED_INTERFACE") {
-        log.push(format!(
-            "INFO: HOTSPOT_IFACES {:?}: wildcards expanded to exact names {:?} (the eBPF inbound takes exact names only)",
-            v.as_deref().unwrap_or(OLD_IFACES),
-            names
-        ));
+    if let Some(v) = take(text, log, "HOTSPOT_IFACES", &["EBPF_SHARED_INTERFACE"]) {
+        let (names, wild) = expand_shared_ifaces(v.as_deref().unwrap_or(OLD_IFACES));
+        if wild {
+            log.push(format!(
+                "INFO: HOTSPOT_IFACES {:?}: wildcards expanded to exact names {:?} (the eBPF inbound takes exact names only)",
+                v.as_deref().unwrap_or(OLD_IFACES),
+                names
+            ));
+        }
+        put(text, log, "EBPF_SHARED_INTERFACE", names, from("HOTSPOT_IFACES", &v, OLD_IFACES));
     }
-    put(text, log, "EBPF_SHARED_INTERFACE", names, from("HOTSPOT_IFACES", &v, OLD_IFACES));
 
-    let v = take_key(text, "EBPF_DIRECT_CN");
-    let cn = match v.as_deref().map(|x| x.trim().trim_matches('"').trim()) {
-        Some("1") | Some("2") => "1",
-        _ => "0",
-    };
-    put(text, log, "EBPF_BYPASS_CN", cn.into(), from("EBPF_DIRECT_CN", &v, "0"));
+    if let Some(v) = take(text, log, "EBPF_DIRECT_CN", &["EBPF_LOCAL_BYPASS_CN", "EBPF_SHARED_BYPASS_CN"]) {
+        let cn = match word(&v).as_deref() {
+            Some("1") | Some("2") => "1",
+            _ => "0",
+        };
+        put(text, log, "EBPF_LOCAL_BYPASS_CN", cn.into(), from("EBPF_DIRECT_CN", &v, "0"));
+        put(text, log, "EBPF_SHARED_BYPASS_CN", cn.into(), from("EBPF_DIRECT_CN", &v, "0"));
+    }
 
-    let v = take_key(text, "EBPF_TC_PRIO");
-    let prio = v.clone().unwrap_or_else(|| "1".into());
-    put(text, log, "EBPF_TC_PRIORITY", prio, from("EBPF_TC_PRIO", &v, "1"));
+    if let Some(v) = take(text, log, "EBPF_TC_PRIO", &["EBPF_TC_PRIORITY"]) {
+        let prio = v.clone().unwrap_or_else(|| "1".into());
+        put(text, log, "EBPF_TC_PRIORITY", prio, from("EBPF_TC_PRIO", &v, "1"));
+    }
     set
 }
 
@@ -898,24 +931,36 @@ mod tests {
         }
         assert!(!edit.contains(&"WEB_PORT"));
         assert!(d.key("WEB_PORT").unwrap().ro);
-        // sing-box shared.interface has no default: the old HOTSPOT_IFACES default's wildcards
-        assert_eq!(d.key("EBPF_SHARED_INTERFACE").unwrap().default, SHARED_IFACES_EXPANDED.join(" "));
+        // shared.interface: android.json's wlan2 (the migration still expands the old wildcards)
+        assert_eq!(d.key("EBPF_SHARED_INTERFACE").unwrap().default, "wlan2");
         assert_eq!(d.key("EBPF_SHARED_INTERFACE").unwrap().kind, Kind::IfNames);
-        // IPv6 (was IPV6_TPROXY) still restarts the core
-        assert!(d.key("EBPF_LOCAL_IPV6").unwrap().restart && d.key("EBPF_SHARED_IPV6").unwrap().restart);
-        // EBPF_LOCAL_DATA_PLANE (was EBPF_LOCAL_PLANE): saving it restarts the core, so `service
-        // start`'s eBPF preflight (ebpfprobe) refuses cgroup on a kernel without it instead of a
-        // hot reload that leaves the data plane down (findings-core F5-2)
+        // IPv6 (was IPV6_TPROXY) no longer restarts the core: it does not hang on the core's [::]
+        // listener any more; a changed listener is closed and built again by the core
+        // (docs/settings-schema-6.md §1 flags)
+        for k in ["EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"] {
+            let key = d.key(k).unwrap();
+            assert!(key.edit && key.regen && !key.restart && !key.dp, "{k}");
+        }
+        // EBPF_LOCAL_DATA_PLANE (was EBPF_LOCAL_PLANE): regen only; the core's listener factory
+        // refuses a data plane the kernel lacks (sing-box NewInbound) instead of the old restart +
+        // ebpfprobe preflight
         let lp = d.key("EBPF_LOCAL_DATA_PLANE").unwrap();
-        assert!(lp.edit && lp.regen && lp.restart);
+        assert!(lp.edit && lp.regen && !lp.restart);
         assert!(d.key("BLOCK_IPV6").unwrap().dp);
         // helper rules only: no profile change
-        assert!(!d.key("BLOCK_IPV6").unwrap().regen && !d.key("DNS_HIJACK").unwrap().regen);
+        assert!(!d.key("BLOCK_IPV6").unwrap().regen);
+        // DNS (was DNS_HIJACK, helper rules only) is now the listener's dns_mode: regen
+        for k in ["EBPF_LOCAL_DNS_MODE", "EBPF_SHARED_DNS_MODE"] {
+            let key = d.key(k).unwrap();
+            assert!(key.edit && key.regen && !key.dp, "{k}");
+        }
         // the keys the core's eBPF configuration is made from: changing one must generate and
         // apply the profile, else the core keeps its old data plane settings
+        for k in ["EBPF_SHARED_ENABLED", "EBPF_SHARED_INTERFACE", "EBPF_LOCAL_BYPASS_CN", "EBPF_SHARED_BYPASS_CN"] {
+            let key = d.key(k).unwrap();
+            assert!(key.edit && key.regen && !key.dp, "{k}: edit,regen");
+        }
         for k in [
-            "EBPF_SHARED_ENABLED",
-            "EBPF_SHARED_INTERFACE",
             "APP_MODE",
             "BYPASS_PACKAGES",
             "PROXY_PACKAGES",
@@ -926,45 +971,58 @@ mod tests {
             let key = d.key(k).unwrap();
             assert!(key.edit && key.dp && key.regen, "{k}: edit,dp,regen");
         }
-        assert!(d.key("EBPF_BYPASS_CN").unwrap().regen);
-        // the renamed keys are gone from the definition
-        for k in
-            ["EBPF_LOCAL_PLANE", "PROXY_HOTSPOT", "HOTSPOT_IFACES", "IPV6_TPROXY", "EBPF_DIRECT_CN", "EBPF_TC_PRIO"]
-        {
+        // the renamed keys are gone from the definition (EBPF_BYPASS_CN: the draft's single key,
+        // split per path)
+        for k in [
+            "EBPF_LOCAL_PLANE",
+            "DNS_HIJACK",
+            "PROXY_HOTSPOT",
+            "HOTSPOT_IFACES",
+            "IPV6_TPROXY",
+            "EBPF_DIRECT_CN",
+            "EBPF_TC_PRIO",
+            "EBPF_BYPASS_CN",
+        ] {
             assert!(d.key(k).is_none(), "{k} renamed in schema 6");
         }
     }
 
     /// One key per sing-box ebpf inbound field (option/ebpf.go EBPFInboundOptions /
-    /// EBPFLocalOptions / EBPFSharedOptions), with the defaults sing-box applies
-    /// (protocol/ebpf/config.go, inbound.go NewInbound); the uid / package fields have none
-    /// (concordd derives them from APP_MODE and the package lists).
+    /// EBPFLocalOptions / EBPFSharedOptions), with NetProxy's new-install values
+    /// (src/defaults/inbound/android.json) and, for a field it leaves out, the default sing-box
+    /// applies (protocol/ebpf/config.go, inbound.go NewInbound); the uid / package fields have
+    /// none (concordd derives them from APP_MODE, the package lists and ROOT_POLICY).
     #[test]
     fn sing_box_fields_have_keys_with_their_defaults() {
         let d = Def::get();
-        let want: [(&str, &str, &str); 32] = [
-            ("network", "EBPF_NETWORK", ""),
-            ("udp_timeout", "EBPF_UDP_TIMEOUT", "300"), // C.UDPTimeout = 5m
+        let want: [(&str, &str, &str); 37] = [
+            ("network", "EBPF_NETWORK", "tcp udp"), // android.json ["tcp", "udp"]
+            ("udp_timeout", "EBPF_UDP_TIMEOUT", "300"), // android.json 5m
             ("udp_fragment", "EBPF_UDP_FRAGMENT", "0"),
-            ("tc_priority", "EBPF_TC_PRIORITY", "1"), // defaultTCPriority
+            ("tc_priority", "EBPF_TC_PRIORITY", "1"), // android.json 1
             ("fakeip_icmp", "EBPF_FAKEIP_ICMP", "off"),
-            ("local.enabled", "EBPF_LOCAL_ENABLED", "1"), // EffectiveEnablement: local on
-            ("local.data_plane", "EBPF_LOCAL_DATA_PLANE", "cgroup"),
+            ("local.enabled", "EBPF_LOCAL_ENABLED", "1"), // android.json true
+            ("local.data_plane", "EBPF_LOCAL_DATA_PLANE", "socket_assign"), // android.json
+            ("local.dns_mode", "EBPF_LOCAL_DNS_MODE", "respect_policy"), // android.json
             ("local.cgroup_path", "EBPF_LOCAL_CGROUP_PATH", ""),
             ("local.netns_filter", "EBPF_LOCAL_NETNS_FILTER", "0"),
             ("local.bypass_mark", "EBPF_LOCAL_BYPASS_MARK", ""),
-            ("local.ipv6", "EBPF_LOCAL_IPV6", "1"), // enabledByDefault
+            ("local.ipv6", "EBPF_LOCAL_IPV6", "1"), // android.json true
             ("local.bypass_private_address", "EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS", "1"),
+            ("local.bypass_rule_set: [kite-cn]", "EBPF_LOCAL_BYPASS_CN", "1"), // android.json geoip/cn
             ("local.bypass_rule_set", "EBPF_LOCAL_BYPASS_RULE_SET", ""),
             ("local.bypass_exclude", "EBPF_LOCAL_BYPASS_EXCLUDE", ""),
             ("local.bypass_port", "EBPF_LOCAL_BYPASS_PORT", ""),
             ("local.bypass_port_range", "EBPF_LOCAL_BYPASS_PORT_RANGE", ""),
-            ("shared.enabled", "EBPF_SHARED_ENABLED", "0"), // EffectiveEnablement: shared off
+            ("local.include_android_user", "EBPF_LOCAL_INCLUDE_ANDROID_USER", ""),
+            ("shared.enabled", "EBPF_SHARED_ENABLED", "0"), // android.json false
             ("shared.allow_default_upstream_interface", "EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE", "0"),
-            ("shared.data_plane", "EBPF_SHARED_DATA_PLANE", "packet_rewrite"),
-            ("shared.interface", "EBPF_SHARED_INTERFACE", "wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan"),
+            ("shared.data_plane", "EBPF_SHARED_DATA_PLANE", "socket_assign"), // android.json
+            ("shared.dns_mode", "EBPF_SHARED_DNS_MODE", "hijack"), // android.json
+            ("shared.interface", "EBPF_SHARED_INTERFACE", "wlan2"), // android.json
             ("shared.ipv6", "EBPF_SHARED_IPV6", "1"),
             ("shared.bypass_private_address", "EBPF_SHARED_BYPASS_PRIVATE_ADDRESS", "1"),
+            ("shared.bypass_rule_set: [kite-cn]", "EBPF_SHARED_BYPASS_CN", "1"), // android.json geoip/cn
             ("shared.bypass_rule_set", "EBPF_SHARED_BYPASS_RULE_SET", ""),
             ("shared.bypass_exclude", "EBPF_SHARED_BYPASS_EXCLUDE", ""),
             ("shared.include_source_cidr", "EBPF_SHARED_INCLUDE_SOURCE_CIDR", ""),
@@ -973,8 +1031,8 @@ mod tests {
             ("shared.exclude_mac_address", "EBPF_SHARED_EXCLUDE_MAC_ADDRESS", ""),
             ("shared.bypass_port", "EBPF_SHARED_BYPASS_PORT", ""),
             ("shared.bypass_port_range", "EBPF_SHARED_BYPASS_PORT_RANGE", ""),
-            ("bypass_rule_set: [kite-cn]", "EBPF_BYPASS_CN", "0"),
             ("local.bypass_mark (always)", "ROUTING_MARK", "0x2000000"),
+            ("udp_timeout lower bound", "EBPF_UDP_TIMEOUT", "300"),
         ];
         for (field, key, default) in want {
             let k = d.key(key).unwrap_or_else(|| panic!("{field}: no {key}"));
@@ -982,8 +1040,16 @@ mod tests {
         }
         assert_eq!(
             d.key("EBPF_LOCAL_DATA_PLANE").unwrap().kind,
-            Kind::Enum(vec!["cgroup".into(), "socket_assign".into()])
+            Kind::Enum(vec!["socket_assign".into(), "cgroup".into()])
         );
+        for k in ["EBPF_LOCAL_DNS_MODE", "EBPF_SHARED_DNS_MODE"] {
+            assert_eq!(
+                d.key(k).unwrap().kind,
+                Kind::Enum(vec!["hijack".into(), "respect_policy".into(), "off".into()]),
+                "{k}"
+            );
+        }
+        assert_eq!(d.key("EBPF_LOCAL_INCLUDE_ANDROID_USER").unwrap().kind, Kind::Ints);
         assert_eq!(
             d.key("EBPF_SHARED_DATA_PLANE").unwrap().kind,
             Kind::Enum(vec!["socket_assign".into(), "packet_rewrite".into()])
@@ -997,13 +1063,11 @@ mod tests {
             "EBPF_LOCAL_EXCLUDE_UID",
             "EBPF_LOCAL_INCLUDE_PACKAGE",
             "EBPF_LOCAL_EXCLUDE_PACKAGE",
-            "EBPF_LOCAL_INCLUDE_ANDROID_USER",
         ] {
             assert!(d.key(k).is_none(), "{k}: derived from APP_MODE / package lists");
         }
-        // local.dns_mode / shared.dns_mode: DNS_HIJACK stays until its mapping is decided
-        assert!(d.key("DNS_HIJACK").is_some());
-        assert!(d.key("EBPF_LOCAL_DNS_MODE").is_none() && d.key("EBPF_SHARED_DNS_MODE").is_none());
+        // local.dns_mode / shared.dns_mode replace DNS_HIJACK (decided 2026-12-30)
+        assert!(d.key("DNS_HIJACK").is_none());
     }
 
     #[test]
@@ -1096,15 +1160,18 @@ mod tests {
     #[test]
     fn bypass_cn_setting_is_a_switch() {
         // was EBPF_DIRECT_CN 0 / 1 strict / 2 loose (strict mode is gone: sing-box has no such
-        // gate); now a switch that adds the kite-cn rule set to bypass_rule_set
+        // gate); now one switch per path that adds the kite-cn rule set to that path's
+        // bypass_rule_set, on for a new install (android.json bypass_rule_set: [geoip/cn])
         let d = Def::get();
-        let k = d.key("EBPF_BYPASS_CN").unwrap();
-        assert!(k.edit && k.regen && k.default == "0");
-        assert_eq!(k.kind, Kind::Bool);
-        for ok in ["0", "1"] {
-            assert!(d.validate(k, ok).is_ok(), "{ok}");
+        for name in ["EBPF_LOCAL_BYPASS_CN", "EBPF_SHARED_BYPASS_CN"] {
+            let k = d.key(name).unwrap();
+            assert!(k.edit && k.regen && k.default == "1", "{name}");
+            assert_eq!(k.kind, Kind::Bool);
+            for ok in ["0", "1"] {
+                assert!(d.validate(k, ok).is_ok(), "{ok}");
+            }
+            assert_eq!(d.validate(k, "2").unwrap_err(), format!("{name} 只能是 0 或 1"));
         }
-        assert_eq!(d.validate(k, "2").unwrap_err(), "EBPF_BYPASS_CN 只能是 0 或 1");
         assert!(d.schema >= 6);
     }
 
@@ -1113,21 +1180,24 @@ mod tests {
         let def = DEF;
         let m = |t: &str| migrate_text(def, t);
         // 0 / 1 (the old bool) and 2 stay as the user set them through 4 -> 5; 5 -> 6 then
-        // turns 1 and 2 into EBPF_BYPASS_CN=1, 0 into 0
+        // turns 1 and 2 into EBPF_LOCAL_BYPASS_CN=1 / EBPF_SHARED_BYPASS_CN=1, 0 into 0
         for (v, cn) in [("0", "0"), ("1", "1"), ("\"1\"", "1"), ("2", "1")] {
             let (t, log) = m(&format!("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN={v}\n"));
-            assert!(t.lines().any(|l| l == format!("EBPF_BYPASS_CN={cn}")), "{v}: {t}");
+            assert!(t.lines().any(|l| l == format!("EBPF_LOCAL_BYPASS_CN={cn}")), "{v}: {t}");
+            assert!(t.lines().any(|l| l == format!("EBPF_SHARED_BYPASS_CN={cn}")), "{v}: {t}");
             assert!(vals(&t, "EBPF_DIRECT_CN").is_empty(), "{t}");
             assert!(log.iter().any(|l| l == "schema 4 -> 6"), "{log:?}");
             assert_eq!(log.iter().any(|l| l.contains("kept (1 = strict")), v.contains('1'), "{v}: {log:?}");
         }
         // a value the old generator read as off becomes 0
         let (t, log) = m("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN=\"true\"\n");
-        assert!(t.lines().any(|l| l == "EBPF_BYPASS_CN=0"), "{t}");
+        assert!(t.lines().any(|l| l == "EBPF_LOCAL_BYPASS_CN=0"), "{t}");
+        assert!(t.lines().any(|l| l == "EBPF_SHARED_BYPASS_CN=0"), "{t}");
         assert!(log.iter().any(|l| l.starts_with("EBPF_DIRECT_CN \"true\" -> 0")), "{log:?}");
-        // a schema 3 file without the key gets the old default (off), nothing else
+        // a schema 3 file without the key gets the old default (off), not the new-install 1
         let (t, log) = m("SETTINGS_SCHEMA=3\n");
-        assert!(t.lines().any(|l| l == "EBPF_BYPASS_CN=0"), "{t}");
+        assert!(t.lines().any(|l| l == "EBPF_LOCAL_BYPASS_CN=0"), "{t}");
+        assert!(t.lines().any(|l| l == "EBPF_SHARED_BYPASS_CN=0"), "{t}");
         assert!(!log.iter().any(|l| l.contains("kept") || l.contains("-> 0")), "{log:?}");
         // already at schema 6: no step runs again
         let (t2, log2) = m(&t);
@@ -1163,9 +1233,9 @@ mod tests {
             assert!(log.iter().any(|l| l.starts_with("EBPF_LOCAL_DATA_PLANE=")), "{log:?}");
             assert!(!log.iter().any(|l| l == "EBPF_LOCAL_DATA_PLANE added"), "{log:?}");
         }
-        // a fresh settings.ini has the sing-box default
+        // a fresh settings.ini has android.json's socket_assign
         let fresh = default_ini(DEF);
-        assert_eq!(vals(&fresh, "EBPF_LOCAL_DATA_PLANE"), ["\"cgroup\""]);
+        assert_eq!(vals(&fresh, "EBPF_LOCAL_DATA_PLANE"), ["\"socket_assign\""]);
     }
 
     #[test]
@@ -1231,8 +1301,10 @@ mod tests {
             ("", "0"),
         ] {
             let (t, _) = m6(old);
-            assert_eq!(vals(&t, "EBPF_BYPASS_CN"), [new], "{old:?}");
+            assert_eq!(vals(&t, "EBPF_LOCAL_BYPASS_CN"), [new], "{old:?}");
+            assert_eq!(vals(&t, "EBPF_SHARED_BYPASS_CN"), [new], "{old:?}");
             assert!(vals(&t, "EBPF_DIRECT_CN").is_empty());
+            assert!(vals(&t, "EBPF_BYPASS_CN").is_empty());
         }
     }
 
@@ -1249,7 +1321,7 @@ mod tests {
 
     #[test]
     fn schema_6_keeps_what_it_does_not_rename() {
-        let body = "ROUTING_MARK=0x4000000\nDNS_UPSTREAMS=\"1.1.1.1 8.8.8.8\"\nIPV6_FAKE=1\nFAKE6_PREFER=\"ipv6\"\nFAKE6=\"fd12::1\"\nDNS_HIJACK=1\nAPP_MODE=\"proxy\"\n";
+        let body = "ROUTING_MARK=0x4000000\nDNS_UPSTREAMS=\"1.1.1.1 8.8.8.8\"\nIPV6_FAKE=1\nFAKE6_PREFER=\"ipv6\"\nFAKE6=\"fd12::1\"\nAPP_MODE=\"proxy\"\n";
         let (t, log) = m6(body);
         for l in body.lines() {
             assert!(t.lines().any(|x| x == l), "{l} kept: {t}");
@@ -1257,21 +1329,23 @@ mod tests {
         // ROUTING_MARK is not copied into EBPF_LOCAL_BYPASS_MARK (the generator always adds it)
         assert_eq!(vals(&t, "EBPF_LOCAL_BYPASS_MARK"), ["\"\""]);
         assert!(!log.iter().any(|l| l.contains("ROUTING_MARK") || l.contains("DNS_UPSTREAMS") || l.contains("FAKE6")));
-        // DNS_HIJACK: no dns_mode key until its mapping is decided
-        assert!(vals(&t, "EBPF_LOCAL_DNS_MODE").is_empty() && vals(&t, "EBPF_SHARED_DNS_MODE").is_empty());
+        // DNS_HIJACK is renamed now (schema_6_dns_hijack_becomes_dns_mode); unset: the old 0
+        assert_eq!(vals(&t, "EBPF_LOCAL_DNS_MODE"), ["\"off\""]);
+        assert_eq!(vals(&t, "EBPF_SHARED_DNS_MODE"), ["\"off\""]);
     }
 
     #[test]
     fn schema_6_new_fields_get_sing_box_defaults() {
         let (t, log) = m6("");
         for (k, v) in [
-            ("EBPF_NETWORK", "\"\""),
+            ("EBPF_NETWORK", "\"tcp udp\""),
             ("EBPF_UDP_TIMEOUT", "300"),
             ("EBPF_UDP_FRAGMENT", "0"),
             ("EBPF_FAKEIP_ICMP", "\"off\""),
             ("EBPF_LOCAL_ENABLED", "1"),
             ("EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS", "1"),
-            ("EBPF_SHARED_DATA_PLANE", "\"packet_rewrite\""),
+            ("EBPF_SHARED_DATA_PLANE", "\"socket_assign\""),
+            ("EBPF_LOCAL_INCLUDE_ANDROID_USER", "\"\""),
             ("EBPF_SHARED_BYPASS_PRIVATE_ADDRESS", "1"),
             ("EBPF_SHARED_INCLUDE_MAC_ADDRESS", "\"\""),
         ] {
@@ -1309,17 +1383,32 @@ mod tests {
 
     #[test]
     fn schema_6_leaves_a_new_key_the_user_set() {
+        // docs/settings-schema-6.md §1: the new key is not overwritten and the old line stays as
+        // a retired line (concordd no longer reads it)
         let (t, log) = m6("EBPF_SHARED_INTERFACE=\"ap9\"\nHOTSPOT_IFACES=\"ap+\"\nEBPF_LOCAL_DATA_PLANE=\"cgroup\"\nEBPF_LOCAL_PLANE=tc\n");
         assert_eq!(vals(&t, "EBPF_SHARED_INTERFACE"), ["\"ap9\""]);
         assert_eq!(vals(&t, "EBPF_LOCAL_DATA_PLANE"), ["\"cgroup\""]);
-        assert!(vals(&t, "HOTSPOT_IFACES").is_empty() && vals(&t, "EBPF_LOCAL_PLANE").is_empty());
-        assert!(log.iter().any(|l| l.starts_with("EBPF_SHARED_INTERFACE kept as set")), "{log:?}");
-        assert!(!log.iter().any(|l| l.starts_with("INFO:")), "{log:?}");
+        assert_eq!(vals(&t, "HOTSPOT_IFACES"), ["\"ap+\""]);
+        assert_eq!(vals(&t, "EBPF_LOCAL_PLANE"), ["tc"]);
+        assert!(log.iter().any(|l| l.starts_with("INFO: HOTSPOT_IFACES left as a retired line")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: EBPF_LOCAL_PLANE left as a retired line")), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("INFO: HOTSPOT_IFACES \"")), "no wildcard INFO: {log:?}");
+        // one of two new keys set by hand: the old line goes, the other new key gets its value,
+        // the hand-set one is kept
+        let (t, log) = m6("EBPF_LOCAL_DNS_MODE=\"respect_policy\"\nDNS_HIJACK=1\n");
+        assert_eq!(vals(&t, "EBPF_LOCAL_DNS_MODE"), ["\"respect_policy\""]);
+        assert_eq!(vals(&t, "EBPF_SHARED_DNS_MODE"), ["\"hijack\""]);
+        assert!(vals(&t, "DNS_HIJACK").is_empty(), "{t}");
+        assert!(log.iter().any(|l| l.starts_with("EBPF_LOCAL_DNS_MODE kept as set")), "{log:?}");
+        // both set by hand (docs/settings-schema-6.md §5 v5-new-key-present)
+        let (t, _) = m6("EBPF_LOCAL_DNS_MODE=\"off\"\nEBPF_SHARED_DNS_MODE=\"off\"\nDNS_HIJACK=1\n");
+        assert_eq!(vals(&t, "DNS_HIJACK"), ["1"]);
+        assert_eq!(vals(&t, "EBPF_LOCAL_DNS_MODE"), ["\"off\""]);
     }
 
     #[test]
     fn schema_6_is_idempotent_and_not_run_again() {
-        let (t, log) = m6("EBPF_LOCAL_PLANE=\"cgroup\"\nPROXY_HOTSPOT=0\nHOTSPOT_IFACES=\"ap+\"\nIPV6_TPROXY=1\nEBPF_DIRECT_CN=2\nEBPF_TC_PRIO=3\n");
+        let (t, log) = m6("EBPF_LOCAL_PLANE=\"cgroup\"\nDNS_HIJACK=1\nPROXY_HOTSPOT=0\nHOTSPOT_IFACES=\"ap+\"\nIPV6_TPROXY=1\nEBPF_DIRECT_CN=2\nEBPF_TC_PRIO=3\n");
         assert!(!log.is_empty());
         let (t2, log2) = migrate_text(DEF, &t);
         assert_eq!(t2, t);
@@ -1333,6 +1422,110 @@ mod tests {
         let fresh = default_ini(DEF);
         assert_eq!(migrate_text(DEF, &fresh), (fresh.clone(), Vec::new()));
         assert!(fresh.contains("SETTINGS_SCHEMA=6\n"));
+    }
+
+    #[test]
+    fn schema_6_dns_hijack_becomes_dns_mode() {
+        // decided 2026-12-30: the user's value maps to both paths (1 -> hijack, 0 -> off), the
+        // new-install respect_policy / hijack only fill a file that had nothing to map
+        for (old, new) in [
+            ("DNS_HIJACK=1\n", "\"hijack\""),
+            ("DNS_HIJACK=\"1\"\n", "\"hijack\""),
+            ("DNS_HIJACK=0\n", "\"off\""),
+            ("DNS_HIJACK=\"0\"\n", "\"off\""),
+            // the old reader took anything but 1 as off
+            ("DNS_HIJACK=yes\n", "\"off\""),
+            // unset: the schema 5 default 0
+            ("", "\"off\""),
+        ] {
+            let (t, log) = m6(old);
+            assert_eq!(vals(&t, "EBPF_LOCAL_DNS_MODE"), [new], "{old:?}: {t}");
+            assert_eq!(vals(&t, "EBPF_SHARED_DNS_MODE"), [new], "{old:?}: {t}");
+            assert!(vals(&t, "DNS_HIJACK").is_empty(), "{t}");
+            assert!(log.iter().any(|l| l.starts_with("EBPF_LOCAL_DNS_MODE=")), "{log:?}");
+            assert!(log.iter().any(|l| l.starts_with("EBPF_SHARED_DNS_MODE=")), "{log:?}");
+            assert!(!log.iter().any(|l| l.ends_with("DNS_MODE added")), "{log:?}");
+        }
+        // the shipped comment above DNS_HIJACK goes with it
+        let (t, _) = m6("# 1 = send the phone's DNS (port 53) to the core's fake-ip DNS.\nDNS_HIJACK=1\n");
+        assert!(!t.contains("fake-ip DNS."), "{t}");
+        // what migration writes is valid
+        let d = Def::get();
+        for v in ["hijack", "off", "respect_policy"] {
+            assert!(d.validate(d.key("EBPF_LOCAL_DNS_MODE").unwrap(), v).is_ok());
+        }
+        assert_eq!(
+            d.validate(d.key("EBPF_SHARED_DNS_MODE").unwrap(), "1").unwrap_err(),
+            "EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off"
+        );
+    }
+
+    /// a new install (`concordd settings ini`) is NetProxy's src/defaults/inbound/android.json
+    /// (docs/settings-schema-6.md §5 fresh-install)
+    #[test]
+    fn fresh_install_is_netproxy_android_json() {
+        let fresh = default_ini(DEF);
+        for (k, v) in [
+            ("EBPF_LOCAL_ENABLED", "1"),
+            ("EBPF_SHARED_ENABLED", "0"),
+            ("EBPF_LOCAL_DATA_PLANE", "\"socket_assign\""),
+            ("EBPF_SHARED_DATA_PLANE", "\"socket_assign\""),
+            ("EBPF_LOCAL_DNS_MODE", "\"respect_policy\""),
+            ("EBPF_SHARED_DNS_MODE", "\"hijack\""),
+            ("EBPF_LOCAL_IPV6", "1"),
+            ("EBPF_SHARED_IPV6", "1"),
+            ("EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS", "1"),
+            ("EBPF_SHARED_BYPASS_PRIVATE_ADDRESS", "1"),
+            ("EBPF_LOCAL_BYPASS_CN", "1"),
+            ("EBPF_SHARED_BYPASS_CN", "1"),
+            ("EBPF_SHARED_INTERFACE", "\"wlan2\""),
+            ("EBPF_UDP_TIMEOUT", "300"),
+            ("EBPF_TC_PRIORITY", "1"),
+            ("EBPF_NETWORK", "\"tcp udp\""),
+            ("EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE", "0"),
+        ] {
+            assert_eq!(vals(&fresh, k), [v], "{k}");
+        }
+        for k in ["DNS_HIJACK", "EBPF_BYPASS_CN", "EBPF_LOCAL_PLANE", "PROXY_HOTSPOT", "HOTSPOT_IFACES", "IPV6_TPROXY"] {
+            assert!(vals(&fresh, k).is_empty(), "{k} not in a new settings.ini");
+        }
+        // every value of the new settings.ini passes the definition's own validation
+        let d = Def::get();
+        for k in &d.keys {
+            if k.kind == Kind::Other || k.kind == Kind::Ua && k.default.is_empty() {
+                continue;
+            }
+            assert!(d.validate(k, &k.default).is_ok(), "{} default {:?}", k.name, k.default);
+        }
+    }
+
+    #[test]
+    fn include_android_user_takes_user_ids() {
+        // sing-box local.include_android_user: []uint32
+        let d = Def::get();
+        let k = d.key("EBPF_LOCAL_INCLUDE_ANDROID_USER").unwrap();
+        for ok in ["", "0", "0 10 999", "4294967295"] {
+            assert!(d.validate(k, ok).is_ok(), "{ok}");
+        }
+        for bad in ["-1", "x", "4294967296", "1.5", "10,11", "99999999999"] {
+            assert_eq!(
+                d.validate(k, bad).unwrap_err(),
+                "EBPF_LOCAL_INCLUDE_ANDROID_USER 每项要是 0 到 4294967295 的整数",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_6_udp_timeout_floor_is_5s() {
+        // NetProxy inbound/ebpf.go: udp_timeout below 5s refused; the key is in seconds
+        let d = Def::get();
+        let k = d.key("EBPF_UDP_TIMEOUT").unwrap();
+        assert!(d.validate(k, "5").is_ok() && d.validate(k, "300").is_ok());
+        assert!(d.validate(k, "4").is_err() && d.validate(k, "0").is_err());
+        // a file without it gets 5m
+        let (t, _) = m6("");
+        assert_eq!(vals(&t, "EBPF_UDP_TIMEOUT"), ["300"]);
     }
 
     #[test]
