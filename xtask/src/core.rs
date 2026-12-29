@@ -92,7 +92,8 @@ pub fn parse_lock(text: &str) -> Result<Lock, String> {
     Ok(lock)
 }
 
-/// What goes into kite/core-ebpf: the crate without its eBPF program, build output and lockfile.
+/// What goes into kite/core-ebpf: the crate without its eBPF programs (ebpf/, ebpf-progs/), build
+/// output and lockfile.
 fn crate_files(root: &Path) -> Vec<PathBuf> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = fs::read_dir(root.join(rel)) else { return };
@@ -102,7 +103,10 @@ fn crate_files(root: &Path) -> Vec<PathBuf> {
             let name = e.file_name();
             let r = rel.join(&name);
             if rel.as_os_str().is_empty()
-                && matches!(name.to_str(), Some("target" | "ebpf" | "Cargo.lock" | ".gitignore" | "dist"))
+                && matches!(
+                    name.to_str(),
+                    Some("target" | "ebpf" | "ebpf-progs" | "Cargo.lock" | ".gitignore" | "dist")
+                )
             {
                 continue;
             }
@@ -383,7 +387,7 @@ mod tests {
         }
         let files = crate_files(&root.join("native/core-ebpf"));
         assert!(files.iter().any(|f| f == Path::new("src/lib.rs")));
-        assert!(!files.iter().any(|f| f.starts_with("ebpf") || f.starts_with("target")));
+        assert!(!files.iter().any(|f| f.starts_with("ebpf") || f.starts_with("ebpf-progs") || f.starts_with("target")));
     }
 
     #[test]
