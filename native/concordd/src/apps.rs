@@ -53,6 +53,13 @@ impl Sel {
     }
 }
 
+/// `pkg` is installed for Android user `user`: its directory in /data/user_de/<n> (device
+/// encrypted, real names even while the user is locked: a paused work profile, a user not unlocked
+/// since boot) or in /data/user/<n> (credential encrypted; its names are scrambled while locked).
+pub fn installed(p: &Paths, user: &str, pkg: &str) -> bool {
+    p.user_de_dir.join(user).join(pkg).is_dir() || p.user_dir.join(user).join(pkg).is_dir()
+}
+
 /// Android users on the device: the numeric names in /data/user, in `ls` order; user 0 alone
 /// when there are none.
 fn users(p: &Paths) -> Vec<String> {
@@ -137,7 +144,7 @@ pub fn pkg_uids(p: &Paths, list: &str) -> (Vec<String>, Vec<String>) {
                 for u in &users {
                     if u == "0" {
                         out.extend(apps.iter().map(|a| a.to_string()));
-                    } else if p.user_dir.join(u).join(e.pkg).is_dir() {
+                    } else if installed(p, u, e.pkg) {
                         if let Ok(un) = u.parse::<u64>() {
                             out.extend(uid_of(un));
                         }
@@ -146,7 +153,7 @@ pub fn pkg_uids(p: &Paths, list: &str) -> (Vec<String>, Vec<String>) {
             }
             Some(un) => {
                 let ud = p.user_dir.join(un.to_string());
-                let has = if un == 0 { !ud.is_dir() || ud.join(e.pkg).is_dir() } else { ud.join(e.pkg).is_dir() };
+                let has = installed(p, &un.to_string(), e.pkg) || (un == 0 && !ud.is_dir());
                 match (has, un) {
                     (true, 0) => out.extend(apps.iter().map(|a| a.to_string())),
                     (true, _) => out.extend(uid_of(un as u64)),
@@ -332,6 +339,14 @@ mod tests {
         let mut p = Paths::from_env();
         p.user_dir = d.join("user");
         p.pkg_list = d.join("pl");
+        p.user_de_dir = d.join("user_de");
+        // a locked user (CE names scrambled): found in /data/user_de (findings-core F4-1)
+        fs::create_dir_all(d.join("user/11")).unwrap();
+        fs::create_dir_all(d.join("user_de/11/com.a")).unwrap();
+        assert_eq!(pkg_uids(&p, "11:com.a").0, vec!["1110123"]);
+        assert!(installed(&p, "11", "com.a") && !installed(&p, "11", "com.b"));
+        fs::remove_dir_all(d.join("user/11")).unwrap();
+        fs::remove_dir_all(d.join("user_de")).unwrap();
         // bare = every user (old behaviour, unchanged order)
         assert_eq!(pkg_uids(&p, "com.a").0, vec!["10123", "1010123", "99910123"]);
         // user:pkg = that user only; com.b is not installed for user 0 or 999

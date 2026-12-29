@@ -760,7 +760,7 @@ fn apps(p: &Paths) -> String {
             .unwrap_or_default();
         // other users that have it (`us`, only when there are any)
         let us: Vec<String> =
-            others.iter().filter(|u| p.user_dir.join(u.to_string()).join(pk).is_dir()).map(|u| u.to_string()).collect();
+            others.iter().filter(|u| crate::apps::installed(p, &u.to_string(), pk)).map(|u| u.to_string()).collect();
         let us = if us.is_empty() { String::new() } else { format!(",\"us\":[{}]", us.join(",")) };
         items.push(format!(
             "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}{us}}}",
