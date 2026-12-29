@@ -28,12 +28,12 @@
 
 pub mod abi;
 pub mod force;
-pub mod private_address;
-pub mod tc;
-pub mod shared_network;
 pub mod misc;
-pub mod tables;
+pub mod private_address;
 pub mod process;
+pub mod shared_network;
+pub mod tables;
+pub mod tc;
 pub use misc::{icmp, map_count, private_lookup};
 
 /// `AF_INET` (`AF_INET_VALUE` in the C sources).

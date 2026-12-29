@@ -40,7 +40,11 @@ pub mod flag {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SharedPortKey { pub protocol: u8, pub reserved: u8, pub port: u16 }
+pub struct SharedPortKey {
+    pub protocol: u8,
+    pub reserved: u8,
+    pub port: u16,
+}
 const _: () = assert!(size_of::<SharedPortKey>() == 4);
 
 #[repr(C)]
@@ -85,7 +89,10 @@ const _: () = assert!(size_of::<SharedTokenValue>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SharedMacKey { pub address: [u8; 6], pub reserved: [u8; 2] }
+pub struct SharedMacKey {
+    pub address: [u8; 6],
+    pub reserved: [u8; 2],
+}
 const _: () = assert!(size_of::<SharedMacKey>() == 8);
 
 #[repr(C)]
@@ -118,7 +125,11 @@ const _: () = assert!(offset_of!(SharedOriginalValue, generation) == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SharedBypassFlowValue { pub last_seen_ns: u64, pub tcp_sequence: u32, pub reserved: u32 }
+pub struct SharedBypassFlowValue {
+    pub last_seen_ns: u64,
+    pub tcp_sequence: u32,
+    pub reserved: u32,
+}
 const _: () = assert!(size_of::<SharedBypassFlowValue>() == 16);
 
 /// `struct sb_shared_scratch` (per-CPU scratch; `transport_offset` fills the padding before

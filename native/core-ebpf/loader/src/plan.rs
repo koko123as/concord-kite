@@ -105,7 +105,11 @@ pub struct CgroupUdpLayout {
 }
 
 /// `cgroup_maps.go::cgroupUDPMapConfiguration`.
-pub fn cgroup_udp_layout(enable_udp: bool, socket_release_supported: bool, capacity: CgroupMapCapacity) -> CgroupUdpLayout {
+pub fn cgroup_udp_layout(
+    enable_udp: bool,
+    socket_release_supported: bool,
+    capacity: CgroupMapCapacity,
+) -> CgroupUdpLayout {
     let mut layout = CgroupUdpLayout {
         cleanup_type: BPF_MAP_TYPE_HASH,
         cleanup_flags: BPF_F_NO_PREALLOC,
@@ -208,7 +212,12 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
         ("cgroup_socket_bypass", ov("sb_cg_sock_byp", BPF_MAP_TYPE_LRU_HASH, capacity.socket_bypass, 0)),
         (
             "cgroup_bypass_port",
-            ov("sb_cg_byp_port", BPF_MAP_TYPE_HASH, clamp_u32(inputs.local_port_entries).max(TC_POLICY_PORT_CAPACITY), np),
+            ov(
+                "sb_cg_byp_port",
+                BPF_MAP_TYPE_HASH,
+                clamp_u32(inputs.local_port_entries).max(TC_POLICY_PORT_CAPACITY),
+                np,
+            ),
         ),
         ("cgroup_uid_policy", ov("sb_cg_uid", BPF_MAP_TYPE_LPM_TRIE, uid_capacity, np)),
         ("cgroup_bypass_ipv4", ov("sb_cg_bypass4", BPF_MAP_TYPE_LPM_TRIE, MAX_DESTINATION_CIDR_POLICY_ENTRIES, np)),
@@ -216,7 +225,10 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
         ("cgroup_host_ipv4", ov("sb_cg_host4", BPF_MAP_TYPE_HASH, MAX_HOST_ADDRESS_POLICY_ENTRIES, np)),
         ("cgroup_host_ipv6", ov("sb_cg_host6", BPF_MAP_TYPE_HASH, MAX_HOST_ADDRESS_POLICY_ENTRIES, np)),
         ("cgroup_udp_release_watch", ov("sb_cg_rel_watch", BPF_MAP_TYPE_HASH, 1, np)),
-        ("cgroup_udp_release_stats", ov("sb_cg_rel_stat", BPF_MAP_TYPE_PERCPU_ARRAY, CGROUP_UDP_RELEASE_STATS_COUNT, 0)),
+        (
+            "cgroup_udp_release_stats",
+            ov("sb_cg_rel_stat", BPF_MAP_TYPE_PERCPU_ARRAY, CGROUP_UDP_RELEASE_STATS_COUNT, 0),
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -267,7 +279,9 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
 /// `cgroup_program.go::cgroupObjectVariants`: the object for a feature set.
 pub fn cgroup_object_variant(direct_tgid: bool, bypass_mark: bool, sk_storage: bool, coarse_time: bool) -> String {
     let mut n = String::from("cgroup");
-    for (on, part) in [(direct_tgid, "_tgid"), (bypass_mark, "_mark"), (sk_storage, "_storage"), (coarse_time, "_coarse")] {
+    for (on, part) in
+        [(direct_tgid, "_tgid"), (bypass_mark, "_mark"), (sk_storage, "_storage"), (coarse_time, "_coarse")]
+    {
         if on {
             n.push_str(part);
         }

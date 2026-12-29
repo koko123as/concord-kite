@@ -151,7 +151,14 @@ fn classic_map_converted_to_sk_storage_creates() {
     let mut plan = table_plan(CGROUP);
     plan.maps.insert(
         "cgroup_udp_peer".into(),
-        MapOverride { name: "sb_cg_sk_peer".into(), map_type: BPF_MAP_TYPE_SK_STORAGE, max_entries: 0, flags: BPF_F_NO_PREALLOC, key_size: 4, value_size: 20 },
+        MapOverride {
+            name: "sb_cg_sk_peer".into(),
+            map_type: BPF_MAP_TYPE_SK_STORAGE,
+            max_entries: 0,
+            flags: BPF_F_NO_PREALLOC,
+            key_size: 4,
+            value_size: 20,
+        },
     );
     plan.programs = vec![sel("cgroup/sendmsg4_cookie", "sb_ebpf_udp4")];
     let bytes = rewrite::rewrite(CGROUP, &plan).unwrap();
@@ -295,7 +302,12 @@ fn map_id(m: &aya::maps::Map) -> u32 {
 
 fn tc_plan() -> Plan {
     use core_ebpf_loader::plan::*;
-    let i = TcMapInputs { assignment_capacity: COMPACT_TC_ASSIGNMENT_CAPACITY, enable_local: true, enable_udp: true, ..Default::default() };
+    let i = TcMapInputs {
+        assignment_capacity: COMPACT_TC_ASSIGNMENT_CAPACITY,
+        enable_local: true,
+        enable_udp: true,
+        ..Default::default()
+    };
     Plan {
         maps: tc_maps(&i, false, false, true),
         programs: vec![
@@ -361,8 +373,10 @@ fn private_lookup_reuses_tc_control() {
     let tc = core_ebpf_loader::load(TC, &tc_plan(), &[], &fs.0).expect("tc loads");
     let control = tc.map("sb_tc_ctl").expect("sb_tc_ctl");
     let listeners = tc.map("sb_tc_listen").expect("sb_tc_listen");
-    let replacements =
-        [Replacement { object_map: "private_control_map", map: control }, Replacement { object_map: "private_listeners", map: listeners }];
+    let replacements = [
+        Replacement { object_map: "private_control_map", map: control },
+        Replacement { object_map: "private_listeners", map: listeners },
+    ];
     let mut private = core_ebpf_loader::load(PRIVATE_LOOKUP, &plan::private_lookup(), &replacements, &fs.0)
         .unwrap_or_else(|e| panic!("private_lookup: {e}"));
     assert_eq!(load_programs(&mut private), ["sb_private_lkup"]);

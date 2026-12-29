@@ -130,10 +130,7 @@ fn cgroup_maps_follow_the_capacity_plan() {
     assert_eq!(m["cgroup_uid_policy"].max_entries, 7);
     assert_eq!(m["cgroup_bypass_port"].max_entries, 5000);
     // shared self-bypass owner replaces the object map
-    assert_eq!(
-        (m["cgroup_socket_bypass"].map_type, m["cgroup_socket_bypass"].max_entries),
-        (BPF_MAP_TYPE_HASH, 1)
-    );
+    assert_eq!((m["cgroup_socket_bypass"].map_type, m["cgroup_socket_bypass"].max_entries), (BPF_MAP_TYPE_HASH, 1));
     assert_eq!(m["cgroup_udp_release_events"].map_type, BPF_MAP_TYPE_RINGBUF);
     assert_eq!(m["cgroup_udp_release_watch"].max_entries, c.udp_redirect);
     // concord: constant empty pre-match set -> upstream floor
@@ -209,7 +206,8 @@ fn plans_rewrite_the_fixtures() {
             Elf::parse(&out).unwrap();
         }
     }
-    let tc = TcMapInputs { assignment_capacity: COMPACT_TC_ASSIGNMENT_CAPACITY, enable_local: true, ..Default::default() };
+    let tc =
+        TcMapInputs { assignment_capacity: COMPACT_TC_ASSIGNMENT_CAPACITY, enable_local: true, ..Default::default() };
     let plan = Plan { maps: tc_maps(&tc, false, false, true), ..Default::default() };
     Elf::parse(&rewrite(TC, &plan).unwrap()).unwrap();
     Elf::parse(&rewrite(PRIVATE_LOOKUP, &private_lookup()).unwrap()).unwrap();

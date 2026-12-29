@@ -81,7 +81,14 @@ static PIN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The replacement's kernel definition as the override of `base` (`loadObjectProgramsWithOptions`:
 /// `Type`, `KeySize`, `ValueSize`, `MaxEntries`, `Flags` from `Map.Info()`; the name stays).
-pub fn override_from_replacement(base: &MapOverride, map_type: u32, key_size: u32, value_size: u32, max_entries: u32, flags: u32) -> MapOverride {
+pub fn override_from_replacement(
+    base: &MapOverride,
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    flags: u32,
+) -> MapOverride {
     MapOverride { name: base.name.clone(), map_type, max_entries, flags, key_size, value_size }
 }
 
@@ -95,11 +102,8 @@ pub fn load(object: &[u8], plan: &Plan, replacements: &[Replacement<'_>], pin_di
     for r in replacements {
         let base = plan.maps.get(r.object_map).ok_or_else(|| LoadError::MissingMap(r.object_map.to_owned()))?;
         let rerr = |detail: String| LoadError::Replacement { map: r.object_map.to_owned(), detail };
-        let path = pin_dir.join(format!(
-            "kite_repl_{}_{}",
-            std::process::id(),
-            PIN_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path =
+            pin_dir.join(format!("kite_repl_{}_{}", std::process::id(), PIN_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_file(&path);
         r.map.pin(&path).map_err(|e| rerr(e.to_string()))?;
         pins.0.push(path.clone());

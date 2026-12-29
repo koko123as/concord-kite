@@ -197,20 +197,32 @@ pub fn rewrite(object: &[u8], plan: &Plan) -> Result<Vec<u8>, Error> {
 /// `CGroupSockAddr` sections (connect / sendmsg / recvmsg / getpeername); the release hooks
 /// are `CGroupSock` and stay unguarded (`withCgroupNetnsFilter`).
 fn is_cgroup_sock_addr(section: &str) -> bool {
-    ["cgroup/connect", "cgroup/sendmsg", "cgroup/recvmsg", "cgroup/getpeername"]
-        .iter()
-        .any(|p| section.starts_with(p))
+    ["cgroup/connect", "cgroup/sendmsg", "cgroup/recvmsg", "cgroup/getpeername"].iter().any(|p| section.starts_with(p))
 }
 
 /// The section name aya parses for a cgroup program section with a sing-ebpf suffix.
 pub fn aya_section_name(section: &str) -> Option<&'static str> {
     const BASES: [&str; 9] = [
-        "connect4", "connect6", "sendmsg4", "sendmsg6", "recvmsg4", "recvmsg6", "getpeername4", "getpeername6",
+        "connect4",
+        "connect6",
+        "sendmsg4",
+        "sendmsg6",
+        "recvmsg4",
+        "recvmsg6",
+        "getpeername4",
+        "getpeername6",
         "sock_release",
     ];
     const CANON: [&str; 9] = [
-        "cgroup/connect4", "cgroup/connect6", "cgroup/sendmsg4", "cgroup/sendmsg6", "cgroup/recvmsg4",
-        "cgroup/recvmsg6", "cgroup/getpeername4", "cgroup/getpeername6", "cgroup/sock_release",
+        "cgroup/connect4",
+        "cgroup/connect6",
+        "cgroup/sendmsg4",
+        "cgroup/sendmsg6",
+        "cgroup/recvmsg4",
+        "cgroup/recvmsg6",
+        "cgroup/getpeername4",
+        "cgroup/getpeername6",
+        "cgroup/sock_release",
     ];
     let rest = section.strip_prefix("cgroup/")?;
     BASES.iter().position(|b| rest == *b || rest.strip_prefix(b).is_some_and(|t| t.starts_with('_'))).map(|i| CANON[i])
@@ -226,12 +238,8 @@ fn rename_programs(obj: &mut Obj, programs: &[ProgramSelection]) -> Result<(), E
             return Err(Error::Plan(format!("kernel program name {} selected twice", p.kernel_name)));
         }
     }
-    let existing: HashSet<String> = obj
-        .syms
-        .iter()
-        .filter(|s| s.kind() == elf::STT_FUNC)
-        .map(|s| obj.sym_name(s))
-        .collect::<Result<_, _>>()?;
+    let existing: HashSet<String> =
+        obj.syms.iter().filter(|s| s.kind() == elf::STT_FUNC).map(|s| obj.sym_name(s)).collect::<Result<_, _>>()?;
     for p in programs {
         let sec = obj
             .elf
@@ -242,7 +250,10 @@ fn rename_programs(obj: &mut Obj, programs: &[ProgramSelection]) -> Result<(), E
             .ok_or_else(|| Error::Plan(format!("eBPF program section has no program: {}", p.section)))?;
         let current = obj.sym_name(&obj.syms[entry])?;
         if current != p.kernel_name && existing.contains(&p.kernel_name) {
-            return Err(Error::Plan(format!("kernel program name {} is already a function of the object", p.kernel_name)));
+            return Err(Error::Plan(format!(
+                "kernel program name {} is already a function of the object",
+                p.kernel_name
+            )));
         }
         obj.rename_symbol(entry, &p.kernel_name);
     }
@@ -525,7 +536,12 @@ fn legacy_to_btf_map(obj: &mut Obj, legacy_sec: usize, idx: usize, o: &MapOverri
         Some(d) => d,
         None => {
             let n = btf.add_string(BTF_MAPS);
-            btf.add_type(Type { name_off: n, info: Type::info(btf::KIND_DATASEC, 0, false), size_type: 0, extra: vec![] })
+            btf.add_type(Type {
+                name_off: n,
+                info: Type::info(btf::KIND_DATASEC, 0, false),
+                size_type: 0,
+                extra: vec![],
+            })
         }
     };
     let dst = btf.get_mut(ds).unwrap();

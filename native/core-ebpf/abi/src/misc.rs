@@ -20,7 +20,9 @@ pub mod icmp {
     /// `struct sb_icmp_echo_reply_control`.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct IcmpEchoReplyControl { pub flags: u32 }
+    pub struct IcmpEchoReplyControl {
+        pub flags: u32,
+    }
     const _: () = assert!(size_of::<IcmpEchoReplyControl>() == 4);
 }
 
@@ -56,7 +58,10 @@ pub mod private_lookup {
     /// `struct private_entry`.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct PrivateEntry { pub ifindex: u32, pub generation: u32 }
+    pub struct PrivateEntry {
+        pub ifindex: u32,
+        pub generation: u32,
+    }
     const _: () = assert!(size_of::<PrivateEntry>() == 8);
 }
 
@@ -67,6 +72,10 @@ pub mod map_count {
     /// The anonymous record written with `bpf_seq_write`.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct MapCountRecord { pub id: u32, pub capacity: u32, pub count: i64 }
+    pub struct MapCountRecord {
+        pub id: u32,
+        pub capacity: u32,
+        pub count: i64,
+    }
     const _: () = assert!(size_of::<MapCountRecord>() == 16);
 }

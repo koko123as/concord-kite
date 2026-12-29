@@ -430,14 +430,10 @@ mod tests {
 
     #[test]
     fn map_pointer_is_two_slots_and_jumps_count_them() {
-        let p: Program = [
-            Jmp::JEq.imm(Reg::R0, 0, "out"),
-            load_map_ptr(Reg::R1, 7),
-            Alu::Mov.imm(Reg::R0, 1).sym("out"),
-            exit(),
-        ]
-        .into_iter()
-        .collect();
+        let p: Program =
+            [Jmp::JEq.imm(Reg::R0, 0, "out"), load_map_ptr(Reg::R1, 7), Alu::Mov.imm(Reg::R0, 1).sym("out"), exit()]
+                .into_iter()
+                .collect();
         let raw = p.assemble().unwrap();
         assert_eq!(raw.len(), 5);
         assert_eq!(raw[0].off, 2);

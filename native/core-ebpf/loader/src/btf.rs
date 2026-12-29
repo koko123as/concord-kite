@@ -122,7 +122,8 @@ impl Btf {
         let (type_off, type_len, str_off, str_len) = (rd(8)?, rd(12)?, rd(16)?, rd(20)?);
         let tbase = hdr_len + type_off as usize;
         let sbase = hdr_len + str_off as usize;
-        let tdata = b.get(tbase..tbase + type_len as usize).ok_or_else(|| Error::Btf("type section out of range".into()))?;
+        let tdata =
+            b.get(tbase..tbase + type_len as usize).ok_or_else(|| Error::Btf("type section out of range".into()))?;
         let strings = b
             .get(sbase..sbase + str_len as usize)
             .ok_or_else(|| Error::Btf("string section out of range".into()))?
@@ -223,7 +224,12 @@ impl Btf {
     pub fn skip_mods(&self, mut id: u32) -> Result<u32, Error> {
         for _ in 0..64 {
             match self.get(id) {
-                Some(t) if matches!(t.kind(), KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT | KIND_TYPE_TAG) => {
+                Some(t)
+                    if matches!(
+                        t.kind(),
+                        KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT | KIND_TYPE_TAG
+                    ) =>
+                {
                     id = t.size_type
                 }
                 Some(_) => return Ok(id),
@@ -262,7 +268,12 @@ impl Btf {
             return i as u32 + 1;
         }
         let n = self.add_string(name);
-        self.add_type(Type { name_off: n, info: Type::info(KIND_INT, 0, false), size_type: bytes, extra: want.to_le_bytes().to_vec() })
+        self.add_type(Type {
+            name_off: n,
+            info: Type::info(KIND_INT, 0, false),
+            size_type: bytes,
+            extra: want.to_le_bytes().to_vec(),
+        })
     }
 
     pub fn add_ptr(&mut self, target: u32) -> u32 {

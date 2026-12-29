@@ -76,11 +76,8 @@ fn assert_datasec_vars_match_symbols(image: &[u8]) {
     let syms = elf.symbols().unwrap();
     for sec in ["maps", ".maps"] {
         let (Some(ds), Some(idx)) = (btf.find(KIND_DATASEC, sec), elf.section_index(sec)) else { continue };
-        let names: HashSet<String> = syms
-            .iter()
-            .filter(|y| y.shndx as usize == idx)
-            .map(|y| elf.sym_name(y).unwrap().to_owned())
-            .collect();
+        let names: HashSet<String> =
+            syms.iter().filter(|y| y.shndx as usize == idx).map(|y| elf.sym_name(y).unwrap().to_owned()).collect();
         for (var, _, _) in btf.get(ds).unwrap().secinfos() {
             let n = btf.name(var).unwrap();
             assert!(names.contains(n), "{sec} DATASEC VAR {n} has no symbol in {sec}");
@@ -109,8 +106,11 @@ fn empty_plan_keeps_the_object() {
         assert_eq!(pa, pb);
         for (n, m) in &a.maps {
             let r = &b.maps[n];
-            assert_eq!((m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()),
-                       (r.map_type(), r.key_size(), r.value_size(), r.max_entries(), r.map_flags()), "{n}");
+            assert_eq!(
+                (m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()),
+                (r.map_type(), r.key_size(), r.value_size(), r.max_entries(), r.map_flags()),
+                "{n}"
+            );
         }
         for (k, f) in &a.functions {
             assert_eq!(f.instructions.len(), b.functions[k].instructions.len());
@@ -134,7 +134,9 @@ fn kernel_program_names() {
     for k in ["sb_tc_local_l2", "sb_tc_local_l3", "sb_tc_deliver", "sb_udp_lookup"] {
         assert!(o.programs.contains_key(k), "{k}");
     }
-    for old in ["sing_ebpf_tc_local_ethernet_isolated", "sing_ebpf_tc_local_raw_isolated", "sing_ebpf_tc_isolated_delivery"] {
+    for old in
+        ["sing_ebpf_tc_local_ethernet_isolated", "sing_ebpf_tc_local_raw_isolated", "sing_ebpf_tc_isolated_delivery"]
+    {
         assert!(!o.programs.contains_key(old), "{old} still present");
     }
     // unselected programs are dropped, as loadObjectProgramsWithOptions deletes them
@@ -204,7 +206,11 @@ fn shared_source_hash_becomes_lpm() {
     let mut o = parse(&rewrite::rewrite(SHARED, &plan).unwrap());
     for k in ["sb_sh_inc4", "sb_sh_inc6", "sb_sh_exc4", "sb_sh_exc6", "sb_sh_bypass4", "sb_sh_bypass6"] {
         let m = &o.maps[k];
-        assert_eq!((m.map_type(), m.max_entries(), m.map_flags()), (BPF_MAP_TYPE_LPM_TRIE, 1024, BPF_F_NO_PREALLOC), "{k}");
+        assert_eq!(
+            (m.map_type(), m.max_entries(), m.map_flags()),
+            (BPF_MAP_TYPE_LPM_TRIE, 1024, BPF_F_NO_PREALLOC),
+            "{k}"
+        );
     }
     fake_fds(&mut o);
 }
@@ -216,7 +222,9 @@ fn map_override_errors() {
         p.maps.insert(c.into(), o);
         rewrite::rewrite(TC, &p)
     };
-    assert!(matches!(one("no_such_map", ov("sb_x", 1, 1, 0)), Err(Error::Plan(m)) if m.contains("missing map no_such_map")));
+    assert!(
+        matches!(one("no_such_map", ov("sb_x", 1, 1, 0)), Err(Error::Plan(m)) if m.contains("missing map no_such_map"))
+    );
     assert!(one("tc_control", ov("", 2, 1, 0)).is_err());
     assert!(one("tc_control", ov("sb_sixteen_chars", 2, 1, 0)).is_err());
     assert!(one("tc_control", ov("sb_tc_ctl", 0, 1, 0)).is_err());
@@ -231,13 +239,23 @@ fn btf_sk_storage_override() {
     let mut plan = Plan::default();
     plan.maps.insert(
         "cgroup_socket_peer_storage".into(),
-        MapOverride { name: "sb_cg_sk_peer".into(), map_type: BPF_MAP_TYPE_SK_STORAGE, max_entries: 0, flags: BPF_F_NO_PREALLOC, key_size: 4, value_size: 20 },
+        MapOverride {
+            name: "sb_cg_sk_peer".into(),
+            map_type: BPF_MAP_TYPE_SK_STORAGE,
+            max_entries: 0,
+            flags: BPF_F_NO_PREALLOC,
+            key_size: 4,
+            value_size: 20,
+        },
     );
     plan.programs = cgroup_selection();
     let mut o = parse(&rewrite::rewrite(CGROUP_STORAGE, &plan).unwrap());
     let m = &o.maps["sb_cg_sk_peer"];
     assert!(matches!(m, aya_obj::Map::Btf(_)));
-    assert_eq!((m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()), (BPF_MAP_TYPE_SK_STORAGE, 4, 20, 0, BPF_F_NO_PREALLOC));
+    assert_eq!(
+        (m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()),
+        (BPF_MAP_TYPE_SK_STORAGE, 4, 20, 0, BPF_F_NO_PREALLOC)
+    );
     fake_fds(&mut o);
 }
 
@@ -248,7 +266,14 @@ fn classic_map_to_sk_storage_moves_into_btf_maps() {
     let mut plan = Plan::default();
     plan.maps.insert(
         "cgroup_udp_peer".into(),
-        MapOverride { name: "sb_cg_sk_peer".into(), map_type: BPF_MAP_TYPE_SK_STORAGE, max_entries: 0, flags: BPF_F_NO_PREALLOC, key_size: 4, value_size: 20 },
+        MapOverride {
+            name: "sb_cg_sk_peer".into(),
+            map_type: BPF_MAP_TYPE_SK_STORAGE,
+            max_entries: 0,
+            flags: BPF_F_NO_PREALLOC,
+            key_size: 4,
+            value_size: 20,
+        },
     );
     plan.maps.insert("cgroup_control".into(), ov("sb_cg_control", BPF_MAP_TYPE_ARRAY, 1, 0));
     plan.programs = cgroup_selection();
@@ -257,7 +282,10 @@ fn classic_map_to_sk_storage_moves_into_btf_maps() {
     let mut o = parse(&out);
     let m = &o.maps["sb_cg_sk_peer"];
     assert!(matches!(m, aya_obj::Map::Btf(_)), "moved into .maps");
-    assert_eq!((m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()), (BPF_MAP_TYPE_SK_STORAGE, 4, 20, 0, BPF_F_NO_PREALLOC));
+    assert_eq!(
+        (m.map_type(), m.key_size(), m.value_size(), m.max_entries(), m.map_flags()),
+        (BPF_MAP_TYPE_SK_STORAGE, 4, 20, 0, BPF_F_NO_PREALLOC)
+    );
     assert!(!o.maps.contains_key("cgroup_udp_peer"));
     let fds = fake_fds(&mut o);
     let fd = fds.iter().find(|(n, _)| n == "sb_cg_sk_peer").unwrap().1;
