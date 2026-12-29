@@ -90,40 +90,53 @@ function IntSetting(props: { k: string; title: string; icon?: string; min: numbe
 }
 
 const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
-/** Wi-Fi name list (WIFI_BLACKLIST / WIFI_WHITELIST, settings.def type ssids) split into names: separated by
- * spaces, a name with spaces between single quotes (a quote opens a name only at the start of a
- * word and closes it only before a space or the end, so `Bob's` stays one word); null when a
- * quote is left open. */
+/** Rust char::is_whitespace (Unicode White_Space), as wifidirect.rs parse_ssids uses. */
+const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+/** Wi-Fi name list (WIFI_BLACKLIST / WIFI_WHITELIST, settings.def type ssids), split exactly as
+ * concordd wifidirect.rs::parse_ssids: whitespace separated; a word starting with a single quote
+ * runs to a quote followed by whitespace or the end (so `Bob's` stays one word, `'' ` is empty and
+ * dropped); null when that closing quote is missing. */
 function parseSsids(raw: string): string[] | null {
+  const c = Array.from(raw);
+  const sp = (x: string | undefined) => x !== undefined && WS.test(x);
   const out: string[] = [];
   let i = 0;
-  const sp = (c: string | undefined) => c !== undefined && /\s/.test(c);
-  while (i < raw.length) {
-    if (sp(raw[i])) {
+  while (i < c.length) {
+    if (sp(c[i])) {
       i++;
       continue;
     }
     let name: string;
-    if (raw[i] === "'") {
-      let j = i + 1;
-      while (j < raw.length && !(raw[j] === "'" && (j + 1 === raw.length || sp(raw[j + 1])))) j++;
-      if (j >= raw.length) return null;
-      name = raw.slice(i + 1, j);
+    if (c[i] === "'") {
+      const start = i + 1;
+      let j = start;
+      for (;;) {
+        if (j >= c.length) return null;
+        if (c[j] === "'" && (j + 1 === c.length || sp(c[j + 1]))) break;
+        j++;
+      }
+      name = c.slice(start, j).join('');
       i = j + 1;
     } else {
-      const s0 = i;
-      while (i < raw.length && !sp(raw[i])) i++;
-      name = raw.slice(s0, i);
+      const start = i;
+      while (i < c.length && !sp(c[i])) i++;
+      name = c.slice(start, i).join('');
     }
     if (name) out.push(name);
   }
   return out;
 }
+const utf8len = (x: string) => new TextEncoder().encode(x).length;
+/** concordd wifidirect.rs::validate: no " ` $ \ or control characters (Rust char::is_control =
+ * Unicode Cc), at most 1024 bytes, quotes closed, every name at most 32 bytes. */
 const ssids = (v: string) => {
-  if (/["`$\\]/.test(v)) return '不能有双引号、反引号、$ 或反斜杠';
+  // eslint-disable-next-line no-control-regex
+  if (/["`$\\\u0000-\u001f\u007f-\u009f]/.test(v)) return '含不允许的字符（引号、反引号、$、反斜杠或控制字符）';
+  if (utf8len(v) > 1024) return '太长（最多 1024 字节）';
   const names = parseSsids(v);
   if (!names) return "单引号没有闭合（含空格的名称写成 'My Wi-Fi'）";
-  return names.some((x) => new TextEncoder().encode(x).length > 32) ? '每个名称最多 32 字节' : '';
+  const long = names.find((x) => utf8len(x) > 32);
+  return long ? `「${long}」超过 32 字节，不是有效的 Wi-Fi 名称` : '';
 };
 
 // ---------------------------------------------------------------- network (eBPF inbound, schema 6)
@@ -301,9 +314,6 @@ function Fake6Status() {
 function DnsPage() {
   return (
     <Page title="DNS" sub>
-      <Section footer="关闭时 DNS 交给系统，核心靠嗅探（TLS SNI / HTTP Host / QUIC）识别域名。">
-        <Bool k="DNS_HIJACK" title="接管 DNS" sub="把手机的 DNS（53 端口）交给核心的 fake-ip DNS" />
-      </Section>
       <Section footer="订阅里有可用的 dns 配置时使用它（和 FlClash 一样），否则使用内置 DNS。">
         <Bool k="SUB_DNS" title="使用订阅的 DNS" />
       </Section>

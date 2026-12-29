@@ -54,7 +54,6 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
   switch (a) {
     case 'diag':
       return s(60);
-    case 'ebpf_probe':
     case 'ebpf_diag':
       return s(15);
     case 'mode':
@@ -204,12 +203,9 @@ export interface Status {
   updater: string;
   /** fake IPv6 (IPV6_FAKE) state; added in r8-fix31, absent from older modules */
   fake6?: Fake6Status;
-  /** eBPF CN direct (EBPF_DIRECT_CN) as the last profile generation decided; null before the
-   * first generation, absent from older modules */
-  cnDirect?: CnDirectStatus | null;
-  /** Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list and what the daemon's last pass saw and did;
-   * absent from older modules */
-  wifiDirect?: WifiDirectStatus;
+  /** Wi-Fi policy (schema 6 WIFI_POLICY_*): what concordd's last pass saw and did; absent until
+   * concordd reports it (the panel then shows no mode source) */
+  wifiPolicy?: WifiPolicyStatus | null;
   /** EBPF_LOCAL_PLANE and, on cgroup, what the running core reported for its socket hooks
    * (`active`, `off`, `failed: why`; "" when not known); absent from older modules */
   localPlane?: LocalPlaneStatus;
@@ -218,81 +214,22 @@ export interface LocalPlaneStatus {
   setting: 'tc' | 'cgroup' | string;
   state: string;
 }
-export interface WifiDirectStatus {
-  /** WIFI_DIRECT_SSIDS is not empty */
-  enabled: boolean;
-  ssids: string[];
-  /** the default network is a Wi-Fi */
-  wifi: boolean;
-  iface: string;
+/** status.wifiPolicy: every field optional, the panel shows only what is there. */
+export interface WifiPolicyStatus {
+  /** WIFI_POLICY_ENABLED */
+  enabled?: boolean;
+  /** WIFI_POLICY_MODE */
+  mode?: 'blacklist' | 'whitelist' | string;
+  /** the default uplink is a Wi-Fi */
+  wifi?: boolean;
   /** '' when not on Wi-Fi or the name could not be read */
-  ssid: string;
-  /** nl80211 / cmd / dumpsys */
-  ssidSource: string;
-  matched: boolean;
-  /** the core is in direct because of this */
-  active: boolean;
-  /** someone chose another mode on this Wi-Fi: left alone until it is left */
-  manual: boolean;
-  /** 'auto' | 'user' | '' */
-  modeBy: string;
-  /** the mode put back on leaving */
-  prevMode: string;
+  ssid?: string;
+  /** the actual mode is direct because of the policy */
+  active?: boolean;
+  /** the mode put back when the policy stops applying (the default mode) */
+  defaultMode?: string;
   /** why the name could not be read (Android 10+ hides it without location) */
-  note: string;
-  error: string;
-  checkedAt: number;
-  last: string;
-  lastAt: number;
-}
-/** One line of the eBPF capability diagnosis (a=ebpf_probe, concordd ebpfprobe.rs). */
-export interface EbpfProbeItem {
-  key: string;
-  title: string;
-  ok: boolean;
-  required: boolean;
-  detail: string;
-  /** what to do; empty when ok */
-  advice: string;
-}
-
-/** a=ebpf_probe: `concordd ebpf probe --json` (also run/ebpf.probe.json). */
-export interface EbpfProbe {
-  tc: boolean;
-  lpm_v4: boolean;
-  lpm_v6: boolean;
-  cgroup_sock: boolean;
-  btf: boolean;
-  kernel: string;
-  ok: boolean;
-  /** every missing required capability or conflict, in Chinese */
-  reasons: string[];
-  conclusion: string;
-  warnings: string[];
-  plane: string;
-  items: EbpfProbeItem[];
-}
-
-export interface CnDirectStatus {
-  /** settings.ini EBPF_DIRECT_CN at that generation was not 0 */
-  enabled: boolean;
-  /** EBPF_DIRECT_CN at that generation: 0 off / 1 strict / 2 loose; absent from older modules */
-  mode?: 'off' | 'strict' | 'loose';
-  /** the core's ebpf: section got direct-cn: true (strict: the rule-order gate passed; loose: always) */
-  active: boolean;
-  /** GEOIP,CN,DIRECT comes before every rule that could route a CN address elsewhere */
-  gateOk: boolean;
-  /** why the gate is closed ('' when open), names the rule */
-  reason: string;
-  /** 1-based position of that rule (0 = not one rule) */
-  index: number;
-  rule: string;
-  /** loose mode: rules (and a non-rule profile mode) that no longer apply to CN addresses */
-  warnings?: string[];
-  /** process rules before GEOIP,CN,DIRECT handed to the core by app uid (cnx.rs); absent when none */
-  uidRules?: { index: number; rule: string }[];
-  /** how many uids are excluded from the CN direct networks for them */
-  excludeUids?: number;
+  note?: string;
 }
 export interface Fake6Status {
   enabled: boolean;
