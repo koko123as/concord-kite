@@ -122,6 +122,8 @@ version = "0.1.0"
 name = "core-ebpf-selfbypass"
 version = "0.1.0"
 dependencies = [
+ "core-ebpf-asm",
+ "core-ebpf-loader",
  "libc",
 ]
 

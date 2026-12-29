@@ -7,4 +7,10 @@ description = "User-space self-bypass (anti-loop) socket registry ported from si
 publish = false
 
 [dependencies]
+# storage_btf_blob: the shared BTF writer.
+core-ebpf-loader = { path = "../loader" }
 libc = "0.2"
+
+[dev-dependencies]
+# asm_parity_tests: byte parity with the shared assembler before switching to it.
+core-ebpf-asm = { path = "../asm" }

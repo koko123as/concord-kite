@@ -246,6 +246,8 @@ impl SelfBypassMode {
     }
 }
 pub mod asm;
+#[cfg(test)]
+mod asm_parity_tests;
 pub mod bpf_permission;
 pub mod cgroup_attach;
 pub mod cgroup_mark;
