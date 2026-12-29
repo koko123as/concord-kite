@@ -233,31 +233,15 @@ impl From<crate::cgroup_attach::ErrnoMessage> for io::Error {
     }
 }
 
-/// `struct btf_header` + type and string sections for `int` (signed, 32 bits) and `__u32`
-/// (self_bypass.go::selfBypassStorageKeyType / selfBypassStorageValueType). Type ids 1 and 2.
+/// The key / value BTF of the self-bypass SK_STORAGE map: `int` (signed, 32 bits) and `__u32`
+/// (self_bypass.go::selfBypassStorageKeyType / selfBypassStorageValueType), type ids 1 and 2,
+/// encoded by the shared BTF writer (`core_ebpf_loader::btf`, little-endian only: bpfel).
 pub fn storage_btf_blob() -> Vec<u8> {
-    const BTF_KIND_INT: u32 = 1;
-    const BTF_INT_SIGNED: u32 = 1;
-    let strings = b"\0int\0__u32\0";
-    let mut types = Vec::new();
-    for (name_off, encoding) in [(1u32, BTF_INT_SIGNED), (5u32, 0)] {
-        types.extend_from_slice(&name_off.to_ne_bytes());
-        types.extend_from_slice(&(BTF_KIND_INT << 24).to_ne_bytes());
-        types.extend_from_slice(&4u32.to_ne_bytes()); // size
-        types.extend_from_slice(&((encoding << 24) | 32).to_ne_bytes()); // offset 0, 32 bits
-    }
-    let mut blob = Vec::new();
-    blob.extend_from_slice(&0xeb9fu16.to_ne_bytes());
-    blob.push(1); // version
-    blob.push(0); // flags
-    blob.extend_from_slice(&24u32.to_ne_bytes()); // hdr_len
-    blob.extend_from_slice(&0u32.to_ne_bytes()); // type_off
-    blob.extend_from_slice(&(types.len() as u32).to_ne_bytes());
-    blob.extend_from_slice(&(types.len() as u32).to_ne_bytes()); // str_off
-    blob.extend_from_slice(&(strings.len() as u32).to_ne_bytes());
-    blob.extend_from_slice(&types);
-    blob.extend_from_slice(strings);
-    blob
+    let mut btf = core_ebpf_loader::btf::Btf::default();
+    let key = btf.int_type("int", 4, true);
+    let value = btf.int_type("__u32", 4, false);
+    debug_assert_eq!((key, value), (1, 2));
+    btf.to_bytes()
 }
 
 /// `BPF_BTF_LOAD`
@@ -351,9 +335,17 @@ mod tests {
     #[test]
     fn btf_blob_layout() {
         let blob = storage_btf_blob();
-        assert_eq!(&blob[0..2], &0xeb9fu16.to_ne_bytes());
+        assert_eq!(&blob[0..2], &0xeb9fu16.to_le_bytes());
         assert_eq!(blob.len(), 24 + 32 + 11);
         assert_eq!(&blob[24 + 32..], b"\0int\0__u32\0");
+        // the bytes the hand-written encoder produced: header, then INT "int" (signed, 32 bits)
+        // and INT "__u32" (32 bits)
+        let mut want = vec![0x9f, 0xeb, 1, 0];
+        for w in [24u32, 0, 32, 32, 11, 1, 1 << 24, 4, (1 << 24) | 32, 5, 1 << 24, 4, 32] {
+            want.extend_from_slice(&w.to_le_bytes());
+        }
+        want.extend_from_slice(b"\0int\0__u32\0");
+        assert_eq!(blob, want);
     }
 
     #[test]
