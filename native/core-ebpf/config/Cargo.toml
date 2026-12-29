@@ -13,6 +13,8 @@ path = "src/lib.rs"
 # Pure Rust and no build script: `cargo test -p core-ebpf-config` runs without the nightly / bpf-linker
 # toolchain the parent crate's build.rs needs.
 [dependencies]
+# tc_flags: the TC control bit layout and the policy vector encoding (no_std, dependency-free).
+core-ebpf-abi = { path = "../abi" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

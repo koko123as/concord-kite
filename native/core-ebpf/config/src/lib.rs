@@ -35,6 +35,7 @@ pub mod ruleset;
 pub mod ruleset_retry;
 pub mod runtime_diagnostics;
 pub mod tc_cleanup;
+pub mod tc_flags;
 pub mod tools;
 pub mod udp;
 pub mod udp_session;
