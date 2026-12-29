@@ -15,7 +15,7 @@
 //! upstream test names. Contract: docs/ebpf-config.md.
 
 // pub mod action_policy;
-// pub mod android_uid;
+pub mod android_uid;
 pub mod config;
 pub mod duration;
 // pub mod inbound;
