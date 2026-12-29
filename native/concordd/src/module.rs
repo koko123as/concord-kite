@@ -224,7 +224,7 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
 
     let scripts = data.join("scripts");
     // r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone; their
-    // leftovers are removed once by the next "concordd ebpf down" (run on every start / stop)
+    // leftovers are removed once by the next "concordd service rules down" (every start / stop)
     if scripts.join("tproxy.sh").is_file() || scripts.join("v6fake.sh").is_file() {
         let _ = fs::write(run.join("legacy_iptables.pending"), format!("{}\n", now_secs()));
         say("- iptables data plane removed (eBPF only); old rules are cleaned up on the next start");

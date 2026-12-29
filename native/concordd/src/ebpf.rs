@@ -1,42 +1,47 @@
-//! The `ebpf` command group (replaces scripts/ebpf.sh, ebpf-sup.sh and ebpf-diag.sh): the eBPF data
-//! plane, the module's only data plane since r8-fix29.
+//! The eBPF data plane, the module's only data plane since r8-fix29, as concordd sees it now that
+//! the concord core runs it (the core loads and attaches it with the `ebpf:` section of its
+//! profile and shows it as `GET /ebpf` on its external controller; there is no kited process and
+//! no `concordd ebpf run` supervisor any more):
 //!
-//!   concordd ebpf check   kited probe + other transparent proxies; the reasons, exit 1 when refused
-//!   concordd ebpf up      check, the helper netfilter rules, kited under the supervisor; waits until
-//!                         kited reports ready
-//!   concordd ebpf down    kited down (it removes only its own filters, rules, routes, sysctls and
-//!                         the fake IPv6 dummy link) + the helper rules; once after an upgrade from a
-//!                         version with the iptables data plane, also its leftovers
-//!   concordd ebpf status  kited status, the supervisor, the settings eBPF mode ignores
-//!   concordd ebpf diag    status plus the network view (ip rules, routes, tc filters, kited.log)
-//!   concordd ebpf ignored | legacy-down
-//!   concordd ebpf run     (internal) the supervisor "up" starts: restarts kited, reads its JSON
-//!                         events (problems -> run/last_error, network change -> core connections /
-//!                         DNS cache reset, FAIL_MODE=closed guard, optional features -> fallbacks)
+//!   concordd ebpf status        the core's data plane (`GET /ebpf`: attached hooks, unsteered
+//!                               interfaces, features, last error), the helper rules' state, the
+//!                               settings eBPF mode ignores
+//!   concordd ebpf diag          status plus the network view (ip rules, routes, tc filters, the
+//!                               core's last eBPF events and log lines)
+//!   concordd service rules up   (internal: service start, the supervisor, the panel) the other
+//!                               transparent proxies check, the helper netfilter rules, then waits
+//!                               until the core reports its data plane running and applies what it
+//!                               reports (feature fallbacks, FAIL_MODE=closed guard)
+//!   concordd service rules down the helper rules (and, once after an upgrade from a version with
+//!                               the iptables data plane, its leftovers)
 //!
-//! Output, exit codes, service.log lines, state files and every ip / iptables / ip6tables / tc /
-//! kited command are those of the old scripts (`tests/dataplane.rs` compares them with a golden
-//! recorded from ebpf.sh); only the command name in the caller line and the usage changed.
+//! While the helper rules are up, the daemon (`concordd serve`, `watch.rs`) reads `GET /ebpf`
+//! every few seconds and rebuilds from it what kited's JSON events drove before: the
+//! FAIL_MODE=closed guard (an unsteered uplink blocked by interface, everything while lo is not
+//! hooked or the core's data plane is not running), run/last_error while an uplink is not
+//! steered, and the optional features' fallbacks.
 //!
 //! The helper netfilter rules (core gid mark, DNS hijack, IPv6 / fake-IPv6 fail-fast, the per-app
 //! and hotspot fallbacks, the FAIL_MODE=closed guard, the old data plane's leftovers) are the
-//! child module `rules` (`rules.rs`, was scripts/ebpf-rules.sh).
+//! child module `rules` (`rules.rs`, was scripts/ebpf-rules.sh, unchanged).
 #[path = "rules.rs"]
 mod rules;
+#[path = "watch.rs"]
+pub mod watch;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::apps::{self, Sel};
-use crate::json::{Map, Value};
+use crate::json::{self, Map, Value};
 use crate::settings::{self, Ini, FAKE6_DOC, FAKE6_ULA};
-use crate::util::{alive, cat, local_time, now_secs, protect_pid, read_text, self_exe, trim_log, Paths};
+use crate::util::{alive, cat, local_time, read_text, Paths};
 
-const USAGE: &str = "usage: concordd ebpf check|up|down|status|diag|legacy-down";
+const USAGE: &str = "usage: concordd ebpf status|diag";
+const RULES_USAGE: &str = "usage: concordd service rules up|down";
 pub(crate) const IPT: &str = "iptables -w 64";
 pub(crate) const IP6T: &str = "ip6tables -w 64";
 
@@ -65,20 +70,6 @@ pub fn shnum(s: &str) -> i64 {
 /// that settings::fake6_ok accepts.
 fn fake6_valid(a: &str) -> bool {
     a.len() >= 2 && a.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') && settings::fake6_ok(a)
-}
-
-/// kited exit code -> text
-pub fn exit_reason(rc: i32, port: &str) -> String {
-    match rc {
-        4 => "内核或设备不支持（需要 Linux 5.7+ 的 bpf_sk_assign，一般是 GKI 5.10+）".into(),
-        6 => "权限不足（需要 root，且 SELinux 允许加载 BPF）".into(),
-        7 => format!("核心没有在 TProxy 端口 {port} 监听"),
-        8 => "资源冲突（tc 优先级或 fwmark 位已被占用）".into(),
-        9 => "有网卡或 lo 的 eBPF 过滤器重试和重建后仍然挂不上".into(),
-        5 => "kited 已经在运行".into(),
-        2 => "kited 参数错误".into(),
-        _ => format!("kited 出错（退出码 {rc}）"),
-    }
 }
 
 fn executable(p: &Path) -> bool {
@@ -145,97 +136,137 @@ fn in_path(prog: &str) -> bool {
     std::env::var_os("PATH").map(|ps| std::env::split_paths(&ps).any(|d| executable(&d.join(prog)))).unwrap_or(false)
 }
 
-/// A text field of a one-line JSON event (ebpf-sup.sh ev_field: the last `"key":"` followed by a
-/// value up to its quote; kited's values have no escaped quotes).
-pub fn ev_field(line: &str, key: &str) -> String {
-    let pat = format!("\"{key}\":\"");
-    let mut end = line.len();
-    while let Some(i) = line[..end].rfind(&pat) {
-        let rest = &line[i + pat.len()..];
-        if let Some(q) = rest.find('"') {
-            return rest[..q].to_string();
-        }
-        end = i;
-        if end == 0 {
-            break;
-        }
-    }
-    String::new()
+// ------------------------------------------------------------------ the core's GET /ebpf
+
+/// What the core's external controller says about its eBPF data plane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Core {
+    /// nothing answers on CONTROLLER_PORT (the core is not running, or restarting)
+    Down,
+    /// `GET /ebpf` is 404: a core without the module's eBPF hooks (or not started them yet)
+    NoHooks,
+    /// any other answer (status code, or 200 with a body that is not a JSON object)
+    Bad(u16),
+    /// the body: core-ebpf's `Status` (running, healthy, missing, lo_attached, attached,
+    /// features, default_network, v6_active, generation, last_error, config, events, ...)
+    Up(Value),
 }
 
-/// the ready event's pid: the last `"pid":` followed by digits
-fn ev_pid(line: &str) -> Option<String> {
-    let mut end = line.len();
-    while let Some(i) = line[..end].rfind("\"pid\":") {
-        let d: String = line[i + 6..].chars().take_while(char::is_ascii_digit).collect();
-        if !d.is_empty() {
-            return Some(d);
+impl Core {
+    /// Parse one controller answer (None: no answer).
+    pub fn from_answer(a: Option<(u16, String)>) -> Core {
+        match a {
+            None => Core::Down,
+            Some((404, _)) => Core::NoHooks,
+            Some((200, b)) => match json::parse(b.trim()) {
+                Ok(v @ Value::Obj(_)) => Core::Up(v),
+                _ => Core::Bad(200),
+            },
+            Some((c, _)) => Core::Bad(c),
         }
-        end = i;
     }
-    None
-}
-
-/// kited's error message from its events (the two sed patterns of ebpf.sh up)
-fn error_message(kev: &str) -> String {
-    let mut last = String::new();
-    let ev = "\"event\":\"error\"";
-    let msg = "\"message\":\"";
-    for l in kev.lines() {
-        let mut cur = l.to_string();
-        // .*"event":"error".*"message":"\(.*\)".*
-        if let Some(e) = cur.rfind(ev) {
-            if let Some(m) = cur[e + ev.len()..].rfind(msg).map(|m| m + e + ev.len()) {
-                let rest = &cur[m + msg.len()..];
-                if let Some(q) = rest.rfind('"') {
-                    let v = rest[..q].to_string();
-                    last = v.clone();
-                    cur = v;
+    fn status(&self) -> Option<&Value> {
+        match self {
+            Core::Up(v) => Some(v),
+            _ => None,
+        }
+    }
+    /// the data plane runs in the core (programs loaded, lo hooked at least once)
+    pub fn running(&self) -> bool {
+        self.status().is_some_and(|v| flag(v, "running"))
+    }
+    /// the core's last start / reload / steering error
+    pub fn last_error(&self) -> String {
+        self.status().and_then(|v| v.get("last_error")).and_then(Value::as_str).unwrap_or("").to_string()
+    }
+    /// One line saying why there is no running data plane (for the log and last_error).
+    pub fn why_not(&self) -> String {
+        match self {
+            Core::Down => "核心的控制接口没有响应（核心没有运行）".into(),
+            Core::NoHooks => "核心没有 eBPF 数据面（GET /ebpf 返回 404，核心不带 ebpf 功能或尚未启动它）".into(),
+            Core::Bad(c) => format!("核心的 GET /ebpf 返回了无法识别的结果（HTTP {c}）"),
+            Core::Up(_) => {
+                let e = self.last_error();
+                if e.is_empty() {
+                    "核心的 eBPF 数据面没有运行".into()
+                } else {
+                    e
                 }
             }
         }
-        // .*"message":"\(.*\)".*"event":"error".*
-        if let Some(s) = cur.rfind(ev) {
-            if let Some(q) = cur[..s].rfind('"') {
-                if let Some(m) = cur[..q].rfind(msg).filter(|m| m + msg.len() <= q) {
-                    last = cur[m + msg.len()..q].to_string();
-                }
-            }
-        }
     }
-    last
 }
 
-/// The failed critical checks of `kited probe --json` (name: detail, at most 3, joined by ';').
-fn probe_why(pj: &str) -> String {
-    let mut v = Vec::new();
-    for rec in pj.split(['{', '\n']) {
-        let r = rec.split('}').next().unwrap_or("");
-        if !(r.contains("\"critical\":true") && r.contains("\"ok\":false")) {
-            continue;
-        }
-        let mut d = r.to_string();
-        if let Some(i) = d.rfind("\"detail\":\"") {
-            d = d[i + 10..].to_string();
-        }
-        if let Some(i) = d.find("\",\"name\"") {
-            d.truncate(i);
-        }
-        let mut n = r.to_string();
-        if let Some(i) = n.rfind("\"name\":\"") {
-            n = n[i + 8..].to_string();
-        }
-        if let Some(i) = n.find('"') {
-            n.truncate(i);
-        }
-        v.push(format!("{n}: {d}"));
-        if v.len() == 3 {
-            break;
-        }
-    }
-    v.join(";")
+fn flag(v: &Value, k: &str) -> bool {
+    matches!(v.get(k), Some(Value::Bool(true)))
 }
 
+/// A setting's interface pattern list (HOTSPOT_IFACES: `ap+ swlan+ bt-pan`, iptables style: a
+/// trailing `+` matches any suffix) against one interface name.
+pub fn iface_match(pats: &str, name: &str) -> bool {
+    pats.split_whitespace().any(|p| match p.strip_suffix('+') {
+        Some(pre) => name.starts_with(pre),
+        None => name == p,
+    })
+}
+
+/// What the FAIL_MODE=closed guard has to block for this answer: "all" while the core's data
+/// plane is not running or lo is not hooked (nothing steered reaches the core), the uplinks
+/// without their filter (space separated; hotspot downstreams, `hotspot`, are not uplinks: their
+/// clients' traffic is not the phone's own), "" when everything wanted is steered.
+pub fn guard_target(c: &Core, hotspot: &str) -> String {
+    let Some(v) = c.status().filter(|_| c.running()) else { return "all".into() };
+    if !flag(v, "lo_attached") {
+        return "all".into();
+    }
+    let missing: Vec<&str> = v
+        .get("missing")
+        .and_then(Value::as_obj)
+        .map(|m| m.keys().map(String::as_str).filter(|k| !iface_match(hotspot, k)).collect())
+        .unwrap_or_default();
+    missing.join(" ")
+}
+
+/// What is not steered, in one line (the core's last_error names it; else built from `missing`).
+pub fn problem(c: &Core) -> String {
+    let e = c.last_error();
+    if !e.is_empty() {
+        return e;
+    }
+    let Some(v) = c.status() else { return c.why_not() };
+    let mut p = Vec::new();
+    if !flag(v, "lo_attached") {
+        p.push("lo ingress filter missing".to_string());
+    }
+    if let Some(m) = v.get("missing").and_then(Value::as_obj) {
+        for (k, e) in m.iter() {
+            p.push(format!("{k}: {}", e.as_str().unwrap_or("")));
+        }
+    }
+    p.join("; ")
+}
+
+/// The core's features as (name, state, message): `active`, `off`, `inactive: why`, `failed: why`
+/// (the `feature` events kited printed, split the same way).
+pub fn features(c: &Core) -> Vec<(String, String, String)> {
+    let Some(m) = c.status().and_then(|v| v.get("features")).and_then(Value::as_obj) else { return Vec::new() };
+    m.iter()
+        .map(|(k, v)| {
+            let s = v.as_str().unwrap_or("");
+            let (st, msg) = s.split_once(": ").unwrap_or((s, ""));
+            (k.clone(), st.to_string(), msg.to_string())
+        })
+        .collect()
+}
+
+/// The line `on_feature` keeps in run/ebpf.features for a feature.
+fn feature_line(n: &str, st: &str, msg: &str) -> String {
+    if msg.is_empty() {
+        format!("{n}={st}")
+    } else {
+        format!("{n}={st}: {msg}")
+    }
+}
 pub struct Eb {
     p: Paths,
     ini: Ini,
@@ -338,9 +369,6 @@ impl Eb {
     fn uidf(&self) -> PathBuf {
         self.krun().join("uids")
     }
-    fn kited(&self) -> PathBuf {
-        self.p.bin("kited")
-    }
     fn s(p: &Path) -> String {
         p.display().to_string()
     }
@@ -376,38 +404,6 @@ impl Eb {
             let _ = writeln!(f, "{l}");
         }
         self.elog(&format!("WARN: {l}"));
-    }
-
-    // ------------------------------------------------------------------ kited
-    /// up / probe options, all from settings.ini (a string split into words, like the shell did)
-    fn kited_args(&self) -> Vec<String> {
-        let b: Vec<&str> = self.reserved4.split_whitespace().chain(self.dns_upstreams.split_whitespace()).collect();
-        let mut s = format!(
-            "--run-dir {} --pin-dir {} --port {} --proxy-ip 127.0.0.1 --mark {} --steer-mark {} --table {} --rule-pref {} --tc-prio {} --no-default-bypass --bypass-cidr {}",
-            Self::s(&self.krun()),
-            Self::s(&self.p.kited_pin),
-            self.tproxy_port,
-            self.routing_mark,
-            self.steer_mark,
-            self.ebpf_table,
-            self.ebpf_pref,
-            self.tc_prio,
-            b.join(",")
-        );
-        if self.sel.selecting() {
-            s.push_str(&format!(" --uid-mode {} --uid-file {}", self.sel.mode, Self::s(&self.uidf())));
-        }
-        if self.on("PROXY_HOTSPOT") {
-            let h: Vec<&str> = self.hotspot_ifaces.split_whitespace().collect();
-            s.push_str(&format!(" --shared-ifaces {}", h.join(",")));
-        }
-        if self.on("IPV6_TPROXY") {
-            s.push_str(" --v6");
-            if self.on("IPV6_FAKE") {
-                s.push_str(&format!(" --fake6 {}", self.fake6));
-            }
-        }
-        s.split_whitespace().map(str::to_string).collect()
     }
 
     // ------------------------------------------------------------------ the core's ebpf: section
@@ -460,35 +456,10 @@ impl Eb {
         Value::Obj(m)
     }
 
-    /// TZ for kited: the phone's UTC offset as a POSIX zone (kited is static musl without
-    /// zoneinfo; its kited.log lines would be in UTC otherwise)
-    fn kited_tz() -> String {
-        let z = Command::new("date")
-            .arg("+%z")
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        crate::web::tz_posix(&z)
-    }
-
-    /// `kited ARGS >> run/kited.log 2>&1`
-    fn kited_logged(&self, args: &[String], tz: bool) {
-        let mut c = Command::new(self.kited());
-        c.args(args).stdin(Stdio::null());
-        if tz {
-            c.env("TZ", Self::kited_tz());
-        }
-        if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(self.run("kited.log")) {
-            if let Ok(g) = f.try_clone() {
-                c.stdout(f).stderr(g);
-            }
-        }
-        let _ = c.status();
-    }
-
-    /// uids of the selected apps (every Android user) for kited --uid-file, refreshed at every
-    /// start; `report` logs packages that are not installed ("up" only)
+    // ------------------------------------------------------------------ uids
+    /// uids of the selected apps (every Android user) for the core's uid file (the `ebpf:`
+    /// section's uid-file, run/kited/uids), refreshed at every start; `report` logs packages that
+    /// are not installed
     fn write_uids(&self, report: bool) {
         if !self.sel.selecting() {
             return;
@@ -500,13 +471,6 @@ impl Eb {
         if fs::write(&tmp, text).is_ok() {
             let _ = fs::rename(&tmp, self.uidf());
         }
-    }
-
-    /// the supervisor's pid (an old version's "sh ebpf.sh run" too, so a down after an upgrade
-    /// stops it)
-    fn sup_pid(&self) -> Option<u32> {
-        let f = self.run("ebpf.pid");
-        alive(&f, "ebpf\0run").or_else(|| alive(&f, "ebpf.sh"))
     }
 
     // ------------------------------------------------------------------ check
@@ -594,7 +558,7 @@ impl Eb {
     }
 
     /// settings that cannot take effect as set (run/ebpf.ignored); features the kernel rejects at
-    /// run time are added by the supervisor
+    /// run time are added when the core reports them (sync)
     fn ignored(&self) -> Vec<String> {
         let mut v = Vec::new();
         if self.on("IPV6_FAKE") && !self.on("IPV6_TPROXY") {
@@ -615,37 +579,63 @@ impl Eb {
         v
     }
 
-    /// (reasons, ok)
+    /// (reasons, ok): the settings and other transparent proxies (the core checks the kernel
+    /// itself when it starts the data plane and reports a failure in GET /ebpf)
     fn check(&self) -> (Vec<String>, bool) {
-        let mut out = Vec::new();
-        if !executable(&self.kited()) {
-            return (vec!["模块里没有 kited（这个安装包不含 eBPF 数据面）".into()], false);
-        }
         let sm = shnum(&self.steer_mark);
         if sm & (self.ipt_marks() | shnum(&self.routing_mark) | 0x20000) != 0 || sm == 0 {
             return (vec![format!("EBPF_STEER_MARK={} 与模块已有的 fwmark 位重叠", self.steer_mark)], false);
         }
-        let mut bad = false;
-        let mut a = vec!["probe".to_string(), "--json".to_string()];
-        a.extend(self.kited_args());
-        let (pj, rc) = match Command::new(self.kited()).args(&a).stdin(Stdio::null()).stderr(Stdio::null()).output() {
-            Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), code_of(o.status)),
-            Err(_) => (String::new(), 126),
-        };
-        let pj = pj.trim_end_matches('\n').to_string();
-        if rc != 0 {
-            let why = probe_why(&pj);
-            let why = if why.is_empty() { String::new() } else { format!("（{why}）") };
-            out.push(format!("eBPF 能力检测未通过：{}{why}", exit_reason(rc, &self.tproxy_port)));
-            bad = true;
-        }
-        let _ = fs::write(self.run("ebpf.probe.json"), format!("{pj}\n"));
         let c = self.conflicts();
-        if !c.is_empty() {
-            out.extend(c);
-            bad = true;
+        let ok = c.is_empty();
+        (c, ok)
+    }
+
+    // ------------------------------------------------------------------ the core
+    /// `GET /ebpf` on the core's controller (CONTROLLER_PORT, the panel token as its secret)
+    pub fn core(&self) -> Core {
+        let port: u16 = self.d("CONTROLLER_PORT", "9090").trim().parse().unwrap_or(9090);
+        let tok = read_text(&self.p.token).map(|t| t.replace(['\r', '\n'], "")).unwrap_or_default();
+        Core::from_answer(crate::service::clash(port, &tok, "GET", "/ebpf", "", Duration::from_secs(3)))
+    }
+
+    /// Wait (CONCORD_EBPF_WAIT seconds, 15 by default) until the core reports its data plane
+    /// running; stops early when it reports that the start failed.
+    fn wait_core(&self) -> Core {
+        let secs: u64 = std::env::var("CONCORD_EBPF_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15);
+        let t = Instant::now();
+        loop {
+            let c = self.core();
+            let failed = matches!(c, Core::Up(_)) && !c.running() && !c.last_error().is_empty();
+            if c.running() || failed || t.elapsed() >= Duration::from_secs(secs) {
+                return c;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        (out, !bad)
+    }
+
+    /// One line for the log: the hooks the core attached and what is missing.
+    fn summary(c: &Core) -> String {
+        let Some(v) = c.status() else { return String::new() };
+        let att: Vec<String> = v
+            .get("attached")
+            .and_then(Value::as_arr)
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        let f = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                        format!("{} {}", f("ifname"), f("hook"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let miss: Vec<&str> = v
+            .get("missing")
+            .and_then(Value::as_obj)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let gen = v.get("generation").map(Value::js_string).unwrap_or_default();
+        format!("attached [{}], missing [{}], generation {gen}", att.join(", "), miss.join(" "))
     }
 
     // ------------------------------------------------------------------ up / down
@@ -682,60 +672,17 @@ impl Eb {
             self.aux_down(false);
             return 1;
         }
-        let _ = fs::remove_file(self.run("ebpf.stopping"));
-        let _ = fs::remove_file(self.run("kited.rc"));
-        let kev = self.run("kited.events");
-        let _ = fs::write(&kev, "");
-        // the supervisor: no terminal, SIGHUP ignored (nohup), stays in this process group
-        let mut c = Command::new(self_exe(&self.p));
-        c.args(["ebpf", "run"])
-            .env("CONCORD_DIR", &self.p.dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unsafe {
-            c.pre_exec(|| {
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-        let _ = c.spawn();
-        let ready = || read_text(&kev).is_some_and(|t| t.contains("\"event\":\"ready\""));
-        let mut i = 0;
-        while i < 150 {
-            if ready() {
-                break;
-            }
-            if i > 5 && self.sup_pid().is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            i += 1;
-        }
-        if ready() {
-            let t = read_text(&kev).unwrap_or_default();
-            let l = t.lines().filter(|l| l.contains("\"event\":\"ready\"")).next_back().unwrap_or("");
-            self.elog(&format!("eBPF data plane up: {l}"));
+        let c = self.wait_core();
+        if c.running() {
+            self.elog(&format!("eBPF data plane up (in the core): {}", Self::summary(&c)));
             let _ = fs::write(self.run("dataplane"), "ebpf\n");
+            // what the core reports now: feature fallbacks, the guard (the daemon follows it)
+            self.sync(&c);
             return 0;
         }
-        let rc = cat(&self.run("kited.rc"));
-        let mut m = error_message(&read_text(&kev).unwrap_or_default());
-        if m.is_empty() {
-            m = read_text(&self.run("kited.log"))
-                .map(|t| t.trim_end_matches('\n').rsplit('\n').next().unwrap_or("").to_string())
-                .unwrap_or_default();
-        }
-        let reason = |sep: &str| {
-            if rc.is_empty() {
-                String::new()
-            } else {
-                format!("{}{sep}", exit_reason(shnum(&rc) as i32, &self.tproxy_port))
-            }
-        };
-        self.elog(&format!("ERROR: kited did not start: {}{m}", reason(": ")));
-        let _ =
-            fs::write(&errf, format!("eBPF 数据面启动失败，模块拒绝启动：{}{m}（没有可退回的数据面）\n", reason("：")));
+        let m = c.why_not();
+        self.elog(&format!("ERROR: the core's eBPF data plane is not running: {m}"));
+        let _ = fs::write(&errf, format!("eBPF 数据面启动失败，模块拒绝启动：{m}（没有可退回的数据面）\n"));
         self.quiet.set(true);
         self.down();
         self.quiet.set(false);
@@ -743,298 +690,158 @@ impl Eb {
     }
 
     pub fn down(&self) -> i32 {
-        let _ = fs::write(self.run("ebpf.stopping"), "");
         if self.run("legacy_iptables.pending").is_file() {
             self.legacy_down();
         }
-        let mut was = self.krun().join("state.json").is_file();
-        if let Some(s) = self.sup_pid() {
-            unsafe { libc::kill(s as i32, libc::SIGTERM) };
-            was = true;
-        }
-        // kited removes only what it added (its filters by name, rule, route, sysctls, pins)
-        if executable(&self.kited()) {
-            let a: Vec<String> = [
-                "down",
-                "--run-dir",
-                &Self::s(&self.krun()),
-                "--pin-dir",
-                &Self::s(&self.p.kited_pin),
-                "--table",
-                &self.ebpf_table,
-                "--rule-pref",
-                &self.ebpf_pref,
-                "--steer-mark",
-                &self.steer_mark,
-                "--mark",
-                &self.routing_mark,
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            self.kited_logged(&a, true);
-        }
-        self.aux_down(true);
-        for f in ["ebpf.pid", "kited.pid", "ebpf.ignored", "ebpf.failclosed", "ebpf.reset", "dataplane"] {
-            let _ = fs::remove_file(self.run(f));
-        }
-        for e in fs::read_dir(&self.p.run).into_iter().flatten().flatten() {
-            if e.file_name().to_str().is_some_and(|n| n.starts_with("kited.rc.")) {
-                let _ = fs::remove_file(e.path());
+        let mut was = self.run("dataplane").is_file();
+        // an r9 kited and its `concordd ebpf run` supervisor left running across an in-place
+        // upgrade: they would fight the core over the same hooks
+        for (f, name) in [("ebpf.pid", "ebpf\0run"), ("ebpf.pid", "ebpf.sh"), ("kited.pid", "kited")] {
+            if let Some(pid) = alive(&self.run(f), name) {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                was = true;
             }
         }
+        self.aux_down(true);
+        for f in [
+            "ebpf.pid",
+            "kited.pid",
+            "kited.rc",
+            "kited.events",
+            "ebpf.stopping",
+            "ebpf.ignored",
+            "ebpf.failclosed",
+            "ebpf.stale",
+            "ebpf.reset",
+            "dataplane",
+        ] {
+            let _ = fs::remove_file(self.run(f));
+        }
         if was {
-            self.elog("eBPF data plane down");
+            self.elog("eBPF data plane down (helper rules removed)");
         }
         0
     }
 
-    // ------------------------------------------------------------------ supervisor
-    fn give_up(&self, why: &str) {
-        let fm = self.d("FAIL_MODE", "open");
-        let errf = self.run("last_error");
-        if fm == "closed" {
-            self.fc_set("all");
-            let _ =
-                fs::write(&errf, format!("{why}；FAIL_MODE=closed：IPv4 出站已拦截（不会直连），请在面板重启内核\n"));
-        } else {
-            let _ = fs::write(&errf, format!("{why}（现在应用直连，不经过代理；请在面板重启内核）\n"));
-        }
-        self.elog(&format!("ERROR: {why} (FAIL_MODE={fm})"));
-        let a: Vec<String> = ["down", "--run-dir", &Self::s(&self.krun()), "--pin-dir", &Self::s(&self.p.kited_pin)]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        self.kited_logged(&a, false);
-    }
-
-    /// Default network changed: the core's connections and DNS cache belong to the old network.
-    /// Close them through the Clash API so apps reconnect over the new one at once (at most once
-    /// in 30 s).
-    fn core_reset(&self) {
-        let l = self.run("ebpf.reset");
-        let now = now_secs();
-        if l.is_file() {
-            let t: u64 = cat(&l).trim().parse().unwrap_or(0);
-            if (now as i64) - (t as i64) < 30 {
-                return;
-            }
-        }
-        let _ = fs::write(&l, format!("{now}\n"));
-        let port: u16 = self.d("CONTROLLER_PORT", "9090").trim().parse().unwrap_or(9090);
-        let tok = read_text(&self.p.token).map(|t| t.replace(['\r', '\n'], "")).unwrap_or_default();
-        let max = Duration::from_secs(std::env::var("API_MAX_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(60));
-        let me = Eb::new(&self.p);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
-            let code = |m: &str, path: &str| {
-                crate::service::clash(port, &tok, m, path, "", max)
-                    .map(|(c, _)| c.to_string())
-                    .unwrap_or_else(|| "no answer".into())
-            };
-            let c = code("DELETE", "/connections");
-            let d = code("POST", "/cache/dns/flush");
-            me.quiet.set(true);
-            me.elog(&format!("network changed: core connections closed (HTTP {c}), DNS cache flushed (HTTP {d})"));
-            let _ = fs::remove_file(me.run("ebpf.reset"));
-        });
-    }
-
-    /// one kited JSON event line
-    fn on_event(&self, l: &str) {
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.run("kited.events")) {
-            let _ = writeln!(f, "{l}");
-        }
-        let errf = self.run("last_error");
-        if l.contains("\"event\":\"ready\"") {
-            if let Some(pid) = ev_pid(l) {
-                let _ = fs::write(self.run("kited.pid"), format!("{pid}\n"));
-                if let Ok(n) = pid.parse() {
-                    protect_pid(n);
+    // ------------------------------------------------------------------ following the core
+    /// Apply one GET /ebpf answer (after "up", then every few seconds from the daemon while the
+    /// helper rules are up): what kited's events did before. Features that changed get their
+    /// fallback (run/ebpf.features keeps the applied line), the FAIL_MODE=closed guard follows
+    /// the unsteered uplinks (everything while the data plane is not running or lo is not
+    /// hooked), and a steering problem is logged and kept in run/last_error until it is gone.
+    pub fn sync(&self, c: &Core) {
+        if c.running() {
+            let have = read_text(&self.run("ebpf.features")).unwrap_or_default();
+            for (n, st, msg) in features(c) {
+                let line = feature_line(&n, &st, &msg);
+                if !have.lines().any(|l| l == line) {
+                    self.on_feature(&n, &st, &msg);
                 }
             }
-        } else if l.contains("\"event\":\"netchange\"") {
-            self.core_reset();
-        } else if l.contains("\"event\":\"stale\"") {
-            let m = ev_field(l, "message");
-            self.elog(&format!("WARN: kited: not steered right now: {m}"));
-            let _ = fs::write(&errf, format!("eBPF 数据面运行中：有网卡没有接管（kited 正在重试）：{m}\n"));
-            if l.contains("\"lo\":false") {
-                self.fc_set("all");
-            } else {
-                self.fc_set(&ev_field(l, "missing_ifaces"));
-            }
-        } else if l.contains("\"event\":\"healthy\"") {
-            self.elog("kited: every uplink steered again");
+        } else if self.on("IPV6_TPROXY") {
+            // no data plane: its IPv6 with it (fail fast again until the core reports it)
+            self.v6_off("the core's eBPF data plane is not running");
+            let _ = fs::remove_file(self.run("ebpf.features"));
+        }
+        let to = guard_target(c, &self.hotspot_ifaces);
+        self.stale(c, &to);
+        self.fc_set(&to);
+    }
+
+    /// Log a change of what is not steered (run/ebpf.stale holds the last state): a problem of a
+    /// running data plane also goes to run/last_error, removed again once all is steered.
+    fn stale(&self, c: &Core, to: &str) {
+        let f = self.run("ebpf.stale");
+        let prev = read_text(&f).map(|t| t.trim_end_matches('\n').to_string()).unwrap_or_default();
+        if prev == to {
+            return;
+        }
+        let errf = self.run("last_error");
+        if to.is_empty() {
+            let _ = fs::remove_file(&f);
+            self.elog("core: every uplink steered again");
             if read_text(&errf).is_some_and(|t| t.lines().any(|x| x.starts_with("eBPF 数据面运行中"))) {
                 let _ = fs::remove_file(&errf);
             }
-            self.fc_set("");
-        } else if l.contains("\"event\":\"feature\"") {
-            self.on_feature(&ev_field(l, "name"), &ev_field(l, "state"), &ev_field(l, "message"));
-        } else if l.contains("\"event\":\"shared_error\"") {
-            self.elog(&format!(
-                "WARN: kited: hotspot interface {} not taken: {}",
-                ev_field(l, "ifname"),
-                ev_field(l, "message")
-            ));
+            return;
         }
-        // ready with nothing missing: lift the guard left from a restart
-        if l.contains("\"event\":\"ready\"") && l.contains("\"missing\":[]") {
-            self.fc_set("");
+        let _ = fs::write(&f, format!("{to}\n"));
+        if c.running() {
+            let m = problem(c);
+            self.elog(&format!("WARN: core: not steered right now: {m}"));
+            let _ = fs::write(&errf, format!("eBPF 数据面运行中：有网卡没有接管（核心正在重试）：{m}\n"));
+        } else {
+            self.elog(&format!("WARN: core: eBPF data plane not running: {}", c.why_not()));
         }
-        trim_log(&self.run("kited.log"), 524288);
-    }
-
-    /// The supervisor ("up" starts it): restarts kited, reads its events while it runs (blocks on
-    /// the pipe: no wake-ups of its own).
-    pub fn supervise(&self) -> i32 {
-        // never holds (or passes on) the state lock: the event handlers run outside it
-        std::env::remove_var("CONCORD_LOCKED");
-        self.quiet.set(true);
-        let me = std::process::id();
-        let _ = fs::write(self.run("ebpf.pid"), format!("{me}\n"));
-        protect_pid(me);
-        let (mut n, mut ns, mut t0, mut first) = (0u32, 0u32, now_secs(), true);
-        let tz = Self::kited_tz();
-        let (kev, klog, krc, kstop) =
-            (self.run("kited.events"), self.run("kited.log"), self.run("kited.rc"), self.run("ebpf.stopping"));
-        let krc_me = self.run(&format!("kited.rc.{me}"));
-        let max: u32 = self.d("WATCHDOG_MAX", "5").trim().parse().unwrap_or(5);
-        loop {
-            let _ = fs::write(&kev, "");
-            trim_log(&klog, 524288);
-            let _ = fs::remove_file(&krc);
-            let _ = fs::remove_file(&krc_me);
-            // after the first start: the core may be restarting too (no listener yet), and an
-            // uplink that fails to attach is retried by kited itself; after 3 stale exits in the
-            // window kited stays up and keeps retrying instead
-            if !first {
-                self.write_uids(false);
-            }
-            let mut a = vec!["up".to_string(), "--json".to_string()];
-            a.extend(self.kited_args());
-            if !first {
-                a.push("--allow-no-listener".into());
-            }
-            if ns < 3 {
-                a.push("--stale-exit".into());
-                a.extend(self.d("EBPF_STALE_EXIT", "30").split_whitespace().map(str::to_string));
-            }
-            let mut c = Command::new(self.kited());
-            c.args(&a).env("TZ", &tz).stdin(Stdio::null()).stdout(Stdio::piped());
-            match fs::OpenOptions::new().create(true).append(true).open(&klog) {
-                Ok(f) => c.stderr(f),
-                Err(_) => c.stderr(Stdio::null()),
-            };
-            let rc = match c.spawn() {
-                Ok(mut ch) => {
-                    if let Some(out) = ch.stdout.take() {
-                        let mut r = BufReader::new(out);
-                        let mut buf = Vec::new();
-                        loop {
-                            buf.clear();
-                            match r.read_until(b'\n', &mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                            // (read -r: a last line without its newline is not read)
-                            if buf.last() != Some(&b'\n') {
-                                break;
-                            }
-                            buf.pop();
-                            self.on_event(&String::from_utf8_lossy(&buf));
-                        }
-                    }
-                    ch.wait().map(code_of).unwrap_or(1)
-                }
-                Err(_) => 127,
-            };
-            let _ = fs::write(&krc_me, format!("{rc}\n"));
-            let _ = fs::rename(&krc_me, &krc);
-            if kstop.exists() {
-                break;
-            }
-            // kited is gone: its IPv6 with it (fail fast again until the next kited reports it)
-            if self.on("IPV6_TPROXY") {
-                self.v6_off("kited exited");
-            }
-            if first && !read_text(&kev).is_some_and(|t| t.contains("\"event\":\"ready\"")) {
-                // the first start failed: "up" reports it and takes everything down
-                break;
-            }
-            first = false;
-            let now = now_secs();
-            if now.saturating_sub(t0) > 600 {
-                n = 0;
-                ns = 0;
-                t0 = now;
-            }
-            match rc {
-                2 | 4 | 6 => {
-                    // deterministic: a restart would fail the same way
-                    self.give_up(&format!("eBPF 数据面已停止：{}", exit_reason(rc, &self.tproxy_port)));
-                    break;
-                }
-                9 => {
-                    ns += 1;
-                    self.elog(&format!("kited exited: {} ({ns} in this window); restarting", exit_reason(9, "")));
-                    std::thread::sleep(Duration::from_secs(1));
-                    if kstop.exists() {
-                        break;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            n += 1;
-            self.elog(&format!(
-                "kited exited unexpectedly (status {rc}: {}, {n} in this window)",
-                exit_reason(rc, &self.tproxy_port)
-            ));
-            if n > max {
-                self.give_up(&format!(
-                    "eBPF 数据面 10 分钟内退出超过 {} 次，已停止（最后一次：{}）",
-                    self.d("WATCHDOG_MAX", "5"),
-                    exit_reason(rc, &self.tproxy_port)
-                ));
-                break;
-            }
-            self.fc_set("all");
-            std::thread::sleep(Duration::from_secs(match n {
-                1 => 2,
-                2 => 5,
-                3 => 15,
-                _ => 60,
-            }));
-            if kstop.exists() {
-                break;
-            }
-        }
-        let _ = fs::remove_file(self.run("ebpf.pid"));
-        let _ = fs::remove_file(self.run("kited.pid"));
-        0
     }
 
     // ------------------------------------------------------------------ status / diag
-    pub fn status_text(&self) -> String {
+    fn core_text(c: &Core) -> String {
         let mut o = String::new();
-        let s = match self.sup_pid() {
-            Some(p) => format!("running pid {p}"),
-            None => "stopped".into(),
+        let Some(v) = c.status() else {
+            o.push_str(&format!("core: {}\n", c.why_not()));
+            return o;
         };
+        let yn = |k: &str| if flag(v, k) { "yes" } else { "no" };
+        let s = |k: &str| v.get(k).map(Value::js_string).unwrap_or_default();
+        o.push_str(&format!(
+            "core: running {}, healthy {}, lo ingress {}, IPv6 {}\n",
+            yn("running"),
+            yn("healthy"),
+            if flag(v, "lo_attached") { "attached" } else { "missing" },
+            if flag(v, "v6_active") { "active" } else { "inactive" }
+        ));
+        o.push_str(&format!(
+            "default network: {}\ngeneration: {}, started at: {}, re-attached: {}\n",
+            s("default_network"),
+            s("generation"),
+            s("started_at"),
+            s("reattached")
+        ));
+        let e = c.last_error();
+        if !e.is_empty() {
+            o.push_str(&format!("last error: {e}\n"));
+        }
+        if let Some(a) = v.get("attached").and_then(Value::as_arr) {
+            o.push_str(&format!("attached ({}):\n", a.len()));
+            for x in a {
+                let f = |k: &str| x.get(k).map(Value::js_string).unwrap_or_default();
+                o.push_str(&format!("  {} {} {} prio {}\n", f("ifname"), f("hook"), f("prog"), f("prio")));
+            }
+        }
+        if let Some(m) = v.get("missing").and_then(Value::as_obj).filter(|m| !m.is_empty()) {
+            o.push_str("not steered:\n");
+            for (k, e) in m.iter() {
+                o.push_str(&format!("  {k}: {}\n", e.js_string()));
+            }
+        }
+        let fs = features(c);
+        if !fs.is_empty() {
+            o.push_str("features (core view):\n");
+            for (n, st, msg) in fs {
+                o.push_str(&format!("  {}\n", feature_line(&n, &st, &msg)));
+            }
+        }
+        if let Some(m) = v.get("counters").and_then(Value::as_obj).filter(|m| !m.is_empty()) {
+            let l: Vec<String> = m.iter().map(|(k, n)| format!("{k}={}", n.js_string())).collect();
+            o.push_str(&format!("counters: {}\n", l.join(" ")));
+        }
+        o
+    }
+
+    pub fn status_text(&self) -> String {
+        self.status_of(&self.core())
+    }
+
+    fn status_of(&self, c: &Core) -> String {
+        let mut o = String::new();
         let dp = self.run("dataplane");
         let active = if dp.is_file() { cat(&dp) } else { "none".into() };
-        o.push_str(&format!("dataplane: ebpf (active: {active})\nsupervisor: {s}\n"));
-        if executable(&self.kited()) {
-            o.push_str(&run_merged(
-                &Self::s(&self.kited()),
-                &["status", "--run-dir", &Self::s(&self.krun()), "--pin-dir", &Self::s(&self.p.kited_pin)],
-            ));
-        }
+        o.push_str(&format!("dataplane: ebpf in the core (helper rules: {active})\n"));
+        o.push_str(&Self::core_text(c));
         let feat = read_text(&self.run("ebpf.features")).unwrap_or_default();
         if !feat.is_empty() {
-            o.push_str("features (supervisor view):\n");
+            o.push_str("features (applied by concordd):\n");
             for l in rows(&feat) {
                 o.push_str(&format!("  {l}\n"));
             }
@@ -1049,7 +856,8 @@ impl Eb {
 
     /// everything needed to tell why steering stopped after a network switch, in one paste
     pub fn diag_text(&self) -> String {
-        let mut o = self.status_text();
+        let c = self.core();
+        let mut o = self.status_of(&c);
         o.push_str("== ip -4 rule\n");
         o.push_str(&head(&run_merged("ip", &["-4", "rule"]), 60));
         o.push_str("== IPv4 default routes (all tables)\n");
@@ -1103,7 +911,7 @@ impl Eb {
                 }
             }
         } else {
-            o.push_str("== tc: not installed (kited status above reads the filters itself)\n");
+            o.push_str("== tc: not installed (the core status above lists the attached filters)\n");
         }
         o.push_str("== settings\n");
         let keys = [
@@ -1131,7 +939,7 @@ impl Eb {
             o.push_str(&format!("== ip6tables {ch}\n"));
             o.push_str(&head(&run_merged("ip6tables", &["-w", "64", "-S", ch]), 20));
         }
-        o.push_str("== fake IPv6 (kited's concord6 dummy link)\n");
+        o.push_str("== fake IPv6 (the core's concord6 dummy link)\n");
         o.push_str(&head(&run_merged("ip", &["-6", "addr", "show", "dev", "concord6"]), 6));
         let (r, _) = run_out("ip", &["-6", "route", "show", "table", "all"]);
         o.push_str(&lines_nl(
@@ -1146,10 +954,17 @@ impl Eb {
             o.push_str(&format!("== FAIL_MODE=closed guard ({})\n", cat(&fcf)));
             o.push_str(&head(&run_merged("iptables", &["-w", "64", "-S", "CONCORD_EB_FC"]), 30));
         }
-        o.push_str("== kited events (last 10)\n");
-        o.push_str(&tail(&read_text(&self.run("kited.events")).unwrap_or_default(), 10));
-        o.push_str("== kited.log (last 40)\n");
-        o.push_str(&tail(&read_text(&self.run("kited.log")).unwrap_or_default(), 40));
+        o.push_str("== core eBPF events (last 10)\n");
+        let ev: Vec<String> = c
+            .status()
+            .and_then(|v| v.get("events"))
+            .and_then(Value::as_arr)
+            .map(|a| a.iter().map(json::compact).collect())
+            .unwrap_or_default();
+        o.push_str(&lines_nl(ev[ev.len().saturating_sub(10)..].iter().map(String::as_str)));
+        o.push_str("== concord.log, eBPF lines (last 40)\n");
+        let log = read_text(&self.run("concord.log")).unwrap_or_default();
+        o.push_str(&tail(&lines_nl(rows(&log).into_iter().filter(|l| l.contains("ebpf"))), 40));
         o
     }
 }
@@ -1157,52 +972,18 @@ impl Eb {
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let e = Eb::new(p);
-    if e.reserved4.is_empty() || e.reserved6.is_empty() {
-        eprintln!("concordd ebpf: reserved ranges missing (settings.def)");
-        return 1;
-    }
     let print = |s: &str| {
         let mut o = std::io::stdout().lock();
         let _ = o.write_all(s.as_bytes());
         let _ = o.flush();
     };
     match cmd {
-        "check" => {
-            let (lines, ok) = e.check();
-            for l in lines {
-                println!("{l}");
-            }
-            if ok {
-                0
-            } else {
-                1
-            }
-        }
-        "up" => {
-            crate::service::log_caller(p, "concordd ebpf up");
-            e.up()
-        }
-        "down" => {
-            crate::service::log_caller(p, "concordd ebpf down");
-            e.down()
-        }
         "status" => {
             print(&e.status_text());
             0
         }
         "diag" => {
             print(&e.diag_text());
-            0
-        }
-        "run" => e.supervise(),
-        "ignored" => {
-            for l in e.ignored() {
-                println!("{l}");
-            }
-            0
-        }
-        "legacy-down" => {
-            e.legacy_down();
             0
         }
         _ => {
@@ -1212,9 +993,37 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+/// `concordd service rules up|down`: the helper netfilter rules around the core's data plane.
+pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let e = Eb::new(p);
+    if e.reserved4.is_empty() || e.reserved6.is_empty() {
+        eprintln!("concordd service rules: reserved ranges missing (settings.def)");
+        return 1;
+    }
+    match cmd {
+        "up" => {
+            crate::service::log_caller(p, "concordd service rules up");
+            e.up()
+        }
+        "down" => {
+            crate::service::log_caller(p, "concordd service rules down");
+            e.down()
+        }
+        _ => {
+            println!("{RULES_USAGE}");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn up(body: &str) -> Core {
+        Core::from_answer(Some((200, body.to_string())))
+    }
 
     #[test]
     fn shell_numbers() {
@@ -1226,30 +1035,61 @@ mod tests {
     }
 
     #[test]
-    fn event_fields_like_sed() {
-        let l = r#"{"event":"stale","lo":true,"message":"wlan0: x","missing":[{"ifname":"wlan0"}],"missing_ifaces":"wlan0 rmnet_data0"}"#;
-        assert_eq!(ev_field(l, "message"), "wlan0: x");
-        assert_eq!(ev_field(l, "missing_ifaces"), "wlan0 rmnet_data0");
-        assert_eq!(ev_field(l, "ifname"), "wlan0");
-        assert_eq!(ev_field(l, "nope"), "");
-        assert_eq!(ev_pid(r#"{"event":"ready","pid":123,"x":"pid"}"#).as_deref(), Some("123"));
-        assert_eq!(ev_pid(r#"{"event":"ready"}"#), None);
+    fn controller_answers() {
+        assert_eq!(Core::from_answer(None), Core::Down);
+        assert_eq!(Core::from_answer(Some((404, "not found".into()))), Core::NoHooks);
+        assert_eq!(Core::from_answer(Some((401, String::new()))), Core::Bad(401));
+        assert_eq!(Core::from_answer(Some((200, "[1]".into()))), Core::Bad(200));
+        let c = up(r#"{"running":true,"last_error":null}"#);
+        assert!(c.running());
+        assert_eq!(c.last_error(), "");
+        let f = up(r#"{"running":false,"last_error":"tc priority 1 is used"}"#);
+        assert!(!f.running());
+        assert_eq!(f.why_not(), "tc priority 1 is used");
+        assert!(Core::NoHooks.why_not().contains("404"));
     }
 
     #[test]
-    fn kited_error_message() {
-        let e = r#"{"code":8,"event":"error","message":"tc priority 1 is used (bpf sb_tc)"}"#;
-        assert_eq!(error_message(e), "tc priority 1 is used (bpf sb_tc)");
-        let e2 = r#"{"message":"first","event":"error"}"#;
-        assert_eq!(error_message(e2), "first");
-        assert_eq!(error_message("{\"event\":\"ready\"}\n"), "");
+    fn guard_follows_the_status() {
+        let hs = "ap+ swlan+ bt-pan";
+        assert_eq!(guard_target(&Core::Down, hs), "all");
+        assert_eq!(guard_target(&Core::NoHooks, hs), "all");
+        assert_eq!(guard_target(&up(r#"{"running":false,"lo_attached":true}"#), hs), "all");
+        assert_eq!(guard_target(&up(r#"{"running":true,"lo_attached":false,"missing":{}}"#), hs), "all");
+        let s = up(r#"{"running":true,"lo_attached":true,"missing":{"rmnet_data0":"x","ap0":"y","wlan0":"z"}}"#);
+        assert_eq!(guard_target(&s, hs), "rmnet_data0 wlan0");
+        assert_eq!(guard_target(&up(r#"{"running":true,"lo_attached":true,"missing":{}}"#), hs), "");
     }
 
     #[test]
-    fn probe_reasons() {
-        let pj = r#"{"checks":[{"critical":true,"detail":"verifier rejected x: unknown func","name":"bpf_load","ok":false},{"critical":true,"detail":"fine","name":"steer","ok":true},{"critical":false,"detail":"d","name":"n","ok":false}],"ok":false}"#;
-        assert_eq!(probe_why(pj), "bpf_load: verifier rejected x: unknown func");
-        assert_eq!(probe_why(""), "");
+    fn problem_line() {
+        let s = up(r#"{"running":true,"lo_attached":false,"missing":{"wlan0":"attach failed"},"last_error":null}"#);
+        assert_eq!(problem(&s), "lo ingress filter missing; wlan0: attach failed");
+        let s = up(r#"{"running":true,"lo_attached":true,"missing":{"wlan0":"x"},"last_error":"wlan0: x"}"#);
+        assert_eq!(problem(&s), "wlan0: x");
+    }
+
+    #[test]
+    fn features_like_the_events() {
+        let s = up(
+            r#"{"running":true,"features":{"uid":"off","v6":"inactive: no listener","fake6":"failed: no dummy: x","shared":"active"}}"#,
+        );
+        let f = features(&s);
+        assert_eq!(f[0], ("uid".to_string(), "off".to_string(), String::new()));
+        assert_eq!(f[1], ("v6".to_string(), "inactive".to_string(), "no listener".to_string()));
+        assert_eq!(f[2], ("fake6".to_string(), "failed".to_string(), "no dummy: x".to_string()));
+        assert_eq!(feature_line("fake6", "failed", "no dummy: x"), "fake6=failed: no dummy: x");
+        assert_eq!(feature_line("shared", "active", ""), "shared=active");
+        assert!(features(&Core::Down).is_empty());
+    }
+
+    #[test]
+    fn hotspot_patterns() {
+        assert!(iface_match("ap+ swlan+ bt-pan", "ap0"));
+        assert!(iface_match("ap+ swlan+ bt-pan", "bt-pan"));
+        assert!(!iface_match("ap+ swlan+ bt-pan", "bt-pan1"));
+        assert!(!iface_match("ap+ swlan+ bt-pan", "wlan0"));
+        assert!(!iface_match("", "wlan0"));
     }
 
     #[test]

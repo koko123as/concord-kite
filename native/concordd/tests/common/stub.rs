@@ -11,7 +11,7 @@
 //!
 //! By name (symlinks, common::stub):
 //!
-//!   ip, iptables, ip6tables, tc, pidof, kited   the data plane's commands (tests/dataplane.rs)
+//!   ip, iptables, ip6tables, tc, pidof          the helper rules' commands (tests/dataplane.rs)
 //!   ping                                        no network: `PING <host>: unknown host`, 2
 //!
 //! Baked roles (common::stub_with: a copy of this binary with its settings appended, so they hold
@@ -178,74 +178,6 @@ fn ip(t: &Path, args: &[String], line: &str) -> i32 {
         _ => {}
     }
     0
-}
-
-extern "C" fn exit0(_: libc::c_int) {
-    unsafe { libc::_exit(0) }
-}
-
-fn kited(t: &Path, args: &[String]) -> i32 {
-    let calls = t.join("calls");
-    let tz = std::env::var("TZ").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "unset".into());
-    match args.first().map(String::as_str) {
-        Some("probe") => {
-            let rc = std::env::var("KITED_PROBE_RC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "0".into());
-            if rc == "0" {
-                out("{\"checks\":[{\"critical\":true,\"detail\":\"3 tc programs loaded\",\"name\":\"bpf_load\",\"ok\":true}],\"ok\":true,\"version\":\"0.1.0\"}\n");
-            } else {
-                out("{\"checks\":[{\"critical\":true,\"detail\":\"verifier rejected kited_lo_ingress: unknown func bpf_sk_assign\",\"name\":\"bpf_load\",\"ok\":false},{\"critical\":true,\"detail\":\"no other ip rule matches\",\"name\":\"steer_mark_unused\",\"ok\":true}],\"ok\":false,\"version\":\"0.1.0\"}\n");
-            }
-            rc.parse().unwrap_or(2)
-        }
-        Some("up") => {
-            append(&calls, &format!("kited-env TZ={tz}"));
-            let up_rc = std::env::var("KITED_UP_RC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "0".into());
-            if up_rc != "0" {
-                out(&format!("{{\"code\":{up_rc},\"event\":\"error\",\"message\":\"tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)\"}}\n"));
-                return up_rc.parse().unwrap_or(2);
-            }
-            let pid = std::process::id();
-            let _ = fs::write(t.join("kited.up.pid"), format!("{pid}\n"));
-            // trap 'exit 0' TERM
-            unsafe {
-                libc::signal(libc::SIGTERM, exit0 as extern "C" fn(libc::c_int) as libc::sighandler_t);
-            }
-            let n =
-                fs::read_to_string(t.join("kited.starts")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)
-                    + 1;
-            let _ = fs::write(t.join("kited.starts"), format!("{n}\n"));
-            out(&format!("{{\"event\":\"ready\",\"ifaces\":[\"wlan0\"],\"missing\":[],\"pid\":{pid}}}\n"));
-            // first start only: extra events, then optionally exit with KITED_EXIT_AFTER
-            if n == 1 {
-                cat(&t.join("kited.events.in"));
-                let after = env("KITED_EXIT_AFTER");
-                if !after.is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    return after.parse().unwrap_or(2);
-                }
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-        }
-        Some("down") => {
-            append(&calls, &format!("kited-down-env TZ={tz}"));
-            let p = fs::read_to_string(t.join("kited.up.pid")).unwrap_or_default();
-            if let Ok(pid) = p.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            let _ = fs::remove_file(t.join("kited.up.pid"));
-            out("{\"down\":true}\n");
-            0
-        }
-        Some("status") => {
-            out("kited status stub\n");
-            0
-        }
-        _ => 0,
-    }
 }
 
 fn pidof(args: &[String]) -> i32 {
@@ -976,7 +908,7 @@ fn main() {
         // proxies of type bogus
         "sanitize-core" => sanitize_core(args),
         // tests/dataplane.rs (by name)
-        "ip" | "iptables" | "ip6tables" | "tc" | "pidof" | "kited" => {
+        "ip" | "iptables" | "ip6tables" | "tc" | "pidof" => {
             let t = stub_dir(&argv0);
             append(&t.join("calls"), &format!("{name} {line}"));
             match name.as_str() {
@@ -986,7 +918,6 @@ fn main() {
                     0
                 }
                 "pidof" => pidof(args),
-                "kited" => kited(&t, args),
                 n => iptables(&t, n, args, &line),
             }
         }
