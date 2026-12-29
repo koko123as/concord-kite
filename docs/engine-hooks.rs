@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | ① listener 工厂 | 0002 | `crates/config/src/listener/{mod,parse}.rs`（`ListenerKind::Extension`，`parse_listener` 未知 `type` 先查已注册工厂，再报 `unsupport proxy type`；`ParseEnv` 来自 `profile.rs`）、`crates/engine/src/ext.rs`（新：`Hooks`、事件总线、`ExtensionListeners`）、`engine/listeners.rs`（`ListenerSet::hand_over` 协调、`stop` 先关扩展 listener） |
 //! | ② engine hooks | 0002 | `engine.rs`（`Arc::new_cyclic`、`reset_network` 之后发网络变化）、`engine/install.rs`（`settle` 后 `Reloaded`）、`engine/update.rs`（`ModeChanged`）、`engine/views.rs`（`RuleStatusChanged`）、`resources/rule_providers.rs`（`RuleProviderUpdated`）、`crates/rules/src/ruleset/mod.rs`（`RuleSet::destination_ranges`） |
-//! | ③ socket 注册钩子 | 0003 | `crates/net/src/sockets.rs::Sockets::route`（出站 / UDP / ICMP / 外来 socket / `listen_tcp`，路由失败时 released）、`crates/inbound/src/{bind,listeners,socks_udp}.rs`、`crates/platform/src/{listen,tproxy_udp}.rs`、`crates/engine/src/dns_server.rs`、`crates/controller/src/lib.rs`、`crates/tun/src/redirect/{listener,runtime}.rs`；出站 TCP：`Sockets::open_tcp` 路由后、connect 前调 `before_connect`，`connect_tcp` / `connect_endpoint` 按 `redial_after` 重拨 `CONNECT_RETRIES`（3）+1 次（sing-box `common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry`、`ebpf_outbound_port_linux.go::appendEBPFOutboundPortReservation`） |
+//! | ③ socket 注册钩子 | 0003 | `crates/net/src/sockets.rs::Sockets::route`（出站 / UDP / ICMP / 外来 socket，路由失败时 released；`listen_tcp` 经 `route_kept` 返回 `(TcpListener, Registered)`，EasyTier `Listener` 持有，`crates/common/src/outbound.rs`、`crates/proxy/src/easytier/{underlay,sockets,host}.rs`）、`crates/inbound/src/{bind,listeners,socks_udp}.rs`、`crates/platform/src/{listen,tproxy_udp}.rs`、`crates/engine/src/dns_server.rs`、`crates/controller/src/lib.rs`、`crates/tun/src/redirect/{listener,runtime}.rs`；出站 TCP：`Sockets::open_tcp` 路由后、connect 前调 `before_connect`，`connect_tcp` / `connect_endpoint` 按 `redial_after` 重拨 `CONNECT_RETRIES`（3）+1 次（sing-box `common/dialer/ebpf_self_bypass_linux.go::dialWithSelfBypassRetry`、`ebpf_outbound_port_linux.go::appendEBPFOutboundPortReservation`） |
 //! | ④ 诊断路由（可选） | 0004 | `crates/controller/src/routes.rs`：`(GET, [route])` 交给已注册的 `DiagnosticsHook`（定案：诊断走 `concord tools ebpf status --json`） |
 //! | ⑤ `concord tools <name>`、退出钩子、安装 | 0005 | `bins/desktop/src/{main,extensions,standalone}.rs`：feature `ebpf` 安装 `concord_core_ebpf_ext::extensions()`（`native/core-ebpf/ext`）；`run` 分支之前处理 `tools`；`standalone::run` 关停后跑 `on_exit` |
 //! | ⑥ listener 级 dns-hijack | 0001 / 0002 | `ListenerDeps::dns`（`ListenerDns`：tun 的 `DnsMatcher` 规则 + `tunnel.live_dns()`） |
@@ -417,13 +417,18 @@ impl Drop for Registered {
     }
 }
 
+/// [`socket_created`] for a socket known by its raw value, the token kept in a [`Registered`].
+pub fn register_raw(socket: RawSock, role: SocketRole) -> io::Result<Registered> {
+    socket_created(socket, role).map(Registered)
+}
+
 /// [`socket_created`], the token kept in a [`Registered`].
 #[cfg(unix)]
 pub fn register_socket(
     socket: &impl std::os::fd::AsRawFd,
     role: SocketRole,
 ) -> io::Result<Registered> {
-    socket_created(RawSock::from(socket.as_raw_fd()), role).map(Registered)
+    register_raw(RawSock::from(socket.as_raw_fd()), role)
 }
 
 #[cfg(windows)]
@@ -431,7 +436,7 @@ pub fn register_socket(
     socket: &impl std::os::windows::io::AsRawSocket,
     role: SocketRole,
 ) -> io::Result<Registered> {
-    socket_created(socket.as_raw_socket() as RawSock, role).map(Registered)
+    register_raw(socket.as_raw_socket() as RawSock, role)
 }
 
 pub fn socket_released(token: Option<SocketToken>) {

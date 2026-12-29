@@ -14,10 +14,10 @@ index e373458..489907d 100644
  concord-test-support = { workspace = true }
 diff --git a/crates/common/src/ext.rs b/crates/common/src/ext.rs
 new file mode 100644
-index 0000000..a8c107e
+index 0000000..fb4e09b
 --- /dev/null
 +++ b/crates/common/src/ext.rs
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,463 @@
 +//! Extension points a binary can fill before the engine starts: listener types the core does not
 +//! know, hooks into the engine's life, a callback for every socket the core creates, extra
 +//! controller routes, `concord tools <name>` subcommands, and work to do before the process exits.
@@ -404,13 +404,18 @@ index 0000000..a8c107e
 +    }
 +}
 +
++/// [`socket_created`] for a socket known by its raw value, the token kept in a [`Registered`].
++pub fn register_raw(socket: RawSock, role: SocketRole) -> io::Result<Registered> {
++    socket_created(socket, role).map(Registered)
++}
++
 +/// [`socket_created`], the token kept in a [`Registered`].
 +#[cfg(unix)]
 +pub fn register_socket(
 +    socket: &impl std::os::fd::AsRawFd,
 +    role: SocketRole,
 +) -> io::Result<Registered> {
-+    socket_created(RawSock::from(socket.as_raw_fd()), role).map(Registered)
++    register_raw(RawSock::from(socket.as_raw_fd()), role)
 +}
 +
 +#[cfg(windows)]
@@ -418,7 +423,7 @@ index 0000000..a8c107e
 +    socket: &impl std::os::windows::io::AsRawSocket,
 +    role: SocketRole,
 +) -> io::Result<Registered> {
-+    socket_created(socket.as_raw_socket() as RawSock, role).map(Registered)
++    register_raw(socket.as_raw_socket() as RawSock, role)
 +}
 +
 +pub fn socket_released(token: Option<SocketToken>) {
