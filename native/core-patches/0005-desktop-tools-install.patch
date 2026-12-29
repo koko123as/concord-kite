@@ -1,60 +1,10 @@
 concord-kite: bins/desktop installs the extensions of feature ebpf (kite/core-ebpf/ext: concord_core_ebpf_ext::extensions()), adds 'concord tools <name> ...' and runs the exit hooks after 'concord run'
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 79e217c..d851d2e 100644
+index 79e217c..5169b7d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -324,6 +324,12 @@ dependencies = [
-  "syn 2.0.119",
- ]
- 
-+[[package]]
-+name = "assert_matches"
-+version = "1.5.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
-+
- [[package]]
- name = "async-channel"
- version = "2.5.0"
-@@ -419,6 +425,36 @@ dependencies = [
-  "pkg-config",
- ]
- 
-+[[package]]
-+name = "aya"
-+version = "0.16.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "3c193744eaa31250fd29ceb101a85219ae3cc26ea595a2cdb848df5a866cf19e"
-+dependencies = [
-+ "assert_matches",
-+ "aya-obj",
-+ "bitflags 2.13.2",
-+ "hashbrown 0.17.1",
-+ "libc",
-+ "log",
-+ "object",
-+ "once_cell",
-+ "scopeguard",
-+ "thiserror 2.0.21",
-+]
-+
-+[[package]]
-+name = "aya-obj"
-+version = "0.6.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "66254e485eda05c8ab20b83fb55ea4bde22a8436981f435e35cffa5e6aa6196d"
-+dependencies = [
-+ "bytes",
-+ "log",
-+ "object",
-+ "thiserror 2.0.21",
-+]
-+
- [[package]]
- name = "base16ct"
- version = "1.0.0"
-@@ -1026,6 +1062,7 @@ dependencies = [
+@@ -1026,6 +1026,7 @@ dependencies = [
   "hyper",
   "pin-project-lite",
   "ruzstd",
@@ -62,30 +12,18 @@ index 79e217c..d851d2e 100644
   "thiserror 2.0.21",
   "time",
   "tokio",
-@@ -1102,12 +1139,36 @@ dependencies = [
+@@ -1102,12 +1103,24 @@ dependencies = [
   "tracing-subscriber",
  ]
  
-+[[package]]
-+name = "concord-core-ebpf"
-+version = "0.1.0"
-+dependencies = [
-+ "aya",
-+ "core-ebpf-common",
-+ "core-ebpf-config",
-+ "libc",
-+ "log",
-+ "serde",
-+ "serde_json",
-+ "thiserror 2.0.21",
-+]
-+
 +[[package]]
 +name = "concord-core-ebpf-ext"
 +version = "0.1.0"
 +dependencies = [
 + "concord-common",
-+ "concord-core-ebpf",
++ "core-ebpf-runtime-core",
++ "core-ebpf-tools",
++ "log",
 +]
 +
  [[package]]
@@ -99,17 +37,10 @@ index 79e217c..d851d2e 100644
   "concord-engine",
   "concord-ipc",
   "concord-platform",
-@@ -1871,6 +1932,21 @@ dependencies = [
+@@ -1871,6 +1884,35 @@ dependencies = [
   "futures",
  ]
  
-+[[package]]
-+name = "core-ebpf-common"
-+version = "0.1.0"
-+dependencies = [
-+ "aya",
-+]
-+
 +[[package]]
 +name = "core-ebpf-config"
 +version = "0.1.0"
@@ -118,29 +49,31 @@ index 79e217c..d851d2e 100644
 + "serde_json",
 +]
 +
- [[package]]
- name = "core-foundation"
- version = "0.10.1"
-@@ -4290,6 +4366,18 @@ dependencies = [
-  "autocfg",
- ]
- 
 +[[package]]
-+name = "object"
-+version = "0.40.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
++name = "core-ebpf-probe"
++version = "0.1.0"
 +dependencies = [
-+ "crc32fast",
-+ "hashbrown 0.17.1",
-+ "indexmap",
-+ "memchr",
++ "core-ebpf-config",
++ "libc",
++]
++
++[[package]]
++name = "core-ebpf-runtime-core"
++version = "0.1.0"
++
++[[package]]
++name = "core-ebpf-tools"
++version = "0.1.0"
++dependencies = [
++ "core-ebpf-config",
++ "core-ebpf-probe",
++ "core-ebpf-runtime-core",
 +]
 +
  [[package]]
- name = "oid-registry"
- version = "0.8.1"
-@@ -4820,7 +4908,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ name = "core-foundation"
+ version = "0.10.1"
+@@ -4820,7 +4862,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
  dependencies = [
   "heck",

@@ -15,4 +15,6 @@ name = "concord_core_ebpf_ext"
 # independent of the core.
 [dependencies]
 concord-common = { path = "../../../crates/common" }
-concord-core-ebpf = { path = ".." }
+core-ebpf-runtime-core = { path = "../runtime-core" }
+core-ebpf-tools = { path = "../tools" }
+log = "0.4"
