@@ -4,7 +4,7 @@
 //! Stub: nothing is registered yet, so the core behaves as upstream's. The listener factory
 //! (`type: ebpf`), the socket hook, the `concord tools ebpf` command and the exit hook come from the
 //! B1 crates of native/core-ebpf when they are wired in; their types are the ones of
-//! `concord_common::ext` (native/core-patches 0001, draft: docs/engine-hooks.rs).
+//! `concord_common::ext` (native/core-patches 0001; docs/engine-hooks.rs follows it).
 
 // linked so the dependency graph is the one the wired-in version has
 use concord_core_ebpf as _;
