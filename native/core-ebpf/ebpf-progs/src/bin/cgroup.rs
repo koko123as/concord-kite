@@ -222,4 +222,10 @@ prog!("cgroup/connect6_mapped_cookie_tcp", sb_ebpf_conn6_mapped_cookie_tcp, bpf_
     false,
     Mode::TcpOnly
 ));
+prog!("cgroup/connect6_mapped_cookie_udp", sb_ebpf_conn6_mapped_cookie_udp, bpf_sock_addr, |c| handle_v6(
+    c,
+    true,
+    false,
+    Mode::UdpOnly
+));
 license!();
