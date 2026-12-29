@@ -471,6 +471,12 @@ def main():
         cn_pick("关闭", "0")
         check(wait_for(lambda: page.locator(".row", has_text="已关闭，重新生成配置后生效").count() > 0, 10), "cn-direct: pending change shown (settings vs last generation)")
         check(page.locator("text=被覆盖的规则").count() == 0, "cn-direct: no overridden rules once off")
+        # process rules handed to the core by uid (#31 cnx: cnDirect uidRules / excludeUids)
+        with open(cn_file, "w") as f:
+            json.dump({"enabled": True, "mode": "strict", "active": True, "gateOk": True, "reason": "", "index": 0, "rule": "", "warnings": [], "uidRules": [{"index": 1, "rule": "PROCESS-NAME,com.example.vpn,前置节点"}], "excludeUids": 2}, f, ensure_ascii=False)
+        check(wait_for(lambda: page.locator(".row", has_text="按应用交给核心的规则（1 条，2 个 uid）").locator("text=/com.example.vpn/").count() > 0, 10), "cn-direct: uid-covered process rules listed (status cnDirect uidRules)")
+        # EBPF_LOCAL_PLANE: the choice is on 网络 (tc by default)
+        check(row("本机接管方式").count() > 0 and ini("EBPF_LOCAL_PLANE") == "tc", "local-plane: choice on 网络, tc by default")
         # Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list (saved without regenerating anything, the
         # daemon reads it) and what its last pass saw and did (status API wifiDirect reads
         # run/wifi_direct.json)

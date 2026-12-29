@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { getJson, getText, post, postText, setToken, type CnDirectStatus, type EbpfProbe, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
-import { refreshStatus, useRunning } from '../data';
+import { refreshStatus, useMode, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
 import { saveOptions, useOptions, useSettings } from '../settings';
@@ -115,6 +115,7 @@ function NetworkPage() {
       </Section>
       <Fake6Status />
       <CnDirectSection />
+      <LocalPlaneSection />
       <Section title="Wi-Fi 自动直连" icon="globe" footer="连上名单里的 Wi-Fi 时核心切到直连模式，离开后恢复原来的模式；期间手动改过模式就不再自动切换，直到离开这个 Wi-Fi。Android 10 起未开启定位时系统可能隐藏 Wi-Fi 名称。">
         <TextSetting k="WIFI_DIRECT_SSIDS" title="Wi-Fi 名称" hint="空格分隔，留空关闭；名称里不能有空格和引号" validate={ssids} />
         <WifiDirectState />
@@ -215,6 +216,12 @@ function CnDirectSection() {
   };
   const loose = v === '2';
   const warnings = c && cnMode(c) === 'loose' ? (c.warnings ?? []) : [];
+  const running = useRunning();
+  const { mode: coreMode } = useMode();
+  // strict mode is decided at generation for rule mode; a mode switched at run time (panel, other
+  // clients, Wi-Fi auto direct) does not regenerate, so CN IPs stay direct in global mode
+  const strictGlobal = running && c && cnMode(c) === 'strict' && c.active && coreMode === 'global';
+  const uidRules = c && c.active ? (c.uidRules ?? []) : [];
   return (
     <Section
       title="国内直连"
@@ -227,9 +234,35 @@ function CnDirectSection() {
     >
       <ListItem title="国内 IP 直连" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '') : v} chevron disabled={!s || saving} onClick={pick} />
       <ListItem title="状态" subtitle={cnDirectText(v, c)} />
+      {strictGlobal && <ListItem icon="close" title="当前是全局模式" subtitle="严格档按规则模式生成：运行中切到全局后，国内 IP 仍在 eBPF 层直连，与核心的模式不一致。要国内 IP 也走代理，请切回规则模式或关闭国内直连。" />}
+      {uidRules.length > 0 && <ListItem title={`按应用交给核心的规则（${uidRules.length} 条，${c?.excludeUids ?? 0} 个 uid）`} subtitle={<>{uidRules.map((r) => <div key={r.index} class="cn-warning">{`第 ${r.index} 条「${r.rule}」`}</div>)}</>} />}
       {loose && <ListItem title="全局模式" subtitle="全局模式下国内 IP 仍直连（eBPF 层先放行，核心的模式管不到）" />}
       {loose && warnings.length > 0 && <ListItem title={`被覆盖的规则（${warnings.length}）`} subtitle={<>{warnings.map((w, i) => <div key={i} class="cn-warning">{w}</div>)}</>} />}
       {loose && c && cnMode(c) === 'loose' && warnings.length === 0 && <ListItem title="被覆盖的规则" subtitle="没有：GEOIP,CN,DIRECT 之前没有会改变国内 IP 去向的规则" />}
+    </Section>
+  );
+}
+
+// ---------------------------------------------------------------- local plane (EBPF_LOCAL_PLANE)
+const PLANE_OPTS = [
+  { value: 'tc', label: 'tc（推荐）', sub: '每个包在上行网卡出口判定，兼容性最好' },
+  { value: 'cgroup', label: 'cgroup（实验性）', sub: '在 connect() / sendmsg() 时用 cgroup v2 套接字钩子判定；需要 Linux 5.7+ 和 cgroup v2，能力不足时核心不启动，不自动回退 tc' },
+];
+
+/** 网络 → 本机接管方式: EBPF_LOCAL_PLANE (saving it restarts the core; the start's eBPF
+ * preflight refuses cgroup when the kernel lacks it, see 工具 → eBPF 诊断). */
+function LocalPlaneSection() {
+  const { get, save, s } = useSettings();
+  const saving = usePending().includes('正在保存设置');
+  const v = get('EBPF_LOCAL_PLANE') === 'cgroup' ? 'cgroup' : 'tc';
+  const cur = PLANE_OPTS.find((o) => o.value === v);
+  const pick = async () => {
+    const n = await optionsSheet({ title: '本机接管方式', options: PLANE_OPTS, value: v });
+    if (n && n !== v) save('EBPF_LOCAL_PLANE', n);
+  };
+  return (
+    <Section title="本机接管方式" icon="shield" footer="修改后核心重启；切换会中断现有连接。热点 / USB 共享客户端始终走 tc。先在「工具 → eBPF 诊断」确认 cgroup 套接字钩子可用。">
+      <ListItem title="本机接管方式" subtitle={cur ? cur.sub : undefined} value={cur ? cur.label.replace('（推荐）', '').replace('（实验性）', '') : v} chevron disabled={!s || saving} onClick={pick} />
     </Section>
   );
 }

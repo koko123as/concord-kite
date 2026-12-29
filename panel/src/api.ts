@@ -279,6 +279,10 @@ export interface CnDirectStatus {
   rule: string;
   /** loose mode: rules (and a non-rule profile mode) that no longer apply to CN addresses */
   warnings?: string[];
+  /** process rules before GEOIP,CN,DIRECT handed to the core by app uid (cnx.rs); absent when none */
+  uidRules?: { index: number; rule: string }[];
+  /** how many uids are excluded from the CN direct networks for them */
+  excludeUids?: number;
 }
 export interface Fake6Status {
   enabled: boolean;
