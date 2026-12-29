@@ -116,6 +116,12 @@ pub struct Config {
     pub direct_v4_file: Option<PathBuf>,
     /// the same for IPv6 (`run/kited/cn6.txt`)
     pub direct_v6_file: Option<PathBuf>,
+    /// uids excluded from the CN direct networks, one per line (`#` comments): for them a CN
+    /// destination is steered like any other, so the core's process rules see the app (concordd
+    /// writes `run/kited/cn_exclude_uids.txt`, the apps of process rules before GEOIP,CN,DIRECT).
+    /// Relative paths as for `direct-v4-file`. Not set, missing or unreadable: nobody is excluded
+    /// (a warning). Re-read when it changes, taken in place on reload.
+    pub direct_cn_exclude_uid_file: Option<PathBuf>,
     /// add the reserved ranges and default DNS upstreams of settings.def (kited without `--no-default-bypass`);
     /// concordd passes its own RESERVED4 + DNS_UPSTREAMS in `bypass-cidr` with this false
     pub default_bypass: bool,
@@ -171,6 +177,7 @@ impl Default for Config {
             direct_cn: false,
             direct_v4_file: None,
             direct_v6_file: None,
+            direct_cn_exclude_uid_file: None,
             default_bypass: true,
             steer_dns: false,
             tcp: true,
@@ -246,6 +253,7 @@ impl Config {
             c.direct_cn = false;
             c.direct_v4_file = None;
             c.direct_v6_file = None;
+            c.direct_cn_exclude_uid_file = None;
             c.default_bypass = true;
             c.steer_dns = false;
             c.tcp = true;
@@ -518,6 +526,12 @@ mod tests {
             ebpf: Config,
         }
         assert!(serde_yaml::from_str::<P>("ebpf: {direct-cn4: true}").is_err(), "typo");
+        // the CN exclude file: parsed, shown under its name, taken in place
+        let x = section("ebpf:\n  direct-cn: true\n  direct-cn-exclude-uid-file: run/kited/cn_exclude_uids.txt\n");
+        assert_eq!(x.direct_cn_exclude_uid_file, Some(PathBuf::from("run/kited/cn_exclude_uids.txt")));
+        assert_eq!(serde_json::to_value(&x).unwrap()["direct-cn-exclude-uid-file"], "run/kited/cn_exclude_uids.txt");
+        assert_eq!(Config::default().direct_cn_exclude_uid_file, None);
+        assert!(!x.needs_restart(&Config { direct_cn_exclude_uid_file: None, ..x.clone() }));
     }
 
     #[test]

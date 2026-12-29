@@ -272,6 +272,8 @@ export interface AppEntry {
   s: number;
   /** the app's label, once its icon was read from the APK */
   n?: string;
+  /** other Android users (work profile, app clones) that have the app */
+  us?: number[];
 }
 export interface Revision {
   ts: number;

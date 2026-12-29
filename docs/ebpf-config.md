@@ -68,6 +68,7 @@ ebpf:
 | `direct-cn` | `false` | `EBPF_DIRECT_CN` 1 + gate, or 2 | CN direct switch (see below) |
 | `direct-v4-file` | none | — (new) | `run/kited/cn4.txt` |
 | `direct-v6-file` | none | — (new) | `run/kited/cn6.txt` |
+| `direct-cn-exclude-uid-file` | none | — (new) | `run/kited/cn_exclude_uids.txt` (see below) |
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
@@ -109,6 +110,26 @@ networks of `direct-v6-file`. Destinations in them are never steered to the core
   the programs are loaded again without them; on reload the bypass list alone is tried).
 - `validate()` does not look at the files, so a bad file never makes the core refuse the section.
 
+### CN direct exclusion by uid (`direct-cn-exclude-uid-file`)
+
+One uid per line (`#` comments and blank lines ignored, a line that is not a uid is skipped with a
+warning). For these uids a destination that is direct **only because it is a CN network** is
+steered to the core like any other, so the core's own rules decide (a process rule before
+`GEOIP,CN,DIRECT`, such as `PROCESS-NAME,com.app,Proxy`, sees the app). Reserved ranges, DNS
+upstreams, `bypass-cidr` and the phone's own addresses stay direct for every uid. Hotspot clients
+have no uid and are not affected.
+
+- The direct tries carry why an entry is direct (value `DIRECT_ALWAYS` = 1, `DIRECT_CN` = 2); a CN
+  network inside an always entry is left out of the trie, so the longest match is the always
+  entry. The uplink programs look up `bpf_get_socket_uid()` in `KITED_UID` only on a CN-only hit
+  (bit `U_CNX`); the IPv6 lo ingress assigns such a steered packet to the core. Counter
+  `cn_excluded`.
+- Read only while CN networks are in the tables; relative paths as for `direct-v4-file`. Not set,
+  missing or unreadable: nobody is excluded, a `WARNING` in `log-file`, never fatal. The file is
+  re-read when it changes (checked on every resync, at least every 15 s) and on reload; the field
+  itself is taken in place. `state.json` / `GET /ebpf` report `cn_exclude_count`.
+- concordd writes the file (see below) and the field whenever `direct-cn` is on.
+
 `stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
 crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
 
@@ -134,6 +155,19 @@ non-rule profile mode, that no longer apply to CN addresses, at most 20 plus a c
 The two list files come from `run/Country.mmdb` (`mmdb::write_cn_lists`, CN IPv4 and IPv6
 networks, merged): `concordd geo update` rewrites them when the database changed, and a
 generation that turns `direct-cn` on writes them when they are missing.
+
+Process rules (`cnx.rs`): a rule before `GEOIP,CN,DIRECT` whose target is not `DIRECT` and that
+names apps the data plane can tell apart by uid — `PROCESS-NAME,<package>` (a package found in
+`/data/system/packages.list`; its uid for every Android user that has it) or `UID,<n>` — is not a
+barrier: each generation writes those uids to `run/kited/cn_exclude_uids.txt` and the section
+gets `direct-cn-exclude-uid-file: run/kited/cn_exclude_uids.txt`, so those apps' CN traffic still
+reaches the core and its rules (honk routing.md: a process predicate is decided first, by the
+kernel's uid, so it is not a barrier to the destination-only decision of every other app). Apps
+the per-app selection keeps out of the proxy anyway are left out of the file (exclusion first).
+`PROCESS-PATH`, regex forms, a package that is not installed and a rule with `src` stay barriers.
+`run/cn_direct.json` lists the covered rules in `uidRules` and the uid count in `excludeUids`
+(present only when there are any). The uids are resolved again at every generation (start,
+apply, reload), so a reinstalled app or a new clone / work profile is picked up then.
 
 ## Rust API
 

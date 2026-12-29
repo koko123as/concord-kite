@@ -70,35 +70,102 @@ fn users(p: &Paths) -> Vec<String> {
     v
 }
 
-/// uids of the listed packages for every user (pkg_uids), in the order of the list and the users;
-/// the packages that are not installed are returned apart.
+/// One entry of BYPASS_PACKAGES / PROXY_PACKAGES: `package` (every Android user, the old form)
+/// or `user:package` (that user only, e.g. `0:com.a` main user, `10:com.a` work profile / clone),
+/// the form NetProxy stores (docs/config/inbound.md: `用户ID:包名`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub user: Option<u32>,
+    pub pkg: &'a str,
+}
+
+/// a package name as Android allows it (letters, digits, `.`, `_`)
+pub fn valid_pkg(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+impl<'a> Entry<'a> {
+    pub fn parse(w: &'a str) -> Option<Entry<'a>> {
+        match w.split_once(':') {
+            Some((u, pkg)) => {
+                if u.is_empty() || !u.bytes().all(|b| b.is_ascii_digit()) || !valid_pkg(pkg) {
+                    return None;
+                }
+                Some(Entry { user: Some(u.parse().ok()?), pkg })
+            }
+            None => valid_pkg(w).then_some(Entry { user: None, pkg: w }),
+        }
+    }
+}
+
+/// packages.list: package -> its uid fields (appId; one line per package, a shared uid repeats)
+fn pkg_lines<'a>(pl: &'a str, pkg: &str) -> Vec<&'a str> {
+    pl.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some(pkg)).then(|| w.next().unwrap_or(""))
+        })
+        .collect()
+}
+
+/// uids of the listed entries (pkg_uids), in the order of the list and the users; the entries
+/// whose package is not installed (for that user) are returned apart. A bare package gets every
+/// user that has it (user 0 from packages.list, other users when /data/user/<n>/<pkg> exists);
+/// `user:pkg` only that user (user 0 likewise checked in /data/user/0 when that directory
+/// exists). Read from packages.list and /data/user every time: nothing is cached, so a
+/// reinstall (new appId) or a new clone / work profile is seen at the next start / apply / reload.
 pub fn pkg_uids(p: &Paths, list: &str) -> (Vec<String>, Vec<String>) {
     let users = users(p);
     let pl = read_text(&p.pkg_list).unwrap_or_default();
     let (mut out, mut missing) = (Vec::new(), Vec::new());
-    for pkg in list.split_whitespace() {
-        let apps: Vec<&str> = pl
-            .lines()
-            .filter_map(|l| {
-                let mut w = l.split_whitespace();
-                (w.next() == Some(pkg)).then(|| w.next().unwrap_or(""))
-            })
-            .collect();
+    for w in list.split_whitespace() {
+        let Some(e) = Entry::parse(w) else {
+            missing.push(w.to_string());
+            continue;
+        };
+        let apps = pkg_lines(&pl, e.pkg);
         if apps.concat().trim().is_empty() {
-            missing.push(pkg.to_string());
+            missing.push(w.to_string());
             continue;
         }
-        for u in &users {
-            if u == "0" {
-                out.extend(apps.iter().map(|a| a.to_string()));
-            } else if p.user_dir.join(u).join(pkg).is_dir() {
-                if let (Ok(un), Ok(app)) = (u.parse::<u64>(), apps[0].parse::<u64>()) {
-                    out.push((un * 100000 + app % 100000).to_string());
+        let uid_of = |un: u64| -> Option<String> {
+            let app = apps[0].parse::<u64>().ok()?;
+            Some((un * 100000 + app % 100000).to_string())
+        };
+        match e.user {
+            None => {
+                for u in &users {
+                    if u == "0" {
+                        out.extend(apps.iter().map(|a| a.to_string()));
+                    } else if p.user_dir.join(u).join(e.pkg).is_dir() {
+                        if let Ok(un) = u.parse::<u64>() {
+                            out.extend(uid_of(un));
+                        }
+                    }
+                }
+            }
+            Some(un) => {
+                let ud = p.user_dir.join(un.to_string());
+                let has = if un == 0 { !ud.is_dir() || ud.join(e.pkg).is_dir() } else { ud.join(e.pkg).is_dir() };
+                match (has, un) {
+                    (true, 0) => out.extend(apps.iter().map(|a| a.to_string())),
+                    (true, _) => out.extend(uid_of(un as u64)),
+                    (false, _) => missing.push(w.to_string()),
                 }
             }
         }
     }
     (out, missing)
+}
+
+/// The contract's resolver: the uids of BYPASS_PACKAGES / PROXY_PACKAGES style entries
+/// (`package` or `user:package`, space separated), sorted and unique; entries not installed give
+/// nothing (NetProxy inbound/applications.go resolvePackageUIDs: exact uids, missing apart).
+pub fn resolve_uids(p: &Paths, entries: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = pkg_uids(p, entries).0.iter().filter_map(|u| u.parse().ok()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// `sort -n -u`: by the leading number (none = 0), the first of equal keys kept
@@ -245,6 +312,42 @@ mod tests {
         let s = Sel::from_ini(&ini);
         assert!(s.selecting() && !s.proxy_mode && s.mode == "bypass");
         assert!(Sel::from_ini(&Ini::parse("APP_MODE=proxy\n")).selecting());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn entries_per_user() {
+        assert_eq!(Entry::parse("com.a"), Some(Entry { user: None, pkg: "com.a" }));
+        assert_eq!(Entry::parse("10:com.a"), Some(Entry { user: Some(10), pkg: "com.a" }));
+        for bad in [":com.a", "x:com.a", "10:", "10:com/a", "-1:com.a", "com a", "99999999999:com.a"] {
+            assert_eq!(Entry::parse(bad), None, "{bad}");
+        }
+        let d = std::env::temp_dir().join(format!("apps-user-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("user/0/com.a")).unwrap();
+        fs::create_dir_all(d.join("user/10/com.a")).unwrap();
+        fs::create_dir_all(d.join("user/10/com.b")).unwrap();
+        fs::create_dir_all(d.join("user/999/com.a")).unwrap();
+        fs::write(d.join("pl"), "com.a 10123 0 /x default 3003\ncom.b 10200 0 /x default 3003\n").unwrap();
+        let mut p = Paths::from_env();
+        p.user_dir = d.join("user");
+        p.pkg_list = d.join("pl");
+        // bare = every user (old behaviour, unchanged order)
+        assert_eq!(pkg_uids(&p, "com.a").0, vec!["10123", "1010123", "99910123"]);
+        // user:pkg = that user only; com.b is not installed for user 0 or 999
+        let (u, m) = pkg_uids(&p, "10:com.a 999:com.a 10:com.b 0:com.b 999:com.b 0:com.gone x:y");
+        assert_eq!(u, vec!["1010123", "99910123", "1010200"]);
+        assert_eq!(m, vec!["0:com.b", "999:com.b", "0:com.gone", "x:y"]);
+        assert_eq!(pkg_uids(&p, "0:com.a").0, vec!["10123"]);
+        // sorted, unique u32s; bare and per-user forms of the same app merge
+        assert_eq!(resolve_uids(&p, "10:com.a com.a 0:com.a"), vec![10123, 1010123, 99910123]);
+        assert!(resolve_uids(&p, "").is_empty());
+        // reinstall (new appId) is seen at the next call: nothing cached
+        fs::write(d.join("pl"), "com.a 10456 0 /x default 3003\n").unwrap();
+        assert_eq!(resolve_uids(&p, "10:com.a"), vec![1010456]);
+        // no /data/user at all: user 0 from packages.list
+        p.user_dir = d.join("nouser");
+        assert_eq!(resolve_uids(&p, "0:com.a"), vec![10456]);
         let _ = fs::remove_dir_all(&d);
     }
 }

@@ -273,6 +273,13 @@ fn barrier(r: &Rule) -> Option<&'static str> {
 /// The rule-order gate: Ok when GEOIP,CN,DIRECT comes before every rule that could send a CN
 /// address anywhere but direct (see the module notes); otherwise the first rule that stops it.
 pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
+    cn_direct_gate_with(rules, &|_, _| false)
+}
+
+/// `cn_direct_gate` where `covered(index, rule)` (1-based index) marks rules that are not
+/// barriers because the data plane handles them itself: process rules whose apps are excluded from
+/// the CN direct networks by uid (cnx.rs).
+pub fn cn_direct_gate_with(rules: &[Rule], covered: &dyn Fn(usize, &Rule) -> bool) -> Result<(), GateReason> {
     let anchor = rules.iter().position(Rule::is_anchor).map(|i| i + 1).unwrap_or(0);
     for (i, r) in rules.iter().enumerate() {
         if r.is_anchor() {
@@ -284,6 +291,9 @@ pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
         if r.target == "DIRECT" && !r.kind.is_empty() {
             continue;
         }
+        if covered(i + 1, r) {
+            continue;
+        }
         if let Some(what) = barrier(r) {
             return Err(GateReason::Barrier { index: i + 1, rule: r.raw.clone(), what });
         }
@@ -293,6 +303,11 @@ pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
 
 /// The gate for a whole generated profile: rule mode (no `mode:` or `mode: rule`), then the rules.
 pub fn profile_gate(cfg: &Map) -> Result<(), GateReason> {
+    profile_gate_with(cfg, &|_, _| false)
+}
+
+/// `profile_gate` with `cn_direct_gate_with`'s `covered`.
+pub fn profile_gate_with(cfg: &Map, covered: &dyn Fn(usize, &Rule) -> bool) -> Result<(), GateReason> {
     if let Some(m) = cfg.get("mode").and_then(Value::as_str) {
         if !m.trim().eq_ignore_ascii_case("rule") {
             return Err(GateReason::Mode(m.trim().to_string()));
@@ -302,7 +317,7 @@ pub fn profile_gate(cfg: &Map) -> Result<(), GateReason> {
         Some(Value::Arr(a)) => a.iter().map(Rule::from_value).collect(),
         _ => Vec::new(),
     };
-    cn_direct_gate(&rules)
+    cn_direct_gate_with(&rules, covered)
 }
 
 /// at most this many rule warnings are listed; the rest are counted in one more line
@@ -313,6 +328,13 @@ pub const MAX_WARNINGS: usize = 20;
 /// (a MATCH ends the list), plus a note when the profile is not in rule mode or has no
 /// GEOIP,CN,DIRECT at all. Empty when nothing is overridden.
 pub fn loose_warnings(cfg: &Map) -> Vec<String> {
+    loose_warnings_with(cfg, &|_, _| false)
+}
+
+/// `loose_warnings` where `covered(index, rule)` (1-based) marks rules the data plane still
+/// honours for CN addresses: process rules whose apps are excluded by uid (cnx.rs) keep their CN
+/// traffic in the core, so they are not overridden and not warned about.
+pub fn loose_warnings_with(cfg: &Map, covered: &dyn Fn(usize, &Rule) -> bool) -> Vec<String> {
     let mut w = Vec::new();
     if let Some(m) = cfg.get("mode").and_then(Value::as_str) {
         if !m.trim().eq_ignore_ascii_case("rule") {
@@ -348,6 +370,9 @@ pub fn loose_warnings(cfg: &Map) -> Vec<String> {
             break;
         }
         if r.target == "DIRECT" && !r.kind.is_empty() {
+            continue;
+        }
+        if covered(i + 1, r) {
             continue;
         }
         if let Some(what) = barrier(r) {

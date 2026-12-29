@@ -78,6 +78,9 @@ pub struct State {
     /// Number of uids in the per-app map (excluding the fixed IPv6 system uids).
     #[serde(default)]
     pub uid_count: usize,
+    /// Number of uids excluded from the CN direct networks (`direct-cn-exclude-uid-file`).
+    #[serde(default)]
+    pub cn_exclude_count: usize,
     /// IPV6_FAKE: the dummy link, its address and the default routes kited added (removed by
     /// `down` / the next run's crash cleanup).
     #[serde(default)]

@@ -90,6 +90,9 @@ pub(crate) struct Opts {
     pub(crate) direct_cn4: Vec<Cidr4>,
     /// CN IPv6 networks: the IPv6 direct table (`direct-cn`; empty when off or left out)
     pub(crate) direct6: Vec<Cidr6>,
+    /// uids excluded from the CN direct networks, one per line (`direct-cn-exclude-uid-file`,
+    /// resolved; re-read when it changes, missing = nobody excluded)
+    pub(crate) cn_exclude_file: Option<PathBuf>,
 }
 
 pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
@@ -133,6 +136,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Opts, String> {
         exclude: Vec::new(),
         direct_cn4: Vec::new(),
         direct6: Vec::new(),
+        cn_exclude_file: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -227,9 +231,20 @@ impl Opts {
         v
     }
 
+    /// The IPv4 direct trie's entries, each with why it is direct (`bypass_all` always, the CN
+    /// networks as CN-only unless inside a bypass entry; see cnx.rs).
+    pub(crate) fn direct4_tagged(&self) -> Vec<(Cidr4, u8)> {
+        crate::cnx::tag4(&self.bypass_all(), &self.direct_cn4)
+    }
+
+    /// The IPv6 direct trie's entries (all CN networks).
+    pub(crate) fn direct6_tagged(&self) -> Vec<(Cidr6, u8)> {
+        crate::cnx::tag6(&[], &self.direct6)
+    }
+
     /// Going from `self` to `n` writes a new generation of the direct tables (either family).
     pub(crate) fn direct_changed(&self, n: &Opts) -> bool {
-        self.direct6 != n.direct6 || self.direct4() != n.direct4()
+        self.direct6_tagged() != n.direct6_tagged() || self.direct4_tagged() != n.direct4_tagged()
     }
 
     /// CN networks in the direct tables.
@@ -253,7 +268,7 @@ impl Opts {
         }
         self.direct_cn4 = cn.v4;
         self.direct6 = cn.v6;
-        if let Err(e) = crate::steer::direct_fits(self.direct4().len(), self.direct6.len()) {
+        if let Err(e) = crate::steer::direct_fits(self.direct4_tagged().len(), self.direct6_tagged().len()) {
             self.drop_cn();
             return Some(format!(
                 "ebpf.direct-cn: {e}; CN networks are not direct (the direct tables keep the bypass list only)"
@@ -346,6 +361,11 @@ impl Opts {
             exclude: c.exclude_ifaces.clone(),
             direct_cn4: Vec::new(),
             direct6: Vec::new(),
+            cn_exclude_file: c
+                .direct_cn_exclude_uid_file
+                .as_deref()
+                .filter(|f| !f.as_os_str().is_empty())
+                .map(|f| crate::config::resolve_in(&crate::config::direct_base(), f)),
         };
         if c.direct_cn {
             // a missing or bad file never fails the data plane: the CN networks are left out

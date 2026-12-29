@@ -19,6 +19,7 @@
 mod api;
 mod args;
 mod cidr;
+mod cnx;
 mod config;
 mod fake6;
 mod netlink;
@@ -242,6 +243,45 @@ mod tests {
         assert_eq!(o.bypass_all().len(), 2, "state.json keeps the bypass list only");
         assert_eq!(o.direct6, vec![Cidr6::parse("240e::/18").unwrap()]);
         assert_eq!(o.cn_summary(), "2 IPv4 / 1 IPv6 CN networks go direct");
+    }
+
+    #[test]
+    fn direct_tables_tag_cn_networks_apart() {
+        use core_ebpf_common::{DIRECT_ALWAYS, DIRECT_CN};
+        let mut o = parse_args(&args("up --no-default-bypass --bypass-cidr 10.0.0.0/8,223.5.5.5")).unwrap();
+        o.set_cn(cn(&["1.0.1.0/24", "10.1.0.0/16", "223.5.0.0/16"], &["240e::/18"]));
+        let t: Vec<String> = o.direct4_tagged().iter().map(|(c, v)| format!("{c}={v}")).collect();
+        // 10.1.0.0/16 lies inside the bypass 10.0.0.0/8: left out, the bypass entry answers
+        assert_eq!(t, ["1.0.1.0/24=2", "10.0.0.0/8=1", "223.5.0.0/16=2", "223.5.5.5/32=1"]);
+        assert!(o.direct6_tagged().iter().all(|(_, v)| *v == DIRECT_CN));
+        o.drop_cn();
+        assert!(o.direct4_tagged().iter().all(|(_, v)| *v == DIRECT_ALWAYS) && o.direct6_tagged().is_empty());
+        // uid map: the selection's bit, the IPv6 system uids, U_CNX for the excluded uids
+        let m = state::uid_map(core_ebpf_common::UID_MODE_BYPASS, &[10123], &[10123, 10200, 1000]);
+        assert_eq!(m[&10123], core_ebpf_common::U_BYPASS | core_ebpf_common::U_CNX);
+        assert_eq!(m[&10200], core_ebpf_common::U_CNX);
+        assert_eq!(m[&1000], core_ebpf_common::U_SYS6 | core_ebpf_common::U_CNX);
+        assert_eq!(state::uid_map(0, &[], &[]).len(), 3);
+    }
+
+    #[test]
+    fn cn_exclude_file_from_the_section() {
+        let c = config::Config {
+            direct_cn_exclude_uid_file: Some(PathBuf::from("/data/adb/concord/run/kited/cn_exclude_uids.txt")),
+            ..config::Config::default()
+        };
+        let o = Opts::from_config(&c, None).unwrap();
+        assert_eq!(o.cn_exclude_file, Some(PathBuf::from("/data/adb/concord/run/kited/cn_exclude_uids.txt")));
+        // relative: below the module directory, like the CN lists; empty = not set
+        let o = Opts::from_config(
+            &config::Config { direct_cn_exclude_uid_file: Some(PathBuf::from("run/kited/x.txt")), ..c.clone() },
+            None,
+        )
+        .unwrap();
+        assert!(o.cn_exclude_file.unwrap().ends_with("run/kited/x.txt"));
+        let o =
+            Opts::from_config(&config::Config { direct_cn_exclude_uid_file: Some(PathBuf::new()), ..c }, None).unwrap();
+        assert_eq!(o.cn_exclude_file, None);
     }
 
     #[test]
