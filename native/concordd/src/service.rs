@@ -1019,14 +1019,14 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
     run_limited(c, stdin, Duration::from_secs(secs))
 }
 
-/// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
-/// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
 /// The body of `PUT /configs` for a profile file: `{"path":"..."}` with the path JSON-escaped
 /// (a CONCORD_DIR with a quote or backslash broke the request before)
 fn reload_body(p: &Path) -> String {
     format!("{{\"path\":{}}}", crate::util::json_str(&p.display().to_string()))
 }
 
+/// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
+/// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
 pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Duration) -> Option<(u16, String)> {
     let deadline = Instant::now() + max;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
