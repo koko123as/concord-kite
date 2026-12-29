@@ -124,7 +124,7 @@ impl Api {
                 .arg(&self.new_keys));
             if o.rc != 0 {
                 let d = o.both();
-                f.push_str(&format!(" body: {}", &d[..d.len().min(400)]));
+                f.push_str(&format!(" body: {}", d.chars().take(400).collect::<String>()));
             }
         } else if std::fs::read(&bodyf).ok() != std::fs::read(&gbody).ok() {
             let b = read(&bodyf);
