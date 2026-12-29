@@ -72,6 +72,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-abi"
+version = "0.1.0"
+
+[[package]]
+name = "core-ebpf-asm"
+version = "0.1.0"
+
+[[package]]
 name = "core-ebpf-common"
 version = "0.1.0"
 dependencies = [
@@ -85,6 +93,17 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+]
+
+[[package]]
+name = "core-ebpf-loader"
+version = "0.1.0"
+dependencies = [
+ "aya",
+ "aya-obj",
+ "core-ebpf-abi",
+ "core-ebpf-asm",
+ "libc",
 ]
 
 [[package]]
