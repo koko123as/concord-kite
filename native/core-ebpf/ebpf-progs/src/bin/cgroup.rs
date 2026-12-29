@@ -285,5 +285,71 @@ fn recv_v4(raw: *mut bpf_sock_addr) -> i32 {
     1
 }
 
+/// cgroup.bpf.c::recv_v6
+#[inline(always)]
+fn recv_v6(raw: *mut bpf_sock_addr, enable_native_ipv6: bool) -> i32 {
+    let ctx = SockAddr(raw);
+    let config = control();
+    if config.is_null() {
+        return 1;
+    }
+    let config = unsafe { &*config };
+    let address = ctx.user_ip6();
+    if ipv4_mapped(&address) {
+        if config.flags & F::IPV4 == 0 {
+            return 1;
+        }
+        let v4 = address[3];
+        if !ipv4_token(config, v4) {
+            return 1;
+        }
+        let key = ListenerKey {
+            family: AF_INET,
+            protocol: UDP,
+            listener_port: network_order16(ctx.user_port()),
+            token_addr: v4_addr(v4),
+        };
+        let original = cgroup_udp_redirect.lookup(&key);
+        if original.is_null() {
+            return 1;
+        }
+        let original = unsafe { &*original };
+        if original.family != AF_INET {
+            return 1;
+        }
+        let a = u32::from_ne_bytes([original.addr[0], original.addr[1], original.addr[2], original.addr[3]]);
+        ctx.set_user_ip6(&[0, 0, IPV4_MAPPED_WORD, a]);
+        ctx.set_user_port(network_order16(original.port));
+        return 1;
+    }
+    if !enable_native_ipv6 {
+        return 1;
+    }
+    if config.flags & F::IPV6 == 0 {
+        return 1;
+    }
+    if !ipv6_prefix_matches(config, &address) {
+        return 1;
+    }
+    let key = ListenerKey {
+        family: AF_INET6,
+        protocol: UDP,
+        listener_port: network_order16(ctx.user_port()),
+        token_addr: words_to_bytes(&address),
+    };
+    let original = cgroup_udp_redirect.lookup(&key);
+    if original.is_null() {
+        return 1;
+    }
+    let original = unsafe { &*original };
+    if original.family != AF_INET6 {
+        return 1;
+    }
+    ctx.set_user_ip6(&bytes_to_words(&original.addr));
+    ctx.set_user_port(network_order16(original.port));
+    1
+}
+
 prog!("cgroup/recvmsg4", sb_ebpf_urcv4_c, bpf_sock_addr, |c| recv_v4(c));
+prog!("cgroup/recvmsg6", sb_ebpf_urcv6_c, bpf_sock_addr, |c| recv_v6(c, true));
 license!();
