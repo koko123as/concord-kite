@@ -62,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "core-ebpf-common",
+ "core-ebpf-config",
  "libc",
  "log",
  "serde",
@@ -75,6 +76,15 @@ name = "core-ebpf-common"
 version = "0.1.0"
 dependencies = [
  "aya",
+]
+
+[[package]]
+name = "core-ebpf-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

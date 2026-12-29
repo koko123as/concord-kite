@@ -83,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "aya",
  "core-ebpf-common",
+ "core-ebpf-config",
  "libc",
  "log",
  "serde",
@@ -95,6 +96,7 @@ name = "concordd"
 version = "0.1.0"
 dependencies = [
  "concord-core-ebpf",
+ "core-ebpf-config",
  "libc",
  "miniz_oxide",
  "regex",
@@ -106,6 +108,14 @@ name = "core-ebpf-common"
 version = "0.1.0"
 dependencies = [
  "aya",
+]
+
+[[package]]
+name = "core-ebpf-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
