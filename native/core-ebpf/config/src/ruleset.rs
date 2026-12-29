@@ -5,8 +5,10 @@
 //! the `ExtractIPSet` read of explicit `bypass-rule-set` entries in `refreshRuleSetsLocked` /
 //! `prepareScopeSubscriptionPlan` (with its startup WARN), `applyRuleSetPolicyToBackends` (backends in
 //! order, LIFO revert, `left inconsistent on`) and `revertBypassCIDRBackends`; plus the per-map
-//! in-place add/remove that the sing-ebpf backends do for `UpdateDestinationDecisions`. Map writes go
-//! through [`CidrMapWriter`] / [`PolicyBackend`] so the kernel stays out of this crate.
+//! in-place add/remove that the sing-ebpf backends do for `UpdateDestinationDecisions`
+//! (`policy_runtime.go::replaceDualStackCIDRPolicy` / `replaceCIDRPolicyMapWithCapacity`, the only map
+//! write path). Map writes go through [`PrefixSetMap`] / [`PolicyBackend`] so the kernel stays out of
+//! this crate.
 //!
 //! Concord side (docs/ebpf-config.md §7): `bypass-rule-set` names concord `rule-providers`. Only
 //! destination IP CIDRs reach the kernel: `behavior: ipcidr` → every entry; `behavior: classical` →
@@ -196,98 +198,10 @@ pub fn refresh_rule_set_policy(
     Ok((combine_destination_decisions(initial, &dynamic)?, warnings))
 }
 
-/// Abstract CIDR map: the kernel LPM map in production, a fake in tests.
-pub trait CidrMapWriter {
-    type Error: std::fmt::Display;
-    fn put(&mut self, d: &CidrDecision) -> Result<(), Self::Error>;
-    fn delete(&mut self, p: &Prefix) -> Result<(), Self::Error>;
-}
-
-/// The add/remove set needed to move a map from `old` to `new` in place.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct CidrDelta {
-    pub upsert: Vec<CidrDecision>,
-    pub remove: Vec<Prefix>,
-}
-
-fn index(policy: &[CidrDecision]) -> BTreeMap<Prefix, CidrDecision> {
-    policy.iter().map(|d| (d.prefix.masked(), CidrDecision { prefix: d.prefix.masked(), ..*d })).collect()
-}
-
-/// Compute the in-place delta: changed/new entries are upserted, withdrawn ones removed.
-pub fn compute_delta(old: &[CidrDecision], new: &[CidrDecision]) -> CidrDelta {
-    let (o, n) = (index(old), index(new));
-    let upsert = n.iter().filter(|(k, v)| o.get(*k) != Some(*v)).map(|(_, v)| *v).collect();
-    let remove = o.keys().filter(|k| !n.contains_key(*k)).copied().collect();
-    CidrDelta { upsert, remove }
-}
-
-enum Undo {
-    Restore(CidrDecision),
-    Delete(Prefix),
-}
-
-/// Outcome of a failed in-place update.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ApplyError {
-    pub cause: String,
-    /// Rollback steps that also failed: the map is inconsistent when non-empty.
-    pub rollback_failures: Vec<String>,
-}
-
-impl ApplyError {
-    pub fn inconsistent(&self) -> bool {
-        !self.rollback_failures.is_empty()
-    }
-}
-
-/// Apply `new` over `old` in place; on the first failure undo applied steps in LIFO order.
-pub fn apply_in_place<W: CidrMapWriter>(
-    w: &mut W,
-    old: &[CidrDecision],
-    new: &[CidrDecision],
-) -> Result<CidrDelta, ApplyError> {
-    let delta = compute_delta(old, new);
-    let o = index(old);
-    let mut undo: Vec<Undo> = Vec::new();
-    let mut fail = None;
-    for d in &delta.upsert {
-        if let Err(e) = w.put(d) {
-            fail = Some(format!("put {:?}: {e}", d.prefix));
-            break;
-        }
-        undo.push(match o.get(&d.prefix) {
-            Some(prev) => Undo::Restore(*prev),
-            None => Undo::Delete(d.prefix),
-        });
-    }
-    if fail.is_none() {
-        for p in &delta.remove {
-            if let Err(e) = w.delete(p) {
-                fail = Some(format!("delete {p:?}: {e}"));
-                break;
-            }
-            undo.push(Undo::Restore(o[p]));
-        }
-    }
-    let Some(cause) = fail else { return Ok(delta) };
-    let mut rollback_failures = Vec::new();
-    while let Some(u) = undo.pop() {
-        let r = match &u {
-            Undo::Restore(d) => w.put(d).map_err(|e| format!("restore {:?}: {e}", d.prefix)),
-            Undo::Delete(p) => w.delete(p).map_err(|e| format!("delete {p:?}: {e}")),
-        };
-        if let Err(e) = r {
-            rollback_failures.push(e);
-        }
-    }
-    Err(ApplyError { cause, rollback_failures })
-}
-
 /// One kernel backend of a scope's bypass policy (sing-box `inbound_policy.go::bypassPolicyBackend`):
 /// `TC` (socket_assign), `cgroup`, `packet_rewrite`. `apply` replaces the backend's destination pass
-/// decisions with `policy` (sing-ebpf `Update*DestinationDecisions`, an in-place delta, see
-/// [`apply_in_place`]).
+/// decisions with `policy` (sing-ebpf `Update*DestinationDecisions`: `compileDestinationPassDecisions`
+/// then [`replace_dual_stack_cidr_policy`], an in-place delta per family map).
 pub trait PolicyBackend {
     fn name(&self) -> &str;
     fn apply(&mut self, policy: &[CidrDecision]) -> Result<(), String>;
@@ -607,39 +521,8 @@ pub fn decisions_for(prefixes: &[Prefix], action: Decision) -> Vec<CidrDecision>
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct FakeMap {
-        m: BTreeMap<Prefix, CidrDecision>,
-        fail_put: Option<Prefix>,
-        fail_delete: Option<Prefix>,
-        log: Vec<String>,
-    }
-    impl CidrMapWriter for FakeMap {
-        type Error = String;
-        fn put(&mut self, d: &CidrDecision) -> Result<(), String> {
-            if self.fail_put == Some(d.prefix) {
-                return Err("injected".into());
-            }
-            self.log.push(format!("put {:?}", d.prefix));
-            self.m.insert(d.prefix, *d);
-            Ok(())
-        }
-        fn delete(&mut self, p: &Prefix) -> Result<(), String> {
-            if self.fail_delete == Some(*p) {
-                return Err("injected".into());
-            }
-            self.log.push(format!("del {p:?}"));
-            self.m.remove(p);
-            Ok(())
-        }
-    }
     fn i(s: &str) -> CidrDecision {
         CidrDecision::new(Prefix::must(s), Decision::INTERCEPT)
-    }
-    fn load(m: &mut FakeMap, p: &[CidrDecision]) {
-        for d in p {
-            m.m.insert(d.prefix, *d);
-        }
     }
 
     #[test]
@@ -652,78 +535,6 @@ mod tests {
         assert_eq!(static_destination_prefixes(&[]), None);
         assert_eq!(static_destination_prefixes(&[RuleItem::SourceIpCidr(Prefix::must("10.0.0.0/8"))]), None);
         assert_eq!(static_destination_prefixes(&[RuleItem::IpCidr(Prefix::must("1.1.1.1/32")), RuleItem::Other]), None);
-    }
-
-    // TestStaticPacketRuleSetWithdrawal intent: a prefix withdrawn from the set is removed in place.
-    #[test]
-    fn static_packet_rule_set_withdrawal() {
-        let old = vec![i("10.0.0.0/8"), i("192.0.2.0/24")];
-        let new = vec![i("10.0.0.0/8")];
-        let mut m = FakeMap::default();
-        load(&mut m, &old);
-        let d = apply_in_place(&mut m, &old, &new).unwrap();
-        assert!(d.upsert.is_empty());
-        assert_eq!(d.remove, vec![Prefix::must("192.0.2.0/24")]);
-        assert_eq!(m.m.keys().copied().collect::<Vec<_>>(), vec![Prefix::must("10.0.0.0/8")]);
-    }
-
-    #[test]
-    fn unchanged_set_writes_nothing() {
-        let p = vec![i("10.0.0.0/8")];
-        let mut m = FakeMap::default();
-        load(&mut m, &p);
-        assert_eq!(apply_in_place(&mut m, &p, &p).unwrap(), CidrDelta::default());
-        assert!(m.log.is_empty());
-    }
-
-    #[test]
-    fn failure_rolls_back_lifo() {
-        let old = vec![i("10.0.0.0/8"), i("192.0.2.0/24")];
-        let new = vec![i("10.0.0.0/8"), i("198.51.100.0/24"), i("203.0.113.0/24")];
-        let mut m = FakeMap { fail_delete: Some(Prefix::must("192.0.2.0/24")), ..Default::default() };
-        load(&mut m, &old);
-        let before = m.m.clone();
-        let e = apply_in_place(&mut m, &old, &new).unwrap_err();
-        assert!(!e.inconsistent());
-        assert_eq!(m.m, before);
-        assert_eq!(m.log.len(), 4);
-        assert!(m.log[0].starts_with("put") && m.log[1].starts_with("put"));
-        assert!(m.log[2].starts_with("del") && m.log[2].contains("203.0.113.0"));
-        assert!(m.log[3].contains("198.51.100.0"));
-    }
-
-    #[test]
-    fn rollback_failure_marks_inconsistent() {
-        let old = vec![i("192.0.2.0/24")];
-        let new = vec![i("198.51.100.0/24")];
-        // put new ok, delete old fails, rollback delete-new ok -> consistent; make restore fail via fail_put on new? use action change.
-        let mut m = FakeMap { fail_delete: Some(Prefix::must("192.0.2.0/24")), ..Default::default() };
-        load(&mut m, &old);
-        m.fail_put = None;
-        let e = apply_in_place(&mut m, &old, &new).unwrap_err();
-        assert!(!e.inconsistent());
-        // Action change on existing prefix then failure: restore put fails -> inconsistent.
-        let old2 = vec![i("10.0.0.0/8"), i("192.0.2.0/24")];
-        let new2 = vec![CidrDecision::new(Prefix::must("10.0.0.0/8"), Decision::PASS)];
-        let mut m2 = FakeMap { fail_delete: Some(Prefix::must("192.0.2.0/24")), ..Default::default() };
-        load(&mut m2, &old2);
-        struct Flaky(FakeMap, usize);
-        impl CidrMapWriter for Flaky {
-            type Error = String;
-            fn put(&mut self, d: &CidrDecision) -> Result<(), String> {
-                self.1 += 1;
-                if self.1 > 1 {
-                    return Err("restore broke".into());
-                }
-                self.0.put(d)
-            }
-            fn delete(&mut self, p: &Prefix) -> Result<(), String> {
-                self.0.delete(p)
-            }
-        }
-        let mut f = Flaky(m2, 0);
-        let e = apply_in_place(&mut f, &old2, &new2).unwrap_err();
-        assert!(e.inconsistent());
     }
 
     fn snap(name: &str, behavior: &str, lines: &str) -> ProviderSnapshot {
@@ -1050,12 +861,14 @@ mod tests {
         fail_insert: Option<Prefix>,
         fail_delete: Option<Prefix>,
         max_seen: usize,
+        log: Vec<String>,
     }
     impl PrefixSetMap for FakeSet {
         fn capacity(&self) -> u32 {
             self.cap
         }
         fn insert(&mut self, p: &Prefix, no_exist: bool) -> std::result::Result<(), PrefixMapError> {
+            self.log.push(format!("ins {p}"));
             if self.fail_insert == Some(*p) {
                 return Err(PrefixMapError::Other(format!("insert {p} refused")));
             }
@@ -1070,6 +883,7 @@ mod tests {
             Ok(())
         }
         fn delete(&mut self, p: &Prefix) -> std::result::Result<(), PrefixMapError> {
+            self.log.push(format!("del {p}"));
             if self.fail_delete == Some(*p) {
                 return Err(PrefixMapError::Other(format!("delete {p} refused")));
             }
@@ -1085,6 +899,80 @@ mod tests {
     }
     fn fake(cap: u32, v: &[&str]) -> FakeSet {
         FakeSet { set: pfx(v).into_iter().collect(), cap, ..Default::default() }
+    }
+
+    // sing-box route/rule TestStaticPacketRuleSetWithdrawal intent, on the single map write path
+    // (sing-ebpf policy_runtime.go::replaceCIDRPolicyMapWithCapacity): a withdrawn prefix is removed in
+    // place and nothing else is written.
+    #[test]
+    fn static_packet_rule_set_withdrawal() {
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let next = pfx(&["10.0.0.0/8"]);
+        let mut m = fake(0, &["10.0.0.0/8", "192.0.2.0/24"]);
+        replace_cidr_policy_map_with_capacity(&mut m, &cur, &next, 0).unwrap();
+        assert_eq!(m.set, next.iter().copied().collect());
+        assert_eq!(m.log, vec!["del 192.0.2.0/24".to_string()]);
+    }
+
+    #[test]
+    fn unchanged_set_writes_nothing() {
+        let p = pfx(&["10.0.0.0/8"]);
+        let mut m = fake(0, &["10.0.0.0/8"]);
+        replace_cidr_policy_map_with_capacity(&mut m, &p, &p, 0).unwrap();
+        assert!(m.log.is_empty());
+    }
+
+    // sing-ebpf rollbackCIDRPolicyMap: a failed removal deletes the additions and the map is back at
+    // `current`.
+    #[test]
+    fn failure_rolls_back_to_current() {
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let next = pfx(&["10.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"]);
+        let mut m = fake(0, &["10.0.0.0/8", "192.0.2.0/24"]);
+        m.fail_delete = Some(Prefix::must("192.0.2.0/24"));
+        let before = m.set.clone();
+        let e = replace_cidr_policy_map_with_capacity(&mut m, &cur, &next, 0).unwrap_err();
+        assert!(!e.rollback_failed);
+        assert_eq!(m.set, before);
+        assert_eq!(
+            m.log,
+            [
+                "ins 198.51.100.0/24",
+                "ins 203.0.113.0/24",
+                "del 192.0.2.0/24",
+                "del 198.51.100.0/24",
+                "del 203.0.113.0/24"
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+    }
+
+    // a pre-deleted entry that cannot be put back leaves the map holding neither policy
+    #[test]
+    fn rollback_failure_marks_inconsistent() {
+        let cur = pfx(&["192.0.2.0/24"]);
+        let next = pfx(&["198.51.100.0/24"]);
+        let mut m = fake(0, &["192.0.2.0/24"]);
+        m.fail_delete = Some(cur[0]);
+        assert!(!replace_cidr_policy_map_with_capacity(&mut m, &cur, &next, 0).unwrap_err().rollback_failed);
+        struct NoInsert(FakeSet);
+        impl PrefixSetMap for NoInsert {
+            fn capacity(&self) -> u32 {
+                self.0.cap
+            }
+            fn insert(&mut self, _p: &Prefix, _n: bool) -> std::result::Result<(), PrefixMapError> {
+                Err(PrefixMapError::Other("E2BIG".into()))
+            }
+            fn delete(&mut self, p: &Prefix) -> std::result::Result<(), PrefixMapError> {
+                self.0.delete(p)
+            }
+        }
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let mut f = NoInsert(fake(2, &["10.0.0.0/8", "192.0.2.0/24"]));
+        let e = replace_cidr_policy_map_with_capacity(&mut f, &cur, &next, 2).unwrap_err();
+        assert!(e.rollback_failed, "{e}");
+        assert_eq!(e.message, "E2BIG\nE2BIG");
     }
 
     // sing-ebpf internal/core/policy_update_test.go::TestReplaceMACPolicyMapFullCapacitySwapAndRollback,
