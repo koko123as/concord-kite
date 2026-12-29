@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## r9-fix1（2026-12-29）
 
 ### 两进程（未发版）
 - 目标：运行时只剩两个常驻进程（参考 NetProxy-Magisk 的 netproxyd + sing-box）：`concordd`（面板接口、订阅调度、网络监听、统计、核心管理）和 concord 核心（代理和分流，同时加载、管理 eBPF 数据面）。去掉 kited 进程、`concordd ebpf run` 看守和 `concordd guard`；核心停止后只剩 concordd。
