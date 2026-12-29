@@ -10,8 +10,8 @@
 //! Modules: [`self_bypass`] (the full `SelfBypass`: map / storage lifecycle, cgroup hook
 //! selection and fallback, diagnostics), [`process_tracker`], [`selection`] (backend selection
 //! model), [`kernel`] (the `bpf(2)` traits), [`memory`] (in-memory kernel), [`procfs`] (real
-//! `/proc` and `SO_COOKIE`), [`direct`], [`cgroup_mark`], [`error`], [`asm`] (instruction builder)
-//! and [`programs`] (the hand-assembled cgroup programs).
+//! `/proc` and `SO_COOKIE`), [`direct`], [`cgroup_mark`] and [`error`]. The hand-assembled cgroup
+//! programs come from `core-ebpf-asm` ([`kernel::ProgramSpec::instructions`]), bpfel only.
 
 use std::collections::HashSet;
 use std::io;
@@ -245,9 +245,6 @@ impl SelfBypassMode {
         matches!(self, Self::CgroupSocket | Self::CgroupSocketAddr | Self::CgroupSocketAddrRelease | Self::DirectTgid)
     }
 }
-pub mod asm;
-#[cfg(test)]
-mod asm_parity_tests;
 pub mod bpf_permission;
 pub mod cgroup_attach;
 pub mod cgroup_mark;
@@ -266,9 +263,6 @@ pub mod process_tracker;
 #[cfg(test)]
 mod process_tracker_tests;
 pub mod procfs;
-pub mod programs;
-#[cfg(test)]
-mod programs_tests;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod real;
 pub mod selection;

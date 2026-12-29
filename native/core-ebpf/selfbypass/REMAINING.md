@@ -63,20 +63,11 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
 6. **契约差异（已定案，2026-12-30）**：socket 钩子按补丁 0001 定型（`created(RawSock, role)`，5 个角色
    Outbound / Listener / TransparentReply / Icmp；`Dns` 2026-12-30 删除，上游无此概念），`docs/engine-hooks.rs` 跟随补丁；0001 的 `register_socket`
    保留 token，监听 socket 关闭时 `released`。本 crate 的 `SocketRole` / `SelfBypassHook` 已与之一致。
-7. **与 `native/core-ebpf/asm`（feat/b1-bpf-programs，`core-ebpf-asm`）重复**：
-   - 重复点（确认，逐函数对照）：本 crate `asm.rs`（指令构造器 + `marshal`）≙ `core-ebpf-asm::insn`
-     （`Program::assemble` / `to_bytes`）；`programs.rs` 的 `self_bypass_{owner_check,storage_mark,create,release,
-     socket_addr}_instructions`、`socket_cookie_delete_instructions` ≙ `core_ebpf_asm::self_bypass::*`；
-     `process_tracker_{,release_,increment_stat_}instructions`、`process_tracker_policy_metadata` ≙
-     `core_ebpf_asm::process_tracker::*`；`real.rs` 内联的 kernel TGID 探测 ≙ `self_bypass::kernel_current_tgid_instructions`；
-     新加的 `cgroup_mark_probe_instructions`（供 `real::SysMarkProbe`）≙ `core_ebpf_asm::probes::cgroup_mark_probe_instructions`。
-     字节级交叉校验（scratch，未入库）结果见 b1f 交接报告。
-   - 差异：本 crate 额外支持大端编码（`ByteOrder::Big`），asm crate 只出小端（与定案“只出 bpfel”一致）；
-     asm crate 另有 map_count、netns 守卫、探测与 netd 占位程序。
-   - 统一方案（推断，集成时做，不在本分支改 asm crate）：以 `core-ebpf-asm` 为唯一指令来源；本 crate 加
-     `core-ebpf-asm` 路径依赖，删 `asm.rs` / `programs.rs`；`ProgramSpec::instructions()` 改为返回
-     `core_ebpf_asm::insn::Program`，`sys::load_program` 改收 `Program::to_bytes()` 的字节；`programs_tests.rs`
-     里上游迁移来的用例（`TestSelfBypassInstructions*`、`TestSelfBypassStorageInstructionsPublishAndShadow`、
-     `TestProcessTrackerInstructions*`、`TestProcessTrackerUIDUsesClassicNetworkByteOrder`、
-     `TestProcessTrackerReleaseInstructions`）中 asm crate 尚未覆盖的移到 asm crate，并登记 MIGRATION.md；
-     大端编码随之删除（只出 bpfel）。程序名统一取 `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`。
+7. **与 `native/core-ebpf/asm` 的统一（2026-12-30 完成，feat/asm-unify）**：`core-ebpf-asm` 是唯一指令来源；本 crate 的
+   `asm.rs` / `programs.rs` 与大端编码删除（只出 bpfel）；`ProgramSpec::instructions()` 返回 `core_ebpf_asm::insn::Program`，
+   `sys::load_program` 加载 `Program::to_bytes()`；`real.rs` 的 kernel TGID 探测改用
+   `self_bypass::kernel_current_tgid_instructions`，cgroup mark 探测改用 `probes::cgroup_mark_probe_instructions`，
+   `HaveProgramHelper` 探测（`call; r0 = N; exit`）用 asm crate 指令构造。`programs_tests.rs` 迁到
+   `asm/tests/selfbypass_programs.rs`，旧汇编器的字节录为 `asm/tests/golden/selfbypass_programs.txt` 逐字节比对；映射见
+   `native/concordd/tests/MIGRATION.md`。剩余：程序名统一取 `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`（第 2 项）；
+   metadata / stat 常量仍各有一份（有一致性单测 `kernel::program_spec_tests`），随第 5 项类型合并收口。

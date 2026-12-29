@@ -12,7 +12,8 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use crate::asm::{marshal, ByteOrder, Insn};
+use core_ebpf_asm::insn::Program;
+
 use crate::cgroup_attach::{CgroupOps, Fd};
 use crate::kernel::AttachType;
 
@@ -184,11 +185,16 @@ impl ProgFd {
     }
 }
 
-/// `BPF_PROG_LOAD` of hand-assembled instructions. A rejection is retried with a verifier log,
-/// which is appended to the error (cilium `VerifierError`).
-pub fn load_program(name: &str, program_type: u32, attach: Option<AttachType>, insns: &[Insn]) -> io::Result<ProgFd> {
-    let code = marshal(insns, if cfg!(target_endian = "big") { ByteOrder::Big } else { ByteOrder::Little })
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+/// `BPF_PROG_LOAD` of a hand-assembled program, as the little-endian (bpfel) image
+/// [`Program::to_bytes`] gives. A rejection is retried with a verifier log, which is appended to
+/// the error (cilium `VerifierError`).
+pub fn load_program(
+    name: &str,
+    program_type: u32,
+    attach: Option<AttachType>,
+    program: &Program,
+) -> io::Result<ProgFd> {
+    let code = program.to_bytes().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let license = b"GPL\0";
     let attempt = |log: Option<&mut Vec<u8>>| {
         let mut attr = Attr::new();
@@ -326,7 +332,7 @@ impl CgroupOps for SysCgroupOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asm::{self, R0};
+    use core_ebpf_asm::insn::exit;
 
     fn privileged() -> bool {
         std::env::var("KITE_EBPF_PRIV").as_deref() == Ok("1")
@@ -393,11 +399,10 @@ mod tests {
         })
         .unwrap();
 
-        let prog = crate::programs::self_bypass_create_instructions(map.fd(), std::process::id(), -1);
+        let prog = core_ebpf_asm::self_bypass::create_instructions(map.fd(), std::process::id(), None);
         load_program("sb_self_create", prog_type::CGROUP_SOCK, Some(AttachType::InetSockCreate), &prog).unwrap();
-        let bad = [asm::ret()]; // R0 not initialised: the verifier rejects it with a log.
+        let bad: Program = [exit()].into_iter().collect(); // R0 not initialised: the verifier rejects it with a log.
         let err = load_program("sb_bad", prog_type::CGROUP_SOCK, Some(AttachType::InetSockCreate), &bad).unwrap_err();
         assert!(err.to_string().contains("R0"), "{err}");
-        let _ = R0;
     }
 }
