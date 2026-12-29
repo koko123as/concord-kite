@@ -54,6 +54,8 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
   switch (a) {
     case 'diag':
       return s(60);
+    case 'ebpf_probe':
+      return s(15);
     case 'update':
       return q.op === 'module' || q.op === 'core' ? s(180) : s(30);
     case 'profile_add':
@@ -233,6 +235,34 @@ export interface WifiDirectStatus {
   last: string;
   lastAt: number;
 }
+/** One line of the eBPF capability diagnosis (a=ebpf_probe, concordd ebpfprobe.rs). */
+export interface EbpfProbeItem {
+  key: string;
+  title: string;
+  ok: boolean;
+  required: boolean;
+  detail: string;
+  /** what to do; empty when ok */
+  advice: string;
+}
+
+/** a=ebpf_probe: `concordd ebpf probe --json` (also run/ebpf.probe.json). */
+export interface EbpfProbe {
+  tc: boolean;
+  lpm_v4: boolean;
+  lpm_v6: boolean;
+  cgroup_sock: boolean;
+  btf: boolean;
+  kernel: string;
+  ok: boolean;
+  /** every missing required capability or conflict, in Chinese */
+  reasons: string[];
+  conclusion: string;
+  warnings: string[];
+  plane: string;
+  items: EbpfProbeItem[];
+}
+
 export interface CnDirectStatus {
   /** settings.ini EBPF_DIRECT_CN at that generation was not 0 */
   enabled: boolean;

@@ -169,6 +169,26 @@ the per-app selection keeps out of the proxy anyway are left out of the file (ex
 (present only when there are any). The uids are resolved again at every generation (start,
 apply, reload), so a reinstalled app or a new clone / work profile is picked up then.
 
+## Capability probe
+
+`Ebpf::probe(&cfg)` returns the checks of the old `kited probe` plus raw kernel capability checks
+that need no embedded eBPF object (`caps.rs`, all non-critical in the probe itself): `tc_prog`
+(a BPF_PROG_TYPE_SCHED_CLS program loads), `lpm_v4` / `lpm_v6` (an LPM trie with
+BPF_F_NO_PREALLOC, one update + delete, inside a 1-slot ARRAY_OF_MAPS, as the direct tables),
+`btf` (BPF_BTF_LOAD; the detail says whether /sys/kernel/btf/vmlinux exists) and `cgroup_sock`
+(cgroup v2 mounted, connect4 / connect6 / sendmsg4 / sock_create programs load; as root also
+attached to and detached from a throw-away child cgroup). Without an embedded object (concordd)
+`bpf_load` is replaced by a non-critical `bpf_object` line.
+
+concordd: `concordd ebpf probe [--json]` and the panel API `a=ebpf_probe` answer
+`{tc, lpm_v4, lpm_v6, cgroup_sock, btf, kernel, ok, reasons[], plane, conclusion, warnings[], items[], checks[], at}`
+and save it to `run/ebpf.probe.json` (the fake IPv6 status reads `dummy_link` from `checks`).
+Required: root, tc (classifier + clsact on lo), LPM v4 and v6, no tc priority / fwmark conflict,
+and `cgroup_sock` only with `EBPF_LOCAL_PLANE=cgroup`. `concordd service start` runs the probe
+(as root, while the core is not running) before it starts the core; a missing required
+capability stops the start with the reason in service.log and run/last_error. Nothing switches to
+another plane on its own.
+
 ## Rust API
 
 ```rust

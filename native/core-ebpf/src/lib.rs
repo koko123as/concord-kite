@@ -18,6 +18,7 @@
 
 mod api;
 mod args;
+mod caps;
 mod cidr;
 mod cnx;
 mod config;

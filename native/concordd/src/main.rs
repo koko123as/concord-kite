@@ -26,6 +26,7 @@ mod cngate;
 mod cnx;
 mod corebin;
 mod ebpf;
+mod ebpfprobe;
 mod exitip;
 mod fake6;
 mod fetch;

@@ -623,6 +623,36 @@ esac
     a.post(&mut c, "update-module", &q("a=update&op=module"), "");
     a.post(&mut c, "core-restart", &q("a=core&op=restart"), "");
     a.post(&mut c, "diag", &q("a=diag"), "");
+    if daemon {
+        // eBPF capability diagnosis (a=ebpf_probe): `concordd ebpf probe --json` relayed as it is
+        // (GET and POST, no state lock); a probe that does not answer JSON is a 500 with its stderr
+        let probe = |method: &str| {
+            run(Command::new("curl")
+                .args(["-s", "-w", "\n%{http_code}", "-X", method, "-H", &format!("X-Token: {TOK}")])
+                .arg(format!("http://127.0.0.1:{port}{}", q("a=ebpf_probe"))))
+            .out
+        };
+        write(&calls, "");
+        let r = probe("GET");
+        c.check(
+            r.ends_with("\n200")
+                && r.contains("\"tc\":true")
+                && r.contains("\"reasons\":[]")
+                && r.contains("\"cgroup_sock\":false"),
+            "ebpf_probe: the probe's JSON",
+            format!("ebpf_probe: {r}"),
+        );
+        c.has(&calls, "ebpf probe --json caller=.*api:ebpf_probe", "ebpf_probe: runs concordd ebpf probe --json");
+        c.check(probe("POST").ends_with("\n200"), "ebpf_probe: POST too", "ebpf_probe: POST refused");
+        write(t.join("probe.fail"), "");
+        let r = probe("GET");
+        c.check(
+            r.ends_with("\n500") && r.contains("eBPF 诊断失败") && r.contains("probe crashed"),
+            "ebpf_probe: a failing probe is an error with its reason",
+            format!("ebpf_probe failing: {r}"),
+        );
+        rm(t.join("probe.fail"));
+    }
 
     // static panel files (same server)
     let base = format!("http://127.0.0.1:{port}");

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, getText, post, postText, setToken, type CnDirectStatus, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
+import { getJson, getText, post, postText, setToken, type CnDirectStatus, type EbpfProbe, type UpdateCheck, type WifiDirectStatus, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -40,6 +40,7 @@ export function Tools() {
       </Section>
       <Section title="其他">
         <ListItem icon="activity" title="诊断" chevron onClick={() => go('tools', 'diag')} />
+        <ListItem icon="shield" title="eBPF 诊断" chevron onClick={() => go('tools', 'ebpf')} />
         <ListItem icon="terminal" title="模块日志" chevron onClick={() => go('tools', 'modlogs')} />
         <ListItem icon="info" title="关于" value={st?.version?.replace(/^v[\d.]+\+\d+-/, '') || ''} chevron onClick={() => go('tools', 'about')} />
         <ListItem icon="logout" title="退出登录" onClick={logout} />
@@ -453,6 +454,65 @@ function DiagPage() {
   );
 }
 
+// ---------------------------------------------------------------- eBPF capability diagnosis
+function EbpfProbePage() {
+  const [r, setR] = useState<EbpfProbe | null>(null);
+  const [err, setErr] = useState('');
+  const running = usePending().includes('正在检测 eBPF');
+  const probe = async () => {
+    setErr('');
+    const v = await runOr('正在检测 eBPF', () => getJson<EbpfProbe>('ebpf_probe'));
+    if (v.ok) setR(v.value);
+    else setErr(v.error);
+  };
+  useEffect(() => {
+    probe();
+  }, []);
+  return (
+    <Page title="eBPF 诊断" sub actions={[{ icon: 'sync', label: '重新检测', onClick: () => !running && probe() }]}>
+      <Section footer="检查这台设备的内核能否运行 eBPF 数据面（TC 接管、直连表、cgroup 钩子、BTF）。只检查内核能力，实际接管以核心启动日志为准；缺少必要能力时模块不会启动，也不会自动换用其他接管方式。">
+        {running && !r && <ListItem title="正在检测…" trailing={<Spinner size={22} />} />}
+        {r && <ListItem icon={r.ok ? 'check' : 'close'} title={r.conclusion} subtitle={r.kernel ? `内核 ${r.kernel} · 本机接管方式 ${r.plane}` : undefined} />}
+      </Section>
+      {err && !running && (
+        <div class="op-error gap-top" role="alert">
+          <span>eBPF 诊断失败：{err}</span>
+          <button class="op-retry" onClick={probe}>
+            重试
+          </button>
+        </div>
+      )}
+      {r && r.reasons.length > 0 && (
+        <Section title="原因" icon="info">
+          {r.reasons.map((x) => (
+            <ListItem key={x} class="no-lead" title={x} />
+          ))}
+        </Section>
+      )}
+      {r && (
+        <Section title="检查项" icon="activity">
+          {r.items.map((i) => (
+            <ListItem
+              key={i.key}
+              class="no-lead"
+              title={i.title}
+              value={i.ok ? '通过' : i.required ? '缺少（必要）' : '不可用'}
+              subtitle={i.ok ? i.detail : `${i.detail}；建议：${i.advice}`}
+            />
+          ))}
+        </Section>
+      )}
+      {r && r.warnings.length > 0 && (
+        <Section title="注意事项">
+          {r.warnings.map((x) => (
+            <ListItem key={x} class="no-lead" title={x} />
+          ))}
+        </Section>
+      )}
+    </Page>
+  );
+}
+
 function ModuleLogsPage() {
   const [f, setF] = useState<'service' | 'core' | 'web'>('service');
   const [text, setText] = useState<string | null>(null);
@@ -539,6 +599,8 @@ export function ToolPage(props: { page: string; arg: string }) {
       return <ThemePage />;
     case 'diag':
       return <DiagPage />;
+    case 'ebpf':
+      return <EbpfProbePage />;
     case 'modlogs':
       return <ModuleLogsPage />;
     case 'about':

@@ -375,6 +375,16 @@ fn api_service(args: &[String]) -> i32 {
 /// tests/api.rs: `concordd ebpf`
 fn api_ebpf(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("ebpf {} caller={}", star(args), env("CONCORD_CALLER")));
+    // `concordd ebpf probe --json` (a=ebpf_probe): a capable kernel, or a failing probe
+    if arg(args, 0) == "probe" {
+        if rec_file("probe.fail").exists() {
+            eprintln!("probe crashed");
+            return 1;
+        }
+        println!(
+            "{{\"tc\":true,\"lpm_v4\":true,\"lpm_v6\":true,\"cgroup_sock\":false,\"btf\":true,\"kernel\":\"5.15.148 aarch64\",\"ok\":true,\"reasons\":[],\"conclusion\":\"eBPF 能力预检通过，但有注意事项\",\"checks\":[]}}"
+        );
+    }
     0
 }
 

@@ -268,6 +268,7 @@ fn api(p: &Paths, req: &Request) -> R {
         "resources" => Ok(json("200 OK", resources(p))),
         "diag" => diag(&c),
         "exitip" => exitip(&c),
+        "ebpf_probe" => ebpf_probe(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
     }
 }
@@ -1176,6 +1177,29 @@ fn diag(c: &Ctx) -> R {
         s.pop();
     }
     Ok(text(s))
+}
+
+/// eBPF capability diagnosis (`concordd ebpf probe --json`, ebpfprobe.rs): `{tc, lpm_v4, lpm_v6,
+/// cgroup_sock, btf, kernel, ok, reasons[], conclusion, warnings[], items[], checks[], at}`. A read
+/// (no state lock, GET or POST); run in a child with a cap, one at a time. `ok:false` is a normal
+/// answer (200): the reasons are the content.
+fn ebpf_probe(c: &Ctx) -> R {
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_g) = PROBE.try_lock() else {
+        return Err(fail("eBPF 诊断正在进行，请稍后再试", "409 Conflict"));
+    };
+    let o = run_ebpf(c.p, &["probe", "--json"], false, Limit::Quick);
+    if o.timed_out {
+        return Err(timeout("eBPF 诊断", Limit::Quick));
+    }
+    match crate::json::parse(o.stdout.trim()) {
+        Ok(v) if v.get("ok").is_some() => Ok(json("200 OK", crate::json::compact(&v))),
+        _ => {
+            let why = o.stderr.trim();
+            let d = if why.is_empty() { format!("退出码 {}", o.code) } else { why.to_string() };
+            Err(fail_d("eBPF 诊断失败", &d, "500 Internal Server Error"))
+        }
+    }
 }
 
 #[cfg(test)]

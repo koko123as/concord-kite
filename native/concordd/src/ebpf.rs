@@ -40,7 +40,7 @@ use crate::json::{self, Map, Value};
 use crate::settings::{self, Ini, FAKE6_DOC, FAKE6_ULA};
 use crate::util::{alive, cat, local_time, read_text, Paths};
 
-const USAGE: &str = "usage: concordd ebpf status|diag";
+const USAGE: &str = "usage: concordd ebpf status|diag|probe [--json]";
 const RULES_USAGE: &str = "usage: concordd service rules up|down";
 pub(crate) const IPT: &str = "iptables -w 64";
 pub(crate) const IP6T: &str = "ip6tables -w 64";
@@ -458,6 +458,39 @@ impl Eb {
             m.insert("uids", Value::Arr(Vec::new()));
         }
         Value::Obj(m)
+    }
+
+    /// EBPF_LOCAL_PLANE (tc, the default, or cgroup): how the phone's own traffic is taken
+    pub fn local_plane(&self) -> String {
+        self.d("EBPF_LOCAL_PLANE", "tc")
+    }
+
+    /// The configuration `Ebpf::probe` checks against (ebpfprobe.rs): the core section's port,
+    /// marks, table, rule preference, tc priority, IPv6 / fake IPv6, hotspot interfaces and
+    /// directories, without the per-app selection (the probe checks no uid) and without writing
+    /// the uid file.
+    pub fn probe_config(&self) -> concord_core_ebpf::Config {
+        let u32of = |s: &str| u32::try_from(shnum(s)).unwrap_or(0);
+        let v6 = self.on("IPV6_TPROXY");
+        concord_core_ebpf::Config {
+            enable: true,
+            port: u16::try_from(shnum(&self.tproxy_port)).ok(),
+            mark: u32of(&self.routing_mark),
+            steer_mark: u32of(&self.steer_mark),
+            table: u32of(&self.ebpf_table),
+            rule_pref: u32of(&self.ebpf_pref),
+            tc_prio: u16::try_from(shnum(&self.tc_prio)).unwrap_or(1),
+            v6,
+            fake6: if v6 && self.on("IPV6_FAKE") { self.fake6.parse().ok() } else { None },
+            shared_ifaces: if self.on("PROXY_HOTSPOT") {
+                self.hotspot_ifaces.split_whitespace().map(str::to_string).collect()
+            } else {
+                Vec::new()
+            },
+            run_dir: Some(self.krun()),
+            pin_dir: self.p.kited_pin.clone(),
+            ..concord_core_ebpf::Config::default()
+        }
     }
 
     // ------------------------------------------------------------------ uids
@@ -1013,6 +1046,7 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             print(&e.diag_text());
             0
         }
+        "probe" => crate::ebpfprobe::main(p, &args[1..]),
         _ => {
             println!("{USAGE}");
             1
