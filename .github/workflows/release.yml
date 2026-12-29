@@ -160,7 +160,7 @@ jobs:
         run: cargo +stable build --release -j1
 
       # core-ebpf-progs (sing-ebpf native/*.bpf.c in aya-ebpf): every object the loader takes,
-      # the 16 cgroup.bpf.c variants (one per combination of the four switches) and tc_storage,
+      # the 16 cgroup.bpf.c variants (cgroup_program.go::cgroupObjectVariants names) and tc_storage,
       # into one directory for the full-build ABI table check below
       - name: BPF objects (ebpf-progs, all variants)
         working-directory: native/core-ebpf/ebpf-progs
@@ -177,10 +177,10 @@ jobs:
           cp "$rel/tc" "$out/tc_storage.o"
           for i in $(seq 0 15); do
             f=() n=cgroup
-            (( i & 1 )) && f+=(cg-direct-tgid) n+=_direct_tgid
-            (( i & 2 )) && f+=(cg-mark-bypass) n+=_mark_bypass
+            (( i & 1 )) && f+=(cg-direct-tgid) n+=_tgid
+            (( i & 2 )) && f+=(cg-mark-bypass) n+=_mark
             (( i & 4 )) && f+=(cg-sk-storage) n+=_storage
-            (( i & 8 )) && f+=(cg-coarse-time) n+=_coarse_time
+            (( i & 8 )) && f+=(cg-coarse-time) n+=_coarse
             build --bin cgroup --features "$(IFS=,; echo "${f[*]}")"
             cp "$rel/cgroup" "$out/$n.o"
           done
