@@ -1,0 +1,16 @@
+[package]
+name = "core-ebpf-maps"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf raw BPF map operations: per-element syscalls, batch update/delete and the resumable batch scan with per-key fallback (sing-ebpf internal/core/map.go)"
+publish = false
+
+[lib]
+name = "core_ebpf_maps"
+path = "src/lib.rs"
+
+# Raw bpf(2) only: no eBPF object, no nightly. The TC / shared-network / cgroup runtimes (B1b, B1c)
+# write and sweep their maps through this crate; the privileged tests create throwaway maps.
+[dependencies]
+libc = "0.2"

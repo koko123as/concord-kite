@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 # storage_btf_blob: the shared BTF writer.
 core-ebpf-loader = { path = "../loader" }
+# kernel_compat: the process-wide LPM trie gate (kernel_compat.go::checkLPMTriePolicyCompatibility).
+core-ebpf-probe = { path = "../probe" }
 libc = "0.2"
 
 [dev-dependencies]
