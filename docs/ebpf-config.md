@@ -47,7 +47,9 @@ listeners:
   固定名让面板、诊断与 `IN-NAME` 映射稳定）。
 - `listen` / `port` / `ports` 出现即报错 `ebpf listener does not take listen/port`：内部监听像
   sing-box 一样由内核挑端口（`internalListenerSet.start`：第一个监听挑端口，其余复用）。concord
-  listener 的通用键 `rule` / `proxy` 按 concord 原样处理（核心差异），concordd 不写。
+  listener 的通用键 `rule` / `proxy` 按 NetProxy 不带（定案，2026-12-30）：ebpf 监听器的入站连接
+  只走全局规则，补丁传给工厂的这两项恒为 `None`；concordd 不写，配置里出现时按未知字段拒绝
+  （`unknown field rule in ebpf listener` / `unknown field proxy in ebpf listener`）。
 - 订阅自带的 `listeners:` 整段丢弃（gen 现有 `DROP` 行为不变），其中自然包括订阅里的
   `type: ebpf`；订阅里的顶层 `ebpf:` 也丢弃。生成配置只有 concordd 写的两项 listener：
   `concord-probe`（http，面板出口地址）与 `kite-ebpf`。

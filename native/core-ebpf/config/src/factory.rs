@@ -18,7 +18,9 @@ use crate::options::decode;
 use crate::prefix::Prefix;
 use crate::{Error, Result};
 
-/// The keys concord itself reads from every listener map before handing it to a factory.
+/// The keys concord itself reads from every listener map before handing it to a factory. The
+/// generic listener keys `rule` / `proxy` are not among them: the ebpf listener does not carry them
+/// (NetProxy, docs/ebpf-config.md §2), so they reach `decode` and are refused as unknown fields.
 const LISTENER_META_KEYS: &[&str] = &["name", "type"];
 
 /// What the factory reads besides the listener map (docs/engine-hooks.rs ① `ParseEnv`).
@@ -135,6 +137,21 @@ mod tests {
         );
         let raw = map(serde_json::json!({"name": "kite-ebpf", "type": "ebpf", "bogus": 1}));
         assert_eq!(parse_listener("kite-ebpf", &raw, &env(&[])).unwrap_err().0, "unknown field bogus in ebpf listener");
+    }
+
+    #[test]
+    fn generic_rule_and_proxy_keys_are_refused() {
+        // docs/ebpf-config.md §2 (decided 2026-12-30): like NetProxy, the ebpf listener carries no
+        // concord listener `rule` / `proxy`; the patch hands the factory None for both, and the keys
+        // are refused as unknown fields.
+        for key in ["rule", "proxy"] {
+            let mut raw = map(serde_json::json!({"name": "kite-ebpf", "type": "ebpf"}));
+            raw.insert(key.to_string(), serde_json::json!("x"));
+            assert_eq!(
+                parse_listener("kite-ebpf", &raw, &env(&[])).unwrap_err().0,
+                format!("unknown field {key} in ebpf listener")
+            );
+        }
     }
 
     #[test]
