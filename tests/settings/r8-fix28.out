@@ -225,7 +225,7 @@ EBPF_SHARED_ENABLED=1
 
 # [shared.interface] tethering interfaces, exact names (no wildcard; never lo or your Wi-Fi
 # uplink wlan0; was HOTSPOT_IFACES; android.json wlan2)
-EBPF_SHARED_INTERFACE="wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan wlan9"
+EBPF_SHARED_INTERFACE="wlan9 wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan"
 
 # [shared.allow_default_upstream_interface] 1 = allow an interface that is also the default uplink
 EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0

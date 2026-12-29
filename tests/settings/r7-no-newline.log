@@ -7,7 +7,7 @@ EBPF_SHARED_DNS_MODE=off (from DNS_HIJACK="0")
 EBPF_LOCAL_IPV6=0 (IPV6_TPROXY unset, its default 0)
 EBPF_SHARED_IPV6=0 (IPV6_TPROXY unset, its default 0)
 EBPF_SHARED_ENABLED=1 (PROXY_HOTSPOT unset, its default 1)
-INFO: HOTSPOT_IFACES "ap+ swlan+ rndis+ ncm+ bt-pan": wildcards expanded to exact names "wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan" (the eBPF inbound takes exact names only)
+INFO: HOTSPOT_IFACES 的通配（ap+ swlan+ rndis+ ncm+ bt-pan）已展开为 wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan
 EBPF_SHARED_INTERFACE=wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan (HOTSPOT_IFACES unset, its default ap+ swlan+ rndis+ ncm+ bt-pan)
 EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset, its default 0)
 EBPF_SHARED_BYPASS_CN=0 (EBPF_DIRECT_CN unset, its default 0)

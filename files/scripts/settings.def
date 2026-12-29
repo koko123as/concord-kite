@@ -14,10 +14,11 @@
 #!          | portranges (START:END) | macs (48-bit MAC addresses) | ints (non-negative integers);
 #!          lists are space separated
 #!   packages: `包名` (every Android user) or `用户ID:包名` (one user, e.g. 10:com.a), space separated
-#!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF helper rules)
+#!   flags: edit (panel can change it) ro (panel shows it) dp (schema 5: re-apply the eBPF helper
+#!          rules; no key has it since schema 6, there are no helper rules)
 #!          regen (re-generate and apply the profile: every key the core's ebpf: section is made
 #!          from has it, so the core reloads its data plane) upd (re-plan auto updates)
-#!          restart (restart)
+#!          restart (restart; no key has it since schema 6)
 @schema 6
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
@@ -47,9 +48,9 @@ SUB_DNS | bool | edit,regen | 0
 
 # Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
 # proxy = only PROXY_PACKAGES go through the proxy. Space separated: 包名 (every Android user) or 用户ID:包名 (that user only, e.g. 10:com.example.app for user 10).
-APP_MODE | enum:bypass/proxy | edit,dp,regen | "bypass"
-BYPASS_PACKAGES | packages | edit,dp,regen | ""
-PROXY_PACKAGES | packages | edit,dp,regen | ""
+APP_MODE | enum:bypass/proxy | edit,regen | "bypass"
+BYPASS_PACKAGES | packages | edit,regen | ""
+PROXY_PACKAGES | packages | edit,regen | ""
 # [root_policy] Root (UID 0 on this phone only): default = left to the per-app selection; include =
 # always through the proxy; exclude = always direct (NetProxy root_policy). Not applied when only the
 # shared path is on. With include and EBPF_LOCAL_INCLUDE_ANDROID_USER set, that list must name user 0.
@@ -86,7 +87,7 @@ EBPF_STEER_MARK | hex | ro | 0x10000000
 EBPF_ROUTE_TABLE | int:1:2147483647 | ro | 2026
 EBPF_RULE_PREF | int:1:32765 | ro | 7990
 # Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
-DNS_UPSTREAMS | ipv4list | edit,dp,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
+DNS_UPSTREAMS | ipv4list | edit,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
 
 # experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
 # interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
@@ -94,12 +95,12 @@ DNS_UPSTREAMS | ipv4list | edit,dp,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
 # without it fake IPv6 stays off (reported in the panel). IPv6 the core would not get fails fast
 # and apps fall back to IPv4.
-IPV6_FAKE | bool | edit,dp,regen | 0
+IPV6_FAKE | bool | edit,regen | 0
 # Which fake IPv6 address concord6 gets, and so whether dual-stack sites use IPv4 or IPv6:
 #   ipv4 = fd00:c0c0::1 (a ULA): by RFC 6724 a ULA source loses to IPv4 for a global destination,
 #          so sites with both IPv4 and IPv6 use IPv4; IPv6-only sites still use the fake IPv6
 #   ipv6 = 2001:db8:c0c0::1 (documentation prefix, looks global): apps prefer IPv6 (r8-fix30)
-FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp,regen | "ipv4"
+FAKE6_PREFER | enum:ipv4/ipv6 | edit,regen | "ipv4"
 # advanced: your own fake IPv6 address instead of the one FAKE6_PREFER picks (empty = FAKE6_PREFER).
 # Must be a ULA (fc00::/7), in 2001:db8::/32 or another non-global address; ::, ::1, link-local,
 # multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).

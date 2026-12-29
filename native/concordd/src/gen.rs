@@ -981,6 +981,9 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     }
 
     // ------------------------------------------------------------ generate
+    // the profile's own mode (subscription / override script; build() keeps it): the default mode
+    // when none was chosen in the panel (mode.rs)
+    let prof_mode = crate::mode::norm(base_v.get("mode").and_then(Value::as_str).unwrap_or(""));
     let ipv6 = opt_get(lay, "IPV6") == "1" || setting(&ini, "IPV6_TPROXY", "0") == "1";
     let sniff = opt_get(lay, "SNIFFER");
     let hm = util::digits(&setting(&ini, "HEALTH_MIN_INTERVAL", "1800"));
@@ -1003,7 +1006,7 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         secret: util::token(lay),
         direct_cn: crate::cngate::CnMode::parse(&setting(&ini, "EBPF_DIRECT_CN", "0")),
         // settings.ini (ports, marks, IPv6, hotspot) and the per-app selection (apps)
-        ebpf: eb_from_settings(lay, &ini, mode),
+        ebpf: eb_from_settings(lay, &ini, &prof_mode)?,
         cnx: crate::cnx::Ctx::from_device(lay, &crate::apps::Sel::from_ini(&ini)),
     };
     let rules_file = if cur.is_empty() { lay.ovr.join("rules") } else { lay.profile_file(&cur, "rules") };
@@ -1118,26 +1121,15 @@ fn flag(ini: &Ini, k: &str, d: &str) -> bool {
     setting(ini, k, d) == "1"
 }
 
-fn words(ini: &Ini, k: &str) -> Vec<String> {
-    setting(ini, k, "").split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
-
-/// EbSpec from settings.ini EBPF_* / ROOT_POLICY / APP_MODE (docs/ebpf-config.md §12); the
-/// per-app lists resolved by apps.rs::pkg_uids (entries not installed: a WARN line)
+/// EbSpec from settings.ini EBPF_* / ROOT_POLICY / APP_MODE / IPV6_FAKE (docs/ebpf-config.md §12;
+/// keys missing from settings.ini take settings.def's fresh-install defaults). The per-app lists are
+/// resolved by apps.rs::pkg_uids (entries not installed: a WARN line), only when the local path is
+/// on (NetProxy: only shared → no uid lookup).
 fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
-    let sel = crate::apps::Sel::from_ini(ini);
-    let list = if sel.proxy_mode { &sel.proxy } else { &sel.bypass };
-    let (got, missing) = crate::apps::pkg_uids(lay, list);
-    if !missing.is_empty() {
-        warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
-    }
-    let mut uids: Vec<u32> = got.iter().filter_map(|u| u.parse().ok()).collect();
-    uids.sort_unstable();
-    uids.dedup();
-    // keys missing from settings.ini fall back to settings.def's fresh-install defaults
     let def = |k: &str| crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default();
     let sv = |k: &str| setting(ini, k, &def(k));
     let fl = |k: &str| sv(k) == "1";
+    let ws = |k: &str| -> Vec<String> { sv(k).split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect() };
     let path = |pre: &str| EbPath {
         enabled: fl(&format!("{pre}_ENABLED")),
         data_plane: sv(&format!("{pre}_DATA_PLANE")),
@@ -1145,36 +1137,65 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
         ipv6: fl(&format!("{pre}_IPV6")),
         bypass_private: fl(&format!("{pre}_BYPASS_PRIVATE_ADDRESS")),
         bypass_cn: fl(&format!("{pre}_BYPASS_CN")),
-        bypass_rule_set: words(ini, &format!("{pre}_BYPASS_RULE_SET")),
-        interface: words(ini, &format!("{pre}_INTERFACE")),
+        bypass_rule_set: ws(&format!("{pre}_BYPASS_RULE_SET")),
+        bypass_exclude: ws(&format!("{pre}_BYPASS_EXCLUDE")),
+        bypass_port: ws(&format!("{pre}_BYPASS_PORT")).iter().filter_map(|p| p.parse().ok()).collect(),
+        bypass_port_range: ws(&format!("{pre}_BYPASS_PORT_RANGE")),
+        interface: ws(&format!("{pre}_INTERFACE")),
+        cgroup_path: sv(&format!("{pre}_CGROUP_PATH")),
+        netns_filter: fl(&format!("{pre}_NETNS_FILTER")),
+        bypass_mark: ws(&format!("{pre}_BYPASS_MARK"))
+            .iter()
+            .filter_map(|w| {
+                let (m, k) = w.split_once('/')?;
+                Some((hex_or_dec(m)?, hex_or_dec(k)?))
+            })
+            .collect(),
+        allow_default_upstream_interface: fl(&format!("{pre}_ALLOW_DEFAULT_UPSTREAM_INTERFACE")),
+        include_source_cidr: ws(&format!("{pre}_INCLUDE_SOURCE_CIDR")),
+        exclude_source_cidr: ws(&format!("{pre}_EXCLUDE_SOURCE_CIDR")),
+        include_mac_address: ws(&format!("{pre}_INCLUDE_MAC_ADDRESS")),
+        exclude_mac_address: ws(&format!("{pre}_EXCLUDE_MAC_ADDRESS")),
     };
-    let mut network = words(ini, "EBPF_NETWORK");
-    if network.is_empty() {
-        network = vec!["tcp".into(), "udp".into()];
+    let local = path("EBPF_LOCAL");
+    let sel = crate::apps::Sel::from_ini(ini);
+    let list = if sel.proxy_mode { &sel.proxy } else { &sel.bypass };
+    let mut uids: Vec<u32> = Vec::new();
+    if local.enabled {
+        let (got, missing) = crate::apps::pkg_uids(lay, list);
+        if !missing.is_empty() {
+            warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
+        }
+        uids = got.iter().filter_map(|u| u.parse().ok()).collect();
+        uids.sort_unstable();
+        uids.dedup();
     }
-    let shared = path("EBPF_SHARED");
     EbSpec {
-        network,
-        udp_timeout: num_of(&setting(ini, "EBPF_UDP_TIMEOUT", "300")),
-        tc_priority: num_of(&setting(ini, "EBPF_TC_PRIORITY", "1")),
-        routing_mark: routing_mark(&setting(ini, "ROUTING_MARK", "0x2000000")) as u64,
-        local: path("EBPF_LOCAL"),
-        shared,
+        network: ws("EBPF_NETWORK"),
+        udp_timeout: num_of(&sv("EBPF_UDP_TIMEOUT")),
+        udp_fragment: fl("EBPF_UDP_FRAGMENT"),
+        tc_priority: num_of(&sv("EBPF_TC_PRIORITY")),
+        fakeip_icmp: sv("EBPF_FAKEIP_ICMP"),
+        routing_mark: hex_or_dec(&sv("ROUTING_MARK")).unwrap_or(0x2000000),
+        local,
+        shared: path("EBPF_SHARED"),
         whitelist: sel.proxy_mode,
+        app_list: !list.is_empty(),
         uids,
-        include_android_user: words(ini, "EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
-        root_policy: setting(ini, "ROOT_POLICY", "default"),
-        direct: saved_direct(&lay.run),
+        include_android_user: ws("EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
+        root_policy: sv("ROOT_POLICY"),
+        fake6: (fl("IPV6_FAKE")).then(|| crate::settings::fake6_configured(ini)),
+        direct: false,
     }
 }
 
-/// The actual outbound mode as concordd saved it: run/wifi_direct.json says the core was put in
-/// `direct` (Wi-Fi auto direct, wifidirect.rs::State) and nobody chose another mode since.
-/// TODO(B3): a `direct` chosen by hand over the controller is not saved anywhere yet, so it
-/// reads false here (generation does not ask the live core).
-fn saved_direct(run: &Path) -> bool {
-    let st = crate::wifidirect::State::load(&run.join(crate::wifidirect::STATE_FILE));
-    st.active && !st.manual
+/// a mark as settings.def writes it: 0x.. hex, else decimal (32 bits)
+fn hex_or_dec(s: &str) -> Option<u32> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 /// kite-cn ipcidr body: run/kited/cn4.txt + cn6.txt (written from Country.mmdb when missing);
@@ -1203,15 +1224,15 @@ pub fn merge_cidr_lists(parts: &[String]) -> String {
     if out.is_empty() { String::new() } else { out.join("\n") + "\n" }
 }
 
-/// p.ebpf: the kite-ebpf listener (Null, with a WARN, when the settings cannot be projected)
-fn eb_from_settings(lay: &Layout, ini: &Ini, _mode: &str) -> Value {
-    match ebpf_listener(&eb_spec(lay, ini)) {
-        Ok(v) => v,
-        Err(e) => {
-            warn(&format!("WARN: eBPF 监听器未生成：{e}"));
-            Value::Null
-        }
-    }
+/// p.ebpf: the kite-ebpf listener. A setting it cannot project (Root policy / include-android-user
+/// conflicts, fake IPv6 without local IPv6) fails the generation: the core keeps its last profile
+/// and the message is the ERROR line (docs/settings-schema-6.md §2.1, §4).
+/// `profile_mode`: the profile's own mode; with the panel's saved mode and the Wi-Fi policy it gives
+/// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
+fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
+    let mut s = eb_spec(lay, ini);
+    s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
+    ebpf_listener(&s)
 }
 
 /// The generated profile again with no process rule covered by uid exclusion
@@ -1265,7 +1286,8 @@ pub fn main(lay: &Layout, args: &[String]) -> i32 {
 }
 
 
-/// One eBPF path's saved preferences (settings.ini EBPF_LOCAL_* / EBPF_SHARED_*, docs/ebpf-config.md §12)
+/// One eBPF path's saved preferences (settings.ini EBPF_LOCAL_* / EBPF_SHARED_*, docs/ebpf-config.md §12;
+/// a field the other path has no key for stays empty)
 #[derive(Clone, Debug, Default)]
 pub struct EbPath {
     pub enabled: bool,
@@ -1275,25 +1297,50 @@ pub struct EbPath {
     pub bypass_private: bool,
     pub bypass_cn: bool,
     pub bypass_rule_set: Vec<String>,
+    pub bypass_exclude: Vec<String>,
+    pub bypass_port: Vec<u16>,
+    pub bypass_port_range: Vec<String>,
+    /// shared.interface
     pub interface: Vec<String>,
+    /// local.cgroup-path (written only with data-plane cgroup)
+    pub cgroup_path: String,
+    /// local.netns-filter
+    pub netns_filter: bool,
+    /// local.bypass-mark beyond ROUTING_MARK (EBPF_LOCAL_BYPASS_MARK)
+    pub bypass_mark: Vec<(u32, u32)>,
+    /// shared.allow-default-upstream-interface
+    pub allow_default_upstream_interface: bool,
+    pub include_source_cidr: Vec<String>,
+    pub exclude_source_cidr: Vec<String>,
+    pub include_mac_address: Vec<String>,
+    pub exclude_mac_address: Vec<String>,
 }
 
 /// Inputs of the `kite-ebpf` listener projection (§12.1-12.3)
 #[derive(Clone, Debug, Default)]
 pub struct EbSpec {
+    /// EBPF_NETWORK; empty = not written (sing-box: both)
     pub network: Vec<String>,
     pub udp_timeout: f64,
+    pub udp_fragment: bool,
     pub tc_priority: f64,
-    pub routing_mark: u64,
+    /// EBPF_FAKEIP_ICMP: off (not written) / reply
+    pub fakeip_icmp: String,
+    /// ROUTING_MARK as set (local.bypass-mark {mark, mask} = it)
+    pub routing_mark: u32,
     pub local: EbPath,
     pub shared: EbPath,
     /// APP_MODE=proxy (NetProxy whitelist)
     pub whitelist: bool,
+    /// the APP_MODE's package list is not empty (with APP_MODE=bypass: per-app selection is on)
+    pub app_list: bool,
     /// BYPASS_PACKAGES / PROXY_PACKAGES resolved to uids at start / reload (apps.rs::pkg_uids)
     pub uids: Vec<u32>,
     pub include_android_user: Vec<u32>,
     /// ROOT_POLICY: default / include / exclude
     pub root_policy: String,
+    /// IPV6_FAKE=1: the fake IPv6 address (FAKE6, else by FAKE6_PREFER) for local.fake6
+    pub fake6: Option<String>,
     /// actual mode is direct: enabled paths project dns-mode off
     pub direct: bool,
 }
@@ -1306,30 +1353,77 @@ fn uid_list(v: &[u32]) -> Value {
     Value::Arr(v.iter().map(|u| Value::Num(f64::from(*u))).collect())
 }
 
-fn eb_path(p: &EbPath, direct: bool) -> (Map, bool) {
+fn eb_path(p: &EbPath, direct: bool, local: bool) -> (Map, bool) {
     let mut m = Map::new();
     if !p.enabled {
         // a disabled path keeps its preferences in settings.ini; runtime writes only this
         m.insert("enabled", Value::Bool(false));
         return (m, false);
     }
+    // §12.3: in direct mode the enabled paths take dns-mode off; settings.ini keeps the preference
     let dns = if direct { "off".to_string() } else { p.dns_mode.clone() };
     m.insert("enabled", Value::Bool(true));
+    // §12: both paths always name their data plane (socket_assign when unset)
     let dp = if p.data_plane.is_empty() { "socket_assign" } else { p.data_plane.as_str() };
     m.insert("data-plane", Value::str(dp));
     m.insert("dns-mode", Value::str(dns.clone()));
+    if local {
+        if dp == "cgroup" && !p.cgroup_path.is_empty() {
+            m.insert("cgroup-path", Value::str(p.cgroup_path.clone()));
+        }
+        if p.netns_filter {
+            m.insert("netns-filter", Value::Bool(true));
+        }
+    } else {
+        if !p.interface.is_empty() {
+            m.insert("interface", strs(&p.interface));
+        }
+        if p.allow_default_upstream_interface {
+            m.insert("allow-default-upstream-interface", Value::Bool(true));
+        }
+    }
     m.insert("ipv6", Value::Bool(p.ipv6));
     m.insert("bypass-private-address", Value::Bool(p.bypass_private));
-    if !p.interface.is_empty() {
-        m.insert("interface", strs(&p.interface));
-    }
+    // kite-bypass first, kite-cn with *_BYPASS_CN=1, then the user's rule sets (each once)
     let mut rs = vec!["kite-bypass".to_string()];
     if p.bypass_cn {
         rs.push("kite-cn".into());
     }
-    rs.extend(p.bypass_rule_set.iter().filter(|r| !rs.contains(r)).cloned().collect::<Vec<_>>());
+    for r in &p.bypass_rule_set {
+        if !rs.contains(r) {
+            rs.push(r.clone());
+        }
+    }
     m.insert("bypass-rule-set", strs(&rs));
+    if !p.bypass_exclude.is_empty() {
+        m.insert("bypass-exclude", strs(&p.bypass_exclude));
+    }
+    if !local {
+        for (k, v) in [
+            ("include-source-cidr", &p.include_source_cidr),
+            ("exclude-source-cidr", &p.exclude_source_cidr),
+            ("include-mac-address", &p.include_mac_address),
+            ("exclude-mac-address", &p.exclude_mac_address),
+        ] {
+            if !v.is_empty() {
+                m.insert(k, strs(v));
+            }
+        }
+    }
+    if !p.bypass_port.is_empty() {
+        m.insert("bypass-port", Value::Arr(p.bypass_port.iter().map(|x| Value::Num(f64::from(*x))).collect()));
+    }
+    if !p.bypass_port_range.is_empty() {
+        m.insert("bypass-port-range", strs(&p.bypass_port_range));
+    }
     (m, dns != "off")
+}
+
+fn mark_obj(mark: u32, mask: u32) -> Value {
+    let mut bm = Map::new();
+    bm.insert("mark", Value::Num(f64::from(mark)));
+    bm.insert("mask", Value::Num(f64::from(mask)));
+    Value::Obj(bm)
 }
 
 /// `listeners[]` entry `type: ebpf`, `name: kite-ebpf` (docs/ebpf-config.md §12; NetProxy
@@ -1338,19 +1432,33 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     let mut l = Map::new();
     l.insert("name", Value::str("kite-ebpf"));
     l.insert("type", Value::str("ebpf"));
-    l.insert("network", strs(&s.network));
+    if !s.network.is_empty() {
+        l.insert("network", strs(&s.network));
+    }
     l.insert("udp-timeout", Value::Num(s.udp_timeout));
+    if s.udp_fragment {
+        l.insert("udp-fragment", Value::Bool(true));
+    }
     l.insert("tc-priority", Value::Num(s.tc_priority));
-    let (mut local, ldns) = eb_path(&s.local, s.direct);
-    let (shared, sdns) = eb_path(&s.shared, s.direct);
+    if s.fakeip_icmp == "reply" {
+        l.insert("fakeip-icmp", Value::str("reply"));
+    }
+    let (mut local, ldns) = eb_path(&s.local, s.direct, true);
+    let (shared, sdns) = eb_path(&s.shared, s.direct, false);
     if s.local.enabled {
-        let mut bm = Map::new();
-        bm.insert("mark", Value::Num(s.routing_mark as f64));
-        bm.insert("mask", Value::Num(s.routing_mark as f64));
-        local.insert("bypass-mark", Value::Arr(vec![Value::Obj(bm)]));
-        let app_filter = s.whitelist || !s.uids.is_empty();
-        if !s.include_android_user.is_empty() && app_filter {
-            return Err("include-android-user cannot be combined with per-app lists".into());
+        // ROUTING_MARK first (the core's own sockets), then EBPF_LOCAL_BYPASS_MARK
+        let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
+        marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
+        local.insert("bypass-mark", Value::Arr(marks));
+        // NetProxy validateAppFilters: per-app selection on = APP_MODE=proxy, or bypass with a list
+        if !s.include_android_user.is_empty() && (s.whitelist || s.app_list) {
+            return Err("include-android-user 不能与分应用名单同时使用".into());
+        }
+        if let Some(f6) = &s.fake6 {
+            if !s.local.ipv6 {
+                return Err("假 IPv6（IPV6_FAKE=1）需要 EBPF_LOCAL_IPV6=1".into());
+            }
+            local.insert("fake6", Value::str(f6.clone()));
         }
         let mut inc: Vec<u32> = Vec::new();
         let mut exc: Vec<u32> = Vec::new();
@@ -1406,7 +1514,8 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
     Ok(Value::Obj(l))
 }
 
-/// `rule-providers` kite-bypass (DNS_UPSTREAMS + reserved ranges) and kite-cn, as ipcidr text files
+/// `rule-providers` kite-bypass (DNS_UPSTREAMS + settings.def RESERVED4 / RESERVED6) and kite-cn, as
+/// ipcidr text files
 pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
     let mut rp = Map::new();
     for n in ["kite-bypass", "kite-cn"] {
@@ -1417,10 +1526,6 @@ pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
         m.insert("path", Value::str(format!("./providers/{n}.txt")));
         rp.insert(n, Value::Obj(m));
     }
-    const RESERVED: &[&str] = &[
-        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-        "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
-    ];
     let mut body: Vec<String> = Vec::new();
     for u in dns_upstreams {
         let h = u.trim().trim_start_matches("udp://").trim_start_matches("tcp://");
@@ -1429,7 +1534,11 @@ pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
             body.push(if h.contains(':') { format!("{h}/128") } else { format!("{h}/32") });
         }
     }
-    body.extend(RESERVED.iter().map(|s| s.to_string()));
+    // settings.def @list RESERVED4 / RESERVED6 (docs/settings-schema-6.md §2.2)
+    for l in ["RESERVED4", "RESERVED6"] {
+        let v = crate::settings::def_list(crate::settings::DEF, l).unwrap_or_default();
+        body.extend(v.split_whitespace().map(str::to_string));
+    }
     (Value::Obj(rp), body.join("\n") + "\n")
 }
 
@@ -1474,6 +1583,15 @@ mod tests {
         assert!(v.contains(r#""shared":{"enabled":false}"#), "{v}");
         assert!(v.contains(r#""ipv6":true"#) && v.contains(r#""bypass-rule-set":["kite-bypass","kite-cn"]"#), "{v}");
         // a key that is set wins over the default
+        assert_eq!(s.root_policy, "include");
+        assert_eq!(s.network, vec!["tcp".to_string(), "udp".to_string()]);
+        assert_eq!((s.udp_timeout, s.tc_priority, s.routing_mark), (300.0, 1.0, 0x2000000));
+        assert!(v.contains(r#""bypass-mark":[{"mark":33554432,"mask":33554432}]"#), "{v}");
+        assert!(s.fake6.is_none());
+        let f = eb_spec(&lay, &Ini::parse("IPV6_FAKE=1\nFAKE6_PREFER=ipv6\n"));
+        assert_eq!(f.fake6.as_deref(), Some("2001:db8:c0c0::1"));
+        let m = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_BYPASS_MARK=\"0x100/0x100 16/0xff\"\n"));
+        assert_eq!(m.local.bypass_mark, vec![(0x100, 0x100), (16, 0xff)]);
         let s = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_IPV6=0\nEBPF_LOCAL_BYPASS_CN=0\n"));
         let v = json::compact(&ebpf_listener(&s).unwrap());
         assert!(v.contains(r#""ipv6":false"#) && v.contains(r#""bypass-rule-set":["kite-bypass"]"#), "{v}");
@@ -1534,8 +1652,78 @@ mod tests {
         // include-android-user mixed with per-app lists
         let mut s = spec();
         s.uids = vec![10123];
+        s.app_list = true;
         s.include_android_user = vec![0];
-        assert!(ebpf_listener(&s).is_err());
+        assert!(ebpf_listener(&s).unwrap_err().contains("分应用"));
+        // include-android-user alone (no list, bypass mode) is projected
+        let mut s = spec();
+        s.include_android_user = vec![0, 10];
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""include-android-user":[0,10]"#), "{v}");
+    }
+
+    #[test]
+    fn gen_listener_projects_every_field() {
+        let mut s = spec();
+        s.network = vec![];
+        s.udp_fragment = true;
+        s.fakeip_icmp = "reply".into();
+        s.local.data_plane = "cgroup".into();
+        s.local.cgroup_path = "/sys/fs/cgroup/x".into();
+        s.local.netns_filter = true;
+        s.local.bypass_mark = vec![(0x100, 0x100)];
+        s.local.bypass_exclude = vec!["10.1.0.0/16".into()];
+        s.local.bypass_port = vec![123];
+        s.local.bypass_port_range = vec!["1000:2000".into()];
+        s.local.bypass_rule_set = vec!["kite-cn".into(), "mine".into()];
+        s.fake6 = Some("fd00:c0c0::1".into());
+        s.shared = EbPath {
+            enabled: true,
+            data_plane: String::new(),
+            dns_mode: "hijack".into(),
+            interface: vec!["wlan2".into()],
+            allow_default_upstream_interface: true,
+            include_source_cidr: vec!["192.168.43.0/24".into()],
+            exclude_mac_address: vec!["aa:bb:cc:dd:ee:ff".into()],
+            // local-only fields are not written for shared
+            cgroup_path: "/x".into(),
+            netns_filter: true,
+            ..Default::default()
+        };
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(!v.contains(r#""network""#), "{v}");
+        for want in [
+            r#""udp-fragment":true"#,
+            r#""fakeip-icmp":"reply""#,
+            r#""data-plane":"cgroup","dns-mode":"respect_policy","cgroup-path":"/sys/fs/cgroup/x","netns-filter":true"#,
+            r#""bypass-rule-set":["kite-bypass","kite-cn","mine"]"#,
+            r#""bypass-exclude":["10.1.0.0/16"]"#,
+            r#""bypass-port":[123]"#,
+            r#""bypass-port-range":["1000:2000"]"#,
+            r#""bypass-mark":[{"mark":33554432,"mask":33554432},{"mark":256,"mask":256}]"#,
+            r#""fake6":"fd00:c0c0::1""#,
+            r#""shared":{"enabled":true,"data-plane":"socket_assign","dns-mode":"hijack","interface":["wlan2"],"allow-default-upstream-interface":true"#,
+            r#""include-source-cidr":["192.168.43.0/24"]"#,
+            r#""exclude-mac-address":["aa:bb:cc:dd:ee:ff"]"#,
+        ] {
+            assert!(v.contains(want), "{want} not in {v}");
+        }
+        assert_eq!(v.matches("cgroup-path").count(), 1, "{v}");
+        // socket_assign: no cgroup-path even when set
+        let mut s2 = spec();
+        s2.local.cgroup_path = "/x".into();
+        assert!(!json::compact(&ebpf_listener(&s2).unwrap()).contains("cgroup-path"));
+        // fake IPv6 needs local IPv6
+        s.local.ipv6 = false;
+        assert!(ebpf_listener(&s).unwrap_err().contains("EBPF_LOCAL_IPV6=1"));
+    }
+
+    #[test]
+    fn gen_kite_bypass_has_every_reserved_range() {
+        let (_, body) = kite_providers(&[]);
+        for r in ["192.0.0.0/24", "10.0.0.0/8", "::/128", "::ffff:0:0/96", "64:ff9b::/96", "2001:db8::/32", "fc00::/7"] {
+            assert!(body.lines().any(|l| l == r), "{r} missing: {body}");
+        }
     }
 
     #[test]

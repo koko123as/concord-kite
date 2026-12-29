@@ -20,7 +20,7 @@ pub enum Kind {
     Ua,
     /// IPV6_FAKE's own address (FAKE6): empty, or an IPv6 address `concordd ebpf` accepts as fake source
     Fake6,
-    /// WIFI_DIRECT_SSIDS: space separated Wi-Fi names (wifidirect.rs validate)
+    /// WIFI_BLACKLIST / WIFI_WHITELIST: space separated Wi-Fi names (wifipolicy.rs validate)
     Ssids,
     /// exact interface names (EBPF_SHARED_INTERFACE, sing-box shared.interface: no empty name,
     /// not lo; kite: no wildcard)
@@ -202,7 +202,7 @@ impl Def {
                     Err(format!("{k} 不能用作假 IPv6 地址（不能是 ::、::1、链路本地、组播或真实公网地址）"))
                 }
             }
-            Kind::Ssids => crate::wifidirect::validate(k, v),
+            Kind::Ssids => crate::wifipolicy::validate(k, v),
             Kind::IfNames => {
                 for w in v.split_whitespace() {
                     if w.len() > 15 || !w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
@@ -384,7 +384,7 @@ impl Ini {
 
     /// The core's external controller port, the one way every caller that dials it (or tells the
     /// panel where it is) reads it (findings F1-4: service.rs `api`, ebpf.rs `Eb::core`,
-    /// wifidirect.rs, the status API's controllerPort each had their own parse, and out of range
+    /// wifidirect.rs (now mode.rs), the status API's controllerPort each had their own parse, and out of range
     /// they disagreed: 70000 was 4464 in one, 9090 in another, 65535 in the third). CONTROLLER_PORT,
     /// the definition's default when the key is missing; empty, not a number or outside 1–65535:
     /// CONTROLLER_PORT_DEFAULT. (gen.rs writes the profile's external-controller from this too.)
@@ -601,24 +601,24 @@ fn step_5(text: &mut String, log: &mut Vec<String>) {
 /// writes these in its place.
 pub const SHARED_IFACES_EXPANDED: [&str; 7] = ["wlan1", "wlan2", "swlan0", "ap0", "rndis0", "ncm0", "bt-pan"];
 
-/// HOTSPOT_IFACES -> EBPF_SHARED_INTERFACE: exact names kept in their order, the first wildcard
-/// replaced by SHARED_IFACES_EXPANDED, later wildcards dropped, each name once. The bool says
-/// whether there was a wildcard.
+/// HOTSPOT_IFACES -> EBPF_SHARED_INTERFACE (docs/settings-schema-6.md §3): the exact names kept
+/// first, in their order; when there is any wildcard, every wildcard is replaced by
+/// SHARED_IFACES_EXPANDED after them; each name once. The bool says whether there was a wildcard.
 pub fn expand_shared_ifaces(v: &str) -> (String, bool) {
     let mut out: Vec<&str> = Vec::new();
     let mut wild = false;
     for w in v.split_whitespace() {
-        if w.ends_with('+') {
-            if !wild {
-                for n in SHARED_IFACES_EXPANDED {
-                    if !out.contains(&n) {
-                        out.push(n);
-                    }
-                }
-            }
+        if w.contains('+') {
             wild = true;
         } else if !out.contains(&w) {
             out.push(w);
+        }
+    }
+    if wild {
+        for n in SHARED_IFACES_EXPANDED {
+            if !out.contains(&n) {
+                out.push(n);
+            }
         }
     }
     (out.join(" "), wild)
@@ -682,7 +682,7 @@ fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
     let take = |text: &mut String, log: &mut Vec<String>, old: &str, new: &[&str]| -> Option<Option<String>> {
         if new.iter().all(|k| has_key(text, k)) {
             if has_key(text, old) {
-                log.push(format!("INFO: {old} left as a retired line ({} already set)", new.join(", ")));
+                log.push(format!("INFO: {old} 已不再使用（已改名为 {}，新键已手写，旧行保留）", new.join("、")));
             }
             return None;
         }
@@ -728,13 +728,16 @@ fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
 
     const OLD_IFACES: &str = "ap+ swlan+ rndis+ ncm+ bt-pan";
     if let Some(v) = take(text, log, "HOTSPOT_IFACES", &["EBPF_SHARED_INTERFACE"]) {
-        let (names, wild) = expand_shared_ifaces(v.as_deref().unwrap_or(OLD_IFACES));
+        // docs/settings-schema-6.md §5 v5-defaults: the old default (or no line) becomes the fixed
+        // list itself; any other value follows §3 (exact names first, v5-hotspot-mixed)
+        let raw = v.as_deref().unwrap_or(OLD_IFACES);
+        let (names, wild) = if raw.split_whitespace().eq(OLD_IFACES.split_whitespace()) {
+            (SHARED_IFACES_EXPANDED.join(" "), true)
+        } else {
+            expand_shared_ifaces(raw)
+        };
         if wild {
-            log.push(format!(
-                "INFO: HOTSPOT_IFACES {:?}: wildcards expanded to exact names {:?} (the eBPF inbound takes exact names only)",
-                v.as_deref().unwrap_or(OLD_IFACES),
-                names
-            ));
+            log.push(format!("INFO: HOTSPOT_IFACES 的通配（{}）已展开为 {names}", v.as_deref().unwrap_or(OLD_IFACES)));
         }
         put(text, log, "EBPF_SHARED_INTERFACE", names, from("HOTSPOT_IFACES", &v, OLD_IFACES));
     }
@@ -914,7 +917,8 @@ mod tests {
         for (name, src) in [
             ("service.rs", include_str!("service.rs")),
             ("ebpf.rs", include_str!("ebpf.rs")),
-            ("wifidirect.rs", include_str!("wifidirect.rs")),
+            ("wifipolicy.rs", include_str!("wifipolicy.rs")),
+            ("mode.rs", include_str!("mode.rs")),
             ("api.rs", include_str!("api.rs")),
             ("gen.rs", include_str!("gen.rs")),
         ] {
@@ -979,8 +983,9 @@ mod tests {
             "IPV6_FAKE",
             "FAKE6_PREFER",
         ] {
+            // schema 6: no helper rules any more, so no dp (docs/settings-schema-6.md §1 flags)
             let key = d.key(k).unwrap();
-            assert!(key.edit && key.dp && key.regen, "{k}: edit,dp,regen");
+            assert!(key.edit && !key.dp && key.regen, "{k}: edit,regen");
         }
         // the renamed keys are gone from the definition (EBPF_BYPASS_CN: the draft's single key,
         // split per path)
@@ -1152,7 +1157,7 @@ mod tests {
     fn fake6_setting() {
         let d = Def::get();
         let p = d.key("FAKE6_PREFER").unwrap();
-        assert!(p.edit && p.dp && p.default == "ipv4");
+        assert!(p.edit && p.regen && !p.dp && p.default == "ipv4");
         assert_eq!(d.validate(p, "auto").unwrap_err(), "FAKE6_PREFER 只能是 ipv4 或 ipv6");
         let f = d.key("FAKE6").unwrap();
         assert!(!f.edit && f.kind == Kind::Fake6 && f.default.is_empty());
@@ -1293,7 +1298,12 @@ mod tests {
         assert_eq!(vals(&t, "EBPF_SHARED_INTERFACE"), ["\"rndis0 ap1\""]);
         assert!(!log.iter().any(|l| l.starts_with("INFO:")), "{log:?}");
         // a user's own wildcard: exact names kept, wildcards stand for the fixed list once
-        assert_eq!(expand_shared_ifaces("wlan9 ap+ rndis+ ap0"), (format!("wlan9 {all}"), true));
+        assert_eq!(
+            expand_shared_ifaces("wlan9 ap+ rndis+ ap0"),
+            ("wlan9 ap0 wlan1 wlan2 swlan0 rndis0 ncm0 bt-pan".into(), true)
+        );
+        // docs/settings-schema-6.md §5 v5-hotspot-mixed
+        assert_eq!(expand_shared_ifaces("rndis0 ap+"), ("rndis0 wlan1 wlan2 swlan0 ap0 ncm0 bt-pan".into(), true));
         assert_eq!(expand_shared_ifaces(""), (String::new(), false));
         assert_eq!(expand_shared_ifaces("ap0 ap0"), ("ap0".into(), false));
         // what migration writes is a valid EBPF_SHARED_INTERFACE
@@ -1401,8 +1411,8 @@ mod tests {
         assert_eq!(vals(&t, "EBPF_LOCAL_DATA_PLANE"), ["\"cgroup\""]);
         assert_eq!(vals(&t, "HOTSPOT_IFACES"), ["\"ap+\""]);
         assert_eq!(vals(&t, "EBPF_LOCAL_PLANE"), ["tc"]);
-        assert!(log.iter().any(|l| l.starts_with("INFO: HOTSPOT_IFACES left as a retired line")), "{log:?}");
-        assert!(log.iter().any(|l| l.starts_with("INFO: EBPF_LOCAL_PLANE left as a retired line")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: HOTSPOT_IFACES 已不再使用")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: EBPF_LOCAL_PLANE 已不再使用")), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("INFO: HOTSPOT_IFACES \"")), "no wildcard INFO: {log:?}");
         // one of two new keys set by hand: the old line goes, the other new key gets its value,
         // the hand-set one is kept
@@ -1444,7 +1454,7 @@ mod tests {
         assert_eq!(vals(&t, "WIFI_DIRECT_SSIDS"), ["\"Home\""]);
         assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["0"]);
         assert_eq!(vals(&t, "WIFI_BLACKLIST"), ["\"Work\""]);
-        assert!(log.iter().any(|l| l.starts_with("INFO: WIFI_DIRECT_SSIDS left as a retired line")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: WIFI_DIRECT_SSIDS 已不再使用")), "{log:?}");
         // the enable key set by hand: kept, the list still moves
         let (t, _) = m6("WIFI_POLICY_ENABLED=0\nWIFI_DIRECT_SSIDS=\"Home\"\n");
         assert_eq!(vals(&t, "WIFI_POLICY_ENABLED"), ["0"]);
