@@ -295,11 +295,9 @@ local:
 - 旧 kited 的 `kited_*` / `KITED_*`、tc handle `0x4b49`、`/sys/fs/bpf/kited`、fwmark 规则（表 2026、
   pref 7990、`EBPF_STEER_MARK`）与 `local 0.0.0.0/0 dev lo`、r9 的 `concord6` 只用于**一次性清理**，
   不再创建。
-- 一次性清理（Q9 已定案，NetProxy 无对应遗留，按原建议）：内核对象——tc handle `0x4b49` 的 filter、
-  `/sys/fs/bpf/kited`、表 2026 / pref 7990 的 fwmark 规则与该表路由、`local 0.0.0.0/0 dev lo`、r9 的
-  `concord6`——由 core-ebpf 在首次 `initialize` 用 netlink / bpf 系统调用清理一次，只用旧默认值
-  （steer mark `0x10000000`、表 2026、pref 7990，不读 settings.ini 的退役行），完成后写
-  `run/legacy-kited.done`，之后不再执行；concordd 只删自己的旧文件（`run/kited/` 等）。
+- 旧 kited / r9 内核遗留（Q9，用户 2026-12-30 定：NetProxy 没有的功能直接删除）：core-ebpf 不做一次性清理，
+  不写 `run/legacy-kited.done`。这些对象（tc `0x4b49` filter、`/sys/fs/bpf/kited`、表 2026 / pref 7990、
+  `local 0.0.0.0/0 dev lo`、r9 的 `concord6`）都不跨重启，模块升级必经重启即消失；concordd 只删自己的旧文件（`run/kited/` 等）。
 - r9 的 iptables 遗留（r9 `rules.rs::aux_down` 拆的那一套：iptables / ip6tables 的 mangle / nat / filter 表里
   `CONCORD_EB_*` 命名链及其在内置链的跳转、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 记录的 FORWARD REJECT）：**已确认（用户 2026-12-30）**：`customize.sh` 在升级安装时一次删除，命令失败忽略，不加任何新规则。
   建议：`customize.sh` 在升级安装时一次性删除（设备 Shell 只允许四个入口脚本，iptables 又不能由
@@ -475,12 +473,14 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
 | Q6 | fake6 的 BPF 兜底 | 不保留 `FAKE6_DROP`，BPF 无 fake6 逻辑 | NetProxy 无 fake6（kite 唯一有意差异），按原建议 | §5 |
 | Q7 | BPF 实现形态 | aya-ebpf Rust 逐文件重写，只出 bpfel | NetProxy 用上游 C + Go asm；kite 硬规则 Rust only | §11、AGENTS.md |
 | Q8 | fake6 与 local socket_assign | local egress 程序额外挂 `concord6`，诊断单列 role | 同 Q6 | §5 |
-| Q9 | 旧 kited / r9 遗留清理 | 内核对象由 core-ebpf 首次 initialize 清理一次、写 `run/legacy-kited.done`；r9 iptables 链由 customize.sh 升级时一次删除（用户已确认） | NetProxy 无对应遗留，按原建议 | §10 |
+| Q9 | 旧 kited / r9 遗留清理 | 内核遗留不清理（NetProxy 无此功能，重启即消失）；r9 iptables 链由 customize.sh 升级时一次删除（用户已确认） | NetProxy 无对应遗留，按原建议 | §10 |
 | Q10 | schema 6 新装默认 | 照 android.json：local 开 / shared 关；两路 socket_assign；local `respect_policy`、shared `hijack`；两路 IPv6、私有地址绕过、`kite-cn`（= `geoip/cn`）；shared 接口 `wlan2`；5m / 优先级 1 / tcp+udp；`ROOT_POLICY=include`。迁移按用户原值 | `src/defaults/inbound/android.json`；`ARCHITECTURE.md`「eBPF 与 TUN」「入站与应用策略」 | §12.1、settings 文档 |
 | Q11 | 特权上游测试 | release.yml 加 sudo 集成测试 job，其余 `#[ignore]` + `KITE_EBPF_PRIV=1` | NetProxy 无对照，按原建议 | AGENTS.md「验证」 |
-| Q12 | `testing/checksumoffload` | 移植为 `cargo xtask` 子命令，不进模块 | NetProxy 无对照，按原建议 | B1d |
+| Q12 | `testing/checksumoffload` | 不移植（NetProxy 没有的功能直接删除，用户 2026-12-30） | NetProxy 无此功能 | — |
 
 同批定案（不在 Q 表里，按 NetProxy 一并写入）：`direct` 时运行时 dns-mode=off（§12.3，`runtime.go::WithDNSBypass`）；
 分应用与 `ROOT_POLICY`（§12.2，`filters.go`、`config.go`）；Wi-Fi 自动切换按 NetProxy 语义恢复（§12.4，
 `docs/guide/wifi-policy.md`），推翻交接文档「Wi-Fi 自动直连已删除」；`shared.allow-default-upstream-interface`
 默认 false；停止服务由核心清理入站资源、宿主只回收临时文件。
+
+> 原则补充（用户 2026-12-30）：NetProxy 没有的功能直接删除，唯一例外是假 IPv6（`local.fake6`）。
