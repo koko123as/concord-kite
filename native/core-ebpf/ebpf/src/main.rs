@@ -561,6 +561,12 @@ fn should_steer6<const CG: bool>(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> boo
     if !proto_on(cfg, p.proto) {
         return false;
     }
+    // the cgroup plane's `_c` programs always parse IPv6; with the IPv6 feature off the hooks
+    // record no IPv6 verdict, so leave the packet before counting it (as the tc plane's non-V6
+    // programs never see it)
+    if CG && cfg.features & F_V6 == 0 {
+        return false;
+    }
     count(stat::SEEN6);
     let mark = unsafe { (*skb(ctx)).mark };
     let guard = cfg.core_mark_mask | cfg.steer_mark;
