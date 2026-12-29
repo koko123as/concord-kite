@@ -80,21 +80,26 @@ pub struct InboundSpec {
     pub warnings: Vec<String>,
 }
 
+/// kite contract (docs/ebpf-config.md §2) for one `type: ebpf` listener, as the listener factory sees
+/// it (docs/engine-hooks.rs ① `ParseEnv::same_type_count`): the name is checked first, then the count.
+pub fn validate_ebpf_listener(name: &str, same_type_count: usize) -> Result<()> {
+    if name != LISTENER_NAME {
+        return Err(Error::new("ebpf listener must be named kite-ebpf"));
+    }
+    if same_type_count > 1 {
+        return Err(Error::new("only one ebpf listener is allowed"));
+    }
+    Ok(())
+}
+
 /// kite contract (docs/ebpf-config.md §2): at most one `type: ebpf` listener, named `kite-ebpf`.
-/// `listeners` is every listener's `(name, type)` in config order.
+/// `listeners` is every listener's `(name, type)` in config order. The first error is the one the
+/// listener factory reports for the first `type: ebpf` listener (concord parses listeners in order),
+/// so both give the same text for the same profile.
 pub fn validate_ebpf_listeners<'a>(listeners: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
-    let mut count = 0;
-    for (name, ty) in listeners {
-        if ty != LISTENER_TYPE {
-            continue;
-        }
-        if name != LISTENER_NAME {
-            return Err(Error::new("ebpf listener must be named kite-ebpf"));
-        }
-        count += 1;
-        if count > 1 {
-            return Err(Error::new("only one ebpf listener is allowed"));
-        }
+    let ebpf: Vec<&str> = listeners.into_iter().filter(|(_, ty)| *ty == LISTENER_TYPE).map(|(n, _)| n).collect();
+    for name in &ebpf {
+        validate_ebpf_listener(name, ebpf.len())?;
     }
     Ok(())
 }
@@ -138,14 +143,15 @@ pub fn validate_fake6(raw: Option<&str>, local_ipv6: bool, fakeip_v6: Option<Pre
     if !local_ipv6 {
         return Err(Error::new("local.fake6 requires local.ipv6"));
     }
-    let a: Ipv6Addr =
-        raw.trim().parse().map_err(|_| Error::new(format!("local.fake6 {raw}: not an IPv6 address")))?;
+    let a: Ipv6Addr = raw.trim().parse().map_err(|_| Error::new(format!("local.fake6 {raw}: not an IPv6 address")))?;
     fake6_addr_ok(&a).map_err(|why| Error::new(format!("local.fake6 {a}: {why}")))?;
     check_fake6_overlap(&a, &fakeip_v6.into_iter().collect::<Vec<_>>())?;
     Ok(Some(a))
 }
 
-/// sing-box `protocol/ebpf/inbound.go::NewInbound` `loadRuleSets`: dedup by name, not-found is an error.
+/// sing-box `protocol/ebpf/inbound.go::NewInbound` `loadRuleSets`: dedup by name, not-found is an error
+/// (upstream `rule-set not found`, with `rule-set` written as concord's `rule-provider`,
+/// docs/ebpf-config.md §3 / §3.2).
 pub fn load_rule_sets(scope: &str, tags: &[String], known: &HashSet<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -154,7 +160,7 @@ pub fn load_rule_sets(scope: &str, tags: &[String], known: &HashSet<String>) -> 
             continue;
         }
         if !known.contains(tag) {
-            return Err(Error::new(format!("parse {scope}.bypass-rule-set: rule-set not found: {tag}")));
+            return Err(Error::new(format!("parse {scope}.bypass-rule-set: rule-provider not found: {tag}")));
         }
         out.push(tag.clone());
     }
@@ -179,8 +185,7 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
     let fakeip_icmp_reply = normalize_fakeip_icmp(&options.fakeip_icmp).map_err(|e| e.cause("parse fakeip-icmp"))?;
     // 5
     let local_dns_mode = normalize_dns_mode(&options.local.dns_mode).map_err(|e| e.cause("parse local.dns-mode"))?;
-    let shared_dns_mode =
-        normalize_dns_mode(&options.shared.dns_mode).map_err(|e| e.cause("parse shared.dns-mode"))?;
+    let shared_dns_mode = normalize_dns_mode(&options.shared.dns_mode).map_err(|e| e.cause("parse shared.dns-mode"))?;
     // 6
     let include_uid = parse_uid_ranges(&options.local.include_uid, &options.local.include_uid_range)
         .map_err(|e| e.cause("parse include-uid-range"))?;
@@ -240,7 +245,8 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
     )?;
     // 14 (kite)
     let local_ipv6 = local_enabled && enabled_by_default(options.local.ipv6);
-    let fake6 = if local_enabled { validate_fake6(options.local.fake6.as_deref(), local_ipv6, fakeip_v6)? } else { None };
+    let fake6 =
+        if local_enabled { validate_fake6(options.local.fake6.as_deref(), local_ipv6, fakeip_v6)? } else { None };
     // 15
     let mut warnings = warn_bypass_port_conflicts("local", local_dns_mode, &local_bypass_port);
     warnings.extend(warn_bypass_port_conflicts("shared", shared_dns_mode, &shared_bypass_port));
@@ -327,14 +333,22 @@ mod tests {
     #[test]
     fn listener_name_and_count() {
         validate_ebpf_listeners([("mixed", "mixed"), ("kite-ebpf", "ebpf")]).unwrap();
-        assert_eq!(
-            validate_ebpf_listeners([("x", "ebpf")]).unwrap_err().0,
-            "ebpf listener must be named kite-ebpf"
-        );
+        assert_eq!(validate_ebpf_listeners([("x", "ebpf")]).unwrap_err().0, "ebpf listener must be named kite-ebpf");
         assert_eq!(
             validate_ebpf_listeners([("kite-ebpf", "ebpf"), ("kite-ebpf", "ebpf")]).unwrap_err().0,
             "only one ebpf listener is allowed"
         );
+        // the factory parses listeners in order: the first ebpf listener's error wins
+        assert_eq!(
+            validate_ebpf_listeners([("kite-ebpf", "ebpf"), ("x", "ebpf")]).unwrap_err().0,
+            "only one ebpf listener is allowed"
+        );
+        assert_eq!(
+            validate_ebpf_listeners([("x", "ebpf"), ("kite-ebpf", "ebpf")]).unwrap_err().0,
+            "ebpf listener must be named kite-ebpf"
+        );
+        validate_ebpf_listener("kite-ebpf", 1).unwrap();
+        assert_eq!(validate_ebpf_listener("kite-ebpf", 2).unwrap_err().0, "only one ebpf listener is allowed");
     }
 
     #[test]
@@ -352,7 +366,7 @@ mod tests {
         assert_eq!(s.local_bypass_rule_set, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(
             spec(serde_json::json!({"local": {"bypass-rule-set": ["a", "zz"]}}), &["a"]).unwrap_err().0,
-            "parse local.bypass-rule-set: rule-set not found: zz"
+            "parse local.bypass-rule-set: rule-provider not found: zz"
         );
     }
 
