@@ -339,3 +339,45 @@ fn reclaim_cgroup_backend_state_reports_still_attached() {
     slot.prepare(|b| reclaim_cgroup_backend_state(b), || Ok(Backend::retained(4))).unwrap();
     assert_eq!(slot.with_instance(|b| b.map(|b| b.id)), Some(4));
 }
+
+// ---- box_ebpf_cleanup.go ----
+
+// retryRetainedEBPFResourcesOnClose: three attempts, the last error is returned with its cause.
+#[test]
+fn retry_retained_ebpf_resources_on_close_tries_three_times() {
+    let registry = CleanupRegistry::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Err("injected cleanup failure".to_string())
+    }));
+    registry.retain(&entry);
+    assert_eq!(
+        retry_retained_ebpf_resources_on_close(&registry).unwrap_err(),
+        "clean up resources retained by a previous eBPF inbound: injected cleanup failure"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), EBPF_CLOSE_RETRY_ATTEMPTS);
+}
+
+// a cleanup that succeeds on the second try stops the retries
+#[test]
+fn retry_retained_ebpf_resources_on_close_stops_on_success() {
+    let registry = Arc::new(CleanupRegistry::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let me: Arc<OnceLock<Arc<dyn CleanupEntry>>> = Arc::new(OnceLock::new());
+    let (r, m, c) = (registry.clone(), me.clone(), calls.clone());
+    let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(move || {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("busy".to_string());
+        }
+        r.release(m.get().unwrap());
+        Ok(())
+    }));
+    me.set(entry.clone()).ok().unwrap();
+    registry.retain(&entry);
+    retry_retained_ebpf_resources_on_close(&registry).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(registry.is_empty());
+    retry_retained_ebpf_resources_on_close(&registry).unwrap();
+}

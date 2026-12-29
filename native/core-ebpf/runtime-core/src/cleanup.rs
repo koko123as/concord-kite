@@ -8,6 +8,7 @@
 //! - `protocol/ebpf/lifecycle_close.go::Close`, `::closeProcessTrackerOwner`
 //! - `protocol/ebpf/lifecycle_resources.go::{prepareCgroupBackend, reclaimCgroupBackendState,
 //!   reclaimCgroupBackend, cgroupBackendInstance, setCgroupBackend, takeCgroupBackend}`
+//! - `box_ebpf_cleanup.go` (retryRetainedEBPFResources, retryRetainedEBPFResourcesOnClose)
 //! - sing `common/exceptions` `Errors` / `Cause` texts.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -111,6 +112,36 @@ impl CleanupRegistry {
     pub fn retry_retained_inbounds(&self) -> Result<(), String> {
         self.retry().map_err(|e| cause(e, "clean up resources retained by a previous eBPF inbound"))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// box_ebpf_cleanup.go
+// ---------------------------------------------------------------------------------------------
+
+/// box_ebpf_cleanup.go::ebpfCloseRetryAttempts
+pub const EBPF_CLOSE_RETRY_ATTEMPTS: usize = 3;
+/// box_ebpf_cleanup.go::ebpfCloseRetryDelay
+pub const EBPF_CLOSE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// box_ebpf_cleanup.go::retryRetainedEBPFResources
+pub fn retry_retained_ebpf_resources(registry: &CleanupRegistry) -> Result<(), String> {
+    registry.retry().map_err(|e| cause(e, "clean up resources retained by a previous eBPF inbound"))
+}
+
+/// box_ebpf_cleanup.go::retryRetainedEBPFResourcesOnClose: up to three tries 25 ms apart; the last
+/// error is returned. Run by the core's exit hook (`Extensions::on_exit`).
+pub fn retry_retained_ebpf_resources_on_close(registry: &CleanupRegistry) -> Result<(), String> {
+    let mut err = Ok(());
+    for attempt in 0..EBPF_CLOSE_RETRY_ATTEMPTS {
+        err = retry_retained_ebpf_resources(registry);
+        if err.is_ok() {
+            return err;
+        }
+        if attempt + 1 < EBPF_CLOSE_RETRY_ATTEMPTS {
+            std::thread::sleep(EBPF_CLOSE_RETRY_DELAY);
+        }
+    }
+    err
 }
 
 /// The process-wide registry (retried by every core start and at exit, like sing-box's Box).
