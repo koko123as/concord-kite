@@ -10,7 +10,7 @@
 #![no_main]
 #![allow(clippy::too_many_arguments)]
 
-use core::ptr::{addr_of, addr_of_mut, read_unaligned, write_bytes};
+use core::ptr::{addr_of, addr_of_mut, read_unaligned, read_volatile, write_bytes};
 
 use aya_ebpf::bindings::__sk_buff;
 use core_ebpf_progs::{
@@ -637,6 +637,11 @@ fn initial_tcp_syn(protocol: u8, ports: usize, data_end: usize, sequence: &mut u
 }
 
 /// shared_network_flow.h::load_cached_bypass
+///
+/// Deviation from upstream: `control.flags` and `control.udp_timeout_seconds` are read with
+/// `read_volatile`. With plain loads LLVM's argument promotion replaced `control` by those two
+/// fields (six arguments, upstream has five), and the sixth went on the BPF stack through R11,
+/// which the verifier rejects ("R11 is invalid"); argument promotion leaves volatile loads alone.
 #[inline(never)]
 fn load_cached_bypass(
     scratch: *mut SharedScratch,
@@ -645,7 +650,8 @@ fn load_cached_bypass(
     initial_syn: bool,
     tcp_sequence: u32,
 ) -> bool {
-    if control.flags & F::BYPASS_FLOW_CACHE == 0 {
+    let flags = unsafe { read_volatile(addr_of!(control.flags)) };
+    if flags & F::BYPASS_FLOW_CACHE == 0 {
         return false;
     }
     let original = unsafe { &(*scratch).original };
@@ -661,7 +667,8 @@ fn load_cached_bypass(
         return false;
     }
     let now = ktime_get_ns();
-    let timeout = control.udp_timeout_seconds as u64 * 1_000_000_000;
+    let udp_timeout_seconds = unsafe { read_volatile(addr_of!(control.udp_timeout_seconds)) };
+    let timeout = udp_timeout_seconds as u64 * 1_000_000_000;
     if now.wrapping_sub(unsafe { (*cached).last_seen_ns }) > timeout {
         shared_bypass_flow.delete(original);
         return false;
@@ -1033,7 +1040,71 @@ fn egress_ipv4(skb: Skb, l3_offset: u32, control: &SharedControl) -> i32 {
     )
 }
 
-/// shared_network.bpf.c::ipv6_transport_offset
+/// One `for (depth ...)` iteration of shared_network.bpf.c::ipv6_transport_offset.
+///
+/// Deviation from upstream (layout only): upstream fully unrolls the loop with
+/// `#pragma clang loop unroll(full)`; rustc has no such pragma and kept the loop, and its loop
+/// passes rewrote `fragment + 8 > data_end` into `fragment > data_end - 8` with `data_end - 8`
+/// hoisted out of the loop, which the verifier rejects ("arithmetic on pkt_end prohibited").
+/// [`ipv6_transport_offset`] calls this body four times instead, the same unrolled code clang
+/// emits; the statements are upstream's, `continue` becoming `return`.
+#[inline(always)]
+fn ipv6_transport_step(
+    data: usize,
+    data_end: usize,
+    protocol: &mut u8,
+    offset: &mut u32,
+    result: &mut u64,
+    protocol_out: &mut u8,
+) {
+    if *result != 0 {
+        return;
+    }
+    if *protocol == TCP || *protocol == UDP {
+        *protocol_out = *protocol;
+        *result = *offset as u64;
+    } else if *protocol == 44 {
+        let fragment = data + *offset as usize;
+        if fragment + IPV6_FRAGMENT_HLEN > data_end {
+            *result = IPV6_TRANSPORT_DROP as u64;
+            return;
+        }
+        *protocol = rd8(fragment);
+        let fragment_offset = network_order16(rd16(fragment + 2));
+        if fragment_offset & (IPV6_FRAGMENT_OFFSET_MASK | IPV6_FRAGMENT_MORE) != 0 {
+            *result = IPV6_TRANSPORT_FRAGMENT as u64;
+            return;
+        }
+        if *protocol != TCP && *protocol != UDP {
+            if *protocol == 0 || *protocol == 43 || *protocol == 60 || *protocol == 51 || *protocol == 44 {
+                *result = IPV6_TRANSPORT_DROP as u64;
+            } else {
+                *result = IPV6_TRANSPORT_BYPASS as u64;
+            }
+            return;
+        }
+        *offset += IPV6_FRAGMENT_HLEN as u32;
+        *protocol_out = *protocol;
+        *result = *offset as u64;
+    } else if *protocol != 0 && *protocol != 43 && *protocol != 60 && *protocol != 51 {
+        *result = IPV6_TRANSPORT_BYPASS as u64;
+    } else {
+        let extension = data + *offset as usize;
+        if extension + IPV6_EXTENSION_HLEN > data_end {
+            *result = IPV6_TRANSPORT_DROP as u64;
+            return;
+        }
+        let current = *protocol;
+        *protocol = rd8(extension);
+        let length = rd8(extension + 1) as u32;
+        *offset += if current == 51 { (length + 2) * 4 } else { (length + 1) * 8 };
+        if data + *offset as usize > data_end {
+            *result = IPV6_TRANSPORT_DROP as u64;
+        }
+    }
+}
+
+/// shared_network.bpf.c::ipv6_transport_offset (loop unrolled, see [`ipv6_transport_step`])
 #[inline(never)]
 fn ipv6_transport_offset(data: usize, data_end: usize, l3_offset: u32, protocol_out: &mut u8) -> u64 {
     let ip = data + l3_offset as usize;
@@ -1043,55 +1114,11 @@ fn ipv6_transport_offset(data: usize, data_end: usize, l3_offset: u32, protocol_
     let mut protocol = rd8(ip + IPV6_NEXT_HEADER);
     let mut offset = l3_offset + IPV6_HLEN as u32;
     let mut result: u64 = 0;
-    let mut depth = 0;
-    while depth < 4 {
-        depth += 1;
-        if result != 0 {
-            continue;
-        }
-        if protocol == TCP || protocol == UDP {
-            *protocol_out = protocol;
-            result = offset as u64;
-        } else if protocol == 44 {
-            let fragment = data + offset as usize;
-            if fragment + IPV6_FRAGMENT_HLEN > data_end {
-                result = IPV6_TRANSPORT_DROP as u64;
-                continue;
-            }
-            protocol = rd8(fragment);
-            let fragment_offset = network_order16(rd16(fragment + 2));
-            if fragment_offset & (IPV6_FRAGMENT_OFFSET_MASK | IPV6_FRAGMENT_MORE) != 0 {
-                result = IPV6_TRANSPORT_FRAGMENT as u64;
-                continue;
-            }
-            if protocol != TCP && protocol != UDP {
-                if protocol == 0 || protocol == 43 || protocol == 60 || protocol == 51 || protocol == 44 {
-                    result = IPV6_TRANSPORT_DROP as u64;
-                } else {
-                    result = IPV6_TRANSPORT_BYPASS as u64;
-                }
-                continue;
-            }
-            offset += IPV6_FRAGMENT_HLEN as u32;
-            *protocol_out = protocol;
-            result = offset as u64;
-        } else if protocol != 0 && protocol != 43 && protocol != 60 && protocol != 51 {
-            result = IPV6_TRANSPORT_BYPASS as u64;
-        } else {
-            let extension = data + offset as usize;
-            if extension + IPV6_EXTENSION_HLEN > data_end {
-                result = IPV6_TRANSPORT_DROP as u64;
-                continue;
-            }
-            let current = protocol;
-            protocol = rd8(extension);
-            let length = rd8(extension + 1) as u32;
-            offset += if current == 51 { (length + 2) * 4 } else { (length + 1) * 8 };
-            if data + offset as usize > data_end {
-                result = IPV6_TRANSPORT_DROP as u64;
-            }
-        }
-    }
+    // depth 0..4
+    ipv6_transport_step(data, data_end, &mut protocol, &mut offset, &mut result, protocol_out);
+    ipv6_transport_step(data, data_end, &mut protocol, &mut offset, &mut result, protocol_out);
+    ipv6_transport_step(data, data_end, &mut protocol, &mut offset, &mut result, protocol_out);
+    ipv6_transport_step(data, data_end, &mut protocol, &mut offset, &mut result, protocol_out);
     if result == 0 {
         IPV6_TRANSPORT_DROP as u64
     } else {
