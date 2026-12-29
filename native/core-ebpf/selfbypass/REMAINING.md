@@ -24,6 +24,12 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
   `socketCookieDeleteInstructions`、`processTracker{,Release,IncrementStat}Instructions`；上游
   `TestSelfBypassInstructions*`、`TestSelfBypassStorageInstructionsPublishAndShadow`、`TestProcessTrackerInstructions*`、
   `TestProcessTrackerUIDUsesClassicNetworkByteOrder`、`TestProcessTrackerReleaseInstructions` 已迁移。
+- 出站端口预留（`outbound_port`，sing-box `common/dialer/ebpf_outbound_port_linux.go` 逐函数）：`outboundPortSequence`
+  （`next` / `refreshLocked`，`/proc` 读取经 `PortSource`）、`portPermutation`、`readLocalPortRange`、`readReservedPorts` /
+  `parseReservedPorts` / `portReserved`、`bindEBPFOutboundPort`、`reserveEBPFOutboundPort`、`ebpfOutboundPortCollided`；
+  `SelfBypassHook::{set_local_socket_assign, before_connect, redial_after}`。`ebpf_outbound_port_linux_test.go` 6 个用例
+  全部迁到 `outbound_port_tests.rs`（同名 snake_case；`TestOutboundPortCollisionRetriesOnlyForSocketAssign` 的重拨循环
+  在核心 0003 `sockets.rs::redialed`，此处以 `redial_after` + 同样次数复现，核心侧另有单测经 CI）。
 
 ## 剩余
 
@@ -47,7 +53,9 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
      失败只记 Debug 并沿用 cookie 注册；关闭顺序里任一后端仍在就不 `close`。
    - 诊断（b1h）：`SelfBypassDiagnostics` / `BackendSelections` 序列化为 snake_case JSON（键名见各字段注释），
      进 `EBPFRuntimeDiagnostics.self_bypass`。
-   - 核心 socket 钩子：`SelfBypassHook` 挂到补丁 0001 的 `ext::SocketHook`。
+   - 核心 socket 钩子：`SelfBypassHook` 挂到补丁 0001 的 `ext::SocketHook`（`created` / `released` / `before_connect` /
+     `redial_after` 四个方法都转发）；eBPF listener 准备 self-bypass 时按 `local` + `socket_assign` 调
+     `set_local_socket_assign`（出站端口预留 `outbound_port.rs`，sing-box `ebpf_outbound_port_linux.go`）。
 5. **类型合并（集成时）**：`cgroup_mark::MarkMatch` / `normalize_bypass_marks` 与 `process_tracker` 的
    `Decision` / `UidDecision` / `UidRange` / `UidLpmKey` / `normalize_uid_ranges` / `compile_uid_ranges` 与
    core-ebpf-config `policy` 合并为一份；`selection` 模块挪到共享 crate（tc / cgroup / shared runtime 也用）；

@@ -86,7 +86,7 @@ fn unidentified_winner_skips_cleanup() {
 #[test]
 fn hook_roundtrip() {
     let (b, set) = sb();
-    let h = SelfBypassHook(b.clone());
+    let h = SelfBypassHook::new(b.clone());
     let t = h.created(7, SocketRole::Outbound).unwrap();
     assert_eq!(t, SocketToken(1007));
     h.released(t);

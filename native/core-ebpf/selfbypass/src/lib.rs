@@ -15,6 +15,7 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `ext::RawSock` from core patch 0001.
@@ -119,20 +120,74 @@ impl<R: SocketRegistry + ?Sized> DialAttempt<R> {
 }
 
 /// Adapter onto core patch 0001 `ext::SocketHook`; the token is the cookie (0 = nothing to undo).
-pub struct SelfBypassHook<R: SocketRegistry>(pub Arc<R>);
+/// It also reserves outbound TCP source ports while local socket assignment is active
+/// ([`outbound_port`], sing-box `common/dialer/ebpf_outbound_port_linux.go`).
+pub struct SelfBypassHook<R: SocketRegistry> {
+    registry: Arc<R>,
+    /// sing-box `route/network_ebpf.go` `ebpfSelfBypass.localSocketAssign`.
+    local_socket_assign: AtomicBool,
+    /// sing-box `ebpf_outbound_port_linux.go` `ebpfOutboundPorts`.
+    ports: outbound_port::OutboundPortSequence,
+}
 
 impl<R: SocketRegistry> SelfBypassHook<R> {
+    pub fn new(registry: Arc<R>) -> Self {
+        Self::with_ports(registry, outbound_port::OutboundPortSequence::default())
+    }
+
+    /// [`new`](Self::new) with another port source (tests).
+    pub fn with_ports(registry: Arc<R>, ports: outbound_port::OutboundPortSequence) -> Self {
+        Self { registry, local_socket_assign: AtomicBool::new(false), ports }
+    }
+
+    pub fn registry(&self) -> &Arc<R> {
+        &self.registry
+    }
+
     pub fn created(&self, socket: RawSock, _role: SocketRole) -> io::Result<SocketToken> {
-        let reg = self.0.register_socket(socket)?;
-        if !reg.active() || !self.0.needs_userspace_unregister() {
+        let reg = self.registry.register_socket(socket)?;
+        if !reg.active() || !self.registry.needs_userspace_unregister() {
             return Ok(SocketToken(0));
         }
         Ok(SocketToken(reg.cookie))
     }
+
     pub fn released(&self, token: SocketToken) {
         if token.0 != 0 {
-            let _ = self.0.unregister_cookie(token.0);
+            let _ = self.registry.unregister_cookie(token.0);
         }
+    }
+
+    /// route/network_ebpf.go::SetEBPFLocalSocketAssign, set by the eBPF listener when it
+    /// prepares the self-bypass (ebpf_self_bypass_linux.go::PrepareEBPFSelfBypass: `local` on
+    /// with `data_plane: socket_assign`) and cleared when it closes.
+    pub fn set_local_socket_assign(&self, enabled: bool) {
+        self.local_socket_assign.store(enabled, Ordering::SeqCst);
+    }
+
+    /// route/network_ebpf.go::EBPFLocalSocketAssign (ebpf_outbound_port_linux.go::
+    /// ebpfReservesOutboundPorts).
+    pub fn local_socket_assign(&self) -> bool {
+        self.local_socket_assign.load(Ordering::SeqCst)
+    }
+
+    /// `ext::SocketHook::before_connect` for an outbound TCP socket:
+    /// ebpf_outbound_port_linux.go::appendEBPFOutboundPortReservation / reserveEBPFOutboundPort.
+    /// concord's socket options carry no bind address, `IP_BIND_ADDRESS_NO_PORT` or netns, so
+    /// upstream's exclusions (`reserve4` / `reserve6`, default.go::NewDefault) never apply.
+    pub fn before_connect(&self, socket: RawSock, ipv6: bool) -> io::Result<()> {
+        if !self.local_socket_assign() {
+            return Ok(());
+        }
+        let fd = libc::c_int::try_from(socket)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        outbound_port::reserve_outbound_port(fd, ipv6, &self.ports)
+    }
+
+    /// `ext::SocketHook::redial_after`, asked only for outbound TCP dials:
+    /// ebpf_outbound_port_linux.go::ebpfOutboundPortCollided.
+    pub fn redial_after(&self, err: &io::Error) -> bool {
+        outbound_port::outbound_port_collided(self.local_socket_assign(), true, err)
     }
 }
 
@@ -201,6 +256,9 @@ pub mod error;
 pub mod kernel;
 pub mod kernel_compat;
 pub mod memory;
+pub mod outbound_port;
+#[cfg(test)]
+mod outbound_port_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod priv_test_support;
 pub mod process_tracker;
