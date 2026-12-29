@@ -199,6 +199,7 @@ pub mod cgroup_mark;
 mod cgroup_mark_tests;
 pub mod error;
 pub mod kernel;
+pub mod kernel_compat;
 pub mod memory;
 pub mod process_tracker;
 #[cfg(test)]
