@@ -25,7 +25,7 @@ const fn m(c: &'static str, k: &'static str, t: Option<MapType>, cap: Option<u32
 }
 use MapType::*;
 
-/// Maps with a fixed kernel name (force-intercept maps listed per family; other tc / shared_network maps not yet).
+/// Maps with a fixed kernel name (including force-intercept, tc and shared_network maps).
 pub const MAPS: &[MapSpec] = &[
     m("cgroup_control", "sb_cg_control", Some(Array), Some(1), 0),
     m("cgroup_tcp_redirect", "sb_cg_tcp", Some(LruHash), None, 0),
@@ -57,6 +57,47 @@ pub const MAPS: &[MapSpec] = &[
     m("sb_proc_owner", "sb_proc_owner", Some(LruHash), None, 0),
     m("sb_proc_stats", "sb_proc_stats", Some(PerCpuArray), Some(crate::process::STAT_COUNT), 0),
     m("sb_proc_uid", "sb_proc_uid", Some(LpmTrie), None, NP),
+    // tc.go::newTC map overrides and shared_network_backend.go overrides (tc_self_sockets /
+    // tc_self_storage reuse sb_self_sockets / sb_self_store above).
+    m("tc_control", "sb_tc_ctl", Some(Array), Some(1), 0),
+    m("tc_bypass_marks", "sb_tc_byp_mark", Some(Array), Some(1), 0),
+    m("tc_listener_sockets", "sb_tc_listen", Some(SockMap), Some(4), 0),
+    m("tc_assignment", "sb_tc_assign", Some(Hash), None, NP),
+    m("tc_udp_lookup", "sb_tc_udplook", Some(Hash), None, NP),
+    m("tc_assignment_claim", "sb_tc_claim", Some(Hash), None, NP),
+    m("tc_stats", "sb_tc_stats", Some(PerCpuArray), None, 0),
+    m("tc_uid_policy", "sb_tc_uid", Some(LpmTrie), None, 0),
+    m("tc_local_bypass_ipv4", "sb_tc_lbypass4", Some(LpmTrie), None, NP),
+    m("tc_local_bypass_ipv6", "sb_tc_lbypass6", Some(LpmTrie), None, NP),
+    m("tc_shared_bypass_ipv4", "sb_tc_sbypass4", Some(LpmTrie), None, NP),
+    m("tc_shared_bypass_ipv6", "sb_tc_sbypass6", Some(LpmTrie), None, NP),
+    m("tc_include_source_ipv4", "sb_tc_insrc4", Some(LpmTrie), None, NP),
+    m("tc_include_source_ipv6", "sb_tc_insrc6", Some(LpmTrie), None, NP),
+    m("tc_exclude_source_ipv4", "sb_tc_exsrc4", Some(LpmTrie), None, NP),
+    m("tc_exclude_source_ipv6", "sb_tc_exsrc6", Some(LpmTrie), None, NP),
+    m("tc_include_source_mac", "sb_tc_insmac", Some(Hash), None, NP),
+    m("tc_exclude_source_mac", "sb_tc_exsmac", Some(Hash), None, NP),
+    m("tc_host_ipv4", "sb_tc_host4", Some(Hash), None, NP),
+    m("tc_host_ipv6", "sb_tc_host6", Some(Hash), None, NP),
+    m("tc_local_bypass_port", "sb_tc_lport", Some(Hash), None, NP),
+    m("tc_shared_bypass_port", "sb_tc_sport", Some(Hash), None, NP),
+    m("shared_control", "sb_sh_control", Some(Array), Some(1), 0),
+    m("shared_stats", "sb_sh_stats", Some(PerCpuArray), None, 0),
+    m("shared_flow_by_original", "sb_sh_orig", Some(Hash), None, NP),
+    m("shared_bypass_flow", "sb_sh_bypass", Some(LruHash), None, 0),
+    m("shared_flow_by_token", "sb_sh_token", Some(Hash), None, NP),
+    m("shared_host_ipv4", "sb_sh_host4", Some(Hash), None, NP),
+    m("shared_host_ipv6", "sb_sh_host6", Some(Hash), None, NP),
+    m("shared_include_source_ipv4", "sb_sh_inc4", Some(LpmTrie), None, NP),
+    m("shared_include_source_ipv6", "sb_sh_inc6", Some(LpmTrie), None, NP),
+    m("shared_exclude_source_ipv4", "sb_sh_exc4", Some(LpmTrie), None, NP),
+    m("shared_exclude_source_ipv6", "sb_sh_exc6", Some(LpmTrie), None, NP),
+    m("shared_include_source_mac", "sb_sh_inmac", Some(Hash), None, NP),
+    m("shared_exclude_source_mac", "sb_sh_exmac", Some(Hash), None, NP),
+    m("shared_bypass_port", "sb_sh_port", Some(Hash), None, 0),
+    m("shared_scratch", "sb_sh_scratch", Some(PerCpuArray), Some(1), 0),
+    m("tc_return", "sb_tc_return", Some(Hash), None, 0),
+    m("tc_return_frag", "sb_tc_rfrag", Some(LruHash), None, 0),
     // force-intercept: cgroup_maps.go / tc.go / shared_network_backend.go use
     // addDynamicForceMapOverrides, icmp_echo_reply_backend.go uses addForceMapOverrides.
     m("cgroup_force4", "sb_cg_force4", Some(LpmTrie), None, NP),
