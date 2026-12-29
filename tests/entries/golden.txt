@@ -30,8 +30,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 6aeebdc6402c
 tree: ./token 600 <32 hex>
 == install: fresh, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -63,8 +63,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 6aeebdc6402c
 tree: ./token 600 <32 hex>
 == install: again, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -96,9 +96,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 d7fe301ee1ec
-tree: ./settings.ini.new 644 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 6aeebdc6402c
+tree: ./settings.ini.new 644 6aeebdc6402c
 tree: ./token 600 <32 hex>
 == install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -187,9 +187,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 ecbb524489a1
-tree: ./settings.ini.new 644 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 0d77ea4c688f
+tree: ./settings.ini.new 644 6aeebdc6402c
 tree: ./token 600 tok
 upgrade: old httpd killed
 == install: panel-upgraded core newer than the bundled one (exit 0)
@@ -224,8 +224,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 6aeebdc6402c
 tree: ./token 600 <32 hex>
 == install: WEB_AUTO_START=0, BOOTMODE=true (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -258,9 +258,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 1b71f3c5e095
-tree: ./settings.ini 600 2548a7eae657
-tree: ./settings.ini.new 644 d7fe301ee1ec
+tree: ./scripts/settings.def 755 6d6a554665ea
+tree: ./settings.ini 600 b089295e0a7a
+tree: ./settings.ini.new 644 6aeebdc6402c
 tree: ./token 600 <32 hex>
 == install: not arm64 (exit 1)
 abort: ! arm64 only
@@ -276,7 +276,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 d7fe301ee1ec
+tree: ./settings.ini 644 6aeebdc6402c
 == boot: AUTO_START=0 (exit 0)
 call: getprop sys.boot_completed
 call: concordd web start caller=service.sh boot
@@ -284,7 +284,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 244b4b335b23
+tree: ./settings.ini 644 c62b05be79fa
 == boot: WEB_AUTO_START=0, AUTO_START quoted (exit 0)
 call: getprop sys.boot_completed
 call: concordd service start caller=service.sh boot
@@ -292,13 +292,13 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 bc44cbf8d594
+tree: ./settings.ini 644 6c1fdb4af97c
 == boot: module disabled (exit 0)
 modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 d7fe301ee1ec
+tree: ./settings.ini 644 6aeebdc6402c
 == action (exit 0)
 call: concordd service action caller=action.sh
 modpath: files left

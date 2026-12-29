@@ -155,6 +155,8 @@ REV_KEEP=10
 # ---- R3-4 Wi-Fi auto direct ----
 # Wi-Fi names (SSIDs, space separated; empty = off): while the phone's default network is one of
 # them the core is switched to direct mode, and back to the mode it had when the phone leaves it.
+# A name with spaces goes between single quotes: Home 'My Cafe 5G' (an apostrophe inside a name,
+# as in Bob's, needs none).
 # A mode chosen by hand meanwhile is left alone until the phone leaves that Wi-Fi. Since Android 10
 # the name may be hidden while location is off (the panel says so; nothing is switched then).
 WIFI_DIRECT_SSIDS=""

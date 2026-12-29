@@ -79,6 +79,14 @@ fn settings() {
     c.has(&old, "^GEO_UPDATE_HOURS=24$", "migrate: missing key added with its default");
     c.has(&old, "^EBPF_STEER_MARK=0x10000000$", "migrate: eBPF keys added");
     c.has(&old, "experimental (needs IPV6_TPROXY=1)", "migrate: added key comes with its comment");
+    // WIFI_DIRECT_SSIDS: the comment names the single-quote form for names with spaces (F2-3), in
+    // the shipped settings.ini and in what migration adds from settings.def
+    c.has(
+        &repo.join("files/settings.ini"),
+        "between single quotes: Home 'My Cafe 5G'",
+        "settings.ini: WIFI_DIRECT_SSIDS comment names the quoted form",
+    );
+    c.has(&old, "between single quotes: Home 'My Cafe 5G'", "migrate: WIFI_DIRECT_SSIDS comment names the quoted form");
     c.has(&old, &format!("^SETTINGS_SCHEMA={schema}$"), "migrate: schema recorded");
     let n = count(&old, "^[A-Z_]*=");
     let m = count(&ini, "^[A-Z_]*=");
