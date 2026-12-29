@@ -187,16 +187,12 @@ impl Def {
 pub const FAKE6_ULA: &str = "fd00:c0c0::1";
 pub const FAKE6_DOC: &str = "2001:db8:c0c0::1";
 
-/// Same rule as the old ebpf.sh fake6_valid (ebpf.rs) and kited's fake_addr_ok: an IPv6 address that is not ::/96,
-/// ::ffff:0:0/96, link-local, multicast, or real global (2000::/3 outside 2001:db8::/32).
+/// An IPv6 address that can be the fake source (`local.fake6`): not ::/96, ::ffff:0:0/96, link-local,
+/// multicast, or real global (2000::/3 outside 2001:db8::/32). One rule with the listener config's
+/// `local.fake6` check and the core (`concord_core_ebpf` `fake6::fake_addr_ok`):
+/// `core_ebpf_config::inbound::fake6_addr_ok`, so settings never accept an address the core refuses.
 pub fn fake6_ok(v: &str) -> bool {
-    let Ok(a) = v.parse::<std::net::Ipv6Addr>() else { return false };
-    let s = a.segments();
-    !(s[..6].iter().all(|&x| x == 0)
-        || (s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff)
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] & 0xff00) == 0xff00
-        || ((s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)))
+    v.parse::<std::net::Ipv6Addr>().is_ok_and(|a| core_ebpf_config::inbound::fake6_addr_ok(&a).is_ok())
 }
 
 /// The fake IPv6 address `concordd ebpf` passes to kited for these settings (FAKE6 when valid, else by
