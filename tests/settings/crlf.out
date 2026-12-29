@@ -7,15 +7,12 @@ SETTINGS_SCHEMA=6
 # Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install
 # when there are no profiles yet. Without profiles, it still replaces __SUB_URL__ in profile.yaml.
 # If you replace profile.yaml with your own full Clash profile, keep:
-#   tproxy-port: 7893 / dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   (concordd writes them itself; a tproxy-port there is dropped, the eBPF inbound has its own)
 SUB_URL=""
 
 # 1 = start automatically at boot (only when KernelSU itself is active at boot)
 AUTO_START=1
-
-# 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
-#     System uids 1000/1001 (VoLTE/IMS) are not touched.
-BLOCK_IPV6=1
 
 # Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
 # proxy = only PROXY_PACKAGES go through the proxy. Space separated: 包名 (every Android user) or 用户ID:包名 (that user only, e.g. 10:com.example.app for user 10).
@@ -29,9 +26,6 @@ PROXY_PACKAGES=""
 # always through the proxy; exclude = always direct (NetProxy root_policy). Not applied when only the
 # shared path is on. With include and EBPF_LOCAL_INCLUDE_ANDROID_USER set, that list must name user 0.
 ROOT_POLICY="include"
-
-# Ports and marks (must match profile.yaml)
-TPROXY_PORT=7893
 
 CONTROLLER_PORT=9090
 
@@ -92,18 +86,6 @@ WEB_PORT=9091
 
 # 1 = start the panel backend at boot / with the core, independent of the core
 WEB_AUTO_START=1
-
-# ---- r8-fix13 watchdog ----
-# 1 = restart the core automatically when it dies (backoff 2s/5s/15s/60s, gives up after
-# WATCHDOG_MAX crashes in 10 minutes)
-WATCHDOG=1
-
-# open = take the data plane down while the core is dead (apps go direct, nothing breaks)
-# closed = keep it and block what it would steer (apps stay offline until the core is back;
-#          nothing leaks direct)
-FAIL_MODE=open
-
-WATCHDOG_MAX=5
 
 # ---- r8-fix14 subscriptions ----
 # 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)

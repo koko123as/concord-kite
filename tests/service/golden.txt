@@ -101,7 +101,7 @@ out: REJECTED 核心没有接受这份修订
 log: [<time>] <svc> rollback <ts>: by (not set); parents: <p>
 ctl: PUT /configs?force=true auth=Bearer <tok> {"path":"<T>/data/run/profile.next.yaml"}
 == service revisions (exit 0)
-out: [{"ts":<ts>,"how":"start","profile":"","size":3305,"current":true}]
+out: [{"ts":<ts>,"how":"start","profile":"","size":3279,"current":true}]
 == service apply (controller does not answer: restart) (exit 0)
 out: [<time>] controller did not take the profile (no answer), restarting the core
 out: OK 已重启核心；还没有配置，核心先以直连模式运行；在面板「配置」里添加订阅后自动生效
@@ -139,9 +139,8 @@ out: -- 6 raw query to core 127.0.0.1:<DNS> (answer ends in c6 12 .. .. = 198.18
 out: -- 7 raw query to 192.168.1.1:53 as root (goes through the DNS redirect)
 out: -- 8 dns rule counters
 out: -- ip rule
-out: -- ipv6 (IPV6_TPROXY=0, active=0)
+out: -- ipv6 (EBPF_LOCAL_IPV6=1, EBPF_SHARED_IPV6=1)
 out: fake v6 (IPV6_FAKE=0): no kited event
-out: core tcp6 listen on <TP>: 0
 out: -- data plane
 out: eBPF data plane: active (stub)
 out: -- eBPF network view

@@ -18,6 +18,11 @@ INFO: HEALTH_MIN_INTERVAL 已不再使用（已删除：不再改写健康检查
 INFO: KEEPALIVE_TUNE 已不再使用（已删除：不再改写 keep-alive / tcp-concurrent（NetProxy 没有））
 INFO: SKIP_BAD_NODES 已不再使用（已删除：核心不能解析的节点不再被跳过，配置原样交给核心校验（NetProxy 没有））
 INFO: UPDATE_VIA_CORE 已不再使用（已删除：模块更新检查直接下载（核心更新已删除，NetProxy 没有经核心更新））
+INFO: BLOCK_IPV6 已不再使用（已删除：IPv6 快速失败属 iptables 兜底（eBPF 入站按 EBPF_LOCAL_IPV6 / EBPF_SHARED_IPV6 接管 IPv6））
+INFO: FAIL_MODE 已不再使用（已删除：sing-box 没有（核心退出时不再拦截或拆除辅助规则））
+INFO: WATCHDOG 已不再使用（已删除：核心意外退出只记录、不自动重启（NetProxy 不重启 sing-box））
+INFO: WATCHDOG_MAX 已不再使用（已删除：核心不再自动重启（NetProxy 不重启 sing-box））
+INFO: TPROXY_PORT 已不再使用（已删除：eBPF 入站自建内部监听，核心不再开 tproxy-port）
 ROOT_POLICY added
 WIFI_POLICY_MODE added
 WIFI_WHITELIST added

@@ -1,11 +1,9 @@
 SUB_URL added
-BLOCK_IPV6 added
 SUB_DNS added
 APP_MODE added
 BYPASS_PACKAGES added
 PROXY_PACKAGES added
 ROOT_POLICY added
-TPROXY_PORT added
 DNS_PORT added
 CONTROLLER_PORT added
 PROBE_PORT added
@@ -24,9 +22,6 @@ FAKE6 added
 SUB_UA added
 WEB_PORT added
 WEB_AUTO_START added
-WATCHDOG added
-FAIL_MODE added
-WATCHDOG_MAX added
 SUB_AUTO_UPDATE added
 SUB_CHECK_MINUTES added
 GEO_AUTO_UPDATE added

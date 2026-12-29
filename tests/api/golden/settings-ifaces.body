@@ -1,1 +1,1 @@
-{"ok":false,"error":"HOTSPOT_IFACES 含不允许的字符"}
+{"ok":false,"error":"EBPF_SHARED_INTERFACE 只能填网卡的完整名字（不能用通配）"}
