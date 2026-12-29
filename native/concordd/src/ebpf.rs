@@ -438,6 +438,10 @@ impl Eb {
         if v6 && self.on("IPV6_FAKE") {
             m.insert("fake6", Value::str(self.fake6.clone()));
         }
+        // EBPF_LOCAL_PLANE: the experimental cgroup socket plane; tc (the default) writes nothing
+        if let Some(plane) = local_plane(&self.d("EBPF_LOCAL_PLANE", "tc")) {
+            m.insert("local-plane", Value::str(plane));
+        }
         m.insert("run-dir", Value::str(Self::s(&self.krun())));
         m.insert("pin-dir", Value::str(Self::s(&self.p.kited_pin)));
         m.insert("log-file", Value::str(Self::s(&self.run("kited.log"))));
@@ -1051,8 +1055,29 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+/// settings.ini EBPF_LOCAL_PLANE as the `ebpf:` section's `local-plane`: Some("cgroup") for the
+/// experimental cgroup socket plane, None for `tc` (the default, the key is left out) and
+/// anything else (settings.def only allows tc / cgroup).
+pub fn local_plane(v: &str) -> Option<&'static str> {
+    match v.trim().trim_matches('"').trim() {
+        "cgroup" => Some("cgroup"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn local_plane_setting() {
+        assert_eq!(local_plane("cgroup"), Some("cgroup"));
+        assert_eq!(local_plane("\"cgroup\""), Some("cgroup"));
+        assert_eq!(local_plane(" cgroup "), Some("cgroup"));
+        assert_eq!(local_plane("tc"), None);
+        assert_eq!(local_plane(""), None);
+        assert_eq!(local_plane("iptables"), None);
+    }
+
     use super::*;
 
     fn up(body: &str) -> Core {
