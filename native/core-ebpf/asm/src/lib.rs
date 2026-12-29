@@ -7,10 +7,12 @@
 //! * [`process_tracker`] – `process_tracker.go` (`sb_proc_*`).
 //! * [`probes`] – capability probes (`sb_rel_probe`, getpeername, cgroup mark, redirect-peer),
 //!   the netd placeholder (`sb_hook_allow`) and the tc / cgroup netns-cookie guards.
+//! * [`map_count`] – `sb_map_count` and its record decoder.
 //!
 //! Kernel program names come from `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`.
 
 pub mod insn;
+pub mod map_count;
 pub mod probes;
 pub mod process_tracker;
 pub mod self_bypass;
