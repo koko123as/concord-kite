@@ -19,6 +19,7 @@ pub mod android_uid;
 pub mod config;
 pub mod diagnostic;
 pub mod duration;
+pub mod events;
 pub mod inbound;
 pub mod kernel_probe;
 pub mod options;
