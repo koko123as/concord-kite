@@ -25,8 +25,6 @@ mod cngate;
 mod cnx;
 mod ebpf;
 mod ebpfdiag;
-mod ebpfprobe;
-mod exitip;
 mod fake6;
 mod fetch;
 mod gen;

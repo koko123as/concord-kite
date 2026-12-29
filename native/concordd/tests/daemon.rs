@@ -120,6 +120,10 @@ fn daemon() {
     // (concord-stub role daemon-dl; its settings travel with the copy the profile worker runs)
     stub_with(d.join("bin/curl"), "daemon-dl", &[("STUB_DIR", &ts)]);
     write(d.join("run/Country.mmdb"), "country v1");
+    // kite-cn (kitecn.rs) downloaded a moment ago: not due in this run, so the updater's profile and
+    // geo jobs below are not queued behind a download of the real list
+    write(d.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n");
+    write(d.join("run/kite-cn.stamp"), format!("{}\n", now()));
     let mut m = Dm {
         t: t.clone(),
         d: d.clone(),
@@ -299,7 +303,7 @@ fn daemon() {
     );
     sleep(1.0);
     let n = count(&calls, "profile-dl https://sub.example.com/b");
-    c.check(n == 1, "updater: failed profile waits 30 min (no retry loop)", format!("updater retried {n} times"));
+    c.check(n == 1, "updater: failed profile waits (no retry loop; worker.go retry delay)", format!("updater retried {n} times"));
     let r: i64 = read(d.join("profiles/pb/meta"))
         .lines()
         .find_map(|l| l.strip_prefix("retry_at=").map(|v| v.parse().unwrap_or(0)))
@@ -629,83 +633,9 @@ fn daemon() {
     let (code, _) = m.api("POST", "a=update&op=core");
     c.check(code == "400", "core upgrade: gone (bad op)", format!("op=core: {code}"));
 
-    // ---- exit address through the core's probe listener (fake listener checks the proxy request)
-    let pp = free_port();
-    sed_key(&ini, "PROBE_PORT", &pp.to_string());
-    m.b(&["ctl", "core-stop"]);
-    rm(d.join("run/concord.pid"));
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "200" && body.contains("\"running\":false"),
-        "exitip: core stopped -> running:false (not an error answer)",
-        format!("exitip stopped: {code} {body}"),
-    );
-    m.api("POST", "a=core&op=start");
-    // the core's probe listener (was probe.py): logs each request line, wants the panel token,
-    // answers the exit lookup ("ok") or fails like a dead node ("down")
-    let plog = t.join("probe.log");
-    let probe = |mode: &'static str| {
-        let log = plog.clone();
-        let want = format!("Basic {}", b64(b"probe:tok"));
-        http::serve_until_drop(pp, move |mut c| {
-            use std::io::{Read, Write};
-            let mut buf = vec![0u8; 4096];
-            let n = c.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            append(&log, format!("{}\n", req.split("\r\n").next().unwrap_or("")));
-            let ans: Vec<u8> = if !req.contains(&want) {
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec()
-            } else if mode == "down" {
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed".to_vec()
-            } else if req.starts_with("GET http://ip-api.com/json/") {
-                let b = br#"{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}"#;
-                let mut r =
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len())
-                        .into_bytes();
-                r.extend_from_slice(b);
-                r
-            } else {
-                b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec()
-            };
-            let _ = c.write_all(&ans);
-        })
-    };
-    let prb = probe("ok");
-    sleep(0.5);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "200"
-            && body.contains("\"ip\":\"203.0.113.7\"")
-            && body.contains("\"countryCode\":\"SG\"")
-            && body.contains("\"org\":\"Example Net\""),
-        "exitip: through the core's probe listener",
-        format!("exitip: {code} {body}"),
-    );
-    c.check(
-        has(&plog, "^GET http://ip-api.com/json/"),
-        "exitip: absolute-form proxy request with the panel token",
-        format!("probe log: {}", read(&plog)),
-    );
-    drop(prb);
-    let prb = probe("down");
-    sleep(0.5);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "502"
-            && body.contains("\"error\":\"出口查询失败\"")
-            && body.contains("HTTP 502")
-            && body.contains("dial failed"),
-        "exitip: node down -> 502 with the core's answer",
-        format!("exitip down: {code} {body}"),
-    );
-    drop(prb);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "502" && body.contains(&format!("127.0.0.1:{pp} 没有打开")),
-        "exitip: no listener -> says the port and what to do",
-        format!("exitip refused: {code} {body}"),
-    );
-    c.has(&slog, "exitip: ", "exitip failure logged");
+    // the exit address lookup (a=exitip, exitip.rs) is gone: NetProxy has none
+    let (code, _) = m.api("GET", "a=exitip");
+    c.check(code == "404", "exitip: gone (unknown action)", format!("exitip: {code}"));
     m.b(&["ctl", "core-stop"]);
     rm(d.join("run/concord.pid"));
 

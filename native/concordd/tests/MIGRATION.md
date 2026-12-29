@@ -114,3 +114,18 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `tests/geo.rs` "direct-cn: new Country.mmdb -> updated, core reloaded"、"direct-cn: cn4.txt only IPv4 CIDRs, cn6.txt only IPv6 CIDRs"、"direct-cn: service.log counts the lists"、"direct-cn: no IPv4-mapped / 6to4 / Teredo alias in cn6.txt"、"direct-cn: same database, lists present -> no rewrite, no reload"、"direct-cn: a missing list is written again and the core reloads"、"direct-cn: no temporary files left in run/kited"、"direct-cn off: the database is updated, no lists written" | 删除：geo 更新不再写 CN 列表（kite-cn 由 kitecn.rs 下载） |
 | `src/updater.rs` `plan_from_files` | 迁移：加 kite-cn 任务（缺文件立即、否则 stamp + 1 天、失败退避） |
 | （无）订阅失败重试 | 新增 `src/updater.rs` `retry_like_netproxy_worker`：照 NetProxy worker.go workerRetryDelay / classifyWorkerError（网络类 1 分钟起翻倍至 1 小时，其余 15 分钟起翻倍至 6 小时；原固定 30 分钟） |
+
+## b3 第 5 步（部分）：删除 exitip.rs、ebpfprobe.rs；localPlane 读 EBPF_LOCAL_DATA_PLANE
+
+`?a=exitip`（经核心 probe 监听查出口 IP，NetProxy 没有）与 `concordd ebpf probe` / `?a=ebpf_probe` / 启动前能力预检（ebpfprobe.rs）删除：NetProxy 只在请求时探测（host/ebpf.go ProbeEBPF，即 b3 的 `?a=ebpf_diag` → `concord tools ebpf status --json`），能力不足由核心监听器启动失败报告。`exitip::dechunk` 移到 `service.rs`（控制接口 chunked 回答仍需要）。`status.localPlane.setting` 改报 `EBPF_LOCAL_DATA_PLANE`（socket_assign / cgroup），不再读旧键 `EBPF_LOCAL_PLANE`。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `src/exitip.rs` `fields` | 迁移到 `src/service.rs` `dechunk_joins_chunks`（chunked 解码部分）；出口字段解析随功能删除 |
+| `src/exitip.rs` `base64`、`through_the_core` | 删除：probe 监听的 Basic 认证与代理请求只服务于出口查询 |
+| `src/ebpfprobe.rs` `reasons`、`a_capable_phone_passes`、`missing_required_capabilities_are_reasons`、`cgroup_hooks_are_required_only_for_the_cgroup_plane`、`btf_and_risky_kernels_only_warn`、`conflicts_and_no_root`、`json_has_the_contract_fields_and_the_raw_checks` | 删除：预检本体删除；按需诊断见 `src/ebpfdiag.rs` 的用例（解析 `concord tools ebpf status --json`） |
+| `src/ebpf.rs` `probe_config_follows_local_plane` | 删除：`Eb::probe_config` 只供预检 |
+| `src/ebpf.rs` `local_plane_status_reads_the_cgroup_feature` | 迁移：改用 `EBPF_LOCAL_DATA_PLANE`，并断言旧键 `EBPF_LOCAL_PLANE=cgroup` 不再被读取（回落定义默认 socket_assign） |
+| `tests/daemon.rs` "exitip: core stopped -> running:false"、"exitip: through the core's probe listener"、"exitip: absolute-form proxy request with the panel token"、"exitip: node down -> 502…"、"exitip: no listener -> says the port…"、"exitip failure logged" | 删除（功能删除）；新增反向断言 "exitip: gone (unknown action)" |
+| `tests/api.rs` "ebpf_probe: the probe's JSON"、"runs concordd ebpf probe --json"、"POST too"、"a failing probe is an error with its reason" | 删除（功能删除）；新增反向断言 "ebpf_probe: gone (unknown action)"；按需诊断见 `?a=ebpf_diag` 用例 |
+| `tests/service.rs` "preflight: start refused, no core"、"reason in service.log"、"reason in run/last_error"、"run/ebpf.probe.json written"、"preflight passed: core started"、"warning logged, report saved" | 改为反向断言 "no preflight: start not refused by a failing probe, nothing probed" |

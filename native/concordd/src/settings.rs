@@ -979,7 +979,7 @@ mod tests {
         }
         // EBPF_LOCAL_DATA_PLANE (was EBPF_LOCAL_PLANE): regen only; the core's listener factory
         // refuses a data plane the kernel lacks (sing-box NewInbound) instead of the old restart +
-        // ebpfprobe preflight
+        // ebpfprobe preflight (deleted in b3)
         let lp = d.key("EBPF_LOCAL_DATA_PLANE").unwrap();
         assert!(lp.edit && lp.regen && !lp.restart);
         assert!(d.key("BLOCK_IPV6").unwrap().dp);

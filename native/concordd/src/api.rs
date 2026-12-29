@@ -266,8 +266,6 @@ fn api(p: &Paths, req: &Request) -> R {
         "logs" => logs(&c),
         "resources" => Ok(json("200 OK", resources(p))),
         "diag" => diag(&c),
-        "exitip" => exitip(&c),
-        "ebpf_probe" => ebpf_probe(&c),
         "ebpf_diag" => ebpf_diag(&c),
         "mode" => mode(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
@@ -953,29 +951,6 @@ fn update(c: &Ctx) -> R {
     }
 }
 
-/// a=exitip: the core's exit address, looked up through the core (crate::exitip)
-fn exitip(c: &Ctx) -> R {
-    if !c.running() {
-        // not a failure of the lookup: the panel asks right as the core stops or restarts
-        return Ok(json("200 OK", "{\"ok\":false,\"running\":false,\"error\":\"核心未运行\"}".into()));
-    }
-    let port = c.ini.num("PROBE_PORT", 7894) as u16;
-    match crate::exitip::lookup(port, &c.tok, Duration::from_secs(10), crate::exitip::PROVIDERS) {
-        Ok(i) => Ok(json("200 OK", crate::exitip::to_json(&i, port))),
-        Err(e) => {
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            // one line per new reason, not one per dashboard poll
-            if let Ok(mut l) = LAST.lock() {
-                if *l != e {
-                    crate::util::log(c.p, "concordd", &format!("exitip: {e}"));
-                    *l = e.clone();
-                }
-            }
-            Err(fail_d("出口查询失败", &redact(&e, &c.tok), "502 Bad Gateway"))
-        }
-    }
-}
-
 fn logs(c: &Ctx) -> R {
     let f = match c.q("f").as_str() {
         "core" => c.p.run.join("concord.log"),
@@ -1020,29 +995,6 @@ fn diag(c: &Ctx) -> R {
         s.pop();
     }
     Ok(text(s))
-}
-
-/// eBPF capability diagnosis (`concordd ebpf probe --json`, ebpfprobe.rs): `{tc, lpm_v4, lpm_v6,
-/// cgroup_sock, btf, kernel, ok, reasons[], conclusion, warnings[], items[], checks[], at}`. A read
-/// (no state lock, GET or POST); run in a child with a cap, one at a time. `ok:false` is a normal
-/// answer (200): the reasons are the content.
-fn ebpf_probe(c: &Ctx) -> R {
-    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_g) = PROBE.try_lock() else {
-        return Err(fail("eBPF 诊断正在进行，请稍后再试", "409 Conflict"));
-    };
-    let o = run_ebpf(c.p, &["probe", "--json"], false, Limit::Quick);
-    if o.timed_out {
-        return Err(timeout("eBPF 诊断", Limit::Quick));
-    }
-    match crate::json::parse(o.stdout.trim()) {
-        Ok(v) if v.get("ok").is_some() => Ok(json("200 OK", crate::json::compact(&v))),
-        _ => {
-            let why = o.stderr.trim();
-            let d = if why.is_empty() { format!("退出码 {}", o.code) } else { why.to_string() };
-            Err(fail_d("eBPF 诊断失败", &d, "500 Internal Server Error"))
-        }
-    }
 }
 
 /// a=ebpf_diag (GET): the core's eBPF preflight for the current settings, run by concordd

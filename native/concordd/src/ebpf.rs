@@ -40,7 +40,7 @@ use crate::json::{self, Map, Value};
 use crate::settings::{self, Ini, FAKE6_DOC, FAKE6_ULA};
 use crate::util::{alive, cat, local_time, read_text, Paths};
 
-const USAGE: &str = "usage: concordd ebpf status|diag|probe [--json]";
+const USAGE: &str = "usage: concordd ebpf status|diag [--json]";
 const RULES_USAGE: &str = "usage: concordd service rules up|down";
 pub(crate) const IPT: &str = "iptables -w 64";
 pub(crate) const IP6T: &str = "ip6tables -w 64";
@@ -467,43 +467,6 @@ impl Eb {
     /// EBPF_LOCAL_PLANE (tc, the default, or cgroup): how the phone's own traffic is taken
     pub fn local_plane(&self) -> String {
         self.d("EBPF_LOCAL_PLANE", "tc")
-    }
-
-    /// The configuration `Ebpf::probe` checks against (ebpfprobe.rs): the core section's port,
-    /// marks, table, rule preference, tc priority, IPv6 / fake IPv6, hotspot interfaces and
-    /// directories, without the per-app selection (the probe checks no uid) and without writing
-    /// the uid file.
-    pub fn probe_config(&self) -> concord_core_ebpf::Config {
-        let u32of = |s: &str| u32::try_from(shnum(s)).unwrap_or(0);
-        let v6 = self.on("IPV6_TPROXY");
-        concord_core_ebpf::Config {
-            enable: true,
-            port: u16::try_from(shnum(&self.tproxy_port)).ok(),
-            mark: u32of(&self.routing_mark),
-            steer_mark: u32of(&self.steer_mark),
-            table: u32of(&self.ebpf_table),
-            rule_pref: u32of(&self.ebpf_pref),
-            tc_prio: u16::try_from(shnum(&self.tc_prio)).unwrap_or(1),
-            v6,
-            fake6: if v6 && self.on("IPV6_FAKE") { self.fake6.parse().ok() } else { None },
-            shared_ifaces: if self.on("PROXY_HOTSPOT") {
-                self.hotspot_ifaces.split_whitespace().map(str::to_string).collect()
-            } else {
-                Vec::new()
-            },
-            run_dir: Some(self.krun()),
-            pin_dir: self.p.kited_pin.clone(),
-            // the plane the core section asks for (`local-plane`, the same reading as
-            // core_section): cgroup makes the probe check the socket hooks where the core would
-            // attach them; settings.ini has no cgroup-path, so the core resolves it (None) too
-            local_plane: if local_plane(&self.local_plane()).is_some() {
-                concord_core_ebpf::LocalPlane::Cgroup
-            } else {
-                concord_core_ebpf::LocalPlane::Tc
-            },
-            cgroup_path: None,
-            ..concord_core_ebpf::Config::default()
-        }
     }
 
     // ------------------------------------------------------------------ uids
@@ -1088,7 +1051,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             print(&e.diag_text());
             0
         }
-        "probe" => crate::ebpfprobe::main(p, &args[1..]),
         _ => {
             println!("{USAGE}");
             1
@@ -1136,7 +1098,14 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
 /// daemon keeps in run/ebpf.features: `active`, `off`, `failed: why`; "" when not known yet or
 /// on tc).
 pub fn local_plane_status(p: &Paths, ini: &Ini) -> String {
-    let cg = local_plane(ini.raw("EBPF_LOCAL_PLANE").unwrap_or("tc")).is_some();
+    // EBPF_LOCAL_DATA_PLANE (schema 6: socket_assign / cgroup; was EBPF_LOCAL_PLANE tc / cgroup)
+    let setting = ini
+        .raw("EBPF_LOCAL_DATA_PLANE")
+        .map(|v| v.trim().trim_matches('"').trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| crate::settings::def_default(crate::settings::DEF, "EBPF_LOCAL_DATA_PLANE"))
+        .unwrap_or_else(|| "socket_assign".into());
+    let cg = local_plane(&setting).is_some();
     let state = if cg {
         read_text(&p.run.join("ebpf.features"))
             .unwrap_or_default()
@@ -1146,11 +1115,7 @@ pub fn local_plane_status(p: &Paths, ini: &Ini) -> String {
     } else {
         String::new()
     };
-    format!(
-        "{{\"setting\":{},\"state\":{}}}",
-        crate::util::json_str(if cg { "cgroup" } else { "tc" }),
-        crate::util::json_str(&state)
-    )
+    format!("{{\"setting\":{},\"state\":{}}}", crate::util::json_str(&setting), crate::util::json_str(&state))
 }
 
 fn generation(c: &Core) -> Option<String> {
@@ -1214,14 +1179,18 @@ mod tests {
         let run = d.join("run");
         std::fs::create_dir_all(&run).unwrap();
         let p = Paths { dir: d.clone(), run: run.clone(), ..Paths::from_env() };
-        let tc = Ini::parse("EBPF_LOCAL_PLANE=tc\n");
-        let cg = Ini::parse("EBPF_LOCAL_PLANE=cgroup\n");
-        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        // EBPF_LOCAL_DATA_PLANE (schema 6); unset: the definition's default socket_assign; the old
+        // EBPF_LOCAL_PLANE line is not read
+        let sa = Ini::parse("EBPF_LOCAL_DATA_PLANE=\"socket_assign\"\n");
+        let cg = Ini::parse("EBPF_LOCAL_DATA_PLANE=cgroup\n");
+        let old = Ini::parse("EBPF_LOCAL_PLANE=cgroup\n");
+        assert_eq!(local_plane_status(&p, &sa), r#"{"setting":"socket_assign","state":""}"#);
         assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":""}"#);
+        assert_eq!(local_plane_status(&p, &old), r#"{"setting":"socket_assign","state":""}"#);
         std::fs::write(run.join("ebpf.features"), "v6=active\ncgroup=failed: attach connect4: EPERM\n").unwrap();
         assert_eq!(local_plane_status(&p, &cg), r#"{"setting":"cgroup","state":"failed: attach connect4: EPERM"}"#);
-        // tc: a cgroup line left from before the switch is not shown
-        assert_eq!(local_plane_status(&p, &tc), r#"{"setting":"tc","state":""}"#);
+        // socket_assign: a cgroup line left from before the switch is not shown
+        assert_eq!(local_plane_status(&p, &sa), r#"{"setting":"socket_assign","state":""}"#);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1244,19 +1213,6 @@ mod tests {
         // still down with the old error: the reload did not bring it back
         let down = up(r#"{"running":false,"generation":3,"last_error":"e"}"#);
         assert_eq!(reload_verdict(&down, &down).as_deref(), Some("e"));
-    }
-
-    #[test]
-    fn probe_config_follows_local_plane() {
-        use concord_core_ebpf::LocalPlane;
-        let cg = eb_with("cg", "EBPF_LOCAL_PLANE=cgroup\n").probe_config();
-        assert_eq!((cg.local_plane, cg.cgroup_path.clone()), (LocalPlane::Cgroup, None));
-        let sp = eb_with("sp", "EBPF_LOCAL_PLANE=\"cgroup\"\n").probe_config();
-        assert_eq!(sp.local_plane, LocalPlane::Cgroup);
-        let tc = eb_with("tc", "EBPF_LOCAL_PLANE=tc\n").probe_config();
-        assert_eq!((tc.local_plane, tc.cgroup_path), (LocalPlane::Tc, None));
-        let bad = eb_with("bad", "EBPF_LOCAL_PLANE=iptables\n").probe_config();
-        assert_eq!(bad.local_plane, LocalPlane::Tc);
     }
 
     fn up(body: &str) -> Core {

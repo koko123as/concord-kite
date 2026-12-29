@@ -498,22 +498,9 @@ impl<'a> Svc<'a> {
             });
         }
         trim_log(&self.p.svc, 524288);
-        // eBPF capability preflight before the core starts (ebpfprobe.rs): missing required
-        // capabilities stop here with the reason in service.log and run/last_error; nothing
-        // switches to another plane on its own (NetProxy: "能力不足不会自动切换")
-        if !self.is_running() {
-            if let Some(r) = crate::ebpfprobe::preflight(self.p) {
-                if !r.ok {
-                    let m = crate::ebpfprobe::refusal(&r);
-                    self.log(&format!("ERROR: {m}"));
-                    let _ = fs::write(self.errf(), format!("{m}\n"));
-                    return 1;
-                }
-                if !r.warnings.is_empty() {
-                    self.log(&format!("eBPF 能力预检通过，注意：{}", r.warnings.join("；")));
-                }
-            }
-        }
+        // no capability preflight before the start (NetProxy probes only on request, host/ebpf.go
+        // ProbeEBPF = ?a=ebpf_diag): a kernel that cannot run the data plane makes the core's
+        // listener fail, and that error is what service.log and run/last_error show
         if !self.start_core() {
             self.stop_core();
             return 1;
@@ -1086,9 +1073,31 @@ pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Du
         let l = l.to_ascii_lowercase();
         l.starts_with("transfer-encoding:") && l.contains("chunked")
     }) {
-        bd = crate::exitip::dechunk(&bd);
+        bd = dechunk(&bd);
     }
     Some((code, String::from_utf8_lossy(&bd).into_owned()))
+}
+
+/// A chunked HTTP body joined (Transfer-Encoding: chunked; was exitip.rs); a cut body keeps what
+/// arrived.
+fn dechunk(b: &[u8]) -> Vec<u8> {
+    let mut o = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let Some(e) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let line = String::from_utf8_lossy(&b[i..i + e]).to_string();
+        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += e + 2;
+        if n == 0 || i + n > b.len() {
+            if i + n > b.len() {
+                o.extend_from_slice(&b[i.min(b.len())..]);
+            }
+            break;
+        }
+        o.extend_from_slice(&b[i..i + n]);
+        i += n + 2;
+    }
+    o
 }
 
 pub fn main(p: &Paths, args: &[String]) -> i32 {
@@ -1168,6 +1177,13 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dechunk_joins_chunks() {
+        // (was exitip.rs `fields`) the core's controller answers chunked
+        assert_eq!(super::dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
+        assert_eq!(super::dechunk(b"5\r\nab"), b"ab");
+    }
+
     #[test]
     fn reload_body_is_json() {
         assert_eq!(super::reload_body(std::path::Path::new("/data/run/p.yaml")), r#"{"path":"/data/run/p.yaml"}"#);
