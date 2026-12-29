@@ -15,87 +15,6 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  # eBPF data plane (DATAPLANE=ebpf): static aarch64 musl kited with the eBPF object embedded
-  kited:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: native/kited
-    env:
-      BPF_LINKER_VERSION: v0.13.0
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchains
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools llvm zstd file
-          rustup toolchain install stable --profile minimal --component rustfmt --target aarch64-unknown-linux-musl
-          rustup toolchain install nightly --profile minimal --component rust-src
-          curl -sSfL -o /tmp/bpf-linker.tar.zst \
-            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-aarch64-unknown-linux-musl.tar.zst"
-          tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
-          bpf-linker --version
-          rustc +nightly -vV
-
-      - name: Format
-        run: |
-          cargo +stable fmt --all --check
-          rustfmt +stable --edition 2021 --check ebpf/src/main.rs
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            native/kited/target
-            native/kited/ebpf/target
-            xtask/target
-          key: kited-${{ runner.arch }}-${{ hashFiles('native/kited/Cargo.lock', 'native/kited/ebpf/Cargo.lock', 'xtask/Cargo.lock') }}
-
-      - name: Build eBPF object and static binary
-        working-directory: .
-        run: cargo +stable xtask build-kited
-
-      - name: Inspect eBPF object
-        run: |
-          OBJ=ebpf/target/bpfel-unknown-none/release/kited-progs
-          llvm-objdump -h "$OBJ"
-          llvm-objdump -t "$OBJ" | grep -E 'kited_|KITED_'
-
-      # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
-      # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
-      - name: Check the eBPF object for reads of unwritten stack bytes
-        working-directory: .
-        run: cargo +stable xtask stackcheck native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs
-
-      - name: Unit tests
-        env:
-          KITED_BPF_OBJ: ${{ github.workspace }}/native/kited/ebpf/target/bpfel-unknown-none/release/kited-progs
-        run: cargo +stable test --release
-
-      - name: Package
-        run: |
-          BIN=target/aarch64-unknown-linux-musl/release/kited-ebpf
-          llvm-strip "$BIN" || strip "$BIN"
-          file "$BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
-          "$BIN" version
-          "$BIN" --help | grep -q 'steer-mark'
-          mkdir -p dist
-          cp "$BIN" dist/kited
-          (cd dist && sha256sum kited | tee kited.sha256)
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kited-arm64
-          path: |
-            native/kited/dist/kited
-            native/kited/dist/kited.sha256
-          if-no-files-found: error
-
   # the concord core, built from source: tools/core.lock (upstream commit) + native/core-patches,
   # static aarch64 musl, cross-compiled the way upstream's release workflow does it (musl-cross
   # gcc/g++ for the C/C++ parts such as BoringSSL), no Go (the optional Tailscale library is skipped)
@@ -117,7 +36,7 @@ jobs:
       - name: Install toolchains
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake clang libclang-dev file zstd
+          sudo apt-get install -y -qq cmake clang libclang-dev file zstd llvm
           rustup toolchain install stable --profile minimal
           # the eBPF programs: nightly + rust-src + bpf-linker, as in the core-ebpf job
           rustup toolchain install nightly --profile minimal --component rust-src
@@ -159,6 +78,17 @@ jobs:
           obj="$CARGO_TARGET_DIR/bpfel-unknown-none/release/core-ebpf-progs"
           file "$obj"
           echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
+
+      # the checks the kited job ran on its object, now on the object the core embeds
+      - name: Inspect the eBPF object
+        run: |
+          llvm-objdump -h "$CORE_EBPF_BPF_OBJ"
+          llvm-objdump -t "$CORE_EBPF_BPF_OBJ" | grep -E 'kited_|KITED_'
+
+      # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
+      # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
+      - name: Check the eBPF object for reads of unwritten stack bytes
+        run: cargo +stable xtask stackcheck "$CORE_EBPF_BPF_OBJ"
 
       - uses: actions/cache@v4
         with:
@@ -326,15 +256,11 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: [core, kited, concordd, panel]
+    needs: [core, core-ebpf, concordd, panel]
     # arm64 like the phone: the pinned qjs / curl / concord and the daemon run natively in the tests
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: kited-arm64
-          path: dist-kited
       - uses: actions/download-artifact@v4
         with:
           name: concordd-arm64
@@ -350,17 +276,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.12.0'
-      - name: Add kited and concordd to the module
+      - name: Add the core and concordd to the module
         run: |
-          (cd dist-kited && sha256sum -c kited.sha256)
           (cd dist-concordd && sha256sum -c concordd.sha256)
           (cd dist-core && sha256sum -c concord.sha256)
-          cp dist-kited/kited files/bin/kited
           cp dist-concordd/concordd files/bin/concordd
           cp dist-core/concord files/bin/concord
           # artifacts do not keep the exec bit; the tests run concordd from here
-          chmod 755 files/bin/kited files/bin/concordd files/bin/concord
-          rm -rf dist-kited dist-concordd dist-core
+          chmod 755 files/bin/concordd files/bin/concord
+          rm -rf dist-concordd dist-core
       - name: Install toolchain (cargo xtask, integration tests)
         run: rustup toolchain install stable --profile minimal
       - name: Third-party binaries (pinned versions, sha256 checked; the core comes from the core job)
@@ -432,10 +356,12 @@ jobs:
         run: |
           chmod 755 *.sh files/bin/*
           chmod 644 files/bin/concord.tag
-          for b in kited concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
+          for b in concordd concord curl qjs gidrun; do test -x files/bin/$b || { echo "files/bin/$b missing"; exit 1; }; done
           test -f files/run/ui/index.html || { echo "panel (files/run/ui) missing"; exit 1; }
           # the core is static (built from source): no musl loader / libraries ship
           test ! -e files/lib || { echo "files/lib must not ship (static core)"; exit 1; }
+          # the eBPF data plane runs inside the core: no kited ships
+          test ! -e files/bin/kited || { echo "files/bin/kited must not ship (the core runs the data plane)"; exit 1; }
           # files/scripts holds data files only (concordd install copies them; no shell left)
           for f in settings.def override.mjs profile.default.yaml; do test -s files/scripts/$f || { echo "files/scripts/$f missing"; exit 1; }; done
           if ls files/scripts/*.sh > /dev/null 2>&1; then echo "shell scripts in files/scripts: $(ls files/scripts/*.sh)"; exit 1; fi

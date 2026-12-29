@@ -713,7 +713,8 @@ fn dataplane() {
         "serve follows the core's data plane (watch.rs)",
         "the watcher is not started",
     );
-    let kited_src: String = std::fs::read_dir(repo.join("native/kited/src"))
+    // the data plane's source (native/core-ebpf, was native/kited): the same rules hold
+    let kited_src: String = std::fs::read_dir(repo.join("native/core-ebpf/src"))
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().map(|x| x == "rs").unwrap_or(false))

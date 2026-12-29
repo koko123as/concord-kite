@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # raw syscalls std does not wrap (kill, setsid, pidfd_open, timerfd on CLOCK_BOOTTIME, poll,
-# localtime_r, setresuid); native/kited uses the same crate
+# localtime_r, setresuid); native/core-ebpf uses the same crate
 libc = "0.2"
 # YAML events for the profile generator (gen.rs / yaml.rs); pinned, maintained, YAML 1.2
 saphyr-parser = "=0.5.0"
@@ -18,7 +18,7 @@ saphyr-parser = "=0.5.0"
 # (.cargo/config.toml points CORE_EBPF_BPF_OBJ at an empty file), so no nightly / bpf-linker.
 concord-core-ebpf = { path = "../core-ebpf" }
 
-# the tests' stand-in for the phone's programs (ip, iptables, tc, kited, the sanitize core...), one
+# the tests' stand-in for the phone's programs (ip, iptables, tc, the sanitize core...), one
 # multi-call binary picked by argv[0]; built with the tests, never shipped (CI copies only
 # concordd into the module)
 [[bin]]
@@ -42,5 +42,5 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# own workspace, independent of native/kited
+# own workspace, independent of xtask (native/core-ebpf is a path dependency)
 [workspace]

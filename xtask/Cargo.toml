@@ -3,11 +3,11 @@ name = "xtask"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Concord TProxy build and CI tasks (cargo xtask): panel build, pinned binaries, kited build, eBPF stack check"
+description = "Concord TProxy build and CI tasks (cargo xtask): panel build, pinned binaries, core build, eBPF stack check"
 publish = false
 
 # std only: downloads go through curl, archives through tar (as before), sha256 is concordd's own
 [dependencies]
 
-# own workspace, independent of native/concordd and native/kited
+# own workspace, independent of native/concordd and native/core-ebpf
 [workspace]

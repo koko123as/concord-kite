@@ -6,8 +6,10 @@
 //! eBPF data plane in-process and takes it down in its Drop, which a SIGKILL or an OOM kill never
 //! runs, so its tc filters (kited_*, handle 0x4b49), ip rule / local routes, sysctls, fake IPv6
 //! link and pins (the profile's ebpf: pin-dir) would be left behind; then by FAIL_MODE:
-//!   FAIL_MODE=open (default): take the data plane's helper rules down (concordd ebpf down) so apps
-//!                             go direct, then restart the core with backoff (2 s, 5 s, 15 s, 60 s)
+//!   FAIL_MODE=open (default): take the data plane's helper rules down (`concordd service rules
+//!                             down`, util::run_ebpf "down") so apps go direct, then restart
+//!                             the core with backoff (2 s, 5 s, 15 s, 60 s); after the restart
+//!                             `concordd service rules up` (run_ebpf "up")
 //!   FAIL_MODE=closed:         keep the helper rules (apps stay offline) and restart with backoff
 //! More than WATCHDOG_MAX crashes within 10 minutes: give up and write run/last_error.
 //! Every step that changes state takes the state lock without waiting; when it is busy (someone

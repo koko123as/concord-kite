@@ -221,6 +221,9 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     // the core is a static ELF built from source: the musl loader and libraries upstream's dynamic
     // release needed (lib/) are no longer shipped, an older install's copy goes
     rm_rf(&data.join("lib"));
+    // the eBPF data plane runs inside the core: an older install's kited goes (one still running
+    // across an in-place upgrade is stopped by the next `concordd service rules down`, by pid)
+    let _ = fs::remove_file(bin.join("kited"));
 
     let scripts = data.join("scripts");
     // r8-fix29: the iptables data plane (tproxy.sh, dataplane.sh) and v6fake.sh are gone; their
@@ -300,10 +303,8 @@ pub fn install(p: &Paths, modpath: &Path, bootmode: &str) -> i32 {
     for b in ["concord", "gidrun", "curl", "qjs"] {
         set_perm(&bin.join(b), 0, 0, 0o755);
     }
-    for b in ["kited", "concordd"] {
-        if bin.join(b).is_file() {
-            set_perm(&bin.join(b), 0, 0, 0o755);
-        }
+    if bin.join("concordd").is_file() {
+        set_perm(&bin.join("concordd"), 0, 0, 0o755);
     }
     set_perm_recursive(&scripts, 0, 0, 0o755, 0o755);
     for f in ["settings.ini", "profile.yaml", "token"] {

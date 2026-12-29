@@ -5,7 +5,6 @@ local.properties
 /files/bin/qjs
 # built in CI (the core from source: cargo xtask build-core, tools/core.lock)
 /files/bin/concord
-/files/bin/kited
 /files/bin/concordd
 # web panel build output (cargo xtask build-panel)
 /files/run/ui/
