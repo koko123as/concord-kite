@@ -91,10 +91,14 @@ index 79e217c..1b62a12 100644
   "concord-engine",
   "concord-ipc",
   "concord-platform",
-@@ -1871,6 +1924,55 @@ dependencies = [
+@@ -1871,6 +1924,62 @@ dependencies = [
   "futures",
  ]
  
++[[package]]
++name = "core-ebpf-abi"
++version = "0.1.0"
++
 +[[package]]
 +name = "core-ebpf-asm"
 +version = "0.1.0"
@@ -103,6 +107,7 @@ index 79e217c..1b62a12 100644
 +name = "core-ebpf-config"
 +version = "0.1.0"
 +dependencies = [
++ "core-ebpf-abi",
 + "serde",
 + "serde_json",
 +]
@@ -131,7 +136,9 @@ index 79e217c..1b62a12 100644
 +name = "core-ebpf-selfbypass"
 +version = "0.1.0"
 +dependencies = [
++ "core-ebpf-asm",
 + "core-ebpf-loader",
++ "core-ebpf-probe",
 + "libc",
 +]
 +
@@ -147,7 +154,7 @@ index 79e217c..1b62a12 100644
  [[package]]
  name = "core-foundation"
  version = "0.10.1"
-@@ -4290,6 +4392,18 @@ dependencies = [
+@@ -4290,6 +4399,18 @@ dependencies = [
   "autocfg",
  ]
  
@@ -166,7 +173,7 @@ index 79e217c..1b62a12 100644
  [[package]]
  name = "oid-registry"
  version = "0.8.1"
-@@ -4820,7 +4934,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -4820,7 +4941,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
  dependencies = [
   "heck",
