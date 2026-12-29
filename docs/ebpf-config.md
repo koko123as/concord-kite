@@ -206,7 +206,12 @@ kernel's uid, so it is not a barrier to the destination-only decision of every o
 the per-app selection keeps out of the proxy anyway are left out of the file (exclusion first).
 `PROCESS-PATH`, regex forms, a package that is not installed and a rule with `src` stay barriers.
 `run/cn_direct.json` lists the covered rules in `uidRules` and the uid count in `excludeUids`
-(present only when there are any). The uids are resolved again at every generation (start,
+(present only when there are any). The core takes a missing or unreadable exclude file as "nobody
+excluded", so the generation does not count on a file it could not write: when writing it fails
+and there are uids to exclude, the covered rules are barriers again (strict mode closes the gate on
+the first, loose mode lists them as overridden), the section drops `direct-cn-exclude-uid-file`
+and a `WARN` says why. While direct-cn is active with covered rules, the watch writes the file
+again when it goes missing. The uids are resolved again at every generation (start,
 apply, reload), so a reinstalled app or a new clone / work profile is picked up then.
 
 ## Capability probe

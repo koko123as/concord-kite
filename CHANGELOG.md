@@ -10,6 +10,9 @@
 - **eBPF 能力诊断**：`concordd ebpf probe --json`、面板 API `a=ebpf_probe` 与面板「工具 → eBPF 诊断」，检查 TC、IPv4/IPv6 直连表（LPM）、cgroup v2 套接字钩子、BTF 与冲突，给出中文结论、原因和建议；结果写 run/ebpf.probe.json（「虚拟 IPv6」页的 dummy 网卡支持重新有数据）。
 - **启动前预检**：缺少必要 eBPF 能力时 `service start` 不启动核心，原因写 service.log 和 run/last_error，不自动降级。
 
+### 修复
+- 国内直连按 uid 保留进程规则时，排除文件 `run/kited/cn_exclude_uids.txt` 写不出来，门槛以前照样放行，而核心把缺失的文件当作「谁都不排除」，这些应用的国内流量会绕过规则直连。现在写入失败（且有 uid 要排除）时，这些进程规则重新算作阻挡：严格档关闭国内直连并写明是第几条规则，宽松档把它们列为被覆盖，`ebpf:` 段不再写 `direct-cn-exclude-uid-file`，生成日志给出 `WARN`。运行中文件被删时，看守下一轮就重写，不再等应用列表变化。
+
 ## r9-fix2（2026-12-29）
 
 ### 修复
