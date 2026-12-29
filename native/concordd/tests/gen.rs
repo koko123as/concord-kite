@@ -341,9 +341,20 @@ fn gen() {
         };
         full(&mut g, "cn-gate.yaml");
         g.ini("EBPF_DIRECT_CN", "1");
+        // the CN lists the ebpf: section names are written from run/Country.mmdb when missing
+        let _ = std::fs::remove_dir_all(g.d.join("run/kited"));
+        std::fs::copy(repo().join("files/run/Country.mmdb"), g.d.join("run/Country.mmdb")).unwrap();
         let o = gen_cn(&g);
         let y = read(&out);
         c.check(o.rc == 0, "cn-gate: profile generated", o.both());
+        let cn4 = std::fs::read_to_string(g.d.join("run/kited/cn4.txt")).unwrap_or_default();
+        let cn6 = std::fs::read_to_string(g.d.join("run/kited/cn6.txt")).unwrap_or_default();
+        c.check(
+            cn4.lines().filter(|l| !l.starts_with('#')).count() > 1000
+                && cn6.lines().filter(|l| !l.starts_with('#')).count() > 100,
+            "cn-gate: run/kited/cn4.txt and cn6.txt written from run/Country.mmdb",
+            format!("cn4 {} bytes, cn6 {} bytes", cn4.len(), cn6.len()),
+        );
         c.check(y.contains("\"direct-cn\": true"), "cn-gate: GEOIP,CN,DIRECT first -> direct-cn: true", &y);
         c.check(
             y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")

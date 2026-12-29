@@ -952,6 +952,17 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
             warn(&format!("WARN: {r}"));
         }
     }
+    // the core reads the CN lists named in ebpf: (run/kited/cn4.txt, cn6.txt); geo update keeps
+    // them fresh, this only writes them when missing (the switch was just turned on)
+    if cn.active() {
+        let dir = lay.run.join("kited");
+        let db = lay.run.join("Country.mmdb");
+        if (!dir.join("cn4.txt").is_file() || !dir.join("cn6.txt").is_file()) && db.is_file() {
+            if let Err(e) = crate::mmdb::write_cn_lists(&db, &dir) {
+                warn(&format!("WARN: 国内直连网段未写出：{e}"));
+            }
+        }
+    }
     write600(out, &text)?;
     // the status API's cnDirect (what this profile got; the panel shows the reason)
     let _ =

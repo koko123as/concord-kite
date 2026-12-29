@@ -127,6 +127,9 @@ does (domain / `GEOSITE` / `RULE-SET` / IP / process / port / source / logic rul
 any proxy group, even one holding only `DIRECT`), as does a `MATCH` before it. Each generation
 writes the outcome to `run/cn_direct.json` (`enabled`, `active`, `gateOk`, `reason`, `index`,
 `rule`), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
+The two list files come from `run/Country.mmdb` (`mmdb::write_cn_lists`, CN IPv4 and IPv6
+networks, merged): `concordd geo update` rewrites them when the database changed, and a
+generation that turns `direct-cn` on writes them when they are missing.
 
 ## Rust API
 
