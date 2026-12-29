@@ -237,15 +237,16 @@ pub fn direct_fits(v4: usize, v6: usize) -> Result<(), String> {
 
 /// Create and fill a new generation of both direct tries. Nothing in the kernel points at them
 /// yet, so a failure here leaves the running data plane untouched.
-fn build_direct(v4: &[Cidr4], v6: &[Cidr6]) -> Result<(Trie4, Trie6), Fail> {
+/// Each entry carries why it is direct (`DIRECT_ALWAYS` / `DIRECT_CN`, see cnx.rs).
+fn build_direct(v4: &[(Cidr4, u8)], v6: &[(Cidr6, u8)]) -> Result<(Trie4, Trie6), Fail> {
     direct_fits(v4.len(), v6.len()).map_err(Fail::Error)?;
     let mut t4 = Trie4::create(DIRECT_MAX, DIRECT_FLAGS).map_err(|e| fail("creating the IPv4 direct trie", &e))?;
-    for c in v4 {
-        t4.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
+    for (c, v) in v4 {
+        t4.insert(&Key::new(c.len as u32, c.addr.octets()), v, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
     }
     let mut t6 = Trie6::create(DIRECT_MAX, DIRECT_FLAGS).map_err(|e| fail("creating the IPv6 direct trie", &e))?;
-    for c in v6 {
-        t6.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
+    for (c, v) in v6 {
+        t6.insert(&Key::new(c.len as u32, c.addr.octets()), v, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
     }
     Ok((t4, t6))
 }
@@ -469,7 +470,13 @@ pub fn detach_by_name(ifindex: u32) -> usize {
 }
 
 impl Steer {
-    pub fn new(cfg: Config, bypass: &[Cidr4], bypass6: &[Cidr6], prio: u16, wants: Wants) -> Result<Self, Fail> {
+    pub fn new(
+        cfg: Config,
+        bypass: &[(Cidr4, u8)],
+        bypass6: &[(Cidr6, u8)],
+        prio: u16,
+        wants: Wants,
+    ) -> Result<Self, Fail> {
         let (bpf, res) = load()?;
         let choice = choose(wants, &res);
         let mut s = Self {
@@ -584,7 +591,7 @@ impl Steer {
     /// nothing: a build failure changes nothing, and when the IPv6 swap fails the previous IPv4
     /// generation is put back. (On the very first fill there is no previous generation; a failure
     /// then fails `Steer::new` and nothing is attached.)
-    pub fn set_direct(&mut self, v4: &[Cidr4], v6: &[Cidr6]) -> Result<(), Fail> {
+    pub fn set_direct(&mut self, v4: &[(Cidr4, u8)], v6: &[(Cidr6, u8)]) -> Result<(), Fail> {
         let (n4, n6) = build_direct(v4, v6)?;
         set_slot(&mut self.bpf, MAP_DIRECT4, &n4)?;
         if let Err(e) = set_slot(&mut self.bpf, MAP_DIRECT6, &n6) {

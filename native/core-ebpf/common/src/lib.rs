@@ -65,6 +65,11 @@ pub const U_BYPASS: u8 = 1 << 0;
 pub const U_SELECT: u8 = 1 << 1;
 /// IPv6 always direct (uid 1000/1001 VoLTE/IMS, 1029 clatd), as the iptables data plane does.
 pub const U_SYS6: u8 = 1 << 2;
+/// Excluded from the CN direct networks (`direct-cn-exclude-uid-file`): a destination that is
+/// direct only because it is a CN network is steered for this uid like any other (the core
+/// decides; its process rules see the app). Destinations direct for another reason (reserved
+/// ranges, DNS upstreams, bypass CIDRs, the phone's own addresses) stay direct.
+pub const U_CNX: u8 = 1 << 3;
 
 /// Runtime configuration, one entry (index 0) in `KITED_CONFIG`.
 /// All fields in host byte order unless the name says `_be`.
@@ -112,6 +117,12 @@ pub type Ipv6Bytes = [u8; 16];
 /// IPv4 networks and a few thousand merged IPv6 networks, several times that unmerged in some
 /// databases, plus the bypass list; 1 << 17 leaves ample room for either family.
 pub const DIRECT_MAX: u32 = 1 << 17;
+/// Values of the direct tries. `DIRECT_ALWAYS`: never steered (bypass CIDRs, reserved ranges, DNS
+/// upstreams; a CN network inside one of those is left out of the trie, so the longest match is
+/// the bypass entry). `DIRECT_CN`: a CN network only, never steered unless the socket's uid has
+/// `U_CNX`.
+pub const DIRECT_ALWAYS: u8 = 1;
+pub const DIRECT_CN: u8 = 2;
 /// Map flags of the direct tries (template and generations must match exactly).
 pub const DIRECT_FLAGS: u32 = 1; // BPF_F_NO_PREALLOC
 
@@ -169,7 +180,10 @@ pub mod stat {
     pub const ASSIGNED6: u32 = 22;
     /// lo ingress IPv6: no listener on [::1]:port.
     pub const NO_LISTENER6: u32 = 23;
-    pub const COUNT: u32 = 24;
+    /// Steered although the destination is a CN network: the socket's uid is excluded from the
+    /// CN direct networks (`U_CNX`), IPv4 and IPv6.
+    pub const CN_EXCLUDED: u32 = 24;
+    pub const COUNT: u32 = 25;
 
     pub const NAMES: [&str; COUNT as usize] = [
         "seen",
@@ -196,6 +210,7 @@ pub mod stat {
         "dn_bypass",
         "assigned6",
         "no_listener6",
+        "cn_excluded",
     ];
 }
 

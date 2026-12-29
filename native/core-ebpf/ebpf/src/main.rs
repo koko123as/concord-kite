@@ -87,8 +87,8 @@ use aya_ebpf::{
     EbpfContext,
 };
 use core_ebpf_common::{
-    stat, Config, Ipv4Bytes, Ipv6Bytes, DIRECT_MAX, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6,
-    UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS, U_SELECT, U_SYS6,
+    stat, Config, Ipv4Bytes, Ipv6Bytes, DIRECT_ALWAYS, DIRECT_CN, DIRECT_MAX, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP,
+    F_SHARED, F_UID, F_V6, UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS, U_CNX, U_SELECT, U_SYS6,
 };
 
 #[map]
@@ -316,14 +316,44 @@ fn is_local(daddr: u32) -> bool {
     (daddr.to_ne_bytes()[0] == 127) || unsafe { KITED_LOCAL.get(&daddr).is_some() }
 }
 
+/// Why an IPv4 destination is direct: 0 = not direct, `DIRECT_ALWAYS` (the phone's own
+/// addresses, bypass CIDRs, reserved ranges, DNS upstreams) or `DIRECT_CN` (a CN network only).
+#[inline(always)]
+fn direct4(daddr: u32) -> u8 {
+    if is_local(daddr) {
+        return DIRECT_ALWAYS;
+    }
+    let key = Key::new(32, daddr.to_ne_bytes());
+    match KITED_DIRECT4.get(0) {
+        Some(t) => match t.get(&key) {
+            Some(v) => *v,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
 #[inline(always)]
 fn is_bypass4(daddr: u32) -> bool {
-    let key = Key::new(32, daddr.to_ne_bytes());
-    let direct = match KITED_DIRECT4.get(0) {
-        Some(t) => t.get(&key).is_some(),
-        None => false,
-    };
-    direct || is_local(daddr)
+    direct4(daddr) != 0
+}
+
+/// The direct decision of the phone's own packets: a `DIRECT_CN` hit is steered after all when
+/// the owning socket's uid is excluded from the CN direct networks (`U_CNX` in KITED_UID).
+#[inline(always)]
+fn direct_for_socket(ctx: &TcContext, v: u8) -> bool {
+    if v == 0 {
+        return false;
+    }
+    if v & DIRECT_ALWAYS == 0 && v & DIRECT_CN != 0 {
+        let uid = unsafe { bpf_get_socket_uid(skb(ctx)) };
+        let f = unsafe { KITED_UID.get(&uid).copied().unwrap_or(0) };
+        if f & U_CNX != 0 {
+            count(stat::CN_EXCLUDED);
+            return false;
+        }
+    }
+    true
 }
 
 /// IPv6 destinations never steered: the phone's own addresses and the iptables data plane's
@@ -333,29 +363,39 @@ fn is_bypass4(daddr: u32) -> bool {
 /// fe80::/10, ff00::/8. Then the current `KITED_DIRECT6` generation (IPv6 bypass CIDRs,
 /// geoip:cn when enabled).
 #[inline(always)]
-fn is_bypass6(d: &[u8; 16]) -> bool {
+fn direct6(d: &[u8; 16]) -> u8 {
     if d[0] == 0xff || (d[0] & 0xfe) == 0xfc || (d[0] == 0xfe && (d[1] & 0xc0) == 0x80) {
-        return true;
+        return DIRECT_ALWAYS;
     }
     if d[0] == 0x20 && d[1] == 0x01 && d[2] == 0x0d && d[3] == 0xb8 {
-        return true;
+        return DIRECT_ALWAYS;
     }
     let z6 = d[2] == 0 && d[3] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[7] == 0;
     if d[0] == 0x01 && d[1] == 0 && z6 {
-        return true;
+        return DIRECT_ALWAYS;
     }
     if d[0] == 0 && d[1] == 0 && z6 && d[8] == 0 && d[9] == 0 {
         if (d[10] == 0 && d[11] == 0) || (d[10] == 0xff && d[11] == 0xff) {
-            return true;
+            return DIRECT_ALWAYS;
         }
+    }
+    // the phone's own addresses before the trie: a global address inside a CN network stays direct
+    // for every uid
+    if unsafe { KITED_LOCAL6.get(d).is_some() } {
+        return DIRECT_ALWAYS;
     }
     let key = Key::new(128, *d);
     if let Some(t) = KITED_DIRECT6.get(0) {
-        if t.get(&key).is_some() {
-            return true;
+        if let Some(v) = t.get(&key) {
+            return *v;
         }
     }
-    unsafe { KITED_LOCAL6.get(d).is_some() }
+    0
+}
+
+#[inline(always)]
+fn is_bypass6(d: &[u8; 16]) -> bool {
+    direct6(d) != 0
 }
 
 /// SO_MARK and address family of the socket that owns the skb: None when the skb has no socket
@@ -466,7 +506,7 @@ fn should_steer<const UID: bool>(ctx: &TcContext, cfg: &Config, off: usize) -> b
         count(stat::BYPASS_DST);
         return false;
     }
-    if is_bypass4(p.daddr) {
+    if direct_for_socket(ctx, direct4(p.daddr)) {
         count(stat::BYPASS_DST);
         return false;
     }
@@ -514,7 +554,7 @@ fn should_steer6(ctx: &TcContext, cfg: &Config, p: &Pkt6) -> bool {
         count(stat::BYPASS_DST);
         return false;
     }
-    if is_bypass6(&p.daddr) {
+    if direct_for_socket(ctx, direct6(&p.daddr)) {
         count(stat::BYPASS_DST);
         return false;
     }
@@ -784,8 +824,10 @@ fn lo_ingress<const V6: bool>(ctx: &TcContext) -> i32 {
     if parse_ipv6(ctx, ETH_HLEN, p) != P6_OK {
         return PASS;
     }
-    // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered
-    if is_bypass6(&p.daddr) {
+    // replies from the core to apps; ::1 and the rest of the reserved ranges are never steered.
+    // A CN network is: a uid excluded from the CN direct networks (U_CNX) gets it steered, and
+    // the packet must reach the core here.
+    if direct6(&p.daddr) & DIRECT_ALWAYS != 0 {
         return PASS;
     }
     assign6(ctx, &cfg, &p, stat::ASSIGNED6, stat::ASSIGNED6, stat::NO_LISTENER6)
