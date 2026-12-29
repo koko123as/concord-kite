@@ -6,10 +6,14 @@
 //! [`CookieMap`] / [`SocketCookies`] so tests run on fakes. [`SelfBypassHook`] adapts the
 //! registry to the core's `ext::SocketHook` (`created(RawSock, SocketRole) -> SocketToken`,
 //! `released(SocketToken)`), whose signatures are mirrored here until the core crate is a dep.
+//!
+//! Modules: [`self_bypass`] (the full `SelfBypass`: map / storage lifecycle, cgroup hook
+//! selection and fallback, diagnostics), [`process_tracker`], [`selection`] (backend selection
+//! model), [`kernel`] (the `bpf(2)` traits), [`memory`] (in-memory kernel), [`procfs`] (real
+//! `/proc` and `SO_COOKIE`), [`direct`], [`cgroup_mark`], [`error`].
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `ext::RawSock` from core patch 0001.
@@ -42,12 +46,6 @@ impl SocketRegistration {
     }
 }
 
-/// The self-bypass socket map (cookie -> marker). ENOENT on delete must be reported as `Ok`.
-pub trait CookieMap: Send + Sync {
-    fn insert(&self, cookie: u64) -> io::Result<()>;
-    fn delete(&self, cookie: u64) -> io::Result<()>;
-}
-
 /// `getsockopt(SO_COOKIE)`.
 pub trait SocketCookies: Send + Sync {
     fn cookie(&self, socket: RawSock) -> io::Result<u64>;
@@ -67,65 +65,8 @@ pub trait SocketRegistry: Send + Sync {
     fn unregister_cookie(&self, cookie: u64) -> io::Result<()>;
 }
 
-/// sing-ebpf `SelfBypass` (user-space part).
-pub struct SelfBypass {
-    lifecycle: AtomicU32,
-    map: Box<dyn CookieMap>,
-    cookies: Box<dyn SocketCookies>,
-}
-
-impl SelfBypass {
-    pub fn new(map: Box<dyn CookieMap>, cookies: Box<dyn SocketCookies>) -> Self {
-        Self { lifecycle: AtomicU32::new(0), map, cookies }
-    }
-
-    /// Records which cleanup paths the kernel attach provided (cgroup sock_release etc.).
-    pub fn set_lifecycle(&self, state: u32) {
-        self.lifecycle.store(state, Ordering::Release);
-    }
-}
-
-impl SocketRegistry for SelfBypass {
-    /// self_bypass.go::NeedsUserspaceRegistration — unconfigured (0) means userspace.
-    fn needs_userspace_registration(&self) -> bool {
-        let s = self.lifecycle.load(Ordering::Acquire);
-        s == 0 || s & LIFECYCLE_REGISTRATION != 0
-    }
-    /// self_bypass.go::NeedsUserspaceUnregister.
-    fn needs_userspace_unregister(&self) -> bool {
-        let s = self.lifecycle.load(Ordering::Acquire);
-        s == 0 || s & LIFECYCLE_UNREGISTER != 0
-    }
-    /// self_bypass.go::RegisterSocket.
-    fn register_socket(&self, socket: RawSock) -> io::Result<SocketRegistration> {
-        if !self.needs_userspace_registration() {
-            return Ok(SocketRegistration::default());
-        }
-        let cookie = self.cookies.cookie(socket)?;
-        if cookie == 0 {
-            return Ok(SocketRegistration::default());
-        }
-        self.map.insert(cookie)?;
-        Ok(SocketRegistration { cookie })
-    }
-    fn socket_cookie(&self, socket: RawSock) -> io::Result<u64> {
-        self.cookies.cookie(socket)
-    }
-    /// self_bypass.go::UnregisterSocket — idempotent.
-    fn unregister_cookie(&self, cookie: u64) -> io::Result<()> {
-        if cookie == 0 || !self.needs_userspace_unregister() {
-            return Ok(());
-        }
-        match self.map.delete(cookie) {
-            Err(e) if e.raw_os_error() == Some(libc_enoent()) => Ok(()),
-            r => r,
-        }
-    }
-}
-
-fn libc_enoent() -> i32 {
-    2
-}
+pub use kernel::CookieMap;
+pub use self_bypass::SelfBypass;
 
 /// sing-box `selfBypassDialAttempt`: tracks the sockets a (possibly racing) dial registered,
 /// keeps the winner and releases the losers.
@@ -194,14 +135,16 @@ impl<R: SocketRegistry> SelfBypassHook<R> {
     }
 }
 
-#[cfg(test)]
-mod tests;
 pub mod direct;
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod tests;
 
-/// sing-ebpf `SelfBypassMode` (the historical composite summary).
+/// sing-ebpf `SelfBypassMode` (the historical composite summary); discriminants are the Go
+/// `iota` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum SelfBypassMode {
     Userspace,
     CgroupSocket,
@@ -212,6 +155,17 @@ pub enum SelfBypassMode {
 }
 
 impl SelfBypassMode {
+    /// Inverse of `as u32`; unknown values read as `Userspace` (Go `String` default branch).
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::CgroupSocket,
+            2 => Self::CgroupSocketAddrRelease,
+            3 => Self::UserspaceRelease,
+            4 => Self::CgroupSocketAddr,
+            5 => Self::DirectTgid,
+            _ => Self::Userspace,
+        }
+    }
     /// self_bypass.go::SelfBypassMode.String
     pub fn as_str(self) -> &'static str {
         match self {
@@ -233,16 +187,22 @@ impl SelfBypassMode {
     }
     /// self_bypass.go::SelfBypass.CgroupAttached
     pub fn cgroup_attached(self) -> bool {
-        matches!(
-            self,
-            Self::CgroupSocket | Self::CgroupSocketAddr | Self::CgroupSocketAddrRelease | Self::DirectTgid
-        )
+        matches!(self, Self::CgroupSocket | Self::CgroupSocketAddr | Self::CgroupSocketAddrRelease | Self::DirectTgid)
     }
 }
 pub mod cgroup_mark;
 #[cfg(test)]
 mod cgroup_mark_tests;
 pub mod error;
+pub mod kernel;
+pub mod memory;
+pub mod process_tracker;
+#[cfg(test)]
+mod process_tracker_tests;
+pub mod procfs;
 pub mod selection;
 #[cfg(test)]
 mod selection_tests;
+pub mod self_bypass;
+#[cfg(test)]
+mod self_bypass_tests;

@@ -89,6 +89,9 @@ dependencies = [
 [[package]]
 name = "core-ebpf-selfbypass"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "crc32fast"

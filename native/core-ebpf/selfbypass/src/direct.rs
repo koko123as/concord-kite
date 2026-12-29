@@ -40,12 +40,7 @@ impl<F: Fn() -> io::Result<u32>> KernelTgid for F {
 }
 
 /// sing-ebpf `resolveSelfBypassOwnerTGID`.
-pub fn resolve_owner_tgid(
-    pid: i64,
-    status: &str,
-    nested: bool,
-    kernel: &dyn KernelTgid,
-) -> io::Result<u32> {
+pub fn resolve_owner_tgid(pid: i64, status: &str, nested: bool, kernel: &dyn KernelTgid) -> io::Result<u32> {
     let ns_pids: Vec<&str> = status
         .lines()
         .find_map(|l| l.strip_prefix("NSpid:"))
@@ -65,15 +60,12 @@ pub fn resolve_owner_tgid(
     }
     let mut pid = pid;
     if let Some(first) = ns_pids.first() {
-        pid = first.parse::<i64>().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("parse process kernel TGID: {e}"))
-        })?;
+        pid = first
+            .parse::<i64>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("parse process kernel TGID: {e}")))?;
     }
     if pid <= 0 || pid > i32::MAX as i64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("process id out of range: {pid}"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("process id out of range: {pid}")));
     }
     Ok(pid as u32)
 }
@@ -115,19 +107,34 @@ pub trait OpenSockets {
 }
 
 /// sing-ebpf `reclaimClosedSockets`: drop self-bypass entries whose socket is no longer open.
+/// Returns the first error; see [`reclaim_closed_sockets_counted`] for the upstream pair.
 pub fn reclaim_closed_sockets(map: &dyn SocketMetadataMap, open: &dyn OpenSockets) -> io::Result<usize> {
-    let candidates: Vec<u64> = map
-        .entries()?
-        .into_iter()
-        .filter(|(_, m)| m & SOCKET_METADATA_SELF_BYPASS != 0)
-        .map(|(c, _)| c)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(0);
+    match reclaim_closed_sockets_counted(map, open) {
+        (_, Some(e)) => Err(e),
+        (n, None) => Ok(n),
     }
-    let open = open.open_cookies()?;
+}
+
+/// sing-ebpf `reclaimClosedSockets` as upstream returns it: `(reclaimed, err)`. Iteration or
+/// descriptor-scan failure reclaims nothing; delete failures are joined while the rest
+/// continue. Process-tracker policy entries (no self-bypass bit) are left alone.
+pub fn reclaim_closed_sockets_counted(
+    map: &dyn SocketMetadataMap,
+    open: &dyn OpenSockets,
+) -> (usize, Option<io::Error>) {
+    let candidates: Vec<u64> = match map.entries() {
+        Ok(e) => e.into_iter().filter(|(_, m)| m & SOCKET_METADATA_SELF_BYPASS != 0).map(|(c, _)| c).collect(),
+        Err(e) => return (0, Some(e)),
+    };
+    if candidates.is_empty() {
+        return (0, None);
+    }
+    let open = match open.open_cookies() {
+        Ok(o) => o,
+        Err(e) => return (0, Some(e)),
+    };
     let mut reclaimed = 0;
-    let mut first_err = None;
+    let mut errs = Vec::new();
     for c in candidates {
         if open.contains(&c) {
             continue;
@@ -135,34 +142,29 @@ pub fn reclaim_closed_sockets(map: &dyn SocketMetadataMap, open: &dyn OpenSocket
         match map.delete(c) {
             Ok(true) => reclaimed += 1,
             Ok(false) => {}
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
+            Err(e) => errs.push(Some(e)),
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(reclaimed),
-    }
+    (reclaimed, crate::error::join(errs))
 }
 
-/// True for the errors a full BPF hash map returns on insert (E2BIG / ENOSPC).
+/// True for the error a full BPF hash map returns on insert. Upstream `registerSocket` checks
+/// `errors.Is(err, unix.E2BIG)` only.
 pub fn is_map_full(err: &io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(7) | Some(28))
+    crate::error::is_errno(err, crate::error::E2BIG)
 }
 
-/// Insert with the RegisterSocket full-map path: on a full map reclaim closed sockets once
-/// and retry.
+/// Insert with the RegisterSocket full-map path: on a full map reclaim closed sockets once and
+/// retry when anything was reclaimed (even if some deletes failed); otherwise the original error.
 pub fn insert_reclaiming(
     insert: &dyn Fn() -> io::Result<()>,
     map: &dyn SocketMetadataMap,
     open: &dyn OpenSockets,
 ) -> io::Result<()> {
     match insert() {
-        Err(e) if is_map_full(&e) => match reclaim_closed_sockets(map, open) {
-            Ok(n) if n > 0 => insert(),
-            Ok(_) => Err(e),
-            Err(re) => Err(io::Error::new(e.kind(), format!("{e}; reclaim: {re}"))),
+        Err(e) if is_map_full(&e) => match reclaim_closed_sockets_counted(map, open) {
+            (n, _) if n > 0 => insert(),
+            _ => Err(e),
         },
         r => r,
     }

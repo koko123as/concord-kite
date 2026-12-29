@@ -7,3 +7,4 @@ description = "User-space self-bypass (anti-loop) socket registry ported from si
 publish = false
 
 [dependencies]
+libc = "0.2"
