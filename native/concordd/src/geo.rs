@@ -13,6 +13,7 @@ use std::fs;
 use std::time::Instant;
 
 use crate::fetch::{self, Opts};
+use crate::mmdb;
 use crate::paths::Layout;
 use crate::settings::Ini;
 use crate::sha256;
@@ -122,9 +123,13 @@ pub fn update(lay: &Layout, force: bool, deadline: Instant) -> Result<Option<Str
     if failed.is_empty() {
         let _ = fs::write(lay.run.join("geo.stamp"), format!("{}\n", util::now_secs()));
     }
-    if !changed.is_empty() {
-        log(lay, "geo", &format!("updated{changed}"));
-        // the core reads the databases when it loads a profile: reload the running one
+    let lists = cn_lists(lay, &ini, changed.contains(" Country.mmdb"));
+    if !changed.is_empty() || lists {
+        if !changed.is_empty() {
+            log(lay, "geo", &format!("updated{changed}"));
+        }
+        // the core reads the databases (and the direct-cn lists) when it loads a profile: reload
+        // the running one
         let _ = run_service(lay, &["reload"], true, Limit::Apply);
     }
     if !failed.is_empty() {
@@ -137,6 +142,28 @@ pub fn update(lay: &Layout, force: bool, deadline: Instant) -> Result<Option<Str
         return Ok(Some(format!("已更新:{changed}，核心已重载")));
     }
     Ok(Some("已是最新".into()))
+}
+
+/// With the core's eBPF direct-cn on, rewrite run/kited/cn4.txt and cn6.txt from Country.mmdb
+/// when the database changed or a list is missing. True when the lists were written (the core
+/// then has to reload); a database that cannot be read keeps the old lists and is only logged.
+fn cn_lists(lay: &Layout, ini: &Ini, mmdb_changed: bool) -> bool {
+    let db = lay.run.join("Country.mmdb");
+    let out = lay.run.join("kited");
+    let missing = !out.join("cn4.txt").is_file() || !out.join("cn6.txt").is_file();
+    if !mmdb::direct_cn_active(ini) || !db.is_file() || !(mmdb_changed || missing) {
+        return false;
+    }
+    match mmdb::write_cn_lists(&db, &out) {
+        Ok(n) => {
+            log(lay, "geo", &format!("cn lists: {} IPv4, {} IPv6", n.v4, n.v6));
+            true
+        }
+        Err(e) => {
+            log(lay, "geo", &format!("cn lists not rewritten: {e}"));
+            false
+        }
+    }
 }
 
 /// The state lock a terminal command needs: none when CONCORD_LOCKED names the live holder of
