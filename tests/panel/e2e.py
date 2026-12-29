@@ -218,6 +218,7 @@ def main():
         open_tool("网络")
         check(wait_for(lambda: page.locator(".row", has_text="重新生成配置后生效").count() > 0, 10), "cn-direct: the strict generation is read (status cnDirect; setting still off)")
         check(page.locator(".row", has_text="当前是全局模式").count() == 0, "cn-direct: no global-mode note in rule mode (strict)")
+        back()  # the dock is hidden on a tool page
         tab("仪表盘")
         n_global = patches("global")
         page.locator(".seg", has_text="全局").click()
@@ -225,6 +226,7 @@ def main():
         open_tool("网络")
         check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").locator("text=/切回规则模式后自动恢复/").count() > 0, 10), "cn-direct: strict + global says the core pauses CN direct until rule mode")
         check(page.locator("text=/国内 IP 仍在 eBPF 层直连/").count() == 0, "cn-direct: strict + global no longer claims CN IPs stay direct")
+        back()  # the dock is hidden on a tool page
         tab("仪表盘")
         n_rule = patches("rule")
         page.locator(".seg", has_text="规则").click()
@@ -232,6 +234,7 @@ def main():
         open_tool("网络")
         check(wait_for(lambda: page.locator(".row", has_text="当前是全局模式").count() == 0, 10), "cn-direct: global-mode note gone back in rule mode")
         os.remove(cn_file)
+        back()
         tab("仪表盘")
 
         # ------------------------------------------------------------ proxies
