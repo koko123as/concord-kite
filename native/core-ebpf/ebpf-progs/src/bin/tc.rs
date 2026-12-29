@@ -1337,6 +1337,9 @@ fn shared_isolated(skb: Skb, ethernet: bool, peer: bool, udp_peer_only: bool) ->
     unsafe { h::bpf_redirect(target & !DELIVERY_PEER, 0) as i32 }
 }
 
+// The mixed protocol trial is loaded only by the integration harness (not in tc_storage).
+#[cfg(not(feature = "tc-storage"))]
+classifier!("classifier/shared_ingress_ethernet_udp_peer", sing_ebpf_tc_shared_ethernet_udp_peer, |s| shared_isolated(s, true, true, true));
 classifier!("classifier/shared_ingress_ethernet_peer", sing_ebpf_tc_shared_ethernet_peer, |s| shared_isolated(s, true, true, false));
 classifier!("classifier/shared_ingress_ethernet_isolated", sing_ebpf_tc_shared_ethernet_isolated, |s| shared_isolated(s, true, false, false));
 classifier!("classifier/shared_ingress_raw_ip_isolated", sing_ebpf_tc_shared_raw_isolated, |s| shared_isolated(s, false, false, false));
