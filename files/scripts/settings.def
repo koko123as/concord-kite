@@ -9,13 +9,18 @@
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!          | fake6 (an IPv6 address for fake IPv6) | ssids (Wi-Fi names, space separated)
+#!          | ifnames (exact interface names, no wildcard, not lo) | networks (tcp / udp, empty = both)
+#!          | marks (MARK/MASK pairs) | cidrs (IPv4 / IPv6 prefixes) | ports (1-65535)
+#!          | portranges (START:END) | macs (48-bit MAC addresses); lists are space separated
 #!   packages: `包名` (every Android user) or `用户ID:包名` (one user, e.g. 10:com.a), space separated
 #!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF helper rules)
 #!          regen (re-generate and apply the profile: every key the core's ebpf: section is made
 #!          from has it, so the core reloads its data plane) upd (re-plan auto updates)
 #!          restart (restart)
-@schema 5
-#! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr)
+@schema 6
+#! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
+#! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
+#! bypass_rule_set always names (concordd writes it as a concord rule-provider)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
 #! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes
@@ -31,12 +36,6 @@ SUB_URL | str | - | ""
 
 # 1 = start automatically at boot (only when KernelSU itself is active at boot)
 AUTO_START | bool | edit | 1
-
-# Proxy hotspot / USB-tethered clients too
-PROXY_HOTSPOT | bool | edit,dp,regen | 1
-# Tethering interfaces (a trailing + matches a prefix, ap+ = ap0, ap1...). Never add your Wi-Fi
-# uplink (wlan0).
-HOTSPOT_IFACES | ifaces | edit,dp,regen | "ap+ swlan+ rndis+ ncm+ bt-pan"
 
 # 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
 #     System uids 1000/1001 (VoLTE/IMS) are not touched.
@@ -59,7 +58,7 @@ PROXY_PACKAGES | packages | edit,dp,regen | ""
 # Data plane (how apps' traffic reaches the core's TProxy port): tc eBPF + bpf_sk_assign
 # (bin/kited), the only data plane since r8-fix29 (the iptables TPROXY data plane was removed; a
 # DATAPLANE line kept from an older version is ignored). Needs Linux 5.7+ (in practice GKI 5.10+).
-# Per-app selection, hotspot/USB clients (HOTSPOT_IFACES), IPv6 TProxy (needs the core on
+# Per-app selection, hotspot/USB clients (EBPF_SHARED_INTERFACE), IPv6 TProxy (needs the core on
 # [::]:7893) and fake IPv6 are separate parts: one the kernel rejects is switched off alone and
 # falls back (per-app / hotspot: iptables rules; IPv6: fails fast, never direct). DNS_HIJACK works
 # through iptables nat rules. When the base checks fail the module does not start (the reason is
@@ -71,7 +70,8 @@ DNS_PORT | port | ro | 1153
 CONTROLLER_PORT | port | ro | 9090
 # the panel's exit-address lookup goes through the core on this port (HTTP, 127.0.0.1 only)
 PROBE_PORT | port | ro | 7894
-# routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN')
+# routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN');
+# the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
 ROUTING_MARK | hex | ro | 0x2000000
 # fwmark / table / rule priority of the hotspot TPROXY fallback (only used when the kernel rejects
 # kited's hotspot program; also how leftovers of the old iptables data plane are found)
@@ -85,15 +85,10 @@ CORE_GID | int:1:65535 | ro | 3005
 EBPF_STEER_MARK | hex | ro | 0x10000000
 EBPF_ROUTE_TABLE | int:1:2147483647 | ro | 2026
 EBPF_RULE_PREF | int:1:32765 | ro | 7990
-EBPF_TC_PRIO | int:1:65535 | ro | 1
-# Upstream DNS IPs the core uses; always exempt from redirection
+# Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
 DNS_UPSTREAMS | ipv4list | edit,dp,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
 
-# 1 = apps' IPv6 also goes through the core (kited's IPv6 program; the core then listens on
-# [::]:7893). uid 1000-1001 (VoLTE) and clatd stay direct. BLOCK_IPV6 then only catches what is
-# not captured; when the kernel rejects the IPv6 program, apps' IPv6 fails fast (never direct).
-IPV6_TPROXY | bool | edit,restart | 0
-# experimental (needs IPV6_TPROXY=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
+# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
 # interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
 # to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
@@ -109,16 +104,6 @@ FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp,regen | "ipv4"
 # Must be a ULA (fc00::/7), in 2001:db8::/32 or another non-global address; ::, ::1, link-local,
 # multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).
 FAKE6 | fake6 | - | ""
-# experimental: mainland-China destinations (Country.mmdb CN, IPv4 and IPv6) go direct in the eBPF
-# data plane and never reach the core.
-#   0 = off
-#   1 = strict: only when the profile runs in rule mode and its rules reach
-#       GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
-#       GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it
-#       stays off and the panel says which rule stops it
-#   2 = loose: always, whatever the rules say; rules that would have sent a CN address elsewhere
-#       no longer apply to it (the panel lists them), and global mode still sends CN IPs direct
-EBPF_DIRECT_CN | enum:0/1/2 | edit,regen | 0
 
 # ---- r8 panel ----
 # User-Agent used when the panel downloads a subscription
@@ -176,10 +161,76 @@ REV_KEEP | int:1:100 | - | 10
 # the name may be hidden while location is off (the panel says so; nothing is switched then).
 WIFI_DIRECT_SSIDS | ssids | edit | ""
 
-# ---- R3-5 eBPF local plane ----
-# experimental (R3-5): how the eBPF data plane takes the phone's own traffic. tc = per packet at
-# the uplinks (default); cgroup = cgroup v2 socket hooks decide at connect() / sendmsg() with the
-# same per-app list, direct lists and DNS rule, the uplinks only move what they chose. Needs Linux
-# 5.7+ and cgroup v2: without them the data plane does not start (no fallback to tc). Hotspot / USB
-# tethering clients always go through tc.
-EBPF_LOCAL_PLANE | enum:tc/cgroup | edit,regen,restart | "tc"
+# ---- schema 6: the core's eBPF inbound (sing-box ebpf inbound: option/ebpf.go,
+# protocol/ebpf/config.go; field in brackets, defaults as there). Lists are space separated.
+#! keys renamed by the 5 -> 6 migration (settings.rs step_6): EBPF_LOCAL_PLANE, PROXY_HOTSPOT,
+#! HOTSPOT_IFACES, IPV6_TPROXY, EBPF_DIRECT_CN, EBPF_TC_PRIO. local.include_uid / exclude_uid /
+#! include_uid_range / exclude_uid_range / include_android_user / include_package /
+#! exclude_package have no key: concordd derives the uids from APP_MODE and the package lists.
+# [network] tcp, udp or both (empty = both)
+EBPF_NETWORK | networks | - | ""
+# [udp_timeout] idle UDP session timeout, seconds (at least 5; sing-box default 5 minutes)
+EBPF_UDP_TIMEOUT | int:5:4294967295:秒 | - | 300
+# [udp_fragment] 1 = transparent UDP sockets may fragment oversized datagrams
+EBPF_UDP_FRAGMENT | bool | - | 0
+# [tc_priority] tc filter priority of the eBPF programs (was EBPF_TC_PRIO)
+EBPF_TC_PRIORITY | int:1:65535 | ro | 1
+# [fakeip_icmp] reply = answer ping to a fake-ip address locally (needs a TC data plane)
+EBPF_FAKEIP_ICMP | enum:off/reply | - | "off"
+
+# [local.enabled] 1 = take the phone's own traffic
+EBPF_LOCAL_ENABLED | bool | - | 1
+# [local.data_plane] cgroup = cgroup v2 socket hooks at connect() / sendmsg(); socket_assign =
+# tc programs on the uplinks with bpf_sk_assign (was EBPF_LOCAL_PLANE=tc)
+EBPF_LOCAL_DATA_PLANE | enum:cgroup/socket_assign | edit,regen,restart | "cgroup"
+# [local.cgroup_path] absolute cgroup v2 path, only with data_plane=cgroup (empty = not set)
+EBPF_LOCAL_CGROUP_PATH | str | - | ""
+# [local.netns_filter] 1 = only the core's own network namespace
+EBPF_LOCAL_NETNS_FILTER | bool | - | 0
+# [local.bypass_mark] more MARK/MASK pairs that go direct (ROUTING_MARK is always one)
+EBPF_LOCAL_BYPASS_MARK | marks | - | ""
+# [local.ipv6] 1 = apps' IPv6 also goes through the core (was IPV6_TPROXY)
+EBPF_LOCAL_IPV6 | bool | edit,restart | 1
+# [local.bypass_private_address] 1 = private / reserved destinations go direct
+EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS | bool | - | 1
+# [local.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
+# always one, kite-cn with EBPF_BYPASS_CN=1)
+EBPF_LOCAL_BYPASS_RULE_SET | str | - | ""
+# [local.bypass_exclude] prefixes taken back out of the bypass
+EBPF_LOCAL_BYPASS_EXCLUDE | cidrs | - | ""
+# [local.bypass_port] / [local.bypass_port_range] destination ports that go direct
+EBPF_LOCAL_BYPASS_PORT | ports | - | ""
+EBPF_LOCAL_BYPASS_PORT_RANGE | portranges | - | ""
+
+# [shared.enabled] 1 = proxy hotspot / USB-tethered clients too (was PROXY_HOTSPOT)
+EBPF_SHARED_ENABLED | bool | edit,dp,regen | 0
+# [shared.interface] tethering interfaces, exact names (no wildcard; never lo or your Wi-Fi
+# uplink wlan0; was HOTSPOT_IFACES). sing-box has no default: this is what the old default's
+# wildcards stand for.
+EBPF_SHARED_INTERFACE | ifnames | edit,dp,regen | "wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan"
+# [shared.allow_default_upstream_interface] 1 = allow an interface that is also the default uplink
+EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE | bool | - | 0
+# [shared.data_plane] packet_rewrite or socket_assign
+EBPF_SHARED_DATA_PLANE | enum:socket_assign/packet_rewrite | - | "packet_rewrite"
+# [shared.ipv6] 1 = clients' IPv6 also goes through the core (was IPV6_TPROXY)
+EBPF_SHARED_IPV6 | bool | edit,restart | 1
+# [shared.bypass_private_address] 1 = private / reserved destinations go direct
+EBPF_SHARED_BYPASS_PRIVATE_ADDRESS | bool | - | 1
+# [shared.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
+# always one, kite-cn with EBPF_BYPASS_CN=1)
+EBPF_SHARED_BYPASS_RULE_SET | str | - | ""
+# [shared.bypass_exclude] prefixes taken back out of the bypass
+EBPF_SHARED_BYPASS_EXCLUDE | cidrs | - | ""
+# [shared.include_source_cidr] / [shared.exclude_source_cidr] which clients (by source address)
+EBPF_SHARED_INCLUDE_SOURCE_CIDR | cidrs | - | ""
+EBPF_SHARED_EXCLUDE_SOURCE_CIDR | cidrs | - | ""
+# [shared.include_mac_address] / [shared.exclude_mac_address] which clients (by MAC address)
+EBPF_SHARED_INCLUDE_MAC_ADDRESS | macs | - | ""
+EBPF_SHARED_EXCLUDE_MAC_ADDRESS | macs | - | ""
+# [shared.bypass_port] / [shared.bypass_port_range] destination ports that go direct
+EBPF_SHARED_BYPASS_PORT | ports | - | ""
+EBPF_SHARED_BYPASS_PORT_RANGE | portranges | - | ""
+
+# 1 = mainland-China destinations go direct in the kernel: the kite-cn rule set (Country.mmdb CN)
+# is added to bypass_rule_set (was EBPF_DIRECT_CN=1 / 2)
+EBPF_BYPASS_CN | bool | edit,regen | 0
