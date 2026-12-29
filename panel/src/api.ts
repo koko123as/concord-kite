@@ -199,6 +199,22 @@ export interface Status {
   updater: string;
   /** fake IPv6 (IPV6_FAKE) state; added in r8-fix31, absent from older modules */
   fake6?: Fake6Status;
+  /** eBPF CN direct (EBPF_DIRECT_CN) as the last profile generation decided; null before the
+   * first generation, absent from older modules */
+  cnDirect?: CnDirectStatus | null;
+}
+export interface CnDirectStatus {
+  /** settings.ini EBPF_DIRECT_CN at that generation */
+  enabled: boolean;
+  /** the core's ebpf: section got direct-cn: true (enabled and the rule-order gate passed) */
+  active: boolean;
+  /** GEOIP,CN,DIRECT comes before every rule that could route a CN address elsewhere */
+  gateOk: boolean;
+  /** why the gate is closed ('' when open), names the rule */
+  reason: string;
+  /** 1-based position of that rule (0 = not one rule) */
+  index: number;
+  rule: string;
 }
 export interface Fake6Status {
   enabled: boolean;
