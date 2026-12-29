@@ -40,7 +40,7 @@ pub struct PolicyInputs {
     pub shared_has_rule_sets: bool,
 }
 
-/// sing-box `protocol/ebpf/action_policy.go::compiledPolicyCandidate` (fingerprints left to B1g)
+/// sing-box `protocol/ebpf/action_policy.go::compiledPolicyCandidate`
 #[derive(Clone, Debug, Default)]
 pub struct CompiledPolicyCandidate {
     pub pre_match: PacketPolicy,
@@ -49,6 +49,64 @@ pub struct CompiledPolicyCandidate {
     pub shared_initial_destinations: Vec<CidrDecision>,
     pub local_destinations: Vec<CidrDecision>,
     pub shared_destinations: Vec<CidrDecision>,
+    pub local_fingerprint: ScopePolicyFingerprint,
+    pub shared_fingerprint: ScopePolicyFingerprint,
+}
+
+/// sing-box `protocol/ebpf/action_policy.go::scopePolicyFingerprint`: what a scope's compiled policy
+/// is made of, in canonical form, so that two candidates compare equal exactly when they would write
+/// the same kernel state (the policy version only moves when this changes, docs/ebpf-config.md §7).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopePolicyFingerprint {
+    pub destinations: Vec<CidrDecision>,
+    pub force: Vec<Prefix>,
+    pub ports: Vec<PortDecision>,
+    pub include_source: Vec<Prefix>,
+    pub exclude_source: Vec<Prefix>,
+    pub include_mac: Vec<MacAddress>,
+    pub exclude_mac: Vec<MacAddress>,
+}
+
+/// sing-box `protocol/ebpf/action_policy.go::buildScopePolicyFingerprint`. CIDR sets are reduced to
+/// their minimal prefix list (`netipx.IPSetBuilder` → `IPSet().Prefixes()`), MACs sorted and
+/// deduplicated, port decisions sorted by protocol, port, action, `DropIfSelected`, `AfterSelectors`
+/// (false first) and deduplicated.
+pub fn build_scope_policy_fingerprint(
+    scope: &ActionScope,
+    canonical_destinations: &[CidrDecision],
+) -> ScopePolicyFingerprint {
+    let canonical_prefixes = |decisions: &[CidrDecision], action: Decision| -> Vec<Prefix> {
+        let mut b = IpSetBuilder::new();
+        for d in decisions.iter().filter(|d| d.action == action) {
+            b.add_prefix(d.prefix.masked());
+        }
+        b.prefixes()
+    };
+    let canonical_macs = |decisions: &[MacDecision], action: Decision| -> Vec<MacAddress> {
+        let mut r: Vec<MacAddress> = decisions.iter().filter(|d| d.action == action).map(|d| d.address).collect();
+        r.sort();
+        r.dedup();
+        r
+    };
+    let mut ports = scope.destination_port.clone();
+    ports.sort_by(|a, b| {
+        a.protocol
+            .cmp(&b.protocol)
+            .then(a.port.cmp(&b.port))
+            .then(a.action.cmp(&b.action))
+            .then(a.drop_if_selected.cmp(&b.drop_if_selected))
+            .then(a.after_selectors.cmp(&b.after_selectors))
+    });
+    ports.dedup();
+    ScopePolicyFingerprint {
+        destinations: canonical_destinations.to_vec(),
+        force: canonical_prefixes(&scope.destination_cidr, Decision::INTERCEPT),
+        ports,
+        include_source: canonical_prefixes(&scope.source_cidr, Decision::INTERCEPT),
+        exclude_source: canonical_prefixes(&scope.source_cidr, Decision::PASS),
+        include_mac: canonical_macs(&scope.source_mac, Decision::INTERCEPT),
+        exclude_mac: canonical_macs(&scope.source_mac, Decision::PASS),
+    }
 }
 
 impl PolicyInputs {
@@ -174,6 +232,8 @@ impl PolicyInputs {
         policy.local.destination_cidr.extend_from_slice(local_dynamic);
         policy.shared.destination_cidr.extend_from_slice(shared_dynamic);
         let compiled = compile_action_policy(&policy)?;
+        let local_fingerprint = build_scope_policy_fingerprint(&policy.local, &local_combined);
+        let shared_fingerprint = build_scope_policy_fingerprint(&policy.shared, &shared_combined);
         Ok(CompiledPolicyCandidate {
             pre_match,
             compiled,
@@ -181,6 +241,8 @@ impl PolicyInputs {
             shared_initial_destinations: shared_initial,
             local_destinations: local_combined,
             shared_destinations: shared_combined,
+            local_fingerprint,
+            shared_fingerprint,
         })
     }
 
@@ -531,5 +593,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    // sing-box protocol/ebpf/dynamic_policy_test.go::TestStaticPacketFakeIPAfterInitiallyDisabledRule
+    // (the fingerprint part): FakeIP force-intercept shows in the fingerprint only while a pass policy
+    // could otherwise let FakeIP through.
+    #[test]
+    fn test_fingerprint_force_follows_fakeip_force_intercept() {
+        let base = PolicyInputs {
+            data_planes: new_data_plane_plan(true, crate::config::LOCAL_DATA_PLANE_SOCKET_ASSIGN, false, ""),
+            enable_tcp: true,
+            enable_udp: true,
+            local_dns_mode: DNS_MODE_HIJACK.into(),
+            shared_dns_mode: DNS_MODE_RESPECT_POLICY.into(),
+            fakeip_v4: Some(p("198.18.0.0/15")),
+            ..Default::default()
+        };
+        let c = base.compile_action_policy().unwrap();
+        assert!(c.local_fingerprint.force.is_empty());
+        let with_port = PolicyInputs { local_bypass_port: vec![PortRange { start: 443, end: 443 }], ..base.clone() };
+        let c = with_port.compile_action_policy().unwrap();
+        assert_eq!(c.local_fingerprint.force, vec![p("198.18.0.0/15")]);
+        // a configured (even empty) rule-set keeps the force entry too
+        let c = PolicyInputs { local_has_rule_sets: true, ..base }.compile_action_policy().unwrap();
+        assert_eq!(c.local_fingerprint.force, vec![p("198.18.0.0/15")]);
+    }
+
+    #[test]
+    fn test_fingerprint_is_canonical() {
+        let i = PolicyInputs {
+            data_planes: new_data_plane_plan(true, crate::config::LOCAL_DATA_PLANE_SOCKET_ASSIGN, false, ""),
+            enable_tcp: true,
+            enable_udp: true,
+            local_dns_mode: DNS_MODE_RESPECT_POLICY.into(),
+            shared_dns_mode: DNS_MODE_RESPECT_POLICY.into(),
+            ..Default::default()
+        };
+        // dynamic rule-set CIDRs that cover the same addresses give the same fingerprint
+        let split = compile_bypass_cidr_decisions(&[p("10.0.0.0/9"), p("10.128.0.0/9")]);
+        let whole = compile_bypass_cidr_decisions(&[p("10.0.0.0/8")]);
+        let a = i.build_candidate_policy(PacketPolicy::default(), &split, &[], true, false).unwrap();
+        let b = i.build_candidate_policy(PacketPolicy::default(), &whole, &[], true, false).unwrap();
+        assert_eq!(a.local_fingerprint, b.local_fingerprint);
+        assert_eq!(a.local_fingerprint.destinations, vec![CidrDecision::new(p("10.0.0.0/8"), Decision::PASS)]);
+        let c = i.build_candidate_policy(PacketPolicy::default(), &compile_bypass_cidr_decisions(&[p("10.0.0.0/9")]), &[], true, false).unwrap();
+        assert_ne!(a.local_fingerprint, c.local_fingerprint);
+
+        // sources merged to their minimal prefix list, MACs sorted and deduplicated, ports sorted
+        let pd = |port: u16, drop: bool, after: bool| PortDecision {
+            protocol: PROTOCOL_TCP,
+            port,
+            action: Decision::PASS,
+            after_selectors: after,
+            drop_if_selected: drop,
+        };
+        let scope = ActionScope {
+            source_cidr: vec![
+                CidrDecision::new(p("192.168.1.0/25"), Decision::INTERCEPT),
+                CidrDecision::new(p("192.168.1.128/25"), Decision::INTERCEPT),
+                CidrDecision::new(p("10.1.0.0/16"), Decision::PASS),
+            ],
+            source_mac: vec![
+                MacDecision { address: [2, 0, 0, 0, 0, 2], action: Decision::PASS },
+                MacDecision { address: [2, 0, 0, 0, 0, 1], action: Decision::PASS },
+                MacDecision { address: [2, 0, 0, 0, 0, 2], action: Decision::PASS },
+            ],
+            destination_port: vec![pd(80, true, false), pd(80, false, true), pd(53, false, false), pd(80, false, true)],
+            ..Default::default()
+        };
+        let f = build_scope_policy_fingerprint(&scope, &[]);
+        assert_eq!(f.include_source, vec![p("192.168.1.0/24")]);
+        assert_eq!(f.exclude_source, vec![p("10.1.0.0/16")]);
+        assert_eq!(f.exclude_mac, vec![[2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]]);
+        assert!(f.include_mac.is_empty());
+        // DropIfSelected is compared before AfterSelectors (false first)
+        assert_eq!(f.ports, vec![pd(53, false, false), pd(80, false, true), pd(80, true, false)]);
     }
 }
