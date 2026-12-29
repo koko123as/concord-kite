@@ -231,9 +231,16 @@ pub fn cgroup2() -> Result<PathBuf, String> {
 
 /// The cgroup socket hooks (BPF_PROG_TYPE_CGROUP_SOCK_ADDR connect4 / connect6 / sendmsg4 and
 /// BPF_PROG_TYPE_CGROUP_SOCK sock_create) load; with `attach_test` they are also attached to and
-/// detached from a throw-away child cgroup under the cgroup v2 mount (removed again).
-pub fn cgroup_sock(attach_test: bool) -> Result<String, String> {
-    let root = cgroup2()?;
+/// detached from a throw-away child cgroup under the cgroup the plane would use (removed again).
+/// The directory is the cgroup plane's own choice, `cgroup::resolve(path)` (`ebpf.cgroup-path`,
+/// else the cgroup2 mount from mountinfo with /sys/fs/cgroup preferred, cgroup2 f_type and the
+/// plane's minimum kernel checked), so the probe tests where `local-plane: cgroup` attaches.
+pub fn cgroup_sock(attach_test: bool, path: Option<&std::path::Path>) -> Result<String, String> {
+    let root = crate::cgroup::resolve(path).map_err(|e| match cgroup2() {
+        // not mounted at all: the plain Chinese reason
+        Err(m) => m,
+        Ok(m) => format!("cgroup 套接字平面不可用：{e}（cgroup v2 挂在 {}）", m.display()),
+    })?;
     let mut progs = Vec::new();
     for (kind, at, name) in [
         (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, "connect4"),
@@ -329,7 +336,7 @@ mod tests {
                 Ok(d) | Err(d) => assert!(!d.is_empty()),
             }
         }
-        match cgroup_sock(false) {
+        match cgroup_sock(false, None) {
             Ok(d) | Err(d) => assert!(!d.is_empty()),
         }
     }

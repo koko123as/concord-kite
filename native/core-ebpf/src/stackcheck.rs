@@ -75,6 +75,21 @@ fn u64le(d: &[u8], o: usize) -> u64 {
 
 /// The programs (FUNC symbols in section "classifier") of a 64-bit little-endian ELF object.
 pub fn elf_programs(d: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let p = elf_programs_in(d, &|n| n == "classifier")?;
+    if p.is_empty() {
+        return Err("no classifier section".into());
+    }
+    Ok(p)
+}
+
+/// The cgroup programs (FUNC symbols in the `cgroup/...` sections: the cgroup plane's sock_addr
+/// hooks, one section per attach type) of the object; empty when it has none.
+pub fn elf_cgroup_programs(d: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    elf_programs_in(d, &|n| n.starts_with("cgroup/"))
+}
+
+/// The FUNC symbols of every section whose name `want` accepts.
+fn elf_programs_in(d: &[u8], want: &dyn Fn(&str) -> bool) -> Result<BTreeMap<String, Vec<u8>>, String> {
     if d.len() < 64 || &d[..4] != b"\x7fELF" || d[4] != 2 {
         return Err("64-bit ELF expected".into());
     }
@@ -107,7 +122,7 @@ pub fn elf_programs(d: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         String::from_utf8_lossy(&d[s..e]).into_owned()
     };
     let strtab = secs.get(shstrndx).ok_or("no section name table")?.off;
-    let cls = secs.iter().position(|s| cstr(strtab, s.name as usize) == "classifier").ok_or("no classifier section")?;
+    let cls: Vec<usize> = (0..secs.len()).filter(|&i| want(&cstr(strtab, secs[i].name as usize))).collect();
     let sym = secs.iter().find(|s| s.ty == 2).ok_or("no symbol table")?;
     let sstr = secs[sym.link].off;
     let mut progs = BTreeMap::new();
@@ -115,8 +130,8 @@ pub fn elf_programs(d: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let b = sym.off + i * 24;
         let (nm, info, shndx, val, size) =
             (u32le(d, b), d[b + 4], u16le(d, b + 6) as usize, u64le(d, b + 8) as usize, u64le(d, b + 16) as usize);
-        if shndx == cls && info & 0xF == 2 {
-            let o = secs[cls].off + val;
+        if cls.contains(&shndx) && info & 0xF == 2 {
+            let o = secs[shndx].off + val;
             progs.insert(cstr(sstr, nm as usize), d[o..o + size].to_vec());
         }
     }
@@ -324,7 +339,10 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let progs = match elf_programs(&data) {
+    let progs = match elf_programs(&data).and_then(|mut p| {
+        p.extend(elf_cgroup_programs(&data)?);
+        Ok(p)
+    }) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{obj}: {e}");
@@ -362,6 +380,22 @@ mod tests {
             let f = analyse(&decode(code));
             assert!(f.is_empty(), "{name}: {f:?}");
         }
+    }
+
+    // the cgroup plane's sock_addr hooks (sections cgroup/connect4 ...) get the same check
+    #[test]
+    fn embedded_cgroup_programs_have_no_reads_of_unwritten_stack() {
+        let progs = elf_cgroup_programs(crate::steer::BPF_OBJ).unwrap();
+        let names: Vec<&str> = progs.keys().map(String::as_str).collect();
+        let mut want = core_ebpf_common::CGROUP_PROGS.to_vec();
+        want.sort();
+        assert_eq!(names, want);
+        for (name, code) in &progs {
+            let f = analyse(&decode(code));
+            assert!(f.is_empty(), "{name}: {f:?}");
+        }
+        // the classifier list is unchanged by the cgroup sections
+        assert!(elf_programs(crate::steer::BPF_OBJ).unwrap().keys().all(|n| !names.contains(&n.as_str())));
     }
 
     fn i(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {

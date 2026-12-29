@@ -32,8 +32,48 @@ pub const PROG_DN_RAWIP: &str = "kited_dn_rawip";
 pub const PROG_DN_ETH6: &str = "kited_dn_eth6";
 pub const PROG_DN_RAWIP6: &str = "kited_dn_rawip6";
 
-/// Every program in the object (tc filters are recognised as kited's by these names).
-pub const ALL_PROGS: [&str; 12] = [
+/// Cgroup socket plane (`local-plane: cgroup`, experimental): uplink egress variants that steer
+/// only sockets the cgroup hooks marked for the core (`KITED_SOCK`), IPv4 + IPv6 arm.
+pub const PROG_EGRESS_ETH_C: &str = "kited_egress_eth_c";
+pub const PROG_EGRESS_RAWIP_C: &str = "kited_egress_rawip_c";
+/// Cgroup v2 sock_addr hooks of the cgroup plane: decide per socket (connect) or per destination
+/// of an unconnected UDP socket (sendmsg) whether it goes to the core.
+pub const PROG_CONNECT4: &str = "kited_connect4";
+pub const PROG_CONNECT6: &str = "kited_connect6";
+pub const PROG_SENDMSG4: &str = "kited_sendmsg4";
+pub const PROG_SENDMSG6: &str = "kited_sendmsg6";
+/// The cgroup sock_addr programs (not tc classifiers: loaded and attached only by the cgroup plane).
+pub const CGROUP_PROGS: [&str; 4] = [PROG_CONNECT4, PROG_CONNECT6, PROG_SENDMSG4, PROG_SENDMSG6];
+/// Steer verdicts of the cgroup hooks: `SockKey` -> `V_STEER`. Only steered sockets are recorded.
+pub const MAP_SOCK: &str = "KITED_SOCK";
+/// max_entries of `KITED_SOCK` while the cgroup plane runs (the tc plane loads it with 1 entry).
+/// An LRU hash: entries of closed sockets age out, a socket cookie is never reused while the
+/// system runs.
+pub const SOCK_MAX: u32 = 1 << 16;
+/// `KITED_SOCK` value: the socket's packets to this destination go to the core.
+pub const V_STEER: u32 = 1;
+
+/// `KITED_SOCK` key: the socket (its cookie) and the destination its hook saw. Connected sockets
+/// (TCP, connected UDP) have one destination; an unconnected UDP socket one key per destination.
+/// IPv4 (also IPv4-mapped IPv6 destinations) as `family` 4 with the address in `addr[0]`.
+/// Explicit padding, no implicit hole: every byte is written before the key is used.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SockKey {
+    pub cookie: u64,
+    /// destination address, network order words
+    pub addr: [u32; 4],
+    /// destination port, network order
+    pub port: u16,
+    /// 4 or 6
+    pub family: u8,
+    /// IPPROTO_TCP / IPPROTO_UDP
+    pub proto: u8,
+    pub _pad: u32,
+}
+
+/// Every tc program in the object (tc filters are recognised as kited's by these names).
+pub const ALL_PROGS: [&str; 14] = [
     PROG_EGRESS_ETH,
     PROG_EGRESS_RAWIP,
     PROG_LO_INGRESS,
@@ -46,6 +86,8 @@ pub const ALL_PROGS: [&str; 12] = [
     PROG_DN_RAWIP,
     PROG_DN_ETH6,
     PROG_DN_RAWIP6,
+    PROG_EGRESS_ETH_C,
+    PROG_EGRESS_RAWIP_C,
 ];
 
 /// `Config::features`: runtime switches of the optional features. A bit is only set while the
@@ -57,6 +99,8 @@ pub const F_SHARED: u32 = 1 << 2;
 /// `Config::uid_mode`
 pub const UID_MODE_BYPASS: u32 = 1;
 pub const UID_MODE_PROXY: u32 = 2;
+
+const _: () = assert!(core::mem::size_of::<SockKey>() == 32);
 
 /// `KITED_UID` value bits.
 /// In BYPASS_PACKAGES (APP_MODE=bypass): never steered.
@@ -181,9 +225,15 @@ pub mod stat {
     /// lo ingress IPv6: no listener on [::1]:port.
     pub const NO_LISTENER6: u32 = 23;
     /// Steered although the destination is a CN network: the socket's uid is excluded from the
-    /// CN direct networks (`U_CNX`), IPv4 and IPv6.
+    /// CN direct networks (`U_CNX`), IPv4 and IPv6 (tc uplink and the cgroup hooks).
     pub const CN_EXCLUDED: u32 = 24;
-    pub const COUNT: u32 = 25;
+    /// Cgroup plane: a connect / unconnected-UDP sendmsg the hooks sent to the core.
+    pub const CG_STEER: u32 = 25;
+    /// Cgroup plane: a connect / sendmsg the hooks left direct (uid, destination, DNS, mark).
+    pub const CG_DIRECT: u32 = 26;
+    /// Cgroup plane: a local packet at uplink egress whose socket has no steer verdict (direct).
+    pub const CG_NO_VERDICT: u32 = 27;
+    pub const COUNT: u32 = 28;
 
     pub const NAMES: [&str; COUNT as usize] = [
         "seen",
@@ -211,6 +261,9 @@ pub mod stat {
         "assigned6",
         "no_listener6",
         "cn_excluded",
+        "cg_steer",
+        "cg_direct",
+        "cg_no_verdict",
     ];
 }
 
@@ -218,4 +271,6 @@ pub mod stat {
 mod user {
     // SAFETY: Config is repr(C) plain data with no padding-sensitive invariants.
     unsafe impl aya::Pod for super::Config {}
+    // SAFETY: SockKey is repr(C) plain data with explicit padding.
+    unsafe impl aya::Pod for super::SockKey {}
 }

@@ -93,6 +93,10 @@ pub(crate) struct Opts {
     /// uids excluded from the CN direct networks, one per line (`direct-cn-exclude-uid-file`,
     /// resolved; re-read when it changes, missing = nobody excluded)
     pub(crate) cn_exclude_file: Option<PathBuf>,
+    /// `local-plane: cgroup` (experimental cgroup socket plane)
+    pub(crate) cgroup: bool,
+    /// `cgroup-path` (None = the cgroup2 mount)
+    pub(crate) cgroup_path: Option<PathBuf>,
 }
 
 pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
@@ -137,6 +141,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Opts, String> {
         direct_cn4: Vec::new(),
         direct6: Vec::new(),
         cn_exclude_file: None,
+        cgroup: false,
+        cgroup_path: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -310,7 +316,7 @@ impl Opts {
     }
 
     pub(crate) fn wants(&self) -> Wants {
-        Wants { uid: self.uid_mode != 0, v6: self.v6, shared: !self.shared.is_empty() }
+        Wants { uid: self.uid_mode != 0, v6: self.v6, shared: !self.shared.is_empty(), cgroup: self.cgroup }
     }
 }
 
@@ -366,6 +372,8 @@ impl Opts {
                 .as_deref()
                 .filter(|f| !f.as_os_str().is_empty())
                 .map(|f| crate::config::resolve_in(&crate::config::direct_base(), f)),
+            cgroup: c.local_plane == crate::config::LocalPlane::Cgroup,
+            cgroup_path: c.cgroup_path.clone(),
         };
         if c.direct_cn {
             // a missing or bad file never fails the data plane: the CN networks are left out
@@ -385,6 +393,6 @@ impl Opts {
                 (o.uid_mode, o.v6, o.fake6, o.shared.is_empty(), o.run_dir.clone(), o.pin_dir.clone()),
             )
         };
-        key(self) != key(n)
+        key(self) != key(n) || (self.cgroup, &self.cgroup_path) != (n.cgroup, &n.cgroup_path)
     }
 }

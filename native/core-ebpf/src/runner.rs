@@ -234,6 +234,9 @@ impl Runner {
             "active".into()
         });
         st.insert("shared".into(), shared);
+        if self.o.cgroup {
+            st.insert("cgroup".into(), cgroup_state(&c.cgroup, self.steer.cgroup_attached()));
+        }
         if self.o.v6 && !self.o.shared.is_empty() {
             let s6 = match &c.shared6 {
                 Ready::Ok if bits & F_V6 != 0 => "active".to_string(),
@@ -543,6 +546,14 @@ impl Runner {
         let lo = self.st.lo_ifindex;
         if let Err(e) = steer::ensure_clsact(lo).and_then(|_| self.steer.attach_lo(lo)) {
             log!("rebuild: attaching lo failed ({}); retried on every resync", e.msg());
+        }
+        if self.o.cgroup {
+            let r = crate::cgroup::resolve(self.o.cgroup_path.as_deref())
+                .map_err(Fail::Unsupported)
+                .and_then(|p| self.steer.attach_cgroup(&p));
+            if let Err(e) = r {
+                log!("rebuild: attaching the cgroup hooks failed ({}); local traffic is not steered", e.msg());
+            }
         }
         self.missing.clear();
         self.dn_missing.clear();
@@ -933,6 +944,16 @@ pub(crate) enum UpEnd {
     Restart(Box<Opts>, &'static str),
 }
 
+/// The `cgroup` feature line (cgroup plane only): its programs loaded and every hook attached.
+pub(crate) fn cgroup_state(r: &Ready, attached: bool) -> String {
+    match (r, attached) {
+        (Ready::Ok, true) => "active".into(),
+        (Ready::Ok, false) => "failed: the cgroup hooks are not attached (local traffic is not steered)".into(),
+        (Ready::Failed(e), _) => format!("failed: {e}"),
+        (Ready::Off, _) => "off".into(),
+    }
+}
+
 /// Load the programs with the direct tables filled from `o`: the bypass list plus the CN networks
 /// (`direct-cn`). When that fails while CN networks are in, they are left out (a warning) and the
 /// programs are loaded again without them, so the CN lists never keep the data plane down.
@@ -974,6 +995,14 @@ pub(crate) fn up(
         log!("WARNING: no UDP socket on port {}; UDP will get ICMP port unreachable", o.port);
     }
 
+    // cgroup plane: its cgroup v2 directory first; no capability, no start (no fallback to tc)
+    let cg_path = if o.cgroup {
+        let p = crate::cgroup::resolve(o.cgroup_path.as_deref()).map_err(Fail::Unsupported)?;
+        log!("local plane: cgroup (experimental), hooks on {}", p.display());
+        Some(p)
+    } else {
+        None
+    };
     let mut n = nl()?;
     let lo = lo_ifindex(&mut n)?;
     let steer = new_steer(&mut o, lo)?;
@@ -1030,6 +1059,10 @@ pub(crate) fn up(
         r.save();
         // lo ingress is required: without it no steered packet reaches the core
         r.steer.attach_lo(lo)?;
+        // the cgroup plane decides sockets in its hooks: required as well
+        if let Some(p) = &cg_path {
+            r.steer.attach_cgroup(p)?;
+        }
         let mut n = nl()?;
         let addrs = n.addrs4().map_err(|e| Fail::Error(format!("listing addresses: {e}")))?;
         // the phone's own addresses first, so replies to apps are never taken for new flows

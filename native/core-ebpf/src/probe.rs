@@ -35,7 +35,7 @@ pub(crate) fn probe(o: &Opts) -> (bool, i32, Vec<serde_json::Value>) {
         ("lpm_v4", caps::lpm(false)),
         ("lpm_v6", caps::lpm(true)),
         ("btf", caps::btf()),
-        ("cgroup_sock", caps::cgroup_sock(root)),
+        ("cgroup_sock", caps::cgroup_sock(root, o.cgroup_path.as_deref())),
     ] {
         let (ok, d) = match r {
             Ok(d) => (true, d),
@@ -51,7 +51,7 @@ pub(crate) fn probe(o: &Opts) -> (bool, i32, Vec<serde_json::Value>) {
         match steer::load() {
             Ok((_, res)) => {
                 add("bpf_load", true, true, "base tc programs loaded and passed the verifier".into(), 0);
-                let all = steer::Wants { uid: true, v6: true, shared: true };
+                let all = steer::Wants { uid: true, v6: true, shared: true, cgroup: false };
                 let c = steer::choose(all, &res);
                 for (name, r, what) in [
                     ("feature_uid", &c.uid, "per-app selection"),

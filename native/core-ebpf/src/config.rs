@@ -69,6 +69,20 @@ pub enum UidMode {
     Proxy,
 }
 
+/// Which plane takes the phone's own traffic (`local-plane`, settings.ini EBPF_LOCAL_PLANE).
+/// Hotspot / USB tethering clients always go through the tc downstream programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalPlane {
+    /// per-packet decision at uplink tc egress (the default, kited's data plane)
+    #[default]
+    Tc,
+    /// experimental: cgroup v2 sock_addr hooks decide at connect() / sendmsg() (uid, direct
+    /// tables, DNS, marks: the tc plane's rules), the uplink programs only steer the sockets they
+    /// chose. Needs Linux 5.7+ and cgroup v2; a missing capability fails the start (no fallback)
+    Cgroup,
+}
+
 /// The `ebpf:` section. Unknown keys are refused so a typo does not silently fall back to a
 /// default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +172,11 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     /// append one JSON event per line here (kited `up --json` stdout, kited.events)
     pub events_file: Option<PathBuf>,
+    /// the phone's own traffic: `tc` (default) or `cgroup` (experimental, see `LocalPlane`)
+    pub local_plane: LocalPlane,
+    /// cgroup v2 directory the cgroup plane's hooks are attached to (absolute; only with
+    /// `local-plane: cgroup`); `None` = the cgroup2 mount (every process)
+    pub cgroup_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -194,6 +213,8 @@ impl Default for Config {
             pin_dir: "/sys/fs/bpf/kited".into(),
             log_file: None,
             events_file: None,
+            local_plane: LocalPlane::Tc,
+            cgroup_path: None,
         }
     }
 }
@@ -234,6 +255,14 @@ impl Config {
         }
         for c in &self.bypass_cidr {
             crate::cidr::Cidr4::parse(c).map_err(|e| format!("ebpf.bypass-cidr: {e}"))?;
+        }
+        if let Some(p) = &self.cgroup_path {
+            if self.local_plane != LocalPlane::Cgroup {
+                return Err("ebpf.cgroup-path needs ebpf.local-plane: cgroup".into());
+            }
+            if !p.is_absolute() {
+                return Err(format!("ebpf.cgroup-path {} must be an absolute path", p.display()));
+            }
         }
         Ok(())
     }
@@ -414,6 +443,36 @@ pub fn parse_u32(s: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn local_plane_in_the_section() {
+        let sec = |y: &str| serde_yaml::from_str::<Config>(y).unwrap();
+        assert_eq!(Config::default().local_plane, LocalPlane::Tc);
+        assert_eq!(sec("enable: true\n").local_plane, LocalPlane::Tc);
+        let c = sec("local-plane: cgroup\n");
+        assert_eq!((c.local_plane, c.cgroup_path.clone()), (LocalPlane::Cgroup, None));
+        assert!(c.validate().is_ok());
+        let c = sec("local-plane: cgroup\ncgroup-path: /sys/fs/cgroup/apps\n");
+        assert_eq!(c.cgroup_path.as_deref(), Some(Path::new("/sys/fs/cgroup/apps")));
+        assert!(c.validate().is_ok());
+        // a relative path, or a path without the cgroup plane, is refused
+        assert!(sec("local-plane: cgroup\ncgroup-path: sys/fs/cgroup\n").validate().unwrap_err().contains("absolute"));
+        assert!(sec("cgroup-path: /sys/fs/cgroup\n").validate().unwrap_err().contains("local-plane"));
+        // unknown planes are refused (no silent fallback)
+        assert!(serde_yaml::from_str::<Config>("local-plane: iptables\n").is_err());
+        assert!(serde_yaml::from_str::<Config>("local-plane: socket_assign\n").is_err());
+        // switching the plane or its cgroup loads the programs again
+        let tc = Config::default();
+        let cg = Config { local_plane: LocalPlane::Cgroup, ..tc.clone() };
+        assert!(tc.needs_restart(&cg) && cg.needs_restart(&tc));
+        let cg2 = Config { cgroup_path: Some("/sys/fs/cgroup/x".into()), ..cg.clone() };
+        assert!(cg.needs_restart(&cg2));
+        assert!(!cg.needs_restart(&Config { steer_dns: true, ..cg.clone() }));
+        // and it round-trips through the status JSON / YAML
+        let y = serde_yaml::to_string(&cg2).unwrap();
+        assert!(y.contains("local-plane: cgroup") && y.contains("cgroup-path: /sys/fs/cgroup/x"), "{y}");
+    }
+
     use super::*;
 
     fn section(y: &str) -> Config {
