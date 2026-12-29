@@ -1397,5 +1397,48 @@ fn release_socket(ctx: *mut bpf_sock) -> i32 {
     release_socket_cookie(socket_cookie(ctx.cast()), 0)
 }
 
+/// cgroup.bpf.c::release_socket_notify
+#[inline(always)]
+fn release_socket_notify(ctx: *mut bpf_sock) -> i32 {
+    let cookie = socket_cookie(ctx.cast());
+    if cookie == 0 {
+        return 1;
+    }
+    let watched = cgroup_udp_release_watch.lookup(&cookie);
+    if !watched.is_null() {
+        cgroup_udp_release_watch.delete(&cookie);
+        let listener = cgroup_udp_token.lookup(&cookie);
+        let released_at_ns = flow_time_ns();
+        // Notification is best-effort. A full ring only postpones userspace
+        // cleanup until the ordinary UDP deadline.
+        if !listener.is_null() {
+            // One checked lookup: verifiers through at least Linux 6.12 treat
+            // every array lookup as nullable.
+            let config = control();
+            let mut event = UdpReleaseEvent {
+                socket_cookie: cookie,
+                listener: unsafe { *listener },
+                network_generation: if config.is_null() { 0 } else { unsafe { (*config).network_generation } },
+                released_at_ns,
+            };
+            if unsafe {
+                h::bpf_ringbuf_output(
+                    cgroup_udp_release_events.as_ptr(),
+                    (&mut event as *mut UdpReleaseEvent).cast(),
+                    size_of::<UdpReleaseEvent>() as u64,
+                    0,
+                )
+            } != 0
+            {
+                increment_cgroup_stat(S::RELEASE_NOTIFICATION_DROPS);
+            }
+        }
+        return release_socket_cookie(cookie, released_at_ns);
+    }
+    release_socket_cookie(cookie, 0)
+}
+
 prog!("cgroup/sock_release_cookie", sb_ebpf_rel_cookie, bpf_sock, |c| release_socket(c));
+prog!("cgroup/sock_release_notify", sb_ebpf_rel_notify, bpf_sock, |c| release_socket_notify(c));
+
 license!();
