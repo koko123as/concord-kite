@@ -645,6 +645,11 @@ fn controller(mut s: std::net::TcpStream) {
             return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], &b);
         }
     }
+    // GET /configs: the mode the profile asked for (mode.rs::calibrate reads it after a start /
+    // apply / reload; the stub runs every profile in rule mode)
+    if r.method == "GET" && r.target == "/configs" {
+        return http::respond(&mut s, "HTTP/1.0", 200, &[("Content-Type", "application/json")], br#"{"mode":"rule"}"#);
+    }
     if r.method != "PUT" {
         return http::respond(&mut s, "HTTP/1.0", 501, &[("Content-Type", "text/html;charset=utf-8")], b"");
     }

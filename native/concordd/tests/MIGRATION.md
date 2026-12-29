@@ -134,3 +134,7 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 
 基线确认（b3-settings @c3e2a60 本地跑）：`tests/gen.rs` 全部 golden 本就落后于 1e46de3 / a54762c 起的 listener 投影（gen 输出改为 JSON 文本、去掉顶层 `ebpf:`）。`UPDATE_GOLDEN=1` 重录 28 个 `tests/gen/golden/*.yaml` 与 `ebpf-apps-proxy.err`；逐文件按 YAML 语义比对，差异只在 `ebpf`（删）、`listeners`（加 kite-ebpf）、`rule-providers`（加 kite-bypass / kite-cn）、`keep-alive-*` / `tcp-concurrent`（KEEPALIVE_TUNE 退役不再写）、`proxy-groups`（HEALTH_TUNE 退役不再改 lazy / interval，16 个）。用例数不变。
 仍失败、留待第 5 步随 cngate / cnx / ebpf.rs 删除处理的断言：`cn-gate:*`、`cn-loose:*`、`cnx:*`、`cnx-loose:*`、`local-plane: EBPF_LOCAL_PLANE=cgroup`、`ebpf-apps-proxy: uid-file written`（都断言旧 `ebpf:` 段 / run/kited 文件）。
+
+## b3：service golden
+
+`tests/common/stub.rs` 假核心控制接口补 `GET /configs`（回 `{"mode":"rule"}`），供 7d3ab4f 起 `mode::calibrate` 在 start / apply / reload 后读取；不补则每次都多出"读不到核心模式，未校准"日志。`tests/service/golden.txt` 重录，唯一差异是修订记录里生成配置的 size（3351 → 3305，KEEPALIVE_TUNE 退役后不再写 keep-alive 三行）。用例数不变。
