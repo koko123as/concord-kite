@@ -1,0 +1,9 @@
+[package]
+name = "core-ebpf-selfbypass"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "User-space self-bypass (anti-loop) socket registry ported from sing-ebpf / sing-box; BPF maps behind traits"
+publish = false
+
+[dependencies]
