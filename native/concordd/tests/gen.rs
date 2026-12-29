@@ -169,6 +169,13 @@ impl Gen {
     }
 }
 
+/// The generated profile's ebpf: section has `direct-cn-modes: [rule, direct]` (strict CN mode),
+/// however the output spaces or breaks the list.
+fn strict_modes(y: &str) -> bool {
+    let flat: String = y.chars().filter(|c| !c.is_whitespace()).collect();
+    flat.contains("\"direct-cn-modes\":[\"rule\",\"direct\"]")
+}
+
 #[test]
 fn gen() {
     let mut c = Checks::new("gen");
@@ -360,6 +367,11 @@ fn gen() {
         );
         c.check(y.contains("\"direct-cn\": true"), "cn-gate: GEOIP,CN,DIRECT first -> direct-cn: true", &y);
         c.check(
+            strict_modes(&y),
+            "cn-gate: strict -> direct-cn-modes [rule, direct] (off after PATCH /configs to global)",
+            &y,
+        );
+        c.check(
             y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
                 && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
             "cn-gate: both CN list files in the ebpf: section",
@@ -379,8 +391,8 @@ fn gen() {
         let y = read(&out);
         c.check(o.rc == 0 && y.contains("\"direct-cn\": false"), "cn-gate: domain rule first -> direct-cn: false", &y);
         c.check(
-            !y.contains("direct-v4-file") && !y.contains("direct-v6-file"),
-            "cn-gate: no list files when closed",
+            !y.contains("direct-v4-file") && !y.contains("direct-v6-file") && !y.contains("direct-cn-modes"),
+            "cn-gate: no list files or modes when closed",
             &y,
         );
         let st = status(&g);
@@ -429,6 +441,7 @@ fn gen() {
             "cn-loose: domain rule first -> still direct-cn: true",
             &y,
         );
+        c.check(!y.contains("direct-cn-modes"), "cn-loose: no direct-cn-modes (every core mode)", &y);
         c.check(
             y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
                 && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),

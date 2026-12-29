@@ -136,6 +136,13 @@ pub struct Config {
     /// Relative paths as for `direct-v4-file`. Not set, missing or unreadable: nobody is excluded
     /// (a warning). Re-read when it changes, taken in place on reload.
     pub direct_cn_exclude_uid_file: Option<PathBuf>,
+    /// the core's modes (`rule` / `global` / `direct`, as `GET /configs` reports `mode`) in which
+    /// `direct-cn` applies; empty (default) = every mode. The core takes the section for the mode
+    /// it runs in (`Config::for_core_mode`): in a mode not listed `direct-cn` is off, so a profile
+    /// whose rules send CN direct stops doing so in the data plane when the controller switches
+    /// the core to `global` (`PATCH /configs`). concordd's strict CN mode writes `rule, direct`.
+    #[serde(deserialize_with = "de_words")]
+    pub direct_cn_modes: Vec<String>,
     /// add the reserved ranges and default DNS upstreams of settings.def (kited without `--no-default-bypass`);
     /// concordd passes its own RESERVED4 + DNS_UPSTREAMS in `bypass-cidr` with this false
     pub default_bypass: bool,
@@ -197,6 +204,7 @@ impl Default for Config {
             direct_v4_file: None,
             direct_v6_file: None,
             direct_cn_exclude_uid_file: None,
+            direct_cn_modes: Vec::new(),
             default_bypass: true,
             steer_dns: false,
             tcp: true,
@@ -222,11 +230,34 @@ impl Default for Config {
 /// The default tproxy port (kited `--port`, settings.ini TPROXY_PORT).
 pub const DEFAULT_PORT: u16 = 7893;
 
+/// The core's modes, as its controller names them (`direct-cn-modes`).
+pub const CORE_MODES: [&str; 3] = ["rule", "global", "direct"];
+
 impl Config {
     /// The port the programs steer to: the section's own `port`, else the core's `tproxy-port`,
     /// else 7893.
     pub fn port_or(&self, core_tproxy_port: Option<u16>) -> u16 {
         self.port.or(core_tproxy_port).unwrap_or(DEFAULT_PORT)
+    }
+
+    /// The section as it applies while the core runs in `mode` (`rule` / `global` / `direct`;
+    /// `None` = not known yet, the section as written): `direct-cn` off when `direct-cn-modes`
+    /// is set and does not list the mode. Everything else, the list files included, is kept, so
+    /// going back to a listed mode turns the CN networks on again (a reload takes both in place).
+    pub fn for_core_mode(&self, mode: Option<&str>) -> Config {
+        let mut c = self.clone();
+        if let Some(mode) = mode {
+            if c.direct_cn && !c.direct_cn_applies_in(mode) {
+                c.direct_cn = false;
+            }
+        }
+        c
+    }
+
+    /// Does `direct-cn` apply while the core runs in `mode`?
+    pub fn direct_cn_applies_in(&self, mode: &str) -> bool {
+        self.direct_cn_modes.is_empty()
+            || self.direct_cn_modes.iter().any(|m| m.trim().eq_ignore_ascii_case(mode.trim()))
     }
 
     /// The state directory (kited's default: /data/adb/kited on Android, /run/kited elsewhere).
@@ -256,6 +287,11 @@ impl Config {
         for c in &self.bypass_cidr {
             crate::cidr::Cidr4::parse(c).map_err(|e| format!("ebpf.bypass-cidr: {e}"))?;
         }
+        for m in &self.direct_cn_modes {
+            if !CORE_MODES.iter().any(|k| k.eq_ignore_ascii_case(m)) {
+                return Err(format!("ebpf.direct-cn-modes: {m:?} is not one of {}", CORE_MODES.join(", ")));
+            }
+        }
         if let Some(p) = &self.cgroup_path {
             if self.local_plane != LocalPlane::Cgroup {
                 return Err("ebpf.cgroup-path needs ebpf.local-plane: cgroup".into());
@@ -283,6 +319,7 @@ impl Config {
             c.direct_v4_file = None;
             c.direct_v6_file = None;
             c.direct_cn_exclude_uid_file = None;
+            c.direct_cn_modes.clear();
             c.default_bypass = true;
             c.steer_dns = false;
             c.tcp = true;
@@ -591,6 +628,44 @@ mod tests {
         assert_eq!(serde_json::to_value(&x).unwrap()["direct-cn-exclude-uid-file"], "run/kited/cn_exclude_uids.txt");
         assert_eq!(Config::default().direct_cn_exclude_uid_file, None);
         assert!(!x.needs_restart(&Config { direct_cn_exclude_uid_file: None, ..x.clone() }));
+    }
+
+    #[test]
+    fn direct_cn_follows_the_core_mode() {
+        // concordd's strict CN mode: CN direct only while the core runs in rule (or direct) mode
+        let strict = section(
+            "ebpf:\n  enable: true\n  direct-cn: true\n  direct-v4-file: run/kited/cn4.txt\n  \
+             direct-v6-file: run/kited/cn6.txt\n  direct-cn-modes: [rule, direct]\n",
+        );
+        strict.validate().unwrap();
+        assert_eq!(strict.direct_cn_modes, vec!["rule".to_string(), "direct".to_string()]);
+        assert_eq!(serde_json::to_value(&strict).unwrap()["direct-cn-modes"], serde_json::json!(["rule", "direct"]));
+        assert!(strict.for_core_mode(Some("rule")).direct_cn);
+        assert!(strict.for_core_mode(Some("direct")).direct_cn);
+        assert!(strict.for_core_mode(Some("Rule")).direct_cn, "the controller's case does not matter");
+        let global = strict.for_core_mode(Some("global"));
+        assert!(!global.direct_cn, "PATCH /configs mode=global turns CN direct off");
+        // only the switch: the files stay, so going back to rule turns it on again in place
+        assert_eq!(global, Config { direct_cn: false, ..strict.clone() });
+        assert!(global.for_core_mode(Some("rule")) == global, "derived from the section, not from itself");
+        assert!(strict.for_core_mode(Some("rule")) == strict);
+        assert!(!strict.needs_restart(&global) && !global.needs_restart(&strict));
+        // mode not known yet: the section as written
+        assert!(strict.for_core_mode(None).direct_cn);
+        // not set (loose mode, or a hand-written section): every mode
+        let loose = Config { direct_cn_modes: Vec::new(), ..strict.clone() };
+        for m in CORE_MODES {
+            assert!(loose.for_core_mode(Some(m)).direct_cn, "{m}");
+        }
+        assert!(Config::default().direct_cn_modes.is_empty());
+        // a string of words works too; an unknown mode is refused, a change is taken in place
+        let s = section("ebpf:\n  direct-cn: true\n  direct-cn-modes: rule\n");
+        assert_eq!(s.direct_cn_modes, vec!["rule".to_string()]);
+        assert!(!s.for_core_mode(Some("direct")).direct_cn);
+        assert!(section("ebpf:\n  direct-cn-modes: rule, globl\n").validate().unwrap_err().contains("globl"));
+        assert!(!strict.needs_restart(&Config { direct_cn_modes: vec!["rule".into()], ..strict.clone() }));
+        // off stays off whatever the mode
+        assert!(!Config::default().for_core_mode(Some("rule")).direct_cn);
     }
 
     #[test]

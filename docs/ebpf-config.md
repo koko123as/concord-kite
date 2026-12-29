@@ -34,6 +34,7 @@ ebpf:
   direct-cn: true              # CN networks go direct in eBPF (default false)
   direct-v4-file: run/kited/cn4.txt   # relative = to the module directory
   direct-v6-file: run/kited/cn6.txt
+  direct-cn-modes: [rule, direct]     # core modes direct-cn applies in (default: every mode)
   steer-dns: false
   tcp: true
   udp: true
@@ -69,6 +70,7 @@ ebpf:
 | `direct-v4-file` | none | — (new) | `run/kited/cn4.txt` |
 | `direct-v6-file` | none | — (new) | `run/kited/cn6.txt` |
 | `direct-cn-exclude-uid-file` | none | — (new) | `run/kited/cn_exclude_uids.txt` (see below) |
+| `direct-cn-modes` | `[]` (every mode) | — (new) | `[rule, direct]` in strict mode, unset in loose mode (see below) |
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
@@ -87,7 +89,8 @@ ebpf:
 Validation (`Config::validate`, kited's argument checks): `steer-mark` non-zero and disjoint from
 `mark`; `tc-prio >= 1`; `port != 0`; `uid-mode` other than `off` needs `uids` or `uid-file`;
 `fake6` not `::/96`, IPv4-mapped, link-local, multicast or a real global address (2000::/3
-outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR.
+outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR; every
+`direct-cn-modes` entry `rule`, `global` or `direct`.
 
 ### CN direct (`direct-cn`)
 
@@ -109,6 +112,12 @@ networks of `direct-v6-file`. Destinations in them are never steered to the core
   `direct-cn`. The same happens when the kernel refuses to fill the tables with them (at start
   the programs are loaded again without them; on reload the bypass list alone is tried).
 - `validate()` does not look at the files, so a bad file never makes the core refuse the section.
+- `direct-cn-modes` (a list, or a string of words): the core's modes (`rule` / `global` /
+  `direct`, as `GET /configs` reports `mode`) in which `direct-cn` applies; empty or unset = every
+  mode. The core takes the section for the mode it runs in (`Config::for_core_mode`), at start and
+  after every reload, `PATCH /configs` included: in a mode not listed `direct-cn` is off (the
+  files and the other fields stay), and `GET /ebpf` shows `direct-cn: false`; back in a listed
+  mode it is on again. Both are taken in place (a new direct-table generation).
 
 ### CN direct exclusion by uid (`direct-cn-exclude-uid-file`)
 
@@ -178,10 +187,13 @@ crate restarts the data plane itself (event `restart`, `reason: stale`) and keep
 `direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
 run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
 settings.ini `EBPF_DIRECT_CN` picks the mode: `0` off (default), `1` strict, `2` loose. In strict
-mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`; otherwise
-the section gets `direct-cn: false` and no file fields. In loose mode (NetProxy's
+mode concordd writes it only when the generated profile passes `cngate::cn_direct_gate`, together
+with `direct-cn-modes: [rule, direct]`, so the core turns CN direct off when it is switched to
+`global` at run time (`PATCH /configs`) and on again back in `rule` (in `direct` every destination
+goes direct anyway, which keeps Wi-Fi auto direct as it was); otherwise the section gets
+`direct-cn: false` and no file fields. In loose mode (NetProxy's
 `bypass_rule_set: ["geoip/cn"]`: matching traffic never enters ordinary routing and Proxy mode
-cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say;
+cannot override the early bypass) it is written whatever the rules or the profile's `mode:` say, without `direct-cn-modes` (every core mode);
 the gate is still computed and every rule it would stop at becomes a warning. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
 doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
 reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address
