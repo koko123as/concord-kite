@@ -1,0 +1,13 @@
+[package]
+name = "core-ebpf-loader"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Load-time BPF object specialization (sing-ebpf loader.go / tc_netns.go / cgroup_netns.go edits applied to the ELF image aya loads) and the kernel BTF reader map_count needs"
+publish = false
+
+[lib]
+name = "core_ebpf_loader"
+
+[dependencies]
+core-ebpf-asm = { path = "../asm" }
