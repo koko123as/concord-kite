@@ -92,9 +92,9 @@ impl RetryRegistry {
     /// retryRetainedInbounds: retry every retained instance; the fully closed ones drop out.
     pub fn retry(&mut self) -> Result<(), String> {
         let mut errs = Vec::new();
-        self.retained.retain_mut(|(id, res)| {
+        self.retained.retain_mut(|(_, res)| {
             if let Err(e) = res.close() {
-                errs.push(format!("instance {id}: {e}"));
+                errs.push(e);
             }
             res.retains()
         });
