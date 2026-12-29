@@ -426,6 +426,26 @@ fn gen() {
             read(&out),
         );
         c.check(status(&g).contains("\"enabled\":true"), "cn-gate: status written for every generation", status(&g));
+        // EBPF_LOCAL_PLANE: tc (the default) leaves local-plane out of the ebpf: section, so the
+        // tc data plane is what it always was; only cgroup turns the experimental plane on
+        full(&mut g, "full.yaml");
+        g.ini("EBPF_LOCAL_PLANE", "\"tc\"");
+        gen_cn(&g);
+        c.check(
+            !read(&out).contains("local-plane"),
+            "local-plane: tc (default) -> not in the ebpf: section",
+            read(&out),
+        );
+        full(&mut g, "full.yaml");
+        g.ini("EBPF_LOCAL_PLANE", "\"cgroup\"");
+        gen_cn(&g);
+        let y = read(&out);
+        c.check(
+            y.lines().any(|l| l.contains("\"local-plane\"") && l.contains("cgroup")),
+            "local-plane: EBPF_LOCAL_PLANE=cgroup -> local-plane: cgroup",
+            &y,
+        );
+        g.ini("EBPF_LOCAL_PLANE", "\"tc\"");
     }
 
     // ---- errors

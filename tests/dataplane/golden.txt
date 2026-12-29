@@ -2887,6 +2887,7 @@ out: IPV6_TPROXY=0
 out: IPV6_FAKE=0
 out: EBPF_DIRECT_CN=0
 out: FAIL_MODE=open
+out: EBPF_LOCAL_PLANE="tc"
 out: == per-app uids (2)
 out: == ip -6 rule
 out: 7990:	from all fwmark 0x10000000/0x10000000 lookup 2026
