@@ -216,7 +216,7 @@ that need no embedded eBPF object (`caps.rs`, all non-critical in the probe itse
 (a BPF_PROG_TYPE_SCHED_CLS program loads), `lpm_v4` / `lpm_v6` (an LPM trie with
 BPF_F_NO_PREALLOC, one update + delete, inside a 1-slot ARRAY_OF_MAPS, as the direct tables),
 `btf` (BPF_BTF_LOAD; the detail says whether /sys/kernel/btf/vmlinux exists) and `cgroup_sock`
-(cgroup v2 mounted, connect4 / connect6 / sendmsg4 / sock_create programs load; as root also
+(cgroup v2 mounted, connect4 / connect6 / sendmsg4 / sendmsg6 programs load, the cgroup plane's hooks; as root also
 attached to and detached from a throw-away child cgroup). Without an embedded object (concordd)
 `bpf_load` is replaced by a non-critical `bpf_object` line.
 

@@ -27,12 +27,13 @@ const BPF_BTF_LOAD: i64 = 18;
 const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
 const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
-const BPF_PROG_TYPE_CGROUP_SOCK: u32 = 9;
 const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
-const BPF_CGROUP_INET_SOCK_CREATE: u32 = 2;
 const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 const BPF_CGROUP_INET6_CONNECT: u32 = 11;
 const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
+/// BPF_PROG_ATTACH attach_flags: next to other programs on the same hook (as the cgroup plane)
+const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
 
 /// The size of the `bpf_attr` buffer passed to the kernel (larger than every field used; the
 /// kernel accepts a bigger attr when the tail is zero).
@@ -229,9 +230,9 @@ pub fn cgroup2() -> Result<PathBuf, String> {
     cgroup2_mount(&m).ok_or_else(|| "没有挂载 cgroup v2（/proc/self/mounts 里没有 cgroup2）".to_string())
 }
 
-/// The cgroup socket hooks (BPF_PROG_TYPE_CGROUP_SOCK_ADDR connect4 / connect6 / sendmsg4 and
-/// BPF_PROG_TYPE_CGROUP_SOCK sock_create) load; with `attach_test` they are also attached to and
-/// detached from a throw-away child cgroup under the cgroup the plane would use (removed again).
+/// The cgroup socket hooks (BPF_PROG_TYPE_CGROUP_SOCK_ADDR connect4 / connect6 / sendmsg4 /
+/// sendmsg6: the four hooks of the cgroup plane, core_ebpf_common::CGROUP_PROGS) load; with
+/// `attach_test` they are also attached (BPF_F_ALLOW_MULTI, as the plane) to and detached from a throw-away child cgroup under the cgroup the plane would use (removed again).
 /// The directory is the cgroup plane's own choice, `cgroup::resolve(path)` (`ebpf.cgroup-path`,
 /// else the cgroup2 mount from mountinfo with /sys/fs/cgroup preferred, cgroup2 f_type and the
 /// plane's minimum kernel checked), so the probe tests where `local-plane: cgroup` attaches.
@@ -246,7 +247,7 @@ pub fn cgroup_sock(attach_test: bool, path: Option<&std::path::Path>) -> Result<
         (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, "connect4"),
         (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_CONNECT, "connect6"),
         (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_SENDMSG, "sendmsg4"),
-        (BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_SOCK_CREATE, "sock_create"),
+        (BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_SENDMSG, "sendmsg6"),
     ] {
         let fd = prog_load(kind, at, &ret_prog(1), &format!("kited_p_{name}"))
             .map_err(|e| format!("cgroup 钩子 {name} 程序加载失败：{}", errno_text(e)))?;
@@ -254,7 +255,7 @@ pub fn cgroup_sock(attach_test: bool, path: Option<&std::path::Path>) -> Result<
     }
     if !attach_test {
         return Ok(format!(
-            "cgroup v2 在 {}；connect4/connect6/sendmsg4/sock_create 程序可以加载（未试挂载）",
+            "cgroup v2 在 {}；connect4/connect6/sendmsg4/sendmsg6 程序可以加载（未试挂载）",
             root.display()
         ));
     }
@@ -269,7 +270,7 @@ pub fn cgroup_sock(attach_test: bool, path: Option<&std::path::Path>) -> Result<
         let cfd = unsafe { OwnedFd::from_raw_fd(cfd) };
         for (fd, at, name) in &progs {
             let mut a = Attr::new();
-            a.u32(0, raw(&cfd)).u32(4, raw(fd)).u32(8, *at);
+            a.u32(0, raw(&cfd)).u32(4, raw(fd)).u32(8, *at).u32(12, BPF_F_ALLOW_MULTI);
             bpf(BPF_PROG_ATTACH, &a).map_err(|e| format!("cgroup 钩子 {name} 挂载失败：{}", errno_text(e)))?;
             let _ = bpf(BPF_PROG_DETACH, &a);
         }
@@ -277,7 +278,7 @@ pub fn cgroup_sock(attach_test: bool, path: Option<&std::path::Path>) -> Result<
     })();
     let _ = fs::remove_dir(&dir);
     res.map(|()| {
-        format!("cgroup v2 在 {}；connect4/connect6/sendmsg4/sock_create 可以加载并挂到 cgroup（已在临时子 cgroup 试挂载并撤销）", root.display())
+        format!("cgroup v2 在 {}；connect4/connect6/sendmsg4/sendmsg6 可以加载并挂到 cgroup（已在临时子 cgroup 试挂载并撤销）", root.display())
     })
 }
 
