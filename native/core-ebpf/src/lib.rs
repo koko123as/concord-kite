@@ -42,7 +42,7 @@ use core_ebpf_common::{
 };
 use serde_json::json;
 
-use crate::cidr::Cidr4;
+use crate::cidr::{Cidr4, Cidr6};
 use crate::fake6::{FAKE6_IFNAME, FAKE6_METRIC};
 use crate::netlink::{Nl, RuleSpec};
 use crate::steer::{Kind, Ready, Steer, Wants};
@@ -182,6 +182,7 @@ pub use worker::Handle;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_ebpf_common::DIRECT_MAX;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -216,6 +217,116 @@ mod tests {
         let c = o.bpf_config(1);
         assert_eq!(c.flags, FLAG_TCP);
         assert!(o.daemon);
+    }
+
+    fn cn(v4: &[&str], v6: &[&str]) -> config::DirectCn {
+        config::DirectCn {
+            v4: v4.iter().map(|s| Cidr4::parse(s).unwrap()).collect(),
+            v6: v6.iter().map(|s| Cidr6::parse(s).unwrap()).collect(),
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn direct_tables_take_the_cn_networks() {
+        let mut o = parse_args(&args("up --no-default-bypass --bypass-cidr 10.0.0.0/8,223.5.5.5")).unwrap();
+        assert!(!o.has_cn() && o.direct4() == o.bypass_all() && o.direct6.is_empty());
+        assert_eq!(o.set_cn(cn(&["1.0.1.0/24", "10.0.0.0/8"], &["240e::/18"])), None);
+        assert!(o.has_cn());
+        let d4: Vec<String> = o.direct4().iter().map(|c| c.to_string()).collect();
+        assert_eq!(
+            d4,
+            ["1.0.1.0/24", "10.0.0.0/8", "223.5.5.5/32"],
+            "merged with the bypass list, sorted, deduplicated"
+        );
+        assert_eq!(o.bypass_all().len(), 2, "state.json keeps the bypass list only");
+        assert_eq!(o.direct6, vec![Cidr6::parse("240e::/18").unwrap()]);
+        assert_eq!(o.cn_summary(), "2 IPv4 / 1 IPv6 CN networks go direct");
+    }
+
+    #[test]
+    fn direct_changes_are_compared_per_family() {
+        let mut a = parse_args(&args("up --no-default-bypass --bypass-cidr 10.0.0.0/8")).unwrap();
+        a.set_cn(cn(&["1.0.1.0/24"], &["240e::/18"]));
+        assert!(!a.direct_changed(&a.clone()));
+        // only the IPv6 list
+        let mut b = a.clone();
+        b.set_cn(cn(&["1.0.1.0/24"], &["240e::/18", "2408:8000::/20"]));
+        assert!(a.direct_changed(&b));
+        // only the IPv4 CN list
+        let mut b = a.clone();
+        b.set_cn(cn(&["1.0.2.0/23"], &["240e::/18"]));
+        assert!(a.direct_changed(&b));
+        // a CN network already in the bypass list changes nothing in the table
+        let mut b = a.clone();
+        b.set_cn(cn(&["1.0.1.0/24", "10.0.0.0/8"], &["240e::/18"]));
+        assert!(!a.direct_changed(&b));
+        // the bypass list, and the switch going off
+        let mut b = a.clone();
+        b.bypass.push(Cidr4::parse("9.9.9.9").unwrap());
+        assert!(a.direct_changed(&b));
+        let mut off = a.clone();
+        off.drop_cn();
+        assert!(a.direct_changed(&off) && off.direct6.is_empty() && off.direct4() == off.bypass_all());
+        // none of it loads the programs again
+        assert!(!a.needs_restart(&b) && !a.needs_restart(&off));
+    }
+
+    #[test]
+    fn direct_cn_falls_back_to_the_bypass_list() {
+        let mut o = parse_args(&args("up --no-default-bypass --bypass-cidr 10.0.0.0/8")).unwrap();
+        o.set_cn(cn(&["1.0.1.0/24"], &["240e::/18"]));
+        // a file problem: both families left out, the bypass list stays
+        let w = o.set_cn(config::DirectCn {
+            warning: Some("ebpf.direct-v6-file x: gone".into()),
+            ..cn(&["1.0.2.0/23"], &[])
+        });
+        assert!(w.unwrap().contains("not direct"));
+        assert!(!o.has_cn() && o.direct4() == o.bypass_all());
+        // over the table limit (1<<17 per family, the bypass list counted): left out, no error
+        let many: Vec<Cidr4> =
+            (0..=DIRECT_MAX).map(|i| Cidr4 { addr: Ipv4Addr::from(0x0100_0000 + i), len: 32 }).collect();
+        let w = o.set_cn(config::DirectCn { v4: many, v6: Vec::new(), warning: None });
+        assert!(w.unwrap().contains("exceed"));
+        assert!(!o.has_cn() && o.direct4().len() == 1);
+        let many6: Vec<Cidr6> =
+            (0..=DIRECT_MAX).map(|i| Cidr6 { addr: Ipv6Addr::from(0x2400u128 << 112 | i as u128), len: 128 }).collect();
+        assert!(o.set_cn(config::DirectCn { v4: Vec::new(), v6: many6, warning: None }).unwrap().contains("IPv6"));
+        assert!(!o.has_cn());
+        // exactly at the limit still fits
+        let fit: Vec<Cidr4> =
+            (0..DIRECT_MAX - 1).map(|i| Cidr4 { addr: Ipv4Addr::from(0x0100_0000 + i), len: 32 }).collect();
+        assert_eq!(o.set_cn(config::DirectCn { v4: fit, v6: Vec::new(), warning: None }), None);
+        assert_eq!(o.direct4().len(), DIRECT_MAX as usize);
+    }
+
+    #[test]
+    fn a_missing_direct_file_never_fails_the_options() {
+        let d = std::env::temp_dir().join(format!("core-ebpf-{}-from-config", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cn4.txt"), "1.0.1.0/24\n").unwrap();
+        std::fs::write(d.join("cn6.txt"), "240e::/18\n").unwrap();
+        let c = config::Config {
+            enable: true,
+            default_bypass: false,
+            bypass_cidr: vec!["10.0.0.0/8".into()],
+            direct_cn: true,
+            direct_v4_file: Some(d.join("cn4.txt")),
+            direct_v6_file: Some(d.join("cn6.txt")),
+            ..config::Config::default()
+        };
+        let o = Opts::from_config(&c, None).unwrap();
+        assert_eq!((o.direct_cn4.len(), o.direct6.len(), o.direct4().len()), (1, 1, 2));
+        // the file vanished at the next reload: still options, CN out, in place
+        let gone = config::Config { direct_v6_file: Some(d.join("missing.txt")), ..c.clone() };
+        let n = Opts::from_config(&gone, None).unwrap();
+        assert!(!n.has_cn() && n.direct4() == n.bypass_all());
+        assert!(o.direct_changed(&n) && !o.needs_restart(&n));
+        // switched off: the files are not read
+        let off = Opts::from_config(&config::Config { direct_cn: false, ..c }, None).unwrap();
+        assert!(!off.has_cn());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

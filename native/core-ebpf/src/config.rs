@@ -4,9 +4,11 @@
 //! section behaves like `kited up` without options and the module's settings map 1:1 onto it
 //! (see docs/ebpf-config.md for the table of settings.ini keys and kited flags).
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
+
+use crate::cidr::{Cidr4, Cidr6};
 
 /// Which uplinks get the egress program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -86,7 +88,7 @@ pub struct Config {
     /// fwmark bit set on steered packets (kited `--steer-mark`, EBPF_STEER_MARK)
     #[serde(deserialize_with = "de_u32")]
     pub steer_mark: u32,
-    /// routing table holding `local 0.0.0.0/0 dev lo` (kited `--table`, EBPF_TABLE)
+    /// routing table holding `local 0.0.0.0/0 dev lo` (kited `--table`, EBPF_ROUTE_TABLE)
     #[serde(deserialize_with = "de_u32")]
     pub table: u32,
     /// priority of `ip rule fwmark <steer-mark> iif lo lookup <table>` (kited `--rule-pref`, EBPF_RULE_PREF)
@@ -102,6 +104,18 @@ pub struct Config {
     /// extra IPv4 destinations left alone (kited `--bypass-cidr`, a list or a comma/space separated string)
     #[serde(deserialize_with = "de_words")]
     pub bypass_cidr: Vec<String>,
+    /// CN networks go direct in the data plane: the IPv4 networks of `direct-v4-file` join the
+    /// IPv4 direct table (with `bypass-cidr`, the reserved ranges and the DNS upstreams), the IPv6
+    /// networks of `direct-v6-file` the IPv6 one. A file that is not set, missing, unreadable or
+    /// invalid, or lists too many networks, leaves the CN networks out of both tables (a warning;
+    /// the data plane still starts). Taken in place on reload, as are the files' contents.
+    pub direct_cn: bool,
+    /// one IPv4 network per line, `#` comments and blank lines ignored; a relative path is taken
+    /// from the module directory (the parent of the core's working directory `run/`), so
+    /// concordd writes `run/kited/cn4.txt`
+    pub direct_v4_file: Option<PathBuf>,
+    /// the same for IPv6 (`run/kited/cn6.txt`)
+    pub direct_v6_file: Option<PathBuf>,
     /// add the reserved ranges and default DNS upstreams of settings.def (kited without `--no-default-bypass`);
     /// concordd passes its own RESERVED4 + DNS_UPSTREAMS in `bypass-cidr` with this false
     pub default_bypass: bool,
@@ -154,6 +168,9 @@ impl Default for Config {
             ifaces: Ifaces::Auto,
             exclude_ifaces: Vec::new(),
             bypass_cidr: Vec::new(),
+            direct_cn: false,
+            direct_v4_file: None,
+            direct_v6_file: None,
             default_bypass: true,
             steer_dns: false,
             tcp: true,
@@ -219,12 +236,16 @@ impl Config {
     pub fn needs_restart(&self, new: &Config) -> bool {
         let mut a = self.clone();
         let mut b = new.clone();
-        // taken in place: the uid list (map update), the bypass list (map rewrite), the
-        // per-packet flags (config map), the interface selection (next resync), stale-exit
+        // taken in place: the uid list (map update), the bypass list and the CN networks (a new
+        // generation of the direct tables), the per-packet flags (config map), the interface
+        // selection (next resync), stale-exit
         for c in [&mut a, &mut b] {
             c.uids.clear();
             c.uid_file = None;
             c.bypass_cidr.clear();
+            c.direct_cn = false;
+            c.direct_v4_file = None;
+            c.direct_v6_file = None;
             c.default_bypass = true;
             c.steer_dns = false;
             c.tcp = true;
@@ -239,6 +260,105 @@ impl Config {
         let feat = |c: &Config| (c.uid_mode != UidMode::Off, !c.shared_ifaces.is_empty());
         a != b || feat(self) != feat(new)
     }
+}
+
+/// The CN networks for the direct tables (`direct-cn`), read from the two files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectCn {
+    /// sorted, without duplicates
+    pub v4: Vec<Cidr4>,
+    /// sorted, without duplicates
+    pub v6: Vec<Cidr6>,
+    /// why they are left out (`direct-cn` on, but a file not set, unreadable or invalid)
+    pub warning: Option<String>,
+}
+
+impl Config {
+    /// The CN networks of `direct-v4-file` / `direct-v6-file` when `direct-cn` is on, relative
+    /// paths taken from `base` (see `direct_base`). All or nothing: a problem with either file
+    /// leaves both lists empty and says why in `warning`.
+    pub fn direct_cn_lists(&self, base: &Path) -> DirectCn {
+        if !self.direct_cn {
+            return DirectCn::default();
+        }
+        let read = |key: &str, file: &Option<PathBuf>| -> Result<String, String> {
+            let file = file
+                .as_deref()
+                .filter(|f| !f.as_os_str().is_empty())
+                .ok_or_else(|| format!("ebpf.{key} is not set"))?;
+            let path = resolve_in(base, file);
+            std::fs::read_to_string(&path).map_err(|e| format!("ebpf.{key} {}: {e}", path.display()))
+        };
+        let lists = (|| -> Result<(Vec<Cidr4>, Vec<Cidr6>), String> {
+            let v4 = parse_direct4(&read("direct-v4-file", &self.direct_v4_file)?)
+                .map_err(|e| format!("ebpf.direct-v4-file: {e}"))?;
+            let v6 = parse_direct6(&read("direct-v6-file", &self.direct_v6_file)?)
+                .map_err(|e| format!("ebpf.direct-v6-file: {e}"))?;
+            Ok((v4, v6))
+        })();
+        match lists {
+            Ok((v4, v6)) => DirectCn { v4, v6, warning: None },
+            Err(w) => DirectCn { warning: Some(w), ..DirectCn::default() },
+        }
+    }
+}
+
+/// Where relative `direct-v4-file` / `direct-v6-file` paths are taken from: the module directory,
+/// i.e. the parent of the working directory (concordd runs the core in `<module>/run`).
+pub fn direct_base() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    cwd.parent().map(Path::to_path_buf).unwrap_or(cwd)
+}
+
+/// `path` as is when absolute, else below `base`.
+pub fn resolve_in(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// The lines of a direct list file: one network per line (an address alone is a host), `#`
+/// comments and blank lines skipped. Errors name the line.
+fn direct_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines().enumerate().map(|(i, l)| (i + 1, l.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// An IPv4 direct list (`direct-v4-file`): IPv4 only, no /0 (everything would go direct).
+pub fn parse_direct4(text: &str) -> Result<Vec<Cidr4>, String> {
+    let mut v = Vec::new();
+    for (n, l) in direct_lines(text) {
+        if l.contains(':') {
+            return Err(format!("line {n}: {l:?} is IPv6 (IPv6 networks go in direct-v6-file)"));
+        }
+        let c = Cidr4::parse(l).map_err(|e| format!("line {n}: {e}"))?;
+        if c.len == 0 {
+            return Err(format!("line {n}: {l:?} would send every IPv4 destination direct"));
+        }
+        v.push(c);
+    }
+    v.sort_by_key(|c| (u32::from(c.addr), c.len));
+    v.dedup();
+    Ok(v)
+}
+
+/// An IPv6 direct list (`direct-v6-file`): IPv6 only, no /0.
+pub fn parse_direct6(text: &str) -> Result<Vec<Cidr6>, String> {
+    let mut v = Vec::new();
+    for (n, l) in direct_lines(text) {
+        if !l.contains(':') {
+            return Err(format!("line {n}: {l:?} is not IPv6 (IPv4 networks go in direct-v4-file)"));
+        }
+        let c = Cidr6::parse(l).map_err(|e| format!("line {n}: {e}"))?;
+        if c.len == 0 {
+            return Err(format!("line {n}: {l:?} would send every IPv6 destination direct"));
+        }
+        v.push(c);
+    }
+    v.sort();
+    v.dedup();
+    Ok(v)
 }
 
 /// A u32 written as a YAML integer (also 0x… under YAML 1.2) or as a string `"0x2000000"`.
@@ -362,5 +482,117 @@ mod tests {
         assert!(a.needs_restart(&Config { shared_ifaces: vec!["ap+".into()], ..a.clone() }));
         let s = Config { shared_ifaces: vec!["ap+".into()], ..a.clone() };
         assert!(!s.needs_restart(&Config { shared_ifaces: vec!["ap+".into(), "rndis+".into()], ..s.clone() }));
+    }
+
+    /// A fresh directory under the system temp dir for one test.
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("core-ebpf-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run/kited")).unwrap();
+        d
+    }
+
+    #[test]
+    fn direct_fields_in_the_section() {
+        let c = section(
+            "ebpf:\n  enable: true\n  direct-cn: true\n  direct-v4-file: run/kited/cn4.txt\n  \
+             direct-v6-file: run/kited/cn6.txt\n",
+        );
+        assert!(c.direct_cn);
+        assert_eq!(c.direct_v4_file, Some(PathBuf::from("run/kited/cn4.txt")));
+        assert_eq!(c.direct_v6_file, Some(PathBuf::from("run/kited/cn6.txt")));
+        c.validate().unwrap();
+        // off by default, and GET /ebpf shows the fields under the same names
+        assert!(!Config::default().direct_cn);
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["direct-cn"], true);
+        assert_eq!(v["direct-v4-file"], "run/kited/cn4.txt");
+        assert_eq!(v["direct-v6-file"], "run/kited/cn6.txt");
+        // the switch and the files are taken in place (a new direct-table generation)
+        let a = Config { enable: true, ..Config::default() };
+        assert!(!a.needs_restart(&c));
+        assert!(!c.needs_restart(&Config { direct_cn: false, direct_v6_file: None, ..c.clone() }));
+        #[derive(Deserialize, Debug)]
+        struct P {
+            #[allow(dead_code)]
+            ebpf: Config,
+        }
+        assert!(serde_yaml::from_str::<P>("ebpf: {direct-cn4: true}").is_err(), "typo");
+    }
+
+    #[test]
+    fn direct_list_files_parse_and_validate() {
+        let v4 = parse_direct4("# CN IPv4\n\n1.0.8.0/21\n1.0.1.0/24\n 1.0.1.0/24 \n1.0.2.7/23\n36.0.0.1\n").unwrap();
+        let s: Vec<String> = v4.iter().map(|c| c.to_string()).collect();
+        assert_eq!(
+            s,
+            ["1.0.1.0/24", "1.0.2.0/23", "1.0.8.0/21", "36.0.0.1/32"],
+            "sorted, deduplicated, host bits cleared"
+        );
+        assert_eq!(parse_direct4("# only comments\n\n").unwrap(), Vec::new());
+        let e = parse_direct4("1.0.1.0/24\n240e::/18\n").unwrap_err();
+        assert!(e.starts_with("line 2:") && e.contains("IPv6"), "{e}");
+        assert!(parse_direct4("1.0.1.0/33\n").unwrap_err().starts_with("line 1:"));
+        assert!(parse_direct4("\n\nnot-a-network\n").unwrap_err().starts_with("line 3:"));
+        assert!(parse_direct4("0.0.0.0/0\n").unwrap_err().contains("every IPv4"));
+
+        let v6 = parse_direct6("# CN IPv6\n2408:8000::/20\n240e::/18\n240e:1::/18\n2400:3200::1\n").unwrap();
+        let s: Vec<String> = v6.iter().map(|c| c.to_string()).collect();
+        assert_eq!(s, ["2400:3200::1/128", "2408:8000::/20", "240e::/18"]);
+        let e = parse_direct6("240e::/18\n1.0.1.0/24\n").unwrap_err();
+        assert!(e.starts_with("line 2:") && e.contains("IPv4"), "{e}");
+        assert!(parse_direct6("240e::/129\n").unwrap_err().starts_with("line 1:"));
+        assert!(parse_direct6("::/0\n").unwrap_err().contains("every IPv6"));
+    }
+
+    #[test]
+    fn direct_files_relative_to_the_module_dir() {
+        let d = temp("direct-files");
+        std::fs::write(d.join("run/kited/cn4.txt"), "# cn4\n1.0.1.0/24\n223.5.5.0/24\n").unwrap();
+        std::fs::write(d.join("run/kited/cn6.txt"), "240e::/18\n").unwrap();
+        let on = Config {
+            direct_cn: true,
+            direct_v4_file: Some("run/kited/cn4.txt".into()),
+            direct_v6_file: Some(d.join("run/kited/cn6.txt")), // absolute works too
+            ..Config::default()
+        };
+        let cn = on.direct_cn_lists(&d);
+        assert_eq!(cn.warning, None);
+        assert_eq!(cn.v4.len(), 2);
+        assert_eq!(cn.v6, vec![Cidr6::parse("240e::/18").unwrap()]);
+        // off: the files are not read at all
+        assert_eq!(Config { direct_cn: false, ..on.clone() }.direct_cn_lists(&d), DirectCn::default());
+        // the base is the parent of the working directory (the core runs in <module>/run)
+        assert_eq!(resolve_in(&d, Path::new("run/kited/cn4.txt")), d.join("run/kited/cn4.txt"));
+        assert_eq!(resolve_in(&d, Path::new("/x/cn4.txt")), PathBuf::from("/x/cn4.txt"));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(direct_base(), cwd.parent().unwrap_or(&cwd));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_bad_direct_file_leaves_both_lists_out() {
+        let d = temp("direct-bad");
+        std::fs::write(d.join("run/kited/cn4.txt"), "1.0.1.0/24\n").unwrap();
+        std::fs::write(d.join("run/kited/cn6.txt"), "240e::/18\n1.0.1.0/24\n").unwrap();
+        let on = Config {
+            direct_cn: true,
+            direct_v4_file: Some("run/kited/cn4.txt".into()),
+            direct_v6_file: Some("run/kited/cn6.txt".into()),
+            ..Config::default()
+        };
+        let bad = on.direct_cn_lists(&d);
+        assert!(bad.v4.is_empty() && bad.v6.is_empty(), "all or nothing");
+        assert!(bad.warning.as_deref().unwrap().contains("direct-v6-file: line 2"), "{bad:?}");
+        // a missing file, an unset or empty path: a warning, never an error
+        let missing = Config { direct_v6_file: Some("run/kited/nope.txt".into()), ..on.clone() }.direct_cn_lists(&d);
+        assert!(missing.v4.is_empty() && missing.warning.as_deref().unwrap().contains("nope.txt"));
+        let unset = Config { direct_v4_file: None, ..on.clone() }.direct_cn_lists(&d);
+        assert!(unset.warning.as_deref().unwrap().contains("direct-v4-file is not set"));
+        let empty = Config { direct_v4_file: Some(PathBuf::new()), ..on.clone() }.direct_cn_lists(&d);
+        assert!(empty.warning.is_some() && empty.v6.is_empty());
+        // validate() never refuses the section over the files (the data plane must start)
+        Config { direct_v4_file: None, direct_v6_file: None, ..on }.validate().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
