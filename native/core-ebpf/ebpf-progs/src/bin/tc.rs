@@ -1330,6 +1330,9 @@ fn isolated_return(skb: Skb, reserve_headroom: bool) -> i32 {
 }
 
 classifier!("classifier/isolated_return", sing_ebpf_tc_isolated_return, |s| isolated_return(s, true));
+// Only for a netkit pair with verified device headroom in the integration matrix.
+classifier!("classifier/netkit_reserved_return", sing_ebpf_netkit_reserved_return, |s| isolated_return(s, false));
+
 // ---- tc.bpf.c entry programs ----
 
 /// tc.bpf.c::local_egress_mark
