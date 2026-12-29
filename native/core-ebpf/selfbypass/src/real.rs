@@ -1,5 +1,5 @@
 //! The real kernel behind [`SelfBypassKernel`] and [`ProcessTrackerKernel`]: raw `bpf(2)`
-//! ([`crate::sys`]), the hand-assembled programs ([`crate::programs`]), cgroup attachment
+//! ([`crate::sys`]), the hand-assembled programs (`core-ebpf-asm`), cgroup attachment
 //! ([`crate::cgroup_attach`]) and `/proc` ([`crate::procfs`], [`crate::kernel_compat`]).
 //!
 //! Ported from reF1nd/sing-ebpf @ c897f17c110c:
@@ -17,7 +17,9 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
-use crate::asm::{self, helper, R0};
+use core_ebpf_asm::insn::{call, exit, func, Alu, Program, Reg};
+use core_ebpf_asm::{probes, self_bypass as sb};
+
 use crate::bpf_permission::{explain_bpf_permission_error, raise_memlock_limit};
 use crate::cgroup_attach::{attach_cgroup_program, CgroupOps};
 use crate::error::{cause, new};
@@ -309,7 +311,7 @@ fn test_run(prog: &ProgFd) -> io::Result<u32> {
 /// initial PID namespace.
 pub fn kernel_current_tgid() -> io::Result<u32> {
     const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
-    let insns = [asm::call(helper::GET_CURRENT_PID_TGID), asm::rsh_imm(R0, 32), asm::ret()];
+    let insns = sb::kernel_current_tgid_instructions();
     let prog =
         load_program("", BPF_PROG_TYPE_RAW_TRACEPOINT, None, &insns).map_err(|e| cause(e, "load kernel TGID probe"))?;
     let tgid = test_run(&prog).map_err(|e| cause(e, "run kernel TGID probe"))?;
@@ -319,11 +321,16 @@ pub fn kernel_current_tgid() -> io::Result<u32> {
     Ok(tgid)
 }
 
+/// The `HaveProgramHelper` load probe: `call helper; r0 = ret; exit`.
+fn helper_probe_instructions(helper_id: i32, ret: i32) -> Program {
+    [call(helper_id), Alu::Mov.imm(Reg::R0, ret), exit()].into_iter().collect()
+}
+
 /// cilium `features.HaveProgramHelper(programType, helper)`: a minimal program calling the
 /// helper is loaded; only a verifier verdict that the function is unknown means unsupported
 /// (argument complaints still prove the helper exists). `ErrorKind::Unsupported` when missing.
 pub fn have_program_helper(program_type: u32, attach: AttachType, helper_id: i32) -> io::Result<()> {
-    let insns = [asm::call(helper_id), asm::mov_imm(R0, 0), asm::ret()];
+    let insns = helper_probe_instructions(helper_id, 0);
     let memlock_err = raise_memlock_limit().err();
     match load_program("", program_type, Some(attach), &insns) {
         Ok(_) => Ok(()),
@@ -371,7 +378,7 @@ fn unsupported(message: String) -> io::Error {
 
 /// cgroup_mark_probe.go::probeCgroupMarkSupport
 pub fn probe_cgroup_mark_support(enable_udp: bool, enable_ipv6: bool) -> io::Result<()> {
-    have_program_helper(prog_type::CGROUP_SOCK_ADDR, AttachType::Inet4Connect, helper::GETSOCKOPT)?;
+    have_program_helper(prog_type::CGROUP_SOCK_ADDR, AttachType::Inet4Connect, func::GET_SOCKOPT)?;
     let result_map = create_map(&MapSpec {
         name: "",
         map_type: map_type::ARRAY,
@@ -388,7 +395,7 @@ pub fn probe_cgroup_mark_support(enable_udp: bool, enable_ipv6: bool) -> io::Res
         std::fs::read_to_string("/proc/thread-self/cgroup").map_err(|e| cause(e, "read process cgroup"))?;
     let path = crate::kernel_compat::task_cgroup2_path(&mountinfo, &thread_cgroup).map_err(new)?;
     let fd = socket(libc::AF_INET, libc::SOCK_DGRAM)?;
-    let mark: libc::c_int = crate::programs::CGROUP_MARK_PROBE_VALUE;
+    let mark: libc::c_int = probes::CGROUP_MARK_PROBE_VALUE;
     // SAFETY: setsockopt with a c_int option value.
     let r = unsafe {
         libc::setsockopt(
@@ -403,7 +410,7 @@ pub fn probe_cgroup_mark_support(enable_udp: bool, enable_ipv6: bool) -> io::Res
         return Err(io::Error::last_os_error());
     }
     let cookie = crate::procfs::so_cookie(fd.as_raw_fd() as RawSock)?;
-    let insns = crate::programs::cgroup_mark_probe_instructions(result_map.fd(), cookie);
+    let insns = probes::cgroup_mark_probe_instructions(result_map.fd(), cookie);
     let mut programs = Vec::new();
     let mut connect = None;
     for hook in crate::cgroup_mark::cgroup_mark_probe_hooks(enable_udp, enable_ipv6) {
@@ -601,7 +608,7 @@ impl SelfBypassKernel for SysKernel {
     /// `features.HaveProgramHelper(CGroupSockAddr, FnGetCurrentPidTgid)`: a minimal program
     /// calling the helper loads.
     fn have_current_pid_tgid_helper(&self) -> bool {
-        let insns = [asm::call(helper::GET_CURRENT_PID_TGID), asm::mov_imm(R0, 1), asm::ret()];
+        let insns = helper_probe_instructions(func::GET_CURRENT_PID_TGID, 1);
         load_program("", prog_type::CGROUP_SOCK_ADDR, Some(AttachType::Inet4Connect), &insns).is_ok()
     }
 

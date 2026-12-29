@@ -4,8 +4,9 @@
 //! (`CiliumEBPF.NewMap`, `NewProgram`, `attachCgroupProgram[Shared]`, `cgroupProgramLink`).
 //! Those calls are the `bpf(2)` half and sit behind [`CgroupPrograms`], [`SelfBypassKernel`]
 //! and the map traits; [`crate::memory`] is the in-memory implementation used by tests and
-//! by configuration checks without privilege. The real implementation (aya / raw syscalls,
-//! instructions from the asm program builders) lands with the loader crates.
+//! by configuration checks without privilege. The real implementation is [`crate::real`]
+//! (raw `bpf(2)` in [`crate::sys`]); the instructions come from `core-ebpf-asm`
+//! ([`ProgramSpec::instructions`]).
 
 use std::any::Any;
 use std::io;
@@ -73,6 +74,37 @@ pub enum ProgramSpec {
     },
     /// `newProcessTrackerReleaseProgram(ownerMapFD, metadataMapFD)`.
     ProcessRelease { owner_map_fd: i32, metadata_map_fd: i32 },
+}
+
+impl ProgramSpec {
+    /// The instructions sing-ebpf's `newSelfBypass*Program` / `newProcessTracker*Program` load,
+    /// from `core-ebpf-asm` (`self_bypass.go` / `process_tracker.go` builders).
+    pub fn instructions(&self) -> core_ebpf_asm::insn::Program {
+        use core_ebpf_asm::{process_tracker as pt, self_bypass as sb};
+        let storage = |fd: i32| (fd >= 0).then_some(fd);
+        match *self {
+            ProgramSpec::SelfCreate { map_fd, owner_tgid, storage_fd } => {
+                sb::create_instructions(map_fd, owner_tgid, storage(storage_fd))
+            }
+            ProgramSpec::SelfRelease { map_fd } => sb::release_instructions(map_fd),
+            ProgramSpec::SelfSocketAddr { map_fd, owner_tgid, storage_fd, .. } => {
+                sb::socket_addr_instructions(map_fd, owner_tgid, storage(storage_fd))
+            }
+            ProgramSpec::ProcessTracker {
+                owner_map_fd,
+                stats_map_fd,
+                policy_uid_map_fd,
+                metadata_map_fd,
+                default_bypass,
+                ..
+            } => {
+                pt::tracker_instructions(owner_map_fd, stats_map_fd, policy_uid_map_fd, metadata_map_fd, default_bypass)
+            }
+            ProgramSpec::ProcessRelease { owner_map_fd, metadata_map_fd } => {
+                pt::release_instructions(owner_map_fd, metadata_map_fd)
+            }
+        }
+    }
 }
 
 /// A loaded, not yet attached program (cilium `*Program`). Dropping it closes it.
@@ -260,4 +292,66 @@ pub trait ProcessTrackerKernel: CgroupPrograms {
     /// sing-ebpf `checkLPMTriePolicyCompatibility(label, entries)` (6.6.0–6.6.46 rejection).
     fn check_lpm_policy(&self, label: &str, entries: usize) -> io::Result<()>;
     fn create_uid_policy_map(&self, max_entries: u32) -> io::Result<Box<dyn UidPolicyMap>>;
+}
+
+#[cfg(test)]
+mod program_spec_tests {
+    use super::*;
+    use core_ebpf_asm::{process_tracker as pt, self_bypass as sb};
+
+    // formerly programs_tests.rs::program_spec_selects_the_upstream_builder
+    #[test]
+    fn program_spec_selects_the_upstream_builder() {
+        let hook = CgroupHook {
+            hook_name: "connect4",
+            kernel_program_name: program_name::SELF_CONNECT4,
+            attach_type: AttachType::Inet4Connect,
+        };
+        assert_eq!(
+            ProgramSpec::SelfCreate { map_fd: 5, owner_tgid: 9, storage_fd: 6 }.instructions(),
+            sb::create_instructions(5, 9, Some(6))
+        );
+        assert_eq!(
+            ProgramSpec::SelfCreate { map_fd: 5, owner_tgid: 9, storage_fd: -1 }.instructions(),
+            sb::create_instructions(5, 9, None)
+        );
+        assert_eq!(ProgramSpec::SelfRelease { map_fd: 5 }.instructions(), sb::release_instructions(5));
+        assert_eq!(
+            ProgramSpec::SelfSocketAddr { map_fd: 5, hook, owner_tgid: 9, storage_fd: -1 }.instructions(),
+            sb::socket_addr_instructions(5, 9, None)
+        );
+        assert_eq!(
+            ProgramSpec::ProcessTracker {
+                hook,
+                owner_map_fd: 1,
+                stats_map_fd: 2,
+                policy_uid_map_fd: 3,
+                metadata_map_fd: 4,
+                default_bypass: true
+            }
+            .instructions(),
+            pt::tracker_instructions(1, 2, 3, 4, true)
+        );
+        assert_eq!(
+            ProgramSpec::ProcessRelease { owner_map_fd: 1, metadata_map_fd: -1 }.instructions(),
+            pt::release_instructions(1, -1)
+        );
+    }
+
+    /// The user-space constants agree with the ones the programs are built with.
+    #[test]
+    fn metadata_and_stat_constants_match_the_programs() {
+        use crate::process_tracker as upt;
+        assert_eq!(crate::direct::SOCKET_METADATA_SELF_BYPASS as i32, sb::SOCKET_METADATA_SELF_BYPASS);
+        assert_eq!(crate::self_bypass::BPF_SOCK_ADDR_SOCKET_OFFSET, sb::BPF_SOCK_ADDR_SOCKET_OFFSET as i32);
+        assert_eq!(upt::SOCKET_METADATA_POLICY_BYPASS, pt::SOCKET_METADATA_POLICY_BYPASS);
+        assert_eq!(upt::SOCKET_METADATA_POLICY_INTERCEPT, pt::SOCKET_METADATA_POLICY_INTERCEPT);
+        assert_eq!(upt::STAT_OWNER_UPDATE_FAILURE, pt::STAT_OWNER_UPDATE_FAILURE);
+        assert_eq!(upt::STAT_METADATA_UPDATE_FAILURE, pt::STAT_METADATA_UPDATE_FAILURE);
+        for d in [false, true] {
+            for m in [false, true] {
+                assert_eq!(upt::process_tracker_policy_metadata(d, m), pt::policy_metadata(d, m));
+            }
+        }
+    }
 }
