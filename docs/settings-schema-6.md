@@ -53,7 +53,7 @@
 | EBPF_SHARED_DNS_MODE | enum:hijack/respect_policy/off | edit,regen | "respect_policy"（待定 Q10） | `shared.dns-mode` | `DNS_HIJACK`：同上 |
 | EBPF_LOCAL_IPV6 | bool | edit,regen | 1（待定 Q10） | `local.ipv6` | `IPV6_TPROXY` 原值 |
 | EBPF_SHARED_IPV6 | bool | edit,regen | 1（待定 Q10） | `shared.ipv6` | `IPV6_TPROXY` 原值 |
-| EBPF_SHARED_ENABLED | bool | edit,regen | 1 | `shared.enabled` | `PROXY_HOTSPOT` 原值 |
+| EBPF_SHARED_ENABLED | bool | edit,regen | 0（sing-box：都没写时 shared 关；待定 Q10） | `shared.enabled` | `PROXY_HOTSPOT` 原值 |
 | EBPF_SHARED_INTERFACE | ifnames | edit,regen | "wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan" | `shared.interface` | `HOTSPOT_IFACES`，通配展开见 §3 |
 | EBPF_BYPASS_CN | bool | edit,regen | 0 | 两路 `bypass-rule-set` 加 `kite-cn` | `EBPF_DIRECT_CN`：`1` / `2` → `1`，`0` → `0` |
 | EBPF_TC_PRIORITY | int:1:65535 | ro | 1 | `tc-priority` | `EBPF_TC_PRIO` 原值 |
@@ -61,36 +61,41 @@
 `DNS_UPSTREAMS` 与 `@list RESERVED4` / `RESERVED6` 不改名，改为生成 `kite-bypass` 规则集
 （`run/providers/kite-bypass.txt`），两路 `bypass-rule-set` 总是以它开头。`ROUTING_MARK` 同时作 bypass_mark。
 
-### 2.3 新增的键（sing-box 各字段对应，默认取 sing-box 默认）
+### 2.3 新增的键（sing-box 各字段对应）
+
+新装默认取 sing-box 默认，例外两处：两路 data plane 默认 `socket_assign`（brief「四」：concordd 显式投影两路
+socket_assign），`EBPF_SHARED_INTERFACE`（sing-box 无默认，取旧默认通配的展开）。
 
 | 新键 | 类型 | flags | 默认 | 投影 |
 |---|---|---|---|---|
-| EBPF_NETWORK | networks（`tcp` / `udp`，空格分隔） | edit,regen | "tcp udp" | `network` |
-| EBPF_UDP_TIMEOUT | int:5:86400:秒 | edit,regen | 300 | `udp-timeout` |
+| EBPF_NETWORK | networks（`tcp` / `udp`，空格分隔；空 = 两者） | - | "" | `network`（空时不写） |
+| EBPF_UDP_TIMEOUT | int:5:4294967295:秒 | - | 300 | `udp-timeout` |
 | EBPF_UDP_FRAGMENT | bool | edit,regen | 0 | `udp-fragment`（1 时写 true） |
 | EBPF_FAKEIP_ICMP | enum:off/reply | edit,regen | "off" | `fakeip-icmp` |
 | EBPF_LOCAL_ENABLED | bool | edit,regen | 1 | `local.enabled`（0 时 local 只写 `enabled: false`） |
-| EBPF_LOCAL_CGROUP_PATH | abspath（空 = 自动） | - | "" | `local.cgroup-path`（仅 data plane = cgroup） |
+| EBPF_LOCAL_CGROUP_PATH | str（绝对路径，空 = 自动） | - | "" | `local.cgroup-path`（仅 data plane = cgroup） |
 | EBPF_LOCAL_NETNS_FILTER | bool | - | 0 | `local.netns-filter` |
 | EBPF_LOCAL_BYPASS_MARK | marks（`mark/mask`，空格分隔，十六进制） | - | "" | 追加在 ROUTING_MARK 那一项之后 |
-| EBPF_LOCAL_BYPASS_PRIVATE | bool | edit,regen | 1 | `local.bypass-private-address` |
+| EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS | bool | edit,regen | 1 | `local.bypass-private-address` |
 | EBPF_LOCAL_BYPASS_EXCLUDE | cidrs | edit,regen | "" | `local.bypass-exclude` |
-| EBPF_LOCAL_BYPASS_PORT | ports（`N` 或 `A:B`，空格分隔） | edit,regen | "" | 单个端口进 `local.bypass-port`，区间进 `local.bypass-port-range` |
-| EBPF_LOCAL_BYPASS_RULE_SET | names（rule-provider 名） | edit,regen | "" | 追加在 `kite-bypass`（和 `kite-cn`）之后 |
-| EBPF_LOCAL_INCLUDE_ANDROID_USER | ints | edit,regen | "" | `local.include-android-user` |
+| EBPF_LOCAL_BYPASS_PORT | ports（1–65535，空格分隔） | edit,regen | "" | `local.bypass-port` |
+| EBPF_LOCAL_BYPASS_PORT_RANGE | portranges（`START:END`，空格分隔） | edit,regen | "" | `local.bypass-port-range` |
+| EBPF_LOCAL_BYPASS_RULE_SET | str（rule-provider 名，空格分隔） | edit,regen | "" | 追加在 `kite-bypass`（和 `kite-cn`）之后 |
+| EBPF_LOCAL_INCLUDE_ANDROID_USER | ints | - | "" | `local.include-android-user`（b3 草稿暂无此键，见 §6） |
 | EBPF_SHARED_DATA_PLANE | enum:socket_assign/packet_rewrite | edit,regen | "socket_assign" | `shared.data-plane`（brief：两路显式投影 socket_assign） |
-| EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM | bool | edit,regen | 0 | `shared.allow-default-upstream-interface` |
-| EBPF_SHARED_BYPASS_PRIVATE | bool | edit,regen | 1 | `shared.bypass-private-address` |
+| EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE | bool | edit,regen | 0 | `shared.allow-default-upstream-interface` |
+| EBPF_SHARED_BYPASS_PRIVATE_ADDRESS | bool | edit,regen | 1 | `shared.bypass-private-address` |
 | EBPF_SHARED_BYPASS_EXCLUDE | cidrs | edit,regen | "" | `shared.bypass-exclude` |
-| EBPF_SHARED_BYPASS_PORT | ports | edit,regen | "" | `shared.bypass-port` / `-range` |
-| EBPF_SHARED_BYPASS_RULE_SET | names | edit,regen | "" | 同 local |
+| EBPF_SHARED_BYPASS_PORT | ports | edit,regen | "" | `shared.bypass-port` |
+| EBPF_SHARED_BYPASS_PORT_RANGE | portranges | edit,regen | "" | `shared.bypass-port-range` |
+| EBPF_SHARED_BYPASS_RULE_SET | str | edit,regen | "" | 同 local |
 | EBPF_SHARED_INCLUDE_SOURCE_CIDR | cidrs | edit,regen | "" | `shared.include-source-cidr` |
 | EBPF_SHARED_EXCLUDE_SOURCE_CIDR | cidrs | edit,regen | "" | `shared.exclude-source-cidr` |
-| EBPF_SHARED_INCLUDE_MAC | macs | edit,regen | "" | `shared.include-mac-address` |
-| EBPF_SHARED_EXCLUDE_MAC | macs | edit,regen | "" | `shared.exclude-mac-address` |
+| EBPF_SHARED_INCLUDE_MAC_ADDRESS | macs | edit,regen | "" | `shared.include-mac-address` |
+| EBPF_SHARED_EXCLUDE_MAC_ADDRESS | macs | edit,regen | "" | `shared.exclude-mac-address` |
 
-新类型（settings.def 的 types 行要补）：`networks`、`ifnames`（精确网卡名，拒绝 `+`）、`abspath`、
-`marks`、`cidrs`、`ports`、`names`、`ints`、`macs`。concordd 的面板校验只做语法；语义校验（容量、
+新类型（settings.def 的 types 行要补）：`networks`、`ifnames`（精确网卡名，拒绝 `+` 与 `lo`）、`marks`（`MARK/MASK`）、
+`cidrs`、`ports`、`portranges`、`macs`、`ints`；键名是 sing-box 字段名的全称大写（与 b3 一致）。concordd 的面板校验只做语法；语义校验（容量、
 重叠、mask 等）以核心的 listener 工厂为准，gen 不复制一份（核心报错原样经 `concordd service` 展示）。
 
 ### 2.4 退役的键（`@retired`，行保留、值不动、被忽略）
@@ -135,3 +140,17 @@
 
 现有 12 组 `tests/settings/*` 的 `.out` 会因 schema 6 改变，按「只迁移或增加不删减」重录并在
 `native/concordd/tests/MIGRATION.md` 写明。
+
+## 6. 与 b3-settings 当前草稿的差异（截至本提交，b3 未提交的工作区）
+
+键名、类型、范围已按 b3 草稿对齐（全称大写、端口与区间分两个键、规则集为 `str`）。仍不一致、需在 B3 合入前对齐的：
+
+| 项 | 本文 | b3 草稿 | 说明 |
+|---|---|---|---|
+| `EBPF_LOCAL_DATA_PLANE` 新装默认 | `socket_assign` | `cgroup`（sing-box 默认） | brief「四」：concordd 显式投影两路 socket_assign；迁移映射 `tc` → `socket_assign` 两边相同 |
+| `EBPF_SHARED_DATA_PLANE` 新装默认 | `socket_assign` | `packet_rewrite`（sing-box 默认） | 同上 |
+| `EBPF_LOCAL_DNS_MODE` / `EBPF_SHARED_DNS_MODE` | 新增（`DNS_HIJACK` 改名） | 尚未出现（`DNS_HIJACK` 仍在） | brief「四」明确要求 |
+| `EBPF_LOCAL_INCLUDE_ANDROID_USER` | 有 | 无（注释：uid 全由 concordd 从 APP_MODE 推导） | brief「四」：include_android_user 在核心内按 sing-box 解析，对应键应存在 |
+| 不带用户 ID 的包名 | 写 `include-package` / `exclude-package` 交给核心 | 全部由 concordd 解析为 uid（推断自 b3 注释） | 见 §4，属 brief 两句的分工解读 |
+| 退役键（BLOCK_IPV6、FAIL_MODE、WATCHDOG*、WIFI_DIRECT_SSIDS、TPROXY_MARK、ROUTE_TABLE、RULE_PREF、EBPF_STEER_MARK、EBPF_ROUTE_TABLE、EBPF_RULE_PREF、TPROXY_PORT） | `@retired` | 仍在 def 中 | b3 可能尚未处理到 |
+| flags | 去掉 `dp`、不用 `restart` | 部分键仍有 `dp` / `restart` | 没有辅助规则；listener 规格变化由核心关旧建新 |

@@ -373,6 +373,6 @@ rule-providers:
 | Q7 | BPF 实现形态：aya-ebpf Rust 逐文件重写，还是保留上游 C | aya Rust 重写（Go asm 程序用 Rust 原始指令移植），只出 bpfel；验证器行为靠 CI 与真机重验 | 全部 B1 |
 | Q8 | fake6 与 local socket_assign 的配合（G0 第 3 块 Q3） | local egress 程序额外挂到 `concord6`，诊断单列 role | B1b、B1e |
 | Q9 | 旧 kited / r9 遗留的一次性清理由谁执行 | 内核对象（tc 0x4b49 filter、`/sys/fs/bpf/kited`、表 2026 / pref 7990 规则与路由、r9 的 `concord6`）由 core-ebpf 在首次 `initialize` 用 netlink / bpf 系统调用清理一次（用旧默认值），完成后写 `run/legacy-kited.done`；r9 的 iptables 链（`CONCORD_EB_*`）不清理——模块升级必经重启，iptables 不跨重启；concordd 只删 `run/kited/` 等文件 | B1e、B3 |
-| Q10 | schema 6 新装默认：dns-mode 与 IPv6 | 新装取 sing-box 默认（`respect_policy`、IPv6=1）；迁移按用户原值映射（DNS_HIJACK=0 → `off`、IPV6_TPROXY=0 → 0），并写 INFO 提示 BLOCK_IPV6 删除后 IPv6 不再快速失败 | B3 |
+| Q10 | schema 6 新装默认：dns-mode、IPv6、shared 开关 | 新装取 sing-box 默认（`respect_policy`、IPv6=1、shared 关；data plane 例外按 brief 取 socket_assign）；迁移按用户原值映射（DNS_HIJACK=0 → `off`、IPV6_TPROXY=0 → 0），并写 INFO 提示 BLOCK_IPV6 删除后 IPv6 不再快速失败 | B3 |
 | Q11 | 需要特权的上游测试（约 180 个）与 benchmark 怎么跑（G0 第 3 块 Q4） | release.yml 加 sudo 集成测试 job 跑托管 runner 能跑的，其余 `#[ignore]` + `KITE_EBPF_PRIV=1` 本机 / 真机跑 | 全部 B1、CI |
 | Q12 | `testing/checksumoffload` 手工硬件工具是否移植（G0 第 3 块 Q5） | 移植为 `cargo xtask` 子命令，不进模块 | B1d |
