@@ -288,7 +288,7 @@ pub fn checks_from_json(text: &str) -> Option<Vec<ProbeCheck>> {
 }
 
 fn need_of(e: &crate::ebpf::Eb) -> Need {
-    Need { cgroup: e.local_plane() == "cgroup" }
+    Need { cgroup: crate::ebpf::local_plane(&e.local_plane()).is_some() }
 }
 
 /// Run the probe now: core-ebpf's checks with the configuration the core would get (or, for the

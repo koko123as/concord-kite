@@ -587,6 +587,11 @@ mod tests {
         assert!(d.key("WEB_PORT").unwrap().ro);
         assert_eq!(d.key("HOTSPOT_IFACES").unwrap().default, "ap+ swlan+ rndis+ ncm+ bt-pan");
         assert!(d.key("IPV6_TPROXY").unwrap().restart);
+        // EBPF_LOCAL_PLANE: saving it restarts the core, so `service start`'s eBPF preflight
+        // (ebpfprobe) refuses cgroup on a kernel without it instead of a hot reload that leaves
+        // the data plane down (findings-core F5-2)
+        let lp = d.key("EBPF_LOCAL_PLANE").unwrap();
+        assert!(lp.edit && lp.regen && lp.restart);
         assert!(d.key("BLOCK_IPV6").unwrap().dp);
         // helper rules only: no profile change
         assert!(!d.key("BLOCK_IPV6").unwrap().regen && !d.key("DNS_HIJACK").unwrap().regen);

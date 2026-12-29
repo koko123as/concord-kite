@@ -178,4 +178,4 @@ WIFI_DIRECT_SSIDS | ssids | edit | ""
 # same per-app list, direct lists and DNS rule, the uplinks only move what they chose. Needs Linux
 # 5.7+ and cgroup v2: without them the data plane does not start (no fallback to tc). Hotspot / USB
 # tethering clients always go through tc.
-EBPF_LOCAL_PLANE | enum:tc/cgroup | edit,regen | "tc"
+EBPF_LOCAL_PLANE | enum:tc/cgroup | edit,regen,restart | "tc"
