@@ -4,8 +4,10 @@
 //!
 //! * [`insn`] – the label-resolving assembler (`asm.Instructions`).
 //! * [`self_bypass`] – `self_bypass.go` (`sb_self_*`, kernel TGID probe).
+//! * [`process_tracker`] – `process_tracker.go` (`sb_proc_*`).
 //!
 //! Kernel program names come from `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`.
 
 pub mod insn;
+pub mod process_tracker;
 pub mod self_bypass;
