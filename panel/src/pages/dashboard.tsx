@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { type ExitIp, type WifiDirectStatus, getJson, post } from '../api';
-import { setMode } from '../clash';
+import { setCoreMode as setMode } from '../api';
 import {
   orderedGroups,
   profilesErr,

@@ -55,7 +55,10 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'diag':
       return s(60);
     case 'ebpf_probe':
+    case 'ebpf_diag':
       return s(15);
+    case 'mode':
+      return s(120 + 15);
     case 'update':
       return q.op === 'module' || q.op === 'core' ? s(180) : s(30);
     case 'profile_add':
@@ -397,3 +400,16 @@ export interface ExitIp {
   source?: string;
   via?: string;
 }
+
+// ---------------------------------------------------------------- concordd (contract §11 / §12.3)
+/** Shown with every eBPF diagnosis: `concord tools ebpf status` is a pre-check (contract §11). */
+export const EBPF_PRECHECK_NOTE = '预检通过不等于已接管：这里只检查内核能力与配置，实际接管以核心启动日志与请求记录为准。';
+
+/** a=ebpf_diag: concordd runs `concord tools ebpf status --json` and answers readable text
+ *  (raw=1 would give the JSON). Backend endpoint required on concordd (contract §11, Q4). */
+export const ebpfDiagnostics = () => getText('ebpf_diag');
+
+/** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
+ *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),
+ *  otherwise PATCHes the core and reads GET /configs back. The panel no longer PATCHes /configs. */
+export const setCoreMode = (mode: string) => post('mode', { mode });
