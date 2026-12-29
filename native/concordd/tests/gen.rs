@@ -283,6 +283,92 @@ fn gen() {
     write(g.d.join("profiles/pf/script.js"), "const main = (c) => { throw new Error(\"boom\") }\n");
     g.case(&mut c, "full-override-error", 0);
 
+    // ---- eBPF CN direct (cngate.rs): direct-cn in the ebpf: section only with EBPF_DIRECT_CN=1 and
+    // GEOIP,CN,DIRECT before any rule that could route a CN address elsewhere; the outcome and
+    // its reason in run/cn_direct.json (status API cnDirect)
+    if only.is_empty() {
+        let out = g.t.join("cn.yaml");
+        let status = |g: &Gen| read(g.d.join("run/cn_direct.json"));
+        let gen_cn = |g: &Gen| {
+            run(Command::new(concordd())
+                .arg("gen")
+                .arg(&out)
+                .current_dir(&g.d)
+                .env("CONCORD_DIR", &g.d)
+                .env("CONCORD_JS_TMP", g.t.path())
+                .env("OVERRIDE_NO_DROP", "1"))
+        };
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        c.check(o.rc == 0, "cn-gate: profile generated", o.both());
+        c.check(y.contains("\"direct-cn\": true"), "cn-gate: GEOIP,CN,DIRECT first -> direct-cn: true", &y);
+        c.check(
+            y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
+                && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
+            "cn-gate: both CN list files in the ebpf: section",
+            &y,
+        );
+        let st = status(&g);
+        c.check(
+            st.contains("\"enabled\":true") && st.contains("\"active\":true") && st.contains("\"reason\":\"\""),
+            "cn-gate: run/cn_direct.json says active",
+            &st,
+        );
+        // a custom rule in front (custom rules go first) closes the gate and names the rule
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        write(g.d.join("profiles/pf/rules"), "DOMAIN-SUFFIX,google.com,PROXY\n");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        c.check(o.rc == 0 && y.contains("\"direct-cn\": false"), "cn-gate: domain rule first -> direct-cn: false", &y);
+        c.check(
+            !y.contains("direct-v4-file") && !y.contains("direct-v6-file"),
+            "cn-gate: no list files when closed",
+            &y,
+        );
+        let st = status(&g);
+        c.check(
+            st.contains("\"active\":false")
+                && st.contains("\"gateOk\":false")
+                && st.contains("\"index\":1")
+                && st.contains("第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」"),
+            "cn-gate: status names the rule that stops it",
+            &st,
+        );
+        c.check(o.err.contains("WARN: 第 1 条规则"), "cn-gate: the reason is a WARN line of the generator", o.both());
+        // setting off: false, gate still evaluated for the panel, no WARN
+        full(&mut g, "cn-gate.yaml");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        let st = status(&g);
+        c.check(y.contains("\"direct-cn\": false"), "cn-gate: EBPF_DIRECT_CN=0 (default) -> direct-cn: false", &y);
+        c.check(
+            st.contains("\"enabled\":false") && st.contains("\"gateOk\":true") && st.contains("\"active\":false"),
+            "cn-gate: status reports the gate while the setting is off",
+            &st,
+        );
+        c.check(!o.err.contains("GEOIP,CN,DIRECT"), "cn-gate: nothing said while off", o.both());
+        // global mode
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        let cfg = g.d.join("profiles/pf/config.yaml");
+        write(&cfg, read(&cfg).replace("mode: rule", "mode: global"));
+        gen_cn(&g);
+        c.check(
+            read(&out).contains("\"direct-cn\": false") && status(&g).contains("global 模式"),
+            "cn-gate: global mode -> direct-cn: false with the reason",
+            status(&g),
+        );
+        // a profile without an ebpf: section is left alone (status still written)
+        full(&mut g, "full.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        gen_cn(&g);
+        c.check(!read(&out).contains("direct-cn"), "cn-gate: no ebpf: section -> nothing added", "direct-cn added");
+        c.check(status(&g).contains("\"enabled\":true"), "cn-gate: status written for every generation", status(&g));
+    }
+
     // ---- errors
     g.setup();
     g.profile("pf", "full", None);

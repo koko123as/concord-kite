@@ -85,6 +85,22 @@ outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR.
 `stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
 crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
 
+### `direct-cn` and the rule-order gate (concordd)
+
+`direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
+run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
+concordd writes it only when settings.ini `EBPF_DIRECT_CN=1` (default 0) **and** the generated
+profile passes `cngate::cn_direct_gate`; otherwise the section gets `direct-cn: false` and no file
+fields. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
+doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
+reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address
+another target. Rules targeting the built-in `DIRECT`, `GEOIP` of another country and `IP-CIDR` /
+`IP-CIDR6` inside `RESERVED4` / `RESERVED6` do not count; everything else with another target
+does (domain / `GEOSITE` / `RULE-SET` / IP / process / port / source / logic rules, `REJECT`,
+any proxy group, even one holding only `DIRECT`), as does a `MATCH` before it. Each generation
+writes the outcome to `run/cn_direct.json` (`enabled`, `active`, `gateOk`, `reason`, `index`,
+`rule`), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
+
 ## Rust API
 
 ```rust

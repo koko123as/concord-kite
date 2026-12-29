@@ -347,7 +347,8 @@ esac
     // keys concordd added after the shell CGI the goldens were recorded with (additions only):
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
-    let new_keys = if server == "cgi" { "fake6,FAKE6_PREFER,configAt,PROBE_PORT" } else { "configAt" };
+    let new_keys =
+        if server == "cgi" { "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN" } else { "configAt" };
     let mut a = Api {
         t: t.clone(),
         port,
@@ -384,6 +385,19 @@ esac
 
     // read-only actions
     a.get(&mut c, "status", &q("a=status"));
+    if daemon {
+        // eBPF CN direct: what the last generation decided (run/cn_direct.json, cngate.rs) is the
+        // status cnDirect, with the reason the panel shows; absent before the first one (null)
+        let cn = d.join("run/cn_direct.json");
+        write(
+            &cn,
+            "{\"enabled\":true,\"active\":false,\"gateOk\":false,\"reason\":\"第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":2,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\"}\n",
+        );
+        a.get(&mut c, "status-cn-direct", &q("a=status"));
+        write(&cn, "not json\n");
+        a.get(&mut c, "status", &q("a=status"));
+        rm(&cn);
+    }
     a.req(&mut c, "settings", "GET", &q("a=settings"), "", "WEB_PORT");
     for (n, s) in [
         ("options", "a=options"),
@@ -455,6 +469,20 @@ esac
     a.req(&mut c, "settings-after", "GET", &q("a=settings"), "", "WEB_PORT");
     a.post(&mut c, "settings-subdns", &q("a=settings"), "SUB_DNS=1");
     c.has(&calls, "service apply", "settings: SUB_DNS change applies the profile");
+    if daemon {
+        // EBPF_DIRECT_CN (schema 4): 0 / 1 only; a change re-generates the profile (regen), since
+        // direct-cn lives in its ebpf: section
+        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=2");
+        c.not(&ini, "^EBPF_DIRECT_CN=\"2\"", "settings: bad EBPF_DIRECT_CN not written");
+        write(&calls, "");
+        a.post(&mut c, "settings-direct-cn", &q("a=settings"), "EBPF_DIRECT_CN=1");
+        c.check(
+            has(&ini, "^EBPF_DIRECT_CN=\"1\"$"),
+            "settings: EBPF_DIRECT_CN written",
+            "settings: EBPF_DIRECT_CN not written",
+        );
+        c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN change re-generates the profile");
+    }
     write(&calls, "");
     write(t.join("core.running"), "");
     // a real sleep binary named like the core (status reads /proc/PID/cmdline)

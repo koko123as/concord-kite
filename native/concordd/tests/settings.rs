@@ -124,6 +124,28 @@ fn settings() {
     c.not(&log6, "IPV6_FAKE:", "migrate 2->3: nothing said when IPV6_FAKE is off");
     c.check(s(&["default", "FAKE6_PREFER"]).out.trim_end() == "ipv4", "default FAKE6_PREFER=ipv4", "");
 
+    // schema 4: EBPF_DIRECT_CN (eBPF CN direct, off by default) added like any missing key, with
+    // its comment; a value the user set is kept and no step rewrites it
+    c.check(s(&["default", "EBPF_DIRECT_CN"]).out.trim_end() == "0", "default EBPF_DIRECT_CN=0 (off)", "");
+    c.has(&ini, "^EBPF_DIRECT_CN=0$", "settings.ini: EBPF_DIRECT_CN=0");
+    c.has(&old, "^EBPF_DIRECT_CN=0$", "migrate: EBPF_DIRECT_CN added off");
+    c.has(&old, "GEOIP,CN,DIRECT before any rule", "migrate: EBPF_DIRECT_CN comes with its comment");
+    c.check(schema.parse::<u32>().unwrap_or(0) >= 4, "schema 4+ (EBPF_DIRECT_CN)", format!("schema {schema}"));
+    let v3 = t.join("v3.ini");
+    write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
+    let log7 = t.join("log7");
+    write(&log7, s(&["migrate", v3.to_str().unwrap()]).out);
+    c.has(&v3, "^EBPF_DIRECT_CN=1$", "migrate 3->4: user's EBPF_DIRECT_CN kept");
+    c.check(count(&v3, "^EBPF_DIRECT_CN=") == 1, "migrate 3->4: no second EBPF_DIRECT_CN line", "twice");
+    c.has(&log7, "^schema 3 -> 4$", "migrate 3->4: schema step logged");
+    c.not(&log7, "EBPF_DIRECT_CN added", "migrate 3->4: nothing added for a key already there");
+    let v3b = t.join("v3b.ini");
+    write(&v3b, "SETTINGS_SCHEMA=3\n");
+    let log8 = t.join("log8");
+    write(&log8, s(&["migrate", v3b.to_str().unwrap()]).out);
+    c.has(&log8, "^EBPF_DIRECT_CN added$", "migrate 3->4: EBPF_DIRECT_CN added to a schema 3 install");
+    c.has(&v3b, "^EBPF_DIRECT_CN=0$", "migrate 3->4: added off");
+
     // migration samples: installed settings.ini files of past versions, migrated exactly as the
     // old settings.sh did (file byte for byte, output lines, exit status), and a second run
     // changes nothing
