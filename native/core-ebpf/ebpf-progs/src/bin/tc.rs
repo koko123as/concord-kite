@@ -1198,6 +1198,7 @@ macro_rules! classifier {
     };
 }
 
+classifier!("classifier/isolated_delivery", sing_ebpf_tc_isolated_delivery, |s| isolated_delivery(s, false, false, false, true));
 // ---- tc.bpf.c entry programs ----
 
 /// tc.bpf.c::local_egress_mark
