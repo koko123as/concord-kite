@@ -124,7 +124,9 @@ fn control() -> *const CgroupControl {
 }
 
 /// cgroup.bpf.c::delete_present: a hash delete takes the bucket lock even when the key is
-/// absent, while a lookup does not.
+/// absent, while a lookup does not. Unused (as in C, where it is just never called) when both
+/// SB_EBPF_USE_SK_STORAGE and SB_EBPF_DIRECT_TGID remove its callers.
+#[cfg(not(all(feature = "cg-sk-storage", feature = "cg-direct-tgid")))]
 #[inline(always)]
 fn delete_present<K, V>(map: &Map<K, V>, key: &K) {
     if !map.lookup(key).is_null() {
