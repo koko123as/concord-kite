@@ -53,9 +53,13 @@ The eBPF inbound becomes a concord listener (`type: ebpf`, see `docs/ebpf-config
 
 `next/*.patch` is the generic extension-point set that replaces today's `0001` / `0002`. `cargo xtask
 build-core` only reads `*.patch` directly in this directory, so `next/` changes no build until it is
-moved up (and `0001-controller-ebpf-hooks.patch` / `0002-desktop-ebpf.patch` deleted) together with a
-`native/core-ebpf` that exports `pub fn extensions() -> concord_common::ext::Extensions`
-(and depends on `concord-common` by path `../../crates/common`). All five apply cleanly, in order and
+moved up (and `0001-controller-ebpf-hooks.patch` / `0002-desktop-ebpf.patch` deleted). What the core
+installs comes from `native/core-ebpf/ext` (`concord-core-ebpf-ext`, copied in as `kite/core-ebpf/ext`):
+`pub fn extensions() -> concord_common::ext::Extensions`. It depends on `concord-common` by path
+`../../../crates/common`, so it is excluded from the `native/core-ebpf` workspace and only built inside the
+prepared core; the rest of `native/core-ebpf` (and concordd, which uses it by path) stays independent of the
+core. Today it is a stub that registers nothing; the listener factory, socket hook, `tools ebpf` and exit
+hook come from the B1 crates when they are wired in (their types: `concord_common::ext`). All five apply cleanly, in order and
 each on its own, to the pinned commit (`git apply --check`); no file is shared between two of them.
 
 | patch | upstream files | extension point |
@@ -64,7 +68,7 @@ each on its own, to the pinned commit (`git apply --check`); no file is shared b
 | `next/0002-listener-factory-engine-hooks.patch` | `crates/config/src/listener/{mod,parse}.rs` (`ListenerKind::Extension`, `parse_listener` asks the factory before `unsupport proxy type`, `from_general_with` / `read_with` carry `ParseEnv`), `crates/config/src/profile.rs` (fake-ip ranges, rule-provider names), `crates/engine/src/ext.rs` (new: `Hooks`, event bus, `ExtensionListeners`), `inbounds.rs`, `engine/listeners.rs` (`ListenerSet::hand_over` reconciles them, `stop` closes them first), `engine/reconcile.rs`, `engine.rs` (`Arc::new_cyclic`, `reset_network` → network change), `engine/install.rs` (`Reloaded` after `settle`), `engine/update.rs` (`ModeChanged`), `engine/views.rs` (`RuleStatusChanged`), `resources/rule_providers.rs` (`RuleProviderUpdated`), `crates/rules/src/ruleset/mod.rs` (`RuleSet::destination_ranges`) | listener factory, engine hooks, listener-level `dns-hijack` (tun's `DnsMatcher` + `tunnel.live_dns()`) |
 | `next/0003-socket-hook.patch` | `crates/net/src/sockets.rs` (`Sockets::route`: every outbound / UDP / listener / ICMP / foreign socket, released when routing it fails), `crates/inbound/src/bind.rs`, `crates/platform/src/{tproxy_udp,listen}.rs`, `crates/engine/src/dns_server.rs`, `crates/tun/src/redirect/listener.rs`, `crates/controller/src/lib.rs` | socket registration |
 | `next/0004-controller-diagnostics.patch` | `crates/controller/src/routes.rs` | optional `GET /<route>` (decision 2026-12-30: diagnostics go through `concord tools ebpf status`) |
-| `next/0005-desktop-tools-install.patch` | `Cargo.toml` (`exclude` += `kite`), `Cargo.lock`, `bins/desktop/{Cargo.toml,src/main.rs,src/extensions.rs,src/standalone.rs}` | install from feature `ebpf`; `concord tools <name> …` (before `run`, refused when setuid like `run` / `-t`); exit hooks after `standalone::run` shut down |
+| `next/0005-desktop-tools-install.patch` | `Cargo.toml` (`exclude` += `kite`), `Cargo.lock`, `bins/desktop/{Cargo.toml,src/main.rs,src/extensions.rs,src/standalone.rs}` | install from feature `ebpf` (`kite/core-ebpf/ext`); `concord tools <name> …` (before `run`, refused when setuid like `run` / `-t`); exit hooks after `standalone::run` shut down |
 
 Deviations from the draft `docs/engine-hooks.rs` (judgment calls, to confirm): the raw listener is the
 `serde_json::Map` the config crate already holds (no `RawListener` trait); flows go to concord's own
@@ -74,7 +78,7 @@ socket); the mode type is upstream's `TunnelMode` mapped to `ext::Mode`; `RuleVi
 params; socket roles are `Outbound / Dns / Listener / TransparentReply / Icmp`.
 
 TODO before moving `next/` up:
-- `cargo check -p concord-desktop` of the pinned commit + `next/` has not finished in the sandbox
+- `cargo check -p concord-desktop` of the pinned commit + `next/` has not been run to the end yet
   (memory kills); it must pass, plus `cargo test -p concord-common -p concord-config -p concord-engine`.
 - `Cargo.lock` hunk of `0005` was resolved against today's `native/core-ebpf`; regenerate it with the
   B1 crate (`cargo metadata` in the prepared tree).

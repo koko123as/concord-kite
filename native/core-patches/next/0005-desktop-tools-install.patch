@@ -1,7 +1,7 @@
-concord-kite: bins/desktop installs the extensions of feature ebpf (kite/core-ebpf: concord_core_ebpf::extensions()), adds 'concord tools <name> ...' and runs the exit hooks after 'concord run'
+concord-kite: bins/desktop installs the extensions of feature ebpf (kite/core-ebpf/ext: concord_core_ebpf_ext::extensions()), adds 'concord tools <name> ...' and runs the exit hooks after 'concord run'
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 79e217c..a3d2686 100644
+index 79e217c..f303f21 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -324,6 +324,12 @@ dependencies = [
@@ -62,7 +62,7 @@ index 79e217c..a3d2686 100644
   "thiserror 2.0.21",
   "time",
   "tokio",
-@@ -1102,12 +1139,27 @@ dependencies = [
+@@ -1102,12 +1139,35 @@ dependencies = [
   "tracing-subscriber",
  ]
  
@@ -79,6 +79,14 @@ index 79e217c..a3d2686 100644
 + "thiserror 2.0.21",
 +]
 +
++[[package]]
++name = "concord-core-ebpf-ext"
++version = "0.1.0"
++dependencies = [
++ "concord-common",
++ "concord-core-ebpf",
++]
++
  [[package]]
  name = "concord-desktop"
  version = "0.1.1"
@@ -86,11 +94,11 @@ index 79e217c..a3d2686 100644
   "concord-api",
 + "concord-common",
   "concord-controller",
-+ "concord-core-ebpf",
++ "concord-core-ebpf-ext",
   "concord-engine",
   "concord-ipc",
   "concord-platform",
-@@ -1871,6 +1923,13 @@ dependencies = [
+@@ -1871,6 +1931,13 @@ dependencies = [
   "futures",
  ]
  
@@ -104,7 +112,7 @@ index 79e217c..a3d2686 100644
  [[package]]
  name = "core-foundation"
  version = "0.10.1"
-@@ -4290,6 +4349,18 @@ dependencies = [
+@@ -4290,6 +4357,18 @@ dependencies = [
   "autocfg",
  ]
  
@@ -123,7 +131,7 @@ index 79e217c..a3d2686 100644
  [[package]]
  name = "oid-registry"
  version = "0.8.1"
-@@ -4820,7 +4891,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -4820,7 +4899,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
  dependencies = [
   "heck",
@@ -146,7 +154,7 @@ index 6e23a3f..8023d9b 100644
  [workspace.package]
  version = "0.1.1"
 diff --git a/bins/desktop/Cargo.toml b/bins/desktop/Cargo.toml
-index 7213bbc..4b12934 100644
+index 7213bbc..573e2b0 100644
 --- a/bins/desktop/Cargo.toml
 +++ b/bins/desktop/Cargo.toml
 @@ -16,9 +16,12 @@ doc = false
@@ -154,7 +162,7 @@ index 7213bbc..4b12934 100644
  debug = ["concord-api/debug"]
  jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
 +# The extensions of `kite/core-ebpf` (Linux / Android; elsewhere nothing is installed).
-+ebpf = ["dep:concord-core-ebpf"]
++ebpf = ["dep:concord-core-ebpf-ext"]
  
  [dependencies]
  concord-api = { workspace = true }
@@ -167,14 +175,14 @@ index 7213bbc..4b12934 100644
  libc = { workspace = true }
  
 +[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-+concord-core-ebpf = { path = "../../kite/core-ebpf", optional = true }
++concord-core-ebpf-ext = { path = "../../kite/core-ebpf/ext", optional = true }
 +
  [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
  tikv-jemallocator = { workspace = true, optional = true }
  
 diff --git a/bins/desktop/src/extensions.rs b/bins/desktop/src/extensions.rs
 new file mode 100644
-index 0000000..410c482
+index 0000000..9e17f98
 --- /dev/null
 +++ b/bins/desktop/src/extensions.rs
 @@ -0,0 +1,30 @@
@@ -184,7 +192,7 @@ index 0000000..410c482
 +
 +#[cfg(all(feature = "ebpf", any(target_os = "linux", target_os = "android")))]
 +pub fn install() {
-+    if concord_common::ext::install(concord_core_ebpf::extensions()).is_err() {
++    if concord_common::ext::install(concord_core_ebpf_ext::extensions()).is_err() {
 +        eprintln!("[WARN] extensions were installed already");
 +    }
 +}
