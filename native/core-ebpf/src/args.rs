@@ -86,6 +86,10 @@ pub(crate) struct Opts {
     pub(crate) shared: Vec<String>,
     /// interfaces never attached (patterns, `prefix+`)
     pub(crate) exclude: Vec<String>,
+    /// CN IPv4 networks for the IPv4 direct table (`direct-cn`; empty when off or left out)
+    pub(crate) direct_cn4: Vec<Cidr4>,
+    /// CN IPv6 networks: the IPv6 direct table (`direct-cn`; empty when off or left out)
+    pub(crate) direct6: Vec<Cidr6>,
 }
 
 pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
@@ -127,6 +131,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Opts, String> {
         fake6: None,
         shared: Vec::new(),
         exclude: Vec::new(),
+        direct_cn4: Vec::new(),
+        direct6: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -210,6 +216,57 @@ impl Opts {
         v
     }
 
+    /// The IPv4 direct table: `bypass_all` plus the CN networks.
+    pub(crate) fn direct4(&self) -> Vec<Cidr4> {
+        let mut v = self.bypass_all();
+        if !self.direct_cn4.is_empty() {
+            v.extend(self.direct_cn4.iter().copied());
+            v.sort_by_key(|c| (u32::from(c.addr), c.len));
+            v.dedup();
+        }
+        v
+    }
+
+    /// Going from `self` to `n` writes a new generation of the direct tables (either family).
+    pub(crate) fn direct_changed(&self, n: &Opts) -> bool {
+        self.direct6 != n.direct6 || self.direct4() != n.direct4()
+    }
+
+    /// CN networks in the direct tables.
+    pub(crate) fn has_cn(&self) -> bool {
+        !self.direct_cn4.is_empty() || !self.direct6.is_empty()
+    }
+
+    /// Leave the CN networks out (the kernel refused them): IPv4 keeps `bypass_all`, IPv6 is empty.
+    pub(crate) fn drop_cn(&mut self) {
+        self.direct_cn4.clear();
+        self.direct6.clear();
+    }
+
+    /// Take the CN networks of `cn` (see `Config::direct_cn_lists`), or leave them out with a
+    /// warning when they could not be read or do not fit the tables (1<<17 per family).
+    /// Returns the warning, if any.
+    pub(crate) fn set_cn(&mut self, cn: crate::config::DirectCn) -> Option<String> {
+        self.drop_cn();
+        if let Some(w) = cn.warning {
+            return Some(format!("{w}; CN networks are not direct (the direct tables keep the bypass list only)"));
+        }
+        self.direct_cn4 = cn.v4;
+        self.direct6 = cn.v6;
+        if let Err(e) = crate::steer::direct_fits(self.direct4().len(), self.direct6.len()) {
+            self.drop_cn();
+            return Some(format!(
+                "ebpf.direct-cn: {e}; CN networks are not direct (the direct tables keep the bypass list only)"
+            ));
+        }
+        None
+    }
+
+    /// One line for the log: how many CN networks go direct.
+    pub(crate) fn cn_summary(&self) -> String {
+        format!("{} IPv4 / {} IPv6 CN networks go direct", self.direct_cn4.len(), self.direct6.len())
+    }
+
     pub(crate) fn bpf_config(&self, lo_ifindex: u32) -> BpfConfig {
         let mut flags = 0;
         if !self.steer_dns {
@@ -252,7 +309,7 @@ impl Opts {
         for s in &c.bypass_cidr {
             bypass.push(Cidr4::parse(s)?);
         }
-        Ok(Opts {
+        let mut o = Opts {
             cmd: "up".into(),
             run_dir: c.run_dir(),
             pin_dir: c.pin_dir.clone(),
@@ -287,7 +344,17 @@ impl Opts {
             fake6: c.fake6,
             shared: c.shared_ifaces.clone(),
             exclude: c.exclude_ifaces.clone(),
-        })
+            direct_cn4: Vec::new(),
+            direct6: Vec::new(),
+        };
+        if c.direct_cn {
+            // a missing or bad file never fails the data plane: the CN networks are left out
+            match o.set_cn(c.direct_cn_lists(&crate::config::direct_base())) {
+                Some(w) => crate::log!("WARNING: {w}"),
+                None => crate::log!("direct-cn: {}", o.cn_summary()),
+            }
+        }
+        Ok(o)
     }
 
     /// Going from `self` to `n` needs the programs loaded again (see `Config::needs_restart`).

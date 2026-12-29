@@ -1,0 +1,2 @@
+INFO: the subscription's DNS goes through "节点选择" and names no proxy-server-nameserver: node names resolve with 223.5.5.5, 119.29.29.29 (no loop through the nodes)
+INFO: using the subscription's dns block

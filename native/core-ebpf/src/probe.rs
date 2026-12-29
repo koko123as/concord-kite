@@ -25,7 +25,7 @@ pub(crate) fn probe(o: &Opts) -> (bool, i32, Vec<serde_json::Value>) {
             "lpm_kernel",
             false,
             false,
-            format!("kernel {rel} is in 6.6.0-6.6.46: LPM map updates may fault on UBSAN/FORTIFY builds (KITED_BYPASS is an LPM trie)"),
+            format!("kernel {rel} is in 6.6.0-6.6.46: LPM map updates may fault on UBSAN/FORTIFY builds (the direct tables are LPM tries, filled at start and on reload)"),
             0,
         );
     }

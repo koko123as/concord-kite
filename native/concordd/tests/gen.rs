@@ -230,6 +230,9 @@ fn gen() {
     full(&mut g, "full-dns-flow.yaml");
     g.ini("SUB_DNS", "1");
     g.case(&mut c, "full-sub-dns-flow", 0); // flow-style dns block, "rule-set:a,b"
+    full(&mut g, "full-dns-proxied.yaml");
+    g.ini("SUB_DNS", "1");
+    g.case(&mut c, "full-sub-dns-proxied", 0); // DoH through a group, no proxy-server-nameserver: plain one added
     full(&mut g, "full-dns.yaml");
     g.ini("SUB_DNS", "1");
     g.no_sub_dns = true;
@@ -323,6 +326,107 @@ fn gen() {
     g.case(&mut c, "ebpf-settings", 0); // hotspot, IPv6 + fake IPv6, own port / mark / prio / DNS
     full(&mut g, "full-ebpf.yaml");
     g.case(&mut c, "ebpf-from-subscription-dropped", 0); // the subscription's own ebpf: is replaced
+
+    // ---- eBPF CN direct (cngate.rs): direct-cn in the ebpf: section only with EBPF_DIRECT_CN=1 and
+    // GEOIP,CN,DIRECT before any rule that could route a CN address elsewhere; the outcome and
+    // its reason in run/cn_direct.json (status API cnDirect)
+    if only.is_empty() {
+        let out = g.t.join("cn.yaml");
+        let status = |g: &Gen| read(g.d.join("run/cn_direct.json"));
+        let gen_cn = |g: &Gen| {
+            run(Command::new(concordd())
+                .arg("gen")
+                .arg(&out)
+                .current_dir(&g.d)
+                .env("CONCORD_DIR", &g.d)
+                .env("CONCORD_JS_TMP", g.t.path())
+                .env("OVERRIDE_NO_DROP", "1"))
+        };
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        // the CN lists the ebpf: section names are written from run/Country.mmdb when missing
+        let _ = std::fs::remove_dir_all(g.d.join("run/kited"));
+        std::fs::copy(repo().join("files/run/Country.mmdb"), g.d.join("run/Country.mmdb")).unwrap();
+        let o = gen_cn(&g);
+        let y = read(&out);
+        c.check(o.rc == 0, "cn-gate: profile generated", o.both());
+        let cn4 = std::fs::read_to_string(g.d.join("run/kited/cn4.txt")).unwrap_or_default();
+        let cn6 = std::fs::read_to_string(g.d.join("run/kited/cn6.txt")).unwrap_or_default();
+        c.check(
+            cn4.lines().filter(|l| !l.starts_with('#')).count() > 1000
+                && cn6.lines().filter(|l| !l.starts_with('#')).count() > 100,
+            "cn-gate: run/kited/cn4.txt and cn6.txt written from run/Country.mmdb",
+            format!("cn4 {} bytes, cn6 {} bytes", cn4.len(), cn6.len()),
+        );
+        c.check(y.contains("\"direct-cn\": true"), "cn-gate: GEOIP,CN,DIRECT first -> direct-cn: true", &y);
+        c.check(
+            y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
+                && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
+            "cn-gate: both CN list files in the ebpf: section",
+            &y,
+        );
+        let st = status(&g);
+        c.check(
+            st.contains("\"enabled\":true") && st.contains("\"active\":true") && st.contains("\"reason\":\"\""),
+            "cn-gate: run/cn_direct.json says active",
+            &st,
+        );
+        // a custom rule in front (custom rules go first) closes the gate and names the rule
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        write(g.d.join("profiles/pf/rules"), "DOMAIN-SUFFIX,google.com,PROXY\n");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        c.check(o.rc == 0 && y.contains("\"direct-cn\": false"), "cn-gate: domain rule first -> direct-cn: false", &y);
+        c.check(
+            !y.contains("direct-v4-file") && !y.contains("direct-v6-file"),
+            "cn-gate: no list files when closed",
+            &y,
+        );
+        let st = status(&g);
+        c.check(
+            st.contains("\"active\":false")
+                && st.contains("\"gateOk\":false")
+                && st.contains("\"index\":1")
+                && st.contains("第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」"),
+            "cn-gate: status names the rule that stops it",
+            &st,
+        );
+        c.check(o.err.contains("WARN: 第 1 条规则"), "cn-gate: the reason is a WARN line of the generator", o.both());
+        // setting off: false, gate still evaluated for the panel, no WARN
+        full(&mut g, "cn-gate.yaml");
+        let o = gen_cn(&g);
+        let y = read(&out);
+        let st = status(&g);
+        c.check(y.contains("\"direct-cn\": false"), "cn-gate: EBPF_DIRECT_CN=0 (default) -> direct-cn: false", &y);
+        c.check(
+            st.contains("\"enabled\":false") && st.contains("\"gateOk\":true") && st.contains("\"active\":false"),
+            "cn-gate: status reports the gate while the setting is off",
+            &st,
+        );
+        c.check(!o.err.contains("GEOIP,CN,DIRECT"), "cn-gate: nothing said while off", o.both());
+        // global mode
+        full(&mut g, "cn-gate.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        let cfg = g.d.join("profiles/pf/config.yaml");
+        write(&cfg, read(&cfg).replace("mode: rule", "mode: global"));
+        gen_cn(&g);
+        c.check(
+            read(&out).contains("\"direct-cn\": false") && status(&g).contains("global 模式"),
+            "cn-gate: global mode -> direct-cn: false with the reason",
+            status(&g),
+        );
+        // every profile gets concordd's ebpf: section, so direct-cn is always decided there
+        full(&mut g, "full.yaml");
+        g.ini("EBPF_DIRECT_CN", "1");
+        gen_cn(&g);
+        c.check(
+            read(&out).contains("\"direct-cn\""),
+            "cn-gate: concordd's ebpf: section always says direct-cn",
+            read(&out),
+        );
+        c.check(status(&g).contains("\"enabled\":true"), "cn-gate: status written for every generation", status(&g));
+    }
 
     // ---- errors
     g.setup();

@@ -1,5 +1,19 @@
 # Changelog
 
+## r9-fix2（2026-12-29）
+
+### 修复
+- **r9-fix1 所有节点连不上**：源码构建的核心没有带 CA 根证书。上游把 `assets/ca-certificates.crt` 编进核心当信任库，仓库里只是空占位文件，由上游发布流程填入 curl 的 CA 包；`cargo xtask build-core` 没有这一步，而 musl 版核心在手机上又找不到系统证书（它按桌面 Linux 去 `/etc/ssl` 找），于是信任库为空，DoH（dns.google、cloudflare-dns.com 等）和经节点的 HTTPS 全部 `UnknownIssuer`，测速超时、出口查询 502。现在 `build-core` 按 `tools/core.lock` 固定的同一个 curl CA 包（`cacert-2026-09-25.pem`，sha256 校验）填入，编出来的核心少于 100 个证书就报错；concordd 启动核心时再用 `SSL_CERT_DIR` 指向 Android 系统证书目录（`/apex/com.android.conscrypt/cacerts`、`/system/etc/security/cacerts`，存在的才加，和上游 Android 版读的目录一致，不含用户自装证书）。
+- 订阅自带的 DNS 走代理组（如 `https://dns.google/dns-query#节点选择`）却没写 `proxy-server-nameserver` 时，节点自己的域名也要经这些 DNS、经节点解析，用域名写的节点永远连不上：生成配置时补上 `proxy-server-nameserver: [223.5.5.5, 119.29.29.29]`（普通 DNS，不经代理），并在订阅日志里提示。订阅自己写了的不动。
+- 受看守的核心也拿到 65535 的打开文件数上限（以前只有 `service start` 进程自己和无看守启动的核心有，看守的核心继承 concordd 的上限）。
+- 设置页改「热点代理 / 热点网卡 / 分应用模式与名单 / DNS 上游 / 假 IPv6」后，核心的 `ebpf:` 段以前要等别的改动才更新（切换分应用模式在数据面上不生效）；现在这些键会重新生成并应用配置，核心原地重载数据面（连接可能被重置）。
+- `FAIL_MODE=closed` 的三处空窗补上：核心崩溃后先全部拦截再清理 eBPF；`service rules up` 等核心报告数据面期间先全部拦截；拦截链切换时先建新链再删旧链。终端里运行 `concordd service rules up|down` 现在也拿状态锁，不再和看守轮询交错。
+- 应用 / 回滚 / 重载配置时，`PUT /configs` 的路径做 JSON 转义；核心拒绝回滚某个历史版本时，面板显示核心给的原因。
+- 以上未在真机验证。
+
+### 新增
+- **国内 IP 在 eBPF 层直连（实验，默认关）**：设置 `EBPF_DIRECT_CN`（面板「网络 → 国内直连」）。打开后 concordd 从 `run/Country.mmdb` 解出中国大陆 IPv4 / IPv6 网段（写到 `run/kited/cn4.txt`、`cn6.txt`），核心把它们放进 eBPF 直连表，这些目的地址不再进核心（参考 daeuniverse/honk 的 routing 设计）。只有配置是规则模式、且规则在 `GEOIP,CN,DIRECT` 之前没有可能把国内地址分到别处的规则（域名 / GEOSITE / RULE-SET / 其他 IP / 进程 / 端口规则、REJECT、策略组）时才生效，否则保持关闭，面板写明是第几条规则挡住的。Geo 数据库更新后网段跟着更新。IPv6 网段写入失败或文件缺失时只记警告，不影响核心启动。运行中在面板把模式切到「全局」不会重新生成配置，国内 IP 仍在 eBPF 层直连（需要全局时请先关这个开关）。未在真机验证。
+
 ## r9-fix1（2026-12-29）
 
 ### 两进程（未发版）

@@ -4,19 +4,20 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use aya::maps::{lpm_trie::Key, Array, HashMap, LpmTrie, MapData, PerCpuArray};
+use aya::maps::{lpm_trie::Key, Array, ArrayOfMaps, HashMap, InnerMap, LpmTrie, MapData, PerCpuArray};
 use aya::programs::tc::{
     self, NlOptions, SchedClassifierLink, SchedClassifierLinkId, TcAttach, TcAttachType, TcHandle,
 };
 use aya::programs::{Link as _, ProgramError, SchedClassifier};
 use aya::Ebpf;
 use core_ebpf_common::{
-    stat, Config, Ipv4Bytes, ALL_PROGS, MAP_BYPASS, MAP_CONFIG, MAP_LOCAL, MAP_LOCAL6, MAP_STATS, MAP_UID, PROG_DN_ETH,
-    PROG_DN_ETH6, PROG_DN_RAWIP, PROG_DN_RAWIP6, PROG_EGRESS_ETH, PROG_EGRESS_ETH_U, PROG_EGRESS_ETH_U6,
-    PROG_EGRESS_RAWIP, PROG_EGRESS_RAWIP_U, PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS, PROG_LO_INGRESS6,
+    stat, Config, Ipv4Bytes, Ipv6Bytes, ALL_PROGS, DIRECT_FLAGS, DIRECT_MAX, MAP_CONFIG, MAP_DIRECT4, MAP_DIRECT6,
+    MAP_LOCAL, MAP_LOCAL6, MAP_STATS, MAP_UID, PROG_DN_ETH, PROG_DN_ETH6, PROG_DN_RAWIP, PROG_DN_RAWIP6,
+    PROG_EGRESS_ETH, PROG_EGRESS_ETH_U, PROG_EGRESS_ETH_U6, PROG_EGRESS_RAWIP, PROG_EGRESS_RAWIP_U,
+    PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS, PROG_LO_INGRESS6,
 };
 
-use crate::cidr::Cidr4;
+use crate::cidr::{Cidr4, Cidr6};
 use crate::netlink::{Filter, Link, Nl, TC_PARENT_EGRESS, TC_PARENT_INGRESS};
 use crate::{log, Fail};
 
@@ -213,6 +214,48 @@ pub struct Steer {
     prio: u16,
     /// Filters the kernel dropped and kited put back (shown in the log).
     reattached: u64,
+    /// The direct-trie generation slot 0 of KITED_DIRECT4 / KITED_DIRECT6 points at. Holding the
+    /// fd keeps a generation to put back if the other family's swap fails; dropping it after a
+    /// swap releases the old trie (the kernel frees it once no slot and no fd refer to it).
+    direct4: Option<Trie4>,
+    direct6: Option<Trie6>,
+}
+
+/// One generation of a direct trie (created standalone, then put into the outer slot).
+pub type Trie4 = LpmTrie<MapData, Ipv4Bytes, u8>;
+pub type Trie6 = LpmTrie<MapData, Ipv6Bytes, u8>;
+
+/// Refuse a list the trie cannot hold before creating anything (checked again by the kernel).
+pub fn direct_fits(v4: usize, v6: usize) -> Result<(), String> {
+    for (fam, n) in [("IPv4", v4), ("IPv6", v6)] {
+        if n > DIRECT_MAX as usize {
+            return Err(format!("{n} direct {fam} networks exceed the table limit {DIRECT_MAX}"));
+        }
+    }
+    Ok(())
+}
+
+/// Create and fill a new generation of both direct tries. Nothing in the kernel points at them
+/// yet, so a failure here leaves the running data plane untouched.
+fn build_direct(v4: &[Cidr4], v6: &[Cidr6]) -> Result<(Trie4, Trie6), Fail> {
+    direct_fits(v4.len(), v6.len()).map_err(Fail::Error)?;
+    let mut t4 = Trie4::create(DIRECT_MAX, DIRECT_FLAGS).map_err(|e| fail("creating the IPv4 direct trie", &e))?;
+    for c in v4 {
+        t4.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
+    }
+    let mut t6 = Trie6::create(DIRECT_MAX, DIRECT_FLAGS).map_err(|e| fail("creating the IPv6 direct trie", &e))?;
+    for c in v6 {
+        t6.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0).map_err(|e| fail(&format!("direct {c}"), &e))?;
+    }
+    Ok((t4, t6))
+}
+
+/// Point slot 0 of the outer map `outer` at `inner` (one atomic pointer swap in the kernel).
+fn set_slot<V: InnerMap>(bpf: &mut Ebpf, outer: &str, inner: &V) -> Result<(), Fail> {
+    let mut m: ArrayOfMaps<&mut MapData, V> =
+        ArrayOfMaps::try_from(bpf.map_mut(outer).ok_or_else(|| Fail::Error(format!("{outer} map missing")))?)
+            .map_err(|e| fail(outer, &e))?;
+    m.set(0, inner, 0).map_err(|e| fail(&format!("{outer} slot"), &e))
 }
 
 fn hook_name(hook: TcAttachType) -> &'static str {
@@ -426,7 +469,7 @@ pub fn detach_by_name(ifindex: u32) -> usize {
 }
 
 impl Steer {
-    pub fn new(cfg: Config, bypass: &[Cidr4], prio: u16, wants: Wants) -> Result<Self, Fail> {
+    pub fn new(cfg: Config, bypass: &[Cidr4], bypass6: &[Cidr6], prio: u16, wants: Wants) -> Result<Self, Fail> {
         let (bpf, res) = load()?;
         let choice = choose(wants, &res);
         let mut s = Self {
@@ -438,16 +481,10 @@ impl Steer {
             want_lo: None,
             prio,
             reattached: 0,
+            direct4: None,
+            direct6: None,
         };
-        {
-            let mut trie: LpmTrie<&mut MapData, Ipv4Bytes, u8> =
-                LpmTrie::try_from(s.bpf.map_mut(MAP_BYPASS).ok_or_else(|| Fail::Error("bypass map missing".into()))?)
-                    .map_err(|e| fail("bypass map", &e))?;
-            for c in bypass {
-                trie.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0)
-                    .map_err(|e| fail(&format!("bypass {c}"), &e))?;
-            }
-        }
+        s.set_direct(bypass, bypass6)?;
         s.set_config(cfg)?;
         Ok(s)
     }
@@ -542,21 +579,25 @@ impl Steer {
         self.reattached
     }
 
-    /// Replace the KITED_BYPASS trie with `bypass` (a reload).
-    pub fn set_bypass(&mut self, bypass: &[Cidr4]) -> Result<(), Fail> {
-        let mut trie: LpmTrie<&mut MapData, Ipv4Bytes, u8> =
-            LpmTrie::try_from(self.bpf.map_mut(MAP_BYPASS).ok_or_else(|| Fail::Error("bypass map missing".into()))?)
-                .map_err(|e| fail("bypass map", &e))?;
-        let have: Vec<Key<Ipv4Bytes>> = trie.keys().filter_map(Result::ok).collect();
-        for c in bypass {
-            trie.insert(&Key::new(c.len as u32, c.addr.octets()), &1, 0)
-                .map_err(|e| fail(&format!("bypass {c}"), &e))?;
-        }
-        for k in have {
-            if !bypass.iter().any(|c| c.len as u32 == k.prefix_len() && c.addr.octets() == k.data()) {
-                let _ = trie.remove(&k);
+    /// Install a new generation of the direct tries (start and reload): build and fill both new
+    /// tries, swap the IPv4 slot, swap the IPv6 slot, then drop the old generation. All or
+    /// nothing: a build failure changes nothing, and when the IPv6 swap fails the previous IPv4
+    /// generation is put back. (On the very first fill there is no previous generation; a failure
+    /// then fails `Steer::new` and nothing is attached.)
+    pub fn set_direct(&mut self, v4: &[Cidr4], v6: &[Cidr6]) -> Result<(), Fail> {
+        let (n4, n6) = build_direct(v4, v6)?;
+        set_slot(&mut self.bpf, MAP_DIRECT4, &n4)?;
+        if let Err(e) = set_slot(&mut self.bpf, MAP_DIRECT6, &n6) {
+            if let Some(old) = &self.direct4 {
+                if let Err(e2) = set_slot(&mut self.bpf, MAP_DIRECT4, old) {
+                    log!("direct tables: putting the previous IPv4 generation back failed: {}", e2.msg());
+                }
             }
+            return Err(e);
         }
+        // the slots point at the new generation: dropping the old fds releases the old tries
+        self.direct4 = Some(n4);
+        self.direct6 = Some(n6);
         Ok(())
     }
 
@@ -1056,5 +1097,20 @@ mod tests {
         assert_ne!(link_id(26, TcAttachType::Egress, 1), link_id(27, TcAttachType::Egress, 1));
         assert_ne!(link_id(1, TcAttachType::Egress, 1), link_id(1, TcAttachType::Ingress, 1));
         assert_ne!(link_id(26, TcAttachType::Egress, 1), link_id(26, TcAttachType::Egress, 2));
+    }
+
+    #[test]
+    fn direct_table_limit() {
+        assert!(direct_fits(0, 0).is_ok());
+        assert!(direct_fits(DIRECT_MAX as usize, DIRECT_MAX as usize).is_ok());
+        assert!(direct_fits(DIRECT_MAX as usize + 1, 0).unwrap_err().contains("IPv4"));
+        assert!(direct_fits(0, DIRECT_MAX as usize + 1).unwrap_err().contains("IPv6"));
+    }
+
+    #[test]
+    fn direct_table_fits_geoip_cn() {
+        // geoip:cn is ~9k IPv4 and a few thousand IPv6 networks merged; keep a wide margin
+        assert!(DIRECT_MAX >= 65536);
+        assert_eq!(DIRECT_FLAGS, 1, "LPM tries are BPF_F_NO_PREALLOC (template and generations match)");
     }
 }

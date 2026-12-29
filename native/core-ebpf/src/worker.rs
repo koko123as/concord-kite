@@ -297,7 +297,7 @@ impl Ebpf {
 
     /// kited `probe`: can this kernel / device run the data plane with `cfg`?
     pub fn probe(cfg: &Config) -> Probe {
-        let o = match opts_of(&Config { uids: Vec::new(), ..cfg.clone() }) {
+        let o = match opts_of(&Config { uids: Vec::new(), direct_cn: false, ..cfg.clone() }) {
             Ok(o) => o,
             Err(e) => {
                 return Probe {
@@ -331,7 +331,8 @@ impl Ebpf {
         if RUNNING.load(Ordering::SeqCst) {
             return Err(Error::Already("the data plane of this process is running: stop its handle".into()));
         }
-        let o = Opts::from_config(&Config { uid_mode: UidMode::Off, ..cfg.clone() }, None).map_err(Error::Config)?;
+        let o = Opts::from_config(&Config { uid_mode: UidMode::Off, direct_cn: false, ..cfg.clone() }, None)
+            .map_err(Error::Config)?;
         crate::state::down(&o).map_err(|e| to_error(&e))
     }
 }

@@ -955,7 +955,7 @@ fn dataplane() {
         "ebpf: IPV6_TPROXY=1 + BLOCK_IPV6=0 fails IPv6 fast until the core's IPv6 is active",
     );
     c.has(&slog, "IPV6_TPROXY=1 with BLOCK_IPV6=0", "ebpf: forced IPv6 fail-fast logged");
-    c.has(&slog, "kited takes apps' IPv6", "v6 active: handled");
+    c.has(&slog, "the core takes apps' IPv6", "v6 active: handled");
     c.has(&calls, "ip6tables -w 64 -t filter -X CONCORD_EB_V6", "v6 active: fail-fast chain removed");
     c.has(
         &calls,
@@ -1180,6 +1180,8 @@ fn dataplane() {
         "watch: the core's IPv6 applied at up",
         "watch: v6 not applied",
     );
+    // (up blocked everything until the core answered: what follows is the watcher's work)
+    write(&calls, "");
     let srv = g.serve();
     g.core(Some(&status(
         true,
@@ -1194,11 +1196,11 @@ fn dataplane() {
         format!("watch: last_error {}", read(&le)),
     );
     c.check(
-        wait_for(&calls, 30, "CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT"),
+        wait_for(&calls, 30, "CONCORD_EB_FC_NEW -o rmnet_data0 -p tcp -j REJECT"),
         "watch: FAIL_MODE=closed blocks only the unsteered uplink",
         "watch: no per-uplink guard",
     );
-    c.not(&calls, "CONCORD_EB_FC -p tcp -j REJECT", "watch: other uplinks not blocked");
+    c.not(&calls, "CONCORD_EB_FC_NEW -p tcp -j REJECT", "watch: other uplinks not blocked");
     c.check(read(&fcf).trim() == "rmnet_data0", "watch: guard state recorded", format!("failclosed: {}", read(&fcf)));
     c.has(&slog, "WARN: core: not steered right now: rmnet_data0: attach failed", "watch: problem logged");
     write(&calls, "");
@@ -1226,7 +1228,7 @@ fn dataplane() {
     write(&calls, "");
     g.core(Some(&status(true, false, "{}", r#"{"v6":"active"}"#, "null")));
     c.check(
-        wait_for(&calls, 30, "CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset"),
+        wait_for(&calls, 30, "CONCORD_EB_FC_NEW -p tcp -j REJECT --reject-with tcp-reset"),
         "watch: lo not hooked -> all IPv4 blocked",
         "watch: lo missing not guarded",
     );
@@ -1236,12 +1238,12 @@ fn dataplane() {
     write(&calls, "");
     write(t.join("ctl.off"), "");
     c.check(
-        wait_for(&calls, 40, "CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset"),
+        wait_for(&calls, 40, "CONCORD_EB_FC_NEW -p tcp -j REJECT --reject-with tcp-reset"),
         "watch: the core not answering -> all IPv4 blocked (nothing goes direct)",
         "watch: core gone not guarded",
     );
     c.check(
-        wait_for(&slog, 30, "not taken by kited (the core's eBPF data plane is not running)"),
+        wait_for(&slog, 30, "not taken by the core (the core's eBPF data plane is not running)"),
         "watch: the core gone -> IPv6 fails fast again",
         "watch: v6_off not run",
     );
@@ -1276,10 +1278,30 @@ fn dataplane() {
     rm(d.join("run/api.lock"));
     drop(holder);
     c.check(
-        wait_for(&calls, 30, "CONCORD_EB_FC -p tcp -j REJECT"),
+        wait_for(&calls, 30, "CONCORD_EB_FC_NEW -p tcp -j REJECT"),
         "watch: lock free again -> the change is applied",
         "watch: change not applied after the lock",
     );
+    // `service rules down` from a terminal (no CONCORD_LOCKED) waits for the state lock
+    // instead of changing the rules under a holder (or under the watcher's pass)
+    let holder = Bg::spawn(Command::new("sleep").arg("30"));
+    for _ in 0..20 {
+        mkdirs(d.join("run/api.lock"));
+        write(d.join("run/api.lock/pid"), format!("{}\n", holder.pid()));
+        sleep(0.25);
+        if read(d.join("run/api.lock/pid")).trim() == holder.pid().to_string() {
+            break;
+        }
+    }
+    write(&calls, "");
+    let mut down = Bg::spawn(&mut g.cmd(&["down"]));
+    sleep(1.0);
+    c.not(&calls, "-X CONCORD_EB_OUT", "rules down from a terminal: waits while the state lock is held");
+    rm(d.join("run/api.lock"));
+    drop(holder);
+    c.check(down.wait() == 0, "rules down from a terminal: runs once the lock is free", "rules down failed");
+    c.has(&calls, "-X CONCORD_EB_OUT", "rules down from a terminal: helper rules removed after the wait");
+    c.check(!exists(d.join("run/api.lock")), "rules down from a terminal: lock released", "lock left behind");
     // the helper rules down: the watcher stops asking
     g.dp(&["down"]);
     // (a pass already under way finishes; the module's callers run down under the state lock)

@@ -552,7 +552,7 @@ impl<'a> Svc<'a> {
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
-        let res = self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", next.display()));
+        let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
                 let _ = fs::rename(&next, self.genf());
@@ -627,7 +627,7 @@ impl<'a> Svc<'a> {
         }
         let next = self.run().join("profile.next.yaml");
         copy600(&rev, &next);
-        match self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", next.display())) {
+        match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
                 let _ = fs::rename(&next, self.genf());
                 copy600(&self.genf(), &self.good());
@@ -652,7 +652,7 @@ impl<'a> Svc<'a> {
             return 0;
         }
         let gen = self.genf();
-        match self.api("PUT", "/configs?force=true", &format!("{{\"path\":\"{}\"}}", gen.display())) {
+        match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
                 self.say("OK");
                 0
@@ -976,6 +976,12 @@ fn cap(secs: u64, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> crate::uti
 
 /// One HTTP request to the core's controller on 127.0.0.1 (lib.sh api over curl): Bearer token,
 /// JSON body, 5 s to connect and `max` for the whole request. (status, body) when it answered.
+/// The body of `PUT /configs` for a profile file: `{"path":"..."}` with the path JSON-escaped
+/// (a CONCORD_DIR with a quote or backslash broke the request before)
+fn reload_body(p: &Path) -> String {
+    format!("{{\"path\":{}}}", crate::util::json_str(&p.display().to_string()))
+}
+
 pub fn clash(port: u16, tok: &str, method: &str, path: &str, body: &str, max: Duration) -> Option<(u16, String)> {
     let deadline = Instant::now() + max;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -1094,6 +1100,12 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reload_body_is_json() {
+        assert_eq!(super::reload_body(std::path::Path::new("/data/run/p.yaml")), r#"{"path":"/data/run/p.yaml"}"#);
+        assert_eq!(super::reload_body(std::path::Path::new("/d\"q\\x")), r#"{"path":"/d\"q\\x"}"#);
+    }
+
     #[test]
     fn cmdline_text_is_one_line() {
         assert_eq!(super::cmdline_text(b"sh\0-c\0a=1\nb='x'\r\tc\0"), "sh -c a=1 b='x'  c");

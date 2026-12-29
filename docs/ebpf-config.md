@@ -24,13 +24,16 @@ ebpf:
   proxy-ip: 127.0.0.1
   mark: 0x2000000              # ROUTING_MARK bit(s): never steered
   steer-mark: 0x10000000       # EBPF_STEER_MARK
-  table: 2026                  # EBPF_TABLE
+  table: 2026                  # EBPF_ROUTE_TABLE
   rule-pref: 7990              # EBPF_RULE_PREF
   tc-prio: 1                   # EBPF_TC_PRIO
   ifaces: auto                 # or [wlan0, rmnet_data0]
   exclude-ifaces: []           # patterns, `prefix+`
   default-bypass: false        # concordd passes RESERVED4 + DNS_UPSTREAMS itself
   bypass-cidr: 0.0.0.0/8 10.0.0.0/8 223.5.5.5
+  direct-cn: true              # CN networks go direct in eBPF (default false)
+  direct-v4-file: run/kited/cn4.txt   # relative = to the module directory
+  direct-v6-file: run/kited/cn6.txt
   steer-dns: false
   tcp: true
   udp: true
@@ -38,12 +41,12 @@ ebpf:
   stale-exit: 30               # EBPF_STALE_EXIT
   uid-mode: proxy              # off | bypass | proxy   (APP_MODE / per-app selection)
   uids: [10123, 1010123]       # and/or
-  uid-file: /data/adb/concord/run/ebpf.uids
+  uid-file: /data/adb/concord/run/kited/uids
   shared-ifaces: ap+ swlan+ rndis+ ncm+ bt-pan   # PROXY_HOTSPOT=1 + HOTSPOT_IFACES
   v6: true                     # IPV6_TPROXY
   fake6: fd00:c0c0::1          # IPV6_FAKE=1 + FAKE6 / FAKE6_PREFER
   run-dir: /data/adb/concord/run/kited
-  pin-dir: /sys/fs/bpf/kited
+  pin-dir: /sys/fs/bpf/concord_kited
   log-file: /data/adb/concord/run/kited.log
   events-file: /data/adb/concord/run/kited.events
 ```
@@ -55,25 +58,28 @@ ebpf:
 | `proxy-ip` | `127.0.0.1` | `--proxy-ip` | fixed `127.0.0.1` |
 | `mark` | `0x2000000` | `--mark` | `ROUTING_MARK` |
 | `steer-mark` | `0x10000000` | `--steer-mark` | `EBPF_STEER_MARK` |
-| `table` | `2026` | `--table` | `EBPF_TABLE` |
+| `table` | `2026` | `--table` | `EBPF_ROUTE_TABLE` |
 | `rule-pref` | `7990` | `--rule-pref` | `EBPF_RULE_PREF` |
 | `tc-prio` | `1` | `--tc-prio` | `EBPF_TC_PRIO` |
 | `ifaces` | `auto` | `--ifaces` | (auto) |
 | `exclude-ifaces` | `[]` | new (auto exclusions were built in only) | — |
 | `bypass-cidr` | `[]` | `--bypass-cidr` | `@list RESERVED4` + `DNS_UPSTREAMS` |
 | `default-bypass` | `true` | not `--no-default-bypass` | `false` |
+| `direct-cn` | `false` | — (new) | CN direct switch (see below) |
+| `direct-v4-file` | none | — (new) | `run/kited/cn4.txt` |
+| `direct-v6-file` | none | — (new) | `run/kited/cn6.txt` |
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
-| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30) |
+| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30; not in settings.def, so only as a line added to settings.ini by hand) |
 | `uid-mode` | `off` | `--uid-mode` | per-app selection mode (`concordd apps`) |
 | `uids` | `[]` | — (new, inline list) | selected apps' uids |
-| `uid-file` | none | `--uid-file` | `run/ebpf.uids` |
+| `uid-file` | none | `--uid-file` | `run/kited/uids` (written by concordd) |
 | `shared-ifaces` | `[]` | `--shared-ifaces` | `PROXY_HOTSPOT=1` → `HOTSPOT_IFACES` |
 | `v6` | `false` | `--v6` | `IPV6_TPROXY` |
 | `fake6` | none | `--fake6` | `IPV6_FAKE=1` → `FAKE6` / `FAKE6_PREFER` |
 | `run-dir` | `/data/adb/kited` (Android), `/run/kited` | `--run-dir` | `run/kited` |
-| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `kited_pin` |
+| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `/sys/fs/bpf/concord_kited` (`Layout::kited_pin`, `CONCORD_KITED_PIN_DIR`) |
 | `log-file` | none (log crate only) | stderr → kited.log | `run/kited.log` |
 | `events-file` | none | `up --json` stdout → kited.events | `run/kited.events` |
 
@@ -82,8 +88,48 @@ Validation (`Config::validate`, kited's argument checks): `steer-mark` non-zero 
 `fake6` not `::/96`, IPv4-mapped, link-local, multicast or a real global address (2000::/3
 outside 2001:db8::/32); every `bypass-cidr` entry an IPv4 address or CIDR.
 
+### CN direct (`direct-cn`)
+
+With `direct-cn: true` the crate reads the two files whenever it takes the section (start and
+every reload) and fills the direct tables: `KITED_DIRECT4` = `bypass-cidr` (+ reserved ranges and
+DNS upstreams with `default-bypass`) + the networks of `direct-v4-file`, `KITED_DIRECT6` = the
+networks of `direct-v6-file`. Destinations in them are never steered to the core.
+
+- File format: one network per line (`a.b.c.d/n`, `x::/n`; an address alone is a host), lines
+  starting with `#` and blank lines ignored. The IPv4 file holds IPv4 only, the IPv6 file IPv6
+  only; `/0` is refused. Host bits are cleared, the list is sorted and deduplicated.
+- A relative path is taken from the module directory, the parent of the core's working directory
+  (concordd runs the core in `<module>/run`), so `run/kited/cn4.txt` is
+  `/data/adb/concord/run/kited/cn4.txt`.
+- All or nothing, and never fatal: a file that is not set, missing, unreadable or invalid (the
+  warning names the line), or more networks than a table holds (1<<17 per family, the bypass list
+  counted), leaves the CN networks out of both tables with a `WARNING` in `log-file`; the IPv4
+  table keeps the bypass list, the IPv6 table is empty, the data plane starts as without
+  `direct-cn`. The same happens when the kernel refuses to fill the tables with them (at start
+  the programs are loaded again without them; on reload the bypass list alone is tried).
+- `validate()` does not look at the files, so a bad file never makes the core refuse the section.
+
 `stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
 crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
+
+### `direct-cn` and the rule-order gate (concordd)
+
+`direct-cn: true` (with `direct-v4-file: run/kited/cn4.txt` and `direct-v6-file:
+run/kited/cn6.txt`) sends mainland-China destinations direct in the data plane, without the core.
+concordd writes it only when settings.ini `EBPF_DIRECT_CN=1` (default 0) **and** the generated
+profile passes `cngate::cn_direct_gate`; otherwise the section gets `direct-cn: false` and no file
+fields. The gate is the prefix proof of honk's `domain_final` (daeuniverse/honk
+doc/en/design/routing.md) applied to Clash rules: the profile runs in rule mode, and its rules
+reach `GEOIP,CN,DIRECT` (any options but `src`) before any rule that could give a CN address
+another target. Rules targeting the built-in `DIRECT`, `GEOIP` of another country and `IP-CIDR` /
+`IP-CIDR6` inside `RESERVED4` / `RESERVED6` do not count; everything else with another target
+does (domain / `GEOSITE` / `RULE-SET` / IP / process / port / source / logic rules, `REJECT`,
+any proxy group, even one holding only `DIRECT`), as does a `MATCH` before it. Each generation
+writes the outcome to `run/cn_direct.json` (`enabled`, `active`, `gateOk`, `reason`, `index`,
+`rule`), reported as `cnDirect` by the panel's status API and shown on the panel's 网络 page.
+The two list files come from `run/Country.mmdb` (`mmdb::write_cn_lists`, CN IPv4 and IPv6
+networks, merged): `concordd geo update` rewrites them when the database changed, and a
+generation that turns `direct-cn` on writes them when they are missing.
 
 ## Rust API
 
@@ -106,7 +152,9 @@ Handle::stop(self) -> Result<(), Error>     // Drop does the same, errors ignore
   (or recorded as missing and retried), maps pinned. `allow-no-listener: false` refuses to start
   while nothing listens on the port (`Error::NoListener`): the core starts the data plane after
   its tproxy listener is bound.
-- `reload` takes in place what needs no new programs: uid list, bypass list, `steer-dns`/`tcp`/
+- `reload` takes in place what needs no new programs: uid list, bypass list, `direct-cn` and its
+  two files (switch, paths and contents: a new direct-table generation is installed only when
+  either family's list changed), `steer-dns`/`tcp`/
   `udp`, `ifaces`/`exclude-ifaces`, the hotspot pattern list (while hotspot stays on or off),
   `stale-exit`, `allow-no-listener`. Anything else (port, marks, table, pref, prio, `v6`, `fake6`,
   `uid-mode` on/off, hotspot on/off, dirs) is a full restart: everything detached, programs loaded

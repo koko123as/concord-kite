@@ -76,27 +76,37 @@ use aya_ebpf::{
         __sk_buff, bpf_sock, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 as Tuple4,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 as Tuple6, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
+    btf_maps::{ArrayOfMaps, LpmTrie},
     helpers::{
         bpf_get_socket_uid, bpf_redirect, bpf_sk_assign, bpf_sk_fullsock, bpf_sk_lookup_tcp, bpf_sk_lookup_udp,
         bpf_sk_release, bpf_skb_load_bytes, bpf_skc_lookup_tcp,
     },
-    macros::{classifier, map},
-    maps::{lpm_trie::Key, Array, HashMap, LpmTrie, PerCpuArray},
+    macros::{btf_map, classifier, map},
+    maps::{lpm_trie::Key, Array, HashMap, PerCpuArray},
     programs::TcContext,
     EbpfContext,
 };
 use core_ebpf_common::{
-    stat, Config, Ipv4Bytes, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6, UID_MODE_BYPASS, UID_MODE_PROXY,
-    U_BYPASS, U_SELECT, U_SYS6,
+    stat, Config, Ipv4Bytes, Ipv6Bytes, DIRECT_MAX, FLAG_SKIP_DNS, FLAG_TCP, FLAG_UDP, F_SHARED, F_UID, F_V6,
+    UID_MODE_BYPASS, UID_MODE_PROXY, U_BYPASS, U_SELECT, U_SYS6,
 };
 
 #[map]
 static KITED_CONFIG: Array<Config> = Array::with_max_entries(1, 0);
 #[map]
 static KITED_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(stat::COUNT, 0);
-/// Destinations never steered (reserved ranges, the core's DNS upstreams, user CIDRs).
-#[map]
-static KITED_BYPASS: LpmTrie<Ipv4Bytes, u8> = LpmTrie::with_max_entries(1024, 0);
+/// The current generation's direct trie (destinations never steered: reserved ranges, the core's
+/// DNS upstreams, bypass CIDRs, geoip:cn when enabled), one per family. Slot 0 of the outer
+/// array points at it; userspace fills a new trie and swaps the slot, so a reload never edits a
+/// trie the programs are reading (all or nothing, no half-updated list). An empty slot (None)
+/// means nothing extra is direct. BTF map definitions: the inner type is the template the kernel
+/// checks each generation against (same type, key/value size and flags).
+type Direct4 = LpmTrie<Ipv4Bytes, u8, { DIRECT_MAX as usize }>;
+type Direct6 = LpmTrie<Ipv6Bytes, u8, { DIRECT_MAX as usize }>;
+#[btf_map]
+static KITED_DIRECT4: ArrayOfMaps<Direct4, 1> = ArrayOfMaps::new();
+#[btf_map]
+static KITED_DIRECT6: ArrayOfMaps<Direct6, 1> = ArrayOfMaps::new();
 /// The phone's own IPv4 addresses (network order u32), refreshed by userspace on address events.
 #[map]
 static KITED_LOCAL: HashMap<u32, u8> = HashMap::with_max_entries(256, 0);
@@ -309,14 +319,19 @@ fn is_local(daddr: u32) -> bool {
 #[inline(always)]
 fn is_bypass4(daddr: u32) -> bool {
     let key = Key::new(32, daddr.to_ne_bytes());
-    KITED_BYPASS.get(&key).is_some() || is_local(daddr)
+    let direct = match KITED_DIRECT4.get(0) {
+        Some(t) => t.get(&key).is_some(),
+        None => false,
+    };
+    direct || is_local(daddr)
 }
 
 /// IPv6 destinations never steered: the phone's own addresses and the iptables data plane's
 /// RESERVED6 minus 64:ff9b::/96 (NAT64 answers ARE steered: the core reaches them, and leaving
-/// them direct would bypass it). Fixed ranges, checked inline (no LPM map):
+/// them direct would bypass it). Fixed ranges, checked inline:
 /// ::/96 (::, ::1, IPv4-compatible) and ::ffff:0:0/96, 100::/64, 2001:db8::/32, fc00::/7,
-/// fe80::/10, ff00::/8.
+/// fe80::/10, ff00::/8. Then the current `KITED_DIRECT6` generation (IPv6 bypass CIDRs,
+/// geoip:cn when enabled).
 #[inline(always)]
 fn is_bypass6(d: &[u8; 16]) -> bool {
     if d[0] == 0xff || (d[0] & 0xfe) == 0xfc || (d[0] == 0xfe && (d[1] & 0xc0) == 0x80) {
@@ -331,6 +346,12 @@ fn is_bypass6(d: &[u8; 16]) -> bool {
     }
     if d[0] == 0 && d[1] == 0 && z6 && d[8] == 0 && d[9] == 0 {
         if (d[10] == 0 && d[11] == 0) || (d[10] == 0xff && d[11] == 0xff) {
+            return true;
+        }
+    }
+    let key = Key::new(128, *d);
+    if let Some(t) = KITED_DIRECT6.get(0) {
+        if t.get(&key).is_some() {
             return true;
         }
     }

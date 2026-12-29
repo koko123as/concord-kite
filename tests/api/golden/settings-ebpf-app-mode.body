@@ -1,0 +1,1 @@
+{"ok":true,"changed":"APP_MODE","message":"eBPF 数据面已重新应用","apply":{"state":"SAVED","message":"核心未运行，启动时生效"}}

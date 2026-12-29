@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { getJson, getText, post, postText, setToken, type UpdateCheck, type UpdatePart } from '../api';
+import { getJson, getText, post, postText, setToken, type CnDirectStatus, type UpdateCheck, type UpdatePart } from '../api';
 import { refreshStatus, useRunning } from '../data';
 import { back, go } from '../router';
 import { run, runOr, setState, setTheme, toast, usePending, useStore, type ThemeMode } from '../store';
@@ -96,7 +96,7 @@ function NetworkPage() {
   const ign = st?.ebpfIgnored?.trim();
   return (
     <Page title="网络" sub>
-      <Section title="数据面" icon="shield" footer="透明代理由 tc eBPF（kited）接管，修改后会重新应用数据面。">
+      <Section title="数据面" icon="shield" footer="透明代理由核心内的 tc eBPF 数据面接管，修改后会重新生成配置并重新应用数据面。">
         <ListItem title="数据面" value="eBPF" subtitle={st?.dataplaneActive ? `当前：${st.dataplaneActive}` : undefined} />
         {ign && <ListItem title="未按设置生效" subtitle={ign.split('\n').join('；')} />}
       </Section>
@@ -111,6 +111,10 @@ function NetworkPage() {
         <Bool k="BLOCK_IPV6" title="阻止 IPv6" sub="没被接管的 IPv6 快速失败，让应用改用 IPv4" />
       </Section>
       <Fake6Status />
+      <Section title="国内直连" icon="globe" footer="规则里 GEOIP,CN,DIRECT 之前没有可能把国内 IP 分到代理的规则（域名、GEOSITE、规则集、IP、进程、端口、REJECT、策略组）时才生效，修改后重新生成配置。">
+        <Bool k="EBPF_DIRECT_CN" title="国内 IP 直连" sub="实验性：国内 IPv4 / IPv6 在 eBPF 层直连，不经过核心" />
+        <CnDirectState />
+      </Section>
       <Section title="上游 DNS" icon="dns" footer="核心使用的上游 DNS，这些地址始终直连。">
         <TextSetting k="DNS_UPSTREAMS" title="上游 DNS 地址" hint="空格分隔的 IPv4" validate={ipv4list} mono />
       </Section>
@@ -154,7 +158,7 @@ function fake6State(st: string): string {
   return `未生效：${st.replace(/^inactive:?\s*/, '') || st}`;
 }
 
-/** Read-only view of what kited applied for fake IPv6 (status API fake6). */
+/** Read-only view of what the core applied for fake IPv6 (status API fake6). */
 function Fake6Status() {
   const f = useStore((s) => s.status?.fake6);
   if (!f || !f.enabled) return null;
@@ -169,6 +173,22 @@ function Fake6Status() {
       <ListItem title="redirected6" value={n(f.redirected6)} />
     </Section>
   );
+}
+
+// ---------------------------------------------------------------- eBPF CN direct (EBPF_DIRECT_CN)
+function cnDirectText(on: boolean, c: CnDirectStatus | null | undefined): string {
+  if (!c) return on ? '重新生成配置后显示' : '还没有生成过配置';
+  if (c.enabled !== on) return on ? '已打开，重新生成配置后生效' : '已关闭，重新生成配置后生效';
+  if (c.active) return '已生效：国内 IP 在 eBPF 层直连';
+  if (!c.gateOk) return `${on ? '未生效' : '打开后也不会生效'}：${c.reason}`;
+  return on ? '未生效' : '规则顺序满足条件，打开后生效';
+}
+
+/** Read-only: what the last generation decided for direct-cn and why (status API cnDirect). */
+function CnDirectState() {
+  const { get } = useSettings();
+  const c = useStore((s) => s.status?.cnDirect);
+  return <ListItem title="状态" subtitle={cnDirectText(get('EBPF_DIRECT_CN') === '1', c)} />;
 }
 
 function DnsPage() {
