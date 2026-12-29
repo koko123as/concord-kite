@@ -14,8 +14,18 @@
 //!    Tailscale library is not built; a static core could not load it anyway). C/C++ compilers
 //!    for $TARGET come from the environment (CC_<target>, CXX_<target>, AR_<target>,
 //!    CARGO_TARGET_<TARGET>_LINKER), as in upstream's release workflow.
-//! 5. The binary must be static (no PT_INTERP); it goes to $OUT (default files/bin) as `concord`.
+//! 5. The binary must be static (no PT_INTERP) and carry the CA bundle (at least MIN_CA_CERTS
+//!    PEM certificates); it goes to $OUT (default files/bin) as `concord`.
 //!    files/bin/concord.tag must name core.lock's version.
+//!
+//! The CA bundle: upstream embeds assets/ca-certificates.crt (crates/engine/src/trust.rs) as its
+//! trust store next to the system's, and its checkout holds an empty placeholder that upstream's
+//! release workflow fills (.github/actions/ca-bundle). core.lock pins the same file (`ca-bundle=`,
+//! `ca-bundle-sha256=`); it is downloaded once into target/core-ca (curl), checked and copied into
+//! the source after step 2. A musl core finds no system store on Android (rustls-native-certs
+//! looks in /etc/ssl; the phone's store is /system/etc/security/cacerts, which concordd hands the
+//! core as SSL_CERT_DIR), so without the bundle it trusts nothing: r9-fix1, every TLS handshake
+//! (DoH, HTTPS through the nodes) failed with UnknownIssuer.
 //!
 //! Other environment: CARGO_TARGET_DIR (default $CORE_SRC_DIR/target), CORE_JOBS (cargo -j).
 use crate::{cmd, die, repo, run, sha256};
@@ -28,6 +38,29 @@ pub struct Lock {
     pub repo: String,
     pub commit: String,
     pub version: String,
+    /// the CA bundle the core embeds: (url, sha256); build-core refuses to build without it
+    pub ca_bundle: Option<(String, String)>,
+}
+
+/// A core with fewer PEM certificates than this embedded has no usable CA bundle (curl's bundle
+/// holds about 120 roots; the empty placeholder none).
+pub const MIN_CA_CERTS: usize = 100;
+const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+/// How many PEM certificates `b` holds (a bundle, or a binary that embeds one).
+pub fn pem_cert_count(b: &[u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(off) = b[i..].iter().position(|&c| c == b'-') {
+        let at = i + off;
+        if b[at..].starts_with(PEM_BEGIN) {
+            n += 1;
+            i = at + PEM_BEGIN.len();
+        } else {
+            i = at + 1;
+        }
+    }
+    n
 }
 
 /// tools/core.lock: `key=value` lines, `#` comments.
@@ -39,7 +72,20 @@ pub fn parse_lock(text: &str) -> Result<Lock, String> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("tools/core.lock: no {k}="))
     };
-    let lock = Lock { repo: get("repo")?, commit: get("commit")?, version: get("version")? };
+    let ca_bundle = match (get("ca-bundle").ok(), get("ca-bundle-sha256").ok()) {
+        (Some(u), Some(h)) => {
+            if !u.starts_with("https://") {
+                return Err(format!("tools/core.lock: ca-bundle must be an https:// URL, not {u}"));
+            }
+            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("tools/core.lock: ca-bundle-sha256 must be 64 hex digits, not {h}"));
+            }
+            Some((u, h.to_ascii_lowercase()))
+        }
+        (None, None) => None,
+        _ => return Err("tools/core.lock: ca-bundle= and ca-bundle-sha256= go together".to_string()),
+    };
+    let lock = Lock { repo: get("repo")?, commit: get("commit")?, version: get("version")?, ca_bundle };
     if lock.commit.len() != 40 || !lock.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("tools/core.lock: commit must be a full 40-digit SHA, not {}", lock.commit));
     }
@@ -168,6 +214,44 @@ fn prepare(lock: &Lock, src: &Path) {
     let _ = fs::write(&stamp, &fp);
 }
 
+/// The pinned CA bundle into `src`/assets/ca-certificates.crt (where upstream's release workflow
+/// puts it), downloaded once into target/core-ca and checked against its sha256.
+fn install_ca_bundle(lock: &Lock, src: &Path) {
+    let Some((url, want)) = &lock.ca_bundle else {
+        die("tools/core.lock: no ca-bundle= / ca-bundle-sha256=: the core would embed an empty CA bundle and \
+             trust nothing on Android")
+    };
+    let cache = repo().join("target/core-ca");
+    let _ = fs::create_dir_all(&cache);
+    let name = url.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ca-bundle.pem");
+    let file = cache.join(name);
+    let ok = |p: &Path| sha256::file_hex(p).ok().as_deref() == Some(want.as_str());
+    if !ok(&file) {
+        println!("fetching the CA bundle {url}");
+        let part = cache.join(format!(".{name}.part"));
+        run(cmd("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&part).arg(url));
+        if !ok(&part) {
+            let got = sha256::file_hex(&part).unwrap_or_default();
+            let _ = fs::remove_file(&part);
+            die(format!("CA bundle {url}: sha256 {got}, tools/core.lock wants {want}"));
+        }
+        fs::rename(&part, &file).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+    }
+    let bytes = fs::read(&file).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+    let n = pem_cert_count(&bytes);
+    if n < MIN_CA_CERTS {
+        die(format!("CA bundle {url}: {n} certificates, fewer than {MIN_CA_CERTS}"));
+    }
+    let dst = src.join("assets/ca-certificates.crt");
+    if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) {
+        if let Some(d) = dst.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        fs::write(&dst, &bytes).unwrap_or_else(|e| die(format!("{}: {e}", dst.display())));
+    }
+    println!("CA bundle {name}: {n} certificates -> assets/ca-certificates.crt");
+}
+
 /// `channel = "1.100.0"` of a rust-toolchain.toml
 pub fn toolchain_channel(text: &str) -> Option<String> {
     text.lines().find_map(|l| {
@@ -214,6 +298,7 @@ pub fn build(args: &[String]) {
     let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let src = env("CORE_SRC_DIR").map(|d| root.join(d)).unwrap_or_else(|| root.join("target/core-src"));
     prepare(&lock, &src);
+    install_ca_bundle(&lock, &src);
     if prepare_only {
         return;
     }
@@ -249,6 +334,13 @@ pub fn build(args: &[String]) {
         }
         None => die(format!("{}: not an ELF64 little-endian file", bin.display())),
     }
+    let ca = pem_cert_count(&bytes);
+    if ca < MIN_CA_CERTS {
+        die(format!(
+            "{} embeds {ca} CA certificates (fewer than {MIN_CA_CERTS}): it would trust nothing on Android",
+            bin.display()
+        ));
+    }
     let out = env("OUT").map(PathBuf::from).unwrap_or_else(|| root.join("files/bin"));
     let _ = fs::create_dir_all(&out);
     let dst = out.join("concord");
@@ -257,7 +349,7 @@ pub fn build(args: &[String]) {
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
     fs::rename(&tmp, &dst).unwrap_or_else(|e| die(format!("{}: {e}", dst.display())));
     println!(
-        "{} {} bytes (concord {} + {} patches, static {target})",
+        "{} {} bytes (concord {} + {} patches, static {target}, {ca} CA certificates)",
         dst.display(),
         bytes.len(),
         lock.version,
@@ -292,6 +384,42 @@ mod tests {
         let files = crate_files(&root.join("native/core-ebpf"));
         assert!(files.iter().any(|f| f == Path::new("src/lib.rs")));
         assert!(!files.iter().any(|f| f.starts_with("ebpf") || f.starts_with("target")));
+    }
+
+    #[test]
+    fn lock_ca_bundle() {
+        let base = "repo=https://x/y.git\ncommit=7305c410cbba7d09e75aef7f9e74c8cf85f375c3\nversion=v1\n";
+        assert!(parse_lock(base).unwrap().ca_bundle.is_none());
+        let h = "A41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505";
+        let l = parse_lock(&format!("{base}ca-bundle=https://curl.se/ca/c.pem\nca-bundle-sha256={h}\n")).unwrap();
+        assert_eq!(l.ca_bundle, Some(("https://curl.se/ca/c.pem".to_string(), h.to_ascii_lowercase())));
+        assert!(parse_lock(&format!("{base}ca-bundle=https://curl.se/ca/c.pem\n")).is_err());
+        assert!(parse_lock(&format!("{base}ca-bundle-sha256={h}\n")).is_err());
+        assert!(parse_lock(&format!("{base}ca-bundle=http://curl.se/c.pem\nca-bundle-sha256={h}\n")).is_err());
+        assert!(parse_lock(&format!("{base}ca-bundle=https://curl.se/c.pem\nca-bundle-sha256=abc\n")).is_err());
+    }
+
+    #[test]
+    fn the_repository_lock_pins_a_ca_bundle() {
+        let l = parse_lock(&fs::read_to_string(repo().join("tools/core.lock")).unwrap()).unwrap();
+        let (url, sha) = l.ca_bundle.expect("tools/core.lock must pin the CA bundle the core embeds");
+        assert!(url.starts_with("https://curl.se/ca/cacert-") && url.ends_with(".pem"), "{url}");
+        assert_eq!(sha.len(), 64);
+    }
+
+    #[test]
+    fn pem_certificates_are_counted() {
+        assert_eq!(pem_cert_count(b""), 0);
+        assert_eq!(pem_cert_count(b"----- -----BEGIN CERT"), 0);
+        let one = "Title\n=====\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_cert_count(one.as_bytes()), 1);
+        let mut bin = vec![0u8, 0x2d, 0x2d, 7];
+        for _ in 0..3 {
+            bin.extend_from_slice(one.as_bytes());
+            bin.push(0);
+        }
+        assert_eq!(pem_cert_count(&bin), 3);
+        assert!(pem_cert_count(&bin) < MIN_CA_CERTS);
     }
 
     #[test]

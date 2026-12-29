@@ -4,8 +4,26 @@
 //!
 //! The device layout is unchanged since r8 (one directory, /data/adb/concord, with the module's
 //! scripts and binaries next to the user's data); see ARCHITECTURE.md.
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Android's system CA stores, the updatable one (conscrypt APEX, Android 14+) first: the two
+/// directories upstream's own Android build reads (concord crates/platform/src/certs.rs; a CA the
+/// user installed is not trusted, as there). The module's core is a musl build, which upstream
+/// treats as desktop Linux: rustls-native-certs looks in /etc/ssl and friends, none of which a
+/// phone has, unless SSL_CERT_DIR names the store (`Layout::core_cmd` does).
+pub const ANDROID_CA_DIRS: [&str; 2] = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
+
+/// SSL_CERT_DIR for the core: the directories of `dirs` that exist, `:`-joined (rustls-native-certs
+/// reads every PEM file in each, Android's hash-named files included); None when none exists.
+pub fn ca_dir_env<P: AsRef<Path>>(dirs: &[P]) -> Option<OsString> {
+    let have: Vec<&Path> = dirs.iter().map(AsRef::as_ref).filter(|d| d.is_dir()).collect();
+    if have.is_empty() {
+        return None;
+    }
+    std::env::join_paths(have).ok()
+}
 
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -71,15 +89,24 @@ impl Layout {
         self.dir.join("bin").join(name)
     }
     /// bin/concord, run directly: the core is a static ELF since it is built from source
-    /// (corebin); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`
+    /// (corebin); with `wrap` (bin/gidrun: the core's group) it runs as `wrap bin/concord`.
+    /// SSL_CERT_DIR names Android's CA store (ANDROID_CA_DIRS), which the core reads next to the CA
+    /// bundle it embeds (r9-fix1 had neither and failed every TLS handshake with UnknownIssuer).
     pub fn core_cmd(&self, wrap: &str) -> Command {
-        if wrap.is_empty() {
+        self.core_cmd_with(wrap, &ANDROID_CA_DIRS)
+    }
+    fn core_cmd_with<P: AsRef<Path>>(&self, wrap: &str, ca_dirs: &[P]) -> Command {
+        let mut c = if wrap.is_empty() {
             Command::new(self.bin("concord"))
         } else {
             let mut c = Command::new(wrap);
             c.arg(self.bin("concord"));
             c
+        };
+        if let Some(v) = ca_dir_env(ca_dirs) {
+            c.env("SSL_CERT_DIR", v);
         }
+        c
     }
     pub fn settings_ini(&self) -> PathBuf {
         self.dir.join("settings.ini")
@@ -113,5 +140,56 @@ impl Layout {
     /// private scratch directory for one job: run/<what>.<pid>
     pub fn scratch(&self, what: &str) -> PathBuf {
         self.run.join(format!("{what}.{}", std::process::id()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("concordd-paths-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn android_ca_dirs_are_the_system_stores() {
+        assert_eq!(ANDROID_CA_DIRS, ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"]);
+    }
+
+    #[test]
+    fn ca_dir_env_joins_the_existing_dirs_in_order() {
+        let a = tmp("ca-a");
+        let b = tmp("ca-b");
+        let gone = a.join("missing");
+        let v = ca_dir_env(&[&a, &gone, &b]).unwrap();
+        assert_eq!(v, OsString::from(format!("{}:{}", a.display(), b.display())));
+        assert_eq!(ca_dir_env(&[&b]).unwrap(), b.clone().into_os_string());
+        assert_eq!(ca_dir_env(&[&gone]), None);
+        assert_eq!(ca_dir_env::<&Path>(&[]), None);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn the_core_gets_ssl_cert_dir() {
+        let d = tmp("core-ca");
+        let lay = Layout::at(d.join("mod"), |_, v| PathBuf::from(v));
+        let env_of = |c: &Command| {
+            c.get_envs().find(|(k, _)| *k == OsStr::new("SSL_CERT_DIR")).and_then(|(_, v)| v.map(OsStr::to_os_string))
+        };
+        let c = lay.core_cmd_with("", &[&d]);
+        assert_eq!(c.get_program(), lay.bin("concord").as_os_str());
+        assert_eq!(env_of(&c), Some(d.clone().into_os_string()));
+        let c = lay.core_cmd_with("/x/gidrun", &[&d]);
+        assert_eq!(c.get_program(), OsStr::new("/x/gidrun"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), [lay.bin("concord").as_os_str()]);
+        assert_eq!(env_of(&c), Some(d.clone().into_os_string()));
+        // no store (a desktop test host): nothing set, the core's own lookup applies
+        assert_eq!(env_of(&lay.core_cmd_with("", &[d.join("missing")])), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

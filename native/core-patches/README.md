@@ -6,6 +6,12 @@ built by `cargo xtask build-core` (static `aarch64-unknown-linux-musl`, no Go: t
 Tailscale library is not built). The patches stay as small as possible; everything the module adds
 lives in this repository (`native/core-ebpf` is copied into the checkout as `kite/core-ebpf`).
 
+The core also embeds a CA bundle (`assets/ca-certificates.crt`, read by `crates/engine/src/trust.rs`): the
+checkout has an empty placeholder that upstream's release workflow fills with curl's bundle; `build-core` puts
+the bundle `tools/core.lock` pins (`ca-bundle=`, `ca-bundle-sha256=`) there after the patches and refuses a
+core that embeds fewer than 100 certificates. On the phone concordd also points the core at Android's CA
+store with `SSL_CERT_DIR` (a musl core does not know it).
+
 Each patch starts with a one-line description, then `git diff` output against the pinned commit.
 
 ## Changing or adding a patch
