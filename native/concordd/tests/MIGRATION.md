@@ -10,6 +10,11 @@
 | `schema_6_keeps_what_it_does_not_rename` 中 `DNS_HIJACK` 原样保留 | `schema_6_dns_hijack_becomes_dns_mode` | DNS_HIJACK 已定案改名为 EBPF_LOCAL_DNS_MODE / EBPF_SHARED_DNS_MODE（1 → hijack，其他 → off） |
 | `bypass_cn_setting_is_a_switch`、`schema_6_direct_cn_becomes_bypass_cn`、`schema_5_keeps_the_direct_cn_value` 中的 `EBPF_BYPASS_CN` | 同名用例 | 拆为 EBPF_LOCAL_BYPASS_CN / EBPF_SHARED_BYPASS_CN，两键都断言 |
 | `sing_box_fields_have_keys_with_their_defaults` 的 sing-box 默认（cgroup / packet_rewrite / 空 network / 通配展开接口） | 同名用例 + `fresh_install_is_netproxy_android_json` | 新装默认改为 NetProxy android.json |
+| `tests/settings.rs` settings.def lint 正则 | 同处 | 新增类型 ints / ifnames / networks / marks / cidrs / ports / portranges / macs |
+| `tests/settings.rs` 旧装缺 `DNS_HIJACK` 补 1（r5） | 同处 | 改断言 `EBPF_LOCAL_DNS_MODE` / `EBPF_SHARED_DNS_MODE="hijack"`，且无 `DNS_HIJACK=` 行 |
+| `tests/settings.rs` `EBPF_DIRECT_CN` 默认 / 4→5 三档保留 / 3→4 补键 | 同处 | 改断言 `EBPF_LOCAL_BYPASS_CN` / `EBPF_SHARED_BYPASS_CN`（新装默认 1；旧值 1、2 → 1，其他 → 0），旧行消失；"2 = loose" 注释用例随旧键退役 |
+| `tests/settings.rs` `WIFI_DIRECT_SSIDS` 默认空 / 用户值保留 | 同处 | 改断言 `WIFI_BLACKLIST`（原样搬入）、非空时 `WIFI_POLICY_ENABLED=1`，新装 `WIFI_POLICY_ENABLED=0` |
+| `tests/settings.rs` `EBPF_LOCAL_PLANE` 默认 tc / 用户 cgroup 保留 | 同处 | 改断言 `EBPF_LOCAL_DATA_PLANE`（tc → socket_assign，cgroup 保留），单行、旧行消失 |
 
 ## 安装脚本
 
