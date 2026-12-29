@@ -26,3 +26,19 @@
 | 原行为 | 新位置 | 说明 |
 |---|---|---|
 | r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | `customize.sh`（升级安装且 BOOTMODE=true 时一次删除，命令失败忽略，不加规则） | 用户 2026-12-30 确认（Q9）。尚无自动化用例：`tests/entries.sh` 的 customize.sh 用例待补（需 iptables 桩记录 -S / -D / -F / -X） |
+
+## 按原则 2 删除的功能（NetProxy 没有；用户 2026-12-30 定案第 5 项）
+
+键在 `settings.def` 改为 `@retired KEY | 原因`（docs/settings-schema-6.md §1），迁移保留用户行与值、每键一行 `INFO: <KEY> 已不再使用（原因）`；新增用例 `src/settings.rs::retired_keys_logged_kept_and_ignored`。
+
+| 删除的用例 | 删除原因 |
+|---|---|
+| `tests/gen.rs` `nodes-sanitize`（含"provider file cleaned"断言）、`full-sanitize`、`full-sanitize-off` 及其 golden（`tests/gen/golden/*sanitize*.{yaml,err,skipped}`、fixture `sanitize.yaml`） | SKIP_BAD_NODES 删除：gen 不再用一次性核心跳过不能解析的节点（gen.rs `sanitize` / `rejected` / `drop_nodes` 删除），配置原样交给核心校验；NetProxy 没有节点跳过 |
+| `src/gen.rs` `drop_nodes_with_groups` | 同上（`drop_nodes` 只服务于 sanitize） |
+| `tests/gen.rs` `full-health-tune`、`full-health-min-90`、`full-no-tune` 及 golden、fixture `providers.yaml` | HEALTH_TUNE / HEALTH_MIN_INTERVAL / KEEPALIVE_TUNE 删除：gen 不再改写 proxy-groups / proxy-providers 健康检查与 keep-alive；NetProxy 没有 |
+| `tests/gen.rs` 其余用例里的 `g.ini("SKIP_BAD_NODES", "0")` | 键已退役，行为即原 0 |
+| `src/settings.rs` `validation_messages` 中 `HEALTH_MIN_INTERVAL 要在 60 到 86400 秒之间`、`definition_parses` 的可编辑键 `HEALTH_MIN_INTERVAL` | 键已退役 |
+| `tests/daemon.rs` "update via core: through the probe listener (-x, -K)"、"credentials in the -K file"、"token not on the command line"、"direct while the core is stopped" | UPDATE_VIA_CORE 删除：模块更新检查一律直连；NetProxy httpapi/updates.go::latestRelease 直连 GitHub，没有经核心下载 |
+| `src/profile.rs` SUB_TLS_VERIFY=0 的 `--insecure`（无专门用例） | SUB_TLS_VERIFY 删除：订阅下载一律校验证书 |
+
+迁移（非删除）：`tests/api.rs` `settings-interval` 改用 `GEO_UPDATE_HOURS=5`（唯一剩下的可编辑整数键），`settings-crlf` 改用 `GEO_AUTO_UPDATE=0\r`，golden 按 concordd 的回答改写；`tests/api/golden/settings.body`、`settings-after.body` 去掉退役键。`tests/gen/golden/*` 重录（keep-alive-interval / keep-alive-idle / tcp-concurrent 不再写入）。注意：API_SERVER=cgi 对比步（r8-fix29 shell CGI）仍认这些键，`settings*` 用例在该步会多出失败。

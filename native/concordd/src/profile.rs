@@ -436,9 +436,6 @@ fn worker(lay: &Layout, url: &str, kind: Kind, route: Route, deadline: Instant) 
         line("retry", &o.retry.to_string());
         line("kind", if kind == Kind::Profile { "profile" } else { "script" });
         line("max", &(if kind == Kind::Profile { MAX_PROFILE } else { MAX_SCRIPT }).to_string());
-        if ini.get("SUB_TLS_VERIFY") == "0" {
-            line("insecure", "1");
-        }
         if std::env::var_os("CURL_NO_DOH").is_none() {
             for d in fetch::doh_servers(&ini) {
                 line("doh", &d);
@@ -563,9 +560,6 @@ pub fn worker_main() -> i32 {
     let ca = get("ca");
     if !ca.is_empty() {
         base.extend(["--cacert".into(), ca]);
-    }
-    if get("insecure") == "1" {
-        base.push("--insecure".into());
     }
     let hdr = out.join("headers");
     base.extend(["-D".into(), hdr.display().to_string()]);

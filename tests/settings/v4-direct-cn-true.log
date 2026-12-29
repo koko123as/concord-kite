@@ -12,6 +12,12 @@ EBPF_SHARED_BYPASS_CN=0 (from EBPF_DIRECT_CN="0")
 EBPF_TC_PRIORITY=1 (from EBPF_TC_PRIO="1")
 WIFI_POLICY_ENABLED=0 (WIFI_DIRECT_SSIDS unset, its default "")
 WIFI_BLACKLIST= (WIFI_DIRECT_SSIDS unset, its default "")
+INFO: SUB_TLS_VERIFY 已不再使用（已删除：订阅一律校验证书（NetProxy 没有不校验证书的下载方式））
+INFO: HEALTH_TUNE 已不再使用（已删除：不再改写分组与 provider 的健康检查（NetProxy 没有））
+INFO: HEALTH_MIN_INTERVAL 已不再使用（已删除：不再改写健康检查间隔（NetProxy 没有））
+INFO: KEEPALIVE_TUNE 已不再使用（已删除：不再改写 keep-alive / tcp-concurrent（NetProxy 没有））
+INFO: SKIP_BAD_NODES 已不再使用（已删除：核心不能解析的节点不再被跳过，配置原样交给核心校验（NetProxy 没有））
+INFO: UPDATE_VIA_CORE 已不再使用（已删除：模块更新检查直接下载（核心更新已删除，NetProxy 没有经核心更新））
 ROOT_POLICY added
 WIFI_POLICY_MODE added
 WIFI_WHITELIST added

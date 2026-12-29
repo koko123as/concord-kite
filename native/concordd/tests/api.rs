@@ -465,7 +465,7 @@ esac
     );
     for (n, b) in [
         ("settings-hours-big", "GEO_UPDATE_HOURS=169"),
-        ("settings-interval", "HEALTH_MIN_INTERVAL=59"),
+        ("settings-interval", "GEO_UPDATE_HOURS=5"),
         ("settings-app-mode", "APP_MODE=all"),
         ("settings-dns", "DNS_UPSTREAMS=dns.google"),
         ("settings-ua-dollar", "SUB_UA=a$b"),
@@ -578,8 +578,8 @@ esac
     drop(fake);
     rm(t.join("core.running"));
     rm(d.join("run/concord.pid"));
-    a.post(&mut c, "settings-crlf", &q("a=settings"), "KEEPALIVE_TUNE=0\r");
-    c.check(has(&ini, "^KEEPALIVE_TUNE=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
+    a.post(&mut c, "settings-crlf", &q("a=settings"), "GEO_AUTO_UPDATE=0\r");
+    c.check(has(&ini, "^GEO_AUTO_UPDATE=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
 
     // options
     a.post(&mut c, "options-bad-level", &q("a=options"), "LOG_LEVEL=loud");

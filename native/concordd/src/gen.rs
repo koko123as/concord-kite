@@ -16,8 +16,8 @@
 //! gets the profile as JSON and hands JSON back.
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
@@ -91,9 +91,6 @@ pub struct Params {
     pub sniffer: bool,
     pub sub_dns: bool,
     pub no_sub_dns: bool,
-    pub keepalive: bool,
-    pub health_tune: bool,
-    pub health_min: f64,
     pub tproxy_port: f64,
     pub dns_port: f64,
     pub controller_port: f64,
@@ -236,9 +233,7 @@ const DROP: &[&str] = &[
     // the eBPF data plane is the module's (concordd writes it from settings.ini and the apps)
     "ebpf",
 ];
-const KEEPALIVE_DROP: &[&str] = &["keep-alive-interval", "keep-alive-idle", "disable-keep-alive", "tcp-concurrent"];
 const LEVELS: &[&str] = &["silent", "error", "warning", "info", "debug"];
-const TUNED: &[&str] = &["url-test", "fallback", "load-balance", "smart"];
 const BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"];
 
 /// rule-set names referenced by a string ("rule-set:a" or "rule-set:a,b")
@@ -342,39 +337,6 @@ fn num(v: Option<&Value>) -> Option<f64> {
             }
         }
         _ => None,
-    }
-}
-
-/// url-test / fallback / load-balance groups and provider health checks: lazy, interval >= min
-fn tune_health(cfg: &mut Map, min: f64) {
-    if let Some(Value::Arr(gs)) = cfg.get_mut("proxy-groups") {
-        for g in gs.iter_mut() {
-            let Value::Obj(g) = g else { continue };
-            let ty = g.get("type").map(Value::js_string).unwrap_or_else(|| "undefined".into());
-            if !TUNED.contains(&ty.as_str()) {
-                continue;
-            }
-            let iv = num(g.get("interval"));
-            if !g.contains("interval") {
-                g.insert("interval", Value::Num(min));
-            } else if let Some(iv) = iv {
-                if iv > 0.0 && iv < min {
-                    g.insert("interval", Value::Num(min));
-                }
-            }
-            g.insert("lazy", Value::Bool(true));
-        }
-    }
-    if let Some(Value::Obj(pp)) = cfg.get_mut("proxy-providers") {
-        for p in pp.values_mut() {
-            let Some(Value::Obj(hc)) = p.as_obj_mut().and_then(|p| p.get_mut("health-check")) else { continue };
-            if let Some(iv) = num(hc.get("interval")) {
-                if iv > 0.0 && iv < min {
-                    hc.insert("interval", Value::Num(min));
-                }
-            }
-            hc.insert("lazy", Value::Bool(true));
-        }
     }
 }
 
@@ -563,23 +525,14 @@ pub fn build(p: &Params, src: Sources) -> R<(String, crate::cngate::CnState, cra
             out.insert("listeners", Value::Arr(ls));
         }
     }
-    if p.keepalive {
-        out.insert("keep-alive-interval", Value::Num(60.0));
-        out.insert("keep-alive-idle", Value::Num(600.0));
-        out.insert("tcp-concurrent", Value::Bool(false));
-    }
     for (k, v) in b {
-        if DROP.contains(&k.as_str()) || (p.keepalive && KEEPALIVE_DROP.contains(&k.as_str())) {
+        if DROP.contains(&k.as_str()) {
             continue;
         }
         out.insert(k, v);
     }
     out.insert("sniffer", sniffer);
     out.insert("dns", Value::Obj(dns));
-
-    if p.health_tune {
-        tune_health(&mut out, p.health_min);
-    }
 
     // custom rules go first; a rule whose target does not exist in this profile is skipped
     if let Some(rt) = &src.rules {
@@ -618,164 +571,6 @@ pub fn build(p: &Params, src: Sources) -> R<(String, crate::cngate::CnState, cra
         warn("INFO: using the subscription's dns block");
     }
     Ok((text, cn, cnx))
-}
-
-// ------------------------------------------------------------------ sanitize
-
-fn node_name(p: &Value) -> String {
-    match p.get("name") {
-        Some(Value::Null) | None => "?".into(),
-        Some(n) => n.js_string(),
-    }
-}
-
-/// Remove nodes by original index; with `groups` also take their names out of the proxy-groups
-/// (a group left empty gets DIRECT). Returns the removed names in order.
-pub fn drop_nodes(doc: &mut Value, idx: &[usize], groups: bool) -> Vec<String> {
-    let Some(m) = doc.as_obj_mut() else { return Vec::new() };
-    let px = match m.get_mut("proxies") {
-        Some(Value::Arr(a)) => std::mem::take(a),
-        _ => Vec::new(),
-    };
-    let mut gone = Vec::new();
-    let mut keep = Vec::with_capacity(px.len());
-    for (i, p) in px.into_iter().enumerate() {
-        if idx.contains(&i) {
-            gone.push(node_name(&p));
-        } else {
-            keep.push(p);
-        }
-    }
-    m.insert("proxies", Value::Arr(keep));
-    if groups {
-        if let Some(Value::Arr(gs)) = m.get_mut("proxy-groups") {
-            for g in gs.iter_mut() {
-                let Some(Value::Arr(list)) = g.as_obj_mut().and_then(|g| g.get_mut("proxies")) else { continue };
-                let before = list.len();
-                list.retain(|n| !gone.contains(&n.js_string()));
-                if list.is_empty() && before > 0 {
-                    list.push(Value::str("DIRECT"));
-                }
-            }
-        }
-    }
-    gone
-}
-
-fn fnv(s: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("fnv1a64:{h:016x}:{}", s.len())
-}
-
-fn proxies_doc(px: &[Value], drop: &[usize]) -> String {
-    json::pretty_list_doc("proxies", px.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, p)| p))
-}
-
-const SAN_CORE_CFG: &str = "mixed-port: 0
-log-level: info
-ipv6: false
-proxy-providers:
-  v: {type: file, path: ./p.yaml, health-check: {enable: false}}
-proxy-groups:
-  - {name: G, type: select, use: [v], proxies: [DIRECT]}
-rules:
-  - \"MATCH,DIRECT\"
-";
-
-/// One throw-away core run on SD/p.yaml: the index of the node it rejects, if any.
-fn core_rejects(lay: &Layout, sd: &Path) -> Option<usize> {
-    let log = sd.join("log");
-    let f = fs::File::create(&log).ok()?;
-    let mut c = lay.core_cmd("");
-    c.arg("run")
-        .arg("-c")
-        .arg(sd.join("c.yaml"))
-        .arg("-d")
-        .arg(sd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(f.try_clone().ok()?))
-        .stderr(Stdio::from(f));
-    let mut ch = c.spawn().ok()?;
-    let t = Instant::now();
-    loop {
-        let txt = read_text(&log).unwrap_or_default();
-        if txt.contains("started") || txt.contains("ERROR") || t.elapsed() >= Duration::from_secs(6) {
-            break;
-        }
-        if let Ok(Some(_)) = ch.try_wait() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    unsafe { libc::kill(ch.id() as i32, libc::SIGTERM) };
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = ch.kill();
-    let _ = ch.wait();
-    let txt = read_text(&log).unwrap_or_default();
-    let key = "initial proxy provider v error: proxy ";
-    txt.lines().find_map(|l| {
-        let r = &l[l.find(key)? + key.len()..];
-        let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if d.is_empty() || !r[d.len()..].starts_with(" error") {
-            return None;
-        }
-        d.parse().ok()
-    })
-}
-
-/// fix16: drop the nodes the core cannot parse instead of failing the whole profile; the names
-/// are returned (run/skipped.txt). Uses the throw-away core on the top-level proxies.
-pub fn sanitize(lay: &Layout, doc: &mut Value) -> Vec<String> {
-    let drop = match doc.get("proxies") {
-        Some(Value::Arr(a)) if !a.is_empty() => rejected(lay, a),
-        _ => return Vec::new(),
-    };
-    if drop.is_empty() {
-        return Vec::new();
-    }
-    drop_nodes(doc, &drop, true)
-}
-
-/// original indices of the nodes the core rejects (cached by the proxies' content)
-fn rejected(lay: &Layout, px: &[Value]) -> Vec<usize> {
-    let sd = lay.scratch("san");
-    let _ = fs::remove_dir_all(&sd);
-    if fs::create_dir_all(&sd).is_err() {
-        return Vec::new();
-    }
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sd, fs::Permissions::from_mode(0o700));
-    }
-    let all = proxies_doc(px, &[]);
-    let sum = fnv(&all);
-    let cf = lay.sanitize_cache();
-    let mut drop: Vec<usize> = Vec::new();
-    let cached = read_text(&cf).filter(|t| t.lines().next() == Some(sum.as_str()));
-    let ok = fs::write(sd.join("c.yaml"), SAN_CORE_CFG).is_ok() && fs::write(sd.join("p.yaml"), &all).is_ok();
-    if let Some(t) = cached {
-        drop = t.lines().nth(1).unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
-    } else if ok {
-        // indices still in the reduced list, in order: the core reports a position in it
-        let mut left: Vec<usize> = (0..px.len()).collect();
-        for _ in 0..40 {
-            let Some(n) = core_rejects(lay, &sd) else { break };
-            let Some(&o) = left.get(n) else { break };
-            drop.push(o);
-            left.retain(|&x| x != o);
-            if fs::write(sd.join("p.yaml"), proxies_doc(px, &drop)).is_err() {
-                break;
-            }
-        }
-        let line: Vec<String> = drop.iter().map(|d| d.to_string()).collect();
-        let _ = fs::write(&cf, format!("{sum}\n{}\n", line.join(" ")));
-    }
-    let _ = fs::remove_dir_all(&sd);
-    drop
 }
 
 // ------------------------------------------------------------------ override script
@@ -941,42 +736,9 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     }
 
     // nodes mode: the provider file as JSON (the core and the dns step read it fast)
-    let mut sub_doc: Option<Value> = None;
     if mode == "nodes" && nonempty(&sub) {
         if let Ok(v) = load(&sub, "subscription") {
             let _ = write600(&sub, &json::pretty(&v));
-            sub_doc = Some(v);
-        }
-    }
-
-    // fix16: nodes the core cannot parse are dropped (and taken out of the groups)
-    let _ = fs::write(lay.skipped(), "");
-    if setting(&ini, "SKIP_BAD_NODES", "1") == "1" {
-        let target: Option<&mut Value> = match mode {
-            "full" => Some(&mut base_v),
-            "nodes" => sub_doc.as_mut(),
-            _ => None,
-        };
-        if let Some(doc) = target {
-            let names = sanitize(lay, doc);
-            if !names.is_empty() {
-                if mode == "nodes" {
-                    let _ = write600(&sub, &json::pretty(doc));
-                }
-                let mut txt = String::new();
-                for n in &names {
-                    txt.push_str(n);
-                    txt.push('\n');
-                }
-                let _ = fs::write(lay.skipped(), txt);
-                let shown: Vec<&str> = names.iter().filter(|n| !n.is_empty()).take(5).map(String::as_str).collect();
-                let count = names.iter().filter(|n| !n.is_empty()).count();
-                warn(&format!(
-                    "WARN: 已跳过 {count} 个核心不支持的节点：{}{}",
-                    shown.join("、"),
-                    if count > 5 { " 等" } else { "" }
-                ));
-            }
         }
     }
 
@@ -986,7 +748,6 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
     let prof_mode = crate::mode::norm(base_v.get("mode").and_then(Value::as_str).unwrap_or(""));
     let ipv6 = opt_get(lay, "IPV6") == "1" || setting(&ini, "IPV6_TPROXY", "0") == "1";
     let sniff = opt_get(lay, "SNIFFER");
-    let hm = util::digits(&setting(&ini, "HEALTH_MIN_INTERVAL", "1800"));
     let p = Params {
         mode: mode.to_string(),
         log_level: opt_get(lay, "LOG_LEVEL"),
@@ -994,9 +755,6 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
         sniffer: sniff.is_empty() || sniff == "1",
         sub_dns: setting(&ini, "SUB_DNS", "") == "1",
         no_sub_dns: std::env::var("NO_SUB_DNS").as_deref() == Ok("1"),
-        keepalive: setting(&ini, "KEEPALIVE_TUNE", "1") == "1",
-        health_tune: setting(&ini, "HEALTH_TUNE", "1") == "1",
-        health_min: if hm.is_empty() { 1800.0 } else { hm.parse().unwrap_or(1800.0) },
         tproxy_port: num_of(&setting(&ini, "TPROXY_PORT", "7893")),
         dns_port: num_of(&setting(&ini, "DNS_PORT", "1153")),
         // the reading concordd dials the controller with (1-65535, else 9090), findings F1-4
@@ -1787,16 +1545,6 @@ mod tests {
         assert_eq!(routing_mark("010"), (8 | 0x20000) as f64);
         assert_eq!(num(Some(&Value::str(" 30 "))), Some(30.0));
         assert_eq!(num(Some(&Value::str("3s"))), None);
-    }
-
-    #[test]
-    fn drop_nodes_with_groups() {
-        let mut v = yaml::load("proxies: [{name: a}, {name: b}, {x: 1}]\nproxy-groups:\n  - {name: G, proxies: [b]}\n  - {name: H, proxies: [a, b, DIRECT]}\n").unwrap();
-        assert_eq!(drop_nodes(&mut v, &[1, 2], true), vec!["b", "?"]);
-        assert_eq!(
-            json::compact(&v),
-            r#"{"proxies":[{"name":"a"}],"proxy-groups":[{"name":"G","proxies":["DIRECT"]},{"name":"H","proxies":["a","DIRECT"]}]}"#
-        );
     }
 
     #[test]

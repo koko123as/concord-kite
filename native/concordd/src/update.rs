@@ -3,8 +3,7 @@
 //!   module           -> download the newer module zip, check its sha256, install (reboot to apply)
 //!   core [CHANNEL]   -> CHANNEL auto|release|alpha; swap in the newer core, roll back if it does
 //!                       not start
-//! Downloads go through fetch (bin/curl). With UPDATE_VIA_CORE=1 and the core running they go
-//! through the core's loopback listener (PROBE_PORT) instead of directly.
+//! Downloads go through fetch (bin/curl), directly (UPDATE_VIA_CORE is retired).
 //! Test hooks (env): UPDATE_JSON, CORE_REPO, CORE_ASSET_RE (a suffix, "...$"), CONCORD_GITHUB_API,
 //! CHECK_CT / CHECK_MT (check limits).
 use std::fs;
@@ -16,7 +15,6 @@ use crate::corebin;
 use crate::fetch::{self, Opts};
 use crate::json::{self, Map, Value};
 use crate::paths::Layout;
-use crate::settings::Ini;
 use crate::util::{self, kv_get, log, read_text, run_service, Limit};
 
 const DEFAULT_UPDATE_JSON: &str = "https://raw.githubusercontent.com/koko123as/concord-kite/main/update.json";
@@ -77,11 +75,7 @@ impl Drop for Work {
     }
 }
 
-fn via_core(lay: &Layout) -> bool {
-    Ini::load(&lay.settings_ini()).raw("UPDATE_VIA_CORE") == Some("1") && fetch::core_running(lay)
-}
-
-fn opts(lay: &Layout, check: bool) -> Opts {
+fn opts(check: bool) -> Opts {
     let mut o = if check {
         let n = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         Opts {
@@ -100,7 +94,8 @@ fn opts(lay: &Layout, check: bool) -> Opts {
         o.deadline = Some(std::time::Instant::now() + Limit::Download.dur());
         o
     };
-    o.via_core = via_core(lay);
+    // always direct (UPDATE_VIA_CORE retired, docs/settings-schema-6.md §2.4)
+    o.via_core = false;
     o
 }
 
@@ -241,7 +236,7 @@ fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) 
 /// The panel's check: short limits (8 s to connect, 20 s per part, no retry), module and core read
 /// in parallel, each part its result or {error, detail}. Failures go to service.log too.
 pub fn check(lay: &Layout, ch: &str) -> String {
-    let o = opts(lay, true);
+    let o = opts(true);
     // each part at most CHECK_MT + 2 s (and never past the panel's limit, CONCORDD_LIMIT_CHECK)
     let lim = (o.mt + 2).min(Limit::Check.secs());
     let mut o = o;
@@ -309,7 +304,7 @@ fn fetch_hex(f: &Path) -> Option<String> {
 
 /// Download the newer module, check it, install it with the root manager's own installer.
 pub fn module(lay: &Layout) -> Result<String, String> {
-    let o = opts(lay, false);
+    let o = opts(false);
     let w = Work::new(lay, "module");
     let m = module_info(lay, &w, &o).map_err(|e| format!("读取 update.json 失败：{e}"))?;
     if !m.available {
@@ -369,7 +364,7 @@ fn core_status_running(lay: &Layout) -> bool {
 /// Swap in the newer core; a core that does not start is rolled back. `locked`: the caller holds
 /// the state lock (the panel API), so `service restart` does not wait for it.
 pub fn core(lay: &Layout, ch: &str, locked: bool) -> Result<String, String> {
-    let o = opts(lay, false);
+    let o = opts(false);
     let w = Work::new(lay, "core");
     let ci = core_info(lay, ch, &w, &o).map_err(|e| format!("读取核心 Release 失败：{e}"))?;
     if ci.url.is_empty() {

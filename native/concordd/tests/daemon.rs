@@ -766,33 +766,8 @@ fn daemon() {
         format!("exitip refused: {code} {body}"),
     );
     c.has(&slog, "exitip: ", "exitip failure logged");
-    // UPDATE_VIA_CORE=1 with the core running: the update requests go to the probe listener, the
-    // token only in curl's -K config file, never on its command line
-    sed_key(&ini, "UPDATE_VIA_CORE", "1");
-    write(&cc, "");
-    let (code, _) = m.api("GET", "a=update&op=check");
-    c.check(
-        code == "200" && file_grep(&cc, &format!("-x http://127.0.0.1:{pp} -K ")),
-        "update via core: through the probe listener (-x, -K)",
-        format!("update via core: {code} {}", read(&cc)),
-    );
-    c.check(
-        file_grep(&cc, "proxy-user = \"probe:tok\""),
-        "update via core: credentials in the -K file",
-        format!("no proxy-user in -K file: {}", read(&cc)),
-    );
-    let on_cmdline = read(&cc).lines().any(|l| l.starts_with("curl ") && l.contains("probe:tok"));
-    c.check(!on_cmdline, "update via core: token not on the command line", "token on curl's command line");
     m.b(&["ctl", "core-stop"]);
     rm(d.join("run/concord.pid"));
-    write(&cc, "");
-    let (code, _) = m.api("GET", "a=update&op=check");
-    c.check(
-        code == "200" && !file_grep(&cc, " -x "),
-        "update via core: direct while the core is stopped",
-        format!("via core while stopped: {}", read(&cc)),
-    );
-    sed_key(&ini, "UPDATE_VIA_CORE", "0");
 
     m.b(&["web", "stop"]);
     c.done();

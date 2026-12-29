@@ -109,37 +109,16 @@ FAIL_MODE=open
 WATCHDOG_MAX=5
 
 # ---- r8-fix14 subscriptions ----
-# 1 = https subscriptions are downloaded only with certificate checks (through a throw-away core);
-# 0 = also allow busybox wget, which does NOT verify certificates (old behaviour)
-SUB_TLS_VERIFY=1
-
 # 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)
 SUB_AUTO_UPDATE=1
 
 SUB_CHECK_MINUTES=10
-
-# ---- r8-fix15 battery ----
-# 1 = url-test/fallback/load-balance groups and provider health checks get lazy: true and
-#     an interval of at least HEALTH_MIN_INTERVAL seconds (0 in the profile still means off)
-HEALTH_TUNE=1
-
-HEALTH_MIN_INTERVAL=1800
-
-# 1 = keep-alive-interval 60 / keep-alive-idle 600 / tcp-concurrent false (fewer radio wake-ups)
-KEEPALIVE_TUNE=1
-
-# 1 = drop nodes the core cannot parse (and take them out of groups) instead of rejecting the profile
-SKIP_BAD_NODES=1
 
 # ---- r8-fix17 ----
 # 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
 GEO_AUTO_UPDATE=1
 
 GEO_UPDATE_HOURS=24
-
-# 1 = the module / core update check and upgrades go through the core (its loopback HTTP listener on
-# PROBE_PORT, routed by the rules like any app) while it runs; 0 = directly (DoH, as the core's gid)
-UPDATE_VIA_CORE=0
 
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP=10

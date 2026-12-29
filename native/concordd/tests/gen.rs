@@ -199,25 +199,16 @@ fn gen() {
     // ---- nodes mode
     g.setup();
     g.profile("pa", "nodes", Some("nodes.yaml"));
-    g.ini("SKIP_BAD_NODES", "0");
     g.case(&mut c, "nodes-basic", 0);
-    g.setup();
-    g.profile("pa", "nodes", Some("nodes.yaml"));
-    g.case(&mut c, "nodes-sanitize", 0); // bogus node dropped from the provider file
-    if only.is_empty() {
-        c.not(&g.d.join("run/providers/sub.yaml"), "dummy-bad", "nodes-sanitize: provider file cleaned");
-    }
     g.setup();
     g.profile("pa", "nodes", None);
     g.case(&mut c, "nodes-not-downloaded", 0);
     g.setup();
     g.profile("pa", "nodes", Some("nodes.yaml"));
-    g.ini("SKIP_BAD_NODES", "0");
     g.ini("SUB_DNS", "1");
     g.case(&mut c, "nodes-sub-dns", 0); // provider's own dns block
     g.setup();
     g.profile("pa", "nodes", Some("nodes.yaml"));
-    g.ini("SKIP_BAD_NODES", "0");
     g.fx("rules.txt", "profiles/pa/rules");
     g.case(&mut c, "nodes-rules", 0);
 
@@ -250,11 +241,6 @@ fn gen() {
     full(&mut g, "full.yaml");
     g.fx("rules.txt", "profiles/pf/rules");
     g.case(&mut c, "full-custom-rules", 0);
-    full(&mut g, "sanitize.yaml");
-    g.case(&mut c, "full-sanitize", 0);
-    full(&mut g, "sanitize.yaml");
-    g.ini("SKIP_BAD_NODES", "0");
-    g.case(&mut c, "full-sanitize-off", 0);
     full(&mut g, "full.yaml");
     g.opt("IPV6", "1");
     g.case(&mut c, "full-ipv6-option", 0);
@@ -279,15 +265,6 @@ fn gen() {
         .collect();
     write(&cfg, txt);
     g.case(&mut c, "full-log-level-invalid", 0);
-    full(&mut g, "providers.yaml");
-    g.case(&mut c, "full-health-tune", 0);
-    full(&mut g, "providers.yaml");
-    g.ini("HEALTH_MIN_INTERVAL", "90");
-    g.case(&mut c, "full-health-min-90", 0);
-    full(&mut g, "full.yaml");
-    g.ini("HEALTH_TUNE", "0");
-    g.ini("KEEPALIVE_TUNE", "0");
-    g.case(&mut c, "full-no-tune", 0);
     full(&mut g, "anchors.yaml");
     g.case(&mut c, "full-anchors", 0);
     full(&mut g, "bom-crlf.yaml");

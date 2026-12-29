@@ -61,6 +61,9 @@ pub struct Def {
     pub keys: Vec<Key>,
     /// keys that are reported with a fixed value and never written (DATAPLANE)
     pub virtuals: Vec<(String, String)>,
+    /// `@retired KEY | 原因` (docs/settings-schema-6.md §1, §2.4): no longer in the definition;
+    /// migration keeps the user's line and value, logs one INFO line, concordd ignores the key
+    pub retired: Vec<(String, String)>,
 }
 
 fn unquote(v: &str) -> String {
@@ -71,7 +74,7 @@ fn unquote(v: &str) -> String {
 
 impl Def {
     pub fn parse(text: &str) -> Def {
-        let mut d = Def { schema: 0, keys: Vec::new(), virtuals: Vec::new() };
+        let mut d = Def { schema: 0, keys: Vec::new(), virtuals: Vec::new(), retired: Vec::new() };
         for line in text.lines() {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -85,6 +88,10 @@ impl Def {
                 if let (Some(k), Some(v)) = (w.next(), w.next()) {
                     d.virtuals.push((k.to_string(), v.to_string()));
                 }
+                continue;
+            }
+            if let Some((k, why)) = retired_line(line) {
+                d.retired.push((k.to_string(), why.to_string()));
                 continue;
             }
             if line.starts_with('@') {
@@ -768,6 +775,13 @@ fn step_6(text: &mut String, log: &mut Vec<String>) -> Vec<(String, String)> {
     set
 }
 
+/// `@retired KEY | 原因` -> (KEY, 原因)
+fn retired_line(line: &str) -> Option<(&str, &str)> {
+    let r = line.strip_prefix("@retired ")?;
+    let (k, why) = r.split_once(" | ").unwrap_or((r, ""));
+    Some((k.trim(), why.trim()))
+}
+
 /// `settings migrate FILE`: bring an installed settings.ini to the current schema (the steps newer
 /// than its SETTINGS_SCHEMA, then the keys it lacks with the comments above them in the
 /// definition); a value the user set is never touched. One log line per change.
@@ -794,6 +808,14 @@ pub fn migrate_text(def: &str, text: &str) -> (String, Vec<String>) {
             _ => {}
         }
         s += 1;
+    }
+    // retired keys (docs/settings-schema-6.md §1): the line and its value stay, one INFO line each
+    if c < 6 && n >= 6 {
+        for (k, why) in def.lines().filter_map(retired_line) {
+            if has_key(&t, k) {
+                log.push(format!("INFO: {k} 已不再使用（{why}）"));
+            }
+        }
     }
     // keys the file lacks, each with the comment lines right above it in the definition
     let have: std::collections::HashSet<String> = t
@@ -938,7 +960,6 @@ mod tests {
             "EBPF_SHARED_INTERFACE",
             "SUB_UA",
             "GEO_UPDATE_HOURS",
-            "HEALTH_MIN_INTERVAL",
             "EBPF_LOCAL_IPV6",
             "EBPF_SHARED_IPV6",
         ] {
@@ -1132,12 +1153,30 @@ mod tests {
     }
 
     #[test]
+    fn retired_keys_logged_kept_and_ignored() {
+        // docs/settings-schema-6.md §1: @retired keys are not in the definition; migration keeps the
+        // user's line and value and logs one INFO line each
+        let d = Def::get();
+        for k in ["SUB_TLS_VERIFY", "HEALTH_TUNE", "HEALTH_MIN_INTERVAL", "KEEPALIVE_TUNE", "SKIP_BAD_NODES", "UPDATE_VIA_CORE"] {
+            assert!(d.key(k).is_none(), "{k} still defined");
+            assert!(d.retired.iter().any(|(r, why)| r == k && !why.is_empty()), "{k} not @retired");
+        }
+        let (t, log) = migrate_text(DEF, "SETTINGS_SCHEMA=5\nKEEPALIVE_TUNE=0\nHEALTH_TUNE=1\n");
+        assert!(t.contains("\nKEEPALIVE_TUNE=0\n") && t.contains("\nHEALTH_TUNE=1\n"), "{t}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: KEEPALIVE_TUNE 已不再使用（已删除")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("INFO: HEALTH_TUNE 已不再使用")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("SKIP_BAD_NODES")), "absent key: no INFO {log:?}");
+        // already schema 6: nothing logged again
+        let (_, log) = migrate_text(DEF, &t);
+        assert!(!log.iter().any(|l| l.contains("已不再使用")), "{log:?}");
+    }
+
+    #[test]
     fn validation_messages() {
         let d = Def::get();
         let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
         assert_eq!(v("AUTO_START", "2").unwrap_err(), "AUTO_START 只能是 0 或 1");
         assert_eq!(v("GEO_UPDATE_HOURS", "5").unwrap_err(), "GEO_UPDATE_HOURS 要在 6 到 168 小时之间");
-        assert_eq!(v("HEALTH_MIN_INTERVAL", "59").unwrap_err(), "HEALTH_MIN_INTERVAL 要在 60 到 86400 秒之间");
         assert_eq!(v("GEO_UPDATE_HOURS", "x").unwrap_err(), "GEO_UPDATE_HOURS 只能是数字");
         assert_eq!(v("APP_MODE", "all").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
         assert_eq!(v("DNS_UPSTREAMS", "dns.google").unwrap_err(), "DNS_UPSTREAMS 只能填 IPv4 地址");

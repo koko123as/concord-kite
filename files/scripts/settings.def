@@ -20,6 +20,14 @@
 #!          from has it, so the core reloads its data plane) upd (re-plan auto updates)
 #!          restart (restart; no key has it since schema 6)
 @schema 6
+#! retired keys (docs/settings-schema-6.md §1): NetProxy has no such feature (brief 二.2), so it was
+#! deleted; an installed line keeps its value, migration logs one INFO line, concordd ignores it
+@retired SUB_TLS_VERIFY | 已删除：订阅一律校验证书（NetProxy 没有不校验证书的下载方式）
+@retired HEALTH_TUNE | 已删除：不再改写分组与 provider 的健康检查（NetProxy 没有）
+@retired HEALTH_MIN_INTERVAL | 已删除：不再改写健康检查间隔（NetProxy 没有）
+@retired KEEPALIVE_TUNE | 已删除：不再改写 keep-alive / tcp-concurrent（NetProxy 没有）
+@retired SKIP_BAD_NODES | 已删除：核心不能解析的节点不再被跳过，配置原样交给核心校验（NetProxy 没有）
+@retired UPDATE_VIA_CORE | 已删除：模块更新检查直接下载（核心更新已删除，NetProxy 没有经核心更新）
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
@@ -125,31 +133,14 @@ FAIL_MODE | enum:open/closed | - | open
 WATCHDOG_MAX | int:1:100 | - | 5
 
 # ---- r8-fix14 subscriptions ----
-# 1 = https subscriptions are downloaded only with certificate checks (through a throw-away core);
-# 0 = also allow busybox wget, which does NOT verify certificates (old behaviour)
-SUB_TLS_VERIFY | bool | edit | 1
 # 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)
 SUB_AUTO_UPDATE | bool | edit,upd | 1
 SUB_CHECK_MINUTES | int:1:1440 | - | 10
-
-# ---- r8-fix15 battery ----
-# 1 = url-test/fallback/load-balance groups and provider health checks get lazy: true and
-#     an interval of at least HEALTH_MIN_INTERVAL seconds (0 in the profile still means off)
-HEALTH_TUNE | bool | edit,regen | 1
-HEALTH_MIN_INTERVAL | int:60:86400:秒 | edit,regen | 1800
-# 1 = keep-alive-interval 60 / keep-alive-idle 600 / tcp-concurrent false (fewer radio wake-ups)
-KEEPALIVE_TUNE | bool | edit,regen | 1
-
-# 1 = drop nodes the core cannot parse (and take them out of groups) instead of rejecting the profile
-SKIP_BAD_NODES | bool | edit,regen | 1
 
 # ---- r8-fix17 ----
 # 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
 GEO_AUTO_UPDATE | bool | edit,upd | 1
 GEO_UPDATE_HOURS | int:6:168:小时 | edit,upd | 24
-# 1 = the module / core update check and upgrades go through the core (its loopback HTTP listener on
-# PROBE_PORT, routed by the rules like any app) while it runs; 0 = directly (DoH, as the core's gid)
-UPDATE_VIA_CORE | bool | edit | 0
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP | int:1:100 | - | 10
 

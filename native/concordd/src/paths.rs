@@ -134,13 +134,6 @@ impl Layout {
     pub fn sub_provider(&self) -> PathBuf {
         self.run.join("providers").join("sub.yaml")
     }
-    /// run/skipped.txt: nodes the core could not parse, dropped by the generator
-    pub fn skipped(&self) -> PathBuf {
-        self.run.join("skipped.txt")
-    }
-    pub fn sanitize_cache(&self) -> PathBuf {
-        self.run.join("sanitize.cache")
-    }
     /// private scratch directory for one job: run/<what>.<pid>
     pub fn scratch(&self, what: &str) -> PathBuf {
         self.run.join(format!("{what}.{}", std::process::id()))
