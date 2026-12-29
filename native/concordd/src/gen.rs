@@ -551,9 +551,17 @@ pub fn build(p: &Params, src: Sources) -> R<(String, crate::cngate::CnState, cra
         l.insert("users", Value::Arr(vec![Value::Obj(user)]));
         out.insert("listeners", Value::Arr(vec![Value::Obj(l)]));
     }
-    // the core runs the eBPF data plane from this section (docs/ebpf-config.md)
-    if p.ebpf != Value::Null {
-        out.insert("ebpf", p.ebpf.clone());
+    // the eBPF data plane is the `kite-ebpf` listener (docs/ebpf-config.md §2, §12); no top-level
+    // `ebpf:` any more, and a profile's own listeners (its `type: ebpf` too) were dropped above
+    if let Value::Obj(m) = &p.ebpf {
+        if matches!(m.get("type"), Some(Value::Str(t)) if t == "ebpf") {
+            let mut ls = match out.get("listeners") {
+                Some(Value::Arr(a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            ls.push(p.ebpf.clone());
+            out.insert("listeners", Value::Arr(ls));
+        }
     }
     if p.keepalive {
         out.insert("keep-alive-interval", Value::Num(60.0));
@@ -1119,9 +1127,256 @@ pub fn main(lay: &Layout, args: &[String]) -> i32 {
     }
 }
 
+
+/// One eBPF path's saved preferences (settings.ini EBPF_LOCAL_* / EBPF_SHARED_*, docs/ebpf-config.md §12)
+#[derive(Clone, Debug, Default)]
+pub struct EbPath {
+    pub enabled: bool,
+    pub data_plane: String,
+    pub dns_mode: String,
+    pub ipv6: bool,
+    pub bypass_private: bool,
+    pub bypass_cn: bool,
+    pub bypass_rule_set: Vec<String>,
+    pub interface: Vec<String>,
+}
+
+/// Inputs of the `kite-ebpf` listener projection (§12.1-12.3)
+#[derive(Clone, Debug, Default)]
+pub struct EbSpec {
+    pub network: Vec<String>,
+    pub udp_timeout: f64,
+    pub tc_priority: f64,
+    pub routing_mark: u64,
+    pub local: EbPath,
+    pub shared: EbPath,
+    /// APP_MODE=proxy (NetProxy whitelist)
+    pub whitelist: bool,
+    /// BYPASS_PACKAGES / PROXY_PACKAGES resolved to uids at start / reload (apps.rs::pkg_uids)
+    pub uids: Vec<u32>,
+    pub include_android_user: Vec<u32>,
+    /// ROOT_POLICY: default / include / exclude
+    pub root_policy: String,
+    /// actual mode is direct: enabled paths project dns-mode off
+    pub direct: bool,
+}
+
+fn strs(v: &[String]) -> Value {
+    Value::Arr(v.iter().map(|s| Value::str(s.clone())).collect())
+}
+
+fn uid_list(v: &[u32]) -> Value {
+    Value::Arr(v.iter().map(|u| Value::Num(f64::from(*u))).collect())
+}
+
+fn eb_path(p: &EbPath, direct: bool) -> (Map, bool) {
+    let mut m = Map::new();
+    if !p.enabled {
+        // a disabled path keeps its preferences in settings.ini; runtime writes only this
+        m.insert("enabled", Value::Bool(false));
+        return (m, false);
+    }
+    let dns = if direct { "off".to_string() } else { p.dns_mode.clone() };
+    m.insert("enabled", Value::Bool(true));
+    let dp = if p.data_plane.is_empty() { "socket_assign" } else { p.data_plane.as_str() };
+    m.insert("data-plane", Value::str(dp));
+    m.insert("dns-mode", Value::str(dns.clone()));
+    m.insert("ipv6", Value::Bool(p.ipv6));
+    m.insert("bypass-private-address", Value::Bool(p.bypass_private));
+    if !p.interface.is_empty() {
+        m.insert("interface", strs(&p.interface));
+    }
+    let mut rs = vec!["kite-bypass".to_string()];
+    if p.bypass_cn {
+        rs.push("kite-cn".into());
+    }
+    rs.extend(p.bypass_rule_set.iter().filter(|r| !rs.contains(r)).cloned().collect::<Vec<_>>());
+    m.insert("bypass-rule-set", strs(&rs));
+    (m, dns != "off")
+}
+
+/// `listeners[]` entry `type: ebpf`, `name: kite-ebpf` (docs/ebpf-config.md §12; NetProxy
+/// internal/inbound/runtime.go::BuildWithResolver, filters.go::applyRootPolicy, config.go::validateRootUsers)
+pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
+    let mut l = Map::new();
+    l.insert("name", Value::str("kite-ebpf"));
+    l.insert("type", Value::str("ebpf"));
+    l.insert("network", strs(&s.network));
+    l.insert("udp-timeout", Value::Num(s.udp_timeout));
+    l.insert("tc-priority", Value::Num(s.tc_priority));
+    let (mut local, ldns) = eb_path(&s.local, s.direct);
+    let (shared, sdns) = eb_path(&s.shared, s.direct);
+    if s.local.enabled {
+        let mut bm = Map::new();
+        bm.insert("mark", Value::Num(s.routing_mark as f64));
+        bm.insert("mask", Value::Num(s.routing_mark as f64));
+        local.insert("bypass-mark", Value::Arr(vec![Value::Obj(bm)]));
+        let app_filter = s.whitelist || !s.uids.is_empty();
+        if !s.include_android_user.is_empty() && app_filter {
+            return Err("include-android-user cannot be combined with per-app lists".into());
+        }
+        let mut inc: Vec<u32> = Vec::new();
+        let mut exc: Vec<u32> = Vec::new();
+        let mut exc_range: Vec<String> = Vec::new();
+        if s.whitelist {
+            inc = s.uids.clone();
+            if inc.is_empty() {
+                exc_range.push("0:4294967294".into());
+            }
+        } else {
+            exc = s.uids.clone();
+        }
+        match s.root_policy.as_str() {
+            "exclude" => {
+                if !exc.contains(&0) {
+                    exc.push(0)
+                }
+            }
+            "include" => {
+                if !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
+                    return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
+                }
+                if (!inc.is_empty() || s.whitelist) && !inc.contains(&0) {
+                    inc.push(0);
+                }
+                exc.retain(|u| *u != 0);
+                for r in exc_range.iter_mut() {
+                    if let Some(rest) = r.strip_prefix("0:") {
+                        *r = format!("1:{rest}");
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !s.include_android_user.is_empty() {
+            local.insert("include-android-user", uid_list(&s.include_android_user));
+        }
+        if !inc.is_empty() {
+            local.insert("include-uid", uid_list(&inc));
+        }
+        if !exc.is_empty() {
+            local.insert("exclude-uid", uid_list(&exc));
+        }
+        if !exc_range.is_empty() {
+            local.insert("exclude-uid-range", strs(&exc_range));
+        }
+    }
+    if ldns || sdns {
+        l.insert("dns-hijack", Value::Arr(vec![Value::str("any:53")]));
+    }
+    l.insert("local", Value::Obj(local));
+    l.insert("shared", Value::Obj(shared));
+    Ok(Value::Obj(l))
+}
+
+/// `rule-providers` kite-bypass (DNS_UPSTREAMS + reserved ranges) and kite-cn, as ipcidr text files
+pub fn kite_providers(dns_upstreams: &[String]) -> (Value, String) {
+    let mut rp = Map::new();
+    for n in ["kite-bypass", "kite-cn"] {
+        let mut m = Map::new();
+        m.insert("type", Value::str("file"));
+        m.insert("behavior", Value::str("ipcidr"));
+        m.insert("format", Value::str("text"));
+        m.insert("path", Value::str(format!("./providers/{n}.txt")));
+        rp.insert(n, Value::Obj(m));
+    }
+    const RESERVED: &[&str] = &[
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+        "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+    ];
+    let mut body: Vec<String> = Vec::new();
+    for u in dns_upstreams {
+        let h = u.trim().trim_start_matches("udp://").trim_start_matches("tcp://");
+        let h = h.split(':').next().unwrap_or("");
+        if h.parse::<std::net::IpAddr>().is_ok() {
+            body.push(if h.contains(':') { format!("{h}/128") } else { format!("{h}/32") });
+        }
+    }
+    body.extend(RESERVED.iter().map(|s| s.to_string()));
+    (Value::Obj(rp), body.join("\n") + "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec() -> EbSpec {
+        EbSpec {
+            network: vec!["tcp".into(), "udp".into()],
+            udp_timeout: 300.0,
+            tc_priority: 1.0,
+            routing_mark: 0x2000000,
+            local: EbPath { enabled: true, data_plane: "socket_assign".into(), dns_mode: "respect_policy".into(), ipv6: true, bypass_private: true, bypass_cn: true, ..Default::default() },
+            shared: EbPath { enabled: false, dns_mode: "hijack".into(), interface: vec!["wlan2".into()], ..Default::default() },
+            root_policy: "default".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gen_ebpf_listener_defaults() {
+        let v = json::compact(&ebpf_listener(&spec()).unwrap());
+        assert!(v.contains(r#""name":"kite-ebpf","type":"ebpf""#), "{v}");
+        assert!(v.contains(r#""shared":{"enabled":false}"#), "{v}");
+        assert!(v.contains(r#""data-plane":"socket_assign""#), "{v}");
+        assert!(v.contains(r#""bypass-rule-set":["kite-bypass","kite-cn"]"#), "{v}");
+        assert!(v.contains(r#""dns-hijack":["any:53"]"#), "{v}");
+    }
+
+    #[test]
+    fn gen_direct_projects_dns_off() {
+        let mut s = spec();
+        s.direct = true;
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""dns-mode":"off""#) && !v.contains("dns-hijack"), "{v}");
+    }
+
+    #[test]
+    fn gen_empty_whitelist_takes_nothing() {
+        let mut s = spec();
+        s.whitelist = true;
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""exclude-uid-range":["0:4294967294"]"#) && !v.contains("include-uid"), "{v}");
+    }
+
+    #[test]
+    fn gen_root_policy() {
+        // include + empty whitelist: only Root
+        let mut s = spec();
+        s.whitelist = true;
+        s.root_policy = "include".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""include-uid":[0]"#) && v.contains(r#""exclude-uid-range":["1:4294967294"]"#), "{v}");
+        // include + blacklist: 0 leaves exclude-uid, include stays empty
+        let mut s = spec();
+        s.uids = vec![0, 10123];
+        s.root_policy = "include".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""exclude-uid":[10123]"#) && !v.contains("include-uid"), "{v}");
+        // exclude
+        let mut s = spec();
+        s.root_policy = "exclude".into();
+        let v = json::compact(&ebpf_listener(&s).unwrap());
+        assert!(v.contains(r#""exclude-uid":[0]"#), "{v}");
+        // include with include-android-user lacking 0
+        let mut s = spec();
+        s.root_policy = "include".into();
+        s.include_android_user = vec![10];
+        assert!(ebpf_listener(&s).unwrap_err().contains("Android 用户 0"));
+        // include-android-user mixed with per-app lists
+        let mut s = spec();
+        s.uids = vec![10123];
+        s.include_android_user = vec![0];
+        assert!(ebpf_listener(&s).is_err());
+    }
+
+    #[test]
+    fn gen_kite_providers() {
+        let (rp, body) = kite_providers(&["223.5.5.5".into(), "udp://1.1.1.1:53".into(), "dns.google".into()]);
+        let v = json::compact(&rp);
+        assert!(v.contains("kite-bypass") && v.contains("kite-cn"), "{v}");
+        assert!(body.starts_with("223.5.5.5/32\n1.1.1.1/32\n") && body.contains("10.0.0.0/8"), "{body}");
+    }
 
     #[test]
     fn rule_set_refs_and_drop() {
