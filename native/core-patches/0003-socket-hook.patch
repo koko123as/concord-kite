@@ -243,24 +243,32 @@ index 6e4dbc3..34da025 100644
                  host: BindHost::Ip(Ipv4Addr::LOCALHOST.into()),
                  port: 0,
 diff --git a/crates/inbound/src/listeners.rs b/crates/inbound/src/listeners.rs
-index 367f72c..ce9c362 100644
+index 367f72c..a92782d 100644
 --- a/crates/inbound/src/listeners.rs
 +++ b/crates/inbound/src/listeners.rs
-@@ -51,6 +51,8 @@ struct Port {
+@@ -4,6 +4,7 @@ use std::net::SocketAddr;
+ use std::sync::Arc;
+ 
+ use concord_common::addr::unmap_socket;
++use concord_common::ext::Registered;
+ use concord_common::quota::{OwnedQuotaGuard, Quota};
+ use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpServe};
+ use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
+@@ -51,6 +52,8 @@ struct Port {
      endpoint: Option<RunningUdpEndpoint>,
      handles: Vec<JoinHandle<()>>,
      released: Option<oneshot::Receiver<()>>,
 +    // The listening sockets' registrations with the installed socket hook, dropped last.
-+    _registered: Vec<concord_common::ext::Registered>,
++    _registered: Vec<Registered>,
  }
  
  impl Port {
-@@ -415,17 +417,27 @@ impl ListenerRuntime {
+@@ -415,17 +418,27 @@ impl ListenerRuntime {
          snapshot: &Arc<Snapshot>,
      ) -> io::Result<Port> {
          let PortKey { bind, sockets, .. } = key;
 +        let mut registered = Vec::new();
-+        let mut keep = |(socket, registration)| {
++        let mut keep = |(socket, registration): (tokio::net::TcpListener, Registered)| {
 +            registered.push(registration);
 +            socket
 +        };
@@ -279,19 +287,19 @@ index 367f72c..ce9c362 100644
              _ => None,
 -        };
 +        }
-+        .map(|(socket, registration)| {
++        .map(|(socket, registration): (UdpSocket, Registered)| {
 +            udp_registered.push(registration);
 +            socket
 +        });
          let local = bound_addr(tcp_local, udp.as_ref())?;
          let transparent_udp = (sockets.udp == Udp::Transparent)
              .then(|| bind_udp(local, Some(self.transparent.as_ref()), bind.mark))
-@@ -435,7 +447,12 @@ impl ListenerRuntime {
+@@ -435,7 +448,12 @@ impl ListenerRuntime {
                  bound
                      .inspect_err(|err| tracing::warn!("{} UDP listener failed: {err}", want.label))
                      .ok()
 +            })
-+            .map(|(socket, registration)| {
++            .map(|(socket, registration): (UdpSocket, Registered)| {
 +                udp_registered.push(registration);
 +                socket
              });
@@ -299,7 +307,7 @@ index 367f72c..ce9c362 100644
  
          let live = self.live(want, bind.mark, tasks, snapshot);
          let cancel = tasks.child_token();
-@@ -516,6 +533,7 @@ impl ListenerRuntime {
+@@ -516,6 +534,7 @@ impl ListenerRuntime {
              _cancel: cancel.drop_guard(),
              handles,
              released,
@@ -307,7 +315,7 @@ index 367f72c..ce9c362 100644
          })
      }
  }
-@@ -973,6 +991,7 @@ mod tests {
+@@ -973,6 +992,7 @@ mod tests {
              _cancel: cancel.drop_guard(),
              handles: vec![task],
              released: Some(released),
