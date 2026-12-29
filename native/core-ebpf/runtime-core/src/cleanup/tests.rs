@@ -252,11 +252,11 @@ impl CgroupBackendCloser for Backend {
 
 /// inbound_lifecycle_test.go::installReclaimCgroupBackendState — a substituted decision that
 /// records which backend it was asked about.
-fn substituted(
-    asked: &Mutex<Vec<u32>>,
+fn substituted<'a>(
+    asked: &'a Mutex<Vec<u32>>,
     reclaimed: bool,
     err: Option<&'static str>,
-) -> impl FnOnce(&mut Backend) -> (bool, Option<String>) + '_ {
+) -> impl FnOnce(&mut Backend) -> (bool, Option<String>) + 'a {
     move |b: &mut Backend| {
         asked.lock().unwrap().push(b.id);
         (reclaimed, err.map(str::to_string))

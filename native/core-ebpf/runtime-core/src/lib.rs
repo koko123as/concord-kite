@@ -3,6 +3,7 @@
 //! is testable with fakes. `ownership` (instance slots) binds abstract unix sockets directly, as upstream.
 
 pub mod claim;
+pub mod cleanup;
 pub mod kernel;
 pub mod lifecycle;
 pub mod ownership;

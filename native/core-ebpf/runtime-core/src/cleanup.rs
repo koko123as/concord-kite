@@ -45,14 +45,15 @@ pub fn cause(err: impl AsRef<str>, msg: &str) -> String {
 /// A retryable cleanup kept alive independently of the owner that first attempted it
 /// (registry.go::Entry). Identity is the allocation: the same `Arc` retained twice is one entry.
 pub trait CleanupEntry: Send + Sync {
-    fn close(self: Arc<Self>) -> Result<(), String>;
+    /// registry.go::Entry.Close (named apart from the owners' own `close`).
+    fn close_entry(self: Arc<Self>) -> Result<(), String>;
 }
 
 /// registry.go::New for a plain closure.
 pub struct FnEntry<F: Fn() -> Result<(), String> + Send + Sync>(pub F);
 
 impl<F: Fn() -> Result<(), String> + Send + Sync> CleanupEntry for FnEntry<F> {
-    fn close(self: Arc<Self>) -> Result<(), String> {
+    fn close_entry(self: Arc<Self>) -> Result<(), String> {
         (self.0)()
     }
 }
@@ -102,7 +103,7 @@ impl CleanupRegistry {
     /// callback releases its own entry as part of its owner's normal Close.
     pub fn retry(&self) -> Result<(), String> {
         let snapshot: Vec<Arc<dyn CleanupEntry>> = self.entries.lock().unwrap().clone();
-        let errors = snapshot.into_iter().map(|e| e.close().err());
+        let errors = snapshot.into_iter().map(|e| e.close_entry().err());
         join_errors(errors).map_or(Ok(()), Err)
     }
 
@@ -177,7 +178,7 @@ impl<R: InboundResources + 'static> InboundLifecycle<R> {
 }
 
 impl<R: InboundResources + 'static> CleanupEntry for InboundLifecycle<R> {
-    fn close(self: Arc<Self>) -> Result<(), String> {
+    fn close_entry(self: Arc<Self>) -> Result<(), String> {
         InboundLifecycle::close(&self)
     }
 }
