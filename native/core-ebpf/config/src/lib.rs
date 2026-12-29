@@ -25,6 +25,7 @@ pub mod factory;
 pub mod fakeip_icmp;
 pub mod inbound;
 pub mod kernel_probe;
+pub mod maintenance;
 pub mod options;
 pub mod policy;
 pub mod pre_match;
