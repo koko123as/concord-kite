@@ -9,13 +9,14 @@ use aya::programs::tc::{
     self, NlOptions, SchedClassifierLink, SchedClassifierLinkId, TcAttach, TcAttachType, TcHandle,
 };
 use aya::programs::{Link as _, ProgramError, SchedClassifier};
-use aya::Ebpf;
+use aya::{Ebpf, EbpfLoader};
 use core_ebpf_common::{
     stat, Config, Ipv4Bytes, Ipv6Bytes, ALL_PROGS, DIRECT_FLAGS, DIRECT_MAX, MAP_CONFIG, MAP_DIRECT4, MAP_DIRECT6,
     MAP_LOCAL, MAP_LOCAL6, MAP_STATS, MAP_UID, PROG_DN_ETH, PROG_DN_ETH6, PROG_DN_RAWIP, PROG_DN_RAWIP6,
     PROG_EGRESS_ETH, PROG_EGRESS_ETH_U, PROG_EGRESS_ETH_U6, PROG_EGRESS_RAWIP, PROG_EGRESS_RAWIP_U,
     PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS, PROG_LO_INGRESS6,
 };
+use core_ebpf_common::{CGROUP_PROGS, MAP_SOCK, PROG_EGRESS_ETH_C, PROG_EGRESS_RAWIP_C, SOCK_MAX};
 
 use crate::cidr::{Cidr4, Cidr6};
 use crate::netlink::{Filter, Link, Nl, TC_PARENT_EGRESS, TC_PARENT_INGRESS};
@@ -28,7 +29,9 @@ pub const TC_HANDLE: u32 = 0x4b49;
 /// The programs every run needs: without them nothing is steered (exit 4 when rejected).
 pub const BASE_PROGS: [&str; 3] = [PROG_EGRESS_ETH, PROG_EGRESS_RAWIP, PROG_LO_INGRESS];
 /// Uplink egress programs (any of them may be on an uplink, depending on the features).
-pub const EGRESS_PROGS: [&str; 6] = [
+pub const EGRESS_PROGS: [&str; 8] = [
+    PROG_EGRESS_ETH_C,
+    PROG_EGRESS_RAWIP_C,
     PROG_EGRESS_ETH,
     PROG_EGRESS_RAWIP,
     PROG_EGRESS_ETH_U,
@@ -45,6 +48,9 @@ pub struct Wants {
     pub uid: bool,
     pub v6: bool,
     pub shared: bool,
+    /// `local-plane: cgroup`: the cgroup hooks decide the phone's own sockets, the `_c` uplink
+    /// programs steer what they chose (experimental; no fallback to the tc plane)
+    pub cgroup: bool,
 }
 
 /// Whether a feature's programs are in place: not wanted, loaded (attached as needed), or
@@ -91,11 +97,16 @@ pub struct Choice {
     pub shared: Ready,
     /// hotspot clients' IPv6 (needs the IPv6 feature and the `_6` downstream programs)
     pub shared6: Ready,
+    /// the cgroup plane's programs (hooks + `_c` uplink programs); Failed = the plane cannot run
+    pub cgroup: Ready,
 }
 
 /// Pick programs for `w` from the load results. A feature whose programs were rejected is
 /// switched off on its own; the others go on (IPv6 needs `_u6` + lo6, per-app `_u` or `_u6`).
 pub fn choose(w: Wants, r: &LoadResults) -> Choice {
+    if w.cgroup {
+        return choose_cgroup(w, r);
+    }
     let u6 = all_loaded(r, &[PROG_EGRESS_ETH_U6, PROG_EGRESS_RAWIP_U6, PROG_LO_INGRESS6]);
     let u = all_loaded(r, &[PROG_EGRESS_ETH_U, PROG_EGRESS_RAWIP_U]);
     let v6_ok = w.v6 && u6.is_ok();
@@ -117,6 +128,45 @@ pub fn choose(w: Wants, r: &LoadResults) -> Choice {
         (true, Ok(())) => Ready::Ok,
         (true, Err(e)) => Ready::Failed(e.clone()),
     };
+    with_downstream(w, r, egress_eth, egress_rawip, v6_ok, uid, v6, Ready::Off)
+}
+
+/// `choose` for the cgroup plane: the `_c` uplink programs and the four hooks are required
+/// (`cgroup` Failed otherwise: `Steer::new` refuses to start, no fallback to the tc plane).
+/// Per-app selection is done by the hooks (calling process's uid); IPv6 needs lo6.
+fn choose_cgroup(w: Wants, r: &LoadResults) -> Choice {
+    let c = all_loaded(r, &[PROG_EGRESS_ETH_C, PROG_EGRESS_RAWIP_C]).and_then(|_| all_loaded(r, &CGROUP_PROGS));
+    let lo6 = all_loaded(r, &[PROG_LO_INGRESS6]);
+    let v6_ok = w.v6 && c.is_ok() && lo6.is_ok();
+    let uid = match (w.uid, &c) {
+        (false, _) => Ready::Off,
+        (true, Ok(())) => Ready::Ok,
+        (true, Err(e)) => Ready::Failed(e.clone()),
+    };
+    let v6 = match (w.v6, c.as_ref().and(lo6.as_ref())) {
+        (false, _) => Ready::Off,
+        (true, Ok(())) => Ready::Ok,
+        (true, Err(e)) => Ready::Failed(e.clone()),
+    };
+    let cgroup = match &c {
+        Ok(()) => Ready::Ok,
+        Err(e) => Ready::Failed(e.clone()),
+    };
+    with_downstream(w, r, PROG_EGRESS_ETH_C, PROG_EGRESS_RAWIP_C, v6_ok, uid, v6, cgroup)
+}
+
+/// The rest of a `Choice`: lo and the downstream (hotspot) programs, the same on both planes.
+#[allow(clippy::too_many_arguments)]
+fn with_downstream(
+    w: Wants,
+    r: &LoadResults,
+    egress_eth: &'static str,
+    egress_rawip: &'static str,
+    v6_ok: bool,
+    uid: Ready,
+    v6: Ready,
+    cgroup: Ready,
+) -> Choice {
     let dn4 = all_loaded(r, &[PROG_DN_ETH, PROG_DN_RAWIP]);
     let dn6 = all_loaded(r, &[PROG_DN_ETH6, PROG_DN_RAWIP6]);
     let (dn, shared, shared6) = if !w.shared {
@@ -142,6 +192,7 @@ pub fn choose(w: Wants, r: &LoadResults) -> Choice {
         v6,
         shared,
         shared6,
+        cgroup,
     }
 }
 
@@ -219,6 +270,8 @@ pub struct Steer {
     /// swap releases the old trie (the kernel frees it once no slot and no fd refer to it).
     direct4: Option<Trie4>,
     direct6: Option<Trie6>,
+    /// the cgroup plane's hooks (empty on the tc plane)
+    cg: crate::cgroup::Links,
 }
 
 /// One generation of a direct trie (created standalone, then put into the outer slot).
@@ -337,7 +390,7 @@ pub fn link_id(ifindex: u32, hook: TcAttachType, prio: u16) -> SchedClassifierLi
     id
 }
 
-fn os_err(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
+pub(crate) fn os_err(e: &(dyn std::error::Error + 'static)) -> Option<i32> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
         if let Some(io) = err.downcast_ref::<io::Error>() {
@@ -414,9 +467,22 @@ fn keep_verifier_log(prog: &str, msg: Option<&str>) -> Option<std::path::PathBuf
 /// load (nothing could be steered); a rejected feature program is only recorded, and that
 /// feature stays off (see `choose`). Used by `probe` and `up`.
 pub fn load() -> Result<(Ebpf, LoadResults), Fail> {
-    let mut bpf = Ebpf::load(BPF_OBJ).map_err(|e| fail("loading eBPF object", &e))?;
+    load_with(false)
+}
+
+/// `load` for a plane: the tc plane (`cgroup` false) loads exactly what it always did (the `_c`
+/// programs and the hooks stay unloaded, `KITED_SOCK` gets 1 entry); the cgroup plane also loads
+/// them (their failures are recorded; `choose` turns them into `Choice::cgroup`).
+pub fn load_with(cgroup: bool) -> Result<(Ebpf, LoadResults), Fail> {
+    let mut bpf = EbpfLoader::new()
+        .map_max_entries(MAP_SOCK, if cgroup { SOCK_MAX } else { 1 })
+        .load(BPF_OBJ)
+        .map_err(|e| fail("loading eBPF object", &e))?;
     let mut res = LoadResults::new();
     for name in ALL_PROGS {
+        if !cgroup && (name == PROG_EGRESS_ETH_C || name == PROG_EGRESS_RAWIP_C) {
+            continue;
+        }
         let r = (|| -> Result<(), Fail> {
             let p: &mut SchedClassifier = bpf
                 .program_mut(name)
@@ -439,6 +505,18 @@ pub fn load() -> Result<(Ebpf, LoadResults), Fail> {
                 }
                 res.insert(name, Err(shorten(e.msg(), 300, 600, full.as_deref())));
             }
+        }
+    }
+    if cgroup {
+        for (name, r) in crate::cgroup::load_progs(&mut bpf) {
+            let r = r.map_err(|m| {
+                let full = keep_verifier_log(name, Some(&m));
+                shorten(&m, 300, 600, full.as_deref())
+            });
+            if r.is_ok() {
+                keep_verifier_log(name, None);
+            }
+            res.insert(name, r);
         }
     }
     Ok((bpf, res))
@@ -470,8 +548,13 @@ pub fn detach_by_name(ifindex: u32) -> usize {
 
 impl Steer {
     pub fn new(cfg: Config, bypass: &[Cidr4], bypass6: &[Cidr6], prio: u16, wants: Wants) -> Result<Self, Fail> {
-        let (bpf, res) = load()?;
+        let (bpf, res) = load_with(wants.cgroup)?;
         let choice = choose(wants, &res);
+        if let Ready::Failed(e) = &choice.cgroup {
+            return Err(Fail::Unsupported(format!(
+                "ebpf.local-plane cgroup: its eBPF programs were rejected ({e}); not falling back to tc"
+            )));
+        }
         let mut s = Self {
             bpf,
             choice,
@@ -483,6 +566,7 @@ impl Steer {
             reattached: 0,
             direct4: None,
             direct6: None,
+            cg: crate::cgroup::Links::default(),
         };
         s.set_direct(bypass, bypass6)?;
         s.set_config(cfg)?;
@@ -939,9 +1023,27 @@ impl Steer {
         self.links.keys().cloned().collect()
     }
 
+    /// Attach the cgroup plane's hooks to the cgroup at `path` (see `cgroup::resolve`); a
+    /// previous attachment is detached first.
+    pub fn attach_cgroup(&mut self, path: &Path) -> Result<(), Fail> {
+        self.detach_cgroup();
+        self.cg = crate::cgroup::attach(&mut self.bpf, path)?;
+        Ok(())
+    }
+
+    pub fn detach_cgroup(&mut self) {
+        crate::cgroup::detach(&mut self.bpf, &mut self.cg);
+    }
+
+    /// Every hook of the cgroup plane is attached.
+    pub fn cgroup_attached(&self) -> bool {
+        self.cg.attached()
+    }
+
     /// Detach everything this process attached (also happens implicitly on drop).
     pub fn detach_all(&mut self) {
         self.want_lo = None;
+        self.detach_cgroup();
         let names: Vec<String> = self.links.keys().cloned().collect();
         for n in names {
             self.detach_uplink(&n);
@@ -979,6 +1081,48 @@ pub fn read_stats(pin_dir: &Path) -> Result<BTreeMap<&'static str, u64>, String>
 
 #[cfg(test)]
 mod tests {
+
+    use core_ebpf_common::{PROG_CONNECT6, PROG_SENDMSG4};
+
+    fn res_cg(failed: &[&'static str]) -> LoadResults {
+        let mut r = res(failed);
+        for p in CGROUP_PROGS {
+            r.insert(p, if failed.contains(&p) { Err(format!("{p} rejected")) } else { Ok(()) });
+        }
+        r
+    }
+
+    // local-plane: cgroup picks the `_c` uplink programs; per-app selection is the hooks' job;
+    // a rejected hook or `_c` program fails the plane (no tc fallback), hotspot stays on tc
+    #[test]
+    fn cgroup_plane_choice() {
+        let w = Wants { uid: true, v6: true, shared: true, cgroup: true };
+        let c = choose(w, &res_cg(&[]));
+        assert_eq!((c.egress_eth, c.egress_rawip, c.lo), (PROG_EGRESS_ETH_C, PROG_EGRESS_RAWIP_C, PROG_LO_INGRESS6));
+        assert_eq!((c.uid.clone(), c.v6.clone(), c.cgroup.clone()), (Ready::Ok, Ready::Ok, Ready::Ok));
+        assert_eq!(c.dn, Some((PROG_DN_ETH6, PROG_DN_RAWIP6)));
+        // the tc-plane variants failing does not matter to the cgroup plane
+        let c = choose(w, &res_cg(&[PROG_EGRESS_ETH_U6, PROG_EGRESS_ETH_U]));
+        assert!(c.cgroup.ok() && c.uid.ok());
+        // lo6 rejected: IPv6 off, the plane still runs
+        let c = choose(w, &res_cg(&[PROG_LO_INGRESS6]));
+        assert_eq!(c.lo, PROG_LO_INGRESS);
+        assert!(matches!(c.v6, Ready::Failed(_)) && c.cgroup.ok());
+        for bad in [PROG_CONNECT6, PROG_SENDMSG4, PROG_EGRESS_RAWIP_C] {
+            let c = choose(w, &res_cg(&[bad]));
+            assert!(matches!(&c.cgroup, Ready::Failed(e) if e.contains(bad)), "{bad}: {:?}", c.cgroup);
+            assert!(matches!(c.uid, Ready::Failed(_)));
+        }
+        // the tc plane never picks a `_c` program and reports the cgroup plane off
+        for f in [&[][..], &[PROG_EGRESS_ETH_U6][..]] {
+            let c = choose(Wants { cgroup: false, ..w }, &res_cg(f));
+            assert!(c.egress_eth != PROG_EGRESS_ETH_C && c.egress_rawip != PROG_EGRESS_RAWIP_C);
+            assert_eq!(c.cgroup, Ready::Off);
+        }
+        assert!(EGRESS_PROGS.contains(&PROG_EGRESS_ETH_C) && ALL_PROGS.contains(&PROG_EGRESS_RAWIP_C));
+        assert!(CGROUP_PROGS.iter().all(|p| !ALL_PROGS.contains(p)));
+    }
+
     use super::*;
 
     fn filt(prio: u16, handle: u32, kind: &str, name: Option<&str>) -> Filter {
@@ -1062,7 +1206,7 @@ mod tests {
             (PROG_EGRESS_ETH, PROG_EGRESS_RAWIP, PROG_LO_INGRESS, None)
         );
         assert_eq!((c.uid, c.v6, c.shared), (Ready::Off, Ready::Off, Ready::Off));
-        let all = Wants { uid: true, v6: true, shared: true };
+        let all = Wants { uid: true, v6: true, shared: true, cgroup: false };
         let c = choose(all, &res(&[]));
         assert_eq!((c.egress_eth, c.lo), (PROG_EGRESS_ETH_U6, PROG_LO_INGRESS6));
         assert_eq!(c.dn, Some((PROG_DN_ETH6, PROG_DN_RAWIP6)));

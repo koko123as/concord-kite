@@ -109,6 +109,46 @@ networks of `direct-v6-file`. Destinations in them are never steered to the core
   the programs are loaded again without them; on reload the bypass list alone is tried).
 - `validate()` does not look at the files, so a bad file never makes the core refuse the section.
 
+### Local plane (`local-plane`, experimental)
+
+```yaml
+ebpf:
+  local-plane: cgroup          # tc (default) | cgroup   (settings.ini EBPF_LOCAL_PLANE)
+  # cgroup-path: /sys/fs/cgroup   # absolute, only with cgroup; default: the cgroup2 mount
+```
+
+`tc` (default) is the data plane above: every packet of the phone's own apps is judged at uplink
+tc egress. `cgroup` moves that decision to the socket: cgroup v2 sock_addr hooks
+(`kited_connect4/6` at connect() of TCP and connected UDP, `kited_sendmsg4/6` at each sendmsg()
+of an unconnected UDP socket) decide with the same maps and meaning as the tc path (marks,
+`tcp`/`udp`, `steer-dns`, the per-app list with the calling process's uid, uid 1000/1001/1029 for
+IPv6, `KITED_DIRECT4/6` with `bypass-cidr` / reserved ranges / DNS upstreams / `direct-cn`, the
+phone's own addresses, IPv6 only while the IPv6 feature is active) and record a steer verdict in
+`KITED_SOCK` (LRU hash, 65536 entries: socket cookie + destination). They never rewrite the
+address and always allow the call. The uplink programs of this plane (`kited_egress_{eth,rawip}_c`)
+keep the mark / forwarded checks and steer a packet only when its socket has a verdict for its
+destination; the packet then goes the tc plane's way (redirect to lo ingress, `kited_lo_ingress[6]`
+assigns it to the core), so the core still sees TPROXY-style original destinations. Hotspot / USB
+tethering clients always stay on the downstream tc programs; no iptables.
+
+- Needs Linux 5.7+ (the hooks are bpf links, released with the process: a crashed core leaves no
+  hook behind) and cgroup v2 (`cgroup-path`, else the cgroup2 mount from /proc/self/mountinfo,
+  `/sys/fs/cgroup` preferred). The hooks are attached with BPF_F_ALLOW_MULTI next to Android's own
+  programs. A missing capability, a rejected program or a refused attach fails the start
+  (`Error::Unsupported` / `Conflict`, the message says why); there is **no fallback to tc**.
+- Only sockets that pass a hook after it was attached are steered: connections opened before the
+  switch, and sockets of processes outside `cgroup-path`, stay direct (stat `cg_no_verdict`).
+  Decisions are per socket: a later change of the per-app list or the direct tables applies to new
+  sockets (and to the next datagram of an unconnected UDP socket).
+- `cgroup-path` must be absolute and is refused without `local-plane: cgroup`. Changing either key
+  is a full restart. The tc plane loads none of the plane's programs (`KITED_SOCK` gets 1 entry).
+- `GET /ebpf` `features.cgroup`: `active`, or `failed: …` (only with `local-plane: cgroup`);
+  counters `cg_steer`, `cg_direct`, `cg_no_verdict`.
+- Inferred, not verified on a device: the hooks use the uid of the process calling connect() /
+  sendmsg(), the tc plane the socket's owner uid (they differ only for sockets handed to another
+  uid, e.g. netd's DNS on behalf of apps, and port 53 is left alone by default); TCP Fast Open
+  (sendto with MSG_FASTOPEN) may bypass the connect hook on some kernels.
+
 `stale-exit` differs in one way: kited exited with status 9 for its supervisor to restart it; the
 crate restarts the data plane itself (event `restart`, `reason: stale`) and keeps the handle.
 

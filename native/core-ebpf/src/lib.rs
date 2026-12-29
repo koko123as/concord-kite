@@ -18,6 +18,7 @@
 
 mod api;
 mod args;
+mod cgroup;
 mod cidr;
 mod config;
 mod fake6;
@@ -176,11 +177,42 @@ impl Fail {
 // ---------------------------------------------------------------- main
 
 pub use api::{Attachment, Ebpf, Error, Event, EventSink, Probe, ProbeCheck, Status};
-pub use config::{Config, Ifaces, UidMode, DEFAULT_PORT};
+pub use config::{Config, Ifaces, LocalPlane, UidMode, DEFAULT_PORT};
 pub use worker::Handle;
 
 #[cfg(test)]
 mod tests {
+
+    // local-plane: cgroup reaches the run options and the program choice; switching it restarts
+    #[test]
+    fn cgroup_plane_options() {
+        let tc = crate::config::Config::default();
+        let cg = crate::config::Config { local_plane: crate::config::LocalPlane::Cgroup, ..tc.clone() };
+        let o_tc = crate::args::Opts::from_config(&tc, None).unwrap();
+        let o_cg = crate::args::Opts::from_config(&cg, None).unwrap();
+        assert!(!o_tc.cgroup && !o_tc.wants().cgroup);
+        assert!(o_cg.cgroup && o_cg.wants().cgroup && o_cg.cgroup_path.is_none());
+        assert!(o_tc.needs_restart(&o_cg) && o_cg.needs_restart(&o_tc));
+        let p = crate::config::Config { cgroup_path: Some("/sys/fs/cgroup/a".into()), ..cg.clone() };
+        let o_p = crate::args::Opts::from_config(&p, None).unwrap();
+        assert!(o_cg.needs_restart(&o_p));
+        assert_eq!(o_p.cgroup_path.as_deref(), Some(std::path::Path::new("/sys/fs/cgroup/a")));
+        // the config map is the same on both planes (the hooks read the tc plane's flags and marks)
+        assert_eq!(o_tc.bpf_config(1), o_cg.bpf_config(1));
+        // a bad cgroup-path never reaches the data plane
+        let bad = crate::config::Config { cgroup_path: Some("rel".into()), ..cg };
+        assert!(crate::args::Opts::from_config(&bad, None).is_err());
+    }
+
+    #[test]
+    fn cgroup_feature_line() {
+        use crate::runner::cgroup_state;
+        assert_eq!(cgroup_state(&Ready::Ok, true), "active");
+        assert!(cgroup_state(&Ready::Ok, false).starts_with("failed: the cgroup hooks are not attached"));
+        assert_eq!(cgroup_state(&Ready::Failed("x rejected".into()), false), "failed: x rejected");
+        assert_eq!(cgroup_state(&Ready::Off, false), "off");
+    }
+
     use super::*;
     use core_ebpf_common::DIRECT_MAX;
 
