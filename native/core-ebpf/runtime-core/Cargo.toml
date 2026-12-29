@@ -1,0 +1,14 @@
+[package]
+name = "core-ebpf-runtime-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf lifecycle and kernel-capability logic (pure Rust, no BPF loading)"
+publish = false
+
+[lib]
+name = "core_ebpf_runtime_core"
+path = "src/lib.rs"
+
+# Pure Rust, no build script: `cargo test -p core-ebpf-runtime-core` needs no nightly / bpf-linker.
+[dependencies]
