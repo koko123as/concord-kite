@@ -1,7 +1,7 @@
 //! The eBPF data plane's helper netfilter rules (were scripts/ebpf-rules.sh, ported unchanged):
 //! the core gid mark, DNS hijack, IPv6 fail-fast, fake-IPv6 fail-fast, the per-app / hotspot
 //! fallbacks, the FAIL_MODE=closed guard and the clean-up of the removed iptables data plane's
-//! leftovers. Everything else is kited.
+//! leftovers. Everything else is the core's eBPF data plane.
 //!
 //! Every ip / iptables / ip6tables command, its arguments, its order, whether its stdout / stderr
 //! is dropped, the exit status each step looks at, the service.log lines and the state files are
@@ -111,14 +111,14 @@ impl Eb {
     }
 
     // ------------------------------------------------------------------ helper rules
-    /// aux_up: the helper rules kited needs; false when one could not be hooked in.
+    /// aux_up: the helper rules the core's data plane needs; false when one could not be hooked in.
     pub(super) fn aux_up(&self) -> bool {
         let gid_ok = self.gid_ok();
         let gid = self.core_gid();
         let rm = self.rm();
         let dns_port = self.dns_port();
         // second guard besides the core's SO_MARK: tc cannot see a socket's gid, so the core's
-        // gid gets the core routing-mark here and kited skips it like any marked packet
+        // gid gets the core routing-mark here and the data plane skips it like any marked packet
         self.ipt_q(&["-t", "mangle", "-N", "CONCORD_EB_OUT"]);
         if gid_ok {
             let crm = format!("{0}/{0}", self.crm());
@@ -166,7 +166,7 @@ impl Eb {
             }
             self.elog(&format!("DNS_HIJACK=1: port 53 -> {dns_port} (iptables nat)"));
             if hotspot {
-                // hotspot / USB clients' DNS (kited leaves port 53 to this rule)
+                // hotspot / USB clients' DNS (the data plane leaves port 53 to this rule)
                 let c = "CONCORD_EB_DNS_PRE";
                 self.ipt(&["-t", "nat", "-N", c]);
                 for i in words(&self.hotspot_ifaces) {
@@ -208,22 +208,22 @@ impl Eb {
         self.v6ff_set(true)
     }
 
-    /// Fail apps' IPv6 fast (BLOCK_IPV6; also IPV6_TPROXY while kited's IPv6 is not active, so it
-    /// never goes direct): on adds the chain, off removes it (kited's IPv6 is active: it takes
+    /// Fail apps' IPv6 fast (BLOCK_IPV6; also IPV6_TPROXY while the core's IPv6 is not active, so it
+    /// never goes direct): on adds the chain, off removes it (the core's IPv6 is active: it takes
     /// apps' IPv6 at tc egress, which runs after this OUTPUT chain).
     fn v6ff_set(&self, on: bool) -> bool {
         if !on {
             self.del_chain(IP6T, "filter", "OUTPUT", "CONCORD_EB_V6");
             return true;
         }
-        // With IPV6_TPROXY=1 the user wants apps' IPv6 to go through the core: until kited
+        // With IPV6_TPROXY=1 the user wants apps' IPv6 to go through the core: until the core
         // reports its IPv6 active (or when it cannot be), leaving it alone (BLOCK_IPV6=0) would
         // send it direct, past the selected node. So that case fails IPv6 fast too.
         let mut v6 = self.d("BLOCK_IPV6", "1") == "1";
         if !v6 && self.d("IPV6_TPROXY", "0") == "1" {
             v6 = true;
             self.elog(
-                "IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct",
+                "IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while the core's IPv6 is not active, never direct",
             );
         }
         if v6 {
@@ -244,7 +244,7 @@ impl Eb {
             self.ip6t(&["-A", c, "-p", "udp", "--dport", "53", "-j", "RETURN"]);
             self.ip6t(&["-A", c, "-p", "tcp", "--dport", "53", "-j", "RETURN"]);
             // NAT64 (64:ff9b::/96, DNS64 answers on 464XLAT networks) is NOT let through: it would
-            // go direct past the core. Rejected, apps fall back to IPv4, which kited steers.
+            // go direct past the core. Rejected, apps fall back to IPv4, which the core steers.
             if self.gid_ok() {
                 self.ip6t(&["-A", c, "-m", "owner", "--gid-owner", &self.core_gid(), "-j", "RETURN"]);
             }
@@ -260,8 +260,8 @@ impl Eb {
         true
     }
 
-    // ---------- optional features: what the supervisor does on kited's "feature" events
-    /// IPv6 active in kited: no fail-fast chain.
+    // ---------- optional features: what the supervisor does on the features the core reports (GET /ebpf)
+    /// IPv6 active in the core: no fail-fast chain.
     fn v6_on(&self) {
         let st = self.run("ebpf.v6");
         if sub(&st).as_deref() == Some("active") {
@@ -270,10 +270,10 @@ impl Eb {
         echo_to(&st, "active");
         echo_to(&self.run("v6tproxy"), "1");
         self.v6ff_set(false);
-        self.elog("IPv6: kited takes apps' IPv6 (fail-fast chain removed)");
+        self.elog("IPv6: the core takes apps' IPv6 (fail-fast chain removed)");
     }
 
-    /// IPv6 not active (anymore) in kited: the fail-fast chain back; `why` for the log.
+    /// IPv6 not active (anymore) in the core: the fail-fast chain back; `why` for the log.
     pub(super) fn v6_off(&self, why: &str) {
         let st = self.run("ebpf.v6");
         if !st.is_file() && why != "force" {
@@ -287,13 +287,15 @@ impl Eb {
         let _ = fs::remove_file(self.run("v6tproxy"));
         self.v6fake_chain(false);
         self.v6ff_set(true);
-        self.elog(&format!("IPv6: not taken by kited ({why}); apps' IPv6 handled by the fail-fast chain / BLOCK_IPV6"));
+        self.elog(&format!(
+            "IPv6: not taken by the core ({why}); apps' IPv6 handled by the fail-fast chain / BLOCK_IPV6"
+        ));
     }
 
-    /// IPV6_FAKE (fast fail only): kited routes apps' IPv6 on networks without IPv6 into its
+    /// IPV6_FAKE (fast fail only): the core routes apps' IPv6 on networks without IPv6 into its
     /// concord6 dummy link with the fake source and steers it to the core at concord6 egress;
     /// whatever it would not steer dies in the dummy. So that apps fall back to IPv4 at once, what
-    /// kited leaves alone is rejected here first (OUTPUT runs before tc): the core, VoLTE/clatd,
+    /// the core leaves alone is rejected here first (OUTPUT runs before tc): the core, VoLTE/clatd,
     /// apps kept out of the proxy, reserved destinations, DNS. on (re)builds the chain, off
     /// removes it. The OUTPUT hook matches the fake source address: it is removed for the address
     /// it was added with (run/v6fake.addr, written before the hook), the current one and both
@@ -334,7 +336,7 @@ impl Eb {
     }
 
     /// Per-app selection rejected by the kernel: the apps kept out of the proxy get the core's
-    /// mark in mangle OUTPUT, which kited skips. (Weaker than kited's own uid match: a vendor rule
+    /// mark in mangle OUTPUT, which the data plane skips. (Weaker than the data plane's own uid match: a vendor rule
     /// rewriting skb->mark before tc egress, seen on rmnet, would undo it.)
     fn app_fallback(&self, on: bool) {
         let c = "CONCORD_EB_APP";
@@ -350,7 +352,7 @@ impl Eb {
     }
 
     /// Hotspot / USB tethering rejected by the kernel: TPROXY on the downstream interfaces only
-    /// (the phone's own traffic stays with kited). false when the kernel has no TPROXY.
+    /// (the phone's own traffic stays with the core). false when the kernel has no TPROXY.
     fn share_fallback(&self, on: bool) -> bool {
         let c = "CONCORD_EB_SHARE";
         let m = format!("{0}/{0}", self.tproxy_mark);
@@ -409,7 +411,7 @@ impl Eb {
         true
     }
 
-    /// kited "feature" event: name, state (active|inactive|failed|off), message
+    /// a feature the core reports: name, state (active|inactive|failed|off), message
     pub(super) fn on_feature(&self, n: &str, st: &str, msg: &str) {
         let featf = self.run("ebpf.features");
         let mut t = String::new();
@@ -488,7 +490,7 @@ impl Eb {
                     "active" => {
                         self.v6fake_chain(true);
                         self.elog(&format!(
-                            "fake IPv6 for networks without IPv6: on (kited's concord6 dummy link{})",
+                            "fake IPv6 for networks without IPv6: on (the core's concord6 dummy link{})",
                             opt("; ")
                         ));
                     }
@@ -532,12 +534,14 @@ impl Eb {
         }
         if with_fc {
             self.del_chain(IPT, "filter", "OUTPUT", "CONCORD_EB_FC");
+            // a guard left half built (fc_set renames it when it is hooked in)
+            self.del_chain(IPT, "filter", "OUTPUT", "CONCORD_EB_FC_NEW");
         }
     }
 
     // ---------- leftovers of versions <= r8-fix28 (iptables data plane, v6fake.sh)
     /// Runs once after an upgrade (customize.sh writes run/legacy_iptables.pending; also
-    /// "concordd ebpf legacy-down"): the old tproxy.sh chains, its fwmark rule / local route
+    /// `service rules down` runs it): the old tproxy.sh chains, its fwmark rule / local route
     /// (table ROUTE_TABLE, pref RULE_PREF and +1), and what the old v6fake.sh did: its watcher is
     /// killed with SIGKILL (its TERM trap would run its clean-up up to 5 s later, after kited may
     /// have set up fake IPv6 again), its fake address and routes on real interfaces are removed,
@@ -661,8 +665,8 @@ impl Eb {
     }
 
     // ---------- FAIL_MODE=closed guard
-    /// While kited cannot steer (restarting, given up, or an uplink without its filter), IPv4
-    /// that kited would have taken is rejected instead of leaking direct. `to` = "all" or the
+    /// While the core's data plane cannot steer (restarting, given up, or an uplink without its filter), IPv4
+    /// that it would have taken is rejected instead of leaking direct. `to` = "all" or the
     /// uplinks to block, "" = remove the guard. Only with FAIL_MODE=closed; FAIL_MODE=open keeps
     /// the direct fallback.
     pub(super) fn fc_set(&self, to: &str) {
@@ -674,38 +678,46 @@ impl Eb {
             return;
         }
         let c = "CONCORD_EB_FC";
-        self.del_chain(IPT, "filter", "OUTPUT", c);
-        let _ = fs::remove_file(&fcf);
         if to.is_empty() {
-            self.elog("FAIL_MODE=closed: guard removed (kited is steering)");
+            self.del_chain(IPT, "filter", "OUTPUT", c);
+            let _ = fs::remove_file(&fcf);
+            self.elog("FAIL_MODE=closed: guard removed (the core is steering)");
             return;
         }
+        // the new guard is built beside the old one and hooked in before the old one goes, so a
+        // change of what is blocked (all -> one uplink, one uplink -> all) leaves no moment
+        // without a guard; then it takes the usual name back
+        let n = "CONCORD_EB_FC_NEW";
+        self.del_chain(IPT, "filter", "OUTPUT", n);
         let g = self.gid_ok();
-        self.ipt_q(&["-N", c]);
-        self.ipt(&["-A", c, "-o", "lo", "-j", "RETURN"]);
+        self.ipt_q(&["-N", n]);
+        self.ipt(&["-A", n, "-o", "lo", "-j", "RETURN"]);
         if g {
-            self.ipt(&["-A", c, "-m", "owner", "--gid-owner", &self.core_gid(), "-j", "RETURN"]);
+            self.ipt(&["-A", n, "-m", "owner", "--gid-owner", &self.core_gid(), "-j", "RETURN"]);
         }
-        self.ipt(&["-A", c, "-m", "mark", "--mark", &self.rm(), "-j", "RETURN"]);
-        // apps kept out of the proxy were never kited's: they stay direct
-        self.app_filter(IPT, "filter", c);
+        self.ipt(&["-A", n, "-m", "mark", "--mark", &self.rm(), "-j", "RETURN"]);
+        // apps kept out of the proxy were never steered: they stay direct
+        self.app_filter(IPT, "filter", n);
         for d in words(&self.reserved4).chain(words(&self.dns_upstreams)) {
-            self.ipt(&["-A", c, "-d", d, "-j", "RETURN"]);
+            self.ipt(&["-A", n, "-d", d, "-j", "RETURN"]);
         }
-        self.ipt(&["-A", c, "-p", "udp", "--dport", "53", "-j", "RETURN"]);
-        self.ipt(&["-A", c, "-p", "tcp", "--dport", "53", "-j", "RETURN"]);
+        self.ipt(&["-A", n, "-p", "udp", "--dport", "53", "-j", "RETURN"]);
+        self.ipt(&["-A", n, "-p", "tcp", "--dport", "53", "-j", "RETURN"]);
         if to == "all" {
-            self.ipt(&["-A", c, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]);
-            self.ipt(&["-A", c, "-p", "udp", "-j", "REJECT"]);
+            self.ipt(&["-A", n, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]);
+            self.ipt(&["-A", n, "-p", "udp", "-j", "REJECT"]);
         } else {
             for i in words(to) {
-                self.ipt(&["-A", c, "-o", i, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]);
-                self.ipt(&["-A", c, "-o", i, "-p", "udp", "-j", "REJECT"]);
+                self.ipt(&["-A", n, "-o", i, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]);
+                self.ipt(&["-A", n, "-o", i, "-p", "udp", "-j", "REJECT"]);
             }
         }
-        if self.ipt(&["-I", "OUTPUT", "-j", c]) {
+        let hooked = self.ipt(&["-I", "OUTPUT", "-j", n]);
+        self.del_chain(IPT, "filter", "OUTPUT", c);
+        let _ = fs::remove_file(&fcf);
+        if hooked && self.ipt(&["-E", n, c]) {
             echo_to(&fcf, to);
         }
-        self.elog(&format!("FAIL_MODE=closed: IPv4 to {to} blocked until kited steers it (nothing goes direct)"));
+        self.elog(&format!("FAIL_MODE=closed: IPv4 to {to} blocked until the core steers it (nothing goes direct)"));
     }
 }

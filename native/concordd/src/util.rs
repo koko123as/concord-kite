@@ -275,6 +275,19 @@ impl StateLock {
 
 pub static STATE_LOCK: StateLock = StateLock::new();
 
+/// The state lock a terminal command needs: none when CONCORD_LOCKED names the live holder of
+/// run/api.lock (its parent holds it), else taken here (wait: up to 120 s; else: once).
+pub fn cli_lock(p: &Paths, wait: bool) -> Result<Option<LockGuard<'static>>, ()> {
+    if let Ok(h) = std::env::var("CONCORD_LOCKED") {
+        let holder = cat(&p.run.join("api.lock").join("pid"));
+        if !h.is_empty() && holder.trim() == h.trim() && pid_alive(h.trim().parse().unwrap_or(0)) {
+            return Ok(None);
+        }
+    }
+    let d = if wait { Duration::from_secs(120) } else { Duration::ZERO };
+    STATE_LOCK.take(p, d).map(Some).ok_or(())
+}
+
 // ------------------------------------------------------------------ scripts
 pub struct Out {
     pub code: i32,
@@ -304,7 +317,7 @@ pub enum Limit {
     Start,
     /// service stop (supervisor stop, kill -9 fallback, data plane down)
     Stop,
-    /// concordd ebpf up / down
+    /// `concordd service rules up / down` (up / down) and `concordd ebpf status / diag`
     Dataplane,
     /// quick reads (service status, pm)
     Quick,

@@ -33,6 +33,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == rules: bad command (exit 1)
 out: usage: concordd service rules up|down
 == rules: no command (exit 1)
@@ -72,6 +75,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -127,6 +133,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面启动失败，模块拒绝启动：核心的控制接口没有响应（核心没有运行）（没有可退回的数据面）
 == status (core without eBPF hooks: 404) (exit 0)
 out: dataplane: ebpf in the core (helper rules: none)
@@ -159,6 +168,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -214,6 +226,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面启动失败，模块拒绝启动：核心没有 eBPF 数据面（GET /ebpf 返回 404，核心不带 ebpf 功能或尚未启动它）（没有可退回的数据面）
 == up (the core's data plane failed to start) (exit 1)
 err: ERROR: the core's eBPF data plane is not running: tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)
@@ -243,6 +258,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -298,6 +316,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面启动失败，模块拒绝启动：tc priority 1 on ifindex 1 ingress is already used by another filter (bpf sb_tc)（没有可退回的数据面）
 == up (NetProxy and box running) (exit 1)
 err: ERROR: eBPF data plane refused: 透明代理模块 netproxy 正在运行（进程 netproxyd），请先停用它 透明代理模块 box_for_root 正在运行（进程 mihomo），请先停用它
@@ -329,6 +350,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: pidof netproxyd
 call: pidof sing-box
 call: pidof mihomo
@@ -369,6 +393,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -407,6 +434,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面未启用，模块拒绝启动：EBPF_STEER_MARK=0x4000000 与模块已有的 fwmark 位重叠（iptables 数据面已移除，没有可退回的数据面）
 == up (steer mark 0) (exit 1)
 err: ERROR: eBPF data plane refused: EBPF_STEER_MARK=0 与模块已有的 fwmark 位重叠
@@ -437,6 +467,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面未启用，模块拒绝启动：EBPF_STEER_MARK=0 与模块已有的 fwmark 位重叠（iptables 数据面已移除，没有可退回的数据面）
 == fake IPv6 without IPv6, bad FAKE6_PREFER / FAKE6: up (exit 0)
 err: WARN: 无 IPv6 网络也走 IPv6：需要同时打开 IPv6 透明代理（IPV6_TPROXY=1），未生效
@@ -472,6 +505,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -562,6 +598,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == proxy apps + DNS + hotspot: up (exit 0)
 err: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
@@ -593,6 +632,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -710,6 +752,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -744,6 +789,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -843,6 +891,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -872,20 +923,25 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
 == bypass apps, fail closed, two uplinks not steered: up (exit 0)
 err: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+err: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [wlan0 rmnet_data0], generation 1
 err: WARN: core: not steered right now: wlan0: x; rmnet_data0: attach failed
-err: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until kited steers it (nothing goes direct)
+err: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until the core steers it (nothing goes direct)
 log: [<time>] <rules> up: by (not set); parents: <p>
 log: [<time>] package not found: com.gone
 log: [<time>] ebpf: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [wlan0 rmnet_data0], generation 1
 log: [<time>] ebpf: WARN: core: not steered right now: wlan0: x; rmnet_data0: attach failed
-log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until kited steers it (nothing goes direct)
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until the core steers it (nothing goes direct)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -910,6 +966,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -963,36 +1022,72 @@ call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
 call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
+call: iptables -w 64 -N CONCORD_EB_FC_NEW
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m owner --gid-owner 3005 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10123 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC_NEW
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
-call: iptables -w 64 -N CONCORD_EB_FC
-call: iptables -w 64 -A CONCORD_EB_FC -o lo -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -m owner --gid-owner 3005 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -m mark --mark 0x2000000/0x2000000 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 10123 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 10200 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 1010200 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 0.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 10.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 100.64.0.0/10 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 127.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 169.254.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 172.16.0.0/12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.0.0.0/24 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.168.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 224.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 240.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 223.5.5.5 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 119.29.29.29 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 1.12.12.12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p tcp -j REJECT --reject-with tcp-reset
-call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p udp -j REJECT
-call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT --reject-with tcp-reset
-call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p udp -j REJECT
-call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
+call: iptables -w 64 -N CONCORD_EB_FC_NEW
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m owner --gid-owner 3005 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10123 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o wlan0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o wlan0 -p udp -j REJECT
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o rmnet_data0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o rmnet_data0 -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
 file dataplane: ebpf
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：wlan0: x; rmnet_data0: attach failed
 file ebpf.v6fwd: ap+
@@ -1063,18 +1158,21 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：wlan0: x; rmnet_data0: attach failed
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
 == lo not hooked, hotspot downstream missing, proxy apps, fail closed: up (exit 0)
+err: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 err: eBPF data plane up (in the core): attached [wlan0 egress], missing [ap0], generation 1
 err: WARN: core: not steered right now: lo ingress filter missing; ap0: no clsact
-err: FAIL_MODE=closed: IPv4 to all blocked until kited steers it (nothing goes direct)
 log: [<time>] <rules> up: by (not set); parents: <p>
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress], missing [ap0], generation 1
 log: [<time>] ebpf: WARN: core: not steered right now: lo ingress filter missing; ap0: no clsact
-log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to all blocked until kited steers it (nothing goes direct)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -1099,6 +1197,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1129,35 +1230,39 @@ call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -j MARK --set-xmark 0/0x8000000
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
 call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
+call: iptables -w 64 -N CONCORD_EB_FC_NEW
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m owner --gid-owner 3005 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m mark ! --mark 0x8000000/0x8000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -j MARK --set-xmark 0/0x8000000
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC_NEW
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
-call: iptables -w 64 -N CONCORD_EB_FC
-call: iptables -w 64 -A CONCORD_EB_FC -o lo -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -m owner --gid-owner 3005 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -m mark --mark 0x2000000/0x2000000 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 10200 -j MARK --set-xmark 0x8000000/0x8000000
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 1010200 -j MARK --set-xmark 0x8000000/0x8000000
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m mark ! --mark 0x8000000/0x8000000 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -j MARK --set-xmark 0/0x8000000
-call: iptables -w 64 -A CONCORD_EB_FC -d 0.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 10.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 100.64.0.0/10 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 127.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 169.254.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 172.16.0.0/12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.0.0.0/24 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.168.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 224.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 240.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 223.5.5.5 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 119.29.29.29 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 1.12.12.12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p tcp -j REJECT --reject-with tcp-reset
-call: iptables -w 64 -A CONCORD_EB_FC -p udp -j REJECT
-call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
 file dataplane: ebpf
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：lo ingress filter missing; ap0: no clsact
 file ebpf.v6fwd: ap+
@@ -1223,19 +1328,22 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：lo ingress filter missing; ap0: no clsact
 file kited/uids: 10200
 file kited/uids: 1010200
 == IPv6 + fake IPv6 active, bypass apps: up (exit 0)
-err: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+err: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while the core's IPv6 is not active, never direct
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-err: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link; tables 1020)
-err: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+err: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link; tables 1020)
+err: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 log: [<time>] <rules> up: by (not set); parents: <p>
-log: [<time>] ebpf: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+log: [<time>] ebpf: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while the core's IPv6 is not active, never direct
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link; tables 1020)
-log: [<time>] ebpf: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link; tables 1020)
+log: [<time>] ebpf: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -1260,6 +1368,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1375,6 +1486,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -1408,6 +1522,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1517,6 +1634,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -1556,6 +1676,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1671,6 +1794,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == IPv6 features while IPv6 is off: up (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
 log: [<time>] <rules> up: by (not set); parents: <p>
@@ -1699,6 +1825,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1789,14 +1918,17 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == fake IPv6 switch: up (ipv6) (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-err: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-err: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+err: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+err: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 log: [<time>] <rules> up: by (not set); parents: <p>
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-log: [<time>] ebpf: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+log: [<time>] ebpf: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -1821,6 +1953,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -1886,13 +2021,13 @@ file v6tproxy: 1
 file v6fake.addr: 2001:db8:c0c0::1
 == fake IPv6 switch: up (ipv4) (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-err: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-err: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+err: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+err: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 log: [<time>] <rules> up: by (not set); parents: <p>
 log: [<time>] ebpf: eBPF data plane down (helper rules removed)
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
-log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-log: [<time>] ebpf: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+log: [<time>] ebpf: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -1923,6 +2058,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -2020,6 +2158,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == per-app / hotspot rejected, bypass apps: up (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
 err: WARN: 应用分流：内核拒绝了 eBPF 程序（verifier rejected kited_egress_eth_u），已改用 iptables 标记兜底（rmnet 上可能不可靠）
@@ -2056,6 +2197,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -2203,6 +2347,9 @@ call: ip route flush table 2024
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -2234,6 +2381,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -2335,6 +2485,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10200
 file kited/uids: 1010200
 == the core's data plane: no permission: up (exit 1)
@@ -2367,6 +2520,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -2443,6 +2599,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面启动失败，模块拒绝启动：permission denied: loading kited_lo_ingress (SELinux?)（没有可退回的数据面）
 == legacy clean-up: up (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
@@ -2522,6 +2681,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -2587,6 +2749,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == legacy clean-up on down (own FAKE6, hotspot fallback on) (exit 0)
 err: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
 log: [<time>] <rules> down: by (not set); parents: <p>
@@ -2661,6 +2826,9 @@ call: ip route flush table 2024
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == diag (exit 0)
 out: dataplane: ebpf in the core (helper rules: ebpf)
 out: core: running yes, healthy no, lo ingress attached, IPv6 inactive
@@ -2918,6 +3086,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3032,6 +3203,9 @@ out: iptables out: -w 64 -t mangle -X CONCORD_EB_APP
 out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -F CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -X CONCORD_EB_FC
+out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -F CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -X CONCORD_EB_FC_NEW
 err: eBPF data plane down (helper rules removed)
 log: [<time>] <rules> down: by (not set); parents: <p>
 log: [<time>] ebpf: eBPF data plane down (helper rules removed)
@@ -3064,6 +3238,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -3133,6 +3310,9 @@ out: iptables out: -w 64 -t mangle -X CONCORD_EB_APP
 out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -F CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -X CONCORD_EB_FC
+out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -F CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -X CONCORD_EB_FC_NEW
 err: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
 log: [<time>] <rules> down: by (not set); parents: <p>
 log: [<time>] ebpf: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
@@ -3202,6 +3382,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -3212,16 +3395,16 @@ err: per-app selection: iptables fallback on (mangle CONCORD_EB_APP)
 err: iptables: forced failure
 err: WARN: hotspot fallback: TPROXY not supported by this kernel; hotspot clients go direct
 err: WARN: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
-err: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-err: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+err: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+err: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 log: [<time>] <rules> up: by (not set); parents: <p>
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
 log: [<time>] ebpf: WARN: 应用分流：内核拒绝了 eBPF 程序（again），已改用 iptables 标记兜底（rmnet 上可能不可靠）
 log: [<time>] ebpf: per-app selection: iptables fallback on (mangle CONCORD_EB_APP)
 log: [<time>] ebpf: WARN: hotspot fallback: TPROXY not supported by this kernel; hotspot clients go direct
 log: [<time>] ebpf: WARN: 代理热点 / USB 共享：内核拒绝了 eBPF 程序（no sk_assign），iptables TPROXY 也不可用：共享设备直连
-log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link)
-log: [<time>] ebpf: IPv6: kited takes apps' IPv6 (fail-fast chain removed)
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link)
+log: [<time>] ebpf: IPv6: the core takes apps' IPv6 (fail-fast chain removed)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -3246,6 +3429,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3424,25 +3610,30 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 file kited/uids: 10200
 file kited/uids: 1010200
 == rules: gidrun not working, fail closed, IPv6 forced fail-fast: up (exit 0)
 err: WARN: gidrun not working; the core is exempt by its routing-mark only
 err: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
-err: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+err: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while the core's IPv6 is not active, never direct
+err: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [wlan0 rmnet_data0], generation 1
-err: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link; t)
+err: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link; t)
 err: WARN: core: not steered right now: x
-err: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until kited steers it (nothing goes direct)
+err: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until the core steers it (nothing goes direct)
 log: [<time>] <rules> up: by (not set); parents: <p>
 log: [<time>] ebpf: WARN: gidrun not working; the core is exempt by its routing-mark only
 log: [<time>] ebpf: DNS_HIJACK=1: port 53 -> 1153 (iptables nat)
-log: [<time>] ebpf: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while kited's IPv6 is not active, never direct
+log: [<time>] ebpf: IPV6_TPROXY=1 with BLOCK_IPV6=0: apps' IPv6 fails fast while the core's IPv6 is not active, never direct
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to all blocked until the core steers it (nothing goes direct)
 log: [<time>] ebpf: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [wlan0 rmnet_data0], generation 1
-log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (kited's concord6 dummy link; t)
+log: [<time>] ebpf: fake IPv6 for networks without IPv6: on (the core's concord6 dummy link; t)
 log: [<time>] ebpf: WARN: core: not steered right now: x
-log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until kited steers it (nothing goes direct)
+log: [<time>] ebpf: FAIL_MODE=closed: IPv4 to wlan0 rmnet_data0 blocked until the core steers it (nothing goes direct)
 call: iptables -w 64 -t mangle -D OUTPUT -j CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -F CONCORD_EB_OUT
 call: iptables -w 64 -t mangle -X CONCORD_EB_OUT
@@ -3467,6 +3658,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3510,6 +3704,36 @@ call: ip6tables -w 64 -t filter -A CONCORD_EB_V6 -m owner --uid-owner 1010200 -j
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p tcp -j REJECT --reject-with tcp-reset
 call: ip6tables -w 64 -A CONCORD_EB_V6 -p udp -j REJECT
 call: ip6tables -w 64 -I OUTPUT -j CONCORD_EB_V6
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
+call: iptables -w 64 -N CONCORD_EB_FC_NEW
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -t filter -F CONCORD_EB_FC
+call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
 call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -D OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
 call: ip6tables -w 64 -D OUTPUT -s 2001:db8:c0c0::1 -j CONCORD_EB_V6FAKE
@@ -3534,34 +3758,38 @@ call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -d ff00::/8 -j REJECT
 call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p udp --dport 53 -j REJECT
 call: ip6tables -w 64 -A CONCORD_EB_V6FAKE -p tcp --dport 53 -j REJECT --reject-with tcp-reset
 call: ip6tables -w 64 -I OUTPUT -s fd00:c0c0::1 -j CONCORD_EB_V6FAKE
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
+call: iptables -w 64 -N CONCORD_EB_FC_NEW
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o lo -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -m mark --mark 0x2000000/0x2000000 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 10200 -j RETURN
+call: iptables -w 64 -t filter -A CONCORD_EB_FC_NEW -m owner --uid-owner 1010200 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 0.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 10.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 100.64.0.0/10 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 127.0.0.0/8 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 169.254.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 172.16.0.0/12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.0.0.0/24 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 192.168.0.0/16 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 224.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 240.0.0.0/4 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 223.5.5.5 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 119.29.29.29 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -d 1.12.12.12 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p udp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -p tcp --dport 53 -j RETURN
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o wlan0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o wlan0 -p udp -j REJECT
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o rmnet_data0 -p tcp -j REJECT --reject-with tcp-reset
+call: iptables -w 64 -A CONCORD_EB_FC_NEW -o rmnet_data0 -p udp -j REJECT
+call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC_NEW
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
-call: iptables -w 64 -N CONCORD_EB_FC
-call: iptables -w 64 -A CONCORD_EB_FC -o lo -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -m mark --mark 0x2000000/0x2000000 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 10200 -j RETURN
-call: iptables -w 64 -t filter -A CONCORD_EB_FC -m owner --uid-owner 1010200 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 0.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 10.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 100.64.0.0/10 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 127.0.0.0/8 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 169.254.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 172.16.0.0/12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.0.0.0/24 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 192.168.0.0/16 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 224.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 240.0.0.0/4 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 223.5.5.5 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 119.29.29.29 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -d 1.12.12.12 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p udp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -p tcp --dport 53 -j RETURN
-call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p tcp -j REJECT --reject-with tcp-reset
-call: iptables -w 64 -A CONCORD_EB_FC -o wlan0 -p udp -j REJECT
-call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p tcp -j REJECT --reject-with tcp-reset
-call: iptables -w 64 -A CONCORD_EB_FC -o rmnet_data0 -p udp -j REJECT
-call: iptables -w 64 -I OUTPUT -j CONCORD_EB_FC
+call: iptables -w 64 -E CONCORD_EB_FC_NEW CONCORD_EB_FC
 file dataplane: ebpf
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：x
 file ebpf.features: fake6=active: t
@@ -3630,6 +3858,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file last_error: eBPF 数据面运行中：有网卡没有接管（核心正在重试）：x
 file kited/uids: 10200
 file kited/uids: 1010200
@@ -3664,6 +3895,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3741,6 +3975,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == rules: OUTPUT hook fails: up (exit 1)
 err: iptables: forced failure
 err: ERROR: helper netfilter rules failed
@@ -3770,6 +4007,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3828,6 +4068,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3895,6 +4138,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -3979,6 +4225,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -4082,6 +4331,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 file kited/uids: 10123
 == rules: no IPv6 chain, hotspot fallback on: up (exit 0)
 err: eBPF data plane up (in the core): attached [wlan0 egress, lo ingress], missing [], generation 1
@@ -4115,6 +4367,9 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 call: iptables -w 64 -t mangle -S
 call: ip6tables -w 64 -t mangle -S
 call: ip -4 rule show
@@ -4204,6 +4459,9 @@ call: ip route flush table 2024
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
 == rules, noise: legacy clean-up (FAKE6 = the old address, several interfaces) (exit 0)
 out: iptables out: -w 64 -t mangle -D PREROUTING -j CONCORD_PRE
 out: iptables out: -w 64 -t mangle -F CONCORD_PRE
@@ -4276,6 +4534,9 @@ out: iptables out: -w 64 -t mangle -X CONCORD_EB_APP
 out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -F CONCORD_EB_FC
 out: iptables out: -w 64 -t filter -X CONCORD_EB_FC
+out: iptables out: -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -F CONCORD_EB_FC_NEW
+out: iptables out: -w 64 -t filter -X CONCORD_EB_FC_NEW
 err: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
 log: [<time>] <rules> down: by (not set); parents: <p>
 log: [<time>] ebpf: upgrade: leftovers of the removed iptables data plane / v6fake.sh cleaned up
@@ -4351,3 +4612,6 @@ call: iptables -w 64 -t mangle -X CONCORD_EB_APP
 call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC
 call: iptables -w 64 -t filter -F CONCORD_EB_FC
 call: iptables -w 64 -t filter -X CONCORD_EB_FC
+call: iptables -w 64 -t filter -D OUTPUT -j CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -F CONCORD_EB_FC_NEW
+call: iptables -w 64 -t filter -X CONCORD_EB_FC_NEW
