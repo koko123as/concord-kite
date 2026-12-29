@@ -234,6 +234,13 @@ fn barrier(r: &Rule) -> Option<&'static str> {
 /// The rule-order gate: Ok when GEOIP,CN,DIRECT comes before every rule that could send a CN
 /// address anywhere but direct (see the module notes); otherwise the first rule that stops it.
 pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
+    cn_direct_gate_with(rules, &|_, _| false)
+}
+
+/// `cn_direct_gate` where `covered(index, rule)` (1-based index) marks rules that are not
+/// barriers because the data plane handles them itself: process rules whose apps are excluded from
+/// the CN direct networks by uid (cnx.rs).
+pub fn cn_direct_gate_with(rules: &[Rule], covered: &dyn Fn(usize, &Rule) -> bool) -> Result<(), GateReason> {
     let anchor = rules.iter().position(Rule::is_anchor).map(|i| i + 1).unwrap_or(0);
     for (i, r) in rules.iter().enumerate() {
         if r.is_anchor() {
@@ -245,6 +252,9 @@ pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
         if r.target == "DIRECT" && !r.kind.is_empty() {
             continue;
         }
+        if covered(i + 1, r) {
+            continue;
+        }
         if let Some(what) = barrier(r) {
             return Err(GateReason::Barrier { index: i + 1, rule: r.raw.clone(), what });
         }
@@ -254,6 +264,11 @@ pub fn cn_direct_gate(rules: &[Rule]) -> Result<(), GateReason> {
 
 /// The gate for a whole generated profile: rule mode (no `mode:` or `mode: rule`), then the rules.
 pub fn profile_gate(cfg: &Map) -> Result<(), GateReason> {
+    profile_gate_with(cfg, &|_, _| false)
+}
+
+/// `profile_gate` with `cn_direct_gate_with`'s `covered`.
+pub fn profile_gate_with(cfg: &Map, covered: &dyn Fn(usize, &Rule) -> bool) -> Result<(), GateReason> {
     if let Some(m) = cfg.get("mode").and_then(Value::as_str) {
         if !m.trim().eq_ignore_ascii_case("rule") {
             return Err(GateReason::Mode(m.trim().to_string()));
@@ -263,7 +278,7 @@ pub fn profile_gate(cfg: &Map) -> Result<(), GateReason> {
         Some(Value::Arr(a)) => a.iter().map(Rule::from_value).collect(),
         _ => Vec::new(),
     };
-    cn_direct_gate(&rules)
+    cn_direct_gate_with(&rules, covered)
 }
 
 /// What the generator decided for one profile.

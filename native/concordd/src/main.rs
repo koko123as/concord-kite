@@ -23,6 +23,7 @@ mod api;
 mod apk;
 mod apps;
 mod cngate;
+mod cnx;
 mod corebin;
 mod ebpf;
 mod exitip;

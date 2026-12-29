@@ -145,9 +145,16 @@ impl Def {
             Kind::Ifaces => only(&|c| c.is_ascii_alphanumeric() || "+._ -".contains(c))
                 .then_some(())
                 .ok_or(format!("{k} 含不允许的字符")),
-            Kind::Packages => only(&|c| c.is_ascii_alphanumeric() || "._ ".contains(c))
-                .then_some(())
-                .ok_or(format!("{k} 含不允许的字符")),
+            // `package` (every user) or `user:package` (one Android user)
+            Kind::Packages => {
+                if !only(&|c| c.is_ascii_alphanumeric() || "._ :".contains(c)) {
+                    Err(format!("{k} 含不允许的字符"))
+                } else if v.split_whitespace().any(|w| crate::apps::Entry::parse(w).is_none()) {
+                    Err(format!("{k} 每项要是 包名 或 用户ID:包名"))
+                } else {
+                    Ok(())
+                }
+            }
             Kind::Ipv4List => only(&|c| c.is_ascii_digit() || c == '.' || c == ' ')
                 .then_some(())
                 .ok_or(format!("{k} 只能填 IPv4 地址")),
@@ -588,6 +595,11 @@ mod tests {
         assert_eq!(v("SUB_UA", "a$b").unwrap_err(), "SUB_UA 含不允许的字符");
         assert!(v("HOTSPOT_IFACES", "ap+ rndis0 bt-pan").is_ok());
         assert!(v("BYPASS_PACKAGES", "com.a com/b").is_err());
+        // per-user entries (NetProxy's 用户ID:包名) next to bare package names
+        assert!(v("BYPASS_PACKAGES", "com.a 0:com.b 10:com.b").is_ok());
+        assert!(v("PROXY_PACKAGES", "").is_ok());
+        assert_eq!(v("PROXY_PACKAGES", "x:com.a").unwrap_err(), "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名");
+        assert!(v("PROXY_PACKAGES", ":com.a").is_err() && v("PROXY_PACKAGES", "10:").is_err());
         assert!(v("GEO_UPDATE_HOURS", "168").is_ok());
     }
 
