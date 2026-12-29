@@ -192,6 +192,7 @@ impl SelfBypassMode {
     }
 }
 pub mod asm;
+pub mod cgroup_attach;
 pub mod cgroup_mark;
 #[cfg(test)]
 mod cgroup_mark_tests;
