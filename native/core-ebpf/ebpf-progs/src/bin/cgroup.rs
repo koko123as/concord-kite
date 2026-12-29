@@ -1352,4 +1352,6 @@ fn peer_v6(raw: *mut bpf_sock_addr, enable_native_ipv6: bool) -> i32 {
 
 prog!("cgroup/getpeername4", sb_ebpf_peer4_c, bpf_sock_addr, |c| peer_v4(c));
 prog!("cgroup/getpeername6", sb_ebpf_peer6_c, bpf_sock_addr, |c| peer_v6(c, true));
+prog!("cgroup/getpeername6_mapped", sb_ebpf_peer6_mapped_c, bpf_sock_addr, |c| peer_v6(c, false));
+
 license!();
