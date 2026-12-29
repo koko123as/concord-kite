@@ -230,6 +230,9 @@ fn gen() {
     full(&mut g, "full-dns-flow.yaml");
     g.ini("SUB_DNS", "1");
     g.case(&mut c, "full-sub-dns-flow", 0); // flow-style dns block, "rule-set:a,b"
+    full(&mut g, "full-dns-proxied.yaml");
+    g.ini("SUB_DNS", "1");
+    g.case(&mut c, "full-sub-dns-proxied", 0); // DoH through a group, no proxy-server-nameserver: plain one added
     full(&mut g, "full-dns.yaml");
     g.ini("SUB_DNS", "1");
     g.no_sub_dns = true;

@@ -252,6 +252,44 @@ fn rule_set_refs(s: &str) -> Vec<&str> {
     out
 }
 
+/// proxy-server-nameserver added to a subscription's dns block that sends its lookups through a
+/// proxy and names none: plain DNS (no TLS, no proxy), as the built-in template's first two
+/// entries, so the nodes' own names never wait for a lookup through those nodes.
+const PROXY_SERVER_NS: &[&str] = &["223.5.5.5", "119.29.29.29"];
+
+/// The outbound a nameserver entry goes through, mihomo style: the URL fragment's first `&` part
+/// without `=` (`https://dns.google/dns-query#节点选择`, `tls://1.1.1.1#PROXY&h3=true`); None for
+/// none or DIRECT.
+fn ns_detour(entry: &str) -> Option<&str> {
+    let (_, frag) = entry.split_once('#')?;
+    let name = frag.split('&').next()?.trim();
+    (!name.is_empty() && !name.contains('=') && !name.eq_ignore_ascii_case("DIRECT")).then_some(name)
+}
+
+/// A dns block whose nameservers (nameserver, fallback, nameserver-policy) go through a proxy
+/// while it names no proxy-server-nameserver: the core then resolves the nodes' own names with
+/// those nameservers, through the nodes (a node given by name never connects). The first such
+/// outbound; None when the block is fine.
+fn proxied_nameserver_without_server_ns(d: &Map) -> Option<String> {
+    let given = |v: Option<&Value>| match v {
+        Some(Value::Arr(a)) => !a.is_empty(),
+        Some(Value::Str(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    if given(d.get("proxy-server-nameserver")) {
+        return None;
+    }
+    fn first(v: &Value) -> Option<String> {
+        match v {
+            Value::Str(s) => ns_detour(s).map(str::to_string),
+            Value::Arr(a) => a.iter().find_map(first),
+            Value::Obj(m) => m.iter().find_map(|(_, v)| first(v)),
+            _ => None,
+        }
+    }
+    ["nameserver", "fallback", "nameserver-policy"].iter().find_map(|k| d.get(k).and_then(first))
+}
+
 /// drop every dns entry that references a rule-set the profile does not define
 fn drop_rule_sets(node: &mut Value, keep: &[String]) -> usize {
     let bad = |v: &str| rule_set_refs(v).iter().any(|r| !keep.iter().any(|k| k == r));
@@ -426,6 +464,16 @@ pub fn build(p: &Params, src: Sources) -> R<String> {
                     }
                     if dropped > 0 {
                         warn(&format!("rule-set entries dropped: {dropped}"));
+                    }
+                    if let Some(via) = proxied_nameserver_without_server_ns(&nd) {
+                        nd.insert(
+                            "proxy-server-nameserver",
+                            Value::Arr(PROXY_SERVER_NS.iter().map(|s| Value::str(*s)).collect()),
+                        );
+                        warn(&format!(
+                            "INFO: the subscription's DNS goes through \"{via}\" and names no proxy-server-nameserver: node names resolve with {} (no loop through the nodes)",
+                            PROXY_SERVER_NS.join(", ")
+                        ));
                     }
                     dns = Some(nd);
                     from_sub = true;
@@ -994,6 +1042,40 @@ mod tests {
             json::compact(&v),
             r#"{"nameserver-policy":{"rule-set:a":["1.1.1.1"]},"fallback-filter":{"geosite":["keep"]}}"#
         );
+    }
+
+    #[test]
+    fn nameserver_detours() {
+        assert_eq!(ns_detour("https://dns.google/dns-query#节点选择"), Some("节点选择"));
+        assert_eq!(ns_detour("tls://1.1.1.1#PROXY&h3=true"), Some("PROXY"));
+        assert_eq!(ns_detour("https://1.1.1.1/dns-query#h3=true"), None);
+        assert_eq!(ns_detour("https://1.1.1.1/dns-query#DIRECT"), None);
+        assert_eq!(ns_detour("https://1.1.1.1/dns-query#direct&ecs=1.2.3.0/24"), None);
+        assert_eq!(ns_detour("223.5.5.5"), None);
+        assert_eq!(ns_detour("https://1.1.1.1/dns-query#"), None);
+    }
+
+    #[test]
+    fn proxied_dns_needs_a_proxy_server_nameserver() {
+        let map = |y: &str| yaml::load(y).unwrap().as_obj().unwrap().clone();
+        let d = map("nameserver: ['https://dns.google/dns-query#节点选择', 223.5.5.5]\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d).as_deref(), Some("节点选择"));
+        let d = map("nameserver: [223.5.5.5]\nfallback: ['tls://8.8.8.8#PROXY']\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d).as_deref(), Some("PROXY"));
+        let d = map("nameserver: [223.5.5.5]\nnameserver-policy:\n  'geosite:google': ['https://dns.google/dns-query#谷歌服务']\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d).as_deref(), Some("谷歌服务"));
+        let d = map("nameserver-policy:\n  'geosite:google': 'https://dns.google/dns-query#G'\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d).as_deref(), Some("G"));
+        // the block names its own: left alone
+        let d = map("nameserver: ['https://dns.google/dns-query#节点选择']\nproxy-server-nameserver: [223.5.5.5]\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d), None);
+        // nothing through a proxy: nothing to add
+        let d = map("nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query#DIRECT']\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d), None);
+        // an empty list counts as none
+        let d = map("nameserver: ['tls://1.1.1.1#P']\nproxy-server-nameserver: []\n");
+        assert_eq!(proxied_nameserver_without_server_ns(&d).as_deref(), Some("P"));
+        assert!(PROXY_SERVER_NS.iter().all(|s| !s.contains('#') && !s.contains("://")));
     }
 
     #[test]
