@@ -1,0 +1,182 @@
+concord-kite: the installed socket hook is called for every socket the core creates (Sockets::route, listener binds, transparent reply sockets, dns.listen, the controller, the TUN redirect listener)
+
+diff --git a/crates/controller/src/lib.rs b/crates/controller/src/lib.rs
+index 4e98217..598e257 100644
+--- a/crates/controller/src/lib.rs
++++ b/crates/controller/src/lib.rs
+@@ -86,7 +86,15 @@ async fn listen(address: &str) -> io::Result<TcpListener> {
+         Ok(addr) if addr.ip() == Ipv6Addr::UNSPECIFIED => {
+             concord_platform::listen_wildcard(addr.port())
+         }
+-        _ => TcpListener::bind(address).await,
++        _ => {
++            let listener = TcpListener::bind(address).await?;
++            // Bound already: tokio binds as it creates.
++            concord_common::ext::register_socket(
++                &listener,
++                concord_common::ext::SocketRole::Listener,
++            )?;
++            Ok(listener)
++        }
+     }
+ }
+ 
+diff --git a/crates/engine/src/dns_server.rs b/crates/engine/src/dns_server.rs
+index d786dfe..91f6dcd 100644
+--- a/crates/engine/src/dns_server.rs
++++ b/crates/engine/src/dns_server.rs
+@@ -62,6 +62,7 @@ impl Drop for DnsServer {
+ 
+ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io::Result<Socket> {
+     let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
++    concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     if mark != 0 {
+         concord_platform::set_routing_mark(&socket, mark)?;
+     }
+diff --git a/crates/inbound/src/bind.rs b/crates/inbound/src/bind.rs
+index 6e4dbc3..2103a5c 100644
+--- a/crates/inbound/src/bind.rs
++++ b/crates/inbound/src/bind.rs
+@@ -77,6 +77,7 @@ fn new_socket(
+         Err(_) if protocol.is_some() => Socket::new(domain, ty, None)?,
+         Err(err) => return Err(err),
+     };
++    concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     concord_platform::prepare_listener(&socket, addr.is_ipv6() && wildcard)?;
+     apply_mark(&socket, mark)?;
+     Ok(socket)
+@@ -144,6 +145,7 @@ pub(crate) fn bind_udp_ephemeral(
+     mark: u32,
+ ) -> io::Result<(UdpSocket, SocketAddr)> {
+     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
++    concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+     apply_mark(&socket, mark)?;
+     let udp = finish_udp(socket, addr, None)?;
+     let bound = udp.local_addr()?;
+diff --git a/crates/net/src/sockets.rs b/crates/net/src/sockets.rs
+index 30d2923..a909257 100644
+--- a/crates/net/src/sockets.rs
++++ b/crates/net/src/sockets.rs
+@@ -7,6 +7,7 @@ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+ use concord_common::addr::{unmap, unmap_socket};
++use concord_common::ext::SocketRole;
+ use concord_common::{
+     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
+ };
+@@ -149,7 +150,7 @@ impl Sockets {
+             socket,
+             keeps_identifier,
+         } = icmp_echo_socket(domain_of(dst), protocol)?;
+-        self.route(&socket, opts, dst)?;
++        self.route(&socket, opts, dst, SocketRole::Icmp)?;
+         let any = match dst {
+             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+@@ -212,10 +213,20 @@ impl Sockets {
+         }
+     }
+ 
+-    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+-        if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
++    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr, role: SocketRole) -> io::Result<()> {
++        let raw = raw_socket_of(socket);
++        if self.held.guard(&*self.platform, raw) == Protection::Refused {
+             return Err(io_error("the host did not keep the socket out of its VPN"));
+         }
++        let token = concord_common::ext::socket_created(raw.0, role)?;
++        let routed = self.bind_route(socket, opts, dest);
++        if routed.is_err() {
++            concord_common::ext::socket_released(token);
++        }
++        routed
++    }
++
++    fn bind_route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+         if let Some((name, index)) = self.resolve_interface(opts, dest)? {
+             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
+         }
+@@ -259,7 +270,7 @@ impl Sockets {
+     fn open_tcp(&self, endpoint: SocketAddr, opts: &SockOpts) -> io::Result<Socket> {
+         self.check_pressure()?;
+         let socket = Self::new_tcp_socket(opts, domain_of(endpoint.ip()))?;
+-        self.route(&socket, opts, endpoint.ip())?;
++        self.route(&socket, opts, endpoint.ip(), SocketRole::Outbound)?;
+         Self::configure_tcp(&socket, opts)?;
+         socket.set_nonblocking(true)?;
+         Ok(socket)
+@@ -332,7 +343,9 @@ impl SocketFactory for Sockets {
+         opts: &SockOpts,
+     ) -> io::Result<()> {
+         let dest = dest.unwrap_or(if ipv6 { ANY_GLOBAL_V6 } else { ANY_GLOBAL_V4 });
+-        with_foreign_socket(socket, |socket| self.route(socket, opts, dest))?
++        with_foreign_socket(socket, |socket| {
++            self.route(socket, opts, dest, SocketRole::Outbound)
++        })?
+     }
+ 
+     async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
+@@ -369,7 +382,7 @@ impl SocketFactory for Sockets {
+         let peer = unmap(peer);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
+-        self.route(&socket, opts, peer)?;
++        self.route(&socket, opts, peer, SocketRole::Outbound)?;
+         prepare_udp_socket(&socket)?;
+         if opts.tunnel_udp_buffers {
+             grow_udp_buffers(&socket, self.udp_buffer);
+@@ -387,7 +400,7 @@ impl SocketFactory for Sockets {
+         let local = unmap_socket(local);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
+-        self.route(&socket, opts, route_as(local))?;
++        self.route(&socket, opts, route_as(local), SocketRole::Outbound)?;
+         prepare_udp_socket(&socket)?;
+         if opts.tunnel_udp_buffers {
+             grow_udp_buffers(&socket, self.udp_buffer);
+@@ -406,7 +419,7 @@ impl SocketFactory for Sockets {
+         let local = unmap_socket(local);
+         self.check_pressure()?;
+         let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
+-        self.route(&socket, opts, route_as(local))?;
++        self.route(&socket, opts, route_as(local), SocketRole::Listener)?;
+         // On Windows SO_REUSEADDR lets another socket take a port that is in use.
+         #[cfg(unix)]
+         {
+diff --git a/crates/platform/src/listen.rs b/crates/platform/src/listen.rs
+index 8320131..2c25d74 100644
+--- a/crates/platform/src/listen.rs
++++ b/crates/platform/src/listen.rs
+@@ -38,6 +38,7 @@ pub fn bind_wildcard<T>(
+ pub fn listen_wildcard(port: u16) -> io::Result<TcpListener> {
+     bind_wildcard(port, |addr| {
+         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+         crate::prepare_listener(&socket, addr.is_ipv6())?;
+         socket.bind(&addr.into())?;
+         socket.listen(LISTEN_BACKLOG)?;
+diff --git a/crates/platform/src/tproxy_udp.rs b/crates/platform/src/tproxy_udp.rs
+index 1d83222..ea67cfe 100644
+--- a/crates/platform/src/tproxy_udp.rs
++++ b/crates/platform/src/tproxy_udp.rs
+@@ -59,6 +59,7 @@ mod linux {
+             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+         }
+         let socket = Socket::new(Domain::for_address(from), Type::DGRAM, None)?;
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::TransparentReply)?;
+         socket.set_reuse_address(true)?;
+         if from.is_ipv6() {
+             socket.set_ip_transparent_v6(true)?;
+diff --git a/crates/tun/src/redirect/listener.rs b/crates/tun/src/redirect/listener.rs
+index 5f9f893..59efde3 100644
+--- a/crates/tun/src/redirect/listener.rs
++++ b/crates/tun/src/redirect/listener.rs
+@@ -20,6 +20,7 @@ const KEEP_ALIVE_PROBES: u32 = 9;
+ pub(crate) fn bind() -> io::Result<TcpListener> {
+     concord_platform::bind_wildcard(0, |addr| {
+         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
++        concord_common::ext::register_socket(&socket, concord_common::ext::SocketRole::Listener)?;
+         if addr.is_ipv6() {
+             socket.set_only_v6(false)?;
+         }
