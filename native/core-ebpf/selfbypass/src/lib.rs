@@ -202,6 +202,9 @@ pub mod process_tracker;
 #[cfg(test)]
 mod process_tracker_tests;
 pub mod procfs;
+pub mod programs;
+#[cfg(test)]
+mod programs_tests;
 pub mod selection;
 #[cfg(test)]
 mod selection_tests;
