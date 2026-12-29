@@ -26,6 +26,7 @@ mod cngate;
 mod cnx;
 mod corebin;
 mod ebpf;
+mod ebpfdiag;
 mod ebpfprobe;
 mod exitip;
 mod fake6;
@@ -35,6 +36,7 @@ mod geo;
 mod http;
 mod json;
 mod mmdb;
+mod mode;
 mod module;
 mod paths;
 mod profile;
@@ -48,6 +50,7 @@ mod updater;
 mod util;
 mod web;
 mod wifidirect;
+mod wifipolicy;
 mod yaml;
 
 use std::io::{BufRead, BufReader, Write};
@@ -120,6 +123,8 @@ fn serve(p: Arc<Paths>) -> i32 {
     if supervise {
         supervisor::start(p.clone());
         updater::start(p.clone());
+        // Wi-Fi policy (docs/ebpf-config.md §12.4): idle while WIFI_POLICY_ENABLED=0
+        wifipolicy::start(p.clone());
     }
     // the core's eBPF data plane, followed while the helper rules are up (tests: with
     // CONCORD_EBPF_POLL_MS even without supervision)

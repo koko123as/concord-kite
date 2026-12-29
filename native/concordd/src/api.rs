@@ -269,6 +269,8 @@ fn api(p: &Paths, req: &Request) -> R {
         "diag" => diag(&c),
         "exitip" => exitip(&c),
         "ebpf_probe" => ebpf_probe(&c),
+        "ebpf_diag" => ebpf_diag(&c),
+        "mode" => mode(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
     }
 }
@@ -315,7 +317,7 @@ fn status(c: &Ctx) -> R {
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiDirect\":{},\"localPlane\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiPolicy\":{},\"localPlane\":{},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
@@ -332,8 +334,9 @@ fn status(c: &Ctx) -> R {
             crate::fake6::status_json(p, &c.ini),
             // the rule-order gate of eBPF CN direct, as the last generation decided (cngate.rs)
             crate::cngate::status_json(&p.run),
-            // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list, the Wi-Fi seen, who set the mode (wifidirect.rs)
-            crate::wifidirect::status_json(p, &c.ini),
+            // Wi-Fi policy (docs/ebpf-config.md §12.4): enabled, mode, wifi, ssid, active,
+            // defaultMode, note (wifipolicy.rs)
+            crate::wifipolicy::status_json(p, &c.ini),
             crate::ebpf::local_plane_status(p, &c.ini),
             // when the running profile was last generated: the panel reads groups / mode again
             mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
@@ -654,6 +657,10 @@ fn settings(c: &Ctx) -> R {
     }
     if upd {
         crate::updater::wake();
+    }
+    // the Wi-Fi policy reads WIFI_* itself: let it look again now (wifipolicy.rs)
+    if changed.iter().any(|k| k.starts_with("WIFI_")) {
+        crate::wifipolicy::wake();
     }
     let mut res = String::new();
     if rs && c.running() {
@@ -1200,6 +1207,94 @@ fn ebpf_probe(c: &Ctx) -> R {
             let d = if why.is_empty() { format!("退出码 {}", o.code) } else { why.to_string() };
             Err(fail_d("eBPF 诊断失败", &d, "500 Internal Server Error"))
         }
+    }
+}
+
+/// a=ebpf_diag (GET): the core's eBPF preflight for the current settings, run by concordd
+/// (`concord tools ebpf status --json`, docs/ebpf-config.md §11); `scope` = configured (default) /
+/// all / local / shared; `raw=1` answers the report itself (snake_case fields as the core writes
+/// them) instead of the readable text.
+fn ebpf_diag(c: &Ctx) -> R {
+    static DIAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_g) = DIAG.try_lock() else {
+        return Err(fail("eBPF 诊断正在进行，请稍后再试", "409 Conflict"));
+    };
+    let scope = qs(&c.req.query, "scope");
+    let raw = qs(&c.req.query, "raw") == "1";
+    match crate::ebpfdiag::run(c.p, &c.ini, &scope, raw) {
+        Ok(crate::ebpfdiag::Diag::Raw(r)) => Ok(ok(&format!("\"report\":{r}"))),
+        Ok(crate::ebpfdiag::Diag::Text(t)) => Ok(ok(&format!("\"text\":{}", json_str(&t)))),
+        Err(e) => Err(fail_d("eBPF 诊断失败", &e, "500 Internal Server Error")),
+    }
+}
+
+/// a=mode: GET the default / actual / core mode; POST `mode=rule|global|direct` saves the default
+/// mode (run/mode.json) and brings the core to the actual mode (mode.rs). As NetProxy
+/// `internal/host/mode.go::ApplyMode`: the saved default mode is kept when the runtime switch
+/// fails (no rollback), and the answer says it was saved but not applied.
+fn mode(c: &Ctx) -> R {
+    use crate::mode::{self as m, State};
+    let p = c.p;
+    let body_mode = || {
+        let q = qs(&c.req.query, "mode");
+        if q.is_empty() {
+            qs(c.body_text().trim(), "mode")
+        } else {
+            q
+        }
+    };
+    let view = |st: &State| {
+        let prof = m::profile_mode(&p.run);
+        format!(
+            "\"defaultMode\":{},\"actualMode\":{},\"available\":[\"rule\",\"global\",\"direct\"]",
+            json_str(&m::default_mode_for(st, &prof)),
+            json_str(&m::actual_for(st, &c.ini, &prof))
+        )
+    };
+    if c.req.method != "POST" {
+        let st = State::load(&p.run);
+        let core = if c.running() { m::core_mode(p, &c.ini).unwrap_or_default() } else { String::new() };
+        return Ok(ok(&format!("{},\"coreMode\":{}", view(&st), json_str(&core))));
+    }
+    let want = m::norm(&body_mode());
+    if want.is_empty() {
+        return Err(bad("mode 只能是 rule、global 或 direct"));
+    }
+    let _g = lock!(c);
+    let mut st = State::load(&p.run);
+    if st.saved != want {
+        st.saved = want.clone();
+        st.save(&p.run);
+    }
+    crate::util::log(p, "mode", &format!("默认模式已保存为 {want}"));
+    let apply = || -> Result<(), String> {
+        let last = c.apply_json();
+        // the same success the Wi-Fi policy takes (wifipolicy.rs evaluate): OK or SAVED
+        if last.contains("\"state\":\"OK\"") || last.contains("\"state\":\"SAVED\"") {
+            Ok(())
+        } else {
+            Err(last)
+        }
+    };
+    let st = State::load(&p.run);
+    match m::switch(p, &c.ini, &apply) {
+        Ok(sw) => {
+            let how = match sw {
+                m::Switched::Saved => "saved",
+                m::Switched::Patched(_) => "patched",
+                m::Switched::Reloaded(_) => "reloaded",
+            };
+            Ok(ok(&format!("{},\"persisted\":true,\"runtimeSynced\":{},\"how\":\"{how}\"", view(&st), how != "saved")))
+        }
+        Err(e) => Ok(json(
+            "500 Internal Server Error",
+            format!(
+                "{{\"ok\":false,\"error\":{},\"detail\":{},{},\"persisted\":true,\"runtimeSynced\":false}}",
+                json_str("默认模式已保存，但运行时同步失败"),
+                json_str(&redact(&e, &c.tok)),
+                view(&st)
+            ),
+        )),
     }
 }
 
