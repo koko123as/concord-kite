@@ -191,8 +191,12 @@ jobs:
           fi
           echo "KITE_EBPF_OBJ_DIR=$out" >> "$GITHUB_ENV"
 
-      - name: Loader ABI tables (full build)
-        run: cargo +stable test --release -j1 -p core-ebpf-loader --test abi_tables -- --ignored
+      # abi / asm / loader unit and fixture tests (not part of the root package's cargo test),
+      # then the full-build ABI table check on the objects built above
+      - name: Loader tests (unprivileged) and ABI tables (full build)
+        run: |
+          cargo +stable test --release -j1 -p core-ebpf-abi -p core-ebpf-asm -p core-ebpf-loader
+          cargo +stable test --release -j1 -p core-ebpf-loader --test abi_tables -- --ignored
 
       # core-ebpf-loader: the rewritten objects through the running kernel's verifier (real
       # bpf(2)); cargo stays the runner user, only the test binary runs under sudo
