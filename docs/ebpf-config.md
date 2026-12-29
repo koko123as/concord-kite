@@ -300,10 +300,11 @@ local:
   `concord6`——由 core-ebpf 在首次 `initialize` 用 netlink / bpf 系统调用清理一次，只用旧默认值
   （steer mark `0x10000000`、表 2026、pref 7990，不读 settings.ini 的退役行），完成后写
   `run/legacy-kited.done`，之后不再执行；concordd 只删自己的旧文件（`run/kited/` 等）。
-- r9 的 iptables 链（`CONCORD_EB_*` 及其在 mangle / nat 内置链里的跳转）：**待用户确认**。
+- r9 的 iptables 遗留（r9 `rules.rs::aux_down` 拆的那一套：iptables / ip6tables 的 mangle / nat / filter 表里
+  `CONCORD_EB_*` 命名链及其在内置链的跳转、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 记录的 FORWARD REJECT）：**待用户确认**。
   建议：`customize.sh` 在升级安装时一次性删除（设备 Shell 只允许四个入口脚本，iptables 又不能由
   concordd 执行；安装在系统运行中进行时，这是唯一能在本次开机内清掉它们的位置），只删跳转与这些
-  命名链、命令失败忽略，不加任何新规则。备选：不清理，靠模块升级必经的重启自然消失（iptables 不跨
+  命名链 / 规则、命令失败忽略，不加任何新规则。备选：不清理，靠模块升级必经的重启自然消失（iptables 不跨
   重启），代价是升级到重启之间旧链仍在。用户确认前 B3 / customize.sh 都不实现这一项。
 - 统计不再读 pin 的 map，改走诊断（§11）。
 
@@ -352,8 +353,11 @@ local:
 ## 12. concordd 投影（settings → listener）
 
 concordd 在 `gen`（启动 / reload）时从 settings.ini（schema 6，`docs/settings-schema-6.md`）写出完整
-listener。原则（同 NetProxy）：两路都显式写 `data-plane`（默认都投影 `socket_assign`）；禁用的一路
-只写 `enabled: false`；其余字段只写与 sing-box 默认不同或 concordd 必须给出的值。
+listener。原则同 NetProxy（`ARCHITECTURE.md`「eBPF 与 TUN」）：两路都显式写 `data-plane`（缺省都投影
+`socket_assign`，不依赖核心的不同默认值；`cgroup` / `packet_rewrite` 是手动兼容选择，不接受旧 `tc` 别名、
+不静默回退）；禁用的一路可保存全部偏好，但运行时只写 `enabled: false`。
+
+### 12.1 新装默认（照 NetProxy `src/defaults/inbound/android.json`，Q10 已定案）
 
 ```yaml
 listeners:
@@ -363,48 +367,120 @@ listeners:
   - name: kite-ebpf
     type: ebpf
     network: [tcp, udp]               # EBPF_NETWORK
-    udp-timeout: 300                  # EBPF_UDP_TIMEOUT
+    udp-timeout: 300                  # EBPF_UDP_TIMEOUT（android.json "5m"）
     tc-priority: 1                    # EBPF_TC_PRIORITY
-    dns-hijack: [any:53]              # 任一 dns-mode ≠ off
+    dns-hijack: [any:53]              # 运行时任一启用路径的 dns-mode ≠ off
     local:
       enabled: true                   # EBPF_LOCAL_ENABLED
       data-plane: socket_assign       # EBPF_LOCAL_DATA_PLANE
-      dns-mode: respect_policy        # EBPF_LOCAL_DNS_MODE
+      dns-mode: respect_policy        # EBPF_LOCAL_DNS_MODE（实际模式 direct 时投影 off，§12.3）
       ipv6: true                      # EBPF_LOCAL_IPV6
+      bypass-private-address: true    # EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS（= sing-box 默认，可省略）
       bypass-mark:
         - {mark: 0x2000000, mask: 0x2000000}   # ROUTING_MARK，另加 EBPF_LOCAL_BYPASS_MARK
-      bypass-rule-set: [kite-bypass]  # + kite-cn（EBPF_BYPASS_CN=1）+ EBPF_LOCAL_BYPASS_RULE_SET
-      exclude-uid: [10123, 1010123]   # APP_MODE=bypass 的「用户ID:包名」解析结果
-      exclude-package: [com.example]  # APP_MODE=bypass 的不带用户 ID 的包名
+      bypass-rule-set: [kite-bypass, kite-cn]  # kite-cn：EBPF_LOCAL_BYPASS_CN=1；再加 EBPF_LOCAL_BYPASS_RULE_SET
+      # include-uid / exclude-uid / exclude-uid-range：分应用与 ROOT_POLICY 的结果（§12.2）
       # fake6: fd00:c0c0::1           # IPV6_FAKE=1
     shared:
-      enabled: false                  # EBPF_SHARED_ENABLED=0：只写这一项
+      enabled: false                  # EBPF_SHARED_ENABLED=0：运行时只写这一项
 rule-providers:
   kite-bypass: {type: file, behavior: ipcidr, format: text, path: ./providers/kite-bypass.txt}
+  kite-cn: {type: file, behavior: ipcidr, format: text, path: ./providers/kite-cn.txt}
 ```
 
-- uid / 包（brief「四」）：`用户ID:包名` 由 concordd 在启动 / reload 时解析为 uid（所有用户 → 每个用户的
-  uid，同 NetProxy）写进 `include-uid`（APP_MODE=proxy）/ `exclude-uid`（bypass）；不带用户 ID 的 `包名`
-  写进 `include-package` / `exclude-package`，由核心按 sing-box 解析（推断：brief「四」两句合起来的分工）。
-  `EBPF_LOCAL_INCLUDE_ANDROID_USER` 原样写 `include-android-user`。proxy 模式下解析结果为空（没有任何
-  include）时写 `exclude-uid-range: ["0:4294967294"]`（什么都不接管）。不热刷新：装卸应用后要 reload。
-- `HOTSPOT_IFACES` 迁移到 `EBPF_SHARED_INTERFACE` 时通配展开为固定列表（见 settings 文档）；核心只认精确名。
-- concordd 只生成配置、启停核心、面板：不执行 `ip` / `iptables` / `ip6tables` / `tc`，不碰 fake6、
-  路由、cgroup、bpffs。
+shared 启用时（保存的偏好即 android.json 的 shared 段）：
 
-## 13. 待定清单（等用户答复，不擅自定）
+```yaml
+    shared:
+      enabled: true
+      data-plane: socket_assign       # EBPF_SHARED_DATA_PLANE
+      dns-mode: hijack                # EBPF_SHARED_DNS_MODE（新装默认 hijack）
+      interface: [wlan2]              # EBPF_SHARED_INTERFACE（新装默认 wlan2）
+      ipv6: true                      # EBPF_SHARED_IPV6
+      bypass-private-address: true
+      bypass-rule-set: [kite-bypass, kite-cn]  # kite-cn：EBPF_SHARED_BYPASS_CN=1
+      # allow-default-upstream-interface 默认 false（EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0），不写
+```
 
-| 编号 | 问题 | 建议方案 | 影响分支 |
-|---|---|---|---|
-| Q1 | sing-box `bypass` 动作在 concord 里的等价物 | A：无等价物；预匹配只认前导 `REJECT-DROP` 端口丢弃，其余目标即停；shared bypass 流缓存的规则分支恒 false | B1g、B1d、B2 |
-| Q2 | concord 规则 → 静态包条件映射；`GEOIP,LAN` 是否算 ip_is_private；sniffer override 是否为屏障 | §8 映射表；`GEOIP,LAN` 不算；override 生效时 IP 条件为屏障 | B1g、B2 |
-| Q3 | 出站模式（rule / global / direct）对预匹配的影响 | 只在 rule 模式编译；global / direct 预匹配为空；模式切换与规则启停经 hooks 重编译 | B1g、B2 |
-| Q4 | 诊断传输：Clash REST 还是 JSON-RPC | Clash REST：`GET /ebpf`、`GET /ebpf?deep=true` | B1h、B2（0001）、B3、B4 |
-| Q5 | `map_count`（iter + kfunc + CO-RE）怎么做 | A：Rust 手拼指令 + 运行时解析 kfunc id；不行退到扫描兜底、报不可用 | B1h |
-| Q6 | fake6 的 BPF 兜底（`FAKE6_DROP`）是否保留 | 不保留：BPF 无 fake6 逻辑，dummy 自然丢弃 | B1b、B1e |
-| Q7 | BPF 实现形态：aya-ebpf Rust 逐文件重写，还是保留上游 C | aya Rust 重写（Go asm 程序用 Rust 原始指令移植），只出 bpfel；验证器行为靠 CI 与真机重验 | 全部 B1 |
-| Q8 | fake6 与 local socket_assign 的配合（G0 第 3 块 Q3） | local egress 程序额外挂到 `concord6`，诊断单列 role | B1b、B1e |
-| Q9 | 旧 kited / r9 遗留的一次性清理由谁执行 | 内核对象（tc 0x4b49 filter、`/sys/fs/bpf/kited`、表 2026 / pref 7990 规则与路由、r9 的 `concord6`）由 core-ebpf 在首次 `initialize` 用 netlink / bpf 系统调用清理一次（用旧默认值），完成后写 `run/legacy-kited.done`；r9 的 iptables 链（`CONCORD_EB_*`）不清理——模块升级必经重启，iptables 不跨重启；concordd 只删 `run/kited/` 等文件 | B1e、B3 |
-| Q10 | schema 6 新装默认：dns-mode、IPv6、shared 开关 | 新装取 sing-box 默认（`respect_policy`、IPv6=1、shared 关；data plane 例外按 brief 取 socket_assign）；迁移按用户原值映射（DNS_HIJACK=0 → `off`、IPV6_TPROXY=0 → 0），并写 INFO 提示 BLOCK_IPV6 删除后 IPv6 不再快速失败 | B3 |
-| Q11 | 需要特权的上游测试（约 180 个）与 benchmark 怎么跑（G0 第 3 块 Q4） | release.yml 加 sudo 集成测试 job 跑托管 runner 能跑的，其余 `#[ignore]` + `KITE_EBPF_PRIV=1` 本机 / 真机跑 | 全部 B1、CI |
-| Q12 | `testing/checksumoffload` 手工硬件工具是否移植（G0 第 3 块 Q5） | 移植为 `cargo xtask` 子命令，不进模块 | B1d |
+- 升级迁移不套新装默认，按用户原值映射（`DNS_HIJACK=1` → `hijack`、`0` → `off`，两路相同；
+  `IPV6_TPROXY` 原值；`PROXY_HOTSPOT` 原值；`EBPF_DIRECT_CN=1/2` → 两路 `*_BYPASS_CN=1`），见 settings 文档 §2.2。
+- `HOTSPOT_IFACES` 迁移到 `EBPF_SHARED_INTERFACE` 时通配展开为固定列表（见 settings 文档 §3）；核心只认精确名。
+
+### 12.2 分应用与 Root 策略（照 NetProxy `ARCHITECTURE.md`「分应用」、`internal/inbound/runtime.go::BuildWithResolver`、`filters.go::applyRootPolicy`、`config.go::validateRootUsers`）
+
+- 名单：`BYPASS_PACKAGES` / `PROXY_PACKAGES`。concordd 在启动 / reload 时按用户查 UID（`apps.rs::pkg_uids`），
+  合并到 local 的 `exclude-uid`（APP_MODE=bypass，NetProxy blacklist）或 `include-uid`（APP_MODE=proxy，
+  NetProxy whitelist），不写回 settings.ini，不维护 UID 缓存，不热刷新（装卸应用、UID 或用户范围变化后
+  要 reload）。`用户ID:包名` 只解析该用户；不带用户 ID 的 `包名` 由 concordd 展开为每个 Android 用户下的 UID
+  （NetProxy 名单只收 `<user-id>:<package>`，kite 保留旧写法的「所有用户」含义，仍由 concordd 解析，不再写
+  `include-package` / `exclude-package`）。找不到的包写一行 WARN，不报错（NetProxy `MissingPackages`）。
+- 白名单解析后与 include uid / range 都为空：运行时写 `exclude-uid-range: ["0:4294967294"]`（什么都不接管），
+  不生成空 include、不注入占位 UID。不自动加入 UID 0。
+- 仅 shared 启用时不查询应用 UID，不把本机名单当成热点客户端过滤器；名单不改变任何 dns-mode。
+- `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错（NetProxy `validateAppFilters`，
+  kite 的「分应用开启」= APP_MODE=proxy，或 APP_MODE=bypass 且名单非空；推断：kite 没有单独的开关）。
+- `ROOT_POLICY=default/include/exclude`（新装 `include`），只投影本机 UID 0，在名单合并之后执行：
+  - `default`：不干预。
+  - `exclude`：`exclude-uid` 加 0。
+  - `include`：当已有 include uid / range、或 APP_MODE=proxy 时 `include-uid` 加 0（空 include 本就表示不限
+    UID，不为接管 Root 把它收窄为只含 0）；从 `exclude-uid` 去掉 0，`exclude-uid-range` 中以 0 开头的区间改为
+    从 1 开始。于是空白名单 + include 只接管 Root。
+  - `include` 且 `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空但不含 0 → gen 报错
+    `接管 Root 进程需在 include-android-user 中包含 Android 用户 0`（不扩大用户范围）。
+  - 仅 shared 时不应用，也不因 ROOT_POLICY 变化重载。
+
+### 12.3 出站模式与运行时 DNS（照 NetProxy `ARCHITECTURE.md`「出站模式与网络策略」、`runtime.go::WithDNSBypass`）
+
+- 默认模式 = 生成配置的 `mode`（订阅 / 覆写决定）；实际模式 = 核心当前模式（`GET /configs`）。Wi-Fi 策略
+  （§12.4）只改实际模式，不改默认模式。
+- 实际模式为 `direct` 时，gen 把启用路径的 `dns-mode` 投影为 `off`（两路都 off 时不写 `dns-hijack`），
+  不改 settings.ini 里保存的偏好；离开 `direct` 恢复保存的偏好。
+- 切换顺序：模式保存与网络策略应用都持状态锁串行；只有有效入站 DNS 参数变化才重新生成并重载（listener
+  规格变化，核心关旧建新，已有连接可能中断）；DNS 参数不变时只经 Clash API `PATCH /configs` 切模式并
+  `GET /configs` 回读确认。API 失败不重载兜底，返回错误、写 service.log，保存的默认模式保留。
+- 启动 / 重载按同一份策略生成入站，启动后校准实际模式，避免启动后立刻再重载一次。
+
+### 12.4 Wi-Fi 自动切换（照 NetProxy `docs/guide/wifi-policy.md`、`ARCHITECTURE.md`「出站模式与网络策略」）
+
+- 设置（settings 文档 §2.3）：`WIFI_POLICY_ENABLED`（开关）、`WIFI_POLICY_MODE=blacklist/whitelist`、
+  `WIFI_BLACKLIST`、`WIFI_WHITELIST`、`WIFI_PROXY_ON_NON_WIFI`。开关与名单模式独立，关闭不清空名单、不改模式。
+- 判定（只在开关为 1 时运行）：按**实际默认出口**判断。默认出口是 Wi-Fi station 时读其 SSID：黑名单命中、
+  或白名单未命中 → 实际模式 `direct`；否则 → 默认模式。默认出口不是 Wi-Fi（移动数据、有线）时：
+  `WIFI_PROXY_ON_NON_WIFI=1` → 默认模式，`0` → `direct`。热点自身不算上联网。网络暂时未知时保持现状
+  （不当作非 Wi-Fi）；开机未知时用默认模式。空黑名单不绕过任何 Wi-Fi，空白名单绕过所有 Wi-Fi。SSID 完整匹配，
+  区分大小写与空格。
+- 切到 `direct` 按 §12.3 执行（eBPF DNS 临时 off，触发重载）；离开时恢复默认模式与保存的 DNS 偏好。
+  不关闭核心，不选节点。
+- 事件源：concordd 只在开关为 1 时订阅 rtnetlink（route / link / address）与 nl80211 事件，按实际出口的
+  station 读 SSID；不回退到 `cmd` / `dumpsys` 文本，不定时轮询（NetProxy 同）。这是读内核状态，不是执行
+  `ip` / `iptables` / `tc`，不违反 concordd 的边界。
+- SSID 写日志与诊断前脱敏。旧 `WIFI_DIRECT_SSIDS` 的实现（`wifidirect.rs`：`watch.rs` 驱动、30 秒轮询、
+  `cmd` / `dumpsys` 回退、`run/wifi_direct.json` 的手动 / 自动判别）删除，不移植。
+
+### 12.5 边界
+
+- concordd 只生成配置、启停核心、面板、Wi-Fi 策略的模式切换：不执行 `ip` / `iptables` / `ip6tables` / `tc`，
+  不碰 fake6、路由、cgroup、bpffs。停止服务由核心关闭清理当前入站的程序、Map、TC 挂载；concordd 只回收
+  自己的临时文件（NetProxy `ARCHITECTURE.md`「服务生命周期」）。
+
+## 13. 已定案（2026-12-30，用户：「完全按照 NetProxy 的逻辑来」）
+
+| 编号 | 问题 | 定案 | 依据（NetProxy 对应文件 / 无对照时的理由） | 落点 |
+|---|---|---|---|---|
+| Q1 | sing-box `bypass` 动作在 concord 里的等价物 | 不需要：预匹配对 concord 恒为空前缀，不加新目标 | `docs/config/routing.md` 首条 `clash_mode: Direct` 规则 + sing-box `pre_match.go::compilePacketPolicy` 遇非静态条件即停（推断 NetProxy 实际预匹配为空） | §8 |
+| Q2 | concord 规则 → 静态包条件映射 | 不需要映射表；算法与上游单测照搬 | 同 Q1 | §8、engine-hooks（去掉 `RuleView`） |
+| Q3 | 出站模式对预匹配的影响 | 模式即屏障；模式切换 / 规则启停不重编译 | 同 Q1；`ARCHITECTURE.md`「出站模式与网络策略」 | §8、§12.3 |
+| Q4 | 诊断传输 | concordd 执行 `concord tools ebpf status --json`，经 concordd API 给可读文本（raw 才给 JSON）；核心诊断钩子可选 | `src/netproxyd/internal/inbound/diagnostic.go`；`ARCHITECTURE.md`「入站与应用策略」（`ebpf status` 是预检，不代表挂载） | §11 |
+| Q5 | `map_count` 怎么做 | Rust 手拼指令 + 运行时解析 kfunc id；不行报不可用 | NetProxy 用上游 Go 核心，无对照，按原建议 | §11 |
+| Q6 | fake6 的 BPF 兜底 | 不保留 `FAKE6_DROP`，BPF 无 fake6 逻辑 | NetProxy 无 fake6（kite 唯一有意差异），按原建议 | §5 |
+| Q7 | BPF 实现形态 | aya-ebpf Rust 逐文件重写，只出 bpfel | NetProxy 用上游 C + Go asm；kite 硬规则 Rust only | §11、AGENTS.md |
+| Q8 | fake6 与 local socket_assign | local egress 程序额外挂 `concord6`，诊断单列 role | 同 Q6 | §5 |
+| Q9 | 旧 kited / r9 遗留清理 | 内核对象由 core-ebpf 首次 initialize 清理一次、写 `run/legacy-kited.done`；**r9 iptables 链待用户确认**（建议 customize.sh 升级时一次删除） | NetProxy 无对应遗留，按原建议 | §10 |
+| Q10 | schema 6 新装默认 | 照 android.json：local 开 / shared 关；两路 socket_assign；local `respect_policy`、shared `hijack`；两路 IPv6、私有地址绕过、`kite-cn`（= `geoip/cn`）；shared 接口 `wlan2`；5m / 优先级 1 / tcp+udp；`ROOT_POLICY=include`。迁移按用户原值 | `src/defaults/inbound/android.json`；`ARCHITECTURE.md`「eBPF 与 TUN」「入站与应用策略」 | §12.1、settings 文档 |
+| Q11 | 特权上游测试 | release.yml 加 sudo 集成测试 job，其余 `#[ignore]` + `KITE_EBPF_PRIV=1` | NetProxy 无对照，按原建议 | AGENTS.md「验证」 |
+| Q12 | `testing/checksumoffload` | 移植为 `cargo xtask` 子命令，不进模块 | NetProxy 无对照，按原建议 | B1d |
+
+同批定案（不在 Q 表里，按 NetProxy 一并写入）：`direct` 时运行时 dns-mode=off（§12.3，`runtime.go::WithDNSBypass`）；
+分应用与 `ROOT_POLICY`（§12.2，`filters.go`、`config.go`）；Wi-Fi 自动切换按 NetProxy 语义恢复（§12.4，
+`docs/guide/wifi-policy.md`），推翻交接文档「Wi-Fi 自动直连已删除」；`shared.allow-default-upstream-interface`
+默认 false；停止服务由核心清理入站资源、宿主只回收临时文件。
