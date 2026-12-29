@@ -373,10 +373,10 @@ index 9bf4f44..5cfa4a7 100644
  
 diff --git a/crates/engine/src/ext.rs b/crates/engine/src/ext.rs
 new file mode 100644
-index 0000000..93e232c
+index 0000000..c050e41
 --- /dev/null
 +++ b/crates/engine/src/ext.rs
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,421 @@
 +//! The engine's side of `concord_common::ext`: the hooks an extension's listener reads the
 +//! engine through, the bus that tells extensions what changed, and the listeners of an
 +//! extension's type, which the extension runs itself.
@@ -554,11 +554,6 @@ index 0000000..93e232c
 +    }
 +}
 +
-+/// Rule kinds that read the process of a flow.
-+fn reads_process(kind: &str) -> bool {
-+    kind.starts_with("PROCESS-") || kind == "UID"
-+}
-+
 +impl EngineHooks for Hooks {
 +    fn mode(&self) -> Mode {
 +        mode_of(self.live().mode)
@@ -623,10 +618,14 @@ index 0000000..93e232c
 +        match self.live().find_process_mode {
 +            FindProcessMode::Always => true,
 +            FindProcessMode::Off => false,
++            // sing-box route/router.go::NeedFindProcess (findProcessLevel: the rules' own process
++            // conditions, logical ones included, and those of the rule sets they use, as loaded
++            // now): what the routing program demands, rule sets' current contents merged in.
 +            FindProcessMode::Strict => self
-+                .rules()
-+                .iter()
-+                .any(|rule| !rule.disabled && reads_process(&rule.kind)),
++                .engine
++                .upgrade()
++                .and_then(|engine| engine.runtime())
++                .is_some_and(|runtime| runtime.program.demands().process),
 +        }
 +    }
 +
