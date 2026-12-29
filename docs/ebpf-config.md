@@ -24,7 +24,7 @@ ebpf:
   proxy-ip: 127.0.0.1
   mark: 0x2000000              # ROUTING_MARK bit(s): never steered
   steer-mark: 0x10000000       # EBPF_STEER_MARK
-  table: 2026                  # EBPF_TABLE
+  table: 2026                  # EBPF_ROUTE_TABLE
   rule-pref: 7990              # EBPF_RULE_PREF
   tc-prio: 1                   # EBPF_TC_PRIO
   ifaces: auto                 # or [wlan0, rmnet_data0]
@@ -38,12 +38,12 @@ ebpf:
   stale-exit: 30               # EBPF_STALE_EXIT
   uid-mode: proxy              # off | bypass | proxy   (APP_MODE / per-app selection)
   uids: [10123, 1010123]       # and/or
-  uid-file: /data/adb/concord/run/ebpf.uids
+  uid-file: /data/adb/concord/run/kited/uids
   shared-ifaces: ap+ swlan+ rndis+ ncm+ bt-pan   # PROXY_HOTSPOT=1 + HOTSPOT_IFACES
   v6: true                     # IPV6_TPROXY
   fake6: fd00:c0c0::1          # IPV6_FAKE=1 + FAKE6 / FAKE6_PREFER
   run-dir: /data/adb/concord/run/kited
-  pin-dir: /sys/fs/bpf/kited
+  pin-dir: /sys/fs/bpf/concord_kited
   log-file: /data/adb/concord/run/kited.log
   events-file: /data/adb/concord/run/kited.events
 ```
@@ -55,7 +55,7 @@ ebpf:
 | `proxy-ip` | `127.0.0.1` | `--proxy-ip` | fixed `127.0.0.1` |
 | `mark` | `0x2000000` | `--mark` | `ROUTING_MARK` |
 | `steer-mark` | `0x10000000` | `--steer-mark` | `EBPF_STEER_MARK` |
-| `table` | `2026` | `--table` | `EBPF_TABLE` |
+| `table` | `2026` | `--table` | `EBPF_ROUTE_TABLE` |
 | `rule-pref` | `7990` | `--rule-pref` | `EBPF_RULE_PREF` |
 | `tc-prio` | `1` | `--tc-prio` | `EBPF_TC_PRIO` |
 | `ifaces` | `auto` | `--ifaces` | (auto) |
@@ -65,15 +65,15 @@ ebpf:
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
-| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30) |
+| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30; not in settings.def, so only as a line added to settings.ini by hand) |
 | `uid-mode` | `off` | `--uid-mode` | per-app selection mode (`concordd apps`) |
 | `uids` | `[]` | — (new, inline list) | selected apps' uids |
-| `uid-file` | none | `--uid-file` | `run/ebpf.uids` |
+| `uid-file` | none | `--uid-file` | `run/kited/uids` (written by concordd) |
 | `shared-ifaces` | `[]` | `--shared-ifaces` | `PROXY_HOTSPOT=1` → `HOTSPOT_IFACES` |
 | `v6` | `false` | `--v6` | `IPV6_TPROXY` |
 | `fake6` | none | `--fake6` | `IPV6_FAKE=1` → `FAKE6` / `FAKE6_PREFER` |
 | `run-dir` | `/data/adb/kited` (Android), `/run/kited` | `--run-dir` | `run/kited` |
-| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `kited_pin` |
+| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `/sys/fs/bpf/concord_kited` (`Layout::kited_pin`, `CONCORD_KITED_PIN_DIR`) |
 | `log-file` | none (log crate only) | stderr → kited.log | `run/kited.log` |
 | `events-file` | none | `up --json` stdout → kited.events | `run/kited.events` |
 

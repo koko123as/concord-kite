@@ -96,7 +96,7 @@ function NetworkPage() {
   const ign = st?.ebpfIgnored?.trim();
   return (
     <Page title="网络" sub>
-      <Section title="数据面" icon="shield" footer="透明代理由 tc eBPF（kited）接管，修改后会重新应用数据面。">
+      <Section title="数据面" icon="shield" footer="透明代理由核心内的 tc eBPF 数据面接管，修改后会重新生成配置并重新应用数据面。">
         <ListItem title="数据面" value="eBPF" subtitle={st?.dataplaneActive ? `当前：${st.dataplaneActive}` : undefined} />
         {ign && <ListItem title="未按设置生效" subtitle={ign.split('\n').join('；')} />}
       </Section>
@@ -154,7 +154,7 @@ function fake6State(st: string): string {
   return `未生效：${st.replace(/^inactive:?\s*/, '') || st}`;
 }
 
-/** Read-only view of what kited applied for fake IPv6 (status API fake6). */
+/** Read-only view of what the core applied for fake IPv6 (status API fake6). */
 function Fake6Status() {
   const f = useStore((s) => s.status?.fake6);
   if (!f || !f.enabled) return null;

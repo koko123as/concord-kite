@@ -86,7 +86,7 @@ pub struct Config {
     /// fwmark bit set on steered packets (kited `--steer-mark`, EBPF_STEER_MARK)
     #[serde(deserialize_with = "de_u32")]
     pub steer_mark: u32,
-    /// routing table holding `local 0.0.0.0/0 dev lo` (kited `--table`, EBPF_TABLE)
+    /// routing table holding `local 0.0.0.0/0 dev lo` (kited `--table`, EBPF_ROUTE_TABLE)
     #[serde(deserialize_with = "de_u32")]
     pub table: u32,
     /// priority of `ip rule fwmark <steer-mark> iif lo lookup <table>` (kited `--rule-pref`, EBPF_RULE_PREF)
