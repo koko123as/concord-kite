@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## r9-fix3（2026-12-29）
 
 ### 新增
 - **国内直连三档**（`EBPF_DIRECT_CN` 0 关 / 1 严格 / 2 宽松，settings schema 4 → 5，已装的 1 保持严格）：宽松档参考 NetProxy 的 geoip:cn 提前绕过，国内 IP 总在 eBPF 层直连，规则顺序门槛只给告警；`run/cn_direct.json`（状态接口 `cnDirect`）新增 `mode`、`warnings`，面板 工具 → 网络 → 国内直连 改为三档选择并列出被覆盖的规则；全局模式下宽松档国内 IP 仍直连。
