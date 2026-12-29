@@ -14,27 +14,27 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
 - `ProcessTracker`：建 map、UID 决策编译、release 清理先挂、写入钩子在 cgroup v2 根上共享挂载、回滚、
   `LookupOwner` / `Stats` / `Close`。
 - `selection` 模型、`error`（sing `E.Cause` / `E.Errors` 文案 `(a | b)`）、真实 `/proc` 与 `SO_COOKIE`（`procfs`）。
-- `bpf(2)` 部分只有 trait（`kernel`）与内存实现（`memory`）。
+- `bpf(2)` 的 trait（`kernel`）、内存实现（`memory`）与真实实现（`real::SysKernel`，裸 syscall 在 `sys`）：
+  `sb_self_sockets`/`sb_self_store`（手拼 BTF：`int`、`__u32`）/`sb_proc_owner`/`sb_proc_stats`/`sb_proc_uid`，
+  `raiseMemlockLimit` 与 `explainBPFPermissionError`（`bpf_permission`），`cgroupProgramLink` 的
+  BPF_LINK_CREATE → legacy attach 回退与失败 detach 保留目标（`cgroup_attach`，不含 netd 替换），
+  `HaveProgramHelper` 以加载探测代替，`kernelCurrentTGID`（raw tracepoint + BPF_PROG_TEST_RUN），
+  `DetectProcessCgroup2Path` / `DetectCgroup2Root` 与 `checkLPMTriePolicyCompatibility`（`kernel_compat`）。
+- 程序体（`programs`，指令构造器在 `asm`）：`selfBypass{OwnerCheck,StorageMark,Create,Release,SocketAddr}Instructions`、
+  `socketCookieDeleteInstructions`、`processTracker{,Release,IncrementStat}Instructions`；上游
+  `TestSelfBypassInstructions*`、`TestSelfBypassStorageInstructionsPublishAndShadow`、`TestProcessTrackerInstructions*`、
+  `TestProcessTrackerUIDUsesClassicNetworkByteOrder`、`TestProcessTrackerReleaseInstructions` 已迁移。
 
 ## 剩余
 
-1. **真实 bpf 实现**：实现 `kernel::SelfBypassKernel` / `ProcessTrackerKernel` / `CgroupPrograms` 与各 map trait
-   （aya 或裸 syscall）。要点：`sb_self_sockets` 为 `BPF_MAP_TYPE_HASH` 8/4 字节、`BPF_F_NO_PREALLOC`；
-   `sb_self_store` 为 `SK_STORAGE`，需 BTF（key `int`、value `__u32`），用户态以 socket FD 为 key；
-   `raiseMemlockLimit` 与 `explainBPFPermissionError` 的报错文案；`cgroupProgramLink` 的 BPF_LINK_CREATE →
-   legacy attach 回退（`attachCgroupProgram` 允许单程序模式、`attachCgroupProgramShared` 不允许），
-   legacy detach 失败要保留目标 FD（`CgroupLink::is_closed`）；`features.HaveProgramHelper(CGroupSockAddr,
-   GetCurrentPidTgid)`；`kernelCurrentTGID`（raw tracepoint 跑一次，供 `procfs::self_bypass_owner_tgid`）；
-   `DetectProcessCgroup2Path` / `DetectCgroup2Root`（cgroup_mount.go，建议放 B1c 的 cgroup crate 后在此复用）；
-   `checkLPMTriePolicyCompatibility`（runtime-core 已有内核版本判断，接过来）；`populateUIDPolicyMap`。
-2. **程序体（asm）**：`selfBypassCreateInstructions`、`selfBypassReleaseInstructions`、
-   `socketCookieDeleteInstructions`、`selfBypassSocketAddrInstructions`、`selfBypassOwnerCheckInstructions`、
-   `selfBypassStorageMarkInstructions`（`bpfSockAddrSocketOffset = 64`）、`processTrackerInstructions`、
-   `processTrackerReleaseInstructions`、`processTrackerIncrementStatInstructions`，与 abi crate 的
-   `ASM_PROGRAM_NAMES` 一起在加载端手拼；对应上游单测 `TestSelfBypassInstructions*`、
-   `TestSelfBypassStorage*`（ABI 部分）、`TestProcessTrackerInstructions*` 随之迁移。
-3. **特权集成测试**：`self_bypass_integration_test.go`、`process_tracker_integration_test.go`、
-   `cgroup_mark_integration_test.go` 迁成 `#[ignore]` + `KITE_EBPF_PRIV=1`，在 release.yml sudo job 跑。
+1. **真实实现的验证范围**：`real` / `sys` 的特权用例（`#[ignore]` + `KITE_EBPF_PRIV=1`）已在 aarch64 Linux 6.12
+   沙箱以 root 跑过（确认）；release.yml 尚未接入。该沙箱内核拒绝 raw tracepoint 程序
+   （EINVAL，推断为未开 CONFIG_BPF_EVENTS），`kernelCurrentTGID` 在那里不可用，用例按上游改为跳过该断言；
+   真机（Android）仍需确认 SK_STORAGE 手拼 BTF、`BPF_PROG_TEST_RUN`、`HaveProgramHelper` 探测与 SELinux。
+   `cgroup_attach`、`bpf_permission`、`kernel_compat` 是 B1c cgroup runtime 也要用的通用件，集成时挪到共享 crate。
+2. **`ASM_PROGRAM_NAMES`**：abi crate 的程序名表与 `kernel::program_name` 对齐（集成时）。
+3. **特权集成测试**：`self_bypass_integration_test.go`（3 个）已迁成 `#[ignore]` + `KITE_EBPF_PRIV=1`
+   （`priv_test_support` 共用辅助）；`process_tracker_integration_test.go`、`cgroup_mark_integration_test.go` 待迁。
 4. **接入调用方**：
    - TC / cgroup runtime（B1b / B1c）：建 map 用 `SelfBypass::prepared_map_fd`；每次加载 TC 对象前
      `begin_storage_selection`，代表对象加载成功 `activate_storage`，失败 `set_storage_fallback(reason)`；
@@ -48,8 +48,23 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
    `Decision` / `UidDecision` / `UidRange` / `UidLpmKey` / `normalize_uid_ranges` / `compile_uid_ranges` 与
    core-ebpf-config `policy` 合并为一份；`selection` 模块挪到共享 crate（tc / cgroup / shared runtime 也用）；
    `SocketRole` / `RawSock` / `SocketToken` 改为直接用核心 `concord_common::ext`。
-6. **待确认的契约差异**：`docs/engine-hooks.rs` 的 `SocketHook::created(fd: RawFd, role)` 与 8 个 `SocketRole`
-   （OutboundTcp / OutboundUdp / DnsUpstream / Listener / TproxyReply / Controller / Icmp / Other）和补丁
-   0001 实际的 `created(RawSock, role)`、5 个角色（Outbound / Dns / Listener / TransparentReply / Icmp）不一致；
-   本 crate 跟补丁。另外补丁 0001 的 `register_socket(...).map(drop)` 丢掉了 token，监听 socket 关闭时不会
-   `released`，在 cookie 注销模式下只能靠 release 钩子或满表回收清理。
+6. **契约差异（已定案，2026-12-30）**：socket 钩子按补丁 0001 定型（`created(RawSock, role)`，5 个角色
+   Outbound / Dns / Listener / TransparentReply / Icmp），`docs/engine-hooks.rs` 跟随补丁；0001 的 `register_socket`
+   保留 token，监听 socket 关闭时 `released`。本 crate 的 `SocketRole` / `SelfBypassHook` 已与之一致。
+7. **与 `native/core-ebpf/asm`（feat/b1-bpf-programs，`core-ebpf-asm`）重复**：
+   - 重复点（确认，逐函数对照）：本 crate `asm.rs`（指令构造器 + `marshal`）≙ `core-ebpf-asm::insn`
+     （`Program::assemble` / `to_bytes`）；`programs.rs` 的 `self_bypass_{owner_check,storage_mark,create,release,
+     socket_addr}_instructions`、`socket_cookie_delete_instructions` ≙ `core_ebpf_asm::self_bypass::*`；
+     `process_tracker_{,release_,increment_stat_}instructions`、`process_tracker_policy_metadata` ≙
+     `core_ebpf_asm::process_tracker::*`；`real.rs` 内联的 kernel TGID 探测 ≙ `self_bypass::kernel_current_tgid_instructions`；
+     新加的 `cgroup_mark_probe_instructions`（供 `real::SysMarkProbe`）≙ `core_ebpf_asm::probes::cgroup_mark_probe_instructions`。
+     字节级对照结果见 ck 报告（scratch 交叉校验，未入库）。
+   - 差异：本 crate 额外支持大端编码（`ByteOrder::Big`），asm crate 只出小端（与定案“只出 bpfel”一致）；
+     asm crate 另有 map_count、netns 守卫、探测与 netd 占位程序。
+   - 统一方案（推断，集成时做，不在本分支改 asm crate）：以 `core-ebpf-asm` 为唯一指令来源；本 crate 加
+     `core-ebpf-asm` 路径依赖，删 `asm.rs` / `programs.rs`；`ProgramSpec::instructions()` 改为返回
+     `core_ebpf_asm::insn::Program`，`sys::load_program` 改收 `Program::to_bytes()` 的字节；`programs_tests.rs`
+     里上游迁移来的用例（`TestSelfBypassInstructions*`、`TestSelfBypassStorageInstructionsPublishAndShadow`、
+     `TestProcessTrackerInstructions*`、`TestProcessTrackerUIDUsesClassicNetworkByteOrder`、
+     `TestProcessTrackerReleaseInstructions`）中 asm crate 尚未覆盖的移到 asm crate，并登记 MIGRATION.md；
+     大端编码随之删除（只出 bpfel）。程序名统一取 `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`。
