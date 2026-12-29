@@ -208,6 +208,8 @@ pub mod procfs;
 pub mod programs;
 #[cfg(test)]
 mod programs_tests;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod real;
 pub mod selection;
 #[cfg(test)]
 mod selection_tests;
