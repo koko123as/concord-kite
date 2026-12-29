@@ -413,7 +413,7 @@ def main():
         if ini("IPV6_FAKE") != "1":
             check("disabled" in (row("IPv6 优先级").get_attribute("class") or ""), "fake6: IPv6 优先级 disabled while 虚拟 IPv6 is off")
             check(page.locator(".group-title, .section-title", has_text="虚拟 IPv6 状态").count() == 0 and page.locator("text=虚拟 IPv6 状态").count() == 0, "fake6: no status block while off")
-        # what kited would have applied (status API fake6 reads these files)
+        # what the core's data plane would have applied (status API fake6 reads these files)
         os.makedirs(os.path.join(DATA, "run/kited"), exist_ok=True)
         with open(os.path.join(DATA, "run/kited/state.json"), "w") as f:
             json.dump({"pid": os.getpid(), "pin_dir": "/nonexistent", "fake6": {"ifname": "concord6", "ifindex": 90, "addr": "fd00:c0c0::1", "link_created": True, "tables": [1020], "metric": 4096, "nets": ["1020 (wlan0)"]}}, f)

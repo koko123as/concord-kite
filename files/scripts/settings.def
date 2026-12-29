@@ -3,15 +3,17 @@
 #!                         validation), `concordd settings ini` (files/settings.ini is generated
 #!                         from this file), `concordd settings migrate` (an installed settings.ini,
 #!                         keyed by @schema), `concordd settings list|default`
-#!   concordd ebpf, kited  @list RESERVED4 / RESERVED6 (concordd ebpf from the embedded copy, the
+#!   concordd ebpf, core  @list RESERVED4 / RESERVED6 (concordd ebpf from the embedded copy, the
 #!                         helper rules through it), the DNS_UPSTREAMS default
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
 #!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
-#!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF data plane)
-#!          regen (re-generate and apply the profile) upd (re-plan auto updates) restart (restart)
+#!   flags: edit (panel can change it) ro (panel shows it) dp (re-apply the eBPF helper rules)
+#!          regen (re-generate and apply the profile: every key the core's ebpf: section is made
+#!          from has it, so the core reloads its data plane) upd (re-plan auto updates)
+#!          restart (restart)
 @schema 4
-#! reserved destinations never sent to the core (eBPF helper rules, kited --bypass-cidr)
+#! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 @list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
 #! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes
@@ -29,10 +31,10 @@ SUB_URL | str | - | ""
 AUTO_START | bool | edit | 1
 
 # Proxy hotspot / USB-tethered clients too
-PROXY_HOTSPOT | bool | edit,dp | 1
+PROXY_HOTSPOT | bool | edit,dp,regen | 1
 # Tethering interfaces (a trailing + matches a prefix, ap+ = ap0, ap1...). Never add your Wi-Fi
 # uplink (wlan0).
-HOTSPOT_IFACES | ifaces | edit,dp | "ap+ swlan+ rndis+ ncm+ bt-pan"
+HOTSPOT_IFACES | ifaces | edit,dp,regen | "ap+ swlan+ rndis+ ncm+ bt-pan"
 
 # 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
 #     System uids 1000/1001 (VoLTE/IMS) are not touched.
@@ -48,9 +50,9 @@ SUB_DNS | bool | edit,regen | 0
 
 # Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
 # proxy = only PROXY_PACKAGES go through the proxy. Package names, space separated.
-APP_MODE | enum:bypass/proxy | edit,dp | "bypass"
-BYPASS_PACKAGES | packages | edit,dp | ""
-PROXY_PACKAGES | packages | edit,dp | ""
+APP_MODE | enum:bypass/proxy | edit,dp,regen | "bypass"
+BYPASS_PACKAGES | packages | edit,dp,regen | ""
+PROXY_PACKAGES | packages | edit,dp,regen | ""
 
 # Data plane (how apps' traffic reaches the core's TProxy port): tc eBPF + bpf_sk_assign
 # (bin/kited), the only data plane since r8-fix29 (the iptables TPROXY data plane was removed; a
@@ -83,7 +85,7 @@ EBPF_ROUTE_TABLE | int:1:2147483647 | ro | 2026
 EBPF_RULE_PREF | int:1:32765 | ro | 7990
 EBPF_TC_PRIO | int:1:65535 | ro | 1
 # Upstream DNS IPs the core uses; always exempt from redirection
-DNS_UPSTREAMS | ipv4list | edit,dp | "223.5.5.5 119.29.29.29 1.12.12.12"
+DNS_UPSTREAMS | ipv4list | edit,dp,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
 
 # 1 = apps' IPv6 also goes through the core (kited's IPv6 program; the core then listens on
 # [::]:7893). uid 1000-1001 (VoLTE) and clatd stay direct. BLOCK_IPV6 then only catches what is
@@ -95,12 +97,12 @@ IPV6_TPROXY | bool | edit,restart | 0
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
 # without it fake IPv6 stays off (reported in the panel). IPv6 the core would not get fails fast
 # and apps fall back to IPv4.
-IPV6_FAKE | bool | edit,dp | 0
+IPV6_FAKE | bool | edit,dp,regen | 0
 # Which fake IPv6 address concord6 gets, and so whether dual-stack sites use IPv4 or IPv6:
 #   ipv4 = fd00:c0c0::1 (a ULA): by RFC 6724 a ULA source loses to IPv4 for a global destination,
 #          so sites with both IPv4 and IPv6 use IPv4; IPv6-only sites still use the fake IPv6
 #   ipv6 = 2001:db8:c0c0::1 (documentation prefix, looks global): apps prefer IPv6 (r8-fix30)
-FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp | "ipv4"
+FAKE6_PREFER | enum:ipv4/ipv6 | edit,dp,regen | "ipv4"
 # advanced: your own fake IPv6 address instead of the one FAKE6_PREFER picks (empty = FAKE6_PREFER).
 # Must be a ULA (fc00::/7), in 2001:db8::/32 or another non-global address; ::, ::1, link-local,
 # multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).

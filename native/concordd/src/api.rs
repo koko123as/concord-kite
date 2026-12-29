@@ -672,8 +672,12 @@ fn settings(c: &Ctx) -> R {
         tp = false;
         regen = false;
     }
+    // a key the core's ebpf: section is made from (regen): the profile is generated and applied
+    // first, so the core reloads its data plane with it before the helper rules follow (apply
+    // after `rules up` left the core on the old section until something else applied)
+    let applied = if regen { Some(c.apply_json()) } else { None };
     if tp && c.running() {
-        // ebpf up takes the running data plane down first
+        // `service rules up` takes the helper rules down first
         let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
         if o.timed_out {
             res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
@@ -699,9 +703,9 @@ fn settings(c: &Ctx) -> R {
         );
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
-    if regen {
+    if let Some(a) = applied {
         extra.push(',');
-        extra.push_str(&c.apply_json());
+        extra.push_str(&a);
     }
     Ok(ok(&extra))
 }
@@ -1034,7 +1038,8 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
     if st == "OK" {
         return Ok(ok(&format!("\"message\":{}", json_str(&m))));
     }
-    if st == "ERROR" && !m.is_empty() {
+    // REJECTED: the core refused it (rollback); its reason is the message like an ERROR's
+    if matches!(st, "ERROR" | "REJECTED") && !m.is_empty() {
         // the script's own reason; its stderr (curl's message and the like) as detail
         let d = if o.stderr.trim().is_empty() { String::new() } else { why(o, tok, 2) };
         return Err(fail_d(&m, &d, "500 Internal Server Error"));
@@ -1160,6 +1165,23 @@ fn diag(c: &Ctx) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_lines_ok_error_rejected() {
+        let o = |out: &str, code: i32| Out { code, stdout: out.into(), stderr: String::new(), timed_out: false };
+        let body = |r: R| -> (String, String) {
+            let r = match r {
+                Ok(r) | Err(r) => r,
+            };
+            (r.status.to_string(), String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let (st, b) = body(script_result(&o("OK 已回滚到 12-29 09:00\n", 0), "回滚失败", ""));
+        assert!(st.starts_with("200") && b.contains("\"message\":\"已回滚到 12-29 09:00\""), "{b}");
+        let (st, b) = body(script_result(&o("REJECTED 核心没有接受这份修订\n", 2), "回滚失败", ""));
+        assert!(st.starts_with("500") && b.contains("\"error\":\"核心没有接受这份修订\""), "{b}");
+        let (_, b) = body(script_result(&o("", 1), "回滚失败", ""));
+        assert!(b.contains("\"error\":\"回滚失败\""), "{b}");
+    }
 
     #[test]
     fn query_values() {

@@ -41,12 +41,12 @@ ebpf:
   stale-exit: 30               # EBPF_STALE_EXIT
   uid-mode: proxy              # off | bypass | proxy   (APP_MODE / per-app selection)
   uids: [10123, 1010123]       # and/or
-  uid-file: /data/adb/concord/run/ebpf.uids
+  uid-file: /data/adb/concord/run/kited/uids
   shared-ifaces: ap+ swlan+ rndis+ ncm+ bt-pan   # PROXY_HOTSPOT=1 + HOTSPOT_IFACES
   v6: true                     # IPV6_TPROXY
   fake6: fd00:c0c0::1          # IPV6_FAKE=1 + FAKE6 / FAKE6_PREFER
   run-dir: /data/adb/concord/run/kited
-  pin-dir: /sys/fs/bpf/kited
+  pin-dir: /sys/fs/bpf/concord_kited
   log-file: /data/adb/concord/run/kited.log
   events-file: /data/adb/concord/run/kited.events
 ```
@@ -71,15 +71,15 @@ ebpf:
 | `steer-dns` | `false` | `--steer-dns` | — (DNS stays with `DNS_HIJACK`) |
 | `tcp` / `udp` | `true` | not `--no-tcp` / `--no-udp` | — |
 | `allow-no-listener` | `false` | `--allow-no-listener` | (restarts) |
-| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30) |
+| `stale-exit` | `0` | `--stale-exit` | `EBPF_STALE_EXIT` (30; not in settings.def, so only as a line added to settings.ini by hand) |
 | `uid-mode` | `off` | `--uid-mode` | per-app selection mode (`concordd apps`) |
 | `uids` | `[]` | — (new, inline list) | selected apps' uids |
-| `uid-file` | none | `--uid-file` | `run/ebpf.uids` |
+| `uid-file` | none | `--uid-file` | `run/kited/uids` (written by concordd) |
 | `shared-ifaces` | `[]` | `--shared-ifaces` | `PROXY_HOTSPOT=1` → `HOTSPOT_IFACES` |
 | `v6` | `false` | `--v6` | `IPV6_TPROXY` |
 | `fake6` | none | `--fake6` | `IPV6_FAKE=1` → `FAKE6` / `FAKE6_PREFER` |
 | `run-dir` | `/data/adb/kited` (Android), `/run/kited` | `--run-dir` | `run/kited` |
-| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `kited_pin` |
+| `pin-dir` | `/sys/fs/bpf/kited` | `--pin-dir` | `/sys/fs/bpf/concord_kited` (`Layout::kited_pin`, `CONCORD_KITED_PIN_DIR`) |
 | `log-file` | none (log crate only) | stderr → kited.log | `run/kited.log` |
 | `events-file` | none | `up --json` stdout → kited.events | `run/kited.events` |
 

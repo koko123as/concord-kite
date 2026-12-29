@@ -221,7 +221,7 @@ export interface Fake6Status {
   prefer: 'ipv4' | 'ipv6';
   /** the address the settings ask for */
   configured: string;
-  /** the address kited applied ('' while not running / not active) */
+  /** the address the core's data plane applied ('' while not running / not active) */
   address: string;
   /** supervisor's feature line: active | inactive: ... | failed: ... ('' = no event yet) */
   state: string;

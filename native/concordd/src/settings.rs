@@ -555,6 +555,23 @@ mod tests {
         assert_eq!(d.key("HOTSPOT_IFACES").unwrap().default, "ap+ swlan+ rndis+ ncm+ bt-pan");
         assert!(d.key("IPV6_TPROXY").unwrap().restart);
         assert!(d.key("BLOCK_IPV6").unwrap().dp);
+        // helper rules only: no profile change
+        assert!(!d.key("BLOCK_IPV6").unwrap().regen && !d.key("DNS_HIJACK").unwrap().regen);
+        // the keys ebpf::Eb::core_section reads (the core's ebpf: section): changing one must
+        // generate and apply the profile, else the core keeps its old data plane settings
+        for k in [
+            "PROXY_HOTSPOT",
+            "HOTSPOT_IFACES",
+            "APP_MODE",
+            "BYPASS_PACKAGES",
+            "PROXY_PACKAGES",
+            "DNS_UPSTREAMS",
+            "IPV6_FAKE",
+            "FAKE6_PREFER",
+        ] {
+            let key = d.key(k).unwrap();
+            assert!(key.edit && key.dp && key.regen, "{k}: edit,dp,regen");
+        }
     }
 
     #[test]

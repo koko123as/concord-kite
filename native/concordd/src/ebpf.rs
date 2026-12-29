@@ -672,6 +672,10 @@ impl Eb {
             self.aux_down(false);
             return 1;
         }
+        // FAIL_MODE=closed: block everything the data plane would take while the core has not
+        // reported it running yet (`down` above removed the old guard; sync narrows it to the
+        // unsteered uplinks, or removes it, once the core answers)
+        self.fc_set("all");
         let c = self.wait_core();
         if c.running() {
             self.elog(&format!("eBPF data plane up (in the core): {}", Self::summary(&c)));
@@ -773,6 +777,20 @@ impl Eb {
         } else {
             self.elog(&format!("WARN: core: eBPF data plane not running: {}", c.why_not()));
         }
+    }
+
+    // ------------------------------------------------------------------ the core died
+    /// The core exited unexpectedly (supervisor, under the state lock): with FAIL_MODE=closed and
+    /// the helper rules up, the guard blocks everything at once, before the daemon removes the
+    /// dead core's hooks (`Ebpf::cleanup`), instead of on the watcher's next pass (up to 2 s of
+    /// apps going direct). Returns whether it acted.
+    pub fn core_died(&self) -> bool {
+        if !crash_guard_needed(&self.d("FAIL_MODE", "open"), self.run("dataplane").is_file()) {
+            return false;
+        }
+        self.quiet.set(true);
+        self.sync(&Core::Down);
+        true
     }
 
     // ------------------------------------------------------------------ status / diag
@@ -969,6 +987,11 @@ impl Eb {
     }
 }
 
+/// Whether a dead core needs the FAIL_MODE=closed guard right away (helper rules up).
+fn crash_guard_needed(fail_mode: &str, rules_up: bool) -> bool {
+    fail_mode == "closed" && rules_up
+}
+
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let e = Eb::new(p);
@@ -1001,6 +1024,17 @@ pub fn rules_main(p: &Paths, args: &[String]) -> i32 {
         eprintln!("concordd service rules: reserved ranges missing (settings.def)");
         return 1;
     }
+    if !matches!(cmd, "up" | "down") {
+        println!("{RULES_USAGE}");
+        return 1;
+    }
+    // the state lock (the daemon's watcher changes the same rules under it): a child of a holder
+    // (service start / stop, the supervisor, the panel) inherits it; from a terminal it is taken
+    // here, waiting up to 120 s like `service`
+    let Ok(_g) = crate::util::cli_lock(p, true) else {
+        eprintln!("concordd service rules: 正在执行其他操作，请稍后再试");
+        return 75;
+    };
     match cmd {
         "up" => {
             crate::service::log_caller(p, "concordd service rules up");
@@ -1081,6 +1115,14 @@ mod tests {
         assert_eq!(feature_line("fake6", "failed", "no dummy: x"), "fake6=failed: no dummy: x");
         assert_eq!(feature_line("shared", "active", ""), "shared=active");
         assert!(features(&Core::Down).is_empty());
+    }
+
+    #[test]
+    fn dead_core_guard_only_when_closed_and_up() {
+        assert!(crash_guard_needed("closed", true));
+        assert!(!crash_guard_needed("closed", false));
+        assert!(!crash_guard_needed("open", true));
+        assert!(!crash_guard_needed("", true));
     }
 
     #[test]

@@ -502,6 +502,24 @@ esac
         );
         c.has(&calls, "ebpf up", "settings: FAKE6_PREFER re-applies eBPF (down with the old address, up with the new)");
         c.has(&calls, "caller=concordd api:settings", "settings: scripts get CONCORD_CALLER=api:settings");
+        c.has(&calls, "service apply", "settings: FAKE6_PREFER (ebpf: section fake6) applies the profile");
+        // keys the core's ebpf: section is made from: the profile is applied (the core reloads
+        // its data plane), then the helper rules follow
+        for (name, kv) in [
+            ("settings-ebpf-hotspot", "PROXY_HOTSPOT=0"),
+            ("settings-ebpf-app-mode", "APP_MODE=proxy"),
+            ("settings-ebpf-dns-upstreams", "DNS_UPSTREAMS=223.5.5.5"),
+        ] {
+            write(&calls, "");
+            a.post(&mut c, name, &q("a=settings"), kv);
+            let cl = read(&calls);
+            let order = (cl.find("service apply"), cl.find("ebpf up"));
+            c.check(
+                matches!(order, (Some(x), Some(y)) if x < y),
+                format!("settings: {kv} applies the profile, then the helper rules"),
+                format!("settings: {kv}: {}", cl.replace('\n', " | ")),
+            );
+        }
     }
     drop(fake);
     rm(t.join("core.running"));

@@ -17,7 +17,7 @@ use crate::mmdb;
 use crate::paths::Layout;
 use crate::settings::Ini;
 use crate::sha256;
-use crate::util::{self, cat, digits, log, run_service, Limit, STATE_LOCK};
+use crate::util::{self, cat, digits, log, run_service, Limit};
 
 const BASE: &str = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
 /// largest database accepted (the release's biggest, geoip.dat, is a few tens of MB at most)
@@ -166,19 +166,6 @@ fn cn_lists(lay: &Layout, ini: &Ini, mmdb_changed: bool) -> bool {
     }
 }
 
-/// The state lock a terminal command needs: none when CONCORD_LOCKED names the live holder of
-/// run/api.lock (its parent holds it), else taken here (wait: up to 120 s; try: once).
-fn cli_lock(lay: &Layout, wait: bool) -> Result<Option<util::LockGuard<'static>>, ()> {
-    if let Ok(h) = std::env::var("CONCORD_LOCKED") {
-        let holder = cat(&lay.run.join("api.lock").join("pid"));
-        if !h.is_empty() && holder.trim() == h.trim() && util::pid_alive(h.trim().parse().unwrap_or(0)) {
-            return Ok(None);
-        }
-    }
-    let d = if wait { std::time::Duration::from_secs(120) } else { std::time::Duration::ZERO };
-    STATE_LOCK.take(lay, d).map(Some).ok_or(())
-}
-
 /// `concordd geo update [force]`
 pub fn main(lay: &Layout, args: &[String]) -> i32 {
     let force = args.get(1).map(String::as_str) == Some("force");
@@ -189,7 +176,7 @@ pub fn main(lay: &Layout, args: &[String]) -> i32 {
     if !force && !due(lay) {
         return 0;
     }
-    let Ok(_g) = cli_lock(lay, force) else {
+    let Ok(_g) = util::cli_lock(lay, force) else {
         if force {
             println!("ERROR 正在执行其他操作，请稍后再试");
             return 1;

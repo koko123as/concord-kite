@@ -86,7 +86,7 @@ pub struct Status {
     /// lo ingress carries its program
     pub lo_attached: bool,
     pub attached: Vec<Attachment>,
-    /// feature -> `off` | `ok` | `failed: <verifier message>` (uid, v6, shared, shared6, fake6)
+    /// feature -> `off` | `active` | `inactive: <why>` | `failed: <verifier message>` (uid, v6, shared, shared6, fake6)
     pub features: BTreeMap<String, String>,
     /// the uplinks of Android's default network now (`wlan0`, `rmnet_data0 v4-rmnet_data0`)
     pub default_network: String,

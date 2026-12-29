@@ -218,6 +218,11 @@ impl Sup {
         let ini = Ini::load(&self.p.dir.join("settings.ini"));
         match what {
             Pending::Crash => {
+                // FAIL_MODE=closed: block everything now, before the dead core's hooks go (the
+                // watcher would only notice on its next pass)
+                if crate::ebpf::Eb::new(&self.p).core_died() {
+                    log(&self.p, "watchdog", "FAIL_MODE=closed: everything blocked until the core is back");
+                }
                 // what the dead core's Drop would have removed, whatever FAIL_MODE says
                 ebpf_cleanup(&self.p, "core exited");
                 if ini.get("FAIL_MODE") != "closed" {
