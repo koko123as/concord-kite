@@ -107,6 +107,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-maps"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "core-ebpf-probe"
 version = "0.1.0"
 dependencies = [
