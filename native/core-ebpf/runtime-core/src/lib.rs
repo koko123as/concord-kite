@@ -3,3 +3,4 @@
 //! is testable with fakes.
 
 pub mod kernel;
+pub mod lifecycle;
