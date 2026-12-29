@@ -15,6 +15,11 @@
 | `tests/settings.rs` `EBPF_DIRECT_CN` 默认 / 4→5 三档保留 / 3→4 补键 | 同处 | 改断言 `EBPF_LOCAL_BYPASS_CN` / `EBPF_SHARED_BYPASS_CN`（新装默认 1；旧值 1、2 → 1，其他 → 0），旧行消失；"2 = loose" 注释用例随旧键退役 |
 | `tests/settings.rs` `WIFI_DIRECT_SSIDS` 默认空 / 用户值保留 | 同处 | 改断言 `WIFI_BLACKLIST`（原样搬入）、非空时 `WIFI_POLICY_ENABLED=1`，新装 `WIFI_POLICY_ENABLED=0` |
 | `tests/settings.rs` `EBPF_LOCAL_PLANE` 默认 tc / 用户 cgroup 保留 | 同处 | 改断言 `EBPF_LOCAL_DATA_PLANE`（tc → socket_assign，cgroup 保留），单行、旧行消失 |
+| `tests/settings.rs` 旧装 `HOTSPOT_IFACES="ap+ wlan9"` 原样保留 | 同处 | 改断言 `EBPF_SHARED_INTERFACE` 含用户精确名 wlan9、无通配，且无 `HOTSPOT_IFACES=` 行（settings-schema-6 §3） |
+| `tests/settings.rs` 补键带注释 `experimental (needs IPV6_TPROXY=1)` | 同处 | IPV6_FAKE 注释改指 `EBPF_LOCAL_IPV6=1` |
+| `tests/settings.rs` 3→4 日志 `EBPF_DIRECT_CN added` | 同处 | 同一次迁移里 step_6 改名，日志改断言 `EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset…` |
+| `tests/settings/*.out` / `*.log` 12 组样例（schema 5 结果） | 同名文件重录（schema 6 结果） | 用例数不变；仍断言文件逐字节、日志与退出码一致，第二次迁移无输出不改文件 |
+| `tests/common/mod.rs::bre` 把 `\?` 当字面量 | 同处 | 按 GNU grep BRE 扩展把 `\?`、`\+` 译为可选 / 重复（schema 6 用例的 `="\?1"\?$` 依赖它）；现有用例无字面 `\?` / `\+` |
 
 ## 安装脚本
 

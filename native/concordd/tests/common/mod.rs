@@ -205,6 +205,9 @@ pub fn bre(pat: &str) -> Regex {
                 Some(')') => out.push(')'),
                 Some('{') => out.push('{'),
                 Some('}') => out.push('}'),
+                // GNU grep BRE extensions: \? and \+ are the ERE operators
+                Some('?') => out.push('?'),
+                Some('+') => out.push('+'),
                 Some('b') => out.push_str("\\b"),
                 Some(n) => {
                     out.push('\\');

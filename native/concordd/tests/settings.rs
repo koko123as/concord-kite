@@ -77,10 +77,13 @@ fn settings() {
     c.not(&old, "^DNS_HIJACK=", "migrate: DNS_HIJACK renamed away");
     c.has(&old, "^AUTO_START=0$", "migrate: user value kept");
     c.has(&old, "^SUB_UA=\"my-ua\"$", "migrate: user UA kept");
-    c.has(&old, "^HOTSPOT_IFACES=\"ap+ wlan9\"$", "migrate: user ifaces kept");
+    // HOTSPOT_IFACES is renamed by schema 6 to EBPF_SHARED_INTERFACE: the user's exact name kept,
+    // the wildcard expanded to exact names (docs/settings-schema-6.md §3)
+    c.has(&old, "^EBPF_SHARED_INTERFACE=\"[^\"+]*wlan9[^\"+]*\"$", "migrate: user ifaces kept (as EBPF_SHARED_INTERFACE)");
+    c.not(&old, "^HOTSPOT_IFACES=", "migrate: HOTSPOT_IFACES renamed away");
     c.has(&old, "^GEO_UPDATE_HOURS=24$", "migrate: missing key added with its default");
     c.has(&old, "^EBPF_STEER_MARK=0x10000000$", "migrate: eBPF keys added");
-    c.has(&old, "experimental (needs IPV6_TPROXY=1)", "migrate: added key comes with its comment");
+    c.has(&old, "experimental (needs EBPF_LOCAL_IPV6=1)", "migrate: added key comes with its comment");
     // WIFI_DIRECT_SSIDS: the comment names the single-quote form for names with spaces (F2-3), in
     // the shipped settings.ini and in what migration adds from settings.def
     c.has(
@@ -197,7 +200,9 @@ fn settings() {
     write(&v3b, "SETTINGS_SCHEMA=3\n");
     let log8 = t.join("log8");
     write(&log8, s(&["migrate", v3b.to_str().unwrap()]).out);
-    c.has(&log8, "^EBPF_DIRECT_CN added$", "migrate 3->4: EBPF_DIRECT_CN added to a schema 3 install");
+    // schema 6 renames EBPF_DIRECT_CN in the same run, so the key schema 4 added is reported as the
+    // rename of an unset EBPF_DIRECT_CN at its old default
+    c.has(&log8, "^EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset", "migrate 3->6: EBPF_DIRECT_CN added to a schema 3 install, renamed at its default");
     c.has(&v3b, "^EBPF_LOCAL_BYPASS_CN=\"\\?0\"\\?$", "migrate 3->6: EBPF_DIRECT_CN added off, then renamed to EBPF_LOCAL_BYPASS_CN=0");
     c.not(&v3b, "^EBPF_DIRECT_CN=", "migrate 3->6: no EBPF_DIRECT_CN left");
 
