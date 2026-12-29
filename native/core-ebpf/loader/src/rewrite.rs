@@ -346,6 +346,7 @@ fn override_map(obj: &mut Obj, c_name: &str, o: &MapOverride) -> Result<(), Erro
                 def[field(i)..field(i) + 4].copy_from_slice(&v.to_le_bytes());
             }
             obj.rename_symbol(idx, &o.name);
+            rename_datasec_var(obj, LEGACY_MAPS, c_name, Some(&o.name))?;
             return Ok(());
         }
     }
@@ -353,6 +354,37 @@ fn override_map(obj: &mut Obj, c_name: &str, o: &MapOverride) -> Result<(), Erro
     let idx = obj.find_symbol(sec, c_name)?.ok_or_else(missing)?;
     btf_map_override(obj, c_name, o)?;
     obj.rename_symbol(idx, &o.name);
+    Ok(())
+}
+
+/// Keeps the object's `maps` DATASEC in step with a renamed (`Some`) or moved (`None`) classic
+/// map symbol: aya fixes DATASEC offsets up by looking each VAR's name up in the symbol table,
+/// so a VAR still carrying the C name of a renamed symbol fails the load
+/// (`SymbolOffsetNotFound`).
+fn rename_datasec_var(obj: &mut Obj, section: &str, old: &str, new: Option<&str>) -> Result<(), Error> {
+    let Some(btf) = obj.btf.as_mut() else { return Ok(()) };
+    let Some(ds) = btf.find(btf::KIND_DATASEC, section) else { return Ok(()) };
+    let mut entries = btf.get(ds).unwrap().secinfos();
+    let mut hit = None;
+    for (i, (var, _, _)) in entries.iter().enumerate() {
+        if btf.name(*var)? == old {
+            hit = Some(i);
+            break;
+        }
+    }
+    let Some(i) = hit else { return Ok(()) };
+    match new {
+        Some(n) => {
+            let var = entries[i].0;
+            let off = btf.add_string(n);
+            btf.get_mut(var).unwrap().name_off = off;
+        }
+        None => {
+            entries.remove(i);
+            btf.get_mut(ds).unwrap().set_members(&entries);
+        }
+    }
+    obj.btf_dirty = true;
     Ok(())
 }
 
@@ -453,6 +485,8 @@ fn legacy_to_btf_map(obj: &mut Obj, legacy_sec: usize, idx: usize, o: &MapOverri
     if value_size == 0 {
         return Err(Error::Plan(format!("SK_STORAGE map {} needs a value size", o.name)));
     }
+    let c_name = obj.sym_name(&obj.syms[idx])?;
+    rename_datasec_var(obj, LEGACY_MAPS, &c_name, None)?;
     let btf = obj.btf.as_mut().ok_or_else(|| Error::Btf("SK_STORAGE needs the object's BTF".into()))?;
     let ty = btf.add_uint_field(o.map_type);
     let flags = btf.add_uint_field(o.flags);

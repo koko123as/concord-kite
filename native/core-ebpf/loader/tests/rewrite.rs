@@ -67,6 +67,27 @@ fn fake_fds(o: &mut Object) -> Vec<(String, i32)> {
     fds
 }
 
+/// Every VAR of the `maps` / `.maps` DATASECs names a symbol of its section: aya fixes DATASEC
+/// offsets up by symbol name at load time (`SymbolOffsetNotFound` otherwise).
+fn assert_datasec_vars_match_symbols(image: &[u8]) {
+    use core_ebpf_loader::btf::{Btf, KIND_DATASEC};
+    let elf = Elf::parse(image).unwrap();
+    let btf = Btf::parse(&elf.sections[elf.section_index(".BTF").unwrap()].data).unwrap();
+    let syms = elf.symbols().unwrap();
+    for sec in ["maps", ".maps"] {
+        let (Some(ds), Some(idx)) = (btf.find(KIND_DATASEC, sec), elf.section_index(sec)) else { continue };
+        let names: HashSet<String> = syms
+            .iter()
+            .filter(|y| y.shndx as usize == idx)
+            .map(|y| elf.sym_name(y).unwrap().to_owned())
+            .collect();
+        for (var, _, _) in btf.get(ds).unwrap().secinfos() {
+            let n = btf.name(var).unwrap();
+            assert!(names.contains(n), "{sec} DATASEC VAR {n} has no symbol in {sec}");
+        }
+    }
+}
+
 #[test]
 fn empty_plan_keeps_the_object() {
     for obj in [CGROUP, CGROUP_STORAGE] {
@@ -151,7 +172,9 @@ fn classic_map_overrides() {
     plan.maps.insert("tc_assignment".into(), ov("sb_tc_assign", BPF_MAP_TYPE_HASH, 65536, BPF_F_NO_PREALLOC));
     plan.maps.insert("tc_control".into(), ov("sb_tc_ctl", BPF_MAP_TYPE_ARRAY, 1, 0));
     let before = parse(TC);
-    let mut o = parse(&rewrite::rewrite(TC, &plan).unwrap());
+    let out = rewrite::rewrite(TC, &plan).unwrap();
+    assert_datasec_vars_match_symbols(&out);
+    let mut o = parse(&out);
     let uid = &o.maps["sb_tc_uid"];
     assert_eq!((uid.map_type(), uid.max_entries(), uid.map_flags()), (BPF_MAP_TYPE_LPM_TRIE, 4096, BPF_F_NO_PREALLOC));
     assert_eq!(uid.key_size(), before.maps["tc_uid_policy"].key_size());
@@ -230,6 +253,7 @@ fn classic_map_to_sk_storage_moves_into_btf_maps() {
     plan.maps.insert("cgroup_control".into(), ov("sb_cg_control", BPF_MAP_TYPE_ARRAY, 1, 0));
     plan.programs = cgroup_selection();
     let out = rewrite::rewrite(CGROUP, &plan).unwrap();
+    assert_datasec_vars_match_symbols(&out);
     let mut o = parse(&out);
     let m = &o.maps["sb_cg_sk_peer"];
     assert!(matches!(m, aya_obj::Map::Btf(_)), "moved into .maps");
