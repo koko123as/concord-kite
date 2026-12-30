@@ -7,7 +7,7 @@
 #!                         helper rules through it), the DNS_UPSTREAMS default
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
-#!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
+#!   types: bool | int:MIN:MAX[:unit[:0]] (:0 = 0 also taken, the default) | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!          | fake6 (an IPv6 address for fake IPv6) | ssids (Wi-Fi names, space separated)
 #!          | ifnames (exact interface names, no wildcard, not lo) | networks (tcp / udp, empty = both)
 #!          | marks (MARK/MASK pairs) | cidrs (IPv4 / IPv6 prefixes) | ports (1-65535)
@@ -156,7 +156,7 @@ WIFI_PROXY_ON_NON_WIFI | bool | edit | 1
 # [network] tcp, udp or both (empty = both; android.json names both)
 EBPF_NETWORK | networks | - | "tcp udp"
 # [udp_timeout] idle UDP session timeout, seconds (at least 5; android.json 5m)
-EBPF_UDP_TIMEOUT | int:5:4294967295:秒 | - | 300
+EBPF_UDP_TIMEOUT | int:5:4294967295:秒:0 | - | 300
 # [udp_fragment] 1 = transparent UDP sockets may fragment oversized datagrams
 EBPF_UDP_FRAGMENT | bool | edit,regen | 0
 # [tc_priority] tc filter priority of the eBPF programs (was EBPF_TC_PRIO; android.json 1)

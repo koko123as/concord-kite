@@ -13,7 +13,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use core_ebpf_udp_nat::lru::LifetimeLru;
+use core_ebpf_udp_nat::lru::{millis, LifetimeLru};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
@@ -133,7 +133,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 let r = lru.peek_with_lifetime(key, now, |v| !closed.contains(v), &mut removed);
                 mine = match r {
                     Some((v, e)) => {
-                        let expire = e.map_or(0, |e| T0 + (e - base).as_millis() as i64);
+                        // freelru's raw expiry on the same millisecond clock (0 = never)
+                        let expire = if e == 0 { 0 } else { T0 + (e - millis(base)) };
                         json!({"val": v, "ok": true, "expire": expire})
                     }
                     None => json!({"val": 0, "ok": false, "expire": 0}),

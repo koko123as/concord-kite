@@ -3,6 +3,13 @@
 只整理，不决定：每项写现状、可选方案、参考与建议，由用户拍板；定案后在对应文档 / MIGRATION.md 记录
 「用户 YYYY-MM-DD 定案」并从这里划掉。结论标「确认」（读过代码或文档）或「推断」。
 
+**用户 2026-12-30 定案：所有待定项一律按 NetProxy 的行为实现。** 逐项决定写在文末「NetProxy 对齐决定」节
+（决定 + 参考 NetProxy 哪部分 + 理由 + 单测）。参照版本按 NetProxy（Fanju6/NetProxy-Magisk dfa0788）
+`src/netproxyd/go.mod` / `go.sum` 实际编进去的模块（依赖模块里的 `replace` 不生效，确认）：
+reF1nd/sing-box v1.15.0-beta.6-reF1nd.1、CHIZI-0618/sing-ebpf v0.1.0-beta.7.0.20261223183959-57b271b3ef80、
+sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c、sagernet/sing v0.9.7-0.20261221092956-36ef201ba833、
+sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sing」等行号均指这些版本。
+
 ---
 
 ## Q-A：r9 旧 iptables 规则的清理放在 customize.sh 还是 concordd 安装代码
@@ -153,3 +160,107 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
      保留跳过，登记成决定（同 port-review-b1b-ext-2.md N4）。
 - 参考：docs/port-review-policy-update.md D6 与「决定（第四轮）」；b1b 的 N1–N3（`is_network_update` 按 Go 解析规则改）。
 - 建议：方案 2，与 N1–N3 同一口径、同一批做并补 proptest；内核不会发这类消息（推断），优先级低。
+
+---
+
+## NetProxy 对齐决定（用户 2026-12-30 定案后逐项实现）
+
+### U6：UDP NAT 会话缓存的时钟（docs/port-review-udp-nat.md U6）
+
+- 决定：`udp-nat/src/lru.rs` 改用 freelru 的毫秒时钟：`Instant` 先按进程内原点换成整毫秒（向下取整，加
+  `CLOCK_OFFSET_MS` 保证真实时间不为 0），`expire = now + lifetime.Milliseconds()`（截断），0 = 永不过期，
+  过期判断 `expire != 0 && expire <= now`；`peek_with_lifetime` 交出原始毫秒值（同 `time.UnixMilli(expire)`）。
+  亚毫秒的非零 lifetime 立即过期；1.9 ms 按 1 ms 算；当前时间也先截断再加。
+- 参考：sagernet/sing @36ef201 `contrab/freelru/lru.go`:382-398（`now`/`expire`/`expireAt`）、:438（`findKey`
+  过期判断）、:718-728（`PeekWithLifetime`）、:745（`updateLifetime` 用 `expire(lifetime)`）。与 ck-goref 的
+  reF1nd/sing @b6594e4 该文件逐字相同（确认，diff 为空）。
+- 理由：用户定案要求行为一致；原 Rust 用纳秒 `Instant`，亚毫秒与截断边界与 Go 不同（确认，读码）。唯一保留的差别：
+  Go 用墙钟毫秒，这里用单调时钟按原点换算，截断的相位不同（同样是整毫秒边界，推断不可观察）。
+- 单测：`lru.rs` `u6_clock_is_whole_milliseconds`、`u6_sub_millisecond_lifetime_expires_at_once`、
+  `u6_now_is_truncated_before_adding_the_lifetime`；原有用例改为比较毫秒值；`tests/goref_lru.rs` 差分改比原始毫秒值。
+
+
+### U7：timeout 被关掉的会话在 cleanup 里的处理（docs/port-review-udp-nat.md U7）
+
+- 决定：照 NetProxy。`cleanup_entry` 不再把「永不过期」（freelru `expire == 0`）当成直接返回；`PeekWithLifetime`
+  交出的是 `time.UnixMilli(0)`（1970，不是零值 `time.Time`），所以条目以「已到期」的 deadline 重新入队，cleanup
+  循环每一轮都会再弹出、再入队，直到会话关闭（健康检查失败被移除）、重新设了非零 timeout 或服务关闭。Rust 里 1970
+  对应 `lru::instant_at(0)`（时钟原点，早于服务设的所有 deadline，同样立即到期）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat_cleanup.go`:158-180（`popDue` 内层循环 + `cleanupEntry` 的
+  `lifetime.IsZero()`）、`udp_nat.go`:839-856（`SetTimeout(0)` 只 `cleanup.remove`）；sagernet/sing @36ef201
+  `contrab/freelru/lru.go`:718-728（`time.UnixMilli(expire)`）。
+- 理由：用户定案要求行为一致。这是 Go 的空转缺陷（CPU 忙等，非 panic），只在「cleanup 已弹出条目、尚未拿到
+  cacheAccess 时 `SetTimeout(0)` 插进来」的竞态里出现（推断，未在真机复现）；NetProxy 下 `SetTimeout` 只由 sing
+  `canceler`（common/canceler/packet.go:30）以路由给的 UDP 超时调用，正常不为 0，所以实际几乎不可达（推断）。
+- 单测：`service_tests.rs` `u7_cleanup_requeues_a_disabled_timeout_already_due`（直接驱动 `cleanup_pop_due` /
+  `cleanup_entry` 复现竞态顺序：重新入队且已到期、连续多轮都入队、关闭后移除且不再入队）。
+
+### U8：UDP NAT 队列的包成本（docs/port-review-udp-nat.md U8）
+
+- 决定：`UdpNatPacket::memory_cost` = 缓冲容量 + `GO_PACKET_OVERHEAD`（112 = `unsafe.Sizeof(udpNATPacket{})` 56 +
+  `unsafe.Sizeof(buf.Buffer{})` 56，64 位）；`new_packet` 复制路径按 sing `buf.NewSize(n)` 的池档位分配容量
+  （0 → 0；1–64 → 64；≤64 KiB → 2 的幂；≤72 KiB → 73728；更大按实际）。调用方交来的 `Vec`（`new_packet_buffer*`）
+  照旧按其容量计（对应 Go 调用方自带的 `*buf.Buffer`）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat.go`:271（`readWaitOptions.NewBufferSize(dataLen)`）、
+  :409-420（`udpNATPacket` / `memoryCost`）；sagernet/sing @36ef201 `common/buf/buffer.go`:40-56、`alloc.go`:40-80。
+  数值用 Go 1.26 对这两个版本实跑确认（0→112、1→176、1500→2160、2049→4208、65537→73840、100000→100112 等，确认）。
+- 理由：用户定案要求行为一致；原 Rust 少计 `buf.Buffer` 头、不按池档位取整，同样 212992 B 会话上限下能多排小包
+  （确认，读码）。现在 100 个 4096 B 包与 Go 一样收 50 个（4208 × 50）。没有 `readWaitOptions` 的头/尾预留（concord
+  没有该接口，推断默认 0 与 NetProxy 常见路径一致）。
+- 单测：`service_tests.rs` `u8_copied_packet_cost_matches_go`（16 个尺寸逐一对 Go 输出）、
+  `u8_session_queue_admits_go_packet_count`。
+
+### RS-E：回复 socket 池容量错误可按类型区分（docs/port-review-udp-nat-2.md RS-E）
+
+- 决定：`reply_socket_pool.rs` 新增错误类型 `UdpReplySocketCapacity`（文本仍是 "deadline pool is at capacity"），
+  `get` 满时返回 `io::Error::other(UdpReplySocketCapacity)`；`is_reply_socket_capacity(&io::Error)` 对应 Go 的
+  `errors.Is(err, errUDPReplySocketCapacity)`。关闭仍是 `NotConnected`（Go `net.ErrClosed`），创建失败原样返回。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_reply_socket_pool.go`:27（`errUDPReplySocketCapacity =
+  ebpfRuntime.ErrDeadlinePoolCapacity`）、:88-93；调用方 `tc_connection.go`:239、308、324 按它分流；
+  CHIZI-0618/sing-ebpf @57b271b `runtime/deadline_pool.go`:15。
+- 理由：NetProxy 的 TC 回复路径靠哨兵错误区分「池满」与 socket 错误（确认，读码），B1c/B1d 接线时需要同样的判断；
+  只有文本无法可靠区分（同文本的创建错误会被误认）。
+- 单测：`reply_socket_pool.rs` `test_udp_reply_socket_pool_preserves_capacity_policy` 加 `is_reply_socket_capacity`
+  断言；新增 `rs_e_capacity_error_is_distinguishable`（同文本创建错误不算、池满算、关闭不算）。
+
+### C9：IPv4 映射 IPv6 重定向地址的 PKTINFO（docs/port-review-udp-nat-2.md C9）
+
+- 决定：保持现状（38ac43d 已按 Go：映射地址不带 `IPV6_PKTINFO`，回复源地址交给内核）。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:474-479 `sourcePacketInfo`（与 8fcc403 相同，确认）；
+  golang.org/x/net `ipv6/control.go` `Marshal` 只在 `Src.To4()==nil` 时写 PKTINFO。
+- 理由：已与 NetProxy 一致；差分 512 例一致（port-review-udp-nat-2.md，确认）。
+- 单测：已有 `client_state_parity_tests.rs` C9 段与 `client_state.rs::source_packet_info` 相关用例。
+
+### C13：cgroup 回复别名覆盖 TC 绑定时不释放旧返回路由（docs/port-review-udp-nat-2.md C13）
+
+- 决定：保持照搬（不补 Release），与 NetProxy 一样把引用留给内核侧清扫。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:152-172 `setCgroupReplyBinding`（`bindings.set` 直接覆盖，
+  旧 `returnRoute` 不 Release，确认读码）。
+- 理由：用户定案要求行为一致；补 Release 即偏离。
+- 单测：已有 `client_state_parity_tests.rs` C13 段（`c13`）。
+
+### 其余旧待定项（Q-A–Q-I、Q-J）的决定（本轮登记，实现状态逐条写明）
+
+- Q-A（r9 iptables 清理位置）— 决定：照 NetProxy 的做法，安装器不自己操作 iptables，而是先让旧版本自己的程序停服
+  （NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running` 调 `$LIVE_DIR/bin/netproxyd stop`，
+  :113-121 再按原状态恢复），清理由旧程序自己的停止路径完成。**未实现**（推断：需改 `customize.sh` 调 r9 的
+  `concordd service stop` 并核实 r9 的停止路径会跑 `rules.rs::aux_down`，且与现有「接管运行中核心」的升级流程冲突），
+  现有 Shell 清理块保留到实现为止。
+- Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
+  默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
+- Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—
+  NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1。不改代码。
+- Q-F（预检文案）— 决定：逐字照搬 NetProxy：`Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool,
+  or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。**未实现**（本轮用量收尾，
+  改 `config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE` 及其用例，下一轮做）。
+- Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
+  `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
+- Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
+  （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
+  规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除，**未实现**（队列另项）。
+- Q-J（默认路由 dump 畸形消息）— 决定：照 sagernet/netlink @b006b90：属性头 `Len < 4` 或 `> 剩余长度` → 整张表 EINVAL
+  （`nl/nl_linux.go`:914-918 → `route_linux.go`:1117-1122）→ 走「check interface」+ 1 秒重查、保留旧接口；
+  最后一个属性未按 4 对齐且越过消息尾（`b = b[alen:]` 越界）与 `RTA_OIF`/`RTA_TABLE` 值不足 4 字节时，Go 的 `Value[0:4]`
+  按容量读到同一数据报里后续的字节（容量到数据报尾，`nl_linux.go`:808-810 `rb2 := make([]byte, nr)`），只有数据报尾
+  不足 4 字节才 panic（进程崩溃）。**未实现**（推断内核不发这类消息；实现需把数据报上下文带进 `parse_route_entry`，
+  与 b1b 正在改的 `probe/src/netlink.rs` 同文件，留待与 N1–N3 同批）。
