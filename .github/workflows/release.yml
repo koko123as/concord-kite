@@ -85,6 +85,10 @@ jobs:
           llvm-objdump -h "$CORE_EBPF_BPF_OBJ"
           llvm-objdump -t "$CORE_EBPF_BPF_OBJ" | grep -E 'kited_|KITED_'
 
+      # LLVM passes a sixth argument through r11, which the verifier rejects ("R11 is invalid")
+      - name: Check the eBPF object for r11 (llvm-objdump)
+        run: tools/bpf-no-r11.sh "$CORE_EBPF_BPF_OBJ"
+
       # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
       # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
       - name: Check the eBPF object for reads of unwritten stack bytes
@@ -135,7 +139,7 @@ jobs:
       - name: Install toolchains
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd
+          sudo apt-get install -y -qq zstd llvm
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup toolchain install nightly --profile minimal --component rust-src
           curl -sSfL -o /tmp/bpf-linker.tar.zst \
@@ -190,6 +194,12 @@ jobs:
             echo "build-host paths in the BPF objects" >&2; exit 1
           fi
           echo "KITE_EBPF_OBJ_DIR=$out" >> "$GITHUB_ENV"
+
+      # every object built above and the loader's committed fixtures: no r11 in the disassembly
+      # (LLVM's stack-argument register; the verifier rejects it, "R11 is invalid")
+      - name: BPF objects contain no r11 (llvm-objdump)
+        working-directory: .
+        run: tools/bpf-no-r11.sh "$KITE_EBPF_OBJ_DIR"/*.o native/core-ebpf/loader/tests/fixtures/*.o
 
       # abi / asm / loader unit and fixture tests (not part of the root package's cargo test),
       # then the full-build ABI table check on the objects built above
