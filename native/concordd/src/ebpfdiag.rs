@@ -6,12 +6,14 @@
 //! Ported from NetProxy `src/netproxyd/internal/inbound/diagnostic.go` (ResolveProbeOptions,
 //! ProbeOptions.Args, ParseProbeReport, FormatProbeOutput, probeScope), as feat/b1h-diag carries it
 //! in core-ebpf-config `diagnostic.rs`; concordd reads the options from settings.ini instead of a
-//! parsed listener (settings → listener is gen.rs's projection, same defaults). (When core-ebpf-config
-//! is a dependency of concordd, this file keeps only `options_from_settings` and `run`.)
-use std::fmt::Write as _;
+//! parsed listener (settings → listener is gen.rs's projection, same defaults). The report is read and
+//! worded by core-ebpf-config (`parse_probe_report` / `format_probe_output`, one copy of
+//! ParseProbeReport / FormatProbeOutput); this file keeps the options, the command and `--json`.
 use std::time::Duration;
 
-use crate::json::{self, Value};
+use core_ebpf_config::diagnostic::{format_probe_output, parse_probe_report};
+
+use crate::json;
 use crate::settings::Ini;
 use crate::util::Paths;
 
@@ -124,158 +126,6 @@ impl ProbeOptions {
     }
 }
 
-fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-}
-
-fn n(v: Option<&Value>, k: &str) -> u64 {
-    match v.and_then(|x| x.get(k)) {
-        Some(Value::Num(x)) if *x >= 0.0 => *x as u64,
-        _ => 0,
-    }
-}
-
-/// diagnostic.go::ParseProbeReport: the checks, then the report as read
-pub fn parse_report(raw: &str) -> Result<Value, String> {
-    if raw.trim().is_empty() {
-        return Err("concord 未返回 eBPF JSON 诊断报告".into());
-    }
-    let r = json::parse(raw.trim()).map_err(|e| format!("解析 concord eBPF JSON 诊断报告失败: {e}"))?;
-    let mode = s(&r, "mode");
-    if !matches!(mode.as_str(), "all" | "local" | "shared") {
-        return Err(format!("concord eBPF JSON 诊断报告模式无效: {mode:?}"));
-    }
-    let lp = s(&r, "local_data_plane");
-    if matches!(mode.as_str(), "all" | "local") && !matches!(lp.as_str(), "cgroup" | "socket_assign") {
-        return Err(format!("concord eBPF JSON 诊断报告本机数据平面无效: {lp:?}"));
-    }
-    let sp = s(&r, "shared_data_plane");
-    if matches!(mode.as_str(), "all" | "shared") && !matches!(sp.as_str(), "packet_rewrite" | "socket_assign") {
-        return Err(format!("concord eBPF JSON 诊断报告共享数据平面无效: {sp:?}"));
-    }
-    if !matches!(r.get("preflight"), Some(Value::Bool(true))) {
-        return Err("concord 未返回 eBPF 能力预检报告".into());
-    }
-    let res = s(&r, "result");
-    if !matches!(res.as_str(), "preflight_passed" | "inconclusive" | "unsupported") {
-        return Err(format!("concord eBPF JSON 诊断报告结论无效: {res:?}"));
-    }
-    for f in r.get("findings").and_then(Value::as_arr).map(Vec::as_slice).unwrap_or(&[]) {
-        let st = s(f, "status");
-        if !matches!(st.as_str(), "PASS" | "WARN" | "FAIL" | "UNKNOWN") {
-            return Err(format!("concord eBPF 检查项状态无效: {st:?}"));
-        }
-    }
-    Ok(r)
-}
-
-/// diagnostic.go::probeScope
-pub fn probe_scope(scope: &str) -> &str {
-    match scope {
-        "common" => "基础能力",
-        "local" => "本机应用流量",
-        "shared" => "热点与共享网络",
-        "all" => "本机应用流量、热点与共享网络",
-        "tc" => "网卡接管（TC）",
-        "icmp_echo_reply" => "ICMP 应答",
-        other => other,
-    }
-}
-
-fn plane_name(p: &str) -> &str {
-    match p {
-        "cgroup" => "应用套接字（cgroup，兼容）",
-        "packet_rewrite" => "数据包重写",
-        "socket_assign" => "套接字分配",
-        _ => "",
-    }
-}
-
-fn reason_text(r: &str) -> &'static str {
-    match r {
-        "not_permitted" => "权限不足，请检查 Root 授权和系统安全策略。",
-        "unsupported" => "内核不支持所需能力，请核对内核配置或更换支持的内核。",
-        "temporarily_unavailable" => "所需接口或资源暂未就绪，请就绪后重新检测。",
-        "verifier_rejected" => "内核拒绝加载 eBPF 程序，请结合核心日志排查。",
-        "attach_conflict" => "存在挂载或资源冲突，请检查其他接管程序。",
-        _ => "",
-    }
-}
-
-/// diagnostic.go::FormatProbeOutput (`probe_err`: the command's error, if any)
-pub fn format_report(r: &Value, probe_err: Option<&str>) -> String {
-    let sm = r.get("summary");
-    let (pass, warn, fail, unknown) = (n(sm, "pass"), n(sm, "warn"), n(sm, "fail"), n(sm, "unknown"));
-    let (req_fail, req_unknown) = (n(sm, "required_failures"), n(sm, "required_unknowns"));
-    let result = s(r, "result");
-    let conclusion = if result == "unsupported" || req_fail > 0 {
-        "当前检测范围缺少必要的 eBPF 能力"
-    } else if result == "inconclusive" || req_unknown > 0 {
-        "部分必要检查无法确认，尚不能判断是否可用"
-    } else if probe_err.is_some() {
-        "诊断命令未正常完成，不能确认预检通过"
-    } else if warn + fail + unknown > 0 {
-        "eBPF 能力预检通过，但有注意事项"
-    } else {
-        "eBPF 能力预检通过"
-    };
-    let mut b = String::new();
-    let _ = writeln!(b, "结论: {conclusion}");
-    let _ = writeln!(b, "检测范围: {}", probe_scope(&s(r, "mode")));
-    for (k, label) in [("kernel_release", "内核版本"), ("architecture", "设备架构")] {
-        let v = s(r, k);
-        if !v.is_empty() {
-            let _ = writeln!(b, "{label}: {v}");
-        }
-    }
-    let lp = s(r, "local_data_plane");
-    if !lp.is_empty() {
-        let _ = writeln!(b, "本机接管方式: {}", plane_name(&lp));
-    }
-    let sp = s(r, "shared_data_plane");
-    if !sp.is_empty() {
-        let _ = writeln!(b, "共享网络接管方式: {}", plane_name(&sp));
-    }
-    let nets: Vec<String> = r
-        .get("network")
-        .and_then(Value::as_arr)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
-    let _ = writeln!(b, "网络协议: {}", nets.join("/").to_uppercase());
-    let _ = writeln!(b, "IPv6: {}", if matches!(r.get("ipv6"), Some(Value::Bool(true))) { "检测" } else { "不检测" });
-    let _ = writeln!(b, "\n检查统计: 通过 {pass} 项，警告 {warn} 项，失败 {fail} 项，未确认 {unknown} 项");
-    for f in r.get("findings").and_then(Value::as_arr).map(Vec::as_slice).unwrap_or(&[]) {
-        let status = match s(f, "status").as_str() {
-            "PASS" => continue,
-            "WARN" => "警告",
-            "FAIL" => "失败",
-            "UNKNOWN" => "未确认",
-            _ => "",
-        };
-        let importance = if s(f, "importance") == "performance" { "可选性能优化" } else { "必要能力" };
-        let _ = write!(b, "\n{status} · {} · {importance}\n{}\n", probe_scope(&s(f, "scope")), s(f, "feature"));
-        let reason = reason_text(&s(f, "reason"));
-        if !reason.is_empty() {
-            let _ = writeln!(b, "{reason}");
-        }
-        let d = s(f, "detail");
-        if !d.is_empty() {
-            let _ = writeln!(b, "{d}");
-        }
-    }
-    if let Some(e) = probe_err {
-        if result == "preflight_passed" {
-            let _ = writeln!(b, "\n诊断命令错误: {e}");
-        }
-    }
-    if matches!(r.get("exact_object_load"), Some(Value::Bool(true))) {
-        b.push_str("\n已检查所选 eBPF 程序能否加载，尚未验证实际挂载与网络接管。\n");
-    } else {
-        b.push_str("\n本次仅检查基础能力，程序加载、实际挂载与网络接管仍需启动服务验证。\n");
-    }
-    b.trim().to_string()
-}
-
 /// The core's answer when it has no `tools ebpf status` yet (clap / its own usage text)
 pub fn not_implemented(out: &str) -> bool {
     let o = out.to_ascii_lowercase();
@@ -325,6 +175,14 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     }
 }
 
+/// `--json`: the report as the core wrote it, compacted (unknown fields and their order kept), once
+/// `parse_probe_report` took it; as written if concordd's own reader does not (NetProxy host/ebpf.go:43
+/// hands the output on as is)
+fn raw_report(stdout: &str) -> String {
+    let t = stdout.trim();
+    json::parse(t).map(|v| json::compact(&v)).unwrap_or_else(|_| t.to_string())
+}
+
 /// Run the preflight for the current settings (`requested`: see options_from_settings)
 pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, String> {
     let opts = options_from_settings(ini, requested)?;
@@ -350,9 +208,9 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, Str
             format!("eBPF 诊断失败：{why}")
         });
     }
-    let r = parse_report(&o.stdout)?;
+    let r = parse_probe_report(&o.stdout)?;
     if raw {
-        return Ok(Diag::Raw(json::compact(&r)));
+        return Ok(Diag::Raw(raw_report(&o.stdout)));
     }
     let err = (o.code != 0).then(|| {
         let e = crate::util::tail_lines(o.stderr.trim(), 2);
@@ -362,7 +220,7 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, Str
             e
         }
     });
-    Ok(Diag::Text(format_report(&r, err.as_deref())))
+    Ok(Diag::Text(format_probe_output(&r, err.as_deref())))
 }
 
 #[cfg(test)]
@@ -377,8 +235,8 @@ mod tests {
 
     #[test]
     fn ebpf_diag_parse_and_format() {
-        let r = parse_report(OK).unwrap();
-        let t = format_report(&r, None);
+        let r = parse_probe_report(OK).unwrap();
+        let t = format_probe_output(&r, None);
         assert!(t.starts_with("结论: eBPF 能力预检通过，但有注意事项"), "{t}");
         assert!(t.contains("检测范围: 本机应用流量") && t.contains("本机接管方式: 套接字分配"), "{t}");
         assert!(t.contains("网络协议: TCP/UDP") && t.contains("警告 · 网卡接管（TC） · 可选性能优化\ntcx"), "{t}");
@@ -390,12 +248,13 @@ mod tests {
             (r#""result":"preflight_passed""#, r#""result":"ok""#),
             (r#""status":"WARN""#, r#""status":"MAYBE""#),
         ] {
-            assert!(parse_report(&OK.replace(from, to)).is_err(), "{to}");
+            assert!(parse_probe_report(&OK.replace(from, to)).is_err(), "{to}");
         }
-        assert!(parse_report("").is_err() && parse_report("not json").is_err());
-        let r = parse_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#))
-            .unwrap();
-        assert!(format_report(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
+        assert!(parse_probe_report("").is_err() && parse_probe_report("not json").is_err());
+        let r =
+            parse_probe_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#))
+                .unwrap();
+        assert!(format_probe_output(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
     }
 
     #[test]
@@ -449,5 +308,23 @@ mod tests {
         assert!(options_from_settings(&Ini::parse(""), "bogus").is_err());
         assert!(not_implemented("error: unrecognized subcommand 'tools'"));
         assert!(!not_implemented("permission denied"));
+    }
+
+    #[test]
+    fn ebpf_diag_raw_keeps_the_core_report() {
+        let raw = format!("\n{}\n", OK.replace(r#""platform""#, r#""extra":{"b":[1,2]},"platform""#));
+        assert!(parse_probe_report(&raw).is_ok());
+        let r = raw_report(&raw);
+        assert!(r.starts_with(r#"{"extra":{"b":[1,2]},"platform":"android","#), "{r}");
+        assert!(!r.contains('\n') && r.ends_with(r#""result":"preflight_passed"}"#), "{r}");
+    }
+
+    /// The panel text is core-ebpf-config's (one FormatProbeOutput): what concordd printed before
+    /// it took the crate's parser, for the report the test stub core answers with.
+    #[test]
+    fn ebpf_diag_text_unchanged_for_the_stub_report() {
+        let t = format_probe_output(&parse_probe_report(OK).unwrap(), None);
+        let want = "结论: eBPF 能力预检通过，但有注意事项\n检测范围: 本机应用流量\n内核版本: 5.10\n设备架构: arm64\n本机接管方式: 套接字分配\n网络协议: TCP/UDP\nIPv6: 检测\n\n检查统计: 通过 1 项，警告 1 项，失败 0 项，未确认 0 项\n\n警告 · 网卡接管（TC） · 可选性能优化\ntcx\n内核不支持所需能力，请核对内核配置或更换支持的内核。\nd\n\n本次仅检查基础能力，程序加载、实际挂载与网络接管仍需启动服务验证。";
+        assert_eq!(t, want);
     }
 }
