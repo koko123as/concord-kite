@@ -504,3 +504,42 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 3. ext executor.rs:495-501 启动步骤 `WakePolicyUpdateIfDirty`：钉住版全文无 `wakePolicyUpdateIfDirty`（grep 确认），
    属 B3 启动顺序项（port-baseline-diff.md B3 已列删除），不在 N2。
 结论：N2 可从「空闲可领」移除，标已完成；不需要新代码。未跑测试（只读核实；Q-I 测试见 §1、§18）。
+
+## 40. B2a 预审：wip/feat/b1b-ext-4@6eba1ae（TcObjectLoader over aya，未正式送审）— 需改（D1）
+
+对照 sing-ebpf 57b271b `internal/core/tc.go`:491-598、`loader.go`:323-513。零 Go（确认，`git ls-tree` 计数 0）；diff 无本机路径
+（确认）；清单外改动只有 `sys.rs` 的 `ReturnValueRaw`（A8 split 的 `tc_return`/`tc_return_frag` 要用，属范围内，确认）与
+Cargo.lock / 0005 补丁同步。测试未跑（b1b 正在跑，本节只读源码）。
+
+**D1 ARRAY 占位 `tc_listener_sockets` — 需改（确认）。**
+- 占位本身可以接受：loader 已登记「未命名的 map 按声明（size 1）留在对象里，因为 aya 重定位对象里所有函数」（loader/src/rewrite.rs 模块注释），
+  声明是 SOCKMAP，不能建 SOCKMAP 的内核上必须换类型，ARRAY 不被所选的 direct 程序读取（tc.rs:900 `lookup_udp_socket_direct` 不引用）。
+- 但占位漏进了 attempt 的 map 集：`load_maps` 遍历 `plan.maps`（含占位）把 fd 存进 `AyaTcMaps.maps`，于是 `names()` 含它、
+  `map_fd("tc_listener_sockets")` 返回 Some。Go 里该键在 `maps` 中**不存在**（tc.go:500-501 删 override → loader.go:333-336 删 spec map →
+  `maps` 只含 collection 建出的），下游按「键是否存在」分支：
+  - tc.go:861-867 `RegisterUDPListener`：`listenerMap, loaded := b.runtime.maps["tc_listener_sockets"]; if !loaded` → 模式 ByPort +
+    `rejectBackend(... "udp_listener_map_unavailable")`。若照搬到 Rust 而键存在，`updateMap` 对 ARRAY 写 u32 会**成功**，模式变成
+    InSockmap、无拒绝记录 —— 诊断与行为都偏离（推断，B2c 接线时必现）。
+  - tc.go:1396 `LoadPrivateLookup` 的 MapReplacements、runtime_resources.go:94 的资源/元数据清单同样以该键取 map。
+  按定案 1，attempt 对外的 map 集必须与 Go 相同。
+- 要求：① `AyaTcMaps.maps` 只收 `tc_maps(inputs, attempt…)` 的键（占位只存在于 rewrite 计划，不进 `maps`、不作 program 加载的 replacement，
+  由各 `Ebpf` 自己持有并随之关闭）；② 加单测：无 SOCKMAP 的 attempt（`attempt(false,false,false)`，以及 legacy+无 UDP）下
+  `names()` 不含、`map_fd` 为 None（纯函数可抽 `attempt_map_names`；另加一条 `#[ignore]` 特权测试真加载 `sockmap=false` attempt，
+  因为现有 a5_a6_a8 只覆盖 sockmap=true）；③ 模块注释 D1 改写成「占位只为满足 aya 重定位，不进入 attempt 的 map 集」，注 tc.go:861 依据。
+
+**D2 `closeMaps` 合并 Close 错误 — 可接受（推断）。** loader.go:503-513 把每个 `Map.Close()` 错误 `E.Errors` 合并，tc.go:595 再与加载错误合并。
+Map.Close 即 close(2)；Linux 上对有效 fd 的 close 总会释放 fd，fd 由 OwnedFd 独占不可能 EBADF，实际不产生错误，Rust 返回 Ok 无可观察差异。
+要求在注释里写明此理由（现只写「closing an fd here reports none」）。
+
+**D3 替换 map 经 bpffs 临时 pin — 可接受，附两条要求。** cilium 用 fd 做 MapReplacements，aya 0.16 只能按 pin 复用；load.rs:96-131
+pin 名 `kite_repl_<pid>_<seq>`、所有路径 `Pins` Drop 删除（确认）。新增的可观察面：(a) pin_dir 必须在可写 bpffs 上，否则替换失败
+（`LoadError::Replacement` → kernel 错误），Go 无此失败模式；(b) 进程在加载中被 SIGKILL 时残留 pin 会让 map 永久存活。
+要求：B2d 接线时 pin_dir 取 `/sys/fs/bpf` 下私有子目录并在启动时清理残留 `kite_repl_*`（可放 B2d，非本提交阻塞项）；
+docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否允许（推断风险）。
+
+**其它（非阻塞，建议补进行为清单）**
+- loader.go:440-458 verifier-log 掩盖 EINVAL 的无日志重试：aya 0.16 `retry_with_verifier_logs`（sys/bpf.rs:1626-1651）首次不带日志、
+  日志缓冲上限 `u32::MAX >> 8`，不会超过 pre-5.2 内核的 16 MiB 限制，因此不会出现被掩盖的 EINVAL（推断）。建议清单加 A9 写明此论证。
+- 校验顺序：Go 在加载前按 spec 顺序先报 `unknown type` 再报 `missing program section`；Rust A3 缺节在 rewrite 先报，unknown type 在 aya load 之后
+  才查。只在畸形对象上两种错误并存时文案不同（推断，影响可忽略），建议注释记一笔。
+结论：D1 改完 + 补测试、D2 注释补理由后可正式送审；A1–A8 其余对照一致（确认，按源码）。
