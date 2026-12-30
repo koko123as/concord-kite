@@ -1027,4 +1027,8 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
   `is_tc_delivery_interface` 重复。仅抽查 D8 `select_tc_delivery_link` 与 tc_isolated_delivery.go:60-86 一致（三错误 join 顺序与去重等价，确认）。
   另抽查 D18 `TcDeliveryLink::close`（delivery.rs:1047 起）与 closeIsolated（iso:510-542）逐步一致：hooks→return filter→（持有时）ns 内 delivery filter→
   UDP lookup link→同名链路仅在 index 未知或未变时删除、ENODEV 忽略、非 not-found 查询错误返回、任一错误中止且保留 pair，最后清 redirect/delivery（确认，读代码）。
+- 另核（确认）：D7 netkit 请求金样——review 独立 `go run` 仓库外 ck-goref-np/netkit-req（b006b90 编码器），两组十六进制与 delivery_tests.rs:546-551 断言逐字相同。
+- **须跟进（推断，非本增量引入）**：`KernelError::errno`（tc/src/error.rs:182，integrate 已有）用 Rust `io::Error` 文本（如 `Operation not supported (os error 95)`），
+  Go 为 `unix.Errno.Error()`（`operation not supported`）；delivery 单测已把前者写进期望（`create netkit L2 pair: Operation not supported (os error 95)`）。
+  生产路径 sys.rs:38/42 也在用。B2 落生产 DeliveryKernel/HookKernel 时应改用 probe `go_errno::go_errno_text` 并改单测期望，或登记偏差。
 结论：**§62.2、§62.4 两条关闭，通过**；ext-7 整支**暂不放行**，待下一轮审完 ①（delivery/hooks）后再定。
