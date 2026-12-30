@@ -1025,4 +1025,6 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
 - **未审（如实）**：① `git diff 1d83a47 95ed522` 的 delivery.rs D1–D22（约 1100 行 + 1185 行测试）与 delivery_hooks.rs K1–K10（534 + 583 行），
   以及定案「TCX 不做→记 tcx_hook_unavailable 走 clsact」、netkit 请求字节金样（仓库外 ck-goref-np/netkit-req）、probe 与 delivery 两处
   `is_tc_delivery_interface` 重复。仅抽查 D8 `select_tc_delivery_link` 与 tc_isolated_delivery.go:60-86 一致（三错误 join 顺序与去重等价，确认）。
+  另抽查 D18 `TcDeliveryLink::close`（delivery.rs:1047 起）与 closeIsolated（iso:510-542）逐步一致：hooks→return filter→（持有时）ns 内 delivery filter→
+  UDP lookup link→同名链路仅在 index 未知或未变时删除、ENODEV 忽略、非 not-found 查询错误返回、任一错误中止且保留 pair，最后清 redirect/delivery（确认，读代码）。
 结论：**§62.2、§62.4 两条关闭，通过**；ext-7 整支**暂不放行**，待下一轮审完 ①（delivery/hooks）后再定。
