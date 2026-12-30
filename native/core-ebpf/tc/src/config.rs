@@ -1,9 +1,11 @@
 //! `prepareTC`'s checks before anything is loaded, and the control values the backend starts with.
 //!
-//! sing-ebpf `internal/core/tc.go::prepareTC` lines 270–293 (bypass marks / netns filter need the
-//! local data plane, the UID and source CIDR LPM gate) and 381–423 (the `tcControl` and
-//! `tcBypassPolicy` values written by the first `updateControlLocked`). The flag composition is
-//! `core-ebpf-config::tc_flags`; the network generation rule is `network_generation.go`.
+//! sing-ebpf @57b271b `internal/core/tc.go::prepareTC` lines 247–294 (the config checks and
+//! defaults, bypass marks / netns filter need the local data plane, the UID and source CIDR LPM
+//! gate) and 372–410 (the `tcControl` and `tcBypassPolicy` values written by the first
+//! `updateControlLocked`). The flag composition is `core-ebpf-config::tc_flags`; the network
+//! generation rules of later updates are `network_generation.go`. The netns cookie
+//! (`prepareTCNetnsFilter`, tc.go:280) needs the kernel and is the load step's.
 
 use core_ebpf_abi::tc::{TcBypassPolicy, TcControl};
 use core_ebpf_abi::{MarkMatch as AbiMarkMatch, MAX_BYPASS_MARKS};
@@ -55,17 +57,58 @@ pub fn uid_and_source_lpm_entries(policy: &CompiledPolicy) -> usize {
         + policy.exclude_source.ipv6.len()
 }
 
-/// What `prepareTC` validated: the normalized bypass marks and the initial map values.
+/// tc_redirect.go:12 `tcDeliveryPeer`: the delivery-interface bit that marks a peer target.
+pub const TC_DELIVERY_PEER: u32 = 1 << 31;
+/// tc.go:81 `DefaultTCRoutingMark`.
+pub const DEFAULT_TC_ROUTING_MARK: u32 = 1 << 29;
+/// tc.go:35 `tcAssignmentCapacity`.
+pub const TC_ASSIGNMENT_CAPACITY: u32 = 32768;
+/// cgroup_abi.go:31 `MaxConfigurableMapCapacity`.
+pub const MAX_CONFIGURABLE_MAP_CAPACITY: u32 = 1 << 20;
+
+/// What `prepareTC` validated: the defaults it filled in, the normalized bypass marks and the
+/// initial map values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedTc {
+    /// tc.go:262-264: 0 becomes [`DEFAULT_TC_ROUTING_MARK`].
+    pub routing_mark: u32,
+    /// tc.go:265-269: 0 becomes [`TC_ASSIGNMENT_CAPACITY`].
+    pub assignment_capacity: u32,
     pub bypass_marks: Vec<MarkMatch>,
     pub control: TcControl,
     pub bypass_policy: TcBypassPolicy,
 }
 
-/// tc.go::prepareTC up to the object load: mark normalization, the local-only options and the
-/// LPM gate (scope "TC eBPF UID and source CIDR", before any map exists, as upstream).
+/// tc.go:246-294 `prepareTC` up to the object load, in upstream order: the delivery index, the
+/// listener port, at least one family, protocol and data path (247-261), the routing-mark and
+/// assignment-capacity defaults (262-269), mark normalization and the local-only options
+/// (270-279), then the LPM gate (scope "TC eBPF UID and source CIDR", before any map exists,
+/// 286-294).
 pub fn prepare_tc(config: &TcConfig, lpm: LpmCheck<'_>) -> Result<PreparedTc, TcError> {
+    if config.delivery_interface & TC_DELIVERY_PEER != 0 {
+        return Err(TcError::invalid("invalid TC delivery interface index"));
+    }
+    if config.listener_port == 0 {
+        return Err(TcError::invalid("invalid TC eBPF listener port"));
+    }
+    let p = &config.path;
+    if !p.enable_ipv4 && !p.enable_local_ipv6 && !p.enable_shared_ipv6 {
+        return Err(TcError::invalid("TC eBPF backend has no enabled address family"));
+    }
+    if !p.enable_tcp && !p.enable_udp {
+        return Err(TcError::invalid("TC eBPF backend has no enabled protocol"));
+    }
+    if !config.enable_local && !config.enable_shared {
+        return Err(TcError::invalid("TC eBPF backend has no enabled data path"));
+    }
+    let routing_mark = if config.routing_mark == 0 { DEFAULT_TC_ROUTING_MARK } else { config.routing_mark };
+    let assignment_capacity = match config.assignment_capacity {
+        0 => TC_ASSIGNMENT_CAPACITY,
+        c if c > MAX_CONFIGURABLE_MAP_CAPACITY => {
+            return Err(TcError::invalid(format!("invalid TC eBPF assignment map capacity: {c}")))
+        }
+        c => c,
+    };
     let bypass_marks = normalize_library_bypass_marks(&config.bypass_marks).map_err(|e| TcError::invalid(e.0))?;
     if !bypass_marks.is_empty() && !config.enable_local {
         return Err(TcError::invalid("TC eBPF bypass marks require the local data plane"));
@@ -75,22 +118,22 @@ pub fn prepare_tc(config: &TcConfig, lpm: LpmCheck<'_>) -> Result<PreparedTc, Tc
     }
     lpm(scope::TC_UID_AND_SOURCE_CIDR, uid_and_source_lpm_entries(&config.policy))
         .map_err(|e| TcError::new(TcErrorKind::LpmRefused, e))?;
-    let control = initial_tc_control(config, bypass_marks.len());
+    let control = initial_tc_control(config, routing_mark, bypass_marks.len());
     let bypass_policy = tc_bypass_policy(&bypass_marks);
-    Ok(PreparedTc { bypass_marks, control, bypass_policy })
+    Ok(PreparedTc { routing_mark, assignment_capacity, bypass_marks, control, bypass_policy })
 }
 
-/// tc.go::prepareTC lines 381–423: the control value the backend publishes first; `enabled`
-/// stays 0 until `Enable`.
-pub fn initial_tc_control(config: &TcConfig, bypass_mark_count: usize) -> TcControl {
+/// tc.go:372-410: the control value the backend publishes first; `enabled` stays 0 until
+/// `Enable`. The network generation takes only the zero rule (372-375: `if networkGeneration ==
+/// 0 { networkGeneration = 1 }`), not `normalizeNetworkGeneration`'s mask: a configured value with
+/// the high bit set is written as given.
+pub fn initial_tc_control(config: &TcConfig, routing_mark: u32, bypass_mark_count: usize) -> TcControl {
     TcControl {
         flags: tc_control_flags(&config.path, &config.policy, bypass_mark_count),
         delivery_ifindex: config.delivery_interface,
-        routing_mark: config.routing_mark,
+        routing_mark,
         listener_port: config.listener_port,
-        // upstream: `if networkGeneration == 0 { networkGeneration = 1 }`; SetNetworkGeneration
-        // normalizes, so the initial value takes the same rule.
-        network_generation: normalize_network_generation(config.network_generation),
+        network_generation: if config.network_generation == 0 { 1 } else { config.network_generation },
         ..TcControl::default()
     }
 }
@@ -115,6 +158,65 @@ mod tests {
         Ok(())
     }
 
+    /// The smallest config prepareTC accepts: TCP over IPv4 on the local path, port 7895.
+    fn base() -> TcConfig {
+        TcConfig {
+            enable_local: true,
+            path: TcPathConfig { enable_tcp: true, enable_ipv4: true, ..Default::default() },
+            listener_port: 7895,
+            ..Default::default()
+        }
+    }
+
+    /// tc.go:247-261, in order; each message verbatim.
+    #[test]
+    fn config_checks_in_upstream_order() {
+        let e = |c: &TcConfig| prepare_tc(c, &ok_lpm).unwrap_err();
+        let c = TcConfig { delivery_interface: TC_DELIVERY_PEER | 3, listener_port: 0, ..base() };
+        assert_eq!(e(&c).message, "invalid TC delivery interface index");
+        assert_eq!(e(&c).kind, TcErrorKind::Invalid);
+        assert_eq!(e(&TcConfig { listener_port: 0, ..Default::default() }).message, "invalid TC eBPF listener port");
+        let c = TcConfig { path: TcPathConfig { enable_tcp: true, ..Default::default() }, ..base() };
+        assert_eq!(e(&c).message, "TC eBPF backend has no enabled address family");
+        for fam in [
+            TcPathConfig { enable_local_ipv6: true, enable_udp: true, ..Default::default() },
+            TcPathConfig { enable_shared_ipv6: true, enable_udp: true, ..Default::default() },
+        ] {
+            assert!(prepare_tc(&TcConfig { path: fam, ..base() }, &ok_lpm).is_ok());
+        }
+        let c = TcConfig { path: TcPathConfig { enable_ipv4: true, ..Default::default() }, ..base() };
+        assert_eq!(e(&c).message, "TC eBPF backend has no enabled protocol");
+        let c = TcConfig { enable_local: false, ..base() };
+        assert_eq!(e(&c).message, "TC eBPF backend has no enabled data path");
+        assert!(prepare_tc(&TcConfig { enable_local: false, enable_shared: true, ..base() }, &ok_lpm).is_ok());
+    }
+
+    /// tc.go:262-269: routing mark and assignment capacity defaults and the capacity limit.
+    #[test]
+    fn defaults_and_capacity_limit() {
+        let p = prepare_tc(&base(), &ok_lpm).unwrap();
+        assert_eq!((p.routing_mark, p.assignment_capacity), (DEFAULT_TC_ROUTING_MARK, TC_ASSIGNMENT_CAPACITY));
+        assert_eq!(p.control.routing_mark, 1 << 29);
+        let p = prepare_tc(&TcConfig { routing_mark: 7, assignment_capacity: 8192, ..base() }, &ok_lpm).unwrap();
+        assert_eq!((p.routing_mark, p.assignment_capacity, p.control.routing_mark), (7, 8192, 7));
+        let p = prepare_tc(&TcConfig { assignment_capacity: 1 << 20, ..base() }, &ok_lpm).unwrap();
+        assert_eq!(p.assignment_capacity, 1 << 20);
+        let e = prepare_tc(&TcConfig { assignment_capacity: (1 << 20) + 1, ..base() }, &ok_lpm).unwrap_err();
+        assert_eq!(e.message, "invalid TC eBPF assignment map capacity: 1048577");
+    }
+
+    /// tc.go:372-375: only zero becomes 1; the high bit is not masked here.
+    #[test]
+    fn initial_generation_takes_only_the_zero_rule() {
+        let g = |n: u32| {
+            prepare_tc(&TcConfig { network_generation: n, ..base() }, &ok_lpm).unwrap().control.network_generation
+        };
+        assert_eq!(g(0), 1);
+        assert_eq!(g(9), 9);
+        assert_eq!(g(0x8000_0005), 0x8000_0005);
+        assert_eq!(g(0x8000_0000), 0x8000_0000);
+    }
+
     #[test]
     fn network_generation_rules() {
         assert_eq!(normalize_network_generation(0), 1);
@@ -127,21 +229,25 @@ mod tests {
 
     #[test]
     fn local_only_options_are_refused_without_local() {
-        let c = TcConfig { bypass_marks: vec![MarkMatch { mark: 1, mask: 1 }], ..Default::default() };
+        let c = TcConfig {
+            enable_local: false,
+            enable_shared: true,
+            bypass_marks: vec![MarkMatch { mark: 1, mask: 1 }],
+            ..base()
+        };
         assert_eq!(prepare_tc(&c, &ok_lpm).unwrap_err().message, "TC eBPF bypass marks require the local data plane");
-        let c = TcConfig { filter_netns: true, ..Default::default() };
+        let c = TcConfig { enable_local: false, enable_shared: true, filter_netns: true, ..base() };
         assert_eq!(
             prepare_tc(&c, &ok_lpm).unwrap_err().message,
             "TC eBPF network namespace filtering requires the local data plane"
         );
-        let c =
-            TcConfig { enable_local: true, bypass_marks: vec![MarkMatch { mark: 2, mask: 1 }], ..Default::default() };
+        let c = TcConfig { bypass_marks: vec![MarkMatch { mark: 2, mask: 1 }], ..base() };
         assert_eq!(prepare_tc(&c, &ok_lpm).unwrap_err().kind, TcErrorKind::Invalid);
     }
 
     #[test]
     fn lpm_gate_runs_with_the_upstream_scope_and_count() {
-        let mut c = TcConfig { enable_local: true, ..Default::default() };
+        let mut c = base();
         c.policy.include_source.ipv4.push(Prefix::must("10.0.0.0/8"));
         c.policy.exclude_source.ipv6.push(Prefix::must("fd00::/8"));
         let seen = RefCell::new(Vec::new());

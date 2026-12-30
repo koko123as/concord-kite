@@ -2,7 +2,9 @@
 //! released routes and the bounded cleanup of the `tc_return` / `tc_return_frag` maps (B1b b.1,
 //! return half).
 //!
-//! sing-ebpf @c897f17 `internal/core/tc_return.go` (whole file):
+//! sing-ebpf @57b271b `internal/core/tc_return.go` (whole file; the line numbers below are
+//! c897f17's, which this file was ported from and which only moved; `reset` is pinned at
+//! tc_flow_store.go:31-38):
 //! - `tcReturnValue` (18-26) is [`core_ebpf_abi::tc::TcReturnValue`]; `tcReturnRetiring` (31) →
 //!   [`TC_RETURN_RETIRING`]; `tcReleasedReturnGrace` (43) stays
 //!   [`super::RELEASED_RETURN_GRACE`]; `tcReleasedReturnRetries` (47) → [`RELEASED_RETURN_RETRIES`];
@@ -17,11 +19,14 @@
 //!
 //! Decision: the runtime half (`b.runtime.maps["tc_return"]`, `["tc_return_frag"]`) is
 //! [`TcReturnStore`] in [`super::AssignmentMaps::returns`], dropped when the store closes; the rest
-//! of `b.flowStore.returns` is an `Arc<ReturnState>` each handle also holds, so a release after
-//! close still updates the references and the queue as Go's (the store lives on in `TCBackend`).
-//! The handle's `owner` identity (`h.owner != b`) is that `Arc`'s pointer. Reference:
-//! tc_return.go:59-82, 180-200. Reason: Rust has no backend pointer to compare; the shared state is
-//! what `owner` reaches in Go.
+//! of `b.flowStore.returns` is an `Arc<ReturnState>` each handle also holds. Closing resets it as
+//! `TCBackend.Close` does (`b.flowStore.reset()`, tc.go:1473 → tc_flow_store.go:31-38): the
+//! references and the queue are emptied, so a release after close finds a zero count and does
+//! nothing (Go reads the nil map as 0, tc_return.go:189). Each opened runtime builds its own
+//! `TcReturnStore` and so a new `ReturnState`, as `prepareTC` builds a new `TCBackend`: an old
+//! handle can never reach a newer runtime. The handle's `owner` identity (`h.owner != b`) is that
+//! `Arc`'s pointer. Reference: tc_return.go:59-82, 180-200. Reason: Rust has no backend pointer to
+//! compare; the shared state is what `owner` reaches in Go.
 //!
 //! Locks, as upstream: `b.access` (the assignment store's `access`) read-held by the acquires and
 //! the sweep; `returns.access` ([`ReturnState::refs`]) inside it, held through each acquire, each
@@ -137,6 +142,18 @@ pub struct ReturnState {
 }
 
 impl ReturnState {
+    /// tc_flow_store.go:31-38 `tcReturnStore.reset`.
+    fn reset(&self) {
+        *self.lock() = Refs::default();
+        self.consume.reset();
+        let mut scan = self.scan.lock().unwrap_or_else(|e| e.into_inner());
+        *scan = ScanState {
+            sweep_removed: 0,
+            sweep_scratch: MapScanScratch::new(),
+            fragment_scratch: MapScanScratch::new(),
+        };
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Refs> {
         self.refs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -490,6 +507,10 @@ impl TcReturnStore {
 impl ReturnRouteSweep for TcReturnStore {
     fn released_pending(&self) -> usize {
         self.state.lock().queue.pending()
+    }
+
+    fn reset(&self) {
+        self.state.reset();
     }
 
     /// tc_return.go:258-342.

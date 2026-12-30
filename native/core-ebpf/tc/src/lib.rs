@@ -17,6 +17,8 @@
 //! - [`sweep_diagnostics`]: the sweep counters of the listener's diagnostics (`recordTCAssignmentSweep`).
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
+//! - [`prepare`]: `prepareTC`'s object-load decisions — program selection per attempt, the
+//!   storage / legacy-TCP / SOCKMAP retry order and the `bpf_redirect_peer` retry (sing-ebpf @57b271b).
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
 //!   rebuild-required invalidation (`TCBackend.{Enable, Disable, Set*, invalidateLocked}`).
 //! - [`policy`]: destination CIDR policy updates and the dynamic control flags of a runtime policy
@@ -48,6 +50,7 @@ pub mod netlink;
 pub mod outcome_history;
 pub mod policy;
 pub mod policy_update;
+pub mod prepare;
 pub mod release_queue;
 pub mod rtnl_monitor;
 pub mod sweep_diagnostics;

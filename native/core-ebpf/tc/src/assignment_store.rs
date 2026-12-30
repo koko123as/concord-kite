@@ -51,8 +51,8 @@ mod flow_sweep;
 mod tc_return;
 use flow_sweep::SweepState;
 pub use flow_sweep::{
-    ReturnRouteSweep, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT, RETURN_SWEEP_MIN_MAX_IDLE,
-    SWEEP_MIN_MAX_IDLE,
+    ReturnRouteSweep, StoreSweeper, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT,
+    RETURN_SWEEP_MIN_MAX_IDLE, SWEEP_MIN_MAX_IDLE,
 };
 pub use tc_return::{
     same_tc_return_route, ReleasedReturn, ReturnError, ReturnMap, ReturnState, TcReturnHandle, TcReturnReference,
@@ -327,9 +327,25 @@ impl TcAssignmentStore {
         }
     }
 
-    /// `b.runtime = nil` under `b.access`: every later call answers [`AssignmentError::Closed`].
+    /// `b.runtime = nil` + `b.flowStore.reset()` under `b.access` (tc.go:1471-1473): every later
+    /// call answers [`AssignmentError::Closed`]; the consume mode forgets the kernel's answer, the
+    /// released-assignment queue is emptied (tc_flow_store.go:22, 26-28) and the return-route
+    /// state reset (31-38).
     pub fn close(&self) {
-        *self.access.write().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.take() {
+                if let Some(returns) = rt.maps.returns.as_deref() {
+                    returns.reset();
+                }
+            }
+            self.consume.reset();
+            *self.release.lock().unwrap_or_else(|e| e.into_inner()) = ReleaseQueue::new();
+        }
+        // tc_flow_store.go:23-25 (sweepRemoved, sweepScratch, candidates). Taken after `access` is
+        // released: the sweep takes its own lock before `access`, so the reverse order here could
+        // deadlock against a running sweep; with the runtime gone that sweep can do nothing more.
+        *self.sweep.lock().unwrap_or_else(|e| e.into_inner()) = SweepState::new();
     }
 
     pub fn released_pending(&self) -> usize {
