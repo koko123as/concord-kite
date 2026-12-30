@@ -19,6 +19,8 @@
 //!   initial `tc_control` value.
 //! - [`prepare`]: `prepareTC`'s object-load decisions — program selection per attempt, the
 //!   storage / legacy-TCP / SOCKMAP retry order and the `bpf_redirect_peer` retry (sing-ebpf @57b271b).
+//! - [`backend`]: `TCBackend` over a loaded object — the first control write, the policy write and
+//!   `Close` with the flow store reset (b.2).
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
 //!   rebuild-required invalidation (`TCBackend.{Enable, Disable, Set*, invalidateLocked}`).
 //! - [`policy`]: destination CIDR policy updates and the dynamic control flags of a runtime policy
@@ -39,6 +41,7 @@
 pub mod assignment;
 pub mod assignment_store;
 pub mod attach;
+pub mod backend;
 pub mod config;
 pub mod control;
 pub mod error;
