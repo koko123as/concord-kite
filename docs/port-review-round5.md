@@ -689,3 +689,20 @@ map 集不同会直接失败，不会漏判，确认）。无 CK_GOREF_BIN 跳�
 | BPF | <4 `lwt bpf decode: lack of bytes`；外层解析错 `…failed parsing attribute. err: invalid argument`；类型不掩码 >4 报错；内层解析错、未知内层属性（len = 值长+4）、PROG_FD <4 panic；类型 4（XMIT_HEADROOM，LWT_BPF_MAX=4、MAX_HEADROOM=256）先解内层后 `progs[4]` 越界 panic | 同序 | 一致（确认） |
 零 Go、fmt 净（确认）。测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-probe` 85 passed / 4 ignored + goref_qj 1（无驱动跳过）（确认）。
 差分未跑（本地无 goref-qj 驱动；推断 verify 以 CK_QJ_ENCAP=1 生成器重跑即可）。合入须在 fix/n5-qj-framing 之后。
+
+## 52. N5 MPLS 路由：fix/n5-mpls-routes@e295149（基于 fix/n5-encap@4f4aed0）— 放行
+
+对照 netlink b006b90 rule_linux.go:200-204、route_linux.go:1045-1053、:1143-1155、nl/mpls_linux.go:22-37，sing-tun 6aa3075 monitor_linux_default.go:15-26。
+- 一次 FAMILY_ALL（AF_UNSPEC）dump：规则请求 `NewIfInfomsg(0)` 16 字节、路由 `RtMsg{Family:0}` 12 字节，取代原 AF_INET/AF_INET6 两次 dump；
+  内核按族顺序返回（含 AF_MPLS），与 Go 一致（确认读源码；顺序推断按 rtnl_dump_all）。
+- AF_MPLS 的 RTA_DST：`DecodeMPLSStack` 长度非 4 的倍数 → nil、读到 BoS 位即停，标签数 ≠1 → `invalid MPLS RTA_DST`；Dst 保持 nil，因而可被选作默认路由（与 Go 相同）（确认）。
+- 未做（推断等价）：`prepareRouteReq`（:876-890）把表号放进 rtmsg / RTA_TABLE，非严格检查的 dump 内核忽略——已登记。
+零 Go、fmt 净（确认）。
+
+## 53. N5 非 Android 找到即停：fix/n5-linux-route-stop@69541e4（基于 e295149）— 放行
+
+monitor_linux_default.go:15-26 的 f：非 main 表（route_linux.go:1077-1078 先过滤）、有 Dst、非 RTN_UNICAST → 继续；否则取 LinkIndex 或首个非 DEAD 下一跳，
+`return linkIndex == 0`。Rust `main_default_stop` = `main_default_link([r]).is_some()`，Iter 在 f 为假处 `Ok(true)` 结束、不再读后续消息（nl_linux.go:598-601），
+`decode_dump_until` 单测覆盖「其后畸形消息不被解码」与「他表默认路由不停」（确认）。Android 路径（出货）不变，仍读完整 dump（monitor_android.go 用 RouteListFiltered）。零 Go（确认）。
+测试（覆盖 §52、§53）：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-probe` @69541e4 89 passed / 4 ignored + goref_qj 1；`live_default_interface --ignored` 通过；fmt 净（确认）。
+合入顺序：n5-qj-framing → n5-encap → n5-mpls-routes → n5-linux-route-stop。
