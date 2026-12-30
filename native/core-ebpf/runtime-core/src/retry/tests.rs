@@ -437,3 +437,21 @@ fn rule_set_refresh_failure_runs_a_full_update_round() {
     assert_eq!(r.round_actions(), vec![(1, Action::Armed(secs(2))), (2, Action::Disarmed)]);
     assert_eq!(RetryComponent::BypassRuleSet.to_string(), "bypass_rule_set");
 }
+
+// B2 (N2): e04d310 interface_retry.go:239-247 `runTCInterfaceUpdateLoopWithHealth` selects on
+// ctx.Done, updates, driftCheckChannel and retryChannel only; the pinned loop has no policy-update
+// channel or `triggeredByPolicy` round (the rule-set worker, inbound_policy.go:135-161, only
+// wakes it through `notifyTCInterfaceUpdate`, :159). A loop wake for policy must not come back.
+#[test]
+fn loop_wakes_are_exactly_the_pinned_select_cases() {
+    fn go_case(w: Wake) -> &'static str {
+        match w {
+            Wake::Update => "updates",
+            Wake::DriftCheck => "driftCheckChannel",
+            Wake::Timer => "retryChannel",
+        }
+    }
+    let cases: Vec<_> = [Wake::Update, Wake::DriftCheck, Wake::Timer].into_iter().map(go_case).collect();
+    assert_eq!(cases, ["updates", "driftCheckChannel", "retryChannel"]);
+    assert_eq!(TcUpdateOutcome::all(ComponentOutcome::Settled).bypass_rule_set, ComponentOutcome::Settled);
+}

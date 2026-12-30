@@ -71,6 +71,14 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   没有 `policyUpdates` 通道与 `triggeredByPolicy` 分支（旧 :226-296）；规则集刷新在 B1 的独立 worker 里，失败只
   `notifyTCInterfaceUpdate()`，由下一轮 `update` 里的 `retryBypassRuleSetIfNeededLocked` 重试。
 - 决定：按钉住版去掉策略轮；bypass 规则集重试只经 update 轮。归属：netproxy（Q-I 已在做，本项补充依据）。
+- 核实（N2，确认，已随 Q-I 完成）：`runtime-core/src/retry.rs` `Wake` 只有 Update/DriftCheck/Timer，对应钉住
+  interface_retry.go:239-247 的三个 select 分支；`TcUpdateOutcome` 三个分量（shared_rewrite/general/bypass_rule_set）对应
+  :264-268；tc/runtime-core/ext 无 `Wake::Policy`、`notify_policy`、`triggered_by_policy`（grep）。worker 的
+  `refresh_dirty_rule_sets`（tc/src/monitor.rs，inbound_policy.go:135-161）失败只 `notify_update`，成功不唤醒；update 轮里
+  `update_tc_interfaces` 先 sweep 再 rule-set 重试（interface_reconcile.go:95-96）。NetProxy 出货核心即 e04d310，故以此为准。单测：monitor.rs
+  `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`、Settled 不唤醒一条，及 retry/tests.rs
+  `loop_wakes_are_exactly_the_pinned_select_cases`。残留：config `policy_update.rs` 的 `wake_policy_update*`、ext
+  `WakePolicyUpdateIfDirty` 启动步是旧 PolicyUpdater 的 worker 唤醒（不是接口循环），随 B3/N1c 删除并经 MIGRATION.md 退役。
 
 ## B3 启动顺序：初始策略 = compileActionPolicy，bypass 规则集在后端启动后接入（确认差异）
 
