@@ -1,7 +1,7 @@
 //! The UDP NAT session registry and the cleanup deadline queue: the parts of the UDP NAT service
 //! that do not touch the concord core, so they build and test in this workspace.
 //!
-//! Ported from reF1nd/sing-box @ 8fcc403 `protocol/ebpf/udp_session_registry.go`
+//! Ported from reF1nd/sing-box @ e04d310 `protocol/ebpf/udp_session_registry.go`
 //! (`udpSessionShardCount`, `udpSessionRegistry::{load, current, loadOrCreate, withCurrent, apply,
 //! claim, remove, count, shard}`, `udpSessionShard::loadOrCreateLocked`),
 //! `udp_client_state.go::shardIndexForAddrPort` and `udp_nat_cleanup.go`

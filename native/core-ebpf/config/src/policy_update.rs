@@ -958,7 +958,7 @@ mod tests {
         let plan = u.prepare_policy_plan(true, &src, &Builder::default()).unwrap();
         assert_eq!(
             plan.warnings,
-            vec!["local.bypass-rule-set: no destination IP CIDR rules found in rule-provider: domains"]
+            vec!["local.bypass_rule_set: no destination IP CIDR rules found in rule-provider: domains"]
         );
         let plan = u.prepare_policy_plan(false, &src, &Builder::default()).unwrap();
         assert!(plan.warnings.is_empty());
