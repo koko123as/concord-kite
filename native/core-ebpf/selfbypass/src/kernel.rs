@@ -30,20 +30,8 @@ pub enum AttachType {
     Udp6Sendmsg,
 }
 
-/// sing-ebpf `program_name.go` kernel program names used here.
-pub mod program_name {
-    pub const SELF_CREATE: &str = "sb_self_create";
-    pub const SELF_RELEASE: &str = "sb_self_release";
-    pub const SELF_CONNECT4: &str = "sb_self_conn4";
-    pub const SELF_CONNECT6: &str = "sb_self_conn6";
-    pub const SELF_SENDMSG4: &str = "sb_self_send4";
-    pub const SELF_SENDMSG6: &str = "sb_self_send6";
-    pub const PROCESS_CONNECT4: &str = "sb_proc_conn4";
-    pub const PROCESS_CONNECT6: &str = "sb_proc_conn6";
-    pub const PROCESS_SENDMSG4: &str = "sb_proc_send4";
-    pub const PROCESS_SENDMSG6: &str = "sb_proc_send6";
-    pub const PROCESS_RELEASE: &str = "sb_proc_release";
-}
+/// sing-ebpf `program_name.go` kernel program names (one table, in `core-ebpf-asm`).
+pub use core_ebpf_asm::program_name;
 
 /// sing-ebpf `selfBypassSocketAddrHook` / `processTrackerHook`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,20 +326,39 @@ mod program_spec_tests {
         );
     }
 
-    /// The user-space constants agree with the ones the programs are built with.
+    /// The user-space constants (taken from core-ebpf-asm, one source) keep sing-ebpf's values.
     #[test]
-    fn metadata_and_stat_constants_match_the_programs() {
+    fn metadata_and_stat_constants_keep_the_upstream_values() {
         use crate::process_tracker as upt;
-        assert_eq!(crate::direct::SOCKET_METADATA_SELF_BYPASS as i32, sb::SOCKET_METADATA_SELF_BYPASS);
-        assert_eq!(crate::self_bypass::BPF_SOCK_ADDR_SOCKET_OFFSET, sb::BPF_SOCK_ADDR_SOCKET_OFFSET as i32);
-        assert_eq!(upt::SOCKET_METADATA_POLICY_BYPASS, pt::SOCKET_METADATA_POLICY_BYPASS);
-        assert_eq!(upt::SOCKET_METADATA_POLICY_INTERCEPT, pt::SOCKET_METADATA_POLICY_INTERCEPT);
-        assert_eq!(upt::STAT_OWNER_UPDATE_FAILURE, pt::STAT_OWNER_UPDATE_FAILURE);
-        assert_eq!(upt::STAT_METADATA_UPDATE_FAILURE, pt::STAT_METADATA_UPDATE_FAILURE);
-        for d in [false, true] {
-            for m in [false, true] {
-                assert_eq!(upt::process_tracker_policy_metadata(d, m), pt::policy_metadata(d, m));
-            }
+        assert_eq!(crate::direct::SOCKET_METADATA_SELF_BYPASS, 1);
+        assert_eq!(crate::self_bypass::BPF_SOCK_ADDR_SOCKET_OFFSET, 64);
+        assert_eq!(upt::SOCKET_METADATA_POLICY_BYPASS, 2);
+        assert_eq!(upt::SOCKET_METADATA_POLICY_INTERCEPT, 4);
+        assert_eq!((upt::STAT_OWNER_UPDATE_FAILURE, upt::STAT_METADATA_UPDATE_FAILURE), (0, 1));
+        assert!(upt::STAT_METADATA_UPDATE_FAILURE < upt::STAT_COUNT);
+        let table = [(false, false, 4), (false, true, 2), (true, false, 2), (true, true, 4)];
+        for (d, m, want) in table {
+            assert_eq!(upt::process_tracker_policy_metadata(d, m), want, "default_bypass={d} matched={m}");
+        }
+    }
+
+    /// Every kernel name user space loads is in the asm name table.
+    #[test]
+    fn program_names_come_from_the_asm_table() {
+        for n in [
+            program_name::SELF_CREATE,
+            program_name::SELF_RELEASE,
+            program_name::SELF_CONNECT4,
+            program_name::SELF_CONNECT6,
+            program_name::SELF_SENDMSG4,
+            program_name::SELF_SENDMSG6,
+            program_name::PROCESS_CONNECT4,
+            program_name::PROCESS_CONNECT6,
+            program_name::PROCESS_SENDMSG4,
+            program_name::PROCESS_SENDMSG6,
+            program_name::PROCESS_RELEASE,
+        ] {
+            assert!(program_name::ASM_PROGRAM_NAMES.contains(&n), "{n}");
         }
     }
 }

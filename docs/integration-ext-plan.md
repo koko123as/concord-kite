@@ -80,7 +80,7 @@ ext 的 `Cargo.toml` 届时依赖：`concord-common`（核心）、`core-ebpf-co
 - 「确认」`asm`：`feat/b1-bpf-programs` 新建 crate `native/core-ebpf/asm`（insn 汇编器、self_bypass、
   process_tracker、probes、map_count），`wip/feat/b1f-selfbypass` 的 `selfbypass/src/asm.rs` 又实现了一份
   cilium `asm` 子集。合 b1f 时 selfbypass 改依赖 `core-ebpf-asm`，删本地 `asm.rs`/`programs.rs` 中重复的
-  指令序列（推断：程序名以 `core-ebpf-abi::tables::ASM_PROGRAM_NAMES` 为准）。
+  指令序列（程序名以 `core-ebpf-asm::program_name::ASM_PROGRAM_NAMES` 为准，确认）。
 - 「确认」`kernel_compat` / cgroup 挂载探测：b1f wip 的 `kernel_compat.rs` 与 b1h-probe 的 `probe/src/cgroup.rs`
   功能重叠，b1f REMAINING.md 自己建议挪到共享 crate。推断：放进 `core-ebpf-probe`（只依赖 config + libc）。
 - 「确认」裸 `bpf(2)`：b1f wip `sys.rs` 与 b1h-probe `probe/src/bpf.rs` 各有一份系统调用封装；推断统一到一处

@@ -76,8 +76,8 @@ pub mod backend {
 }
 use backend::*;
 
-/// self_bypass.go::bpfSockAddrSocketOffset (for the asm builders).
-pub const BPF_SOCK_ADDR_SOCKET_OFFSET: i32 = 64;
+/// self_bypass.go::bpfSockAddrSocketOffset (the value the asm builders use).
+pub const BPF_SOCK_ADDR_SOCKET_OFFSET: i32 = core_ebpf_asm::self_bypass::BPF_SOCK_ADDR_SOCKET_OFFSET as i32;
 /// self_bypass.go::selfBypassProbePort
 pub const PROBE_PORT: u16 = 9;
 

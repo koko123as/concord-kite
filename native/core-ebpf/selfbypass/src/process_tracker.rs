@@ -28,13 +28,13 @@ use crate::kernel::{
 pub const PROCESS_SOCKET_OWNER_CAPACITY: u32 = 16384;
 /// sing-ebpf `compactProcessSocketOwnerCapacity`.
 pub const COMPACT_PROCESS_SOCKET_OWNER_CAPACITY: u32 = 8192;
-/// sing-ebpf `processTrackerStat*`.
-pub const STAT_OWNER_UPDATE_FAILURE: u32 = 0;
-pub const STAT_METADATA_UPDATE_FAILURE: u32 = 1;
+/// sing-ebpf `processTrackerStat*` and `abi.go::SocketMetadataPolicy*`: the values the
+/// programs are built with.
+pub use core_ebpf_asm::process_tracker::{
+    SOCKET_METADATA_POLICY_BYPASS, SOCKET_METADATA_POLICY_INTERCEPT, STAT_METADATA_UPDATE_FAILURE,
+    STAT_OWNER_UPDATE_FAILURE,
+};
 pub const STAT_COUNT: u32 = 2;
-/// sing-ebpf `abi.go::SocketMetadataPolicyBypass` / `SocketMetadataPolicyIntercept`.
-pub const SOCKET_METADATA_POLICY_BYPASS: i32 = 1 << 1;
-pub const SOCKET_METADATA_POLICY_INTERCEPT: i32 = 1 << 2;
 /// sing-ebpf `policy.go::maxUIDPolicyEntries` (also `core-ebpf-config` consts).
 pub const MAX_UID_POLICY_ENTRIES: usize = 4096;
 
@@ -147,11 +147,7 @@ pub fn compile_uid_decisions(decisions: &[UidDecision], default: Decision) -> io
 
 /// process_tracker.go::processTrackerPolicyMetadata
 pub fn process_tracker_policy_metadata(default_bypass: bool, matched: bool) -> i32 {
-    if matched == default_bypass {
-        SOCKET_METADATA_POLICY_INTERCEPT
-    } else {
-        SOCKET_METADATA_POLICY_BYPASS
-    }
+    core_ebpf_asm::process_tracker::policy_metadata(default_bypass, matched)
 }
 
 /// process_tracker.go::ProcessTrackerConfig (`MetadataMap` is the self-bypass map's FD).

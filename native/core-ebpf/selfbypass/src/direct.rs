@@ -14,8 +14,8 @@ pub const SOCKET_CAPACITY: u32 = 16384;
 pub const COMPACT_SOCKET_CAPACITY: u32 = 8192;
 /// sing-ebpf `MaxConfigurableMapCapacity`.
 pub const MAX_CONFIGURABLE_MAP_CAPACITY: u32 = 1 << 20;
-/// sing-ebpf `SocketMetadataSelfBypass`.
-pub const SOCKET_METADATA_SELF_BYPASS: u32 = 1;
+/// sing-ebpf `SocketMetadataSelfBypass` (the value the programs are built with).
+pub const SOCKET_METADATA_SELF_BYPASS: u32 = core_ebpf_asm::self_bypass::SOCKET_METADATA_SELF_BYPASS as u32;
 
 /// Capacity check of `NewSelfBypassWithCapacity`.
 pub fn validate_capacity(capacity: u32) -> io::Result<u32> {
