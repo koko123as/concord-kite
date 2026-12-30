@@ -315,12 +315,16 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   原用 `saturating_mul`，改 `wrapping_mul`（回绕后多为负值，随后被 inbound.rs「至少 5s」下界拒绝，与 Go 同路径）。
   单测 `udp_timeout_seconds_wrap_like_go`。freelru `expireAt` 的毫秒加法在 Go Duration 值域内不会溢出（推断：
   now≈1.8e12 ms + 最大 9.2e12 ms ≪ i64），Rust 的 saturating_add 只在不可达区间与 Go 不同，不改。
-- `udp_client_state.go` — **确认差异，登记待对齐（未改）**：钉住版有 `(*udpClientState).bindTCAssignment`（:297），
-  但**没有**表级 `(*udpClientTable).bindTCAssignment`（8fcc403 :319-339 的「最多两轮、会话已关重试、失败时
-  deleteIfUnownedEmpty」）和 `deleteIfUnownedEmpty`（8fcc403 :341-355）。Rust `udp-nat/src/client_state.rs`:652-690
-  按 8fcc403 移植了两者，`config/src/udp_session.rs`:148 也引用。对齐需先读钉住版 `tc_connection.go` 里调用
-  state 级 bindTCAssignment 的路径与失败清理，再删/改 Rust 表级包装及 parity 测试（client_state_parity_tests.rs:241）。
-- `udp_nat.go` `ReadPacketContext` — **确认差异，登记待对齐（未改）**：钉住版没有 `ReadPacketContext(ctx, deadline)`，
-  `waitPacket()`（:422-443）只看 `readDeadline`、`packetSignal`、`doneChan`，没有 ctx 取消和单次 deadline 参数；
-  8fcc403 的 `waitPacket(ctx, deadline)`（:427 起）有。Rust `udp-nat/src/service.rs`:815 按 8fcc403 写；对齐时去掉
-  ctx/deadline 分支并按钉住版 `ReadPacket`（:614-626：缓冲满回 `io.ErrShortBuffer`）补单测。
+- D1 `udp_client_state.go` — **已对齐（第五轮）**。决定：删掉 Rust `udp-nat/src/client_state.rs` 的表级
+  `bind_tc_assignment`（两轮重试 + 失败时 `delete_if_unowned_empty`）与 `delete_if_unowned_empty`。参考：钉住版
+  reF1nd/sing-box beta.6-reF1nd.1 `protocol/ebpf/tc_connection.go`:135-139 只 `loadOrCreate` 后调一次 state 级
+  `bindTCAssignment`（udp_client_state.go:297），失败只告警丢包、不删状态、不重试；表级包装与 `deleteIfUnownedEmpty`
+  只在 8fcc403（:319-355）。理由：用户定案行为一致。退役测试（钉住版没有 udp_client_state_test.go）：parity C7、C8、
+  `test_udp_client_table_initial_bind_failure_cleans_up_unowned_state`，登记在 native/concordd/tests/MIGRATION.md「D1」；新单测
+  `d1_closed_state_bind_is_reported_once`、`d1_failed_first_bind_keeps_the_created_state`。`config::udp_session::remove_if`
+  现无调用方（保留，推断随 janitor 对齐再定）。
+- D1 `udp_nat.go` `waitPacket` — **已对齐（第五轮）**。决定：`UdpNatConn::read_packet()` / `read_packets(n)` 去掉单次 deadline
+  参数，只看 `set_read_deadline`：先查 deadline、再出队、空队列等包/关闭/deadline（钉住版 udp_nat.go:422-443，无
+  `ReadPacketContext`）；新增 `read_packet_into`（:614-626 `ReadPacket`：缓冲满 → `io.ErrShortBuffer` 且丢包，否则拷能放下的
+  部分）。单测 `d1_wait_packet_checks_the_deadline_before_the_queue`、`d1_wait_packet_after_close_is_closed`、
+  `d1_read_packet_short_buffer`；原 `read_deadlines_and_close_wake_readers` 改用连接 deadline。

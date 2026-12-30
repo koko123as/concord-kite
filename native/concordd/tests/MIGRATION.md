@@ -402,3 +402,17 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
   `updater_rule_set_runs_plain_in_the_worker_and_as_retry_in_rounds`（原 `..._plain_on_policy_wakes`）、
   `loop_policy_warnings_share_the_limiter_across_rounds`；`tc/src/interfaces/tests.rs::loop_channel_wakes`
   （`notify_policy` 一段改为断言 `updates` 单槽合并）。新增 `settled_refresh_does_not_notify_the_loop`。
+
+## core-ebpf：D1 退役表级 bindTCAssignment（feat/netproxy-align）
+
+钉住版 reF1nd/sing-box beta.6-reF1nd.1 没有 `(*udpClientTable).bindTCAssignment` 与 `deleteIfUnownedEmpty`（只在 8fcc403
+udp_client_state.go:319-355），`tc_connection.go`:135-139 只调一次 state 级 `bindTCAssignment`。对应 Rust 与测试一并删除：
+
+| 删除的测试 | 原依据 | 说明 |
+|---|---|---|
+| `client_state_parity_tests.rs` `c7_table_bind_retries_then_reports_closed` | 8fcc403 :326-338 | 改为 `d1_closed_state_bind_is_reported_once`（只一次） |
+| `client_state_parity_tests.rs` `c8_failed_bind_removes_only_unowned_empty_state` | 8fcc403 :335, :341-355 | 改为 `d1_failed_first_bind_keeps_the_created_state`（失败不删） |
+| `client_state_tests.rs` `test_udp_client_table_initial_bind_failure_cleans_up_unowned_state` | 8fcc403 udp_client_state_test.go | 钉住版无此测试文件 |
+
+其余用到表级入口的用例改为 `load_or_create(&k).bind_tc_assignment(..)`（= tc_connection.go:135-136），断言不变。
+`UdpNatConn::read_packet(deadline)` 的单次 deadline 参数随钉住版 `waitPacket`（udp_nat.go:422-443）去掉，相关用例改用连接 deadline。
