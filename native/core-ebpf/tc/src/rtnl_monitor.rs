@@ -15,7 +15,7 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -510,7 +510,6 @@ type TimerSignal = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
 #[derive(Default)]
 struct DefaultState {
-    closed: bool,
     current: Option<DefaultInterface>,
     no_route: bool,
     /// the delayed check's deadline (`checkUpdateTimer`)
@@ -520,8 +519,14 @@ struct DefaultState {
     element: Option<CallbackId>,
 }
 
-/// monitor_shared.go `defaultInterfaceMonitor`: re-checks the default route one second after the
-/// last network update and calls back on a change.
+/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @302c492): re-checks the default
+/// route one second after the last network update and calls back on a change.
+///
+/// Decision (review, closing behaviour): as monitor_shared.go:38-110 there is no closed flag.
+/// `close` only unregisters the network callback (:105-110); an armed check still runs and a
+/// failing check still re-arms itself every second until one succeeds (:81-103, :71-79). Like
+/// Go's `time.AfterFunc`, which holds the monitor until it fires, the timer thread keeps the
+/// monitor alive while a check is armed and lets it go when nothing is armed.
 pub struct DefaultInterfaceMonitor {
     state: Mutex<DefaultState>,
     /// `checkAccess`: one check at a time.
@@ -529,18 +534,30 @@ pub struct DefaultInterfaceMonitor {
     lookup: DefaultLookup,
     log: MonitorLog,
     timer: Mutex<Option<(JoinHandle<()>, TimerSignal)>>,
+    me: std::sync::Weak<Self>,
+    /// The monitor as the armed check holds it (the `time.AfterFunc` closure's `m`), from
+    /// `delay_check_update` until the timer runs the check.
+    armed: Mutex<Option<Arc<Self>>>,
 }
 
 impl DefaultInterfaceMonitor {
     pub fn new(lookup: DefaultLookup, log: MonitorLog) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::default(), check: Mutex::default(), lookup, log, timer: Mutex::default() })
+        Arc::new_cyclic(|me| Self {
+            state: Mutex::default(),
+            check: Mutex::default(),
+            lookup,
+            log,
+            timer: Mutex::default(),
+            me: me.clone(),
+            armed: Mutex::default(),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DefaultState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// monitor_shared.go:68 `Start`: subscribe, then check synchronously once.
+    /// monitor_shared.go:65-69 `Start`: subscribe, then check synchronously once.
     pub fn start(self: &Arc<Self>, network: &dyn NetworkUpdates) {
         let weak = Arc::downgrade(self);
         let id = network.register(Arc::new(move || {
@@ -554,30 +571,32 @@ impl DefaultInterfaceMonitor {
     }
 
     fn start_timer_thread(self: &Arc<Self>) {
-        let signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let signal: TimerSignal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let weak = Arc::downgrade(self);
         let sig = signal.clone();
-        let handle = std::thread::Builder::new().name("ebpf-default-iface".into()).spawn(move || loop {
-            let Some(m) = weak.upgrade() else { return };
-            let (closed, due) = {
-                let s = m.lock();
-                (s.closed, s.check_at)
-            };
-            if closed {
-                return;
+        let handle = std::thread::Builder::new().name("ebpf-default-iface".into()).spawn(move || {
+            loop {
+                let Some(m) = weak.upgrade() else { return };
+                let due = m.lock().check_at;
+                let now = Instant::now();
+                if due.is_some_and(|d| d <= now) {
+                    m.lock().check_at = None;
+                    let held = m.armed.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    m.post_check_update();
+                    drop(held);
+                    continue;
+                }
+                // the thread itself never holds the monitor while waiting: an armed check is held by
+                // `armed`; an idle thread is woken by `kick_timer` or by the monitor's drop
+                drop(m);
+                let (lock, cvar) = &*sig;
+                let woke = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut woke = match due {
+                    Some(d) => cvar.wait_timeout_while(woke, d - now, |w| !*w).unwrap_or_else(|e| e.into_inner()).0,
+                    None => cvar.wait_while(woke, |w| !*w).unwrap_or_else(|e| e.into_inner()),
+                };
+                *woke = false;
             }
-            let now = Instant::now();
-            if due.is_some_and(|d| d <= now) {
-                m.lock().check_at = None;
-                m.post_check_update();
-                continue;
-            }
-            let wait = due.map_or(Duration::from_millis(500), |d| d - now).min(Duration::from_millis(500));
-            drop(m);
-            let (lock, cvar) = &*sig;
-            let woke = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut woke = cvar.wait_timeout(woke, wait).unwrap_or_else(|e| e.into_inner()).0;
-            *woke = false;
         });
         if let Ok(h) = handle {
             *self.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some((h, signal));
@@ -591,15 +610,11 @@ impl DefaultInterfaceMonitor {
         }
     }
 
-    /// monitor_shared.go:74 `delayCheckUpdate`: (re)arms the one-second check.
+    /// monitor_shared.go:71-79 `delayCheckUpdate`: (re)arms the one-second check, closed or not.
     pub fn delay_check_update(&self) {
-        {
-            let mut s = self.lock();
-            if s.closed {
-                return;
-            }
-            s.check_at = Some(Instant::now() + DEFAULT_CHECK_DELAY);
-        }
+        self.lock().check_at = Some(Instant::now() + DEFAULT_CHECK_DELAY);
+        let previous = std::mem::replace(&mut *self.armed.lock().unwrap_or_else(|e| e.into_inner()), self.me.upgrade());
+        drop(previous);
         self.kick_timer();
     }
 
@@ -608,12 +623,10 @@ impl DefaultInterfaceMonitor {
         self.lock().check_at
     }
 
-    /// monitor_shared.go:87 `postCheckUpdate` + monitor_linux_default.go:17 `checkDefaultRoute`.
+    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkDefaultRoute`;
+    /// runs after `close` too (no closed check upstream).
     pub fn post_check_update(&self) {
         let _check = self.check.lock().unwrap_or_else(|e| e.into_inner());
-        if self.lock().closed {
-            return;
-        }
         match (self.lookup)() {
             Ok(None) => {
                 let emit = {
@@ -675,23 +688,20 @@ impl DefaultInterfaceMonitor {
         self.lock().callbacks.len()
     }
 
-    /// monitor_shared.go:117 `Close`: stops the timer and unsubscribes.
+    /// monitor_shared.go:105-110 `Close`: only unregisters the network callback (when `start`
+    /// registered one); the armed check and its retries are left running, and callbacks stay.
     pub fn close(&self, network: &dyn NetworkUpdates) {
-        let element = {
-            let mut s = self.lock();
-            s.closed = true;
-            s.check_at = None;
-            s.element.take()
-        };
-        self.kick_timer();
-        if let Some((h, _)) = self.timer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
-        }
+        let element = self.lock().element.take();
         if let Some(id) = element {
             network.unregister(id);
         }
+    }
+}
+
+impl Drop for DefaultInterfaceMonitor {
+    fn drop(&mut self) {
+        // wake an idle timer thread so it sees the monitor is gone and exits
+        self.kick_timer();
     }
 }
 
