@@ -424,6 +424,26 @@ fn parse_multipath(family: u8, value: GoBytes<'_>, out: &mut Vec<(u32, u8)>) -> 
     Ok(())
 }
 
+/// route_linux.go:1144-1149 with nl.DecodeMPLSStack (nl/mpls_linux.go:22-37): the labels up to the
+/// bottom-of-stack bit; anything but exactly one (a length not a multiple of 4 gives none) is
+/// "invalid MPLS RTA_DST".
+fn mpls_dst_decode(v: GoBytes<'_>) -> Result<(), Malformed> {
+    let b = v.bytes();
+    let mut labels = 0;
+    if b.len() % 4 == 0 {
+        for l in b.chunks(4) {
+            labels += 1;
+            if u32::from_be_bytes([l[0], l[1], l[2], l[3]]) >> 8 & 1 > 0 {
+                break;
+            }
+        }
+    }
+    if labels != 1 {
+        return Err(Malformed::Text("invalid MPLS RTA_DST".into()));
+    }
+    Ok(())
+}
+
 /// One RTM_NEWRULE of `RuleListFiltered(family, nil, 0)` (rule_linux.go:213-276): the rtmsg is read
 /// first (`msgs[i][12:]` panics on a shorter payload), an attribute error fails the whole list, and
 /// each attribute read like Go's `Value[0:n]`.
@@ -478,6 +498,8 @@ pub fn parse_route_message(m: GoBytes<'_>) -> Result<Option<RouteEntry>, Malform
     let (mut encap, mut etype) = (None, None);
     for (t, v) in attrs {
         match t {
+            // route_linux.go:1143-1155: an AF_MPLS destination is one label (`MPLSDst`; `Dst` stays nil)
+            RTA_DST if family == AF_MPLS => mpls_dst_decode(v)?,
             RTA_DST => route.has_dst = true,
             RTA_OIF => route.link_index = v.u32("RTA_OIF")?,
             RTA_IIF | RTA_PRIORITY | RTA_FLOW => {
@@ -816,29 +838,34 @@ pub fn decode_dump<T>(
     state.finish()
 }
 
-/// netlink `RuleList(FAMILY_ALL)`: IPv4 rules, then IPv6.
-pub fn rule_list() -> Result<Vec<RuleEntry>, NlError> {
-    let mut out = Vec::new();
-    for family in [libc::AF_INET, libc::AF_INET6] {
-        let mut fixed = [0u8; FIB_RULE_HDR_LEN];
-        fixed[0] = family as u8;
-        out.extend(dump_decoded(RTM_GETRULE, DumpCall::Collect(RTM_NEWRULE), &fixed, |m| {
-            parse_rule_message(m).map(Some)
-        })?);
-    }
-    Ok(out)
+/// netlink `FAMILY_ALL` (nl/nl_linux.go `FAMILY_ALL = unix.AF_UNSPEC`).
+const FAMILY_ALL: u8 = 0;
+
+/// The fixed part of `RuleList(FAMILY_ALL)`'s request: `nl.NewIfInfomsg(family)` (rule_linux.go:201-204).
+fn rule_request() -> [u8; IFINFOMSG_LEN] {
+    let mut fixed = [0u8; IFINFOMSG_LEN];
+    fixed[0] = FAMILY_ALL;
+    fixed
 }
 
-/// netlink `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`: every route of both families
-/// but the cloned ones; the selection filters the table.
+/// The fixed part of `RouteListFilteredIter(FAMILY_ALL, ..)`'s request: an `RtMsg` of family
+/// FAMILY_ALL (route_linux.go:1049-1052). (Its table filter, `prepareRouteReq` :878-887, only
+/// narrows a strict-checking dump; the kernel's default dump ignores it, so it is left out.)
+fn route_request() -> [u8; RTMSG_LEN] {
+    let mut fixed = [0u8; RTMSG_LEN];
+    fixed[0] = FAMILY_ALL;
+    fixed
+}
+
+/// netlink `RuleList(FAMILY_ALL)`: one dump of every family's rules, in the kernel's order.
+pub fn rule_list() -> Result<Vec<RuleEntry>, NlError> {
+    dump_decoded(RTM_GETRULE, DumpCall::Collect(RTM_NEWRULE), &rule_request(), |m| parse_rule_message(m).map(Some))
+}
+
+/// netlink `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`: one dump of every family's
+/// routes (AF_MPLS ones included) but the cloned ones; the selection filters the table.
 pub fn route_list() -> Result<Vec<RouteEntry>, NlError> {
-    let mut out = Vec::new();
-    for family in [libc::AF_INET, libc::AF_INET6] {
-        let mut fixed = [0u8; RTMSG_LEN];
-        fixed[0] = family as u8;
-        out.extend(dump_decoded(RTM_GETROUTE, DumpCall::Iter, &fixed, parse_route_message)?);
-    }
-    Ok(out)
+    dump_decoded(RTM_GETROUTE, DumpCall::Iter, &route_request(), parse_route_message)
 }
 
 /// netlink `LinkByIndex(index)`: the link's (index, name) from the RTM_NEWLINK reply.
@@ -1985,5 +2012,58 @@ mod tests {
         assert_eq!(hop(LWTUNNEL_ENCAP_SEG6, &[0xff; 4]), Ok(Some(vec![(5, 0)])));
         assert_eq!(hop(LWTUNNEL_ENCAP_BPF, &[1, 2, 3]), Ok(Some(vec![(5, 0)])));
         assert_eq!(hop(LWTUNNEL_ENCAP_MPLS, &[0xff; 4]), Err(Malformed::Text("lack of bytes".into())));
+    }
+
+    // ---- N5 MPLS routes: sagernet/netlink @b006b90, sing-tun 6aa3075 FAMILY_ALL dumps ----
+    fn mpls_route(dst: Option<&[u8]>, oif: u32) -> Vec<u8> {
+        let mut p = vec![AF_MPLS, 20, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
+        if let Some(d) = dst {
+            p.extend(attr(RTA_DST, d));
+        }
+        p.extend(attr(RTA_OIF, &oif.to_ne_bytes()));
+        p
+    }
+    fn label(l: u32, bos: bool) -> [u8; 4] {
+        (l << 12 | (bos as u32) << 8).to_be_bytes()
+    }
+
+    // route_linux.go:1143-1155: an AF_MPLS RTA_DST is exactly one label (nl/mpls_linux.go:22-37 stops
+    // at the bottom-of-stack bit); it is MPLSDst, Dst stays nil
+    #[test]
+    fn n5_mpls_rta_dst() {
+        let one = label(100, true);
+        let r = qroute(&mpls_route(Some(&one), 7)).unwrap().unwrap();
+        assert!(!r.has_dst);
+        let mut first_bos = one.to_vec();
+        first_bos.extend_from_slice(&label(5, false));
+        assert!(qroute(&mpls_route(Some(&first_bos), 7)).is_ok());
+        let mut two = label(5, false).to_vec();
+        two.extend_from_slice(&one);
+        let bad = Err(Malformed::Text("invalid MPLS RTA_DST".into()));
+        assert_eq!(qroute(&mpls_route(Some(&two), 7)), bad);
+        assert_eq!(qroute(&mpls_route(Some(&[1, 2, 3]), 7)), bad, "a length not a multiple of 4");
+        assert_eq!(qroute(&mpls_route(Some(&[]), 7)), bad, "no label");
+        // the same bytes on an AF_INET route are an IP destination
+        let mut v4 = mpls_route(Some(&[1, 2, 3]), 7);
+        v4[0] = libc::AF_INET as u8;
+        assert!(qroute(&v4).unwrap().unwrap().has_dst);
+    }
+
+    // monitor_linux_default.go:15-24 / monitor_android.go:39-51 read whatever FAMILY_ALL returns: an
+    // AF_MPLS route of the table has no Dst, so it can be the default route
+    #[test]
+    fn n5_mpls_route_counts_as_destination_less() {
+        let r = qroute(&mpls_route(Some(&label(16, true)), 9)).unwrap().unwrap();
+        assert_eq!(main_default_link(&[r.clone()]), Some(9));
+        assert_eq!(android_default_link(&[r], 254), Some(9));
+    }
+
+    // rule_linux.go:201-204 and route_linux.go:1049-1052: one FAMILY_ALL (AF_UNSPEC) dump each, an
+    // IfInfomsg for rules and an RtMsg for routes (the port used to dump AF_INET and AF_INET6 apart)
+    #[test]
+    fn n5_family_all_requests() {
+        assert_eq!(rule_request(), [0u8; 16]);
+        assert_eq!(route_request(), [0u8; 12]);
+        assert_eq!(FAMILY_ALL, libc::AF_UNSPEC as u8);
     }
 }
