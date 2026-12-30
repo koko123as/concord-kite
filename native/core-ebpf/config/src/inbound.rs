@@ -379,6 +379,15 @@ mod tests {
         assert_eq!(spec(serde_json::json!({"udp-timeout": "5s"}), &[]).unwrap().udp_timeout, MIN_UDP_TIMEOUT_NS);
     }
 
+    /// sing-box beta.6-reF1nd.1 protocol/ebpf/inbound.go:410-413: udp_timeout 0 (the panel's
+    /// EBPF_UDP_TIMEOUT=0, NetProxy ebpf.go:18 takes it) is C.UDPTimeout, 5m
+    #[test]
+    fn udp_timeout_zero_is_the_default() {
+        assert_eq!(spec(serde_json::json!({"udp-timeout": 0}), &[]).unwrap().udp_timeout, UDP_TIMEOUT_NS);
+        assert_eq!(spec(serde_json::json!({"udp-timeout": "0s"}), &[]).unwrap().udp_timeout, UDP_TIMEOUT_NS);
+        assert_eq!(UDP_TIMEOUT_NS, 300 * 1_000_000_000);
+    }
+
     #[test]
     fn rule_sets_dedup_and_not_found() {
         let s = spec(serde_json::json!({"local": {"bypass-rule-set": ["a", "b", "a"]}}), &["a", "b"]).unwrap();
