@@ -37,6 +37,7 @@
 //! | D20 | host clean: a running host link is not clean; any address or route on it is not clean | host:64-76 |
 //! | D21 | host clean-up: a running link made dormant (`keep TC eBPF redirect link dormant: <e>`); addresses then routes per family, v4 then v6, removed; EADDRNOTAVAIL / ENOENT / ESRCH ignored; other errors `remove foreign network configuration from TC eBPF redirect link: <e>`; list errors `list addresses / routes of TC eBPF redirect link: <e>`; a default route is deleted with an all-zero destination of its family | host:80-151 |
 //! | D22 | `isolatedReplyMTU`: the smallest MTU of the local and shared links found (missing ones skipped, errors returned), 1500 when none lowered it below 65535 | iso:26-47 |
+//! | D23 | [`OwnedDelivery`]: the data plane's `Closable` / `DeliveryOps` / `DeliveryHealth` are the link's `Close` / `IsClosed`, `replyMTU`, `configureIsolatedPeer(true)`, `repairIsolated`, `privateGeneration`, `healthyIsolated` | del:110-119, iso:215, 382, 424; tc_health.go:51-65 |
 //!
 //! Divergences (inferred):
 //! - The namespace switch is [`DeliveryKernel::enter_namespace`] / `leave_namespace` around the
@@ -1080,6 +1081,62 @@ impl<H> TcDeliveryLink<H> {
         H: DeliveryHooks<K, B>,
     {
         self.hooks.is_closed() && self.pair.redirect.is_none() && self.pair.delivery.is_none()
+    }
+}
+
+/// A delivery link with the kernel and backend handles it acts through: what the data plane
+/// keeps (`tcDataPlane.delivery`), so the plane's close / reconcile / health traits apply (B2).
+pub struct OwnedDelivery<K, B, H> {
+    pub link: TcDeliveryLink<H>,
+    pub kernel: K,
+    pub backend: B,
+}
+
+impl<K: DeliveryKernel, B: DeliveryBackend, H: DeliveryHooks<K, B>> crate::dataplane_close::Closable
+    for OwnedDelivery<K, B, H>
+{
+    /// tc_delivery.go:114-119 `Close`
+    fn close(&mut self) -> Result<(), TcError> {
+        self.link.close::<K, B>(&mut self.kernel)
+    }
+    /// tc_delivery.go:110-112 `IsClosed`
+    fn is_closed(&self) -> bool {
+        self.link.is_closed::<K, B>()
+    }
+}
+
+impl<K: DeliveryKernel, B: DeliveryBackend, H: DeliveryHooks<K, B>> crate::dataplane_reconcile::DeliveryOps
+    for OwnedDelivery<K, B, H>
+{
+    fn reply_mtu(&self) -> i32 {
+        self.link.reply_mtu
+    }
+    fn set_reply_mtu(&mut self, mtu: i32) {
+        self.link.reply_mtu = mtu;
+    }
+    /// `configureIsolatedPeer(true)`: the reconcile already runs it inside the namespace
+    /// (tc_reconcile.go:35-47), so the kernel handle acts in the current namespace.
+    fn configure_isolated_peer(&mut self) -> Result<(), TcError> {
+        self.link.configure_isolated_peer(&mut self.kernel, true).map(|_| ())
+    }
+    /// `repairIsolated(backend, priority)`
+    fn repair(&mut self) -> (bool, bool, Result<(), TcError>) {
+        self.link.repair_isolated(&mut self.kernel, &mut self.backend)
+    }
+}
+
+impl<K: DeliveryKernel, B: DeliveryBackend, H: DeliveryHooks<K, B>> crate::dataplane_health::DeliveryHealth
+    for OwnedDelivery<K, B, H>
+{
+    fn private_generation(&self) -> Option<u32> {
+        self.link.hooks.private_generation()
+    }
+    fn reply_mtu(&self) -> i32 {
+        self.link.reply_mtu
+    }
+    /// `healthy(priority)` → `healthyIsolated`
+    fn healthy(&mut self) -> Result<bool, TcError> {
+        self.link.healthy_isolated::<K, B>(&mut self.kernel)
     }
 }
 

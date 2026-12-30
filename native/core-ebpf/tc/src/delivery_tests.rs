@@ -1183,3 +1183,34 @@ fn d22_isolated_reply_mtu() {
     assert_eq!(isolated_reply_mtu("a", &[], |_| Err(TcError::kernel("e"))).unwrap_err().message, "e");
     let _: BTreeSet<u8> = BTreeSet::new();
 }
+
+/// D23: tc_delivery.go:110-119, tc_isolated_delivery.go:215/382/424, tc_health.go:51-65
+#[test]
+fn d23_owned_delivery_is_the_planes_delivery() {
+    use crate::dataplane_close::Closable;
+    use crate::dataplane_health::DeliveryHealth;
+    use crate::dataplane_reconcile::DeliveryOps;
+    let mut k = FakeKernel::new();
+    let mut b = FakeBackend::default();
+    let mut l = started(&mut k, &mut b);
+    health_ready(&mut k, &mut l);
+    l.hooks.private_gen = Some(4);
+    let mut d = OwnedDelivery { link: l, kernel: k, backend: b };
+    assert_eq!(DeliveryOps::reply_mtu(&d), 1400);
+    d.set_reply_mtu(1280);
+    assert_eq!((DeliveryHealth::reply_mtu(&d), d.link.reply_mtu), (1280, 1280));
+    assert_eq!(d.private_generation(), Some(4));
+    // the route of the old MTU no longer matches: unhealthy, the peer is reconfigured in place
+    assert!(!d.healthy().unwrap());
+    d.kernel.in_ns = true;
+    d.configure_isolated_peer().unwrap();
+    d.kernel.in_ns = false;
+    assert!(d.kernel.log.iter().any(|e| e.starts_with("route_replace:") && e.ends_with("/1280@ns")));
+    d.link.reply_mtu = 1400;
+    assert!(d.healthy().unwrap());
+    // generation 4 against the backend's 1: a native link asks for a replacement
+    assert!(matches!(d.repair(), (false, true, Ok(()))));
+    assert!(!d.is_closed());
+    d.close().unwrap();
+    assert!(d.is_closed());
+}
