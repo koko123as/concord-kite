@@ -926,3 +926,19 @@ Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执�
 - 复跑（确认）：core-ebpf-tc 348 passed / 5 ignored，rustfmt --check 通过（ckbuild 2）；零 Go；无本机路径。
 未完（确认）：§62 的 routing allocation mutex 生命周期尚未修（2498d6b 未动 routing.rs）；isolated delivery、TcDataPlaneOps 实现未到。
 结论：**接口锁部分通过**；ext-7 整支仍按「B2c-3 完成 + §62 修复」后一次正式送审，届时只复核增量。
+
+## 65. §62 mutex 修复：wip/feat/b1b-ext-7@1d83a47（相对 2498d6b 单提交，基于 ae8b198 一支）— 通过
+
+对照 sing-ebpf 57b271b runtime/tc_routing.go:55-120（cleanup 闭包 :65-71，`AcquireInstanceMutex` + `defer allocation.Close()` :84-88）。
+- 生命周期（确认，读代码）：`allocation: Option<N::Mutex>` 提到 `start_tc_policy_routing`，`start_steps` 经 `&mut` 填入；`match` 内先 `routing.close()`
+  （删规则、路由、释放槽位）再在函数尾 `drop(allocation)`。与 Go 一致：成功路径在返回时释放；失败路径在 cleanup（含 `routing.Close()` 释放槽位）之后释放；
+  取锁前失败（找 lo）不持锁；取锁本身失败时 `cleanup(err)` 不持锁——Rust 同（`?` 在赋值前返回，allocation 仍为 None）；close 失败保留 routing 时同样在返回时释放。
+- 生产类型（确认）：routing_netlink.rs:180 `type Mutex = InstanceMutex`，drop 即释放，语义由所有权保证。
+- 单测（确认）：假 `Mutex` 的 Drop 写日志「mutex released」；q8_start 成功路径断言日志共 7 条、第 7 条为释放（在 4 条 route add、2 条 rule add 之后）；
+  rule_add 失败路径断言最后一条为释放且其前有 2 条 route del。**变异检验**（review 本地，确认）：在 `start_steps` 返回后立即 `drop(allocation.take())`
+  （即修复前的行为），q8_start 于 routing_tests.rs:388 失败；还原后通过。
+- 文档（确认）：routing_netlink.rs 文首新增「Registered deviations (review §62, not yet changed)」登记 §62 的第 2、4 条（畸形属性块、dump 未走 N5f execute），
+  标为 B2c-3 续做，与队列 B3 一致。
+- 复跑（确认，review 本地 detached worktree @1d83a47，ckbuild 1）：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 348 passed / 5 ignored，
+  goref_prepare_tc 1、goref_rtnl 1 通过（CI 无驱动，直接返回）；三个改动文件 rustfmt --check 通过；零 Go；diff 无本机路径；作者 fk-box bot。
+结论：**§62 mutex 一条关闭，通过**。ext-7 整支仍待 B2c-3 余下（isolated delivery、TcDataPlaneOps 等）与 §62 第 2、4 条落地后一次正式送审（队列 B4），届时只审增量。
