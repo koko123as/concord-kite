@@ -3,11 +3,12 @@
 //!     (replaces busybox httpd + the shell CGI, which started a shell per request)
 //!   - core supervision (replaces watchdog.sh)
 //!   - subscription / geo auto-update on timers (replaces updater.sh's sleep loop)
-//! The eBPF data plane runs inside the concord core (no kited process): `concordd ebpf status|diag`
-//! read it from the core's `GET /ebpf` (ebpf.rs), its helper netfilter rules are `concordd service
-//! rules up|down` (rules.rs, unchanged), and serve follows `GET /ebpf` to keep the FAIL_MODE=closed
-//! guard and the feature fallbacks in step (watch.rs). Per-app selection is `concordd apps`
-//! (apps.rs). The shell keeps only the module manager's entry points.
+//! The eBPF data plane is the concord core's eBPF inbound (listener kite-ebpf, written by gen.rs
+//! from settings.ini; sing-box ebpf inbound, docs/ebpf-config.md §12): concordd adds no netfilter
+//! rules and follows no data plane state. `concordd ebpf status|diag [--json]` runs the core's
+//! preflight `concord tools ebpf status --json` (ebpfdiag.rs, NetProxy host/ebpf.go ProbeEBPF).
+//! Per-app selection is `concordd apps` (apps.rs). The shell keeps only the module manager's entry
+//! points.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
 //!   - module update: `concordd update check|module` (update.rs; upgrade.sh is gone; the core comes with the module)
@@ -21,9 +22,6 @@
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by `concordd service`)
 mod api;
 mod apps;
-mod cngate;
-mod cnx;
-mod ebpf;
 mod ebpfdiag;
 mod fake6;
 mod fetch;
@@ -121,11 +119,6 @@ fn serve(p: Arc<Paths>) -> i32 {
         // Wi-Fi policy (docs/ebpf-config.md §12.4): idle while WIFI_POLICY_ENABLED=0
         wifipolicy::start(p.clone());
     }
-    // the core's eBPF data plane, followed while the helper rules are up (tests: with
-    // CONCORD_EBPF_POLL_MS even without supervision)
-    if supervise || std::env::var_os("CONCORD_EBPF_POLL_MS").is_some() {
-        ebpf::watch::start(p.clone());
-    }
     {
         let p = p.clone();
         std::thread::spawn(move || ctl_server(p));
@@ -170,7 +163,7 @@ fn main() {
         },
         Some("ebpf") => {
             web::ensure_tz();
-            ebpf::main(&p, &args[1..])
+            ebpfdiag::main(&p, &args[1..])
         }
         Some("apps") => apps::main(&p, &args[1..]),
         Some("install" | "boot" | "uninstall") => module::main(&p, &args),

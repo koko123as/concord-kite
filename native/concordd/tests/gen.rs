@@ -169,13 +169,6 @@ impl Gen {
     }
 }
 
-/// The generated profile's ebpf: section has `direct-cn-modes: [rule, direct]` (strict CN mode),
-/// however the output spaces or breaks the list.
-fn strict_modes(y: &str) -> bool {
-    let flat: String = y.chars().filter(|c| !c.is_whitespace()).collect();
-    flat.contains("\"direct-cn-modes\":[\"rule\",\"direct\"]")
-}
-
 #[test]
 fn gen() {
     let mut c = Checks::new("gen");
@@ -289,11 +282,16 @@ fn gen() {
     g.ini("PROXY_PACKAGES", "\"com.example.chat com.example.gone\"");
     g.case(&mut c, "ebpf-apps-proxy", 0); // uid-mode proxy, the chat app's uids in users 0 and 10
     if only.is_empty() {
+        // (was: run/kited/uids written, kited's --uid-file; the uids are the listener's own now)
+        let y = read(g.t.join("out.yaml"));
+        let inc = y.split("\"include-uid\": [").nth(1).and_then(|r| r.split(']').next()).unwrap_or("");
+        let uids: Vec<&str> = inc.split([',', ' ', '\n']).filter(|w| !w.is_empty()).collect();
         c.check(
-            read(g.d.join("run/kited/uids")) == "10100\n1010100\n",
-            "ebpf-apps-proxy: uid-file written with the selected apps' uids",
-            format!("run/kited/uids: {:?}", read(g.d.join("run/kited/uids"))),
+            uids.contains(&"10100") && uids.contains(&"1010100") && !uids.contains(&"10101"),
+            "ebpf-apps-proxy: the selected apps' uids (users 0 and 10) in the listener's include-uid",
+            format!("include-uid: {inc:?}"),
         );
+        c.check(!g.d.join("run/kited").exists(), "ebpf-apps-proxy: no run/kited (no uid file)", "run/kited written");
     }
     full(&mut g, "full.yaml");
     g.ini("APP_MODE", "bypass");
@@ -314,12 +312,11 @@ fn gen() {
     full(&mut g, "full-ebpf.yaml");
     g.case(&mut c, "ebpf-from-subscription-dropped", 0); // the subscription's own ebpf: is replaced
 
-    // ---- eBPF CN direct (cngate.rs): direct-cn in the ebpf: section only with EBPF_DIRECT_CN=1 and
-    // GEOIP,CN,DIRECT before any rule that could route a CN address elsewhere; the outcome and
-    // its reason in run/cn_direct.json (status API cnDirect)
+    // ---- kite-cn (kitecn.rs) and the listener's local data plane; the eBPF CN direct gate
+    // (cngate.rs / cnx.rs: direct-cn in the old ebpf: section, run/cn_direct.json, the uid exclusion
+    // file) is gone with b3 step 5 (MIGRATION.md): kite-cn is a bypass rule set, no rule-order gate
     if only.is_empty() {
         let out = g.t.join("cn.yaml");
-        let status = |g: &Gen| read(g.d.join("run/cn_direct.json"));
         let gen_cn = |g: &Gen| {
             run(Command::new(concordd())
                 .arg("gen")
@@ -329,250 +326,96 @@ fn gen() {
                 .env("CONCORD_JS_TMP", g.t.path())
                 .env("OVERRIDE_NO_DROP", "1"))
         };
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        // the CN lists the ebpf: section names are written from run/Country.mmdb when missing
-        let _ = std::fs::remove_dir_all(g.d.join("run/kited"));
-        std::fs::copy(repo().join("files/run/Country.mmdb"), g.d.join("run/Country.mmdb")).unwrap();
-        let o = gen_cn(&g);
-        let y = read(&out);
-        c.check(o.rc == 0, "cn-gate: profile generated", o.both());
-        let cn4 = std::fs::read_to_string(g.d.join("run/kited/cn4.txt")).unwrap_or_default();
-        let cn6 = std::fs::read_to_string(g.d.join("run/kited/cn6.txt")).unwrap_or_default();
-        c.check(
-            cn4.lines().filter(|l| !l.starts_with('#')).count() > 1000
-                && cn6.lines().filter(|l| !l.starts_with('#')).count() > 100,
-            "cn-gate: run/kited/cn4.txt and cn6.txt written from run/Country.mmdb",
-            format!("cn4 {} bytes, cn6 {} bytes", cn4.len(), cn6.len()),
-        );
-        c.check(y.contains("\"direct-cn\": true"), "cn-gate: GEOIP,CN,DIRECT first -> direct-cn: true", &y);
-        c.check(
-            strict_modes(&y),
-            "cn-gate: strict -> direct-cn-modes [rule, direct] (off after PATCH /configs to global)",
-            &y,
-        );
-        c.check(
-            y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
-                && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
-            "cn-gate: both CN list files in the ebpf: section",
-            &y,
-        );
-        let st = status(&g);
-        c.check(
-            st.contains("\"enabled\":true") && st.contains("\"active\":true") && st.contains("\"reason\":\"\""),
-            "cn-gate: run/cn_direct.json says active",
-            &st,
-        );
-        // a custom rule in front (custom rules go first) closes the gate and names the rule
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        write(g.d.join("profiles/pf/rules"), "DOMAIN-SUFFIX,google.com,PROXY\n");
-        let o = gen_cn(&g);
-        let y = read(&out);
-        c.check(o.rc == 0 && y.contains("\"direct-cn\": false"), "cn-gate: domain rule first -> direct-cn: false", &y);
-        c.check(
-            !y.contains("direct-v4-file") && !y.contains("direct-v6-file") && !y.contains("direct-cn-modes"),
-            "cn-gate: no list files or modes when closed",
-            &y,
-        );
-        let st = status(&g);
-        c.check(
-            st.contains("\"active\":false")
-                && st.contains("\"gateOk\":false")
-                && st.contains("\"index\":1")
-                && st.contains("第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」"),
-            "cn-gate: status names the rule that stops it",
-            &st,
-        );
-        c.check(o.err.contains("WARN: 第 1 条规则"), "cn-gate: the reason is a WARN line of the generator", o.both());
-        // setting off: false, gate still evaluated for the panel, no WARN
-        full(&mut g, "cn-gate.yaml");
-        let o = gen_cn(&g);
-        let y = read(&out);
-        let st = status(&g);
-        c.check(y.contains("\"direct-cn\": false"), "cn-gate: EBPF_DIRECT_CN=0 (default) -> direct-cn: false", &y);
-        c.check(
-            st.contains("\"enabled\":false") && st.contains("\"gateOk\":true") && st.contains("\"active\":false"),
-            "cn-gate: status reports the gate while the setting is off",
-            &st,
-        );
-        c.check(!o.err.contains("GEOIP,CN,DIRECT"), "cn-gate: nothing said while off", o.both());
-        // global mode
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        let cfg = g.d.join("profiles/pf/config.yaml");
-        write(&cfg, read(&cfg).replace("mode: rule", "mode: global"));
-        gen_cn(&g);
-        c.check(
-            read(&out).contains("\"direct-cn\": false") && status(&g).contains("global 模式"),
-            "cn-gate: global mode -> direct-cn: false with the reason",
-            status(&g),
-        );
-        // ---- loose mode (EBPF_DIRECT_CN=2, NetProxy bypass_rule_set geoip/cn): direct-cn: true
-        // whatever the rules and the mode say; the rules it overrides become warnings
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "2");
-        write(g.d.join("profiles/pf/rules"), "DOMAIN-SUFFIX,google.com,PROXY\n");
-        let o = gen_cn(&g);
-        let y = read(&out);
-        let st = status(&g);
-        c.check(
-            o.rc == 0 && y.contains("\"direct-cn\": true"),
-            "cn-loose: domain rule first -> still direct-cn: true",
-            &y,
-        );
-        c.check(!y.contains("direct-cn-modes"), "cn-loose: no direct-cn-modes (every core mode)", &y);
-        c.check(
-            y.contains("\"direct-v4-file\": \"run/kited/cn4.txt\"")
-                && y.contains("\"direct-v6-file\": \"run/kited/cn6.txt\""),
-            "cn-loose: both CN list files in the ebpf: section",
-            &y,
-        );
-        c.check(
-            st.contains("\"mode\":\"loose\"")
-                && st.contains("\"active\":true")
-                && st.contains("\"gateOk\":false")
-                && st.contains("\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」"),
-            "cn-loose: status has mode loose, the gate result and the overridden rule as a warning",
-            &st,
-        );
-        c.check(o.err.contains("WARN: 国内直连（宽松）"), "cn-loose: overridden rules are a WARN line", o.both());
-        // loose mode is not bound by global mode either
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "\"2\"");
-        write(&cfg, read(&cfg).replace("mode: rule", "mode: global"));
-        gen_cn(&g);
-        let st = status(&g);
-        c.check(
-            read(&out).contains("\"direct-cn\": true") && st.contains("global 模式：国内 IP 仍在 eBPF 层直连"),
-            "cn-loose: global mode -> direct-cn: true, with a warning",
-            &st,
-        );
-        // a clean profile in loose mode: no warnings; strict and off report their mode too
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "2");
-        let o = gen_cn(&g);
-        let st = status(&g);
-        c.check(
-            st.contains("\"mode\":\"loose\"") && st.contains("\"warnings\":[]") && !o.err.contains("宽松"),
-            "cn-loose: nothing overridden -> no warnings",
-            &st,
-        );
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        gen_cn(&g);
-        c.check(status(&g).contains("\"mode\":\"strict\""), "cn-gate: status mode strict for 1", status(&g));
-        full(&mut g, "cn-gate.yaml");
-        gen_cn(&g);
-        c.check(status(&g).contains("\"mode\":\"off\""), "cn-gate: status mode off by default", status(&g));
-        // every profile gets concordd's ebpf: section, so direct-cn is always decided there
+        let cnf = g.d.join("run/providers/kite-cn.txt");
+        let rule_sets = |y: &str, path: &str| -> Vec<String> {
+            // the listener's bypass-rule-set of one path ("local" / "shared")
+            let Some(sec) = y.split(&format!("\"{path}\": {{")).nth(1) else { return Vec::new() };
+            let sec = sec.split('}').next().unwrap_or("");
+            sec.split("\"bypass-rule-set\": [")
+                .nth(1)
+                .and_then(|r| r.split(']').next())
+                .unwrap_or("")
+                .split(',')
+                .map(|w| w.trim().trim_matches('"').to_string())
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        // default (both *_BYPASS_CN=1): kite-cn named by the local path and declared as a file
+        // rule-provider; gen never waits on the network, the missing list is written empty
         full(&mut g, "full.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
+        rm(&cnf);
+        let o = gen_cn(&g);
+        let y = read(&out);
+        c.check(
+            o.rc == 0 && rule_sets(&y, "local") == ["kite-bypass", "kite-cn"],
+            "kite-cn: EBPF_LOCAL_BYPASS_CN=1 (default) -> local bypass-rule-set [kite-bypass, kite-cn]",
+            &y,
+        );
+        c.check(
+            y.contains("\"path\": \"./providers/kite-cn.txt\"") && !y.contains("direct-cn"),
+            "kite-cn: file rule-provider ./providers/kite-cn.txt, no direct-cn",
+            &y,
+        );
+        c.check(
+            cnf.is_file() && read(&cnf).is_empty(),
+            "kite-cn: missing list written empty (no download in gen)",
+            read(&cnf),
+        );
+        c.check(
+            !g.d.join("run/cn_direct.json").exists(),
+            "kite-cn: no run/cn_direct.json",
+            "run/cn_direct.json written",
+        );
+        // a downloaded list is the updater's (kitecn.rs): gen leaves it alone
+        write(&cnf, "1.0.1.0/24\n240e::/20\n");
+        gen_cn(&g);
+        c.check(read(&cnf) == "1.0.1.0/24\n240e::/20\n", "kite-cn: gen keeps the downloaded list", read(&cnf));
+        // local off: kite-bypass only; the provider stays declared for the shared path
+        g.ini("EBPF_LOCAL_BYPASS_CN", "0");
+        g.ini("EBPF_SHARED_ENABLED", "1");
+        g.ini("EBPF_SHARED_INTERFACE", "\"ap0\"");
+        gen_cn(&g);
+        let y = read(&out);
+        c.check(
+            rule_sets(&y, "local") == ["kite-bypass"] && rule_sets(&y, "shared") == ["kite-bypass", "kite-cn"],
+            "kite-cn: EBPF_LOCAL_BYPASS_CN=0 / EBPF_SHARED_BYPASS_CN=1 -> only the shared path names kite-cn",
+            &y,
+        );
+        // the user's own rule set after kite-cn, each once
+        g.ini("EBPF_SHARED_BYPASS_CN", "0");
+        g.ini("EBPF_SHARED_BYPASS_RULE_SET", "\"kite-cn my_ips\"");
+        gen_cn(&g);
+        let y = read(&out);
+        c.check(
+            rule_sets(&y, "shared") == ["kite-bypass", "kite-cn", "my_ips"],
+            "kite-cn: named by hand with *_BYPASS_CN=0 -> kept once, after kite-bypass",
+            &y,
+        );
+        // EBPF_LOCAL_DATA_PLANE (was EBPF_LOCAL_PLANE tc / cgroup in the ebpf: section): the
+        // listener's local data-plane; the old key is not read
+        full(&mut g, "full.yaml");
         gen_cn(&g);
         c.check(
-            read(&out).contains("\"direct-cn\""),
-            "cn-gate: concordd's ebpf: section always says direct-cn",
+            read(&out).contains("\"data-plane\": \"socket_assign\""),
+            "local data plane: socket_assign by default",
             read(&out),
         );
-        c.check(status(&g).contains("\"enabled\":true"), "cn-gate: status written for every generation", status(&g));
-        // ---- uid exclusion (cnx.rs): a UID rule before GEOIP,CN,DIRECT is covered when its uid is
-        // written to run/kited/cn_exclude_uids.txt; when that file cannot be written the rule is a
-        // barrier again (X3: the core takes a missing file as "nobody excluded")
-        let xf = g.d.join("run/kited/cn_exclude_uids.txt");
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        write(g.d.join("profiles/pf/rules"), "UID,10500,PROXY\n");
-        let _ = std::fs::remove_dir_all(&xf);
-        let o = gen_cn(&g);
-        let y = read(&out);
-        let st = status(&g);
-        c.check(
-            o.rc == 0
-                && y.contains("\"direct-cn\": true")
-                && y.contains("\"direct-cn-exclude-uid-file\": \"run/kited/cn_exclude_uids.txt\""),
-            "cnx: UID rule first -> covered, direct-cn: true with the exclude file",
-            &y,
-        );
-        c.check(read(&xf).ends_with("\n10500\n"), "cnx: the uid is in run/kited/cn_exclude_uids.txt", read(&xf));
-        c.check(
-            st.contains("\"active\":true")
-                && st.contains("\"uidRules\":[{\"index\":1,")
-                && st.contains("\"excludeUids\":1"),
-            "cnx: status lists the covered rule",
-            &st,
-        );
-        // the exclude file cannot be written (a directory in its place): strict mode does not
-        // let the gate through on the rule it would have covered
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "1");
-        write(g.d.join("profiles/pf/rules"), "UID,10500,PROXY\n");
-        let _ = std::fs::remove_file(&xf);
-        mkdirs(&xf);
-        let o = gen_cn(&g);
-        let y = read(&out);
-        let st = status(&g);
-        c.check(
-            o.rc == 0 && y.contains("\"direct-cn\": false") && !y.contains("direct-cn-exclude-uid-file"),
-            "cnx: exclude file not written -> strict gate closed, no exclude file in ebpf:",
-            &y,
-        );
-        c.check(
-            y.starts_with("# generated by Concord TProxy") && yaml::norm(&out).is_ok(),
-            "cnx: the profile is still whole after the gate is re-decided",
-            &y,
-        );
-        c.check(
-            st.contains("\"active\":false")
-                && st.contains("\"gateOk\":false")
-                && st.contains("\"index\":1")
-                && !st.contains("uidRules"),
-            "cnx: status names the uncovered rule as the barrier",
-            &st,
-        );
-        c.check(
-            o.err.contains("WARN: 国内直连排除 uid 未写出") && o.err.contains("WARN: 第 1 条规则"),
-            "cnx: the write failure and the closed gate are WARN lines",
-            o.both(),
-        );
-        // loose mode: still direct-cn, but the uncovered rule is listed as overridden
-        full(&mut g, "cn-gate.yaml");
-        g.ini("EBPF_DIRECT_CN", "2");
-        write(g.d.join("profiles/pf/rules"), "UID,10500,PROXY\n");
-        mkdirs(&xf);
-        let o = gen_cn(&g);
-        let y = read(&out);
-        let st = status(&g);
-        c.check(
-            o.rc == 0 && y.contains("\"direct-cn\": true") && !y.contains("direct-cn-exclude-uid-file"),
-            "cnx-loose: exclude file not written -> direct-cn: true without the exclude file",
-            &y,
-        );
-        c.check(
-            st.contains("\"warnings\":[\"第 1 条规则") && !st.contains("uidRules"),
-            "cnx-loose: the uncovered rule is a warning",
-            &st,
-        );
-        let _ = std::fs::remove_dir_all(&xf);
-        // EBPF_LOCAL_PLANE: tc (the default) leaves local-plane out of the ebpf: section, so the
-        // tc data plane is what it always was; only cgroup turns the experimental plane on
-        full(&mut g, "full.yaml");
-        g.ini("EBPF_LOCAL_PLANE", "\"tc\"");
+        g.ini("EBPF_LOCAL_DATA_PLANE", "\"cgroup\"");
         gen_cn(&g);
+        let y = read(&out);
         c.check(
-            !read(&out).contains("local-plane"),
-            "local-plane: tc (default) -> not in the ebpf: section",
-            read(&out),
+            y.lines().any(|l| l.contains("\"data-plane\"") && l.contains("cgroup")) && !y.contains("local-plane"),
+            "local data plane: EBPF_LOCAL_DATA_PLANE=cgroup -> local data-plane cgroup",
+            &y,
         );
         full(&mut g, "full.yaml");
         g.ini("EBPF_LOCAL_PLANE", "\"cgroup\"");
         gen_cn(&g);
-        let y = read(&out);
         c.check(
-            y.lines().any(|l| l.contains("\"local-plane\"") && l.contains("cgroup")),
-            "local-plane: EBPF_LOCAL_PLANE=cgroup -> local-plane: cgroup",
-            &y,
+            !read(&out).lines().any(|l| l.contains("\"data-plane\"") && l.contains("cgroup")),
+            "local data plane: the retired EBPF_LOCAL_PLANE=cgroup is not read",
+            read(&out),
         );
-        g.ini("EBPF_LOCAL_PLANE", "\"tc\"");
         // CONTROLLER_PORT: external-controller is written from the same reading concordd dials
         // (Ini::controller_port, 1-65535 else 9090), never 127.0.0.1:0 or a wrapped port
         let ctl = |y: &str| {

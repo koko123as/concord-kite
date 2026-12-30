@@ -587,4 +587,3 @@ pub fn golden(c: &mut Checks, gold: &Path, got: &str, okmsg: &str, badmsg: &str)
         c.bad(format!("{badmsg}\n{d}"));
     }
 }
-

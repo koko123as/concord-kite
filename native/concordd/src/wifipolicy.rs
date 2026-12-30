@@ -118,7 +118,6 @@ pub fn validate(k: &str, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-
 /// What one look at the network found
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seen {
@@ -197,7 +196,9 @@ pub fn wireless(name: &str) -> bool {
 /// Look at the network now: the default uplink (rtnl) and, for a Wi-Fi station, its SSID.
 pub fn observe() -> Seen {
     let Some(iface) = rtnl::default_uplink() else {
-        return Seen { note: "没有找到默认上联网络（网络暂时未知），保持当前模式".into(), ..Seen::default() };
+        return Seen {
+            note: "没有找到默认上联网络（网络暂时未知），保持当前模式".into(), ..Seen::default()
+        };
     };
     if !wireless(&iface) {
         return Seen { known: true, iface, ..Seen::default() };
@@ -243,7 +244,8 @@ fn read_wake(fd: i32) {
 
 /// poll the fds (negative ones skipped); the readable ones
 fn wait(fds: &[i32], ms: i32) -> Vec<bool> {
-    let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    let mut p: Vec<libc::pollfd> =
+        fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
     let r = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
     if r <= 0 {
         return vec![false; fds.len()];
@@ -570,7 +572,8 @@ pub mod rtnl {
         let table = default_table(&rules(libc::AF_INET as u8))
             .or_else(|| default_table(&rules(libc::AF_INET6 as u8)))
             .unwrap_or(254);
-        let idx = default_route_oif(libc::AF_INET as u8, table).or_else(|| default_route_oif(libc::AF_INET6 as u8, table))?;
+        let idx =
+            default_route_oif(libc::AF_INET as u8, table).or_else(|| default_route_oif(libc::AF_INET6 as u8, table))?;
         ifname(idx)
     }
 
@@ -595,7 +598,13 @@ pub mod rtnl {
         // RTNLGRP_IPV6_RULE (19) has no RTMGRP_ bit
         let g: u32 = 19;
         unsafe {
-            libc::setsockopt(s.0, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, &g as *const u32 as *const libc::c_void, 4)
+            libc::setsockopt(
+                s.0,
+                libc::SOL_NETLINK,
+                libc::NETLINK_ADD_MEMBERSHIP,
+                &g as *const u32 as *const libc::c_void,
+                4,
+            )
         };
         let fd = s.0;
         std::mem::forget(s);
@@ -848,7 +857,13 @@ mod tests {
         Seen { known: true, wifi: true, iface: "wlan0".into(), ssid: Some(ssid.into()), note: String::new() }
     }
     fn pol(white: bool, black: &[&str], wl: &[&str], non_wifi: bool) -> Policy {
-        Policy { enabled: true, whitelist: white, blacklist_names: l(black), whitelist_names: l(wl), proxy_on_non_wifi: non_wifi }
+        Policy {
+            enabled: true,
+            whitelist: white,
+            blacklist_names: l(black),
+            whitelist_names: l(wl),
+            proxy_on_non_wifi: non_wifi,
+        }
     }
 
     #[test]
@@ -890,10 +905,28 @@ mod tests {
         let p = Policy::from_ini(&Ini::parse(
             "WIFI_POLICY_ENABLED=1\nWIFI_POLICY_MODE=whitelist\nWIFI_BLACKLIST=\"a 'b c'\"\nWIFI_WHITELIST=Office\nWIFI_PROXY_ON_NON_WIFI=0\n",
         ));
-        assert_eq!(p, Policy { enabled: true, whitelist: true, blacklist_names: l(&["a", "b c"]), whitelist_names: l(&["Office"]), proxy_on_non_wifi: false });
+        assert_eq!(
+            p,
+            Policy {
+                enabled: true,
+                whitelist: true,
+                blacklist_names: l(&["a", "b c"]),
+                whitelist_names: l(&["Office"]),
+                proxy_on_non_wifi: false
+            }
+        );
         // fresh install (netproxy.json wifi): off, blacklist, empty lists, proxy on non-Wi-Fi
         let d = Policy::from_ini(&Ini::parse(""));
-        assert_eq!(d, Policy { enabled: false, whitelist: false, blacklist_names: vec![], whitelist_names: vec![], proxy_on_non_wifi: true });
+        assert_eq!(
+            d,
+            Policy {
+                enabled: false,
+                whitelist: false,
+                blacklist_names: vec![],
+                whitelist_names: vec![],
+                proxy_on_non_wifi: true
+            }
+        );
         assert!(!mask_ssid("Home Net").contains("ome"));
     }
 
@@ -942,12 +975,20 @@ mod tests {
     #[test]
     fn default_network_rule() {
         use rtnl::*;
-        let r = |priority, table, fwmark, fwmask, uid_range| Rule { priority, table, action: 1, fwmark, fwmask, oif: false, uid_range };
+        let r = |priority, table, fwmark, fwmask, uid_range| Rule {
+            priority,
+            table,
+            action: 1,
+            fwmark,
+            fwmask,
+            oif: false,
+            uid_range,
+        };
         let rules = vec![
             r(0, 255, 0, 0, false),
-            r(12000, 1030, 0, 0x20000, true), // VPN
+            r(12000, 1030, 0, 0x20000, true),        // VPN
             r(21000, 1021, 0x10063, 0x1ffff, false), // explicit network
-            r(22000, 1021, 0, 0xffff, false), // default network: wlan0's table
+            r(22000, 1021, 0, 0xffff, false),        // default network: wlan0's table
             r(23000, 254, 0, 0xffff, false),
             r(32000, 0, 0, 0, false),
         ];

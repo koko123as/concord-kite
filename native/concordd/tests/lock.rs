@@ -82,18 +82,9 @@ fn lock() {
         format!("stale lock rc={}", o.rc),
     );
     drop(holder);
-    // the holder's pid is recorded and passed on: what `concordd ebpf down` (a child of `service
-    // stop`) sees (CONCORDD_EBPF_CMD: a stand-in that gets the same arguments)
-    let stub = t.join("ebpf-stub");
-    stub_with(&stub, "lock-child", &[("STUB_DIR", &t.s())]);
-    run(svc(&["stop"]).env("CONCORDD_EBPF_CMD", &stub));
-    let child = read(t.join("child"));
-    let l = Regex::new(r"^locked=([0-9]+) ").unwrap().captures(&child).map(|m| m[1].to_string()).unwrap_or_default();
-    c.check(
-        !l.is_empty() && child.trim_end().ends_with(&format!("holder={l}")),
-        "lock: holder pid recorded, CONCORD_LOCKED exported to the data plane child",
-        format!("child saw {child}"),
-    );
+    // (`service stop` has no data plane child since b3 step 5: CONCORD_LOCKED passed on to a child
+    // is checked by tests/daemon.rs, whose `concordd service` stand-in records locked=; MIGRATION.md)
+    run(&mut svc(&["stop"]));
     c.check(!lockdir.is_dir(), "lock: stop released the lock", "stop left the lock");
 
     // the state-changing commands hold the lock; the data plane's supervisor never inherits it
@@ -116,18 +107,13 @@ fn lock() {
         "action.sh: concordd service action takes the lock",
         "action: no lock",
     );
-    // the helper rules run under their caller's lock (service start / stop, the supervisor, the
-    // panel) and never take it themselves; the daemon's watch of the core's data plane tries it
-    // once per pass and skips while someone holds it
-    let e = repo.join("native/concordd/src/ebpf.rs");
-    c.not(&e, "take_lock\\|STATE_LOCK", "concordd service rules / ebpf status take no lock of their own");
-    let w = read(repo.join("native/concordd/src/watch.rs"));
-    c.check(
-        w.contains("STATE_LOCK.take(p, Duration::ZERO)") && !w.contains("take_lock"),
-        "the core watch tries the state lock without waiting",
-        "watch.rs does not try the lock",
-    );
-    // (the Clash API client is concordd's in-process service::clash, covered by its unit tests;
-    // tests/dataplane checks the GET /ebpf it sends to a stand-in)
+    // the helper rules (ebpf.rs) and the daemon's watch of the core's data plane (watch.rs) are gone
+    // with b3 step 5 (the data plane is the core's kite-ebpf listener): no lock of theirs to check;
+    // the eBPF preflight (ebpfdiag.rs, `concordd ebpf status|diag`) changes nothing and takes none
+    let e = repo.join("native/concordd/src/ebpfdiag.rs");
+    c.not(&e, "take_lock\\|STATE_LOCK", "concordd ebpf status|diag takes no lock");
+    for f in ["ebpf.rs", "watch.rs", "rules.rs"] {
+        c.check(!exists(repo.join("native/concordd/src").join(f)), format!("{f} removed"), format!("{f} still there"));
+    }
     c.done();
 }

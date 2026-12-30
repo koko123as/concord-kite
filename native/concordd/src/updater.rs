@@ -59,9 +59,23 @@ pub fn retry_delay(attempt: u64, transient: bool) -> u64 {
 /// concordd's failures are messages (fetch.rs curl_why), so the words decide.
 pub fn transient(why: &str) -> bool {
     let w = why.to_ascii_lowercase();
-    ["超时", "timeout", "timed out", "连接", "connection", "域名解析", "dns", "curl 6", "curl 7", "curl 28", "curl 35", "curl 52", "curl 56"]
-        .iter()
-        .any(|k| w.contains(k))
+    [
+        "超时",
+        "timeout",
+        "timed out",
+        "连接",
+        "connection",
+        "域名解析",
+        "dns",
+        "curl 6",
+        "curl 7",
+        "curl 28",
+        "curl 35",
+        "curl 52",
+        "curl 56",
+    ]
+    .iter()
+    .any(|k| w.contains(k))
 }
 
 /// What is due and when (unix seconds), from the files the panel and the scripts keep.

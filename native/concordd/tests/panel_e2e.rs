@@ -1,7 +1,7 @@
 //! End-to-end test of the web panel (panel/, built into files/run/ui): a real concordd with fake
 //! module dirs (like tests/api.rs: heavy `concordd service` commands are stubs, profiles are
-//! concordd's own), a mock core controller and the core's probe listener (common/doubles.rs, in
-//! this process; were tests/panel/mock-controller.mjs and mock-probe.py), and headless
+//! concordd's own), a mock core controller (common/doubles.rs, in
+//! this process; was tests/panel/mock-controller.mjs), and headless
 //! Chromium (Python Playwright, tests/panel/e2e.py) driving the panel through every call path.
 //! Fails on any browser console error or unexpected failed request. (Was tests/panel-e2e.sh.)
 //! Needs the built panel, python3 with playwright + chromium, curl. Without them the test
@@ -94,8 +94,6 @@ fn panel_e2e() {
     // (concord-stub role panel-curl; its settings travel with the copy the profile worker runs)
     stub_with(d.join("bin/curl"), "panel-curl", &[("STUB_DIR", &ts), ("STUB_REAL_CURL", &real_curl)]);
     write(d.join("bin/concord.tag"), "v0.1.1+3\n");
-    // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls
-    stub_with(t.join("ebpf-stub"), "record", &[("STUB_DIR", &ts), ("STUB_LABEL", "ebpf")]);
     // the root manager's installer for the module upgrade (concordd update module): records the
     // call, checks it got the verified zip
     stub_with(t.join("bin/ksud"), "ksud", &[("STUB_DIR", &ts)]);
@@ -147,8 +145,9 @@ fn panel_e2e() {
     // ---- servers
     let mock =
         doubles::MockController::start(ctl, TOK, &t.join("ctl-calls"), &repo.join("tests/gen/fixtures/full.yaml"));
-    // the core's probe listener: the exit address follows the node selected in PROXY
-    doubles::mock_probe(probe, TOK, mock, &t, &t.join("probe.log"));
+    // (the core's probe listener double for the exit address went with exitip.rs in b3; the
+    // dashboard's exit card is b4's, MIGRATION.md)
+    let _mock = mock;
     let mut servers = Vec::new();
     // no BB in concordd's environment (on the phone it never had one: the r8-fix31 icon bug)
     let path = format!("{}:{}", t.join("bin").display(), std::env::var("PATH").unwrap_or_default());
@@ -171,7 +170,6 @@ fn panel_e2e() {
         .env("CONCORD_DIAG_FILE", t.join("diag.txt"))
         .env("CONCORD_NO_SUPERVISE", "1")
         .env("CONCORDD_SERVICE_CMD", t.join("service-stub"))
-        .env("CONCORDD_EBPF_CMD", t.join("ebpf-stub"))
         .stdin(std::process::Stdio::null())
         .stdout(logf.try_clone().unwrap())
         .stderr(logf)

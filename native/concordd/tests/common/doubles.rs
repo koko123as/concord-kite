@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -463,54 +463,4 @@ fn ws_frame(p: &[u8]) -> Vec<u8> {
     }
     f.extend_from_slice(p);
     f
-}
-
-// ------------------------------------------------------------------ the core's probe listener
-
-/// The core's loopback probe listener (concordd gen: `listeners: concord-probe`) for the panel
-/// end-to-end test (was tests/panel/mock-probe.py): answers concordd's exit-address lookup
-/// (exitip.rs) the way the core would route it, i.e. by the node selected in the mock
-/// controller's PROXY group. `flags`/exitip.down makes the "node" fail. Each request line is
-/// appended to `log`.
-pub fn mock_probe(port: u16, token: &str, ctl: MockController, flags: &Path, log: &Path) {
-    let want = format!("Basic {}", super::b64(format!("probe:{token}").as_bytes()));
-    let (flags, log): (PathBuf, PathBuf) = (flags.to_path_buf(), log.to_path_buf());
-    serve(port, move |mut c| {
-        let mut buf = vec![0u8; 8192];
-        let n = c.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-        append_line(&log, req.split("\r\n").next().unwrap_or(""));
-        let raw = |c: &mut TcpStream, s: &[u8]| {
-            let _ = c.write_all(s);
-        };
-        if !req.contains(&want) {
-            raw(&mut c, b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
-        } else if flags.join("exitip.down").exists() {
-            raw(&mut c, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\n\r\ndial tcp: node unreachable");
-        } else if req.starts_with("GET http://ip-api.com/json/") {
-            let now = ctl.selected("PROXY");
-            let ip = match now.as_str() {
-                "JP-02" => "203.0.113.2",
-                "US 03" => "203.0.113.3",
-                "HK 01" => "203.0.113.1",
-                _ => "203.0.113.42",
-            };
-            // json.dumps: ", " and ": " separators, non-ASCII escaped
-            let body = format!(
-                "{{\"status\": \"success\", \"country\": {}, \"countryCode\": \"JP\", \"city\": \"Tokyo\", \"org\": {}, \"as\": \"AS64500 X\", \"query\": \"{ip}\"}}",
-                js("日本", true),
-                js(&format!("Example Net {now}"), true)
-            );
-            raw(
-                &mut c,
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
-        } else {
-            raw(&mut c, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        }
-    });
 }

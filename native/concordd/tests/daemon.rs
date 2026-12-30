@@ -103,12 +103,10 @@ fn daemon() {
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
-    // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
-    // that record their calls
-    // that record their calls (concord-stub role daemon-cmd)
-    for s in ["ebpf", "service"] {
-        stub_with(t.join(s), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", s)]);
-    }
+    // `concordd service` (CONCORDD_SERVICE_CMD): a stub that records its calls (concord-stub role
+    // daemon-cmd). The daemon runs no data plane command since b3 step 5 (CONCORDD_EBPF_CMD gone):
+    // the "no data plane command" checks below look for a `service rules` / `ebpf` call
+    stub_with(t.join("service"), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", "service")]);
     write(&calls, "");
     // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo
     // databases in concordd geo): /a is a profile, anything else fails like curl -f with the
@@ -129,7 +127,6 @@ fn daemon() {
         env: vec![
             ("CONCORD_DIR".into(), d.display().to_string()),
             ("CONCORDD_SERVICE_CMD".into(), t.join("service").display().to_string()),
-            ("CONCORDD_EBPF_CMD".into(), t.join("ebpf").display().to_string()),
             ("CONCORDD_UPDATE_GRACE".into(), "0".into()),
             ("CONCORD_JS_TMP".into(), t.join("js").display().to_string()),
             ("PROFILE_NO_DROP".into(), "1".into()),
@@ -207,7 +204,7 @@ fn daemon() {
     );
     c.check(wait_until(10, || !exists(d.join("run/concord.pid"))), "crash: pid file removed", "crash: pid file left");
     sleep(3.0);
-    c.check(!has(&calls, "^ebpf "), "crash: no data plane command (no rules down / up)", read(&calls));
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "crash: no data plane command (no rules down / up)", read(&calls));
     c.check(!file_grep(&slog, "eBPF cleanup"), "crash: no eBPF clean-up in the daemon", "crash: daemon cleaned up");
     c.check(
         !file_grep(&slog, "core restarted") && m.b(&["ctl", "core-start", ""]).out.starts_with("OK "),
@@ -225,7 +222,7 @@ fn daemon() {
     c.check(m.b(&["ctl", "core-stop"]).out.starts_with("OK"), "core-stop", "");
     sleep(2.5);
     c.check(!proc_alive(&p4), "core stopped", "core still running");
-    c.check(!has(&calls, "^ebpf "), "stop is not a crash", "stop treated as a crash");
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "stop is not a crash", "stop treated as a crash");
     c.check(!exists(d.join("run/concord.pid")), "pid file removed", "pid file left");
     // daemon restart adopts a running core
     m.b(&["ctl", "core-start", ""]);
@@ -243,7 +240,7 @@ fn daemon() {
         "adopted core's crash noticed",
         "adopted core crash missed",
     );
-    c.check(!has(&calls, "^ebpf "), "adopted core's crash: no data plane command", read(&calls));
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "adopted core's crash: no data plane command", read(&calls));
 
     // ---- updater: due profile updated at once (grace 0), failure retried later, no busy loop
     write(d.join("profiles/pa/url"), "https://sub.example.com/a\n");
@@ -284,7 +281,11 @@ fn daemon() {
     );
     sleep(1.0);
     let n = count(&calls, "profile-dl https://sub.example.com/b");
-    c.check(n == 1, "updater: failed profile waits (no retry loop; worker.go retry delay)", format!("updater retried {n} times"));
+    c.check(
+        n == 1,
+        "updater: failed profile waits (no retry loop; worker.go retry delay)",
+        format!("updater retried {n} times"),
+    );
     let r: i64 = read(d.join("profiles/pb/meta"))
         .lines()
         .find_map(|l| l.strip_prefix("retry_at=").map(|v| v.parse().unwrap_or(0)))
@@ -399,8 +400,7 @@ fn daemon() {
     let (code, body) = m.api("GET", "a=update&op=check");
     let ms = elapsed_ms(t0);
     c.check(
-        code == "200"
-            && json_ok(&body, r#"assert "3 秒内没有完成" in j["module"]["detail"] and "core" not in j, j"#),
+        code == "200" && json_ok(&body, r#"assert "3 秒内没有完成" in j["module"]["detail"] and "core" not in j, j"#),
         "hung update check: {error, detail}",
         format!("update check: {code} {body}"),
     );
@@ -603,11 +603,7 @@ fn daemon() {
     write(t.join("gh.mode"), "ok\n");
     let (code, body) = m.api("GET", "a=update&op=check");
     c.check(
-        code == "200"
-            && json_ok(
-                &body,
-                r#"assert j=={"module":{"installed":"","latest":"v2","available":True}}, j"#,
-            ),
+        code == "200" && json_ok(&body, r#"assert j=={"module":{"installed":"","latest":"v2","available":True}}, j"#),
         "update check: versions from update.json",
         format!("update check ok: {code} {body}"),
     );

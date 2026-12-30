@@ -1,5 +1,0 @@
-# concord-core-ebpf's build script embeds the eBPF object CORE_EBPF_BPF_OBJ names instead of
-# building it (nightly + bpf-linker): concordd only calls Ebpf::cleanup, which loads no program,
-# so the object is an empty file (Cargo.toml: concord-core-ebpf)
-[env]
-CORE_EBPF_BPF_OBJ = { value = ".cargo/no-ebpf-object", relative = true }

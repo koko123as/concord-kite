@@ -182,3 +182,34 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `tests/gen.rs` `ebpf-settings` 的 `PROXY_HOTSPOT` / `HOTSPOT_IFACES` / `IPV6_TPROXY` / `TPROXY_PORT` / `EBPF_TC_PRIO`，`ebpf-apps-bypass-no-hotspot` 的 `PROXY_HOTSPOT` | 改用 `EBPF_SHARED_ENABLED`、`EBPF_SHARED_INTERFACE`（精确名）、`EBPF_LOCAL_IPV6` / `EBPF_SHARED_IPV6`、`EBPF_TC_PRIORITY`；TPROXY_PORT 退役不再设 |
 | `tests/settings/*.out` / `*.log` | 重录：迁移不再补 5 个退役键，旧装里的行保留并各写一行 INFO |
 | `tests/gen/golden/*` | 重录：去掉 `tproxy-port`；`ipv6` 随启用路径（新装默认 local IPv6=1 → true） |
+
+## b3 第 5 步：删除 ebpf.rs、watch.rs、rules.rs、cngate.rs、cnx.rs（kited 时代的数据面与国内直连门控；NetProxy 没有）
+
+数据面只剩核心的 eBPF 入站（listener `kite-ebpf`，gen.rs 从 settings.ini 写出，docs/ebpf-config.md §12）：它随核心启动、随 `PUT /configs` 热重载重建，内核拒绝时由核心自己报错（启动失败或重载 REJECTED）。concordd 不再加任何 netfilter 辅助规则（`concordd service rules up|down`）、不再跟随 `GET /ebpf` 的状态（FAIL_MODE=closed 守卫、特性回退、热重载后再查数据面），也不再按规则顺序门控国内直连（cngate.rs 严格 / 宽松档、cnx.rs 进程规则按 uid 排除、`run/cn_direct.json`、`status.cnDirect`）：kite-cn 只是两路的 `bypass-rule-set`（NetProxy android.json geoip/cn 同样无门控）。`concordd ebpf status|diag [--json]` 改为核心预检 `concord tools ebpf status --json`（ebpfdiag.rs，NetProxy host/ebpf.go ProbeEBPF）；`service diag` 的 iptables / ip rule / `GET /ebpf` 段改为同一预检。`status` 去掉 `dataplaneActive`、`ebpfIgnored`、`cnDirect`，`localPlane` 改为 `{"setting": EBPF_LOCAL_DATA_PLANE}`。`concord-core-ebpf` 路径依赖（只为 `Ebpf::cleanup`）与 `.cargo/config.toml` 空对象去掉，Cargo.lock 重生成。
+
+| 删除 / 改写的用例 | 去向 / 删除原因 |
+|---|---|
+| `tests/dataplane.rs` 全文件与 `tests/dataplane/golden.txt`（辅助规则 up / down 调用序列 golden、`GET /ebpf` 状态、`concordd ebpf status|diag` 输出、FAIL_MODE=closed 守卫、last_error、特性回退、STUB_NOISE / STUB_FAIL 分支覆盖） | 删除：被测对象 rules.rs / ebpf.rs / watch.rs 随功能删除（concordd 不再执行 ip / iptables / tc，brief 三；NetProxy 没有辅助规则也不轮询数据面）。`concordd ebpf status|diag` 的新实现由 `src/ebpfdiag.rs` `ebpf_diag_parse_and_format`、`ebpf_diag_options_from_settings` 与 `tests/api.rs` 的 `a=ebpf_diag` 覆盖；`service diag` 经假核心 `tools ebpf status` 应答进 `tests/service/golden.txt` |
+| `tests/gen.rs` `cn-gate:*`、`cn-loose:*`、`cnx:*`、`cnx-loose:*`（约 317–560 行）与 fixture `tests/gen/fixtures/cn-gate.yaml` | 删除：旧 `ebpf:` 段的 direct-cn / direct-cn-modes / direct-v4-file / direct-cn-exclude-uid-file 与 `run/cn_direct.json` 随 cngate.rs / cnx.rs 删除。同意图新增 `kite-cn:*`（默认两路命名 kite-cn、file rule-provider、缺文件时 gen 写空文件不联网、已下载列表不被覆盖、只开一路时只该路命名、手写 rule set 去重排序） |
+| `tests/gen.rs` `local-plane: tc (default)…`、`local-plane: EBPF_LOCAL_PLANE=cgroup…` | 迁移为 `local data plane:*`：默认 socket_assign、`EBPF_LOCAL_DATA_PLANE=cgroup` → listener local `data-plane: cgroup`，并反向断言退役键 `EBPF_LOCAL_PLANE=cgroup` 不被读取 |
+| `tests/gen.rs` `ebpf-apps-proxy: uid-file written with the selected apps' uids`（`run/kited/uids`） | 迁移：断言所选应用在用户 0 / 10 的 uid 出现在 listener `include-uid`，且不再写 `run/kited` |
+| `tests/api.rs` `status-cn-direct`、`status-cn-loose` 及 golden | 删除（cngate.rs 删除）；新增反向断言 "status: no cnDirect / dataplaneActive"（遗留 `run/cn_direct.json` 不再被读） |
+| `tests/lock.rs` 读 `src/ebpf.rs`（"concordd service rules / ebpf status take no lock of their own"）、`src/watch.rs`（"the core watch tries the state lock without waiting"） | 改为 `src/ebpfdiag.rs` 不取锁，并断言 ebpf.rs / watch.rs / rules.rs 已删除 |
+| `tests/lock.rs` "lock: holder pid recorded, CONCORD_LOCKED exported to the data plane child"（`service stop` 的 `ebpf down` 子进程，role `lock-child`） | 删除：`service stop` 不再有数据面子进程；CONCORD_LOCKED 传给子进程仍由 `tests/daemon.rs`（`daemon-cmd` 记录 `locked=`）覆盖；"stop released the lock" 保留 |
+| `tests/settings.rs` 读 `src/ebpf.rs`："concordd ebpf reads RESERVED4/6 from the settings definition"、"no hard-coded reserved list" | 迁移到 `src/gen.rs`（kite-bypass 由 RESERVED4 / RESERVED6 生成；硬编码检查只看单元测试之外的代码） |
+| `tests/common/stub.rs` `api-ebpf`（含 `probe` 分支：`concordd ebpf probe --json`）、`service-ebpf`（`ebpf.fail`）、`lock-child`、按名字的 `ip` / `iptables` / `ip6tables` / `tc` / `pidof`（只服务 dataplane.rs）、`cmd` / `dumpsys`（只服务已删的 wifi_direct.rs）；假核心控制接口的 `GET /ebpf` 与 `ebpf.after.json` | 删除（调用方全部删除）；假核心新增 `tools ebpf status …` 应答（`$STUB_DIR/ebpf.status.json` 或一份通过的报告），供 `service diag` / `a=ebpf_diag` 运行时不误启动假核心 |
+| `tests/common/doubles.rs` `mock_probe`（核心 probe 监听替身，回答出口 IP 查询 exitip） | 删除：exitip.rs 已删（见上节）。`tests/panel/e2e.py` 的出口 IP 卡片检查（"dashboard: exit IP card…"、"exit lookup failure…"、"exit lookup retry"）在面板去掉该卡片前会失败——留给 b4 |
+| `tests/service.rs` "service start (data plane refused)"（`ebpf.fail`）与 golden 中的 `ebpf.sh up / down / status` 调用行 | 删除：start / stop / status 不再执行数据面命令；内核拒绝 listener 由核心启动失败覆盖（"service start (core exits)"） |
+| `tests/service.rs` "apply: data plane error after the hot reload is reported, not 已热重载"、"apply: data plane error in run/last_error"、"apply: data plane still running after the hot reload: OK"、"reload: data plane error after the hot reload is reported"（F1-1，`GET /ebpf` 前后对比） | 删除：`Ebpf::after_reload` / `data_plane_refused` 随 ebpf.rs 删除；listener 在核心重载内重建，拒绝即 `PUT /configs` 错误，走 "apply: controller 500 is REJECTED" 同一路径 |
+| `tests/service.rs`、`tests/api.rs`、`tests/daemon.rs`、`tests/lock.rs`、`tests/panel_e2e.rs` 设置的 `CONCORDD_EBPF_CMD` | 删除：concordd 不再读该变量（`util::run_ebpf` / `ebpf_cmd` 删除）。daemon 崩溃用例的 "no data plane command" 反向断言保留（同时查 `service rules`） |
+| `src/settings.rs` `controller_port` 用例里 `ebpf.rs` 的 include_str 检查 | 删除该项（文件已删）；service / wifipolicy / mode / api / gen 照旧检查 |
+
+## b3 第 5 步：退役 TPROXY_MARK、ROUTE_TABLE、RULE_PREF、EBPF_STEER_MARK、EBPF_ROUTE_TABLE、EBPF_RULE_PREF
+
+`settings.def` 改为 `@retired`（只读键，原供热点 TPROXY 兜底与 kited 引流的 fwmark / 路由表 / ip rule；eBPF 入站用 socket_assign / packet_rewrite，不走策略路由，concordd 早已不读）。"EBPF_STEER_*" 按组理解为 kited 引流三键（推断）。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `tests/settings.rs` "migrate: eBPF keys added"（`EBPF_STEER_MARK=0x10000000`） | 改断言 `EBPF_TC_PRIORITY=1` |
+| `src/settings.rs` `retired_keys_logged_kept_and_ignored` | 加这 6 键 |
+| `tests/api/golden/settings*.body`、`tests/settings/*.out` / `*.log` | 重录：readonly 里去掉这 6 键；旧装里的行保留并各写一行 INFO |

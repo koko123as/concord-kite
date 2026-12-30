@@ -37,24 +37,7 @@ PROBE_PORT=7894
 # the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
 ROUTING_MARK=0x2000000
 
-# fwmark / table / rule priority of the hotspot TPROXY fallback (only used when the kernel rejects
-# kited's hotspot program; also how leftovers of the old iptables data plane are found)
-TPROXY_MARK=0x1000000
-
-ROUTE_TABLE=2024
-
-RULE_PREF=8000
-
 CORE_GID=3005
-
-# fwmark bit for steered packets (must not overlap the marks above, 0x4000000, 0x8000000 or
-# Android's low bits), its routing table / rule priority, and its tc filter priority (refused when
-# another filter already uses it)
-EBPF_STEER_MARK=0x10000000
-
-EBPF_ROUTE_TABLE=2026
-
-EBPF_RULE_PREF=7990
 
 # Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
 DNS_UPSTREAMS="223.5.5.5 119.29.29.29 1.12.12.12"
@@ -171,8 +154,9 @@ EBPF_LOCAL_IPV6=1
 EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=1
 
 # [local.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the phone's own traffic go
-# direct in the kernel: the kite-cn rule set (Country.mmdb CN) is added to bypass_rule_set
-# (android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# direct in the kernel: the kite-cn rule set is added to bypass_rule_set. kite-cn is MetaCubeX
+# meta-rules-dat geo/geoip/cn.list (NetProxy android.json geoip/cn), downloaded by concordd into
+# run/providers/kite-cn.txt at once while missing, then daily (was EBPF_DIRECT_CN=1 / 2)
 EBPF_LOCAL_BYPASS_CN=1
 
 # [local.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
@@ -215,7 +199,8 @@ EBPF_SHARED_IPV6=1
 EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=1
 
 # [shared.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the clients go direct in
-# the kernel (kite-cn added to bypass_rule_set; android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# the kernel (kite-cn added to bypass_rule_set; the same downloaded list as the local path;
+# android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
 EBPF_SHARED_BYPASS_CN=1
 
 # [shared.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is

@@ -149,7 +149,9 @@ pub fn dns_sensitive(ini: &Ini) -> bool {
             crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default()
         }
     };
-    ["EBPF_LOCAL", "EBPF_SHARED"].iter().any(|p| sv(&format!("{p}_ENABLED")) == "1" && sv(&format!("{p}_DNS_MODE")) != "off")
+    ["EBPF_LOCAL", "EBPF_SHARED"]
+        .iter()
+        .any(|p| sv(&format!("{p}_ENABLED")) == "1" && sv(&format!("{p}_DNS_MODE")) != "off")
 }
 
 fn ctl(p: &Paths, ini: &Ini) -> (u16, String) {
@@ -251,7 +253,14 @@ mod tests {
 
     #[test]
     fn mode_state_round_trip_and_defaults() {
-        let st = State { saved: "global".into(), policy_direct: true, wifi: true, ssid: "Home 5G".into(), note: "n".into(), gen_direct: true };
+        let st = State {
+            saved: "global".into(),
+            policy_direct: true,
+            wifi: true,
+            ssid: "Home 5G".into(),
+            note: "n".into(),
+            gen_direct: true,
+        };
         let d = std::env::temp_dir().join(format!("concordd-mode-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&d);
         st.save(&d);

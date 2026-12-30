@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_ebpf, run_service,
-    tail_lines, token, valid_id, Limit, Out, Paths, STATE_LOCK,
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_service, tail_lines,
+    token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -309,17 +309,13 @@ fn status(c: &Ctx) -> R {
             r
         }
     };
-    let dpa = cat(&p.run.join("dataplane"));
-    let ign = cat(&p.run.join("ebpf.ignored"));
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsMode\":{{\"local\":{},\"shared\":{}}},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiPolicy\":{},\"localPlane\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsMode\":{{\"local\":{},\"shared\":{}}},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"wifiPolicy\":{},\"localPlane\":{{\"setting\":{}}},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
-            json_str(&dpa),
-            json_str(&ign),
             c.ini.controller_port(),
             json_str(&cur),
             json_str(&name),
@@ -332,12 +328,12 @@ fn status(c: &Ctx) -> R {
             json_str(&wd),
             json_str(&up),
             crate::fake6::status_json(p, &c.ini),
-            // the rule-order gate of eBPF CN direct, as the last generation decided (cngate.rs)
-            crate::cngate::status_json(&p.run),
             // Wi-Fi policy (docs/ebpf-config.md §12.4): enabled, mode, wifi, ssid, active,
             // defaultMode, note (wifipolicy.rs)
             crate::wifipolicy::status_json(p, &c.ini),
-            crate::ebpf::local_plane_status(p, &c.ini),
+            // EBPF_LOCAL_DATA_PLANE (socket_assign / cgroup); what the kernel makes of it is in
+            // ?a=ebpf_diag (the kited-era state from GET /ebpf is gone)
+            json_str(&c.ini.get("EBPF_LOCAL_DATA_PLANE")),
             // when the running profile was last generated: the panel reads groups / mode again
             mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
         ),
@@ -632,7 +628,7 @@ fn settings(c: &Ctx) -> R {
             Some(d) => def.validate(d, v).map_err(|e| bad(&e))?,
         }
     }
-    let (mut changed, mut tp, mut regen, mut upd, mut rs, mut dpi) = (Vec::new(), false, false, false, false, false);
+    let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
             // DATAPLANE: no-op since r8-fix29 (eBPF only); never written
@@ -650,10 +646,8 @@ fn settings(c: &Ctx) -> R {
             return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
         }
         changed.push(k.clone());
-        tp |= d.dp;
         regen |= d.regen;
         upd |= d.upd;
-        rs |= d.restart;
     }
     if upd {
         crate::updater::wake();
@@ -662,56 +656,13 @@ fn settings(c: &Ctx) -> R {
     if changed.iter().any(|k| k.starts_with("WIFI_")) {
         crate::wifipolicy::wake();
     }
-    let mut res = String::new();
-    if rs && c.running() {
-        // core IPv6 + listener + ip6tables all change: full restart
-        let o = run_service(c.p, &["restart"], true, Limit::Start);
-        let all = format!("{}{}", o.stdout, o.stderr);
-        if o.timed_out {
-            res = format!("核心重启超时（{} 秒），已终止", Limit::Start.secs());
-        } else if o.code == 0 {
-            res = "核心已重启".into();
-            if all.contains("IPv6 TProxy up") {
-                res.push_str("，IPv6 透明代理已启用");
-            }
-            if let Some(w) = all.lines().filter(|l| l.contains("WARN: ") && l.contains("IPv6")).last() {
-                res.push_str(&format!("；{}", w.split("WARN: ").last().unwrap_or("")));
-            }
-        } else {
-            res = format!("核心重启失败：{}", tail_lines(&redact(&all, &c.tok), 1));
-        }
-        tp = false;
-        regen = false;
-    }
-    // a key the core's ebpf: section is made from (regen): the profile is generated and applied
-    // first, so the core reloads its data plane with it before the helper rules follow (apply
-    // after `rules up` left the core on the old section until something else applied)
+    // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
+    // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
+    // no helper rules and no restart keys
     let applied = if regen { Some(c.apply_json()) } else { None };
-    if tp && c.running() {
-        // `service rules up` takes the helper rules down first
-        let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
-        if o.timed_out {
-            res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
-        } else if o.code == 0 {
-            res = "eBPF 数据面已重新应用".into();
-            let ign = cat(&c.p.run.join("ebpf.ignored"));
-            if !ign.is_empty() {
-                res.push_str(&format!("；未按设置生效：{}", ign.lines().collect::<Vec<_>>().join("；")));
-            }
-        } else {
-            let le = redact(&read_text(&c.p.run.join("last_error")).unwrap_or_default(), &c.tok);
-            let mut why = le.lines().next().unwrap_or("").to_string();
-            if why.is_empty() {
-                why = tail_lines(&redact(&format!("{}{}", o.stdout, o.stderr), &c.tok), 1);
-            }
-            res = format!("eBPF 数据面应用失败：{why}（没有可退回的数据面，当前没有接管流量）");
-        }
-    }
+    let mut res = String::new();
     if dpi {
-        res = format!(
-            "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）{}",
-            if res.is_empty() { String::new() } else { format!("；{res}") }
-        );
+        res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
     if let Some(a) = applied {

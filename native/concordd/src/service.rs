@@ -9,9 +9,9 @@
 //! supervisor's callers and the auto updater run these as a child process (`util::run_service`),
 //! which keeps their time limits (the whole process group is killed at the limit).
 //!
-//! The eBPF data plane runs inside the core; its helper netfilter rules are `concordd service rules
-//! up|down` (ebpf.rs / rules.rs), run as a child with the state lock passed on through
-//! CONCORD_LOCKED, its state `concordd ebpf status` (tests stub both with CONCORDD_EBPF_CMD).
+//! The eBPF data plane is the core's eBPF inbound (listener kite-ebpf from gen.rs): it comes up and
+//! goes down with the core, and a listener the kernel refuses fails the start or the reload with
+//! the core's own error (NetProxy: no helper rules, no data plane state of its own).
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -48,14 +48,6 @@ fn chmod(p: &Path, mode: u32) {
 fn copy600(from: &Path, to: &Path) {
     let _ = fs::copy(from, to);
     chmod(to, 0o600);
-}
-
-/// `$(cat file)` for a file that may hold several lines
-fn cat_or(p: &Path, d: &str) -> String {
-    match read_text(p) {
-        Some(_) => cat(p),
-        None => d.to_string(),
-    }
 }
 
 impl<'a> Svc<'a> {
@@ -180,13 +172,6 @@ impl<'a> Svc<'a> {
     }
 
     // ------------------------------------------------------------------ helpers
-    /// the data plane's ARG (up / down: `concordd service rules ARG`, status: `concordd ebpf
-    /// status`) with the terminal's stdout / stderr
-    fn ebpf(&self, arg: &str) -> i32 {
-        let _ = std::io::stdout().flush();
-        crate::util::ebpf_cmd(self.p, arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
-    }
-
     /// this binary with `args`, the terminal's stdio unless `quiet`
     fn me(&self, args: &[&str], quiet: bool) -> i32 {
         let mut c = Command::new(crate::util::self_exe(self.p));
@@ -509,13 +494,6 @@ impl<'a> Svc<'a> {
             self.stop_core();
             return 1;
         }
-        // the eBPF data plane (the only one since r8-fix29): when it is refused the module does not
-        // start; the reason is in run/last_error (there is nothing to fall back to)
-        if self.ebpf("up") != 0 {
-            self.ebpf("down");
-            self.stop_core();
-            return 1;
-        }
         // the profile was generated for the actual mode (dns-mode off in direct): only the core's
         // mode is brought to it, no second reload (docs/ebpf-config.md §12.3)
         crate::mode::calibrate(self.p);
@@ -532,7 +510,6 @@ impl<'a> Svc<'a> {
         if web::running(self.p).is_some() {
             let _ = web::ctl(self.p, "core-stop");
         }
-        self.ebpf("down");
         self.stop_core();
         0
     }
@@ -562,8 +539,6 @@ impl<'a> Svc<'a> {
             self.say(&format!("SAVED 核心未运行，启动时生效{w}"));
             return 0;
         }
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
         let res = self.api("PUT", "/configs?force=true", &reload_body(&next));
         match res {
             Some((200 | 204, _)) => {
@@ -573,9 +548,6 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 self.save_rev(&self.genf(), "apply");
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused("profile applied (hot reload)", &e);
-                }
                 self.log("profile applied (hot reload)");
                 self.say(&format!("OK 已热重载{w}"));
                 0
@@ -645,17 +617,6 @@ impl<'a> Svc<'a> {
         }
     }
 
-    /// The core took the profile (its routing is in effect, so nothing is rolled back) but its
-    /// eBPF data plane reported an error for the new `ebpf:` section: no "已热重载", the error in
-    /// run/last_error and the log, exit 1.
-    fn data_plane_refused(&mut self, what: &str, e: &str) -> i32 {
-        let e = redact(e, &self.tok);
-        let _ = fs::write(self.errf(), format!("eBPF 数据面：{e}\n"));
-        self.log(&format!("{what}, but the eBPF data plane reported: {e}"));
-        self.say(&format!("ERROR 核心已接受配置，但 eBPF 数据面没有接受：{e}"));
-        1
-    }
-
     fn rollback(&mut self, ts: &str) -> i32 {
         if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
             self.say("ERROR bad revision");
@@ -672,8 +633,6 @@ impl<'a> Svc<'a> {
         }
         let next = self.run().join("profile.next.yaml");
         copy600(&rev, &next);
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&next)) {
             Some((200 | 204, _)) => {
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
@@ -682,9 +641,6 @@ impl<'a> Svc<'a> {
                 copy600(&self.genf(), &self.good());
                 let _ = fs::remove_file(self.errf());
                 let _ = fs::write(self.run().join("rev.cur"), format!("{ts}\n"));
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused(&format!("rolled back to revision {ts}"), &e);
-                }
                 self.log(&format!("rolled back to revision {ts}"));
                 let when = ts.parse::<i64>().ok().map(|t| strftime(t, "%m-%d %H:%M")).unwrap_or_else(|| ts.to_string());
                 self.say(&format!("OK 已回滚到 {when}（下次应用或重启核心时会重新生成）"));
@@ -704,15 +660,10 @@ impl<'a> Svc<'a> {
             return 0;
         }
         let gen = self.genf();
-        let eb = crate::ebpf::Eb::new(self.p);
-        let before = eb.core();
         match self.api("PUT", "/configs?force=true", &reload_body(&gen)) {
             Some((200 | 204, _)) => {
                 // the core runs the profile's own mode again: bring it to the actual mode (mode.rs)
                 crate::mode::calibrate(self.p);
-                if let Some(e) = eb.after_reload(&before) {
-                    return self.data_plane_refused("profile reloaded", &e);
-                }
                 self.say("OK");
                 0
             }
@@ -797,49 +748,18 @@ impl<'a> Svc<'a> {
         push(&udp("127.0.0.1", &dns_port));
         push("-- 7 raw query to 192.168.1.1:53 as root (goes through the DNS redirect)");
         push(&udp("192.168.1.1", "53"));
-        let both = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
-            let o = cap(secs, prog, a, None);
-            tail_lines(&format!("{}{}", o.stdout, o.stderr), n)
-        };
-        let head = |secs: u64, prog: &str, a: &[&str], n: usize| -> String {
-            let o = cap(secs, prog, a, None);
-            let h: Vec<&str> = o.stdout.lines().take(n).collect();
-            format!("{}{}", o.stderr, h.join("\n"))
-        };
-        push("-- 8 dns rule counters");
-        push(&both(10, "iptables", &["-t", "nat", "-L", "CONCORD_EB_DNS", "-nv"], 3));
-        push("-- ip rule");
-        push(&head(10, "ip", &["rule"], 30));
+        // concordd runs no ip / iptables / tc (brief 三): the data plane is what the core's eBPF
+        // preflight reports (ebpfdiag.rs, `concord tools ebpf status --json`)
         push(&format!(
-            "-- ipv6 (EBPF_LOCAL_IPV6={}, EBPF_SHARED_IPV6={})",
+            "-- ipv6 (EBPF_LOCAL_IPV6={}, EBPF_SHARED_IPV6={}, IPV6_FAKE={})",
             self.ini.get("EBPF_LOCAL_IPV6"),
-            self.ini.get("EBPF_SHARED_IPV6")
+            self.ini.get("EBPF_SHARED_IPV6"),
+            self.ini.get("IPV6_FAKE")
         ));
-        push(&head(10, "ip", &["-6", "rule"], 12));
-        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6", "-nv"], 4));
-        let f6: Vec<String> = read_text(&p.run.join("ebpf.features"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.starts_with("fake6="))
-            .map(str::to_string)
-            .collect();
-        let f6 = if f6.is_empty() { "no kited event".to_string() } else { f6.join("\n") };
-        push(&format!("fake v6 (IPV6_FAKE={}): {f6}", self.svd("IPV6_FAKE", "0")));
-        push(&both(10, "ip6tables", &["-L", "CONCORD_EB_V6FAKE", "-nv"], 4));
-        let eb = |arg: &str| {
-            let c = crate::util::ebpf_cmd(p, arg);
-            run_limited(c, None, Duration::from_secs(15))
-        };
-        push("-- data plane");
-        {
-            let o = eb("status");
-            push(&tail_lines(&format!("{}{}", o.stdout, o.stderr), usize::MAX));
-        }
-        push("-- eBPF network view");
-        {
-            let o = eb("diag");
-            let v: Vec<&str> = o.stdout.lines().skip_while(|l| !l.starts_with("== ip -4 rule")).collect();
-            push(&format!("{}{}", o.stderr, v.join("\n")));
+        push("-- eBPF preflight (concord tools ebpf status)");
+        match crate::ebpfdiag::run(p, &self.ini, "", false) {
+            Ok(crate::ebpfdiag::Diag::Text(t) | crate::ebpfdiag::Diag::Raw(t)) => push(&t),
+            Err(e) => push(&format!("ERROR: {e}")),
         }
         push("-- panel");
         push(&web::status_line(p));
@@ -907,7 +827,6 @@ impl<'a> Svc<'a> {
         }
         let s = self.status_line();
         self.say(&s);
-        self.ebpf("status");
         let w = web::status_line(self.p);
         self.say(&w);
         let port = self.port("WEB_PORT", 9091);
@@ -1161,7 +1080,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
         }
         "action" => s.action(),
         // internal: the helper netfilter rules around the core's eBPF data plane
-        "rules" => crate::ebpf::rules_main(p, &args[1..]),
         _ => {
             println!("{USAGE}");
             1

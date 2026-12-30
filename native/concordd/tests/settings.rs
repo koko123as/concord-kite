@@ -72,17 +72,29 @@ fn settings() {
     c.has(&log, "DATAPLANE removed", "migrate: DATAPLANE dropped");
     c.not(&old, "DATAPLANE\\|iptables = old", "migrate: DATAPLANE and its comment lines gone");
     c.has(&old, "^DNS_PORT=1153$", "migrate: DNS_PORT 1053 -> 1153");
-    c.has(&old, "^EBPF_LOCAL_DNS_MODE=\"hijack\"$", "migrate: missing DNS_HIJACK on an old install = 1 (r5 rule) -> EBPF_LOCAL_DNS_MODE=hijack");
-    c.has(&old, "^EBPF_SHARED_DNS_MODE=\"hijack\"$", "migrate: missing DNS_HIJACK on an old install = 1 (r5 rule) -> EBPF_SHARED_DNS_MODE=hijack");
+    c.has(
+        &old,
+        "^EBPF_LOCAL_DNS_MODE=\"hijack\"$",
+        "migrate: missing DNS_HIJACK on an old install = 1 (r5 rule) -> EBPF_LOCAL_DNS_MODE=hijack",
+    );
+    c.has(
+        &old,
+        "^EBPF_SHARED_DNS_MODE=\"hijack\"$",
+        "migrate: missing DNS_HIJACK on an old install = 1 (r5 rule) -> EBPF_SHARED_DNS_MODE=hijack",
+    );
     c.not(&old, "^DNS_HIJACK=", "migrate: DNS_HIJACK renamed away");
     c.has(&old, "^AUTO_START=0$", "migrate: user value kept");
     c.has(&old, "^SUB_UA=\"my-ua\"$", "migrate: user UA kept");
     // HOTSPOT_IFACES is renamed by schema 6 to EBPF_SHARED_INTERFACE: the user's exact name kept,
     // the wildcard expanded to exact names (docs/settings-schema-6.md §3)
-    c.has(&old, "^EBPF_SHARED_INTERFACE=\"[^\"+]*wlan9[^\"+]*\"$", "migrate: user ifaces kept (as EBPF_SHARED_INTERFACE)");
+    c.has(
+        &old,
+        "^EBPF_SHARED_INTERFACE=\"[^\"+]*wlan9[^\"+]*\"$",
+        "migrate: user ifaces kept (as EBPF_SHARED_INTERFACE)",
+    );
     c.not(&old, "^HOTSPOT_IFACES=", "migrate: HOTSPOT_IFACES renamed away");
     c.has(&old, "^GEO_UPDATE_HOURS=24$", "migrate: missing key added with its default");
-    c.has(&old, "^EBPF_STEER_MARK=0x10000000$", "migrate: eBPF keys added");
+    c.has(&old, "^EBPF_TC_PRIORITY=1$", "migrate: eBPF keys added");
     c.has(&old, "experimental (needs EBPF_LOCAL_IPV6=1)", "migrate: added key comes with its comment");
     // WIFI_DIRECT_SSIDS: the comment names the single-quote form for names with spaces (F2-3), in
     // the shipped settings.ini and in what migration adds from settings.def
@@ -154,10 +166,18 @@ fn settings() {
         write(&cn, format!("SETTINGS_SCHEMA=4\nEBPF_DIRECT_CN={old_v}\n"));
         let cn_log = s(&["migrate", cn.to_str().unwrap()]).out;
         for k in ["EBPF_LOCAL_BYPASS_CN", "EBPF_SHARED_BYPASS_CN"] {
-            c.has(&cn, &format!("^{k}=\"\\?{new_v}\"\\?$"), &format!("migrate 4 -> 6: EBPF_DIRECT_CN={old_v} -> {k}={new_v}"));
+            c.has(
+                &cn,
+                &format!("^{k}=\"\\?{new_v}\"\\?$"),
+                &format!("migrate 4 -> 6: EBPF_DIRECT_CN={old_v} -> {k}={new_v}"),
+            );
         }
         c.not(&cn, "^EBPF_DIRECT_CN=", &format!("migrate 4 -> 6: EBPF_DIRECT_CN={old_v} line gone"));
-        c.check(cn_log.contains("EBPF_DIRECT_CN"), format!("migrate 4 -> 6: log names EBPF_DIRECT_CN={old_v}"), &cn_log);
+        c.check(
+            cn_log.contains("EBPF_DIRECT_CN"),
+            format!("migrate 4 -> 6: log names EBPF_DIRECT_CN={old_v}"),
+            &cn_log,
+        );
     }
     // WIFI_DIRECT_SSIDS is renamed by schema 6 to WIFI_BLACKLIST (as it is), WIFI_POLICY_ENABLED=1
     // when it was not empty; fresh install: empty blacklist, policy off
@@ -176,7 +196,11 @@ fn settings() {
     c.not(&vw, "^WIFI_DIRECT_SSIDS=", "migrate: WIFI_DIRECT_SSIDS line gone");
     // EBPF_LOCAL_PLANE (tc / cgroup) is renamed by schema 6 to EBPF_LOCAL_DATA_PLANE
     // (tc -> socket_assign, cgroup -> cgroup); a value the user set is carried over once
-    c.check(s(&["default", "EBPF_LOCAL_DATA_PLANE"]).out.trim_end() == "socket_assign", "default EBPF_LOCAL_DATA_PLANE=socket_assign", "");
+    c.check(
+        s(&["default", "EBPF_LOCAL_DATA_PLANE"]).out.trim_end() == "socket_assign",
+        "default EBPF_LOCAL_DATA_PLANE=socket_assign",
+        "",
+    );
     c.has(&ini, "^EBPF_LOCAL_DATA_PLANE=\"socket_assign\"$", "settings.ini: EBPF_LOCAL_DATA_PLANE=\"socket_assign\"");
     c.not(&ini, "^EBPF_LOCAL_PLANE=", "settings.ini: no EBPF_LOCAL_PLANE");
     c.has(&old, "^EBPF_LOCAL_DATA_PLANE=\"socket_assign\"$", "migrate: EBPF_LOCAL_DATA_PLANE added as socket_assign");
@@ -184,14 +208,22 @@ fn settings() {
     let vl = t.join("vl.ini");
     write(&vl, "EBPF_LOCAL_PLANE=\"cgroup\"\nSETTINGS_SCHEMA=4\n");
     let _ = s(&["migrate", vl.to_str().unwrap()]);
-    c.has(&vl, "^EBPF_LOCAL_DATA_PLANE=\"cgroup\"$", "migrate: the user's EBPF_LOCAL_PLANE=cgroup kept as EBPF_LOCAL_DATA_PLANE");
+    c.has(
+        &vl,
+        "^EBPF_LOCAL_DATA_PLANE=\"cgroup\"$",
+        "migrate: the user's EBPF_LOCAL_PLANE=cgroup kept as EBPF_LOCAL_DATA_PLANE",
+    );
     c.check(count(&vl, "^EBPF_LOCAL_DATA_PLANE=") == 1, "migrate: no second EBPF_LOCAL_DATA_PLANE line", "twice");
     c.not(&vl, "^EBPF_LOCAL_PLANE=", "migrate: EBPF_LOCAL_PLANE line gone");
     let v3 = t.join("v3.ini");
     write(&v3, "EBPF_DIRECT_CN=1\nSETTINGS_SCHEMA=3\n");
     let log7 = t.join("log7");
     write(&log7, s(&["migrate", v3.to_str().unwrap()]).out);
-    c.has(&v3, "^EBPF_LOCAL_BYPASS_CN=\"\\?1\"\\?$", "migrate 3->6: user's EBPF_DIRECT_CN=1 kept as EBPF_LOCAL_BYPASS_CN=1");
+    c.has(
+        &v3,
+        "^EBPF_LOCAL_BYPASS_CN=\"\\?1\"\\?$",
+        "migrate 3->6: user's EBPF_DIRECT_CN=1 kept as EBPF_LOCAL_BYPASS_CN=1",
+    );
     c.check(count(&v3, "^EBPF_LOCAL_BYPASS_CN=") == 1, "migrate 3->6: no second EBPF_LOCAL_BYPASS_CN line", "twice");
     c.not(&v3, "^EBPF_DIRECT_CN=", "migrate 3->6: EBPF_DIRECT_CN line gone");
     c.has(&log7, "^schema 3 -> [4-9]$", "migrate 3->4: schema step logged");
@@ -202,8 +234,16 @@ fn settings() {
     write(&log8, s(&["migrate", v3b.to_str().unwrap()]).out);
     // schema 6 renames EBPF_DIRECT_CN in the same run, so the key schema 4 added is reported as the
     // rename of an unset EBPF_DIRECT_CN at its old default
-    c.has(&log8, "^EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset", "migrate 3->6: EBPF_DIRECT_CN added to a schema 3 install, renamed at its default");
-    c.has(&v3b, "^EBPF_LOCAL_BYPASS_CN=\"\\?0\"\\?$", "migrate 3->6: EBPF_DIRECT_CN added off, then renamed to EBPF_LOCAL_BYPASS_CN=0");
+    c.has(
+        &log8,
+        "^EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset",
+        "migrate 3->6: EBPF_DIRECT_CN added to a schema 3 install, renamed at its default",
+    );
+    c.has(
+        &v3b,
+        "^EBPF_LOCAL_BYPASS_CN=\"\\?0\"\\?$",
+        "migrate 3->6: EBPF_DIRECT_CN added off, then renamed to EBPF_LOCAL_BYPASS_CN=0",
+    );
     c.not(&v3b, "^EBPF_DIRECT_CN=", "migrate 3->6: no EBPF_DIRECT_CN left");
 
     // migration samples: installed settings.ini files of past versions, migrated exactly as the
@@ -263,14 +303,21 @@ fn settings() {
         "settings.sh removed (concordd settings)",
         "still shipped",
     );
-    let e = repo.join("native/concordd/src/ebpf.rs");
+    // (was ebpf.rs, gone with b3 step 5) the kite-bypass rule set is made from RESERVED4 / RESERVED6
+    let e = repo.join("native/concordd/src/gen.rs");
+    let gen_src = read(&e);
     c.check(
-        has(&e, "settings::def_list(settings::DEF, \"RESERVED4\")")
-            && has(&e, "settings::def_list(settings::DEF, \"RESERVED6\")"),
-        "concordd ebpf reads RESERVED4/6 from the settings definition",
-        "concordd ebpf keeps its own reserved lists",
+        gen_src.contains("for l in [\"RESERVED4\", \"RESERVED6\"]")
+            && gen_src.contains("crate::settings::def_list(crate::settings::DEF, l)"),
+        "concordd gen (kite-bypass) reads RESERVED4/6 from the settings definition",
+        "concordd gen keeps its own reserved lists",
     );
-    c.not(&e, "\"10\\.0\\.0\\.0/8\\|\"192\\.168\\.0\\.0/16", "concordd ebpf: no hard-coded reserved list");
+    let gen_code = gen_src.split("#[cfg(test)]").next().unwrap_or("");
+    c.check(
+        !gen_code.contains("\"10.0.0.0/8") && !gen_code.contains("\"192.168.0.0/16"),
+        "concordd gen: no hard-coded reserved list (outside its unit tests)",
+        "concordd gen hard-codes a reserved prefix",
+    );
     c.has(
         &repo.join("native/core-ebpf/build.rs"),
         "settings.def",

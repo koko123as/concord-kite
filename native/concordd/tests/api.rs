@@ -203,9 +203,8 @@ fn api() {
     // (concord-stub role api-curl: Geo databases the same as run/ has, update.json, releases;
     // any other address fails like curl (6))
     stub_with(d.join("bin/curl"), "api-curl", &[("STUB_DIR", &ts)]);
-    // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls (concord-stub role
-    // api-ebpf; the old CGI runs `sh scripts/ebpf.sh`, which stays a shell script)
-    stub_with(t.join("ebpf-stub"), "api-ebpf", &[("STUB_DIR", &ts)]);
+    // the old CGI runs `sh scripts/ebpf.sh` (a recorder here); concordd runs no data plane
+    // command since b3 step 5 (CONCORDD_EBPF_CMD and the api-ebpf stub are gone, MIGRATION.md)
     let ebpf = format!("#!/bin/sh\necho \"ebpf $* caller=$CONCORD_CALLER\" >> \"{ts}/calls\"\nexit 0\n");
     write_exec(d.join("scripts/ebpf.sh"), &ebpf);
     write_exec(d.join("scripts/updater.sh"), &format!("#!/bin/sh\necho \"updater.sh $*\" >> \"{ts}/calls\"\nexit 0\n"));
@@ -325,7 +324,6 @@ esac
                 .env("CONCORD_DIAG_FILE", t.join("diag.txt"))
                 .env("CONCORD_NO_SUPERVISE", "1")
                 .env("CONCORDD_SERVICE_CMD", t.join("service-stub"))
-                .env("CONCORDD_EBPF_CMD", t.join("ebpf-stub"))
                 .env_remove("CONCORD_LOCKED")
                 .env_remove("CONCORD_CALLER"),
         ),
@@ -385,22 +383,21 @@ esac
     // read-only actions
     a.get(&mut c, "status", &q("a=status"));
     if daemon {
-        // eBPF CN direct: what the last generation decided (run/cn_direct.json, cngate.rs) is the
-        // status cnDirect, with the reason the panel shows; absent before the first one (null)
+        // eBPF CN direct's rule-order gate (cngate.rs, run/cn_direct.json, status cnDirect) is gone
+        // with b3 step 5: kite-cn is a bypass rule set of the kite-ebpf listener, no gate. A file
+        // left from before is not read (was status-cn-direct / status-cn-loose, MIGRATION.md)
         let cn = d.join("run/cn_direct.json");
-        write(
-            &cn,
-            "{\"enabled\":true,\"active\":false,\"gateOk\":false,\"reason\":\"第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":2,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\"}\n",
-        );
-        a.get(&mut c, "status-cn-direct", &q("a=status"));
-        // loose mode (EBPF_DIRECT_CN=2): mode and the overridden rules (warnings) pass through
-        write(
-            &cn,
-            "{\"enabled\":true,\"mode\":\"loose\",\"active\":true,\"gateOk\":false,\"reason\":\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":1,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\",\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连\"]}\n",
-        );
-        a.get(&mut c, "status-cn-loose", &q("a=status"));
-        write(&cn, "not json\n");
-        a.get(&mut c, "status", &q("a=status"));
+        write(&cn, "{\"enabled\":true,\"mode\":\"loose\",\"active\":true}\n");
+        {
+            let o = run(Command::new("curl")
+                .args(["-s", "-H", &format!("X-Token: {TOK}")])
+                .arg(format!("http://127.0.0.1:{port}{}", q("a=status"))));
+            c.check(
+                o.out.contains("\"running\"") && !o.out.contains("cnDirect") && !o.out.contains("dataplaneActive"),
+                "status: no cnDirect / dataplaneActive (cngate.rs and the kited state gone)",
+                format!("status: {}", o.out),
+            );
+        }
         rm(&cn);
         // Wi-Fi policy (schema 6, docs/ebpf-config.md §12.4; was wifiDirect / WIFI_DIRECT_SSIDS):
         // status wifiPolicy is the setting plus what the policy's last pass saw (run/mode.json,
@@ -528,7 +525,12 @@ esac
             "settings: WIFI_BLACKLIST change applies nothing (read by the Wi-Fi policy)",
             read(&calls),
         );
-        a.post(&mut c, "settings-wifi-policy-on", &q("a=settings"), "WIFI_POLICY_ENABLED=1\nWIFI_POLICY_MODE=whitelist");
+        a.post(
+            &mut c,
+            "settings-wifi-policy-on",
+            &q("a=settings"),
+            "WIFI_POLICY_ENABLED=1\nWIFI_POLICY_MODE=whitelist",
+        );
         c.check(
             !has(&calls, "service apply") && !has(&calls, "ebpf up"),
             "settings: WIFI_POLICY_* change applies nothing (read by the Wi-Fi policy)",

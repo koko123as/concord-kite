@@ -938,7 +938,6 @@ mod tests {
         // the callers that dial the controller read it only through Ini::controller_port
         for (name, src) in [
             ("service.rs", include_str!("service.rs")),
-            ("ebpf.rs", include_str!("ebpf.rs")),
             ("wifipolicy.rs", include_str!("wifipolicy.rs")),
             ("mode.rs", include_str!("mode.rs")),
             ("api.rs", include_str!("api.rs")),
@@ -955,14 +954,9 @@ mod tests {
         assert!(d.schema >= 6);
         assert_eq!(d.virtual_value("DATAPLANE"), Some("ebpf"));
         let edit: Vec<&str> = d.keys.iter().filter(|k| k.edit).map(|k| k.name.as_str()).collect();
-        for k in [
-            "AUTO_START",
-            "EBPF_SHARED_INTERFACE",
-            "SUB_UA",
-            "GEO_UPDATE_HOURS",
-            "EBPF_LOCAL_IPV6",
-            "EBPF_SHARED_IPV6",
-        ] {
+        for k in
+            ["AUTO_START", "EBPF_SHARED_INTERFACE", "SUB_UA", "GEO_UPDATE_HOURS", "EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]
+        {
             assert!(edit.contains(&k), "{k} editable");
         }
         assert!(!edit.contains(&"WEB_PORT"));
@@ -995,14 +989,7 @@ mod tests {
             let key = d.key(k).unwrap();
             assert!(key.edit && key.regen && !key.dp, "{k}: edit,regen");
         }
-        for k in [
-            "APP_MODE",
-            "BYPASS_PACKAGES",
-            "PROXY_PACKAGES",
-            "DNS_UPSTREAMS",
-            "IPV6_FAKE",
-            "FAKE6_PREFER",
-        ] {
+        for k in ["APP_MODE", "BYPASS_PACKAGES", "PROXY_PACKAGES", "DNS_UPSTREAMS", "IPV6_FAKE", "FAKE6_PREFER"] {
             // schema 6: no helper rules any more, so no dp (docs/settings-schema-6.md §1 flags)
             let key = d.key(k).unwrap();
             assert!(key.edit && !key.dp && key.regen, "{k}: edit,regen");
@@ -1032,7 +1019,7 @@ mod tests {
     fn sing_box_fields_have_keys_with_their_defaults() {
         let d = Def::get();
         let want: [(&str, &str, &str); 37] = [
-            ("network", "EBPF_NETWORK", "tcp udp"), // android.json ["tcp", "udp"]
+            ("network", "EBPF_NETWORK", "tcp udp"),     // android.json ["tcp", "udp"]
             ("udp_timeout", "EBPF_UDP_TIMEOUT", "300"), // android.json 5m
             ("udp_fragment", "EBPF_UDP_FRAGMENT", "0"),
             ("tc_priority", "EBPF_TC_PRIORITY", "1"), // android.json 1
@@ -1054,8 +1041,8 @@ mod tests {
             ("shared.enabled", "EBPF_SHARED_ENABLED", "0"), // android.json false
             ("shared.allow_default_upstream_interface", "EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE", "0"),
             ("shared.data_plane", "EBPF_SHARED_DATA_PLANE", "socket_assign"), // android.json
-            ("shared.dns_mode", "EBPF_SHARED_DNS_MODE", "hijack"), // android.json
-            ("shared.interface", "EBPF_SHARED_INTERFACE", "wlan2"), // android.json
+            ("shared.dns_mode", "EBPF_SHARED_DNS_MODE", "hijack"),            // android.json
+            ("shared.interface", "EBPF_SHARED_INTERFACE", "wlan2"),           // android.json
             ("shared.ipv6", "EBPF_SHARED_IPV6", "1"),
             ("shared.bypass_private_address", "EBPF_SHARED_BYPASS_PRIVATE_ADDRESS", "1"),
             ("shared.bypass_rule_set: [kite-cn]", "EBPF_SHARED_BYPASS_CN", "1"), // android.json geoip/cn
@@ -1168,6 +1155,12 @@ mod tests {
             "WATCHDOG",
             "WATCHDOG_MAX",
             "TPROXY_PORT",
+            "TPROXY_MARK",
+            "ROUTE_TABLE",
+            "RULE_PREF",
+            "EBPF_STEER_MARK",
+            "EBPF_ROUTE_TABLE",
+            "EBPF_RULE_PREF",
         ] {
             assert!(d.key(k).is_none(), "{k} still defined");
             assert!(d.retired.iter().any(|(r, why)| r == k && !why.is_empty()), "{k} not @retired");
@@ -1625,7 +1618,8 @@ mod tests {
         ] {
             assert_eq!(vals(&fresh, k), [v], "{k}");
         }
-        for k in ["DNS_HIJACK", "EBPF_BYPASS_CN", "EBPF_LOCAL_PLANE", "PROXY_HOTSPOT", "HOTSPOT_IFACES", "IPV6_TPROXY"] {
+        for k in ["DNS_HIJACK", "EBPF_BYPASS_CN", "EBPF_LOCAL_PLANE", "PROXY_HOTSPOT", "HOTSPOT_IFACES", "IPV6_TPROXY"]
+        {
             assert!(vals(&fresh, k).is_empty(), "{k} not in a new settings.ini");
         }
         // every value of the new settings.ini passes the definition's own validation

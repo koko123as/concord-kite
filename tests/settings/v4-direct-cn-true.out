@@ -197,8 +197,9 @@ EBPF_LOCAL_IPV6=0
 EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=1
 
 # [local.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the phone's own traffic go
-# direct in the kernel: the kite-cn rule set (Country.mmdb CN) is added to bypass_rule_set
-# (android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# direct in the kernel: the kite-cn rule set is added to bypass_rule_set. kite-cn is MetaCubeX
+# meta-rules-dat geo/geoip/cn.list (NetProxy android.json geoip/cn), downloaded by concordd into
+# run/providers/kite-cn.txt at once while missing, then daily (was EBPF_DIRECT_CN=1 / 2)
 EBPF_LOCAL_BYPASS_CN=0
 
 # [local.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
@@ -241,7 +242,8 @@ EBPF_SHARED_IPV6=0
 EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=1
 
 # [shared.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the clients go direct in
-# the kernel (kite-cn added to bypass_rule_set; android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# the kernel (kite-cn added to bypass_rule_set; the same downloaded list as the local path;
+# android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
 EBPF_SHARED_BYPASS_CN=0
 
 # [shared.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is

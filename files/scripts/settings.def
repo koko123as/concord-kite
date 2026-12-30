@@ -33,6 +33,12 @@
 @retired WATCHDOG | 已删除：核心意外退出只记录、不自动重启（NetProxy 不重启 sing-box）
 @retired WATCHDOG_MAX | 已删除：核心不再自动重启（NetProxy 不重启 sing-box）
 @retired TPROXY_PORT | 已删除：eBPF 入站自建内部监听，核心不再开 tproxy-port
+@retired TPROXY_MARK | 已删除：热点 TPROXY 兜底随 kited / iptables 辅助规则删除（eBPF 入站不用 fwmark 路由）
+@retired ROUTE_TABLE | 已删除：热点 TPROXY 兜底的路由表随 kited 删除
+@retired RULE_PREF | 已删除：热点 TPROXY 兜底的 ip rule 优先级随 kited 删除
+@retired EBPF_STEER_MARK | 已删除：kited 的引流 fwmark；eBPF 入站用 socket_assign / packet_rewrite，不走策略路由
+@retired EBPF_ROUTE_TABLE | 已删除：kited 引流路由表；eBPF 入站不走策略路由
+@retired EBPF_RULE_PREF | 已删除：kited 引流 ip rule 优先级；eBPF 入站不走策略路由
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
@@ -79,18 +85,7 @@ PROBE_PORT | port | ro | 7894
 # routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN');
 # the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
 ROUTING_MARK | hex | ro | 0x2000000
-# fwmark / table / rule priority of the hotspot TPROXY fallback (only used when the kernel rejects
-# kited's hotspot program; also how leftovers of the old iptables data plane are found)
-TPROXY_MARK | hex | ro | 0x1000000
-ROUTE_TABLE | int:1:2147483647 | ro | 2024
-RULE_PREF | int:1:32765 | ro | 8000
 CORE_GID | int:1:65535 | ro | 3005
-# fwmark bit for steered packets (must not overlap the marks above, 0x4000000, 0x8000000 or
-# Android's low bits), its routing table / rule priority, and its tc filter priority (refused when
-# another filter already uses it)
-EBPF_STEER_MARK | hex | ro | 0x10000000
-EBPF_ROUTE_TABLE | int:1:2147483647 | ro | 2026
-EBPF_RULE_PREF | int:1:32765 | ro | 7990
 # Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
 DNS_UPSTREAMS | ipv4list | edit,regen | "223.5.5.5 119.29.29.29 1.12.12.12"
 
@@ -190,8 +185,9 @@ EBPF_LOCAL_IPV6 | bool | edit,regen | 1
 # [local.bypass_private_address] 1 = private / reserved destinations go direct
 EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS | bool | edit,regen | 1
 # [local.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the phone's own traffic go
-# direct in the kernel: the kite-cn rule set (Country.mmdb CN) is added to bypass_rule_set
-# (android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# direct in the kernel: the kite-cn rule set is added to bypass_rule_set. kite-cn is MetaCubeX
+# meta-rules-dat geo/geoip/cn.list (NetProxy android.json geoip/cn), downloaded by concordd into
+# run/providers/kite-cn.txt at once while missing, then daily (was EBPF_DIRECT_CN=1 / 2)
 EBPF_LOCAL_BYPASS_CN | bool | edit,regen | 1
 # [local.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
 # always one, kite-cn with EBPF_LOCAL_BYPASS_CN=1)
@@ -222,7 +218,8 @@ EBPF_SHARED_IPV6 | bool | edit,regen | 1
 # [shared.bypass_private_address] 1 = private / reserved destinations go direct
 EBPF_SHARED_BYPASS_PRIVATE_ADDRESS | bool | edit,regen | 1
 # [shared.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the clients go direct in
-# the kernel (kite-cn added to bypass_rule_set; android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+# the kernel (kite-cn added to bypass_rule_set; the same downloaded list as the local path;
+# android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
 EBPF_SHARED_BYPASS_CN | bool | edit,regen | 1
 # [shared.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
 # always one, kite-cn with EBPF_SHARED_BYPASS_CN=1)

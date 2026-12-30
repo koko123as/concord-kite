@@ -89,7 +89,8 @@ pub fn options_from_settings(ini: &Ini, requested: &str) -> Result<ProbeOptions,
 impl ProbeOptions {
     /// diagnostic.go::ProbeOptions.Args (without the program name)
     pub fn args(&self) -> Vec<String> {
-        let mut a: Vec<String> = ["tools", "ebpf", "status", "--mode", &self.core_mode].iter().map(|s| s.to_string()).collect();
+        let mut a: Vec<String> =
+            ["tools", "ebpf", "status", "--mode", &self.core_mode].iter().map(|s| s.to_string()).collect();
         let local = self.core_mode == "all" || self.core_mode == "local";
         let shared = self.core_mode == "all" || self.core_mode == "shared";
         if local {
@@ -278,15 +279,50 @@ pub fn format_report(r: &Value, probe_err: Option<&str>) -> String {
 /// The core's answer when it has no `tools ebpf status` yet (clap / its own usage text)
 pub fn not_implemented(out: &str) -> bool {
     let o = out.to_ascii_lowercase();
-    ["unrecognized subcommand", "unknown command", "unknown subcommand", "no such subcommand", "unexpected argument", "invalid subcommand"]
-        .iter()
-        .any(|k| o.contains(k))
+    [
+        "unrecognized subcommand",
+        "unknown command",
+        "unknown subcommand",
+        "no such subcommand",
+        "unexpected argument",
+        "invalid subcommand",
+    ]
+    .iter()
+    .any(|k| o.contains(k))
 }
 
 /// The answer for the panel: readable text, or the raw report (`raw`)
 pub enum Diag {
     Text(String),
     Raw(String),
+}
+
+/// `concordd ebpf status|diag [--json] [all|local|shared]`: the preflight for the current settings
+/// in the terminal (the panel's ?a=ebpf_diag); status and diag are the same report (was the
+/// kited-era `GET /ebpf` view and the helper rules, NetProxy has neither)
+pub fn main(p: &Paths, args: &[String]) -> i32 {
+    const USAGE: &str = "usage: concordd ebpf status|diag [--json] [all|local|shared]";
+    if !matches!(args.first().map(String::as_str), Some("status" | "diag")) {
+        println!("{USAGE}");
+        return 1;
+    }
+    let raw = args.iter().any(|a| a == "--json");
+    let scope = args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str).unwrap_or("");
+    let ini = Ini::load(&p.dir.join("settings.ini"));
+    match run(p, &ini, scope, raw) {
+        Ok(Diag::Raw(r)) => {
+            println!("{r}");
+            0
+        }
+        Ok(Diag::Text(t)) => {
+            print!("{}", if t.ends_with('\n') { t } else { format!("{t}\n") });
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
 }
 
 /// Run the preflight for the current settings (`requested`: see options_from_settings)
@@ -308,7 +344,11 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, Str
             return Err("核心还没有 `concord tools ebpf status` 子命令（eBPF 预检尚未实现），暂时无法诊断".into());
         }
         let why = crate::util::tail_lines(o.stderr.trim(), 3);
-        return Err(if why.is_empty() { format!("eBPF 诊断失败（退出码 {}）", o.code) } else { format!("eBPF 诊断失败：{why}") });
+        return Err(if why.is_empty() {
+            format!("eBPF 诊断失败（退出码 {}）", o.code)
+        } else {
+            format!("eBPF 诊断失败：{why}")
+        });
     }
     let r = parse_report(&o.stdout)?;
     if raw {
@@ -353,7 +393,8 @@ mod tests {
             assert!(parse_report(&OK.replace(from, to)).is_err(), "{to}");
         }
         assert!(parse_report("").is_err() && parse_report("not json").is_err());
-        let r = parse_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#)).unwrap();
+        let r = parse_report(&OK.replace(r#""summary":{"pass":1,"warn":1}"#, r#""summary":{"required_unknowns":1}"#))
+            .unwrap();
         assert!(format_report(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
     }
 
@@ -361,7 +402,21 @@ mod tests {
     fn ebpf_diag_options_from_settings() {
         // fresh install: local only, socket_assign, tcp+udp, IPv6 on
         let o = options_from_settings(&Ini::parse(""), "").unwrap();
-        assert_eq!(o.args(), ["tools", "ebpf", "status", "--mode", "local", "--local-data-plane", "socket_assign", "--network", "tcp,udp", "--json"]);
+        assert_eq!(
+            o.args(),
+            [
+                "tools",
+                "ebpf",
+                "status",
+                "--mode",
+                "local",
+                "--local-data-plane",
+                "socket_assign",
+                "--network",
+                "tcp,udp",
+                "--json"
+            ]
+        );
         let ini = Ini::parse(
             "EBPF_SHARED_ENABLED=1\nEBPF_LOCAL_DATA_PLANE=cgroup\nEBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup/x\nEBPF_NETWORK=tcp\nEBPF_LOCAL_IPV6=0\nEBPF_SHARED_IPV6=0\nEBPF_FAKEIP_ICMP=reply\nEBPF_SHARED_INTERFACE=\"wlan2 ap0\"\n",
         );
@@ -369,8 +424,24 @@ mod tests {
         assert_eq!(
             o.args(),
             [
-                "tools", "ebpf", "status", "--mode", "all", "--local-data-plane", "cgroup", "--cgroup-path", "/sys/fs/cgroup/x",
-                "--shared-data-plane", "socket_assign", "--network", "tcp", "--ipv6=false", "--fakeip-icmp", "--interface", "wlan2", "--json"
+                "tools",
+                "ebpf",
+                "status",
+                "--mode",
+                "all",
+                "--local-data-plane",
+                "cgroup",
+                "--cgroup-path",
+                "/sys/fs/cgroup/x",
+                "--shared-data-plane",
+                "socket_assign",
+                "--network",
+                "tcp",
+                "--ipv6=false",
+                "--fakeip-icmp",
+                "--interface",
+                "wlan2",
+                "--json"
             ]
         );
         let o = options_from_settings(&Ini::parse("EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\n"), "").unwrap();
