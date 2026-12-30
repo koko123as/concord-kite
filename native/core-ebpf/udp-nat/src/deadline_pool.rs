@@ -53,6 +53,9 @@ pub struct Snapshot {
 
 type ShardFn<K> = dyn Fn(&K, usize) -> usize + Send + Sync;
 type CloseFn<V> = dyn Fn(&V) + Send + Sync;
+/// A nanosecond clock replacing the pool's own (Go: `time.Now().UnixNano()`); differential tests
+/// only, see [`DeadlinePool::with_clock`] (`test-clock` feature or `cfg(test)`).
+pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
 
 /// `DeadlinePoolConfig`
 pub struct Config<K, V> {
@@ -125,6 +128,7 @@ struct Inner<K, V> {
     rejected: AtomicI64,
     next_id: AtomicU64,
     epoch: Instant,
+    clock: Option<Box<ClockFn>>,
     sweep: Mutex<Sweep>,
     sweep_wake: Condvar,
 }
@@ -161,6 +165,20 @@ pub struct DeadlinePool<K, V> {
 impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> DeadlinePool<K, V> {
     /// `NewDeadlinePool`: panics on a non-positive capacity or idle timeout, as Go does.
     pub fn new(config: Config<K, V>) -> Self {
+        Self::build(config, None)
+    }
+
+    /// [`new`](Self::new) on an injected nanosecond clock (`time.Now().UnixNano()` in Go) for
+    /// deterministic differential tests against the Go reference; the pool's behaviour is the
+    /// same, only where "now" comes from differs. Pair with
+    /// [`sweep_idle_at_nanos`](Self::sweep_idle_at_nanos). Test-only: compiled for `cfg(test)` and
+    /// the `test-clock` feature, so no product build exposes it.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub fn with_clock(config: Config<K, V>, clock: Box<ClockFn>) -> Self {
+        Self::build(config, Some(clock))
+    }
+
+    fn build(config: Config<K, V>, clock: Option<Box<ClockFn>>) -> Self {
         assert!(config.capacity > 0, "deadline pool capacity must be positive");
         assert!(!config.idle_timeout.is_zero(), "deadline pool idle timeout must be positive");
         let in_use_retry = if config.in_use_retry.is_zero() {
@@ -185,6 +203,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
                 rejected: AtomicI64::new(0),
                 next_id: AtomicU64::new(1),
                 epoch: Instant::now(),
+                clock,
                 sweep: Mutex::new(Sweep::default()),
                 sweep_wake: Condvar::new(),
             }),
@@ -282,11 +301,22 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
         }
     }
 
-    /// One sweep at `now` (`sweepIdleAt`): closes what idled out and returns the next deadline.
+    /// One sweep at `now` (`sweepIdleAt`, sing-ebpf runtime/deadline_pool.go:359): closes what
+    /// idled out and returns the next deadline. Go keeps it unexported: only the sweeper loop
+    /// (deadline_pool.go:337, always at `time.Now()`) and the package tests
+    /// (deadline_pool_test.go:67,74) call it. Test-only here as well (`cfg(test)` or the
+    /// `test-clock` feature), so a product build sweeps only through [`start`](Self::start).
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn sweep_idle_at(&self, now: Instant) -> Option<Instant> {
         let i = &self.inner;
         let ns = now.saturating_duration_since(i.epoch).as_nanos() as i64;
         i.sweep_idle_at(ns).map(|n| i.epoch + Duration::from_nanos(n.max(0) as u64))
+    }
+
+    /// `sweepIdleAt` on the injected clock's nanosecond scale ([`with_clock`](Self::with_clock)).
+    #[cfg(any(test, feature = "test-clock"))]
+    pub fn sweep_idle_at_nanos(&self, now: i64) -> Option<i64> {
+        self.inner.sweep_idle_at(now)
     }
 
     /// `Reset`: closes every value (network change); the pool stays usable.
@@ -325,7 +355,10 @@ impl<K, V> Drop for DeadlinePool<K, V> {
 
 impl<K: Clone + Eq + Hash, V> Inner<K, V> {
     fn now(&self) -> i64 {
-        self.epoch.elapsed().as_nanos() as i64
+        match &self.clock {
+            Some(clock) => clock(),
+            None => self.epoch.elapsed().as_nanos() as i64,
+        }
     }
 
     fn shard(&self, key: &K) -> &Mutex<Shard<K, V>> {
@@ -568,6 +601,89 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 0);
     }
 
+    fn clocked(
+        idle: Duration,
+        retry: Duration,
+        now: Arc<AtomicI64>,
+        closed: Arc<AtomicUsize>,
+    ) -> DeadlinePool<u32, u32> {
+        DeadlinePool::with_clock(
+            Config {
+                capacity: 8,
+                shards: 4,
+                idle_timeout: idle,
+                in_use_retry: retry,
+                shard: Some(Box::new(|k: &u32, n| *k as usize % n)),
+                close: Some(Box::new(move |_: &u32| {
+                    closed.fetch_add(1, Ordering::SeqCst);
+                })),
+            },
+            Box::new(move || now.load(Ordering::SeqCst)),
+        )
+    }
+
+    // deadline_pool_test.go:59-80 TestDeadlinePoolLeasePreventsIdleEviction, on an explicit
+    // `now` in place of the 2 ms sleeps; a double Release counts once (Lease.Release).
+    #[test]
+    fn lease_prevents_idle_eviction() {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let p = pool(1, Duration::from_millis(1), closed.clone());
+        let lease = p.acquire(&1, ok(1)).unwrap();
+        let t = Instant::now() + Duration::from_millis(2);
+        p.sweep_idle_at(t);
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "leased value was evicted");
+        lease.release();
+        lease.release();
+        p.sweep_idle_at(t + Duration::from_millis(1100));
+        assert_eq!(closed.load(Ordering::SeqCst), 1, "released idle value was not evicted");
+        assert_eq!(p.snapshot().evicted, 1);
+    }
+
+    // deadline_pool.go:360-362: a closed pool sweeps nothing and reports no deadline.
+    #[test]
+    fn sweep_on_closed_pool_reports_nothing() {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let p = pool(8, Duration::from_millis(1), closed.clone());
+        drop(p.acquire(&1, ok(1)).unwrap());
+        p.close();
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(p.sweep_idle_at(Instant::now() + Duration::from_secs(5)), None);
+        assert_eq!(p.snapshot().evicted, 0, "close is not counted as an idle eviction");
+    }
+
+    // deadline_pool.go:367-369: `expires.After(now)` keeps an entry, so one expiring exactly at
+    // `now` is swept (boundary inclusive); one nanosecond earlier it stays and is the deadline.
+    #[test]
+    fn expiry_exactly_at_now_is_swept() {
+        let (now, closed) = (Arc::new(AtomicI64::new(1_000)), Arc::new(AtomicUsize::new(0)));
+        let p = clocked(Duration::from_nanos(500), Duration::ZERO, now.clone(), closed.clone());
+        drop(p.acquire(&1, ok(1)).unwrap());
+        assert_eq!(p.sweep_idle_at_nanos(1_499), Some(1_500));
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert_eq!(p.sweep_idle_at_nanos(1_500), None);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    // deadline_pool.go:370-373 and 388-393: the next deadline is the earliest head across all
+    // shards; deadline_pool.go:377-380: a leased entry is rescheduled to expire at
+    // `now + InUseRetry` (scheduled = now + retry - idle).
+    #[test]
+    fn next_deadline_is_earliest_across_shards_and_leased_retry() {
+        let (now, closed) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicUsize::new(0)));
+        let p = clocked(Duration::from_nanos(1_000), Duration::from_nanos(100), now.clone(), closed.clone());
+        now.store(300, Ordering::SeqCst);
+        drop(p.acquire(&2, ok(2)).unwrap()); // shard 2, expires 1300
+        now.store(100, Ordering::SeqCst);
+        let held = p.acquire(&1, ok(1)).unwrap(); // shard 1, expires 1100
+        assert_eq!(p.sweep_idle_at_nanos(500), Some(1_100));
+        // 1 is due but leased: retried at 1200 + 100; 2 is not yet due (1300)
+        assert_eq!(p.sweep_idle_at_nanos(1_200), Some(1_300));
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        drop(held);
+        assert_eq!(p.sweep_idle_at_nanos(1_300), None);
+        assert_eq!((closed.load(Ordering::SeqCst), p.snapshot().count), (2, 0));
+    }
+
     #[test]
     fn sweeper_thread_and_reset() {
         let closed = Arc::new(AtomicUsize::new(0));
@@ -589,3 +705,7 @@ mod tests {
         assert_eq!(p.snapshot().peak, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "deadline_pool_parity_tests.rs"]
+mod parity;

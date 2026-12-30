@@ -29,6 +29,7 @@
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
 //! | 14b | Android joins only the bind groups: no RTNLGRP_TC membership (sing-tun @302c492; the TC membership is @561a769:89-95 only) | monitor_linux.go:73-88 | `android_subscription_has_no_tc_group` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
+//! | 16 | currentDefaultInterfaceName: the held default through hostDefaultInterfaceName; error keeps it, no route clears it (check first: inferred, no core monitor) | interface_events.go:274-288, monitor_shared.go:102-114 | `current_default_interface_name_reads_the_held_default` |
 //!
 //! Not ported: monitor_linux_test.go's receive-overrun CPU budget (needs 4096 route adds and a
 //! socket-drop counter from /proc/net/netlink); the ENOBUFS branch is covered by reading it as an
@@ -432,6 +433,29 @@ fn default_monitor_follows_network_updates() {
     assert_eq!(net.0.len(), 0);
 }
 
+// interface_events.go:274-288 over monitor_shared.go:102-114: the executor reads the monitor's
+// held default; a failed check keeps the previous interface, ErrNoRoute clears it, and a delivery
+// pair's host end reads as "" (review O3).
+#[test]
+fn current_default_interface_name_reads_the_held_default() {
+    let (m, _, logs) = scripted(vec![
+        Ok(Some((8, "wlan0"))),
+        Err("list rules: operation not permitted"),
+        Ok(None),
+        Err("find link by index: invalid argument"),
+        Ok(Some((30, "sbt0123abcd"))),
+        Ok(Some((9, "rmnet_data1"))),
+    ]);
+    assert_eq!(current_default_interface_name(&m), "wlan0");
+    assert_eq!(current_default_interface_name(&m), "wlan0");
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: list rules: operation not permitted".to_string()]);
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(m.default_interface(), Some(DefaultInterface { index: 30, name: "sbt0123abcd".into() }));
+    assert_eq!(current_default_interface_name(&m), "rmnet_data1");
+}
+
 fn wait_until(mut f: impl FnMut() -> bool, secs: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !f() {
@@ -601,6 +625,23 @@ fn privileged_link_event_reaches_callback() {
     ip(&["link", "del", &name]);
     got.expect("link event did not reach the callback");
     m.close().unwrap();
+}
+
+// sing-tun monitor_shared.go:102-110 with monitor_android.go:48-51 (review D2): an Android default
+// table whose first route has no output interface fails in LinkByIndex(0); the error is logged,
+// the check re-armed for a second later and the previous default kept, with no callback.
+#[test]
+fn default_monitor_lookup_error_keeps_the_previous_default() {
+    let (m, seen, logs) =
+        scripted(vec![Ok(Some((8, "wlan0"))), Err("find link by index: invalid argument"), Ok(Some((8, "wlan0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    m.post_check_update();
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: find link by index: invalid argument".to_string()]);
+    assert!(m.pending_check().is_some());
+    assert_eq!(m.default_interface(), Some(DefaultInterface { index: 8, name: "wlan0".into() }));
+    assert_eq!(*seen.lock().unwrap(), vec![Some("wlan0".to_string())]);
+    m.close(&net);
 }
 
 /// monitor_linux.go:118: on Android (NetProxy's GOOS=android build) every read is an update

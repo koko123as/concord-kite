@@ -7,7 +7,7 @@
 #!                         helper rules through it), the DNS_UPSTREAMS default
 #! Lines starting with '#!' are notes for this file only; other '#' lines and blank lines are
 #! copied to settings.ini as they are. Setting lines: KEY | type | flags | value as in settings.ini
-#!   types: bool | int:MIN:MAX[:unit] | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
+#!   types: bool | int:MIN:MAX[:unit[:0]] (:0 = 0 also taken, the default) | enum:A/B | port | hex | str | ifaces | packages | ipv4list | ua
 #!          | fake6 (an IPv6 address for fake IPv6) | ssids (Wi-Fi names, space separated)
 #!          | ifnames (exact interface names, no wildcard, not lo) | networks (tcp / udp, empty = both)
 #!          | marks (MARK/MASK pairs) | cidrs (IPv4 / IPv6 prefixes) | ports (1-65535)
@@ -39,6 +39,8 @@
 @retired EBPF_STEER_MARK | 已删除：kited 的引流 fwmark；eBPF 入站用 socket_assign / packet_rewrite，不走策略路由
 @retired EBPF_ROUTE_TABLE | 已删除：kited 引流路由表；eBPF 入站不走策略路由
 @retired EBPF_RULE_PREF | 已删除：kited 引流 ip rule 优先级；eBPF 入站不走策略路由
+@retired GEO_AUTO_UPDATE | 已删除：Country.mmdb / GeoSite.dat 随模块更新，不再单独下载（NetProxy 只刷新规则集；kite-cn 每天刷新）
+@retired GEO_UPDATE_HOURS | 已删除：Geo 数据不再单独下载（见 GEO_AUTO_UPDATE）
 #! reserved destinations never sent to the core (eBPF helper rules, the ebpf: section's bypass-cidr);
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
@@ -120,9 +122,6 @@ SUB_AUTO_UPDATE | bool | edit,upd | 1
 SUB_CHECK_MINUTES | int:1:1440 | - | 10
 
 # ---- r8-fix17 ----
-# 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
-GEO_AUTO_UPDATE | bool | edit,upd | 1
-GEO_UPDATE_HOURS | int:6:168:小时 | edit,upd | 24
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP | int:1:100 | - | 10
 
@@ -157,7 +156,7 @@ WIFI_PROXY_ON_NON_WIFI | bool | edit | 1
 # [network] tcp, udp or both (empty = both; android.json names both)
 EBPF_NETWORK | networks | - | "tcp udp"
 # [udp_timeout] idle UDP session timeout, seconds (at least 5; android.json 5m)
-EBPF_UDP_TIMEOUT | int:5:4294967295:秒 | - | 300
+EBPF_UDP_TIMEOUT | int:5:4294967295:秒:0 | - | 300
 # [udp_fragment] 1 = transparent UDP sockets may fragment oversized datagrams
 EBPF_UDP_FRAGMENT | bool | edit,regen | 0
 # [tc_priority] tc filter priority of the eBPF programs (was EBPF_TC_PRIO; android.json 1)

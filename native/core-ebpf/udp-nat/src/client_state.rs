@@ -742,7 +742,17 @@ impl<A: TcAssignment, R: Send + Sync> UdpClientTable<A, R> {
 /// `sourcePacketInfo`: the `IP_PKTINFO` (`ipi_spec_dst` = `address`) or `IPV6_PKTINFO`
 /// (`ipi6_addr` = `address`) control message, as `x/net/ipv{4,6}.ControlMessage.Marshal` lays it
 /// out for this target (one `CMSG_SPACE`, native byte order, `cmsg_len` = `CMSG_LEN`).
+///
+/// An IPv4-mapped IPv6 address yields no control message at all: `sourcePacketInfo` hands it to
+/// `ipv6.ControlMessage` (`netip.Addr.Is4` is false for it), whose `Marshal` (x/net v0.63.0
+/// ipv6/control.go:89) only adds `IPV6_PKTINFO` for a `Src` with `To4() == nil` and returns nil
+/// otherwise (port-review-udp-nat-2.md C9).
 pub fn source_packet_info(address: IpAddr) -> Vec<u8> {
+    if let IpAddr::V6(a) = address {
+        if a.to_ipv4_mapped().is_some() {
+            return Vec::new();
+        }
+    }
     const IPPROTO_IP: i32 = 0;
     const IP_PKTINFO: i32 = 8;
     const IPPROTO_IPV6: i32 = 41;
@@ -777,3 +787,7 @@ pub fn source_packet_info(address: IpAddr) -> Vec<u8> {
 #[cfg(test)]
 #[path = "client_state_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "client_state_parity_tests.rs"]
+mod parity;

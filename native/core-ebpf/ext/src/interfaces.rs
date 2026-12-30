@@ -22,6 +22,7 @@ use concord_common::ext::{ListenerDeps, Subscription};
 use core_ebpf_config::events::EventLevel;
 use core_ebpf_config::policy_update::{PolicyUpdater, Wake as PolicyWake};
 use core_ebpf_config::ruleset_retry::PolicyOutcome;
+use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::lifecycle::Resource;
 use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::interfaces::{
@@ -29,7 +30,7 @@ use core_ebpf_tc::interfaces::{
     InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcDataPlaneOps,
     TcInterfaceState,
 };
-use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_updater, TcInterfaceUpdater, UpdaterRuleSet};
+use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater, UpdaterRuleSet};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
 use core_ebpf_tc::rtnl_monitor::{
     CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
@@ -238,23 +239,20 @@ pub struct TcInterfaceMonitor {
     network_change: Option<Subscription>,
 }
 
-fn monitor_log() -> MonitorLog {
+pub(crate) fn monitor_log() -> MonitorLog {
     Arc::new(|level: MonitorLevel, line: &str| match level {
         MonitorLevel::Debug => tracing::debug!("{line}"),
         MonitorLevel::Error => tracing::error!("{line}"),
     })
 }
 
-/// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's rule walk).
-fn default_lookup() -> Result<Option<DefaultInterface>, String> {
+/// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's
+/// `checkUpdate`): core_ebpf_probe::default_iface::check_default_interface on this host, which
+/// keeps sing-tun's call order and error texts (review O1-O3).
+pub(crate) fn default_lookup() -> Result<Option<DefaultInterface>, String> {
     let android = core_ebpf_probe::default_iface::is_android();
-    match core_ebpf_probe::default_iface::default_interface_index(android) {
-        Ok(None) => Ok(None),
-        Ok(Some(index)) => core_ebpf_probe::default_iface::link_name(index)
-            .map(|name| Some(DefaultInterface { index, name }))
-            .map_err(|e| format!("find link by index: {}", e.message)),
-        Err(e) => Err(format!("list routes: {}", e.message)),
-    }
+    core_ebpf_probe::default_iface::system_default_interface(android)
+        .map(|found| found.map(|(index, name)| DefaultInterface { index, name }))
 }
 
 impl TcInterfaceMonitor {
@@ -309,11 +307,18 @@ impl TcInterfaceMonitor {
                 .spawn(move || {
                     let mut source = ChannelSource(ch.clone());
                     let mut timer = ChannelSource(ch);
-                    let mut warn = |line: String| tracing::warn!("{line}");
+                    // inbound.go `policyWarnings`: one limiter for the compile / update / revert lines,
+                    // kept for the loop's life (core_ebpf_tc::monitor, review P2 / T1)
+                    let policy_warnings = WarningLimiter::default();
                     match rule_set.as_mut() {
-                        Some(rs) => {
-                            run_tc_interface_monitor_with_updater(&mut source, &mut timer, &mut updater, rs, &mut warn)
-                        }
+                        Some(rs) => run_tc_interface_monitor_with_policy_warnings(
+                            &mut source,
+                            &mut timer,
+                            &mut updater,
+                            rs,
+                            &policy_warnings,
+                            &mut |l| tracing::warn!("{l}"),
+                        ),
                         None => {
                             core_ebpf_tc::monitor::run_tc_interface_monitor(&mut source, &mut timer, &mut updater, None)
                         }

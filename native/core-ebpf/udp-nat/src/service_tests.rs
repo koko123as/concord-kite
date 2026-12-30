@@ -581,3 +581,87 @@ fn service_close_closes_every_session_once() {
     s.release_socket(1);
     assert_eq!(s.diagnostics().socket_release_events, 0, "release after close is ignored");
 }
+
+/// U7 — sing-box beta.6-reF1nd.1 `udp_nat_cleanup.go`:168-180 with freelru `PeekWithLifetime`
+/// (sagernet/sing @36ef201 `contrab/freelru/lru.go`:718-728): the cleanup task popped the entry,
+/// then `SetTimeout(0)` (udp_nat.go:839-856) ran before `cleanupEntry` took the cache lock. The
+/// lifetime comes back as `time.UnixMilli(0)`, not the zero `time.Time`, so the entry is re-queued
+/// already due, again on every pass, until the session closes.
+#[test]
+fn u7_cleanup_requeues_a_disabled_timeout_already_due() {
+    let (tx, rx): (Sender<_>, _) = channel();
+    let tx = Mutex::new(tx);
+    let s: Svc = UdpNatService::new_idle(
+        move |n: NewSession<UdpSessionKey>| {
+            let _ = lock(&tx).send((n.context, n.conn));
+        },
+        |k: &UdpSessionKey, _, _, _: &()| Some(Prepared { context: *k, writer: Arc::new(NopWriter), on_close: None }),
+        Duration::from_secs(60),
+    );
+    s.new_packet(key(UdpSessionScope::LocalTc, 0), &[b"x"], addr(SRC), addr(DST), &());
+    let (_, c) = recv(&rx);
+    let popped = s.shared.cleanup_pop_due(Instant::now() + Duration::from_secs(61)).expect("scheduled at creation");
+    assert!(c.set_timeout(Duration::ZERO));
+    assert!(s.next_cleanup().is_none(), "SetTimeout(0) found nothing left to remove");
+    s.shared.cleanup_entry(&popped);
+    let due = s.next_cleanup().expect("re-queued at UnixMilli(0)");
+    assert!(due <= Instant::now(), "already due");
+    for _ in 0..3 {
+        let again = s.shared.cleanup_pop_due(Instant::now()).expect("due again");
+        s.shared.cleanup_entry(&again);
+        assert!(s.next_cleanup().is_some_and(|d| d <= Instant::now()), "every pass re-queues it");
+    }
+    assert!(!c.is_closed());
+    // closing ends it: the closed session fails the health check and is removed
+    c.close();
+    while let Some(e) = s.shared.cleanup_pop_due(Instant::now()) {
+        s.shared.cleanup_entry(&e);
+    }
+    assert!(s.next_cleanup().is_none());
+    assert_eq!(s.peek_lifetime(c.key()), None);
+}
+
+/// U8 — sing-box beta.6-reF1nd.1 `udp_nat.go`:414-420 `memoryCost` on a `buf.NewSize(n)` buffer
+/// (udp_nat.go:271): the expected costs are what Go 1.26 printed for sagernet/sing @36ef201.
+#[test]
+fn u8_copied_packet_cost_matches_go() {
+    for (n, go) in [
+        (0usize, 112i64),
+        (1, 176),
+        (63, 176),
+        (64, 176),
+        (65, 240),
+        (128, 240),
+        (129, 368),
+        (1500, 2160),
+        (2048, 2160),
+        (2049, 4208),
+        (65535, 65648),
+        (65536, 65648),
+        (65537, 73840),
+        (73728, 73840),
+        (73729, 73841),
+        (100000, 100112),
+    ] {
+        let mut data = Vec::with_capacity(sing_buffer_capacity(n));
+        data.resize(n, 0);
+        assert_eq!(UdpNatPacket { data, destination: addr(DST) }.memory_cost(), go, "{n} bytes");
+    }
+}
+
+/// U8 — the session queue limit (212992 bytes) admits as many packets as Go: 4096-byte buffers
+/// cost 4208, so 50 fit (TestUDPNATOwnedPacketReleasedWhenQueueIsFull only asks for a partial
+/// queue; the count is Go's arithmetic).
+#[test]
+fn u8_session_queue_admits_go_packet_count() {
+    let (s, rx) = service(Duration::from_secs(60));
+    let k = key(UdpSessionScope::LocalTc, 0);
+    for _ in 0..100 {
+        s.new_packet(k, &[&[0u8; 4096][..]], addr(SRC), addr(DST), &());
+    }
+    let _conn = recv(&rx);
+    let d = s.diagnostics();
+    assert_eq!(d.queue_depth, UDP_NAT_SESSION_QUEUE_LIMIT / 4208);
+    assert_eq!(d.queue_bytes, 50 * 4208);
+    assert_eq!(d.queue_drops, 50);
+}

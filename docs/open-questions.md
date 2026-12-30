@@ -1,0 +1,267 @@
+# 待用户定的问题（2026-12-30 整理）
+
+只整理，不决定：每项写现状、可选方案、参考与建议，由用户拍板；定案后在对应文档 / MIGRATION.md 记录
+「用户 YYYY-MM-DD 定案」并从这里划掉。结论标「确认」（读过代码或文档）或「推断」。
+
+**用户 2026-12-30 定案：所有待定项一律按 NetProxy 的行为实现。** 逐项决定写在文末「NetProxy 对齐决定」节
+（决定 + 参考 NetProxy 哪部分 + 理由 + 单测）。参照版本按 NetProxy（Fanju6/NetProxy-Magisk dfa0788）
+`src/netproxyd/go.mod` / `go.sum` 实际编进去的模块（依赖模块里的 `replace` 不生效，确认）：
+reF1nd/sing-box v1.15.0-beta.6-reF1nd.1、CHIZI-0618/sing-ebpf v0.1.0-beta.7.0.20261223183959-57b271b3ef80、
+sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c、sagernet/sing v0.9.7-0.20261221092956-36ef201ba833、
+sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sing」等行号均指这些版本。
+
+---
+
+## Q-A：r9 旧 iptables 规则的清理放在 customize.sh 还是 concordd 安装代码
+
+- 现状（确认）：`customize.sh` 第 8–31 行，升级安装且 `BOOTMODE=true` 时，用 `iptables` / `ip6tables` 删除 r9
+  `rules.rs::aux_down` 留下的 `CONCORD_EB_*` 链与跳转、`CONCORD_EB_FC*`，以及 `run/ebpf.v6fwd` 记录的 FORWARD REJECT；
+  命令失败忽略，不加规则。这是 Q9 的用户决定（MIGRATION.md「安装脚本」节）。`tests/entries.sh` 静态检查该块只删不加，
+  其余部分仍 ≤4 行。行为用例未补（需要 iptables 桩记录 `-S/-D/-F/-X`）。
+- 可选方案：
+  1. 保持在 Shell（现状）。
+  2. 挪进 `concordd install`（Rust 调 iptables 二进制做同样的删除），`customize.sh` 回到只调 `concordd install`。
+  3. 不在安装时清理，只在文档里写「升级后重启一次」（iptables 规则不跨重启）。
+- 参考：AGENTS / 硬规则「不加回 iptables 数据面」（删除不算数据面，推断）；NetProxy-Magisk 的 `customize.sh`
+  只做文件安装与权限（确认，本次未逐行复核）。
+- 建议：方案 2 稍好——安装逻辑单源在 Rust、可用 `tests/` 里的桩写行为用例；代价是 concordd 里重新出现 iptables
+  调用（只删除）。方案 1 已能工作且有静态检查，若用户更看重「concordd 不碰 iptables」，保持现状即可。
+
+## Q-B：核心 IPv6 开关的推导规则
+
+- 现状（确认）：`native/concordd/src/gen.rs` 约 738–742 行：核心配置的 `ipv6 = 覆写里 IPV6=1 || (EBPF_LOCAL_ENABLED=1 且
+  EBPF_LOCAL_IPV6=1) || (EBPF_SHARED_ENABLED=1 且 EBPF_SHARED_IPV6=1)`；`EBPF_*_IPV6` 默认 1、`EBPF_LOCAL_ENABLED` 默认 1，
+  所以新装默认核心开 IPv6。schema 6 前是 `IPV6_TPROXY`。本轮未改。
+- 可选方案：
+  1. 保持（任一启用路径要 IPv6 就开核心 IPv6）。
+  2. 只看覆写 `IPV6`，eBPF 路径的 IPv6 只决定是否接管 IPv6 流量，不顺带打开核心 IPv6。
+  3. 两者都要（`IPV6=1` 且任一路径 IPv6）。
+- 参考：NetProxy 里 eBPF 入站 `local.ipv6` / `shared.ipv6` 默认开（`enabledByDefault`，diagnostic.go:54–59，确认）；
+  核心 DNS / 出站是否走 IPv6 由核心自己的配置决定（推断）。
+- 建议：保持方案 1（接管了 IPv6 流量而核心不出 IPv6 会出现无法连通的连接，推断）；需要真机验证 IPv6-only 与无 IPv6
+  网络下的行为后再定。
+
+## Q-C：UDP NAT 本体放独立 crate（native/core-ebpf/udp-nat）而非 ext
+
+- 现状（确认）：feat/udp-nat-service@0c24b86 把 UDP NAT 服务本体放在 `native/core-ebpf/udp-nat`（53 个测试可在沙箱
+  本地跑），ext 只放 `ext/src/udp_nat.rs` 适配层；`sharedUDPClientTable`、GSO/OOB 批量写回未移植。
+- 可选方案：
+  1. 接受独立 crate（现状）。
+  2. 并回 ext（与 sing-box 的目录形状更近，但 ext 依赖核心 crate，测试只能走 release.yml）。
+- 参考：sing-box `protocol/ebpf/udp_nat*.go` 在 inbound 包内（确认）；ext 依赖核心、核心 4 crate 不本地编（交接二）。
+- 建议：方案 1——可本地测、可差分测试，且不改核心；0005 Cargo.lock 段已含 core-ebpf-udp-nat（交接三，确认）。
+
+## Q-D：核心 crate 单测放 release.yml 的 core 作业还是独立作业
+
+- 现状（确认）：`docs/next-gaps/02-b2-patch-gaps.md`「核心 4 crate 单测」节给了 yaml 草案（未改 release.yml），
+  `cargo test -p concord-common -p concord-config -p concord-engine -p concord-inbound -p concord-net`。
+- 可选方案：
+  1. 放进 `core` 作业（失败阻塞 release；关键路径约 +20–30 分钟，推断）。
+  2. 新作业 `core-tests`，不进 `build` 的 `needs`（不阻塞 release，但 run 结论显示失败）。
+- 参考：上游 concord `ci.yaml` job `test` 是无特权 `cargo test --workspace --locked`（确认，见 02 文档）。
+- 建议：方案 2（不拉长关键路径）；但它影响「同一失败 3 轮不过就停」的计数口径，需用户一并确认。
+
+## Q-E：a377754 的测试夹具曾带本机路径，是否改历史
+
+- 现状（确认）：a377754 加入的 `native/core-ebpf/loader/tests/fixtures/*.o` 含构建机绝对路径（构建沙箱里的 cargo registry、
+  rustup 工具链与检出目录的路径字符串）。之后 0b09b4f「scrub build-host paths from the fixture objects」
+  与 b35bbdb「trim build-host paths from the BPF objects」已清理，当前 integrate/ebpf 上 5 个夹具 `strings` 均无此类路径。
+  历史提交里仍在。
+- 可选方案：
+  1. 不改历史（现状；硬规则禁止 force push）。
+  2. 改写历史（filter-repo / rebase 后强推）——与硬规则冲突，只有用户明确允许才可行，且所有分支 / worktree 要重建。
+  3. 不改历史，但在发布前确认 tag / release 产物不含这些对象（它们只在测试里用，推断不进模块 zip）。
+- 参考：硬规则「禁止 force push」「仓库里不许有本机路径/用户名」。
+- 建议：方案 1 + 3：路径只是沙箱目录名、不含用户名（确认）；在 release.yml 打包步骤加一条
+  「zip 内无构建机绝对路径」检查即可，需用户定是否接受历史里残留。
+
+## Q-F：预检文案常量 RUNTIME_FEATURE_PROBE_LINE 是否保留
+
+- 现状（确认）：`native/core-ebpf/config/src/kernel_probe.rs` 约 1666 行，`write_kernel_probe_report` 的一行改写为
+  "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)"；上游
+  `kernel_probe_render.go::writeKernelProbeReport` 写的是 cilium/ebpf 的探测（本移植不用 cilium/ebpf）。
+  `docs/next-gaps/03-b1bcd-wiring-checklist.md` §5 已列为待定。
+- 可选方案：
+  1. 保留改写（如实描述 Rust 实现）。
+  2. 逐字照搬上游（与实现不符，但与 sing-box 输出逐字一致，利于差分测试）。
+  3. 删掉这一行。
+- 参考：移植规则「不许自行改进行为」与「如实」之间的取舍；差分测试比对输出时需把这一行列为已知差异。
+- 建议：方案 1，并在差分测试里把这一行登记为唯一允许的文本差异。
+
+## Q-G：F1-1 用例删除的依据（核心对 listener 失败是否回非 2xx）
+
+- 现状（确认）：MIGRATION.md b3 第 5 步节，`tests/service.rs` 四个 F1-1 用例（热重载后数据面出错的报告）随 ebpf.rs 删除；
+  依据是「listener 在核心重载内重建，拒绝即 `PUT /configs` 错误，走 "apply: controller 500 is REJECTED" 同一路径」。
+  这一前提（核心在 kite-ebpf listener 建立失败时对 `PUT /configs` 回非 2xx）尚未在 CI 或真机上验证（交接六）。
+- 可选方案：
+  1. 先接受删除，B1d 接上真实 listener 后在 release.yml 特权作业 / 真机上验证；不成立就恢复同意图用例。
+  2. 现在就恢复一个同意图用例（假核心模拟「PUT 200 但 listener 失败」），在 concordd 侧补检测。
+- 参考：0002 listener-factory 补丁（核心 listener 构建失败的传播，推断在 `concord-engine` 重载路径）；docs/device-check.md。
+- 建议：方案 1，并把验证项写进 docs/device-check.md 与 CI 特权作业清单；不自行补 concordd 侧检测（那是新行为）。
+
+## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
+
+fix/d2-iface-align 按 sing-tun @561a769 对齐了 O1–O3（先列规则再列路由、无默认表不列路由、"list rules" 文字、
+LinkByIndex 后再按 ByIndex 查一次、executor 读监视器持有的默认接口且出错保留旧值，均确认有单测）。下面三处是
+concord 没有对应物、只能近似的地方，全部标「推断」：
+
+1. 接口查找器没有缓存（推断）。Go `postCheckUpdate` 先 `interfaceFinder.Update()`（monitor_shared.go:96-101，失败打
+   "update interface: " 并 1 秒后重查），`ByIndex` 先查这份缓存、没有再重新加载（sing bind_finder_default.go:100-117）。
+   concord 没有接口查找器，Rust 的 `finder_by_index` 每次现查一份 RTM_GETLINK 列表，也不做 Update 这一步。差别只在
+   两次列表之间接口刚好消失/出现，或加载失败时日志前缀不同（Go "update interface: "，Rust "check interface: find
+   updated interface: <名>: "）。可选：1. 保持；2. 在 DefaultInterfaceMonitor 里补一个查找器缓存和 Update 步骤。建议 1。
+2. 列表只读链路的序号和名字（推断）。Go `control.Interfaces()` 还对每个接口读地址（`InterfaceFromNet` → `Addrs()`），
+   读地址失败会让 ByIndex 整体失败；Rust 不读地址，这种失败不会出现。建议保持，随 1 一起定。
+3. executor 读的是「监听器自己的」监视器（推断）。Go `currentDefaultInterfaceName`（interface_events.go:274-280）读核心
+   `networkManager.InterfaceMonitor()` 持续维护的值，核心没有监视器时返回空串。concord 核心没有监视器，Rust 在
+   StartState 里放一个跟监听器同寿命、不起定时器的 `DefaultInterfaceMonitor`，每次读之前先做一次 `postCheckUpdate`
+   再读它持有的值：新默认覆盖、ErrNoRoute 清空、出错保留上一次的值并打 "check interface: " 错误日志（原来是 debug 级
+   "eBPF default interface lookup:"、出错返回空串）。第一次检查就出错时仍是空串（与 Go 核心监视器刚启动时一致，推断）。
+   可选：1. 保持；2. 改为只读 TC 监视器（但启动探测时它还没起，等于永远空串）；3. 恢复每次现查、出错空串。建议 1。
+
+## Q-H（本轮新增）：ebpfdiag 报告读取与 Go json/v2 的取舍
+
+- 现状（确认，docs/migration-merge 分支）：concordd `ebpfdiag` 改用 core-ebpf-config `parse_probe_report`；差分测试（NetProxy
+  dfa0788 diagnostic.go，Go 1.26 `GOEXPERIMENT=jsonv2`，仓库外）发现 core-ebpf-config 原实现与 Go 在 null、负数计数、数组冒充
+  对象、超出 i64 的数上不一致，已按 Go 修正并加单测；旧 concordd 自带解析对类型错误宽松（`"ipv6":"yes"` 当 false 等），
+  现与 Go 一样报解析失败（MIGRATION.md 登记）。
+- 待定：`--json`（面板 `?a=ebpf_diag&raw=1`）仍输出 concordd 重新压缩后的 JSON，而 NetProxy host/ebpf.go:43 原样输出核心
+  stdout；解析失败时 NetProxy 在 `data.content` 里给原文（raw）或提示文案，concordd 只回错误信息。
+- 可选方案：1. 保持 concordd 现状；2. 改成与 NetProxy 一致（原样输出 / 失败时附原文）。
+- 建议：方案 1 保持（面板已按现状写，改动属 b4 面板迁移范围）；若要对齐 NetProxy，随 b4 一起做并补用例。
+
+## Q-I（第四轮新增）：bypass-rule-set 引用的 provider 在运行期消失时怎么办（P7 运行期半边）
+
+- 现状（确认，test/port-verify-3 起的 config/src/policy_update.rs）：配置期与 Go 一致，不存在的 provider 报
+  `parse <scope>.bypass-rule-set: rule-provider not found: <名>`（config/src/inbound.rs:167）。运行期若 provider 在
+  `PolicyUpdater` 存活期间不见了，`RuleSetSource::destination_prefixes` 返回 `None`，按空集编译，且只在启动那一轮打
+  `no destination IP CIDR rules found in rule-provider` 警告，之后静默。
+- Go：sing-box 重载会重建整个 box，explicit 规则集在构造时解析成 `adapter.RuleSet`，运行期不会「不见」（确认，读
+  inbound_policy.go）。concord 的核心重载是否会先换 ext 的 spec / 重建 updater，本轮未查到底（推断：`Reloaded` 只触发
+  `on_route_rule_status_changed`，不重建 updater）。
+- 可选方案：
+  1. 保持（按空集继续，静默）。
+  2. 运行期 `None` 也打一条（限流的）警告，提示 provider 已不存在。
+  3. ext 在核心重载后重新校验 `bypass-rule-set`，不存在就按配置错误处理（与配置期一致）。
+- 参考：docs/port-review-policy-update.md P7 与「决定（第四轮）」；docs/ebpf-config.md §7。
+- 建议：先查清 concord 重载路径（b.1/b.2 接线时）；若重载确实可能删掉 provider 而不重建 updater，倾向方案 3
+  （最接近 Go「配置期报错」的语义）。不自行实现。
+
+## Q-J（第四轮新增）：默认路由 dump 里畸形 netlink 消息的处理（D6）
+
+- 现状（确认，probe/src/default_iface.rs::parse_route_entry、probe/src/netlink.rs::attributes）：属性头长度不对时
+  `attributes` 截断（前面已解析的属性照用）；`RTA_TABLE` / `RTA_OIF` 值不足 4 字节时这条路由返回 `None`，被静默跳过。
+- Go（确认，sagernet/netlink @b006b90 route_linux.go）：属性头长度不对 → `ParseRouteAttr` 返回 `EINVAL`
+  （nl/nl_linux.go:914-918）→ `deserializeRoute` 出错 → 整个 `RouteListFiltered` 报错（:1071-1074）→ sing-tun 打
+  「check interface」并 1 秒后重查、保留旧默认接口；`RTA_OIF` 值过短 → `attr.Value[0:4]` 越界 **panic**（:1157）。
+- 可选方案：
+  1. 保持现状。
+  2. 属性头畸形照 Go 改成整张表报错（走现有的「lookup error → 1 秒重查 + 保留旧接口」路径）；值过短（Go panic）
+     保留跳过，登记成决定（同 port-review-b1b-ext-2.md N4）。
+- 参考：docs/port-review-policy-update.md D6 与「决定（第四轮）」；b1b 的 N1–N3（`is_network_update` 按 Go 解析规则改）。
+- 建议：方案 2，与 N1–N3 同一口径、同一批做并补 proptest；内核不会发这类消息（推断），优先级低。
+
+---
+
+## NetProxy 对齐决定（用户 2026-12-30 定案后逐项实现）
+
+### U6：UDP NAT 会话缓存的时钟（docs/port-review-udp-nat.md U6）
+
+- 决定：`udp-nat/src/lru.rs` 改用 freelru 的毫秒时钟：`Instant` 先按进程内原点换成整毫秒（向下取整，加
+  `CLOCK_OFFSET_MS` 保证真实时间不为 0），`expire = now + lifetime.Milliseconds()`（截断），0 = 永不过期，
+  过期判断 `expire != 0 && expire <= now`；`peek_with_lifetime` 交出原始毫秒值（同 `time.UnixMilli(expire)`）。
+  亚毫秒的非零 lifetime 立即过期；1.9 ms 按 1 ms 算；当前时间也先截断再加。
+- 参考：sagernet/sing @36ef201 `contrab/freelru/lru.go`:382-398（`now`/`expire`/`expireAt`）、:438（`findKey`
+  过期判断）、:718-728（`PeekWithLifetime`）、:745（`updateLifetime` 用 `expire(lifetime)`）。与 ck-goref 的
+  reF1nd/sing @b6594e4 该文件逐字相同（确认，diff 为空）。
+- 理由：用户定案要求行为一致；原 Rust 用纳秒 `Instant`，亚毫秒与截断边界与 Go 不同（确认，读码）。唯一保留的差别：
+  Go 用墙钟毫秒，这里用单调时钟按原点换算，截断的相位不同（同样是整毫秒边界，推断不可观察）。
+- 单测：`lru.rs` `u6_clock_is_whole_milliseconds`、`u6_sub_millisecond_lifetime_expires_at_once`、
+  `u6_now_is_truncated_before_adding_the_lifetime`；原有用例改为比较毫秒值；`tests/goref_lru.rs` 差分改比原始毫秒值。
+
+
+### U7：timeout 被关掉的会话在 cleanup 里的处理（docs/port-review-udp-nat.md U7）
+
+- 决定：照 NetProxy。`cleanup_entry` 不再把「永不过期」（freelru `expire == 0`）当成直接返回；`PeekWithLifetime`
+  交出的是 `time.UnixMilli(0)`（1970，不是零值 `time.Time`），所以条目以「已到期」的 deadline 重新入队，cleanup
+  循环每一轮都会再弹出、再入队，直到会话关闭（健康检查失败被移除）、重新设了非零 timeout 或服务关闭。Rust 里 1970
+  对应 `lru::instant_at(0)`（时钟原点，早于服务设的所有 deadline，同样立即到期）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat_cleanup.go`:158-180（`popDue` 内层循环 + `cleanupEntry` 的
+  `lifetime.IsZero()`）、`udp_nat.go`:839-856（`SetTimeout(0)` 只 `cleanup.remove`）；sagernet/sing @36ef201
+  `contrab/freelru/lru.go`:718-728（`time.UnixMilli(expire)`）。
+- 理由：用户定案要求行为一致。这是 Go 的空转缺陷（CPU 忙等，非 panic），只在「cleanup 已弹出条目、尚未拿到
+  cacheAccess 时 `SetTimeout(0)` 插进来」的竞态里出现（推断，未在真机复现）；NetProxy 下 `SetTimeout` 只由 sing
+  `canceler`（common/canceler/packet.go:30）以路由给的 UDP 超时调用，正常不为 0，所以实际几乎不可达（推断）。
+- 单测：`service_tests.rs` `u7_cleanup_requeues_a_disabled_timeout_already_due`（直接驱动 `cleanup_pop_due` /
+  `cleanup_entry` 复现竞态顺序：重新入队且已到期、连续多轮都入队、关闭后移除且不再入队）。
+
+### U8：UDP NAT 队列的包成本（docs/port-review-udp-nat.md U8）
+
+- 决定：`UdpNatPacket::memory_cost` = 缓冲容量 + `GO_PACKET_OVERHEAD`（112 = `unsafe.Sizeof(udpNATPacket{})` 56 +
+  `unsafe.Sizeof(buf.Buffer{})` 56，64 位）；`new_packet` 复制路径按 sing `buf.NewSize(n)` 的池档位分配容量
+  （0 → 0；1–64 → 64；≤64 KiB → 2 的幂；≤72 KiB → 73728；更大按实际）。调用方交来的 `Vec`（`new_packet_buffer*`）
+  照旧按其容量计（对应 Go 调用方自带的 `*buf.Buffer`）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat.go`:271（`readWaitOptions.NewBufferSize(dataLen)`）、
+  :409-420（`udpNATPacket` / `memoryCost`）；sagernet/sing @36ef201 `common/buf/buffer.go`:40-56、`alloc.go`:40-80。
+  数值用 Go 1.26 对这两个版本实跑确认（0→112、1→176、1500→2160、2049→4208、65537→73840、100000→100112 等，确认）。
+- 理由：用户定案要求行为一致；原 Rust 少计 `buf.Buffer` 头、不按池档位取整，同样 212992 B 会话上限下能多排小包
+  （确认，读码）。现在 100 个 4096 B 包与 Go 一样收 50 个（4208 × 50）。没有 `readWaitOptions` 的头/尾预留（concord
+  没有该接口，推断默认 0 与 NetProxy 常见路径一致）。
+- 单测：`service_tests.rs` `u8_copied_packet_cost_matches_go`（16 个尺寸逐一对 Go 输出）、
+  `u8_session_queue_admits_go_packet_count`。
+
+### RS-E：回复 socket 池容量错误可按类型区分（docs/port-review-udp-nat-2.md RS-E）
+
+- 决定：`reply_socket_pool.rs` 新增错误类型 `UdpReplySocketCapacity`（文本仍是 "deadline pool is at capacity"），
+  `get` 满时返回 `io::Error::other(UdpReplySocketCapacity)`；`is_reply_socket_capacity(&io::Error)` 对应 Go 的
+  `errors.Is(err, errUDPReplySocketCapacity)`。关闭仍是 `NotConnected`（Go `net.ErrClosed`），创建失败原样返回。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_reply_socket_pool.go`:27（`errUDPReplySocketCapacity =
+  ebpfRuntime.ErrDeadlinePoolCapacity`）、:88-93；调用方 `tc_connection.go`:239、308、324 按它分流；
+  CHIZI-0618/sing-ebpf @57b271b `runtime/deadline_pool.go`:15。
+- 理由：NetProxy 的 TC 回复路径靠哨兵错误区分「池满」与 socket 错误（确认，读码），B1c/B1d 接线时需要同样的判断；
+  只有文本无法可靠区分（同文本的创建错误会被误认）。
+- 单测：`reply_socket_pool.rs` `test_udp_reply_socket_pool_preserves_capacity_policy` 加 `is_reply_socket_capacity`
+  断言；新增 `rs_e_capacity_error_is_distinguishable`（同文本创建错误不算、池满算、关闭不算）。
+
+### C9：IPv4 映射 IPv6 重定向地址的 PKTINFO（docs/port-review-udp-nat-2.md C9）
+
+- 决定：保持现状（38ac43d 已按 Go：映射地址不带 `IPV6_PKTINFO`，回复源地址交给内核）。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:474-479 `sourcePacketInfo`（与 8fcc403 相同，确认）；
+  golang.org/x/net `ipv6/control.go` `Marshal` 只在 `Src.To4()==nil` 时写 PKTINFO。
+- 理由：已与 NetProxy 一致；差分 512 例一致（port-review-udp-nat-2.md，确认）。
+- 单测：已有 `client_state_parity_tests.rs` C9 段与 `client_state.rs::source_packet_info` 相关用例。
+
+### C13：cgroup 回复别名覆盖 TC 绑定时不释放旧返回路由（docs/port-review-udp-nat-2.md C13）
+
+- 决定：保持照搬（不补 Release），与 NetProxy 一样把引用留给内核侧清扫。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:152-172 `setCgroupReplyBinding`（`bindings.set` 直接覆盖，
+  旧 `returnRoute` 不 Release，确认读码）。
+- 理由：用户定案要求行为一致；补 Release 即偏离。
+- 单测：已有 `client_state_parity_tests.rs` C13 段（`c13`）。
+
+### 其余旧待定项（Q-A–Q-I、Q-J）的决定（本轮登记，实现状态逐条写明）
+
+- Q-A（r9 iptables 清理位置）— 决定：照 NetProxy 的做法，安装器不自己操作 iptables，而是先让旧版本自己的程序停服
+  （NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running` 调 `$LIVE_DIR/bin/netproxyd stop`，
+  :113-121 再按原状态恢复），清理由旧程序自己的停止路径完成。**未实现**（推断：需改 `customize.sh` 调 r9 的
+  `concordd service stop` 并核实 r9 的停止路径会跑 `rules.rs::aux_down`，且与现有「接管运行中核心」的升级流程冲突），
+  现有 Shell 清理块保留到实现为止。
+- Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
+  默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
+- Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—
+  NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1。不改代码。
+- Q-F（预检文案）— 决定：逐字照搬 NetProxy：`Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool,
+  or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。理由：用户定案「行为必须一样」，
+  文本报告与 NetProxy 逐字一致后差分测试无需登记例外。**已实现**：`config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE`，
+  单测 `runtime_feature_probe_line_matches_netproxy`（第 3 行逐字比对）与 `write_kernel_probe_report_text`（对应 kernel_probe_test.go:152）。
+- Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
+  `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
+- Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
+  （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
+  规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除，**未实现**（队列另项）。
+- Q-J（默认路由 dump 畸形消息）— 决定：照 sagernet/netlink @b006b90：属性头 `Len < 4` 或 `> 剩余长度` → 整张表 EINVAL
+  （`nl/nl_linux.go`:914-918 → `route_linux.go`:1117-1122）→ 走「check interface」+ 1 秒重查、保留旧接口；
+  最后一个属性未按 4 对齐且越过消息尾（`b = b[alen:]` 越界）与 `RTA_OIF`/`RTA_TABLE` 值不足 4 字节时，Go 的 `Value[0:4]`
+  按容量读到同一数据报里后续的字节（容量到数据报尾，`nl_linux.go`:808-810 `rb2 := make([]byte, nr)`），只有数据报尾
+  不足 4 字节才 panic（进程崩溃）。**未实现**（推断内核不发这类消息；实现需把数据报上下文带进 `parse_route_entry`，
+  与 b1b 正在改的 `probe/src/netlink.rs` 同文件，留待与 N1–N3 同批）。

@@ -1,15 +1,13 @@
-import { useEffect, useState } from 'preact/hooks';
-import { type ExitIp, type WifiDirectStatus, getJson, post } from '../api';
-import { setMode } from '../clash';
+import { useState } from 'preact/hooks';
+import { type WifiPolicyStatus, post } from '../api';
+import { setCoreMode as setMode } from '../api';
 import {
   orderedGroups,
   profilesErr,
   refreshMode,
   refreshProfiles,
   refreshStatus,
-  selectionKey,
   setCoreModeLocal,
-  useCoreKey,
   useLive,
   useMode,
   useProfiles,
@@ -24,69 +22,14 @@ import { GroupIcon } from '../ui/groupicon';
 import { Card, Chip, IconButton, InfoHeader, Page, Progress, Segmented, Spinner } from '../ui/kit';
 
 // ---------------------------------------------------------------- status (FlClash's current outbound card)
-// The exit address is looked up by the daemon THROUGH the core (a=exitip: concordd sends a plain
-// HTTP request to an IP service via the core's loopback probe listener), so it is what the core's
-// rules and the selected nodes give, whether or not the browser itself is proxied. It is looked up
-// again whenever the core, its profile, the mode or any group's selected node changes, and every
-// 5 minutes while the page is open. A failure shows its reason instead of a dash.
-interface IpState {
-  key: string;
-  at: number;
-  info: ExitIp | null;
-  error: string;
-}
-let ipState: IpState = { key: '', at: 0, info: null, error: '' };
-let ipFlight: { key: string; p: Promise<IpState> } | null = null;
-
-function lookupIp(key: string, force = false): Promise<IpState> {
-  if (!force && ipState.key === key && Date.now() - ipState.at < 300000) return Promise.resolve(ipState);
-  if (ipFlight && ipFlight.key === key && !force) return ipFlight.p;
-  const p = getJson<ExitIp>('exitip')
-    // running:false: the core stopped / restarted as we asked; the next status poll changes the key
-    .then((j) => ({ key, at: j?.running === false ? 0 : Date.now(), info: j?.ip ? j : null, error: j?.ip || j?.running === false ? '' : '出口查询没有返回地址' }))
-    .catch((e) => ({ key, at: Date.now(), info: null, error: e instanceof Error ? e.message : String(e) }))
-    .then((r) => {
-      if (ipFlight?.p === p) ipFlight = null;
-      ipState = r;
-      return r;
-    });
-  ipFlight = { key, p };
-  return p;
-}
-
-function useExitIp(running: boolean): { info: ExitIp | null; error: string; loading: boolean; retry: () => void } {
-  const core = useCoreKey();
-  const { proxies } = useProxies();
-  const { mode } = useMode();
-  const key = running ? `${core}|${mode}|${selectionKey(proxies)}` : '';
-  const [st, setSt] = useState<IpState>(ipState);
-  const [loading, setLoading] = useState(false);
-  const go = (force = false) => {
-    if (!key) return;
-    let live = true;
-    setLoading(true);
-    lookupIp(key, force).then((r) => {
-      if (!live) return;
-      setSt(r);
-      setLoading(false);
-    });
-    return () => {
-      live = false;
-    };
-  };
-  useEffect(() => {
-    if (!key) return;
-    // a selection that changed a moment ago: give the core a breath before asking
-    const t = setTimeout(() => go(), 300);
-    const iv = setInterval(() => document.visibilityState === 'visible' && go(), 300000);
-    return () => {
-      clearTimeout(t);
-      clearInterval(iv);
-    };
-  }, [key]);
-  if (!running) return { info: null, error: '', loading: false, retry: () => {} };
-  const fresh = st.key === key;
-  return { info: fresh ? st.info : null, error: fresh ? st.error : '', loading: loading || !fresh, retry: () => go(true) };
+// No exit address: concordd's exit lookup through the core (a=exitip) was deleted in b3 (NetProxy has
+// none, MIGRATION.md); the card shows the core state, the saved DNS modes and the profile.
+const DNS_NAMES: Record<string, string> = { hijack: '劫持', respect_policy: '遵循策略', off: '关闭' };
+/** status.dnsMode as one line: 本机 / 共享 saved EBPF_*_DNS_MODE ('—' when the module does not say). */
+export function dnsModeText(d: { local: string; shared: string } | undefined): string {
+  if (!d) return '—';
+  const n = (v: string) => DNS_NAMES[v] || v || '—';
+  return `本机 ${n(d.local)} · 共享 ${n(d.shared)}`;
 }
 
 /** A soft 8-lobed cookie, the shape FlClash's start button takes while running. */
@@ -110,9 +53,6 @@ function StatusCard() {
   const pending = usePending();
   const running = !!st?.running;
   const [opErr, setOpErr] = useState('');
-  const exit = useExitIp(running);
-  const ip = exit.info;
-  const org = ip?.org ? ip.org.replace(/^AS\d+\s+/, '') : '';
   const failed = !running && !!st?.lastError;
   const coreBusy = pending.some((p) => CORE_OPS.includes(p));
   const toggle = async () => {
@@ -154,19 +94,12 @@ function StatusCard() {
       <div class="status-body">
         <div class="status-info">
           <div class="status-ip">
-            <span class="status-flag" title={ip?.country || ''}>{ip?.countryCode || <Icon name="globe" size={22} />}</span>
-            <span class="status-big">{!running ? 'Concord' : ip?.ip || (exit.loading ? '查询中…' : exit.error ? '查询失败' : '—')}</span>
+            <span class="status-flag">
+              <Icon name="globe" size={22} />
+            </span>
+            <span class="status-big">Concord</span>
           </div>
-          {running && exit.error && !exit.loading && (
-            <div class="op-error status-ip-error" role="alert">
-              <span>{exit.error}</span>
-              <button class="op-retry" onClick={exit.retry}>
-                重试
-              </button>
-            </div>
-          )}
           <div class="status-chips">
-            {(ip?.city || ip?.country) && <Chip>{ip?.city || ip?.country}</Chip>}
             <Chip tone={running ? 'success' : 'plain'}>eBPF</Chip>
           </div>
         </div>
@@ -198,8 +131,8 @@ function StatusCard() {
           <div class="meta-value">{st?.currentName || '—'}</div>
         </div>
         <div style={{ minWidth: 0 }}>
-          <div class="meta-label">组织</div>
-          <div class="meta-value" title={ip?.via ? `经 ${ip.via} 查询（${ip.source || ''}）` : ''}>{!running ? '—' : org || (exit.loading ? '查询中…' : exit.error ? '查询失败' : '—')}</div>
+          <div class="meta-label">DNS</div>
+          <div class="meta-value">{dnsModeText(st?.dnsMode)}</div>
         </div>
       </div>
     </Card>
@@ -266,25 +199,23 @@ function SpeedCard() {
 }
 
 // ---------------------------------------------------------------- outbound mode
-const MODE_NAMES: Record<string, string> = { rule: '规则', global: '全局', direct: '直连' };
+export const MODE_NAMES: Record<string, string> = { rule: '规则', global: '全局', direct: '直连' };
 
-/** Where the mode came from, when Wi-Fi auto direct (status wifiDirect) set or paused it; '' else. */
-export function modeSource(mode: string, w: WifiDirectStatus | null | undefined): string {
-  if (!w) return '';
-  const on = w.ssid ? `Wi-Fi「${w.ssid}」` : '当前 Wi-Fi';
-  if (w.active && mode === 'direct') {
-    const back = w.prevMode || 'rule';
-    return `由 Wi-Fi 自动直连切换：${on}在名单里，离开后恢复「${MODE_NAMES[back] || back}」。在这里手动切换后，离开这个 Wi-Fi 前不再自动切换。`;
-  }
-  if (w.manual) return `已手动选择，Wi-Fi 自动直连在离开${on}前暂停。`;
-  return '';
+/** Where the mode came from, when the Wi-Fi policy (optional status wifiPolicy) switched it to
+ * direct; '' when concordd does not report it or the policy is not acting. */
+export function modeSource(mode: string, w: WifiPolicyStatus | null | undefined): string {
+  if (!w || !w.enabled || !w.active || mode !== 'direct') return '';
+  const on = w.wifi === false ? '当前非 Wi-Fi 网络' : w.ssid ? `Wi-Fi「${w.ssid}」` : '当前 Wi-Fi';
+  const back = w.defaultMode || '';
+  const tail = back ? `，离开后恢复「${MODE_NAMES[back] || back}」` : '';
+  return `由 Wi-Fi 自动切换设为直连：${on}${tail}。`;
 }
 
 function ModeCard() {
   const running = useRunning();
   const { mode: cur, error } = useMode();
   const mode = cur || 'rule';
-  const note = modeSource(mode, useStore((s) => s.status?.wifiDirect));
+  const note = modeSource(mode, useStore((s) => s.status?.wifiPolicy));
   const change = async (m: string) => {
     const prev = mode;
     setCoreModeLocal(m);
@@ -462,14 +393,13 @@ function ErrorCard() {
   const st = useStore((s) => s.status);
   const se = useStore((s) => s.statusError);
   const msg = se || st?.lastError || '';
-  const ign = st?.ebpfIgnored || '';
-  if (!msg && !ign) return null;
+  if (!msg) return null;
   return (
     <Card class="error-card span4">
-      <InfoHeader icon="info" title={se ? '无法连接模块' : msg ? '上次错误' : '部分设置未生效'}>
+      <InfoHeader icon="info" title={se ? '无法连接模块' : '上次错误'}>
         <IconButton icon="chevronRight" label="诊断" onClick={() => go('tools', 'diag')} />
       </InfoHeader>
-      <div class="error-text">{msg || ign.split('\n').join('；')}</div>
+      <div class="error-text">{msg}</div>
     </Card>
   );
 }

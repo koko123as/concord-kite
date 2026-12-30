@@ -79,7 +79,7 @@ shared 接口 `wlan2`）。`WIFI_*` 照 `src/defaults/netproxy.json` 的 `wifi` 
 | 新键 | 类型 | flags | 默认 | 投影 |
 |---|---|---|---|---|
 | EBPF_NETWORK | networks（`tcp` / `udp`，空格分隔；空 = 两者） | - | "tcp udp" | `network`（android.json 显式 `["tcp","udp"]`；空时不写） |
-| EBPF_UDP_TIMEOUT | int:5:4294967295:秒 | - | 300 | `udp-timeout` |
+| EBPF_UDP_TIMEOUT | int:5:4294967295:秒:0 | - | 300 | `udp-timeout` |
 | EBPF_UDP_FRAGMENT | bool | edit,regen | 0 | `udp-fragment`（1 时写 true） |
 | EBPF_FAKEIP_ICMP | enum:off/reply | edit,regen | "off" | `fakeip-icmp` |
 | EBPF_LOCAL_ENABLED | bool | edit,regen | 1 | `local.enabled`（0 时 local 只写 `enabled: false`） |

@@ -146,9 +146,12 @@ pub fn android_default_table(rules: &[RuleEntry]) -> Option<u32> {
 }
 
 /// monitor_android.go: the first route of the default table (`routes[0].LinkIndex`; RouteListFiltered
-/// drops cloned routes and those of other tables).
+/// drops cloned routes and those of other tables). `None` is "no route in default table"
+/// (`ErrNoRoute`). A first route without an output interface gives `Some(0)`: like Go's
+/// `LinkByIndex(0)` (monitor_android.go:48-51) the name lookup then fails, so the monitor logs
+/// "check interface", re-checks a second later and keeps the previous default (review D2).
 pub fn android_default_link(routes: &[RouteEntry], table: u32) -> Option<u32> {
-    routes.iter().filter(|r| !r.cloned && r.table == table).map(|r| r.link_index).next().filter(|&i| i != 0)
+    routes.iter().filter(|r| !r.cloned && r.table == table).map(|r| r.link_index).next()
 }
 
 /// monitor_linux_default.go::checkDefaultRoute: the first unicast destination-less route of the main
@@ -221,40 +224,125 @@ pub fn route_list() -> Result<Vec<RouteEntry>, NlError> {
     Ok(out)
 }
 
-/// netlink `LinkByIndex(index).Attrs().Name`.
-pub fn link_name(index: u32) -> Result<String, NlError> {
+/// netlink `LinkByIndex(index)`: the link's (index, name) from the RTM_NEWLINK reply.
+pub fn link_by_index(index: u32) -> Result<(u32, String), NlError> {
     let mut fixed = [0u8; IFINFOMSG_LEN];
     fixed[4..8].copy_from_slice(&(index as i32).to_ne_bytes());
     let messages = request_messages(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[])?;
     messages
         .iter()
         .filter(|(t, _)| *t == RTM_NEWLINK)
-        .find_map(|(_, p)| {
-            attributes(p, IFINFOMSG_LEN).into_iter().find(|(t, _)| *t == IFLA_IFNAME).map(|(_, d)| {
-                let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
-                String::from_utf8_lossy(&d[..end]).into_owned()
-            })
-        })
+        .find_map(|(_, p)| parse_link_name(p))
         .ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
 }
 
-/// The default interface's index: sing-tun's `checkUpdate` for Android or `checkDefaultRoute`.
-/// `Ok(None)` is `ErrNoRoute` (no default network right now).
-pub fn default_interface_index(android: bool) -> Result<Option<u32>, NlError> {
-    let routes = route_list()?;
-    if android {
-        let Some(table) = android_default_table(&rule_list()?) else { return Ok(None) };
-        Ok(android_default_link(&routes, table))
+/// netlink `LinkByIndex(index).Attrs().Name`.
+pub fn link_name(index: u32) -> Result<String, NlError> {
+    link_by_index(index).map(|(_, name)| name)
+}
+
+/// The (ifi_index, IFLA_IFNAME) of one RTM_NEWLINK payload.
+fn parse_link_name(payload: &[u8]) -> Option<(u32, String)> {
+    let index = i32::from_ne_bytes(payload.get(4..8)?.try_into().ok()?) as u32;
+    attributes(payload, IFINFOMSG_LEN).into_iter().find(|(t, _)| *t == IFLA_IFNAME).map(|(_, d)| {
+        let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
+        (index, String::from_utf8_lossy(&d[..end]).into_owned())
+    })
+}
+
+/// sing `control.Interfaces()` on Linux (`net.Interfaces`, an RTM_GETLINK dump): each link's
+/// (index, name). Addresses are not read (Go's `InterfaceFromNet` also dumps them; inferred
+/// difference: only an address-dump failure would differ, docs/open-questions.md Q-D2).
+pub fn interface_list() -> Result<Vec<(u32, String)>, NlError> {
+    let fixed = [0u8; IFINFOMSG_LEN];
+    Ok(dump(RTM_GETLINK, RTM_NEWLINK, &fixed)?.iter().filter_map(|p| parse_link_name(p)).collect())
+}
+
+/// sing `control.DefaultInterfaceFinder.lookup` (bind_finder_default.go:100-117) for `ByIndex`
+/// (:96), over a freshly `load`ed list: concord keeps no finder cache, so the cached pass (:101-105)
+/// and `postCheckUpdate`'s `interfaceFinder.Update()` (monitor_shared.go:96-101) have nothing to
+/// read (inferred, docs/open-questions.md Q-D2). A load error is returned as is (:106-109); no
+/// match is the `net.OpError` text of :116.
+pub fn finder_by_index(
+    index: u32,
+    load: impl FnOnce() -> Result<Vec<(u32, String)>, String>,
+) -> Result<(u32, String), String> {
+    load()?.into_iter().find(|(i, _)| *i == index).ok_or_else(|| "route ip+net : no such network interface".to_string())
+}
+
+/// The netlink calls of one default-interface check, in the order sing-tun makes them.
+pub trait DefaultRouteSource {
+    /// `netlink.RuleList(FAMILY_ALL)`.
+    fn rule_list(&mut self) -> Result<Vec<RuleEntry>, NlError>;
+    /// `netlink.RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)` (the table is filtered by
+    /// the selection functions).
+    fn route_list(&mut self) -> Result<Vec<RouteEntry>, NlError>;
+    /// `netlink.LinkByIndex(index)`: (Attrs().Index, Attrs().Name).
+    fn link_by_index(&mut self, index: u32) -> Result<(u32, String), NlError>;
+    /// `m.interfaceFinder.ByIndex(index)`: the interface the monitor stores.
+    fn interface_by_index(&mut self, index: u32) -> Result<(u32, String), String>;
+}
+
+/// One default-interface check: sing-tun `monitor_android.go::checkUpdate` (Android) or
+/// `monitor_linux_default.go::checkDefaultRoute`, up to the interface the monitor stores.
+/// `Ok(None)` is `ErrNoRoute`; an `Err` carries Go's `E.Cause` text and makes `postCheckUpdate`
+/// log "check interface: " and re-check a second later, keeping the previous default
+/// (monitor_shared.go:109-111).
+///
+/// Android: rules are listed first (:9-12, "list rules"); without a default table the routes are
+/// not listed (:35-37); then the table's routes (:39-42, "list routes"), an empty table being
+/// `ErrNoRoute` (:44-45), `LinkByIndex(routes[0].LinkIndex)` (:48-52, "find link by index") and
+/// `ByIndex(link.Attrs().Index)` (:54-57, "find updated interface: <name>").
+pub fn check_default_interface(
+    android: bool,
+    src: &mut dyn DefaultRouteSource,
+) -> Result<Option<(u32, String)>, String> {
+    let index = if android {
+        let rules = src.rule_list().map_err(|e| format!("list rules: {}", e.message))?;
+        let Some(table) = android_default_table(&rules) else { return Ok(None) };
+        let routes = src.route_list().map_err(|e| format!("list routes: {}", e.message))?;
+        let Some(index) = android_default_link(&routes, table) else { return Ok(None) };
+        index
     } else {
-        Ok(main_default_link(&routes))
+        // monitor_linux_default.go:19-37
+        let routes = src.route_list().map_err(|e| format!("list routes: {}", e.message))?;
+        let Some(index) = main_default_link(&routes) else { return Ok(None) };
+        index
+    };
+    let (link_index, link_name) = src.link_by_index(index).map_err(|e| format!("find link by index: {}", e.message))?;
+    let interface =
+        src.interface_by_index(link_index).map_err(|e| format!("find updated interface: {link_name}: {e}"))?;
+    Ok(Some(interface))
+}
+
+/// [`DefaultRouteSource`] over this host's rtnetlink.
+pub struct SystemRoutes;
+
+impl DefaultRouteSource for SystemRoutes {
+    fn rule_list(&mut self) -> Result<Vec<RuleEntry>, NlError> {
+        rule_list()
+    }
+    fn route_list(&mut self) -> Result<Vec<RouteEntry>, NlError> {
+        route_list()
+    }
+    fn link_by_index(&mut self, index: u32) -> Result<(u32, String), NlError> {
+        link_by_index(index)
+    }
+    fn interface_by_index(&mut self, index: u32) -> Result<(u32, String), String> {
+        finder_by_index(index, || interface_list().map_err(|e| e.message))
     }
 }
 
-/// The host's default interface name for the listener (`currentDefaultInterfaceName`): empty when
-/// there is no default route, the lookup failed, or it is a delivery pair's host end.
-pub fn default_interface_name() -> Result<String, NlError> {
-    let Some(index) = default_interface_index(is_android())? else { return Ok(String::new()) };
-    Ok(host_default_interface_name(&link_name(index)?).to_string())
+/// The owned monitor's lookup on this host: [`check_default_interface`] over [`SystemRoutes`].
+pub fn system_default_interface(android: bool) -> Result<Option<(u32, String)>, String> {
+    check_default_interface(android, &mut SystemRoutes)
+}
+
+/// The host's default interface name from one check (`hostDefaultInterfaceName`): empty when
+/// there is no default route or it is a delivery pair's host end.
+pub fn default_interface_name() -> Result<String, String> {
+    let Some((_, name)) = system_default_interface(is_android())? else { return Ok(String::new()) };
+    Ok(host_default_interface_name(&name).to_string())
 }
 
 #[cfg(test)]
@@ -341,6 +429,21 @@ mod tests {
         assert_eq!(android_default_link(&routes, 1040), None);
     }
 
+    // sing-tun monitor_android.go:44-51: only an empty table is ErrNoRoute; a first route with
+    // LinkIndex 0 (a multipath route, no RTA_OIF) goes to LinkByIndex(0), which fails, so
+    // monitor_shared.go:102-110 logs "check interface" and re-checks after a second with the old
+    // default kept (review D2). It must not read as "no default interface".
+    #[test]
+    fn android_first_route_without_oif_is_an_error_not_no_route() {
+        let routes = vec![
+            parse_route_entry(&route_payload(1021, 1, false, None, &[(12, 0), (13, 0)])).unwrap(),
+            parse_route_entry(&route_payload(1021, 1, false, Some(13), &[])).unwrap(),
+        ];
+        assert_eq!(android_default_link(&routes, 1021), Some(0));
+        // netlink LinkByIndex(0): the kernel refuses an RTM_GETLINK with neither index nor name
+        assert!(link_name(0).is_err());
+    }
+
     // sing-tun monitor_linux_default.go: only destination-less unicast routes of main count; a
     // multipath route gives its first live next hop.
     #[test]
@@ -370,6 +473,164 @@ mod tests {
         assert!(!is_tc_delivery_interface("wlan0"));
         assert_eq!(host_default_interface_name("sbt0123abcd"), "");
         assert_eq!(host_default_interface_name("rmnet_data1"), "rmnet_data1");
+    }
+
+    fn nl(message: &str) -> NlError {
+        NlError { errno: Some(libc::EINVAL), message: message.into() }
+    }
+
+    /// A scripted [`DefaultRouteSource`] that records the calls in order.
+    #[derive(Default)]
+    struct Fake {
+        rules: Option<Result<Vec<RuleEntry>, NlError>>,
+        routes: Option<Result<Vec<RouteEntry>, NlError>>,
+        links: Vec<(u32, String)>,
+        interfaces: Vec<(u32, String)>,
+        load_error: Option<String>,
+        calls: Vec<String>,
+    }
+
+    impl DefaultRouteSource for Fake {
+        fn rule_list(&mut self) -> Result<Vec<RuleEntry>, NlError> {
+            self.calls.push("rules".into());
+            self.rules.clone().unwrap_or(Ok(vec![]))
+        }
+        fn route_list(&mut self) -> Result<Vec<RouteEntry>, NlError> {
+            self.calls.push("routes".into());
+            self.routes.clone().unwrap_or(Ok(vec![]))
+        }
+        fn link_by_index(&mut self, index: u32) -> Result<(u32, String), NlError> {
+            self.calls.push(format!("link {index}"));
+            self.links.iter().find(|(i, _)| *i == index).cloned().ok_or_else(|| nl("invalid argument"))
+        }
+        fn interface_by_index(&mut self, index: u32) -> Result<(u32, String), String> {
+            self.calls.push(format!("finder {index}"));
+            let (interfaces, error) = (self.interfaces.clone(), self.load_error.clone());
+            finder_by_index(index, move || error.map_or(Ok(interfaces), Err))
+        }
+    }
+
+    fn android_rules() -> Vec<RuleEntry> {
+        vec![RuleEntry { table: 1021, fwmask: ANDROID_DEFAULT_MASK, uid_range: false }]
+    }
+
+    fn route(table: u32, oif: u32) -> RouteEntry {
+        RouteEntry { table, route_type: RTN_UNICAST, link_index: oif, ..Default::default() }
+    }
+
+    // monitor_android.go:9-12 then :39: rules are listed before routes; a rule-list failure is
+    // "list rules: <err>" and no route list is made.
+    #[test]
+    fn android_lists_rules_first_and_a_rule_failure_says_list_rules() {
+        let mut f = Fake { rules: Some(Err(nl("operation not permitted"))), ..Default::default() };
+        assert_eq!(check_default_interface(true, &mut f), Err("list rules: operation not permitted".into()));
+        assert_eq!(f.calls, vec!["rules"]);
+
+        let mut f = Fake {
+            rules: Some(Ok(android_rules())),
+            routes: Some(Ok(vec![route(1021, 12)])),
+            links: vec![(12, "wlan0".into())],
+            interfaces: vec![(1, "lo".into()), (12, "wlan0".into())],
+            ..Default::default()
+        };
+        assert_eq!(check_default_interface(true, &mut f), Ok(Some((12, "wlan0".into()))));
+        assert_eq!(f.calls, vec!["rules", "routes", "link 12", "finder 12"]);
+    }
+
+    // monitor_android.go:35-37: without a default table it is ErrNoRoute and the routes are not listed.
+    #[test]
+    fn android_without_default_table_is_no_route_without_listing_routes() {
+        let rules = vec![RuleEntry { table: 1050, fwmask: ANDROID_VPN_MASK, uid_range: true }];
+        let mut f = Fake { rules: Some(Ok(rules)), routes: Some(Err(nl("boom"))), ..Default::default() };
+        assert_eq!(check_default_interface(true, &mut f), Ok(None));
+        assert_eq!(f.calls, vec!["rules"]);
+    }
+
+    // monitor_android.go:39-46: a route-list failure is "list routes: <err>"; an empty default
+    // table is ErrNoRoute ("no route in default table"), with no link lookup.
+    #[test]
+    fn android_route_failure_and_empty_table() {
+        let mut f = Fake {
+            rules: Some(Ok(android_rules())),
+            routes: Some(Err(nl("no buffer space available"))),
+            ..Default::default()
+        };
+        assert_eq!(check_default_interface(true, &mut f), Err("list routes: no buffer space available".into()));
+        assert_eq!(f.calls, vec!["rules", "routes"]);
+        let mut f =
+            Fake { rules: Some(Ok(android_rules())), routes: Some(Ok(vec![route(1030, 9)])), ..Default::default() };
+        assert_eq!(check_default_interface(true, &mut f), Ok(None));
+        assert_eq!(f.calls, vec!["rules", "routes"]);
+    }
+
+    // monitor_android.go:48-52 with review D2: routes[0] without RTA_OIF goes to LinkByIndex(0) and
+    // fails as "find link by index: <err>" (an error, not ErrNoRoute).
+    #[test]
+    fn android_link_lookup_failure_says_find_link_by_index() {
+        let mut f = Fake {
+            rules: Some(Ok(android_rules())),
+            routes: Some(Ok(vec![route(1021, 0), route(1021, 13)])),
+            links: vec![(13, "rmnet_data1".into())],
+            ..Default::default()
+        };
+        assert_eq!(check_default_interface(true, &mut f), Err("find link by index: invalid argument".into()));
+        assert_eq!(f.calls, vec!["rules", "routes", "link 0"]);
+    }
+
+    // monitor_android.go:54-57 / monitor_linux_default.go:44-47: after LinkByIndex the interface is
+    // looked up again with interfaceFinder.ByIndex(link.Attrs().Index); the finder's interface is
+    // what the monitor stores. Not found is the net.OpError text of bind_finder_default.go:116; a
+    // load error is returned unwrapped (:106-109); both under "find updated interface: <link name>".
+    #[test]
+    fn interface_is_looked_up_again_by_index() {
+        let base = || Fake {
+            rules: Some(Ok(android_rules())),
+            routes: Some(Ok(vec![route(1021, 12)])),
+            links: vec![(12, "wlan0".into())],
+            ..Default::default()
+        };
+        let mut f = Fake { interfaces: vec![(12, "wlan1".into())], ..base() };
+        assert_eq!(check_default_interface(true, &mut f), Ok(Some((12, "wlan1".into()))));
+        let mut f = Fake { interfaces: vec![(13, "wlan0".into())], ..base() };
+        assert_eq!(
+            check_default_interface(true, &mut f),
+            Err("find updated interface: wlan0: route ip+net : no such network interface".into())
+        );
+        assert_eq!(f.calls, vec!["rules", "routes", "link 12", "finder 12"]);
+        let mut f = Fake { load_error: Some("netlinkrib: too many open files".into()), ..base() };
+        assert_eq!(
+            check_default_interface(true, &mut f),
+            Err("find updated interface: wlan0: netlinkrib: too many open files".into())
+        );
+    }
+
+    // monitor_linux_default.go:17-47: no rules; routes once ("list routes"); no default route is
+    // ErrNoRoute; then LinkByIndex and ByIndex as on Android.
+    #[test]
+    fn linux_checks_main_table_only() {
+        let mut f = Fake { routes: Some(Err(nl("interrupted system call"))), ..Default::default() };
+        assert_eq!(check_default_interface(false, &mut f), Err("list routes: interrupted system call".into()));
+        assert_eq!(f.calls, vec!["routes"]);
+        let mut f = Fake { routes: Some(Ok(vec![route(255, 3)])), ..Default::default() };
+        assert_eq!(check_default_interface(false, &mut f), Ok(None));
+        assert_eq!(f.calls, vec!["routes"]);
+        let mut f = Fake {
+            routes: Some(Ok(vec![route(RT_TABLE_MAIN, 4)])),
+            links: vec![(4, "eth0".into())],
+            interfaces: vec![(4, "eth0".into())],
+            ..Default::default()
+        };
+        assert_eq!(check_default_interface(false, &mut f), Ok(Some((4, "eth0".into()))));
+        assert_eq!(f.calls, vec!["routes", "link 4", "finder 4"]);
+    }
+
+    // The system finder reads index and name from the RTM_GETLINK dump (net.Interfaces).
+    #[test]
+    fn system_interface_list_has_loopback() {
+        let list = interface_list().unwrap();
+        assert!(list.iter().any(|(_, n)| n == "lo"), "{list:?}");
+        let (index, _) = list.iter().find(|(_, n)| n == "lo").unwrap();
+        assert_eq!(link_by_index(*index).unwrap(), (*index, "lo".to_string()));
     }
 
     // Reads this host's tables; needs only an rtnetlink socket (`--ignored`).

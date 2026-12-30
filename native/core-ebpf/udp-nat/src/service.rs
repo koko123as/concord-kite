@@ -19,8 +19,9 @@
 //!   outside it, as Go calls it outside both.
 //! - `context.Context` cancellation of reads → read deadlines ([`UdpNatConn::set_read_deadline`]
 //!   and the per-call deadline) and close.
-//! - buffers are owned `Vec<u8>`; a packet's queue cost is its retained capacity plus the record
-//!   (`udpNATPacket.memoryCost`, via `core_ebpf_config::udp::packet_memory_cost`).
+//! - buffers are owned `Vec<u8>`; a packet's queue cost is its retained capacity plus Go's record
+//!   and `buf.Buffer` header (`udpNATPacket.memoryCost`, via
+//!   `core_ebpf_config::udp::packet_memory_cost`); copied datagrams get sing's pool-class capacity.
 
 use std::collections::HashMap;
 use std::io;
@@ -37,7 +38,7 @@ use core_ebpf_config::udp::{
 };
 use core_ebpf_config::udp_session::UdpNatCleanupQueue;
 
-use crate::lru::{LifetimeLru, Removed};
+use crate::lru::{instant_at, LifetimeLru, Removed};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -54,11 +55,29 @@ pub struct UdpNatPacket {
     pub destination: SocketAddr,
 }
 
+/// `unsafe.Sizeof(udpNATPacket{})` + `unsafe.Sizeof(buf.Buffer{})` on 64-bit Go (56 + 56; checked
+/// with Go 1.26 against sagernet/sing @36ef201): the per-packet bookkeeping `memoryCost` adds (U8).
+pub const GO_PACKET_OVERHEAD: usize = 112;
+
+/// sing `buf.NewSize(n)` (sagernet/sing @36ef201 `common/buf/buffer.go`:40-56, `alloc.go`:40-80):
+/// the backing array a packet of `n` bytes gets — none for 0, the pool's power-of-two class from
+/// 64 bytes up to 64 KiB, the 72 KiB class up to `MaxPooledBufferSize`, an exact allocation above.
+pub fn sing_buffer_capacity(n: usize) -> usize {
+    const MAX_POOLED: usize = (1 << 16) + (1 << 13);
+    match n {
+        0 => 0,
+        1..=64 => 64,
+        65..=65536 => n.next_power_of_two(),
+        65537..=MAX_POOLED => MAX_POOLED,
+        _ => n,
+    }
+}
+
 impl UdpNatPacket {
-    /// `udpNATPacket.memoryCost`: the retained allocation plus the record (zero-length packets
-    /// still cost their bookkeeping).
+    /// `udpNATPacket.memoryCost` (udp_nat.go:414-420): the retained allocation plus Go's record
+    /// and `buf.Buffer` header (zero-length packets still cost their bookkeeping).
     pub fn memory_cost(&self) -> i64 {
-        packet_memory_cost(0, self.data.capacity(), self.data.capacity(), std::mem::size_of::<Self>())
+        packet_memory_cost(0, self.data.capacity(), self.data.capacity(), GO_PACKET_OVERHEAD)
     }
 }
 
@@ -307,9 +326,12 @@ impl Shared {
     fn cleanup_entry(&self, conn: &Arc<UdpNatConn>) {
         let mut cache = lock(&self.cache);
         let mut removed = Vec::new();
-        let found = cache.peek_with_lifetime(&conn.key, Instant::now(), &mut removed);
+        let found = cache.peek_with_lifetime(&conn.key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.evicted(removed);
-        let Some((current, Some(lifetime))) = found else {
+        // Go also returns on `lifetime.IsZero()`, which `time.UnixMilli(expire)` never is: a session
+        // whose timeout was disabled (expire 0 = 1970) is re-queued already due, and the cleanup
+        // loop keeps re-queuing it until it closes or gets a timeout again (U7, as NetProxy does)
+        let Some((current, expire)) = found else {
             return;
         };
         if !Arc::ptr_eq(&current, conn) {
@@ -321,7 +343,7 @@ impl Shared {
             }
             return;
         }
-        self.cleanup_add_or_update(conn, lifetime);
+        self.cleanup_add_or_update(conn, instant_at(expire));
     }
 
     /// `registerReleaseConnection`
@@ -429,7 +451,8 @@ impl<U, C> UdpNatService<U, C> {
         let Some(conn) = self.connection(key, source, destination, user) else {
             return;
         };
-        let mut data = Vec::with_capacity(slices.iter().map(|s| s.len()).sum());
+        // `readWaitOptions.NewBufferSize(dataLen)` (udp_nat.go:271): a sing pool-class buffer
+        let mut data = Vec::with_capacity(sing_buffer_capacity(slices.iter().map(|s| s.len()).sum()));
         for s in slices {
             data.extend_from_slice(s);
         }
@@ -605,7 +628,7 @@ impl<U, C> UdpNatService<U, C> {
     pub fn peek(&self, key: &UdpSessionKey) -> Option<Arc<UdpNatConn>> {
         let mut cache = lock(&self.shared.cache);
         let mut removed = Vec::new();
-        let v = cache.peek(key, Instant::now(), &mut removed);
+        let v = cache.peek(key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.shared.evicted(removed);
         v
     }
@@ -614,9 +637,9 @@ impl<U, C> UdpNatService<U, C> {
     pub fn peek_lifetime(&self, key: &UdpSessionKey) -> Option<Option<Instant>> {
         let mut cache = lock(&self.shared.cache);
         let mut removed = Vec::new();
-        let v = cache.peek_with_lifetime(key, Instant::now(), &mut removed);
+        let v = cache.peek_with_lifetime(key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.shared.evicted(removed);
-        v.map(|(_, l)| l)
+        v.map(|(_, e)| (e != 0).then(|| instant_at(e)))
     }
 
     /// The earliest cleanup deadline (`cleanup.next`).

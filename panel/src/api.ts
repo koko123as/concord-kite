@@ -54,15 +54,17 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
   switch (a) {
     case 'diag':
       return s(60);
-    case 'ebpf_probe':
+    case 'ebpf_diag':
       return s(15);
+    case 'mode':
+      return s(120 + 15);
     case 'update':
-      return q.op === 'module' || q.op === 'core' ? s(180) : s(30);
+      return q.op === 'module' ? s(180) : s(30);
     case 'profile_add':
       return s(180 + 90);
     case 'profile_update':
       return q.id ? s(180 + 90) : s(300 + 90);
-    case 'geo_update':
+    case 'kitecn_update':
       return s(180);
     case 'core':
       return q.op === 'stop' ? s(45) : s(120 + 15);
@@ -70,10 +72,6 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       return post ? s(120 + 90) : 20000;
     case 'groupicon':
       return s(20);
-    case 'appicon':
-      return 30000;
-    case 'exitip':
-      return 25000;
     default:
       // profile_set / select / delete / yaml / rules / script / options / apply / revisions
       return post ? s(60 + 90) : 20000;
@@ -187,8 +185,6 @@ export interface Status {
   pid: number;
   version: string;
   dataplane: string;
-  dataplaneActive: string;
-  ebpfIgnored: string;
   controllerPort: number;
   current: string;
   currentName: string;
@@ -196,100 +192,52 @@ export interface Status {
   configAt?: number;
   mode: string;
   lastError: string;
-  dnsHijack: string;
+  /** schema 6 EBPF_LOCAL_DNS_MODE / EBPF_SHARED_DNS_MODE as saved (hijack / respect_policy / off;
+   * was dnsHijack, DNS_HIJACK); the profile projects off while the actual mode is direct */
+  dnsMode?: { local: string; shared: string };
   watchdog: string;
   updater: string;
   /** fake IPv6 (IPV6_FAKE) state; added in r8-fix31, absent from older modules */
   fake6?: Fake6Status;
-  /** eBPF CN direct (EBPF_DIRECT_CN) as the last profile generation decided; null before the
-   * first generation, absent from older modules */
-  cnDirect?: CnDirectStatus | null;
-  /** Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list and what the daemon's last pass saw and did;
-   * absent from older modules */
-  wifiDirect?: WifiDirectStatus;
-  /** EBPF_LOCAL_PLANE and, on cgroup, what the running core reported for its socket hooks
-   * (`active`, `off`, `failed: why`; "" when not known); absent from older modules */
+  /** Wi-Fi policy (schema 6 WIFI_POLICY_*): what concordd's last pass saw and did; absent until
+   * concordd reports it (the panel then shows no mode source) */
+  wifiPolicy?: WifiPolicyStatus | null;
+  /** schema 6 EBPF_LOCAL_DATA_PLANE / EBPF_LOCAL_ENABLED and, on cgroup, what the running core
+   * reported for its socket hooks (`active`, `off`, `failed: why`; "" when not known); absent from
+   * older modules */
   localPlane?: LocalPlaneStatus;
 }
+/** status.localPlane (schema 6). Older modules send `setting: 'tc'` (EBPF_LOCAL_PLANE), which the
+ *  5→6 migration renamed to `socket_assign`; read it through {@link localPlaneSetting}. */
 export interface LocalPlaneStatus {
-  setting: 'tc' | 'cgroup' | string;
-  state: string;
+  /** EBPF_LOCAL_DATA_PLANE */
+  setting: 'socket_assign' | 'cgroup' | string;
+  /** EBPF_LOCAL_ENABLED; absent = enabled (schema 6 default 1) */
+  enabled?: boolean;
+  /** what the running core reported for the cgroup socket hooks; concordd does not send it since
+   * b3 (the kernel's view is in a=ebpf_diag), absent = not known */
+  state?: string;
 }
-export interface WifiDirectStatus {
-  /** WIFI_DIRECT_SSIDS is not empty */
-  enabled: boolean;
-  ssids: string[];
-  /** the default network is a Wi-Fi */
-  wifi: boolean;
-  iface: string;
+/** The schema 6 data plane a status localPlane names (legacy `tc` → `socket_assign`). */
+export function localPlaneSetting(lp: LocalPlaneStatus): 'socket_assign' | 'cgroup' | string {
+  return lp.setting === 'tc' ? 'socket_assign' : lp.setting;
+}
+/** status.wifiPolicy: every field optional, the panel shows only what is there. */
+export interface WifiPolicyStatus {
+  /** WIFI_POLICY_ENABLED */
+  enabled?: boolean;
+  /** WIFI_POLICY_MODE */
+  mode?: 'blacklist' | 'whitelist' | string;
+  /** the default uplink is a Wi-Fi */
+  wifi?: boolean;
   /** '' when not on Wi-Fi or the name could not be read */
-  ssid: string;
-  /** nl80211 / cmd / dumpsys */
-  ssidSource: string;
-  matched: boolean;
-  /** the core is in direct because of this */
-  active: boolean;
-  /** someone chose another mode on this Wi-Fi: left alone until it is left */
-  manual: boolean;
-  /** 'auto' | 'user' | '' */
-  modeBy: string;
-  /** the mode put back on leaving */
-  prevMode: string;
+  ssid?: string;
+  /** the actual mode is direct because of the policy */
+  active?: boolean;
+  /** the mode put back when the policy stops applying (the default mode) */
+  defaultMode?: string;
   /** why the name could not be read (Android 10+ hides it without location) */
-  note: string;
-  error: string;
-  checkedAt: number;
-  last: string;
-  lastAt: number;
-}
-/** One line of the eBPF capability diagnosis (a=ebpf_probe, concordd ebpfprobe.rs). */
-export interface EbpfProbeItem {
-  key: string;
-  title: string;
-  ok: boolean;
-  required: boolean;
-  detail: string;
-  /** what to do; empty when ok */
-  advice: string;
-}
-
-/** a=ebpf_probe: `concordd ebpf probe --json` (also run/ebpf.probe.json). */
-export interface EbpfProbe {
-  tc: boolean;
-  lpm_v4: boolean;
-  lpm_v6: boolean;
-  cgroup_sock: boolean;
-  btf: boolean;
-  kernel: string;
-  ok: boolean;
-  /** every missing required capability or conflict, in Chinese */
-  reasons: string[];
-  conclusion: string;
-  warnings: string[];
-  plane: string;
-  items: EbpfProbeItem[];
-}
-
-export interface CnDirectStatus {
-  /** settings.ini EBPF_DIRECT_CN at that generation was not 0 */
-  enabled: boolean;
-  /** EBPF_DIRECT_CN at that generation: 0 off / 1 strict / 2 loose; absent from older modules */
-  mode?: 'off' | 'strict' | 'loose';
-  /** the core's ebpf: section got direct-cn: true (strict: the rule-order gate passed; loose: always) */
-  active: boolean;
-  /** GEOIP,CN,DIRECT comes before every rule that could route a CN address elsewhere */
-  gateOk: boolean;
-  /** why the gate is closed ('' when open), names the rule */
-  reason: string;
-  /** 1-based position of that rule (0 = not one rule) */
-  index: number;
-  rule: string;
-  /** loose mode: rules (and a non-rule profile mode) that no longer apply to CN addresses */
-  warnings?: string[];
-  /** process rules before GEOIP,CN,DIRECT handed to the core by app uid (cnx.rs); absent when none */
-  uidRules?: { index: number; rule: string }[];
-  /** how many uids are excluded from the CN direct networks for them */
-  excludeUids?: number;
+  note?: string;
 }
 export interface Fake6Status {
   enabled: boolean;
@@ -341,8 +289,6 @@ export interface AppEntry {
   p: string;
   u: number;
   s: number;
-  /** the app's label, once its icon was read from the APK */
-  n?: string;
   /** other Android users (work profile, app clones) that have the app */
   us?: number[];
 }
@@ -368,7 +314,6 @@ export interface UpdatePart {
 }
 export interface UpdateCheck {
   module?: UpdatePart;
-  core?: UpdatePart;
   /** the whole check failed (timeout, no answer) */
   error?: string;
   detail?: string;
@@ -383,17 +328,15 @@ export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && /^(ERROR|FAIL)/.test(a.state);
 }
 
-/** a=exitip: the core's exit address, looked up through the core (concordd exitip.rs) */
-export interface ExitIp {
-  ok: boolean;
-  /** false when the core was not running at the time of the request */
-  running?: boolean;
-  error?: string;
-  ip: string;
-  country?: string;
-  countryCode?: string;
-  city?: string;
-  org?: string;
-  source?: string;
-  via?: string;
-}
+// ---------------------------------------------------------------- concordd (contract §11 / §12.3)
+/** Shown with every eBPF diagnosis: `concord tools ebpf status` is a pre-check (contract §11). */
+export const EBPF_PRECHECK_NOTE = '预检通过不等于已接管：这里只检查内核能力与配置，实际接管以核心启动日志与请求记录为准。';
+
+/** a=ebpf_diag: concordd runs `concord tools ebpf status --json` and answers `{ok, text}` with the
+ *  readable report (raw=1 would give the JSON under `report`; api.rs ebpf_diag). */
+export const ebpfDiagnostics = async () => (await getJson<{ text?: string }>('ebpf_diag')).text || '';
+
+/** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
+ *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),
+ *  otherwise PATCHes the core and reads GET /configs back. The panel no longer PATCHes /configs. */
+export const setCoreMode = (mode: string) => post('mode', { mode });

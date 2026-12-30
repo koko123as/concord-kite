@@ -108,16 +108,13 @@ fn daemon() {
     // the "no data plane command" checks below look for a `service rules` / `ebpf` call
     stub_with(t.join("service"), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", "service")]);
     write(&calls, "");
-    // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo
-    // databases in concordd geo): /a is a profile, anything else fails like curl -f with the
-    // address in its message. run/Country.mmdb is there, so the automatic Geo update really
-    // downloads (and fails)
+    // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, kite-cn's
+    // list from KITE_CN_URL in kitecn.rs): /a is a profile, anything else fails like curl -f with
+    // the address in its message (the Geo update is gone, MIGRATION.md b3 geo)
     mkdirs(t.join("js"));
     // (concord-stub role daemon-dl; its settings travel with the copy the profile worker runs)
     stub_with(d.join("bin/curl"), "daemon-dl", &[("STUB_DIR", &ts)]);
-    write(d.join("run/Country.mmdb"), "country v1");
-    // kite-cn (kitecn.rs) downloaded a moment ago: not due in this run, so the updater's profile and
-    // geo jobs below are not queued behind a download of the real list
+    // kite-cn (kitecn.rs) downloaded a moment ago: not due until the updater case below makes it due
     write(d.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n");
     write(d.join("run/kite-cn.stamp"), format!("{}\n", now()));
     let mut m = Dm {
@@ -131,6 +128,7 @@ fn daemon() {
             ("CONCORD_JS_TMP".into(), t.join("js").display().to_string()),
             ("PROFILE_NO_DROP".into(), "1".into()),
             ("CURL_NO_DOH".into(), "1".into()),
+            ("KITE_CN_URL".into(), "https://kitecn.example/geo/geoip/cn.list".into()),
         ],
     };
     struct Stop(PathBuf);
@@ -230,6 +228,9 @@ fn daemon() {
     m.b(&["web", "stop"]);
     sleep(0.3);
     c.check(proc_alive(&p5), "core survives a daemon stop", "core died with the daemon");
+    // nothing is due when the daemon starts again (kite-cn.stamp fresh, no profile url yet): its
+    // startup holds the state lock, and a job due at that moment would meet the busy lock and wait
+    // a minute (updater.rs busy_until), longer than the updater checks below wait
     m.b(&["web", "start"]);
     sleep(0.5);
     c.has(&slog, &format!("watching the running core (pid {p5})"), "restarted daemon adopts the core (pidfd)");
@@ -246,6 +247,8 @@ fn daemon() {
     write(d.join("profiles/pa/url"), "https://sub.example.com/a\n");
     write(d.join("profiles/pa/meta"), "name=A\ninterval=1\nupdated=1000\n");
     write(d.join("profiles/current"), "pa\n");
+    // the panel lock free when the replan comes
+    wait_until(30, || m.no_lock());
     write(&calls, "");
     m.b(&["ctl", "replan"]);
     c.check(
@@ -270,6 +273,8 @@ fn daemon() {
     write(d.join("profiles/pb/url"), "https://sub.example.com/b\n");
     write(d.join("profiles/pb/meta"), "name=B\ninterval=1\nupdated=1000\n");
     write(&calls, "");
+    // kite-cn due too (its stamp a day old): the download fails, the old list stays
+    write(d.join("run/kite-cn.stamp"), "1\n");
     m.b(&["ctl", "replan"]);
     c.check(
         wait_for(&slog, 50, "update failed for B: 下载失败：sub.example.com：服务器返回错误（curl 22：boom <url>）"),
@@ -291,17 +296,27 @@ fn daemon() {
         .find_map(|l| l.strip_prefix("retry_at=").map(|v| v.parse().unwrap_or(0)))
         .unwrap_or(0);
     c.check(r > now(), "updater: retry_at in the future", format!("retry_at {r}"));
-    let n = count(&calls, "profile-dl .*/country-lite.mmdb");
     c.check(
-        n <= 1,
-        format!("updater: failed geo job not repeated ({n} downloads)"),
-        format!("geo downloaded {n} times"),
+        wait_for(&slog, 50, "kite-cn: update failed: kitecn.example：服务器返回错误（curl 22：boom <url>）"),
+        "updater: kite-cn failure logged in-process (host and curl's reason)",
+        format!(
+            "kite-cn failure not logged: {:?}",
+            read(&slog).lines().filter(|l| l.contains("kite-cn")).collect::<Vec<_>>()
+        ),
     );
-    c.has(
-        &slog,
-        "geo: failed Country.mmdb: github.com：服务器返回错误（curl 22：boom <url>）",
-        "updater: geo failure logged in-process (host and curl's reason)",
+    sleep(1.0);
+    let n = count(&calls, "profile-dl .*/cn.list");
+    c.check(
+        n == 1,
+        "updater: failed kite-cn job not repeated at once (retry delay)",
+        format!("kite-cn downloaded {n} times"),
     );
+    c.check(
+        read(d.join("run/providers/kite-cn.txt")) == "1.0.1.0/24\n",
+        "updater: failed kite-cn download keeps the old list",
+        "updater: kite-cn list changed after a failed download",
+    );
+    c.check(!has(&calls, "service reload"), "updater: failed kite-cn download reloads nothing", read(&calls));
     m.b(&["web", "stop"]);
     // not due when the daemon starts again below (its download would meet the next bin/curl)
     write(d.join("profiles/pa/meta"), format!("name=A\ninterval=1\nupdated={}\n", now()));
@@ -318,8 +333,8 @@ fn daemon() {
     rm(d.join("run/icons.stamp"));
     rm(d.join("run/pkgapks"));
     // bin/curl: a fake GitHub for concordd's update module (update.json / releases, behaviour
-    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); a Geo download
-    // never ends (with a background child that keeps the output pipe open); anything else is the
+    // from $T/gh.mode: hang | t28 | dns | ok; argv and the -K config recorded); kite-cn's
+    // cn.list download never ends (with a background child that keeps the output pipe open); anything else is the
     // host's curl (concord-stub role daemon-curl)
     let real_curl = which("curl").unwrap();
     stub_with(
@@ -347,9 +362,9 @@ fn daemon() {
             ("STUB_CONCORDD", &concordd().display().to_string()),
         ],
     );
-    // the automatic Geo update is not due after the restart: only the panel's request meets the
-    // hung download
-    write(d.join("run/geo.stamp"), format!("{}\n", now()));
+    // the automatic kite-cn refresh is not due after the restart: only the panel's request meets
+    // the hung download
+    write(d.join("run/kite-cn.stamp"), format!("{}\n", now()));
     for (k, v) in [
         ("CONCORD_PKG_LIST", t.join("pk.list").display().to_string()),
         ("CONCORDD_LIMIT_DOWNLOAD", "3".into()),
@@ -368,12 +383,16 @@ fn daemon() {
 
     // a download that never ends: 504 at its limit, the lock is free right after
     let t0 = Instant::now();
-    let (code, body) = m.api("POST", "a=geo_update");
+    let (code, body) = m.api("POST", "a=kitecn_update");
     let ms = elapsed_ms(t0);
-    c.check(code == "504", "hung geo_update: 504", format!("{code} {body}"));
-    c.check(ms < 7000, format!("hung geo_update answered at its limit ({ms} ms)"), format!("geo_update took {ms} ms"));
+    c.check(code == "504", "hung kitecn_update: 504", format!("{code} {body}"));
     c.check(
-        body.contains("\"error\":\"更新 Geo 数据超时（3 秒），已终止\""),
+        ms < 7000,
+        format!("hung kitecn_update answered at its limit ({ms} ms)"),
+        format!("kitecn_update took {ms} ms"),
+    );
+    c.check(
+        body.contains("\"error\":\"更新 kite-cn 网段超时（3 秒），已终止\""),
         "timeout answer names what timed out",
         format!("timeout body: {body}"),
     );
@@ -393,7 +412,7 @@ fn daemon() {
         format!("next locked action runs at once ({ms} ms)"),
         format!("apply after timeout: {code} in {ms} ms"),
     );
-    c.has(&slog, "geo update force timed out after 3 s, killed", "timeout logged");
+    c.has(&slog, "kite-cn update timed out after 3 s, killed", "timeout logged");
 
     // update check whose downloads never answer: each part says it did not finish in time, no lock
     let t0 = Instant::now();

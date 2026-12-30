@@ -106,6 +106,6 @@ UDP NAT 服务要用核心的 `FlowHandler` / `UdpReply`，所以本体放 ext�
 
 ## 5. 不在本清单内 / 需要用户定的
 
-- 预检文案常量 `kernel_probe::RUNTIME_FEATURE_PROBE_LINE` 是否保留（handoff 五 b1h，推断待用户定）。
+- 预检文案常量 `kernel_probe::RUNTIME_FEATURE_PROBE_LINE`：已按 Q-F 决定逐字照搬 sing-ebpf@57b271b kernel_probe_render.go:86（确认）。
 - 核心 4 crate 单测作业放 core 作业内还是独立作业（docs/next-gaps/02）。
 - 出站端口预留补 0001/0003（docs/next-gaps/01 建议补）。

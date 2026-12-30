@@ -193,15 +193,9 @@ fn after(args: &[String], opt: &str) -> String {
     v
 }
 
-fn sha256sum_stdin(data: &[u8]) -> String {
-    let mut h = sha256::Sha256::default();
-    h.update(data);
-    format!("{}  -\n", h.hex())
-}
-
 // ------------------------------------------------------------------ geo, lock, api
 
-/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/geo.rs: the core reload after an update)
+/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/kitecn.rs: the core reload after an update)
 fn record(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("{} {}", cfg("STUB_LABEL"), star(args)));
     0
@@ -237,20 +231,15 @@ fn api_service(args: &[String]) -> i32 {
     0
 }
 
-/// tests/api.rs: bin/curl, a fake GitHub for the update module and concordd geo
+/// tests/api.rs: bin/curl, a fake GitHub for the update module, and kite-cn's cn.list (1000
+/// networks, KITE_CN_URL)
 fn api_curl(args: &[String]) -> i32 {
     let u = args.iter().rev().find(|a| a.starts_with("http")).cloned().unwrap_or_default();
     let o = after(args, "-o");
     append(&rec_file("calls"), &format!("curl {u}"));
-    let zeros = |n: usize| vec![0u8; n];
-    let ok = if u.ends_with("/country-lite.mmdb") {
-        write_out(&o, &zeros(1000))
-    } else if u.ends_with("/geosite.dat") {
-        write_out(&o, &zeros(2500))
-    } else if u.ends_with("/country-lite.mmdb.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(1000)).as_bytes())
-    } else if u.ends_with("/geosite.dat.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(2500)).as_bytes())
+    let ok = if u.ends_with("/cn.list") {
+        let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
+        write_out(&o, l.as_bytes())
     } else if u.ends_with("update.json") {
         write_out(
             &o,
@@ -335,7 +324,7 @@ fn daemon_curl(args: &[String]) -> i32 {
         .cloned()
         .unwrap_or_default();
     let (o, k) = (after(args, "-o"), after(args, "-K"));
-    if star(args).contains("country-lite.mmdb") {
+    if star(args).contains("/cn.list") {
         hang("1001");
     }
     if u.is_empty() {
@@ -612,7 +601,7 @@ fn panel_service(args: &[String]) -> i32 {
 }
 
 /// tests/panel_e2e.rs: bin/curl, a fake GitHub (update.json / releases / the module zip and its
-/// .sha256) and Geo release; $STUB_DIR/check.hang hangs, check.fail fails both parts,
+/// .sha256) and kite-cn's cn.list (1000 networks); $STUB_DIR/check.hang hangs, check.fail fails both parts,
 /// check.partial the core only; anything else (subscriptions, in the profile worker that clears
 /// the environment) is the host's curl
 fn panel_curl(args: &[String]) -> i32 {
@@ -621,8 +610,7 @@ fn panel_curl(args: &[String]) -> i32 {
             || a.contains("/releases")
             || a.ends_with("/m.zip")
             || a.ends_with("/m.zip.sha256")
-            || a.contains("/country-lite.mmdb")
-            || a.contains("/geosite.dat")
+            || a.ends_with("/cn.list")
     };
     let u = args.iter().rev().find(|a| pick(a)).cloned().unwrap_or_default();
     let o = after(args, "-o");
@@ -631,14 +619,9 @@ fn panel_curl(args: &[String]) -> i32 {
     }
     append(&rec_file("calls"), &format!("curl {u}"));
     let w = |data: &[u8]| if write_out(&o, data) { 0 } else { 2 };
-    if u.ends_with("/country-lite.mmdb") {
-        return w(b"country v2");
-    } else if u.ends_with("/geosite.dat") {
-        return w(b"geosite v2");
-    } else if u.ends_with("/country-lite.mmdb.sha256sum") {
-        return w(sha256sum_stdin(b"country v2").as_bytes());
-    } else if u.ends_with("/geosite.dat.sha256sum") {
-        return w(sha256sum_stdin(b"geosite v2").as_bytes());
+    if u.ends_with("/cn.list") {
+        let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
+        return w(l.as_bytes());
     }
     if flag("check.hang") {
         hang("1002");
@@ -728,7 +711,7 @@ fn main() {
         _ => baked().get("STUB_ROLE").cloned().unwrap_or_else(|| name.clone()),
     };
     let rc = match role.as_str() {
-        // tests/geo.rs
+        // tests/kitecn.rs
         "record" => record(args),
         // tests/api.rs
         "api-service" => api_service(args),

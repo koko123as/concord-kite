@@ -12,6 +12,9 @@ pub enum Kind {
         min: u64,
         max: u64,
         unit: String,
+        /// `int:MIN:MAX:unit:0`: 0 is also taken and means the consumer's own default (sing-box
+        /// udp_timeout 0 = 5m), so it is not held to MIN
+        zero: bool,
     },
     Enum(Vec<String>),
     Ifaces,
@@ -118,11 +121,12 @@ impl Def {
                 "macs" => Kind::Macs,
                 "ints" => Kind::Ints,
                 t if t.starts_with("int:") => {
-                    let p: Vec<&str> = t.splitn(4, ':').collect();
+                    let p: Vec<&str> = t.splitn(5, ':').collect();
                     Kind::Int {
                         min: p.get(1).and_then(|x| x.parse().ok()).unwrap_or(0),
                         max: p.get(2).and_then(|x| x.parse().ok()).unwrap_or(u64::MAX),
                         unit: p.get(3).unwrap_or(&"").to_string(),
+                        zero: p.get(4) == Some(&"0"),
                     }
                 }
                 t if t.starts_with("enum:") => Kind::Enum(t[5..].split('/').map(str::to_string).collect()),
@@ -164,11 +168,18 @@ impl Def {
         let only = |allowed: &dyn Fn(char) -> bool| v.chars().all(allowed);
         match &key.kind {
             Kind::Bool => (v == "0" || v == "1").then_some(()).ok_or(format!("{k} 只能是 0 或 1")),
-            Kind::Int { min, max, unit } => {
+            Kind::Int { min, max, unit, zero } => {
                 if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(format!("{k} 只能是数字"));
                 }
-                let n: u64 = if v.len() <= 6 { v.parse().unwrap_or(u64::MAX) } else { u64::MAX };
+                // the whole value against the declared range (a number past u64 is out of range);
+                // NetProxy takes udp_timeout up to its schema's 32-bit bound (option/inbound.go:157-171)
+                let n: u64 = v.parse().unwrap_or(u64::MAX);
+                // NetProxy validateEBPF only holds a non-zero udp_timeout to 5 s
+                // (src/netproxyd/internal/inbound/ebpf.go:18); 0 is sing-box's default
+                if *zero && n == 0 {
+                    return Ok(());
+                }
                 if n < *min || n > *max {
                     return Err(format!("{k} 要在 {min} 到 {max} {unit}之间").replace("  ", " "));
                 }
@@ -951,7 +962,7 @@ mod tests {
         assert_eq!(d.virtual_value("DATAPLANE"), Some("ebpf"));
         let edit: Vec<&str> = d.keys.iter().filter(|k| k.edit).map(|k| k.name.as_str()).collect();
         for k in
-            ["AUTO_START", "EBPF_SHARED_INTERFACE", "SUB_UA", "GEO_UPDATE_HOURS", "EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]
+            ["AUTO_START", "EBPF_SHARED_INTERFACE", "SUB_UA", "SUB_AUTO_UPDATE", "EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]
         {
             assert!(edit.contains(&k), "{k} editable");
         }
@@ -1074,9 +1085,12 @@ mod tests {
             Kind::Enum(vec!["socket_assign".into(), "packet_rewrite".into()])
         );
         assert_eq!(d.key("EBPF_FAKEIP_ICMP").unwrap().kind, Kind::Enum(vec!["off".into(), "reply".into()]));
-        assert_eq!(d.key("EBPF_TC_PRIORITY").unwrap().kind, Kind::Int { min: 1, max: 65535, unit: String::new() });
+        assert_eq!(
+            d.key("EBPF_TC_PRIORITY").unwrap().kind,
+            Kind::Int { min: 1, max: 65535, unit: String::new(), zero: false }
+        );
         // udp_timeout below 5s is refused (eBPF UDP timeout must be at least 5s)
-        assert!(matches!(d.key("EBPF_UDP_TIMEOUT").unwrap().kind, Kind::Int { min: 5, .. }));
+        assert!(matches!(d.key("EBPF_UDP_TIMEOUT").unwrap().kind, Kind::Int { min: 5, zero: true, .. }));
         for k in [
             "EBPF_LOCAL_INCLUDE_UID",
             "EBPF_LOCAL_EXCLUDE_UID",
@@ -1157,6 +1171,8 @@ mod tests {
             "EBPF_STEER_MARK",
             "EBPF_ROUTE_TABLE",
             "EBPF_RULE_PREF",
+            "GEO_AUTO_UPDATE",
+            "GEO_UPDATE_HOURS",
         ] {
             assert!(d.key(k).is_none(), "{k} still defined");
             assert!(d.retired.iter().any(|(r, why)| r == k && !why.is_empty()), "{k} not @retired");
@@ -1176,8 +1192,8 @@ mod tests {
         let d = Def::get();
         let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
         assert_eq!(v("AUTO_START", "2").unwrap_err(), "AUTO_START 只能是 0 或 1");
-        assert_eq!(v("GEO_UPDATE_HOURS", "5").unwrap_err(), "GEO_UPDATE_HOURS 要在 6 到 168 小时之间");
-        assert_eq!(v("GEO_UPDATE_HOURS", "x").unwrap_err(), "GEO_UPDATE_HOURS 只能是数字");
+        // (int with a unit: was GEO_UPDATE_HOURS, retired with geo.rs)
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "x").unwrap_err(), "EBPF_UDP_TIMEOUT 只能是数字");
         assert_eq!(v("APP_MODE", "all").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
         assert_eq!(v("DNS_UPSTREAMS", "dns.google").unwrap_err(), "DNS_UPSTREAMS 只能填 IPv4 地址");
         assert_eq!(v("SUB_UA", "").unwrap_err(), "UA 不能为空");
@@ -1189,7 +1205,45 @@ mod tests {
         assert!(v("PROXY_PACKAGES", "").is_ok());
         assert_eq!(v("PROXY_PACKAGES", "x:com.a").unwrap_err(), "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名");
         assert!(v("PROXY_PACKAGES", ":com.a").is_err() && v("PROXY_PACKAGES", "10:").is_err());
-        assert!(v("GEO_UPDATE_HOURS", "168").is_ok());
+        // inclusive upper bound (was GEO_UPDATE_HOURS 168)
+        assert!(v("REV_KEEP", "100").is_ok());
+        assert_eq!(v("REV_KEEP", "101").unwrap_err(), "REV_KEEP 要在 1 到 100 之间");
+        assert!(v("EBPF_UDP_TIMEOUT", "999999").is_ok());
+    }
+
+    /// The whole value is checked against the declared range: EBPF_UDP_TIMEOUT takes NetProxy's
+    /// udp_timeout range, at least 5 s (sing-box beta.6-reF1nd.1 / NetProxy
+    /// src/netproxyd/internal/inbound/ebpf.go:18-20) and at most the schema's unsigned 32-bit
+    /// number of seconds (option/inbound.go:157-171 `UnsignedNode(32)`), which Go's
+    /// `time.Second * time.Duration(n)` holds without overflow.
+    #[test]
+    fn int_range_checks_the_whole_value() {
+        let d = Def::get();
+        let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
+        let range = "EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间";
+        assert!(v("EBPF_UDP_TIMEOUT", "1000000").is_ok(), "7 digits");
+        assert!(v("EBPF_UDP_TIMEOUT", "4294967295").is_ok(), "the maximum itself");
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4294967296").unwrap_err(), range);
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "99999999999999999999999").unwrap_err(), range, "past u64");
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), range);
+        assert!(v("EBPF_TC_PRIORITY", "65535").is_ok() && v("EBPF_TC_PRIORITY", "65536").is_err());
+    }
+
+    /// EBPF_UDP_TIMEOUT=0 is taken like NetProxy takes udp_timeout 0: its validateEBPF only checks
+    /// a non-zero value against 5 s (NetProxy src/netproxyd/internal/inbound/ebpf.go:18) and
+    /// sing-box beta.6-reF1nd.1 then uses C.UDPTimeout, 5m (protocol/ebpf/inbound.go:410-413,
+    /// constant/timeout.go:12). 1 to 4 stay refused; other int keys keep 0 under their minimum.
+    #[test]
+    fn udp_timeout_zero_is_the_default() {
+        let d = Def::get();
+        let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
+        let range = "EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间";
+        assert!(v("EBPF_UDP_TIMEOUT", "0").is_ok());
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "1").unwrap_err(), range);
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), range);
+        assert!(v("EBPF_UDP_TIMEOUT", "5").is_ok());
+        assert_eq!(v("EBPF_TC_PRIORITY", "0").unwrap_err(), "EBPF_TC_PRIORITY 要在 1 到 65535 之间");
+        assert!(v("EBPF_UDP_TIMEOUT", "00").is_ok(), "00 is the number 0");
     }
 
     #[test]
@@ -1647,11 +1701,12 @@ mod tests {
 
     #[test]
     fn schema_6_udp_timeout_floor_is_5s() {
-        // NetProxy inbound/ebpf.go: udp_timeout below 5s refused; the key is in seconds
+        // NetProxy inbound/ebpf.go:18: a non-zero udp_timeout below 5s refused, 0 taken (sing-box's
+        // 5m default, see udp_timeout_zero_is_the_default); the key is in seconds
         let d = Def::get();
         let k = d.key("EBPF_UDP_TIMEOUT").unwrap();
         assert!(d.validate(k, "5").is_ok() && d.validate(k, "300").is_ok());
-        assert!(d.validate(k, "4").is_err() && d.validate(k, "0").is_err());
+        assert!(d.validate(k, "4").is_err() && d.validate(k, "0").is_ok());
         // a file without it gets 5m
         let (t, _) = m6("");
         assert_eq!(vals(&t, "EBPF_UDP_TIMEOUT"), ["300"]);

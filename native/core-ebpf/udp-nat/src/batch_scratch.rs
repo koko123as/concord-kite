@@ -308,3 +308,7 @@ mod tests {
         assert!(m.packet_infos.iter().all(Vec::is_empty) && m.sources.iter().all(Option::is_none));
     }
 }
+
+#[cfg(test)]
+#[path = "batch_scratch_parity_tests.rs"]
+mod parity;

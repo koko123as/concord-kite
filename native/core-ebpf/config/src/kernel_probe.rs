@@ -1661,10 +1661,11 @@ fn kernel_probe_scope_title(scope: &str) -> &str {
     }
 }
 
-/// kernel_probe_render.go::writeKernelProbeReport's "Runtime feature probe" line, describing what
-/// this Rust port actually does (upstream names cilium/ebpf, which is not used here).
+/// kernel_probe_render.go:86 (sing-ebpf@57b271b) writeKernelProbeReport's "Runtime feature probe"
+/// line, copied word for word as NetProxy prints it (Q-F decision, docs/open-questions.md), even
+/// though this port issues the bpf(2) probes itself rather than through cilium/ebpf.
 pub const RUNTIME_FEATURE_PROBE_LINE: &str =
-    "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)";
+    "Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool, or tc dependency)";
 
 /// kernel_probe_render.go::WriteKernelProbeReport
 pub fn write_kernel_probe_report(report: &KernelProbeReport) -> String {
@@ -1682,8 +1683,6 @@ pub fn write_kernel_probe_report(report: &KernelProbeReport) -> String {
         report.network.join(","),
         report.ipv6
     );
-    // Upstream prints "cilium/ebpf direct bpf(2) probes"; this port has no cilium/ebpf: the probes
-    // are raw bpf(2) calls ported from its features package plus rtnetlink (core-ebpf-probe).
     let _ = writeln!(w, "{RUNTIME_FEATURE_PROBE_LINE}");
     let _ = writeln!(w, "The probe does not attach programs or change qdiscs, routes, sysctls, or traffic.");
     if report.exact_object_load {
@@ -1919,7 +1918,7 @@ pub(crate) mod tests {
         for expected in [
             "kernel: 5.7.0-test",
             "ipv6: true",
-            "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)",
+            "Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool, or tc dependency)",
             "does not load the exact selected eBPF objects",
             "PASS",
             "UNKNOWN",
@@ -1932,6 +1931,21 @@ pub(crate) mod tests {
     }
 
     // kernel_probe_test.go::TestWriteKernelProbeReportJSON
+    // Q-F (docs/open-questions.md): kernel_probe_render.go:86 @57b271b, third line of the text
+    // report, verbatim (kernel_probe_test.go:152 checks the same "cilium/ebpf direct bpf(2) probes").
+    #[test]
+    fn runtime_feature_probe_line_matches_netproxy() {
+        assert_eq!(
+            RUNTIME_FEATURE_PROBE_LINE,
+            "Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool, or tc dependency)"
+        );
+        let out = write_kernel_probe_report(&KernelProbeReport::default());
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "sing-ebpf kernel capability preflight");
+        assert_eq!(lines[2], RUNTIME_FEATURE_PROBE_LINE);
+        assert_eq!(lines[3], "The probe does not attach programs or change qdiscs, routes, sysctls, or traffic.");
+    }
+
     #[test]
     fn write_kernel_probe_report_json_shape() {
         let mut r = KernelProbeReport {
