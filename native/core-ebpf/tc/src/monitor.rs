@@ -8,11 +8,14 @@
 //! `core-ebpf-config::ruleset_retry`). This module only joins them: a full interface update also
 //! retries a rule set that failed recoverably, and a policy wake runs the rule-set reconcile alone.
 //!
-//! What stays outside (TODO(ext), feat/ext-runtime): the [`TcInterfaceUpdater`] implementation
-//! (netlink link/address events, `updateTCInterfaces`, `repairTCInfrastructure`, the default
-//! interface from `EngineHooks::subscribe_network_change`) and the [`ReconcileStep`] that compiles
-//! and applies the policy (`preparePolicyPlanLocked`), both of which need ext's runtime policy
-//! update.
+//! With ext's `config::policy_update::PolicyUpdater` (which keeps each scope's retry state itself),
+//! the rule-set half is [`UpdaterRuleSet`]: `reconcile(is_retry, source, builder, targets)` with
+//! the TC backend as a [`crate::target::TcPolicyTarget`]. [`RuleSetRetry`] stays for a caller that
+//! keeps the states outside an updater (tests, B1c).
+//!
+//! Still outside (TODO(ext b.8)): the [`TcInterfaceUpdater`] implementation (netlink link/address
+//! events, `updateTCInterfaces`, `repairTCInfrastructure`, the default interface from
+//! `probe::default_iface`).
 
 use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
 use core_ebpf_runtime_core::retry::{
@@ -63,6 +66,51 @@ impl RuleSetRetry<'_> {
     pub fn wake_if_dirty(&self) -> bool {
         self.local.wake_if_dirty() || self.shared.wake_if_dirty()
     }
+}
+
+/// A policy updater pass (ext's `PolicyUpdater::reconcile`) as the loop's rule-set component;
+/// `warnings` receives its WARN lines (`policyWarnings`).
+pub trait UpdaterRuleSet {
+    fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome;
+}
+
+/// [`run_tc_interface_monitor`] with the rule-set half run by a policy updater.
+pub fn run_tc_interface_monitor_with_updater(
+    source: &mut dyn LoopSource,
+    timer: &mut dyn RetryTimer,
+    updater: &mut dyn TcInterfaceUpdater,
+    rule_set: &mut dyn UpdaterRuleSet,
+    warnings: &mut dyn FnMut(String),
+) {
+    struct Bridge<'a> {
+        rule_set: &'a mut dyn UpdaterRuleSet,
+        warnings: &'a mut dyn FnMut(String),
+    }
+    let cells = std::cell::RefCell::new((updater, Bridge { rule_set, warnings }));
+    let mut health = || cells.borrow_mut().0.healthy();
+    let mut update = || {
+        let mut c = cells.borrow_mut();
+        let mut outcome = c.0.update();
+        let b = &mut c.1;
+        outcome.bypass_rule_set = component_outcome(b.rule_set.reconcile(true, b.warnings));
+        outcome
+    };
+    let mut policy = || {
+        let mut c = cells.borrow_mut();
+        let b = &mut c.1;
+        component_outcome(b.rule_set.reconcile(false, b.warnings))
+    };
+    let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
+    run_tc_interface_update_loop_with_policy(
+        source,
+        timer,
+        LoopHooks {
+            health_check: Some(&mut health),
+            update: &mut update,
+            policy_update: Some(&mut policy),
+            on_schedule_change: Some(&mut schedule),
+        },
+    );
 }
 
 /// startTCInterfaceMonitor's loop: runs until `source` is cancelled.
@@ -193,6 +241,31 @@ mod tests {
         assert_eq!(timer.0.last(), Some(&None));
         assert!(!local.needs_retry);
         assert_eq!(local.retry_count, 1);
+    }
+
+    #[test]
+    fn updater_rule_set_runs_as_retry_on_updates_and_plain_on_policy_wakes() {
+        struct Rs(Vec<bool>);
+        impl UpdaterRuleSet for Rs {
+            fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
+                self.0.push(is_retry);
+                warnings("w".into());
+                if is_retry {
+                    PolicyOutcome::Settled
+                } else {
+                    PolicyOutcome::Recoverable
+                }
+            }
+        }
+        let mut rs = Rs(vec![]);
+        let mut updater = Updater::default();
+        let mut timer = Timer::default();
+        let mut warned = 0;
+        let mut src = Script(vec![Wake::Policy, Wake::Timer], Instant::now());
+        run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut rs, &mut |_| warned += 1);
+        assert_eq!(rs.0, vec![false, true]);
+        assert_eq!(warned, 2);
+        assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
     }
 
     #[test]
