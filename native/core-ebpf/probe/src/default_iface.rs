@@ -44,6 +44,8 @@ const RTA_ENCAP_TYPE: u16 = 21;
 const RTA_ENCAP: u16 = 22;
 /// linux/rtnetlink.h RTAX_*: the metrics deserializeRoute reads as u32 (all but RTAX_CC_ALGO, 16).
 const RTAX_U32: [u16; 15] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17];
+/// RTAX_CC_ALGO: the congestion control name, read as a NUL-terminated string.
+const RTAX_CC_ALGO: u16 = 16;
 /// linux/fib_rules.h (sagernet/netlink @b006b90 nl/syscall.go:5-30).
 const FRA_IIFNAME: u16 = 3;
 const FRA_GOTO: u16 = 4;
@@ -333,6 +335,10 @@ pub fn parse_route_message(m: GoBytes<'_>) -> Result<Option<RouteEntry>, Malform
                 for (mt, mv) in parse_route_attr(v)? {
                     if RTAX_U32.contains(&mt) {
                         mv.u32("route metric")?;
+                    } else if mt == RTAX_CC_ALGO && !mv.bytes().contains(&0) {
+                        // route_linux.go:1291-1292 nl.BytesToString (nl/nl_linux.go:870-873):
+                        // `b[:bytes.Index(b, {0})]` panics on a value without a NUL
+                        return Err(Malformed::GoPanic("RTAX_CC_ALGO without a NUL"));
                     }
                 }
             }
@@ -436,22 +442,55 @@ fn dump_decoded<T>(
     let mut out = Vec::new();
     let mut failed = None;
     request_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], |buf| {
-        let (done, messages) = split_datagram(buf)?;
-        for (t, start, end) in messages {
-            if t != reply {
-                continue;
-            }
-            match decode(GoBytes::within(buf, start, end - start)) {
-                Ok(Some(v)) => out.push(v),
-                Ok(None) => {}
-                Err(e) => {
-                    failed = Some(e);
-                    return Ok(true);
-                }
+        decode_datagram(buf, reply, &mut out, &mut failed, &mut decode)
+    })?;
+    match failed {
+        Some(e) => Err(e.into_nl()),
+        None => Ok(out),
+    }
+}
+
+/// One received datagram of [`dump_decoded`]: its `reply` messages decoded in order; the first
+/// decode error is kept in `failed` and ends the dump. `Ok(true)` once the dump is over.
+fn decode_datagram<T>(
+    buf: &[u8],
+    reply: u16,
+    out: &mut Vec<T>,
+    failed: &mut Option<Malformed>,
+    decode: &mut impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+) -> Result<bool, NlError> {
+    let (done, messages) = split_datagram(buf)?;
+    for (t, start, end) in messages {
+        if t != reply {
+            continue;
+        }
+        match decode(GoBytes::within(buf, start, end - start)) {
+            Ok(Some(v)) => out.push(v),
+            Ok(None) => {}
+            Err(e) => {
+                *failed = Some(e);
+                return Ok(true);
             }
         }
-        Ok(done)
-    })?;
+    }
+    Ok(done)
+}
+
+/// [`dump_decoded`] over datagrams already received (in order), for the Q-J differential test
+/// (probe/tests/goref_qj.rs): the same framing, filtering and decoding, no socket. Datagrams after
+/// the dump ended are not read.
+pub fn decode_dump<T>(
+    datagrams: &[Vec<u8>],
+    reply: u16,
+    mut decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+) -> Result<Vec<T>, NlError> {
+    let mut out = Vec::new();
+    let mut failed = None;
+    for buf in datagrams {
+        if decode_datagram(buf, reply, &mut out, &mut failed, &mut decode)? {
+            break;
+        }
+    }
     match failed {
         Some(e) => Err(e.into_nl()),
         None => Ok(out),
@@ -927,10 +966,17 @@ mod tests {
         let mut q = rtmsg(0);
         q.extend(attr(RTA_METRICS, &raw_attr(4, 2, &[])));
         assert_eq!(qroute(&q), Err(Malformed::GoPanic("route metric")));
-        // RTAX_CC_ALGO (16) is a string: an empty one is fine
+        // RTAX_CC_ALGO (16) is a string cut at its first NUL (route_linux.go:1291-1292,
+        // nl/nl_linux.go:870-873): found by the Q-J differential (probe/tests/goref_qj.rs)
         let mut r = rtmsg(0);
-        r.extend(attr(RTA_METRICS, &raw_attr(4, 16, &[])));
+        r.extend(attr(RTA_METRICS, &raw_attr(12, 16, b"cubic\0\0\0")));
         assert!(qroute(&r).unwrap().is_some());
+        let mut e = rtmsg(0);
+        e.extend(attr(RTA_METRICS, &raw_attr(4, 16, &[])));
+        assert_eq!(qroute(&e), Err(Malformed::GoPanic("RTAX_CC_ALGO without a NUL")));
+        let mut n = rtmsg(0);
+        n.extend(attr(RTA_METRICS, &raw_attr(8, 16, b"bbr2")));
+        assert_eq!(qroute(&n), Err(Malformed::GoPanic("RTAX_CC_ALGO without a NUL")));
     }
 
     // route_linux.go:1300-1301: with both RTA_ENCAP and RTA_ENCAP_TYPE set, `encapType.Value[0:2]`.
