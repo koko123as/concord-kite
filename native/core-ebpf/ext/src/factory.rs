@@ -109,7 +109,7 @@ impl ListenerFactory for EbpfFactory {
         let self_bypass =
             if spec.data_planes.local_enabled() { Some(prepare_self_bypass(std::env::consts::OS)?) } else { None };
         for warning in &spec.warnings {
-            log::warn!("{warning}");
+            tracing::warn!("{warning}");
         }
         Ok(Arc::new(EbpfListener::new(name, spec, deps, self_bypass)))
     }

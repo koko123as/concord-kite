@@ -40,7 +40,7 @@ impl ToolCommand for EbpfTool {
 pub fn retry_retained_on_exit() {
     let registry = core_ebpf_runtime_core::cleanup::global();
     if let Err(e) = core_ebpf_runtime_core::cleanup::retry_retained_ebpf_resources_on_close(registry) {
-        log::error!("{e}");
+        tracing::error!("{e}");
     }
 }
 

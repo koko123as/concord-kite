@@ -62,7 +62,7 @@ pub fn log_line(line: &str) {
     if let Some(f) = s.log.as_mut() {
         let _ = writeln!(f, "{line}");
     } else {
-        log::info!(target: "core_ebpf", "{line}");
+        tracing::info!(target: "core_ebpf", "{line}");
     }
 }
 
