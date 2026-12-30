@@ -246,16 +246,26 @@ pub struct TcAssignmentStore {
     release: Mutex<ReleaseQueue<ReleasedAssignment>>,
     /// `sweepAccess` with what it guards (`sweepRemoved`, `sweepScratch`, `candidates`)
     sweep: Mutex<SweepState>,
-    /// `monotonicNowNS`, injected for tests
+    /// `monotonicNowNS` ([`monotonic_now_ns`]; tests inject another through `with_clock`)
     clock: fn() -> u64,
 }
 
 impl TcAssignmentStore {
     pub fn new(maps: AssignmentMaps, capacity: u32, network_generation: u32) -> Self {
-        Self::with_clock(maps, capacity, network_generation, monotonic_now_ns)
+        Self::build(maps, capacity, network_generation, monotonic_now_ns)
     }
 
+    /// [`new`](Self::new) on an injected clock in place of `monotonicNowNS`
+    /// (cgroup_socket.go:490) for deterministic tests; the store's behaviour is the same, only
+    /// where "now" comes from differs. Test-only: compiled for `cfg(test)`, so no product build
+    /// exposes it (no integration test in this crate needs it; add a `test-clock` feature like
+    /// core-ebpf-udp-nat's when one does).
+    #[cfg(test)]
     pub fn with_clock(maps: AssignmentMaps, capacity: u32, network_generation: u32, clock: fn() -> u64) -> Self {
+        Self::build(maps, capacity, network_generation, clock)
+    }
+
+    fn build(maps: AssignmentMaps, capacity: u32, network_generation: u32, clock: fn() -> u64) -> Self {
         Self {
             access: RwLock::new(Some(Runtime { maps, network_generation })),
             capacity,
