@@ -239,3 +239,25 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `asm.rs::missing_and_duplicate_symbols_fail` | `asm/src/insn.rs::label_errors` | 已有同意图用例（`AsmError::UnknownLabel` / `DuplicateLabel`） |
 | `asm.rs::big_endian_swaps_register_nibbles_and_fields` 小端一半 | `asm/src/insn.rs::encodes_like_the_kernel`（`store_mem(RFP, -8, R0, DWord)` 同字节） | 大端一半删除：定案只出 bpfel（brief 二.3），大端编码随 `ByteOrder::Big` 删除 |
 | `asm.rs::opcode_classification` | `asm/src/insn.rs::encodes_like_the_kernel`（`host_to_be` = 0xdc） | 其余断言针对 selfbypass `Insn` 的内省方法（`builtin` / `jump_op` / `alu_op` / `is_load_map_ptr`），该类型随 asm.rs 删除；迁移后的指令用例改在汇编结果 `RawInsn` 上判定 |
+
+## b3 geo：删除 geo.rs（Geo 数据库单独更新；NetProxy 没有），改 `concordd kitecn update`
+
+NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn），Country.mmdb / GeoSite.dat 随模块包更新，不单独下载。`src/geo.rs`（`concordd geo update [force]`、`?a=geo_update`、updater 的 Geo 任务、run/geo.stamp）删除；`GEO_AUTO_UPDATE`、`GEO_UPDATE_HOURS` 改为 `@retired`（迁移保留用户行、记 INFO，concordd 忽略）。立即刷新改为 `concordd kitecn update` 与面板 `?a=kitecn_update`（`kitecn::update_now`：下载 → 变化才 `service reload`；坏列表 / 下载失败保留旧文件、不写 stamp、不 reload）。面板 `api.ts` 的 `geo_update` → `kitecn_update` 由 b4 迁移。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `tests/geo.rs` 整个文件及 `tests/geo/golden.txt`（9 次运行的转录：无数据库 / Country.mmdb 新 / 全部相同 / 未到期 / GEO_AUTO_UPDATE=0 / GeoIP.dat 新 + GeoSite.dat sha256 不符 / geoip.metadb 404 / `geo bogus` 用法 / 多余参数） | 删除：Geo 数据库下载、sha256 校验、到期判断随 geo.rs 删除。下载→校验→原子替换→reload 的同类路径由新增 `tests/kitecn.rs` 覆盖："update: OK with the number of networks"、"run/providers/kite-cn.txt written"、"file mode 644"、"kite-cn.stamp written"、"service.log names count and host"、"core reloaded"、"no scratch directory left"；"相同不重写不 reload" 对应 "same list: …"；坏数据保留旧文件对应 "bad list html/short/prefix/empty: …" 与 "404: …"；用法对应 "usage: unknown subcommand -> rc 2"、"usage: no subcommand -> rc 2" |
+| `tests/geo.rs` "automatic run: lock busy -> ERROR busy (75)" | 删除：只有 updater 的自动 Geo 运行用非等待锁（`geo update` 不带 force）；`kitecn update` 只由用户 / 面板触发，等锁（`cli_lock(.., true)`，最多 120 秒），自动刷新在 updater 进程内持锁运行，不经 CLI |
+| `tests/geo.rs` "run under the lock holder (CONCORD_LOCKED) does not wait"、"holder's lock left alone" | 迁移：`tests/kitecn.rs` 同名两条 |
+| `src/geo.rs` `update_hours_like_geo_sh` | 删除：GEO_UPDATE_HOURS 退役 |
+| `src/settings.rs` `definition_parses` 可编辑键 `GEO_UPDATE_HOURS`；`validation_messages` 中 `GEO_UPDATE_HOURS` 三条 | 键已退役；带单位整数范围的错误信息已由同用例 `EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间` 覆盖，"只能是数字" / 上限改用 `EBPF_UDP_TIMEOUT`；`retired_keys_logged_kept_and_ignored` 加 GEO_AUTO_UPDATE、GEO_UPDATE_HOURS |
+| `src/updater.rs` `plan_from_files` 的 Geo 任务断言（`(5000 + 6 * 3600, Job::Geo)` 等） | 改写：留着的 GEO_* 行不再排任何任务；kite-cn 断言不变 |
+| `tests/api.rs` `geo-update`（golden `geo-update.*`：`{"ok":true,"message":"已是最新"}`） | 改写为 `kitecn-update`（仅 daemon：r8-fix29 CGI 没有该动作；KITE_CN_URL 指向 api-curl 替身的 1000 条 cn.list → `kite-cn 网段已更新（1000 条）`，断言文件写出、下载了 KITE_CN_URL、`service reload`），新增 `kitecn-update-get`（GET → 405 use POST）与 "geo_update: gone (unknown action)"（404） |
+| `tests/api.rs` `settings-hours-big`（GEO_UPDATE_HOURS=169）、`settings-interval`（GEO_UPDATE_HOURS=5）及 golden | 删除：已无可由面板修改的整数键（schema 6 起），面板 API 的整数范围校验无入口；校验函数本身见 `src/settings.rs` `validation_messages`（EBPF_UDP_TIMEOUT） |
+| `tests/api.rs` `settings-bad-second`（第二行 GEO_UPDATE_HOURS=5） | 迁移：第二行改 `AUTO_START=2`（同样验证"后面一行不合法则一行都不写"），golden 改为 `AUTO_START 只能是 0 或 1`（与 CGI 同文） |
+| `tests/api.rs` `settings-write`（…GEO_UPDATE_HOURS=48）、`settings-crlf`（GEO_AUTO_UPDATE=0\r） | 迁移：改 `WEB_AUTO_START=0`、`AUTO_START=0\r`（CGI 也认的可编辑键），golden `changed` 相应改写；`settings.body`、`settings-after.body` 去掉 GEO_* 两键（settings-after 的 WEB_AUTO_START 为 "0"）。API_SERVER=cgi 对比步的 CGI 仍输出 GEO_* 两键，`settings` / `settings-after` 在该步会多出失败（同上节 HEALTH_* 的说明） |
+| `tests/daemon.rs` "updater: failed geo job not repeated"、"updater: geo failure logged in-process (host and curl's reason)" | 迁移到 kite-cn（daemon 设 KITE_CN_URL）："updater: kite-cn failure logged in-process (host and curl's reason)"、"updater: failed kite-cn job not repeated at once (retry delay)"，新增 "failed kite-cn download keeps the old list"、"failed kite-cn download reloads nothing" |
+| `tests/daemon.rs` "hung geo_update: 504"、"hung geo_update answered at its limit"、"timeout answer names what timed out"（更新 Geo 数据超时）、"timeout logged"（geo update force timed out） | 迁移：同样的挂死下载改走 `?a=kitecn_update`（daemon-curl 替身对 `/cn.list` 挂死），文案 `更新 kite-cn 网段超时（3 秒），已终止`、日志 `kite-cn update timed out after 3 s, killed`；"lock released"、"whole process group killed"、"next locked action runs at once" 不变 |
+| `tests/service.rs` 设 `GEO_AUTO_UPDATE=0` 一行 | 删除（键已退役） |
+| `tests/entries/golden.txt` "ui: - settings.ini: GEO_AUTO_UPDATE added"、"GEO_UPDATE_HOURS added" 与 settings.def / settings.ini 哈希 | 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）：两键不再写入，其余转录不变 |
+| `files/settings.ini`、`tests/settings/*.out` / `*.log` | 重生成（`concordd settings ini`、逐个 `concordd settings migrate`）：不再写 GEO_* 两键；装有旧值的样本多两行 `INFO: GEO_* 已不再使用` |

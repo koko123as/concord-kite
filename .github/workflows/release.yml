@@ -412,7 +412,7 @@ jobs:
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:
-          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, geo, service,
+          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, kitecn, service,
           # api (panel API contract), daemon, panel_e2e (headless Chromium); they run
           # the static aarch64 binary that ships, not the one cargo builds
           CONCORDD: ${{ github.workspace }}/files/bin/concordd

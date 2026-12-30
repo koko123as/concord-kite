@@ -243,7 +243,6 @@ fn api_curl(args: &[String]) -> i32 {
     let u = args.iter().rev().find(|a| a.starts_with("http")).cloned().unwrap_or_default();
     let o = after(args, "-o");
     append(&rec_file("calls"), &format!("curl {u}"));
-    let zeros = |n: usize| vec![0u8; n];
     let ok = if u.ends_with("/cn.list") {
         let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
         write_out(&o, l.as_bytes())

@@ -7,8 +7,9 @@
 //! JSON bodies are compared by meaning (python3 json, key order free); keys listed for a case are
 //! only checked for presence (random ids). Heavy commands (`concordd service start/apply`) are a
 //! stub that records its calls (CONCORDD_SERVICE_CMD; the old CGI runs it as scripts/concord.sh);
-//! the module / core update and the Geo update talk to a fake bin/curl (it serves the databases
-//! already in run/, so the Geo answer stays "已是最新").
+//! the module / core update and the kite-cn refresh talk to a fake bin/curl (KITE_CN_URL: a list
+//! of 1000 networks, so the kite-cn answer is an update and a core reload; the Geo update and its
+//! `?a=geo_update` are gone, MIGRATION.md "b3 geo").
 //! UPDATE_GOLDEN=1 rewrites tests/api/golden/ (only with API_SERVER=cgi). BENCH=1 prints latencies.
 mod common;
 use common::*;
@@ -197,11 +198,12 @@ fn api() {
         cb = cb.display()
     );
     write_exec(d.join("scripts/concord.sh"), &stub);
-    // bin/curl: a fake GitHub for concordd's update module (update.json / releases) and concordd geo
+    // bin/curl: a fake GitHub for concordd's update module (update.json / releases) and kite-cn's
+    // cn.list (KITE_CN_URL below)
     mkdirs(d.join("bin"));
     write(d.join("bin/concord.tag"), "v0.1.1+3\n");
-    // (concord-stub role api-curl: Geo databases the same as run/ has, update.json, releases;
-    // any other address fails like curl (6))
+    // (concord-stub role api-curl: cn.list with 1000 networks, update.json, releases; any other
+    // address fails like curl (6))
     stub_with(d.join("bin/curl"), "api-curl", &[("STUB_DIR", &ts)]);
     // the old CGI runs `sh scripts/ebpf.sh` (a recorder here); concordd runs no data plane
     // command since b3 step 5 (CONCORDD_EBPF_CMD and the api-ebpf stub are gone, MIGRATION.md)
@@ -292,7 +294,8 @@ esac
             write_exec(d.join("www/cgi-bin/api"), &cgi);
             copy(repo.join("tests/api/lib-r8-fix32.sh"), t.join("lib-r8-fix32.sh"));
             // the old CGI still calls the scripts that moved into concordd: test-only stand-ins
-            for (f, g) in [("profiles.sh", "profile"), ("upgrade.sh", "update"), ("geo.sh", "geo")] {
+            // (geo.sh: `concordd geo` is gone, the CGI's geo_update is not asked, MIGRATION.md b3 geo)
+            for (f, g) in [("profiles.sh", "profile"), ("upgrade.sh", "update")] {
                 write_exec(
                     d.join("scripts").join(f),
                     &format!("#!/bin/sh\nCONCORD_DIR=\"{ds}\" exec \"{}\" {g} \"$@\"\n", cb.display()),
@@ -324,6 +327,7 @@ esac
                 .env("CONCORD_DIAG_FILE", t.join("diag.txt"))
                 .env("CONCORD_NO_SUPERVISE", "1")
                 .env("CONCORDD_SERVICE_CMD", t.join("service-stub"))
+                .env("KITE_CN_URL", "https://kitecn.invalid/geo/geoip/cn.list")
                 .env_remove("CONCORD_LOCKED")
                 .env_remove("CONCORD_CALLER"),
         ),
@@ -446,15 +450,14 @@ esac
     // settings writes: everything is validated before anything is written
     a.post(&mut c, "settings-bad-bool", &q("a=settings"), "AUTO_START=2");
     a.post(&mut c, "settings-ro-key", &q("a=settings"), "WEB_PORT=1");
-    a.post(&mut c, "settings-bad-second", &q("a=settings"), "SUB_UA=ok-ua\nGEO_UPDATE_HOURS=5");
+    // (the second line was GEO_UPDATE_HOURS=5 until geo was retired, MIGRATION.md b3 geo)
+    a.post(&mut c, "settings-bad-second", &q("a=settings"), "SUB_UA=ok-ua\nAUTO_START=2");
     c.check(
         read(&ini) == orig_ini,
         "settings: nothing written when a later line is invalid",
         "settings: partial write",
     );
     for (n, b) in [
-        ("settings-hours-big", "GEO_UPDATE_HOURS=169"),
-        ("settings-interval", "GEO_UPDATE_HOURS=5"),
         ("settings-app-mode", "APP_MODE=all"),
         ("settings-dns", "DNS_UPSTREAMS=dns.google"),
         ("settings-ua-dollar", "SUB_UA=a$b"),
@@ -475,10 +478,10 @@ esac
         &mut c,
         "settings-write",
         &q("a=settings"),
-        "SUB_UA=test-ua\nDATAPLANE=ebpf\nAUTO_START=1\nGEO_UPDATE_HOURS=48",
+        "SUB_UA=test-ua\nDATAPLANE=ebpf\nAUTO_START=1\nWEB_AUTO_START=0",
     );
     c.check(
-        has(&ini, "^SUB_UA=\"test-ua\"$") && has(&ini, "^GEO_UPDATE_HOURS=\"48\"$"),
+        has(&ini, "^SUB_UA=\"test-ua\"$") && has(&ini, "^WEB_AUTO_START=\"0\"$"),
         "settings: values written quoted",
         "settings: not written",
     );
@@ -585,8 +588,8 @@ esac
     drop(fake);
     rm(t.join("core.running"));
     rm(d.join("run/concord.pid"));
-    a.post(&mut c, "settings-crlf", &q("a=settings"), "GEO_AUTO_UPDATE=0\r");
-    c.check(has(&ini, "^GEO_AUTO_UPDATE=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
+    a.post(&mut c, "settings-crlf", &q("a=settings"), "AUTO_START=0\r");
+    c.check(has(&ini, "^AUTO_START=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
 
     // options
     a.post(&mut c, "options-bad-level", &q("a=options"), "LOG_LEVEL=loud");
@@ -626,7 +629,25 @@ esac
     a.get(&mut c, "apply-get", &q("a=apply"));
     a.post(&mut c, "revisions-rollback", &q("a=revisions&ts=1766000000"), "");
     a.post(&mut c, "revisions-rollback-nots", &q("a=revisions"), "");
-    a.post(&mut c, "geo-update", &q("a=geo_update"), "");
+    if daemon {
+        // kite-cn refresh (kitecn.rs; replaced geo_update, MIGRATION.md b3 geo): the list is
+        // downloaded, written and the core reloaded; the old action is unknown now
+        write(&calls, "");
+        a.post(&mut c, "kitecn-update", &q("a=kitecn_update"), "");
+        c.check(
+            read(d.join("run/providers/kite-cn.txt")).lines().count() == 1000,
+            "kitecn_update: run/providers/kite-cn.txt written",
+            "kitecn_update: list not written",
+        );
+        c.has(&calls, "curl https://kitecn.invalid/geo/geoip/cn.list", "kitecn_update: KITE_CN_URL downloaded");
+        c.has(&calls, "service reload", "kitecn_update: core reloaded");
+        a.get(&mut c, "kitecn-update-get", &q("a=kitecn_update"));
+        let r = run(Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", &format!("X-Token: {TOK}")])
+            .arg(format!("http://127.0.0.1:{port}{}", q("a=geo_update"))))
+        .out;
+        c.check(r == "404", "geo_update: gone (unknown action)", format!("geo_update: {r}"));
+    }
     a.post(&mut c, "update-module", &q("a=update&op=module"), "");
     a.post(&mut c, "core-restart", &q("a=core&op=restart"), "");
     a.post(&mut c, "diag", &q("a=diag"), "");

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
+    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
     trim_log, valid_id, Limit, Paths, STATE_LOCK,
 };
 
