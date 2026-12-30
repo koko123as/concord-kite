@@ -230,6 +230,10 @@ fn daemon() {
     m.b(&["web", "stop"]);
     sleep(0.3);
     c.check(proc_alive(&p5), "core survives a daemon stop", "core died with the daemon");
+    // nothing due when the daemon starts again: its startup holds the state lock, and an updater
+    // job due at that moment meets the busy lock and waits a minute (updater.rs busy_until),
+    // longer than the updater checks below wait. The Geo job is made due again just before them
+    write(d.join("run/geo.stamp"), format!("{}\n", now()));
     m.b(&["web", "start"]);
     sleep(0.5);
     c.has(&slog, &format!("watching the running core (pid {p5})"), "restarted daemon adopts the core (pidfd)");
@@ -246,6 +250,9 @@ fn daemon() {
     write(d.join("profiles/pa/url"), "https://sub.example.com/a\n");
     write(d.join("profiles/pa/meta"), "name=A\ninterval=1\nupdated=1000\n");
     write(d.join("profiles/current"), "pa\n");
+    // the Geo database is due again (stamp gone), with the lock free when the replan comes
+    rm(d.join("run/geo.stamp"));
+    wait_until(30, || m.no_lock());
     write(&calls, "");
     m.b(&["ctl", "replan"]);
     c.check(
