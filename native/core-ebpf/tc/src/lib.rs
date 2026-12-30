@@ -47,6 +47,7 @@ pub mod backend;
 pub mod config;
 pub mod control;
 pub mod dataplane_attach;
+pub mod dataplane_close;
 pub mod error;
 pub mod flow;
 pub mod interfaces;
