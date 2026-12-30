@@ -185,3 +185,9 @@ ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
 1. 停止失败按 :274/:319-322：不做本次热安装（`abort` 或跳过 live 覆盖、提示重启生效），并恢复原状态；或在 open-questions 写明偏离理由。改正「同 :110」引用。
 2. 恢复按 :115-120：停过就让守护进程跑新二进制（核心原在跑则连核心一起起，否则只起守护进程/面板），失败只告警；先核 r9 `service stop` 是否连守护进程一起停。
 3. `tests/entries.sh` 加旧版桩（`/data/adb/concord/bin/concordd` 记录参数），覆盖「核心在跑 / 不在跑 / stop 失败」三种调用序列，注 customize.sh 行号。
+
+## 12. test/verify-7-goref@7a2436d（prepare_tc 对 57b271b prepareTC 的 proptest 差分）— 放行
+- 仅新增 `tc/tests/goref_prepare_tc.rs`；无 `CK_GOREF_BIN` 跳过（本地确认 1/0 跳过路径），`CK_GOREF_REQUIRED=1` 才强制；驱动在仓库外，仓库无 Go 文件（确认）。
+- 本地用仓库外驱动（非 root，只比到检查阶段）跑 512 例全一致（确认）；verify 送审的 sudo 2000 例（486 例真加载逐值相等）未复跑。
+- 覆盖面（推断，属已知限制，非缺陷）：策略为空，LPM 门与策略相关 flag 不经差分（由 config.rs 单测覆盖）；OK 行不比 netns cookie。rustfmt 通过。
+- 依赖 feat/b1b-ext-3@579b101 的三参 `prepare_tc`，须在其后合入。
