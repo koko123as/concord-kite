@@ -914,3 +914,15 @@ Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执�
 当前 tcBackend()/cgroup/rewrite 实例和开关现取（inbound_policy.go:49-69），版本状态挂在 inbound（i.localBypassRules.tc 等）。B2d 接线须按需取当前后端，
 后端重建后不得沿用旧实例；建议届时加「重建后规则集写入新后端」单测。
 结论：**N1c+B3 通过、N4f 通过，均移「待合」；须按 n1c-b3 → n4f 顺序合入**（n4f 基于 7189600）。
+
+## 64. B2c-3 第 1 部分：接口锁（wip/feat/b1b-ext-7@2498d6b）— 通过；整批仍待 §62 mutex 修复与 B2c-3 余下部分
+
+对照 sing-ebpf 57b271b runtime/tc_netlink.go:24-48、:108-173，tc_dataplane_lock_test.go:59-103。
+- L1–L4 一致（确认）：槽名 `@sing-ebpf-tc-<index>`（slot 0）/ `…/<n>`；16 槽满 `interface <n> is already managed by 16 sing-ebpf runtimes`，其他错误
+  `lock TC eBPF interface <n>: <e>`；取到槽后 reclaim，失败先释放槽再 cause `reclaim stale TC filters on interface <n>`（Go 的 slot.Close 不会失败）；
+  reclaim：链路不在即返回，ingress→egress，列举 absent（ENOENT/ENODEV/ESRCH/EINVAL）跳过，只删本槽各角色各代与 slot 0 的 legacy `sb[ioc]`+1–3 位 hex，
+  删 absent 也算成功；legacy 判定拒 `+`、长度 4–6，与 Go `strconv.ParseUint(s,16,16)` 一致。
+- TestTCInterfaceLockSlotsArePerIndex 对应 `l1_slots_are_per_index`（逐槽 0..15、满后再取失败、另一 index 从 0 起、释放的槽被下一个取到）（确认）。
+- 复跑（确认）：core-ebpf-tc 348 passed / 5 ignored，rustfmt --check 通过（ckbuild 2）；零 Go；无本机路径。
+未完（确认）：§62 的 routing allocation mutex 生命周期尚未修（2498d6b 未动 routing.rs）；isolated delivery、TcDataPlaneOps 实现未到。
+结论：**接口锁部分通过**；ext-7 整支仍按「B2c-3 完成 + §62 修复」后一次正式送审，届时只复核增量。
