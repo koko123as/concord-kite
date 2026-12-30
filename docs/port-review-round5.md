@@ -956,3 +956,25 @@ Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执�
   config、tc 282 passed / 5 ignored（含新 goref_populate，CI 无驱动直接返回）、runtime-core 73、workspace、udp-nat、maps+probe、selfbypass、abi+asm+loader）。
 - 未覆盖（推断）：ext crate（core-ebpf-ext 作业）与 privileged-tc 不在 pretest 内；§63 只在 46babd8 单独上 check 过 ext，与 EJOIN/N5f 合后的 ext 编译待 PR run 的 core-ebpf-ext 作业确认。
 结论：**批 12 可 push**；最终以 PR #36 run 七作业结论为准（队列 I3）。
+
+## 67. netproxy N1+N3：feat/netproxy-r10@f2c8340（7f91182、5b717c4、f2c8340，基于 8704c72）— 通过，附一条登记
+
+对照 sagernet/sing 12cf03d common/exceptions/multi.go:11-51、error.go:21-34、cause.go:3-27；sing-box e04d310 protocol/ebpf/lifecycle_close.go:32-84、
+lifecycle_start.go:589-594、lifecycle_retry.go:30。
+- runtime-core `cleanup::join_errors`（确认，读代码）：新 `SingError{text, parts}`，单个错误 parts=[text]，join 结果 parts=去重后的成员；join 时逐个展开 parts
+  再按文本去重保序，0→None、1→该错误本身、≥2→`(a | b)` 且 parts 保留成员——与 `E.Errors` = FilterNotNil→ExpandAll（递归）→UniqBy→switch 一致；
+  因成员本身已是叶子，递归展开等价。`cause()` 产出普通文本（再经 `SingError::new` 成单个错误），与 `causeError.Unwrap() error`（单个，不被 Expand）一致。
+- 调用点（确认）：Resources::close 每项 `name: err` 为 cause 保持整体，最终一次 join；close_resources 对 resources 与 self_bypass 一次 join（:84 单个 E.Errors）；
+  retry 一次 join 后再 cause（lifecycle_retry.go:30）；combine_start_error 展开 start 错误、cleanup 错误在 cause 下保持整体（:589-594）。单测 E6/E7 与
+  named_resource_error_stays_whole 覆盖三种形态。
+- config `redirect::join_errors`（推断，未在 up/ 定位 redirect_route.go:66-73 原文，JuiceFS 上 grep 超时）：改 `pub(crate)`，文档说明输入只有 E.New/E.Cause 单错误、无需展开；
+  新单测断言同文本冲突去重为单错误、两条为 `(…)`。依据成立的前提是调用方不传 joined 错误，crate 内可见性已收紧，可接受。
+- N3（确认）：tc error.rs 测试只改注释与变量名，断言未变（`(a | b)` 与 `join(a,a)==a`），与 multi.go:30-34 一致。
+- **登记（推断，不阻塞）**：Go 的 `Expand` 按接口 `MultiError{Unwrap() []error}` 判定，标准库 `errors.Join` 与 `E.Cause1` 的结果也会被展开；
+  `SingError::new` 文档称「来自 sing exceptions 之外的文本」一律单错误，对 errors.Join 不成立。钉住版关闭路径里有 errors.Join（如 sing-ebpf runtime/deadline_pool.go:426、
+  internal/core/self_bypass.go:1408），若其错误经 Rust 端以文本传入上述 join，会与 Go 的展开/去重不同（且 Go 的 errors.Join 文本以 "\n" 分隔）。
+  建议改文档或在对应资源移植时用 joined `SingError` 承载；列入 netproxy 后续。
+- 复跑（确认，review 本地 detached @f2c8340，ckbuild 1）：fmt --all --check 0；runtime-core 82 passed；config 270 passed（另 goref_bypass_rule_set 1，CI 无驱动返回）；
+  tc `--lib error` 30 passed。零 Go；diff 无本机路径；作者 fk-box bot。ext 的两处改动（interfaces.rs `.map(String::from)`、listener.rs 类型改 SingError）
+  未本地编译（推断类型正确），以合入后 PR run 的 core-ebpf-ext 作业为准。与 integrate/ebpf@18350f0 `git merge-tree` 无冲突（树 17d2544）。
+结论：**N1、N3 通过，移「待合」**；登记一条 errors.Join 展开差异（推断）。
