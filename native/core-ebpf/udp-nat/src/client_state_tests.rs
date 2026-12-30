@@ -221,31 +221,8 @@ fn test_udp_client_table_shards_spread_across_client_address() {
     assert!(shards.len() >= 2);
 }
 
-#[test]
-fn test_udp_client_table_initial_bind_failure_cleans_up_unowned_state() {
-    let t = Table::default();
-    let closed = Backend { closed: true, ..Default::default() };
-    let k = key(UdpSessionScope::LocalTc, 9001, 2);
-    let client = a("192.0.2.25:53001");
-    let dest = a("1.1.1.1:53");
-    let asg = Assignment { socket_cookie: 9001, interface_index: 2, ..Default::default() };
-    // 1. a failed first bind leaves no unowned empty state
-    assert!(t.bind_tc_assignment(&k, &closed, client, dest, 0, &asg).is_err());
-    assert!(t.load(&k).is_none() && t.count() == 0);
-    // 2. an existing binding survives a failed bind of another destination
-    t.set_direct_binding(&k, dest, &[], 9001);
-    let existing = t.load(&k).unwrap();
-    assert!(t.bind_tc_assignment(&k, &closed, client, a("8.8.8.8:53"), 0, &asg).is_err());
-    let current = t.load(&k).unwrap();
-    assert!(Arc::ptr_eq(&current, &existing) && t.count() == 1);
-    assert!(current.redirect_binding(&dest).is_some());
-    t.delete_with_cleanup(&k, &current);
-    // 3. a NAT-claimed session without bindings is not evicted either
-    let claimed = t.claim_nat_state(&k);
-    assert!(t.bind_tc_assignment(&k, &closed, client, dest, 0, &asg).is_err());
-    assert!(Arc::ptr_eq(&t.load(&k).unwrap(), &claimed));
-    t.delete_with_cleanup(&k, &claimed);
-}
+// test_udp_client_table_initial_bind_failure_cleans_up_unowned_state retired with the table-level
+// bindTCAssignment (MIGRATION.md「D1」; not in the pinned beta.6-reF1nd.1).
 
 #[test]
 fn tc_assignment_binding_reuses_republishes_and_rejects_stale() {
@@ -254,21 +231,24 @@ fn tc_assignment_binding_reuses_republishes_and_rejects_stale() {
     let k = key(UdpSessionScope::LocalTc, 7, 3);
     let (client, dest) = (a("192.0.2.10:53000"), a("1.1.1.1:443"));
     let asg = Assignment { socket_cookie: 7, interface_index: 3, generation: 1, last_seen: 10, ..Default::default() };
-    t.bind_tc_assignment(&k, &be, client, dest, 3, &asg).unwrap();
+    t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 3, &asg).unwrap();
     let s = t.load(&k).unwrap();
     assert_eq!((be.acquired.load(Ordering::SeqCst), s.process_socket_cookie()), (1, 7));
     // a kernel activity refresh (LastSeenNS only) pins nothing again
     let seen = Assignment { last_seen: 99, ..asg.clone() };
-    t.bind_tc_assignment(&k, &be, client, dest, 3, &seen).unwrap();
+    t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 3, &seen).unwrap();
     assert_eq!(be.acquired.load(Ordering::SeqCst), 1);
     // a delayed batch carrying an older publication than the map's is stale
     *be.map.lock().unwrap() = Some(Assignment { generation: 3, ..asg.clone() });
     let old = Assignment { generation: 2, ..asg.clone() };
-    assert_eq!(t.bind_tc_assignment(&k, &be, client, dest, 3, &old), Err(ClientStateError::AssignmentStale));
+    assert_eq!(
+        t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 3, &old),
+        Err(ClientStateError::AssignmentStale)
+    );
     assert!(t.load(&k).is_some(), "a stale batch keeps the bound session");
     // the map's own publication replaces the binding: new route first, then the old one released
     let newer = Assignment { generation: 3, last_seen: 5, ..asg.clone() };
-    t.bind_tc_assignment(&k, &be, client, dest, 3, &newer).unwrap();
+    t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 3, &newer).unwrap();
     assert_eq!((be.acquired.load(Ordering::SeqCst), be.released.lock().unwrap().clone()), (2, vec![1]));
     assert_eq!(s.redirect_binding(&dest).unwrap().tc_assignment, Some(newer.clone()));
     // a reply alias borrows a same-family return route
@@ -294,13 +274,13 @@ fn shared_path_tracks_the_source_mac() {
     let k = key(UdpSessionScope::SharedTc, 0, 4);
     let (client, dest) = (a("192.0.2.10:53000"), a("1.1.1.1:443"));
     let asg = Assignment { shared: true, mac: Some([2, 0, 0, 0, 0, 9]), interface_index: 4, ..Default::default() };
-    t.bind_tc_assignment(&k, &be, client, dest, 4, &asg).unwrap();
+    t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 4, &asg).unwrap();
     let s = t.load(&k).unwrap();
     assert_eq!(s.source_mac_address(), vec![2, 0, 0, 0, 0, 9]);
     // a MAC change is a new publication: checked against the map, then pinned again
     let moved = Assignment { mac: Some([2, 0, 0, 0, 0, 10]), ..asg.clone() };
     *be.map.lock().unwrap() = Some(moved.clone());
-    t.bind_tc_assignment(&k, &be, client, dest, 4, &moved).unwrap();
+    t.load_or_create(&k).bind_tc_assignment(&be, client, dest, 4, &moved).unwrap();
     assert_eq!(s.source_mac_address(), vec![2, 0, 0, 0, 0, 10]);
     assert_eq!(be.acquired.load(Ordering::SeqCst), 2, "a changed publication pins a new route");
 }

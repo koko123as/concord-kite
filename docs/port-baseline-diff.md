@@ -1,7 +1,8 @@
 # 旧基线移植 vs 钉住版：待对齐项（verify，2026-12-30）
 
 对照基线（用户定案 2026-12-30）：NetProxy go.sum 实际编进的 reF1nd/sing-box `v1.15.0-beta.6-reF1nd.1`（e04d310）、
-sing-ebpf `57b271b`、sing-tun `302c492`、sing `36ef201`、netlink `b006b90`。旧基线 sing-box `8fcc403`、
+sing-ebpf `57b271b`、sing-tun `6aa3075`（reF1nd）、sing `12cf03d`（reF1nd）、netlink `b006b90`（sing-tun/sing 按 sing-box go.mod 的
+replace；第六轮由 `302c492`/`36ef201` 切换，见文末「基线切换」）。旧基线 sing-box `8fcc403`、
 sing-ebpf `c897f17`、sing-tun `561a769` 只作参考。本文件登记本仓库按旧基线移植、而钉住版没有或不同的部分。
 行号均为钉住版行号，除非写明「旧」。udp-nat 的 D1–D4（表级 bindTCAssignment、ReadPacketContext、freelru Inserts、
 udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重复。
@@ -16,8 +17,9 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   钉住版没有 `pre_match.go`；`action_policy.go`、`interface_retry.go`、`shared_rewrite.go`、`lifecycle_start.go`、
   `inbound.go` 有差异。钉住版 sing-box 不调用 sing-ebpf 的 `UpdatePolicy`（grep 确认），只调
   `Update{Local,Shared}DestinationDecisions` / `UpdateDestinationDecisions`。
-- 钉住版 sing-box go.mod 有 `replace sing-ebpf => reF1nd/sing-ebpf v0.1.0-beta.8`，但只在 sing-box 作主模块时生效；
-  NetProxy 编进的是 require 的 `57b271b`（PINS.txt，review 代理建）。
+- 钉住版 sing-box go.mod 有 `replace sing-ebpf => reF1nd/sing-ebpf v0.1.0-beta.8`；NetProxy 在 sing-box 目录里构建，replace 生效。
+  proxy.golang.org 的 `.info`：reF1nd/sing-ebpf `v0.1.0-beta.8` 与 require 的 CHIZI-0618/sing-ebpf 伪版本是同一提交
+  `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，两种读法结论相同（确认）。
 
 ## B1 运行时策略更新：编译策略整体替换 → 只更新 bypass 目的 CIDR（确认差异，最大项）
 
@@ -48,6 +50,19 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   参考：钉住 inbound_policy.go 全文。理由：定案 1、2。
 - 归属建议：netproxy（与 Q-I「去掉 tc/monitor.rs 策略唤醒轮」同一处，见 B2），ext 接线由 b1b 配合。
 
+- 进展（netproxy，第七轮）：N1a 新模块 `config/src/bypass_rule_set.rs`（`BypassRuleSetScopes` 锁内状态机 +
+  `BypassRuleSets` worker，宿主接口 `BypassRuleSetHost`），按钉住 :17-266、:283-294 移植，单测 `bypass_rule_set_tests.rs`
+  逐条注明行号（含 inbound_policy_test.go:295、:391、:458 三条移植）。ext/tc 接线（替换 PolicyUpdater / UpdaterRuleSet）
+  为 N1b，未做。
+- 「确定性错误不重试」核对（确认）：钉住 e04d310 没有 `isDeterministicPolicyError`（grep 无），sing-ebpf 57b271b 也没有
+  `ErrPolicyCapacity` / `ErrImmutablePolicy`（grep 无；容量超限是普通 `E.New("TC eBPF bypass CIDR policy exceeds map capacity")`，
+  tc.go:1112-1114）。所以 `ruleset_retry.rs` 的 `is_deterministic_policy_error` → `Settled` 分支**不等于**钉住的
+  `requiresRebuild` 分支：钉住版刷新失败一律 `needsRetry = true`（:155），重试失败只有任一后端 `RequiresRebuild` 才
+  `Unrecoverable` 并停止重试（:208-219、:225-228），否则 `Recoverable`、每轮再试（容量错误也是）。
+  决定：按钉住版（新模块不做确定性分类，单测 `retry_failure_is_recoverable_even_for_a_capacity_error`）；
+  参考 inbound_policy.go:147-161、:203-234；理由：定案 1。`ruleset_retry.rs` 与旧 PolicyUpdater 在 N1b 接线换掉后按
+  MIGRATION.md 退役流程登记。
+
 ## B2 TC 接口循环没有策略唤醒通道（确认差异；与 netproxy Q-I 重叠）
 
 - 现状：`tc/src/monitor.rs` `run_tc_interface_monitor_with_updater` / `_with_policy_warnings`（policy_update 钩子、
@@ -56,6 +71,14 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   没有 `policyUpdates` 通道与 `triggeredByPolicy` 分支（旧 :226-296）；规则集刷新在 B1 的独立 worker 里，失败只
   `notifyTCInterfaceUpdate()`，由下一轮 `update` 里的 `retryBypassRuleSetIfNeededLocked` 重试。
 - 决定：按钉住版去掉策略轮；bypass 规则集重试只经 update 轮。归属：netproxy（Q-I 已在做，本项补充依据）。
+- 核实（N2，确认，已随 Q-I 完成）：`runtime-core/src/retry.rs` `Wake` 只有 Update/DriftCheck/Timer，对应钉住
+  interface_retry.go:239-247 的三个 select 分支；`TcUpdateOutcome` 三个分量（shared_rewrite/general/bypass_rule_set）对应
+  :264-268；tc/runtime-core/ext 无 `Wake::Policy`、`notify_policy`、`triggered_by_policy`（grep）。worker 的
+  `refresh_dirty_rule_sets`（tc/src/monitor.rs，inbound_policy.go:135-161）失败只 `notify_update`，成功不唤醒；update 轮里
+  `update_tc_interfaces` 先 sweep 再 rule-set 重试（interface_reconcile.go:95-96）。NetProxy 出货核心即 e04d310，故以此为准。单测：monitor.rs
+  `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`、Settled 不唤醒一条，及 retry/tests.rs
+  `loop_wakes_are_exactly_the_pinned_select_cases`。残留：config `policy_update.rs` 的 `wake_policy_update*`、ext
+  `WakePolicyUpdateIfDirty` 启动步是旧 PolicyUpdater 的 worker 唤醒（不是接口循环），随 B3/N1c 删除并经 MIGRATION.md 退役。
 
 ## B3 启动顺序：初始策略 = compileActionPolicy，bypass 规则集在后端启动后接入（确认差异）
 
@@ -67,6 +90,10 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 - Rust（确认）：`runtime-core/src/start.rs:284-310` `StartStage::ORDER` 按旧顺序：`StartPolicySubscriptions`（第 4 步，编译前）、`CompileInitialPolicy`/`CommitInitialPolicy`（候选）、`RecordInitialPolicyBackends`（在 `StartSharedRewriteDataPlane` 之后）、`WakePolicyUpdateIfDirty`（在 `StartTcInterfaceMonitor` 之后）；ext `executor.rs:460-490` 实现这三步。
 - 钉住顺序（lifecycle_start.go:78-130）：resolveAndroidUIDPolicy → compileActionPolicy → checkKernelCapabilities → startProcessTracker → startTCListenersIfNeeded → startCgroupDataPlane → setupLocalRoutes → startTCDataPlane → **startBypassRuleSets**（:122，TC 之后、startSharedRewriteDataPlane 之前）→ startSharedRewriteDataPlane → cgroup attach …。即 Rust 应删 3 个旧步骤、在 StartTcDataPlane 与 StartSharedRewriteDataPlane 之间加 StartBypassRuleSets（失败文案 `initialize TC eBPF bypass_rule_set`），并更新 ORDER 的单测。
 - 决定：按钉住版顺序与错误文案。归属：b1b（ext 接线）+ netproxy（config）。
+- 完成（N1c/B3，feat/netproxy-n1c-b3）：`StartStage::ORDER` 22 步按 lifecycle_start.go:70-160（`CompileActionPolicy`、
+  `StartBypassRuleSets` 在 `StartTcDataPlane` 与 `StartSharedRewriteDataPlane` 之间），单测 `start_order_is_the_pinned_start_inbound`；
+  ext 以 `tc::bypass_host::RuleSetHost` 运行 `BypassRuleSets`；旧 PolicyUpdater、`wake_policy_update*`、`WakePolicyUpdateIfDirty`、
+  ruleset_retry 确定性分支退役（MIGRATION.md）。
 
 ## B4 pre_match.go 钉住版不存在（确认）
 
@@ -75,6 +102,10 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   （docs/ebpf-config.md 已定），所以多数分支不可达（推断）。
 - 钉住 `action_policy.go`：无上述函数（diff 204 行）。
 - 决定：按钉住版；不可达代码与其测试走退役流程登记，可观察行为须与钉住 action_policy.go 一致（逐函数复核）。归属：netproxy。
+- 完成（N4，feat/netproxy-b4）：删 `config/src/pre_match.rs`；`compile_action_policy`（:118-171）、
+  `fake_ip_force_intercept_required`（:187-210）、`needs_lpm_policy`（lifecycle_start.go:564-587）与 runtime-core `start.rs` 同名函数
+  去掉 pre-match 项；常量移入 action_policy.rs（:99-116）。fingerprint / `build_candidate_policy` 属旧 PolicyUpdater，随 N1c/B3 退役。
+  退役用例登记 native/concordd/tests/MIGRATION.md。新单测 `b4_*` 三条。
 
 ## B5 shared packet-rewrite：flow cache 判定与初始目的策略（确认差异）
 
@@ -123,11 +154,36 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 
 ## B9 sing-tun 监视器（b1b 已登记两项，本文件只做索引）
 
-- `monitor_linux.go` Android 不加 RTNLGRP_TC：b1b `feat/b1b-ext-3@1f47547` 已改（待审）。
+- `monitor_linux.go` RTNLGRP_TC：1f47547（470cea7 合入）按 302c492 去掉；基线切换后按 6aa3075 :89-95 恢复（见文末）。
 - `monitor_shared.go` defaultInterfaceMonitor 无 closed 标志、`monitor_linux_default.go` 去掉 runInNetworkNamespace：b1b 已登记待审查定。
 - `tun_rules.go` 差异只是旧版新增的 Windows split routes（旧 :113-115,154-159,213-218，`runtime.GOOS == "windows"`），`BuildAndroidRules`/`userEnd` 未变，`config/src/android_uid.rs` 无需改（确认）。
 - 另有差异文件（未逐行核）：`monitor.go`、
   `redirect_route_*_android.go`；钉住版没有 `redirect_tethering_*_linux.go`、`redirect_route_{bypass,vpnservice}_linux.go`。
+
+## 基线切换：sing-tun 302c492 → 6aa3075、sing 36ef201 → 12cf03d（verify 第六轮，fix/baseline-6aa3075）
+
+依据：reF1nd/sing-box e04d310 go.mod:88、:92 的 replace（`reF1nd/sing v0.9.7-0.20261223121007-12cf03d6104f`、
+`reF1nd/sing-tun v0.9.7-0.20261226052615-6aa30750120b`），NetProxy 在该目录 go build，replace 生效。完整 SHA 与 h1 见仓库外
+Go 参照的 PINS.txt。302c492 是 6aa3075 的祖先（中间 11 个提交），36ef201 是 12cf03d 的祖先（中间 4 个提交）（确认）。
+
+- sing-tun 302c492..6aa3075 中本仓库移植过的文件只有 `monitor_linux.go` 变了：0fa7810 在 :89-95 加回 Android 的
+  `NETLINK_ADD_MEMBERSHIP RTNLGRP_TC`（失败 `logger.Debug("TC notifications unavailable: ", err)`）。
+  `monitor_shared.go`、`monitor_linux_default.go`、`monitor_android.go`、`packages.go`、`tun_rules.go` 无差异（确认，git diff）。
+  - 决定：按 6aa3075 恢复（`tc/src/rtnl_monitor.rs::join_tc_notifications`），测试 14b `android_subscription_joins_tc_group`、
+    14c `tc_membership_refusal_only_logs_debug`；替换 1f47547 的 `android_subscription_has_no_tc_group`。
+  - 6aa3075 的 `monitor_linux.go` 与旧 561a769 逐字相同，原注明 @561a769 的行号继续有效；`monitor_shared.go` 与 302c492
+    相同，447e3c4/579b101 的 close 行为（只注销回调、已排定检查照跑、失败照样每秒重排）与 6aa3075 一致，不改行为，只把
+    注释的版本号改为 @6aa3075。`monitor_linux_default.go` 行号 :48-52（561a769）→ :44-48，`checkDefaultRoute` → `checkUpdate`
+    （6aa3075/302c492 没有 runInNetworkNamespace）；`monitor.go:48` → :47。
+- sing 36ef201..12cf03d：只改 `common/bufio`、`common/network/gso.go`、`common/udpnat/service.go`、`common/udpnat2/conn.go`
+  （ReadPacket：缓冲区满返回 `io.ErrShortBuffer`，否则 `Write(packet.Bytes())`，零长度包不再当 EOF）。本仓库移植/引用的
+  `contrab/freelru/lru.go`、`common/buf/buffer.go`、`alloc.go` 无差异，udp-nat 里注明 @36ef201 的行号与常量（GO_PACKET_OVERHEAD
+  等）继续有效（确认）。本仓库没有移植 sing 的 udpnat/udpnat2。
+- udp-nat ReadPacket（sing-box `protocol/ebpf/udp_nat.go`:614-626，与 sing 12cf03d udpnat2 同形：缓冲区满 →
+  `io.ErrShortBuffer`，包照样出队并释放；否则写入；零长度包返回 0 字节 + 目的地址）：由 netproxy D1
+  （feat/netproxy-align@3bd8f24 起）的 `UdpNatConn::read_packet_into` + `PacketRead::ShortBuffer` 移植，
+  测试 `udp-nat/src/service_tests.rs` 的 TestUDPNATReadPacketEmptyDatagram（udp_nat_test.go:699-749）含满缓冲段。
+  与 6aa3075/12cf03d 一致，本分支不改（确认：ReadPacket 在 e04d310 与基线切换无关，sing 改动不进本仓库移植的文件）。
 
 ## 复核方法（可复现）
 

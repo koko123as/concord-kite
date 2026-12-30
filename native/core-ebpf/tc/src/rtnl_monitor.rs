@@ -1,9 +1,10 @@
 //! The listener's own rtnetlink monitors (B1b b.8): link / address / route (and on Android rule)
 //! notifications, debounced, and the default interface they imply.
 //!
-//! sing-tun @561a769 `monitor_linux.go::{NewNetworkUpdateMonitor, Start, loopRead, isNetworkUpdate,
+//! sing-tun @6aa3075 (reF1nd, the version reF1nd/sing-box e04d310 ships; monitor_linux.go is
+//! identical to @561a769, monitor_shared.go to @302c492) `monitor_linux.go::{NewNetworkUpdateMonitor, Start, loopRead, isNetworkUpdate,
 //! loopUpdate, Close}` and `monitor_shared.go::{emit, defaultInterfaceMonitor.{Start,
-//! delayCheckUpdate, postCheckUpdate, Close}}`, `monitor_linux_default.go::checkDefaultRoute`
+//! delayCheckUpdate, postCheckUpdate, Close}}`, `monitor_linux_default.go::checkUpdate`
 //! (the lookup itself is `core-ebpf-probe::default_iface`, which also does Android's rule-table
 //! walk). concord's hooks give the default network only after `Engine::reset_network`
 //! (`InterfaceUpdated`, interface_events.go:31); these are sing-box's owned-monitor path
@@ -19,12 +20,18 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use core_ebpf_maps::Errno;
+
+use crate::assignment_store::errno_text;
+
 pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
 pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV4_RULE: u32 = 0x80;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
+/// monitor_linux.go:92 `unix.RTNLGRP_TC`
+pub const RTNLGRP_TC: i32 = 4;
 pub const RTNLGRP_IPV6_RULE: u32 = 19;
 /// monitor_linux.go:26 `netlinkReceiveBufferSize`
 pub const NETLINK_RECEIVE_BUFFER_SIZE: i32 = 1 << 20;
@@ -290,13 +297,23 @@ fn bind_groups(fd: &OwnedFd, groups: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// monitor_linux.go:73-88 (sing-tun @302c492): the groups are the whole subscription. The pinned
-/// sing-tun joins no RTNLGRP_TC membership on Android — that block (`NETLINK_ADD_MEMBERSHIP
-/// RTNLGRP_TC`, "TC notifications unavailable") exists only in @561a769 lines 89-95 and is not
-/// ported. Decision: NetProxy's go.sum pins 302c492 (module zip h1:nALA8ean…, sum.golang.org), so
-/// Rust joins exactly the bind groups.
+/// monitor_linux.go:73-88 (sing-tun @6aa3075): bind the network groups (Android adds the rule groups).
 fn subscribe(fd: &OwnedFd, android: bool) -> Result<(), i32> {
     bind_groups(fd, network_groups(android))
+}
+
+/// monitor_linux.go:89-95 (sing-tun @6aa3075, the version reF1nd/sing-box e04d310 go.mod replaces
+/// sing-tun with): on Android, after the groups are bound, also join RTNLGRP_TC. The membership is
+/// optional: a refusal is logged at Debug ("TC notifications unavailable: <err>", the error as Go's
+/// `unix.Errno` text) and Start goes on
+/// with the existing subscriptions. Off Android nothing is joined.
+fn join_tc_notifications(fd: &OwnedFd, android: bool, log: &MonitorLog) {
+    if !android {
+        return;
+    }
+    if let Err(e) = setsockopt_int(fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
+        log(MonitorLevel::Debug, &format!("TC notifications unavailable: {}", errno_text(Errno(e))));
+    }
 }
 
 fn setsockopt_int(fd: &OwnedFd, level: i32, name: i32, value: i32) -> Result<(), i32> {
@@ -349,11 +366,9 @@ impl NetworkUpdateMonitor {
             if e == libc::EOPNOTSUPP || e == libc::EACCES {
                 return Ok(());
             }
-            return Err(MonitorError::Os(format!(
-                "subscribe netlink groups: {}",
-                std::io::Error::from_raw_os_error(e)
-            )));
+            return Err(MonitorError::Os(format!("subscribe netlink groups: {}", errno_text(Errno(e)))));
         }
+        join_tc_notifications(&fd, self.android, &self.log);
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
             let _ = setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, NETLINK_RECEIVE_BUFFER_SIZE);
         }
@@ -430,21 +445,44 @@ fn read_loop(fd: OwnedFd, closed: Arc<AtomicBool>, log: MonitorLog, filter: bool
         }
         // SAFETY: buffer is valid for its length.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        let read_err = if n < 0 { Some(errno()) } else { None };
-        match read_err {
-            Some(libc::EAGAIN) | Some(libc::EINTR) => continue,
-            Some(libc::ENOBUFS) | None => {}
-            Some(e) => {
+        let read_ok = match read_step(n, if n < 0 { Some(errno()) } else { None }) {
+            ReadStep::Retry => continue,
+            ReadStep::Process { read_ok } => read_ok,
+            ReadStep::Fail(message) => {
                 if !closed.load(Ordering::Acquire) {
-                    log(MonitorLevel::Error, &format!("read netlink socket: {}", std::io::Error::from_raw_os_error(e)));
+                    log(MonitorLevel::Error, &message);
                 }
                 return;
             }
-        }
-        if !read_is_update(read_err.is_none(), filter, &buffer[..n.max(0) as usize]) {
+        };
+        if !read_is_update(read_ok, filter, &buffer[..n.max(0) as usize]) {
             continue;
         }
         let _ = updates.try_send(());
+    }
+}
+
+/// What one `recv` on the monitor socket leads to.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadStep {
+    /// EAGAIN / EINTR: Go's `os.File.Read` waits in the poller and retries EINTR itself.
+    Retry,
+    /// Data, or ENOBUFS (`read_ok == false`, monitor_linux.go:110 `!errors.Is(err, unix.ENOBUFS)`).
+    Process { read_ok: bool },
+    /// monitor_linux.go:110-116: any other error ends the loop with `read netlink socket: ` + err.
+    Fail(String),
+}
+
+/// monitor_linux.go:100,108-116 (6aa3075): the socket is `os.NewFile(fd, "netlink")`, so a failed
+/// read is an `*os.PathError` reading `read netlink: <errno>`, and a 0-byte read on a non-empty
+/// buffer is `io.EOF` (poll.FD ZeroReadIsEOF; os.File.wrapErr leaves EOF unwrapped).
+fn read_step(n: isize, err: Option<i32>) -> ReadStep {
+    match err {
+        Some(libc::EAGAIN) | Some(libc::EINTR) => ReadStep::Retry,
+        Some(libc::ENOBUFS) => ReadStep::Process { read_ok: false },
+        Some(e) => ReadStep::Fail(format!("read netlink socket: read netlink: {}", errno_text(Errno(e)))),
+        None if n == 0 => ReadStep::Fail("read netlink socket: EOF".to_owned()),
+        None => ReadStep::Process { read_ok: true },
     }
 }
 
@@ -490,7 +528,7 @@ fn update_loop(rx: mpsc::Receiver<()>, closed: Arc<AtomicBool>, min: Duration, e
 }
 
 /// The default interface as the monitor compares it: index and name. sing-tun's `InterfaceChanged`
-/// (monitor.go:48) also compares MTU, flags, hardware address and addresses; the TC loop only
+/// (monitor.go:47) also compares MTU, flags, hardware address and addresses; the TC loop only
 /// reads the name (`defaultInterfaceUpdated`), so a change of those alone emits nothing here
 /// (difference, recorded in the behaviour list).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,7 +557,7 @@ struct DefaultState {
     element: Option<CallbackId>,
 }
 
-/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @302c492): re-checks the default
+/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @6aa3075): re-checks the default
 /// route one second after the last network update and calls back on a change.
 ///
 /// Decision (review, closing behaviour): as monitor_shared.go:38-110 there is no closed flag.
@@ -627,7 +665,7 @@ impl DefaultInterfaceMonitor {
         self.lock().check_at
     }
 
-    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkDefaultRoute`;
+    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkUpdate`;
     /// runs after `close` too (no closed check upstream).
     pub fn post_check_update(&self) {
         let _check = self.check.lock().unwrap_or_else(|e| e.into_inner());

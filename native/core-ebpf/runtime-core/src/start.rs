@@ -29,10 +29,6 @@ pub enum SharedDataPlane {
 /// Policy inputs needsLPMPolicy / fakeIPForceInterceptRequired read (compiled counts).
 #[derive(Clone, Debug, Default)]
 pub struct PolicyInputs {
-    pub pre_match_destinations: usize,
-    pub pre_match_sources: usize,
-    pub pre_match_ports: usize,
-    pub pre_match_source_mac: usize,
     pub local_bypass_exclude: usize,
     pub shared_bypass_exclude: usize,
     pub local_bypass_private: bool,
@@ -92,17 +88,13 @@ impl StartConfig {
     }
 }
 
-/// action_policy.go::fakeIPForceInterceptRequiredFor.
+/// e04d310 action_policy.go:187-210 fakeIPForceInterceptRequired (no pre-match terms, B4).
 pub fn fake_ip_force_intercept_required(cfg: &StartConfig, shared: bool) -> bool {
     let p = &cfg.policy;
     if !p.fake_ip_ipv4 && !p.fake_ip_ipv6 {
         return false;
     }
-    if p.fake_ip_icmp_reply
-        || p.pre_match_destinations > 0
-        || p.pre_match_ports > 0
-        || shared && (p.pre_match_sources > 0 || p.pre_match_source_mac > 0)
-    {
+    if p.fake_ip_icmp_reply {
         return true;
     }
     if shared {
@@ -123,13 +115,10 @@ pub fn fake_ip_force_intercept_required(cfg: &StartConfig, shared: bool) -> bool
         || p.local_bypass_rule_sets
 }
 
-/// lifecycle_start.go::needsLPMPolicy.
+/// e04d310 lifecycle_start.go:564-587 needsLPMPolicy (no pre-match terms, B4).
 pub fn needs_lpm_policy(cfg: &StartConfig) -> bool {
     let p = &cfg.policy;
     let (local, shared) = (cfg.local_enabled(), cfg.shared_enabled());
-    if p.pre_match_destinations > 0 || shared && p.pre_match_sources > 0 {
-        return true;
-    }
     if (local && (p.local_bypass_exclude > 0 || p.local_bypass_private))
         || (shared && (p.shared_bypass_exclude > 0 || p.shared_bypass_private))
     {
@@ -256,24 +245,21 @@ pub enum StartStage {
     ResetDefaultInterfaceWarnings,
     ReclaimPreviousTcDataPlane,
     ResolveAndroidUidPolicy,
-    StartPolicySubscriptions,
-    CompileInitialPolicy,
-    CommitInitialPolicy,
+    CompileActionPolicy,
     CheckKernelCapabilities,
     StartProcessTracker,
     StartTcListeners,
     StartCgroupDataPlane,
     SetupLocalRoutes,
     StartTcDataPlane,
+    StartBypassRuleSets,
     StartSharedRewriteDataPlane,
-    RecordInitialPolicyBackends,
     AttachCgroupBackend,
     StartCgroupRecoveryScheduler,
     StartCgroupUdpReleaseReader,
     EnableTcBackend,
     StartTcAssignmentJanitor,
     StartTcInterfaceMonitor,
-    WakePolicyUpdateIfDirty,
     LogCgroupRuntime,
     LogTcRuntime,
     StartUdpReplySweeper,
@@ -281,28 +267,30 @@ pub enum StartStage {
 }
 
 impl StartStage {
-    pub const ORDER: [StartStage; 25] = [
+    /// e04d310 lifecycle_start.go:70-160 `startInbound`: the action policy is compiled up front
+    /// (:82-86, `compileActionPolicy`); the bypass rule sets start once the TC data plane is up
+    /// (:122-124), before the shared rewrite. The 8fcc403 policy-updater stages
+    /// (startPolicySubscriptions, commitInitialPolicyCandidate, recordInitialPolicyBackends,
+    /// wakePolicyUpdateIfDirty) do not exist there (docs/port-baseline-diff.md B3).
+    pub const ORDER: [StartStage; 22] = [
         Self::ResetDefaultInterfaceWarnings,
         Self::ReclaimPreviousTcDataPlane,
         Self::ResolveAndroidUidPolicy,
-        Self::StartPolicySubscriptions,
-        Self::CompileInitialPolicy,
-        Self::CommitInitialPolicy,
+        Self::CompileActionPolicy,
         Self::CheckKernelCapabilities,
         Self::StartProcessTracker,
         Self::StartTcListeners,
         Self::StartCgroupDataPlane,
         Self::SetupLocalRoutes,
         Self::StartTcDataPlane,
+        Self::StartBypassRuleSets,
         Self::StartSharedRewriteDataPlane,
-        Self::RecordInitialPolicyBackends,
         Self::AttachCgroupBackend,
         Self::StartCgroupRecoveryScheduler,
         Self::StartCgroupUdpReleaseReader,
         Self::EnableTcBackend,
         Self::StartTcAssignmentJanitor,
         Self::StartTcInterfaceMonitor,
-        Self::WakePolicyUpdateIfDirty,
         Self::LogCgroupRuntime,
         Self::LogTcRuntime,
         Self::StartUdpReplySweeper,
@@ -314,7 +302,9 @@ impl StartStage {
         match self {
             Self::ReclaimPreviousTcDataPlane => Some("reclaim previous TC data plane"),
             Self::ResolveAndroidUidPolicy => Some("resolve Android UID policy"),
-            Self::CompileInitialPolicy => Some("compile eBPF policy"),
+            Self::CompileActionPolicy => Some("compile eBPF policy"),
+            // lifecycle_start.go:122-124
+            Self::StartBypassRuleSets => Some("initialize TC eBPF bypass_rule_set"),
             Self::SetupLocalRoutes => Some("configure eBPF redirect routes"),
             _ => None,
         }
@@ -345,7 +335,7 @@ pub fn stage_applies(stage: StartStage, cfg: &StartConfig, rt: RuntimeState) -> 
         }
         EnableTcBackend => rt.tc_backend,
         StartTcAssignmentJanitor => rt.tc_backend && !cfg.shared_rewrite(),
-        StartTcInterfaceMonitor | WakePolicyUpdateIfDirty => rt.tc_backend || rt.cgroup_backend || rt.shared_rewrite,
+        StartTcInterfaceMonitor => rt.tc_backend || rt.cgroup_backend || rt.shared_rewrite,
         // Early return when neither a TC data plane nor a shared rewrite runs.
         LogTcRuntime => rt.tc_data_plane || rt.shared_rewrite,
         StartUdpReplySweeper => {

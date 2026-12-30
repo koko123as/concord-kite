@@ -105,10 +105,16 @@ fn start_stages_follow_upstream_order_for_every_plane_combination() {
             assert!(is_subsequence(&e.ran), "{local:?}/{shared:?}: {:?}", e.ran);
             assert_eq!(e.ran.first(), Some(&StartStage::ResetDefaultInterfaceWarnings));
             assert_eq!(e.ran.last(), Some(&StartStage::LogStartupSummary));
-            // Policy is compiled and committed before the kernel probe, which precedes
-            // every attach.
+            // The action policy is compiled before the kernel probe, which precedes every attach;
+            // the bypass rule sets start after the TC data plane and before the shared rewrite
+            // (e04d310 lifecycle_start.go:82-86, :118-129), whatever the planes.
             let at = |s| e.ran.iter().position(|x| *x == s);
-            assert!(at(StartStage::CommitInitialPolicy) < at(StartStage::CheckKernelCapabilities));
+            assert!(at(StartStage::CompileActionPolicy) < at(StartStage::CheckKernelCapabilities));
+            assert!(at(StartStage::StartTcDataPlane) < at(StartStage::StartBypassRuleSets));
+            assert!(at(StartStage::StartBypassRuleSets).is_some());
+            if shared == S::PacketRewrite {
+                assert!(at(StartStage::StartBypassRuleSets) < at(StartStage::StartSharedRewriteDataPlane));
+            }
             assert!(at(StartStage::CheckKernelCapabilities) < at(StartStage::StartCgroupDataPlane));
             assert_eq!(at(StartStage::ResolveAndroidUidPolicy).is_some(), local != L::Off);
             assert_eq!(at(StartStage::SetupLocalRoutes).is_some(), local == L::Cgroup || shared == S::PacketRewrite);
@@ -126,6 +132,40 @@ fn start_stages_follow_upstream_order_for_every_plane_combination() {
             assert_eq!(at(StartStage::StartUdpReplySweeper).is_some(), tc);
         }
     }
+}
+
+// e04d310 lifecycle_start.go:70-160: exactly the pinned stages, in order (no 8fcc403 policy
+// updater stages; docs/port-baseline-diff.md B3).
+#[test]
+fn start_order_is_the_pinned_start_inbound() {
+    use StartStage::*;
+    assert_eq!(
+        StartStage::ORDER,
+        [
+            ResetDefaultInterfaceWarnings,
+            ReclaimPreviousTcDataPlane,
+            ResolveAndroidUidPolicy,
+            CompileActionPolicy,
+            CheckKernelCapabilities,
+            StartProcessTracker,
+            StartTcListeners,
+            StartCgroupDataPlane,
+            SetupLocalRoutes,
+            StartTcDataPlane,
+            StartBypassRuleSets,
+            StartSharedRewriteDataPlane,
+            AttachCgroupBackend,
+            StartCgroupRecoveryScheduler,
+            StartCgroupUdpReleaseReader,
+            EnableTcBackend,
+            StartTcAssignmentJanitor,
+            StartTcInterfaceMonitor,
+            LogCgroupRuntime,
+            LogTcRuntime,
+            StartUdpReplySweeper,
+            LogStartupSummary,
+        ]
+    );
 }
 
 #[test]
@@ -152,8 +192,13 @@ fn failed_stage_stops_start_rolls_back_and_wraps_cause() {
     let mut e = Exec::new(Some(StartStage::SetupLocalRoutes));
     let err = start_inbound(&c, &mut e, &mut Resources::default()).unwrap_err();
     assert_eq!(err, "configure eBPF redirect routes: boom");
-    let mut e = Exec::new(Some(StartStage::CompileInitialPolicy));
+    let mut e = Exec::new(Some(StartStage::CompileActionPolicy));
     assert_eq!(start_inbound(&c, &mut e, &mut Resources::default()).unwrap_err(), "compile eBPF policy: boom");
+    // lifecycle_start.go:122-124; the TC hook started before it is rolled back
+    let mut e = Exec::new(Some(StartStage::StartBypassRuleSets));
+    let mut res = Resources::default();
+    assert_eq!(start_inbound(&c, &mut e, &mut res).unwrap_err(), "initialize TC eBPF bypass_rule_set: boom");
+    assert!(!res.retains());
     let mut e = Exec::new(Some(StartStage::ReclaimPreviousTcDataPlane));
     assert_eq!(
         start_inbound(&c, &mut e, &mut Resources::default()).unwrap_err(),
@@ -255,9 +300,6 @@ fn needs_lpm_policy_skips_redundant_fake_ip_force_intercept() {
 fn needs_lpm_policy_reserves_for_rule_sets_and_scopes_by_plane() {
     let mut c = cfg(LocalDataPlane::Off, SharedDataPlane::PacketRewrite);
     c.policy.local_bypass_private = true;
-    c.policy.pre_match_sources = 1;
-    assert!(needs_lpm_policy(&c), "shared pre-match sources need LPM");
-    c.policy.pre_match_sources = 0;
     assert!(!needs_lpm_policy(&c), "local bypass-private is ignored without a local plane");
     c.policy.shared_bypass_rule_sets = true;
     assert!(needs_lpm_policy(&c), "an empty rule-set snapshot still reserves LPM");

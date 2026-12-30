@@ -2,9 +2,9 @@
 //! (`core_ebpf_runtime_core::start::StartStage::ORDER`), run by `start::start_inbound`.
 //!
 //! Wired here: the stages that need no data plane of their own (the default-interface warning
-//! reset, the previous TC data plane, the Android UID policy, the policy subscriptions and the
-//! initial policy, the kernel probe, the process tracker, the startup summary) and the TC interface
-//! monitor (b.8, [`crate::interfaces`]; its data plane slots stay empty until b.2). The TC, cgroup,
+//! reset, the previous TC data plane, the Android UID policy, the action policy, the kernel probe,
+//! the process tracker, the bypass rule sets, the startup summary) and the TC interface monitor
+//! (b.8, [`crate::interfaces`]; its data plane slots stay empty until b.2). The TC, cgroup,
 //! shared rewrite and UDP reply stages (B1b / B1c / B1d, docs/next-gaps/03) refuse with
 //! [`not_wired`] until their crates land, so a listener that needs them fails to start instead of
 //! running without a data plane.
@@ -13,14 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::ext::{EngineEvent, ListenerDeps};
 use core_ebpf_config::action_policy::{CompiledPolicyCandidate, PolicyInputs};
+use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, BypassRuleSets, ScopeState};
 use core_ebpf_config::config::LocalUidPolicy;
 use core_ebpf_config::inbound::InboundSpec;
 use core_ebpf_config::kernel_probe as probe_cfg;
-use core_ebpf_config::policy::CidrDecision;
-use core_ebpf_config::policy_update::{CandidateBuilder, PolicyUpdater, PreparedPolicyPlan, RuleSetSource};
-use core_ebpf_config::pre_match::PacketPolicy;
 use core_ebpf_config::prefix::Prefix;
-use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
+use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::kernel::{ProbeLevel, ProbeReport, ProbeStatus};
 use core_ebpf_runtime_core::lifecycle::{Resource, Resources};
 use core_ebpf_runtime_core::start::{
@@ -30,12 +28,12 @@ use core_ebpf_runtime_core::start::{
 use core_ebpf_selfbypass::process_tracker::{
     Decision as TrackerDecision, ProcessTracker, ProcessTrackerConfig, UidDecision as TrackerUidDecision,
 };
+use core_ebpf_tc::bypass_host::{NotifySlot, RuleSetHost};
 use core_ebpf_tc::rtnl_monitor::DefaultInterfaceMonitor;
 
 use crate::android::{android_users, PackagesList};
 use crate::interfaces::{
-    default_lookup, monitor_log, InboundWorkers, Interfaces, PolicyRuleSet, SharedInterfaces, TcInterfaceMonitor,
-    WorkersResource,
+    default_lookup, monitor_log, InboundWorkers, Interfaces, SharedInterfaces, TcInterfaceMonitor, WorkersResource,
 };
 use crate::socket_hook::Tracker;
 
@@ -49,13 +47,15 @@ pub fn not_wired(stage: StartStage) -> String {
 pub struct StartState {
     /// android_uid.go::resolveAndroidUIDPolicy writes `i.localPolicy`.
     pub local_policy: Option<LocalUidPolicy>,
-    /// inbound_policy.go `ruleStatusUnregister` / the rule-set subscriptions: the engine callback.
+    /// The rule-set callbacks (inbound_policy.go:86-87 `RegisterCallback`): the engine callback.
     pub subscriptions: Vec<concord_common::ext::Subscription>,
-    /// The policy half of the inbound (subscriptions, generations, confirmed policy, policyWake);
-    /// its worker is the TC interface update loop (B1b, interface_retry.go).
-    pub policy: Option<Arc<PolicyUpdater>>,
-    /// prepareInitialPolicyLocked → commitInitialPolicyCandidateLocked.
-    pub initial_plan: Option<PreparedPolicyPlan>,
+    /// lifecycle_start.go:82-86 `i.compiledPolicy` (with `localInitialDestinations` /
+    /// `sharedInitialDestinations`, action_policy.go:168-169).
+    pub compiled_policy: Option<CompiledPolicyCandidate>,
+    /// inbound.go:106 `policyWarnings`: the one limiter of the rule sets' worker and the loop.
+    pub policy_warnings: Arc<WarningLimiter>,
+    /// `notifyTCInterfaceUpdate` for the rule sets' worker: set while the interface loop runs.
+    pub notify: NotifySlot,
     /// What `lifecycleAccess` guards for the TC interface loop (b.8): the monitor state and the
     /// data plane slots.
     pub interfaces: Option<SharedInterfaces>,
@@ -69,52 +69,25 @@ pub struct StartState {
 }
 
 impl StartState {
-    /// stopPolicySubscriptions + stopBypassRuleSets (lifecycle_close.go).
+    /// inbound_policy.go:101-106 `stopBypassRuleSets` (lifecycle_close.go:88-93): the rule-set
+    /// callbacks go, then the worker and the scopes stop.
     pub fn stop_policy(&mut self) {
         self.subscriptions.clear();
-        if let Some(policy) = self.policy.take() {
-            policy.stop();
+        let bypass = self.workers.lock().unwrap_or_else(|e| e.into_inner()).bypass.take();
+        if let Some(bypass) = bypass {
+            bypass.stop();
         }
-        self.initial_plan = None;
-    }
-
-    /// The confirmed policy candidate (`currentCompiledPolicy`), once committed.
-    pub fn confirmed(&self) -> Option<CompiledPolicyCandidate> {
-        self.policy.as_ref().map(|p| p.confirmed())
     }
 }
 
-/// The engine's rule providers as the policy reads them (`RuleSet.ExtractIPSet`).
-pub struct EngineRuleSets<'a>(pub &'a ListenerDeps);
-
-impl RuleSetSource for EngineRuleSets<'_> {
-    fn destination_prefixes(&self, tag: &str) -> Option<Vec<Prefix>> {
-        let provider = self.0.engine.rule_provider(tag)?;
-        Some(provider.destination_cidrs().into_iter().filter_map(|(addr, bits)| Prefix::new(addr, bits)).collect())
-    }
-}
-
-/// action_policy.go::buildCandidatePolicy over the spec's inputs (concord's pre-match is empty).
-pub struct SpecCandidates(pub PolicyInputs);
-
-impl CandidateBuilder for SpecCandidates {
-    fn build(
-        &self,
-        local_dynamic: &[CidrDecision],
-        shared_dynamic: &[CidrDecision],
-        local_has_rule_sets: bool,
-        shared_has_rule_sets: bool,
-    ) -> Result<CompiledPolicyCandidate, PolicyError> {
-        self.0
-            .build_candidate_policy(
-                PacketPolicy::default(),
-                local_dynamic,
-                shared_dynamic,
-                local_has_rule_sets,
-                shared_has_rule_sets,
-            )
-            // compile errors carry no sing-ebpf sentinel: retried like a kernel error
-            .map_err(|e| PolicyError::new(PolicyErrorKind::Other, e.to_string()))
+/// `ruleSet.ExtractIPSet()` of an engine rule provider (inbound_policy.go:245-252); a provider the
+/// engine no longer has reads as empty.
+pub fn engine_ip_set(deps: &ListenerDeps, tag: &str) -> Vec<Prefix> {
+    match deps.engine.rule_provider(tag) {
+        Some(provider) => {
+            provider.destination_cidrs().into_iter().filter_map(|(addr, bits)| Prefix::new(addr, bits)).collect()
+        }
+        None => Vec::new(),
     }
 }
 
@@ -156,11 +129,7 @@ pub fn start_config(spec: &InboundSpec, deps: &ListenerDeps) -> StartConfig {
         shared_interfaces: spec.shared_options.interface.clone(),
         cgroup_path: spec.data_planes.cgroup_path.clone(),
         policy: RtPolicy {
-            // concord's pre-match is always empty (docs/ebpf-config.md, settled).
-            pre_match_destinations: 0,
-            pre_match_sources: 0,
-            pre_match_ports: 0,
-            pre_match_source_mac: 0,
+            // e04d310 needLPMPolicy (lifecycle_start.go:564-587): the inbound's own options only (no pre-match, B4)
             local_bypass_exclude: spec.local_bypass_exclude.len(),
             shared_bypass_exclude: spec.shared_bypass_exclude.len(),
             local_bypass_private: policy.bypass_private_address,
@@ -208,7 +177,6 @@ pub fn policy_inputs(spec: &InboundSpec, local_policy: &LocalUidPolicy) -> Polic
         fakeip_v4: spec.fakeip_v4,
         fakeip_v6: spec.fakeip_v6,
         fakeip_icmp_reply: spec.fakeip_icmp_reply,
-        pre_match: PacketPolicy::default(),
         local_has_rule_sets: !spec.local_bypass_rule_set.is_empty(),
         shared_has_rule_sets: !spec.shared_bypass_rule_set.is_empty(),
     }
@@ -312,45 +280,63 @@ impl EbpfExecutor<'_> {
         Ok(())
     }
 
-    /// inbound_policy.go::startPolicySubscriptions: a new session, then the engine callback, before
-    /// the initial plan reads any provider. `RuleProviderUpdated` is the rule-set callback
-    /// (updateRuleSetSubscription), `Reloaded` / `RuleStatusChanged` the route rule status one.
-    fn start_policy_subscriptions(&mut self) {
-        self.state.stop_policy();
-        let data_planes = &self.spec.data_planes;
-        let policy = Arc::new(PolicyUpdater::new(
-            data_planes.local_enabled(),
-            data_planes.shared_enabled(),
-            &self.spec.local_bypass_rule_set,
-            &self.spec.shared_bypass_rule_set,
-        ));
-        let session = policy.start_subscriptions();
-        let weak = Arc::downgrade(&policy);
-        let sub = self.deps.engine.subscribe(Box::new(move |event| {
-            let Some(policy) = weak.upgrade() else { return };
-            match event {
-                EngineEvent::RuleProviderUpdated { name } => policy.on_rule_set_updated(session, &name),
-                EngineEvent::Reloaded | EngineEvent::RuleStatusChanged => policy.on_route_rule_status_changed(session),
-                EngineEvent::ModeChanged(_) => {}
-            }
-        }));
-        self.state.subscriptions.push(sub);
-        self.state.policy = Some(policy);
+    /// lifecycle_start.go:82-86: `compileActionPolicy` (action_policy.go:118-171) from the inbound's
+    /// own options; its initial destinations start the bypass rule sets.
+    fn compile_action_policy(&mut self) -> Result<(), String> {
+        let compiled =
+            policy_inputs(self.spec, self.local_policy()).compile_action_policy().map_err(|e| e.to_string())?;
+        self.state.compiled_policy = Some(compiled);
+        Ok(())
     }
 
-    /// inbound_policy.go::prepareInitialPolicyLocked (preparePolicyPlanLocked(startup)).
-    fn compile_initial_policy(&mut self) -> Result<(), String> {
-        let Some(policy) = self.state.policy.clone() else {
-            return Err("eBPF policy subscriptions are not started".into());
+    /// lifecycle_start.go:122-124 `startBypassRuleSets` (inbound_policy.go:78-99): the engine
+    /// callback (each provider's `RegisterCallback(updateRuleSet(shared))`, :86-87), then both scopes'
+    /// startup refresh and the worker. A failed start leaves nothing running; the stage's error is
+    /// `initialize TC eBPF bypass_rule_set: ...`.
+    fn start_bypass_rule_sets(&mut self, resources: &mut Resources) -> Result<(), String> {
+        self.state.stop_policy();
+        let Some(compiled) = &self.state.compiled_policy else {
+            return Err("eBPF action policy is not compiled".into());
         };
-        let builder = SpecCandidates(policy_inputs(self.spec, self.local_policy()));
-        let plan = policy
-            .prepare_policy_plan(true, &EngineRuleSets(self.deps), &builder)
-            .map_err(|e| format!("compile eBPF policy: {e}"))?;
-        for line in &plan.warnings {
-            tracing::warn!("{line}");
+        let local = ScopeState {
+            rule_sets: self.spec.local_bypass_rule_set.clone(),
+            initial: compiled.local_initial_destinations.clone(),
+            ..Default::default()
+        };
+        let shared = ScopeState {
+            rule_sets: self.spec.shared_bypass_rule_set.clone(),
+            initial: compiled.shared_initial_destinations.clone(),
+            ..Default::default()
+        };
+        let deps = self.deps.clone();
+        let host = RuleSetHost::new(
+            Box::new(move |tag: &str| engine_ip_set(&deps, tag)),
+            Arc::new(|line: String| tracing::warn!("{line}")),
+            self.state.policy_warnings.clone(),
+            self.state.notify.clone(),
+        );
+        let bypass = BypassRuleSets::new(BypassRuleSetScopes::new(local, shared), host);
+        let (local_sets, shared_sets) =
+            (self.spec.local_bypass_rule_set.clone(), self.spec.shared_bypass_rule_set.clone());
+        let callback = bypass.clone();
+        let sub = self.deps.engine.subscribe(Box::new(move |event| {
+            // e04d310 registers only rule-set callbacks (no route rule status one)
+            if let EngineEvent::RuleProviderUpdated { name } = event {
+                if local_sets.contains(&name) {
+                    callback.update_rule_set(false);
+                }
+                if shared_sets.contains(&name) {
+                    callback.update_rule_set(true);
+                }
+            }
+        }));
+        if let Err(e) = bypass.start() {
+            drop(sub);
+            return Err(e.to_string());
         }
-        self.state.initial_plan = Some(plan);
+        self.state.subscriptions.push(sub);
+        self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).bypass = Some(bypass);
+        self.register_workers(resources);
         Ok(())
     }
 
@@ -423,18 +409,17 @@ impl EbpfExecutor<'_> {
     }
 
     /// interface_events.go::startTCInterfaceMonitor, with the bypass rule-set retry of each round
-    /// run by the listener's policy updater (no backend target until b.1).
+    /// (interface_reconcile.go:95-96; no backend target until B2d).
     fn start_tc_interface_monitor(&mut self, resources: &mut Resources) -> Result<(), String> {
         let interfaces = self.interfaces();
-        let policy = self.state.policy.clone();
-        let rule_set = policy.clone().map(|policy| {
-            let deps = self.deps.clone();
-            let builder = SpecCandidates(policy_inputs(self.spec, self.local_policy()));
-            PolicyRuleSet(Box::new(move |is_retry| {
-                policy.reconcile(is_retry, &EngineRuleSets(&deps), &builder, &mut [])
-            }))
-        });
-        let monitor = TcInterfaceMonitor::start(interfaces, self.deps, policy, rule_set)?;
+        let rule_sets = self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).bypass.clone();
+        let monitor = TcInterfaceMonitor::start(
+            interfaces,
+            self.deps,
+            rule_sets,
+            self.state.policy_warnings.clone(),
+            self.state.notify.clone(),
+        )?;
         self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).monitor = Some(monitor);
         self.register_workers(resources);
         Ok(())
@@ -466,18 +451,7 @@ impl StartExecutor for EbpfExecutor<'_> {
             // lifecycle_resources.go::closeTCDataPlane: nothing is held before B1b.
             ReclaimPreviousTcDataPlane => Ok(()),
             ResolveAndroidUidPolicy => self.resolve_android_uid_policy(),
-            StartPolicySubscriptions => {
-                self.start_policy_subscriptions();
-                Ok(())
-            }
-            CompileInitialPolicy => self.compile_initial_policy(),
-            CommitInitialPolicy => {
-                let (Some(policy), Some(plan)) = (self.state.policy.as_ref(), self.state.initial_plan.take()) else {
-                    return Err("eBPF initial policy was not compiled".into());
-                };
-                policy.commit_initial(plan);
-                Ok(())
-            }
+            CompileActionPolicy => self.compile_action_policy(),
             // lifecycle_start.go: `LocalInterface: i.currentDefaultInterfaceName()`. concord's hooks
             // expose no interface monitor, so this is the listener's own lookup (sing-box's owned
             // monitor path, core_ebpf_probe::default_iface); the monitor itself is B1b b.8.
@@ -486,20 +460,7 @@ impl StartExecutor for EbpfExecutor<'_> {
                 check_kernel_capabilities(cfg, &local_interface, probe_kernel)
             }
             StartProcessTracker => self.start_process_tracker(resources),
-            // inbound_policy.go::recordInitialPolicyBackendsLocked: no backend exists before B1b/B1c.
-            RecordInitialPolicyBackends => {
-                if let Some(policy) = &self.state.policy {
-                    policy.record_initial_backends(&[]);
-                }
-                Ok(())
-            }
-            // A change that arrived during startup wakes the worker (the TC update loop (B1b)).
-            WakePolicyUpdateIfDirty => {
-                if let Some(policy) = &self.state.policy {
-                    policy.wake_policy_update_if_dirty();
-                }
-                Ok(())
-            }
+            StartBypassRuleSets => self.start_bypass_rule_sets(resources),
             LogCgroupRuntime | LogTcRuntime => Ok(()),
             LogStartupSummary => {
                 tracing::info!(

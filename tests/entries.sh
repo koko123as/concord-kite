@@ -40,6 +40,12 @@ n=\$(cat "$T/boot.n" 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > "$T/boot.
 if [ \$n -gt "\$(cat "$T/boot.after" 2>/dev/null || echo 0)" ]; then echo 1; else echo 0; fi
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
+# pidof: the installed core runs while $T/pidof.running exists (its arguments to $T/pidof.args)
+cat > "$T/bin/pidof" <<EOF
+#!/bin/sh
+echo "pidof \$*" >> "$T/pidof.args"
+[ -e "$T/pidof.running" ] && echo 4242
+EOF
 cat > "$T/wrap" <<EOF
 #!/bin/sh
 case "\$1" in
@@ -48,7 +54,7 @@ case "\$1" in
 esac
 exec "$CONCORDD" "\$@"
 EOF
-chmod 755 "$T/bin/getprop" "$T/bin/sleep" "$T/wrap"
+chmod 755 "$T/bin/getprop" "$T/bin/sleep" "$T/bin/pidof" "$T/wrap"
 export PATH="$T/bin:$PATH"
 
 # the module zip as the installer extracted it to MODPATH
@@ -227,6 +233,40 @@ boot; settle
 fresh; modpath; printf '#!/bin/sh\necho "- Installing" ; exit 1\n' > "$M/files/bin/concordd"
 install true arm64; _rc=$?
 [ "$_rc" = 1 ] && grep -q '^abort: ! concordd install failed' "$T/ui" && grep -q '^ui: - Installing' "$T/ui" && ok "install: concordd install failed: the installer aborts" || bad "install failure not aborted (exit $_rc): $(cat "$T/ui")"
+# Q-A, NetProxy customize.sh (dfa0788) :99-111 stop_proxy_if_running, :115-120 restore_live_service,
+# :274 / :319-322 no update after a failed stop: an installed version on a running system (an old
+# concordd in the data directory) is stopped by itself first; a core that ran is started again
+# afterwards, also when the install fails; a failed stop restores the service and updates nothing
+qa_install() {   # $1 = the installed core runs (1/0), $2 = the old version's exit code, $3 = BOOTMODE
+  fresh; modpath; dbin; echo "core old" > "$D/bin/concord"; rm -f "$T/pidof.args" "$T/pidof.running"
+  [ "$1" != 1 ] || : > "$T/pidof.running"
+  echo "$2" > "$T/wrap.rc"
+  install "${3:-true}" arm64
+}
+qa_calls() { grep -o 'concordd service [a-z]*' "$T/calls" | tr '\n' ','; }
+qa_install 1 0; _rc=$?
+[ "$_rc" = 0 ] && [ "$(qa_calls)" = "concordd service stop,concordd service start," ] && [ "$(cat "$D/bin/concord")" = "concord new" ] \
+  && grep -q "^pidof -s $D/bin/concord\$" "$T/pidof.args" && ok "install over a running core: the old version stops, the new one starts the core again" \
+  || bad "install over a running core (exit $_rc): $(qa_calls) $(cat "$T/ui")"
+qa_install 0 0; _rc=$?
+[ "$_rc" = 0 ] && [ "$(qa_calls)" = "concordd service stop," ] && [ "$(cat "$D/bin/concord")" = "concord new" ] \
+  && ok "install over a stopped core: the old version stops, no core start" || bad "install over a stopped core (exit $_rc): $(qa_calls) $(cat "$T/ui")"
+for _r in 1 0; do
+  qa_install $_r 1; _rc=$?
+  _want="concordd service stop,"; [ $_r = 0 ] || _want="concordd service stop,concordd service start,"
+  [ "$_rc" = 1 ] && [ "$(qa_calls)" = "$_want" ] && [ "$(cat "$D/bin/concord")" = "core old" ] && [ -d "$M/files" ] \
+    && grep -q '^abort: ! the installed version did not stop: nothing updated, its service restored' "$T/ui" \
+    && ok "install: the old version's stop fails (core running=$_r): nothing updated, service restored, abort" \
+    || bad "install with a failing stop (core running=$_r, exit $_rc): $(qa_calls) $(cat "$T/ui")"
+done
+qa_install 1 0 false; _rc=$?
+[ "$_rc" = 0 ] && [ -z "$(qa_calls)" ] && [ ! -e "$T/pidof.args" ] && ok "install from recovery over an installed version: nothing stopped or started" || bad "recovery install: $(qa_calls)"
+fresh; modpath; dbin; echo "core old" > "$D/bin/concord"; : > "$T/pidof.running"
+printf '#!/bin/sh\necho "- Installing" ; exit 1\n' > "$M/files/bin/concordd"
+install true arm64; _rc=$?
+[ "$_rc" = 1 ] && [ "$(qa_calls)" = "concordd service stop,concordd service start," ] && grep -q '^abort: ! concordd install failed' "$T/ui" \
+  && ok "install fails after the old version stopped: the core is started again, abort" || bad "failed install after stop (exit $_rc): $(qa_calls) $(cat "$T/ui")"
+rm -f "$T/pidof.running" "$T/pidof.args"
 # uninstall refuses a broken CONCORD_DIR ("/", relative) before it stops or removes anything
 for _d in / data; do
   : > "$T/calls"; ( cd "$T" && CONCORD_DIR=$_d "$T/wrap" uninstall > "$T/out" 2>&1 ); _rc=$?
@@ -243,16 +283,15 @@ done
 
 # the entries are thin: only the installer's conventions and one concordd call each
 code() { grep -v '^[[:space:]]*#' "$REPO/$1" | grep -v '^[[:space:]]*$'; }
-# customize.sh keeps one block besides that (user decision Q9, 2026-12-30; MIGRATION.md "安装脚本"):
-# on an upgrade while the system runs, r9's CONCORD_EB_* iptables rules are deleted once. It may
-# only list (-S) and delete (-D / -F / -X); it never adds a rule (no data plane in the entries).
-r9() { code customize.sh | awk '/^if \[ "\$BOOTMODE" = true \]; then$/ { b = 1 } b { print } b && /^fi$/ { b = 0 }'; }
-thin() { code customize.sh | awk '/^if \[ "\$BOOTMODE" = true \]; then$/ { b = 1 } !b { print } b && /^fi$/ { b = 0 }'; }
+# customize.sh keeps one block besides that (Q-A, 2026-12-30, as NetProxy customize.sh:97-121): on
+# an upgrade while the system runs, the installed version stops itself with its own program
+# (`service stop`; r9's removes its CONCORD_EB_* iptables rules), and a core that was running is
+# started again afterwards. The installer itself runs no iptables (no data plane in the entries).
+qa() { code customize.sh | awk '/^was_running=false$/ { b = 1 } b { print } b && /^fi$/ { b = 0 } !b && /restore/ { print }'; }
+thin() { code customize.sh | awk '/^was_running=false$/ { b = 1 } !b && !/^restore$/ { print } b && /^fi$/ { b = 0 }'; }
 [ "$(thin | wc -l)" -le 4 ] && thin | grep -q 'concordd" install' && ok "customize.sh: arch check, set_perm, concordd install, abort when it failed" || bad "customize.sh is not thin: $(thin)"
-if [ -n "$(r9)" ]; then
-  r9 | grep -q 'CONCORD_EB_' && ! r9 | grep -Eq '(ipt|tables) -w (-t [^ ]+ )?-[AIN] |-j (TPROXY|MARK|ACCEPT|DROP|RETURN)' && ! r9 | grep -q concordd \
-    && ok "customize.sh: the r9 clean-up only lists and deletes CONCORD_EB_* rules" || bad "customize.sh r9 clean-up adds or does more than deleting: $(r9)"
-fi
+qa | grep -q '/data/adb/concord/bin/concordd service stop' && qa | grep -q '/data/adb/concord/bin/concordd service start' && ! qa | grep -Eq 'iptables|ip6tables' \
+  && ok "customize.sh: the old version stops itself (service stop), a running core is started again; no iptables" || bad "customize.sh stop/restore block: $(qa)"
 for e in service.sh action.sh uninstall.sh; do
   [ "$(code $e | wc -l)" -eq 1 ] && code $e | grep -q '/data/adb/concord/bin/concordd ' && ok "$e: one line, calls concordd" || bad "$e is not one concordd line: $(code $e)"
 done

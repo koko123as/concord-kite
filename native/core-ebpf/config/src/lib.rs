@@ -1,7 +1,7 @@
 //! core-ebpf-config: the `type: ebpf` listener (`kite-ebpf`) configuration of concord-kite.
 //!
 //! Ported from reF1nd/sing-box `reF1nd-testing-next` @ 8fcc403 (`option/ebpf.go`,
-//! `protocol/ebpf/{config,inbound,fakeip,prefix,policy_types,action_policy,android_uid,pre_match}.go`,
+//! `protocol/ebpf/{config,inbound,fakeip,prefix,policy_types,action_policy,android_uid}.go`,
 //! `route/rule/static_packet.go`) and reF1nd/sing-ebpf @ c897f17c110c (`internal/policy/model.go`,
 //! `internal/core/{policy,policy_compiler,cgroup_mark}.go`), plus the sing-tun / sing helpers they call
 //! (`tun_rules.go::BuildAndroidRules`, `common/ranges`, `common/json/badoption`).
@@ -16,6 +16,7 @@
 
 pub mod action_policy;
 pub mod android_uid;
+pub mod bypass_rule_set;
 pub mod config;
 pub mod diagnostic;
 pub mod diagnostics_render;
@@ -28,8 +29,6 @@ pub mod kernel_probe;
 pub mod maintenance;
 pub mod options;
 pub mod policy;
-pub mod policy_update;
-pub mod pre_match;
 pub mod prefix;
 pub mod redirect;
 pub mod ruleset;

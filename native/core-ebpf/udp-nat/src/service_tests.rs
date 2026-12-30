@@ -98,7 +98,7 @@ fn test_udp_nat_separates_equal_sources_by_kernel_identity() {
     assert_eq!([a, b].iter().filter(|k| **k == k1 || **k == k2).count(), 2);
     assert_ne!(a, b);
     for c in [ca, cb] {
-        c.read_packet(None).unwrap();
+        c.read_packet().unwrap();
         assert!(c.set_timeout(Duration::from_secs(60)) && c.timeout() > Duration::ZERO);
     }
 }
@@ -115,7 +115,7 @@ fn test_udp_nat_buffer_batch_preserves_datagrams() {
         &(),
     );
     let (_, conn) = recv(&rx);
-    let got = conn.read_packets(8, None).unwrap();
+    let got = conn.read_packets(8).unwrap();
     assert_eq!(got.len(), 3);
     for (i, want) in ["first", "second", "third"].iter().enumerate() {
         assert_eq!((got[i].data.as_slice(), got[i].destination), (want.as_bytes(), dests[i]));
@@ -174,7 +174,9 @@ fn test_udp_nat_owned_packet_released_when_queue_is_full() {
     assert!(d.queue_drops > 0);
     assert_eq!(d.queue_depth, queued);
     assert!(d.queue_bytes <= UDP_NAT_SESSION_QUEUE_LIMIT);
-    while conn.read_packet(Some(Instant::now() + Duration::from_millis(1))).is_ok() {}
+    while conn.queued().0 > 0 {
+        conn.read_packet().unwrap();
+    }
     let d = s.diagnostics();
     assert_eq!((d.queue_depth, d.queue_bytes), (0, 0));
 }
@@ -348,10 +350,10 @@ fn test_udp_nat_read_packet_empty_datagram() {
     let k = key(UdpSessionScope::LocalTc, 45);
     s.new_packet(k, &[&[]], addr(SRC), addr(DST), &());
     let (_, conn) = recv(&rx);
-    let p = conn.read_packet(None).unwrap();
+    let p = conn.read_packet().unwrap();
     assert_eq!((p.data.len(), p.destination), (0, addr(DST)));
     s.new_packet(k, &[b"ping"], addr(SRC), addr(DST), &());
-    assert_eq!(conn.read_packet(None).unwrap().data, b"ping");
+    assert_eq!(conn.read_packet().unwrap().data, b"ping");
 }
 
 #[test]
@@ -359,14 +361,16 @@ fn read_deadlines_and_close_wake_readers() {
     let (s, rx) = service(Duration::from_secs(3600));
     s.new_packet(key(UdpSessionScope::LocalTc, 1), &[b"x"], addr(SRC), addr(DST), &());
     let (_, conn) = recv(&rx);
-    conn.read_packet(None).unwrap();
+    conn.read_packet().unwrap();
     let t = Instant::now();
-    assert_eq!(conn.read_packet(Some(t + Duration::from_millis(20))), Err(ReadError::DeadlineExceeded));
+    conn.set_read_deadline(Some(t + Duration::from_millis(20)));
+    assert_eq!(conn.read_packet(), Err(ReadError::DeadlineExceeded));
+    assert!(t.elapsed() >= Duration::from_millis(20));
     conn.set_read_deadline(Some(Instant::now()));
-    assert_eq!(conn.read_packet(None), Err(ReadError::DeadlineExceeded));
+    assert_eq!(conn.read_packet(), Err(ReadError::DeadlineExceeded));
     conn.set_read_deadline(None);
     let c2 = conn.clone();
-    let reader = std::thread::spawn(move || c2.read_packet(None));
+    let reader = std::thread::spawn(move || c2.read_packet());
     std::thread::sleep(Duration::from_millis(20));
     conn.close();
     assert_eq!(reader.join().unwrap(), Err(ReadError::Closed));
@@ -664,4 +668,47 @@ fn u8_session_queue_admits_go_packet_count() {
     assert_eq!(d.queue_depth, UDP_NAT_SESSION_QUEUE_LIMIT / 4208);
     assert_eq!(d.queue_bytes, 50 * 4208);
     assert_eq!(d.queue_drops, 50);
+}
+
+// udp_nat.go:422-428: the deadline is checked before the queue, so a passed deadline wins over a
+// queued packet (the packet stays queued).
+#[test]
+fn d1_wait_packet_checks_the_deadline_before_the_queue() {
+    let (s, rx) = service(Duration::from_secs(3600));
+    s.new_packet(key(UdpSessionScope::LocalTc, 2), &[b"x"], addr(SRC), addr(DST), &());
+    let (_, conn) = recv(&rx);
+    conn.set_read_deadline(Some(Instant::now()));
+    assert_eq!(conn.read_packet(), Err(ReadError::DeadlineExceeded));
+    assert_eq!(conn.queued().0, 1);
+    conn.set_read_deadline(None);
+    assert_eq!(conn.read_packet().unwrap().data, b"x");
+}
+
+// udp_nat.go:868-885 close drops the queued packets, so waitPacket (:429-439) answers
+// io.ErrClosedPipe at once.
+#[test]
+fn d1_wait_packet_after_close_is_closed() {
+    let (s, rx) = service(Duration::from_secs(3600));
+    s.new_packet(key(UdpSessionScope::LocalTc, 3), &[b"a"], addr(SRC), addr(DST), &());
+    let (_, conn) = recv(&rx);
+    conn.close();
+    assert_eq!(conn.queued().0, 0);
+    assert_eq!(conn.read_packet(), Err(ReadError::Closed));
+}
+
+// udp_nat.go:614-626: ReadPacket into a full buffer is io.ErrShortBuffer and drops the datagram;
+// into a smaller free part it copies what fits.
+#[test]
+fn d1_read_packet_short_buffer() {
+    let (s, rx) = service(Duration::from_secs(3600));
+    let k = key(UdpSessionScope::LocalTc, 4);
+    s.new_packet(k, &[b"hello"], addr(SRC), addr(DST), &());
+    let (_, conn) = recv(&rx);
+    let mut full = vec![0u8; 4];
+    assert_eq!(conn.read_packet_into(&mut full, 4), Ok(PacketRead::ShortBuffer(addr(DST))));
+    assert_eq!(conn.queued().0, 0, "the datagram is dropped");
+    s.new_packet(k, &[b"hello"], addr(SRC), addr(DST), &());
+    let mut part = vec![9u8];
+    assert_eq!(conn.read_packet_into(&mut part, 4), Ok(PacketRead::Read(addr(DST))));
+    assert_eq!(part, b"\x09hel");
 }

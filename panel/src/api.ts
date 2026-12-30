@@ -10,11 +10,14 @@ export class ApiError extends Error {
   detail: string;
   /** the daemon's short message without the detail */
   short: string;
-  constructor(message: string, status: number, detail = '') {
+  /** the answer's `content` (a=ebpf_diag's report text on ebpf.status_invalid / ebpf.unsupported), '' when none */
+  content: string;
+  constructor(message: string, status: number, detail = '', content = '') {
     super(detail && detail !== message ? `${message}：${detail}` : message);
     this.status = status;
     this.detail = detail;
     this.short = message;
+    this.content = content;
   }
 }
 
@@ -105,14 +108,16 @@ async function raw(a: string, q: Query = {}, body?: string, token = getToken()):
   if (!r.ok) {
     let msg = `请求失败（HTTP ${r.status}）`;
     let detail = '';
+    let content = '';
     try {
       const j = await r.json();
       if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim();
       if (j && typeof j.detail === 'string') detail = j.detail.trim();
+      if (j && typeof j.content === 'string') content = j.content;
     } catch {
       /* not json */
     }
-    throw new ApiError(msg, r.status, detail);
+    throw new ApiError(msg, r.status, detail, content);
   }
   return r;
 }
@@ -333,8 +338,18 @@ export function applyFailed(a?: ApplyInfo): boolean {
 export const EBPF_PRECHECK_NOTE = '预检通过不等于已接管：这里只检查内核能力与配置，实际接管以核心启动日志与请求记录为准。';
 
 /** a=ebpf_diag: concordd runs `concord tools ebpf status --json` and answers `{ok, text}` with the
- *  readable report (raw=1 would give the JSON under `report`; api.rs ebpf_diag). */
-export const ebpfDiagnostics = async () => (await getJson<{ text?: string }>('ebpf_diag')).text || '';
+ *  readable report (raw=1 would give the JSON under `report`; api.rs ebpf_diag). A failed check
+ *  (422 ebpf.unsupported / ebpf.status_invalid) still carries the report text as `content`: shown
+ *  like a passed one, as NetProxy's manager does (InboundViewModel.kt:256-260, content when not
+ *  blank, else the error). */
+export const ebpfDiagnostics = async () => {
+  try {
+    return (await getJson<{ text?: string }>('ebpf_diag')).text || '';
+  } catch (e) {
+    if (e instanceof ApiError && e.content.trim()) return e.content;
+    throw e;
+  }
+};
 
 /** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
  *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),

@@ -25,7 +25,7 @@
 
 | 原行为 | 新位置 | 说明 |
 |---|---|---|
-| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | `customize.sh`（升级安装且 BOOTMODE=true 时一次删除，命令失败忽略，不加规则） | 用户 2026-12-30 确认（Q9）。`tests/entries.sh` 静态检查：该块只列出/删除 CONCORD_EB_* 规则、不加规则，其余部分仍须 ≤4 行（integrate 合入时补）；行为用例仍待补（需 iptables 桩记录 -S / -D / -F / -X） |
+| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | 旧版本自己的停止路径：`customize.sh` 在 BOOTMODE=true 且已装旧版时调 `/data/adb/concord/bin/concordd service stop`（r9 的停止路径跑 `ebpf.rs` → `aux_down(true)`），结果忽略；装前核心在跑的话装完 `service start` | Q-A（docs/open-questions.md），照 NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running`（调 `$LIVE_DIR/bin/netproxyd stop`）与 :113-121 `restore_live_service`。旧版 stop 失败（退出码非 0）则恢复服务并 abort、不更新（:274、:319-322）；停过后安装失败也恢复（`tests/entries.sh` 六个行为用例）。安装器本身不再运行任何 iptables（原 Q9 的 Shell 清理块退役）。`tests/entries.sh` 静态检查：该块调 `service stop` 与 `service start`、不含 iptables/ip6tables，其余仍 ≤4 行；golden `tests/entries/golden.txt` 按新 customize.sh 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）。r9 停止路径是否覆盖所有链：推断（按 r9 源码 `ebpf.rs` 停止时 `aux_down(true)`），真机待核 |
 
 ## 按原则 2 删除的功能（NetProxy 没有；用户 2026-12-30 定案第 5 项）
 
@@ -291,10 +291,18 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 - maintenance_test.go 其余 3 个（已核对，铉住版 reF1nd/sing-box beta.6-reF1nd.1 的 `protocol/ebpf/maintenance_test.go` 与 `tc_maintenance.go` 和 8fcc403 逐字节相同，行号通用）：
   | 上游（铉住版行号） | 本仓库 |
   |---|---|
-  | maintenance_test.go:31-61 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
-  | maintenance_test.go:71-86 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
-  | maintenance_test.go:87-115 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
+  | maintenance_test.go:31-62 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
+  | maintenance_test.go:71-85 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
+  | maintenance_test.go:87-116 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
   `release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off` 是本仓库自加用例，不对应上游测试名。
+  逐条核对（第六轮 verify-4，对 ck-goref-np 铉住版原文；行号为函数首行到右括号，第五轮记的 31-61 / 71-86 / 87-115 已更正，确认）：
+  - 31-62：两段自定义 schedule（30 s 冷却 + 1 s continuation/pressure；第二段只有 Watchdog/Cooldown）、`Finish(now, true, false, nil)` 后
+    以 2 s 与 `tcReturnReleaseInterval(1, 100)`（=1 s）调度，断言 1.5 s / 500 ms 未就绪、3 s / 2 s 就绪——Rust 4 个断言逐条相同。
+    Rust 直接调 `job.schedule`，`releaseDue <= 0` 不调度的守卫（tc_maintenance.go:51-54）在 `maintain` 里（janitor.rs `release_due > ZERO`）。
+  - 71-85：`tcAssignmentMaintenanceSchedule().Cooldown <= 2s`、`(1, 32768)`→1 s、`(8192, 32768)`→250 ms、`(1, 0)`→1 s——4 个断言逐条相同。
+  - 87-116：断言 `recordTCAssignmentSweep` 的 6 组原子量（两张表的 UsageKnown 分开、失败扫描保留上次 return 计数与峰值、FailureMap、
+    峰值不随低占用下降），仍未移植（随 d.8）。
+  config maintenance.rs 里另外 5 条（sing-box 13-29、64-69；sing-ebpf runtime 13-56、58-74、76-89）注释补上行号。
 
 ## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
 
@@ -393,3 +401,82 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
   见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
 - 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
   ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。
+
+## core-ebpf：Q-I 退役接口更新循环里的策略唤醒轮（feat/netproxy-align）
+- 依据：用户 2026-12-30 定案按 NetProxy 钉住版对齐。reF1nd/sing-box v1.15.0-beta.6-reF1nd.1
+  `protocol/ebpf/interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`（:219-340），循环里没有策略通道；
+  规则集变化由独立 worker 处理（`inbound_policy.go:135-161` `bypassRuleSetWorker` / `refreshDirtyRuleSets`），
+  失败时置 `needsRetry` 并 `notifyTCInterfaceUpdate()`，由下一轮完整更新重试。旧移植（8fcc403 的
+  `runTCInterfaceUpdateLoopWithPolicy`）随之退役：`Wake::Policy`、`LoopHooks::policy_update`、`LoopChannel::notify_policy`、
+  以及策略轮记录的 `{Unknown, Unknown, policy}`。
+- 删除的测试：`runtime-core/src/retry/tests.rs::policy_wake_runs_only_the_rule_set_refresh`（断言策略唤醒只跑规则集一项，
+  功能已退役）。同意图新增 `rule_set_refresh_failure_runs_a_full_update_round`。
+- 改写的测试（意图保留、触发源从 `Wake::Policy` 改成 worker 刷新 + `Wake::Update`）：`tc/src/monitor.rs` 的
+  `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`、
+  `updater_rule_set_runs_plain_in_the_worker_and_as_retry_in_rounds`（原 `..._plain_on_policy_wakes`）、
+  `loop_policy_warnings_share_the_limiter_across_rounds`；`tc/src/interfaces/tests.rs::loop_channel_wakes`
+  （`notify_policy` 一段改为断言 `updates` 单槽合并）。新增 `settled_refresh_does_not_notify_the_loop`。
+
+## core-ebpf：D1 退役表级 bindTCAssignment（feat/netproxy-align）
+
+钉住版 reF1nd/sing-box beta.6-reF1nd.1 没有 `(*udpClientTable).bindTCAssignment` 与 `deleteIfUnownedEmpty`（只在 8fcc403
+udp_client_state.go:319-355），`tc_connection.go`:135-139 只调一次 state 级 `bindTCAssignment`。对应 Rust 与测试一并删除：
+
+| 删除的测试 | 原依据 | 说明 |
+|---|---|---|
+| `client_state_parity_tests.rs` `c7_table_bind_retries_then_reports_closed` | 8fcc403 :326-338 | 改为 `d1_closed_state_bind_is_reported_once`（只一次） |
+| `client_state_parity_tests.rs` `c8_failed_bind_removes_only_unowned_empty_state` | 8fcc403 :335, :341-355 | 改为 `d1_failed_first_bind_keeps_the_created_state`（失败不删） |
+| `client_state_tests.rs` `test_udp_client_table_initial_bind_failure_cleans_up_unowned_state` | 8fcc403 udp_client_state_test.go | 钉住版无此测试文件 |
+
+其余用到表级入口的用例改为 `load_or_create(&k).bind_tc_assignment(..)`（= tc_connection.go:135-136），断言不变。
+差分 `udp-nat/tests/goref_client_state.rs`：`bind` 操作改为 `load_bind`（`load_or_create` 后调一次 state 级 bind，= tc_connection.go:135-139，失败不删 state），`delete_unowned` 操作删除（钉住版无 `deleteIfUnownedEmpty`）；仓库外 Go 驱动需同步改为同名操作。
+`config::udp_session::UdpSessionRegistry::remove_if`（只服务 deleteIfUnownedEmpty，钉住版 udp_session_registry.go 只有 load/current/loadOrCreate/withCurrent/apply/claim/remove/count）一并删除，`udp_session.rs` 注册表测试去掉其三条断言。
+`UdpNatConn::read_packet(deadline)` 的单次 deadline 参数随钉住版 `waitPacket`（udp_nat.go:422-443）去掉，相关用例改用连接 deadline。
+
+## concordd：Q-H ebpfdiag 按 NetProxy ProbeEBPF 契约（feat/netproxy-align）
+
+NetProxy dfa0788 `host/ebpf.go` 没有「核心缺 `tools ebpf status` 子命令」的专门提示：退出码非 0、stdout 空即报告解析失败，
+走 `ebpf.status_invalid`，content 带命令错误。对应 Rust 删除：
+
+| 删除 | 原依据 | 说明 |
+|---|---|---|
+| `ebpfdiag::not_implemented` 及 `ebpf_diag_options_from_settings` 末两条断言 | concordd 自有 | NetProxy 无此分支；现由 `probe_report_invalid_nonzero` 一类覆盖 |
+| `ebpfdiag::tests::ebpf_diag_raw_invalid_report_carries_the_output` | host/ebpf.go:28-41 | 改为 `ebpf_diag_invalid_report_carries_content`（raw 与非 raw 都带 content） |
+
+新增 host/ebpf_test.go TestProbeEBPFReport 十例（`probe_report_*`）与 `probe_errors_scope_and_missing_core`、`api::tests::ebpf_diag_answers`。
+
+## core-ebpf-config：B4 pre_match 退役（feat/netproxy-b4）
+
+钉住版 e04d310 没有 `protocol/ebpf/pre_match.go` / `pre_match_test.go`（8fcc403 有，git diff --stat 删 184 + 213 行），
+`action_policy.go` 也去掉了预匹配（`compileCurrentPreMatch`、`supportsSharedSourceMACPolicy`、
+`fakeIPForceInterceptRequiredFor` 的 preMatch 项）；`lifecycle_start.go:564-587` `needsLPMPolicy` 不看 preMatch。concord 的
+预匹配恒为空（docs/ebpf-config.md Q1），可观察行为不变。`config/src/pre_match.rs` 整体删除，对应用例：
+
+| 删除 | 原依据 | 说明 |
+|---|---|---|
+| `pre_match::tests::test_static_packet_bypass` / `_barrier` / `_rule_set` / `_port_order` / `_drop_boundaries` / `_capacity_keeps_whole_rules` | 8fcc403 pre_match_test.go | 钉住版无此文件与被测函数 |
+| `pre_match::tests::disabled_rules_are_skipped_and_private_expands`、`concord_pre_match_is_empty` | kite 自有（compilePacketPolicy） | 被测函数随文件退役 |
+| `action_policy::tests::test_static_packet_bypass_needs_lpm` | 8fcc403 pre_match_test.go::TestStaticPacketBypass | 钉住 needsLPMPolicy / fakeIPForceInterceptRequired 无 preMatch 项；由 `b4_needs_lpm_policy_clauses`、`b4_fake_ip_force_intercept_required_terms` 覆盖钉住行为 |
+| runtime-core `start/tests.rs` `needs_lpm_policy_reserves_for_rule_sets_and_scopes_by_plane` 中 `pre_match_sources` 两条断言 | 8fcc403 lifecycle_start.go needsLPMPolicy | `StartConfig.policy.pre_match_*` 四个字段删除；其余断言保留 |
+
+`EBPF_PRIVATE_DESTINATION_PREFIXES` 移到 `action_policy.rs`（钉住 action_policy.go:99-116）。`build_candidate_policy`（旧
+PolicyUpdater 候选与 fingerprint）去掉 pre-match 参数，其余保留到 N1c/B3 随 PolicyUpdater 退役。
+
+## core-ebpf：N1c/B3 退役旧 PolicyUpdater（feat/netproxy-n1c-b3）
+
+决定：按 NetProxy 出货核心 reF1nd/sing-box e04d310。启动顺序 = lifecycle_start.go:70-160（`compileActionPolicy` 在前，
+`startBypassRuleSets` 在 TC 数据面之后、shared rewrite 之前，失败文案 `initialize TC eBPF bypass_rule_set`）；规则集运行时 =
+`config::bypass_rule_set::BypassRuleSets`（inbound_policy.go:78-193），ext 经 `tc::bypass_host::RuleSetHost` 接入。8fcc403 的
+PolicyUpdater（startPolicySubscriptions / commitInitialPolicyCandidate / recordInitialPolicyBackends / wakePolicyUpdateIfDirty /
+isDeterministicPolicyError）在钉住版不存在，随之退役。理由：定案 1（待定项一律按 NetProxy）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `config/src/policy_update.rs` 12 条：`initial_plan_compiles_subscribes_and_confirms_version_one`、`startup_warns_for_providers_without_destination_ranges`、`update_during_initial_compile_is_not_lost`、`updates_are_scoped_to_subscribed_tags_and_the_current_session`、`rule_status_change_skips_disabled_scopes`、`reconcile_applies_changes_and_skips_the_kernel_when_nothing_moved`、`updates_while_compiling_are_coalesced`、`compile_failures_retry_only_when_not_deterministic`、`a_failed_apply_reverts_the_applied_backends`、`a_failed_revert_or_a_rebuild_is_unrecoverable`、`dropped_rule_sets_are_unsubscribed_on_commit`、`a_failed_compile_releases_the_new_subscriptions` | `config/src/bypass_rule_set_tests.rs`（启动订阅/启动告警/updateRuleSet/refreshDirty/retry/revert/stop，N1a/N1b 已审）、`ruleset.rs` 的 applyRuleSetPolicyToBackends 用例、`tc/src/bypass_host_tests.rs` | 钉住版无会话、无路由规则状态回调（e04d310 不注册 ruleStatus）、无合并编译、无确定性错误；对应行为在新位置按钉住版各有用例 |
+| `config/src/policy_update_goref.rs` 3 条差分：`reconcile_state_machine_matches_go`、`apply_to_backends_matches_go`、`report_mixed_nil_fingerprints` | `config/tests/goref_bypass_rule_set.rs`（V6 差分 4×512 0 差异） | 驱动对 8fcc403 状态机；钉住版状态机的差分已由 goref-b1 覆盖 |
+| `tc/src/target.rs` `target_applies_and_classifies`（TC 作 `CompiledPolicyTarget`） | 无（钉住核心不调 sing-ebpf `UpdatePolicy`，见 docs/port-baseline-diff.md B1）；`tc/src/policy_update.rs` 的 UpdatePolicy 本体与 `policy_error_classification` 保留 | 规则集只改目的 bypass 决策，后端经 `RuleSetHost` 的 `PolicyBackend`（B2d 接 TC） |
+| `config/src/ruleset_retry.rs` `deterministic_and_unrecoverable_failures`（容量/不支持/不可变错误 Settled、不重试） | 同文件 `every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable` | inbound_policy.go:155、:203-234：失败一律 needsRetry，只有 RequiresRebuild 不可恢复（与 `bypass_rule_set_tests` `retry_failure_is_recoverable_even_for_a_capacity_error` 一致） |
+| `ruleset_retry.rs` `test_update_bypass_rule_set_wakes_the_scheduler_on_failure` 中两处 `wake_if_dirty` 断言 | 同名用例改断言 `generation != applied_generation` | `wakePolicyUpdateIfDirty`（8fcc403）退役；钉住版 worker 由 updateRuleSet 直接唤醒（`bypass_rule_set_tests` 覆盖） |
+| `tc/src/policy_update.rs` `policy_error_classification` 用 `is_deterministic_policy_error` | 同名用例改断言 `kind == Immutable` | 分类保留供文案，不再决定是否重试 |
+| `runtime-core/src/start/tests.rs` 断言 `CommitInitialPolicy` 在内核探测前、`CompileInitialPolicy` 失败文案 | 同文件改为 `CompileActionPolicy`；新增 `start_order_is_the_pinned_start_inbound`、`StartBypassRuleSets` 失败文案与回滚 | lifecycle_start.go:82-86、:122-124 |
+| ext `executor.rs` 的 `StartPolicySubscriptions` / `CommitInitialPolicy` / `RecordInitialPolicyBackends` / `WakePolicyUpdateIfDirty` 四步、`interfaces.rs` 的 `ebpf-policy-wake` 线程 | `StartBypassRuleSets`（BypassRuleSets 自带 worker）；§42 三条见 `tc/src/bypass_host_tests.rs` 四条 | ext 无单测（CI core-ebpf-ext 作业编译） |

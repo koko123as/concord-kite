@@ -963,10 +963,65 @@ fn ebpf_diag(c: &Ctx) -> R {
     };
     let scope = qs(&c.req.query, "scope");
     let raw = qs(&c.req.query, "raw") == "1";
-    match crate::ebpfdiag::run(c.p, &c.ini, &scope, raw) {
-        Ok(crate::ebpfdiag::Diag::Raw(r)) => Ok(ok(&format!("\"report\":{r}"))),
-        Ok(crate::ebpfdiag::Diag::Text(t)) => Ok(ok(&format!("\"text\":{}", json_str(&t)))),
-        Err(e) => Err(fail_d("eBPF 诊断失败", &e, "500 Internal Server Error")),
+    ebpf_diag_answer(crate::ebpfdiag::run(c.p, &c.ini, &scope, raw))
+}
+
+/// ebpf_diag's response for ProbeEBPF's answer
+fn ebpf_diag_answer(answer: Result<crate::ebpfdiag::ProbeData, crate::ebpfdiag::DiagError>) -> R {
+    use crate::ebpfdiag::{DiagError, ProbeData};
+    // host/ebpf.go ProbeEBPF's data (:47-52); `text` (the readable report) and `report` (the
+    // core's report as it wrote it) stay for the panel
+    let data = |d: &ProbeData| {
+        let mut f = format!(
+            "\"mode\":{},\"raw\":{},\"content\":{},\"report\":{}",
+            json_str(&d.mode),
+            d.raw,
+            json_str(&d.content),
+            d.report_json.trim()
+        );
+        if !d.raw {
+            f.push_str(&format!(",\"text\":{}", json_str(&d.content)));
+        }
+        f
+    };
+    match answer {
+        Ok(d) => Ok(ok(&data(&d))),
+        // NetProxy httpapi/response.go:42-43: ebpf.status_invalid and ebpf.unsupported are 422,
+        // with the message and data (host/ebpf.go:37-41, :54), the content the panel shows
+        Err(e @ DiagError::Invalid { .. }) => {
+            let DiagError::Invalid { raw, content, .. } = &e else { unreachable!() };
+            Err(json(
+                "422 Unprocessable Entity",
+                format!(
+                    "{{\"ok\":false,\"code\":{},\"error\":{},\"raw\":{raw},\"content\":{}}}",
+                    json_str(e.code()),
+                    json_str(e.message()),
+                    json_str(content)
+                ),
+            ))
+        }
+        Err(e @ DiagError::Unsupported(_)) => {
+            let DiagError::Unsupported(d) = &e else { unreachable!() };
+            Err(json(
+                "422 Unprocessable Entity",
+                format!(
+                    "{{\"ok\":false,\"code\":{},\"error\":{},{}}}",
+                    json_str(e.code()),
+                    json_str(e.message()),
+                    data(d)
+                ),
+            ))
+        }
+        // response.go:34-35: api.timeout is 504
+        Err(e @ DiagError::Aborted(_)) => Err(json(
+            "504 Gateway Timeout",
+            format!("{{\"ok\":false,\"code\":{},\"error\":{}}}", json_str(e.code()), json_str(e.message())),
+        )),
+        // ebpf.status_failed is not in response.go's list: 500 (:46-50)
+        Err(e) => Err(json(
+            "500 Internal Server Error",
+            format!("{{\"ok\":false,\"code\":{},\"error\":{}}}", json_str(e.code()), json_str(e.message())),
+        )),
     }
 }
 
@@ -1068,6 +1123,53 @@ mod tests {
         assert!(st.starts_with("500") && b.contains("\"error\":\"核心没有接受这份修订\""), "{b}");
         let (_, b) = body(script_result(&o("", 1), "回滚失败", ""));
         assert!(b.contains("\"error\":\"回滚失败\""), "{b}");
+    }
+
+    // Q-H: NetProxy httpapi/response.go:42-43 — ebpf.status_invalid and ebpf.unsupported answer
+    // 422 with their data (host/ebpf.go:37-41, :54), the scope error (ebpf.status_failed) 500;
+    // a passed preflight is ok with the data and the panel's `text`
+    #[test]
+    fn ebpf_diag_answers() {
+        use crate::ebpfdiag::tests::{go_report, stub_core};
+        let call = |p: &Paths, query: &str| -> (String, String) {
+            let req =
+                Request { method: "GET".into(), path: "/".into(), query: query.into(), headers: vec![], body: vec![] };
+            let c = Ctx { p, req: &req, ini: Ini::default(), tok: String::new(), id: String::new() };
+            let r = match ebpf_diag(&c) {
+                Ok(r) | Err(r) => r,
+            };
+            (r.status.to_string(), String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let report = go_report("preflight_passed");
+        let p = stub_core(&report, "", 0);
+        let (st, b) = call(&p, "a=ebpf_diag");
+        assert!(
+            st.starts_with("200") && b.starts_with("{\"ok\":true,\"mode\":\"configured\",\"raw\":false,"),
+            "{st} {b}"
+        );
+        assert!(b.contains(&format!("\"report\":{report}")) && b.contains("\"text\":\"结论: eBPF 能力预检通过"), "{b}");
+        let (st, b) = call(&p, "a=ebpf_diag&scope=bogus");
+        assert!(st.starts_with("500") && b.contains("\"code\":\"ebpf.status_failed\""), "{st} {b}");
+        let report = go_report("unsupported");
+        let p = stub_core(&report, "x\n", 1);
+        let (st, b) = call(&p, "a=ebpf_diag&raw=1");
+        assert!(st.starts_with("422"), "{st} {b}");
+        assert!(
+            b.starts_with("{\"ok\":false,\"code\":\"ebpf.unsupported\",\"error\":\"eBPF 能力检查未通过\",\"mode\":\"configured\",\"raw\":true,\"content\":")
+                && !b.contains("\"text\""),
+            "{b}"
+        );
+        assert!(b.contains(&format!("\"content\":{}", json_str(&report))), "{b}");
+        // response.go:34-35, contract/result.go:40-41: a run past the time limit is 504 api.timeout
+        let r = match ebpf_diag_answer(Err(crate::ebpfdiag::DiagError::Aborted("操作超时".into()))) {
+            Ok(r) | Err(r) => r,
+        };
+        assert_eq!(r.status, "504 Gateway Timeout");
+        assert_eq!(String::from_utf8_lossy(&r.body), "{\"ok\":false,\"code\":\"api.timeout\",\"error\":\"操作超时\"}");
+        let p = stub_core("not json", "", 0);
+        let (st, b) = call(&p, "a=ebpf_diag");
+        assert!(st.starts_with("422") && b.contains("\"code\":\"ebpf.status_invalid\""), "{st} {b}");
+        assert!(b.contains("\"raw\":false,\"content\":\"无法读取 eBPF 诊断报告"), "{b}");
     }
 
     #[test]

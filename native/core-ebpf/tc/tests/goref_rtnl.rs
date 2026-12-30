@@ -1,5 +1,6 @@
-//! Differential test: [`is_network_update`] (N1-N3) against sagernet/sing-tun @302c492 (the
-//! version NetProxy-Magisk dfa0788 pins in src/netproxyd/go.mod; built with its Go 1.27.5)
+//! Differential test: [`is_network_update`] (N1-N3) against reF1nd/sing-tun @6aa3075 (the
+//! version reF1nd/sing-box e04d310's go.mod replaces sing-tun with, i.e. what NetProxy ships;
+//! monitor_linux.go:128 isNetworkUpdate is the same code as in @302c492)
 //! `monitor_linux.go:128 isNetworkUpdate` itself, run on Go's `syscall.ParseNetlinkMessage`,
 //! sagernet/netlink@b006b90 `nl.DeserializeRtMsg` and `syscall.ParseNetlinkRouteAttr`.
 //! Random netlink buffers (proptest: well-formed route messages, wrong lengths, flagged attribute

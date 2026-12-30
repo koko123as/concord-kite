@@ -1,4 +1,5 @@
-//! Behaviour list of [`super`] (sing-tun @561a769), one test per item.
+//! Behaviour list of [`super`] (sing-tun @6aa3075; line numbers from it — monitor_linux.go is
+//! identical to @561a769, monitor_shared.go to @302c492), one test per item.
 //!
 //! | # | behaviour | Go source | test |
 //! |---|---|---|---|
@@ -14,21 +15,23 @@
 //! | 6 | several messages: any qualifying one makes the buffer an update | monitor_linux.go:133 (ContainsFunc) | `filter_cases` |
 //! | 7 | debounce: first emits at once, a burst collapses into one at window end, quiet window ends | monitor_linux.go:157-188 | `debounce_sequence`, `debounce_thread_collapses_bursts` |
 //! | 8 | callbacks: copied under the lock, called outside; unregister removes | monitor_shared.go:17-36 | `callbacks_register_and_unregister` |
-//! | 9 | default monitor: start registers, then checks at once and emits the first interface | monitor_shared.go:65-69 (@302c492) | `default_monitor_transitions` |
-//! | 10 | unchanged default: no emit; changed index or name: emit | monitor_linux_default.go:48-52 | `default_monitor_transitions` |
-//! | 11 | no route: emit None once, current cleared | monitor_shared.go:91-96 (@302c492) | `default_monitor_transitions` |
-//! | 12 | lookup error: logged, check re-armed one second later | monitor_shared.go:97-99, 71-79 (@302c492) | `default_monitor_retries_after_error` |
-//! | 13 | network update arms the delayed check; after close the network callback is gone, so updates no longer arm it | monitor_shared.go:66, 71-79, 105-110 (@302c492) | `default_monitor_follows_network_updates` |
-//! | 13a | a second update resets the armed check to one second from now (Timer.Reset) | monitor_shared.go:74-78 (@302c492) | `default_monitor_update_resets_deadline` |
-//! | 13b | close only unregisters the network callback: an armed check still runs and still calls back | monitor_shared.go:105-110 (@302c492) | `default_monitor_close_keeps_armed_check` |
-//! | 13c | after close a failing check still re-arms every second until one succeeds | monitor_shared.go:81-103, 105-110 (@302c492) | `default_monitor_close_keeps_retrying` |
-//! | 13d | close before start (no element) unregisters nothing; closing twice is harmless and returns nothing | monitor_shared.go:105-110 (@302c492) | `default_monitor_close_without_start` |
-//! | 13e | delayCheckUpdate has no closed check: called after close it arms the check | monitor_shared.go:71-79 (@302c492) | `default_monitor_close_keeps_delay_check` |
-//! | 13g | a monitor that was never started (no timer thread) does not hold itself when a check is armed, so it is freed when its owner drops it | monitor_shared.go:75 (@302c492; review §8) | `default_monitor_unstarted_is_not_self_held` |
-//! | 13f | an armed check keeps the monitor alive (AfterFunc holds it) and runs after the owner drops it; an idle monitor is freed | monitor_shared.go:75 (@302c492) | `default_monitor_armed_check_outlives_owner` |
+//! | 9 | default monitor: start registers, then checks at once and emits the first interface | monitor_shared.go:65-69 (@6aa3075) | `default_monitor_transitions` |
+//! | 10 | unchanged default: no emit; changed index or name: emit | monitor_linux_default.go:44-48 | `default_monitor_transitions` |
+//! | 11 | no route: emit None once, current cleared | monitor_shared.go:91-96 (@6aa3075) | `default_monitor_transitions` |
+//! | 12 | lookup error: logged, check re-armed one second later | monitor_shared.go:97-99, 71-79 (@6aa3075) | `default_monitor_retries_after_error` |
+//! | 13 | network update arms the delayed check; after close the network callback is gone, so updates no longer arm it | monitor_shared.go:66, 71-79, 105-110 (@6aa3075) | `default_monitor_follows_network_updates` |
+//! | 13a | a second update resets the armed check to one second from now (Timer.Reset) | monitor_shared.go:74-78 (@6aa3075) | `default_monitor_update_resets_deadline` |
+//! | 13b | close only unregisters the network callback: an armed check still runs and still calls back | monitor_shared.go:105-110 (@6aa3075) | `default_monitor_close_keeps_armed_check` |
+//! | 13c | after close a failing check still re-arms every second until one succeeds | monitor_shared.go:81-103, 105-110 (@6aa3075) | `default_monitor_close_keeps_retrying` |
+//! | 13d | close before start (no element) unregisters nothing; closing twice is harmless and returns nothing | monitor_shared.go:105-110 (@6aa3075) | `default_monitor_close_without_start` |
+//! | 13e | delayCheckUpdate has no closed check: called after close it arms the check | monitor_shared.go:71-79 (@6aa3075) | `default_monitor_close_keeps_delay_check` |
+//! | 13g | a monitor that was never started (no timer thread) does not hold itself when a check is armed, so it is freed when its owner drops it | monitor_shared.go:75 (@6aa3075; review §8) | `default_monitor_unstarted_is_not_self_held` |
+//! | 13f | an armed check keeps the monitor alive (AfterFunc holds it) and runs after the owner drops it; an idle monitor is freed | monitor_shared.go:75 (@6aa3075) | `default_monitor_armed_check_outlives_owner` |
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
-//! | 14b | Android joins only the bind groups: no RTNLGRP_TC membership (sing-tun @302c492; the TC membership is @561a769:89-95 only) | monitor_linux.go:73-88 | `android_subscription_has_no_tc_group` |
+//! | 14b | Android also joins RTNLGRP_TC after the bind groups; Linux joins only the bind groups | monitor_linux.go:73-95 | `android_subscription_joins_tc_group` |
+//! | 14c | a refused TC membership only logs Debug "TC notifications unavailable: <err>" and is not an error; nothing is tried off Android | monitor_linux.go:89-95 | `tc_membership_refusal_only_logs_debug` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
+//! | 15b | N5a: a failed read logs `read netlink socket: read netlink: <errno>` (os.NewFile name "netlink", *os.PathError); a 0-byte read is io.EOF, logs `read netlink socket: EOF` and ends the loop; ENOBUFS is an unfiltered update; EAGAIN/EINTR retry | monitor_linux.go:100, 108-116 | `read_step_texts_and_eof` |
 //! | 16 | currentDefaultInterfaceName: the held default through hostDefaultInterfaceName; error keeps it, no route clears it (check first: inferred, no core monitor) | interface_events.go:274-288, monitor_shared.go:102-114 | `current_default_interface_name_reads_the_held_default` |
 //!
 //! Not ported: monitor_linux_test.go's receive-overrun CPU budget (needs 4096 route adds and a
@@ -467,7 +470,7 @@ fn wait_until(mut f: impl FnMut() -> bool, secs: u64) -> bool {
     true
 }
 
-/// monitor_shared.go:74-78 (@302c492): the second delayCheckUpdate is `Timer.Reset(time.Second)`.
+/// monitor_shared.go:74-78 (@6aa3075): the second delayCheckUpdate is `Timer.Reset(time.Second)`.
 #[test]
 fn default_monitor_update_resets_deadline() {
     let (m, _, _) = scripted(vec![Ok(Some((8, "wlan0")))]);
@@ -482,7 +485,7 @@ fn default_monitor_update_resets_deadline() {
     m.close(&net);
 }
 
-/// monitor_shared.go:105-110 (@302c492): Close leaves the AfterFunc timer alone, so a check armed
+/// monitor_shared.go:105-110 (@6aa3075): Close leaves the AfterFunc timer alone, so a check armed
 /// before close still runs, and the default-interface callbacks still see its result.
 #[test]
 fn default_monitor_close_keeps_armed_check() {
@@ -499,7 +502,7 @@ fn default_monitor_close_keeps_armed_check() {
     assert_eq!(m.callback_count(), 1, "close keeps the default-interface callbacks");
 }
 
-/// monitor_shared.go:97-99 + 105-110 (@302c492): after Close a failing check still logs and
+/// monitor_shared.go:97-99 + 105-110 (@6aa3075): after Close a failing check still logs and
 /// re-arms itself every second until a check succeeds; then nothing is armed.
 #[test]
 fn default_monitor_close_keeps_retrying() {
@@ -519,7 +522,7 @@ fn default_monitor_close_keeps_retrying() {
     assert_eq!(m.pending_check(), None, "success does not re-arm");
 }
 
-/// monitor_shared.go:105-110 (@302c492): `if m.element != nil` — close before Start unregisters
+/// monitor_shared.go:105-110 (@6aa3075): `if m.element != nil` — close before Start unregisters
 /// nothing; a second close finds no element either. Close returns nil (no ErrClosed here, unlike
 /// the network monitor's, monitor_linux.go).
 #[test]
@@ -537,7 +540,7 @@ fn default_monitor_close_without_start() {
     net.0.unregister(other);
 }
 
-/// monitor_shared.go:71-79 (@302c492): delayCheckUpdate has no closed check.
+/// monitor_shared.go:71-79 (@6aa3075): delayCheckUpdate has no closed check.
 #[test]
 fn default_monitor_close_keeps_delay_check() {
     let (m, seen, _) = scripted(vec![Ok(Some((8, "wlan0"))), Ok(Some((9, "eth0")))]);
@@ -549,7 +552,7 @@ fn default_monitor_close_keeps_delay_check() {
     assert!(wait_until(|| seen.lock().unwrap().len() == 2, 3));
 }
 
-/// monitor_shared.go:75 (@302c492): `time.AfterFunc(time.Second, m.postCheckUpdate)` holds the
+/// monitor_shared.go:75 (@6aa3075): `time.AfterFunc(time.Second, m.postCheckUpdate)` holds the
 /// monitor until it fires, so a check armed when the owner lets go still runs; with nothing armed
 /// the monitor is freed at once (the idle timer thread does not hold it).
 #[test]
@@ -573,7 +576,7 @@ fn default_monitor_armed_check_outlives_owner() {
     assert!(weak.upgrade().is_none(), "an idle monitor is not held by its timer thread");
 }
 
-/// monitor_shared.go:75 (@302c492): what holds the monitor is the AfterFunc closure; with no
+/// monitor_shared.go:75 (@6aa3075): what holds the monitor is the AfterFunc closure; with no
 /// timer thread (never started, the owner runs `post_check_update` itself) nothing will run the
 /// armed check, so arming must not make the monitor hold itself (review §8).
 #[test]
@@ -662,11 +665,37 @@ fn android_reads_skip_the_filter() {
     assert!(!read_is_update(true, true, &[]), "linux: an empty buffer holds no update");
 }
 
-/// monitor_linux.go:73-88 (@302c492): after subscribing, the socket's memberships are exactly the
-/// bind groups — Android adds the v4/v6 rule groups and never RTNLGRP_TC (group 4). Joining rtnetlink
-/// groups needs no privilege; a kernel that refuses netlink entirely skips the test.
+fn memberships(fd: &OwnedFd) -> [u32; 2] {
+    let mut groups = [0u32; 2];
+    let mut len = std::mem::size_of_val(&groups) as libc::socklen_t;
+    // SAFETY: the buffer and its length outlive the call.
+    let r = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_LIST_MEMBERSHIPS,
+            groups.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    assert_eq!(r, 0);
+    groups
+}
+
+type Lines = Arc<Mutex<Vec<(MonitorLevel, String)>>>;
+
+fn capture_log() -> (MonitorLog, Lines) {
+    let lines: Lines = Arc::default();
+    let sink = lines.clone();
+    let log: MonitorLog = Arc::new(move |level, msg: &str| sink.lock().unwrap().push((level, msg.to_owned())));
+    (log, lines)
+}
+
+/// monitor_linux.go:73-95 (@6aa3075): after Start's subscription the socket's memberships are the
+/// bind groups, and on Android RTNLGRP_TC (group 4) as well. Joining rtnetlink groups needs no
+/// privilege; a kernel that refuses netlink entirely skips the test.
 #[test]
-fn android_subscription_has_no_tc_group() {
+fn android_subscription_joins_tc_group() {
     for android in [false, true] {
         let fd = match netlink_socket(libc::SOCK_RAW | libc::SOCK_CLOEXEC) {
             Ok(fd) => fd,
@@ -675,21 +704,50 @@ fn android_subscription_has_no_tc_group() {
         if subscribe(&fd, android).is_err() {
             return;
         }
-        let mut groups = [0u32; 2];
-        let mut len = std::mem::size_of_val(&groups) as libc::socklen_t;
-        // SAFETY: the buffer and its length outlive the call.
-        let r = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                libc::NETLINK_LIST_MEMBERSHIPS,
-                groups.as_mut_ptr() as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        assert_eq!(r, 0);
-        assert_eq!(groups[0], network_groups(android), "android={android}");
-        assert_eq!(groups[0] & (1 << (4 - 1)), 0, "RTNLGRP_TC joined, android={android}");
+        let (log, lines) = capture_log();
+        join_tc_notifications(&fd, android, &log);
+        assert!(lines.lock().unwrap().is_empty(), "android={android}: the membership was refused");
+        let groups = memberships(&fd);
+        let tc = 1u32 << (RTNLGRP_TC - 1);
+        let want = if android { network_groups(true) | tc } else { network_groups(false) };
+        assert_eq!(groups[0], want, "android={android}");
+        assert_eq!(groups[0] & tc != 0, android, "RTNLGRP_TC membership, android={android}");
         assert_eq!(groups[1], 0);
     }
+}
+
+/// monitor_linux.go:89-95 (@6aa3075): `SetsockoptInt(NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC)` failing is
+/// `logger.Debug("TC notifications unavailable: ", err)` and Start continues. A UDP socket refuses
+/// SOL_NETLINK options, standing in for a kernel/SELinux refusal; off Android nothing is attempted.
+#[test]
+fn tc_membership_refusal_only_logs_debug() {
+    // SAFETY: plain socket(2); the fd is owned below.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(raw >= 0);
+    // SAFETY: raw is a fresh descriptor nobody else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (log, lines) = capture_log();
+    join_tc_notifications(&fd, false, &log);
+    assert!(lines.lock().unwrap().is_empty(), "linux: no TC membership attempt");
+    join_tc_notifications(&fd, true, &log);
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].0, MonitorLevel::Debug);
+    // Go `unix.Errno(ENOPROTOOPT).Error()` (x/sys zerrors_linux.go): "protocol not available".
+    assert_eq!(lines[0].1, "TC notifications unavailable: protocol not available");
+}
+
+/// monitor_linux.go:100 `os.NewFile(uintptr(netlinkSocket), "netlink")`, :108-116 `n, err :=
+/// m.socket.Read(buffer)`; `m.logger.Error("read netlink socket: ", err)`.
+#[test]
+fn read_step_texts_and_eof() {
+    assert_eq!(
+        read_step(-1, Some(libc::EBADF)),
+        ReadStep::Fail("read netlink socket: read netlink: bad file descriptor".to_owned())
+    );
+    assert_eq!(read_step(0, None), ReadStep::Fail("read netlink socket: EOF".to_owned()));
+    assert_eq!(read_step(-1, Some(libc::ENOBUFS)), ReadStep::Process { read_ok: false });
+    assert_eq!(read_step(-1, Some(libc::EAGAIN)), ReadStep::Retry);
+    assert_eq!(read_step(-1, Some(libc::EINTR)), ReadStep::Retry);
+    assert_eq!(read_step(16, None), ReadStep::Process { read_ok: true });
 }

@@ -187,6 +187,15 @@ pub enum ReadError {
     Closed,
 }
 
+/// What [`UdpNatConn::read_packet_into`] did with the datagram it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketRead {
+    /// Copied (what fit) into the buffer.
+    Read(SocketAddr),
+    /// The buffer was full: `io.ErrShortBuffer`, the datagram dropped.
+    ShortBuffer(SocketAddr),
+}
+
 // ---------------------------------------------------------------------------------------------
 // shared service state
 // ---------------------------------------------------------------------------------------------
@@ -812,19 +821,16 @@ impl UdpNatConn {
         (st.queue.len() - st.head, st.queued_bytes)
     }
 
-    /// `waitPacket` / `ReadPacketContext`: the next queued datagram, waiting until one arrives,
-    /// the deadline (this call's or [`set_read_deadline`](Self::set_read_deadline)'s) passes, or the
-    /// connection closes.
-    pub fn read_packet(&self, deadline: Option<Instant>) -> Result<UdpNatPacket, ReadError> {
+    /// `waitPacket` (reF1nd/sing-box beta.6-reF1nd.1 protocol/ebpf/udp_nat.go:422-443): the read
+    /// deadline is checked first, then the queue; with nothing queued it waits for a packet, the
+    /// close or the deadline. There is no per-call deadline or context (the pinned version has no
+    /// `ReadPacketContext`; docs/open-questions.md D1).
+    pub fn read_packet(&self) -> Result<UdpNatPacket, ReadError> {
         let mut st = lock(&self.state);
         loop {
             let now = Instant::now();
-            let conn_deadline = *lock(&self.read_deadline);
-            let effective = match (deadline, conn_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if effective.is_some_and(|d| now >= d) {
+            let deadline = *lock(&self.read_deadline);
+            if deadline.is_some_and(|d| now >= d) {
                 return Err(ReadError::DeadlineExceeded);
             }
             if let Some(p) = self.dequeue_locked(&mut st) {
@@ -833,17 +839,31 @@ impl UdpNatConn {
             if st.done {
                 return Err(ReadError::Closed);
             }
-            st = match effective {
+            st = match deadline {
                 Some(d) => self.signal.wait_timeout(st, d - now).unwrap_or_else(|e| e.into_inner()).0,
                 None => self.signal.wait(st).unwrap_or_else(|e| e.into_inner()),
             };
         }
     }
 
+    /// `ReadPacket` (udp_nat.go:614-626): the next datagram into the free part of `buffer` (up to
+    /// `capacity` bytes in all). A full buffer is `io.ErrShortBuffer` ([`PacketRead::ShortBuffer`])
+    /// and the datagram is dropped; otherwise what fits is copied (sing `buf.Buffer.Write` copies
+    /// without an error). The destination is returned either way.
+    pub fn read_packet_into(&self, buffer: &mut Vec<u8>, capacity: usize) -> Result<PacketRead, ReadError> {
+        let packet = self.read_packet()?;
+        if buffer.len() >= capacity {
+            return Ok(PacketRead::ShortBuffer(packet.destination));
+        }
+        let n = packet.data.len().min(capacity - buffer.len());
+        buffer.extend_from_slice(&packet.data[..n]);
+        Ok(PacketRead::Read(packet.destination))
+    }
+
     /// `WaitReadPackets`: the first datagram as [`read_packet`](Self::read_packet), then up to
     /// `batch_size` already queued ones.
-    pub fn read_packets(&self, batch_size: usize, deadline: Option<Instant>) -> Result<Vec<UdpNatPacket>, ReadError> {
-        let first = self.read_packet(deadline)?;
+    pub fn read_packets(&self, batch_size: usize) -> Result<Vec<UdpNatPacket>, ReadError> {
+        let first = self.read_packet()?;
         let batch_size = batch_size.max(1);
         let mut st = lock(&self.state);
         let count = batch_size.min(1 + st.queue.len() - st.head);

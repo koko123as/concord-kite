@@ -287,8 +287,9 @@ fn compile_action_scope(scope: &ActionScope, name: &str) -> Result<CompiledActio
             result.include_source_mac.push(rule.address);
         }
     }
-    result.include_source_mac = canonicalize_mac_addresses(result.include_source_mac);
-    result.exclude_source_mac = canonicalize_mac_addresses(result.exclude_source_mac);
+    // B8 (docs/port-baseline-diff.md): CHIZI-0618/sing-ebpf @57b271b policy_compiler.go:128-137 keeps the
+    // MAC lists in rule order with duplicates (no canonicalizeMACAddresses; the map is sized by the
+    // raw length, policy_runtime.go:335-340).
     let mut ports: BTreeMap<TcPortKey, u8> = BTreeMap::new();
     for rule in &scope.destination_port {
         if rule.port == 0 || !rule.action.valid() || (rule.protocol != PROTOCOL_TCP && rule.protocol != PROTOCOL_UDP) {
@@ -314,14 +315,6 @@ fn compile_action_scope(scope: &ActionScope, name: &str) -> Result<CompiledActio
     // BTreeMap order = (protocol, reserved=0, port): the upstream sort
     result.ports = ports.into_iter().map(|(key, action)| CompiledPortDecision { key, action }).collect();
     Ok(result)
-}
-
-/// sing-ebpf `internal/core/policy_compiler.go::canonicalizeMACAddresses`
-fn canonicalize_mac_addresses(addresses: Vec<MacAddress>) -> Vec<MacAddress> {
-    if addresses.len() <= 1 {
-        return addresses;
-    }
-    addresses.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// sing-ebpf `internal/core/policy.go::compileUIDActionPolicy`: (LPM keys of the exceptions to the
@@ -678,6 +671,30 @@ mod tests {
         // the compiled snapshot owns its data (Rust: inputs are borrowed, mutation cannot leak)
         include_uid[0].start = 2000;
         assert!(policy.uid_default_bypass && policy.include_source.ipv4[0] == p("192.0.2.0/24"));
+    }
+
+    // B8 — sing-ebpf @57b271b internal/core/policy_compiler.go:128-137: source MACs are appended in
+    // rule order, neither sorted nor deduplicated.
+    #[test]
+    fn b8_source_macs_keep_rule_order_and_duplicates() {
+        let m = |last: u8, action| MacDecision { address: [2, 0, 0, 0, 0, last], action };
+        let policy = compile_action_policy(&ActionPolicy {
+            local: ActionScope { default: Decision::PASS, ..Default::default() },
+            shared: ActionScope {
+                default: Decision::INTERCEPT,
+                source_mac: vec![
+                    m(9, Decision::INTERCEPT),
+                    m(1, Decision::INTERCEPT),
+                    m(9, Decision::INTERCEPT),
+                    m(5, Decision::PASS),
+                    m(5, Decision::PASS),
+                ],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(policy.include_source_mac, vec![[2, 0, 0, 0, 0, 9], [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 9]]);
+        assert_eq!(policy.exclude_source_mac, vec![[2, 0, 0, 0, 0, 5], [2, 0, 0, 0, 0, 5]]);
     }
 
     // sing-ebpf internal/core/policy_test.go::TestCompileActionPolicyAllowsGlobalDNSHijackWithUIDPassDefault

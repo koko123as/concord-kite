@@ -7,10 +7,11 @@
 >
 > 上游基准（「照搬」都以这两处源码为准，提交说明写对应的上游文件与函数）：
 >
-> - reF1nd/sing-box 分支 `reF1nd-testing-next` @ `8fcc403`：`option/ebpf.go`、`protocol/ebpf/*`、
->   `route/network_ebpf.go`、`common/dialer/ebpf_self_bypass_linux.go`、`internal/ebpfcleanup`、
->   `box_ebpf_cleanup.go`、`cmd/sing-box/cmd_tools_ebpf.go`
-> - reF1nd/sing-ebpf @ `c897f17c110c`：全部 Go 与 `native/*.c` / `*.h`
+> - reF1nd/sing-box @ `e04d310`（v1.15.0-beta.6-reF1nd.1，NetProxy-Project/NetProxy `dfa0788` 出货的核心）：
+>   `option/ebpf.go`、`protocol/ebpf/*`、`route/network_ebpf.go`、`common/dialer/ebpf_self_bypass_linux.go`、
+>   `internal/ebpfcleanup`、`box_ebpf_cleanup.go`、`cmd/sing-box/cmd_tools_ebpf.go`
+> - reF1nd/sing-ebpf @ `57b271b`：全部 Go 与 `native/*.c` / `*.h`
+> - 早期按 `8fcc403` / `c897f17c110c` 移植、钉住版没有的部分按 docs/port-baseline-diff.md 逐项改回或退役
 >
 > concord 上游提交见 `tools/core.lock`。
 
@@ -215,9 +216,13 @@ local:
 - 引用 concord 的 `rule-providers` 名。只取目的 IP CIDR 进内核（`ExtractIPSet` 的映射，推断，照搬）：
   `behavior: ipcidr` → 全部；`behavior: classical` → 其中非源的 `IP-CIDR` / `IP-CIDR6`；
   `behavior: domain` → 空，启动时 WARN `no destination IP CIDR rules found in rule-provider`。
-- 更新：provider 刷新时经 engine hooks 回调（§9），照 `inbound_policy.go`：先订阅再读快照、
-  generation、最多 4 轮合并、指纹变化才升版本、按 TC → cgroup → packet_rewrite 原位改 map、
-  任一后端失败按 LIFO 回滚到上一版、回滚失败标 inconsistent（`eBPF policy left inconsistent on: …`）。
+- 更新：照 e04d310 `inbound_policy.go`。启动时 `startBypassRuleSets`（lifecycle_start.go:122-124，TC 数据面之后）
+  订阅 provider 回调（§9 engine hooks）并按 local → shared 各刷新一次；之后 provider 刷新只标 dirty 并唤醒规则集
+  worker（:179-193），worker 刷新 dirty 的作用域（:147-161）。刷新只改目的 bypass 决策：规则集前缀 + 初始目的决策，
+  按作用域的后端（:49-69：local = TC、cgroup；shared = TC、packet_rewrite）逐个整表替换，任一后端失败按 LIFO 把已改的
+  后端回滚到上一版，回滚失败标 inconsistent（:269-337）。失败一律留给 TC 接口循环每轮重试（:155、:195-234），只有后端
+  `RequiresRebuild` 才停止重试；不再有会话、合并编译、指纹与确定性错误分类（8fcc403 的 PolicyUpdater 已退役，N1c/B3）。
+  告警走入站唯一的 `policyWarnings` 限流器（inbound.go:106，10 秒）。
 - concordd 生成两个保留 provider（名字前缀 `kite-` 归模块所有，订阅里同名 provider 被替换并 WARN）：
 
   | provider | behavior / 来源 | 何时引用 |
@@ -229,8 +234,11 @@ local:
   其余由核心的 provider 回调走原位更新。
 - 用户自己的规则集：`EBPF_LOCAL_BYPASS_RULE_SET` / `EBPF_SHARED_BYPASS_RULE_SET` 追加在保留 provider 之后。
 
-## 8. 路由规则预匹配
+## 8. 路由规则预匹配（已退役）
 
+- 钉住 e04d310 没有 `pre_match.go`，`compileActionPolicy`（action_policy.go:118-171）只用入站自身选项；
+  `config/src/pre_match.rs` 已随 B4 退役（docs/port-baseline-diff.md B4、MIGRATION.md）。下面是退役前的记录，
+  结论（对 concord 预匹配恒为空、Q1–Q3）与钉住版行为一致。
 - 算法照 `pre_match.go::compilePacketPolicy` / `apply`：只编译有序前缀；只含静态包条件；遇第一条不可
   静态判定的规则即停；端口规则跳过 53、超容量整条回退并停；出现过 drop 后不再收无端口规则；非双协议
   的无端口规则即停；cgroup 上不写 drop 但占位遮蔽后面的 bypass。作用对象是 concord 规则（核心差异）。
@@ -248,8 +256,7 @@ local:
   - Q1：不需要 sing-box `bypass` 动作的等价物，不给 concord 加新目标，`sharedBypassFlowCachePossible`
     的规则分支恒为 false。
   - Q2：不需要 concord 规则 → 静态包条件的映射表。预匹配算法（`pre_match.go` 全部函数）与其上游单测照搬
-    到 core-ebpf（单测用 sing-box 形态的规则输入，保证算法本身逐条一致）；core-ebpf 把 concord 规则交给它时
-    在第一条之前放一个屏障，`docs/engine-hooks.rs` 的 `RuleView` 因此不再需要（engine hooks 不提供规则快照）。
+    到 core-ebpf（已随 B4 退役），`docs/engine-hooks.rs` 的 `RuleView` 不需要（engine hooks 不提供规则快照）。
   - Q3：模式切换不触发预匹配重编译，规则启停（`PATCH /rules/disable`）也不触发；`EngineEvent::ModeChanged` /
     `RuleStatusChanged` 不需要。
 - 出站模式与 eBPF 入站的关系照 NetProxy `ARCHITECTURE.md`「出站模式与网络策略」：
