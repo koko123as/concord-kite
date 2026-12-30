@@ -79,11 +79,6 @@ SUB_AUTO_UPDATE=1
 SUB_CHECK_MINUTES=10
 
 # ---- r8-fix17 ----
-# 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
-GEO_AUTO_UPDATE=1
-
-GEO_UPDATE_HOURS=24
-
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP=10
 

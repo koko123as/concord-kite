@@ -29,6 +29,8 @@ INFO: RULE_PREF 已不再使用（已删除：热点 TPROXY 兜底的 ip rule �
 INFO: EBPF_STEER_MARK 已不再使用（已删除：kited 的引流 fwmark；eBPF 入站用 socket_assign / packet_rewrite，不走策略路由）
 INFO: EBPF_ROUTE_TABLE 已不再使用（已删除：kited 引流路由表；eBPF 入站不走策略路由）
 INFO: EBPF_RULE_PREF 已不再使用（已删除：kited 引流 ip rule 优先级；eBPF 入站不走策略路由）
+INFO: GEO_AUTO_UPDATE 已不再使用（已删除：Country.mmdb / GeoSite.dat 随模块更新，不再单独下载（NetProxy 只刷新规则集；kite-cn 每天刷新））
+INFO: GEO_UPDATE_HOURS 已不再使用（已删除：Geo 数据不再单独下载（见 GEO_AUTO_UPDATE））
 ROOT_POLICY added
 WIFI_POLICY_MODE added
 WIFI_WHITELIST added

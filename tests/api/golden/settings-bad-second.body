@@ -1,1 +1,1 @@
-{"ok":false,"error":"GEO_UPDATE_HOURS 要在 6 到 168 小时之间"}
+{"ok":false,"error":"AUTO_START 只能是 0 或 1"}

@@ -93,7 +93,7 @@ fn settings() {
         "migrate: user ifaces kept (as EBPF_SHARED_INTERFACE)",
     );
     c.not(&old, "^HOTSPOT_IFACES=", "migrate: HOTSPOT_IFACES renamed away");
-    c.has(&old, "^GEO_UPDATE_HOURS=24$", "migrate: missing key added with its default");
+    c.has(&old, "^REV_KEEP=10$", "migrate: missing key added with its default");
     c.has(&old, "^EBPF_TC_PRIORITY=1$", "migrate: eBPF keys added");
     c.has(&old, "experimental (needs EBPF_LOCAL_IPV6=1)", "migrate: added key comes with its comment");
     // WIFI_DIRECT_SSIDS: the comment names the single-quote form for names with spaces (F2-3), in

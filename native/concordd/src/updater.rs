@@ -1,6 +1,8 @@
-//! Subscription, geo database and kite-cn auto-update (replaces updater.sh's 10-minute sleep loop).
-//! The thread computes the next due time from the profiles (meta interval / updated / retry_at),
-//! geo.stamp and kite-cn.stamp and sleeps until then (timer.rs: CLOCK_BOOTTIME timer, woken early
+//! Subscription and kite-cn auto-update (replaces updater.sh's 10-minute sleep loop). The Geo
+//! database update (geo.rs, GEO_AUTO_UPDATE / GEO_UPDATE_HOURS) is gone: NetProxy refreshes only its
+//! rule sets (sing-box remote rule sets, here kite-cn), Country.mmdb / GeoSite.dat come with the
+//! module. The thread computes the next due time from the profiles (meta interval / updated /
+//! retry_at) and kite-cn.stamp and sleeps until then (timer.rs: CLOCK_BOOTTIME timer, woken early
 //! whenever the panel changes a setting or a profile). A failed subscription keeps the old file and
 //! is retried like NetProxy src/netproxyd/internal/worker/worker.go (workerRetryDelay,
 //! classifyWorkerError): a network failure after 1 min doubling up to 1 h, any other after 15 min
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    cat, current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
+    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
     trim_log, valid_id, Limit, Paths, STATE_LOCK,
 };
 
@@ -36,7 +38,6 @@ pub fn active() -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     Profile(String),
-    Geo,
     KiteCn,
 }
 
@@ -78,8 +79,17 @@ pub fn transient(why: &str) -> bool {
     .any(|k| w.contains(k))
 }
 
+/// kite-cn is refreshed while a path bypasses it (EBPF_*_BYPASS_CN, settings.def default 1)
+fn kitecn_on(ini: &Ini) -> bool {
+    let on = |k: &str| match ini.raw(k) {
+        Some(v) => v.trim_matches('"') == "1",
+        None => crate::settings::def_default(crate::settings::DEF, k).as_deref() == Some("1"),
+    };
+    on("EBPF_LOCAL_BYPASS_CN") || on("EBPF_SHARED_BYPASS_CN")
+}
+
 /// What is due and when (unix seconds), from the files the panel and the scripts keep.
-pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, kitecn_retry: u64, not_before: u64) -> Vec<(u64, Job)> {
+pub fn plan(p: &Paths, ini: &Ini, kitecn_retry: u64, not_before: u64) -> Vec<(u64, Job)> {
     let mut v = Vec::new();
     if ini.get("SUB_AUTO_UPDATE") == "1" {
         let mut dirs: Vec<PathBuf> =
@@ -100,17 +110,7 @@ pub fn plan(p: &Paths, ini: &Ini, geo_retry: u64, kitecn_retry: u64, not_before:
             v.push((due, Job::Profile(id)));
         }
     }
-    if ini.get("GEO_AUTO_UPDATE") == "1" {
-        let h = ini.num("GEO_UPDATE_HOURS", 24).clamp(6, 168);
-        let last = digits(&cat(&p.run.join("geo.stamp"))).parse::<u64>().unwrap_or(0);
-        v.push(((last + h * 3600).max(geo_retry).max(not_before), Job::Geo));
-    }
-    // kite-cn while a path bypasses it (EBPF_*_BYPASS_CN, settings.def default 1)
-    let on = |k: &str| match ini.raw(k) {
-        Some(v) => v.trim_matches('"') == "1",
-        None => crate::settings::def_default(crate::settings::DEF, k).as_deref() == Some("1"),
-    };
-    if on("EBPF_LOCAL_BYPASS_CN") || on("EBPF_SHARED_BYPASS_CN") {
+    if kitecn_on(ini) {
         v.push((crate::kitecn::next_due(p).max(kitecn_retry).max(not_before), Job::KiteCn));
     }
     v.sort_by_key(|x| x.0);
@@ -157,7 +157,6 @@ pub fn start(p: Arc<Paths>) {
     let not_before = now_secs() + grace;
     std::thread::spawn(move || {
         let w = WAITER.get().expect("set above");
-        let mut geo_retry = 0u64;
         let mut kitecn_retry = 0u64;
         let mut kitecn_n = 0u64;
         let mut busy_until = 0u64;
@@ -169,14 +168,14 @@ pub fn start(p: Arc<Paths>) {
                 trim_log(&f, 524288);
             }
             let ini = Ini::load(&p.dir.join("settings.ini"));
-            let mut jobs = plan(&p, &ini, geo_retry, kitecn_retry, not_before.max(busy_until));
+            let mut jobs = plan(&p, &ini, kitecn_retry, not_before.max(busy_until));
             for (due, job) in jobs.iter_mut() {
                 if let Some(t) = ran.get(&format!("{job:?}")) {
                     *due = (*due).max(t + 1800);
                 }
             }
             jobs.sort_by_key(|x| x.0);
-            ACTIVE.store(ini.get("SUB_AUTO_UPDATE") == "1" || ini.get("GEO_AUTO_UPDATE") == "1", Ordering::SeqCst);
+            ACTIVE.store(ini.get("SUB_AUTO_UPDATE") == "1" || kitecn_on(&ini), Ordering::SeqCst);
             let now = now_secs();
             let Some((next, _)) = jobs.first() else {
                 w.wait(None);
@@ -199,13 +198,6 @@ pub fn start(p: Arc<Paths>) {
                     Job::Profile(id) => {
                         crate::util::set_caller(&format!("updater:profile {id}"));
                         run_profile(&p, id)
-                    }
-                    Job::Geo => {
-                        crate::util::set_caller("updater:geo");
-                        // a failure is in service.log already (geo: failed ...)
-                        if crate::geo::update(&p, false, Instant::now() + Limit::Download.dur()).is_err() {
-                            geo_retry = now_secs() + 1800;
-                        }
                     }
                     Job::KiteCn => {
                         crate::util::set_caller("updater:kite-cn");
@@ -251,30 +243,29 @@ mod tests {
         fs::write(t.join("profiles/pb/meta"), "interval=0\n").unwrap();
         fs::write(t.join("profiles/pc/url"), "https://z\n").unwrap();
         fs::write(t.join("profiles/pc/meta"), "interval=1\nupdated=1000\nretry_at=999999\n").unwrap();
-        fs::write(t.join("run/geo.stamp"), "5000\n").unwrap();
         std::env::set_var("CONCORD_DIR", &t);
         let p = Paths::from_env();
+        // GEO_AUTO_UPDATE / GEO_UPDATE_HOURS are retired: a line left over plans nothing
         let ini = Ini::parse("SUB_AUTO_UPDATE=1\nGEO_AUTO_UPDATE=1\nGEO_UPDATE_HOURS=3\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
-        let v = plan(&p, &ini, 0, 0, 0);
+        let v = plan(&p, &ini, 0, 0);
         assert_eq!(
             v,
             vec![
-                (5000 + 6 * 3600, Job::Geo),
                 (1000 + 24 * 3600, Job::Profile("pa".into())),
                 (999999, Job::Profile("pc".into()))
             ]
         );
         let ini = Ini::parse("SUB_AUTO_UPDATE=0\nGEO_AUTO_UPDATE=0\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
-        assert!(plan(&p, &ini, 0, 0, 0).is_empty());
+        assert!(plan(&p, &ini, 0, 0).is_empty());
         // kite-cn (default on): due now while run/providers/kite-cn.txt is missing, else a day after
         // kite-cn.stamp
         let ini = Ini::parse("SUB_AUTO_UPDATE=0\nGEO_AUTO_UPDATE=0\n");
-        assert_eq!(plan(&p, &ini, 0, 0, 0), vec![(0, Job::KiteCn)]);
+        assert_eq!(plan(&p, &ini, 0, 0), vec![(0, Job::KiteCn)]);
         fs::create_dir_all(t.join("run/providers")).unwrap();
         fs::write(t.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n").unwrap();
         fs::write(t.join("run/kite-cn.stamp"), "7000\n").unwrap();
-        assert_eq!(plan(&p, &ini, 0, 0, 0), vec![(7000 + 86400, Job::KiteCn)]);
-        assert_eq!(plan(&p, &ini, 0, 99999999, 0), vec![(99999999, Job::KiteCn)]);
+        assert_eq!(plan(&p, &ini, 0, 0), vec![(7000 + 86400, Job::KiteCn)]);
+        assert_eq!(plan(&p, &ini, 99999999, 0), vec![(99999999, Job::KiteCn)]);
         let _ = fs::remove_dir_all(&t);
     }
 

@@ -1,8 +1,8 @@
 //! The panel API (GET/POST /cgi-bin/api?a=...), answered natively. Same contract as the shell CGI
 //! of r8-fix29 (native/concordd/tests/api.rs holds its recorded answers): token / Host / Origin checks, status
 //! codes, JSON shapes and messages. Reads are done here without starting any process; changes
-//! that start / stop / apply run `concordd service ...` (and `concordd ebpf`) as a child process, under
-//! the state lock; module / core updates are update.rs, Geo updates geo.rs.
+//! that start / stop / apply run `concordd service ...` as a child process, under the state lock;
+//! module updates are update.rs, the kite-cn refresh kitecn.rs.
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -260,7 +260,7 @@ fn api(p: &Paths, req: &Request) -> R {
             Ok(ok(&c.apply_json()))
         }
         "revisions" => revisions(&c),
-        "geo_update" => geo_update(&c),
+        "kitecn_update" => kitecn_update(&c),
         "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
@@ -869,20 +869,21 @@ fn script_result(o: &Out, dflt: &str, tok: &str) -> R {
     Err(fail_d(dflt, &why(o, tok, 3), "500 Internal Server Error"))
 }
 
-/// `geo::update` in-process; downloads that run past CONCORDD_LIMIT_DOWNLOAD are killed and the
-/// answer is the same 504 as for a script that timed out
-fn geo_update(c: &Ctx) -> R {
+/// `kitecn::update_now` in-process (was geo_update: the Geo databases are no longer refreshed,
+/// NetProxy refreshes its rule sets); downloads that run past CONCORDD_LIMIT_DOWNLOAD are killed and
+/// the answer is the same 504 as for a script that timed out
+fn kitecn_update(c: &Ctx) -> R {
     c.post_only()?;
     let _g = lock!(c);
     let l = Limit::Download;
     let t0 = std::time::Instant::now();
-    let r = crate::geo::update(c.p, true, t0 + l.dur());
+    let r = crate::kitecn::update_now(c.p, t0 + l.dur());
     crate::updater::wake();
     match r {
-        Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m.unwrap_or_default())))),
+        Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
         Err(_) if t0.elapsed() >= l.dur() => {
-            crate::util::log(c.p, "concordd", &format!("geo update force timed out after {} s, killed", l.secs()));
-            Err(timeout("更新 Geo 数据", l))
+            crate::util::log(c.p, "concordd", &format!("kite-cn update timed out after {} s, killed", l.secs()));
+            Err(timeout("更新 kite-cn 网段", l))
         }
         Err(e) => Err(fail(&redact(&e, &c.tok), "500 Internal Server Error")),
     }

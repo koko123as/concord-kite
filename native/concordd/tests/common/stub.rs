@@ -201,7 +201,7 @@ fn sha256sum_stdin(data: &[u8]) -> String {
 
 // ------------------------------------------------------------------ geo, lock, api
 
-/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/geo.rs: the core reload after an update)
+/// `echo "<label> $*" >> $STUB_DIR/calls` (tests/kitecn.rs: the core reload after an update)
 fn record(args: &[String]) -> i32 {
     append(&rec_file("calls"), &format!("{} {}", cfg("STUB_LABEL"), star(args)));
     0
@@ -237,20 +237,15 @@ fn api_service(args: &[String]) -> i32 {
     0
 }
 
-/// tests/api.rs: bin/curl, a fake GitHub for the update module and concordd geo
+/// tests/api.rs: bin/curl, a fake GitHub for the update module, and kite-cn's cn.list (1000
+/// networks, KITE_CN_URL)
 fn api_curl(args: &[String]) -> i32 {
     let u = args.iter().rev().find(|a| a.starts_with("http")).cloned().unwrap_or_default();
     let o = after(args, "-o");
     append(&rec_file("calls"), &format!("curl {u}"));
-    let zeros = |n: usize| vec![0u8; n];
-    let ok = if u.ends_with("/country-lite.mmdb") {
-        write_out(&o, &zeros(1000))
-    } else if u.ends_with("/geosite.dat") {
-        write_out(&o, &zeros(2500))
-    } else if u.ends_with("/country-lite.mmdb.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(1000)).as_bytes())
-    } else if u.ends_with("/geosite.dat.sha256sum") {
-        write_out(&o, sha256sum_stdin(&zeros(2500)).as_bytes())
+    let ok = if u.ends_with("/cn.list") {
+        let l: String = (0..1000).map(|i| format!("10.{}.{}.0/24\n", i / 256, i % 256)).collect();
+        write_out(&o, l.as_bytes())
     } else if u.ends_with("update.json") {
         write_out(
             &o,
@@ -335,7 +330,7 @@ fn daemon_curl(args: &[String]) -> i32 {
         .cloned()
         .unwrap_or_default();
     let (o, k) = (after(args, "-o"), after(args, "-K"));
-    if star(args).contains("country-lite.mmdb") {
+    if star(args).contains("/cn.list") {
         hang("1001");
     }
     if u.is_empty() {
@@ -728,7 +723,7 @@ fn main() {
         _ => baked().get("STUB_ROLE").cloned().unwrap_or_else(|| name.clone()),
     };
     let rc = match role.as_str() {
-        // tests/geo.rs
+        // tests/kitecn.rs
         "record" => record(args),
         // tests/api.rs
         "api-service" => api_service(args),

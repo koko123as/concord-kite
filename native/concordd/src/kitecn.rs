@@ -6,6 +6,8 @@
 //! run/providers/kite-cn.txt, the file rule-provider gen.rs writes. It is refreshed once a day
 //! (sing-box remote rule sets: update_interval 1d) by the updater; a download that fails or does not
 //! look like a CIDR list keeps the file in place. (Was mmdb.rs: the lists cut from Country.mmdb.)
+//! `concordd kitecn update` and the panel's `?a=kitecn_update` refresh it at once (they replaced
+//! `concordd geo update` / `?a=geo_update`: NetProxy refreshes rule sets, not the Geo databases).
 //! Test hook (env): KITE_CN_URL.
 use std::fs;
 use std::time::Instant;
@@ -105,6 +107,41 @@ pub fn update(lay: &Layout, deadline: Instant) -> Result<bool, String> {
     }
     let _ = fs::write(stamp(lay), format!("{}\n", util::now_secs()));
     Ok(changed)
+}
+
+/// Refresh now and, when the list changed, reload the running profile (the core re-reads its file
+/// rule-provider). The caller holds the state lock. Ok: the message for the user.
+pub fn update_now(lay: &Layout, deadline: Instant) -> Result<String, String> {
+    let changed = update(lay, deadline)?;
+    if !changed {
+        return Ok("kite-cn 网段已是最新".into());
+    }
+    let n = util::read_text(&file(lay)).unwrap_or_default().lines().count();
+    let _ = util::run_service(lay, &["reload"], true, crate::util::Limit::Apply);
+    Ok(format!("kite-cn 网段已更新（{n} 条）"))
+}
+
+/// `concordd kitecn update`
+pub fn main(lay: &Layout, args: &[String]) -> i32 {
+    if args.first().map(String::as_str) != Some("update") {
+        eprintln!("usage: concordd kitecn update");
+        return 2;
+    }
+    let Ok(_g) = util::cli_lock(lay, true) else {
+        println!("ERROR 正在执行其他操作，请稍后再试");
+        return 1;
+    };
+    util::set_caller(&std::env::var("CONCORD_CALLER").unwrap_or_else(|_| "concordd kitecn".into()));
+    match update_now(lay, Instant::now() + crate::util::Limit::Download.dur()) {
+        Ok(m) => {
+            println!("OK {m}");
+            0
+        }
+        Err(e) => {
+            println!("ERROR {e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

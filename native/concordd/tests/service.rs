@@ -161,12 +161,11 @@ fn service() {
     let repo = repo();
     let ini = d.join("settings.ini");
     copy(repo.join("files/settings.ini"), &ini);
-    // no automatic Geo update (no network here); the panel / supervisor only where a case asks
+    // the panel / supervisor only where a case asks (GEO_AUTO_UPDATE retired with geo.rs)
     for (k, v) in [
         ("WEB_PORT", wp.to_string()),
         ("DNS_PORT", dp.to_string()),
         ("CONTROLLER_PORT", cp.to_string()),
-        ("GEO_AUTO_UPDATE", "0".into()),
         ("WEB_AUTO_START", "0".into()),
     ] {
         sed_key(&ini, k, &v);
