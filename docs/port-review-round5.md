@@ -357,3 +357,15 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 遗留（推断，不阻塞，Go os 包行为）：Go 的 `m.socket` 是 `os.NewFile(fd, "netlink")`，`Read` 失败时错误是 `*PathError`，文本为 `read netlink: <errno>`，
   所以 :114 完整文本应是 `read netlink socket: read netlink: <errno>`；Rust 少中间一段。只出现在 Error 日志里，建议随 N1–N3 一起补。
 - 本地 @da696ad：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 243/0（2 ignored）、goref_prepare_tc 1/0、goref_rtnl 1/0；fmt 干净；无 Go 文件（确认）。
+
+## 29. feat/b1b-ext-3@17c5bed + 66a5546（Close 先持 flow store；I2 换/取数据面清 pending 代号）— 放行
+- 17c5bed（确认）：`TcBackend::close` 现为 sweep → inner → store.access(write) → 判 runtime → enabled 0 → objects.close → reset，与 tc.go:1457-1468
+  「三把锁都在 runtime 判断与 runtime.close 之前取」一致，§13 记的「returns 锁取得比 Go 晚」已消除。Rust 的 return 状态只经 store.access 可达，lookup 读锁与
+  close 写锁互斥；sweep 是 sweep → store.access(read)，锁序同向无死锁（确认）。K9 `k9_close_waits_for_a_lookup_in_flight` 注明 tc.go:1459-1462、1468。
+- 66a5546（确认）：`replace_tc_data_plane` 换/取槽位同时 `pending_tc_network_generation = 0`，与 e04d310 `lifecycle_resources.go`:167-180 一致；ext 的
+  `set_tc_data_plane` / `take_tc_data_plane` 在 `Interfaces` 的 `&mut self`（同一把锁）下调用。
+- 差异（推断，不阻塞）：① Go `applyTCNetworkGenerationLocked`（interface_events.go:111-130）在锁外调 `SetNetworkGeneration` 再按身份复核；Rust 靠同一把锁串行，
+  结果相同、只是阻塞次序不同。② Go `setTCDataPlane` 不返回旧值，调用点（lifecycle_start.go:343、:355，lifecycle_resources.go:211）都发生在槽位为空时；
+  Rust `set_tc_data_plane` 会 drop 旧值，接线时须保证同样只在空槽调用（或 debug_assert），否则旧 TcPlane 的 Drop 可能关闭资源。
+- 本地 @66a5546：`cargo +stable test --release -j1 -p core-ebpf-tc --lib` 260/0（2 ignored）（确认）；fmt（含 ext/src/interfaces.rs）干净；无 Go 文件（确认）。
+  ext crate 未编译（替身工作区属 b1b，未动；CI core-ebpf-ext 作业会覆盖，推断可编译）。
