@@ -167,7 +167,9 @@ impl BypassRuleSetScopes {
     /// inbound_policy.go:147-161 `refreshDirtyRuleSets`: each started, dirty scope is refreshed; a
     /// failure leaves the retry to the interface loop (`needsRetry`), warns
     /// `refresh <scope>.bypass_rule_set: <err>` and wakes the loop.
-    pub fn refresh_dirty(&mut self, host: &mut dyn BypassRuleSetHost) {
+    /// Returns whether a refresh failed.
+    pub fn refresh_dirty(&mut self, host: &mut dyn BypassRuleSetHost) -> bool {
+        let mut failed = false;
         for shared in [false, true] {
             let (state, name) = self.scope(shared);
             if !state.started || !state.dirty {
@@ -179,7 +181,24 @@ impl BypassRuleSetScopes {
                 state.needs_retry = true;
                 host.policy_warn(format!("refresh {name}: {err}"));
                 host.notify_tc_interface_update();
+                failed = true;
             }
+        }
+        failed
+    }
+
+    /// The contract of `core-ebpf-tc::monitor::UpdaterRuleSet::reconcile` (ext's `PolicyRuleSet`):
+    /// `is_retry = false` is the worker's `refreshDirtyRuleSets` (:147-161; a failure reads
+    /// `Recoverable`, so `refresh_dirty_rule_sets` wakes the loop), `true` the loop's
+    /// `retryBypassRuleSetIfNeededLocked` (:195-199). A host driven this way leaves
+    /// `notify_tc_interface_update` to the tc side.
+    pub fn reconcile(&mut self, is_retry: bool, host: &mut dyn BypassRuleSetHost) -> PolicyOutcome {
+        if is_retry {
+            self.retry_if_needed(host)
+        } else if self.refresh_dirty(host) {
+            PolicyOutcome::Recoverable
+        } else {
+            PolicyOutcome::Settled
         }
     }
 
