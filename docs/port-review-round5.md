@@ -153,3 +153,22 @@ socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），�
 - 579b101：use 顺序已按 rustfmt；`delay_check_update` 只在定时线程存在时持有自身（未 start 的 monitor 不再自持有），13g 覆盖（确认）。
   锁序 state → timer → armed，定时线程只短取 armed，无反序（确认）。start 与 delay 并发时最坏是该次检查不被持有，仍会执行（推断，无害）。
 - 本地 @579b101：`cargo +1.101.0 fmt -p core-ebpf-tc -p core-ebpf-loader --check` 干净；core-ebpf-tc --lib 225/0/2（确认）。
+
+## 10. feat/netproxy-align@0667b72（Q-J 畸形 rule/route dump）— 放行（合入仍受 §1、§2 退回项阻塞）
+对照 sagernet/netlink b006b90 `nl/nl_linux.go`:787-814（每数据报一份 `rb2`，`syscall.ParseNetlinkMessage` 的 Data 容量到数据报尾）、
+:900-920 `ParseRouteAttr`、`route_linux.go`:629-645 `Via.Decode`、:1049-1112 `RouteListFilteredIter`、:1115-1310 `deserializeRoute`、
+`rule_linux.go`:201-276、`rule.go`:50-60、`nl/syscall.go`:5-30；sing-tun 302c492 `monitor_android.go`:15-45。
+| 项 | 结论 |
+|---|---|
+| 属性头 Len<4 或 >剩余 → EINVAL；剩余 <4 忽略；不掩类型 | 一致（确认） |
+| `b = b[alen:]` 下界按 len 检查 → 未对齐末属性越界 panic | 一致（确认）；Rust 改为整表失败（GoPanic），决定已登记 Q-J（不复制崩溃，最接近的可观察行为） |
+| 值 `Value[0:n]` 按容量读到同数据报后续字节、过数据报尾 panic | `GoBytes` 在接收缓冲上解码，一致（确认） |
+| 克隆路由在解析属性前跳过；带表过滤时其他表照样解码，畸形整表失败（:1061-1074） | 一致（确认） |
+| multipath：<8 / Len>剩余 → `lack of bytes`；Len<8 `value[8:Len]` panic；按不对齐 Len 前进（:1224）；VIA/NEWDST/ENCAP_TYPE | 一致（确认） |
+| metrics u32 列表（RTAX 2-15、17，CC_ALGO 16 除外） | 一致（确认） |
+| 规则：rtmsg 不足 12 panic；各 FRA_* 读宽度；空 IIF/OIF 名、空 IP_PROTO panic；无 FRA_TABLE → -1（NewRule） | 一致（确认）；`Mask` 缺省 Go 为 -1、Rust 为 0，比较对象只有 0xFFFF/0x20000，无可观察差异（推断） |
+| FRA_FWMASK 11 → 16 | 确认缺陷修正（iota 计数核对：FWMARK 10、FLOW 11、TABLE 15、FWMASK 16） |
+| 表 -1 时 | Go 请求不带表（route_linux.go:878 只在 >0 时设）、过滤后无路由 → `no route in default table -1`；Rust 无匹配 → ErrNoRoute，一致（确认） |
+未覆盖（已登记，推断影响小）：Go 用 FAMILY_ALL 一次 dump，Rust 分 AF_INET/AF_INET6 两次（AF_MPLS 路由与其 RTA_DST/NEWDST 解码不可达）；
+ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
+本地 @0667b72：core-ebpf-probe --lib 61/0/4（qj_* 26/0）、rustfmt 通过、无 Go 文件（确认）。
