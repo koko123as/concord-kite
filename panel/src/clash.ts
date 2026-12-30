@@ -142,7 +142,6 @@ export const proxyDelay = (name: string, url = TEST_URL) =>
 export const groupDelay = (group: string, url = TEST_URL) =>
   req<Record<string, number>>('GET', `/group/${enc(group)}/delay?url=${enc(url)}&timeout=${TEST_TIMEOUT}`);
 export const getConfigs = () => req<{ mode: string; 'log-level'?: string }>('GET', '/configs');
-export const setMode = (mode: string) => req('PATCH', '/configs', { mode });
 /** The core's eBPF data plane (`GET /ebpf`, core patch 0001/0002); `config` is the ebpf: section
  *  the core applied for its current mode (strict CN direct: `direct-cn` false in global mode). */
 export interface EbpfState {
