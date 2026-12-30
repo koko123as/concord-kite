@@ -189,3 +189,16 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
   没有该接口，推断默认 0 与 NetProxy 常见路径一致）。
 - 单测：`service_tests.rs` `u8_copied_packet_cost_matches_go`（16 个尺寸逐一对 Go 输出）、
   `u8_session_queue_admits_go_packet_count`。
+
+### RS-E：回复 socket 池容量错误可按类型区分（docs/port-review-udp-nat-2.md RS-E）
+
+- 决定：`reply_socket_pool.rs` 新增错误类型 `UdpReplySocketCapacity`（文本仍是 "deadline pool is at capacity"），
+  `get` 满时返回 `io::Error::other(UdpReplySocketCapacity)`；`is_reply_socket_capacity(&io::Error)` 对应 Go 的
+  `errors.Is(err, errUDPReplySocketCapacity)`。关闭仍是 `NotConnected`（Go `net.ErrClosed`），创建失败原样返回。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_reply_socket_pool.go`:27（`errUDPReplySocketCapacity =
+  ebpfRuntime.ErrDeadlinePoolCapacity`）、:88-93；调用方 `tc_connection.go`:239、308、324 按它分流；
+  CHIZI-0618/sing-ebpf @57b271b `runtime/deadline_pool.go`:15。
+- 理由：NetProxy 的 TC 回复路径靠哨兵错误区分「池满」与 socket 错误（确认，读码），B1c/B1d 接线时需要同样的判断；
+  只有文本无法可靠区分（同文本的创建错误会被误认）。
+- 单测：`reply_socket_pool.rs` `test_udp_reply_socket_pool_preserves_capacity_policy` 加 `is_reply_socket_capacity`
+  断言；新增 `rs_e_capacity_error_is_distinguishable`（同文本创建错误不算、池满算、关闭不算）。

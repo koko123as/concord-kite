@@ -67,6 +67,25 @@ impl<S: Send + Sync + 'static> Default for UdpReplySocketPool<S> {
     }
 }
 
+/// `errUDPReplySocketCapacity` (= sing-ebpf `runtime.ErrDeadlinePoolCapacity`, "deadline pool is
+/// at capacity"): the error `get` wraps in an `io::Error` when the pool is full, so a caller can
+/// tell it apart from a socket error the way Go's `errors.Is` does (RS-E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpReplySocketCapacity;
+
+impl std::fmt::Display for UdpReplySocketCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("deadline pool is at capacity")
+    }
+}
+
+impl std::error::Error for UdpReplySocketCapacity {}
+
+/// `errors.Is(err, errUDPReplySocketCapacity)` (tc_connection.go:239, 308, 324)
+pub fn is_reply_socket_capacity(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<UdpReplySocketCapacity>())
+}
+
 fn closed_error() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "use of closed network connection")
 }
@@ -119,7 +138,7 @@ impl<S: Send + Sync + 'static> UdpReplySocketPool<S> {
         match r {
             Ok(l) => Ok(l),
             Err(PoolError::Closed) => Err(closed_error()),
-            Err(PoolError::Capacity) => Err(io::Error::other(PoolError::<io::Error>::Capacity.to_string())),
+            Err(PoolError::Capacity) => Err(io::Error::other(UdpReplySocketCapacity)),
             Err(PoolError::Create(e)) => Err(e),
         }
     }
@@ -204,6 +223,8 @@ mod tests {
         let held = pool.get("198.51.100.1:443".parse().unwrap(), bind(&cleanups)).unwrap();
         let err = pool.get("198.51.100.2:443".parse().unwrap(), bind(&cleanups)).err().unwrap();
         assert_eq!(err.to_string(), "deadline pool is at capacity");
+        // RS-E: errors.Is(err, errUDPReplySocketCapacity) (udp_reply_socket_pool_test.go:70)
+        assert!(is_reply_socket_capacity(&err));
         assert_eq!(pool.snapshot().capacity_rejected, 1);
         drop(held);
         // an idle socket is evicted for a new address
@@ -235,6 +256,25 @@ mod tests {
             .map(|i| shard_index_for_addr_port(SocketAddr::new(format!("203.0.113.{i}").parse().unwrap(), 443), 16))
             .collect();
         assert!(shards.len() > 8, "one destination port collapsed onto {} shards", shards.len());
+    }
+
+    /// RS-E — only the pool's own capacity error matches (`errors.Is` on the sentinel,
+    /// sing-box beta.6-reF1nd.1 udp_reply_socket_pool.go:27, tc_connection.go:239/308/324): a closed
+    /// pool (`net.ErrClosed`, :88-90) or the creator's error do not, even with the same text.
+    #[test]
+    fn rs_e_capacity_error_is_distinguishable() {
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let pool = UdpReplySocketPool::<UdpSocket>::new(1, Duration::from_secs(60));
+        let created = pool.get("198.51.100.1:443".parse().unwrap(), |_| {
+            Err::<(UdpSocket, Option<Cleanup>), _>(io::Error::other("deadline pool is at capacity"))
+        });
+        assert!(created.as_ref().is_err_and(|e| !is_reply_socket_capacity(e)), "same text, not the sentinel");
+        let _held = pool.get("198.51.100.1:443".parse().unwrap(), bind(&cleanups)).unwrap();
+        let full = pool.get("198.51.100.2:443".parse().unwrap(), bind(&cleanups)).err().unwrap();
+        assert!(is_reply_socket_capacity(&full));
+        pool.close();
+        let closed = pool.get("198.51.100.3:443".parse().unwrap(), bind(&cleanups)).err().unwrap();
+        assert!(!is_reply_socket_capacity(&closed) && closed.kind() == io::ErrorKind::NotConnected);
     }
 }
 
