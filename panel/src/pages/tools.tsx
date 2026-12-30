@@ -183,7 +183,8 @@ function LocalPlaneState() {
   const lp = useStore((st) => st.status?.localPlane);
   const running = useRunning();
   const { get } = useSettings();
-  if (!running || !lp || lp.enabled === false || localPlaneSetting(lp) !== 'cgroup') return null;
+  // concordd sends no hook state since b3 (the kernel's view is in 工具 → eBPF 诊断)
+  if (!running || !lp || !lp.state || lp.enabled === false || localPlaneSetting(lp) !== 'cgroup') return null;
   if (get('EBPF_LOCAL_ENABLED') !== '1' || get('EBPF_LOCAL_DATA_PLANE') !== 'cgroup') return null;
   const r = localPlaneState(lp.state);
   return <ListItem class={r.ok ? undefined : 'danger'} icon={r.ok ? 'check' : 'close'} title="cgroup 接管状态" subtitle={r.text} />;
@@ -380,14 +381,6 @@ function OverridePage() {
         <SwitchItem title="IPv6" subtitle="核心解析和连接 IPv6" value={o?.IPV6 === '1'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ IPV6: v ? '1' : '0' })} />
         <SwitchItem title="域名嗅探" subtitle="从连接里识别域名（TLS / HTTP / QUIC）" value={o?.SNIFFER !== '0'} disabled={!o || savingOpt} onChange={(v) => saveOptions({ SNIFFER: v ? '1' : '0' })} />
       </Section>
-      <Section title="省电" icon="battery" footer="修改后会重新生成并应用配置。">
-        <Bool k="HEALTH_TUNE" title="健康检查优化" sub="url-test / fallback 组懒检查，并放宽检查间隔" />
-        <IntSetting k="HEALTH_MIN_INTERVAL" title="最短检查间隔" min={60} max={86400} unit="秒" />
-        <Bool k="KEEPALIVE_TUNE" title="保活优化" sub="减少 TCP 保活唤醒" />
-      </Section>
-      <Section title="节点" icon="layers">
-        <Bool k="SKIP_BAD_NODES" title="跳过无效节点" sub="核心不认识的节点直接去掉，而不是整个配置失败" />
-      </Section>
     </Page>
   );
 }
@@ -399,11 +392,9 @@ function GeneralPage() {
       <Section title="启动" icon="power">
         <Bool k="AUTO_START" title="开机自启" sub="KernelSU / Magisk 启动后自动启动核心" />
         <Bool k="WEB_AUTO_START" title="面板后台开机自启" sub="不启动核心时也能打开面板" />
-        <Bool k="WATCHDOG" title="核心守护" sub="核心退出时自动重启" />
       </Section>
       <Section title="订阅" icon="profiles">
         <TextSetting k="SUB_UA" title="User-Agent" hint="下载订阅时使用" validate={(v) => (!v.trim() ? 'UA 不能为空' : /["`$\\]/.test(v) ? '含不允许的字符' : '')} />
-        <Bool k="SUB_TLS_VERIFY" title="校验证书" sub="https 订阅只在证书有效时下载" />
       </Section>
     </Page>
   );
@@ -411,21 +402,14 @@ function GeneralPage() {
 
 // ---------------------------------------------------------------- update (auto updates + module upgrade)
 // The core ships with the module (upstream's pinned commit + the module's patches, static, with the
-// eBPF data plane): `concordd update core` refuses upstream's own releases, so the core row only
-// reports the check and the core is updated by upgrading the module.
-const CORE_WITH_MODULE = '核心随模块发布（上游固定版本 + 模块补丁，内置 eBPF 数据面），升级模块即更新核心；上游发布的核心不能直接替换。';
+// eBPF data plane) and has no update of its own since b3 (NetProxy has none): the check answers the
+// module part only, and the core is updated by upgrading the module.
+const CORE_WITH_MODULE = '核心随模块发布（上游固定版本 + 模块补丁，内置 eBPF 数据面），升级模块即更新核心，没有单独的核心更新。';
 function partText(p?: UpdatePart): string {
   if (!p) return '';
   if (p.error) return p.error + (p.detail ? `：${p.detail}` : '');
   return p.available ? `可更新：${p.installed} → ${p.latest}` : `已是最新（${p.installed || p.latest || ''}）`;
 }
-/** the core row: upstream's newer release is news, not an upgrade (it comes with a module update) */
-function coreText(p?: UpdatePart): string {
-  if (!p) return '';
-  if (p.error || !p.available) return partText(p);
-  return `当前 ${p.installed}，上游已发布 ${p.latest}（随模块更新）`;
-}
-
 // the last check / diagnosis outlives the page (it can finish while another page is open)
 type Kept<T> = { value: T | null; error: string };
 const keptCheck: Kept<UpdateCheck> = { value: null, error: '' };
@@ -470,9 +454,8 @@ function UpdatePage() {
   };
   // each row says its own result: a part that failed shows its reason, the other its version; when
   // the whole check failed both rows say so (the reason, from the daemon, is in the bar below)
-  const sub = (p?: UpdatePart, first = false, text = partText) =>
-    checking ? '检查中…' : err ? '检查失败（原因见下方）' : text(p) || (chk ? '没有结果' : first ? '点「检查更新」' : '—');
-  const failed = !!err || !!chk?.module?.error || !!chk?.core?.error;
+  const sub = (p?: UpdatePart) => (checking ? '检查中…' : err ? '检查失败（原因见下方）' : partText(p) || (chk ? '没有结果' : '点「检查更新」'));
+  const failed = !!err || !!chk?.module?.error;
   return (
     <Page title="更新" sub>
       <Section title="自动更新" icon="clock">
@@ -481,11 +464,7 @@ function UpdatePage() {
         <IntSetting k="GEO_UPDATE_HOURS" title="Geo 更新间隔" min={6} max={168} unit="小时" />
       </Section>
       <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
-        <ListItem title="模块" subtitle={sub(chk?.module || undefined, true)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
-        <ListItem title="核心" subtitle={sub(chk?.core || undefined, false, coreText)} />
-      </Section>
-      <Section title="网络" icon="globe">
-        <Bool k="UPDATE_VIA_CORE" title="检查更新 / 升级经核心" sub="开：核心运行时经核心的本机入站（按规则和所选节点）访问 GitHub；关：直连" />
+        <ListItem title="模块" subtitle={sub(chk?.module || undefined)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
       </Section>
       {err && !checking && (
         <div class="op-error gap-top" role="alert">

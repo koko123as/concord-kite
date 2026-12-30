@@ -1,8 +1,8 @@
 // FlClash's 访问控制 (access control) mapped onto the module's per-app split:
 //   白名单模式 = APP_MODE=proxy  (only PROXY_PACKAGES go through the proxy)
 //   黑名单模式 = APP_MODE=bypass (BYPASS_PACKAGES go direct, everything else through the proxy)
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { getImage, getJson, type AppEntry } from '../api';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { getJson, type AppEntry } from '../api';
 import { back } from '../router';
 import { saveSettings, useSettings } from '../settings';
 import { toast, usePending } from '../store';
@@ -15,94 +15,21 @@ const split = (s: string) => s.split(/\s+/).filter(Boolean);
 const pkgOf = (e: string) => (e.includes(':') ? e.slice(e.indexOf(':') + 1) : e);
 const userName = (u: number) => (u === 0 ? '主用户' : `用户 ${u}`);
 
-// icons: fetched with the token header (an <img> cannot send it), 4 at a time, as they scroll in.
-// Every row shows the placeholder until (unless) the app's own icon arrives; a failed or missing
-// icon keeps the placeholder, never an empty space.
+// No app icons or labels: concordd no longer reads APKs (b3, apk.rs deleted; NetProxy has none),
+// every row shows the same placeholder and the package name.
 const PLACEHOLDER =
   'data:image/svg+xml;utf8,' +
   encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="13" fill="#8a8f98" fill-opacity=".18"/><g fill="#8a8f98"><rect x="12" y="12" width="10" height="10" rx="3"/><rect x="26" y="12" width="10" height="10" rx="3"/><rect x="12" y="26" width="10" height="10" rx="3"/><rect x="26" y="26" width="10" height="10" rx="5"/></g></svg>',
   );
-const iconCache = new Map<string, string>();
-const labelCache = new Map<string, string>();
-let onLabel: ((p: string, l: string) => void) | null = null;
-const queue: HTMLImageElement[] = [];
-let active = 0;
-function pump() {
-  while (active < 4 && queue.length) {
-    const el = queue.shift()!;
-    const p = el.dataset.p!;
-    active++;
-    getImage('appicon', { p })
-      .then(({ blob, label }) => {
-        const u = blob ? URL.createObjectURL(blob) : '';
-        iconCache.set(p, u);
-        if (u) el.src = u;
-        if (label) {
-          labelCache.set(p, label);
-          onLabel?.(p, label);
-        }
-      })
-      .finally(() => {
-        active--;
-        pump();
-      });
-  }
-}
-const io =
-  typeof IntersectionObserver !== 'undefined'
-    ? new IntersectionObserver(
-        (es) => {
-          for (const e of es)
-            if (e.isIntersecting) {
-              io!.unobserve(e.target);
-              queue.push(e.target as HTMLImageElement);
-              pump();
-            }
-        },
-        { rootMargin: '200px' },
-      )
-    : null;
 
-function AppIcon(props: { p: string }) {
-  const ref = useRef<HTMLImageElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const c = iconCache.get(props.p);
-    if (c !== undefined) {
-      el.src = c || PLACEHOLDER;
-      return;
-    }
-    el.src = PLACEHOLDER;
-    if (!io) {
-      queue.push(el);
-      pump();
-      return;
-    }
-    io.observe(el);
-    return () => io.unobserve(el);
-  }, [props.p]);
-  // a broken image (bad bytes) falls back to the placeholder too
-  return (
-    <img
-      ref={ref}
-      class="app-icon"
-      data-p={props.p}
-      src={PLACEHOLDER}
-      alt=""
-      onError={(e) => {
-        const el = e.currentTarget as HTMLImageElement;
-        if (el.src !== PLACEHOLDER) el.src = PLACEHOLDER;
-      }}
-    />
-  );
+function AppIcon() {
+  return <img class="app-icon" src={PLACEHOLDER} alt="" />;
 }
 
 export function Access() {
   const { s } = useSettings();
   const saving = usePending().includes('正在保存设置');
-  const [labels, setLabels] = useState<Record<string, string>>({});
   const [apps, setApps] = useState<AppEntry[] | null>(null);
   const [mode, setMode] = useState<'bypass' | 'proxy'>('bypass');
   const [sel, setSel] = useState<{ bypass: Set<string>; proxy: Set<string> }>({ bypass: new Set(), proxy: new Set() });
@@ -118,18 +45,8 @@ export function Access() {
     setSel({ bypass: new Set(split(s.editable.BYPASS_PACKAGES || '')), proxy: new Set(split(s.editable.PROXY_PACKAGES || '')) });
   }, [s]);
   useEffect(() => {
-    onLabel = (p, l) => setLabels((x) => (x[p] === l ? x : { ...x, [p]: l }));
-    return () => {
-      onLabel = null;
-    };
-  }, []);
-  useEffect(() => {
     getJson<{ apps: AppEntry[] }>('apps')
       .then((r) => {
-        const l: Record<string, string> = {};
-        for (const a of r.apps || []) if (a.n) l[a.p] = a.n;
-        for (const [p, n] of labelCache) l[p] = n;
-        setLabels(l);
         setApps(r.apps || []);
       })
       .catch((e) => (setApps([]), toast(e.message, 'error')));
@@ -146,13 +63,13 @@ export function Access() {
       if (seen.has(a.p)) return false; // one row per package (every user / profile shares it)
       seen.add(a.p);
       if (!showSys && a.s && !curPkgs.has(a.p)) return false;
-      return !qq || a.p.toLowerCase().includes(qq) || (labels[a.p] || '').toLowerCase().includes(qq);
+      return !qq || a.p.toLowerCase().includes(qq);
     });
     // selected packages that are not installed (any more) stay visible so they can be removed
     for (const p of curPkgs) if (!seen.has(p) && (!qq || p.includes(qq))) (seen.add(p), l.push({ p, u: -1, s: 0 }));
-    const name = (a: AppEntry) => labels[a.p] || a.p;
+    const name = (a: AppEntry) => a.p;
     return l.sort((a, b) => (sort === 'selected' ? Number(curPkgs.has(b.p)) - Number(curPkgs.has(a.p)) : 0) || name(a).localeCompare(name(b)));
-  }, [apps, q, showSys, cur, curPkgs, sort, mode, labels]);
+  }, [apps, q, showSys, cur, curPkgs, sort, mode]);
 
   // the row: any entry for the package -> remove them all; none -> the package for every user
   const toggle = (p: string) => {
@@ -255,8 +172,8 @@ export function Access() {
             return (
               <div key={a.p} class="access-app">
                 <ListItem
-                  leading={<AppIcon p={a.p} />}
-                  title={labels[a.p] || a.p.split('.').slice(-1)[0] || a.p}
+                  leading={<AppIcon />}
+                  title={a.p.split('.').slice(-1)[0] || a.p}
                   subtitle={
                     (a.u < 0 ? `${a.p} · 未安装` : `${a.p}${a.s ? ' · 系统' : ''}`) +
                     (multi ? (all ? ' · 所有用户' : per.length ? ` · ${per.map(userName).join('、')}` : '') : '')

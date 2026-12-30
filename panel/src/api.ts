@@ -59,7 +59,7 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
     case 'mode':
       return s(120 + 15);
     case 'update':
-      return q.op === 'module' || q.op === 'core' ? s(180) : s(30);
+      return q.op === 'module' ? s(180) : s(30);
     case 'profile_add':
       return s(180 + 90);
     case 'profile_update':
@@ -72,10 +72,6 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       return post ? s(120 + 90) : 20000;
     case 'groupicon':
       return s(20);
-    case 'appicon':
-      return 30000;
-    case 'exitip':
-      return 25000;
     default:
       // profile_set / select / delete / yaml / rules / script / options / apply / revisions
       return post ? s(60 + 90) : 20000;
@@ -189,8 +185,6 @@ export interface Status {
   pid: number;
   version: string;
   dataplane: string;
-  dataplaneActive: string;
-  ebpfIgnored: string;
   controllerPort: number;
   current: string;
   currentName: string;
@@ -198,7 +192,9 @@ export interface Status {
   configAt?: number;
   mode: string;
   lastError: string;
-  dnsHijack: string;
+  /** schema 6 EBPF_LOCAL_DNS_MODE / EBPF_SHARED_DNS_MODE as saved (hijack / respect_policy / off;
+   * was dnsHijack, DNS_HIJACK); the profile projects off while the actual mode is direct */
+  dnsMode?: { local: string; shared: string };
   watchdog: string;
   updater: string;
   /** fake IPv6 (IPV6_FAKE) state; added in r8-fix31, absent from older modules */
@@ -218,7 +214,9 @@ export interface LocalPlaneStatus {
   setting: 'socket_assign' | 'cgroup' | string;
   /** EBPF_LOCAL_ENABLED; absent = enabled (schema 6 default 1) */
   enabled?: boolean;
-  state: string;
+  /** what the running core reported for the cgroup socket hooks; concordd does not send it since
+   * b3 (the kernel's view is in a=ebpf_diag), absent = not known */
+  state?: string;
 }
 /** The schema 6 data plane a status localPlane names (legacy `tc` → `socket_assign`). */
 export function localPlaneSetting(lp: LocalPlaneStatus): 'socket_assign' | 'cgroup' | string {
@@ -291,8 +289,6 @@ export interface AppEntry {
   p: string;
   u: number;
   s: number;
-  /** the app's label, once its icon was read from the APK */
-  n?: string;
   /** other Android users (work profile, app clones) that have the app */
   us?: number[];
 }
@@ -318,7 +314,6 @@ export interface UpdatePart {
 }
 export interface UpdateCheck {
   module?: UpdatePart;
-  core?: UpdatePart;
   /** the whole check failed (timeout, no answer) */
   error?: string;
   detail?: string;
@@ -333,28 +328,13 @@ export function applyFailed(a?: ApplyInfo): boolean {
   return !!a && /^(ERROR|FAIL)/.test(a.state);
 }
 
-/** a=exitip: the core's exit address, looked up through the core (concordd exitip.rs) */
-export interface ExitIp {
-  ok: boolean;
-  /** false when the core was not running at the time of the request */
-  running?: boolean;
-  error?: string;
-  ip: string;
-  country?: string;
-  countryCode?: string;
-  city?: string;
-  org?: string;
-  source?: string;
-  via?: string;
-}
-
 // ---------------------------------------------------------------- concordd (contract §11 / §12.3)
 /** Shown with every eBPF diagnosis: `concord tools ebpf status` is a pre-check (contract §11). */
 export const EBPF_PRECHECK_NOTE = '预检通过不等于已接管：这里只检查内核能力与配置，实际接管以核心启动日志与请求记录为准。';
 
-/** a=ebpf_diag: concordd runs `concord tools ebpf status --json` and answers readable text
- *  (raw=1 would give the JSON). Backend endpoint required on concordd (contract §11, Q4). */
-export const ebpfDiagnostics = () => getText('ebpf_diag');
+/** a=ebpf_diag: concordd runs `concord tools ebpf status --json` and answers `{ok, text}` with the
+ *  readable report (raw=1 would give the JSON under `report`; api.rs ebpf_diag). */
+export const ebpfDiagnostics = async () => (await getJson<{ text?: string }>('ebpf_diag')).text || '';
 
 /** Switch the outbound mode through concordd (contract §12.3): concordd holds the state lock,
  *  regenerates and reloads when the effective inbound DNS changes (direct ⇒ dns-mode off),
