@@ -7,6 +7,7 @@
 //! `data_plane: socket_assign`) and runs sing-box's TC runtime, so the behaviour here is that
 //! runtime's, re-expressed in Rust rather than translated line by line.
 //!
+//! - [`assignment`]: the assignment map's key, record identity and reclaim rule (b.1, first part).
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
@@ -26,6 +27,7 @@
 //! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 
+pub mod assignment;
 pub mod attach;
 pub mod config;
 pub mod control;
