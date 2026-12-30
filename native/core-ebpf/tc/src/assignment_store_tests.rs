@@ -30,13 +30,14 @@
 //! | R8 | remove follows an activity refresh but not a new generation | tc_assignment.go:320-327 | `remove_follows_activity_refresh` (:470) |
 //! | R9 | the release queue is bounded by the map capacity; capacity 0 queues nothing | tc_assignment.go:313, tc_release_queue.go:41-49 | `release_queue_bounded_by_capacity` |
 //!
-//! Not ported here: TestTCPAssignmentLookupOnlyFallbackIsReclaimed (:332) and the SweepFlows half of
-//! TestRemoveAssignmentIfMatch (:420-441) need `SweepFlows` (next block of b.1).
+//! TestTCPAssignmentLookupOnlyFallbackIsReclaimed (:332) and the SweepFlows half of
+//! TestRemoveAssignmentIfMatch (:420-441) are in `flow_sweep_tests.rs`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use core_ebpf_config::maintenance::MapUsage;
 use core_ebpf_maps::sys::{BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_MAP_LOOKUP_ELEM};
 use core_ebpf_maps::SupportMode;
 
@@ -61,6 +62,18 @@ pub(super) struct FakeMap<V> {
     pub on_lookup: Mutex<Option<LookupHook<V>>>,
     /// Called after a LOOKUP_AND_DELETE took its element (a hook to publish meanwhile).
     pub on_take: Mutex<Option<LookupHook<V>>>,
+    /// The errno `BPF_MAP_LOOKUP_BATCH` answers (EINVAL: a kernel without it); `None` serves it.
+    pub batch_error: Mutex<Option<Errno>>,
+    /// The errno `BPF_MAP_GET_NEXT_KEY` answers; `None` serves it.
+    pub next_key_error: Mutex<Option<Errno>>,
+    /// The last key of each batch handed out; a batch token is an index here, and the next batch
+    /// resumes after that key in iteration order (removals behind the cursor do not shift it).
+    pub batch_tokens: Mutex<Vec<TcAssignKey>>,
+}
+
+/// The order the fake iterates in (a kernel hash map has some fixed order too).
+pub(super) fn key_order(k: &TcAssignKey) -> impl Ord {
+    (k.family, k.protocol, k.source_port, k.destination_port, k.interface_index, k.source_addr, k.destination_addr)
 }
 
 impl<V: Copy + Send + 'static> FakeMap<V> {
@@ -75,7 +88,15 @@ impl<V: Copy + Send + 'static> FakeMap<V> {
             lookups: AtomicU32::new(0),
             on_lookup: Mutex::new(None),
             on_take: Mutex::new(None),
+            batch_error: Mutex::new(None),
+            next_key_error: Mutex::new(None),
+            batch_tokens: Mutex::new(Vec::new()),
         })
+    }
+    fn sorted_keys(&self) -> Vec<TcAssignKey> {
+        let mut keys: Vec<_> = self.entries.lock().unwrap().keys().copied().collect();
+        keys.sort_by_key(key_order);
+        keys
     }
     pub fn put(&self, key: TcAssignKey, value: V) {
         self.entries.lock().unwrap().insert(key, value);
@@ -142,10 +163,108 @@ impl<V: Copy + Send + 'static> ElemMap<TcAssignKey, V> for FakeMap<V> {
             _ => Err(Errno(libc::EINVAL)),
         }
     }
+    /// GET_NEXT_KEY: the first key for `None` or a key no longer in the map, else the one after it.
+    fn next_key(&self, current: Option<&TcAssignKey>, next: &mut TcAssignKey) -> Result<(), Errno> {
+        if let Some(e) = *self.next_key_error.lock().unwrap() {
+            return Err(e);
+        }
+        let keys = self.sorted_keys();
+        let index = current.and_then(|c| keys.iter().position(|k| k == c)).map_or(0, |i| i + 1);
+        *next = *keys.get(index).ok_or(Errno(libc::ENOENT))?;
+        Ok(())
+    }
+    /// LOOKUP_BATCH resuming after the token's key; ENOENT with the last entries.
+    fn batch_lookup(
+        &self,
+        cursor: &mut core_ebpf_maps::BatchCursor,
+        keys: &mut [TcAssignKey],
+        values: &mut [V],
+    ) -> (u32, Result<(), Errno>) {
+        if let Some(e) = *self.batch_error.lock().unwrap() {
+            return (0, Err(e));
+        }
+        let sorted = self.sorted_keys();
+        let mut tokens = self.batch_tokens.lock().unwrap();
+        let start = match cursor.token.as_ref() {
+            None => 0,
+            Some(t) => {
+                let after = tokens[u64::from_le_bytes(t[..8].try_into().unwrap()) as usize];
+                sorted.iter().position(|k| key_order(k) > key_order(&after)).unwrap_or(sorted.len())
+            }
+        };
+        let n = keys.len().min(values.len()).min(sorted.len() - start);
+        let entries = self.entries.lock().unwrap();
+        for i in 0..n {
+            keys[i] = sorted[start + i];
+            values[i] = entries[&sorted[start + i]];
+        }
+        if n > 0 {
+            tokens.push(sorted[start + n - 1]);
+            cursor.token = Some(((tokens.len() - 1) as u64).to_le_bytes().to_vec());
+        }
+        let end = start + n >= sorted.len();
+        (n as u32, if end { Err(Errno(libc::ENOENT)) } else { Ok(()) })
+    }
+}
+
+/// The return-route store over an empty `tc_return` map (as `newTestAssignmentBackend` creates):
+/// every pass is a complete scan of nothing. Records what `SweepFlows` passed; `fail` makes the
+/// next pass fail with (failure, failure map, errno).
+#[derive(Default)]
+pub(super) struct FakeReturns {
+    pub pending: std::sync::atomic::AtomicUsize,
+    pub calls: Mutex<Vec<ReturnCall>>,
+    pub fail: Mutex<Option<(&'static str, &'static str, Errno)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReturnCall {
+    pub network_generation: u32,
+    pub capacity: u32,
+    pub max_idle: Duration,
+    pub grace: Duration,
+    pub budget: u32,
+    pub failure_map: &'static str,
+    pub failure: &'static str,
+}
+
+impl ReturnRouteSweep for Arc<FakeReturns> {
+    fn released_pending(&self) -> usize {
+        self.pending.load(Ordering::SeqCst)
+    }
+    fn sweep_return_routes(
+        &self,
+        _clock: fn() -> u64,
+        network_generation: u32,
+        capacity: u32,
+        max_idle: Duration,
+        grace: Duration,
+        budget: u32,
+        result: &mut TcFlowSweepResult,
+    ) -> Result<(), Errno> {
+        self.calls.lock().unwrap().push(ReturnCall {
+            network_generation,
+            capacity,
+            max_idle,
+            grace,
+            budget,
+            failure_map: result.failure_map,
+            failure: result.failure,
+        });
+        if let Some((failure, map, e)) = self.fail.lock().unwrap().take() {
+            result.failure = failure;
+            result.failure_map = map;
+            return Err(e);
+        }
+        result.return_usage_known = true;
+        result.return_usage = MapUsage { capacity, entries: 0 };
+        Ok(())
+    }
 }
 
 pub(super) struct Fixture {
     pub store: TcAssignmentStore,
+    pub returns: Arc<FakeReturns>,
     pub assignment: Arc<FakeMap<TcAssignValue>>,
     pub udp_lookup: Arc<FakeMap<TcAssignValue>>,
     pub claim: Arc<FakeMap<TcAssignmentClaim>>,
@@ -157,6 +276,11 @@ fn test_clock() -> u64 {
 }
 
 pub(super) fn fixture_with(capacity: u32, generation: u32, with_claim: bool) -> Fixture {
+    fixture_clocked(capacity, generation, with_claim, test_clock)
+}
+
+pub(super) fn fixture_clocked(capacity: u32, generation: u32, with_claim: bool, clock: fn() -> u64) -> Fixture {
+    let returns = Arc::new(FakeReturns::default());
     let assignment = FakeMap::new();
     let udp_lookup = FakeMap::new();
     let claim = FakeMap::new();
@@ -164,9 +288,11 @@ pub(super) fn fixture_with(capacity: u32, generation: u32, with_claim: bool) -> 
         assignment: Box::new(assignment.clone()),
         udp_lookup: Box::new(udp_lookup.clone()),
         claim: if with_claim { Some(Box::new(claim.clone()) as ClaimMap) } else { None },
+        returns: Some(Box::new(returns.clone())),
     };
     Fixture {
-        store: TcAssignmentStore::with_clock(maps, capacity, generation, test_clock),
+        store: TcAssignmentStore::with_clock(maps, capacity, generation, clock),
+        returns,
         assignment,
         udp_lookup,
         claim,
@@ -862,6 +988,7 @@ fn privileged_lookup_and_release_on_real_maps() {
             assignment: Box::new(assignment),
             udp_lookup: Box::new(udp_lookup),
             claim: Some(Box::new(claim)),
+            returns: None,
         },
         64,
         0,

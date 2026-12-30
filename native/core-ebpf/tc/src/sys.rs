@@ -138,4 +138,29 @@ impl<V: RawValue> ElemMap<TcAssignKey, V> for TypedMap<V> {
         }
         result
     }
+
+    fn next_key(&self, current: Option<&TcAssignKey>, next: &mut TcAssignKey) -> Result<(), Errno> {
+        let current = current.map(|k| AssignKeyRaw(*k));
+        let mut raw = AssignKeyRaw(*next);
+        self.fd.next_key(current.as_ref(), &mut raw)?;
+        *next = raw.0;
+        Ok(())
+    }
+
+    fn batch_lookup(
+        &self,
+        cursor: &mut core_ebpf_maps::BatchCursor,
+        keys: &mut [TcAssignKey],
+        values: &mut [V],
+    ) -> (u32, Result<(), Errno>) {
+        let n = keys.len().min(values.len());
+        let mut raw_keys = vec![AssignKeyRaw::default(); n];
+        let mut raw_values = vec![V::Raw::default(); n];
+        let (count, result) = core_ebpf_maps::sys::batch_lookup(&self.fd, cursor, &mut raw_keys, &mut raw_values);
+        for i in 0..(count as usize).min(n) {
+            keys[i] = raw_keys[i].0;
+            values[i] = V::from_raw(raw_values[i]);
+        }
+        (count, result)
+    }
 }

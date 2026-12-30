@@ -10,7 +10,9 @@
 //! - [`assignment`]: the assignment map's key, record identity and reclaim rule (b.1, first part).
 //! - [`assignment_store`]: the assignment store and its lookup / conditional release
 //!   (`LookupAssignment`, `RemoveAssignmentIfMatch`); [`release_queue`] is the released-record queue.
-//! - [`sweep_result`]: `TCFlowSweepResult`, what one bounded flow sweep reports.
+//! - [`sweep_result`]: `TCFlowSweepResult`, what one bounded flow sweep reports; `SweepFlows` is
+//!   [`assignment_store::TcAssignmentStore::sweep_flows`], its return-route half behind
+//!   [`assignment_store::ReturnRouteSweep`].
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
