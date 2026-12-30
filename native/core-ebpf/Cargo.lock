@@ -108,6 +108,7 @@ name = "core-ebpf-config"
 version = "0.1.0"
 dependencies = [
  "core-ebpf-abi",
+ "proptest",
  "serde",
  "serde_json",
  "serde_yaml",
