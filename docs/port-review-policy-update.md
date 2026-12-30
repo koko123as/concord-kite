@@ -66,7 +66,7 @@
 3. D2：Android 默认表首条路由 LinkIndex 为 0 时改成报错重查，不要当作没有路由。
 4. janitor：`sweep_flows` 出错时也要能带回结果；改掉错误的注释。
 5. 测试：补 `TestReleasedReturnRoutesAreReclaimedInTime` 缺的冷却断言，补 `TestTCReturnReleaseSchedulesEarlierThanNormalCooldown` 的下界和自定义 schedule 两个场景，`TestTCSweepReportsIndependentMapValidity` 登记未移植的原因。
-6. P3/P4/P6/P7/P8/D3/D6：登记成「决定 + 参考 + 理由」，或者照 Go 改。
+6. P3/P4/P6/P7/P8/D3/D6：登记成「决定 + 参考 + 理由」，或者照 Go 改。→ 已登记，见文末「决定（第四轮）」；P7 的运行期半边和 D6 未定，列入 docs/open-questions.md。
 7. P5：用差分确认零指纹以及 nil 和空切片带来的差别。
 
 ## 未完成
@@ -88,3 +88,17 @@
 - D2：已修（b0a9ecc），首条路由 ifindex 0 走 `link_name(0)` 失败 → 「check interface」+ 1 秒重查 + 保留旧接口。
 - maintenance_test.go：两条部分覆盖已补齐（7210ca3）；SweepReportsIndependentMapValidity 登记在 MIGRATION.md。
 - 差分未覆盖：WARN 文字（P6）、stop 后复用（P3/P4）、Go 侧路由规则（concord pre-match 恒空，按设计不测）。
+
+## 决定（第四轮，test/port-verify-4-ci，验证代理 verify，2026-12-30）
+
+格式：决定 + 参考哪部分 + 理由。不改行为的照现状登记；不确定的标「推断」，列入 docs/open-questions.md，不自行决定。
+
+| # | 决定 | 参考 | 理由 | 标记 |
+|---|---|---|---|---|
+| P3 | **保持现状**：`stop()` 不清 `dirty`、不把 `rule_sets` 复位成 explicit；`PolicyUpdater` 定为**一次性**对象，停了不再复用 | Go `drainBypassRuleSetsLocked`（inbound_policy.go）；ext `executor.rs::start_policy_subscriptions` 每次先 `stop_policy()` 再 `PolicyUpdater::new(...)`，旧实例只剩 `Weak` 回调（`weak.upgrade()` 失败即返回） | 唯一的调用方每次启动都新建 updater，旧实例停后的残留状态没有读者；照 Go 清字段只为一个不存在的复用路径加代码。以后若要复用，先照 Go 清 `dirty`/`rule_sets`，并补「stop 后复用」差分 | 确认（读 ext 代码） |
+| P4 | **保持现状**：`stop()` 后唤醒状态永久 `closed`，`wait_for_wake` 恒返回 `Closed` | Go `policyWake` 随 `*Inbound` 存亡（inbound 关闭后整个对象丢弃，sing-box 不重启已关闭的 inbound）；Rust 同 P3 的一次性约定 | 与 P3 同一约定：Go 里 inbound 是一次性的，Rust 里 updater 是一次性的，`Closed` 正是让 policy worker 退出的信号。复用时须同时清 P3 和本项 | 确认（Go 侧「inbound 不重启」为读 sing-box 生命周期得出，推断程度低） |
+| P6 | **保持** `…no destination IP CIDR rules found in rule-provider: <tag>` | docs/ebpf-config.md §2（第 73 行「`rule-set` → `rule-provider`」）与 §7（第 217 行，已把这条 WARN 写成 rule-provider 文字） | concord 的用户配置只有 `rule-providers`，`bypass-rule-set` 引用的就是 provider 名；配置层的错误（`parse <scope>.bypass-rule-set: rule-provider not found`）已用同一称呼，警告保持一致，用户能按名字找到配置项。差分不比 WARN 文字（policy_update_goref.rs 文件头），单测 `policy_update.rs` 第 958 行固定这条文字 | 确认 |
+| P7 | **配置期**：与 Go 一致，保持——不存在的 provider 在配置解析时报 `parse <scope>.bypass-rule-set: rule-provider not found: <名>`（config/src/inbound.rs:167，单测 inbound.rs:388、factory.rs:162）。**运行期**（provider 在 updater 存活期间消失，`destination_prefixes` 返回 `None` → 空集、非启动期不打警告）：**不定**，列入 open-questions「Q-I」 | Go 在配置期把 explicit 解析成 `adapter.RuleSet`；sing-box 重载会重建整个 box，运行期不可能「provider 不见」 | 配置期两边等价（确认）。运行期这条路径只有在 concord 重载删掉 provider 而 ext 不重建 updater 时才会走到；ext 在 `Reloaded` 时是否重建 updater、核心重载是否先换 spec，本轮没查到底 | 配置期确认；运行期推断 |
+| P8 | **定为测试用**：`set_explicit_rule_sets` 加 `#[cfg(test)]`，产物里不再有 | 审查建议「没有用户就删掉，或者标注为测试用」；Go `*Inbound` 的 explicit 规则集只在构造时给定，没有运行期替换 | ext、integrate/ebpf、feat/b1b-ext-3 都没有调用方（git grep 确认）；唯一的使用是单测 `dropped_rule_sets_are_unsubscribed_on_commit`。不删是因为该单测覆盖了 `commitLocked` 退订被移除规则集的分支（Go 里由路由规则集变化触发，concord 的 pre-match 恒空，只能这样构造） | 确认 |
+| D3 | **不移植** `androidVPNEnabled` / `FlagAndroidVPNUpdate` | sing-tun monitor_android.go:14-64（只有 VPN 状态变时以 `FlagAndroidVPNUpdate` 回调）；sing-box protocol/ebpf/interface_events.go:255 `defaultInterfaceUpdated(_, _ int)` **不看 flags**，只用来 `setDefaultInterfaceName` → 唤醒 TC；VPN 状态只被 route/network.go:719 拿来打日志 | eBPF 入站对这次回调唯一的反应是唤醒 TC 循环；而 VPN 开关伴随 ip rule 变化，Android 上网络监视器订阅了 v4/v6 rule 组且非路由消息一律算更新（tc/src/rtnl_monitor/tests.rs 第 1、2 条，对应 monitor_linux.go:21-25、74-76、133-135），Go 的 `networkMonitor` 回调同样会唤醒，所以 Rust 少的这次唤醒是重复唤醒。concord 也没有 `override_android_vpn` 选项（D1） | 代码对照确认；真机上 VPN 开关是否总伴随 rule 事件为推断（docs/device-check.md 待验） |
+| D6 | **不定**，列入 open-questions「Q-J」。现状保持：属性头畸形时 `attributes` 截断、u32 属性过短时 `parse_route_entry` 返回 `None` 跳过这条路由 | sagernet/netlink @b006b90 route_linux.go:1071-1074（`deserializeRoute` 出错 → 整个 `RouteListFiltered` 报错）、:1117-1122（`ParseRouteAttr` → nl_linux.go:914-918 属性长度不对返回 `EINVAL`）、:1157（`RTA_OIF` 取 `attr.Value[0:4]`，过短 **panic**） | Go 有两种畸形：属性头长度错 → 返回错误（可照搬：整张表报错 → 「check interface」+ 1 秒重查 + 保留旧接口）；属性值过短 → panic（不能照搬，同 port-review-b1b-ext-2.md N4 的处理）。前者照不照 Go 改，应与 b1b 的 N1–N3（`is_network_update` 按 Go 解析规则改）一起定口径 | 推断（内核不会发这类消息，没有差分） |
