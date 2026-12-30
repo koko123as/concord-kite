@@ -294,6 +294,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_lru
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_deadline_pool
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_client_state
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_batch_scratch
           cargo +stable test --release -j1 -p core-ebpf-tc --lib goref
 
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
