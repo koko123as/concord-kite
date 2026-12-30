@@ -30,3 +30,11 @@ cp "$here/lru/main.go" "$work/lru/"
 printf 'module goref/lru\n\ngo 1.26\n' > "$work/lru/go.mod"
 (cd "$work/lru" && go build -o "$CK_GOREF_BIN/goref-lru" .)
 echo "built $CK_GOREF_BIN/goref-lru"
+
+# sing-ebpf internal/core test binary with the UpdatePolicy driver (a copy of the checkout, so the
+# external tree stays untouched)
+mkdir -p "$work/sing-ebpf"
+(cd "$CK_GOREF_DIR/sing-ebpf" && tar --exclude=.git -cf - .) | tar -C "$work/sing-ebpf" -xf -
+cp "$here/tcpolicy/zz_goref_driver_test.go" "$work/sing-ebpf/internal/core/"
+(cd "$work/sing-ebpf" && go test -c -tags with_ebpf -o "$CK_GOREF_BIN/goref-tc-policy" ./internal/core)
+echo "built $CK_GOREF_BIN/goref-tc-policy (run: GOREF_DRIVER=1 goref-tc-policy -test.run '^TestGorefTCPolicyDriver$')"

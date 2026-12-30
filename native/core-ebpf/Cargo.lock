@@ -163,6 +163,8 @@ dependencies = [
  "core-ebpf-probe",
  "core-ebpf-runtime-core",
  "libc",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
