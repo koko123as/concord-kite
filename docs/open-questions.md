@@ -202,3 +202,45 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
   只有文本无法可靠区分（同文本的创建错误会被误认）。
 - 单测：`reply_socket_pool.rs` `test_udp_reply_socket_pool_preserves_capacity_policy` 加 `is_reply_socket_capacity`
   断言；新增 `rs_e_capacity_error_is_distinguishable`（同文本创建错误不算、池满算、关闭不算）。
+
+### C9：IPv4 映射 IPv6 重定向地址的 PKTINFO（docs/port-review-udp-nat-2.md C9）
+
+- 决定：保持现状（38ac43d 已按 Go：映射地址不带 `IPV6_PKTINFO`，回复源地址交给内核）。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:474-479 `sourcePacketInfo`（与 8fcc403 相同，确认）；
+  golang.org/x/net `ipv6/control.go` `Marshal` 只在 `Src.To4()==nil` 时写 PKTINFO。
+- 理由：已与 NetProxy 一致；差分 512 例一致（port-review-udp-nat-2.md，确认）。
+- 单测：已有 `client_state_parity_tests.rs` C9 段与 `client_state.rs::source_packet_info` 相关用例。
+
+### C13：cgroup 回复别名覆盖 TC 绑定时不释放旧返回路由（docs/port-review-udp-nat-2.md C13）
+
+- 决定：保持照搬（不补 Release），与 NetProxy 一样把引用留给内核侧清扫。不改代码。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_client_state.go`:152-172 `setCgroupReplyBinding`（`bindings.set` 直接覆盖，
+  旧 `returnRoute` 不 Release，确认读码）。
+- 理由：用户定案要求行为一致；补 Release 即偏离。
+- 单测：已有 `client_state_parity_tests.rs` C13 段（`c13`）。
+
+### 其余旧待定项（Q-A–Q-I、Q-J）的决定（本轮登记，实现状态逐条写明）
+
+- Q-A（r9 iptables 清理位置）— 决定：照 NetProxy 的做法，安装器不自己操作 iptables，而是先让旧版本自己的程序停服
+  （NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running` 调 `$LIVE_DIR/bin/netproxyd stop`，
+  :113-121 再按原状态恢复），清理由旧程序自己的停止路径完成。**未实现**（推断：需改 `customize.sh` 调 r9 的
+  `concordd service stop` 并核实 r9 的停止路径会跑 `rules.rs::aux_down`，且与现有「接管运行中核心」的升级流程冲突），
+  现有 Shell 清理块保留到实现为止。
+- Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
+  默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
+- Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—
+  NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1。不改代码。
+- Q-F（预检文案）— 决定：逐字照搬 NetProxy：`Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool,
+  or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。**未实现**（本轮用量收尾，
+  改 `config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE` 及其用例，下一轮做）。
+- Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
+  `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
+- Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
+  （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
+  规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除，**未实现**（队列另项）。
+- Q-J（默认路由 dump 畸形消息）— 决定：照 sagernet/netlink @b006b90：属性头 `Len < 4` 或 `> 剩余长度` → 整张表 EINVAL
+  （`nl/nl_linux.go`:914-918 → `route_linux.go`:1117-1122）→ 走「check interface」+ 1 秒重查、保留旧接口；
+  最后一个属性未按 4 对齐且越过消息尾（`b = b[alen:]` 越界）与 `RTA_OIF`/`RTA_TABLE` 值不足 4 字节时，Go 的 `Value[0:4]`
+  按容量读到同一数据报里后续的字节（容量到数据报尾，`nl_linux.go`:808-810 `rb2 := make([]byte, nr)`），只有数据报尾
+  不足 4 字节才 panic（进程崩溃）。**未实现**（推断内核不发这类消息；实现需把数据报上下文带进 `parse_route_entry`，
+  与 b1b 正在改的 `probe/src/netlink.rs` 同文件，留待与 N1–N3 同批）。
