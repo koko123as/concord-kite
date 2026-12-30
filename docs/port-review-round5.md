@@ -172,3 +172,16 @@ socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），�
 未覆盖（已登记，推断影响小）：Go 用 FAMILY_ALL 一次 dump，Rust 分 AF_INET/AF_INET6 两次（AF_MPLS 路由与其 RTA_DST/NEWDST 解码不可达）；
 ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
 本地 @0667b72：core-ebpf-probe --lib 61/0/4（qj_* 26/0）、rustfmt 通过、无 Go 文件（确认）。
+
+## 11. wip/feat/netproxy-align-qa@51d98a2（Q-A 安装时旧版自停）— 退回
+对照 NetProxy `src/packaging/android/customize.sh`:96-129、:264-279、:317-325。
+| 项 | NetProxy | Rust | 结论 |
+|---|---|---|---|
+| 旧版自停 | :99-111 旧 `netproxyd stop`，先 `pidof` 记核心是否在跑 | 旧 `concordd service stop`，先 `pidof` | 一致（确认）；r9 停止路径会跑 aux_down（netproxy 已核，确认） |
+| 停止失败 | 函数返回 stop 的退出码，:274 `stop_proxy_if_running \|\| return 1` → 热更新不提交、:319-322 恢复服务、保留暂存到下次开机 | 结果忽略，继续 `concordd install` 覆盖 | **差异（确认）**；open-questions 写「结果忽略，同 :110」是误引 |
+| 恢复 | :115-120 只要停过就重启守护进程：核心原在跑 `resume`，否则 `idle`；等就绪 30 秒，失败记 WARN | 只在核心原在跑时 `service start`；新版 `service stop/start` 只停/启核心，面板守护进程（concordd）不重启 | **差异（推断：旧 concordd 守护进程升级后仍跑旧二进制，需核）** |
+| 测试 | — | golden 升级用例没有旧 concordd，stop/start 未被录到 | 缺覆盖（确认） |
+**要改**：
+1. 停止失败按 :274/:319-322：不做本次热安装（`abort` 或跳过 live 覆盖、提示重启生效），并恢复原状态；或在 open-questions 写明偏离理由。改正「同 :110」引用。
+2. 恢复按 :115-120：停过就让守护进程跑新二进制（核心原在跑则连核心一起起，否则只起守护进程/面板），失败只告警；先核 r9 `service stop` 是否连守护进程一起停。
+3. `tests/entries.sh` 加旧版桩（`/data/adb/concord/bin/concordd` 记录参数），覆盖「核心在跑 / 不在跑 / stop 失败」三种调用序列，注 customize.sh 行号。
