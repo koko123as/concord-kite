@@ -45,6 +45,8 @@ struct Steps {
     log: Log,
     fail: Option<&'static str>,
     stuck_delivery: bool,
+    /// a failed routing start hands back a routing (stuck or not)
+    routing_left: Option<bool>,
 }
 
 impl Steps {
@@ -64,8 +66,13 @@ impl StartSteps<Part, Part, Part> for Steps {
     fn reply_mtu(&mut self, _: &str, _: &[String]) -> Result<i32, TcError> {
         self.step("mtu").map(|()| 1500)
     }
-    fn start_routing_in_namespace(&mut self) -> Result<Part, TcError> {
-        self.step("routing").map(|()| self.part("routing", false))
+    fn start_routing_in_namespace(&mut self) -> (Option<Part>, Result<(), TcError>) {
+        let r = self.step("routing");
+        match (&r, self.routing_left) {
+            (Ok(()), _) => (Some(self.part("routing", false)), r),
+            (Err(_), Some(stuck)) => (Some(self.part("routing", stuck)), r),
+            (Err(_), None) => (None, r),
+        }
     }
     fn routing_mark(&self, _: &Part) -> u32 {
         0x2023
@@ -96,7 +103,7 @@ fn run(
     stuck: bool,
 ) -> (Log, Option<StartedPlane<Backend, Part, Part, Part>>, Result<(), TcError>) {
     let log: Log = Default::default();
-    let mut steps = Steps { log: log.clone(), fail, stuck_delivery: stuck };
+    let mut steps = Steps { log: log.clone(), fail, stuck_delivery: stuck, routing_left: None };
     let host = ["192.0.2.1".parse().unwrap()];
     let (p, r) = start_tc_data_plane(&mut steps, Backend(log.clone()), ns, "wlan0", &["eth0".into()], &host);
     (log, p, r)
@@ -137,6 +144,28 @@ fn p4_failed_step_leftovers_closed() {
     assert!(l.iter().any(|x| x == "close a1") && l.iter().any(|x| x == "close delivery"), "{l:?}");
     let (log, _, _) = run(Some("delivery"), true, false);
     assert!(log.borrow().iter().any(|x| x == "close delivery"));
+}
+
+/// P4 — :247-251 with tc_routing.go:64-70 (review §57): a routing the failed start could not close
+/// is kept in the plane: the cleanup closes it, and a plane whose routing still does not close is
+/// handed back.
+#[test]
+fn p4_failed_routing_leftover_is_closed() {
+    for (stuck, handed_back) in [(false, false), (true, true)] {
+        let log: Log = Default::default();
+        let mut steps =
+            Steps { log: log.clone(), fail: Some("routing"), stuck_delivery: false, routing_left: Some(stuck) };
+        let (p, r) =
+            start_tc_data_plane::<_, Part, Part, Part, _>(&mut steps, Backend(log.clone()), true, "wlan0", &[], &[]);
+        assert!(log.borrow().iter().any(|x| x == "close routing"), "{:?}", log.borrow());
+        assert_eq!(p.is_some(), handed_back);
+        if stuck {
+            assert_eq!(r.unwrap_err().message, "(routing failed | routing busy)");
+            assert!(p.unwrap().parts.routing.is_some());
+        } else {
+            assert_eq!(r.unwrap_err().message, "routing failed");
+        }
+    }
 }
 
 /// P5 — :225-231

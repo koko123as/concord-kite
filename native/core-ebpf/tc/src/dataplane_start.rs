@@ -10,7 +10,7 @@
 //! | P1 | no private namespace: `socket assignment requires a private listener namespace`, nothing else runs | :233-235 |
 //! | P2 | order: reply MTU, policy routing (inside the namespace), routing mark, delivery link, interfaces, host addresses | :236-276 |
 //! | P3 | the routing mark error is `set TC eBPF routing mark: <e>`; the other steps' errors are returned as they are | :251-253 |
-//! | P4 | a delivery link / attachments a failed step still created are kept in the plane, so the cleanup closes them | :255-266 |
+//! | P4 | a routing / delivery link / attachments a failed step still created are kept in the plane, so the cleanup closes them (the routing per review §57: `dataPlane.routing` is assigned also when `startTCPolicyRouting` fails, tc_routing.go:64-70) | :247-266 |
 //! | P5 | a failed start closes the plane (`Close`): when it closed, nothing is returned; otherwise the plane is returned for a later close; the error joins the start error and the close error | :225-231 |
 //! | P6 | the local / shared names are recorded after the interfaces attached, the host addresses after the backend took them | :267-276 |
 
@@ -25,7 +25,9 @@ pub trait StartSteps<R, D, A> {
     /// `isolatedReplyMTU(localInterface, sharedInterfaces)`
     fn reply_mtu(&mut self, local: &str, shared: &[String]) -> Result<i32, TcError>;
     /// `inNamespace(startTCPolicyRouting(enableIPv6))`: the implementation enters the namespace.
-    fn start_routing_in_namespace(&mut self) -> Result<R, TcError>;
+    /// On failure the routing `startTCPolicyRouting` could not close is handed back too
+    /// (tc_routing.go:64-70); the plane keeps it so the cleanup closes it (tc_dataplane.go:247-251).
+    fn start_routing_in_namespace(&mut self) -> (Option<R>, Result<(), TcError>);
     /// The routing mark of a started routing (`routing.mark`).
     fn routing_mark(&self, routing: &R) -> u32;
     /// `backend.SetRoutingMark`
@@ -106,9 +108,14 @@ where
         return Err(TcError::invalid("socket assignment requires a private listener namespace"));
     }
     plane.reply_mtu = steps.reply_mtu(local, shared)?;
-    let routing = steps.start_routing_in_namespace()?;
-    let mark = steps.routing_mark(&routing);
-    plane.parts.routing = Some(routing);
+    let (routing, result) = steps.start_routing_in_namespace();
+    plane.parts.routing = routing;
+    result?;
+    let Some(routing) = plane.parts.routing.as_ref() else {
+        // a started routing is always handed back with success
+        return Err(TcError::kernel("TC eBPF policy routing is unavailable"));
+    };
+    let mark = steps.routing_mark(routing);
     steps.set_routing_mark(mark).map_err(|e| e.cause("set TC eBPF routing mark"))?;
     let (delivery, result) = steps.create_delivery();
     plane.parts.delivery = delivery;
