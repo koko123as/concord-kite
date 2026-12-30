@@ -31,6 +31,7 @@ use core_ebpf_tc::interfaces::{
     TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_updater, TcInterfaceUpdater, UpdaterRuleSet};
+use core_ebpf_tc::outcome_history::TcOutcomeHistory;
 use core_ebpf_tc::rtnl_monitor::{
     CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
     NetworkUpdates,
@@ -58,8 +59,8 @@ fn lock(i: &SharedInterfaces) -> MutexGuard<'_, Interfaces> {
 }
 
 /// sing-ebpf runtime/tc_netlink.go:301-307 `tcLinkNotFound`: ENODEV and ENOENT both mean "no such
-/// link". (Its third case, netlink's `LinkNotFoundError` from the dump fallback, has no counterpart:
-/// `link_by_name` asks the kernel by name only.)
+/// link"; its third case, netlink's `LinkNotFoundError` from the EINVAL dump fallback, comes back
+/// from `link_by_name` with ENODEV too (X1).
 fn link_exists(name: &str) -> Result<bool, String> {
     match core_ebpf_probe::netlink::link_by_name(name) {
         Ok(_) => Ok(true),
@@ -143,16 +144,36 @@ struct Updater {
     interfaces: SharedInterfaces,
     monitor: Arc<InterfaceMonitor>,
     channel: Arc<LoopChannel>,
+    /// `state.history`, cloned at start so the hooks run outside the lifecycle lock (I3)
+    history: Arc<TcOutcomeHistory>,
 }
 
 impl Updater {
+    /// interface_reconcile.go:84-90 `updateTCInterfaces`: cancelled before the lifecycle lock →
+    /// nothing runs and nothing is recorded; otherwise the reconcile time is recorded when the
+    /// round returns (`defer i.recordTCReconcile()`), the cancellation re-checked under the lock.
     fn round(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
-        let mut guard = lock(&self.interfaces);
-        let i = &mut *guard;
-        let mut env = SystemEnv { maintenance: i.maintenance.clone() };
-        let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
-        let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
-        update_tc_interfaces(&mut i.state, &self.monitor, tc, shared, &mut env, rule_set, self.channel.is_cancelled())
+        if self.channel.is_cancelled() {
+            return TcUpdateOutcome::default();
+        }
+        let outcome = {
+            let mut guard = lock(&self.interfaces);
+            let i = &mut *guard;
+            let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+            let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+            let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
+            update_tc_interfaces(
+                &mut i.state,
+                &self.monitor,
+                tc,
+                shared,
+                &mut env,
+                rule_set,
+                self.channel.is_cancelled(),
+            )
+        };
+        self.history.record_reconcile(std::time::SystemTime::now());
+        outcome
     }
 }
 
@@ -163,13 +184,31 @@ impl TcInterfaceUpdater for Updater {
     fn update_with_rule_set(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
         self.round(rule_set)
     }
+    /// interface_reconcile.go:18-27: a cancelled check answers healthy before the lock; either way
+    /// the answer is recorded when it returns (`defer i.recordTCHealthCheck(healthy)`).
     fn healthy(&mut self) -> bool {
-        let mut guard = lock(&self.interfaces);
-        let i = &mut *guard;
-        let mut env = SystemEnv { maintenance: None };
-        let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
-        let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
-        tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
+        let healthy = self.channel.is_cancelled() || {
+            let mut guard = lock(&self.interfaces);
+            let i = &mut *guard;
+            let mut env = SystemEnv { maintenance: None };
+            let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+            let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
+            tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
+        };
+        self.history.record_health_check(healthy, std::time::SystemTime::now());
+        healthy
+    }
+    /// interface_retry.go:162 `recordNextRetryDeadline` (Go's zero time when disarmed).
+    fn schedule_changed(&mut self, deadline: Option<std::time::Instant>) {
+        let at = deadline.map(|d| {
+            let now = std::time::Instant::now();
+            std::time::SystemTime::now() + d.saturating_duration_since(now)
+        });
+        self.history.record_next_retry_deadline(at);
+    }
+    /// interface_retry.go:150-160 `recordTCUpdateOutcome`
+    fn record_outcome(&mut self, outcome: TcUpdateOutcome) {
+        self.history.record_update_outcome(outcome, std::time::SystemTime::now());
     }
 }
 
@@ -240,9 +279,9 @@ impl TcInterfaceMonitor {
         let network = NetworkUpdateMonitor::new(android, monitor_log())
             .map_err(|e| format!("create TC eBPF network monitor: {e}"))?;
         let default = DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log());
-        let drift = {
+        let (drift, history) = {
             let i = lock(&interfaces);
-            interface_drift_check_interval(i.tc.is_some(), i.shared.is_some())
+            (interface_drift_check_interval(i.tc.is_some(), i.shared.is_some()), i.state.history.clone())
         };
         let channel = LoopChannel::new(drift);
         let monitor = Arc::new(InterfaceMonitor::default());
@@ -271,7 +310,7 @@ impl TcInterfaceMonitor {
         };
         let loop_thread = {
             let mut updater =
-                Updater { interfaces: interfaces.clone(), monitor: monitor.clone(), channel: channel.clone() };
+                Updater { interfaces: interfaces.clone(), monitor: monitor.clone(), channel: channel.clone(), history };
             let ch = channel.clone();
             let mut rule_set = rule_set;
             std::thread::Builder::new()

@@ -13,6 +13,8 @@
 //! - [`sweep_result`]: `TCFlowSweepResult`, what one bounded flow sweep reports; `SweepFlows` is
 //!   [`assignment_store::TcAssignmentStore::sweep_flows`], its return-route half behind
 //!   [`assignment_store::ReturnRouteSweep`].
+//! - [`outcome_history`]: the interface loop's health / reconcile / outcome history for diagnostics.
+//! - [`sweep_diagnostics`]: the sweep counters of the listener's diagnostics (`recordTCAssignmentSweep`).
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
@@ -43,10 +45,12 @@ pub mod interfaces;
 pub mod janitor;
 pub mod monitor;
 pub mod netlink;
+pub mod outcome_history;
 pub mod policy;
 pub mod policy_update;
 pub mod release_queue;
 pub mod rtnl_monitor;
+pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
 pub mod target;

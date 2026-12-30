@@ -466,7 +466,12 @@ pub struct TcInterfaceState {
     pub generation: NetworkGeneration,
     /// `pendingTCNetworkGeneration` (guarded by `tcDataPlaneAccess` upstream).
     pub pending_tc_network_generation: u32,
-    pub warnings: InterfaceWarnings,
+    /// Shared, as upstream's limiters carry their own locks and live outside `lifecycleAccess`
+    /// (warning_limiter.go:132): the janitor thread warns on `reconcile` without the interface
+    /// lock, so stopping the janitor while that lock is held cannot deadlock (M2).
+    pub warnings: Arc<InterfaceWarnings>,
+    /// The loop's diagnostics history (`i.diagnostics`, its own lock upstream, I3).
+    pub history: Arc<crate::outcome_history::TcOutcomeHistory>,
 }
 
 impl TcInterfaceState {
@@ -483,7 +488,8 @@ impl TcInterfaceState {
             shared_rewrite_enabled,
             generation: NetworkGeneration::default(),
             pending_tc_network_generation: 0,
-            warnings: InterfaceWarnings::default(),
+            warnings: Arc::default(),
+            history: Arc::default(),
         }
     }
 
