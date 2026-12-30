@@ -471,3 +471,14 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 清单外改动：无（新模块 + lib.rs 一行 + port-baseline-diff.md B1 记录）。fmt 净、无 Go 文件、无本机路径（确认）。
 - 测试：送审方报 config 全绿。本地 config 测试 crate 编译两次被主机 OOM/超时打断，未复跑（推断可信，CI 覆盖）。接线（N1b）时需复核：
   interface loop 的 retry 与 worker 共用 `BypassRuleSets::lock`，闭包内不得再取 ext `Interfaces` 锁（§1 同类风险）。
+
+## 38. V5-B1：test/verify-9-b1@471549f（b65e876 + 471549f，基于 feat/netproxy-b1@35afd99）— 放行（附一条未完成项）
+- b65e876（确认）：e04d310 `inbound_policy.go`:303-307 `if !reflect.DeepEqual(state.expectedPolicy, policy) { expectedVersion++ }; expectedPolicy = policy`。
+  进入这里的 policy 来自 `combineDestinationDecisions`（:359-370）→ `compileBypassCIDRDecisions`（:339-）的 `make([]…, 0, n)`，从不为 nil；
+  初始 `expectedPolicy` 为 nil，`DeepEqual(nil, []T{})` 为 false，故首次应用空策略也升版本到 1，第二次空策略不升。Rust 新增 `expected_set`
+  区分「从未请求」与「空」，单测 `first_empty_policy_moves_the_version_like_a_nil_expected_policy` 覆盖两步；改动最小，无清单外改动。
+- 471549f：`config/tests/goref_bypass_rule_set.rs` 无 `CK_GOREF_BIN` 跳过（`CK_GOREF_REQUIRED=1` 才失败），无新依赖（Cargo.toml 未动），无 Go 代码、无本机路径；
+  fmt 净（确认）。登记不比项：启动告警 rule-provider vs rule-set（P6），合理。
+- 测试：送审方报差分 4×512 0 差异、假驱动反证失败；但 **config 全量 `cargo test -j1 -p core-ebpf-config` 送审方未跑完**，本地也因主机内存不足未能编译。
+  合入前须有一次完整 config 测试结果（integ 合入或 CI core-ebpf 作业均可），否则不算放行条件满足。
+- 合入顺序：本分支基于 35afd99（N1a），应与 N1a 一起或在其后合。
