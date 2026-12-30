@@ -17,6 +17,11 @@
 //! | C6 | fence re-read: gone → missing+1; error → failure "lookup"; changed identity, release mark or reclaimability → in_flight+1, record kept; the claim is deleted on each | tc_assignment.go:391-407 | `fence_reread_outcomes` |
 //! | C7 | fence delete: ENOENT is success; another error → failure "delete", claim deleted | tc_assignment.go:408-412 | `fence_delete_outcomes` |
 //! | C8 | fence mirror: deleted for UDP without the no-mirror bit (error ignored); TCP / no-mirror keep it | tc_assignment.go:413-417 | `fence_mirror_rules` |
+//! | D1 | released reclaim: due entries (released_at + grace ≤ now) in release order, each through the current-record removal; the queue's pending / oldest deadline recorded; not due after a drain | tc_assignment.go:480-516 | `released_in_order_when_due` |
+//! | D2 | budget: at most `budget` entries, skipped ones count; then "due" says whether the head is due; budget 0 processes nothing | tc_assignment.go:483-489 | `released_budget` |
+//! | D3 | an entry whose record is gone, has another generation or lost its release mark is dropped without a count; the record stays | tc_assignment.go:494-506 | `released_skips` |
+//! | D4 | a lookup error → failure "lookup", nothing recorded; a removal error propagates; an in-flight entry is dropped from the queue | tc_assignment.go:497-510 | `released_errors_and_in_flight` |
+//! | D5 | graces: return and assignment grace each shorten when their own queue is a quarter of the assignment capacity | tc_assignment.go:518-527 | `released_graces_follow_each_queue` |
 //! | C9 | reclaimable candidate: gone → missing+1; lookup error → failure "lookup"; another generation or identity → superseded+1; else decided on the record read now | tc_assignment.go:344-361 | `candidate_outcomes` |
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -532,4 +537,157 @@ fn candidate_outcomes() {
     let f = fixture();
     f.assignment.put(k, released());
     assert_eq!(candidate(&f, k, released(), 0, 2), (Ok(true), TcFlowSweepResult { removed: 1, ..Default::default() }));
+}
+
+fn queue(f: &Fixture, key: TcAssignKey, generation: u64, released_ns: u64) {
+    f.store.release.lock().unwrap().queue(ReleasedAssignment { key, generation, released_ns }, 1024);
+}
+
+fn reclaim(f: &Fixture, now: u64, grace_ns: u64, budget: u32) -> (Result<bool, Errno>, TcFlowSweepResult) {
+    let guard = f.store.access.read().unwrap();
+    let rt = guard.as_ref().unwrap();
+    let claims = rt.maps.claim.as_ref().unwrap();
+    let mut result = TcFlowSweepResult::default();
+    let released_before = now - now.min(grace_ns);
+    let out = f.store.reclaim_released_assignments(
+        rt,
+        claims.as_ref(),
+        now,
+        0,
+        released_before,
+        Duration::from_nanos(grace_ns),
+        budget,
+        &mut result,
+    );
+    (out, result)
+}
+
+fn released_at(port: u16, generation: u64, at: u64) -> (TcAssignKey, TcAssignValue) {
+    let k = key(PROTOCOL_UDP, &format!("192.0.2.10:{port}"), "1.1.1.1:443", 0);
+    (k, TcAssignValue { generation, last_seen_ns: at, ..released() })
+}
+
+#[test]
+fn released_in_order_when_due() {
+    let f = fixture();
+    let (k1, v1) = released_at(1, 1, 100);
+    let (k2, v2) = released_at(2, 2, 200);
+    f.assignment.put(k1, v1);
+    f.assignment.put(k2, v2);
+    queue(&f, k1, 1, 100);
+    queue(&f, k2, 2, 200);
+    // grace 50 at 150: only the first is due (inclusive).
+    let (out, r) = reclaim(&f, 150, 50, 64);
+    assert_eq!(out, Ok(false));
+    assert_eq!(
+        r,
+        TcFlowSweepResult {
+            removed: 1,
+            released_pending: 1,
+            released_due: Duration::from_nanos(100),
+            ..Default::default()
+        }
+    );
+    assert_eq!(f.assignment.get(&k1), None);
+    assert_eq!(f.assignment.get(&k2), Some(v2));
+    let (out, r) = reclaim(&f, 250, 50, 64);
+    assert_eq!(out, Ok(false));
+    assert_eq!(r, TcFlowSweepResult { removed: 1, ..Default::default() }, "drained: nothing pending");
+    assert_eq!(f.assignment.len(), 0);
+}
+
+#[test]
+fn released_budget() {
+    let f = fixture();
+    // three due entries, the first one's record already gone (skipped, but counted)
+    for (port, generation) in [(1u16, 1u64), (2, 2), (3, 3)] {
+        let (k, v) = released_at(port, generation, 100);
+        if port != 1 {
+            f.assignment.put(k, v);
+        }
+        queue(&f, k, generation, 100);
+    }
+    let (out, r) = reclaim(&f, 1000, 50, 2);
+    assert_eq!(out, Ok(true), "the third is still due");
+    assert_eq!(r.removed, 1);
+    assert_eq!((r.released_pending, r.released_due), (1, Duration::ZERO), "due now");
+    assert_eq!(f.assignment.len(), 1);
+    // budget 0: nothing processed, due reported
+    let (out, r) = reclaim(&f, 1000, 50, 0);
+    assert_eq!(out, Ok(true));
+    assert_eq!(r.removed, 0);
+    assert_eq!(f.assignment.len(), 1);
+    // a head not yet due is "not due" after the budget
+    let f = fixture();
+    let (k, v) = released_at(1, 1, 100);
+    f.assignment.put(k, v);
+    queue(&f, k, 1, 100);
+    assert_eq!(reclaim(&f, 120, 50, 0).0, Ok(false));
+}
+
+#[test]
+fn released_skips() {
+    let f = fixture();
+    let (k1, _) = released_at(1, 1, 100);
+    let (k2, v2) = released_at(2, 2, 100);
+    let (k3, v3) = released_at(3, 3, 100);
+    let republished = TcAssignValue { generation: 9, ..v2 };
+    let unmarked = TcAssignValue { network_generation: 0, ..v3 };
+    f.assignment.put(k2, republished);
+    f.assignment.put(k3, unmarked);
+    queue(&f, k1, 1, 100);
+    queue(&f, k2, 2, 100);
+    queue(&f, k3, 3, 100);
+    let (out, r) = reclaim(&f, 1000, 50, 64);
+    assert_eq!(out, Ok(false));
+    assert_eq!(r, TcFlowSweepResult::default(), "skips count nothing");
+    assert_eq!(f.assignment.get(&k2), Some(republished));
+    assert_eq!(f.assignment.get(&k3), Some(unmarked));
+    assert_eq!(f.store.released_pending(), 0, "skipped entries are dropped");
+}
+
+#[test]
+fn released_errors_and_in_flight() {
+    let f = fixture();
+    let (k, v) = released_at(1, 1, 100);
+    f.assignment.put(k, v);
+    queue(&f, k, 1, 100);
+    queue(&f, k, 1, 900);
+    *f.assignment.lookup_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = reclaim(&f, 1000, 50, 64);
+    assert_eq!(out, Err(EPERM));
+    assert_eq!(r, TcFlowSweepResult { failure: FAILURE_LOOKUP, ..Default::default() }, "nothing recorded");
+    // a removal error propagates
+    let f = fixture();
+    f.assignment.put(k, v);
+    queue(&f, k, 1, 100);
+    *f.assignment.lookup_and_delete_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = reclaim(&f, 1000, 50, 64);
+    assert_eq!(out, Err(EPERM));
+    assert_eq!(r.failure, FAILURE_DELETE);
+    // an entry under a claim is in flight and leaves the queue
+    let f = fixture();
+    f.assignment.put(k, v);
+    f.claim.put(k, retire(v));
+    queue(&f, k, 1, 100);
+    let (out, r) = reclaim(&f, 1000, 50, 64);
+    assert_eq!(out, Ok(false));
+    assert_eq!(r, TcFlowSweepResult { in_flight: 1, ..Default::default() });
+    assert_eq!(f.store.released_pending(), 0);
+    assert_eq!(f.assignment.get(&k), Some(v));
+}
+
+#[test]
+fn released_graces_follow_each_queue() {
+    use crate::release_queue::RELEASED_BUSY_GRACE;
+    let f = super::tests::fixture_with(64, 0, true);
+    assert_eq!(f.store.released_graces(0), (RELEASED_RETURN_GRACE, RELEASED_ASSIGNMENT_GRACE));
+    assert_eq!(f.store.released_graces(16), (RELEASED_BUSY_GRACE, RELEASED_ASSIGNMENT_GRACE), "busy returns");
+    for i in 0..16u16 {
+        let (k, _) = released_at(i, 1, 1);
+        queue(&f, k, 1, 1);
+    }
+    assert_eq!(f.store.released_graces(15), (RELEASED_RETURN_GRACE, RELEASED_BUSY_GRACE), "busy assignments");
+    let f = super::tests::fixture_with(0, 0, true);
+    assert_eq!(f.store.released_graces(1 << 20), (RELEASED_RETURN_GRACE, RELEASED_ASSIGNMENT_GRACE), "capacity 0");
 }

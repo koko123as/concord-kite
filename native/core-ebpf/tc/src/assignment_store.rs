@@ -9,7 +9,8 @@
 //!   [`TcAssignmentStore::lookup_assignment`];
 //! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`];
 //! - the sweep's removal: `removeReclaimableAssignment` (344), `removeCurrentAssignment` (364),
-//!   `takeAssignment` (429), `restoreAssignment` (468).
+//!   `takeAssignment` (429), `restoreAssignment` (468), `reclaimReleasedAssignments` (480),
+//!   `releasedGraces` (518).
 //!
 //! Decision: the store owns what `TCBackend` guards for these calls — `b.access` with `b.runtime`
 //! (`None` once closed) and `b.control.NetworkGeneration` — in one `RwLock`, so a lookup reads the
@@ -36,7 +37,7 @@ use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno, SupportMod
 use crate::assignment::{
     assignment_reclaimable, make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR,
 };
-use crate::release_queue::{ReleaseQueue, Released};
+use crate::release_queue::{tc_release_grace, ReleaseQueue, Released};
 use crate::sweep_result::{TcFlowSweepResult, FAILURE_DELETE, FAILURE_LOOKUP};
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
@@ -49,6 +50,8 @@ pub const BPF_EXIST: u64 = 2;
 
 /// tc_assignment.go:69 `tcReleasedAssignmentGrace`
 pub const RELEASED_ASSIGNMENT_GRACE: Duration = Duration::from_secs(2);
+/// tc_return.go:43 `tcReleasedReturnGrace` (moves to the return store when it is ported)
+pub const RELEASED_RETURN_GRACE: Duration = Duration::from_secs(2);
 /// tc_assignment.go:74 `tcAssignmentPublishChecks`
 pub const ASSIGNMENT_PUBLISH_CHECKS: u32 = 10;
 /// tc_assignment.go:75 `tcAssignmentPublishInterval`
@@ -529,6 +532,74 @@ impl TcAssignmentStore {
         let _ = claims.delete(key);
         result.removed += 1;
         Ok(true)
+    }
+
+    /// tc_assignment.go:480 `reclaimReleasedAssignments`: removes, in release order, the released
+    /// records whose grace has passed, at most `budget` queue entries per pass (a skipped entry
+    /// counts). An entry whose record is gone, was republished (another generation) or lost its
+    /// release mark is dropped; one still in flight is dropped too (the scan reclaims it later).
+    /// Returns whether due entries remain after the budget. On success the queue's pending count
+    /// and oldest deadline go into `result` (`recordReleased`); an error returns before that.
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_released_assignments(
+        &self,
+        rt: &Runtime,
+        claims: &dyn ElemMap<TcAssignKey, TcAssignmentClaim>,
+        now: u64,
+        stale_before: u64,
+        released_before: u64,
+        grace: Duration,
+        budget: u32,
+        result: &mut TcFlowSweepResult,
+    ) -> Result<bool, Errno> {
+        // Go: uint64(grace) of a positive time.Duration.
+        let grace = grace.as_nanos() as u64;
+        let mut due = false;
+        let mut processed: u32 = 0;
+        loop {
+            let entry = {
+                let mut queue = self.release.lock().unwrap_or_else(|e| e.into_inner());
+                if processed >= budget {
+                    due = queue.due(now, grace);
+                    break;
+                }
+                queue.next_due(now, grace)
+            };
+            let Some(entry) = entry else { break };
+            // Go counts in the loop's post statement, so a `continue` counts too.
+            processed += 1;
+            let current = match rt.maps.assignment.lookup(&entry.key) {
+                Ok(v) => v,
+                Err(e) if e == ENOENT => continue,
+                Err(e) => {
+                    result.failure = FAILURE_LOOKUP;
+                    return Err(e);
+                }
+            };
+            // A packet that republished the record gave it a new generation and a session of its
+            // own.
+            if current.generation != entry.generation || current.network_generation & ASSIGNMENT_RELEASED == 0 {
+                continue;
+            }
+            self.remove_current_assignment(rt, claims, &entry.key, current, stale_before, released_before, result)?;
+        }
+        let queue = self.release.lock().unwrap_or_else(|e| e.into_inner());
+        result.record_released(queue.pending(), queue.oldest_due(now, grace));
+        Ok(due)
+    }
+
+    /// tc_assignment.go:518 `releasedGraces`: how long released return routes and assignments stay,
+    /// each shortened when its own queue is busy against the assignment map's capacity.
+    ///
+    /// Decision: the return store's pending count comes in as `return_pending`. Reference:
+    /// tc_assignment.go:518-527 reads it under `returns.access` and lets go before it takes
+    /// `releaseAccess`; the two locks never nest, so a count read just before is the same
+    /// observation. Reason: the return-route store (`tc_return.go`) is not ported yet; `SweepFlows`
+    /// passes it from there.
+    pub fn released_graces(&self, return_pending: usize) -> (Duration, Duration) {
+        let returns = tc_release_grace(RELEASED_RETURN_GRACE, return_pending, self.capacity);
+        let pending = self.release.lock().unwrap_or_else(|e| e.into_inner()).pending();
+        (returns, tc_release_grace(RELEASED_ASSIGNMENT_GRACE, pending, self.capacity))
     }
 
     /// tc_assignment.go:429 `takeAssignment`: takes the record and its listener mirror out of their
