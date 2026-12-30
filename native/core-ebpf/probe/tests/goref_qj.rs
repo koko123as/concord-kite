@@ -19,9 +19,8 @@
 //! here is well framed (message lengths cover their payload, messages 4-aligned, NLM_F_MULTI,
 //! a final NLMSG_DONE), and route dumps carry only RTM_NEWROUTE (Go decodes every message type of
 //! a route dump, the kernel sends no other); rule dumps may carry other types, which both drop.
-//! Route messages are AF_INET / AF_INET6 only: the port dumps each family on its own
-//! (`route_list`), so the kernel never hands it the AF_MPLS routes (and their MPLS RTA_DST /
-//! RTA_NEWDST decoding) Go's FAMILY_ALL dump can see (docs/port-review-round5.md §10, registered).
+//! Route messages are AF_INET / AF_INET6 only (AF_MPLS RTA_DST decoding, ported in N5, is covered
+//! by the unit tests `n5_mpls_*`).
 //! RTA_ENCAP_TYPE values with an `Encap.Decode` (MPLS, SEG6, BPF, SEG6_LOCAL;
 //! route_linux.go:1300-1324, ported in N5) are generated too; `CK_QJ_ENCAP=0` replaces them by
 //! others.

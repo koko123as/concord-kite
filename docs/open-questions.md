@@ -321,8 +321,13 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   SEG6_LOCAL（:281-312 + :102-123，SRH 错误留到最后返回、后一个 SRH 覆盖）、BPF（:484-524，类型 4 `progs[4]` 越界 Go panic → 整表失败）；
   下一跳只解 MPLS（:1212-1221）；报错文案照 Go，越界处按 Q-J 决定整表失败。单测 `n5_encap_*` 6 条；`goref_qj` 生成器默认带这四类
   （`CK_QJ_ENCAP=0` 关）。
-  未移植（登记）：AF_MPLS 路由的 `RTA_DST`/`RTA_NEWDST` 解码（Rust 按 AF_INET/AF_INET6
-  分两次 dump，内核不会回 MPLS 路由，推断不可达）。
+  MPLS 路由（N5，fix/n5-mpls-routes，已实现）：`rule_list`/`route_list` 改为与 sing-tun 相同的一次 FAMILY_ALL（AF_UNSPEC）dump
+  （rule_linux.go:201-204 IfInfomsg、route_linux.go:1049-1052 RtMsg；原 Rust 分 AF_INET/AF_INET6 两次，拿不到 AF_MPLS 与组播路由表项），
+  AF_MPLS 的 `RTA_DST` 按 route_linux.go:1143-1155 只认恰好一个标签（否则「invalid MPLS RTA_DST」），`Dst` 为空 → 可被
+  monitor_linux_default.go / monitor_android.go 当作无目的路由选中（与 Go 同）；`RTA_NEWDST` 在 MPLS 族照旧不报错。单测 `n5_mpls_*`、
+  `n5_family_all_requests`。登记（推断等价，未实现）：Go 请求里的表过滤（prepareRouteReq :878-887）只在严格校验 dump 里生效，默认 dump
+  内核忽略，故未加；非 Android 路径 `RouteListFilteredIter` 回调找到默认路由即停止解码后续消息（monitor_linux_default.go:15-26），
+  Rust 仍解完整个 dump 再选（后续畸形消息 Go 不报、Rust 报），NetProxy 出货是 Android 路径，留待后续。
   分帧（N5，fix/n5-qj-framing，已实现）：`default_iface` 的 rule/route dump 改按 Go `syscall.ParseNetlinkMessage`
   （syscall/netlink_linux.go:125-146：按**对齐**长度判越界 → 整个数据报 EINVAL，不足 16 字节的尾巴忽略）与 sagernet/netlink
   b006b90 `ExecuteIter`（nl/nl_linux.go:542-606）：数据报 < 16 字节「Got short response from netlink」（:803-805）；发送方 portid 非 0
