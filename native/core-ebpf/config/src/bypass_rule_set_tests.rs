@@ -441,8 +441,11 @@ fn reconcile_maps_worker_refresh_and_loop_retry() {
     s.update_rule_set(false);
     assert_eq!(s.reconcile(false, &mut h), PolicyOutcome::Recoverable);
     assert!(s.local.needs_retry);
+    assert_eq!(h.notified, 1);
     assert_eq!(s.reconcile(true, &mut h), PolicyOutcome::Recoverable);
     h.cgroup.fail = None;
     assert_eq!(s.reconcile(true, &mut h), PolicyOutcome::Settled);
     assert_eq!((s.local.needs_retry, s.local.retry_count), (false, 2));
+    // the loop's retry (:195-234) runs inside the round and never wakes the loop itself
+    assert_eq!(h.notified, 1);
 }
