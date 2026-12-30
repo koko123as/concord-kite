@@ -416,3 +416,16 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   改法：该处格式串加 `read netlink: `，并加单测断言整串（注明 monitor_linux.go:100、:113 与 Go os/file.go `wrapErr`）。只影响 Error 日志文案。
 - 旁注（推断，不阻塞）：Go 的 `os.NewFile` 文件 `ZeroReadIsEOF: true`（os/file_unix.go:149），recv 返回 0 时 `Read` 得 `io.EOF`（不包 PathError），
   会记 `read netlink socket: EOF` 并退出读循环；Rust 把 n==0 当作一次更新继续读。NETLINK_ROUTE 原始套接字实际不会收到 0 长报文，建议改文案时一并对齐（EOF → 记日志并 return）。
+
+## 34. N0：feat/netproxy-b1@c2dcfac（基于 feat/netproxy-align@a677fab，单提交）— 放行（本地测试受主机内存所限未跑完，见末条）
+- scope 名（确认）：reF1nd/sing-box e04d310 `protocol/ebpf/inbound_policy.go`:71-76 `ruleSetScope` 返回 `"shared.bypass_rule_set"` / `"local.bypass_rule_set"`；
+  `config/src/ruleset.rs` 的 `rule_set_scope_name` 两个返回值已改，其余 22 处测试断言、`policy_update.rs` 1 处断言随之改（diff 25+/25-，全部为字面量）。
+  诊断文本（diagnostics_render.go:76-77）也用下划线形式，一致。
+- 保留的连字符形式（确认，非清单外）：`factory.rs`/`inbound.rs`/`options.rs` 的 `bypass-rule-set` 是 concord 配置键；解析错误
+  `parse <scope>.bypass-rule-set: rule-provider not found: <tag>`（Go inbound.go:397 为 `parse <scope>.bypass_rule_set: rule-set not found: <tag>`）
+  沿用 port-review-policy-update.md P6 决定（concord 用户配置键与 rule-provider 称呼），本次不动合理。
+- `udp_session.rs` 文件头 8fcc403 → e04d310（确认）：8fcc403 与 e04d310 的 `udp_session_registry.go`、`udp_nat_cleanup.go` 逐字节相同，
+  `udp_client_state.go::shardIndexForAddrPort` 函数体相同（文件其余部分有差异，不影响该头注）。
+- 清单外改动：无（3 文件，均在送审摘要内）。无 Go 文件、无本机路径；`cargo +stable fmt --all --check`（native/core-ebpf）净（确认）。
+- 测试：送审方报 `cargo test --release -p core-ebpf-config` 257 passed。本地三次编译 config 测试 crate（release 两次、debug 一次）均被主机 OOM 杀
+  （其他代理并行构建，可用内存 300–600M），未能复跑；改动只涉及字面量且 fmt/grep 核对完整，推断测试结果可信，CI core-ebpf 作业会复核。
