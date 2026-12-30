@@ -235,7 +235,7 @@ struct SharedRuleSet(Arc<Mutex<PolicyRuleSet>>);
 
 impl UpdaterRuleSet for SharedRuleSet {
     fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
-        lock(&self.0).reconcile(is_retry, warnings)
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).reconcile(is_retry, warnings)
     }
 }
 
