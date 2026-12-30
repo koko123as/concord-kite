@@ -124,3 +124,7 @@ redirect peer 探测/peer 段重试/状态（probe/fail → object_load/pass，�
 socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），确认。
 **要改**：把 netns 一步接进 `prepare_tc` 的铉住版位置——`filter_netns` local-only 检查之后、LPM 门之前（tc.go:276-284 → 286-294），
 `PreparedTc` 带回 cookie；补单测「netns 失败与 LPM 拒绝同时出现时报 netns 错」，注 tc.go:280-294。
+
+## 7. test/verify-5@ee700a0（core-ebpf-ext CI 作业，退回后重送）— 放行
+- `e84b5f3..ee700a0` 只改两处：`cargo test -j2` → `-j1`（release.yml:305），kite-mini printf 加 `'[lints]' 'workspace = true'`（:289），确认。
+- release.yml 再无 `-j2`；YAML 可解析；无 Go 文件（确认）。本地等价脚本 ext 2/0（verify 送审数据，未复跑）。合入后先不加进 build needs（integ 决定）。
