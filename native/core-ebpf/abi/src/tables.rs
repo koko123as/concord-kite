@@ -233,23 +233,8 @@ pub const PROGRAMS: &[ProgramSpec] = &[
     p("sk_lookup", "sing_ebpf_private_lookup", "sb_private_lkup"),
 ];
 
-/// Programs sing-ebpf assembles in Go (`asm`), kernel names from `program_name.go`
-/// (self_bypass.go / process_tracker.go / tc.go hooks).
-pub const ASM_PROGRAM_NAMES: &[&str] = &[
-    "sb_self_create",
-    "sb_self_release",
-    "sb_self_conn4",
-    "sb_self_conn6",
-    "sb_self_send4",
-    "sb_self_send6",
-    "sb_proc_conn4",
-    "sb_proc_conn6",
-    "sb_proc_send4",
-    "sb_proc_send6",
-    "sb_proc_release",
-    "sb_rel_probe",
-    "sb_hook_allow",
-];
+// The programs sing-ebpf assembles in Go (`asm`) are named in
+// `core-ebpf-asm::program_name::ASM_PROGRAM_NAMES` (one table, next to their builders).
 
 const _: () = assert!(all_short(0));
 const _: () = assert!(all_short_p(0));

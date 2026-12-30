@@ -39,7 +39,7 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
    （EINVAL，推断为未开 CONFIG_BPF_EVENTS），`kernelCurrentTGID` 在那里不可用，用例按上游改为跳过该断言；
    真机（Android）仍需确认 SK_STORAGE 手拼 BTF、`BPF_PROG_TEST_RUN`、`HaveProgramHelper` 探测与 SELinux。
    `cgroup_attach`、`bpf_permission`、`kernel_compat` 是 B1c cgroup runtime 也要用的通用件，集成时挪到共享 crate。
-2. **`ASM_PROGRAM_NAMES`**：abi crate 的程序名表与 `kernel::program_name` 对齐（集成时）。
+2. ~~**`ASM_PROGRAM_NAMES`**~~：已收口（feat/asm-unify-2）——程序名单源在 `core-ebpf-asm::program_name`（含 `ASM_PROGRAM_NAMES`），`kernel::program_name` 改为 re-export，abi 里的副本删除（asm 已是 selfbypass/loader 的依赖，不新增依赖、不动 Cargo.lock 与 0005 补丁）。
 3. **特权集成测试**：`self_bypass_integration_test.go`（3 个）、`process_tracker_integration_test.go`（2 个）、
    `cgroup_mark_integration_test.go`（1 个）已迁成 `#[ignore]` + `KITE_EBPF_PRIV=1`（`priv_test_support` 共用辅助）。
    缩减：cgroup mark 用例上游后半段调用 `PrepareCgroup`（B1c 拦截后端，不在本 crate），这里改为对
@@ -69,5 +69,5 @@ sing-box reF1nd-testing-next 8fcc403 `common/dialer/ebpf_self_bypass_linux.go`�
    `self_bypass::kernel_current_tgid_instructions`，cgroup mark 探测改用 `probes::cgroup_mark_probe_instructions`，
    `HaveProgramHelper` 探测（`call; r0 = N; exit`）用 asm crate 指令构造。`programs_tests.rs` 迁到
    `asm/tests/selfbypass_programs.rs`，旧汇编器的字节录为 `asm/tests/golden/selfbypass_programs.txt` 逐字节比对；映射见
-   `native/concordd/tests/MIGRATION.md`。剩余：程序名统一取 `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`（第 2 项）；
-   metadata / stat 常量仍各有一份（有一致性单测 `kernel::program_spec_tests`），随第 5 项类型合并收口。
+   `native/concordd/tests/MIGRATION.md`。程序名与 metadata / stat 常量
+   已单源（`core-ebpf-asm`；selfbypass 的同名常量由其派生，单测改为钉住上游取值）。

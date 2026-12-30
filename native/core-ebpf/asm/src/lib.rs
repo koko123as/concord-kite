@@ -9,10 +9,11 @@
 //!   the netd placeholder (`sb_hook_allow`) and the tc / cgroup netns-cookie guards.
 //! * [`map_count`] – `sb_map_count` and its record decoder.
 //!
-//! Kernel program names come from `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`.
+//! * [`program_name`] – the kernel names of all of them (`ASM_PROGRAM_NAMES`), the single source.
 
 pub mod insn;
 pub mod map_count;
 pub mod probes;
 pub mod process_tracker;
+pub mod program_name;
 pub mod self_bypass;
