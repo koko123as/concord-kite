@@ -661,3 +661,8 @@ rule_linux.go:200-218。
    内核 NETLINK_ROUTE dump 实际不会停滞（推断不可达），但按定案 1 应补上并加单测。
 2. RTM_GETLINK（`dump` / `request_messages`，default_iface.rs:423、:689）仍走旧分帧，不在本提交范围；若 Q-J 范围包括链路查询，需同样换成 `DumpState`（推断，待 netproxy 判定）。
 3. NLMSGERR_ATTR_MSG 文本 Go `string(attrData)` 保留原始字节，Rust `from_utf8_lossy` 对非 UTF-8 字节换成 U+FFFD——只影响非 UTF-8 的内核 extack 文本（推断罕见），可改为按字节保留或注释登记。
+
+## 49. 批 9 合入核对：integrate/ebpf 911262f（cc735cc ← 51a5956、049288d ← c324ab3、911262f ← f2e614a）— 确认
+
+三个 merge 的树均等于 `git merge-tree --write-tree <父1> <父2>` 的结果（确认），即合入内容恰为 §42、§43、§41（含 f2e614a 注释）放行的提交，
+无合入时附加改动；零 Go（确认）；提交身份 fk-box bot（确认）。CI run 结果由 integ 查。
