@@ -639,3 +639,25 @@ max_entries、flags）与程序内核名。无 CK_GOREF_BIN / KITE_EBPF_PRIV 时
 测试：审查本地 touch 后编，`sudo -E env KITE_EBPF_PRIV=1 CK_GOREF_BIN=<驱动目录> CK_GOREF_REQUIRED=1 <goref_aya_load 程序>` 1 passed（72 组，12.4 s）（确认）。
 局限（推断）：Rust 侧对象是 `loader/tests/fixtures/tc.o`，其与当前 ebpf-progs 源码是否同步不在本差分内（verify「确认 ebpf-progs 构建」项）；
 空策略、无 self-bypass、仅 IPv4，D1 的 sockmap=false 路径由 §41 特权测试覆盖，不在网格内。
+
+## 48. N5 分帧：fix/n5-qj-framing@fd4d5ce（基于 integrate@2ecc63f，单提交）— 放行（附三条跟进）
+
+对照 Go 1.27 syscall/netlink_linux.go:125-146、sagernet/netlink b006b90 nl/nl_linux.go:496-610、:790-813、route_linux.go:1055-1080、
+rule_linux.go:200-218。
+| 项 | 钉住版 | Rust@fd4d5ce | 结论 |
+|---|---|---|---|
+| 分帧 | len<16 或对齐长度越过剩余 → 整报 EINVAL；不足 16 字节尾部忽略；下一条从对齐长度起 | `parse_netlink_message` | 一致（确认） |
+| Receive 顺序 | 短报文 `Got short response from netlink` → 解析 → `Wrong sender portid %d, expected 0` | `datagram` 同序同文案 | 一致（确认） |
+| 每条消息 | Seq 不符报错（非共享 socket）→ 他人 portid 跳过 → DONE/ERROR → resType 过滤（continue，不看 MULTI）→ f → 非 MULTI 结束 | 同序 | 一致（确认） |
+| DONE/ERROR | `Data[0:4]`（可读到 cap）errno；0 结束；否则 `Errno(-errno)`；`Flags\|NLM_F_ACK_TLVS != 0` 恒真，只按 `len>16` 跳回显请求、逐个 NLMSGERR_ATTR_MSG 注 `%w: %s`；越界即 panic | `done_or_error`：GoBytes 的 len/cap 语义与 Go 切片一致（`[lo:hi]` 到 cap、`[lo:]` 到 len），panic → dump 失败（Q-J 定案） | 一致（确认）；带错 DONE 原 Rust 当成功，已修 |
+| Errno 文案 | syscall_unix.go Errno.Error：表内非空取表，否则 `errno <int(e)>`（负值经 uintptr 回 int 仍为负） | go_errno.rs arm64 表 134 项，`errno -5` 等 | 一致（确认） |
+| 路由 / 规则 | 路由 `ExecuteIter(…,0,f)`，f 内首个解析错误即停并为结果；规则 `Execute(RTM_NEWRULE)` 收齐后逐条解析 | `DumpCall::Iter` / `Collect(RTM_NEWRULE)` | 一致（确认） |
+17 条 n5_* 单测在列（确认）。零 Go、无本机路径、fmt 净（确认）。
+测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-probe` 79 passed / 4 ignored + goref_qj 1（无驱动跳过）；`live_default_interface --ignored` 本机 eth0 通过，走了新的
+`request_dump_datagrams`（确认）。差分未跑（本地无 goref-qj 驱动；生成器仍只出规整分帧，推断需 verify 扩展异常分帧后补跑）。
+跟进（非阻塞，转 netproxy）：
+1. **socket 超时缺失（确认差异）**：ExecuteIter 新建 socket 后设 SO_SNDTIMEO / SO_RCVTIMEO = `SocketTimeoutTv` 60 s（nl_linux.go:41、:517-522），
+   dump 停滞 60 s 后以 EAGAIN（`resource temporarily unavailable`）失败；`request_dump_datagrams`（及旧 `request_datagrams`/`request_messages`）无超时会一直阻塞。
+   内核 NETLINK_ROUTE dump 实际不会停滞（推断不可达），但按定案 1 应补上并加单测。
+2. RTM_GETLINK（`dump` / `request_messages`，default_iface.rs:423、:689）仍走旧分帧，不在本提交范围；若 Q-J 范围包括链路查询，需同样换成 `DumpState`（推断，待 netproxy 判定）。
+3. NLMSGERR_ATTR_MSG 文本 Go `string(attrData)` 保留原始字节，Rust `from_utf8_lossy` 对非 UTF-8 字节换成 U+FFFD——只影响非 UTF-8 的内核 extack 文本（推断罕见），可改为按字节保留或注释登记。
