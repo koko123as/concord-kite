@@ -39,9 +39,15 @@
 //!
 //! Divergences (inferred):
 //! - Go walks maps (`desired`, `current`) in random order; here they are `BTreeMap` / `BTreeSet`,
-//!   so the first lookup error reported, the order leftover attachments are closed in and, with
-//!   several local entries, which one `canStageTCLocalReplacement` looks at, are by name. Go's
-//!   outcome for those cases is not fixed either.
+//!   so the first lookup error reported and the order leftover attachments are closed in (and
+//!   their errors joined in) are by name. Go's outcome for those cases is not fixed either.
+//! - U1 (decided, confirmed by the test `can_stage_does_not_depend_on_which_local_entry_is_first`):
+//!   `canStageTCLocalReplacement` (:672-680) looks at whichever local entry Go's map yields first,
+//!   but the answer does not depend on it: with E that entry and S the wanted entries at the old
+//!   index, E in S gives false, and E not in S gives `S \ {E}` empty, i.e. S empty. So it is
+//!   "some local entry is wanted and no wanted entry has the old index", whatever the order; the
+//!   first-by-name walk here gives the same answer as every Go order. Decision: keep the walk as
+//!   Go writes it (NetProxy runs this sing-box runtime unchanged), no reordering needed.
 //! - `E.Errors` flattens nested multi-errors; the errors of one step are collected flat and
 //!   joined once, which gives the same text (EJOIN covers [`join`] itself).
 //! - TCX is not done (see [`crate::dataplane_attach`]): a `tcx` attachment is never attached.
@@ -239,7 +245,8 @@ pub fn retain_local_attachment_states<A: AttachmentView>(local: &str, desired: &
     }
 }
 
-/// R9: `canStageTCLocalReplacement` (the first local wanted entry decides, by name here).
+/// R9: `canStageTCLocalReplacement` (the first local wanted entry decides; any order gives the
+/// same answer, see U1 above).
 pub fn can_stage_tc_local_replacement<A: AttachmentView>(attachment: &A, desired: &Desired) -> bool {
     if attachment.closing() || !attachment.role().local {
         return false;

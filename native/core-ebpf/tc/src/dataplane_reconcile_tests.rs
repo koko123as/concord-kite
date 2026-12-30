@@ -580,6 +580,42 @@ fn local_replacement_is_staged_before_the_previous_closes() {
     assert!(!can_stage_tc_local_replacement(&shared, &[("x".to_string(), st(1, LOCAL))].into()));
 }
 
+/// R9 / U1 (:672-680): whichever local entry Go's map yields first, the answer is "a local entry
+/// is wanted and no wanted entry has the old index". Every order of every small wanted set.
+#[test]
+fn can_stage_does_not_depend_on_which_local_entry_is_first() {
+    let w = W::default();
+    let a = att(&w, "wlan0", 5, LOCAL);
+    let roles = [NONE, LOCAL, SHARED, BOTH];
+    let names = ["a0", "b0", "wlan0"];
+    let mut checked = 0;
+    // each of the three names: absent, or one of 4 roles at index 5 or 6
+    for code in 0..9usize.pow(3) {
+        let mut entries: Vec<(&str, AttachmentState)> = Vec::new();
+        let mut c = code;
+        for name in names {
+            let k = c % 9;
+            c /= 9;
+            if k == 8 {
+                continue;
+            }
+            let state =
+                AttachmentState { index: 5 + (k / 4) as i32, framing: LinkFraming::Ethernet, role: roles[k % 4] };
+            entries.push((name, state));
+        }
+        let expected = entries.iter().any(|(_, s)| s.role.local) && !entries.iter().any(|(_, s)| s.index == 5);
+        // Go's loop for every choice of the first local entry
+        for first in entries.iter().filter(|(_, s)| s.role.local) {
+            let go = first.1.index != 5 && !entries.iter().any(|(n, s)| *n != first.0 && s.index == 5);
+            assert_eq!(go, expected, "{entries:?} first {}", first.0);
+        }
+        let desired: Desired = entries.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+        assert_eq!(can_stage_tc_local_replacement(&a, &desired), expected, "{entries:?}");
+        checked += 1;
+    }
+    assert_eq!(checked, 729);
+}
+
 /// R9 (TestReconcileKeepsLocalAttachmentWhenReplacementFails, lock_test:262-316)
 #[test]
 fn failed_replacement_keeps_the_local_attachment() {
