@@ -482,3 +482,25 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 测试：送审方报差分 4×512 0 差异、假驱动反证失败；但 **config 全量 `cargo test -j1 -p core-ebpf-config` 送审方未跑完**，本地也因主机内存不足未能编译。
   合入前须有一次完整 config 测试结果（integ 合入或 CI core-ebpf 作业均可），否则不算放行条件满足。
 - 合入顺序：本分支基于 35afd99（N1a），应与 N1a 一起或在其后合。
+
+## 39. N2 核实（B2：TC 接口循环无策略唤醒通道）@ integrate/ebpf 0902d91 — 已完成（确认），余项归 N1b/N1c/B3
+
+对照钉住 e04d310 `protocol/ebpf/interface_retry.go`、`inbound_policy.go`、`interface_events.go`。注意：「tc/runtime-core/ext 无
+`Wake::Policy`、`notify_policy`」只在 integrate 头成立；review/round7 等旧分支工作树里仍有，核实须按 integrate 读（确认）。
+| 项 | 钉住版 | Rust@0902d91 | 结论 |
+|---|---|---|---|
+| 循环无策略通道 | interface_retry.go:148-154 `runTCInterfaceUpdates` 调 `runTCInterfaceUpdateLoopWithHealth`；全文 grep 无 `policyUpdates`/`triggeredByPolicy`/`WithPolicy` | runtime-core/src/retry.rs `Wake` 只有 `Update`/`DriftCheck`/`Timer`，`LoopHooks` 无 `policy_update`；`git grep 'Wake::Policy\|notify_policy\|policy_update:'` 在 native/ 下非文档命中为 0 | 一致（确认） |
+| 每轮都跑完整 update | :257-263 健康检查通过才 continue，否则 `update(ctx)` | retry.rs `run_tc_interface_update_loop_with_health` 同序：wait → cancelled → DriftCheck 健康则 continue → `update` | 一致（确认） |
+| 三个重试组件 | :264-268 sharedRewrite / general / bypassRuleSet | `TcUpdateOutcome` 三字段，`bypass_rule_set` 由 `update_with_rule_set` 填 | 一致（确认） |
+| 规则集刷新独立 worker | inbound_policy.go:135-145 `bypassRuleSetWorker` 收 `policyWake` | ext/src/interfaces.rs `ebpf-policy-wake` 线程，`refresh_dirty_rule_sets`（tc/monitor.rs） | 一致（确认）；Rust 用 200ms 超时轮询取消，Go 阻塞 select，无可观察差异（推断） |
+| 失败通知循环 | :155-158 needsRetry=true、warn、`notifyTCInterfaceUpdate()` | 非 Settled → `ch.notify_update()`（`Wake::Update`） | 一致（确认） |
+| 退役登记 | — | MIGRATION.md:405-418 登记 `Wake::Policy`、`LoopHooks::policy_update`、`LoopChannel::notify_policy` 退役与改写测试 | 合规（确认） |
+
+余项（不在 B2 范围，已有归属）：
+1. `refreshDirtyRuleSets` 按 scope、只刷 `started && dirty`、先清 dirty、每个失败 scope 各告警「refresh <name>: 」各通知一次（:147-161）；
+   Rust 仍是旧 PolicyUpdater 整体 `reconcile(false)`、`pending = dirty || needs_retry`、文案 `compile eBPF dynamic policy:` —
+   差异（确认），由 N1b/N1c 用 `BypassRuleSets` 替换后消除（§1、§37 已登记）。
+2. `notifyTCInterfaceUpdate` 在 monitor 未激活时不发（interface_events.go:302-312），Rust 无条件置槽 — 差异，无可观察影响（推断，§1 已记）。
+3. ext executor.rs:495-501 启动步骤 `WakePolicyUpdateIfDirty`：钉住版全文无 `wakePolicyUpdateIfDirty`（grep 确认），
+   属 B3 启动顺序项（port-baseline-diff.md B3 已列删除），不在 N2。
+结论：N2 可从「空闲可领」移除，标已完成；不需要新代码。未跑测试（只读核实；Q-I 测试见 §1、§18）。
