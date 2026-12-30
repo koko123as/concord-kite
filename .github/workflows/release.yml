@@ -267,11 +267,14 @@ jobs:
     permissions:
       contents: read
     env:
-      CK_GOREF_DIR: ${{ runner.temp }}/goref
-      CK_GOREF_BIN: ${{ runner.temp }}/goref-bin
       CK_GOREF_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
+      # (the runner context is not available in a job's env: the paths are set here)
+      - name: Reference paths
+        run: |
+          echo "CK_GOREF_DIR=$RUNNER_TEMP/goref" >> "$GITHUB_ENV"
+          echo "CK_GOREF_BIN=$RUNNER_TEMP/goref-bin" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
