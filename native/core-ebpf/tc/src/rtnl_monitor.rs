@@ -25,7 +25,6 @@ pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV4_RULE: u32 = 0x80;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
-pub const RTNLGRP_TC: i32 = 4;
 pub const RTNLGRP_IPV6_RULE: u32 = 19;
 /// monitor_linux.go:26 `netlinkReceiveBufferSize`
 pub const NETLINK_RECEIVE_BUFFER_SIZE: i32 = 1 << 20;
@@ -291,6 +290,15 @@ fn bind_groups(fd: &OwnedFd, groups: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// monitor_linux.go:73-88 (sing-tun @302c492): the groups are the whole subscription. The pinned
+/// sing-tun joins no RTNLGRP_TC membership on Android — that block (`NETLINK_ADD_MEMBERSHIP
+/// RTNLGRP_TC`, "TC notifications unavailable") exists only in @561a769 lines 89-95 and is not
+/// ported. Decision: NetProxy's go.sum pins 302c492 (module zip h1:nALA8ean…, sum.golang.org), so
+/// Rust joins exactly the bind groups.
+fn subscribe(fd: &OwnedFd, android: bool) -> Result<(), i32> {
+    bind_groups(fd, network_groups(android))
+}
+
 fn setsockopt_int(fd: &OwnedFd, level: i32, name: i32, value: i32) -> Result<(), i32> {
     // SAFETY: value is a c_int that outlives the call.
     let r = unsafe {
@@ -337,7 +345,7 @@ impl NetworkUpdateMonitor {
         }
         let fd = netlink_socket(libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
             .map_err(|_| os_err("create netlink socket"))?;
-        if let Err(e) = bind_groups(&fd, network_groups(self.android)) {
+        if let Err(e) = subscribe(&fd, self.android) {
             if e == libc::EOPNOTSUPP || e == libc::EACCES {
                 return Ok(());
             }
@@ -345,15 +353,6 @@ impl NetworkUpdateMonitor {
                 "subscribe netlink groups: {}",
                 std::io::Error::from_raw_os_error(e)
             )));
-        }
-        if self.android {
-            if let Err(e) = setsockopt_int(&fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
-                // monitor_linux.go:93: `logger.Debug` (devices that refuse the TC group are normal)
-                (self.log)(
-                    MonitorLevel::Debug,
-                    &format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)),
-                );
-            }
         }
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
             let _ = setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, NETLINK_RECEIVE_BUFFER_SIZE);
@@ -511,7 +510,6 @@ type TimerSignal = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
 #[derive(Default)]
 struct DefaultState {
-    closed: bool,
     current: Option<DefaultInterface>,
     no_route: bool,
     /// the delayed check's deadline (`checkUpdateTimer`)
@@ -521,8 +519,14 @@ struct DefaultState {
     element: Option<CallbackId>,
 }
 
-/// monitor_shared.go `defaultInterfaceMonitor`: re-checks the default route one second after the
-/// last network update and calls back on a change.
+/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @302c492): re-checks the default
+/// route one second after the last network update and calls back on a change.
+///
+/// Decision (review, closing behaviour): as monitor_shared.go:38-110 there is no closed flag.
+/// `close` only unregisters the network callback (:105-110); an armed check still runs and a
+/// failing check still re-arms itself every second until one succeeds (:81-103, :71-79). Like
+/// Go's `time.AfterFunc`, which holds the monitor until it fires, the timer thread keeps the
+/// monitor alive while a check is armed and lets it go when nothing is armed.
 pub struct DefaultInterfaceMonitor {
     state: Mutex<DefaultState>,
     /// `checkAccess`: one check at a time.
@@ -530,18 +534,30 @@ pub struct DefaultInterfaceMonitor {
     lookup: DefaultLookup,
     log: MonitorLog,
     timer: Mutex<Option<(JoinHandle<()>, TimerSignal)>>,
+    me: std::sync::Weak<Self>,
+    /// The monitor as the armed check holds it (the `time.AfterFunc` closure's `m`), from
+    /// `delay_check_update` until the timer runs the check.
+    armed: Mutex<Option<Arc<Self>>>,
 }
 
 impl DefaultInterfaceMonitor {
     pub fn new(lookup: DefaultLookup, log: MonitorLog) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::default(), check: Mutex::default(), lookup, log, timer: Mutex::default() })
+        Arc::new_cyclic(|me| Self {
+            state: Mutex::default(),
+            check: Mutex::default(),
+            lookup,
+            log,
+            timer: Mutex::default(),
+            me: me.clone(),
+            armed: Mutex::default(),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DefaultState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// monitor_shared.go:68 `Start`: subscribe, then check synchronously once.
+    /// monitor_shared.go:65-69 `Start`: subscribe, then check synchronously once.
     pub fn start(self: &Arc<Self>, network: &dyn NetworkUpdates) {
         let weak = Arc::downgrade(self);
         let id = network.register(Arc::new(move || {
@@ -555,30 +571,32 @@ impl DefaultInterfaceMonitor {
     }
 
     fn start_timer_thread(self: &Arc<Self>) {
-        let signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let signal: TimerSignal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let weak = Arc::downgrade(self);
         let sig = signal.clone();
-        let handle = std::thread::Builder::new().name("ebpf-default-iface".into()).spawn(move || loop {
-            let Some(m) = weak.upgrade() else { return };
-            let (closed, due) = {
-                let s = m.lock();
-                (s.closed, s.check_at)
-            };
-            if closed {
-                return;
+        let handle = std::thread::Builder::new().name("ebpf-default-iface".into()).spawn(move || {
+            loop {
+                let Some(m) = weak.upgrade() else { return };
+                let due = m.lock().check_at;
+                let now = Instant::now();
+                if due.is_some_and(|d| d <= now) {
+                    m.lock().check_at = None;
+                    let held = m.armed.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    m.post_check_update();
+                    drop(held);
+                    continue;
+                }
+                // the thread itself never holds the monitor while waiting: an armed check is held by
+                // `armed`; an idle thread is woken by `kick_timer` or by the monitor's drop
+                drop(m);
+                let (lock, cvar) = &*sig;
+                let woke = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut woke = match due {
+                    Some(d) => cvar.wait_timeout_while(woke, d - now, |w| !*w).unwrap_or_else(|e| e.into_inner()).0,
+                    None => cvar.wait_while(woke, |w| !*w).unwrap_or_else(|e| e.into_inner()),
+                };
+                *woke = false;
             }
-            let now = Instant::now();
-            if due.is_some_and(|d| d <= now) {
-                m.lock().check_at = None;
-                m.post_check_update();
-                continue;
-            }
-            let wait = due.map_or(Duration::from_millis(500), |d| d - now).min(Duration::from_millis(500));
-            drop(m);
-            let (lock, cvar) = &*sig;
-            let woke = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut woke = cvar.wait_timeout(woke, wait).unwrap_or_else(|e| e.into_inner()).0;
-            *woke = false;
         });
         if let Ok(h) = handle {
             *self.timer.lock().unwrap_or_else(|e| e.into_inner()) = Some((h, signal));
@@ -592,15 +610,15 @@ impl DefaultInterfaceMonitor {
         }
     }
 
-    /// monitor_shared.go:74 `delayCheckUpdate`: (re)arms the one-second check.
+    /// monitor_shared.go:71-79 `delayCheckUpdate`: (re)arms the one-second check, closed or not.
     pub fn delay_check_update(&self) {
-        {
-            let mut s = self.lock();
-            if s.closed {
-                return;
-            }
-            s.check_at = Some(Instant::now() + DEFAULT_CHECK_DELAY);
-        }
+        self.lock().check_at = Some(Instant::now() + DEFAULT_CHECK_DELAY);
+        // Only a running timer thread ever releases `armed`, so a monitor that was never started
+        // (no thread: the check is run by its owner) must not hold itself (review §8).
+        let hold =
+            if self.timer.lock().unwrap_or_else(|e| e.into_inner()).is_some() { self.me.upgrade() } else { None };
+        let previous = std::mem::replace(&mut *self.armed.lock().unwrap_or_else(|e| e.into_inner()), hold);
+        drop(previous);
         self.kick_timer();
     }
 
@@ -609,12 +627,10 @@ impl DefaultInterfaceMonitor {
         self.lock().check_at
     }
 
-    /// monitor_shared.go:87 `postCheckUpdate` + monitor_linux_default.go:17 `checkDefaultRoute`.
+    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkDefaultRoute`;
+    /// runs after `close` too (no closed check upstream).
     pub fn post_check_update(&self) {
         let _check = self.check.lock().unwrap_or_else(|e| e.into_inner());
-        if self.lock().closed {
-            return;
-        }
         match (self.lookup)() {
             Ok(None) => {
                 let emit = {
@@ -676,20 +692,10 @@ impl DefaultInterfaceMonitor {
         self.lock().callbacks.len()
     }
 
-    /// monitor_shared.go:117 `Close`: stops the timer and unsubscribes.
+    /// monitor_shared.go:105-110 `Close`: only unregisters the network callback (when `start`
+    /// registered one); the armed check and its retries are left running, and callbacks stay.
     pub fn close(&self, network: &dyn NetworkUpdates) {
-        let element = {
-            let mut s = self.lock();
-            s.closed = true;
-            s.check_at = None;
-            s.element.take()
-        };
-        self.kick_timer();
-        if let Some((h, _)) = self.timer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
-        }
+        let element = self.lock().element.take();
         if let Some(id) = element {
             network.unregister(id);
         }
@@ -706,6 +712,13 @@ pub fn current_default_interface_name(monitor: &DefaultInterfaceMonitor) -> Stri
     monitor.post_check_update();
     let current = monitor.default_interface();
     crate::interfaces::host_default_interface_name(current.as_ref().map(|i| i.name.as_str())).to_string()
+}
+
+impl Drop for DefaultInterfaceMonitor {
+    fn drop(&mut self) {
+        // wake an idle timer thread so it sees the monitor is gone and exits
+        self.kick_timer();
+    }
 }
 
 #[cfg(test)]

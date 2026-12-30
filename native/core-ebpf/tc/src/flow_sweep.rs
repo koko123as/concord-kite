@@ -74,11 +74,17 @@ pub trait ReturnRouteSweep: Send + Sync {
     ) -> Result<TcReturnHandle, ReturnError> {
         Err(ReturnError::Closed)
     }
+
+    /// tc_flow_store.go:31-38 `tcReturnStore.reset`, from `TCBackend.Close` (tc.go:1473): the
+    /// references, the release queue, the consume mode and the scan state start over. A handle
+    /// released afterwards finds no reference and does nothing. The default (the tests' fakes)
+    /// holds nothing to reset.
+    fn reset(&self) {}
 }
 
 /// What the sweep lock guards (tc_assignment.go:140-143): the scan cursor, the candidate buffer
 /// and the removals counted since the last complete scan.
-pub(super) struct SweepState {
+pub struct SweepState {
     sweep_removed: u32,
     scratch: MapScanScratch<TcAssignKey, TcAssignValue>,
     candidates: Vec<AssignmentSweepEntry>,
@@ -229,5 +235,41 @@ impl TcAssignmentStore {
             result.failure_map = "";
         }
         (result, Ok(()))
+    }
+}
+
+/// tc.go:660 `TCBackend.IsClosed` for the store: `b.runtime == nil` under `b.access`.
+impl TcAssignmentStore {
+    pub fn is_closed(&self) -> bool {
+        self.access.read().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+/// The janitor's view of the backend (tc_maintenance.go:126-145 calls `backend.IsClosed()` and
+/// `backend.SweepFlows`): the store behind an `Arc` the backend shares. Go's error is the errno
+/// itself (`errBackendClosed = syscall.EBADF`, map.go:417; `unix.EINVAL`; a map errno), so the
+/// janitor's line reads the bare errno text: EBADF is [`crate::TcError::closed`] ("bad file
+/// descriptor"), anything else a kernel error with Go's errno text.
+pub struct StoreSweeper(pub std::sync::Arc<TcAssignmentStore>);
+
+impl crate::janitor::TcFlowSweeper for StoreSweeper {
+    fn closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    fn sweep_flows(
+        &mut self,
+        max_idle: Duration,
+        budget: u32,
+    ) -> (crate::janitor::TcFlowSweep, Result<(), crate::TcError>) {
+        let (result, r) = self.0.sweep_flows(max_idle, budget);
+        let r = r.map_err(|e| {
+            if e == ERR_BACKEND_CLOSED {
+                crate::TcError::closed()
+            } else {
+                crate::TcError::new(crate::TcErrorKind::Kernel, super::errno_text(e))
+            }
+        });
+        (result.into(), r)
     }
 }

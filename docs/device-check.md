@@ -1,6 +1,7 @@
 # 真机验证清单（handoff 第六节第 6 条）：可执行的 adb / su 命令
 
 > 2026-12-30 起草（对照代理，未在真机上跑过；所有「期望」都是推断，跑完把实际结果填进 §9 的记录表）。
+> 优先项：§1a 默认接口（FRA_FWMASK 修复，0667b72），先跑。
 > 对应 6 项：① SELinux 是否允许 `unshare(CLONE_NEWNET)` 与建 veth / netkit；② netd 占用 cgroup 钩子；③ `kill -9` 后重启回收；
 > ④ 切网与热点开关后 TCP/UDP；⑤ 多用户 / 工作资料 uid；⑥ DNS 三种模式抓包；⑦ 首次升级清理 r9 遗留。
 >
@@ -80,6 +81,52 @@ pid=$(pidof concord); [ -n "$pid" ] && echo "core pid=$pid context=$(cat /proc/$
 [ -x $CORE ] && $CORE tools ebpf status --json 2>&1 | head -c 4000; echo
 EOF
 ```
+
+## 1a. 优先项：FRA_FWMASK 修复后的默认接口（Android 规则表）
+
+**先于第 2–8 节跑。** feat/netproxy-align@0667b72（Q-J）把 `native/core-ebpf/probe/src/default_iface.rs` 的 `FRA_FWMASK` 从 11
+（实为 `FRA_FLOW`）改成 16（sagernet/netlink @b006b90 `nl/syscall.go`、linux `fib_rules.h`，确认）。修复前，Android 分支
+（sing-tun `monitor_android.go::checkUpdate`：取第一条掩码为 `0xffff` 的规则所指的表，再取该表第一条路由）永远读不到 netd 的
+`fwmark 0x0/0xffff` 规则 → 每次都是 ErrNoRoute（推断：真机上 eBPF 监听器自有的默认接口监视器一直拿不到默认接口，TC local
+路径停在「waiting for default interface」）。本节确认修复后能拿到、且与系统默认网络一致；第 ③④⑥ 项都依赖它。
+只对包含 0667b72 的构建有意义（`$CORE` 的版本串 / `concord.tag` 记进记录表）；装修复前的构建跑一次可作对照。
+
+```bash
+dev "default interface (FRA_FWMASK)" <<'EOF2'
+. /data/local/tmp/ck-env.sh
+echo "--- 1a.1 netd 的默认网络规则（期望恰有一条 fwmark 0x0/0xffff ... lookup <表>）"
+ip rule | grep -E 'fwmark 0x0/0xffff'; ip -6 rule | grep -E 'fwmark 0x0/0xffff'
+T4=$(ip rule | sed -n 's/.*fwmark 0x0\/0xffff.* lookup \([^ ]*\).*/\1/p' | head -n1)
+T6=$(ip -6 rule | sed -n 's/.*fwmark 0x0\/0xffff.* lookup \([^ ]*\).*/\1/p' | head -n1)
+echo "v4 table=$T4 v6 table=$T6"
+echo "--- 1a.2 该表的第一条路由（monitor_android.go 取 routes[0].LinkIndex）"
+[ -n "$T4" ] && ip route show table "$T4" | head -n 3
+[ -n "$T6" ] && ip -6 route show table "$T6" | head -n 3
+echo "--- 1a.3 VPN 的 0x20000 UID 规则（应被跳过，overrideAndroidVPN 关）"
+ip rule | grep -E 'fwmark 0x0/0x20000|uidrange' | head -n 5
+echo "--- 1a.4 对照：系统视角的默认接口"
+echo "defif(route get)=$(defif)"; dumpsys connectivity 2>/dev/null | grep -m3 -E 'Active default network|InterfaceName'
+echo "--- 1a.5 核心视角（default_interface 字段 / 事件）"
+grep -E 'tc_local_(waiting|restored)|waiting for default interface|check interface' $C/run/concord.log | tail -n 20
+[ -x $CORE ] && $CORE tools ebpf status --json 2>&1 | tr ',' '\n' | grep -iE 'default_interface|interface"' | head -n 20
+echo "--- 1a.6 local TC 过滤器应挂在该接口上"
+IF=$(defif); tc filter show dev $IF ingress 2>&1 | head -n 10; tc filter show dev $IF egress 2>&1 | head -n 10
+EOF2
+```
+
+可选（不经核心，直接跑查找本身）：主机上交叉编译 probe 的单测二进制，推到手机跑被忽略的 `live_default_interface`：
+
+```bash
+cargo test -p core-ebpf-probe --target aarch64-unknown-linux-musl --no-run -j1   # 输出末行给出测试二进制路径
+adb push <测试二进制> /data/local/tmp/ck-probe-test
+adb shell su -c '/data/local/tmp/ck-probe-test --ignored --nocapture live_default_interface'   # 打印 default interface: "<名字>"
+```
+
+期望（推断）：1a.1 有 netd 规则且表号（如 1021 / `wlan0` 表）非空；1a.2 第一条路由的 `dev` 与 1a.4 的 `defif` 相同；
+1a.5 启动后出现 `tc_local_restored` 且 `default_interface` 为该接口，之后没有持续的 `tc_local_waiting`；1a.6 该接口上有本模块的
+TC 过滤器；可选测试打印同一名字。再切一次网（第 5 节 `svc wifi disable` / `enable`），每次切换后重跑本段，`default_interface`
+应跟着变（wlan0 ↔ rmnet_data*）。若 1a.1 有规则而核心仍 `tc_local_waiting`，记录 `ip rule`、`ip route show table <表>` 全文
+与 `concord.log` 里的 `check interface` 行——那就是修复没生效或还有别的解码差异。
 
 ## 2. 第 ① 项：SELinux 下 `unshare(CLONE_NEWNET)`、veth、netkit
 
@@ -338,6 +385,7 @@ bpffs pin（`/sys/fs/bpf/concord_kited`）**按定案 Q9 不清理**，重启后
 | 项 | 机型 / Android / 内核 / root 方案 | 结果（通过 / 失败 / 不适用） | 关键输出或报错（含 avc） | 日志 |
 |---|---|---|---|---|
 | 环境 | | | `getenforce`、su 上下文、核心上下文、`CONFIG_*` | `$LOG` |
+| 1a 默认接口（FRA_FWMASK，优先） | | | netd 规则表号、该表首条路由、`default_interface`、`tc_local_*` 事件 | |
 | ① unshare / veth / netkit | | | | |
 | ② netd cgroup 钩子 | | | 附着类型与 multi/override | |
 | ③ kill -9 回收（核心 / concordd） | | | before/after diff、`cleanup-tc` 输出 | |

@@ -261,6 +261,54 @@ jobs:
       - name: Config tests
         run: cargo +stable test --release -j1 -p core-ebpf-config
 
+  # concord-core-ebpf-ext (what the core installs into concord_common::ext): excluded from the
+  # core-ebpf workspace because it depends on the core's crates/common, so its unit tests run in
+  # the prepared core source (tools/core.lock + native/core-patches, kite/core-ebpf copied in by
+  # `cargo xtask build-core --prepare`), with a one-line workspace member that depends on the
+  # crate so `-p concord-core-ebpf-ext` resolves without building the desktop binary. Host build
+  # (no musl, no eBPF object, no Go: the optional Tailscale library is not in the crate's graph).
+  core-ebpf-ext:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upstream source and patches
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable xtask build-core --prepare
+          # the toolchain upstream's rust-toolchain.toml names (host target only)
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' target/core-src/rust-toolchain.toml)
+          echo "upstream toolchain: $ch"
+          rustup toolchain install "$ch" --profile minimal
+          echo "CORE_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+
+      - name: Test-only workspace member for the ext crate
+        working-directory: target/core-src
+        run: |
+          mkdir -p kite-mini/src
+          : > kite-mini/src/lib.rs
+          printf '%s\n' '[package]' 'name = "kite-mini"' 'version = "0.0.0"' 'edition = "2021"' 'publish = false' \
+            '[lints]' 'workspace = true' \
+            '[dependencies]' 'concord-core-ebpf-ext = { path = "../kite/core-ebpf/ext" }' > kite-mini/Cargo.toml
+          grep -q '"kite-mini"' Cargo.toml || sed -i '0,/^members = \[/s//members = [\n    "kite-mini",/' Cargo.toml
+          grep -n -A2 '^members' Cargo.toml
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/core-src/target
+          key: core-ebpf-ext-${{ runner.arch }}-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.lock') }}
+          restore-keys: core-ebpf-ext-${{ runner.arch }}-
+
+      - name: Ext unit tests
+        working-directory: target/core-src
+        run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-core-ebpf-ext --lib
+
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object

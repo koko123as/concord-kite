@@ -31,7 +31,8 @@ use core_ebpf_tc::interfaces::{
     TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{
-    refresh_dirty_rule_sets, run_tc_interface_monitor_with_updater, TcInterfaceUpdater, UpdaterRuleSet,
+    policy_warning, refresh_dirty_rule_sets, run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater,
+    UpdaterRuleSet,
 };
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
 use core_ebpf_tc::rtnl_monitor::{
@@ -239,14 +240,6 @@ impl UpdaterRuleSet for SharedRuleSet {
     }
 }
 
-/// inbound_policy.go:746, :817, :935 `i.policyWarnings.warn(...)`: every policy WARN line (compile,
-/// update, revert) goes through the inbound's one `warningLimiter` (warning_limiter.go:12,104-113),
-/// so a rule set that keeps failing logs at most one line per 10 s, the next one carrying the
-/// suppressed count (review P2).
-fn policy_warning(limiter: &WarningLimiter, line: &str, log: impl FnOnce(String)) {
-    limiter.warn(line, log);
-}
-
 /// startTCInterfaceMonitor's running state (`tcInterfaceMonitor`).
 pub struct TcInterfaceMonitor {
     monitor: Arc<InterfaceMonitor>,
@@ -259,23 +252,20 @@ pub struct TcInterfaceMonitor {
     network_change: Option<Subscription>,
 }
 
-fn monitor_log() -> MonitorLog {
+pub(crate) fn monitor_log() -> MonitorLog {
     Arc::new(|level: MonitorLevel, line: &str| match level {
         MonitorLevel::Debug => tracing::debug!("{line}"),
         MonitorLevel::Error => tracing::error!("{line}"),
     })
 }
 
-/// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's rule walk).
-fn default_lookup() -> Result<Option<DefaultInterface>, String> {
+/// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's
+/// `checkUpdate`): core_ebpf_probe::default_iface::check_default_interface on this host, which
+/// keeps sing-tun's call order and error texts (review O1-O3).
+pub(crate) fn default_lookup() -> Result<Option<DefaultInterface>, String> {
     let android = core_ebpf_probe::default_iface::is_android();
-    match core_ebpf_probe::default_iface::default_interface_index(android) {
-        Ok(None) => Ok(None),
-        Ok(Some(index)) => core_ebpf_probe::default_iface::link_name(index)
-            .map(|name| Some(DefaultInterface { index, name }))
-            .map_err(|e| format!("find link by index: {}", e.message)),
-        Err(e) => Err(format!("list routes: {}", e.message)),
-    }
+    core_ebpf_probe::default_iface::system_default_interface(android)
+        .map(|found| found.map(|(index, name)| DefaultInterface { index, name }))
 }
 
 impl TcInterfaceMonitor {
@@ -335,11 +325,15 @@ impl TcInterfaceMonitor {
                 .spawn(move || {
                     let mut source = ChannelSource(ch.clone());
                     let mut timer = ChannelSource(ch);
-                    let mut warn = |line: String| policy_warning(&policy_warnings, &line, |l| tracing::warn!("{l}"));
                     match rule_set.as_mut() {
-                        Some(rs) => {
-                            run_tc_interface_monitor_with_updater(&mut source, &mut timer, &mut updater, rs, &mut warn)
-                        }
+                        Some(rs) => run_tc_interface_monitor_with_policy_warnings(
+                            &mut source,
+                            &mut timer,
+                            &mut updater,
+                            rs,
+                            &policy_warnings,
+                            &mut |l| tracing::warn!("{l}"),
+                        ),
                         None => {
                             core_ebpf_tc::monitor::run_tc_interface_monitor(&mut source, &mut timer, &mut updater, None)
                         }
@@ -478,24 +472,5 @@ impl Resource for WorkersResource {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod policy_warning_tests {
-    use super::*;
-
-    // warning_limiter.go:12 (10 s) and :104-113 through inbound_policy.go:746/:817/:935: the three
-    // kinds share one limiter; repeats inside the interval are dropped and counted (review P2).
-    #[test]
-    fn policy_warnings_share_one_ten_second_limiter() {
-        let limiter = WarningLimiter::default();
-        let mut logged = Vec::new();
-        policy_warning(&limiter, "compile eBPF dynamic policy: boom", |l| logged.push(l));
-        policy_warning(&limiter, "update eBPF policy: boom", |l| logged.push(l));
-        policy_warning(&limiter, "revert eBPF policy on TC: boom", |l| logged.push(l));
-        assert_eq!(logged, vec!["compile eBPF dynamic policy: boom".to_string()]);
-        // diagnostics keep the latest line even when it was suppressed (warning_limiter.go:56-61)
-        assert_eq!(limiter.last().0, "revert eBPF policy on TC: boom");
     }
 }
