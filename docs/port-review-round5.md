@@ -996,3 +996,17 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
   tc `--lib bypass_host` 4。零 Go；diff 无本机路径；无 Co-authored-by。ext 只改类型名与一处注释（executor.rs），未本地编译（推断），以 core-ebpf-ext 作业为准。
 - 合入（确认）：与 feat/netproxy-r10@f2c8340 `git merge-tree` 无冲突（树 8003f20）；二者均基于/可并入 18350f0，建议 integ 一批合 r10 → r10-n2n4。
 结论：**N2、N4 通过，移「待合」**。
+
+## 69. netproxy N5：feat/netproxy-r10-n5@db4f776（f2c8340 之上单提交）— 通过，§67 登记项关闭
+
+对照 sagernet/sing 12cf03d common/exceptions/error.go:21-23（MultiError 接口）、:36-41（Cause1）、cause.go:16-27（causeError1）、multi.go:39-51；Go 标准库 errors/join.go。
+- `SingError::go_join`（确认，读代码）：丢 nil、全 nil 为 None；文本为成员文本以 "\n" 连接、不去重（joinError.Error）；parts 为各成员已展开 parts 的拼接，
+  与 `Expand(joinError)` = ExpandAll(Unwrap()) 递归展开一致（单成员的 Join 也按 MultiError 展开，结果同）。
+- `SingError::cause1`（确认）：文本 `err: cause`（causeError1.Error），parts = err.parts ++ cause.parts，与 Unwrap() []error{err, cause} 被展开一致；
+  `cause()` 包 Join 仍为单错误（E14，causeError.Unwrap 返回单个）。`new` 的文档已改为只适用于无 `Unwrap() []error` 的错误，§67 的文档问题修正。
+- Go 参照（确认，review 独立复跑）：ck-goref-np/sing-errors（PINS：up/sing 12cf03d）`go run . | diff - expected.txt` 无差异，E10–E15 期望与新单测
+  `join_errors_expands_a_go_errors_join`、`join_errors_expands_cause1`、`join_errors_keeps_a_caused_go_join_whole` 的断言逐字一致。
+- 复跑（确认，review 本地 detached @db4f776，ckbuild 1）：fmt --all --check 0；runtime-core 85 passed。只改 runtime-core 两个文件；零 Go；无本机路径。
+- 说明（推断）：本提交只提供载体；现有关闭路径尚无调用 go_join/cause1 的移植点（对应 Go errors.Join 的资源如 deadline_pool、self_bypass 删除在别处移植时须使用），
+  不影响现有行为。
+结论：**N5 通过，移「待合」；须在 feat/netproxy-r10@f2c8340 之后合**（基于其上）。
