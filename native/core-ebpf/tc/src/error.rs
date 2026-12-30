@@ -24,11 +24,19 @@ pub enum TcErrorKind {
 pub struct TcError {
     pub kind: TcErrorKind,
     pub message: String,
+    /// The members when this is a sing `multiError` built by [`join`] (empty for a single error).
+    /// [`join`] expands them again, like `E.Errors` expands any `MultiError` it is given.
+    parts: Vec<TcError>,
 }
 
 impl TcError {
     pub fn new(kind: TcErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: message.into(), parts: Vec::new() }
+    }
+
+    /// The members of a joined error (`multiError.Unwrap() []error`); empty for a single error.
+    pub fn parts(&self) -> &[TcError] {
+        &self.parts
     }
 
     pub fn closed() -> Self {
@@ -44,9 +52,11 @@ impl TcError {
         Self::new(TcErrorKind::Kernel, message)
     }
 
-    /// sing `E.Cause(err, msg...)`: the kind stays.
+    /// sing `E.Cause(err, msg...)`: the kind stays. The result is a `causeError`, whose `Unwrap`
+    /// returns one error, so a later [`join`] keeps it whole instead of expanding a multi-error
+    /// inside it (sing common/exceptions/cause.go:3-14, multi.go:39-47).
     pub fn cause(self, context: impl fmt::Display) -> Self {
-        Self { message: format!("{context}: {}", self.message), ..self }
+        Self::new(self.kind, format!("{context}: {}", self.message))
     }
 }
 
@@ -58,12 +68,30 @@ impl fmt::Display for TcError {
 
 impl std::error::Error for TcError {}
 
-/// sing `E.Errors(...)`: `None` when every part is `None`, the single error as is, several joined
-/// as `(a | b)` (unique by text). The kind is the first error's, except that a rebuild-required
-/// part wins: a caller must see that the backend is no longer usable.
+/// sing `E.Errors(...)` (sing common/exceptions/multi.go:23-51): `None` when every part is `None`;
+/// a joined part is expanded into its members first (`ExpandAll`, recursively), so
+/// `join(a, join(b, c))` is `(a | b | c)` and not `(a | (b | c))`; then members are de-duplicated
+/// by text keeping the first; one error is returned as is, several joined as `(a | b)`. The kind is
+/// the first member's, except that a rebuild-required part (a member, or a joined part marked so)
+/// wins: a caller must see that the backend is no longer usable.
 pub fn join(parts: impl IntoIterator<Item = Option<TcError>>) -> Option<TcError> {
-    let mut errs: Vec<TcError> = Vec::new();
+    fn expand(e: TcError, rebuild: &mut bool, out: &mut Vec<TcError>) {
+        *rebuild |= e.kind == TcErrorKind::RebuildRequired;
+        if e.parts.is_empty() {
+            out.push(e);
+        } else {
+            for p in e.parts {
+                expand(p, rebuild, out);
+            }
+        }
+    }
+    let mut rebuild = false;
+    let mut flat: Vec<TcError> = Vec::new();
     for e in parts.into_iter().flatten() {
+        expand(e, &mut rebuild, &mut flat);
+    }
+    let mut errs: Vec<TcError> = Vec::new();
+    for e in flat {
         if !errs.iter().any(|x| x.message == e.message) {
             errs.push(e);
         }
@@ -72,13 +100,9 @@ pub fn join(parts: impl IntoIterator<Item = Option<TcError>>) -> Option<TcError>
         0 => None,
         1 => errs.pop(),
         _ => {
-            let kind = if errs.iter().any(|e| e.kind == TcErrorKind::RebuildRequired) {
-                TcErrorKind::RebuildRequired
-            } else {
-                errs[0].kind
-            };
+            let kind = if rebuild { TcErrorKind::RebuildRequired } else { errs[0].kind };
             let text: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
-            Some(TcError::new(kind, format!("({})", text.join(" | "))))
+            Some(TcError { kind, message: format!("({})", text.join(" | ")), parts: errs })
         }
     }
 }
@@ -96,6 +120,53 @@ mod tests {
         let j = join([Some(a.clone()), Some(a), Some(r)]).unwrap();
         assert_eq!(j.message, "(a | r)");
         assert_eq!(j.kind, TcErrorKind::RebuildRequired);
+    }
+
+    // sing common/exceptions/multi.go:23-51 (Errors -> ExpandAll -> Expand): a multi-error argument
+    // is flattened into its members, recursively, before the de-duplication by text.
+    #[test]
+    fn join_expands_nested_multi_errors() {
+        let (a, b, c) = (TcError::kernel("a"), TcError::kernel("b"), TcError::kernel("c"));
+        let bc = join([Some(b.clone()), Some(c.clone())]).unwrap();
+        let j = join([Some(a.clone()), Some(bc.clone())]).unwrap();
+        assert_eq!(j.message, "(a | b | c)");
+        assert_eq!(j.parts(), &[a.clone(), b.clone(), c.clone()]);
+        // deeper nesting and duplicates across levels (UniqBy after ExpandAll keeps the first)
+        let abc = join([Some(join([Some(a.clone()), Some(bc)]).unwrap()), Some(c.clone()), Some(a.clone())]);
+        assert_eq!(abc.unwrap().message, "(a | b | c)");
+        // a multi-error whose members collapse with the rest to one error is that error as is
+        let aa = join([Some(a.clone()), Some(b.clone())]).unwrap();
+        let one = join([Some(aa), Some(a.clone()), Some(b.clone())]).unwrap();
+        assert_eq!(one.message, "(a | b)");
+        assert_eq!(join([Some(a.clone()), Some(a.clone())]), Some(a.clone()));
+    }
+
+    // sing common/exceptions/cause.go:3-14: E.Cause wraps into a causeError whose Unwrap returns
+    // one error, so Expand (multi.go:39-47) does not open it.
+    #[test]
+    fn join_keeps_a_caused_multi_error_whole() {
+        let bc = join([Some(TcError::kernel("b")), Some(TcError::kernel("c"))]).unwrap();
+        let caused = bc.cause("ctx");
+        assert!(caused.parts().is_empty());
+        let j = join([Some(TcError::kernel("a")), Some(caused)]).unwrap();
+        assert_eq!(j.message, "(a | ctx: (b | c))");
+        assert_eq!(j.parts().len(), 2);
+    }
+
+    // The kind survives the expansion: a nested rebuild-required marker still wins, and so does a
+    // joined part that a caller marked rebuild-required (control.rs::invalidate).
+    #[test]
+    fn join_expansion_keeps_rebuild_kind() {
+        let r = TcError::new(TcErrorKind::RebuildRequired, "r");
+        let inner = join([Some(TcError::invalid("x")), Some(r)]).unwrap();
+        let j = join([Some(TcError::kernel("a")), Some(inner)]).unwrap();
+        assert_eq!((j.message.as_str(), j.kind), ("(a | x | r)", TcErrorKind::RebuildRequired));
+        let mut marked = join([Some(TcError::kernel("b")), Some(TcError::kernel("c"))]).unwrap();
+        marked.kind = TcErrorKind::RebuildRequired;
+        let j = join([Some(TcError::kernel("a")), Some(marked)]).unwrap();
+        assert_eq!(j.kind, TcErrorKind::RebuildRequired);
+        let plain = join([Some(TcError::invalid("p")), Some(TcError::kernel("q"))]).unwrap();
+        assert_eq!(join([Some(plain), None]).unwrap().kind, TcErrorKind::Invalid);
     }
 }
 
