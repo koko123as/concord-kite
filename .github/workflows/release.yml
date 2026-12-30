@@ -97,7 +97,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/core-src/target
-          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/src/**', 'native/core-ebpf/common/**', 'native/core-ebpf/config/**', 'native/core-ebpf/probe/**', 'native/core-ebpf/runtime-core/**', 'native/core-ebpf/selfbypass/**', 'native/core-ebpf/loader/**', 'native/core-ebpf/asm/**', 'native/core-ebpf/tools/**', 'native/core-ebpf/ext/**') }}
+          key: core-${{ hashFiles('tools/core.lock', 'native/core-patches/*.patch', 'native/core-ebpf/Cargo.toml', 'native/core-ebpf/src/**', 'native/core-ebpf/common/**', 'native/core-ebpf/config/**', 'native/core-ebpf/probe/**', 'native/core-ebpf/runtime-core/**', 'native/core-ebpf/selfbypass/**', 'native/core-ebpf/loader/**', 'native/core-ebpf/asm/**', 'native/core-ebpf/tools/**', 'native/core-ebpf/udp-nat/**', 'native/core-ebpf/ext/**') }}
           restore-keys: core-
 
       - name: Build the core (static aarch64 musl)
@@ -227,6 +227,11 @@ jobs:
         run: |
           cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe
           cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
+
+      # core-ebpf-udp-nat: the UDP NAT session service (session cache, cleanup thread, client
+      # state, reply socket pool); unprivileged, timing tests use a single thread
+      - name: UDP NAT service tests
+        run: cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1
 
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)

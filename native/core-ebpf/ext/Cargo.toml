@@ -20,5 +20,6 @@ core-ebpf-probe = { path = "../probe" }
 core-ebpf-runtime-core = { path = "../runtime-core" }
 core-ebpf-selfbypass = { path = "../selfbypass" }
 core-ebpf-tools = { path = "../tools" }
+core-ebpf-udp-nat = { path = "../udp-nat" }
 log = "0.4"
 serde_json = "1"
