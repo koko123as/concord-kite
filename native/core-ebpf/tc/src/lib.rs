@@ -35,7 +35,6 @@
 //!   (sing-tun `monitor_linux.go`, `monitor_shared.go`).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
-//! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 //! - [`aya_load`]: the [`load::TcObjectLoader`] over aya and the object rewriter (b.2).
 
@@ -65,7 +64,6 @@ pub mod rtnl_monitor;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
-pub mod target;
 
 pub use error::{TcError, TcErrorKind};
 

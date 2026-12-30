@@ -173,8 +173,9 @@ impl PolicyInputs {
     }
 
     /// 8fcc403 `action_policy.go::Inbound.buildCandidatePolicy` without its pre-match (B4): the old
-    /// PolicyUpdater's candidate (dynamic CIDRs + fingerprints); retired with it (N1c/B3). With no
-    /// dynamic CIDRs its policy and initial destinations are e04d310 `compileActionPolicy`'s.
+    /// PolicyUpdater's candidate (dynamic CIDRs + fingerprints). That updater is retired (N1c/B3);
+    /// the only caller left is [`Self::compile_action_policy`] with no dynamic CIDRs, whose policy and
+    /// initial destinations are e04d310 `compileActionPolicy`'s (folding it in is a follow-up).
     pub fn build_candidate_policy(
         &self,
         local_dynamic: &[CidrDecision],

@@ -461,3 +461,22 @@ NetProxy dfa0788 `host/ebpf.go` 没有「核心缺 `tools ebpf status` 子命令
 
 `EBPF_PRIVATE_DESTINATION_PREFIXES` 移到 `action_policy.rs`（钉住 action_policy.go:99-116）。`build_candidate_policy`（旧
 PolicyUpdater 候选与 fingerprint）去掉 pre-match 参数，其余保留到 N1c/B3 随 PolicyUpdater 退役。
+
+## core-ebpf：N1c/B3 退役旧 PolicyUpdater（feat/netproxy-n1c-b3）
+
+决定：按 NetProxy 出货核心 reF1nd/sing-box e04d310。启动顺序 = lifecycle_start.go:70-160（`compileActionPolicy` 在前，
+`startBypassRuleSets` 在 TC 数据面之后、shared rewrite 之前，失败文案 `initialize TC eBPF bypass_rule_set`）；规则集运行时 =
+`config::bypass_rule_set::BypassRuleSets`（inbound_policy.go:78-193），ext 经 `tc::bypass_host::RuleSetHost` 接入。8fcc403 的
+PolicyUpdater（startPolicySubscriptions / commitInitialPolicyCandidate / recordInitialPolicyBackends / wakePolicyUpdateIfDirty /
+isDeterministicPolicyError）在钉住版不存在，随之退役。理由：定案 1（待定项一律按 NetProxy）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `config/src/policy_update.rs` 12 条：`initial_plan_compiles_subscribes_and_confirms_version_one`、`startup_warns_for_providers_without_destination_ranges`、`update_during_initial_compile_is_not_lost`、`updates_are_scoped_to_subscribed_tags_and_the_current_session`、`rule_status_change_skips_disabled_scopes`、`reconcile_applies_changes_and_skips_the_kernel_when_nothing_moved`、`updates_while_compiling_are_coalesced`、`compile_failures_retry_only_when_not_deterministic`、`a_failed_apply_reverts_the_applied_backends`、`a_failed_revert_or_a_rebuild_is_unrecoverable`、`dropped_rule_sets_are_unsubscribed_on_commit`、`a_failed_compile_releases_the_new_subscriptions` | `config/src/bypass_rule_set_tests.rs`（启动订阅/启动告警/updateRuleSet/refreshDirty/retry/revert/stop，N1a/N1b 已审）、`ruleset.rs` 的 applyRuleSetPolicyToBackends 用例、`tc/src/bypass_host_tests.rs` | 钉住版无会话、无路由规则状态回调（e04d310 不注册 ruleStatus）、无合并编译、无确定性错误；对应行为在新位置按钉住版各有用例 |
+| `config/src/policy_update_goref.rs` 3 条差分：`reconcile_state_machine_matches_go`、`apply_to_backends_matches_go`、`report_mixed_nil_fingerprints` | `config/tests/goref_bypass_rule_set.rs`（V6 差分 4×512 0 差异） | 驱动对 8fcc403 状态机；钉住版状态机的差分已由 goref-b1 覆盖 |
+| `tc/src/target.rs` `target_applies_and_classifies`（TC 作 `CompiledPolicyTarget`） | 无（钉住核心不调 sing-ebpf `UpdatePolicy`，见 docs/port-baseline-diff.md B1）；`tc/src/policy_update.rs` 的 UpdatePolicy 本体与 `policy_error_classification` 保留 | 规则集只改目的 bypass 决策，后端经 `RuleSetHost` 的 `PolicyBackend`（B2d 接 TC） |
+| `config/src/ruleset_retry.rs` `deterministic_and_unrecoverable_failures`（容量/不支持/不可变错误 Settled、不重试） | 同文件 `every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable` | inbound_policy.go:155、:203-234：失败一律 needsRetry，只有 RequiresRebuild 不可恢复（与 `bypass_rule_set_tests` `retry_failure_is_recoverable_even_for_a_capacity_error` 一致） |
+| `ruleset_retry.rs` `test_update_bypass_rule_set_wakes_the_scheduler_on_failure` 中两处 `wake_if_dirty` 断言 | 同名用例改断言 `generation != applied_generation` | `wakePolicyUpdateIfDirty`（8fcc403）退役；钉住版 worker 由 updateRuleSet 直接唤醒（`bypass_rule_set_tests` 覆盖） |
+| `tc/src/policy_update.rs` `policy_error_classification` 用 `is_deterministic_policy_error` | 同名用例改断言 `kind == Immutable` | 分类保留供文案，不再决定是否重试 |
+| `runtime-core/src/start/tests.rs` 断言 `CommitInitialPolicy` 在内核探测前、`CompileInitialPolicy` 失败文案 | 同文件改为 `CompileActionPolicy`；新增 `start_order_is_the_pinned_start_inbound`、`StartBypassRuleSets` 失败文案与回滚 | lifecycle_start.go:82-86、:122-124 |
+| ext `executor.rs` 的 `StartPolicySubscriptions` / `CommitInitialPolicy` / `RecordInitialPolicyBackends` / `WakePolicyUpdateIfDirty` 四步、`interfaces.rs` 的 `ebpf-policy-wake` 线程 | `StartBypassRuleSets`（BypassRuleSets 自带 worker）；§42 三条见 `tc/src/bypass_host_tests.rs` 四条 | ext 无单测（CI core-ebpf-ext 作业编译） |

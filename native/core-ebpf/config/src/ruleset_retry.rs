@@ -3,8 +3,8 @@
 //! Ported from reF1nd/sing-box @ 8fcc403 `protocol/ebpf/inbound_policy.go`:
 //! the `started`, `dirty`, `needsRetry`, `inconsistent`, `retryCount`, `generation` /
 //! `appliedGeneration` fields of `bypassRuleSetState`, `updateRuleSet` (a rule-set callback marks
-//! the scope dirty, bumps its generation and wakes the policy worker), `wakePolicyUpdateIfDirty`,
-//! `isDeterministicPolicyError`, `recordCompileFailureLocked`, the retry bookkeeping of
+//! the scope dirty, bumps its generation and wakes the policy worker), `recordCompileFailureLocked`,
+//! the retry bookkeeping of
 //! `reconcilePolicyLocked(isRetry)` and `retryBypassRuleSetIfNeededLocked` (the interface monitor's
 //! `tcInterfaceHealthCheck` calls it every round; `runtime-core::retry` backs the outcome off), and
 //! the `needsRetry` classification at the end of `applyCompiledPolicyToBackends`.
@@ -24,6 +24,11 @@ pub enum PolicyErrorKind {
     Other,
 }
 
+/// N1c/B3 (docs/port-baseline-diff.md B1): the pinned core (e04d310 inbound_policy.go:155,
+/// :203-234) has no deterministic-error class; `isDeterministicPolicyError` and
+/// `wakePolicyUpdateIfDirty` (8fcc403) are retired with the old PolicyUpdater, so a failure is
+/// retried unless it is unrecoverable. The live rule-set path is `bypass_rule_set`.
+///
 /// A failed compile or apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyError {
@@ -43,11 +48,6 @@ impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
-}
-
-/// inbound_policy.go::isDeterministicPolicyError — retrying the same content cannot succeed.
-pub fn is_deterministic_policy_error(kind: PolicyErrorKind) -> bool {
-    matches!(kind, PolicyErrorKind::Capacity | PolicyErrorKind::Unsupported | PolicyErrorKind::Immutable)
 }
 
 /// The scheduler outcome (sing-box `tcSharedRewriteOutcome`; `runtime-core::retry::ComponentOutcome`
@@ -88,22 +88,18 @@ impl RuleSetRetryState {
         true
     }
 
-    /// inbound_policy.go::wakePolicyUpdateIfDirty, one scope.
-    pub fn wake_if_dirty(&self) -> bool {
-        self.started && (self.dirty || self.generation != self.applied_generation)
-    }
-
     fn pending(&self) -> bool {
         self.started && (self.dirty || self.needs_retry)
     }
 
-    /// recordCompileFailureLocked's retry classification.
+    /// A failure's retry classification (e04d310 inbound_policy.go:155, :225-229): retried unless
+    /// unrecoverable.
     pub fn record_failure(&mut self, err: &PolicyError) {
         if err.unrecoverable {
             self.needs_retry = false;
             self.inconsistent = true;
         } else {
-            self.needs_retry = !is_deterministic_policy_error(err.kind);
+            self.needs_retry = true;
         }
     }
 
@@ -173,8 +169,6 @@ pub fn reconcile_policy(
             }
             if err.unrecoverable {
                 PolicyOutcome::Unrecoverable
-            } else if is_deterministic_policy_error(err.kind) {
-                PolicyOutcome::Settled
             } else {
                 PolicyOutcome::Recoverable
             }
@@ -241,25 +235,28 @@ mod tests {
         let mut local = started();
         assert!(local.update_rule_set(), "rule-set callback did not wake the policy worker");
         assert!(local.dirty && local.generation == 1);
-        assert!(local.wake_if_dirty());
         // the wake runs a reconcile; the backend is never usable, so the failure asks for a retry
         let mut shared = RuleSetRetryState::default();
         let outcome = reconcile_policy(&mut local, &mut shared, false, &mut Step::err(PolicyErrorKind::Other));
         assert_eq!(outcome, PolicyOutcome::Recoverable);
         assert!(local.needs_retry && !local.dirty);
-        assert!(local.wake_if_dirty(), "the generation was not applied");
+        assert_ne!(local.generation, local.applied_generation, "the generation was not applied");
         assert!(!RuleSetRetryState::default().update_rule_set(), "a stopped scope ignores callbacks");
     }
 
-    // reconcilePolicyLocked / recordCompileFailureLocked / isDeterministicPolicyError: a
-    // deterministic error settles without a retry; a backend needing a rebuild is unrecoverable.
+    // e04d310 inbound_policy.go:155, :203-234 (no isDeterministicPolicyError): a capacity,
+    // unsupported or immutable error is retried like any other; a backend needing a rebuild is
+    // unrecoverable.
     #[test]
-    fn deterministic_and_unrecoverable_failures() {
+    fn every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable() {
         for kind in [PolicyErrorKind::Capacity, PolicyErrorKind::Unsupported, PolicyErrorKind::Immutable] {
             let (mut local, mut shared) = (started(), started());
             local.dirty = true;
-            assert_eq!(reconcile_policy(&mut local, &mut shared, false, &mut Step::err(kind)), PolicyOutcome::Settled);
-            assert!(!local.needs_retry && !shared.needs_retry, "{kind:?}");
+            assert_eq!(
+                reconcile_policy(&mut local, &mut shared, false, &mut Step::err(kind)),
+                PolicyOutcome::Recoverable
+            );
+            assert!(local.needs_retry && shared.needs_retry, "{kind:?}");
         }
         let (mut local, mut shared) = (started(), RuleSetRetryState::default());
         local.needs_retry = true;
