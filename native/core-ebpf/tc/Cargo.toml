@@ -14,8 +14,11 @@ name = "core_ebpf_tc"
 # `sys` and `netlink`, the decisions and their rollback are pure and tested here. Nothing here
 # depends on the concord core: the FlowHandler glue is ext's (see `flow`).
 [dependencies]
+# aya_load: the TcObjectLoader over aya and the object rewriter (b.2)
+aya = { version = "0.16", default-features = false }
 core-ebpf-abi = { path = "../abi" }
 core-ebpf-config = { path = "../config" }
+core-ebpf-loader = { path = "../loader" }
 core-ebpf-maps = { path = "../maps" }
 core-ebpf-probe = { path = "../probe" }
 core-ebpf-runtime-core = { path = "../runtime-core" }

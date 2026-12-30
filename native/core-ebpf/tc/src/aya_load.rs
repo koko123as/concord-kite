@@ -1,0 +1,414 @@
+//! The [`TcObjectLoader`] over aya and the object rewriter (b.2): `loadTCResources`' kernel side.
+//!
+//! sing-ebpf @57b271b: `internal/core/tc.go` `loadTCResources` (491-598), `loader.go`
+//! `loadObjectMaps` (323-378), `loadObjectProgramsWithOptions` (388-490), `closeMaps` (503-513)
+//! and `tc_netns.go::withTCNetnsFilter` (43-90).
+//!
+//! Go loads one attempt's maps from a fresh spec with the programs cleared, then each program set
+//! from another fresh spec with the attempt's maps as `MapReplacements`. Here the same two steps:
+//! [`load_maps`](TcObjectLoader::load_maps) rewrites the object with the attempt's map plan and no
+//! program selection, lets aya create the maps and keeps one fd per C map name (the `Ebpf` itself
+//! is dropped, its programs never loaded); each
+//! [`load_programs`](TcObjectLoader::load_programs) rewrites the object again with the selected
+//! programs under their kernel names and hands every kept map to [`core_ebpf_loader::load`] as a
+//! replacement (aya 0.16 has no fd replacement: `core_ebpf_loader::load` reuses them through
+//! temporary pins in `pin_dir`, which must be on bpffs). The netns guard is part of both plans
+//! (`loadSpec = withTCNetnsFilter(loadSpec, cookie)` wraps every parse of the attempt).
+//!
+//! Behaviour list (one test each, in `aya_load_tests.rs`):
+//!
+//! | # | behaviour | Go source |
+//! |---|---|---|
+//! | A1 | the object is the storage object for a storage attempt, the plain one otherwise | tc.go:502-507 |
+//! | A2 | an attempt's map plan is `tc_maps(attempt)` with the netns cookie and no programs; the programs' plan the same maps with the selected sections under their kernel names | tc.go:496-508; loader.go:331-333, 397-418; tc_netns.go:43-49 |
+//! | A3 | a section the object lacks: `eBPF object is missing program section <section>` before anything is loaded | loader.go:414-418 |
+//! | A4 | the external self-bypass map replaces `tc_self_sockets` (local only), the external storage `tc_self_storage` (storage attempt only); the created ones are closed | tc.go:513-524 |
+//! | A5 | the replacements of a program load are every map of the attempt, the external ones included | tc.go:566; loader.go:419-438 |
+//! | A6 | closing the attempt's maps leaves the external map / storage open (their owner's) | tc.go:567-576 |
+//! | A7 | errors: a malformed object is `parse eBPF object: <e>`; a plan that does not fit is its own text; map creation `eBPFOperationError("create eBPF maps")`; program load `eBPFOperationError("load eBPF programs")`; nothing of a failed program load is kept | loader.go:327-329, 336-349, 365-367, 464-466 |
+//! | A8 | the attempt's maps split into the backend's control / assignment / return maps by C name | tc.go:414-430 |
+//!
+//! Divergences (aya, not cilium/ebpf):
+//!
+//! - D1 `loadObjectMaps` drops the maps its overrides do not name; aya creates every map the
+//!   object declares (`core_ebpf_loader::rewrite`'s module docs). For `tc_listener_sockets`, the
+//!   one map an attempt drops on purpose (a kernel that cannot create SOCKMAP, tc.go:496-501),
+//!   the plan keeps a 1-entry `ARRAY` of the same key / value in its place so the SOCKMAP-less
+//!   attempt does not create a SOCKMAP; no program of that attempt reads it.
+//! - D2 `closeMaps` joins each `Map.Close` error; closing an fd here reports none.
+//! - D3 the replacements go through bpffs pins (`core_ebpf_loader::load`), removed again on every
+//!   path.
+
+use std::collections::BTreeMap;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::PathBuf;
+
+use aya::maps::{Map, MapData};
+use aya::programs::Program;
+use core_ebpf_loader::plan::{tc_maps, TcMapInputs};
+use core_ebpf_loader::rewrite::BPF_MAP_TYPE_ARRAY;
+use core_ebpf_loader::{LoadError, MapOverride, Plan, ProgramSelection, Replacement};
+use core_ebpf_maps::MapFd;
+
+use crate::assignment_store::{AssignMap, ClaimMap, ReturnMap};
+use crate::backend::TcObjects;
+use crate::error::{ebpf_operation_error, KernelError};
+use crate::load::{TcObjectLoader, TcObjectParts};
+use crate::prepare::{TcAttempt, TcProgramSelection};
+use crate::sys::{MapControlWriter, TypedMap};
+use crate::TcError;
+
+/// `tc_listener_sockets`, the map an attempt may drop (D1).
+pub const LISTENER_SOCKETS: &str = "tc_listener_sockets";
+/// tc.go:513 `maps["tc_self_sockets"]`
+pub const SELF_SOCKETS: &str = "tc_self_sockets";
+/// tc.go:519 `maps["tc_self_storage"]`
+pub const SELF_STORAGE: &str = "tc_self_storage";
+
+/// A1: the object one attempt parses (`loadTC` / `loadTCStorage`).
+pub fn attempt_object<'a>(plain: &'a [u8], storage: Option<&'a [u8]>, attempt: TcAttempt) -> Option<&'a [u8]> {
+    if attempt.storage {
+        storage
+    } else {
+        Some(plain)
+    }
+}
+
+/// A2 (and D1): the map overrides of one attempt.
+pub fn attempt_map_plan(inputs: &TcMapInputs, attempt: TcAttempt) -> BTreeMap<String, MapOverride> {
+    let mut maps = tc_maps(inputs, attempt.legacy_tcp, attempt.storage, attempt.sockmap);
+    if !maps.contains_key(LISTENER_SOCKETS) {
+        // D1: same key / value as the declaration (u32 => u32), kept out of the SOCKMAP type
+        maps.insert(
+            LISTENER_SOCKETS.into(),
+            MapOverride {
+                name: "sb_tc_listen".into(),
+                map_type: BPF_MAP_TYPE_ARRAY,
+                max_entries: 1,
+                flags: 0,
+                key_size: 0,
+                value_size: 0,
+            },
+        );
+    }
+    maps
+}
+
+/// A2: `loadObjectMaps`' plan (programs cleared) for one attempt.
+pub fn maps_plan(inputs: &TcMapInputs, attempt: TcAttempt, netns_cookie: u64) -> Plan {
+    Plan {
+        maps: attempt_map_plan(inputs, attempt),
+        programs: Vec::new(),
+        tc_netns_cookie: netns_cookie,
+        cgroup_netns_cookie: 0,
+    }
+}
+
+/// A2: `loadObjectPrograms`' plan: the same maps, the selected sections under their kernel names.
+pub fn programs_plan(
+    inputs: &TcMapInputs,
+    attempt: TcAttempt,
+    netns_cookie: u64,
+    selected: &[TcProgramSelection],
+) -> Plan {
+    Plan {
+        programs: selected
+            .iter()
+            .map(|s| ProgramSelection { section: s.section.clone(), kernel_name: s.kernel_name.into() })
+            .collect(),
+        ..maps_plan(inputs, attempt, netns_cookie)
+    }
+}
+
+/// A4: which external map takes the place of a created one in this attempt.
+pub fn external_replacements(
+    enable_local: bool,
+    self_map: bool,
+    self_storage: bool,
+    attempt: TcAttempt,
+) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if enable_local && self_map {
+        v.push(SELF_SOCKETS);
+    }
+    // tc.go:518 `externalSelfStorage := storage && config.SelfBypassStorage != nil`
+    if attempt.storage && self_storage {
+        v.push(SELF_STORAGE);
+    }
+    v
+}
+
+/// The `errno` of an aya / io error chain, for `eBPFOperationError`.
+fn kernel_error(e: &(dyn std::error::Error + 'static)) -> KernelError {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cur {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            if let Some(errno) = io.raw_os_error() {
+                return KernelError { errno: Some(errno), message: e.to_string() };
+            }
+        }
+        cur = c.source();
+    }
+    KernelError::other(e.to_string())
+}
+
+/// A7: a [`LoadError`] of `core_ebpf_loader::load` as the Go loader words it; `operation` is
+/// `create eBPF maps` or `load eBPF programs`.
+pub fn load_error(e: &LoadError, operation: &str) -> TcError {
+    match e {
+        LoadError::Rewrite(core_ebpf_loader::Error::Plan(m)) => TcError::invalid(m.clone()),
+        LoadError::Rewrite(other) => TcError::invalid(other.to_string()).cause("parse eBPF object"),
+        LoadError::MissingMap(_) => TcError::invalid(e.to_string()),
+        LoadError::Replacement { .. } => TcError::kernel(e.to_string()),
+        LoadError::Load(inner) => ebpf_operation_error(operation, &kernel_error(inner)),
+    }
+}
+
+/// The map data behind any [`Map`] variant.
+fn map_data(m: &Map) -> &MapData {
+    match m {
+        Map::Array(d)
+        | Map::ArrayOfMaps(d)
+        | Map::BloomFilter(d)
+        | Map::CgroupArray(d)
+        | Map::CgroupStorage(d)
+        | Map::CgrpStorage(d)
+        | Map::CpuMap(d)
+        | Map::DevMap(d)
+        | Map::DevMapHash(d)
+        | Map::HashMap(d)
+        | Map::HashOfMaps(d)
+        | Map::InodeStorage(d)
+        | Map::LpmTrie(d)
+        | Map::LruHashMap(d)
+        | Map::PerCpuArray(d)
+        | Map::PerCpuCgroupStorage(d)
+        | Map::PerCpuHashMap(d)
+        | Map::PerCpuLruHashMap(d)
+        | Map::PerfEventArray(d)
+        | Map::ProgramArray(d)
+        | Map::Queue(d)
+        | Map::ReusePortSockArray(d)
+        | Map::RingBuf(d)
+        | Map::SockHash(d)
+        | Map::SockMap(d)
+        | Map::SkStorage(d)
+        | Map::Stack(d)
+        | Map::StackTraceMap(d)
+        | Map::Unsupported(d)
+        | Map::XskMap(d) => d,
+    }
+}
+
+fn dup(fd: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, TcError> {
+    fd.try_clone_to_owned().map_err(|e| TcError::kernel(format!("duplicate eBPF map {name}: {e}")))
+}
+
+/// One loaded program set (`[]*Program` of one `loadObjectPrograms`): the `Ebpf` that holds them.
+struct ProgramSet {
+    ebpf: aya::Ebpf,
+    names: Vec<&'static str>,
+}
+
+/// One attempt's maps by C name (`map[string]*CiliumEBPF.Map`) and, once loaded, its programs.
+pub struct AyaTcMaps {
+    /// Every map of the attempt, the external ones included (A4).
+    maps: BTreeMap<String, OwnedFd>,
+    /// The C names whose fd is the caller's map (A6).
+    external: Vec<&'static str>,
+    programs: Vec<ProgramSet>,
+}
+
+impl AyaTcMaps {
+    /// The C names of the attempt's maps.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.maps.keys().map(String::as_str)
+    }
+
+    /// The kernel names of the loaded programs, in load order.
+    pub fn program_names(&self) -> Vec<&'static str> {
+        self.programs.iter().flat_map(|p| p.names.iter().copied()).collect()
+    }
+
+    /// A new fd of the map `name` (`maps[name]`), `None` when the attempt has no such map.
+    pub fn map_fd(&self, name: &str) -> Option<Result<MapFd, TcError>> {
+        self.maps.get(name).map(|fd| dup(fd.as_fd(), name).map(MapFd::from_owned))
+    }
+
+    /// A loaded program by kernel name (the attach step's).
+    pub fn program(&self, kernel_name: &str) -> Option<&Program> {
+        self.programs.iter().find_map(|p| p.ebpf.program(kernel_name))
+    }
+
+    /// A6: close the attempt's own maps and programs; the external ones are left to their owner
+    /// (only this fd of them is closed).
+    fn close(self) {
+        drop(self);
+    }
+
+    /// A8: the backend's maps by C name (tc.go:414-430: `controlMapFD`, `bypassPolicyMap`,
+    /// `tcAssignmentStore`'s fds, the return-route maps), the rest kept as the object.
+    pub fn split(self) -> Result<TcObjectParts, TcError> {
+        let need = |n: &str| -> Result<MapFd, TcError> {
+            self.map_fd(n).unwrap_or_else(|| Err(TcError::invalid(format!("eBPF object is missing map {n}"))))
+        };
+        let control = need("tc_control")?;
+        let bypass_marks = need("tc_bypass_marks")?;
+        let assignment: AssignMap = Box::new(TypedMap::new(need("tc_assignment")?));
+        let udp_lookup: AssignMap = Box::new(TypedMap::new(need("tc_udp_lookup")?));
+        let claim: Option<ClaimMap> = match self.map_fd("tc_assignment_claim") {
+            Some(fd) => Some(Box::new(TypedMap::new(fd?))),
+            None => None,
+        };
+        let returns: Option<ReturnMap> = match self.map_fd("tc_return") {
+            Some(fd) => Some(Box::new(TypedMap::new(fd?))),
+            None => None,
+        };
+        let return_fragments: Option<ReturnMap> = match self.map_fd("tc_return_frag") {
+            Some(fd) => Some(Box::new(TypedMap::new(fd?))),
+            None => None,
+        };
+        Ok(TcObjectParts {
+            objects: Box::new(AyaTcObjects(Some(self))),
+            control_maps: Box::new(MapControlWriter { control, bypass_marks }),
+            assignment,
+            udp_lookup,
+            claim,
+            returns,
+            return_fragments,
+        })
+    }
+}
+
+/// `tcRuntime` over [`AyaTcMaps`] (tc.go:183-200): `close` drops the programs and the attempt's
+/// maps; the external map / storage stay their owner's whatever the flags say, since the backend
+/// only ever held another fd of them.
+pub struct AyaTcObjects(Option<AyaTcMaps>);
+
+impl TcObjects for AyaTcObjects {
+    fn close(&mut self, _external_self_map: bool, _external_self_storage: bool) -> Result<(), TcError> {
+        if let Some(m) = self.0.take() {
+            m.close();
+        }
+        Ok(())
+    }
+}
+
+/// The kernel side of `loadTCResources` over aya.
+pub struct AyaTcLoader<'a> {
+    /// `loadTC`'s object (the TC programs without SB_TC_SELF_BYPASS_STORAGE).
+    pub object: &'a [u8],
+    /// `loadTCStorage`'s object; `None` makes every storage attempt fail to parse.
+    pub storage_object: Option<&'a [u8]>,
+    pub map_inputs: TcMapInputs,
+    /// `prepareTCNetnsFilter`'s cookie (0: no guard).
+    pub netns_cookie: u64,
+    /// `config.SelfBypassMap` / `config.SelfBypassStorage`: the shared owner's maps.
+    pub self_bypass_map: Option<BorrowedFd<'a>>,
+    pub self_bypass_storage: Option<BorrowedFd<'a>>,
+    /// A bpffs directory for the replacement pins (D3).
+    pub pin_dir: PathBuf,
+    /// `bpf_redirect_peer` for classifiers (`loadTCIngressPrograms`' probe).
+    pub probe_redirect_peer: Box<dyn FnMut() -> bool + 'a>,
+}
+
+impl AyaTcLoader<'_> {
+    fn object(&self, attempt: TcAttempt) -> Result<&[u8], TcError> {
+        attempt_object(self.object, self.storage_object, attempt)
+            .ok_or_else(|| TcError::invalid("no TC storage object").cause("parse eBPF object"))
+    }
+}
+
+impl TcObjectLoader for AyaTcLoader<'_> {
+    type Maps = AyaTcMaps;
+
+    fn load_maps(&mut self, attempt: TcAttempt) -> Result<AyaTcMaps, TcError> {
+        let object = self.object(attempt)?;
+        let plan = maps_plan(&self.map_inputs, attempt, self.netns_cookie);
+        let ebpf = core_ebpf_loader::load(object, &plan, &[], &self.pin_dir)
+            .map_err(|e| load_error(&e, "create eBPF maps"))?;
+        let mut maps = BTreeMap::new();
+        for (c_name, o) in &plan.maps {
+            let m =
+                ebpf.map(&o.name).ok_or_else(|| TcError::invalid(format!("eBPF object is missing map {c_name}")))?;
+            maps.insert(c_name.clone(), dup(map_data(m).fd().as_fd(), c_name)?);
+        }
+        drop(ebpf);
+        let external = external_replacements(
+            self.map_inputs.enable_local,
+            self.self_bypass_map.is_some(),
+            self.self_bypass_storage.is_some(),
+            attempt,
+        );
+        for name in &external {
+            let fd = if *name == SELF_SOCKETS { self.self_bypass_map } else { self.self_bypass_storage };
+            let fd = dup(fd.expect("named only when given"), name)?;
+            // tc.go:515-516, 521-522: the created map is closed, the caller's takes its place
+            maps.insert((*name).to_owned(), fd);
+        }
+        Ok(AyaTcMaps { maps, external, programs: Vec::new() })
+    }
+
+    fn load_programs(
+        &mut self,
+        maps: &mut AyaTcMaps,
+        attempt: TcAttempt,
+        programs: &[TcProgramSelection],
+    ) -> Result<(), TcError> {
+        let object = self.object(attempt)?;
+        let plan = programs_plan(&self.map_inputs, attempt, self.netns_cookie, programs);
+        let mut held = Vec::with_capacity(maps.maps.len());
+        for (name, fd) in &maps.maps {
+            let data = MapData::from_fd(dup(fd.as_fd(), name)?)
+                .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
+            let map = Map::from_map_data(data)
+                .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
+            held.push((name.clone(), map));
+        }
+        let replacements: Vec<Replacement<'_>> =
+            held.iter().map(|(n, m)| Replacement { object_map: n.as_str(), map: m }).collect();
+        let mut ebpf = core_ebpf_loader::load(object, &plan, &replacements, &self.pin_dir)
+            .map_err(|e| load_error(&e, "load eBPF programs"))?;
+        let mut names = Vec::with_capacity(programs.len());
+        for p in programs {
+            let loaded = match ebpf.program_mut(p.kernel_name) {
+                Some(Program::SchedClassifier(c)) => c.load(),
+                Some(Program::SkLookup(s)) => s.load(),
+                Some(_) => {
+                    return Err(TcError::invalid(format!("eBPF program section has unknown type: {}", p.section)));
+                }
+                None => {
+                    return Err(TcError::invalid(format!(
+                        "loaded eBPF collection is missing program {}",
+                        p.kernel_name
+                    )))
+                }
+            };
+            // A7: on failure `ebpf` (with what it already loaded) is dropped, nothing is kept
+            loaded.map_err(|e| ebpf_operation_error("load eBPF programs", &kernel_error(&e)))?;
+            names.push(p.kernel_name);
+        }
+        maps.programs.push(ProgramSet { ebpf, names });
+        Ok(())
+    }
+
+    fn probe_redirect_peer(&mut self) -> bool {
+        (self.probe_redirect_peer)()
+    }
+
+    fn close_maps(&mut self, maps: AyaTcMaps) -> Result<(), TcError> {
+        maps.close();
+        Ok(())
+    }
+}
+
+/// The external names [`AyaTcMaps`] holds (A6's check).
+impl AyaTcMaps {
+    pub fn external_names(&self) -> &[&'static str] {
+        &self.external
+    }
+}
+
+#[cfg(test)]
+#[path = "aya_load_tests.rs"]
+mod tests;

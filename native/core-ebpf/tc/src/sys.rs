@@ -2,7 +2,7 @@
 //! and `bypassPolicyMap.Put(0, policy)`), and the assignment-keyed maps of the TC object
 //! (`tc_assignment`, `tc_udp_lookup`, `tc_assignment_claim`) as [`ElemMap`]s.
 
-use core_ebpf_abi::tc::{TcAssignKey, TcAssignValue, TcAssignmentClaim, TcBypassPolicy, TcControl};
+use core_ebpf_abi::tc::{TcAssignKey, TcAssignValue, TcAssignmentClaim, TcBypassPolicy, TcControl, TcReturnValue};
 use core_ebpf_maps::{Errno, MapFd, Plain};
 
 use crate::assignment_store::ElemMap;
@@ -65,6 +65,14 @@ pub struct ClaimRaw(pub TcAssignmentClaim);
 // SAFETY: as above.
 unsafe impl Plain for ClaimRaw {}
 
+/// `struct sb_tc_return_value`: 40 bytes, no padding (size and offsets asserted in core-ebpf-abi).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct ReturnValueRaw(pub TcReturnValue);
+// SAFETY: #[repr(C)] of u64/u32 and byte arrays filling 40 bytes exactly: no implicit padding,
+// every bit pattern valid.
+unsafe impl Plain for ReturnValueRaw {}
+
 /// A map value type and its raw layout.
 pub trait RawValue: Copy + Default + Send + Sync + 'static {
     type Raw: Plain;
@@ -78,6 +86,16 @@ impl RawValue for TcAssignValue {
         AssignValueRaw(self)
     }
     fn from_raw(raw: AssignValueRaw) -> Self {
+        raw.0
+    }
+}
+
+impl RawValue for TcReturnValue {
+    type Raw = ReturnValueRaw;
+    fn to_raw(self) -> ReturnValueRaw {
+        ReturnValueRaw(self)
+    }
+    fn from_raw(raw: ReturnValueRaw) -> Self {
         raw.0
     }
 }
