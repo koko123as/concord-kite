@@ -317,7 +317,11 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   8. **顺带修的确认缺陷**：`probe/src/default_iface.rs` 的 `FRA_FWMASK` 原写成 11（那是 `FRA_FLOW`），应为 16（nl/syscall.go:22、
      linux/fib_rules.h）。原实现在 Android 上永远读不到 netd 的 `fwmark 0x0/0xffff` 规则 → 默认表找不到 → 一直 ErrNoRoute（推断：
      真机上 owned monitor 拿不到默认接口）。
-  未移植（登记）：`RTA_ENCAP` 的 MPLS/SEG6/SEG6_LOCAL/BPF 解码器报错、AF_MPLS 路由的 `RTA_DST`/`RTA_NEWDST` 解码（Rust 按 AF_INET/AF_INET6
+  `RTA_ENCAP` 解码器（N5，fix/n5-encap，已实现）：MPLS（route_linux.go:133-148）、SEG6（:203-223 + nl/seg6_linux.go:78-100）、
+  SEG6_LOCAL（:281-312 + :102-123，SRH 错误留到最后返回、后一个 SRH 覆盖）、BPF（:484-524，类型 4 `progs[4]` 越界 Go panic → 整表失败）；
+  下一跳只解 MPLS（:1212-1221）；报错文案照 Go，越界处按 Q-J 决定整表失败。单测 `n5_encap_*` 6 条；`goref_qj` 生成器默认带这四类
+  （`CK_QJ_ENCAP=0` 关）。
+  未移植（登记）：AF_MPLS 路由的 `RTA_DST`/`RTA_NEWDST` 解码（Rust 按 AF_INET/AF_INET6
   分两次 dump，内核不会回 MPLS 路由，推断不可达）。
   分帧（N5，fix/n5-qj-framing，已实现）：`default_iface` 的 rule/route dump 改按 Go `syscall.ParseNetlinkMessage`
   （syscall/netlink_linux.go:125-146：按**对齐**长度判越界 → 整个数据报 EINVAL，不足 16 字节的尾巴忽略）与 sagernet/netlink

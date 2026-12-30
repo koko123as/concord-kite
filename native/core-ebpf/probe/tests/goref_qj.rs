@@ -22,9 +22,9 @@
 //! Route messages are AF_INET / AF_INET6 only: the port dumps each family on its own
 //! (`route_list`), so the kernel never hands it the AF_MPLS routes (and their MPLS RTA_DST /
 //! RTA_NEWDST decoding) Go's FAMILY_ALL dump can see (docs/port-review-round5.md §10, registered).
-//! RTA_ENCAP_TYPE values whose `Encap.Decode` the port has not ported (MPLS, SEG6, BPF,
-//! SEG6_LOCAL; route_linux.go:1300-1330, registered with Q-J, N5) are replaced by others unless
-//! `CK_QJ_ENCAP=1`.
+//! RTA_ENCAP_TYPE values with an `Encap.Decode` (MPLS, SEG6, BPF, SEG6_LOCAL;
+//! route_linux.go:1300-1324, ported in N5) are generated too; `CK_QJ_ENCAP=0` replaces them by
+//! others.
 //! Go's `Rule.Mask` defaults to -1 where the port's `fwmask` is 0 (only 0xFFFF / 0x20000 are
 //! compared, docs/port-review-round5.md §10); the driver reports -1 as 0.
 //!
@@ -235,8 +235,8 @@ fn route_message(rng: &mut Rng, table: u32) -> Vec<u8> {
             }
             21 => {
                 let mut v = value(rng, 2);
-                // LWTUNNEL_ENCAP_MPLS 1 / SEG6 5 / BPF 6 / SEG6_LOCAL 7 have decoders the port has
-                // not ported (registered, N5); left out unless CK_QJ_ENCAP=1
+                // LWTUNNEL_ENCAP_MPLS 1 / SEG6 5 / BPF 6 / SEG6_LOCAL 7: decoders ported in N5;
+                // CK_QJ_ENCAP=0 leaves them out (the earlier runs' shape)
                 if v.len() >= 2 && !encap_decoders() && [1u16, 5, 6, 7].contains(&u16::from_ne_bytes([v[0], v[1]])) {
                     v[..2].copy_from_slice(&rng.pick(&[0u16, 2, 3, 4, 8, 9, 10]).to_ne_bytes());
                 }
@@ -250,7 +250,7 @@ fn route_message(rng: &mut Rng, table: u32) -> Vec<u8> {
 }
 
 fn encap_decoders() -> bool {
-    std::env::var("CK_QJ_ENCAP").as_deref() == Ok("1")
+    std::env::var("CK_QJ_ENCAP").as_deref() != Ok("0")
 }
 
 fn nlmsg(t: u16, payload: &[u8]) -> Vec<u8> {
