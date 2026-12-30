@@ -28,6 +28,7 @@ pub mod kernel_probe;
 pub mod maintenance;
 pub mod options;
 pub mod policy;
+pub mod policy_update;
 pub mod pre_match;
 pub mod prefix;
 pub mod redirect;

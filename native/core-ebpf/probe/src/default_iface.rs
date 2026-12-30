@@ -172,9 +172,8 @@ pub fn main_default_link(routes: &[RouteEntry]) -> Option<u32> {
 
 /// sing-ebpf `runtime.IsTCDeliveryInterface`: the host end of a socket_assign delivery pair.
 pub fn is_tc_delivery_interface(name: &str) -> bool {
-    name.strip_prefix(TC_DELIVERY_PREFIX).is_some_and(|s| {
-        s.len() == TC_DELIVERY_SUFFIX_LEN && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-    })
+    name.strip_prefix(TC_DELIVERY_PREFIX)
+        .is_some_and(|s| s.len() == TC_DELIVERY_SUFFIX_LEN && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
 }
 
 /// sing-box `interface_events.go::hostDefaultInterfaceName`.
