@@ -8,7 +8,7 @@ import { Button, IconButton, ListItem, Page, Section, Spinner } from '../ui/kit'
 
 export function Resources() {
   const running = useRunning();
-  const geoBusy = usePending().includes('正在更新 Geo 数据');
+  const cnBusy = usePending().includes('正在更新 kite-cn 网段');
   const [files, setFiles] = useState<Resource[] | null>(null);
   const [rp, setRp] = useState<RuleProvider[]>([]);
   const [rpBusy, setRpBusy] = useState('');
@@ -30,8 +30,11 @@ export function Resources() {
   useEffect(() => {
     if (running) loadRp();
   }, [running]);
-  const updateGeo = async () => {
-    const r = await run('正在更新 Geo 数据', () => post('geo_update'));
+  // kite-cn (the CN networks both paths bypass) is the only list concordd downloads; the Geo
+  // databases ship with the module (b3 geo, NetProxy has no Geo update): ?a=kitecn_update answers
+  // {ok, message}, a failure keeps the old list
+  const updateCn = async () => {
+    const r = await run('正在更新 kite-cn 网段', () => post('kitecn_update'));
     if (r?.ok) toast(r.message || '已更新', 'success');
     load();
   };
@@ -53,11 +56,11 @@ export function Resources() {
         title="外部资源"
         icon="resources"
         trailing={
-          <Button kind="text" onClick={updateGeo} disabled={geoBusy}>
-            {geoBusy ? '更新中…' : '全部更新'}
+          <Button kind="text" onClick={updateCn} disabled={cnBusy}>
+            {cnBusy ? '更新中…' : '更新国内网段'}
           </Button>
         }
-        footer="来自 MetaCubeX meta-rules-dat，sha256 校验后替换。"
+        footer="Geo 数据随模块更新；「更新国内网段」刷新 kite-cn 列表（每天自动刷新，失败保留旧列表）。"
       >
         {files === null ? (
           <ListItem title="加载中…" trailing={<Spinner size={20} />} />

@@ -74,22 +74,6 @@ function TextSetting(props: { k: string; title: string; icon?: string; sub?: str
   return <ListItem icon={props.icon} title={props.title} subtitle={props.sub ?? (v || '（空）')} chevron disabled={!s} onClick={edit} />;
 }
 
-function IntSetting(props: { k: string; title: string; icon?: string; min: number; max: number; unit: string }) {
-  const { get, save, s } = useSettings();
-  const v = get(props.k);
-  const edit = async () => {
-    const n = await inputDialog({
-      title: props.title,
-      label: `${props.min}–${props.max} ${props.unit}`,
-      value: v,
-      validate: (x) => (!/^\d+$/.test(x) || Number(x) < props.min || Number(x) > props.max ? `要在 ${props.min} 到 ${props.max} 之间` : ''),
-    });
-    if (n === undefined || n === v) return;
-    save(props.k, n);
-  };
-  return <ListItem icon={props.icon} title={props.title} value={v ? `${v} ${props.unit}` : ''} chevron disabled={!s} onClick={edit} />;
-}
-
 const ipv4list = (v: string) => (v.trim() && v.trim().split(/\s+/).every((x) => /^(\d{1,3}\.){3}\d{1,3}$/.test(x)) ? '' : '空格分隔的 IPv4 地址');
 /** Rust char::is_whitespace (Unicode White_Space), as wifidirect.rs parse_ssids uses. */
 const WS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
@@ -460,8 +444,6 @@ function UpdatePage() {
     <Page title="更新" sub>
       <Section title="自动更新" icon="clock">
         <Bool k="SUB_AUTO_UPDATE" title="自动更新订阅" sub="按每个配置的更新间隔下载" />
-        <Bool k="GEO_AUTO_UPDATE" title="自动更新 Geo 数据" sub="Country.mmdb / GeoSite.dat（sha256 校验）" />
-        <IntSetting k="GEO_UPDATE_HOURS" title="Geo 更新间隔" min={6} max={168} unit="小时" />
       </Section>
       <Section title="版本" icon="update" footer={CORE_WITH_MODULE} trailing={<Button kind="text" onClick={check} disabled={checking}>{checking ? '检查中…' : failed ? '重试' : '检查更新'}</Button>}>
         <ListItem title="模块" subtitle={sub(chk?.module || undefined)} trailing={chk?.module?.available ? <Button onClick={upgrade} disabled={upgrading}>升级</Button> : undefined} />
