@@ -1,0 +1,139 @@
+# 旧基线移植 vs 钉住版：待对齐项（verify，2026-12-30）
+
+对照基线（用户定案 2026-12-30）：NetProxy go.sum 实际编进的 reF1nd/sing-box `v1.15.0-beta.6-reF1nd.1`（e04d310）、
+sing-ebpf `57b271b`、sing-tun `302c492`、sing `36ef201`、netlink `b006b90`。旧基线 sing-box `8fcc403`、
+sing-ebpf `c897f17`、sing-tun `561a769` 只作参考。本文件登记本仓库按旧基线移植、而钉住版没有或不同的部分。
+行号均为钉住版行号，除非写明「旧」。udp-nat 的 D1–D4（表级 bindTCAssignment、ReadPacketContext、freelru Inserts、
+udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重复。
+
+每项格式：现状（Rust 文件）→ 钉住版行为 → 决定（按定案：一律按 NetProxy 钉住版）→ 归属建议。
+
+## 0. 版本关系（确认）
+
+- sing-ebpf：`57b271b` 是 `c897f17` 的祖先，中间隔 3 个提交：`882e951`（依赖）、`a780119`（tc：选中后丢弃指定目的端口）、
+  `c897f17`（策略运行时动态更新 `UpdatePolicy`）。即旧基线比钉住版**新**，本仓库移植了钉住版没有的功能。
+- sing-box：钉住 `beta.6-reF1nd.1` 的 `protocol/ebpf` 与旧 `8fcc403` 相比：`inbound_policy.go` 370 行 vs 1121 行；
+  钉住版没有 `pre_match.go`；`action_policy.go`、`interface_retry.go`、`shared_rewrite.go`、`lifecycle_start.go`、
+  `inbound.go` 有差异。钉住版 sing-box 不调用 sing-ebpf 的 `UpdatePolicy`（grep 确认），只调
+  `Update{Local,Shared}DestinationDecisions` / `UpdateDestinationDecisions`。
+- 钉住版 sing-box go.mod 有 `replace sing-ebpf => reF1nd/sing-ebpf v0.1.0-beta.8`，但只在 sing-box 作主模块时生效；
+  NetProxy 编进的是 require 的 `57b271b`（PINS.txt，review 代理建）。
+
+## B1 运行时策略更新：编译策略整体替换 → 只更新 bypass 目的 CIDR（确认差异，最大项）
+
+- 现状：`config/src/policy_update.rs`（PolicyUpdater，注明移植自旧 8fcc403 inbound_policy.go：
+  `startPolicySubscriptions`、`onRouteRuleStatusChanged`、`preparePolicyPlanLocked`、`reconcilePolicyLocked` +
+  `maxPolicyCoalescePasses=4`、`applyCompiledPolicyToBackends`、fingerprint）；`tc/src/policy_update.rs` + `tc/src/target.rs`
+  （sing-ebpf c897f17 `TCBackend.UpdatePolicy`，所有可变策略图事务更新 + LIFO 回滚 + ErrImmutablePolicy/ErrPolicyCapacity）；
+  ext `executor.rs:321` 建 PolicyUpdater，`interfaces.rs` 把它当 `UpdaterRuleSet` 接进 TC 接口循环。
+- 钉住版：`inbound_policy.go:19-370`。每个 scope（local/shared）一个 `bypassRuleSetState`（generation / appliedGeneration /
+  dirty / needsRetry / inconsistent / expectedVersion / 各后端 version）。
+  - `startBypassRuleSets`（:78-99）：对 `state.ruleSets`（只有显式 `bypass_rule_set`）IncRef + RegisterCallback，
+    `refreshRuleSetsLocked(shared, startup=true)`，失败则 stop 并返回错误；之后起 worker。
+  - 规则集回调 `updateRuleSet`（:179-193）：generation++、dirty=true、非阻塞发 `policyWake`。
+  - 独立 goroutine `bypassRuleSetWorker`（:135-145）收 `policyWake` → `refreshDirtyRuleSets`（:147-161）：失败时
+    needsRetry=true、`policyWarnings.warn("refresh ", name, ": ", err)`、`notifyTCInterfaceUpdate()`（交给 TC 接口循环重试）。
+  - 重试 `retryRuleSetLocked`（:203-234）：先看任一后端 RequiresRebuild → Unrecoverable；否则 needsRetry 时 retryCount++
+    再 refresh；警告文案 `"retry ", name, ": ", err`。
+  - `refreshRuleSetsLocked`（:242-266）：只取 `ExtractIPSet` 前缀 → `compileBypassCIDRDecisions` → 与 initial 合并 →
+    `applyRuleSetPolicyLocked`；startup 且无 IP 集时 WARN `no destination IP CIDR rules found in rule-set: <name>`。
+  - `applyRuleSetPolicyToBackends`（:303-337）：后端依次 apply，失败时 LIFO revert（`revertBypassCIDRBackends` :269-277），
+    revert 失败 → `"<name> left inconsistent on: a, b"`。shared scope 先发布 `sharedDestinationPolicy`（:287-293）。
+  - 后端只有 `UpdateSharedDestinationDecisions`（TC shared）、`UpdateLocalDestinationDecisions`（TC local）、
+    cgroup / packet_rewrite 的 `UpdateDestinationDecisions`（:49-69）。动作策略（端口、源 CIDR/MAC、force、UID）启动后不变。
+- 决定：按钉住版。运行时只做 bypass 目的 CIDR 更新；PolicyUpdater 的编译策略候选/fingerprint/coalesce 路径与
+  tc `UpdatePolicy` 不再接线（是否删除代码及其测试按 MIGRATION.md 退役流程登记，由审查定）。`config/src/ruleset.rs`
+  已有 `applyRuleSetPolicyToBackends` / `revertBypassCIDRBackends` 的移植，但其模块注释仍引旧版
+  `staticRouteRuleSetPrefixes` / `prepareScopeSubscriptionPlan`（钉住版没有，grep 确认），需按 :242-266 复核。
+  参考：钉住 inbound_policy.go 全文。理由：定案 1、2。
+- 归属建议：netproxy（与 Q-I「去掉 tc/monitor.rs 策略唤醒轮」同一处，见 B2），ext 接线由 b1b 配合。
+
+## B2 TC 接口循环没有策略唤醒通道（确认差异；与 netproxy Q-I 重叠）
+
+- 现状：`tc/src/monitor.rs` `run_tc_interface_monitor_with_updater` / `_with_policy_warnings`（policy_update 钩子、
+  记录 `{Unknown,Unknown,policy}` outcome）。
+- 钉住版：`interface_retry.go:150` 调 `runTCInterfaceUpdateLoopWithHealth(ctx, updates, drift, health, update, onScheduleChange)`，
+  没有 `policyUpdates` 通道与 `triggeredByPolicy` 分支（旧 :226-296）；规则集刷新在 B1 的独立 worker 里，失败只
+  `notifyTCInterfaceUpdate()`，由下一轮 `update` 里的 `retryBypassRuleSetIfNeededLocked` 重试。
+- 决定：按钉住版去掉策略轮；bypass 规则集重试只经 update 轮。归属：netproxy（Q-I 已在做，本项补充依据）。
+
+## B3 启动顺序：初始策略 = compileActionPolicy，bypass 规则集在后端启动后接入（确认差异）
+
+- 钉住 `lifecycle_start.go:82-86`：`compiledPolicy, err := i.compileActionPolicy()`；`:122-124` 在后端就绪后
+  `startBypassRuleSets()`，失败报 `initialize TC eBPF bypass_rule_set`。没有 `startPolicySubscriptions` /
+  `prepareInitialPolicyLocked` / `commitInitialPolicyCandidateLocked` / `recordInitialPolicyBackendsLocked`（旧 :82-87, :128）、
+  也没有 `wakePolicyUpdateIfDirty`（旧 :148）。`:304` 用 `i.compiledPolicy`（旧 `currentCompiledPolicy()`）。
+- 钉住 `:564-583` 判断是否需要规则路径：不看 `preMatch`（旧 :565-567），只看 `len(ruleSets) > 0`。
+- Rust（确认）：`runtime-core/src/start.rs:284-310` `StartStage::ORDER` 按旧顺序：`StartPolicySubscriptions`（第 4 步，编译前）、`CompileInitialPolicy`/`CommitInitialPolicy`（候选）、`RecordInitialPolicyBackends`（在 `StartSharedRewriteDataPlane` 之后）、`WakePolicyUpdateIfDirty`（在 `StartTcInterfaceMonitor` 之后）；ext `executor.rs:460-490` 实现这三步。
+- 钉住顺序（lifecycle_start.go:78-130）：resolveAndroidUIDPolicy → compileActionPolicy → checkKernelCapabilities → startProcessTracker → startTCListenersIfNeeded → startCgroupDataPlane → setupLocalRoutes → startTCDataPlane → **startBypassRuleSets**（:122，TC 之后、startSharedRewriteDataPlane 之前）→ startSharedRewriteDataPlane → cgroup attach …。即 Rust 应删 3 个旧步骤、在 StartTcDataPlane 与 StartSharedRewriteDataPlane 之间加 StartBypassRuleSets（失败文案 `initialize TC eBPF bypass_rule_set`），并更新 ORDER 的单测。
+- 决定：按钉住版顺序与错误文案。归属：b1b（ext 接线）+ netproxy（config）。
+
+## B4 pre_match.go 钉住版不存在（确认）
+
+- 现状：`config/src/pre_match.rs`（611 行，旧 `pre_match.go` 184 行 + `compileCurrentPreMatch`、`fakeIPPrefixesForScopeCandidate`、
+  `fakeIPForceInterceptRequiredFor`、`buildScopePolicyFingerprint`，旧 action_policy.go:121-363）。concord 侧 pre-match 恒为空
+  （docs/ebpf-config.md 已定），所以多数分支不可达（推断）。
+- 钉住 `action_policy.go`：无上述函数（diff 204 行）。
+- 决定：按钉住版；不可达代码与其测试走退役流程登记，可观察行为须与钉住 action_policy.go 一致（逐函数复核）。归属：netproxy。
+
+## B5 shared packet-rewrite：flow cache 判定与初始目的策略（确认差异）
+
+- 钉住 `shared_rewrite.go:54-56`：bypass flow cache 开启条件 = `len(sharedBypassRules.ruleSets) > 0 || 源 CIDR/MAC 包含或排除非空`；
+  旧 `sharedBypassFlowCachePossible`（旧 :69-105）还看 `sharedBypassPrivate`、preMatch 与路由规则的静态 bypass 条件。
+- 钉住 `:116-124`：后端建好后立即 `UpdateDestinationDecisions(sharedStartingPolicy())`，失败则 Close 后端并返回合并错误；
+  `:109` 用 `compiledPolicy`。
+- Rust：`config/src/events.rs`、`config/src/maintenance.rs` 引 shared_rewrite.go（packet_rewrite 后端本身尚未移植，B1c/B1d 范围）。
+- 决定：按钉住版条件；移植 shared 后端时照 :109-124。归属：b1b（B1d）。
+
+## B6 sing-ebpf 端口「选中后丢弃」（a780119）钉住版没有（确认）
+
+- 现状：`config/src/policy.rs:55,164,299-303`（`drop_if_selected`、`PORT_ACTION_DROP_SELECTED=3`）、`action_policy.rs:74-99,409,688`、
+  eBPF 程序 `ebpf-progs/src/bin/tc.rs:407-440,1489,1538`、`ebpf-progs/src/force.rs`、`abi`（注明 c897f17 `native/*.h`）。
+- 钉住 57b271b：`internal/policy/model.go` 无 `DropIfSelected`；`policy_compiler.go` 无 `portActionDropSelected` 与
+  `invalid <name> selected port drop` 校验；`native/tc.bpf.c`、`force_intercept_policy.h`、`shared_network*.{c,h}` 无对应分支。
+- concord 配置能否产生 drop_if_selected：`action_policy.rs:409` 恒为 false（推断：不可达）。即便不可达，eBPF 程序
+  字节码与钉住版不同。
+- 决定：按钉住版去掉端口丢弃动作（config、abi、eBPF 程序三处），abi 与程序注明基线 57b271b。归属：b1b（程序/abi/loader）。
+
+## B7 策略图容量与标志（c897f17）钉住版不同（确认，b1b PrepareTC 直接相关）
+
+- 钉住 `internal/core/tc.go:295-321`（mapOverrides）：
+  - `tc_{include,exclude}_source_ipv{4,6}`：LPMTrie，`maxEntries = max(len(...), 1)`，`BPF_F_NO_PREALLOC`；
+    旧：`sourceCIDRCap = max(各表最大长度, maxSharedSourceCIDRPolicyEntries)`。
+  - `tc_{include,exclude}_source_mac`：Hash，`maxEntries = sourceMACMapCapacity(len)`（policy_runtime.go:335-340：<=0 → 1），
+    **无** `BPF_F_NO_PREALLOC`；旧：共用 `sourceMACCap` 且带 NO_PREALLOC。
+  - `tc_{local,shared}_bypass_port`：Hash，`max(len, 1)`，NO_PREALLOC；旧：`max(len, TCPolicyPortCapacity)`。
+  - force 图：`addForceMapOverrides`（policy_runtime.go:148-151，`max(len,1)`）；旧 `addDynamicForceMapOverrides`
+    （`max(len, maxDestinationCIDRPolicyEntries)`）。
+  - 钉住版 TCBackend 没有 `enableLocal/enableShared/*Cap/policy/policyOps` 字段（旧 :230-237, :462-472），
+    `Close` 不清 `b.policy`（旧 :1508）；`UpdateLocal/SharedDestinationDecisions` 不回写 `policy.*InitialBypass`（旧 :1174-1217）。
+- 同一模式也在 cgroup 与 shared 后端（确认，B1c/B1d 移植时照钉住版）：`cgroup_maps.go:80` `cgroup_bypass_port` = `max(len,1)`（旧 `max(len, TCPolicyPortCapacity)`）、`:109` `addForceMapOverrides`（旧 Dynamic 版）；`shared_network_backend.go` `shared_{include,exclude}_source_mac` 无 NO_PREALLOC、`shared_bypass_port` = `max(len,1)`。`TC_POLICY_PORT_CAPACITY`（4096）在钉住版仍是配置期上限校验（config.rs:393），只是不再用来预留图容量。
+- 现状：`loader/src/plan.rs`（注明 c897f17）、`tc/src/policy_update.rs`；b1b 下一步 PrepareTC 的 mapOverrides 纯函数。
+- 决定：按钉住版容量与标志（`max(len,1)`；MAC 表不带 NO_PREALLOC）。单测逐表断言 (type, max_entries, flags)。归属：b1b。
+- 另：sing-ebpf `api.go` 钉住版没有 `MaxSourceCIDRPolicyEntries` / `MaxSourceMACPolicyEntries` /
+  `MaxDestinationCIDRPolicyEntries`、`ErrImmutablePolicy` / `ErrPolicyCapacity` / `ErrUnsupportedPolicy`、两个 `UpdatePolicy`
+  （旧 api.go:126-128, 179-181, 502-515, 631-641）。`config/src/ruleset_retry.rs`（`is_deterministic_policy_error` 用到容量/不可变错误）需随 B1 复核。
+
+## B8 策略编译：源 MAC 规范化（c897f17）钉住版没有（确认）
+
+- 钉住 `policy_compiler.go:137` 起：`includeSourceMAC` / `excludeSourceMAC` 不排序不去重；旧 :140-141 `canonicalizeMACAddresses`
+  （排序 + Compact）。重复 MAC 写入 Hash 图结果相同，但 `sourceMACMapCapacity(len)` 会按未去重长度建图（钉住版）。
+- 现状（确认）：`config/src/policy.rs:290-291,319-320` `canonicalize_mac_addresses`（注明移植自 policy_compiler.go::canonicalizeMACAddresses，钉住版无此函数）；`action_policy.rs:72-75` 的 fingerprint 去重属 B4。
+- 决定：按钉住版不规范化（容量按原长度）。归属：netproxy（config）。
+
+## B9 sing-tun 监视器（b1b 已登记两项，本文件只做索引）
+
+- `monitor_linux.go` Android 不加 RTNLGRP_TC：b1b `feat/b1b-ext-3@1f47547` 已改（待审）。
+- `monitor_shared.go` defaultInterfaceMonitor 无 closed 标志、`monitor_linux_default.go` 去掉 runInNetworkNamespace：b1b 已登记待审查定。
+- `tun_rules.go` 差异只是旧版新增的 Windows split routes（旧 :113-115,154-159,213-218，`runtime.GOOS == "windows"`），`BuildAndroidRules`/`userEnd` 未变，`config/src/android_uid.rs` 无需改（确认）。
+- 另有差异文件（未逐行核）：`monitor.go`、
+  `redirect_route_*_android.go`；钉住版没有 `redirect_tethering_*_linux.go`、`redirect_route_{bypass,vpnservice}_linux.go`。
+
+## 复核方法（可复现）
+
+```
+diff -rq <旧>/sing-ebpf <钉住>/ebpf -x .git
+diff -rq <旧>/sing-box/protocol/ebpf <钉住>/sb/protocol/ebpf
+git -C <旧>/sing-ebpf merge-base --is-ancestor 57b271b c897f17   # 为真
+grep -rn "UpdatePolicy" <钉住>/sb --include=*.go                    # 无调用
+```
