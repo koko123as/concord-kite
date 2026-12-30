@@ -37,7 +37,7 @@ use core_ebpf_config::udp::{
 };
 use core_ebpf_config::udp_session::UdpNatCleanupQueue;
 
-use crate::lru::{LifetimeLru, Removed};
+use crate::lru::{instant_at, LifetimeLru, Removed};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -309,9 +309,12 @@ impl Shared {
         let mut removed = Vec::new();
         let found = cache.peek_with_lifetime(&conn.key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.evicted(removed);
-        let Some((current, Some(lifetime))) = found else {
+        let Some((current, expire)) = found else {
             return;
         };
+        if expire == 0 {
+            return;
+        }
         if !Arc::ptr_eq(&current, conn) {
             return;
         }
@@ -321,7 +324,7 @@ impl Shared {
             }
             return;
         }
-        self.cleanup_add_or_update(conn, lifetime);
+        self.cleanup_add_or_update(conn, instant_at(expire));
     }
 
     /// `registerReleaseConnection`
@@ -616,7 +619,7 @@ impl<U, C> UdpNatService<U, C> {
         let mut removed = Vec::new();
         let v = cache.peek_with_lifetime(key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.shared.evicted(removed);
-        v.map(|(_, l)| l)
+        v.map(|(_, e)| (e != 0).then(|| instant_at(e)))
     }
 
     /// The earliest cleanup deadline (`cleanup.next`).

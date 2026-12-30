@@ -3,6 +3,13 @@
 只整理，不决定：每项写现状、可选方案、参考与建议，由用户拍板；定案后在对应文档 / MIGRATION.md 记录
 「用户 YYYY-MM-DD 定案」并从这里划掉。结论标「确认」（读过代码或文档）或「推断」。
 
+**用户 2026-12-30 定案：所有待定项一律按 NetProxy 的行为实现。** 逐项决定写在文末「NetProxy 对齐决定」节
+（决定 + 参考 NetProxy 哪部分 + 理由 + 单测）。参照版本按 NetProxy（Fanju6/NetProxy-Magisk dfa0788）
+`src/netproxyd/go.mod` / `go.sum` 实际编进去的模块（依赖模块里的 `replace` 不生效，确认）：
+reF1nd/sing-box v1.15.0-beta.6-reF1nd.1、CHIZI-0618/sing-ebpf v0.1.0-beta.7.0.20261223183959-57b271b3ef80、
+sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c、sagernet/sing v0.9.7-0.20261221092956-36ef201ba833、
+sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sing」等行号均指这些版本。
+
 ---
 
 ## Q-A：r9 旧 iptables 规则的清理放在 customize.sh 还是 concordd 安装代码
@@ -133,3 +140,22 @@
      保留跳过，登记成决定（同 port-review-b1b-ext-2.md N4）。
 - 参考：docs/port-review-policy-update.md D6 与「决定（第四轮）」；b1b 的 N1–N3（`is_network_update` 按 Go 解析规则改）。
 - 建议：方案 2，与 N1–N3 同一口径、同一批做并补 proptest；内核不会发这类消息（推断），优先级低。
+
+---
+
+## NetProxy 对齐决定（用户 2026-12-30 定案后逐项实现）
+
+### U6：UDP NAT 会话缓存的时钟（docs/port-review-udp-nat.md U6）
+
+- 决定：`udp-nat/src/lru.rs` 改用 freelru 的毫秒时钟：`Instant` 先按进程内原点换成整毫秒（向下取整，加
+  `CLOCK_OFFSET_MS` 保证真实时间不为 0），`expire = now + lifetime.Milliseconds()`（截断），0 = 永不过期，
+  过期判断 `expire != 0 && expire <= now`；`peek_with_lifetime` 交出原始毫秒值（同 `time.UnixMilli(expire)`）。
+  亚毫秒的非零 lifetime 立即过期；1.9 ms 按 1 ms 算；当前时间也先截断再加。
+- 参考：sagernet/sing @36ef201 `contrab/freelru/lru.go`:382-398（`now`/`expire`/`expireAt`）、:438（`findKey`
+  过期判断）、:718-728（`PeekWithLifetime`）、:745（`updateLifetime` 用 `expire(lifetime)`）。与 ck-goref 的
+  reF1nd/sing @b6594e4 该文件逐字相同（确认，diff 为空）。
+- 理由：用户定案要求行为一致；原 Rust 用纳秒 `Instant`，亚毫秒与截断边界与 Go 不同（确认，读码）。唯一保留的差别：
+  Go 用墙钟毫秒，这里用单调时钟按原点换算，截断的相位不同（同样是整毫秒边界，推断不可观察）。
+- 单测：`lru.rs` `u6_clock_is_whole_milliseconds`、`u6_sub_millisecond_lifetime_expires_at_once`、
+  `u6_now_is_truncated_before_adding_the_lifetime`；原有用例改为比较毫秒值；`tests/goref_lru.rs` 差分改比原始毫秒值。
+
