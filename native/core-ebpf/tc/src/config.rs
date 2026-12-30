@@ -5,12 +5,14 @@
 //! gate) and 372–410 (the `tcControl` and `tcBypassPolicy` values written by the first
 //! `updateControlLocked`). The flag composition is `core-ebpf-config::tc_flags`; the network
 //! generation rules of later updates are `network_generation.go`. The netns cookie
-//! (`prepareTCNetnsFilter`, tc.go:280) needs the kernel and is the load step's.
+//! (`prepareTCNetnsFilter`, tc.go:281-284) is decided in place by the caller's [`NetnsCheck`]
+//! (production: `prepare::prepare_tc_netns_filter` over the kernel probe and
+//! `current_netns_cookie`).
 
 use core_ebpf_abi::tc::{TcBypassPolicy, TcControl};
-use core_ebpf_abi::{MarkMatch as AbiMarkMatch, MAX_BYPASS_MARKS};
-use core_ebpf_config::policy::{normalize_library_bypass_marks, CompiledPolicy, MarkMatch};
-use core_ebpf_config::tc_flags::{tc_control_flags, TcPathConfig};
+use core_ebpf_abi::{MAX_BYPASS_MARKS, MarkMatch as AbiMarkMatch};
+use core_ebpf_config::policy::{CompiledPolicy, MarkMatch, normalize_library_bypass_marks};
+use core_ebpf_config::tc_flags::{TcPathConfig, tc_control_flags};
 use core_ebpf_probe::kernel_compat::scope;
 
 use crate::{LpmCheck, TcError, TcErrorKind};
@@ -24,6 +26,8 @@ pub struct TcConfig {
     pub path: TcPathConfig,
     pub bypass_marks: Vec<MarkMatch>,
     pub filter_netns: bool,
+    /// `TCConfig.NetnsCookie`: the listener's cookie, used as given when non-zero.
+    pub netns_cookie: u64,
     pub assignment_capacity: u32,
     pub delivery_interface: u32,
     pub routing_mark: u32,
@@ -49,6 +53,10 @@ pub fn next_network_generation(current: u32) -> u32 {
 }
 
 /// tc.go::prepareTC: the entries the first LPM write puts into the UID and source CIDR tries.
+/// tc.go:281 `prepareTCNetnsFilter(config.FilterNetns, config.NetnsCookie)`: the cookie the
+/// netns guard compares against (0 when the filter is off).
+pub type NetnsCheck<'a> = &'a dyn Fn(bool, u64) -> Result<u64, TcError>;
+
 pub fn uid_and_source_lpm_entries(policy: &CompiledPolicy) -> usize {
     policy.uid_entries.len()
         + policy.include_source.ipv4.len()
@@ -77,14 +85,16 @@ pub struct PreparedTc {
     pub bypass_marks: Vec<MarkMatch>,
     pub control: TcControl,
     pub bypass_policy: TcBypassPolicy,
+    /// tc.go:281 `config.netnsCookie`: what `prepareTCNetnsFilter` returned.
+    pub netns_cookie: u64,
 }
 
 /// tc.go:246-294 `prepareTC` up to the object load, in upstream order: the delivery index, the
 /// listener port, at least one family, protocol and data path (247-261), the routing-mark and
 /// assignment-capacity defaults (262-269), mark normalization and the local-only options
-/// (270-279), then the LPM gate (scope "TC eBPF UID and source CIDR", before any map exists,
-/// 286-294).
-pub fn prepare_tc(config: &TcConfig, lpm: LpmCheck<'_>) -> Result<PreparedTc, TcError> {
+/// (270-279), the netns filter (281-284: its error wins over the LPM gate's), then the LPM gate
+/// (scope "TC eBPF UID and source CIDR", before any map exists, 285-294).
+pub fn prepare_tc(config: &TcConfig, netns: NetnsCheck<'_>, lpm: LpmCheck<'_>) -> Result<PreparedTc, TcError> {
     if config.delivery_interface & TC_DELIVERY_PEER != 0 {
         return Err(TcError::invalid("invalid TC delivery interface index"));
     }
@@ -105,7 +115,7 @@ pub fn prepare_tc(config: &TcConfig, lpm: LpmCheck<'_>) -> Result<PreparedTc, Tc
     let assignment_capacity = match config.assignment_capacity {
         0 => TC_ASSIGNMENT_CAPACITY,
         c if c > MAX_CONFIGURABLE_MAP_CAPACITY => {
-            return Err(TcError::invalid(format!("invalid TC eBPF assignment map capacity: {c}")))
+            return Err(TcError::invalid(format!("invalid TC eBPF assignment map capacity: {c}")));
         }
         c => c,
     };
@@ -116,11 +126,12 @@ pub fn prepare_tc(config: &TcConfig, lpm: LpmCheck<'_>) -> Result<PreparedTc, Tc
     if config.filter_netns && !config.enable_local {
         return Err(TcError::invalid("TC eBPF network namespace filtering requires the local data plane"));
     }
+    let netns_cookie = netns(config.filter_netns, config.netns_cookie)?;
     lpm(scope::TC_UID_AND_SOURCE_CIDR, uid_and_source_lpm_entries(&config.policy))
         .map_err(|e| TcError::new(TcErrorKind::LpmRefused, e))?;
     let control = initial_tc_control(config, routing_mark, bypass_marks.len());
     let bypass_policy = tc_bypass_policy(&bypass_marks);
-    Ok(PreparedTc { routing_mark, assignment_capacity, bypass_marks, control, bypass_policy })
+    Ok(PreparedTc { routing_mark, assignment_capacity, bypass_marks, control, bypass_policy, netns_cookie })
 }
 
 /// tc.go:372-410: the control value the backend publishes first; `enabled` stays 0 until
@@ -158,6 +169,72 @@ mod tests {
         Ok(())
     }
 
+    /// prepareTCNetnsFilter with the filter off: 0 (tc_netns.go:20-22).
+    fn no_netns(enabled: bool, _: u64) -> Result<u64, TcError> {
+        assert!(!enabled, "tests without a netns check keep FilterNetns off");
+        Ok(0)
+    }
+
+    /// tc.go:277-284: the netns filter runs after the local-only checks and before the LPM gate;
+    /// when both would fail, the netns error is the one returned and the LPM gate is not asked.
+    #[test]
+    fn netns_error_wins_over_the_lpm_gate() {
+        let c = TcConfig { filter_netns: true, netns_cookie: 0, ..base() };
+        let lpm_calls = RefCell::new(0);
+        let refuse = |_: &str, _: usize| {
+            *lpm_calls.borrow_mut() += 1;
+            Err("refusing".to_string())
+        };
+        let netns = |enabled: bool, cookie: u64| {
+            assert_eq!((enabled, cookie), (true, 0));
+            crate::prepare::prepare_tc_netns_filter(enabled, cookie, || Err("ENOSYS".to_string()), || Ok(1))
+        };
+        let e = prepare_tc(&c, &netns, &refuse).unwrap_err();
+        assert_eq!(e.kind, TcErrorKind::Kernel);
+        assert_eq!(
+            e.message,
+            "TC netns filter requires bpf_get_netns_cookie for classifier programs (Linux 5.7+ or a backport): ENOSYS"
+        );
+        assert_eq!(*lpm_calls.borrow(), 0, "the LPM gate is after the netns filter");
+        // netns passes: now the LPM gate decides
+        let ok_netns = |_: bool, _: u64| Ok(42);
+        assert_eq!(prepare_tc(&c, &ok_netns, &refuse).unwrap_err().kind, TcErrorKind::LpmRefused);
+        assert_eq!(*lpm_calls.borrow(), 1);
+    }
+
+    /// tc.go:277-279 before 281: the local-data-plane check refuses before the netns filter runs.
+    #[test]
+    fn netns_filter_runs_after_the_local_only_checks() {
+        let called = RefCell::new(false);
+        let netns = |_: bool, _: u64| {
+            *called.borrow_mut() = true;
+            Ok(1)
+        };
+        let c = TcConfig { enable_local: false, enable_shared: true, filter_netns: true, ..base() };
+        assert_eq!(prepare_tc(&c, &netns, &ok_lpm).unwrap_err().kind, TcErrorKind::Invalid);
+        assert!(!*called.borrow());
+    }
+
+    /// tc.go:281: `config.netnsCookie` is what prepareTCNetnsFilter returned, given
+    /// `(config.FilterNetns, config.NetnsCookie)`; with the filter off it is 0.
+    #[test]
+    fn prepared_tc_carries_the_netns_cookie() {
+        let c = TcConfig { filter_netns: true, netns_cookie: 77, ..base() };
+        let netns = |enabled: bool, cookie: u64| {
+            crate::prepare::prepare_tc_netns_filter(enabled, cookie, || Ok(()), || panic!("listener cookie is used"))
+        };
+        assert_eq!(prepare_tc(&c, &netns, &ok_lpm).unwrap().netns_cookie, 77);
+        let c = TcConfig { filter_netns: true, ..base() };
+        let netns = |enabled: bool, cookie: u64| {
+            crate::prepare::prepare_tc_netns_filter(enabled, cookie, || Ok(()), || Ok(0x1234))
+        };
+        assert_eq!(prepare_tc(&c, &netns, &ok_lpm).unwrap().netns_cookie, 0x1234);
+        let off = |enabled: bool, cookie: u64| {
+            crate::prepare::prepare_tc_netns_filter(enabled, cookie, || panic!("not probed"), || panic!("not read"))
+        };
+        assert_eq!(prepare_tc(&TcConfig { netns_cookie: 77, ..base() }, &off, &ok_lpm).unwrap().netns_cookie, 0);
+    }
+
     /// The smallest config prepareTC accepts: TCP over IPv4 on the local path, port 7895.
     fn base() -> TcConfig {
         TcConfig {
@@ -171,7 +248,7 @@ mod tests {
     /// tc.go:247-261, in order; each message verbatim.
     #[test]
     fn config_checks_in_upstream_order() {
-        let e = |c: &TcConfig| prepare_tc(c, &ok_lpm).unwrap_err();
+        let e = |c: &TcConfig| prepare_tc(c, &no_netns, &ok_lpm).unwrap_err();
         let c = TcConfig { delivery_interface: TC_DELIVERY_PEER | 3, listener_port: 0, ..base() };
         assert_eq!(e(&c).message, "invalid TC delivery interface index");
         assert_eq!(e(&c).kind, TcErrorKind::Invalid);
@@ -182,26 +259,29 @@ mod tests {
             TcPathConfig { enable_local_ipv6: true, enable_udp: true, ..Default::default() },
             TcPathConfig { enable_shared_ipv6: true, enable_udp: true, ..Default::default() },
         ] {
-            assert!(prepare_tc(&TcConfig { path: fam, ..base() }, &ok_lpm).is_ok());
+            assert!(prepare_tc(&TcConfig { path: fam, ..base() }, &no_netns, &ok_lpm).is_ok());
         }
         let c = TcConfig { path: TcPathConfig { enable_ipv4: true, ..Default::default() }, ..base() };
         assert_eq!(e(&c).message, "TC eBPF backend has no enabled protocol");
         let c = TcConfig { enable_local: false, ..base() };
         assert_eq!(e(&c).message, "TC eBPF backend has no enabled data path");
-        assert!(prepare_tc(&TcConfig { enable_local: false, enable_shared: true, ..base() }, &ok_lpm).is_ok());
+        assert!(
+            prepare_tc(&TcConfig { enable_local: false, enable_shared: true, ..base() }, &no_netns, &ok_lpm).is_ok()
+        );
     }
 
     /// tc.go:262-269: routing mark and assignment capacity defaults and the capacity limit.
     #[test]
     fn defaults_and_capacity_limit() {
-        let p = prepare_tc(&base(), &ok_lpm).unwrap();
+        let p = prepare_tc(&base(), &no_netns, &ok_lpm).unwrap();
         assert_eq!((p.routing_mark, p.assignment_capacity), (DEFAULT_TC_ROUTING_MARK, TC_ASSIGNMENT_CAPACITY));
         assert_eq!(p.control.routing_mark, 1 << 29);
-        let p = prepare_tc(&TcConfig { routing_mark: 7, assignment_capacity: 8192, ..base() }, &ok_lpm).unwrap();
+        let p =
+            prepare_tc(&TcConfig { routing_mark: 7, assignment_capacity: 8192, ..base() }, &no_netns, &ok_lpm).unwrap();
         assert_eq!((p.routing_mark, p.assignment_capacity, p.control.routing_mark), (7, 8192, 7));
-        let p = prepare_tc(&TcConfig { assignment_capacity: 1 << 20, ..base() }, &ok_lpm).unwrap();
+        let p = prepare_tc(&TcConfig { assignment_capacity: 1 << 20, ..base() }, &no_netns, &ok_lpm).unwrap();
         assert_eq!(p.assignment_capacity, 1 << 20);
-        let e = prepare_tc(&TcConfig { assignment_capacity: (1 << 20) + 1, ..base() }, &ok_lpm).unwrap_err();
+        let e = prepare_tc(&TcConfig { assignment_capacity: (1 << 20) + 1, ..base() }, &no_netns, &ok_lpm).unwrap_err();
         assert_eq!(e.message, "invalid TC eBPF assignment map capacity: 1048577");
     }
 
@@ -209,7 +289,10 @@ mod tests {
     #[test]
     fn initial_generation_takes_only_the_zero_rule() {
         let g = |n: u32| {
-            prepare_tc(&TcConfig { network_generation: n, ..base() }, &ok_lpm).unwrap().control.network_generation
+            prepare_tc(&TcConfig { network_generation: n, ..base() }, &no_netns, &ok_lpm)
+                .unwrap()
+                .control
+                .network_generation
         };
         assert_eq!(g(0), 1);
         assert_eq!(g(9), 9);
@@ -235,14 +318,17 @@ mod tests {
             bypass_marks: vec![MarkMatch { mark: 1, mask: 1 }],
             ..base()
         };
-        assert_eq!(prepare_tc(&c, &ok_lpm).unwrap_err().message, "TC eBPF bypass marks require the local data plane");
+        assert_eq!(
+            prepare_tc(&c, &no_netns, &ok_lpm).unwrap_err().message,
+            "TC eBPF bypass marks require the local data plane"
+        );
         let c = TcConfig { enable_local: false, enable_shared: true, filter_netns: true, ..base() };
         assert_eq!(
-            prepare_tc(&c, &ok_lpm).unwrap_err().message,
+            prepare_tc(&c, &no_netns, &ok_lpm).unwrap_err().message,
             "TC eBPF network namespace filtering requires the local data plane"
         );
         let c = TcConfig { bypass_marks: vec![MarkMatch { mark: 2, mask: 1 }], ..base() };
-        assert_eq!(prepare_tc(&c, &ok_lpm).unwrap_err().kind, TcErrorKind::Invalid);
+        assert_eq!(prepare_tc(&c, &no_netns, &ok_lpm).unwrap_err().kind, TcErrorKind::Invalid);
     }
 
     #[test]
@@ -255,10 +341,10 @@ mod tests {
             seen.borrow_mut().push((s.to_string(), n));
             Ok(())
         };
-        prepare_tc(&c, &check).unwrap();
+        prepare_tc(&c, &no_netns, &check).unwrap();
         assert_eq!(*seen.borrow(), vec![("TC eBPF UID and source CIDR".to_string(), 2)]);
         let refuse = |_: &str, _: usize| Err("refusing".to_string());
-        let e = prepare_tc(&c, &refuse).unwrap_err();
+        let e = prepare_tc(&c, &no_netns, &refuse).unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::LpmRefused, "refusing"));
     }
 
@@ -274,7 +360,7 @@ mod tests {
             ..Default::default()
         };
         c.policy.local_initial_bypass.ipv4.push(Prefix::must("192.168.0.0/16"));
-        let p = prepare_tc(&c, &ok_lpm).unwrap();
+        let p = prepare_tc(&c, &no_netns, &ok_lpm).unwrap();
         assert_eq!(p.bypass_marks.len(), 1);
         assert_eq!(p.control.enabled, 0);
         assert_eq!(p.control.network_generation, 1);
