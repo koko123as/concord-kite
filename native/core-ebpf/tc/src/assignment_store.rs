@@ -1,0 +1,405 @@
+//! The TC assignment store: the kernel assignment map, its UDP listener mirror and claim map, and
+//! the user-space state that reads them (B1b b.1, second part).
+//!
+//! sing-ebpf @c897f17 `internal/core/tc_assignment.go`:
+//! - `ErrTCAssignmentNotFound` / `ErrTCAssignmentStale` (20-25) → [`AssignmentError`];
+//! - `tcAssignmentStore` (135-149) and `tcReleasedAssignment` (151-158) → [`TcAssignmentStore`],
+//!   [`ReleasedAssignment`];
+//! - `TCBackend.LookupAssignment` (186) and `lookupUnsettledAssignment` (233) →
+//!   [`TcAssignmentStore::lookup_assignment`];
+//! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`].
+//!
+//! Decision: the store owns what `TCBackend` guards for these calls — `b.access` with `b.runtime`
+//! (`None` once closed) and `b.control.NetworkGeneration` — in one `RwLock`, so a lookup reads the
+//! generation under the same read lock upstream holds. Reference: tc_assignment.go:191-216.
+//! Reason: the backend object (`TCBackend`) is not assembled yet (b.2); the backend keeps the
+//! store's generation in step through [`TcAssignmentStore::set_network_generation`] when it writes
+//! `tc_control`, under its own write path, as upstream mutates `b.control` under `b.access`.
+//!
+//! The map I/O is behind [`ElemMap`] so every branch is testable without a kernel; production uses
+//! [`crate::sys::TypedMap`] over raw bpf(2) (`lookupMap`, `updateMapWithFlags`, `deleteMap`,
+//! `consumeMapElement`).
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use core_ebpf_abi::tc::{
+    TcAssignKey, TcAssignValue, TcAssignmentClaim, ASSIGNMENT_CLAIM_PUBLISH, ASSIGNMENT_CLAIM_RETIRE,
+    ASSIGNMENT_RELEASED,
+};
+use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno};
+
+use crate::assignment::{make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR};
+use crate::release_queue::{ReleaseQueue, Released};
+
+/// abi.go `ProtocolTCP` / `ProtocolUDP`
+pub const PROTOCOL_TCP: u8 = 6;
+pub const PROTOCOL_UDP: u8 = 17;
+
+/// bpf(2) update flags (`bpfNoExist`, cilium `UpdateExist`).
+pub const BPF_NOEXIST: u64 = 1;
+pub const BPF_EXIST: u64 = 2;
+
+/// tc_assignment.go:69 `tcReleasedAssignmentGrace`
+pub const RELEASED_ASSIGNMENT_GRACE: Duration = Duration::from_secs(2);
+/// tc_assignment.go:74 `tcAssignmentPublishChecks`
+pub const ASSIGNMENT_PUBLISH_CHECKS: u32 = 10;
+/// tc_assignment.go:75 `tcAssignmentPublishInterval`
+pub const ASSIGNMENT_PUBLISH_INTERVAL: Duration = Duration::from_micros(20);
+
+const ENOENT: Errno = Errno(libc::ENOENT);
+
+/// One BPF map as the store uses it, by key and value type.
+pub trait ElemMap<K, V>: Send + Sync {
+    /// `lookupMap`
+    fn lookup(&self, key: &K) -> Result<V, Errno>;
+    /// `updateMapWithFlags`
+    fn update(&self, key: &K, value: &V, flags: u64) -> Result<(), Errno>;
+    /// `deleteMap`
+    fn delete(&self, key: &K) -> Result<(), Errno>;
+    /// One element command (`BPF_MAP_LOOKUP_ELEM` or `BPF_MAP_LOOKUP_AND_DELETE_ELEM`): the
+    /// operation `consumeMapElementWith` runs.
+    fn command(&self, command: u32, key: &K, value: &mut V) -> Result<(), Errno>;
+}
+
+impl<K, V, M: ElemMap<K, V> + ?Sized> ElemMap<K, V> for Arc<M> {
+    fn lookup(&self, key: &K) -> Result<V, Errno> {
+        (**self).lookup(key)
+    }
+    fn update(&self, key: &K, value: &V, flags: u64) -> Result<(), Errno> {
+        (**self).update(key, value, flags)
+    }
+    fn delete(&self, key: &K) -> Result<(), Errno> {
+        (**self).delete(key)
+    }
+    fn command(&self, command: u32, key: &K, value: &mut V) -> Result<(), Errno> {
+        (**self).command(command, key, value)
+    }
+}
+
+pub type AssignMap = Box<dyn ElemMap<TcAssignKey, TcAssignValue>>;
+pub type ClaimMap = Box<dyn ElemMap<TcAssignKey, TcAssignmentClaim>>;
+
+/// map.go::consumeMapElement over an [`ElemMap`].
+pub fn consume_element<K, V>(
+    support: &CommandSupport,
+    map: &dyn ElemMap<K, V>,
+    key: &K,
+    value: &mut V,
+) -> Result<bool, Errno> {
+    consume_map_element_with(support, |command| map.command(command, key, value))
+}
+
+/// The maps of a loaded TC object the assignment paths read (`b.runtime.maps`).
+pub struct AssignmentMaps {
+    /// `tc_assignment` (`flowStore.assignment.mapFD`)
+    pub assignment: AssignMap,
+    /// `tc_udp_lookup` (`flowStore.assignment.udpLookupFD`): the listener mirror, keyed with
+    /// interface index 0.
+    pub udp_lookup: AssignMap,
+    /// `tc_assignment_claim`; `None` when the object has none (`b.runtime.maps[...] == nil`).
+    pub claim: Option<ClaimMap>,
+}
+
+/// `b.runtime` plus `b.control.NetworkGeneration`.
+struct Runtime {
+    maps: AssignmentMaps,
+    network_generation: u32,
+}
+
+/// The errors of the assignment calls, as upstream distinguishes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignmentError {
+    /// `makeTCAssignKey`: "invalid TC eBPF assignment tuple"
+    Invalid(String),
+    /// `errBackendClosed` (EBADF)
+    Closed,
+    /// `ErrTCAssignmentNotFound` wrapping the kernel errno (ENOENT)
+    NotFound(Errno),
+    /// `ErrTCAssignmentStale` wrapping ENOENT: found, but of another network incarnation
+    Stale,
+    /// "TC assignment claim map is unavailable"
+    ClaimUnavailable,
+    /// Any other kernel errno, unwrapped
+    Kernel(Errno),
+}
+
+impl AssignmentError {
+    /// `errors.Is(err, unix.ENOENT)` and the like: the errno the error carries.
+    pub fn errno(&self) -> Option<Errno> {
+        match self {
+            Self::NotFound(e) | Self::Kernel(e) => Some(*e),
+            Self::Stale => Some(ENOENT),
+            Self::Closed => Some(Errno(libc::EBADF)),
+            Self::Invalid(_) | Self::ClaimUnavailable => None,
+        }
+    }
+}
+
+/// Go's `syscall.Errno.Error()` text: the C library string with a lower-case first letter and no
+/// "(os error N)" suffix. (推断: Go's table and glibc/bionic agree for the errnos seen here.)
+pub fn errno_text(e: Errno) -> String {
+    let text = std::io::Error::from_raw_os_error(e.0).to_string();
+    let text = match text.find(" (os error") {
+        Some(i) => &text[..i],
+        None => &text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+impl fmt::Display for AssignmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(m) => f.write_str(m),
+            Self::Closed => f.write_str(&errno_text(Errno(libc::EBADF))),
+            Self::NotFound(e) => write!(f, "TC eBPF assignment not found: {}", errno_text(*e)),
+            Self::Stale => write!(f, "TC eBPF assignment is stale: {}", errno_text(ENOENT)),
+            Self::ClaimUnavailable => f.write_str("TC assignment claim map is unavailable"),
+            Self::Kernel(e) => f.write_str(&errno_text(*e)),
+        }
+    }
+}
+
+impl std::error::Error for AssignmentError {}
+
+/// tc_assignment.go:151 `tcReleasedAssignment`: an incarnation its session released.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleasedAssignment {
+    pub key: TcAssignKey,
+    pub generation: u64,
+    pub released_ns: u64,
+}
+
+impl Released for ReleasedAssignment {
+    fn released_at(&self) -> u64 {
+        self.released_ns
+    }
+}
+
+/// cgroup_socket.go:490 `monotonicNowNS`: CLOCK_MONOTONIC (the clock of `bpf_ktime_get_ns`), 0 on
+/// error.
+pub fn monotonic_now_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `now` is a valid timespec for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return 0;
+    }
+    (now.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(now.tv_nsec as u64)
+}
+
+/// tc_assignment.go:65 `TCAssignment.hasMirror`
+pub fn has_mirror(value: &TcAssignValue, protocol: u8) -> bool {
+    protocol == PROTOCOL_UDP && value.path & PATH_NO_MIRROR == 0
+}
+
+/// tc_assignment.go:135 `tcAssignmentStore` with the parts of `TCBackend` its calls guard.
+pub struct TcAssignmentStore {
+    /// `b.access` over `b.runtime` and `b.control.NetworkGeneration`
+    access: RwLock<Option<Runtime>>,
+    /// `capacity`: the assignment map's max entries (the release queue's limit)
+    capacity: u32,
+    /// `consumeMode`
+    consume: CommandSupport,
+    /// `removeAccess`: held while a record is out of its map to be checked
+    remove_access: Mutex<()>,
+    /// `releaseAccess` + the embedded `tcReleaseQueue`
+    release: Mutex<ReleaseQueue<ReleasedAssignment>>,
+    /// `monotonicNowNS`, injected for tests
+    clock: fn() -> u64,
+}
+
+impl TcAssignmentStore {
+    pub fn new(maps: AssignmentMaps, capacity: u32, network_generation: u32) -> Self {
+        Self::with_clock(maps, capacity, network_generation, monotonic_now_ns)
+    }
+
+    pub fn with_clock(maps: AssignmentMaps, capacity: u32, network_generation: u32, clock: fn() -> u64) -> Self {
+        Self {
+            access: RwLock::new(Some(Runtime { maps, network_generation })),
+            capacity,
+            consume: CommandSupport::new(),
+            remove_access: Mutex::new(()),
+            release: Mutex::new(ReleaseQueue::new()),
+            clock,
+        }
+    }
+
+    /// `consumeMode` (its selection is `tcp_assignment_consume` in the diagnostics).
+    pub fn consume_support(&self) -> &CommandSupport {
+        &self.consume
+    }
+
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// `b.control.NetworkGeneration = generation` under `b.access`.
+    pub fn set_network_generation(&self, generation: u32) {
+        if let Some(rt) = self.access.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            rt.network_generation = generation;
+        }
+    }
+
+    /// `b.runtime = nil` under `b.access`: every later call answers [`AssignmentError::Closed`].
+    pub fn close(&self) {
+        *self.access.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn released_pending(&self) -> usize {
+        self.release.lock().unwrap_or_else(|e| e.into_inner()).pending()
+    }
+
+    /// tc_assignment.go:186 `TCBackend.LookupAssignment`: `remove` atomically consumes a TCP
+    /// record (a kernel without LOOKUP_AND_DELETE keeps it for maintenance); a removing lookup of
+    /// another protocol deletes the record and, for UDP with a mirror, the listener mirror after
+    /// the generation check. A released record of the current incarnation is still found.
+    pub fn lookup_assignment(
+        &self,
+        protocol: u8,
+        source: SocketAddr,
+        destination: SocketAddr,
+        interface_index: u32,
+        remove: bool,
+    ) -> Result<TcAssignValue, AssignmentError> {
+        let key =
+            make_tc_assign_key(protocol, source, destination, interface_index).map_err(AssignmentError::Invalid)?;
+        let guard = self.access.read().unwrap_or_else(|e| e.into_inner());
+        let rt = guard.as_ref().ok_or(AssignmentError::Closed)?;
+        let mut assignment = TcAssignValue::default();
+        let result = if remove && protocol == PROTOCOL_TCP {
+            consume_element(&self.consume, rt.maps.assignment.as_ref(), &key, &mut assignment).map(|_| ())
+        } else {
+            match rt.maps.assignment.lookup(&key) {
+                Ok(v) => {
+                    assignment = v;
+                    Ok(())
+                }
+                Err(e) if e == ENOENT => self.lookup_unsettled(rt, &key, &mut assignment),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = result {
+            if e == ENOENT {
+                return Err(AssignmentError::NotFound(e));
+            }
+            return Err(AssignmentError::Kernel(e));
+        }
+        // A released record still describes datagrams delivered before its close.
+        assignment.network_generation &= NETWORK_GENERATION_MASK;
+        if assignment.network_generation != rt.network_generation {
+            return Err(AssignmentError::Stale);
+        }
+        if remove && protocol != PROTOCOL_TCP {
+            let _ = rt.maps.assignment.delete(&key);
+            if has_mirror(&assignment, protocol) {
+                let mut lookup_key = key;
+                lookup_key.interface_index = 0;
+                let _ = rt.maps.udp_lookup.delete(&lookup_key);
+            }
+        }
+        assignment.path &= !PATH_NO_MIRROR;
+        Ok(assignment)
+    }
+
+    /// tc_assignment.go:233 `lookupUnsettledAssignment`: waits for a removal in progress, then
+    /// looks again while a publisher holds the claim (at most [`ASSIGNMENT_PUBLISH_CHECKS`] times,
+    /// [`ASSIGNMENT_PUBLISH_INTERVAL`] apart). The claim is read first: once it is gone, the record
+    /// is final.
+    fn lookup_unsettled(&self, rt: &Runtime, key: &TcAssignKey, assignment: &mut TcAssignValue) -> Result<(), Errno> {
+        drop(self.remove_access.lock().unwrap_or_else(|e| e.into_inner()));
+        for _ in 0..ASSIGNMENT_PUBLISH_CHECKS {
+            let publishing = rt
+                .maps
+                .claim
+                .as_ref()
+                .is_some_and(|claims| claims.lookup(key).is_ok_and(|c| c.state == ASSIGNMENT_CLAIM_PUBLISH));
+            let result = rt.maps.assignment.lookup(key).map(|v| *assignment = v);
+            if !publishing || result != Err(ENOENT) {
+                return result;
+            }
+            std::thread::sleep(ASSIGNMENT_PUBLISH_INTERVAL);
+        }
+        Err(ENOENT)
+    }
+
+    /// tc_assignment.go:261 `TCBackend.RemoveAssignmentIfMatch`: marks the record released when it
+    /// is still `expected`'s incarnation, fenced by a retirement claim between the first lookup and
+    /// the release, and queues it for maintenance. `Ok(false)` for a missing, changed or claimed
+    /// record.
+    pub fn remove_assignment_if_match(
+        &self,
+        protocol: u8,
+        source: SocketAddr,
+        destination: SocketAddr,
+        interface_index: u32,
+        expected: TcAssignValue,
+    ) -> Result<bool, AssignmentError> {
+        let key =
+            make_tc_assign_key(protocol, source, destination, interface_index).map_err(AssignmentError::Invalid)?;
+        let guard = self.access.read().unwrap_or_else(|e| e.into_inner());
+        let rt = guard.as_ref().ok_or(AssignmentError::Closed)?;
+        let current = match rt.maps.assignment.lookup(&key) {
+            Ok(v) => v,
+            Err(e) if e == ENOENT => return Ok(false),
+            Err(e) => return Err(AssignmentError::Kernel(e)),
+        };
+        if !same_tc_assignment(current, expected) {
+            return Ok(false);
+        }
+        let claims = rt.maps.claim.as_ref().ok_or(AssignmentError::ClaimUnavailable)?;
+        let claim = TcAssignmentClaim {
+            socket_cookie: current.socket_cookie,
+            generation: current.generation,
+            state: ASSIGNMENT_CLAIM_RETIRE,
+            reserved: 0,
+        };
+        match claims.update(&key, &claim, BPF_NOEXIST) {
+            Ok(()) => {}
+            Err(e) if e.0 == libc::EEXIST => return Ok(false),
+            Err(e) => return Err(AssignmentError::Kernel(e)),
+        }
+        // `defer deleteMap(claimMap.FD(), &key)`
+        let result = self.release_fenced(rt, &key, expected);
+        let _ = claims.delete(&key);
+        result
+    }
+
+    /// tc_assignment.go:293-315, under the retirement claim.
+    fn release_fenced(
+        &self,
+        rt: &Runtime,
+        key: &TcAssignKey,
+        expected: TcAssignValue,
+    ) -> Result<bool, AssignmentError> {
+        let mut fenced = match rt.maps.assignment.lookup(key) {
+            Ok(v) => v,
+            Err(e) if e == ENOENT => return Ok(false),
+            Err(e) => return Err(AssignmentError::Kernel(e)),
+        };
+        if !same_tc_assignment(fenced, expected) {
+            return Ok(false);
+        }
+        fenced.network_generation |= ASSIGNMENT_RELEASED;
+        fenced.last_seen_ns = (self.clock)();
+        match rt.maps.assignment.update(key, &fenced, BPF_EXIST) {
+            Ok(()) => {}
+            Err(e) if e == ENOENT => return Ok(false),
+            Err(e) => return Err(AssignmentError::Kernel(e)),
+        }
+        self.release.lock().unwrap_or_else(|e| e.into_inner()).queue(
+            ReleasedAssignment { key: *key, generation: fenced.generation, released_ns: fenced.last_seen_ns },
+            self.capacity,
+        );
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[path = "assignment_store_tests.rs"]
+mod tests;

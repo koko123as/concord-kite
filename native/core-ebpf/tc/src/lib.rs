@@ -8,6 +8,8 @@
 //! runtime's, re-expressed in Rust rather than translated line by line.
 //!
 //! - [`assignment`]: the assignment map's key, record identity and reclaim rule (b.1, first part).
+//! - [`assignment_store`]: the assignment store and its lookup / conditional release
+//!   (`LookupAssignment`, `RemoveAssignmentIfMatch`); [`release_queue`] is the released-record queue.
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
@@ -28,6 +30,7 @@
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 
 pub mod assignment;
+pub mod assignment_store;
 pub mod attach;
 pub mod config;
 pub mod control;
@@ -39,6 +42,7 @@ pub mod monitor;
 pub mod netlink;
 pub mod policy;
 pub mod policy_update;
+pub mod release_queue;
 pub mod rtnl_monitor;
 pub mod sys;
 pub mod target;

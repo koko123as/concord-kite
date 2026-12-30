@@ -87,7 +87,11 @@ fn route_message_is_update(ty: u16, payload: &[u8]) -> bool {
         return true;
     }
     if payload.len() < RTMSG_LEN {
-        // syscall.ParseNetlinkRouteAttr fails on a short message
+        // Decision (review N4): keep `true`. Reference: sing-tun monitor_linux.go route branch —
+        // Go slices `m.Data[SizeofRtMsg:]` past the end and panics (the whole process) on such a
+        // payload with dst_len != 0, and may read stale bytes from the slice's capacity for
+        // dst_len. Reason: a panic cannot be ported meaningfully; only malformed kernel input gets
+        // here, and treating it as a network update errs on re-checking.
         return true;
     }
     let (mut has_interface, mut has_next_hop) = (false, false);
@@ -179,8 +183,15 @@ pub trait NetworkUpdates: Send + Sync {
     fn unregister(&self, id: CallbackId);
 }
 
-/// What a monitor thread logs (`logger.Error` / `logger.Debug`).
-pub type MonitorLog = Arc<dyn Fn(&str) + Send + Sync>;
+/// The level of a monitor log line (`logger.Error` / `logger.Debug`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorLevel {
+    Debug,
+    Error,
+}
+
+/// What a monitor thread logs, with upstream's level.
+pub type MonitorLog = Arc<dyn Fn(MonitorLevel, &str) + Send + Sync>;
 
 /// monitor_linux.go `networkUpdateMonitor`.
 pub struct NetworkUpdateMonitor {
@@ -306,7 +317,11 @@ impl NetworkUpdateMonitor {
         }
         if self.android {
             if let Err(e) = setsockopt_int(&fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
-                (self.log)(&format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)));
+                // monitor_linux.go:93: `logger.Debug` (devices that refuse the TC group are normal)
+                (self.log)(
+                    MonitorLevel::Debug,
+                    &format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)),
+                );
             }
         }
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
@@ -391,7 +406,7 @@ fn read_loop(fd: OwnedFd, closed: Arc<AtomicBool>, log: MonitorLog, filter: bool
             Some(libc::ENOBUFS) | None => {}
             Some(e) => {
                 if !closed.load(Ordering::Acquire) {
-                    log(&format!("read netlink socket: {}", std::io::Error::from_raw_os_error(e)));
+                    log(MonitorLevel::Error, &format!("read netlink socket: {}", std::io::Error::from_raw_os_error(e)));
                 }
                 return;
             }
@@ -579,7 +594,7 @@ impl DefaultInterfaceMonitor {
                 }
             }
             Err(e) => {
-                (self.log)(&format!("check interface: {e}"));
+                (self.log)(MonitorLevel::Error, &format!("check interface: {e}"));
                 self.delay_check_update();
             }
             Ok(Some(new)) => {
