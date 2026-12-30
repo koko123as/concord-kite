@@ -2,7 +2,7 @@
 //!
 //! The Go harness steps the loop goroutine one round at a time through channels and a fake timer
 //! that records every arm and disarm. Here the loop runs synchronously over a scripted
-//! [`LoopSource`]: each step triggers one round (a notification, a policy wake, a drift tick, or a
+//! [`LoopSource`]: each step triggers one round (a notification, a drift tick, or a
 //! timer fire, which like the Go `fire` is only legal while the timer is armed) and fixes the
 //! outcome its update reports; an update may also queue a further trigger while it runs. The fake
 //! timer records the same actions, drops a queued fire on arm/disarm as the real one does, and
@@ -21,7 +21,6 @@ const UNRECOVERABLE: ComponentOutcome = ComponentOutcome::Unrecoverable;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
     Notify,
-    Policy,
     Fire,
     Drift,
 }
@@ -65,7 +64,6 @@ impl State {
     fn enact(&mut self, trigger: Trigger) {
         match trigger {
             Trigger::Notify => self.queued_events.push_back(Wake::Update),
-            Trigger::Policy => self.queued_events.push_back(Wake::Policy),
             Trigger::Drift => self.queued_events.push_back(Wake::DriftCheck),
             Trigger::Fire => {
                 assert!(self.armed, "the retry timer is not armed; a fire here would be dropped");
@@ -149,7 +147,7 @@ impl Run {
     }
 }
 
-fn run_with(steps: Vec<Step>, health: bool, policy: bool, now: Option<Instant>) -> Run {
+fn run_with(steps: Vec<Step>, health: bool, now: Option<Instant>) -> Run {
     let state = Rc::new(RefCell::new(State { script: steps.into(), now, ..Default::default() }));
     let mut source = Source(state.clone());
     let mut timer = Timer(state.clone());
@@ -172,21 +170,14 @@ fn run_with(steps: Vec<Step>, health: bool, policy: bool, now: Option<Instant>) 
         s.health_checks += 1;
         s.healthy
     };
-    let s3 = state.clone();
-    let mut policy_update = move || {
-        let mut s = s3.borrow_mut();
-        s.ran += 1;
-        s.outcome.bypass_rule_set
-    };
     let mut schedule = Vec::new();
     let mut on_schedule = |d: Option<Instant>| schedule.push(d);
-    run_tc_interface_update_loop_with_policy(
+    run_tc_interface_update_loop_with_health(
         &mut source,
         &mut timer,
         LoopHooks {
             health_check: if health { Some(&mut health_check) } else { None },
             update: &mut update,
-            policy_update: if policy { Some(&mut policy_update) } else { None },
             on_schedule_change: Some(&mut on_schedule),
         },
     );
@@ -194,7 +185,7 @@ fn run_with(steps: Vec<Step>, health: bool, policy: bool, now: Option<Instant>) 
 }
 
 fn run(steps: Vec<Step>) -> Run {
-    run_with(steps, false, false, None)
+    run_with(steps, false, None)
 }
 
 fn delays(r: &Run) -> Vec<Duration> {
@@ -396,7 +387,6 @@ fn test_retry_loop_reports_next_retry_time() {
     let r = run_with(
         vec![step(Trigger::Notify, general(RECOVERABLE)), step(Trigger::Fire, TcUpdateOutcome::all(SETTLED))],
         false,
-        false,
         Some(now),
     );
     assert_eq!(r.schedule, vec![Some(now + TC_RETRY_INITIAL_DELAY), None], "armed deadline, then the zero time");
@@ -421,7 +411,6 @@ fn test_retry_loop_healthy_watchdog_skips_full_reconcile() {
             Step { healthy: false, ..step(Trigger::Drift, TcUpdateOutcome::all(SETTLED)) },
         ],
         true,
-        false,
         None,
     );
     assert_eq!(r.state.borrow().health_checks, 2);
@@ -436,38 +425,15 @@ fn test_retry_loop_without_health_check_waits_for_event() {
     assert_eq!(run(vec![step(Trigger::Notify, TcUpdateOutcome::all(SETTLED))]).ran(), 1);
 }
 
-// runTCInterfaceUpdateLoopWithPolicy: a policy wake runs only the bypass_rule_set refresh; the
-// other components report Unknown and keep their pending retries.
+// Q-I (docs/open-questions.md): the pinned interface_retry.go (beta.6-reF1nd.1) has no policy
+// channel; a rule-set refresh that fails is handed to this loop as an ordinary notification
+// (inbound_policy.go:155-158 `needsRetry = true; notifyTCInterfaceUpdate()`), and that round runs
+// the full update (interface_retry.go:269), whose bypass_rule_set outcome arms the retry.
 #[test]
-fn policy_wake_runs_only_the_rule_set_refresh() {
-    let now = Instant::now();
-    let mut scheduler = TcRetryScheduler::new();
-    assert_eq!(
-        scheduler.round(now, false, shared(RECOVERABLE)),
-        Some(ScheduleChange::Arm { delay: secs(2), deadline: now + secs(2) })
-    );
-    let policy_round = TcUpdateOutcome { bypass_rule_set: RECOVERABLE, ..TcUpdateOutcome::all(UNKNOWN) };
-    assert_eq!(
-        scheduler.round(now + secs(1), false, policy_round),
-        Some(ScheduleChange::Arm { delay: secs(1), deadline: now + secs(2) }),
-        "the earlier shared deadline still wins"
-    );
-    assert_eq!(scheduler.delay(RetryComponent::SharedRewrite), secs(2));
-    assert_eq!(scheduler.delay(RetryComponent::BypassRuleSet), secs(2));
-    assert_eq!(RetryComponent::BypassRuleSet.to_string(), "bypass_rule_set");
-
-    // through the loop: a policy wake calls the policy hook (its bypass_rule_set outcome arms),
-    // a notification the full update
+fn rule_set_refresh_failure_runs_a_full_update_round() {
     let failing = TcUpdateOutcome { bypass_rule_set: RECOVERABLE, ..TcUpdateOutcome::all(SETTLED) };
-    let r = run_with(
-        vec![step(Trigger::Policy, failing), step(Trigger::Notify, TcUpdateOutcome::all(SETTLED))],
-        false,
-        true,
-        None,
-    );
-    assert_eq!(r.ran(), 2);
+    let r = run(vec![step(Trigger::Notify, failing), step(Trigger::Fire, TcUpdateOutcome::all(SETTLED))]);
+    assert_eq!(r.ran(), 2, "both the notification and the timer ran the full update");
     assert_eq!(r.round_actions(), vec![(1, Action::Armed(secs(2))), (2, Action::Disarmed)]);
-    // without a policy hook a policy wake runs the full update
-    let r = run(vec![step(Trigger::Policy, TcUpdateOutcome::all(SETTLED))]);
-    assert_eq!(r.ran(), 1);
+    assert_eq!(RetryComponent::BypassRuleSet.to_string(), "bypass_rule_set");
 }

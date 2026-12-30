@@ -258,7 +258,21 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
 - Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
   （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
-  规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除，**未实现**（队列另项）。
+  规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除。
+  **已实现（策略唤醒轮部分）**：复核钉住版（确认）——`inbound_policy.go`:135-161 仍有 `policyWake`，但由独立的
+  `bypassRuleSetWorker` 消费，跑 `refreshDirtyRuleSets`；失败时 `needsRetry = true` 并 `notifyTCInterfaceUpdate()`；
+  `interface_retry.go`:219-340 的循环每轮都跑完整 `update`。Rust 对应改动：`runtime-core::retry`
+  去掉 `Wake::Policy` / `LoopHooks::policy_update`，函数改名 `run_tc_interface_update_loop_with_health`；
+  `tc::interfaces::LoopChannel` 去掉 `notify_policy`；`tc::monitor` 去掉策略轮与 `{Unknown,Unknown,policy}` 记录，新增
+  `refresh_dirty_rule_sets` / `RuleSetRetry::refresh_dirty`（不 Settled 就 notify_update）；ext `interfaces.rs` 的
+  `ebpf-policy-wake` 线程改为自己跑刷新，规则集用 `Arc<Mutex<_>>`（= `bypassRuleSetAccess`）与循环共用，
+  `policyWarnings` 限流器两边共用。单测见 MIGRATION.md「Q-I」节。
+  **待对齐（登记，未改）**：Rust `config::policy_update::PolicyUpdater` 仍是 8fcc403 的 `reconcilePolicyLocked`
+  （合并 4 轮、确定性编译错误按 Settled 不重试、告警文案 `compile eBPF dynamic policy:` / `update eBPF policy:`）；
+  钉住版是按 scope 的 `refreshRuleSetsLocked`，任何错误都 `needsRetry` 并告警 `refresh <scope>.bypass_rule_set: <err>`
+  （:155-157）、重试告警 `retry <scope>.bypass_rule_set: <err>`（:224）。整体换成钉住版属另一项移植（推断工作量大）。
+  provider 运行期消失（本项原问题）：钉住版规则集是 `adapter.RuleSet` 引用、构造时解析，运行期不会消失（确认），
+  Rust 现状按空集编译，随上面的 PolicyUpdater 对齐一起处理。
 - Q-J（默认路由 dump 畸形消息）— 决定：照 sagernet/netlink @b006b90：属性头 `Len < 4` 或 `> 剩余长度` → 整张表 EINVAL
   （`nl/nl_linux.go`:914-918 → `route_linux.go`:1117-1122）→ 走「check interface」+ 1 秒重查、保留旧接口；
   最后一个属性未按 4 对齐且越过消息尾（`b = b[alen:]` 越界）与 `RTA_OIF`/`RTA_TABLE` 值不足 4 字节时，Go 的 `Value[0:4]`

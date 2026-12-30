@@ -1,13 +1,17 @@
-//! The interface-update scheduler: netlink events, the drift health check, policy wakes and one
-//! retry timer backing off each component independently.
+//! The interface-update scheduler: netlink events, the drift health check and one retry timer
+//! backing off each component independently.
 //!
 //! Ported from reF1nd/sing-box @ 8fcc403 `protocol/ebpf/interface_retry.go`
 //! (`tcRetryInitialDelay`, `tcRetryMaximumDelay`, `tcDriftCheckInterval`,
 //! `tcSharedRewriteOutcome`, `tcRetryComponent`, `tcUpdateOutcome`, `tcRetryTimer`, `tcRetryState`,
-//! `runTCInterfaceUpdateLoop`, `runTCInterfaceUpdateLoopWithHealth`,
-//! `runTCInterfaceUpdateLoopWithPolicy`) and `interface_reconcile.go::nextTCRetryDelay`.
+//! `runTCInterfaceUpdateLoop`, `runTCInterfaceUpdateLoopWithHealth`) and
+//! `interface_reconcile.go::nextTCRetryDelay`; re-checked against NetProxy's pinned
+//! reF1nd/sing-box v1.15.0-beta.6-reF1nd.1 `interface_retry.go`, which has no
+//! `runTCInterfaceUpdateLoopWithPolicy` and no policy channel in the loop (Q-I,
+//! docs/open-questions.md): a rule-set change is refreshed by its own worker
+//! (`inbound_policy.go:135-161`), which only notifies this loop when the refresh fails.
 //!
-//! The Go loop's `select` over the update, policy, drift-ticker and retry-timer channels is a
+//! The Go loop's `select` over the update, drift-ticker and retry-timer channels is a
 //! [`LoopSource`] here, and its `*time.Timer` a [`RetryTimer`]; the owner (the B1b interface
 //! monitor) implements both over its runtime. The per-round bookkeeping is [`TcRetryScheduler`],
 //! pure and driven with explicit instants.
@@ -107,7 +111,7 @@ pub enum ScheduleChange {
     Disarm,
 }
 
-/// The per-round bookkeeping of runTCInterfaceUpdateLoopWithPolicy.
+/// The per-round bookkeeping of runTCInterfaceUpdateLoopWithHealth.
 #[derive(Debug, Clone, Default)]
 pub struct TcRetryScheduler {
     states: [RetryState; COMPONENT_COUNT],
@@ -181,10 +185,9 @@ pub trait RetryTimer {
 /// What woke one round of the loop (the Go `select` cases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
-    /// A netlink notification (`updates`).
+    /// A netlink notification (`updates`), including the rule-set worker's
+    /// `notifyTCInterfaceUpdate` after a failed refresh (inbound_policy.go:158).
     Update,
-    /// A policy wake (`policyUpdates`).
-    Policy,
     /// The drift health-check ticker; only delivered when the interval is positive.
     DriftCheck,
     /// The retry timer; only delivered while it is armed.
@@ -201,20 +204,19 @@ pub trait LoopSource {
     fn now(&self) -> Instant;
 }
 
-/// The callbacks of runTCInterfaceUpdateLoopWithPolicy.
+/// The callbacks of runTCInterfaceUpdateLoopWithHealth.
 pub struct LoopHooks<'a> {
     /// Two-stage watchdog: a drift tick whose health check passes skips the full reconcile.
     pub health_check: Option<&'a mut dyn FnMut() -> bool>,
     pub update: &'a mut dyn FnMut() -> TcUpdateOutcome,
-    /// The bypass_rule_set refresh a policy wake runs instead of a full update.
-    pub policy_update: Option<&'a mut dyn FnMut() -> ComponentOutcome>,
     /// Called with the armed deadline, or None when disarmed (Go's zero time).
     pub on_schedule_change: Option<&'a mut dyn FnMut(Option<Instant>)>,
 }
 
-/// interface_retry.go::runTCInterfaceUpdateLoopWithPolicy. Returns when the source is cancelled;
-/// the timer is disarmed on the way out.
-pub fn run_tc_interface_update_loop_with_policy(
+/// interface_retry.go:219-340 (beta.6-reF1nd.1) runTCInterfaceUpdateLoopWithHealth. Returns when
+/// the source is cancelled; the timer is disarmed on the way out. Every round that is not skipped by
+/// a healthy drift check runs the full `update` (interface_retry.go:269).
+pub fn run_tc_interface_update_loop_with_health(
     source: &mut dyn LoopSource,
     timer: &mut dyn RetryTimer,
     mut hooks: LoopHooks<'_>,
@@ -236,14 +238,7 @@ pub fn run_tc_interface_update_loop_with_policy(
             }
         }
         let now = source.now();
-        let outcome = match (wake, hooks.policy_update.as_mut()) {
-            (Wake::Policy, Some(policy)) => TcUpdateOutcome {
-                shared_rewrite: ComponentOutcome::Unknown,
-                general: ComponentOutcome::Unknown,
-                bypass_rule_set: policy(),
-            },
-            _ => (hooks.update)(),
-        };
+        let outcome = (hooks.update)();
         let Some(change) = scheduler.round(now, wake == Wake::Timer, outcome) else {
             continue;
         };
@@ -267,18 +262,14 @@ pub fn run_tc_interface_update_loop_with_policy(
     timer.disarm();
 }
 
-/// interface_retry.go::runTCInterfaceUpdateLoop (no health check, no policy wakes).
+/// interface_retry.go::runTCInterfaceUpdateLoop (no health check).
 pub fn run_tc_interface_update_loop<'a>(
     source: &mut dyn LoopSource,
     timer: &mut dyn RetryTimer,
     update: &'a mut dyn FnMut() -> TcUpdateOutcome,
     on_schedule_change: Option<&'a mut dyn FnMut(Option<Instant>)>,
 ) {
-    run_tc_interface_update_loop_with_policy(
-        source,
-        timer,
-        LoopHooks { health_check: None, update, policy_update: None, on_schedule_change },
-    )
+    run_tc_interface_update_loop_with_health(source, timer, LoopHooks { health_check: None, update, on_schedule_change })
 }
 
 #[cfg(test)]

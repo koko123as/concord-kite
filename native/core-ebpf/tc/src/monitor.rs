@@ -1,12 +1,19 @@
 //! The interface-monitor hooks: the retry loop the TC interface monitor runs and the bypass
 //! rule-set retry it carries.
 //!
-//! sing-box `protocol/ebpf/interface_retry.go::runTCInterfaceUpdateLoopWithPolicy` (ported as
+//! sing-box `protocol/ebpf/interface_retry.go::runTCInterfaceUpdateLoopWithHealth` (ported as
 //! `core-ebpf-runtime-core::retry`), `interface_reconcile.go::tcInterfaceHealthCheck` (line 96:
 //! `outcome.bypassRuleSet = i.retryBypassRuleSetIfNeededLocked()`) and
 //! `inbound_policy.go::{reconcilePolicyLocked, wakePolicyUpdateIfDirty}` (ported as
 //! `core-ebpf-config::ruleset_retry`). This module only joins them: a full interface update also
-//! retries a rule set that failed recoverably, and a policy wake runs the rule-set reconcile alone.
+//! retries a rule set that failed recoverably.
+//!
+//! Q-I (docs/open-questions.md), NetProxy's pinned reF1nd/sing-box v1.15.0-beta.6-reF1nd.1: the
+//! interface loop has no policy wake round. A rule-set change is refreshed by its own worker
+//! (`inbound_policy.go:135-161` `bypassRuleSetWorker` / `refreshDirtyRuleSets`, here
+//! [`refresh_dirty_rule_sets`]); a failed refresh leaves the retry to the loop and wakes it with an
+//! ordinary interface update (`notifyTCInterfaceUpdate`, :158), so the loop only ever records full
+//! update rounds.
 //!
 //! With ext's `config::policy_update::PolicyUpdater` (which keeps each scope's retry state itself),
 //! the rule-set half is [`UpdaterRuleSet`]: `reconcile(is_retry, source, builder, targets)` with
@@ -19,7 +26,7 @@
 use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::retry::{
-    run_tc_interface_update_loop_with_policy, ComponentOutcome, LoopHooks, LoopSource, RetryTimer, TcUpdateOutcome,
+    run_tc_interface_update_loop_with_health, ComponentOutcome, LoopHooks, LoopSource, RetryTimer, TcUpdateOutcome,
 };
 
 /// The scheduler sees the rule-set reconcile as one more component.
@@ -52,8 +59,8 @@ pub trait TcInterfaceUpdater {
     }
     /// Called with the armed retry deadline, or None when disarmed (diagnostics).
     fn schedule_changed(&mut self, _deadline: Option<std::time::Instant>) {}
-    /// interface_retry.go:150-160 `recordTCUpdateOutcome`: every update round's outcome, and every
-    /// policy round's as {Unknown, Unknown, policy} (diagnostics, I3).
+    /// interface_retry.go:150-156 (beta.6-reF1nd.1) `recordTCUpdateOutcome`: every update round's
+    /// outcome (diagnostics, I3). There is no policy round to record (Q-I).
     fn record_outcome(&mut self, _outcome: TcUpdateOutcome) {}
 }
 
@@ -70,9 +77,19 @@ impl RuleSetRetry<'_> {
         component_outcome(reconcile_policy(self.local, self.shared, true, self.step))
     }
 
-    /// The policy wake (`reconcilePolicyLocked(false)`).
+    /// The rule-set worker's refresh (`reconcilePolicyLocked(false)`).
     pub fn reconcile(&mut self) -> ComponentOutcome {
         component_outcome(reconcile_policy(self.local, self.shared, false, self.step))
+    }
+
+    /// [`refresh_dirty_rule_sets`] over these states: a refresh that did not settle wakes the
+    /// interface loop (inbound_policy.go:155-158).
+    pub fn refresh_dirty(&mut self, notify_update: &mut dyn FnMut()) -> ComponentOutcome {
+        let outcome = self.reconcile();
+        if outcome != ComponentOutcome::Settled {
+            notify_update();
+        }
+        outcome
     }
 
     /// wakePolicyUpdateIfDirty: whether a policy wake should be sent to the loop.
@@ -85,6 +102,23 @@ impl RuleSetRetry<'_> {
 /// `warnings` receives its WARN lines (`policyWarnings`).
 pub trait UpdaterRuleSet {
     fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome;
+}
+
+/// inbound_policy.go:147-161 (beta.6-reF1nd.1) `refreshDirtyRuleSets`, run by the rule-set worker
+/// (`bypassRuleSetWorker`, :135-145) on each policy wake, outside the interface update loop. A
+/// refresh that fails is left to the loop's retry (`needsRetry = true`) and wakes the loop with an
+/// ordinary interface update (`i.notifyTCInterfaceUpdate()`); nothing is recorded as a round.
+/// Returns the refresh's outcome.
+pub fn refresh_dirty_rule_sets(
+    rule_set: &mut dyn UpdaterRuleSet,
+    warnings: &mut dyn FnMut(String),
+    notify_update: &mut dyn FnMut(),
+) -> PolicyOutcome {
+    let outcome = rule_set.reconcile(false, warnings);
+    if outcome != PolicyOutcome::Settled {
+        notify_update();
+    }
+    outcome
 }
 
 /// [`run_tc_interface_monitor`] with the rule-set half run by a policy updater.
@@ -108,26 +142,11 @@ pub fn run_tc_interface_monitor_with_updater(
         updater.record_outcome(outcome);
         outcome
     };
-    let mut policy = || {
-        let mut c = cells.borrow_mut();
-        let (updater, b) = &mut *c;
-        let outcome = component_outcome(b.rule_set.reconcile(false, b.warnings));
-        updater.record_outcome(TcUpdateOutcome {
-            bypass_rule_set: outcome,
-            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
-        });
-        outcome
-    };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
-    run_tc_interface_update_loop_with_policy(
+    run_tc_interface_update_loop_with_health(
         source,
         timer,
-        LoopHooks {
-            health_check: Some(&mut health),
-            update: &mut update,
-            policy_update: Some(&mut policy),
-            on_schedule_change: Some(&mut schedule),
-        },
+        LoopHooks { health_check: Some(&mut health), update: &mut update, on_schedule_change: Some(&mut schedule) },
     );
 }
 
@@ -174,27 +193,11 @@ pub fn run_tc_interface_monitor(
         updater.record_outcome(outcome);
         outcome
     };
-    let has_rule_set = cells.borrow().1.is_some();
-    let mut policy = || {
-        let mut c = cells.borrow_mut();
-        let (updater, rule_set) = &mut *c;
-        let outcome = rule_set.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
-        updater.record_outcome(TcUpdateOutcome {
-            bypass_rule_set: outcome,
-            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
-        });
-        outcome
-    };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
-    run_tc_interface_update_loop_with_policy(
+    run_tc_interface_update_loop_with_health(
         source,
         timer,
-        LoopHooks {
-            health_check: Some(&mut health),
-            update: &mut update,
-            policy_update: if has_rule_set { Some(&mut policy) } else { None },
-            on_schedule_change: Some(&mut schedule),
-        },
+        LoopHooks { health_check: Some(&mut health), update: &mut update, on_schedule_change: Some(&mut schedule) },
     );
 }
 
@@ -275,32 +278,65 @@ mod tests {
         assert_eq!(component_outcome(PolicyOutcome::Unrecoverable), ComponentOutcome::Unrecoverable);
     }
 
+    // Q-I: inbound_policy.go:147-161 (beta.6-reF1nd.1): the worker's refresh fails -> needsRetry +
+    // notifyTCInterfaceUpdate; the notified update round retries (interface_reconcile.go:96) and,
+    // failing again, arms the timer; the timer round's retry settles.
     #[test]
     fn failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer() {
         let mut local = RuleSetRetryState { started: true, ..Default::default() };
         let mut shared = RuleSetRetryState::default();
-        let mut step = Step { fail: 1, calls: 0 };
+        let mut step = Step { fail: 2, calls: 0 };
         local.update_rule_set();
+        let mut notified = 0;
+        let worker = RuleSetRetry { local: &mut local, shared: &mut shared, step: &mut step }
+            .refresh_dirty(&mut || notified += 1);
+        assert_eq!(worker, ComponentOutcome::Recoverable);
+        assert_eq!(notified, 1, "a failed refresh wakes the interface loop");
+        assert!(local.needs_retry);
         let mut updater = Updater::default();
         let mut timer = Timer::default();
-        let mut src = Script(vec![Wake::Policy, Wake::Timer], Instant::now());
+        let mut src = Script(vec![Wake::Update, Wake::Timer], Instant::now());
         run_tc_interface_monitor(
             &mut src,
             &mut timer,
             &mut updater,
             Some(RuleSetRetry { local: &mut local, shared: &mut shared, step: &mut step }),
         );
-        // policy wake failed recoverably -> timer armed; timer round runs the full update and the retry
-        assert_eq!(step.calls, 2);
-        assert_eq!(updater.updates, 1);
+        assert_eq!(step.calls, 3);
+        assert_eq!(updater.updates, 2, "both rounds are full updates");
         assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
         assert_eq!(timer.0.last(), Some(&None));
         assert!(!local.needs_retry);
-        assert_eq!(local.retry_count, 1);
+        assert_eq!(local.retry_count, 2);
+        // only the two update rounds were recorded, no {Unknown, Unknown, policy} round
+        assert_eq!(updater.outcomes.len(), 2);
+        assert!(updater.outcomes.iter().all(|o| o.general == ComponentOutcome::Settled));
+    }
+
+    // Q-I: a refresh that settles does not wake the loop (inbound_policy.go:155 only on error).
+    #[test]
+    fn settled_refresh_does_not_notify_the_loop() {
+        let mut local = RuleSetRetryState { started: true, ..Default::default() };
+        let mut shared = RuleSetRetryState::default();
+        let mut step = Step { fail: 0, calls: 0 };
+        local.update_rule_set();
+        let mut notified = 0;
+        let outcome = RuleSetRetry { local: &mut local, shared: &mut shared, step: &mut step }
+            .refresh_dirty(&mut || notified += 1);
+        assert_eq!((outcome, notified, step.calls), (ComponentOutcome::Settled, 0, 1));
+        struct Rs;
+        impl UpdaterRuleSet for Rs {
+            fn reconcile(&mut self, is_retry: bool, _: &mut dyn FnMut(String)) -> PolicyOutcome {
+                assert!(!is_retry, "the worker refreshes with isRetry = false");
+                PolicyOutcome::Settled
+            }
+        }
+        assert_eq!(refresh_dirty_rule_sets(&mut Rs, &mut |_| {}, &mut || notified += 1), PolicyOutcome::Settled);
+        assert_eq!(notified, 0);
     }
 
     #[test]
-    fn updater_rule_set_runs_as_retry_on_updates_and_plain_on_policy_wakes() {
+    fn updater_rule_set_runs_plain_in_the_worker_and_as_retry_in_rounds() {
         struct Rs(Vec<bool>);
         impl UpdaterRuleSet for Rs {
             fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
@@ -317,18 +353,17 @@ mod tests {
         let mut updater = Updater::default();
         let mut timer = Timer::default();
         let mut warned = 0;
-        let mut src = Script(vec![Wake::Policy, Wake::Timer], Instant::now());
+        let mut notified = false;
+        let worker = refresh_dirty_rule_sets(&mut rs, &mut |_| warned += 1, &mut || notified = true);
+        assert_eq!(worker, PolicyOutcome::Recoverable);
+        assert!(notified);
+        let mut src = Script(vec![Wake::Update], Instant::now());
         run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut rs, &mut |_| warned += 1);
         assert_eq!(rs.0, vec![false, true]);
         assert_eq!(warned, 2);
-        // interface_retry.go:150-160: the policy round records {Unknown, Unknown, policy}, the
-        // update round its own outcome (I3)
-        let policy_round = TcUpdateOutcome {
-            bypass_rule_set: ComponentOutcome::Recoverable,
-            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
-        };
-        assert_eq!(updater.outcomes, vec![policy_round, TcUpdateOutcome::all(ComponentOutcome::Settled)]);
-        assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
+        // interface_retry.go:150-156 (beta.6-reF1nd.1): only the update round is recorded (I3, Q-I)
+        assert_eq!(updater.outcomes, vec![TcUpdateOutcome::all(ComponentOutcome::Settled)]);
+        assert_eq!(timer.0, vec![None, None], "settled round disarms, then the exit disarm");
     }
 
     #[test]
@@ -376,9 +411,9 @@ mod tests {
         assert_eq!(limiter.last().0, "revert eBPF policy on TC: boom");
     }
 
-    // inbound.go:106: `policyWarnings` belongs to the inbound, not to one reconcile, so the limiter
-    // the loop is given holds across rounds: a policy wake's compile line, then the timer round's
-    // update and revert lines, log once (review P2, T1).
+    // inbound.go:106: `policyWarnings` belongs to the inbound, not to one reconcile, so one limiter
+    // holds across the rule-set worker and the loop's rounds: the worker's compile line, then the
+    // update round's update and revert lines, log once (review P2, T1; worker split per Q-I).
     #[test]
     fn loop_policy_warnings_share_the_limiter_across_rounds() {
         struct Rs(u32);
@@ -400,7 +435,9 @@ mod tests {
         let mut updater = Updater::default();
         let mut timer = Timer::default();
         let mut logged = Vec::new();
-        let mut src = Script(vec![Wake::Policy, Wake::Timer, Wake::Policy], Instant::now());
+        let mut warn = |l: String| policy_warning(&limiter, &l, |l| logged.push(l));
+        refresh_dirty_rule_sets(&mut rs, &mut warn, &mut || {});
+        let mut src = Script(vec![Wake::Update], Instant::now());
         run_tc_interface_monitor_with_policy_warnings(
             &mut src,
             &mut timer,
@@ -409,20 +446,10 @@ mod tests {
             &limiter,
             &mut |l| logged.push(l),
         );
+        refresh_dirty_rule_sets(&mut rs, &mut |l| policy_warning(&limiter, &l, |l| logged.push(l)), &mut || {});
         assert_eq!(rs.0, 3);
         assert_eq!(logged, vec!["compile eBPF dynamic policy: boom".to_string()]);
         assert_eq!(limiter.last().0, "compile eBPF dynamic policy: boom");
-        // a second loop over the same limiter (the loop thread keeps one) stays inside the window
-        let mut src = Script(vec![Wake::Policy], Instant::now());
-        run_tc_interface_monitor_with_policy_warnings(
-            &mut src,
-            &mut timer,
-            &mut updater,
-            &mut rs,
-            &limiter,
-            &mut |l| logged.push(l),
-        );
-        assert_eq!(logged.len(), 1);
     }
 
     #[test]

@@ -387,3 +387,18 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
   见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
 - 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
   ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。
+
+## core-ebpf：Q-I 退役接口更新循环里的策略唤醒轮（feat/netproxy-align）
+- 依据：用户 2026-12-30 定案按 NetProxy 钉住版对齐。reF1nd/sing-box v1.15.0-beta.6-reF1nd.1
+  `protocol/ebpf/interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`（:219-340），循环里没有策略通道；
+  规则集变化由独立 worker 处理（`inbound_policy.go:135-161` `bypassRuleSetWorker` / `refreshDirtyRuleSets`），
+  失败时置 `needsRetry` 并 `notifyTCInterfaceUpdate()`，由下一轮完整更新重试。旧移植（8fcc403 的
+  `runTCInterfaceUpdateLoopWithPolicy`）随之退役：`Wake::Policy`、`LoopHooks::policy_update`、`LoopChannel::notify_policy`、
+  以及策略轮记录的 `{Unknown, Unknown, policy}`。
+- 删除的测试：`runtime-core/src/retry/tests.rs::policy_wake_runs_only_the_rule_set_refresh`（断言策略唤醒只跑规则集一项，
+  功能已退役）。同意图新增 `rule_set_refresh_failure_runs_a_full_update_round`。
+- 改写的测试（意图保留、触发源从 `Wake::Policy` 改成 worker 刷新 + `Wake::Update`）：`tc/src/monitor.rs` 的
+  `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`、
+  `updater_rule_set_runs_plain_in_the_worker_and_as_retry_in_rounds`（原 `..._plain_on_policy_wakes`）、
+  `loop_policy_warnings_share_the_limiter_across_rounds`；`tc/src/interfaces/tests.rs::loop_channel_wakes`
+  （`notify_policy` 一段改为断言 `updates` 单槽合并）。新增 `settled_refresh_does_not_notify_the_loop`。

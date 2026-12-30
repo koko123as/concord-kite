@@ -133,7 +133,7 @@ pub fn collect_host_addresses(addresses: impl IntoIterator<Item = IpAddr>) -> Ve
     out
 }
 
-/// The wake channel of the update loop: `updates` (capacity 1, coalescing), the policy wake, the
+/// The wake channel of the update loop: `updates` (capacity 1, coalescing), the
 /// retry timer and the drift ticker, as one [`LoopSource`] + [`RetryTimer`] pair.
 #[derive(Debug)]
 pub struct LoopChannel {
@@ -144,7 +144,6 @@ pub struct LoopChannel {
 #[derive(Debug)]
 struct ChannelState {
     update: bool,
-    policy: bool,
     cancelled: bool,
     retry_deadline: Option<Instant>,
     drift_interval: Duration,
@@ -158,7 +157,6 @@ impl LoopChannel {
         Arc::new(Self {
             inner: Mutex::new(ChannelState {
                 update: false,
-                policy: false,
                 cancelled: false,
                 retry_deadline: None,
                 drift_interval,
@@ -178,15 +176,6 @@ impl LoopChannel {
         let mut s = self.lock();
         if !s.update {
             s.update = true;
-            self.cond.notify_all();
-        }
-    }
-
-    /// The policy wake (`policyWake`, also one slot).
-    pub fn notify_policy(&self) {
-        let mut s = self.lock();
-        if !s.policy {
-            s.policy = true;
             self.cond.notify_all();
         }
     }
@@ -228,9 +217,6 @@ impl LoopSource for ChannelSource {
             // random; every order is a valid interleaving there).
             if std::mem::take(&mut s.update) {
                 return Some(Wake::Update);
-            }
-            if std::mem::take(&mut s.policy) {
-                return Some(Wake::Policy);
             }
             let now = Instant::now();
             if retry_armed && s.retry_deadline.is_some_and(|d| d <= now) {
