@@ -704,9 +704,9 @@ mod tests {
 
     #[test]
     fn policy_error_classification() {
-        use core_ebpf_config::ruleset_retry::{is_deterministic_policy_error, PolicyErrorKind};
+        use core_ebpf_config::ruleset_retry::PolicyErrorKind;
         let p = crate::error::policy_error(&immutable("x"));
-        assert!(is_deterministic_policy_error(p.kind) && !p.unrecoverable);
+        assert!(p.kind == PolicyErrorKind::Immutable && !p.unrecoverable);
         let p = crate::error::policy_error(&TcError::new(TcErrorKind::RebuildRequired, "r"));
         assert!(p.unrecoverable);
         assert_eq!(crate::error::policy_error(&TcError::kernel("k")).kind, PolicyErrorKind::Other);

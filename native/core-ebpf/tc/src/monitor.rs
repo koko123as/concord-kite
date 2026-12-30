@@ -15,10 +15,9 @@
 //! ordinary interface update (`notifyTCInterfaceUpdate`, :158), so the loop only ever records full
 //! update rounds.
 //!
-//! With ext's `config::policy_update::PolicyUpdater` (which keeps each scope's retry state itself),
-//! the rule-set half is [`UpdaterRuleSet`]: `reconcile(is_retry, source, builder, targets)` with
-//! the TC backend as a [`crate::target::TcPolicyTarget`]. [`RuleSetRetry`] stays for a caller that
-//! keeps the states outside an updater (tests, B1c).
+//! ext's rule-set half is [`UpdaterRuleSet`], implemented over `config::bypass_rule_set` by
+//! [`crate::bypass_host::LoopRuleSets`] (N1c; the 8fcc403 PolicyUpdater is retired).
+//! [`RuleSetRetry`] stays for a caller that keeps the states outside the rule sets (tests).
 //!
 //! The pass itself is [`crate::interfaces::update_tc_interfaces`]; the netlink subscription that
 //! wakes the loop is [`crate::rtnl_monitor`]; ext's `interfaces.rs` joins them to the inbound.
@@ -91,14 +90,9 @@ impl RuleSetRetry<'_> {
         }
         outcome
     }
-
-    /// wakePolicyUpdateIfDirty: whether a policy wake should be sent to the loop.
-    pub fn wake_if_dirty(&self) -> bool {
-        self.local.wake_if_dirty() || self.shared.wake_if_dirty()
-    }
 }
 
-/// A policy updater pass (ext's `PolicyUpdater::reconcile`) as the loop's rule-set component;
+/// The bypass rule sets as the loop's rule-set component (ext: [`crate::bypass_host::LoopRuleSets`]);
 /// `warnings` receives its WARN lines (`policyWarnings`).
 pub trait UpdaterRuleSet {
     fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome;

@@ -230,9 +230,9 @@ mod operation_tests {
     }
 }
 
-/// The policy updater's classification (`inbound_policy.go::isDeterministicPolicyError`): capacity,
-/// unsupported (the LPM gate) and immutable errors are not retried; a rebuild-required backend is
-/// unrecoverable; anything else is worth a retry.
+/// A TC error as a policy error: the sing-ebpf class (capacity, unsupported = the LPM gate,
+/// immutable) is kept for the message's reader; a rebuild-required or closed backend is
+/// unrecoverable. The pinned core retries every other class (e04d310 inbound_policy.go:155).
 pub fn policy_error(e: &TcError) -> core_ebpf_config::ruleset_retry::PolicyError {
     use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
     let kind = match e.kind {
