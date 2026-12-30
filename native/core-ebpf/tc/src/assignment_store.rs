@@ -47,10 +47,17 @@ use crate::TcError;
 
 #[path = "flow_sweep.rs"]
 mod flow_sweep;
+#[path = "tc_return.rs"]
+mod tc_return;
 use flow_sweep::SweepState;
 pub use flow_sweep::{
     ReturnRouteSweep, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT, RETURN_SWEEP_MIN_MAX_IDLE,
     SWEEP_MIN_MAX_IDLE,
+};
+pub use tc_return::{
+    same_tc_return_route, ReleasedReturn, ReturnError, ReturnMap, ReturnState, TcReturnHandle, TcReturnReference,
+    TcReturnStore, RELEASED_RETURN_RETRIES, RETURN_FRAGMENT_LIFETIME, RETURN_FRAGMENT_SCAN_CAPACITY,
+    TC_RETURN_RETIRING,
 };
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
@@ -63,7 +70,7 @@ pub const BPF_EXIST: u64 = 2;
 
 /// tc_assignment.go:69 `tcReleasedAssignmentGrace`
 pub const RELEASED_ASSIGNMENT_GRACE: Duration = Duration::from_secs(2);
-/// tc_return.go:43 `tcReleasedReturnGrace` (moves to the return store when it is ported)
+/// tc_return.go:43 `tcReleasedReturnGrace`
 pub const RELEASED_RETURN_GRACE: Duration = Duration::from_secs(2);
 /// tc_assignment.go:74 `tcAssignmentPublishChecks`
 pub const ASSIGNMENT_PUBLISH_CHECKS: u32 = 10;
@@ -740,3 +747,7 @@ mod sweep_tests;
 #[cfg(test)]
 #[path = "flow_sweep_tests.rs"]
 mod flow_sweep_tests;
+
+#[cfg(test)]
+#[path = "tc_return_tests.rs"]
+mod tc_return_tests;
