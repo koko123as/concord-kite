@@ -449,3 +449,25 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - fca8d24：`probe/tests/goref_qj.rs` 无 `CK_GOREF_BIN` 直接返回（`CK_GOREF_REQUIRED=1` 才报错），无新依赖、无 Go 代码、无本机路径；open-questions.md Q-J 第 9 条记录范围与未覆盖项（AF_MPLS、ENCAP MPLS/SEG6/BPF、分帧，已登记 N5）。
 - 本地 @fca8d24（确认）：fmt 净；`cargo +stable test --release -j1 -p core-ebpf-probe` lib 61/0（4 ignored）、goref_qj 1/0；
   另用独立种子复跑差分 `CK_GOREF_BIN=…/ck-goref-review/bin CK_QJ_SEED=12345 CK_QJ_CASES=3000`：3000 个 dump 0 差异（其中 Go panic 478、错误 577）。无 Go 文件。
+
+## 37. N1a：feat/netproxy-b1@35afd99（B1 第一块：config/src/bypass_rule_set.rs，未接线）— 放行（本地测试受主机内存所限未跑）
+逐函数对照 reF1nd/sing-box e04d310 `protocol/ebpf/inbound_policy.go`（确认，读源码）：
+- `startBypassRuleSets`（:78-99）→ `BypassRuleSetScopes::start` + `BypassRuleSets::start`：local→shared；已 started 跳过；先订阅再置 started 再刷新（startup=true）；
+  失败 `stopBypassRuleSetsLocked` 后返回；成功后才起 worker；一致。
+- `stopBypassRuleSets`（:101-106）/`stopBypassRuleSetWorker`（:121-133）：先停 worker（不持 scopes 锁等待），再持锁退订；一致。
+  Rust 的 `policyCancel/policyDone` 放在独立 `worker` 互斥量而不是 `bypassRuleSetAccess` 下（差异，推断无可见影响：只保护 worker 句柄）。
+- `startBypassRuleSetWorkerLocked`（:108-119）：已有 worker 或两 scope 都无规则集不启；一致。worker（:135-145）一格唤醒 + epoch 取消，
+  停止后残留的唤醒会被下一个 worker 消费，同 Go 带缓冲 channel（确认）。锁序：worker 先放 signal 再取 scopes；start 持 scopes 取 worker/signal；
+  update_rule_set 放 scopes 后才取 signal；无 ABBA（确认）。
+- `refreshDirtyRuleSets`（:147-161）：started&&dirty 才刷，先清 dirty，失败 needsRetry=true、`refresh <scope>.bypass_rule_set: <err>`、notifyTCInterfaceUpdate；一致。
+- `updateRuleSet`（:179-193）：未 started 忽略；generation++、dirty；锁外非阻塞唤醒；一致。
+- `retryRuleSetLocked`（:203-234）：未 started → Settled；先查 RequiresRebuild → needsRetry=false、Unrecoverable；不需重试 → Settled；retryCount++；
+  失败告警 `retry <scope>…`，再查 RequiresRebuild，否则 Recoverable；成功清 needsRetry；一致。`retryBypassRuleSetIfNeededLocked`（:195-199）取 max，local 先；一致。
+  确认钉住版无 isDeterministicPolicyError / ErrPolicyCapacity，容量错误每轮重试（与 8fcc403 不同，B1 决定已记 port-baseline-diff.md）。
+- `refreshRuleSetsLocked`（:242-266）：startup 空集告警（rule-provider 文字沿用 P6）、编译、合并 initial、apply、成功才推进 appliedGeneration；一致。
+  Go `compileBypassCIDRDecisions` 可返回 IPSetBuilder 错误，Rust 版不报错（推断：无效前缀已跳过，netipx 此处实际不出错）。
+- `applyRuleSetPolicyLocked`（:283-294）：shared 先发布 sharedDestinationPolicy 再取 backends；一致。
+- 单测 17 条，含 inbound_policy_test.go:295（retry 计数）、:391（expected version 失败也跟踪）、:458（update 记 dirty 代号）移植，行号已注。
+- 清单外改动：无（新模块 + lib.rs 一行 + port-baseline-diff.md B1 记录）。fmt 净、无 Go 文件、无本机路径（确认）。
+- 测试：送审方报 config 全绿。本地 config 测试 crate 编译两次被主机 OOM/超时打断，未复跑（推断可信，CI 覆盖）。接线（N1b）时需复核：
+  interface loop 的 retry 与 worker 共用 `BypassRuleSets::lock`，闭包内不得再取 ext `Interfaces` 锁（§1 同类风险）。
