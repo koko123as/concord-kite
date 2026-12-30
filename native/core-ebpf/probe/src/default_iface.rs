@@ -146,9 +146,12 @@ pub fn android_default_table(rules: &[RuleEntry]) -> Option<u32> {
 }
 
 /// monitor_android.go: the first route of the default table (`routes[0].LinkIndex`; RouteListFiltered
-/// drops cloned routes and those of other tables).
+/// drops cloned routes and those of other tables). `None` is "no route in default table"
+/// (`ErrNoRoute`). A first route without an output interface gives `Some(0)`: like Go's
+/// `LinkByIndex(0)` (monitor_android.go:48-51) the name lookup then fails, so the monitor logs
+/// "check interface", re-checks a second later and keeps the previous default (review D2).
 pub fn android_default_link(routes: &[RouteEntry], table: u32) -> Option<u32> {
-    routes.iter().filter(|r| !r.cloned && r.table == table).map(|r| r.link_index).next().filter(|&i| i != 0)
+    routes.iter().filter(|r| !r.cloned && r.table == table).map(|r| r.link_index).next()
 }
 
 /// monitor_linux_default.go::checkDefaultRoute: the first unicast destination-less route of the main
@@ -339,6 +342,21 @@ mod tests {
         // routes[0] of the table: the first one, whatever its destination
         assert_eq!(android_default_link(&routes, 1021), Some(12));
         assert_eq!(android_default_link(&routes, 1040), None);
+    }
+
+    // sing-tun monitor_android.go:44-51: only an empty table is ErrNoRoute; a first route with
+    // LinkIndex 0 (a multipath route, no RTA_OIF) goes to LinkByIndex(0), which fails, so
+    // monitor_shared.go:102-110 logs "check interface" and re-checks after a second with the old
+    // default kept (review D2). It must not read as "no default interface".
+    #[test]
+    fn android_first_route_without_oif_is_an_error_not_no_route() {
+        let routes = vec![
+            parse_route_entry(&route_payload(1021, 1, false, None, &[(12, 0), (13, 0)])).unwrap(),
+            parse_route_entry(&route_payload(1021, 1, false, Some(13), &[])).unwrap(),
+        ];
+        assert_eq!(android_default_link(&routes, 1021), Some(0));
+        // netlink LinkByIndex(0): the kernel refuses an RTM_GETLINK with neither index nor name
+        assert!(link_name(0).is_err());
     }
 
     // sing-tun monitor_linux_default.go: only destination-less unicast routes of main count; a

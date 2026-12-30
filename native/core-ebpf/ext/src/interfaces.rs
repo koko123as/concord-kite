@@ -22,6 +22,7 @@ use concord_common::ext::{ListenerDeps, Subscription};
 use core_ebpf_config::events::EventLevel;
 use core_ebpf_config::policy_update::{PolicyUpdater, Wake as PolicyWake};
 use core_ebpf_config::ruleset_retry::PolicyOutcome;
+use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::lifecycle::Resource;
 use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::interfaces::{
@@ -187,6 +188,14 @@ impl UpdaterRuleSet for PolicyRuleSet {
     }
 }
 
+/// inbound_policy.go:746, :817, :935 `i.policyWarnings.warn(...)`: every policy WARN line (compile,
+/// update, revert) goes through the inbound's one `warningLimiter` (warning_limiter.go:12,104-113),
+/// so a rule set that keeps failing logs at most one line per 10 s, the next one carrying the
+/// suppressed count (review P2).
+fn policy_warning(limiter: &WarningLimiter, line: &str, log: impl FnOnce(String)) {
+    limiter.warn(line, log);
+}
+
 /// startTCInterfaceMonitor's running state (`tcInterfaceMonitor`).
 pub struct TcInterfaceMonitor {
     monitor: Arc<InterfaceMonitor>,
@@ -270,7 +279,9 @@ impl TcInterfaceMonitor {
                 .spawn(move || {
                     let mut source = ChannelSource(ch.clone());
                     let mut timer = ChannelSource(ch);
-                    let mut warn = |line: String| tracing::warn!("{line}");
+                    // inbound.go `policyWarnings`: one limiter for the compile / update / revert lines
+                    let policy_warnings = WarningLimiter::default();
+                    let mut warn = |line: String| policy_warning(&policy_warnings, &line, |l| tracing::warn!("{l}"));
                     match rule_set.as_mut() {
                         Some(rs) => {
                             run_tc_interface_monitor_with_updater(&mut source, &mut timer, &mut updater, rs, &mut warn)
@@ -403,5 +414,24 @@ impl Resource for WorkersResource {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod policy_warning_tests {
+    use super::*;
+
+    // warning_limiter.go:12 (10 s) and :104-113 through inbound_policy.go:746/:817/:935: the three
+    // kinds share one limiter; repeats inside the interval are dropped and counted (review P2).
+    #[test]
+    fn policy_warnings_share_one_ten_second_limiter() {
+        let limiter = WarningLimiter::default();
+        let mut logged = Vec::new();
+        policy_warning(&limiter, "compile eBPF dynamic policy: boom", |l| logged.push(l));
+        policy_warning(&limiter, "update eBPF policy: boom", |l| logged.push(l));
+        policy_warning(&limiter, "revert eBPF policy on TC: boom", |l| logged.push(l));
+        assert_eq!(logged, vec!["compile eBPF dynamic policy: boom".to_string()]);
+        // diagnostics keep the latest line even when it was suppressed (warning_limiter.go:56-61)
+        assert_eq!(limiter.last().0, "revert eBPF policy on TC: boom");
     }
 }

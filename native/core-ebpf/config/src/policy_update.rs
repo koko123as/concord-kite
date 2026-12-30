@@ -779,7 +779,7 @@ impl PolicyUpdater {
             if !failed.is_empty() {
                 let mut e = PolicyError::new(
                     err.kind,
-                    format!("{err}: eBPF policy left inconsistent on: {}", failed.join(", ")),
+                    format!("eBPF policy left inconsistent on: {}: {err}", failed.join(", ")),
                 );
                 e.unrecoverable = true;
                 return Err((PolicyOutcome::Unrecoverable, e));
@@ -795,6 +795,10 @@ impl PolicyUpdater {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "policy_update_goref.rs"]
+mod goref;
 
 #[cfg(test)]
 mod tests {
@@ -1166,7 +1170,9 @@ mod tests {
         let (outcome, warnings) = u.reconcile(false, &src, &b, &mut [&mut tc, &mut cg]);
         assert_eq!(outcome, PolicyOutcome::Unrecoverable);
         assert_eq!(warnings[0], "revert eBPF policy on TC: revert failed");
-        assert!(warnings[1].ends_with("eBPF policy left inconsistent on: TC"));
+        // inbound_policy.go:966 E.Cause(err, "eBPF policy left inconsistent on: ", names):
+        // the names first, then ": " and the apply error (review P1)
+        assert_eq!(warnings[1], "update eBPF policy: eBPF policy left inconsistent on: TC: apply failed");
         let v = u.scope_view(false);
         assert!(v.retry.inconsistent && !v.retry.needs_retry);
         assert!(!v.backends["TC"].known);

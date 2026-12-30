@@ -378,3 +378,12 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
 | "settings: GET settings returns the saved values"（含 `GEO_UPDATE_HOURS == "48"`） | 同意图 "settings: GET settings returns the saved values (no retired GEO_* key)"：SUB_UA 仍断言已保存，GEO_UPDATE_HOURS 改为断言不在 `editable` 中 |
 
 `tests/panel_e2e.rs`：`run/geo.stamp`（让自动 Geo 更新不到期）改为写 `run/providers/kite-cn.txt` 与新的 `run/kite-cn.stamp`（updater 的每日刷新不到期，只有面板按钮下载），daemon 设 `KITE_CN_URL`；`common/stub.rs` panel-curl 的 Geo 分支（country-lite.mmdb / geosite.dat 及其 .sha256sum）换成 `/cn.list`，`sha256sum_stdin` 随之删除。
+
+## core-ebpf：maintenance_test.go 未移植的一条（test/port-verify-3）
+- reF1nd/sing-box @8fcc403 `protocol/ebpf/maintenance_test.go:87` `TestTCSweepReportsIndependentMapValidity`
+  **未移植**。它断言 `recordTCAssignmentSweep` 写进 TC 诊断的计数（assignment map 与 return map 的有效性分开记录）。
+  原因：TC 诊断计数属于 d.8（未做）——`JanitorEvent::Swept` 在 ext 里被丢弃，Rust 没有对应的诊断状态可断言；
+  且 `TcFlowSweeper::sweep_flows` 出错时只返回错误，带不回 Go 会先记录的部分结果（tc_assignment.go:533-567，
+  见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
+- 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
+  ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。

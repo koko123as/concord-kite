@@ -390,4 +390,69 @@ mod tests {
         assert!(matches!(first, JanitorEvent::Swept(_)));
         h.stop();
     }
+
+    // maintenance_test.go:71-86 TestReleasedReturnRoutesAreReclaimedInTime, with its 32768
+    // capacity: the first pass over released return routes waits at most 2 s (the schedule's
+    // cooldown, tc_maintenance.go:23-28), and the release interval branches.
+    #[test]
+    fn released_return_routes_are_reclaimed_in_time() {
+        const CAPACITY: u32 = 32768;
+        let first = core_ebpf_config::maintenance::tc_assignment_maintenance_schedule().cooldown;
+        assert!(first <= Duration::from_secs(2), "the first pass over released return routes waits {first:?}");
+        assert_eq!(tc_return_release_interval(1, CAPACITY), TC_RETURN_RELEASE_MIN_INTERVAL);
+        assert_eq!(tc_return_release_interval(CAPACITY / 4, CAPACITY), TC_RETURN_RELEASE_BUSY_INTERVAL);
+        assert_eq!(tc_return_release_interval(1, 0), TC_RETURN_RELEASE_MIN_INTERVAL);
+    }
+
+    // maintenance_test.go:31-61 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown.
+    // scheduleTCReturnRelease (tc_maintenance.go:51-58: `job.Schedule(now + releaseDue)` when
+    // releaseDue > 0) is the tail of `maintain` here (`job.schedule(now, now + release_due)`), so
+    // the Go cases run on the same MaintenanceJob calls with Go's custom schedules: not ready before
+    // the grace period (lower bound), ready well before the 30 s cooldown (upper bound).
+    #[test]
+    fn return_release_schedules_earlier_than_normal_cooldown() {
+        use core_ebpf_config::maintenance::{MaintenanceJob, MaintenanceSchedule};
+        let now = Instant::now();
+        let mut job = MaintenanceJob::new(MaintenanceSchedule {
+            watchdog: Duration::from_secs(60),
+            continuation: Duration::from_secs(1),
+            cooldown: Duration::from_secs(30),
+            pressure: Duration::from_secs(1),
+            max_failures: 0,
+        });
+        job.finish(now, true, false, false);
+        job.schedule(now, now + Duration::from_secs(2));
+        assert!(!job.ready(now + Duration::from_millis(1500)), "eligible before its grace period");
+        assert!(job.ready(now + Duration::from_secs(3)), "did not shorten the normal 30-second cooldown");
+        job.stop();
+
+        let mut job = MaintenanceJob::new(MaintenanceSchedule {
+            watchdog: Duration::from_secs(60),
+            continuation: Duration::ZERO,
+            cooldown: Duration::from_secs(30),
+            pressure: Duration::ZERO,
+            max_failures: 0,
+        });
+        job.finish(now, true, false, false);
+        job.schedule(now, now + tc_return_release_interval(1, 100));
+        assert!(!job.ready(now + Duration::from_millis(500)), "release interval became eligible too early");
+        assert!(job.ready(now + Duration::from_secs(2)), "minimum release deadline did not become eligible");
+        job.stop();
+    }
+
+    // The same through `maintain` with the real schedule: a busy release (30 >= 100/4) is due at
+    // max(grace 100 ms, busy interval 250 ms), never before it, and before the 2 s cooldown.
+    #[test]
+    fn released_routes_are_not_swept_before_their_release_interval() {
+        let mut r = full(1, 100);
+        r.released_pending = 30;
+        r.released_due = Duration::from_millis(100);
+        let mut s = Scripted(vec![Ok(r)], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        let t = Instant::now();
+        j.maintain(t, &mut s, &mut |_| {});
+        let next = j.job().next().expect("scheduled");
+        assert!(next >= t + TC_RETURN_RELEASE_BUSY_INTERVAL);
+        assert!(next < t + Duration::from_secs(2));
+    }
 }
