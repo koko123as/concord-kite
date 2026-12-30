@@ -691,3 +691,26 @@ fn set_network_generation_on_closed_store_is_closed_first() {
     assert!(writer.controls.is_empty(), "nothing written");
     assert_ne!(control.control().network_generation, 9);
 }
+
+/// tc_maintenance.go:126-145 through `StoreSweeper`: open → sweeps and reports the pass; EINVAL keeps
+/// Go's errno text; after close → `closed()` and EBADF ("bad file descriptor", map.go:417).
+#[test]
+fn store_sweeper_adapts_the_store() {
+    use crate::janitor::TcFlowSweeper;
+    let f = sweep_fixture(16, 5);
+    let store = std::sync::Arc::new(f.store);
+    let mut sweeper = crate::assignment_store::StoreSweeper(store.clone());
+    assert!(!sweeper.closed());
+    let (_, r) = sweeper.sweep_flows(Duration::ZERO, 1);
+    let e = r.unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (crate::TcErrorKind::Kernel, "invalid argument"));
+    let (pass, r) = sweeper.sweep_flows(Duration::from_secs(30), 64);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(pass.failure.is_empty());
+    store.close();
+    assert!(sweeper.closed());
+    let (pass, r) = sweeper.sweep_flows(Duration::from_secs(30), 64);
+    let e = r.unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (crate::TcErrorKind::Closed, "bad file descriptor"));
+    assert_eq!(pass.failure, crate::sweep_result::FAILURE_CLOSED);
+}

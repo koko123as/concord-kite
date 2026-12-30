@@ -237,3 +237,39 @@ impl TcAssignmentStore {
         (result, Ok(()))
     }
 }
+
+/// tc.go:660 `TCBackend.IsClosed` for the store: `b.runtime == nil` under `b.access`.
+impl TcAssignmentStore {
+    pub fn is_closed(&self) -> bool {
+        self.access.read().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+/// The janitor's view of the backend (tc_maintenance.go:126-145 calls `backend.IsClosed()` and
+/// `backend.SweepFlows`): the store behind an `Arc` the backend shares. Go's error is the errno
+/// itself (`errBackendClosed = syscall.EBADF`, map.go:417; `unix.EINVAL`; a map errno), so the
+/// janitor's line reads the bare errno text: EBADF is [`crate::TcError::closed`] ("bad file
+/// descriptor"), anything else a kernel error with Go's errno text.
+pub struct StoreSweeper(pub std::sync::Arc<TcAssignmentStore>);
+
+impl crate::janitor::TcFlowSweeper for StoreSweeper {
+    fn closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    fn sweep_flows(
+        &mut self,
+        max_idle: Duration,
+        budget: u32,
+    ) -> (crate::janitor::TcFlowSweep, Result<(), crate::TcError>) {
+        let (result, r) = self.0.sweep_flows(max_idle, budget);
+        let r = r.map_err(|e| {
+            if e == ERR_BACKEND_CLOSED {
+                crate::TcError::closed()
+            } else {
+                crate::TcError::new(crate::TcErrorKind::Kernel, super::errno_text(e))
+            }
+        });
+        (result.into(), r)
+    }
+}

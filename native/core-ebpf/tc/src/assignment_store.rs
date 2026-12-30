@@ -51,8 +51,8 @@ mod flow_sweep;
 mod tc_return;
 use flow_sweep::SweepState;
 pub use flow_sweep::{
-    ReturnRouteSweep, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT, RETURN_SWEEP_MIN_MAX_IDLE,
-    SWEEP_MIN_MAX_IDLE,
+    ReturnRouteSweep, StoreSweeper, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT,
+    RETURN_SWEEP_MIN_MAX_IDLE, SWEEP_MIN_MAX_IDLE,
 };
 pub use tc_return::{
     same_tc_return_route, ReleasedReturn, ReturnError, ReturnMap, ReturnState, TcReturnHandle, TcReturnReference,
