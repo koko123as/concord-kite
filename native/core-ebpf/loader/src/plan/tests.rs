@@ -177,6 +177,31 @@ fn cgroup_policy_maps_are_sized_as_pinned() {
     assert_eq!(spec(&m, "cgroup_force6").2, 70000);
 }
 
+/// verify-6 B7 (sing-ebpf @57b271b): Go `uint32(n)` wraps modulo 2^32 (not saturated), as on
+/// the TC side (T10). cgroup_maps.go:67-70 `uidCapacity := uint32(uidEntries)`, 0 -> 1;
+/// :80 `max(uint32(localPortEntries), 1)`; policy_runtime.go:149-150 `max(uint32(len(prefixes)), 1)`.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn cgroup_policy_sizes_wrap_like_go_uint32() {
+    let c = CgroupMapCapacity::COMPACT;
+    let m = cgroup_maps(
+        c,
+        &CgroupMapInputs {
+            uid_entries: 1 << 32,
+            local_port_entries: (1 << 32) + 5,
+            force_ipv4: 1 << 32,
+            force_ipv6: (1 << 33) + 7,
+            ..CgroupMapInputs::default()
+        },
+    );
+    assert_eq!(m["cgroup_uid_policy"].max_entries, 1); // wraps to 0 -> 1
+    assert_eq!(m["cgroup_bypass_port"].max_entries, 5);
+    assert_eq!(m["cgroup_force4"].max_entries, 1); // wraps to 0 -> max(0, 1)
+    assert_eq!(m["cgroup_force6"].max_entries, 7);
+    let m = cgroup_maps(c, &CgroupMapInputs { uid_entries: (1 << 32) - 1, ..CgroupMapInputs::default() });
+    assert_eq!(m["cgroup_uid_policy"].max_entries, u32::MAX);
+}
+
 #[test]
 fn cgroup_program_sections() {
     let all = programs_all();
