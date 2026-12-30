@@ -53,3 +53,30 @@ manager `InboundViewModel.kt`:252-262、`ConfigRepository.kt`:86-89。
 6. 每条补单测并注 `host/ebpf.go`:行号；NetProxy `host/ebpf_test.go`:44-57 的 10 个用例（passed/tun/raw/unsupported/inconclusive/nonzero/
    unsupported-raw/invalid/invalid-nonzero/invalid-raw）逐条移植到 `ebpfdiag.rs` 的 stub 核心测试。
 （推断）stdout 为空且退出码非 0 时 Rust 先报「核心还没有子命令 / 诊断失败」，NetProxy 走 status_invalid；这是 concord 特有提示，可保留但应同样带 content 并走 422。
+
+## 3. fix/d2-iface-ext@9c8b2af — 放行
+
+范围：`origin/integrate/ebpf...9c8b2af` 只有 fbd697c（ext 改用对齐后的默认接口检查与 tc 的告警循环）与 681ec3a（删仓库内 Go 驱动）。
+| 项 | 铉住版 | Rust | 结论 |
+|---|---|---|---|
+| currentDefaultInterfaceName | interface_events.go:274-280 读核心 monitor 持有的 DefaultInterface，经 hostDefaultInterfaceName（:282-288） | StartState 持一个 listener 生命周期的 `DefaultInterfaceMonitor`，每次调用先 `post_check_update` 再读持有值 | 等价于「持有值 + 失败保留旧值」；同步查一次是 concord 无核心 monitor 的近似，Q-D2 已登记（推断） |
+| 查找失败 | monitor_shared.go:87-104 `check interface: ` 日志 + 1 秒重查、保留旧值 | 同文案；未 start 的 monitor 无定时线程（`kick_timer` 在 timer 为 None 时不动作），不会泄漏线程 | 一致（确认） |
+| 默认路由查找 | sing-tun checkDefaultRoute / Android checkUpdate | `system_default_interface` → `check_default_interface`（O1-O3 已审） | 一致（确认） |
+| 告警限流 | inbound 级 `policyWarnings` | ext 本地 `policy_warning` 删除，改用 `tc::monitor::run_tc_interface_monitor_with_policy_warnings`；原单测同断言在 tc/monitor.rs:371 | 一致，非删测（确认） |
+旧 `default_interface_index` 无其他调用方（git grep 确认）。rustfmt 通过、仓库无 Go 文件（确认）。测试按送审：probe 35/0/4、tc 205/0/2、ext 1/0、gen 1/0（未复跑）。
+
+**合入注意（确认）**：与 Q-I（feat/netproxy-align 0bbb0aa）在 `ext/src/interfaces.rs` 同一段冲突——d2 删了 ext 的 `policy_warning`、
+改调 `run_tc_interface_monitor_with_policy_warnings`；Q-I 的 worker 用 ext 的 `policy_warning` 和 `Arc<WarningLimiter>`。建议先合 d2，
+netproxy 合 integrate 后把 worker 改用 `core_ebpf_tc::monitor::policy_warning`，循环传 `&*policy_warnings`（同一个 Arc）。
+
+## 4. test/verify-6-baseline 1e302a0、30e752d — 放行（纯文档）
+
+逐条核对铉住版（确认）：
+- B3：lifecycle_start.go:78-138 顺序 resolveAndroidUIDPolicy → compileActionPolicy → checkKernelCapabilities → startProcessTracker →
+  startTCListenersIfNeeded → startCgroupDataPlane → setupLocalRoutes → startTCDataPlane → startBypassRuleSets（失败 `initialize TC eBPF bypass_rule_set`）→
+  startSharedRewriteDataPlane → cgroup attach/recovery/release reader，与文档一致；Rust `start.rs` ORDER 现状描述属实。
+  补充（推断）：「删 3 个旧步骤」应精确为删 StartPolicySubscriptions、RecordInitialPolicyBackends、WakePolicyUpdateIfDirty，
+  CompileInitialPolicy/CommitInitialPolicy 合为 compileActionPolicy（无候选/提交），实现时照此写单测。
+- B9：sing-tun 302c492 与 561a769 的 tun_rules.go 差异只有 Windows split routes（旧 :113-115、:154-159、:213-218），确认。
+- B7：sing-ebpf 57b271b `internal/core/cgroup_maps.go`:80 `cgroup_bypass_port` = `max(localPortEntries,1)` + NO_PREALLOC、:109 `addForceMapOverrides`；
+  `shared_network_backend.go`:272-274 MAC 表无 NO_PREALLOC（容量 `sharedSourceMACMapCapacity` :337-342 = max(n,1)）、`shared_bypass_port` = `max(n,1)`，确认。
