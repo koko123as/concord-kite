@@ -64,7 +64,8 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   `prepareInitialPolicyLocked` / `commitInitialPolicyCandidateLocked` / `recordInitialPolicyBackendsLocked`（旧 :82-87, :128）、
   也没有 `wakePolicyUpdateIfDirty`（旧 :148）。`:304` 用 `i.compiledPolicy`（旧 `currentCompiledPolicy()`）。
 - 钉住 `:564-583` 判断是否需要规则路径：不看 `preMatch`（旧 :565-567），只看 `len(ruleSets) > 0`。
-- Rust：`runtime-core/src/start.rs`、`ext/src/executor.rs` 按旧顺序（推断，待逐行核）。
+- Rust（确认）：`runtime-core/src/start.rs:284-310` `StartStage::ORDER` 按旧顺序：`StartPolicySubscriptions`（第 4 步，编译前）、`CompileInitialPolicy`/`CommitInitialPolicy`（候选）、`RecordInitialPolicyBackends`（在 `StartSharedRewriteDataPlane` 之后）、`WakePolicyUpdateIfDirty`（在 `StartTcInterfaceMonitor` 之后）；ext `executor.rs:460-490` 实现这三步。
+- 钉住顺序（lifecycle_start.go:78-130）：resolveAndroidUIDPolicy → compileActionPolicy → checkKernelCapabilities → startProcessTracker → startTCListenersIfNeeded → startCgroupDataPlane → setupLocalRoutes → startTCDataPlane → **startBypassRuleSets**（:122，TC 之后、startSharedRewriteDataPlane 之前）→ startSharedRewriteDataPlane → cgroup attach …。即 Rust 应删 3 个旧步骤、在 StartTcDataPlane 与 StartSharedRewriteDataPlane 之间加 StartBypassRuleSets（失败文案 `initialize TC eBPF bypass_rule_set`），并更新 ORDER 的单测。
 - 决定：按钉住版顺序与错误文案。归属：b1b（ext 接线）+ netproxy（config）。
 
 ## B4 pre_match.go 钉住版不存在（确认）
@@ -123,7 +124,8 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 
 - `monitor_linux.go` Android 不加 RTNLGRP_TC：b1b `feat/b1b-ext-3@1f47547` 已改（待审）。
 - `monitor_shared.go` defaultInterfaceMonitor 无 closed 标志、`monitor_linux_default.go` 去掉 runInNetworkNamespace：b1b 已登记待审查定。
-- 另有差异文件（未逐行核，推断与 Android 路径无关或待核）：`monitor.go`、`tun_rules.go`（Rust `config/src/android_uid.rs` 引用，需核）、
+- `tun_rules.go` 差异只是旧版新增的 Windows split routes（旧 :113-115,154-159,213-218，`runtime.GOOS == "windows"`），`BuildAndroidRules`/`userEnd` 未变，`config/src/android_uid.rs` 无需改（确认）。
+- 另有差异文件（未逐行核）：`monitor.go`、
   `redirect_route_*_android.go`；钉住版没有 `redirect_tethering_*_linux.go`、`redirect_route_{bypass,vpnservice}_linux.go`。
 
 ## 复核方法（可复现）
