@@ -20,5 +20,8 @@ core-ebpf-probe = { path = "../probe" }
 core-ebpf-runtime-core = { path = "../runtime-core" }
 core-ebpf-selfbypass = { path = "../selfbypass" }
 core-ebpf-tools = { path = "../tools" }
-log = "0.4"
 serde_json = "1"
+# concord logs through tracing and does not bridge the `log` facade (upstream 7305c41): `log::`
+# records would be dropped. Not `workspace = true`: kite/ is excluded from the core workspace;
+# same requirement as the core's workspace entry, so the core's Cargo.lock needs no new package.
+tracing = { version = "0.1", default-features = false, features = ["std"] }

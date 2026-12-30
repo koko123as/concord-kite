@@ -76,8 +76,8 @@ index 79e217c..1b62a12 100644
 + "core-ebpf-runtime-core",
 + "core-ebpf-selfbypass",
 + "core-ebpf-tools",
-+ "log",
 + "serde_json",
++ "tracing",
 +]
 +
  [[package]]
