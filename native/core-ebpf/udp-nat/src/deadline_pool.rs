@@ -53,6 +53,9 @@ pub struct Snapshot {
 
 type ShardFn<K> = dyn Fn(&K, usize) -> usize + Send + Sync;
 type CloseFn<V> = dyn Fn(&V) + Send + Sync;
+/// A nanosecond clock replacing the pool's own (Go: `time.Now().UnixNano()`); differential tests
+/// only, see [`DeadlinePool::with_clock`].
+pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
 
 /// `DeadlinePoolConfig`
 pub struct Config<K, V> {
@@ -125,6 +128,7 @@ struct Inner<K, V> {
     rejected: AtomicI64,
     next_id: AtomicU64,
     epoch: Instant,
+    clock: Option<Box<ClockFn>>,
     sweep: Mutex<Sweep>,
     sweep_wake: Condvar,
 }
@@ -161,6 +165,18 @@ pub struct DeadlinePool<K, V> {
 impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> DeadlinePool<K, V> {
     /// `NewDeadlinePool`: panics on a non-positive capacity or idle timeout, as Go does.
     pub fn new(config: Config<K, V>) -> Self {
+        Self::build(config, None)
+    }
+
+    /// [`new`](Self::new) on an injected nanosecond clock (`time.Now().UnixNano()` in Go) for
+    /// deterministic differential tests against the Go reference; the pool's behaviour is the
+    /// same, only where "now" comes from differs. Pair with
+    /// [`sweep_idle_at_nanos`](Self::sweep_idle_at_nanos).
+    pub fn with_clock(config: Config<K, V>, clock: Box<ClockFn>) -> Self {
+        Self::build(config, Some(clock))
+    }
+
+    fn build(config: Config<K, V>, clock: Option<Box<ClockFn>>) -> Self {
         assert!(config.capacity > 0, "deadline pool capacity must be positive");
         assert!(!config.idle_timeout.is_zero(), "deadline pool idle timeout must be positive");
         let in_use_retry = if config.in_use_retry.is_zero() {
@@ -185,6 +201,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
                 rejected: AtomicI64::new(0),
                 next_id: AtomicU64::new(1),
                 epoch: Instant::now(),
+                clock,
                 sweep: Mutex::new(Sweep::default()),
                 sweep_wake: Condvar::new(),
             }),
@@ -289,6 +306,11 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
         i.sweep_idle_at(ns).map(|n| i.epoch + Duration::from_nanos(n.max(0) as u64))
     }
 
+    /// `sweepIdleAt` on the injected clock's nanosecond scale ([`with_clock`](Self::with_clock)).
+    pub fn sweep_idle_at_nanos(&self, now: i64) -> Option<i64> {
+        self.inner.sweep_idle_at(now)
+    }
+
     /// `Reset`: closes every value (network change); the pool stays usable.
     pub fn reset(&self) {
         if !self.inner.closed.load(Ordering::Acquire) {
@@ -325,7 +347,10 @@ impl<K, V> Drop for DeadlinePool<K, V> {
 
 impl<K: Clone + Eq + Hash, V> Inner<K, V> {
     fn now(&self) -> i64 {
-        self.epoch.elapsed().as_nanos() as i64
+        match &self.clock {
+            Some(clock) => clock(),
+            None => self.epoch.elapsed().as_nanos() as i64,
+        }
     }
 
     fn shard(&self, key: &K) -> &Mutex<Shard<K, V>> {
@@ -589,3 +614,7 @@ mod tests {
         assert_eq!(p.snapshot().peak, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "deadline_pool_parity_tests.rs"]
+mod parity;
