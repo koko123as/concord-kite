@@ -864,3 +864,29 @@ tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
 - 小意见（推断，不阻塞）：策略生成器里 `drop_if_selected` 恒为 false、端口协议只有 6/17，若 compile 协议支持该字段，后续可加一档覆盖；
   CI 中 skip 走的是 `return`，在测试名上看是 ok，`CK_GOREF_REQUIRED=1` 已可把缺驱动变成失败，够用。
 结论：**通过，移「待合」**。
+
+## 62. B2c-1+B2c-2 预审（wip/feat/b1b-ext-7@a90be93：reconcile、health、policy routing）— 一处须改，其余一致
+
+对照 sing-ebpf 57b271b runtime/tc_routing.go:1-677、tc_health.go:1-127、tc_topology.go:11-35/:89-97、internal/ownership/instance_slot.go:140-165，
+sagernet/netlink b006b90 rule.go:50-60、rule_linux.go:205-270。复跑（确认）：core-ebpf-tc `cargo +stable test --release -j1` 345 passed / 5 ignored，
+rustfmt --check 通过（review 本地，ckbuild 1）。§59.2 三条已按上游对齐并加单测（a90be93：routing 为 None 报 `TC eBPF policy routing is unavailable`、
+create (None, Ok) 置空并关旧、无 backend 报 Closed 不记 host，确认）；§57 的 `start_routing_in_namespace` 已改 `(Option<R>, Result)` 且 P4 有单测（确认）。
+
+health（H1–H7）一致（确认）：H1 四个条件、H2 退役/host、H3 带 local 保留的 desired 与 topologyChanged 四字段、H4 逐个 filtersAttached、
+H5 在 ns 内查 routing（nil 为不健康）、H6 私有 lookup 代数 / ns 内 MTU / delivery 自检、H7 local 为空时已无链路的保留 local 跳过。
+
+routing（Q1–Q12）一致（确认）：路由前缀/scope/type/proto（:247-278）、规则 fwmark=mask=mark（:284-293）、槽位首选（:304-310，mark = 1<<29 >> slot）、
+分配顺序与三条「no unused …」文本（:324-423）、选 mark 30→0（:462-476）、preferredStateFound（:427-460）、路由匹配含掩码后目的地址与 4in6 拒绝（:490-518）、
+rule 归属判定（:577-641，含短字、suppress 全 1、未知属性、mark/mask 比较）、inspect→全部 inspect 完再删 stale（规则先、路由倒序，ENOENT/ESRCH 忽略）、
+ensure/healthy、Close（规则倒序→全删完才删路由→最后释放槽位，失败保留并 join）。
+**须改（确认，读代码）**：文首写「Decision: the instance mutex is held … also across a failed start's cleanup」，但 `_allocation` 是 `start_steps` 的局部变量，
+`start_steps` 返回 Err 时即被 drop（InstanceMutex 内是 UnixDatagram，drop 即释放），随后才在 `start_tc_policy_routing` 里 `routing.close()`。
+Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执行，清理期间仍持锁（tc_routing.go:84-88、:65-71）。
+建议把 mutex 提到 `start_tc_policy_routing`（或让 `start_steps` 返回它），在 close 之后再 drop，并加一条单测（假 Mutex 记录 drop 时刻，断言 drop 在 rule_del/route_del 之后）。
+登记即可（推断，Go 不可达或等价）：
+1. `parse_listed_rule` 以 rtmsg 头的 table 作缺省；Go RuleList 缺省 -1 只取 FRA_TABLE（rule_linux.go:219-227）。内核 fib_nl_fill_rule 总发 FRA_TABLE，等价。
+2. `parse_listed_rule` 遇畸形属性块返回 None 丢这条规则；Go RuleList 会整体返回 ParseRouteAttr 错误（:213-216）→ 分配报 `inspect TC eBPF policy rules: …`。不可达，建议对齐或登记。
+3. mark 位：Go `rule.MarkSet || rule.Mark != 0`，而 RuleList 不置 MarkSet，故 FRA_FWMARK=0 且无 mask 时 Go 计 0 位、Rust 计全位；内核只在 mark≠0 时发 FRA_FWMARK，不可达。
+4. rule/route dump 走旧 `request_messages` 分帧（无 Seq/portid 校验）；Go 的 RuleList / listTCPolicyRules / RouteListFiltered 都走 Execute（nl_linux.go:482-610）。
+   N5f（09359de，待合）已提供 `default_iface::execute`，B2c-3 送审前建议改用，与 N5f 一致。
+结论：**预审：除 mutex 生命周期一处须改外一致**；B2c-3 完成后整体正式送审时复核此条与 TestTCInterfaceLockSlotsArePerIndex。
