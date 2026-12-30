@@ -181,6 +181,7 @@ name = "core-ebpf-udp-nat"
 version = "0.1.0"
 dependencies = [
  "core-ebpf-config",
+ "core-ebpf-udp-nat",
  "proptest",
  "serde_json",
 ]

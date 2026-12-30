@@ -54,7 +54,7 @@ pub struct Snapshot {
 type ShardFn<K> = dyn Fn(&K, usize) -> usize + Send + Sync;
 type CloseFn<V> = dyn Fn(&V) + Send + Sync;
 /// A nanosecond clock replacing the pool's own (Go: `time.Now().UnixNano()`); differential tests
-/// only, see [`DeadlinePool::with_clock`].
+/// only, see [`DeadlinePool::with_clock`] (`test-clock` feature or `cfg(test)`).
 pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
 
 /// `DeadlinePoolConfig`
@@ -171,7 +171,9 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
     /// [`new`](Self::new) on an injected nanosecond clock (`time.Now().UnixNano()` in Go) for
     /// deterministic differential tests against the Go reference; the pool's behaviour is the
     /// same, only where "now" comes from differs. Pair with
-    /// [`sweep_idle_at_nanos`](Self::sweep_idle_at_nanos).
+    /// [`sweep_idle_at_nanos`](Self::sweep_idle_at_nanos). Test-only: compiled for `cfg(test)` and
+    /// the `test-clock` feature, so no product build exposes it.
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn with_clock(config: Config<K, V>, clock: Box<ClockFn>) -> Self {
         Self::build(config, Some(clock))
     }
@@ -307,6 +309,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Send + Sync + 'static> Dea
     }
 
     /// `sweepIdleAt` on the injected clock's nanosecond scale ([`with_clock`](Self::with_clock)).
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn sweep_idle_at_nanos(&self, now: i64) -> Option<i64> {
         self.inner.sweep_idle_at(now)
     }

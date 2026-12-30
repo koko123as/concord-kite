@@ -15,7 +15,15 @@ path = "src/lib.rs"
 [dependencies]
 core-ebpf-config = { path = "../config" }
 
+[features]
+# DeadlinePool::with_clock / sweep_idle_at_nanos (an injected clock) for the differential tests
+# only; never enabled by a product build (ext depends on this crate without it).
+test-clock = []
+
 [dev-dependencies]
 # differential tests against the Go reference (tests/goref_*.rs; skipped unless CK_GOREF_BIN is set)
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
+# the integration tests (tests/goref_deadline_pool.rs) see the crate with the test-only clock;
+# dev-dependency features stay out of normal builds (resolver 2)
+core-ebpf-udp-nat = { path = ".", features = ["test-clock"] }
