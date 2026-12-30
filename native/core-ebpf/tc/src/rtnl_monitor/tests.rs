@@ -9,7 +9,7 @@
 //! | 5 | unparsable buffers are updates; an empty one is not | monitor_linux.go:129-132 | `filter_cases` |
 //! | 5a | N1: fewer than 16 trailing bytes end the split without an error | syscall/netlink_linux.go:127 | `n1_trailing_bytes_are_ignored` |
 //! | 5b | N2: the 4-aligned message length is checked against the buffer (EINVAL → update) | syscall/netlink_linux.go:141-143 | `n2_aligned_length_is_checked` |
-//! | 5c | N3: an attribute shorter than 4 or longer than what remains is EINVAL (update); the attribute type is compared raw, flag bits included; an aligned length past the end is an update (decision: Go panics) | syscall/netlink_linux.go:157-188 | `n3_attribute_errors_and_raw_types` |
+//! | 5c | N3: an attribute shorter than 4 or longer than what remains is EINVAL (update); the attribute type is compared raw, flag bits included; an aligned length past the end is an update (decision: NetProxy, GOOS=android, never parses — every read is an update; Go linux panics) | syscall/netlink_linux.go:157-188, monitor_linux.go:118 | `n3_attribute_errors_and_raw_types`, `android_reads_skip_the_filter` |
 //! | 5d | the whole filter equals a literal transcription of the Go code over random (mostly malformed) buffers | monitor_linux.go:128-155 + syscall | `prop_matches_go_transcription` |
 //! | 6 | several messages: any qualifying one makes the buffer an update | monitor_linux.go:133 (ContainsFunc) | `filter_cases` |
 //! | 7 | debounce: first emits at once, a burst collapses into one at window end, quiet window ends | monitor_linux.go:157-188 | `debounce_sequence`, `debounce_thread_collapses_bursts` |
@@ -147,7 +147,8 @@ fn n3_attribute_errors_and_raw_types() {
     buf.extend_from_slice(&[0; 10]);
     buf.extend_from_slice(&p);
     buf.resize((buf.len() + 3) & !3, 0);
-    assert!(is_network_update(&buf), "decision: Go panics here; counted as an update");
+    assert!(is_network_update(&buf), "decision: as NetProxy on android, where this read is an update unparsed");
+    assert!(read_is_update(true, false, &buf));
 }
 
 /// A literal transcription of sing-tun monitor_linux.go:128-155 with Go's `syscall` parsers
@@ -461,4 +462,22 @@ fn privileged_link_event_reaches_callback() {
     ip(&["link", "del", &name]);
     got.expect("link event did not reach the callback");
     m.close().unwrap();
+}
+
+/// monitor_linux.go:118: on Android (NetProxy's GOOS=android build) every read is an update
+/// without parsing, including one the filter would drop; elsewhere only an ENOBUFS read skips it.
+#[test]
+fn android_reads_skip_the_filter() {
+    let mut p = vec![0u8; RTMSG_LEN];
+    p[1] = 24;
+    p.extend_from_slice(&8u16.to_ne_bytes());
+    p.extend_from_slice(&RTA_GATEWAY.to_ne_bytes());
+    p.extend_from_slice(&[0; 4]);
+    let dropped = nlmsg(RTM_NEWROUTE, &p);
+    assert!(!is_network_update(&dropped));
+    assert!(!read_is_update(true, true, &dropped), "linux: a gateway prefix route is filtered");
+    assert!(read_is_update(true, false, &dropped), "android: no filter");
+    assert!(read_is_update(false, true, &dropped), "ENOBUFS: an update whatever the buffer");
+    assert!(read_is_update(true, false, &[]), "android: even an empty read");
+    assert!(!read_is_update(true, true, &[]), "linux: an empty buffer holds no update");
 }

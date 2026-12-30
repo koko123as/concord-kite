@@ -111,9 +111,13 @@ fn route_message_is_update(ty: u16, payload: &[u8]) -> bool {
 /// Its own parser rather than `probe::netlink::attributes`, which masks the type and stops quietly.
 ///
 /// Decision: an attribute whose unaligned length fits but whose 4-aligned length passes the end is
-/// `None` too. Reference: Go advances with `b = b[rtaAlignOf(a.Len):]`, which panics there (the
-/// slice's low bound passes its length). Reason: as N4, a panic cannot be ported; malformed input
-/// counts as an update.
+/// `None` too, so the buffer is an update. Reference (NetProxy): NetProxy builds sing-box with
+/// GOOS=android (NetProxy-Magisk .github/workflows/update-resources.yml:107, tests/ci_verify.sh:37),
+/// and on android sing-tun's `loopRead` never calls `isNetworkUpdate` (monitor_linux.go:118): every
+/// read, this buffer included, is an update — which our Android path does too ([`read_is_update`]
+/// with `filter == false`). Reason: on the platform NetProxy runs on, such a buffer is observably
+/// an update; only the non-Android path parses it, where Go's `b = b[rtaAlignOf(a.Len):]` panics
+/// (the slice's low bound passes its length) and a panic cannot be ported.
 fn route_attribute_types(mut b: &[u8]) -> Option<Vec<u16>> {
     let mut types = Vec::new();
     while b.len() >= 4 {
@@ -438,11 +442,18 @@ fn read_loop(fd: OwnedFd, closed: Arc<AtomicBool>, log: MonitorLog, filter: bool
                 return;
             }
         }
-        if read_err.is_none() && filter && !is_network_update(&buffer[..n as usize]) {
+        if !read_is_update(read_err.is_none(), filter, &buffer[..n.max(0) as usize]) {
             continue;
         }
         let _ = updates.try_send(());
     }
+}
+
+/// monitor_linux.go:118 `if err == nil && runtime.GOOS != "android" && !isNetworkUpdate(buffer[:n])
+/// { continue }`: `filter` is `!android`; a read that failed with ENOBUFS (`read_ok == false`) and
+/// every read on Android are updates without looking at the buffer.
+fn read_is_update(read_ok: bool, filter: bool, buffer: &[u8]) -> bool {
+    !(read_ok && filter && !is_network_update(buffer))
 }
 
 /// The debouncer thread around [`UpdateDebounce`].
