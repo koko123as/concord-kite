@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// One write(2) per line: `writeln!` on a File writes the text and the newline separately, and
+/// two handler threads appending at once then interleave ("{a}{b}\n\n"), losing both lines.
 fn append_line(f: &Path, line: &str) {
     if let Ok(mut h) = OpenOptions::new().create(true).append(true).open(f) {
-        let _ = writeln!(h, "{line}");
+        let _ = h.write_all(format!("{line}\n").as_bytes());
     }
 }
 
