@@ -109,7 +109,11 @@ fn kitecn() {
 
     // ---- bad lists: the old file stays, no reload, the reason in the answer and service.log
     let bad: Vec<(&str, String, &str)> = vec![
-        ("html", "<!doctype html><title>404</title>\n".repeat(1200), "不是网段列表（<!doctype html><title>404</title>）"),
+        (
+            "html",
+            "<!doctype html><title>404</title>\n".repeat(1200),
+            "不是网段列表（<!doctype html><title>404</title>）",
+        ),
         ("short", list(0, 999), "只有 999 个网段，少于 1000"),
         ("prefix", list(0, 1100) + "10.9.9.0/33\n", "不是网段列表（10.9.9.0/33）"),
         ("empty", String::new(), "只有 0 个网段，少于 1000"),

@@ -296,3 +296,17 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
 | `tests/service.rs` 设 `GEO_AUTO_UPDATE=0` 一行 | 删除（键已退役） |
 | `tests/entries/golden.txt` "ui: - settings.ini: GEO_AUTO_UPDATE added"、"GEO_UPDATE_HOURS added" 与 settings.def / settings.ini 哈希 | 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）：两键不再写入，其余转录不变 |
 | `files/settings.ini`、`tests/settings/*.out` / `*.log` | 重生成（`concordd settings ini`、逐个 `concordd settings migrate`）：不再写 GEO_* 两键；装有旧值的样本多两行 `INFO: GEO_* 已不再使用` |
+
+## b4 kite-cn：面板资源页 geo_update → kitecn_update（feat/b4-panel-kitecn；tests/panel/e2e.py、tests/panel_e2e.rs）
+
+面板资源页的「全部更新」（`?a=geo_update`，b3 geo 起 404）改为「更新国内网段」（`?a=kitecn_update`，回 `{ok,message}`，失败保留旧列表）；`api.ts` 超时表 `geo_update` 改名 `kitecn_update`（同为下载时限 180 秒）；更新页删除 `GEO_AUTO_UPDATE` / `GEO_UPDATE_HOURS` 两行（键已 `@retired`），随之删除只有它用的 `IntSetting`（schema 6 起没有可编辑整数键）。资源页脚注改为「Geo 数据随模块更新」。
+
+| 原断言（e2e.py） | 新断言 / 去向 |
+|---|---|
+| "resources: geo update (geo_update, concordd geo: newer databases)" | "resources: kite-cn update (kitecn_update: the new list's count)"（panel-curl 替身对 `/cn.list` 回 1000 条，横幅 `kite-cn 网段已更新（1000 条）`）；新增反向 "resources: no Geo database update (geo_update gone; the databases ship with the module)" |
+| "resources: core reloaded after the geo update" | "resources: core reloaded after the kite-cn update"（同样断言 `service reload`） |
+| "settings: 更新 / 自动更新 Geo 数据 (GEO_AUTO_UPDATE …)"（toggle） | 反向 "settings: no 自动更新 Geo 数据 switch (GEO_AUTO_UPDATE retired with geo.rs)" |
+| "settings: 更新 / Geo 更新间隔 (GEO_UPDATE_HOURS=48)"（text_setting） | 反向 "settings: no Geo 更新间隔 row (GEO_UPDATE_HOURS retired with geo.rs)" |
+| "settings: GET settings returns the saved values"（含 `GEO_UPDATE_HOURS == "48"`） | 同意图 "settings: GET settings returns the saved values (no retired GEO_* key)"：SUB_UA 仍断言已保存，GEO_UPDATE_HOURS 改为断言不在 `editable` 中 |
+
+`tests/panel_e2e.rs`：`run/geo.stamp`（让自动 Geo 更新不到期）改为写 `run/providers/kite-cn.txt` 与新的 `run/kite-cn.stamp`（updater 的每日刷新不到期，只有面板按钮下载），daemon 设 `KITE_CN_URL`；`common/stub.rs` panel-curl 的 Geo 分支（country-lite.mmdb / geosite.dat 及其 .sha256sum）换成 `/cn.list`，`sha256sum_stdin` 随之删除。

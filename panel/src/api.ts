@@ -64,7 +64,7 @@ export function timeoutFor(a: string, q: Query = {}, post = false): number {
       return s(180 + 90);
     case 'profile_update':
       return q.id ? s(180 + 90) : s(300 + 90);
-    case 'geo_update':
+    case 'kitecn_update':
       return s(180);
     case 'core':
       return q.op === 'stop' ? s(45) : s(120 + 15);

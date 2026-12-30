@@ -361,9 +361,10 @@ def main():
         open_tool("资源")
         page.wait_for_selector(".row >> text=Country.mmdb")
         shot("13-resources")
-        page.locator(".btn", has_text="全部更新").click()
-        check(banner("已更新: Country.mmdb GeoSite.dat，核心已重载"), "resources: geo update (geo_update, concordd geo: newer databases)")
-        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the geo update")
+        check(page.locator(".btn", has_text="全部更新").count() == 0, "resources: no Geo database update (geo_update gone; the databases ship with the module)")
+        page.locator(".btn", has_text="更新国内网段").click()
+        check(banner("kite-cn 网段已更新（1000 条）"), "resources: kite-cn update (kitecn_update: the new list's count)")
+        check(wait_for(lambda: calls_has("service reload")), "resources: core reloaded after the kite-cn update")
         page.locator(".row", has_text="ads").locator("[aria-label='更新']").click()
         check(wait_for(lambda: ctl(lambda c: c.get("m") == "PUT" and c.get("p") == "/providers/rules/ads")), "resources: rule provider update")
         back()
@@ -541,8 +542,8 @@ def main():
         back()
         open_tool("更新")
         toggle("更新", "自动更新订阅", "SUB_AUTO_UPDATE")
-        toggle("更新", "自动更新 Geo 数据", "GEO_AUTO_UPDATE")
-        text_setting("更新", "Geo 更新间隔", "GEO_UPDATE_HOURS", "48")
+        check(row("自动更新 Geo 数据").count() == 0, "settings: no 自动更新 Geo 数据 switch (GEO_AUTO_UPDATE retired with geo.rs)")
+        check(row("Geo 更新间隔").count() == 0, "settings: no Geo 更新间隔 row (GEO_UPDATE_HOURS retired with geo.rs)")
         page.locator(".btn", has_text="检查更新").click()
         check(wait_for(lambda: page.locator(".row", has_text="可更新").count() > 0), "update: check (update op=check)")
         # the core ships with the module and has no update of its own (b3): no core row, the section says so
@@ -559,7 +560,7 @@ def main():
 
         # the settings API agrees with settings.ini (nothing sent that it would refuse)
         s = page.evaluate("fetch('/cgi-bin/api?a=settings',{headers:{'X-Token':localStorage.getItem('concord/token')}}).then(r=>r.json())")
-        check(s["editable"]["SUB_UA"] == "clash.meta e2e" and s["editable"]["GEO_UPDATE_HOURS"] == "48", "settings: GET settings returns the saved values")
+        check(s["editable"]["SUB_UA"] == "clash.meta e2e" and "GEO_UPDATE_HOURS" not in s["editable"], "settings: GET settings returns the saved values (no retired GEO_* key)")
         check(not re.search(r"^DATAPLANE=", read(os.path.join(DATA, "settings.ini")), re.M), "settings: no DATAPLANE written")
 
         # ------------------------------------------------------------ access control
