@@ -19,6 +19,7 @@
 //! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
+//! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 
 pub mod attach;
@@ -32,6 +33,7 @@ pub mod netlink;
 pub mod policy;
 pub mod policy_update;
 pub mod sys;
+pub mod target;
 
 pub use error::{TcError, TcErrorKind};
 
