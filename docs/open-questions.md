@@ -250,6 +250,14 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   删 iptables 块，改为 BOOTMODE=true 且 `/data/adb/concord/bin/concordd` 可执行时先 `pidof` 记核心是否在跑，再调旧版
   `service stop`（结果忽略，同 :110）；`concordd install` 之后核心原先在跑就 `service start`（同 :113-121 恢复）。
   与旧流程「升级时接管运行中的核心」的差异：现在核心会被停一次再由新版启动（推断：与 NetProxy 热更新一致）。
+  **审查退回后补齐（决定 + 参考 + 理由）**：① 旧版 `service stop` 失败（退出码非 0，同 NetProxy :110 只看退出码）时不更新、恢复服务
+  并 abort（参考 customize.sh:274 `stop_proxy_if_running || return 1`、:319-322 未提交则 restore_live_service；理由：NetProxy 停服失败
+  不提交热更新，本模块的热更新就是 `concordd install` 本身，abort 让管理器保留旧模块，推断这是最接近「保留暂存、不提交」的等价）；
+  ② 停过就恢复（:115-120，以 SERVICE_STOPPED 为条件，安装失败时也恢复 :319-322）：核心原先在跑 → `service start`（= NETPROXY_START=resume）；
+  原先不在跑（idle）只需守护进程，r9 的 `service stop` 只停核心与 eBPF、不停面板守护进程（确认：main 分支 service.rs `fn stop`
+  = web core-stop + ebpf down + stop_core），新版守护进程由 `concordd install` 的 `web restart` 拉起，故不另起；
+  ③ BOOTMODE=false（Recovery）不停不起。`tests/entries.sh` 新增 pidof 桩与旧版 concordd 桩六例：核心在跑/不在跑、stop 失败×2、
+  Recovery、停后安装失败。
 - Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
   默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
 - Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—

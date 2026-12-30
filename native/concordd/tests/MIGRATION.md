@@ -25,7 +25,7 @@
 
 | 原行为 | 新位置 | 说明 |
 |---|---|---|
-| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | 旧版本自己的停止路径：`customize.sh` 在 BOOTMODE=true 且已装旧版时调 `/data/adb/concord/bin/concordd service stop`（r9 的停止路径跑 `ebpf.rs` → `aux_down(true)`），结果忽略；装前核心在跑的话装完 `service start` | Q-A（docs/open-questions.md），照 NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running`（调 `$LIVE_DIR/bin/netproxyd stop`）与 :113-121 `restore_live_service`。安装器本身不再运行任何 iptables（原 Q9 的 Shell 清理块退役）。`tests/entries.sh` 静态检查：该块调 `service stop` 与 `service start`、不含 iptables/ip6tables，其余仍 ≤4 行；golden `tests/entries/golden.txt` 按新 customize.sh 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）。r9 停止路径是否覆盖所有链：推断（按 r9 源码 `ebpf.rs` 停止时 `aux_down(true)`），真机待核 |
+| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | 旧版本自己的停止路径：`customize.sh` 在 BOOTMODE=true 且已装旧版时调 `/data/adb/concord/bin/concordd service stop`（r9 的停止路径跑 `ebpf.rs` → `aux_down(true)`），结果忽略；装前核心在跑的话装完 `service start` | Q-A（docs/open-questions.md），照 NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running`（调 `$LIVE_DIR/bin/netproxyd stop`）与 :113-121 `restore_live_service`。旧版 stop 失败（退出码非 0）则恢复服务并 abort、不更新（:274、:319-322）；停过后安装失败也恢复（`tests/entries.sh` 六个行为用例）。安装器本身不再运行任何 iptables（原 Q9 的 Shell 清理块退役）。`tests/entries.sh` 静态检查：该块调 `service stop` 与 `service start`、不含 iptables/ip6tables，其余仍 ≤4 行；golden `tests/entries/golden.txt` 按新 customize.sh 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）。r9 停止路径是否覆盖所有链：推断（按 r9 源码 `ebpf.rs` 停止时 `aux_down(true)`），真机待核 |
 
 ## 按原则 2 删除的功能（NetProxy 没有；用户 2026-12-30 定案第 5 项）
 
