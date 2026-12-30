@@ -797,6 +797,10 @@ impl PolicyUpdater {
 }
 
 #[cfg(test)]
+#[path = "policy_update_goref.rs"]
+mod goref;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::policy::Decision;
