@@ -82,6 +82,13 @@ impl<B: DataPlaneBackend, R: Closable, D: Closable, A: Closable> DataPlaneParts<
         self.retired_deliveries.retain(|d| !d.is_closed());
     }
 
+    /// C6: `closeRetired` as `reconcile` / `repairInfrastructure` call it (tc_dataplane.go:1088-1096).
+    pub fn close_retired_result(&mut self) -> Result<(), TcError> {
+        let mut errs = Vec::new();
+        self.close_retired(&mut errs);
+        join(errs).map_or(Ok(()), Err)
+    }
+
     /// C1-C4: `Close`; `in_namespace` runs the routing close inside the private namespace.
     pub fn close(
         &mut self,
