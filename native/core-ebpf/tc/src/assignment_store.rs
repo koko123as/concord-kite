@@ -242,6 +242,9 @@ pub fn has_mirror(value: &TcAssignValue, protocol: u8) -> bool {
 /// The held sweep lock (`sweepAccess`), see [`TcAssignmentStore::lock_sweep`].
 pub struct SweepGuard<'a>(std::sync::MutexGuard<'a, SweepState>);
 
+/// The store's `access` held by [`crate::backend::TcBackend::close`].
+pub(crate) struct CloseGuard<'a>(std::sync::RwLockWriteGuard<'a, Option<Runtime>>);
+
 /// tc_assignment.go:135 `tcAssignmentStore` with the parts of `TCBackend` its calls guard.
 pub struct TcAssignmentStore {
     /// `b.access` over `b.runtime` and `b.control.NetworkGeneration`
@@ -348,8 +351,20 @@ impl TcAssignmentStore {
 
     /// [`Self::close`] with the sweep lock already held.
     pub fn close_with_sweep(&self, sweep: &mut SweepGuard<'_>) {
-        let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rt) = guard.take() {
+        let guard = self.lock_for_close();
+        self.close_locked(guard, sweep);
+    }
+
+    /// tc.go:1459-1462: the flow store's `access` (and with it the return-route state, which is
+    /// only reached through it) taken by Close before it touches the object, so no lookup, release
+    /// or return-route call is in flight while the object's maps are closed.
+    pub(crate) fn lock_for_close(&self) -> CloseGuard<'_> {
+        CloseGuard(self.access.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// tc.go:1473 `flowStore.reset()` under the locks Close holds.
+    pub(crate) fn close_locked(&self, mut guard: CloseGuard<'_>, sweep: &mut SweepGuard<'_>) {
+        if let Some(rt) = guard.0.take() {
             if let Some(returns) = rt.maps.returns.as_deref() {
                 returns.reset();
             }

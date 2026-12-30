@@ -51,6 +51,22 @@ pub struct Interfaces {
     pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+impl Interfaces {
+    /// sing-box `lifecycle_resources.go:166-171` `setTCDataPlane` (reF1nd e04d310): the data plane
+    /// is replaced and a pending network generation of the previous one is dropped, under the same
+    /// lock the round and the network-change callback borrow the plane under (I2: so the identity
+    /// check of `applyTCNetworkGenerationLocked`, interface_events.go:111-130, always holds here).
+    pub fn set_tc_data_plane(&mut self, plane: TcPlane) {
+        self.state.replace_tc_data_plane(&mut self.tc, Some(plane));
+    }
+
+    /// `lifecycle_resources.go:173-180` `takeTCDataPlane`: the data plane taken out, the pending
+    /// network generation dropped with it.
+    pub fn take_tc_data_plane(&mut self) -> Option<TcPlane> {
+        self.state.replace_tc_data_plane(&mut self.tc, None)
+    }
+}
+
 /// The listener's lifecycle lock over [`Interfaces`].
 pub type SharedInterfaces = Arc<Mutex<Interfaces>>;
 

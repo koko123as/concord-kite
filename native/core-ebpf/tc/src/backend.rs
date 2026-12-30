@@ -20,6 +20,7 @@
 //! | K6 | Close twice: the second finds no runtime and returns nil | tc.go:1463-1465 |
 //! | K7 | IsClosed / the janitor's sweeper see the closed runtime; set_network_generation after close is EBADF | tc.go:660-673, 766-770; tc_maintenance.go:126-145 |
 //! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
+//! | K9 | Close holds the flow store's access (and so the return-route state) before it closes the object: a lookup in flight finishes before the object is closed | tc.go:1459-1462, 1468 |
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -182,10 +183,13 @@ impl TcBackend {
 
     /// tc.go:1450-1482 `Close`. Lock order as upstream (1454-1462): the sweep first (the store's
     /// sweep lock is taken by the sweep before its own `access`, so Close waits for a running
-    /// sweep rather than closing maps under it), then `access`, then the return-route state.
+    /// sweep rather than closing maps under it), then `access` (here `inner`, then the flow store's
+    /// `access`), then the return-route state (reached only through the flow store's `access`).
+    /// All are held before the runtime check and the object close (K9).
     pub fn close(&self) -> Result<(), TcError> {
         let mut sweep = self.store.lock_sweep();
         let mut g = self.lock();
+        let flows = self.store.lock_for_close();
         let Some(mut objects) = g.objects.take() else {
             return Ok(());
         };
@@ -194,8 +198,8 @@ impl TcBackend {
         let _ = control.update(control_maps.as_mut(), |c| c.enabled = 0);
         let close_err = objects.close(*self_map_external, *self_storage_external).err();
         control.mark_closed();
-        // 1473 flowStore.reset(); the sweep lock is already held here
-        self.store.close_with_sweep(&mut sweep);
+        // 1473 flowStore.reset(); the sweep lock and the store's access are already held here
+        self.store.close_locked(flows, &mut sweep);
         // 1474: only the self-map flag is cleared (selfStorageExternal stays as it was)
         *self_map_external = false;
         close_err.map_or(Ok(()), Err)

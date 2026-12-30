@@ -673,3 +673,24 @@ fn warnings_shared_outside_state_lock() {
     t.join().unwrap();
     drop(held);
 }
+
+/// I2: sing-box lifecycle_resources.go:166-180 `setTCDataPlane` / `takeTCDataPlane` (reF1nd
+/// e04d310) drop the pending network generation with the data plane they replace or take, so the
+/// next round's reconcile (interface_reconcile.go:97) does not apply it to another data plane.
+#[test]
+fn replacing_the_data_plane_drops_the_pending_generation() {
+    let mut st = state();
+    let mut slot: Option<Plane> = None;
+    st.pending_tc_network_generation = 7;
+    assert!(st.replace_tc_data_plane(&mut slot, Some(Plane::default())).is_none());
+    assert_eq!(st.pending_tc_network_generation, 0);
+    assert!(slot.is_some());
+    st.pending_tc_network_generation = 8;
+    let old = st.replace_tc_data_plane(&mut slot, Some(Plane { closed: true, ..Default::default() }));
+    assert!(old.is_some_and(|p| !p.closed), "the previous data plane is handed back");
+    assert_eq!(st.pending_tc_network_generation, 0);
+    st.pending_tc_network_generation = 9;
+    let taken = st.replace_tc_data_plane(&mut slot, None);
+    assert!(taken.is_some_and(|p| p.closed) && slot.is_none());
+    assert_eq!(st.pending_tc_network_generation, 0);
+}
