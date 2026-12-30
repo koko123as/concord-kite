@@ -13,6 +13,7 @@
 //!   rebuild-required invalidation (`TCBackend.{Enable, Disable, Set*, invalidateLocked}`).
 //! - [`policy`]: destination CIDR policy updates and the dynamic control flags of a runtime policy
 //!   update, each behind `kernel_compat::check_lpm_trie_policy_compatibility`.
+//! - [`policy_update`]: `TCBackend.UpdatePolicy` (every mutable policy map, LIFO rollback).
 //! - [`attach`]: clsact filter attach / detach per interface role with rollback
 //!   (`updateTCInterfaceAttachmentWithOps`); [`netlink`] is the rtnetlink implementation.
 //! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
@@ -29,6 +30,7 @@ pub mod janitor;
 pub mod monitor;
 pub mod netlink;
 pub mod policy;
+pub mod policy_update;
 pub mod sys;
 
 pub use error::{TcError, TcErrorKind};

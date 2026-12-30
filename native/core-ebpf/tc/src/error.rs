@@ -12,6 +12,10 @@ pub enum TcErrorKind {
     Invalid,
     /// The LPM trie gate refused the write (deterministic for this kernel).
     LpmRefused,
+    /// `ErrPolicyCapacity`: the policy does not fit the map it goes to.
+    Capacity,
+    /// `ErrImmutablePolicy`: a part of the policy fixed at load time changed.
+    Immutable,
     /// A kernel operation (map update, netlink) failed.
     Kernel,
 }
@@ -153,4 +157,20 @@ mod operation_tests {
             .message
             .starts_with("eBPF data plane is not supported"));
     }
+}
+
+/// The policy updater's classification (`inbound_policy.go::isDeterministicPolicyError`): capacity,
+/// unsupported (the LPM gate) and immutable errors are not retried; a rebuild-required backend is
+/// unrecoverable; anything else is worth a retry.
+pub fn policy_error(e: &TcError) -> core_ebpf_config::ruleset_retry::PolicyError {
+    use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
+    let kind = match e.kind {
+        TcErrorKind::Capacity => PolicyErrorKind::Capacity,
+        TcErrorKind::Immutable => PolicyErrorKind::Immutable,
+        TcErrorKind::LpmRefused => PolicyErrorKind::Unsupported,
+        _ => PolicyErrorKind::Other,
+    };
+    let mut p = PolicyError::new(kind, e.message.clone());
+    p.unrecoverable = matches!(e.kind, TcErrorKind::RebuildRequired | TcErrorKind::Closed);
+    p
 }
