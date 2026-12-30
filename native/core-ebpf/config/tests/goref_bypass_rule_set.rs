@@ -8,7 +8,7 @@
 //! Random runs (proptest): both scopes get rule sets (tags, possibly shared between the scopes or
 //! listed twice), initial destinations and backends in `policyBackends` order (local: TC, cgroup;
 //! shared: TC, packet_rewrite); then start / stop, rule-set content changes and callbacks,
-//! dirty refreshes, retries (both and local only) and direct refreshes, each with scripted
+//! dirty refreshes, retries (both and local only), direct refreshes and `reconcile` (N1b), each with scripted
 //! backend answers (every apply call takes the next result: success or an error; then
 //! `RequiresRebuild` flags). After every step both sides must agree on the result, the backend
 //! calls in order with the policy each got, the warnings (logger and policy limiter apart), the
@@ -192,6 +192,10 @@ enum Op {
     Retry,
     RetryLocal,
     Refresh { shared: bool, startup: bool },
+    // N1b: `reconcile(is_retry)`, the tc monitor's `UpdaterRuleSet` contract. Go: `true` is
+    // `retryBypassRuleSetIfNeededLocked`, `false` the worker's `refreshDirtyRuleSets`, whose only
+    // failure signal is `notifyTCInterfaceUpdate` (:157-159), read as `recoverable`.
+    Reconcile { is_retry: bool },
 }
 
 /// One step: the op plus the scripted answers ("scope/name" -> results) and RequiresRebuild flags.
@@ -231,6 +235,7 @@ fn step() -> impl Strategy<Value = Step> {
         3 => Just(Op::Retry),
         1 => Just(Op::RetryLocal),
         1 => any::<(bool, bool)>().prop_map(|(shared, startup)| Op::Refresh { shared, startup }),
+        3 => any::<bool>().prop_map(|is_retry| Op::Reconcile { is_retry }),
     ];
     let script = prop::collection::vec((0usize..4, prop::collection::vec(prop::bool::weighted(0.4), 0..3)), 0..3);
     let rebuild = prop::collection::vec((0usize..4, prop::bool::weighted(0.2)), 0..2);
@@ -416,6 +421,11 @@ fn run(setup: &Setup, steps: &[Step]) -> Result<(), TestCaseError> {
                 req["shared_scope"] = json!(shared);
                 req["startup"] = json!(startup);
                 scopes.refresh(*shared, *startup, &mut host).err().map_or(Value::Null, |e| json!(e.to_string()))
+            }
+            Op::Reconcile { is_retry } => {
+                req["op"] = json!("reconcile");
+                req["is_retry"] = json!(is_retry);
+                outcome(scopes.reconcile(*is_retry, &mut host))
             }
         };
         let theirs = go.call(&req);
