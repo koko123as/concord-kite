@@ -145,18 +145,6 @@ impl<S> UdpSessionRegistry<S> {
         retire();
     }
 
-    /// The conditional delete of `udp_client_state.go::deleteIfUnownedEmpty`: removes `expected`
-    /// when it is still the current generation and `retire` (run under the exclusive shard lock,
-    /// before the payload's own lock) agrees.
-    pub fn remove_if(&self, key: &UdpSessionKey, expected: &Arc<S>, retire: impl FnOnce(&Arc<S>) -> bool) -> bool {
-        let mut shard = self.shard(key).write().unwrap();
-        if !shard.get(key).is_some_and(|s| Arc::ptr_eq(s, expected)) || !retire(expected) {
-            return false;
-        }
-        shard.remove(key);
-        true
-    }
-
     /// count: a point-in-time estimate, one shard at a time (diagnostics only).
     pub fn count(&self) -> usize {
         self.shards.iter().map(|s| s.read().unwrap().len()).sum()
@@ -317,10 +305,6 @@ mod tests {
         r.apply(&k, || Arc::new(3), |s| applied += **s);
         r.apply(&k, || panic!(), |s| applied += **s);
         assert_eq!((applied, r.count()), (6, 1));
-        let current = r.load(&k).unwrap();
-        assert!(!r.remove_if(&k, &Arc::new(3), |_| true), "not the current generation");
-        assert!(!r.remove_if(&k, &current, |_| false) && r.current(&k, &current));
-        assert!(r.remove_if(&k, &current, |_| true) && r.count() == 0);
         r.apply(&k, || Arc::new(3), |_| {});
         let fresh = r.claim(&key("192.0.2.9:1"), || Arc::new(9), |_| panic!(), None);
         assert_eq!(*fresh, 9);
