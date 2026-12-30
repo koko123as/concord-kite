@@ -86,6 +86,10 @@ fn oracle() -> Option<&'static Mutex<Oracle>> {
 /// How many Go answers had a non-zero expected fingerprint with some nil and some non-nil slices
 /// (the P5 situation where `reflect.DeepEqual` could tell nil from empty).
 static MIXED_NIL_FINGERPRINTS: AtomicUsize = AtomicUsize::new(0);
+/// Compared steps by Go outcome (coverage report): settled, recoverable, unrecoverable; then
+/// steps where the Go expected fingerprint was the zero value.
+static OUTCOMES: [AtomicUsize; 4] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static STEPS: AtomicUsize = AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------------------------
 // inputs
@@ -266,6 +270,16 @@ fn outcome_str(o: PolicyOutcome) -> &'static str {
 
 /// Drops the Go-only `expected_fp_nil` detail (counted for the report) before the comparison.
 fn strip_go(mut go: Value) -> Value {
+    STEPS.fetch_add(1, Ordering::Relaxed);
+    match go.get("outcome").and_then(Value::as_str) {
+        Some("settled") => OUTCOMES[0].fetch_add(1, Ordering::Relaxed),
+        Some("recoverable") => OUTCOMES[1].fetch_add(1, Ordering::Relaxed),
+        Some("unrecoverable") => OUTCOMES[2].fetch_add(1, Ordering::Relaxed),
+        _ => 0,
+    };
+    if go["local"]["expected_fp_zero"] == json!(true) || go["shared"]["expected_fp_zero"] == json!(true) {
+        OUTCOMES[3].fetch_add(1, Ordering::Relaxed);
+    }
     for scope in ["local", "shared"] {
         let s = go[scope].as_object_mut().unwrap();
         let nil = s.remove("expected_fp_nil").unwrap();
@@ -466,7 +480,7 @@ fn run_apply(oracle: &mut Oracle, local: bool, shared: bool, specs: &[TargetSpec
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 384, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
     #[test]
     fn reconcile_state_machine_matches_go(
@@ -493,5 +507,15 @@ proptest! {
 #[test]
 fn report_mixed_nil_fingerprints() {
     // informational: printed with --nocapture after the properties ran in the same process
-    eprintln!("P5 mixed nil/empty Go fingerprints seen so far: {}", MIXED_NIL_FINGERPRINTS.load(Ordering::Relaxed));
+    let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+    eprintln!(
+        "goref policy update: {} compared answers; outcomes settled/recoverable/unrecoverable {}/{}/{}; \
+         zero expected fingerprint in {}; P5 mixed nil/empty Go fingerprints {}",
+        n(&STEPS),
+        n(&OUTCOMES[0]),
+        n(&OUTCOMES[1]),
+        n(&OUTCOMES[2]),
+        n(&OUTCOMES[3]),
+        n(&MIXED_NIL_FINGERPRINTS)
+    );
 }
