@@ -216,3 +216,32 @@ ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
 - **要改（确认）**：`native/core-ebpf/udp-nat/tests/goref_client_state.rs`:393、:441 仍调已删除的 `UdpClientTable::bind_tc_assignment` / `delete_if_unowned_empty`，
   `cargo test -p core-ebpf-udp-nat`（CI release.yml:257 不带 --lib）编译失败；送审只跑了 `--lib`。需把差分的 `Op::Bind`/`Op::DeleteUnowned` 改为钉住版语义（state 级一次、无表级删除），
   并同步仓库外 Go 驱动到 beta.6-reF1nd.1；文件头仍写 8fcc403，一并改。改完跑 `cargo test -j1 -p core-ebpf-udp-nat`（全部 target）。
+
+# 第六轮（review/round6，接第五轮）
+
+基线同第五轮页首，但 sing-tun / sing 按出货核心改为 reF1nd/sing-tun@6aa3075、reF1nd/sing@12cf03d（handoff r5 一.2）。
+本轮 Go 源码从 proxy.golang.org 取模块 zip（仓库外）。附带核实（确认）：reF1nd/sing-box e04d310 go.mod 的 replace 块里还有
+`github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8`；proxy 的 `.info` 显示 v0.1.0-beta.8 的
+Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 CHIZI-0618 伪版本同一提交，所以 sing-ebpf 基线不受 replace 影响。
+
+## 16. feat/netproxy-align@7965ff9（B8 源 MAC 不规范化）— 放行
+对照 CHIZI-0618/sing-ebpf 57b271b `internal/core/policy_compiler.go`:128-137、`policy_runtime.go`:335-340。
+- 行为（确认）：Go 逐条 `append` 到 include/exclude，先校验 `Action.Valid()`，不排序不去重；Rust 删 `canonicalize_mac_addresses` 后循环与 Go 逐行一致
+  （无效动作报 `invalid <name> source MAC decision`，PASS → exclude，否则 include）。下游只用 `is_empty()`（tc_flags）和长度（loader plan 的
+  `source_mac_map_capacity`），重复键写 Hash 图结果相同，推断无其他影响。
+- 单测 `b8_source_macs_keep_rule_order_and_duplicates` 注明 policy_compiler.go:128-137（确认）；上游 policy_test.go 只有单 MAC 用例（:157），已有移植。
+- 清单外改动：无（diff 只有 policy.rs 与 docs/open-questions.md）。小瑕疵不阻塞：open-questions.md 写的函数名 `compile_scope_policy`，实际是 `compile_action_scope`。
+- 本地 @7965ff9：`cargo +stable test --release -j1 -p core-ebpf-config`（release.yml:262）253/0（确认）；policy.rs rustfmt 干净（确认）；
+  `fmt --all --check` 在该提交仍报 runtime-core/src/retry.rs:269（Q-I 已知退回项，非 B8）；concordd fmt 报 ebpfdiag.rs:147、settings.rs:1085（Q-H 范围）。
+  无 Go 文件、无本机路径（确认）。
+
+## 17. feat/b1b-ext-3@48f1e75 中 `TcAssignmentStore::close` 先取 sweep 锁（对已放行 4f1f3b2 的改动）— 放行
+对照 57b271b `tc.go`:1450-1482、`tc_flow_store.go`:13-38、`tc_assignment.go`:539-542。
+- 4f1f3b2：先 `access` 写锁清 runtime/returns/consume/release，放掉 `access` 后才取 sweep 锁重置 SweepState。
+  48f1e75：先 sweep 锁 → `access` 写锁 → 同样的清理 → 在仍持 sweep 锁时重置 SweepState。
+- Go（确认）：`tcAssignmentStore.reset` 自身不取锁，唯一调用点是 `Close` 里的 `flowStore.reset()`（:1473），此时已持 sweepAccess → access → returns.access；
+  sweepRemoved/sweepScratch/candidates 在锁内清。新版 Rust 与之一致，旧版是在锁外清（旧版的偏离）。
+- 死锁（确认）：Rust sweep 是 sweep → store.access(read)（flow_sweep.rs:147-148）；Close 是 sweep → backend inner → store.access(write)，次序同向。
+  生产路径只有 `TcBackend::close` 走 `close_with_sweep`；独立的 `store.close()` 只被测试调用（grep）。
+- 单测 K8 `k8_close_waits_for_the_sweep_lock` 注明 tc.go:1454-1462（确认）。returns 锁比 Go 取得晚的问题沿用 §13 的接线复核，不变。
+- 测试：该提交已随 75f0491 合入 integrate/ebpf，CI 52709918404@3b0a6cf success（队列记录，未本地复跑，推断覆盖 `-p core-ebpf-tc`）。
