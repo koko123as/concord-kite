@@ -129,7 +129,7 @@ pub fn start_config(spec: &InboundSpec, deps: &ListenerDeps) -> StartConfig {
         shared_interfaces: spec.shared_options.interface.clone(),
         cgroup_path: spec.data_planes.cgroup_path.clone(),
         policy: RtPolicy {
-            // concord's pre-match is always empty (docs/ebpf-config.md, settled).
+            // e04d310 needLPMPolicy (lifecycle_start.go:564-587): the inbound's own options only (no pre-match, B4)
             local_bypass_exclude: spec.local_bypass_exclude.len(),
             shared_bypass_exclude: spec.shared_bypass_exclude.len(),
             local_bypass_private: policy.bypass_private_address,
