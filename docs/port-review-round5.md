@@ -1010,3 +1010,19 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
 - 说明（推断）：本提交只提供载体；现有关闭路径尚无调用 go_join/cause1 的移植点（对应 Go errors.Join 的资源如 deadline_pool、self_bypass 删除在别处移植时须使用），
   不影响现有行为。
 结论：**N5 通过，移「待合」；须在 feat/netproxy-r10@f2c8340 之后合**（基于其上）。
+
+## 70. B4 ext-7 增量（wip/feat/b1b-ext-7@3a40e14）第 1 部分：§62.2 / §62.4 两修复 — 通过；isolated delivery / hooks（1d83a47..95ed522）未审完
+
+对照 sagernet/netlink b006b90 rule_linux.go:205-216、nl/nl_linux.go:482-610。
+- a9a5a8a §62.2（确认，读代码）：`parse_listed_rule` 改为 `Result<Option<_>, NlError>`，属性块 `parse_route_attrs` 失败即 `?` 返回错误；
+  新 `listed_rules` 遇第一个失败即整个列表失败，与 RuleListFiltered 中 `ParseRouteAttr` 出错 `return nil, err`（:213-216）一致；
+  头部不足或值短于 4 字节仍为跳过（Go 此处不检查直接读，不可达，文档已注明）。单测 NL5（routing_netlink.rs:355-363）断言好/坏/好三条时整体 EINVAL。
+- 3a40e14 §62.4（确认）：规则/路由的增删请求与 dump 改走 N5f `default_iface::execute`（Go `req.Execute(NETLINK_ROUTE, resType)`：套接字超时、分帧、
+  Seq/portid 校验、NLMSG_ERROR），dump 以 resType 过滤只收应答类型，请求 resType=0；文首登记的偏差删除、改记 NL6。
+  **特权复跑（确认）**：review 本地以 sudo 运行 `--ignored dumps_through_execute`，真内核规则 dump 含 local 表规则、local 表路由非空，通过。
+- 65c649f（确认）：merge integrate/ebpf@18350f0 入分支，自动合并；未审内容。
+- 复跑（确认，review 本地 detached @3a40e14，ckbuild 1）：fmt --all --check 0；core-ebpf-tc lib 389 passed / 6 ignored，集成测试 5 个各 1 passed（CI 无驱动返回）。
+- **未审（如实）**：① `git diff 1d83a47 95ed522` 的 delivery.rs D1–D22（约 1100 行 + 1185 行测试）与 delivery_hooks.rs K1–K10（534 + 583 行），
+  以及定案「TCX 不做→记 tcx_hook_unavailable 走 clsact」、netkit 请求字节金样（仓库外 ck-goref-np/netkit-req）、probe 与 delivery 两处
+  `is_tc_delivery_interface` 重复。仅抽查 D8 `select_tc_delivery_link` 与 tc_isolated_delivery.go:60-86 一致（三错误 join 顺序与去重等价，确认）。
+结论：**§62.2、§62.4 两条关闭，通过**；ext-7 整支**暂不放行**，待下一轮审完 ①（delivery/hooks）后再定。
