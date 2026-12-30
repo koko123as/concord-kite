@@ -312,6 +312,15 @@ impl EbpfExecutor<'_> {
     }
 }
 
+/// interface_events.go::currentDefaultInterfaceName: empty without a default route; a failed
+/// lookup is logged and treated the same (the probe then skips the local interface checks).
+pub fn current_default_interface_name() -> String {
+    core_ebpf_probe::default_iface::default_interface_name().unwrap_or_else(|e| {
+        tracing::debug!("eBPF default interface lookup: {}", e.message);
+        String::new()
+    })
+}
+
 /// The destination ranges of the named rule providers, as bypass decisions
 /// (ruleset.rs `scope_rule_set_prefixes` / `decisions_for`).
 fn rule_set_destinations(deps: &ListenerDeps, names: &[String]) -> Vec<core_ebpf_config::policy::CidrDecision> {
@@ -347,9 +356,13 @@ impl StartExecutor for EbpfExecutor<'_> {
                 self.state.confirmed = self.state.candidate.take();
                 Ok(())
             }
-            // The default interface comes with the interface monitor (B1b b.8); until then the
-            // probe inspects no local interface.
-            CheckKernelCapabilities => check_kernel_capabilities(cfg, "", probe_kernel),
+            // lifecycle_start.go: `LocalInterface: i.currentDefaultInterfaceName()`. concord's hooks
+            // expose no interface monitor, so this is the listener's own lookup (sing-box's owned
+            // monitor path, core_ebpf_probe::default_iface); the monitor itself is B1b b.8.
+            CheckKernelCapabilities => {
+                let local_interface = current_default_interface_name();
+                check_kernel_capabilities(cfg, &local_interface, probe_kernel)
+            }
             StartProcessTracker => self.start_process_tracker(resources),
             // inbound_policy.go::recordInitialPolicyBackendsLocked: no backend exists before B1b/B1c.
             RecordInitialPolicyBackends => Ok(()),
