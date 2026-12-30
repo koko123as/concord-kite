@@ -726,3 +726,32 @@ C1 顺序：Disable → 当前 attachments 倒序 → closeRetired（retired att
 首父链上的 merge：ca767cf←8e1291c（§44）、822362d←86a92fe（§45）、fd4a05b←d5a9aaa（§46）、83d4623←be9b65c（§47）、ccd238c←fd4d5ce（§48）、
 448ab53←4f4aed0（§51）、2a4b887←e295149（§52）、a6297bd←69541e4（§53）、5d7dab3←5dcb8aa（§50）；树均等于 `git merge-tree --write-tree` 结果（确认）。
 首父链唯一非 merge 提交 a79b260 = §54 已核的 rustfmt（确认）。N5 四项按 framing→encap→mpls→route-stop 顺序（确认）。零 Go（确认）。CI run 由 integ 查。
+
+## 57. B2c 预审（只读）：wip/feat/b1b-ext-6@ae8b198 part 1（T1–T7，af00439）与 part 3（P1–P6，ae8b198）— 一处须改，其余一致
+
+对照 57b271b runtime/tc_dataplane.go:159-167、:218-366、:430-558、:632-760、:974-1086，tc_routing.go:49-90，tc_isolated_delivery.go:49-85，
+tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
+
+须改（确认，读源码）：
+- **P4 漏了 routing 的残留**。`startTCPolicyRouting`（tc_routing.go:64-70）在自身清理没关干净时返回 `(routing, err)`，
+  Go 用 `dataPlane.routing, err = …`（:243-247）保留它，交给 `dataPlane.Close` 再关。Rust `StartSteps::start_routing_in_namespace -> Result<R, _>`
+  出错时丢掉了这个 routing（锁/规则不再有人关）。建议改成与 `create_delivery` 相同的 `(Option<R>, Result<(), TcError>)`，
+  先写入 `plane.parts.routing` 再 `?`，并在 P4 单测加「routing 失败且关不干净 → 平面被交回、routing 在内」。
+
+一致（确认，逐行对照）：
+- T1 角色合并、按名排序；T2 仅 shared 且 not-found 跳过，其他 `find TC eBPF interface <name>: <e>`；Go `LinkByName` 不存在时文本为
+  `Link not found`（execGetLink ENODEV / 空结果），与 Rust `LINK_NOT_FOUND` 同。
+- T3 失败即倒序关已挂项、`openTCAttachments` 只留仍持资源者、错误 `(start | close)`；失败的那次 attach 若仍持资源也被收入列表（:317-320）。
+- T4 顺序：再取 index（`changed while attaching`）→ shared+MAC 非以太网 → 锁为空（直接返回、不 Close）；锁为空检查在前两项之后，与 Go 同。
+- T5 clsact → local → local ICMP → shared → shared ICMP，原因文本四条与 :499-544 一致；slot 取自锁（`tcLockSlot`）。
+- T6 Close：filters 按 shared ICMP、shared、local ICMP、local 解除，仍有 filter 即返回；锁关失败返回 `(filters | lock)` 且不清锁；成功后清 lock/lockOwned/类型。
+- T7 退役队列上限 16、丢最旧、已关闭不入队。
+- P1 无命名空间也走 cleanup（Disable + backend Close），P2 顺序、P3 只给 routing mark 加原因、P5 交回未关平面、P6 名字在 attach 后、host 在 backend 接受后记录。
+
+已登记偏离（推断，可接受）：clsact 复用 update 路径，失败时先 rollback 再 Close，detach 持续失败时错误出现两次；index 读两次。
+新增两条小偏离（推断，建议注释登记即可）：
+1. 失败且仍持 filter 的 attachment，Go 的 `attachmentType` 已是 `clsact`（:494），Rust 由 update 路径同样先置 `Clsact`（attach.rs:158），一致；
+   但 `attach_tc_interface_with_lock` 先把 role 清成默认再交 update，失败后才恢复——若诊断在两者之间读不到（单线程，无影响）。
+2. ICMP 开关：Go 用 backend 单一 `ICMPEchoReplyEnabled()`，开着时程序 FD 缺失会让内核报错；Rust 按 `RolePrograms.local_icmp/shared_icmp`
+   是否为 `Some` 逐角色跳过，T5 单测用了「local 有、shared 无」这一 Go 达不到的组合。须保证 `RolePrograms` 由同一开关构造（两者同为 Some 或同为 None）。
+未跑测试（wip，b1b 自测）；零 Go 检查待正式送审时做。part 2（Close）见 §55。
