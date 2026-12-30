@@ -92,6 +92,26 @@
 - 参考：0002 listener-factory 补丁（核心 listener 构建失败的传播，推断在 `concord-engine` 重载路径）；docs/device-check.md。
 - 建议：方案 1，并把验证项写进 docs/device-check.md 与 CI 特权作业清单；不自行补 concordd 侧检测（那是新行为）。
 
+## Q-D2（第四轮 d2fix）：默认接口查找里没法照搬 Go 的三处（只登记，不改行为）
+
+fix/d2-iface-align 按 sing-tun @561a769 对齐了 O1–O3（先列规则再列路由、无默认表不列路由、"list rules" 文字、
+LinkByIndex 后再按 ByIndex 查一次、executor 读监视器持有的默认接口且出错保留旧值，均确认有单测）。下面三处是
+concord 没有对应物、只能近似的地方，全部标「推断」：
+
+1. 接口查找器没有缓存（推断）。Go `postCheckUpdate` 先 `interfaceFinder.Update()`（monitor_shared.go:96-101，失败打
+   "update interface: " 并 1 秒后重查），`ByIndex` 先查这份缓存、没有再重新加载（sing bind_finder_default.go:100-117）。
+   concord 没有接口查找器，Rust 的 `finder_by_index` 每次现查一份 RTM_GETLINK 列表，也不做 Update 这一步。差别只在
+   两次列表之间接口刚好消失/出现，或加载失败时日志前缀不同（Go "update interface: "，Rust "check interface: find
+   updated interface: <名>: "）。可选：1. 保持；2. 在 DefaultInterfaceMonitor 里补一个查找器缓存和 Update 步骤。建议 1。
+2. 列表只读链路的序号和名字（推断）。Go `control.Interfaces()` 还对每个接口读地址（`InterfaceFromNet` → `Addrs()`），
+   读地址失败会让 ByIndex 整体失败；Rust 不读地址，这种失败不会出现。建议保持，随 1 一起定。
+3. executor 读的是「监听器自己的」监视器（推断）。Go `currentDefaultInterfaceName`（interface_events.go:274-280）读核心
+   `networkManager.InterfaceMonitor()` 持续维护的值，核心没有监视器时返回空串。concord 核心没有监视器，Rust 在
+   StartState 里放一个跟监听器同寿命、不起定时器的 `DefaultInterfaceMonitor`，每次读之前先做一次 `postCheckUpdate`
+   再读它持有的值：新默认覆盖、ErrNoRoute 清空、出错保留上一次的值并打 "check interface: " 错误日志（原来是 debug 级
+   "eBPF default interface lookup:"、出错返回空串）。第一次检查就出错时仍是空串（与 Go 核心监视器刚启动时一致，推断）。
+   可选：1. 保持；2. 改为只读 TC 监视器（但启动探测时它还没起，等于永远空串）；3. 恢复每次现查、出错空串。建议 1。
+
 ## Q-H（本轮新增）：ebpfdiag 报告读取与 Go json/v2 的取舍
 
 - 现状（确认，docs/migration-merge 分支）：concordd `ebpfdiag` 改用 core-ebpf-config `parse_probe_report`；差分测试（NetProxy

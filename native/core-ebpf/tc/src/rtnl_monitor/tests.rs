@@ -17,6 +17,7 @@
 //! | 13 | network update re-arms the delayed check; close stops it and unsubscribes | monitor_shared.go:74-85, 117-128 | `default_monitor_follows_network_updates` |
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
+//! | 16 | currentDefaultInterfaceName: the held default through hostDefaultInterfaceName; error keeps it, no route clears it (check first: inferred, no core monitor) | interface_events.go:274-288, monitor_shared.go:102-114 | `current_default_interface_name_reads_the_held_default` |
 //!
 //! Not ported: monitor_linux_test.go's receive-overrun CPU budget (needs 4096 route adds and a
 //! socket-drop counter from /proc/net/netlink); the ENOBUFS branch is covered by reading it as an
@@ -233,6 +234,29 @@ fn default_monitor_follows_network_updates() {
     net.0.emit();
     assert_eq!(m.pending_check(), None, "closed monitor ignores updates");
     assert_eq!(net.0.len(), 0);
+}
+
+// interface_events.go:274-288 over monitor_shared.go:102-114: the executor reads the monitor's
+// held default; a failed check keeps the previous interface, ErrNoRoute clears it, and a delivery
+// pair's host end reads as "" (review O3).
+#[test]
+fn current_default_interface_name_reads_the_held_default() {
+    let (m, _, logs) = scripted(vec![
+        Ok(Some((8, "wlan0"))),
+        Err("list rules: operation not permitted"),
+        Ok(None),
+        Err("find link by index: invalid argument"),
+        Ok(Some((30, "sbt0123abcd"))),
+        Ok(Some((9, "rmnet_data1"))),
+    ]);
+    assert_eq!(current_default_interface_name(&m), "wlan0");
+    assert_eq!(current_default_interface_name(&m), "wlan0");
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: list rules: operation not permitted".to_string()]);
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(current_default_interface_name(&m), "");
+    assert_eq!(m.default_interface(), Some(DefaultInterface { index: 30, name: "sbt0123abcd".into() }));
+    assert_eq!(current_default_interface_name(&m), "rmnet_data1");
 }
 
 #[test]
