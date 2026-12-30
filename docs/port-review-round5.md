@@ -202,3 +202,9 @@ ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
 | Close：runtime 为空直接 nil；enabled 0 发布忽略错误；runtime.close 带外部 self map/storage 标志；flowStore.reset；selfMapExternal=false | 一致（确认，K5/K6）；icmpEchoReply/bypass 缓存字段 Rust 无对应（推断无影响） |
 | 锁序 sweepAccess → access → returns.access（:1457-1462） | Rust：sweep → backend inner → store.access(write) → returns（reset 内取），顺序一致（确认，K8）。Go 在 runtime.close **之前**就持 returns.access；Rust 的 returns 锁只在 objects.close 之后的 reset 里取（确认）。当前 store 的 map fd 不随 objects.close 关闭、在 store close 时才释放，推断无竞态；b.2 接 TcDataPlaneOps/return 路径时需复核「objects.close 后到 store reset 之间」无 return 操作 |
 本地 @48f1e75：`cargo +1.101.0 fmt -p core-ebpf-tc --check` 干净、无 Go 文件（确认）；送审 tc --lib 234/0/2（未复跑，用量所限）。
+
+## 14. feat/b1b-ext-3@7d0f44d（verify-6 B7 cgroup 部分）— 放行（附边界值一条）
+- `cgroup_bypass_port` = max(len,1)+NO_PREALLOC（cgroup_maps.go:80）、`cgroup_force4/6` = max(len,1) LPM+NO_PREALLOC（:109、policy_runtime.go:148-151）、
+  删除铉住版没有的 dynamic（65536 下限）版本，均确认。`TC_POLICY_PORT_CAPACITY` 仍只作配置上限（确认）。
+- 边界值（确认差异，推断不可达）：cgroup 侧用 `clamp_u32(n)`（饱和），Go 是 `uint32(len)`（回绕），TC 侧 95c82ce 已按回绕；
+  建议下次顺手改成 `n as u32` 并加一条 2^32 用例与 T10 一致，不阻塞。
