@@ -134,10 +134,11 @@ mod tests {
         // deeper nesting and duplicates across levels (UniqBy after ExpandAll keeps the first)
         let abc = join([Some(join([Some(a.clone()), Some(bc)]).unwrap()), Some(c.clone()), Some(a.clone())]);
         assert_eq!(abc.unwrap().message, "(a | b | c)");
-        // a multi-error whose members collapse with the rest to one error is that error as is
-        let aa = join([Some(a.clone()), Some(b.clone())]).unwrap();
-        let one = join([Some(aa), Some(a.clone()), Some(b.clone())]).unwrap();
-        assert_eq!(one.message, "(a | b)");
+        // members repeated next to their multi-error are de-duplicated by text (UniqBy, multi.go:30):
+        // the same two-member error again; two equal errors leave one, returned as is (multi.go:31-34)
+        let ab = join([Some(a.clone()), Some(b.clone())]).unwrap();
+        let same = join([Some(ab), Some(a.clone()), Some(b.clone())]).unwrap();
+        assert_eq!(same.message, "(a | b)");
         assert_eq!(join([Some(a.clone()), Some(a.clone())]), Some(a.clone()));
     }
 

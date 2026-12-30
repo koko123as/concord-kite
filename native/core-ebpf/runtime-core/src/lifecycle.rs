@@ -7,6 +7,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::cleanup::{cause, join_errors, SingError};
+
 /// One owned kernel/runtime resource. `close` returning Err means it is still held.
 pub trait Resource: Send {
     fn name(&self) -> &str;
@@ -29,13 +31,16 @@ impl Resources {
         !self.hooks.is_empty() || !self.dependencies.is_empty()
     }
 
-    /// lifecycle_close.go::closeResources. Failed closes stay owned for the next attempt.
-    pub fn close(&mut self) -> Result<(), String> {
+    /// lifecycle_close.go::closeResources. Failed closes stay owned for the next attempt. Each
+    /// failure is `name: err`, a cause, so a resource's own `(a | b)` stays one part of the
+    /// returned `E.Errors`; the returned error is a [`SingError`] so the callers that join it
+    /// again (the retry, the start rollback, the self-bypass close) expand it as sing does.
+    pub fn close(&mut self) -> Result<(), SingError> {
         let mut errs = close_all(&mut self.hooks);
         if self.hooks.is_empty() {
             errs.extend(close_all(&mut self.dependencies));
         }
-        crate::cleanup::join_errors(errs.into_iter().map(Some)).map_or(Ok(()), Err)
+        join_errors(errs.into_iter().map(Some)).map_or(Ok(()), Err)
     }
 }
 
@@ -51,14 +56,16 @@ fn close_all(list: &mut Vec<Box<dyn Resource>>) -> Vec<String> {
     errs
 }
 
-/// lifecycle_start.go::combineStartError: `E.Errors(startErr, E.Cause(cleanupErr, "cleanup eBPF inbound"))`.
-pub fn combine_start_error(start_err: String, cleanup_err: Option<String>) -> String {
+/// lifecycle_start.go::combineStartError (lifecycle_start.go:589-594):
+/// `E.Errors(startErr, E.Cause(cleanupErr, "cleanup eBPF inbound"))`. A `(a | b)` start error is
+/// expanded; the cleanup error is under a cause and stays whole.
+pub fn combine_start_error(start_err: impl Into<SingError>, cleanup_err: Option<impl std::fmt::Display>) -> String {
+    let start_err = start_err.into();
     match cleanup_err {
-        None => start_err,
-        Some(c) => {
-            crate::cleanup::join_errors([Some(start_err), Some(crate::cleanup::cause(c, "cleanup eBPF inbound"))])
-                .unwrap_or_default()
-        }
+        None => start_err.into(),
+        Some(c) => join_errors([Some(start_err), Some(SingError::new(cause(c, "cleanup eBPF inbound")))])
+            .map(String::from)
+            .unwrap_or_default(),
     }
 }
 
@@ -84,14 +91,16 @@ pub struct RetryRegistry {
 
 impl RetryRegistry {
     /// Close; register for retry if anything is still held (retainForRetry/releaseRetained).
-    pub fn close_instance(&mut self, id: u64, mut res: Resources) -> Result<(), String> {
+    pub fn close_instance(&mut self, id: u64, mut res: Resources) -> Result<(), SingError> {
         let r = res.close();
         if res.retains() {
             self.retained.push((id, res));
         }
         r
     }
-    /// retryRetainedInbounds: retry every retained instance; the fully closed ones drop out.
+    /// retryRetainedInbounds: retry every retained instance; the fully closed ones drop out. As
+    /// ebpfcleanup.Retry, every instance's close error goes through one `E.Errors`, so their
+    /// `(a | b)` errors are expanded, not nested, under the cause.
     pub fn retry(&mut self) -> Result<(), String> {
         let mut errs = Vec::new();
         self.retained.retain_mut(|(_, res)| {
@@ -100,8 +109,8 @@ impl RetryRegistry {
             }
             res.retains()
         });
-        crate::cleanup::join_errors(errs.into_iter().map(Some))
-            .map_or(Ok(()), |e| Err(crate::cleanup::cause(e, "clean up resources retained by a previous eBPF inbound")))
+        join_errors(errs.into_iter().map(Some))
+            .map_or(Ok(()), |e| Err(cause(e, "clean up resources retained by a previous eBPF inbound")))
     }
     pub fn len(&self) -> usize {
         self.retained.len()
@@ -234,7 +243,53 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "(attach cgroup: EPERM | cleanup eBPF inbound: tc: busy)");
         assert!(r.retains());
-        assert_eq!(combine_start_error("a".into(), None), "a");
+        assert_eq!(combine_start_error("a", None::<String>), "a");
+    }
+
+    // E6 lifecycle_retry.go::retryRetainedInbounds over ebpfcleanup.Retry (one E.Errors over
+    // every retained close, multi.go:24-38): two instances' `(a | b)` errors are expanded and
+    // de-duplicated, not nested, under the cause.
+    #[test]
+    fn retry_expands_and_dedups_instances_errors() {
+        let log = Log::default();
+        let mut reg = RetryRegistry::default();
+        let first = Resources { hooks: vec![f("tc", 9, &log), f("cgroup", 9, &log)], dependencies: vec![] };
+        let second = Resources { hooks: vec![f("tc", 9, &log), f("udp", 9, &log)], dependencies: vec![] };
+        assert_eq!(reg.close_instance(1, first).unwrap_err(), "(tc: busy | cgroup: busy)");
+        assert!(reg.close_instance(2, second).unwrap_err().is_multi());
+        assert_eq!(
+            reg.retry().unwrap_err(),
+            "clean up resources retained by a previous eBPF inbound: (tc: busy | cgroup: busy | udp: busy)"
+        );
+        assert_eq!(reg.len(), 2);
+    }
+
+    // E7 lifecycle_start.go:589-594 (combineStartError): a `(x | y)` start error is expanded; the
+    // cleanup error is under E.Cause and stays one part.
+    #[test]
+    fn combine_start_error_expands_start_error_only() {
+        let start = crate::cleanup::join_errors([Some("x"), Some("y")]).unwrap();
+        let cleanup = crate::cleanup::join_errors([Some("p"), Some("q")]).unwrap();
+        assert_eq!(combine_start_error(start, Some(cleanup)), "(x | y | cleanup eBPF inbound: (p | q))");
+    }
+
+    // closeResources names each failure (`name: err`, a cause): a resource's own `(a | b)` text
+    // stays one part.
+    #[test]
+    fn named_resource_error_stays_whole() {
+        struct Joined;
+        impl Resource for Joined {
+            fn name(&self) -> &str {
+                "workers"
+            }
+            fn close(&mut self) -> Result<(), String> {
+                Err("(a | b)".into())
+            }
+        }
+        let mut r = Resources { hooks: vec![Box::new(Joined)], dependencies: vec![] };
+        let err = r.close().unwrap_err();
+        assert_eq!(err, "workers: (a | b)");
+        assert!(!err.is_multi());
     }
 
     #[test]

@@ -27,7 +27,7 @@ fn retry_releases_without_holding_registry() {
 #[test]
 fn retry_keeps_failed_cleanup() {
     let registry = CleanupRegistry::default();
-    let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(|| Err("injected cleanup failure".to_string())));
+    let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(|| Err("injected cleanup failure".into())));
     registry.retain(&entry);
     assert_eq!(registry.retry().unwrap_err(), "injected cleanup failure");
     assert!(registry.contains(&entry), "failed cleanup was released");
@@ -68,7 +68,98 @@ fn concurrent_retain_and_retry() {
 fn join_errors_matches_sing_exceptions() {
     assert_eq!(join_errors::<_, String>([None, None]), None);
     assert_eq!(join_errors([Some("a"), None]), Some("a".into()));
-    assert_eq!(join_errors([Some("a"), Some("b"), Some("a")]), Some("(a | b)".into()));
+    // a multiError compares by its parts too: the text alone is a different (single) error
+    let ab = join_errors([Some("a"), Some("b"), Some("a")]).unwrap();
+    assert_eq!(ab, "(a | b)");
+    assert_ne!(ab, SingError::new("(a | b)"));
+}
+
+// ---- sing 12cf03d common/exceptions/multi.go: E.Errors expands a multiError it is given ----
+// Expected texts are the Go reference's output (ck-goref-np/sing-errors, cases E1-E9).
+
+fn multi(parts: &[&str]) -> SingError {
+    join_errors(parts.iter().map(|p| Some(*p))).unwrap()
+}
+
+// E1 multi.go:24-29 (ExpandAll): a joined error passed to E.Errors again is flattened.
+#[test]
+fn join_errors_expands_a_nested_multi_error() {
+    let e = join_errors([Some(multi(&["a", "b"])), Some("c".into())]).unwrap();
+    assert_eq!(e, "(a | b | c)");
+    assert_eq!(e.parts(), ["a", "b", "c"]);
+    assert!(e.is_multi());
+}
+
+// E2 multi.go:30 (UniqBy over the expanded parts): duplicates across nested errors collapse.
+#[test]
+fn join_errors_dedups_across_expanded_parts() {
+    assert_eq!(join_errors([Some(multi(&["a", "b"])), Some(multi(&["b", "c"]))]).unwrap(), "(a | b | c)");
+}
+
+// E3 cause.go:3-14 / error.go:29-34: a Cause of a multiError unwraps to one error, so Expand
+// (multi.go:40-47) keeps it whole.
+#[test]
+fn join_errors_keeps_a_caused_multi_error_whole() {
+    let caused = SingError::new(cause(multi(&["a", "b"]), "m"));
+    assert!(!caused.is_multi());
+    assert_eq!(join_errors([Some(caused), Some("c".into())]).unwrap(), "(m: (a | b) | c)");
+}
+
+// E4 multi.go:31-36: one error left after de-duplication is that error, not a multiError; a
+// multiError alone is returned as is.
+#[test]
+fn join_errors_single_part_is_not_multi() {
+    let e = join_errors([Some("a"), Some("a")]).unwrap();
+    assert_eq!(e, "a");
+    assert!(!e.is_multi());
+    assert_eq!(join_errors([Some(multi(&["a", "b"]))]).unwrap(), "(a | b)");
+}
+
+// E9 multi.go:25-28 (FilterNotNil before and after ExpandAll): nil and empty joins vanish.
+#[test]
+fn join_errors_drops_nil_and_empty_joins() {
+    let empty: Option<SingError> = join_errors::<_, String>([None, None]);
+    assert_eq!(join_errors([None, empty, Some(multi(&["a", "b"]))]).unwrap(), "(a | b)");
+}
+
+// E5 registry.go::Retry + lifecycle_retry.go::retryRetainedInbounds: an inbound whose Close
+// returns `(a | b)` and another returning `c` give one flat error under the cause.
+#[test]
+fn retry_expands_entries_multi_errors() {
+    let registry = CleanupRegistry::default();
+    let first: Arc<dyn CleanupEntry> = Arc::new(FnEntry(|| Err(multi(&["a", "b"]))));
+    let second: Arc<dyn CleanupEntry> = Arc::new(FnEntry(|| Err("c".into())));
+    registry.retain(&first);
+    registry.retain(&second);
+    assert_eq!(registry.retry().unwrap_err(), "(a | b | c)");
+    assert_eq!(
+        registry.retry_retained_inbounds().unwrap_err(),
+        "clean up resources retained by a previous eBPF inbound: (a | b | c)"
+    );
+}
+
+// E8 lifecycle_resources.go:68-77 (reclaimCgroupBackendState): a `(a | b)` close error of a
+// backend that is still attached is expanded next to the still-attached error.
+#[test]
+fn reclaim_cgroup_backend_state_expands_close_error() {
+    struct Multi;
+    impl CgroupBackendCloser for Multi {
+        fn close(&mut self) -> Result<(), SingError> {
+            Err(multi(&["detach: EBUSY", "close map: EBADF"]))
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn cgroup_path(&self) -> String {
+            "/sys/fs/cgroup/uid_0".into()
+        }
+    }
+    let (reclaimed, err) = reclaim_cgroup_backend_state(&mut Multi);
+    assert!(!reclaimed);
+    assert_eq!(
+        err.unwrap(),
+        "(cgroup eBPF backend from a previous run is still attached to /sys/fs/cgroup/uid_0 | detach: EBUSY | close map: EBADF)"
+    );
 }
 
 // ---- protocol/ebpf/lifecycle_retry_test.go with an inbound whose shared runtime fails to close ----
@@ -83,7 +174,7 @@ struct RetainingRuntime {
 }
 
 impl InboundResources for RetainingRuntime {
-    fn close_resources(&mut self) -> Result<(), String> {
+    fn close_resources(&mut self) -> Result<(), SingError> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -236,11 +327,11 @@ impl Backend {
 }
 
 impl CgroupBackendCloser for Backend {
-    fn close(&mut self) -> Result<(), String> {
+    fn close(&mut self) -> Result<(), SingError> {
         if self.closes_on_retry {
             self.closed = true;
         }
-        self.close_err.map_or(Ok(()), |e| Err(e.to_string()))
+        self.close_err.map_or(Ok(()), |e| Err(e.into()))
     }
     fn is_closed(&self) -> bool {
         self.closed
@@ -256,10 +347,10 @@ fn substituted<'a>(
     asked: &'a Mutex<Vec<u32>>,
     reclaimed: bool,
     err: Option<&'static str>,
-) -> impl FnOnce(&mut Backend) -> (bool, Option<String>) + 'a {
+) -> impl FnOnce(&mut Backend) -> (bool, Option<SingError>) + 'a {
     move |b: &mut Backend| {
         asked.lock().unwrap().push(b.id);
-        (reclaimed, err.map(str::to_string))
+        (reclaimed, err.map(SingError::from))
     }
 }
 
@@ -350,7 +441,7 @@ fn retry_retained_ebpf_resources_on_close_tries_three_times() {
     let c = calls.clone();
     let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(move || {
         c.fetch_add(1, Ordering::SeqCst);
-        Err("injected cleanup failure".to_string())
+        Err("injected cleanup failure".into())
     }));
     registry.retain(&entry);
     assert_eq!(
@@ -369,7 +460,7 @@ fn retry_retained_ebpf_resources_on_close_stops_on_success() {
     let (r, m, c) = (registry.clone(), me.clone(), calls.clone());
     let entry: Arc<dyn CleanupEntry> = Arc::new(FnEntry(move || {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err("busy".to_string());
+            return Err("busy".into());
         }
         r.release(m.get().unwrap());
         Ok(())
