@@ -256,6 +256,22 @@ impl AyaTcMaps {
         self.maps.get(name).map(|fd| dup(fd.as_fd(), name).map(MapFd::from_owned))
     }
 
+    /// B2b: the `policyMapTargets` of tc.go:460-479 by fd, for `populateCompiledPolicyMaps`; a
+    /// CIDR map's capacity is its kernel `max_entries` (`MaxEntries()`).
+    pub fn policy_maps(&self) -> Result<crate::populate_sys::FdPolicyMaps, TcError> {
+        crate::populate_sys::FdPolicyMaps::from_maps(
+            |n| self.map_fd(n),
+            |fd| {
+                // SAFETY: `fd` is open for the duration of the borrow.
+                let owned = dup(unsafe { BorrowedFd::borrow_raw(fd.raw()) }, "policy")?;
+                let info = MapData::from_fd(owned)
+                    .and_then(|d| d.info())
+                    .map_err(|e| TcError::kernel(format!("inspect eBPF policy map: {e}")))?;
+                Ok(info.max_entries())
+            },
+        )
+    }
+
     /// A loaded program by kernel name (the attach step's).
     pub fn program(&self, kernel_name: &str) -> Option<&Program> {
         self.programs.iter().find_map(|p| p.ebpf.program(kernel_name))
