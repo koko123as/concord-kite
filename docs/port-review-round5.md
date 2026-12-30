@@ -571,7 +571,7 @@ docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否�
 | 循环重试不在轮内唤醒 | :203-234 无 notify | 51a5956 断言 `notified` 不变 | 一致（确认） |
 | 计数 | :216 只在重试 +1 | `retry_count` 2 | 一致（确认） |
 清单外改动：无（只 bypass_rule_set.rs / _tests.rs，确认）。零 Go、fmt 净（确认）。
-测试：审查本地 `cargo +stable test -j1 -p core-ebpf-config` @51a5956 275 passed / 0 failed（确认；netproxy 报 274，差 1 条不影响结论，推断为计数时点不同）。
+测试：审查本地 `cargo +stable test -j1 -p core-ebpf-config` @51a5956 先 touch 本 worktree 源码再编（共用 target 会误用别的 worktree 产物，见队列全体注意）：274 passed / 0 failed（确认；首次未 touch 得 275 系误用他人产物，作废）。
 随 N1c 复核（转 netproxy）：① worker 失败时 config `host.notify_tc_interface_update` 与 tc `refresh_dirty_rule_sets` 的 `notify_update` 会各发一次——
 单槽合并无可观察差异（推断），但须在 ext 适配器里二选一并加测试；② `host.policy_warn` 必须走 tc 传入的 `warnings`（同一 10 s 限流器，inbound.go:106）；
 ③ 循环内重试回调（`retry_if_needed` 的 host / policy_backends）不得再 `lock(Interfaces)`（ext interfaces.rs:163 round 内已持）。
@@ -582,4 +582,4 @@ docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否�
 与 §39 独立结论一致。新增 `loop_wakes_are_exactly_the_pinned_select_cases`：穷尽 match，`Wake` 加回变体即编译失败，作为回归护栏合理（确认）；
 行号 interface_retry.go:239-247、:264-268、inbound_policy.go:159 核对无误（确认；§39 表中 `:155-158` 应读 `:155-159`）。
 port-baseline-diff.md B2 核实段与 §39 余项一致（refreshDirtyRuleSets 按 scope 归 N1c，WakePolicyUpdateIfDirty 归 B3）。
-测试：审查本地 `cargo +stable test -j1 -p core-ebpf-runtime-core` 72/0（确认）；fmt 净、零 Go（确认）。
+测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-runtime-core` 72/0，新测试在列（确认）；fmt 净、零 Go（确认）。
