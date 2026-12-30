@@ -16,7 +16,7 @@
 //! ([`is_android`]) instead of by build tag. A name of a socket_assign delivery pair
 //! (sing-ebpf `runtime.IsTCDeliveryInterface`) is never reported (`hostDefaultInterfaceName`).
 
-use crate::netlink::{attributes, request_messages, NlError};
+use crate::netlink::{attributes, request_datagrams, request_messages, NlError};
 
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
@@ -31,12 +31,36 @@ const IFINFOMSG_LEN: usize = 16;
 const RTMSG_LEN: usize = 12;
 const FIB_RULE_HDR_LEN: usize = 12;
 const RTA_DST: u16 = 1;
+const RTA_IIF: u16 = 3;
 const RTA_OIF: u16 = 4;
+const RTA_PRIORITY: u16 = 6;
+const RTA_METRICS: u16 = 8;
 const RTA_MULTIPATH: u16 = 9;
+const RTA_FLOW: u16 = 11;
 const RTA_TABLE: u16 = 15;
-const FRA_FWMASK: u16 = 11;
+const RTA_VIA: u16 = 18;
+const RTA_NEWDST: u16 = 19;
+const RTA_ENCAP_TYPE: u16 = 21;
+const RTA_ENCAP: u16 = 22;
+/// linux/rtnetlink.h RTAX_*: the metrics deserializeRoute reads as u32 (all but RTAX_CC_ALGO, 16).
+const RTAX_U32: [u16; 15] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17];
+/// linux/fib_rules.h (sagernet/netlink @b006b90 nl/syscall.go:5-30).
+const FRA_IIFNAME: u16 = 3;
+const FRA_GOTO: u16 = 4;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_FLOW: u16 = 11;
+const FRA_TUN_ID: u16 = 12;
+const FRA_SUPPRESS_IFGROUP: u16 = 13;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FRA_OIFNAME: u16 = 17;
 const FRA_UID_RANGE: u16 = 20;
+const FRA_IP_PROTO: u16 = 22;
+const FRA_SPORT_RANGE: u16 = 23;
+const FRA_DPORT_RANGE: u16 = 24;
+const AF_MPLS: u8 = 28;
 const RTN_UNICAST: u8 = 1;
 const RTM_F_CLONED: u32 = 0x200;
 const RTNH_F_DEAD: u8 = 1;
@@ -60,7 +84,8 @@ fn align4(n: usize) -> usize {
 /// The fields of one RTM_NEWRULE the lookup reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleEntry {
-    pub table: u32,
+    /// `Rule.Table`: `FRA_TABLE`, `-1` without one (netlink rule.go:50-60 `NewRule`).
+    pub table: i64,
     pub fwmask: u32,
     pub uid_range: bool,
 }
@@ -77,66 +102,263 @@ pub struct RouteEntry {
     pub multipath: Vec<(u32, u8)>,
 }
 
-fn u32_attr(data: &[u8]) -> Option<u32> {
-    Some(u32::from_ne_bytes(data.get(..4)?.try_into().ok()?))
+/// Why a rule or route dump failed to decode (docs/open-questions.md Q-J).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// `ParseRouteAttr`'s `unix.EINVAL` (nl/nl_linux.go:914-918).
+    Einval,
+    /// An error deserializeRoute returns, with Go's text ("lack of bytes", "decoding failed: ...").
+    Text(String),
+    /// Where Go panics (a slice past its capacity, a nil `Destination`): the core process dies.
+    /// Decision Q-J: the dump fails instead, so the check logs "check interface", keeps the old
+    /// default and re-checks a second later.
+    GoPanic(&'static str),
 }
 
-/// vishvananda/netlink `RuleListFiltered`'s decode, the fields read here: the table (`FRA_TABLE`
-/// over the header's byte), the fwmark mask and whether a UID range is set.
-pub fn parse_rule(payload: &[u8]) -> Option<RuleEntry> {
-    if payload.len() < FIB_RULE_HDR_LEN {
-        return None;
+impl Malformed {
+    fn into_nl(self) -> NlError {
+        match self {
+            Malformed::Einval => NlError { errno: Some(libc::EINVAL), message: "invalid argument".into() },
+            Malformed::Text(message) => NlError { errno: None, message },
+            Malformed::GoPanic(what) => NlError { errno: None, message: format!("malformed netlink message: {what}") },
+        }
     }
-    let mut rule = RuleEntry { table: payload[4] as u32, ..Default::default() };
-    for (t, data) in attributes(payload, FIB_RULE_HDR_LEN) {
+}
+
+/// A Go byte slice into one receive buffer: `len` bytes from `start`, its capacity running to the
+/// buffer's end. syscall.ParseNetlinkMessage slices each message's `Data` out of one copy of the
+/// datagram (nl/nl_linux.go:808-810), so Go's `v[0:4]` on a short value reads the bytes after it
+/// and only panics past the datagram.
+#[derive(Clone, Copy, Debug)]
+pub struct GoBytes<'a> {
+    buf: &'a [u8],
+    start: usize,
+    len: usize,
+}
+
+impl<'a> GoBytes<'a> {
+    /// The whole buffer as a slice.
+    pub fn new(buf: &'a [u8]) -> Self {
+        GoBytes { buf, start: 0, len: buf.len() }
+    }
+    /// `len` bytes from `start` of `buf` (capacity to the end of `buf`).
+    pub fn within(buf: &'a [u8], start: usize, len: usize) -> Self {
+        debug_assert!(start + len <= buf.len());
+        GoBytes { buf, start, len }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn bytes(&self) -> &'a [u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+    fn cap(&self) -> usize {
+        self.buf.len() - self.start
+    }
+    /// Go `s[lo:hi]`: `hi` may pass `len` up to `cap`; past `cap` or `lo > hi` panics.
+    fn slice(&self, lo: usize, hi: usize, what: &'static str) -> Result<GoBytes<'a>, Malformed> {
+        if lo > hi || hi > self.cap() {
+            return Err(Malformed::GoPanic(what));
+        }
+        Ok(GoBytes { buf: self.buf, start: self.start + lo, len: hi - lo })
+    }
+    /// Go `s[lo:]`: `lo` past `len` panics.
+    fn from(&self, lo: usize, what: &'static str) -> Result<GoBytes<'a>, Malformed> {
+        if lo > self.len {
+            return Err(Malformed::GoPanic(what));
+        }
+        Ok(GoBytes { buf: self.buf, start: self.start + lo, len: self.len - lo })
+    }
+    /// `native.Uint32(v[0:4])`.
+    fn u32(&self, what: &'static str) -> Result<u32, Malformed> {
+        Ok(u32::from_ne_bytes(self.slice(0, 4, what)?.bytes().try_into().unwrap()))
+    }
+    /// `native.Uint16(v[lo:lo+2])`.
+    fn u16_at(&self, lo: usize, what: &'static str) -> Result<u16, Malformed> {
+        Ok(u16::from_ne_bytes(self.slice(lo, lo + 2, what)?.bytes().try_into().unwrap()))
+    }
+}
+
+/// sagernet/netlink @b006b90 `nl.ParseRouteAttr` (nl/nl_linux.go:900-920): attributes while 4 bytes
+/// are left; a length below 4 or past what is left is `EINVAL`; the next attribute starts at the
+/// 4-aligned length, and Go's `b = b[alen:]` panics when that passes the end (an unaligned last
+/// attribute). The type is not masked (NLA_F_* flags make it match nothing).
+pub fn parse_route_attr(b: GoBytes<'_>) -> Result<Vec<(u16, GoBytes<'_>)>, Malformed> {
+    let mut b = b;
+    let mut out = Vec::new();
+    while b.len() >= 4 {
+        let head = b.bytes();
+        let len = u16::from_ne_bytes([head[0], head[1]]) as usize;
+        let t = u16::from_ne_bytes([head[2], head[3]]);
+        if len < 4 || len > b.len() {
+            return Err(Malformed::Einval);
+        }
+        out.push((t, b.slice(4, len, "attribute value")?));
+        b = b.from(align4(len), "attribute padding past the message")?;
+    }
+    Ok(out)
+}
+
+/// netlink route_linux.go:629-645 `(*Via).Decode`.
+fn via_decode(v: GoBytes<'_>) -> Result<(), Malformed> {
+    if v.len() < 6 {
+        return Err(Malformed::Text(format!("decoding failed: buffer too small ({} bytes)", v.len())));
+    }
+    match v.u16_at(0, "RTA_VIA family")? as i32 {
+        libc::AF_INET => Ok(()),
+        libc::AF_INET6 if v.len() < 18 => {
+            Err(Malformed::Text(format!("decoding failed: buffer too small ({} bytes)", v.len())))
+        }
+        libc::AF_INET6 => Ok(()),
+        family => Err(Malformed::Text(format!("decoding failed: address family {family} unknown"))),
+    }
+}
+
+/// `encapType.Value[0:2]` when both `RTA_ENCAP` and `RTA_ENCAP_TYPE` are non-empty
+/// (route_linux.go:1212-1213, :1293-1294). The MPLS/SEG6/SEG6_LOCAL/BPF decoders that follow are
+/// not ported (docs/open-questions.md Q-J).
+fn encap_type(encap: Option<GoBytes<'_>>, encap_type: Option<GoBytes<'_>>) -> Result<(), Malformed> {
+    if let (Some(e), Some(t)) = (encap, encap_type) {
+        if !e.is_empty() && !t.is_empty() {
+            t.u16_at(0, "RTA_ENCAP_TYPE value")?;
+        }
+    }
+    Ok(())
+}
+
+/// route_linux.go:1162-1234: the next hops of `RTA_MULTIPATH`, in Go's order of checks.
+fn parse_multipath(family: u8, value: GoBytes<'_>, out: &mut Vec<(u32, u8)>) -> Result<(), Malformed> {
+    let mut rest = value;
+    while !rest.is_empty() {
+        // :1163-1170: rtnexthop is 8 bytes; its length may not pass what is left
+        if rest.len() < RTNH_LEN {
+            return Err(Malformed::Text("lack of bytes".into()));
+        }
+        let b = rest.bytes();
+        let len = u16::from_ne_bytes([b[0], b[1]]) as usize;
+        let flags = b[2];
+        let ifindex = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
+        if rest.len() < len {
+            return Err(Malformed::Text("lack of bytes".into()));
+        }
+        // :1180 `value[8:Len]`: a length below 8 panics
+        let nested = rest.slice(RTNH_LEN, len, "rtnexthop shorter than its header")?;
+        let (mut encap, mut etype) = (None, None);
+        for (t, v) in parse_route_attr(nested)? {
+            match t {
+                RTA_NEWDST if family != AF_MPLS => return Err(Malformed::GoPanic("RTA_NEWDST without MPLS")),
+                RTA_VIA => via_decode(v)?,
+                RTA_ENCAP_TYPE => etype = Some(v),
+                RTA_ENCAP => encap = Some(v),
+                _ => {}
+            }
+        }
+        encap_type(encap, etype)?;
+        out.push((ifindex, flags));
+        // :1224 `value[Len:]`: the next hop follows at the unaligned length
+        rest = rest.from(len, "rtnexthop")?;
+    }
+    Ok(())
+}
+
+/// One RTM_NEWRULE of `RuleListFiltered(family, nil, 0)` (rule_linux.go:213-276): the rtmsg is read
+/// first (`msgs[i][12:]` panics on a shorter payload), an attribute error fails the whole list, and
+/// each attribute read like Go's `Value[0:n]`.
+pub fn parse_rule_message(m: GoBytes<'_>) -> Result<RuleEntry, Malformed> {
+    m.slice(0, FIB_RULE_HDR_LEN, "rtmsg past the datagram")?;
+    let attrs = parse_route_attr(m.from(FIB_RULE_HDR_LEN, "rule shorter than rtmsg")?)?;
+    let mut rule = RuleEntry { table: -1, ..Default::default() };
+    for (t, v) in attrs {
         match t {
-            FRA_TABLE => rule.table = u32_attr(data)?,
-            FRA_FWMASK => rule.fwmask = u32_attr(data)?,
-            FRA_UID_RANGE => rule.uid_range = true,
+            FRA_TABLE => rule.table = v.u32("FRA_TABLE")? as i64,
+            FRA_FWMASK => rule.fwmask = v.u32("FRA_FWMASK")?,
+            FRA_UID_RANGE => {
+                v.slice(0, 8, "FRA_UID_RANGE")?;
+                rule.uid_range = true;
+            }
+            FRA_FWMARK | FRA_SUPPRESS_PREFIXLEN | FRA_SUPPRESS_IFGROUP | FRA_FLOW | FRA_GOTO | FRA_PRIORITY => {
+                v.u32("rule u32 attribute")?;
+            }
+            FRA_TUN_ID => {
+                v.slice(0, 8, "FRA_TUN_ID")?;
+            }
+            FRA_SPORT_RANGE | FRA_DPORT_RANGE => {
+                v.slice(0, 4, "rule port range")?;
+            }
+            FRA_IIFNAME | FRA_OIFNAME if v.is_empty() => return Err(Malformed::GoPanic("empty rule interface name")),
+            FRA_IP_PROTO if v.is_empty() => return Err(Malformed::GoPanic("empty FRA_IP_PROTO")),
             _ => {}
         }
     }
-    Some(rule)
+    Ok(rule)
 }
 
-/// vishvananda/netlink `deserializeRoute`, the fields read here.
-pub fn parse_route_entry(payload: &[u8]) -> Option<RouteEntry> {
-    if payload.len() < RTMSG_LEN {
-        return None;
+/// [`parse_rule_message`] over a lone payload (capacity = the payload).
+pub fn parse_rule(payload: &[u8]) -> Option<RuleEntry> {
+    parse_rule_message(GoBytes::new(payload)).ok()
+}
+
+/// One RTM_NEWROUTE of `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`
+/// (route_linux.go:1060-1075 then `deserializeRoute` :1115-1310). `Ok(None)`: a cloned route,
+/// passed over on the rtmsg alone before any attribute is parsed (:1061-1064). With the table
+/// filter no other route is passed over before decoding (:1065-1070), so any malformed one fails
+/// the whole list (:1071-1074).
+pub fn parse_route_message(m: GoBytes<'_>) -> Result<Option<RouteEntry>, Malformed> {
+    // nl.DeserializeRtMsg reads the 12-byte rtmsg through the slice's capacity
+    let hdr = m.slice(0, RTMSG_LEN, "rtmsg past the datagram")?.bytes();
+    let family = hdr[0];
+    if u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & RTM_F_CLONED != 0 {
+        return Ok(None);
     }
-    let mut route = RouteEntry {
-        table: payload[4] as u32,
-        route_type: payload[7],
-        cloned: u32::from_ne_bytes(payload[8..12].try_into().ok()?) & RTM_F_CLONED != 0,
-        ..Default::default()
-    };
-    for (t, data) in attributes(payload, RTMSG_LEN) {
+    let attrs = parse_route_attr(m.from(RTMSG_LEN, "route shorter than rtmsg")?)?;
+    let mut route = RouteEntry { table: hdr[4] as u32, route_type: hdr[7], ..Default::default() };
+    let (mut encap, mut etype) = (None, None);
+    for (t, v) in attrs {
         match t {
-            RTA_TABLE => route.table = u32_attr(data)?,
             RTA_DST => route.has_dst = true,
-            RTA_OIF => route.link_index = u32_attr(data)?,
-            RTA_MULTIPATH => {
-                let mut off = 0;
-                while off + RTNH_LEN <= data.len() {
-                    let len = u16::from_ne_bytes(data[off..off + 2].try_into().ok()?) as usize;
-                    if len < RTNH_LEN || off + len > data.len() {
-                        break;
+            RTA_OIF => route.link_index = v.u32("RTA_OIF")?,
+            RTA_IIF | RTA_PRIORITY | RTA_FLOW => {
+                v.u32("route u32 attribute")?;
+            }
+            RTA_TABLE => route.table = v.u32("RTA_TABLE")?,
+            RTA_MULTIPATH => parse_multipath(family, v, &mut route.multipath)?,
+            RTA_NEWDST if family != AF_MPLS => return Err(Malformed::GoPanic("RTA_NEWDST without MPLS")),
+            RTA_VIA => via_decode(v)?,
+            RTA_ENCAP_TYPE => etype = Some(v),
+            RTA_ENCAP => encap = Some(v),
+            RTA_METRICS => {
+                for (mt, mv) in parse_route_attr(v)? {
+                    if RTAX_U32.contains(&mt) {
+                        mv.u32("route metric")?;
                     }
-                    let flags = data[off + 2];
-                    let ifindex = u32::from_ne_bytes(data[off + 4..off + 8].try_into().ok()?);
-                    route.multipath.push((ifindex, flags));
-                    off += align4(len);
                 }
             }
             _ => {}
         }
     }
-    Some(route)
+    encap_type(encap, etype)?;
+    Ok(Some(route))
+}
+
+/// [`parse_route_message`] over a lone payload (capacity = the payload); a cloned route comes back
+/// with `cloned` set. For tests and callers without the datagram.
+pub fn parse_route_entry(payload: &[u8]) -> Option<RouteEntry> {
+    let m = GoBytes::new(payload);
+    match parse_route_message(m) {
+        Ok(Some(route)) => Some(route),
+        Ok(None) => {
+            Some(RouteEntry { table: payload[4] as u32, route_type: payload[7], cloned: true, ..Default::default() })
+        }
+        Err(_) => None,
+    }
 }
 
 /// monitor_android.go: the table of the first `0xffff`-mask rule; 0x20000 UID-range (VPN) rules are
 /// passed over (overrideAndroidVPN off). `None` is sing-tun's `ErrNoRoute`.
-pub fn android_default_table(rules: &[RuleEntry]) -> Option<u32> {
+pub fn android_default_table(rules: &[RuleEntry]) -> Option<i64> {
     rules
         .iter()
         .filter(|r| !(r.fwmask == ANDROID_VPN_MASK && r.uid_range))
@@ -150,8 +372,8 @@ pub fn android_default_table(rules: &[RuleEntry]) -> Option<u32> {
 /// (`ErrNoRoute`). A first route without an output interface gives `Some(0)`: like Go's
 /// `LinkByIndex(0)` (monitor_android.go:48-51) the name lookup then fails, so the monitor logs
 /// "check interface", re-checks a second later and keeps the previous default (review D2).
-pub fn android_default_link(routes: &[RouteEntry], table: u32) -> Option<u32> {
-    routes.iter().filter(|r| !r.cloned && r.table == table).map(|r| r.link_index).next()
+pub fn android_default_link(routes: &[RouteEntry], table: i64) -> Option<u32> {
+    routes.iter().filter(|r| !r.cloned && r.table as i64 == table).map(|r| r.link_index).next()
 }
 
 /// monitor_linux_default.go::checkDefaultRoute: the first unicast destination-less route of the main
@@ -201,25 +423,92 @@ fn dump(msg_type: u16, reply: u16, fixed: &[u8]) -> Result<Vec<Vec<u8>>, NlError
         .collect())
 }
 
+/// A dump whose `reply` messages are decoded straight out of each received datagram, so a value
+/// read past its attribute sees the datagram's following bytes as Go's does (Q-J). Framing is
+/// [`crate::netlink::parse_messages`]'s; the first decode error ends the dump with that error
+/// (route_linux.go:1071-1074 `parseErr`, rule_linux.go:215-218).
+fn dump_decoded<T>(
+    msg_type: u16,
+    reply: u16,
+    fixed: &[u8],
+    mut decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+) -> Result<Vec<T>, NlError> {
+    let mut out = Vec::new();
+    let mut failed = None;
+    request_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], |buf| {
+        let (done, messages) = split_datagram(buf)?;
+        for (t, start, end) in messages {
+            if t != reply {
+                continue;
+            }
+            match decode(GoBytes::within(buf, start, end - start)) {
+                Ok(Some(v)) => out.push(v),
+                Ok(None) => {}
+                Err(e) => {
+                    failed = Some(e);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(done)
+    })?;
+    match failed {
+        Some(e) => Err(e.into_nl()),
+        None => Ok(out),
+    }
+}
+
+/// The (type, payload start, payload end) of each message of one dump datagram, and whether
+/// NLMSG_DONE was seen: [`crate::netlink::parse_messages`] with offsets instead of copies.
+fn split_datagram(buf: &[u8]) -> Result<(bool, Vec<(u16, usize, usize)>), NlError> {
+    const NLMSG_HDRLEN: usize = 16;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    let mut off = 0;
+    let mut done = false;
+    let mut out = Vec::new();
+    while off + NLMSG_HDRLEN <= buf.len() {
+        let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        let t = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+        if len < NLMSG_HDRLEN || off + len > buf.len() {
+            return Err(NlError { errno: None, message: "netlink message truncated".into() });
+        }
+        let (start, end) = (off + NLMSG_HDRLEN, off + len);
+        match t {
+            NLMSG_DONE => return Ok((true, out)),
+            NLMSG_ERROR => {
+                let code = buf[start..end].get(..4).map(|b| i32::from_ne_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if code != 0 {
+                    return Err(NlError { errno: Some(-code), message: crate::bpf::errno_text(-code) });
+                }
+                done = true;
+            }
+            _ => out.push((t, start, end)),
+        }
+        off += align4(len);
+    }
+    Ok((done, out))
+}
+
 /// netlink `RuleList(FAMILY_ALL)`: IPv4 rules, then IPv6.
 pub fn rule_list() -> Result<Vec<RuleEntry>, NlError> {
     let mut out = Vec::new();
     for family in [libc::AF_INET, libc::AF_INET6] {
         let mut fixed = [0u8; FIB_RULE_HDR_LEN];
         fixed[0] = family as u8;
-        out.extend(dump(RTM_GETRULE, RTM_NEWRULE, &fixed)?.iter().filter_map(|p| parse_rule(p)));
+        out.extend(dump_decoded(RTM_GETRULE, RTM_NEWRULE, &fixed, |m| parse_rule_message(m).map(Some))?);
     }
     Ok(out)
 }
 
-/// netlink `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`: every route of both families;
-/// the selection filters the table.
+/// netlink `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`: every route of both families
+/// but the cloned ones; the selection filters the table.
 pub fn route_list() -> Result<Vec<RouteEntry>, NlError> {
     let mut out = Vec::new();
     for family in [libc::AF_INET, libc::AF_INET6] {
         let mut fixed = [0u8; RTMSG_LEN];
         fixed[0] = family as u8;
-        out.extend(dump(RTM_GETROUTE, RTM_NEWROUTE, &fixed)?.iter().filter_map(|p| parse_route_entry(p)));
+        out.extend(dump_decoded(RTM_GETROUTE, RTM_NEWROUTE, &fixed, parse_route_message)?);
     }
     Ok(out)
 }
@@ -418,6 +707,343 @@ mod tests {
         let route = parse_route_entry(&route_payload(254, 1, false, None, &[(3, 1), (4, 0)])).unwrap();
         assert_eq!(route.multipath, vec![(3, 1), (4, 0)]);
         assert!(parse_rule(&[0; 4]).is_none());
+    }
+
+    // ---- Q-J: malformed rule/route dumps, sagernet/netlink @b006b90 (lines below are that tree's) ----
+
+    fn raw_attr(len: u16, t: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = len.to_ne_bytes().to_vec();
+        v.extend_from_slice(&t.to_ne_bytes());
+        v.extend_from_slice(data);
+        v
+    }
+
+    fn rtmsg(flags: u32) -> Vec<u8> {
+        let mut p = vec![libc::AF_INET as u8, 0, 0, 0, 254, 3, 0, RTN_UNICAST];
+        p.extend_from_slice(&flags.to_ne_bytes());
+        p
+    }
+
+    fn qroute(payload: &[u8]) -> Result<Option<RouteEntry>, Malformed> {
+        parse_route_message(GoBytes::new(payload))
+    }
+
+    // nl/nl_linux.go:916-918: an attribute length below 4 is EINVAL for the whole list.
+    #[test]
+    fn qj_attribute_length_below_four_is_einval() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(3, RTA_OIF, &[0; 4]));
+        assert_eq!(qroute(&p), Err(Malformed::Einval));
+        assert_eq!(Malformed::Einval.into_nl().message, "invalid argument");
+    }
+
+    // nl/nl_linux.go:916-918: an attribute length past what is left is EINVAL (not a truncated list).
+    #[test]
+    fn qj_attribute_length_past_the_message_is_einval() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_OIF, &7u32.to_ne_bytes()));
+        p.extend(raw_attr(12, RTA_TABLE, &[0; 4]));
+        assert_eq!(qroute(&p), Err(Malformed::Einval));
+    }
+
+    // nl/nl_linux.go:901 `for len(b) >= SizeofRtAttr`: fewer than 4 trailing bytes are ignored.
+    #[test]
+    fn qj_trailing_bytes_below_an_attribute_header_are_ignored() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_OIF, &7u32.to_ne_bytes()));
+        p.extend([1, 2, 3]);
+        assert_eq!(qroute(&p).unwrap().unwrap().link_index, 7);
+    }
+
+    // nl/nl_linux.go:909 `b = b[alen:]`: the last attribute's aligned length past the end panics in
+    // Go (the slice's low bound is checked against len, not cap); decision Q-J: the dump fails.
+    #[test]
+    fn qj_unaligned_last_attribute_is_a_go_panic_not_a_read_past_the_end() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(5, RTA_DST, &[10]));
+        // more bytes in the datagram after the message do not help: Go still panics
+        let mut datagram = p.clone();
+        datagram.extend([0; 16]);
+        assert_eq!(
+            parse_route_message(GoBytes::within(&datagram, 0, p.len())),
+            Err(Malformed::GoPanic("attribute padding past the message"))
+        );
+        assert!(parse_route_entry(&p).is_none());
+        // aligned within the message it is fine
+        let mut ok = rtmsg(0);
+        ok.extend(raw_attr(5, RTA_DST, &[10, 0, 0, 0]));
+        assert!(qroute(&ok).unwrap().unwrap().has_dst);
+    }
+
+    // route_linux.go:1061-1064: a cloned route is passed over on its rtmsg before the attributes are
+    // parsed, so its malformed attributes fail nothing.
+    #[test]
+    fn qj_cloned_route_is_skipped_before_its_attributes() {
+        let mut p = rtmsg(RTM_F_CLONED);
+        p.extend(raw_attr(2, RTA_OIF, &[]));
+        assert_eq!(qroute(&p), Ok(None));
+    }
+
+    // route_linux.go:1065-1074: with RT_FILTER_TABLE no other table is passed over before decoding;
+    // a malformed route of any table fails the whole list.
+    #[test]
+    fn qj_other_table_route_still_fails_the_list() {
+        let mut p = rtmsg(0);
+        p[4] = 100;
+        p.extend(raw_attr(3, RTA_PRIORITY, &[]));
+        assert_eq!(qroute(&p), Err(Malformed::Einval));
+    }
+
+    // route_linux.go:1119 `m[msg.Len():]` and the rtmsg read: a payload shorter than 12 panics in Go.
+    #[test]
+    fn qj_route_shorter_than_rtmsg_is_a_go_panic() {
+        assert_eq!(qroute(&[2, 0, 0, 0]), Err(Malformed::GoPanic("rtmsg past the datagram")));
+        // the rtmsg read goes through the capacity; the m[12:] slice does not
+        let datagram = rtmsg(0);
+        assert_eq!(
+            parse_route_message(GoBytes::within(&datagram, 0, 8)),
+            Err(Malformed::GoPanic("route shorter than rtmsg"))
+        );
+    }
+
+    // route_linux.go:1157 `attr.Value[0:4]` with nl_linux.go:808-810: a short RTA_OIF reads the bytes
+    // after it in the same datagram (the slice's capacity) ...
+    #[test]
+    fn qj_short_oif_reads_the_following_datagram_bytes() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(4, RTA_OIF, &[]));
+        let mut datagram = p.clone();
+        datagram.extend(9u32.to_ne_bytes());
+        let r = parse_route_message(GoBytes::within(&datagram, 0, p.len())).unwrap().unwrap();
+        assert_eq!(r.link_index, 9);
+    }
+
+    // ... and the padding and next attribute inside the message.
+    #[test]
+    fn qj_short_table_reads_its_padding_and_the_next_attribute() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(6, RTA_TABLE, &[0x10, 0x20, 0x30, 0x40]));
+        p.extend(attr(RTA_OIF, &3u32.to_ne_bytes()));
+        let r = qroute(&p).unwrap().unwrap();
+        assert_eq!(r.table, u32::from_ne_bytes([0x10, 0x20, 0x30, 0x40]));
+        assert_eq!(r.link_index, 3);
+    }
+
+    // route_linux.go:1157: past the end of the datagram Go panics; decision Q-J: the dump fails.
+    #[test]
+    fn qj_short_oif_at_the_datagram_end_is_a_go_panic() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(4, RTA_OIF, &[]));
+        assert_eq!(qroute(&p), Err(Malformed::GoPanic("RTA_OIF")));
+    }
+
+    // route_linux.go:1158-1163: RTA_IIF/RTA_PRIORITY/RTA_FLOW are read the same way.
+    #[test]
+    fn qj_short_priority_at_the_datagram_end_is_a_go_panic() {
+        let mut p = rtmsg(0);
+        p.extend(raw_attr(4, RTA_PRIORITY, &[]));
+        assert_eq!(qroute(&p), Err(Malformed::GoPanic("route u32 attribute")));
+    }
+
+    fn nexthop(len: u16, flags: u8, ifindex: u32, tail: &[u8]) -> Vec<u8> {
+        let mut v = len.to_ne_bytes().to_vec();
+        v.push(flags);
+        v.push(0);
+        v.extend_from_slice(&ifindex.to_ne_bytes());
+        v.extend_from_slice(tail);
+        v
+    }
+
+    // route_linux.go:1167-1170: fewer than 8 bytes left for a next hop is "lack of bytes".
+    #[test]
+    fn qj_multipath_short_next_hop_is_lack_of_bytes() {
+        let mut p = rtmsg(0);
+        let mut hops = nexthop(8, 0, 5, &[]);
+        hops.extend([0; 4]);
+        p.extend(attr(RTA_MULTIPATH, &hops));
+        assert_eq!(qroute(&p), Err(Malformed::Text("lack of bytes".into())));
+        assert_eq!(Malformed::Text("lack of bytes".into()).into_nl().message, "lack of bytes");
+    }
+
+    // route_linux.go:1172-1174: a next hop length past what is left is "lack of bytes".
+    #[test]
+    fn qj_multipath_next_hop_length_past_the_attribute_is_lack_of_bytes() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_MULTIPATH, &nexthop(16, 0, 5, &[])));
+        assert_eq!(qroute(&p), Err(Malformed::Text("lack of bytes".into())));
+    }
+
+    // route_linux.go:1180 `value[8:Len]`: a next hop length below 8 panics in Go.
+    #[test]
+    fn qj_multipath_next_hop_length_below_header_is_a_go_panic() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_MULTIPATH, &nexthop(4, 0, 5, &[])));
+        assert_eq!(qroute(&p), Err(Malformed::GoPanic("rtnexthop shorter than its header")));
+    }
+
+    // route_linux.go:1225 `value[Len:]`: the next hop follows at the unaligned length.
+    #[test]
+    fn qj_multipath_next_hops_follow_at_the_unaligned_length() {
+        let mut p = rtmsg(0);
+        // first hop: 8-byte header + 2 trailing bytes (too few for an attribute, ignored)
+        let mut hops = nexthop(10, 0, 5, &[0xaa, 0xbb]);
+        hops.extend(nexthop(8, RTNH_F_DEAD, 6, &[]));
+        p.extend(attr(RTA_MULTIPATH, &hops));
+        assert_eq!(qroute(&p).unwrap().unwrap().multipath, vec![(5, 0), (6, RTNH_F_DEAD)]);
+    }
+
+    // route_linux.go:1180-1183: a next hop's own attributes go through ParseRouteAttr (EINVAL).
+    #[test]
+    fn qj_multipath_nested_attribute_error_is_einval() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_MULTIPATH, &nexthop(12, 0, 5, &raw_attr(2, 5, &[]))));
+        assert_eq!(qroute(&p), Err(Malformed::Einval));
+    }
+
+    // route_linux.go:1236-1244 (and :1189-1197 in a next hop): RTA_NEWDST outside AF_MPLS calls
+    // Decode on a nil Destination, a Go panic.
+    #[test]
+    fn qj_newdst_outside_mpls_is_a_go_panic() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_NEWDST, &[0; 4]));
+        assert_eq!(qroute(&p), Err(Malformed::GoPanic("RTA_NEWDST without MPLS")));
+        let mut q = rtmsg(0);
+        q.extend(attr(RTA_MULTIPATH, &nexthop(16, 0, 5, &attr(RTA_NEWDST, &[0; 4]))));
+        assert_eq!(qroute(&q), Err(Malformed::GoPanic("RTA_NEWDST without MPLS")));
+    }
+
+    // route_linux.go:1246-1251 with :629-645 `(*Via).Decode`: its errors fail the list with Go's text.
+    #[test]
+    fn qj_via_decode_errors() {
+        let via = |data: &[u8]| {
+            let mut p = rtmsg(0);
+            p.extend(attr(RTA_VIA, data));
+            qroute(&p)
+        };
+        assert_eq!(via(&[2, 0, 1]), Err(Malformed::Text("decoding failed: buffer too small (3 bytes)".into())));
+        let mut v6 = (libc::AF_INET6 as u16).to_ne_bytes().to_vec();
+        v6.extend([0; 8]);
+        assert_eq!(via(&v6), Err(Malformed::Text("decoding failed: buffer too small (10 bytes)".into())));
+        let mut odd = 7u16.to_ne_bytes().to_vec();
+        odd.extend([0; 4]);
+        assert_eq!(via(&odd), Err(Malformed::Text("decoding failed: address family 7 unknown".into())));
+        let mut v4 = (libc::AF_INET as u16).to_ne_bytes().to_vec();
+        v4.extend([10, 0, 0, 1]);
+        assert!(via(&v4).unwrap().is_some());
+    }
+
+    // route_linux.go:1256-1260: RTA_METRICS goes through ParseRouteAttr; :1262 metric Value[0:4].
+    #[test]
+    fn qj_metrics_errors() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_METRICS, &raw_attr(2, 2, &[])));
+        assert_eq!(qroute(&p), Err(Malformed::Einval));
+        let mut q = rtmsg(0);
+        q.extend(attr(RTA_METRICS, &raw_attr(4, 2, &[])));
+        assert_eq!(qroute(&q), Err(Malformed::GoPanic("route metric")));
+        // RTAX_CC_ALGO (16) is a string: an empty one is fine
+        let mut r = rtmsg(0);
+        r.extend(attr(RTA_METRICS, &raw_attr(4, 16, &[])));
+        assert!(qroute(&r).unwrap().is_some());
+    }
+
+    // route_linux.go:1300-1301: with both RTA_ENCAP and RTA_ENCAP_TYPE set, `encapType.Value[0:2]`.
+    #[test]
+    fn qj_encap_type_read_through_the_capacity() {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_ENCAP, &[1, 2, 3, 4]));
+        p.extend(raw_attr(5, RTA_ENCAP_TYPE, &[1]));
+        // unaligned last attribute: ParseRouteAttr panics first
+        assert_eq!(qroute(&p), Err(Malformed::GoPanic("attribute padding past the message")));
+        let mut q = rtmsg(0);
+        q.extend(raw_attr(5, RTA_ENCAP_TYPE, &[1, 0, 0, 0]));
+        q.extend(attr(RTA_ENCAP, &[1, 2, 3, 4]));
+        assert!(qroute(&q).unwrap().is_some());
+    }
+
+    fn qrule(payload: &[u8]) -> Result<RuleEntry, Malformed> {
+        parse_rule_message(GoBytes::new(payload))
+    }
+
+    fn fib_hdr() -> Vec<u8> {
+        vec![libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    }
+
+    // nl/syscall.go:5-30: FRA_FWMASK is 16 (11 is FRA_FLOW); netd's 0x0/0xffff rule must be read.
+    #[test]
+    fn qj_fwmask_is_attribute_16() {
+        let mut p = fib_hdr();
+        p.extend(attr(16, &0xffffu32.to_ne_bytes()));
+        p.extend(attr(11, &0x1234u32.to_ne_bytes()));
+        p.extend(attr(15, &1021u32.to_ne_bytes()));
+        assert_eq!(qrule(&p).unwrap(), RuleEntry { table: 1021, fwmask: 0xffff, uid_range: false });
+    }
+
+    // rule_linux.go:214-218: an attribute error fails the whole rule list.
+    #[test]
+    fn qj_rule_attribute_error_is_einval() {
+        let mut p = fib_hdr();
+        p.extend(raw_attr(40, FRA_TABLE, &[0; 4]));
+        assert_eq!(qrule(&p), Err(Malformed::Einval));
+    }
+
+    // rule.go:50-60 NewRule: without FRA_TABLE the table is -1 (not the header byte), so netd's
+    // mask rule names table -1 and its route list is empty (monitor_android.go:35-46 ErrNoRoute).
+    #[test]
+    fn qj_rule_without_table_attribute_is_minus_one() {
+        let mut p = fib_hdr();
+        p[4] = 97;
+        p.extend(attr(FRA_FWMASK, &0xffffu32.to_ne_bytes()));
+        let r = qrule(&p).unwrap();
+        assert_eq!(r.table, -1);
+        assert_eq!(android_default_table(&[r]), Some(-1));
+        let routes = vec![parse_route_entry(&route_payload(97, 1, false, Some(3), &[])).unwrap()];
+        assert_eq!(android_default_link(&routes, -1), None);
+    }
+
+    // rule_linux.go:226-229, :242-245, :272-273: short values read through the capacity; past the
+    // datagram Go panics.
+    #[test]
+    fn qj_rule_short_values() {
+        let mut p = fib_hdr();
+        p.extend(raw_attr(4, FRA_UID_RANGE, &[]));
+        let mut datagram = p.clone();
+        datagram.extend([0; 4]);
+        // 4 datagram bytes follow the empty FRA_UID_RANGE: Value[0:8] passes the datagram
+        assert_eq!(
+            parse_rule_message(GoBytes::within(&datagram, 0, p.len())),
+            Err(Malformed::GoPanic("FRA_UID_RANGE"))
+        );
+        let mut q = fib_hdr();
+        q.extend(raw_attr(4, FRA_TABLE, &[]));
+        q.extend(attr(FRA_FWMASK, &0xffffu32.to_ne_bytes()));
+        // the empty FRA_TABLE reads the next attribute's header as its value
+        let r = qrule(&q).unwrap();
+        assert_eq!(r.table, u32::from_ne_bytes([8, 0, 16, 0]) as i64);
+        assert_eq!(r.fwmask, 0xffff);
+    }
+
+    // rule_linux.go:246-249, :266-267: an empty interface name or IP protocol panics in Go.
+    #[test]
+    fn qj_rule_empty_name_or_proto_is_a_go_panic() {
+        let mut p = fib_hdr();
+        p.extend(raw_attr(4, FRA_IIFNAME, &[]));
+        assert_eq!(qrule(&p), Err(Malformed::GoPanic("empty rule interface name")));
+        let mut q = fib_hdr();
+        q.extend(raw_attr(4, FRA_IP_PROTO, &[]));
+        assert_eq!(qrule(&q), Err(Malformed::GoPanic("empty FRA_IP_PROTO")));
+    }
+
+    // monitor_android.go:39-42: a failed route list is "list routes: <err>", the "check interface"
+    // path (keep the old default, re-check in a second).
+    #[test]
+    fn qj_einval_reaches_check_interface_as_list_routes() {
+        let mut fake = Fake {
+            rules: Some(Ok(vec![RuleEntry { table: 1021, fwmask: 0xffff, uid_range: false }])),
+            routes: Some(Err(Malformed::Einval.into_nl())),
+            ..Default::default()
+        };
+        assert_eq!(check_default_interface(true, &mut fake), Err("list routes: invalid argument".to_string()));
     }
 
     // sing-tun monitor_android.go: netd's default-network rule wins; a VPN UID-range rule ahead of it

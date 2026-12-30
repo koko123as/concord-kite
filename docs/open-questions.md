@@ -278,12 +278,32 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   （:155-157）、重试告警 `retry <scope>.bypass_rule_set: <err>`（:224）。整体换成钉住版属另一项移植（推断工作量大）。
   provider 运行期消失（本项原问题）：钉住版规则集是 `adapter.RuleSet` 引用、构造时解析，运行期不会消失（确认），
   Rust 现状按空集编译，随上面的 PolicyUpdater 对齐一起处理。
-- Q-J（默认路由 dump 畸形消息）— 决定：照 sagernet/netlink @b006b90：属性头 `Len < 4` 或 `> 剩余长度` → 整张表 EINVAL
-  （`nl/nl_linux.go`:914-918 → `route_linux.go`:1117-1122）→ 走「check interface」+ 1 秒重查、保留旧接口；
-  最后一个属性未按 4 对齐且越过消息尾（`b = b[alen:]` 越界）与 `RTA_OIF`/`RTA_TABLE` 值不足 4 字节时，Go 的 `Value[0:4]`
-  按容量读到同一数据报里后续的字节（容量到数据报尾，`nl_linux.go`:808-810 `rb2 := make([]byte, nr)`），只有数据报尾
-  不足 4 字节才 panic（进程崩溃）。**未实现**（推断内核不发这类消息；实现需把数据报上下文带进 `parse_route_entry`，
-  与 b1b 正在改的 `probe/src/netlink.rs` 同文件，留待与 N1–N3 同批）。
+- Q-J（默认路由 dump 畸形消息）— **已实现（第五轮）**。参考 sagernet/netlink @b006b90（NetProxy 出货核心的 netlink，
+  A/B 两个版本集相同）`nl/nl_linux.go`:900-920（`ParseRouteAttr`）、:808-810（每个数据报一份 `rb2`，消息 `Data` 的容量到数据报尾）、
+  `route_linux.go`:1060-1075 / :1115-1310（`RouteListFiltered` + `deserializeRoute`）、`rule_linux.go`:213-276、`rule.go`:50-60。
+  决定与理由（用户定案「行为必须一样」，Go 会 panic 的地方没法照搬崩溃，统一改为整张表失败）：
+  1. 属性头 `Len < 4` 或 `> 剩余长度` → 整张表 `EINVAL`（"invalid argument"），走 sing-tun「list routes/list rules: invalid argument」
+     → check interface + 1 秒重查 + 保留旧接口。剩余不足 4 字节的尾巴忽略（:901）。属性类型不再按 0x3fff 掩码（Go 不掩码）。
+  2. 最后一个属性按 4 对齐后越过消息尾：Go `b = b[alen:]` 的下界按 len 检查，**panic**（第四轮记成「读到后续字节」是错的，已更正）。
+     Rust：整张表失败（`Malformed::GoPanic`，文案 `malformed netlink message: ...`）。理由：Go 这次查询拿不到任何路由，Rust 不崩溃时
+     最接近的可观察行为就是本次查询失败、保留旧接口、1 秒后重查。
+  3. `RTA_OIF`/`RTA_TABLE`/`RTA_IIF`/`RTA_PRIORITY`/`RTA_FLOW`、各 u32 metric、规则的 `FRA_TABLE`/`FRA_FWMASK` 等值不足：Go
+     `Value[0:n]` 按容量读到同一数据报里后面的字节（padding、下一个属性、下一条消息）——Rust 现在直接在接收缓冲里解码
+     （`GoBytes`），读法相同；超出数据报尾 Go panic → 同第 2 条整表失败。
+  4. 克隆路由先按 rtmsg 跳过、不解析属性（:1061-1064）；带表过滤时其他表的路由照样解码，畸形就整表失败（:1065-1074）。
+  5. `RTA_MULTIPATH`：剩余 < 8 或 `rtnh_len` 超过剩余 → `lack of bytes`；`rtnh_len < 8` Go panic → 整表失败；下一跳按**不对齐**的
+     `rtnh_len` 前进（:1225，原 Rust 按对齐长度，已改）；下一跳内属性走 `ParseRouteAttr`。
+  6. `RTA_VIA` 按 `Via.Decode` 报错（原文案）；非 MPLS 族出现 `RTA_NEWDST` Go 对 nil `Destination` 调 Decode panic → 整表失败；
+     `RTA_METRICS` 走 `ParseRouteAttr`；`RTA_ENCAP`+`RTA_ENCAP_TYPE` 都非空时读 `ENCAP_TYPE[0:2]`。
+  7. 规则：rtmsg 不足 12 字节 Go panic → 整表失败；`FRA_UID_RANGE` 读 `[0:8]`、`FRA_TUN_ID` `[0:8]`、端口范围 `[0:4]`、空
+     `FRA_IIFNAME`/`FRA_OIFNAME`/`FRA_IP_PROTO` Go panic；没有 `FRA_TABLE` 时表为 `-1`（`NewRule`，不是 rtmsg 里的表字节）。
+  8. **顺带修的确认缺陷**：`probe/src/default_iface.rs` 的 `FRA_FWMASK` 原写成 11（那是 `FRA_FLOW`），应为 16（nl/syscall.go:22、
+     linux/fib_rules.h）。原实现在 Android 上永远读不到 netd 的 `fwmark 0x0/0xffff` 规则 → 默认表找不到 → 一直 ErrNoRoute（推断：
+     真机上 owned monitor 拿不到默认接口）。
+  未移植（登记）：`RTA_ENCAP` 的 MPLS/SEG6/SEG6_LOCAL/BPF 解码器报错、AF_MPLS 路由的 `RTA_DST`/`RTA_NEWDST` 解码（Rust 按 AF_INET/AF_INET6
+  分两次 dump，内核不会回 MPLS 路由，推断不可达）；消息分帧仍用 `parse_messages` 的未对齐检查（Go `ParseNetlinkMessage` 按对齐长度
+  判越界，最后一条消息长度未对齐时 Go 报 EINVAL），与 b1b 的 N1–N3 同口径另做。
+  单测：`probe/src/default_iface.rs` `qj_*` 共 26 个（每个注上游行号）。
 
 ### 推断差异复核（2026-12-30 第三轮，对照钉住版）
 
