@@ -201,6 +201,9 @@ impl DeliveryFactory<Dlv> for Ops {
 struct Backend {
     w: W,
     fail_host: bool,
+    closed: bool,
+    rebuild: bool,
+    generation: u32,
 }
 
 impl DataPlaneBackend for Backend {
@@ -225,6 +228,7 @@ impl HostAddressBackend for Backend {
 struct Rt {
     w: W,
     ensure: Result<bool, &'static str>,
+    healthy: Result<bool, &'static str>,
 }
 
 impl Closable for Rt {
@@ -251,6 +255,8 @@ struct Dlv {
     repair: (bool, bool, Option<&'static str>),
     close_err: bool,
     closed: bool,
+    private_generation: Option<u32>,
+    healthy: Result<bool, &'static str>,
 }
 
 fn dlv(w: &W, name: &'static str) -> Dlv {
@@ -262,6 +268,8 @@ fn dlv(w: &W, name: &'static str) -> Dlv {
         repair: (false, false, None),
         close_err: false,
         closed: false,
+        private_generation: None,
+        healthy: Ok(true),
     }
 }
 
@@ -304,8 +312,8 @@ type Plane = StartedPlane<Backend, Rt, Dlv, Att>;
 fn plane(w: &W, attachments: Vec<Att>) -> Plane {
     StartedPlane {
         parts: DataPlaneParts {
-            backend: Some(Backend { w: w.clone(), fail_host: false }),
-            routing: Some(Rt { w: w.clone(), ensure: Ok(false) }),
+            backend: Some(Backend { w: w.clone(), fail_host: false, closed: false, rebuild: false, generation: 1 }),
+            routing: Some(Rt { w: w.clone(), ensure: Ok(false), healthy: Ok(true) }),
             attachments,
             ..Default::default()
         },
@@ -340,6 +348,9 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 const IDX: i32 = 0x7f00;
+
+#[path = "dataplane_health_tests.rs"]
+mod health;
 
 /// R1 (:20-27)
 #[test]
