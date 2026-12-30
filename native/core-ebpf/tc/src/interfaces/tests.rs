@@ -630,9 +630,10 @@ fn loop_channel_wakes() {
     let ch = LoopChannel::new(Duration::ZERO);
     let mut src = ChannelSource(ch.clone());
     ch.notify_update();
-    ch.notify_policy();
+    ch.notify_update();
     assert_eq!(src.wait(false), Some(Wake::Update));
-    assert_eq!(src.wait(false), Some(Wake::Policy));
+    // one slot (interface_events.go:314): the second notification was absorbed by the first
+    assert_eq!(ch.pending_updates(), 0);
     // the timer fires only while armed
     let mut timer = src.clone();
     timer.arm(Duration::from_millis(20));

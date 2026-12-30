@@ -30,7 +30,10 @@ use core_ebpf_tc::interfaces::{
     InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcDataPlaneOps,
     TcInterfaceState,
 };
-use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater, UpdaterRuleSet};
+use core_ebpf_tc::monitor::{
+    policy_warning, refresh_dirty_rule_sets, run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater,
+    UpdaterRuleSet,
+};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
 use core_ebpf_tc::rtnl_monitor::{
     CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
@@ -243,6 +246,16 @@ impl UpdaterRuleSet for PolicyRuleSet {
     }
 }
 
+/// The rule set as both the interface loop's retry and the rule-set worker's refresh reach it;
+/// the mutex is `bypassRuleSetAccess` (inbound_policy.go:148, :196), so the two never overlap.
+struct SharedRuleSet(Arc<Mutex<PolicyRuleSet>>);
+
+impl UpdaterRuleSet for SharedRuleSet {
+    fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).reconcile(is_retry, warnings)
+    }
+}
+
 /// startTCInterfaceMonitor's running state (`tcInterfaceMonitor`).
 pub struct TcInterfaceMonitor {
     monitor: Arc<InterfaceMonitor>,
@@ -272,8 +285,8 @@ pub(crate) fn default_lookup() -> Result<Option<DefaultInterface>, String> {
 }
 
 impl TcInterfaceMonitor {
-    /// startTCInterfaceMonitor (interface_events.go:147-211). `policy` feeds the loop's policy
-    /// wakes; `rule_set` runs the rule-set half of each round.
+    /// startTCInterfaceMonitor (interface_events.go:147-211). `policy`'s wakes drive the rule-set
+    /// worker; `rule_set` is its refresh and the rule-set retry of each loop round.
     pub fn start(
         interfaces: SharedInterfaces,
         deps: &ListenerDeps,
@@ -313,19 +326,21 @@ impl TcInterfaceMonitor {
             policy_thread: None,
             network_change: None,
         };
+        // inbound.go:106 `policyWarnings`: one limiter for the compile / update / revert lines of
+        // both the interface loop and the rule-set worker
+        let policy_warnings = Arc::new(WarningLimiter::default());
+        let rule_set = rule_set.map(|rs| Arc::new(Mutex::new(rs)));
         let loop_thread = {
             let mut updater =
                 Updater { interfaces: interfaces.clone(), monitor: monitor.clone(), channel: channel.clone(), history };
             let ch = channel.clone();
-            let mut rule_set = rule_set;
+            let mut rule_set = rule_set.clone().map(SharedRuleSet);
+            let policy_warnings = policy_warnings.clone();
             std::thread::Builder::new()
                 .name("ebpf-tc-interfaces".into())
                 .spawn(move || {
                     let mut source = ChannelSource(ch.clone());
                     let mut timer = ChannelSource(ch);
-                    // inbound.go `policyWarnings`: one limiter for the compile / update / revert lines,
-                    // kept for the loop's life (core_ebpf_tc::monitor, review P2 / T1)
-                    let policy_warnings = WarningLimiter::default();
                     match rule_set.as_mut() {
                         Some(rs) => run_tc_interface_monitor_with_policy_warnings(
                             &mut source,
@@ -343,18 +358,28 @@ impl TcInterfaceMonitor {
                 .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?
         };
         this.loop_thread = Some(loop_thread);
-        if let Some(policy) = policy {
+        // Q-I: inbound_policy.go:135-161 (beta.6-reF1nd.1) `bypassRuleSetWorker`: each policy wake
+        // runs `refreshDirtyRuleSets` here, outside the interface loop; a failed refresh leaves the
+        // retry to the loop and wakes it with `notifyTCInterfaceUpdate` (:158).
+        if let (Some(policy), Some(rule_set)) = (policy, rule_set) {
             let ch = channel.clone();
+            let policy_warnings = policy_warnings.clone();
             let t = std::thread::Builder::new()
                 .name("ebpf-policy-wake".into())
-                .spawn(move || loop {
-                    if ch.is_cancelled() {
-                        return;
-                    }
-                    match policy.wait_for_wake(Some(Duration::from_millis(200))) {
-                        PolicyWake::Woken => ch.notify_policy(),
-                        PolicyWake::Closed => return,
-                        PolicyWake::TimedOut => {}
+                .spawn(move || {
+                    let mut rule_set = SharedRuleSet(rule_set);
+                    let mut warn = |line: String| policy_warning(&policy_warnings, &line, |l| tracing::warn!("{l}"));
+                    loop {
+                        if ch.is_cancelled() {
+                            return;
+                        }
+                        match policy.wait_for_wake(Some(Duration::from_millis(200))) {
+                            PolicyWake::Woken => {
+                                refresh_dirty_rule_sets(&mut rule_set, &mut warn, &mut || ch.notify_update());
+                            }
+                            PolicyWake::Closed => return,
+                            PolicyWake::TimedOut => {}
+                        }
                     }
                 })
                 .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?;

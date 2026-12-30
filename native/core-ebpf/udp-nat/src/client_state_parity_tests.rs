@@ -104,7 +104,7 @@ fn asg(gen: u64) -> Asg {
 fn bound() -> (Table, Log) {
     let t = Table::default();
     let b = Log::default();
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 3, &asg(1)).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 3, &asg(1)).unwrap();
     assert_eq!(b.take(), vec!["acquire 1.1.1.1:53 1"]);
     (t, b)
 }
@@ -116,11 +116,11 @@ fn c1_current_publication_hits_without_backend() {
     let (t, b) = bound();
     let mut refreshed = asg(1);
     refreshed.last_seen = 99;
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 3, &refreshed).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 3, &refreshed).unwrap();
     assert!(b.take().is_empty());
     // another interface index is not the same publication (:289)
     *b.map.borrow_mut() = Some(asg(1));
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 4, &asg(1)).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 4, &asg(1)).unwrap();
     assert_eq!(b.take(), vec!["lookup 1.1.1.1:53 4", "acquire 1.1.1.1:53 2", "release 1"]);
 }
 
@@ -133,15 +133,15 @@ fn c2_shared_path_hit_needs_equal_mac() {
     let mut s1 = asg(1);
     s1.shared = true;
     s1.mac = Some([2, 0, 0, 0, 0, 1]);
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &s1).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &s1).unwrap();
     b.take();
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &s1).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &s1).unwrap();
     assert!(b.take().is_empty(), "same MAC: hit");
     // the state's MAC changed under it (a direct binding with another MAC, :278-280)
     t.set_direct_binding(&k(), a("8.8.8.8:53"), &[2, 0, 0, 0, 0, 9], 7);
     // the read-locked check misses; the write-locked recheck (:369-373) matches the publication
     // and only takes the assignment's MAC back, still without a backend call
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &s1).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &s1).unwrap();
     assert!(b.take().is_empty());
     assert_eq!(t.load(&k()).unwrap().source_mac_address(), vec![2, 0, 0, 0, 0, 1]);
 }
@@ -166,11 +166,14 @@ fn c4_stale_check_against_the_map() {
     let mut newer_in_map = asg(3);
     newer_in_map.last_seen = 5;
     *b.map.borrow_mut() = Some(newer_in_map);
-    assert_eq!(t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 3, &asg(2)), Err(ClientStateError::AssignmentStale));
+    assert_eq!(
+        t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 3, &asg(2)),
+        Err(ClientStateError::AssignmentStale)
+    );
     assert_eq!(b.take(), vec!["lookup 1.1.1.1:53 3"]);
     *b.map.borrow_mut() = None;
     assert_eq!(
-        t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 3, &asg(2)),
+        t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 3, &asg(2)),
         Err(ClientStateError::Backend("lookup failed".into()))
     );
     assert_eq!(b.take(), vec!["lookup 1.1.1.1:53 3"]);
@@ -180,7 +183,7 @@ fn c4_stale_check_against_the_map() {
     let mut in_map = asg(2);
     in_map.last_seen = 777;
     *b.map.borrow_mut() = Some(in_map);
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 3, &asg(2)).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 3, &asg(2)).unwrap();
     assert_eq!(b.take(), vec!["lookup 1.1.1.1:53 3", "acquire 1.1.1.1:53 2", "release 1"]);
 }
 
@@ -195,11 +198,11 @@ fn c5_pin_before_release_and_alias_slot() {
     assert!(t.set_direct_reply_binding(&k(), &s, a(D1)));
     assert_eq!(s.reply_alias_count(), 1);
     b.acquire_fails.set(true);
-    assert!(t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &asg(1)).is_err());
+    assert!(t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &asg(1)).is_err());
     assert_eq!(b.take(), vec!["acquire 1.1.1.1:53 err"]);
     assert_eq!(s.reply_alias_count(), 1, "a failed pin changes nothing");
     b.acquire_fails.set(false);
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &asg(1)).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &asg(1)).unwrap();
     assert_eq!(s.reply_alias_count(), 0);
     let v = s.redirect_binding(&a(D1)).unwrap();
     assert!(!v.reply_alias && v.tc_key_valid && v.has_tc_return);
@@ -218,7 +221,7 @@ fn c6_replace_writes_cookie_mac_and_whole_binding() {
     );
     let mut x = asg(1);
     x.mac = Some([2, 0, 0, 0, 0, 4]);
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &x).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &x).unwrap();
     let s = t.load(&k()).unwrap();
     let v = s.redirect_binding(&a(D1)).unwrap();
     assert_eq!((v.redirect_address, v.packet_info.len(), v.connected), (None, 0, false));
@@ -226,36 +229,35 @@ fn c6_replace_writes_cookie_mac_and_whole_binding() {
     assert!(s.source_mac_address().is_empty(), "not the shared path: MAC untouched");
 }
 
-// C7 — udp_client_state.go:326-338: the table half retries once when the state closed under it
-// and answers errTCUDPSessionClosed after the second.
+// C7/C8 retired (MIGRATION.md「D1」): the pinned reF1nd/sing-box beta.6-reF1nd.1 has no table-level
+// bindTCAssignment (no second attempt on a closed state, no deleteIfUnownedEmpty).
+// protocol/ebpf/tc_connection.go:135-139 calls the state's bindTCAssignment once on the state
+// loadOrCreate gave: a closed state is reported as is ...
 #[test]
-fn c7_table_bind_retries_then_reports_closed() {
+fn d1_closed_state_bind_is_reported_once() {
     let t = Table::default();
     let b = Log::default();
-    // a closed state still registered (forced here; Go reaches it when a bind races a close)
     t.set_direct_binding(&k(), a(D1), &[], 0);
     let s = t.load(&k()).unwrap();
     s.write().closed = true;
-    assert_eq!(t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &asg(1)), Err(ClientStateError::SessionClosed));
-    assert!(b.take().is_empty(), "both attempts stop at the closed check");
-    assert!(t.load(&k()).is_some(), "SessionClosed does not run deleteIfUnownedEmpty (:332-334)");
+    assert_eq!(
+        t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &asg(1)),
+        Err(ClientStateError::SessionClosed)
+    );
+    assert!(b.take().is_empty(), "one attempt, stopped at the closed check");
+    assert!(t.load(&k()).is_some());
 }
 
-// C8 — udp_client_state.go:335, 341-355: any other bind error removes the state only when it is
-// still current, not NAT-owned, not closed and has no bindings or cgroup originals.
+// ... and any other failure leaves the state loadOrCreate made in the table (tc_connection.go:136-139
+// only warns and drops the packet).
 #[test]
-fn c8_failed_bind_removes_only_unowned_empty_state() {
+fn d1_failed_first_bind_keeps_the_created_state() {
     let t = Table::default();
     let b = Log::default();
     b.acquire_fails.set(true);
-    assert!(t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &asg(1)).is_err());
-    assert_eq!(t.count(), 0);
-    let claimed = t.claim_nat_state(&k());
-    assert!(t.bind_tc_assignment(&k(), &b, a(CLIENT), a(D1), 0, &asg(1)).is_err());
-    assert!(Arc::ptr_eq(&t.load(&k()).unwrap(), &claimed), "NAT-owned survives");
-    // a stale generation is never removed
-    let other = Arc::new(UdpClientState::<Asg, u32>::default());
-    assert!(!t.delete_if_unowned_empty(&k(), &other));
+    assert!(t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a(D1), 0, &asg(1)).is_err());
+    assert_eq!(t.count(), 1);
+    assert!(t.load(&k()).unwrap().redirect_binding(&a(D1)).is_none());
 }
 
 // C9 — udp_client_state.go:481-507: retainTCReplyReturn — closed, missing binding, already
@@ -291,7 +293,7 @@ fn c9_retain_reply_return() {
 #[test]
 fn c10_retain_picks_earliest_inserted_original() {
     let (t, b) = bound();
-    t.bind_tc_assignment(&k(), &b, a(CLIENT), a("8.8.8.8:53"), 3, &asg(1)).unwrap();
+    t.load_or_create(&k()).bind_tc_assignment(&b, a(CLIENT), a("8.8.8.8:53"), 3, &asg(1)).unwrap();
     let s = t.load(&k()).unwrap();
     assert!(t.set_direct_reply_binding(&k(), &s, a("9.9.9.9:53")));
     b.take();

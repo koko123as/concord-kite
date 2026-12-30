@@ -1,8 +1,13 @@
 //! Differential test: [`UdpClientTable`] / [`UdpClientState`] against sing-box
 //! `protocol/ebpf/udp_client_state.go` (with `inline_map.go` and `udp_session_registry.go`,
-//! reF1nd/sing-box @ 8fcc403): direct, cgroup and reply-alias bindings, NAT generation claims,
-//! TC assignment binding (table and state halves) with its stale check and return-route pins,
-//! reply-route retention, retirement and the unowned-empty delete.
+//! reF1nd/sing-box beta.6-reF1nd.1 @ e04d310): direct, cgroup and reply-alias bindings, NAT
+//! generation claims, TC assignment binding with its stale check and return-route pins,
+//! reply-route retention and retirement.
+//!
+//! The pinned core has no table-level `bindTCAssignment` / `deleteIfUnownedEmpty` (D1,
+//! MIGRATION.md): `load_bind` is `tc_connection.go:135-139`, `loadOrCreate` then the state's
+//! `bindTCAssignment` once, the state left in the table on any error. The driver's `load_bind`
+//! op must do the same.
 //!
 //! Random operation sequences (proptest) go to both with the same scripted TC backend answers
 //! (lookup: same publication / newer publication / error; acquire and reply-route failures).
@@ -236,11 +241,10 @@ enum Op {
     CgroupReply { key: usize, pick: usize, dest: usize, redir: usize },
     Burst { key: usize, pick: usize, dest: usize, redir: usize },
     DirectReply { key: usize, pick: usize, dest: usize },
-    Bind { key: usize, dest: usize, index: u32, asg: Asg, lookup: &'static str, acq_err: bool },
+    LoadBind { key: usize, dest: usize, index: u32, asg: Asg, lookup: &'static str, acq_err: bool },
     StateBind { key: usize, pick: usize, dest: usize, index: u32, asg: Asg, lookup: &'static str, acq_err: bool },
     Retain { pick: usize, dest: usize, reply_err: bool },
     Delete { key: usize, pick: usize },
-    DeleteUnowned { key: usize, pick: usize },
     Cached { key: usize, redir: usize },
 }
 
@@ -278,12 +282,11 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (k.clone(), p.clone(), d.clone(), r.clone()).prop_map(|(key, pick, dest, redir)| Op::Burst { key, pick, dest, redir }),
         2 => (k.clone(), p.clone(), d.clone()).prop_map(|(key, pick, dest)| Op::DirectReply { key, pick, dest }),
         5 => (k.clone(), d.clone(), 0u32..2, asg(), lookup(), prop::bool::weighted(0.15))
-            .prop_map(|(key, dest, index, asg, lookup, acq_err)| Op::Bind { key, dest, index, asg, lookup, acq_err }),
+            .prop_map(|(key, dest, index, asg, lookup, acq_err)| Op::LoadBind { key, dest, index, asg, lookup, acq_err }),
         3 => (k.clone(), p.clone(), d.clone(), 0u32..2, asg(), lookup(), prop::bool::weighted(0.15))
             .prop_map(|(key, pick, dest, index, asg, lookup, acq_err)| Op::StateBind { key, pick, dest, index, asg, lookup, acq_err }),
         3 => (p.clone(), d.clone(), prop::bool::weighted(0.15)).prop_map(|(pick, dest, reply_err)| Op::Retain { pick, dest, reply_err }),
         2 => (k.clone(), p.clone()).prop_map(|(key, pick)| Op::Delete { key, pick }),
-        1 => (k.clone(), p.clone()).prop_map(|(key, pick)| Op::DeleteUnowned { key, pick }),
         2 => (k, r).prop_map(|(key, redir)| Op::Cached { key, redir }),
     ]
 }
@@ -385,13 +388,16 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 }
                 json!({"op": "direct_reply", "key": key, "pick": pick, "dest": dest})
             }
-            Op::Bind { key, dest, index, asg, lookup, acq_err } => {
+            // tc_connection.go:135-139
+            Op::LoadBind { key, dest, index, asg, lookup, acq_err } => {
                 backend.lookup = lookup.to_string();
                 backend.answer = Some(asg.clone());
                 backend.acq_err = *acq_err;
                 let k = &keys[*key];
-                res = bind_kind(table.bind_tc_assignment(k, &backend, k.source, dests[*dest], *index, asg));
-                json!({"op": "bind", "key": key, "dest": dest, "index": index, "asg": asg.json(), "lookup": lookup, "acq_err": acq_err})
+                let state = table.load_or_create(k);
+                res = bind_kind(state.bind_tc_assignment(&backend, k.source, dests[*dest], *index, asg));
+                json!({"op": "load_bind", "key": key, "dest": dest, "index": index, "asg": asg.json(), "lookup": lookup,
+                       "acq_err": acq_err})
             }
             Op::StateBind { key, pick, dest, index, asg, lookup, acq_err } => {
                 backend.lookup = lookup.to_string();
@@ -435,12 +441,6 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     }
                 }
                 json!({"op": "delete", "key": key, "pick": pick})
-            }
-            Op::DeleteUnowned { key, pick } => {
-                if let Some(s) = pick_state(&states, *pick) {
-                    table.delete_if_unowned_empty(&keys[*key], &s);
-                }
-                json!({"op": "delete_unowned", "key": key, "pick": pick})
             }
             Op::Cached { key, redir } => {
                 if let Some((k, original)) = table.cached_cgroup_original(keys[*key].source, redirs[*redir]) {

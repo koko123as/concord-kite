@@ -493,7 +493,7 @@ impl StartExecutor for EbpfExecutor<'_> {
                 }
                 Ok(())
             }
-            // A change that arrived during startup wakes the worker (the TC update loop (B1b)).
+            // A change that arrived during startup wakes the rule-set worker (inbound_policy.go:135-145, Q-I).
             WakePolicyUpdateIfDirty => {
                 if let Some(policy) = &self.state.policy {
                     policy.wake_policy_update_if_dirty();

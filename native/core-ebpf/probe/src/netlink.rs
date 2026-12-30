@@ -135,6 +135,22 @@ pub fn request_messages(
     fixed: &[u8],
     attrs: &[(u16, &[u8])],
 ) -> Result<Vec<NlMessage>, NlError> {
+    let dump = flags & NLM_F_DUMP != 0;
+    let mut out = Vec::new();
+    request_datagrams(msg_type, flags, fixed, attrs, |datagram| parse_messages(datagram, dump, &mut out))?;
+    Ok(out)
+}
+
+/// Sends one request and hands each received datagram to `take` until it returns `Ok(true)`
+/// (vishvananda/netlink `NetlinkSocket.Receive` reads one datagram into one buffer,
+/// sagernet/netlink @b006b90 nl/nl_linux.go:787-814).
+pub fn request_datagrams(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+    mut take: impl FnMut(&[u8]) -> Result<bool, NlError>,
+) -> Result<(), NlError> {
     // SAFETY: plain socket(2); the fd is owned below.
     let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
     if fd < 0 {
@@ -160,8 +176,6 @@ pub fn request_messages(
     if sent < 0 {
         return Err(NlError::errno(last_errno()));
     }
-    let dump = flags & NLM_F_DUMP != 0;
-    let mut out = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         // SAFETY: buf is writable for its length.
@@ -173,8 +187,8 @@ pub fn request_messages(
             }
             return Err(NlError::errno(e));
         }
-        if parse_messages(&buf[..n as usize], dump, &mut out)? {
-            return Ok(out);
+        if take(&buf[..n as usize])? {
+            return Ok(());
         }
     }
 }

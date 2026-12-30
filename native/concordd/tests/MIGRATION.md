@@ -401,3 +401,46 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
   见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
 - 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
   ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。
+
+## core-ebpf：Q-I 退役接口更新循环里的策略唤醒轮（feat/netproxy-align）
+- 依据：用户 2026-12-30 定案按 NetProxy 钉住版对齐。reF1nd/sing-box v1.15.0-beta.6-reF1nd.1
+  `protocol/ebpf/interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`（:219-340），循环里没有策略通道；
+  规则集变化由独立 worker 处理（`inbound_policy.go:135-161` `bypassRuleSetWorker` / `refreshDirtyRuleSets`），
+  失败时置 `needsRetry` 并 `notifyTCInterfaceUpdate()`，由下一轮完整更新重试。旧移植（8fcc403 的
+  `runTCInterfaceUpdateLoopWithPolicy`）随之退役：`Wake::Policy`、`LoopHooks::policy_update`、`LoopChannel::notify_policy`、
+  以及策略轮记录的 `{Unknown, Unknown, policy}`。
+- 删除的测试：`runtime-core/src/retry/tests.rs::policy_wake_runs_only_the_rule_set_refresh`（断言策略唤醒只跑规则集一项，
+  功能已退役）。同意图新增 `rule_set_refresh_failure_runs_a_full_update_round`。
+- 改写的测试（意图保留、触发源从 `Wake::Policy` 改成 worker 刷新 + `Wake::Update`）：`tc/src/monitor.rs` 的
+  `failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer`、
+  `updater_rule_set_runs_plain_in_the_worker_and_as_retry_in_rounds`（原 `..._plain_on_policy_wakes`）、
+  `loop_policy_warnings_share_the_limiter_across_rounds`；`tc/src/interfaces/tests.rs::loop_channel_wakes`
+  （`notify_policy` 一段改为断言 `updates` 单槽合并）。新增 `settled_refresh_does_not_notify_the_loop`。
+
+## core-ebpf：D1 退役表级 bindTCAssignment（feat/netproxy-align）
+
+钉住版 reF1nd/sing-box beta.6-reF1nd.1 没有 `(*udpClientTable).bindTCAssignment` 与 `deleteIfUnownedEmpty`（只在 8fcc403
+udp_client_state.go:319-355），`tc_connection.go`:135-139 只调一次 state 级 `bindTCAssignment`。对应 Rust 与测试一并删除：
+
+| 删除的测试 | 原依据 | 说明 |
+|---|---|---|
+| `client_state_parity_tests.rs` `c7_table_bind_retries_then_reports_closed` | 8fcc403 :326-338 | 改为 `d1_closed_state_bind_is_reported_once`（只一次） |
+| `client_state_parity_tests.rs` `c8_failed_bind_removes_only_unowned_empty_state` | 8fcc403 :335, :341-355 | 改为 `d1_failed_first_bind_keeps_the_created_state`（失败不删） |
+| `client_state_tests.rs` `test_udp_client_table_initial_bind_failure_cleans_up_unowned_state` | 8fcc403 udp_client_state_test.go | 钉住版无此测试文件 |
+
+其余用到表级入口的用例改为 `load_or_create(&k).bind_tc_assignment(..)`（= tc_connection.go:135-136），断言不变。
+差分 `udp-nat/tests/goref_client_state.rs`：`bind` 操作改为 `load_bind`（`load_or_create` 后调一次 state 级 bind，= tc_connection.go:135-139，失败不删 state），`delete_unowned` 操作删除（钉住版无 `deleteIfUnownedEmpty`）；仓库外 Go 驱动需同步改为同名操作。
+`config::udp_session::UdpSessionRegistry::remove_if`（只服务 deleteIfUnownedEmpty，钉住版 udp_session_registry.go 只有 load/current/loadOrCreate/withCurrent/apply/claim/remove/count）一并删除，`udp_session.rs` 注册表测试去掉其三条断言。
+`UdpNatConn::read_packet(deadline)` 的单次 deadline 参数随钉住版 `waitPacket`（udp_nat.go:422-443）去掉，相关用例改用连接 deadline。
+
+## concordd：Q-H ebpfdiag 按 NetProxy ProbeEBPF 契约（feat/netproxy-align）
+
+NetProxy dfa0788 `host/ebpf.go` 没有「核心缺 `tools ebpf status` 子命令」的专门提示：退出码非 0、stdout 空即报告解析失败，
+走 `ebpf.status_invalid`，content 带命令错误。对应 Rust 删除：
+
+| 删除 | 原依据 | 说明 |
+|---|---|---|
+| `ebpfdiag::not_implemented` 及 `ebpf_diag_options_from_settings` 末两条断言 | concordd 自有 | NetProxy 无此分支；现由 `probe_report_invalid_nonzero` 一类覆盖 |
+| `ebpfdiag::tests::ebpf_diag_raw_invalid_report_carries_the_output` | host/ebpf.go:28-41 | 改为 `ebpf_diag_invalid_report_carries_content`（raw 与非 raw 都带 content） |
+
+新增 host/ebpf_test.go TestProbeEBPFReport 十例（`probe_report_*`）与 `probe_errors_scope_and_missing_core`、`api::tests::ebpf_diag_answers`。
