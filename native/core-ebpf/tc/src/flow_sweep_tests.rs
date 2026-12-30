@@ -676,3 +676,18 @@ fn network_generation_failure_leaves_store() {
         "the store kept generation 1"
     );
 }
+
+/// tc.go:766-771 / map.go:424-427: `requireUsableLocked` reports a closed backend (EBADF) before
+/// the rebuild marker, and `SetNetworkGeneration` writes nothing then.
+#[test]
+fn set_network_generation_on_closed_store_is_closed_first() {
+    use crate::error::TcErrorKind;
+    let f = sweep_fixture(16, 3);
+    let mut control = crate::control::tests::state(0);
+    let mut writer = crate::control::tests::FakeWriter::default();
+    f.store.close();
+    let e = f.store.set_network_generation_with(&mut control, &mut writer, 9).unwrap_err();
+    assert_eq!(e.kind, TcErrorKind::Closed);
+    assert!(writer.controls.is_empty(), "nothing written");
+    assert_ne!(control.control().network_generation, 9);
+}

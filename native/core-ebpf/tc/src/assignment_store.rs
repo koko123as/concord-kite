@@ -283,7 +283,8 @@ impl TcAssignmentStore {
         self.capacity
     }
 
-    /// tc.go:789 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3):
+    /// tc.go:766 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3); a
+    /// closed store is EBADF first, writing nothing (map.go:424-427):
     /// under the store's write lock (`b.access.Lock()`), `control` normalizes the value, checks it
     /// is usable and writes `tc_control`, rolling itself back on a failed write (tc.go:796-800);
     /// only after the write succeeded does the store take the new value, so a lookup or a sweep
@@ -295,6 +296,11 @@ impl TcAssignmentStore {
         generation: u32,
     ) -> Result<(), TcError> {
         let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+        // requireUsableLocked (tc.go:770 → map.go:424-427): `b.runtime == nil` is EBADF before the
+        // rebuild marker and before anything is written; the store's runtime is that runtime.
+        if guard.is_none() {
+            return Err(TcError::closed());
+        }
         control.set_network_generation(writer, generation)?;
         if let Some(rt) = guard.as_mut() {
             rt.network_generation = control.control().network_generation;
