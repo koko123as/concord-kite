@@ -445,21 +445,44 @@ fn read_loop(fd: OwnedFd, closed: Arc<AtomicBool>, log: MonitorLog, filter: bool
         }
         // SAFETY: buffer is valid for its length.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        let read_err = if n < 0 { Some(errno()) } else { None };
-        match read_err {
-            Some(libc::EAGAIN) | Some(libc::EINTR) => continue,
-            Some(libc::ENOBUFS) | None => {}
-            Some(e) => {
+        let read_ok = match read_step(n, if n < 0 { Some(errno()) } else { None }) {
+            ReadStep::Retry => continue,
+            ReadStep::Process { read_ok } => read_ok,
+            ReadStep::Fail(message) => {
                 if !closed.load(Ordering::Acquire) {
-                    log(MonitorLevel::Error, &format!("read netlink socket: {}", errno_text(Errno(e))));
+                    log(MonitorLevel::Error, &message);
                 }
                 return;
             }
-        }
-        if !read_is_update(read_err.is_none(), filter, &buffer[..n.max(0) as usize]) {
+        };
+        if !read_is_update(read_ok, filter, &buffer[..n.max(0) as usize]) {
             continue;
         }
         let _ = updates.try_send(());
+    }
+}
+
+/// What one `recv` on the monitor socket leads to.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadStep {
+    /// EAGAIN / EINTR: Go's `os.File.Read` waits in the poller and retries EINTR itself.
+    Retry,
+    /// Data, or ENOBUFS (`read_ok == false`, monitor_linux.go:110 `!errors.Is(err, unix.ENOBUFS)`).
+    Process { read_ok: bool },
+    /// monitor_linux.go:110-116: any other error ends the loop with `read netlink socket: ` + err.
+    Fail(String),
+}
+
+/// monitor_linux.go:100,108-116 (6aa3075): the socket is `os.NewFile(fd, "netlink")`, so a failed
+/// read is an `*os.PathError` reading `read netlink: <errno>`, and a 0-byte read on a non-empty
+/// buffer is `io.EOF` (poll.FD ZeroReadIsEOF; os.File.wrapErr leaves EOF unwrapped).
+fn read_step(n: isize, err: Option<i32>) -> ReadStep {
+    match err {
+        Some(libc::EAGAIN) | Some(libc::EINTR) => ReadStep::Retry,
+        Some(libc::ENOBUFS) => ReadStep::Process { read_ok: false },
+        Some(e) => ReadStep::Fail(format!("read netlink socket: read netlink: {}", errno_text(Errno(e)))),
+        None if n == 0 => ReadStep::Fail("read netlink socket: EOF".to_owned()),
+        None => ReadStep::Process { read_ok: true },
     }
 }
 
