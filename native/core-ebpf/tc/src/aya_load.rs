@@ -46,7 +46,11 @@
 //!   here the verifier rejects the program on the placeholder (`EACCES`, worded `not permitted`).
 //!   Both fail the attempt and `selectTCResources` goes on to the legacy attempt
 //!   (selection.go:31-33) the same way; only the rejected error's text differs.
-//! - D2 `closeMaps` joins each `Map.Close` error; closing an fd here reports none.
+//! - D2 `closeMaps` joins each `Map.Close` error; closing an fd here reports none. Same outcome
+//!   (inferred): cilium's `Map.Close` is `close(2)` of the map fd, which for a BPF map can only
+//!   fail with `EBADF` (impossible for an fd this struct owns) or `EINTR` (Linux releases the fd
+//!   anyway and Go's `unix.Close` does not retry), so the joined error is nil on every path the
+//!   Go loader reaches; `close_maps` / `TcObjects::close` therefore return `Ok`.
 //! - D3 the replacements go through bpffs pins (`core_ebpf_loader::load`), removed again on every
 //!   path.
 
