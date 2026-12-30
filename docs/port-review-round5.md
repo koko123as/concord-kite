@@ -405,3 +405,14 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   release concordd 跑 `tests/entries.sh`：mksh / busybox sh / dash 各 22 ok、0 bad；入口脚本 dash/mksh/busybox `-n` 全过（确认）。
   无 Go 文件、合并引入的行无本机路径（确认）。
 - 未本地跑（推断由 CI 覆盖）：根包 `concord-core-ebpf` 的 `cargo test`（需 nightly 构建 eBPF；本次合并只经 config 依赖影响它）、ext crate（需替身工作区）、特权作业。
+
+## 33. N5 子项核实：rtnl_monitor 读错误文本（§28 遗留推断）— 确认需改
+- Go 侧（确认）：sing-tun 6aa3075 `monitor_linux.go`:100 `m.socket = os.NewFile(uintptr(netlinkSocket), "netlink")`，:106-113 `loopRead` 读错（非 ENOBUFS）记
+  `m.logger.Error("read netlink socket: ", err)`。`os.(*File).Read`（Go 源 os/file.go:140-146）把错误经 `wrapErr`（:466-476）包成
+  `&PathError{Op:"read", Path:f.name}`，`PathError.Error()`（io/fs/fs.go:270）= `op + " " + path + ": " + err`。
+  仓库外最小程序实跑（go1.27.5，`os.NewFile(fd, "netlink")` 读目录 fd）输出 `read netlink socket: read netlink: is a directory`（确认）。
+  所以完整文本是 `read netlink socket: read netlink: <errno 文本>`。
+- Rust 侧（确认，integrate@8c47874 / 合并树 8b828d7）：`tc/src/rtnl_monitor.rs`:454 为 `read netlink socket: {errno_text}`，少 `read netlink: ` 一段。
+  改法：该处格式串加 `read netlink: `，并加单测断言整串（注明 monitor_linux.go:100、:113 与 Go os/file.go `wrapErr`）。只影响 Error 日志文案。
+- 旁注（推断，不阻塞）：Go 的 `os.NewFile` 文件 `ZeroReadIsEOF: true`（os/file_unix.go:149），recv 返回 0 时 `Read` 得 `io.EOF`（不包 PathError），
+  会记 `read netlink socket: EOF` 并退出读循环；Rust 把 n==0 当作一次更新继续读。NETLINK_ROUTE 原始套接字实际不会收到 0 长报文，建议改文案时一并对齐（EOF → 记日志并 return）。
