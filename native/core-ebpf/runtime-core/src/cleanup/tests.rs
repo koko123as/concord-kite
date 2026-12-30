@@ -68,7 +68,10 @@ fn concurrent_retain_and_retry() {
 fn join_errors_matches_sing_exceptions() {
     assert_eq!(join_errors::<_, String>([None, None]), None);
     assert_eq!(join_errors([Some("a"), None]), Some("a".into()));
-    assert_eq!(join_errors([Some("a"), Some("b"), Some("a")]), Some("(a | b)".into()));
+    // a multiError compares by its parts too: the text alone is a different (single) error
+    let ab = join_errors([Some("a"), Some("b"), Some("a")]).unwrap();
+    assert_eq!(ab, "(a | b)");
+    assert_ne!(ab, SingError::new("(a | b)"));
 }
 
 // ---- sing 12cf03d common/exceptions/multi.go: E.Errors expands a multiError it is given ----
