@@ -261,11 +261,11 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   ——content 在 `raw` 时为核心 stdout，否则 `无法读取 eBPF 诊断报告…`，命令失败时 `eBPF 诊断命令未能完成…\n<exit status N: stderr>`
   （:29-36，非 raw 也带 content）；核心退出码非 0 或 result≠preflight_passed 为 `Unsupported(data)`，message
   `eBPF 能力检查未通过`（:53-55）；二者 HTTP 422，body `{ok:false, code, error, …data}`。核心不存在按 RunProbe 的命令失败处理
-  （content 带 `找不到核心 <路径>`）。原 `not_implemented`（核心无子命令时的专门提示）NetProxy 没有，删除，走 status_invalid
+  （content 带 Go os/exec 原文 `fork/exec <路径>: no such file or directory`，diagnostic.go:118-127）。原 `not_implemented`（核心无子命令时的专门提示）NetProxy 没有，删除，走 status_invalid
   （MIGRATION.md「Q-H」）。面板 `ebpfDiagnostics` 在错误带非空 content 时显示 content。单测：host/ebpf_test.go
   TestProbeEBPFReport :48-57 十例逐条（`ebpfdiag::tests::probe_report_*`）、TestProbeEBPFErrorsAndCancellation :157-174
   （`probe_errors_scope_and_missing_core`）、`api::tests::ebpf_diag_answers`（422/500/200 与 data 字段）。超时（concordd 20 秒）
-  保持 500 无 data（NetProxy 对应 ctx 错误，:25-27）。
+  按 ctx 截止：`api.timeout`「操作超时」、HTTP 504、无 data（host/ebpf.go:25-27，contract/result.go:40-41，response.go:34-35；review §24 退回后改）。
 - Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
   （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
   规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除。

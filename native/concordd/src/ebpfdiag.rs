@@ -149,7 +149,7 @@ pub enum DiagError {
     /// :53-55 `ebpf.unsupported` ("eBPF 能力检查未通过"): the command failed or the result is not
     /// preflight_passed; data as a passed answer
     Unsupported(ProbeData),
-    /// the run hit concordd's time limit (:25-27 the context's error, no data)
+    /// the run hit concordd's time limit (:25-27 the context's error, no data): api.timeout
     Aborted(String),
 }
 
@@ -227,13 +227,15 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
 fn run_probe(p: &Paths, opts: &ProbeOptions) -> Result<(String, Option<String>), DiagError> {
     let bin = p.bin("concord");
     if !bin.is_file() {
-        return Ok((String::new(), Some(format!("找不到核心 {}", bin.display()))));
+        // exec's error for a path that is not there (diagnostic.go:118-127, Go's os/exec text)
+        return Ok((String::new(), Some(format!("fork/exec {}: no such file or directory", bin.display()))));
     }
     let mut c = p.core_cmd("");
     c.args(opts.args());
     let o = crate::util::run_limited(c, None, Duration::from_secs(20));
     if o.timed_out {
-        return Err(DiagError::Aborted("eBPF 诊断超时（20 秒），已终止".into()));
+        // contract/result.go:40-41: a run past its deadline is api.timeout "操作超时"
+        return Err(DiagError::Aborted("操作超时".into()));
     }
     let err = (o.code != 0).then(|| {
         let e = o.stderr.trim();
@@ -534,7 +536,7 @@ pub(crate) mod tests {
             let content = if raw {
                 String::new()
             } else {
-                format!("{COMMAND_FAILED}找不到核心 {}", p.bin("concord").display())
+                format!("{COMMAND_FAILED}fork/exec {}: no such file or directory", p.bin("concord").display())
             };
             assert_eq!(
                 run(&p, &Ini::default(), "configured", raw),

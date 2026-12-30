@@ -963,6 +963,11 @@ fn ebpf_diag(c: &Ctx) -> R {
     };
     let scope = qs(&c.req.query, "scope");
     let raw = qs(&c.req.query, "raw") == "1";
+    ebpf_diag_answer(crate::ebpfdiag::run(c.p, &c.ini, &scope, raw))
+}
+
+/// ebpf_diag's response for ProbeEBPF's answer
+fn ebpf_diag_answer(answer: Result<crate::ebpfdiag::ProbeData, crate::ebpfdiag::DiagError>) -> R {
     use crate::ebpfdiag::{DiagError, ProbeData};
     // host/ebpf.go ProbeEBPF's data (:47-52); `text` (the readable report) and `report` (the
     // core's report as it wrote it) stay for the panel
@@ -979,7 +984,7 @@ fn ebpf_diag(c: &Ctx) -> R {
         }
         f
     };
-    match crate::ebpfdiag::run(c.p, &c.ini, &scope, raw) {
+    match answer {
         Ok(d) => Ok(ok(&data(&d))),
         // NetProxy httpapi/response.go:42-43: ebpf.status_invalid and ebpf.unsupported are 422,
         // with the message and data (host/ebpf.go:37-41, :54), the content the panel shows
@@ -1007,6 +1012,11 @@ fn ebpf_diag(c: &Ctx) -> R {
                 ),
             ))
         }
+        // response.go:34-35: api.timeout is 504
+        Err(e @ DiagError::Aborted(_)) => Err(json(
+            "504 Gateway Timeout",
+            format!("{{\"ok\":false,\"code\":{},\"error\":{}}}", json_str(e.code()), json_str(e.message())),
+        )),
         // ebpf.status_failed is not in response.go's list: 500 (:46-50)
         Err(e) => Err(json(
             "500 Internal Server Error",
@@ -1150,6 +1160,12 @@ mod tests {
             "{b}"
         );
         assert!(b.contains(&format!("\"content\":{}", json_str(&report))), "{b}");
+        // response.go:34-35, contract/result.go:40-41: a run past the time limit is 504 api.timeout
+        let r = match ebpf_diag_answer(Err(crate::ebpfdiag::DiagError::Aborted("操作超时".into()))) {
+            Ok(r) | Err(r) => r,
+        };
+        assert_eq!(r.status, "504 Gateway Timeout");
+        assert_eq!(String::from_utf8_lossy(&r.body), "{\"ok\":false,\"code\":\"api.timeout\",\"error\":\"操作超时\"}");
         let p = stub_core("not json", "", 0);
         let (st, b) = call(&p, "a=ebpf_diag");
         assert!(st.starts_with("422") && b.contains("\"code\":\"ebpf.status_invalid\""), "{st} {b}");
