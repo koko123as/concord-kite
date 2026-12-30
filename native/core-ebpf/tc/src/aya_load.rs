@@ -34,7 +34,18 @@
 //!   object declares (`core_ebpf_loader::rewrite`'s module docs). For `tc_listener_sockets`, the
 //!   one map an attempt drops on purpose (a kernel that cannot create SOCKMAP, tc.go:496-501),
 //!   the plan keeps a 1-entry `ARRAY` of the same key / value in its place so the SOCKMAP-less
-//!   attempt does not create a SOCKMAP; no program of that attempt reads it.
+//!   attempt does not create a SOCKMAP; no program of that attempt reads it. The placeholder
+//!   never enters the attempt's maps ([`AyaTcMaps`] is Go's `map[string]*Map`): it is not kept
+//!   by `load_maps`, not handed to a program load as a replacement and not reachable by
+//!   [`AyaTcMaps::map_fd`], so every `maps["tc_listener_sockets"]` reader (tc.go:812, 861-866,
+//!   1396; runtime_resources.go:74) sees the map absent exactly as Go does (decision 1). It lives
+//!   only inside the `Ebpf` that created it and goes with it. Residual (inferred, not reached
+//!   by a test): the attempt `legacy = false, sockmap = false` with TCP selects
+//!   `classifier/isolated_delivery`, which reads the listener map; cilium fails it while linking
+//!   (`load eBPF programs: program <fn>: map tc_listener_sockets: missing map ...`, no errno),
+//!   here the verifier rejects the program on the placeholder (`EACCES`, worded `not permitted`).
+//!   Both fail the attempt and `selectTCResources` goes on to the legacy attempt
+//!   (selection.go:31-33) the same way; only the rejected error's text differs.
 //! - D2 `closeMaps` joins each `Map.Close` error; closing an fd here reports none.
 //! - D3 the replacements go through bpffs pins (`core_ebpf_loader::load`), removed again on every
 //!   path.
@@ -92,6 +103,12 @@ pub fn attempt_map_plan(inputs: &TcMapInputs, attempt: TcAttempt) -> BTreeMap<St
         );
     }
     maps
+}
+
+/// D1: the C names of the attempt's maps as Go's `loadObjectMaps` returns them (`tc_maps`,
+/// tc.go:491-508), the placeholder of [`attempt_map_plan`] not among them.
+pub fn attempt_map_names(inputs: &TcMapInputs, attempt: TcAttempt) -> Vec<String> {
+    tc_maps(inputs, attempt.legacy_tcp, attempt.storage, attempt.sockmap).into_keys().collect()
 }
 
 /// A2: `loadObjectMaps`' plan (programs cleared) for one attempt.
@@ -328,10 +345,12 @@ impl TcObjectLoader for AyaTcLoader<'_> {
         let ebpf = core_ebpf_loader::load(object, &plan, &[], &self.pin_dir)
             .map_err(|e| load_error(&e, "create eBPF maps"))?;
         let mut maps = BTreeMap::new();
-        for (c_name, o) in &plan.maps {
+        // D1: the placeholder of a dropped tc_listener_sockets is not one of the attempt's maps
+        for c_name in attempt_map_names(&self.map_inputs, attempt) {
+            let o = &plan.maps[&c_name];
             let m =
                 ebpf.map(&o.name).ok_or_else(|| TcError::invalid(format!("eBPF object is missing map {c_name}")))?;
-            maps.insert(c_name.clone(), dup(map_data(m).fd().as_fd(), c_name)?);
+            maps.insert(c_name.clone(), dup(map_data(m).fd().as_fd(), &c_name)?);
         }
         drop(ebpf);
         let external = external_replacements(

@@ -90,7 +90,13 @@ fn d1_dropped_listener_map_is_not_a_sockmap() {
         let mut rest = plan.clone();
         rest.remove(LISTENER_SOCKETS);
         assert_eq!(rest, tc_maps(&i, a.legacy_tcp, a.storage, a.sockmap));
+        // ...and is not one of the attempt's maps (Go: `maps["tc_listener_sockets"]` absent)
+        let names = attempt_map_names(&i, a);
+        assert!(!names.iter().any(|n| n == LISTENER_SOCKETS));
+        assert_eq!(names.len(), plan.len() - 1);
     }
+    i.enable_udp = true;
+    assert!(attempt_map_names(&i, attempt(false, false, true)).iter().any(|n| n == LISTENER_SOCKETS));
 }
 
 /// A3 — loader.go:414-418: a selected section the object lacks fails the rewrite, before any
@@ -237,5 +243,37 @@ fn a5_a6_a8_fixture_loads_with_external_self_map() {
     let mut objects = parts.objects;
     objects.close(true, false).unwrap();
     assert!(map_id(own_fd) > 0, "the owner's map is still open");
+    assert_eq!(std::fs::read_dir(&fs.0).unwrap().count(), 0);
+}
+
+/// D1 in the kernel — tc.go:496-501 with tc.go:861-866, selection.go:34-37: the SOCKMAP-less
+/// attempt (`sockmap, legacy = false, true`) loads its maps and the direct-lookup programs, and `tc_listener_sockets` is not among the attempt's maps
+/// (Go deleted it from the overrides, so `loadObjectMaps` never returned it).
+#[test]
+#[ignore]
+fn d1_sockmapless_attempt_has_no_listener_map() {
+    if !privileged() {
+        return;
+    }
+    let fs = BpfFs::mount();
+    let mut loader = AyaTcLoader {
+        object: TC,
+        storage_object: None,
+        map_inputs: inputs(),
+        netns_cookie: 0,
+        self_bypass_map: None,
+        self_bypass_storage: None,
+        pin_dir: fs.0.clone(),
+        probe_redirect_peer: Box::new(|| false),
+    };
+    let a = attempt(true, false, false);
+    let mut maps = loader.load_maps(a).unwrap_or_else(|e| panic!("maps: {e}"));
+    assert!(maps.map_fd(LISTENER_SOCKETS).is_none());
+    assert!(!maps.names().any(|n| n == LISTENER_SOCKETS));
+    assert_eq!(maps.names().count(), attempt_map_names(&inputs(), a).len());
+    let selected = tc_program_selections(&programs(), a.legacy_tcp, a.sockmap);
+    loader.load_programs(&mut maps, a, &selected).unwrap_or_else(|e| panic!("programs: {e}"));
+    assert_eq!(maps.program_names(), selected.iter().map(|s| s.kernel_name).collect::<Vec<_>>());
+    loader.close_maps(maps).unwrap();
     assert_eq!(std::fs::read_dir(&fs.0).unwrap().count(), 0);
 }
