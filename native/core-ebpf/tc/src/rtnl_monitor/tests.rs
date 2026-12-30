@@ -31,6 +31,7 @@
 //! | 14b | Android also joins RTNLGRP_TC after the bind groups; Linux joins only the bind groups | monitor_linux.go:73-95 | `android_subscription_joins_tc_group` |
 //! | 14c | a refused TC membership only logs Debug "TC notifications unavailable: <err>" and is not an error; nothing is tried off Android | monitor_linux.go:89-95 | `tc_membership_refusal_only_logs_debug` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
+//! | 15b | N5a: a failed read logs `read netlink socket: read netlink: <errno>` (os.NewFile name "netlink", *os.PathError); a 0-byte read is io.EOF, logs `read netlink socket: EOF` and ends the loop; ENOBUFS is an unfiltered update; EAGAIN/EINTR retry | monitor_linux.go:100, 108-116 | `read_step_texts_and_eof` |
 //! | 16 | currentDefaultInterfaceName: the held default through hostDefaultInterfaceName; error keeps it, no route clears it (check first: inferred, no core monitor) | interface_events.go:274-288, monitor_shared.go:102-114 | `current_default_interface_name_reads_the_held_default` |
 //!
 //! Not ported: monitor_linux_test.go's receive-overrun CPU budget (needs 4096 route adds and a
@@ -734,4 +735,19 @@ fn tc_membership_refusal_only_logs_debug() {
     assert_eq!(lines[0].0, MonitorLevel::Debug);
     // Go `unix.Errno(ENOPROTOOPT).Error()` (x/sys zerrors_linux.go): "protocol not available".
     assert_eq!(lines[0].1, "TC notifications unavailable: protocol not available");
+}
+
+/// monitor_linux.go:100 `os.NewFile(uintptr(netlinkSocket), "netlink")`, :108-116 `n, err :=
+/// m.socket.Read(buffer)`; `m.logger.Error("read netlink socket: ", err)`.
+#[test]
+fn read_step_texts_and_eof() {
+    assert_eq!(
+        read_step(-1, Some(libc::EBADF)),
+        ReadStep::Fail("read netlink socket: read netlink: bad file descriptor".to_owned())
+    );
+    assert_eq!(read_step(0, None), ReadStep::Fail("read netlink socket: EOF".to_owned()));
+    assert_eq!(read_step(-1, Some(libc::ENOBUFS)), ReadStep::Process { read_ok: false });
+    assert_eq!(read_step(-1, Some(libc::EAGAIN)), ReadStep::Retry);
+    assert_eq!(read_step(-1, Some(libc::EINTR)), ReadStep::Retry);
+    assert_eq!(read_step(16, None), ReadStep::Process { read_ok: true });
 }
