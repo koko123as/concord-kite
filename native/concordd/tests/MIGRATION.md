@@ -239,3 +239,53 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `asm.rs::missing_and_duplicate_symbols_fail` | `asm/src/insn.rs::label_errors` | 已有同意图用例（`AsmError::UnknownLabel` / `DuplicateLabel`） |
 | `asm.rs::big_endian_swaps_register_nibbles_and_fields` 小端一半 | `asm/src/insn.rs::encodes_like_the_kernel`（`store_mem(RFP, -8, R0, DWord)` 同字节） | 大端一半删除：定案只出 bpfel（brief 二.3），大端编码随 `ByteOrder::Big` 删除 |
 | `asm.rs::opcode_classification` | `asm/src/insn.rs::encodes_like_the_kernel`（`host_to_be` = 0xdc） | 其余断言针对 selfbypass `Insn` 的内省方法（`builtin` / `jump_op` / `alu_op` / `is_load_map_ptr`），该类型随 asm.rs 删除；迁移后的指令用例改在汇编结果 `RawInsn` 上判定 |
+
+### feat/asm-unify-2（程序名与 metadata / stat 常量单源）
+
+`core-ebpf-asm::program_name` 成为程序名唯一来源（含 `ASM_PROGRAM_NAMES`）；`core-ebpf-abi::tables::ASM_PROGRAM_NAMES` 删除，selfbypass `kernel::program_name` 改为 re-export；selfbypass 的 `SOCKET_METADATA_*`、`STAT_*`、sockaddr 偏移由 asm 派生。
+
+| 原用例 / 位置 | 新位置 | 说明 |
+|---|---|---|
+| `selfbypass/src/kernel.rs::metadata_and_stat_constants_match_the_programs`（上表「新增」行） | 同文件 `metadata_and_stat_constants_keep_the_upstream_values` | 常量已同源，「两份相等」改为钉住上游取值（metadata 1/2/4、stat 0/1、偏移 64、`policy_metadata` 四组真值表） |
+| `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`（原处无用例；abi 的 `all_short` 只查 MAPS / PROGRAMS） | `asm/src/program_name.rs`（新增 `all_short` 编译期断言 ≤15 字节 + `names_are_unique_and_upstream`） | 只增不减：唯一、`sb_` 前缀、共 13 个 |
+| —（新增） | `selfbypass/src/kernel.rs::program_names_come_from_the_asm_table` | 用户态加载的 11 个名字都在 asm 表里 |
+
+## core-ebpf：feat/b1g-port（LPM 闸门收口 + 上游单测移植）
+
+原暂存于 `native/core-ebpf/MIGRATION-b1g-port.md`（integrate/ebpf 当时还没有本文件，为免 add/add 冲突），b3 合入后并入此处，原文件删除（条目逐条照搬，仅把小节降一级；末尾「后续」为并入时补注）。
+上游：reF1nd/sing-box @8fcc403（下称 sb）、reF1nd/sing-ebpf @c897f17c110c（下称 se）。
+
+### 迁移（本仓库内移动，无删除）
+
+| 原位置 | 新位置 | 说明 |
+|---|---|---|
+| runtime-core kernel.rs::known_unsafe_lpm_trie_release_table | probe lib.rs::known_unsafe_lpm_trie_releases（表并入） | LPM 闸门只留 probe 一份 |
+| runtime-core kernel.rs::lpm_refused_on_affected_kernel_without_fix_btf | probe kernel_compat.rs::refused_on_affected_kernel_without_fix_btf | 同上 |
+| runtime-core kernel.rs::lpm_allowed_when_btf_carries_fix_or_release_unaffected | probe kernel_compat.rs::allowed_when_btf_carries_fix_or_release_unaffected | 同上 |
+| runtime-core kernel.rs::lpm_zero_entries_skips_and_probe_runs_once | probe kernel_compat.rs::zero_entries_skip_and_probe_runs_once | 同上 |
+| selfbypass kernel_compat.rs::unsafe_lpm_releases | probe lib.rs::known_unsafe_lpm_trie_releases（表并入） | 同上 |
+| selfbypass kernel_compat.rs::lpm_safety_uses_btf_as_positive_signal | probe lib.rs::lpm_trie_safety_fails_closed_without_btf_evidence（已覆盖） | 同上 |
+| selfbypass kernel_compat.rs::lpm_policy_check | probe kernel_compat.rs::message_text | 同上 |
+
+### 新增（上游单测移植）
+
+| 上游 | 本仓库 |
+|---|---|
+| sb fakeip_icmp_route_test.go::TestInterfaceRoutesIPv6Prefix（特权） | probe netlink.rs::interface_routes_ipv6_prefix_selects_the_kernel_route（#[ignore]+KITE_EBPF_PRIV=1） |
+| se runtime/maintenance_test.go::{TestUpdateMapPressure, TestMaintenanceJobSchedule, TestMaintenanceDeadlineCannotPostponePendingWork} | config maintenance.rs::test_* |
+| sb maintenance_test.go::{TestTCAssignmentPressureHysteresis, TestTCAssignmentPartialUsageIsNotPressureEvidence} | config maintenance.rs::test_* |
+| sb shared_rewrite_test.go::{TestUpdateSharedRewriteFlowPressure, TestFlowUsagePressure, TestSharedFlowWakeMaintainsPressureSweeps, TestSharedFlowWakeContinuesIncompleteScan} | config maintenance.rs::test_* |
+| se map_test.go::{TestBatchScanResumesWithinBudget, TestBatchScanYieldsAfterShortNonterminalBatch} | maps tests.rs::test_* |
+| se selection_test.go::TestBatchSelectionUsesObservedCommandResult | maps tests.rs::test_batch_selection_uses_observed_command_result |
+| se map_integration_test.go::{TestMapBatchIntegration, TestLRUFallbackBoundedIntegration, TestMapScanBudgetIntegration}（特权） | maps tests.rs::test_*（#[ignore]+KITE_EBPF_PRIV=1） |
+| sb interface_monitor_retry_test.go（12 个：TestNextTCRetryDelay … TestRetryLoopStopsBeforeUpdateWhenCancelled） | runtime-core retry/tests.rs::test_*（Go 协程+通道 harness 改为脚本化 LoopSource，同步驱动） |
+| sb interface_monitor_retry_components_test.go（7 个） | runtime-core retry/tests.rs::test_*（时序型 health-check 测试改为脚本化 drift tick） |
+| sb inbound_policy_test.go::{TestBypassRuleSetRetryCountOnlyCountsSchedulerRetries, TestUpdateBypassRuleSetWakesTheSchedulerOnFailure} | config ruleset_retry.rs::test_*（TestBypassRuleSetExpectedVersionTracksTheLatestAttemptEvenOnFailure 早已在 ruleset.rs） |
+
+### 未移植（随所属骨架）
+- sb maintenance_test.go 其余（TestTCReturnReleaseSchedulesEarlierThanNormalCooldown、TestReleasedReturnRoutesAreReclaimedInTime、TestTCSweepReportsIndependentMapValidity）：依赖 tc_return 释放调度与 TC sweep 结果，随 B1b。
+- sb udp_nat_test.go / udp_nat_activity_test.go / udp_state_test.go / udp_reply_socket_pool_test.go：依赖 UDP NAT 服务本体（ext），未移植。
+
+后续（并入时核对，2026-12-30）：
+- 上面 udp_nat 四个文件：已由 feat/udp-nat-service@0c24b86 移植到 `native/core-ebpf/udp-nat`（`service_tests.rs` 对 udp_nat_test.go / udp_nat_activity_test.go，`client_state_tests.rs` 对 udp_state_test.go 的 `udpClientTable` 部分，`reply_socket_pool.rs` 内 udp_state_test.go 的 ReplySocketPool 用例）；`sharedUDPClientTable`（shared_rewrite_udp_state.go）仍未移植（确认，见 `client_state_tests.rs` 文件头）。udp_reply_socket_pool_test.go 是否逐条对上未核（推断：需在 udp-nat crate 内逐名比对）。
+- maintenance_test.go 其余 3 个：B1b 的 `native/core-ebpf/tc/src/janitor.rs` 有相近意图用例（`release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off`），但测试名未逐条对上上游（推断），仍算未移植，待 verify 代理核对后改登记。
