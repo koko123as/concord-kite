@@ -179,8 +179,11 @@ pub struct KernelError {
 }
 
 impl KernelError {
+    /// The message is Go `syscall.Errno.Error()` (syscall_unix.go:110-118 over the linux/arm64
+    /// table zerrors_linux_arm64.go:1633-1765), the text `E.Cause(errno, ...)` carries in
+    /// bpf_runtime.go::eBPFOperationError — not Rust's "Operation not supported (os error 95)".
     pub fn errno(errno: i32) -> Self {
-        Self { errno: Some(errno), message: std::io::Error::from_raw_os_error(errno).to_string() }
+        Self { errno: Some(errno), message: core_ebpf_probe::go_errno::go_errno_text(errno as i64) }
     }
 
     pub fn other(message: impl Into<String>) -> Self {
@@ -228,6 +231,42 @@ mod operation_tests {
         assert!(ebpf_operation_error("op", &KernelError { errno: Some(524), message: "m".into() })
             .message
             .starts_with("eBPF data plane is not supported"));
+    }
+
+    // B6: KernelError::errno text is Go syscall.Errno.Error() (syscall_unix.go:110-118) over
+    // zerrors_linux_arm64.go:1633-1765, as tc/src/sys.rs:38/42 produce it for a map update.
+    #[test]
+    fn kernel_error_errno_is_go_text() {
+        let cases = [
+            (libc::EOPNOTSUPP, "operation not supported"), // zerrors_linux_arm64.go:1726
+            (libc::EPERM, "operation not permitted"),      // zerrors_linux_arm64.go:1634
+            (libc::EAGAIN, "resource temporarily unavailable"), // zerrors_linux_arm64.go:1644
+            (libc::ENOMEM, "cannot allocate memory"),      // zerrors_linux_arm64.go:1645 (musl: "Out of memory")
+            (libc::EBUSY, "device or resource busy"),      // zerrors_linux_arm64.go:1649 (musl: "Resource busy")
+            (libc::EINVAL, "invalid argument"),            // zerrors_linux_arm64.go:1655
+            (524, "errno 524"),                            // syscall_unix.go:117, out of the table
+        ];
+        for (e, text) in cases {
+            assert_eq!(KernelError::errno(e), KernelError { errno: Some(e), message: text.into() }, "{e}");
+        }
+        // assignment_store::errno_text shares the table: 41/58 are empty there (syscall_unix.go:113)
+        use crate::assignment_store::errno_text;
+        use core_ebpf_maps::Errno;
+        assert_eq!(errno_text(Errno(libc::ENOENT)), "no such file or directory"); // :1635
+        assert_eq!(errno_text(Errno(41)), "errno 41");
+        assert_eq!(errno_text(Errno(524)), "errno 524");
+        // bpf_runtime.go:44 `E.Cause(errno, "eBPF data plane is not supported by this kernel: ", operation)`
+        let e = ebpf_operation_error("update TC eBPF control", &KernelError::errno(libc::EOPNOTSUPP));
+        assert_eq!(
+            e.message,
+            "eBPF data plane is not supported by this kernel: update TC eBPF control: operation not supported"
+        );
+        // bpf_runtime.go:42 EBUSY
+        let e = ebpf_operation_error("update TC eBPF control", &KernelError::errno(libc::EBUSY));
+        assert_eq!(
+            e.message,
+            "another eBPF data plane is already active on this attach point: update TC eBPF control: device or resource busy"
+        );
     }
 }
 
