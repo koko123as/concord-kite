@@ -289,3 +289,21 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 后续（并入时核对，2026-12-30）：
 - 上面 udp_nat 四个文件：已由 feat/udp-nat-service@0c24b86 移植到 `native/core-ebpf/udp-nat`（`service_tests.rs` 对 udp_nat_test.go / udp_nat_activity_test.go，`client_state_tests.rs` 对 udp_state_test.go 的 `udpClientTable` 部分，`reply_socket_pool.rs` 内 udp_state_test.go 的 ReplySocketPool 用例）；`sharedUDPClientTable`（shared_rewrite_udp_state.go）仍未移植（确认，见 `client_state_tests.rs` 文件头）。udp_reply_socket_pool_test.go 是否逐条对上未核（推断：需在 udp-nat crate 内逐名比对）。
 - maintenance_test.go 其余 3 个：B1b 的 `native/core-ebpf/tc/src/janitor.rs` 有相近意图用例（`release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off`），但测试名未逐条对上上游（推断），仍算未移植，待 verify 代理核对后改登记。
+
+## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
+
+`src/ebpfdiag.rs` 自带的 `parse_report` / `format_report`（concordd `json::Value` 读报告）删除，改用 core-ebpf-config
+`parse_probe_report` / `format_probe_output`（NetProxy `src/netproxyd/internal/inbound/diagnostic.go` 的唯一一份移植）；
+`ProbeOptions` / `options_from_settings` / `run` 不变。差分参照：NetProxy dfa0788 `diagnostic.go::ParseProbeReport` +
+`FormatProbeOutput`，Go 1.26 `GOEXPERIMENT=jsonv2`，仓库外构建，39 组输入（正常报告、各结论、null、错类型、负数 / 超界 /
+小数计数、重复键、大小写键、未知字段、顶层数组 / null / `{}`、尾随垃圾、Unicode）；修正后 core-ebpf-config 与 Go 39/39 一致
+（解析失败只比前缀「解析 concord eBPF JSON 诊断报告失败: 」，其后的库错误文本 Go 与 serde 本就不同）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `src/ebpfdiag.rs::ebpf_diag_parse_and_format` | 同名 | 改调 `parse_probe_report` / `format_probe_output`，断言不变 |
+| —（新增） | `src/ebpfdiag.rs::ebpf_diag_text_unchanged_for_the_stub_report` | 桩核心报告（`tests/common/stub.rs` 同形）的面板全文逐字等于改动前 concordd 的输出 |
+| —（新增） | `src/ebpfdiag.rs::ebpf_diag_raw_keeps_the_core_report` | `--json` / `?a=ebpf_diag&raw=1` 仍是核心报告压缩后的原样（未知字段与顺序保留） |
+| 旧 concordd 读报告：字段类型不对时按缺省（`"ipv6":"yes"` → 不检测、`"findings":{}` 忽略、`"pass":1.0` / `-1` / `1e2` → 截断或 0、`"preflight":"true"` → 未返回预检报告、重复键取其一、`network` 里非字符串元素丢弃） | core-ebpf-config `diagnostic.rs::unmarshal_follows_go_json_v2` | **行为变化**：与 Go json/v2 一致，均报「解析 concord eBPF JSON 诊断报告失败: …」；负数计数照 Go `int` 原样显示（`通过 -1 项`）。核心按 sing-box 稳定格式输出时不会出现这些输入（推断） |
+| core-ebpf-config 原 `parse_probe_report`：null 字段报错、`summary` 计数 u64（负数报错、超 i64 仍接受）、顶层或 `summary` / finding 为数组时按位置填充 | 同上 | 修正为 Go 语义：null → 零值；计数 i64（diagnostic.go:159 `int`）；数组处报解析失败；重复键仍报错 |
+| —（新增） | core-ebpf-config `diagnostic.rs::format_matches_go_reference` | FAIL / UNKNOWN / WARN 混合、未知 reason / scope、exact_object_load、命令错误行的全文与 Go 参照逐字一致 |
