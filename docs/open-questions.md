@@ -326,8 +326,9 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   AF_MPLS 的 `RTA_DST` 按 route_linux.go:1143-1155 只认恰好一个标签（否则「invalid MPLS RTA_DST」），`Dst` 为空 → 可被
   monitor_linux_default.go / monitor_android.go 当作无目的路由选中（与 Go 同）；`RTA_NEWDST` 在 MPLS 族照旧不报错。单测 `n5_mpls_*`、
   `n5_family_all_requests`。登记（推断等价，未实现）：Go 请求里的表过滤（prepareRouteReq :878-887）只在严格校验 dump 里生效，默认 dump
-  内核忽略，故未加；非 Android 路径 `RouteListFilteredIter` 回调找到默认路由即停止解码后续消息（monitor_linux_default.go:15-26），
-  Rust 仍解完整个 dump 再选（后续畸形消息 Go 不报、Rust 报），NetProxy 出货是 Android 路径，留待后续。
+  内核忽略，故未加。非 Android 路径（fix/n5-linux-route-stop，已实现）：`RouteListFilteredIter` 的回调在第一条可用的 main 表默认路由处
+  返回 false，dump 就此结束、后面的消息不再解码（monitor_linux_default.go:15-26、route_linux.go:1107、nl_linux.go:598-601）；
+  Rust `main_route_list` 同样停止。单测 `n5_linux_default_route_stops_the_dump`。
   分帧（N5，fix/n5-qj-framing，已实现）：`default_iface` 的 rule/route dump 改按 Go `syscall.ParseNetlinkMessage`
   （syscall/netlink_linux.go:125-146：按**对齐**长度判越界 → 整个数据报 EINVAL，不足 16 字节的尾巴忽略）与 sagernet/netlink
   b006b90 `ExecuteIter`（nl/nl_linux.go:542-606）：数据报 < 16 字节「Got short response from netlink」（:803-805）；发送方 portid 非 0

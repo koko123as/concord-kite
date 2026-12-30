@@ -714,11 +714,14 @@ struct DumpState<T, D> {
     failed: Option<Malformed>,
     /// [`DumpCall::Collect`]: the datagrams and the (start, len) of each collected message.
     kept: Vec<KeptDatagram>,
+    /// [`DumpCall::Iter`]: the caller's `f` returning false for an entry ends the dump there
+    /// (`RouteListFilteredIter`, route_linux.go:1107 `return f(route)`; nl/nl_linux.go:598-601).
+    stop: Option<fn(&T) -> bool>,
 }
 
 impl<T, D: FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>> DumpState<T, D> {
     fn new(call: DumpCall, request: Option<DumpRequest>, decode: D) -> Self {
-        DumpState { call, request, decode, out: Vec::new(), failed: None, kept: Vec::new() }
+        DumpState { call, request, decode, out: Vec::new(), failed: None, kept: Vec::new(), stop: None }
     }
 
     /// One received datagram; `Ok(true)` once the dump is over. `from_pid` is the sender's
@@ -757,7 +760,13 @@ impl<T, D: FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>> DumpState<T, D> {
             }
             match self.call {
                 DumpCall::Iter => match (self.decode)(GoBytes::within(buf, m.start, m.len)) {
-                    Ok(Some(v)) => self.out.push(v),
+                    Ok(Some(v)) => {
+                        let stop = self.stop.is_some_and(|f| f(&v));
+                        self.out.push(v);
+                        if stop {
+                            return Ok(true);
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         self.failed = Some(e);
@@ -807,11 +816,16 @@ fn dump_decoded<T>(
     call: DumpCall,
     fixed: &[u8],
     decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+    stop: Option<fn(&T) -> bool>,
 ) -> Result<Vec<T>, NlError> {
     let mut state: Option<DumpState<T, _>> = None;
     let mut decode = Some(decode);
     request_dump_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, |buf, from_pid, request| {
-        let s = state.get_or_insert_with(|| DumpState::new(call, Some(request), decode.take().unwrap()));
+        let s = state.get_or_insert_with(|| {
+            let mut s = DumpState::new(call, Some(request), decode.take().unwrap());
+            s.stop = stop;
+            s
+        });
         s.datagram(buf, from_pid)
     })?;
     match state {
@@ -829,7 +843,18 @@ pub fn decode_dump<T>(
     call: DumpCall,
     decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
 ) -> Result<Vec<T>, NlError> {
+    decode_dump_until(datagrams, call, decode, None)
+}
+
+/// [`decode_dump`] with the caller's stop (`f` returning false) of an Iter dump.
+pub fn decode_dump_until<T>(
+    datagrams: &[Vec<u8>],
+    call: DumpCall,
+    decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+    stop: Option<fn(&T) -> bool>,
+) -> Result<Vec<T>, NlError> {
     let mut state = DumpState::new(call, None, decode);
+    state.stop = stop;
     for buf in datagrams {
         if state.datagram(buf, 0)? {
             break;
@@ -859,13 +884,32 @@ fn route_request() -> [u8; RTMSG_LEN] {
 
 /// netlink `RuleList(FAMILY_ALL)`: one dump of every family's rules, in the kernel's order.
 pub fn rule_list() -> Result<Vec<RuleEntry>, NlError> {
-    dump_decoded(RTM_GETRULE, DumpCall::Collect(RTM_NEWRULE), &rule_request(), |m| parse_rule_message(m).map(Some))
+    dump_decoded(
+        RTM_GETRULE,
+        DumpCall::Collect(RTM_NEWRULE),
+        &rule_request(),
+        |m| parse_rule_message(m).map(Some),
+        None,
+    )
 }
 
 /// netlink `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`: one dump of every family's
 /// routes (AF_MPLS ones included) but the cloned ones; the selection filters the table.
 pub fn route_list() -> Result<Vec<RouteEntry>, NlError> {
-    dump_decoded(RTM_GETROUTE, DumpCall::Iter, &route_request(), parse_route_message)
+    dump_decoded(RTM_GETROUTE, DumpCall::Iter, &route_request(), parse_route_message, None)
+}
+
+/// monitor_linux_default.go:15-26: `RouteListFilteredIter(FAMILY_ALL, {Table: main}, ..)` whose `f`
+/// returns false once a unicast, destination-less main-table route gives an interface: the dump
+/// stops there and what follows is not decoded.
+pub fn main_route_list() -> Result<Vec<RouteEntry>, NlError> {
+    dump_decoded(RTM_GETROUTE, DumpCall::Iter, &route_request(), parse_route_message, Some(main_default_stop))
+}
+
+/// The `f` of monitor_linux_default.go:15-26 as a stop: false (go on) for other tables (the table
+/// filter, route_linux.go:1077-1078), a destination or a non-unicast type, or no interface.
+pub fn main_default_stop(r: &RouteEntry) -> bool {
+    main_default_link(std::slice::from_ref(r)).is_some()
 }
 
 /// netlink `LinkByIndex(index)`: the link's (index, name) from the RTM_NEWLINK reply.
@@ -921,6 +965,11 @@ pub trait DefaultRouteSource {
     /// `netlink.RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)` (the table is filtered by
     /// the selection functions).
     fn route_list(&mut self) -> Result<Vec<RouteEntry>, NlError>;
+    /// monitor_linux_default.go's `RouteListFilteredIter` over the main table, stopping at the first
+    /// default route ([`main_route_list`]).
+    fn main_route_list(&mut self) -> Result<Vec<RouteEntry>, NlError> {
+        self.route_list()
+    }
     /// `netlink.LinkByIndex(index)`: (Attrs().Index, Attrs().Name).
     fn link_by_index(&mut self, index: u32) -> Result<(u32, String), NlError>;
     /// `m.interfaceFinder.ByIndex(index)`: the interface the monitor stores.
@@ -948,8 +997,8 @@ pub fn check_default_interface(
         let Some(index) = android_default_link(&routes, table) else { return Ok(None) };
         index
     } else {
-        // monitor_linux_default.go:19-37
-        let routes = src.route_list().map_err(|e| format!("list routes: {}", e.message))?;
+        // monitor_linux_default.go:15-37
+        let routes = src.main_route_list().map_err(|e| format!("list routes: {}", e.message))?;
         let Some(index) = main_default_link(&routes) else { return Ok(None) };
         index
     };
@@ -968,6 +1017,9 @@ impl DefaultRouteSource for SystemRoutes {
     }
     fn route_list(&mut self) -> Result<Vec<RouteEntry>, NlError> {
         route_list()
+    }
+    fn main_route_list(&mut self) -> Result<Vec<RouteEntry>, NlError> {
+        main_route_list()
     }
     fn link_by_index(&mut self, index: u32) -> Result<(u32, String), NlError> {
         link_by_index(index)
@@ -2065,5 +2117,24 @@ mod tests {
         assert_eq!(rule_request(), [0u8; 16]);
         assert_eq!(route_request(), [0u8; 12]);
         assert_eq!(FAMILY_ALL, libc::AF_UNSPEC as u8);
+    }
+
+    // monitor_linux_default.go:15-26 + route_linux.go:1107, nl/nl_linux.go:598-601: once `f` returns
+    // false at the first usable main-table default route, the rest of the dump is not decoded
+    #[test]
+    fn n5_linux_default_route_stops_the_dump() {
+        let mut g = nm(24, NLM_F_MULTI, &route_payload(254, 1, true, Some(3), &[]));
+        g.extend(nm(24, NLM_F_MULTI, &route_payload(254, 1, false, Some(0), &[])));
+        g.extend(nm(24, NLM_F_MULTI, &route_payload(254, 1, false, Some(7), &[])));
+        g.extend(nm(24, NLM_F_MULTI, &[0; 4]));
+        let grams = [g, done(0)];
+        let until = decode_dump_until(&grams, DumpCall::Iter, parse_route_message, Some(main_default_stop)).unwrap();
+        assert_eq!(main_default_link(&until), Some(7));
+        assert_eq!(until.len(), 3, "the malformed message after it is not read");
+        assert!(decode_dump(&grams, DumpCall::Iter, parse_route_message).is_err(), "RouteListFiltered reads it all");
+        // another table's default route does not stop it (the table filter answers true first)
+        let mut g = nm(24, NLM_F_MULTI, &route_payload(100, 1, false, Some(7), &[]));
+        g.extend(nm(24, NLM_F_MULTI, &[0; 4]));
+        assert!(decode_dump_until(&[g, done(0)], DumpCall::Iter, parse_route_message, Some(main_default_stop)).is_err());
     }
 }
