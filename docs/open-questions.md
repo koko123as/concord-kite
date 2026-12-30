@@ -1,0 +1,104 @@
+# 待用户定的问题（2026-12-30 整理）
+
+只整理，不决定：每项写现状、可选方案、参考与建议，由用户拍板；定案后在对应文档 / MIGRATION.md 记录
+「用户 YYYY-MM-DD 定案」并从这里划掉。结论标「确认」（读过代码或文档）或「推断」。
+
+---
+
+## Q-A：r9 旧 iptables 规则的清理放在 customize.sh 还是 concordd 安装代码
+
+- 现状（确认）：`customize.sh` 第 8–31 行，升级安装且 `BOOTMODE=true` 时，用 `iptables` / `ip6tables` 删除 r9
+  `rules.rs::aux_down` 留下的 `CONCORD_EB_*` 链与跳转、`CONCORD_EB_FC*`，以及 `run/ebpf.v6fwd` 记录的 FORWARD REJECT；
+  命令失败忽略，不加规则。这是 Q9 的用户决定（MIGRATION.md「安装脚本」节）。`tests/entries.sh` 静态检查该块只删不加，
+  其余部分仍 ≤4 行。行为用例未补（需要 iptables 桩记录 `-S/-D/-F/-X`）。
+- 可选方案：
+  1. 保持在 Shell（现状）。
+  2. 挪进 `concordd install`（Rust 调 iptables 二进制做同样的删除），`customize.sh` 回到只调 `concordd install`。
+  3. 不在安装时清理，只在文档里写「升级后重启一次」（iptables 规则不跨重启）。
+- 参考：AGENTS / 硬规则「不加回 iptables 数据面」（删除不算数据面，推断）；NetProxy-Magisk 的 `customize.sh`
+  只做文件安装与权限（确认，本次未逐行复核）。
+- 建议：方案 2 稍好——安装逻辑单源在 Rust、可用 `tests/` 里的桩写行为用例；代价是 concordd 里重新出现 iptables
+  调用（只删除）。方案 1 已能工作且有静态检查，若用户更看重「concordd 不碰 iptables」，保持现状即可。
+
+## Q-B：核心 IPv6 开关的推导规则
+
+- 现状（确认）：`native/concordd/src/gen.rs` 约 738–742 行：核心配置的 `ipv6 = 覆写里 IPV6=1 || (EBPF_LOCAL_ENABLED=1 且
+  EBPF_LOCAL_IPV6=1) || (EBPF_SHARED_ENABLED=1 且 EBPF_SHARED_IPV6=1)`；`EBPF_*_IPV6` 默认 1、`EBPF_LOCAL_ENABLED` 默认 1，
+  所以新装默认核心开 IPv6。schema 6 前是 `IPV6_TPROXY`。本轮未改。
+- 可选方案：
+  1. 保持（任一启用路径要 IPv6 就开核心 IPv6）。
+  2. 只看覆写 `IPV6`，eBPF 路径的 IPv6 只决定是否接管 IPv6 流量，不顺带打开核心 IPv6。
+  3. 两者都要（`IPV6=1` 且任一路径 IPv6）。
+- 参考：NetProxy 里 eBPF 入站 `local.ipv6` / `shared.ipv6` 默认开（`enabledByDefault`，diagnostic.go:54–59，确认）；
+  核心 DNS / 出站是否走 IPv6 由核心自己的配置决定（推断）。
+- 建议：保持方案 1（接管了 IPv6 流量而核心不出 IPv6 会出现无法连通的连接，推断）；需要真机验证 IPv6-only 与无 IPv6
+  网络下的行为后再定。
+
+## Q-C：UDP NAT 本体放独立 crate（native/core-ebpf/udp-nat）而非 ext
+
+- 现状（确认）：feat/udp-nat-service@0c24b86 把 UDP NAT 服务本体放在 `native/core-ebpf/udp-nat`（53 个测试可在沙箱
+  本地跑），ext 只放 `ext/src/udp_nat.rs` 适配层；`sharedUDPClientTable`、GSO/OOB 批量写回未移植。
+- 可选方案：
+  1. 接受独立 crate（现状）。
+  2. 并回 ext（与 sing-box 的目录形状更近，但 ext 依赖核心 crate，测试只能走 release.yml）。
+- 参考：sing-box `protocol/ebpf/udp_nat*.go` 在 inbound 包内（确认）；ext 依赖核心、核心 4 crate 不本地编（交接二）。
+- 建议：方案 1——可本地测、可差分测试，且不改核心；0005 Cargo.lock 段已含 core-ebpf-udp-nat（交接三，确认）。
+
+## Q-D：核心 crate 单测放 release.yml 的 core 作业还是独立作业
+
+- 现状（确认）：`docs/next-gaps/02-b2-patch-gaps.md`「核心 4 crate 单测」节给了 yaml 草案（未改 release.yml），
+  `cargo test -p concord-common -p concord-config -p concord-engine -p concord-inbound -p concord-net`。
+- 可选方案：
+  1. 放进 `core` 作业（失败阻塞 release；关键路径约 +20–30 分钟，推断）。
+  2. 新作业 `core-tests`，不进 `build` 的 `needs`（不阻塞 release，但 run 结论显示失败）。
+- 参考：上游 concord `ci.yaml` job `test` 是无特权 `cargo test --workspace --locked`（确认，见 02 文档）。
+- 建议：方案 2（不拉长关键路径）；但它影响「同一失败 3 轮不过就停」的计数口径，需用户一并确认。
+
+## Q-E：a377754 的测试夹具曾带本机路径，是否改历史
+
+- 现状（确认）：a377754 加入的 `native/core-ebpf/loader/tests/fixtures/*.o` 含构建机绝对路径（构建沙箱里的 cargo registry、
+  rustup 工具链与检出目录的路径字符串）。之后 0b09b4f「scrub build-host paths from the fixture objects」
+  与 b35bbdb「trim build-host paths from the BPF objects」已清理，当前 integrate/ebpf 上 5 个夹具 `strings` 均无此类路径。
+  历史提交里仍在。
+- 可选方案：
+  1. 不改历史（现状；硬规则禁止 force push）。
+  2. 改写历史（filter-repo / rebase 后强推）——与硬规则冲突，只有用户明确允许才可行，且所有分支 / worktree 要重建。
+  3. 不改历史，但在发布前确认 tag / release 产物不含这些对象（它们只在测试里用，推断不进模块 zip）。
+- 参考：硬规则「禁止 force push」「仓库里不许有本机路径/用户名」。
+- 建议：方案 1 + 3：路径只是沙箱目录名、不含用户名（确认）；在 release.yml 打包步骤加一条
+  「zip 内无构建机绝对路径」检查即可，需用户定是否接受历史里残留。
+
+## Q-F：预检文案常量 RUNTIME_FEATURE_PROBE_LINE 是否保留
+
+- 现状（确认）：`native/core-ebpf/config/src/kernel_probe.rs` 约 1666 行，`write_kernel_probe_report` 的一行改写为
+  "Runtime feature probe: direct bpf(2) and rtnetlink probes (no shell, bpftool, or tc dependency)"；上游
+  `kernel_probe_render.go::writeKernelProbeReport` 写的是 cilium/ebpf 的探测（本移植不用 cilium/ebpf）。
+  `docs/next-gaps/03-b1bcd-wiring-checklist.md` §5 已列为待定。
+- 可选方案：
+  1. 保留改写（如实描述 Rust 实现）。
+  2. 逐字照搬上游（与实现不符，但与 sing-box 输出逐字一致，利于差分测试）。
+  3. 删掉这一行。
+- 参考：移植规则「不许自行改进行为」与「如实」之间的取舍；差分测试比对输出时需把这一行列为已知差异。
+- 建议：方案 1，并在差分测试里把这一行登记为唯一允许的文本差异。
+
+## Q-G：F1-1 用例删除的依据（核心对 listener 失败是否回非 2xx）
+
+- 现状（确认）：MIGRATION.md b3 第 5 步节，`tests/service.rs` 四个 F1-1 用例（热重载后数据面出错的报告）随 ebpf.rs 删除；
+  依据是「listener 在核心重载内重建，拒绝即 `PUT /configs` 错误，走 "apply: controller 500 is REJECTED" 同一路径」。
+  这一前提（核心在 kite-ebpf listener 建立失败时对 `PUT /configs` 回非 2xx）尚未在 CI 或真机上验证（交接六）。
+- 可选方案：
+  1. 先接受删除，B1d 接上真实 listener 后在 release.yml 特权作业 / 真机上验证；不成立就恢复同意图用例。
+  2. 现在就恢复一个同意图用例（假核心模拟「PUT 200 但 listener 失败」），在 concordd 侧补检测。
+- 参考：0002 listener-factory 补丁（核心 listener 构建失败的传播，推断在 `concord-engine` 重载路径）；docs/device-check.md。
+- 建议：方案 1，并把验证项写进 docs/device-check.md 与 CI 特权作业清单；不自行补 concordd 侧检测（那是新行为）。
+
+## Q-H（本轮新增）：ebpfdiag 报告读取与 Go json/v2 的取舍
+
+- 现状（确认，docs/migration-merge 分支）：concordd `ebpfdiag` 改用 core-ebpf-config `parse_probe_report`；差分测试（NetProxy
+  dfa0788 diagnostic.go，Go 1.26 `GOEXPERIMENT=jsonv2`，仓库外）发现 core-ebpf-config 原实现与 Go 在 null、负数计数、数组冒充
+  对象、超出 i64 的数上不一致，已按 Go 修正并加单测；旧 concordd 自带解析对类型错误宽松（`"ipv6":"yes"` 当 false 等），
+  现与 Go 一样报解析失败（MIGRATION.md 登记）。
+- 待定：`--json`（面板 `?a=ebpf_diag&raw=1`）仍输出 concordd 重新压缩后的 JSON，而 NetProxy host/ebpf.go:43 原样输出核心
+  stdout；解析失败时 NetProxy 在 `data.content` 里给原文（raw）或提示文案，concordd 只回错误信息。
+- 可选方案：1. 保持 concordd 现状；2. 改成与 NetProxy 一致（原样输出 / 失败时附原文）。
+- 建议：方案 1 保持（面板已按现状写，改动属 b4 面板迁移范围）；若要对齐 NetProxy，随 b4 一起做并补用例。
