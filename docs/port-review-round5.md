@@ -849,3 +849,18 @@ tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
 两边都在首条后停止）；Go 先 Bind 再 GetPid，Rust 靠首次 send 隐式绑定后 getsockname，portid 校验等价；qdisc_kinds/route_get/tc.rs 仍走旧 request_messages
 （已有 60s 超时），留作 N5 后续。
 结论：**代码通过；须完成第 1、2 条（只改注释/提交说明/测试名与偏离登记，不必再审代码），改后可直接移「待合」**。
+
+## 61. V-B2b 审查（test/verify-13-populate@8fdcc6f，tc/tests/goref_populate.rs）— 通过
+
+- 目标集合（确认）：`TARGETS` 17 个 C 名与 sing-ebpf 57b271b internal/core/tc.go:460-476 `policyMapTargets{…}` 逐一相同；
+  字段定义见 internal/core/policy_runtime.go:53-72。头注释写的 `tc.go:246-479` 建议补成 `internal/core/tc.go`（小意见）。
+- 比较方法（确认，读代码）：Rust 侧用仓库 TC 对象经 `load_tc_resources` + `FdPolicyMaps` + `populate_compiled_policy_maps` 灌入，
+  再以 GET_NEXT_KEY/LOOKUP_ELEM 按 OBJ_GET_INFO 的键值长度逐条导出，按键排序与 Go 驱动导出逐字节比；先比两边目标集合，再比每个 map；
+  Go 拒绝的策略要求 Rust 同文本拒绝；结束断言 bpffs 无残留 pin、至少一条策略进内核。
+- review 独立复跑（确认）：`CK_POPULATE_SEED=7 CK_POPULATE_CASES=48`，用 ck-goref-review 的 goref-prepare-tc.test（仓库外），
+  root 下 48 条策略、1135 个条目 0 差异，用时 10.75 s；与 verify 报告的 4 种子×512、约 5.3 万条 0 差异一致方向。
+- 规则检查（确认）：单提交只增一个测试文件；无 .go / go.mod / go.sum；diff 无本机路径（bpffs 挂载点取 `std::env::temp_dir()`，运行期生成）；
+  rustfmt --check 通过；CI 未设 `CK_GOREF_BIN`，测试在 CI 内直接返回，不影响七作业；作者身份 fk-box bot。
+- 小意见（推断，不阻塞）：策略生成器里 `drop_if_selected` 恒为 false、端口协议只有 6/17，若 compile 协议支持该字段，后续可加一档覆盖；
+  CI 中 skip 走的是 `return`，在测试名上看是 ok，`CK_GOREF_REQUIRED=1` 已可把缺驱动变成失败，够用。
+结论：**通过，移「待合」**。
