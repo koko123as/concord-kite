@@ -269,7 +269,11 @@ pub fn run_tc_interface_update_loop<'a>(
     update: &'a mut dyn FnMut() -> TcUpdateOutcome,
     on_schedule_change: Option<&'a mut dyn FnMut(Option<Instant>)>,
 ) {
-    run_tc_interface_update_loop_with_health(source, timer, LoopHooks { health_check: None, update, on_schedule_change })
+    run_tc_interface_update_loop_with_health(
+        source,
+        timer,
+        LoopHooks { health_check: None, update, on_schedule_change },
+    )
 }
 
 #[cfg(test)]
