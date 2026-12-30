@@ -124,3 +124,26 @@ fn dk4_sequence_pid_random() {
     // 6 bytes; two draws of 48 random bits are equal with negligible probability
     assert_ne!(random_bytes().unwrap(), random_bytes().unwrap());
 }
+
+/// DK5: tc_delivery_host.go:43-59; link_linux.go:378-391, 1606-1619
+#[test]
+fn dk5_link_requests() {
+    let up = libc::IFF_UP as u32;
+    let ack = (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16;
+    let msg = |index: i32, flags: u32, change: u32| {
+        let mut m = vec![0u8; 16];
+        m[4..8].copy_from_slice(&index.to_ne_bytes());
+        m[8..12].copy_from_slice(&flags.to_ne_bytes());
+        m[12..16].copy_from_slice(&change.to_ne_bytes());
+        m
+    };
+    let d = dormant_request(12);
+    assert_eq!((d.msg_type, d.flags), (libc::RTM_SETLINK, ack));
+    assert_eq!(d.fixed, msg(12, 0, 0));
+    assert_eq!(d.attrs, vec![(17, vec![1]), (16, vec![5])]);
+    let u = link_set_up_request(12);
+    assert_eq!((u.msg_type, u.flags, u.fixed, u.attrs.len()), (libc::RTM_NEWLINK, ack, msg(12, up, up), 0));
+    let x = link_del_request(12);
+    assert_eq!((x.msg_type, x.flags, x.fixed, x.attrs.len()), (libc::RTM_DELLINK, ack, msg(12, 0, 0), 0));
+    assert_eq!((libc::IFLA_LINKMODE, libc::IFLA_OPERSTATE), (17, 16));
+}

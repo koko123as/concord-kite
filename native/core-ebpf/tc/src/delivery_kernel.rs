@@ -11,6 +11,7 @@
 //! | DK1 | a link reply reads as `LinkDeserialize`: index, `Type()` = IFLA_INFO_KIND without its NUL (`device` without one), hardware address only when some byte is non-zero, up = IFF_UP, running = IFF_RUNNING, IFLA_MTU | nl:1760-1770, 1793-1803, 1945-1958, 2031-2033 |
 //! | DK2 | `LinkByName`: one reply is the link; ENODEV / ENOENT / no reply is not found (`tcLinkNotFound`, `Ok(None)`); more than one reply is an error; EINVAL switches to the dump and later lookups dump too; the dump keeps the first RTM_NEWLINK of that name | nl:1655-1679, 1621-1648, 1735-1756; tc_netlink.go:301-307 |
 //! | DK4 | names come from the process id and one process-wide sequence (`tcVethSequence.Add(1)`, wrapping, shared by every data plane); addresses from the kernel's random source (`crypto/rand`: getrandom, its error kept) | tc_dataplane.go:31; del:28-35, 59-60 |
+//! | DK5 | link requests: dormant = RTM_SETLINK ack, ifinfomsg of the index, IFLA_LINKMODE 1 then IFLA_OPERSTATE 5; up = RTM_NEWLINK ack, change and flags IFF_UP; delete = RTM_DELLINK ack, ifinfomsg of the index; each sent through `Execute` with its error (errno) returned | tc_delivery_host.go:43-59; nl:378-391, 1606-1619 |
 //! | DK3 | sysctl files are read and written as files (`os.ReadFile` / `os.WriteFile`), their errors keep the errno so optional settings can be skipped (`tcOptionalSysctlUnavailable`) | del:87-108 |
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -127,6 +128,63 @@ pub fn delivery_link_by_name(name: &str) -> Result<Option<DeliveryLinkInfo>, Ker
         || execute(RTM_GETLINK, request, &fixed, &[(IFLA_IFNAME, &ifname)], 0),
         || execute(RTM_GETLINK, request | libc::NLM_F_DUMP as u16, &fixed, &[], RTM_NEWLINK),
     )
+}
+
+const RTM_DELLINK: u16 = 17;
+const RTM_SETLINK: u16 = 19;
+const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKMODE: u16 = 17;
+/// tc_delivery_host.go:43-44
+const TC_LINK_MODE_DORMANT: u8 = 1;
+const TC_OPERATIONAL_STATE_DORMANT: u8 = 5;
+
+/// One rtnetlink request: type, flags (`NLM_F_REQUEST` is added by `Execute`), the fixed header
+/// and its attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRequest {
+    pub msg_type: u16,
+    pub flags: u16,
+    pub fixed: Vec<u8>,
+    pub attrs: Vec<(u16, Vec<u8>)>,
+}
+
+fn ifinfomsg(index: i32, flags: u32, change: u32) -> Vec<u8> {
+    let mut m = vec![0u8; IFINFOMSG_LEN];
+    m[4..8].copy_from_slice(&index.to_ne_bytes());
+    m[8..12].copy_from_slice(&flags.to_ne_bytes());
+    m[12..16].copy_from_slice(&change.to_ne_bytes());
+    m
+}
+
+const ACK: u16 = libc::NLM_F_REQUEST as u16 | libc::NLM_F_ACK as u16;
+
+/// DK5: `setTCDeliveryHostLinkDormant` (tc_delivery_host.go:48-59)
+pub fn dormant_request(index: i32) -> LinkRequest {
+    LinkRequest {
+        msg_type: RTM_SETLINK,
+        flags: ACK,
+        fixed: ifinfomsg(index, 0, 0),
+        attrs: vec![(IFLA_LINKMODE, vec![TC_LINK_MODE_DORMANT]), (IFLA_OPERSTATE, vec![TC_OPERATIONAL_STATE_DORMANT])],
+    }
+}
+
+/// DK5: `LinkSetUp` (link_linux.go:378-391)
+pub fn link_set_up_request(index: i32) -> LinkRequest {
+    let up = libc::IFF_UP as u32;
+    LinkRequest { msg_type: libc::RTM_NEWLINK, flags: ACK, fixed: ifinfomsg(index, up, up), attrs: Vec::new() }
+}
+
+/// DK5: `LinkDel` (link_linux.go:1606-1619)
+pub fn link_del_request(index: i32) -> LinkRequest {
+    LinkRequest { msg_type: RTM_DELLINK, flags: ACK, fixed: ifinfomsg(index, 0, 0), attrs: Vec::new() }
+}
+
+/// DK5: `request.Execute(NETLINK_ROUTE, 0)` in the calling thread's namespace.
+pub fn execute_link_request(request: &LinkRequest) -> Result<(), KernelError> {
+    let attrs: Vec<(u16, &[u8])> = request.attrs.iter().map(|(t, d)| (*t, d.as_slice())).collect();
+    core_ebpf_probe::default_iface::execute(request.msg_type, request.flags, &request.fixed, &attrs, 0)
+        .map(|_| ())
+        .map_err(nl_err)
 }
 
 static TC_VETH_SEQUENCE: AtomicU32 = AtomicU32::new(0);
