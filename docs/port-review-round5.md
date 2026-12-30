@@ -438,3 +438,14 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   关闭后不记日志保持原样。单测 `read_step_texts_and_eof`（行为表 15b，注 monitor_linux.go:100、108-116）覆盖 6 种输入。
 - 清单外改动：无（rtnl_monitor.rs + tests.rs）。fmt 净、无 Go 文件（确认）。
 - 测试：送审方报 tc 263/263（+1）及 config/probe/runtime-core/udp-nat 全过。本地复跑再次被主机 OOM 杀（config 库编译 SIGKILL），未复核；推断可信，CI 覆盖。
+
+## 36. V4：test/verify-8-qj@fca8d24（bf0b38f + fca8d24，基于 integrate@8b828d7）— 放行
+- bf0b38f 缺陷修正（确认）：sagernet/netlink b006b90 `route_linux.go`:1291-1292 `route.Congctl = nl.BytesToString(metric.Value)`，
+  `nl/nl_linux.go`:870-873 `n := bytes.Index(b, []byte{0}); return string(b[:n])`，值里无 NUL（含空值）时 n=-1 → 切片越界 panic。
+  Rust 在 RTA_METRICS 逐项循环里同一位置返回 `Malformed::GoPanic("RTAX_CC_ALGO without a NUL")`，按 Q-J 既定决定整表失败；有 NUL 的值不受影响。
+  原单测「空值可以」与 Go 不符，改为三例（`cubic\0\0\0` 通过、空值与 `bbr2` 失败），合理，非「删测试求绿」。
+- `decode_datagram` / `decode_dump` 抽取（确认）：`dump_decoded` 的分帧、按 reply 类型过滤、首错即停并结束 dump 的逻辑原样移入，返回值语义（`Ok(done)`）不变；
+  `decode_dump` 只供差分测试，dump 结束后的数据报不再读，与 socket 路径一致。
+- fca8d24：`probe/tests/goref_qj.rs` 无 `CK_GOREF_BIN` 直接返回（`CK_GOREF_REQUIRED=1` 才报错），无新依赖、无 Go 代码、无本机路径；open-questions.md Q-J 第 9 条记录范围与未覆盖项（AF_MPLS、ENCAP MPLS/SEG6/BPF、分帧，已登记 N5）。
+- 本地 @fca8d24（确认）：fmt 净；`cargo +stable test --release -j1 -p core-ebpf-probe` lib 61/0（4 ignored）、goref_qj 1/0；
+  另用独立种子复跑差分 `CK_GOREF_BIN=…/ck-goref-review/bin CK_QJ_SEED=12345 CK_QJ_CASES=3000`：3000 个 dump 0 差异（其中 Go panic 478、错误 577）。无 Go 文件。
