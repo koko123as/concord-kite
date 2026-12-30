@@ -942,3 +942,17 @@ Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执�
 - 复跑（确认，review 本地 detached worktree @1d83a47，ckbuild 1）：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 348 passed / 5 ignored，
   goref_prepare_tc 1、goref_rtnl 1 通过（CI 无驱动，直接返回）；三个改动文件 rustfmt --check 通过；零 Go；diff 无本机路径；作者 fk-box bot。
 结论：**§62 mutex 一条关闭，通过**。ext-7 整支仍待 B2c-3 余下（isolated delivery、TcDataPlaneOps 等）与 §62 第 2、4 条落地后一次正式送审（队列 B4），届时只审增量。
+
+## 66. 批 12 合入核对（integ 本地 8704c72→aeed7f1→af6c57f→18350f0，push 前）— 确认，无冲突解决可审
+
+- 三个合并提交（确认）：aeed7f1 = 8704c72 + test/verify-13-populate@8fdcc6f；af6c57f = aeed7f1 + feat/netproxy-n1c-b3@7189600；
+  18350f0 = af6c57f + feat/netproxy-n4f@46babd8。父提交与 §61/§63 放行的 SHA 一致，顺序 n1c-b3 → n4f 符合 §63 要求；作者 fk-box bot，无 Co-authored-by。
+- **无冲突解决**（确认）：review 独立以 `git merge-tree --write-tree` 逐步模拟同一顺序，三步均无文本冲突，模拟树 236a447 / 1df0ef0 / 9170a50
+  与 integ 三个提交的树逐一相同——合并提交里没有手工改动，故无「冲突解决」内容需审。
+- 语义交叉（确认，读 diff）：5d7dab3 以来 EJOIN+N5f 与本批三支只共同改动 `tc/src/error.rs`，区段不相交（EJOIN 改 TcError 结构/`join` 展开，
+  n1c-b3 只改 `policy_error` 注释与分类）；EJOIN 给 TcError 加了私有 `parts` 字段，合并树中除 error.rs 自身外无 `TcError { … }` 字面量构造，不会编不过。
+- 零 Go（确认）：18350f0 `git ls-tree` 无 .go / go.mod / go.sum。
+- 测试（确认，采信 integ 日志 /tmp/integ-pretest.log，ck31-integ@18350f0）：release.yml core-ebpf 作业同款非特权十步全部 rc=0（fmt、ebpf main.rs fmt、
+  config、tc 282 passed / 5 ignored（含新 goref_populate，CI 无驱动直接返回）、runtime-core 73、workspace、udp-nat、maps+probe、selfbypass、abi+asm+loader）。
+- 未覆盖（推断）：ext crate（core-ebpf-ext 作业）与 privileged-tc 不在 pretest 内；§63 只在 46babd8 单独上 check 过 ext，与 EJOIN/N5f 合后的 ext 编译待 PR run 的 core-ebpf-ext 作业确认。
+结论：**批 12 可 push**；最终以 PR #36 run 七作业结论为准（队列 I3）。
