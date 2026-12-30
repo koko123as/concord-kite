@@ -156,6 +156,10 @@ impl<'a> GoBytes<'a> {
     pub fn bytes(&self) -> &'a [u8] {
         &self.buf[self.start..self.start + self.len]
     }
+    /// The `nlmsg_type` of the message whose `Data` this is (its header precedes `start`).
+    fn header_type(&self) -> u16 {
+        u16::from_ne_bytes(self.buf[self.start - NLMSG_HDRLEN + 4..self.start - NLMSG_HDRLEN + 6].try_into().unwrap())
+    }
     fn cap(&self) -> usize {
         self.buf.len() - self.start
     }
@@ -618,7 +622,8 @@ pub enum DumpCall {
     Iter,
     /// `RuleListFiltered`: `Execute(NETLINK_ROUTE, resType)` (rule_linux.go:206-218): the messages of
     /// type `resType` are collected over the whole dump, then decoded in order; the first decode
-    /// error is the call's error.
+    /// error is the call's error. `resType` 0 collects every type (nl/nl_linux.go:595
+    /// `resType != 0 &&`), as `execGetLink`'s `Execute(NETLINK_ROUTE, 0)` (link_linux.go:1736).
     Collect(u16),
 }
 
@@ -691,6 +696,10 @@ fn done_or_error(buf: &[u8], m: &NlMsg) -> Result<(), NlError> {
                 let atype = unread.u16_at(2, "nlmsgerr attribute")?;
                 let value = unread.slice(4, alen, "nlmsgerr attribute value")?;
                 if atype == NLMSGERR_ATTR_MSG {
+                    // Go `string(attrData)` keeps the raw bytes (NUL included); a Rust String
+                    // cannot, so invalid UTF-8 becomes U+FFFD. Decision N5f (NetProxy, 推断: the error
+                    // only reaches the log / WebUI as text, and encoding/json, which carries it
+                    // there, replaces invalid UTF-8 with U+FFFD too), test n5f_extack_non_utf8.
                     *message = format!("{message}: {}", String::from_utf8_lossy(value.bytes()));
                 }
                 unread = unread.from(align4(alen), "nlmsgerr next attribute")?;
@@ -774,7 +783,7 @@ impl<T, D: FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>> DumpState<T, D> {
                     }
                 },
                 // :595-597
-                DumpCall::Collect(res_type) if m.t != res_type => continue,
+                DumpCall::Collect(res_type) if res_type != 0 && m.t != res_type => continue,
                 DumpCall::Collect(_) => kept.push((m.start, m.len)),
             }
             // :604-606
@@ -820,7 +829,7 @@ fn dump_decoded<T>(
 ) -> Result<Vec<T>, NlError> {
     let mut state: Option<DumpState<T, _>> = None;
     let mut decode = Some(decode);
-    request_dump_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, |buf, from_pid, request| {
+    request_dump_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], |buf, from_pid, request| {
         let s = state.get_or_insert_with(|| {
             let mut s = DumpState::new(call, Some(request), decode.take().unwrap());
             s.stop = stop;
@@ -831,6 +840,43 @@ fn dump_decoded<T>(
     match state {
         Some(s) => s.finish(),
         None => Ok(Vec::new()),
+    }
+}
+
+/// sagernet/netlink @b006b90 `NetlinkRequest.Execute(NETLINK_ROUTE, resType)` (nl/nl_linux.go:482-494)
+/// for a request that is not a rule / route dump: the same socket timeouts, framing, Seq / portid
+/// checks and NLMSG_DONE / NLMSG_ERROR handling as [`dump_decoded`] (N5f: RTM_GETLINK moved off the
+/// old [`crate::netlink::request_messages`] framing). Each collected message's (type, Data).
+pub fn execute(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+    res_type: u16,
+) -> Result<Vec<crate::netlink::NlMessage>, NlError> {
+    let mut state = None;
+    request_dump_datagrams(msg_type, flags, fixed, attrs, |buf, from_pid, request| {
+        let s = state.get_or_insert_with(|| {
+            DumpState::new(DumpCall::Collect(res_type), Some(request), |m: GoBytes<'_>| {
+                Ok(Some((m.header_type(), m.bytes().to_vec())))
+            })
+        });
+        s.datagram(buf, from_pid)
+    })?;
+    match state {
+        Some(s) => s.finish(),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// link_linux.go:1735-1756 `execGetLink` over `Execute`'s messages: none is "Link not found"
+/// (ENODEV, as `LinkNotFoundError`), more than one "More than one link found", one is the link.
+pub fn exec_get_link(messages: Vec<crate::netlink::NlMessage>) -> Result<crate::netlink::NlMessage, NlError> {
+    let mut messages = messages.into_iter();
+    match (messages.next(), messages.next()) {
+        (None, _) => Err(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() }),
+        (Some(m), None) => Ok(m),
+        (Some(_), Some(_)) => Err(NlError { errno: None, message: "More than one link found".into() }),
     }
 }
 
@@ -912,16 +958,20 @@ pub fn main_default_stop(r: &RouteEntry) -> bool {
     main_default_link(std::slice::from_ref(r)).is_some()
 }
 
-/// netlink `LinkByIndex(index)`: the link's (index, name) from the RTM_NEWLINK reply.
+/// netlink `LinkByIndex(index)` (link_linux.go:1723-1733, `execGetLink` :1735-1756): the link's
+/// (index, name) from the one reply.
 pub fn link_by_index(index: u32) -> Result<(u32, String), NlError> {
     let mut fixed = [0u8; IFINFOMSG_LEN];
     fixed[4..8].copy_from_slice(&(index as i32).to_ne_bytes());
-    let messages = request_messages(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[])?;
-    messages
-        .iter()
-        .filter(|(t, _)| *t == RTM_NEWLINK)
-        .find_map(|(_, p)| parse_link_name(p))
-        .ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
+    let messages = match execute(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[], 0) {
+        Err(e) if e.errno == Some(libc::ENODEV) => {
+            return Err(NlError { errno: e.errno, message: "Link not found".into() })
+        }
+        r => r?,
+    };
+    let (_, payload) = exec_get_link(messages)?;
+    // (推断, unchanged) a reply LinkDeserialize would reject reads as not found here
+    parse_link_name(&payload).ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
 }
 
 /// netlink `LinkByIndex(index).Attrs().Name`.
@@ -2136,5 +2186,28 @@ mod tests {
         let mut g = nm(24, NLM_F_MULTI, &route_payload(100, 1, false, Some(7), &[]));
         g.extend(nm(24, NLM_F_MULTI, &[0; 4]));
         assert!(decode_dump_until(&[g, done(0)], DumpCall::Iter, parse_route_message, Some(main_default_stop)).is_err());
+    }
+
+    // N5f: nl/nl_linux.go:595 `resType != 0 &&` — Execute(.., 0) (execGetLink) keeps every type,
+    // in order, still ending at the first message without NLM_F_MULTI
+    #[test]
+    fn n5f_collect_zero_keeps_every_type() {
+        let mut g = nm(99, NLM_F_MULTI, &[1, 0, 0, 0]);
+        g.extend(rule(4));
+        g.extend(nm(98, 0, &[2, 0, 0, 0]));
+        g.extend(rule(5));
+        let got = decode_dump(&[g], DumpCall::Collect(0), |m| Ok(Some((m.header_type(), m.bytes()[0]))));
+        assert_eq!(got.unwrap(), vec![(99, 1), (RTM_NEWRULE, 2), (98, 2)]);
+    }
+
+    // N5f decision: Go `string(attrData)` keeps invalid UTF-8; the port's String carries U+FFFD
+    // (NetProxy shows the error as JSON text, where encoding/json makes the same replacement)
+    #[test]
+    fn n5f_extack_non_utf8() {
+        let mut data = (-libc::EPERM).to_ne_bytes().to_vec();
+        data.extend(hdr(20, RTM_GETLINK, 1, 1, 77));
+        data.extend_from_slice(&[0; 4]);
+        data.extend(attr(NLMSGERR_ATTR_MSG, b"a\xffb\0"));
+        assert_eq!(rules(&[nm(NLMSG_ERROR, 0, &data)]).unwrap_err().message, "operation not permitted: a\u{fffd}b\0");
     }
 }
