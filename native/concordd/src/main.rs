@@ -2,7 +2,7 @@
 //!   - the panel: static files from run/ui and the HTTP API on 127.0.0.1:WEB_PORT, answered natively
 //!     (replaces busybox httpd + the shell CGI, which started a shell per request)
 //!   - core supervision (replaces watchdog.sh)
-//!   - subscription / geo auto-update on timers (replaces updater.sh's sleep loop)
+//!   - subscription / kite-cn auto-update on timers (replaces updater.sh's sleep loop)
 //! The eBPF data plane is the concord core's eBPF inbound (listener kite-ebpf, written by gen.rs
 //! from settings.ini; sing-box ebpf inbound, docs/ebpf-config.md §12): concordd adds no netfilter
 //! rules and follows no data plane state. `concordd ebpf status|diag [--json]` runs the core's
@@ -26,7 +26,6 @@ mod ebpfdiag;
 mod fake6;
 mod fetch;
 mod gen;
-mod geo;
 mod http;
 mod json;
 mod kitecn;
@@ -54,7 +53,7 @@ use std::time::Duration;
 
 use crate::util::{log, Paths};
 
-const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module | kitecn update | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn ctl_server(p: Arc<Paths>) {
     let path = web::sock(&p);
@@ -171,7 +170,7 @@ fn main() {
         Some("update") => update::main(&p, &args[1..]),
         Some("profile") => profile::main(&p, &args[1..]),
         Some("settings") => settings::main(&args[1..]),
-        Some("geo") => geo::main(&p, &args[1..]),
+        Some("kitecn") => kitecn::main(&p, &args[1..]),
         Some("profile-worker") => profile::worker_main(),
         Some("version") => {
             println!("concordd {}", env!("CARGO_PKG_VERSION"));

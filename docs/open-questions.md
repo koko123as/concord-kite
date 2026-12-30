@@ -122,3 +122,34 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   stdout；解析失败时 NetProxy 在 `data.content` 里给原文（raw）或提示文案，concordd 只回错误信息。
 - 可选方案：1. 保持 concordd 现状；2. 改成与 NetProxy 一致（原样输出 / 失败时附原文）。
 - 建议：方案 1 保持（面板已按现状写，改动属 b4 面板迁移范围）；若要对齐 NetProxy，随 b4 一起做并补用例。
+
+## Q-I（第四轮新增）：bypass-rule-set 引用的 provider 在运行期消失时怎么办（P7 运行期半边）
+
+- 现状（确认，test/port-verify-3 起的 config/src/policy_update.rs）：配置期与 Go 一致，不存在的 provider 报
+  `parse <scope>.bypass-rule-set: rule-provider not found: <名>`（config/src/inbound.rs:167）。运行期若 provider 在
+  `PolicyUpdater` 存活期间不见了，`RuleSetSource::destination_prefixes` 返回 `None`，按空集编译，且只在启动那一轮打
+  `no destination IP CIDR rules found in rule-provider` 警告，之后静默。
+- Go：sing-box 重载会重建整个 box，explicit 规则集在构造时解析成 `adapter.RuleSet`，运行期不会「不见」（确认，读
+  inbound_policy.go）。concord 的核心重载是否会先换 ext 的 spec / 重建 updater，本轮未查到底（推断：`Reloaded` 只触发
+  `on_route_rule_status_changed`，不重建 updater）。
+- 可选方案：
+  1. 保持（按空集继续，静默）。
+  2. 运行期 `None` 也打一条（限流的）警告，提示 provider 已不存在。
+  3. ext 在核心重载后重新校验 `bypass-rule-set`，不存在就按配置错误处理（与配置期一致）。
+- 参考：docs/port-review-policy-update.md P7 与「决定（第四轮）」；docs/ebpf-config.md §7。
+- 建议：先查清 concord 重载路径（b.1/b.2 接线时）；若重载确实可能删掉 provider 而不重建 updater，倾向方案 3
+  （最接近 Go「配置期报错」的语义）。不自行实现。
+
+## Q-J（第四轮新增）：默认路由 dump 里畸形 netlink 消息的处理（D6）
+
+- 现状（确认，probe/src/default_iface.rs::parse_route_entry、probe/src/netlink.rs::attributes）：属性头长度不对时
+  `attributes` 截断（前面已解析的属性照用）；`RTA_TABLE` / `RTA_OIF` 值不足 4 字节时这条路由返回 `None`，被静默跳过。
+- Go（确认，sagernet/netlink @b006b90 route_linux.go）：属性头长度不对 → `ParseRouteAttr` 返回 `EINVAL`
+  （nl/nl_linux.go:914-918）→ `deserializeRoute` 出错 → 整个 `RouteListFiltered` 报错（:1071-1074）→ sing-tun 打
+  「check interface」并 1 秒后重查、保留旧默认接口；`RTA_OIF` 值过短 → `attr.Value[0:4]` 越界 **panic**（:1157）。
+- 可选方案：
+  1. 保持现状。
+  2. 属性头畸形照 Go 改成整张表报错（走现有的「lookup error → 1 秒重查 + 保留旧接口」路径）；值过短（Go panic）
+     保留跳过，登记成决定（同 port-review-b1b-ext-2.md N4）。
+- 参考：docs/port-review-policy-update.md D6 与「决定（第四轮）」；b1b 的 N1–N3（`is_network_update` 按 Go 解析规则改）。
+- 建议：方案 2，与 N1–N3 同一口径、同一批做并补 proptest；内核不会发这类消息（推断），优先级低。

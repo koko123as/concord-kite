@@ -309,7 +309,44 @@ pub struct MapScanScratch<K, V> {
     fallback_active: bool,
 }
 
+/// The three map commands a [`MapScanScratch`] scan runs (cilium `BatchLookup`, `NextKey` and
+/// `Lookup`), so the scan of `map.go::mapScanScratch.scan` runs over any map: a [`MapFd`], a typed
+/// wrapper or an in-memory test map.
+pub trait ScanSource<K, V> {
+    /// cilium `Map.BatchLookup(cursor, keys, values, nil)`, as [`sys::batch_lookup`].
+    fn batch_lookup(&self, cursor: &mut BatchCursor, keys: &mut [K], values: &mut [V]) -> (u32, Result<(), Errno>);
+    /// `BPF_MAP_GET_NEXT_KEY`
+    fn next_key(&self, current: Option<&K>, next: &mut K) -> Result<(), Errno>;
+    /// `BPF_MAP_LOOKUP_ELEM`
+    fn lookup(&self, key: &K, value: &mut V) -> Result<(), Errno>;
+}
+
+impl<K: Plain, V: Plain> ScanSource<K, V> for MapFd {
+    fn batch_lookup(&self, cursor: &mut BatchCursor, keys: &mut [K], values: &mut [V]) -> (u32, Result<(), Errno>) {
+        sys::batch_lookup(self, cursor, keys, values)
+    }
+    fn next_key(&self, current: Option<&K>, next: &mut K) -> Result<(), Errno> {
+        MapFd::next_key(self, current, next)
+    }
+    fn lookup(&self, key: &K, value: &mut V) -> Result<(), Errno> {
+        MapFd::lookup(self, key, value)
+    }
+}
+
 impl<K: Plain + Eq + Hash, V: Plain> MapScanScratch<K, V> {
+    /// mapScanScratch::scan over a raw map fd.
+    pub fn scan(
+        &mut self,
+        map: Option<&MapFd>,
+        capacity: u32,
+        budget: u32,
+        visit: impl FnMut(K, V),
+    ) -> Result<MapScanResult, (MapScanResult, Errno)> {
+        self.scan_source(map.map(|m| m as &dyn ScanSource<K, V>), capacity, budget, visit)
+    }
+}
+
+impl<K: Copy + Default + Eq + Hash, V: Copy + Default> MapScanScratch<K, V> {
     pub fn new() -> Self {
         Self {
             lookup_support: CommandSupport::new(),
@@ -329,10 +366,10 @@ impl<K: Plain + Eq + Hash, V: Plain> MapScanScratch<K, V> {
         self.batch_entries
     }
 
-    /// mapScanScratch::scan
-    pub fn scan(
+    /// mapScanScratch::scan over any [`ScanSource`].
+    pub fn scan_source(
         &mut self,
-        map: Option<&MapFd>,
+        map: Option<&dyn ScanSource<K, V>>,
         capacity: u32,
         budget: u32,
         mut visit: impl FnMut(K, V),
@@ -349,7 +386,7 @@ impl<K: Plain + Eq + Hash, V: Plain> MapScanScratch<K, V> {
             return Err((with_restart(MapScanResult::default()), Errno(libc::EINVAL)));
         }
         if !self.lookup_support.unsupported() {
-            match self.scan_batch(capacity, budget, |cursor, k, v| sys::batch_lookup(map, cursor, k, v), &mut visit) {
+            match self.scan_batch(capacity, budget, |cursor, k, v| map.batch_lookup(cursor, k, v), &mut visit) {
                 Ok(r) => return Ok(with_restart(r)),
                 Err((r, e)) if !map_batch_unsupported_error(e) && e.0 != libc::ENOSPC => {
                     return Err((with_restart(r), e))

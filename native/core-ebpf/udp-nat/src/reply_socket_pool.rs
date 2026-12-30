@@ -237,3 +237,7 @@ mod tests {
         assert!(shards.len() > 8, "one destination port collapsed onto {} shards", shards.len());
     }
 }
+
+#[cfg(test)]
+#[path = "reply_socket_pool_parity_tests.rs"]
+mod parity;

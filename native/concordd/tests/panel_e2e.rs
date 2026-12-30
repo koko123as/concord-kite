@@ -81,8 +81,8 @@ fn panel_e2e() {
         &[("STUB_DIR", &ts), ("STUB_DATA", &ds), ("STUB_CONCORDD", &cbs)],
     );
     // bin/curl: a fake GitHub for concordd's updates (update.json / releases / the module zip
-    // and its .sha256) and for the Geo release (newer Country.mmdb / GeoSite.dat than run/ has,
-    // with their .sha256sum): answers at once, hangs ($T/check.hang), fails for both parts
+    // and its .sha256) and for kite-cn's cn.list (1000 networks, KITE_CN_URL): answers at once,
+    // hangs ($T/check.hang), fails for both parts
     // ($T/check.fail) or for the core only ($T/check.partial); anything else (subscriptions) is
     // the host's curl
     let real_curl = which("curl").unwrap().display().to_string();
@@ -135,8 +135,10 @@ fn panel_e2e() {
     write(d.join("run/rev.cur"), "1766100000\n");
     write(d.join("run/Country.mmdb"), vec![0u8; 2000]);
     write(d.join("run/GeoSite.dat"), vec![0u8; 5000]);
-    // the automatic Geo update is not due (only the panel's 全部更新 downloads the newer databases)
-    write(d.join("run/geo.stamp"), format!("{}\n", now()));
+    // kite-cn downloaded a moment ago: the updater's daily refresh is not due, only the panel's
+    // 更新国内网段 downloads the new list (the Geo update is gone, MIGRATION.md b3 geo)
+    write(d.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n");
+    write(d.join("run/kite-cn.stamp"), format!("{}\n", now()));
     write(d.join("run/concord.log"), "core line 1\ncore line 2\n");
     write(d.join("run/service.log"), "[2026-12-28 10:00:00] module started\n");
     write(t.join("calls"), "");
@@ -162,6 +164,7 @@ fn panel_e2e() {
         .env("PROFILE_NO_DROP", "1")
         .env("CONCORD_JS_TMP", t.join("js"))
         .env("CONCORD_DIR", &d)
+        .env("KITE_CN_URL", "https://kitecn.example/geo/geoip/cn.list")
         .env("CONCORDD_LIMIT_DIAG", "25")
         .env("CONCORDD_LIMIT_CHECK", "4")
         .env("CONCORDD_LIMIT_STOP", "4")

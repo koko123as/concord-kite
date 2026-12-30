@@ -4,25 +4,73 @@
 //! FormatProbeOutput, probeScope). Pure data: running `concord tools ebpf status --json` is the caller's
 //! job; a preflight pass does not mean the listener is attached (startup log / records are authoritative).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::fmt::Write as _;
+
+/// Go `encoding/json/v2` unmarshals a JSON `null` into the field's zero value without an error
+/// (diagnostic.go:175 `json.Unmarshal`); serde would refuse it for a `String` / `bool` / struct.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The same for a slice and its elements (`["tcp", null]` is `["tcp", ""]` in Go, `[null]` a zero
+/// `ProbeFinding`).
+fn nullable_items<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<Option<T>>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+/// Go only unmarshals a JSON object (or `null`) into a struct; serde's derived struct visitor also
+/// takes an array by position. Reject an array where the report, its `summary` or a finding is.
+fn arrays_in_struct_places(v: &serde_json::Value) -> Option<&'static str> {
+    use serde_json::Value;
+    let obj = |v: &Value| matches!(v, Value::Object(_) | Value::Null);
+    if !obj(v) {
+        return v.is_array().then_some("ProbeReport");
+    }
+    if v.get("summary").is_some_and(|s| s.is_array()) {
+        return Some("ProbeSummary");
+    }
+    if let Some(Value::Array(fs)) = v.get("findings") {
+        if fs.iter().any(Value::is_array) {
+            return Some("ProbeFinding");
+        }
+    }
+    None
+}
 
 /// diagnostic.go::ProbeReport — stable report of `tools ebpf status --json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ProbeReport {
+    #[serde(deserialize_with = "nullable")]
     pub platform: String,
+    #[serde(deserialize_with = "nullable")]
     pub kernel_release: String,
+    #[serde(deserialize_with = "nullable")]
     pub architecture: String,
+    #[serde(deserialize_with = "nullable")]
     pub mode: String,
+    #[serde(deserialize_with = "nullable")]
     pub local_data_plane: String,
+    #[serde(deserialize_with = "nullable")]
     pub shared_data_plane: String,
+    #[serde(deserialize_with = "nullable_items")]
     pub network: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
     pub ipv6: bool,
+    #[serde(deserialize_with = "nullable_items")]
     pub findings: Vec<ProbeFinding>,
+    #[serde(deserialize_with = "nullable")]
     pub preflight: bool,
+    #[serde(deserialize_with = "nullable")]
     pub exact_object_load: bool,
+    #[serde(deserialize_with = "nullable")]
     pub summary: ProbeSummary,
+    #[serde(deserialize_with = "nullable")]
     pub result: String,
 }
 
@@ -30,25 +78,39 @@ pub struct ProbeReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ProbeFinding {
+    #[serde(deserialize_with = "nullable")]
     pub status: String,
+    #[serde(deserialize_with = "nullable")]
     pub reason: String,
+    #[serde(deserialize_with = "nullable")]
     pub scope: String,
+    #[serde(deserialize_with = "nullable")]
     pub importance: String,
+    #[serde(deserialize_with = "nullable")]
     pub feature: String,
+    #[serde(deserialize_with = "nullable")]
     pub detail: String,
 }
 
-/// diagnostic.go::ProbeSummary
+/// diagnostic.go::ProbeSummary (Go `int`, 64-bit on every target the module ships for: a negative
+/// count is read as is, one past `i64::MAX` or a fraction like `1.0` is an unmarshal error)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ProbeSummary {
-    pub pass: u64,
-    pub warn: u64,
-    pub fail: u64,
-    pub unknown: u64,
-    pub required_failures: u64,
-    pub required_unknowns: u64,
-    pub required_issues: u64,
+    #[serde(deserialize_with = "nullable")]
+    pub pass: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub warn: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub fail: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub unknown: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub required_failures: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub required_unknowns: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub required_issues: i64,
 }
 
 /// diagnostic.go::ParseProbeReport
@@ -56,7 +118,14 @@ pub fn parse_probe_report(raw: &str) -> Result<ProbeReport, String> {
     if raw.trim().is_empty() {
         return Err("concord 未返回 eBPF JSON 诊断报告".into());
     }
-    let r: ProbeReport = serde_json::from_str(raw).map_err(|e| format!("解析 concord eBPF JSON 诊断报告失败: {e}"))?;
+    let fail = |e: &dyn std::fmt::Display| format!("解析 concord eBPF JSON 诊断报告失败: {e}");
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| fail(&e))?;
+    if let Some(ty) = arrays_in_struct_places(&v) {
+        return Err(fail(&format_args!("invalid type: sequence, expected struct {ty}")));
+    }
+    // From the text again, not from `v`: a duplicate key is an error in Go (json/v2) and in the
+    // derived struct, while `serde_json::Value` would keep the last one.
+    let r: ProbeReport = serde_json::from_str::<Option<ProbeReport>>(raw).map_err(|e| fail(&e))?.unwrap_or_default();
     if !matches!(r.mode.as_str(), "all" | "local" | "shared") {
         return Err(format!("concord eBPF JSON 诊断报告模式无效: {:?}", r.mode));
     }
@@ -125,7 +194,8 @@ pub fn format_probe_output(r: &ProbeReport, probe_err: Option<&str>) -> String {
         "部分必要检查无法确认，尚不能判断是否可用"
     } else if probe_err.is_some() {
         "诊断命令未正常完成，不能确认预检通过"
-    } else if s.warn + s.fail + s.unknown > 0 {
+    } else if s.warn.wrapping_add(s.fail).wrapping_add(s.unknown) > 0 {
+        // Go int addition wraps (diagnostic.go:213); a plain `+` would panic on overflow in debug
         "eBPF 能力预检通过，但有注意事项"
     } else {
         "eBPF 能力预检通过"
@@ -360,6 +430,85 @@ mod tests {
         assert!(format_probe_output(&r, Some("e")).starts_with("结论: 部分必要检查无法确认"));
         r.summary.required_failures = 1;
         assert!(format_probe_output(&r, None).starts_with("结论: 当前检测范围缺少必要的 eBPF 能力"));
+    }
+
+    /// diagnostic.go:175 `json.Unmarshal` (encoding/json/v2) into ProbeReport, case by case. The
+    /// expected results were recorded from NetProxy dfa0788 diagnostic.go::ParseProbeReport built with
+    /// Go 1.26 GOEXPERIMENT=jsonv2 (outside the repository); a library's own error text after
+    /// "失败: " differs between Go and serde and is not compared.
+    #[test]
+    fn unmarshal_follows_go_json_v2() {
+        const PARSE: &str = "解析 concord eBPF JSON 诊断报告失败: ";
+        let ok =
+            |from: &str, to: &str| parse_probe_report(&OK.replace(from, to)).unwrap_or_else(|e| panic!("{to}: {e}"));
+        let parse_err = |from: &str, to: &str| {
+            let e = parse_probe_report(&OK.replace(from, to)).unwrap_err();
+            assert!(e.starts_with(PARSE), "{to}: {e}");
+        };
+        // null is the zero value, not an error (strings, bools, the summary, a slice, its elements)
+        assert_eq!(ok(r#""detail":"d""#, r#""detail":null"#).findings[1].detail, "");
+        assert_eq!(ok(r#""platform":"android""#, r#""platform":null"#).platform, "");
+        assert!(!ok(r#""ipv6":true"#, r#""ipv6":null"#).ipv6);
+        assert_eq!(ok(r#""summary":{"pass":1,"warn":1}"#, r#""summary":null"#).summary, ProbeSummary::default());
+        assert!(ok(r#""findings":["#, r#""findings":null,"x":["#).findings.is_empty());
+        assert_eq!(ok(r#""network":["tcp","udp"]"#, r#""network":["tcp",null]"#).network, ["tcp", ""]);
+        assert_eq!(ok(r#""pass":1"#, r#""pass":null"#).summary.pass, 0);
+        // a null that zeroes a checked field fails the check, not the unmarshal
+        let e = parse_probe_report(&OK.replace(r#""mode":"local""#, r#""mode":null"#)).unwrap_err();
+        assert_eq!(e, r#"concord eBPF JSON 诊断报告模式无效: """#);
+        let e = parse_probe_report(&OK.replace(r#""findings":["#, r#""findings":[null,"#)).unwrap_err();
+        assert_eq!(e, r#"concord eBPF 检查项状态无效: """#);
+        assert_eq!(parse_probe_report("null").unwrap_err(), r#"concord eBPF JSON 诊断报告模式无效: """#);
+        assert_eq!(parse_probe_report("{}").unwrap_err(), r#"concord eBPF JSON 诊断报告模式无效: """#);
+        // summary counts are Go int: negative read as is; past i64, fractions, strings are errors
+        assert_eq!(ok(r#""pass":1"#, r#""pass":-1"#).summary.pass, -1);
+        assert_eq!(ok(r#""pass":1"#, r#""pass":9223372036854775807"#).summary.pass, i64::MAX);
+        for to in [r#""pass":18446744073709551615"#, r#""pass":1e2"#, r#""pass":"1""#] {
+            parse_err(r#""pass":1"#, to);
+        }
+        parse_err(r#""warn":1"#, r#""warn":1.0"#);
+        // wrong JSON types are errors (no coercion)
+        parse_err(r#""ipv6":true"#, r#""ipv6":"yes""#);
+        parse_err(r#""ipv6":true"#, r#""ipv6":1"#);
+        parse_err(r#""preflight":true"#, r#""preflight":"true""#);
+        parse_err(r#""network":["tcp","udp"]"#, r#""network":["tcp",1]"#);
+        parse_err(r#""network":["tcp","udp"]"#, r#""network":"tcp""#);
+        // an array where a struct is: error (serde alone would fill the struct by position)
+        assert!(parse_probe_report("[]").unwrap_err().starts_with(PARSE));
+        parse_err(r#""summary":{"pass":1,"warn":1}"#, r#""summary":[1,1]"#);
+        parse_err(r#"{"status":"PASS","scope":"common","importance":"required","feature":"bpf"}"#, r#"["PASS"]"#);
+        // duplicate names are an error (json/v2), names are case-sensitive, unknown names ignored
+        parse_err(r#""mode":"local""#, r#""mode":"x","mode":"local""#);
+        let e = parse_probe_report(&OK.replace(r#""mode":"local""#, r#""Mode":"local""#)).unwrap_err();
+        assert_eq!(e, r#"concord eBPF JSON 诊断报告模式无效: """#);
+        assert_eq!(ok(r#""platform""#, r#""extra":{"a":[1,2]},"platform""#), parse_probe_report(OK).unwrap());
+        // surrounding white space is fine, anything after the value is not
+        assert_eq!(parse_probe_report(&format!("  {OK}  ")).unwrap(), parse_probe_report(OK).unwrap());
+        assert!(parse_probe_report(&format!("{OK} x")).unwrap_err().starts_with(PARSE));
+    }
+
+    /// diagnostic.go:204 FormatProbeOutput, whole text, against the Go reference (same recording as
+    /// above): a FAIL / UNKNOWN / WARN mix with an unknown reason and scope, the exact-object-load
+    /// tail, the command-error line, a negative count.
+    #[test]
+    fn format_matches_go_reference() {
+        let raw = r#"{"mode":"shared","shared_data_plane":"packet_rewrite","network":["udp"],"ipv6":false,"preflight":true,"exact_object_load":true,"findings":[{"status":"FAIL","reason":"not_permitted","scope":"shared","importance":"required","feature":"sched_cls"},{"status":"UNKNOWN","reason":"verifier_rejected","scope":"icmp_echo_reply","feature":"x","detail":""},{"status":"WARN","reason":"weird","scope":"zzz","importance":"performance","feature":"y","detail":"multi\nline"}],"summary":{"pass":0,"warn":1,"fail":1,"unknown":1},"result":"preflight_passed"}"#;
+        let r = parse_probe_report(raw).unwrap();
+        let want = "结论: eBPF 能力预检通过，但有注意事项\n检测范围: 热点与共享网络\n共享网络接管方式: 数据包重写\n网络协议: UDP\nIPv6: 不检测\n\n检查统计: 通过 0 项，警告 1 项，失败 1 项，未确认 1 项\n\n失败 · 热点与共享网络 · 必要能力\nsched_cls\n权限不足，请检查 Root 授权和系统安全策略。\n\n未确认 · ICMP 应答 · 必要能力\nx\n内核拒绝加载 eBPF 程序，请结合核心日志排查。\n\n警告 · zzz · 可选性能优化\ny\nmulti\nline\n\n已检查所选 eBPF 程序能否加载，尚未验证实际挂载与网络接管。";
+        assert_eq!(format_probe_output(&r, None), want);
+        let with_err = format_probe_output(&r, Some("e1"));
+        assert!(with_err.starts_with("结论: 诊断命令未正常完成，不能确认预检通过\n"), "{with_err}");
+        assert!(
+            with_err.ends_with(
+                "multi\nline\n\n诊断命令错误: e1\n\n已检查所选 eBPF 程序能否加载，尚未验证实际挂载与网络接管。"
+            ),
+            "{with_err}"
+        );
+        let r = parse_probe_report(&OK.replace(r#""pass":1"#, r#""pass":-1"#)).unwrap();
+        assert!(format_probe_output(&r, None).contains("检查统计: 通过 -1 项，警告 1 项"));
+        // warn + fail + unknown wraps like Go int: i64::MAX + 1 + 0 is negative, so no 注意事项
+        let max = OK.replace(r#""warn":1"#, r#""warn":9223372036854775807,"fail":1"#);
+        assert!(format_probe_output(&parse_probe_report(&max).unwrap(), None).starts_with("结论: eBPF 能力预检通过\n"));
     }
 
     // NetProxy diagnostic.go::ResolveProbeOptions / ProbeOptions.Args

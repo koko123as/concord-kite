@@ -21,9 +21,10 @@ use core_ebpf_config::maintenance::{
     TC_RETURN_RELEASE_MIN_INTERVAL,
 };
 
+use crate::sweep_result::TcFlowSweepResult;
 use crate::TcError;
 
-/// sing-ebpf `TCFlowSweepResult`, the fields the janitor reads.
+/// sing-ebpf `TCFlowSweepResult`, the fields the janitor and `recordTCAssignmentSweep` read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TcFlowSweep {
     pub complete: bool,
@@ -35,14 +36,46 @@ pub struct TcFlowSweep {
     pub released_due: Duration,
     pub return_scanned: u32,
     pub return_removed: u32,
+    pub scanned: u32,
+    pub removed: u32,
+    pub missing: u32,
+    pub superseded: u32,
+    pub in_flight: u32,
+    pub failure: &'static str,
+    pub failure_map: &'static str,
+}
+
+impl From<TcFlowSweepResult> for TcFlowSweep {
+    fn from(r: TcFlowSweepResult) -> Self {
+        Self {
+            complete: r.complete,
+            usage_known: r.usage_known,
+            usage: r.usage,
+            return_usage_known: r.return_usage_known,
+            return_usage: r.return_usage,
+            released_pending: r.released_pending,
+            released_due: r.released_due,
+            return_scanned: r.return_scanned,
+            return_removed: r.return_removed,
+            scanned: r.scanned,
+            removed: r.removed,
+            missing: r.missing,
+            superseded: r.superseded,
+            in_flight: r.in_flight,
+            failure: r.failure,
+            failure_map: r.failure_map,
+        }
+    }
 }
 
 /// The backend side of a sweep.
 pub trait TcFlowSweeper {
     /// `backend == nil || backend.IsClosed()`
     fn closed(&self) -> bool;
-    /// `TCBackend.SweepFlows(maxIdle, budget)`
-    fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> Result<TcFlowSweep, TcError>;
+    /// `TCBackend.SweepFlows(maxIdle, budget)`: Go's `(result, err)` pair. On an error the result
+    /// is the partial pass (scanned, failure map, released queue…), and the janitor records it
+    /// before it reports the error, as tc_maintenance.go:139-144 does.
+    fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> (TcFlowSweep, Result<(), TcError>);
 }
 
 /// What a sweep reports to the inbound (log lines and counters, ext's `events`).
@@ -54,6 +87,9 @@ pub enum JanitorEvent {
     SweepFailed(String),
     /// recordTCAssignmentSweep
     Swept(TcFlowSweep),
+    /// `tcAssignmentSweepPressure.Store(active)` (tc_maintenance.go:163), after each complete,
+    /// successful pass's hysteresis step
+    PressureState(bool),
 }
 
 /// tcReturnReleaseInterval
@@ -110,16 +146,14 @@ impl TcAssignmentJanitor {
             return (true, Duration::ZERO, false);
         }
         let max_idle = if self.pressure { TC_ASSIGNMENT_PRESSURE_MAX_IDLE } else { TC_ASSIGNMENT_NORMAL_MAX_IDLE };
-        let result = match sweeper.sweep_flows(max_idle, TC_ASSIGNMENT_MAINTENANCE_BUDGET) {
-            Ok(r) => r,
-            Err(e) => {
-                // upstream records the (zero) result before the error check
-                events(JanitorEvent::Swept(TcFlowSweep::default()));
-                events(JanitorEvent::SweepFailed(format!("sweep TC eBPF assignments: {e}")));
-                return (true, Duration::ZERO, true);
-            }
-        };
+        let (result, outcome) = sweeper.sweep_flows(max_idle, TC_ASSIGNMENT_MAINTENANCE_BUDGET);
+        // tc_maintenance.go:139-144: recordTCAssignmentSweep(result) runs before the error check,
+        // with whatever (possibly partial, non-zero) result SweepFlows returned alongside err.
         events(JanitorEvent::Swept(result));
+        if let Err(e) = outcome {
+            events(JanitorEvent::SweepFailed(format!("sweep TC eBPF assignments: {e}")));
+            return (true, Duration::ZERO, true);
+        }
         let mut release_due = Duration::ZERO;
         if result.released_pending != 0 {
             release_due =
@@ -132,6 +166,7 @@ impl TcAssignmentJanitor {
         let step = update_tc_assignment_pressure(self.pressure, self.pressure_rounds, usage);
         self.pressure = step.active;
         self.pressure_rounds = step.below_exit_rounds;
+        events(JanitorEvent::PressureState(step.active));
         if let Some((level, line)) =
             pressure_transition_event(step, usage, tc_map_pressure_event, tc_map_pressure_cleared_event)
         {
@@ -267,13 +302,17 @@ mod tests {
         fn closed(&self) -> bool {
             false
         }
-        fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> Result<TcFlowSweep, TcError> {
+        fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> (TcFlowSweep, Result<(), TcError>) {
             assert_eq!(budget, 1024);
             self.1.push(max_idle);
             if self.0.is_empty() {
-                return Ok(full(0, 100));
+                return (full(0, 100), Ok(()));
             }
-            self.0.remove(0)
+            match self.0.remove(0) {
+                Ok(r) => (r, Ok(())),
+                // a failed pass still carries what it got through (SweepFlows returns `result, err`)
+                Err(e) => (TcFlowSweep { return_scanned: 7, ..Default::default() }, Err(e)),
+            }
         }
     }
 
@@ -316,6 +355,43 @@ mod tests {
         assert!(!j.pressure());
     }
 
+    /// tc_maintenance.go:150-163: the pressure flag is stored after every complete, clean pass only.
+    #[test]
+    fn pressure_state_follows_each_complete_pass() {
+        let mut partial = full(90, 100);
+        partial.complete = false;
+        let mut s =
+            Scripted(vec![Ok(full(80, 100)), Ok(partial), Err(TcError::kernel("EBADF")), Ok(full(10, 100))], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        let mut states = Vec::new();
+        for _ in 0..4 {
+            j.sweep(&mut s, &mut |e| {
+                if let JanitorEvent::PressureState(p) = e {
+                    states.push(p)
+                }
+            });
+        }
+        assert_eq!(states, vec![true, true], "one per complete pass; still active after one quiet round");
+    }
+
+    #[test]
+    fn sweep_result_converts_whole() {
+        let r = TcFlowSweepResult {
+            scanned: 1,
+            removed: 2,
+            missing: 3,
+            superseded: 4,
+            in_flight: 5,
+            failure: "scan",
+            failure_map: "sb_tc_assign",
+            released_pending: 6,
+            ..Default::default()
+        };
+        let s = TcFlowSweep::from(r);
+        assert_eq!((s.scanned, s.removed, s.missing, s.superseded, s.in_flight), (1, 2, 3, 4, 5));
+        assert_eq!((s.failure, s.failure_map, s.released_pending), ("scan", "sb_tc_assign", 6));
+    }
+
     #[test]
     fn return_map_pressure_is_not_hidden() {
         let mut r = full(1, 100);
@@ -338,6 +414,12 @@ mod tests {
         let mut failed = Vec::new();
         j.maintain(now + Duration::from_secs(1), &mut s, &mut |e| failed.push(e));
         assert!(failed.contains(&JanitorEvent::SweepFailed("sweep TC eBPF assignments: EBADF".into())));
+        // tc_maintenance.go:139-140: the partial result of the failed pass is recorded first
+        let swept = failed
+            .iter()
+            .position(|e| *e == JanitorEvent::Swept(TcFlowSweep { return_scanned: 7, ..Default::default() }));
+        let fail = failed.iter().position(|e| matches!(e, JanitorEvent::SweepFailed(_)));
+        assert!(swept.is_some() && swept < fail, "{failed:?}");
         assert_eq!(j.job().armed(), Some(Duration::from_secs(2)));
     }
 
@@ -360,7 +442,7 @@ mod tests {
             fn closed(&self) -> bool {
                 true
             }
-            fn sweep_flows(&mut self, _: Duration, _: u32) -> Result<TcFlowSweep, TcError> {
+            fn sweep_flows(&mut self, _: Duration, _: u32) -> (TcFlowSweep, Result<(), TcError>) {
                 unreachable!()
             }
         }

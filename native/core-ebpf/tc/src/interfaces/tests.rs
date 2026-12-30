@@ -23,6 +23,7 @@
 //! | 18 | changed attachments: reconcile, fakeip warn, attachments_changed event; failure Recoverable | interface_reconcile.go:198-220 | `changed_attachments_reconcile` |
 //! | 19 | shared rewrite on: TC gets no shared interfaces | interface_reconcile.go:135-138 | `shared_rewrite_hides_shared_interfaces_from_tc` |
 //! | 20 | health check: read-only, cancelled is healthy, any failure falls through | interface_reconcile.go:18-60 | `health_check_cases` |
+//! | 22 | the warning limiters are shared outside the state lock: a holder of the lock never blocks a warning from another thread (M2) | warning_limiter.go:132 (own mutex per limiter) | `warnings_shared_outside_state_lock` |
 //! | 21 | loop channel: timer only while armed, drift ticks drop missed ticks, cancel ends wait | interface_retry.go (select), Go time.Ticker | `loop_channel_wakes` |
 
 use super::*;
@@ -656,4 +657,19 @@ fn loop_channel_wakes() {
     // the missed ticks were dropped: the next one is in the future
     ch.notify_update();
     assert_eq!(src.wait(false), Some(Wake::Update));
+}
+
+#[test]
+fn warnings_shared_outside_state_lock() {
+    let state = std::sync::Mutex::new(TcInterfaceState::new(true, vec![], false, false));
+    let warnings = Arc::clone(&state.lock().unwrap().warnings);
+    let held = state.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        warnings.reconcile.warn("sweep TC eBPF assignments: EBADF", |l| tx.send(l).unwrap())
+    });
+    let line = rx.recv_timeout(Duration::from_secs(5)).expect("warned while the state lock is held");
+    assert!(line.contains("sweep TC eBPF assignments: EBADF"), "{line}");
+    t.join().unwrap();
+    drop(held);
 }

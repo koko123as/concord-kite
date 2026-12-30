@@ -1,8 +1,9 @@
-//! Differential test: [`PolicyUpdater`] (with [`PolicyInputs::build_candidate_policy`], as
-//! ext's `SpecCandidates` drives it) against the real reF1nd/sing-box @ 8fcc403 `*Inbound` policy
-//! half (`protocol/ebpf/inbound_policy.go` + `action_policy.go`), driven by the test-only Go
-//! driver `native/core-ebpf/goref/policyupdate/zz_goref_policy_update_test.go` (built outside the
-//! module by `goref/build-policy-update.sh`; its header lists what is the driver's own).
+//! Differential test: [`PolicyUpdater`] (with [`PolicyInputs::build_candidate_policy`], as ext's
+//! `SpecCandidates` drives it) against the real reF1nd/sing-box @ 8fcc403 `*Inbound` policy half
+//! (`protocol/ebpf/inbound_policy.go` + `action_policy.go`), driven by the test-only Go driver
+//! `policyupdate/zz_goref_policy_update_test.go` (Go reference drivers are maintained outside this
+//! repository; the repository contains no Go code; built by their `build-policy-update.sh`; its
+//! header lists what is the driver's own).
 //!
 //! Two properties:
 //! - `reconcile_state_machine_matches_go`: a random configuration (which scopes are enabled, their
@@ -88,7 +89,8 @@ fn oracle() -> Option<&'static Mutex<Oracle>> {
 static MIXED_NIL_FINGERPRINTS: AtomicUsize = AtomicUsize::new(0);
 /// Compared steps by Go outcome (coverage report): settled, recoverable, unrecoverable; then
 /// steps where the Go expected fingerprint was the zero value.
-static OUTCOMES: [AtomicUsize; 4] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static OUTCOMES: [AtomicUsize; 4] =
+    [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 static STEPS: AtomicUsize = AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------------------------
@@ -100,9 +102,7 @@ const POOL: [&str; 6] =
     ["198.51.100.0/24", "203.0.113.0/24", "203.0.113.128/25", "2001:db8::/32", "10.0.0.0/8", "192.0.2.1/32"];
 
 fn huge_prefixes() -> Vec<Prefix> {
-    (0u32..65537)
-        .map(|n| Prefix::new(IpAddr::V4(Ipv4Addr::from((10u32 << 24) + 2 * n)), 32).unwrap())
-        .collect()
+    (0u32..65537).map(|n| Prefix::new(IpAddr::V4(Ipv4Addr::from((10u32 << 24) + 2 * n)), 32).unwrap()).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -332,8 +332,10 @@ fn run_case(oracle: &mut Oracle, cfg: &Config, steps: &[Step]) -> Result<(), Tes
     for (n, step) in steps.iter().enumerate() {
         let (go, rust) = match step {
             Step::Set { tag, prefixes, huge } => {
-                let go = oracle.call(&json!({"op": "set", "tag": TAGS[*tag], "prefixes": pool(prefixes), "huge": huge}));
-                let list = if *huge { huge_prefixes() } else { pool(prefixes).iter().map(|p| Prefix::must(p)).collect() };
+                let go =
+                    oracle.call(&json!({"op": "set", "tag": TAGS[*tag], "prefixes": pool(prefixes), "huge": huge}));
+                let list =
+                    if *huge { huge_prefixes() } else { pool(prefixes).iter().map(|p| Prefix::must(p)).collect() };
                 source.0.borrow_mut().insert(TAGS[*tag].to_string(), list);
                 u.on_rule_set_updated(session, TAGS[*tag]);
                 (go, rust_state(&u, &TAGS))
@@ -385,7 +387,9 @@ struct Scripted {
 
 fn scripted_error(kind: &str, name: &str) -> PolicyError {
     match kind {
-        "capacity" => PolicyError::new(PolicyErrorKind::Capacity, format!("{name} cap: eBPF policy exceeds map capacity")),
+        "capacity" => {
+            PolicyError::new(PolicyErrorKind::Capacity, format!("{name} cap: eBPF policy exceeds map capacity"))
+        }
         _ => PolicyError::new(PolicyErrorKind::Other, format!("boom {name}")),
     }
 }

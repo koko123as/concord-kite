@@ -256,6 +256,41 @@ jobs:
       - name: UDP NAT service tests
         run: cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1
 
+      # core-ebpf-config: listener config parsing, policy updater, NetProxy decision tests
+      # (a path dependency of the root package, so the root `cargo test` does not run its tests)
+      - name: Config tests
+        run: cargo +stable test --release -j1 -p core-ebpf-config
+
+  # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
+  # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
+  # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
+  # load); until then the job only proves the runner allows clsact and BPF map creation.
+  core-ebpf-privileged-tc:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner capabilities (clsact on a veth, netlink events)
+        run: |
+          set -eux
+          sudo ip link add ckv0 type veth peer name ckv1
+          sudo tc qdisc add dev ckv0 clsact
+          tc qdisc show dev ckv0 | grep -q clsact
+          timeout 5 ip monitor link > /tmp/links.log &
+          sleep 1
+          sudo ip link set ckv0 up
+          sleep 1
+          grep -q ckv0 /tmp/links.log
+          sudo tc qdisc del dev ckv0 clsact
+          sudo ip link del ckv0
+      - name: Privileged core-ebpf-tc tests (sudo)
+        working-directory: native/core-ebpf
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
+
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:
@@ -420,7 +455,7 @@ jobs:
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:
-          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, geo, service,
+          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, kitecn, service,
           # api (panel API contract), daemon, panel_e2e (headless Chromium); they run
           # the static aarch64 binary that ships, not the one cargo builds
           CONCORDD: ${{ github.workspace }}/files/bin/concordd

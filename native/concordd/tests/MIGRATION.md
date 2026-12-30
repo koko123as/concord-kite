@@ -240,6 +240,145 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `asm.rs::big_endian_swaps_register_nibbles_and_fields` 小端一半 | `asm/src/insn.rs::encodes_like_the_kernel`（`store_mem(RFP, -8, R0, DWord)` 同字节） | 大端一半删除：定案只出 bpfel（brief 二.3），大端编码随 `ByteOrder::Big` 删除 |
 | `asm.rs::opcode_classification` | `asm/src/insn.rs::encodes_like_the_kernel`（`host_to_be` = 0xdc） | 其余断言针对 selfbypass `Insn` 的内省方法（`builtin` / `jump_op` / `alu_op` / `is_load_map_ptr`），该类型随 asm.rs 删除；迁移后的指令用例改在汇编结果 `RawInsn` 上判定 |
 
+### feat/asm-unify-2（程序名与 metadata / stat 常量单源）
+
+`core-ebpf-asm::program_name` 成为程序名唯一来源（含 `ASM_PROGRAM_NAMES`）；`core-ebpf-abi::tables::ASM_PROGRAM_NAMES` 删除，selfbypass `kernel::program_name` 改为 re-export；selfbypass 的 `SOCKET_METADATA_*`、`STAT_*`、sockaddr 偏移由 asm 派生。
+
+| 原用例 / 位置 | 新位置 | 说明 |
+|---|---|---|
+| `selfbypass/src/kernel.rs::metadata_and_stat_constants_match_the_programs`（上表「新增」行） | 同文件 `metadata_and_stat_constants_keep_the_upstream_values` | 常量已同源，「两份相等」改为钉住上游取值（metadata 1/2/4、stat 0/1、偏移 64、`policy_metadata` 四组真值表） |
+| `core-ebpf-abi::tables::ASM_PROGRAM_NAMES`（原处无用例；abi 的 `all_short` 只查 MAPS / PROGRAMS） | `asm/src/program_name.rs`（新增 `all_short` 编译期断言 ≤15 字节 + `names_are_unique_and_upstream`） | 只增不减：唯一、`sb_` 前缀、共 13 个 |
+| —（新增） | `selfbypass/src/kernel.rs::program_names_come_from_the_asm_table` | 用户态加载的 11 个名字都在 asm 表里 |
+
+## core-ebpf：feat/b1g-port（LPM 闸门收口 + 上游单测移植）
+
+原暂存于 `native/core-ebpf/MIGRATION-b1g-port.md`（integrate/ebpf 当时还没有本文件，为免 add/add 冲突），b3 合入后并入此处，原文件删除（条目逐条照搬，仅把小节降一级；末尾「后续」为并入时补注）。
+上游：reF1nd/sing-box @8fcc403（下称 sb）、reF1nd/sing-ebpf @c897f17c110c（下称 se）。
+
+### 迁移（本仓库内移动，无删除）
+
+| 原位置 | 新位置 | 说明 |
+|---|---|---|
+| runtime-core kernel.rs::known_unsafe_lpm_trie_release_table | probe lib.rs::known_unsafe_lpm_trie_releases（表并入） | LPM 闸门只留 probe 一份 |
+| runtime-core kernel.rs::lpm_refused_on_affected_kernel_without_fix_btf | probe kernel_compat.rs::refused_on_affected_kernel_without_fix_btf | 同上 |
+| runtime-core kernel.rs::lpm_allowed_when_btf_carries_fix_or_release_unaffected | probe kernel_compat.rs::allowed_when_btf_carries_fix_or_release_unaffected | 同上 |
+| runtime-core kernel.rs::lpm_zero_entries_skips_and_probe_runs_once | probe kernel_compat.rs::zero_entries_skip_and_probe_runs_once | 同上 |
+| selfbypass kernel_compat.rs::unsafe_lpm_releases | probe lib.rs::known_unsafe_lpm_trie_releases（表并入） | 同上 |
+| selfbypass kernel_compat.rs::lpm_safety_uses_btf_as_positive_signal | probe lib.rs::lpm_trie_safety_fails_closed_without_btf_evidence（已覆盖） | 同上 |
+| selfbypass kernel_compat.rs::lpm_policy_check | probe kernel_compat.rs::message_text | 同上 |
+
+### 新增（上游单测移植）
+
+| 上游 | 本仓库 |
+|---|---|
+| sb fakeip_icmp_route_test.go::TestInterfaceRoutesIPv6Prefix（特权） | probe netlink.rs::interface_routes_ipv6_prefix_selects_the_kernel_route（#[ignore]+KITE_EBPF_PRIV=1） |
+| se runtime/maintenance_test.go::{TestUpdateMapPressure, TestMaintenanceJobSchedule, TestMaintenanceDeadlineCannotPostponePendingWork} | config maintenance.rs::test_* |
+| sb maintenance_test.go::{TestTCAssignmentPressureHysteresis, TestTCAssignmentPartialUsageIsNotPressureEvidence} | config maintenance.rs::test_* |
+| sb shared_rewrite_test.go::{TestUpdateSharedRewriteFlowPressure, TestFlowUsagePressure, TestSharedFlowWakeMaintainsPressureSweeps, TestSharedFlowWakeContinuesIncompleteScan} | config maintenance.rs::test_* |
+| se map_test.go::{TestBatchScanResumesWithinBudget, TestBatchScanYieldsAfterShortNonterminalBatch} | maps tests.rs::test_* |
+| se selection_test.go::TestBatchSelectionUsesObservedCommandResult | maps tests.rs::test_batch_selection_uses_observed_command_result |
+| se map_integration_test.go::{TestMapBatchIntegration, TestLRUFallbackBoundedIntegration, TestMapScanBudgetIntegration}（特权） | maps tests.rs::test_*（#[ignore]+KITE_EBPF_PRIV=1） |
+| sb interface_monitor_retry_test.go（12 个：TestNextTCRetryDelay … TestRetryLoopStopsBeforeUpdateWhenCancelled） | runtime-core retry/tests.rs::test_*（Go 协程+通道 harness 改为脚本化 LoopSource，同步驱动） |
+| sb interface_monitor_retry_components_test.go（7 个） | runtime-core retry/tests.rs::test_*（时序型 health-check 测试改为脚本化 drift tick） |
+| sb inbound_policy_test.go::{TestBypassRuleSetRetryCountOnlyCountsSchedulerRetries, TestUpdateBypassRuleSetWakesTheSchedulerOnFailure} | config ruleset_retry.rs::test_*（TestBypassRuleSetExpectedVersionTracksTheLatestAttemptEvenOnFailure 早已在 ruleset.rs） |
+
+### 未移植（随所属骨架）
+- sb maintenance_test.go 其余（TestTCReturnReleaseSchedulesEarlierThanNormalCooldown、TestReleasedReturnRoutesAreReclaimedInTime、TestTCSweepReportsIndependentMapValidity）：依赖 tc_return 释放调度与 TC sweep 结果，随 B1b。
+- sb udp_nat_test.go / udp_nat_activity_test.go / udp_state_test.go / udp_reply_socket_pool_test.go：依赖 UDP NAT 服务本体（ext），未移植。
+
+后续（并入时核对，2026-12-30）：
+- 上面 udp_nat 四个文件：已由 feat/udp-nat-service@0c24b86 移植到 `native/core-ebpf/udp-nat`（`service_tests.rs` 对 udp_nat_test.go / udp_nat_activity_test.go，`client_state_tests.rs` 对 udp_state_test.go 的 `udpClientTable` 部分，`reply_socket_pool.rs` 内 udp_state_test.go 的 ReplySocketPool 用例）；`sharedUDPClientTable`（shared_rewrite_udp_state.go）仍未移植（确认，见 `client_state_tests.rs` 文件头）。udp_reply_socket_pool_test.go 是否逐条对上未核（推断：需在 udp-nat crate 内逐名比对）。
+- maintenance_test.go 其余 3 个：B1b 的 `native/core-ebpf/tc/src/janitor.rs` 有相近意图用例（`release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off`），但测试名未逐条对上上游（推断），仍算未移植，待 verify 代理核对后改登记。
+
+## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
+
+`src/ebpfdiag.rs` 自带的 `parse_report` / `format_report`（concordd `json::Value` 读报告）删除，改用 core-ebpf-config
+`parse_probe_report` / `format_probe_output`（NetProxy `src/netproxyd/internal/inbound/diagnostic.go` 的唯一一份移植）；
+`ProbeOptions` / `options_from_settings` / `run` 不变。差分参照：NetProxy dfa0788 `diagnostic.go::ParseProbeReport` +
+`FormatProbeOutput`，Go 1.26 `GOEXPERIMENT=jsonv2`，仓库外构建，39 组输入（正常报告、各结论、null、错类型、负数 / 超界 /
+小数计数、重复键、大小写键、未知字段、顶层数组 / null / `{}`、尾随垃圾、Unicode）；修正后 core-ebpf-config 与 Go 39/39 一致
+（解析失败只比前缀「解析 concord eBPF JSON 诊断报告失败: 」，其后的库错误文本 Go 与 serde 本就不同）。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `src/ebpfdiag.rs::ebpf_diag_parse_and_format` | 同名 | 改调 `parse_probe_report` / `format_probe_output`，断言不变 |
+| —（新增） | `src/ebpfdiag.rs::ebpf_diag_text_unchanged_for_the_stub_report` | 桩核心报告（`tests/common/stub.rs` 同形）的面板全文逐字等于改动前 concordd 的输出 |
+| —（新增） | `src/ebpfdiag.rs::ebpf_diag_raw_keeps_the_core_report` | `--json` / `?a=ebpf_diag&raw=1` 仍是核心报告压缩后的原样（未知字段与顺序保留） |
+| 旧 concordd 读报告：字段类型不对时按缺省（`"ipv6":"yes"` → 不检测、`"findings":{}` 忽略、`"pass":1.0` / `-1` / `1e2` → 截断或 0、`"preflight":"true"` → 未返回预检报告、重复键取其一、`network` 里非字符串元素丢弃） | core-ebpf-config `diagnostic.rs::unmarshal_follows_go_json_v2` | **行为变化**：与 Go json/v2 一致，均报「解析 concord eBPF JSON 诊断报告失败: …」；负数计数照 Go `int` 原样显示（`通过 -1 项`）。核心按 sing-box 稳定格式输出时不会出现这些输入（推断） |
+| core-ebpf-config 原 `parse_probe_report`：null 字段报错、`summary` 计数 u64（负数报错、超 i64 仍接受）、顶层或 `summary` / finding 为数组时按位置填充 | 同上 | 修正为 Go 语义：null → 零值；计数 i64（diagnostic.go:159 `int`）；数组处报解析失败；重复键仍报错 |
+| —（新增） | core-ebpf-config `diagnostic.rs::format_matches_go_reference` | FAIL / UNKNOWN / WARN 混合、未知 reason / scope、exact_object_load、命令错误行的全文与 Go 参照逐字一致 |
+
+## b4：面板迁到 schema 6（feat/b4-panel-2；tests/panel/e2e.py）
+
+面板（panel/src）改用 b3 后的设置键与状态：网络页按 NetProxy inbound 分「本机 / 共享」两路（EBPF_LOCAL_* / EBPF_SHARED_*）、Wi-Fi 策略（WIFI_POLICY_* / WIFI_BLACKLIST / WIFI_WHITELIST）、出站模式经 concordd `?a=mode`（不再直接 PATCH 核心）、eBPF 诊断读 `?a=ebpf_diag` 的 `{text}`、状态读 `dnsMode {local, shared}`；出口 IP 卡片、应用图标 / 应用名、退役键的开关、核心更新行随后端功能删除。e2e 用例数不减：每条退役断言改为同意图新断言或反向断言（功能不在了就断言它确实不在）。
+
+| 原断言（e2e.py） | 新断言 / 去向 |
+|---|---|
+| "dashboard: exit IP card (looked up through the core)"、"dashboard: organisation shown" | "dashboard: DNS modes shown (status dnsMode local / shared)"、反向 "dashboard: no exit address card (a=exitip gone)"（exitip.rs 在 b3 删除，NetProxy 没有） |
+| "dashboard: exit IP follows the selected node"、"organisation of the selected node"、"exit lookup failure shows the core's answer"、"failed lookup says so instead of a dash"、"exit lookup retry"、"mode: back to rule after the exit tests" | 删除（同上，功能删除）；新增反向 "dashboard: the core's GET /ebpf is never asked (kited-era state gone)"；"the browser never asks an IP service itself" 保留 |
+| "mode: PATCH /configs global" | 同名加注 "(through concordd a=mode)"：面板改 POST `?a=mode`，由 concordd PATCH 核心；新增 "mode: default mode saved by concordd (run/mode.json)" |
+| "cn-direct: the strict generation is read…"、"no global-mode note in rule mode (strict)"、"core switched to global"、"strict + global says the core pauses CN direct…"、"strict + global no longer claims…"、"core back to rule"、"global-mode note gone back in rule mode"、末尾 "network: strict + global asked the core's GET /ebpf" | 删除：cngate.rs / status.cnDirect / GET /ebpf 在 b3 第 5 步删除（kite-cn 只是两路的 bypass_rule_set，无门控）；同意图见下方 kite-cn 行 |
+| "cn-direct: choice on 网络"、"settings: 网络 / 国内 IP 直连 -> 严格 / 宽松 / 关闭 (EBPF_DIRECT_CN=1/2/0)"、"cn-direct: switching it re-generates the profile"、"loose re-generates the profile" | 反向 "kite-cn: no strict / loose choice left (EBPF_DIRECT_CN retired)"；"settings: 网络 / 绕过中国大陆 IP (EBPF_LOCAL_BYPASS_CN …)"（两次往返）、"kite-cn: switching the local path re-generates the profile" |
+| "cn-direct: reason with the rule shown"、"no global-mode note in strict mode"、"loose shown as active"、"loose says global mode still sends CN IPs direct"、"loose lists the overridden rule"、"loose counts the overridden rules…"、"loose notes without rules…"、"pending change shown"、"no overridden rules once off"、"uid-covered process rules listed" | 删除：严格 / 宽松档、规则顺序门控、cnx 按 uid 排除随 cngate.rs / cnx.rs 删除（MIGRATION「b3 第 5 步」）；"被覆盖的规则" 不再出现并入上面的反向断言 |
+| "settings: 网络 / 代理热点 / USB 共享 (PROXY_HOTSPOT)"、"settings: data plane re-applied after a dp key"（ebpf up） | "settings: 网络 / 接管共享流量 (EBPF_SHARED_ENABLED …)"、"settings: the profile is applied again after a regen key"（schema 6 没有 dp 键，改动走 service apply） |
+| "settings: 网络 / 共享网卡 (HOTSPOT_IFACES=ap+ rndis+)" | "settings: 网络 / 共享网卡 (EBPF_SHARED_INTERFACE=wlan2 rndis0)"、新增 "共享网卡 wildcard refused"（精确名，settings-schema-6 §3） |
+| "settings: 网络 / IPv6 透明代理 (IPV6_TPROXY)"、"IPV6_TPROXY restarts the core" | "settings: 网络 / IPv6 (EBPF_LOCAL_IPV6 …)"（两次往返）、"EBPF_LOCAL_IPV6 regenerates the profile" |
+| "fake6: changing the priority re-applies the data plane"（ebpf up） | "fake6: changing the priority regenerates the profile"（与 tests/api.rs settings-fake6-prefer 一致） |
+| "local-plane: choice on 网络, tc by default"（EBPF_LOCAL_PLANE） | "local data plane: choice on 网络, socket_assign by default"、新增 "数据面 -> cgroup / socket_assign" 往返与 "cgroup regenerates the profile" |
+| "settings: DNS / 接管 DNS (DNS_HIJACK)" | 反向 "settings: no 接管 DNS switch on DNS"；"settings: 网络 / DNS 模式 -> 劫持 / 遵循策略 (EBPF_LOCAL_DNS_MODE)"、"dns mode: … regenerates"、"dns mode: status dnsMode.local follows the setting (was dnsHijack)" |
+| "wifi-direct: list on 网络"、"settings: 网络 / Wi-Fi 名称 (WIFI_DIRECT_SSIDS=…)" ×3、"saving the list regenerates nothing"、"a quote left open is refused"、"refused value not saved" | "wifi-policy: blacklist on 网络"、"settings: 网络 / 黑名单 (WIFI_BLACKLIST=…)" ×2 + "启用 (WIFI_POLICY_ENABLED)"、"wifi-policy: saving the switch and the list regenerates nothing"、引号两条同名迁移 |
+| "wifi-direct: switched state with the Wi-Fi shown (status wifiDirect)"、"hidden SSID reason shown (Android 10+ location)"、"off when the list is empty" | "wifi-policy: switched state with the Wi-Fi shown (status wifiPolicy)"（写 run/mode.json）、"name not read: the reason shown (status wifiPolicy note)"（nl80211 读不到名字，b3 不再读 dumpsys / 定位提示）、"off when switched off (the list is kept)" + "turning it off keeps the list" |
+| "settings: 网络 / 阻止 IPv6 (BLOCK_IPV6)" | 反向 "settings: no 阻止 IPv6 switch (BLOCK_IPV6 retired)"（b3 第 4 步退役） |
+| "settings: 覆写 / 健康检查优化 (HEALTH_TUNE)"、"最短检查间隔 (HEALTH_MIN_INTERVAL)"、"保活优化 (KEEPALIVE_TUNE)"、"跳过无效节点 (SKIP_BAD_NODES)" | 反向 "settings: 覆写 has no retired rows (…)"（MIGRATION「按原则 2 删除的功能」） |
+| "settings: 常规 / 核心守护 (WATCHDOG)"、"settings: 常规 / 校验证书 (SUB_TLS_VERIFY)" | 反向 "settings: no 核心守护 switch (WATCHDOG retired…)"、"settings: no 校验证书 switch (SUB_TLS_VERIFY retired…)" |
+| "update: no core upgrade button (the core ships with the module)" | 同意图：无核心行、只有模块的升级按钮 |
+| "hung: update check rows say they did not finish in time"、"hung: module row has its own reason" | "hung: the update check row says it did not finish in time (module only since b3)"、反向 "hung: no core row waiting (core update gone)" |
+| "update: failed core part names its host" | 反向 "update: no core part to fail (core update gone…)"（b3 删除核心单独更新） |
+| "update: module part still shown when the core part fails"、"update: core part's own error with curl's reason" | "update: module part shown although the core release fails (the check asks no core release)"；核心部分的错误随核心更新删除 |
+| "update: via-core switch shown" | 反向 "update: no via-core switch (UPDATE_VIA_CORE retired)" |
+| "access: app icons read from the APKs (appicon, no BB, no cache)"、"access: app label from the APK shown (聊天)" | 反向 "access: no icons from the APKs (a=appicon gone), placeholders only"、"access: the package name shown, no label from the APK (was 聊天)"（apk.rs 在 b3 删除）；"every row has a visible icon or the placeholder" 保留 |
+| "mode: card names Wi-Fi auto direct as the source of direct (F2-5)"、"no source note while the mode is not the automatic direct"、"no note without Wi-Fi auto direct" | "mode: the policy keeps the core direct while global is chosen (PATCH direct)"、"mode: card names the Wi-Fi policy as the source of direct (F2-5)"、"no source note once the policy no longer sends it direct"、"back to rule once the policy lets go"、"no note with the Wi-Fi policy off" |
+| "mode: card says a manual choice paused Wi-Fi auto direct" | 删除：NetProxy 没有手动标记（MIGRATION「wifidirect.rs → wifipolicy.rs」），面板切模式即改默认模式 |
+| 关于页等待 `TPROXY_PORT` | 改等 `CONTROLLER_PORT`（TPROXY_PORT 在 b3 第 4 步退役） |
+
+面板源码里随之删除的类型与函数：`ExitIp`、`CnDirectStatus`、`WifiDirectStatus`、`EbpfProbe(Item)`、`useExitIp`、`cnDirectText` / `CnDirectSection`、`LocalPlaneSection`（并入网络页「数据面」）、`clash.ts::setMode` / `getEbpf`、`access.tsx` 的图标队列。`timeoutFor` 去掉 appicon / exitip / ebpf_probe。
+
+## b3 geo：删除 geo.rs（Geo 数据库单独更新；NetProxy 没有），改 `concordd kitecn update`
+
+NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn），Country.mmdb / GeoSite.dat 随模块包更新，不单独下载。`src/geo.rs`（`concordd geo update [force]`、`?a=geo_update`、updater 的 Geo 任务、run/geo.stamp）删除；`GEO_AUTO_UPDATE`、`GEO_UPDATE_HOURS` 改为 `@retired`（迁移保留用户行、记 INFO，concordd 忽略）。立即刷新改为 `concordd kitecn update` 与面板 `?a=kitecn_update`（`kitecn::update_now`：下载 → 变化才 `service reload`；坏列表 / 下载失败保留旧文件、不写 stamp、不 reload）。面板 `api.ts` 的 `geo_update` → `kitecn_update` 由 b4 迁移。
+
+| 删除 / 改写的用例 | 去向 / 原因 |
+|---|---|
+| `tests/geo.rs` 整个文件及 `tests/geo/golden.txt`（9 次运行的转录：无数据库 / Country.mmdb 新 / 全部相同 / 未到期 / GEO_AUTO_UPDATE=0 / GeoIP.dat 新 + GeoSite.dat sha256 不符 / geoip.metadb 404 / `geo bogus` 用法 / 多余参数） | 删除：Geo 数据库下载、sha256 校验、到期判断随 geo.rs 删除。下载→校验→原子替换→reload 的同类路径由新增 `tests/kitecn.rs` 覆盖："update: OK with the number of networks"、"run/providers/kite-cn.txt written"、"file mode 644"、"kite-cn.stamp written"、"service.log names count and host"、"core reloaded"、"no scratch directory left"；"相同不重写不 reload" 对应 "same list: …"；坏数据保留旧文件对应 "bad list html/short/prefix/empty: …" 与 "404: …"；用法对应 "usage: unknown subcommand -> rc 2"、"usage: no subcommand -> rc 2" |
+| `tests/geo.rs` "automatic run: lock busy -> ERROR busy (75)" | 删除：只有 updater 的自动 Geo 运行用非等待锁（`geo update` 不带 force）；`kitecn update` 只由用户 / 面板触发，等锁（`cli_lock(.., true)`，最多 120 秒），自动刷新在 updater 进程内持锁运行，不经 CLI |
+| `tests/geo.rs` "run under the lock holder (CONCORD_LOCKED) does not wait"、"holder's lock left alone" | 迁移：`tests/kitecn.rs` 同名两条 |
+| `src/geo.rs` `update_hours_like_geo_sh` | 删除：GEO_UPDATE_HOURS 退役 |
+| `src/settings.rs` `definition_parses` 可编辑键 `GEO_UPDATE_HOURS`；`validation_messages` 中 `GEO_UPDATE_HOURS` 三条 | 键已退役；带单位整数范围的错误信息已由同用例 `EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间` 覆盖，"只能是数字" / 上限改用 `EBPF_UDP_TIMEOUT`；`retired_keys_logged_kept_and_ignored` 加 GEO_AUTO_UPDATE、GEO_UPDATE_HOURS |
+| `src/updater.rs` `plan_from_files` 的 Geo 任务断言（`(5000 + 6 * 3600, Job::Geo)` 等） | 改写：留着的 GEO_* 行不再排任何任务；kite-cn 断言不变 |
+| `tests/api.rs` `geo-update`（golden `geo-update.*`：`{"ok":true,"message":"已是最新"}`） | 改写为 `kitecn-update`（仅 daemon：r8-fix29 CGI 没有该动作；KITE_CN_URL 指向 api-curl 替身的 1000 条 cn.list → `kite-cn 网段已更新（1000 条）`，断言文件写出、下载了 KITE_CN_URL、`service reload`），新增 `kitecn-update-get`（GET → 405 use POST）与 "geo_update: gone (unknown action)"（404） |
+| `tests/api.rs` `settings-hours-big`（GEO_UPDATE_HOURS=169）、`settings-interval`（GEO_UPDATE_HOURS=5）及 golden | 删除：已无可由面板修改的整数键（schema 6 起），面板 API 的整数范围校验无入口；校验函数本身见 `src/settings.rs` `validation_messages`（EBPF_UDP_TIMEOUT） |
+| `tests/api.rs` `settings-bad-second`（第二行 GEO_UPDATE_HOURS=5） | 迁移：第二行改 `AUTO_START=2`（同样验证"后面一行不合法则一行都不写"），golden 改为 `AUTO_START 只能是 0 或 1`（与 CGI 同文） |
+| `tests/api.rs` `settings-write`（…GEO_UPDATE_HOURS=48）、`settings-crlf`（GEO_AUTO_UPDATE=0\r） | 迁移：改 `WEB_AUTO_START=0`、`AUTO_START=0\r`（CGI 也认的可编辑键），golden `changed` 相应改写；`settings.body`、`settings-after.body` 去掉 GEO_* 两键（settings-after 的 WEB_AUTO_START 为 "0"）。API_SERVER=cgi 对比步的 CGI 仍输出 GEO_* 两键，`settings` / `settings-after` 在该步会多出失败（同上节 HEALTH_* 的说明） |
+| `tests/daemon.rs` "updater: failed geo job not repeated"、"updater: geo failure logged in-process (host and curl's reason)" | 迁移到 kite-cn（daemon 设 KITE_CN_URL）："updater: kite-cn failure logged in-process (host and curl's reason)"、"updater: failed kite-cn job not repeated at once (retry delay)"，新增 "failed kite-cn download keeps the old list"、"failed kite-cn download reloads nothing" |
+| `tests/daemon.rs` "hung geo_update: 504"、"hung geo_update answered at its limit"、"timeout answer names what timed out"（更新 Geo 数据超时）、"timeout logged"（geo update force timed out） | 迁移：同样的挂死下载改走 `?a=kitecn_update`（daemon-curl 替身对 `/cn.list` 挂死），文案 `更新 kite-cn 网段超时（3 秒），已终止`、日志 `kite-cn update timed out after 3 s, killed`；"lock released"、"whole process group killed"、"next locked action runs at once" 不变 |
+| `tests/service.rs` 设 `GEO_AUTO_UPDATE=0` 一行 | 删除（键已退役） |
+| `tests/entries/golden.txt` "ui: - settings.ini: GEO_AUTO_UPDATE added"、"GEO_UPDATE_HOURS added" 与 settings.def / settings.ini 哈希 | 重录（`UPDATE_GOLDEN=1 sh tests/entries.sh`）：两键不再写入，其余转录不变 |
+| `files/settings.ini`、`tests/settings/*.out` / `*.log` | 重生成（`concordd settings ini`、逐个 `concordd settings migrate`）：不再写 GEO_* 两键；装有旧值的样本多两行 `INFO: GEO_* 已不再使用` |
+
+## b4 kite-cn：面板资源页 geo_update → kitecn_update（feat/b4-panel-kitecn；tests/panel/e2e.py、tests/panel_e2e.rs）
+
+面板资源页的「全部更新」（`?a=geo_update`，b3 geo 起 404）改为「更新国内网段」（`?a=kitecn_update`，回 `{ok,message}`，失败保留旧列表）；`api.ts` 超时表 `geo_update` 改名 `kitecn_update`（同为下载时限 180 秒）；更新页删除 `GEO_AUTO_UPDATE` / `GEO_UPDATE_HOURS` 两行（键已 `@retired`），随之删除只有它用的 `IntSetting`（schema 6 起没有可编辑整数键）。资源页脚注改为「Geo 数据随模块更新」。
+
+| 原断言（e2e.py） | 新断言 / 去向 |
+|---|---|
+| "resources: geo update (geo_update, concordd geo: newer databases)" | "resources: kite-cn update (kitecn_update: the new list's count)"（panel-curl 替身对 `/cn.list` 回 1000 条，横幅 `kite-cn 网段已更新（1000 条）`）；新增反向 "resources: no Geo database update (geo_update gone; the databases ship with the module)" |
+| "resources: core reloaded after the geo update" | "resources: core reloaded after the kite-cn update"（同样断言 `service reload`） |
+| "settings: 更新 / 自动更新 Geo 数据 (GEO_AUTO_UPDATE …)"（toggle） | 反向 "settings: no 自动更新 Geo 数据 switch (GEO_AUTO_UPDATE retired with geo.rs)" |
+| "settings: 更新 / Geo 更新间隔 (GEO_UPDATE_HOURS=48)"（text_setting） | 反向 "settings: no Geo 更新间隔 row (GEO_UPDATE_HOURS retired with geo.rs)" |
+| "settings: GET settings returns the saved values"（含 `GEO_UPDATE_HOURS == "48"`） | 同意图 "settings: GET settings returns the saved values (no retired GEO_* key)"：SUB_UA 仍断言已保存，GEO_UPDATE_HOURS 改为断言不在 `editable` 中 |
+
+`tests/panel_e2e.rs`：`run/geo.stamp`（让自动 Geo 更新不到期）改为写 `run/providers/kite-cn.txt` 与新的 `run/kite-cn.stamp`（updater 的每日刷新不到期，只有面板按钮下载），daemon 设 `KITE_CN_URL`；`common/stub.rs` panel-curl 的 Geo 分支（country-lite.mmdb / geosite.dat 及其 .sha256sum）换成 `/cn.list`，`sha256sum_stdin` 随之删除。
+
 ## core-ebpf：maintenance_test.go 未移植的一条（test/port-verify-3）
 - reF1nd/sing-box @8fcc403 `protocol/ebpf/maintenance_test.go:87` `TestTCSweepReportsIndependentMapValidity`
   **未移植**。它断言 `recordTCAssignmentSweep` 写进 TC 诊断的计数（assignment map 与 return map 的有效性分开记录）。
