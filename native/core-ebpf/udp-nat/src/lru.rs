@@ -343,6 +343,8 @@ impl<K: Copy + Eq + Hash, V: Clone> LifetimeLru<K, V> {
         n.lifetime = lifetime;
         n.expire = expire_at(lifetime, millis(now));
         self.touch(i);
+        // lru.go:754 (sing@36ef201): a successful UpdateLifetime counts as an insert
+        self.metrics.inserts += 1;
         true
     }
 
@@ -510,6 +512,22 @@ mod tests {
         assert!(c.update_lifetime(&1, |v| *v == 10, ms(50), t + ms(200), &mut r));
         assert!(r.is_empty());
         assert_eq!(c.peek_with_lifetime(&1, t + ms(200), |_| true, &mut r), Some((10, millis(t) + 250)));
+    }
+
+    /// freelru `updateLifetime` (lru.go:754, sing@36ef201): a successful update counts one insert;
+    /// a missed key or another generation counts nothing.
+    #[test]
+    fn update_lifetime_counts_an_insert() {
+        let t = Instant::now();
+        let mut c = LifetimeLru::<u32, u32>::new(4, ms(100));
+        let mut r = Vec::new();
+        c.get_and_refresh_or_add(1, t, |_| true, || Some(10), &mut r);
+        let before = c.metrics().inserts;
+        assert!(!c.update_lifetime(&2, |_| true, ms(50), t, &mut r));
+        assert!(!c.update_lifetime(&1, |v| *v == 11, ms(50), t, &mut r));
+        assert_eq!(c.metrics().inserts, before);
+        assert!(c.update_lifetime(&1, |v| *v == 10, ms(50), t, &mut r));
+        assert_eq!(c.metrics().inserts, before + 1);
     }
 
     /// freelru `findKey` (lru.go:429-451): a peek removes an unhealthy entry (U11); `Purge`

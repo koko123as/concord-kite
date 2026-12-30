@@ -284,3 +284,23 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   按容量读到同一数据报里后续的字节（容量到数据报尾，`nl_linux.go`:808-810 `rb2 := make([]byte, nr)`），只有数据报尾
   不足 4 字节才 panic（进程崩溃）。**未实现**（推断内核不发这类消息；实现需把数据报上下文带进 `parse_route_entry`，
   与 b1b 正在改的 `probe/src/netlink.rs` 同文件，留待与 N1–N3 同批）。
+
+### 推断差异复核（2026-12-30 第三轮，对照钉住版）
+
+- freelru `UpdateLifetime` 计 Inserts — **确认差异，已对齐**：sing@36ef201 `contrab/freelru/lru.go`:754 成功更新时
+  `lru.metrics.Inserts++`；Rust `udp-nat/src/lru.rs::update_lifetime` 原来不计。现成功时 `inserts += 1`，单测
+  `update_lifetime_counts_an_insert`。理由：用户定案行为一致（计数口径）。
+- udp-timeout 整数秒溢出 — **确认差异，已对齐**：reF1nd/sing-box beta.6-reF1nd.1 `option/inbound.go`:157-163
+  `time.Second * time.Duration(valueNumber)` 为 int64 乘法，溢出回绕；Rust `config/src/options.rs::UdpTimeoutCompat`
+  原用 `saturating_mul`，改 `wrapping_mul`（回绕后多为负值，随后被 inbound.rs「至少 5s」下界拒绝，与 Go 同路径）。
+  单测 `udp_timeout_seconds_wrap_like_go`。freelru `expireAt` 的毫秒加法在 Go Duration 值域内不会溢出（推断：
+  now≈1.8e12 ms + 最大 9.2e12 ms ≪ i64），Rust 的 saturating_add 只在不可达区间与 Go 不同，不改。
+- `udp_client_state.go` — **确认差异，登记待对齐（未改）**：钉住版有 `(*udpClientState).bindTCAssignment`（:297），
+  但**没有**表级 `(*udpClientTable).bindTCAssignment`（8fcc403 :319-339 的「最多两轮、会话已关重试、失败时
+  deleteIfUnownedEmpty」）和 `deleteIfUnownedEmpty`（8fcc403 :341-355）。Rust `udp-nat/src/client_state.rs`:652-690
+  按 8fcc403 移植了两者，`config/src/udp_session.rs`:148 也引用。对齐需先读钉住版 `tc_connection.go` 里调用
+  state 级 bindTCAssignment 的路径与失败清理，再删/改 Rust 表级包装及 parity 测试（client_state_parity_tests.rs:241）。
+- `udp_nat.go` `ReadPacketContext` — **确认差异，登记待对齐（未改）**：钉住版没有 `ReadPacketContext(ctx, deadline)`，
+  `waitPacket()`（:422-443）只看 `readDeadline`、`packetSignal`、`doneChan`，没有 ctx 取消和单次 deadline 参数；
+  8fcc403 的 `waitPacket(ctx, deadline)`（:427 起）有。Rust `udp-nat/src/service.rs`:815 按 8fcc403 写；对齐时去掉
+  ctx/deadline 分支并按钉住版 `ReadPacket`（:614-626：缓冲满回 `io.ErrShortBuffer`）补单测。

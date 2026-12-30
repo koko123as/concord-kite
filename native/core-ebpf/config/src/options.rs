@@ -120,7 +120,9 @@ impl<'de> Deserialize<'de> for UdpTimeoutCompat {
             Other(serde_json::Value),
         }
         match Raw::deserialize(d)? {
-            Raw::Num(n) => Ok(UdpTimeoutCompat(n.saturating_mul(1_000_000_000))),
+            // option/inbound.go:160 `time.Second * time.Duration(valueNumber)`: int64 multiplication,
+            // which wraps on overflow in Go (not saturates)
+            Raw::Num(n) => Ok(UdpTimeoutCompat(n.wrapping_mul(1_000_000_000))),
             Raw::Str(s) => parse_duration(&s).map(UdpTimeoutCompat).map_err(de::Error::custom),
             Raw::Other(v) => Err(de::Error::custom(format!("invalid udp-timeout: {v}"))),
         }
@@ -346,6 +348,19 @@ mod tests {
         assert_eq!(o.local.fake6.as_deref(), Some("fd00:c0c0::1"));
         assert_eq!(o.shared.enabled, Some(false));
         assert_eq!(o.effective_enablement(), (false, false));
+    }
+
+    // option/inbound.go:157-163 (beta.6-reF1nd.1): an integer udp-timeout is seconds multiplied as
+    // Go int64, so a value past ~292 years wraps around like Go's, it does not saturate
+    #[test]
+    fn udp_timeout_seconds_wrap_like_go() {
+        let t: UdpTimeoutCompat = serde_json::from_str("9223372037").unwrap();
+        assert_eq!(t.0, 9_223_372_037i64.wrapping_mul(1_000_000_000));
+        assert!(t.0 < 0, "wrapped to a negative duration: {}", t.0);
+        let t: UdpTimeoutCompat = serde_json::from_str("-1").unwrap();
+        assert_eq!(t.0, -1_000_000_000);
+        let t: UdpTimeoutCompat = serde_json::from_str("9223372036").unwrap();
+        assert_eq!(t.0, 9_223_372_036_000_000_000);
     }
 
     #[test]
