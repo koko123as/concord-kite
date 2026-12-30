@@ -16,13 +16,12 @@
 //! ([`is_android`]) instead of by build tag. A name of a socket_assign delivery pair
 //! (sing-ebpf `runtime.IsTCDeliveryInterface`) is never reported (`hostDefaultInterfaceName`).
 
-use crate::netlink::{attributes, request_datagrams, request_messages, NlError};
+use crate::netlink::{attributes, request_dump_datagrams, request_messages, DumpRequest, NlError};
 
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
 const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
-const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWRULE: u16 = 32;
 const RTM_GETRULE: u16 = 34;
@@ -429,104 +428,233 @@ fn dump(msg_type: u16, reply: u16, fixed: &[u8]) -> Result<Vec<Vec<u8>>, NlError
         .collect())
 }
 
-/// A dump whose `reply` messages are decoded straight out of each received datagram, so a value
-/// read past its attribute sees the datagram's following bytes as Go's does (Q-J). Framing is
-/// [`crate::netlink::parse_messages`]'s; the first decode error ends the dump with that error
-/// (route_linux.go:1071-1074 `parseErr`, rule_linux.go:215-218).
-fn dump_decoded<T>(
-    msg_type: u16,
-    reply: u16,
-    fixed: &[u8],
-    mut decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
-) -> Result<Vec<T>, NlError> {
-    let mut out = Vec::new();
-    let mut failed = None;
-    request_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], |buf| {
-        decode_datagram(buf, reply, &mut out, &mut failed, &mut decode)
-    })?;
-    match failed {
-        Some(e) => Err(e.into_nl()),
-        None => Ok(out),
-    }
+/// How sagernet/netlink @b006b90 consumes a dump's messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpCall {
+    /// `RouteListFilteredIter`: `ExecuteIter(NETLINK_ROUTE, 0, f)` (route_linux.go:1059-1080): every
+    /// message but NLMSG_DONE / NLMSG_ERROR is decoded as it arrives; the first decode error stops
+    /// the dump (`return false`, nl/nl_linux.go:598-601) and is the call's error (:1071-1074).
+    Iter,
+    /// `RuleListFiltered`: `Execute(NETLINK_ROUTE, resType)` (rule_linux.go:206-218): the messages of
+    /// type `resType` are collected over the whole dump, then decoded in order; the first decode
+    /// error is the call's error.
+    Collect(u16),
 }
 
-/// One received datagram of [`dump_decoded`]: its `reply` messages decoded in order; the first
-/// decode error is kept in `failed` and ends the dump. `Ok(true)` once the dump is over.
-fn decode_datagram<T>(
-    buf: &[u8],
-    reply: u16,
-    out: &mut Vec<T>,
-    failed: &mut Option<Malformed>,
-    decode: &mut impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
-) -> Result<bool, NlError> {
-    let (done, messages) = split_datagram(buf)?;
-    for (t, start, end) in messages {
-        if t != reply {
-            continue;
+/// One message of a datagram as `syscall.ParseNetlinkMessage` gives it: the header, and its `Data`
+/// (`len - 16` bytes from `start`, the capacity running to the datagram's end).
+#[derive(Clone, Copy, Debug)]
+struct NlMsg {
+    t: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    start: usize,
+    len: usize,
+}
+
+const NLMSG_HDRLEN: usize = 16;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_MULTI: u16 = 2;
+/// nl/nl_linux.go `NLMSGERR_ATTR_MSG`.
+const NLMSGERR_ATTR_MSG: u16 = 1;
+
+/// Go syscall/netlink_linux.go:125-146 `ParseNetlinkMessage` / `netlinkMessageHeaderAndData`:
+/// messages while at least 16 bytes are left (a shorter tail is ignored); a header length below
+/// 16, or whose 4-aligned length passes what is left, fails the whole datagram with EINVAL; the
+/// next message starts at the aligned length.
+fn parse_netlink_message(buf: &[u8]) -> Result<Vec<NlMsg>, NlError> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while buf.len() - off >= NLMSG_HDRLEN {
+        let h = &buf[off..off + NLMSG_HDRLEN];
+        let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
+        let aligned = align4(len);
+        if len < NLMSG_HDRLEN || aligned > buf.len() - off {
+            return Err(Malformed::Einval.into_nl());
         }
-        match decode(GoBytes::within(buf, start, end - start)) {
-            Ok(Some(v)) => out.push(v),
-            Ok(None) => {}
-            Err(e) => {
-                *failed = Some(e);
-                return Ok(true);
+        out.push(NlMsg {
+            t: u16::from_ne_bytes(h[4..6].try_into().unwrap()),
+            flags: u16::from_ne_bytes(h[6..8].try_into().unwrap()),
+            seq: u32::from_ne_bytes(h[8..12].try_into().unwrap()),
+            pid: u32::from_ne_bytes(h[12..16].try_into().unwrap()),
+            start: off + NLMSG_HDRLEN,
+            len: len - NLMSG_HDRLEN,
+        });
+        off += aligned;
+    }
+    Ok(out)
+}
+
+/// nl/nl_linux.go:561-593: NLMSG_DONE / NLMSG_ERROR. `errno` is `Data[0:4]` (read up to the
+/// datagram's end); 0 ends the dump (`break done`), anything else is `syscall.Errno(-errno)`,
+/// annotated with each `NLMSGERR_ATTR_MSG` after the echoed request (`flags|NLM_F_ACK_TLVS != 0`
+/// is always true, so only `len(unreadData) > 16` gates it). Where Go slices past a bound it
+/// panics: decision Q-J, the dump fails.
+fn done_or_error(buf: &[u8], m: &NlMsg) -> Result<(), NlError> {
+    let data = GoBytes::within(buf, m.start, m.len);
+    let errno = data.u32("NLMSG_DONE/NLMSG_ERROR errno").map_err(Malformed::into_nl)? as i32;
+    if errno == 0 {
+        return Ok(());
+    }
+    let code = errno.wrapping_neg();
+    let mut message = crate::go_errno::go_errno_text(code as i64);
+    let annotate = |message: &mut String| -> Result<(), Malformed> {
+        let mut unread = data.from(4, "nlmsgerr unread data")?;
+        if unread.len() > NLMSG_HDRLEN {
+            let echo = u32::from_ne_bytes(unread.bytes()[0..4].try_into().unwrap()) as usize;
+            unread = unread.from(align4(echo), "nlmsgerr echoed request")?;
+            while unread.len() >= 4 {
+                let alen = unread.u16_at(0, "nlmsgerr attribute")? as usize;
+                let atype = unread.u16_at(2, "nlmsgerr attribute")?;
+                let value = unread.slice(4, alen, "nlmsgerr attribute value")?;
+                if atype == NLMSGERR_ATTR_MSG {
+                    *message = format!("{message}: {}", String::from_utf8_lossy(value.bytes()));
+                }
+                unread = unread.from(align4(alen), "nlmsgerr next attribute")?;
             }
         }
-    }
-    Ok(done)
+        Ok(())
+    };
+    annotate(&mut message).map_err(Malformed::into_nl)?;
+    Err(NlError { errno: Some(code), message })
 }
 
-/// [`dump_decoded`] over datagrams already received (in order), for the Q-J differential test
-/// (probe/tests/goref_qj.rs): the same framing, filtering and decoding, no socket. Datagrams after
-/// the dump ended are not read.
+/// One dump in progress (`ExecuteIter`'s receive loop, nl/nl_linux.go:542-608).
+/// A received datagram and the (start, len) of each message kept from it.
+type KeptDatagram = (Vec<u8>, Vec<(usize, usize)>);
+
+struct DumpState<T, D> {
+    call: DumpCall,
+    request: Option<DumpRequest>,
+    decode: D,
+    out: Vec<T>,
+    failed: Option<Malformed>,
+    /// [`DumpCall::Collect`]: the datagrams and the (start, len) of each collected message.
+    kept: Vec<KeptDatagram>,
+}
+
+impl<T, D: FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>> DumpState<T, D> {
+    fn new(call: DumpCall, request: Option<DumpRequest>, decode: D) -> Self {
+        DumpState { call, request, decode, out: Vec::new(), failed: None, kept: Vec::new() }
+    }
+
+    /// One received datagram; `Ok(true)` once the dump is over. `from_pid` is the sender's
+    /// portid. `request` None (the differential's recorded datagrams) skips the Seq / portid checks.
+    fn datagram(&mut self, buf: &[u8], from_pid: u32) -> Result<bool, NlError> {
+        // nl/nl_linux.go:803-805
+        if buf.len() < NLMSG_HDRLEN {
+            return Err(NlError { errno: None, message: "Got short response from netlink".into() });
+        }
+        // :810-813
+        let messages = parse_netlink_message(buf)?;
+        // :548-550 (PidKernel = 0)
+        if from_pid != 0 {
+            return Err(NlError { errno: None, message: format!("Wrong sender portid {from_pid}, expected 0") });
+        }
+        let mut kept = Vec::new();
+        let mut over = false;
+        for m in &messages {
+            if let Some(r) = self.request {
+                // :552-557 (not a shared socket)
+                if m.seq != r.seq {
+                    return Err(NlError {
+                        errno: None,
+                        message: format!("Wrong Seq nr {}, expected {}", m.seq, r.seq),
+                    });
+                }
+                // :558-560
+                if m.pid != r.pid {
+                    continue;
+                }
+            }
+            if m.t == NLMSG_DONE || m.t == NLMSG_ERROR {
+                done_or_error(buf, m)?;
+                over = true;
+                break;
+            }
+            match self.call {
+                DumpCall::Iter => match (self.decode)(GoBytes::within(buf, m.start, m.len)) {
+                    Ok(Some(v)) => self.out.push(v),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.failed = Some(e);
+                        return Ok(true);
+                    }
+                },
+                // :595-597
+                DumpCall::Collect(res_type) if m.t != res_type => continue,
+                DumpCall::Collect(_) => kept.push((m.start, m.len)),
+            }
+            // :604-606
+            if m.flags & NLM_F_MULTI == 0 {
+                over = true;
+                break;
+            }
+        }
+        if !kept.is_empty() {
+            self.kept.push((buf.to_vec(), kept));
+        }
+        Ok(over)
+    }
+
+    /// The call's result once the dump is over: Iter's entries or its decode error; Collect decodes
+    /// what it kept, in order, the first error ending it (rule_linux.go:211-218).
+    fn finish(mut self) -> Result<Vec<T>, NlError> {
+        if let Some(e) = self.failed {
+            return Err(e.into_nl());
+        }
+        for (buf, messages) in &self.kept {
+            for (start, len) in messages {
+                match (self.decode)(GoBytes::within(buf, *start, *len)) {
+                    Ok(Some(v)) => self.out.push(v),
+                    Ok(None) => {}
+                    Err(e) => return Err(e.into_nl()),
+                }
+            }
+        }
+        Ok(self.out)
+    }
+}
+
+/// A dump decoded as sagernet/netlink receives it (Q-J, N5): each message is decoded straight out
+/// of its received datagram, so a value read past its attribute sees the datagram's following
+/// bytes as Go's does.
+fn dump_decoded<T>(
+    msg_type: u16,
+    call: DumpCall,
+    fixed: &[u8],
+    decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+) -> Result<Vec<T>, NlError> {
+    let mut state: Option<DumpState<T, _>> = None;
+    let mut decode = Some(decode);
+    request_dump_datagrams(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, |buf, from_pid, request| {
+        let s = state.get_or_insert_with(|| DumpState::new(call, Some(request), decode.take().unwrap()));
+        s.datagram(buf, from_pid)
+    })?;
+    match state {
+        Some(s) => s.finish(),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`dump_decoded`] over datagrams already received from the kernel (portid 0), in order, for the
+/// Q-J differential test (probe/tests/goref_qj.rs): the same framing, dispatch and decoding, no
+/// socket and no Seq / portid check. Datagrams after the dump ended are not read; running out of
+/// datagrams before the end returns what was decoded.
 pub fn decode_dump<T>(
     datagrams: &[Vec<u8>],
-    reply: u16,
-    mut decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
+    call: DumpCall,
+    decode: impl FnMut(GoBytes<'_>) -> Result<Option<T>, Malformed>,
 ) -> Result<Vec<T>, NlError> {
-    let mut out = Vec::new();
-    let mut failed = None;
+    let mut state = DumpState::new(call, None, decode);
     for buf in datagrams {
-        if decode_datagram(buf, reply, &mut out, &mut failed, &mut decode)? {
+        if state.datagram(buf, 0)? {
             break;
         }
     }
-    match failed {
-        Some(e) => Err(e.into_nl()),
-        None => Ok(out),
-    }
-}
-
-/// The (type, payload start, payload end) of each message of one dump datagram, and whether
-/// NLMSG_DONE was seen: [`crate::netlink::parse_messages`] with offsets instead of copies.
-fn split_datagram(buf: &[u8]) -> Result<(bool, Vec<(u16, usize, usize)>), NlError> {
-    const NLMSG_HDRLEN: usize = 16;
-    const NLMSG_ERROR: u16 = 2;
-    const NLMSG_DONE: u16 = 3;
-    let mut off = 0;
-    let mut done = false;
-    let mut out = Vec::new();
-    while off + NLMSG_HDRLEN <= buf.len() {
-        let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-        let t = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-        if len < NLMSG_HDRLEN || off + len > buf.len() {
-            return Err(NlError { errno: None, message: "netlink message truncated".into() });
-        }
-        let (start, end) = (off + NLMSG_HDRLEN, off + len);
-        match t {
-            NLMSG_DONE => return Ok((true, out)),
-            NLMSG_ERROR => {
-                let code = buf[start..end].get(..4).map(|b| i32::from_ne_bytes(b.try_into().unwrap())).unwrap_or(0);
-                if code != 0 {
-                    return Err(NlError { errno: Some(-code), message: crate::bpf::errno_text(-code) });
-                }
-                done = true;
-            }
-            _ => out.push((t, start, end)),
-        }
-        off += align4(len);
-    }
-    Ok((done, out))
+    state.finish()
 }
 
 /// netlink `RuleList(FAMILY_ALL)`: IPv4 rules, then IPv6.
@@ -535,7 +663,9 @@ pub fn rule_list() -> Result<Vec<RuleEntry>, NlError> {
     for family in [libc::AF_INET, libc::AF_INET6] {
         let mut fixed = [0u8; FIB_RULE_HDR_LEN];
         fixed[0] = family as u8;
-        out.extend(dump_decoded(RTM_GETRULE, RTM_NEWRULE, &fixed, |m| parse_rule_message(m).map(Some))?);
+        out.extend(dump_decoded(RTM_GETRULE, DumpCall::Collect(RTM_NEWRULE), &fixed, |m| {
+            parse_rule_message(m).map(Some)
+        })?);
     }
     Ok(out)
 }
@@ -547,7 +677,7 @@ pub fn route_list() -> Result<Vec<RouteEntry>, NlError> {
     for family in [libc::AF_INET, libc::AF_INET6] {
         let mut fixed = [0u8; RTMSG_LEN];
         fixed[0] = family as u8;
-        out.extend(dump_decoded(RTM_GETROUTE, RTM_NEWROUTE, &fixed, parse_route_message)?);
+        out.extend(dump_decoded(RTM_GETROUTE, DumpCall::Iter, &fixed, parse_route_message)?);
     }
     Ok(out)
 }
@@ -1311,5 +1441,230 @@ mod tests {
     fn live_default_interface() {
         let name = default_interface_name().unwrap();
         eprintln!("default interface: {name:?}");
+    }
+
+    // ---- N5 framing: syscall.ParseNetlinkMessage (Go syscall/netlink_linux.go, go1.26/1.27) and
+    // sagernet/netlink @b006b90 ExecuteIter (nl/nl_linux.go) as RuleList / RouteListFiltered use it ----
+    fn hdr(len: u32, t: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+        let mut b = len.to_ne_bytes().to_vec();
+        b.extend_from_slice(&t.to_ne_bytes());
+        b.extend_from_slice(&flags.to_ne_bytes());
+        b.extend_from_slice(&seq.to_ne_bytes());
+        b.extend_from_slice(&pid.to_ne_bytes());
+        b
+    }
+    fn nm(t: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let mut b = hdr(16 + payload.len() as u32, t, flags, 1, 77);
+        b.extend_from_slice(payload);
+        b.resize(align4(b.len()), 0);
+        b
+    }
+    fn done(errno: i32) -> Vec<u8> {
+        nm(NLMSG_DONE, NLM_F_MULTI, &errno.to_ne_bytes())
+    }
+    fn rule(table: u32) -> Vec<u8> {
+        nm(RTM_NEWRULE, NLM_F_MULTI, &rule_payload(table, None, false))
+    }
+    fn rules(grams: &[Vec<u8>]) -> Result<Vec<i64>, NlError> {
+        decode_dump(grams, DumpCall::Collect(RTM_NEWRULE), |m| parse_rule_message(m).map(Some))
+            .map(|v| v.into_iter().map(|r| r.table).collect())
+    }
+    fn routes(grams: &[Vec<u8>]) -> Result<Vec<u32>, NlError> {
+        decode_dump(grams, DumpCall::Iter, parse_route_message).map(|v| v.into_iter().map(|r| r.link_index).collect())
+    }
+    fn nroute(oif: u32, flags: u16) -> Vec<u8> {
+        nm(24, flags, &route_payload(254, 1, false, Some(oif), &[]))
+    }
+    fn einval() -> NlError {
+        NlError { errno: Some(libc::EINVAL), message: "invalid argument".into() }
+    }
+    fn text(m: &str) -> NlError {
+        NlError { errno: None, message: m.into() }
+    }
+
+    // nl/nl_linux.go:803-805: a datagram shorter than a header
+    #[test]
+    fn n5_short_datagram() {
+        assert_eq!(rules(&[vec![0; 15]]), Err(text("Got short response from netlink")));
+    }
+
+    // netlink_linux.go:142-144: a header length below 16 fails the datagram with EINVAL
+    #[test]
+    fn n5_header_length_below_16_is_einval() {
+        let mut g = rule(1);
+        g.extend(hdr(15, RTM_NEWRULE, NLM_F_MULTI, 1, 77));
+        assert_eq!(rules(&[g]), Err(einval()));
+    }
+
+    // netlink_linux.go:141-144: the 4-aligned length is checked against what is left, so a last
+    // message whose length is unaligned and ends exactly at the datagram's end is EINVAL (the port
+    // used to check the unaligned length); earlier messages of that datagram are dropped (:129-131)
+    #[test]
+    fn n5_unaligned_last_message_is_einval() {
+        let mut g = rule(1);
+        let mut d = hdr(19, NLMSG_DONE, NLM_F_MULTI, 1, 77);
+        d.extend_from_slice(&[0, 0, 0]);
+        g.extend(d);
+        assert_eq!(rules(&[g]), Err(einval()));
+        let mut ok = rule(1);
+        let mut d = hdr(19, NLMSG_DONE, NLM_F_MULTI, 1, 77);
+        d.extend_from_slice(&[0, 0, 0, 0]);
+        ok.extend(d);
+        assert_eq!(rules(&[ok]), Ok(vec![1]));
+    }
+
+    // netlink_linux.go:127: a tail shorter than a header is ignored
+    #[test]
+    fn n5_short_tail_is_ignored() {
+        let mut g = rule(5);
+        g.extend_from_slice(&[0xff; 15]);
+        let rest = [done(0)];
+        assert_eq!(rules(&[g, rest[0].clone()]), Ok(vec![5]));
+    }
+
+    // nl/nl_linux.go:548-550: a datagram not from the kernel (portid 0)
+    #[test]
+    fn n5_wrong_sender_portid() {
+        let mut st = DumpState::new(DumpCall::Iter, None, parse_route_message);
+        assert_eq!(st.datagram(&done(0), 9), Err(text("Wrong sender portid 9, expected 0")));
+    }
+
+    // nl/nl_linux.go:552-557: another Seq fails the call, even on NLMSG_DONE
+    #[test]
+    fn n5_wrong_seq() {
+        let mut st = DumpState::new(DumpCall::Iter, Some(DumpRequest { seq: 2, pid: 77 }), parse_route_message);
+        assert_eq!(st.datagram(&done(0), 0), Err(text("Wrong Seq nr 1, expected 2")));
+    }
+
+    // nl/nl_linux.go:558-560: a message for another portid is skipped, NLMSG_DONE included
+    #[test]
+    fn n5_other_portid_is_skipped() {
+        let mut st = DumpState::new(DumpCall::Iter, Some(DumpRequest { seq: 1, pid: 78 }), parse_route_message);
+        let mut g = nroute(3, NLM_F_MULTI);
+        g.extend(done(0));
+        assert_eq!(st.datagram(&g, 0), Ok(false));
+        assert_eq!(st.finish(), Ok(vec![]));
+        let mut st = DumpState::new(DumpCall::Iter, Some(DumpRequest { seq: 1, pid: 77 }), parse_route_message);
+        assert_eq!(st.datagram(&g, 0), Ok(true));
+        assert_eq!(st.finish().unwrap().len(), 1);
+    }
+
+    // nl/nl_linux.go:561-566: NLMSG_DONE with errno 0 ends the dump; what follows it is not read
+    #[test]
+    fn n5_done_ends_the_dump() {
+        let mut g = rule(1);
+        g.extend(done(0));
+        g.extend(rule(2));
+        assert_eq!(rules(&[g, rule(3)]), Ok(vec![1]));
+    }
+
+    // nl/nl_linux.go:561-566: an NLMSG_ERROR ack (errno 0) ends it too (the port used to keep going)
+    #[test]
+    fn n5_ack_ends_the_dump() {
+        let mut g = nroute(1, NLM_F_MULTI);
+        g.extend(nm(NLMSG_ERROR, 0, &0i32.to_ne_bytes()));
+        g.extend(nroute(2, NLM_F_MULTI));
+        assert_eq!(routes(&[g]), Ok(vec![1]));
+    }
+
+    // nl/nl_linux.go:567-568, :593: NLMSG_DONE carrying an error fails the call with
+    // syscall.Errno(-errno) (the port used to end the dump successfully); the text is Go's table
+    #[test]
+    fn n5_done_with_error() {
+        let mut g = rule(1);
+        g.extend(done(-libc::EINTR));
+        assert_eq!(rules(&[g]), Err(NlError { errno: Some(libc::EINTR), message: "interrupted system call".into() }));
+        assert_eq!(
+            rules(&[done(5)]),
+            Err(NlError { errno: Some(-5), message: "errno -5".into() }),
+            "syscall_unix.go:110-118 for a negative Errno"
+        );
+        assert_eq!(rules(&[done(i32::MIN)]).unwrap_err().message, "errno -2147483648");
+    }
+
+    // nl/nl_linux.go:563: errno is Data[0:4], read up to the datagram's end; past it Go panics
+    #[test]
+    fn n5_errno_read_past_the_message() {
+        let mut g = hdr(16, NLMSG_DONE, NLM_F_MULTI, 1, 77);
+        g.extend_from_slice(&0i32.to_ne_bytes());
+        assert_eq!(rules(&[g]), Ok(vec![]), "the bytes after an empty NLMSG_DONE read 0");
+        let g = hdr(16, NLMSG_DONE, NLM_F_MULTI, 1, 77);
+        assert!(rules(&[g]).unwrap_err().message.starts_with("malformed netlink message: "));
+    }
+
+    // nl/nl_linux.go:570: a non-zero errno with Data shorter than 4: Data[4:] panics
+    #[test]
+    fn n5_error_with_short_data_panics() {
+        let mut g = hdr(16, NLMSG_ERROR, 0, 1, 77);
+        g.extend_from_slice(&(-1i32).to_ne_bytes());
+        assert!(rules(&[g]).unwrap_err().message.starts_with("malformed netlink message: "));
+    }
+
+    // nl/nl_linux.go:571-591: past the echoed request each NLMSGERR_ATTR_MSG is appended (": msg");
+    // other attributes are skipped; 16 bytes or fewer after the errno are not read
+    #[test]
+    fn n5_error_annotation() {
+        let mut data = (-libc::EPERM).to_ne_bytes().to_vec();
+        data.extend(hdr(28, RTM_GETRULE, 0x301, 1, 77));
+        data.extend_from_slice(&[0; 12]);
+        data.extend(attr(2, &[1, 2, 3, 4]));
+        data.extend(attr(NLMSGERR_ATTR_MSG, b"bad"));
+        let g = nm(NLMSG_ERROR, 0, &data);
+        assert_eq!(
+            rules(&[g]),
+            Err(NlError { errno: Some(libc::EPERM), message: "operation not permitted: bad".into() })
+        );
+        let mut data = (-libc::EPERM).to_ne_bytes().to_vec();
+        data.extend_from_slice(&[0xff; 16]);
+        assert_eq!(rules(&[nm(NLMSG_ERROR, 0, &data)]).unwrap_err().message, "operation not permitted");
+    }
+
+    // nl/nl_linux.go:574, :579: an echoed length past the data, or an attribute length below 4, panics
+    #[test]
+    fn n5_error_annotation_panics() {
+        let mut data = (-libc::EPERM).to_ne_bytes().to_vec();
+        data.extend(hdr(64, RTM_GETRULE, 0, 1, 77));
+        data.extend_from_slice(&[0; 4]);
+        assert!(rules(&[nm(NLMSG_ERROR, 0, &data)]).unwrap_err().message.starts_with("malformed netlink message: "));
+        let mut data = (-libc::EPERM).to_ne_bytes().to_vec();
+        data.extend(hdr(16, RTM_GETRULE, 0, 1, 77));
+        data.extend_from_slice(&[2, 0, 1, 0]);
+        assert!(rules(&[nm(NLMSG_ERROR, 0, &data)]).unwrap_err().message.starts_with("malformed netlink message: "));
+    }
+
+    // nl/nl_linux.go:595-597 (rule_linux.go:206 resType RTM_NEWRULE): another type is skipped before
+    // the NLM_F_MULTI check, so a non-multi message of another type does not end the dump
+    #[test]
+    fn n5_other_types_skip_before_the_multi_check() {
+        let mut g = nm(99, 0, &[0; 4]);
+        g.extend(rule(4));
+        g.extend(done(0));
+        assert_eq!(rules(&[g]), Ok(vec![4]));
+    }
+
+    // nl/nl_linux.go:604-606: a message without NLM_F_MULTI ends the dump after it
+    #[test]
+    fn n5_non_multi_message_ends_the_dump() {
+        let mut g = nroute(1, 0);
+        g.extend(nroute(2, NLM_F_MULTI));
+        assert_eq!(routes(&[g, done(0)]), Ok(vec![1]));
+        let mut g = nm(RTM_NEWRULE, 0, &rule_payload(6, None, false));
+        g.extend(rule(7));
+        assert_eq!(rules(&[g]), Ok(vec![6]));
+    }
+
+    // route_linux.go:1059 ExecuteIter(.., 0, f): a route dump decodes every message type, and the
+    // first decode error stops it (:1071-1074, nl_linux.go:598-601) before later framing is read;
+    // rule_linux.go:206-218 Execute: the whole dump is received first, so a later framing error wins
+    // over an earlier decode error
+    #[test]
+    fn n5_iter_stops_at_a_decode_error_collect_does_not() {
+        let bad_route = nm(24, NLM_F_MULTI, &[0; 4]);
+        let mut bad_rule_payload = vec![0u8; 12];
+        bad_rule_payload.extend(raw_attr(3, FRA_TABLE, &[]));
+        let bad_rule = nm(RTM_NEWRULE, NLM_F_MULTI, &bad_rule_payload);
+        let r = routes(&[bad_route.clone(), vec![0; 15]]);
+        assert!(r.is_err() && r.unwrap_err().message != "Got short response from netlink");
+        assert_eq!(rules(&[bad_rule, vec![0; 15]]), Err(text("Got short response from netlink")));
     }
 }

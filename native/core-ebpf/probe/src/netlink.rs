@@ -193,6 +193,84 @@ pub fn request_datagrams(
     }
 }
 
+/// The request a dump's replies must answer: sagernet/netlink @b006b90 `ExecuteIter`'s `req.Seq`
+/// and the socket's own portid (`GetPid`, getsockname, nl/nl_linux.go:537-540, :841-851).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DumpRequest {
+    pub seq: u32,
+    pub pid: u32,
+}
+
+/// [`request_datagrams`] as `ExecuteIter` runs it (nl/nl_linux.go:496-610): after the send the
+/// socket's portid; each datagram comes with its sender's portid (`Recvfrom`, :790-801).
+pub fn request_dump_datagrams(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    mut take: impl FnMut(&[u8], u32, DumpRequest) -> Result<bool, NlError>,
+) -> Result<(), NlError> {
+    const SEQ: u32 = 1;
+    // SAFETY: plain socket(2); the fd is owned below.
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(NlError::errno(last_errno()));
+    }
+    // SAFETY: fd is a fresh descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let msg = build_request(msg_type, flags, SEQ, fixed, &[]);
+    // SAFETY: sockaddr_nl zeroed is the kernel as destination.
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // SAFETY: msg and addr outlive the call.
+    let sent = unsafe {
+        libc::sendto(
+            fd.as_raw_fd(),
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&addr as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(NlError::errno(last_errno()));
+    }
+    // SAFETY: local is a writable sockaddr_nl of the given length.
+    let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+    if unsafe { libc::getsockname(fd.as_raw_fd(), (&mut local as *mut libc::sockaddr_nl).cast(), &mut len) } < 0 {
+        return Err(NlError::errno(last_errno()));
+    }
+    let request = DumpRequest { seq: SEQ, pid: local.nl_pid };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        // SAFETY: from is a writable sockaddr_nl of the given length.
+        let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut from_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: buf is writable for its length.
+        let n = unsafe {
+            libc::recvfrom(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                (&mut from as *mut libc::sockaddr_nl).cast(),
+                &mut from_len,
+            )
+        };
+        if n < 0 {
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(NlError::errno(e));
+        }
+        if take(&buf[..n as usize], from.nl_pid, request)? {
+            return Ok(());
+        }
+    }
+}
+
 /// netlink `LinkList` (RTM_GETLINK dump).
 pub fn link_list() -> Result<usize, NlError> {
     let fixed = [0u8; IFINFOMSG_LEN];
