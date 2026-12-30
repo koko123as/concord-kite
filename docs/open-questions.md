@@ -321,6 +321,13 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   分两次 dump，内核不会回 MPLS 路由，推断不可达）；消息分帧仍用 `parse_messages` 的未对齐检查（Go `ParseNetlinkMessage` 按对齐长度
   判越界，最后一条消息长度未对齐时 Go 报 EINVAL），与 b1b 的 N1–N3 同口径另做。
   单测：`probe/src/default_iface.rs` `qj_*` 共 26 个（每个注上游行号）。
+  9. **差分（第七轮 verify-3）**：`probe/tests/goref_qj.rs` 把随机 rule/route dump（各种属性类型、长短/未对齐长度、multipath、
+     metrics、克隆路由、截断 rtmsg）同时喂给仓库外的 Go 驱动（sagernet/netlink b006b90 真 `RuleList(FAMILY_ALL)` /
+     `RouteListFiltered(FAMILY_ALL, {Table}, RT_FILTER_TABLE)`，只替换 socket 收发）与 `decode_dump`（`rule_list`/`route_list`
+     的同一套分帧与解码）。找到并修正一处（确认）：`RTAX_CC_ALGO`（16）的值 Go 用 `nl.BytesToString` 截到第一个 NUL
+     （route_linux.go:1291-1292、nl/nl_linux.go:870-873），值里没有 NUL（含空值）时 Go panic → 按本决定整表失败；原单测把空值当
+     「可以」是错的，已改。修后 5 个种子各 20000 个 dump 0 差异。差分不覆盖上面「未移植」三项（生成器只出 AF_INET/AF_INET6 路由、
+     不出未移植的 ENCAP 类型（`CK_QJ_ENCAP=1` 可打开）、分帧全部规整）。
 
 ### 推断差异复核（2026-12-30 第三轮，对照钉住版）
 
