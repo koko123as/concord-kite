@@ -755,3 +755,25 @@ tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
 2. ICMP 开关：Go 用 backend 单一 `ICMPEchoReplyEnabled()`，开着时程序 FD 缺失会让内核报错；Rust 按 `RolePrograms.local_icmp/shared_icmp`
    是否为 `Some` 逐角色跳过，T5 单测用了「local 有、shared 无」这一 Go 达不到的组合。须保证 `RolePrograms` 由同一开关构造（两者同为 Some 或同为 None）。
 未跑测试（wip，b1b 自测）；零 Go 检查待正式送审时做。part 2（Close）见 §55。
+
+## 58. docs/ebpf-config.md 与代码 / 钉住版一致性抽查（integrate/ebpf@5d7dab3，只读）— 三处文档过时，代码无问题
+
+抽查方法：取 §2–§4 全部带反引号的报错文本在 `native/` 的 .rs 中检索，并对照 e04d310 protocol/ebpf/*.go。
+- 一致（确认）：§2 `ebpf listener must be named kite-ebpf`、`only one ebpf listener is allowed`、`ebpf listener does not take listen/port`、
+  `unknown field <名> in ebpf listener`；§3 的 bypass-mark 三条、bypass-port 端口 0 / invalid range 三条 / 容量文本、uid range 五条、
+  `invalid <字段> prefix`、`parse fakeip-icmp: unknown fakeip-icmp:`、`unknown eBPF dns_mode`、MAC 48 位、shared.interface 三条、
+  android 两条、`local.fake6` 两条、`eBPF UDP timeout must be at least 5s`；§4 第 10、11、13 步文本均在 config/ext 代码中（确认）。
+须改文档（确认，读源码）：
+1. **文首基线过时**：仍写 sing-box `8fcc403` / sing-ebpf `c897f17c110c`；钉住版是 e04d310 / 57b271b / sing-tun 6aa3075 / sing 12cf03d /
+   netlink b006b90（docs/port-baseline-diff.md:3-6 已记）。docs/integration-ext-plan.md:5 同。建议文首改为钉住版并指向 port-baseline-diff.md。
+2. **§8 预匹配**：写「`pre_match.go` 全部函数与上游单测照搬到 core-ebpf」；e04d310 没有 pre_match.go，N4 已整体退役
+   （MIGRATION.md:448-460）。§8/Q2 应改为「钉住版无预匹配，规则不进内核」，§9 表格「预匹配对 concord 恒为空前缀」同改。（已在队列 N4f。）
+3. **§7 rule-set 更新**：「先订阅再读快照、最多 4 轮合并、指纹变化才升版本、TC → cgroup → packet_rewrite、`eBPF policy left inconsistent on: …`」
+   是 8fcc403 的 1121 行 inbound_policy.go。e04d310（370 行）是：回调只 `generation++`、置 dirty、非阻塞唤醒 worker（:179-193）；
+   worker 依次刷新 local、shared（:147-161），失败置 needsRetry、限流告警 `refresh <scope>: <e>` 并通知 TC 接口更新；
+   后端顺序 local = TC → cgroup，shared = TC → packet_rewrite（:49-69）；不一致报错 `<scope>.bypass_rule_set left inconsistent on: <后端>: <e>`（:320），
+   启动时空集告警 `<scope>.bypass_rule_set: no destination IP CIDR rules found in rule-set: <名>`（:248）。
+   代码 ruleset.rs:160-180、:661、:773 已按钉住版（scope 名保持上游 snake_case，`rule-set`→`rule-provider`），文档应随 N1c+B3 改写。
+小不一致（推断，需定）：§3 写「报错文本字段名写成 kebab-case」，而 rule-set 的运行期告警 / 错误保留上游 `local.bypass_rule_set`（snake_case）。
+建议在 §3 注明「运行期 rule-set 告警的 scope 名照上游 snake_case」，或代码改 kebab——按定案 1（照 NetProxy，即上游原文）倾向前者。
+另提醒（推断）：§10「不 pin 到 bpffs」与队列 B2d「bpffs pin_dir 选址 / 残留 pin 清理」相冲，57b271b runtime/*.go 未见 pin 用法（grep PinPath/pinDir 无结果）；B2d 动手前应先定。
