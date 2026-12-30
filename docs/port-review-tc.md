@@ -27,7 +27,7 @@ Go 参照（只读，仓库外）：reF1nd/sing-ebpf @ c897f17c110c `internal/co
   proptest 生成初始 ActionPolicy、enable_local/shared、ICMP echo-reply 开关、四个容量（多为默认，偶尔 1-3）、
   随机初始 flags，然后 1-5 次更新，每次可注入：某一前向 CIDR map 写失败（可选“此后所有写失败”以触发回滚失败）、
   控制写失败、LPM 拒绝。Go 侧是 sing-ebpf 真实 `(*TCBackend).UpdatePolicy` + `CompileActionPolicy`，经上游测试同款
-  `policyMapOps` 注入点驱动（`native/core-ebpf/goref/tcpolicy/zz_goref_driver_test.go`，build.sh 复制到外部检出的副本中
+  `policyMapOps` 注入点驱动（`tcpolicy/zz_goref_driver_test.go`（Go 参照驱动在仓库外维护，仓库不含 Go 代码），build.sh 复制到外部检出的副本中
   `go test -c` 成二进制）。编译期拒绝（echo reply 需 intercept、selected port drop 需 intercept 且非 after-selectors、
   local 源选择器 / shared UID 不支持）两侧也逐例比对一致。
 - 运行：同 port-review-udp-nat.md，`CK_GOREF_BIN=<输出> cargo test -p core-ebpf-tc --lib goref`。

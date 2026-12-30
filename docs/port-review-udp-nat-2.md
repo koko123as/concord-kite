@@ -67,8 +67,8 @@ BS4 按源地址首见顺序分组、新源复用保留的组槽（128-142）；
 
 ## 差分测试（proptest，Go 驱动只作测试参照，沿用 2cadd53 的放置和做法）
 
-驱动在 `native/core-ebpf/goref/`，由 `goref/build.sh` 从仓库外的检出复制 Go 源码、只做下表所列替换后编译；Rust 侧在 `udp-nat/tests/`。
-未设 `CK_GOREF_BIN` 时跳过，`CK_GOREF_REQUIRED=1`（CI 的 core-ebpf-difftest 草稿作业，已加入这三套）下缺驱动即失败。
+驱动（Go 参照驱动在仓库外维护，仓库不含 Go 代码），由其 `build.sh` 从仓库外的检出复制 Go 源码、只做下表所列替换后编译；Rust 侧在 `udp-nat/tests/`。
+未设 `CK_GOREF_BIN` 时跳过，`CK_GOREF_REQUIRED=1` 下缺驱动即失败（CI 已不跑差分，仅本地仓库外运行）。
 
 | 测试 | Go 驱动 | 对 Go 源码的唯一改动 | 每步比对 | 例数与结果（本地 2026-12-30） |
 |---|---|---|---|---|
@@ -78,7 +78,7 @@ BS4 按源地址首见顺序分组、新源复用保留的组槽（128-142）；
 
 为消除 Go 自身的不确定性，两边测试框架做了同样的约束：deadline pool 每次 acquire 前各推进 1ns（DP-T）；client state 不记录回复路由借自哪条原始路由（C10），退休清单两边排序后比较、并按 id 顺序释放（Go 为 map 顺序）。
 
-运行：`CK_GOREF_DIR=<含 sing-box@8fcc403 与 sing-ebpf@c897f17 的外部目录> CK_GOREF_BIN=<输出> native/core-ebpf/goref/build.sh`，然后
+运行：`CK_GOREF_DIR=<含 sing-box@8fcc403 与 sing-ebpf@c897f17 的外部目录> CK_GOREF_BIN=<输出> <仓库外驱动目录>/build.sh`，然后
 `CK_GOREF_BIN=<输出> cargo test -p core-ebpf-udp-nat --test goref_deadline_pool --test goref_client_state --test goref_batch_scratch`。
 
 ## 实现改动（git diff 自查）

@@ -48,14 +48,14 @@ reF1nd/sing @ b6594e4a6a59（`contrab/freelru/lru.go`），reF1nd/sing-ebpf @ c8
 ## 差分测试
 
 - `native/core-ebpf/udp-nat/tests/goref_lru.rs`：proptest 生成 get/update/peek/remove/purge/close/时间推进序列，
-  同时喂 Rust `LifetimeLru` 与 freelru（Go 驱动 `native/core-ebpf/goref/lru/main.go`，`goref/build.sh` 从外部
+  同时喂 Rust `LifetimeLru` 与 freelru（Go 驱动 `lru/main.go`（Go 参照驱动在仓库外维护，仓库不含 Go 代码），其 `build.sh` 从外部
   sing-box 检出解析 reF1nd/sing 并只把 freelru 的时钟换成假时钟），逐步比对返回值、被逐出条目、Len、Evictions。
   512 例。修复前 U1 由 Go 驱动单独复现；修复后 512 例全部一致（本地 2026-12-30）。
-- 运行：`CK_GOREF_DIR=<外部检出> CK_GOREF_BIN=<输出> native/core-ebpf/goref/build.sh`，然后
+- 运行：`CK_GOREF_DIR=<外部检出> CK_GOREF_BIN=<输出> <仓库外驱动目录>/build.sh`，然后
   `CK_GOREF_BIN=<输出> cargo test -p core-ebpf-udp-nat --test goref_lru`。未设 `CK_GOREF_BIN` 时跳过；
-  `CK_GOREF_REQUIRED=1`（CI difftest 作业）下缺驱动直接失败。
+  `CK_GOREF_REQUIRED=1` 下缺驱动直接失败（CI 已不跑差分，仅本地仓库外运行）。
 
 ## 待确认
 
 1. U6/U7/U8 是否要逐字对齐 Go（毫秒时钟、空转缺陷、buf.Buffer 头与池档位）。当前保持 Rust 行为。
-2. Go 驱动源码（`native/core-ebpf/goref/`，仅测试参照、不进任何产物）放在仓库内是否接受；否则需另找仓库外存放处供 CI 拉取。
+2. Go 驱动源码：已决定不放仓库内（2026-12-30 用户指示「仓库里不要有 Go 代码出现」）。Go 参照驱动在仓库外维护，仓库不含 Go 代码；差分在本地仓库外运行，CI 不再跑。

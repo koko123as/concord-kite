@@ -6,8 +6,9 @@
 //! emptiness (reuse never leaks a previous batch), and the listener's family split must match.
 //! Capacities are not compared (Go append growth vs Vec, port-review-udp-nat-2.md BS7).
 //!
-//! The Go side is a test-only driver (`goref/batchscratch/`, built by `goref/build.sh`); without
-//! `CK_GOREF_BIN` the test skips, `CK_GOREF_REQUIRED=1` makes a missing driver a failure.
+//! The Go side is a test-only driver (`batchscratch/`, maintained outside this repository; the
+//! repository contains no Go code); without `CK_GOREF_BIN` the test skips, `CK_GOREF_REQUIRED=1`
+//! makes a missing driver a failure.
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};

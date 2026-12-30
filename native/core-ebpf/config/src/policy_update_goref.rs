@@ -1,8 +1,9 @@
-//! Differential test: [`PolicyUpdater`] (with [`PolicyInputs::build_candidate_policy`], as
-//! ext's `SpecCandidates` drives it) against the real reF1nd/sing-box @ 8fcc403 `*Inbound` policy
-//! half (`protocol/ebpf/inbound_policy.go` + `action_policy.go`), driven by the test-only Go
-//! driver `native/core-ebpf/goref/policyupdate/zz_goref_policy_update_test.go` (built outside the
-//! module by `goref/build-policy-update.sh`; its header lists what is the driver's own).
+//! Differential test: [`PolicyUpdater`] (with [`PolicyInputs::build_candidate_policy`], as ext's
+//! `SpecCandidates` drives it) against the real reF1nd/sing-box @ 8fcc403 `*Inbound` policy half
+//! (`protocol/ebpf/inbound_policy.go` + `action_policy.go`), driven by the test-only Go driver
+//! `policyupdate/zz_goref_policy_update_test.go` (Go reference drivers are maintained outside this
+//! repository; the repository contains no Go code; built by their `build-policy-update.sh`; its
+//! header lists what is the driver's own).
 //!
 //! Two properties:
 //! - `reconcile_state_machine_matches_go`: a random configuration (which scopes are enabled, their

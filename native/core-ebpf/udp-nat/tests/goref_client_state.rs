@@ -15,9 +15,10 @@
 //! walks a map, udp_client_state.go:494; the fake backend logs only the new route) and the order
 //! of a retirement's cleanup lists (sorted on both sides; Go map order, :447/:452).
 //!
-//! The Go side is a test-only driver (`goref/clientstate/`, built by `goref/build.sh` from an
-//! external sing-box checkout; Go never enters the module). Without `CK_GOREF_BIN` the test
-//! skips; `CK_GOREF_REQUIRED=1` (the CI difftest job) turns a missing driver into a failure.
+//! The Go side is a test-only driver (`clientstate/`, Go reference drivers are maintained outside
+//! this repository and built from an external sing-box checkout; the repository contains no Go
+//! code). Without `CK_GOREF_BIN` the test skips; `CK_GOREF_REQUIRED=1` turns a missing driver into
+//! a failure.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};

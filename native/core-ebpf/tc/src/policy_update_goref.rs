@@ -1,12 +1,12 @@
 //! Differential test: [`update_tc_policy`] (with `core_ebpf_config::policy::compile_action_policy`)
-//! against the real sing-ebpf @ c897f17c110c `(*TCBackend).UpdatePolicy` and
-//! `CompileActionPolicy`, driven through its `policyMapOps` seam by the test-only Go driver
-//! `native/core-ebpf/goref/tcpolicy/zz_goref_driver_test.go` (built outside the module by
-//! `goref/build.sh`). proptest generates a load-time policy and scope, then a run of updates with
-//! injected faults (a failing forward CIDR map write, optionally breaking every later write so the
-//! rollback fails too; a failing control write; an LPM refusal). After each update both sides
-//! must agree on the outcome class, whether the backend is still usable, the control flags and
-//! `enabled`, and the contents of all sixteen policy maps.
+//! against the real sing-ebpf @ c897f17c110c `(*TCBackend).UpdatePolicy` and `CompileActionPolicy`,
+//! driven through its `policyMapOps` seam by the test-only Go driver
+//! `tcpolicy/zz_goref_driver_test.go` (Go reference drivers are maintained outside this repository;
+//! the repository contains no Go code; built by their `build.sh`). proptest generates a load-time
+//! policy and scope, then a run of updates with injected faults (a failing forward CIDR map write,
+//! optionally breaking every later write so the rollback fails too; a failing control write; an LPM
+//! refusal). After each update both sides must agree on the outcome class, whether the backend is
+//! still usable, the control flags and `enabled`, and the contents of all sixteen policy maps.
 //!
 //! The in-memory store rules are the driver's (see its header); port and MAC maps here replace
 //! their contents wholesale because the Rust port of `replacePortPolicyMap` /

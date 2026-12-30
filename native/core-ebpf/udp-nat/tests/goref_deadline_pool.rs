@@ -9,9 +9,10 @@
 //! so no two uses share a `lastUsed`: on a tie Go's eviction picks by heap/shard order and the
 //! Rust port by hash order (port-review-udp-nat-2.md DP-T, not compared).
 //!
-//! The Go side is a test-only driver (`goref/deadlinepool/main.go`, built by `goref/build.sh`
-//! from an external sing-ebpf checkout; Go never enters the module). Without `CK_GOREF_BIN` the
-//! test skips; `CK_GOREF_REQUIRED=1` (the CI difftest job) turns a missing driver into a failure.
+//! The Go side is a test-only driver (`deadlinepool/main.go`, Go reference drivers are maintained
+//! outside this repository and built from an external sing-ebpf checkout; the repository contains
+//! no Go code). Without `CK_GOREF_BIN` the test skips; `CK_GOREF_REQUIRED=1` turns a missing driver
+//! into a failure.
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};

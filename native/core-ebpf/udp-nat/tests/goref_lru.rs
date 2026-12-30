@@ -3,9 +3,10 @@
 //! `SetOnEvict`). Random operation sequences (proptest) go to both; every call's result, the
 //! entries it evicted, `Len()` and `Metrics().Evictions` must match.
 //!
-//! The Go side is a test-only driver (`goref/lru/main.go`, built by `goref/build.sh` from an
-//! external sing-box checkout; Go never enters the module). Without `CK_GOREF_BIN` the test
-//! skips; `CK_GOREF_REQUIRED=1` (the CI difftest job) turns a missing driver into a failure.
+//! The Go side is a test-only driver (`lru/main.go`, Go reference drivers are maintained outside
+//! this repository and built from an external sing-box checkout; the repository contains no Go
+//! code). Without `CK_GOREF_BIN` the test skips; `CK_GOREF_REQUIRED=1` turns a missing driver into
+//! a failure.
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
