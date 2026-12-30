@@ -245,7 +245,11 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   （NetProxy `src/packaging/android/customize.sh`:97-111 `stop_proxy_if_running` 调 `$LIVE_DIR/bin/netproxyd stop`，
   :113-121 再按原状态恢复），清理由旧程序自己的停止路径完成。**未实现**（推断：需改 `customize.sh` 调 r9 的
   `concordd service stop` 并核实 r9 的停止路径会跑 `rules.rs::aux_down`，且与现有「接管运行中核心」的升级流程冲突），
-  现有 Shell 清理块保留到实现为止。
+  现有 Shell 清理块保留到实现为止。**已实现（wip 分支，待重录 golden）**：核实 r9-fix3（确认）——
+  `concordd service stop` → `ebpf down` → `Eb::down` → `aux_down(true)`（删 CONCORD_EB_* 与 v6fwd 记录）。customize.sh
+  删 iptables 块，改为 BOOTMODE=true 且 `/data/adb/concord/bin/concordd` 可执行时先 `pidof` 记核心是否在跑，再调旧版
+  `service stop`（结果忽略，同 :110）；`concordd install` 之后核心原先在跑就 `service start`（同 :113-121 恢复）。
+  与旧流程「升级时接管运行中的核心」的差异：现在核心会被停一次再由新版启动（推断：与 NetProxy 热更新一致）。
 - Q-B（核心 IPv6 推导）— 决定：保持现状。NetProxy 没有独立的「核心 IPv6」开关，eBPF 入站 `local.ipv6`/`shared.ipv6`
   默认开（diagnostic.go:54-59），核心 DNS/出站随配置（推断）；现状与之等价。不改代码。
 - Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—

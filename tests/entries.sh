@@ -243,16 +243,15 @@ done
 
 # the entries are thin: only the installer's conventions and one concordd call each
 code() { grep -v '^[[:space:]]*#' "$REPO/$1" | grep -v '^[[:space:]]*$'; }
-# customize.sh keeps one block besides that (user decision Q9, 2026-12-30; MIGRATION.md "安装脚本"):
-# on an upgrade while the system runs, r9's CONCORD_EB_* iptables rules are deleted once. It may
-# only list (-S) and delete (-D / -F / -X); it never adds a rule (no data plane in the entries).
-r9() { code customize.sh | awk '/^if \[ "\$BOOTMODE" = true \]; then$/ { b = 1 } b { print } b && /^fi$/ { b = 0 }'; }
-thin() { code customize.sh | awk '/^if \[ "\$BOOTMODE" = true \]; then$/ { b = 1 } !b { print } b && /^fi$/ { b = 0 }'; }
+# customize.sh keeps one block besides that (Q-A, 2026-12-30, as NetProxy customize.sh:97-121): on
+# an upgrade while the system runs, the installed version stops itself with its own program
+# (`service stop`; r9's removes its CONCORD_EB_* iptables rules), and a core that was running is
+# started again afterwards. The installer itself runs no iptables (no data plane in the entries).
+qa() { code customize.sh | awk '/^was_running=false$/ { b = 1 } b { print } b && /^fi$/ { b = 0 } /was_running" != true/ { print }'; }
+thin() { code customize.sh | awk '/^was_running=false$/ { b = 1 } !b && !/was_running" != true/ { print } b && /^fi$/ { b = 0 }'; }
 [ "$(thin | wc -l)" -le 4 ] && thin | grep -q 'concordd" install' && ok "customize.sh: arch check, set_perm, concordd install, abort when it failed" || bad "customize.sh is not thin: $(thin)"
-if [ -n "$(r9)" ]; then
-  r9 | grep -q 'CONCORD_EB_' && ! r9 | grep -Eq '(ipt|tables) -w (-t [^ ]+ )?-[AIN] |-j (TPROXY|MARK|ACCEPT|DROP|RETURN)' && ! r9 | grep -q concordd \
-    && ok "customize.sh: the r9 clean-up only lists and deletes CONCORD_EB_* rules" || bad "customize.sh r9 clean-up adds or does more than deleting: $(r9)"
-fi
+qa | grep -q '/data/adb/concord/bin/concordd service stop' && qa | grep -q '/data/adb/concord/bin/concordd service start' && ! qa | grep -Eq 'iptables|ip6tables' \
+  && ok "customize.sh: the old version stops itself (service stop), a running core is started again; no iptables" || bad "customize.sh stop/restore block: $(qa)"
 for e in service.sh action.sh uninstall.sh; do
   [ "$(code $e | wc -l)" -eq 1 ] && code $e | grep -q '/data/adb/concord/bin/concordd ' && ok "$e: one line, calls concordd" || bad "$e is not one concordd line: $(code $e)"
 done
