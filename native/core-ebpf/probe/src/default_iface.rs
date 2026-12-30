@@ -218,13 +218,172 @@ fn via_decode(v: GoBytes<'_>) -> Result<(), Malformed> {
     }
 }
 
-/// `encapType.Value[0:2]` when both `RTA_ENCAP` and `RTA_ENCAP_TYPE` are non-empty
-/// (route_linux.go:1212-1213, :1293-1294). The MPLS/SEG6/SEG6_LOCAL/BPF decoders that follow are
-/// not ported (docs/open-questions.md Q-J).
-fn encap_type(encap: Option<GoBytes<'_>>, encap_type: Option<GoBytes<'_>>) -> Result<(), Malformed> {
-    if let (Some(e), Some(t)) = (encap, encap_type) {
-        if !e.is_empty() && !t.is_empty() {
-            t.u16_at(0, "RTA_ENCAP_TYPE value")?;
+/// nl/syscall.go:60-67 `LWTUNNEL_ENCAP_*`, :53-55 `MPLS_IPTUNNEL_DST`; nl/seg6_linux.go:47-49
+/// `SEG6_IPTUNNEL_SRH`; nl/seg6local_linux.go:5-12 `SEG6_LOCAL_*`; nl/lwt_linux.go:4-24 `LWT_BPF_*`.
+const LWTUNNEL_ENCAP_MPLS: u16 = 1;
+const LWTUNNEL_ENCAP_SEG6: u16 = 5;
+const LWTUNNEL_ENCAP_BPF: u16 = 6;
+const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 7;
+const MPLS_IPTUNNEL_DST: u16 = 1;
+const SEG6_IPTUNNEL_SRH: u16 = 1;
+const SEG6_LOCAL_ACTION: u16 = 1;
+const SEG6_LOCAL_SRH: u16 = 2;
+const SEG6_LOCAL_TABLE: u16 = 3;
+const SEG6_LOCAL_NH4: u16 = 4;
+const SEG6_LOCAL_NH6: u16 = 5;
+const SEG6_LOCAL_IIF: u16 = 6;
+const SEG6_LOCAL_OIF: u16 = 7;
+const LWT_BPF_MAX: u16 = 4;
+const LWT_BPF_PROG_FD: u16 = 1;
+const LWT_BPF_PROG_NAME: u16 = 2;
+
+/// `native.Uint16(b)`: encoding/binary bounds-checks `b[1]` against the length.
+fn len_u16(b: GoBytes<'_>, what: &'static str) -> Result<u16, Malformed> {
+    if b.len() < 2 {
+        return Err(Malformed::GoPanic(what));
+    }
+    Ok(u16::from_ne_bytes([b.bytes()[0], b.bytes()[1]]))
+}
+
+/// When both `RTA_ENCAP` and `RTA_ENCAP_TYPE` are non-empty, `encapType.Value[0:2]` picks the
+/// decoder (route_linux.go:1300-1324); a next hop decodes only MPLS (:1212-1221). Other types are
+/// not decoded. Only the outcome is kept (the lookup reads no encap field).
+fn decode_encap(encap: Option<GoBytes<'_>>, encap_type: Option<GoBytes<'_>>, next_hop: bool) -> Result<(), Malformed> {
+    let (Some(e), Some(t)) = (encap, encap_type) else {
+        return Ok(());
+    };
+    if e.is_empty() || t.is_empty() {
+        return Ok(());
+    }
+    match t.u16_at(0, "RTA_ENCAP_TYPE value")? {
+        LWTUNNEL_ENCAP_MPLS => mpls_encap_decode(e),
+        LWTUNNEL_ENCAP_SEG6 if !next_hop => seg6_encap_decode(e),
+        LWTUNNEL_ENCAP_SEG6_LOCAL if !next_hop => seg6_local_encap_decode(e),
+        LWTUNNEL_ENCAP_BPF if !next_hop => bpf_encap_decode(e),
+        _ => Ok(()),
+    }
+}
+
+/// The header both `MPLSEncap.Decode` (route_linux.go:133-145) and `SEG6Encap.Decode` (:203-216)
+/// read: under 4 bytes or a length past them is "lack of bytes"; `buf = buf[:l]`, then
+/// `native.Uint16(buf[2:])` panics for `l < 4`. Returns the type and `buf[:l]`.
+fn lwt_encap_header(buf: GoBytes<'_>) -> Result<(u16, GoBytes<'_>), Malformed> {
+    if buf.len() < 4 {
+        return Err(Malformed::Text("lack of bytes".into()));
+    }
+    let l = len_u16(buf, "encap length")? as usize;
+    if buf.len() < l {
+        return Err(Malformed::Text("lack of bytes".into()));
+    }
+    let buf = buf.slice(0, l, "encap length")?;
+    let typ = len_u16(buf.from(2, "encap shorter than its type")?, "encap shorter than its type")?;
+    Ok((typ, buf))
+}
+
+/// route_linux.go:133-148 `(*MPLSEncap).Decode`; `nl.DecodeMPLSStack` (nl/mpls_linux.go:22-37)
+/// cannot fail or panic.
+fn mpls_encap_decode(buf: GoBytes<'_>) -> Result<(), Malformed> {
+    let (typ, buf) = lwt_encap_header(buf)?;
+    if typ != MPLS_IPTUNNEL_DST {
+        return Err(Malformed::Text(format!("unknown MPLS Encap Type: {typ}")));
+    }
+    buf.from(4, "MPLS encap labels")?;
+    Ok(())
+}
+
+/// route_linux.go:203-223 `(*SEG6Encap).Decode` and `nl.DecodeSEG6Encap` (nl/seg6_linux.go:78-100):
+/// the 12-byte mode + SRH header (shorter panics: `Uint32(buf)`, `buf[4..9]`, `buf[12:]`), then
+/// whole 16-byte segments.
+fn seg6_encap_decode(buf: GoBytes<'_>) -> Result<(), Malformed> {
+    let (typ, buf) = lwt_encap_header(buf)?;
+    if typ != SEG6_IPTUNNEL_SRH {
+        return Err(Malformed::Text(format!("unknown SEG6 Type: {typ}")));
+    }
+    let sub = buf.from(4, "SEG6 encap")?;
+    if sub.len() < 12 {
+        return Err(Malformed::GoPanic("SEG6 encap shorter than its header"));
+    }
+    let rest = sub.len() - 12;
+    if rest % 16 != 0 {
+        return Err(Malformed::Text(format!("DecodeSEG6Encap: error parsing Segment List (buf len: {rest})")));
+    }
+    Ok(())
+}
+
+/// nl/seg6_linux.go:102-123 `DecodeSEG6Srh`: an 8-byte header (shorter panics), whole 16-byte
+/// segments, else its error.
+fn seg6_srh_decode(buf: GoBytes<'_>) -> Result<Option<Malformed>, Malformed> {
+    if buf.len() < 8 {
+        return Err(Malformed::GoPanic("SEG6 SRH shorter than its header"));
+    }
+    let rest = buf.len() - 8;
+    if rest % 16 != 0 {
+        return Ok(Some(Malformed::Text(format!("DecodeSEG6Srh: error parsing Segment List (buf len: {rest})"))));
+    }
+    Ok(None)
+}
+
+/// route_linux.go:281-312 `(*SEG6LocalEncap).Decode`: `ParseRouteAttr`'s error; fixed-size values
+/// read as `Value[0:n]` (up to the datagram's end); the SRH result is kept in `err`, the last SRH
+/// attribute's result is the one returned.
+fn seg6_local_encap_decode(buf: GoBytes<'_>) -> Result<(), Malformed> {
+    let mut err = None;
+    for (t, v) in parse_route_attr(buf)? {
+        match t {
+            SEG6_LOCAL_ACTION | SEG6_LOCAL_TABLE | SEG6_LOCAL_IIF | SEG6_LOCAL_OIF => {
+                v.u32("SEG6_LOCAL u32")?;
+            }
+            SEG6_LOCAL_SRH => err = seg6_srh_decode(v)?,
+            SEG6_LOCAL_NH4 => {
+                v.slice(0, 4, "SEG6_LOCAL_NH4")?;
+            }
+            SEG6_LOCAL_NH6 => {
+                v.slice(0, 16, "SEG6_LOCAL_NH6")?;
+            }
+            _ => {}
+        }
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// route_linux.go:484-524 `(*BpfEncap).Decode`.
+fn bpf_encap_decode(buf: GoBytes<'_>) -> Result<(), Malformed> {
+    if buf.len() < 4 {
+        return Err(Malformed::Text("lwt bpf decode: lack of bytes".into()));
+    }
+    let attrs = parse_route_attr(buf).map_err(|e| match e {
+        Malformed::Einval => Malformed::Text("lwt bpf decode: failed parsing attribute. err: invalid argument".into()),
+        other => other,
+    })?;
+    for (t, v) in attrs {
+        // :494-497 LWT_BPF_UNSPEC
+        if t < 1 {
+            continue;
+        }
+        if t > LWT_BPF_MAX {
+            return Err(Malformed::Text(format!("lwt bpf decode: received unknown attribute type: {t}")));
+        }
+        // :502-503 LWT_BPF_MAX_HEADROOM (256) is past LWT_BPF_MAX: never reached
+        let inner = parse_route_attr(v).map_err(|e| match e {
+            Malformed::Einval => Malformed::Text("lwt bpf decode: failed parsing route attribute".into()),
+            other => other,
+        })?;
+        for (pt, pv) in inner {
+            match pt {
+                // `native.Uint32(parsedAttr.Value)`: bounds-checked against the length
+                LWT_BPF_PROG_FD if pv.len() < 4 => return Err(Malformed::GoPanic("LWT_BPF_PROG_FD shorter than 4")),
+                LWT_BPF_PROG_FD | LWT_BPF_PROG_NAME => {}
+                _ => {
+                    return Err(Malformed::Text(format!(
+                        "lwt bpf decode: received unknown attribute: type: {pt}, len: {}",
+                        pv.len() + 4
+                    )))
+                }
+            }
+        }
+        // :520 `e.progs[attr.Attr.Type]` on `[LWT_BPF_MAX]bpfObj`: index 4 is out of range
+        if t == LWT_BPF_MAX {
+            return Err(Malformed::GoPanic("BpfEncap progs index LWT_BPF_MAX"));
         }
     }
     Ok(())
@@ -257,7 +416,7 @@ fn parse_multipath(family: u8, value: GoBytes<'_>, out: &mut Vec<(u32, u8)>) -> 
                 _ => {}
             }
         }
-        encap_type(encap, etype)?;
+        decode_encap(encap, etype, true)?;
         out.push((ifindex, flags));
         // :1224 `value[Len:]`: the next hop follows at the unaligned length
         rest = rest.from(len, "rtnexthop")?;
@@ -344,7 +503,7 @@ pub fn parse_route_message(m: GoBytes<'_>) -> Result<Option<RouteEntry>, Malform
             _ => {}
         }
     }
-    encap_type(encap, etype)?;
+    decode_encap(encap, etype, false)?;
     Ok(Some(route))
 }
 
@@ -1120,7 +1279,8 @@ mod tests {
         let mut q = rtmsg(0);
         q.extend(raw_attr(5, RTA_ENCAP_TYPE, &[1, 0, 0, 0]));
         q.extend(attr(RTA_ENCAP, &[1, 2, 3, 4]));
-        assert!(qroute(&q).unwrap().is_some());
+        // type 1 = MPLS (N5): its length 0x0201 passes the 4 bytes (route_linux.go:137-140)
+        assert_eq!(qroute(&q), Err(Malformed::Text("lack of bytes".into())));
     }
 
     fn qrule(payload: &[u8]) -> Result<RuleEntry, Malformed> {
@@ -1666,5 +1826,164 @@ mod tests {
         let r = routes(&[bad_route.clone(), vec![0; 15]]);
         assert!(r.is_err() && r.unwrap_err().message != "Got short response from netlink");
         assert_eq!(rules(&[bad_rule, vec![0; 15]]), Err(text("Got short response from netlink")));
+    }
+
+    // ---- N5 RTA_ENCAP decoders, sagernet/netlink @b006b90 route_linux.go ----
+    fn encap_route(etype: u16, encap: &[u8]) -> Vec<u8> {
+        let mut p = rtmsg(0);
+        p.extend(attr(RTA_ENCAP_TYPE, &etype.to_ne_bytes()));
+        let mut a = raw_attr(4 + encap.len() as u16, RTA_ENCAP, encap);
+        a.resize(align4(a.len()), 0);
+        p.extend(a);
+        p
+    }
+    fn qencap(etype: u16, encap: &[u8]) -> Result<(), Malformed> {
+        qroute(&encap_route(etype, encap)).map(|_| ())
+    }
+    fn lwt(len: u16, t: u16, rest: &[u8]) -> Vec<u8> {
+        raw_attr(len, t, rest)
+    }
+    fn txt(m: &str) -> Result<(), Malformed> {
+        Err(Malformed::Text(m.into()))
+    }
+    fn panics(r: Result<(), Malformed>) -> bool {
+        matches!(r, Err(Malformed::GoPanic(_)))
+    }
+
+    // route_linux.go:1300-1324: only MPLS/SEG6/SEG6_LOCAL/BPF are decoded; an empty RTA_ENCAP is not
+    #[test]
+    fn n5_encap_other_types_and_empty_are_not_decoded() {
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &[]), Ok(()));
+        assert_eq!(qencap(2, &[0xff]), Ok(()), "LWTUNNEL_ENCAP_IP");
+        assert_eq!(qencap(0, &[0xff]), Ok(()));
+    }
+
+    // route_linux.go:133-148 (*MPLSEncap).Decode
+    #[test]
+    fn n5_encap_mpls() {
+        let label = (100u32 << 12 | 1 << 8).to_be_bytes();
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(8, MPLS_IPTUNNEL_DST, &label)), Ok(()));
+        // :134-136 under 4 bytes, :137-140 a length past them
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &[8, 0, 1]), txt("lack of bytes"));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(12, MPLS_IPTUNNEL_DST, &label)), txt("lack of bytes"));
+        // :141-142 `buf[:l]` then `Uint16(buf[2:])` with l < 4 panics
+        assert!(panics(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(3, MPLS_IPTUNNEL_DST, &label))));
+        assert!(panics(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(1, MPLS_IPTUNNEL_DST, &label))));
+        // :143-145
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(8, 2, &label)), txt("unknown MPLS Encap Type: 2"));
+        // nl/mpls_linux.go:22-37: an odd label stack is no error
+        assert_eq!(qencap(LWTUNNEL_ENCAP_MPLS, &lwt(7, MPLS_IPTUNNEL_DST, &[1, 2, 3, 0])), Ok(()));
+    }
+
+    // route_linux.go:203-223 (*SEG6Encap).Decode, nl/seg6_linux.go:78-100 DecodeSEG6Encap
+    #[test]
+    fn n5_encap_seg6() {
+        let hdr12 = [0u8; 12];
+        let mut one = hdr12.to_vec();
+        one.extend_from_slice(&[0xfd; 16]);
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6, &lwt(32, SEG6_IPTUNNEL_SRH, &one)), Ok(()));
+        let mut odd = hdr12.to_vec();
+        odd.extend_from_slice(&[0; 8]);
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_SEG6, &lwt(24, SEG6_IPTUNNEL_SRH, &odd)),
+            txt("DecodeSEG6Encap: error parsing Segment List (buf len: 8)")
+        );
+        // a mode + SRH header shorter than 12 panics (Uint32(buf), buf[4..9], buf[12:])
+        assert!(panics(qencap(LWTUNNEL_ENCAP_SEG6, &lwt(15, SEG6_IPTUNNEL_SRH, &one))));
+        assert!(panics(qencap(LWTUNNEL_ENCAP_SEG6, &lwt(6, SEG6_IPTUNNEL_SRH, &one))));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6, &lwt(32, 2, &one)), txt("unknown SEG6 Type: 2"));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6, &[1, 2]), txt("lack of bytes"));
+    }
+
+    // route_linux.go:281-312 (*SEG6LocalEncap).Decode, nl/seg6_linux.go:102-123 DecodeSEG6Srh
+    #[test]
+    fn n5_encap_seg6_local() {
+        let mut srh_ok = vec![0u8; 8];
+        srh_ok.extend_from_slice(&[0xfd; 16]);
+        let mut e = attr(SEG6_LOCAL_ACTION, &1u32.to_ne_bytes());
+        e.extend(attr(SEG6_LOCAL_SRH, &srh_ok));
+        e.extend(attr(SEG6_LOCAL_TABLE, &254u32.to_ne_bytes()));
+        e.extend(attr(SEG6_LOCAL_NH4, &[10, 0, 0, 1]));
+        e.extend(attr(SEG6_LOCAL_NH6, &[0; 16]));
+        e.extend(attr(SEG6_LOCAL_IIF, &1u32.to_ne_bytes()));
+        e.extend(attr(SEG6_LOCAL_OIF, &2u32.to_ne_bytes()));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &e), Ok(()));
+        // the SRH error is kept and returned at the end; a later good SRH clears it
+        let bad = attr(SEG6_LOCAL_SRH, &[0; 13]);
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &bad),
+            txt("DecodeSEG6Srh: error parsing Segment List (buf len: 5)")
+        );
+        let mut later = bad.clone();
+        later.extend(attr(SEG6_LOCAL_SRH, &srh_ok));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &later), Ok(()));
+        // an SRH shorter than 8 panics
+        assert!(panics(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &attr(SEG6_LOCAL_SRH, &[0; 6]))));
+        // ParseRouteAttr's EINVAL
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &raw_attr(3, SEG6_LOCAL_ACTION, &[0])), Err(Malformed::Einval));
+        // Value[0:16] reads up to the datagram's end, past it panics
+        assert!(panics(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &attr(SEG6_LOCAL_NH6, &[0; 4]))));
+        let mut nh6 = attr(SEG6_LOCAL_NH6, &[0; 4]);
+        nh6.extend(attr(9, &[0; 12]));
+        assert_eq!(qencap(LWTUNNEL_ENCAP_SEG6_LOCAL, &nh6), Ok(()));
+    }
+
+    // route_linux.go:484-524 (*BpfEncap).Decode
+    #[test]
+    fn n5_encap_bpf() {
+        let fd = attr(LWT_BPF_PROG_FD, &3u32.to_ne_bytes());
+        let name = attr(LWT_BPF_PROG_NAME, b"prog");
+        let mut progs = fd.clone();
+        progs.extend(name.clone());
+        let mut e = attr(0, &[]);
+        for t in 1..=3u16 {
+            e.extend(attr(t, &progs));
+        }
+        assert_eq!(qencap(LWTUNNEL_ENCAP_BPF, &e), Ok(()), "LWT_BPF_UNSPEC skipped, IN/OUT/XMIT kept");
+        assert_eq!(qencap(LWTUNNEL_ENCAP_BPF, &[1, 2, 3]), txt("lwt bpf decode: lack of bytes"));
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_BPF, &raw_attr(3, 1, &[0])),
+            txt("lwt bpf decode: failed parsing attribute. err: invalid argument")
+        );
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_BPF, &attr(5, &progs)),
+            txt("lwt bpf decode: received unknown attribute type: 5")
+        );
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_BPF, &attr(0x8001, &progs)),
+            txt("lwt bpf decode: received unknown attribute type: 32769"),
+            "the type is not masked"
+        );
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_BPF, &attr(1, &raw_attr(3, 1, &[0]))),
+            txt("lwt bpf decode: failed parsing route attribute")
+        );
+        assert_eq!(
+            qencap(LWTUNNEL_ENCAP_BPF, &attr(1, &attr(3, &[0; 4]))),
+            txt("lwt bpf decode: received unknown attribute: type: 3, len: 8")
+        );
+        // native.Uint32(parsedAttr.Value) checks the length
+        assert!(panics(qencap(LWTUNNEL_ENCAP_BPF, &attr(1, &attr(LWT_BPF_PROG_FD, &[0, 0])))));
+        // :520 e.progs[4] on [LWT_BPF_MAX]bpfObj
+        assert!(panics(qencap(LWTUNNEL_ENCAP_BPF, &attr(4, &name))));
+    }
+
+    // route_linux.go:1212-1221: a next hop decodes only an MPLS encap
+    #[test]
+    fn n5_encap_next_hop_mpls_only() {
+        let hop = |etype: u16, encap: &[u8]| {
+            let mut nested = attr(RTA_ENCAP_TYPE, &etype.to_ne_bytes());
+            nested.extend(attr(RTA_ENCAP, encap));
+            let mut h = ((RTNH_LEN + nested.len()) as u16).to_ne_bytes().to_vec();
+            h.extend_from_slice(&[0, 0]);
+            h.extend_from_slice(&5u32.to_ne_bytes());
+            h.extend(nested);
+            let mut p = rtmsg(0);
+            p.extend(attr(RTA_MULTIPATH, &h));
+            qroute(&p).map(|r| r.map(|r| r.multipath))
+        };
+        assert_eq!(hop(LWTUNNEL_ENCAP_SEG6, &[0xff; 4]), Ok(Some(vec![(5, 0)])));
+        assert_eq!(hop(LWTUNNEL_ENCAP_BPF, &[1, 2, 3]), Ok(Some(vec![(5, 0)])));
+        assert_eq!(hop(LWTUNNEL_ENCAP_MPLS, &[0xff; 4]), Err(Malformed::Text("lack of bytes".into())));
     }
 }
