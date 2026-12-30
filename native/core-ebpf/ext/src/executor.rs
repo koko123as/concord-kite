@@ -18,7 +18,6 @@ use core_ebpf_config::inbound::InboundSpec;
 use core_ebpf_config::kernel_probe as probe_cfg;
 use core_ebpf_config::policy::CidrDecision;
 use core_ebpf_config::policy_update::{CandidateBuilder, PolicyUpdater, PreparedPolicyPlan, RuleSetSource};
-use core_ebpf_config::pre_match::PacketPolicy;
 use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
 use core_ebpf_runtime_core::kernel::{ProbeLevel, ProbeReport, ProbeStatus};
@@ -107,7 +106,6 @@ impl CandidateBuilder for SpecCandidates {
     ) -> Result<CompiledPolicyCandidate, PolicyError> {
         self.0
             .build_candidate_policy(
-                PacketPolicy::default(),
                 local_dynamic,
                 shared_dynamic,
                 local_has_rule_sets,
@@ -157,10 +155,6 @@ pub fn start_config(spec: &InboundSpec, deps: &ListenerDeps) -> StartConfig {
         cgroup_path: spec.data_planes.cgroup_path.clone(),
         policy: RtPolicy {
             // concord's pre-match is always empty (docs/ebpf-config.md, settled).
-            pre_match_destinations: 0,
-            pre_match_sources: 0,
-            pre_match_ports: 0,
-            pre_match_source_mac: 0,
             local_bypass_exclude: spec.local_bypass_exclude.len(),
             shared_bypass_exclude: spec.shared_bypass_exclude.len(),
             local_bypass_private: policy.bypass_private_address,
@@ -208,7 +202,6 @@ pub fn policy_inputs(spec: &InboundSpec, local_policy: &LocalUidPolicy) -> Polic
         fakeip_v4: spec.fakeip_v4,
         fakeip_v6: spec.fakeip_v6,
         fakeip_icmp_reply: spec.fakeip_icmp_reply,
-        pre_match: PacketPolicy::default(),
         local_has_rule_sets: !spec.local_bypass_rule_set.is_empty(),
         shared_has_rule_sets: !spec.shared_bypass_rule_set.is_empty(),
     }

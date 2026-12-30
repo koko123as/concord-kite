@@ -444,3 +444,20 @@ NetProxy dfa0788 `host/ebpf.go` 没有「核心缺 `tools ebpf status` 子命令
 | `ebpfdiag::tests::ebpf_diag_raw_invalid_report_carries_the_output` | host/ebpf.go:28-41 | 改为 `ebpf_diag_invalid_report_carries_content`（raw 与非 raw 都带 content） |
 
 新增 host/ebpf_test.go TestProbeEBPFReport 十例（`probe_report_*`）与 `probe_errors_scope_and_missing_core`、`api::tests::ebpf_diag_answers`。
+
+## core-ebpf-config：B4 pre_match 退役（feat/netproxy-b4）
+
+钉住版 e04d310 没有 `protocol/ebpf/pre_match.go` / `pre_match_test.go`（8fcc403 有，git diff --stat 删 184 + 213 行），
+`action_policy.go` 也去掉了预匹配（`compileCurrentPreMatch`、`supportsSharedSourceMACPolicy`、
+`fakeIPForceInterceptRequiredFor` 的 preMatch 项）；`lifecycle_start.go:564-587` `needsLPMPolicy` 不看 preMatch。concord 的
+预匹配恒为空（docs/ebpf-config.md Q1），可观察行为不变。`config/src/pre_match.rs` 整体删除，对应用例：
+
+| 删除 | 原依据 | 说明 |
+|---|---|---|
+| `pre_match::tests::test_static_packet_bypass` / `_barrier` / `_rule_set` / `_port_order` / `_drop_boundaries` / `_capacity_keeps_whole_rules` | 8fcc403 pre_match_test.go | 钉住版无此文件与被测函数 |
+| `pre_match::tests::disabled_rules_are_skipped_and_private_expands`、`concord_pre_match_is_empty` | kite 自有（compilePacketPolicy） | 被测函数随文件退役 |
+| `action_policy::tests::test_static_packet_bypass_needs_lpm` | 8fcc403 pre_match_test.go::TestStaticPacketBypass | 钉住 needsLPMPolicy / fakeIPForceInterceptRequired 无 preMatch 项；由 `b4_needs_lpm_policy_clauses`、`b4_fake_ip_force_intercept_required_terms` 覆盖钉住行为 |
+| runtime-core `start/tests.rs` `needs_lpm_policy_reserves_for_rule_sets_and_scopes_by_plane` 中 `pre_match_sources` 两条断言 | 8fcc403 lifecycle_start.go needsLPMPolicy | `StartConfig.policy.pre_match_*` 四个字段删除；其余断言保留 |
+
+`EBPF_PRIVATE_DESTINATION_PREFIXES` 移到 `action_policy.rs`（钉住 action_policy.go:99-116）。`build_candidate_policy`（旧
+PolicyUpdater 候选与 fingerprint）去掉 pre-match 参数，其余保留到 N1c/B3 随 PolicyUpdater 退役。

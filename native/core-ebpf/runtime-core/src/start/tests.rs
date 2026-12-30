@@ -255,9 +255,6 @@ fn needs_lpm_policy_skips_redundant_fake_ip_force_intercept() {
 fn needs_lpm_policy_reserves_for_rule_sets_and_scopes_by_plane() {
     let mut c = cfg(LocalDataPlane::Off, SharedDataPlane::PacketRewrite);
     c.policy.local_bypass_private = true;
-    c.policy.pre_match_sources = 1;
-    assert!(needs_lpm_policy(&c), "shared pre-match sources need LPM");
-    c.policy.pre_match_sources = 0;
     assert!(!needs_lpm_policy(&c), "local bypass-private is ignored without a local plane");
     c.policy.shared_bypass_rule_sets = true;
     assert!(needs_lpm_policy(&c), "an empty rule-set snapshot still reserves LPM");
