@@ -822,3 +822,30 @@ tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
 3. update_host_addresses 无 backend 时 Rust 仍记录 host（Go 会 nil 解引用 panic），已有注释，可接受。
 4. TestTCInterfaceLockSlotsArePerIndex 归 B2c-3（接口锁），正式送审时须有对应单测。
 测试未复跑（wip，正式送审时跑 ckbuild）。
+
+## 60. N5f 审查（feat/n5f-netlink-timeout@6bcc823）— 代码可保留；超时的上游依据说错，须改注释并登记决定后入待合
+
+对照 sagernet/netlink b006b90 nl/nl_linux.go:36-44、:482-610、:633-653、:779-829，link_linux.go:1621-1675、:1723-1756、:2096-2108。
+一致（确认，逐行）：
+- `execGetLink`：Execute(NETLINK_ROUTE, 0) 不滤类型（:595 `resType != 0 &&`）；ENODEV → `Link not found`；0 条 `Link not found`、
+  1 条解析、多条 `More than one link found`（errno 无）。`exec_get_link` 与单测 `n5f_link_by_name_exec_get_link`、`n5f_collect_zero_keeps_every_type` 覆盖。
+- LinkByName：EINVAL → 置 lookupByDump 并改走 dump；dump 未找到 `Link <name> not found`（:1621-1633）；LinkByIndex 无回退。LinkList 走 Execute(RTM_NEWLINK)。
+- NLMSG_ERROR 的 extack：Go 只有在 `EnableErrorMessageReporting`（默认 false，:43）时才设 ExtAck，Rust 不设，二者得到的都是裸 errno（推断，等价）；
+  非 UTF-8 决定（U+FFFD，NUL 保留）已写「决定 + NetProxy + 理由」并有单测 `n5f_extack_non_utf8`（确认）。
+- `NlError::errno` 文本改 Go `Errno.Error()`：与 NetProxy 展示的上游文本一致（确认）。
+- 测试（review 复跑，ckbuild 1，确认）：maps+probe 7+94 passed、probe `--ignored n5f_` 1 passed（本机内核）、core-ebpf-tc 276 passed；
+  rustfmt --check 通过；零 Go；diff 无本机路径；未删测试（唯一删除的 `fn errno` 是改为 `pub(crate)`）。
+须改（确认源码事实，运行行为推断）：
+1. **Go 的接收超时实际不生效**。getNetlinkSocket 先 `unix.SetNonblock(fd, true)` 再 `os.NewFile`（:633-653），文件进 netpoller；
+   `Receive` 用 `rawConn.Read`，`Recvfrom` 返回 EWOULDBLOCK 即交给 poller 等可读，且全程未设 read deadline（:779-800）。
+   SO_RCVTIMEO 只对阻塞式 recv 有效，所以 Go 的 ExecuteIter 在内核不回时是**无限等待**，并不会 60 秒后报 EAGAIN；
+   `SetReceiveTimeout` 的注释（:825-829）描述的是意图而非这条路径的效果。发送同理：非阻塞 Sendto 满则立即 EAGAIN。
+   因此提交说明「a stalled receive fails with EAGAIN … as Go's does」、`receive()` 文档注释、单测 `n5f_receive_times_out_with_eagain`
+   引的 :543-546/:790-801 都不成立。
+2. 按定案 1 需写明决定。建议（推断）：**保留 60 秒 SO_SNDTIMEO/SO_RCVTIMEO 作为有意偏离**——理由：Rust 侧是同步阻塞 fd，没有 netpoller，
+   照搬「无限等待」会让 reconcile / 默认接口监视线程永久卡住；NetProxy 只是原样运行上游，无可参照的超时配置（推断）。
+   把单测改名/改注释为偏离测试（例如 `n5f_receive_timeout_is_a_port_decision`），文首或 MIGRATION 偏离表登记一行。
+次要（推断，可接受，无需改）：Go 的 LinkByName/LinkByIndex 带 NLM_F_ACK 与 IFLA_EXT_MASK=RTEXT_FILTER_VF，Rust 未带（:419 已注释，回复首条无 NLM_F_MULTI 时
+两边都在首条后停止）；Go 先 Bind 再 GetPid，Rust 靠首次 send 隐式绑定后 getsockname，portid 校验等价；qdisc_kinds/route_get/tc.rs 仍走旧 request_messages
+（已有 60s 超时），留作 N5 后续。
+结论：**代码通过；须完成第 1、2 条（只改注释/提交说明/测试名与偏离登记，不必再审代码），改后可直接移「待合」**。
