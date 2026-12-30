@@ -309,3 +309,20 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   `explainBPFPermissionError` 留给调用方，已在模块文档写明。
 - 清单外改动：无（只新增 load.rs、load_tests.rs，lib.rs 加 mod）。本地 @d11e2ef：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 251/0（2 ignored）、
   goref_prepare_tc 1/0、goref_rtnl 1/0（确认）；fmt 干净；无 Go 文件（确认）。
+
+## 24. feat/netproxy-align@b021b19（Q-H 重送，§2 退回项）— 退回（超时答复两处 + 缺核心文案一处）
+对照 NetProxy-Project/NetProxy dfa0788 `src/netproxyd/internal/host/ebpf.go`:11-57、`host/ebpf_test.go`:33-204、`inbound/diagnostic.go`:28-31、:107-129、
+`httpapi/response.go`:20-50、`contract/result.go`:38-44、manager `InboundViewModel.kt`:256-260（raw.githubusercontent 取文件，仓库外）。
+- 已对齐（确认）：status_failed（范围无效，文案 `eBPF 检查范围无效: <x>`，无 data，500——response.go 默认分支）；status_invalid（message=解析错误；
+  content：raw→stdout，否则命令失败 `eBPF 诊断命令未能完成…\n<err>`，否则 `无法读取 eBPF 诊断报告…`，:29-41）；unsupported（probeErr≠nil 或 result≠preflight_passed，
+  message `eBPF 能力检查未通过`，data 同通过答复，:43-55）；二者 422（response.go:42-43）；RunProbe 错误 `exit status N[: <trim stderr>]`（:122-127）；
+  mode = trim+lower，"" → configured（diagnostic.go:28-31）；面板失败时 content 非空白就显示、否则抛错（与 Kotlin `isNotBlank` 等价）。
+  TestProbeEBPFReport :48-57 十例逐条、:157-174 范围/缺核心部分已移植并注明行号；`not_implemented` 退役已登记 MIGRATION.md。
+- 答复形状：concordd 用自有的 `{ok:false, code, error, …data 平铺}`，NetProxy 是 contract.Result；面板只走 concordd 协议，推断可接受，不要求改。
+- **要改 1（确认）**：超时 `DiagError::Aborted` 的 code 已写成 `api.timeout`，但 api.rs 走 500 分支；NetProxy 同一 code 是 504 Gateway Timeout（response.go:34-35），
+  且 contract.Failure 对 DeadlineExceeded 给的 message 是 `操作超时`（result.go:40-41）。改为 504 + `操作超时`（CLI 的 stderr 文案可保留现有中文说明），加一条 api 测试。
+- **要改 2（推断，Go os/exec 行为）**：核心文件不存在时 Rust content 是 `…\n找不到核心 <路径>`（自拟）。NetProxy 对一个非空但不存在的路径，
+  `exec.CommandContext(..).Output()` 返回 `fork/exec <路径>: no such file or directory`，stderr 为空不再拼接（diagnostic.go:119-127）；
+  「sing-box 路径为空」只对应空路径，concordd 无此情况。改为 Go 的文本，并改 `probe_errors_scope_and_missing_core` 断言；open-questions.md 的决定行同步。
+- 本地 @b021b19（native/concordd）：`cargo +stable fmt --check` 干净；`cargo +stable test --release -j1 --bins` 123/0（确认）；clippy、`--tests --no-run`、panel tsc 未复跑（送审报过）。
+  无 Go 文件（确认）。
