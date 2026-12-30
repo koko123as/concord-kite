@@ -10,9 +10,9 @@
 //! `current_netns_cookie`).
 
 use core_ebpf_abi::tc::{TcBypassPolicy, TcControl};
-use core_ebpf_abi::{MAX_BYPASS_MARKS, MarkMatch as AbiMarkMatch};
-use core_ebpf_config::policy::{CompiledPolicy, MarkMatch, normalize_library_bypass_marks};
-use core_ebpf_config::tc_flags::{TcPathConfig, tc_control_flags};
+use core_ebpf_abi::{MarkMatch as AbiMarkMatch, MAX_BYPASS_MARKS};
+use core_ebpf_config::policy::{normalize_library_bypass_marks, CompiledPolicy, MarkMatch};
+use core_ebpf_config::tc_flags::{tc_control_flags, TcPathConfig};
 use core_ebpf_probe::kernel_compat::scope;
 
 use crate::{LpmCheck, TcError, TcErrorKind};

@@ -15,7 +15,7 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -613,7 +613,11 @@ impl DefaultInterfaceMonitor {
     /// monitor_shared.go:71-79 `delayCheckUpdate`: (re)arms the one-second check, closed or not.
     pub fn delay_check_update(&self) {
         self.lock().check_at = Some(Instant::now() + DEFAULT_CHECK_DELAY);
-        let previous = std::mem::replace(&mut *self.armed.lock().unwrap_or_else(|e| e.into_inner()), self.me.upgrade());
+        // Only a running timer thread ever releases `armed`, so a monitor that was never started
+        // (no thread: the check is run by its owner) must not hold itself (review §8).
+        let hold =
+            if self.timer.lock().unwrap_or_else(|e| e.into_inner()).is_some() { self.me.upgrade() } else { None };
+        let previous = std::mem::replace(&mut *self.armed.lock().unwrap_or_else(|e| e.into_inner()), hold);
         drop(previous);
         self.kick_timer();
     }

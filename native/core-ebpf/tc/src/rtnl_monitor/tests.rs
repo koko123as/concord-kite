@@ -24,6 +24,7 @@
 //! | 13c | after close a failing check still re-arms every second until one succeeds | monitor_shared.go:81-103, 105-110 (@302c492) | `default_monitor_close_keeps_retrying` |
 //! | 13d | close before start (no element) unregisters nothing; closing twice is harmless and returns nothing | monitor_shared.go:105-110 (@302c492) | `default_monitor_close_without_start` |
 //! | 13e | delayCheckUpdate has no closed check: called after close it arms the check | monitor_shared.go:71-79 (@302c492) | `default_monitor_close_keeps_delay_check` |
+//! | 13g | a monitor that was never started (no timer thread) does not hold itself when a check is armed, so it is freed when its owner drops it | monitor_shared.go:75 (@302c492; review §8) | `default_monitor_unstarted_is_not_self_held` |
 //! | 13f | an armed check keeps the monitor alive (AfterFunc holds it) and runs after the owner drops it; an idle monitor is freed | monitor_shared.go:75 (@302c492) | `default_monitor_armed_check_outlives_owner` |
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
 //! | 14b | Android joins only the bind groups: no RTNLGRP_TC membership (sing-tun @302c492; the TC membership is @561a769:89-95 only) | monitor_linux.go:73-88 | `android_subscription_has_no_tc_group` |
@@ -546,6 +547,20 @@ fn default_monitor_armed_check_outlives_owner() {
     let weak = Arc::downgrade(&idle);
     drop(idle);
     assert!(weak.upgrade().is_none(), "an idle monitor is not held by its timer thread");
+}
+
+/// monitor_shared.go:75 (@302c492): what holds the monitor is the AfterFunc closure; with no
+/// timer thread (never started, the owner runs `post_check_update` itself) nothing will run the
+/// armed check, so arming must not make the monitor hold itself (review §8).
+#[test]
+fn default_monitor_unstarted_is_not_self_held() {
+    let (m, _, logs) = scripted(vec![Err("EINTR")]);
+    m.post_check_update();
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: EINTR".to_string()]);
+    assert!(m.pending_check().is_some(), "the failed check is still armed");
+    let weak = Arc::downgrade(&m);
+    drop(m);
+    assert!(weak.upgrade().is_none(), "freed with its owner");
 }
 
 #[test]
