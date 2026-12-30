@@ -1,0 +1,383 @@
+//! The TC assignment janitor: bounded sweeps of the assignment / return maps with pressure
+//! hysteresis and release-driven rescheduling.
+//!
+//! sing-box `protocol/ebpf/tc_maintenance.go::{maintainTCAssignments, scheduleTCReturnRelease,
+//! runTCAssignmentJanitor, sweepTCAssignmentMaintenance, tcReturnReleaseInterval,
+//! requestTCAssignmentMaintenance}`. The schedule, hysteresis and event text are
+//! `core-ebpf-config::maintenance`; the sweep itself (`TCBackend.SweepFlows`) is behind
+//! [`TcFlowSweeper`] until the backend's map scan lands (b.1). [`JanitorHandle`] is the goroutine:
+//! a thread woken by activity, by its armed deadline or by the watchdog tick.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use core_ebpf_config::events::EventLevel;
+use core_ebpf_config::maintenance::{
+    pressure_transition_event, tc_assignment_maintenance_schedule, tc_map_pressure_cleared_event,
+    tc_map_pressure_event, tc_pressure_usage, update_tc_assignment_pressure, MaintenanceJob, MapUsage,
+    DATA_PLANE_MAINTENANCE_SCHEDULE, TC_ASSIGNMENT_MAINTENANCE_BUDGET, TC_ASSIGNMENT_NORMAL_MAX_IDLE,
+    TC_ASSIGNMENT_PRESSURE_MAX_IDLE, TC_RETURN_RELEASE_BUSY_DENOMINATOR, TC_RETURN_RELEASE_BUSY_INTERVAL,
+    TC_RETURN_RELEASE_MIN_INTERVAL,
+};
+
+use crate::TcError;
+
+/// sing-ebpf `TCFlowSweepResult`, the fields the janitor reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcFlowSweep {
+    pub complete: bool,
+    pub usage_known: bool,
+    pub usage: MapUsage,
+    pub return_usage_known: bool,
+    pub return_usage: MapUsage,
+    pub released_pending: u32,
+    pub released_due: Duration,
+    pub return_scanned: u32,
+    pub return_removed: u32,
+}
+
+/// The backend side of a sweep.
+pub trait TcFlowSweeper {
+    /// `backend == nil || backend.IsClosed()`
+    fn closed(&self) -> bool;
+    /// `TCBackend.SweepFlows(maxIdle, budget)`
+    fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> Result<TcFlowSweep, TcError>;
+}
+
+/// What a sweep reports to the inbound (log lines and counters, ext's `events`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JanitorEvent {
+    /// `tc_map_pressure` (Warn) / `tc_map_pressure_cleared` (Info)
+    Pressure(EventLevel, String),
+    /// `interfaceWarnings.reconcile.warn("sweep TC eBPF assignments: ", err)`
+    SweepFailed(String),
+    /// recordTCAssignmentSweep
+    Swept(TcFlowSweep),
+}
+
+/// tcReturnReleaseInterval
+pub fn tc_return_release_interval(pending: u32, capacity: u32) -> Duration {
+    if capacity != 0 && pending >= capacity / TC_RETURN_RELEASE_BUSY_DENOMINATOR {
+        TC_RETURN_RELEASE_BUSY_INTERVAL
+    } else {
+        TC_RETURN_RELEASE_MIN_INTERVAL
+    }
+}
+
+/// The janitor's state: the maintenance job and the pressure hysteresis the inbound keeps.
+#[derive(Debug, Clone)]
+pub struct TcAssignmentJanitor {
+    job: MaintenanceJob,
+    pressure: bool,
+    pressure_rounds: u32,
+}
+
+impl Default for TcAssignmentJanitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TcAssignmentJanitor {
+    pub fn new() -> Self {
+        Self { job: MaintenanceJob::new(tc_assignment_maintenance_schedule()), pressure: false, pressure_rounds: 0 }
+    }
+
+    pub fn pressure(&self) -> bool {
+        self.pressure
+    }
+
+    pub fn job(&self) -> &MaintenanceJob {
+        &self.job
+    }
+
+    pub fn acknowledge(&mut self) {
+        self.job.acknowledge();
+    }
+
+    pub fn stop(&mut self) {
+        self.job.stop();
+    }
+
+    /// sweepTCAssignmentMaintenance: `(complete, release_due, failed)`.
+    pub fn sweep(
+        &mut self,
+        sweeper: &mut dyn TcFlowSweeper,
+        events: &mut dyn FnMut(JanitorEvent),
+    ) -> (bool, Duration, bool) {
+        if sweeper.closed() {
+            return (true, Duration::ZERO, false);
+        }
+        let max_idle = if self.pressure { TC_ASSIGNMENT_PRESSURE_MAX_IDLE } else { TC_ASSIGNMENT_NORMAL_MAX_IDLE };
+        let result = match sweeper.sweep_flows(max_idle, TC_ASSIGNMENT_MAINTENANCE_BUDGET) {
+            Ok(r) => r,
+            Err(e) => {
+                // upstream records the (zero) result before the error check
+                events(JanitorEvent::Swept(TcFlowSweep::default()));
+                events(JanitorEvent::SweepFailed(format!("sweep TC eBPF assignments: {e}")));
+                return (true, Duration::ZERO, true);
+            }
+        };
+        events(JanitorEvent::Swept(result));
+        let mut release_due = Duration::ZERO;
+        if result.released_pending != 0 {
+            release_due =
+                result.released_due.max(tc_return_release_interval(result.released_pending, result.usage.capacity));
+        }
+        if !result.complete || !result.usage_known || !result.return_usage_known {
+            return (false, release_due, false);
+        }
+        let usage = tc_pressure_usage(result.usage, Some(result.return_usage));
+        let step = update_tc_assignment_pressure(self.pressure, self.pressure_rounds, usage);
+        self.pressure = step.active;
+        self.pressure_rounds = step.below_exit_rounds;
+        if let Some((level, line)) =
+            pressure_transition_event(step, usage, tc_map_pressure_event, tc_map_pressure_cleared_event)
+        {
+            events(JanitorEvent::Pressure(level, line));
+        }
+        (true, release_due, false)
+    }
+
+    /// maintainTCAssignments: one round if the job is ready; a complete, successful sweep with
+    /// released return routes pulls the next round in to their grace expiry.
+    pub fn maintain(&mut self, now: Instant, sweeper: &mut dyn TcFlowSweeper, events: &mut dyn FnMut(JanitorEvent)) {
+        if !self.job.ready(now) {
+            return;
+        }
+        let (complete, release_due, failed) = self.sweep(sweeper, events);
+        let now = Instant::now().max(now);
+        self.job.finish(now, complete, self.pressure, failed);
+        if !failed && complete && release_due > Duration::ZERO {
+            self.job.schedule(now, now + release_due);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Signals {
+    wake: bool,
+    stop: bool,
+}
+
+/// startTCAssignmentJanitor / stopTCAssignmentJanitor / requestTCAssignmentMaintenance.
+pub struct JanitorHandle {
+    signals: Arc<(Mutex<Signals>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl JanitorHandle {
+    /// Starts the janitor thread. `events` runs on it.
+    pub fn start<S, E>(mut sweeper: S, mut events: E) -> std::io::Result<Self>
+    where
+        S: TcFlowSweeper + Send + 'static,
+        E: FnMut(JanitorEvent) + Send + 'static,
+    {
+        let signals = Arc::new((Mutex::new(Signals::default()), Condvar::new()));
+        let shared = Arc::clone(&signals);
+        let thread = std::thread::Builder::new()
+            .name("kite-tc-janitor".into())
+            .spawn(move || run_janitor(&shared, &mut sweeper, &mut events, DATA_PLANE_MAINTENANCE_SCHEDULE.watchdog))?;
+        Ok(Self { signals, thread: Some(thread) })
+    }
+
+    /// requestTCAssignmentMaintenance: one wake stays queued; more coalesce into it.
+    pub fn request(&self) {
+        let (lock, cv) = &*self.signals;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).wake = true;
+        cv.notify_one();
+    }
+
+    /// stopTCAssignmentJanitor: cancel and wait.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        {
+            let (lock, cv) = &*self.signals;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+            cv.notify_one();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for JanitorHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// runTCAssignmentJanitor: the `select` over cancel, activity (only while no deadline is armed,
+/// so a burst leaves one wake queued instead of resetting the timer), the watchdog ticker and the
+/// job's own deadline.
+fn run_janitor(
+    signals: &(Mutex<Signals>, Condvar),
+    sweeper: &mut dyn TcFlowSweeper,
+    events: &mut dyn FnMut(JanitorEvent),
+    watchdog: Duration,
+) {
+    let mut janitor = TcAssignmentJanitor::new();
+    let mut next_tick = Instant::now() + watchdog;
+    let (lock, cv) = signals;
+    loop {
+        let armed_deadline = janitor.job().armed().and(janitor.job().next());
+        {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.stop {
+                    janitor.stop();
+                    return;
+                }
+                if s.wake && armed_deadline.is_none() {
+                    s.wake = false;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= next_tick {
+                    next_tick = now + watchdog;
+                    break;
+                }
+                if let Some(d) = armed_deadline {
+                    if now >= d {
+                        janitor.acknowledge();
+                        break;
+                    }
+                }
+                let until = armed_deadline.map_or(next_tick, |d| d.min(next_tick));
+                s = cv.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        janitor.maintain(Instant::now(), sweeper, events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct Scripted(Vec<Result<TcFlowSweep, TcError>>, Vec<Duration>);
+
+    impl TcFlowSweeper for Scripted {
+        fn closed(&self) -> bool {
+            false
+        }
+        fn sweep_flows(&mut self, max_idle: Duration, budget: u32) -> Result<TcFlowSweep, TcError> {
+            assert_eq!(budget, 1024);
+            self.1.push(max_idle);
+            if self.0.is_empty() {
+                return Ok(full(0, 100));
+            }
+            self.0.remove(0)
+        }
+    }
+
+    fn full(entries: u32, capacity: u32) -> TcFlowSweep {
+        TcFlowSweep {
+            complete: true,
+            usage_known: true,
+            usage: MapUsage { entries, capacity },
+            return_usage_known: true,
+            return_usage: MapUsage { entries: 0, capacity },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn release_interval() {
+        assert_eq!(tc_return_release_interval(25, 100), Duration::from_millis(250));
+        assert_eq!(tc_return_release_interval(24, 100), Duration::from_secs(1));
+        assert_eq!(tc_return_release_interval(5, 0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn pressure_enters_shortens_idle_and_clears_after_three_rounds() {
+        let mut s = Scripted(vec![Ok(full(80, 100)), Ok(full(10, 100)), Ok(full(10, 100)), Ok(full(10, 100))], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        let mut ev = Vec::new();
+        for _ in 0..4 {
+            j.sweep(&mut s, &mut |e| ev.push(e));
+        }
+        assert_eq!(s.1[0], TC_ASSIGNMENT_NORMAL_MAX_IDLE);
+        assert_eq!(&s.1[1..], &[TC_ASSIGNMENT_PRESSURE_MAX_IDLE; 3]);
+        let levels: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                JanitorEvent::Pressure(l, line) => Some((*l, line.contains("tc_map_pressure_cleared"))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(levels, vec![(EventLevel::Warn, false), (EventLevel::Info, true)]);
+        assert!(!j.pressure());
+    }
+
+    #[test]
+    fn return_map_pressure_is_not_hidden() {
+        let mut r = full(1, 100);
+        r.return_usage = MapUsage { entries: 90, capacity: 100 };
+        let mut s = Scripted(vec![Ok(r)], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        j.sweep(&mut s, &mut |_| {});
+        assert!(j.pressure());
+    }
+
+    #[test]
+    fn partial_sweep_continues_and_failure_backs_off() {
+        let mut partial = full(1, 100);
+        partial.complete = false;
+        let mut s = Scripted(vec![Ok(partial), Err(TcError::kernel("EBADF"))], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        let now = Instant::now();
+        j.maintain(now, &mut s, &mut |_| {});
+        assert_eq!(j.job().armed(), Some(DATA_PLANE_MAINTENANCE_SCHEDULE.continuation));
+        let mut failed = Vec::new();
+        j.maintain(now + Duration::from_secs(1), &mut s, &mut |e| failed.push(e));
+        assert!(failed.contains(&JanitorEvent::SweepFailed("sweep TC eBPF assignments: EBADF".into())));
+        assert_eq!(j.job().armed(), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn released_routes_pull_the_next_round_in() {
+        let mut r = full(1, 100);
+        r.released_pending = 30;
+        r.released_due = Duration::from_millis(100);
+        let mut s = Scripted(vec![Ok(r)], vec![]);
+        let mut j = TcAssignmentJanitor::new();
+        j.maintain(Instant::now(), &mut s, &mut |_| {});
+        // busy (30 >= 100/4): 250ms beats the 100ms grace and the 2s cooldown
+        assert_eq!(j.job().armed().map(|d| d <= Duration::from_millis(250)), Some(true));
+    }
+
+    #[test]
+    fn closed_backend_is_a_complete_round() {
+        struct Closed;
+        impl TcFlowSweeper for Closed {
+            fn closed(&self) -> bool {
+                true
+            }
+            fn sweep_flows(&mut self, _: Duration, _: u32) -> Result<TcFlowSweep, TcError> {
+                unreachable!()
+            }
+        }
+        let mut j = TcAssignmentJanitor::new();
+        assert_eq!(j.sweep(&mut Closed, &mut |_| {}), (true, Duration::ZERO, false));
+    }
+
+    #[test]
+    fn handle_wakes_sweeps_and_stops() {
+        let (tx, rx) = mpsc::channel();
+        let h = JanitorHandle::start(Scripted(vec![], vec![]), move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        h.request();
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first, JanitorEvent::Swept(_)));
+        h.stop();
+    }
+}

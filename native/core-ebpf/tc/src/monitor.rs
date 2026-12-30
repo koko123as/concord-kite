@@ -1,0 +1,206 @@
+//! The interface-monitor hooks: the retry loop the TC interface monitor runs and the bypass
+//! rule-set retry it carries.
+//!
+//! sing-box `protocol/ebpf/interface_retry.go::runTCInterfaceUpdateLoopWithPolicy` (ported as
+//! `core-ebpf-runtime-core::retry`), `interface_reconcile.go::tcInterfaceHealthCheck` (line 96:
+//! `outcome.bypassRuleSet = i.retryBypassRuleSetIfNeededLocked()`) and
+//! `inbound_policy.go::{reconcilePolicyLocked, wakePolicyUpdateIfDirty}` (ported as
+//! `core-ebpf-config::ruleset_retry`). This module only joins them: a full interface update also
+//! retries a rule set that failed recoverably, and a policy wake runs the rule-set reconcile alone.
+//!
+//! What stays outside (TODO(ext), feat/ext-runtime): the [`TcInterfaceUpdater`] implementation
+//! (netlink link/address events, `updateTCInterfaces`, `repairTCInfrastructure`, the default
+//! interface from `EngineHooks::subscribe_network_change`) and the [`ReconcileStep`] that compiles
+//! and applies the policy (`preparePolicyPlanLocked`), both of which need ext's runtime policy
+//! update.
+
+use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
+use core_ebpf_runtime_core::retry::{
+    run_tc_interface_update_loop_with_policy, ComponentOutcome, LoopHooks, LoopSource, RetryTimer, TcUpdateOutcome,
+};
+
+/// The scheduler sees the rule-set reconcile as one more component.
+pub fn component_outcome(outcome: PolicyOutcome) -> ComponentOutcome {
+    match outcome {
+        PolicyOutcome::Settled => ComponentOutcome::Settled,
+        PolicyOutcome::Recoverable => ComponentOutcome::Recoverable,
+        PolicyOutcome::Unrecoverable => ComponentOutcome::Unrecoverable,
+    }
+}
+
+/// The interface side of one round (implemented in ext).
+pub trait TcInterfaceUpdater {
+    /// updateTCInterfaces: reconcile attachments, delivery and routes; report each component.
+    fn update(&mut self) -> TcUpdateOutcome;
+    /// tcInterfaceHealthCheck's cheap half: true when the attachments are intact and the drift
+    /// tick can skip the full reconcile.
+    fn healthy(&mut self) -> bool {
+        false
+    }
+    /// Called with the armed retry deadline, or None when disarmed (diagnostics).
+    fn schedule_changed(&mut self, _deadline: Option<std::time::Instant>) {}
+}
+
+/// The bypass rule-set state of both scopes and the step that applies a recompiled policy.
+pub struct RuleSetRetry<'a> {
+    pub local: &'a mut RuleSetRetryState,
+    pub shared: &'a mut RuleSetRetryState,
+    pub step: &'a mut dyn ReconcileStep,
+}
+
+impl RuleSetRetry<'_> {
+    /// retryBypassRuleSetIfNeededLocked (`reconcilePolicyLocked(true)`).
+    pub fn retry_if_needed(&mut self) -> ComponentOutcome {
+        component_outcome(reconcile_policy(self.local, self.shared, true, self.step))
+    }
+
+    /// The policy wake (`reconcilePolicyLocked(false)`).
+    pub fn reconcile(&mut self) -> ComponentOutcome {
+        component_outcome(reconcile_policy(self.local, self.shared, false, self.step))
+    }
+
+    /// wakePolicyUpdateIfDirty: whether a policy wake should be sent to the loop.
+    pub fn wake_if_dirty(&self) -> bool {
+        self.local.wake_if_dirty() || self.shared.wake_if_dirty()
+    }
+}
+
+/// startTCInterfaceMonitor's loop: runs until `source` is cancelled.
+pub fn run_tc_interface_monitor(
+    source: &mut dyn LoopSource,
+    timer: &mut dyn RetryTimer,
+    updater: &mut dyn TcInterfaceUpdater,
+    rule_set: Option<RuleSetRetry<'_>>,
+) {
+    // Both closures need the updater and the rule set; the loop calls them one at a time.
+    let cells = std::cell::RefCell::new((updater, rule_set));
+    let mut health = || cells.borrow_mut().0.healthy();
+    let mut update = || {
+        let mut c = cells.borrow_mut();
+        let mut outcome = c.0.update();
+        if let Some(rs) = c.1.as_mut() {
+            outcome.bypass_rule_set = rs.retry_if_needed();
+        }
+        outcome
+    };
+    let has_rule_set = cells.borrow().1.is_some();
+    let mut policy = || cells.borrow_mut().1.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
+    let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
+    run_tc_interface_update_loop_with_policy(
+        source,
+        timer,
+        LoopHooks {
+            health_check: Some(&mut health),
+            update: &mut update,
+            policy_update: if has_rule_set { Some(&mut policy) } else { None },
+            on_schedule_change: Some(&mut schedule),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_ebpf_config::ruleset_retry::{PolicyError, PolicyErrorKind};
+    use core_ebpf_runtime_core::retry::Wake;
+    use std::time::{Duration, Instant};
+
+    struct Script(Vec<Wake>, Instant);
+    impl LoopSource for Script {
+        fn wait(&mut self, _: bool) -> Option<Wake> {
+            if self.0.is_empty() {
+                None
+            } else {
+                Some(self.0.remove(0))
+            }
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn now(&self) -> Instant {
+            self.1
+        }
+    }
+
+    #[derive(Default)]
+    struct Timer(Vec<Option<Duration>>);
+    impl RetryTimer for Timer {
+        fn arm(&mut self, d: Duration) {
+            self.0.push(Some(d));
+        }
+        fn disarm(&mut self) {
+            self.0.push(None);
+        }
+    }
+
+    #[derive(Default)]
+    struct Updater {
+        updates: u32,
+        healthy: bool,
+    }
+    impl TcInterfaceUpdater for Updater {
+        fn update(&mut self) -> TcUpdateOutcome {
+            self.updates += 1;
+            TcUpdateOutcome::all(ComponentOutcome::Settled)
+        }
+        fn healthy(&mut self) -> bool {
+            self.healthy
+        }
+    }
+
+    /// Fails `fail` times with a transient error, then succeeds.
+    struct Step {
+        fail: u32,
+        calls: u32,
+    }
+    impl ReconcileStep for Step {
+        fn compile_and_apply(&mut self) -> Result<(), PolicyError> {
+            self.calls += 1;
+            if self.fail > 0 {
+                self.fail -= 1;
+                return Err(PolicyError::new(PolicyErrorKind::Other, "EAGAIN"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn outcomes_map_one_to_one() {
+        assert_eq!(component_outcome(PolicyOutcome::Settled), ComponentOutcome::Settled);
+        assert_eq!(component_outcome(PolicyOutcome::Recoverable), ComponentOutcome::Recoverable);
+        assert_eq!(component_outcome(PolicyOutcome::Unrecoverable), ComponentOutcome::Unrecoverable);
+    }
+
+    #[test]
+    fn failed_rule_set_is_retried_by_the_interface_round_and_arms_the_timer() {
+        let mut local = RuleSetRetryState { started: true, ..Default::default() };
+        let mut shared = RuleSetRetryState::default();
+        let mut step = Step { fail: 1, calls: 0 };
+        local.update_rule_set();
+        let mut updater = Updater::default();
+        let mut timer = Timer::default();
+        let mut src = Script(vec![Wake::Policy, Wake::Timer], Instant::now());
+        run_tc_interface_monitor(
+            &mut src,
+            &mut timer,
+            &mut updater,
+            Some(RuleSetRetry { local: &mut local, shared: &mut shared, step: &mut step }),
+        );
+        // policy wake failed recoverably -> timer armed; timer round runs the full update and the retry
+        assert_eq!(step.calls, 2);
+        assert_eq!(updater.updates, 1);
+        assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
+        assert_eq!(timer.0.last(), Some(&None));
+        assert!(!local.needs_retry);
+        assert_eq!(local.retry_count, 1);
+    }
+
+    #[test]
+    fn healthy_drift_tick_skips_the_update() {
+        let mut updater = Updater { healthy: true, ..Default::default() };
+        let mut timer = Timer::default();
+        let mut src = Script(vec![Wake::DriftCheck, Wake::Update], Instant::now());
+        run_tc_interface_monitor(&mut src, &mut timer, &mut updater, None);
+        assert_eq!(updater.updates, 1);
+    }
+}
