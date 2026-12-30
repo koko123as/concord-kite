@@ -16,24 +16,20 @@
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use concord_common::ext::{ListenerDeps, Subscription};
+use core_ebpf_config::bypass_rule_set::BypassRuleSets;
 use core_ebpf_config::events::EventLevel;
-use core_ebpf_config::policy_update::{PolicyUpdater, Wake as PolicyWake};
-use core_ebpf_config::ruleset_retry::PolicyOutcome;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::lifecycle::Resource;
 use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
+use core_ebpf_tc::bypass_host::{LoopRuleSets, NotifySlot, RuleSetHost};
 use core_ebpf_tc::interfaces::{
     interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
     InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcDataPlaneOps,
     TcInterfaceState,
 };
-use core_ebpf_tc::monitor::{
-    policy_warning, refresh_dirty_rule_sets, run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater,
-    UpdaterRuleSet,
-};
+use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
 use core_ebpf_tc::rtnl_monitor::{
     CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
@@ -231,31 +227,6 @@ impl TcInterfaceUpdater for Updater {
     }
 }
 
-/// The bypass rule-set half of a round (`retryBypassRuleSetIfNeededLocked` /
-/// `reconcilePolicyLocked`), run by the listener's policy updater. `reconcile` is the
-/// executor's closure over the engine's rule providers and the TC backend target (b.1).
-pub struct PolicyRuleSet(pub Box<dyn FnMut(bool) -> (PolicyOutcome, Vec<String>) + Send>);
-
-impl UpdaterRuleSet for PolicyRuleSet {
-    fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
-        let (outcome, lines) = (self.0)(is_retry);
-        for line in lines {
-            warnings(line);
-        }
-        outcome
-    }
-}
-
-/// The rule set as both the interface loop's retry and the rule-set worker's refresh reach it;
-/// the mutex is `bypassRuleSetAccess` (inbound_policy.go:148, :196), so the two never overlap.
-struct SharedRuleSet(Arc<Mutex<PolicyRuleSet>>);
-
-impl UpdaterRuleSet for SharedRuleSet {
-    fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).reconcile(is_retry, warnings)
-    }
-}
-
 /// startTCInterfaceMonitor's running state (`tcInterfaceMonitor`).
 pub struct TcInterfaceMonitor {
     monitor: Arc<InterfaceMonitor>,
@@ -264,8 +235,9 @@ pub struct TcInterfaceMonitor {
     default: Arc<DefaultInterfaceMonitor>,
     callbacks: (CallbackId, CallbackId),
     loop_thread: Option<JoinHandle<()>>,
-    policy_thread: Option<JoinHandle<()>>,
     network_change: Option<Subscription>,
+    /// `notifyTCInterfaceUpdate` as the bypass rule-set worker reaches it: set while the loop runs.
+    notify: NotifySlot,
 }
 
 pub(crate) fn monitor_log() -> MonitorLog {
@@ -285,13 +257,16 @@ pub(crate) fn default_lookup() -> Result<Option<DefaultInterface>, String> {
 }
 
 impl TcInterfaceMonitor {
-    /// startTCInterfaceMonitor (interface_events.go:147-211). `policy`'s wakes drive the rule-set
-    /// worker; `rule_set` is its refresh and the rule-set retry of each loop round.
+    /// startTCInterfaceMonitor (interface_events.go:147-211). `rule_sets` are the listener's bypass
+    /// rule sets: each round retries a failed one (`interface_reconcile.go:95-96`); their own worker
+    /// wakes the loop through `notify` (inbound_policy.go:158). `policy_warnings` is the inbound's
+    /// one limiter (inbound.go:106), the one the rule sets' host warns through (review §42 ②).
     pub fn start(
         interfaces: SharedInterfaces,
         deps: &ListenerDeps,
-        policy: Option<Arc<PolicyUpdater>>,
-        rule_set: Option<PolicyRuleSet>,
+        rule_sets: Option<BypassRuleSets<RuleSetHost>>,
+        policy_warnings: Arc<WarningLimiter>,
+        notify: NotifySlot,
     ) -> Result<Self, String> {
         let android = core_ebpf_probe::default_iface::is_android();
         let network = NetworkUpdateMonitor::new(android, monitor_log())
@@ -323,18 +298,14 @@ impl TcInterfaceMonitor {
             default: default.clone(),
             callbacks: (network_cb, default_cb),
             loop_thread: None,
-            policy_thread: None,
             network_change: None,
+            notify,
         };
-        // inbound.go:106 `policyWarnings`: one limiter for the compile / update / revert lines of
-        // both the interface loop and the rule-set worker
-        let policy_warnings = Arc::new(WarningLimiter::default());
-        let rule_set = rule_set.map(|rs| Arc::new(Mutex::new(rs)));
         let loop_thread = {
             let mut updater =
                 Updater { interfaces: interfaces.clone(), monitor: monitor.clone(), channel: channel.clone(), history };
             let ch = channel.clone();
-            let mut rule_set = rule_set.clone().map(SharedRuleSet);
+            let mut rule_set = rule_sets.map(LoopRuleSets);
             let policy_warnings = policy_warnings.clone();
             std::thread::Builder::new()
                 .name("ebpf-tc-interfaces".into())
@@ -358,32 +329,10 @@ impl TcInterfaceMonitor {
                 .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?
         };
         this.loop_thread = Some(loop_thread);
-        // Q-I: inbound_policy.go:135-161 (beta.6-reF1nd.1) `bypassRuleSetWorker`: each policy wake
-        // runs `refreshDirtyRuleSets` here, outside the interface loop; a failed refresh leaves the
-        // retry to the loop and wakes it with `notifyTCInterfaceUpdate` (:158).
-        if let (Some(policy), Some(rule_set)) = (policy, rule_set) {
-            let ch = channel.clone();
-            let policy_warnings = policy_warnings.clone();
-            let t = std::thread::Builder::new()
-                .name("ebpf-policy-wake".into())
-                .spawn(move || {
-                    let mut rule_set = SharedRuleSet(rule_set);
-                    let mut warn = |line: String| policy_warning(&policy_warnings, &line, |l| tracing::warn!("{l}"));
-                    loop {
-                        if ch.is_cancelled() {
-                            return;
-                        }
-                        match policy.wait_for_wake(Some(Duration::from_millis(200))) {
-                            PolicyWake::Woken => {
-                                refresh_dirty_rule_sets(&mut rule_set, &mut warn, &mut || ch.notify_update());
-                            }
-                            PolicyWake::Closed => return,
-                            PolicyWake::TimedOut => {}
-                        }
-                    }
-                })
-                .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?;
-            this.policy_thread = Some(t);
+        // inbound_policy.go:158: the rule sets' worker wakes this loop (review §42 ①: its only wake)
+        {
+            let m = monitor.clone();
+            this.notify.set(Arc::new(move || m.notify_update()));
         }
         // InterfaceUpdated: the coordinated reset after the core picked the new network.
         let sub = {
@@ -435,6 +384,7 @@ impl TcInterfaceMonitor {
     /// stopTCInterfaceMonitor (interface_events.go:213-253).
     pub fn stop(&mut self) -> Result<(), String> {
         self.network_change = None;
+        self.notify.clear();
         if !self.monitor.deactivate() && self.loop_thread.is_none() {
             return Ok(());
         }
@@ -443,7 +393,7 @@ impl TcInterfaceMonitor {
         self.channel.cancel();
         self.default.close(self.network.as_ref());
         let close = self.network.close().err().map(|e| e.to_string());
-        for t in [self.loop_thread.take(), self.policy_thread.take()].into_iter().flatten() {
+        if let Some(t) = self.loop_thread.take() {
             let _ = t.join();
         }
         close.map_or(Ok(()), Err)
@@ -469,6 +419,8 @@ impl Drop for TcInterfaceMonitor {
 pub struct InboundWorkers {
     pub janitor: Option<crate::tc_maintenance::TcAssignmentJanitorHandle>,
     pub monitor: Option<TcInterfaceMonitor>,
+    /// The bypass rule sets and their worker (inbound_policy.go:78-193).
+    pub bypass: Option<BypassRuleSets<RuleSetHost>>,
 }
 
 pub struct WorkersResource(pub Arc<Mutex<InboundWorkers>>);
@@ -486,6 +438,10 @@ impl Resource for WorkersResource {
             if let Err(e) = m.stop() {
                 tracing::warn!("stop eBPF TC interface monitor: {e}");
             }
+        }
+        // lifecycle_close.go:88-93 `stopInboundWorkers`: the rule sets after the monitor
+        if let Some(b) = w.bypass.take() {
+            b.stop();
         }
         Ok(())
     }

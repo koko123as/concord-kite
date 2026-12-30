@@ -44,6 +44,7 @@ pub mod assignment_store;
 pub mod attach;
 pub mod aya_load;
 pub mod backend;
+pub mod bypass_host;
 pub mod config;
 pub mod control;
 pub mod error;
