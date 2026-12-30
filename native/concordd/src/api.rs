@@ -965,6 +965,16 @@ fn ebpf_diag(c: &Ctx) -> R {
     let raw = qs(&c.req.query, "raw") == "1";
     match crate::ebpfdiag::run(c.p, &c.ini, &scope, raw) {
         Ok(crate::ebpfdiag::Diag::Raw(r)) => Ok(ok(&format!("\"report\":{r}"))),
+        // NetProxy host/ebpf.go:35-40 (Q-H): the parse error, and the core's output as `content`
+        Ok(crate::ebpfdiag::Diag::Invalid { error, content }) => Err(json(
+            "500 Internal Server Error",
+            format!(
+                "{{\"ok\":false,\"error\":{},\"detail\":{},\"raw\":true,\"content\":{}}}",
+                json_str("eBPF 诊断失败"),
+                json_str(&error),
+                json_str(&content)
+            ),
+        )),
         Ok(crate::ebpfdiag::Diag::Text(t)) => Ok(ok(&format!("\"text\":{}", json_str(&t)))),
         Err(e) => Err(fail_d("eBPF 诊断失败", &e, "500 Internal Server Error")),
     }

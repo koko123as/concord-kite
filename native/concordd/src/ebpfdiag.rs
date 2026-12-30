@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use core_ebpf_config::diagnostic::{format_probe_output, parse_probe_report};
 
-use crate::json;
 use crate::settings::Ini;
 use crate::util::Paths;
 
@@ -144,7 +143,11 @@ pub fn not_implemented(out: &str) -> bool {
 /// The answer for the panel: readable text, or the raw report (`raw`)
 pub enum Diag {
     Text(String),
+    /// The core's stdout exactly as it wrote it (NetProxy host/ebpf.go:43-46 `content := probeOutput`).
     Raw(String),
+    /// `raw` and the report did not parse: NetProxy host/ebpf.go:28-41 answers `ebpf.status_invalid`
+    /// with the parse error as the message and the core's output as `data.content`.
+    Invalid { error: String, content: String },
 }
 
 /// `concordd ebpf status|diag [--json] [all|local|shared]`: the preflight for the current settings
@@ -161,8 +164,13 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     let ini = Ini::load(&p.dir.join("settings.ini"));
     match run(p, &ini, scope, raw) {
         Ok(Diag::Raw(r)) => {
-            println!("{r}");
+            print!("{r}");
             0
+        }
+        Ok(Diag::Invalid { error, content }) => {
+            eprintln!("ERROR: {error}");
+            print!("{content}");
+            1
         }
         Ok(Diag::Text(t)) => {
             print!("{}", if t.ends_with('\n') { t } else { format!("{t}\n") });
@@ -173,14 +181,6 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             1
         }
     }
-}
-
-/// `--json`: the report as the core wrote it, compacted (unknown fields and their order kept), once
-/// `parse_probe_report` took it; as written if concordd's own reader does not (NetProxy host/ebpf.go:43
-/// hands the output on as is)
-fn raw_report(stdout: &str) -> String {
-    let t = stdout.trim();
-    json::parse(t).map(|v| json::compact(&v)).unwrap_or_else(|_| t.to_string())
 }
 
 /// Run the preflight for the current settings (`requested`: see options_from_settings)
@@ -208,9 +208,16 @@ pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, Str
             format!("eBPF 诊断失败：{why}")
         });
     }
-    let r = parse_probe_report(&o.stdout)?;
+    // Q-H (docs/open-questions.md), NetProxy host/ebpf.go:28-46: the report is parsed first in
+    // both modes; `raw` then hands the core's stdout on as is, and a report that does not parse
+    // comes back with that output attached
+    let r = match parse_probe_report(&o.stdout) {
+        Ok(r) => r,
+        Err(error) if raw => return Ok(Diag::Invalid { error, content: o.stdout }),
+        Err(e) => return Err(e),
+    };
     if raw {
-        return Ok(Diag::Raw(raw_report(&o.stdout)));
+        return Ok(Diag::Raw(o.stdout));
     }
     let err = (o.code != 0).then(|| {
         let e = crate::util::tail_lines(o.stderr.trim(), 2);
@@ -310,13 +317,48 @@ mod tests {
         assert!(!not_implemented("permission denied"));
     }
 
+    /// A data directory whose bin/concord prints `stdout` and exits with `code` (the core the
+    /// preflight runs); one directory per call.
+    fn stub_paths(stdout: &str, code: i32) -> Paths {
+        use std::os::unix::fs::PermissionsExt;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("concordd-ebpfdiag-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::write(d.join("out"), stdout).unwrap();
+        let core = d.join("bin/concord");
+        std::fs::write(&core, format!("#!/bin/sh\ncat '{}'\nexit {code}\n", d.join("out").display())).unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() }
+    }
+
+    // Q-H: NetProxy host/ebpf.go:43-46 `content := probeOutput` — the raw answer is the core's
+    // stdout byte for byte (whitespace, newlines, unknown fields), not a re-encoding of it
     #[test]
     fn ebpf_diag_raw_keeps_the_core_report() {
         let raw = format!("\n{}\n", OK.replace(r#""platform""#, r#""extra":{"b":[1,2]},"platform""#));
         assert!(parse_probe_report(&raw).is_ok());
-        let r = raw_report(&raw);
-        assert!(r.starts_with(r#"{"extra":{"b":[1,2]},"platform":"android","#), "{r}");
-        assert!(!r.contains('\n') && r.ends_with(r#""result":"preflight_passed"}"#), "{r}");
+        let p = stub_paths(&raw, 0);
+        match run(&p, &Ini::default(), "", true) {
+            Ok(Diag::Raw(r)) => assert_eq!(r, raw),
+            _ => panic!("expected the raw report"),
+        }
+    }
+
+    // Q-H: NetProxy host/ebpf.go:28-41 — with `raw`, a report that does not parse is an error whose
+    // content is the core's output as written; without `raw` it stays a plain error
+    #[test]
+    fn ebpf_diag_raw_invalid_report_carries_the_output() {
+        let p = stub_paths("not json\n", 0);
+        match run(&p, &Ini::default(), "", true) {
+            Ok(Diag::Invalid { error, content }) => {
+                assert_eq!(content, "not json\n");
+                assert_eq!(Err(error), parse_probe_report("not json\n").map(|_| ()));
+            }
+            _ => panic!("expected an invalid-report answer"),
+        }
+        assert!(run(&p, &Ini::default(), "", false).is_err());
     }
 
     /// The panel text is core-ebpf-config's (one FormatProbeOutput): what concordd printed before

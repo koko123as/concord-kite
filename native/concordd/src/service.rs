@@ -759,6 +759,7 @@ impl<'a> Svc<'a> {
         push("-- eBPF preflight (concord tools ebpf status)");
         match crate::ebpfdiag::run(p, &self.ini, "", false) {
             Ok(crate::ebpfdiag::Diag::Text(t) | crate::ebpfdiag::Diag::Raw(t)) => push(&t),
+            Ok(crate::ebpfdiag::Diag::Invalid { error, .. }) => push(&format!("ERROR: {error}")),
             Err(e) => push(&format!("ERROR: {e}")),
         }
         push("-- panel");

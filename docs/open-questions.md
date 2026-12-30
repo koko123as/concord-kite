@@ -255,7 +255,12 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   文本报告与 NetProxy 逐字一致后差分测试无需登记例外。**已实现**：`config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE`，
   单测 `runtime_feature_probe_line_matches_netproxy`（第 3 行逐字比对）与 `write_kernel_probe_report_text`（对应 kernel_probe_test.go:152）。
 - Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
-  `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
+  `data.content` 附原文。**已实现（concordd 侧）**：`ebpfdiag::run` 两种模式都先解析（host/ebpf.go:28），`raw` 时
+  `Diag::Raw` 原样给核心 stdout（不再压缩/trim，:43-46）；`raw` 且解析失败给 `Diag::Invalid{error, content=stdout}`
+  （:35-40 `ebpf.status_invalid`）：CLI `--json` 打 `ERROR: <解析错误>` 到 stderr、原文到 stdout、退出 1；面板
+  `?a=ebpf_diag&raw=1` 回 500 `{"ok":false,"error":"eBPF 诊断失败","detail":<解析错误>,"raw":true,"content":<原文>}`。
+  单测 `ebpf_diag_raw_keeps_the_core_report`（改为逐字节比对）、`ebpf_diag_raw_invalid_report_carries_the_output`（新增）。
+  面板是否展示 `content` 由审查/b4 定（推断面板现只读 `detail`）。
 - Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
   （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
   规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除。
