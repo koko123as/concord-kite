@@ -978,3 +978,21 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
   tc `--lib error` 30 passed。零 Go；diff 无本机路径；作者 fk-box bot。ext 的两处改动（interfaces.rs `.map(String::from)`、listener.rs 类型改 SingError）
   未本地编译（推断类型正确），以合入后 PR run 的 core-ebpf-ext 作业为准。与 integrate/ebpf@18350f0 `git merge-tree` 无冲突（树 17d2544）。
 结论：**N1、N3 通过，移「待合」**；登记一条 errors.Join 展开差异（推断）。
+
+## 68. netproxy N2+N4：feat/netproxy-r10-n2n4@b8b98d3（7b59654、1c08d47、b8b98d3，基于 18350f0）— 通过
+
+对照 reF1nd/sing-box e04d310 protocol/ebpf/action_policy.go:118-210、inbound_policy.go:73/:75、lifecycle_start.go:123。
+- N2（确认，读代码）：`compile_action_policy` 与 compileActionPolicy 逐段一致——local/shared 默认 intercept；IncludeUIDConfigured 置 pass 并加 intercept UID、
+  ExcludeUID 加 pass；fakeIPPrefixesForScope(false) → appendDestinationPolicy；sharedSourceDefault、include/exclude 源 CIDR 与 MAC；fakeIPPrefixesForScope(true)
+  → appendDestinationPolicy；两 scope 初始目的取 destinationPassDecisions（:168-169）后 CompileActionPolicy（:170）。动态 CIDR 参数、combine、
+  `ScopePolicyFingerprint`/`build_scope_policy_fingerprint` 删除——e04d310 无此物（MIGRATION 称 protocol/ebpf 全目录无 fingerprint，未复核全目录，推断）；
+  `fake_ip_*_for` 变体并回 :173-210 的单参形态，rule-set 存在取 `*_has_rule_sets`。树内已无旧名残留（git grep 确认，MIGRATION 除外）。
+  被删/改的单测在 MIGRATION.md 新表逐条登记去向（fingerprint 测试改为断言 `fake_ip_prefixes_for_scope`，确认读 diff）。
+- N4（确认）：定案把规则集 scope 名写 `local.bypass-rule-set` / `shared.bypass-rule-set`，`initialize TC eBPF bypass-rule-set`——与 docs/ebpf-config.md §3
+  既有约定「报错文本与上游逐字相同，只把字段名换成 kebab-case」一致，且 kite listener 实际键为 `bypass-rule-set`（concordd gen.rs:1050 写出，确认）；
+  settings.ini 的 `[local.bypass_rule_set: …]` 是 concordd 设置标签，不是 listener 字段，不冲突。诊断与 RetryComponent 名保持上游，文档已写明。
+  V6 差分 b8b98d3 上 ×5 轮过、去掉映射的负对照失败（采信 verify/netproxy 队列记录，未复跑）。
+- 复跑（确认，review 本地 detached @b8b98d3，ckbuild 1）：fmt --all --check 0；config 253 passed（+goref_bypass_rule_set 1）；runtime-core 73；
+  tc `--lib bypass_host` 4。零 Go；diff 无本机路径；无 Co-authored-by。ext 只改类型名与一处注释（executor.rs），未本地编译（推断），以 core-ebpf-ext 作业为准。
+- 合入（确认）：与 feat/netproxy-r10@f2c8340 `git merge-tree` 无冲突（树 8003f20）；二者均基于/可并入 18350f0，建议 integ 一批合 r10 → r10-n2n4。
+结论：**N2、N4 通过，移「待合」**。
