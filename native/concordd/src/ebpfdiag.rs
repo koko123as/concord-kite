@@ -11,7 +11,7 @@
 //! ParseProbeReport / FormatProbeOutput); this file keeps the options, the command and `--json`.
 use std::time::Duration;
 
-use core_ebpf_config::diagnostic::{format_probe_output, parse_probe_report};
+use core_ebpf_config::diagnostic::{format_probe_output, parse_probe_report, ProbeReport};
 
 use crate::settings::Ini;
 use crate::util::Paths;
@@ -125,34 +125,72 @@ impl ProbeOptions {
     }
 }
 
-/// The core's answer when it has no `tools ebpf status` yet (clap / its own usage text)
-pub fn not_implemented(out: &str) -> bool {
-    let o = out.to_ascii_lowercase();
-    [
-        "unrecognized subcommand",
-        "unknown command",
-        "unknown subcommand",
-        "no such subcommand",
-        "unexpected argument",
-        "invalid subcommand",
-    ]
-    .iter()
-    .any(|k| o.contains(k))
+/// host/ebpf.go ProbeEBPF's answer `data` (:47-52): the requested scope, `raw`, the content the
+/// panel shows (the core's stdout as is with `raw`, else FormatProbeOutput) and the report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeData {
+    /// ProbeOptions.RequestedMode (diagnostic.go:31-34: lower-cased, "" is "configured")
+    pub mode: String,
+    pub raw: bool,
+    pub content: String,
+    pub report: ProbeReport,
+    /// the core's stdout the report was parsed from (handed on as `report` by the API)
+    pub report_json: String,
 }
 
-/// The answer for the panel: readable text, or the raw report (`raw`)
-pub enum Diag {
-    Text(String),
-    /// The core's stdout exactly as it wrote it (NetProxy host/ebpf.go:43-46 `content := probeOutput`).
-    Raw(String),
-    /// `raw` and the report did not parse: NetProxy host/ebpf.go:28-41 answers `ebpf.status_invalid`
-    /// with the parse error as the message and the core's output as `data.content`.
-    Invalid { error: String, content: String },
+/// ProbeEBPF's structured errors (host/ebpf.go), plus the run that did not finish in time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiagError {
+    /// :20-23 `ebpf.status_failed` (ResolveProbeOptions refused the scope), no data
+    StatusFailed(String),
+    /// :28-41 `ebpf.status_invalid`: the report did not parse; `message` is the parse error,
+    /// data is `{raw, content}`
+    Invalid { message: String, raw: bool, content: String },
+    /// :53-55 `ebpf.unsupported` ("eBPF 能力检查未通过"): the command failed or the result is not
+    /// preflight_passed; data as a passed answer
+    Unsupported(ProbeData),
+    /// the run hit concordd's time limit (:25-27 the context's error, no data)
+    Aborted(String),
+}
+
+/// host/ebpf.go:54
+pub const UNSUPPORTED: &str = "eBPF 能力检查未通过";
+/// host/ebpf.go:30
+const UNREADABLE: &str = "无法读取 eBPF 诊断报告，请检查内核版本与核心日志。";
+/// host/ebpf.go:32
+const COMMAND_FAILED: &str = "eBPF 诊断命令未能完成，请检查核心文件与 Root 权限。\n";
+
+impl DiagError {
+    /// NetProxy's result code (host/ebpf.go)
+    pub fn code(&self) -> &'static str {
+        match self {
+            DiagError::StatusFailed(_) => "ebpf.status_failed",
+            DiagError::Invalid { .. } => "ebpf.status_invalid",
+            DiagError::Unsupported(_) => "ebpf.unsupported",
+            DiagError::Aborted(_) => "api.timeout",
+        }
+    }
+    pub fn message(&self) -> &str {
+        match self {
+            DiagError::StatusFailed(m) | DiagError::Aborted(m) => m,
+            DiagError::Invalid { message, .. } => message,
+            DiagError::Unsupported(_) => UNSUPPORTED,
+        }
+    }
+    /// `data.content`, when the error carries one
+    pub fn content(&self) -> Option<&str> {
+        match self {
+            DiagError::Invalid { content, .. } => Some(content),
+            DiagError::Unsupported(d) => Some(&d.content),
+            _ => None,
+        }
+    }
 }
 
 /// `concordd ebpf status|diag [--json] [all|local|shared]`: the preflight for the current settings
 /// in the terminal (the panel's ?a=ebpf_diag); status and diag are the same report (was the
-/// kited-era `GET /ebpf` view and the helper rules, NetProxy has neither)
+/// kited-era `GET /ebpf` view and the helper rules, NetProxy has neither). The content goes to
+/// stdout, a structured error's message to stderr with exit code 1.
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     const USAGE: &str = "usage: concordd ebpf status|diag [--json] [all|local|shared]";
     if !matches!(args.first().map(String::as_str), Some("status" | "diag")) {
@@ -162,76 +200,86 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
     let raw = args.iter().any(|a| a == "--json");
     let scope = args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str).unwrap_or("");
     let ini = Ini::load(&p.dir.join("settings.ini"));
-    match run(p, &ini, scope, raw) {
-        Ok(Diag::Raw(r)) => {
-            print!("{r}");
-            0
-        }
-        Ok(Diag::Invalid { error, content }) => {
-            eprintln!("ERROR: {error}");
+    let show = |content: &str| {
+        if raw || content.ends_with('\n') || content.is_empty() {
             print!("{content}");
-            1
+        } else {
+            println!("{content}");
         }
-        Ok(Diag::Text(t)) => {
-            print!("{}", if t.ends_with('\n') { t } else { format!("{t}\n") });
+    };
+    match run(p, &ini, scope, raw) {
+        Ok(d) => {
+            show(&d.content);
             0
         }
         Err(e) => {
-            eprintln!("ERROR: {e}");
+            eprintln!("ERROR: {}", e.message());
+            if let Some(c) = e.content() {
+                show(c);
+            }
             1
         }
     }
 }
 
-/// Run the preflight for the current settings (`requested`: see options_from_settings)
-pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<Diag, String> {
-    let opts = options_from_settings(ini, requested)?;
+/// diagnostic.go::RunProbe (:107-129): the core's stdout, and its error: `exit status N`, with the
+/// trimmed stderr after `: ` when there is one; a core that is not there fails before the run.
+fn run_probe(p: &Paths, opts: &ProbeOptions) -> Result<(String, Option<String>), DiagError> {
     let bin = p.bin("concord");
     if !bin.is_file() {
-        return Err(format!("找不到核心 {}，无法执行 eBPF 诊断", bin.display()));
+        return Ok((String::new(), Some(format!("找不到核心 {}", bin.display()))));
     }
     let mut c = p.core_cmd("");
     c.args(opts.args());
     let o = crate::util::run_limited(c, None, Duration::from_secs(20));
     if o.timed_out {
-        return Err("eBPF 诊断超时（20 秒），已终止".into());
-    }
-    let both = format!("{}\n{}", o.stdout, o.stderr);
-    if o.code != 0 && o.stdout.trim().is_empty() {
-        if not_implemented(&both) {
-            return Err("核心还没有 `concord tools ebpf status` 子命令（eBPF 预检尚未实现），暂时无法诊断".into());
-        }
-        let why = crate::util::tail_lines(o.stderr.trim(), 3);
-        return Err(if why.is_empty() {
-            format!("eBPF 诊断失败（退出码 {}）", o.code)
-        } else {
-            format!("eBPF 诊断失败：{why}")
-        });
-    }
-    // Q-H (docs/open-questions.md), NetProxy host/ebpf.go:28-46: the report is parsed first in
-    // both modes; `raw` then hands the core's stdout on as is, and a report that does not parse
-    // comes back with that output attached
-    let r = match parse_probe_report(&o.stdout) {
-        Ok(r) => r,
-        Err(error) if raw => return Ok(Diag::Invalid { error, content: o.stdout }),
-        Err(e) => return Err(e),
-    };
-    if raw {
-        return Ok(Diag::Raw(o.stdout));
+        return Err(DiagError::Aborted("eBPF 诊断超时（20 秒），已终止".into()));
     }
     let err = (o.code != 0).then(|| {
-        let e = crate::util::tail_lines(o.stderr.trim(), 2);
+        let e = o.stderr.trim();
         if e.is_empty() {
-            format!("退出码 {}", o.code)
+            format!("exit status {}", o.code)
         } else {
-            e
+            format!("exit status {}: {e}", o.code)
         }
     });
-    Ok(Diag::Text(format_probe_output(&r, err.as_deref())))
+    Ok((o.stdout, err))
+}
+
+/// host/ebpf.go::ProbeEBPF (:11-57) over the current settings (`requested`: see
+/// options_from_settings)
+pub fn run(p: &Paths, ini: &Ini, requested: &str, raw: bool) -> Result<ProbeData, DiagError> {
+    let opts = options_from_settings(ini, requested).map_err(DiagError::StatusFailed)?;
+    let (output, probe_err) = run_probe(p, &opts)?;
+    let report = match parse_probe_report(&output) {
+        Ok(r) => r,
+        Err(message) => {
+            let content = if raw {
+                output
+            } else if let Some(e) = &probe_err {
+                format!("{COMMAND_FAILED}{e}")
+            } else {
+                UNREADABLE.to_string()
+            };
+            return Err(DiagError::Invalid { message, raw, content });
+        }
+    };
+    let content = if raw { output.clone() } else { format_probe_output(&report, probe_err.as_deref()) };
+    let mut mode = requested.trim().to_ascii_lowercase();
+    if mode.is_empty() {
+        mode = "configured".into();
+    }
+    let passed = probe_err.is_none() && report.result == "preflight_passed";
+    let data = ProbeData { mode, raw, content, report, report_json: output };
+    if passed {
+        Ok(data)
+    } else {
+        Err(DiagError::Unsupported(data))
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const OK: &str = r#"{"platform":"android","kernel_release":"5.10","architecture":"arm64","mode":"local",
@@ -313,13 +361,12 @@ mod tests {
         let o = options_from_settings(&Ini::parse("EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\n"), "").unwrap();
         assert_eq!(o.core_mode, "shared");
         assert!(options_from_settings(&Ini::parse(""), "bogus").is_err());
-        assert!(not_implemented("error: unrecognized subcommand 'tools'"));
-        assert!(!not_implemented("permission denied"));
     }
 
-    /// A data directory whose bin/concord prints `stdout` and exits with `code` (the core the
-    /// preflight runs); one directory per call.
-    fn stub_paths(stdout: &str, code: i32) -> Paths {
+    /// A data directory whose bin/concord prints `stdout`, then `stderr` on its stderr, and exits
+    /// with `code` (the core the preflight runs, as NetProxy's inbound/testdata/fake-package
+    /// `probe` mode, main.go:40-56); one directory per call.
+    pub(crate) fn stub_core(stdout: &str, stderr: &str, code: i32) -> Paths {
         use std::os::unix::fs::PermissionsExt;
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -327,10 +374,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("bin")).unwrap();
         std::fs::write(d.join("out"), stdout).unwrap();
+        std::fs::write(d.join("err"), stderr).unwrap();
         let core = d.join("bin/concord");
-        std::fs::write(&core, format!("#!/bin/sh\ncat '{}'\nexit {code}\n", d.join("out").display())).unwrap();
+        std::fs::write(
+            &core,
+            format!(
+                "#!/bin/sh\ncat '{}'\ncat '{}' >&2\nexit {code}\n",
+                d.join("out").display(),
+                d.join("err").display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
         Paths { dir: d.clone(), run: d.join("run"), ..Paths::from_env() }
+    }
+    fn stub_paths(stdout: &str, code: i32) -> Paths {
+        stub_core(stdout, "", code)
     }
 
     // Q-H: NetProxy host/ebpf.go:43-46 `content := probeOutput` — the raw answer is the core's
@@ -340,25 +399,148 @@ mod tests {
         let raw = format!("\n{}\n", OK.replace(r#""platform""#, r#""extra":{"b":[1,2]},"platform""#));
         assert!(parse_probe_report(&raw).is_ok());
         let p = stub_paths(&raw, 0);
-        match run(&p, &Ini::default(), "", true) {
-            Ok(Diag::Raw(r)) => assert_eq!(r, raw),
-            _ => panic!("expected the raw report"),
-        }
+        let d = run(&p, &Ini::default(), "", true).unwrap();
+        assert_eq!((d.content.as_str(), d.report_json.as_str(), d.raw), (raw.as_str(), raw.as_str(), true));
     }
 
-    // Q-H: NetProxy host/ebpf.go:28-41 — with `raw`, a report that does not parse is an error whose
-    // content is the core's output as written; without `raw` it stays a plain error
+    // Q-H: NetProxy host/ebpf.go:28-41 — a report that does not parse is ebpf.status_invalid with
+    // the parse error as the message; data.content is the core's output with `raw`, else the
+    // fixed hint (with the command's error when it failed, :31-33)
     #[test]
-    fn ebpf_diag_raw_invalid_report_carries_the_output() {
+    fn ebpf_diag_invalid_report_carries_content() {
         let p = stub_paths("not json\n", 0);
-        match run(&p, &Ini::default(), "", true) {
-            Ok(Diag::Invalid { error, content }) => {
-                assert_eq!(content, "not json\n");
-                assert_eq!(Err(error), parse_probe_report("not json\n").map(|_| ()));
-            }
-            _ => panic!("expected an invalid-report answer"),
+        let message = parse_probe_report("not json\n").unwrap_err();
+        assert_eq!(
+            run(&p, &Ini::default(), "", true),
+            Err(DiagError::Invalid { message: message.clone(), raw: true, content: "not json\n".into() })
+        );
+        assert_eq!(
+            run(&p, &Ini::default(), "", false),
+            Err(DiagError::Invalid { message, raw: false, content: UNREADABLE.into() })
+        );
+    }
+
+    // ---- NetProxy src/netproxyd/internal/host/ebpf_test.go (dfa0788) TestProbeEBPFReport :44-58,
+    // one test per case; assertions :71-114. The report is the fixture's (:64), marshalled as
+    // Go's json writes it (omitempty fields left out).
+    pub(crate) fn go_report(result: &str) -> String {
+        format!(
+            r#"{{"platform":"","kernel_release":"","architecture":"","mode":"local","local_data_plane":"cgroup","network":["tcp","udp"],"ipv6":false,"findings":[],"preflight":true,"exact_object_load":true,"summary":{{"pass":0,"warn":0,"fail":0,"unknown":0,"required_failures":0,"required_unknowns":0}},"result":"{result}"}}"#
+        )
+    }
+
+    /// :59-114 for one case: `backend` is the saved data plane (the diagnosis does not depend on
+    /// it), `code` "" = a passed answer
+    fn probe_case(backend: &str, result: &str, code: &str, raw: bool, fail: bool) {
+        let payload = go_report(result);
+        let p = stub_core(&payload, if fail { "capability probe failed\n" } else { "" }, if fail { 1 } else { 0 });
+        let settings = format!("DATAPLANE={backend}\n");
+        std::fs::write(p.dir.join("settings.ini"), &settings).unwrap();
+        let ini = Ini::load(&p.dir.join("settings.ini"));
+        let got = run(&p, &ini, "configured", raw);
+        // :72-75 the fake core's stderr line after Go's exec error
+        let probe_err = fail.then_some("exit status 1: capability probe failed");
+        if code.is_empty() || code == "ebpf.unsupported" {
+            let data = match got {
+                Ok(d) if code.is_empty() => d,
+                Err(DiagError::Unsupported(d)) if !code.is_empty() => {
+                    // :94-96
+                    assert_eq!(DiagError::Unsupported(d.clone()).message(), "eBPF 能力检查未通过");
+                    d
+                }
+                other => panic!("{code}: {other:?}"),
+            };
+            // :100-107
+            let report = parse_probe_report(&payload).unwrap();
+            let content = if raw { payload.clone() } else { format_probe_output(&report, probe_err) };
+            assert_eq!(
+                data,
+                ProbeData { mode: "configured".into(), raw, content, report, report_json: payload.clone() }
+            );
+        } else {
+            // :82-93
+            let e = got.expect_err("a structured error");
+            assert_eq!(e.code(), code, "{e:?}");
+            let parse_err = parse_probe_report(&payload).unwrap_err();
+            let content = if raw {
+                payload.clone()
+            } else if let Some(pe) = probe_err {
+                format!("{COMMAND_FAILED}{pe}")
+            } else {
+                UNREADABLE.to_string()
+            };
+            assert_eq!(e, DiagError::Invalid { message: parse_err, raw, content });
         }
-        assert!(run(&p, &Ini::default(), "", false).is_err());
+        // :109-114 the saved settings are untouched and no runtime directory is made
+        assert_eq!(std::fs::read_to_string(p.dir.join("settings.ini")).unwrap(), settings);
+        assert!(!p.run.exists(), "the diagnosis made the runtime directory");
+    }
+
+    #[test]
+    fn probe_report_passed() {
+        probe_case("ebpf", "preflight_passed", "", false, false); // :48
+    }
+    #[test]
+    fn probe_report_tun() {
+        probe_case("tun", "preflight_passed", "", false, false); // :49
+    }
+    #[test]
+    fn probe_report_raw() {
+        probe_case("tun", "preflight_passed", "", true, false); // :50
+    }
+    #[test]
+    fn probe_report_unsupported() {
+        probe_case("ebpf", "unsupported", "ebpf.unsupported", false, true); // :51
+    }
+    #[test]
+    fn probe_report_inconclusive() {
+        probe_case("tun", "inconclusive", "ebpf.unsupported", false, false); // :52
+    }
+    #[test]
+    fn probe_report_nonzero() {
+        probe_case("ebpf", "preflight_passed", "ebpf.unsupported", false, true);
+        // :53
+    }
+    #[test]
+    fn probe_report_unsupported_raw() {
+        probe_case("ebpf", "unsupported", "ebpf.unsupported", true, true); // :54
+    }
+    #[test]
+    fn probe_report_invalid() {
+        probe_case("tun", "supported", "ebpf.status_invalid", false, false); // :55
+    }
+    #[test]
+    fn probe_report_invalid_nonzero() {
+        probe_case("tun", "supported", "ebpf.status_invalid", false, true); // :56
+    }
+    #[test]
+    fn probe_report_invalid_raw() {
+        probe_case("ebpf", "supported", "ebpf.status_invalid", true, true); // :57
+    }
+
+    // TestProbeEBPFErrorsAndCancellation :157-174: a bad scope is ebpf.status_failed with no data;
+    // a core that cannot run is ebpf.status_invalid ("no report"), content the command hint with
+    // its error, or "" with `raw`. (:175-204, cancellation and the inbound config's load errors,
+    // have no concordd counterpart: settings.ini always loads, the run has a time limit.)
+    #[test]
+    fn probe_errors_scope_and_missing_core() {
+        let p = stub_paths("", 0);
+        assert_eq!(
+            run(&p, &Ini::default(), "invalid", false),
+            Err(DiagError::StatusFailed("eBPF 检查范围无效: invalid".into()))
+        );
+        std::fs::remove_file(p.bin("concord")).unwrap();
+        for raw in [false, true] {
+            let content = if raw {
+                String::new()
+            } else {
+                format!("{COMMAND_FAILED}找不到核心 {}", p.bin("concord").display())
+            };
+            assert_eq!(
+                run(&p, &Ini::default(), "configured", raw),
+                Err(DiagError::Invalid { message: parse_probe_report("").unwrap_err(), raw, content })
+            );
+        }
     }
 
     /// The panel text is core-ebpf-config's (one FormatProbeOutput): what concordd printed before

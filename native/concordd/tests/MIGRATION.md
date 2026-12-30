@@ -417,3 +417,15 @@ udp_client_state.go:319-355），`tc_connection.go`:135-139 只调一次 state �
 其余用到表级入口的用例改为 `load_or_create(&k).bind_tc_assignment(..)`（= tc_connection.go:135-136），断言不变。
 差分 `udp-nat/tests/goref_client_state.rs`：`bind` 操作改为 `load_bind`（`load_or_create` 后调一次 state 级 bind，= tc_connection.go:135-139，失败不删 state），`delete_unowned` 操作删除（钉住版无 `deleteIfUnownedEmpty`）；仓库外 Go 驱动需同步改为同名操作。
 `UdpNatConn::read_packet(deadline)` 的单次 deadline 参数随钉住版 `waitPacket`（udp_nat.go:422-443）去掉，相关用例改用连接 deadline。
+
+## concordd：Q-H ebpfdiag 按 NetProxy ProbeEBPF 契约（feat/netproxy-align）
+
+NetProxy dfa0788 `host/ebpf.go` 没有「核心缺 `tools ebpf status` 子命令」的专门提示：退出码非 0、stdout 空即报告解析失败，
+走 `ebpf.status_invalid`，content 带命令错误。对应 Rust 删除：
+
+| 删除 | 原依据 | 说明 |
+|---|---|---|
+| `ebpfdiag::not_implemented` 及 `ebpf_diag_options_from_settings` 末两条断言 | concordd 自有 | NetProxy 无此分支；现由 `probe_report_invalid_nonzero` 一类覆盖 |
+| `ebpfdiag::tests::ebpf_diag_raw_invalid_report_carries_the_output` | host/ebpf.go:28-41 | 改为 `ebpf_diag_invalid_report_carries_content`（raw 与非 raw 都带 content） |
+
+新增 host/ebpf_test.go TestProbeEBPFReport 十例（`probe_report_*`）与 `probe_errors_scope_and_missing_core`、`api::tests::ebpf_diag_answers`。

@@ -1085,7 +1085,10 @@ mod tests {
             Kind::Enum(vec!["socket_assign".into(), "packet_rewrite".into()])
         );
         assert_eq!(d.key("EBPF_FAKEIP_ICMP").unwrap().kind, Kind::Enum(vec!["off".into(), "reply".into()]));
-        assert_eq!(d.key("EBPF_TC_PRIORITY").unwrap().kind, Kind::Int { min: 1, max: 65535, unit: String::new(), zero: false });
+        assert_eq!(
+            d.key("EBPF_TC_PRIORITY").unwrap().kind,
+            Kind::Int { min: 1, max: 65535, unit: String::new(), zero: false }
+        );
         // udp_timeout below 5s is refused (eBPF UDP timeout must be at least 5s)
         assert!(matches!(d.key("EBPF_UDP_TIMEOUT").unwrap().kind, Kind::Int { min: 5, zero: true, .. }));
         for k in [

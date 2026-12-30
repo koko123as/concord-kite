@@ -254,13 +254,18 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。理由：用户定案「行为必须一样」，
   文本报告与 NetProxy 逐字一致后差分测试无需登记例外。**已实现**：`config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE`，
   单测 `runtime_feature_probe_line_matches_netproxy`（第 3 行逐字比对）与 `write_kernel_probe_report_text`（对应 kernel_probe_test.go:152）。
-- Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
-  `data.content` 附原文。**已实现（concordd 侧）**：`ebpfdiag::run` 两种模式都先解析（host/ebpf.go:28），`raw` 时
-  `Diag::Raw` 原样给核心 stdout（不再压缩/trim，:43-46）；`raw` 且解析失败给 `Diag::Invalid{error, content=stdout}`
-  （:35-40 `ebpf.status_invalid`）：CLI `--json` 打 `ERROR: <解析错误>` 到 stderr、原文到 stdout、退出 1；面板
-  `?a=ebpf_diag&raw=1` 回 500 `{"ok":false,"error":"eBPF 诊断失败","detail":<解析错误>,"raw":true,"content":<原文>}`。
-  单测 `ebpf_diag_raw_keeps_the_core_report`（改为逐字节比对）、`ebpf_diag_raw_invalid_report_carries_the_output`（新增）。
-  面板是否展示 `content` 由审查/b4 定（推断面板现只读 `detail`）。
+- Q-H（ebpfdiag 答复契约）— 决定：整体照 NetProxy dfa0788 `host/ebpf.go` ProbeEBPF（:11-57）与 `httpapi/response.go`:42-43。
+  参考：ProbeEBPF 的 status_failed / status_invalid / unsupported 三种结构化错误、`data` 四字段、RunProbe（diagnostic.go:107-129）
+  的错误文本；InboundViewModel.kt:256-260 失败时显示 `data.content`。理由：用户定案「行为必须一样」。**已实现**（审查退回后重做）：
+  `ebpfdiag::run` → `Result<ProbeData, DiagError>`：范围无效 `StatusFailed`（500，无 data）；报告解析失败 `Invalid{message, raw, content}`
+  ——content 在 `raw` 时为核心 stdout，否则 `无法读取 eBPF 诊断报告…`，命令失败时 `eBPF 诊断命令未能完成…\n<exit status N: stderr>`
+  （:29-36，非 raw 也带 content）；核心退出码非 0 或 result≠preflight_passed 为 `Unsupported(data)`，message
+  `eBPF 能力检查未通过`（:53-55）；二者 HTTP 422，body `{ok:false, code, error, …data}`。核心不存在按 RunProbe 的命令失败处理
+  （content 带 `找不到核心 <路径>`）。原 `not_implemented`（核心无子命令时的专门提示）NetProxy 没有，删除，走 status_invalid
+  （MIGRATION.md「Q-H」）。面板 `ebpfDiagnostics` 在错误带非空 content 时显示 content。单测：host/ebpf_test.go
+  TestProbeEBPFReport :48-57 十例逐条（`ebpfdiag::tests::probe_report_*`）、TestProbeEBPFErrorsAndCancellation :157-174
+  （`probe_errors_scope_and_missing_core`）、`api::tests::ebpf_diag_answers`（422/500/200 与 data 字段）。超时（concordd 20 秒）
+  保持 500 无 data（NetProxy 对应 ctx 错误，:25-27）。
 - Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
   （`interface_retry.go` 只有 `runTCInterfaceUpdateLoopWithHealth`，无 `policyWake`；`dynamic_policy_test.go` 不存在，确认），
   规则集只在构造时解析、重载时整体重建。与「tc/monitor.rs 策略唤醒轮」一并按钉住版移除。
