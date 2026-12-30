@@ -1,0 +1,393 @@
+//! The TC interface monitor of one listener (B1b b.8): sing-box `protocol/ebpf/interface_events.go::
+//! {startTCInterfaceMonitor, stopTCInterfaceMonitor, InterfaceUpdated}` and `interface_retry.go::
+//! runTCInterfaceUpdates`, on `core_ebpf_tc::{interfaces, rtnl_monitor, monitor}`.
+//!
+//! concord's hooks expose no network or default-interface monitor, so this is sing-box's owned
+//! path (`networkManager.NetworkMonitor() == nil`): the listener's own rtnetlink monitor and a
+//! default-interface monitor over `core_ebpf_probe::default_iface`. The coordinated network change
+//! (`InterfaceUpdated`) is the core's `EngineHooks::subscribe_network_change` callback, called after
+//! `Engine::reset_network` closed the old generation's connections (0002).
+//!
+//! [`Interfaces`] is what `lifecycleAccess` guards for the loop: the interface state and the data
+//! plane slots, which stay empty until the TC data plane (b.2) and the shared packet-rewrite data
+//! plane (b.6) land; with both empty a round only refreshes the default-interface state and the
+//! bypass rule set, as upstream does for a pure cgroup data plane.
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use concord_common::ext::{ListenerDeps, Subscription};
+use core_ebpf_config::events::EventLevel;
+use core_ebpf_config::policy_update::{PolicyUpdater, Wake as PolicyWake};
+use core_ebpf_config::ruleset_retry::PolicyOutcome;
+use core_ebpf_runtime_core::lifecycle::Resource;
+use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
+use core_ebpf_tc::interfaces::{
+    interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
+    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcDataPlaneOps,
+    TcInterfaceState,
+};
+use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_updater, TcInterfaceUpdater, UpdaterRuleSet};
+use core_ebpf_tc::rtnl_monitor::{
+    CallbackId, DefaultInterface, DefaultInterfaceMonitor, NetworkUpdateMonitor, NetworkUpdates,
+};
+
+/// The data plane a round reconciles (b.2), boxed behind the trait.
+pub type TcPlane = Box<dyn TcDataPlaneOps + Send>;
+/// The shared packet-rewrite data plane (b.6).
+pub type SharedPlane = Box<dyn SharedDataPlaneOps + Send>;
+
+/// What the lifecycle lock guards for the interface loop.
+pub struct Interfaces {
+    pub state: TcInterfaceState,
+    pub tc: Option<TcPlane>,
+    pub shared: Option<SharedPlane>,
+    /// `requestTCAssignmentMaintenance` (set while the janitor runs).
+    pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The listener's lifecycle lock over [`Interfaces`].
+pub type SharedInterfaces = Arc<Mutex<Interfaces>>;
+
+fn lock(i: &SharedInterfaces) -> MutexGuard<'_, Interfaces> {
+    i.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `linkNotFound`: rtnetlink answers ENODEV for an unknown name.
+fn link_exists(name: &str) -> Result<bool, String> {
+    match core_ebpf_probe::netlink::link_by_name(name) {
+        Ok(_) => Ok(true),
+        Err(e) if e.errno == Some(libc::ENODEV) => Ok(false),
+        Err(e) => Err(e.message),
+    }
+}
+
+/// `InterfaceFinder().Interfaces()` addresses: every address getifaddrs(3) reports.
+pub fn system_interface_addresses() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list freed below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: cur is a node of the list getifaddrs returned.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: ifa_addr points at a sockaddr whose family says its real type.
+            match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
+                libc::AF_INET => {
+                    // SAFETY: AF_INET → sockaddr_in
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    out.push(IpAddr::from(u32::from_be(sin.sin_addr.s_addr).to_be_bytes()));
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: AF_INET6 → sockaddr_in6
+                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                    out.push(IpAddr::from(sin6.sin6_addr.s6_addr));
+                }
+                _ => {}
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: head came from getifaddrs.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+/// The inbound's parts a round calls, on the running system.
+pub struct SystemEnv {
+    pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl InterfaceEnv for SystemEnv {
+    /// concord keeps no interface finder to refresh; addresses are read fresh each round.
+    fn update_interfaces(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn link_exists(&mut self, name: &str) -> Result<bool, String> {
+        link_exists(name)
+    }
+    fn interface_addresses(&mut self) -> Vec<IpAddr> {
+        system_interface_addresses()
+    }
+    fn request_assignment_maintenance(&mut self) {
+        if let Some(request) = &self.maintenance {
+            request();
+        }
+    }
+    fn log(&mut self, level: EventLevel, line: String) {
+        match level {
+            EventLevel::Debug => tracing::debug!("{line}"),
+            EventLevel::Info => tracing::info!("{line}"),
+            EventLevel::Warn => tracing::warn!("{line}"),
+        }
+    }
+}
+
+/// The resets of the coordinated change that are not ported yet (UDP NAT purge, reply sockets,
+/// cgroup network state: B1c/B1d) are no-ops here.
+struct NoResets;
+impl NetworkResetHooks for NoResets {}
+
+/// One round of the loop under the lifecycle lock.
+struct Updater {
+    interfaces: SharedInterfaces,
+    monitor: Arc<InterfaceMonitor>,
+    channel: Arc<LoopChannel>,
+}
+
+impl Updater {
+    fn round(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
+        let mut guard = lock(&self.interfaces);
+        let i = &mut *guard;
+        let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+        let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+        let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
+        update_tc_interfaces(&mut i.state, &self.monitor, tc, shared, &mut env, rule_set, self.channel.is_cancelled())
+    }
+}
+
+impl TcInterfaceUpdater for Updater {
+    fn update(&mut self) -> TcUpdateOutcome {
+        self.round(&mut || ComponentOutcome::Settled)
+    }
+    fn update_with_rule_set(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
+        self.round(rule_set)
+    }
+    fn healthy(&mut self) -> bool {
+        let mut guard = lock(&self.interfaces);
+        let i = &mut *guard;
+        let mut env = SystemEnv { maintenance: None };
+        let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+        let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
+        tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
+    }
+}
+
+/// The bypass rule-set half of a round (`retryBypassRuleSetIfNeededLocked` /
+/// `reconcilePolicyLocked`), run by the listener's policy updater. `reconcile` is the
+/// executor's closure over the engine's rule providers and the TC backend target (b.1).
+pub struct PolicyRuleSet(pub Box<dyn FnMut(bool) -> (PolicyOutcome, Vec<String>) + Send>);
+
+impl UpdaterRuleSet for PolicyRuleSet {
+    fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
+        let (outcome, lines) = (self.0)(is_retry);
+        for line in lines {
+            warnings(line);
+        }
+        outcome
+    }
+}
+
+/// startTCInterfaceMonitor's running state (`tcInterfaceMonitor`).
+pub struct TcInterfaceMonitor {
+    monitor: Arc<InterfaceMonitor>,
+    channel: Arc<LoopChannel>,
+    network: Arc<NetworkUpdateMonitor>,
+    default: Arc<DefaultInterfaceMonitor>,
+    callbacks: (CallbackId, CallbackId),
+    loop_thread: Option<JoinHandle<()>>,
+    policy_thread: Option<JoinHandle<()>>,
+    network_change: Option<Subscription>,
+}
+
+fn monitor_log() -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(|line: &str| tracing::error!("{line}"))
+}
+
+/// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's rule walk).
+fn default_lookup() -> Result<Option<DefaultInterface>, String> {
+    let android = core_ebpf_probe::default_iface::is_android();
+    match core_ebpf_probe::default_iface::default_interface_index(android) {
+        Ok(None) => Ok(None),
+        Ok(Some(index)) => core_ebpf_probe::default_iface::link_name(index)
+            .map(|name| Some(DefaultInterface { index, name }))
+            .map_err(|e| format!("find link by index: {}", e.message)),
+        Err(e) => Err(format!("list routes: {}", e.message)),
+    }
+}
+
+impl TcInterfaceMonitor {
+    /// startTCInterfaceMonitor (interface_events.go:147-211). `policy` feeds the loop's policy
+    /// wakes; `rule_set` runs the rule-set half of each round.
+    pub fn start(
+        interfaces: SharedInterfaces,
+        deps: &ListenerDeps,
+        policy: Option<Arc<PolicyUpdater>>,
+        rule_set: Option<PolicyRuleSet>,
+    ) -> Result<Self, String> {
+        let android = core_ebpf_probe::default_iface::is_android();
+        let network = NetworkUpdateMonitor::new(android, monitor_log())
+            .map_err(|e| format!("create TC eBPF network monitor: {e}"))?;
+        let default = DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log());
+        let drift = {
+            let i = lock(&interfaces);
+            interface_drift_check_interval(i.tc.is_some(), i.shared.is_some())
+        };
+        let channel = LoopChannel::new(drift);
+        let monitor = Arc::new(InterfaceMonitor::default());
+        // the default monitor's first synchronous check (monitor_shared.go:70) happens in start()
+        // below; the state starts from the current default like upstream's line 196
+        monitor.activate(channel.clone(), None);
+        let network_cb = {
+            let m = monitor.clone();
+            network.register(Arc::new(move || m.notify_update()))
+        };
+        let default_cb = {
+            let m = monitor.clone();
+            default.register(Arc::new(move |i: Option<&DefaultInterface>| {
+                m.default_interface_updated(i.map(|i| i.name.as_str()))
+            }))
+        };
+        let mut this = Self {
+            monitor: monitor.clone(),
+            channel: channel.clone(),
+            network: network.clone(),
+            default: default.clone(),
+            callbacks: (network_cb, default_cb),
+            loop_thread: None,
+            policy_thread: None,
+            network_change: None,
+        };
+        let loop_thread = {
+            let mut updater =
+                Updater { interfaces: interfaces.clone(), monitor: monitor.clone(), channel: channel.clone() };
+            let ch = channel.clone();
+            let mut rule_set = rule_set;
+            std::thread::Builder::new()
+                .name("ebpf-tc-interfaces".into())
+                .spawn(move || {
+                    let mut source = ChannelSource(ch.clone());
+                    let mut timer = ChannelSource(ch);
+                    let mut warn = |line: String| tracing::warn!("{line}");
+                    match rule_set.as_mut() {
+                        Some(rs) => {
+                            run_tc_interface_monitor_with_updater(&mut source, &mut timer, &mut updater, rs, &mut warn)
+                        }
+                        None => {
+                            core_ebpf_tc::monitor::run_tc_interface_monitor(&mut source, &mut timer, &mut updater, None)
+                        }
+                    }
+                })
+                .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?
+        };
+        this.loop_thread = Some(loop_thread);
+        if let Some(policy) = policy {
+            let ch = channel.clone();
+            let t = std::thread::Builder::new()
+                .name("ebpf-policy-wake".into())
+                .spawn(move || loop {
+                    if ch.is_cancelled() {
+                        return;
+                    }
+                    match policy.wait_for_wake(Some(Duration::from_millis(200))) {
+                        PolicyWake::Woken => ch.notify_policy(),
+                        PolicyWake::Closed => return,
+                        PolicyWake::TimedOut => {}
+                    }
+                })
+                .map_err(|e| format!("start TC eBPF interface monitor: {e}"))?;
+            this.policy_thread = Some(t);
+        }
+        // InterfaceUpdated: the coordinated reset after the core picked the new network.
+        let sub = {
+            let (ifs, m, d, ch) = (interfaces, monitor.clone(), default.clone(), channel.clone());
+            deps.engine.subscribe_network_change(Box::new(move || {
+                if ch.is_cancelled() {
+                    return;
+                }
+                let current = d.default_interface();
+                let mut guard = lock(&ifs);
+                let i = &mut *guard;
+                let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+                let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+                interface_updated(
+                    &mut i.state,
+                    &m,
+                    tc,
+                    Some(current.as_ref().map(|c| c.name.as_str())),
+                    &mut NoResets,
+                    &mut env,
+                    ch.is_cancelled(),
+                );
+            }))
+        };
+        this.network_change = Some(sub);
+        if let Err(e) = network.start() {
+            let stop = this.stop().err();
+            return Err(join(format!("start TC eBPF network monitor: {e}"), stop));
+        }
+        // the first synchronous check emits the current default to the callback above
+        default.start(network.as_ref());
+        monitor.notify_update();
+        Ok(this)
+    }
+
+    /// The loop's update notifier (`notifyTCInterfaceUpdate`).
+    pub fn notify_update(&self) {
+        self.monitor.notify_update();
+    }
+
+    /// stopTCInterfaceMonitor (interface_events.go:213-253).
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.network_change = None;
+        if !self.monitor.deactivate() && self.loop_thread.is_none() {
+            return Ok(());
+        }
+        self.network.unregister(self.callbacks.0);
+        self.default.unregister(self.callbacks.1);
+        self.channel.cancel();
+        self.default.close(self.network.as_ref());
+        let close = self.network.close().err().map(|e| e.to_string());
+        for t in [self.loop_thread.take(), self.policy_thread.take()].into_iter().flatten() {
+            let _ = t.join();
+        }
+        close.map_or(Ok(()), Err)
+    }
+}
+
+/// `E.Errors(a, b)`
+fn join(a: String, b: Option<String>) -> String {
+    core_ebpf_runtime_core::cleanup::join_errors([Some(a), b]).unwrap_or_default()
+}
+
+impl Drop for TcInterfaceMonitor {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// `stopInboundWorkers` (lifecycle_close.go:87): the janitor, then the interface monitor, before
+/// any hook closes. Upstream clears both owners even when the monitor's close fails and only
+/// reports the error, so this resource never stays held (a held one would keep the dependencies
+/// open, which upstream does not do): the error is logged.
+#[derive(Default)]
+pub struct InboundWorkers {
+    pub janitor: Option<crate::tc_maintenance::TcAssignmentJanitorHandle>,
+    pub monitor: Option<TcInterfaceMonitor>,
+}
+
+pub struct WorkersResource(pub Arc<Mutex<InboundWorkers>>);
+
+impl Resource for WorkersResource {
+    fn name(&self) -> &str {
+        "eBPF inbound workers"
+    }
+    fn close(&mut self) -> Result<(), String> {
+        let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = w.janitor.take() {
+            j.stop();
+        }
+        if let Some(mut m) = w.monitor.take() {
+            if let Err(e) = m.stop() {
+                tracing::warn!("stop eBPF TC interface monitor: {e}");
+            }
+        }
+        Ok(())
+    }
+}
