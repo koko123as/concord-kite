@@ -25,7 +25,7 @@
 
 | 原行为 | 新位置 | 说明 |
 |---|---|---|
-| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | `customize.sh`（升级安装且 BOOTMODE=true 时一次删除，命令失败忽略，不加规则） | 用户 2026-12-30 确认（Q9）。尚无自动化用例：`tests/entries.sh` 的 customize.sh 用例待补（需 iptables 桩记录 -S / -D / -F / -X） |
+| r9 `rules.rs::aux_down` 拆除 `CONCORD_EB_*` iptables / ip6tables 链、`CONCORD_EB_FC*`、`run/ebpf.v6fwd` 的 FORWARD REJECT | `customize.sh`（升级安装且 BOOTMODE=true 时一次删除，命令失败忽略，不加规则） | 用户 2026-12-30 确认（Q9）。`tests/entries.sh` 静态检查：该块只列出/删除 CONCORD_EB_* 规则、不加规则，其余部分仍须 ≤4 行（integrate 合入时补）；行为用例仍待补（需 iptables 桩记录 -S / -D / -F / -X） |
 
 ## 按原则 2 删除的功能（NetProxy 没有；用户 2026-12-30 定案第 5 项）
 

@@ -30,8 +30,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 3cecd0e21fe6
 tree: ./token 600 <32 hex>
 == install: fresh, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -63,8 +63,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 3cecd0e21fe6
 tree: ./token 600 <32 hex>
 == install: again, BOOTMODE=false (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -96,62 +96,81 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 6aeebdc6402c
-tree: ./settings.ini.new 644 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 3cecd0e21fe6
+tree: ./settings.ini.new 644 3cecd0e21fe6
 tree: ./token 600 <32 hex>
 == install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails (exit 0)
 ui: - Installing Concord TProxy to <T>/data
+ui: - Replacing the core upgraded from the panel (v1.19.2): the core comes with the module
 ui: - iptables data plane removed (eBPF only); old rules are cleaned up on the next start
 ui: - Kept your settings.ini (new default saved as settings.ini.new)
 ui: - settings.ini: DNS_PORT 1053 -> 1153
 ui: - settings.ini: SUB_DNS=1 added (r5 default for old installs)
 ui: - settings.ini: DATAPLANE removed (eBPF is the only data plane)
+ui: - settings.ini: EBPF_LOCAL_DATA_PLANE=socket_assign (EBPF_LOCAL_PLANE unset, its default tc)
+ui: - settings.ini: EBPF_LOCAL_DNS_MODE=off (from DNS_HIJACK="0")
+ui: - settings.ini: EBPF_SHARED_DNS_MODE=off (from DNS_HIJACK="0")
+ui: - settings.ini: EBPF_LOCAL_IPV6=0 (IPV6_TPROXY unset, its default 0)
+ui: - settings.ini: EBPF_SHARED_IPV6=0 (IPV6_TPROXY unset, its default 0)
+ui: - settings.ini: EBPF_SHARED_ENABLED=1 (PROXY_HOTSPOT unset, its default 1)
+ui: - settings.ini: INFO: HOTSPOT_IFACES 的通配（ap+ swlan+ rndis+ ncm+ bt-pan）已展开为 wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan
+ui: - settings.ini: EBPF_SHARED_INTERFACE=wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan (HOTSPOT_IFACES unset, its default ap+ swlan+ rndis+ ncm+ bt-pan)
+ui: - settings.ini: EBPF_LOCAL_BYPASS_CN=0 (EBPF_DIRECT_CN unset, its default 0)
+ui: - settings.ini: EBPF_SHARED_BYPASS_CN=0 (EBPF_DIRECT_CN unset, its default 0)
+ui: - settings.ini: EBPF_TC_PRIORITY=1 (EBPF_TC_PRIO unset, its default 1)
+ui: - settings.ini: WIFI_POLICY_ENABLED=0 (WIFI_DIRECT_SSIDS unset, its default "")
+ui: - settings.ini: WIFI_BLACKLIST= (WIFI_DIRECT_SSIDS unset, its default "")
 ui: - settings.ini: AUTO_START added
-ui: - settings.ini: PROXY_HOTSPOT added
-ui: - settings.ini: HOTSPOT_IFACES added
-ui: - settings.ini: BLOCK_IPV6 added
 ui: - settings.ini: APP_MODE added
 ui: - settings.ini: BYPASS_PACKAGES added
 ui: - settings.ini: PROXY_PACKAGES added
-ui: - settings.ini: TPROXY_PORT added
+ui: - settings.ini: ROOT_POLICY added
 ui: - settings.ini: CONTROLLER_PORT added
 ui: - settings.ini: PROBE_PORT added
 ui: - settings.ini: ROUTING_MARK added
-ui: - settings.ini: TPROXY_MARK added
-ui: - settings.ini: ROUTE_TABLE added
-ui: - settings.ini: RULE_PREF added
 ui: - settings.ini: CORE_GID added
-ui: - settings.ini: EBPF_STEER_MARK added
-ui: - settings.ini: EBPF_ROUTE_TABLE added
-ui: - settings.ini: EBPF_RULE_PREF added
-ui: - settings.ini: EBPF_TC_PRIO added
 ui: - settings.ini: DNS_UPSTREAMS added
-ui: - settings.ini: IPV6_TPROXY added
 ui: - settings.ini: IPV6_FAKE added
 ui: - settings.ini: FAKE6_PREFER added
 ui: - settings.ini: FAKE6 added
-ui: - settings.ini: EBPF_DIRECT_CN added
 ui: - settings.ini: SUB_UA added
 ui: - settings.ini: WEB_PORT added
 ui: - settings.ini: WEB_AUTO_START added
-ui: - settings.ini: WATCHDOG added
-ui: - settings.ini: FAIL_MODE added
-ui: - settings.ini: WATCHDOG_MAX added
-ui: - settings.ini: SUB_TLS_VERIFY added
 ui: - settings.ini: SUB_AUTO_UPDATE added
 ui: - settings.ini: SUB_CHECK_MINUTES added
-ui: - settings.ini: HEALTH_TUNE added
-ui: - settings.ini: HEALTH_MIN_INTERVAL added
-ui: - settings.ini: KEEPALIVE_TUNE added
-ui: - settings.ini: SKIP_BAD_NODES added
 ui: - settings.ini: GEO_AUTO_UPDATE added
 ui: - settings.ini: GEO_UPDATE_HOURS added
-ui: - settings.ini: UPDATE_VIA_CORE added
 ui: - settings.ini: REV_KEEP added
-ui: - settings.ini: WIFI_DIRECT_SSIDS added
-ui: - settings.ini: EBPF_LOCAL_PLANE added
-ui: - settings.ini: schema 1 -> 5
+ui: - settings.ini: WIFI_POLICY_MODE added
+ui: - settings.ini: WIFI_WHITELIST added
+ui: - settings.ini: WIFI_PROXY_ON_NON_WIFI added
+ui: - settings.ini: EBPF_NETWORK added
+ui: - settings.ini: EBPF_UDP_TIMEOUT added
+ui: - settings.ini: EBPF_UDP_FRAGMENT added
+ui: - settings.ini: EBPF_FAKEIP_ICMP added
+ui: - settings.ini: EBPF_LOCAL_ENABLED added
+ui: - settings.ini: EBPF_LOCAL_CGROUP_PATH added
+ui: - settings.ini: EBPF_LOCAL_NETNS_FILTER added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_MARK added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_RULE_SET added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_EXCLUDE added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_PORT added
+ui: - settings.ini: EBPF_LOCAL_BYPASS_PORT_RANGE added
+ui: - settings.ini: EBPF_LOCAL_INCLUDE_ANDROID_USER added
+ui: - settings.ini: EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE added
+ui: - settings.ini: EBPF_SHARED_DATA_PLANE added
+ui: - settings.ini: EBPF_SHARED_BYPASS_PRIVATE_ADDRESS added
+ui: - settings.ini: EBPF_SHARED_BYPASS_RULE_SET added
+ui: - settings.ini: EBPF_SHARED_BYPASS_EXCLUDE added
+ui: - settings.ini: EBPF_SHARED_INCLUDE_SOURCE_CIDR added
+ui: - settings.ini: EBPF_SHARED_EXCLUDE_SOURCE_CIDR added
+ui: - settings.ini: EBPF_SHARED_INCLUDE_MAC_ADDRESS added
+ui: - settings.ini: EBPF_SHARED_EXCLUDE_MAC_ADDRESS added
+ui: - settings.ini: EBPF_SHARED_BYPASS_PORT added
+ui: - settings.ini: EBPF_SHARED_BYPASS_PORT_RANGE added
+ui: - settings.ini: schema 1 -> 6
 ui: - Moved SUB_URL to the profile "默认订阅" (nodes mode)
 ui: - Panel: http://127.0.0.1:9091/
 ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
@@ -187,14 +206,14 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 0d77ea4c688f
-tree: ./settings.ini.new 644 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 08647edb5542
+tree: ./settings.ini.new 644 3cecd0e21fe6
 tree: ./token 600 tok
 upgrade: old httpd killed
 == install: panel-upgraded core newer than the bundled one (exit 0)
 ui: - Installing Concord TProxy to <T>/data
-ui: - Keeping the core upgraded from the panel (v1.19.10)
+ui: - Replacing the core upgraded from the panel (v1.19.10): the core comes with the module
 ui: - Generated the panel password (<T>/data/token)
 ui: - Panel: http://127.0.0.1:9091/
 ui:   open it signed in: su -c '<T>/data/bin/concordd service panel'
@@ -203,9 +222,8 @@ ui: - Turn OFF Private DNS in system settings
 modpath: files removed
 tree: ./ 755
 tree: ./bin/ 755
-tree: ./bin/concord 755 594fb0d20606
-tree: ./bin/concord.tag 644 ce5755ebccb8
-tree: ./bin/concord.user 644 e3b0c44298fc
+tree: ./bin/concord 755 9c94672348bc
+tree: ./bin/concord.tag 644 aca400b64f36
 tree: ./bin/concordd 755 (wrapper)
 tree: ./bin/curl 755 777ce7a95bca
 tree: ./bin/gidrun 755 566d321d8113
@@ -224,8 +242,8 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 3cecd0e21fe6
 tree: ./token 600 <32 hex>
 == install: WEB_AUTO_START=0, BOOTMODE=true (exit 0)
 ui: - Installing Concord TProxy to <T>/data
@@ -258,9 +276,9 @@ tree: ./run/ui/index.html 644 b0693dc92f76
 tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
-tree: ./scripts/settings.def 755 6d6a554665ea
-tree: ./settings.ini 600 b089295e0a7a
-tree: ./settings.ini.new 644 6aeebdc6402c
+tree: ./scripts/settings.def 755 b25719be509b
+tree: ./settings.ini 600 78557d5e8b24
+tree: ./settings.ini.new 644 3cecd0e21fe6
 tree: ./token 600 <32 hex>
 == install: not arm64 (exit 1)
 abort: ! arm64 only
@@ -276,7 +294,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 6aeebdc6402c
+tree: ./settings.ini 644 3cecd0e21fe6
 == boot: AUTO_START=0 (exit 0)
 call: getprop sys.boot_completed
 call: concordd web start caller=service.sh boot
@@ -284,7 +302,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 c62b05be79fa
+tree: ./settings.ini 644 f30e00ce4ec3
 == boot: WEB_AUTO_START=0, AUTO_START quoted (exit 0)
 call: getprop sys.boot_completed
 call: concordd service start caller=service.sh boot
@@ -292,13 +310,13 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 6c1fdb4af97c
+tree: ./settings.ini 644 2d2f88ee0e2f
 == boot: module disabled (exit 0)
 modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 6aeebdc6402c
+tree: ./settings.ini 644 3cecd0e21fe6
 == action (exit 0)
 call: concordd service action caller=action.sh
 modpath: files left
