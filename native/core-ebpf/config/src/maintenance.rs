@@ -365,7 +365,7 @@ mod tests {
         MapUsage { entries, capacity }
     }
 
-    // sing-ebpf runtime/maintenance_test.go::TestUpdateMapPressure
+    // sing-ebpf runtime/maintenance_test.go:58-74 TestUpdateMapPressure
     #[test]
     fn test_update_map_pressure() {
         let policy = MapPressureHysteresis { enter_percent: 70, exit_percent: 50, exit_rounds: 3 };
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(s, step(false, 0, false, true), "pressure exit");
     }
 
-    // sing-ebpf runtime/maintenance_test.go::TestMaintenanceJobSchedule
+    // sing-ebpf runtime/maintenance_test.go:13-56 TestMaintenanceJobSchedule
     #[test]
     fn test_maintenance_job_schedule() {
         let config = MaintenanceSchedule {
@@ -415,7 +415,7 @@ mod tests {
         job.stop();
     }
 
-    // sing-ebpf runtime/maintenance_test.go::TestMaintenanceDeadlineCannotPostponePendingWork
+    // sing-ebpf runtime/maintenance_test.go:76-89 TestMaintenanceDeadlineCannotPostponePendingWork
     #[test]
     fn test_maintenance_deadline_cannot_postpone_pending_work() {
         let mut job = MaintenanceJob::new(MaintenanceSchedule::default());
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(MaintenanceJob::new(MaintenanceSchedule::default()).config.max_failures, 1);
     }
 
-    // sing-box maintenance_test.go::TestTCAssignmentPressureHysteresis
+    // sing-box protocol/ebpf/maintenance_test.go:13-29 TestTCAssignmentPressureHysteresis
     #[test]
     fn test_tc_assignment_pressure_hysteresis() {
         let mut s = update_tc_assignment_pressure(false, 0, usage(70, 100));
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(s, step(false, 0, false, true), "pressure did not clear");
     }
 
-    // sing-box maintenance_test.go::TestTCAssignmentPartialUsageIsNotPressureEvidence
+    // sing-box protocol/ebpf/maintenance_test.go:64-69 TestTCAssignmentPartialUsageIsNotPressureEvidence
     #[test]
     fn test_tc_assignment_partial_usage_is_not_pressure_evidence() {
         assert_eq!(update_tc_assignment_pressure(false, 0, MapUsage::default()), step(false, 0, false, false));

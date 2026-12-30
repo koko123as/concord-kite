@@ -291,10 +291,18 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 - maintenance_test.go 其余 3 个（已核对，铉住版 reF1nd/sing-box beta.6-reF1nd.1 的 `protocol/ebpf/maintenance_test.go` 与 `tc_maintenance.go` 和 8fcc403 逐字节相同，行号通用）：
   | 上游（铉住版行号） | 本仓库 |
   |---|---|
-  | maintenance_test.go:31-61 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
-  | maintenance_test.go:71-86 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
-  | maintenance_test.go:87-115 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
+  | maintenance_test.go:31-62 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
+  | maintenance_test.go:71-85 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
+  | maintenance_test.go:87-116 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
   `release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off` 是本仓库自加用例，不对应上游测试名。
+  逐条核对（第六轮 verify-4，对 ck-goref-np 铉住版原文；行号为函数首行到右括号，第五轮记的 31-61 / 71-86 / 87-115 已更正，确认）：
+  - 31-62：两段自定义 schedule（30 s 冷却 + 1 s continuation/pressure；第二段只有 Watchdog/Cooldown）、`Finish(now, true, false, nil)` 后
+    以 2 s 与 `tcReturnReleaseInterval(1, 100)`（=1 s）调度，断言 1.5 s / 500 ms 未就绪、3 s / 2 s 就绪——Rust 4 个断言逐条相同。
+    Rust 直接调 `job.schedule`，`releaseDue <= 0` 不调度的守卫（tc_maintenance.go:51-54）在 `maintain` 里（janitor.rs `release_due > ZERO`）。
+  - 71-85：`tcAssignmentMaintenanceSchedule().Cooldown <= 2s`、`(1, 32768)`→1 s、`(8192, 32768)`→250 ms、`(1, 0)`→1 s——4 个断言逐条相同。
+  - 87-116：断言 `recordTCAssignmentSweep` 的 6 组原子量（两张表的 UsageKnown 分开、失败扫描保留上次 return 计数与峰值、FailureMap、
+    峰值不随低占用下降），仍未移植（随 d.8）。
+  config maintenance.rs 里另外 5 条（sing-box 13-29、64-69；sing-ebpf runtime 13-56、58-74、76-89）注释补上行号。
 
 ## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
 

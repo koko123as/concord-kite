@@ -463,7 +463,7 @@ mod tests {
         h.stop();
     }
 
-    // maintenance_test.go:71-86 TestReleasedReturnRoutesAreReclaimedInTime, with its 32768
+    // maintenance_test.go:71-85 TestReleasedReturnRoutesAreReclaimedInTime, with its 32768
     // capacity: the first pass over released return routes waits at most 2 s (the schedule's
     // cooldown, tc_maintenance.go:23-28), and the release interval branches.
     #[test]
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(tc_return_release_interval(1, 0), TC_RETURN_RELEASE_MIN_INTERVAL);
     }
 
-    // maintenance_test.go:31-61 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown.
+    // maintenance_test.go:31-62 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown.
     // scheduleTCReturnRelease (tc_maintenance.go:51-58: `job.Schedule(now + releaseDue)` when
     // releaseDue > 0) is the tail of `maintain` here (`job.schedule(now, now + release_due)`), so
     // the Go cases run on the same MaintenanceJob calls with Go's custom schedules: not ready before
