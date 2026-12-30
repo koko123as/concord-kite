@@ -2,7 +2,7 @@
 //! sagernet/netlink @b006b90 `RouteAdd` / `RouteDel` / `RouteListFiltered` / `RuleAdd` / `RuleDel` /
 //! `RuleList` send and decode them, and the raw RTM_GETRULE dump `listTCPolicyRules` parses
 //! (sing-ebpf @57b271b `runtime/tc_routing.go:507-523`). Requests go through
-//! `core-ebpf-probe::netlink::request_messages` in the calling process's network namespace (the
+//! `core-ebpf-probe::default_iface::execute` in the calling process's network namespace (the
 //! caller enters the listener namespace, `inNamespace`).
 //!
 //! Behaviour list (tests below):
@@ -15,15 +15,13 @@
 //! | NL4 | rule dump / list: RTM_GETRULE with an ifinfomsg of the family; `RuleList`'s fields (FRA_TABLE over the header, priority -1 without FRA_PRIORITY, mark / mask only when present) | tc_routing.go:507-523, rule_linux.go `RuleListFiltered` |
 //!
 //! | NL5 | a rule whose attribute block does not parse fails the whole rule list (review §62.2) | rule_linux.go:213-216 |
-//!
-//! Registered deviation (review §62.4, not yet changed): the dumps go through
-//! `request_messages`, not N5f's `default_iface::execute` (60 s socket timeouts); this branch is
-//! based before N5f was merged.
+//! | NL6 | requests and dumps go through N5f's `default_iface::execute` (`NetlinkRequest.Execute`: socket timeouts, Seq / portid checks; a dump collects only its reply type) (review §62.4) | nl/nl_linux.go:482-610 |
 //!
 //! Inferred: the dump request carries only the family (Go's adds RTA_TABLE for a table ≥ 256,
 //! which a kernel without strict checking ignores); the result is filtered here as in Go.
 
-use core_ebpf_probe::netlink::{link_by_name, request_messages, NlError};
+use core_ebpf_probe::default_iface::execute;
+use core_ebpf_probe::netlink::{link_by_name, NlError};
 use core_ebpf_runtime_core::ownership::{
     acquire_instance_mutex, acquire_instance_slot, instance_slot_name, InstanceMutex, InstanceSlot, SlotError,
     DEFAULT_INSTANCE_MUTEX_TIMEOUT,
@@ -180,17 +178,17 @@ pub fn listed_rules(payloads: &[Vec<u8>]) -> Result<Vec<ListedRule>, NlError> {
     Ok(rules)
 }
 
+/// NL6: `req.Execute(NETLINK_ROUTE, 0)` (nl_linux.go:482-610) through N5f's
+/// [`execute`]: Go's socket timeouts, framing, Seq / portid checks and NLMSG_ERROR handling.
 fn send(msg_type: u16, flags: u16, fixed: &[u8], attrs: &[(u16, Vec<u8>)]) -> Result<Vec<Vec<u8>>, NlError> {
     let borrowed: Vec<(u16, &[u8])> = attrs.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-    Ok(request_messages(msg_type, flags, fixed, &borrowed)?.into_iter().map(|(_, p)| p).collect())
+    Ok(execute(msg_type, flags, fixed, &borrowed, 0)?.into_iter().map(|(_, p)| p).collect())
 }
 
+/// NL6: a dump as `req.Execute(NETLINK_ROUTE, reply)`: only messages of the reply type are
+/// collected.
 fn dump(msg_type: u16, reply: u16, fixed: &[u8]) -> Result<Vec<Vec<u8>>, NlError> {
-    Ok(request_messages(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[])?
-        .into_iter()
-        .filter(|(t, _)| *t == reply)
-        .map(|(_, p)| p)
-        .collect())
+    Ok(execute(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], reply)?.into_iter().map(|(_, p)| p).collect())
 }
 
 /// rtnetlink in the calling process's network namespace.
@@ -338,6 +336,20 @@ mod tests {
             Ok(Some(ListedRule { table: 3000, priority: 32766, mark: Some(0x10), mask: None }))
         );
         assert_eq!(parse_listed_rule(&p[..8]), Ok(None));
+    }
+
+    /// NL6 (nl/nl_linux.go:482-610): the rule and route dumps run through `Execute` against this
+    /// host's kernel and collect only their reply type (`--ignored`, as the N5f link test).
+    #[test]
+    #[ignore]
+    fn dumps_through_execute() {
+        let mut nl = NetlinkRouting;
+        let rules = nl.rule_dump(AF_INET).unwrap();
+        assert!(!rules.is_empty(), "the kernel always has the local / main / default rules");
+        let listed = listed_rules(&rules).unwrap();
+        assert!(listed.iter().any(|r| r.table == 255), "the local table rule");
+        let routes = nl.route_list(AF_INET, 255).unwrap();
+        assert!(!routes.is_empty(), "the local table has the loopback routes");
     }
 
     /// NL5 (rule_linux.go:213-216): a malformed attribute block fails the whole list
