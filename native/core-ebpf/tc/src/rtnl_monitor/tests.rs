@@ -20,6 +20,7 @@
 //! | 12 | lookup error: logged, check re-armed one second later | monitor_shared.go:107-109, 74-85 | `default_monitor_retries_after_error` |
 //! | 13 | network update re-arms the delayed check; close stops it and unsubscribes | monitor_shared.go:74-85, 117-128 | `default_monitor_follows_network_updates` |
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
+//! | 14b | Android joins only the bind groups: no RTNLGRP_TC membership (sing-tun @302c492; the TC membership is @561a769:89-95 only) | monitor_linux.go:73-88 | `android_subscription_has_no_tc_group` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
 //! | 16 | currentDefaultInterfaceName: the held default through hostDefaultInterfaceName; error keeps it, no route clears it (check first: inferred, no core monitor) | interface_events.go:274-288, monitor_shared.go:102-114 | `current_default_interface_name_reads_the_held_default` |
 //!
@@ -521,4 +522,36 @@ fn android_reads_skip_the_filter() {
     assert!(read_is_update(false, true, &dropped), "ENOBUFS: an update whatever the buffer");
     assert!(read_is_update(true, false, &[]), "android: even an empty read");
     assert!(!read_is_update(true, true, &[]), "linux: an empty buffer holds no update");
+}
+
+/// monitor_linux.go:73-88 (@302c492): after subscribing, the socket's memberships are exactly the
+/// bind groups — Android adds the v4/v6 rule groups and never RTNLGRP_TC (group 4). Joining rtnetlink
+/// groups needs no privilege; a kernel that refuses netlink entirely skips the test.
+#[test]
+fn android_subscription_has_no_tc_group() {
+    for android in [false, true] {
+        let fd = match netlink_socket(libc::SOCK_RAW | libc::SOCK_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(_) => return,
+        };
+        if subscribe(&fd, android).is_err() {
+            return;
+        }
+        let mut groups = [0u32; 2];
+        let mut len = std::mem::size_of_val(&groups) as libc::socklen_t;
+        // SAFETY: the buffer and its length outlive the call.
+        let r = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_NETLINK,
+                libc::NETLINK_LIST_MEMBERSHIPS,
+                groups.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(r, 0);
+        assert_eq!(groups[0], network_groups(android), "android={android}");
+        assert_eq!(groups[0] & (1 << (4 - 1)), 0, "RTNLGRP_TC joined, android={android}");
+        assert_eq!(groups[1], 0);
+    }
 }

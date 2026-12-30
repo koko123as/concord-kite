@@ -25,7 +25,6 @@ pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV4_RULE: u32 = 0x80;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
-pub const RTNLGRP_TC: i32 = 4;
 pub const RTNLGRP_IPV6_RULE: u32 = 19;
 /// monitor_linux.go:26 `netlinkReceiveBufferSize`
 pub const NETLINK_RECEIVE_BUFFER_SIZE: i32 = 1 << 20;
@@ -291,6 +290,15 @@ fn bind_groups(fd: &OwnedFd, groups: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// monitor_linux.go:73-88 (sing-tun @302c492): the groups are the whole subscription. The pinned
+/// sing-tun joins no RTNLGRP_TC membership on Android — that block (`NETLINK_ADD_MEMBERSHIP
+/// RTNLGRP_TC`, "TC notifications unavailable") exists only in @561a769 lines 89-95 and is not
+/// ported. Decision: NetProxy's go.sum pins 302c492 (module zip h1:nALA8ean…, sum.golang.org), so
+/// Rust joins exactly the bind groups.
+fn subscribe(fd: &OwnedFd, android: bool) -> Result<(), i32> {
+    bind_groups(fd, network_groups(android))
+}
+
 fn setsockopt_int(fd: &OwnedFd, level: i32, name: i32, value: i32) -> Result<(), i32> {
     // SAFETY: value is a c_int that outlives the call.
     let r = unsafe {
@@ -337,7 +345,7 @@ impl NetworkUpdateMonitor {
         }
         let fd = netlink_socket(libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
             .map_err(|_| os_err("create netlink socket"))?;
-        if let Err(e) = bind_groups(&fd, network_groups(self.android)) {
+        if let Err(e) = subscribe(&fd, self.android) {
             if e == libc::EOPNOTSUPP || e == libc::EACCES {
                 return Ok(());
             }
@@ -345,15 +353,6 @@ impl NetworkUpdateMonitor {
                 "subscribe netlink groups: {}",
                 std::io::Error::from_raw_os_error(e)
             )));
-        }
-        if self.android {
-            if let Err(e) = setsockopt_int(&fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
-                // monitor_linux.go:93: `logger.Debug` (devices that refuse the TC group are normal)
-                (self.log)(
-                    MonitorLevel::Debug,
-                    &format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)),
-                );
-            }
         }
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
             let _ = setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, NETLINK_RECEIVE_BUFFER_SIZE);
