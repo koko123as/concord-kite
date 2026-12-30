@@ -110,3 +110,17 @@ fn dk3_sysctl_files() {
     assert!(tc_optional_sysctl_unavailable(&err));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// DK4: tc_dataplane.go:31; tc_delivery.go:28-35, 59-60
+#[test]
+fn dk4_sequence_pid_random() {
+    let c = AtomicU32::new(u32::MAX - 1);
+    assert_eq!(next_sequence_in(&c), u32::MAX);
+    assert_eq!(next_sequence_in(&c), 0);
+    assert_eq!(next_sequence_in(&c), 1);
+    let a = next_tc_veth_sequence();
+    assert_eq!(next_tc_veth_sequence(), a.wrapping_add(1));
+    assert_eq!(process_id(), std::process::id());
+    // 6 bytes; two draws of 48 random bits are equal with negligible probability
+    assert_ne!(random_bytes().unwrap(), random_bytes().unwrap());
+}

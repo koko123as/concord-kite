@@ -10,9 +10,10 @@
 //! |---|---|---|
 //! | DK1 | a link reply reads as `LinkDeserialize`: index, `Type()` = IFLA_INFO_KIND without its NUL (`device` without one), hardware address only when some byte is non-zero, up = IFF_UP, running = IFF_RUNNING, IFLA_MTU | nl:1760-1770, 1793-1803, 1945-1958, 2031-2033 |
 //! | DK2 | `LinkByName`: one reply is the link; ENODEV / ENOENT / no reply is not found (`tcLinkNotFound`, `Ok(None)`); more than one reply is an error; EINVAL switches to the dump and later lookups dump too; the dump keeps the first RTM_NEWLINK of that name | nl:1655-1679, 1621-1648, 1735-1756; tc_netlink.go:301-307 |
+//! | DK4 | names come from the process id and one process-wide sequence (`tcVethSequence.Add(1)`, wrapping, shared by every data plane); addresses from the kernel's random source (`crypto/rand`: getrandom, its error kept) | tc_dataplane.go:31; del:28-35, 59-60 |
 //! | DK3 | sysctl files are read and written as files (`os.ReadFile` / `os.WriteFile`), their errors keep the errno so optional settings can be skipped (`tcOptionalSysctlUnavailable`) | del:87-108 |
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use core_ebpf_probe::netlink::{attributes, NlError, NlMessage};
 
@@ -126,6 +127,41 @@ pub fn delivery_link_by_name(name: &str) -> Result<Option<DeliveryLinkInfo>, Ker
         || execute(RTM_GETLINK, request, &fixed, &[(IFLA_IFNAME, &ifname)], 0),
         || execute(RTM_GETLINK, request | libc::NLM_F_DUMP as u16, &fixed, &[], RTM_NEWLINK),
     )
+}
+
+static TC_VETH_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+/// DK4: `tcVethSequence.Add(1)` on a given counter.
+pub fn next_sequence_in(counter: &AtomicU32) -> u32 {
+    counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// DK4: the process-wide `tcVethSequence.Add(1)`.
+pub fn next_tc_veth_sequence() -> u32 {
+    next_sequence_in(&TC_VETH_SEQUENCE)
+}
+
+/// DK4: `os.Getpid()`
+pub fn process_id() -> u32 {
+    std::process::id()
+}
+
+/// DK4: `rand.Read` of 6 bytes (getrandom, retried on EINTR / short reads).
+pub fn random_bytes() -> Result<[u8; 6], KernelError> {
+    let mut out = [0u8; 6];
+    let mut filled = 0;
+    while filled < out.len() {
+        let n = unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), out.len() - filled, 0) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(io_err(e));
+        }
+        filled += n as usize;
+    }
+    Ok(out)
 }
 
 fn io_err(e: std::io::Error) -> KernelError {
