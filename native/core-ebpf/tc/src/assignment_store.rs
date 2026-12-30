@@ -47,10 +47,17 @@ use crate::TcError;
 
 #[path = "flow_sweep.rs"]
 mod flow_sweep;
+#[path = "tc_return.rs"]
+mod tc_return;
 use flow_sweep::SweepState;
 pub use flow_sweep::{
     ReturnRouteSweep, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT, RETURN_SWEEP_MIN_MAX_IDLE,
     SWEEP_MIN_MAX_IDLE,
+};
+pub use tc_return::{
+    same_tc_return_route, ReleasedReturn, ReturnError, ReturnMap, ReturnState, TcReturnHandle, TcReturnReference,
+    TcReturnStore, RELEASED_RETURN_RETRIES, RETURN_FRAGMENT_LIFETIME, RETURN_FRAGMENT_SCAN_CAPACITY,
+    TC_RETURN_RETIRING,
 };
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
@@ -63,7 +70,7 @@ pub const BPF_EXIST: u64 = 2;
 
 /// tc_assignment.go:69 `tcReleasedAssignmentGrace`
 pub const RELEASED_ASSIGNMENT_GRACE: Duration = Duration::from_secs(2);
-/// tc_return.go:43 `tcReleasedReturnGrace` (moves to the return store when it is ported)
+/// tc_return.go:43 `tcReleasedReturnGrace`
 pub const RELEASED_RETURN_GRACE: Duration = Duration::from_secs(2);
 /// tc_assignment.go:74 `tcAssignmentPublishChecks`
 pub const ASSIGNMENT_PUBLISH_CHECKS: u32 = 10;
@@ -286,7 +293,8 @@ impl TcAssignmentStore {
         self.capacity
     }
 
-    /// tc.go:789 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3):
+    /// tc.go:766 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3); a
+    /// closed store is EBADF first, writing nothing (map.go:424-427):
     /// under the store's write lock (`b.access.Lock()`), `control` normalizes the value, checks it
     /// is usable and writes `tc_control`, rolling itself back on a failed write (tc.go:796-800);
     /// only after the write succeeded does the store take the new value, so a lookup or a sweep
@@ -298,6 +306,11 @@ impl TcAssignmentStore {
         generation: u32,
     ) -> Result<(), TcError> {
         let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+        // requireUsableLocked (tc.go:770 → map.go:424-427): `b.runtime == nil` is EBADF before the
+        // rebuild marker and before anything is written; the store's runtime is that runtime.
+        if guard.is_none() {
+            return Err(TcError::closed());
+        }
         control.set_network_generation(writer, generation)?;
         if let Some(rt) = guard.as_mut() {
             rt.network_generation = control.control().network_generation;
@@ -750,3 +763,7 @@ mod sweep_tests;
 #[cfg(test)]
 #[path = "flow_sweep_tests.rs"]
 mod flow_sweep_tests;
+
+#[cfg(test)]
+#[path = "tc_return_tests.rs"]
+mod tc_return_tests;
