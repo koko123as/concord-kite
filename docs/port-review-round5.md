@@ -543,3 +543,43 @@ docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否�
 - 校验顺序：Go 在加载前按 spec 顺序先报 `unknown type` 再报 `missing program section`；Rust A3 缺节在 rewrite 先报，unknown type 在 aya load 之后
   才查。只在畸形对象上两种错误并存时文案不同（推断，影响可忽略），建议注释记一笔。
 结论：D1 改完 + 补测试、D2 注释补理由后可正式送审；A1–A8 其余对照一致（确认，按源码）。
+
+## 41. B2a 正式送审：feat/b1b-ext-4@49a2f2c（6eba1ae + 49a2f2c，基于 1b35cc0）— 放行（附两条随 B2b 的注释跟进）
+
+承 §40。`git merge-tree` 与 integrate/ebpf@2ecc63f 无冲突（确认）；零 Go（确认）；`cargo fmt --all --check` 净（确认，本地）。
+- **D1 已改为一致（确认）**：`load_maps` 只按 `attempt_map_names`（= `tc_maps` 的键，tc.go:491-508）收 fd，占位 ARRAY 只在 rewrite 计划里、
+  随创建它的 `Ebpf` 关闭；`map_fd("tc_listener_sockets")` 为 None、`names()` 不含，tc.go:812、861-867、1396 与 runtime_resources.go 的读者
+  看到与 Go 相同的「不存在」。单测 `d1_dropped_listener_map_is_not_a_sockmap`（纯）与 `d1_sockmapless_attempt_has_no_listener_map`
+  （特权，attempt legacy=true/sockmap=false 真加载 direct 程序）覆盖。
+- **b1b 自报残留（legacy=false、sockmap=false 且 TCP 时 Rust 由校验器 EACCES 拒绝、Go 链接时 `missing map`）在生产路径不可达（确认）**：
+  tc.go:365 `selectTCResources(legacyTCP, useStorage, true, …)` 初始 sockmap 恒为 true；selection.go:34-37 置 sockmap=false 时同时置
+  legacy=true；legacy 只会 false→true。故不存在 (legacy=false, sockmap=false) 的尝试，诊断 FallbackAttempt 文案不会出现差异。
+  跟进（非阻塞）：B2b 首个提交把 aya_load.rs D1 注释里的「Residual (inferred…)」改写为上述不可达论证（引 tc.go:365、selection.go:34-37）。
+- **D2 可接受（推断）**：理由同 §40；跟进（非阻塞）：把「close(2) 对 OwnedFd 独占的 map fd 只可能 EBADF/EINTR，Linux 均已释放，Go 合并结果恒 nil」写进模块注释。
+- **D3 可接受**：pin 所有路径删除，特权测试断言 pin 目录为空（b1b 自测）；B2d 选 `/sys/fs/bpf` 私有子目录并清残留 `kite_repl_*`，
+  device-check 加 SELinux bpffs pin 核对（§40 要求，转 B2d）。
+测试：采用 b1b 结果（`cargo +stable test -j1 -p core-ebpf-tc` lib 266/0/4 ignored；特权 `aya_load --ignored` 2 条 ok），审查未重跑 tc
+（主机内存/编译时长所限，推断其可信：两条特权测试的断言已逐行读过）。合入需 merge（基于 1b35cc0）。
+
+## 42. N1b：feat/netproxy-b1@51a5956（2f4d3d1 + 51a5956，快进自 35afd99）— 放行（未接线，锁要求转 N1c）
+
+对照 e04d310 inbound_policy.go:147-161、:195-234。
+| 项 | 钉住版 | Rust | 结论 |
+|---|---|---|---|
+| `reconcile(false)` = worker 刷新 | :147-161 只刷 started&&dirty，先清 dirty，失败 needsRetry/warn/notify | `refresh_dirty` 返回是否失败，失败 → `Recoverable` | 一致（确认） |
+| `reconcile(true)` = 循环重试 | :195-199 local 先、取 max | `retry_if_needed` | 一致（确认，N1a §37 已审） |
+| 循环重试不在轮内唤醒 | :203-234 无 notify | 51a5956 断言 `notified` 不变 | 一致（确认） |
+| 计数 | :216 只在重试 +1 | `retry_count` 2 | 一致（确认） |
+清单外改动：无（只 bypass_rule_set.rs / _tests.rs，确认）。零 Go、fmt 净（确认）。
+测试：审查本地 `cargo +stable test -j1 -p core-ebpf-config` @51a5956 275 passed / 0 failed（确认；netproxy 报 274，差 1 条不影响结论，推断为计数时点不同）。
+随 N1c 复核（转 netproxy）：① worker 失败时 config `host.notify_tc_interface_update` 与 tc `refresh_dirty_rule_sets` 的 `notify_update` 会各发一次——
+单槽合并无可观察差异（推断），但须在 ext 适配器里二选一并加测试；② `host.policy_warn` 必须走 tc 传入的 `warnings`（同一 10 s 限流器，inbound.go:106）；
+③ 循环内重试回调（`retry_if_needed` 的 host / policy_backends）不得再 `lock(Interfaces)`（ext interfaces.rs:163 round 内已持）。
+本结果亦满足 V5 合入条件（N1a 之后一次完整 config 测试）。
+
+## 43. N2：test/netproxy-n2-b2@c324ab3（基于 integrate@2ecc63f）— 放行
+
+与 §39 独立结论一致。新增 `loop_wakes_are_exactly_the_pinned_select_cases`：穷尽 match，`Wake` 加回变体即编译失败，作为回归护栏合理（确认）；
+行号 interface_retry.go:239-247、:264-268、inbound_policy.go:159 核对无误（确认；§39 表中 `:155-158` 应读 `:155-159`）。
+port-baseline-diff.md B2 核实段与 §39 余项一致（refreshDirtyRuleSets 按 scope 归 N1c，WakePolicyUpdateIfDirty 归 B3）。
+测试：审查本地 `cargo +stable test -j1 -p core-ebpf-runtime-core` 72/0（确认）；fmt 净、零 Go（确认）。
