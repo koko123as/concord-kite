@@ -256,6 +256,87 @@ jobs:
       - name: UDP NAT service tests
         run: cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1
 
+  # Differential tests against the Go reference (docs/port-review-*.md): reF1nd/sing-box and
+  # sing-ebpf are fetched here at the commits the ports follow, outside the checkout, and only
+  # the test-only drivers in native/core-ebpf/goref are built from them. Go never enters the
+  # module or an artifact. CK_GOREF_REQUIRED=1 turns a missing driver into a failure instead of
+  # the local default skip.
+  core-ebpf-difftest:
+    runs-on: ubuntu-24.04-arm
+    # build-policy-update.sh compiles sing-box's protocol/ebpf test binary (several minutes)
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CK_GOREF_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      # (the runner context is not available in a job's env: the paths are set here)
+      - name: Reference paths
+        run: |
+          echo "CK_GOREF_DIR=$RUNNER_TEMP/goref" >> "$GITHUB_ENV"
+          echo "CK_GOREF_BIN=$RUNNER_TEMP/goref-bin" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Fetch the Go reference (outside the checkout)
+        run: |
+          set -eu
+          mkdir -p "$CK_GOREF_DIR"
+          fetch() { # repo dir commit
+            git init -q "$CK_GOREF_DIR/$2"
+            git -C "$CK_GOREF_DIR/$2" fetch -q --depth 1 "https://github.com/$1.git" "$3"
+            git -C "$CK_GOREF_DIR/$2" checkout -q FETCH_HEAD
+          }
+          fetch reF1nd/sing-box sing-box 8fcc40340e7596d4e65396c363e121b79eaaa5e4
+          fetch reF1nd/sing-ebpf sing-ebpf c897f17c110c125d9a7d3915c9ede699325dfbad
+      - name: Build the reference drivers
+        run: GOTOOLCHAIN=local native/core-ebpf/goref/build.sh
+      - name: Build the PolicyUpdater reference driver
+        run: GOTOOLCHAIN=local native/core-ebpf/goref/build-policy-update.sh
+      - name: Differential tests
+        working-directory: native/core-ebpf
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_lru
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_deadline_pool
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_client_state
+          cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_batch_scratch
+          cargo +stable test --release -j1 -p core-ebpf-tc --lib goref
+          # PolicyUpdater against sing-box inbound_policy.go (config/src/policy_update_goref.rs)
+          cargo +stable test --release -j1 -p core-ebpf-config --lib policy_update::goref
+
+  # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
+  # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
+  # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
+  # load); until then the job only proves the runner allows clsact and BPF map creation.
+  core-ebpf-privileged-tc:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner capabilities (clsact on a veth, netlink events)
+        run: |
+          set -eux
+          sudo ip link add ckv0 type veth peer name ckv1
+          sudo tc qdisc add dev ckv0 clsact
+          tc qdisc show dev ckv0 | grep -q clsact
+          timeout 5 ip monitor link > /tmp/links.log &
+          sleep 1
+          sudo ip link set ckv0 up
+          sleep 1
+          grep -q ckv0 /tmp/links.log
+          sudo tc qdisc del dev ckv0 clsact
+          sudo ip link del ckv0
+      - name: Privileged core-ebpf-tc tests (sudo)
+        working-directory: native/core-ebpf
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
+
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:
@@ -420,7 +501,7 @@ jobs:
       - name: Integration tests (cargo, against the packed concordd)
         working-directory: native/concordd
         env:
-          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, geo, service,
+          # native/concordd/tests/*.rs: settings, lock, static checks, gen, profile, kitecn, service,
           # api (panel API contract), daemon, panel_e2e (headless Chromium); they run
           # the static aarch64 binary that ships, not the one cargo builds
           CONCORDD: ${{ github.workspace }}/files/bin/concordd
