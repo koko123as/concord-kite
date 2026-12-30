@@ -706,3 +706,10 @@ monitor_linux_default.go:15-26 的 f：非 main 表（route_linux.go:1077-1078 �
 `decode_dump_until` 单测覆盖「其后畸形消息不被解码」与「他表默认路由不停」（确认）。Android 路径（出货）不变，仍读完整 dump（monitor_android.go 用 RouteListFiltered）。零 Go（确认）。
 测试（覆盖 §52、§53）：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-probe` @69541e4 89 passed / 4 ignored + goref_qj 1；`live_default_interface --ignored` 通过；fmt 净（确认）。
 合入顺序：n5-qj-framing → n5-encap → n5-mpls-routes → n5-linux-route-stop。
+
+## 54. 批 10 预核对（integ 本地 a79b260，尚未 push）— 确认
+
+五个 merge（ca767cf ← 8e1291c、822362d ← 86a92fe、fd4a05b ← d5a9aaa、83d4623 ← be9b65c、ccd238c ← fd4d5ce）的树均等于
+`git merge-tree --write-tree` 结果，即恰为 §44、§45、§46、§47、§48 放行内容（确认）。a79b260 只把 ext executor.rs 的
+`build_candidate_policy(…)` 调用合成一行（rustfmt，+1/-6，无语义改动，确认），补 §45 的 ext fmt。push 后若 SHA 不变无需复核；
+若 integ 重做合并，以 origin 为准重核。§50–§53（V8、N5 encap/mpls/linux-route-stop）尚未进批。
