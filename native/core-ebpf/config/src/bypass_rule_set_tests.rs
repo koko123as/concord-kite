@@ -428,3 +428,24 @@ fn worker_lifecycle() {
     // the loop's retry reaches the same locked state
     assert_eq!(rs.retry_if_needed(), PolicyOutcome::Settled);
 }
+
+// The tc::monitor UpdaterRuleSet contract: false = refreshDirtyRuleSets (:147-161, a failure reads
+// recoverable so the loop is woken), true = retryBypassRuleSetIfNeededLocked (:195-199).
+#[test]
+fn reconcile_maps_worker_refresh_and_loop_retry() {
+    let mut h = Host::new();
+    let mut s = scopes(&["a"], &[]);
+    s.start(&mut h).unwrap();
+    assert_eq!(s.reconcile(false, &mut h), PolicyOutcome::Settled);
+    h.cgroup.fail = Some("busy".into());
+    s.update_rule_set(false);
+    assert_eq!(s.reconcile(false, &mut h), PolicyOutcome::Recoverable);
+    assert!(s.local.needs_retry);
+    assert_eq!(h.notified, 1);
+    assert_eq!(s.reconcile(true, &mut h), PolicyOutcome::Recoverable);
+    h.cgroup.fail = None;
+    assert_eq!(s.reconcile(true, &mut h), PolicyOutcome::Settled);
+    assert_eq!((s.local.needs_retry, s.local.retry_count), (false, 2));
+    // the loop's retry (:195-234) runs inside the round and never wakes the loop itself
+    assert_eq!(h.notified, 1);
+}
