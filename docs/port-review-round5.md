@@ -1073,3 +1073,42 @@ Go 1.x syscall/syscall_unix.go:120-132（Errno.Is）。全部为读代码逐行�
   （路由列举失败同样跳过本族剩余，Go `continue` 在循环末尾，等价）；EADDRNOTAVAIL/ENOENT/ESRCH 忽略；默认路由补零长目的再删（host:115-126）。
 - D22（确认）：空名跳过、not-found 跳过、错误返回、MTU>0 取小、仍为 65535 则 1500（iso:26-47）。
 结论：**delivery.rs D1–D22 通过**（D16 偏差登记 b1b，非阻塞；D13 两条推断留 B2 生产 kernel 送审核）。hooks K1–K10 见 §72。
+
+## 72. B4 ext-7 第 3 部分：delivery hooks（95ed522，tc/src/delivery_hooks.rs K1–K10）— 通过；ext-7 R5 范围整体放行
+
+对照 sing-ebpf 57b271b runtime/tc_delivery_hooks.go（hk，全文 1-257）、tc_redirect_peer_probe.go:21-60（pp）、tc_netlink.go:301-307（tcLinkNotFound）。
+读代码逐行对照（确认）；单测沿用 §70 在 3a40e14 上的复跑（tc lib 389 passed / 6 ignored，含 delivery_hooks_tests）。
+- K1/K2 netkit（确认）：requested 先 `tcx` 再改 `netkit`；实验 (peer, headroom) 默认 (false,false)；peer 时先 probe，peer 取「selected==bpf_redirect_peer」；
+  首次原生 attach 失败且 peer||reserved：close hooks（失败返回 join(err, closeErr)），peer 时 Reject `bpf_redirect_peer/attach/netkit_peer_attach_failed`
+  + Verify `bpf_redirect/fallback`，再以 (false,false) 重试；成功 Verify `netkit/attach`；仍失败 Reject `netkit/setup/netkit_hook_unavailable`、close hooks
+  （失败返回 join）后落到 TCX（hk:27-60）。
+- K3 TCX（确认代码 = hk:61-79）：无 return 程序→`TC eBPF program is unavailable`；host ingress 挂 return、ns 内 peer ingress 挂 delivery（持有 UDP lookup
+  link 时取 sk_lookup 变体）；成功 Verify `tcx/attach`，失败 Reject `tcx/attach/tcx_hook_unavailable` 并 close hooks。
+  **定案「TCX 不做」（推断可接受）**：与总定案「TCX 不做」及 dataplane_attach 同口径；生产 attach_tcx 恒失败时行为等同 Go 在无 TCX 内核上的路径
+  （记 tcx_hook_unavailable 后走 clsact），可观测差异仅在于选择记录里的 err 文本。附带后果：netkit 的 peer 实验（默认关）在本移植里必然回退原生。
+- K4 clsact（确认，hk:80-100）：ensure clsact→return filter `sb_tc_return`/0x5349（TC_RETURN_FILTER_HANDLE）→ns 内 ensure clsact + `sb_tc_deliver`/0x5346，
+  程序按是否持有 UDP lookup 选 sk_lookup 变体；错误原样返回；成功 Verify `clsact/attach`。
+- K5 attachNativeDelivery（确认，hk:103-161）：PrivateLookupReady 否→`native netkit requires registered SOCKMAP listeners`；记 generation；
+  LoadPrivateLookup(peer index, gen)；ns 内 AttachNetNs，nil→`missing private lookup link`；LoadNetkitDeliveryPrograms 后先存 programs（attach 失败也由
+  close 回收，同 Go）；peer：ns 内 TCX 挂 programs[0]，否则 netkit primary；return 为 netkit peer（ifindex 用 host，同 Go）；关闭 UDP lookup link（失败返回）；
+  记 reserved；UDP 启用时置 `udp_private_lookup`，由 delivery.rs 在 hooks 成功后改写为 mode `private_sk_lookup`、无 selection/fallback——
+  Go 在 attachIsolatedHooks 内改写，二者之间（hk 返回到 iso:199 之间）无其他读取，等价（确认）。programs 少于 2 个两边都会越界 panic（同 Go）。
+- K6 closeDeliveryHooks（确认，hk:163-186）：delivery→return hook→private lookup link（首错中止、其余保留）；Collection.Close 无返回值，Rust 忽略错误并取走；
+  netkit programs 逐个关、首错中止保留其余。
+- K7 deliveryHookAttached（确认）：None / fd<0→false；Info 错误为 EBADF/EBADFD/ENODEV/ENOENT（tcLinkNotFound 即 ENODEV/ENOENT/LinkNotFoundError）→false，
+  其余返回；非 TCX/netkit→false；比较 ifindex 与挂载点。os.ErrClosed 无 errno，由 fd<0 覆盖（推断，依赖生产 HookResource::fd 关闭后为负）。
+- K8 isolatedHooksHealthy（确认，hk:212-257）：netkit：private lookup 与其 link 皆在、link Info 错误返回；peer redirect 时查 peer 的 TCX ingress（不进 ns，同 Go），
+  否则 host 的 netkit primary；return hook 查 peer index 的 NetkitPeer；TCX：host return hook 后在 ns 内查 delivery hook。
+- K9 selectSharedRedirect（确认，pp:21-36）：两侧皆 veth 才 probe；否则 backend 有 requested 时取 ordinaryRedirect(`delivery_link`)，字段逐一同。
+- K10 probeSharedRedirect（确认，pp:38-60）：requested 空不动；ready 则 probe，再无条件释放 return hook 与 return filter（两者都执行后 join，
+  失败 cause `detach TC peer probe`），成功 Verify `bpf_redirect_peer/runtime_probe`，失败 Reject `redirect_peer_delivery_failed`；否则/之后 Verify
+  `bpf_redirect/fallback`。probePeer 本体在 HookKernel::probe_peer（B2 生产实现，未审）。
+- 其余接口（确认）：attach_udp_lookup 的 nil link 视为成功（Go 同样置 mode sk_lookup）；private_generation 仅在持有 private lookup 时 Some（对应
+  `privateLookup != nil &&`）；repair 用的 attach_return/delivery_filter 内含 ensure clsact + attachTCFilter，delivery 程序按 UDP lookup 选择（iso:486-506）。
+- 重复函数（确认，不阻塞）：probe default_iface.rs:177 与 delivery.rs:339 的 `is_tc_delivery_interface` 实现相同，tc 已依赖 probe（interfaces.rs:27 用 probe 版）；
+  建议 delivery.rs 改为 `pub use core_ebpf_probe::default_iface::is_tc_delivery_interface` 并保留 D4 单测（b1b，非阻塞）。
+- 65c649f 自动合并处 tc/src/lib.rs（确认）：95ed522→3a40e14 只有 integrate 带来的 `bypass_host` 加入、`target` 移除；delivery/delivery_hooks 模块声明未动。
+- **留 B2 核（推断）**：生产 HookKernel/HookBackend 的 fd 语义（关闭后为负、filter 资源 close 即 detach、program_fd 与 Go 的 *ProgramFD/ *Program 一一对应）、
+  probe_peer、KernelError errno 文本（§70 登记 B6）。
+结论：**delivery_hooks.rs K1–K10 通过**。连同 §70（§62.2/§62.4）、§71（D1–D22），**R5 范围（1d83a47..3a40e14）整体通过，ext-7 至 3a40e14 可放行**；
+非阻塞跟进三条交 b1b：D16 出错时 replace 应为 true（§71）、is_tc_delivery_interface 去重、B6 errno 文本。a16c32b 及以后（B2）另行送审。
