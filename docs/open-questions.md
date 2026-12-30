@@ -328,3 +328,12 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
   `ReadPacketContext`）；新增 `read_packet_into`（:614-626 `ReadPacket`：缓冲满 → `io.ErrShortBuffer` 且丢包，否则拷能放下的
   部分）。单测 `d1_wait_packet_checks_the_deadline_before_the_queue`、`d1_wait_packet_after_close_is_closed`、
   `d1_read_packet_short_buffer`；原 `read_deadlines_and_close_wake_readers` 改用连接 deadline。
+
+### B8：源 MAC 不规范化（第五轮，netproxy）
+
+- 决定：`config/src/policy.rs::compile_scope_policy` 去掉 `canonicalize_mac_addresses`（排序 + 去重），源 MAC 按规则顺序原样追加、
+  保留重复。参考：CHIZI-0618/sing-ebpf @57b271b `internal/core/policy_compiler.go`:128-137（无 `canonicalizeMACAddresses`，
+  该函数只在 c897f17 :140-141）；图容量按原长度（`policy_runtime.go`:335-340 `sourceMACMapCapacity`）。理由：用户定案 1、2
+  （docs/port-baseline-diff.md B8，verify-6）。单测 `b8_source_macs_keep_rule_order_and_duplicates`。
+- 未动（登记）：`action_policy.rs` 的 fingerprint `canonical_macs` 属 B4（pre_match/fingerprint 整体退役）；`tc/src/policy_update.rs`
+  的 `canonical_macs` 属 c897f17 `UpdatePolicy`（B1/B7，钉住版没有运行期整体策略更新）。
