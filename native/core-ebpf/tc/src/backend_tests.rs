@@ -217,3 +217,42 @@ fn k8_close_waits_for_the_sweep_lock() {
     t.join().unwrap().unwrap();
     assert!(b.is_closed());
 }
+
+/// K9 tc.go:1459-1462, 1468: Close takes the flow store's access (the return-route state is only
+/// reached through it) before `runtime.close`: a lookup in flight when Close starts finishes on
+/// open maps, and the object is closed only after it.
+#[test]
+fn k9_close_waits_for_a_lookup_in_flight() {
+    let s = Shared::default();
+    let assignment = FakeMap::new();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    // only the first lookup waits (the store looks the key up again for an unsettled record)
+    let first = std::sync::atomic::AtomicBool::new(true);
+    *assignment.on_lookup.lock().unwrap() = Some(Box::new(move |_| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }
+    }));
+    let mut l = loaded(&s);
+    l.assignment = Box::new(assignment);
+    let b = Arc::new(TcBackend::assemble(&prepared(), l, || Ok(())).unwrap());
+    let b1 = b.clone();
+    let lookup = std::thread::spawn(move || {
+        let src = "10.0.0.2:40000".parse().unwrap();
+        let dst = "1.1.1.1:443".parse().unwrap();
+        b1.store().lookup_assignment(6, src, dst, 3, false)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("the lookup reached the map");
+    let b2 = b.clone();
+    let close = std::thread::spawn(move || b2.close());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(s.log().closes.is_empty(), "the object is not closed under a lookup in flight");
+    release_tx.send(()).unwrap();
+    let _ = lookup.join().unwrap();
+    close.join().unwrap().unwrap();
+    assert_eq!(s.log().closes.len(), 1);
+    assert!(b.is_closed());
+}
