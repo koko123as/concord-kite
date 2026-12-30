@@ -53,6 +53,7 @@ pub mod dataplane_reconcile;
 pub mod dataplane_start;
 pub mod delivery;
 pub mod delivery_hooks;
+pub mod delivery_kernel;
 pub mod error;
 pub mod flow;
 pub mod interface_lock;
