@@ -189,6 +189,17 @@ func main() {
 			if picked != nil {
 				r.Res = table.setCgroupReplyBinding(key, picked, dest, redir)
 			}
+		case "burst":
+			// 70 reply aliases in a row: crosses udpReplyAliasLimit (64)
+			if picked != nil {
+				n := 0
+				for range 70 {
+					if table.setCgroupReplyBinding(key, picked, dest, redir) {
+						n++
+					}
+				}
+				r.Res = n
+			}
 		case "direct_reply":
 			if picked != nil {
 				r.Res = table.setDirectReplyBinding(key, picked, dest)
@@ -222,7 +233,9 @@ func main() {
 				sort.Strings(as)
 				sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 				r.Res = map[string]any{"redirects": strings.Join(rs, ","), "assignments": strings.Join(as, ";"), "returns": ids}
-				// the inbound releases what a retired session held (tc_connection / lifecycle)
+				// the inbound releases what a retired session held (tc_connection / lifecycle);
+				// in id order, since tcReturns comes in map order (udp_client_state.go:452)
+				sort.Slice(c.tcReturns, func(i, j int) bool { return c.tcReturns[i].ID < c.tcReturns[j].ID })
 				for _, h := range c.tcReturns {
 					h.Release()
 				}
