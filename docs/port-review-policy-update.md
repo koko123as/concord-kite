@@ -72,3 +72,19 @@
 ## 未完成
 
 - PolicyUpdater 的 Go/Rust proptest 差分没做（需要在 Go 侧抽出一个不依赖 `adapter.Router` 的驱动，本轮用量不够）。
+
+## 补充（test/port-verify-3，第二个验证代理）
+
+- **差分已做**（config/src/policy_update_goref.rs + goref/policyupdate/，驱动真实 sing-box 8fcc403 `*Inbound`）：
+  状态机 512 例（每例 1–13 步：规则集更新含超 65536 条导致编译失败、规则状态变化、wake/retry 两种 reconcile，
+  有/无始终失败的 TC 后端）+ `applyCompiledPolicyToBackends` 512 例（1–3 个脚本化后端，正向/回滚各自成功、失败、
+  容量错误，可要求重建）。每步比对 outcome、两个 scope 的全部字段、TC 后端版本、零指纹标志、待处理 wake、订阅数。
+  修 P1 后全部一致（确认）。
+- P1：已修（267e4d1），差分首轮正是在这里不一致（确认）。
+- P5：**无可观察差异**（确认）。Go 候选指纹的 `destinations` 恒为非 nil 空切片（compileBypassCIDRDecisions 用
+  `make(...,0,n)`，`slices.Clone` 保留非 nil），所以候选永远不等于零值；ports/MAC 的 nil 与空在同一配置下各轮一致，
+  不会只因 nil/空涨版本。差分中 Go 出现「部分 nil、部分非 nil」的指纹约 5000 次，expected_version 与零指纹标志仍逐步一致。
+- P2：已修（33d74a6），ext 用一个 `WarningLimiter`。诊断里的 last policy warning 仍未接（随 d.8）。
+- D2：已修（b0a9ecc），首条路由 ifindex 0 走 `link_name(0)` 失败 → 「check interface」+ 1 秒重查 + 保留旧接口。
+- maintenance_test.go：两条部分覆盖已补齐（7210ca3）；SweepReportsIndependentMapValidity 登记在 MIGRATION.md。
+- 差分未覆盖：WARN 文字（P6）、stop 后复用（P3/P4）、Go 侧路由规则（concord pre-match 恒空，按设计不测）。
