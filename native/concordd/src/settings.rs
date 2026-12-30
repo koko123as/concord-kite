@@ -1191,7 +1191,13 @@ mod tests {
         assert!(v("PROXY_PACKAGES", "").is_ok());
         assert_eq!(v("PROXY_PACKAGES", "x:com.a").unwrap_err(), "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名");
         assert!(v("PROXY_PACKAGES", ":com.a").is_err() && v("PROXY_PACKAGES", "10:").is_err());
-        assert!(v("EBPF_UDP_TIMEOUT", "4294967295").is_ok());
+        // inclusive upper bound (was GEO_UPDATE_HOURS 168); values longer than 6 digits are refused
+        // like the shell API did (`${#v} -le 3` there), so EBPF_UDP_TIMEOUT's own maximum is not
+        // reachable from the panel
+        assert!(v("REV_KEEP", "100").is_ok());
+        assert_eq!(v("REV_KEEP", "101").unwrap_err(), "REV_KEEP 要在 1 到 100 之间");
+        assert!(v("EBPF_UDP_TIMEOUT", "999999").is_ok());
+        assert!(v("EBPF_UDP_TIMEOUT", "4294967295").is_err());
     }
 
     #[test]
