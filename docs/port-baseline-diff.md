@@ -107,6 +107,7 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
     （`max(len, maxDestinationCIDRPolicyEntries)`）。
   - 钉住版 TCBackend 没有 `enableLocal/enableShared/*Cap/policy/policyOps` 字段（旧 :230-237, :462-472），
     `Close` 不清 `b.policy`（旧 :1508）；`UpdateLocal/SharedDestinationDecisions` 不回写 `policy.*InitialBypass`（旧 :1174-1217）。
+- 同一模式也在 cgroup 与 shared 后端（确认，B1c/B1d 移植时照钉住版）：`cgroup_maps.go:80` `cgroup_bypass_port` = `max(len,1)`（旧 `max(len, TCPolicyPortCapacity)`）、`:109` `addForceMapOverrides`（旧 Dynamic 版）；`shared_network_backend.go` `shared_{include,exclude}_source_mac` 无 NO_PREALLOC、`shared_bypass_port` = `max(len,1)`。`TC_POLICY_PORT_CAPACITY`（4096）在钉住版仍是配置期上限校验（config.rs:393），只是不再用来预留图容量。
 - 现状：`loader/src/plan.rs`（注明 c897f17）、`tc/src/policy_update.rs`；b1b 下一步 PrepareTC 的 mapOverrides 纯函数。
 - 决定：按钉住版容量与标志（`max(len,1)`；MAC 表不带 NO_PREALLOC）。单测逐表断言 (type, max_entries, flags)。归属：b1b。
 - 另：sing-ebpf `api.go` 钉住版没有 `MaxSourceCIDRPolicyEntries` / `MaxSourceMACPolicyEntries` /
