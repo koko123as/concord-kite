@@ -582,3 +582,31 @@ docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否�
 行号 interface_retry.go:239-247、:264-268、inbound_policy.go:159 核对无误（确认；§39 表中 `:155-158` 应读 `:155-159`）。
 port-baseline-diff.md B2 核实段与 §39 余项一致（refreshDirtyRuleSets 按 scope 归 N1c，WakePolicyUpdateIfDirty 归 B3）。
 测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-runtime-core` 72/0，新测试在列（确认）；fmt 净、零 Go（确认）。
+
+## 44. V6-N1b：test/verify-10-n1b@8e1291c（ed7e36e merge feat/netproxy-b1@51a5956 + 8e1291c，基于 integrate@2ecc63f）— 放行
+
+8e1291c 只改 `config/tests/goref_bypass_rule_set.rs`（+11/-1，确认）：加 `Op::Reconcile{is_retry}`，Rust 侧调 `scopes.reconcile`；Go 驱动
+（仓库外 zz_ckdiff_b1_test.go:246-258）`true` → `retryBypassRuleSetIfNeededLocked`，`false` → `refreshDirtyRuleSets` 后以本步 `ckNotifs>0`
+判 recoverable；每步比较 res/calls/lines/notify 计数与两 scope 全状态（确认）。行号 inbound_policy.go:157-159 正确（确认）。
+无 CK_GOREF_BIN 时跳过、`CK_GOREF_REQUIRED=1` 强制（确认，tests 行 60-66）。零 Go、无本机路径（确认）。
+测试：审查本地 touch 后 `CK_GOREF_BIN=<驱动目录> CK_GOREF_REQUIRED=1 cargo +stable test -j1 -p core-ebpf-config --test goref_bypass_rule_set`
+跑 2 次 × 512 例 0 差异（确认；CK_GOREF_BIN 是目录，harness 拼 `goref-b1`）。注意：同时设 CK_GOREF_BIN 跑整个 config 会让 lib 内
+`policy_update::goref` 两条用 b1 驱动而失败——不是回归，跑差分时须 `--test goref_bypass_rule_set` 限定（确认）。合入须在 feat/netproxy-b1 之后。
+
+## 45. N4/B4：feat/netproxy-b4@86a92fe（基于 integrate@2ecc63f，单提交）— 放行（ext 未本地编译，靠 CI；两处小注释跟进）
+
+决定（netproxy）：按钉住 e04d310 退役 pre_match。对照 action_policy.go:99-116、:118-171、:178-185、:187-210，lifecycle_start.go:564-587；
+`grep -n 'preMatch\|PreMatch\|supportsSharedSourceMACPolicy' protocol/ebpf/*.go`（非测试）为空（确认）。
+| 项 | 钉住版 | Rust@86a92fe | 结论 |
+|---|---|---|---|
+| 私有前缀表 | :99-116 13 项 | `EBPF_PRIVATE_DESTINATION_PREFIXES` 13 项同序 | 一致（确认） |
+| compileActionPolicy | :118-171 只读 inbound 选项；initial = 两 scope pass CIDR | `compile_action_policy` → `build_candidate_policy(&[],&[],…)`，无动态 CIDR 时等价 | 一致（确认） |
+| fakeIPForceInterceptRequired | :187-210 无前缀 false → ICMP reply true → scope 自身选项 | 同序同项，`has_rule_sets` 外传 | 一致（确认） |
+| needsLPMPolicy | :564-587 五段，无 preMatch | config `needs_lpm_policy` 与 runtime-core start.rs 同五段 | 一致（确认） |
+| 退役登记 | — | MIGRATION.md 新节列 9 条删除用例 + 2 条断言 | 合规（确认） |
+清单外改动：无（9 文件均为 pre_match 删除的直接连带，确认）。零 Go（确认）。
+测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-config -p core-ebpf-runtime-core`：config lib 268 + goref 1（跳过）、runtime-core 71，全绿；
+fmt 净（确认）。ext 改动只删 import / 参数 / 4 字段初始化，本地未编（无替身时间），以 CI core-ebpf-ext 作业为准（推断可编）。
+跟进（非阻塞）：① ext executor.rs `RtPolicy {` 里残留注释「concord's pre-match is always empty」已无所指，下次改 executor.rs 时删；
+② docs/ebpf-config.md 若仍描述预匹配（Q1），随 B3 文档更新改为「钉住版无 pre_match」。
+合入提示（integ）：与 b1b 的 ext executor.rs 改动可能文本冲突（netproxy 自报 :21、:110、:160-163、:211）。
