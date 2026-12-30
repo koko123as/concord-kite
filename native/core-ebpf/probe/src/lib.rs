@@ -17,6 +17,7 @@
 pub mod bpf;
 pub mod cgroup;
 pub mod default_iface;
+pub mod go_errno;
 pub mod kernel_compat;
 pub mod netlink;
 pub mod tc;

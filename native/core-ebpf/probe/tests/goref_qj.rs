@@ -365,9 +365,14 @@ fn rule_and_route_dumps_decode_like_go() {
         let go = go.trim_end();
         assert!(!go.is_empty(), "goref-qj closed its output");
         let rust = if rule {
-            rust_answer(default_iface::decode_dump(&grams, RTM_NEWRULE, |m| parse_rule_message(m).map(Some)), rule_line)
+            rust_answer(
+                default_iface::decode_dump(&grams, default_iface::DumpCall::Collect(RTM_NEWRULE), |m| {
+                    parse_rule_message(m).map(Some)
+                }),
+                rule_line,
+            )
         } else {
-            let all = default_iface::decode_dump(&grams, RTM_NEWROUTE, parse_route_message);
+            let all = default_iface::decode_dump(&grams, default_iface::DumpCall::Iter, parse_route_message);
             rust_answer(all.map(|v| v.into_iter().filter(|r| r.table == table).collect()), route_line)
         };
         if rust.trim_end() != go {

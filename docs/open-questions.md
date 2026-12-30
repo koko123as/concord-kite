@@ -318,8 +318,16 @@ concord 没有对应物、只能近似的地方，全部标「推断」：
      linux/fib_rules.h）。原实现在 Android 上永远读不到 netd 的 `fwmark 0x0/0xffff` 规则 → 默认表找不到 → 一直 ErrNoRoute（推断：
      真机上 owned monitor 拿不到默认接口）。
   未移植（登记）：`RTA_ENCAP` 的 MPLS/SEG6/SEG6_LOCAL/BPF 解码器报错、AF_MPLS 路由的 `RTA_DST`/`RTA_NEWDST` 解码（Rust 按 AF_INET/AF_INET6
-  分两次 dump，内核不会回 MPLS 路由，推断不可达）；消息分帧仍用 `parse_messages` 的未对齐检查（Go `ParseNetlinkMessage` 按对齐长度
-  判越界，最后一条消息长度未对齐时 Go 报 EINVAL），与 b1b 的 N1–N3 同口径另做。
+  分两次 dump，内核不会回 MPLS 路由，推断不可达）。
+  分帧（N5，fix/n5-qj-framing，已实现）：`default_iface` 的 rule/route dump 改按 Go `syscall.ParseNetlinkMessage`
+  （syscall/netlink_linux.go:125-146：按**对齐**长度判越界 → 整个数据报 EINVAL，不足 16 字节的尾巴忽略）与 sagernet/netlink
+  b006b90 `ExecuteIter`（nl/nl_linux.go:542-606）：数据报 < 16 字节「Got short response from netlink」（:803-805）；发送方 portid 非 0
+  「Wrong sender portid N, expected 0」；Seq 不符「Wrong Seq nr N, expected M」；portid 不符跳过；NLMSG_DONE / NLMSG_ERROR 读
+  `Data[0:4]`，0 结束（ack 也结束，原 Rust 继续读）、非 0 为 `syscall.Errno(-errno)`（Go 文案表，go_errno.rs，原 Rust 把带错误的
+  DONE 当成功），echo 之后的 NLMSGERR_ATTR_MSG 追加「: msg」，越界处 Go panic → 整表失败；resType 不符先跳过，再看 NLM_F_MULTI，
+  没有就结束。路由走 `ExecuteIter(.., 0, f)`（route_linux.go:1059，所有类型都解码，第一处解码错即停），规则走 `Execute(RTM_NEWRULE)`
+  （rule_linux.go:206-218，整个 dump 收完再解码）。单测 `n5_*` 17 条。`request_messages`（sing-ebpf 预检的 LinkList 等，
+  vishvananda/netlink）不在本项。
   单测：`probe/src/default_iface.rs` `qj_*` 共 26 个（每个注上游行号）。
   9. **差分（第七轮 verify-3）**：`probe/tests/goref_qj.rs` 把随机 rule/route dump（各种属性类型、长短/未对齐长度、multipath、
      metrics、克隆路由、截断 rtmsg）同时喂给仓库外的 Go 驱动（sagernet/netlink b006b90 真 `RuleList(FAMILY_ALL)` /
