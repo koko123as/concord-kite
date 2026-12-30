@@ -643,5 +643,17 @@ impl DefaultInterfaceMonitor {
     }
 }
 
+/// interface_events.go:274-280 `currentDefaultInterfaceName`: the default interface the monitor
+/// holds, through `hostDefaultInterfaceName` (:282-288; a delivery pair's host end is empty).
+/// concord has no core monitor that keeps the value current between calls, so the caller's
+/// listener-lifetime monitor is checked once first (`postCheckUpdate`, monitor_shared.go:87-115):
+/// a new default replaces the held one, `ErrNoRoute` clears it, and a failed check is logged
+/// ("check interface: ") and keeps the previous one (inferred, docs/open-questions.md Q-D2).
+pub fn current_default_interface_name(monitor: &DefaultInterfaceMonitor) -> String {
+    monitor.post_check_update();
+    let current = monitor.default_interface();
+    crate::interfaces::host_default_interface_name(current.as_ref().map(|i| i.name.as_str())).to_string()
+}
+
 #[cfg(test)]
 mod tests;
