@@ -13,9 +13,8 @@
 //! the TC backend as a [`crate::target::TcPolicyTarget`]. [`RuleSetRetry`] stays for a caller that
 //! keeps the states outside an updater (tests, B1c).
 //!
-//! Still outside (TODO(ext b.8)): the [`TcInterfaceUpdater`] implementation (netlink link/address
-//! events, `updateTCInterfaces`, `repairTCInfrastructure`, the default interface from
-//! `probe::default_iface`).
+//! The pass itself is [`crate::interfaces::update_tc_interfaces`]; the netlink subscription that
+//! wakes the loop is `rtnl_monitor`; ext's `interfaces.rs` joins them to the inbound.
 
 use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
 use core_ebpf_runtime_core::retry::{
@@ -35,6 +34,16 @@ pub fn component_outcome(outcome: PolicyOutcome) -> ComponentOutcome {
 pub trait TcInterfaceUpdater {
     /// updateTCInterfaces: reconcile attachments, delivery and routes; report each component.
     fn update(&mut self) -> TcUpdateOutcome;
+    /// One full round with the bypass rule-set retry. Upstream runs the retry inside
+    /// `updateTCInterfaces` (interface_reconcile.go:96), after the assignment sweep request and
+    /// before the network-generation / inventory steps; an updater that follows that order
+    /// ([`crate::interfaces::update_tc_interfaces`]) overrides this. The default keeps the earlier
+    /// order (interface steps, then the retry).
+    fn update_with_rule_set(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
+        let mut outcome = self.update();
+        outcome.bypass_rule_set = rule_set();
+        outcome
+    }
     /// tcInterfaceHealthCheck's cheap half: true when the attachments are intact and the drift
     /// tick can skip the full reconcile.
     fn healthy(&mut self) -> bool {
@@ -90,10 +99,8 @@ pub fn run_tc_interface_monitor_with_updater(
     let mut health = || cells.borrow_mut().0.healthy();
     let mut update = || {
         let mut c = cells.borrow_mut();
-        let mut outcome = c.0.update();
-        let b = &mut c.1;
-        outcome.bypass_rule_set = component_outcome(b.rule_set.reconcile(true, b.warnings));
-        outcome
+        let (updater, b) = &mut *c;
+        updater.update_with_rule_set(&mut || component_outcome(b.rule_set.reconcile(true, b.warnings)))
     };
     let mut policy = || {
         let mut c = cells.borrow_mut();
@@ -125,11 +132,11 @@ pub fn run_tc_interface_monitor(
     let mut health = || cells.borrow_mut().0.healthy();
     let mut update = || {
         let mut c = cells.borrow_mut();
-        let mut outcome = c.0.update();
-        if let Some(rs) = c.1.as_mut() {
-            outcome.bypass_rule_set = rs.retry_if_needed();
+        let (updater, rule_set) = &mut *c;
+        match rule_set.as_mut() {
+            Some(rs) => updater.update_with_rule_set(&mut || rs.retry_if_needed()),
+            None => updater.update(),
         }
-        outcome
     };
     let has_rule_set = cells.borrow().1.is_some();
     let mut policy = || cells.borrow_mut().1.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
@@ -265,6 +272,36 @@ mod tests {
         run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut rs, &mut |_| warned += 1);
         assert_eq!(rs.0, vec![false, true]);
         assert_eq!(warned, 2);
+        assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
+    }
+
+    #[test]
+    fn updater_can_run_the_rule_set_inside_its_round() {
+        // interface_reconcile.go:94-97: sweep request, then the rule-set retry, then the rest
+        struct Ordered(Vec<&'static str>);
+        impl TcInterfaceUpdater for Ordered {
+            fn update(&mut self) -> TcUpdateOutcome {
+                unreachable!()
+            }
+            fn update_with_rule_set(&mut self, rule_set: &mut dyn FnMut() -> ComponentOutcome) -> TcUpdateOutcome {
+                self.0.push("sweep");
+                let rs = rule_set();
+                self.0.push("interfaces");
+                TcUpdateOutcome { bypass_rule_set: rs, ..TcUpdateOutcome::all(ComponentOutcome::Settled) }
+            }
+        }
+        struct Rs;
+        impl UpdaterRuleSet for Rs {
+            fn reconcile(&mut self, _: bool, _: &mut dyn FnMut(String)) -> PolicyOutcome {
+                PolicyOutcome::Recoverable
+            }
+        }
+        let mut updater = Ordered(vec![]);
+        let mut timer = Timer::default();
+        let mut src = Script(vec![Wake::Update], Instant::now());
+        run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut Rs, &mut |_| {});
+        assert_eq!(updater.0, vec!["sweep", "interfaces"]);
+        // the rule set's Recoverable armed the retry
         assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
     }
 

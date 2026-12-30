@@ -17,6 +17,8 @@
 //! - [`attach`]: clsact filter attach / detach per interface role with rollback
 //!   (`updateTCInterfaceAttachmentWithOps`); [`netlink`] is the rtnetlink implementation.
 //! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
+//! - [`interfaces`]: the interface monitor state, the network generation, the coordinated network
+//!   change and one `updateTCInterfaces` / health-check pass over the data-plane traits (b.8).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
 //! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
@@ -27,6 +29,7 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod flow;
+pub mod interfaces;
 pub mod janitor;
 pub mod monitor;
 pub mod netlink;
