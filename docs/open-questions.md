@@ -159,3 +159,18 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
 - 单测：`lru.rs` `u6_clock_is_whole_milliseconds`、`u6_sub_millisecond_lifetime_expires_at_once`、
   `u6_now_is_truncated_before_adding_the_lifetime`；原有用例改为比较毫秒值；`tests/goref_lru.rs` 差分改比原始毫秒值。
 
+
+### U7：timeout 被关掉的会话在 cleanup 里的处理（docs/port-review-udp-nat.md U7）
+
+- 决定：照 NetProxy。`cleanup_entry` 不再把「永不过期」（freelru `expire == 0`）当成直接返回；`PeekWithLifetime`
+  交出的是 `time.UnixMilli(0)`（1970，不是零值 `time.Time`），所以条目以「已到期」的 deadline 重新入队，cleanup
+  循环每一轮都会再弹出、再入队，直到会话关闭（健康检查失败被移除）、重新设了非零 timeout 或服务关闭。Rust 里 1970
+  对应 `lru::instant_at(0)`（时钟原点，早于服务设的所有 deadline，同样立即到期）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat_cleanup.go`:158-180（`popDue` 内层循环 + `cleanupEntry` 的
+  `lifetime.IsZero()`）、`udp_nat.go`:839-856（`SetTimeout(0)` 只 `cleanup.remove`）；sagernet/sing @36ef201
+  `contrab/freelru/lru.go`:718-728（`time.UnixMilli(expire)`）。
+- 理由：用户定案要求行为一致。这是 Go 的空转缺陷（CPU 忙等，非 panic），只在「cleanup 已弹出条目、尚未拿到
+  cacheAccess 时 `SetTimeout(0)` 插进来」的竞态里出现（推断，未在真机复现）；NetProxy 下 `SetTimeout` 只由 sing
+  `canceler`（common/canceler/packet.go:30）以路由给的 UDP 超时调用，正常不为 0，所以实际几乎不可达（推断）。
+- 单测：`service_tests.rs` `u7_cleanup_requeues_a_disabled_timeout_already_due`（直接驱动 `cleanup_pop_due` /
+  `cleanup_entry` 复现竞态顺序：重新入队且已到期、连续多轮都入队、关闭后移除且不再入队）。

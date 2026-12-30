@@ -309,12 +309,12 @@ impl Shared {
         let mut removed = Vec::new();
         let found = cache.peek_with_lifetime(&conn.key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.evicted(removed);
+        // Go also returns on `lifetime.IsZero()`, which `time.UnixMilli(expire)` never is: a session
+        // whose timeout was disabled (expire 0 = 1970) is re-queued already due, and the cleanup
+        // loop keeps re-queuing it until it closes or gets a timeout again (U7, as NetProxy does)
         let Some((current, expire)) = found else {
             return;
         };
-        if expire == 0 {
-            return;
-        }
         if !Arc::ptr_eq(&current, conn) {
             return;
         }

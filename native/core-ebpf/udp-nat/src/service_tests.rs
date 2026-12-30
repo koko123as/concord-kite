@@ -581,3 +581,42 @@ fn service_close_closes_every_session_once() {
     s.release_socket(1);
     assert_eq!(s.diagnostics().socket_release_events, 0, "release after close is ignored");
 }
+
+/// U7 — sing-box beta.6-reF1nd.1 `udp_nat_cleanup.go`:168-180 with freelru `PeekWithLifetime`
+/// (sagernet/sing @36ef201 `contrab/freelru/lru.go`:718-728): the cleanup task popped the entry,
+/// then `SetTimeout(0)` (udp_nat.go:839-856) ran before `cleanupEntry` took the cache lock. The
+/// lifetime comes back as `time.UnixMilli(0)`, not the zero `time.Time`, so the entry is re-queued
+/// already due, again on every pass, until the session closes.
+#[test]
+fn u7_cleanup_requeues_a_disabled_timeout_already_due() {
+    let (tx, rx): (Sender<_>, _) = channel();
+    let tx = Mutex::new(tx);
+    let s: Svc = UdpNatService::new_idle(
+        move |n: NewSession<UdpSessionKey>| {
+            let _ = lock(&tx).send((n.context, n.conn));
+        },
+        |k: &UdpSessionKey, _, _, _: &()| Some(Prepared { context: *k, writer: Arc::new(NopWriter), on_close: None }),
+        Duration::from_secs(60),
+    );
+    s.new_packet(key(UdpSessionScope::LocalTc, 0), &[b"x"], addr(SRC), addr(DST), &());
+    let (_, c) = recv(&rx);
+    let popped = s.shared.cleanup_pop_due(Instant::now() + Duration::from_secs(61)).expect("scheduled at creation");
+    assert!(c.set_timeout(Duration::ZERO));
+    assert!(s.next_cleanup().is_none(), "SetTimeout(0) found nothing left to remove");
+    s.shared.cleanup_entry(&popped);
+    let due = s.next_cleanup().expect("re-queued at UnixMilli(0)");
+    assert!(due <= Instant::now(), "already due");
+    for _ in 0..3 {
+        let again = s.shared.cleanup_pop_due(Instant::now()).expect("due again");
+        s.shared.cleanup_entry(&again);
+        assert!(s.next_cleanup().is_some_and(|d| d <= Instant::now()), "every pass re-queues it");
+    }
+    assert!(!c.is_closed());
+    // closing ends it: the closed session fails the health check and is removed
+    c.close();
+    while let Some(e) = s.shared.cleanup_pop_due(Instant::now()) {
+        s.shared.cleanup_entry(&e);
+    }
+    assert!(s.next_cleanup().is_none());
+    assert_eq!(s.peek_lifetime(c.key()), None);
+}
