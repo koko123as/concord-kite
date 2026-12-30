@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::settings::Ini;
 use crate::timer::Waiter;
 use crate::util::{
-    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token,
-    trim_log, valid_id, Limit, Paths, STATE_LOCK,
+    current_id, digits, kv_get, log, meta_set, now_secs, read_text, redact, run_service, tail_lines, token, trim_log,
+    valid_id, Limit, Paths, STATE_LOCK,
 };
 
 static WAITER: OnceLock<Waiter> = OnceLock::new();
@@ -248,13 +248,7 @@ mod tests {
         // GEO_AUTO_UPDATE / GEO_UPDATE_HOURS are retired: a line left over plans nothing
         let ini = Ini::parse("SUB_AUTO_UPDATE=1\nGEO_AUTO_UPDATE=1\nGEO_UPDATE_HOURS=3\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
         let v = plan(&p, &ini, 0, 0);
-        assert_eq!(
-            v,
-            vec![
-                (1000 + 24 * 3600, Job::Profile("pa".into())),
-                (999999, Job::Profile("pc".into()))
-            ]
-        );
+        assert_eq!(v, vec![(1000 + 24 * 3600, Job::Profile("pa".into())), (999999, Job::Profile("pc".into()))]);
         let ini = Ini::parse("SUB_AUTO_UPDATE=0\nGEO_AUTO_UPDATE=0\nEBPF_LOCAL_BYPASS_CN=0\nEBPF_SHARED_BYPASS_CN=0\n");
         assert!(plan(&p, &ini, 0, 0).is_empty());
         // kite-cn (default on): due now while run/providers/kite-cn.txt is missing, else a day after
