@@ -165,6 +165,7 @@ dependencies = [
  "core-ebpf-maps",
  "core-ebpf-probe",
  "core-ebpf-runtime-core",
+ "core-ebpf-selfbypass",
  "libc",
  "proptest",
  "serde_json",
