@@ -158,8 +158,10 @@ dependencies = [
 name = "core-ebpf-tc"
 version = "0.1.0"
 dependencies = [
+ "aya",
  "core-ebpf-abi",
  "core-ebpf-config",
+ "core-ebpf-loader",
  "core-ebpf-maps",
  "core-ebpf-probe",
  "core-ebpf-runtime-core",
