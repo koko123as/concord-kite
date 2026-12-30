@@ -350,6 +350,9 @@ impl PolicyUpdater {
     }
 
     /// Replaces a scope's explicit rule sets; the next plan subscribes and drops accordingly.
+    /// Test-only (P8, docs/port-review-policy-update.md): Go's explicit rule sets are fixed when the
+    /// inbound is built, and nothing outside the unit tests calls this.
+    #[cfg(test)]
     pub fn set_explicit_rule_sets(&self, shared: bool, tags: &[String]) {
         let mut inner = lock(&self.inner);
         let scope = inner.scope(shared);

@@ -263,7 +263,8 @@ jobs:
   # the local default skip.
   core-ebpf-difftest:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    # build-policy-update.sh compiles sing-box's protocol/ebpf test binary (several minutes)
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -292,6 +293,8 @@ jobs:
           fetch reF1nd/sing-ebpf sing-ebpf c897f17c110c125d9a7d3915c9ede699325dfbad
       - name: Build the reference drivers
         run: GOTOOLCHAIN=local native/core-ebpf/goref/build.sh
+      - name: Build the PolicyUpdater reference driver
+        run: GOTOOLCHAIN=local native/core-ebpf/goref/build-policy-update.sh
       - name: Differential tests
         working-directory: native/core-ebpf
         run: |
@@ -301,6 +304,8 @@ jobs:
           cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_client_state
           cargo +stable test --release -j1 -p core-ebpf-udp-nat --test goref_batch_scratch
           cargo +stable test --release -j1 -p core-ebpf-tc --lib goref
+          # PolicyUpdater against sing-box inbound_policy.go (config/src/policy_update_goref.rs)
+          cargo +stable test --release -j1 -p core-ebpf-config --lib policy_update::goref
 
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
