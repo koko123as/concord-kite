@@ -36,7 +36,6 @@ use serde_json::{json, Value};
 use super::*;
 use crate::action_policy::PolicyInputs;
 use crate::config::{DataPlaneKind, DataPlanePlan};
-use crate::pre_match::PacketPolicy;
 use crate::ruleset_retry::PolicyErrorKind;
 
 struct Oracle {
@@ -177,13 +176,7 @@ impl CandidateBuilder for Candidates {
         shared_has_rule_sets: bool,
     ) -> Result<CompiledPolicyCandidate, PolicyError> {
         self.0
-            .build_candidate_policy(
-                PacketPolicy::default(),
-                local_dynamic,
-                shared_dynamic,
-                local_has_rule_sets,
-                shared_has_rule_sets,
-            )
+            .build_candidate_policy(local_dynamic, shared_dynamic, local_has_rule_sets, shared_has_rule_sets)
             .map_err(|e| PolicyError::new(PolicyErrorKind::Other, e.to_string()))
     }
 }

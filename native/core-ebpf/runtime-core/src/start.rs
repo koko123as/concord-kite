@@ -29,10 +29,6 @@ pub enum SharedDataPlane {
 /// Policy inputs needsLPMPolicy / fakeIPForceInterceptRequired read (compiled counts).
 #[derive(Clone, Debug, Default)]
 pub struct PolicyInputs {
-    pub pre_match_destinations: usize,
-    pub pre_match_sources: usize,
-    pub pre_match_ports: usize,
-    pub pre_match_source_mac: usize,
     pub local_bypass_exclude: usize,
     pub shared_bypass_exclude: usize,
     pub local_bypass_private: bool,
@@ -92,17 +88,13 @@ impl StartConfig {
     }
 }
 
-/// action_policy.go::fakeIPForceInterceptRequiredFor.
+/// e04d310 action_policy.go:187-210 fakeIPForceInterceptRequired (no pre-match terms, B4).
 pub fn fake_ip_force_intercept_required(cfg: &StartConfig, shared: bool) -> bool {
     let p = &cfg.policy;
     if !p.fake_ip_ipv4 && !p.fake_ip_ipv6 {
         return false;
     }
-    if p.fake_ip_icmp_reply
-        || p.pre_match_destinations > 0
-        || p.pre_match_ports > 0
-        || shared && (p.pre_match_sources > 0 || p.pre_match_source_mac > 0)
-    {
+    if p.fake_ip_icmp_reply {
         return true;
     }
     if shared {
@@ -123,13 +115,10 @@ pub fn fake_ip_force_intercept_required(cfg: &StartConfig, shared: bool) -> bool
         || p.local_bypass_rule_sets
 }
 
-/// lifecycle_start.go::needsLPMPolicy.
+/// e04d310 lifecycle_start.go:564-587 needsLPMPolicy (no pre-match terms, B4).
 pub fn needs_lpm_policy(cfg: &StartConfig) -> bool {
     let p = &cfg.policy;
     let (local, shared) = (cfg.local_enabled(), cfg.shared_enabled());
-    if p.pre_match_destinations > 0 || shared && p.pre_match_sources > 0 {
-        return true;
-    }
     if (local && (p.local_bypass_exclude > 0 || p.local_bypass_private))
         || (shared && (p.shared_bypass_exclude > 0 || p.shared_bypass_private))
     {
