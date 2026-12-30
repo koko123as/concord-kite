@@ -94,7 +94,7 @@ impl Inner {
     /// lifecycle_close.go::closeResources: hooks first; the dependencies, the self-bypass
     /// included, only once every hook has detached.
     fn close_resources(&self, owned: &mut Owned) -> Result<(), String> {
-        owned.start.subscriptions.clear();
+        owned.start.stop_policy();
         owned.udp_nat.close();
         let resources_err = owned.resources.close().err();
         if !owned.resources.hooks.is_empty() {
@@ -173,7 +173,9 @@ impl Inner {
                     }) {
                         Ok(()) => owned.self_bypass_cgroup = true,
                         Err(e) => {
-                            tracing::debug!("eBPF cgroup self-bypass unavailable; using socket-cookie registration: {e}")
+                            tracing::debug!(
+                                "eBPF cgroup self-bypass unavailable; using socket-cookie registration: {e}"
+                            )
                         }
                     }
                 }
