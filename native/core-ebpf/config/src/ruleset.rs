@@ -227,6 +227,9 @@ pub struct BypassRuleSetState {
     /// last requested policy and its version (moves only when the policy changes)
     pub expected_policy: Vec<CidrDecision>,
     pub expected_version: u64,
+    /// `expectedPolicy` is no longer nil: Go's `reflect.DeepEqual(nil, []CIDRDecision{})` is false,
+    /// so the first apply moves the version even for an empty policy (inbound_policy.go:304-306).
+    pub expected_set: bool,
     pub inconsistent: bool,
     /// per backend, by name (`TC`, `cgroup`, `packet_rewrite`)
     pub backends: BTreeMap<String, BackendVersion>,
@@ -256,10 +259,13 @@ pub fn apply_rule_set_policy_to_backends(
     targets: &mut [&mut dyn PolicyBackend],
     mut warn: impl FnMut(String),
 ) -> crate::Result<()> {
-    if state.expected_policy != policy {
+    // inbound_policy.go:304-307: compileBypassCIDRDecisions never returns nil, so only a never
+    // requested (nil) expectedPolicy differs from an empty policy
+    if !state.expected_set || state.expected_policy != policy {
         state.expected_version += 1;
     }
     state.expected_policy = policy.to_vec();
+    state.expected_set = true;
     let mut applied: Vec<usize> = Vec::new();
     for idx in 0..targets.len() {
         let backend_name = targets[idx].name().to_string();
@@ -697,6 +703,18 @@ mod tests {
         }
     }
 
+    // inbound_policy.go:304-307 (e04d310): `reflect.DeepEqual(nil, []CIDRDecision{})` is false, so
+    // the first apply of an empty policy moves the versions to 1; a second empty one does not.
+    // Found by the B1 differential (config/tests/goref_bypass_rule_set.rs).
+    #[test]
+    fn first_empty_policy_moves_the_version_like_a_nil_expected_policy() {
+        let mut state = BypassRuleSetState::default();
+        apply_rule_set_policy_to_backends(&mut state, "local.bypass_rule_set", &[], &mut [], |_| {}).unwrap();
+        assert_eq!((state.expected_version, state.policy_version), (1, 1));
+        apply_rule_set_policy_to_backends(&mut state, "local.bypass_rule_set", &[], &mut [], |_| {}).unwrap();
+        assert_eq!((state.expected_version, state.policy_version), (1, 1));
+    }
+
     /// State with a confirmed `previous` policy at version 5 and every named backend at 5.
     fn state_at_5(previous: &[CidrDecision], backends: &[&str]) -> BypassRuleSetState {
         BypassRuleSetState {
@@ -704,6 +722,7 @@ mod tests {
             policy_version: 5,
             expected_policy: previous.to_vec(),
             expected_version: 5,
+            expected_set: true,
             inconsistent: false,
             backends: backends.iter().map(|b| (b.to_string(), BackendVersion { version: 5, known: true })).collect(),
         }
