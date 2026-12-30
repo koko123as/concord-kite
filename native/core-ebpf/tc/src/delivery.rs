@@ -6,7 +6,7 @@
 //! sing-ebpf @57b271b `runtime/tc_isolated_delivery.go` (all of it), `tc_delivery.go` (all of
 //! it), `tc_delivery_host.go` (all of it) and `tc_netkit_linux.go` (all of it). The hook half
 //! (`tc_delivery_hooks.go`, `tc_redirect_peer_probe.go`) sits behind [`DeliveryHooks`]; its
-//! port is part 3. The kernel (rtnetlink, sysctl files, udev settle, the namespace switch) sits
+//! port is [`crate::delivery_hooks`]. The kernel (rtnetlink, sysctl files, udev settle, the namespace switch) sits
 //! behind [`DeliveryKernel`], the backend behind [`DeliveryBackend`]; the decisions, their order
 //! and the error texts are here and tested over fakes (`delivery_tests.rs`).
 //!
@@ -206,7 +206,7 @@ pub trait DeliveryBackend {
 pub trait DeliveryHooks<K, B> {
     /// `link.AttachNetNs(namespace, UDPSKLookupProgram)`; the implementation enters nothing
     /// (called inside the namespace).
-    fn attach_udp_lookup(&mut self, kernel: &mut K) -> Result<(), KernelError>;
+    fn attach_udp_lookup(&mut self, kernel: &mut K, backend: &B) -> Result<(), KernelError>;
     /// `udpLookupLink != nil`
     fn udp_lookup_attached(&self) -> bool;
     /// `udpLookupLink.Info()`
@@ -217,6 +217,11 @@ pub trait DeliveryHooks<K, B> {
     fn select_shared_redirect(&mut self, link: &PairView, kernel: &mut K, backend: &mut B) -> Result<(), TcError>;
     /// `sharedRedirect.Selected == "bpf_redirect_peer"`
     fn peer_redirect(&self) -> bool;
+    /// The hooks took UDP over with the private lookup (tc_delivery_hooks.go:154-158): the link
+    /// then has no UDP lookup selection, mode `private_sk_lookup` and no fallback.
+    fn private_udp_lookup(&self) -> bool {
+        false
+    }
     /// `attachIsolatedHooks(backend, priority)`
     fn attach_isolated_hooks(&mut self, link: &PairView, kernel: &mut K, backend: &mut B) -> Result<(), TcError>;
     /// `hookSelection.Selected == "clsact"`
@@ -607,7 +612,7 @@ where
             owner.udp_lookup.fallback = "sk_lookup_program_unavailable".into();
         } else if !backend.udp_sk_lookup_ready() {
             owner.udp_lookup.fallback = "sk_lookup_listener_unavailable".into();
-        } else if let Err(e) = owner.hooks.attach_udp_lookup(k) {
+        } else if let Err(e) = owner.hooks.attach_udp_lookup(k, backend) {
             let mut selection = BackendSelection {
                 requested: "sk_lookup".into(),
                 probed: "unknown".into(),
@@ -632,6 +637,10 @@ where
     let view = owner.pair.clone();
     owner.hooks.select_shared_redirect(&view, kernel, backend)?;
     owner.hooks.attach_isolated_hooks(&view, kernel, backend)?;
+    if owner.hooks.private_udp_lookup() {
+        owner.udp_lookup =
+            UdpLookupState { selection: None, mode: "private_sk_lookup".into(), fallback: String::new() };
+    }
     let mac = owner
         .pair
         .delivery

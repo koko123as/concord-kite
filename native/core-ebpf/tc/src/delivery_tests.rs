@@ -306,7 +306,7 @@ impl FakeHooks {
 }
 
 impl DeliveryHooks<FakeKernel, FakeBackend> for FakeHooks {
-    fn attach_udp_lookup(&mut self, k: &mut FakeKernel) -> Result<(), KernelError> {
+    fn attach_udp_lookup(&mut self, k: &mut FakeKernel, _: &FakeBackend) -> Result<(), KernelError> {
         self.log.push(format!("attach_udp_lookup@{}", k.where_()));
         if self.udp_attach_err {
             return Err(KernelError::errno(libc::EPERM));
