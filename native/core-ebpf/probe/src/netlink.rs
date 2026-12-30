@@ -4,13 +4,14 @@
 //! creates or changes a link, a route, a qdisc or a filter (the privileged test's setup helpers do,
 //! inside a throwaway network namespace).
 
-use crate::bpf::errno_text;
+use crate::go_errno::go_errno_text;
 use core_ebpf_config::fakeip_icmp::{self, ResolvedRoute, RouteLookup};
 use core_ebpf_config::kernel_probe::{ProbeError, ProbeLink};
 use core_ebpf_config::Prefix;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
@@ -35,6 +36,10 @@ const RTA_OIF: u16 = 4;
 const RTA_MULTIPATH: u16 = 9;
 const RTNH_LEN: usize = 8;
 
+/// sagernet/netlink @b006b90 `SocketTimeoutTv` (nl/nl_linux.go:40-41): the send and receive
+/// timeout `ExecuteIter` sets on each socket it opens (:517-522).
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -47,8 +52,9 @@ pub struct NlError {
 }
 
 impl NlError {
-    fn errno(e: i32) -> Self {
-        NlError { errno: Some(e), message: errno_text(e) }
+    /// A `syscall.Errno` as sagernet/netlink returns it: the text is Go's (`Errno.Error`).
+    pub(crate) fn errno(e: i32) -> Self {
+        NlError { errno: Some(e), message: go_errno_text(e as i64) }
     }
     pub fn into_probe_error(self) -> ProbeError {
         match self.errno {
@@ -129,6 +135,66 @@ pub fn attributes(payload: &[u8], fixed_len: usize) -> Vec<(u16, &[u8])> {
     out
 }
 
+/// A NETLINK_ROUTE socket as `ExecuteIter` opens one (nl/nl_linux.go:509-522): `getNetlinkSocket`,
+/// then `SetSendTimeout` and `SetReceiveTimeout` (SO_SNDTIMEO, SO_RCVTIMEO) to `timeout`; a failing
+/// setsockopt is the call's error. (Not bound: the kernel binds an unbound socket on its first send.)
+pub(crate) fn route_socket(timeout: Duration) -> Result<OwnedFd, NlError> {
+    // SAFETY: plain socket(2); the fd is owned below.
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(NlError::errno(last_errno()));
+    }
+    // SAFETY: fd is a fresh descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let tv = libc::timeval { tv_sec: timeout.as_secs() as libc::time_t, tv_usec: timeout.subsec_micros() as _ };
+    for opt in [libc::SO_SNDTIMEO, libc::SO_RCVTIMEO] {
+        // SAFETY: tv outlives the call and its size is passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&tv as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(NlError::errno(last_errno()));
+        }
+    }
+    Ok(fd)
+}
+
+/// One datagram and its sender's portid (`NetlinkSocket.Receive`'s `Recvfrom`, nl/nl_linux.go:790-801).
+/// EINTR is retried; once the receive timeout passes with nothing received the call fails with
+/// EAGAIN, "resource temporarily unavailable", as Go's does.
+fn receive(fd: &OwnedFd, buf: &mut [u8]) -> Result<(usize, u32), NlError> {
+    loop {
+        // SAFETY: from is a writable sockaddr_nl of the given length.
+        let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut from_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: buf is writable for its length.
+        let n = unsafe {
+            libc::recvfrom(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                (&mut from as *mut libc::sockaddr_nl).cast(),
+                &mut from_len,
+            )
+        };
+        if n < 0 {
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(NlError::errno(e));
+        }
+        return Ok((n as usize, from.nl_pid));
+    }
+}
+
 pub fn request_messages(
     msg_type: u16,
     flags: u16,
@@ -151,13 +217,7 @@ pub fn request_datagrams(
     attrs: &[(u16, &[u8])],
     mut take: impl FnMut(&[u8]) -> Result<bool, NlError>,
 ) -> Result<(), NlError> {
-    // SAFETY: plain socket(2); the fd is owned below.
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
-    if fd < 0 {
-        return Err(NlError::errno(last_errno()));
-    }
-    // SAFETY: fd is a fresh descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = route_socket(SOCKET_TIMEOUT)?;
     let msg = build_request(msg_type, flags, 1, fixed, attrs);
     // SAFETY: sockaddr_nl zeroed is the kernel as destination.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -178,16 +238,8 @@ pub fn request_datagrams(
     }
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        // SAFETY: buf is writable for its length.
-        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n < 0 {
-            let e = last_errno();
-            if e == libc::EINTR {
-                continue;
-            }
-            return Err(NlError::errno(e));
-        }
-        if take(&buf[..n as usize])? {
+        let (n, _) = receive(&fd, &mut buf)?;
+        if take(&buf[..n])? {
             return Ok(());
         }
     }
@@ -207,17 +259,12 @@ pub fn request_dump_datagrams(
     msg_type: u16,
     flags: u16,
     fixed: &[u8],
+    attrs: &[(u16, &[u8])],
     mut take: impl FnMut(&[u8], u32, DumpRequest) -> Result<bool, NlError>,
 ) -> Result<(), NlError> {
     const SEQ: u32 = 1;
-    // SAFETY: plain socket(2); the fd is owned below.
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
-    if fd < 0 {
-        return Err(NlError::errno(last_errno()));
-    }
-    // SAFETY: fd is a fresh descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let msg = build_request(msg_type, flags, SEQ, fixed, &[]);
+    let fd = route_socket(SOCKET_TIMEOUT)?;
+    let msg = build_request(msg_type, flags, SEQ, fixed, attrs);
     // SAFETY: sockaddr_nl zeroed is the kernel as destination.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -244,40 +291,17 @@ pub fn request_dump_datagrams(
     let request = DumpRequest { seq: SEQ, pid: local.nl_pid };
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        // SAFETY: from is a writable sockaddr_nl of the given length.
-        let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        let mut from_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-        // SAFETY: buf is writable for its length.
-        let n = unsafe {
-            libc::recvfrom(
-                fd.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-                (&mut from as *mut libc::sockaddr_nl).cast(),
-                &mut from_len,
-            )
-        };
-        if n < 0 {
-            let e = last_errno();
-            if e == libc::EINTR {
-                continue;
-            }
-            return Err(NlError::errno(e));
-        }
-        if take(&buf[..n as usize], from.nl_pid, request)? {
+        let (n, from_pid) = receive(&fd, &mut buf)?;
+        if take(&buf[..n], from_pid, request)? {
             return Ok(());
         }
     }
 }
 
-/// netlink `LinkList` (RTM_GETLINK dump).
+/// netlink `LinkList` (RTM_GETLINK dump, `Execute(NETLINK_ROUTE, RTM_NEWLINK)`, link_linux.go:2096-2108).
 pub fn link_list() -> Result<usize, NlError> {
     let fixed = [0u8; IFINFOMSG_LEN];
-    Ok(request_messages(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[])?
-        .iter()
-        .filter(|(t, _)| *t == RTM_NEWLINK)
-        .count())
+    Ok(crate::default_iface::execute(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[], RTM_NEWLINK)?.len())
 }
 
 /// vishvananda/netlink `encapType`: the ARPHRD value as the link's EncapType text.
@@ -423,11 +447,9 @@ pub fn link_by_name_with(
         }
         Err(e) => return Err(e),
     };
-    messages
-        .iter()
-        .filter(|(t, _)| *t == RTM_NEWLINK)
-        .find_map(|(_, p)| parse_link(p))
-        .ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
+    // execGetLink (:1743-1755): exactly one message, of whatever type
+    let (_, payload) = crate::default_iface::exec_get_link(messages)?;
+    parse_link(&payload).ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
 }
 
 /// netlink `LinkByName`: ENODEV is vishvananda's "Link not found"; EINVAL falls back to a dump.
@@ -438,8 +460,8 @@ pub fn link_by_name(name: &str) -> Result<(i32, ProbeLink), NlError> {
     link_by_name_with(
         name,
         &LOOKUP_BY_DUMP,
-        || request_messages(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[(IFLA_IFNAME, &ifname)]),
-        || request_messages(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[]),
+        || crate::default_iface::execute(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[(IFLA_IFNAME, &ifname)], 0),
+        || crate::default_iface::execute(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[], RTM_NEWLINK),
     )
 }
 
@@ -925,5 +947,75 @@ mod tests {
         assert_eq!(link.encap_type, "loopback");
         assert_eq!(link_by_name("kite-nolink0").unwrap_err().message, "Link not found");
         qdisc_kinds(index).unwrap();
+    }
+
+    /// N5f: nl/nl_linux.go:40-41, :517-522 — every request socket carries SO_SNDTIMEO and
+    /// SO_RCVTIMEO of `SocketTimeoutTv` (60 s).
+    #[test]
+    fn n5f_socket_timeouts() {
+        assert_eq!(SOCKET_TIMEOUT, Duration::from_secs(60));
+        let fd = route_socket(SOCKET_TIMEOUT).unwrap();
+        for opt in [libc::SO_SNDTIMEO, libc::SO_RCVTIMEO] {
+            // SAFETY: tv is writable for len bytes.
+            let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&mut tv as *mut libc::timeval).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!((tv.tv_sec, tv.tv_usec), (60, 0), "option {opt}");
+        }
+    }
+
+    /// N5f: nl/nl_linux.go:543-546, :790-801 — a receive that outlasts the timeout fails the call
+    /// with the Recvfrom errno, EAGAIN "resource temporarily unavailable" (Go's text).
+    #[test]
+    fn n5f_receive_times_out_with_eagain() {
+        let fd = route_socket(Duration::from_millis(50)).unwrap();
+        let mut buf = vec![0u8; 64];
+        let started = std::time::Instant::now();
+        assert_eq!(
+            receive(&fd, &mut buf),
+            Err(NlError { errno: Some(libc::EAGAIN), message: "resource temporarily unavailable".into() })
+        );
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    /// N5f: link_linux.go:1743-1755 `execGetLink` — the by-name answer must be exactly one message
+    /// (Execute resType 0 keeps any type); two are "More than one link found", not a lookup by type.
+    #[test]
+    fn n5f_link_by_name_exec_get_link() {
+        let by_dump = AtomicBool::new(false);
+        let no_dump = || -> Result<Vec<NlMessage>, NlError> { panic!("no dump") };
+        let two = || Ok(vec![named_link(2, "wlan0"), named_link(3, "wlan0")]);
+        assert_eq!(
+            link_by_name_with("wlan0", &by_dump, two, no_dump).unwrap_err(),
+            NlError { errno: None, message: "More than one link found".into() }
+        );
+        let other_type = || Ok(vec![(99, named_link(4, "wlan0").1)]);
+        assert_eq!(link_by_name_with("wlan0", &by_dump, other_type, no_dump).unwrap().0, 4);
+    }
+
+    /// N5f: LinkByIndex / LinkList / LinkByName now run through `Execute` (socket timeouts, Seq /
+    /// portid checks, nl/nl_linux.go:496-610) against this host's kernel (`--ignored`).
+    #[test]
+    #[ignore]
+    fn n5f_links_through_execute() {
+        let (index, _) = link_by_name("lo").unwrap();
+        assert_eq!(crate::default_iface::link_name(index as u32).unwrap(), "lo");
+        assert_eq!(crate::default_iface::link_by_index(0x7fff_fff0).unwrap_err().errno, Some(libc::ENODEV));
+        assert_eq!(
+            crate::default_iface::execute(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &[0; IFINFOMSG_LEN], &[], 0)
+                .unwrap()
+                .len(),
+            link_list().unwrap(),
+            "a link dump has only RTM_NEWLINK replies"
+        );
     }
 }
