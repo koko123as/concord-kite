@@ -713,3 +713,10 @@ monitor_linux_default.go:15-26 的 f：非 main 表（route_linux.go:1077-1078 �
 `git merge-tree --write-tree` 结果，即恰为 §44、§45、§46、§47、§48 放行内容（确认）。a79b260 只把 ext executor.rs 的
 `build_candidate_policy(…)` 调用合成一行（rustfmt，+1/-6，无语义改动，确认），补 §45 的 ext fmt。push 后若 SHA 不变无需复核；
 若 integ 重做合并，以 origin 为准重核。§50–§53（V8、N5 encap/mpls/linux-route-stop）尚未进批。
+
+## 55. B2c 预审（只读）：wip/feat/b1b-ext-6 的 4bdf60f（Close 顺序，未送审）— 行为一致，无意见
+
+对照 57b271b runtime/tc_dataplane.go:360-366（`closeTCInterfaceAttachments` 倒序）、:1088-1144、tc_isolated_delivery.go:49-54、tc_routing.go:647-649。
+C1 顺序：Disable → 当前 attachments 倒序 → closeRetired（retired attachments 倒序、retired deliveries 正序、留未关的）→ 仍有 attachment 即返回；
+否则 routing 在 namespace 内关（routing 为 nil 也照样进 namespace，Go `d.inNamespace(d.routing.Close)` 同）→ delivery → 有剩即返回 → backend Close 成功才置空，
+错误全部合并（确认，逐行对照）。C5 IsClosed 六项（确认）。未跑测试（wip，b1b 自测中）；part 1（attach，af00439）与 part 3（start，ae8b198）留待正式送审时审。
