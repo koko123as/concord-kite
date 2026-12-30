@@ -286,6 +286,7 @@ jobs:
           mkdir -p kite-mini/src
           : > kite-mini/src/lib.rs
           printf '%s\n' '[package]' 'name = "kite-mini"' 'version = "0.0.0"' 'edition = "2021"' 'publish = false' \
+            '[lints]' 'workspace = true' \
             '[dependencies]' 'concord-core-ebpf-ext = { path = "../kite/core-ebpf/ext" }' > kite-mini/Cargo.toml
           grep -q '"kite-mini"' Cargo.toml || sed -i '0,/^members = \[/s//members = [\n    "kite-mini",/' Cargo.toml
           grep -n -A2 '^members' Cargo.toml
@@ -301,7 +302,7 @@ jobs:
 
       - name: Ext unit tests
         working-directory: target/core-src
-        run: cargo "+$CORE_TOOLCHAIN" test -j2 -p concord-core-ebpf-ext --lib
+        run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-core-ebpf-ext --lib
 
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
