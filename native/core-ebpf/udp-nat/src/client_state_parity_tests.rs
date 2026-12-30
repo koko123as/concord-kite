@@ -85,7 +85,12 @@ fn a(s: &str) -> SocketAddr {
 }
 
 fn k() -> UdpSessionKey {
-    UdpSessionKey { source: a("192.0.2.10:5000"), scope: UdpSessionScope::LocalTc, socket_cookie: 0, interface_index: 0 }
+    UdpSessionKey {
+        source: a("192.0.2.10:5000"),
+        scope: UdpSessionScope::LocalTc,
+        socket_cookie: 0,
+        interface_index: 0,
+    }
 }
 
 const CLIENT: &str = "192.0.2.10:5000";

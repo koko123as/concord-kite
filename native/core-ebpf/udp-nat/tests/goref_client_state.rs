@@ -143,7 +143,12 @@ impl TcBackend for Fake {
     type Assignment = Asg;
     type Return = u64;
 
-    fn lookup_assignment(&self, client: SocketAddr, destination: SocketAddr, index: u32) -> Result<Asg, ClientStateError> {
+    fn lookup_assignment(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+        index: u32,
+    ) -> Result<Asg, ClientStateError> {
         self.log.borrow_mut().push(format!("lookup 17 {client} {destination} {index}"));
         let mut a = self.answer.clone().unwrap();
         match self.lookup.as_str() {
@@ -239,16 +244,7 @@ enum Op {
 }
 
 fn asg() -> impl Strategy<Value = Asg> {
-    (
-        prop_oneof![Just(0u64), Just(7)],
-        0u64..3,
-        1u64..3,
-        0u32..2,
-        1u8..3,
-        any::<bool>(),
-        any::<bool>(),
-        0u32..2,
-    )
+    (prop_oneof![Just(0u64), Just(7)], 0u64..3, 1u64..3, 0u32..2, 1u8..3, any::<bool>(), any::<bool>(), 0u32..2)
         .prop_map(|(cookie, last_seen, gen, ifindex, mac, shared, mac_valid, net_gen)| Asg {
             cookie,
             last_seen,
@@ -353,7 +349,11 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             Op::Cgroup { key, dest, redir, cookie, connected } => {
                 table.set_cgroup_binding(
                     &keys[*key],
-                    OriginalDestination { destination: dests[*dest], socket_cookie: *cookie, connected_udp: *connected },
+                    OriginalDestination {
+                        destination: dests[*dest],
+                        socket_cookie: *cookie,
+                        connected_udp: *connected,
+                    },
                     redirs[*redir],
                 );
                 json!({"op": "cgroup", "key": key, "dest": dest, "redir": redir, "cookie": cookie, "connected": connected})
@@ -419,7 +419,9 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     let mut asgs: Vec<String> = c
                         .tc_assignments
                         .iter()
-                        .map(|a| format!(r#"["{}",{},{}]"#, a.destination, a.key_interface_index, a.assignment.go_string()))
+                        .map(|a| {
+                            format!(r#"["{}",{},{}]"#, a.destination, a.key_interface_index, a.assignment.go_string())
+                        })
                         .collect();
                     let mut ids = c.tc_returns.clone();
                     rs.sort();
@@ -449,10 +451,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             }
         };
         let theirs = go.call(&req);
-        let current: Vec<i64> = keys
-            .iter()
-            .map(|k| table.load(k).map_or(-1, |s| seen(&mut states, &s) as i64))
-            .collect();
+        let current: Vec<i64> =
+            keys.iter().map(|k| table.load(k).map_or(-1, |s| seen(&mut states, &s) as i64)).collect();
         let observed: Vec<Value> = states
             .iter()
             .map(|s| {

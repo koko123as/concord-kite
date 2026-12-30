@@ -65,7 +65,10 @@ enum Op {
     Groups(Vec<(usize, u32)>),
     /// a long batch over the 4 sources: crosses the per-group buffer / destination retain limit
     WideGroups(u16),
-    Metadata { len: usize, set: Vec<usize> },
+    Metadata {
+        len: usize,
+        set: Vec<usize>,
+    },
     Listener(Vec<(usize, u32)>),
 }
 
@@ -125,7 +128,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 m.sized(*len);
                 mine["infos"] = json!(m.packet_infos.len());
                 mine["srcs"] = json!(m.sources.len());
-                mine["empty"] = json!(m.packet_infos.iter().all(Vec::is_empty) && m.sources.iter().all(Option::is_none));
+                mine["empty"] =
+                    json!(m.packet_infos.iter().all(Vec::is_empty) && m.sources.iter().all(Option::is_none));
                 for i in set {
                     if *len > 0 {
                         m.packet_infos[i % len] = vec![1];

@@ -46,7 +46,10 @@ fn rs1_defaults() {
     let p = UdpReplySocketPool::<Sock>::new(0, Duration::ZERO);
     assert_eq!(p.socket_capacity(), 4096);
     assert_eq!(UdpReplySocketPool::<Sock>::new(-3, Duration::ZERO).socket_capacity(), 4096);
-    assert_eq!((UDP_REPLY_SOCKET_IDLE_TIMEOUT, UDP_REPLY_SOCKET_IN_USE_RETRY), (Duration::from_secs(300), Duration::from_secs(1)));
+    assert_eq!(
+        (UDP_REPLY_SOCKET_IDLE_TIMEOUT, UDP_REPLY_SOCKET_IN_USE_RETRY),
+        (Duration::from_secs(300), Duration::from_secs(1))
+    );
 }
 
 // RS2 — udp_reply_socket_pool.go:68-95: one entry per source address, created once.
@@ -69,7 +72,10 @@ fn rs3_closed_pool_is_err_closed() {
     let p = UdpReplySocketPool::<Sock>::default();
     p.close();
     let e = p.get("198.51.100.1:53".parse().unwrap(), maker(&log, &created)).err().unwrap();
-    assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::NotConnected, "use of closed network connection".to_string()));
+    assert_eq!(
+        (e.kind(), e.to_string()),
+        (io::ErrorKind::NotConnected, "use of closed network connection".to_string())
+    );
     assert_eq!(created.load(Ordering::SeqCst), 0);
 }
 
@@ -146,7 +152,10 @@ fn rs9_shard_function() {
     h = h.wrapping_mul(1099511628211);
     h ^= 443 >> 8;
     h = h.wrapping_mul(1099511628211);
-    assert_eq!(shard_index_for_addr_port("203.0.113.1:443".parse().unwrap(), UDP_SESSION_SHARD_COUNT), (h & 15) as usize);
+    assert_eq!(
+        shard_index_for_addr_port("203.0.113.1:443".parse().unwrap(), UDP_SESSION_SHARD_COUNT),
+        (h & 15) as usize
+    );
 }
 
 // udp_state_test.go:187-218 TestUDPReplySocketLifecycle
