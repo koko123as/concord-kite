@@ -118,7 +118,9 @@ impl WarningLimiter {
         self.emit(Instant::now(), message, "warnings", log);
     }
 
-    /// warningLimiter.warn with an explicit clock.
+    /// warningLimiter.warn with an explicit clock. Go always uses `time.Now()`
+    /// (warning_limiter.go:104-113); test-only so a product build has only the real clock.
+    #[cfg(test)]
     pub fn warn_at(&self, now: Instant, message: &str, log: impl FnOnce(String)) {
         self.emit(now, message, "warnings", log);
     }
@@ -128,7 +130,9 @@ impl WarningLimiter {
         self.emit(Instant::now(), message, "errors", log);
     }
 
-    /// warningLimiter.errorContext with an explicit clock.
+    /// warningLimiter.errorContext with an explicit clock. Go always uses `time.Now()`
+    /// (warning_limiter.go:115-124); test-only so a product build has only the real clock.
+    #[cfg(test)]
     pub fn error_context_at(&self, now: Instant, message: &str, log: impl FnOnce(String)) {
         self.emit(now, message, "errors", log);
     }
@@ -234,5 +238,59 @@ mod tests {
         errors.error_context_at(base, "e", |l| out.push(l));
         errors.error_context_at(base + WARNING_INTERVAL, "e", |l| out.push(l));
         assert_eq!(out, ["e", "e (1 similar errors suppressed)"]);
+    }
+
+    // warning_limiter.go:63: `now.Before(next)` suppresses, so a line exactly one interval
+    // later is let through (boundary inclusive); one nanosecond earlier it is suppressed.
+    #[test]
+    fn interval_boundary_is_inclusive() {
+        let limiter = WarningLimiter::default();
+        let base = Instant::now();
+        let mut lines = Vec::new();
+        limiter.warn_at(base, "a", |l| lines.push(l));
+        limiter.warn_at(base + WARNING_INTERVAL - Duration::from_nanos(1), "b", |l| lines.push(l));
+        limiter.warn_at(base + WARNING_INTERVAL, "c", |l| lines.push(l));
+        assert_eq!(lines, ["a", "c (1 similar warnings suppressed)"]);
+    }
+
+    // warning_limiter.go:54-60, 104-124: warn and errorContext observe the same limiter state, so
+    // an error line suppresses a following warning on that limiter and is counted in it.
+    #[test]
+    fn warn_and_error_context_share_one_limiter() {
+        let limiter = WarningLimiter::default();
+        let base = Instant::now();
+        let mut lines = Vec::new();
+        limiter.error_context_at(base, "e", |l| lines.push(l));
+        limiter.warn_at(base + Duration::from_secs(1), "w", |l| lines.push(l));
+        limiter.warn_at(base + WARNING_INTERVAL, "w", |l| lines.push(l));
+        assert_eq!(lines, ["e", "w (1 similar warnings suppressed)"]);
+    }
+
+    // warning_limiter.go:57-58 and 84-89: observe records even a suppressed line; record keeps
+    // the message without touching the interval or the suppressed count.
+    #[test]
+    fn suppressed_lines_are_recorded_and_record_does_not_consume() {
+        let limiter = WarningLimiter::default();
+        let base = Instant::now();
+        let mut lines = Vec::new();
+        limiter.record(base, "r");
+        limiter.warn_at(base, "a", |l| lines.push(l));
+        let late = base + Duration::from_secs(3);
+        limiter.warn_at(late, "b", |l| lines.push(l));
+        assert_eq!(limiter.last(), ("b".to_string(), Some(late)));
+        limiter.record(base + Duration::from_secs(4), "r2");
+        limiter.warn_at(base + WARNING_INTERVAL, "c", |l| lines.push(l));
+        assert_eq!(lines, ["a", "c (1 similar warnings suppressed)"]);
+    }
+
+    // warning_limiter.go:105,116: the clockless warn/error_context read the real clock.
+    #[test]
+    fn real_clock_entries_use_now() {
+        let limiter = WarningLimiter::default();
+        let mut lines = Vec::new();
+        limiter.warn("a", |l| lines.push(l));
+        limiter.error_context("b", |l| lines.push(l));
+        limiter.warn_at(Instant::now() + WARNING_INTERVAL, "c", |l| lines.push(l));
+        assert_eq!(lines, ["a", "c (1 similar warnings suppressed)"]);
     }
 }
