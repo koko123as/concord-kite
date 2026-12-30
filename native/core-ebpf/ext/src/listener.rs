@@ -15,7 +15,7 @@ use concord_common::ext::{ExtError, ExtensionListener, ListenerDeps};
 use core_ebpf_config::config::DataPlaneKind;
 use core_ebpf_config::inbound::InboundSpec;
 use core_ebpf_runtime_core::claim::{self, InitializePlan, InitializeSys, SelfBypassClaimer};
-use core_ebpf_runtime_core::cleanup::{self, CleanupEntry};
+use core_ebpf_runtime_core::cleanup::{self, CleanupEntry, SingError};
 use core_ebpf_runtime_core::lifecycle::{combine_start_error, Resources};
 use core_ebpf_runtime_core::start::{start_inbound, RuntimeState, StartOnce};
 use core_ebpf_selfbypass::self_bypass::SelfBypassCgroupConfig;
@@ -93,7 +93,7 @@ impl Inner {
 
     /// lifecycle_close.go::closeResources: hooks first; the dependencies, the self-bypass
     /// included, only once every hook has detached.
-    fn close_resources(&self, owned: &mut Owned) -> Result<(), String> {
+    fn close_resources(&self, owned: &mut Owned) -> Result<(), SingError> {
         owned.start.stop_policy();
         owned.udp_nat.close();
         let resources_err = owned.resources.close().err();
@@ -115,7 +115,9 @@ impl Inner {
                 owned.self_bypass_cgroup = false;
             }
         }
-        cleanup::join_errors([resources_err, self_bypass_err]).map_or(Ok(()), Err)
+        // E.Errors over the hooks' and dependencies' errors: Resources::close's `(a | b)` is
+        // expanded into this one, as closeResources' single E.Errors (lifecycle_close.go:84).
+        cleanup::join_errors([resources_err, self_bypass_err.map(SingError::new)]).map_or(Ok(()), Err)
     }
 
     fn retains(owned: &Owned) -> bool {
@@ -123,7 +125,7 @@ impl Inner {
     }
 
     /// lifecycle_close.go::Close.
-    fn close(self: &Arc<Self>) -> Result<(), String> {
+    fn close(self: &Arc<Self>) -> Result<(), SingError> {
         let entry: Arc<dyn CleanupEntry> = self.clone();
         cleanup::global().retain(&entry);
         let mut owned = self.lock();
@@ -207,7 +209,7 @@ impl Inner {
 }
 
 impl CleanupEntry for Inner {
-    fn close_entry(self: Arc<Self>) -> Result<(), String> {
+    fn close_entry(self: Arc<Self>) -> Result<(), SingError> {
         Inner::close(&self)
     }
 }

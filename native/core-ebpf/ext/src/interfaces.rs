@@ -452,7 +452,7 @@ impl TcInterfaceMonitor {
 
 /// `E.Errors(a, b)`
 fn join(a: String, b: Option<String>) -> String {
-    core_ebpf_runtime_core::cleanup::join_errors([Some(a), b]).unwrap_or_default()
+    core_ebpf_runtime_core::cleanup::join_errors([Some(a), b]).map(String::from).unwrap_or_default()
 }
 
 impl Drop for TcInterfaceMonitor {
