@@ -1,0 +1,16 @@
+[package]
+name = "core-ebpf-udp-nat"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf UDP NAT session service: session cache, cleanup task, client state, reply socket pool, batch scratch (pure Rust, std threads)"
+publish = false
+
+[lib]
+name = "core_ebpf_udp_nat"
+path = "src/lib.rs"
+
+# Pure Rust, no build script and no concord core types: `cargo test -p core-ebpf-udp-nat` runs
+# without the nightly / bpf-linker toolchain. ext adapts it to the core's FlowHandler / UdpReply.
+[dependencies]
+core-ebpf-config = { path = "../config" }
