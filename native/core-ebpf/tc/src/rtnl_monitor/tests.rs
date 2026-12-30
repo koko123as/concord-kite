@@ -7,6 +7,10 @@
 //! | 3 | default routes (dst_len 0) are updates | monitor_linux.go:136-138 | `filter_cases` |
 //! | 4 | a prefix route is an update only with OIF and no gateway/via | monitor_linux.go:139-153 | `filter_cases` |
 //! | 5 | unparsable buffers are updates; an empty one is not | monitor_linux.go:129-132 | `filter_cases` |
+//! | 5a | N1: fewer than 16 trailing bytes end the split without an error | syscall/netlink_linux.go:127 | `n1_trailing_bytes_are_ignored` |
+//! | 5b | N2: the 4-aligned message length is checked against the buffer (EINVAL → update) | syscall/netlink_linux.go:141-143 | `n2_aligned_length_is_checked` |
+//! | 5c | N3: an attribute shorter than 4 or longer than what remains is EINVAL (update); the attribute type is compared raw, flag bits included; an aligned length past the end is an update (decision: Go panics) | syscall/netlink_linux.go:157-188 | `n3_attribute_errors_and_raw_types` |
+//! | 5d | the whole filter equals a literal transcription of the Go code over random (mostly malformed) buffers | monitor_linux.go:128-155 + syscall | `prop_matches_go_transcription` |
 //! | 6 | several messages: any qualifying one makes the buffer an update | monitor_linux.go:133 (ContainsFunc) | `filter_cases` |
 //! | 7 | debounce: first emits at once, a burst collapses into one at window end, quiet window ends | monitor_linux.go:157-188 | `debounce_sequence`, `debounce_thread_collapses_bursts` |
 //! | 8 | callbacks: copied under the lock, called outside; unregister removes | monitor_shared.go:17-36 | `callbacks_register_and_unregister` |
@@ -65,8 +69,9 @@ fn filter_cases() {
     assert!(!is_network_update(&nlmsg(RTM_NEWROUTE, &route(24, &[RTA_OIF, RTA_GATEWAY]))));
     assert!(!is_network_update(&nlmsg(RTM_DELROUTE, &route(64, &[RTA_OIF, RTA_VIA]))));
     assert!(!is_network_update(&nlmsg(RTM_NEWROUTE, &route(24, &[]))));
+    // fewer than a header's bytes: no message at all (N1)
+    assert!(!is_network_update(&[1, 2, 3]));
     // unparsable
-    assert!(is_network_update(&[1, 2, 3]));
     let mut bad = nlmsg(RTM_NEWROUTE, &route(24, &[]));
     bad[0..4].copy_from_slice(&999u32.to_ne_bytes());
     assert!(is_network_update(&bad));
@@ -77,6 +82,189 @@ fn filter_cases() {
     assert!(!is_network_update(&batch));
     batch.extend(nlmsg(RTM_NEWLINK, &[0; 16]));
     assert!(is_network_update(&batch));
+}
+
+#[test]
+fn n1_trailing_bytes_are_ignored() {
+    let mut buf = nlmsg(RTM_NEWROUTE, &route(24, &[RTA_OIF, RTA_GATEWAY]));
+    assert!(!is_network_update(&buf));
+    for extra in 1..NLMSG_HDRLEN {
+        let mut b = buf.clone();
+        b.extend(std::iter::repeat_n(0xffu8, extra));
+        assert!(!is_network_update(&b), "{extra} trailing bytes");
+    }
+    // a 16th byte makes a header: then it is judged (a 0xffffffff length is EINVAL)
+    buf.extend([0xffu8; NLMSG_HDRLEN]);
+    assert!(is_network_update(&buf));
+}
+
+#[test]
+fn n2_aligned_length_is_checked() {
+    // a last message of length 33 in a 33-byte buffer: aligned to 36 > 33 → EINVAL
+    let mut payload = route(24, &[RTA_OIF, RTA_GATEWAY]);
+    payload.push(0);
+    let len = NLMSG_HDRLEN + payload.len();
+    assert_eq!(len % 4, 1);
+    let mut buf = (len as u32).to_ne_bytes().to_vec();
+    buf.extend_from_slice(&RTM_NEWROUTE.to_ne_bytes());
+    buf.extend_from_slice(&[0; 10]);
+    buf.extend_from_slice(&payload);
+    assert!(is_network_update(&buf), "unpadded last message");
+    buf.resize((buf.len() + 3) & !3, 0);
+    assert!(!is_network_update(&buf), "padded, it is a gateway route");
+}
+
+#[test]
+fn n3_attribute_errors_and_raw_types() {
+    let with_attrs = |raw: &[u8]| {
+        let mut p = route(24, &[RTA_OIF, RTA_GATEWAY]);
+        p.extend_from_slice(raw);
+        nlmsg(RTM_NEWROUTE, &p)
+    };
+    // a well-formed trailing attribute keeps the answer
+    assert!(!is_network_update(&with_attrs(&[8, 0, 99, 0, 0, 0, 0, 0])));
+    // length < 4: EINVAL → update (Rust used to stop and answer from what it had)
+    assert!(is_network_update(&with_attrs(&[2, 0, 99, 0])));
+    // length past the end
+    assert!(is_network_update(&with_attrs(&[12, 0, 99, 0, 0, 0, 0, 0])));
+    // raw types: OIF with NLA_F_NESTED is not OIF, so a lone flagged OIF is no update
+    let flagged = |ty: u16| {
+        let mut p = route(24, &[]);
+        p.extend_from_slice(&8u16.to_ne_bytes());
+        p.extend_from_slice(&ty.to_ne_bytes());
+        p.extend_from_slice(&[0; 4]);
+        nlmsg(RTM_NEWROUTE, &p)
+    };
+    assert!(is_network_update(&flagged(RTA_OIF)));
+    assert!(!is_network_update(&flagged(RTA_OIF | 0x8000)));
+    assert!(!is_network_update(&flagged(RTA_OIF | 0x4000)));
+    // an unaligned last attribute that ends exactly at the message end, aligned past it
+    let mut p = route(24, &[RTA_OIF]);
+    p.extend_from_slice(&[5, 0, 99, 0, 0]);
+    let len = NLMSG_HDRLEN + p.len();
+    let mut buf = (len as u32).to_ne_bytes().to_vec();
+    buf.extend_from_slice(&RTM_NEWROUTE.to_ne_bytes());
+    buf.extend_from_slice(&[0; 10]);
+    buf.extend_from_slice(&p);
+    buf.resize((buf.len() + 3) & !3, 0);
+    assert!(is_network_update(&buf), "decision: Go panics here; counted as an update");
+}
+
+/// A literal transcription of sing-tun monitor_linux.go:128-155 with Go's `syscall` parsers
+/// (netlink_linux.go:125-188), written apart from the implementation: `None` where Go panics.
+fn go_is_network_update(buffer: &[u8]) -> Option<bool> {
+    let mut msgs: Vec<(u16, &[u8])> = Vec::new();
+    let mut b = buffer;
+    while b.len() >= 16 {
+        let h_len = u32::from_ne_bytes(b[0..4].try_into().unwrap()) as usize;
+        let l = (h_len + 3) & !3; // nlmAlignOf
+        if h_len < 16 || l > b.len() {
+            return Some(true); // err != nil
+        }
+        msgs.push((u16::from_ne_bytes(b[4..6].try_into().unwrap()), &b[16..h_len]));
+        b = &b[l..];
+    }
+    for (ty, data) in msgs {
+        if ty != RTM_NEWROUTE && ty != RTM_DELROUTE {
+            return Some(true);
+        }
+        // DeserializeRtMsg reads 12 bytes through the slice's capacity; past the buffer it panics
+        if data.len() < 12 {
+            if data.len() >= 2 && data[1] == 0 {
+                return Some(true);
+            }
+            return None;
+        }
+        if data[1] == 0 {
+            return Some(true);
+        }
+        let mut a = &data[12..];
+        let (mut has_interface, mut has_next_hop) = (false, false);
+        let mut parse_err = false;
+        while a.len() >= 4 {
+            let a_len = u16::from_ne_bytes(a[0..2].try_into().unwrap()) as usize;
+            let a_type = u16::from_ne_bytes(a[2..4].try_into().unwrap());
+            if a_len < 4 || a_len > a.len() {
+                parse_err = true;
+                break;
+            }
+            match a_type {
+                4 => has_interface = true,
+                5 | 18 => has_next_hop = true,
+                _ => {}
+            }
+            let alen = (a_len + 3) & !3; // rtaAlignOf
+            if alen > a.len() {
+                return None; // b[alen:] panics
+            }
+            a = &a[alen..];
+        }
+        if parse_err || (has_interface && !has_next_hop) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Buffers built from route-like messages, then mutated byte by byte.
+fn arb_buffer() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+    use proptest::prelude::*;
+    let attr = (prop_oneof![Just(4u16), Just(5), Just(18), Just(1), any::<u16>()], 0usize..12, 0u16..24);
+    let msg = (
+        prop_oneof![Just(RTM_NEWROUTE), Just(RTM_DELROUTE), Just(16u16), any::<u16>()],
+        prop_oneof![Just(0u8), Just(24), any::<u8>()],
+        proptest::collection::vec(attr, 0..4),
+        any::<bool>(),
+    )
+        .prop_map(|(ty, dst_len, attrs, pad)| {
+            let mut p = vec![0u8; RTMSG_LEN];
+            p[1] = dst_len;
+            for (t, value_len, len_skew) in attrs {
+                let len = (4 + value_len) as u16;
+                // mostly right lengths, sometimes off
+                let len = if len_skew < 20 { len } else { len_skew.wrapping_sub(18) };
+                p.extend_from_slice(&len.to_ne_bytes());
+                p.extend_from_slice(&t.to_ne_bytes());
+                p.extend(std::iter::repeat_n(0u8, value_len));
+                p.resize((p.len() + 3) & !3, 0);
+            }
+            let mut m = nlmsg(ty, &p);
+            if !pad {
+                m.truncate(NLMSG_HDRLEN + p.len());
+            }
+            m
+        });
+    (
+        proptest::collection::vec(msg, 0..4),
+        proptest::collection::vec((any::<usize>(), any::<u8>()), 0..3),
+        proptest::collection::vec(any::<u8>(), 0..20),
+    )
+        .prop_map(|(msgs, flips, tail)| {
+            let mut b: Vec<u8> = msgs.concat();
+            for (at, byte) in flips {
+                if !b.is_empty() {
+                    let i = at % b.len();
+                    b[i] = byte;
+                }
+            }
+            if tail.len() % 3 == 0 {
+                b.extend(tail);
+            }
+            b
+        })
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+    #[test]
+    fn prop_matches_go_transcription(buffer in arb_buffer()) {
+        let ours = is_network_update(&buffer);
+        match go_is_network_update(&buffer) {
+            Some(go) => proptest::prop_assert_eq!(ours, go, "buffer {:?}", buffer),
+            // Go panics: the decision (N4, N3) counts it as an update
+            None => proptest::prop_assert!(ours, "buffer {:?}", buffer),
+        }
+    }
 }
 
 #[test]

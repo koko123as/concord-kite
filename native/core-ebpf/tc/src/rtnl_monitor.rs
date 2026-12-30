@@ -19,8 +19,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use core_ebpf_probe::netlink::attributes;
-
 pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
 pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
@@ -55,26 +53,27 @@ pub fn network_groups(android: bool) -> u32 {
 
 /// monitor_linux.go:128 `isNetworkUpdate`: everything but a route change that only adds or removes
 /// a gatewayless on-link prefix route is an update; an unparsable buffer counts as one.
+///
+/// The buffer is split as Go's `syscall.ParseNetlinkMessage` does (syscall/netlink_linux.go:125-146):
+/// while at least a header's 16 bytes remain, a message whose length is under 16 or whose 4-aligned
+/// length passes the end of the buffer is EINVAL (→ update, N2); fewer than 16 trailing bytes end
+/// the loop without an error (N1). Every message is split before any is judged, so a malformed one
+/// anywhere makes the buffer an update.
 pub fn is_network_update(buffer: &[u8]) -> bool {
+    let mut messages = Vec::new();
     let mut rest = buffer;
-    while !rest.is_empty() {
-        if rest.len() < NLMSG_HDRLEN {
-            return true;
-        }
+    while rest.len() >= NLMSG_HDRLEN {
         let len = u32::from_ne_bytes(rest[0..4].try_into().unwrap()) as usize;
         let ty = u16::from_ne_bytes(rest[4..6].try_into().unwrap());
-        if len < NLMSG_HDRLEN || len > rest.len() {
+        let aligned = len.saturating_add(3) & !3;
+        if len < NLMSG_HDRLEN || aligned > rest.len() {
             return true;
         }
-        let payload = &rest[NLMSG_HDRLEN..len];
-        if route_message_is_update(ty, payload) {
-            return true;
-        }
-        let aligned = (len + 3) & !3;
-        rest = if aligned >= rest.len() { &[] } else { &rest[aligned..] };
+        messages.push((ty, &rest[NLMSG_HDRLEN..len]));
+        rest = &rest[aligned..];
     }
     // syscall.ParseNetlinkMessage of an empty buffer yields no message: ContainsFunc is false
-    false
+    messages.into_iter().any(|(ty, payload)| route_message_is_update(ty, payload))
 }
 
 fn route_message_is_update(ty: u16, payload: &[u8]) -> bool {
@@ -94,8 +93,9 @@ fn route_message_is_update(ty: u16, payload: &[u8]) -> bool {
         // here, and treating it as a network update errs on re-checking.
         return true;
     }
+    let Some(types) = route_attribute_types(&payload[RTMSG_LEN..]) else { return true };
     let (mut has_interface, mut has_next_hop) = (false, false);
-    for (kind, _) in attributes(payload, RTMSG_LEN) {
+    for kind in types {
         match kind {
             RTA_OIF => has_interface = true,
             RTA_GATEWAY | RTA_VIA => has_next_hop = true,
@@ -103,6 +103,33 @@ fn route_message_is_update(ty: u16, payload: &[u8]) -> bool {
         }
     }
     has_interface && !has_next_hop
+}
+
+/// `syscall.ParseNetlinkRouteAttr` for a route message (syscall/netlink_linux.go:157-188): the raw
+/// attribute types (no NLA_F_NESTED / NLA_F_NET_BYTEORDER masking: Go compares `Attr.Type` as it
+/// is, N3); `None` for its EINVAL, an attribute shorter than 4 bytes or longer than what remains.
+/// Its own parser rather than `probe::netlink::attributes`, which masks the type and stops quietly.
+///
+/// Decision: an attribute whose unaligned length fits but whose 4-aligned length passes the end is
+/// `None` too. Reference: Go advances with `b = b[rtaAlignOf(a.Len):]`, which panics there (the
+/// slice's low bound passes its length). Reason: as N4, a panic cannot be ported; malformed input
+/// counts as an update.
+fn route_attribute_types(mut b: &[u8]) -> Option<Vec<u16>> {
+    let mut types = Vec::new();
+    while b.len() >= 4 {
+        let len = u16::from_ne_bytes(b[0..2].try_into().unwrap()) as usize;
+        let ty = u16::from_ne_bytes(b[2..4].try_into().unwrap());
+        if len < 4 || len > b.len() {
+            return None;
+        }
+        types.push(ty);
+        let aligned = (len + 3) & !3;
+        if aligned > b.len() {
+            return None;
+        }
+        b = &b[aligned..];
+    }
+    Some(types)
 }
 
 /// monitor_linux.go:157 `loopUpdate`: the first update is emitted at once and opens a one-second

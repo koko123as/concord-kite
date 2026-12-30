@@ -20,3 +20,7 @@ core-ebpf-maps = { path = "../maps" }
 core-ebpf-probe = { path = "../probe" }
 core-ebpf-runtime-core = { path = "../runtime-core" }
 libc = "0.2"
+
+[dev-dependencies]
+# property tests of the netlink filter against a transcription of the Go parsers (N1-N3)
+proptest = { version = "1", default-features = false, features = ["std"] }

@@ -51,6 +51,9 @@ pub trait TcInterfaceUpdater {
     }
     /// Called with the armed retry deadline, or None when disarmed (diagnostics).
     fn schedule_changed(&mut self, _deadline: Option<std::time::Instant>) {}
+    /// interface_retry.go:150-160 `recordTCUpdateOutcome`: every update round's outcome, and every
+    /// policy round's as {Unknown, Unknown, policy} (diagnostics, I3).
+    fn record_outcome(&mut self, _outcome: TcUpdateOutcome) {}
 }
 
 /// The bypass rule-set state of both scopes and the step that applies a recompiled policy.
@@ -100,12 +103,19 @@ pub fn run_tc_interface_monitor_with_updater(
     let mut update = || {
         let mut c = cells.borrow_mut();
         let (updater, b) = &mut *c;
-        updater.update_with_rule_set(&mut || component_outcome(b.rule_set.reconcile(true, b.warnings)))
+        let outcome = updater.update_with_rule_set(&mut || component_outcome(b.rule_set.reconcile(true, b.warnings)));
+        updater.record_outcome(outcome);
+        outcome
     };
     let mut policy = || {
         let mut c = cells.borrow_mut();
-        let b = &mut c.1;
-        component_outcome(b.rule_set.reconcile(false, b.warnings))
+        let (updater, b) = &mut *c;
+        let outcome = component_outcome(b.rule_set.reconcile(false, b.warnings));
+        updater.record_outcome(TcUpdateOutcome {
+            bypass_rule_set: outcome,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        });
+        outcome
     };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
     run_tc_interface_update_loop_with_policy(
@@ -133,13 +143,24 @@ pub fn run_tc_interface_monitor(
     let mut update = || {
         let mut c = cells.borrow_mut();
         let (updater, rule_set) = &mut *c;
-        match rule_set.as_mut() {
+        let outcome = match rule_set.as_mut() {
             Some(rs) => updater.update_with_rule_set(&mut || rs.retry_if_needed()),
             None => updater.update(),
-        }
+        };
+        updater.record_outcome(outcome);
+        outcome
     };
     let has_rule_set = cells.borrow().1.is_some();
-    let mut policy = || cells.borrow_mut().1.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
+    let mut policy = || {
+        let mut c = cells.borrow_mut();
+        let (updater, rule_set) = &mut *c;
+        let outcome = rule_set.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
+        updater.record_outcome(TcUpdateOutcome {
+            bypass_rule_set: outcome,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        });
+        outcome
+    };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
     run_tc_interface_update_loop_with_policy(
         source,
@@ -192,8 +213,12 @@ mod tests {
     struct Updater {
         updates: u32,
         healthy: bool,
+        outcomes: Vec<TcUpdateOutcome>,
     }
     impl TcInterfaceUpdater for Updater {
+        fn record_outcome(&mut self, outcome: TcUpdateOutcome) {
+            self.outcomes.push(outcome);
+        }
         fn update(&mut self) -> TcUpdateOutcome {
             self.updates += 1;
             TcUpdateOutcome::all(ComponentOutcome::Settled)
@@ -272,6 +297,13 @@ mod tests {
         run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut rs, &mut |_| warned += 1);
         assert_eq!(rs.0, vec![false, true]);
         assert_eq!(warned, 2);
+        // interface_retry.go:150-160: the policy round records {Unknown, Unknown, policy}, the
+        // update round its own outcome (I3)
+        let policy_round = TcUpdateOutcome {
+            bypass_rule_set: ComponentOutcome::Recoverable,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        };
+        assert_eq!(updater.outcomes, vec![policy_round, TcUpdateOutcome::all(ComponentOutcome::Settled)]);
         assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
     }
 
