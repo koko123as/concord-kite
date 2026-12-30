@@ -145,3 +145,11 @@ socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），�
    查找失败一次后 monitor 自己持有自己、`check_at` 永不消费，listener 每次重建泄漏一个（确认，读码）。Go 里 AfterFunc 总会触发并释放，
    故应只在定时线程存在时设 `armed`（或 `post_check_update` 成功时清掉），并补一条单测（未 start + 查找失败后 drop 能释放，注 monitor_shared.go:75）。
 测试：送审 core-ebpf-tc --lib 221/0/2、ext 替身 1/0（未复跑）。
+
+## 9. feat/b1b-ext-3@74a6f5a + 579b101（§6、§8 退回项跟进）— 放行
+- 74a6f5a：`prepare_tc(config, netns, lpm)`，netns 在 filter_netns local-only 检查之后、LPM 门之前（tc.go:277-294），`TcConfig.netns_cookie`
+  进、`PreparedTc.netns_cookie` 出；三条新测覆盖「netns 错优先于 LPM 且不问 LPM」「local-only 拒绝时不跑 netns」「cookie 带回/关闭为 0」（确认）。
+  仓库内无其他 `prepare_tc` 调用方（git grep 确认），ext 不受影响。
+- 579b101：use 顺序已按 rustfmt；`delay_check_update` 只在定时线程存在时持有自身（未 start 的 monitor 不再自持有），13g 覆盖（确认）。
+  锁序 state → timer → armed，定时线程只短取 armed，无反序（确认）。start 与 delay 并发时最坏是该次检查不被持有，仍会执行（推断，无害）。
+- 本地 @579b101：`cargo +1.101.0 fmt -p core-ebpf-tc -p core-ebpf-loader --check` 干净；core-ebpf-tc --lib 225/0/2（确认）。
