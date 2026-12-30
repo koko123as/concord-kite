@@ -292,7 +292,7 @@ impl EbpfExecutor<'_> {
     /// lifecycle_start.go:122-124 `startBypassRuleSets` (inbound_policy.go:78-99): the engine
     /// callback (each provider's `RegisterCallback(updateRuleSet(shared))`, :86-87), then both scopes'
     /// startup refresh and the worker. A failed start leaves nothing running; the stage's error is
-    /// `initialize TC eBPF bypass_rule_set: ...`.
+    /// `initialize TC eBPF bypass-rule-set: ...` (lifecycle_start.go:123, the field kebab-case).
     fn start_bypass_rule_sets(&mut self, resources: &mut Resources) -> Result<(), String> {
         self.state.stop_policy();
         let Some(compiled) = &self.state.compiled_policy else {
