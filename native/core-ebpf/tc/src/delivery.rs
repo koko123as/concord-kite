@@ -37,6 +37,7 @@
 //! | D20 | host clean: a running host link is not clean; any address or route on it is not clean | host:64-76 |
 //! | D21 | host clean-up: a running link made dormant (`keep TC eBPF redirect link dormant: <e>`); addresses then routes per family, v4 then v6, removed; EADDRNOTAVAIL / ENOENT / ESRCH ignored; other errors `remove foreign network configuration from TC eBPF redirect link: <e>`; list errors `list addresses / routes of TC eBPF redirect link: <e>`; a default route is deleted with an all-zero destination of its family | host:80-151 |
 //! | D22 | `isolatedReplyMTU`: the smallest MTU of the local and shared links found (missing ones skipped, errors returned), 1500 when none lowered it below 65535 | iso:26-47 |
+//! | D24 | `createIsolatedTCDeliveryLink`: [`select_tc_delivery_link`] over [`create_isolated_tc_delivery_candidate`] with fresh hooks per candidate and the plane's current IPv6 / reply MTU; the link (also a leftover returned with its error) is kept with the handles it acts through; a handle error creates nothing. [`IsolatedDeliveryFactory`] is the reconcile's `DeliveryFactory`, and `StartSteps::create_delivery` calls the same function | iso:56-58, tc_dataplane.go:260, tc_reconcile.go:578 |
 //! | D23 | [`OwnedDelivery`]: the data plane's `Closable` / `DeliveryOps` / `DeliveryHealth` are the link's `Close` / `IsClosed`, `replyMTU`, `configureIsolatedPeer(true)`, `repairIsolated`, `privateGeneration`, `healthyIsolated` | del:110-119, iso:215, 382, 424; tc_health.go:51-65 |
 //!
 //! Divergences (inferred):
@@ -1137,6 +1138,50 @@ impl<K: DeliveryKernel, B: DeliveryBackend, H: DeliveryHooks<K, B>> crate::datap
     /// `healthy(priority)` → `healthyIsolated`
     fn healthy(&mut self) -> Result<bool, TcError> {
         self.link.healthy_isolated::<K, B>(&mut self.kernel)
+    }
+}
+
+/// Where the delivery link's handles come from: the plane's kernel / backend handles, its
+/// current candidate configuration and an empty hook half per candidate.
+pub trait DeliveryHandles {
+    type Kernel: DeliveryKernel;
+    type Backend: DeliveryBackend;
+    type Hooks: DeliveryHooks<Self::Kernel, Self::Backend>;
+    /// `tcDataPlane.{enableIPv6, replyMTU}` as they are now (reconcile may have changed the MTU).
+    fn candidate_config(&self) -> CandidateConfig;
+    /// The kernel and backend handles the new link acts through.
+    fn handles(&mut self) -> Result<(Self::Kernel, Self::Backend), TcError>;
+    fn new_hooks(&mut self) -> Self::Hooks;
+}
+
+/// The delivery link a [`DeliveryHandles`] makes.
+pub type OwnedDeliveryOf<S> =
+    OwnedDelivery<<S as DeliveryHandles>::Kernel, <S as DeliveryHandles>::Backend, <S as DeliveryHandles>::Hooks>;
+
+/// D24: tc_isolated_delivery.go:56-58 `createIsolatedTCDeliveryLink` (called by
+/// tc_dataplane.go:260 at start and tc_reconcile.go:578 on replacement).
+pub fn create_isolated_tc_delivery_link<S: DeliveryHandles>(
+    source: &mut S,
+) -> (Option<OwnedDeliveryOf<S>>, Result<(), TcError>) {
+    let config = source.candidate_config();
+    let (mut kernel, mut backend) = match source.handles() {
+        Ok(h) => h,
+        Err(e) => return (None, Err(e)),
+    };
+    let (link, result) = select_tc_delivery_link(&mut kernel, &mut backend, |k, b, kind| {
+        create_isolated_tc_delivery_candidate(k, b, config, kind, || source.new_hooks())
+    });
+    (link.map(|link| OwnedDelivery { link, kernel, backend }), result)
+}
+
+/// D24: the reconcile's `DeliveryFactory` (tc_reconcile.go:578).
+pub struct IsolatedDeliveryFactory<S>(pub S);
+
+impl<S: DeliveryHandles> crate::dataplane_reconcile::DeliveryFactory<OwnedDeliveryOf<S>>
+    for IsolatedDeliveryFactory<S>
+{
+    fn create_delivery(&mut self) -> (Option<OwnedDeliveryOf<S>>, Result<(), TcError>) {
+        create_isolated_tc_delivery_link(&mut self.0)
     }
 }
 

@@ -1214,3 +1214,59 @@ fn d23_owned_delivery_is_the_planes_delivery() {
     d.close().unwrap();
     assert!(d.is_closed());
 }
+
+struct Source {
+    kernel: Option<FakeKernel>,
+    hooks_made: usize,
+}
+
+impl DeliveryHandles for Source {
+    type Kernel = FakeKernel;
+    type Backend = FakeBackend;
+    type Hooks = FakeHooks;
+    fn candidate_config(&self) -> CandidateConfig {
+        CFG
+    }
+    fn handles(&mut self) -> Result<(FakeKernel, FakeBackend), TcError> {
+        self.kernel.take().map(|k| (k, FakeBackend::default())).ok_or_else(|| TcError::kernel("no handle"))
+    }
+    fn new_hooks(&mut self) -> FakeHooks {
+        self.hooks_made += 1;
+        FakeHooks::healthy_native()
+    }
+}
+
+/// D24: tc_isolated_delivery.go:56-58 (tc_dataplane.go:260, tc_reconcile.go:578)
+#[test]
+fn d24_create_isolated_delivery_link_keeps_its_handles() {
+    use crate::dataplane_reconcile::DeliveryFactory;
+    // netkit works: one candidate, one hook half, the link kept with the kernel it was made on
+    let mut k = FakeKernel::new();
+    let name = format!("sbd{:04x}{:04x}", k.pid & 0xffff, (k.seq + 1) & 0xffff);
+    let index = k.next_index + 1;
+    k.healthy_peer_state(&name, index, &[2, 0, 0, 0, 0, 1], 1400, false);
+    let mut f = IsolatedDeliveryFactory(Source { kernel: Some(k), hooks_made: 0 });
+    let (d, r) = f.create_delivery();
+    r.unwrap();
+    let d = d.unwrap();
+    assert_eq!(f.0.hooks_made, 1);
+    let s = &d.link.delivery_selection;
+    assert_eq!((s.selected.as_str(), s.stage.as_str(), s.verified), ("netkit", "setup", true));
+    assert_eq!(d.link.reply_mtu, 1400);
+    assert!(d.kernel.host.contains_key(&d.link.pair.redirect_name));
+    // both kinds fail at the add: nothing kept, both errors joined, a hook half per candidate only
+    // when the candidate got that far (none here)
+    let mut k = FakeKernel::new();
+    k.fail.insert("add_pair".into(), kernel_err(libc::EOPNOTSUPP));
+    let mut s = Source { kernel: Some(k), hooks_made: 0 };
+    let (d, r) = create_isolated_tc_delivery_link(&mut s);
+    assert!(d.is_none());
+    assert_eq!(
+        r.unwrap_err().message,
+        "(create isolated TC netkit pair: Operation not supported (os error 95) | create isolated TC veth pair: Operation not supported (os error 95))"
+    );
+    // no handles: nothing created
+    let (d, r) = create_isolated_tc_delivery_link(&mut s);
+    assert!(d.is_none());
+    assert_eq!(r.unwrap_err().message, "no handle");
+}
