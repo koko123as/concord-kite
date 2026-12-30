@@ -998,6 +998,11 @@ fn update_host_addresses_cases() {
     p.parts.backend.as_mut().unwrap().fail_host = false;
     update_host_addresses(&mut p, &host).unwrap();
     assert_eq!(p.host_addresses, host);
+    // no backend: errBackendClosed, nothing recorded (internal/core/tc.go:1198-1201)
+    p.parts.backend = None;
+    let e = update_host_addresses(&mut p, &[]).unwrap_err();
+    assert_eq!(e.kind, TcErrorKind::Closed);
+    assert_eq!(p.host_addresses, host);
 }
 
 /// R21 (:550-604)
@@ -1065,4 +1070,21 @@ fn repair_infrastructure_cases() {
     let (changed, r) = repair_infrastructure(&mut p, &mut o);
     assert!(!changed && r.is_ok());
     assert!(p.parts.retired_deliveries.is_empty());
+
+    // no routing: tc_routing.go:126-129, the delivery is still repaired
+    let mut p = plane(&w, vec![]);
+    p.parts.routing = None;
+    let (_, r) = repair_infrastructure(&mut p, &mut ops(&w));
+    assert_eq!(r.unwrap_err().message, "TC eBPF policy routing is unavailable");
+    // a create that hands back no link with success leaves none and closes the old one (:588-596)
+    let mut p = plane(&w, vec![]);
+    let mut d = dlv(&w, "old2");
+    d.repair = (false, true, None);
+    p.parts.delivery = Some(d);
+    let mut o = ops(&w);
+    o.created_deliveries.push((None, Ok(())));
+    let (changed, r) = repair_infrastructure(&mut p, &mut o);
+    assert!(changed && r.is_ok());
+    assert!(p.parts.delivery.is_none());
+    assert!(log(&w).contains(&"close old2".to_string()));
 }

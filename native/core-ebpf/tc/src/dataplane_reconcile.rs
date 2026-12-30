@@ -34,8 +34,8 @@
 //! | R17 | clsact health: a missing / renumbered link or a non-clsact attachment is not attached; each role filter (and its ICMP filter when enabled) must be listed; errors name the filter | :284-378, 445-448 |
 //! | R18 | clsact stale clear: a recorded filter the kernel no longer lists is forgotten, a listed one kept, nothing recorded needs no query | :384-471 |
 //! | R19 | `tcFilterAttached`: ENOENT / ENODEV / ESRCH listing is "not attached"; a match is a direct-action BPF filter with handle, priority and name | tc_netlink.go:221-248 |
-//! | R20 | `updateHostAddresses`: unchanged is a no-op; a failed update keeps the old addresses | :537-548 |
-//! | R21 | repair: closed plane / retired errors return; routing ensured in the namespace; without delivery the routing result; MTU refreshed; delivery repaired or replaced (`restore TC eBPF delivery link` / `remove stale TC eBPF delivery link`, the unclosed one retired); routing error joined to each | :550-604 |
+//! | R20 | `updateHostAddresses`: unchanged is a no-op; a failed update keeps the old addresses; no backend is errBackendClosed (review §59.2) | :537-548, internal/core/tc.go:1198-1201 |
+//! | R21 | repair: closed plane / retired errors return; routing ensured in the namespace; without delivery the routing result; MTU refreshed; delivery repaired or replaced (`restore TC eBPF delivery link` / `remove stale TC eBPF delivery link`, the unclosed one retired; a create with no link leaves none); no routing is `TC eBPF policy routing is unavailable`; routing error joined to each (review §59.2) | :550-604, tc_routing.go:126-129 |
 //!
 //! Divergences (inferred):
 //! - Go walks maps (`desired`, `current`) in random order; here they are `BTreeMap` / `BTreeSet`,
@@ -504,9 +504,10 @@ where
     if plane.host_addresses == host {
         return Ok(());
     }
-    // Go calls d.backend without a nil check; a plane without backend has nothing to update
-    if let Some(b) = plane.parts.backend.as_mut() {
-        b.update_host_addresses(host)?;
+    // a nil *TCBackend answers errBackendClosed (internal/core/tc.go:1198-1201, review §59.2)
+    match plane.parts.backend.as_mut() {
+        Some(b) => b.update_host_addresses(host)?,
+        None => return Err(TcError::closed()),
     }
     plane.host_addresses = host.to_vec();
     Ok(())
@@ -534,13 +535,13 @@ where
     let routing = &mut plane.parts.routing;
     let routing_err = ops
         .in_namespace(&mut || {
-            // Go calls d.routing.ensure() on the plane's routing, which start always sets
+            // a nil *tcPolicyRouting answers this (tc_routing.go:126-129, review §59.2)
             match routing.as_mut() {
                 Some(r) => {
                     routing_changed = r.ensure()?;
                     Ok(())
                 }
-                None => Ok(()),
+                None => Err(TcError::kernel("TC eBPF policy routing is unavailable")),
             }
         })
         .err();
@@ -573,11 +574,9 @@ where
         }
         return (changed, with(Some(e.cause("restore TC eBPF delivery link"))));
     }
-    let Some(delivery) = delivery else {
-        // a created delivery link is always returned with success
-        return (changed, with(None));
-    };
-    let mut previous = std::mem::replace(plane.parts.delivery.as_mut().expect("checked"), delivery);
+    // Go assigns whatever came back, nil included, and closes the previous link (:588-596,
+    // review §59.2); a created link always comes back with success
+    let mut previous = std::mem::replace(&mut plane.parts.delivery, delivery).expect("checked");
     if let Err(e) = previous.close() {
         retain_retired(&mut plane.parts.retired_deliveries, previous, |d| d.is_closed());
         return (true, with(Some(e.cause("remove stale TC eBPF delivery link"))));
