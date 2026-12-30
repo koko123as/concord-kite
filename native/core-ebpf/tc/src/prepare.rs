@@ -231,5 +231,72 @@ pub fn load_tc_ingress_programs<T, E: std::fmt::Display>(
     (load(programs), Some(state))
 }
 
+/// tc_netns.go:19-37 `prepareTCNetnsFilter`: 0 when disabled; otherwise the classifier helper
+/// must be there (`probe`), a non-zero listener cookie is used as given, and only then is the
+/// process's own cookie read (`read`), which must not be 0. Errors are `E.Cause(err, msg)`,
+/// i.e. `"<msg>: <err>"`. The guard itself goes into the local egress programs at load
+/// (`withTCNetnsFilter`, loader `Plan::tc_netns_cookie`).
+pub fn prepare_tc_netns_filter(
+    enabled: bool,
+    listener_cookie: u64,
+    probe: impl FnOnce() -> Result<(), String>,
+    read: impl FnOnce() -> Result<u64, String>,
+) -> Result<u64, crate::TcError> {
+    let fail = |msg: &str, err: String| crate::TcError::new(crate::TcErrorKind::Kernel, format!("{msg}: {err}"));
+    if !enabled {
+        return Ok(0);
+    }
+    probe().map_err(|e| {
+        fail("TC netns filter requires bpf_get_netns_cookie for classifier programs (Linux 5.7+ or a backport)", e)
+    })?;
+    if listener_cookie != 0 {
+        return Ok(listener_cookie);
+    }
+    let cookie = read().map_err(|e| fail("TC netns filter requires SO_NETNS_COOKIE", e))?;
+    if cookie == 0 {
+        return Err(crate::TcError::new(
+            crate::TcErrorKind::Kernel,
+            "TC netns filter received a zero network namespace cookie",
+        ));
+    }
+    Ok(cookie)
+}
+
+/// cgroup_netns.go:26-36 `currentNetnsCookie`: `SO_NETNS_COOKIE` of a fresh UDP socket (IPv6 when
+/// the kernel has no IPv4); a socket error is `"create netns cookie socket: <err>"`, a getsockopt
+/// error the bare errno text, as Go's.
+pub fn current_netns_cookie() -> Result<u64, String> {
+    const SO_NETNS_COOKIE: libc::c_int = 71;
+    // SAFETY: plain socket(2); closed below.
+    let mut fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if e == libc::EAFNOSUPPORT || e == libc::EPROTONOSUPPORT {
+            // SAFETY: as above.
+            fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        }
+    }
+    if fd < 0 {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(format!(
+            "create netns cookie socket: {}",
+            crate::assignment_store::errno_text(core_ebpf_maps::Errno(e))
+        ));
+    }
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: cookie and len outlive the call; fd is ours.
+    let r = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, SO_NETNS_COOKIE, &mut cookie as *mut u64 as *mut libc::c_void, &mut len)
+    };
+    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    // SAFETY: closing the descriptor opened above.
+    unsafe { libc::close(fd) };
+    if r < 0 {
+        return Err(crate::assignment_store::errno_text(core_ebpf_maps::Errno(e)));
+    }
+    Ok(cookie)
+}
+
 #[cfg(test)]
 mod tests;

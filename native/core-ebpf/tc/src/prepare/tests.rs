@@ -14,6 +14,8 @@
 //! | R1 | no shared isolated ethernet program: one plain load, nothing recorded | tc_redirect.go:23-26, 43 | `redirect_peer_absent` |
 //! | R2 | probe fails: plain load, fail/probe/redirect_peer_unavailable | tc_redirect.go:27, 37-39 | `redirect_peer_probe_fails` |
 //! | R3 | probe passes: peer section loaded; success keeps it, pass/object_load, peer loaded | tc_redirect.go:28-35 | `redirect_peer_loads` |
+//! | N1 | netns filter: disabled → 0 with nothing probed; probe failure wrapped; a listener cookie wins without reading; read failure wrapped; zero cookie refused | tc_netns.go:19-37 | `netns_filter_order` |
+//! | N2 | currentNetnsCookie on this kernel: non-zero, stable | cgroup_netns.go:26-36 | `current_netns_cookie_reads` |
 //! | R4 | peer load fails: rejection redirect_peer_load_failed with the error, then the plain load | tc_redirect.go:36, 41-43 | `redirect_peer_load_fails` |
 
 use super::*;
@@ -300,4 +302,34 @@ fn redirect_peer_load_fails() {
         }
     );
     assert!(!state.peer_program_loaded());
+}
+
+#[test]
+fn netns_filter_order() {
+    let never_probe = || -> Result<(), String> { panic!("probed") };
+    let never_read = || -> Result<u64, String> { panic!("read") };
+    assert_eq!(prepare_tc_netns_filter(false, 9, never_probe, never_read).unwrap(), 0);
+    let e = prepare_tc_netns_filter(true, 9, || Err("operation not supported".into()), never_read).unwrap_err();
+    assert_eq!(
+        e.message,
+        "TC netns filter requires bpf_get_netns_cookie for classifier programs (Linux 5.7+ or a backport): operation not supported"
+    );
+    assert_eq!(prepare_tc_netns_filter(true, 9, || Ok(()), never_read).unwrap(), 9);
+    let e = prepare_tc_netns_filter(true, 0, || Ok(()), || Err("protocol not available".into())).unwrap_err();
+    assert_eq!(e.message, "TC netns filter requires SO_NETNS_COOKIE: protocol not available");
+    let e = prepare_tc_netns_filter(true, 0, || Ok(()), || Ok(0)).unwrap_err();
+    assert_eq!(e.message, "TC netns filter received a zero network namespace cookie");
+    assert_eq!(prepare_tc_netns_filter(true, 0, || Ok(()), || Ok(42)).unwrap(), 42);
+}
+
+#[test]
+fn current_netns_cookie_reads() {
+    // SO_NETNS_COOKIE needs Linux 5.14; an older test kernel answers ENOPROTOOPT
+    match current_netns_cookie() {
+        Ok(c) => {
+            assert_ne!(c, 0);
+            assert_eq!(current_netns_cookie().unwrap(), c);
+        }
+        Err(e) => assert_eq!(e, "protocol not available"),
+    }
 }
