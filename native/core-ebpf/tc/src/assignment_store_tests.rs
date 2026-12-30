@@ -54,6 +54,7 @@ pub(super) struct FakeMap<V> {
     pub lookup_and_delete_error: Mutex<Option<Errno>>,
     pub lookup_error: Mutex<Option<Errno>>,
     pub update_error: Mutex<Option<Errno>>,
+    pub delete_error: Mutex<Option<Errno>>,
     pub commands: Mutex<Vec<u32>>,
     pub lookups: AtomicU32,
     /// Called on every lookup, before it reads (a hook to interleave a concurrent writer).
@@ -69,6 +70,7 @@ impl<V: Copy + Send + 'static> FakeMap<V> {
             lookup_and_delete_error: Mutex::new(None),
             lookup_error: Mutex::new(None),
             update_error: Mutex::new(None),
+            delete_error: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
             lookups: AtomicU32::new(0),
             on_lookup: Mutex::new(None),
@@ -114,6 +116,9 @@ impl<V: Copy + Send + 'static> ElemMap<TcAssignKey, V> for FakeMap<V> {
         Ok(())
     }
     fn delete(&self, key: &TcAssignKey) -> Result<(), Errno> {
+        if let Some(e) = *self.delete_error.lock().unwrap() {
+            return Err(e);
+        }
         self.entries.lock().unwrap().remove(key).map(|_| ()).ok_or(Errno(libc::ENOENT))
     }
     fn command(&self, command: u32, key: &TcAssignKey, value: &mut V) -> Result<(), Errno> {

@@ -9,9 +9,18 @@
 //! | T4 | take: the taken record changed (identity, network generation with its release bit) or is no longer reclaimable → in_flight+1 and put back with BPF_NOEXIST as taken; a record a packet published meanwhile stays (EEXIST is success); another restore error → failure "delete" (in_flight already counted) | tc_assignment.go:444-447, 468-475 | `take_puts_back_a_changed_record`, `take_restore_failure` |
 //! | T5 | take: a UDP record without the no-mirror bit also takes the mirror at ifindex 0; a mirror of another generation is put back, one of this generation stays gone; a TCP or no-mirror record leaves the mirror; the mirror's consume error is ignored, but its command probe is shared (EINVAL marks the store unsupported); a mirror restore error fails the take without counting the removal | tc_assignment.go:448-460 | `take_puts_back_a_new_incarnation` (TestTakeAssignmentPutsBackANewIncarnation :677), `take_mirror_rules`, `take_mirror_restore_failure` |
 //! | T6 | take holds `removeAccess` while the record is out of its map | tc_assignment.go:431-432 | `take_holds_remove_access` |
+//! | C1 | remove current: not reclaimable → in_flight+1, nothing written or taken | tc_assignment.go:365-368 | `current_not_reclaimable` |
+//! | C2 | atomic path: a claim of either state → in_flight+1, record kept, no command; a claim lookup error counts as no claim | tc_assignment.go:370-375 | `current_claimed_is_in_flight` |
+//! | C3 | atomic path: a handled take is the answer, no claim written | tc_assignment.go:376-378 | `current_takes_without_claim` |
+//! | C4 | fence path (unsupported, or the take not handled): a retirement claim (cookie, generation) is held during the re-read; record, mirror and claim deleted; removed+1 | tc_assignment.go:380-427 | `current_fences_without_atomic_removal` (TestSweepFlowsWithoutAtomicRemoval :744, store half), `current_fences_when_take_not_handled` |
+//! | C5 | fence: claim exists (EEXIST, also when the unsupported path skipped the claim check) → in_flight+1; another claim error → failure "lookup" | tc_assignment.go:384-390 | `fence_claim_conflicts` |
+//! | C6 | fence re-read: gone → missing+1; error → failure "lookup"; changed identity, release mark or reclaimability → in_flight+1, record kept; the claim is deleted on each | tc_assignment.go:391-407 | `fence_reread_outcomes` |
+//! | C7 | fence delete: ENOENT is success; another error → failure "delete", claim deleted | tc_assignment.go:408-412 | `fence_delete_outcomes` |
+//! | C8 | fence mirror: deleted for UDP without the no-mirror bit (error ignored); TCP / no-mirror keep it | tc_assignment.go:413-417 | `fence_mirror_rules` |
+//! | C9 | reclaimable candidate: gone → missing+1; lookup error → failure "lookup"; another generation or identity → superseded+1; else decided on the record read now | tc_assignment.go:344-361 | `candidate_outcomes` |
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use core_ebpf_abi::tc::PATH_DELIVERY;
 use core_ebpf_maps::SupportMode;
@@ -20,6 +29,7 @@ use super::tests::{fixture, key, Fixture};
 use super::*;
 
 const EPERM: Errno = Errno(libc::EPERM);
+const ENOENT_E: Errno = Errno(libc::ENOENT);
 
 fn take(
     f: &Fixture,
@@ -251,4 +261,275 @@ fn take_holds_remove_access() {
     assert_eq!(take(&f, udp_key(), released(), 0, 2).0, Some(Ok(true)));
     assert!(held.load(Ordering::SeqCst), "removeAccess is held while the record is out");
     assert!(f.store.remove_access.try_lock().is_ok(), "and released after");
+}
+
+fn current(
+    f: &Fixture,
+    key: TcAssignKey,
+    value: TcAssignValue,
+    sb: u64,
+    rb: u64,
+) -> (Result<bool, Errno>, TcFlowSweepResult) {
+    let guard = f.store.access.read().unwrap();
+    let rt = guard.as_ref().unwrap();
+    let claims = rt.maps.claim.as_ref().unwrap();
+    let mut result = TcFlowSweepResult::default();
+    let out = f.store.remove_current_assignment(rt, claims.as_ref(), &key, value, sb, rb, &mut result);
+    (out, result)
+}
+
+fn candidate(
+    f: &Fixture,
+    key: TcAssignKey,
+    value: TcAssignValue,
+    sb: u64,
+    rb: u64,
+) -> (Result<bool, Errno>, TcFlowSweepResult) {
+    let guard = f.store.access.read().unwrap();
+    let rt = guard.as_ref().unwrap();
+    let claims = rt.maps.claim.as_ref().unwrap();
+    let mut result = TcFlowSweepResult::default();
+    let entry = AssignmentSweepEntry { key, value };
+    let out = f.store.remove_reclaimable_assignment(rt, claims.as_ref(), &entry, sb, rb, &mut result);
+    (out, result)
+}
+
+fn retire(v: TcAssignValue) -> TcAssignmentClaim {
+    TcAssignmentClaim {
+        socket_cookie: v.socket_cookie,
+        generation: v.generation,
+        state: ASSIGNMENT_CLAIM_RETIRE,
+        reserved: 0,
+    }
+}
+
+fn unsupported() -> Fixture {
+    let f = fixture();
+    f.store.consume_support().mark_unsupported();
+    f
+}
+
+#[test]
+fn current_not_reclaimable() {
+    for f in [fixture(), unsupported()] {
+        let live = TcAssignValue { network_generation: 0, last_seen_ns: 50, ..released() };
+        f.assignment.put(udp_key(), live);
+        let (out, r) = current(&f, udp_key(), live, 49, u64::MAX);
+        assert_eq!(out, Ok(false));
+        assert_eq!(r, TcFlowSweepResult { in_flight: 1, ..Default::default() });
+        assert_eq!(f.assignment.get(&udp_key()), Some(live));
+        assert!(f.assignment.commands.lock().unwrap().is_empty());
+        assert_eq!(f.claim.lookups.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn current_claimed_is_in_flight() {
+    for state in [ASSIGNMENT_CLAIM_PUBLISH, ASSIGNMENT_CLAIM_RETIRE] {
+        let f = fixture();
+        f.assignment.put(udp_key(), released());
+        f.claim.put(udp_key(), TcAssignmentClaim { state, ..retire(released()) });
+        let (out, r) = current(&f, udp_key(), released(), 0, 2);
+        assert_eq!(out, Ok(false));
+        assert_eq!(r, TcFlowSweepResult { in_flight: 1, ..Default::default() }, "state {state}");
+        assert_eq!(f.assignment.get(&udp_key()), Some(released()));
+        assert!(f.assignment.commands.lock().unwrap().is_empty(), "no take under a claim");
+    }
+    // A claim lookup error is no claim.
+    let f = fixture();
+    f.assignment.put(udp_key(), released());
+    *f.claim.lookup_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!(out, Ok(true));
+    assert_eq!(r.removed, 1);
+}
+
+#[test]
+fn current_takes_without_claim() {
+    let f = fixture();
+    f.assignment.put(udp_key(), released());
+    let claim = f.claim.clone();
+    let claimed = Arc::new(AtomicBool::new(false));
+    let probe = claimed.clone();
+    *f.assignment.on_take.lock().unwrap() = Some(Box::new(move |_| {
+        probe.store(claim.len() != 0, Ordering::SeqCst);
+    }));
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!(out, Ok(true));
+    assert_eq!(r, TcFlowSweepResult { removed: 1, ..Default::default() });
+    assert!(!claimed.load(Ordering::SeqCst), "the take writes no claim");
+    assert_eq!(f.claim.len(), 0);
+    // A handled take that fails is the answer too.
+    let f = fixture();
+    f.assignment.put(udp_key(), released());
+    *f.assignment.lookup_and_delete_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!(out, Err(EPERM));
+    assert_eq!(r.failure, FAILURE_DELETE);
+    assert_eq!(f.assignment.get(&udp_key()), Some(released()), "no fence after a handled failure");
+}
+
+fn assert_fenced_removal(f: &Fixture, value: TcAssignValue) {
+    let claim = f.claim.clone();
+    let seen = Arc::new(Mutex::new(None));
+    let probe = seen.clone();
+    let k = udp_key();
+    *f.assignment.on_lookup.lock().unwrap() = Some(Box::new(move |_| {
+        *probe.lock().unwrap() = claim.get(&k);
+    }));
+    f.assignment.put(k, value);
+    f.udp_lookup.put(mirror_key(k), value);
+    let (out, r) = current(f, k, value, 0, 2);
+    assert_eq!(out, Ok(true));
+    assert_eq!(r, TcFlowSweepResult { removed: 1, ..Default::default() });
+    assert_eq!(*seen.lock().unwrap(), Some(retire(value)), "the retirement claim fences the re-read");
+    assert_eq!(f.assignment.len(), 0);
+    assert_eq!(f.udp_lookup.len(), 0, "mirror deleted");
+    assert_eq!(f.claim.len(), 0, "no claims left behind");
+}
+
+#[test]
+fn current_fences_without_atomic_removal() {
+    // tc_assignment_test.go:744 TestSweepFlowsWithoutAtomicRemoval, the store half (the
+    // SweepFlows half lands with SweepFlows).
+    let f = unsupported();
+    assert_fenced_removal(&f, released());
+    assert!(f.assignment.commands.lock().unwrap().is_empty(), "no consume command once unsupported");
+}
+
+#[test]
+fn current_fences_when_take_not_handled() {
+    let f = fixture();
+    *f.assignment.lookup_and_delete_error.lock().unwrap() = Some(Errno(libc::EINVAL));
+    assert_fenced_removal(&f, released());
+    assert_eq!(f.store.consume_support().mode(), SupportMode::Unsupported);
+}
+
+#[test]
+fn fence_claim_conflicts() {
+    let f = unsupported();
+    f.assignment.put(udp_key(), released());
+    f.claim.put(udp_key(), TcAssignmentClaim { state: ASSIGNMENT_CLAIM_PUBLISH, ..retire(released()) });
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!(out, Ok(false));
+    assert_eq!(r, TcFlowSweepResult { in_flight: 1, ..Default::default() });
+    assert_eq!(f.claim.len(), 1, "another's claim is not deleted");
+    assert_eq!(f.assignment.len(), 1);
+    let f = unsupported();
+    f.assignment.put(udp_key(), released());
+    *f.claim.update_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!(out, Err(EPERM));
+    assert_eq!(r, TcFlowSweepResult { failure: FAILURE_LOOKUP, ..Default::default() });
+    assert_eq!(f.assignment.len(), 1);
+}
+
+#[test]
+fn fence_reread_outcomes() {
+    let k = udp_key();
+    // gone meanwhile
+    let f = unsupported();
+    f.assignment.put(k, released());
+    *f.assignment.on_lookup.lock().unwrap() = Some(Box::new(move |e| {
+        e.remove(&k);
+    }));
+    let (out, r) = current(&f, k, released(), 0, 2);
+    assert_eq!((out, r), (Ok(false), TcFlowSweepResult { missing: 1, ..Default::default() }));
+    assert_eq!(f.claim.len(), 0);
+    // lookup error
+    let f = unsupported();
+    f.assignment.put(k, released());
+    *f.assignment.lookup_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = current(&f, k, released(), 0, 2);
+    assert_eq!((out, r), (Err(EPERM), TcFlowSweepResult { failure: FAILURE_LOOKUP, ..Default::default() }));
+    assert_eq!(f.claim.len(), 0);
+    // changed meanwhile
+    let live = TcAssignValue { network_generation: 0, last_seen_ns: 1, ..released() };
+    let changes: [(&str, TcAssignValue); 3] = [
+        ("identity", TcAssignValue { generation: 5, ..released() }),
+        ("release mark", live),
+        ("used since", TcAssignValue { last_seen_ns: 3, ..released() }),
+    ];
+    for (name, now) in changes {
+        let f = unsupported();
+        f.assignment.put(k, released());
+        *f.assignment.on_lookup.lock().unwrap() = Some(Box::new(move |e| {
+            e.insert(k, now);
+        }));
+        let (out, r) = current(&f, k, released(), 0, 2);
+        assert_eq!((out, r), (Ok(false), TcFlowSweepResult { in_flight: 1, ..Default::default() }), "{name}");
+        assert_eq!(f.assignment.get(&k), Some(now), "{name}");
+        assert_eq!(f.claim.len(), 0, "{name}");
+    }
+}
+
+#[test]
+fn fence_delete_outcomes() {
+    let f = unsupported();
+    f.assignment.put(udp_key(), released());
+    *f.assignment.delete_error.lock().unwrap() = Some(ENOENT_E);
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!((out, r.removed), (Ok(true), 1), "ENOENT on delete is success");
+    let f = unsupported();
+    f.assignment.put(udp_key(), released());
+    f.udp_lookup.put(mirror_key(udp_key()), released());
+    *f.assignment.delete_error.lock().unwrap() = Some(EPERM);
+    let (out, r) = current(&f, udp_key(), released(), 0, 2);
+    assert_eq!((out, r), (Err(EPERM), TcFlowSweepResult { failure: FAILURE_DELETE, ..Default::default() }));
+    assert_eq!(f.claim.len(), 0);
+    assert_eq!(f.udp_lookup.len(), 1, "the mirror stays when the record could not go");
+}
+
+#[test]
+fn fence_mirror_rules() {
+    let tk = key(PROTOCOL_TCP, "192.0.2.10:53000", "1.1.1.1:443", 0);
+    let f = unsupported();
+    f.assignment.put(tk, released());
+    f.udp_lookup.put(tk, released());
+    assert_eq!(current(&f, tk, released(), 0, 2).0, Ok(true));
+    assert_eq!(f.udp_lookup.len(), 1, "TCP keeps it");
+    let f = unsupported();
+    let nm = TcAssignValue { path: PATH_DELIVERY | PATH_NO_MIRROR, ..released() };
+    f.assignment.put(udp_key(), nm);
+    f.udp_lookup.put(mirror_key(udp_key()), released());
+    assert_eq!(current(&f, udp_key(), released(), 0, 2).0, Ok(true));
+    assert_eq!(f.udp_lookup.len(), 1, "no-mirror keeps it");
+    let f = unsupported();
+    f.assignment.put(udp_key(), released());
+    *f.udp_lookup.delete_error.lock().unwrap() = Some(EPERM);
+    assert_eq!(
+        current(&f, udp_key(), released(), 0, 2),
+        (Ok(true), TcFlowSweepResult { removed: 1, ..Default::default() })
+    );
+}
+
+#[test]
+fn candidate_outcomes() {
+    let k = udp_key();
+    let f = fixture();
+    assert_eq!(candidate(&f, k, released(), 0, 2), (Ok(false), TcFlowSweepResult { missing: 1, ..Default::default() }));
+    *f.assignment.lookup_error.lock().unwrap() = Some(EPERM);
+    assert_eq!(
+        candidate(&f, k, released(), 0, 2),
+        (Err(EPERM), TcFlowSweepResult { failure: FAILURE_LOOKUP, ..Default::default() })
+    );
+    for now in [TcAssignValue { generation: 2, ..released() }, TcAssignValue { socket_cookie: 7, ..released() }] {
+        let f = fixture();
+        f.assignment.put(k, now);
+        assert_eq!(
+            candidate(&f, k, released(), 0, 2),
+            (Ok(false), TcFlowSweepResult { superseded: 1, ..Default::default() })
+        );
+        assert_eq!(f.assignment.get(&k), Some(now));
+    }
+    // Same incarnation, used since the scan: decided on what was read now.
+    let f = fixture();
+    f.assignment.put(k, TcAssignValue { last_seen_ns: 3, ..released() });
+    assert_eq!(
+        candidate(&f, k, released(), 0, 2),
+        (Ok(false), TcFlowSweepResult { in_flight: 1, ..Default::default() })
+    );
+    let f = fixture();
+    f.assignment.put(k, released());
+    assert_eq!(candidate(&f, k, released(), 0, 2), (Ok(true), TcFlowSweepResult { removed: 1, ..Default::default() }));
 }

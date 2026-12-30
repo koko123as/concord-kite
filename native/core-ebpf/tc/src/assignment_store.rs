@@ -8,7 +8,8 @@
 //! - `TCBackend.LookupAssignment` (186) and `lookupUnsettledAssignment` (233) →
 //!   [`TcAssignmentStore::lookup_assignment`];
 //! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`];
-//! - the sweep's removal: `takeAssignment` (429), `restoreAssignment` (468).
+//! - the sweep's removal: `removeReclaimableAssignment` (344), `removeCurrentAssignment` (364),
+//!   `takeAssignment` (429), `restoreAssignment` (468).
 //!
 //! Decision: the store owns what `TCBackend` guards for these calls — `b.access` with `b.runtime`
 //! (`None` once closed) and `b.control.NetworkGeneration` — in one `RwLock`, so a lookup reads the
@@ -30,13 +31,13 @@ use core_ebpf_abi::tc::{
     TcAssignKey, TcAssignValue, TcAssignmentClaim, ASSIGNMENT_CLAIM_PUBLISH, ASSIGNMENT_CLAIM_RETIRE,
     ASSIGNMENT_RELEASED,
 };
-use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno};
+use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno, SupportMode};
 
 use crate::assignment::{
     assignment_reclaimable, make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR,
 };
 use crate::release_queue::{ReleaseQueue, Released};
-use crate::sweep_result::{TcFlowSweepResult, FAILURE_DELETE};
+use crate::sweep_result::{TcFlowSweepResult, FAILURE_DELETE, FAILURE_LOOKUP};
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
 pub const PROTOCOL_TCP: u8 = 6;
@@ -409,6 +410,127 @@ impl TcAssignmentStore {
 // TODO(b.1): `SweepFlows` (tc_assignment.go:531) calls these; until it lands only tests do.
 #[cfg_attr(not(test), allow(dead_code))]
 impl TcAssignmentStore {
+    /// tc_assignment.go:344 `removeReclaimableAssignment`: deletes `candidate` unless its record is
+    /// gone (missing), changed since the scan found it (superseded: another generation or
+    /// identity), or used since (in flight, decided by [`Self::remove_current_assignment`]).
+    fn remove_reclaimable_assignment(
+        &self,
+        rt: &Runtime,
+        claims: &dyn ElemMap<TcAssignKey, TcAssignmentClaim>,
+        candidate: &AssignmentSweepEntry,
+        stale_before: u64,
+        released_before: u64,
+        result: &mut TcFlowSweepResult,
+    ) -> Result<bool, Errno> {
+        let current = match rt.maps.assignment.lookup(&candidate.key) {
+            Ok(v) => v,
+            Err(e) if e == ENOENT => {
+                result.missing += 1;
+                return Ok(false);
+            }
+            Err(e) => {
+                result.failure = FAILURE_LOOKUP;
+                return Err(e);
+            }
+        };
+        if current.generation != candidate.value.generation || !same_tc_assignment(current, candidate.value) {
+            result.superseded += 1;
+            return Ok(false);
+        }
+        self.remove_current_assignment(rt, claims, &candidate.key, current, stale_before, released_before, result)
+    }
+
+    /// tc_assignment.go:364 `removeCurrentAssignment`: removes a record that was just read, if it
+    /// is still reclaimable. With an atomic removal (the consume mode is not unsupported) a record
+    /// under any claim is in flight, and [`Self::take_assignment`] removes it without a claim; when
+    /// that is not handled, or without the command, a retirement claim fences the record (a packet
+    /// meanwhile is delivered but cannot publish), the fenced re-read must match `current` with
+    /// its release mark and still be reclaimable, and the record, its mirror and the claim are
+    /// deleted. Every exit after the claim was written deletes it.
+    #[allow(clippy::too_many_arguments)]
+    fn remove_current_assignment(
+        &self,
+        rt: &Runtime,
+        claims: &dyn ElemMap<TcAssignKey, TcAssignmentClaim>,
+        key: &TcAssignKey,
+        current: TcAssignValue,
+        stale_before: u64,
+        released_before: u64,
+        result: &mut TcFlowSweepResult,
+    ) -> Result<bool, Errno> {
+        let generation = rt.network_generation;
+        if !assignment_reclaimable(&current, generation, stale_before, released_before) {
+            result.in_flight += 1;
+            return Ok(false);
+        }
+        if self.consume.mode() != SupportMode::Unsupported {
+            // Any claim, publish or retire; a lookup error counts as no claim, as upstream.
+            if claims.lookup(key).is_ok() {
+                result.in_flight += 1;
+                return Ok(false);
+            }
+            if let Some(out) = self.take_assignment(rt, key, current, stale_before, released_before, result) {
+                return out;
+            }
+        }
+        let claim = TcAssignmentClaim {
+            socket_cookie: current.socket_cookie,
+            generation: current.generation,
+            state: ASSIGNMENT_CLAIM_RETIRE,
+            reserved: 0,
+        };
+        match claims.update(key, &claim, BPF_NOEXIST) {
+            Ok(()) => {}
+            Err(e) if e.0 == libc::EEXIST => {
+                result.in_flight += 1;
+                return Ok(false);
+            }
+            Err(e) => {
+                // Go classifies a failed claim write as a lookup failure.
+                result.failure = FAILURE_LOOKUP;
+                return Err(e);
+            }
+        }
+        let fenced = match rt.maps.assignment.lookup(key) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = claims.delete(key);
+                if e == ENOENT {
+                    result.missing += 1;
+                    return Ok(false);
+                }
+                result.failure = FAILURE_LOOKUP;
+                return Err(e);
+            }
+        };
+        // The release mark is part of this check: a packet that republished a released record
+        // cleared it with a new generation.
+        if !same_tc_assignment(fenced, current)
+            || fenced.network_generation != current.network_generation
+            || !assignment_reclaimable(&fenced, generation, stale_before, released_before)
+        {
+            let _ = claims.delete(key);
+            result.in_flight += 1;
+            return Ok(false);
+        }
+        match rt.maps.assignment.delete(key) {
+            Err(e) if e != ENOENT => {
+                let _ = claims.delete(key);
+                result.failure = FAILURE_DELETE;
+                return Err(e);
+            }
+            _ => {}
+        }
+        if has_mirror(&fenced, key.protocol) {
+            let mut lookup_key = *key;
+            lookup_key.interface_index = 0;
+            let _ = rt.maps.udp_lookup.delete(&lookup_key);
+        }
+        let _ = claims.delete(key);
+        result.removed += 1;
+        Ok(true)
+    }
+
     /// tc_assignment.go:429 `takeAssignment`: takes the record and its listener mirror out of their
     /// maps (LOOKUP_AND_DELETE, no claim, so a packet is never kept from publishing) and puts back
     /// what a packet published since `current` was read. `None` is Go's `handled == false`: the
@@ -461,6 +583,14 @@ impl TcAssignmentStore {
         result.removed += 1;
         Some(Ok(true))
     }
+}
+
+/// tc_assignment.go:125 `tcAssignmentSweepEntry`: a record the scan found reclaimable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct AssignmentSweepEntry {
+    key: TcAssignKey,
+    value: TcAssignValue,
 }
 
 /// tc_assignment.go:468 `restoreAssignment`: puts back a record that was taken (BPF_NOEXIST),
