@@ -787,3 +787,7 @@ pub fn source_packet_info(address: IpAddr) -> Vec<u8> {
 #[cfg(test)]
 #[path = "client_state_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "client_state_parity_tests.rs"]
+mod parity;
