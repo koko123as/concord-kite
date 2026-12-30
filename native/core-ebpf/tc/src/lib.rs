@@ -19,6 +19,8 @@
 //! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
 //! - [`interfaces`]: the interface monitor state, the network generation, the coordinated network
 //!   change and one `updateTCInterfaces` / health-check pass over the data-plane traits (b.8).
+//! - [`rtnl_monitor`]: the listener's own rtnetlink network-update and default-interface monitors
+//!   (sing-tun `monitor_linux.go`, `monitor_shared.go`).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
 //! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
@@ -35,6 +37,7 @@ pub mod monitor;
 pub mod netlink;
 pub mod policy;
 pub mod policy_update;
+pub mod rtnl_monitor;
 pub mod sys;
 pub mod target;
 

@@ -14,7 +14,7 @@
 //! keeps the states outside an updater (tests, B1c).
 //!
 //! The pass itself is [`crate::interfaces::update_tc_interfaces`]; the netlink subscription that
-//! wakes the loop is `rtnl_monitor`; ext's `interfaces.rs` joins them to the inbound.
+//! wakes the loop is [`crate::rtnl_monitor`]; ext's `interfaces.rs` joins them to the inbound.
 
 use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
 use core_ebpf_runtime_core::retry::{
