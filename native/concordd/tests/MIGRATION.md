@@ -239,3 +239,12 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | `asm.rs::missing_and_duplicate_symbols_fail` | `asm/src/insn.rs::label_errors` | 已有同意图用例（`AsmError::UnknownLabel` / `DuplicateLabel`） |
 | `asm.rs::big_endian_swaps_register_nibbles_and_fields` 小端一半 | `asm/src/insn.rs::encodes_like_the_kernel`（`store_mem(RFP, -8, R0, DWord)` 同字节） | 大端一半删除：定案只出 bpfel（brief 二.3），大端编码随 `ByteOrder::Big` 删除 |
 | `asm.rs::opcode_classification` | `asm/src/insn.rs::encodes_like_the_kernel`（`host_to_be` = 0xdc） | 其余断言针对 selfbypass `Insn` 的内省方法（`builtin` / `jump_op` / `alu_op` / `is_load_map_ptr`），该类型随 asm.rs 删除；迁移后的指令用例改在汇编结果 `RawInsn` 上判定 |
+
+## core-ebpf：maintenance_test.go 未移植的一条（test/port-verify-3）
+- reF1nd/sing-box @8fcc403 `protocol/ebpf/maintenance_test.go:87` `TestTCSweepReportsIndependentMapValidity`
+  **未移植**。它断言 `recordTCAssignmentSweep` 写进 TC 诊断的计数（assignment map 与 return map 的有效性分开记录）。
+  原因：TC 诊断计数属于 d.8（未做）——`JanitorEvent::Swept` 在 ext 里被丢弃，Rust 没有对应的诊断状态可断言；
+  且 `TcFlowSweeper::sweep_flows` 出错时只返回错误，带不回 Go 会先记录的部分结果（tc_assignment.go:533-567，
+  见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
+- 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
+  ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。
