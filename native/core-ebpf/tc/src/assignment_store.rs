@@ -10,14 +10,17 @@
 //! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`];
 //! - the sweep's removal: `removeReclaimableAssignment` (344), `removeCurrentAssignment` (364),
 //!   `takeAssignment` (429), `restoreAssignment` (468), `reclaimReleasedAssignments` (480),
-//!   `releasedGraces` (518).
+//!   `releasedGraces` (518);
+//! - `TCBackend.SweepFlows` (531) → [`TcAssignmentStore::sweep_flows`] (`flow_sweep.rs`), with the
+//!   return-route half behind [`ReturnRouteSweep`].
 //!
 //! Decision: the store owns what `TCBackend` guards for these calls — `b.access` with `b.runtime`
 //! (`None` once closed) and `b.control.NetworkGeneration` — in one `RwLock`, so a lookup reads the
 //! generation under the same read lock upstream holds. Reference: tc_assignment.go:191-216.
 //! Reason: the backend object (`TCBackend`) is not assembled yet (b.2); the backend keeps the
-//! store's generation in step through [`TcAssignmentStore::set_network_generation`] when it writes
-//! `tc_control`, under its own write path, as upstream mutates `b.control` under `b.access`.
+//! store's generation in step through [`TcAssignmentStore::set_network_generation_with`], which
+//! writes `tc_control` under the store's write lock and takes the value only once the write
+//! succeeded, as upstream mutates `b.control` under `b.access` (tc.go:789-801).
 //!
 //! The map I/O is behind [`ElemMap`] so every branch is testable without a kernel; production uses
 //! [`crate::sys::TypedMap`] over raw bpf(2) (`lookupMap`, `updateMapWithFlags`, `deleteMap`,
@@ -32,13 +35,23 @@ use core_ebpf_abi::tc::{
     TcAssignKey, TcAssignValue, TcAssignmentClaim, ASSIGNMENT_CLAIM_PUBLISH, ASSIGNMENT_CLAIM_RETIRE,
     ASSIGNMENT_RELEASED,
 };
-use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno, SupportMode};
+use core_ebpf_maps::{consume_map_element_with, BatchCursor, CommandSupport, Errno, SupportMode};
 
 use crate::assignment::{
     assignment_reclaimable, make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR,
 };
+use crate::control::{ControlWriter, TcControlState};
 use crate::release_queue::{tc_release_grace, ReleaseQueue, Released};
 use crate::sweep_result::{TcFlowSweepResult, FAILURE_DELETE, FAILURE_LOOKUP};
+use crate::TcError;
+
+#[path = "flow_sweep.rs"]
+mod flow_sweep;
+use flow_sweep::SweepState;
+pub use flow_sweep::{
+    ReturnRouteSweep, FAILURE_MAP_ASSIGN, FAILURE_MAP_RETURN, FAILURE_MAP_RETURN_FRAGMENT, RETURN_SWEEP_MIN_MAX_IDLE,
+    SWEEP_MIN_MAX_IDLE,
+};
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
 pub const PROTOCOL_TCP: u8 = 6;
@@ -70,6 +83,10 @@ pub trait ElemMap<K, V>: Send + Sync {
     /// One element command (`BPF_MAP_LOOKUP_ELEM` or `BPF_MAP_LOOKUP_AND_DELETE_ELEM`): the
     /// operation `consumeMapElementWith` runs.
     fn command(&self, command: u32, key: &K, value: &mut V) -> Result<(), Errno>;
+    /// `BPF_MAP_GET_NEXT_KEY` (the scan's per-key fallback).
+    fn next_key(&self, current: Option<&K>, next: &mut K) -> Result<(), Errno>;
+    /// cilium `BatchLookup` (the scan's batch path), as [`core_ebpf_maps::sys::batch_lookup`].
+    fn batch_lookup(&self, cursor: &mut BatchCursor, keys: &mut [K], values: &mut [V]) -> (u32, Result<(), Errno>);
 }
 
 impl<K, V, M: ElemMap<K, V> + ?Sized> ElemMap<K, V> for Arc<M> {
@@ -84,6 +101,12 @@ impl<K, V, M: ElemMap<K, V> + ?Sized> ElemMap<K, V> for Arc<M> {
     }
     fn command(&self, command: u32, key: &K, value: &mut V) -> Result<(), Errno> {
         (**self).command(command, key, value)
+    }
+    fn next_key(&self, current: Option<&K>, next: &mut K) -> Result<(), Errno> {
+        (**self).next_key(current, next)
+    }
+    fn batch_lookup(&self, cursor: &mut BatchCursor, keys: &mut [K], values: &mut [V]) -> (u32, Result<(), Errno>) {
+        (**self).batch_lookup(cursor, keys, values)
     }
 }
 
@@ -109,6 +132,9 @@ pub struct AssignmentMaps {
     pub udp_lookup: AssignMap,
     /// `tc_assignment_claim`; `None` when the object has none (`b.runtime.maps[...] == nil`).
     pub claim: Option<ClaimMap>,
+    /// The return-route store over `tc_return`; `None` when the object has no `tc_return` map
+    /// (`SweepFlows` then fails closed on "sb_tc_return", tc_return.go:252-257).
+    pub returns: Option<Box<dyn ReturnRouteSweep>>,
 }
 
 /// `b.runtime` plus `b.control.NetworkGeneration`.
@@ -218,6 +244,8 @@ pub struct TcAssignmentStore {
     remove_access: Mutex<()>,
     /// `releaseAccess` + the embedded `tcReleaseQueue`
     release: Mutex<ReleaseQueue<ReleasedAssignment>>,
+    /// `sweepAccess` with what it guards (`sweepRemoved`, `sweepScratch`, `candidates`)
+    sweep: Mutex<SweepState>,
     /// `monotonicNowNS`, injected for tests
     clock: fn() -> u64,
 }
@@ -234,6 +262,7 @@ impl TcAssignmentStore {
             consume: CommandSupport::new(),
             remove_access: Mutex::new(()),
             release: Mutex::new(ReleaseQueue::new()),
+            sweep: Mutex::new(SweepState::new()),
             clock,
         }
     }
@@ -247,8 +276,29 @@ impl TcAssignmentStore {
         self.capacity
     }
 
-    /// `b.control.NetworkGeneration = generation` under `b.access`.
-    pub fn set_network_generation(&self, generation: u32) {
+    /// tc.go:789 `TCBackend.SetNetworkGeneration` with the store's copy of the generation (X3):
+    /// under the store's write lock (`b.access.Lock()`), `control` normalizes the value, checks it
+    /// is usable and writes `tc_control`, rolling itself back on a failed write (tc.go:796-800);
+    /// only after the write succeeded does the store take the new value, so a lookup or a sweep
+    /// never sees a generation the kernel does not have, and a failure leaves both unchanged.
+    pub fn set_network_generation_with(
+        &self,
+        control: &mut TcControlState,
+        writer: &mut dyn ControlWriter,
+        generation: u32,
+    ) -> Result<(), TcError> {
+        let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+        control.set_network_generation(writer, generation)?;
+        if let Some(rt) = guard.as_mut() {
+            rt.network_generation = control.control().network_generation;
+        }
+        Ok(())
+    }
+
+    /// `b.control.NetworkGeneration = generation` under `b.access`, as given (the tests' direct
+    /// struct writes); the backend goes through [`Self::set_network_generation_with`].
+    #[cfg(test)]
+    pub(crate) fn set_network_generation(&self, generation: u32) {
         if let Some(rt) = self.access.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             rt.network_generation = generation;
         }
@@ -410,8 +460,6 @@ impl TcAssignmentStore {
 
 // The sweep's record removal (tc_assignment.go:342-527). Each runs, as upstream, with `b.access`
 // read-held (`rt` is the runtime under that guard) and, from `SweepFlows`, the sweep lock.
-// TODO(b.1): `SweepFlows` (tc_assignment.go:531) calls these; until it lands only tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 impl TcAssignmentStore {
     /// tc_assignment.go:344 `removeReclaimableAssignment`: deletes `candidate` unless its record is
     /// gone (missing), changed since the scan found it (superseded: another generation or
@@ -658,7 +706,6 @@ impl TcAssignmentStore {
 
 /// tc_assignment.go:125 `tcAssignmentSweepEntry`: a record the scan found reclaimable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 struct AssignmentSweepEntry {
     key: TcAssignKey,
     value: TcAssignValue,
@@ -667,7 +714,6 @@ struct AssignmentSweepEntry {
 /// tc_assignment.go:468 `restoreAssignment`: puts back a record that was taken (BPF_NOEXIST),
 /// unless a packet already published another (EEXIST is success); any other error is a delete
 /// failure.
-#[cfg_attr(not(test), allow(dead_code))]
 fn restore_assignment(
     map: &dyn ElemMap<TcAssignKey, TcAssignValue>,
     key: &TcAssignKey,
@@ -690,3 +736,7 @@ mod tests;
 #[cfg(test)]
 #[path = "assignment_sweep_tests.rs"]
 mod sweep_tests;
+
+#[cfg(test)]
+#[path = "flow_sweep_tests.rs"]
+mod flow_sweep_tests;
