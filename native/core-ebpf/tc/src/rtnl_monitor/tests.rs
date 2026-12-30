@@ -165,7 +165,7 @@ fn scripted(
     });
     let logs = Arc::new(Mutex::new(vec![]));
     let l = logs.clone();
-    let m = DefaultInterfaceMonitor::new(lookup, Arc::new(move |s: &str| l.lock().unwrap().push(s.to_string())));
+    let m = DefaultInterfaceMonitor::new(lookup, Arc::new(move |_, s: &str| l.lock().unwrap().push(s.to_string())));
     let seen: Seen = Arc::default();
     let s = seen.clone();
     m.register(Arc::new(move |i| s.lock().unwrap().push(i.map(|i| i.name.clone()))));
@@ -237,7 +237,7 @@ fn default_monitor_follows_network_updates() {
 
 #[test]
 fn close_twice_is_closed() {
-    let m = NetworkUpdateMonitor::new(false, Arc::new(|_| {})).unwrap();
+    let m = NetworkUpdateMonitor::new(false, Arc::new(|_, _| {})).unwrap();
     assert_eq!(m.close(), Ok(()));
     assert_eq!(m.close(), Err(MonitorError::Closed));
     assert_eq!(m.start(), Err(MonitorError::Closed));
@@ -258,7 +258,7 @@ fn privileged_link_event_reaches_callback() {
     if !privileged() {
         return;
     }
-    let m = NetworkUpdateMonitor::new(false, Arc::new(|e| eprintln!("{e}"))).unwrap();
+    let m = NetworkUpdateMonitor::new(false, Arc::new(|_, e: &str| eprintln!("{e}"))).unwrap();
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     m.register(Arc::new(move || {

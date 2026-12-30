@@ -31,7 +31,8 @@ use core_ebpf_tc::interfaces::{
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_updater, TcInterfaceUpdater, UpdaterRuleSet};
 use core_ebpf_tc::rtnl_monitor::{
-    CallbackId, DefaultInterface, DefaultInterfaceMonitor, NetworkUpdateMonitor, NetworkUpdates,
+    CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
+    NetworkUpdates,
 };
 
 /// The data plane a round reconciles (b.2), boxed behind the trait.
@@ -55,11 +56,13 @@ fn lock(i: &SharedInterfaces) -> MutexGuard<'_, Interfaces> {
     i.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `linkNotFound`: rtnetlink answers ENODEV for an unknown name.
+/// sing-ebpf runtime/tc_netlink.go:301-307 `tcLinkNotFound`: ENODEV and ENOENT both mean "no such
+/// link". (Its third case, netlink's `LinkNotFoundError` from the dump fallback, has no counterpart:
+/// `link_by_name` asks the kernel by name only.)
 fn link_exists(name: &str) -> Result<bool, String> {
     match core_ebpf_probe::netlink::link_by_name(name) {
         Ok(_) => Ok(true),
-        Err(e) if e.errno == Some(libc::ENODEV) => Ok(false),
+        Err(e) if matches!(e.errno, Some(libc::ENODEV) | Some(libc::ENOENT)) => Ok(false),
         Err(e) => Err(e.message),
     }
 }
@@ -196,8 +199,11 @@ pub struct TcInterfaceMonitor {
     network_change: Option<Subscription>,
 }
 
-fn monitor_log() -> Arc<dyn Fn(&str) + Send + Sync> {
-    Arc::new(|line: &str| tracing::error!("{line}"))
+fn monitor_log() -> MonitorLog {
+    Arc::new(|level: MonitorLevel, line: &str| match level {
+        MonitorLevel::Debug => tracing::debug!("{line}"),
+        MonitorLevel::Error => tracing::error!("{line}"),
+    })
 }
 
 /// The default-interface lookup of the owned monitor (`checkDefaultRoute`, Android's rule walk).
@@ -301,6 +307,14 @@ impl TcInterfaceMonitor {
                 if ch.is_cancelled() {
                     return;
                 }
+                // Decision (review E1): the default interface comes from our own default-interface
+                // monitor's current value. Reference: sing-box protocol/ebpf events.go:52-56 reads
+                // `networkManager.InterfaceMonitor()`, and when the inbound owns its monitor
+                // (`== nil`) calls `setDefaultInterfaceName("")`, clearing it until that monitor
+                // next reports a change. Reason: concord has no networkManager monitor, so the owned
+                // monitor is its counterpart; we do not clear, so there is no "TC local path
+                // waiting for default interface" window after a switch. This departs from the
+                // literal Go path on purpose and is registered, not an unrecorded improvement.
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
