@@ -291,3 +291,21 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - **要改 2（确认）**：docs/port-baseline-diff.md「基线切换」写「Rust 返回自有 Vec<u8>，没有调用方缓冲区，ShortBuffer 不可表达」，只对 integrate 3b0a6cf 成立；
   feat/netproxy-align 的 D1（3bd8f24，§15 已放行）已新增 `read_packet_into`（满缓冲 ErrShortBuffer 并丢包，否则部分拷贝）。改成引用 D1 的 `read_packet_into`
   与其单测 `d1_read_packet_short_buffer`，避免两枝合并后文档自相矛盾。
+
+## 23. feat/b1b-ext-3@d11e2ef（b.2 续：prepareTC 对象加载 + selectTCResources 重试 → LoadedTc）— 放行（附两条接线复核）
+对照 57b271b `tc.go`:350-371、:412-441、:491-598，`selection.go`:17-46，`tc_redirect.go`:22-49。
+| 项 | 结论 |
+|---|---|
+| L1 请求变体：legacy = forceLegacyTCP ∨ ¬EnableTCP（:350）；storage = EnableLocal ∧ SelfBypassStorage（:355）；sockmap=true（:365） | 一致（确认） |
+| L2 种子 tcp_listener/udp_listener=sockmap、udp_sk_lookup=sk_lookup，storage 尝试时加 self_visibility（:357-364） | 一致（确认） |
+| L3 map 加载失败原样返回（:510-512） | 一致（确认） |
+| L4/L5 程序加载经 loadTCIngressPrograms；失败 `E.Errors(err, closeMaps(maps))`，外部 self map/storage 不关（:565-580） | 一致（确认）；shared_redirect 在回退 load 之前就写入（tc_redirect.go:41），Rust 无论成败都回传 state、尝试内先写再判错，一致 |
+| L6 可选 sk_lookup：EnableUDP ∧ sockmap，失败只 reject udp_sk_lookup / sk_lookup_program_load_failed（:585-597） | 一致（确认） |
+| L7 重试顺序 storage→legacy（恢复 preferredStorage）→无 sockmap（三条 reject）→返回最后错误（selection.go:21-43） | 沿用已审的 `select_tc_resources`，整次尝试为单位，一致（确认） |
+| L8/L9 tcpListenerMap、udpListenerMap、selfStorageExternal=最终 useStorage、fallback `tc_storage_object_load_failed`、shared_redirect 取出、peerProgramLoaded、selfMapExternal（:412-441） | 一致（确认） |
+- 行号小偏差（不阻塞）：L3 写 :509-512（509 是 withTCNetnsFilter，加载在 :510），L5 写 :567-580（`if err != nil` 在 :565）。
+- 接线复核（推断，不阻塞）：① Go 每次尝试都对 loadSpec 套 `withTCNetnsFilter(loadSpec, config.netnsCookie)`（:509），`TcObjectLoader::load_maps` 文档未提，
+  内核侧实现必须在每次尝试都套（097fb60 的 prepareTCNetnsFilter）；② 外部 self map/storage 在 map 加载成功后替换并关掉自建那份（:513-524），归 loader 实现，接线时加测试。
+  `explainBPFPermissionError` 留给调用方，已在模块文档写明。
+- 清单外改动：无（只新增 load.rs、load_tests.rs，lib.rs 加 mod）。本地 @d11e2ef：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 251/0（2 ignored）、
+  goref_prepare_tc 1/0、goref_rtnl 1/0（确认）；fmt 干净；无 Go 文件（确认）。
