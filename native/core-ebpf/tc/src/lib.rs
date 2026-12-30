@@ -7,6 +7,7 @@
 //! `data_plane: socket_assign`) and runs sing-box's TC runtime, so the behaviour here is that
 //! runtime's, re-expressed in Rust rather than translated line by line.
 //!
+//! - [`assignment`]: the assignment map's key, record identity and reclaim rule (b.1, first part).
 //! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
 //!   initial `tc_control` value.
 //! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
@@ -17,21 +18,28 @@
 //! - [`attach`]: clsact filter attach / detach per interface role with rollback
 //!   (`updateTCInterfaceAttachmentWithOps`); [`netlink`] is the rtnetlink implementation.
 //! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
+//! - [`interfaces`]: the interface monitor state, the network generation, the coordinated network
+//!   change and one `updateTCInterfaces` / health-check pass over the data-plane traits (b.8).
+//! - [`rtnl_monitor`]: the listener's own rtnetlink network-update and default-interface monitors
+//!   (sing-tun `monitor_linux.go`, `monitor_shared.go`).
 //! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
 //! - [`target`]: the TC backend as the policy updater's `CompiledPolicyTarget`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 
+pub mod assignment;
 pub mod attach;
 pub mod config;
 pub mod control;
 pub mod error;
 pub mod flow;
+pub mod interfaces;
 pub mod janitor;
 pub mod monitor;
 pub mod netlink;
 pub mod policy;
 pub mod policy_update;
+pub mod rtnl_monitor;
 pub mod sys;
 pub mod target;
 

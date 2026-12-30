@@ -51,6 +51,8 @@ pub struct InboundSpec {
     pub filter_netns: bool,
     pub bypass_marks: Vec<MarkMatch>,
     pub shared_options: NormalizedShared,
+    /// `sharedOptions.AllowDefaultUpstreamInterface` (interface_topology.go:34 `activeSharedInterfaces`).
+    pub shared_allow_default_upstream_interface: bool,
     pub shared_ipv6: bool,
     pub shared_bypass_private: bool,
     pub local_bypass_port: Vec<PortRange>,
@@ -275,6 +277,7 @@ pub fn new_inbound(options: &EbpfListenerOptions, env: &InboundEnv<'_>) -> Resul
         filter_netns,
         bypass_marks,
         shared_options,
+        shared_allow_default_upstream_interface: options.shared.allow_default_upstream_interface,
         shared_ipv6: shared_enabled && enabled_by_default(options.shared.ipv6),
         shared_bypass_private: options.shared.bypass_private_address != Some(false),
         local_bypass_port,
@@ -330,6 +333,20 @@ mod tests {
         assert!(s.local_ipv6 && s.enable_tcp && s.enable_udp && s.udp_nat);
         assert!(s.local_policy.bypass_private_address);
         assert_eq!(s.fake6, None);
+    }
+
+    #[test]
+    fn shared_allow_default_upstream_interface_is_kept() {
+        // interface_topology.go:34 reads the raw `sharedOptions.AllowDefaultUpstreamInterface`
+        let s = spec(serde_json::json!({}), &[]).unwrap();
+        assert!(!s.shared_allow_default_upstream_interface);
+        let s = spec(
+            serde_json::json!({"shared": {"enabled": true, "interface": ["wlan0"], "allow-default-upstream-interface": true}}),
+            &[],
+        )
+        .unwrap();
+        assert!(s.shared_allow_default_upstream_interface);
+        assert_eq!(s.shared_options.interface, vec!["wlan0".to_string()]);
     }
 
     #[test]

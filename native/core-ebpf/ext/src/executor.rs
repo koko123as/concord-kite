@@ -3,12 +3,13 @@
 //!
 //! Wired here: the stages that need no data plane of their own (the default-interface warning
 //! reset, the previous TC data plane, the Android UID policy, the policy subscriptions and the
-//! initial policy, the kernel probe, the process tracker, the startup summary). The TC, cgroup,
+//! initial policy, the kernel probe, the process tracker, the startup summary) and the TC interface
+//! monitor (b.8, [`crate::interfaces`]; its data plane slots stay empty until b.2). The TC, cgroup,
 //! shared rewrite and UDP reply stages (B1b / B1c / B1d, docs/next-gaps/03) refuse with
 //! [`not_wired`] until their crates land, so a listener that needs them fails to start instead of
 //! running without a data plane.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use concord_common::ext::{EngineEvent, ListenerDeps};
 use core_ebpf_config::action_policy::{CompiledPolicyCandidate, PolicyInputs};
@@ -31,6 +32,9 @@ use core_ebpf_selfbypass::process_tracker::{
 };
 
 use crate::android::{android_users, PackagesList};
+use crate::interfaces::{
+    InboundWorkers, Interfaces, PolicyRuleSet, SharedInterfaces, TcInterfaceMonitor, WorkersResource,
+};
 use crate::socket_hook::Tracker;
 
 /// The error of a start stage whose data plane is not ported yet.
@@ -50,6 +54,12 @@ pub struct StartState {
     pub policy: Option<Arc<PolicyUpdater>>,
     /// prepareInitialPolicyLocked → commitInitialPolicyCandidateLocked.
     pub initial_plan: Option<PreparedPolicyPlan>,
+    /// What `lifecycleAccess` guards for the TC interface loop (b.8): the monitor state and the
+    /// data plane slots.
+    pub interfaces: Option<SharedInterfaces>,
+    /// The janitor and the interface monitor (`stopInboundWorkers`), closed before every hook.
+    pub workers: Arc<Mutex<InboundWorkers>>,
+    workers_registered: bool,
 }
 
 impl StartState {
@@ -374,6 +384,57 @@ impl EbpfExecutor<'_> {
     }
 }
 
+impl EbpfExecutor<'_> {
+    /// The interface loop's state, created on first use with the spec's topology options.
+    fn interfaces(&mut self) -> SharedInterfaces {
+        use core_ebpf_config::config::DataPlaneKind;
+        let spec = self.spec;
+        self.state
+            .interfaces
+            .get_or_insert_with(|| {
+                Arc::new(Mutex::new(Interfaces {
+                    state: core_ebpf_tc::interfaces::TcInterfaceState::new(
+                        spec.data_planes.local == DataPlaneKind::SocketAssign,
+                        spec.shared_options.interface.clone(),
+                        spec.shared_allow_default_upstream_interface,
+                        spec.data_planes.shared == DataPlaneKind::PacketRewrite,
+                    ),
+                    tc: None,
+                    shared: None,
+                    maintenance: None,
+                }))
+            })
+            .clone()
+    }
+
+    /// The workers resource, registered once ahead of every hook (`closeResources` stops the
+    /// inbound workers first).
+    fn register_workers(&mut self, resources: &mut Resources) {
+        if !self.state.workers_registered {
+            self.state.workers_registered = true;
+            resources.hooks.insert(0, Box::new(WorkersResource(self.state.workers.clone())));
+        }
+    }
+
+    /// interface_events.go::startTCInterfaceMonitor, with the bypass rule-set retry of each round
+    /// run by the listener's policy updater (no backend target until b.1).
+    fn start_tc_interface_monitor(&mut self, resources: &mut Resources) -> Result<(), String> {
+        let interfaces = self.interfaces();
+        let policy = self.state.policy.clone();
+        let rule_set = policy.clone().map(|policy| {
+            let deps = self.deps.clone();
+            let builder = SpecCandidates(policy_inputs(self.spec, self.local_policy()));
+            PolicyRuleSet(Box::new(move |is_retry| {
+                policy.reconcile(is_retry, &EngineRuleSets(&deps), &builder, &mut [])
+            }))
+        });
+        let monitor = TcInterfaceMonitor::start(interfaces, self.deps, policy, rule_set)?;
+        self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).monitor = Some(monitor);
+        self.register_workers(resources);
+        Ok(())
+    }
+}
+
 /// interface_events.go::currentDefaultInterfaceName: empty without a default route; a failed
 /// lookup is logged and treated the same (the probe then skips the local interface checks).
 pub fn current_default_interface_name() -> String {
@@ -387,8 +448,12 @@ impl StartExecutor for EbpfExecutor<'_> {
     fn run(&mut self, stage: StartStage, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
         use StartStage::*;
         match stage {
-            // interface_events.go defaultInterfaceState.reset: the monitor (B1b b.8) keeps it.
-            ResetDefaultInterfaceWarnings => Ok(()),
+            // lifecycle_start.go:73 `interfaceWarnings.defaultInterfaceState.reset()`
+            ResetDefaultInterfaceWarnings => {
+                let interfaces = self.interfaces();
+                interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.warnings.default_interface_state.reset();
+                Ok(())
+            }
             // lifecycle_resources.go::closeTCDataPlane: nothing is held before B1b.
             ReclaimPreviousTcDataPlane => Ok(()),
             ResolveAndroidUidPolicy => self.resolve_android_uid_policy(),
@@ -444,9 +509,10 @@ impl StartExecutor for EbpfExecutor<'_> {
             | StartCgroupRecoveryScheduler
             | StartCgroupUdpReleaseReader
             | EnableTcBackend
-            | StartTcAssignmentJanitor
-            | StartTcInterfaceMonitor
             | StartUdpReplySweeper => Err(not_wired(stage)),
+            // tc_maintenance.rs is ready; the sweep needs the TC backend's SweepFlows (b.1).
+            StartTcAssignmentJanitor => Err(not_wired(stage)),
+            StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }
 

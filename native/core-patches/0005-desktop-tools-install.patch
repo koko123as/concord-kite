@@ -1,7 +1,7 @@
 concord-kite: bins/desktop installs the extensions of feature ebpf (kite/core-ebpf/ext: concord_core_ebpf_ext::extensions()), adds 'concord tools <name> ...' and runs the exit hooks after 'concord run'
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 79e217c..1b62a12 100644
+index 79e217c..8481a29 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -324,6 +324,12 @@ dependencies = [
@@ -62,7 +62,7 @@ index 79e217c..1b62a12 100644
   "thiserror 2.0.21",
   "time",
   "tokio",
-@@ -1102,12 +1139,29 @@ dependencies = [
+@@ -1102,12 +1139,31 @@ dependencies = [
   "tracing-subscriber",
  ]
  
@@ -75,8 +75,10 @@ index 79e217c..1b62a12 100644
 + "core-ebpf-probe",
 + "core-ebpf-runtime-core",
 + "core-ebpf-selfbypass",
++ "core-ebpf-tc",
 + "core-ebpf-tools",
 + "core-ebpf-udp-nat",
++ "libc",
 + "serde_json",
 + "tracing",
 +]
@@ -92,7 +94,7 @@ index 79e217c..1b62a12 100644
   "concord-engine",
   "concord-ipc",
   "concord-platform",
-@@ -1871,6 +1925,69 @@ dependencies = [
+@@ -1871,6 +1927,88 @@ dependencies = [
   "futures",
  ]
  
@@ -122,6 +124,13 @@ index 79e217c..1b62a12 100644
 +]
 +
 +[[package]]
++name = "core-ebpf-maps"
++version = "0.1.0"
++dependencies = [
++ "libc",
++]
++
++[[package]]
 +name = "core-ebpf-probe"
 +version = "0.1.0"
 +dependencies = [
@@ -144,6 +153,18 @@ index 79e217c..1b62a12 100644
 +]
 +
 +[[package]]
++name = "core-ebpf-tc"
++version = "0.1.0"
++dependencies = [
++ "core-ebpf-abi",
++ "core-ebpf-config",
++ "core-ebpf-maps",
++ "core-ebpf-probe",
++ "core-ebpf-runtime-core",
++ "libc",
++]
++
++[[package]]
 +name = "core-ebpf-tools"
 +version = "0.1.0"
 +dependencies = [
@@ -162,7 +183,7 @@ index 79e217c..1b62a12 100644
  [[package]]
  name = "core-foundation"
  version = "0.10.1"
-@@ -4290,6 +4407,18 @@ dependencies = [
+@@ -4290,6 +4428,18 @@ dependencies = [
   "autocfg",
  ]
  
@@ -181,7 +202,7 @@ index 79e217c..1b62a12 100644
  [[package]]
  name = "oid-registry"
  version = "0.8.1"
-@@ -4820,7 +4949,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -4820,7 +4970,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
  dependencies = [
   "heck",
