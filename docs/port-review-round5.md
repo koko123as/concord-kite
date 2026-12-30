@@ -349,3 +349,11 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 对 reF1nd/sing-box e04d310 `protocol/ebpf/maintenance_test.go` 与 sing-ebpf 57b271b `runtime/maintenance_test.go` 原文核对（确认）：函数首行到右括号
   13-29、31-62、64-69、71-85、87-116；runtime 13-56、58-74、76-89，全部与提交一致。janitor.rs 两条 Rust 用例的断言与 Go 逐条相同（31-62 四个 Ready 断言、71-85 四个），确认。
 - 只动注释/文档（diff 确认）；送审报 config 255/0、tc 242/0，未本地复跑（注释改动不影响）。
+
+## 28. fix/baseline-6aa3075@da696ad（§22 退回项重送）— 放行
+- ① rtnl_monitor.rs 三处改用 `assignment_store::errno_text`：TC Debug（monitor_linux.go:93）、`subscribe netlink groups: <errno>`（:87 `E.Cause(err, …)`，Bind 的 Errno）、
+  `read netlink socket: <err>`（:114）；14c 断言整串 `TC notifications unavailable: protocol not available`（确认）。
+- ② port-baseline-diff.md 的 udp-nat 段改为引用 D1 `read_packet_into`（3bd8f24 起），与 §15/§19 一致（确认）。
+- 遗留（推断，不阻塞，Go os 包行为）：Go 的 `m.socket` 是 `os.NewFile(fd, "netlink")`，`Read` 失败时错误是 `*PathError`，文本为 `read netlink: <errno>`，
+  所以 :114 完整文本应是 `read netlink socket: read netlink: <errno>`；Rust 少中间一段。只出现在 Error 日志里，建议随 N1–N3 一起补。
+- 本地 @da696ad：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 243/0（2 ignored）、goref_prepare_tc 1/0、goref_rtnl 1/0；fmt 干净；无 Go 文件（确认）。
