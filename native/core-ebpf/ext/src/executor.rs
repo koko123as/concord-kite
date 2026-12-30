@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use concord_common::ext::{EngineEvent, ListenerDeps};
-use core_ebpf_config::action_policy::{CompiledPolicyCandidate, PolicyInputs};
+use core_ebpf_config::action_policy::{CompiledActionPolicy, PolicyInputs};
 use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, BypassRuleSets, ScopeState};
 use core_ebpf_config::config::LocalUidPolicy;
 use core_ebpf_config::inbound::InboundSpec;
@@ -51,7 +51,7 @@ pub struct StartState {
     pub subscriptions: Vec<concord_common::ext::Subscription>,
     /// lifecycle_start.go:82-86 `i.compiledPolicy` (with `localInitialDestinations` /
     /// `sharedInitialDestinations`, action_policy.go:168-169).
-    pub compiled_policy: Option<CompiledPolicyCandidate>,
+    pub compiled_policy: Option<CompiledActionPolicy>,
     /// inbound.go:106 `policyWarnings`: the one limiter of the rule sets' worker and the loop.
     pub policy_warnings: Arc<WarningLimiter>,
     /// `notifyTCInterfaceUpdate` for the rule sets' worker: set while the interface loop runs.
