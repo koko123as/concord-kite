@@ -53,6 +53,7 @@ pub mod dataplane_reconcile;
 pub mod dataplane_start;
 pub mod error;
 pub mod flow;
+pub mod interface_lock;
 pub mod interfaces;
 pub mod janitor;
 pub mod load;
