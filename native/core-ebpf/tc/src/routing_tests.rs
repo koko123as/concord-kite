@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::*;
-use crate::routing_netlink::{parse_listed_rule, rule_request};
+use crate::routing_netlink::{listed_rules, rule_request};
 
 #[derive(Default)]
 struct Kernel {
@@ -101,7 +101,7 @@ impl RoutingNetlink for Fake {
         Ok(k.routes.iter().filter(|r| r.family == family && (table == 0 || r.table == table)).cloned().collect())
     }
     fn rule_list(&mut self, family: u8) -> Result<Vec<ListedRule>, NlError> {
-        Ok(self.rule_dump(family)?.iter().filter_map(|p| parse_listed_rule(p)).collect())
+        listed_rules(&self.rule_dump(family)?)
     }
     fn rule_dump(&mut self, family: u8) -> Result<Vec<Vec<u8>>, NlError> {
         self.fail(if family == AF_INET6 { "rule_dump6" } else { "rule_dump" })?;

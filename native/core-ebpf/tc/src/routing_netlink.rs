@@ -14,10 +14,11 @@
 //! | NL3 | rule add / del: fib_rule_hdr (family, table byte below 256, protocol boot, action to-table) with FRA_PRIORITY, FRA_FWMARK, FRA_FWMASK, FRA_TABLE | rule_linux.go `ruleHandle` |
 //! | NL4 | rule dump / list: RTM_GETRULE with an ifinfomsg of the family; `RuleList`'s fields (FRA_TABLE over the header, priority -1 without FRA_PRIORITY, mark / mask only when present) | tc_routing.go:507-523, rule_linux.go `RuleListFiltered` |
 //!
-//! Registered deviations (review §62, not yet changed): a rule whose attribute block does not
-//! parse is left out of `rule_list` here, where Go's `RuleListFiltered` fails the whole list
-//! (rule_linux.go:213-216); the dumps go through `request_messages`, not N5f's
-//! `default_iface::execute` (60 s socket timeouts). Both are for B2c-3's continuation.
+//! | NL5 | a rule whose attribute block does not parse fails the whole rule list (review §62.2) | rule_linux.go:213-216 |
+//!
+//! Registered deviation (review §62.4, not yet changed): the dumps go through
+//! `request_messages`, not N5f's `default_iface::execute` (60 s socket timeouts); this branch is
+//! based before N5f was merged.
 //!
 //! Inferred: the dump request carries only the family (Go's adds RTA_TABLE for a table ≥ 256,
 //! which a kernel without strict checking ignores); the result is filtered here as in Go.
@@ -139,23 +140,44 @@ pub fn rule_request(rule: &PolicyRule) -> ([u8; FIB_RULE_HDR_LEN], Vec<(u16, Vec
     (h, attrs)
 }
 
-/// NL4: `RuleList`'s decode of one RTM_NEWRULE payload.
-pub fn parse_listed_rule(payload: &[u8]) -> Option<ListedRule> {
+/// NL4: `RuleList`'s decode of one RTM_NEWRULE payload. An attribute block that does not parse
+/// is `ParseRouteAttr`'s error, which fails the whole list (NL5, rule_linux.go:213-216);
+/// `Ok(None)` for a payload shorter than the header or a value shorter than its word, which Go
+/// would not survive either (it reads them unchecked).
+pub fn parse_listed_rule(payload: &[u8]) -> Result<Option<ListedRule>, NlError> {
     if payload.len() < FIB_RULE_HDR_LEN {
-        return None;
+        return Ok(None);
     }
     let mut rule = ListedRule { table: u32::from(payload[4]), priority: -1, mark: None, mask: None };
     let word = |d: &[u8]| d.get(..4).map(|w| u32::from_ne_bytes(w.try_into().expect("4 bytes")));
-    for (t, data) in parse_route_attrs(&payload[FIB_RULE_HDR_LEN..]).ok()? {
+    for (t, data) in parse_route_attrs(&payload[FIB_RULE_HDR_LEN..])? {
+        let Some(value) = (match t {
+            FRA_TABLE | FRA_PRIORITY | FRA_FWMARK | FRA_FWMASK => word(data),
+            _ => Some(0),
+        }) else {
+            return Ok(None);
+        };
         match t {
-            FRA_TABLE => rule.table = word(data)?,
-            FRA_PRIORITY => rule.priority = i64::from(word(data)?),
-            FRA_FWMARK => rule.mark = Some(word(data)?),
-            FRA_FWMASK => rule.mask = Some(word(data)?),
+            FRA_TABLE => rule.table = value,
+            FRA_PRIORITY => rule.priority = i64::from(value),
+            FRA_FWMARK => rule.mark = Some(value),
+            FRA_FWMASK => rule.mask = Some(value),
             _ => {}
         }
     }
-    Some(rule)
+    Ok(Some(rule))
+}
+
+/// NL5: `RuleListFiltered` over a dump: the first payload whose attributes do not parse fails
+/// the list (rule_linux.go:213-216).
+pub fn listed_rules(payloads: &[Vec<u8>]) -> Result<Vec<ListedRule>, NlError> {
+    let mut rules = Vec::new();
+    for p in payloads {
+        if let Some(rule) = parse_listed_rule(p)? {
+            rules.push(rule);
+        }
+    }
+    Ok(rules)
 }
 
 fn send(msg_type: u16, flags: u16, fixed: &[u8], attrs: &[(u16, Vec<u8>)]) -> Result<Vec<Vec<u8>>, NlError> {
@@ -199,7 +221,7 @@ impl RoutingNetlink for NetlinkRouting {
     }
 
     fn rule_list(&mut self, family: u8) -> Result<Vec<ListedRule>, NlError> {
-        Ok(self.rule_dump(family)?.iter().filter_map(|p| parse_listed_rule(p)).collect())
+        listed_rules(&self.rule_dump(family)?)
     }
 
     fn rule_dump(&mut self, family: u8) -> Result<Vec<Vec<u8>>, NlError> {
@@ -307,14 +329,29 @@ mod tests {
     #[test]
     fn listed_rule_decode() {
         let mut p = vec![AF_INET, 0, 0, 0, 254, 0, 0, FR_ACT_TO_TBL, 0, 0, 0, 0];
-        assert_eq!(parse_listed_rule(&p), Some(ListedRule { table: 254, priority: -1, mark: None, mask: None }));
+        assert_eq!(parse_listed_rule(&p), Ok(Some(ListedRule { table: 254, priority: -1, mark: None, mask: None })));
         p.extend(attr(FRA_PRIORITY, &32766u32.to_ne_bytes()));
         p.extend(attr(FRA_FWMARK, &0x10u32.to_ne_bytes()));
         p.extend(attr(FRA_TABLE, &3000u32.to_ne_bytes()));
         assert_eq!(
             parse_listed_rule(&p),
-            Some(ListedRule { table: 3000, priority: 32766, mark: Some(0x10), mask: None })
+            Ok(Some(ListedRule { table: 3000, priority: 32766, mark: Some(0x10), mask: None }))
         );
-        assert!(parse_listed_rule(&p[..8]).is_none());
+        assert_eq!(parse_listed_rule(&p[..8]), Ok(None));
+    }
+
+    /// NL5 (rule_linux.go:213-216): a malformed attribute block fails the whole list
+    #[test]
+    fn listed_rules_fail_on_a_malformed_attribute_block() {
+        let good = vec![AF_INET, 0, 0, 0, 254, 0, 0, FR_ACT_TO_TBL, 0, 0, 0, 0];
+        let mut bad = good.clone();
+        // an attribute claiming more bytes than the message has
+        bad.extend([12u8, 0, FRA_TABLE as u8, 0, 1, 0, 0, 0]);
+        assert_eq!(listed_rules(&[good.clone(), good.clone()]).unwrap().len(), 2);
+        assert_eq!(listed_rules(&[good.clone(), bad.clone(), good]).unwrap_err().errno, Some(libc::EINVAL));
+        // a length below the header is malformed as well
+        let mut short = vec![AF_INET, 0, 0, 0, 254, 0, 0, FR_ACT_TO_TBL, 0, 0, 0, 0];
+        short.extend([2u8, 0, 0, 0]);
+        assert!(parse_listed_rule(&short).is_err());
     }
 }
