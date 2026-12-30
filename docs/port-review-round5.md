@@ -666,3 +666,26 @@ rule_linux.go:200-218。
 
 三个 merge 的树均等于 `git merge-tree --write-tree <父1> <父2>` 的结果（确认），即合入内容恰为 §42、§43、§41（含 f2e614a 注释）放行的提交，
 无合入时附加改动；零 Go（确认）；提交身份 fk-box bot（确认）。CI run 结果由 integ 查。
+
+## 50. V8-compile：test/verify-12-compile@5dcb8aa（基于 integrate@911262f，单提交）— 放行
+
+只新增 `tc/tests/goref_compile.rs`（+313，确认）：proptest 512 例随机 ActionPolicy（80% 经 sanitize 合法、5% 非支持形状、其余走错误路径）对
+57b271b `CompileActionPolicy`（CKDIFF=compile）：Go 拒则 Rust 必拒且文案相同；Go 收则 CompiledPolicy 全字段相同；`CK_GOREF_SUDO=1` 时 Go 以 root
+跑 `prepareTC`，回读每个 map（内核名、type、max、flags）须等于 Rust `tc_maps(编译计数)`（attempt legacy=false/sockmap=true；若 Go 落到别的 attempt，
+map 集不同会直接失败，不会漏判，确认）。无 CK_GOREF_BIN 跳过（确认）。零 Go、无本机路径（确认）。
+测试：审查本地 touch 后编，`CK_GOREF_BIN=<驱动目录> CK_GOREF_REQUIRED=1 CK_GOREF_SUDO=1` 512 例 1 passed（20.2 s）（确认）。
+此即第七轮未重建的「compile 驱动（非空策略容量差分）」，可从遗留清单划掉。
+
+## 51. N5 RTA_ENCAP：fix/n5-encap@4f4aed0（基于 fix/n5-qj-framing@fd4d5ce，单提交）— 放行
+
+对照 netlink b006b90 route_linux.go:133-148、:203-223、:281-312、:484-524、:1210-1222、:1298-1326，nl/seg6_linux.go:78-123，nl/lwt_linux.go:4-28。
+只取结果（成功 / Go 文案错误 / Go panic → 整表失败，Q-J 定案），不保存 encap 字段——default-interface 查询不读 encap（确认）。
+| 项 | 钉住版 | Rust | 结论 |
+|---|---|---|---|
+| 选择 | RTA_ENCAP 与 RTA_ENCAP_TYPE 都非空才按 `Value[0:2]`（可读到 cap）选；下一跳只解 MPLS；其他类型不解 | `decode_encap(…, next_hop)`，替换原 `encap_type` 同一位置 | 一致（确认） |
+| MPLS / SEG6 头 | <4 或 len<l → `lack of bytes`；`buf[:l]` 后 `Uint16(buf[2:])`，l<4 panic；类型不符各自文案 | `lwt_encap_header` | 一致（确认） |
+| SEG6 体 | `DecodeSEG6Encap`：len<12 panic（`buf[10:12]` 可到 cap，`buf[12:]` 按 len），余数 %16 错误文案 | 同 | 一致（确认） |
+| SEG6_LOCAL | ParseRouteAttr 错误；定长值 `Value[0:n]` 到 cap；SRH `DecodeSEG6Srh` len<8 panic，错误存 `err`，后一个覆盖，最后返回 | 同 | 一致（确认） |
+| BPF | <4 `lwt bpf decode: lack of bytes`；外层解析错 `…failed parsing attribute. err: invalid argument`；类型不掩码 >4 报错；内层解析错、未知内层属性（len = 值长+4）、PROG_FD <4 panic；类型 4（XMIT_HEADROOM，LWT_BPF_MAX=4、MAX_HEADROOM=256）先解内层后 `progs[4]` 越界 panic | 同序 | 一致（确认） |
+零 Go、fmt 净（确认）。测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-probe` 85 passed / 4 ignored + goref_qj 1（无驱动跳过）（确认）。
+差分未跑（本地无 goref-qj 驱动；推断 verify 以 CK_QJ_ENCAP=1 生成器重跑即可）。合入须在 fix/n5-qj-framing 之后。
