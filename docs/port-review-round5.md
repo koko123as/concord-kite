@@ -264,3 +264,12 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 对照 reF1nd/sing-tun 6aa3075 `monitor_android.go`:8-46（确认）：遍历规则，掩码 0x20000 且有 UIDRange 记 VPN（overrideAndroidVPN 才取其表），
   第一条掩码 0xFFFF 的规则取表，表为 0 → ErrNoRoute，再取该表路由；文档 1a.1–1a.3 的描述与此一致。`live_default_interface` 测试存在
   （netproxy-align probe/src/default_iface.rs:1279，确认）；只对含 0667b72 的构建有意义，文档已写明。无本机路径（`/data/local/tmp` 是手机路径）、无 Go 文件（确认）。
+
+## 21. feat/b1b-ext-3@7d0f44d + 4261bbc（B7 cgroup 容量，§14 跟进）— 放行
+- 对照 57b271b `cgroup_maps.go`:66-70、:80，`policy_runtime.go`:148-151（确认）：`uidCapacity := uint32(uidEntries)`，0 → 1；`cgroup_bypass_port` =
+  `max(uint32(localPortEntries), 1)`；force4/6 = `max(uint32(len), 1)`，都是 Go 的 uint32 截断（回绕）。4261bbc 把 `clamp_u32`（饱和）换成 `n as u32`
+  再 `.max(1)`，四处与 Go 逐条一致，与 TC 侧 T10 同口径（确认）。§14 的边界值意见已落实。
+- 单测 `cgroup_policy_sizes_wrap_like_go_uint32` 注明三处行号，覆盖 2^32 → 1、2^32+5 → 5、2^33+7 → 7、2^32−1 → u32::MAX（确认）。清单外改动：无。
+- 本地 @4261bbc：`cargo +stable test --release -j1 -p core-ebpf-abi -p core-ebpf-asm -p core-ebpf-loader`（release.yml:208）abi 8/0、asm 14/0 + 13/0、
+  loader lib 25/0、abi_tables 1/0（1 ignored，CI 另跑 --ignored）、privileged 0/0（7 ignored，需 sudo）、rewrite 11/0（确认）；fmt 干净；无 Go 文件（确认）。
+  分支头另有 1b35cc0（合回 integrate 3b0a6cf），不在本次审查范围。
