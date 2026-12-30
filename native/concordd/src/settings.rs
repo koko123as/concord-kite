@@ -951,7 +951,7 @@ mod tests {
         assert_eq!(d.virtual_value("DATAPLANE"), Some("ebpf"));
         let edit: Vec<&str> = d.keys.iter().filter(|k| k.edit).map(|k| k.name.as_str()).collect();
         for k in
-            ["AUTO_START", "EBPF_SHARED_INTERFACE", "SUB_UA", "GEO_UPDATE_HOURS", "EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]
+            ["AUTO_START", "EBPF_SHARED_INTERFACE", "SUB_UA", "SUB_AUTO_UPDATE", "EBPF_LOCAL_IPV6", "EBPF_SHARED_IPV6"]
         {
             assert!(edit.contains(&k), "{k} editable");
         }
@@ -1157,6 +1157,8 @@ mod tests {
             "EBPF_STEER_MARK",
             "EBPF_ROUTE_TABLE",
             "EBPF_RULE_PREF",
+            "GEO_AUTO_UPDATE",
+            "GEO_UPDATE_HOURS",
         ] {
             assert!(d.key(k).is_none(), "{k} still defined");
             assert!(d.retired.iter().any(|(r, why)| r == k && !why.is_empty()), "{k} not @retired");
@@ -1176,8 +1178,8 @@ mod tests {
         let d = Def::get();
         let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
         assert_eq!(v("AUTO_START", "2").unwrap_err(), "AUTO_START 只能是 0 或 1");
-        assert_eq!(v("GEO_UPDATE_HOURS", "5").unwrap_err(), "GEO_UPDATE_HOURS 要在 6 到 168 小时之间");
-        assert_eq!(v("GEO_UPDATE_HOURS", "x").unwrap_err(), "GEO_UPDATE_HOURS 只能是数字");
+        // (int with a unit: was GEO_UPDATE_HOURS, retired with geo.rs)
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "x").unwrap_err(), "EBPF_UDP_TIMEOUT 只能是数字");
         assert_eq!(v("APP_MODE", "all").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
         assert_eq!(v("DNS_UPSTREAMS", "dns.google").unwrap_err(), "DNS_UPSTREAMS 只能填 IPv4 地址");
         assert_eq!(v("SUB_UA", "").unwrap_err(), "UA 不能为空");
@@ -1189,7 +1191,7 @@ mod tests {
         assert!(v("PROXY_PACKAGES", "").is_ok());
         assert_eq!(v("PROXY_PACKAGES", "x:com.a").unwrap_err(), "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名");
         assert!(v("PROXY_PACKAGES", ":com.a").is_err() && v("PROXY_PACKAGES", "10:").is_err());
-        assert!(v("GEO_UPDATE_HOURS", "168").is_ok());
+        assert!(v("EBPF_UDP_TIMEOUT", "4294967295").is_ok());
     }
 
     #[test]

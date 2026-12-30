@@ -94,7 +94,7 @@ fn lock() {
         "service: start/stop/restart/apply/reload/rollback take the lock",
         "service: lock missing",
     );
-    // (Geo updates are concordd geo: tests/geo.rs checks that an automatic run only tries the
+    // (Geo updates are gone with geo.rs; the kite-cn refresh takes the lock like the other
     // lock and that a run under its holder does not take it again)
     let src = read(&service);
     let action_takes = src
