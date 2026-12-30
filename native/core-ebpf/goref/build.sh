@@ -4,7 +4,7 @@
 #   CK_GOREF_DIR  external checkout root holding sing-box/ (reF1nd/sing-box @ 8fcc403) and
 #                 sing-ebpf/ (reF1nd/sing-ebpf @ c897f17c110c); fetched outside the repository
 #   CK_GOREF_BIN  output directory for the driver binaries
-# Drivers: goref-lru, goref-tc-policy, goref-deadline-pool, goref-client-state.
+# Drivers: goref-lru, goref-tc-policy, goref-deadline-pool, goref-client-state, goref-batch-scratch.
 # The Rust tests read CK_GOREF_BIN; without it they skip (the CI difftest job sets it).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -78,3 +78,15 @@ xnet=$(grep -E '^\s+golang.org/x/net v' "$CK_GOREF_DIR/sing-box/go.mod" | awk '{
 printf 'module goref/clientstate\n\ngo 1.26\n\nrequire golang.org/x/net %s\n' "$xnet" > "$work/clientstate/go.mod"
 (cd "$work/clientstate" && go build -tags with_ebpf -o "$CK_GOREF_BIN/goref-client-state" .)
 echo "built $CK_GOREF_BIN/goref-client-state"
+
+# sing-box protocol/ebpf/udp_batch_scratch.go with the sing buf / metadata types stubbed
+mkdir -p "$work/batchscratch"
+sed -e 's#^package ebpf$#package main#' \
+    -e 's#"github.com/sagernet/sing/common/buf"#"goref/batchscratch/buf"#' \
+    -e 's#M "github.com/sagernet/sing/common/metadata"#M "goref/batchscratch/metadata"#' \
+    "$CK_GOREF_DIR/sing-box/protocol/ebpf/udp_batch_scratch.go" > "$work/batchscratch/udp_batch_scratch.go"
+! grep -q 'sagernet/sing/' "$work/batchscratch/udp_batch_scratch.go"
+cp -r "$here/batchscratch/main.go" "$here/batchscratch/buf" "$here/batchscratch/metadata" "$work/batchscratch/"
+printf 'module goref/batchscratch\n\ngo 1.26\n' > "$work/batchscratch/go.mod"
+(cd "$work/batchscratch" && go build -tags with_ebpf -o "$CK_GOREF_BIN/goref-batch-scratch" .)
+echo "built $CK_GOREF_BIN/goref-batch-scratch"
