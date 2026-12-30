@@ -90,6 +90,10 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 - Rust（确认）：`runtime-core/src/start.rs:284-310` `StartStage::ORDER` 按旧顺序：`StartPolicySubscriptions`（第 4 步，编译前）、`CompileInitialPolicy`/`CommitInitialPolicy`（候选）、`RecordInitialPolicyBackends`（在 `StartSharedRewriteDataPlane` 之后）、`WakePolicyUpdateIfDirty`（在 `StartTcInterfaceMonitor` 之后）；ext `executor.rs:460-490` 实现这三步。
 - 钉住顺序（lifecycle_start.go:78-130）：resolveAndroidUIDPolicy → compileActionPolicy → checkKernelCapabilities → startProcessTracker → startTCListenersIfNeeded → startCgroupDataPlane → setupLocalRoutes → startTCDataPlane → **startBypassRuleSets**（:122，TC 之后、startSharedRewriteDataPlane 之前）→ startSharedRewriteDataPlane → cgroup attach …。即 Rust 应删 3 个旧步骤、在 StartTcDataPlane 与 StartSharedRewriteDataPlane 之间加 StartBypassRuleSets（失败文案 `initialize TC eBPF bypass_rule_set`），并更新 ORDER 的单测。
 - 决定：按钉住版顺序与错误文案。归属：b1b（ext 接线）+ netproxy（config）。
+- 完成（N1c/B3，feat/netproxy-n1c-b3）：`StartStage::ORDER` 22 步按 lifecycle_start.go:70-160（`CompileActionPolicy`、
+  `StartBypassRuleSets` 在 `StartTcDataPlane` 与 `StartSharedRewriteDataPlane` 之间），单测 `start_order_is_the_pinned_start_inbound`；
+  ext 以 `tc::bypass_host::RuleSetHost` 运行 `BypassRuleSets`；旧 PolicyUpdater、`wake_policy_update*`、`WakePolicyUpdateIfDirty`、
+  ruleset_retry 确定性分支退役（MIGRATION.md）。
 
 ## B4 pre_match.go 钉住版不存在（确认）
 
