@@ -229,14 +229,14 @@ fn tc_maps_follow_load_attempts() {
     assert!(m.contains_key("tc_self_storage") && m.contains_key("tc_listener_sockets"));
     assert_eq!(m["tc_return_frag"].max_entries, 1024);
     assert_eq!(m["tc_include_source_mac"].max_entries, 2000);
-    assert_eq!(m["tc_exclude_source_mac"].max_entries, 2000);
+    // tc.go:314 (@57b271b): each MAC map is sized by its own list (exclude is empty here).
+    assert_eq!(m["tc_exclude_source_mac"].max_entries, 1);
     assert_eq!(m["tc_stats"].max_entries, TC_STAT_COUNT);
     let m = tc_maps(&i, true, false, true);
     assert!(!m.contains_key("tc_self_storage") && !m.contains_key("tc_listener_sockets"));
     let m = tc_maps(&TcMapInputs { enable_udp: true, ..i }, true, true, true);
     assert!(m.contains_key("tc_listener_sockets"));
     assert!(!tc_maps(&i, false, true, false).contains_key("tc_listener_sockets"));
-    assert_eq!(source_mac_map_capacity(0), MAX_SHARED_SOURCE_MAC_POLICY_ENTRIES);
 }
 
 #[test]
@@ -246,4 +246,207 @@ fn private_lookup_replacements_are_planned() {
         assert!(p.maps.contains_key(obj));
     }
     assert_eq!(p.programs[0].kernel_name, "sb_private_lkup");
+}
+
+// ---- tc.go::prepareTC mapOverrides, sing-ebpf @57b271b (tc.go:296-354, 500-508) ----
+//
+// | # | behaviour | upstream | test |
+// |---|-----------|----------|------|
+// | T1 | fixed maps: names, types, capacities, flags (MAC hashes without NO_PREALLOC) | tc.go:297-318 | `tc_overrides_fixed_shapes` |
+// | T2 | policy-sized maps take max(len, 1) each, independently | tc.go:304, 309-312, 317-318 | `tc_overrides_policy_sizes` |
+// | T3 | sourceMACMapCapacity: 0 -> 1, else len | policy_runtime.go:335-340 | `tc_overrides_policy_sizes` |
+// | T4 | force maps `<prefix>_force4/6`: LPM, max(len,1), NO_PREALLOC, configured policy | tc.go:320-321, policy_runtime.go:148-151, loader.go:276 | `tc_overrides_force_maps` |
+// | T5 | metadata: configured-policy list, critical runtime assignment trio, unset = unknown/none | tc.go:322-329, loader.go:295-310, map_occupancy.go:129-137 | `tc_overrides_metadata` |
+// | T6 | local only: tc_self_sockets (16384, or 1 when the shared self map replaces it), self-bypass metadata | tc.go:330-340, map_occupancy.go:123 | `tc_overrides_self_maps` |
+// | T7 | storage only with local + SelfBypassStorage: sk_storage key 4 value 4, runtime metadata | tc.go:341-348 | `tc_overrides_self_maps` |
+// | T8 | tc_return = assignment capacity (critical runtime), tc_return_frag = min(cap, 1024) LRU (runtime cache) | tc.go:351-354 | `tc_overrides_return_maps` |
+// | T9 | load attempt deletions: listener sockmap without SOCKMAP or legacy TCP without UDP; storage unless loaded | tc.go:500-508 | `tc_maps_follow_load_attempts` |
+// | T10 | Go `uint32(len)` wraps (kept, not saturated) | tc.go:304 | `tc_overrides_policy_sizes` |
+
+fn tc_base() -> TcMapInputs {
+    TcMapInputs { assignment_capacity: TC_ASSIGNMENT_CAPACITY, ..Default::default() }
+}
+
+#[test]
+fn tc_overrides_fixed_shapes() {
+    let m = tc_map_overrides(&tc_base());
+    let np = BPF_F_NO_PREALLOC;
+    let a = TC_ASSIGNMENT_CAPACITY;
+    let want: &[(&str, &str, u32, u32, u32)] = &[
+        ("tc_control", "sb_tc_ctl", BPF_MAP_TYPE_ARRAY, 1, 0),
+        ("tc_bypass_marks", "sb_tc_byp_mark", BPF_MAP_TYPE_ARRAY, 1, 0),
+        ("tc_listener_sockets", "sb_tc_listen", BPF_MAP_TYPE_SOCKMAP, 4, 0),
+        ("tc_assignment", "sb_tc_assign", BPF_MAP_TYPE_HASH, a, np),
+        ("tc_udp_lookup", "sb_tc_udplook", BPF_MAP_TYPE_HASH, a, np),
+        ("tc_assignment_claim", "sb_tc_claim", BPF_MAP_TYPE_HASH, a, np),
+        ("tc_stats", "sb_tc_stats", BPF_MAP_TYPE_PERCPU_ARRAY, 11, 0),
+        ("tc_uid_policy", "sb_tc_uid", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_local_bypass_ipv4", "sb_tc_lbypass4", BPF_MAP_TYPE_LPM_TRIE, 65536, np),
+        ("tc_local_bypass_ipv6", "sb_tc_lbypass6", BPF_MAP_TYPE_LPM_TRIE, 65536, np),
+        ("tc_shared_bypass_ipv4", "sb_tc_sbypass4", BPF_MAP_TYPE_LPM_TRIE, 65536, np),
+        ("tc_shared_bypass_ipv6", "sb_tc_sbypass6", BPF_MAP_TYPE_LPM_TRIE, 65536, np),
+        ("tc_include_source_ipv4", "sb_tc_insrc4", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_include_source_ipv6", "sb_tc_insrc6", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_exclude_source_ipv4", "sb_tc_exsrc4", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_exclude_source_ipv6", "sb_tc_exsrc6", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_include_source_mac", "sb_tc_insmac", BPF_MAP_TYPE_HASH, 1, 0),
+        ("tc_exclude_source_mac", "sb_tc_exsmac", BPF_MAP_TYPE_HASH, 1, 0),
+        ("tc_host_ipv4", "sb_tc_host4", BPF_MAP_TYPE_HASH, 4096, np),
+        ("tc_host_ipv6", "sb_tc_host6", BPF_MAP_TYPE_HASH, 4096, np),
+        ("tc_local_bypass_port", "sb_tc_lport", BPF_MAP_TYPE_HASH, 1, np),
+        ("tc_shared_bypass_port", "sb_tc_sport", BPF_MAP_TYPE_HASH, 1, np),
+        ("tc_local_force4", "sb_tc_lforce4", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_local_force6", "sb_tc_lforce6", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_shared_force4", "sb_tc_sforce4", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_shared_force6", "sb_tc_sforce6", BPF_MAP_TYPE_LPM_TRIE, 1, np),
+        ("tc_return", "sb_tc_return", BPF_MAP_TYPE_HASH, a, 0),
+        ("tc_return_frag", "sb_tc_rfrag", BPF_MAP_TYPE_LRU_HASH, 1024, 0),
+    ];
+    assert_eq!(m.len(), want.len(), "{:?}", m.keys().collect::<Vec<_>>());
+    for &(c, k, t, cap, f) in want {
+        let o = &m[c].spec;
+        assert_eq!(
+            (o.name.as_str(), o.map_type, o.max_entries, o.flags, o.key_size, o.value_size),
+            (k, t, cap, f, 0, 0),
+            "{c}"
+        );
+    }
+}
+
+#[test]
+fn tc_overrides_policy_sizes() {
+    let i = TcMapInputs {
+        uid_entries: 7,
+        include_source_ipv4: 2,
+        include_source_ipv6: 3,
+        exclude_source_ipv4: 4,
+        exclude_source_ipv6: 5,
+        include_source_mac: 6,
+        exclude_source_mac: 0,
+        local_bypass_ports: 5000,
+        shared_bypass_ports: 9,
+        ..tc_base()
+    };
+    let m = tc_map_overrides(&i);
+    let cap = |c: &str| m[c].spec.max_entries;
+    assert_eq!(cap("tc_uid_policy"), 7);
+    assert_eq!(
+        [
+            cap("tc_include_source_ipv4"),
+            cap("tc_include_source_ipv6"),
+            cap("tc_exclude_source_ipv4"),
+            cap("tc_exclude_source_ipv6")
+        ],
+        [2, 3, 4, 5]
+    );
+    assert_eq!((cap("tc_include_source_mac"), cap("tc_exclude_source_mac")), (6, 1));
+    assert_eq!((cap("tc_local_bypass_port"), cap("tc_shared_bypass_port")), (5000, 9));
+    assert_eq!(source_mac_map_capacity(0), 1);
+    assert_eq!(source_mac_map_capacity(1), 1);
+    assert_eq!(source_mac_map_capacity(2000), 2000);
+    #[cfg(target_pointer_width = "64")]
+    {
+        // T10: uint32(len) wraps: 2^32 -> 0 -> max(0, 1) = 1; 2^32 + 5 -> 5.
+        let w =
+            tc_map_overrides(&TcMapInputs { uid_entries: 1 << 32, include_source_ipv4: (1 << 32) + 5, ..tc_base() });
+        assert_eq!(w["tc_uid_policy"].spec.max_entries, 1);
+        assert_eq!(w["tc_include_source_ipv4"].spec.max_entries, 5);
+        assert_eq!(source_mac_map_capacity(1 << 32), 0);
+    }
+}
+
+#[test]
+fn tc_overrides_force_maps() {
+    let m = tc_map_overrides(&TcMapInputs {
+        local_force_ipv4: 3,
+        local_force_ipv6: 0,
+        shared_force_ipv4: 0,
+        shared_force_ipv6: 70000,
+        ..tc_base()
+    });
+    let cap = |c: &str| m[c].spec.max_entries;
+    assert_eq!(
+        [cap("tc_local_force4"), cap("tc_local_force6"), cap("tc_shared_force4"), cap("tc_shared_force6")],
+        [3, 1, 1, 70000]
+    );
+    for c in ["tc_local_force4", "tc_local_force6", "tc_shared_force4", "tc_shared_force6"] {
+        assert_eq!(m[c].metadata, MapMetadata::CONFIGURED_POLICY, "{c}");
+        assert_eq!((m[c].spec.map_type, m[c].spec.flags), (BPF_MAP_TYPE_LPM_TRIE, BPF_F_NO_PREALLOC));
+    }
+}
+
+#[test]
+fn tc_overrides_metadata() {
+    let md = tc_map_metadata(&tc_base());
+    for c in [
+        "tc_bypass_marks",
+        "tc_uid_policy",
+        "tc_local_bypass_ipv4",
+        "tc_local_bypass_ipv6",
+        "tc_shared_bypass_ipv4",
+        "tc_shared_bypass_ipv6",
+        "tc_include_source_ipv4",
+        "tc_include_source_ipv6",
+        "tc_exclude_source_ipv4",
+        "tc_exclude_source_ipv6",
+        "tc_include_source_mac",
+        "tc_exclude_source_mac",
+        "tc_host_ipv4",
+        "tc_host_ipv6",
+        "tc_local_bypass_port",
+        "tc_shared_bypass_port",
+    ] {
+        assert_eq!(md[c], MapMetadata::CONFIGURED_POLICY, "{c}");
+    }
+    for c in ["tc_assignment", "tc_assignment_claim", "tc_udp_lookup", "tc_return"] {
+        assert_eq!(md[c], MapMetadata::CRITICAL_RUNTIME, "{c}");
+    }
+    for c in ["tc_control", "tc_listener_sockets", "tc_stats"] {
+        assert_eq!(md[c], MapMetadata::UNKNOWN, "{c}");
+        assert_eq!((md[c].category.as_str(), md[c].eviction.as_str()), ("unknown", "none"));
+    }
+    assert_eq!(md["tc_return_frag"], MapMetadata::RUNTIME_CACHE);
+    assert_eq!(md["tc_return_frag"].eviction.as_str(), "lru_safe_cache");
+    assert_eq!(MapMetadata::CONFIGURED_POLICY.category.as_str(), "configured_policy");
+}
+
+#[test]
+fn tc_overrides_self_maps() {
+    // not local: neither self map, even with storage asked for
+    let m = tc_map_overrides(&TcMapInputs { self_bypass_storage: true, shared_self_bypass: true, ..tc_base() });
+    assert!(!m.contains_key("tc_self_sockets") && !m.contains_key("tc_self_storage"));
+    let m = tc_map_overrides(&TcMapInputs { enable_local: true, ..tc_base() });
+    assert_eq!(
+        m["tc_self_sockets"].spec,
+        ov("sb_self_sockets", BPF_MAP_TYPE_HASH, SELF_BYPASS_SOCKET_CAPACITY, BPF_F_NO_PREALLOC)
+    );
+    assert_eq!(m["tc_self_sockets"].metadata, MapMetadata::SELF_BYPASS);
+    assert!(m["tc_self_sockets"].metadata.socket_metadata && m["tc_self_sockets"].metadata.admission_critical);
+    assert!(!m.contains_key("tc_self_storage"));
+    let m = tc_map_overrides(&TcMapInputs {
+        enable_local: true,
+        shared_self_bypass: true,
+        self_bypass_storage: true,
+        ..tc_base()
+    });
+    assert_eq!(m["tc_self_sockets"].spec.max_entries, 1);
+    let s = &m["tc_self_storage"];
+    assert_eq!(
+        (s.spec.name.as_str(), s.spec.map_type, s.spec.max_entries, s.spec.flags, s.spec.key_size, s.spec.value_size),
+        ("sb_self_store", BPF_MAP_TYPE_SK_STORAGE, 0, BPF_F_NO_PREALLOC, 4, 4)
+    );
+    assert_eq!(s.metadata, MapMetadata::RUNTIME);
+}
+
+#[test]
+fn tc_overrides_return_maps() {
+    for (a, frag) in [(TC_ASSIGNMENT_CAPACITY, 1024), (COMPACT_TC_ASSIGNMENT_CAPACITY, 1024), (512, 512), (1024, 1024)]
+    {
+        let m = tc_map_overrides(&TcMapInputs { assignment_capacity: a, ..Default::default() });
+        assert_eq!(m["tc_return"].spec.max_entries, a);
+        assert_eq!(m["tc_return_frag"].spec.max_entries, frag);
+        for c in ["tc_assignment", "tc_udp_lookup", "tc_assignment_claim"] {
+            assert_eq!(m[c].spec.max_entries, a, "{c}");
+        }
+    }
 }

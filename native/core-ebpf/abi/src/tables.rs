@@ -92,8 +92,9 @@ pub const MAPS: &[MapSpec] = &[
     m("tc_include_source_ipv6", "sb_tc_insrc6", Some(LpmTrie), None, NP),
     m("tc_exclude_source_ipv4", "sb_tc_exsrc4", Some(LpmTrie), None, NP),
     m("tc_exclude_source_ipv6", "sb_tc_exsrc6", Some(LpmTrie), None, NP),
-    m("tc_include_source_mac", "sb_tc_insmac", Some(Hash), None, NP),
-    m("tc_exclude_source_mac", "sb_tc_exsmac", Some(Hash), None, NP),
+    // tc.go:313-314 (sing-ebpf @57b271b): the MAC hashes carry no BPF_F_NO_PREALLOC.
+    m("tc_include_source_mac", "sb_tc_insmac", Some(Hash), None, 0),
+    m("tc_exclude_source_mac", "sb_tc_exsmac", Some(Hash), None, 0),
     m("tc_host_ipv4", "sb_tc_host4", Some(Hash), None, NP),
     m("tc_host_ipv6", "sb_tc_host6", Some(Hash), None, NP),
     m("tc_local_bypass_port", "sb_tc_lport", Some(Hash), None, NP),
