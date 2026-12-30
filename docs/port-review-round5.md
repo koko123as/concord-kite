@@ -777,3 +777,48 @@ tc_netlink.go:42-48、:301-307，netlink b006b90 link_linux.go:1735-1748。
 小不一致（推断，需定）：§3 写「报错文本字段名写成 kebab-case」，而 rule-set 的运行期告警 / 错误保留上游 `local.bypass_rule_set`（snake_case）。
 建议在 §3 注明「运行期 rule-set 告警的 scope 名照上游 snake_case」，或代码改 kebab——按定案 1（照 NetProxy，即上游原文）倾向前者。
 另提醒（推断）：§10「不 pin 到 bpffs」与队列 B2d「bpffs pin_dir 选址 / 残留 pin 清理」相冲，57b271b runtime/*.go 未见 pin 用法（grep PinPath/pinDir 无结果）；B2d 动手前应先定。
+
+## 59. EJOIN 审查（feat/netproxy-ejoin@59b3b8c）— 通过；附 B2c-1 预审（wip/feat/b1b-ext-7@8c9d484）
+
+### 59.1 EJOIN：tc/src/error.rs 的 join 展开嵌套多错误 — 通过（确认）
+对照 sing 12cf03d common/exceptions/multi.go:23-51、cause.go:3-14：
+- `Errors` = FilterNotNil → ExpandAll（递归，仅直接的 `MultiError`）→ UniqBy(Error()) → 0 个 nil / 1 个原样 / 多个 `(a | b)`。
+  Rust `join`：flatten None → `expand` 递归展开 `parts` → 按 message 去重保首个 → 同样三分支（确认，逐行）。
+- `E.Cause` 产出 causeError（Unwrap 单个），Expand 不打开：Rust `cause()` 改为 `TcError::new(...)`，`parts` 清空（确认），
+  单测 `join_keeps_a_caused_multi_error_whole` 断言 `(a | ctx: (b | c))`。
+- kind（Rust 独有）：展开前任一成员或被标记的整体为 RebuildRequired 即胜出；control.rs:118-128 `invalidate` 的 joined 本就含 rebuild 成员，
+  不受影响（确认）。
+- 单测三个均注上游 文件:行号；core-ebpf-tc `cargo +stable test --release -j1` 279 passed / 0 failed / 5 ignored（review 本地复跑，ckbuild 2，确认）；
+  rustfmt --check 通过；`git ls-files` 无 .go / go.mod / go.sum；diff 无本机路径；未删 / 未跳过测试（确认）。
+- 结构体新增私有 `parts` 字段：native/core-ebpf 内无 `TcError { .. }` 字面构造，`.kind =` 赋值仅 control.rs:127 与新测试（grep，确认），
+  其他 crate 编译不受影响；`PartialEq` 现比较 `parts`，tc 全部测试仍通过（确认）。
+小意见（不阻塞，推断）：
+1. 测试 `join_expands_nested_multi_errors` 的注释「members collapse with the rest to one error is that error as is」与断言 `(a | b)` 不符，
+   建议改注释为「重复成员按文本去重」。
+2. 单成员分支（1 => pop）忽略 rebuild 标记；被标记的 joined 至少两个不同成员，展开后不会只剩一个，故不可达，可不改。
+后续项（推断，netproxy 已记）：runtime-core/src/cleanup.rs:18、config/src/redirect.rs:36 的字符串 join 仍不展开，
+嵌套可能出现在 cleanup.rs:108、lifecycle.rs:38/:103；建议另立小项，不并入本批。§57 登记的「detach 持续失败错误报两次」
+只有两次文本都是顶层成员时才会被去重，带 cause 前缀的仍会重复（推断，B2c-3 送审时复核）。
+结论：**通过，移「待合」**。
+
+### 59.2 B2c-1 预审（tc_reconcile.go 全文 + tc_dataplane_lock_test 移植，wip，随 B2c-3 正式送审）
+对照 57b271b runtime/tc_reconcile.go:1-682、tc_topology.go:47-87、tc_netlink.go:221-322、tc_routing.go:127-130、tc_dataplane.go:1088-1144，
+逐条核清单 R1–R15（ck31-review-notes/b2c1-reconcile-checklist.md）：
+- 一致（确认）：closed 检查与文本（:25-27）；先 closeRetired（:28-30）；plan 先于 MTU（:31 → :35）；MTU 先写 delivery.replyMTU 再进 ns 配 peer，
+  出错即返回且不回滚 MTU（:40-45，与 Go 同样下轮不再重配）；host 先于 closeStale，closeStale 失败还原 host 并 join（:55-68）；
+  closeStale 只把关干净的移出 current 与 attachments（:645-659）；三分支（复用 / 原地 update 含 reset+restore / 新锁+attach，部分 attach 入 created）
+  及错误前缀文本全部一致（:91-152）；staged local 留在 current 到提交阶段关（:157-159）；rollback 遍历当前 d.attachments、created 倒序关、未关干净入退役（:69-90）；
+  提交阶段 local 非空才写、shared/host 克隆写入（:161-176）；retainLocalAttachmentStates / tcAttachmentIndexClaimed（:242-280）；
+  filtersAttached / clearStaleAttachments 的 clsact 分支与四条错误文本（:338-378、:419-443），clearStaleTCFilter 空引用不查内核（:459-462）；
+  tcFilterAttached 的 ENOENT/ENODEV/ESRCH 与匹配条件（tc_netlink.go:221-248）；repairInfrastructure 各分支（:550-597）。
+- U1（确认）：8c9d484 给出证明并穷举 729 组单测 `can_stage_does_not_depend_on_which_local_entry_is_first`——Go 取哪个 local 项结果都相同，
+  不需要定序决定；review 独立按三种情形（无项在旧 index / 被取项在旧 index / 另一项在旧 index）推导，结论一致。
+- U2 提交阶段关闭顺序按名（Go map 随机），已登记（确认）。
+须登记或对齐（推断，均为 Go 中不可达路径，不阻塞）：
+1. repair 时 routing 为 None：Go `d.routing.ensure()` 对 nil 返回 `TC eBPF policy routing is unavailable`（tc_routing.go:127-130），
+   Rust 返回 Ok。Go 中 Close 置 closing=true 且不复位（tc_dataplane.go:1113），故 backend 非空且未 closing 时 routing 不会是 nil。建议对齐文本（成本低）或在文首偏离表登记。
+2. create_delivery 返回 (None, Ok)：Rust 保留旧 delivery 并返回 (changed, routingErr)；Go 会把 d.delivery 置 nil 再关旧并返回 true（:588-596）。
+   selectTCDeliveryLink 成功必有链路（推断），建议文首登记。
+3. update_host_addresses 无 backend 时 Rust 仍记录 host（Go 会 nil 解引用 panic），已有注释，可接受。
+4. TestTCInterfaceLockSlotsArePerIndex 归 B2c-3（接口锁），正式送审时须有对应单测。
+测试未复跑（wip，正式送审时跑 ckbuild）。
