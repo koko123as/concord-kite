@@ -173,7 +173,7 @@ impl Inner {
                     }) {
                         Ok(()) => owned.self_bypass_cgroup = true,
                         Err(e) => {
-                            log::debug!("eBPF cgroup self-bypass unavailable; using socket-cookie registration: {e}")
+                            tracing::debug!("eBPF cgroup self-bypass unavailable; using socket-cookie registration: {e}")
                         }
                     }
                 }

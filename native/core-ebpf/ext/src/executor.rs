@@ -234,10 +234,10 @@ impl EbpfExecutor<'_> {
         )
         .map_err(|e| e.to_string())?;
         for line in log.warn {
-            log::warn!("{line}");
+            tracing::warn!("{line}");
         }
         for line in log.debug {
-            log::debug!("{line}");
+            tracing::debug!("{line}");
         }
         self.state.local_policy = Some(policy);
         Ok(())
@@ -305,7 +305,7 @@ impl EbpfExecutor<'_> {
                 Err(format!("rollback partial eBPF process tracker: {e}"))
             }
             Err((None, e)) => {
-                log::debug!("eBPF cgroup process tracking unavailable; using userspace process search: {e}");
+                tracing::debug!("eBPF cgroup process tracking unavailable; using userspace process search: {e}");
                 Ok(())
             }
         }
@@ -356,7 +356,7 @@ impl StartExecutor for EbpfExecutor<'_> {
             WakePolicyUpdateIfDirty => Ok(()),
             LogCgroupRuntime | LogTcRuntime => Ok(()),
             LogStartupSummary => {
-                log::info!(
+                tracing::info!(
                     "eBPF inbound started: local {}, shared {}",
                     self.spec.data_planes.local.as_str(),
                     self.spec.data_planes.shared.as_str()

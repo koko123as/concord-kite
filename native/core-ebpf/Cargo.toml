@@ -15,10 +15,11 @@ core-ebpf-common = { path = "common", features = ["user"] }
 # the fake6 address rule (fake6::fake_addr_ok) is the listener config's
 core-ebpf-config = { path = "config" }
 libc = "0.2"
-log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# sink::log_line without a log file: concord has a tracing subscriber and no `log` bridge
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde_yaml = "0.9"
