@@ -499,6 +499,18 @@ impl TcInterfaceState {
 
     /// interface_events.go:111 `applyTCNetworkGenerationLocked`: true when there is no live data
     /// plane or the write succeeded; a failure stays pending for the next reconcile.
+    /// sing-box `lifecycle_resources.go:166-180` `setTCDataPlane` / `takeTCDataPlane` (reF1nd
+    /// e04d310): the caller's data-plane slot is replaced (`Some`) or taken (`None`) and the
+    /// pending network generation is dropped in the same step, so a generation left pending by
+    /// the previous data plane is never applied to the next one (I2). The slot must live under
+    /// the same lock as this state (ext `Interfaces`), which is what keeps the identity check of
+    /// interface_events.go:115, :123 (`i.tcDataPlane == tcDataPlane`) true for
+    /// [`Self::apply_tc_network_generation`].
+    pub fn replace_tc_data_plane<P>(&mut self, slot: &mut Option<P>, plane: Option<P>) -> Option<P> {
+        self.pending_tc_network_generation = 0;
+        std::mem::replace(slot, plane)
+    }
+
     pub fn apply_tc_network_generation(
         &mut self,
         plane: Option<&mut dyn TcDataPlaneOps>,
