@@ -326,3 +326,26 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   「sing-box 路径为空」只对应空路径，concordd 无此情况。改为 Go 的文本，并改 `probe_errors_scope_and_missing_core` 断言；open-questions.md 的决定行同步。
 - 本地 @b021b19（native/concordd）：`cargo +stable fmt --check` 干净；`cargo +stable test --release -j1 --bins` 123/0（确认）；clippy、`--tests --no-run`、panel tsc 未复跑（送审报过）。
   无 Go 文件（确认）。
+
+## 25. feat/b1b-ext-3@56a33e0（b.2 续：populateCompiledPolicyMaps）— 放行
+对照 57b271b `policy_runtime.go`:22-51、:77-146、:192-240、:321-333 与 `tc.go`:460-479。
+- P1 顺序（UID → local/shared port → 12 张 CIDR 表同 Go 顺序 → include/exclude MAC）、P2 空 scope → `eBPF`、P3 UID 有表才写且空列表不写（populateUIDPolicyMap :42-44）、
+  P4 缺表或空列表跳过（:95、:120、:138）、P5 LPM 门在写之前且错误原样返回（:123-125）、P6 `replaceCIDRPolicyMap(m, nil, prefixes)` 错误包 `populate <scope> <name> policy`、
+  P7 端口 `… bypass policy` / MAC `… policy`、首错即停：逐条一致（确认）。TC 侧 scope `TC eBPF`（tc.go:461）一致。
+- CIDR 写用 `replace_cidr_policy_map_with_capacity(m, &[], prefixes, 0)`：capacity 0 不做预删，顺序退化为 57b271b 的「先 NOEXIST 增、后删」，EEXIST 跳过（确认）；
+  Go 的批量更新 + 失败后逐条回退在 Rust 是逐条插入，结果集合相同（推断，沿用既有 ruleset 实现）。清单外改动：无。
+- 本地 @56a33e0：`cargo +stable test --release -j1 -p core-ebpf-tc` lib 258/0（2 ignored）、goref_prepare_tc 1/0、goref_rtnl 1/0；fmt 干净；无 Go 文件（确认）。
+
+## 26. feat/netproxy-align-qa@b78a9b0（Q-A 重送，§11 退回项）— 放行
+对照 NetProxy dfa0788 `src/packaging/android/customize.sh`:99-111、:115-125、:262-325。
+- ① 旧版 `service stop` 退出码非 0 → 恢复服务并 abort、不更新（:274 `stop_proxy_if_running || return 1`，:319-322 未提交时 restore_live_service）：一致（确认）。
+  `stopped=true` 在调 stop 之前置位，同 :109 `SERVICE_STOPPED=true` 在 stop 之前（确认）。
+- ② 停过就恢复，安装失败也恢复；核心原先在跑 → `service start`（= NETPROXY_START=resume）。原先不在跑时 NetProxy 以 idle 拉起守护进程，Rust 不另起：
+  r9 `service stop`（main service.rs:537-544）只停核心与 eBPF、不停面板守护进程，新守护进程由 `concordd install` 拉起，等价（确认 stop 范围，推断等价）。
+- ③ BOOTMODE=false 不停不起：一致（确认，:99-103 只在已安装且运行时）。restore 失败 NetProxy 只记 WARN，Rust 忽略结果（推断无可见差异）。
+- 本地 @b78a9b0：用本分支 concordd（release 构建）跑 `tests/entries.sh`（release.yml:490）mksh / busybox sh / dash 各 22 ok、0 bad（确认）；无 Go 文件（确认）。
+
+## 27. docs/maintenance-test-lines@6f31b77（verify-4，只改注释与 MIGRATION.md）— 放行
+- 对 reF1nd/sing-box e04d310 `protocol/ebpf/maintenance_test.go` 与 sing-ebpf 57b271b `runtime/maintenance_test.go` 原文核对（确认）：函数首行到右括号
+  13-29、31-62、64-69、71-85、87-116；runtime 13-56、58-74、76-89，全部与提交一致。janitor.rs 两条 Rust 用例的断言与 Go 逐条相同（31-62 四个 Ready 断言、71-85 四个），确认。
+- 只动注释/文档（diff 确认）；送审报 config 255/0、tc 242/0，未本地复跑（注释改动不影响）。
