@@ -48,6 +48,7 @@ pub mod error;
 pub mod flow;
 pub mod interfaces;
 pub mod janitor;
+pub mod load;
 pub mod monitor;
 pub mod netlink;
 pub mod outcome_history;
