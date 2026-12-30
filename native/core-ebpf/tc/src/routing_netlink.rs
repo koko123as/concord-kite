@@ -14,6 +14,11 @@
 //! | NL3 | rule add / del: fib_rule_hdr (family, table byte below 256, protocol boot, action to-table) with FRA_PRIORITY, FRA_FWMARK, FRA_FWMASK, FRA_TABLE | rule_linux.go `ruleHandle` |
 //! | NL4 | rule dump / list: RTM_GETRULE with an ifinfomsg of the family; `RuleList`'s fields (FRA_TABLE over the header, priority -1 without FRA_PRIORITY, mark / mask only when present) | tc_routing.go:507-523, rule_linux.go `RuleListFiltered` |
 //!
+//! Registered deviations (review §62, not yet changed): a rule whose attribute block does not
+//! parse is left out of `rule_list` here, where Go's `RuleListFiltered` fails the whole list
+//! (rule_linux.go:213-216); the dumps go through `request_messages`, not N5f's
+//! `default_iface::execute` (60 s socket timeouts). Both are for B2c-3's continuation.
+//!
 //! Inferred: the dump request carries only the family (Go's adds RTA_TABLE for a table ≥ 256,
 //! which a kernel without strict checking ignores); the result is filtered here as in Go.
 

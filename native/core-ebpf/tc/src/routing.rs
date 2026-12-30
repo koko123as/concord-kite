@@ -677,8 +677,11 @@ pub fn start_tc_policy_routing<N: RoutingNetlink>(
         routes: Vec::new(),
         rules: Vec::new(),
     };
-    let result = start_steps(&mut routing, enable_ipv6);
-    match result {
+    // `defer allocation.Close()` (:84-88): held until start returns, so across a failed start's
+    // cleanup too (review §62)
+    let mut allocation: Option<N::Mutex> = None;
+    let result = start_steps(&mut routing, enable_ipv6, &mut allocation);
+    let outcome = match result {
         Ok(()) => (Some(routing), Ok(())),
         Err(start) => {
             let close = routing.close().err();
@@ -689,14 +692,20 @@ pub fn start_tc_policy_routing<N: RoutingNetlink>(
                 (Some(routing), Err(err))
             }
         }
-    }
+    };
+    drop(allocation);
+    outcome
 }
 
-fn start_steps<N: RoutingNetlink>(routing: &mut TcPolicyRouting<N>, enable_ipv6: bool) -> Result<(), TcError> {
+fn start_steps<N: RoutingNetlink>(
+    routing: &mut TcPolicyRouting<N>,
+    enable_ipv6: bool,
+    allocation: &mut Option<N::Mutex>,
+) -> Result<(), TcError> {
     let lo =
         routing.nl.loopback_index().map_err(|e| kerr(e).cause("find loopback interface for TC eBPF policy routing"))?;
     routing.families = if enable_ipv6 { vec![AF_INET, AF_INET6] } else { vec![AF_INET] };
-    let _allocation = routing.nl.acquire_allocation_mutex().map_err(TcError::kernel)?;
+    *allocation = Some(routing.nl.acquire_allocation_mutex().map_err(TcError::kernel)?);
     let families = routing.families.clone();
     routing.ids = allocate_tc_policy_identifiers(&mut routing.nl, lo, &families, routing.slot)?;
     let mut stale = Vec::with_capacity(families.len());

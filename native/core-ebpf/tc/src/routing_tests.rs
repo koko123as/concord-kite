@@ -56,6 +56,15 @@ impl HeldSlot for Slot {
 
 struct Fake(K);
 
+/// The allocation mutex; its release is logged.
+struct Mutex(K);
+
+impl Drop for Mutex {
+    fn drop(&mut self) {
+        self.0.borrow_mut().log.push("mutex released".into());
+    }
+}
+
 impl Fake {
     fn fail(&self, op: &str) -> Result<(), NlError> {
         let k = self.0.borrow();
@@ -71,15 +80,16 @@ impl Fake {
 
 impl RoutingNetlink for Fake {
     type Slot = Slot;
-    type Mutex = ();
+    type Mutex = Mutex;
     fn acquire_routing_slot(&mut self) -> Result<Slot, SlotError> {
         let mut k = self.0.borrow_mut();
         let slot = (0..MAX_INSTANCE_SLOTS).find(|s| !k.slots.contains(s)).ok_or(SlotError::Exhausted)?;
         k.slots.insert(slot);
         Ok(Slot(slot, self.0.clone()))
     }
-    fn acquire_allocation_mutex(&mut self) -> Result<(), String> {
-        self.fail("mutex").map_err(|e| e.message)
+    fn acquire_allocation_mutex(&mut self) -> Result<Mutex, String> {
+        self.fail("mutex").map_err(|e| e.message)?;
+        Ok(Mutex(self.0.clone()))
     }
     fn loopback_index(&mut self) -> Result<i32, NlError> {
         self.fail("lo")?;
@@ -337,10 +347,12 @@ fn q8_start() {
     assert_eq!(r.routes.len(), 4);
     assert_eq!(r.rules.len(), 2);
     let l = log(&k);
+    assert_eq!(l.len(), 7, "{l:?}");
     assert!(
-        l[..4].iter().all(|x| x.starts_with("route add")) && l[4..].iter().all(|x| x.starts_with("rule add")),
+        l[..4].iter().all(|x| x.starts_with("route add")) && l[4..6].iter().all(|x| x.starts_with("rule add")),
         "{l:?}"
     );
+    assert_eq!(l[6], "mutex released", "held to the end of start");
 
     // a second runtime takes slot 1 and its own identifiers
     let r2 = started(&k, false);
@@ -371,6 +383,10 @@ fn q8_start() {
     assert!(r.is_none());
     assert_eq!(res.unwrap_err().message, "add TC eBPF policy rule: rule_add errno 1");
     assert!(k.borrow().routes.is_empty());
+    // the allocation mutex is released only after the cleanup (Go defer, :84-88; review §62)
+    let l = log(&k);
+    assert_eq!(l.last().unwrap(), "mutex released", "{l:?}");
+    assert!(l.iter().filter(|x| x.starts_with("route del")).count() == 2);
     let k = kernel();
     k.borrow_mut().fail.extend([("rule_add", libc::EPERM), ("route_del", libc::EBUSY)]);
     let (r, res) = start_tc_policy_routing(Fake(k.clone()), false);
