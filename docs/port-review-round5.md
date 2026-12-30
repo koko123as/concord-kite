@@ -245,3 +245,22 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   生产路径只有 `TcBackend::close` 走 `close_with_sweep`；独立的 `store.close()` 只被测试调用（grep）。
 - 单测 K8 `k8_close_waits_for_the_sweep_lock` 注明 tc.go:1454-1462（确认）。returns 锁比 Go 取得晚的问题沿用 §13 的接线复核，不变。
 - 测试：该提交已随 75f0491 合入 integrate/ebpf，CI 52709918404@3b0a6cf success（队列记录，未本地复跑，推断覆盖 `-p core-ebpf-tc`）。
+
+## 18. feat/netproxy-align@24049e0（Q-I 重送，§1 退回项）— 放行
+- 只把 runtime-core/src/retry.rs:272 的调用拆行（rustfmt），无行为改动（确认，diff 6 行）。行为部分沿用 §1 结论。
+- 本地 @0fecf26（含 24049e0）：`cargo +stable fmt --all --check`（release.yml:152，native/core-ebpf）无 Diff（确认）；runtime-core 测试未本地复跑（送审 71/0）。
+
+## 19. feat/netproxy-align@0fecf26（D1 重送，§15 退回项）— 放行
+- `goref_client_state.rs`：`Op::Bind`（表级）改 `Op::LoadBind` = `table.load_or_create(k)` 后 `state.bind_tc_assignment(..)` 一次，失败不删 state，
+  与 reF1nd/sing-box e04d310 `protocol/ebpf/tc_connection.go`:135-139 一致（确认）；`Op::DeleteUnowned` 删除（钉住版无 `deleteIfUnownedEmpty`，确认）；
+  文件头改为 beta.6-reF1nd.1 @ e04d310；MIGRATION.md 登记（确认）。清单外改动：无。
+- 新基线复核（确认）：reF1nd/sing@12cf03d 与 sing@36ef201 的 `common/buf/buffer.go` 完全相同，§15 对 `ReadPacket`（udp_nat.go:614-626，e04d310 行号不变）
+  满缓冲 ErrShortBuffer / 部分拷贝的结论在出货基线下仍成立。
+- 本地 @0fecf26：`cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1`（release.yml:257）lib 124/0，goref_batch_scratch、
+  goref_client_state、goref_deadline_pool、goref_lru 各 1/0（无 CK_GOREF_BIN 跳过差分体）（确认）；fmt 干净；无 Go 文件（确认）。
+- 遗留（仓库外）：Go 驱动 ck-goref-review 要加同名 `load_bind` 操作、删 `delete_unowned`，否则设 CK_GOREF_BIN 跑时会对不上（推断）。
+
+## 20. docs/device-check-fwmask@08eba2e（§1a 默认接口优先验证）— 放行（纯文档）
+- 对照 reF1nd/sing-tun 6aa3075 `monitor_android.go`:8-46（确认）：遍历规则，掩码 0x20000 且有 UIDRange 记 VPN（overrideAndroidVPN 才取其表），
+  第一条掩码 0xFFFF 的规则取表，表为 0 → ErrNoRoute，再取该表路由；文档 1a.1–1a.3 的描述与此一致。`live_default_interface` 测试存在
+  （netproxy-align probe/src/default_iface.rs:1279，确认）；只对含 0667b72 的构建有意义，文档已写明。无本机路径（`/data/local/tmp` 是手机路径）、无 Go 文件（确认）。
