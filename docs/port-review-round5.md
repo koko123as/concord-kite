@@ -890,3 +890,27 @@ Go 中 `defer allocation.Close()` 在 `return cleanup(err)` 求值之后才执�
 4. rule/route dump 走旧 `request_messages` 分帧（无 Seq/portid 校验）；Go 的 RuleList / listTCPolicyRules / RouteListFiltered 都走 Execute（nl_linux.go:482-610）。
    N5f（09359de，待合）已提供 `default_iface::execute`，B2c-3 送审前建议改用，与 N5f 一致。
 结论：**预审：除 mutex 生命周期一处须改外一致**；B2c-3 完成后整体正式送审时复核此条与 TestTCInterfaceLockSlotsArePerIndex。
+
+## 63. N1c+B3（feat/netproxy-n1c-b3@7189600）与 N4f（feat/netproxy-n4f@46babd8）审查 — 均通过
+
+对照 reF1nd/sing-box e04d310 protocol/ebpf/lifecycle_start.go:70-150、inbound_policy.go:36-69/:78-99/:147-161/:200-234。
+- 启动顺序（确认）：`StartStage::ORDER` 22 步与 startInbound 逐项一致——CompileActionPolicy 在 CheckKernelCapabilities 前（:82-86），
+  StartBypassRuleSets 紧跟 StartTcDataPlane、在 StartSharedRewriteDataPlane 前（:118-129），且无条件执行（stage_applies 默认分支），
+  失败文案 `initialize TC eBPF bypass_rule_set`（:122-124）；8fcc403 的四个 PolicyUpdater 阶段删除。
+- 重试分类（确认）：e04d310 无 isDeterministicPolicyError；refreshDirtyRuleSets 失败一律 needsRetry（:155），retryRuleSetLocked
+  只有 RequiresRebuild 才 Unrecoverable（:203-234）。`record_failure` / `reconcile_policy` 已改为「非 unrecoverable 即重试」，
+  单测改名 `every_recoverable_failure_is_retried_and_rebuild_is_unrecoverable` 并改断言（不是删除）。
+- §42 三条（确认，读代码+单测名）：① 只保留 worker 的 notify_tc_interface_update（:158），loop 不调 refresh，无 loop 时唤醒丢弃；
+  ② worker 与 loop 共用一个 `Arc<WarningLimiter>`；③ loop 重试只取 BypassRuleSets 互斥，后端由 RuleSetHost 自持，不经 Interfaces。
+- 测试退役（确认）：MIGRATION.md 新表逐条列出删除的 config/policy_update.rs 12 条、policy_update_goref.rs 3 条、tc/target.rs 1 条，
+  以及 ruleset_retry / policy_error_classification / start tests 的改断言，均给出新位置或「钉住版无此行为」的理由。
+- 复跑（确认，review 本地 @46babd8）：rustfmt --check 全工作区通过；core-ebpf-tc 279 passed/5 ignored、runtime-core 73 passed（ckbuild 1）；
+  **ext crate 首次本地编过**：`cargo +1.100.0 check -j1 -p concord-core-ebpf-ext --lib --tests`（prepare 后的 core-src，私有 target）EXIT=0、0 warning；
+  config 254 未复跑（采信 netproxy 报告）。零 Go；diff 无本机路径；与当前 integrate/ebpf（含 EJOIN、N5f）`git merge-tree` 无冲突。
+- N4f 文档（确认）：ebpf-config.md 文首基线改 e04d310/57b271b 并指向 port-baseline-diff.md；§7 改写与 inbound_policy.go:49-69、:147-193、:269-337、
+  inbound.go:106 一致；§8 标「已退役」，pre_match.rs 已不在树中（git ls-tree 确认），与 MIGRATION.md:448-460 一致；executor.rs 注释改指 needLPMPolicy。
+  §58 的 kebab/snake 小不一致与 §10 pin 冲突未动，留待 B2d（已在队列）。
+须跟进（推断，不阻塞本批）：RuleSetHost 的 local/shared 后端是静态 Vec（B2d 前为空，规则集刷新暂不落内核）。Go `policyBackends(shared)` 每次刷新按
+当前 tcBackend()/cgroup/rewrite 实例和开关现取（inbound_policy.go:49-69），版本状态挂在 inbound（i.localBypassRules.tc 等）。B2d 接线须按需取当前后端，
+后端重建后不得沿用旧实例；建议届时加「重建后规则集写入新后端」单测。
+结论：**N1c+B3 通过、N4f 通过，均移「待合」；须按 n1c-b3 → n4f 顺序合入**（n4f 基于 7189600）。
