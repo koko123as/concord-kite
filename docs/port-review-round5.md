@@ -558,8 +558,7 @@ docs/device-check.md 加一条真机核对 Android SELinux 下 bpffs pin 是否�
 - **D2 可接受（推断）**：理由同 §40；跟进（非阻塞）：把「close(2) 对 OwnedFd 独占的 map fd 只可能 EBADF/EINTR，Linux 均已释放，Go 合并结果恒 nil」写进模块注释。
 - **D3 可接受**：pin 所有路径删除，特权测试断言 pin 目录为空（b1b 自测）；B2d 选 `/sys/fs/bpf` 私有子目录并清残留 `kite_repl_*`，
   device-check 加 SELinux bpffs pin 核对（§40 要求，转 B2d）。
-测试：采用 b1b 结果（`cargo +stable test -j1 -p core-ebpf-tc` lib 266/0/4 ignored；特权 `aya_load --ignored` 2 条 ok），审查未重跑 tc
-（主机内存/编译时长所限，推断其可信：两条特权测试的断言已逐行读过）。合入需 merge（基于 1b35cc0）。
+测试：审查本地 @49a2f2c（touch 本 worktree 源码后编，避免共用 target 误用产物）`cargo +stable test -j1 -p core-ebpf-tc`：lib 266 passed / 4 ignored，goref_prepare_tc 1、goref_rtnl 1（无 CK_GOREF_BIN 跳过）；`sudo -E env KITE_EBPF_PRIV=1 <lib 测试程序> aya_load --ignored --test-threads=1`：a5_a6_a8、d1_sockmapless 两条 ok（确认，真 bpf()+bpffs；clsact 挂载类 2 条留 CI）。与 b1b 自报一致。合入需 merge（基于 1b35cc0）。
 
 ## 42. N1b：feat/netproxy-b1@51a5956（2f4d3d1 + 51a5956，快进自 35afd99）— 放行（未接线，锁要求转 N1c）
 
