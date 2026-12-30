@@ -74,6 +74,12 @@ pub trait ReturnRouteSweep: Send + Sync {
     ) -> Result<TcReturnHandle, ReturnError> {
         Err(ReturnError::Closed)
     }
+
+    /// tc_flow_store.go:31-38 `tcReturnStore.reset`, from `TCBackend.Close` (tc.go:1473): the
+    /// references, the release queue, the consume mode and the scan state start over. A handle
+    /// released afterwards finds no reference and does nothing. The default (the tests' fakes)
+    /// holds nothing to reset.
+    fn reset(&self) {}
 }
 
 /// What the sweep lock guards (tc_assignment.go:140-143): the scan cursor, the candidate buffer

@@ -69,6 +69,11 @@ impl CommandSupport {
         Self { mode: AtomicI32::new(MODE_UNKNOWN) }
     }
 
+    /// `mode.Store(...Unknown)`: forget what the kernel answered (a store reset).
+    pub fn reset(&self) {
+        self.mode.store(MODE_UNKNOWN, Ordering::Release);
+    }
+
     pub fn mode(&self) -> SupportMode {
         match self.mode.load(Ordering::Acquire) {
             MODE_SUPPORTED => SupportMode::Supported,

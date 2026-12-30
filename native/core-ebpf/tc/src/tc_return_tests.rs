@@ -205,9 +205,11 @@ fn acquire_return_route() {
     );
     assert_eq!(f.store.acquire_return_route(PROTOCOL_UDP, client, server).unwrap_err(), ReturnError::Closed);
     assert_eq!(f.store.acquire_reply_route(&h, addr("10.0.0.9:53")).unwrap_err(), ReturnError::Closed);
-    // a release after close still reaches the store (it outlives the runtime)
+    // close resets the return state (tc.go:1473, tc_flow_store.go:31-38): a release afterwards
+    // finds no reference and queues nothing (tc_return.go:189 reads the nil map as 0)
+    assert_eq!(f.state.queued(), 0);
     h.release();
-    assert_eq!(f.state.queued(), 1);
+    assert_eq!(f.state.queued(), 0);
     // no tc_return map: EBADF
     let maps = AssignmentMaps {
         assignment: Box::new(FakeMap::<core_ebpf_abi::tc::TcAssignValue>::new()),
