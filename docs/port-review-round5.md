@@ -128,3 +128,20 @@ socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），�
 ## 7. test/verify-5@ee700a0（core-ebpf-ext CI 作业，退回后重送）— 放行
 - `e84b5f3..ee700a0` 只改两处：`cargo test -j2` → `-j1`（release.yml:305），kite-mini printf 加 `'[lints]' 'workspace = true'`（:289），确认。
 - release.yml 再无 `-j2`；YAML 可解析；无 Go 文件（确认）。本地等价脚本 ext 2/0（verify 送审数据，未复跑）。合入后先不加进 build needs（integ 决定）。
+
+## 8. feat/b1b-ext-3@447e3c4（defaultInterfaceMonitor 关闭行为）— 退回（rustfmt + 一处自持有）
+对照 sing-tun 302c492 `monitor_shared.go`:38-110（go mod download 原包）。
+| 项 | 铉住版 | Rust | 结论 |
+|---|---|---|---|
+| 无 closed 标志 | 结构体 :38-53 无此字段 | 删 `closed` | 一致（确认） |
+| Close | :105-110 只在 element 非空时注销网络回调 | `close` 只 take element 并 unregister；不停定时器、不清 callbacks | 一致（确认）；ext stop 路径先注销自己的 default 回调再 close（interfaces.rs:395-398 ↔ interface_events.go:236-249），一致 |
+| delayCheckUpdate | :71-79 无关闭检查，首次 AfterFunc、之后 Reset(1s) | 无条件重设 `check_at` 并唤醒 | 一致（确认，13a/13e） |
+| 关闭后失败仍每秒重排 | :97-99 → delayCheckUpdate | 同（13c） | 一致（确认） |
+| AfterFunc 持有 m | :75 闭包引用 m，触发前 monitor 不被回收 | `armed: Option<Arc<Self>>` 持有到检查跑完；空闲线程只持 Weak，Drop 时 kick 让线程退出 | 一致（确认，13f） |
+
+**要改**：
+1. rustfmt（crate edition 2021，`cargo +1.101.0 fmt -p core-ebpf-tc --check`）：`rtnl_monitor.rs`:18 `use std::sync::{Arc, Mutex, mpsc};` 应为 `{mpsc, Arc, Mutex}`（确认，唯一一处）。
+2. 未 `start` 的 monitor（d2 合入的 `StartState::current_default_interface_name` 用的就是这种）没有定时线程，但 `delay_check_update` 仍把 `armed` 设成自身的 Arc：
+   查找失败一次后 monitor 自己持有自己、`check_at` 永不消费，listener 每次重建泄漏一个（确认，读码）。Go 里 AfterFunc 总会触发并释放，
+   故应只在定时线程存在时设 `armed`（或 `post_check_update` 成功时清掉），并补一条单测（未 start + 查找失败后 drop 能释放，注 monitor_shared.go:75）。
+测试：送审 core-ebpf-tc --lib 221/0/2、ext 替身 1/0（未复跑）。
