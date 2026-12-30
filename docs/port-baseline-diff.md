@@ -50,6 +50,19 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   参考：钉住 inbound_policy.go 全文。理由：定案 1、2。
 - 归属建议：netproxy（与 Q-I「去掉 tc/monitor.rs 策略唤醒轮」同一处，见 B2），ext 接线由 b1b 配合。
 
+- 进展（netproxy，第七轮）：N1a 新模块 `config/src/bypass_rule_set.rs`（`BypassRuleSetScopes` 锁内状态机 +
+  `BypassRuleSets` worker，宿主接口 `BypassRuleSetHost`），按钉住 :17-266、:283-294 移植，单测 `bypass_rule_set_tests.rs`
+  逐条注明行号（含 inbound_policy_test.go:295、:391、:458 三条移植）。ext/tc 接线（替换 PolicyUpdater / UpdaterRuleSet）
+  为 N1b，未做。
+- 「确定性错误不重试」核对（确认）：钉住 e04d310 没有 `isDeterministicPolicyError`（grep 无），sing-ebpf 57b271b 也没有
+  `ErrPolicyCapacity` / `ErrImmutablePolicy`（grep 无；容量超限是普通 `E.New("TC eBPF bypass CIDR policy exceeds map capacity")`，
+  tc.go:1112-1114）。所以 `ruleset_retry.rs` 的 `is_deterministic_policy_error` → `Settled` 分支**不等于**钉住的
+  `requiresRebuild` 分支：钉住版刷新失败一律 `needsRetry = true`（:155），重试失败只有任一后端 `RequiresRebuild` 才
+  `Unrecoverable` 并停止重试（:208-219、:225-228），否则 `Recoverable`、每轮再试（容量错误也是）。
+  决定：按钉住版（新模块不做确定性分类，单测 `retry_failure_is_recoverable_even_for_a_capacity_error`）；
+  参考 inbound_policy.go:147-161、:203-234；理由：定案 1。`ruleset_retry.rs` 与旧 PolicyUpdater 在 N1b 接线换掉后按
+  MIGRATION.md 退役流程登记。
+
 ## B2 TC 接口循环没有策略唤醒通道（确认差异；与 netproxy Q-I 重叠）
 
 - 现状：`tc/src/monitor.rs` `run_tc_interface_monitor_with_updater` / `_with_policy_warnings`（policy_update 钩子、
