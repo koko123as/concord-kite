@@ -231,8 +231,9 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
 - Q-C（UDP NAT 独立 crate）、Q-D（核心单测放哪个 CI 作业）、Q-E（历史里的夹具路径）、Q-G（F1-1 用例删除依据）—
   NetProxy 没有对应物（仓库/CI 组织问题，确认），按原建议：Q-C 方案 1、Q-D 方案 2、Q-E 方案 1+3、Q-G 方案 1。不改代码。
 - Q-F（预检文案）— 决定：逐字照搬 NetProxy：`Runtime feature probe: cilium/ebpf direct bpf(2) probes (no shell, bpftool,
-  or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。**未实现**（本轮用量收尾，
-  改 `config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE` 及其用例，下一轮做）。
+  or tc dependency)`（CHIZI-0618/sing-ebpf @57b271b `internal/core/kernel_probe_render.go`:86）。理由：用户定案「行为必须一样」，
+  文本报告与 NetProxy 逐字一致后差分测试无需登记例外。**已实现**：`config/src/kernel_probe.rs` `RUNTIME_FEATURE_PROBE_LINE`，
+  单测 `runtime_feature_probe_line_matches_netproxy`（第 3 行逐字比对）与 `write_kernel_probe_report_text`（对应 kernel_probe_test.go:152）。
 - Q-H（ebpfdiag `--json` 原样输出 / 失败附原文）— 决定：照 NetProxy `host/ebpf.go`:43 原样输出核心 stdout，解析失败时在
   `data.content` 附原文。**未实现**（属 concordd/面板，随 b4）。
 - Q-I（bypass-rule-set provider 运行期消失）— 决定：照 NetProxy：钉住的 sing-box beta.6-reF1nd.1 没有运行期策略唤醒
