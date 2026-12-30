@@ -191,3 +191,14 @@ ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
 - 本地用仓库外驱动（非 root，只比到检查阶段）跑 512 例全一致（确认）；verify 送审的 sudo 2000 例（486 例真加载逐值相等）未复跑。
 - 覆盖面（推断，属已知限制，非缺陷）：策略为空，LPM 门与策略相关 flag 不经差分（由 config.rs 单测覆盖）；OK 行不比 netns cookie。rustfmt 通过。
 - 依赖 feat/b1b-ext-3@579b101 的三参 `prepare_tc`，须在其后合入。
+
+## 13. feat/b1b-ext-3@48f1e75（b.2 第一块：TcBackend::assemble / close）— 放行（附一条接线时复核）
+对照 sing-ebpf 57b271b `internal/core/tc.go`:414-479、:1450-1482。
+| 项 | 结论 |
+|---|---|
+| 首次 control 发布（先 pending bypass policy 再 control，enabled 0）失败 → `E.Errors(err, Close())`（:457-459） | 一致（确认，K1/K2） |
+| populateCompiledPolicyMaps 失败 → 同上（:460-479） | 一致（确认，K3）；ICMP echo reply 段未移植（非本块） |
+| 每个 backend 新 flow store / ReturnState（:424-430） | 一致（确认，K4） |
+| Close：runtime 为空直接 nil；enabled 0 发布忽略错误；runtime.close 带外部 self map/storage 标志；flowStore.reset；selfMapExternal=false | 一致（确认，K5/K6）；icmpEchoReply/bypass 缓存字段 Rust 无对应（推断无影响） |
+| 锁序 sweepAccess → access → returns.access（:1457-1462） | Rust：sweep → backend inner → store.access(write) → returns（reset 内取），顺序一致（确认，K8）。Go 在 runtime.close **之前**就持 returns.access；Rust 的 returns 锁只在 objects.close 之后的 reset 里取（确认）。当前 store 的 map fd 不随 objects.close 关闭、在 store close 时才释放，推断无竞态；b.2 接 TcDataPlaneOps/return 路径时需复核「objects.close 后到 store reset 之间」无 return 操作 |
+本地 @48f1e75：`cargo +1.101.0 fmt -p core-ebpf-tc --check` 干净、无 Go 文件（确认）；送审 tc --lib 234/0/2（未复跑，用量所限）。
