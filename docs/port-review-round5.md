@@ -429,3 +429,12 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 清单外改动：无（3 文件，均在送审摘要内）。无 Go 文件、无本机路径；`cargo +stable fmt --all --check`（native/core-ebpf）净（确认）。
 - 测试：送审方报 `cargo test --release -p core-ebpf-config` 257 passed。本地三次编译 config 测试 crate（release 两次、debug 一次）均被主机 OOM 杀
   （其他代理并行构建，可用内存 300–600M），未能复跑；改动只涉及字面量且 fmt/grep 核对完整，推断测试结果可信，CI core-ebpf 作业会复核。
+
+## 35. N5a：fix/n5-rtnl-read-text@e6d7aec（基于 integrate@8b828d7，单提交）— 放行
+- 对照 sing-tun 6aa3075 `monitor_linux.go`:100（`os.NewFile(fd, "netlink")`）、:106-116 `loopRead`，与 §33 的 Go 标准库核实（os/file.go:140-146、:466-476，
+  io/fs PathError.Error，os/file_unix.go:149 `ZeroReadIsEOF`）。新 `read_step` 逐支一致（确认）：
+  其他 errno → `read netlink socket: read netlink: <errno 文本>` 并结束；n==0 且无错 → `read netlink socket: EOF` 并结束（Go `io.EOF` 不被 wrapErr 包）；
+  ENOBUFS → 当作更新且不过滤（Go 此时 n=0、err≠nil，:117 的过滤条件 `err == nil` 不成立）；EAGAIN/EINTR → 重试（Go poller 等待 / ignoringEINTRIO）；
+  关闭后不记日志保持原样。单测 `read_step_texts_and_eof`（行为表 15b，注 monitor_linux.go:100、108-116）覆盖 6 种输入。
+- 清单外改动：无（rtnl_monitor.rs + tests.rs）。fmt 净、无 Go 文件（确认）。
+- 测试：送审方报 tc 263/263（+1）及 config/probe/runtime-core/udp-nat 全过。本地复跑再次被主机 OOM 杀（config 库编译 SIGKILL），未复核；推断可信，CI 覆盖。
