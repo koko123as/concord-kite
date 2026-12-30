@@ -369,3 +369,19 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
   Rust `set_tc_data_plane` 会 drop 旧值，接线时须保证同样只在空槽调用（或 debug_assert），否则旧 TcPlane 的 Drop 可能关闭资源。
 - 本地 @66a5546：`cargo +stable test --release -j1 -p core-ebpf-tc --lib` 260/0（2 ignored）（确认）；fmt（含 ext/src/interfaces.rs）干净；无 Go 文件（确认）。
   ext crate 未编译（替身工作区属 b1b，未动；CI core-ebpf-ext 作业会覆盖，推断可编译）。
+
+## 30. feat/netproxy-align@0447a31（Q-H 第二次重送，§24 退回项；diff 对 b32e0a2，排除合并提交）— 放行
+- 要改 1 已改（确认）：`DiagError::Aborted` 现走独立分支 504 Gateway Timeout，body `{ok:false,code:"api.timeout",error:"操作超时"}`，无 data
+  （response.go:34-35；result.go:40-41 的 `操作超时` 沿用 §24 取证，本次未在本地复核原文——推断）。抽出 `ebpf_diag_answer` 便于直测，
+  `api::tests::ebpf_diag_answers` 新断言状态与整段 body（确认）。CLI 侧超时文案也一并改为 `操作超时`，§24 允许保留但改了无害（推断可接受）。
+- 要改 2 已改（确认）：缺核心 content 为 `fork/exec <路径>: no such file or directory`；Go 源 os/exec_posix.go:61 `PathError{Op:"fork/exec"}`，
+  diagnostic.go:118-127 stderr 为空不拼接，一致。`probe_errors_scope_and_missing_core` 与 open-questions.md 决定行同步（确认）。
+- 本地 @0447a31（native/concordd）：`cargo +stable fmt --check` 净；`cargo +stable test --release -j1 --bins` 123/0 + 1/0（确认）。无 Go 文件、无本机路径（确认）。
+
+## 31. feat/netproxy-align@a677fab（删 `UdpSessionRegistry::remove_if`，D1 遗留）— 放行
+- 钉住版 reF1nd/sing-box e04d310 `protocol/ebpf/udp_session_registry.go`（raw.githubusercontent 取，仓库外）方法只有
+  load/current/loadOrCreate(+Locked)/withCurrent/apply/claim/remove/count/shard，无条件删除入口（确认）；`remove`（:117-125）只在仍为 expected 时删、
+  `retire` 总是执行，与 Rust `remove` 一致（确认）。
+- 删除后仓库内无 `remove_if(` 调用（`remove_if_match` 是 tc 无关测试名，确认）；测试只去掉 remove_if 三条断言，其余不变；MIGRATION D1 节已登记（确认）。
+- 旁注（不阻塞）：udp_session.rs 文件头仍写 `@ 8fcc403`，与基线 e04d310 不符，建议后续顺手改。
+- 本地 @a677fab：rustfmt（core-ebpf/ext/concordd）净；`cargo +stable test --release -j1 -p core-ebpf-config` 257/0（确认）。无 Go 文件（确认）。
