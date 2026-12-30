@@ -150,11 +150,11 @@ Go 参照的 PINS.txt。302c492 是 6aa3075 的祖先（中间 11 个提交）�
   （ReadPacket：缓冲区满返回 `io.ErrShortBuffer`，否则 `Write(packet.Bytes())`，零长度包不再当 EOF）。本仓库移植/引用的
   `contrab/freelru/lru.go`、`common/buf/buffer.go`、`alloc.go` 无差异，udp-nat 里注明 @36ef201 的行号与常量（GO_PACKET_OVERHEAD
   等）继续有效（确认）。本仓库没有移植 sing 的 udpnat/udpnat2。
-- udp-nat `UdpNatConn::read_packet`（移植 sing-box `protocol/ebpf/udp_nat.go`:614-626）：Go 版本身就是「缓冲区满 →
-  ErrShortBuffer，包照样出队释放；否则写入；零长度包返回 0 字节 + 目的地址」，与 sing 12cf03d 的 udpnat2 同形。Rust 返回自有
-  `Vec<u8>`，没有调用方缓冲区，「缓冲区满」在 Rust API 中不可表达；零长度部分已有 `test_udp_nat_read_packet_empty_datagram`
-  （udp_nat_test.go:699-749 的前后两段）。结论：行为一致，不改（推断：仓库内无按固定缓冲区读包的调用方，grep 确认无
-  `read_packet` 外部调用）。若 d.1 接线时引入定长缓冲区读，须按 udp_nat.go:620-621 返回 ShortBuffer 并出队该包。
+- udp-nat ReadPacket（sing-box `protocol/ebpf/udp_nat.go`:614-626，与 sing 12cf03d udpnat2 同形：缓冲区满 →
+  `io.ErrShortBuffer`，包照样出队并释放；否则写入；零长度包返回 0 字节 + 目的地址）：由 netproxy D1
+  （feat/netproxy-align@3bd8f24 起）的 `UdpNatConn::read_packet_into` + `PacketRead::ShortBuffer` 移植，
+  测试 `udp-nat/src/service_tests.rs` 的 TestUDPNATReadPacketEmptyDatagram（udp_nat_test.go:699-749）含满缓冲段。
+  与 6aa3075/12cf03d 一致，本分支不改（确认：ReadPacket 在 e04d310 与基线切换无关，sing 改动不进本仓库移植的文件）。
 
 ## 复核方法（可复现）
 

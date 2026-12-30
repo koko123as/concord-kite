@@ -732,5 +732,6 @@ fn tc_membership_refusal_only_logs_debug() {
     let lines = lines.lock().unwrap();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].0, MonitorLevel::Debug);
-    assert!(lines[0].1.starts_with("TC notifications unavailable: "), "{}", lines[0].1);
+    // Go `unix.Errno(ENOPROTOOPT).Error()` (x/sys zerrors_linux.go): "protocol not available".
+    assert_eq!(lines[0].1, "TC notifications unavailable: protocol not available");
 }

@@ -20,6 +20,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use core_ebpf_maps::Errno;
+
+use crate::assignment_store::errno_text;
+
 pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
 pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
@@ -300,14 +304,15 @@ fn subscribe(fd: &OwnedFd, android: bool) -> Result<(), i32> {
 
 /// monitor_linux.go:89-95 (sing-tun @6aa3075, the version reF1nd/sing-box e04d310 go.mod replaces
 /// sing-tun with): on Android, after the groups are bound, also join RTNLGRP_TC. The membership is
-/// optional: a refusal is logged at Debug ("TC notifications unavailable: <err>") and Start goes on
+/// optional: a refusal is logged at Debug ("TC notifications unavailable: <err>", the error as Go's
+/// `unix.Errno` text) and Start goes on
 /// with the existing subscriptions. Off Android nothing is joined.
 fn join_tc_notifications(fd: &OwnedFd, android: bool, log: &MonitorLog) {
     if !android {
         return;
     }
     if let Err(e) = setsockopt_int(fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
-        log(MonitorLevel::Debug, &format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)));
+        log(MonitorLevel::Debug, &format!("TC notifications unavailable: {}", errno_text(Errno(e))));
     }
 }
 
@@ -361,10 +366,7 @@ impl NetworkUpdateMonitor {
             if e == libc::EOPNOTSUPP || e == libc::EACCES {
                 return Ok(());
             }
-            return Err(MonitorError::Os(format!(
-                "subscribe netlink groups: {}",
-                std::io::Error::from_raw_os_error(e)
-            )));
+            return Err(MonitorError::Os(format!("subscribe netlink groups: {}", errno_text(Errno(e)))));
         }
         join_tc_notifications(&fd, self.android, &self.log);
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
@@ -449,7 +451,7 @@ fn read_loop(fd: OwnedFd, closed: Arc<AtomicBool>, log: MonitorLog, filter: bool
             Some(libc::ENOBUFS) | None => {}
             Some(e) => {
                 if !closed.load(Ordering::Acquire) {
-                    log(MonitorLevel::Error, &format!("read netlink socket: {}", std::io::Error::from_raw_os_error(e)));
+                    log(MonitorLevel::Error, &format!("read netlink socket: {}", errno_text(Errno(e))));
                 }
                 return;
             }
