@@ -7,7 +7,8 @@
 //!   [`ReleasedAssignment`];
 //! - `TCBackend.LookupAssignment` (186) and `lookupUnsettledAssignment` (233) →
 //!   [`TcAssignmentStore::lookup_assignment`];
-//! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`].
+//! - `TCBackend.RemoveAssignmentIfMatch` (261) → [`TcAssignmentStore::remove_assignment_if_match`];
+//! - the sweep's removal: `takeAssignment` (429), `restoreAssignment` (468).
 //!
 //! Decision: the store owns what `TCBackend` guards for these calls — `b.access` with `b.runtime`
 //! (`None` once closed) and `b.control.NetworkGeneration` — in one `RwLock`, so a lookup reads the
@@ -31,8 +32,11 @@ use core_ebpf_abi::tc::{
 };
 use core_ebpf_maps::{consume_map_element_with, CommandSupport, Errno};
 
-use crate::assignment::{make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR};
+use crate::assignment::{
+    assignment_reclaimable, make_tc_assign_key, same_tc_assignment, NETWORK_GENERATION_MASK, PATH_NO_MIRROR,
+};
 use crate::release_queue::{ReleaseQueue, Released};
+use crate::sweep_result::{TcFlowSweepResult, FAILURE_DELETE};
 
 /// abi.go `ProtocolTCP` / `ProtocolUDP`
 pub const PROTOCOL_TCP: u8 = 6;
@@ -400,6 +404,88 @@ impl TcAssignmentStore {
     }
 }
 
+// The sweep's record removal (tc_assignment.go:342-527). Each runs, as upstream, with `b.access`
+// read-held (`rt` is the runtime under that guard) and, from `SweepFlows`, the sweep lock.
+// TODO(b.1): `SweepFlows` (tc_assignment.go:531) calls these; until it lands only tests do.
+#[cfg_attr(not(test), allow(dead_code))]
+impl TcAssignmentStore {
+    /// tc_assignment.go:429 `takeAssignment`: takes the record and its listener mirror out of their
+    /// maps (LOOKUP_AND_DELETE, no claim, so a packet is never kept from publishing) and puts back
+    /// what a packet published since `current` was read. `None` is Go's `handled == false`: the
+    /// kernel cannot take it (the consume fell back to a lookup that found the record). A handled
+    /// error never removed anything (Go returns `removed == false` with every error).
+    fn take_assignment(
+        &self,
+        rt: &Runtime,
+        key: &TcAssignKey,
+        current: TcAssignValue,
+        stale_before: u64,
+        released_before: u64,
+        result: &mut TcFlowSweepResult,
+    ) -> Option<Result<bool, Errno>> {
+        let _removing = self.remove_access.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = TcAssignValue::default();
+        match consume_element(&self.consume, rt.maps.assignment.as_ref(), key, &mut taken) {
+            Err(e) if e == ENOENT => {
+                result.missing += 1;
+                return Some(Ok(false));
+            }
+            Err(e) => {
+                result.failure = FAILURE_DELETE;
+                return Some(Err(e));
+            }
+            Ok(false) => return None,
+            Ok(true) => {}
+        }
+        if !same_tc_assignment(taken, current)
+            || taken.network_generation != current.network_generation
+            || !assignment_reclaimable(&taken, rt.network_generation, stale_before, released_before)
+        {
+            result.in_flight += 1;
+            return Some(restore_assignment(rt.maps.assignment.as_ref(), key, &taken, result).map(|()| false));
+        }
+        if has_mirror(&taken, key.protocol) {
+            let mut mirror_key = *key;
+            mirror_key.interface_index = 0;
+            let mut mirror = TcAssignValue::default();
+            // Go ignores the error of the mirror's consume.
+            if consume_element(&self.consume, rt.maps.udp_lookup.as_ref(), &mirror_key, &mut mirror) == Ok(true)
+                && mirror.generation != taken.generation
+            {
+                // The mirror is published first; its record follows.
+                if let Err(e) = restore_assignment(rt.maps.udp_lookup.as_ref(), &mirror_key, &mirror, result) {
+                    return Some(Err(e));
+                }
+            }
+        }
+        result.removed += 1;
+        Some(Ok(true))
+    }
+}
+
+/// tc_assignment.go:468 `restoreAssignment`: puts back a record that was taken (BPF_NOEXIST),
+/// unless a packet already published another (EEXIST is success); any other error is a delete
+/// failure.
+#[cfg_attr(not(test), allow(dead_code))]
+fn restore_assignment(
+    map: &dyn ElemMap<TcAssignKey, TcAssignValue>,
+    key: &TcAssignKey,
+    value: &TcAssignValue,
+    result: &mut TcFlowSweepResult,
+) -> Result<(), Errno> {
+    match map.update(key, value, BPF_NOEXIST) {
+        Err(e) if e.0 != libc::EEXIST => {
+            result.failure = FAILURE_DELETE;
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[path = "assignment_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "assignment_sweep_tests.rs"]
+mod sweep_tests;

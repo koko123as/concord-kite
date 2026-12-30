@@ -58,6 +58,8 @@ pub(super) struct FakeMap<V> {
     pub lookups: AtomicU32,
     /// Called on every lookup, before it reads (a hook to interleave a concurrent writer).
     pub on_lookup: Mutex<Option<LookupHook<V>>>,
+    /// Called after a LOOKUP_AND_DELETE took its element (a hook to publish meanwhile).
+    pub on_take: Mutex<Option<LookupHook<V>>>,
 }
 
 impl<V: Copy + Send + 'static> FakeMap<V> {
@@ -70,6 +72,7 @@ impl<V: Copy + Send + 'static> FakeMap<V> {
             commands: Mutex::new(Vec::new()),
             lookups: AtomicU32::new(0),
             on_lookup: Mutex::new(None),
+            on_take: Mutex::new(None),
         })
     }
     pub fn put(&self, key: TcAssignKey, value: V) {
@@ -120,7 +123,11 @@ impl<V: Copy + Send + 'static> ElemMap<TcAssignKey, V> for FakeMap<V> {
                 if let Some(e) = *self.lookup_and_delete_error.lock().unwrap() {
                     return Err(e);
                 }
-                *value = self.entries.lock().unwrap().remove(key).ok_or(Errno(libc::ENOENT))?;
+                let mut entries = self.entries.lock().unwrap();
+                *value = entries.remove(key).ok_or(Errno(libc::ENOENT))?;
+                if let Some(hook) = self.on_take.lock().unwrap().as_mut() {
+                    hook(&mut entries);
+                }
                 Ok(())
             }
             BPF_MAP_LOOKUP_ELEM => {
