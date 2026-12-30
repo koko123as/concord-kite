@@ -133,8 +133,6 @@ fn cgroup_maps_follow_the_capacity_plan() {
     assert_eq!((m["cgroup_socket_bypass"].map_type, m["cgroup_socket_bypass"].max_entries), (BPF_MAP_TYPE_HASH, 1));
     assert_eq!(m["cgroup_udp_release_events"].map_type, BPF_MAP_TYPE_RINGBUF);
     assert_eq!(m["cgroup_udp_release_watch"].max_entries, c.udp_redirect);
-    // concord: constant empty pre-match set -> upstream floor
-    assert_eq!(m["cgroup_force4"].max_entries, MAX_DESTINATION_CIDR_POLICY_ENTRIES);
     assert!(!m.contains_key("cgroup_socket_peer_storage"));
 
     let m = cgroup_maps(c, &CgroupMapInputs::default());
@@ -153,6 +151,30 @@ fn cgroup_maps_follow_the_capacity_plan() {
     let s = &m["cgroup_socket_peer_storage"];
     assert_eq!((s.map_type, s.key_size, s.value_size), (BPF_MAP_TYPE_SK_STORAGE, 4, 20));
     assert!(!m.contains_key("cgroup_udp_peer") && !m.contains_key("cgroup_tcp_peer"));
+}
+
+/// verify-6 B7 (sing-ebpf @57b271b): cgroup_maps.go:80 `cgroup_bypass_port` is
+/// `max(len, 1)` (no TCPolicyPortCapacity floor), Hash, NO_PREALLOC; :109 + policy_runtime.go:148-151
+/// `addForceMapOverrides`: `cgroup_force4/6` LPM `max(len, 1)`, NO_PREALLOC (no 65536 floor).
+#[test]
+fn cgroup_policy_maps_are_sized_as_pinned() {
+    let c = CgroupMapCapacity::COMPACT;
+    let np = BPF_F_NO_PREALLOC;
+    let spec = |m: &BTreeMap<String, MapOverride>, k: &str| {
+        let o = &m[k];
+        (o.name.clone(), o.map_type, o.max_entries, o.flags)
+    };
+    let m = cgroup_maps(c, &CgroupMapInputs::default());
+    assert_eq!(spec(&m, "cgroup_bypass_port"), ("sb_cg_byp_port".into(), BPF_MAP_TYPE_HASH, 1, np));
+    assert_eq!(spec(&m, "cgroup_force4"), ("sb_cg_force4".into(), BPF_MAP_TYPE_LPM_TRIE, 1, np));
+    assert_eq!(spec(&m, "cgroup_force6"), ("sb_cg_force6".into(), BPF_MAP_TYPE_LPM_TRIE, 1, np));
+    let m = cgroup_maps(
+        c,
+        &CgroupMapInputs { local_port_entries: 3, force_ipv4: 2, force_ipv6: 70000, ..CgroupMapInputs::default() },
+    );
+    assert_eq!(spec(&m, "cgroup_bypass_port").2, 3);
+    assert_eq!(spec(&m, "cgroup_force4").2, 2);
+    assert_eq!(spec(&m, "cgroup_force6").2, 70000);
 }
 
 #[test]

@@ -168,8 +168,11 @@ fn clamp_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// `policy_runtime.go::addDynamicForceMapOverrides`.
-pub fn add_dynamic_force_map_overrides(
+/// `policy_runtime.go:148-151` `addForceMapOverrides` (sing-ebpf @57b271b) over plain map
+/// overrides: `<object>_force4/6`, LPM, one entry per prefix (at least one), NO_PREALLOC. The
+/// cgroup plan's form of [`add_force_map_overrides`] (verify-6 B7 / B1c: the pinned version has
+/// no `addDynamicForceMapOverrides` and its 65536-entry floor).
+fn add_cgroup_force_map_overrides(
     maps: &mut BTreeMap<String, MapOverride>,
     object_prefix: &str,
     kernel_prefix: &str,
@@ -179,12 +182,7 @@ pub fn add_dynamic_force_map_overrides(
     for (suffix, n) in [("4", ipv4), ("6", ipv6)] {
         maps.insert(
             format!("{object_prefix}_force{suffix}"),
-            ov(
-                &format!("{kernel_prefix}{suffix}"),
-                BPF_MAP_TYPE_LPM_TRIE,
-                clamp_u32(n).max(MAX_DESTINATION_CIDR_POLICY_ENTRIES),
-                BPF_F_NO_PREALLOC,
-            ),
+            ov(&format!("{kernel_prefix}{suffix}"), BPF_MAP_TYPE_LPM_TRIE, clamp_u32(n).max(1), BPF_F_NO_PREALLOC),
         );
     }
 }
@@ -213,12 +211,8 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
         ("cgroup_socket_bypass", ov("sb_cg_sock_byp", BPF_MAP_TYPE_LRU_HASH, capacity.socket_bypass, 0)),
         (
             "cgroup_bypass_port",
-            ov(
-                "sb_cg_byp_port",
-                BPF_MAP_TYPE_HASH,
-                clamp_u32(inputs.local_port_entries).max(TC_POLICY_PORT_CAPACITY),
-                np,
-            ),
+            // cgroup_maps.go:80 (@57b271b): `max(uint32(localPortEntries), 1)`
+            ov("sb_cg_byp_port", BPF_MAP_TYPE_HASH, clamp_u32(inputs.local_port_entries).max(1), np),
         ),
         ("cgroup_uid_policy", ov("sb_cg_uid", BPF_MAP_TYPE_LPM_TRIE, uid_capacity, np)),
         ("cgroup_bypass_ipv4", ov("sb_cg_bypass4", BPF_MAP_TYPE_LPM_TRIE, MAX_DESTINATION_CIDR_POLICY_ENTRIES, np)),
@@ -250,7 +244,8 @@ pub fn cgroup_maps(capacity: CgroupMapCapacity, inputs: &CgroupMapInputs) -> BTr
         m.insert("cgroup_tcp_peer".into(), ov("sb_cg_tcp_peer", BPF_MAP_TYPE_LRU_HASH, tcp_capacity, 0));
         m.insert("cgroup_udp_peer".into(), ov("sb_cg_peer", udp.peer_type, udp.peer_capacity, udp.peer_flags));
     }
-    add_dynamic_force_map_overrides(&mut m, "cgroup", "sb_cg_force", inputs.force_ipv4, inputs.force_ipv6);
+    // cgroup_maps.go:109 (@57b271b)
+    add_cgroup_force_map_overrides(&mut m, "cgroup", "sb_cg_force", inputs.force_ipv4, inputs.force_ipv6);
     if inputs.shared_self_bypass {
         // The temporary object map is replaced by the shared owner.
         m.insert("cgroup_socket_bypass".into(), ov("sb_cg_sock_byp", BPF_MAP_TYPE_HASH, 1, np));
