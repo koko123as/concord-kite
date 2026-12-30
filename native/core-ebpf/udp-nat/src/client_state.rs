@@ -649,43 +649,6 @@ impl<A: TcAssignment, R: Send + Sync> UdpClientTable<A, R> {
         })
     }
 
-    /// `bindTCAssignment` (table half): retries once on a state closed under it; a failed first
-    /// bind removes the state again unless something owns it.
-    pub fn bind_tc_assignment<B: TcBackend<Assignment = A, Return = R>>(
-        &self,
-        key: &UdpSessionKey,
-        backend: &B,
-        client: SocketAddr,
-        destination: SocketAddr,
-        index: u32,
-        assignment: &A,
-    ) -> Result<(), ClientStateError> {
-        for _ in 0..2 {
-            let state = self.load_or_create(key);
-            match state.bind_tc_assignment(backend, client, destination, index, assignment) {
-                Ok(()) => return Ok(()),
-                Err(ClientStateError::SessionClosed) => continue,
-                Err(e) => {
-                    self.delete_if_unowned_empty(key, &state);
-                    return Err(e);
-                }
-            }
-        }
-        Err(ClientStateError::SessionClosed)
-    }
-
-    /// `deleteIfUnownedEmpty`
-    pub fn delete_if_unowned_empty(&self, key: &UdpSessionKey, expected: &Arc<UdpClientState<A, R>>) -> bool {
-        self.sessions.remove_if(key, expected, |state| {
-            let mut s = state.write();
-            if s.nat_owned || s.closed || !s.bindings.is_empty() || !s.cgroup_originals.is_empty() {
-                return false;
-            }
-            s.closed = true;
-            true
-        })
-    }
-
     /// `delete`: the cgroup redirect addresses to release.
     pub fn delete(&self, key: &UdpSessionKey, expected: &Arc<UdpClientState<A, R>>) -> Vec<IpAddr> {
         self.delete_with_cleanup(key, expected).cgroup_redirects
