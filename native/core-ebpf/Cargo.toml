@@ -28,5 +28,5 @@ serde_yaml = "0.9"
 # bpfel-unknown-none by build.rs; ebpf-progs/ (aya-ebpf programs) is its own workspace too. ext/
 # (the extensions the core installs) depends on the core itself and is only built inside it.
 [workspace]
-members = [".", "common", "config", "probe", "runtime-core", "selfbypass", "abi", "asm", "loader", "tools", "maps"]
+members = [".", "common", "config", "probe", "runtime-core", "selfbypass", "abi", "asm", "loader", "tools", "maps", "tc"]
 exclude = ["ebpf", "ebpf-progs", "ext"]

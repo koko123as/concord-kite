@@ -1,0 +1,43 @@
+//! core-ebpf-tc: the user-space TC runtime of kite-ebpf (B1b).
+//!
+//! Ported from reF1nd/sing-ebpf @ c897f17c110c (`internal/core/tc.go`, `tc_netlink.go`,
+//! `runtime/tc_dataplane.go`) and the sing-box `protocol/ebpf` glue (`tc_maintenance.go`,
+//! `interface_retry.go`, `inbound_policy.go`) that NetProxy-Magisk ships: NetProxy itself only
+//! writes the listener options (`src/defaults/inbound/*.json`: `tc_priority: 1`, local and shared
+//! `data_plane: socket_assign`) and runs sing-box's TC runtime, so the behaviour here is that
+//! runtime's, re-expressed in Rust rather than translated line by line.
+//!
+//! - [`config`]: `prepareTC`'s validation, the LPM gate before the first LPM write and the
+//!   initial `tc_control` value.
+//! - [`control`]: the `tc_control` / `tc_bypass_marks` state with per-operation rollback and the
+//!   rebuild-required invalidation (`TCBackend.{Enable, Disable, Set*, invalidateLocked}`).
+//! - [`policy`]: destination CIDR policy updates and the dynamic control flags of a runtime policy
+//!   update, each behind `kernel_compat::check_lpm_trie_policy_compatibility`.
+//! - [`attach`]: clsact filter attach / detach per interface role with rollback
+//!   (`updateTCInterfaceAttachmentWithOps`); [`netlink`] is the rtnetlink implementation.
+//! - [`janitor`]: the assignment janitor (`tc_maintenance.go`).
+//! - [`monitor`]: the interface-monitor loop wiring and the bypass rule-set retry bridge.
+//! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
+//! - [`sys`]: the `tc_control` map writer over raw bpf(2).
+
+pub mod attach;
+pub mod config;
+pub mod control;
+pub mod error;
+pub mod flow;
+pub mod janitor;
+pub mod monitor;
+pub mod netlink;
+pub mod policy;
+pub mod sys;
+
+pub use error::{TcError, TcErrorKind};
+
+/// The LPM gate a writer calls before putting `entries` keys into an LPM trie map, injected so
+/// the decisions are testable; production passes [`process_lpm_check`].
+pub type LpmCheck<'a> = &'a dyn Fn(&str, usize) -> Result<(), String>;
+
+/// kernel_compat.go::checkLPMTriePolicyCompatibility, the process-wide instance.
+pub fn process_lpm_check(scope: &str, entries: usize) -> Result<(), String> {
+    core_ebpf_probe::kernel_compat::check_lpm_trie_policy_compatibility(scope, entries)
+}

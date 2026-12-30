@@ -1,0 +1,22 @@
+[package]
+name = "core-ebpf-tc"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "kite-ebpf TC runtime: tc_control state and its rollback, destination policy updates behind the LPM gate, clsact filter attach/detach, the assignment janitor and the interface-monitor hooks (sing-ebpf internal/core/tc*.go, runtime/tc_*.go)"
+publish = false
+
+[lib]
+name = "core_ebpf_tc"
+
+# No build script and no eBPF object: `cargo test -p core-ebpf-tc` needs no nightly / bpf-linker.
+# Kernel effects (map writes, rtnetlink) sit behind traits; the system implementations are in
+# `sys` and `netlink`, the decisions and their rollback are pure and tested here. Nothing here
+# depends on the concord core: the FlowHandler glue is ext's (see `flow`).
+[dependencies]
+core-ebpf-abi = { path = "../abi" }
+core-ebpf-config = { path = "../config" }
+core-ebpf-maps = { path = "../maps" }
+core-ebpf-probe = { path = "../probe" }
+core-ebpf-runtime-core = { path = "../runtime-core" }
+libc = "0.2"

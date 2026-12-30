@@ -137,6 +137,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ebpf-tc"
+version = "0.1.0"
+dependencies = [
+ "core-ebpf-abi",
+ "core-ebpf-config",
+ "core-ebpf-maps",
+ "core-ebpf-probe",
+ "core-ebpf-runtime-core",
+ "libc",
+]
+
+[[package]]
 name = "core-ebpf-tools"
 version = "0.1.0"
 dependencies = [

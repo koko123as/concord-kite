@@ -231,6 +231,11 @@ jobs:
           --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
           -- --ignored --test-threads=1
 
+      # core-ebpf-tc (TC runtime: control rollback, LPM-gated policy updates, clsact attach plan,
+      # janitor, interface-monitor hooks): pure decisions behind traits, unprivileged
+      - name: TC runtime tests (unprivileged)
+        run: cargo +stable test --release -j1 -p core-ebpf-tc
+
       # core-ebpf-maps (raw map ops, batch, scan) and core-ebpf-probe (netlink RTM_GETROUTE in a
       # throwaway netns): unprivileged, then the #[ignore] privileged ones under sudo
       - name: Maps and probe tests (unprivileged, then privileged sudo)
