@@ -17,6 +17,7 @@
 //! wakes the loop is [`crate::rtnl_monitor`]; ext's `interfaces.rs` joins them to the inbound.
 
 use core_ebpf_config::ruleset_retry::{reconcile_policy, PolicyOutcome, ReconcileStep, RuleSetRetryState};
+use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::retry::{
     run_tc_interface_update_loop_with_policy, ComponentOutcome, LoopHooks, LoopSource, RetryTimer, TcUpdateOutcome,
 };
@@ -51,6 +52,9 @@ pub trait TcInterfaceUpdater {
     }
     /// Called with the armed retry deadline, or None when disarmed (diagnostics).
     fn schedule_changed(&mut self, _deadline: Option<std::time::Instant>) {}
+    /// interface_retry.go:150-160 `recordTCUpdateOutcome`: every update round's outcome, and every
+    /// policy round's as {Unknown, Unknown, policy} (diagnostics, I3).
+    fn record_outcome(&mut self, _outcome: TcUpdateOutcome) {}
 }
 
 /// The bypass rule-set state of both scopes and the step that applies a recompiled policy.
@@ -100,12 +104,19 @@ pub fn run_tc_interface_monitor_with_updater(
     let mut update = || {
         let mut c = cells.borrow_mut();
         let (updater, b) = &mut *c;
-        updater.update_with_rule_set(&mut || component_outcome(b.rule_set.reconcile(true, b.warnings)))
+        let outcome = updater.update_with_rule_set(&mut || component_outcome(b.rule_set.reconcile(true, b.warnings)));
+        updater.record_outcome(outcome);
+        outcome
     };
     let mut policy = || {
         let mut c = cells.borrow_mut();
-        let b = &mut c.1;
-        component_outcome(b.rule_set.reconcile(false, b.warnings))
+        let (updater, b) = &mut *c;
+        let outcome = component_outcome(b.rule_set.reconcile(false, b.warnings));
+        updater.record_outcome(TcUpdateOutcome {
+            bypass_rule_set: outcome,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        });
+        outcome
     };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
     run_tc_interface_update_loop_with_policy(
@@ -118,6 +129,29 @@ pub fn run_tc_interface_monitor_with_updater(
             on_schedule_change: Some(&mut schedule),
         },
     );
+}
+
+/// inbound_policy.go:746, :817, :935 `i.policyWarnings.warn(...)`: every policy WARN line (compile,
+/// update, revert) goes through the inbound's one `warningLimiter` (warning_limiter.go:12,104-113),
+/// so a rule set that keeps failing logs at most one line per 10 s, the next one carrying the
+/// suppressed count (review P2).
+pub fn policy_warning(limiter: &WarningLimiter, line: &str, log: impl FnOnce(String)) {
+    limiter.warn(line, log);
+}
+
+/// [`run_tc_interface_monitor_with_updater`] with every WARN line of the rule-set half through
+/// `limiter` (inbound.go:106 `policyWarnings`): one limiter for the compile / update / revert lines,
+/// kept across the loop's rounds; `log` receives the lines it lets through.
+pub fn run_tc_interface_monitor_with_policy_warnings(
+    source: &mut dyn LoopSource,
+    timer: &mut dyn RetryTimer,
+    updater: &mut dyn TcInterfaceUpdater,
+    rule_set: &mut dyn UpdaterRuleSet,
+    limiter: &WarningLimiter,
+    log: &mut dyn FnMut(String),
+) {
+    let mut warn = |line: String| policy_warning(limiter, &line, &mut *log);
+    run_tc_interface_monitor_with_updater(source, timer, updater, rule_set, &mut warn);
 }
 
 /// startTCInterfaceMonitor's loop: runs until `source` is cancelled.
@@ -133,13 +167,24 @@ pub fn run_tc_interface_monitor(
     let mut update = || {
         let mut c = cells.borrow_mut();
         let (updater, rule_set) = &mut *c;
-        match rule_set.as_mut() {
+        let outcome = match rule_set.as_mut() {
             Some(rs) => updater.update_with_rule_set(&mut || rs.retry_if_needed()),
             None => updater.update(),
-        }
+        };
+        updater.record_outcome(outcome);
+        outcome
     };
     let has_rule_set = cells.borrow().1.is_some();
-    let mut policy = || cells.borrow_mut().1.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
+    let mut policy = || {
+        let mut c = cells.borrow_mut();
+        let (updater, rule_set) = &mut *c;
+        let outcome = rule_set.as_mut().map_or(ComponentOutcome::Settled, |rs| rs.reconcile());
+        updater.record_outcome(TcUpdateOutcome {
+            bypass_rule_set: outcome,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        });
+        outcome
+    };
     let mut schedule = |d| cells.borrow_mut().0.schedule_changed(d);
     run_tc_interface_update_loop_with_policy(
         source,
@@ -192,8 +237,12 @@ mod tests {
     struct Updater {
         updates: u32,
         healthy: bool,
+        outcomes: Vec<TcUpdateOutcome>,
     }
     impl TcInterfaceUpdater for Updater {
+        fn record_outcome(&mut self, outcome: TcUpdateOutcome) {
+            self.outcomes.push(outcome);
+        }
         fn update(&mut self) -> TcUpdateOutcome {
             self.updates += 1;
             TcUpdateOutcome::all(ComponentOutcome::Settled)
@@ -272,6 +321,13 @@ mod tests {
         run_tc_interface_monitor_with_updater(&mut src, &mut timer, &mut updater, &mut rs, &mut |_| warned += 1);
         assert_eq!(rs.0, vec![false, true]);
         assert_eq!(warned, 2);
+        // interface_retry.go:150-160: the policy round records {Unknown, Unknown, policy}, the
+        // update round its own outcome (I3)
+        let policy_round = TcUpdateOutcome {
+            bypass_rule_set: ComponentOutcome::Recoverable,
+            ..TcUpdateOutcome::all(ComponentOutcome::Unknown)
+        };
+        assert_eq!(updater.outcomes, vec![policy_round, TcUpdateOutcome::all(ComponentOutcome::Settled)]);
         assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
     }
 
@@ -303,6 +359,70 @@ mod tests {
         assert_eq!(updater.0, vec!["sweep", "interfaces"]);
         // the rule set's Recoverable armed the retry
         assert_eq!(timer.0.first(), Some(&Some(Duration::from_secs(2))));
+    }
+
+    // warning_limiter.go:12 (10 s) and :104-113 through inbound_policy.go:746/:817/:935: the three
+    // kinds share one limiter; repeats inside the interval are dropped and counted (review P2).
+    // Moved from ext/src/interfaces.rs (review T1).
+    #[test]
+    fn policy_warnings_share_one_ten_second_limiter() {
+        let limiter = WarningLimiter::default();
+        let mut logged = Vec::new();
+        policy_warning(&limiter, "compile eBPF dynamic policy: boom", |l| logged.push(l));
+        policy_warning(&limiter, "update eBPF policy: boom", |l| logged.push(l));
+        policy_warning(&limiter, "revert eBPF policy on TC: boom", |l| logged.push(l));
+        assert_eq!(logged, vec!["compile eBPF dynamic policy: boom".to_string()]);
+        // diagnostics keep the latest line even when it was suppressed (warning_limiter.go:56-61)
+        assert_eq!(limiter.last().0, "revert eBPF policy on TC: boom");
+    }
+
+    // inbound.go:106: `policyWarnings` belongs to the inbound, not to one reconcile, so the limiter
+    // the loop is given holds across rounds: a policy wake's compile line, then the timer round's
+    // update and revert lines, log once (review P2, T1).
+    #[test]
+    fn loop_policy_warnings_share_the_limiter_across_rounds() {
+        struct Rs(u32);
+        impl UpdaterRuleSet for Rs {
+            fn reconcile(&mut self, is_retry: bool, warnings: &mut dyn FnMut(String)) -> PolicyOutcome {
+                self.0 += 1;
+                if is_retry {
+                    warnings("update eBPF policy: boom".into());
+                    warnings("revert eBPF policy on TC: boom".into());
+                    PolicyOutcome::Settled
+                } else {
+                    warnings("compile eBPF dynamic policy: boom".into());
+                    PolicyOutcome::Recoverable
+                }
+            }
+        }
+        let limiter = WarningLimiter::default();
+        let mut rs = Rs(0);
+        let mut updater = Updater::default();
+        let mut timer = Timer::default();
+        let mut logged = Vec::new();
+        let mut src = Script(vec![Wake::Policy, Wake::Timer, Wake::Policy], Instant::now());
+        run_tc_interface_monitor_with_policy_warnings(
+            &mut src,
+            &mut timer,
+            &mut updater,
+            &mut rs,
+            &limiter,
+            &mut |l| logged.push(l),
+        );
+        assert_eq!(rs.0, 3);
+        assert_eq!(logged, vec!["compile eBPF dynamic policy: boom".to_string()]);
+        assert_eq!(limiter.last().0, "compile eBPF dynamic policy: boom");
+        // a second loop over the same limiter (the loop thread keeps one) stays inside the window
+        let mut src = Script(vec![Wake::Policy], Instant::now());
+        run_tc_interface_monitor_with_policy_warnings(
+            &mut src,
+            &mut timer,
+            &mut updater,
+            &mut rs,
+            &limiter,
+            &mut |l| logged.push(l),
+        );
+        assert_eq!(logged.len(), 1);
     }
 
     #[test]

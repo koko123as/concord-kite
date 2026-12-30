@@ -10,6 +10,7 @@ use core_ebpf_config::kernel_probe::{ProbeError, ProbeLink};
 use core_ebpf_config::Prefix;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
@@ -270,23 +271,84 @@ pub fn parse_link(payload: &[u8]) -> Option<(i32, ProbeLink)> {
     Some((index, ProbeLink { up: flags & IFF_UP != 0, encap_type: encap_type(ifi_type), hardware_addr_len }))
 }
 
-/// netlink `LinkByName`: ENODEV is vishvananda's "Link not found".
-pub fn link_by_name(name: &str) -> Result<(i32, ProbeLink), NlError> {
-    let fixed = [0u8; IFINFOMSG_LEN];
-    let mut ifname = name.as_bytes().to_vec();
-    ifname.push(0);
-    let messages = request_messages(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[(IFLA_IFNAME, &ifname)]).map_err(|e| {
-        if e.errno == Some(libc::ENODEV) {
-            NlError { errno: e.errno, message: "Link not found".into() }
-        } else {
-            e
+/// sagernet/netlink@b006b90 `Handle.lookupByDump` of the package handle `netlink.LinkByName`
+/// uses: set for good once a kernel answered a by-name query with EINVAL (link_linux.go:1674-1679).
+static LOOKUP_BY_DUMP: AtomicBool = AtomicBool::new(false);
+
+/// Whether one RTM_NEWLINK payload is the link called `name`, as `linkByNameDump` compares
+/// `link.Attrs().Name == name` (sagernet/netlink@b006b90 link_linux.go:1621-1633): the name is
+/// IFLA_IFNAME with its last byte cut (`LinkDeserialize` :1955-1956); alternative names and
+/// aliases are not looked at.
+pub fn link_named(payload: &[u8], name: &str) -> bool {
+    if payload.len() < IFINFOMSG_LEN {
+        return false;
+    }
+    // Go keeps the last IFLA_IFNAME it sees (the attribute loop overwrites base.Name).
+    // (推断: an empty IFLA_IFNAME makes Go panic on Value[:-1]; here it is just not a match.)
+    attributes(payload, IFINFOMSG_LEN)
+        .iter()
+        .filter(|(t, _)| *t == IFLA_IFNAME)
+        .last()
+        .is_some_and(|(_, d)| !d.is_empty() && d[..d.len() - 1] == *name.as_bytes())
+}
+
+/// netlink `LinkByName` (sagernet/netlink@b006b90 link_linux.go:1655-1680) with the kernel calls
+/// injected: an IFLA_IFNAME query (`get`, whatever the name's length) whose ENODEV, or empty
+/// answer, is "Link not found" (`execGetLink` :1735-1748); on EINVAL (a kernel without by-name
+/// lookup) `by_dump` is set for good and the link is looked up in a dump of every link (`dump`,
+/// `linkByNameDump` :1621-1633), where a missing name is `LinkNotFoundError` "Link <name> not
+/// found" — here with ENODEV, the errno callers classify as "no such link" (sing-ebpf
+/// runtime/tc_netlink.go:301-307 `tcLinkNotFound`, X1). A dump interrupted by a change is not told
+/// apart (Go returns its links with ErrDumpInterrupted). (推断: the request stays without
+/// NLM_F_ACK / IFLA_EXT_MASK, which change neither the answer nor the error.)
+pub fn link_by_name_with(
+    name: &str,
+    by_dump: &AtomicBool,
+    get: impl FnOnce() -> Result<Vec<NlMessage>, NlError>,
+    dump: impl FnOnce() -> Result<Vec<NlMessage>, NlError>,
+) -> Result<(i32, ProbeLink), NlError> {
+    let link_by_name_dump = |dump: &dyn Fn() -> Result<Vec<NlMessage>, NlError>| {
+        dump()?
+            .iter()
+            .filter(|(t, p)| *t == RTM_NEWLINK && link_named(p, name))
+            .find_map(|(_, p)| parse_link(p))
+            .ok_or_else(|| NlError { errno: Some(libc::ENODEV), message: format!("Link {name} not found") })
+    };
+    let dump = std::cell::Cell::new(Some(dump));
+    let run_dump = || (dump.take().expect("one dump per lookup"))();
+    if by_dump.load(Ordering::Relaxed) {
+        return link_by_name_dump(&run_dump);
+    }
+    let messages = match get() {
+        Ok(m) => m,
+        Err(e) if e.errno == Some(libc::EINVAL) => {
+            // older kernels don't support looking up via IFLA_IFNAME
+            by_dump.store(true, Ordering::Relaxed);
+            return link_by_name_dump(&run_dump);
         }
-    })?;
+        Err(e) if e.errno == Some(libc::ENODEV) => {
+            return Err(NlError { errno: e.errno, message: "Link not found".into() })
+        }
+        Err(e) => return Err(e),
+    };
     messages
         .iter()
         .filter(|(t, _)| *t == RTM_NEWLINK)
         .find_map(|(_, p)| parse_link(p))
         .ok_or(NlError { errno: Some(libc::ENODEV), message: "Link not found".into() })
+}
+
+/// netlink `LinkByName`: ENODEV is vishvananda's "Link not found"; EINVAL falls back to a dump.
+pub fn link_by_name(name: &str) -> Result<(i32, ProbeLink), NlError> {
+    let fixed = [0u8; IFINFOMSG_LEN];
+    let mut ifname = name.as_bytes().to_vec();
+    ifname.push(0);
+    link_by_name_with(
+        name,
+        &LOOKUP_BY_DUMP,
+        || request_messages(RTM_GETLINK, NLM_F_REQUEST, &fixed, &[(IFLA_IFNAME, &ifname)]),
+        || request_messages(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &fixed, &[]),
+    )
 }
 
 /// The qdisc kinds of one RTM_NEWQDISC payload attached to `index`.
@@ -432,6 +494,82 @@ mod tests {
         v.extend_from_slice(payload);
         v.resize(align4(v.len()), 0);
         v
+    }
+
+    fn named_link(index: i32, name: &str) -> NlMessage {
+        let mut p = vec![0u8; IFINFOMSG_LEN];
+        p[4..8].copy_from_slice(&index.to_ne_bytes());
+        p.extend(attr(IFLA_IFNAME, format!("{name}\0").as_bytes()));
+        (RTM_NEWLINK, p)
+    }
+
+    /// IFLA_PROP_LIST (52) holding one IFLA_ALT_IFNAME (53), as a kernel with altnames sends it.
+    fn with_altname((t, mut p): NlMessage, alt: &str) -> NlMessage {
+        p.extend(attr(52 | 0x8000, &attr(53, format!("{alt}\0").as_bytes())));
+        (t, p)
+    }
+
+    /// X1: sagernet/netlink@b006b90 link_linux.go:1674-1679 / 1621-1633 — EINVAL switches to a
+    /// dump for good; the dump matches IFLA_IFNAME only (an altname is not found); a name missing
+    /// from the dump is LinkNotFoundError "Link <name> not found" (ENODEV here); a failed dump is
+    /// its own error.
+    #[test]
+    fn link_by_name_dump_fallback() {
+        let by_dump = AtomicBool::new(false);
+        let links =
+            || Ok(vec![named_link(2, "wlan0"), with_altname(named_link(7, "rmnet_data0"), "rmnet-long-alias-0")]);
+        let einval = || Err(NlError::errno(libc::EINVAL));
+        assert_eq!(link_by_name_with("rmnet_data0", &by_dump, einval, links).unwrap().0, 7);
+        assert!(by_dump.load(Ordering::Relaxed), "EINVAL switches to the dump for good");
+        let never = || -> Result<Vec<NlMessage>, NlError> { panic!("no by-name query after the switch") };
+        assert_eq!(link_by_name_with("wlan0", &by_dump, never, links).unwrap().0, 2);
+        let e = link_by_name_with("rmnet-long-alias-0", &by_dump, never, links).unwrap_err();
+        assert_eq!(
+            e,
+            NlError { errno: Some(libc::ENODEV), message: "Link rmnet-long-alias-0 not found".into() },
+            "linkByNameDump compares Attrs().Name only (link_linux.go:1627-1630)"
+        );
+        let e = link_by_name_with("eth9", &by_dump, never, links).unwrap_err();
+        assert_eq!(e, NlError { errno: Some(libc::ENODEV), message: "Link eth9 not found".into() });
+        let e = link_by_name_with("eth9", &by_dump, never, || Err(NlError::errno(libc::EPERM))).unwrap_err();
+        assert_eq!(e.errno, Some(libc::EPERM), "a failed dump is its own error (link_linux.go:1622-1625)");
+    }
+
+    /// X1: the dump compares `Attrs().Name`, IFLA_IFNAME minus its last byte (link_linux.go:1955-1956).
+    #[test]
+    fn link_named_uses_ifname_minus_last_byte() {
+        let (_, p) = named_link(2, "wlan0");
+        assert!(link_named(&p, "wlan0"));
+        assert!(!link_named(&p, "wlan"));
+        let (_, p) = with_altname(named_link(7, "rmnet_data0"), "alias0");
+        assert!(!link_named(&p, "alias0"), "altnames are not matched");
+        let mut p = vec![0u8; IFINFOMSG_LEN];
+        p.extend(attr(IFLA_IFNAME, b"wlan0"));
+        assert!(link_named(&p, "wlan"), "the last byte is cut whatever it is");
+        assert!(!link_named(&p[..IFINFOMSG_LEN - 1], "wlan"));
+    }
+
+    /// X1: link_linux.go:1655-1680 — one IFLA_IFNAME query whatever the name's length (no
+    /// IFLA_ALT_IFNAME query); ENODEV is "Link not found" (:1739-1740); other errors pass through
+    /// and do not switch to the dump.
+    #[test]
+    fn link_by_name_query() {
+        let by_dump = AtomicBool::new(false);
+        let no_dump = || -> Result<Vec<NlMessage>, NlError> { panic!("no dump without EINVAL") };
+        let got = link_by_name_with("wlan0", &by_dump, || Ok(vec![named_link(2, "wlan0")]), no_dump);
+        assert_eq!(got.unwrap().0, 2);
+        // a name longer than IFNAMSIZ-1 is still an IFLA_IFNAME query; the kernel's answer decides
+        let got = link_by_name_with("a-sixteen-bytes!", &by_dump, || Err(NlError::errno(libc::ENODEV)), no_dump);
+        assert_eq!(got.unwrap_err(), NlError { errno: Some(libc::ENODEV), message: "Link not found".into() });
+        let e = link_by_name_with("eth9", &by_dump, || Ok(vec![]), no_dump).unwrap_err();
+        assert_eq!(
+            e,
+            NlError { errno: Some(libc::ENODEV), message: "Link not found".into() },
+            "len(msgs) == 0 (:1747-1748)"
+        );
+        let e = link_by_name_with("eth9", &by_dump, || Err(NlError::errno(libc::EPERM)), no_dump).unwrap_err();
+        assert_eq!(e.errno, Some(libc::EPERM));
+        assert!(!by_dump.load(Ordering::Relaxed));
     }
 
     #[test]

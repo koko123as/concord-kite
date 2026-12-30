@@ -256,6 +256,11 @@ jobs:
       - name: UDP NAT service tests
         run: cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1
 
+      # core-ebpf-config: listener config parsing, policy updater, NetProxy decision tests
+      # (a path dependency of the root package, so the root `cargo test` does not run its tests)
+      - name: Config tests
+        run: cargo +stable test --release -j1 -p core-ebpf-config
+
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object

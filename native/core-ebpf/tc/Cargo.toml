@@ -23,6 +23,7 @@ libc = "0.2"
 
 [dev-dependencies]
 # differential test against the Go reference (src/policy_update_goref.rs; skipped unless
-# CK_GOREF_BIN is set)
+# CK_GOREF_BIN is set) and property tests of the netlink filter against a transcription of the
+# Go parsers (N1-N3)
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"

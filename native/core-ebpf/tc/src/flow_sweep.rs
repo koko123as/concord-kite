@@ -2,7 +2,7 @@
 //! bounded cleanup pass over the assignment map, then the return routes.
 //!
 //! Decision: the return-route half (`tc_return.go:251 sweepReturnRoutesLocked`, from line 258 on)
-//! is behind [`ReturnRouteSweep`] until `tc_return.go` is ported; the part of it that does not need
+//! is behind [`ReturnRouteSweep`], implemented by [`super::TcReturnStore`] (`tc_return.rs`); the part of it that does not need
 //! the return store — `FailureMap = "sb_tc_return"` and the missing-map branch (tc_return.go:252-257)
 //! — is here, with `None` for the map. Reference: tc_return.go:251-257, tc_assignment.go:518-527.
 //! Reason: the return store (references, release queue, fragments) is its own block of b.1; the
@@ -19,7 +19,7 @@ use core_ebpf_abi::tc::{TcAssignKey, TcAssignValue};
 use core_ebpf_config::maintenance::MapUsage;
 use core_ebpf_maps::{BatchCursor, Errno, MapScanScratch, ScanSource, ERR_BACKEND_CLOSED};
 
-use super::{AssignmentSweepEntry, ElemMap, TcAssignmentStore};
+use super::{AssignmentSweepEntry, ElemMap, ReturnError, TcAssignmentStore, TcReturnHandle};
 use crate::assignment::assignment_reclaimable;
 use crate::sweep_result::{TcFlowSweepResult, FAILURE_CLOSED, FAILURE_SCAN};
 
@@ -56,6 +56,24 @@ pub trait ReturnRouteSweep: Send + Sync {
         budget: u32,
         result: &mut TcFlowSweepResult,
     ) -> Result<(), Errno>;
+
+    /// tc_return.go:105-123: the body of `AcquireReturnRoute` under `b.access` once the store is
+    /// known open. The default (a store with no return routes to pin, as the tests' fakes) is
+    /// EBADF, Go's answer without a `tc_return` map.
+    fn acquire_return_route(&self, _key: TcAssignKey, _network_generation: u32) -> Result<TcReturnHandle, ReturnError> {
+        Err(ReturnError::Closed)
+    }
+
+    /// tc_return.go:136-177: the body of `AcquireReplyRoute` under `b.access` once the store is
+    /// known open; the default as [`Self::acquire_return_route`].
+    fn acquire_reply_route(
+        &self,
+        _original: &TcReturnHandle,
+        _source: std::net::SocketAddr,
+        _network_generation: u32,
+    ) -> Result<TcReturnHandle, ReturnError> {
+        Err(ReturnError::Closed)
+    }
 }
 
 /// What the sweep lock guards (tc_assignment.go:140-143): the scan cursor, the candidate buffer
