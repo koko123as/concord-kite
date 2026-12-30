@@ -30,10 +30,12 @@ use core_ebpf_runtime_core::start::{
 use core_ebpf_selfbypass::process_tracker::{
     Decision as TrackerDecision, ProcessTracker, ProcessTrackerConfig, UidDecision as TrackerUidDecision,
 };
+use core_ebpf_tc::rtnl_monitor::DefaultInterfaceMonitor;
 
 use crate::android::{android_users, PackagesList};
 use crate::interfaces::{
-    InboundWorkers, Interfaces, PolicyRuleSet, SharedInterfaces, TcInterfaceMonitor, WorkersResource,
+    default_lookup, monitor_log, InboundWorkers, Interfaces, PolicyRuleSet, SharedInterfaces, TcInterfaceMonitor,
+    WorkersResource,
 };
 use crate::socket_hook::Tracker;
 
@@ -60,6 +62,10 @@ pub struct StartState {
     /// The janitor and the interface monitor (`stopInboundWorkers`), closed before every hook.
     pub workers: Arc<Mutex<InboundWorkers>>,
     workers_registered: bool,
+    /// The default-interface monitor `currentDefaultInterfaceName` reads (sing-box reads the core's
+    /// `networkManager.InterfaceMonitor()`, which concord does not have): created on first use and
+    /// kept for the listener's life, so a failed check keeps the last default (review O3).
+    default_interface: Option<Arc<DefaultInterfaceMonitor>>,
 }
 
 impl StartState {
@@ -435,13 +441,16 @@ impl EbpfExecutor<'_> {
     }
 }
 
-/// interface_events.go::currentDefaultInterfaceName: empty without a default route; a failed
-/// lookup is logged and treated the same (the probe then skips the local interface checks).
-pub fn current_default_interface_name() -> String {
-    core_ebpf_probe::default_iface::default_interface_name().unwrap_or_else(|e| {
-        tracing::debug!("eBPF default interface lookup: {}", e.message);
-        String::new()
-    })
+impl StartState {
+    /// interface_events.go:274-280 `currentDefaultInterfaceName`: the held default of the
+    /// listener's monitor (core_ebpf_tc::rtnl_monitor::current_default_interface_name); empty
+    /// without a default route or for a delivery pair's host end.
+    pub fn current_default_interface_name(&mut self) -> String {
+        let monitor = self
+            .default_interface
+            .get_or_insert_with(|| DefaultInterfaceMonitor::new(Arc::new(default_lookup), monitor_log()));
+        core_ebpf_tc::rtnl_monitor::current_default_interface_name(monitor)
+    }
 }
 
 impl StartExecutor for EbpfExecutor<'_> {
@@ -473,7 +482,7 @@ impl StartExecutor for EbpfExecutor<'_> {
             // expose no interface monitor, so this is the listener's own lookup (sing-box's owned
             // monitor path, core_ebpf_probe::default_iface); the monitor itself is B1b b.8.
             CheckKernelCapabilities => {
-                let local_interface = current_default_interface_name();
+                let local_interface = self.state.current_default_interface_name();
                 check_kernel_capabilities(cfg, &local_interface, probe_kernel)
             }
             StartProcessTracker => self.start_process_tracker(resources),

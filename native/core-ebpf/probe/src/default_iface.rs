@@ -338,25 +338,11 @@ pub fn system_default_interface(android: bool) -> Result<Option<(u32, String)>, 
     check_default_interface(android, &mut SystemRoutes)
 }
 
-/// The default interface's index: sing-tun's `checkUpdate` for Android or `checkDefaultRoute`.
-/// `Ok(None)` is `ErrNoRoute` (no default network right now). Superseded by
-/// [`check_default_interface`] (review O1-O3); kept until ext switches over.
-pub fn default_interface_index(android: bool) -> Result<Option<u32>, NlError> {
-    let routes = route_list()?;
-    if android {
-        let Some(table) = android_default_table(&rule_list()?) else { return Ok(None) };
-        Ok(android_default_link(&routes, table))
-    } else {
-        Ok(main_default_link(&routes))
-    }
-}
-
-/// The host's default interface name for the listener (`currentDefaultInterfaceName`): empty when
-/// there is no default route, the lookup failed, or it is a delivery pair's host end. Superseded
-/// by [`system_default_interface`] (review O1-O3); kept until ext switches over.
-pub fn default_interface_name() -> Result<String, NlError> {
-    let Some(index) = default_interface_index(is_android())? else { return Ok(String::new()) };
-    Ok(host_default_interface_name(&link_name(index)?).to_string())
+/// The host's default interface name from one check (`hostDefaultInterfaceName`): empty when
+/// there is no default route or it is a delivery pair's host end.
+pub fn default_interface_name() -> Result<String, String> {
+    let Some((_, name)) = system_default_interface(is_android())? else { return Ok(String::new()) };
+    Ok(host_default_interface_name(&name).to_string())
 }
 
 #[cfg(test)]
