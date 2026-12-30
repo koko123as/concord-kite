@@ -1,7 +1,8 @@
 # 旧基线移植 vs 钉住版：待对齐项（verify，2026-12-30）
 
 对照基线（用户定案 2026-12-30）：NetProxy go.sum 实际编进的 reF1nd/sing-box `v1.15.0-beta.6-reF1nd.1`（e04d310）、
-sing-ebpf `57b271b`、sing-tun `302c492`、sing `36ef201`、netlink `b006b90`。旧基线 sing-box `8fcc403`、
+sing-ebpf `57b271b`、sing-tun `6aa3075`（reF1nd）、sing `12cf03d`（reF1nd）、netlink `b006b90`（sing-tun/sing 按 sing-box go.mod 的
+replace；第六轮由 `302c492`/`36ef201` 切换，见文末「基线切换」）。旧基线 sing-box `8fcc403`、
 sing-ebpf `c897f17`、sing-tun `561a769` 只作参考。本文件登记本仓库按旧基线移植、而钉住版没有或不同的部分。
 行号均为钉住版行号，除非写明「旧」。udp-nat 的 D1–D4（表级 bindTCAssignment、ReadPacketContext、freelru Inserts、
 udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重复。
@@ -16,8 +17,9 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
   钉住版没有 `pre_match.go`；`action_policy.go`、`interface_retry.go`、`shared_rewrite.go`、`lifecycle_start.go`、
   `inbound.go` 有差异。钉住版 sing-box 不调用 sing-ebpf 的 `UpdatePolicy`（grep 确认），只调
   `Update{Local,Shared}DestinationDecisions` / `UpdateDestinationDecisions`。
-- 钉住版 sing-box go.mod 有 `replace sing-ebpf => reF1nd/sing-ebpf v0.1.0-beta.8`，但只在 sing-box 作主模块时生效；
-  NetProxy 编进的是 require 的 `57b271b`（PINS.txt，review 代理建）。
+- 钉住版 sing-box go.mod 有 `replace sing-ebpf => reF1nd/sing-ebpf v0.1.0-beta.8`；NetProxy 在 sing-box 目录里构建，replace 生效。
+  proxy.golang.org 的 `.info`：reF1nd/sing-ebpf `v0.1.0-beta.8` 与 require 的 CHIZI-0618/sing-ebpf 伪版本是同一提交
+  `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，两种读法结论相同（确认）。
 
 ## B1 运行时策略更新：编译策略整体替换 → 只更新 bypass 目的 CIDR（确认差异，最大项）
 
@@ -123,11 +125,36 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 
 ## B9 sing-tun 监视器（b1b 已登记两项，本文件只做索引）
 
-- `monitor_linux.go` Android 不加 RTNLGRP_TC：b1b `feat/b1b-ext-3@1f47547` 已改（待审）。
+- `monitor_linux.go` RTNLGRP_TC：1f47547（470cea7 合入）按 302c492 去掉；基线切换后按 6aa3075 :89-95 恢复（见文末）。
 - `monitor_shared.go` defaultInterfaceMonitor 无 closed 标志、`monitor_linux_default.go` 去掉 runInNetworkNamespace：b1b 已登记待审查定。
 - `tun_rules.go` 差异只是旧版新增的 Windows split routes（旧 :113-115,154-159,213-218，`runtime.GOOS == "windows"`），`BuildAndroidRules`/`userEnd` 未变，`config/src/android_uid.rs` 无需改（确认）。
 - 另有差异文件（未逐行核）：`monitor.go`、
   `redirect_route_*_android.go`；钉住版没有 `redirect_tethering_*_linux.go`、`redirect_route_{bypass,vpnservice}_linux.go`。
+
+## 基线切换：sing-tun 302c492 → 6aa3075、sing 36ef201 → 12cf03d（verify 第六轮，fix/baseline-6aa3075）
+
+依据：reF1nd/sing-box e04d310 go.mod:88、:92 的 replace（`reF1nd/sing v0.9.7-0.20261223121007-12cf03d6104f`、
+`reF1nd/sing-tun v0.9.7-0.20261226052615-6aa30750120b`），NetProxy 在该目录 go build，replace 生效。完整 SHA 与 h1 见仓库外
+Go 参照的 PINS.txt。302c492 是 6aa3075 的祖先（中间 11 个提交），36ef201 是 12cf03d 的祖先（中间 4 个提交）（确认）。
+
+- sing-tun 302c492..6aa3075 中本仓库移植过的文件只有 `monitor_linux.go` 变了：0fa7810 在 :89-95 加回 Android 的
+  `NETLINK_ADD_MEMBERSHIP RTNLGRP_TC`（失败 `logger.Debug("TC notifications unavailable: ", err)`）。
+  `monitor_shared.go`、`monitor_linux_default.go`、`monitor_android.go`、`packages.go`、`tun_rules.go` 无差异（确认，git diff）。
+  - 决定：按 6aa3075 恢复（`tc/src/rtnl_monitor.rs::join_tc_notifications`），测试 14b `android_subscription_joins_tc_group`、
+    14c `tc_membership_refusal_only_logs_debug`；替换 1f47547 的 `android_subscription_has_no_tc_group`。
+  - 6aa3075 的 `monitor_linux.go` 与旧 561a769 逐字相同，原注明 @561a769 的行号继续有效；`monitor_shared.go` 与 302c492
+    相同，447e3c4/579b101 的 close 行为（只注销回调、已排定检查照跑、失败照样每秒重排）与 6aa3075 一致，不改行为，只把
+    注释的版本号改为 @6aa3075。`monitor_linux_default.go` 行号 :48-52（561a769）→ :44-48，`checkDefaultRoute` → `checkUpdate`
+    （6aa3075/302c492 没有 runInNetworkNamespace）；`monitor.go:48` → :47。
+- sing 36ef201..12cf03d：只改 `common/bufio`、`common/network/gso.go`、`common/udpnat/service.go`、`common/udpnat2/conn.go`
+  （ReadPacket：缓冲区满返回 `io.ErrShortBuffer`，否则 `Write(packet.Bytes())`，零长度包不再当 EOF）。本仓库移植/引用的
+  `contrab/freelru/lru.go`、`common/buf/buffer.go`、`alloc.go` 无差异，udp-nat 里注明 @36ef201 的行号与常量（GO_PACKET_OVERHEAD
+  等）继续有效（确认）。本仓库没有移植 sing 的 udpnat/udpnat2。
+- udp-nat `UdpNatConn::read_packet`（移植 sing-box `protocol/ebpf/udp_nat.go`:614-626）：Go 版本身就是「缓冲区满 →
+  ErrShortBuffer，包照样出队释放；否则写入；零长度包返回 0 字节 + 目的地址」，与 sing 12cf03d 的 udpnat2 同形。Rust 返回自有
+  `Vec<u8>`，没有调用方缓冲区，「缓冲区满」在 Rust API 中不可表达；零长度部分已有 `test_udp_nat_read_packet_empty_datagram`
+  （udp_nat_test.go:699-749 的前后两段）。结论：行为一致，不改（推断：仓库内无按固定缓冲区读包的调用方，grep 确认无
+  `read_packet` 外部调用）。若 d.1 接线时引入定长缓冲区读，须按 udp_nat.go:620-621 返回 ShortBuffer 并出队该包。
 
 ## 复核方法（可复现）
 

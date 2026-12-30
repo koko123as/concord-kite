@@ -1,9 +1,10 @@
 //! The listener's own rtnetlink monitors (B1b b.8): link / address / route (and on Android rule)
 //! notifications, debounced, and the default interface they imply.
 //!
-//! sing-tun @561a769 `monitor_linux.go::{NewNetworkUpdateMonitor, Start, loopRead, isNetworkUpdate,
+//! sing-tun @6aa3075 (reF1nd, the version reF1nd/sing-box e04d310 ships; monitor_linux.go is
+//! identical to @561a769, monitor_shared.go to @302c492) `monitor_linux.go::{NewNetworkUpdateMonitor, Start, loopRead, isNetworkUpdate,
 //! loopUpdate, Close}` and `monitor_shared.go::{emit, defaultInterfaceMonitor.{Start,
-//! delayCheckUpdate, postCheckUpdate, Close}}`, `monitor_linux_default.go::checkDefaultRoute`
+//! delayCheckUpdate, postCheckUpdate, Close}}`, `monitor_linux_default.go::checkUpdate`
 //! (the lookup itself is `core-ebpf-probe::default_iface`, which also does Android's rule-table
 //! walk). concord's hooks give the default network only after `Engine::reset_network`
 //! (`InterfaceUpdated`, interface_events.go:31); these are sing-box's owned-monitor path
@@ -25,6 +26,8 @@ pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RTMGRP_IPV4_RULE: u32 = 0x80;
 pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
+/// monitor_linux.go:92 `unix.RTNLGRP_TC`
+pub const RTNLGRP_TC: i32 = 4;
 pub const RTNLGRP_IPV6_RULE: u32 = 19;
 /// monitor_linux.go:26 `netlinkReceiveBufferSize`
 pub const NETLINK_RECEIVE_BUFFER_SIZE: i32 = 1 << 20;
@@ -290,13 +293,22 @@ fn bind_groups(fd: &OwnedFd, groups: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// monitor_linux.go:73-88 (sing-tun @302c492): the groups are the whole subscription. The pinned
-/// sing-tun joins no RTNLGRP_TC membership on Android — that block (`NETLINK_ADD_MEMBERSHIP
-/// RTNLGRP_TC`, "TC notifications unavailable") exists only in @561a769 lines 89-95 and is not
-/// ported. Decision: NetProxy's go.sum pins 302c492 (module zip h1:nALA8ean…, sum.golang.org), so
-/// Rust joins exactly the bind groups.
+/// monitor_linux.go:73-88 (sing-tun @6aa3075): bind the network groups (Android adds the rule groups).
 fn subscribe(fd: &OwnedFd, android: bool) -> Result<(), i32> {
     bind_groups(fd, network_groups(android))
+}
+
+/// monitor_linux.go:89-95 (sing-tun @6aa3075, the version reF1nd/sing-box e04d310 go.mod replaces
+/// sing-tun with): on Android, after the groups are bound, also join RTNLGRP_TC. The membership is
+/// optional: a refusal is logged at Debug ("TC notifications unavailable: <err>") and Start goes on
+/// with the existing subscriptions. Off Android nothing is joined.
+fn join_tc_notifications(fd: &OwnedFd, android: bool, log: &MonitorLog) {
+    if !android {
+        return;
+    }
+    if let Err(e) = setsockopt_int(fd, libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, RTNLGRP_TC) {
+        log(MonitorLevel::Debug, &format!("TC notifications unavailable: {}", std::io::Error::from_raw_os_error(e)));
+    }
 }
 
 fn setsockopt_int(fd: &OwnedFd, level: i32, name: i32, value: i32) -> Result<(), i32> {
@@ -354,6 +366,7 @@ impl NetworkUpdateMonitor {
                 std::io::Error::from_raw_os_error(e)
             )));
         }
+        join_tc_notifications(&fd, self.android, &self.log);
         if setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, NETLINK_RECEIVE_BUFFER_SIZE).is_err() {
             let _ = setsockopt_int(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, NETLINK_RECEIVE_BUFFER_SIZE);
         }
@@ -490,7 +503,7 @@ fn update_loop(rx: mpsc::Receiver<()>, closed: Arc<AtomicBool>, min: Duration, e
 }
 
 /// The default interface as the monitor compares it: index and name. sing-tun's `InterfaceChanged`
-/// (monitor.go:48) also compares MTU, flags, hardware address and addresses; the TC loop only
+/// (monitor.go:47) also compares MTU, flags, hardware address and addresses; the TC loop only
 /// reads the name (`defaultInterfaceUpdated`), so a change of those alone emits nothing here
 /// (difference, recorded in the behaviour list).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,7 +532,7 @@ struct DefaultState {
     element: Option<CallbackId>,
 }
 
-/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @302c492): re-checks the default
+/// monitor_shared.go:38-53 `defaultInterfaceMonitor` (sing-tun @6aa3075): re-checks the default
 /// route one second after the last network update and calls back on a change.
 ///
 /// Decision (review, closing behaviour): as monitor_shared.go:38-110 there is no closed flag.
@@ -627,7 +640,7 @@ impl DefaultInterfaceMonitor {
         self.lock().check_at
     }
 
-    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkDefaultRoute`;
+    /// monitor_shared.go:81-103 `postCheckUpdate` + monitor_linux_default.go `checkUpdate`;
     /// runs after `close` too (no closed check upstream).
     pub fn post_check_update(&self) {
         let _check = self.check.lock().unwrap_or_else(|e| e.into_inner());
