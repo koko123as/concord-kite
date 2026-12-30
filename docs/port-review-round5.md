@@ -610,3 +610,32 @@ fmt 净（确认）。ext 改动只删 import / 参数 / 4 字段初始化，本
 跟进（非阻塞）：① ext executor.rs `RtPolicy {` 里残留注释「concord's pre-match is always empty」已无所指，下次改 executor.rs 时删；
 ② docs/ebpf-config.md 若仍描述预匹配（Q1），随 B3 文档更新改为「钉住版无 pre_match」。
 合入提示（integ）：与 b1b 的 ext executor.rs 改动可能文本冲突（netproxy 自报 :21、:110、:160-163、:211）。
+
+## 46. B2b：feat/b1b-ext-5@d5a9aaa（717a5dd + merge ext-4@f2e614a）— 放行
+
+f2e614a（ext-4 上 §41 之后的补充）只改 aya_load.rs D2 注释，补 close(2) 只可能 EBADF/EINTR 的论证（确认，§41 跟进②已办）；
+§41 跟进①（D1「Residual」改为不可达论证）尚未改，仍随下一提交（非阻塞）。
+717a5dd 对照 57b271b tc.go:460-479、policy_runtime.go:22-51、:77-137、:192-333、map.go:270-340、cilium syscalls.go:172-194、map.go:1434：
+| # | 钉住版 | Rust | 结论 |
+|---|---|---|---|
+| S1 | 17 个目标按 C 名，缺 map = nil（populate 里 nil 即跳过，:82、:95、:120） | `FdPolicyMaps::from_maps`，`None` | 一致（确认） |
+| S2/S4 | UID / MAC 值 1（u8）、flags 0、`updateMapBatch` 各自 batch support；MAC 键 8 字节（6+2 保留 0） | `update_map_batch` + 两个静态 `CommandSupport` | 一致（确认） |
+| S3 | 端口逐条 `Map.Update(Any)`，首错返回，cilium 包 `update: %w` | 同，`update: <cilium_map_error>` | 一致（确认） |
+| S5 | CIDR 键 `{u32 前缀长, 4/16 字节}` 按 `Addr().Is4()`，值 1，NOEXIST/ANY；EEXIST/ENOENT 分类 | `cidr_key` / `prefix_map_error`，capacity = 内核 max_entries | 一致（确认） |
+| S6 | 批命令错 `batch update: <wrapMapError>`；判不支持后逐条为裸 errno | `batch_update_error` 按 support 模式 | 一致（确认） |
+| S7 | wrapMapError：ENOENT/EEXIST/ENOTSUPP/E2BIG 文案 | `cilium_map_error` | 一致（确认，对 cilium 862b60f 原文） |
+偏离（推断，可接受）：① CIDR 逐条写（= updateCIDRMapEntries 逐条回退路径），Go 先试 BATCH——与已放行的 populate P6 同一登记；新建 map
+结果相同，只在内核中途报非 EEXIST 错误时错误文案多/少 `batch update:` 前缀（populate 前已按容量建 map，实际触发需 ENOMEM 类，推断罕见）。
+② 批命令「成功但计数不符」Go 返回裸 EIO，Rust 与批命令 EIO 同按 `batch update:` 文案——内核成功返回时 count 必等于请求数（推断不可达）。
+零 Go、无本机路径、fmt 净（确认）。测试：审查本地 touch 后 `cargo +stable test -j1 -p core-ebpf-tc`：lib 273 passed / 5 ignored，goref_prepare_tc 1、goref_rtnl 1；
+`sudo -E env KITE_EBPF_PRIV=1 <lib 测试程序> aya_load populate_sys --ignored --test-threads=1`：3 条 ok（含 s_kernel_populate_round_trip）（确认）。
+合入顺序：B2a（ext-4）之后。
+
+## 47. V7-B2a：test/verify-11-b2a@be9b65c（基于 feat/b1b-ext-4@49a2f2c，单提交）— 放行
+
+新增 `tc/tests/goref_aya_load.rs`（仅此文件，+213，确认）：72 组网格（容量 1/2/1023/1024/1025/4096/32768/65536 × local/shared × tcp/udp），
+Rust `AyaTcLoader` + `load_tc_resources` 与仓库外 57b271b 真 `prepareTC`（CKDIFF=aya）各自进内核加载，比对回读的 map 集（C 名、内核名、type、
+max_entries、flags）与程序内核名。无 CK_GOREF_BIN / KITE_EBPF_PRIV 时跳过（确认）。零 Go、无本机路径（确认）。
+测试：审查本地 touch 后编，`sudo -E env KITE_EBPF_PRIV=1 CK_GOREF_BIN=<驱动目录> CK_GOREF_REQUIRED=1 <goref_aya_load 程序>` 1 passed（72 组，12.4 s）（确认）。
+局限（推断）：Rust 侧对象是 `loader/tests/fixtures/tc.o`，其与当前 ebpf-progs 源码是否同步不在本差分内（verify「确认 ebpf-progs 构建」项）；
+空策略、无 self-bypass、仅 IPv4，D1 的 sockmap=false 路径由 §41 特权测试覆盖，不在网格内。
