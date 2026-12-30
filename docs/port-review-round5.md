@@ -80,3 +80,47 @@ netproxy 合 integrate 后把 worker 改用 `core_ebpf_tc::monitor::policy_warni
 - B9：sing-tun 302c492 与 561a769 的 tun_rules.go 差异只有 Windows split routes（旧 :113-115、:154-159、:213-218），确认。
 - B7：sing-ebpf 57b271b `internal/core/cgroup_maps.go`:80 `cgroup_bypass_port` = `max(localPortEntries,1)` + NO_PREALLOC、:109 `addForceMapOverrides`；
   `shared_network_backend.go`:272-274 MAC 表无 NO_PREALLOC（容量 `sharedSourceMACMapCapacity` :337-342 = max(n,1)）、`shared_bypass_port` = `max(n,1)`，确认。
+
+## 5. docs/maintenance-test-mapping@643dc75 — 放行（纯文档）
+- 铉住版 `maintenance_test.go`、`tc_maintenance.go` 与 8fcc403 逐字节相同（cmp 确认）；Test 起始行 31/71/87 与登记一致（确认）。
+- `tc/src/janitor.rs`:470 `released_return_routes_are_reclaimed_in_time`、:485 `return_release_schedules_earlier_than_normal_cooldown`、
+  :518 `released_routes_are_not_swept_before_their_release_interval` 存在（确认）；:87 那条随 d.8 仍未移植，登记属实。基于 9a93813，无 Go 文件。
+
+## 6. feat/b1b-ext-3：95c82ce、93edf67、825dcaf、54cdcbf — 放行；097fb60 — 退回（一处顺序）
+
+对照 sing-ebpf 57b271b `internal/core/{tc.go, policy_runtime.go, loader.go, map_occupancy.go, selection.go, tc_redirect.go,
+tc_netns.go, cgroup_netns.go, tc_assignment.go, internal/selection/model.go}`。本地 @097fb60：`core-ebpf-loader` lib 23/0、
+abi_tables 1/0/1 ignored、rewrite 11/0；`core-ebpf-abi` 8/0；`core-ebpf-tc` lib 215/0/2 ignored；rustfmt 通过；无 Go 文件（均确认）。ext 未编（需替身）。
+
+### 95c82ce mapOverrides（tc.go:296-354、500-508）
+| 项 | 结论 |
+|---|---|
+| 固定表名/类型/容量/标志 | 逐表一致（确认）；MAC 表无 NO_PREALLOC（tc.go:313-314），abi tables.rs 同改 |
+| 策略表 `max(uint32(len),1)` 各自独立 | 一致（确认）；`uint32` 回绕保留（2^32→0→1），T10 有测 |
+| sourceMACMapCapacity 0→1 否则 len（policy_runtime.go:335-340） | 一致（确认） |
+| force 表 `addForceMapOverrides`（:148-151）configured policy | 一致（确认）；cgroup 仍用 Dynamic 版，已登记随 B1c |
+| 元数据（setMapMetadata 只改已存在名；未设 = unknown/none，map_occupancy.go:129-137；self 表 selfBypassMapMetadata :123） | 一致（确认） |
+| 元数据取基集（tc.go:417 用 prepareTC 的 mapOverrides；loadTCResources :491-495 先复制再删） | 一致（确认） |
+| tc_self_sockets 在共享 self map 时容量 1（:332-336）、storage 只在 local+SelfBypassStorage（:341-348） | 一致（确认）；storage 的 BTF key/value 类型由对象自带声明保持（推断，见 rewrite） |
+
+### 93edf67 prepareTC 前置检查（tc.go:247-294、372-375）
+检查顺序与文案逐字一致：delivery peer 位 → 端口 → 地址族 → 协议 → 数据路径 → 路由标记默认 1<<29（:81）→ 容量默认 32768（:35）/上限 1<<20（cgroup_abi.go:31，文案 `: <n>`）
+→ 标记规范化 → 两条 local-only → LPM 门（确认）。初始 generation 只做 0→1（:372-375），不掩高位（确认）。
+**顺序差异（确认）**：铉住版在 local-only 检查之后、LPM 门之前调 `prepareTCNetnsFilter`（:280-284），Rust `prepare_tc` 把 LPM 门放在
+函数里、netns 留给加载步，两者都失败时 Go 报 netns 错、Rust 报 LPM 错。改法放在 097fb60 的退回项里（同一处）。
+
+### 825dcaf 加载决策（tc.go:526-595、selection.go:17-42、tc_redirect.go:22-48）
+程序选择（含 `_process`、delivery 四种后缀先匹配先赢、sk_lookup 条件、isolated_return 字面名）、可选 sk_lookup 单独加载失败只 reject、
+`selectTCResources` 降级顺序（storage → legacy TCP 并恢复 storage → 无 SOCKMAP 并恢复 storage；第三步三条 reject，udp_sk_lookup 不带错误）、
+redirect peer 探测/peer 段重试/状态（probe/fail → object_load/pass，失败 `redirect_peer_load_failed` 带错误、探测失败 `redirect_peer_unavailable`），
+均一致（确认）。Go 每次 loadTCResources 都重建 `shared_redirect` 状态并覆盖写入；Rust 每次调用返回新状态，接线时须每次覆盖（推断，b.2 复核）。
+错误文本的空白归一与 MaxFallbackAttempts 上限在 selection model（model.go:68-74, 90-93），接线时由记录方处理（推断）。
+
+### 54cdcbf StoreSweeper（tc.go:660-667、tc_assignment.go:531-543、tc_maintenance.go:130-145）
+`closed()` = runtime 为空（确认）；参数非法先于 closed 判断报 EINVAL（:535-537，测试覆盖），关闭后 EBADF「bad file descriptor」+ FAILURE_CLOSED（确认）。
+
+### 097fb60 prepareTCNetnsFilter / currentNetnsCookie（tc_netns.go:19-37、cgroup_netns.go:26-36）
+函数本身逐行一致（禁用→0 且不探测；探测失败 E.Cause 文案；监听 cookie 优先且不读；读失败文案；0 cookie 拒绝；IPv4 不支持时退 IPv6；
+socket 错误前缀 `create netns cookie socket: `、getsockopt 裸 errno），确认。
+**要改**：把 netns 一步接进 `prepare_tc` 的铉住版位置——`filter_netns` local-only 检查之后、LPM 门之前（tc.go:276-284 → 286-294），
+`PreparedTc` 带回 cookie；补单测「netns 失败与 LPM 拒绝同时出现时报 netns 错」，注 tc.go:280-294。
