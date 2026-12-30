@@ -38,6 +38,13 @@ const RTNH_LEN: usize = 8;
 
 /// sagernet/netlink @b006b90 `SocketTimeoutTv` (nl/nl_linux.go:40-41): the send and receive
 /// timeout `ExecuteIter` sets on each socket it opens (:517-522).
+///
+/// Intentional deviation (N5f, review §60): Go's socket is non-blocking and read through the
+/// netpoller (`getNetlinkSocket` :633-653 `SetNonblock`, `Receive` :779-800 `rawConn.Read` retrying
+/// EWOULDBLOCK), so SO_RCVTIMEO never fires there and a stalled reply waits forever. The port reads
+/// a blocking fd on a plain thread with no netpoller, so it keeps the 60 s timeout to fail with
+/// EAGAIN instead of hanging that thread for good. NetProxy has nothing of its own here (it runs
+/// sing-box's netlink as is).
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn align4(n: usize) -> usize {
@@ -137,7 +144,8 @@ pub fn attributes(payload: &[u8], fixed_len: usize) -> Vec<(u16, &[u8])> {
 
 /// A NETLINK_ROUTE socket as `ExecuteIter` opens one (nl/nl_linux.go:509-522): `getNetlinkSocket`,
 /// then `SetSendTimeout` and `SetReceiveTimeout` (SO_SNDTIMEO, SO_RCVTIMEO) to `timeout`; a failing
-/// setsockopt is the call's error. (Not bound: the kernel binds an unbound socket on its first send.)
+/// setsockopt is the call's error. Unlike Go's, the fd stays blocking, so the timeouts do apply
+/// (see [`SOCKET_TIMEOUT`]). (Not bound: the kernel binds an unbound socket on its first send.)
 pub(crate) fn route_socket(timeout: Duration) -> Result<OwnedFd, NlError> {
     // SAFETY: plain socket(2); the fd is owned below.
     let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
@@ -166,8 +174,9 @@ pub(crate) fn route_socket(timeout: Duration) -> Result<OwnedFd, NlError> {
 }
 
 /// One datagram and its sender's portid (`NetlinkSocket.Receive`'s `Recvfrom`, nl/nl_linux.go:790-801).
-/// EINTR is retried; once the receive timeout passes with nothing received the call fails with
-/// EAGAIN, "resource temporarily unavailable", as Go's does.
+/// EINTR is retried. Once [`SOCKET_TIMEOUT`] passes with nothing received the call fails with
+/// EAGAIN, "resource temporarily unavailable" (Go's Errno text). Go itself would keep waiting
+/// (netpoller, see [`SOCKET_TIMEOUT`]): an intentional deviation.
 fn receive(fd: &OwnedFd, buf: &mut [u8]) -> Result<(usize, u32), NlError> {
     loop {
         // SAFETY: from is a writable sockaddr_nl of the given length.
@@ -973,8 +982,9 @@ mod tests {
         }
     }
 
-    /// N5f: nl/nl_linux.go:543-546, :790-801 — a receive that outlasts the timeout fails the call
-    /// with the Recvfrom errno, EAGAIN "resource temporarily unavailable" (Go's text).
+    /// N5f, intentional deviation (see SOCKET_TIMEOUT): a receive that outlasts the timeout fails
+    /// the call with EAGAIN "resource temporarily unavailable" (Go's Errno text); Go's netpoller
+    /// read (nl/nl_linux.go:633-653, :779-800) would keep waiting.
     #[test]
     fn n5f_receive_times_out_with_eagain() {
         let fd = route_socket(Duration::from_millis(50)).unwrap();
