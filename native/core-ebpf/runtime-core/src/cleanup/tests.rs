@@ -75,7 +75,7 @@ fn join_errors_matches_sing_exceptions() {
 }
 
 // ---- sing 12cf03d common/exceptions/multi.go: E.Errors expands a multiError it is given ----
-// Expected texts are the Go reference's output (ck-goref-np/sing-errors, cases E1-E9).
+// Expected texts are the Go reference's output (ck-goref-np/sing-errors, cases E1-E15).
 
 fn multi(parts: &[&str]) -> SingError {
     join_errors(parts.iter().map(|p| Some(*p))).unwrap()
@@ -120,6 +120,42 @@ fn join_errors_single_part_is_not_multi() {
 fn join_errors_drops_nil_and_empty_joins() {
     let empty: Option<SingError> = join_errors::<_, String>([None, None]);
     assert_eq!(join_errors([None, empty, Some(multi(&["a", "b"]))]).unwrap(), "(a | b)");
+}
+
+// E10/E11/E13/E15 multi.go:40-47 with Go errors.Join (errors/join.go): it implements
+// `Unwrap() []error`, so E.Errors expands it; its own text is the members joined by "\n", nil
+// members dropped and nothing de-duplicated.
+#[test]
+fn join_errors_expands_a_go_errors_join() {
+    let j = SingError::go_join([Some("a"), None, Some("b")]).unwrap();
+    assert_eq!(j, "a\nb");
+    assert_eq!(join_errors([Some(j), Some("c".into())]).unwrap(), "(a | b | c)");
+    let nested = SingError::go_join([Some("a".into()), Some(multi(&["b", "c"]))]).unwrap();
+    assert_eq!(nested, "a\n(b | c)");
+    assert_eq!(join_errors([Some(nested), Some("d".into())]).unwrap(), "(a | b | c | d)");
+    let twice = SingError::go_join([Some("a"), Some("a")]).unwrap();
+    assert_eq!(twice, "a\na");
+    let one = join_errors([Some(twice)]).unwrap();
+    assert_eq!(one, "a");
+    assert!(!one.is_multi());
+    assert_eq!(SingError::go_join::<_, String>([None, None]), None);
+}
+
+// E12 error.go:36-41 / cause.go:16-27: E.Cause1's `Unwrap() []error` is [err, cause], so it is
+// expanded into both, unlike E.Cause.
+#[test]
+fn join_errors_expands_cause1() {
+    let c = SingError::cause1("a", multi(&["b", "c"]));
+    assert_eq!(c, "a: (b | c)");
+    assert_eq!(join_errors([Some(c), Some("d".into())]).unwrap(), "(a | b | c | d)");
+}
+
+// E14 cause.go:3-14: E.Cause of an errors.Join stays whole (one error, its text with the newline).
+#[test]
+fn join_errors_keeps_a_caused_go_join_whole() {
+    let j = SingError::go_join([Some("a"), Some("b")]).unwrap();
+    let caused = SingError::new(cause(j, "m"));
+    assert_eq!(join_errors([Some(caused), Some("c".into())]).unwrap(), "(m: a\nb | c)");
 }
 
 // E5 registry.go::Retry + lifecycle_retry.go::retryRetainedInbounds: an inbound whose Close
