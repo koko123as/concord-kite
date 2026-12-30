@@ -1032,3 +1032,44 @@ lifecycle_start.go:589-594、lifecycle_retry.go:30。
   Go 为 `unix.Errno.Error()`（`operation not supported`）；delivery 单测已把前者写进期望（`create netkit L2 pair: Operation not supported (os error 95)`）。
   生产路径 sys.rs:38/42 也在用。B2 落生产 DeliveryKernel/HookKernel 时应改用 probe `go_errno::go_errno_text` 并改单测期望，或登记偏差。
 结论：**§62.2、§62.4 两条关闭，通过**；ext-7 整支**暂不放行**，待下一轮审完 ①（delivery/hooks）后再定。
+
+## 71. B4 ext-7 第 2 部分：isolated delivery（9f7416d，tc/src/delivery.rs D1–D22，读 95ed522 树）— 逐条一致，一处小偏差登记，不阻塞
+
+对照 reF1nd/sing-ebpf 57b271b runtime/tc_delivery.go（del）、tc_delivery_host.go（host）、tc_isolated_delivery.go（iso）、tc_netkit_linux.go；
+Go 1.x syscall/syscall_unix.go:120-132（Errno.Is）。全部为读代码逐行对照（review 本轮未重编译，沿用 §70 在 3a40e14 上 tc lib 389 passed 的复跑）。
+- D1 新 MAC（确认）：`address[0] & !0x01 | 0x02` 与 del:33 `&^0x01 | 0x02` 同（Rust `&` 优先于 `|`）。D2（确认）：恰 6 字节才有效（del:37-45）。
+- D3 名字（确认）：每轮 sequence 取一次、两侧都查；两者 not-found 即返回；否则先报 redirect 侧、再报 delivery 侧的非 not-found 错误
+  （Rust 或模式 `(Err(e), _) | (_, Err(e))` 按先匹配左支，与 del:67-75 顺序同）；1024 次后 `unable to allocate …`；>15 字节报错（del:62-64）。
+- D4（确认）：`sbt`+恰 8 位小写十六进制（host:153-163）。
+- D5（确认）：ENOENT/EACCES/EPERM/EROFS 视为可选不可用；`os.ErrInvalid` 不对应任何 errno——Errno.Is 只把 ErrPermission→EACCES/EPERM、
+  ErrNotExist→ENOENT 映射（syscall_unix.go:120-132），故 Rust 不收 EINVAL 与 Go 等价。D6（确认）：读、trim 比较、不同才写（del:96-108）。
+- D7（确认，§70 金样）：序列化 `Attr` 与 nl.RtAttr 一致（叶子 len 为未补齐长度、嵌套为含子项全长）；headroom 非 0 才加 attr 8；peer 带 NLA_F_NESTED 与零
+  ifinfomsg；flags REQUEST|CREATE|EXCL|ACK；错误前缀 `create netkit L2 pair: `。生产发送须走 resType=0 的 execute（B2，未落地）。
+- D8（§70 已确认）。
+- D9–D12 候选创建（确认）：顺序与 iso:90-211 逐步对应——名字→（veth）两枚 MAC 及两种 cause 文案→udev begin→加 pair（关闭的 namespace 返回
+  `file already closed` = os.ErrClosed 文本，udev close；失败 cause `create isolated TC <kind> pair`）→此后返回 owner（Rust 返回 `(Some(owner), Err)`）；
+  udev wait→查 host（`find TC eBPF redirect link`；not-found 文本 `Link not found` 同 netlink LinkNotFoundError）→netkit 类型检查→
+  `TC eBPF program is unavailable`→dormant（忽略错误）→up→ns 内查 peer（类型检查、不加 cause）→configure(repair)→UDP lookup 四分支与 Selection
+  Reject/Verify（attach 失败不报错）→ns 错误统一 cause `configure TC namespace`→shared redirect→hooks→peer MAC→SetDeliveryTarget(host index, mac,
+  peer_redirect, private_lookup_attached)→记 MAC。Rust 多出的「private_udp_lookup 时 mode=private_sk_lookup」对应 hooks 侧 attachIsolatedHooks（§72 核）。
+  host 未查到前 redirect 记为 index 0 的请求设备，配合 D18「index 未知时按名删」（确认）。
+- D13 configureIsolatedPeer（确认）：lo 与 peer 未 up 则不健康并（repair）up；六项 sysctl 与可选 tw_buckets（读失败/写失败两处都按可选跳过）；
+  每族地址比较只看 IP+前缀长（netlink Addr.Equal 不比 flags）、邻居比 IP/PERMANENT/MAC、路由比 index/Gw/默认目的/unicast/MTU，缺则（repair）
+  AddrAdd/NeighSet/RouteReplace。**推断**：`DeliveryRoute` 无 protocol/scope 字段，Go wantRoute 为 RTPROT_STATIC、SCOPE_UNIVERSE、RTNH_F_ONLINK，
+  生产 route_replace（B2）须按此编码——B2 送审时核。IPv4 网关比较依赖生产 route/neigh 解析不出 v4-mapped 地址（推断，B2 核）。
+- D14（确认）：pair 不全、任一侧 not-found 或 index 变化→不活；查询/ns 错误返回；活则刷新两侧（iso:353-380）。
+- D15 healthyIsolated（确认）：live→host up→host clean→MAC 不变→clsact 查 return filter / 否则 native hooks→ns 内 configure(false) 与（clsact）
+  delivery filter→持有 UDP lookup link 时 Info 失败返回错误（iso:382-422）；Go 出错时 live 恒 false，Rust 以 Err 表达，等价。
+- D16 repairIsolated（确认，有一处偏差）：UDP lookup Info 失败、私有 lookup 代数不同、native hooks 不健康→替换；cleanHostLink 与 pair 修复的错误
+  以未 join 的列表合并，对应 `E.Errors(cleanErr, err)` 的展开（cleanErr 本身是 E.Errors）。
+  **偏差（确认，影响推断为无）**：inspect 出错时 Go 返回 `(false, !live=true, err)`（iso:425-428），Rust 返回 `(false, false, Err)`。
+  唯一调用者 tc_reconcile.go:571-574 先判 err 再看 replace，Rust dataplane_reconcile 同构（§62 已审），故不可观测。建议改为 `(false, true, Err(e))`
+  并在 d16 单测加一例以与 Go 逐值一致（b1b，非阻塞）。
+- D17 repairIsolatedPair（确认）：MAC 无效→替换；MAC 变→SetDeliveryTarget，失败 cause `update TC eBPF delivery address`；host 不 up→up；
+  非 clsact 只在 ns 内 configure(true)（出错也算 changed，同 Go `!healthy`）；clsact 先修 return filter（出错返回已累计 changed）再 ns 内 configure
+  与 delivery filter。ensureTCClsact/attachTCFilter 及 delivery 程序 fd 按是否持有 UDP lookup 选择，下沉到 hooks（§72 核）。
+- D18（§70 已确认）。D19（确认）：IsClosed = hooks 侧 8 项全空 且 redirect/delivery 皆无（del:110-112，hooks 侧见 delivery_hooks.rs:520-529）。
+- D20/D21（确认）：running 即不 clean / 先 dormant（cause `keep TC eBPF redirect link dormant`）；每族先地址后路由，列举失败 cause 后 continue
+  （路由列举失败同样跳过本族剩余，Go `continue` 在循环末尾，等价）；EADDRNOTAVAIL/ENOENT/ESRCH 忽略；默认路由补零长目的再删（host:115-126）。
+- D22（确认）：空名跳过、not-found 跳过、错误返回、MTU>0 取小、仍为 65535 则 1500（iso:26-47）。
+结论：**delivery.rs D1–D22 通过**（D16 偏差登记 b1b，非阻塞；D13 两条推断留 B2 生产 kernel 送审核）。hooks K1–K10 见 §72。
