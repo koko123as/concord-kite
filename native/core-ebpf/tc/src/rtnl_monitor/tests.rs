@@ -274,3 +274,20 @@ fn privileged_link_event_reaches_callback() {
     got.expect("link event did not reach the callback");
     m.close().unwrap();
 }
+
+// sing-tun monitor_shared.go:102-110 with monitor_android.go:48-51 (review D2): an Android default
+// table whose first route has no output interface fails in LinkByIndex(0); the error is logged,
+// the check re-armed for a second later and the previous default kept, with no callback.
+#[test]
+fn default_monitor_lookup_error_keeps_the_previous_default() {
+    let (m, seen, logs) =
+        scripted(vec![Ok(Some((8, "wlan0"))), Err("find link by index: invalid argument"), Ok(Some((8, "wlan0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    m.post_check_update();
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: find link by index: invalid argument".to_string()]);
+    assert!(m.pending_check().is_some());
+    assert_eq!(m.default_interface(), Some(DefaultInterface { index: 8, name: "wlan0".into() }));
+    assert_eq!(*seen.lock().unwrap(), vec![Some("wlan0".to_string())]);
+    m.close(&net);
+}
