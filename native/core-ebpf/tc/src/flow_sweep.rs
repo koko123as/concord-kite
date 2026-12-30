@@ -84,7 +84,7 @@ pub trait ReturnRouteSweep: Send + Sync {
 
 /// What the sweep lock guards (tc_assignment.go:140-143): the scan cursor, the candidate buffer
 /// and the removals counted since the last complete scan.
-pub(super) struct SweepState {
+pub struct SweepState {
     sweep_removed: u32,
     scratch: MapScanScratch<TcAssignKey, TcAssignValue>,
     candidates: Vec<AssignmentSweepEntry>,

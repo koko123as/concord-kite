@@ -239,6 +239,9 @@ pub fn has_mirror(value: &TcAssignValue, protocol: u8) -> bool {
     protocol == PROTOCOL_UDP && value.path & PATH_NO_MIRROR == 0
 }
 
+/// The held sweep lock (`sweepAccess`), see [`TcAssignmentStore::lock_sweep`].
+pub struct SweepGuard<'a>(std::sync::MutexGuard<'a, SweepState>);
+
 /// tc_assignment.go:135 `tcAssignmentStore` with the parts of `TCBackend` its calls guard.
 pub struct TcAssignmentStore {
     /// `b.access` over `b.runtime` and `b.control.NetworkGeneration`
@@ -330,22 +333,31 @@ impl TcAssignmentStore {
     /// `b.runtime = nil` + `b.flowStore.reset()` under `b.access` (tc.go:1471-1473): every later
     /// call answers [`AssignmentError::Closed`]; the consume mode forgets the kernel's answer, the
     /// released-assignment queue is emptied (tc_flow_store.go:22, 26-28) and the return-route
-    /// state reset (31-38).
+    /// state reset (31-38). Locks in Close's order (tc.go:1457-1461): the sweep, then `access`
+    /// (the order the sweep itself takes them).
     pub fn close(&self) {
-        {
-            let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(rt) = guard.take() {
-                if let Some(returns) = rt.maps.returns.as_deref() {
-                    returns.reset();
-                }
+        let mut sweep = self.lock_sweep();
+        self.close_with_sweep(&mut sweep);
+    }
+
+    /// tc.go:1457 `b.flowStore.assignment.sweepAccess.Lock()`, for a caller that takes its own
+    /// locks between this one and the store's `access` ([`crate::backend::TcBackend::close`]).
+    pub fn lock_sweep(&self) -> SweepGuard<'_> {
+        SweepGuard(self.sweep.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// [`Self::close`] with the sweep lock already held.
+    pub fn close_with_sweep(&self, sweep: &mut SweepGuard<'_>) {
+        let mut guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.take() {
+            if let Some(returns) = rt.maps.returns.as_deref() {
+                returns.reset();
             }
-            self.consume.reset();
-            *self.release.lock().unwrap_or_else(|e| e.into_inner()) = ReleaseQueue::new();
         }
-        // tc_flow_store.go:23-25 (sweepRemoved, sweepScratch, candidates). Taken after `access` is
-        // released: the sweep takes its own lock before `access`, so the reverse order here could
-        // deadlock against a running sweep; with the runtime gone that sweep can do nothing more.
-        *self.sweep.lock().unwrap_or_else(|e| e.into_inner()) = SweepState::new();
+        self.consume.reset();
+        *self.release.lock().unwrap_or_else(|e| e.into_inner()) = ReleaseQueue::new();
+        // tc_flow_store.go:23-25 (sweepRemoved, sweepScratch, candidates)
+        *sweep.0 = SweepState::new();
     }
 
     pub fn released_pending(&self) -> usize {
@@ -770,7 +782,7 @@ fn restore_assignment(
 
 #[cfg(test)]
 #[path = "assignment_store_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "assignment_sweep_tests.rs"]

@@ -50,7 +50,7 @@ type LookupHook<V> = Box<dyn FnMut(&mut HashMap<TcAssignKey, V>) + Send>;
 /// LOOKUP_AND_DELETE unless `lookup_and_delete_error` is set (then that errno, as a kernel without
 /// the command answers).
 #[derive(Default)]
-pub(super) struct FakeMap<V> {
+pub(crate) struct FakeMap<V> {
     pub entries: Mutex<HashMap<TcAssignKey, V>>,
     pub lookup_and_delete_error: Mutex<Option<Errno>>,
     pub lookup_error: Mutex<Option<Errno>>,

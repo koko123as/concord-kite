@@ -1,0 +1,211 @@
+//! `TCBackend` assembled from a loaded object (b.2): construction after the object load and
+//! `Close`.
+//!
+//! sing-ebpf @57b271b `internal/core/tc.go`: the backend `prepareTC` builds once its object is
+//! loaded (414-450), the two steps that may still fail and then close it with their error joined
+//! to `Close`'s (451-479), and `Close` (1450-1482) with its lock order. The object load itself is
+//! [`crate::prepare`]'s decisions over the loader; here the loaded object is [`TcObjects`] (its
+//! `tcRuntime.close`, 183-200), the two control maps a [`ControlWriter`], the compiled-policy
+//! write (`populateCompiledPolicyMaps`) a closure.
+//!
+//! Behaviour list (one test each, in `tests` below):
+//!
+//! | # | behaviour | Go source |
+//! |---|---|---|
+//! | K1 | the first control update publishes the pending bypass policy, then `tc_control` (enabled 0) | tc.go:423, 457; 685-697 |
+//! | K2 | a failed first control update closes the backend and returns the error joined with Close's | tc.go:457-459 |
+//! | K3 | a failed policy population closes the backend, error joined with Close's | tc.go:460-479 |
+//! | K4 | each assembled backend has a new flow store: a new return-route state, nothing of a previous backend's | tc.go:424-430 (zero `tcFlowStore`) |
+//! | K5 | Close: `enabled` 0 published (error ignored), the object closed with the external-map flags, the flow store reset, later calls EBADF; Close's error is the object's | tc.go:1463-1481, 186-200 |
+//! | K6 | Close twice: the second finds no runtime and returns nil | tc.go:1463-1465 |
+//! | K7 | IsClosed / the janitor's sweeper see the closed runtime; set_network_generation after close is EBADF | tc.go:660-673, 766-770; tc_maintenance.go:126-145 |
+//! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::assignment_store::{
+    AssignMap, AssignmentMaps, ClaimMap, ReturnMap, StoreSweeper, TcAssignmentStore, TcReturnStore,
+};
+use crate::config::PreparedTc;
+use crate::control::{ControlWriter, TcControlState};
+use crate::error::join;
+use crate::TcError;
+
+/// `tcRuntime` (tc.go:177-200): the loaded object's maps and programs. `close` releases them,
+/// leaving an externally supplied self-bypass map / storage to its owner.
+pub trait TcObjects: Send {
+    fn close(&mut self, external_self_map: bool, external_self_storage: bool) -> Result<(), TcError>;
+}
+
+/// What the object load handed over (tc.go:365-371, 414-450).
+pub struct LoadedTc {
+    pub objects: Box<dyn TcObjects>,
+    /// `tc_control` / `tc_bypass_marks` (`controlMapFD`, `bypassPolicyMap`).
+    pub control_maps: Box<dyn ControlWriter + Send>,
+    /// `tc_assignment`, `tc_udp_lookup`, `tc_assignment_claim`.
+    pub assignment: AssignMap,
+    pub udp_lookup: AssignMap,
+    pub claim: Option<ClaimMap>,
+    /// `tc_return` and `tc_return_frag` (`None` when the object has none).
+    pub returns: Option<ReturnMap>,
+    pub return_fragments: Option<ReturnMap>,
+    /// `peerProgramLoaded(sharedRedirect)`
+    pub peer_redirect_available: bool,
+    /// tc.go:431 `config.EnableLocal && config.SelfBypassMap != nil`
+    pub self_map_external: bool,
+    /// tc.go:432 `useStorage`
+    pub self_storage_external: bool,
+}
+
+struct Inner {
+    control: TcControlState,
+    control_maps: Box<dyn ControlWriter + Send>,
+    /// `b.runtime`
+    objects: Option<Box<dyn TcObjects>>,
+    self_map_external: bool,
+    self_storage_external: bool,
+}
+
+/// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
+/// janitor through [`StoreSweeper`].
+pub struct TcBackend {
+    inner: Mutex<Inner>,
+    store: Arc<TcAssignmentStore>,
+}
+
+impl TcBackend {
+    /// tc.go:414-479: build the backend over the loaded object, publish the first control value
+    /// and write the compiled policy; a failure in either step closes the backend and returns the
+    /// step's error joined with Close's (`E.Errors(err, backend.Close())`).
+    pub fn assemble(
+        prepared: &PreparedTc,
+        loaded: LoadedTc,
+        populate_policy: impl FnOnce() -> Result<(), TcError>,
+    ) -> Result<Self, TcError> {
+        let LoadedTc {
+            objects,
+            control_maps,
+            assignment,
+            udp_lookup,
+            claim,
+            returns,
+            return_fragments,
+            peer_redirect_available,
+            self_map_external,
+            self_storage_external,
+        } = loaded;
+        let capacity = prepared.assignment_capacity;
+        // tc.go:424-430: a zero tcFlowStore per backend, so a new return-route state each time
+        let returns = returns.map(|r| {
+            Box::new(TcReturnStore::new(r, return_fragments, capacity))
+                as Box<dyn crate::assignment_store::ReturnRouteSweep>
+        });
+        let store = Arc::new(TcAssignmentStore::new(
+            AssignmentMaps { assignment, udp_lookup, claim, returns },
+            capacity,
+            prepared.control.network_generation,
+        ));
+        let backend = Self {
+            inner: Mutex::new(Inner {
+                control: TcControlState::new(prepared.control, prepared.bypass_policy, peer_redirect_available),
+                control_maps,
+                objects: Some(objects),
+                self_map_external,
+                self_storage_external,
+            }),
+            store,
+        };
+        let first = {
+            let mut g = backend.lock();
+            let Inner { control, control_maps, .. } = &mut *g;
+            control.publish(control_maps.as_mut())
+        };
+        if let Err(e) = first {
+            return Err(joined(e, backend.close()));
+        }
+        if let Err(e) = populate_policy() {
+            return Err(joined(e, backend.close()));
+        }
+        Ok(backend)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The flow store the listener's lookups and the janitor share.
+    pub fn store(&self) -> &Arc<TcAssignmentStore> {
+        &self.store
+    }
+
+    /// The janitor's view (tc_maintenance.go:126-145).
+    pub fn sweeper(&self) -> StoreSweeper {
+        StoreSweeper(self.store.clone())
+    }
+
+    /// tc.go:660-673 `IsClosed`
+    pub fn is_closed(&self) -> bool {
+        self.lock().objects.is_none()
+    }
+
+    /// tc.go:651 `RequiresRebuild`
+    pub fn requires_rebuild(&self) -> bool {
+        self.lock().control.requires_rebuild()
+    }
+
+    /// The control value as last published (tests, diagnostics).
+    pub fn control(&self) -> core_ebpf_abi::tc::TcControl {
+        *self.lock().control.control()
+    }
+
+    /// tc.go:699 `Enable`
+    pub fn enable(&self) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        control.enable(control_maps.as_mut())
+    }
+
+    /// tc.go:714 `Disable`
+    pub fn disable(&self) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        control.disable(control_maps.as_mut())
+    }
+
+    /// tc.go:766-800 `SetNetworkGeneration`: `access` (here `inner`, then the store's copy under
+    /// its own write lock, X3).
+    pub fn set_network_generation(&self, generation: u32) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        self.store.set_network_generation_with(control, control_maps.as_mut(), generation)
+    }
+
+    /// tc.go:1450-1482 `Close`. Lock order as upstream (1454-1462): the sweep first (the store's
+    /// sweep lock is taken by the sweep before its own `access`, so Close waits for a running
+    /// sweep rather than closing maps under it), then `access`, then the return-route state.
+    pub fn close(&self) -> Result<(), TcError> {
+        let mut sweep = self.store.lock_sweep();
+        let mut g = self.lock();
+        let Some(mut objects) = g.objects.take() else {
+            return Ok(());
+        };
+        let Inner { control, control_maps, self_map_external, self_storage_external, .. } = &mut *g;
+        // 1466-1467: switch the data path off; the write's error is ignored
+        let _ = control.update(control_maps.as_mut(), |c| c.enabled = 0);
+        let close_err = objects.close(*self_map_external, *self_storage_external).err();
+        control.mark_closed();
+        // 1473 flowStore.reset(); the sweep lock is already held here
+        self.store.close_with_sweep(&mut sweep);
+        // 1474: only the self-map flag is cleared (selfStorageExternal stays as it was)
+        *self_map_external = false;
+        close_err.map_or(Ok(()), Err)
+    }
+}
+
+fn joined(e: TcError, close: Result<(), TcError>) -> TcError {
+    join([Some(e), close.err()]).expect("the step's error is present")
+}
+
+#[cfg(test)]
+#[path = "backend_tests.rs"]
+mod tests;
