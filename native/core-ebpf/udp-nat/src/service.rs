@@ -307,7 +307,7 @@ impl Shared {
     fn cleanup_entry(&self, conn: &Arc<UdpNatConn>) {
         let mut cache = lock(&self.cache);
         let mut removed = Vec::new();
-        let found = cache.peek_with_lifetime(&conn.key, Instant::now(), &mut removed);
+        let found = cache.peek_with_lifetime(&conn.key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.evicted(removed);
         let Some((current, Some(lifetime))) = found else {
             return;
@@ -605,7 +605,7 @@ impl<U, C> UdpNatService<U, C> {
     pub fn peek(&self, key: &UdpSessionKey) -> Option<Arc<UdpNatConn>> {
         let mut cache = lock(&self.shared.cache);
         let mut removed = Vec::new();
-        let v = cache.peek(key, Instant::now(), &mut removed);
+        let v = cache.peek(key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.shared.evicted(removed);
         v
     }
@@ -614,7 +614,7 @@ impl<U, C> UdpNatService<U, C> {
     pub fn peek_lifetime(&self, key: &UdpSessionKey) -> Option<Option<Instant>> {
         let mut cache = lock(&self.shared.cache);
         let mut removed = Vec::new();
-        let v = cache.peek_with_lifetime(key, Instant::now(), &mut removed);
+        let v = cache.peek_with_lifetime(key, Instant::now(), |c| !c.is_closed(), &mut removed);
         self.shared.evicted(removed);
         v.map(|(_, l)| l)
     }
