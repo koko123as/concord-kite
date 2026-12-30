@@ -164,12 +164,10 @@ fn service() {
     // no automatic Geo update (no network here); the panel / supervisor only where a case asks
     for (k, v) in [
         ("WEB_PORT", wp.to_string()),
-        ("TPROXY_PORT", tp.to_string()),
         ("DNS_PORT", dp.to_string()),
         ("CONTROLLER_PORT", cp.to_string()),
         ("GEO_AUTO_UPDATE", "0".into()),
         ("WEB_AUTO_START", "0".into()),
-        ("WATCHDOG", "0".into()),
     ] {
         sed_key(&ini, k, &v);
     }
@@ -183,10 +181,8 @@ fn service() {
     // the old scripts talked to the controller through the bundled curl
     symlink(which("curl").unwrap(), d.join("bin/curl"));
     let ts = t.s();
-    // the data plane: a stub that records its calls (ebpf.fail: "up" fails); `concordd service`
-    // runs it through CONCORDD_EBPF_CMD; its "ebpf.sh" label keeps the golden recorded from the
-    // old scripts
-    stub_with(d.join("scripts/ebpf.sh"), "service-ebpf", &[("STUB_DIR", &ts)]);
+    // (no data plane stub: the eBPF data plane is the core's kite-ebpf listener, concordd runs no
+    // `ebpf up|down|status` since b3 step 5; MIGRATION.md)
     // bin/gidrun: passes the self test, runs the core as is
     stub_with(d.join("bin/gidrun"), "gidrun", &[]);
     // the core: a TProxy listener and a controller whose PUT /configs answers come from
@@ -209,7 +205,6 @@ fn service() {
     // the daemon serves the panel only here: no supervisor, no timers
     let env: Vec<(String, String)> = vec![
         ("CONCORD_NO_SUPERVISE".into(), "1".into()),
-        ("CONCORDD_EBPF_CMD".into(), d.join("scripts/ebpf.sh").display().to_string()),
         ("TZ".into(), "UTC0".into()),
         ("CONCORD_DIR".into(), d.display().to_string()),
         ("DIR".into(), d.display().to_string()),
@@ -219,15 +214,8 @@ fn service() {
     ];
     let mut s = S { t, d: d.clone(), ports, env, result: String::new() };
     let tp_ = |n: &str| s.t.join(n);
-    let (calls, ctlq, diag, amok, ebpf_fail, core_exit, core_reject) = (
-        tp_("calls"),
-        tp_("ctl.queue"),
-        tp_("diag.txt"),
-        tp_("am.ok"),
-        tp_("ebpf.fail"),
-        tp_("core.exit"),
-        tp_("core.reject"),
-    );
+    let (calls, ctlq, diag, amok, core_exit, core_reject) =
+        (tp_("calls"), tp_("ctl.queue"), tp_("diag.txt"), tp_("am.ok"), tp_("core.exit"), tp_("core.reject"));
     let _ = calls;
     let web_url = format!("http://127.0.0.1:{wp}/");
 
@@ -347,113 +335,26 @@ fn service() {
     s.case("service start (DNS port in use)", |s| s.svc(&["start"]));
     drop(lst);
     sleep(0.3);
-    write(&ebpf_fail, "");
-    s.case("service start (data plane refused)", |s| s.svc(&["start"]));
-    rm(&ebpf_fail);
-    // eBPF capability preflight (ebpfprobe.rs) with a saved probe instead of the kernel: missing
-    // required capabilities stop the start before the core runs, with the reason in service.log,
-    // run/last_error and run/ebpf.probe.json; nothing falls back. Outside the golden transcript.
-    let chk =
-        |n: &str, ok: bool| format!("{{\"name\":\"{n}\",\"ok\":{ok},\"critical\":false,\"detail\":\"{n} detail\"}}");
-    let probe = |lpm6: bool| {
-        let cs: Vec<String> = [
-            ("kernel", true),
-            ("root", true),
-            ("tc_prog", true),
-            ("clsact_lo", true),
-            ("lpm_v4", true),
-            ("lpm_v6", lpm6),
-            ("btf", false),
-            ("cgroup_sock", true),
-        ]
-        .iter()
-        .map(|(n, ok)| chk(n, *ok))
-        .collect();
-        format!("{{\"ok\":true,\"checks\":[{}]}}", cs.join(","))
-    };
+    // no eBPF capability preflight before the start any more (ebpfprobe.rs deleted in b3; NetProxy
+    // probes only on request, host/ebpf.go ProbeEBPF = a=ebpf_diag): a saved probe that says a
+    // required capability is missing no longer stops the start. Outside the golden transcript.
     let le = d.join("run/last_error");
     let le_keep = std::fs::read(&le).ok();
     let pf = s.t.join("probe.json");
-    write(&pf, probe(false));
+    write(&pf, r#"{"ok":false,"checks":[{"name":"lpm_v6","ok":false,"critical":false,"detail":"lpm_v6 detail"}]}"#);
     s.setenv("CONCORD_EBPF_PROBE_FILE", Some(&pf.display().to_string()));
+    rm(d.join("run/ebpf.probe.json"));
     let l0 = read(d.join("run/service.log")).lines().count();
     let o = s.svc(&["start"]);
     let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
     c.check(
-        o.rc != 0 && !s.core_up(),
-        "preflight: start refused, no core",
-        format!("preflight: rc {} core {}", o.rc, s.core_up()),
+        o.rc == 0 && s.core_up() && !new_log.contains("eBPF 能力") && !d.join("run/ebpf.probe.json").exists(),
+        "no preflight: start not refused by a failing probe, nothing probed",
+        format!("no preflight: rc {} core {} log {new_log}", o.rc, s.core_up()),
     );
-    c.check(
-        new_log.contains("ERROR: eBPF 能力不足，模块不启动（不会自动降级）：IPv6 直连表（LPM trie）：lpm_v6 detail"),
-        "preflight: reason in service.log",
-        format!("preflight: log {new_log}"),
-    );
-    c.check(
-        read(d.join("run/last_error")).contains("eBPF 能力不足") && !new_log.contains("core started"),
-        "preflight: reason in run/last_error, core never started",
-        format!("preflight: last_error {}", read(d.join("run/last_error"))),
-    );
-    let pj = read(d.join("run/ebpf.probe.json"));
-    c.check(
-        pj.contains("\"lpm_v6\":false") && pj.contains("\"ok\":false") && pj.contains("\"checks\":["),
-        "preflight: run/ebpf.probe.json written",
-        format!("preflight: probe file {pj}"),
-    );
-    write(&pf, probe(true));
-    let l0 = read(d.join("run/service.log")).lines().count();
-    let o = s.svc(&["start"]);
-    let new_log: String = read(d.join("run/service.log")).lines().skip(l0).collect::<Vec<_>>().join("\n");
-    c.check(
-        o.rc == 0 && s.core_up(),
-        "preflight passed: core started",
-        format!("preflight passed: rc {} {}", o.rc, o.both()),
-    );
-    c.check(
-        new_log.contains("eBPF 能力预检通过，注意：BTF：btf detail")
-            && read(d.join("run/ebpf.probe.json")).contains("\"ok\":true"),
-        "preflight passed: warning logged, report saved",
-        format!("preflight passed: log {new_log}"),
-    );
-    // a hot reload the core took but its eBPF data plane did not (F1-1): GET /ebpf before the
-    // PUT runs, after it reports the error -> no "已热重载", ERROR with the reason, exit 1, the
-    // reason in run/last_error; a data plane that keeps running after the reload stays OK.
-    // Outside the golden transcript.
-    s.setenv("CONCORD_EBPF_RELOAD_WAIT", Some("1"));
-    s.setenv("CONCORD_EBPF_WAIT", Some("2"));
-    let ej = s.t.join("ebpf.json");
-    let ea = s.t.join("ebpf.after.json");
-    write(&ej, r#"{"running":true,"generation":1,"last_error":null}"#);
-    write(&ea, r#"{"running":false,"generation":2,"last_error":"cgroup socket plane: kernel 5.4 < 5.7"}"#);
-    let o = s.svc(&["apply"]);
-    c.check(
-        o.rc == 1
-            && !o.out.contains("已热重载")
-            && o.out.contains("ERROR 核心已接受配置，但 eBPF 数据面没有接受：cgroup socket plane: kernel 5.4 < 5.7"),
-        "apply: data plane error after the hot reload is reported, not 已热重载",
-        format!("apply (data plane refused): rc {} {}", o.rc, o.both()),
-    );
-    c.check(
-        read(d.join("run/last_error")).contains("eBPF 数据面：cgroup socket plane"),
-        "apply: data plane error in run/last_error",
-        format!("apply (data plane refused): last_error {}", read(d.join("run/last_error"))),
-    );
-    write(&ej, r#"{"running":true,"generation":2,"last_error":null}"#);
-    let o = s.svc(&["apply"]);
-    c.check(
-        o.rc == 0 && o.out.contains("OK 已热重载"),
-        "apply: data plane still running after the hot reload: OK",
-        format!("apply (data plane ok): rc {} {}", o.rc, o.both()),
-    );
-    write(&ea, r#"{"running":false,"generation":3,"last_error":"restart failed"}"#);
-    let o = s.svc(&["reload"]);
-    c.check(
-        o.rc == 1 && o.out.contains("eBPF 数据面没有接受：restart failed"),
-        "reload: data plane error after the hot reload is reported",
-        format!("reload (data plane refused): rc {} {}", o.rc, o.both()),
-    );
-    rm(&ej);
-    rm(&ea);
+    // (F1-1 "core took the profile, its eBPF data plane did not" is gone with ebpf.rs: the kite-ebpf
+    // listener is built inside the core's reload, so a listener the kernel refuses is the core's
+    // own PUT /configs error, the REJECTED path below; MIGRATION.md)
     // a controller error other than 401 (F1-2): REJECTED with the code, the running profile and
     // core kept (no restart)
     let pid0 = read(d.join("run/concord.pid"));
@@ -474,8 +375,6 @@ fn service() {
         format!("apply (DNS retry rejected): rc {} {}", o.rc, o.both()),
     );
     s.ini("SUB_DNS", "0");
-    s.setenv("CONCORD_EBPF_RELOAD_WAIT", None);
-    s.setenv("CONCORD_EBPF_WAIT", None);
     rm(s.t.join("ctl.log"));
     s.svc(&["stop"]);
     s.setenv("CONCORD_EBPF_PROBE_FILE", None);
@@ -488,15 +387,14 @@ fn service() {
     rm(s.t.join("ctl.log"));
     s.case("action (start)", |s| s.action());
     s.case("action (stop)", |s| s.action());
-    // supervised by the daemon (WATCHDOG=1): the core is started and stopped through it
+    // supervised by the daemon (always, since schema 6 retired WATCHDOG; the other cases run the
+    // core directly through the test-only CONCORD_NO_SUPERVISE): started and stopped through it
     s.setenv("CONCORD_NO_SUPERVISE", None);
-    s.ini("WATCHDOG", "1");
     s.ini("WEB_AUTO_START", "1");
     s.case("service start (supervised)", |s| s.svc(&["start"]));
     s.case("service stop (supervised)", |s| s.svc(&["stop"]));
     s.web(&["stop"]);
     s.setenv("CONCORD_NO_SUPERVISE", Some("1"));
-    s.ini("WATCHDOG", "0");
     s.ini("WEB_AUTO_START", "0");
 
     // ---- golden

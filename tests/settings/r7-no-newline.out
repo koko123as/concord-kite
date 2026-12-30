@@ -1,6 +1,5 @@
 # r7
 DNS_PORT=1153
-DNS_HIJACK=0
 
 # trailing comment
 # 1 = use the subscription dns block when it has one
@@ -10,22 +9,12 @@ SUB_DNS=1
 # Legacy: a SUB_URL here is migrated to the profile "默认订阅" (nodes mode) at install
 # when there are no profiles yet. Without profiles, it still replaces __SUB_URL__ in profile.yaml.
 # If you replace profile.yaml with your own full Clash profile, keep:
-#   tproxy-port: 7893 / dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   dns listen 0.0.0.0:1153 / routing-mark: 33685504 / external-controller / external-ui: ui
+#   (concordd writes them itself; a tproxy-port there is dropped, the eBPF inbound has its own)
 SUB_URL=""
 
 # 1 = start automatically at boot (only when KernelSU itself is active at boot)
 AUTO_START=1
-
-# Proxy hotspot / USB-tethered clients too
-PROXY_HOTSPOT=1
-
-# Tethering interfaces (a trailing + matches a prefix, ap+ = ap0, ap1...). Never add your Wi-Fi
-# uplink (wlan0).
-HOTSPOT_IFACES="ap+ swlan+ rndis+ ncm+ bt-pan"
-
-# 1 = make IPv6 fail fast so apps use IPv4 through the proxy (core runs with ipv6: false).
-#     System uids 1000/1001 (VoLTE/IMS) are not touched.
-BLOCK_IPV6=1
 
 # Per-app proxy (every Android user: main user, work profile, app clones): bypass = everything except BYPASS_PACKAGES goes through the proxy;
 # proxy = only PROXY_PACKAGES go through the proxy. Space separated: 包名 (every Android user) or 用户ID:包名 (that user only, e.g. 10:com.example.app for user 10).
@@ -35,47 +24,26 @@ BYPASS_PACKAGES=""
 
 PROXY_PACKAGES=""
 
-# Ports and marks (must match profile.yaml)
-TPROXY_PORT=7893
+# [root_policy] Root (UID 0 on this phone only): default = left to the per-app selection; include =
+# always through the proxy; exclude = always direct (NetProxy root_policy). Not applied when only the
+# shared path is on. With include and EBPF_LOCAL_INCLUDE_ANDROID_USER set, that list must name user 0.
+ROOT_POLICY="include"
 
 CONTROLLER_PORT=9090
 
 # the panel's exit-address lookup goes through the core on this port (HTTP, 127.0.0.1 only)
 PROBE_PORT=7894
 
-# routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN')
+# routing-mark in profile.yaml is 33685504 = 0x2020000 (0x20000 = Android 'protected from VPN');
+# the eBPF inbound's local.bypass_mark always includes it (EBPF_LOCAL_BYPASS_MARK adds more)
 ROUTING_MARK=0x2000000
-
-# fwmark / table / rule priority of the hotspot TPROXY fallback (only used when the kernel rejects
-# kited's hotspot program; also how leftovers of the old iptables data plane are found)
-TPROXY_MARK=0x1000000
-
-ROUTE_TABLE=2024
-
-RULE_PREF=8000
 
 CORE_GID=3005
 
-# fwmark bit for steered packets (must not overlap the marks above, 0x4000000, 0x8000000 or
-# Android's low bits), its routing table / rule priority, and its tc filter priority (refused when
-# another filter already uses it)
-EBPF_STEER_MARK=0x10000000
-
-EBPF_ROUTE_TABLE=2026
-
-EBPF_RULE_PREF=7990
-
-EBPF_TC_PRIO=1
-
-# Upstream DNS IPs the core uses; always exempt from redirection
+# Upstream DNS IPs the core uses; always exempt from redirection (part of the kite-bypass rule set)
 DNS_UPSTREAMS="223.5.5.5 119.29.29.29 1.12.12.12"
 
-# 1 = apps' IPv6 also goes through the core (kited's IPv6 program; the core then listens on
-# [::]:7893). uid 1000-1001 (VoLTE) and clatd stay direct. BLOCK_IPV6 then only catches what is
-# not captured; when the kernel rejects the IPv6 program, apps' IPv6 fails fast (never direct).
-IPV6_TPROXY=0
-
-# experimental (needs IPV6_TPROXY=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
+# experimental (needs EBPF_LOCAL_IPV6=1): on networks without IPv6 (most Wi-Fi), kited creates a dummy
 # interface concord6 with a fake IPv6 (FAKE6_PREFER below) and adds an IPv6 default route through it
 # to that network's routing table, so apps use IPv6 through the core, like FlClash's VPN does.
 # Real interfaces are not touched. Needs dummy interface support in the kernel (CONFIG_DUMMY);
@@ -94,17 +62,6 @@ FAKE6_PREFER="ipv4"
 # multicast and real global addresses (2000::/3) are refused (FAKE6_PREFER is used instead).
 FAKE6=""
 
-# experimental: mainland-China destinations (Country.mmdb CN, IPv4 and IPv6) go direct in the eBPF
-# data plane and never reach the core.
-#   0 = off
-#   1 = strict: only when the profile runs in rule mode and its rules reach
-#       GEOIP,CN,DIRECT before any rule that could send a CN address elsewhere (a domain /
-#       GEOSITE / RULE-SET / IP / process / port rule, REJECT or a proxy group); otherwise it
-#       stays off and the panel says which rule stops it
-#   2 = loose: always, whatever the rules say; rules that would have sent a CN address elsewhere
-#       no longer apply to it (the panel lists them), and global mode still sends CN IPs direct
-EBPF_DIRECT_CN=0
-
 # ---- r8 panel ----
 # User-Agent used when the panel downloads a subscription
 SUB_UA="clash.meta"
@@ -115,40 +72,11 @@ WEB_PORT=9091
 # 1 = start the panel backend at boot / with the core, independent of the core
 WEB_AUTO_START=1
 
-# ---- r8-fix13 watchdog ----
-# 1 = restart the core automatically when it dies (backoff 2s/5s/15s/60s, gives up after
-# WATCHDOG_MAX crashes in 10 minutes)
-WATCHDOG=1
-
-# open = take the data plane down while the core is dead (apps go direct, nothing breaks)
-# closed = keep it and block what it would steer (apps stay offline until the core is back;
-#          nothing leaks direct)
-FAIL_MODE=open
-
-WATCHDOG_MAX=5
-
 # ---- r8-fix14 subscriptions ----
-# 1 = https subscriptions are downloaded only with certificate checks (through a throw-away core);
-# 0 = also allow busybox wget, which does NOT verify certificates (old behaviour)
-SUB_TLS_VERIFY=1
-
 # 1 = re-download URL profiles on their interval (panel: 编辑配置 -> 自动更新间隔, hours, 0 = off)
 SUB_AUTO_UPDATE=1
 
 SUB_CHECK_MINUTES=10
-
-# ---- r8-fix15 battery ----
-# 1 = url-test/fallback/load-balance groups and provider health checks get lazy: true and
-#     an interval of at least HEALTH_MIN_INTERVAL seconds (0 in the profile still means off)
-HEALTH_TUNE=1
-
-HEALTH_MIN_INTERVAL=1800
-
-# 1 = keep-alive-interval 60 / keep-alive-idle 600 / tcp-concurrent false (fewer radio wake-ups)
-KEEPALIVE_TUNE=1
-
-# 1 = drop nodes the core cannot parse (and take them out of groups) instead of rejecting the profile
-SKIP_BAD_NODES=1
 
 # ---- r8-fix17 ----
 # 1 = refresh Country.mmdb / GeoSite.dat from MetaCubeX meta-rules-dat (sha256 checked) every GEO_UPDATE_HOURS (6-168)
@@ -156,29 +84,147 @@ GEO_AUTO_UPDATE=1
 
 GEO_UPDATE_HOURS=24
 
-# 1 = the module / core update check and upgrades go through the core (its loopback HTTP listener on
-# PROBE_PORT, routed by the rules like any app) while it runs; 0 = directly (DoH, as the core's gid)
-UPDATE_VIA_CORE=0
-
 # number of accepted profiles kept for rollback (panel: 配置 -> 修订记录)
 REV_KEEP=10
 
-# ---- R3-4 Wi-Fi auto direct ----
-# Wi-Fi names (SSIDs, space separated; empty = off): while the phone's default network is one of
-# them the core is switched to direct mode, and back to the mode it had when the phone leaves it.
-# A name with spaces goes between single quotes: Home 'My Cafe 5G' (an apostrophe inside a name,
-# as in Bob's, needs none).
-# A mode chosen by hand meanwhile is left alone until the phone leaves that Wi-Fi. Since Android 10
-# the name may be hidden while location is off (the panel says so; nothing is switched then).
-WIFI_DIRECT_SSIDS=""
+# ---- schema 6: Wi-Fi policy (NetProxy netproxy.json wifi, docs/guide/wifi-policy.md) ----
+# [wifi.enabled] 1 = while the phone's actual default uplink is a Wi-Fi the lists pick, the core
+# switches to direct mode (eBPF DNS taken over off for that time) and back to the default mode when
+# it leaves. The core keeps running; no node is picked. Off keeps both lists.
+WIFI_POLICY_ENABLED=0
 
-# ---- R3-5 eBPF local plane ----
-# experimental (R3-5): how the eBPF data plane takes the phone's own traffic. tc = per packet at
-# the uplinks (default); cgroup = cgroup v2 socket hooks decide at connect() / sendmsg() with the
-# same per-app list, direct lists and DNS rule, the uplinks only move what they chose. Needs Linux
-# 5.7+ and cgroup v2: without them the data plane does not start (no fallback to tc). Hotspot / USB
-# tethering clients always go through tc.
-EBPF_LOCAL_PLANE="tc"
+# [wifi.mode] blacklist = direct on a Wi-Fi in WIFI_BLACKLIST; whitelist = direct on a Wi-Fi not
+# in WIFI_WHITELIST (an empty whitelist sends every Wi-Fi direct)
+WIFI_POLICY_MODE="blacklist"
+
+# [wifi.blacklist] / [wifi.whitelist] Wi-Fi names (SSIDs, space separated, exact match: case and
+# spaces count). A name with spaces goes between single quotes: Home 'My Cafe 5G' (an apostrophe
+# inside a name, as in Bob's, needs none).
+WIFI_BLACKLIST=""
+
+WIFI_WHITELIST=""
+
+# [wifi.proxy_on_non_wifi] with the policy on, a non-Wi-Fi uplink (mobile data, Ethernet):
+# 1 = default mode, 0 = direct. The hotspot itself is not an uplink; an unknown network changes nothing.
+WIFI_PROXY_ON_NON_WIFI=1
+
+# ---- schema 6: the core's eBPF inbound (sing-box ebpf inbound: option/ebpf.go,
+# protocol/ebpf/config.go; field in brackets). New-install values as NetProxy's
+# src/defaults/inbound/android.json; a field it leaves out has sing-box's default. Lists are space
+# separated.
+# [network] tcp, udp or both (empty = both; android.json names both)
+EBPF_NETWORK="tcp udp"
+
+# [udp_timeout] idle UDP session timeout, seconds (at least 5; android.json 5m)
+EBPF_UDP_TIMEOUT=300
+
+# [udp_fragment] 1 = transparent UDP sockets may fragment oversized datagrams
+EBPF_UDP_FRAGMENT=0
+
+# [tc_priority] tc filter priority of the eBPF programs (was EBPF_TC_PRIO; android.json 1)
+EBPF_TC_PRIORITY=1
+
+# [fakeip_icmp] reply = answer ping to a fake-ip address locally (needs a TC data plane)
+EBPF_FAKEIP_ICMP="off"
+
+# [local.enabled] 1 = take the phone's own traffic (0: the path is written as enabled: false only)
+EBPF_LOCAL_ENABLED=1
+
+# [local.data_plane] socket_assign = tc programs on the uplinks with bpf_sk_assign (was
+# EBPF_LOCAL_PLANE=tc); cgroup = cgroup v2 socket hooks at connect() / sendmsg()
+EBPF_LOCAL_DATA_PLANE="socket_assign"
+
+# [local.dns_mode] the phone's DNS (port 53): hijack = always to the core's DNS; respect_policy =
+# only what the per-app selection takes; off = left alone (was DNS_HIJACK 1 / 0). In direct mode
+# the core gets off for that time; the value here stays.
+EBPF_LOCAL_DNS_MODE="off"
+
+# [local.cgroup_path] absolute cgroup v2 path, only with data_plane=cgroup (empty = not set)
+EBPF_LOCAL_CGROUP_PATH=""
+
+# [local.netns_filter] 1 = only the core's own network namespace
+EBPF_LOCAL_NETNS_FILTER=0
+
+# [local.bypass_mark] more MARK/MASK pairs that go direct (ROUTING_MARK is always one)
+EBPF_LOCAL_BYPASS_MARK=""
+
+# [local.ipv6] 1 = apps' IPv6 also goes through the core (was IPV6_TPROXY)
+EBPF_LOCAL_IPV6=0
+
+# [local.bypass_private_address] 1 = private / reserved destinations go direct
+EBPF_LOCAL_BYPASS_PRIVATE_ADDRESS=1
+
+# [local.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the phone's own traffic go
+# direct in the kernel: the kite-cn rule set is added to bypass_rule_set. kite-cn is MetaCubeX
+# meta-rules-dat geo/geoip/cn.list (NetProxy android.json geoip/cn), downloaded by concordd into
+# run/providers/kite-cn.txt at once while missing, then daily (was EBPF_DIRECT_CN=1 / 2)
+EBPF_LOCAL_BYPASS_CN=0
+
+# [local.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
+# always one, kite-cn with EBPF_LOCAL_BYPASS_CN=1)
+EBPF_LOCAL_BYPASS_RULE_SET=""
+
+# [local.bypass_exclude] prefixes taken back out of the bypass
+EBPF_LOCAL_BYPASS_EXCLUDE=""
+
+# [local.bypass_port] / [local.bypass_port_range] destination ports that go direct
+EBPF_LOCAL_BYPASS_PORT=""
+
+EBPF_LOCAL_BYPASS_PORT_RANGE=""
+
+# [local.include_android_user] Android users whose apps are taken (empty = every user). Not
+# together with a per-app list; with ROOT_POLICY=include it must name user 0.
+EBPF_LOCAL_INCLUDE_ANDROID_USER=""
+
+# [shared.enabled] 1 = proxy hotspot / USB-tethered clients too (was PROXY_HOTSPOT)
+EBPF_SHARED_ENABLED=1
+
+# [shared.interface] tethering interfaces, exact names (no wildcard; never lo or your Wi-Fi
+# uplink wlan0; was HOTSPOT_IFACES; android.json wlan2)
+EBPF_SHARED_INTERFACE="wlan1 wlan2 swlan0 ap0 rndis0 ncm0 bt-pan"
+
+# [shared.allow_default_upstream_interface] 1 = allow an interface that is also the default uplink
+EBPF_SHARED_ALLOW_DEFAULT_UPSTREAM_INTERFACE=0
+
+# [shared.data_plane] socket_assign or packet_rewrite
+EBPF_SHARED_DATA_PLANE="socket_assign"
+
+# [shared.dns_mode] clients' DNS (port 53): hijack, respect_policy or off (was DNS_HIJACK 1 / 0;
+# android.json hijack). In direct mode the core gets off for that time; the value here stays.
+EBPF_SHARED_DNS_MODE="off"
+
+# [shared.ipv6] 1 = clients' IPv6 also goes through the core (was IPV6_TPROXY)
+EBPF_SHARED_IPV6=0
+
+# [shared.bypass_private_address] 1 = private / reserved destinations go direct
+EBPF_SHARED_BYPASS_PRIVATE_ADDRESS=1
+
+# [shared.bypass_rule_set: kite-cn] 1 = mainland-China destinations of the clients go direct in
+# the kernel (kite-cn added to bypass_rule_set; the same downloaded list as the local path;
+# android.json geoip/cn; was EBPF_DIRECT_CN=1 / 2)
+EBPF_SHARED_BYPASS_CN=0
+
+# [shared.bypass_rule_set] more concord rule-providers whose IP CIDRs go direct (kite-bypass is
+# always one, kite-cn with EBPF_SHARED_BYPASS_CN=1)
+EBPF_SHARED_BYPASS_RULE_SET=""
+
+# [shared.bypass_exclude] prefixes taken back out of the bypass
+EBPF_SHARED_BYPASS_EXCLUDE=""
+
+# [shared.include_source_cidr] / [shared.exclude_source_cidr] which clients (by source address)
+EBPF_SHARED_INCLUDE_SOURCE_CIDR=""
+
+EBPF_SHARED_EXCLUDE_SOURCE_CIDR=""
+
+# [shared.include_mac_address] / [shared.exclude_mac_address] which clients (by MAC address)
+EBPF_SHARED_INCLUDE_MAC_ADDRESS=""
+
+EBPF_SHARED_EXCLUDE_MAC_ADDRESS=""
+
+# [shared.bypass_port] / [shared.bypass_port_range] destination ports that go direct
+EBPF_SHARED_BYPASS_PORT=""
+
+EBPF_SHARED_BYPASS_PORT_RANGE=""
 
 # schema of this file (scripts/settings.def); keep it, the installer migrates from it
-SETTINGS_SCHEMA=5
+SETTINGS_SCHEMA=6

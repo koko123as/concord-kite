@@ -124,7 +124,7 @@ impl Api {
                 .arg(&self.new_keys));
             if o.rc != 0 {
                 let d = o.both();
-                f.push_str(&format!(" body: {}", &d[..d.len().min(400)]));
+                f.push_str(&format!(" body: {}", d.chars().take(400).collect::<String>()));
             }
         } else if std::fs::read(&bodyf).ok() != std::fs::read(&gbody).ok() {
             let b = read(&bodyf);
@@ -203,9 +203,8 @@ fn api() {
     // (concord-stub role api-curl: Geo databases the same as run/ has, update.json, releases;
     // any other address fails like curl (6))
     stub_with(d.join("bin/curl"), "api-curl", &[("STUB_DIR", &ts)]);
-    // `concordd ebpf` (CONCORDD_EBPF_CMD): a stub that records its calls (concord-stub role
-    // api-ebpf; the old CGI runs `sh scripts/ebpf.sh`, which stays a shell script)
-    stub_with(t.join("ebpf-stub"), "api-ebpf", &[("STUB_DIR", &ts)]);
+    // the old CGI runs `sh scripts/ebpf.sh` (a recorder here); concordd runs no data plane
+    // command since b3 step 5 (CONCORDD_EBPF_CMD and the api-ebpf stub are gone, MIGRATION.md)
     let ebpf = format!("#!/bin/sh\necho \"ebpf $* caller=$CONCORD_CALLER\" >> \"{ts}/calls\"\nexit 0\n");
     write_exec(d.join("scripts/ebpf.sh"), &ebpf);
     write_exec(d.join("scripts/updater.sh"), &format!("#!/bin/sh\necho \"updater.sh $*\" >> \"{ts}/calls\"\nexit 0\n"));
@@ -234,7 +233,7 @@ fn api() {
     copy(fx.join("nodes.yaml"), d.join("profiles/pb/config.yaml"));
     write(d.join("profiles/order"), "pa\npb\n");
     write(d.join("profiles/current"), "pa\n");
-    // logs, resources, revisions, icons
+    // logs, resources, revisions
     write(d.join("run/concord.log"), "core line 1\ncore line 2\ncore line 3\n");
     write(d.join("run/Country.mmdb"), vec![0u8; 1000]);
     write(d.join("run/GeoSite.dat"), vec![0u8; 2500]);
@@ -246,10 +245,6 @@ fn api() {
     write(d.join("revisions/1766100000.meta"), "how=start\nprofile=\n");
     copy(d.join("revisions/1766100000.yaml"), d.join("run/profile.gen.yaml"));
     write(d.join("run/rev.cur"), "1766100000\n");
-    write(d.join("run/icons/com.a.png"), b"\x89PNG\r\n\x1a\nfakepng");
-    write(d.join("run/icons/com.b.png.none"), "");
-    write(d.join("run/icons/com.w.png"), "RIFFxxxxWEBP");
-    write(d.join("run/icons.stamp"), "");
     write(d.join("run/ui/index.html"), "<!doctype html><title>panel</title>\n");
     write(d.join("run/ui/assets/app.js"), "console.log(1)\n");
     let orig_ini = read(&ini);
@@ -329,7 +324,6 @@ esac
                 .env("CONCORD_DIAG_FILE", t.join("diag.txt"))
                 .env("CONCORD_NO_SUPERVISE", "1")
                 .env("CONCORDD_SERVICE_CMD", t.join("service-stub"))
-                .env("CONCORDD_EBPF_CMD", t.join("ebpf-stub"))
                 .env_remove("CONCORD_LOCKED")
                 .env_remove("CONCORD_CALLER"),
         ),
@@ -348,7 +342,7 @@ esac
     // not compared for the cgi server (that CGI is frozen at r8-fix29); configAt (the generated
     // profile's mtime) depends on when the test ran: present, never compared
     let new_keys = if server == "cgi" {
-        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_DIRECT_CN,wifiDirect,WIFI_DIRECT_SSIDS,EBPF_LOCAL_PLANE,localPlane"
+        "fake6,FAKE6_PREFER,configAt,PROBE_PORT,cnDirect,EBPF_LOCAL_BYPASS_CN,EBPF_SHARED_BYPASS_CN,wifiPolicy,WIFI_POLICY_ENABLED,WIFI_POLICY_MODE,WIFI_BLACKLIST,WIFI_WHITELIST,WIFI_PROXY_ON_NON_WIFI,EBPF_LOCAL_DATA_PLANE,localPlane"
     } else {
         "configAt"
     };
@@ -389,37 +383,38 @@ esac
     // read-only actions
     a.get(&mut c, "status", &q("a=status"));
     if daemon {
-        // eBPF CN direct: what the last generation decided (run/cn_direct.json, cngate.rs) is the
-        // status cnDirect, with the reason the panel shows; absent before the first one (null)
+        // eBPF CN direct's rule-order gate (cngate.rs, run/cn_direct.json, status cnDirect) is gone
+        // with b3 step 5: kite-cn is a bypass rule set of the kite-ebpf listener, no gate. A file
+        // left from before is not read (was status-cn-direct / status-cn-loose, MIGRATION.md)
         let cn = d.join("run/cn_direct.json");
-        write(
-            &cn,
-            "{\"enabled\":true,\"active\":false,\"gateOk\":false,\"reason\":\"第 2 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":2,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\"}\n",
-        );
-        a.get(&mut c, "status-cn-direct", &q("a=status"));
-        // loose mode (EBPF_DIRECT_CN=2): mode and the overridden rules (warnings) pass through
-        write(
-            &cn,
-            "{\"enabled\":true,\"mode\":\"loose\",\"active\":true,\"gateOk\":false,\"reason\":\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）在 GEOIP,CN,DIRECT 之前，可能把国内 IP 分到代理，国内直连不开启\",\"index\":1,\"rule\":\"DOMAIN-SUFFIX,google.com,PROXY\",\"warnings\":[\"第 1 条规则「DOMAIN-SUFFIX,google.com,PROXY」（域名类规则）：对国内 IP 不再生效，国内 IP 直接直连\"]}\n",
-        );
-        a.get(&mut c, "status-cn-loose", &q("a=status"));
-        write(&cn, "not json\n");
-        a.get(&mut c, "status", &q("a=status"));
+        write(&cn, "{\"enabled\":true,\"mode\":\"loose\",\"active\":true}\n");
+        {
+            let o = run(Command::new("curl")
+                .args(["-s", "-H", &format!("X-Token: {TOK}")])
+                .arg(format!("http://127.0.0.1:{port}{}", q("a=status"))));
+            c.check(
+                o.out.contains("\"running\"") && !o.out.contains("cnDirect") && !o.out.contains("dataplaneActive"),
+                "status: no cnDirect / dataplaneActive (cngate.rs and the kited state gone)",
+                format!("status: {}", o.out),
+            );
+        }
         rm(&cn);
-        // Wi-Fi auto direct: status wifiDirect is the setting plus what the daemon's last pass saw
-        // and did (run/wifi_direct.json, wifidirect.rs): switched here (modeBy auto) with the mode
-        // to restore, and the hidden-SSID note of Android 10+
+        // Wi-Fi policy (schema 6, docs/ebpf-config.md §12.4; was wifiDirect / WIFI_DIRECT_SSIDS):
+        // status wifiPolicy is the setting plus what the policy's last pass saw (run/mode.json,
+        // mode.rs / wifipolicy.rs): direct here while the default mode stays, and the note when the
+        // SSID cannot be read (nl80211 gave none: the mode is kept)
         let ini0 = read(d.join("settings.ini"));
-        set_ini(&d.join("settings.ini"), "WIFI_DIRECT_SSIDS", "\"Home 家里-5G\"");
-        let wd = d.join("run/wifi_direct.json");
+        set_ini(&d.join("settings.ini"), "WIFI_POLICY_ENABLED", "\"1\"");
+        set_ini(&d.join("settings.ini"), "WIFI_BLACKLIST", "\"Home 家里-5G\"");
+        let wd = d.join("run/mode.json");
         write(
             &wd,
-            "{\"active\":true,\"prevMode\":\"rule\",\"stamp\":\"1/2/3\",\"manual\":false,\"ssidFor\":\"家里-5G\",\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"家里-5G\",\"source\":\"nl80211\",\"note\":\"\",\"net\":\"table 1020: wlan0#30[192.168.1.5]\",\"list\":\"Home 家里-5G\",\"checked\":1798454101,\"last\":\"direct\",\"lastAt\":1798454101,\"error\":\"\"}\n",
+            "{\"saved\":\"\",\"policyDirect\":true,\"wifi\":true,\"ssid\":\"家里-5G\",\"note\":\"\",\"genDirect\":false}\n",
         );
-        a.get(&mut c, "status-wifi-direct", &q("a=status"));
+        a.get(&mut c, "status-wifi-policy", &q("a=status"));
         write(
             &wd,
-            "{\"active\":false,\"manual\":false,\"wifi\":true,\"iface\":\"wlan0\",\"ssid\":\"\",\"note\":\"系统隐藏了 Wi-Fi 名称（<unknown ssid>）\",\"checked\":1798454101}\n",
+            "{\"saved\":\"\",\"policyDirect\":false,\"wifi\":true,\"ssid\":\"\",\"note\":\"读不到 wlan0 的 Wi-Fi 名称（nl80211 没有给出），保持当前模式\",\"genDirect\":false}\n",
         );
         a.get(&mut c, "status-wifi-hidden", &q("a=status"));
         rm(&wd);
@@ -443,13 +438,7 @@ esac
         ("resources", "a=resources"),
         ("revisions", "a=revisions"),
         ("apps", "a=apps"),
-        ("appicon-png", "a=appicon&p=com.a"),
-        ("appicon-webp", "a=appicon&p=com.w"),
-        ("appicon-none", "a=appicon&p=com.b"),
-        ("appicon-bad", "a=appicon&p=../x"),
-        ("appicon-noapk", "a=appicon&p=com.c"),
         ("update-check", "a=update&op=check"),
-        ("update-bad-channel", "a=update&channel=beta"),
     ] {
         a.get(&mut c, n, &q(s));
     }
@@ -465,12 +454,12 @@ esac
     );
     for (n, b) in [
         ("settings-hours-big", "GEO_UPDATE_HOURS=169"),
-        ("settings-interval", "HEALTH_MIN_INTERVAL=59"),
+        ("settings-interval", "GEO_UPDATE_HOURS=5"),
         ("settings-app-mode", "APP_MODE=all"),
         ("settings-dns", "DNS_UPSTREAMS=dns.google"),
         ("settings-ua-dollar", "SUB_UA=a$b"),
         ("settings-ua-empty", "SUB_UA="),
-        ("settings-ifaces", "HOTSPOT_IFACES=ap+ wl;an"),
+        ("settings-ifaces", "EBPF_SHARED_INTERFACE=ap+ wl;an"),
         ("settings-pkgs", "BYPASS_PACKAGES=com.a com/b"),
     ] {
         a.post(&mut c, n, &q("a=settings"), b);
@@ -497,45 +486,58 @@ esac
     a.post(&mut c, "settings-subdns", &q("a=settings"), "SUB_DNS=1");
     c.has(&calls, "service apply", "settings: SUB_DNS change applies the profile");
     if daemon {
-        // EBPF_DIRECT_CN (schema 5): 0 off / 1 strict / 2 loose; a change re-generates the profile
-        // (regen), since direct-cn lives in its ebpf: section
-        a.post(&mut c, "settings-direct-cn-bad", &q("a=settings"), "EBPF_DIRECT_CN=3");
-        c.not(&ini, "^EBPF_DIRECT_CN=\"3\"", "settings: bad EBPF_DIRECT_CN not written");
+        // EBPF_LOCAL_BYPASS_CN / EBPF_SHARED_BYPASS_CN (schema 6, was EBPF_DIRECT_CN 0 / 1 / 2):
+        // a switch; a change re-generates the profile (regen), since kite-cn is in the listener's
+        // bypass-rule-set
+        a.post(&mut c, "settings-bypass-cn-bad", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=2");
+        c.not(&ini, "^EBPF_LOCAL_BYPASS_CN=\"2\"", "settings: bad EBPF_LOCAL_BYPASS_CN not written");
         write(&calls, "");
-        a.post(&mut c, "settings-direct-cn-loose", &q("a=settings"), "EBPF_DIRECT_CN=2");
+        a.post(&mut c, "settings-bypass-cn-shared", &q("a=settings"), "EBPF_SHARED_BYPASS_CN=0");
         c.check(
-            has(&ini, "^EBPF_DIRECT_CN=\"2\"$"),
-            "settings: EBPF_DIRECT_CN=2 (loose) written",
-            "settings: EBPF_DIRECT_CN=2 not written",
+            has(&ini, "^EBPF_SHARED_BYPASS_CN=\"0\"$"),
+            "settings: EBPF_SHARED_BYPASS_CN=0 written",
+            "settings: EBPF_SHARED_BYPASS_CN=0 not written",
         );
-        c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN loose re-generates the profile");
+        c.has(&calls, "service apply", "settings: EBPF_SHARED_BYPASS_CN re-generates the profile");
         write(&calls, "");
-        a.post(&mut c, "settings-direct-cn", &q("a=settings"), "EBPF_DIRECT_CN=1");
+        a.post(&mut c, "settings-bypass-cn", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=0");
         c.check(
-            has(&ini, "^EBPF_DIRECT_CN=\"1\"$"),
-            "settings: EBPF_DIRECT_CN written",
-            "settings: EBPF_DIRECT_CN not written",
+            has(&ini, "^EBPF_LOCAL_BYPASS_CN=\"0\"$"),
+            "settings: EBPF_LOCAL_BYPASS_CN written",
+            "settings: EBPF_LOCAL_BYPASS_CN not written",
         );
-        c.has(&calls, "service apply", "settings: EBPF_DIRECT_CN change re-generates the profile");
-        // WIFI_DIRECT_SSIDS: no quote / $ / backtick / backslash (settings.ini quotes it), 32 bytes
-        // per SSID; a change neither regenerates nor touches the data plane (the daemon's next pass
-        // reads it)
-        a.post(&mut c, "settings-wifi-direct-bad", &q("a=settings"), "WIFI_DIRECT_SSIDS=a\"b");
-        c.not(&ini, "^WIFI_DIRECT_SSIDS=\"a", "settings: bad WIFI_DIRECT_SSIDS not written");
-        a.post(&mut c, "settings-wifi-direct-long", &q("a=settings"), &format!("WIFI_DIRECT_SSIDS={}", "x".repeat(33)));
+        c.has(&calls, "service apply", "settings: EBPF_LOCAL_BYPASS_CN change re-generates the profile");
+        // WIFI_BLACKLIST (was WIFI_DIRECT_SSIDS): no quote / $ / backtick / backslash (settings.ini
+        // quotes it), 32 bytes per SSID; a change neither regenerates nor touches the data plane
+        // (the Wi-Fi policy is woken and reads it)
+        a.post(&mut c, "settings-wifi-blacklist-bad", &q("a=settings"), "WIFI_BLACKLIST=a\"b");
+        c.not(&ini, "^WIFI_BLACKLIST=\"a", "settings: bad WIFI_BLACKLIST not written");
+        a.post(&mut c, "settings-wifi-blacklist-long", &q("a=settings"), &format!("WIFI_BLACKLIST={}", "x".repeat(33)));
         write(&calls, "");
-        a.post(&mut c, "settings-wifi-direct", &q("a=settings"), "WIFI_DIRECT_SSIDS=Home 家里-5G");
+        a.post(&mut c, "settings-wifi-blacklist", &q("a=settings"), "WIFI_BLACKLIST=Home 家里-5G");
         c.check(
-            has(&ini, "^WIFI_DIRECT_SSIDS=\"Home 家里-5G\"$"),
-            "settings: WIFI_DIRECT_SSIDS written",
-            "settings: WIFI_DIRECT_SSIDS not written",
+            has(&ini, "^WIFI_BLACKLIST=\"Home 家里-5G\"$"),
+            "settings: WIFI_BLACKLIST written",
+            "settings: WIFI_BLACKLIST not written",
         );
         c.check(
             !has(&calls, "service apply") && !has(&calls, "ebpf up"),
-            "settings: WIFI_DIRECT_SSIDS change applies nothing (read by the daemon)",
+            "settings: WIFI_BLACKLIST change applies nothing (read by the Wi-Fi policy)",
             read(&calls),
         );
-        a.post(&mut c, "settings-wifi-direct-off", &q("a=settings"), "WIFI_DIRECT_SSIDS=");
+        a.post(
+            &mut c,
+            "settings-wifi-policy-on",
+            &q("a=settings"),
+            "WIFI_POLICY_ENABLED=1\nWIFI_POLICY_MODE=whitelist",
+        );
+        c.check(
+            !has(&calls, "service apply") && !has(&calls, "ebpf up"),
+            "settings: WIFI_POLICY_* change applies nothing (read by the Wi-Fi policy)",
+            read(&calls),
+        );
+        a.post(&mut c, "settings-wifi-policy-mode-bad", &q("a=settings"), "WIFI_POLICY_MODE=auto");
+        a.post(&mut c, "settings-wifi-blacklist-off", &q("a=settings"), "WIFI_BLACKLIST=\nWIFI_POLICY_ENABLED=0");
     }
     write(&calls, "");
     write(t.join("core.running"), "");
@@ -544,8 +546,11 @@ esac
     let fake = Bg::spawn(Command::new(t.join("bin/concord-fake")).arg("300"));
     write(d.join("run/concord.pid"), format!("{}\n", fake.pid()));
     a.req(&mut c, "status-running", "GET", &q("a=status"), "", "pid");
-    a.post(&mut c, "settings-dp-key", &q("a=settings"), "BLOCK_IPV6=0");
-    c.has(&calls, "ebpf up", "settings: data plane key re-applies eBPF while the core runs");
+    // schema 6: no key re-applies helper rules (BLOCK_IPV6, the last dp key, is retired: the panel
+    // cannot write it, nothing is run)
+    a.post(&mut c, "settings-retired-key", &q("a=settings"), "BLOCK_IPV6=0");
+    c.not(&ini, "^BLOCK_IPV6=\"0\"", "settings: retired BLOCK_IPV6 not written");
+    c.check(!has(&calls, "ebpf up"), "settings: a retired key runs no helper rules", read(&calls));
     if daemon {
         write(&calls, "");
         a.post(&mut c, "settings-fake6-prefer", &q("a=settings"), "FAKE6_PREFER=ipv6");
@@ -554,23 +559,25 @@ esac
             "settings: FAKE6_PREFER written",
             "settings: FAKE6_PREFER not written",
         );
-        c.has(&calls, "ebpf up", "settings: FAKE6_PREFER re-applies eBPF (down with the old address, up with the new)");
+        // schema 6: no helper rules, so nothing but the profile is applied (fake6 is part of the
+        // listener; was "ebpf up" after the apply)
+        c.check(!has(&calls, "ebpf up"), "settings: FAKE6_PREFER runs no helper rules", read(&calls));
+        c.has(&calls, "service apply", "settings: FAKE6_PREFER (listener local.fake6) applies the profile");
         c.has(&calls, "caller=concordd api:settings", "settings: scripts get CONCORD_CALLER=api:settings");
-        c.has(&calls, "service apply", "settings: FAKE6_PREFER (ebpf: section fake6) applies the profile");
-        // keys the core's ebpf: section is made from: the profile is applied (the core reloads
-        // its data plane), then the helper rules follow
+        // keys the kite-ebpf listener is made from (regen): the profile is applied and the core
+        // reloads its data plane; nothing else follows (was: then the helper rules, `ebpf up`)
         for (name, kv) in [
-            ("settings-ebpf-hotspot", "PROXY_HOTSPOT=0"),
+            ("settings-ebpf-shared", "EBPF_SHARED_ENABLED=1"),
             ("settings-ebpf-app-mode", "APP_MODE=proxy"),
             ("settings-ebpf-dns-upstreams", "DNS_UPSTREAMS=223.5.5.5"),
+            ("settings-ebpf-dns-mode", "EBPF_LOCAL_DNS_MODE=hijack"),
         ] {
             write(&calls, "");
             a.post(&mut c, name, &q("a=settings"), kv);
             let cl = read(&calls);
-            let order = (cl.find("service apply"), cl.find("ebpf up"));
             c.check(
-                matches!(order, (Some(x), Some(y)) if x < y),
-                format!("settings: {kv} applies the profile, then the helper rules"),
+                cl.contains("service apply") && !cl.contains("ebpf up"),
+                format!("settings: {kv} applies the profile, no helper rules"),
                 format!("settings: {kv}: {}", cl.replace('\n', " | ")),
             );
         }
@@ -578,8 +585,8 @@ esac
     drop(fake);
     rm(t.join("core.running"));
     rm(d.join("run/concord.pid"));
-    a.post(&mut c, "settings-crlf", &q("a=settings"), "KEEPALIVE_TUNE=0\r");
-    c.check(has(&ini, "^KEEPALIVE_TUNE=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
+    a.post(&mut c, "settings-crlf", &q("a=settings"), "GEO_AUTO_UPDATE=0\r");
+    c.check(has(&ini, "^GEO_AUTO_UPDATE=\"0\"$"), "settings: CRLF body", "settings: CRLF body");
 
     // options
     a.post(&mut c, "options-bad-level", &q("a=options"), "LOG_LEVEL=loud");
@@ -624,34 +631,13 @@ esac
     a.post(&mut c, "core-restart", &q("a=core&op=restart"), "");
     a.post(&mut c, "diag", &q("a=diag"), "");
     if daemon {
-        // eBPF capability diagnosis (a=ebpf_probe): `concordd ebpf probe --json` relayed as it is
-        // (GET and POST, no state lock); a probe that does not answer JSON is a 500 with its stderr
-        let probe = |method: &str| {
-            run(Command::new("curl")
-                .args(["-s", "-w", "\n%{http_code}", "-X", method, "-H", &format!("X-Token: {TOK}")])
-                .arg(format!("http://127.0.0.1:{port}{}", q("a=ebpf_probe"))))
-            .out
-        };
-        write(&calls, "");
-        let r = probe("GET");
-        c.check(
-            r.ends_with("\n200")
-                && r.contains("\"tc\":true")
-                && r.contains("\"reasons\":[]")
-                && r.contains("\"cgroup_sock\":false"),
-            "ebpf_probe: the probe's JSON",
-            format!("ebpf_probe: {r}"),
-        );
-        c.has(&calls, "ebpf probe --json caller=.*api:ebpf_probe", "ebpf_probe: runs concordd ebpf probe --json");
-        c.check(probe("POST").ends_with("\n200"), "ebpf_probe: POST too", "ebpf_probe: POST refused");
-        write(t.join("probe.fail"), "");
-        let r = probe("GET");
-        c.check(
-            r.ends_with("\n500") && r.contains("eBPF 诊断失败") && r.contains("probe crashed"),
-            "ebpf_probe: a failing probe is an error with its reason",
-            format!("ebpf_probe failing: {r}"),
-        );
-        rm(t.join("probe.fail"));
+        // the old capability probe (a=ebpf_probe, ebpfprobe.rs) is gone: a=ebpf_diag runs the core's
+        // `concord tools ebpf status --json` (ebpfdiag.rs, NetProxy host/ebpf.go ProbeEBPF)
+        let r = run(Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", &format!("X-Token: {TOK}")])
+            .arg(format!("http://127.0.0.1:{port}{}", q("a=ebpf_probe"))))
+        .out;
+        c.check(r == "404", "ebpf_probe: gone (unknown action)", format!("ebpf_probe: {r}"));
     }
 
     // static panel files (same server)

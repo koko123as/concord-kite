@@ -4,20 +4,15 @@
 //!   APP_MODE=proxy: only PROXY_PACKAGES go through the proxy.
 //!
 //! The uids of the selected packages (every Android user: main user 0, app clones, work
-//! profiles; uid = user * 100000 + appId) go to kited's --uid-file. The two iptables helpers are
-//! the per-app parts of the eBPF helper chains `rules.rs` builds (DNS hijack, IPv6 fail-fast,
-//! fake IPv6, FAIL_MODE=closed guard, the per-app fallback): they issue exactly the ip(6)tables
-//! commands apps.sh's app_filter / app_apply_unproxied did, in the same order
-//! (`tests/dataplane.rs` compares the call sequence with a golden recorded from apps.sh).
+//! profiles; uid = user * 100000 + appId) go to the kite-ebpf listener's local include-uid /
+//! exclude-uid (gen.rs, docs/ebpf-config.md §12.2). The iptables helpers of the old helper chains
+//! (app_filter / app_apply_unproxied) went with rules.rs in b3 (concordd runs no iptables).
 //!
 //!   concordd apps uids            uids of the selected apps, one per line (sorted, unique)
 use std::fs;
 
 use crate::settings::Ini;
 use crate::util::{local_time, read_text, Paths};
-
-/// bit that tags the selected apps for one rule in proxy mode (apps.sh SELV)
-pub const SELV: &str = "0x8000000";
 
 /// The per-app settings, as the shell read them from settings.ini (`${APP_MODE:-bypass}`).
 pub struct Sel {
@@ -220,56 +215,6 @@ fn log_line(p: &Paths, msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p.svc) {
         let _ = f.write_all(format!("[{}] {msg}\n", local_time()).as_bytes());
-    }
-}
-
-/// The iptables command of a helper chain: its arguments after the command's own words ("-t",
-/// TABLE, ...); true when it exits 0. `rules.rs` passes one that runs it with the output the
-/// chain's other commands get.
-pub type Ipt<'a> = &'a dyn Fn(&[&str]) -> bool;
-
-/// app_filter: apps kept out of the proxy RETURN, the rest falls through to the chain's next
-/// rules (bit SELV tags the selected apps for one rule in proxy mode).
-pub fn filter(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str) {
-    if sel.proxy_mode {
-        for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
-        }
-        ipt(&["-t", table, "-A", chain, "-m", "mark", "!", "--mark", &sv(), "-j", "RETURN"]);
-        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
-    } else {
-        for uid in pkg_uids(p, &sel.bypass).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "RETURN"]);
-        }
-    }
-}
-
-fn sv() -> String {
-    format!("{SELV}/{SELV}")
-}
-
-/// app_apply_unproxied: TARGET (e.g. REJECT, or MARK --set-xmark M/M) for the packets of the
-/// apps kept out of the proxy, with the extra match arguments `extra`.
-pub fn apply_unproxied(p: &Paths, sel: &Sel, ipt: Ipt, table: &str, chain: &str, extra: &[&str], target: &[&str]) {
-    if sel.proxy_mode {
-        for uid in pkg_uids(p, &sel.proxy).0 {
-            ipt(&["-t", table, "-A", chain, "-m", "owner", "--uid-owner", &uid, "-j", "MARK", "--set-xmark", &sv()]);
-        }
-        let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-        a.extend(extra);
-        let s = sv();
-        a.extend(["-m", "mark", "!", "--mark", &s, "-j"]);
-        a.extend(target);
-        ipt(&a);
-        ipt(&["-t", table, "-A", chain, "-j", "MARK", "--set-xmark", &format!("0/{SELV}")]);
-    } else {
-        for uid in pkg_uids(p, &sel.bypass).0 {
-            let mut a: Vec<&str> = vec!["-t", table, "-A", chain];
-            a.extend(extra);
-            a.extend(["-m", "owner", "--uid-owner", &uid, "-j"]);
-            a.extend(target);
-            ipt(&a);
-        }
     }
 }
 

@@ -91,9 +91,7 @@ fn daemon() {
     copy(repo.join("files/settings.ini"), &ini);
     let ps = free_ports(2);
     let (tp, wp) = (ps[0], ps[1]);
-    sed_key(&ini, "TPROXY_PORT", &tp.to_string());
     sed_key(&ini, "WEB_PORT", &wp.to_string());
-    sed_key(&ini, "WATCHDOG_MAX", "2");
     write(d.join("token"), "tok\n");
     let calls = t.join("calls");
     let slog = d.join("run/service.log");
@@ -105,12 +103,10 @@ fn daemon() {
         "core-loader",
         &[("STUB_DIR", &ts), ("STUB_CORE", "listen"), ("STUB_TP", &tp.to_string())],
     );
-    // `concordd ebpf` (CONCORDD_EBPF_CMD) and `concordd service` (CONCORDD_SERVICE_CMD): stubs
-    // that record their calls
-    // that record their calls (concord-stub role daemon-cmd)
-    for s in ["ebpf", "service"] {
-        stub_with(t.join(s), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", s)]);
-    }
+    // `concordd service` (CONCORDD_SERVICE_CMD): a stub that records its calls (concord-stub role
+    // daemon-cmd). The daemon runs no data plane command since b3 step 5 (CONCORDD_EBPF_CMD gone):
+    // the "no data plane command" checks below look for a `service rules` / `ebpf` call
+    stub_with(t.join("service"), "daemon-cmd", &[("STUB_DIR", &ts), ("STUB_LABEL", "service")]);
     write(&calls, "");
     // bin/curl for the updater's downloads (subscriptions in concordd profile's worker, Geo
     // databases in concordd geo): /a is a profile, anything else fails like curl -f with the
@@ -120,6 +116,10 @@ fn daemon() {
     // (concord-stub role daemon-dl; its settings travel with the copy the profile worker runs)
     stub_with(d.join("bin/curl"), "daemon-dl", &[("STUB_DIR", &ts)]);
     write(d.join("run/Country.mmdb"), "country v1");
+    // kite-cn (kitecn.rs) downloaded a moment ago: not due in this run, so the updater's profile and
+    // geo jobs below are not queued behind a download of the real list
+    write(d.join("run/providers/kite-cn.txt"), "1.0.1.0/24\n");
+    write(d.join("run/kite-cn.stamp"), format!("{}\n", now()));
     let mut m = Dm {
         t: t.clone(),
         d: d.clone(),
@@ -127,7 +127,6 @@ fn daemon() {
         env: vec![
             ("CONCORD_DIR".into(), d.display().to_string()),
             ("CONCORDD_SERVICE_CMD".into(), t.join("service").display().to_string()),
-            ("CONCORDD_EBPF_CMD".into(), t.join("ebpf").display().to_string()),
             ("CONCORDD_UPDATE_GRACE".into(), "0".into()),
             ("CONCORD_JS_TMP".into(), t.join("js").display().to_string()),
             ("PROFILE_NO_DROP".into(), "1".into()),
@@ -157,12 +156,12 @@ fn daemon() {
     let st = m.b(&["web", "status"]).out;
     c.check(Regex::new(&format!("running pid .* on 127.0.0.1:{wp}")).unwrap().is_match(&st), "status", &st);
     c.check(m.b(&["ctl", "ping"]).out.starts_with("OK"), "ctl ping", "");
-    // the terminal calls concordd update directly (scripts/upgrade.sh is gone): a bad channel is
-    // refused
-    let o = m.b(&["update", "core", "al pha"]);
+    // the terminal calls concordd update directly (scripts/upgrade.sh is gone); the core has no
+    // update of its own any more (NetProxy has none): `update core` is refused with the usage
+    let o = m.b(&["update", "core"]);
     c.check(
-        o.rc == 2 && o.both().contains("bad channel al pha"),
-        "update: bad channel -> exit 2 with usage",
+        o.rc == 2 && o.both().contains("usage: concordd update check|module"),
+        "update core: gone (usage, exit 2)",
         format!("rc={} {}", o.rc, o.both()),
     );
 
@@ -188,62 +187,42 @@ fn daemon() {
         "api status: watchdog running",
         "api status watchdog",
     );
+    // a crash is reported, not handled (NetProxy lifecycle.go unexpectedExit; schema 6 retired
+    // WATCHDOG / WATCHDOG_MAX / FAIL_MODE): no data plane command, no eBPF clean-up by the daemon
+    // (the core's eBPF inbound reclaims at its next start), no restart
     write(&calls, "");
     kill(&p1, "9");
     c.check(
-        wait_for(&calls, 30, "ebpf down locked="),
-        "crash (FAIL_MODE=open): data plane down",
-        "crash: no ebpf down",
+        wait_for(&slog, 30, "core exited unexpectedly (status -1); not restarted"),
+        "crash logged",
+        "crash not logged",
     );
-    c.has(&slog, "core exited unexpectedly (status -1, crash 1", "crash logged");
-    // Ebpf::cleanup in the daemon before the FAIL_MODE handling (fails without root here: the
-    // attempt and its outcome are logged either way)
     c.check(
-        Regex::new(r"core exited: eBPF cleanup (done|failed: )").unwrap().is_match(&read(&slog)),
-        "crash: the core's eBPF leftovers cleaned up by the daemon (Ebpf::cleanup)",
-        "crash: no eBPF cleanup",
+        wait_for(&d.join("run/last_error"), 10, "核心意外退出"),
+        "crash: run/last_error says the core exited and was not restarted",
+        "crash: no last_error",
     );
-    c.check(wait_for(&calls, 60, "ebpf up"), "core restarted after the backoff, data plane up", "no restart");
+    c.check(wait_until(10, || !exists(d.join("run/concord.pid"))), "crash: pid file removed", "crash: pid file left");
+    sleep(3.0);
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "crash: no data plane command (no rules down / up)", read(&calls));
+    c.check(!file_grep(&slog, "eBPF cleanup"), "crash: no eBPF clean-up in the daemon", "crash: daemon cleaned up");
+    c.check(
+        !file_grep(&slog, "core restarted") && m.b(&["ctl", "core-start", ""]).out.starts_with("OK "),
+        "crash: not restarted (core-start starts a new one)",
+        "crash: restarted",
+    );
     let p2 = m.pid("concord.pid");
     c.check(p2 != p1, "new core pid", "same pid");
-    c.check(
-        file_grep(&calls, &format!("locked={}", m.pid("concordd.pid"))),
-        "scripts run with the daemon's lock (CONCORD_LOCKED)",
-        "lock not passed",
-    );
-    // the stub logs "ebpf up" while the watchdog still holds the lock: give it a moment to drop it
-    c.check(wait_until(30, || m.no_lock()), "lock released after the restart", "lock left behind");
-    // lock busy: the restart waits
-    mkdirs(d.join("run/api.lock"));
-    write(d.join("run/api.lock/pid"), format!("{}\n", std::process::id()));
-    write(&calls, "");
-    kill(&p2, "9");
-    sleep(1.5);
-    c.check(!file_grep(&calls, "ebpf down"), "lock busy: crash handling waits", "ran while the lock was held");
-    rm(d.join("run/api.lock"));
-    c.check(
-        wait_for(&calls, 80, "ebpf down"),
-        "lock free again: crash handled (retry)",
-        "no retry after the lock was freed",
-    );
-    c.check(wait_for(&calls, 120, "ebpf up"), "restarted after the retry", "no restart after the retry");
-    // more than WATCHDOG_MAX crashes: give up
-    let p3 = m.pid("concord.pid");
-    write(&calls, "");
-    kill(&p3, "9");
-    c.check(
-        wait_for(&d.join("run/last_error"), 120, "已停止自动重启"),
-        "gives up after WATCHDOG_MAX crashes",
-        "did not give up",
-    );
-    // stop: no restart
+    c.check(wait_until(30, || m.no_lock()), "no lock left behind", "lock left behind");
+    // stop: not a crash
+    m.b(&["ctl", "core-stop"]);
     m.b(&["ctl", "core-start", ""]);
     let p4 = m.pid("concord.pid");
     write(&calls, "");
     c.check(m.b(&["ctl", "core-stop"]).out.starts_with("OK"), "core-stop", "");
     sleep(2.5);
     c.check(!proc_alive(&p4), "core stopped", "core still running");
-    c.check(!has(&calls, "^ebpf "), "stop is not a crash", "stop treated as a crash");
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "stop is not a crash", "stop treated as a crash");
     c.check(!exists(d.join("run/concord.pid")), "pid file removed", "pid file left");
     // daemon restart adopts a running core
     m.b(&["ctl", "core-start", ""]);
@@ -256,9 +235,12 @@ fn daemon() {
     c.has(&slog, &format!("watching the running core (pid {p5})"), "restarted daemon adopts the core (pidfd)");
     write(&calls, "");
     kill(&p5, "9");
-    c.check(wait_for(&calls, 40, "ebpf down"), "adopted core's crash noticed", "adopted core crash missed");
-    c.check(wait_for(&calls, 60, "ebpf up"), "adopted core restarted", "adopted core not restarted");
-    m.b(&["ctl", "core-stop"]);
+    c.check(
+        wait_for(&slog, 40, "core exited unexpectedly (status -1); not restarted"),
+        "adopted core's crash noticed",
+        "adopted core crash missed",
+    );
+    c.check(!has(&calls, "^ebpf \\|^service rules"), "adopted core's crash: no data plane command", read(&calls));
 
     // ---- updater: due profile updated at once (grace 0), failure retried later, no busy loop
     write(d.join("profiles/pa/url"), "https://sub.example.com/a\n");
@@ -299,7 +281,11 @@ fn daemon() {
     );
     sleep(1.0);
     let n = count(&calls, "profile-dl https://sub.example.com/b");
-    c.check(n == 1, "updater: failed profile waits 30 min (no retry loop)", format!("updater retried {n} times"));
+    c.check(
+        n == 1,
+        "updater: failed profile waits (no retry loop; worker.go retry delay)",
+        format!("updater retried {n} times"),
+    );
     let r: i64 = read(d.join("profiles/pb/meta"))
         .lines()
         .find_map(|l| l.strip_prefix("retry_at=").map(|v| v.parse().unwrap_or(0)))
@@ -321,10 +307,9 @@ fn daemon() {
     write(d.join("profiles/pa/meta"), format!("name=A\ninterval=1\nupdated={}\n", now()));
 
     // ---- time limits: nothing a script does can hold a panel request or the state lock forever
-    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy), app
-    // icons straight from the APK (no BB, no icon cache: common/apk.rs), proxy-group icons
+    // (r8-fix32: a hung `toybox nc -u` in diag kept the lock and every panel button busy),
+    // proxy-group icons
     let apk = t.join("apk");
-    apk::make(&apk);
     mkdirs(t.join("fbin"));
     mkdirs(t.join("www"));
     write(t.join("pk.list"), "com.example.chat 10100 0 /data/user/0/com.example.chat default 3003\ncom.example.video 10101 0 x default 3003\ncom.example.plain 10102 0 x default 3003\n");
@@ -415,9 +400,8 @@ fn daemon() {
     let (code, body) = m.api("GET", "a=update&op=check");
     let ms = elapsed_ms(t0);
     c.check(
-        code == "200"
-            && json_ok(&body, r#"assert all("3 秒内没有完成" in j[k]["detail"] for k in ("module","core")), j"#),
-        "hung update check: each part {error, detail}",
+        code == "200" && json_ok(&body, r#"assert "3 秒内没有完成" in j["module"]["detail"] and "core" not in j, j"#),
+        "hung update check: {error, detail}",
         format!("update check: {code} {body}"),
     );
     c.check(
@@ -502,54 +486,15 @@ fn daemon() {
     rm(t.join("stop.hang"));
     m.b(&["ctl", "core-stop"]);
 
-    // app icons: no BB in the environment, no cached icons, a fake pm and real (test) APKs
+    // app icons from the APKs are gone (apk.rs deleted: NetProxy has no APK icon reader); the panel
+    // shows its placeholder
     let body_bytes = || std::fs::read(t.join("body")).unwrap_or_default();
-    let exp = |n: &str| std::fs::read(apk.join("expect").join(n)).unwrap_or_default();
     let (code, _) = m.api("GET", "a=appicon&p=com.example.chat");
-    c.check(
-        code == "200" && body_bytes() == exp("chat.icon"),
-        "appicon: obfuscated names, xxxhdpi bitmap chosen",
-        format!("appicon chat: {code}"),
-    );
-    let h = m.headers("a=appicon&p=com.example.chat");
-    c.check(
-        h.to_ascii_lowercase().contains("x-app-label: %e8%81%8a%e5%a4%a9"),
-        "appicon: zh-CN label (X-App-Label)",
-        format!("label header: {h}"),
-    );
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.video");
-    c.check(
-        code == "200" && body_bytes() == exp("video.icon"),
-        "appicon: adaptive icon -> foreground WebP (sparse table)",
-        format!("appicon video: {code}"),
-    );
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
-    c.check(code == "404", "appicon: framework icon -> 404 (panel placeholder)", format!("appicon plain: {code}"));
-    let pmc = t.join("pm.calls");
-    let n = count(&pmc, "list packages -f");
-    c.check(n == 1, "pm list packages -f once for all icons", format!("pm list -f ran {n} times"));
-    c.check(!file_grep(&pmc, "pm path"), "no pm path per package", "pm path per package");
-    let (_, body) = m.api("GET", "a=apps");
-    c.check(
-        body.contains("\"n\":\"聊天\"") && body.contains("\"n\":\"Video Player\""),
-        "apps: labels from the APKs",
-        format!("apps labels: {body}"),
-    );
-    let none = read(d.join("run/icons/com.example.plain.png.none"));
-    c.check(
-        none.contains(&mtime(apk.join("plain.apk")).to_string()),
-        "no-icon cache records the APK's mtime",
-        format!(".none content: {none}"),
-    );
-    // an app update (new APK mtime) is read again
-    copy(apk.join("chat.apk"), apk.join("plain.apk"));
-    set_mtime(apk.join("plain.apk"), 1893456000); // 2030-01-01
-    let (code, _) = m.api("GET", "a=appicon&p=com.example.plain");
-    c.check(code == "200", "updated APK read again despite the no-icon cache", format!("after update: {code}"));
+    c.check(code == "404", "appicon: gone (unknown action)", format!("appicon: {code}"));
 
     // proxy-group icons: fetched once, cached, same origin; failures remembered, bad URLs refused
     let www = t.join("www");
-    copy(apk.join("expect/chat.icon"), www.join("icon.png"));
+    write(www.join("icon.png"), apk::png([200, 40, 40], 48));
     write(
         www.join("i.svg"),
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 2 2\"><rect width=\"2\" height=\"2\"/></svg>",
@@ -632,9 +577,9 @@ fn daemon() {
         code == "200"
             && json_ok(
                 &body,
-                r#"m,c=j["module"],j["core"]; assert m["error"]=="无法读取 update.json" and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert c["error"]=="无法读取核心 Release" and "api.github.com" in c["detail"] and "超时（连接 8 秒 / 总共 20 秒）" in c["detail"], c"#,
+                r#"m=j["module"]; assert m["error"]=="无法读取 update.json" and "raw.githubusercontent.com" in m["detail"] and "curl 28" in m["detail"], m; assert "core" not in j, j"#,
             ),
-        "update check: each part says its host and curl's reason",
+        "update check: says its host and curl's reason",
         format!("update check parts: {code} {body}"),
     );
     c.has(&slog, "upgrade: check failed: module", "update check failure in service.log");
@@ -646,153 +591,30 @@ fn daemon() {
         format!("module upgrade: {code} {body}"),
     );
     write(t.join("gh.mode"), "dns\n");
-    let (code, body) = m.api("POST", "a=update&op=core");
+    let (code, body) = m.api("POST", "a=update&op=module");
     c.check(
         code == "500"
-            && body.contains("\"error\":\"读取核心 Release 失败：api.github.com：域名解析失败")
+            && body.contains("\"error\":\"读取 update.json 失败：raw.githubusercontent.com：域名解析失败")
             && body.contains("Could not resolve host"),
-        "core upgrade: DNS failure in words",
-        format!("core upgrade: {code} {body}"),
+        "module upgrade: DNS failure in words",
+        format!("module upgrade dns: {code} {body}"),
     );
     c.check(m.no_lock(), "lock released after a failed upgrade", "lock left after an upgrade");
     write(t.join("gh.mode"), "ok\n");
-    let (code, body) = m.api("GET", "a=update&op=check&channel=alpha");
+    let (code, body) = m.api("GET", "a=update&op=check");
     c.check(
-        code == "200"
-            && json_ok(
-                &body,
-                r#"assert j["module"]=={"installed":"","latest":"v2","available":True}, j; assert j["core"]["latest"]=="v9.9.9" and j["core"]["available"] is True, j"#,
-            ),
-        "update check: versions from update.json and the releases",
+        code == "200" && json_ok(&body, r#"assert j=={"module":{"installed":"","latest":"v2","available":True}}, j"#),
+        "update check: versions from update.json",
         format!("update check ok: {code} {body}"),
     );
-    let (code, _) = m.api("GET", "a=update&op=check&channel=beta");
-    c.check(code == "400", "update check: bad channel refused", format!("bad channel: {code}"));
-    // core upgrade: upstream's release assets are dynamically linked and have no eBPF data plane;
-    // the module's static core stays (the fake GitHub serves $T/gh.asset as the asset)
-    let core0 = std::fs::read(d.join("bin/concord")).unwrap_or_default();
-    for (dynamic, why, what) in [
-        (true, "v9.9.9 的核心是动态链接的上游发布版", "dynamic"),
-        (false, "v9.9.9 的核心不带 eBPF 数据面", "static without eBPF"),
-    ] {
-        std::fs::write(t.join("gh.asset"), fake_core_elf(dynamic, false)).unwrap();
-        let (code, body) = m.api("POST", "a=update&op=core");
-        c.check(
-            code == "500"
-                && body.contains(why)
-                && std::fs::read(d.join("bin/concord")).unwrap_or_default() == core0
-                && !d.join("bin/concord.user").exists()
-                && m.no_lock(),
-            format!("core upgrade: an upstream asset ({what}) refused, the core kept"),
-            format!("core upgrade {what}: {code} {body}"),
-        );
-    }
-    rm(t.join("gh.asset"));
+    let (code, _) = m.api("POST", "a=update&op=core");
+    c.check(code == "400", "core upgrade: gone (bad op)", format!("op=core: {code}"));
 
-    // ---- exit address through the core's probe listener (fake listener checks the proxy request)
-    let pp = free_port();
-    sed_key(&ini, "PROBE_PORT", &pp.to_string());
+    // the exit address lookup (a=exitip, exitip.rs) is gone: NetProxy has none
+    let (code, _) = m.api("GET", "a=exitip");
+    c.check(code == "404", "exitip: gone (unknown action)", format!("exitip: {code}"));
     m.b(&["ctl", "core-stop"]);
     rm(d.join("run/concord.pid"));
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "200" && body.contains("\"running\":false"),
-        "exitip: core stopped -> running:false (not an error answer)",
-        format!("exitip stopped: {code} {body}"),
-    );
-    m.api("POST", "a=core&op=start");
-    // the core's probe listener (was probe.py): logs each request line, wants the panel token,
-    // answers the exit lookup ("ok") or fails like a dead node ("down")
-    let plog = t.join("probe.log");
-    let probe = |mode: &'static str| {
-        let log = plog.clone();
-        let want = format!("Basic {}", b64(b"probe:tok"));
-        http::serve_until_drop(pp, move |mut c| {
-            use std::io::{Read, Write};
-            let mut buf = vec![0u8; 4096];
-            let n = c.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            append(&log, format!("{}\n", req.split("\r\n").next().unwrap_or("")));
-            let ans: Vec<u8> = if !req.contains(&want) {
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec()
-            } else if mode == "down" {
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\ndial failed".to_vec()
-            } else if req.starts_with("GET http://ip-api.com/json/") {
-                let b = br#"{"status":"success","country":"Singapore","countryCode":"SG","city":"Singapore","org":"Example Net","as":"AS1 X","query":"203.0.113.7"}"#;
-                let mut r =
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len())
-                        .into_bytes();
-                r.extend_from_slice(b);
-                r
-            } else {
-                b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec()
-            };
-            let _ = c.write_all(&ans);
-        })
-    };
-    let prb = probe("ok");
-    sleep(0.5);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "200"
-            && body.contains("\"ip\":\"203.0.113.7\"")
-            && body.contains("\"countryCode\":\"SG\"")
-            && body.contains("\"org\":\"Example Net\""),
-        "exitip: through the core's probe listener",
-        format!("exitip: {code} {body}"),
-    );
-    c.check(
-        has(&plog, "^GET http://ip-api.com/json/"),
-        "exitip: absolute-form proxy request with the panel token",
-        format!("probe log: {}", read(&plog)),
-    );
-    drop(prb);
-    let prb = probe("down");
-    sleep(0.5);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "502"
-            && body.contains("\"error\":\"出口查询失败\"")
-            && body.contains("HTTP 502")
-            && body.contains("dial failed"),
-        "exitip: node down -> 502 with the core's answer",
-        format!("exitip down: {code} {body}"),
-    );
-    drop(prb);
-    let (code, body) = m.api("GET", "a=exitip");
-    c.check(
-        code == "502" && body.contains(&format!("127.0.0.1:{pp} 没有打开")),
-        "exitip: no listener -> says the port and what to do",
-        format!("exitip refused: {code} {body}"),
-    );
-    c.has(&slog, "exitip: ", "exitip failure logged");
-    // UPDATE_VIA_CORE=1 with the core running: the update requests go to the probe listener, the
-    // token only in curl's -K config file, never on its command line
-    sed_key(&ini, "UPDATE_VIA_CORE", "1");
-    write(&cc, "");
-    let (code, _) = m.api("GET", "a=update&op=check");
-    c.check(
-        code == "200" && file_grep(&cc, &format!("-x http://127.0.0.1:{pp} -K ")),
-        "update via core: through the probe listener (-x, -K)",
-        format!("update via core: {code} {}", read(&cc)),
-    );
-    c.check(
-        file_grep(&cc, "proxy-user = \"probe:tok\""),
-        "update via core: credentials in the -K file",
-        format!("no proxy-user in -K file: {}", read(&cc)),
-    );
-    let on_cmdline = read(&cc).lines().any(|l| l.starts_with("curl ") && l.contains("probe:tok"));
-    c.check(!on_cmdline, "update via core: token not on the command line", "token on curl's command line");
-    m.b(&["ctl", "core-stop"]);
-    rm(d.join("run/concord.pid"));
-    write(&cc, "");
-    let (code, _) = m.api("GET", "a=update&op=check");
-    c.check(
-        code == "200" && !file_grep(&cc, " -x "),
-        "update via core: direct while the core is stopped",
-        format!("via core while stopped: {}", read(&cc)),
-    );
-    sed_key(&ini, "UPDATE_VIA_CORE", "0");
 
     m.b(&["web", "stop"]);
     c.done();

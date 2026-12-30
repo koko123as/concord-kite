@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::http::{percent_decode, Request, Response};
 use crate::settings::{ini_set, Def, Ini};
 use crate::util::{
-    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_ebpf, run_service,
-    tail_lines, token, valid_id, Limit, Out, Paths, STATE_LOCK,
+    alive, cat, current_id, digits, json_str, kv_get, mtime, nonempty, read_text, redact, run_service, tail_lines,
+    token, valid_id, Limit, Out, Paths, STATE_LOCK,
 };
 
 type R = Result<Response, Response>;
@@ -261,14 +261,13 @@ fn api(p: &Paths, req: &Request) -> R {
         }
         "revisions" => revisions(&c),
         "geo_update" => geo_update(&c),
-        "appicon" => appicon(&c),
         "groupicon" => groupicon(&c),
         "update" => update(&c),
         "logs" => logs(&c),
         "resources" => Ok(json("200 OK", resources(p))),
         "diag" => diag(&c),
-        "exitip" => exitip(&c),
-        "ebpf_probe" => ebpf_probe(&c),
+        "ebpf_diag" => ebpf_diag(&c),
+        "mode" => mode(&c),
         _ => Err(fail("unknown action", "404 Not Found")),
     }
 }
@@ -310,31 +309,31 @@ fn status(c: &Ctx) -> R {
             r
         }
     };
-    let dpa = cat(&p.run.join("dataplane"));
-    let ign = cat(&p.run.join("ebpf.ignored"));
     Ok(json(
         "200 OK",
         format!(
-            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"dataplaneActive\":{},\"ebpfIgnored\":{},\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsHijack\":{},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"cnDirect\":{},\"wifiDirect\":{},\"localPlane\":{},\"configAt\":{}}}",
+            "{{\"running\":{},\"pid\":{},\"version\":{},\"dataplane\":\"ebpf\",\"controllerPort\":{},\"current\":{},\"currentName\":{},\"mode\":{},\"lastError\":{},\"dnsMode\":{{\"local\":{},\"shared\":{}}},\"watchdog\":{},\"updater\":{},\"fake6\":{},\"wifiPolicy\":{},\"localPlane\":{{\"setting\":{}}},\"configAt\":{}}}",
             pid.is_some(),
             pid.unwrap_or(0),
             json_str(&ver),
-            json_str(&dpa),
-            json_str(&ign),
             c.ini.controller_port(),
             json_str(&cur),
             json_str(&name),
             json_str(&mode),
             json_str(&le),
-            json_str(&c.ini.raw("DNS_HIJACK").unwrap_or("").to_string()),
+            // the saved eBPF DNS preference per path (was dnsHijack, DNS_HIJACK; gen projects off
+            // while the actual mode is direct)
+            json_str(&c.ini.get("EBPF_LOCAL_DNS_MODE")),
+            json_str(&c.ini.get("EBPF_SHARED_DNS_MODE")),
             json_str(&wd),
             json_str(&up),
             crate::fake6::status_json(p, &c.ini),
-            // the rule-order gate of eBPF CN direct, as the last generation decided (cngate.rs)
-            crate::cngate::status_json(&p.run),
-            // Wi-Fi auto direct (WIFI_DIRECT_SSIDS): the list, the Wi-Fi seen, who set the mode (wifidirect.rs)
-            crate::wifidirect::status_json(p, &c.ini),
-            crate::ebpf::local_plane_status(p, &c.ini),
+            // Wi-Fi policy (docs/ebpf-config.md §12.4): enabled, mode, wifi, ssid, active,
+            // defaultMode, note (wifipolicy.rs)
+            crate::wifipolicy::status_json(p, &c.ini),
+            // EBPF_LOCAL_DATA_PLANE (socket_assign / cgroup); what the kernel makes of it is in
+            // ?a=ebpf_diag (the kited-era state from GET /ebpf is gone)
+            json_str(&c.ini.get("EBPF_LOCAL_DATA_PLANE")),
             // when the running profile was last generated: the panel reads groups / mode again
             mtime(&p.run.join("profile.gen.yaml")).unwrap_or(0)
         ),
@@ -629,7 +628,7 @@ fn settings(c: &Ctx) -> R {
             Some(d) => def.validate(d, v).map_err(|e| bad(&e))?,
         }
     }
-    let (mut changed, mut tp, mut regen, mut upd, mut rs, mut dpi) = (Vec::new(), false, false, false, false, false);
+    let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
             // DATAPLANE: no-op since r8-fix29 (eBPF only); never written
@@ -647,64 +646,23 @@ fn settings(c: &Ctx) -> R {
             return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
         }
         changed.push(k.clone());
-        tp |= d.dp;
         regen |= d.regen;
         upd |= d.upd;
-        rs |= d.restart;
     }
     if upd {
         crate::updater::wake();
     }
-    let mut res = String::new();
-    if rs && c.running() {
-        // core IPv6 + listener + ip6tables all change: full restart
-        let o = run_service(c.p, &["restart"], true, Limit::Start);
-        let all = format!("{}{}", o.stdout, o.stderr);
-        if o.timed_out {
-            res = format!("核心重启超时（{} 秒），已终止", Limit::Start.secs());
-        } else if o.code == 0 {
-            res = "核心已重启".into();
-            if all.contains("IPv6 TProxy up") {
-                res.push_str("，IPv6 透明代理已启用");
-            }
-            if let Some(w) = all.lines().filter(|l| l.contains("WARN: ") && l.contains("IPv6")).last() {
-                res.push_str(&format!("；{}", w.split("WARN: ").last().unwrap_or("")));
-            }
-        } else {
-            res = format!("核心重启失败：{}", tail_lines(&redact(&all, &c.tok), 1));
-        }
-        tp = false;
-        regen = false;
+    // the Wi-Fi policy reads WIFI_* itself: let it look again now (wifipolicy.rs)
+    if changed.iter().any(|k| k.starts_with("WIFI_")) {
+        crate::wifipolicy::wake();
     }
-    // a key the core's ebpf: section is made from (regen): the profile is generated and applied
-    // first, so the core reloads its data plane with it before the helper rules follow (apply
-    // after `rules up` left the core on the old section until something else applied)
+    // a key the kite-ebpf listener is made from (regen): the profile is generated and applied, the
+    // core closes the old listener and builds the new one (docs/ebpf-config.md §9); schema 6 has
+    // no helper rules and no restart keys
     let applied = if regen { Some(c.apply_json()) } else { None };
-    if tp && c.running() {
-        // `service rules up` takes the helper rules down first
-        let o = run_ebpf(c.p, &["up"], true, Limit::Dataplane);
-        if o.timed_out {
-            res = format!("eBPF 数据面应用超时（{} 秒），已终止（当前没有接管流量）", Limit::Dataplane.secs());
-        } else if o.code == 0 {
-            res = "eBPF 数据面已重新应用".into();
-            let ign = cat(&c.p.run.join("ebpf.ignored"));
-            if !ign.is_empty() {
-                res.push_str(&format!("；未按设置生效：{}", ign.lines().collect::<Vec<_>>().join("；")));
-            }
-        } else {
-            let le = redact(&read_text(&c.p.run.join("last_error")).unwrap_or_default(), &c.tok);
-            let mut why = le.lines().next().unwrap_or("").to_string();
-            if why.is_empty() {
-                why = tail_lines(&redact(&format!("{}{}", o.stdout, o.stderr), &c.tok), 1);
-            }
-            res = format!("eBPF 数据面应用失败：{why}（没有可退回的数据面，当前没有接管流量）");
-        }
-    }
+    let mut res = String::new();
     if dpi {
-        res = format!(
-            "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）{}",
-            if res.is_empty() { String::new() } else { format!("；{res}") }
-        );
+        res = "iptables 数据面已在 r8-fix29 移除，数据面固定为 eBPF（DATAPLANE 设置已忽略）".into();
     }
     let mut extra = format!("\"changed\":{},\"message\":{}", json_str(&changed.join(" ")), json_str(&res));
     if let Some(a) = applied {
@@ -714,7 +672,7 @@ fn settings(c: &Ctx) -> R {
     Ok(ok(&extra))
 }
 
-// ------------------------------------------------------------------ apps / icons
+// ------------------------------------------------------------------ apps
 fn apps(p: &Paths) -> String {
     let sp = p.run.join("syspkgs");
     let stale = !nonempty(&sp) || mtime(&p.pkg_list).unwrap_or(0) > mtime(&sp).unwrap_or(0);
@@ -743,179 +701,25 @@ fn apps(p: &Paths) -> String {
         .collect();
     others.sort_unstable();
     let mut items = Vec::new();
-    let mut known = std::collections::HashSet::new();
     for l in list.lines() {
         let mut f = l.split_whitespace();
         let (Some(pk), Some(uid)) = (f.next(), f.next()) else { continue };
-        known.insert(pk.to_string());
         if !pk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
             || !uid.bytes().all(|b| b.is_ascii_digit())
         {
             continue;
         }
-        // the app's label once its icon was read from the APK (run/icons/<pkg>.label)
-        let n = read_text(&p.run.join("icons").join(format!("{pk}.label")))
-            .and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string()))
-            .filter(|l| !l.is_empty())
-            .map(|l| format!(",\"n\":{}", json_str(&l)))
-            .unwrap_or_default();
         // other users that have it (`us`, only when there are any)
         let us: Vec<String> =
             others.iter().filter(|u| crate::apps::installed(p, &u.to_string(), pk)).map(|u| u.to_string()).collect();
         let us = if us.is_empty() { String::new() } else { format!(",\"us\":[{}]", us.join(",")) };
         items.push(format!(
-            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{n}{us}}}",
+            "{{\"p\":\"{pk}\",\"u\":{},\"s\":{}{us}}}",
             uid.trim_start_matches('0').parse::<u64>().unwrap_or(0),
             sys.contains(pk) as u8
         ));
     }
-    icon_housekeeping(p, &known);
     format!("{{\"apps\":[{}]}}", items.join(","))
-}
-
-/// drop icons of uninstalled apps, anything older than 7 days, keep the folder under 8 MB; at
-/// most every 6 hours
-fn icon_housekeeping(p: &Paths, known: &std::collections::HashSet<String>) {
-    let ic = p.run.join("icons");
-    if !ic.is_dir() {
-        return;
-    }
-    let stamp = p.run.join("icons.stamp");
-    let now = crate::util::now_secs();
-    if mtime(&stamp).map(|t| now.saturating_sub(t) < 360 * 60).unwrap_or(false) {
-        return;
-    }
-    let _ = fs::write(&stamp, "");
-    let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
-    for e in fs::read_dir(&ic).into_iter().flatten().flatten() {
-        let path = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        let pkg = name
-            .strip_suffix(".png")
-            .or_else(|| name.strip_suffix(".none"))
-            .or_else(|| name.strip_suffix(".label"))
-            .unwrap_or(&name)
-            .to_string();
-        let pkg = pkg.strip_suffix(".png").unwrap_or(&pkg).to_string();
-        let mt = mtime(&path).unwrap_or(0);
-        if !known.contains(&pkg) || now.saturating_sub(mt) > 7 * 86400 {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        files.push((mt, fs::metadata(&path).map(|m| m.len()).unwrap_or(0), path));
-    }
-    files.sort();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    for (_, sz, path) in files {
-        if total <= 8 * 1024 * 1024 {
-            break;
-        }
-        let _ = fs::remove_file(&path);
-        total -= sz;
-    }
-}
-
-fn appicon(c: &Ctx) -> R {
-    let pkg = c.q("p");
-    if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
-        return Err(bad("bad package"));
-    }
-    let ic = c.p.run.join("icons");
-    let _ = fs::create_dir_all(&ic);
-    let f = ic.join(format!("{pkg}.png"));
-    let none = ic.join(format!("{pkg}.png.none"));
-    let lab = ic.join(format!("{pkg}.label"));
-    let apk = apk_path(c.p, &pkg);
-    let am = apk.as_deref().and_then(mtime).unwrap_or(0);
-    // a cached answer holds while the APK is the same file (an app update changes its mtime)
-    let fresh_png = nonempty(&f) && mtime(&f).unwrap_or(0) >= am;
-    let fresh_none = none.exists() && {
-        let t = cat(&none);
-        apk.is_none() || t.trim() == am.to_string()
-    };
-    if !fresh_png && !fresh_none {
-        if let Some(a) = apk.as_deref() {
-            extract_icon(a, am, &f, &none, &lab);
-        } else {
-            let _ = fs::write(&none, "");
-        }
-    }
-    let label = read_text(&lab).and_then(|t| t.split_once('\n').map(|(_, l)| l.trim().to_string())).unwrap_or_default();
-    let with_label = |mut r: Response| {
-        if !label.is_empty() {
-            r.headers.push(("X-App-Label", crate::http::percent_encode(&label)));
-        }
-        r
-    };
-    let data = fs::read(&f).unwrap_or_default();
-    if data.is_empty() || (none.exists() && !nonempty(&f)) {
-        return Err(with_label(fail("no icon", "404 Not Found")));
-    }
-    let ct = crate::apk::image_type(&data).unwrap_or("image/png");
-    Ok(with_label(out("200 OK", ct, data)))
-}
-
-/// APK of an installed package: `pm list packages -f` once (cached in run/pkgapks until
-/// packages.list changes), `pm path` for one that is not in the list, /data/app last
-fn apk_path(p: &Paths, pkg: &str) -> Option<std::path::PathBuf> {
-    let cache = p.run.join("pkgapks");
-    let stale = !cache.exists() || mtime(&p.pkg_list).unwrap_or(0) > mtime(&cache).unwrap_or(0);
-    let find = |t: &str| {
-        t.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| *k == pkg).map(|(_, v)| std::path::PathBuf::from(v)))
-    };
-    let mut text = cat(&cache);
-    if stale || find(&text).is_none() && crate::util::now_secs().saturating_sub(mtime(&cache).unwrap_or(0)) > 60 {
-        let o = pm(&["list", "packages", "-f"]);
-        let mut s = String::new();
-        for l in o.lines() {
-            let l = l.trim_end_matches('\r').trim_start_matches("package:");
-            if let Some((path, name)) = l.rsplit_once('=') {
-                if path.ends_with(".apk") && !name.is_empty() && !name.contains(' ') {
-                    s.push_str(&format!("{name} {path}\n"));
-                }
-            }
-        }
-        if !s.is_empty() {
-            let _ = crate::util::write_atomic(&cache, s.as_bytes(), 0o644);
-            text = s;
-        } else {
-            // remember the attempt (no busy retries when pm cannot answer)
-            let _ = crate::util::write_atomic(&cache, text.as_bytes(), 0o644);
-        }
-    }
-    if let Some(a) = find(&text).filter(|a| a.is_file()) {
-        return Some(a);
-    }
-    let o = pm(&["path", pkg]);
-    if let Some(a) =
-        o.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix("package:")).map(std::path::PathBuf::from)
-    {
-        if a.is_file() {
-            return Some(a);
-        }
-    }
-    // /data/app/<pkg>-*/base.apk, /data/app/~~*/<pkg>-*/base.apk
-    let app = std::path::Path::new("/data/app");
-    let pre = format!("{pkg}-");
-    for e in fs::read_dir(app).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&pre) {
-            let b = e.path().join("base.apk");
-            if b.is_file() {
-                return Some(b);
-            }
-        } else if n.starts_with("~~") {
-            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                if e2.file_name().to_string_lossy().starts_with(&pre) {
-                    let b = e2.path().join("base.apk");
-                    if b.is_file() {
-                        return Some(b);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// `pm ARGS` (starts a JVM, about a second) with a time limit; its stdout
@@ -923,25 +727,6 @@ fn pm(args: &[&str]) -> String {
     let mut c = std::process::Command::new("pm");
     c.args(args);
     crate::util::run_limited(c, None, Limit::Quick.dur()).stdout
-}
-
-fn extract_icon(apk: &Path, am: u64, f: &Path, none: &Path, lab: &Path) {
-    let info = crate::apk::app_info(apk);
-    if let Some(l) = info.as_ref().and_then(|i| i.label.as_ref()) {
-        let _ = fs::write(lab, format!("{am}\n{}\n", l.replace('\n', " ")));
-    }
-    match info.and_then(|i| i.icon) {
-        Some(b) => {
-            let tmp = f.with_extension("png.tmp");
-            if fs::write(&tmp, &b).is_ok() && fs::rename(&tmp, f).is_ok() {
-                let _ = fs::remove_file(none);
-            }
-        }
-        None => {
-            let _ = fs::remove_file(f);
-            let _ = fs::write(none, format!("{am}\n"));
-        }
-    }
 }
 
 // ------------------------------------------------------------------ proxy-group icons
@@ -971,7 +756,7 @@ fn groupicon(c: &Ctx) -> R {
             let ok = crate::fetch::icon(c.p, &u, &tmp, std::time::Instant::now() + Limit::Icon.dur()).is_ok();
             let data = fs::read(&tmp).unwrap_or_default();
             let _ = fs::remove_file(&tmp);
-            if ok && crate::apk::image_type(&data).is_some() {
+            if ok && image_type(&data).is_some() {
                 let _ = fs::write(&f, &data);
                 let _ = fs::remove_file(&none);
             } else {
@@ -980,13 +765,31 @@ fn groupicon(c: &Ctx) -> R {
         }
     }
     let data = fs::read(&f).unwrap_or_default();
-    let Some(ct) = crate::apk::image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
+    let Some(ct) = image_type(&data) else { return Err(fail("no icon", "404 Not Found")) };
     let mut r = out("200 OK", ct, data);
     // an SVG opened by itself must not run anything on this origin
     r.headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".into()));
     r.headers.push(("Cache-Control", "private, max-age=86400".into()));
     r.headers.retain(|h| !(h.0 == "Cache-Control" && h.1 == "no-store"));
     Ok(r)
+}
+
+/// Content type of an image by its first bytes (the formats the panel shows; was apk.rs)
+fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if b.starts_with(b"\0\0\x01\0") {
+        Some("image/x-icon")
+    } else {
+        let head = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
+        head.contains("<svg").then_some("image/svg+xml")
+    }
 }
 
 fn fnv64(b: &[u8]) -> u64 {
@@ -1086,51 +889,19 @@ fn geo_update(c: &Ctx) -> R {
 }
 
 fn update(c: &Ctx) -> R {
-    let op = c.q("op");
-    let ch = c.q("channel");
-    if !matches!(ch.as_str(), "" | "auto" | "release" | "alpha") {
-        return Err(bad("bad channel"));
-    }
-    match op.as_str() {
-        "check" | "" => {
-            let ch = if ch.is_empty() { "release" } else { &ch };
-            // no state lock: a check changes nothing; both parts are bounded (update.rs)
-            Ok(json("200 OK", crate::update::check(c.p, ch)))
-        }
-        "module" | "core" => {
+    // the core has no update of its own (NetProxy has none): only the module's check and upgrade
+    match c.q("op").as_str() {
+        // no state lock: a check changes nothing; it is bounded (update.rs)
+        "check" | "" => Ok(json("200 OK", crate::update::check(c.p))),
+        "module" => {
             c.post_only()?;
             let _g = lock!(c);
-            let ch = if ch.is_empty() { "auto" } else { &ch };
-            let r = if op == "module" { crate::update::module(c.p) } else { crate::update::core(c.p, ch, true) };
-            match r {
+            match crate::update::module(c.p) {
                 Ok(m) => Ok(ok(&format!("\"message\":{}", json_str(&m)))),
                 Err(e) => Err(fail(&e, "500 Internal Server Error")),
             }
         }
         _ => Err(bad("bad op")),
-    }
-}
-
-/// a=exitip: the core's exit address, looked up through the core (crate::exitip)
-fn exitip(c: &Ctx) -> R {
-    if !c.running() {
-        // not a failure of the lookup: the panel asks right as the core stops or restarts
-        return Ok(json("200 OK", "{\"ok\":false,\"running\":false,\"error\":\"核心未运行\"}".into()));
-    }
-    let port = c.ini.num("PROBE_PORT", 7894) as u16;
-    match crate::exitip::lookup(port, &c.tok, Duration::from_secs(10), crate::exitip::PROVIDERS) {
-        Ok(i) => Ok(json("200 OK", crate::exitip::to_json(&i, port))),
-        Err(e) => {
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            // one line per new reason, not one per dashboard poll
-            if let Ok(mut l) = LAST.lock() {
-                if *l != e {
-                    crate::util::log(c.p, "concordd", &format!("exitip: {e}"));
-                    *l = e.clone();
-                }
-            }
-            Err(fail_d("出口查询失败", &redact(&e, &c.tok), "502 Bad Gateway"))
-        }
     }
 }
 
@@ -1180,32 +951,106 @@ fn diag(c: &Ctx) -> R {
     Ok(text(s))
 }
 
-/// eBPF capability diagnosis (`concordd ebpf probe --json`, ebpfprobe.rs): `{tc, lpm_v4, lpm_v6,
-/// cgroup_sock, btf, kernel, ok, reasons[], conclusion, warnings[], items[], checks[], at}`. A read
-/// (no state lock, GET or POST); run in a child with a cap, one at a time. `ok:false` is a normal
-/// answer (200): the reasons are the content.
-fn ebpf_probe(c: &Ctx) -> R {
-    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_g) = PROBE.try_lock() else {
+/// a=ebpf_diag (GET): the core's eBPF preflight for the current settings, run by concordd
+/// (`concord tools ebpf status --json`, docs/ebpf-config.md §11); `scope` = configured (default) /
+/// all / local / shared; `raw=1` answers the report itself (snake_case fields as the core writes
+/// them) instead of the readable text.
+fn ebpf_diag(c: &Ctx) -> R {
+    static DIAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_g) = DIAG.try_lock() else {
         return Err(fail("eBPF 诊断正在进行，请稍后再试", "409 Conflict"));
     };
-    let o = run_ebpf(c.p, &["probe", "--json"], false, Limit::Quick);
-    if o.timed_out {
-        return Err(timeout("eBPF 诊断", Limit::Quick));
+    let scope = qs(&c.req.query, "scope");
+    let raw = qs(&c.req.query, "raw") == "1";
+    match crate::ebpfdiag::run(c.p, &c.ini, &scope, raw) {
+        Ok(crate::ebpfdiag::Diag::Raw(r)) => Ok(ok(&format!("\"report\":{r}"))),
+        Ok(crate::ebpfdiag::Diag::Text(t)) => Ok(ok(&format!("\"text\":{}", json_str(&t)))),
+        Err(e) => Err(fail_d("eBPF 诊断失败", &e, "500 Internal Server Error")),
     }
-    match crate::json::parse(o.stdout.trim()) {
-        Ok(v) if v.get("ok").is_some() => Ok(json("200 OK", crate::json::compact(&v))),
-        _ => {
-            let why = o.stderr.trim();
-            let d = if why.is_empty() { format!("退出码 {}", o.code) } else { why.to_string() };
-            Err(fail_d("eBPF 诊断失败", &d, "500 Internal Server Error"))
+}
+
+/// a=mode: GET the default / actual / core mode; POST `mode=rule|global|direct` saves the default
+/// mode (run/mode.json) and brings the core to the actual mode (mode.rs). As NetProxy
+/// `internal/host/mode.go::ApplyMode`: the saved default mode is kept when the runtime switch
+/// fails (no rollback), and the answer says it was saved but not applied.
+fn mode(c: &Ctx) -> R {
+    use crate::mode::{self as m, State};
+    let p = c.p;
+    let body_mode = || {
+        let q = qs(&c.req.query, "mode");
+        if q.is_empty() {
+            qs(c.body_text().trim(), "mode")
+        } else {
+            q
         }
+    };
+    let view = |st: &State| {
+        let prof = m::profile_mode(&p.run);
+        format!(
+            "\"defaultMode\":{},\"actualMode\":{},\"available\":[\"rule\",\"global\",\"direct\"]",
+            json_str(&m::default_mode_for(st, &prof)),
+            json_str(&m::actual_for(st, &c.ini, &prof))
+        )
+    };
+    if c.req.method != "POST" {
+        let st = State::load(&p.run);
+        let core = if c.running() { m::core_mode(p, &c.ini).unwrap_or_default() } else { String::new() };
+        return Ok(ok(&format!("{},\"coreMode\":{}", view(&st), json_str(&core))));
+    }
+    let want = m::norm(&body_mode());
+    if want.is_empty() {
+        return Err(bad("mode 只能是 rule、global 或 direct"));
+    }
+    let _g = lock!(c);
+    let mut st = State::load(&p.run);
+    if st.saved != want {
+        st.saved = want.clone();
+        st.save(&p.run);
+    }
+    crate::util::log(p, "mode", &format!("默认模式已保存为 {want}"));
+    let apply = || -> Result<(), String> {
+        let last = c.apply_json();
+        // the same success the Wi-Fi policy takes (wifipolicy.rs evaluate): OK or SAVED
+        if last.contains("\"state\":\"OK\"") || last.contains("\"state\":\"SAVED\"") {
+            Ok(())
+        } else {
+            Err(last)
+        }
+    };
+    let st = State::load(&p.run);
+    match m::switch(p, &c.ini, &apply) {
+        Ok(sw) => {
+            let how = match sw {
+                m::Switched::Saved => "saved",
+                m::Switched::Patched(_) => "patched",
+                m::Switched::Reloaded(_) => "reloaded",
+            };
+            Ok(ok(&format!("{},\"persisted\":true,\"runtimeSynced\":{},\"how\":\"{how}\"", view(&st), how != "saved")))
+        }
+        Err(e) => Ok(json(
+            "500 Internal Server Error",
+            format!(
+                "{{\"ok\":false,\"error\":{},\"detail\":{},{},\"persisted\":true,\"runtimeSynced\":false}}",
+                json_str("默认模式已保存，但运行时同步失败"),
+                json_str(&redact(&e, &c.tok)),
+                view(&st)
+            ),
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_types() {
+        // (was apk.rs image_types) the group icons the panel shows
+        assert_eq!(image_type(b"\x89PNG\r\n"), Some("image/png"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"<?xml version='1.0'?><svg xmlns="), Some("image/svg+xml"));
+        assert_eq!(image_type(b"<html>"), None);
+    }
 
     #[test]
     fn script_lines_ok_error_rejected() {

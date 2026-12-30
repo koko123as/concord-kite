@@ -168,8 +168,8 @@ printf 'tok' > "$D/token"; echo kept > "$D/run/GeoSite.dat"; printf 'LOG_LEVEL=d
 echo 1 > "$T/wrap.rc"
 case_ "install: upgrade from r7 / r8-fix28, BOOTMODE=true, panel start fails" install true arm64
 sleep_ 0.2; if [ -d "/proc/$hp" ] && grep -q httpd "/proc/$hp/cmdline" 2>/dev/null; then echo "upgrade: old httpd still running" >> "$T/result"; kill "$hp"; else echo "upgrade: old httpd killed" >> "$T/result"; fi
-# a core upgraded from the panel that is newer than the bundled one is kept (a static core with
-# the eBPF data plane)
+# a core upgraded from the panel by an older install is replaced by the bundled one even when
+# newer: the core comes with the module (the panel's core upgrade is gone, NetProxy has none)
 fresh; modpath v1.19.3; mkdir -p "$D/bin"; fake_core > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
 case_ "install: panel-upgraded core newer than the bundled one" install false arm64
 # WEB_AUTO_START=0: no panel start
@@ -232,11 +232,13 @@ for _d in / data; do
   : > "$T/calls"; ( cd "$T" && CONCORD_DIR=$_d "$T/wrap" uninstall > "$T/out" 2>&1 ); _rc=$?
   [ "$_rc" = 1 ] && [ ! -s "$T/calls" ] && grep -q 'refusing' "$T/out" && ok "uninstall: CONCORD_DIR=$_d refused, nothing stopped" || bad "uninstall with CONCORD_DIR=$_d (exit $_rc): $(cat "$T/calls" "$T/out")"
 done
-# a core upgraded from the panel before the static core (upstream's dynamic release) is replaced
-# even when its version is newer
-fresh; modpath v1.19.3; mkdir -p "$D/bin"; fake_core dynamic > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
-install false arm64
-[ "$(cat "$D/bin/concord")" = "concord new" ] && [ ! -e "$D/bin/concord.user" ] && grep -q '^ui: - Replacing the core upgraded from the panel (v1.19.10): not a static core with eBPF' "$T/ui" && ok "install: a dynamic core upgraded from the panel is replaced by the bundled one, even when newer" || bad "install: dynamic panel core: $(cat "$T/ui")"
+# a core upgraded from the panel (static or upstream's dynamic release) is replaced by the bundled
+# one even when its version is newer: the core comes with the module
+for _k in static dynamic; do
+  fresh; modpath v1.19.3; mkdir -p "$D/bin"; if [ $_k = dynamic ]; then fake_core dynamic; else fake_core; fi > "$D/bin/concord"; echo v1.19.10 > "$D/bin/concord.tag"; : > "$D/bin/concord.user"
+  install false arm64
+  [ "$(cat "$D/bin/concord")" = "concord new" ] && [ ! -e "$D/bin/concord.user" ] && grep -q '^ui: - Replacing the core upgraded from the panel (v1.19.10): the core comes with the module' "$T/ui" && ok "install: a $_k core upgraded from the panel is replaced by the bundled one, even when newer" || bad "install: $_k panel core: $(cat "$T/ui")"
+done
 "$CONCORDD" install > /dev/null 2>&1; [ $? = 2 ] && ok "install without MODPATH: usage, exit 2" || bad "install usage"
 
 # the entries are thin: only the installer's conventions and one concordd call each

@@ -3,14 +3,15 @@
 //!     (replaces busybox httpd + the shell CGI, which started a shell per request)
 //!   - core supervision (replaces watchdog.sh)
 //!   - subscription / geo auto-update on timers (replaces updater.sh's sleep loop)
-//! The eBPF data plane runs inside the concord core (no kited process): `concordd ebpf status|diag`
-//! read it from the core's `GET /ebpf` (ebpf.rs), its helper netfilter rules are `concordd service
-//! rules up|down` (rules.rs, unchanged), and serve follows `GET /ebpf` to keep the FAIL_MODE=closed
-//! guard and the feature fallbacks in step (watch.rs). Per-app selection is `concordd apps`
-//! (apps.rs). The shell keeps only the module manager's entry points.
+//! The eBPF data plane is the concord core's eBPF inbound (listener kite-ebpf, written by gen.rs
+//! from settings.ini; sing-box ebpf inbound, docs/ebpf-config.md §12): concordd adds no netfilter
+//! rules and follows no data plane state. `concordd ebpf status|diag [--json]` runs the core's
+//! preflight `concord tools ebpf status --json` (ebpfdiag.rs, NetProxy host/ebpf.go ProbeEBPF).
+//! Per-app selection is `concordd apps` (apps.rs). The shell keeps only the module manager's entry
+//! points.
 //!
 //!   - profile generation: `concordd gen OUT` (gen.rs; replaces gen.sh + gen.mjs)
-//!   - module / core updates: `concordd update check|module|core` (update.rs; upgrade.sh is gone)
+//!   - module update: `concordd update check|module` (update.rs; upgrade.sh is gone; the core comes with the module)
 //!
 //!   - its own lifecycle: `concordd web start|stop|restart|status` (web.rs; web.sh is gone): `serve`
 //!     runs in its own session with oom_score_adj -1000; nothing restarts it after a crash
@@ -20,21 +21,16 @@
 //! usage: concordd serve | web ... | service ... | ctl COMMAND [ARG] | gen OUT
 //!   ctl core-start [GIDRUN] | core-stop | replan | ping   (used by `concordd service`)
 mod api;
-mod apk;
 mod apps;
-mod cngate;
-mod cnx;
-mod corebin;
-mod ebpf;
-mod ebpfprobe;
-mod exitip;
+mod ebpfdiag;
 mod fake6;
 mod fetch;
 mod gen;
 mod geo;
 mod http;
 mod json;
-mod mmdb;
+mod kitecn;
+mod mode;
 mod module;
 mod paths;
 mod profile;
@@ -47,7 +43,7 @@ mod update;
 mod updater;
 mod util;
 mod web;
-mod wifidirect;
+mod wifipolicy;
 mod yaml;
 
 use std::io::{BufRead, BufReader, Write};
@@ -58,7 +54,7 @@ use std::time::Duration;
 
 use crate::util::{log, Paths};
 
-const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module|core [CHANNEL] | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
+const USAGE: &str = "usage: concordd install MODPATH [BOOTMODE] | boot | uninstall | serve | web start|stop|restart|status | service start|stop|restart|status|apply|reload|rollback TS|revisions|token|panel|diag|action | ctl core-start [GIDRUN] | ctl core-stop | ctl replan | ctl ping | ebpf status|diag | apps uids | gen OUT | gen check FILE | gen json FILE | update check|module | geo update [force] | settings ini|migrate FILE|list NAME|default KEY|schema | profile list|add-url|add-yaml|update|update-all|delete|select|set|set-url|get-url|get-yaml|put-yaml|get-script|get-script-url|put-script|rules|put-rules|groups|migrate | version";
 
 fn ctl_server(p: Arc<Paths>) {
     let path = web::sock(&p);
@@ -120,11 +116,8 @@ fn serve(p: Arc<Paths>) -> i32 {
     if supervise {
         supervisor::start(p.clone());
         updater::start(p.clone());
-    }
-    // the core's eBPF data plane, followed while the helper rules are up (tests: with
-    // CONCORD_EBPF_POLL_MS even without supervision)
-    if supervise || std::env::var_os("CONCORD_EBPF_POLL_MS").is_some() {
-        ebpf::watch::start(p.clone());
+        // Wi-Fi policy (docs/ebpf-config.md §12.4): idle while WIFI_POLICY_ENABLED=0
+        wifipolicy::start(p.clone());
     }
     {
         let p = p.clone();
@@ -170,7 +163,7 @@ fn main() {
         },
         Some("ebpf") => {
             web::ensure_tz();
-            ebpf::main(&p, &args[1..])
+            ebpfdiag::main(&p, &args[1..])
         }
         Some("apps") => apps::main(&p, &args[1..]),
         Some("install" | "boot" | "uninstall") => module::main(&p, &args),
