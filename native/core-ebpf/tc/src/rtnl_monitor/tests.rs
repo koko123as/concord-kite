@@ -14,11 +14,18 @@
 //! | 6 | several messages: any qualifying one makes the buffer an update | monitor_linux.go:133 (ContainsFunc) | `filter_cases` |
 //! | 7 | debounce: first emits at once, a burst collapses into one at window end, quiet window ends | monitor_linux.go:157-188 | `debounce_sequence`, `debounce_thread_collapses_bursts` |
 //! | 8 | callbacks: copied under the lock, called outside; unregister removes | monitor_shared.go:17-36 | `callbacks_register_and_unregister` |
-//! | 9 | default monitor: start checks at once and emits the first interface | monitor_shared.go:68-72 | `default_monitor_transitions` |
+//! | 9 | default monitor: start registers, then checks at once and emits the first interface | monitor_shared.go:65-69 (@302c492) | `default_monitor_transitions` |
 //! | 10 | unchanged default: no emit; changed index or name: emit | monitor_linux_default.go:48-52 | `default_monitor_transitions` |
-//! | 11 | no route: emit None once, current cleared | monitor_shared.go:101-106 | `default_monitor_transitions` |
-//! | 12 | lookup error: logged, check re-armed one second later | monitor_shared.go:107-109, 74-85 | `default_monitor_retries_after_error` |
-//! | 13 | network update re-arms the delayed check; close stops it and unsubscribes | monitor_shared.go:74-85, 117-128 | `default_monitor_follows_network_updates` |
+//! | 11 | no route: emit None once, current cleared | monitor_shared.go:91-96 (@302c492) | `default_monitor_transitions` |
+//! | 12 | lookup error: logged, check re-armed one second later | monitor_shared.go:97-99, 71-79 (@302c492) | `default_monitor_retries_after_error` |
+//! | 13 | network update arms the delayed check; after close the network callback is gone, so updates no longer arm it | monitor_shared.go:66, 71-79, 105-110 (@302c492) | `default_monitor_follows_network_updates` |
+//! | 13a | a second update resets the armed check to one second from now (Timer.Reset) | monitor_shared.go:74-78 (@302c492) | `default_monitor_update_resets_deadline` |
+//! | 13b | close only unregisters the network callback: an armed check still runs and still calls back | monitor_shared.go:105-110 (@302c492) | `default_monitor_close_keeps_armed_check` |
+//! | 13c | after close a failing check still re-arms every second until one succeeds | monitor_shared.go:81-103, 105-110 (@302c492) | `default_monitor_close_keeps_retrying` |
+//! | 13d | close before start (no element) unregisters nothing; closing twice is harmless and returns nothing | monitor_shared.go:105-110 (@302c492) | `default_monitor_close_without_start` |
+//! | 13e | delayCheckUpdate has no closed check: called after close it arms the check | monitor_shared.go:71-79 (@302c492) | `default_monitor_close_keeps_delay_check` |
+//! | 13g | a monitor that was never started (no timer thread) does not hold itself when a check is armed, so it is freed when its owner drops it | monitor_shared.go:75 (@302c492; review §8) | `default_monitor_unstarted_is_not_self_held` |
+//! | 13f | an armed check keeps the monitor alive (AfterFunc holds it) and runs after the owner drops it; an idle monitor is freed | monitor_shared.go:75 (@302c492) | `default_monitor_armed_check_outlives_owner` |
 //! | 14 | close twice is ErrClosed | monitor_linux.go:190-199 | `close_twice_is_closed` |
 //! | 14b | Android joins only the bind groups: no RTNLGRP_TC membership (sing-tun @302c492; the TC membership is @561a769:89-95 only) | monitor_linux.go:73-88 | `android_subscription_has_no_tc_group` |
 //! | 15 | real kernel: a link event reaches the callback (privileged) | monitor_linux_test.go:18 (subscription half) | `privileged_link_event_reaches_callback` |
@@ -422,7 +429,7 @@ fn default_monitor_follows_network_updates() {
     assert_eq!(*seen.lock().unwrap(), vec![Some("wlan0".to_string()), Some("eth0".to_string())]);
     m.close(&net);
     net.0.emit();
-    assert_eq!(m.pending_check(), None, "closed monitor ignores updates");
+    assert_eq!(m.pending_check(), None, "the network callback is unregistered");
     assert_eq!(net.0.len(), 0);
 }
 
@@ -447,6 +454,137 @@ fn current_default_interface_name_reads_the_held_default() {
     assert_eq!(current_default_interface_name(&m), "");
     assert_eq!(m.default_interface(), Some(DefaultInterface { index: 30, name: "sbt0123abcd".into() }));
     assert_eq!(current_default_interface_name(&m), "rmnet_data1");
+}
+
+fn wait_until(mut f: impl FnMut() -> bool, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// monitor_shared.go:74-78 (@302c492): the second delayCheckUpdate is `Timer.Reset(time.Second)`.
+#[test]
+fn default_monitor_update_resets_deadline() {
+    let (m, _, _) = scripted(vec![Ok(Some((8, "wlan0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    net.0.emit();
+    let first = m.pending_check().expect("armed");
+    std::thread::sleep(Duration::from_millis(200));
+    net.0.emit();
+    let second = m.pending_check().expect("still armed");
+    assert!(second >= first + Duration::from_millis(150), "reset to one second from the second update");
+    m.close(&net);
+}
+
+/// monitor_shared.go:105-110 (@302c492): Close leaves the AfterFunc timer alone, so a check armed
+/// before close still runs, and the default-interface callbacks still see its result.
+#[test]
+fn default_monitor_close_keeps_armed_check() {
+    let (m, seen, _) = scripted(vec![Ok(Some((8, "wlan0"))), Ok(Some((9, "eth0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    net.0.emit();
+    assert!(m.pending_check().is_some());
+    m.close(&net);
+    assert_eq!(net.0.len(), 0, "close unregisters the network callback");
+    assert!(m.pending_check().is_some(), "close does not disarm the check");
+    assert!(wait_until(|| seen.lock().unwrap().len() == 2, 3));
+    assert_eq!(*seen.lock().unwrap(), vec![Some("wlan0".to_string()), Some("eth0".to_string())]);
+    assert_eq!(m.callback_count(), 1, "close keeps the default-interface callbacks");
+}
+
+/// monitor_shared.go:97-99 + 105-110 (@302c492): after Close a failing check still logs and
+/// re-arms itself every second until a check succeeds; then nothing is armed.
+#[test]
+fn default_monitor_close_keeps_retrying() {
+    let (m, seen, logs) = scripted(vec![Err("EINTR"), Err("EAGAIN"), Ok(Some((8, "wlan0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    let t0 = Instant::now();
+    m.start(&net);
+    m.close(&net);
+    assert!(m.pending_check().is_some(), "the failed first check re-armed before close");
+    assert!(wait_until(|| !seen.lock().unwrap().is_empty(), 5));
+    assert!(Instant::now() - t0 >= 2 * DEFAULT_CHECK_DELAY, "two one-second retries");
+    assert_eq!(
+        *logs.lock().unwrap(),
+        vec!["check interface: EINTR".to_string(), "check interface: EAGAIN".to_string()]
+    );
+    assert_eq!(*seen.lock().unwrap(), vec![Some("wlan0".to_string())]);
+    assert_eq!(m.pending_check(), None, "success does not re-arm");
+}
+
+/// monitor_shared.go:105-110 (@302c492): `if m.element != nil` — close before Start unregisters
+/// nothing; a second close finds no element either. Close returns nil (no ErrClosed here, unlike
+/// the network monitor's, monitor_linux.go).
+#[test]
+fn default_monitor_close_without_start() {
+    let (m, _, _) = scripted(vec![]);
+    let net = FakeNetwork(Callbacks::default());
+    let other = net.0.register(Arc::new(|| {}));
+    m.close(&net);
+    assert_eq!(net.0.len(), 1, "nothing of anyone else's is unregistered");
+    m.start(&net);
+    assert_eq!(net.0.len(), 2);
+    m.close(&net);
+    m.close(&net);
+    assert_eq!(net.0.len(), 1);
+    net.0.unregister(other);
+}
+
+/// monitor_shared.go:71-79 (@302c492): delayCheckUpdate has no closed check.
+#[test]
+fn default_monitor_close_keeps_delay_check() {
+    let (m, seen, _) = scripted(vec![Ok(Some((8, "wlan0"))), Ok(Some((9, "eth0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    m.close(&net);
+    m.delay_check_update();
+    assert!(m.pending_check().is_some());
+    assert!(wait_until(|| seen.lock().unwrap().len() == 2, 3));
+}
+
+/// monitor_shared.go:75 (@302c492): `time.AfterFunc(time.Second, m.postCheckUpdate)` holds the
+/// monitor until it fires, so a check armed when the owner lets go still runs; with nothing armed
+/// the monitor is freed at once (the idle timer thread does not hold it).
+#[test]
+fn default_monitor_armed_check_outlives_owner() {
+    let (m, seen, _) = scripted(vec![Ok(Some((8, "wlan0"))), Ok(Some((9, "eth0")))]);
+    let net = FakeNetwork(Callbacks::default());
+    m.start(&net);
+    net.0.emit();
+    m.close(&net);
+    let weak = Arc::downgrade(&m);
+    drop(m);
+    assert!(weak.upgrade().is_some(), "the armed check holds the monitor");
+    assert!(wait_until(|| seen.lock().unwrap().len() == 2, 3));
+    assert!(wait_until(|| weak.upgrade().is_none(), 3), "freed once nothing is armed");
+
+    let (idle, _, _) = scripted(vec![Ok(Some((8, "wlan0")))]);
+    idle.start(&net);
+    idle.close(&net);
+    let weak = Arc::downgrade(&idle);
+    drop(idle);
+    assert!(weak.upgrade().is_none(), "an idle monitor is not held by its timer thread");
+}
+
+/// monitor_shared.go:75 (@302c492): what holds the monitor is the AfterFunc closure; with no
+/// timer thread (never started, the owner runs `post_check_update` itself) nothing will run the
+/// armed check, so arming must not make the monitor hold itself (review §8).
+#[test]
+fn default_monitor_unstarted_is_not_self_held() {
+    let (m, _, logs) = scripted(vec![Err("EINTR")]);
+    m.post_check_update();
+    assert_eq!(*logs.lock().unwrap(), vec!["check interface: EINTR".to_string()]);
+    assert!(m.pending_check().is_some(), "the failed check is still armed");
+    let weak = Arc::downgrade(&m);
+    drop(m);
+    assert!(weak.upgrade().is_none(), "freed with its owner");
 }
 
 #[test]
