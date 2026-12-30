@@ -273,3 +273,21 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 本地 @4261bbc：`cargo +stable test --release -j1 -p core-ebpf-abi -p core-ebpf-asm -p core-ebpf-loader`（release.yml:208）abi 8/0、asm 14/0 + 13/0、
   loader lib 25/0、abi_tables 1/0（1 ignored，CI 另跑 --ignored）、privileged 0/0（7 ignored，需 sudo）、rewrite 11/0（确认）；fmt 干净；无 Go 文件（确认）。
   分支头另有 1b35cc0（合回 integrate 3b0a6cf），不在本次审查范围。
+
+## 22. fix/baseline-6aa3075@2c03718（基线切换：sing-tun 6aa3075 / sing 12cf03d，回退 470cea7）— 退回（一处日志文案 + 一处文档）
+对照 reF1nd/sing-tun 6aa3075（raw.githubusercontent 取文件，仓库外）。
+- 文件比对（确认）：`monitor_linux.go` 6aa3075 与 561a769 逐字相同，与 302c492 只差 :89-95 的 Android RTNLGRP_TC 块；
+  `monitor_shared.go`、`monitor_linux_default.go`、`monitor.go`、`monitor_android.go`、`packages.go`、`tun_rules.go` 与 302c492 逐字相同。
+  所以 447e3c4/579b101 的 close 行为在新基线下不变（确认），只改注释版本号合理；`monitor_linux_default.go`:44-48、`monitor.go`:47 行号核对无误。
+- 行为（确认）：`join_tc_notifications` 位置 = bind 成功之后、SO_RCVBUFFORCE 之前（:89-95 在 :73-88 与 :96-99 之间）；bind 被 EOPNOTSUPP/EACCES 拒时
+  直接返回、不加入（与 Go 的 `return nil` 一致）；只在 Android；失败只记 Debug、不影响 Start。单测 14b、14c 注明 monitor_linux.go:73-95、:89-95。
+- sing 12cf03d：`common/buf/buffer.go` 与 36ef201 逐字相同（确认，§19）。
+- 本地 @2c03718：`cargo +stable test --release -j1 -p core-ebpf-tc`（release.yml:237）lib 243/0（2 ignored）、goref_prepare_tc 1/0、goref_rtnl 1/0（确认）；
+  `fmt --all --check` 干净；无 Go 文件、无本机路径（确认）。privileged 未本地跑（需 sudo + clsact）。
+- **要改 1（确认）**：rtnl_monitor.rs:310 的 Debug 文案用 `std::io::Error::from_raw_os_error(e)` 的 Display，得到 `Protocol not available (os error 92)`；
+  Go `logger.Debug("TC notifications unavailable: ", err)` 打的是 `unix.Errno.Error()` = `protocol not available`。改用本 crate 已有的
+  `assignment_store::errno_text(Errno(e))`，14c 断言整串（UDP 套接字上 SOL_NETLINK 选项为 ENOPROTOOPT → `TC notifications unavailable: protocol not available`）。
+  同文件 :366（`subscribe netlink groups: …`，Go `E.Cause(err, …)`）、:452（`read netlink socket: …`）是旧有同类差异，建议一并改、各加一条断言（不强制）。
+- **要改 2（确认）**：docs/port-baseline-diff.md「基线切换」写「Rust 返回自有 Vec<u8>，没有调用方缓冲区，ShortBuffer 不可表达」，只对 integrate 3b0a6cf 成立；
+  feat/netproxy-align 的 D1（3bd8f24，§15 已放行）已新增 `read_packet_into`（满缓冲 ErrShortBuffer 并丢包，否则部分拷贝）。改成引用 D1 的 `read_packet_into`
+  与其单测 `d1_read_packet_short_buffer`，避免两枝合并后文档自相矛盾。
