@@ -208,3 +208,11 @@ ENCAP 的 MPLS/SEG6/BPF 解码器报错；消息分帧的对齐判定。
   删除铉住版没有的 dynamic（65536 下限）版本，均确认。`TC_POLICY_PORT_CAPACITY` 仍只作配置上限（确认）。
 - 边界值（确认差异，推断不可达）：cgroup 侧用 `clamp_u32(n)`（饱和），Go 是 `uint32(len)`（回绕），TC 侧 95c82ce 已按回绕；
   建议下次顺手改成 `n as u32` 并加一条 2^32 用例与 T10 一致，不阻塞。
+
+## 15. feat/netproxy-align@3bd8f24 + 9a63575（D1）— 退回（集成测试编译不过）
+- 行为（确认）：删表级 `bindTCAssignment`/`deleteIfUnownedEmpty`，与钉住版 tc_connection.go:135-139「loadOrCreate 后 state 级绑一次、失败只告警不删」一致；
+  `waitPacket`（udp_nat.go:422-443）先查 deadline、再出队、空队列等 包/关闭/deadline，Rust 一致（Go select 多路同时就绪时随机，Rust 固定先 deadline，推断无影响）；
+  `ReadPacket`（:614-626）满缓冲 ErrShortBuffer、否则按 sing buf.Buffer.Write（sing@36ef201 buffer.go:102-112）部分拷贝不报错，一致。MIGRATION 登记了退役用例。rustfmt 通过、无 Go 文件。
+- **要改（确认）**：`native/core-ebpf/udp-nat/tests/goref_client_state.rs`:393、:441 仍调已删除的 `UdpClientTable::bind_tc_assignment` / `delete_if_unowned_empty`，
+  `cargo test -p core-ebpf-udp-nat`（CI release.yml:257 不带 --lib）编译失败；送审只跑了 `--lib`。需把差分的 `Op::Bind`/`Op::DeleteUnowned` 改为钉住版语义（state 级一次、无表级删除），
+  并同步仓库外 Go 驱动到 beta.6-reF1nd.1；文件头仍写 8fcc403，一并改。改完跑 `cargo test -j1 -p core-ebpf-udp-nat`（全部 target）。
