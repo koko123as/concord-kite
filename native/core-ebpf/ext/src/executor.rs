@@ -105,12 +105,7 @@ impl CandidateBuilder for SpecCandidates {
         shared_has_rule_sets: bool,
     ) -> Result<CompiledPolicyCandidate, PolicyError> {
         self.0
-            .build_candidate_policy(
-                local_dynamic,
-                shared_dynamic,
-                local_has_rule_sets,
-                shared_has_rule_sets,
-            )
+            .build_candidate_policy(local_dynamic, shared_dynamic, local_has_rule_sets, shared_has_rule_sets)
             // compile errors carry no sing-ebpf sentinel: retried like a kernel error
             .map_err(|e| PolicyError::new(PolicyErrorKind::Other, e.to_string()))
     }
