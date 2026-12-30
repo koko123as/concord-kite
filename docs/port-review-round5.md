@@ -720,3 +720,9 @@ monitor_linux_default.go:15-26 的 f：非 main 表（route_linux.go:1077-1078 �
 C1 顺序：Disable → 当前 attachments 倒序 → closeRetired（retired attachments 倒序、retired deliveries 正序、留未关的）→ 仍有 attachment 即返回；
 否则 routing 在 namespace 内关（routing 为 nil 也照样进 namespace，Go `d.inNamespace(d.routing.Close)` 同）→ delivery → 有剩即返回 → backend Close 成功才置空，
 错误全部合并（确认，逐行对照）。C5 IsClosed 六项（确认）。未跑测试（wip，b1b 自测中）；part 1（attach，af00439）与 part 3（start，ae8b198）留待正式送审时审。
+
+## 56. 批 10–11 合入核对：integrate/ebpf 911262f..5d7dab3 — 确认
+
+首父链上的 merge：ca767cf←8e1291c（§44）、822362d←86a92fe（§45）、fd4a05b←d5a9aaa（§46）、83d4623←be9b65c（§47）、ccd238c←fd4d5ce（§48）、
+448ab53←4f4aed0（§51）、2a4b887←e295149（§52）、a6297bd←69541e4（§53）、5d7dab3←5dcb8aa（§50）；树均等于 `git merge-tree --write-tree` 结果（确认）。
+首父链唯一非 merge 提交 a79b260 = §54 已核的 rustfmt（确认）。N5 四项按 framing→encap→mpls→route-stop 顺序（确认）。零 Go（确认）。CI run 由 integ 查。
