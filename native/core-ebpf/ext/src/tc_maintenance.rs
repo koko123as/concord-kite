@@ -15,7 +15,8 @@ use std::sync::Arc;
 use core_ebpf_config::events::EventLevel;
 use core_ebpf_tc::janitor::{JanitorEvent, JanitorHandle, TcFlowSweeper};
 
-use crate::interfaces::SharedInterfaces;
+use core_ebpf_tc::interfaces::InterfaceWarnings;
+use core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics;
 
 /// The running janitor (`tcAssignmentJanitorCancel` / `tcAssignmentJanitorDone`).
 pub struct TcAssignmentJanitorHandle {
@@ -59,17 +60,23 @@ pub fn janitor_event_line(event: &JanitorEvent) -> Option<(EventLevel, String)> 
     match event {
         JanitorEvent::Pressure(level, line) => Some((*level, format!("eBPF {line}"))),
         JanitorEvent::SweepFailed(line) => Some((EventLevel::Warn, line.clone())),
-        // recordTCAssignmentSweep: diagnostics counters (d.8)
-        JanitorEvent::Swept(_) => None,
+        // recordTCAssignmentSweep / the pressure flag: diagnostics counters, no line
+        JanitorEvent::Swept(_) | JanitorEvent::PressureState(_) => None,
     }
 }
 
 /// startTCAssignmentJanitor (tc_maintenance.go:64): none without a TC backend; the caller runs it
 /// only when runtime-core selects the stage (TC backend and no shared packet-rewrite).
+///
+/// `diagnostics` keeps the sweep counters the listener's diagnostics read (M4).
+/// `warnings` is the interface monitor's limiter set (`state.warnings`, cloned by the caller): the
+/// sweep warning goes to its `reconcile` limiter without the interface lock, as Go's limiter has
+/// its own lock (M2: `stop()` joins this thread, so it must never wait on a lock its caller holds).
 pub fn start_tc_assignment_janitor<S>(
     has_backend: bool,
     sweeper: S,
-    interfaces: SharedInterfaces,
+    warnings: Arc<InterfaceWarnings>,
+    diagnostics: Arc<TcSweepDiagnostics>,
 ) -> std::io::Result<Option<TcAssignmentJanitorHandle>>
 where
     S: TcFlowSweeper + Send + 'static,
@@ -78,10 +85,15 @@ where
         return Ok(None);
     }
     let events = move |event: JanitorEvent| {
+        match event {
+            // tc_maintenance.go:140 recordTCAssignmentSweep (M4)
+            JanitorEvent::Swept(result) => diagnostics.record(&result, std::time::SystemTime::now()),
+            JanitorEvent::PressureState(active) => diagnostics.set_pressure(active),
+            _ => {}
+        }
         let Some((level, line)) = janitor_event_line(&event) else { return };
         if matches!(event, JanitorEvent::SweepFailed(_)) {
-            let guard = interfaces.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.warnings.reconcile.warn(&line, |l| tracing::warn!("{l}"));
+            warnings.reconcile.warn(&line, |l| tracing::warn!("{l}"));
             return;
         }
         match level {
