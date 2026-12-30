@@ -385,3 +385,23 @@ Origin.Hash 就是 `57b271b3ef80bf9fec8348b2c48d572943b5a9a5`，与 require 的 
 - 删除后仓库内无 `remove_if(` 调用（`remove_if_match` 是 tc 无关测试名，确认）；测试只去掉 remove_if 三条断言，其余不变；MIGRATION D1 节已登记（确认）。
 - 旁注（不阻塞）：udp_session.rs 文件头仍写 `@ 8fcc403`，与基线 e04d310 不符，建议后续顺手改。
 - 本地 @a677fab：rustfmt（core-ebpf/ext/concordd）净；`cargo +stable test --release -j1 -p core-ebpf-config` 257/0（确认）。无 Go 文件（确认）。
+
+# 第七轮（review/round7，自 review/round6@687df77 续写）
+
+## 32. I1 合入审查：integrate@8c47874 ← feat/netproxy-align@a677fab（ffbe1a6）← feat/netproxy-align-qa@b78a9b0（8b828d7）— 放行
+审的是 integ 本地合并 ffbe1a6 + 8b828d7（审时尚未 push）；整枝各提交已在 §16、§18、§19、§26、§30、§31 逐项放行，本节只审合并本身。
+- 冲突处理（确认）：`git merge-tree --write-tree 8c47874 a677fab` = 11c6efb = ffbe1a6 的树；`git merge-tree --write-tree ffbe1a6 b78a9b0` = 609cf97 = 8b828d7 的树。
+  两个合并都是 git 自动合并结果，没有人工改动，也就没有清单外改动。
+- 双方都改过的文件（合并基 7822a1b）：`ext/src/interfaces.rs`、`tc/src/interfaces.rs`、`tc/src/interfaces/tests.rs`、`MIGRATION.md`。
+  hunk 互不相交：integrate 侧是 I2 `set_tc_data_plane`/`take_tc_data_plane`/`replace_tc_data_plane`（§29），netproxy 侧是 Q-I 的 `SharedRuleSet` + rule-set worker、
+  删 `LoopChannel::notify_policy`/`Wake::Policy`（§18）。语义交叉（确认）：合并树里 `notify_policy`、`Wake::Policy`、`remove_if(` 已无代码调用（只剩 MIGRATION 退役记录）；
+  rule-set worker 只取 `Arc<Mutex<PolicyRuleSet>>`，不碰 `Interfaces` 锁，I2 的 set/take 在 `Interfaces` 的 `&mut self` 下，锁序不受影响。
+- qa 段（确认）：`tests/entries/golden.txt` 两侧都把 settings.def 哈希改成 3a2464212a06（integrate c408f50、qa 51d98a2），合并后与 8c47874 相同，不用重录；
+  `MIGRATION.md` r9 `aux_down` 行取 qa 版（Q-A 停止路径），无重复节。
+- 本地 @8b828d7（CARGO_TARGET_DIR 独立）：`cargo +stable fmt --all --check`（native/core-ebpf）与 `cargo +stable fmt --check`（native/concordd）净；
+  `cargo +stable test --release -j1`：`-p core-ebpf-tc` lib 262/0（2 ignored）+ goref_prepare_tc 1/0 + goref_rtnl 1/0；`-p core-ebpf-maps -p core-ebpf-probe` 7/0、61/0；
+  `-p core-ebpf-config` 257/0；`-p core-ebpf-udp-nat -- --test-threads=1` 128/0 + 4 个 goref 各 1/0；`-p core-ebpf-runtime-core` 71/0；
+  concordd `--bins` 122/123 通过，余下 `yaml::tests::alias_bomb_is_refused` 被主机 OOM 杀（其他代理并行编译，可用内存约 700M；yaml.rs 本次未改，推断与合并无关，CI 覆盖）；
+  release concordd 跑 `tests/entries.sh`：mksh / busybox sh / dash 各 22 ok、0 bad；入口脚本 dash/mksh/busybox `-n` 全过（确认）。
+  无 Go 文件、合并引入的行无本机路径（确认）。
+- 未本地跑（推断由 CI 覆盖）：根包 `concord-core-ebpf` 的 `cargo test`（需 nightly 构建 eBPF；本次合并只经 config 依赖影响它）、ext crate（需替身工作区）、特权作业。
