@@ -283,12 +283,18 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | sb inbound_policy_test.go::{TestBypassRuleSetRetryCountOnlyCountsSchedulerRetries, TestUpdateBypassRuleSetWakesTheSchedulerOnFailure} | config ruleset_retry.rs::test_*（TestBypassRuleSetExpectedVersionTracksTheLatestAttemptEvenOnFailure 早已在 ruleset.rs） |
 
 ### 未移植（随所属骨架）
-- sb maintenance_test.go 其余（TestTCReturnReleaseSchedulesEarlierThanNormalCooldown、TestReleasedReturnRoutesAreReclaimedInTime、TestTCSweepReportsIndependentMapValidity）：依赖 tc_return 释放调度与 TC sweep 结果，随 B1b。
+- sb maintenance_test.go 其余三条：已核对，见下文「core-ebpf：maintenance_test.go 未移植的一条」节（两条已在 tc::janitor 移植，TestTCSweepReportsIndependentMapValidity 仍未移植，随 d.8）。
 - sb udp_nat_test.go / udp_nat_activity_test.go / udp_state_test.go / udp_reply_socket_pool_test.go：依赖 UDP NAT 服务本体（ext），未移植。
 
 后续（并入时核对，2026-12-30）：
 - 上面 udp_nat 四个文件：已由 feat/udp-nat-service@0c24b86 移植到 `native/core-ebpf/udp-nat`（`service_tests.rs` 对 udp_nat_test.go / udp_nat_activity_test.go，`client_state_tests.rs` 对 udp_state_test.go 的 `udpClientTable` 部分，`reply_socket_pool.rs` 内 udp_state_test.go 的 ReplySocketPool 用例）；`sharedUDPClientTable`（shared_rewrite_udp_state.go）仍未移植（确认，见 `client_state_tests.rs` 文件头）。udp_reply_socket_pool_test.go 是否逐条对上未核（推断：需在 udp-nat crate 内逐名比对）。
-- maintenance_test.go 其余 3 个：B1b 的 `native/core-ebpf/tc/src/janitor.rs` 有相近意图用例（`release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off`），但测试名未逐条对上上游（推断），仍算未移植，待 verify 代理核对后改登记。
+- maintenance_test.go 其余 3 个（已核对，铉住版 reF1nd/sing-box beta.6-reF1nd.1 的 `protocol/ebpf/maintenance_test.go` 与 `tc_maintenance.go` 和 8fcc403 逐字节相同，行号通用）：
+  | 上游（铉住版行号） | 本仓库 |
+  |---|---|
+  | maintenance_test.go:31-61 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
+  | maintenance_test.go:71-86 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
+  | maintenance_test.go:87-115 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
+  `release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off` 是本仓库自加用例，不对应上游测试名。
 
 ## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
 
@@ -380,7 +386,7 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
 `tests/panel_e2e.rs`：`run/geo.stamp`（让自动 Geo 更新不到期）改为写 `run/providers/kite-cn.txt` 与新的 `run/kite-cn.stamp`（updater 的每日刷新不到期，只有面板按钮下载），daemon 设 `KITE_CN_URL`；`common/stub.rs` panel-curl 的 Geo 分支（country-lite.mmdb / geosite.dat 及其 .sha256sum）换成 `/cn.list`，`sha256sum_stdin` 随之删除。
 
 ## core-ebpf：maintenance_test.go 未移植的一条（test/port-verify-3）
-- reF1nd/sing-box @8fcc403 `protocol/ebpf/maintenance_test.go:87` `TestTCSweepReportsIndependentMapValidity`
+- reF1nd/sing-box @8fcc403（铉住版 beta.6-reF1nd.1 同文件逐字节相同）`protocol/ebpf/maintenance_test.go:87` `TestTCSweepReportsIndependentMapValidity`
   **未移植**。它断言 `recordTCAssignmentSweep` 写进 TC 诊断的计数（assignment map 与 return map 的有效性分开记录）。
   原因：TC 诊断计数属于 d.8（未做）——`JanitorEvent::Swept` 在 ext 里被丢弃，Rust 没有对应的诊断状态可断言；
   且 `TcFlowSweeper::sweep_flows` 出错时只返回错误，带不回 Go 会先记录的部分结果（tc_assignment.go:533-567，
