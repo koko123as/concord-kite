@@ -620,3 +620,48 @@ fn u7_cleanup_requeues_a_disabled_timeout_already_due() {
     assert!(s.next_cleanup().is_none());
     assert_eq!(s.peek_lifetime(c.key()), None);
 }
+
+/// U8 — sing-box beta.6-reF1nd.1 `udp_nat.go`:414-420 `memoryCost` on a `buf.NewSize(n)` buffer
+/// (udp_nat.go:271): the expected costs are what Go 1.26 printed for sagernet/sing @36ef201.
+#[test]
+fn u8_copied_packet_cost_matches_go() {
+    for (n, go) in [
+        (0usize, 112i64),
+        (1, 176),
+        (63, 176),
+        (64, 176),
+        (65, 240),
+        (128, 240),
+        (129, 368),
+        (1500, 2160),
+        (2048, 2160),
+        (2049, 4208),
+        (65535, 65648),
+        (65536, 65648),
+        (65537, 73840),
+        (73728, 73840),
+        (73729, 73841),
+        (100000, 100112),
+    ] {
+        let mut data = Vec::with_capacity(sing_buffer_capacity(n));
+        data.resize(n, 0);
+        assert_eq!(UdpNatPacket { data, destination: addr(DST) }.memory_cost(), go, "{n} bytes");
+    }
+}
+
+/// U8 — the session queue limit (212992 bytes) admits as many packets as Go: 4096-byte buffers
+/// cost 4208, so 50 fit (TestUDPNATOwnedPacketReleasedWhenQueueIsFull only asks for a partial
+/// queue; the count is Go's arithmetic).
+#[test]
+fn u8_session_queue_admits_go_packet_count() {
+    let (s, rx) = service(Duration::from_secs(60));
+    let k = key(UdpSessionScope::LocalTc, 0);
+    for _ in 0..100 {
+        s.new_packet(k, &[&[0u8; 4096][..]], addr(SRC), addr(DST), &());
+    }
+    let _conn = recv(&rx);
+    let d = s.diagnostics();
+    assert_eq!(d.queue_depth, UDP_NAT_SESSION_QUEUE_LIMIT / 4208);
+    assert_eq!(d.queue_bytes, 50 * 4208);
+    assert_eq!(d.queue_drops, 50);
+}

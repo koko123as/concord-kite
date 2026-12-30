@@ -174,3 +174,18 @@ sagernet/netlink v0.0.0-20261125120807-b006b90aa077。下文「sing-box」「sin
   `canceler`（common/canceler/packet.go:30）以路由给的 UDP 超时调用，正常不为 0，所以实际几乎不可达（推断）。
 - 单测：`service_tests.rs` `u7_cleanup_requeues_a_disabled_timeout_already_due`（直接驱动 `cleanup_pop_due` /
   `cleanup_entry` 复现竞态顺序：重新入队且已到期、连续多轮都入队、关闭后移除且不再入队）。
+
+### U8：UDP NAT 队列的包成本（docs/port-review-udp-nat.md U8）
+
+- 决定：`UdpNatPacket::memory_cost` = 缓冲容量 + `GO_PACKET_OVERHEAD`（112 = `unsafe.Sizeof(udpNATPacket{})` 56 +
+  `unsafe.Sizeof(buf.Buffer{})` 56，64 位）；`new_packet` 复制路径按 sing `buf.NewSize(n)` 的池档位分配容量
+  （0 → 0；1–64 → 64；≤64 KiB → 2 的幂；≤72 KiB → 73728；更大按实际）。调用方交来的 `Vec`（`new_packet_buffer*`）
+  照旧按其容量计（对应 Go 调用方自带的 `*buf.Buffer`）。
+- 参考：sing-box beta.6-reF1nd.1 `protocol/ebpf/udp_nat.go`:271（`readWaitOptions.NewBufferSize(dataLen)`）、
+  :409-420（`udpNATPacket` / `memoryCost`）；sagernet/sing @36ef201 `common/buf/buffer.go`:40-56、`alloc.go`:40-80。
+  数值用 Go 1.26 对这两个版本实跑确认（0→112、1→176、1500→2160、2049→4208、65537→73840、100000→100112 等，确认）。
+- 理由：用户定案要求行为一致；原 Rust 少计 `buf.Buffer` 头、不按池档位取整，同样 212992 B 会话上限下能多排小包
+  （确认，读码）。现在 100 个 4096 B 包与 Go 一样收 50 个（4208 × 50）。没有 `readWaitOptions` 的头/尾预留（concord
+  没有该接口，推断默认 0 与 NetProxy 常见路径一致）。
+- 单测：`service_tests.rs` `u8_copied_packet_cost_matches_go`（16 个尺寸逐一对 Go 输出）、
+  `u8_session_queue_admits_go_packet_count`。

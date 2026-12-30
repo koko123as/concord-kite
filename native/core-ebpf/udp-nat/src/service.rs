@@ -19,8 +19,9 @@
 //!   outside it, as Go calls it outside both.
 //! - `context.Context` cancellation of reads → read deadlines ([`UdpNatConn::set_read_deadline`]
 //!   and the per-call deadline) and close.
-//! - buffers are owned `Vec<u8>`; a packet's queue cost is its retained capacity plus the record
-//!   (`udpNATPacket.memoryCost`, via `core_ebpf_config::udp::packet_memory_cost`).
+//! - buffers are owned `Vec<u8>`; a packet's queue cost is its retained capacity plus Go's record
+//!   and `buf.Buffer` header (`udpNATPacket.memoryCost`, via
+//!   `core_ebpf_config::udp::packet_memory_cost`); copied datagrams get sing's pool-class capacity.
 
 use std::collections::HashMap;
 use std::io;
@@ -54,11 +55,29 @@ pub struct UdpNatPacket {
     pub destination: SocketAddr,
 }
 
+/// `unsafe.Sizeof(udpNATPacket{})` + `unsafe.Sizeof(buf.Buffer{})` on 64-bit Go (56 + 56; checked
+/// with Go 1.26 against sagernet/sing @36ef201): the per-packet bookkeeping `memoryCost` adds (U8).
+pub const GO_PACKET_OVERHEAD: usize = 112;
+
+/// sing `buf.NewSize(n)` (sagernet/sing @36ef201 `common/buf/buffer.go`:40-56, `alloc.go`:40-80):
+/// the backing array a packet of `n` bytes gets — none for 0, the pool's power-of-two class from
+/// 64 bytes up to 64 KiB, the 72 KiB class up to `MaxPooledBufferSize`, an exact allocation above.
+pub fn sing_buffer_capacity(n: usize) -> usize {
+    const MAX_POOLED: usize = (1 << 16) + (1 << 13);
+    match n {
+        0 => 0,
+        1..=64 => 64,
+        65..=65536 => n.next_power_of_two(),
+        65537..=MAX_POOLED => MAX_POOLED,
+        _ => n,
+    }
+}
+
 impl UdpNatPacket {
-    /// `udpNATPacket.memoryCost`: the retained allocation plus the record (zero-length packets
-    /// still cost their bookkeeping).
+    /// `udpNATPacket.memoryCost` (udp_nat.go:414-420): the retained allocation plus Go's record
+    /// and `buf.Buffer` header (zero-length packets still cost their bookkeeping).
     pub fn memory_cost(&self) -> i64 {
-        packet_memory_cost(0, self.data.capacity(), self.data.capacity(), std::mem::size_of::<Self>())
+        packet_memory_cost(0, self.data.capacity(), self.data.capacity(), GO_PACKET_OVERHEAD)
     }
 }
 
@@ -432,7 +451,8 @@ impl<U, C> UdpNatService<U, C> {
         let Some(conn) = self.connection(key, source, destination, user) else {
             return;
         };
-        let mut data = Vec::with_capacity(slices.iter().map(|s| s.len()).sum());
+        // `readWaitOptions.NewBufferSize(dataLen)` (udp_nat.go:271): a sing pool-class buffer
+        let mut data = Vec::with_capacity(sing_buffer_capacity(slices.iter().map(|s| s.len()).sum()));
         for s in slices {
             data.extend_from_slice(s);
         }
