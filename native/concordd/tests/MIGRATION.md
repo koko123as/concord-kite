@@ -415,4 +415,5 @@ udp_client_state.go:319-355），`tc_connection.go`:135-139 只调一次 state �
 | `client_state_tests.rs` `test_udp_client_table_initial_bind_failure_cleans_up_unowned_state` | 8fcc403 udp_client_state_test.go | 钉住版无此测试文件 |
 
 其余用到表级入口的用例改为 `load_or_create(&k).bind_tc_assignment(..)`（= tc_connection.go:135-136），断言不变。
+差分 `udp-nat/tests/goref_client_state.rs`：`bind` 操作改为 `load_bind`（`load_or_create` 后调一次 state 级 bind，= tc_connection.go:135-139，失败不删 state），`delete_unowned` 操作删除（钉住版无 `deleteIfUnownedEmpty`）；仓库外 Go 驱动需同步改为同名操作。
 `UdpNatConn::read_packet(deadline)` 的单次 deadline 参数随钉住版 `waitPacket`（udp_nat.go:422-443）去掉，相关用例改用连接 deadline。
