@@ -277,6 +277,47 @@ impl ProdTcDataPlane {
         self.ops.priority
     }
 
+    /// api.go:143-230 `TCDiagnostics`: what the plane recorded, read without a map or netlink
+    /// scan (tc_diagnostics.rs T2-T9).
+    pub fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
+        use crate::tc_diagnostics::{
+            tc_diagnostics, AttachmentView, BackendSnapshot, DeliveryView, RoutingView, TcDiagnosticsInput,
+        };
+        let parts = &self.plane.parts;
+        tc_diagnostics(TcDiagnosticsInput {
+            namespace_path: self.ops.namespace.as_ref().map(|n| n.path()).unwrap_or_default(),
+            delivery: parts.delivery.as_ref().map(|d| DeliveryView {
+                delivery_name: d.link.pair.delivery_name.clone(),
+                delivery_index: d.link.pair.delivery.as_ref().map(|l| l.index),
+                udp_lookup_mode: d.link.udp_lookup.mode.clone(),
+                udp_lookup_fallback: d.link.udp_lookup.fallback.clone(),
+                udp_lookup_selection: d.link.udp_lookup.selection.clone(),
+                delivery_selection: d.link.delivery_selection.clone(),
+                hook_selection: d.link.hooks.hook_selection.clone(),
+                shared_redirect: d.link.hooks.shared_redirect.clone(),
+            }),
+            routing: parts.routing.as_ref().map(|r| RoutingView {
+                mark: r.ids.mark,
+                table: i64::from(r.ids.table),
+                priority: i64::from(r.ids.priority),
+                slot: r.slot as i64,
+            }),
+            attachments: parts
+                .attachments
+                .iter()
+                .map(|a| AttachmentView {
+                    attachment_type: a.attachment.attachment_type,
+                    shared: a.attachment.role.shared,
+                    framing: a.attachment.framing,
+                })
+                .collect(),
+            retired_attachments: parts.retired_attachments.len(),
+            retired_deliveries: parts.retired_deliveries.len(),
+            priority: self.ops.priority,
+            backend: parts.backend.as_ref().map(|b| BackendSnapshot::of(&b.0)),
+        })
+    }
+
     fn plane_ops(&mut self) -> (&mut ProdPlane, PlaneOps<'_>) {
         let reply_mtu = self.plane.reply_mtu;
         (&mut self.plane, PlaneOps { ops: &mut self.ops, enable_ipv6: self.enable_ipv6, reply_mtu })
