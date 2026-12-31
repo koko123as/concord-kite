@@ -429,6 +429,11 @@ impl EbpfExecutor<'_> {
                     shared: None,
                     maintenance: None,
                     tc_backend,
+                    fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
+                        fakeip_icmp_reply: spec.fakeip_icmp_reply,
+                        local_ipv6: spec.local_ipv6,
+                        fakeip_v6: spec.fakeip_v6,
+                    },
                 }))
             })
             .clone()
@@ -529,9 +534,10 @@ impl EbpfExecutor<'_> {
             return Err("eBPF action policy is not compiled".into());
         };
         let interfaces = self.interfaces();
-        let network_generation = crate::tc_dataplane::tc_start_network_generation(
-            &interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.generation,
-        );
+        let (network_generation, warnings) = {
+            let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            (crate::tc_dataplane::tc_start_network_generation(&i.state.generation), i.state.warnings.clone())
+        };
         let inputs = TcStartInputs {
             listener_port: self.state.tc_listeners.lock().unwrap_or_else(|e| e.into_inner()).selected_port(),
             local_enabled: local,
@@ -564,6 +570,14 @@ impl EbpfExecutor<'_> {
                     || !self.spec.shared_exclude_mac.is_empty(),
                 priority: self.spec.tc_priority,
             },
+            // D6a: fakeip_icmp_route.go:29 inputs (inbound.go:338 `localIPv6`) and the inbound's
+            // one `fakeIPICMPRoute` limiter (warning_limiter.go:141)
+            fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
+                fakeip_icmp_reply: self.spec.fakeip_icmp_reply,
+                local_ipv6: self.spec.local_ipv6,
+                fakeip_v6: self.spec.fakeip_v6,
+            },
+            warnings,
         };
         let backend = start_tc_data_plane(&mut ops, tc_start_config(&inputs)).map_err(|e| e.message)?;
         if backend.is_some() {
