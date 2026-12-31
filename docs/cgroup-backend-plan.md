@@ -16,7 +16,7 @@
 决定（推断）：本构建 TC 的 disable/监听器/runtime 合为一个 hook，cgroup hook 插在 TC hook 之前（上游 :40 在 TC disable 之后、监听器之前）；`cgroupReleaseWait.Wait()`（:116）待释放读取器移植后补。
 
 ## 剩余（按依赖顺序，均 ⬜）
-1. ✅ cgroup2 路径探测 M1–M8 已移植（config cgroup_mount.rs，cgroup_mount.go:18-121）。⬜ 后端准备 `PrepareCgroup`（sing-ebpf internal/core/cgroup_backend.go:152-356）：cgroup2 路径探测 cgroup_mount.go:18-121（仓库 src/cgroup.rs 已有旧 `cgroup2_mount`，需对照 :71-113 补进程 cgroup 解析与 mountinfo 反转义 :115）；sk_storage 支持探测 :357。
+1. ✅ cgroup2 路径探测 M1–M8 已移植（config cgroup_mount.rs，cgroup_mount.go:18-121）。✅ PrepareCgroup 打开 cgroup 前的检查 R1–R9 已移植（tc cgroup_prepare.rs，cgroup_backend.go:152-213；容量检查顺序固定=决定）。⬜ 其余后端准备 `PrepareCgroup`（sing-ebpf internal/core/cgroup_backend.go:152-356）：cgroup2 路径探测 cgroup_mount.go:18-121（仓库 src/cgroup.rs 已有旧 `cgroup2_mount`，需对照 :71-113 补进程 cgroup 解析与 mountinfo 反转义 :115）；sk_storage 支持探测 :357。
 2. ✅ 程序加载编排 P1–P13 已移植（tc cgroup_program.rs，cgroup_program.go:15-331：LoadPrograms、四级回退、validateCgroupProgramSet、disableUDPReleaseObserver、updateCgroupControl 值），内核侧在 `CgroupProgramOps` 后（aya 实现 ⬜）。原清单：对象变体选择 findCgroupObjectVariant :173（directTGID×mark×storage×coarse 共 16 个 .bpf.c，native/cgroup*.bpf.c 需逐个移植到 ebpf-progs）、coarse 时间回退 :196、程序集校验 :202-241、控制 map 写入 :288。
 3. 挂载 cgroup_attachment.go:77-617：bpf link 优先、legacy attach 回退（:89-177，含 close 完成判定 :44）、cgroup 文件锁与实例槽 :179-260、跨 netns 共享检测 :262-320、内核程序命名/槽位 :322-416、残留回收 detachOwnedCgroupPrograms :418-510、Attach :511-569、detachProgramsLocked :578。特权，本机 skip，CI dispatch。
 4. 生命周期 cgroup_lifecycle.go:7-76（Close/IsClosed/RequiresRebuild）→ 实现 `CgroupNetworkBackend::close/is_closed`。
