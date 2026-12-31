@@ -1540,3 +1540,29 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   未跑 sudo --ignored；Go 参照复跑 goref_dk2（DK16 0 差异）归 verify V2，本节未独立复现。
 
 结论：**3a57509 通过、1e6507f 通过**。必改项：无。§92 前置 ②(a)「先合 B-DK16」由 3a57509 满足（待 V2 用 Go 参照确认 DK16 0 差异）；b2h 合入 integrate 仍以 §90 ① 特权实跑 run id 为前置。
+
+## 94. R3 ci/tc-privileged-ignored@74853c1（release.yml 特权 tc 加 KITE_TC_REQUIRE_FEATURES=1 步骤）与 §90 ① 实跑 run 52934222524（wip/ci/b2h-privileged-tc@b617033）— 74853c1 通过；§90 ① 未满足（b2h 2 个特权用例失败，须 b1b 修）（review）
+
+- 前提更正（确认，看 74853c1 与 08308ad 的 release.yml）：`core-ebpf-privileged-tc` 的「Privileged core-ebpf-tc tests (sudo)」与 core-ebpf 作业的「TC runtime tests (privileged, sudo)」**本来就带 `-- --ignored`**，
+  b2h 的 delivery_hook_prod / delivery_handles_prod 特权用例在任何含它们的分支上都会跑（run 52934222524 两个作业里都跑了）；缺的只是 `KITE_TC_REQUIRE_FEATURES=1`（缺特性时 panic 而非静默 return）。第十二轮交接里「不带 --ignored」不准确。
+- 74853c1 本身（确认）：新增一步，`working-directory: native/core-ebpf`、env `KITE_TC_REQUIRE_FEATURES=1`，经 `sudo -E env KITE_EBPF_PRIV=1` 传入测试进程；模块文件不存在时 notice 并 0 退出（integrate@08308ad 上无害）；
+  `/boot/config-$(uname -r)` 无 `CONFIG_NETKIT=y` 时 `--skip hp2_hp4_netkit_links`（NETKIT 是 bool，只判 `=y` 正确；config 缺失时 grep 失败→走 skip 分支，也安全）；`set -euo pipefail` + tee 保留 cargo 退出码；
+  `^test result: ok\. [1-9]` 防止过滤器零匹配假绿。`"${skip[@]}"` 空数组在 bash 5 + `set -u` 下可用。过滤器 delivery_hook_prod / delivery_handles_prod 是子串，匹配 `delivery_*_prod::tests::*`（确认用例路径）。零 Go、Conventional、身份正确（确认）。
+  非阻塞建议：① 同一批特权用例已在前一步无开关跑过一次，可改为直接给前一步加该 env（省一次编译外的重复执行），或保留但给新步加 `if: ${{ !cancelled() }}`——本次前一步失败导致新步 skipped，看不到「要求全特性」下的结果。
+  ② ubuntu-24.04-arm 是否 `CONFIG_NETKIT=y` 本 run 未打印出来（步骤被跳过）；r2 的现象（见下）推断该内核能建 netkit 对。
+- run 52934222524 结果（确认，job 163884249009 / 163884248863 日志）：core-ebpf-privileged-tc 与 core-ebpf 两个作业的特权 tc 步骤都是 `13 passed; 2 failed`：
+  hp2_hp4_netkit_links、hp3_netns_link、hp5_hp6_filters_in_and_out_of_the_namespace、r4_attachment_close_over_netlink、dk16_new_namespace、dk17 等通过；失败两条：
+  1. `delivery_hook_prod::tests::hp7_probe_peer_on_veth`：`k.probe_peer(...)` 返回「TC peer probe frame was not received」（delivery_hook_prod_tests.rs:326）。
+     **根因（代码确认，运行未复现）**：delivery_hook_prod.rs `sockaddr_ll()` 写 `a.sll_protocol = PEER_PROBE_PROTOCOL.to_be()`，注释称「unix.SockaddrLinklayer.Protocol goes through htons」——不对。
+     sing-ebpf 57b271b 锁定 golang.org/x/sys v0.50.0，unix/syscall_linux.go:450-461 `sa.raw.Protocol = sa.Protocol`，**不做 htons**；tc_redirect_peer_probe.go:66 的 `protocol = NativeEndian.Uint16({0x88,0xb5})` 本身已是网络序的内存布局。
+     Rust 多一次 `to_be()` 后 bind/sendto 的协议在内存里是 b5 88（0xb588），AF_PACKET 套接字按 0xb588 过滤，帧的 EtherType 是 0x88b5（frame[12..14] 用 to_ne_bytes 正确；BPF 程序 asm/src/probes.rs:59-73 的比较值也正确），
+     所以经 bpf_redirect_peer 回到 peer 的帧收不到。**必改**：`a.sll_protocol = PEER_PROBE_PROTOCOL;`（不转序），删掉错误注释，并加一条纯单测断言 `sockaddr_ll(i).sll_protocol.to_ne_bytes() == [0x88, 0xb5]`（注 x/sys unix/syscall_linux.go:455、tc_redirect_peer_probe.go:66,101）。
+  2. `delivery_handles_prod::tests::r2_failed_candidates_leave_nothing`：错误文本是「TC eBPF program is unavailable」，断言 `contains("netkit")` 失败（delivery_handles_prod_tests.rs:80）。
+     判断（推断，依据确认的上游代码）：这是**用例对环境的假设错误**，不是移植偏差。tc_isolated_delivery.go:60-82 `selectTCDeliveryLink` 用 `E.Errors(preferredErr, fallbackErr)`，sing exceptions/multi.go:23-33 按 `Error()` 文本去重、只剩一条时原样返回；
+     在能建 netkit 的内核上 netkit 与 veth 两个候选都在挂 filter 时以同一文本失败，合并后只剩「TC eBPF program is unavailable」；只在不能建 netkit 的内核（本沙箱）里 netkit 错误才带 "netkit"。
+     上游同一性质的用例 tc_delivery_link_netns_test.go:346-367 只断言 contains「TC eBPF program is unavailable」。**必改**：去掉 `contains("netkit")`，或改为「仅当 netkit 候选失败于建对时」才断言（例如先探测能否建 netkit 对）；不得 `#[ignore]` 或删除用例。
+  另：§93 的 3a57509 / 1e6507f 结论不受影响（这两条失败与 DK16 文本无关，确认改动范围）。
+- 由此（确认）：§90 ① 未满足——b2h（含 1e6507f）**不能合入 integrate/ebpf**；修好上述两条后在同一 wip/ci 分支（或 b2h + 74853c1）重新 workflow_dispatch，要求两个特权 tc 步骤与新 REQUIRE 步骤全绿并记 run id。
+  74853c1 本身可与批 18 或 b2h 同批合入（在 integrate 上为 notice 空跑，无害）。
+
+结论：**74853c1 通过**（建议①非阻塞）。**§90 ① 不通过 @b617033（run 52934222524）**：必改 = hp7 的 `sll_protocol` 去掉 `to_be()` 并加单测；r2 去掉环境相关的 `contains("netkit")` 断言；修后重跑特权作业记 run id，再审增量。
