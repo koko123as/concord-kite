@@ -24,6 +24,16 @@
 //! | S7 | `IsClosed` / `Close`: closed only with every part gone; Close disables the backend, closes the attachments, the routing inside the namespace, the delivery link, then the backend | tc_dataplane.go:1098-1140 |
 //! | S8 | the plane is `Send`: the interface loop holds it as `Box<dyn TcDataPlaneOps + Send>` | (ext `TcPlane`) |
 //!
+//! Decision (A5, review §101 non-blocking: `lock_and_attach` looked the link up a second time):
+//! `attach_tc_interfaces` now hands the link its `find` returned to `lock_and_attach`, as Go hands
+//! `link` from `linkByName` to `lockAndAttachInterface` (tc_dataplane.go:311-319, 332-351). The
+//! second lookup opened a window Go does not have: a link gone between the two lookups failed with
+//! a bare `Link not found` (Go: the attach goes on with the found link and its own index check
+//! under the lock, tc_dataplane.go:455-466, refuses a renamed or renumbered interface), and a
+//! shared-only link that vanished there failed the start instead of reaching that check. The
+//! remaining window (link changes after the lookup) is Go's own and is closed by that same check.
+//! S2-S4 success paths over the real kernel: `privileged_paths` in the tests (`#[ignore]`).
+//!
 //! Divergences / not yet ported (推断):
 //! - S6: Go's per-attachment `attachment` selection (TCX tried and rejected, clsact verified) and
 //!   the `shared_redirect` selection of a shared Ethernet attachment are not carried: this port
@@ -41,7 +51,7 @@ use core_ebpf_config::runtime_diagnostics::{EbpfAttachmentDiagnostics, EbpfBacke
 
 use crate::attach::{InterfaceRole, LinkFraming};
 use crate::backend::TcBackend;
-use crate::dataplane_attach::{attach_tc_interface_with_lock, attach_tc_interfaces, AttachmentState, LINK_NOT_FOUND};
+use crate::dataplane_attach::{attach_tc_interface_with_lock, attach_tc_interfaces, AttachmentState};
 use crate::dataplane_health::{health_check, role_string, DeliveryHealth};
 use crate::dataplane_ops_prod::{
     in_tc_namespace, BackendPrograms, ProdAttachment, ProdReconcileNetlink, ProdReconcileOps, ReconcileNetlink,
@@ -153,21 +163,20 @@ pub struct ProdStartSteps<'o> {
 
 /// S3: `lockAndAttachInterface` (tc_dataplane.go:332-351). No program descriptor is read here:
 /// the attach takes each one when it attaches that filter (O10, review §96 / §101②).
+///
+/// The link is the one `attachTCInterfaces` found (tc_dataplane.go:311-319); it is not looked up
+/// again (review §101 non-blocking: a second lookup opened a window in which the name could be
+/// gone or point at another index than the one just found, which Go does not have; A5).
 pub(crate) fn lock_and_attach<N: ReconcileNetlink>(
     nl: &mut N,
     backend: &TcBackend,
     shared_source_mac_policy: bool,
     priority: u16,
     name: &str,
+    link: &LinkInfo,
     role: InterfaceRole,
 ) -> (Option<ProdAttachment>, Result<(), TcError>) {
-    // Go hands the link `attachTCInterfaces` found on; here it is looked up again
-    let link = match nl.link_lookup(name) {
-        Ok(Some(link)) => link,
-        Ok(None) => return (None, Err(TcError::kernel(LINK_NOT_FOUND))),
-        Err(e) => return (None, Err(e)),
-    };
-    let framing = match tc_link_framing(name, &link) {
+    let framing = match tc_link_framing(name, link) {
         Ok(f) => f,
         Err(e) => return (None, Err(e)),
     };
@@ -216,8 +225,8 @@ impl StartSteps<ProdRouting, ProdDelivery, ProdAttachment> for ProdStartSteps<'_
             &mut self.ops.netlink,
             local,
             shared,
-            |name| finder.link_lookup(name).map(|l| l.is_some()),
-            |nl, name, role| lock_and_attach(nl, &backend, policy, priority, name, role),
+            |name| finder.link_lookup(name),
+            |nl, name, link, role| lock_and_attach(nl, &backend, policy, priority, name, &link, role),
         )
     }
     fn update_host_addresses(&mut self, host: &[IpAddr]) -> Result<(), TcError> {

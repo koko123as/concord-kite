@@ -79,7 +79,7 @@ fn hp7_probe_frame() {
     assert_eq!(PEER_PROBE_WAIT, Duration::from_millis(100));
 }
 
-fn privileged() -> bool {
+pub(crate) fn privileged() -> bool {
     if std::env::var("KITE_EBPF_PRIV").as_deref() == Ok("1") {
         return true;
     }
@@ -88,7 +88,7 @@ fn privileged() -> bool {
 }
 
 /// `BPF_PROG_LOAD` of `r0 = ret; exit` with an expected attach type (sk_lookup needs one).
-fn load_test_program(program_type: u32, attach: u32, ret: i32) -> OwnedFd {
+pub(crate) fn load_test_program(program_type: u32, attach: u32, ret: i32) -> OwnedFd {
     let code: [u8; 16] = {
         let mut c = [0u8; 16];
         c[0] = 0xb7; // mov r0, imm
@@ -157,7 +157,7 @@ fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<Pai
     Some(pair(k, kind, tag))
 }
 
-fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
+pub(crate) fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
     // ensureTCClsact's netlink error keeps only the text; an unknown qdisc kind is ENOENT
     let r = k.ensure_clsact(index).map_err(|e| {
         // only here does ENOENT mean "not supported" (review §90 ②)
@@ -189,7 +189,7 @@ fn pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> PairView {
     PairView { redirect_name: request.host_name, delivery_name: request.peer_name, redirect, delivery }
 }
 
-fn isolated(test: impl FnOnce() + Send) {
+pub(crate) fn isolated(test: impl FnOnce() + Send) {
     std::thread::scope(|s| {
         s.spawn(|| {
             assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
