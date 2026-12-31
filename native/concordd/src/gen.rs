@@ -1103,9 +1103,15 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
         let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
         marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
         local.insert("bypass-mark", Value::Arr(marks));
-        // NetProxy validateAppFilters: per-app selection on = APP_MODE=proxy, or bypass with a list
+        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:299-305)
+        // before validateAppFilters (filters.go:12-17), so with both wrong the Root one is reported
+        if s.root_policy == "include" && !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
+            return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
+        }
+        // NetProxy validateAppFilters (filters.go:12-17, its text): per-app selection on =
+        // APP_MODE=proxy, or bypass with a list
         if !s.include_android_user.is_empty() && (s.whitelist || s.app_list) {
-            return Err("include-android-user 不能与分应用名单同时使用".into());
+            return Err("共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选".into());
         }
         if let Some(f6) = &s.fake6 {
             if !s.local.ipv6 {
@@ -1131,9 +1137,6 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
                 }
             }
             "include" => {
-                if !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
-                    return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
-                }
                 if (!inc.is_empty() || s.whitelist) && !inc.contains(&0) {
                     inc.push(0);
                 }
@@ -1321,7 +1324,22 @@ mod tests {
         s.uids = vec![10123];
         s.app_list = true;
         s.include_android_user = vec![0];
-        assert!(ebpf_listener(&s).unwrap_err().contains("分应用"));
+        assert_eq!(
+            ebpf_listener(&s).unwrap_err(),
+            "共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选"
+        );
+        // both wrong: the Root check first (NetProxy inbound/config.go:278-285)
+        s.root_policy = "include".into();
+        s.include_android_user = vec![10];
+        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在 include-android-user 中包含 Android 用户 0");
+        // whitelist (APP_MODE=proxy) counts as per-app selection too
+        let mut s = spec();
+        s.whitelist = true;
+        s.include_android_user = vec![0];
+        assert_eq!(
+            ebpf_listener(&s).unwrap_err(),
+            "共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选"
+        );
         // include-android-user alone (no list, bypass mode) is projected
         let mut s = spec();
         s.include_android_user = vec![0, 10];
