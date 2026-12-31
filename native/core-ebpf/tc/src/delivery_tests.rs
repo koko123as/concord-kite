@@ -97,6 +97,7 @@ impl FakeKernel {
                     unicast: true,
                     onlink: true,
                     mtu,
+                    extra: Default::default(),
                 }],
             );
         }
@@ -473,6 +474,10 @@ fn d4_delivery_interface_names() {
     for n in ["sbt0123abc", "sbt0123abcde", "sbt0123ABCD", "sbd0123abcd", "sbt0123abcg", "eth0", "sbt"] {
         assert!(!is_tc_delivery_interface(n), "{n}");
     }
+    // the probe's implementation agrees with the names this module allocates (D3)
+    let suffix = "0".repeat(TC_DELIVERY_NAME_SUFFIX_LENGTH);
+    assert!(is_tc_delivery_interface(&format!("{TC_REDIRECT_NAME_PREFIX}{suffix}")));
+    assert!(!is_tc_delivery_interface(&format!("{TC_REDIRECT_NAME_PREFIX}{suffix}0")));
 }
 
 /// tc_delivery.go:87-90
@@ -1001,6 +1006,28 @@ fn d16_repair_isolated_replacement_cases() {
     assert!(matches!(l.repair_isolated(&mut k, &mut b), (false, true, Ok(()))));
 }
 
+/// tc_isolated_delivery.go:425-428 with 352-380: an inspectIsolatedLinks error returns live == false,
+/// so `return false, !live, err` asks for a replacement together with the error (review §71/§72, B7-1).
+#[test]
+fn d16_repair_isolated_inspect_error_asks_for_replacement() {
+    let mut k = FakeKernel::new();
+    let mut b = FakeBackend { udp: true, ..Default::default() };
+    let mut l = started(&mut k, &mut b);
+    health_ready(&mut k, &mut l);
+    // the host link lookup fails (iso:356-362)
+    k.fail.insert("link_by_name".into(), kernel_err(libc::EPERM));
+    let (c, rep, r) = l.repair_isolated(&mut k, &mut b);
+    assert_eq!((c, rep), (false, true));
+    assert!(r.is_err());
+    k.fail.clear();
+    // the peer lookup inside the namespace fails (iso:368-374)
+    k.enter_err = Some(TcError::kernel("file already closed"));
+    let (c, rep, r) = l.repair_isolated(&mut k, &mut b);
+    k.enter_err = None;
+    assert_eq!((c, rep), (false, true));
+    assert_eq!(r.unwrap_err().message, "file already closed");
+}
+
 /// tc_isolated_delivery.go:447-508
 #[test]
 fn d17_repair_isolated_pair() {
@@ -1110,7 +1137,17 @@ fn d20_host_link_clean() {
 }
 
 fn route(family: Family, dst: Option<(IpAddr, u8)>) -> DeliveryRoute {
-    DeliveryRoute { family, link_index: 10, dst, gateway: None, table: 254, unicast: true, onlink: false, mtu: 0 }
+    DeliveryRoute {
+        family,
+        link_index: 10,
+        dst,
+        gateway: None,
+        table: 254,
+        unicast: true,
+        onlink: false,
+        mtu: 0,
+        extra: Default::default(),
+    }
 }
 
 /// tc_delivery_host.go:80-151
@@ -1182,4 +1219,91 @@ fn d22_isolated_reply_mtu() {
     assert_eq!(isolated_reply_mtu("a", &[], |n| Ok(big.get(n).copied())).unwrap(), 1500);
     assert_eq!(isolated_reply_mtu("a", &[], |_| Err(TcError::kernel("e"))).unwrap_err().message, "e");
     let _: BTreeSet<u8> = BTreeSet::new();
+}
+
+/// D23: tc_delivery.go:110-119, tc_isolated_delivery.go:215/382/424, tc_health.go:51-65
+#[test]
+fn d23_owned_delivery_is_the_planes_delivery() {
+    use crate::dataplane_close::Closable;
+    use crate::dataplane_health::DeliveryHealth;
+    use crate::dataplane_reconcile::DeliveryOps;
+    let mut k = FakeKernel::new();
+    let mut b = FakeBackend::default();
+    let mut l = started(&mut k, &mut b);
+    health_ready(&mut k, &mut l);
+    l.hooks.private_gen = Some(4);
+    let mut d = OwnedDelivery { link: l, kernel: k, backend: b };
+    assert_eq!(DeliveryOps::reply_mtu(&d), 1400);
+    d.set_reply_mtu(1280);
+    assert_eq!((DeliveryHealth::reply_mtu(&d), d.link.reply_mtu), (1280, 1280));
+    assert_eq!(d.private_generation(), Some(4));
+    // the route of the old MTU no longer matches: unhealthy, the peer is reconfigured in place
+    assert!(!d.healthy().unwrap());
+    d.kernel.in_ns = true;
+    d.configure_isolated_peer().unwrap();
+    d.kernel.in_ns = false;
+    assert!(d.kernel.log.iter().any(|e| e.starts_with("route_replace:") && e.ends_with("/1280@ns")));
+    d.link.reply_mtu = 1400;
+    assert!(d.healthy().unwrap());
+    // generation 4 against the backend's 1: a native link asks for a replacement
+    assert!(matches!(d.repair(), (false, true, Ok(()))));
+    assert!(!d.is_closed());
+    d.close().unwrap();
+    assert!(d.is_closed());
+}
+
+struct Source {
+    kernel: Option<FakeKernel>,
+    hooks_made: usize,
+}
+
+impl DeliveryHandles for Source {
+    type Kernel = FakeKernel;
+    type Backend = FakeBackend;
+    type Hooks = FakeHooks;
+    fn candidate_config(&self) -> CandidateConfig {
+        CFG
+    }
+    fn handles(&mut self) -> Result<(FakeKernel, FakeBackend), TcError> {
+        self.kernel.take().map(|k| (k, FakeBackend::default())).ok_or_else(|| TcError::kernel("no handle"))
+    }
+    fn new_hooks(&mut self) -> FakeHooks {
+        self.hooks_made += 1;
+        FakeHooks::healthy_native()
+    }
+}
+
+/// D24: tc_isolated_delivery.go:56-58 (tc_dataplane.go:260, tc_reconcile.go:578)
+#[test]
+fn d24_create_isolated_delivery_link_keeps_its_handles() {
+    use crate::dataplane_reconcile::DeliveryFactory;
+    // netkit works: one candidate, one hook half, the link kept with the kernel it was made on
+    let mut k = FakeKernel::new();
+    let name = format!("sbd{:04x}{:04x}", k.pid & 0xffff, (k.seq + 1) & 0xffff);
+    let index = k.next_index + 1;
+    k.healthy_peer_state(&name, index, &[2, 0, 0, 0, 0, 1], 1400, false);
+    let mut f = IsolatedDeliveryFactory(Source { kernel: Some(k), hooks_made: 0 });
+    let (d, r) = f.create_delivery();
+    r.unwrap();
+    let d = d.unwrap();
+    assert_eq!(f.0.hooks_made, 1);
+    let s = &d.link.delivery_selection;
+    assert_eq!((s.selected.as_str(), s.stage.as_str(), s.verified), ("netkit", "setup", true));
+    assert_eq!(d.link.reply_mtu, 1400);
+    assert!(d.kernel.host.contains_key(&d.link.pair.redirect_name));
+    // both kinds fail at the add: nothing kept, both errors joined, a hook half per candidate only
+    // when the candidate got that far (none here)
+    let mut k = FakeKernel::new();
+    k.fail.insert("add_pair".into(), kernel_err(libc::EOPNOTSUPP));
+    let mut s = Source { kernel: Some(k), hooks_made: 0 };
+    let (d, r) = create_isolated_tc_delivery_link(&mut s);
+    assert!(d.is_none());
+    assert_eq!(
+        r.unwrap_err().message,
+        "(create isolated TC netkit pair: operation not supported | create isolated TC veth pair: operation not supported)"
+    );
+    // no handles: nothing created
+    let (d, r) = create_isolated_tc_delivery_link(&mut s);
+    assert!(d.is_none());
+    assert_eq!(r.unwrap_err().message, "no handle");
 }
