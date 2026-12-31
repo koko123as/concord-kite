@@ -177,6 +177,8 @@ pub struct RuntimeView {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N10: `i.cgroupRecovery().Diagnostics()` with a cgroup backend (None otherwise).
     pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// K5 (review §153): counters.go:22-23, :49 `sharedReconcileFailures`.
+    pub shared_reconcile_failures: u64,
 }
 
 impl Default for RuntimeView {
@@ -194,6 +196,7 @@ impl Default for RuntimeView {
             tc_extra: Default::default(),
             cgroup_overflow: Arc::default(),
             cgroup_recovery: None,
+            shared_reconcile_failures: 0,
         }
     }
 }
@@ -305,6 +308,8 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     }
     // diagnostics_tc_extra.rs X1-X8 (:127, :205-281)
     crate::diagnostics_tc_extra::apply(&mut d, view.tc.as_ref(), &view.tc_extra);
+    // K5: diagnostics_snapshot.go:378 `i.counters.snapshot()` (counters.go:49)
+    d.counters.shared_reconcile_failures = view.shared_reconcile_failures;
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
     d.policy.epoch = EbpfPolicyEpochDiagnostics {
         local_confirmed: l.policy_version,
@@ -496,6 +501,8 @@ pub struct RuntimeParts {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N10
     pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// K5: `i.counters.sharedReconcileFailures.Load()`
+    pub shared_reconcile_failures: u64,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -528,6 +535,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         tc_extra: parts.tc_extra,
         cgroup_overflow: parts.cgroup_overflow,
         cgroup_recovery: parts.cgroup_recovery,
+        shared_reconcile_failures: parts.shared_reconcile_failures,
     }
 }
 
@@ -565,6 +573,8 @@ impl ListenerRuntime {
             // X3-X5: `i.diagnostics` and `runtime.networkGeneration` (:33, :205-220)
             parts.tc_extra.history = Some(i.state.history.clone());
             parts.tc_extra.network_generation = i.state.generation.current();
+            // K5: counters.go:49 (the counter is the listener's, kept across starts like Go's)
+            parts.shared_reconcile_failures = i.shared_reconcile_failures.load(std::sync::atomic::Ordering::Relaxed);
         }
         parts.tc_extra.sweep = self.sweep.clone();
         let bypass = {
@@ -882,6 +892,44 @@ mod tests {
             cgroup_overflow: Arc::default(),
         };
         assert!(r.view().cgroup_recovery.is_none());
+    }
+
+    /// K5 (review §153) — counters.go:22-23, :49; interface_reconcile.go:147;
+    /// diagnostics_snapshot.go:378: the failed shared reconcile passes the interface loop counted
+    /// are the snapshot's `shared_reconcile_failures`; no listener reads 0.
+    #[test]
+    fn k5_shared_reconcile_failures_are_counted_in_the_snapshot() {
+        use std::sync::atomic::Ordering;
+        let d =
+            build_snapshot(&spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite), "", RuntimeView::default());
+        assert_eq!(d.counters.shared_reconcile_failures, 0);
+        let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+            state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, true),
+            tc: None,
+            shared: None,
+            maintenance: None,
+            tc_backend: Default::default(),
+            shared_reconcile_failures: Default::default(),
+            udp_resets: Default::default(),
+            cgroup: None,
+            cgroup_recovery: Default::default(),
+            fakeip_icmp_route: Default::default(),
+        }));
+        interfaces.lock().unwrap().shared_reconcile_failures.fetch_add(2, Ordering::Relaxed);
+        let r = ListenerRuntime {
+            interfaces: Some(interfaces),
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+        };
+        let view = r.view();
+        assert_eq!(view.shared_reconcile_failures, 2);
+        let d = build_snapshot(&spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite), "", view);
+        assert_eq!(d.counters.shared_reconcile_failures, 2);
     }
 
     /// N3 — udp_nat.go:505-507, adapter/ebpf.go:329-334: no NAT reads zero, and the cgroup-only
