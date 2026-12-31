@@ -565,3 +565,62 @@ fn monotonic_clock_moves() {
     assert!(a > 0);
     assert!(monotonic_now_ns() >= a);
 }
+
+/// S1/S2/S6/S7 over real kernel hash maps: the ABI layouts through raw bpf(2) (`Raw<T>`), the
+/// LOOKUP_AND_DELETE take, and the batch scan of the recovery map.
+#[test]
+#[ignore = "privileged: KITE_EBPF_PRIV=1, root"]
+fn s_privileged_queries_over_kernel_maps() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        return;
+    }
+    use core_ebpf_maps::sys::BPF_MAP_TYPE_HASH;
+    let hash = |k: usize, v: usize| MapFd::create(BPF_MAP_TYPE_HASH, k as u32, v as u32, 64, 0).expect("map");
+    let lk = std::mem::size_of::<ListenerKey>();
+    let od = std::mem::size_of::<OriginalDst>();
+    let maps = ProdSocketMaps {
+        tcp_redirect: hash(lk, od),
+        udp_redirect: hash(lk, od),
+        udp_recovery: RecoveryScan(hash(lk, od)),
+        udp_flow: Some(hash(std::mem::size_of::<UdpFlowKey>(), 32)),
+        udp_token: hash(8, lk),
+        udp_token_reverse: hash(lk, std::mem::size_of::<UdpTokenReverseValue>()),
+        udp_peer: Some(hash(8, std::mem::size_of::<UdpPeerValue>())),
+    };
+    let mut st = state();
+    st.udp_redirect_capacity = 64;
+    let l = sa("127.128.0.9:7890");
+    let k = make_listener_lookup_key(PROTOCOL_TCP, l);
+    maps.update(SocketMap::TcpRedirect, &k, &dst("1.1.1.1:443", 3), 0).unwrap();
+    assert_eq!(lookup_original(&st, Some(&maps), PROTOCOL_TCP, l, true).unwrap().destination, sa("1.1.1.1:443"));
+    assert!(lookup_original(&st, Some(&maps), PROTOCOL_TCP, l, false).unwrap_err().is_errno(libc::ENOENT));
+    // UDP: delete retains recovery, recover restores the redirect
+    let ku = make_listener_lookup_key(PROTOCOL_UDP, l);
+    maps.update(SocketMap::UdpRedirect, &ku, &dst("8.8.8.8:53", 4), 0).unwrap();
+    delete_redirect(Some(&maps), PROTOCOL_UDP, l, || 10).unwrap();
+    assert_eq!(recover_udp_original(&st, Some(&maps), l).unwrap().socket_cookie, 4);
+    assert_eq!(maps.lookup(SocketMap::UdpRedirect, &ku).unwrap().port, 53);
+    // a kernel without LOOKUP_AND_DELETE leaves the recovery entry; the sweep below counts only its own
+    let _ = maps.delete(SocketMap::UdpRecovery, &ku);
+    // the sweep sees stale recovery entries through the batch command (or its fallback)
+    for i in 1..=5u16 {
+        let mut v = dst("8.8.8.8:53", u64::from(i));
+        v.created_at_ns = u64::from(i) * 100;
+        let key = make_listener_lookup_key(PROTOCOL_UDP, SocketAddr::new(l.ip(), i));
+        maps.update(SocketMap::UdpRecovery, &key, &v, 0).unwrap();
+    }
+    let mut removed = 0;
+    for _ in 0..4 {
+        let r = sweep_udp_recovery(&mut st, Some(&maps), Duration::from_nanos(250), 64, 1000).unwrap();
+        removed += r.removed;
+        if r.complete {
+            break;
+        }
+    }
+    // stale before 1000 - 250 = 750 ns: every entry (stamped 100..=500)
+    assert_eq!(removed, 5);
+    let t = reserve_udp_reply_redirect(&st, Some(&maps), sa("9.9.9.9:53"), 7890).unwrap();
+    assert!(maps
+        .lookup(SocketMap::UdpRedirect, &make_listener_lookup_key(PROTOCOL_UDP, SocketAddr::new(t, 7890)))
+        .is_ok());
+}
