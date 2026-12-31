@@ -338,22 +338,42 @@ pub trait PrefixSetMap {
 /// sing-ebpf `internal/core/map.go::policyRollbackError` / `policyUpdateError`: the text is
 /// `errors.Join(update, rollback)`; `rollback_failed` is `policyRollbackFailed` (the backend must be
 /// invalidated: the map holds neither policy).
+///
+/// HA7-1: `parts` are the members sing `E.Expand` yields for this error
+/// (`policyRollbackError.Unwrap() []error`, map.go:451-453; sing common/exceptions/multi.go:23-49):
+/// `[update, rollback]` for a top-level `policyRollbackError`, empty for a single error (including
+/// one wrapped by `E.Cause`, whose `Unwrap` returns one error and is not expanded). A backend that
+/// passes the error to `invalidateLocked` (`E.Errors(cause, disableErr, rebuildRequired)`) joins the
+/// parts as separate ` | ` members.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyUpdateError {
     pub message: String,
     pub rollback_failed: bool,
+    pub parts: Vec<String>,
 }
 
 impl PolicyUpdateError {
-    fn new(update: String, rollback: Option<String>) -> Self {
+    /// A single error (no rollback failed).
+    pub fn single(message: impl Into<String>) -> Self {
+        PolicyUpdateError { message: message.into(), rollback_failed: false, parts: Vec::new() }
+    }
+    /// map.go:455-460 `policyUpdateError(update, rollback)`.
+    pub fn new(update: String, rollback: Option<String>) -> Self {
         match rollback {
-            None => PolicyUpdateError { message: update, rollback_failed: false },
-            Some(r) => PolicyUpdateError { message: format!("{update}\n{r}"), rollback_failed: true },
+            None => Self::single(update),
+            Some(r) => {
+                PolicyUpdateError { message: format!("{update}\n{r}"), rollback_failed: true, parts: vec![update, r] }
+            }
         }
     }
-    /// sing `E.Cause(err, msg)`: keeps the rollback marker (`errors.As` unwraps through the cause).
+    /// sing `E.Cause(err, msg)`: keeps the rollback marker (`errors.As` unwraps through the cause);
+    /// the result is one error (`causeError.Unwrap() error`), so `parts` are cleared.
     fn cause(self, msg: String) -> Self {
-        PolicyUpdateError { message: format!("{msg}: {}", self.message), ..self }
+        PolicyUpdateError {
+            message: format!("{msg}: {}", self.message),
+            rollback_failed: self.rollback_failed,
+            parts: Vec::new(),
+        }
     }
 }
 
@@ -498,7 +518,8 @@ pub fn replace_dual_stack_cidr_policy<M4: PrefixSetMap + ?Sized, M6: PrefixSetMa
             let cap = ipv6_map.capacity();
             if let Err(rb) = replace_cidr_policy_map_with_capacity(ipv6_map, &next.ipv6, &current.ipv6, cap) {
                 let rb = rb.cause(format!("rollback {scope}IPv6 {policy_name} map"));
-                err = PolicyUpdateError { message: format!("{}\n{}", err.message, rb.message), rollback_failed: true };
+                // policy_runtime.go:184 policyUpdateError(updateErr, E.Cause(rollbackErr, ...))
+                err = PolicyUpdateError::new(err.message, Some(rb.message));
             }
         }
         return Err(err);
@@ -1039,6 +1060,22 @@ mod tests {
             ["ins 198.51.100.0/24", "del 10.0.0.0/8", "del 198.51.100.0/24"].map(String::from).to_vec()
         );
         assert_eq!(f.0.set, pfx(&["192.0.2.0/24"]).into_iter().collect());
+        // HA7-1: map.go:451-453 policyRollbackError.Unwrap() []error — two members for E.Expand
+        assert_eq!(e.parts, vec!["delete 192.0.2.0/24 refused".to_string(), "put back 10.0.0.0/8 refused".to_string()]);
+    }
+
+    // HA7-1: policy_runtime.go:173/180 E.Cause around a policyRollbackError is one error (sing
+    // common/exceptions/cause.go:3-14 Unwrap() error, not expanded by multi.go:39-47); :184
+    // policyUpdateError(updateErr, E.Cause(rollbackErr, ...)) at the top level has two members.
+    #[test]
+    fn test_policy_update_error_members_ha7_1() {
+        let inner = PolicyUpdateError::new("a".into(), Some("b".into()));
+        assert_eq!(inner.parts, vec!["a".to_string(), "b".to_string()]);
+        let wrapped = inner.cause("update TC IPv4 bypass CIDR map".into());
+        assert!(wrapped.rollback_failed);
+        assert!(wrapped.parts.is_empty());
+        assert_eq!(wrapped.message, "update TC IPv4 bypass CIDR map: a\nb");
+        assert!(PolicyUpdateError::new("a".into(), None).parts.is_empty());
     }
 
     // V2d-1: sing-ebpf @57b271b policy_runtime.go:192-244 `replaceCIDRPolicyMap` inserts every

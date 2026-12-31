@@ -305,6 +305,13 @@ fn w7_failed_rollback_invalidates() {
     );
     assert!(b.requires_rebuild());
     assert_eq!(w.last().enabled, 0);
+    // HA7-1 (W7): policy_runtime.go:184 policyUpdateError at the top level, expanded by
+    // tc.go:675-683 E.Errors (sing common/exceptions/multi.go:23-49, map.go:451-453)
+    assert_eq!(
+        e.message,
+        "(update TC IPv4 bypass CIDR map: operation not permitted | rollback TC IPv6 bypass CIDR map: \
+         input/output error | TC backend requires rebuild after failed bypass CIDR policy rollback)"
+    );
     let e = update(&b, LOCAL, &["10.0.0.0/8"]).unwrap_err();
     assert_eq!(e.message, "TC backend requires rebuild after failed bypass CIDR policy rollback");
 }
@@ -331,6 +338,13 @@ fn w8_failed_control_write_restores_the_tries() {
     o.local.0 .0.lock().unwrap().fail_after = Some(1); // 192.168/16 in, then 10/8 cannot return
     let e = update(&b, LOCAL, &["192.168.0.0/16", "2001:db8::/32"]).unwrap_err();
     assert_eq!(e.kind, TcErrorKind::RebuildRequired, "{}", e.message);
+    // HA7-1 (W8): tc.go:1182-1185 policyUpdateError(err, restoreErr), expanded by tc.go:675-683
+    // E.Errors (sing common/exceptions/multi.go:23-49, map.go:451-453): ` | ` members
+    assert_eq!(
+        e.message,
+        "(update TC eBPF control: input/output error | update TC IPv4 bypass CIDR map: input/output error \
+         | TC backend requires rebuild after failed bypass CIDR policy rollback)"
+    );
     assert!(b.requires_rebuild());
     let record = b.destination_record(LOCAL);
     assert_eq!(record.ipv4, vec![Prefix::must("192.168.0.0/16")]);
