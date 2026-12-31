@@ -958,8 +958,10 @@ impl<H> TcDeliveryLink<H> {
     where
         H: DeliveryHooks<K, B>,
     {
+        // iso:425-428: `return false, !live, err`; every error return of
+        // inspectIsolatedLinks (iso:352-380) carries live == false, so an error asks for a replacement.
         match self.inspect_isolated_links(kernel) {
-            Err(e) => return (false, false, Err(e)),
+            Err(e) => return (false, true, Err(e)),
             Ok(false) => return (false, true, Ok(())),
             Ok(true) => {}
         }

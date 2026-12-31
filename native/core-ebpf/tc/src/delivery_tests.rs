@@ -1001,6 +1001,28 @@ fn d16_repair_isolated_replacement_cases() {
     assert!(matches!(l.repair_isolated(&mut k, &mut b), (false, true, Ok(()))));
 }
 
+/// tc_isolated_delivery.go:425-428 with 352-380: an inspectIsolatedLinks error returns live == false,
+/// so `return false, !live, err` asks for a replacement together with the error (review §71/§72, B7-1).
+#[test]
+fn d16_repair_isolated_inspect_error_asks_for_replacement() {
+    let mut k = FakeKernel::new();
+    let mut b = FakeBackend { udp: true, ..Default::default() };
+    let mut l = started(&mut k, &mut b);
+    health_ready(&mut k, &mut l);
+    // the host link lookup fails (iso:356-362)
+    k.fail.insert("link_by_name".into(), kernel_err(libc::EPERM));
+    let (c, rep, r) = l.repair_isolated(&mut k, &mut b);
+    assert_eq!((c, rep), (false, true));
+    assert!(r.is_err());
+    k.fail.clear();
+    // the peer lookup inside the namespace fails (iso:368-374)
+    k.enter_err = Some(TcError::kernel("file already closed"));
+    let (c, rep, r) = l.repair_isolated(&mut k, &mut b);
+    k.enter_err = None;
+    assert_eq!((c, rep), (false, true));
+    assert_eq!(r.unwrap_err().message, "file already closed");
+}
+
 /// tc_isolated_delivery.go:447-508
 #[test]
 fn d17_repair_isolated_pair() {
