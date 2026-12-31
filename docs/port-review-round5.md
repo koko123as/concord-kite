@@ -2167,3 +2167,33 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 
 ### 119.4 结论
 §118 必改 ①–④ 全部关闭（确认）。**通过**，可合前提：run 52960142245 的 core 作业 success（待补）。合入顺序：批 25（b2d@f5026dd）之后；wire 若在合入前再 merge b7k / w3（队列 A1），须在新头重跑 dispatch 并由 review 成批复核 later_loads 补字段与 RuleSetHost.backends 接线。
+
+## 120. W3 规则集 TC 目标：wip/feat/b1b-w3 @ac250c1（a8537a6 清单、eaef364 实现、6017d16 W12–W14 单测、ac250c1 清单补注；基于 b7k@f0bcb1a）— 通过（review-r16）
+
+基线：sing-ebpf 57b271b（internal/core/tc.go、policy_runtime.go、decision.go）、sing-box e04d310（protocol/ebpf/inbound_policy.go、inbound.go）、NetProxy dfa0788。只读代码（`git diff f0bcb1a ac250c1`，6 文件 +839/−14）与 CI，本机未编译。
+
+### 120.1 TcBackend::update_{local,shared}_destination_decisions（W1–W10，对照 tc.go:1089-1197）
+- 次序（确认）：编译决策（W1，decision.go 文本 `invalid eBPF destination decision` / `destination decision updates require pass actions`）→ 每族容量 `TC eBPF bypass CIDR policy exceeds map capacity`（:1110-1112）→ LPM 闸 `TC eBPF bypass CIDR`、v4+v6 计数（:1113-1115）→ require_usable（:1118-1120）→ 选 map/flag/记录（:1121-1127）→ `replace_dual_stack_cidr_policy`（:1128-1135）→ flag 按族置/清并写 control（:1147-1166）。实现复用已审的 `policy::update_destination_cidr_policy`（policy.rs:61-103），本分支只把对象的 trie 与后端记录接上（backend.rs `update_destination_decisions_with`）。差异：port 先拿后端锁再做容量/LPM 检查（上游在 `b.access.Lock()` 前）；仅影响持锁时长，无可观测差别（推断）；W2 单测用已关闭后端证明两项检查先于 usable（确认）。
+- map/flag（确认）：Local = `tc_local_bypass_ipv4/6` + 1<<8/1<<9，Shared = `tc_shared_bypass_ipv4/6` + SHARED_BYPASS_IPV4/6（policy.rs:40-45 map_names、which.flags()）；名字与 ebpf-progs/src/bin/tc.rs:90 起的 map 名、populate_sys.rs:54 一致。
+- W5 未变化仍发布 control、返回 false（上游 replaceDualStackCIDRPolicy 早返回 false 后仍走 updateControlLocked）（确认）。W6/W7（自身回滚成功→原错误；回滚失败→invalidate「bypass CIDR policy」）与 :1136-1146 一致（确认）。
+- W8（确认，有一处细差，非阻塞）：control 写失败→trie 放回；放回成功→记录/flag 回旧、返回 control 错误，与 :1167-1195 一致。放回失败：上游此时记录**已是新策略**（:1149-1155 在 updateControl 前赋值）且 flag 保持新值后 invalidate；port 的 `current` 只在成功后赋值（policy.rs:101），`state.update` 失败时把 flags 还原（control.rs:106-113），所以 invalidate 后记录与 flag 是**旧值**。backend 已 RebuildRequired、enabled=0、之后一切操作被拒、Close 清空记录，故对数据面与后续行为无可观测影响（推断）；但 07 清单 W8 写「记录不回退」与代码不符，且 w8 单测第二段未断言记录。建议：要么照上游在 invalidate 分支设 `*current = next`（flag 同理）并加断言，要么把清单改成「记录保持旧值（不可观测，backend 已失效）」并在 MIGRATION.md 或清单注明。
+- W9 Close 清两 scope 记录（:1475-1478）（确认）；W10 缺 map 仅有 delta 时 EBADF（policy_runtime.go:192-199；`UnavailableTrie::missing()`），取 fd 失败把错误延到真正写入时、且不 invalidate（确认）。设计细节：`destination_tries` 在 require_usable 之前调用（会 dup fd / 读 map info），但错误被包成 UnavailableTrie，不会抢在 EBADF/rebuild 错误之前（确认，W3 单测覆盖）。
+- 上游 TCBackend 在 prepare 时不设 bypassIPv4/6（tc.go 全文无赋值，cgroup_backend.go:338 才用初始策略），P1 的前提成立（确认）。
+
+### 120.2 W11 AyaTcObjects::destination_tries
+- 按名取 fd（map_fd 返回新 dup），容量读内核 `max_entries`（抽出的 `policy_map_max_entries` 与原 policy_maps 闭包一字一致），包成 `FdPrefixSet`；缺则 None；已关闭对象 EBADF（确认）。
+- 特权 `w11_aya_destination_tries_over_the_kernel`：自建 LPM trie（key 8/20、value 1、max 16、NO_PREALLOC），经 TcBackend 写入后内核 lookup 命中、删除后 miss、flag 置位（确认）。证明力边界：未从真实 tc.o 取 map（推断，非阻塞；接 N3 嵌入对象后可加一条从真实对象取 trie 的用例）。
+
+### 120.3 W12–W14 与 NetProxy 定案
+- `TcDestinationBackend`：name `TC`、apply 丢弃 changed（applyRuleSetPolicyToBackends `if _, err := backend.apply(policy)`）、requires_rebuild = 后端（inbound_policy.go:36-42、52-54、61-63）（确认）。`tc_policy_backends(backend, scope, enabled)`：Some 且 enabled 才列出（确认）；排序 TC 在 cgroup/packet_rewrite 前由调用方保证（上游 :50-67 先 append TC）（确认，接线时需复核）。
+- W13/W14 与 inbound_policy.go:53/62（每次查找取当前后端）、:325-332（revert = 再 apply 上一份策略）一致（确认）。
+- P1/P2/P3：决定+参考+理由齐全。P1 参考 ebpf-both.golden.json:4-5（两侧 socket_assign 且带 bypass_rule_set）与 ebpf.go:27/45（两个 data_plane 取值校验）核对无误；P2 理由引 inbound_policy.go:287-292「先发布再查后端」准确；P3 合理（确认）。
+- 零 Go：ac250c1 树为空（确认）。未退役/跳过测试，无需登记 MIGRATION.md（确认）。
+
+### 120.4 CI：dispatch run 52959936362（wip/ci/b1b-w3-privileged @ac250c1）
+- core-ebpf-privileged-tc（确认）：23 passed/0 failed，含 `backend::destination_tests::w11_aya_destination_tries_over_the_kernel ... ok`，另 k2_k3/k4/k5、p2_p4_real_bpffs、s2_s3/s4 ok；REQUIRE 步 8/8。
+- core-ebpf（确认）：core-ebpf-tc lib `507 passed; 0 failed; 23 ignored`，W1–W14 十四个非特权用例全 ok。
+- core（确认）：`xtask build-core` success（20:07 读）。ext、concordd、panel success；build 写本节时 in_progress（非本分支相关的 gen.rs 实跑，待 integrate 读，推断不影响）。
+
+### 120.5 结论
+**通过**（确认）。无阻塞必改。非阻塞：① W8 放回失败分支记录/flag 与上游的细差（改代码或改清单二选一，见 120.1）；② W11 特权用例改用真实对象 map（N3 之后）。合入方式：按队列 A1 由 wire merge w3 并接 RuleSetHost.backends（TC 排在 cgroup/packet_rewrite 前、provider 每次查找只拿 CurrentTcBackend 锁），接线后由 review 复核排序与锁序（TcBackend inner 锁在规则集锁内取，与上游 bypassRuleSetAccess → b.access 同向）。w3 基于 b7k，合入须在 b7k（批 26）之后。
