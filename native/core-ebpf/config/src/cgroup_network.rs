@@ -272,6 +272,10 @@ pub trait ExpirySweeper: Send + Sync {
     fn request_sweep(&self) {}
     /// `UDPRecoveryScheduler.ReaderFailed` (cgroup_recovery.go:84-88).
     fn reader_failed(&self) {}
+    /// `UDPRecoveryScheduler.Diagnostics` (diagnostics_snapshot.go:336-337).
+    fn diagnostics(&self) -> Option<crate::udp_recovery::UdpRecoveryDiagnostics> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -296,17 +300,35 @@ impl CgroupRecoverySlot {
     /// pending expiry sweep is requested, `start` runs, and the scheduler is kept. Returns whether
     /// it was kept.
     pub fn start(&self, scheduler: Arc<dyn ExpirySweeper>, start: impl FnOnce()) -> bool {
+        self.try_start(scheduler, || {
+            start();
+            Ok(())
+        })
+        .unwrap_or(false)
+    }
+
+    /// [`Self::start`] with a start that can fail (UR20, a worker thread not spawned): then the
+    /// scheduler is not kept and the expiry sweep it took stays pending for the next one (推断:
+    /// `Start` cannot fail in Go). C17.
+    pub fn try_start(
+        &self,
+        scheduler: Arc<dyn ExpirySweeper>,
+        start: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
         let mut s = self.lock();
         if s.scheduler.is_some() {
-            return false;
+            return Ok(false);
         }
         let pending = std::mem::take(&mut s.expiry_pending);
         if pending {
             scheduler.request_expiry_sweep();
         }
-        start();
+        if let Err(e) = start() {
+            s.expiry_pending = pending;
+            return Err(e);
+        }
         s.scheduler = Some(scheduler);
-        true
+        Ok(true)
     }
 
     /// cgroup_recovery.go:48-58 `stopCgroupRecoveryScheduler`: the scheduler to stop, if any.
@@ -380,6 +402,12 @@ impl CgroupRecoverySlot {
         for reader in readers {
             let _ = reader.join();
         }
+    }
+
+    /// C18: diagnostics_snapshot.go:336-337 `if scheduler := i.cgroupRecovery(); scheduler != nil
+    /// { state := scheduler.Diagnostics() ... }`: None without a running scheduler.
+    pub fn diagnostics(&self) -> Option<crate::udp_recovery::UdpRecoveryDiagnostics> {
+        self.scheduler().and_then(|s| s.diagnostics())
     }
 
     /// Whether a scheduler is kept (`i.cgroupRecovery() != nil`).
