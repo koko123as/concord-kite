@@ -41,8 +41,9 @@ use core_ebpf_tc::tc_start::{CurrentTcBackend, TcRuntime};
 /// The data plane a round reconciles (b.2): the TC runtime (`tcRuntime`, B2d), whose loop view is
 /// [`TcRuntime::as_ops`].
 pub type TcPlane = Box<dyn TcRuntime>;
-/// The shared packet-rewrite data plane (b.6).
-pub type SharedPlane = Box<dyn SharedDataPlaneOps + Send>;
+/// The shared packet-rewrite data plane (b.6): the one runtime `sharedRewrite` starts and the loop
+/// reconciles (review §153 K2, [`crate::shared_rewrite`] SR1).
+pub type SharedPlane = Box<dyn core_ebpf_tc::shared_rewrite::SharedPlaneRuntime>;
 
 /// What the lifecycle lock guards for the interface loop.
 pub struct Interfaces {
@@ -549,9 +550,12 @@ pub struct InboundWorkers {
 
 pub struct WorkersResource(pub Arc<Mutex<InboundWorkers>>);
 
+/// [`WorkersResource`]'s hook name.
+pub const WORKERS: &str = "eBPF inbound workers";
+
 impl Resource for WorkersResource {
     fn name(&self) -> &str {
-        "eBPF inbound workers"
+        WORKERS
     }
     fn close(&mut self) -> Result<(), String> {
         let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());

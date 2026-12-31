@@ -402,7 +402,14 @@ pub struct SharedRewriteBackend<R> {
     /// `bypassIPv4CIDR` / `bypassIPv6CIDR`
     pub bypass: DualStackCidrPrefixes,
     pub map_capacity: SharedMapCapacity,
-    runtime: Option<R>,
+    /// `flowSweepScratch` / `purgeSweepScratch` / `flowSweepCandidates` (B6 BO3, the purge of
+    /// [`crate::shared_backend_ops`]).
+    pub sweeps: crate::shared_flow_sweep::FlowSweeps,
+    /// `flows` / `flowReleaseQueue` / `flowUsageWakeLevel` (B6 BO6-BO8).
+    pub book: crate::shared_flow_release::FlowBook,
+    /// `flowWake` (B6 BO7).
+    pub wake: std::sync::Arc<crate::shared_backend_ops::FlowWake>,
+    pub(crate) runtime: Option<R>,
 }
 
 /// A closed runtime's control writes fail like `updateControl` on `runtime == nil`.
@@ -416,13 +423,23 @@ impl SharedControlWriter for ClosedWriter {
 
 impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
     fn new(control: SharedControl, map_capacity: SharedMapCapacity, runtime: R) -> Self {
+        let wake = std::sync::Arc::new(crate::shared_backend_ops::FlowWake::default());
         Self {
             state: SharedBackendState::new(control, map_capacity.proxy),
             policy: SharedPolicyState::default(),
             bypass: DualStackCidrPrefixes::default(),
             map_capacity,
+            sweeps: Default::default(),
+            book: crate::shared_backend_ops::new_flow_book(map_capacity.proxy, &wake),
+            wake,
             runtime: Some(runtime),
         }
+    }
+
+    /// The test constructor of a prepared backend over `runtime` (control as prepared).
+    #[cfg(test)]
+    pub(crate) fn for_tests(control: SharedControl, map_capacity: SharedMapCapacity, runtime: R) -> Self {
+        Self::new(control, map_capacity, runtime)
     }
 
     /// The loaded runtime, `None` once closed.
@@ -583,6 +600,10 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
         drop(runtime);
         self.policy = SharedPolicyState::default();
         self.bypass = DualStackCidrPrefixes::default();
+        // BO8: shared_network_backend.go:536-549 (the flow records, release queue, usage mark and
+        // both scans start over)
+        self.book = crate::shared_backend_ops::new_flow_book(self.map_capacity.proxy, &self.wake);
+        self.sweeps = Default::default();
         Ok(())
     }
 
@@ -687,6 +708,8 @@ pub struct AyaSharedRuntime {
     targets: FdPolicyMaps,
     bypass: [FdPrefixSet; 2],
     host: [FdPrefixSet; 2],
+    /// BO1: `shared_flow_by_token` / `shared_flow_by_original` by fd.
+    flows: crate::shared_backend_ops::FdSharedFlowMaps,
 }
 
 fn need(maps: &BTreeMap<String, OwnedFd>, name: &str) -> Result<MapFd, TcError> {
@@ -755,7 +778,11 @@ impl AyaSharedRuntime {
         let bypass = [set(SHARED_BYPASS_MAPS[0].0, d)?, set(SHARED_BYPASS_MAPS[1].0, d)?];
         let h = MAX_HOST_ADDRESS_POLICY_ENTRIES;
         let host = [set("shared_host_ipv4", h)?, set("shared_host_ipv6", h)?];
-        Ok(Self { maps, programs, control, include_source, exclude_source, macs, targets, bypass, host })
+        let flows = crate::shared_backend_ops::FdSharedFlowMaps {
+            token: need(&maps, "shared_flow_by_token")?,
+            original: need(&maps, "shared_flow_by_original")?,
+        };
+        Ok(Self { maps, programs, control, include_source, exclude_source, macs, targets, bypass, host, flows })
     }
 
     /// A new descriptor of the map `name` (`runtimeState.maps[name]`).
@@ -778,6 +805,13 @@ pub fn populate_shared_mac_policy(fd: &MapFd, addresses: &[MacAddress]) -> Resul
     let values = vec![1u8; keys.len()];
     let support = &SOURCE_MAC_UPDATE_BATCH_SUPPORT;
     update_map_batch(Some(fd), &keys, &values, 0, support).1.map_err(|e| batch_update_error(e, support))
+}
+
+impl crate::shared_backend_ops::SharedFlowRuntime for AyaSharedRuntime {
+    type Maps = crate::shared_backend_ops::FdSharedFlowMaps;
+    fn flow_maps(&mut self) -> &mut Self::Maps {
+        &mut self.flows
+    }
 }
 
 impl SharedLoadedRuntime for AyaSharedRuntime {

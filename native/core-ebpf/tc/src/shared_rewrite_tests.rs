@@ -386,3 +386,64 @@ fn k3_4_warn() {
     assert_eq!(*warned.borrow(), ["purge shared packet-rewrite state for rndis0: busy"], "the second is suppressed");
     assert_eq!(flow_purge_warning("a", &TcError::kernel("b")), "purge shared packet-rewrite state for a: b");
 }
+
+/// A backend the K2-8 runtime holds no interface for (never called).
+struct IdleBackend;
+
+impl crate::shared_dataplane::SharedRewriteBackendOps for IdleBackend {
+    fn update_host_addresses(&mut self, _: &[IpAddr]) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn enable(&mut self) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn disable(&mut self) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn requires_rebuild(&self) -> bool {
+        false
+    }
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        false
+    }
+    fn purge_interface_flows(&mut self, _: u32, _: u32) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn proxy_capacity(&self) -> u32 {
+        0
+    }
+    fn ingress_program_fd(&self) -> i32 {
+        -1
+    }
+    fn egress_program_fd(&self) -> i32 {
+        -1
+    }
+    fn icmp_program_fd(&self) -> i32 {
+        -1
+    }
+}
+
+/// K2-8 — shared_runtime.go:9-17; api.go:296-357: the production runtime as `sharedKernelRuntime`
+/// (no interface wanted, so no kernel call and no backend), then closed.
+#[test]
+fn k2_8_production_runtime_is_the_kernel_runtime() {
+    use crate::shared_dataplane_prod::{new_shared_packet_rewrite_runtime, ProdSharedRewriteKernel};
+    let hooks: SharedPacketRewriteHookFns<IdleBackend> = Default::default();
+    let mut rt = new_shared_packet_rewrite_runtime(ProdSharedRewriteKernel::default(), Box::new(hooks), 0);
+    let k: &mut dyn SharedPlaneRuntime = &mut rt;
+    SharedKernelRuntime::reconcile(k, &[], &[]).expect("reconcile");
+    assert!(!k.enabled() && !k.has_backend() && !SharedKernelRuntime::is_closed(k));
+    assert_eq!(crate::interfaces::SharedDataPlaneOps::attachment_diagnostics(k), Some(Vec::new()));
+    SharedKernelRuntime::close(k).expect("close");
+    assert!(SharedKernelRuntime::is_closed(k));
+    assert_eq!(
+        SharedKernelRuntime::reconcile(k, &[], &[]).unwrap_err().to_string(),
+        "shared packet-rewrite runtime is closed"
+    );
+}
