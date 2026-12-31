@@ -80,6 +80,14 @@ impl EbpfListener {
     }
 }
 
+/// LN5 (`crate::local_udp_nat`): lifecycle_close.go:41, :129-135 `closeUDPResources` closes
+/// `i.udpNat` after the listeners (`closeListeners`, :130), whose hooks
+/// (`crate::cgroup_dataplane::CGROUP_LISTENERS`, the TC hook) have run by now; as upstream, also
+/// on a close that retains a failed detach (:41 runs before the retention check at :46).
+fn close_local_udp(owned: &Owned) {
+    owned.start.local_udp.close();
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, Owned> {
         self.owned.lock().unwrap_or_else(|e| e.into_inner())
@@ -101,6 +109,7 @@ impl Inner {
         owned.start.stop_policy();
         owned.udp_nat.close();
         let resources_err = owned.resources.close().err();
+        close_local_udp(owned);
         if !owned.resources.hooks.is_empty() {
             return resources_err.map_or(Ok(()), Err);
         }
@@ -326,5 +335,32 @@ impl ExtensionListener for EbpfListener {
     fn close(&self) -> Result<(), ExtError> {
         crate::diagnostics::providers().unregister(self.0.id);
         self.0.close().map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LN5 — lifecycle_close.go:131: the listener's close closes the inbound's local UDP NAT,
+    /// and the next start (`acquire`) gets a fresh NAT and table.
+    #[test]
+    fn ln5_listener_close_closes_the_local_udp_nat() {
+        let owned = Owned {
+            resources: Resources::default(),
+            self_bypass: None,
+            self_bypass_cgroup: false,
+            udp_nat: StartOnce::default(),
+            redirect: None,
+            start: StartState::default(),
+            runtime: RuntimeState::default(),
+        };
+        let timeout = std::time::Duration::from_secs(60);
+        let (nat, table) = owned.start.local_udp.acquire(timeout);
+        close_local_udp(&owned);
+        assert!(nat.is_closed());
+        let (nat2, table2) = owned.start.local_udp.acquire(timeout);
+        assert!(!Arc::ptr_eq(&nat, &nat2) && !Arc::ptr_eq(&table, &table2));
+        assert!(!nat2.is_closed());
     }
 }
