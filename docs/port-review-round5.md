@@ -2895,3 +2895,18 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 1. **wip/feat/r18-iso-priv @77c19eb（a877dae + 1，仅 tc/src/dataplane_prod_isolated_tests.rs +210/−3）→ 代码通过（确认），待 CI**：原生 netkit 钩子用 `r0=1` sk_lookup 私有查找 + `r0=0` SchedCLS 替身。I7（netkit 选中 native 钩子且健康、修复无变化）、I8（host 端 down → 修复置 up 并配置 peer，无 filter 步骤）、I9/I10（delivery / return 钩子 link 关闭 → 要求替换）、I11（backend 网络代际越过私有查找代际 → 仍 healthy 但修复要求替换）与 sing-ebpf runtime/tc_isolated_delivery.go:424-445 `repairIsolated`（:434-436 代际不符→replace；:437-439 钩子不健康→replace）及 tc_delivery_hooks.go 一致；I11「health 不看代际」与 tc_health.go 分工一致（推断，未逐行核 tc_health.go）。CI：run 52976845694（wip/ci/r18-iso-priv-2）读时排队。§156.1 的 netkit 是否真建成的疑问对 I7–I11 同样适用（KITE_TC_REQUIRE_FEATURES=1 时建不出会 panic，前提是 runner 可读 /boot/config）。
 2. **CI 续读（确认）**：52973394370（fix/r17-ha7-1@de1cf59）**七作业全绿**（build 收绿）→ §149 入批前提满足。52974864030（netproxy）六作业绿、build 运行中——API_SERVER=cgi 实跑与否待 build 结束再看。31c 52976470756：ext/privileged-tc/concordd/panel 绿，core、core-ebpf 运行中；32c 52976519521 运行中。52975875304（B6@45a6dc6）、52975913449（diag-tc-status）、52976101071（iso-priv@a877dae）均仅剩 core/core-ebpf。
+
+## §159 第十八轮：审 B1d 第 2 步 @9a31d25（newTCUDPReplySocket R1–R4）、B6 第 5 步 @1346766（sweep W1–W11）；更正 §156.2（review-r18 第 2 段，约 23:05 CST）
+
+### 1. wip/feat/r18-b1d @9a31d25（tc/src/udp_reply_socket.rs +191，tc_listeners.rs 1 行改 pub(crate)）→ **通过（确认）**
+- 对照 sing-box e04d310 tc_connection.go:381-447 `newTCUDPReplySocket` 与 sing common/control：选项顺序 = Go 的默认 SO_BROADCAST（net 包对 SOCK_DGRAM 默认设置，错误为 `setsockopt`）→ `UDPSocketBuffer`（socket_buffer.go:9-19，FORCE 失败回退普通、错误忽略）→ 分片控制（frag_linux.go:13-58：udp4 关分片 PMTUDISC_DO 时 EOPNOTSUPP 忽略、其余三种失败报 `SETSOCKOPT …` 文本）→ SO_REUSEADDR、IP_TRANSPARENT / IPV6_TRANSPARENT + IPV6_V6ONLY（:397-409）；命名空间关闭文本（:413-416）；错误形如 `bind TC eBPF UDP reply socket to <src>: listen udp4 <src>: <cause>`（:420-423 + net.OpError 格式）一致。
+- 非阻塞（推断）：①Go 对 udp6 在默认选项阶段已设 IPV6_V6ONLY=1，端口在 Control 阶段才设同值，仅失败时的错误文本位置不同；②Go socket 走 netpoll（对调用方表现为阻塞写），端口建的是阻塞 socket——语义等价，但 ext 若在 tokio worker 上直接 `send_to`，需确认不会长时间阻塞运行时线程（与 §157 W-1③ 一并在 B1d 接线时定）。自注册 self-bypass（:430-445）留给调用方工厂，模块头已写明。
+
+### 2. B6 1346766（tc/src/shared_flow_sweep.rs +249）→ **有条件：须修 W-2（确认）**
+- 对照 sing-ebpf internal/core/shared_network_flow.go:327-470、472-499、544-566：EINVAL 条件、`now ≤ maxIdle` 的空结果、候选条件 `last_seen≠0 && ≤ now−maxIdle`、scan 失败 `scan`、引用中候选 retained、ENOENT/已变化跳过、`delete` 失败标记、restarted 清累计、complete 时 entries−累计（下限 0）并清零；purge 的 EINVAL、换接口重置 scratch、首个删除错误即返回已删数；per-CPU 求和 wrapping——均一致。
+- **须修 W-2（确认）**：sweep 的错误合并用了模块内自写 `join`（shared_flow_sweep.rs 约 :76-83）：两两拼成 `(a | b)`，第三个错误时变成 `((a | b) | c)`，且只与上一次比较去重。上游 `E.Errors(sweepErr, removeErr)`（shared_network_flow.go:396）会先 ExpandAll 展开已有 multiError 再整体按文本去重（sing common/exceptions/multi.go:23-49），≥3 个删除错误时文本为 `(a | b | c)`。修法：改用 crate::error 已有的 E.Errors 语义实现（tc/src/error.rs `join`，或给 KernelError 加同等的展开+去重），并加「三个不同 + 一个重复删除错误」的单测。shared_flow.rs 里同名的两元 `join` 只在 reserve 中用一次（两个错误），无此问题。
+
+### 3. 更正 §156.2（确认）
+§156.2 说 SF-1 也影响 shared_network_flow.go:497 那条路径：该处 removed 由 `removeOrphanedFlowCandidate` 返回，但其调用方 SweepOrphanedFlows（:389-398）在 removeErr≠nil 时直接 continue、不计 removed，PurgeInterfaceFlows（:462）也只取错误——所以「removed=true + 错误」只在 flush（flow_release.go:312 → :288-293）可观察。修法不变（delete_flow_generation / delete_released / flush 回调返回 removed 与错误两者），但影响面只有 flush 的 removed 计数；1346766 的 Candidate 处理（失败即不计）与上游一致。
+
+**结论：9a31d25 通过；1346766 修 W-2（错误合并展开+去重）后通过；SF-1 影响面更正为仅 flush。**
