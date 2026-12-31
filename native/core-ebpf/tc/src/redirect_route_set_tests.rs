@@ -320,6 +320,23 @@ fn rs8_close_last_user_and_shared() {
     assert!(!set.is_closed());
 }
 
+/// RS8 — redirect_route.go:269-280 (localRouteExists adopts), 133-193: another instance's
+/// loopback route (protocol 84) already covering the prefix is adopted, not owned, and the last
+/// user still removes it with the prefix's redirect routes (moved here from the A3 duplicate
+/// `rr7_last_user_removes_adopted_routes`, MIGRATION.md).
+#[test]
+fn rs8_last_user_removes_an_adopted_loopback_route() {
+    let v4 = p("198.18.0.0/16");
+    let mut f = Fake::default();
+    f.routes.push(route(LO, "198.18.0.0/16", LOCAL, libc::RTN_LOCAL, crate::redirect_route::LOOPBACK_ROUTE_PROTOCOL));
+    let mut set = LocalRouteSet::new(&mut f, &[v4]).unwrap();
+    assert!(set.owned_routes().is_empty(), "adopted, not owned");
+    assert!(!f.log.iter().any(|l| l.starts_with("add")), "{:?}", f.log);
+    set.close(&mut f).unwrap();
+    assert!(f.routes.is_empty());
+    assert!(set.is_closed());
+}
+
 /// RS9 — redirect_route.go:117-123, 218-251
 #[test]
 fn rs9_failed_removal_retried() {

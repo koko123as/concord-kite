@@ -125,6 +125,14 @@ impl ProdCgroupRuntime {
         self.socket_maps.as_ref().map_err(Clone::clone)
     }
 
+    /// A3 RC: the maps with the reclaim store (disjoint borrows).
+    pub fn socket_maps_and_store(
+        &mut self,
+    ) -> Result<(&ProdSocketMaps, &mut crate::cgroup_udp_reclaim::ReclaimStore), TcError> {
+        let maps = self.socket_maps.as_ref().map_err(Clone::clone)?;
+        Ok((maps, &mut self.socket.reclaim))
+    }
+
     /// RP2: `LoadPrograms(port)` on this runtime.
     pub fn load_programs(
         &mut self,

@@ -54,7 +54,8 @@
 //! B1d remainder (NAT and self-bypass statistics, sing-box e04d310):
 //! - N1 `udp.nat` is the sum of the local UDP NAT's diagnostics and the shared packet-rewrite
 //!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
-//!   the local (TC) NAT here, the shared packet-rewrite NAT through N14 once its UDP path started.
+//!   the local NAT is the TC path's with the cgroup path's added (`crate::tc_udp::TcUdpStats`,
+//!   N13), the shared packet-rewrite NAT's through N14 once its UDP path started.
 //! - N2 the NAT's diagnostics are the service's counters (`udpNATService.diagnostics`,
 //!   udp_nat.go:504-530; field mapping ported and tested in core_ebpf_udp_nat::service) and they
 //!   reach the response JSON under `udp.nat` (adapter/ebpf.go:156, :311-335).
@@ -62,7 +63,8 @@
 //!   cgroup-only admission failures stay zero and out of the JSON (`omitempty`,
 //!   adapter/ebpf.go:329-334) unless a cgroup backend is published (diagnostics_snapshot.go:340,
 //!   :368-373; filled by N11).
-//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325).
+//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325): the TC and
+//!   cgroup paths' tables added (`crate::tc_udp::TcUdpStats`, N12).
 //! - N5 `udp.reply_sockets` is the reply-socket pool's snapshot (diagnostics_snapshot.go:376,
 //!   udp_reply_socket_pool.go:97).
 //! - N6 the self-bypass block is filled only when the local path is enabled and a self-bypass
@@ -91,8 +93,8 @@
 //! shared packet-rewrite attachments, the monitored default interface, the rule-set scopes, the TC
 //! status (S14), the `tc.` selections, TC times, recovery block, network generation and sweep
 //! counters (S15), the local UDP NAT / reply-socket / self-bypass statistics (N1-N8), the cgroup
-//! recovery overflow, reclaim block and admission failures (N9-N11) and the shared packet-rewrite
-//! UDP table and NAT (N14).
+//! recovery overflow, reclaim block and admission failures (N9-N11), the cgroup UDP table and NAT
+//! (N12-N13) and the shared packet-rewrite UDP table and NAT (N14).
 //!
 //! Not wired yet (left at their zero value until their owners report them):
 //! - the cgroup backend's own `Diagnostics()` (:102-118, :157-165): the `cgroup.` selections,

@@ -61,7 +61,11 @@ pub mod cgroup_prepare_prod;
 pub mod cgroup_program;
 pub mod cgroup_runtime_prod;
 pub mod cgroup_socket;
+#[cfg(test)]
+#[path = "cgroup_udp_e2e_tests.rs"]
+mod cgroup_udp_e2e_tests;
 pub mod cgroup_udp_prod;
+pub mod cgroup_udp_reclaim;
 pub mod config;
 pub mod control;
 pub mod dataplane_attach;
@@ -124,6 +128,7 @@ pub mod shared_network;
 pub mod shared_network_policy;
 pub mod shared_rewrite;
 pub mod shared_rewrite_prod;
+pub mod socket_destroy;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;

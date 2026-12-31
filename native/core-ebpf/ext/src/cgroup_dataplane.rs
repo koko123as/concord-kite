@@ -17,11 +17,10 @@
 //!   path here and is closed (inbound_connection.go:62-93).
 //! - E4 `Attach` runs only with a backend (lifecycle_start.go:130-133).
 //!
+//! - E5 with UDP enabled the UDP listeners' read loops start with the TCP accept loops, each
+//!   datagram going to the cgroup UDP path (`crate::cgroup_udp_packet`, A3 CU G2/G3).
+//!
 //! Decisions (推断):
-//! - UDP over the cgroup data plane (`newCgroupPacket`, the recovery scheduler and the release
-//!   reader) is not ported yet: a listener with UDP enabled fails at this stage with
-//!   [`CGROUP_UDP_NOT_WIRED`] instead of attaching programs that redirect UDP to a socket nobody
-//!   reads. NetProxy's eBPF listener enables both; it keeps failing until that lands.
 //! - The process owner of the connection (`lookupProcessInfo(original.SocketCookie)`) is not
 //!   passed on: concord's flow carries no process owner (as `crate::tc_conn`).
 
@@ -69,9 +68,6 @@ impl CurrentCgroupBackend {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = backend;
     }
 }
-
-/// E2 decision: the refusal of a cgroup start with UDP enabled.
-pub const CGROUP_UDP_NOT_WIRED: &str = "eBPF cgroup UDP redirection is not available in this build";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -282,6 +278,8 @@ pub struct ProdCgroupStart<'a> {
     pub conn: Arc<CgroupConnDeps>,
     /// the loader's bpffs directory, kept by the caller for the backend's life
     pub pins: &'a mut Option<ReplacementPinDir>,
+    /// E5: the UDP path (only with UDP enabled)
+    pub udp: Option<crate::cgroup_udp_packet::CgroupUdpStart>,
     pub netns_cookie: u64,
 }
 
@@ -293,9 +291,6 @@ impl ProdCgroupStart<'_> {
 
 impl CgroupDataPlaneStart for ProdCgroupStart<'_> {
     fn start_listeners(&mut self) -> Result<Box<dyn Resource>, String> {
-        if self.spec.enable_udp {
-            return Err(CGROUP_UDP_NOT_WIRED.to_owned());
-        }
         let plan = cgroup_listener_plan(self.spec, self.ipv6());
         let mut new = |network, ipv6, port| ProdListener::open_at(network, ipv6, port, host_listen_address(ipv6));
         let registry = self.self_bypass.clone();
@@ -316,6 +311,11 @@ impl CgroupDataPlaneStart for ProdCgroupStart<'_> {
             let deps = self.conn.clone();
             spawn_accept_loop(acceptor, |line| tracing::error!("{line}"), move |c| deps.new_connection(c))
                 .map_err(|e| e.to_string())?;
+        }
+        drop(set);
+        // E5
+        if let Some(udp) = &self.udp {
+            crate::cgroup_udp_packet::start_cgroup_udp_loops(&self.listeners, &udp.deps, &udp.nat)?;
         }
         Ok(resource)
     }
