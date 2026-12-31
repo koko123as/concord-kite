@@ -256,6 +256,20 @@ impl TcUdpDeps {
     }
 }
 
+/// LN3/LN4 (`crate::local_udp_nat`): the TC path's side (local and shared socket_assign scopes)
+/// of the inbound's one NAT, tc_connection.go:182 (`tcPacketWriter`) and
+/// inbound_connection.go:176-192.
+pub struct TcUdpPath(pub Arc<TcUdpDeps>);
+
+impl crate::local_udp_nat::LocalUdpPath for TcUdpPath {
+    fn prepare(&self, key: &UdpSessionKey) -> Option<Prepared<()>> {
+        self.0.prepare(key)
+    }
+    fn new_session(&self, session: NewSession<()>) {
+        self.0.new_session(session)
+    }
+}
+
 impl TcPacketEnv for TcUdpDeps {
     fn request_maintenance(&self) {
         if let Some(janitor) = &self.workers.lock().unwrap_or_else(|e| e.into_inner()).janitor {
@@ -380,8 +394,8 @@ impl TcUdpResets {
 }
 
 impl TcUdpResets {
-    /// A3 CU: the cgroup path's own NAT (crate::cgroup_udp_packet), released and purged with the
-    /// TC path's (Go has one `i.udpNat` for both).
+    /// A3 CU: the cgroup path's NAT (crate::cgroup_udp_packet), released and purged with the TC
+    /// path's; the inbound's one NAT registered by both is reached once (LN1, [`Self::nats`]).
     pub fn set_cgroup(&self, nat: &Arc<TcUdpNat>) {
         *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(nat));
     }
@@ -390,15 +404,25 @@ impl TcUdpResets {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.upgrade())
     }
 
+    /// LN1 (`crate::local_udp_nat`): the registered NATs, each once — the TC and cgroup paths
+    /// share the inbound's one `i.udpNat` (inbound.go:422-424), so the same service registered by
+    /// both is released and purged once (lifecycle_start.go:480, interface_events.go:57).
+    fn nats(&self) -> Vec<Arc<TcUdpNat>> {
+        let tc = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
+        let mut nats: Vec<Arc<TcUdpNat>> = tc.into_iter().collect();
+        if let Some(cg) = self.cgroup_nat() {
+            if !nats.iter().any(|n| Arc::ptr_eq(n, &cg)) {
+                nats.push(cg);
+            }
+        }
+        nats
+    }
+
     /// R1: lifecycle_start.go:480 `i.udpNat.ReleaseSocket(event.SocketCookie)` for the cgroup
     /// release reader ([`crate::cgroup_udp`]): nothing once the listener's NAT is gone (a nil
     /// service, udp_nat.go:475-477).
     pub fn release_socket(&self, socket_cookie: u64) {
-        let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
-        if let Some(nat) = nat {
-            nat.release_socket(socket_cookie);
-        }
-        if let Some(nat) = self.cgroup_nat() {
+        for nat in self.nats() {
             nat.release_socket(socket_cookie);
         }
     }
@@ -406,11 +430,7 @@ impl TcUdpResets {
 
 impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
     fn purge_udp_nat(&mut self) {
-        let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
-        if let Some(nat) = nat {
-            nat.purge();
-        }
-        if let Some(nat) = self.cgroup_nat() {
+        for nat in self.nats() {
             nat.purge();
         }
     }
@@ -428,12 +448,13 @@ impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
 /// whose loops ended alive) and client-state table, and the TC path's reply-socket pool.
 ///
 /// N12–N13 (sing-box e04d310 diagnostics_snapshot.go:325, :328; diagnostics_model.go:68-92): Go
-/// has one client table and one NAT per inbound, which the cgroup and the TC paths share. This
-/// build keeps the cgroup path's own (decision in `crate::cgroup_udp_packet`, 推断), so
-/// `session_count` is the sum of the two tables' counts and `nat` the TC NAT's diagnostics with the
-/// cgroup NAT's added (`addUDPNATDiagnostics`); either path may be missing (a cgroup-only start has
-/// no TC side). The reply sockets stay the TC pool's: the cgroup replies go out from the cgroup
-/// listeners (cgroup_packet_writer.go:49-58), not from the pool.
+/// has one client table and one NAT per inbound, which the cgroup and the TC paths share, and so
+/// does this build (`crate::local_udp_nat`, LN1): the executor registers the same NAT and table
+/// for both paths and they are read once. Two different registrations (kept for a path built on
+/// its own) are added: `session_count` the sum of the two tables' counts and `nat` the TC NAT's
+/// diagnostics with the cgroup NAT's added (`addUDPNATDiagnostics`); either path may be missing (a
+/// cgroup-only start has no TC side). The reply sockets stay the TC pool's: the cgroup replies go
+/// out from the cgroup listeners (cgroup_packet_writer.go:49-58), not from the pool.
 #[derive(Clone, Default)]
 pub struct TcUdpStats(Arc<Mutex<Option<UdpStatTargets>>>, Arc<Mutex<Option<CgroupStatTargets>>>);
 
@@ -485,14 +506,19 @@ impl TcUdpStats {
         let cgroup =
             self.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| (t.nat.upgrade(), t.table.clone()));
         let mut view = UdpStatsView::default();
+        let (mut tc_nat, mut tc_table) = (None, None);
         if let Some((nat, table, sockets)) = tc {
             view.session_count = table.count() as i64;
-            view.nat = nat.map(|n| n.diagnostics()).unwrap_or_default();
+            view.nat = nat.as_ref().map(|n| n.diagnostics()).unwrap_or_default();
             view.reply_sockets = sockets.snapshot();
+            (tc_nat, tc_table) = (nat, Some(table));
         }
         if let Some((nat, table)) = cgroup {
-            view.session_count += table.count() as i64;
-            if let Some(n) = nat {
+            // LN1: the inbound's one table and NAT, shared by both paths, count once
+            if !tc_table.as_ref().is_some_and(|t| Arc::ptr_eq(t, &table)) {
+                view.session_count += table.count() as i64;
+            }
+            if let Some(n) = nat.filter(|n| !tc_nat.as_ref().is_some_and(|t| Arc::ptr_eq(t, n))) {
                 view.nat.add(&n.diagnostics());
             }
         }
@@ -761,6 +787,83 @@ mod tests {
         drop(cg_nat);
         let v = stats.read();
         assert_eq!((v.session_count, v.nat.clone()), (3, tc_nat.diagnostics()));
+    }
+
+    /// LN1 — inbound.go:422-424, lifecycle_start.go:480, interface_events.go:57,
+    /// diagnostics_snapshot.go:325-328, udp_nat.go:75: the inbound's one NAT and table registered
+    /// by both the TC and the cgroup path are released once (one release event, not two), read
+    /// once (one session, one service queue limit) and purged once.
+    #[test]
+    fn ln1_shared_nat_counted_once() {
+        use core_ebpf_tc::interfaces::NetworkResetHooks;
+        let local = crate::local_udp_nat::LocalUdpNat::default();
+        let (nat, table) = local.acquire(std::time::Duration::from_secs(60));
+        let (cg_nat, cg_table) = local.acquire(std::time::Duration::from_secs(60));
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let mut r = TcUdpResets::default();
+        r.set(&nat, &sockets);
+        r.set_cgroup(&cg_nat);
+        assert_eq!(r.nats().len(), 1);
+        r.release_socket(7);
+        assert_eq!(nat.diagnostics().socket_release_events, 1);
+        r.purge_udp_nat();
+        assert!(!nat.is_closed());
+        let stats = TcUdpStats::default();
+        stats.set(&nat, &table, &sockets);
+        stats.set_cgroup(&cg_nat, &cg_table);
+        let _s = table.load_or_create(&UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalCgroup,
+            socket_cookie: 1,
+            interface_index: 0,
+        });
+        let v = stats.read();
+        assert_eq!(v.session_count, 1);
+        assert_eq!(v.nat, nat.diagnostics());
+        assert_eq!(v.nat.socket_release_events, 1);
+        assert_eq!(v.nat.queue_byte_capacity, nat.diagnostics().queue_byte_capacity);
+    }
+
+    struct NoHandler;
+
+    impl FlowHandler for NoHandler {
+        fn handle_tcp(&self, _: concord_common::meta::FlowMeta, _: concord_common::BoxStream) {}
+        fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+    }
+
+    /// LN3 — tc_connection.go:176-182: the TC path's side of the inbound's NAT claims the key's
+    /// client state in the shared table and prepares a `tcPacketWriter` session with its close.
+    #[test]
+    fn ln3_tc_udp_path_prepares_on_the_shared_table() {
+        use crate::local_udp_nat::LocalUdpPath;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let table: Arc<Table> = Arc::default();
+        let deps = Arc::new(TcUdpDeps {
+            handler: Arc::new(NoHandler),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+            backend: CurrentTcBackend::default(),
+            workers: Arc::default(),
+            counters: Arc::default(),
+            warnings: Arc::default(),
+            namespace: Arc::default(),
+            udp_fragment: false,
+            self_bypass: None,
+            runtime: rt.handle().clone(),
+            table: table.clone(),
+            sockets: Arc::new(UdpReplySocketPool::default()),
+            capacity_warning: Arc::default(),
+            cleanup_warning: Default::default(),
+            owners: Arc::new(FlowOwners::new(Default::default(), false)),
+        });
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::SharedTc,
+            socket_cookie: 0,
+            interface_index: 3,
+        };
+        let prepared = TcUdpPath(deps).prepare(&key).expect("prepared");
+        assert!(prepared.on_close.is_some());
+        assert_eq!(table.count(), 1, "the key's client state is in the shared table");
     }
 
     /// D3 — tc_connection.go:135-136 without a backend

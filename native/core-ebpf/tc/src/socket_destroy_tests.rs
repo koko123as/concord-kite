@@ -170,6 +170,36 @@ fn unbound_netlink() -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(raw) }
 }
 
+/// SD9 — socket_destroy.go:44-56 (the read lock held across the probe, :48-49): a backend that
+/// closed while the probe ran answers `errBackendClosed`, a verified reader closed (its reads
+/// fail as closed) and a probe failure replaced; a backend still open keeps the reader or the
+/// probe's own error.
+#[test]
+fn sd9_recheck_backend_closed_after_probe() {
+    let reader =
+        recheck_backend_closed(ProdUdpDestroyReader::from_socket(unbound_netlink()).map_err(read_error), || false)
+            .expect("open backend keeps the reader");
+    reader.close_reader();
+    let probe_error = || TcError::kernel("i/o timeout").with_errno(Some(libc::ETIMEDOUT));
+    let kept = recheck_backend_closed::<ProdUdpDestroyReader>(Err(probe_error()), || false);
+    assert_eq!(kept.err(), Some(probe_error()));
+    let reader = Arc::new(ProdUdpDestroyReader::from_socket(unbound_netlink()).unwrap());
+    struct Shared(Arc<ProdUdpDestroyReader>);
+    impl UdpDestroyReader for Shared {
+        fn read(&self) -> Result<u64, ReadError> {
+            self.0.read_cookie()
+        }
+        fn close(&self) {
+            self.0.close_reader()
+        }
+    }
+    let closed = recheck_backend_closed(Ok(Shared(reader.clone())), || true);
+    assert_eq!(closed.err().map(|e| e.to_string()), Some(TcError::closed().to_string()));
+    assert_eq!(reader.read_cookie(), Err(ReadError { errno: None, text: ERR_CLOSED.into() }));
+    let replaced = recheck_backend_closed::<ProdUdpDestroyReader>(Err(probe_error()), || true);
+    assert_eq!(replaced.err(), Some(TcError::closed()));
+}
+
 /// SD5 — socket_destroy.go:128, socket_destroy_integration_test.go:51-68: `Close` interrupts a
 /// blocked `Read`, and a later `Read` fails too (no subscription needed: nothing ever arrives).
 #[test]

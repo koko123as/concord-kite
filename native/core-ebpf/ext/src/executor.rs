@@ -90,6 +90,9 @@ pub struct StartState {
     pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
     /// The started UDP path's NAT, client table and reply sockets `GET /ebpf` reads (N1–N5).
     pub udp_stats: crate::tc_udp::TcUdpStats,
+    /// `i.udpNat` / `i.udpClientTable` (inbound.go:81, :422-424): the one local UDP NAT and client
+    /// table the TC paths (local, shared socket_assign) and the local cgroup path share (LN1-LN4).
+    pub local_udp: crate::local_udp_nat::LocalUdpNat,
     /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` as the initialize phase selected them
     /// (redirect_route.go:14-37), for `setupLocalRoutes`.
     pub redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
@@ -592,6 +595,9 @@ impl EbpfExecutor<'_> {
         runtime: tokio::runtime::Handle,
         owners: Arc<crate::process_owner::FlowOwners>,
     ) -> Result<(), String> {
+        let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
+        // LN1: the inbound's one NAT and table, shared with the cgroup path
+        let (nat, table) = self.state.local_udp.acquire(timeout);
         let deps = Arc::new(crate::tc_udp::TcUdpDeps {
             handler: self.deps.handler.clone(),
             inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
@@ -603,14 +609,14 @@ impl EbpfExecutor<'_> {
             udp_fragment: self.spec.udp_fragment,
             self_bypass: self.self_bypass.map(|t| t.registry().clone()),
             runtime,
-            table: Arc::default(),
+            table,
             sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
             capacity_warning: Arc::default(),
             cleanup_warning: Default::default(),
             owners,
         });
-        let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
-        let nat = deps.nat(timeout);
+        // LN3: the TC scopes of the NAT go to this path
+        self.state.local_udp.set_tc(Arc::new(crate::tc_udp::TcUdpPath(deps.clone())));
         // K8: the network change resets this NAT and its reply sockets
         self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set(&nat, &deps.sockets);
         // GET /ebpf: udp.session_count / nat / reply_sockets (diagnostics_snapshot.rs N1-N5)
@@ -727,17 +733,20 @@ impl EbpfExecutor<'_> {
             redirect,
             runtime,
         });
-        // A3 CU: the UDP path (crate::cgroup_udp_packet), its NAT reached by the release reader and
-        // the network reset with the TC path's
+        // A3 CU: the UDP path (crate::cgroup_udp_packet) on the inbound's one NAT (LN1), reached
+        // once by the release reader and the network reset
         let udp = if cfg.enable_udp {
             let recovery = interfaces.lock().unwrap_or_else(|e| e.into_inner()).cgroup_recovery.clone();
+            let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
+            // LN1: the inbound's one NAT and table, shared with the TC paths
+            let (nat, table) = self.state.local_udp.acquire(timeout);
             let deps = Arc::new(crate::cgroup_udp_packet::CgroupUdpDeps {
                 handler: self.deps.handler.clone(),
                 inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
                 backend: self.state.cgroup_backend.clone(),
                 redirect,
                 listeners: self.state.cgroup_listeners.clone(),
-                table: Arc::default(),
+                table,
                 recovery,
                 packet_info_warning: Default::default(),
                 original_destination_warning: Default::default(),
@@ -748,8 +757,8 @@ impl EbpfExecutor<'_> {
                 )),
                 runtime: conn.runtime.clone(),
             });
-            let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
-            let nat = deps.nat(timeout);
+            // LN3: the LocalCgroup scope of the NAT goes to this path
+            self.state.local_udp.set_cgroup(Arc::new(crate::cgroup_udp_packet::CgroupUdpPath(deps.clone())));
             interfaces.lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set_cgroup(&nat);
             // GET /ebpf: the cgroup path's sessions and NAT counters with the TC path's (N12-N13)
             self.state.udp_stats.set_cgroup(&nat, &deps.table);
