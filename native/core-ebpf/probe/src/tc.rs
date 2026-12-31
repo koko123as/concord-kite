@@ -328,6 +328,17 @@ mod tests {
         assert_eq!(tc_link_exists(0x7fff_fff0), Ok(false));
     }
 
+    /// §106: `LinkByIndex(index).Attrs().EncapType` over the kernel (link_linux.go:1723-1756,
+    /// base.EncapType at :1772 from IfInfomsg.EncapType, nl/nl_linux.go:177,244 "loopback"); execGetLink's ENODEV is
+    /// `LinkNotFoundError{"Link not found"}` (:1738-1741). No root needed: lo is index 1 in every
+    /// namespace and a huge index is absent.
+    #[test]
+    fn rn_link_encap_type_by_index_over_the_kernel() {
+        assert_eq!(link_encap_type_by_index(1).as_deref(), Ok("loopback"));
+        let e = link_encap_type_by_index(0x7fff_fff0).unwrap_err();
+        assert_eq!((e.errno, e.message.as_str()), (Some(libc::ENODEV), "Link not found"));
+    }
+
     /// RN3: link_linux.go:1760-2020 `LinkDeserialize(nil, m)`'s errors; :3235-3249 parseVfInfoList
     #[test]
     fn rn3_link_deserialize_errors() {

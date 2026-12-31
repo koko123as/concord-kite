@@ -112,14 +112,63 @@ fn obj_info(fd: i32) -> Result<[u8; 64], i32> {
     Ok(info)
 }
 
-/// cilium `ProgramType.String()` for the types this code meets (stringer; others numeric).
+/// cilium `ProgramType` names in enum order (types.go:205-239, `_ProgramType_name_0` in
+/// types_string.go:127,133), indexed by the Linux `BPF_PROG_TYPE_*` value.
+const PROGRAM_TYPE_NAMES: [&str; 33] = [
+    "UnspecifiedProgram",
+    "SocketFilter",
+    "Kprobe",
+    "SchedCLS",
+    "SchedACT",
+    "TracePoint",
+    "XDP",
+    "PerfEvent",
+    "CGroupSKB",
+    "CGroupSock",
+    "LWTIn",
+    "LWTOut",
+    "LWTXmit",
+    "SockOps",
+    "SkSKB",
+    "CGroupDevice",
+    "SkMsg",
+    "RawTracepoint",
+    "CGroupSockAddr",
+    "LWTSeg6Local",
+    "LircMode2",
+    "SkReuseport",
+    "FlowDissector",
+    "CGroupSysctl",
+    "RawTracepointWritable",
+    "CGroupSockopt",
+    "Tracing",
+    "StructOps",
+    "Extension",
+    "LSM",
+    "SkLookup",
+    "Syscall",
+    "Netfilter",
+];
+
+/// `platform.WindowsTag` (internal/platform/constants.go:8-16, `1 << 28`): the Windows program types are
+/// `WindowsTag | n` (types.go:244-251).
+const WINDOWS_TAG: u32 = 1 << 28;
+
+/// cilium `ProgramType.String()` (stringer, types_string.go:138-151): every Linux type by name,
+/// the Windows types by name, anything else `ProgramType(<n>)`.
 fn program_type_name(t: u32) -> String {
-    match t {
-        BPF_PROG_TYPE_SCHED_CLS => "SchedCLS".into(),
-        BPF_PROG_TYPE_FLOW_DISSECTOR => "FlowDissector".into(),
-        BPF_PROG_TYPE_SK_LOOKUP => "SkLookup".into(),
-        _ => format!("ProgramType({t})"),
+    const WINDOWS_LOW: [&str; 4] = ["WindowsXDP", "WindowsBind", "WindowsCGroupSockAddr", "WindowsSockOps"];
+    const WINDOWS_HIGH: [&str; 2] = ["WindowsXDPTest", "WindowsSample"];
+    if let Some(name) = PROGRAM_TYPE_NAMES.get(t as usize) {
+        return (*name).into();
     }
+    if (WINDOWS_TAG + 1..=WINDOWS_TAG + 4).contains(&t) {
+        return WINDOWS_LOW[(t - WINDOWS_TAG - 1) as usize].into();
+    }
+    if (WINDOWS_TAG + 998..=WINDOWS_TAG + 999).contains(&t) {
+        return WINDOWS_HIGH[(t - WINDOWS_TAG - 998) as usize].into();
+    }
+    format!("ProgramType({t})")
 }
 
 /// Which cilium link type wraps the descriptor (its `Info()` text and decoding).

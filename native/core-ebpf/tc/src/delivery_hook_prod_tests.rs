@@ -17,6 +17,52 @@ fn hp1_tcx_is_not_supported() {
     assert_eq!(e, KernelError { errno: None, message: "tcx not supported (requires >= v6.6)".into() });
 }
 
+/// HP3a: cilium types.go:205-251 and the stringer in types_string.go:127-151 — every type
+/// name by value, Windows-tagged names, and the numeric fallback around each range.
+#[test]
+fn hp3a_program_type_name_matches_cilium_stringer() {
+    // the whole Linux name table, concatenated, is `_ProgramType_name_0` (types_string.go:127)
+    assert_eq!(
+        PROGRAM_TYPE_NAMES.concat(),
+        "UnspecifiedProgramSocketFilterKprobeSchedCLSSchedACTTracePointXDPPerfEventCGroupSKBCGroupSock\
+         LWTInLWTOutLWTXmitSockOpsSkSKBCGroupDeviceSkMsgRawTracepointCGroupSockAddrLWTSeg6Local\
+         LircMode2SkReuseportFlowDissectorCGroupSysctlRawTracepointWritableCGroupSockoptTracing\
+         StructOpsExtensionLSMSkLookupSyscallNetfilter"
+    );
+    // and its offsets are `_ProgramType_index_0` (types_string.go:133)
+    let mut offsets = vec![0usize];
+    for n in PROGRAM_TYPE_NAMES {
+        offsets.push(offsets.last().unwrap() + n.len());
+    }
+    assert_eq!(
+        offsets,
+        [
+            0, 18, 30, 36, 44, 52, 62, 65, 74, 83, 93, 98, 104, 111, 118, 123, 135, 140, 153, 167, 179, 188, 199, 212,
+            224, 245, 258, 265, 274, 283, 286, 294, 301, 310
+        ]
+    );
+    for (t, name) in [
+        (0, "UnspecifiedProgram"),
+        (3, "SchedCLS"),
+        (5, "TracePoint"),
+        (BPF_PROG_TYPE_FLOW_DISSECTOR, "FlowDissector"),
+        (BPF_PROG_TYPE_SK_LOOKUP, "SkLookup"),
+        (32, "Netfilter"),
+        (33, "ProgramType(33)"),
+        (268435456, "ProgramType(268435456)"),
+        (268435457, "WindowsXDP"),
+        (268435460, "WindowsSockOps"),
+        (268435461, "ProgramType(268435461)"),
+        (268436453, "ProgramType(268436453)"),
+        (268436454, "WindowsXDPTest"),
+        (268436455, "WindowsSample"),
+        (268436456, "ProgramType(268436456)"),
+        (u32::MAX, "ProgramType(4294967295)"),
+    ] {
+        assert_eq!(program_type_name(t), name, "type {t}");
+    }
+}
+
 /// HP2: link/netkit.go:30-32, 59-63
 #[test]
 fn hp2_netkit_attach_errors() {
@@ -91,7 +137,11 @@ fn hp3_netns_attach_checks_in_go_order() {
     );
     assert_eq!(
         attach_netns_with(-1, -1, Some(5), missing).unwrap_err().message,
-        "can't attach ProgramType(5) to network namespace"
+        "can't attach TracePoint to network namespace"
+    );
+    assert_eq!(
+        attach_netns_with(-1, -1, Some(33), missing).unwrap_err().message,
+        "can't attach ProgramType(33) to network namespace"
     );
     // then the link feature
     for t in [sk, flow, None] {
