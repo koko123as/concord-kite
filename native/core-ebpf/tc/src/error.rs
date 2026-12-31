@@ -186,6 +186,17 @@ impl KernelError {
         Self { errno: Some(errno), message: core_ebpf_probe::go_errno::go_errno_text(errno as i64) }
     }
 
+    /// A failed cilium `Map.Update` / `Map.Put` (map.go:1072-1074 `"update: %w"` over syscalls.go:
+    /// 172-194 wrapMapError), as eBPFOperationError sees it: an errno class it names is the bare
+    /// errno (bpf_runtime.go:38-49, errors.As unwraps cilium's wrapper), anything else is cilium's
+    /// text, e.g. `update: key does not exist` (probe `bpf::map_update_error_text`).
+    pub fn cilium_map_update(errno: i32) -> Self {
+        if ebpf_operation_reason(errno).is_some() {
+            return Self::errno(errno);
+        }
+        Self { errno: Some(errno), message: core_ebpf_probe::bpf::map_update_error_text(errno) }
+    }
+
     pub fn other(message: impl Into<String>) -> Self {
         Self { errno: None, message: message.into() }
     }
@@ -266,6 +277,21 @@ mod operation_tests {
         assert_eq!(
             e.message,
             "eBPF data plane is not supported by this kernel: update TC eBPF control: operation not supported"
+        );
+        // N-E4: tc.go:688-690 bypassPolicyMap.Put (cilium) vs :693-695 raw updateMap
+        let put = |e| ebpf_operation_error("update TC eBPF bypass mark policy", &KernelError::cilium_map_update(e));
+        assert_eq!(
+            put(libc::ENOENT).message,
+            "update TC eBPF bypass mark policy: update: key does not exist" // syscalls.go:177-179
+        );
+        assert_eq!(put(libc::ENOMEM).message, "update TC eBPF bypass mark policy: update: cannot allocate memory");
+        assert_eq!(
+            put(524).message,
+            "eBPF data plane is not supported by this kernel: update TC eBPF bypass mark policy: errno 524"
+        );
+        assert_eq!(
+            put(libc::E2BIG).message,
+            "eBPF data plane exceeds this kernel's eBPF limits: update TC eBPF bypass mark policy: argument list too long"
         );
         // bpf_runtime.go:42 EBUSY
         let e = ebpf_operation_error("update TC eBPF control", &KernelError::errno(libc::EBUSY));
