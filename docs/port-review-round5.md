@@ -3879,3 +3879,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 46 审查：过**（§193 须修 2–5 落实、1 大部分落实；A1/B1/B2/B5 可接受；send_msg 去重逐行等价；cgroup 诊断与上游一致，差异 2 条可接受；无正确性/死锁问题）。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
+- CI 与推送（确认）：合并 761556a → 3587d27（merge a2fe159，无冲突）→ 2cadab1（merge a4412a3，文档头与字段冲突两边保留）。预跑 1 run 53052736178（wip/ci/m-r25-3 @6648e5b）core-ebpf-ext 编译红 E0063：编码1 N14 用例的 ListenerRuntime 缺编码2 新增 `cgroup` 字段（合并语义冲突，与 T3 无关；该 run 的 core-ebpf 连同新 Format 行为绿）。补 d94048a fix(core-ebpf-ext)，再放 T3：171c8cb style(core-ebpf-ext) rustfmt、d578a05 ci(release) Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`。预跑 2 run 53053498007（wip/ci/m-r25-4 @d578a05，jobs=all）七作业全绿，VERDICT: GREEN。**已推入** integrate/ebpf 761556a → d578a05（只推一次）。下一节 §196。
