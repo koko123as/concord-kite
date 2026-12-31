@@ -3502,3 +3502,42 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - BL1/BL2 15 个 map 的内核名/类型/容量/标志与 metadata 对 shared_network_backend.go:258-283 逐行一致；BL3 回退 bypass 树 :336-351 一致（合进一次 maps load 的决定已写）；BL4 程序名 program_name.go:52-54；BL6 `eBPFBackendOperationError` 文字（bpf_runtime.go:36-59）与 EPERM/ENOMEM 分支（:150-162）；BL8 顺序（检查→memlock→load→源 CIDR→源 MAC→populateCompiledPolicyMaps→初始 bypass 计数→`initialize shared-network control`→ICMP）与 shared_network_policy_runtime.go:14-89 逐行一致（确认）。BL12 Close 只读了主干（推断）。
 - 小差（非阻塞，推断）：Go 用 `errors.As` 取链上**第一个** errno 再判是否具名，Rust 按具名表顺序找链上任一具名 errno；链上同时有非具名与具名 errno 时（多错误合并才会出现）文字不同。ICMP echo reply 按 TC 侧 N2 拒绝=决定。
 - **3904623 通过**；两提交入批前须有 wip/ci all 绿 + 队列登记（批 37）。
+
+## §186 第二十二轮：批 37 整批审查（B6 至 bf8315c、cgroup 至 93171ac、udp-recovery 至 59a3479、flowmeta-udp d384026、selfbypass-join 2c61734）（机动-r22，约 01:40 CST）
+
+基线：sing-box e04d310、sing-ebpf 57b271b、sing 12cf03d（仓库外参照，完整 SHA fetch）。2e539de（MP1–MP10）、3904623（BL1–BL12）已在 §185 预审通过，本节不重复。
+
+### B6（3b56223..bf8315c）
+- **4a2a272 BL7**：release.yml core 作业 `build --bin shared_network` 并拷 `shared_network.o` 进 `CORE_EBPF_TC_OBJ_DIR`（tc/build.rs 视为可选）；新测 `bl_plans_fit_the_built_in_object` 用内置对象跑 maps/programs 两个计划，缺对象时打印 skipped 返回（与既有内置对象测试同一写法，非跳过求绿，推断）。**通过**。
+- **21900c4 BL13–BL16**：对 shared_network_policy_runtime.go:91-250 逐段读：BL13 先 `checkLPMTriePolicyCompatibility("shared-network bypass CIDR")` 再每族容量（`exceeds eBPF map capacity` 归 invalid，其余归 LpmRefused）、`requireUsableLocked`、`replaceDualStackCIDRPolicy(…, "shared-network ", "bypass CIDR")`，回滚失败 → `invalidateLocked("bypass CIDR policy")`；BL14 记录/计数/flags 先改后发布，发布失败全部放回并以 `"bypass CIDR"` 名回滚 maps，回滚失败 `E.Errors(err, E.Cause(rb, "rollback bypass CIDR maps"))` 再 invalidate；BL15 host 同构（`host` / `host address` / `rollback host address maps`）；BL16 读记录计数——一致（确认）。Go `UpdateHostAddresses` 对 nil backend 先返回 closed，Rust 无 nil 概念，非 nil 时顺序（编译+容量 → usable）一致（确认）。**通过**。
+- **fed1e72 K2**：shared_rewrite.go:47-200 对读：`newSharedRewrite` 的 bypass flow cache 五个来源与 P8 选择、`Start`（先 listeners，失败 join closeListeners；新 runtime 设为数据面后 Reconcile，失败 join Close；janitor；无 backend 记 `shared_waiting`）、`prepareBackend` 配置九字段（IPv6 前缀只在 sharedRewriteIPv6Enabled 时给）、starting policy/更新失败 join backend.Close、`sharedRewriteReady`（无数据面或未 Enabled 直接返回）、`Close`（停 janitor → take → 仍开则放回并只返回该错或 `shared packet-rewrite runtime remained open after close`）、`IsClosed`——一致（确认）。ext `reclaim_shared_rewrite_localnet` 接到 initialize（localnet_restore.go:124-136）（确认 diff）。
+  - 小差（非阻塞，推断）：`shared_active` 字段以字符串对列出，`attachments` 用 Rust `{:?}` 格式（`["wlan0"]`）而 Go 结构化事件是 JSON 数组；只影响 debug 日志文字。
+- **bf8315c K3**：`kernelRuntimeHooks`（shared_runtime.go:19-28）四钩子：PrepareBackend 原样，其余三个只入队 `SharedHookEvent`，由 `handle_hook_event` 在持有者线程执行（purge 仅在有 UDP NAT 时调用 = `(*udpNATService)(nil).Purge` 空操作；warn 文字 `purge shared packet-rewrite state for <n>: <e>` 经 janitor 限流器）——文字与分支一致（确认）。
+  - 偏离（已登记的决定，推断）：Go 钩子同步执行，入队后 `Ready` → janitor 启动会晚于 runtime 回调返回；消费循环尚未接线（编码1 剩余项），接线时须保证事件不会在 Close 之后再触发 `ready`（Close 后数据面为 None，`ready` 首行即返回，现实现已安全，确认读码）。
+- **B6 小结：4a2a272、21900c4、fed1e72、bf8315c 通过。** §185 风险仍在：ext `StartSharedRewriteDataPlane` 仍 not_wired；`shared_map_capacity` 的四来源断言用例待接线时补。
+
+### cgroup（f31ff30..93171ac）
+- **e16de32 AY1–AY8 / a606d8f**：aya 建 map 与加载 cgroup 程序；a606d8f 让 map 计划带一个只解析不加载的 connect4（aya 不认 `cgroup/*_cookie` 段），偏离已写入模块文档（推断合理：只为通过 aya-obj 解析，不进内核）。e16de32 的 `ay_privileged` 在 CI 真跑过（编码2 报告，run 53001818238 privileged-tc 绿，确认）。**通过**。
+- **24ffd8a O1–O9**：模块行为表逐条对 cgroup_attachment.go:157-497：槽位名 `@sing-ebpf-cgroup-<dev hex>-<ino hex>`（:239-246）、16 槽耗尽文字（:219-236）、LOCK_EX|LOCK_NB → EWOULDBLOCK 走共享锁、5 ms 重试 2 s 后 EBUSY 文字（:162、:179-211）、/proc/locks 外来持有者判定（:286-316）、程序名槽位解析（:332-349）、可回收判定与回收循环（ESTALE 二次查询、ENOENT 忽略、netd 占位恢复，:416-497）——抽读 :179-211 与 :425-490 一致（确认），其余按表（推断）。**通过**。
+- **314ed75 PO1–PO8**：PrepareCgroup 后半（cgroup_backend.go:216-354：打开 → 槽 → 锁 → 回收 → 探测 → maps → policy），顺序与失败时逆序释放按表（推断，抽读打开/槽/锁三步确认）。**通过**。
+- **70d13db L1–L6**：对 cgroup_lifecycle.go:7-76 逐行：nil/已关返回 nil；reader 先关且置空；detach 失败保留 runtime 并返回 `E.Errors(readerErr, E.Cause(err, "detach eBPF cgroup programs"))`；否则 objects → cgroupFile → slot 依次 join，runtime 置空；recovery 锁先于 backend 锁、关闭后 `recovery.reset()`；IsClosed/RequiresRebuild——一致（确认）。
+  - 小差（非阻塞，推断）：Go 关闭时还清 `bypassIPv4CIDR/bypassIPv6CIDR` 记录与各 map fd；Rust 清 host 与 listener_port，bypass 记录若在 `CgroupNetworkState` 之外则随 runtime 一起丢弃，等价；若后续把 bypass 记录放进 state 需同步清。
+- **6800b25 RP1–RP4 / b0a3f13 RP5**：`updateCgroupControl`（cgroup_program.go:288-330）先改 load state 再写整块 control；load/attach/detach 走已审的 `load_programs` / `attach` / `detach_programs`；close 步骤顺序同 L4（确认读码）。
+  - 小差（非阻塞，推断）：`update_control` 在 maps 已关时也先改了 load state 再报 `ERR_BACKEND_CLOSED`；backend 已关后不再使用该 state，无可见影响。
+- **93171ac（loader 修）**：IPv6 关闭时选 `recvmsg6_mapped` / `getpeername6_mapped`，其规范 aya 段名被未选的原生程序占用；现在把未选程序改名为 `.kite.unselected.<idx>`、去 SHF_EXECINSTR、同步 .BTF.ext 记录，两个**被选**程序撞名仍报 `two selected programs map to section`。对 sing-ebpf loader.go:397-418 `loadObjectPrograms` 只加载被选程序的语义等价（确认读码）；新测 `mapped_selection_hides_the_unselected_sibling` 覆盖改名、func/line info 跟随与撞名报错。修的是 run 53002437425 中 `rp_privileged_load_attach_update_close` 的失败（确认日志）。**通过**，真内核验证以批 37 预跑 privileged-tc 为准。
+- **cgroup 小结：e16de32、a606d8f、24ffd8a、314ed75、70d13db、6800b25、b0a3f13、93171ac 通过。** §182 旧非阻塞项（`name=`、prog_query 定长、多一次 PROG_QUERY、plan 文档过时）仍开着。
+
+### udp-recovery（26f7c9f..59a3479）
+- **737066d RL6–RL9、UR20–UR21、C17–C18**：`startCgroupRecoveryScheduler`（cgroup_recovery.go:14-46）：无 backend 或 udpTimeout ≤ 0 不起；cgroup 调度（MaxIdle 30 s、destroy 通知）与 Debug/QueueOverflow 钩子；已有调度器则新者不保留不启动；pending expiry 在 Start 前请求；`ringbuf` 模式才 event-driven——一致（确认）。线程起不来时的报错（UR20/UR21/RL6）是 goroutine 不会失败处的 Rust 决定，失败时恢复 expiry pending、调度器留作已停（推断合理）。`.expect` 全部去掉（确认 diff）。
+- **59a3479 X1–X5**：ext `cgroup_udp.rs`：`CgroupUdpState` 挂在 `StartState.cgroup_udp`（不加 Interfaces 字段），`StartCgroupRecoveryScheduler` / `StartCgroupUdpReleaseReader` 两阶段接线（lifecycle_start.go:133-134），释放事件经 `TcUdpResets::release_socket` 到 UDP NAT（udp_nat.go:475-479）；无 backend 时两阶段都是 Ok 空操作（确认）。`publish_cgroup_udp_backend` 尚无生产调用者（编码3 剩余项，确认 grep）。**通过**。
+
+### flowmeta-udp（141eb69..d384026）
+- **bbcc1c5 F8**：`session_owner` 取 client state 的 socket cookie（0 视为无），按 inbound_connection.go:182-186 / udp_client_state.go:508-512 查同一个 `FlowOwners`（TCP 与 UDP 共用一个 processInfoCache）；无 client state 不查——一致（确认）。
+- **d384026 P11–P12**：`completeProcessInfo`（searcher.go:46-65）：uid ≠ -1 且无用户名才查 `user.LookupId`；有 package manager 且 uid 已知时 app id = uid % 100000，先 shared package 再 packages，`common.Uniq` 保序去重；`FindProcessInfoByPID` 读路径后补全，读失败也补（searcher_linux.go:144-155）——一致（确认）。决定：ProcessInfo 无用户名/包名字段，暂不读包列表（无消费者，已写入模块文档）。**通过**。
+
+### selfbypass-join（2c61734）
+- cgroup_attach.rs:230 的 `E.Errors(linkErr, err)` 改走 `crate::error::join`（sing multi.go:24-38：嵌套展开、同文字去重、否则 `(a | b)`），attach 错误的 errno 与 kind 保留；删除 `WithErrno`。本机复跑 `cargo test --release -p core-ebpf-selfbypass` 103/0/9，`link_and_attach_errors_join_like_sing` ok（确认）。**通过**。
+
+### 批 37 合并（wip/integrate/batch37，基于 3976166）
+- f45ee53 B6@bf8315c、70bce4d cgroup@b0a3f13：无冲突。947219a udp-recovery@59a3479：`ext/src/executor.rs` 两处冲突取并集——`StartState` 同时有 B5 `redirect` 与 `cgroup_udp`；`SetupLocalRoutes`（B5 SL）与 `StartCgroupRecoveryScheduler` / `StartCgroupUdpReleaseReader`（X1–X4）都接线，其余仍 not_wired（确认）。14bc02f flowmeta-udp@d384026：`ext/src/tc_udp.rs` 测试模块相邻插入，R1 与 F8 两测试都保留（确认）。92ac47f selfbypass-join、02a5229 cgroup@93171ac：无冲突。零 Go（确认）。
+- 取舍：派工写 cgroup 至 b0a3f13；因 b0a3f13 带已知特权失败（run 53002437425），一并合入其后的修复 93171ac（本节已审）。
