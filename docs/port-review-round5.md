@@ -2683,3 +2683,16 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 对 batch30@0d53a9e 仅 MIGRATION.md 末尾纯追加冲突，两段都留（确认）。无需 CI（注释+文档；合入批后随批 run 覆盖）。
 
 **结论：通过，可入批 31**。
+
+## §145 第十七轮：wip/feat/r17-l11-ext @e3d4890（增量 566b621 U7 takeOwnership、e3d4890 routeMetadata 字段 + 无 backend 关闭）→ **代码通过；待 run 52971997394（全部作业在跑）；仍与 N3 同批**（review-r17e）
+
+增量相对 §142 头 cd1748c：仅 ext/src/tc_conn.rs、tc/src/tc_conn.rs、tc/src/tc_conn_tests.rs 三文件 +176/−8，零 Go（确认）。
+
+1. **566b621 U7（确认通过）**：`new_tc_packet`/`new_tc_packet0` 与 sing-box e04d310 tc_connection.go:67-92 逐支对齐——prepare 失败返回原 buffer（Go `false`，调用方 Release）；`take_ownership` → `new_packet_buffer` 交出所有权并返回 `None`（Go `true`）；否则 `new_packet` 传切片、buffer 返还调用方；`newTCPacket` 置 requestMaintenance=true、`newTCPacket0(false)` 不请求维护。`u7_take_ownership_branch` 覆盖四种情形含维护计数 1→2→2。`TcUdpNatSink` 无生产调用方（NewOOBPacketBatch 归 B1d），提交信息已注明，可接受。
+2. **e3d4890 routeMetadata（确认通过）**：`tcp_flow_meta` 对 routing_helpers.go:12-18 `Inbound/InboundType/Source/Destination` 四字段对齐（name/kind=TProxy/src/dst）。
+3. **决定：InboundInfo.addr 放 OriginDestination、arrived 置空——同意**（确认）。参考 concord 7305c41 crates/inbound/src/ctx.rs:203-249：TProxy TCP 走 `tcp_meta → inbound_for(kind, Some(peer.local))`，`inbound()` 写 `addr: self.shown.or(local)`、`arrived: self.shown.and(local)`；ebpf-in 没有 `shown`（`inbound_info()` 只设 kind+name），故等价于 addr=已接受套接字本地地址（即 listener_tcp.go:134-138 的 OriginDestination）、arrived=None。理由：与 concord 原生 TProxy 入站字节级同形，下游消费者行为一致——rules/eval.rs:266 `in-port` 取 addr.port、api/convert.rs:260-261 inbound_ip/port、tunnel/route.rs:58 listen_port、common/meta.rs:234 对 TProxy 走 `dst` 分支不读 arrived。tun/stack/mod.rs:84 同样把 flow.dst 放 addr，先例一致。显式 `arrived = None` 防御 deps.inbound 将来带值，保留。
+4. **无 backend 关闭（确认通过）**：`new_connection_without_backend_closes` 对 tc_listener.go:19-25：空 `CurrentTcBackend` → 服务端 fd drop，客户端 read=0，Recorder 无流。§142 所列「无 backend 关连接」由此有 ext 级单测。
+5. 小注（推断，不阻塞）：Go 注释「Each path supplies its own process owner, source MAC」——`TcRouteMeta.process_socket_cookie/source_mac` 未进 FlowMeta（concord FlowMeta 无对应字段）；若 §141/§142 的 MIGRATION 登记未覆盖这两项，b1b-a 合入前在 MIGRATION.md 补一行「eBPF 入站 process cookie / source MAC 暂不进 FlowMeta（无消费者，B1d/进程规则接线时再议）」。§142 余项「try_current 失败宜报错」「Linux 上游 OOB 批读登记」本增量未动，仍随 N3 同批前处理。
+6. CI（确认，21:3x 读）：52971997394@e3d4890 仅 panel success，core/core-ebpf/ext/privileged-tc/concordd 在跑 → 待读（ext 须见 `route_metadata_fields`、`new_connection_without_backend_closes` ok）。旧 run：52970423361@54d6994 五作业绿、core 在跑；52971213329@cd1748c ext/privileged/concordd/panel 绿、core 与 core-ebpf 在跑；均无失败。
+
+**结论：代码通过；合入前提 = 52971997394 全绿 + 第 5 点 MIGRATION 一行（若缺）+ 与 N3 wip/feat/b1b-n3-embed 同批**。
