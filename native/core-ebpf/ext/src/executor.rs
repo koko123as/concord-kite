@@ -80,6 +80,12 @@ pub struct StartState {
     pub started_backend: Option<Arc<core_ebpf_tc::backend::TcBackend>>,
     /// The sweep counters the listener's diagnostics read (tc_maintenance M4).
     pub sweep_diagnostics: Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>,
+    /// The listener's name, the inbound its TC connections carry (b.4, `crate::tc_conn`).
+    pub listener_name: String,
+    /// `i.counters` assignment-lookup fields (counters.go:30-38).
+    pub lookup_counters: Arc<core_ebpf_tc::tc_conn::AssignmentLookupCounters>,
+    /// `i.tcpWarnings` / `i.udpWarnings` the TC connections use.
+    pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
 }
 
 impl StartState {
@@ -488,7 +494,27 @@ impl EbpfExecutor<'_> {
             enable_ipv6: self.socket_assign_ipv6_enabled(cfg),
         };
         let registry = self.self_bypass.map(|t| t.registry().clone());
-        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)
+        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)?;
+        self.start_tc_accept_loops()
+    }
+
+    /// L11 (b.4): listener.go:104-111 `Start` runs each TCP listener's accept loop; the
+    /// connections go to `tcListenerHandler` (`crate::tc_conn`).
+    fn start_tc_accept_loops(&mut self) -> Result<(), String> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("eBPF TC listeners: no runtime to route connections on");
+            return Ok(());
+        };
+        let deps = Arc::new(crate::tc_conn::TcConnDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.tc_backend.clone(),
+            workers: self.state.workers.clone(),
+            counters: self.state.lookup_counters.clone(),
+            warnings: self.state.conn_warnings.clone(),
+            runtime,
+        });
+        crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)
     }
 
     /// W0 + D2–D6: lifecycle_start.go:89-104, 118-121, 289-361.

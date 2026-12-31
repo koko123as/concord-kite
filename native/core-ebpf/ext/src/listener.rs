@@ -65,7 +65,11 @@ impl EbpfListener {
                 self_bypass_cgroup: false,
                 udp_nat: StartOnce::default(),
                 redirect: None,
-                start: StartState::default(),
+                start: {
+                    let mut start = StartState::default();
+                    start.listener_name = name.to_string();
+                    start
+                },
                 runtime: RuntimeState::default(),
             }),
         }))
