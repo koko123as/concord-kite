@@ -823,7 +823,7 @@ impl EbpfExecutor<'_> {
             warnings: Arc::default(),
             runtime,
         });
-        // SP9 / SU-E3: shared_rewrite.go:64-66, the shared UDP NAT with UDP enabled
+        // SP9 / SU-E3: shared_rewrite.go:64-66 (@8fcc403:63-65), the shared UDP NAT with UDP enabled
         let udp = if spec.enable_udp {
             let deps = Arc::new(crate::shared_udp::SharedUdpDeps {
                 handler: self.deps.handler.clone(),

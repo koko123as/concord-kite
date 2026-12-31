@@ -1,6 +1,9 @@
 //! The shared packet-rewrite UDP client table (B6 shared UDP, part 1): sing-box reF1nd @e04d310
 //! `protocol/ebpf/shared_rewrite_udp_state.go` (`sharedUDPClientTable`, `sharedUDPClientState`,
 //! `sharedUDPRedirectBinding`, the redirect references).
+//! (Baseline: the cited files — shared_rewrite_udp_state.go, shared_rewrite_connection.go,
+//! listener.go, diagnostics_snapshot.go — are byte-identical at reF1nd-testing-next @8fcc403, so
+//! the line numbers hold there too; review §193.)
 //!
 //! A shared session's state records, per destination the client sent to (or a reply alias), the
 //! token address its replies go out from and the shared flow that token belongs to. Unconnected

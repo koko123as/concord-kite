@@ -26,7 +26,7 @@
 //! | SP5 | the runtime is the production one, published into the interface slot so the loop reconciles the same plane (K2) | shared_rewrite.go:84-85; shared_runtime.go:12-28 |
 //! | SP6 | the debug events are `eBPF <structured event>` (`shared_waiting`, `shared_active`) | shared_rewrite.go:91-93, 137-148; logging.go |
 //! | SP8 | a backend the factory prepared is the shared rule sets' current `packet_rewrite` target (PB2); a failed prepare publishes nothing | inbound_policy.go:55-59; shared_rewrite.go:98-127 |
-//! | SP9 | with UDP enabled, each started UDP listener's read loop hands its datagrams to the shared UDP path (`NewPacket`, [`crate::shared_udp`]); Close closes the shared UDP NAT (`udpNat.Close()`) | shared_rewrite.go:64-66, 151-160, 185; listener.go (loopUDPIn) |
+//! | SP9 | with UDP enabled, each started UDP listener's read loop hands its datagrams to the shared UDP path (`NewPacket`, [`crate::shared_udp`]); Close closes the shared UDP NAT (`udpNat.Close()`) | shared_rewrite.go @e04d310:64-66, 151-160, 185 (@8fcc403:63-65, 178-191, 212); listener.go (loopUDPIn) |
 //! | SP7 | the flow janitor: started once (Start, ready), stopped and waited for by Close; it reads the published plane's backend and enabled flag each round, its warnings through `janitorWarnings` (shared with the purge warnings of the hooks), its pressure events at their level | shared_rewrite_maintenance.go:13-39, 88-201; shared_runtime.go:24-26 |
 //!
 //! Decisions (推断):
@@ -395,7 +395,7 @@ impl SharedRewriteParts for ProdSharedParts {
         self.janitor.stop();
     }
 
-    /// SP9: shared_rewrite.go:185 `udpNat.Close()`.
+    /// SP9: shared_rewrite.go:185 `udpNat.Close()` (@8fcc403:212).
     fn close_udp_nat(&mut self) -> Result<(), TcError> {
         if let Some(udp) = &self.udp {
             udp.nat.close();

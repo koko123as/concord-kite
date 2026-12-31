@@ -255,7 +255,7 @@ fn sp1_listener_plan_and_ipv6() {
     );
 }
 
-/// SP2 / SP9 — shared_rewrite.go:185, 189-191: closing the never-started set is clean, and Close
+/// SP2 / SP9 — shared_rewrite.go:185, 189-191 (@8fcc403:212, 216-218): closing the never-started set is clean, and Close
 /// closes the shared UDP NAT when there is one (nothing without). (The refusal of UDP this case
 /// held before shared UDP landed is gone; the started path binds with IP_TRANSPARENT and needs
 /// CAP_NET_ADMIN: left to a privileged case.)

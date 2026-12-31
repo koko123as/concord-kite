@@ -5,6 +5,10 @@
 //! of the started UDP listeners and `diagnostics_snapshot.go:329-333` (the shared table and NAT in
 //! `GET /ebpf`). The rules are `core_ebpf_udp_nat::{shared_udp_state (SU), shared_packet (SH)}`;
 //! this module joins them to the backend, the listeners, the NAT service and the core.
+//! (Baseline: the cited files — shared_rewrite_udp_state.go, shared_rewrite_connection.go,
+//! listener.go, diagnostics_snapshot.go — are byte-identical at reF1nd-testing-next @8fcc403, so
+//! the line numbers hold there too; shared_rewrite.go is not: its :65 is @8fcc403:64; review
+//! §193.)
 //!
 //! Behaviour list (one test each below where it runs without the kernel or the core's engine):
 //!
@@ -25,6 +29,21 @@
 //!   loops'; the NAT is closed by the shared rewrite's Close (`close_udp_nat`).
 //! - the shared NAT is held weakly by the statistics, so `GET /ebpf` never keeps a closed shared
 //!   rewrite's service alive (as `crate::tc_udp::TcUdpStats`).
+//!
+//! Deviations from Go's concurrency (registered in review §193; behaviour is the same, the
+//! blocking is not):
+//! - the reply path runs synchronously inside the core's `poll_write_back`: a reply that needs a
+//!   new reply alias (`reserveReplyBinding`) or releases flows reads the backend through
+//!   [`crate::shared_rewrite_prod::FlowBackendSource`], which takes the interfaces lock, so a
+//!   reconcile holding that lock blocks the tokio worker polling the reply (Go's writer takes only
+//!   `lifecycleAccess.RLock` and the backend's own locks);
+//! - the read loop takes the interfaces lock for every datagram (`sharedBackendInstance()` in
+//!   [`SharedUdpDeps::bind_packet`]) and the listener set's lock for the selected port, where Go
+//!   reads an atomic pointer and the set under a read lock;
+//! - replies go out one `sendmsg` per datagram: no `sendmmsg` batch writer
+//!   (listener.go:353-410's `WriteOOBPacketBatch` branch), see udp-nat `shared_packet` SH9;
+//! - the listener set is a `Mutex` (not Go's `RWMutex`), so a reply's send ([`ListenerSend`])
+//!   and the read loop's per-datagram `selected_port` serialize on it.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
