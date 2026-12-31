@@ -60,7 +60,6 @@ const NLM_F_CREATE: u16 = 0x400;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
-const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
