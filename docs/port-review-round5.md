@@ -3168,3 +3168,30 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 对 sing-box diagnostics_snapshot.go:70-82（有 registry 才 `make` 切片）、adapter/ebpf.go:139（无 omitempty）核对：无 registry 或本地路径关闭为 `null`，有 registry 无尝试为 `[]`——`Option<Vec<_>>` 建模正确（确认）。
 - 只改 `EbpfSelfBypassDiagnostics.fallback_attempts`；`EbpfBackendSelection.fallback_attempts` 仍为 Vec，与 Go :474 `make(len)` 恒为 `[]` 一致（确认）。仓库其余（panel/concordd）无 `fallback_attempts` 读取（git grep，确认），无下游破坏。单测 2 条 + 差分 goref_diag_udp_selfbypass.rs（无 CK_GOREF_BIN 跳过，零 Go 文件）。
 - **D1 通过**（CI 未读，以其 run 为准）。
+
+## §171 第十九轮：审 A3 cgroup 后端子段 1（f14864c..1866217：C12–C16 关闭路径、M1–M8 cgroup2 探测、§166 行号修正）并定两处决定；CI 52985612756、52985490107（review4-r19，约 23:15 CST）
+
+### §166 行号修正（f14864c）
+- udp_nat.go:504-530（`diagnostics` 至右括号 :530）、diagnostics_snapshot.go:325（`SessionCount`）、:70-72（`localEnabled` 与 `selfBypass != nil`）对 sing-box e04d310 核对正确（确认）。
+
+### C12–C16 关闭路径（df20433）
+- 对 lifecycle_close.go:108-127、cgroup_recovery.go:48-58 逐行核对：C12 `stop_scheduler` 锁内清 scheduler 与 expiry_pending、锁外 Stop 一次；C13 无后端直接返回、不停调度器（:110-112）；C14 先停调度器（:114）再 `close`（:115）；C15 仍开着放回、原错误优先，无错时补 `cgroup eBPF backend remained open after close`（:120-125，`result.and(Err)` 语义一致）；C16 已关有错返回错误不保留（确认）。
+- 保留的后端作为 hook 留在 `Resources.hooks`，`Resources::close` 在 hooks 非空时不关 dependencies，等价 :46 的「cgroup 仍在则不删路由/self-bypass/netns」（确认，runtime-core lifecycle.rs:38-44）。
+- trait 默认 `close()=Ok`、`is_closed()=true`：现有无内核对象的后端（仅网络状态）关闭即放下，合理（确认）；真实后端须覆写两者（随 cgroup_lifecycle.go:7-76 移植，plan 第 4 项）。
+- **决定 1：cgroup hook 排在 TC hook 前 —— 接受，不改**。上游顺序是 TC Disable(:38) → cgroup 关(:40) → 监听器/UDP(:41) → TC 数据面关(:42)。本构建 TC disable+监听器+runtime 合在一个 hook，只能整体放 cgroup 前或后：放后则 cgroup 程序在监听器关闭后仍把套接字导向已关监听器，违反上游「cgroup 先于监听器」这一真正的不变量；放前只把「TC Disable 与 cgroup detach」两者互换，二者是独立挂载点（cgroup 仅本地路径 localCgroupEnabled，TC 可同时承担 shared 路径），互换只影响拆除瞬间哪条路径先失去拦截，不留悬空状态（推断）。可见差异仅在两者同时失败时：E.Errors 中 cgroupErr 在 Go 排在 dataPlaneErr 之后，本构建排在 TC 错误之前——多错误文本顺序不同，非阻塞登记（推断）。
+- **接线提醒（推断，StartCgroupDataPlane 接线时必须处理）**：上游 cgroup 路径的监听器是 `i.listeners`（lifecycle_start.go:276），不是 TC 监听器；纯 cgroup（无 TC）时 `register_tc_resources` 不会被调用，`register_cgroup_backend_resource` 的 `position(TC_HOOK)` 回落到末尾。届时 cgroup 监听器的关闭 hook 必须排在 cgroup hook **之后**，否则重现上面的悬空问题；建议接线提交加一条单测断言 hooks 顺序 cgroup → 监听器。
+- **决定 2：`cgroupReleaseWait.Wait()`（:116）暂缺 —— 接受**。WaitGroup 只由 `startCgroupUDPReleaseReader`（lifecycle_start.go:464-490，`Add(1)` 于 :468）计数，该读取器未移植，现在 Wait 恒为零计数空操作，行为等价（确认）。条件：移植读取器（plan 第 7 项）时必须在同一提交里于 `backend.close()` 之后、`is_closed()` 之前 join 读取器线程（读取器靠 Close 后 `ReadUDPRelease` 返回 os.ErrClosed 退出），并补单测「close 返回前读取器已退出、不再调 ReleaseSocket/Enqueue」。
+- ext `CgroupBackendResource`：锁内 take、锁外关闭、仍开着再锁内放回；上游全程持 lifecycleAccess，本构建 close 由生命周期串行调用，无并发 publish 竞争（推断）。注册去重 + 插在 TC_HOOK 前（确认）。
+- **C12–C16 通过**。
+
+### M1–M8 cgroup2 探测（e2c320a，config cgroup_mount.rs）
+- 对 sing-ebpf 57b271b internal/core/cgroup_mount.go:18-121 逐函数核对：M1 ` - ` 切分、左 ≥5 字段、右首字段 cgroup2（:75-83）；M2 选择条件原样（:86）；M3 文本（:94）；M4 四个转义一遍替换（NewReplacer 的旧串互不重叠，逐字符扫描等价）；M5 `SplitN(":",3)` 与首个 `0` 行（:31-38）；M6 Clean 后前缀判定与截根（:99-107）；M7 空余部分返回挂载路径、否则 Join=Clean(拼接)（:108-112）；M8（:44-50）（确认）。
+- `clean_path` 抽查 `""→"."`、`".."` 在根下丢弃、相对路径保留 `..`，与 Go filepath.Clean 一致；`0::`（空路径）→ Clean 为 "." → Join(path,".")=path，两侧一致（确认）。差异仅文件读取错误包装（E.Cause "read process cgroup"/"open process mount info"）留给调用方、bufio.Scanner 64KiB 单行上限不建模，非阻塞（推断）。
+- **M1–M8 通过**。
+
+### CI
+- 52985612756（wip/ci/r19-cgroup-backend@df20433）：core-ebpf-ext success，`c14_listener_close_stops_recovery_and_retries_open_backend ... ok`、48 passed；privileged-tc/concordd/panel success；core、core-ebpf 读时在跑（C12–C16、M1–M8 config 单测在 core-ebpf 作业，结果待读）（确认）。注：CI 分支在 df20433，未含 e2c320a（M1–M8），M 系仅 b1b-a2 本机 279 过为据（推断）。
+- 52985490107（D1 @c610350，补 §170）：core-ebpf-ext success，`d1_self_bypass_fallback_attempts_null_vs_empty ... ok`、45 passed；privileged-tc/concordd/panel success；core、core-ebpf 在跑（确认）。
+
+### 结论
+- **A3 子段 1（f14864c..1866217）通过**，两处决定均接受；接线提交须满足上面两条条件（cgroup 监听器 hook 在 cgroup 之后；读取器移植时同提交补 join）。D1 ext 侧 CI 已绿。
