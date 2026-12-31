@@ -2089,3 +2089,58 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
   - dispatch run 52958516232（wip/ci/review-s2s4 = 09b1629，workflow_dispatch release.yml）：提交本节时 core-ebpf-privileged-tc in_progress，其余 queued → 待读（确认）。读取点：两步中 `dataplane_prod::tests::privileged_paths::s2_s3_start_success_path`、`s4_runtime_calls_success_path` 仍 ok，且无 `skipped: kernel without cls_bpf`。
 
 结论：**通过（代码层面确认）**。可并入批 25（与 b2d@f5026dd 同批或其后，二者文件不相交，推断无冲突）。合入前补读 run 52958516232 的 core-ebpf-privileged-tc（或以批次 PR run 为准）。wip/ci/review-s2s4 读完可删（推断）。
+
+## 117. b2d 接线审查：wip/feat/b1b-b2d-wire @92100de（b59c313、d2c734f、0bb048a、1b6da54、076ab69、92100de）— 有条件通过，当前头不可合（review-wire）
+
+基线：sing-box e04d310、sing-ebpf 57b271b、NetProxy dfa0788。只读代码 + 读 CI，未本机编译。
+
+### 117.1 ext executor.rs 五段接线（对照 lifecycle_start.go:68-144、lifecycle_resources.go:50-57/167-221、lifecycle_close.go:31-47、tc_maintenance.go:64-75）
+- ReclaimPreviousTcDataPlane → `close_tc_data_plane`：take → close → 仍开放回、空错误补 `TC eBPF data plane remained open after close`；Cause「reclaim previous TC data plane」由 runtime-core start.rs:303 加（确认）。
+- StartTcListeners → `tc_dataplane::start_tc_listeners`：私有 netns 首次建、复用；plan = tcp/udp、IPv4 恒真、IPv6 = socketAssignIPv6Enabled（inbound.go:201-203）；注册走 L8（确认）。
+- StartTcDataPlane：W0 默认接口/主机地址/local 只在 local SA、shared 只在 shared SA（lifecycle_start.go:93-104）；D2–D6 交给 `tc_start::start_tc_data_plane`；有 backend 才置 tc_backend/tc_data_plane（确认）。
+- EnableTcBackend → `enable_tc_backend(started_backend)`（:137-141）（确认）。
+- StartTcAssignmentJanitor：已起/无 backend 不起；`!shared_rewrite` 门在 runtime-core start.rs:337（:142）；sweeper = `CurrentSweeper(janitor_store_source(CurrentTcBackend))`（确认）。
+- 关闭顺序：`TcHookResource::close` = take runtime → Disable → 关 TC 监听 → closeTaken（仍开放回），与 closeResources 的 TC 部分（lifecycle_close.go:34-41）同序（确认）；namespace 作为 dependency 后关（:49-57）（推断：依赖 runtime-core 资源次序，未逐行核）。
+- 锁：`CurrentTcBackend` 独立 Mutex，`Interfaces::set/take_tc_data_plane` 同步发布（相当 tcDataPlaneAccess）；锁序只有 Interfaces→CurrentTcBackend 单向。janitor 线程只取 `CurrentTcBackend` 短锁 + `InterfaceWarnings` Arc + 诊断 Arc，不拿 Interfaces 锁；requester 只 `h.request()`；`start_tc_assignment_janitor` 里 workers 锁是 if 条件里的临时 guard，Interfaces 锁每次临时取 → 无自锁、无反序（确认，读代码）。
+
+### 117.2 core-ebpf-tc：tc_start D2–D7/D11/D11a、tc_listeners L2–L10、prepare_prod W1/W2
+- D2 TCConfig 字段与 :295-314 逐项一致（generation `max(1)` 再掩码 = tcNetworkGeneration；Android 8192）；D3/D4/D5/D6 的顺序与错误合并与 :315-360 一致，含 D4「关不掉不重试」「重试失败返回重试错误」、D6「无论成败先 set」（确认）。
+- L3–L5/L9/L10 与 listener.go:113-215/267-323 一致（已起判定、tcp4→udp4→tcp6→udp6、复用首端口、注册成功才发布、端口 0/无监听两条错误）（确认）。L8 rollback 倒序注销（inbound_connection.go:250-295）（确认）。
+- W1 与 access.go:59-78 一致（PreparedMap 错误原样返回、storage 仅 local、失败时既不 Activate 也不 fallback）（确认）。
+- W2：`with_replacement_pin_dir` 每次加载 `ReplacementPinDir::create()`，path 交 `AyaTcLoader.pin_dir`，load 返回即 drop（成败都删），建不了原样报错；单测 w2_each_load_holds_its_own_pin_dir 覆盖成/败/建失败，特权 w2_prepare_tc_backend_over_the_kernel 在 CI 实跑 ok（确认）。
+- 单测注释行号抽查：lifecycle_start.go 289/312-314/320-338/326-328/339-345/346-360/137-141、listener.go 80/113/148-160/172-187/190-215/267-323、inbound_connection.go 207-247/250 均准确（确认）。断言不弱于上游：D4 断言完整 log 与合并文本，D11 覆盖三种结局（确认）；d11a_current_backend_slot_has_its_own_lock 只持一个无关 Mutex，证明力弱（非阻塞）。
+
+### 117.3 NetProxy 定案 N1–N3
+- N1：决定+参考+理由齐全；update-resources.yml:100-108 确为 GOOS=android GOARCH=arm64 构建（确认）→ 合理。
+- N2：决定与理由合理（失败而不是静默不回 ICMP），但**参考行号错**：tc.go:466-473 是 policy map 列表；ICMP 对象加载及失败 `E.Errors(err, backend.Close())` 在 tc.go:480-486（确认）。NetProxy ebpf.go:21-22 正确。
+- N3：写明决定+理由；参考写「NetProxy 无此状态」合理；启动前失败避免 L11 黑洞，合理（推断）。注意 N3 下每次 TC 启动都会经 D4 关掉 process tracker 再重试失败——与上游语义一致，启动本就失败，无害（推断）。
+
+### 117.4 其他
+- backend.rs `pub(crate) mod tests` 与 backend_tests.rs 三个辅助 pub(crate)：仅 cfg(test)，无害（确认）。
+- probe：GetNetnsCookie=122、RedirectPeer=155 与 linux uapi bpf.h 一致（推断，凭 uapi 枚举）。
+- 零 Go：`git ls-files | grep -E '\.go$|go\.(mod|sum)$'` 为空（确认）。
+- MIGRATION.md：wire 未退役/跳过任何测试，无需登记（确认）；建议把 N2/N3、L11 作为移植限制各记一句（非阻塞）。
+
+### 117.5 CI：dispatch run 52957841405（wip/ci/b1b-b2d-wire @076ab69）
+- panel、concordd、core-ebpf-privileged-tc success：`prepare_prod::tests::w2_prepare_tc_backend_over_the_kernel ... ok`、`tc_listeners::tests::l6_l7_prod_listener_binds_and_reports_its_port ... ok`，21 passed/0 failed（确认）。
+- **core-ebpf-ext failure**：`error[E0433]: cannot find flow_sweep in core_ebpf_tc` @ ext/src/executor.rs:575（确认）。`flow_sweep` 是 assignment_store.rs:48-49 的私有子模块，经 `pub use flow_sweep::CurrentSweeper` 再导出。
+- core-ebpf、core 写本节时 in_progress → 待读。
+
+### 117.6 必改（归 b1b-a）
+1. （阻塞，确认）executor.rs:575 改为 `core_ebpf_tc::assignment_store::CurrentSweeper`，重跑 core-ebpf-ext 至绿。
+2. （确认）TC 监听关闭缺 self-bypass 注销：上游 closeListeners 对 tcListeners 用 `closeWithCleanup(i.unregisterListenerSockets)`（inbound_connection.go:26-31、33-…），`TcHookResource` 用的是 `close()`（=closeWithCleanup(nil)）。无 sk_release 钩子（NeedsUserspaceUnregister）时 L8 注册的 cookie 永不删除，self-bypass sockets map 随重启泄漏。改：`InternalListenerSet` 增 `close_with_cleanup`，TcHookResource 传 socket_cookie+unregister_cookie（needs_userspace_unregister 才做），清单 L9 同步，加单测。
+3. （确认）executor.rs:521 `generation.current()` 改 `generation.ensure()`：上游 :310 `ensureNetworkGeneration` 把 0 写成 1，之后 diagnostics（diagnostics_snapshot.go:33）与 reconcile（interface_reconcile.go:94）读到 1；现实现状态仍为 0。
+4. （确认，文档）06 清单与 prepare_prod.rs 模块头 N2 参考改为 tc.go:480-486。
+
+### 117.7 非阻塞
+- ReclaimPreviousTcDataPlane / TcHookResource 在持 Interfaces 锁时 Close runtime（上游在 tcDataPlaneAccess 外关）；tc crate 不回调 ext，推断无死锁，只延长 monitor round 等待。
+- start_tc_listeners 取到 namespace 后放锁再起监听（上游整段持 tcNamespaceAccess）；lifecycle 串行，推断无影响。
+- prepare_prod.rs / prepare_prod_tests.rs / 06 清单仍写 loader.go:419-438，b2d f5026dd 已改 423-447，merge 时同步。
+
+### 117.8 合并检查（git merge-tree，确认）
+- wire × b2d@f5026dd：唯一冲突 docs/next-gaps/05-b2d-behaviour-list.md（wire 改状态列、f5026dd 改行号列）。解法：取 f5026dd 的行号 + wire 的状态列。
+- wire × b7k@57bf996（及当前 b7k 头 f0bcb1a）：同一个 05 清单冲突，tc/src/lib.rs 自动合并；**但有语义冲突**：b7k 给 `AyaTcLoader` 加了 `later_loads` 字段（aya_load.rs:456），wire 的 prepare_prod.rs:208 结构体字面量没有它 → 合后编译失败。合 b7k 时补 `later_loads: Some(AyaLaterLoads::new(objects.private_lookup))`（或 N3 期间写 None 并注明）。
+- 建议顺序：wire 先 merge b2d@f5026dd（解 05 清单）并修必改①–④ → 重跑 dispatch；b7k 审完（§115）后再 merge b7k 并补 later_loads。
+
+### 117.9 结论
+有条件通过（确认）：接线结构、关闭顺序、独立锁与 janitor 无自锁、D2–D7/D11/D11a、L2–L10、W1/W2 与上游一致，N1/N3 合理。当前头 92100de **不可合**：ext 编译失败（必改①）。必改①–④修完、core-ebpf-ext 和整个 dispatch run 绿后可合，小改动可由下一轮 review 成批复核。
