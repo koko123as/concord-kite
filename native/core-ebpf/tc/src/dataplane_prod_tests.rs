@@ -230,6 +230,9 @@ mod privileged_paths {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    /// The local filter's `TCA_BPF_NAME` as `tc filter show` prints it (run 52951396922).
+    const LOCAL_FILTER: &str = "sb_tc_local";
+
     fn tc_filters(dev: &str) -> String {
         let mut all = String::new();
         for dir in ["ingress", "egress"] {
@@ -326,20 +329,20 @@ mod privileged_paths {
             assert!(a[0].lock.is_some() && a[0].lock_owned);
             assert!(a[0].attachment.local.is_some());
             assert!(p.ops.filters_attached(&a[0]).unwrap());
-            assert!(tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET), "{}", tc_filters("sbv0a"));
+            assert!(tc_filters("sbv0a").contains(LOCAL_FILTER), "{}", tc_filters("sbv0a"));
             let d = p.attachment_diagnostics().unwrap();
             assert_eq!((d[0].role.as_str(), d[0].framing.as_str(), d[0].mechanism.as_str()), ("local", "l2", "clsact"));
             // S7
             p.close().unwrap();
             assert!(p.is_closed() && b.is_closed());
-            assert!(!tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            assert!(!tc_filters("sbv0a").contains(LOCAL_FILTER));
             n.close().unwrap();
         });
     }
 
     /// S4 success: api.go:233-255 over a started plane: healthy, unchanged state, a repair of a
-    /// healthy plane changes nothing (tc_reconcile.go:550-577), reconcile drops and re-attaches the
-    /// local interface, host addresses update.
+    /// healthy plane changes nothing (tc_reconcile.go:550-577), reconcile moves the
+    /// local interface (an empty one keeps it), host addresses update.
     #[test]
     #[ignore]
     fn s4_runtime_calls_success_path() {
@@ -374,15 +377,26 @@ mod privileged_paths {
                 1400
             );
             assert!(p.health_check("sbv0a", &shared, &host2).unwrap(), "healthy after the repair");
-            // reconcile without the local interface: its filters go
-            assert!(p.attachment_state_changed("", &shared).unwrap());
+            // an empty local interface keeps the local attachment through a handoff
+            // (tc_reconcile.go:235-238, tc_topology.go:11-38): nothing changed
+            assert!(!p.attachment_state_changed("", &shared).unwrap());
             p.reconcile("", &shared, &host2).unwrap();
-            assert!(p.plane.parts.attachments.is_empty());
-            assert!(!tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            assert_eq!(p.plane.parts.attachments.len(), 1);
+            assert!(tc_filters("sbv0a").contains(LOCAL_FILTER));
+            // the local interface moves to sbv0b: attached there, gone from sbv0a
+            assert!(p.attachment_state_changed("sbv0b", &shared).unwrap());
+            p.reconcile("sbv0b", &shared, &host2).unwrap();
+            let names: Vec<&str> =
+                p.plane.parts.attachments.iter().map(|a| a.attachment.interface_name.as_str()).collect();
+            assert_eq!(names, vec!["sbv0b"]);
+            assert!(!tc_filters("sbv0a").contains(LOCAL_FILTER), "{}", tc_filters("sbv0a"));
+            assert!(tc_filters("sbv0b").contains(LOCAL_FILTER), "{}", tc_filters("sbv0b"));
+            assert!(p.health_check("sbv0b", &shared, &host2).unwrap());
             // and back
             p.reconcile("sbv0a", &shared, &host2).unwrap();
             assert_eq!(p.plane.parts.attachments.len(), 1);
-            assert!(tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            assert!(tc_filters("sbv0a").contains(LOCAL_FILTER));
+            assert!(!tc_filters("sbv0b").contains(LOCAL_FILTER));
             assert!(p.health_check("sbv0a", &shared, &host2).unwrap());
             p.close().unwrap();
             assert!(p.is_closed());

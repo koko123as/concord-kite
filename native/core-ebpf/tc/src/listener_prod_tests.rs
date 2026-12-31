@@ -173,3 +173,44 @@ fn b6_private_lookup_ready_with_interim_native_loads() {
     let e = HookBackend::load_netkit_delivery_programs(&mut b, false, false).err().unwrap();
     assert_eq!(e.message, NATIVE_NETKIT_UNAVAILABLE);
 }
+
+/// LP4 over the kernel (review §107): `FdListenerMap` on a real SOCKMAP (`tc_listener_sockets`'s
+/// type, abi 4-byte key / value): a listening TCP socket and a bound UDP socket go in
+/// (tc.go:833, 856-860), `SO_PROTOCOL` reads them; a TCP socket that is not listening is refused
+/// with EOPNOTSUPP, the errno `RegisterTCPListener` turns into the direct-listener reload
+/// (tc.go:823-831); deleting an empty slot is ENOENT or EINVAL (tc.go:815-816). `#[ignore]`d,
+/// root: `KITE_EBPF_PRIV=1 cargo test -p core-ebpf-tc listener_prod -- --ignored`; run by the
+/// core-ebpf-privileged-tc job's `--ignored` step.
+#[test]
+#[ignore]
+fn lp4_sockmap_by_fd_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (root)");
+        return;
+    }
+    const BPF_MAP_TYPE_SOCKMAP: u32 = 15;
+    let map = core_ebpf_maps::MapFd::create(BPF_MAP_TYPE_SOCKMAP, 4, 4, 4, 0).expect("SOCKMAP create");
+    let mut m = FdListenerMap(map);
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(socket_protocol(tcp.as_raw_fd()), Some(libc::IPPROTO_TCP));
+    assert_eq!(socket_protocol(udp.as_raw_fd()), Some(libc::IPPROTO_UDP));
+    m.update(TC_LISTENER_TCP4, tcp.as_raw_fd() as u32).unwrap();
+    m.update(TC_LISTENER_UDP4, udp.as_raw_fd() as u32).unwrap();
+    // replaced in place (BPF_ANY)
+    let tcp2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    m.update(TC_LISTENER_TCP4, tcp2.as_raw_fd() as u32).unwrap();
+    m.delete(TC_LISTENER_TCP4).unwrap();
+    let e = m.delete(TC_LISTENER_TCP4).unwrap_err();
+    assert!(matches!(e.errno, Some(libc::ENOENT | libc::EINVAL)), "{e:?}");
+    // a TCP socket that is neither listening nor established
+    // SAFETY: a fresh socket, closed below
+    let idle = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(idle >= 0);
+    let e = m.update(TC_LISTENER_TCP4, idle as u32).unwrap_err();
+    // SAFETY: our descriptor
+    unsafe { libc::close(idle) };
+    assert_eq!(e.errno, Some(libc::EOPNOTSUPP), "{e:?}");
+    assert_eq!(e.message, core_ebpf_probe::go_errno::go_errno_text(libc::EOPNOTSUPP as i64));
+    m.delete(TC_LISTENER_UDP4).unwrap();
+}
