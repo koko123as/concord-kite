@@ -132,6 +132,8 @@ impl<M> TcLoadOutcome<M> {
     /// `selfStorageExternal = useStorage`.
     pub fn into_loaded(self, inputs: &TcLoadInputs, split: impl FnOnce(M) -> TcObjectParts) -> LoadedTc {
         let peer_redirect_available = self.peer_redirect_available();
+        let shared_redirect = self.shared_redirect.as_ref().map(SharedRedirectState::to_selection).unwrap_or_default();
+        let (tcp_listener_map, udp_listener_map) = (self.tcp_listener_map, self.udp_listener_map);
         let self_storage_external = self.self_storage_external;
         let p = split(self.maps);
         LoadedTc {
@@ -143,6 +145,9 @@ impl<M> TcLoadOutcome<M> {
             returns: p.returns,
             return_fragments: p.return_fragments,
             peer_redirect_available,
+            shared_redirect,
+            tcp_listener_map,
+            udp_listener_map,
             self_map_external: inputs.programs.enable_local && inputs.self_bypass_map,
             self_storage_external,
         }

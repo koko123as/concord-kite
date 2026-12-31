@@ -73,6 +73,9 @@ fn loaded(s: &Shared) -> LoadedTc {
         returns: Some(Box::new(FakeMap::new())),
         return_fragments: None,
         peer_redirect_available: false,
+        shared_redirect: Default::default(),
+        tcp_listener_map: true,
+        udp_listener_map: true,
         self_map_external: true,
         self_storage_external: false,
     }
