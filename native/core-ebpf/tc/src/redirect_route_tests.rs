@@ -59,7 +59,7 @@ fn rr4_loopback_route() {
             table: 255,
             route_type: 2,
             protocol: 84,
-            has_src: false,
+            src: None,
             priority: 0,
             has_next_hop: false,
         }
@@ -104,7 +104,7 @@ fn interface_route(link: i32) -> RouteView {
         table: libc::RT_TABLE_LOCAL as u32,
         route_type: libc::RTN_LOCAL,
         protocol: 83,
-        has_src: true,
+        src: Some(IpAddr::from([127, 111, 0, 1])),
         priority: local_interface_route_priority(link, LO),
         has_next_hop: false,
     }
@@ -128,9 +128,9 @@ fn rr7_is_redirect_route() {
     not(&|r| r.scope = 0, lo);
     not(&|r| r.protocol = 2, lo);
     not(&|r| r.link_index = 7, lo);
-    not(&|r| r.has_src = true, lo);
+    not(&|r| r.src = Some(IpAddr::from([127, 111, 0, 1])), lo);
     not(&|r| r.priority = 5, lo);
-    not(&|r| r.has_src = false, ifr);
+    not(&|r| r.src = None, ifr);
     not(&|r| r.priority = 0, ifr);
     // IPv6: scope is not read; a loopback route may carry the kernel's default metric
     let mut lo6 = loopback_route(LO, &p("fdfe::/64")).unwrap();

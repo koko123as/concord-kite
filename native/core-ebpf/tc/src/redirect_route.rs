@@ -88,8 +88,9 @@ pub struct RouteView {
     pub table: u32,
     pub route_type: u8,
     pub protocol: u8,
-    /// `Src != nil`.
-    pub has_src: bool,
+    /// `Src`: kept so a delete names it again (RTA_PREFSRC), as `RouteDel(&listed)` does
+    /// (review §170).
+    pub src: Option<IpAddr>,
     pub priority: u32,
     /// `Gw != nil || Via != nil || len(MultiPath) != 0 || Encap != nil`.
     pub has_next_hop: bool,
@@ -148,10 +149,10 @@ pub fn is_redirect_route(route: &RouteView, loopback_index: i32) -> bool {
     }
     match route.protocol {
         LOOPBACK_ROUTE_PROTOCOL => {
-            route.link_index == loopback_index && !route.has_src && (!ipv4 || route.priority == 0)
+            route.link_index == loopback_index && route.src.is_none() && (!ipv4 || route.priority == 0)
         }
         LOCAL_ROUTE_PROTOCOL => {
-            route.has_src && route.priority == local_interface_route_priority(route.link_index, loopback_index)
+            route.src.is_some() && route.priority == local_interface_route_priority(route.link_index, loopback_index)
         }
         _ => false,
     }

@@ -59,7 +59,12 @@ fn rn2_route_decode() {
     q.extend(attr(RTA_PREFSRC, &[10, 0, 0, 1]));
     q.extend(attr(RTA_GATEWAY, &[10, 0, 0, 2]));
     let r = parse_route_view(&q).unwrap();
-    assert_eq!((r.table, r.priority, r.has_src, r.has_next_hop), (300, 7, true, true));
+    assert_eq!((r.table, r.priority, r.src, r.has_next_hop), (300, 7, Some(IpAddr::from([10, 0, 0, 1])), true));
+    // review §170: a delete of the listed route names its source again (route_linux.go:790-797).
+    let (_, attrs) = route_view_request(&r);
+    let types: Vec<u16> = attrs.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, vec![RTA_DST, RTA_PREFSRC, RTA_TABLE, RTA_PRIORITY, RTA_OIF]);
+    assert_eq!(attrs[1].1, vec![10, 0, 0, 1]);
     for t in [RTA_VIA, RTA_MULTIPATH, RTA_ENCAP] {
         let mut x = p.clone();
         x.extend(attr(t, &[0, 0, 0, 0]));

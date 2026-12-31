@@ -13,8 +13,8 @@
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | RN1 | add / del request: rtmsg (family, dst_len, table byte below 256 else RTA_TABLE, protocol, scope, type), then RTA_DST, RTA_TABLE, RTA_PRIORITY (when non-zero), RTA_OIF; add is CREATE \| EXCL \| ACK, del ACK | route_linux.go:727-1000 |
-//! | RN2 | route decode: cloned routes left out; RTA_DST masked by dst_len (none without it); RTA_TABLE over the header's table; RTA_OIF, RTA_PRIORITY; RTA_PREFSRC sets `has_src`; RTA_GATEWAY / RTA_VIA / RTA_MULTIPATH / RTA_ENCAP set `has_next_hop` | route_linux.go:1110-1200, netlink_dump.go:245-288 |
+//! | RN1 | add / del request: rtmsg (family, dst_len, table byte below 256 else RTA_TABLE, protocol, scope, type), then RTA_DST, RTA_PREFSRC (the listed route's source, review §170), RTA_TABLE, RTA_PRIORITY (when non-zero), RTA_OIF; add is CREATE \| EXCL \| ACK, del ACK | route_linux.go:727-1000 |
+//! | RN2 | route decode: cloned routes left out; RTA_DST masked by dst_len (none without it); RTA_TABLE over the header's table; RTA_OIF, RTA_PRIORITY; RTA_PREFSRC kept as `src`; RTA_GATEWAY / RTA_VIA / RTA_MULTIPATH / RTA_ENCAP set `has_next_hop` | route_linux.go:1110-1200, netlink_dump.go:245-288 |
 //! | RN3 | route list filter: only the requested family; a table, when given, must match; a protocol, when given, must match | netlink_dump.go:227-233, 383-389, route_linux.go:1061-1090 |
 //! | RN4 | address decode: only the requested family; IFA_ADDRESS, else IFA_LOCAL, with the header's prefix length and link index; none of either is skipped | netlink_dump.go:300-343 |
 //! | RN5 | the user slot of a prefix is `@sing-ebpf-redirect-route/<masked prefix>[/<slot>]`; the mutex is `redirect-routes` | redirect_route_reclaim.go:17-22 |
@@ -24,9 +24,6 @@
 //! | RN8 | (privileged) in a new netns with lo up: 127.64.0.0/10 is already local (127.0.0.0/8 on lo), so it is used but no route is owned; fd00:5eb:1:2::/64 gets a protocol 84 local route on lo that the redirect-route listing finds and Close deletes | redirect_route.go:90-148, 263-299, redirect_route_conflict.go:70-83 |
 //!
 //! Divergences (推断):
-//! - RN1: `RouteView` keeps only whether a route has a preferred source, not the address, so a
-//!   delete of a listed protocol 83 route sends no RTA_PREFSRC. The kernel's delete matches a
-//!   route without it (fib_table_delete compares prefsrc only when one is given).
 //! - RN2: `dumpRoutes` reports a destination-less route as 0/0, `ListRoutes` as none; both are
 //!   below the shortest destination the conflict check considers, so `None` serves both.
 //! - RN9: Go ranges over a map of prefixes, so the joined errors come in random order; here they
@@ -89,6 +86,9 @@ pub fn route_view_request(route: &RouteView) -> ([u8; RTMSG_LEN], Vec<(u16, Vec<
         };
         attrs.push((RTA_DST, data));
     }
+    if let Some(src) = route.src {
+        attrs.push((RTA_PREFSRC, ip_bytes(src)));
+    }
     if route.table > 0 {
         if route.table >= 256 {
             attrs.push((RTA_TABLE, route.table.to_ne_bytes().to_vec()));
@@ -106,6 +106,22 @@ pub fn route_view_request(route: &RouteView) -> ([u8; RTMSG_LEN], Vec<(u16, Vec<
         attrs.push((RTA_OIF, (route.link_index as u32).to_ne_bytes().to_vec()));
     }
     (m, attrs)
+}
+
+fn ip_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+/// RTA_PREFSRC as an address (4 or 16 bytes; anything else is no source).
+fn ip_of(data: &[u8]) -> Option<IpAddr> {
+    match data.len() {
+        4 => Some(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
+        16 => Some(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
+        _ => None,
+    }
 }
 
 fn u32_of(data: &[u8]) -> Option<u32> {
@@ -129,7 +145,7 @@ pub fn parse_route_view(payload: &[u8]) -> Option<RouteView> {
         table: u32::from(payload[4]),
         route_type: payload[7],
         protocol: payload[5],
-        has_src: false,
+        src: None,
         priority: 0,
         has_next_hop: false,
     };
@@ -140,7 +156,7 @@ pub fn parse_route_view(payload: &[u8]) -> Option<RouteView> {
             RTA_OIF => route.link_index = u32_of(data)? as i32,
             RTA_TABLE => route.table = u32_of(data)?,
             RTA_PRIORITY => route.priority = u32_of(data)?,
-            RTA_PREFSRC => route.has_src = true,
+            RTA_PREFSRC => route.src = ip_of(data),
             RTA_GATEWAY | RTA_VIA | RTA_MULTIPATH | RTA_ENCAP => route.has_next_hop = true,
             _ => {}
         }

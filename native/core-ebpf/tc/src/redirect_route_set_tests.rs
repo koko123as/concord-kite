@@ -297,7 +297,7 @@ fn rs8_close_last_user_and_shared() {
     let mut set = LocalRouteSet::new(&mut f, &[v4]).unwrap();
     // Another instance's interface route of the prefix (protocol 83) is removed by the last user.
     let mut iface = route(ETH, "198.18.0.0/16", LOCAL, libc::RTN_LOCAL, 83);
-    iface.has_src = true;
+    iface.src = Some(IpAddr::from([198, 18, 0, 1]));
     iface.priority = crate::redirect_route::local_interface_route_priority(ETH, LO);
     f.routes.push(iface);
     set.close(&mut f).unwrap();
@@ -348,7 +348,7 @@ fn rs9_failed_removal_retried() {
 fn rs10_list_redirect_routes() {
     let mut f = Fake::default();
     let mut iface = route(ETH, "198.18.0.0/16", LOCAL, libc::RTN_LOCAL, 83);
-    iface.has_src = true;
+    iface.src = Some(IpAddr::from([198, 18, 0, 1]));
     iface.priority = crate::redirect_route::local_interface_route_priority(ETH, LO);
     f.routes = vec![
         iface,
