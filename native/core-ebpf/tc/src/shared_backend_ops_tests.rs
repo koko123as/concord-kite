@@ -297,3 +297,92 @@ fn bo1_bo2_privileged_flow_maps_over_real_maps() {
     assert_eq!(maps.lookup_token(&flow.listener_key()).unwrap_err().errno, Some(libc::ENOENT));
     assert_eq!(maps.delete_original(&key).unwrap_err().errno, Some(libc::ENOENT));
 }
+
+/// A TCP flow of client 10.0.0.2:`n` redirected to 198.18.0.1:7895 from 93.184.216.34:443 on
+/// interface 4, in both maps.
+fn add_redirect(flows: &mut Flows, n: u16) -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let client: std::net::SocketAddr = format!("10.0.0.2:{n}").parse().unwrap();
+    let token: std::net::SocketAddr = "198.18.0.1:7895".parse().unwrap();
+    let key = crate::shared_network::make_listener_key(6, client, token).unwrap();
+    let mut addr = [0u8; 16];
+    addr[..4].copy_from_slice(&[93, 184, 216, 34]);
+    let value = SharedOriginalValue {
+        family: key.family,
+        protocol: 6,
+        port: 443,
+        addr,
+        ifindex: 4,
+        generation: 77,
+        source_mac: [2, 0, 0, 0, 0, 9],
+        reserved2: [0; 2],
+    };
+    let flow = FlowHandle::from_listener(&key, &value);
+    flows.token.insert(tk(&key), value);
+    flows.original.insert(
+        (flow.original_key.ifindex, flow.original_key.client_port),
+        (
+            flow.original_key,
+            SharedTokenValue { token_addr: flow.token_addr, generation: 77, last_seen_ns: 1, reserved: 0 },
+        ),
+    );
+    (client, token)
+}
+
+/// BO6 — shared_network_flow.go:17-57
+#[test]
+fn bo6_lookup_flow_retains_the_handle() {
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40000);
+    let (mut b, _) = backend(flows);
+    let (original, mac, flow) = b.lookup_flow(6, client, token).expect("lookup");
+    assert_eq!(original, "93.184.216.34:443".parse().unwrap());
+    assert_eq!(mac, vec![2, 0, 0, 0, 0, 9]);
+    assert_eq!(b.book.state(&flow).map(|s| s.references), Some(1));
+    // F1: a missing flow keeps its errno under the cause
+    let e = b.lookup_flow(6, "10.0.0.2:1".parse().unwrap(), token).unwrap_err();
+    assert!(e.is_errno(libc::ENOENT));
+    assert!(e.to_string().starts_with("lookup shared-network original destination: "));
+    b.close().expect("close");
+    // :26-29 the key's error comes before the closed check (:31-33)
+    let e = b.lookup_flow(6, "[fd00::2]:1".parse().unwrap(), token).unwrap_err();
+    assert_eq!(e.to_string(), "shared-network client and redirect address families do not match");
+    assert!(b.lookup_flow(6, client, token).unwrap_err().is_errno(libc::EBADF));
+}
+
+/// BO7 — shared_network_flow_release.go:134-150, 177-188, 232-247
+#[test]
+fn bo7_release_defers_the_last_reference_and_wakes() {
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40001);
+    let (mut b, _) = backend(flows);
+    let (_, _, flow) = b.lookup_flow(6, client, token).expect("first");
+    b.lookup_flow(6, client, token).expect("second");
+    // SF7: the first flow raised known usage a step (proxy 64: step 1), which woke once
+    assert!(b.wake.wait(std::time::Duration::ZERO));
+    assert!(!b.wake.wait(std::time::Duration::ZERO));
+    b.release_flow(&flow);
+    assert_eq!((b.book.queued(), b.book.state(&flow).map(|s| s.references)), (0, Some(1)));
+    b.release_flow(&flow);
+    assert_eq!(b.book.queued(), 1);
+    assert!(b.book.state(&flow).is_some_and(|s| s.references == 0 && s.released_ns != 0));
+    // one signal, taken once
+    assert!(b.wake.wait(std::time::Duration::ZERO));
+    assert!(!b.wake.wait(std::time::Duration::ZERO));
+    // a closed backend does nothing
+    b.close().expect("close");
+    b.release_flow(&flow);
+    assert_eq!(b.book.queued(), 0);
+}
+
+/// BO8 — shared_network_backend.go:536-549
+#[test]
+fn bo8_close_forgets_the_flows() {
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40002);
+    let (mut b, _) = backend(flows);
+    let (_, _, flow) = b.lookup_flow(6, client, token).expect("lookup");
+    assert_eq!(b.book.len(), 1);
+    b.close().expect("close");
+    assert!(b.book.is_empty() && b.book.state(&flow).is_none());
+    assert_eq!(b.book.peak(), 0);
+}

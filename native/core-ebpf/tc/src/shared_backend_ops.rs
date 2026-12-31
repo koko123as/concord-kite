@@ -18,6 +18,9 @@
 //! | BO3 | purge: interface 0 or budget 0 is EINVAL before the closed check; a closed backend is EBADF (`errBackendClosed`); otherwise the flows of the interface are deleted by generation with the control's listener port | shared_network_flow.go:421-470; map.go:417 |
 //! | BO4 | the ops: host addresses, enable, disable, close, closed, rebuild and the program descriptors are the backend's own; the purge limit is `MapCapacity().Proxy` | shared_network_backend.go:371-572; shared_network_policy_runtime.go:180-234 |
 //! | BO5 | ICMP echo reply: never enabled (the prepare refuses `ICMPEchoReply` in this build), so the shared reply program descriptor is -1 | shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196 |
+//! | BO6 | LookupFlow: the listener key's error first, then a closed backend is EBADF; otherwise the flow's original destination, source MAC and retained handle (F1/F2) | shared_network_flow.go:17-57 |
+//! | BO7 | ReleaseFlow: a closed backend does nothing; the last reference defers the release by its grace and wakes the janitor when the queue was idle (`flowWake`, one pending signal) | shared_network_flow_release.go:134-150, 177-188, 232-247 |
+//! | BO8 | Close forgets every flow record, the release queue and both scans | shared_network_backend.go:536-549 |
 //!
 //! Decision (推断): the purge's counts and completeness are dropped at the trait, as
 //! shared_rewrite_dataplane.go:496-503 reads only the error.
@@ -210,6 +213,70 @@ where
     /// BO5: a nil `ICMPEchoReplyBackend`'s program descriptor.
     fn icmp_program_fd(&self) -> i32 {
         -1
+    }
+}
+
+/// BO7: `flowWake`, a one-slot signal: [`FlowWake::signal`] never blocks and a second signal before
+/// the janitor takes the first is the same one.
+#[derive(Debug, Default)]
+pub struct FlowWake {
+    signaled: std::sync::Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl FlowWake {
+    /// shared_network_flow_release.go:232-237 `signalFlowWake`.
+    pub fn signal(&self) {
+        *self.signaled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cond.notify_all();
+    }
+
+    /// The janitor's `case <-backend.FlowWake()`: waits up to `timeout` and takes the signal;
+    /// whether there was one.
+    pub fn wait(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self.cond.wait_timeout_while(guard, timeout, |s| !*s).unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, false)
+    }
+}
+
+/// The backend's flow book, waking `wake`.
+pub fn new_flow_book(proxy_capacity: u32, wake: &std::sync::Arc<FlowWake>) -> crate::shared_flow_release::FlowBook {
+    let wake = wake.clone();
+    crate::shared_flow_release::FlowBook::new(proxy_capacity, Box::new(move || wake.signal()))
+}
+
+impl<R: SharedLoadedRuntime + SharedFlowRuntime> SharedRewriteBackend<R> {
+    /// BO6: shared_network_flow.go:17-57 `LookupFlow`.
+    pub fn lookup_flow(
+        &mut self,
+        protocol: u8,
+        client: std::net::SocketAddr,
+        token_destination: std::net::SocketAddr,
+    ) -> Result<(std::net::SocketAddr, Vec<u8>, crate::shared_network::FlowHandle), TcError> {
+        match self.runtime.as_mut() {
+            None => Err(match crate::shared_network::make_listener_key(protocol, client, token_destination) {
+                Err(e) => TcError::kernel(e),
+                Ok(_) => TcError::closed().with_errno(Some(libc::EBADF)),
+            }),
+            Some(runtime) => crate::shared_flow::lookup_flow(
+                runtime.flow_maps(),
+                &mut self.book,
+                protocol,
+                client,
+                token_destination,
+            )
+            .map_err(flow_error),
+        }
+    }
+
+    /// BO7: shared_network_flow_release.go:134-150 `ReleaseFlow`.
+    pub fn release_flow(&mut self, flow: &crate::shared_network::FlowHandle) {
+        if self.is_closed() {
+            return;
+        }
+        let now = crate::shared_flow_release::monotonic_ns(std::time::Instant::now());
+        self.book.release(flow, now);
     }
 }
 

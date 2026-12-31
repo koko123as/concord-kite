@@ -405,7 +405,11 @@ pub struct SharedRewriteBackend<R> {
     /// `flowSweepScratch` / `purgeSweepScratch` / `flowSweepCandidates` (B6 BO3, the purge of
     /// [`crate::shared_backend_ops`]).
     pub sweeps: crate::shared_flow_sweep::FlowSweeps,
-    runtime: Option<R>,
+    /// `flows` / `flowReleaseQueue` / `flowUsageWakeLevel` (B6 BO6-BO8).
+    pub book: crate::shared_flow_release::FlowBook,
+    /// `flowWake` (B6 BO7).
+    pub wake: std::sync::Arc<crate::shared_backend_ops::FlowWake>,
+    pub(crate) runtime: Option<R>,
 }
 
 /// A closed runtime's control writes fail like `updateControl` on `runtime == nil`.
@@ -419,12 +423,15 @@ impl SharedControlWriter for ClosedWriter {
 
 impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
     fn new(control: SharedControl, map_capacity: SharedMapCapacity, runtime: R) -> Self {
+        let wake = std::sync::Arc::new(crate::shared_backend_ops::FlowWake::default());
         Self {
             state: SharedBackendState::new(control, map_capacity.proxy),
             policy: SharedPolicyState::default(),
             bypass: DualStackCidrPrefixes::default(),
             map_capacity,
             sweeps: Default::default(),
+            book: crate::shared_backend_ops::new_flow_book(map_capacity.proxy, &wake),
+            wake,
             runtime: Some(runtime),
         }
     }
@@ -593,6 +600,10 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
         drop(runtime);
         self.policy = SharedPolicyState::default();
         self.bypass = DualStackCidrPrefixes::default();
+        // BO8: shared_network_backend.go:536-549 (the flow records, release queue, usage mark and
+        // both scans start over)
+        self.book = crate::shared_backend_ops::new_flow_book(self.map_capacity.proxy, &self.wake);
+        self.sweeps = Default::default();
         Ok(())
     }
 
