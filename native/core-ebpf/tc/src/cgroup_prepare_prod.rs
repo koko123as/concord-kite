@@ -362,6 +362,14 @@ fn is_program_fd(fd: BorrowedFd<'_>) -> bool {
 /// NR3: cgroup_netd.go:288-334 `openNetdPinnedProgram`: the first pin under the netd roots whose
 /// name starts with `prefix` and opens read-only as a program.
 pub fn open_netd_pinned_program(prefix: &str) -> Option<OwnedFd> {
+    netd_pinned_programs(prefix).into_iter().next()
+}
+
+/// The programs pinned under the netd roots whose names start with `prefix`, in root then name
+/// order (cgroup_netd.go:288-313 `forEachNetdPinnedProgram`); pins that do not open read-only as a
+/// program are skipped.
+pub fn netd_pinned_programs(prefix: &str) -> Vec<OwnedFd> {
+    let mut out = Vec::new();
     for root in NETD_PINNED_PROGRAM_ROOTS {
         let Ok(entries) = std::fs::read_dir(root) else { continue };
         let mut names: Vec<String> = entries
@@ -380,11 +388,11 @@ pub fn open_netd_pinned_program(prefix: &str) -> Option<OwnedFd> {
             // SAFETY: the kernel returned a new descriptor we own.
             let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
             if is_program_fd(fd.as_fd()) {
-                return Some(fd);
+                out.push(fd);
             }
         }
     }
-    None
+    out
 }
 
 /// NR2 on `cgroup`.

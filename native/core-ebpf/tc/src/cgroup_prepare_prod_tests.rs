@@ -320,6 +320,9 @@ fn pk_privileged_prepare_load_attach_close() {
     let file = std::fs::File::open(&path).unwrap();
     let (ids, _) = query_cgroup_programs(file.as_raw_fd(), BPF_CGROUP_INET_SOCK_RELEASE).unwrap_or_default();
     assert!(ids.is_empty());
+    // the fixtures carry only `cgroup` / `cgroup_storage`: keep the program load on those
+    // variants whatever the runner's coarse-time probe said (the probe ran above for real)
+    rt.load.coarse_time_supported = false;
     rt.load_programs(7890, &objects, pins.path().to_owned(), 0, None).expect("load");
     rt.attach_programs().expect("attach");
     let mut slot = Some(rt);
