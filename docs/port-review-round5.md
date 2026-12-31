@@ -1862,3 +1862,23 @@ cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
 - 合并树 native/concordd：`cargo +stable fmt --check` rc 0；`cargo +stable test --release -j1 --bins -- gen_ apps`：15 passed / 0 failed（比 §103 多 1 个即新 apps 用例），无编译警告。全量 --bins 本机 SIGKILL 问题同 §100，以 PR run 的 concordd 作业为准。
 
 结论：**09728a1、b02c8cb 通过 @b02c8cb（确认）**，可进下一批合入；§100 非阻塞①② 关闭。
+
+## 109. R5 fix/netproxy-r14-validate 143e6c7 + 09631ca + 35b38d7（F1：validateOuter/validateEBPF 文本与整节检查）— 通过 @35b38d7（合并需手工解 MIGRATION.md）（review）
+
+审的 SHA：143e6c7、09631ca、35b38d7（基于 f65d9f6 = 37b8b9d + 8805b37，§98/§100 已审）。对照 NetProxy dfa0788 src/netproxyd/internal/inbound/ebpf.go:13-93、config.go:146-185/278-305、runtime.go:150-170。
+
+- 143e6c7 文本（确认）：`Def::validate` 先跑 kite 原校验，被拒时对代表 NetProxy 字段的键换成 NetProxy 原文；接受的值域不变。逐条核对原文：ROOT_POLICY「Root 进程策略只能是 default、include 或 exclude」(config.go:156-158)；EBPF_UDP_TIMEOUT 仅非零且 <5「UDP 会话超时不能小于 5 秒」(ebpf.go:18-20，超 32 位或非数字仍用 kite 文本，属值域适配)；EBPF_FAKEIP_ICMP (:21-23)；EBPF_LOCAL_DATA_PLANE (:25-28)；EBPF_SHARED_DATA_PLANE (:43-46)；两个 DNS_MODE (:88-93)；两个 BYPASS_PORT (:73-76)；两个 BYPASS_PORT_RANGE (:77-84)；两个 MAC (:61-68)。全部一字不差。netproxy_field_texts 覆盖，kite 独有键（APP_MODE）保持 kite 文本。
+- 09631ca 整节 validateEBPF（确认）：`validate_ebpf` 现按 Go 顺序跑全部字段——path_required(:14-17) → udp_timeout → fakeip_icmp → 本机（数据平面 → DNS → 端口 → 端口区间）→ 共享（数据平面 → 接口必填 → DNS → 端口 → 端口区间 → include MAC → exclude MAC），禁用路径的字段也检查（Go 同样不看启用与否），与 ebpf.go:13-71 一致。未移植项写明：cgroup 路径 :29-31（N1-b 待用户）、validateUIDFilters :35-37（无对应键，UID 表由 gen 生成）、:50-54 空白接口名（按空白切分不可能出现）——合理（推断）。ebpf_section_checks_follow_netproxy_order 逐对断言先后顺序。
+  gen 侧新增 `eb_check_settings`：ROOT_POLICY、APP_MODE（validateOuter :156-158、:178-180，APP_MODE 用 kite 值名与文本）→ validate_ebpf，在 eb_from_settings 里先于 Root 用户/分应用检查与包表读取执行，即 BuildWithResolver 的 validateOuter → validateSection → resolveApplications 顺序（runtime.go:150-170）。手改 settings.ini 的非法值现在在生成时报错，面板 API 与 gen 共用同一函数（确认）。gen_checks_settings_like_netproxy_build 覆盖顺序（UDP 超时先于 Root 用户与包表）。
+- 35b38d7（确认）：Root 用户冲突文本改为 NetProxy 原文「接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0」(config.go:301-305，§98 建议)；`ROOT_USER_CONFLICT` 常量化，gen_root_policy 断言与 docs/ebpf-config.md §12.2 同步。37b8b9d 用例的 `contains("Android 用户 0")` 仍成立。
+- MIGRATION.md 登记了全部改动的用例期望（确认）；未删未 ignore 用例。零 Go、身份、Conventional 正确。
+
+合并检查（确认）：
+- `git merge-tree --write-tree --name-only 29572f3 35b38d7`（integrate 当前头）：gen.rs、settings.rs 自动合并，**native/concordd/tests/MIGRATION.md 冲突**——两边都在文件末尾追加新节（integrate 侧是 B-DK16 与 §101③ 两节，F1 侧是「eBPF 入站设置的拒绝文本按 NetProxy」一节）。解法：两段都保留、先 integrate 后 F1，无内容取舍。integrate 合入时需手工解这一处。
+- 本地验证树：29572f3 → merge b02c8cb（N1-d2，§108）→ merge 35b38d7（按上法解 MIGRATION.md），零 Go；native/concordd `cargo +stable fmt --check` rc 0；`cargo +stable test --release -j1 --bins -- gen_ apps settings netproxy ebpf udp_timeout inbound retired int_range root`：67 passed / 0 failed（含 netproxy_field_texts、ebpf_section_checks_follow_netproxy_order、gen_checks_settings_like_netproxy_build、gen_root_policy、gen_unreadable_package_list_fails_like_netproxy、apps::unreadable_package_list_is_an_error）。N1-d2 与 F1 在 gen.rs 的改动互不干扰（确认）。全量 --bins 与 tests/api.rs 金标用例以 PR run 的 concordd/build 作业为准。
+
+非阻塞：
+1. validateOuter 还逐条 `ParsePackageRef` 校验 proxy_apps/bypass_apps（config.go:181-185，非法即构建失败，且两份名单都查，不看模式）。`eb_check_settings` 只查 ROOT_POLICY/APP_MODE；手改 settings.ini 写入非法包名时，gen 仍按「未安装」WARN 后忽略，而面板 API 会拒（BYPASS_PACKAGES/PROXY_PACKAGES 已有 kite 校验）。建议在 APP_MODE 之后对这两个键也跑 `def.validate`（kite 文本，与 APP_MODE 同样处理），几行加一个用例（推断，按 NetProxy 逻辑应失败）。
+2. 生成时开始拒绝手改的非法值，是有意的行为变化（与 NetProxy BuildWithResolver 一致）；建议在 CHANGELOG 或 docs 注一句升级后旧的手改非法值会让 eBPF 生成失败（推断）。
+
+结论：**143e6c7、09631ca、35b38d7 通过 @35b38d7（确认）**；合入 integrate 时手工解 MIGRATION.md 末尾追加冲突（两段都留）。建议与 N1-d2（§108）同批。
