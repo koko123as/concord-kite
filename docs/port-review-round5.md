@@ -1115,7 +1115,7 @@ Go 1.x syscall/syscall_unix.go:120-132（Errno.Is）。全部为读代码逐行�
 
 ## 73. B6 errno 文本：fix/errno-go-text@742ab3d（3ab2143 之上单提交）— 提交本身通过；与 ext-7 同时在 integrate 时须同批改 delivery 单测期望
 
-对照 Go go1.27.5（review 本机 /workspace 外 Go 工具链，`go version` = go1.27.5）src/syscall/syscall_unix.go:110-118（`Errno.Error`）、
+对照 Go go1.27.5（review 仓库外工具链，`go version` = go1.27.5）src/syscall/syscall_unix.go:110-118（`Errno.Error`）、
 src/syscall/zerrors_linux_arm64.go:1633-1765（`var errors` 表）；sing-ebpf 57b271b internal/core/bpf_runtime.go:37-48（eBPFOperationError）；
 sagernet/netlink b006b90 nl/nl_linux.go:568（`syscall.Errno(-errno)`）。
 - 表（确认，脚本逐项比对）：probe/src/go_errno.rs（fd4d5ce 引入，本提交未改）`GO_ERRNO_TEXT` 134 项与 zerrors 表 1634-1764 行的 131 个条目逐字一致，
