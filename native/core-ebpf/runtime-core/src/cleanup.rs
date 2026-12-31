@@ -20,15 +20,42 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingError {
     text: String,
-    /// The expanded parts: the text itself for one error, the members of a `multiError`.
+    /// What `Expand` yields: the text itself for one error, the (expanded) members of a
+    /// `multiError`, an `errors.Join` or an `E.Cause1`.
     parts: Vec<String>,
 }
 
 impl SingError {
-    /// One error (sing `E.New`, a `Cause` of anything, a text from outside sing's exceptions).
+    /// One error that `Expand` keeps whole: one without `Unwrap() []error` (sing `E.New`,
+    /// `E.Cause` of anything, `cause.go:3-14`). A Go `errors.Join` or `E.Cause1` result
+    /// implements `MultiError` (`error.go:21-23`) and is expanded: build it with [`Self::go_join`] /
+    /// [`Self::cause1`], not from its text.
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         SingError { parts: vec![text.clone()], text }
+    }
+
+    /// Go `errors.Join` (errors/join.go): nil dropped, no de-duplication, the members' texts
+    /// joined by a newline; `E.Errors` expands it into its members' parts (multi.go:40-47, its
+    /// `Unwrap() []error`). `None` when every member is nil, as `errors.Join` returns nil.
+    pub fn go_join<I, E>(errors: I) -> Option<SingError>
+    where
+        I: IntoIterator<Item = Option<E>>,
+        E: Into<SingError>,
+    {
+        let members: Vec<SingError> = errors.into_iter().flatten().map(Into::into).collect();
+        if members.is_empty() {
+            return None;
+        }
+        let text = members.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+        Some(SingError { text, parts: members.into_iter().flat_map(|m| m.parts).collect() })
+    }
+
+    /// sing `E.Cause1(err, cause)` (error.go:36-41, cause.go:16-27): `err: cause`, expanded by
+    /// `E.Errors` into both (its `Unwrap() []error` is `[err, cause]`).
+    pub fn cause1(err: impl Into<SingError>, cause: impl Into<SingError>) -> SingError {
+        let (err, cause) = (err.into(), cause.into());
+        SingError { text: format!("{}: {}", err.text, cause.text), parts: [err.parts, cause.parts].concat() }
     }
 
     /// `multi.go::Expand`: the parts a joining `E.Errors` takes from this error.
@@ -36,7 +63,8 @@ impl SingError {
         &self.parts
     }
 
-    /// Whether this is a sing `multiError` (two or more distinct parts).
+    /// Whether `Expand` opens this error into more than one part (a sing `multiError`, or a
+    /// `go_join` / `cause1` of two or more errors).
     pub fn is_multi(&self) -> bool {
         self.parts.len() > 1
     }
