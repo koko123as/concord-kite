@@ -2442,3 +2442,29 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 - 该 run 的基底是 wire@261e21c，**不含**批 28 的 tc-close-host@8795ddf 与 L11。`git merge-tree origin/integrate/ebpf(5eca3e1) fix/r16-w8-upstream`：`host_policy_tests.rs` 冲突——8795ddf 在文件末尾加 `ha8_close_clears_the_host_address_record`，0e84ff2 在同处加 `ha7_failed_restore_invalidates_with_the_new_flags`；
   在「5eca3e1 + L11@4a70a82」之上再合 773a459 时另有 `MIGRATION.md` 冲突（L11 与退役各在文末追加一节）。**两处都是纯追加，解决 = 两段都保留（顺序任意）**，无语义交叉（推断）。
 - 因解决冲突后的组合未经 CI，integrate 需在 wip/ci/ 预跑批 30 头，core-ebpf 见 ha7_failed_restore_invalidates_with_the_new_flags、ha8_close_clears_the_host_address_record、failed_restore_invalidates、w8_ 均 ok 后再推。顺序：L11@4a70a82 → fix/r16-retire-dyn-flags@773a459（含 W8/HA7，直接合链尾即可）。
+
+## §133 第十七轮：wip/feat/b1b-n3-embed @f2c7574（N3 生产 TC 对象嵌入）→ **代码与 CI 通过；合入有条件：须等 ext 侧启动 accept 循环，仅排在 L11 后不够**（review-r17）
+
+对象：单提交 f2c7574（基于 wire@261e21c），8 文件 +160/−20：tc/build.rs、build_gen.rs（新）、prepare_prod.rs、aya_later.rs、prepare_prod_tests.rs、Cargo.toml 注释、docs/next-gaps/06 N3 行、release.yml。零 Go 为空（确认）。
+
+### 133.1 代码（确认）
+- build.rs：`CORE_EBPF_TC_OBJ_DIR` 非空时把 `tc.o / tc_storage.o / private_lookup.o` 拷入 OUT_DIR（缺文件 panic，带路径），生成 `tc_objects.rs`；未设时生成 `fn built_in() -> None`。`rerun-if-env-changed` + 每个对象 `rerun-if-changed`，增量正确。
+  生成源 `#[repr(C, align(8))] struct Aligned<B: ?Sized>(B)` + `&Aligned(*include_bytes!(…))` 经非定长强转得 8 字节对齐切片（`include_bytes!` 本身只保证 1），解析 ELF 时对齐安全。build_gen.rs 被 build.rs `include!` 与单测 `#[path]` 共用，生成逻辑可单测（确认）。
+- prepare_prod.rs `built_in_tc_objects()` 改为 `embedded::built_in()`；ext 唯一调用点 ext/src/tc_dataplane.rs:206 `prepare_tc_backend(c, built_in_tc_objects(), …)` 不变，未嵌入时仍回 `TC_OBJECTS_UNAVAILABLE`（prepare_prod.rs:203）。`later_loads` 由同一对象取 private_lookup（K2 生产来源，§121 交接项关闭）。
+- aya_later.rs `load_private_lookup_collection` 改经 `with_replacement_pin_dir`（prepare_prod.rs:127-135：建目录 → load → drop），与原先「先 `ctx.pin_dir()?` 再 load 再 drop」等价，只是与 W2 同一收口（W2a），无行为变化（确认）。
+- 上游对照：NetProxy 用 sing-ebpf bpf2go 内嵌对象（`BPFGen.LoadTC` / `LoadTCStorage` / `LoadPrivateLookup`，无「无对象」状态）；决定=发布构建嵌入、无对象构建保留明确失败。**按 NetProxy 逻辑定案成立**（参考 NetProxy 打包的内核必含对象；理由：发布物应与 NetProxy 同为可启 TC 的状态，测试构建不需 nightly/bpf-linker）（确认/推断）。
+- 单测：`n3_generated_source_without_objects_is_none`、`n3_generated_source_embeds_the_three_objects_aligned`、`n3_built_in_objects_follow_the_build`（按编译期 `option_env!` 两分支：有目录则三对象均 8 对齐、`\x7fELF`、小端、e_machine 247、private_lookup 含 `sk_lookup` 且经 later_loads 传出；无目录则必须 None）（确认）。
+
+### 133.2 release.yml 改动合理性（确认）
+- core 作业新增「TC eBPF objects (ebpf-progs, aarch64)」：`AYA_BPF_TARGET_ARCH=aarch64`（与同作业 kited 对象一致，发布物跑在 arm64）、独立 `CARGO_TARGET_DIR=$RUNNER_TEMP/bpf-progs`、`-j1`、bins `tc private_lookup` + `tc --features tc-storage`，与 core-ebpf 作业「BPF objects」步骤的构建方式相同；照搬无构建机路径检查与 `tools/bpf-no-r11.sh`；`CORE_EBPF_TC_OBJ_DIR` 写入 GITHUB_ENV，随后 `xtask build-core` 继承。
+  xtask/src/core.rs `crate_files` 只排除顶层 target/ebpf/ebpf-progs/Cargo.lock/.gitignore/dist，tc/build.rs 与 build_gen.rs 会进 target/core-src/kite/core-ebpf（确认）；core 缓存键含 `native/core-ebpf/tc/**`，对象变化由 rerun-if-changed 兜底（推断足够）。
+- core-ebpf 作业两步 TC 测试设 `CORE_EBPF_TC_OBJ_DIR: ${{ env.KITE_EBPF_OBJ_DIR }}`（该目录含 tc.o、tc_storage.o、private_lookup.o，确认），所以 n3_built_in_objects_follow_the_build 在 CI 走的是嵌入分支；该处对象为宿主架构构建，只用于单测，合理。
+- 小注（非阻塞，推断）：core 作业的新步骤没有对 TC 对象跑 `xtask stackcheck`（kited 对象有）。stackcheck 针对 <6.3 未写栈读，TC 程序同样上 GKI 5.15 内核；建议后续给 `$CORE_EBPF_TC_OBJ_DIR/*.o` 补一步，或说明 stackcheck 只适用 kited 对象。
+- run 52964599025（wip/ci/b1b-n3-embed @f2c7574）**七作业全绿含 build**（确认）：core 日志 tc-objs 三文件（tc.o 864984、tc_storage.o 846400、private_lookup.o 78312 字节）、三个 `no r11`、`Compiling core-ebpf-tc … target/core-src/kite/core-ebpf/tc`，环境含 `CORE_EBPF_TC_OBJ_DIR=/home/runner/work/_temp/tc-objs`；core 作业 14 分钟（缓存命中，推断）；
+  core-ebpf 日志 `n3_built_in_objects_follow_the_build`、`n3_generated_source_*`、`n3_refusals`、`n3_attribute_errors_and_raw_types` 均 ok，环境 `CORE_EBPF_TC_OBJ_DIR=/home/runner/work/_temp/bpf-objs`（确认）。
+
+### 133.3 合入顺序 —— **新发现，阻塞（确认）**
+- brief 要求「排在 L11 之后」，理由是避免「生产 PrepareTC 成功却无 accept 循环」。但 L11@4a70a82 只提供 `tc_listeners::accept_loop` / `spawn_accept_loop`（tc_listeners.rs:548、:724），**生产无调用者**：`git grep spawn_accept_loop` 在 4a70a82 与 f2c7574 上都只有 tc_listeners.rs 自身（确认）；§127 非阻塞① 早已写明 ext 启动循环未接。
+- 因而「integrate + L11 + N3」的发布 concord 在 TC 模式下：PrepareTC 成功、TC 程序把流量导向监听 socket，但没人 accept → 握手进 backlog 后挂起，比现在的明确失败更糟（推断，未真机）。上游 listener.go:104-111 在 ListenTCP 后立即 `go loopTCPIn`，没有这种中间态。
+- **结论：N3 有条件通过**。合入前提 = L11@4a70a82 已合 **且** b1b-a 的 L11 余项「ext 侧启动 accept 循环 + newTCConnection」已审已合（UDP 收包循环同理，若 TC UDP 监听在同一路径上也需一并，推断）；可与该余项同批，但不得早于它。integrate 批 30 **不要**带 N3。
+- merge-tree（确认）：f2c7574 对 integrate/ebpf@5eca3e1、对「5eca3e1 + L11@4a70a82」均无冲突。
