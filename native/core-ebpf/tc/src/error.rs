@@ -114,7 +114,14 @@ impl TcError {
     /// separate ` | ` members like sing `E.Errors` (sing common/exceptions/multi.go:23-49) — HA7-1.
     pub fn rollback(update: TcError, rollback: TcError) -> Self {
         let message = format!("{}\n{}", update.message, rollback.message);
-        Self { kind: update.kind, message, parts: vec![update, rollback] }
+        // a joined error's errnos and permission note are its parts' (`is_errno`, `join`)
+        Self {
+            kind: update.kind,
+            message,
+            parts: vec![update, rollback],
+            errnos: Vec::new(),
+            bpf_permission_explained: false,
+        }
     }
 
     /// sing `E.Cause(err, msg...)`: the kind stays. The result is a `causeError`, whose `Unwrap`
