@@ -66,7 +66,8 @@ pub fn publish_prod_cgroup_udp_backend(
 ) {
     let (udp, published) = core_ebpf_tc::cgroup_udp_prod::prod_cgroup_udp_backend(backend);
     publish_cgroup_udp_backend(state, published);
-    state.stats = Some(UdpStatReader(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string()))));
+    state.stats =
+        Some(UdpStatReader(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string()))));
 }
 
 /// X1, X2, X4: lifecycle_start.go:133 `i.startCgroupRecoveryScheduler(cgroupBackend)`.

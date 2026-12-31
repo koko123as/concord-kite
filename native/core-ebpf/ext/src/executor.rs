@@ -835,8 +835,7 @@ impl StartExecutor for EbpfExecutor<'_> {
             StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
             // A3 E4: lifecycle_start.go:130-133
             AttachCgroupBackend => crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend),
-            StartSharedRewriteDataPlane
-            | StartUdpReplySweeper => Err(not_wired(stage)),
+            StartSharedRewriteDataPlane | StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }

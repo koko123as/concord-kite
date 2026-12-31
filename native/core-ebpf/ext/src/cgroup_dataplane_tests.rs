@@ -188,17 +188,18 @@ impl FlowHandler for NoHandler {
 fn lr_local_route_prefixes() {
     use core_ebpf_tc::redirect_route_setup::LocalRoutesPlan;
     let r = redirect(true);
-    let plan = |local_cgroup, local_ipv6, shared_rewrite, shared_ipv6, r: &core_ebpf_config::redirect::RedirectPrefixes| {
-        LocalRoutesPlan {
-            local_cgroup,
-            local_ipv6,
-            shared_rewrite,
-            shared_ipv6,
-            redirect_ipv4: Some(r.v4),
-            redirect_ipv6: r.v6,
-        }
-        .prefixes()
-    };
+    let plan =
+        |local_cgroup, local_ipv6, shared_rewrite, shared_ipv6, r: &core_ebpf_config::redirect::RedirectPrefixes| {
+            LocalRoutesPlan {
+                local_cgroup,
+                local_ipv6,
+                shared_rewrite,
+                shared_ipv6,
+                redirect_ipv4: Some(r.v4),
+                redirect_ipv6: r.v6,
+            }
+            .prefixes()
+        };
     assert_eq!(plan(true, false, false, false, &r), vec![r.v4]);
     assert_eq!(plan(true, true, false, false, &r), vec![r.v4, r.v6.unwrap()]);
     assert_eq!(plan(true, true, false, false, &redirect(false)), vec![r.v4]);
