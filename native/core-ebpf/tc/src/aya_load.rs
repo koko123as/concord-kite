@@ -159,15 +159,29 @@ pub fn external_replacements(
     v
 }
 
-/// The `errno` of an aya / io error chain, for `eBPFOperationError`.
+/// The `errno` of an aya / io error chain, for `eBPFOperationError` (bpf_runtime.go:37-52).
+///
+/// N-E2 decision (NetProxy = sing-ebpf 57b271b loader.go:367-369 / 466-468 over cilium/ebpf): for
+/// an errno class eBPFOperationError names, Go's cause is the bare `syscall.Errno`
+/// (`E.Cause(errno, reason, operation)`), so the message is Go's errno text alone (cilium's
+/// wrapping and the verifier log are not in the Go text either). For any other errno the Go text
+/// is cilium's error chain ending in the errno text; aya words the chain differently, so the
+/// message keeps aya's outermost text and ends in Go's errno text instead of the C library's
+/// "... (os error N)". Without an errno the aya text is kept as is.
 fn kernel_error(e: &(dyn std::error::Error + 'static)) -> KernelError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    let mut outermost = true;
     while let Some(c) = cur {
         if let Some(io) = c.downcast_ref::<std::io::Error>() {
             if let Some(errno) = io.raw_os_error() {
-                return KernelError { errno: Some(errno), message: e.to_string() };
+                let go = KernelError::errno(errno);
+                if outermost || crate::error::ebpf_operation_reason(errno).is_some() {
+                    return go;
+                }
+                return KernelError { errno: Some(errno), message: format!("{e}: {}", go.message) };
             }
         }
+        outermost = false;
         cur = c.source();
     }
     KernelError::other(e.to_string())

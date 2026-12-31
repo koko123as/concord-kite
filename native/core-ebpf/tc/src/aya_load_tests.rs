@@ -151,6 +151,53 @@ fn a7_error_texts() {
     assert_eq!(kernel_error(&std::fmt::Error).errno, None);
 }
 
+/// N-E2 — bpf_runtime.go:37-52 over loader.go:367-369 / 466-468: a classified errno is the bare
+/// Go errno text (`E.Cause(errno, reason, operation)`), wherever it sits in the aya chain; any other
+/// errno keeps aya's outermost text and ends in Go's errno text (syscall_unix.go:110-118 over
+/// zerrors_linux_arm64.go:1633-1765), not the C library's "(os error N)".
+#[test]
+fn n_e2_kernel_error_is_go_text() {
+    #[derive(Debug)]
+    struct Wrapped(std::io::Error);
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the BPF_PROG_LOAD syscall failed. Verifier output: R1 invalid mem access")
+        }
+    }
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let io = |e| std::io::Error::from_raw_os_error(e);
+    // classified (bpf_runtime.go:41-48): the errno alone, 524 = linuxErrnoNotSupported is "errno 524"
+    for (e, text) in [
+        (libc::EACCES, "permission denied"),
+        (libc::EINVAL, "invalid argument"),
+        (libc::E2BIG, "argument list too long"),
+        (libc::EBUSY, "device or resource busy"),
+        (524, "errno 524"),
+    ] {
+        assert_eq!(kernel_error(&Wrapped(io(e))), KernelError { errno: Some(e), message: text.into() }, "{e}");
+    }
+    let e = ebpf_operation_error("load eBPF programs", &kernel_error(&Wrapped(io(libc::EACCES))));
+    assert_eq!(e.message, "eBPF data plane is not permitted on this device: load eBPF programs: permission denied");
+    let e = ebpf_operation_error("create eBPF maps", &kernel_error(&Wrapped(io(524))));
+    assert_eq!(e.message, "eBPF data plane is not supported by this kernel: create eBPF maps: errno 524");
+    // unclassified (bpf_runtime.go:51 `E.Cause(err, operation)`): the chain, ending in Go's text
+    let k = kernel_error(&Wrapped(io(libc::ENOMEM)));
+    assert_eq!(k.errno, Some(libc::ENOMEM));
+    assert_eq!(
+        k.message,
+        "the BPF_PROG_LOAD syscall failed. Verifier output: R1 invalid mem access: cannot allocate memory"
+    );
+    let e = ebpf_operation_error("load eBPF programs", &k);
+    assert!(e.message.starts_with("load eBPF programs: the BPF_PROG_LOAD syscall failed."), "{e}");
+    assert!(!e.message.contains("os error"), "{e}");
+    // a bare io error is its Go text
+    assert_eq!(kernel_error(&io(libc::ENOSPC)).message, "no space left on device");
+}
+
 fn privileged() -> bool {
     if std::env::var("KITE_EBPF_PRIV").as_deref() == Ok("1") {
         return true;

@@ -194,19 +194,25 @@ impl KernelError {
 /// map.go::linuxErrnoNotSupported (ENOTSUPP, returned directly by some Android kernels)
 const LINUX_ERRNO_NOT_SUPPORTED: i32 = 524;
 
+/// bpf_runtime.go:40-48: the reason eBPFOperationError puts in front of an errno class the user can
+/// act on. For these the cause is the bare `syscall.Errno` (`E.Cause(errno, ...)`), whatever
+/// library error wrapped it.
+pub fn ebpf_operation_reason(errno: i32) -> Option<&'static str> {
+    match errno {
+        libc::EBUSY => Some("another eBPF data plane is already active on this attach point"),
+        libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | LINUX_ERRNO_NOT_SUPPORTED => {
+            Some("eBPF data plane is not supported by this kernel")
+        }
+        libc::EPERM | libc::EACCES => Some("eBPF data plane is not permitted on this device"),
+        libc::E2BIG => Some("eBPF data plane exceeds this kernel's eBPF limits"),
+        _ => None,
+    }
+}
+
 /// bpf_runtime.go::eBPFOperationError: the errno classes the user can act on get their reason in
 /// front; anything else is `operation: err`.
 pub fn ebpf_operation_error(operation: &str, err: &KernelError) -> TcError {
-    let reason = match err.errno {
-        Some(libc::EBUSY) => Some("another eBPF data plane is already active on this attach point"),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | LINUX_ERRNO_NOT_SUPPORTED) => {
-            Some("eBPF data plane is not supported by this kernel")
-        }
-        Some(libc::EPERM | libc::EACCES) => Some("eBPF data plane is not permitted on this device"),
-        Some(libc::E2BIG) => Some("eBPF data plane exceeds this kernel's eBPF limits"),
-        _ => None,
-    };
-    match reason {
+    match err.errno.and_then(ebpf_operation_reason) {
         Some(r) => TcError::kernel(format!("{r}: {operation}: {}", err.message)),
         None => TcError::kernel(format!("{operation}: {}", err.message)),
     }
