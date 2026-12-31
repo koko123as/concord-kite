@@ -269,3 +269,81 @@ fn sr5_hook_events_are_applied_in_order() {
     };
     run_shared_hook_events(rx, none, ctx);
 }
+
+/// A backend the listeners reach, counting its releases.
+#[derive(Default)]
+struct Flows(AtomicUsize);
+
+impl core_ebpf_tc::shared_backend_ops::SharedFlowBackend for Flows {
+    fn lookup_flow(
+        &self,
+        _: u8,
+        _: std::net::SocketAddr,
+        _: std::net::SocketAddr,
+    ) -> Result<(std::net::SocketAddr, Vec<u8>, core_ebpf_tc::shared_network::FlowHandle), TcError> {
+        Err(TcError::kernel("unused"))
+    }
+    fn release_flow(&self, _: &core_ebpf_tc::shared_network::FlowHandle) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A plane holding [`Flows`] as its backend.
+struct FlowPlane(Arc<Flows>);
+
+impl SharedDataPlaneOps for FlowPlane {
+    fn health_check(&mut self, _: &[String], _: &[IpAddr]) -> Result<bool, TcError> {
+        Ok(true)
+    }
+    fn reconcile(&mut self, _: &[String], _: &[IpAddr]) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn attachment_diagnostics(&self) -> Option<Vec<EbpfAttachmentDiagnostics>> {
+        None
+    }
+    fn state(&self) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+impl SharedKernelRuntime for FlowPlane {
+    fn reconcile(&mut self, _: &[String], _: &[IpAddr]) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn has_backend(&self) -> bool {
+        true
+    }
+    fn flow_backend(&self) -> Option<Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend>> {
+        Some(self.0.clone())
+    }
+}
+
+/// SR6 — shared_rewrite.go:228-234 `sharedBackendInstance` through the published plane
+#[test]
+fn sr6_the_handle_forwards_the_planes_flow_backend() {
+    let ifs = interfaces();
+    let handle = SharedPlaneHandle(ifs.clone());
+    assert!(handle.flow_backend().is_none(), "no plane, no backend");
+    let flows = Arc::new(Flows::default());
+    let handle = install_shared_plane(&ifs, Box::new(FlowPlane(flows.clone())));
+    let backend = handle.flow_backend().expect("the plane's backend");
+    backend.release_flow(&Default::default());
+    assert_eq!(flows.0.load(Ordering::SeqCst), 1);
+    // a plane without a reachable backend (the default) and an emptied slot give none
+    let (_, ifs, mut shared) = rewrite(false);
+    shared.start(&["wlan0".into()], &[]).expect("start");
+    assert!(SharedPlaneHandle(ifs.clone()).flow_backend().is_none());
+    ifs.lock().unwrap().shared = None;
+    assert!(handle.flow_backend().is_some(), "the first slot still holds its plane");
+    let empty = SharedPlaneHandle(ifs);
+    assert!(empty.flow_backend().is_none());
+}

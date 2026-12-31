@@ -407,3 +407,80 @@ fn bo9_the_plane_and_the_listeners_share_one_backend() {
     assert!(SharedRewriteBackendOps::is_closed(&plane));
     assert!(listeners.lookup_flow(6, client, token).unwrap_err().is_errno(libc::EBADF));
 }
+
+/// JB1 — sing-ebpf shared_network_flow_release.go:271-314 `FlushReleasedFlows`
+#[test]
+fn jb1_flush_released_flows() {
+    use crate::shared_flow_janitor::flush_released_flows;
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40004);
+    let (mut b, _) = backend(flows);
+    let (_, _, flow) = b.lookup_flow(6, client, token).expect("lookup");
+    b.release_flow(&flow);
+    assert!(flush_released_flows(&mut b, 0, 0).1.unwrap().is_errno(libc::EINVAL));
+    // not due yet: nothing flushed
+    assert_eq!(flush_released_flows(&mut b, 1, 10).0, 0);
+    let (removed, err) = flush_released_flows(&mut b, u64::MAX / 2, 10);
+    assert_eq!((removed, err), (1, None));
+    assert_eq!(b.runtime().expect("open").flows.deleted, vec![40004]);
+    assert_eq!(b.book.queued(), 0);
+    b.close().expect("close");
+    assert!(flush_released_flows(&mut b, u64::MAX / 2, 10).1.unwrap().is_errno(libc::EBADF));
+    assert!(flush_released_flows(&mut b, u64::MAX / 2, 0).1.unwrap().is_errno(libc::EINVAL));
+}
+
+/// JB2 — sing-ebpf shared_network_flow.go:327-419 `SweepOrphanedFlows`
+#[test]
+fn jb2_sweep_orphaned_flows() {
+    use crate::shared_flow_janitor::sweep_orphaned_flows;
+    use std::time::Duration;
+    let mut flows = Flows::default();
+    flows.add(1, 7, 7895);
+    let (mut b, _) = backend(flows);
+    let (_, e) = sweep_orphaned_flows(&mut b, 1 << 40, Duration::ZERO, 10);
+    assert!(e.unwrap().is_errno(libc::EINVAL));
+    let (_, e) = sweep_orphaned_flows(&mut b, 1 << 40, Duration::from_secs(1), 0);
+    assert!(e.unwrap().is_errno(libc::EINVAL));
+    // :346-350: the clock not past max idle
+    let (r, e) = sweep_orphaned_flows(&mut b, 5, Duration::from_secs(1), 10);
+    assert!(e.is_none() && r.complete && r.usage_known);
+    assert_eq!(r.usage, core_ebpf_config::maintenance::MapUsage { entries: 0, capacity: 64 });
+    // the stale, unreferenced flow goes, with the control's listener port
+    let (r, e) = sweep_orphaned_flows(&mut b, 1 << 40, Duration::from_secs(1), 10);
+    assert!(e.is_none());
+    assert_eq!((r.removed, r.complete, r.usage.entries), (1, true, 0));
+    assert_eq!(b.runtime().expect("open").flows.token.len(), 0);
+    b.close().expect("close");
+    let (r, e) = sweep_orphaned_flows(&mut b, 1 << 40, Duration::from_secs(1), 10);
+    assert_eq!(r.failure, crate::shared_network::sweep_failure::CLOSED);
+    assert!(e.unwrap().is_errno(libc::EBADF));
+}
+
+/// JB3 — sing-ebpf shared_network_backend.go:484-494; shared_network_flow_release.go:241-269
+#[test]
+fn jb3_known_usage_release_delay_and_wake() {
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40005);
+    let (b, _) = backend(flows);
+    let shared = std::sync::Mutex::new(b);
+    assert!(SharedFlowBackend::next_flow_release_delay(&shared).is_none());
+    let (_, _, flow) = shared.lookup_flow(6, client, token).expect("lookup");
+    assert_eq!(shared.known_flow_usage(), core_ebpf_config::maintenance::MapUsage { entries: 1, capacity: 64 });
+    let wake = shared.flow_wake().expect("the backend's wake");
+    assert!(wake.wait(std::time::Duration::ZERO), "the usage step woke");
+    shared.release_flow(&flow);
+    let delay = shared.next_flow_release_delay().expect("queued");
+    assert!(delay <= crate::shared_network::FLOW_RELEASE_GRACE);
+    assert!(wake.wait(std::time::Duration::ZERO), "the first queued release woke");
+}
+
+/// JB4 — sing-ebpf shared_network_flow.go:521-566: a runtime without `shared_stats` and a closed
+/// backend are EBADF (the per-CPU read itself needs bpf(2))
+#[test]
+fn jb4_token_reservation_failures_without_the_map() {
+    use crate::shared_flow_janitor::token_reservation_failures;
+    let (mut b, _) = backend(Flows::default());
+    assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
+    b.close().expect("close");
+    assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
+}
