@@ -3661,3 +3661,37 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 本机 @b31815a（用户 04:26 新规则前已跑完，仅参考）：fmt --check OK、tc 978/0/46、config 315/0、workspace build+test 全过（确认）。
 - 预跑 run 53031026082（wip/ci/r23-batch41-3 @b31815a，jobs=all）七作业全 success；ext 零 Rust warning；build cgi 68/14 = 登记 14 项（VERDICT OK）（确认）。试跑 #2 run 53029206744 @3a3ede1（ext,core-ebpf,privileged-tc）三绿（确认）。
 - **批 41 已推入**：integrate/ebpf 42d3fa7 → b31815a（快进，只推一次）；PR run 53034498534 自动起；PR #36 正文加批 41 节。下一节 §191。
+
+## §191 第二十四轮：批 42 整批审查（编码2 cgroup UDP b3f87ba..2d5687c；release.yml 全覆盖 8d9d90a/da24de0）（机动-r24，非作者线，约 05:30 CST）
+审查人为机动线，非编码2（作者线）（确认）。release.yml/xtask/tools 改动为机动线自己的 CI 基础设施，非移植代码，本节只记事实，独立复核留给下一节审查人（确认）。
+
+### 合并结构
+- batch42 = integrate/ebpf b31815a → 8d9d90a（ci：release.yml 全覆盖）→ d76d55f（merge wip/feat/r19-cgroup-backend 2d5687c，无冲突；编码2 已在 b30aeb6 先合 b31815a）→ da24de0（ci：golden 表、符号哈希归一、覆盖脚本修）（确认）。
+- 编码2 非合并提交 6 个：b3f87ba CU1–CU10（udp-nat cgroup_packet）、831a113 RC1–RC8（tc cgroup_udp_reclaim）、eb1e4cb G1–G7/E5（ext cgroup_udp_packet、executor 接线、删 UDP 拒绝）、6173f64（重复 RR 用例转 B5）、bb74a82 CE0–CE6（特权端到端）、2d5687c N12–N13（GET /ebpf 合并两路 UDP 统计）。b31815a..2d5687c 共 23 文件 +3314/−56（确认）。
+- 零 Go、无本机路径、fmt --check 通过（确认）。删除的 #[test] 只有 `e2_udp_refused_before_listeners`，已在 MIGRATION.md 登记退役、去向 e5（确认）。Cargo.lock 只多 tc → core-ebpf-udp-nat（dev-dependency，供 CE 用例）（确认）。listener.rs 删的 `owned.start.redirect = Some(prefixes)` 与同函数 :213 `owned.start.redirect = owned.redirect` 重复，删后行为不变（确认）。
+
+### 重点一：cgroup 自有 client table / NAT 与 TC 并存
+- 上游 sing-box e04d310：`dataPlanes.local` 只有一个值（inbound.go:199-207 localSocketAssignEnabled / localCgroupEnabled），所以**本地 cgroup 与本地 TC 互斥**（确认读 inbound.go、lifecycle_start.go:96-140）。编码2 的决定「本地 cgroup 与本地 TC 不同时跑」成立（确认）。
+- 但 `dataPlanes.shared == socket_assign`（shared TC）可以与 local cgroup 同时开；上游 shared socket-assign 走 inbound 的同一个 `i.udpNat` / `i.udpClientTable`（只有 shared rewrite 有自己的 NAT，shared_rewrite.go:64）（确认）。本移植在 local=cgroup + shared=socket_assign 时会有两个 NAT、两张表（ext executor.rs start_cgroup_data_plane 与 start_tc_udp_loops 各建一个）（确认读代码）。模块文档里「the shared TC path keeps its own」与上游不符（推断：作者指 shared rewrite）。
+- 影响（推断，非阻塞）：① 会话互不重叠（key 带 scope：LocalCgroup / SharedTc），转发正确性不受影响；② 两个服务各有自己的容量 / 队列上限，合计上限是上游的两倍；③ `TcUdpResets::release_socket` 对两个 NAT 都调用，`socket_release_events`、未匹配时的 pending release 各记一次，GET /ebpf 求和后该组计数翻倍（上游 udp_nat.go:496-515 只记一次）。NetProxy 是否会同时开 local cgroup + shared socket_assign 未确认。
+- 建议（登记，编码2 后续）：要么让 cgroup 与 TC 共用一个 NAT / 表（按 scope 分派 prepare），要么在 release_socket 里只把 cookie 交给持有该会话的 NAT 并修正文档；加 local=cgroup+shared=socket_assign 组合的单测。
+- 生命周期（推断）：cgroup NAT 与 TC NAT 同样只由读循环强持有、诊断与 reset 弱引用；`TcUdpStats` 对 cgroup 表是强引用，监听器关闭后表计数仍可读——与 TC 侧现状一致，不新增风险。
+
+### 重点二：GET /ebpf UDP 统计未含 cgroup
+- 已由 2d5687c（N12–N13）补上：`TcUdpStats::set_cgroup` 在 cgroup UDP 起动时登记，`read()` 把两张表的 count 相加、两个 NAT 的 diagnostics 用 `add` 合并（对 diagnostics_model.go:68-92 addUDPNATDiagnostics），reply_sockets 仍只取 TC 池（cgroup 回包走 cgroup 监听器，cgroup_packet_writer.go:49-58）（确认读代码与用例 n12_n13_udp_stats_add_the_cgroup_path）。
+- 剩余偏差（推断）：同重点一 ③，两 NAT 并存时 queue_byte_capacity 等容量字段与 release 计数是两份之和；单 NAT 的上游只有一份。只在 local cgroup + shared socket_assign 组合出现。
+
+### 其余
+- CU1–CU10（udp-nat/src/cgroup_packet.rs）：行为表逐条对 inbound_connection.go:125-173、cgroup_packet_writer.go:24-91、tc_connection.go:347-379，11 个单测注上游行号（确认 grep）。takeOwnership 分支不走（无主监听器批读）登记为推断决定（确认）。
+- RC1–RC8（tc/src/cgroup_udp_reclaim.rs，对 sing-ebpf 57b271b cgroup_udp_reclaim.go / socket_diag.go）：12 个单测；sock_diag 解析的错误码（EBADMSG / ENOBUFS / EINTR）与 cookie 偏移 44 有用例（确认读测试名与行为表，未逐行对 Go）。
+- CE0–CE6（tc/src/cgroup_udp_e2e_tests.rs）：特权用例 `#[ignore]`，在 privileged-tc job 与本批起 core-ebpf job 的 workspace 特权步都会跑（确认 release.yml）。只用 fixtures 的 cgroup / cgroup_storage，关 coarse 变体（推断，已在文件里登记）。
+- ext cgroup_udp_packet.rs：G1、G6 有单测，G3 由 cgroup_dataplane_tests e5 覆盖；**G2（new_packet 丢非 redirect 地址）、G4（prepare/写端 close）、G5（会话送核心）在 ext 层无单测**，规则逻辑在 udp-nat 已测、kernel 路径在 CE 覆盖（确认）。按「每函数至少一条单测」登记为编码2 待补（非阻塞，推断）。
+
+### release.yml 全覆盖（机动线自审，事实记录）
+- core-ebpf job：一次 `cargo test --workspace --no-fail-fast`（单线程）+ 一次特权 `--workspace --lib --bins --tests -- --ignored`；`tools/cargo-test-coverage.sh` 用 cargo metadata 比对成员与两份日志的 Running 行（含新 build-dir 布局 build/<pkg>/<hash>/out/），缺一个即失败；旧流程从未测 common、runtime-core、tools（确认 run 53036647394 日志与旧 release.yml）。
+- `tools/bpf-objects-check.sh`：core-ebpf job 对 21 个 ebpf-progs 对象 + build.rs 嵌入对象 + fixtures，core job 对核心嵌入的 13 个对象：无构建机路径、无 r11、`xtask stackcheck --functions`、md5 两两不同、fixtures 代码一致（Rust 符号 crate 哈希归一）、`tools/bpf-golden.sha256`。run 53036647394：路径 / r11 / 逐函数栈检查 / md5 全过；fixtures 4/5 一致，tc.o 只差符号 crate 哈希（确认）；golden 表首轮为空（预期）。
+- BPF_NIGHTLY 固定 nightly-2026-12-29（与 fixtures 同一 rustc 543beefeb）；核心 job（x86 主机）与 core-ebpf job（arm）同名对象中 C 命名的 10 个哈希完全一致，Rust 命名的 3 个只差符号哈希（确认 run 53036647394 两份表；归一后一致待 run 53038561263 确认）。
+- stackcheck 新增 helper 57（bpf_getsockopt 写 optval），否则 selfbypass golden 的 cgroup_mark_probe 被误报（确认 run 53036647394）。
+
+### 结论
+- **批 42 通过**（重点一的双 NAT 偏差与 ext G2/G4/G5 单测缺口登记为编码2 后续，非阻塞；推断）。合入前提：预跑 jobs=all VERDICT OK（结果补在下方）。
