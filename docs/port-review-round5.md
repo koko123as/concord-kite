@@ -1556,7 +1556,7 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
      **根因（代码确认，运行未复现）**：delivery_hook_prod.rs `sockaddr_ll()` 写 `a.sll_protocol = PEER_PROBE_PROTOCOL.to_be()`，注释称「unix.SockaddrLinklayer.Protocol goes through htons」——不对。
      sing-ebpf 57b271b 锁定 golang.org/x/sys v0.50.0，unix/syscall_linux.go:450-461 `sa.raw.Protocol = sa.Protocol`，**不做 htons**；tc_redirect_peer_probe.go:66 的 `protocol = NativeEndian.Uint16({0x88,0xb5})` 本身已是网络序的内存布局。
      Rust 多一次 `to_be()` 后 bind/sendto 的协议在内存里是 b5 88（0xb588），AF_PACKET 套接字按 0xb588 过滤，帧的 EtherType 是 0x88b5（frame[12..14] 用 to_ne_bytes 正确；BPF 程序 asm/src/probes.rs:59-73 的比较值也正确），
-     所以经 bpf_redirect_peer 回到 peer 的帧收不到。**必改**：`a.sll_protocol = PEER_PROBE_PROTOCOL;`（不转序），删掉错误注释，并加一条纯单测断言 `sockaddr_ll(i).sll_protocol.to_ne_bytes() == [0x88, 0xb5]`（注 x/sys unix/syscall_linux.go:455、tc_redirect_peer_probe.go:66,101）。
+     所以经 bpf_redirect_peer 回到 peer 的帧收不到。**必改**：`a.sll_protocol = PEER_PROBE_PROTOCOL;`（不转序），删掉错误注释，并加一条纯单测断言 `sockaddr_ll(i).sll_protocol.to_ne_bytes() == [0x88, 0xb5]`（注 x/sys unix/syscall_linux.go:455、tc_redirect_peer_probe.go:66,102）。
   2. `delivery_handles_prod::tests::r2_failed_candidates_leave_nothing`：错误文本是「TC eBPF program is unavailable」，断言 `contains("netkit")` 失败（delivery_handles_prod_tests.rs:80）。
      判断（推断，依据确认的上游代码）：这是**用例对环境的假设错误**，不是移植偏差。tc_isolated_delivery.go:60-82 `selectTCDeliveryLink` 用 `E.Errors(preferredErr, fallbackErr)`，sing exceptions/multi.go:23-33 按 `Error()` 文本去重、只剩一条时原样返回；
      在能建 netkit 的内核上 netkit 与 veth 两个候选都在挂 filter 时以同一文本失败，合并后只剩「TC eBPF program is unavailable」；只在不能建 netkit 的内核（本沙箱）里 netkit 错误才带 "netkit"。
@@ -1566,3 +1566,19 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   74853c1 本身可与批 18 或 b2h 同批合入（在 integrate 上为 notice 空跑，无害）。
 
 结论：**74853c1 通过**（建议①非阻塞）。**§90 ① 不通过 @b617033（run 52934222524）**：必改 = hp7 的 `sll_protocol` 去掉 `to_be()` 并加单测；r2 去掉环境相关的 `contains("netkit")` 断言；修后重跑特权作业记 run id，再审增量。
+
+## 95. R2 test/goref-dk-pre@f4ecffb（§92 前置 ①③ 补丁）与 merge 89409d0 — 通过 @f4ecffb（review）
+
+- 89409d0（确认）：`merge:` 前缀，父 5c7c0d7 + 3a57509；`git merge-tree --write-tree 5c7c0d7 3a57509` 的树 = 89409d0 的树（4ebc07d），无手工冲突解决。
+  相对 integrate/ebpf@08308ad 只多出 9587d57、3a57509、5c7c0d7、89409d0、f4ecffb（`git log f4ecffb ^integrate/ebpf`），即 I1 合本分支会同时带入 B-U8 + B-DK16（均已审：§91、§93）。
+- f4ecffb ①（确认）：goref_dk.rs:155 `hex(n.as_bytes())` → `hex(&n)`（`Vec<u8>` 解引用为 `&[u8]`），tests/ 下无其它 `tc_udev_added_interface` 调用。
+- f4ecffb ③（确认）：goref_dk2 模块头写明 udev_settle_matches_go 改宿主 /run/udev/control、向 PID 1 netns 组播伪 libudev 消息、只在一次性机器跑；`CK_DK2_HOST_UDEV=1` 才执行，否则 eprintln 原因后早退（在 `setup()` 之后判断，
+  `CK_GOREF_REQUIRED=1` 下也只跳过该用例，模块头已说明）；用例未删、未 `#[ignore]`。DK16 段改为「B-DK16 后两边文本相等」。
+- §92 ②（确认）：本节在 f4ecffb 上用 verify 重建的驱动（/workspace/work 下 ck-goref-review/bin/goref-delivery.test，08:48 构建）以 root + `KITE_EBPF_PRIV=1 CK_GOREF_REQUIRED=1` 跑 goref_dk2：
+  namespace_matches_go（16 轮）与 new_namespace_error_matches_go 均 ok，udev_settle_matches_go 打印 skipped（未设 CK_DK2_HOST_UDEV）——DK16 0 差异，独立确认。
+  goref_dk（DK6–DK13）未能复跑：该驱动的 `CKDIFF=delivery` 读到 `udev …` 直接 PASS 退出（推断 V1 重建时 dk 驱动尚未编入），属仓库外驱动问题，不影响本提交结论；交 verify V1/V2 复跑。
+- 复跑（确认，CARGO_TARGET_DIR=/tmp/ck-target-r，-j1）：`cargo +stable fmt --all --check` 0；`cargo +stable test -p core-ebpf-tc --test goref_dk --test goref_dk2` 编译通过，无驱动时 2 + 3 用例 skip-ok。零 Go（ls-tree 0）、身份/Conventional 正确。
+- 非阻塞：goref_dk.rs:27-31 模块头仍写「Open difference (DK13) … fails until the parser keeps the bytes」，B-U8 后已过时，建议照 goref_dk2 的写法改成「found … B-U8 keeps the bytes」（可在 I1 后的小提交里做）。
+- 给 integrate（确认）：f4ecffb 与 integrate@08308ad 在 native/concordd/tests/MIGRATION.md 末尾冲突（两边各追加），解法 = 保留两边：N-P4/N-P3b 行留在原表，B-DK16 节放其后（与 wip/ci/b2h-privileged-tc@b617033 一致）；合后需重跑 tc 测试编译。
+
+结论：**89409d0、f4ecffb 通过 @f4ecffb**；§92 前置 ①②③ 均已满足，test/goref-dk-pre@f4ecffb 可作为 I1 批 18 的合入对象（同时带入 wip/fix/b1b-u8@3a57509）。
