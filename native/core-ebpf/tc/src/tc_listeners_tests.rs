@@ -276,3 +276,95 @@ fn l6_l7_prod_listener_binds_and_reports_its_port() {
     assert_eq!(set.udp4.as_ref().unwrap().local_port().unwrap(), set.selected_port());
     set.close().unwrap();
 }
+
+// L9a: listener.go:194-215 `closeWithCleanup` — per listener the cleanup runs before its close, in
+// slot order tcp4, tcp6, udp4, udp6; cleanup and close errors are all joined and none stops the
+// rest; slots cleared, port 0 (closeListeners, inbound_connection.go:26-31).
+#[test]
+fn l9a_close_with_cleanup_runs_before_each_close_and_joins() {
+    let log: Log = Rc::default();
+    let mut set = InternalListenerSet::default();
+    let mut new = factory(&log, 9);
+    let mut new = |n, v6, p| {
+        let mut l = new(n, v6, p)?;
+        l.close_err = (l.name == "udp4").then_some("c");
+        Ok(l)
+    };
+    set.start(ALL, &mut new, None).unwrap();
+    log.borrow_mut().clear();
+    let log2 = log.clone();
+    let mut cleanup = |l: &Fake| {
+        log2.borrow_mut().push(format!("cleanup {}", l.name));
+        if l.name == "tcp6" {
+            Err(TcError::kernel("u"))
+        } else {
+            Ok(())
+        }
+    };
+    let e = set.close_with_cleanup(Some(&mut cleanup)).unwrap_err();
+    assert_eq!(e.message, "(u | c)");
+    assert!(set.is_closed());
+    assert_eq!(set.selected_port(), 0);
+    assert_eq!(
+        *log.borrow(),
+        [
+            "cleanup tcp4",
+            "close tcp4",
+            "cleanup tcp6",
+            "close tcp6",
+            "cleanup udp4",
+            "close udp4",
+            "cleanup udp6",
+            "close udp6"
+        ]
+    );
+    // an empty set runs no cleanup
+    let mut never = |_: &Fake| -> Result<(), TcError> { panic!("no listener") };
+    set.close_with_cleanup(Some(&mut never)).unwrap();
+}
+
+struct Unregistry {
+    needs_unregister: bool,
+    cookie_fails: bool,
+    log: Mutex<Vec<String>>,
+}
+
+impl SocketRegistry for Unregistry {
+    fn needs_userspace_registration(&self) -> bool {
+        true
+    }
+    fn needs_userspace_unregister(&self) -> bool {
+        self.needs_unregister
+    }
+    fn register_socket(&self, _socket: RawSock) -> std::io::Result<SocketRegistration> {
+        unreachable!()
+    }
+    fn socket_cookie(&self, socket: RawSock) -> std::io::Result<u64> {
+        self.log.lock().unwrap().push(format!("cookie {socket}"));
+        if self.cookie_fails {
+            return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+        }
+        Ok(socket as u64 + 100)
+    }
+    fn unregister_cookie(&self, cookie: u64) -> std::io::Result<()> {
+        self.log.lock().unwrap().push(format!("unregister {cookie}"));
+        Ok(())
+    }
+}
+
+// L9b: inbound_connection.go:33-59 `unregisterListenerSockets` — nothing without a userspace
+// unregister (34-36); otherwise SocketCookie then UnregisterSocket{Cookie} (44-49); a cookie error
+// is returned and nothing is unregistered (45-47).
+#[test]
+fn l9b_unregister_listener_socket() {
+    let r = Unregistry { needs_unregister: false, cookie_fails: false, log: Mutex::default() };
+    unregister_listener_socket(&r, 7).unwrap();
+    assert!(r.log.lock().unwrap().is_empty());
+    let r = Unregistry { needs_unregister: true, cookie_fails: false, log: Mutex::default() };
+    unregister_listener_socket(&r, 7).unwrap();
+    assert_eq!(*r.log.lock().unwrap(), ["cookie 7", "unregister 107"]);
+    let r = Unregistry { needs_unregister: true, cookie_fails: true, log: Mutex::default() };
+    let e = unregister_listener_socket(&r, 7).unwrap_err();
+    assert_eq!(e.message, "bad file descriptor");
+    assert_eq!(*r.log.lock().unwrap(), ["cookie 7"]);
+}

@@ -86,6 +86,10 @@ pub struct ListenerPlan {
 /// A started listener's registration (`registerListenerSocket`), `None` for none.
 pub type Register<'a, L> = Option<&'a mut dyn FnMut(&L) -> Result<(), TcError>>;
 
+/// What [`InternalListenerSet::close_with_cleanup`] runs on each listener before closing it
+/// (`unregisterListenerSockets`), `None` for none.
+pub type Cleanup<'a, L> = Option<&'a mut dyn FnMut(&L) -> Result<(), TcError>>;
+
 impl<L: InternalListener> InternalListenerSet<L> {
     /// `isClosedLocked`
     pub fn is_closed(&self) -> bool {
@@ -158,12 +162,22 @@ impl<L: InternalListener> InternalListenerSet<L> {
         }
     }
 
-    /// L9: listener.go:194-215 `closeWithCleanup(nil)`.
+    /// L9: listener.go:190-192 `close` = `closeWithCleanup(nil)`.
     pub fn close(&mut self) -> Result<(), TcError> {
+        self.close_with_cleanup(None)
+    }
+
+    /// L9/L9a: listener.go:194-215 `closeWithCleanup`: every slot cleared and the port reset first,
+    /// then for each listener (tcp4, tcp6, udp4, udp6) the cleanup before its close; every error
+    /// joined, none stops the rest.
+    pub fn close_with_cleanup(&mut self, mut cleanup: Cleanup<'_, L>) -> Result<(), TcError> {
         let listeners = [self.tcp4.take(), self.tcp6.take(), self.udp4.take(), self.udp6.take()];
         self.port = 0;
         let mut errors = Vec::new();
         for mut current in listeners.into_iter().flatten() {
+            if let Some(cleanup) = cleanup.as_mut() {
+                errors.push(cleanup(&current).err());
+            }
             errors.push(current.close().err());
         }
         join(errors).map_or(Ok(()), Err)
@@ -212,6 +226,17 @@ pub fn register_listener_socket(registry: &dyn SocketRegistry, fds: &[i32]) -> R
         errors.push(registry.unregister_cookie(cookie).err().map(io_error));
     }
     Err(join(errors).expect("the error is present"))
+}
+
+/// L9b: inbound_connection.go:33-59 `unregisterListenerSockets` for one listener's socket: nothing
+/// unless the self-bypass needs a userspace unregister; otherwise the socket's cookie, then
+/// `UnregisterSocket` of that cookie; a cookie error is returned (nothing unregistered).
+pub fn unregister_listener_socket(registry: &dyn SocketRegistry, fd: i32) -> Result<(), TcError> {
+    if !registry.needs_userspace_unregister() {
+        return Ok(());
+    }
+    let cookie = registry.socket_cookie(fd as RawSock).map_err(io_error)?;
+    registry.unregister_cookie(cookie).map_err(io_error)
 }
 
 /// L6: listener.go:41-50: TCP on the unspecified address, UDP on loopback (the namespace is
