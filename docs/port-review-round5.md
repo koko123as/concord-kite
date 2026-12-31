@@ -3013,3 +3013,25 @@ interfaces.rs 删除 sync_prepared_shared_rewrite_policy_version 钩子（树内
 CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全 success；core-ebpf 中 rr1–rr9、rs1–rs11 全 ok；privileged-tc 27+8 passed 0 ignored；ext 13 passed；build daemon 131/0、cgi 68/14 且失败集合同基线。49c87f3 的 52977446184 fmt 失败已由 f9ccda7 修复。
 
 **结论：B5 f9ccda7 通过。** 仍为 trait + 假实现、未接线（RouteSetOps 系统实现、ReconcileInterfaceRoutes、ReclaimRedirectRoutes、setupLocalRoutes 接入待 B2），单独入批无运行时影响（推断），可与 B2 一起入批更有意义。
+
+## §165 第十九轮：B6 run 52977885842、diag-tc-status run 52975913449 结论；审 cgi 方案 A 说明提交 7d06265；批 34 试合一瞥（review-r19，约 22:55 CST）
+
+### 1. CI 结论（确认，读作业日志）
+| 分支@SHA | run | 七作业 | core-ebpf-privileged-tc | core-ebpf-ext | build daemon / cgi |
+|---|---|---|---|---|---|
+| wip/feat/r18-b6-shared-abi @5b332ca | 52977885842（wip/ci/r18-b6-shared-4） | 全 success | 27+8 passed, 0 ignored | 13 passed | 131/0；68/14，失败集合同基线 |
+| wip/feat/r18-diag-tc-status @6edea93 | 52975913449（wip/ci/r18-diag-tc-status） | 全 success | 27+8 passed, 0 ignored | 35 passed | 131/0；68/14，失败集合同基线 |
+| wip/feat/r18-b1d @6642f24 | 52977860131 | 全 success | 28+8 | 23 passed | 131/0；68/14 同基线 |
+| wip/feat/r18-b1d @0ead841 | 52978871353 | 全 success | 28+8 | 24 passed | 131/0；68/14 同基线 |
+| wip/feat/r18-b5-redirect-route @f9ccda7 | 52978675992 | 全 success | 27+8 | 13 passed | 131/0；68/14 同基线 |
+- 「失败集合同基线」：五个 run 的 cgi 失败行逐项与 7d06265 MIGRATION.md 登记的 14 项一致（含两条 `settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`）。按用户 22:24 定案，五个分支 cgi 步均达标。
+- B6 5b332ca：代码 §159/§162 已全部通过，本 run 全绿 → **B6 可入批 34**（K2/K3/K10 数据面、K5 ext 计数仍是登记缺口，不阻塞）。
+- diag-tc-status 6edea93：§157 已通过，本 run 全绿，已在批 33 合入（710fde5），批 33 预跑 52982219552 读时在跑。
+
+### 2. cgi 方案 A 说明提交 7d06265（wip/integrate/batch33，确认读码）
+- 只改 release.yml（Integration tests 步 cgi 行上方注释两行）与 native/concordd/tests/MIGRATION.md（末尾新节「API_SERVER=cgi 对比步的已知漂移」），不改测试、不加 pipefail，命令行本身未动：符合用户方案 A。
+- 14 项名单与五个 run 的实际失败行逐项相同（确认）；说明了冻结参照位置（tests/api.rs:5、:346）、grep 不断步是设计、验收口径（失败集合同 14 项 + daemon 全绿）。
+- 小瑕疵（非阻塞）：release.yml 注释引用节名「cgi 对比步的已知漂移」，MIGRATION.md 实际标题为「API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）」，可检索到但不完全同名。**通过。**
+
+### 3. 批 34 试合 1c28003（推断，未本机编译）
+- B1d 与 D6a 的冲突解法：ext `Interfaces` 同时保留 `fakeip_icmp_route`（D6a）与 `udp_resets`（K8），executor.rs 构造处两字段并存、monitor 中 `SystemEnv::new(i, …)` 取自基线、`i.udp_resets.clone()` 置于其后。语义正确；能否编译（借用顺序、测试里的 `Interfaces { .. }` 字面量是否都补了两字段，对照第十八轮 E0063 教训）以 run 52982376770 的 core-ebpf-ext / core 作业为准。
