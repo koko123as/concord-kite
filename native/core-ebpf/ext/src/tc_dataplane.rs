@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use core_ebpf_runtime_core::lifecycle::Resource;
 use core_ebpf_selfbypass::process_tracker::ProcessTracker;
-use core_ebpf_selfbypass::SelfBypass;
+use core_ebpf_selfbypass::{SelfBypass, SocketRegistry};
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::dataplane_prod::{ProdTcDataPlane, TcRuntimeConfig};
 use core_ebpf_tc::delivery_prod::TcNamespace;
@@ -22,7 +22,9 @@ use core_ebpf_tc::prepare_prod::{
     built_in_tc_objects, prepare_tc_backend, prepare_tc_with_self_bypass, probe_netns_cookie, probe_redirect_peer,
     PrepareEnv, SelfBypassTc,
 };
-use core_ebpf_tc::tc_listeners::{register_listener_socket, InternalListener, InternalListenerSet, ProdListener};
+use core_ebpf_tc::tc_listeners::{
+    register_listener_socket, unregister_listener_socket, InternalListener, InternalListenerSet, ProdListener,
+};
 use core_ebpf_tc::tc_start::{
     close_taken_tc_runtime, current_backend, CurrentTcBackend, TcStartConfig, TcStartOps, UnstartedTcRuntime,
 };
@@ -84,10 +86,27 @@ pub fn close_tc_data_plane(i: &mut Interfaces) -> Result<(), TcError> {
 }
 
 /// The TC hooks of `closeResources` (lifecycle_close.go:31-47): the runtime taken and disabled,
-/// the listeners closed, then the runtime closed (kept when still open).
+/// the listeners closed with their self-bypass registrations removed (`closeListeners`,
+/// inbound_connection.go:26-31), then the runtime closed (kept when still open).
 pub struct TcHookResource {
     pub interfaces: SharedInterfaces,
     pub listeners: TcListeners,
+    /// `i.selfBypass` for `unregisterListenerSockets`
+    pub self_bypass: Option<Arc<SelfBypass>>,
+}
+
+/// inbound_connection.go:26-31 `closeListeners` for the TC set:
+/// `tcListeners.closeWithCleanup(unregisterListenerSockets)` (listener.go:194-215,
+/// inbound_connection.go:33-59); without a self-bypass nothing is unregistered.
+pub fn close_tc_listeners<L: InternalListener>(
+    listeners: &mut InternalListenerSet<L>,
+    self_bypass: Option<&dyn SocketRegistry>,
+) -> Result<(), TcError> {
+    let mut unregister = |l: &L| match self_bypass {
+        Some(r) => unregister_listener_socket(r, l.fd()),
+        None => Ok(()),
+    };
+    listeners.close_with_cleanup(Some(&mut unregister))
 }
 
 impl Resource for TcHookResource {
@@ -98,7 +117,8 @@ impl Resource for TcHookResource {
         let mut i = lock(&self.interfaces);
         let mut taken = i.take_tc_data_plane();
         let disable = taken.as_ref().and_then(|p| p.backend()).and_then(|b| b.disable().err());
-        let listeners = lock(&self.listeners).close().err();
+        let registry = self.self_bypass.as_deref().map(|b| b as &dyn SocketRegistry);
+        let listeners = close_tc_listeners(&mut lock(&self.listeners), registry).err();
         let closed = close_taken_tc_runtime(&mut taken).err();
         if let Some(plane) = taken {
             i.set_tc_data_plane(plane);
@@ -229,6 +249,13 @@ impl TcStartOps for ExtTcStart<'_> {
     }
 }
 
+/// D2: lifecycle_start.go:310 `NetworkGeneration: tcNetworkGeneration(i.ensureNetworkGeneration())`:
+/// the start makes an unset (0) generation 1 and keeps it (interface_events.go:81-89), not just the
+/// value passed to the TC config.
+pub fn tc_start_network_generation(generation: &core_ebpf_tc::interfaces::NetworkGeneration) -> u64 {
+    generation.ensure()
+}
+
 /// D8w: the janitor's source, the current backend's flow store (no interface lock).
 pub fn janitor_store_source(
     backend: CurrentTcBackend,
@@ -240,3 +267,7 @@ pub fn janitor_store_source(
 pub fn slot_backend(i: &Interfaces) -> Option<Arc<TcBackend>> {
     current_backend(&i.tc)
 }
+
+#[cfg(test)]
+#[path = "tc_dataplane_tests.rs"]
+mod tests;

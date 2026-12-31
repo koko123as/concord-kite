@@ -473,6 +473,7 @@ impl EbpfExecutor<'_> {
         resources.hooks.push(Box::new(crate::tc_dataplane::TcHookResource {
             interfaces,
             listeners: self.state.tc_listeners.clone(),
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
         }));
     }
 
@@ -518,7 +519,9 @@ impl EbpfExecutor<'_> {
             return Err("eBPF action policy is not compiled".into());
         };
         let interfaces = self.interfaces();
-        let network_generation = interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.generation.current();
+        let network_generation = crate::tc_dataplane::tc_start_network_generation(
+            &interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.generation,
+        );
         let inputs = TcStartInputs {
             listener_port: self.state.tc_listeners.lock().unwrap_or_else(|e| e.into_inner()).selected_port(),
             local_enabled: local,
