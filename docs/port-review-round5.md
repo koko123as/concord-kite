@@ -3728,3 +3728,5 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 43 通过**（接口锁偏离、shared UDP 临时拒绝登记；shared UDP、特权用例为编码1 后续）。合入前提：预跑 run 53040929272（wip/ci/m-r24-4 @486af98，jobs=all）VERDICT OK。
+- CI：预跑 run 53040929272 七作业全绿 VERDICT OK（确认）。
+- **批 43 已推入**：integrate/ebpf abda429 → 486af98（快进，只推一次）（确认）。下一节 §193。
