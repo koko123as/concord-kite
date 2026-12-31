@@ -49,6 +49,7 @@ pub mod backend;
 pub mod bpf_permission;
 pub mod bypass_host;
 pub mod cgroup_attach;
+pub mod cgroup_attach_prod;
 pub mod cgroup_prepare;
 pub mod cgroup_program;
 pub mod config;
