@@ -137,6 +137,7 @@ impl Inner {
             sweep: Some(owned.start.sweep_diagnostics.clone()),
             cgroup_overflow: owned.start.cgroup_udp.overflow.clone(),
             cgroup_stats: owned.start.cgroup_udp.stats.clone(),
+            shared_udp: owned.start.shared_udp_stats.clone(),
         }
     }
 

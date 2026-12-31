@@ -85,6 +85,9 @@
 //!   counters (:334-363; `core_ebpf_config::udp_recovery` UR22).
 //! - N11 with a published cgroup backend, the six admission-failure fields of `udp.nat` from its
 //!   per-CPU stats (`UDPReleaseStat`, :364-374; UR23), set after the NAT sums.
+//! - N14 with a started shared packet-rewrite UDP path, its client table's count is added to
+//!   `udp.session_count` and its NAT's diagnostics to `udp.nat` (diagnostics_snapshot.go:329-333;
+//!   `crate::shared_udp` SU-E7), before the snapshot is built.
 //!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
@@ -569,6 +572,8 @@ pub struct ListenerRuntime {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N11: the published cgroup backend's stat reader (`CgroupUdpState::stats`).
     pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
+    /// N14: the started shared packet-rewrite UDP path (empty until it starts).
+    pub shared_udp: crate::shared_udp::SharedUdpStats,
 }
 
 impl ListenerRuntime {
@@ -603,6 +608,8 @@ impl ListenerRuntime {
         };
         parts.scopes = bypass.map(|b| b.lock().0.clone());
         parts.udp = self.udp.read();
+        // N14: diagnostics_snapshot.go:329-333
+        self.shared_udp.add_to(&mut parts.udp.session_count, &mut parts.udp.nat);
         parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
         // the slot's own lock, taken after the interfaces lock was released
         parts.cgroup_recovery = cgroup_recovery.and_then(|slot| slot.diagnostics());
@@ -824,10 +831,49 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            shared_udp: Default::default(),
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
         assert_eq!((v.udp, v.self_bypass), (UdpStatsView::default(), None));
+    }
+
+    /// N14 — diagnostics_snapshot.go:329-333: the started shared UDP path's table count and NAT
+    /// diagnostics are added to the listener's UDP readings
+    #[test]
+    fn n14_shared_udp_adds_to_the_view() {
+        let shared = crate::shared_udp::SharedUdpStats::default();
+        let nat: Arc<crate::shared_udp::SharedUdpNat> =
+            Arc::new(core_ebpf_udp_nat::service::UdpNatService::new_idle(
+                |_s: core_ebpf_udp_nat::service::NewSession<()>| {},
+                |_: &core_ebpf_config::udp::UdpSessionKey, _, _, _: &()| None,
+                std::time::Duration::from_secs(60),
+            ));
+        let table: Arc<crate::shared_udp::SharedTable> = Arc::default();
+        let key = core_ebpf_config::udp::UdpSessionKey {
+            source: "10.0.0.2:5353".parse().unwrap(),
+            scope: core_ebpf_config::udp::UdpSessionScope::SharedRewrite,
+            socket_cookie: 0,
+            interface_index: 7,
+        };
+        let _state = table.load_or_create(&key);
+        shared.set(&nat, &table);
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+            shared_udp: shared,
+        };
+        let v = r.view();
+        assert_eq!(v.udp.session_count, 1);
+        assert_eq!(v.udp.nat, nat.diagnostics());
+        assert!(v.udp.nat.queue_byte_capacity > 0);
     }
 
     fn nat(write_packets: u64) -> core_ebpf_config::runtime_diagnostics::EbpfUdpNatDiagnostics {
@@ -910,6 +956,7 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            shared_udp: Default::default(),
         };
         assert!(r.view().cgroup_recovery.is_none());
     }
@@ -974,6 +1021,7 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            shared_udp: Default::default(),
         };
         let view = r.view();
         assert_eq!(view.shared_reconcile_failures, 2);

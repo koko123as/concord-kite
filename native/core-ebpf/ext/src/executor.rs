@@ -111,6 +111,8 @@ pub struct StartState {
     pub shared_policy_backend: crate::shared_rewrite_prod::SharedBackendSlot,
     /// `i.sharedDestinationPolicy` (inbound_policy.go:287-292), the rule sets' host writes it.
     pub shared_destination_policy: Arc<Mutex<Vec<core_ebpf_config::policy::CidrDecision>>>,
+    /// B6 SU-E7: the started shared UDP path's table and NAT `GET /ebpf` reads.
+    pub shared_udp_stats: crate::shared_udp::SharedUdpStats,
 }
 
 /// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
@@ -821,6 +823,30 @@ impl EbpfExecutor<'_> {
             warnings: Arc::default(),
             runtime,
         });
+        // SP9 / SU-E3: shared_rewrite.go:64-66, the shared UDP NAT with UDP enabled
+        let udp = if spec.enable_udp {
+            let deps = Arc::new(crate::shared_udp::SharedUdpDeps {
+                handler: self.deps.handler.clone(),
+                inbound: conn.inbound.clone(),
+                backend: crate::shared_udp::udp_backend_source(conn.backend.clone()),
+                listeners: listeners.clone(),
+                table: Arc::default(),
+                packet_info_warning: Default::default(),
+                original_destination_warning: Default::default(),
+                cleanup_warning: Arc::default(),
+                runtime: conn.runtime.clone(),
+            });
+            let timeout = std::time::Duration::from_nanos(spec.udp_timeout.max(1) as u64);
+            let nat = deps.nat(timeout);
+            // SU-E7: GET /ebpf reads this start's shared table and NAT
+            self.state.shared_udp_stats.set(&nat, &deps.table);
+            Some(crate::shared_udp::SharedUdpStart { deps, nat })
+        } else {
+            None
+        };
+        // K3-2: a queued purge purges the shared UDP NAT (held weakly: the hook thread must not
+        // keep a closed shared rewrite's service alive)
+        let purge_nat = udp.as_ref().map(|u| Arc::downgrade(&u.nat));
         let published = self.state.shared_destination_policy.clone();
         let starting: crate::shared_rewrite_prod::StartingPolicy = Arc::new(move || {
             let published = published.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -841,6 +867,7 @@ impl EbpfExecutor<'_> {
             janitor: Arc::default(),
             janitor_warnings: janitor_warnings.clone(),
             published_backend: self.state.shared_policy_backend.clone(),
+            udp,
         };
         let mut shared = SharedRewrite::new(&options, parts);
         // K2-3: shared_rewrite.go:98-113 (the port is read when the factory runs)
@@ -879,8 +906,12 @@ impl EbpfExecutor<'_> {
         };
         let ctx = crate::shared_rewrite::SharedHookContext {
             fields,
-            // no UDP NAT service until shared UDP lands (SP1); never called without one (K3-2)
-            purge_udp: Box::new(|| {}),
+            // K3-2: `udpNat.Purge()` (never called without a UDP NAT service)
+            purge_udp: Box::new(move || {
+                if let Some(nat) = purge_nat.as_ref().and_then(|n| n.upgrade()) {
+                    nat.purge();
+                }
+            }),
             warnings: janitor_warnings,
             log: Box::new(|line| tracing::warn!("{line}")),
         };

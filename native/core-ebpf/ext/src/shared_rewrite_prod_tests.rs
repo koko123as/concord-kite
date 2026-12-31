@@ -238,6 +238,7 @@ fn parts(rt: &tokio::runtime::Runtime, plan: ListenerPlan, ifs: SharedInterfaces
         janitor: Arc::default(),
         janitor_warnings: Arc::default(),
         published_backend: Arc::default(),
+        udp: None,
     }
 }
 
@@ -254,16 +255,33 @@ fn sp1_listener_plan_and_ipv6() {
     );
 }
 
-/// SP1 decision / SP2 — shared_rewrite.go:189-191: UDP over the shared rewrite refuses before any
-/// listener opens, and closing the never-started set is clean. (The started path binds with
-/// IP_TRANSPARENT and needs CAP_NET_ADMIN: left to a privileged case.)
+/// SP2 / SP9 — shared_rewrite.go:185, 189-191: closing the never-started set is clean, and Close
+/// closes the shared UDP NAT when there is one (nothing without). (The refusal of UDP this case
+/// held before shared UDP landed is gone; the started path binds with IP_TRANSPARENT and needs
+/// CAP_NET_ADMIN: left to a privileged case.)
 #[test]
-fn sp1_udp_refused_before_listeners() {
+fn sp2_sp9_close_listeners_and_udp_nat() {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let mut p = parts(&rt, shared_listener_plan(true, true, false), interfaces());
-    assert_eq!(p.start_listeners().unwrap_err().message, SHARED_UDP_NOT_WIRED);
     assert!(p.listeners_closed());
     p.close_listeners().expect("nothing to close");
+    p.close_udp_nat().expect("no NAT");
+    let deps = Arc::new(crate::shared_udp::SharedUdpDeps {
+        handler: Arc::new(NoHandler),
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: crate::shared_udp::udp_backend_source(Arc::new(|| None)),
+        listeners: p.listeners.clone(),
+        table: Arc::default(),
+        packet_info_warning: Default::default(),
+        original_destination_warning: Default::default(),
+        cleanup_warning: Arc::default(),
+        runtime: rt.handle().clone(),
+    });
+    let nat = deps.nat(std::time::Duration::from_secs(60));
+    p.udp = Some(crate::shared_udp::SharedUdpStart { deps, nat: nat.clone() });
+    assert!(!nat.is_closed());
+    p.close_udp_nat().expect("closed");
+    assert!(nat.is_closed());
 }
 
 /// SP5 — shared_rewrite.go:84-85; shared_runtime.go:12-28: the runtime is published into the

@@ -90,8 +90,13 @@ impl SharedFlowMaps for Flows {
     fn lookup_token(&self, key: &SharedListenerKey) -> Result<SharedOriginalValue, KernelError> {
         self.token.get(&tk(key)).copied().ok_or_else(|| KernelError::errno(libc::ENOENT))
     }
-    fn insert_token(&mut self, _: &SharedListenerKey, _: &SharedOriginalValue) -> Result<(), KernelError> {
-        unreachable!()
+    /// `BPF_NOEXIST`
+    fn insert_token(&mut self, key: &SharedListenerKey, value: &SharedOriginalValue) -> Result<(), KernelError> {
+        if self.token.contains_key(&tk(key)) {
+            return Err(KernelError::errno(libc::EEXIST));
+        }
+        self.token.insert(tk(key), *value);
+        Ok(())
     }
     fn delete_token(&mut self, key: &SharedListenerKey) -> Result<(), KernelError> {
         self.token.remove(&tk(key)).map(drop).ok_or_else(|| KernelError::errno(libc::ENOENT))
@@ -102,8 +107,13 @@ impl SharedFlowMaps for Flows {
             .map(|(_, v)| *v)
             .ok_or_else(|| KernelError::errno(libc::ENOENT))
     }
-    fn insert_original(&mut self, _: &OriginalKey, _: &SharedTokenValue) -> Result<(), KernelError> {
-        unreachable!()
+    /// `BPF_NOEXIST`
+    fn insert_original(&mut self, key: &OriginalKey, value: &SharedTokenValue) -> Result<(), KernelError> {
+        if self.original.contains_key(&(key.ifindex, key.client_port)) {
+            return Err(KernelError::errno(libc::EEXIST));
+        }
+        self.original.insert((key.ifindex, key.client_port), (*key, *value));
+        Ok(())
     }
     fn delete_original(&mut self, key: &OriginalKey) -> Result<(), KernelError> {
         self.deleted.push(key.client_port);
@@ -483,4 +493,79 @@ fn jb4_token_reservation_failures_without_the_map() {
     assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
     b.close().expect("close");
     assert!(token_reservation_failures(&mut b).unwrap_err().is_errno(libc::EBADF));
+}
+
+/// BO10 — shared_network_flow.go:59-96; sing-ebpf api.go:588-590: the base / source checks come
+/// before the closed check; an open backend reserves a reply token from the control's IPv4 prefix
+/// (F11) and retains the flow; the same destination again returns the reserved flow (F10); the
+/// listeners' view reaches the same backend; a nil backend (the trait's default) is EBADF.
+#[test]
+fn bo10_reserve_udp_reply_flow() {
+    let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let control = SharedControl {
+        listener_port: 7895,
+        flags: core_ebpf_abi::shared_network::flag::IPV4,
+        token_ipv4_prefix: [198, 19, 0, 0],
+        token_ipv4_prefix_bits: 16,
+        ..Default::default()
+    };
+    let runtime =
+        Runtime { control: Control(writes), tries: Default::default(), targets: NoTargets, flows: Flows::default() };
+    let b = SharedRewriteBackend::for_tests(control, SharedMapCapacity { proxy: 64, bypass: 1 }, runtime);
+    let mut client_addr = [0u8; 16];
+    client_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
+    let mut original_addr = [0u8; 16];
+    original_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
+    let key = OriginalKey {
+        ifindex: 4,
+        family: 2,
+        protocol: 17,
+        client_port: 5353,
+        original_port: 53,
+        client_addr,
+        original_addr,
+    };
+    let mut token = [0u8; 16];
+    token[..4].copy_from_slice(&[198, 18, 0, 1]);
+    let base = FlowHandle::from_original(key, token, 7895, 9);
+    let mut tcp = base;
+    tcp.original_key.protocol = 6;
+    let plane = SharedBackendRef::new(b);
+    let listeners = SharedRewriteBackendOps::flow_backend(&plane).expect("reachable");
+    let reply: std::net::SocketAddr = "8.8.8.8:53".parse().unwrap();
+    // F9 before anything else
+    let e = listeners.reserve_udp_reply_flow(Some(&tcp), reply, &[]).unwrap_err();
+    assert_eq!(e.to_string(), "missing shared-network UDP base flow");
+    let (address, flow) = listeners.reserve_udp_reply_flow(Some(&base), reply, &[2, 0, 0, 0, 0, 7]).expect("reserve");
+    let std::net::IpAddr::V4(v4) = address else { panic!("IPv4 token") };
+    assert_eq!(&v4.octets()[..2], &[198, 19]);
+    assert_eq!((flow.original_key.original_port, flow.listener_port), (53, 7895));
+    assert_eq!(plane.0.lock().unwrap().book.state(&flow).map(|s| s.references), Some(1));
+    assert_eq!(plane.0.lock().unwrap().reply_token_sequence, 1);
+    // F10: the reserved flow again, retained once more
+    let (again, same) = listeners.reserve_udp_reply_flow(Some(&base), reply, &[]).expect("again");
+    assert_eq!((again, same), (address, flow));
+    assert_eq!(plane.0.lock().unwrap().book.state(&flow).map(|s| s.references), Some(2));
+    // closed: the checks first, then EBADF
+    let mut closing = plane.clone();
+    SharedRewriteBackendOps::close(&mut closing).expect("close");
+    let e = listeners.reserve_udp_reply_flow(None, reply, &[]).unwrap_err();
+    assert_eq!(e.to_string(), "missing shared-network UDP base flow");
+    let e = listeners.reserve_udp_reply_flow(Some(&base), "0.0.0.0:53".parse().unwrap(), &[]).unwrap_err();
+    assert_eq!(e.to_string(), "invalid shared-network UDP reply source: 0.0.0.0:53");
+    assert!(listeners.reserve_udp_reply_flow(Some(&base), reply, &[]).unwrap_err().is_errno(libc::EBADF));
+    // the trait's default: a nil backend
+    struct Nil;
+    impl SharedFlowBackend for Nil {
+        fn lookup_flow(
+            &self,
+            _: u8,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> Result<(std::net::SocketAddr, Vec<u8>, FlowHandle), TcError> {
+            unreachable!()
+        }
+        fn release_flow(&self, _: &FlowHandle) {}
+    }
+    assert!(Nil.reserve_udp_reply_flow(Some(&base), reply, &[]).unwrap_err().is_errno(libc::EBADF));
 }

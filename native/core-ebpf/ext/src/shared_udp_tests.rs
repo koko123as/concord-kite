@@ -1,0 +1,230 @@
+//! SU-E1–SU-E7 of [`super`] (sing-box reF1nd @e04d310 `protocol/ebpf/shared_rewrite_connection.go`,
+//! `shared_rewrite.go`, `listener.go`, `diagnostics_snapshot.go`).
+
+use std::net::UdpSocket;
+
+use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
+use core_ebpf_tc::shared_network::OriginalKey;
+use core_ebpf_tc::TcError;
+use core_ebpf_udp_nat::shared_udp_state::SharedOriginal;
+
+use super::*;
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+fn flow(ifindex: u32) -> FlowHandle {
+    FlowHandle {
+        original_key: OriginalKey { ifindex, family: 2, protocol: 17, client_port: 5353, ..Default::default() },
+        token_addr: [0; 16],
+        listener_port: 40000,
+        generation: 3,
+    }
+}
+
+/// A backend answering lookups with `answer`, recording lookups, releases and reservations.
+#[derive(Default)]
+struct Backend {
+    answer: Mutex<Option<Result<(SocketAddr, Vec<u8>, FlowHandle), TcError>>>,
+    lookups: Mutex<Vec<(u8, SocketAddr, SocketAddr)>>,
+    released: Mutex<Vec<FlowHandle>>,
+    reserved: Mutex<Vec<(Option<FlowHandle>, SocketAddr, Vec<u8>)>>,
+}
+
+impl SharedFlowBackend for Backend {
+    fn lookup_flow(
+        &self,
+        protocol: u8,
+        client: SocketAddr,
+        token: SocketAddr,
+    ) -> Result<(SocketAddr, Vec<u8>, FlowHandle), TcError> {
+        self.lookups.lock().unwrap().push((protocol, client, token));
+        self.answer.lock().unwrap().clone().unwrap_or_else(|| Err(TcError::kernel("no flow")))
+    }
+    fn release_flow(&self, flow: &FlowHandle) {
+        self.released.lock().unwrap().push(*flow);
+    }
+    fn reserve_udp_reply_flow(
+        &self,
+        base: Option<&FlowHandle>,
+        destination: SocketAddr,
+        source_mac: &[u8],
+    ) -> Result<(IpAddr, FlowHandle), TcError> {
+        self.reserved.lock().unwrap().push((base.copied(), destination, source_mac.to_vec()));
+        Ok(("198.19.0.9".parse().unwrap(), flow(8)))
+    }
+}
+
+/// SU-E1 — shared_rewrite_connection.go:91, :167, :247; shared_network_abi.go:129-134
+#[test]
+fn sue1_backend_calls_as_udp() {
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), vec![2, 0, 0, 0, 0, 1], flow(7))));
+    let source: FlowBackendSource = {
+        let b = b.clone();
+        Arc::new(move || Some(b.clone() as Arc<dyn SharedFlowBackend>))
+    };
+    let udp = udp_backend_source(source)().expect("backend");
+    let found = udp.lookup_flow(addr("10.0.0.2:5353"), addr("198.18.0.1:40000")).expect("found");
+    assert_eq!((found.destination, found.interface_index, found.flow), (addr("1.1.1.1:53"), 7, flow(7)));
+    assert_eq!(found.source_mac, vec![2, 0, 0, 0, 0, 1]);
+    assert_eq!(*b.lookups.lock().unwrap(), vec![(17, addr("10.0.0.2:5353"), addr("198.18.0.1:40000"))]);
+    *b.answer.lock().unwrap() = Some(Err(TcError::kernel("lookup shared-network original destination: gone")));
+    assert_eq!(
+        udp.lookup_flow(addr("10.0.0.2:5353"), addr("198.18.0.1:40000")).err(),
+        Some("lookup shared-network original destination: gone".to_string())
+    );
+    udp.release_flow(&flow(7)).expect("never fails");
+    assert_eq!(*b.released.lock().unwrap(), vec![flow(7)]);
+    let (token, reply) = udp.reserve_udp_reply_flow(Some(&flow(7)), addr("8.8.8.8:53"), &[1]).expect("reserved");
+    assert_eq!((token, reply), ("198.19.0.9".parse().unwrap(), flow(8)));
+    assert_eq!(*b.reserved.lock().unwrap(), vec![(Some(flow(7)), addr("8.8.8.8:53"), vec![1])]);
+    // no backend
+    let none: FlowBackendSource = Arc::new(|| None);
+    assert!(udp_backend_source(none)().is_none());
+}
+
+/// One `IP_PKTINFO` control message whose `ipi_addr` is `token` (as `recvmsg` gives it).
+fn pktinfo(token: [u8; 4]) -> Vec<u8> {
+    let word = std::mem::size_of::<usize>();
+    let align = |n: usize| n.div_ceil(word) * word;
+    let header = align(word + 8);
+    let len = header + 12;
+    let mut out = vec![0u8; align(len)];
+    out[..word].copy_from_slice(&len.to_ne_bytes());
+    out[word..word + 4].copy_from_slice(&libc::IPPROTO_IP.to_ne_bytes());
+    out[word + 4..word + 8].copy_from_slice(&libc::IP_PKTINFO.to_ne_bytes());
+    out[header + 8..header + 12].copy_from_slice(&token);
+    out
+}
+
+struct NoHandler;
+
+impl FlowHandler for NoHandler {
+    fn handle_tcp(&self, _: concord_common::meta::FlowMeta, _: concord_common::BoxStream) {}
+    fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+}
+
+fn deps(rt: &tokio::runtime::Runtime, b: &Arc<Backend>, with_backend: bool) -> Arc<SharedUdpDeps> {
+    let source: FlowBackendSource = if with_backend {
+        let b = b.clone();
+        Arc::new(move || Some(b.clone() as Arc<dyn SharedFlowBackend>))
+    } else {
+        Arc::new(|| None)
+    };
+    Arc::new(SharedUdpDeps {
+        handler: Arc::new(NoHandler),
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: udp_backend_source(source),
+        listeners: SharedListeners::default(),
+        table: Arc::default(),
+        packet_info_warning: WarningLimiter::default(),
+        original_destination_warning: WarningLimiter::default(),
+        cleanup_warning: Arc::default(),
+        runtime: rt.handle().clone(),
+    })
+}
+
+/// SU-E2 — shared_rewrite_connection.go:74-83, :114: no backend drops quietly (no lookup); an
+/// unreadable control message drops; a bound datagram gives the session key and the original
+/// destination (the lookup at the selected port of the token)
+#[test]
+fn sue2_datagram_binding() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), Vec::new(), flow(7))));
+    let quiet = deps(&rt, &b, false);
+    assert!(quiet.bind_packet(&pktinfo([198, 18, 0, 1]), addr("10.0.0.2:5353")).is_none());
+    assert!(b.lookups.lock().unwrap().is_empty());
+    let d = deps(&rt, &b, true);
+    assert!(d.bind_packet(&[1, 2, 3], addr("10.0.0.2:5353")).is_none());
+    assert!(b.lookups.lock().unwrap().is_empty());
+    let (key, destination) = d.bind_packet(&pktinfo([198, 18, 0, 1]), addr("10.0.0.2:5353")).expect("bound");
+    assert_eq!(destination, addr("1.1.1.1:53"));
+    assert_eq!(key.interface_index, 7);
+    assert_eq!(key.scope, core_ebpf_config::udp::UdpSessionScope::SharedRewrite);
+    // the listeners never started: selected port 0
+    assert_eq!(*b.lookups.lock().unwrap(), vec![(17, addr("10.0.0.2:5353"), addr("198.18.0.1:0"))]);
+    assert!(d.table.load(&key).is_some());
+}
+
+/// SU-E3 — shared_rewrite.go:64-66; shared_rewrite_connection.go:139-151: a session claims its own
+/// generation; its close deletes it and releases its flows
+#[test]
+fn sue3_prepare_and_close() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    let d = deps(&rt, &b, true);
+    let key = UdpSessionKey {
+        source: addr("10.0.0.2:5353"),
+        scope: core_ebpf_config::udp::UdpSessionScope::SharedRewrite,
+        socket_cookie: 0,
+        interface_index: 7,
+    };
+    d.table.set_shared_binding(
+        &key,
+        SharedOriginal { destination: Some(addr("1.1.1.1:53")), ..Default::default() },
+        "198.18.0.1".parse().unwrap(),
+        Some(flow(7)),
+    );
+    let prepared = d.prepare(&key).expect("prepared");
+    let state = d.table.load(&key).expect("session");
+    assert!(state.is_nat_owned());
+    (prepared.on_close.expect("close handler"))(None);
+    assert_eq!(d.table.count(), 0);
+    assert_eq!(*b.released.lock().unwrap(), vec![flow(7)]);
+    // the service builds and closes
+    let nat = d.nat(std::time::Duration::from_secs(60));
+    assert!(!nat.is_closed());
+    nat.close();
+    assert!(nat.is_closed());
+}
+
+/// SU-E6 — listener.go:339-351: `sendmsg` to the client (no control message on loopback); no
+/// started listener of the token's family is `None`
+#[test]
+fn sue6_send() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    send_msg(sender.as_raw_fd(), b"reply", &[], receiver.local_addr().unwrap()).expect("sent");
+    let mut buf = [0u8; 16];
+    receiver.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let (n, from) = receiver.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&b"reply"[..], sender.local_addr().unwrap()));
+    let send = ListenerSend(SharedListeners::default());
+    assert!(send.send_msg(b"x", &[], addr("127.0.0.1:9"), "198.18.0.1".parse().unwrap()).is_none());
+    assert!(send.send_msg(b"x", &[], addr("[::1]:9"), "fd00::1".parse().unwrap()).is_none());
+}
+
+/// SU-E7 — diagnostics_snapshot.go:329-333; diagnostics_model.go:68-92
+#[test]
+fn sue7_stats_add_the_shared_path() {
+    let stats = SharedUdpStats::default();
+    let (mut count, mut nat) = (2i64, EbpfUdpNatDiagnostics::default());
+    stats.add_to(&mut count, &mut nat);
+    assert_eq!((count, nat.clone()), (2, EbpfUdpNatDiagnostics::default()));
+    let service: Arc<SharedUdpNat> = Arc::new(UdpNatService::new_idle(
+        |_s: NewSession<()>| {},
+        |_: &UdpSessionKey, _, _, _: &()| None,
+        std::time::Duration::from_secs(60),
+    ));
+    let table: Arc<SharedTable> = Arc::default();
+    let key = UdpSessionKey {
+        source: addr("10.0.0.2:5353"),
+        scope: core_ebpf_config::udp::UdpSessionScope::SharedRewrite,
+        socket_cookie: 0,
+        interface_index: 7,
+    };
+    let _state = table.load_or_create(&key);
+    stats.set(&service, &table);
+    stats.add_to(&mut count, &mut nat);
+    assert_eq!(count, 3);
+    assert_eq!(nat, service.diagnostics());
+    assert!(nat.queue_byte_capacity > 0);
+    // the NAT gone: the table still counts, the NAT adds nothing
+    drop(service);
+    let (mut count, mut nat) = (0i64, EbpfUdpNatDiagnostics::default());
+    stats.add_to(&mut count, &mut nat);
+    assert_eq!((count, nat), (1, EbpfUdpNatDiagnostics::default()));
+}
