@@ -1112,3 +1112,30 @@ Go 1.x syscall/syscall_unix.go:120-132（Errno.Is）。全部为读代码逐行�
   probe_peer、KernelError errno 文本（§70 登记 B6）。
 结论：**delivery_hooks.rs K1–K10 通过**。连同 §70（§62.2/§62.4）、§71（D1–D22），**R5 范围（1d83a47..3a40e14）整体通过，ext-7 至 3a40e14 可放行**；
 非阻塞跟进三条交 b1b：D16 出错时 replace 应为 true（§71）、is_tc_delivery_interface 去重、B6 errno 文本。a16c32b 及以后（B2）另行送审。
+
+## 73. B6 errno 文本：fix/errno-go-text@742ab3d（3ab2143 之上单提交）— 提交本身通过；与 ext-7 同时在 integrate 时须同批改 delivery 单测期望
+
+对照 Go go1.27.5（review 本机 /workspace 外 Go 工具链，`go version` = go1.27.5）src/syscall/syscall_unix.go:110-118（`Errno.Error`）、
+src/syscall/zerrors_linux_arm64.go:1633-1765（`var errors` 表）；sing-ebpf 57b271b internal/core/bpf_runtime.go:37-48（eBPFOperationError）；
+sagernet/netlink b006b90 nl/nl_linux.go:568（`syscall.Errno(-errno)`）。
+- 表（确认，脚本逐项比对）：probe/src/go_errno.rs（fd4d5ce 引入，本提交未改）`GO_ERRNO_TEXT` 134 项与 zerrors 表 1634-1764 行的 131 个条目逐字一致，
+  缺位 0/41/58 为空串，0 差异。`go_errno_text`：0 ≤ e < len 且非空取表，否则 `errno <e>`，同 :111-117（负数两边都打印为 `errno -N`）。
+  x/sys/unix 的 `Errno` 是 `syscall.Errno` 的别名（cmd/vendor/golang.org/x/sys/unix/aliases.go:12），cilium/ebpf 与 netlink 报出的文本都走这张表；
+  x/sys 自带的 zerrors errorList 只供 ErrnoName，不影响文本（确认）。表注释所称「NetProxy 用的 Go 版本间不变」：sing-ebpf/sing-box go.mod 为 go 1.26.11，
+  本地仅有 1.27.5，未逐版比对（推断）。
+- 调用面（确认，git grep）：`KernelError::errno` 唯一生产调用 tc/src/sys.rs:38/42（bypass_marks / control map update），经 error.rs `ebpf_operation_error`
+  得到 `<类别>: <operation>: operation not supported`，与 bpf_runtime.go:42-48 `E.Cause(errno, prefix, operation)` 文本一致（新单测断言 EOPNOTSUPP/EBUSY 两例）。
+  `assignment_store::errno_text` 调用者 assignment_store Display、flow_sweep:270、populate_sys:78-130、prepare:283/296、rtnl_monitor:315/369/483、
+  tc_return:106/108 一并改为 Go 文本；glibc 下与旧文本（小写首字母、去 os error 后缀）对已断言的 errno 相同，故原有单测不变；musl 下 ENOMEM/EBUSY 等
+  文本将改变（推断，设备端未实测）。tc 已依赖 core-ebpf-probe（tc/Cargo.toml:23），无新依赖。
+- 测试（确认）：diff 只增不删，无 `#[ignore]` 新增；新单测 `kernel_error_errno_is_go_text` 每条注 zerrors 行号（抽查 :1634/:1635/:1644/:1645/:1649/:1655/:1726 均对）。
+  未退役/改写任何测试，MIGRATION.md 无需登记（确认）。
+- 复跑（确认，review 本地 detached @742ab3d，ckbuild 2）：`cargo fmt --all -- --check` 0；`cargo +stable test --release -j1 -p core-ebpf-tc` lib 283 passed / 5 ignored，集成测试全过。
+- **合入陷阱（确认，已实测）**：ext-7@3a40e14 的 delivery_tests.rs 用 `kernel_err = KernelError::errno` 并把 Rust 文本写进期望（如
+  `create netkit L2 pair: Operation not supported (os error 95)`，16314bc 上共 9 处）。review 本地 3a40e14 + merge 742ab3d（无冲突）跑 tc lib：
+  **383 passed / 7 failed**（d3/d7/d9/d10/d13/d16/d21）。批 14 正在合 3a40e14，此后单独合 742ab3d 会令 CI 变红。
+  → I2 须与 N-B6b（把这些期望按 Go 文本改写，例 `operation not supported`；为期望变更，非退役，按 §73 记入 MIGRATION.md 的改写条目即可）同批合入，
+  或先在 ext-7 上合 742ab3d 并改期望、送审后随 ext-7 合。
+- 未覆盖（推断，交 N-E1..E3）：maps/src/sys.rs:32-36 `Errno` Display、aya_load::kernel_error、probe/src/bpf.rs errno_text（524）；
+  另 delivery_kernel.rs 的 io_err（§74）。
+结论：**742ab3d 通过**（表与调用面一致、测试未删未跳过）。**可合，条件：与 N-B6b 期望改写同批**（否则 tc lib 7 个失败）。
