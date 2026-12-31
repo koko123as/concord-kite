@@ -429,7 +429,7 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
 - 白名单解析后与 include uid / range 都为空：运行时写 `exclude-uid-range: ["0:4294967294"]`（什么都不接管），
   不生成空 include、不注入占位 UID。不自动加入 UID 0。
 - 仅 shared 启用时不查询应用 UID，不把本机名单当成热点客户端过滤器；名单不改变任何 dns-mode。
-- `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错（NetProxy `validateAppFilters`，
+- `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错，文本照 NetProxy「共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选」；与下面 Root 用户 0 的检查同时不满足时先报 Root（NetProxy config.go:278-285 先 `validateRootUsers` 后 `validateAppFilters`，
   kite 的「分应用开启」= APP_MODE=proxy，或 APP_MODE=bypass 且名单非空；推断：kite 没有单独的开关）。
 - `ROOT_POLICY=default/include/exclude`（新装 `include`），只投影本机 UID 0，在名单合并之后执行：
   - `default`：不干预。

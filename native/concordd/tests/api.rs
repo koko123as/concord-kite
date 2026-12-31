@@ -452,6 +452,10 @@ esac
     a.post(&mut c, "settings-ro-key", &q("a=settings"), "WEB_PORT=1");
     // (the second line was GEO_UPDATE_HOURS=5 until geo was retired, MIGRATION.md b3 geo)
     a.post(&mut c, "settings-bad-second", &q("a=settings"), "SUB_UA=ok-ua\nAUTO_START=2");
+    // NetProxy validateEBPF across keys (inbound/ebpf.go:14-17, :46-48) on the settings as the
+    // write would leave them: no eBPF path at all, shared on with blank interfaces
+    a.post(&mut c, "settings-ebpf-no-path", &q("a=settings"), "EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=0");
+    a.post(&mut c, "settings-ebpf-shared-no-iface", &q("a=settings"), "EBPF_SHARED_ENABLED=1\nEBPF_SHARED_INTERFACE= ");
     c.check(
         read(&ini) == orig_ini,
         "settings: nothing written when a later line is invalid",
