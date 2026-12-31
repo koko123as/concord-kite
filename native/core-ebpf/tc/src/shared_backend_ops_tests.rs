@@ -1,9 +1,7 @@
 //! BO1-BO5 of [`super`] (sing-ebpf @57b271b `internal/core/shared_network_flow.go`,
 //! `shared_network_backend.go`, `map.go`).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use core_ebpf_abi::shared_network::SharedControl;
 use core_ebpf_config::policy::{CompiledPortDecision, MacAddress};
@@ -49,11 +47,11 @@ impl PolicyPopulateMaps for NoTargets {
     }
 }
 
-struct Control(Rc<RefCell<Vec<u32>>>);
+struct Control(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
 
 impl SharedControlWriter for Control {
     fn write_control(&mut self, control: &SharedControl) -> Result<(), KernelError> {
-        self.0.borrow_mut().push(control.enabled);
+        self.0.lock().unwrap().push(control.enabled);
         Ok(())
     }
 }
@@ -182,8 +180,8 @@ impl SharedFlowRuntime for Runtime {
     }
 }
 
-fn backend(flows: Flows) -> (SharedRewriteBackend<Runtime>, Rc<RefCell<Vec<u32>>>) {
-    let writes = Rc::new(RefCell::new(Vec::new()));
+fn backend(flows: Flows) -> (SharedRewriteBackend<Runtime>, std::sync::Arc<std::sync::Mutex<Vec<u32>>>) {
+    let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let control = SharedControl { listener_port: 7895, ..Default::default() };
     let runtime = Runtime { control: Control(writes.clone()), tries: Default::default(), targets: NoTargets, flows };
     let b = SharedRewriteBackend::for_tests(control, SharedMapCapacity { proxy: 64, bypass: 1 }, runtime);
@@ -232,7 +230,7 @@ fn bo4_the_ops_are_the_backends_own() {
     assert!(!ops.is_closed() && !ops.requires_rebuild());
     ops.enable().expect("enable");
     ops.disable().expect("disable");
-    assert_eq!(*writes.borrow(), vec![1, 0]);
+    assert_eq!(*writes.lock().unwrap(), vec![1, 0]);
     // the data plane's purge: limit = proxy capacity, the counts dropped
     let cap = ops.proxy_capacity();
     ops.purge_interface_flows(5, cap).expect("purge");
@@ -385,4 +383,27 @@ fn bo8_close_forgets_the_flows() {
     b.close().expect("close");
     assert!(b.book.is_empty() && b.book.state(&flow).is_none());
     assert_eq!(b.book.peak(), 0);
+}
+
+/// BO9 — shared_network_backend.go:47-85; sing-box shared_rewrite.go:228-234: the plane's backend
+/// and the listeners' are one: a flow looked up through the listeners' view is released into the
+/// same book, and closing through the plane closes what the listeners see.
+#[test]
+fn bo9_the_plane_and_the_listeners_share_one_backend() {
+    let mut flows = Flows::default();
+    let (client, token) = add_redirect(&mut flows, 40003);
+    let (b, writes) = backend(flows);
+    let mut plane = SharedBackendRef::new(b);
+    let listeners = SharedRewriteBackendOps::flow_backend(&plane).expect("reachable");
+    let (original, _, flow) = listeners.lookup_flow(6, client, token).expect("lookup");
+    assert_eq!(original, "93.184.216.34:443".parse().unwrap());
+    assert_eq!(plane.0.lock().unwrap().book.state(&flow).map(|s| s.references), Some(1));
+    listeners.release_flow(&flow);
+    assert_eq!(plane.0.lock().unwrap().book.queued(), 1);
+    SharedRewriteBackendOps::enable(&mut plane).expect("enable");
+    assert_eq!(*writes.lock().unwrap(), vec![1]);
+    assert_eq!((plane.ingress_program_fd(), plane.proxy_capacity()), (11, 64));
+    SharedRewriteBackendOps::close(&mut plane).expect("close");
+    assert!(SharedRewriteBackendOps::is_closed(&plane));
+    assert!(listeners.lookup_flow(6, client, token).unwrap_err().is_errno(libc::EBADF));
 }

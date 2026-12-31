@@ -81,6 +81,11 @@ pub trait SharedRewriteBackendOps {
     fn egress_program_fd(&self) -> i32;
     /// `ICMPEchoSharedReplyProgramFD(Ethernet)`
     fn icmp_program_fd(&self) -> i32;
+    /// The backend as the shared listeners use it (`*SharedPacketRewriteBackend`'s LookupFlow /
+    /// ReleaseFlow); `None` for a backend the listeners cannot reach.
+    fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
+        None
+    }
 }
 
 /// `SharedPacketRewriteHooks` (api.go:289-294). `prepare_backend` returning `None` is a missing

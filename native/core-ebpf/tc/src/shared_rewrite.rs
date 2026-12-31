@@ -45,6 +45,10 @@ pub trait SharedKernelRuntime {
     fn enabled(&self) -> bool;
     /// `sharedBackendInstance() != nil`
     fn has_backend(&self) -> bool;
+    /// K2-8: `sharedBackendInstance()` as the shared listeners read it.
+    fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
+        None
+    }
 }
 
 /// K2-8: the shared data plane as both its owners see it: `sharedRewrite` ([`SharedKernelRuntime`])
@@ -74,6 +78,9 @@ where
     }
     fn has_backend(&self) -> bool {
         self.plane.backend.is_some()
+    }
+    fn flow_backend(&self) -> Option<std::sync::Arc<dyn crate::shared_backend_ops::SharedFlowBackend>> {
+        self.plane.backend.as_ref().and_then(|b| b.flow_backend())
     }
 }
 
