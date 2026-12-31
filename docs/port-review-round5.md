@@ -2299,7 +2299,7 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 | L11c | listener_tcp.go:113-121；net.go OpError.Temporary（accept 时 ECONNRESET/ECONNABORTED）+ Errno.Temporary（EINTR/EMFILE/ENFILE/Timeout=EAGAIN/ETIMEDOUT） | 一致；退避 5ms→×2→≤1s、日志 `<err>, retrying in <d>`、`go_delay_text` 对 5ms…640ms/1s 与 Duration.String 一致 |
 | L11d | listener_tcp.go:127 | 一致 |
 | L11e | listener_tcp.go:123-125 | 行为一致（见非阻塞②） |
-| L11f | net/tcpsock.go:376-383 `OpError{Op:"accept", Net: l.fd.net, Addr: l.fd.laddr}` | **不一致（必改①）**：TC 监听 IPv4 地址是 `netip.IPv4Unspecified()`（protocol/ebpf/listener.go:42），listener_tcp.go:75 用 `M.NetworkFromNetAddr("tcp", addr)` → sing metadata/network.go:5-9 对 IPv4Unspecified 返回 `"tcp4"`，所以 `fd.net="tcp4"`，上游文本是 `accept tcp4 0.0.0.0:<p>: accept4: …`；IPv6（`::`）才是 `accept tcp [::]:<p>: …`。现实现与 l11b/l11c/l11e/l11f 断言都写成 `accept tcp 0.0.0.0:…` |
+| L11f | net/tcpsock.go:376-383 `OpError{Op:"accept", Net: l.fd.net, Addr: l.fd.laddr}` | **不一致（必改①）**：TC 监听 IPv4 地址是 `netip.IPv4Unspecified()`（protocol/ebpf/listener.go:42），listener_tcp.go:78-80 用 `M.NetworkFromNetAddr("tcp", addr)` → sing metadata/network.go:5-9 对 IPv4Unspecified 返回 `"tcp4"`，所以 `fd.net="tcp4"`，上游文本是 `accept tcp4 0.0.0.0:<p>: accept4: …`；IPv6（`::`）才是 `accept tcp [::]:<p>: …`。现实现与 l11b/l11c/l11e/l11f 断言都写成 `accept tcp 0.0.0.0:…` |
 | L11g | internal/poll/fd_unix.go Accept：EINTR、ECONNABORTED 重试，EAGAIN 等 poller | 一致（阻塞 accept4 下 EAGAIN 不会出现；ProdListener 用阻塞 socket，`SOCK_CLOEXEC` 无 NONBLOCK，确认无忙等） |
 | L11h | tcpsock_posix.go:158-164 newTCPConn：setNoDelay(true)；KeepAliveConfig{Enable, Idle 5m, Interval 75s, Count 0→默认 9}（listener_tcp.go:42-61，constant/timeout.go:6-7） | 一致，顺序 NODELAY→KEEPALIVE→IDLE→INTVL→CNT 同 SetKeepAliveConfig；TC 监听 ListenOptions 未设 DisableTCPKeepAlive（protocol/ebpf/listener.go:56-62），走默认分支，正确 |
 | L11i | listener_tcp.go:132-142 `SocksaddrFromNet(...).Unwrap()` | 一致（getpeername 来自 accept4 输出、getsockname 取本地；4in6 解包） |
@@ -2307,7 +2307,7 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 | L11k | tc_listener.go:19-26 | 一致 |
 
 必改：
-1. **L11f 网络名**：`AcceptFailure::new` 需按监听族给出 `tcp4`（IPv4 监听）/`tcp`（IPv6 监听）。建议 `TcpAcceptor` 带 `net: &'static str`（由 `local.is_ipv4()` 决定；`ProdListener::acceptor` 与 `TcpAcceptor::new` 同口径），改 l11b/l11c/l11e/l11f 断言为 `accept tcp4 0.0.0.0:1: …`，l11f 保留 `[::]` 的 `accept tcp` 例；L11f 行注上 sing metadata/network.go:5-9、sing-box listener_tcp.go:75、protocol/ebpf/listener.go:42。改动小，可随 W8 小件成批复核。
+1. **L11f 网络名**：`AcceptFailure::new` 需按监听族给出 `tcp4`（IPv4 监听）/`tcp`（IPv6 监听）。建议 `TcpAcceptor` 带 `net: &'static str`（由 `local.is_ipv4()` 决定；`ProdListener::acceptor` 与 `TcpAcceptor::new` 同口径），改 l11b/l11c/l11e/l11f 断言为 `accept tcp4 0.0.0.0:1: …`，l11f 保留 `[::]` 的 `accept tcp` 例；L11f 行注上 sing metadata/network.go:5-9、sing-box listener_tcp.go:78-80、protocol/ebpf/listener.go:42。改动小，可随 W8 小件成批复核。
 
 非阻塞（推断）：
 1. 生产接线未做（ext 启动循环 + newTCConnection、UDP loopUDPIn/NewOOBPacketBatch），06 已如实标「部分」；N3 前生产 PrepareTC 必失败，故不会出现「有监听无人接」。
