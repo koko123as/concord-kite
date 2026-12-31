@@ -321,6 +321,45 @@ impl UdpNatPacketHandler for CoreForward {
     }
 }
 
+/// K8 (review §153): interface_events.go:57-60 — on a network change the listener's UDP NAT is
+/// purged (`i.udpNat.Purge()`, nil-safe, udp_nat.go:457-463) and its reply sockets reset
+/// (`udpReplySockets.reset()`, udp_reply_socket_pool.go:135-138 → deadline_pool.go:404-409).
+/// Decision (推断): the reset never fails here — closing a pooled entry drops the socket and runs
+/// its cleanup, neither of which reports an error (Go joins `UDPConn.Close` errors). The NAT is
+/// held weakly, so a listener whose loops ended is not kept alive by the interface loop; the
+/// shared packet-rewrite NAT is not purged here (K3).
+#[derive(Clone, Default)]
+pub struct TcUdpResets(Arc<Mutex<Option<UdpResetTargets>>>);
+
+struct UdpResetTargets {
+    nat: std::sync::Weak<TcUdpNat>,
+    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+}
+
+impl TcUdpResets {
+    /// What the started UDP path registers (B1d D6).
+    pub fn set(&self, nat: &Arc<TcUdpNat>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(UdpResetTargets { nat: Arc::downgrade(nat), sockets: sockets.clone() });
+    }
+}
+
+impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
+    fn purge_udp_nat(&mut self) {
+        let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
+        if let Some(nat) = nat {
+            nat.purge();
+        }
+    }
+    fn reset_udp_reply_sockets(&mut self) -> Result<(), String> {
+        let sockets = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| t.sockets.clone());
+        if let Some(sockets) = sockets {
+            sockets.reset();
+        }
+        Ok(())
+    }
+}
+
 /// `udpNat.NewPacketBuffer` / `udpNat.NewPacket` for `newTCPacket0` (U7).
 pub struct NatSink<'a>(pub &'a TcUdpNat);
 
@@ -382,6 +421,32 @@ mod tests {
     fn d1_stale_assignment() {
         assert_eq!(assignment_error(AssignmentError::Stale), ClientStateError::AssignmentStale);
         assert!(matches!(assignment_error(AssignmentError::Closed), ClientStateError::Backend(_)));
+    }
+
+    /// K8 — interface_events.go:57-60: nothing registered is a no-op; registered, the pool's
+    /// sockets are closed and the NAT purged; a dropped NAT is not purged.
+    #[test]
+    fn k8_network_reset_hooks() {
+        use core_ebpf_tc::interfaces::NetworkResetHooks;
+        let mut r = TcUdpResets::default();
+        r.purge_udp_nat();
+        assert!(r.reset_udp_reply_sockets().is_ok());
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let lease =
+            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        assert!(lease.value().socket().is_some());
+        r.set(&nat, &sockets);
+        r.purge_udp_nat();
+        assert!(r.reset_udp_reply_sockets().is_ok());
+        assert!(lease.value().socket().is_none());
+        assert!(!nat.is_closed());
+        drop(nat);
+        r.purge_udp_nat();
     }
 
     /// D3 — tc_connection.go:135-136 without a backend

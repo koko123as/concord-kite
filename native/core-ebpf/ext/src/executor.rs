@@ -444,6 +444,7 @@ impl EbpfExecutor<'_> {
                     shared: None,
                     maintenance: None,
                     tc_backend,
+                    udp_resets: Default::default(),
                 }))
             })
             .clone()
@@ -554,6 +555,8 @@ impl EbpfExecutor<'_> {
         });
         let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
         let nat = deps.nat(timeout);
+        // K8: the network change resets this NAT and its reply sockets
+        self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set(&nat, &deps.sockets);
         crate::tc_udp::start_tc_udp_loops(&self.state.tc_listeners, &deps, &nat)
     }
 

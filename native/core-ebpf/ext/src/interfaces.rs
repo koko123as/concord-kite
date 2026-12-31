@@ -26,7 +26,7 @@ use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::bypass_host::{LoopRuleSets, NotifySlot, RuleSetHost};
 use core_ebpf_tc::interfaces::{
     interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
-    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcInterfaceState,
+    InterfaceEnv, InterfaceMonitor, LoopChannel, SharedDataPlaneOps, TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
@@ -52,6 +52,8 @@ pub struct Interfaces {
     /// `tcBackend()` under its own lock (`tcDataPlaneAccess`), republished whenever `tc` changes,
     /// so the janitor and the rule sets never take this lock for it (review §113).
     pub tc_backend: CurrentTcBackend,
+    /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
+    pub udp_resets: crate::tc_udp::TcUdpResets,
 }
 
 impl Interfaces {
@@ -154,11 +156,6 @@ impl InterfaceEnv for SystemEnv {
         }
     }
 }
-
-/// The resets of the coordinated change that are not ported yet (UDP NAT purge, reply sockets,
-/// cgroup network state: B1c/B1d) are no-ops here.
-struct NoResets;
-impl NetworkResetHooks for NoResets {}
 
 /// One round of the loop under the lifecycle lock.
 struct Updater {
@@ -360,12 +357,15 @@ impl TcInterfaceMonitor {
                 let i = &mut *guard;
                 let mut env = SystemEnv { maintenance: i.maintenance.clone() };
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
+                // K8: UDP NAT purge and reply socket reset (B1d); the cgroup reset stays a no-op
+                // (B1c)
+                let mut resets = i.udp_resets.clone();
                 interface_updated(
                     &mut i.state,
                     &m,
                     tc,
                     Some(current.as_ref().map(|c| c.name.as_str())),
-                    &mut NoResets,
+                    &mut resets,
                     &mut env,
                     ch.is_cancelled(),
                 );
