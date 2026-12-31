@@ -2236,3 +2236,17 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 清单 host_policy.rs 模块头新增 HA8 行、单测 `ha8_close_clears_the_host_address_record`：更新后记录 = (A, X)，Close 后为空、host map 日志不增、关闭后 update 仍 EBADF、二次 Close 幂等（确认）。新增 `host_address_record()` 只读访问器，诊断/测试用（确认）。
 - rustfmt --check 两文件通过（本机，确认）；零 Go 为空（确认）。未本机跑单测，依赖批次 CI（core-ebpf 作业）（推断会过：只加一个 clear 与访问器）。
 - 合入：基于 w3，须在批 27（w3@ac250c1）之后，可作为小批与 wire 一起或单独；合入批次的 core-ebpf 作业须见 `ha8_close_clears_the_host_address_record ... ok`。
+
+## 124. wire@261e21c（`merge: wip/feat/b1b-w3 (ac250c1) into wip/feat/b1b-b2d-wire`，RuleSetHost.backends 接线）— 代码通过，可合待 run 52962506484 全绿（review-r16）
+
+- 对象（确认）：wip/feat/b1b-b2d-wire = wip/ci/b1b-wire-r16 = 261e21c，父 1b56988（§122.3 预审的 merge b7k）+ w3@ac250c1。merge 本身新增：`destination_backend.rs::rule_set_backend_provider{,_with_lpm_gate}` / `LaterPolicyBackends`、ext `executor.rs::start_bypass_rule_sets` 设 `host.backends`、`bypass_host.rs` 文档注释、清单 docs/next-gaps/07 「W3 接线」R1–R7、单测 r1–r7（backend_destination_tests.rs +158 行）。零 Go 为空、无冲突标记、executor.rs / destination_backend.rs rustfmt --check 通过（本机，确认）。
+- 复核点（均确认，对照 sing-box e04d310 protocol/ebpf）：
+  1. **TC 排序**：provider 先 `tc_policy_backends_with_lpm_gate(current.get(), scope, enabled)` 再 `extend(later(shared))`，与 inbound_policy.go:49-69 一致（共享 :52-54 TC → :55-59 packet_rewrite；本机 :61-63 TC → :64-66 cgroup）。生产 `later` 传空（B1c/B1d 未接），单测 r3 用假 cgroup/packet_rewrite 证明顺序。
+  2. **列出条件**：`local_socket_assign = spec.data_planes.local == SocketAssign`、shared 同理，对应 inbound.go:198-200 / 207-209；r1_r2 证明两 scope 互不影响且写各自 trie。
+  3. **只拿 CurrentTcBackend 锁**：`CurrentTcBackend::get()`（tc_start.rs:244-246）锁内只 clone + `is_closed()`，返回前释放；不经 ext `Interfaces`，对应 lifecycle_resources.go:50-57 `tcDataPlaneAccess.RLock`。r7 在 `later` 内另起线程 `set(None)` 并 5s 超时，证明查找 `later` 时该锁已释放。
+  4. **锁序**：唯一嵌套为 CurrentTcBackend → TcBackend 内锁（`is_closed` 取 `self.lock()`），与上游 tcDataPlaneAccess → runtime/backend 方向相同；`set()` / `store()` 不再取其他锁，未发现反向持有路径（确认，grep tc_start.rs/executor.rs）。apply 发生在 provider 返回之后，不持 CurrentTcBackend 锁（确认）。
+  5. **每次查找取当时后端 / 已关闭不列**：r4（后设后端下一次即写新对象）、r5（无后端只列其后目标）、r6（Close 后不列）。R6 port 以 `filter(!is_closed)` 表达，上游是 runtime 关闭时 `d.backend = nil`（runtime/tc_dataplane.go:1136-1140）；关闭但仍被引用时上游 apply 会得 EBADF，port 直接不列——规则集的结果相同（不写、不报 rebuild），可接受（推断）。
+  6. **单测注上游行号**：r1–r7 每个均注 inbound_policy.go / inbound.go / lifecycle_resources.go / tc_dataplane.go 行号，逐条核对准确（确认）。
+- 可合顺序（确认 merge-tree）：wire 已含 b2d@f5026dd、b7k@f0bcb1a、w3@ac250c1，但不含 integrate 的 merge 提交 → 须在**批 27（204680f）之后**合；`merge-tree 204680f 261e21c` 无冲突；与 fix/r16-tc-close-host@8795ddf、fix/r16-b7k-migration@e2b17bc 两两 merge-tree 亦无冲突，可同批（顺序：wire → tc-close-host，migration 随批 26 或此批均可）。
+- 可合前提：dispatch run **52962506484**（wip/ci/b1b-wire-r16 @261e21c，20:13 起）全绿，且日志须见 core-ebpf `r1_r2…`–`r7…` ok、core-ebpf-ext「Ext unit tests」ok、core-ebpf-privileged-tc 中 `l6_l7`、`w2`、`w11_aya_destination_tries_over_the_kernel` ok、core success。20:2x 读时仅 panel success，其余 in_progress（确认）→ 结论待补读。
+- 非阻塞：N3（三对象未嵌入）未变，生产 PrepareTC 仍先失败，故生产路径上 provider 实际只会列出空 TC（推断）；V1 isolated 差分需在 N3 后再做。
