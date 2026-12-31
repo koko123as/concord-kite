@@ -43,6 +43,10 @@ pub const TC_OBJECTS_UNAVAILABLE: &str = "TC eBPF objects are not built into thi
 pub struct TcObjectBytes<'a> {
     pub tc: &'a [u8],
     pub tc_storage: Option<&'a [u8]>,
+    /// `BPFGen.LoadPrivateLookup` (tc.go:1385): reserved for the loader's later loads (b1b-b B7,
+    /// `AyaTcLoader::later_loads` = `Some(AyaLaterLoads::new(private_lookup))` once that lands);
+    /// not read yet.
+    pub private_lookup: Option<&'a [u8]>,
 }
 
 /// N3: the TC objects built into this binary. None yet: embedding the ebpf-progs `tc` /

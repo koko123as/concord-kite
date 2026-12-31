@@ -171,7 +171,7 @@ fn w2_prepare_tc_backend_over_the_kernel() {
     };
     let mut c = config(true);
     c.tc.path.enable_udp = true;
-    let objects = TcObjectBytes { tc: TC, tc_storage: None };
+    let objects = TcObjectBytes { tc: TC, tc_storage: None, private_lookup: None };
     let (backend, used) = prepare_tc_backend(&c, Some(objects), None, None, &env).unwrap();
     assert!(!used.uses_storage);
     assert!(!backend.is_closed());
