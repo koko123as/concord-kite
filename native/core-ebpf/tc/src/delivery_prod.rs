@@ -16,6 +16,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use core_ebpf_probe::go_errno::go_errno_text;
+
 use crate::delivery::{DeliveryKernel, DeliveryLinkInfo, DeliveryRoute, Family, LinkAddress, Neighbor, PairRequest};
 use crate::delivery_kernel as dk;
 use crate::delivery_netlink as dn;
@@ -29,8 +31,9 @@ const TC_UDEV_MONITOR_BUFFER_SIZE: libc::c_int = 1 << 20;
 const TC_UDEV_MONITOR_HEADER_SIZE: u64 = 40;
 const TC_UDEV_MONITOR_MAGIC: u32 = 0xfeedcafe;
 
-/// DK13: udev:139-174 `tcUdevAddedInterface`.
-pub fn tc_udev_added_interface(message: &[u8]) -> Option<String> {
+/// DK13: udev:139-174 `tcUdevAddedInterface`. The name is returned as its raw bytes, like Go's
+/// `string(value)` (tc_udev.go:174), which keeps bytes that are not valid UTF-8 as they are.
+pub fn tc_udev_added_interface(message: &[u8]) -> Option<Vec<u8>> {
     if (message.len() as u64) < TC_UDEV_MONITOR_HEADER_SIZE || !message.starts_with(b"libudev\0") {
         return None;
     }
@@ -58,7 +61,7 @@ pub fn tc_udev_added_interface(message: &[u8]) -> Option<String> {
     if action != b"add" || subsystem != b"net" || interface.is_empty() {
         return None;
     }
-    Some(String::from_utf8_lossy(interface).into_owned())
+    Some(interface.to_vec())
 }
 
 fn same_inode(a: &str, b: &str) -> bool {
@@ -152,7 +155,7 @@ impl TcUdevSettle {
                     break;
                 }
                 if let Some(name) = tc_udev_added_interface(&buffer[..n as usize]) {
-                    self.pending.retain(|p| *p != name);
+                    self.pending.retain(|p| p.as_bytes() != name.as_slice());
                 }
             }
         }
@@ -210,6 +213,19 @@ fn closed() -> TcError {
     TcError::kernel("file already closed")
 }
 
+/// DK16: vishvananda/netns netns_linux.go:35-45, 101-105 return the bare `unix.Errno` of
+/// setns/unshare/open, so the text is Go's `Errno.Error()` ("operation not permitted").
+pub(crate) fn last_errno() -> KernelError {
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    KernelError { errno, message: go_errno_text(errno.unwrap_or(0) as i64) }
+}
+
+#[cfg(test)]
+pub(crate) fn last_errno_for_test(errno: i32) -> KernelError {
+    unsafe { *libc::__errno_location() = errno };
+    last_errno()
+}
+
 /// DK15: run `block` on a fresh thread switched into the namespace `fd`; the thread exits with it,
 /// so it never runs anything else (ns:74-126).
 pub fn run_in_namespace<T: Send>(fd: i32, block: impl FnOnce() -> T + Send) -> Result<T, KernelError> {
@@ -217,8 +233,7 @@ pub fn run_in_namespace<T: Send>(fd: i32, block: impl FnOnce() -> T + Send) -> R
         scope
             .spawn(|| {
                 if fd >= 0 && unsafe { libc::setns(fd, libc::CLONE_NEWNET) } != 0 {
-                    let e = std::io::Error::last_os_error();
-                    return Err(KernelError { errno: e.raw_os_error(), message: e.to_string() });
+                    return Err(last_errno());
                 }
                 Ok(block())
             })
@@ -241,13 +256,11 @@ impl TcNamespace {
         let made = run_in_namespace(-1, || -> Result<OwnedFd, KernelError> {
             use std::os::fd::FromRawFd;
             if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-                let e = std::io::Error::last_os_error();
-                return Err(KernelError { errno: e.raw_os_error(), message: e.to_string() });
+                return Err(last_errno());
             }
             let raw = unsafe { libc::open(c"/proc/thread-self/ns/net".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if raw < 0 {
-                let e = std::io::Error::last_os_error();
-                return Err(KernelError { errno: e.raw_os_error(), message: e.to_string() });
+                return Err(last_errno());
             }
             let handle = unsafe { OwnedFd::from_raw_fd(raw) };
             let lo = dk::delivery_link_by_name("lo")?

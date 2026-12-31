@@ -521,3 +521,14 @@ kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 �
 | `selfbypass/src/memory.rs` MemoryKernel 无 sk_storage 时的 `"map create: invalid argument (sk_storage requires BTF)"`（假内核文本，无断言） | 改为 `"creating map: map create: invalid argument"` | N-P4：cilium map.go:646-651 BTF 重试后 EINVAL、:665-733 对 SkStorage 规格无提示 |
 | `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"bpf_sk_assign for program type SchedCLS: not supported"` | 同名用例，期望改为 `"FnSkAssign for program type SchedCLS not supported"` | N-P3：cilium internal/feature.go:37-42 UnsupportedFeatureError（helper 测试无版本，features/prog.go:214-221 名为 `Fn… for program type …`）；映射/程序类型不支持改为 `"<Type> not supported (requires >= vX.Y)"`（features/map.go:98-139、prog.go:51-171，internal/version.go:39-44），新增 `unsupported_types_name_their_minimum_version` |
 | `probe/src/bpf.rs` `helper_probe_checks_the_program_type_first` 的 `"program type SkLookup: not supported"`、`"detect support for SkLookup: load program: operation not permitted"` | 同名用例，期望改为 `"FnSkAssign for program type SkLookup not supported"`、`"detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted"` | N-P3：helper 的 FeatureTest 再包一层（internal/feature.go:138-155；类型的 UnsupportedFeatureError `Is` ErrNotSupported，:45-47） |
+
+## core-ebpf：B-DK16 命名空间与 sysctl 错误文本按 Go（wip/fix/b1b-u8）
+
+决定：按 NetProxy（sing-ebpf 57b271b，vishvananda/netns v0.0.5）。`TcNamespace::new`（unshare/open）与
+`run_in_namespace`（setns）的错误是裸 `unix.Errno`（netns_linux.go:35-45、101-105），文本用 probe `go_errno_text`；
+sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs.PathError`「open <path>: <errno 文本>」。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tc/src/delivery_prod_tests.rs` dk15_namespace_without_handle 的 `contains("Invalid argument")` | 同名用例，期望改为 `== "invalid argument"` | 用例数与意图不变 |
+| 无（新增） | `delivery_prod_tests::dk16_new_namespace_error_is_go_errno_text`、`delivery_kernel_tests::dk3_sysctl_errors_are_go_path_errors` | goref_dk2 new_namespace_error_matches_go 修后应过 |

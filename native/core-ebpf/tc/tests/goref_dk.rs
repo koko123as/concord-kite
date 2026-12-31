@@ -152,7 +152,7 @@ fn udev_message_matches_go() {
             let ours = match tc_udev_added_interface(&m) {
                 Some(n) => {
                     named.set(named.get() + 1);
-                    format!("OK {}", hex(n.as_bytes()))
+                    format!("OK {}", hex(&n))
                 }
                 None => "NO".into(),
             };
