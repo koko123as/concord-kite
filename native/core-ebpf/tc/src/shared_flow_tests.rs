@@ -212,15 +212,15 @@ fn f5_delete_flow_generation() {
     let mut other = flow;
     other.token_addr[3] = 9;
     // another token: the original entry is kept and the token lookup (by that token) finds nothing
-    assert_eq!(delete_flow_generation(&mut maps, &other), Ok(false));
+    assert_eq!(delete_flow_generation(&mut maps, &other), (false, None));
     assert!(maps.original.contains_key(&flow.original_key));
     let (mut maps, key2, _, flow) = seeded(6);
-    assert_eq!(delete_flow_generation(&mut maps, &flow), Ok(true));
+    assert_eq!(delete_flow_generation(&mut maps, &flow), (true, None));
     assert!(maps.original.is_empty() && maps.token.is_empty());
-    assert_eq!(delete_flow_generation(&mut maps, &flow), Ok(false), "both gone");
+    assert_eq!(delete_flow_generation(&mut maps, &flow), (false, None), "both gone");
     let (mut maps, _, _, flow) = seeded(6);
     maps.fail("lookup_original", &[libc::EPERM]);
-    assert_eq!(delete_flow_generation(&mut maps, &flow).unwrap_err().errno, Some(libc::EPERM));
+    assert_eq!(delete_flow_generation(&mut maps, &flow).1.unwrap().errno, Some(libc::EPERM));
     assert!(maps.log.is_empty());
     let _ = (key, key2);
 }
@@ -229,18 +229,18 @@ fn f5_delete_flow_generation() {
 #[test]
 fn f6_delete_released() {
     let (mut maps, _, _, flow) = seeded(6); // last_seen 1000
-    assert_eq!(delete_released(&mut maps, &flow, 999), Ok(false), "reused after the release");
+    assert_eq!(delete_released(&mut maps, &flow, 999), (false, None), "reused after the release");
     assert!(maps.log.is_empty());
-    assert_eq!(delete_released(&mut maps, &flow, 1000), Ok(true));
+    assert_eq!(delete_released(&mut maps, &flow, 1000), (true, None));
     let (mut maps, _, _, flow) = seeded(6);
-    assert_eq!(delete_released(&mut maps, &flow, 0), Ok(true), "no release time: deleted");
+    assert_eq!(delete_released(&mut maps, &flow, 0), (true, None), "no release time: deleted");
     let (mut maps, _, _, flow) = seeded(6);
     let mut older = flow;
     older.generation = 5;
-    assert_eq!(delete_released(&mut maps, &older, 1), Ok(false), "another generation: not removed");
+    assert_eq!(delete_released(&mut maps, &older, 1), (false, None), "another generation: not removed");
     assert!(maps.original.contains_key(&flow.original_key));
     maps.fail("lookup_original", &[libc::EPERM]);
-    assert_eq!(delete_released(&mut maps, &flow, 1).unwrap_err().errno, Some(libc::EPERM));
+    assert_eq!(delete_released(&mut maps, &flow, 1).1.unwrap().errno, Some(libc::EPERM));
 }
 
 /// F7 — redirect_address.go:18-43
@@ -449,4 +449,20 @@ fn f13_reserve_retains_or_exhausts() {
     let e = reserve_udp_reply_flow(&mut maps, &mut b, &narrow, &mut seq, 1, Some(&base), sa("8.8.8.8:53"), &[])
         .unwrap_err();
     assert_eq!((e.message.as_str(), seq), ("reserve shared-network UDP reply flow: token attempts exhausted", 0));
+}
+
+/// F5/F6, SF-1 — shared_network_flow.go:296: the original entry removed while the token delete
+/// failed gives removed = true and the error together.
+#[test]
+fn f5_f6_removed_and_error_together() {
+    let (mut maps, key, _, flow) = seeded(6);
+    maps.fail("delete_token", &[libc::EPERM]);
+    let (removed, err) = delete_flow_generation(&mut maps, &flow);
+    assert!(removed);
+    assert_eq!(err.unwrap().message, "operation not permitted");
+    assert!(maps.original.is_empty() && maps.token.contains_key(&lk(&key)));
+    let (mut maps, _, _, flow) = seeded(6);
+    maps.fail("delete_token", &[libc::EIO]);
+    let (removed, err) = delete_released(&mut maps, &flow, 2_000);
+    assert_eq!((removed, err.unwrap().errno), (true, Some(libc::EIO)));
 }

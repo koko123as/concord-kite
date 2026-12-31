@@ -34,8 +34,7 @@
 //! - SN7/SN8: Go takes `netip.AddrPort`, whose zero (invalid) address is `invalid IP address`
 //!   (cgroup_abi.go:321) caused by `invalid shared-network redirect address` / `... client address`.
 //!   A `SocketAddr` is always a valid address, so those two errors cannot occur here.
-//! - SN16: a zoned IPv6 address keeps its zone in Go's prefix (`netip.PrefixFrom` drops it, so the
-//!   set would key it without the zone as well); `IpAddr` has no zone, the result is the same.
+//! - SN16: `netip.PrefixFrom` drops a zone and `IpAddr` has none, so the result is the same.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;

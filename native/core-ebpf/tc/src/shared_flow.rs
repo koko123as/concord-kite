@@ -19,8 +19,8 @@
 //! | F2 | lookup: the handle's generation is validated, then retained; the result is the original address:port and the source MAC | :47-56 |
 //! | F3 | validate: a failed original-map lookup is caused `validate shared-network flow generation`; another generation or token is ENOENT caused `shared-network flow generation changed` | :241-254 |
 //! | F4 | delete token generation: gone (ENOENT) is fine, another lookup error returned, another generation left alone, else deleted (ENOENT on delete is fine) | :299-320, 501-510 |
-//! | F5 | delete flow generation: a lookup error other than ENOENT is returned; the original entry is deleted only for the same generation and token (removed = true); the token entry is then deleted by generation | :276-297 |
-//! | F6 | delete released: kept (not removed, no delete) when the same generation was seen after a non-zero release time; a lookup error other than ENOENT is returned; else delete flow generation | :256-274 |
+//! | F5 | delete flow generation: a lookup error other than ENOENT is returned; the original entry is deleted only for the same generation and token (removed = true); the token entry is then deleted by generation, and its error comes back together with removed (SF-1, review §154.3/§156.2) | :276-297, :296 |
+//! | F6 | delete released: kept (not removed, no delete) when the same generation was seen after a non-zero release time; a lookup error other than ENOENT is returned; else delete flow generation (removed and error together) | :256-274 |
 //! | F7 | reply token: an invalid prefix or sequence 0 is none; IPv4 needs 1-31 host bits, the host part is the sequence's low bits and neither all-zero nor all-one; IPv6 needs a /64 and takes the whole sequence as its low 64 bits | redirect_address.go:18-43 |
 //! | F8 | reply token prefix: the family's control prefix, masked, when its family flag is set; else `shared-network UDP reply address family is not enabled: <n>` | :219-239 |
 //! | F9 | reserve: no base or a non-UDP base is `missing shared-network UDP base flow`; port 0 or an unspecified address `invalid shared-network UDP reply source: <addr:port>`; another family `shared-network UDP reply source family changed: <addr:port>` | :64-81 |
@@ -120,35 +120,40 @@ pub fn delete_token_generation(maps: &mut impl SharedFlowMaps, flow: &FlowHandle
     ignore_enoent(maps.delete_token(&key))
 }
 
-/// F5: shared_network_flow.go:276-297 `deleteFlowGenerationLocked`.
-pub fn delete_flow_generation(maps: &mut impl SharedFlowMaps, flow: &FlowHandle) -> Result<bool, KernelError> {
+/// F5: shared_network_flow.go:276-297 `deleteFlowGenerationLocked`: whether the original entry
+/// was removed **and** the error, both at once (Go `return removed, b.deleteTokenGenerationLocked(flow)`,
+/// :296): the original entry can be gone while the token delete failed.
+pub fn delete_flow_generation(maps: &mut impl SharedFlowMaps, flow: &FlowHandle) -> (bool, Option<KernelError>) {
     let mut removed = false;
     match maps.lookup_original(&flow.original_key) {
-        Err(e) if !is(&e, libc::ENOENT) => return Err(e),
+        Err(e) if !is(&e, libc::ENOENT) => return (false, Some(e)),
         Err(_) => {}
         Ok(current) => {
             if current.generation == flow.generation && current.token_addr == flow.token_addr {
-                ignore_enoent(maps.delete_original(&flow.original_key))?;
+                if let Err(e) = ignore_enoent(maps.delete_original(&flow.original_key)) {
+                    return (false, Some(e));
+                }
                 removed = true;
             }
         }
     }
-    delete_token_generation(maps, flow).map(|()| removed)
+    (removed, delete_token_generation(maps, flow).err())
 }
 
-/// F6: shared_network_flow.go:256-274 `deleteReleasedFlowLocked`.
+/// F6: shared_network_flow.go:256-274 `deleteReleasedFlowLocked` (removed and error together, as
+/// [`delete_flow_generation`]).
 pub fn delete_released(
     maps: &mut impl SharedFlowMaps,
     flow: &FlowHandle,
     released_ns: u64,
-) -> Result<bool, KernelError> {
+) -> (bool, Option<KernelError>) {
     match maps.lookup_original(&flow.original_key) {
         Ok(current)
             if current.generation == flow.generation && released_ns != 0 && current.last_seen_ns > released_ns =>
         {
-            return Ok(false)
+            return (false, None)
         }
-        Err(e) if !is(&e, libc::ENOENT) => return Err(e),
+        Err(e) if !is(&e, libc::ENOENT) => return (false, Some(e)),
         _ => {}
     }
     delete_flow_generation(maps, flow)

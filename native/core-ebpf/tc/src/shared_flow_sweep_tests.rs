@@ -20,6 +20,8 @@ struct Maps {
     changed: HashSet<u16>,
     fail_lookup: HashSet<u16>,
     fail_delete: HashSet<u16>,
+    fail_lookup_errno: HashMap<u16, i32>,
+    fail_token_delete: bool,
     batch_error: Cell<Option<i32>>,
     deleted: Vec<u16>,
 }
@@ -61,12 +63,18 @@ impl SharedFlowMaps for Maps {
         unreachable!()
     }
     fn delete_token(&mut self, key: &SharedListenerKey) -> Result<(), KernelError> {
+        if self.fail_token_delete {
+            return Err(KernelError::errno(libc::EPERM));
+        }
         self.token.remove(&tk(key)).map(|_| ()).ok_or_else(|| KernelError::errno(libc::ENOENT))
     }
     fn lookup_original(&self, key: &OriginalKey) -> Result<SharedTokenValue, KernelError> {
         let n = key.client_port;
         if self.fail_lookup.contains(&n) {
             return Err(KernelError::errno(libc::EPERM));
+        }
+        if let Some(errno) = self.fail_lookup_errno.get(&n) {
+            return Err(KernelError::errno(*errno));
         }
         if self.gone.contains(&n) {
             return Err(KernelError::errno(libc::ENOENT));
@@ -350,4 +358,36 @@ fn w11_stats() {
         [STAT_TOKEN_RESERVATION_FAILURE, STAT_REWRITE_FAILURE, STAT_INGRESS_FRAGMENT_PASS, STAT_EGRESS_FRAGMENT_PASS],
         [0, 1, 2, 3]
     );
+}
+
+/// W7, W-2 — shared_network_flow.go:396, sing common/exceptions/multi.go:23-49: the errors of a
+/// pass are one flat, de-duplicated set: three different and one repeated read `(a | b | c)`.
+#[test]
+fn w7_errors_join_flat_and_unique() {
+    let mut s = FlowSweeps::default();
+    let mut m = Maps::default();
+    for n in 1..=5 {
+        m.add(n, 1, 1);
+    }
+    m.fail_lookup.insert(1); // operation not permitted
+    m.fail_delete.insert(2); // operation not permitted (repeat)
+    m.fail_lookup_errno.insert(3, libc::EIO);
+    m.fail_lookup_errno.insert(4, libc::EBADF);
+    let (r, e) = s.sweep_orphaned(&mut m, &book(), 7895, 64, 5_000, IDLE, 100);
+    assert_eq!((r.removed, r.failure), (1, "delete"));
+    assert_eq!(e.unwrap().message, "(operation not permitted | input/output error | bad file descriptor)");
+}
+
+/// W6/W7 with SF-1 — shared_network_flow.go:389-398: a candidate whose original entry went but
+/// whose token delete failed is the `delete` failure and not counted.
+#[test]
+fn w7_removed_with_error_is_not_counted() {
+    let mut s = FlowSweeps::default();
+    let mut m = Maps::default();
+    m.add(1, 1, 1);
+    m.fail_token_delete = true;
+    let (r, e) = s.sweep_orphaned(&mut m, &book(), 7895, 64, 5_000, IDLE, 100);
+    assert_eq!((r.removed, r.failure), (0, "delete"));
+    assert_eq!(e.unwrap().message, "operation not permitted");
+    assert_eq!(m.deleted, vec![1]);
 }

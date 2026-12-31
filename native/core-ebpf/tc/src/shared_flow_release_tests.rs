@@ -185,7 +185,7 @@ fn sf8_next_release_delay() {
 #[test]
 fn sf9_flush_released() {
     let (mut b, _) = book(1 << 20);
-    let err = b.flush_released(0, 0, |_, _| Ok(true)).1.unwrap();
+    let err = b.flush_released(0, 0, |_, _| (true, None)).1.unwrap();
     assert_eq!((err.kind, err.message.as_str()), (TcErrorKind::Invalid, "invalid argument"));
 
     for n in 1..=5 {
@@ -196,7 +196,7 @@ fn sf9_flush_released() {
     // due: releases at 10, 30 (20 is superseded); 40 is not due at 30 + GRACE
     let (removed, err) = b.flush_released(30 + GRACE, 10, |f, at| {
         seen.push((f.original_key.client_port, at));
-        Ok(f.original_key.client_port != 3)
+        (f.original_key.client_port != 3, None)
     });
     assert_eq!(seen, vec![(1, 10), (3, 30)]);
     assert_eq!((removed, err), (1, None));
@@ -208,16 +208,16 @@ fn sf9_flush_released() {
     let mut seen = Vec::new();
     let (removed, err) = b.flush_released(u64::MAX, 1, |f, _| {
         seen.push(f.original_key.client_port);
-        Err(TcError::kernel("a"))
+        (false, Some(TcError::kernel("a")))
     });
     assert_eq!((seen, removed), (vec![4], 0));
     assert_eq!(err.unwrap().message, "a");
     b.defer_release(flow(6), 60);
     let (removed, err) = b.flush_released(u64::MAX, 5, |f, _| {
         if f.original_key.client_port == 5 {
-            Err(TcError::kernel("x"))
+            (false, Some(TcError::kernel("x")))
         } else {
-            Err(TcError::kernel("y"))
+            (false, Some(TcError::kernel("y")))
         }
     });
     assert_eq!(removed, 0);
@@ -249,11 +249,25 @@ fn sf11_queue_order_across_chunks() {
     let mut order = Vec::new();
     let (removed, err) = b.flush_released(u64::MAX, 1000, |f, at| {
         order.push((f.original_key.client_port, at));
-        Ok(true)
+        (true, None)
     });
     assert_eq!((removed, err), (600, None));
     assert_eq!(order, (0..600u16).map(|n| (n, n as u64)).collect::<Vec<_>>());
     assert_eq!(b.queued(), 0);
     b.defer_release(flow(1), 1);
     assert_eq!(b.next_release(), Some(Release { flow: flow(1), released_ns: 1 }));
+}
+
+/// SF9, SF-1 — shared_network_flow_release.go:288-293 over shared_network_flow.go:296: a delete
+/// that removed the flow and failed is counted and its error joined.
+#[test]
+fn sf9_removed_with_error_is_counted() {
+    let (mut b, _) = book(1 << 20);
+    b.defer_release(flow(1), 1);
+    b.defer_release(flow(2), 2);
+    let (removed, err) = b.flush_released(u64::MAX, 10, |f, _| {
+        (true, (f.original_key.client_port == 1).then(|| TcError::kernel("token delete")))
+    });
+    assert_eq!(removed, 2);
+    assert_eq!(err.unwrap().message, "token delete");
 }

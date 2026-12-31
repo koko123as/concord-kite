@@ -19,7 +19,7 @@
 //! | SF6 | a queued release is superseded when the flow is gone, referenced again or released again later; the queue head skips superseded releases | :201-216 |
 //! | SF7 | usage wakes: step = max(proxy capacity / 64, 1); a higher level raises the mark and wakes; a level two below lowers the mark to level + 1 without waking | :123, 218-230 |
 //! | SF8 | the next release delay is due − now (0 when due), none when nothing stands | :249-269 |
-//! | SF9 | the flush: budget 0 is EINVAL (`invalid argument`); due releases are popped in order, forgotten, then deleted with their release time; it stops at the budget or at the first not-due release; removed counts the deletes that removed; errors are joined and the pass goes on | :271-314 |
+//! | SF9 | the flush: budget 0 is EINVAL (`invalid argument`); due releases are popped in order, forgotten, then deleted with their release time; it stops at the budget or at the first not-due release; removed counts the deletes that removed, also when the same delete returned an error (SF-1); errors are joined and the pass goes on | :271-314 |
 //! | SF10 | the grace is one second after the release; the release time is CLOCK_MONOTONIC moved forward to a later `now` | :34-43 |
 //! | SF11 | the queue keeps release order across many releases (the chunk list of Go, 256 per chunk) | :45-116 |
 //!
@@ -220,12 +220,13 @@ impl FlowBook {
 
     /// SF9: shared_network_flow_release.go:271-314 `FlushReleasedFlows` / `flushNextReleaseLocked`
     /// past the backend checks. `delete(flow, released_ns)` is `deleteReleasedFlowLocked`:
-    /// whether it removed the kernel state.
+    /// whether it removed the kernel state and its error, both at once (shared_network_flow.go:296;
+    /// :288-293 counts the removal and joins the error).
     pub fn flush_released(
         &mut self,
         now_ns: u64,
         budget: u32,
-        mut delete: impl FnMut(&FlowHandle, u64) -> Result<bool, TcError>,
+        mut delete: impl FnMut(&FlowHandle, u64) -> (bool, Option<TcError>),
     ) -> (u32, Option<TcError>) {
         if budget == 0 {
             // unix.EINVAL
@@ -240,10 +241,12 @@ impl FlowBook {
             };
             self.pop_release();
             self.forget(&next.flow);
-            match delete(&next.flow, next.released_ns) {
-                Ok(true) => removed += 1,
-                Ok(false) => {}
-                Err(e) => flush_err = join([flush_err, Some(e)]),
+            let (flow_removed, err) = delete(&next.flow, next.released_ns);
+            if err.is_some() {
+                flush_err = join([flush_err, err]);
+            }
+            if flow_removed {
+                removed += 1;
             }
         }
         (removed, flush_err)

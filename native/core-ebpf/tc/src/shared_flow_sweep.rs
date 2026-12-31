@@ -18,7 +18,7 @@
 //! | W4 | sweep: a scan error is the `scan` failure with the error | :373-375 |
 //! | W5 | sweep: a candidate userspace still references is retained, not deleted | :479-481, 386-388 |
 //! | W6 | sweep: a candidate that is gone (ENOENT) or changed since the scan is skipped; else its generation is deleted and counted when removed | :482-498, 389-398 |
-//! | W7 | sweep: a delete error other than ENOENT is the `delete` failure, errors joined, the rest still processed | :389-395 |
+//! | W7 | sweep: a delete error other than ENOENT is the `delete` failure, errors joined flat and de-duplicated over the pass (`(a | b | c)`, W-2), the rest still processed; a candidate whose delete removed the original entry but failed on the token entry is not counted | :389-396, sing multi.go:23-49 |
 //! | W8 | sweep: removals accumulate across partial passes (reset when the scan restarted); a complete pass reports entries − removed (floored at 0), resets the count and is known | :382-384, 400-411 |
 //! | W9 | purge: interface 0 or budget 0 is EINVAL; a new interface resets the purge scan | :425-440 |
 //! | W10 | purge: every entry of the interface has its generation deleted; a scan error returns 0 with the scan's completeness; the first delete error stops with the count so far | :441-469 |
@@ -78,12 +78,28 @@ fn errno(e: core_ebpf_maps::Errno) -> KernelError {
     KernelError::errno(e.0)
 }
 
-/// sing `E.Errors(a, b)` of two errors (de-duplicated by text).
-fn join(a: Option<KernelError>, b: KernelError) -> KernelError {
-    match a {
-        None => b,
-        Some(a) if a.message == b.message => a,
-        Some(a) => KernelError { errno: None, message: format!("({} | {})", a.message, b.message) },
+/// sing `E.Errors(sweepErr, removeErr)` folded over a pass (W-2, review §159.2): the members are
+/// kept flat (`ExpandAll` of the multi-error built so far) and de-duplicated by text over the
+/// whole set, so three different errors read `(a | b | c)` (sing common/exceptions/multi.go:23-49).
+#[derive(Default)]
+struct Errors(Vec<KernelError>);
+
+impl Errors {
+    fn push(&mut self, e: KernelError) {
+        if !self.0.iter().any(|x| x.message == e.message) {
+            self.0.push(e);
+        }
+    }
+
+    fn finish(mut self) -> Option<KernelError> {
+        match self.0.len() {
+            0 => None,
+            1 => self.0.pop(),
+            _ => {
+                let text: Vec<&str> = self.0.iter().map(|e| e.message.as_str()).collect();
+                Some(KernelError { errno: None, message: format!("({})", text.join(" | ")) })
+            }
+        }
     }
 }
 
@@ -139,7 +155,7 @@ impl FlowSweeps {
             usage_known: scan.complete,
             ..Default::default()
         };
-        let mut sweep_err = None;
+        let mut sweep_err = Errors::default();
         if scan.restarted {
             self.removed = 0;
         }
@@ -151,7 +167,7 @@ impl FlowSweeps {
                 Candidate::Failed(e) if e.errno == Some(libc::ENOENT) => {}
                 Candidate::Failed(e) => {
                     result.failure = sweep_failure::DELETE;
-                    sweep_err = Some(join(sweep_err, e));
+                    sweep_err.push(e);
                 }
             }
         }
@@ -161,7 +177,7 @@ impl FlowSweeps {
             self.removed = 0;
             result.usage_known = true;
         }
-        (result, sweep_err)
+        (result, sweep_err.finish())
     }
 
     /// W9/W10: shared_network_flow.go:421-470 `PurgeInterfaceFlows` past the backend checks:
@@ -203,7 +219,8 @@ impl FlowSweeps {
         let mut removed = 0;
         for (key, value) in std::mem::take(&mut self.candidates) {
             let flow = FlowHandle::from_original(key, value.token_addr, listener_port, value.generation);
-            if let Err(e) = delete_flow_generation(maps, &flow) {
+            // shared_network_flow.go:462 takes only the error
+            if let (_, Some(e)) = delete_flow_generation(maps, &flow) {
                 return (removed, scan.complete, Some(e));
             }
             removed += 1;
@@ -232,9 +249,10 @@ fn remove_orphaned_candidate(
         Err(e) if e.errno == Some(libc::ENOENT) => Candidate::Done(false),
         Err(e) => Candidate::Failed(e),
         Ok(current) if current != *seen => Candidate::Done(false),
+        // :389-398: with an error the candidate is not counted, removed or not
         Ok(_) => match delete_flow_generation(maps, flow) {
-            Ok(removed) => Candidate::Done(removed),
-            Err(e) => Candidate::Failed(e),
+            (removed, None) => Candidate::Done(removed),
+            (_, Some(e)) => Candidate::Failed(e),
         },
     }
 }
