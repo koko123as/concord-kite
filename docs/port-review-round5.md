@@ -2831,3 +2831,29 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 **给 b1b 的落地顺序建议（推断）**：B6 先做 K2、K3、K4、K5、K10（shared 部分）→ B1c 做 K6、K7、K10（cgroup 部分）→ K1 可在 B6 或 B1c 第一个落地时一起做（TC 阶段同时改用快照）→ B1d 做 K8；K9 跨 B1c/B1d，建议 B1d 接 udp NAT purge 时一起做。每条按规则一单测并注上游 文件:行号。
 
 **结论：§147.4 的「克隆」担忧关闭（每次现读、Arc 不替换）；接口变化相关的未实现行为 K1–K10 列为 B6/B1c/B1d 待办，其中 K4 是「现有空钩子没有上游对应、不应实现」的反向项。**
+
+## §154 第十八轮：逐项审——B6 第 1–3 步 wip/feat/r18-b6-shared-abi @9c3a4fe、diag TC status wip/feat/r18-diag-tc-status @6edea93（review-r18 第 2 段，约 22:35 CST）
+
+通用（确认）：两分支作者均 fk-box bot、无 Co-authored-by；零 Go（`git ls-tree -r` 检查空）；新增行无本机路径；`git merge-tree --write-tree d02153c <头>` 均无冲突（可直接叠到批 32b 之上）。
+
+### 1. B6 b9f0b1c（SN1–SN16，tc/src/shared_network.rs）→ **通过（确认）**
+- 对照 sing-ebpf 57b271b internal/core/shared_network_abi.go 与 shared_network_policy.go 逐项：grace 1s（abi:16）；UDP 超时 < 最小值报错、整秒向上取整、> u32::MAX 报错（abi:54-66）；策略/bypass-flow 标志组与 `bypassFlowCacheRequired`（abi:177-196）；listener key 编码、unmap、族不一致文本（abi:198-217 + cgroup_abi.go:307-322 `encodeAddress` 先 Unmap）；`sharedNetworkAddress` 按族解码与错误文本（abi:224-233）；MAC 拷贝（abi:235-237）；两种 handle 构造与 `listenerKey` 往返、`InterfaceIndex` nil→0（abi:118-134、239-268）；sweep failure 四个短语（abi:150-153）；compileHostPrefixes 去映射/去重/按族排序（policy.go:8-35）。均一致。
+- 非阻塞（确认）：注释里的上游行号普遍偏 1–2 行（如 UDP 超时写 :52-64，实为 :54-66；listener key 写 :199-218，实为 :198-217；flags 写 :157-176，实为 :156-175），建议顺手校正。SN16 分歧说明措辞自相矛盾（先说 Go 保留 zone 又说 PrefixFrom 去掉），结论（无影响）正确，可改为「PrefixFrom 去 zone，IpAddr 无 zone，结果相同」。
+
+### 2. B6 45a6dc6（SP1–SP10，tc/src/shared_network_policy.rs）→ **通过（确认）**
+- `policy_flags` 与 shared_network_policy_runtime.go:255-276 `updatePolicyFlagsLocked` 逐行一致（先取 BYPASS_FLOW_CACHE、清策略组、vector→sharedFlags∧组、需要时补 cache 位、或回）。守卫顺序：source CIDR 先 LPM 门（:18-23，计四表之和）；MAC 容量先于 nil 检查（:55-57）；bypass CIDR 先 LPM 门后容量（:95-100）；host 地址 compile 后容量（:184-187）；populate 两个 Cause 文本（:65、:71）；MAC 批写 key 补零 value=1、空表不写（:78-90）。上限 65536/4096/4096/1024 与 policy.go:18-19、policy_runtime.go:18-19 一致。
+- 备注（推断）：`MAX_SOURCE_CIDR_POLICY_ENTRIES` 本步未用（上游 initializeSourceCIDRPolicy 也不查它），留待后续步骤确认用途。
+
+### 3. B6 9c3a4fe（SF1–SF11，tc/src/shared_flow_release.rs）→ **有条件：须修 1 处（确认）**
+- 与 shared_network_flow_release.go 对照：retain/releaseReference/deferRelease/ReleaseFlow/forget（含 >1024 收缩）/superseded/nextRelease/noteUsage 滞回/NextFlowReleaseDelay/FlushReleasedFlows 的 EINVAL、按序弹出、先 forget 后 delete、遇未到期即停、错误 E.Errors 合并后继续——逐项一致（:134-314）。monotonicNS（:40-42 `max(time.Until(now),0)`）一致。
+- **须修 SF-1（确认）**：`flush_released` 的 `delete` 回调签名是 `Result<bool, TcError>`，无法表达上游「已删除且同时出错」：`deleteReleasedFlowLocked`→`deleteFlowGenerationLocked` 在原始键删成功后 `return removed, b.deleteTokenGenerationLocked(flow)`（shared_network_flow.go:296），即 removed=true 与 token 删除错误可同时返回；上游 `FlushReleasedFlows` 对此既 `removed++` 又合并错误（flow_release.go:288-293）。端口在这种情况下少计一次 removed。修法：回调改为返回 `(bool, Option<TcError>)`（或等价结构），两者分别处理；加一单测「removed=true + 错误 → removed 计 1 且错误被合并」，注 shared_network_flow.go:296 / flow_release.go:288-293。
+- 非阻塞（推断）：SF11 用 VecDeque，仅在**完全清空**时收缩；上游 chunk 链在持续不清空的队列上也会逐块释放已消费内存。分歧说明里写了「drained 时收缩」，建议补一句「持续非空时保持峰值容量」。
+- CI：run 52975875304（wip/ci/r18-b6-shared @45a6dc6，未含 9c3a4fe）读时 concordd/panel/ext/privileged-tc 成功，core、core-ebpf 运行中（确认）。9c3a4fe 尚无 run（推断：需 b1b-b 另行 dispatch）。
+
+### 4. diag TC status：6bfbac7（T1–T9，tc/src/tc_diagnostics.rs 等）+ 6edea93（S14）→ **代码通过（确认）**
+- `tc_diagnostics` 对 sing-ebpf runtime/api.go:146-230 `TCDiagnostics` 逐支一致：nil→零值；namespace Path（tc_namespace.go:50-59，关闭后空）；delivery 名与 index（无 attrs→0）；routing 四字段；attachment mode（跳空、一致取之、不同为 mixed）；backend SelectionSnapshot（关闭→空）；delivery 存在时 UDP mode/fallback 覆盖、delivery_link/delivery_hook、shared_redirect 循环「仅 Ethernet 时 break，非 Ethernet 先写 ordinary」、udp_delivery 的 verify(mode,"attach")+fallback 再被 link 的 selection 覆盖；最后删 udp_sk_lookup；计数与 priority。
+- S14 `tc_status` 对 sing-box diagnostics_snapshot.go:127-150 一致（backend_mode 固定 socket_assign，health_status 三分支顺序 requires_rebuild → attachment_count==0 → attached）。未接部分（`tc.` 前缀 selections :127、health/reconcile 时间与 degraded/recovering 调整、代际、sweep 计数，以及 selection.go:71-127 的派生条目）已在模块头登记，可接受；注意因派生条目未移植，`udp_delivery` 在无 link selection 时以默认 selection 起算（与上游会读到加载程序的 udp_sk_lookup 不同），已被登记覆盖（推断）。
+- 锁（推断）：S14 在 `Interfaces` 锁内调用 `tc_diagnostics`，其内再取 namespace 与 backend 的锁；janitor/规则集取 backend 走 CurrentTcBackend 不经 Interfaces（§113），未见反向嵌套。
+- 基点：b56521d 合的是作废的旧批 32（b0898d9）+ diag-runtime；与 d02153c 无冲突（确认），入批时由 integrate 叠到新批 32b 之上即可。CI：run 52975913449（wip/ci/r18-diag-tc-status）读时运行中（确认）。
+
+**结论：b9f0b1c、45a6dc6、6bfbac7+6edea93 代码通过（入批以各自 run 全绿为准）；9c3a4fe 有条件——修 SF-1（delete 回调需同时返回 removed 与错误）后通过。**
