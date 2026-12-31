@@ -579,3 +579,16 @@ requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 
 |---|---|---|
 | 致命 accept 错误后监听 fd 立即关闭，端口立即释放（listener_tcp.go:124） | 监听 fd 保持打开（已 shutdown，不再接受连接）直到 `ProdListener::close` | 推断无可观测影响：shutdown 后的监听套接字不再完成握手，上游同端口之后也只在 `Close`→重建时复用；不加用例 |
 | 之后 `Close` 多返回一条 `close tcp4 …: use of closed network connection`（listener.go:146-168） | `close` 返回 `Ok(())`，不多报这条错误 | 若以后需要对齐 Close 错误文本，在 `ProdListener` 记录致命关闭并让 `close` 返回该 OpError，加用例对照 |
+
+## core-ebpf：L11 ext 的 inbound 类型与 UDP 批读（wip/feat/r17-l11-ext，review §142 非阻塞）
+
+`ext/src/tc_conn.rs`：上游 TC 监听收到的流以 sing-box inbound 类型 `ebpf`（e04d310 `constant/proxy.go:5` `TypeEBPF`）进路由；
+concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字取监听名（`TcConnDeps::inbound_info`）。
+`tc/src/tc_udp_loop.rs`：上游 Linux 上 `loopUDPIn`（listener_udp.go:110-120）先建
+`udpio.NewOOBPacketBatchReadWaiter`（`common/udpio/oob_batch_linux.go:69-84`：recvmmsg 批读、`UDP_GRO`、`SO_RXQ_OVFL`）走
+`loopUDPInOOBBatch`；本移植只有单次 `recvmsg` 路径（L11u1–6，即上游批读器建不成时的路径）。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| eBPF 流的 inbound 类型是 `ebpf`，按类型的规则（如 `IN-TYPE,TPROXY`）不命中它（constant/proxy.go:5） | inbound 类型为 TProxy：`IN-TYPE,TPROXY` 类规则会命中 eBPF 流；按名字（NetProxy 的 `inbound: ebpf-in`）路由不受影响 | 用例 `tc_conn::tests::inbound_info_is_tproxy_named` 锁定现状；concord 有 eBPF inbound 类型后改用它并改该用例 |
+| Linux 上 UDP 以 recvmmsg 批读，开 `UDP_GRO` 时一次读出 GRO 合并段再拆分，开 `SO_RXQ_OVFL`（oob_batch_linux.go:69-84） | 每个数据报一次 `recvmsg`（16 KiB 缓冲 + 1024 字节 OOB），不开 GRO/RXQ_OVFL | 推断仅吞吐差异，逐报语义同上游非批路径（listener_udp.go:140-167）；以后移植批读器时加 B 系用例对照 oob_batch_linux.go |
