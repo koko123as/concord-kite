@@ -3825,3 +3825,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **批 45 审查：过**（LN1–LN4、G2/G4/G5、SD9 行为清单齐、上游行号均对；差异 5 条均可接受；无正确性/死锁问题）。合入前提：编码2 快通道 run 53045868185（@ffa85b1）、53046155123（@3113b1f）、53046315012（@2102983，core-ebpf/ext/privileged-tc 三绿）VERDICT GREEN（确认 ck-cgi14），批 45 预跑 jobs=all 全部非跳过作业绿。
 - 编码1 的 138df56 及须修项提交不在本批，留批 46（确认）。
+- CI 与推送：批 45 预跑 run 53049577847（wip/ci/m-r25-2 @761556a，jobs=all）panel/concordd/core/core-ebpf/core-ebpf-ext/core-ebpf-privileged-tc/build 七作业全绿，VERDICT: GREEN（确认）。批 45 = b5c67ce → 761556a（merge 2102983，无冲突）；**已推入** integrate/ebpf b5c67ce → 761556a（快进，只推一次）（确认）。下一节 §195。
