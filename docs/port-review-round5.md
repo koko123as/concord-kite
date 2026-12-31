@@ -3298,3 +3298,25 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 本提交 P9 / P10 / `disable_udp_release_observer` 用 `format!("{} | {}")` / `join(" | ")` 手拼，缺括号、不去重、不展开：Go 为 `load eBPF cgroup programs: (ringbuf rejected | close ring)`，这里得 `…: ringbuf rejected | close ring`（p9/p10 单测断言的就是无括号文字，确认）。
 - 建议：`disable_udp_release_observer` 返回 `Option<SingError>`（`join_errors([close, update])`），三处外层改 `join_errors([Some(load_err), Some(disable_or_cause)])`；p9/p10 期望改带括号；补一条「关读取器与改写 control 都失败 → `(load | close | update)` 三段展开」的单测。
 - 其余通过。CI：本提交尚无 wip/ci run（确认）。
+
+## §177 第二十轮：审 A3 PrepareCgroup 前置检查 @dbc0363（854e5d1..dbc0363，R1–R9）；批 35 预备合并记录（机动-r20 第 2 段，约 23:35 CST）
+
+### dbc0363 `tc/src/cgroup_prepare.rs`（对照 sing-ebpf 57b271b cgroup_backend.go:152-213）
+| # | 对照 | 结论 |
+|---|---|---|
+| R1 | cgroup_policy_runtime.go:12-25 五个容量 1..=1<<20（cgroup_abi.go:31），文字 `invalid eBPF <name> map capacity: <v>` | 一致（确认）；Go 遍历 map 字面量顺序随机，这里固定 tcp_redirect→…→socket_bypass，提交写了「决定 + NetProxy 不写容量 + 理由」，接受 |
+| R2 | :160-165 + cgroup_netns.go:38-56 关→0；开→先探 helper、监听器 cookie 非 0 直接用、否则 SO_NETNS_COOKIE、0 拒绝；三段文字 | 一致（确认） |
+| R3 | :166-169 bypass marks 在地址检查之前 | 顺序一致（确认） |
+| R4/R5 | :170-187 先 Masked 再判族（IPv6 还拒 4in6）再 ValidateRedirectPrefix | 一致（确认） |
+| R6 | :188-196 三条缺地址/无族错误，判定顺序 | 一致（确认） |
+| R7 | :197-203、redirect_address.go:67-79 UDP 才算；<5s 拒、向上取整、>u32 拒；文字用 Go Duration 格式 | 一致（确认） |
+| R8 | :204-207 LPM 门 scope "UID" | 一致（确认） |
+| R9 | :208-213 空路径取 cgroup2 根 | 一致（确认）；之后的 memlock / validateCgroup2Mount（:214-220）不在本段，属下一段 |
+- 错误分类（invalid/kernel）不改文字，不影响对齐（确认）。**dbc0363 通过**，无需修。CI：wip/ci/r20-cgroup-backend-1 run 52990784253（@dbc0363，读时在跑）。
+
+### 批 35 预备（wip/integrate/batch35 = wip/ci/r20-batch35-pre @77fd9f2，基于 integrate/ebpf 99f725a）
+- 顺序：快进 d390f47（快通道单独提交）→ e841940 D1 c610350 → 39cc27c B1c 245a5eb → 61c0a6b diag-extra bec4d60 → 77fd9f2 B5 c87854e（确认）。
+- diag-extra 手解（§167 所列手解点全部命中）：`RuntimeView`/`Default`/`RuntimeParts`/`runtime_view`/`ListenerRuntime`/`view()`/listener `diagnostics_runtime`/S13 测试字面量取 B1d `udp`/`self_bypass` 与 diag-extra `tc_extra`/`sweep` 并集；文件头 N1–N8 与 S15 并存，「Not wired yet」只剩 cgroup selections、cgroup/shared UDP、udp.receive、cgroup 队列溢出、恢复以外的计数与样本、last error（确认）。
+- 定案①落实：`append_backend_selections(target, prefix, states)` 为唯一入口，循环体调 `core_ebpf_tc::dataplane_prod::ebpf_backend_selection`；`diagnostics_tc_extra::{backend_selection, append_tc_selections}` 删除，`apply` 调入口传 `"tc."`；X2 断言不删，改经入口（`tc.attach` 键）测；A1 私有 `fallback_attempt` 保留——self-bypass 块自身的 attempts（diagnostics_snapshot.go:82）仍用它（判断，§167 建议删它时未计这处调用）（确认）。
+- 顺带：c610350 的 d1 单测一行超 120 列，ext 不在 core-ebpf workspace（Cargo.toml exclude），CI fmt 不查；合并提交里一并 rustfmt（确认）。
+- 预跑：本机 core-ebpf-config 267/0、`cargo fmt --all --check` 过、core-ebpf-tc 见队列；ext 本机无 core-src 编不了，以 run 52990869996（jobs=all）为准（确认）。
