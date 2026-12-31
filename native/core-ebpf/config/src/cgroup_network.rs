@@ -264,12 +264,22 @@ pub trait ExpirySweeper: Send + Sync {
     fn request_expiry_sweep(&self);
     /// `UDPRecoveryScheduler.Stop` (cgroup_recovery.go:55-57).
     fn stop(&self) {}
+    /// `UDPRecoveryScheduler.Enqueue` (cgroup_recovery.go:60-64).
+    fn enqueue(&self, _event: crate::udp_recovery::UdpReleaseEvent) -> bool {
+        false
+    }
+    /// `UDPRecoveryScheduler.RequestSweep` (cgroup_recovery.go:66-70).
+    fn request_sweep(&self) {}
+    /// `UDPRecoveryScheduler.ReaderFailed` (cgroup_recovery.go:84-88).
+    fn reader_failed(&self) {}
 }
 
 #[derive(Default)]
 struct RecoveryState {
     scheduler: Option<Arc<dyn ExpirySweeper>>,
     expiry_pending: bool,
+    /// `i.cgroupReleaseWait`: the release readers started (lifecycle_start.go:468).
+    release_readers: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// `i.cgroupRecoveryScheduler` with `i.cgroupRecoveryExpiryPending` under
@@ -333,6 +343,45 @@ impl CgroupRecoverySlot {
         }
     }
 
+    /// cgroup_recovery.go:90-94 `cgroupRecovery`.
+    fn scheduler(&self) -> Option<Arc<dyn ExpirySweeper>> {
+        self.lock().scheduler.clone()
+    }
+
+    /// RL5: cgroup_recovery.go:60-64 `enqueueCgroupRecoveryEvent`.
+    pub fn enqueue_event(&self, event: crate::udp_recovery::UdpReleaseEvent) {
+        if let Some(scheduler) = self.scheduler() {
+            scheduler.enqueue(event);
+        }
+    }
+
+    /// RL5: cgroup_recovery.go:66-70 `requestCgroupRecoverySweep`.
+    pub fn request_sweep(&self) {
+        if let Some(scheduler) = self.scheduler() {
+            scheduler.request_sweep();
+        }
+    }
+
+    /// RL5: cgroup_recovery.go:84-88 `signalCgroupRecoveryReaderError`.
+    pub fn signal_reader_error(&self) {
+        if let Some(scheduler) = self.scheduler() {
+            scheduler.reader_failed();
+        }
+    }
+
+    /// RL1: `i.cgroupReleaseWait.Add(1)` with the reader's thread.
+    pub fn add_release_reader(&self, reader: std::thread::JoinHandle<()>) {
+        self.lock().release_readers.push(reader);
+    }
+
+    /// RL4: `i.cgroupReleaseWait.Wait()` (lifecycle_close.go:116), outside the slot's lock.
+    pub fn wait_release_readers(&self) {
+        let readers = std::mem::take(&mut self.lock().release_readers);
+        for reader in readers {
+            let _ = reader.join();
+        }
+    }
+
     /// Whether a scheduler is kept (`i.cgroupRecovery() != nil`).
     pub fn is_running(&self) -> bool {
         self.lock().scheduler.is_some()
@@ -356,6 +405,9 @@ pub fn close_cgroup_backend_owner(
     let Some(backend) = backend else { return (None, Ok(())) };
     recovery.stop_scheduler();
     let result = backend.close();
+    // RL4 (review 定案④): the release readers end with the closed backend's ring buffer and are
+    // joined before the owner decides whether it is closed (lifecycle_close.go:115-120).
+    recovery.wait_release_readers();
     if backend.is_closed() {
         return (None, result);
     }
