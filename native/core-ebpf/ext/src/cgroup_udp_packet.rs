@@ -22,8 +22,8 @@
 //! - The cgroup path keeps its own client table and NAT service (Go has one per inbound): a local
 //!   cgroup data plane and a local TC one never run together, and the shared TC path keeps its
 //!   own. The cgroup release reader and the network reset reach both NATs
-//!   (`crate::tc_udp::TcUdpResets::set_cgroup`). `GET /ebpf`'s UDP session count and NAT
-//!   counters still read the TC path's only.
+//!   (`crate::tc_udp::TcUdpResets::set_cgroup`), and `GET /ebpf`'s UDP session count and NAT
+//!   counters add both paths (`crate::tc_udp::TcUdpStats::set_cgroup`, N12–N13).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};

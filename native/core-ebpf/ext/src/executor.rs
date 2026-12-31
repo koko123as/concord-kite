@@ -728,6 +728,8 @@ impl EbpfExecutor<'_> {
             let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
             let nat = deps.nat(timeout);
             interfaces.lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set_cgroup(&nat);
+            // GET /ebpf: the cgroup path's sessions and NAT counters with the TC path's (N12-N13)
+            self.state.udp_stats.set_cgroup(&nat, &deps.table);
             Some(crate::cgroup_udp_packet::CgroupUdpStart { deps, nat })
         } else {
             None

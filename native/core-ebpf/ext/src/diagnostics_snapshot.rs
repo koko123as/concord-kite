@@ -54,7 +54,8 @@
 //! B1d remainder (NAT and self-bypass statistics, sing-box e04d310):
 //! - N1 `udp.nat` is the sum of the local UDP NAT's diagnostics and the shared packet-rewrite
 //!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
-//!   this build has no shared rewrite NAT (K3), so only the local (TC) NAT is added.
+//!   this build has no shared rewrite NAT (K3); the local NAT is the TC path's with the cgroup
+//!   path's added (`crate::tc_udp::TcUdpStats`, N13).
 //! - N2 the NAT's diagnostics are the service's counters (`udpNATService.diagnostics`,
 //!   udp_nat.go:504-530; field mapping ported and tested in core_ebpf_udp_nat::service) and they
 //!   reach the response JSON under `udp.nat` (adapter/ebpf.go:156, :311-335).
@@ -62,7 +63,8 @@
 //!   cgroup-only admission failures stay zero and out of the JSON (`omitempty`,
 //!   adapter/ebpf.go:329-334; read only with a cgroup backend, diagnostics_snapshot.go:340,
 //!   :368-373, which this build does not start).
-//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325).
+//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325): the TC and
+//!   cgroup paths' tables added (`crate::tc_udp::TcUdpStats`, N12).
 //! - N5 `udp.reply_sockets` is the reply-socket pool's snapshot (diagnostics_snapshot.go:376,
 //!   udp_reply_socket_pool.go:97).
 //! - N6 the self-bypass block is filled only when the local path is enabled and a self-bypass
