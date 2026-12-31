@@ -242,6 +242,7 @@ fn backend(h: &FakeHost, w: &Writer) -> TcBackend {
         self_map_external: false,
         self_storage_external: false,
         host_addresses: Box::new(h.clone()),
+        listener_sockets: None,
     };
     let prepared = crate::delivery_backend_prod::tests::prepared(true, false);
     TcBackend::assemble(&prepared, loaded, || Ok(())).unwrap()

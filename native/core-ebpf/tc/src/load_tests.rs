@@ -322,5 +322,6 @@ fn parts() -> TcObjectParts {
         returns: None,
         return_fragments: None,
         host_addresses: Box::new(crate::host_policy::tests::FakeHost::default()),
+        listener_sockets: None,
     }
 }

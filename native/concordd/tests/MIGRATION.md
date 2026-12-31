@@ -556,3 +556,16 @@ EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变
 | `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
 | `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
 | `src/gen.rs` `gen_root_policy` 的 `接管 Root 进程需在 include-android-user 中包含 Android 用户 0` | 同名用例，期望改为 NetProxy 原文 `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0` | inbound/config.go:303（review §98 建议）；docs/ebpf-config.md §12.2 同步 |
+
+## core-ebpf：B7 原生 netkit 加载与 direct-listener reload 未完成部分（wip/feat/b1b-b6）
+
+已移植（`tc/src/native_load.rs` NL1–NL4，`TcBackend::{load_private_lookup, load_netkit_delivery_programs}`）：
+sing-ebpf 57b271b `internal/core/tc.go` LoadPrivateLookup（1376-1411）的 requireUsable / `stale private delivery entry`
+检查、gate 写 key 0=`[ifindex, generation]` 后 Freeze、失败关闭 collection；LoadNetkitDeliveryPrograms（1325-1349）的
+requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 section / 内核名 / attach 类型与顺序。以下仍未移植，暂无用例：
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| `LoadPrivateLookup` 的内核侧：`BPFGen.LoadPrivateLookup()`，map 改名 `sb_private_ctl/sb_private_sock/sb_private_gate`、程序 `sb_private_lkup`，`private_control_map`/`private_listeners` 换成 runtime 的 `tc_control`/`tc_listener_sockets`（tc.go:1385-1401），gate `Freeze`（BPF_MAP_FREEZE） | `AyaTcObjects` 用 `TcObjects::load_private_lookup` 默认实现，返回 `native netkit delivery is not available in this port`（NL4）；loader 侧 `plan::private_lookup` + `PRIVATE_LOOKUP_REPLACEMENTS` 已有（`loader/tests/privileged.rs::private_lookup_reuses_tc_control`） | 待 B2d（StartTcDataPlane/EnableTcBackend）确定生产对象字节来源后，在 `AyaTcObjects` 实现（需 private_lookup 对象字节、bpffs pin 目录、MapData 冻结），特权用例在 CI `core-ebpf-privileged-tc` 跑 |
+| `LoadNetkitDeliveryPrograms` 的内核侧：`loadObjectPrograms(load, b.runtime.maps, …)`，程序带 `AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`（tc.go:1343-1348） | 同上，`TcObjects::load_native_programs` 默认返回同一错误；B6 决定已确认此错误走 netkit_hook_unavailable → TCX/clsact 回退，候选不失败 | 同上；aya 0.16 的 `SchedClassifier::load` 不带 expected attach type，内核 netkit/tcx link 对 SCHED_CLS 是否要求 expected attach type 需特权 CI 核实（推断不要求） |
+| `RegisterTCPListener` 遇 SOCKMAP 拒 TCP listener（EOPNOTSUPP）且程序未暴露、后端未启用时的 direct-listener reload：`useDirectTCPListenersLocked` 以 `classifier/isolated_delivery_legacy` 重载 `tcProgramDeliveryIngress`，TCP 改按端口直连（tc.go:824-833、954-980） | `TcObjects::use_direct_tcp_listeners` 默认返回 `direct TC listener program reload is not available in this port`，注册返回 `register TC eBPF TCP listener: operation not supported` 与之 join 的错误（`listener_prod` LP2）——即 Go reload 失败时的结果 | 与上两项同批在 `AyaTcObjects` 实现（重载单个程序并替换 programs 中的 delivery 程序），加特权用例 |

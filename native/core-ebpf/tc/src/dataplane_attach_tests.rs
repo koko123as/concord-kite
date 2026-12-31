@@ -85,12 +85,12 @@ fn t1_roles_sorted() {
 fn t2_missing_interfaces() {
     let mut ops = Ops { index: 7, ..Default::default() };
     let mut attached = Vec::new();
-    let (a, r) = attach_tc_interfaces::<_, Lock>(
+    let (a, r) = attach_tc_interfaces::<_, Lock, ()>(
         &mut ops,
         "wlan0",
         &["eth9".into()],
-        |n| Ok(n != "eth9"),
-        |ops, n, role| {
+        |n| Ok((n != "eth9").then_some(())),
+        |ops, n, (), role| {
             attached.push(n.to_owned());
             attach_tc_interface_with_lock(
                 ops,
@@ -107,15 +107,15 @@ fn t2_missing_interfaces() {
     assert!(r.is_ok());
     assert_eq!(attached, ["wlan0"]);
     assert_eq!(a.len(), 1);
-    let (a, r) = attach_tc_interfaces::<_, Lock>(&mut ops, "wlan0", &[], |_| Ok(false), |_, _, _| unreachable!());
+    let (a, r) = attach_tc_interfaces::<_, Lock, ()>(&mut ops, "wlan0", &[], |_| Ok(None), |_, _, _, _| unreachable!());
     assert!(a.is_empty());
     assert_eq!(r.unwrap_err().message, "find TC eBPF interface wlan0: Link not found");
-    let (_, r) = attach_tc_interfaces::<_, Lock>(
+    let (_, r) = attach_tc_interfaces::<_, Lock, ()>(
         &mut ops,
         "",
         &["eth0".into()],
         |_| Err(TcError::kernel("EPERM")),
-        |_, _, _| unreachable!(),
+        |_, _, _, _| unreachable!(),
     );
     assert_eq!(r.unwrap_err().message, "find TC eBPF interface eth0: EPERM");
 }
@@ -125,12 +125,12 @@ fn t2_missing_interfaces() {
 #[test]
 fn t3_failure_closes_in_reverse() {
     let mut ops = Ops { index: 7, ..Default::default() };
-    let (a, r) = attach_tc_interfaces::<_, Lock>(
+    let (a, r) = attach_tc_interfaces::<_, Lock, ()>(
         &mut ops,
         "",
         &["a".into(), "b".into(), "c".into()],
-        |_| Ok(true),
-        |ops, n, role| {
+        |_| Ok(Some(())),
+        |ops, n, (), role| {
             if n == "c" {
                 return (None, Err(TcError::kernel("boom")));
             }
@@ -154,12 +154,12 @@ fn t3_failure_closes_in_reverse() {
     assert!(detaches[0].contains("2") && detaches[1].contains("1"), "{detaches:?}");
     // a close that fails keeps the owner and joins its error
     let mut ops = Ops { index: 7, fail_detach: Some(""), ..Default::default() };
-    let (a, r) = attach_tc_interfaces::<_, Lock>(
+    let (a, r) = attach_tc_interfaces::<_, Lock, ()>(
         &mut ops,
         "",
         &["a".into(), "b".into()],
-        |_| Ok(true),
-        |ops, n, role| {
+        |_| Ok(Some(())),
+        |ops, n, (), role| {
             if n == "b" {
                 return (None, Err(TcError::kernel("boom")));
             }

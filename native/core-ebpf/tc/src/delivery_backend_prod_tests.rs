@@ -69,6 +69,7 @@ pub(crate) fn backend(
         self_map_external: false,
         self_storage_external: false,
         host_addresses: Box::new(crate::host_policy::tests::FakeHost::default()),
+        listener_sockets: None,
     };
     TcBackend::assemble(prepared, loaded, || Ok(())).unwrap()
 }
@@ -196,12 +197,13 @@ fn pb5_private_lookup_ready() {
     assert!(!HookBackend::private_lookup_ready(&b));
 }
 
-/// PB6: tc.go:1325-1349, 1376-1411 (interim)
+/// PB6: tc.go:1325-1349, 1376-1411 (the objects' load is not ported yet, NL4)
 #[test]
 fn pb6_native_netkit_loads_are_interim_errors() {
     let c = Controls::default();
     let mut b = backend(&prepared(true, true), ALL.to_vec(), None, &c);
-    assert_eq!(HookBackend::load_private_lookup(&mut b, 3, 1).unwrap_err().message, NATIVE_NETKIT_UNAVAILABLE);
+    let generation = b.network_generation();
+    assert_eq!(HookBackend::load_private_lookup(&mut b, 3, generation).unwrap_err().message, NATIVE_NETKIT_UNAVAILABLE);
     assert_eq!(
         HookBackend::load_netkit_delivery_programs(&mut b, false, false).unwrap_err().message,
         NATIVE_NETKIT_UNAVAILABLE

@@ -417,27 +417,36 @@ fn o10_attach_reads_descriptors_only_when_attaching() {
 }
 
 /// O10: the start's `lockAndAttachInterface` (tc_dataplane.go:332-351) reads no descriptor itself:
-/// a link that is gone, or one renumbered under the lock, leaves the programs unexposed; a
-/// successful attach exposes them through the filter it attached.
+/// a link of an unsupported framing, or one whose name is gone or renumbered by the time the
+/// attach checks it under the lock (tc_dataplane.go:455-466), leaves the programs unexposed; a
+/// successful attach exposes them through the filter it attached. The link is the one the caller
+/// found (A5: no second lookup).
 #[test]
 fn o10_lock_and_attach_reads_descriptors_only_when_attaching() {
     use crate::dataplane_prod::lock_and_attach;
     let index = test_index() + 3;
     let b = tc_backend(programs());
     let mut nl = Nl::default();
-    let (gone, r) = lock_and_attach(&mut nl, &b, false, 7, "eth9", LOCAL);
-    assert!(gone.is_none());
-    assert_eq!(r.unwrap_err().message, crate::dataplane_attach::LINK_NOT_FOUND);
-    assert!(!b.programs_exposed(), "a missing link reads no descriptor");
+    let odd = LinkInfo { index, encap_type: "infiniband".into(), hardware_addr_len: 20 };
+    let (none, r) = lock_and_attach(&mut nl, &b, false, 7, "tun9", &odd, LOCAL);
+    assert!(none.is_none());
+    assert!(r.unwrap_err().message.contains("unsupported link encapsulation infiniband"));
+    assert!(!b.programs_exposed(), "an unsupported link reads no descriptor");
+    // the name is gone by the time the attach checks it under the lock
+    let raw = LinkInfo { index, encap_type: "none".into(), hardware_addr_len: 0 };
+    let (gone, r) = lock_and_attach(&mut nl, &b, false, 7, "rmnet9", &raw, SHARED);
+    assert!(gone.is_none(), "the owned lock is released");
+    assert!(r.is_err());
+    assert!(!b.programs_exposed(), "a vanished link reads no descriptor");
     // shared role + MAC policy on a raw-IP link is refused before any filter
-    nl.links.insert("rmnet9".into(), LinkInfo { index, encap_type: "none".into(), hardware_addr_len: 0 });
-    let (left, r) = lock_and_attach(&mut nl, &b, true, 7, "rmnet9", SHARED);
+    nl.links.insert("rmnet9".into(), raw.clone());
+    let (left, r) = lock_and_attach(&mut nl, &b, true, 7, "rmnet9", &raw, SHARED);
     assert!(left.is_none(), "the owned lock is released");
     assert!(r.is_err());
     assert!(!b.programs_exposed(), "a refused attach reads no descriptor");
     assert!(nl.attached.is_empty());
     // a shared-only attach reads the shared program only
-    let (a, r) = lock_and_attach(&mut nl, &b, false, 7, "rmnet9", SHARED);
+    let (a, r) = lock_and_attach(&mut nl, &b, false, 7, "rmnet9", &raw, SHARED);
     r.unwrap();
     let fds: Vec<i32> = nl.attached.iter().map(|(_, s)| s.program_fd).collect();
     assert_eq!(fds, vec![24]);

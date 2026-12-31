@@ -34,10 +34,11 @@ use crate::config::PreparedTc;
 use crate::control::{ControlWriter, TcControlState};
 use crate::error::join;
 use crate::host_policy::{replace_host_address_policy, HostAddressMaps, MAX_HOST_ADDRESS_POLICY_ENTRIES};
-use crate::listener::{ListenerInputs, TcListenerState};
+use crate::listener::{ListenerInputs, ListenerMap, TcListenerState};
+use crate::listener_prod::{socket_protocol, MissingListenerMap};
 use crate::TcError;
 use core_ebpf_abi::tc::flag;
-use core_ebpf_selfbypass::selection::BackendSelection;
+use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 
 /// `tcRuntime` (tc.go:177-200): the loaded object's maps and programs. `close` releases them,
 /// leaving an externally supplied self-bypass map / storage to its owner.
@@ -47,6 +48,28 @@ pub trait TcObjects: Send {
     /// the object did not load it.
     fn program_fd(&self, _kernel_name: &str) -> Option<i32> {
         None
+    }
+    /// tc.go:954-980 `useDirectTCPListenersLocked`'s program swap (the legacy delivery program
+    /// for `tcProgramDeliveryIngress`): `Ok(close error)` once swapped. Not available in this port
+    /// yet (see [`crate::listener_prod`]).
+    fn use_direct_tcp_listeners(&mut self) -> crate::listener::DirectReload {
+        Err(TcError::kernel(crate::listener_prod::DIRECT_RELOAD_UNAVAILABLE))
+    }
+    /// NL2: tc.go:1385-1401 `BPFGen.LoadPrivateLookup` + `NewCollectionWithOptions` with
+    /// `private_control_map` / `private_listeners` replaced by this object's `tc_control` /
+    /// `tc_listener_sockets`. Not loaded by this port's objects yet (NL4).
+    fn load_private_lookup(&self) -> Result<Box<dyn crate::native_load::PrivateLookupCollection>, TcError> {
+        Err(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE))
+    }
+    /// NL3: tc.go:1343-1348 `loadObjectPrograms(load, b.runtime.maps, selections)` over the plain
+    /// (or, with `storage`, the storage) TC object, one owned program per selection, in order. Not
+    /// loaded by this port's objects yet (NL4).
+    fn load_native_programs(
+        &self,
+        _storage: bool,
+        _selections: &[crate::native_load::NativeProgramSelection],
+    ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
+        Err(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE))
     }
 }
 
@@ -75,6 +98,8 @@ pub struct LoadedTc {
     pub self_storage_external: bool,
     /// tc.go:1211-1212 `maps["tc_host_ipv4"]`, `maps["tc_host_ipv6"]`
     pub host_addresses: Box<dyn HostAddressMaps>,
+    /// tc.go:812, 861 `maps["tc_listener_sockets"]` (`None` when the object has none)
+    pub listener_sockets: Option<Box<dyn ListenerMap + Send>>,
 }
 
 struct Inner {
@@ -93,6 +118,9 @@ struct Inner {
     host_maps: Box<dyn HostAddressMaps>,
     host_ipv4: Vec<[u8; 4]>,
     host_ipv6: Vec<[u8; 16]>,
+    listener_sockets: Option<Box<dyn ListenerMap + Send>>,
+    /// `b.selections` (the listener's `tcp_listener` / `udp_listener` rejections)
+    selections: BackendSelections,
 }
 
 /// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
@@ -126,6 +154,7 @@ impl TcBackend {
             self_map_external,
             self_storage_external,
             host_addresses,
+            listener_sockets,
         } = loaded;
         let listener = listener_state(prepared.control.flags, tcp_listener_map, udp_listener_map);
         let capacity = prepared.assignment_capacity;
@@ -152,6 +181,8 @@ impl TcBackend {
                 host_maps: host_addresses,
                 host_ipv4: Vec::new(),
                 host_ipv6: Vec::new(),
+                listener_sockets,
+                selections: BackendSelections::new(),
             }),
             store,
         };
@@ -269,6 +300,71 @@ impl TcBackend {
         *host_ipv4 = previous_ipv4;
         *host_ipv6 = previous_ipv6;
         Err(e)
+    }
+
+    /// LP1-LP2: tc.go:795-836 `RegisterTCPListener`.
+    pub fn register_tcp_listener(&self, ipv6: bool, fd: i32) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, listener, listener_sockets, objects, programs_exposed, selections, .. } = &mut *g;
+        let usable = control.require_usable();
+        let direct_allowed = !*programs_exposed && control.control().enabled == 0;
+        let mut missing = MissingListenerMap;
+        let map: &mut dyn ListenerMap = match listener_sockets.as_deref_mut() {
+            Some(m) => m,
+            None => &mut missing,
+        };
+        listener.register_tcp(
+            ipv6,
+            fd,
+            usable,
+            map,
+            socket_protocol,
+            direct_allowed,
+            || match objects.as_mut() {
+                Some(o) => o.use_direct_tcp_listeners(),
+                None => Err(TcError::closed()),
+            },
+            selections,
+        )
+    }
+
+    /// LP3: tc.go:843-880 `RegisterUDPListener`.
+    pub fn register_udp_listener(&self, ipv6: bool, fd: i32) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, listener, listener_sockets, selections, .. } = &mut *g;
+        let usable = control.require_usable();
+        let map = listener_sockets.as_deref_mut().map(|m| m as &mut dyn ListenerMap);
+        listener.register_udp(ipv6, fd, usable, map, selections)
+    }
+
+    /// NL1-NL2: tc.go:1376-1411 `LoadPrivateLookup` (under `access`, as Go's read lock).
+    pub fn load_private_lookup(&self, ifindex: u32, generation: u32) -> Result<crate::delivery_hooks::Owned, TcError> {
+        let g = self.lock();
+        g.control.require_usable()?;
+        if ifindex == 0 || generation != g.control.control().network_generation {
+            return Err(TcError::kernel(crate::native_load::STALE_PRIVATE_ENTRY));
+        }
+        let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
+        crate::native_load::freeze_private_entry(objects.load_private_lookup()?, ifindex, generation)
+    }
+
+    /// NL3: tc.go:1325-1349 `LoadNetkitDeliveryPrograms`. `selfStorageActive` is the load's
+    /// `useStorage`, recorded here as `self_storage_external` (tc.go:432-433 set both from it).
+    pub fn load_netkit_delivery_programs(
+        &self,
+        private_ingress: bool,
+        reserved_headroom: bool,
+    ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
+        let g = self.lock();
+        g.control.require_usable()?;
+        let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
+        let selections = crate::native_load::netkit_delivery_selections(private_ingress, reserved_headroom);
+        objects.load_native_programs(g.self_storage_external, &selections)
+    }
+
+    /// The backend's selections (`b.selections`), for diagnostics.
+    pub fn selections(&self) -> BackendSelections {
+        self.lock().selections.clone()
     }
 
     /// tc.go:1424-1435 `programFD`: -1 (`None`) once closed or when the object did not load it;

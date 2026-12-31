@@ -570,4 +570,4 @@ fn io_text(e: &std::io::Error) -> String {
 
 #[cfg(test)]
 #[path = "delivery_hook_prod_tests.rs"]
-mod tests;
+pub(crate) mod tests;
