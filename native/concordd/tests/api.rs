@@ -194,7 +194,7 @@ fn api() {
         &[("STUB_DIR", &ts), ("STUB_DATA", &ds), ("STUB_CONCORDD", &cb.display().to_string())],
     );
     let stub = format!(
-        "#!/bin/sh\necho \"service $*\" >> \"{ts}/calls\"\ncase \"$1\" in\n  revisions) CONCORD_DIR=\"{ds}\" exec \"{cb}\" service revisions ;;\n  status) if [ -f \"{ts}/core.running\" ]; then echo \"running pid 4242\"; else echo stopped; fi ;;\n  apply) echo \"SAVED 核心未运行，启动时生效\" ;;\n  start) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  stop) rm -f \"{ts}/core.running\"; echo \"core stopped\" ;;\n  restart) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  rollback) echo \"OK 已回滚到 $2\" ;;\n  diag) echo \"diag report\" > \"{ts}/diag.txt\" ;;\n  check-settings) if [ -f \"{ts}/check.fail\" ]; then echo \"ERROR 核心配置检查失败：stub\"; else cp \"$2\" \"{ts}/check.ini\"; echo \"OK 配置检查通过\"; fi ;;\nesac\nexit 0\n",
+        "#!/bin/sh\necho \"service $*\" >> \"{ts}/calls\"\ncase \"$1\" in\n  revisions) CONCORD_DIR=\"{ds}\" exec \"{cb}\" service revisions ;;\n  status) if [ -f \"{ts}/core.running\" ]; then echo \"running pid 4242\"; else echo stopped; fi ;;\n  apply) echo \"SAVED 核心未运行，启动时生效\" ;;\n  start) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  stop) rm -f \"{ts}/core.running\"; echo \"core stopped\" ;;\n  restart) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  rollback) echo \"OK 已回滚到 $2\" ;;\n  diag) echo \"diag report\" > \"{ts}/diag.txt\" ;;\nesac\nexit 0\n",
         cb = cb.display()
     );
     write_exec(d.join("scripts/concord.sh"), &stub);
