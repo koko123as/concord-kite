@@ -80,7 +80,8 @@ jobs:
           echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
 
       # N3: the TC objects core-ebpf-tc embeds (tc/build.rs reads CORE_EBPF_TC_OBJ_DIR): tc,
-      # tc_storage (tc with tc-storage) and private_lookup from ebpf-progs, for the core's arch
+      # tc_storage (tc with tc-storage), private_lookup and shared_network from ebpf-progs, for the
+      # core's arch
       - name: TC eBPF objects (ebpf-progs, aarch64)
         working-directory: native/core-ebpf/ebpf-progs
         env:
@@ -91,9 +92,11 @@ jobs:
           mkdir -p "$out"
           rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
           build() { cargo +nightly build --release -j1 -Z build-std=core --target bpfel-unknown-none "$@"; }
-          build --bin tc --bin private_lookup
+          build --bin tc --bin private_lookup --bin shared_network
           cp "$rel/tc" "$out/tc.o"
           cp "$rel/private_lookup" "$out/private_lookup.o"
+          # B6 BL7: the shared packet-rewrite object (optional for tc/build.rs)
+          cp "$rel/shared_network" "$out/shared_network.o"
           build --bin tc --features tc-storage
           cp "$rel/tc" "$out/tc_storage.o"
           ls -l "$out"

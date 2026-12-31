@@ -644,3 +644,16 @@ fn bl_prepare_over_the_kernel() {
     b.close().unwrap();
     assert!(b.is_closed());
 }
+
+/// BL1/BL3/BL4 against the built-in object (unprivileged): both plans fit the object — every
+/// planned map and section is there (`eBPF object is missing map / program section`).
+#[test]
+fn bl_plans_fit_the_built_in_object() {
+    let Some(object) = built_in_shared_network_object() else {
+        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
+        return;
+    };
+    let i = SharedMapInputs::new(SharedMapCapacity { proxy: 32768, bypass: 16384 }, &full_policy());
+    core_ebpf_loader::rewrite::rewrite(object, &shared_maps_plan(&i)).expect("maps plan");
+    core_ebpf_loader::rewrite::rewrite(object, &shared_programs_plan(&i)).expect("programs plan");
+}
