@@ -17,7 +17,7 @@
 
 ## 剩余（按依赖顺序，均 ⬜）
 1. ✅ cgroup2 路径探测 M1–M8 已移植（config cgroup_mount.rs，cgroup_mount.go:18-121）。⬜ 后端准备 `PrepareCgroup`（sing-ebpf internal/core/cgroup_backend.go:152-356）：cgroup2 路径探测 cgroup_mount.go:18-121（仓库 src/cgroup.rs 已有旧 `cgroup2_mount`，需对照 :71-113 补进程 cgroup 解析与 mountinfo 反转义 :115）；sk_storage 支持探测 :357。
-2. 程序加载 cgroup_program.go:15-331：对象变体选择 findCgroupObjectVariant :173（directTGID×mark×storage×coarse 共 16 个 .bpf.c，native/cgroup*.bpf.c 需逐个移植到 ebpf-progs）、coarse 时间回退 :196、程序集校验 :202-241、控制 map 写入 :288。
+2. ✅ 程序加载编排 P1–P13 已移植（tc cgroup_program.rs，cgroup_program.go:15-331：LoadPrograms、四级回退、validateCgroupProgramSet、disableUDPReleaseObserver、updateCgroupControl 值），内核侧在 `CgroupProgramOps` 后（aya 实现 ⬜）。原清单：对象变体选择 findCgroupObjectVariant :173（directTGID×mark×storage×coarse 共 16 个 .bpf.c，native/cgroup*.bpf.c 需逐个移植到 ebpf-progs）、coarse 时间回退 :196、程序集校验 :202-241、控制 map 写入 :288。
 3. 挂载 cgroup_attachment.go:77-617：bpf link 优先、legacy attach 回退（:89-177，含 close 完成判定 :44）、cgroup 文件锁与实例槽 :179-260、跨 netns 共享检测 :262-320、内核程序命名/槽位 :322-416、残留回收 detachOwnedCgroupPrograms :418-510、Attach :511-569、detachProgramsLocked :578。特权，本机 skip，CI dispatch。
 4. 生命周期 cgroup_lifecycle.go:7-76（Close/IsClosed/RequiresRebuild）→ 实现 `CgroupNetworkBackend::close/is_closed`。
 5. maps/abi/runtime/socket/netd/netns/reclaim/udp_reclaim（cgroup_maps.go 313、cgroup_abi.go 322、cgroup_runtime.go 482、cgroup_socket.go 507、cgroup_netd.go 425、cgroup_netns.go 121、cgroup_reclaim.go 80、cgroup_udp_reclaim.go 225 行）。

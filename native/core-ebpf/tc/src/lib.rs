@@ -48,6 +48,7 @@ pub mod aya_load;
 pub mod backend;
 pub mod bpf_permission;
 pub mod bypass_host;
+pub mod cgroup_program;
 pub mod config;
 pub mod control;
 pub mod dataplane_attach;
