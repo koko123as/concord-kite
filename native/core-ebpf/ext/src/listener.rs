@@ -175,11 +175,11 @@ impl Inner {
             owned.udp_nat.start();
         }
         if self.local_cgroup() || self.shared_rewrite() {
-            // redirect_route.go::selectRedirectPrefixes; the route-conflict check reads the routing
-            // table, which comes with the redirect routes (B1b b.5).
-            let prefixes = core_ebpf_config::redirect::select_redirect_prefixes(&self.spec, |_, _| Ok(()))
-                .map_err(|e| e.to_string())?;
+            // redirect_route.go::selectRedirectPrefixes with SelectRedirectPrefix's
+            // checkRedirectRouteConflict (interface addresses and routes of every table).
+            let prefixes = select_redirect_prefixes_checked(&self.spec)?;
             owned.redirect = Some(prefixes);
+            owned.start.redirect = Some(prefixes);
         }
         if self.spec.data_planes.local_enabled() {
             if let Some(t) = &tracker {
@@ -241,6 +241,30 @@ impl SelfBypassClaimer for Claimer<'_> {
     fn claim(&self, _instance: u64) -> bool {
         network().claim(self.0)
     }
+}
+
+/// redirect_route.go:14-37 `selectRedirectPrefixes` over the system's routing state: the loopback
+/// is looked up once (SelectRedirectPrefix's first step, `find loopback interface`), each
+/// candidate is checked by `checkRedirectRouteConflict`.
+fn select_redirect_prefixes_checked(
+    spec: &core_ebpf_config::inbound::InboundSpec,
+) -> Result<core_ebpf_config::redirect::RedirectPrefixes, String> {
+    use core_ebpf_config::redirect::Family;
+    use core_ebpf_tc::redirect_route_netlink::NetlinkRouteSet;
+    use core_ebpf_tc::redirect_route_set::{check_redirect_route_conflict, RouteSetOps};
+    // batch 40: B5's route set (review §170) carries the check; the A3 RR duplicate is not merged
+    let mut sys = NetlinkRouteSet;
+    let lo = sys.loopback_index();
+    core_ebpf_config::redirect::select_redirect_prefixes(spec, |family, prefix| {
+        let lo = lo.as_ref().map_err(|e| core_ebpf_config::Error::new(format!("find loopback interface: {e}")))?;
+        let family = match family {
+            Family::V4 => libc::AF_INET as u8,
+            Family::V6 => libc::AF_INET6 as u8,
+        };
+        check_redirect_route_conflict(&mut sys, *lo, family, prefix)
+            .map_err(|e| core_ebpf_config::Error::new(e.to_string()))
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// The initialize phase's system calls.

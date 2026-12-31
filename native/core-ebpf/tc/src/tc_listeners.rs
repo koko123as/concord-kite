@@ -326,11 +326,28 @@ pub struct ProdListener {
     fd: Option<Arc<OwnedFd>>,
     /// L11j: `Listener.shutdown`, shared with the accept loop
     shutdown: Arc<AtomicBool>,
+    /// the bound address ([`listen_address`], or [`host_listen_address`] for the cgroup set)
+    listen: IpAddr,
+}
+
+/// A3 CL1: listener.go:41-50 without a namespace (the cgroup data plane's listeners in the host
+/// network namespace): TCP and UDP both on the unspecified address.
+pub fn host_listen_address(ipv6: bool) -> IpAddr {
+    if ipv6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    }
 }
 
 impl ProdListener {
     /// Create, configure (L7), bind to [`listen_address`] and `port`, and for TCP listen.
     pub fn open(network: ListenerNetwork, ipv6: bool, port: u16) -> Result<Self, TcError> {
+        Self::open_at(network, ipv6, port, listen_address(network, ipv6))
+    }
+
+    /// [`ProdListener::open`] bound to `listen` (A3 CL1: [`host_listen_address`]).
+    pub fn open_at(network: ListenerNetwork, ipv6: bool, port: u16, listen: IpAddr) -> Result<Self, TcError> {
         let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
         let kind = match network {
             ListenerNetwork::Tcp => libc::SOCK_STREAM,
@@ -359,7 +376,7 @@ impl ProdListener {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
         }
-        let addr = std::net::SocketAddr::new(listen_address(network, ipv6), port);
+        let addr = std::net::SocketAddr::new(listen, port);
         let (storage, len) = sockaddr(&addr);
         // SAFETY: `storage` holds a sockaddr of `len` bytes for this family.
         if unsafe { libc::bind(fd.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
@@ -371,7 +388,7 @@ impl ProdListener {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
         }
-        Ok(Self { network, ipv6, fd: Some(Arc::new(fd)), shutdown: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { network, ipv6, fd: Some(Arc::new(fd)), shutdown: Arc::new(AtomicBool::new(false)), listen })
     }
 
     /// The socket, for the accept / read loop (b.4).
@@ -386,7 +403,7 @@ impl ProdListener {
             return None;
         }
         let fd = self.fd.clone()?;
-        let local = SocketAddr::new(listen_address(self.network, self.ipv6), self.local_port().ok()?);
+        let local = SocketAddr::new(self.listen, self.local_port().ok()?);
         Some(crate::tc_udp_loop::UdpReceiver::from_parts(fd, local, self.shutdown.clone()))
     }
 
@@ -397,7 +414,7 @@ impl ProdListener {
             return None;
         }
         let fd = self.fd.clone()?;
-        let local = SocketAddr::new(listen_address(self.network, self.ipv6), self.local_port().ok()?);
+        let local = SocketAddr::new(self.listen, self.local_port().ok()?);
         Some(TcpAcceptor { fd, network: listen_network(&local), local, shutdown: self.shutdown.clone() })
     }
 }

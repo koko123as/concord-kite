@@ -76,6 +76,12 @@ impl<R: CgroupNetworkRuntime + CgroupRuntimeClose + Send> CgroupBackend<R> {
         f(&mut self.access.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// `b.recovery.access` then `b.access` (the UDP recovery queries, cgroup_socket.go:65-68).
+    pub fn with_recovery_and_state<T>(&self, f: impl FnOnce(&mut CgroupBackendState<R>) -> T) -> T {
+        let _recovery = self.recovery.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut self.access.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// cgroup_lifecycle.go:7-50 `Close` (L1–L5).
     pub fn close_backend(&self) -> Result<(), String> {
         let mut recovery = self.recovery.lock().unwrap_or_else(|e| e.into_inner());

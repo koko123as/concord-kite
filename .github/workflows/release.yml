@@ -93,7 +93,7 @@ jobs:
 
       # N3: the TC objects core-ebpf-tc embeds (tc/build.rs reads CORE_EBPF_TC_OBJ_DIR): tc,
       # tc_storage (tc with tc-storage), private_lookup and shared_network from ebpf-progs, for the
-      # core's arch
+      # core's arch, and (A3 CO) the eight cgroup variants
       - name: TC eBPF objects (ebpf-progs, aarch64)
         working-directory: native/core-ebpf/ebpf-progs
         env:
@@ -111,6 +111,16 @@ jobs:
           cp "$rel/shared_network" "$out/shared_network.o"
           build --bin tc --features tc-storage
           cp "$rel/tc" "$out/tc_storage.o"
+          # A3 CO: the cgroup.bpf.c variants core-ebpf-tc embeds for the local cgroup data plane
+          # (tgid x storage x coarse; no bypass-mark variant while its probe is unported)
+          for i in $(seq 0 7); do
+            f=() n=cgroup
+            (( i & 1 )) && f+=(cg-direct-tgid) n+=_tgid
+            (( i & 2 )) && f+=(cg-sk-storage) n+=_storage
+            (( i & 4 )) && f+=(cg-coarse-time) n+=_coarse
+            build --bin cgroup --features "$(IFS=,; echo "${f[*]}")"
+            cp "$rel/cgroup" "$out/$n.o"
+          done
           ls -l "$out"
           if strings -a "$out"/*.o | grep -E "$HOME|$GITHUB_WORKSPACE|$RUNNER_TEMP|runner"; then
             echo "build-host paths in the TC objects" >&2; exit 1

@@ -52,6 +52,17 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/tc_objects.rs"));
 }
 
+mod embedded_cgroup {
+    include!(concat!(env!("OUT_DIR"), "/cgroup_objects.rs"));
+}
+
+/// A3 CO: the cgroup object variant built into this binary (`cgroup`, `cgroup_tgid`, …, from
+/// ebpf-progs, embedded by build.rs from `CORE_EBPF_TC_OBJ_DIR` when it holds all eight). This is
+/// the production [`crate::cgroup_aya::CgroupObjects`]; `None` for a variant not embedded.
+pub fn built_in_cgroup_object(variant: &str) -> Option<&'static [u8]> {
+    embedded_cgroup::built_in(variant)
+}
+
 /// N3: the TC objects built into this binary (`tc`, `tc_storage`, `private_lookup` from
 /// ebpf-progs, embedded by build.rs from `CORE_EBPF_TC_OBJ_DIR`). `None` for a build without them,
 /// whose production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
