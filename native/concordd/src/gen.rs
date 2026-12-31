@@ -856,19 +856,20 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     let mut pkg_list_err = None;
     if local.enabled {
         // NetProxy resolvePackageUIDs reads the package service only for a non-empty selection and
-        // fails the build when it cannot (inbound/applications.go:113-127,152-159, runtime.go:168-170)
-        if !list.trim().is_empty() {
-            if let Err(e) = fs::File::open(&lay.pkg_list) {
-                pkg_list_err = Some(format!("读取 Android 应用 UID 失败: {}: {e}", lay.pkg_list.display()));
+        // fails the build when it cannot, before any missing-package pass (inbound/applications.go:
+        // 113-127,152-164,189-191, runtime.go:168-170): pkg_uids returns that read error (an open
+        // that succeeds and a read that fails, EISDIR / EIO, included), with no WARN line
+        match crate::apps::pkg_uids(lay, list) {
+            Ok((got, missing)) => {
+                if !missing.is_empty() {
+                    warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
+                }
+                uids = got.iter().filter_map(|u| u.parse().ok()).collect();
+                uids.sort_unstable();
+                uids.dedup();
             }
+            Err(e) => pkg_list_err = Some(e),
         }
-        let (got, missing) = crate::apps::pkg_uids(lay, list);
-        if !missing.is_empty() {
-            warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
-        }
-        uids = got.iter().filter_map(|u| u.parse().ok()).collect();
-        uids.sort_unstable();
-        uids.dedup();
     }
     EbSpec {
         network: ws("EBPF_NETWORK"),
@@ -1312,8 +1313,9 @@ mod tests {
         assert!(v.contains(r#""exclude-uid-range":["0:4294967294"]"#) && !v.contains("include-uid"), "{v}");
     }
 
-    /// N1-d: a per-app selection whose packages.list cannot be read fails generation, after the
-    /// Root / per-app checks (NetProxy inbound/applications.go:113-127,152-159 parsePackageUIDCommandResult;
+    /// N1-d / N1-d2: a per-app selection whose packages.list cannot be read (missing, or a directory:
+    /// open succeeds, read fails) fails generation, after the Root / per-app checks (NetProxy
+    /// inbound/applications.go:113-127,152-164,189-191 parsePackageUIDCommandResult;
     /// runtime.go:154,168-170 validateSection before resolveApplications)
     #[test]
     fn gen_unreadable_package_list_fails_like_netproxy() {
@@ -1335,6 +1337,14 @@ mod tests {
         // only shared: no lookup (runtime.go:166-167)
         let s = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\nBYPASS_PACKAGES=com.a\n"));
         assert!(s.pkg_list_err.is_none());
+        // N1-d2: packages.list is a directory: open succeeds, read fails (EISDIR) -> still an error
+        fs::create_dir_all(&gone).unwrap();
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        let e = s.pkg_list_err.clone().expect("a packages.list directory is an error");
+        assert!(e.starts_with("读取 Android 应用 UID 失败: ") && e.contains("no-packages.list"), "{e}");
+        assert!(s.uids.is_empty());
+        assert_eq!(ebpf_listener(&s).unwrap_err(), e);
+        fs::remove_dir_all(&gone).unwrap();
         // a readable list: no error
         fs::write(&gone, "com.a 10123 0 /data/user/0/com.a default 3003\n").unwrap();
         let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
