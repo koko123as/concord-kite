@@ -89,6 +89,7 @@ pub mod release_queue;
 pub mod routing;
 pub mod routing_netlink;
 pub mod rtnl_monitor;
+pub mod shared_backend;
 pub mod shared_flow;
 pub mod shared_flow_release;
 pub mod shared_flow_sweep;
