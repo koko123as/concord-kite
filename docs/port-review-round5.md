@@ -1882,3 +1882,36 @@ cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
 2. 生成时开始拒绝手改的非法值，是有意的行为变化（与 NetProxy BuildWithResolver 一致）；建议在 CHANGELOG 或 docs 注一句升级后旧的手改非法值会让 eBPF 生成失败（推断）。
 
 结论：**143e6c7、09631ca、35b38d7 通过 @35b38d7（确认）**；合入 integrate 时手工解 MIGRATION.md 末尾追加冲突（两段都留）。建议与 N1-d2（§108）同批。
+
+## 110. R7 wip/feat/b1b-b6 fab2ee6（B7 NL1–NL4）+ 6eedbf4（§101 非阻塞）+ §107 必改复核 — fab2ee6、6eedbf4 通过；b6 整体仍有条件（§107 必改未补）（review2）
+
+审的 SHA：fab2ee6、6eedbf4（ada1cf6 之后 b6 上仅此两个提交，远端头 6eedbf4）。对照 sing-ebpf 57b271b internal/core/tc.go:1322-1411、:425-436、:640-642，runtime/tc_dataplane.go:305-351、:452-466。本节只读代码 + 查 CI，未本机编译。
+
+fab2ee6（B7，native_load.rs NL1–NL4）：
+- NL1（确认）：`TcBackend::load_private_lookup` 先 `require_usable`（closed / rebuild_required），再判 `ifindex == 0 || generation != control.network_generation` → `stale private delivery entry`（tc.go:1379-1384 文本、顺序一致），均在调 `TcObjects::load_private_lookup` 之前；`objects` 为 None 时另报 closed（Go 的 `runtime != nil` 由 require_usable 覆盖，此为防御分支，无害）。Go 用 RLock、Rust 用同一把互斥锁，语义上更严，无可见差异（推断）。
+- NL2（确认）：`freeze_private_entry` = put key 0 `[ifindex, generation]` → Freeze；put 或 freeze 失败都 `close()` 并原样返回该错误、不返回 collection（tc.go:1402-1410）。map/程序改名与 MapReplacements（:1389-1401）留给 `TcObjects` 内核侧，trait 文档写明，loader 侧 `PRIVATE_LOOKUP_REPLACEMENTS` 已有特权用例（loader/tests/privileged.rs:398）。
+- NL3（确认）：选择表逐字对上 tc.go:1335-1348：delivery `classifier/isolated_netkit_delivery`/`sb_nk_deliver`，privateIngress→TCX ingress 否则 netkit primary；reply `classifier/isolated_return`，reservedHeadroom→`classifier/netkit_reserved_return`，`sb_nk_return`@netkit peer；顺序 delivery→return。storage 对象取 `self_storage_external`：Go `selfStorageExternal`/`selfStorageActive` 都由 `useStorage` 赋值（tc.go:432-433）且 `selfStorageActive` 全仓仅此一处赋值，Rust 该字段也只读，等价。
+- NL4（确认）：`TcObjects` 两个默认实现返回 `native netkit delivery is not available in this port`，`AyaTcObjects` 未覆写，于是走 B6 已确认的 netkit_hook_unavailable → 回退路径；旧的 PB6 临时实现从 delivery_backend_prod.rs 删除，模块头 PB6 同步改写。
+- 单测（确认）：nl1–nl4 各一，带 Go 行号；nl2 覆盖 put 失败（不 freeze 且 close）、freeze 失败、load 自身错误原样；nl3 覆盖两种参数组合、storage=true、closed 后不加载。MIGRATION.md 新节登记三项未移植内核侧（private_lookup 加载+冻结、netkit 程序加载、SOCKMAP EOPNOTSUPP direct-listener reload tc.go:824-833/954-980），去向写清。未删/未 ignore 既有用例（listener_prod_tests、delivery_backend_prod_tests 只是改调用/引用）。
+
+6eedbf4（§101 非阻塞 + S2–S4 特权成功路径）：
+- `attach_tc_interfaces` 的 `find` 改为返回 `Option<K>` 并把找到的 link 交给 `lock_and_attach`，`lock_and_attach` 去掉二次 `link_lookup`，framing、锁、AttachmentState 都用传入 link 的 index（确认）——与 tc_dataplane.go:311-319 传 `link`、:332-351 `tcLinkFraming(link)` / `acquireTCInterfaceLock(name, link.Attrs().Index)` 一致；锁下 `linkByName` + index 复查（:458-464）仍在 `attach_tc_interface_with_lock` 里（确认，决定写入 dataplane_prod.rs 头注）。共享-only 且不存在 → continue、其余 → `find TC eBPF interface <n>: Link not found` 行为未变（s3_attach_interfaces_finds_links 仍断言）。
+- s3_lock_and_attach_uses_the_found_link（确认）：名字已不存在但传入 infiniband link → 得到 framing 错误而非 `Link not found`，正好钉住「不再二次查找」。
+- privileged_paths::s2_s3_start_success_path / s4_runtime_calls_success_path（确认读码）：netns 隔离、veth + r0=0 替身程序（SCHED_CLS×6，SK_LOOKUP×2），断言 reply MTU、routing mark 写入 control、delivery、HOST_IPV4 flag、单 attachment 在找到的 index 上且锁拥有、tc filter 名可见、诊断 local/l2/clsact、Close 后 filter 消失；S4 覆盖 health/changed/repair 无事、host 地址更新、reconcile 去掉/加回 local。`setup()` 无 clsact 时经 `clsact()`→`kernel_has` 处理，`KITE_TC_REQUIRE_FEATURES=1` 下失败而非跳过（沿用 HP 系列 helper，推断与 §90 一致）。release.yml REQUIRE 步过滤加 `dataplane_prod`（确认），前一步全量 `--ignored` 本就会跑到。
+- CI：A6 dispatch run 52951396922 @6eedbf4，写作时 panel success，core / core-ebpf / core-ebpf-ext / core-ebpf-privileged-tc / concordd 仍 in_progress（确认）；特权用例真实内核结果待该 run 结束，由下轮或 integrate 前补读。fab2ee6、6eedbf4 均无单独 run；A4/A5 自报本机 492 passed/15 ignored、479+goref 14 passed（未复跑）。
+
+§107 必改复核（确认）：**未补**。b6@6eedbf4 的 listener_prod.rs 模块头 LP4 仍写「its kernel half runs with the privileged object tests」，全仓无对 `FdListenerMap` 的 `#[ignore]` SOCKMAP 特权用例（lp4_socket_protocol 只测 SO_PROTOCOL；loader/tests/privileged.rs:398 只比 map id），MIGRATION.md 也未登记。
+
+非阻塞：
+1. NL1 用例只测了 closed，未测 rebuild_required 分支（require_usable 已有他处用例，推断风险低）。
+2. aya `SchedClassifier::load` 无 expected attach type 对 netkit/tcx link 的影响仍是推断，已登记 MIGRATION.md，随内核侧实现走特权 CI。
+
+结论：**fab2ee6 通过、6eedbf4 通过（确认，6eedbf4 特权用例的真实内核结果待 run 52951396922）**；**b6 整体仍为有条件通过 @6eedbf4**——必改：§107 LP4（`FdListenerMap` 加 `#[ignore]` SOCKMAP update/delete 特权用例，或删模块头不实描述并在 MIGRATION.md 登记），交 b1b-a。
+
+## 111. wip/feat/b1b-b8 42feadc（merge b2r@3a44ac3）+ df2077b（B5）— 合并干净，通过 @df2077b（review2）
+
+- 42feadc 父 8563bdb（§106 已审）+ 3a44ac3（§104 已审）：`git merge-tree --write-tree` 自动合并无冲突，树 4dd722c 与 42feadc 的树完全相同（确认）——合并提交未夹带手改。
+- df2077b 只改 interface_lock.rs 模块头 L5 一行文档（补 RN3 LinkDeserialize 说明与 link_linux.go:1760-2020 出处），无代码变更（确认）。
+- 零 Go（确认）；身份 fk-box bot、Conventional 正确。b8 上无 CI run（三个 SHA 查 workflow_runs 均 0）；B5 自报本机 tc 483/15 + goref 14、probe 101/5 + goref_qj 1（未复跑），合入 integrate 时以 PR #36 run 为准。
+
+结论：**42feadc、df2077b 通过 @df2077b（确认，只看合并是否干净）**。
