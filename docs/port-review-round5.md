@@ -1774,3 +1774,32 @@ c513a8c：
 - CI（确认）：推 wip/ci/review-b2r-3a44ac3 并 dispatch release.yml，run 52947528311。core-ebpf-privileged-tc（job 163928722698）success：「Privileged core-ebpf-tc tests」15 passed；integrate 带来的「Delivery hook / handle kernel steps (KITE_TC_REQUIRE_FEATURES=1)」6 passed（runner CONFIG_NETKIT=y，未跳过 hp2_hp4_netkit_links）。concordd、panel、core-ebpf-ext success；core-ebpf（job 163928722081）success，「TC runtime tests (unprivileged)」lib 468 passed / 15 ignored + 集成 14 passed，与本机一致。core（sing-box 源码构建）读取时仍在跑，与本节无关。
 
 结论：**c513a8c、3a44ac3 通过 @3a44ac3（确认）**。§96 必改与 §101 ②③ 已满足；§101 ① 见 §102（cc64d66）且 3a44ac3 本机同命令复跑通过。b2r@3a44ac3 满足 I2 合入前置（§101 三条件 + R3）。§101 非阻塞（lock_and_attach 二次 link 查询竞态、S2–S4 缺成功全路径特权用例）仍挂着，不挡合入。
+
+## 105. R4（部分）wip/feat/b1b-b8 6f61e7e（B1：§90③④⑤）+ 80a5579 / cab83aa（B2：§91 非阻塞）— 通过 @cab83aa（review）
+
+审的 SHA：6f61e7e、80a5579、cab83aa（b8 当前头，基于 b2r@cc64d66）。B3 与 A3（B6）在本节写作时尚未 push，留待下一节。
+基线：cilium/ebpf 862b60f、sagernet/netlink b006b90、sing-ebpf 57b271b。
+
+6f61e7e（B1）：
+- ③ netkit 特性检查（确认）：`attach_netkit` 创建失败时先跑 `HAVE_NETKIT`，缺特性返回「netkit not supported (requires >= v6.7)」且无 errno，否则「attach netkit link: <errno>」——同 link/netkit.go:58-63。探测同 syscalls.go:149-182：最小 SchedCLS（mov r0,0; exit）加载失败=不支持；`BPF_LINK_CREATE` 目标 ifindex ^0、BPF_NETKIT_PRIMARY，ENODEV=支持，其他错=不支持，成功=「syscall succeeded unexpectedly」（未定）。
+  `FeatureTest` 同 internal/feature.go:118-155：成功与 ErrNotSupported 结果缓存，其他错误为「detect support for <name>: %w」（保留 errno）且不缓存；`UnsupportedFeatureError` 文本「<name> not supported (requires >= v<ver>)」与 Version.String()（v6.7、v5.7）一致（确认）。负 ifindex 在创建前报「interface N is out of bounds」、不触发特性探测（确认，用例覆盖）。
+- ④ attach_netns 顺序（确认）：类型（netns.go:20-27）→ `haveBPFLink`（link_other.go:33-35；探测同 syscalls.go:77-92：TargetFd/ProgFd 均 ^0、AttachCGroupInetIngress，EINVAL=不支持，EBADF=支持）→ target<0「invalid target: use of closed file」（:37-39）→ 程序 fd<0「invalid program: use of closed file」（:41-44）→「create link: <errno>」。多余的「get program info:」步骤已去掉。决定「读不出类型按 SkLookup 处理」写明了依据（调用方只传 sk_lookup 程序；Go 关闭的程序仍报类型），可接受（推断）。
+- ⑤ OwnedFilter::close 保留 errno（确认）：`detach_filter_errno` 返回 NlError 原样，`filter_close_error` 映射为 KernelError{errno, message}；对应 tc_netlink.go:252-275 直接返回 netlink 的 syscall.Errno。`NetlinkTcOps::detach_filter` 改为包一层 `nl()`，行为不变。
+- 单测（确认）：hp2_netkit_failure_checks_the_feature_first、feature_test_caches_conclusive_results_only、hp3_netns_attach_checks_in_go_order、hp6_filter_close_keeps_the_errno；原 hp2/hp3 用例改用 `*_with` 注入，未删未 ignore。
+- 非阻塞（确认）：`program_type_name` 只给 SchedCLS/FlowDissector/SkLookup 起名，其余写「ProgramType(N)」；cilium 的 stringer（types_string.go:127-148）对 0..=32 都有名字，`ProgramType(5).String()` 是「TracePoint」。新用例 `hp3_netns_attach_checks_in_go_order` 断言 `Some(5)` → 「can't attach ProgramType(5) to network namespace」，与 Go 文本不符。生产调用方只传 sk_lookup 程序，走不到（推断），但用例把错误文本固化了：建议补全 0..=32 名称表（UnspecifiedProgram…Netfilter），或把该断言改用 ≥33 的值（Go 也输出「ProgramType(N)」）。
+
+80a5579（B2 ①，§91：有 sch_ingress 无 cls_bpf 时跳过）：
+- 测试辅助 `cls_bpf()` 在宿主端挂一个临时 `sb_cls_probe` SchedCLS filter 再关掉；ENOENT（未知分类器种类）映射为 EOPNOTSUPP 交给 `kernel_has` 走「跳过」，其他错误仍失败（确认）。hp5_hp6 与 hp7 在 clsact 之后加此检查。`cls_bpf_enoent_is_unsupported` 覆盖 ENOENT 跳过、EPERM 仍 panic（确认）。只改测试文件，不影响生产路径（确认）。
+- 推断：KITE_TC_REQUIRE_FEATURES=1 时 `kernel_has` 对缺特性仍 panic，故 REQUIRE 步骤的强制性不受影响（沿用 §90② 的 kernel_has 语义）。
+
+cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
+- `tc_link_exists_with` 对唯一回复先跑 `link_deserialize_errors`，再判存在（确认）。对照 netlink b006b90 LinkDeserialize（link_linux.go:1760-2020）中全部 `return nil, err` 点：顶层 ParseRouteAttr；IFLA_LINKINFO 内层；IFLA_INFO_DATA（不分 kind）；IFLA_INFO_SLAVE_DATA 仅 bond/vrf 且 slave kind 先出现；IFLA_STATS/STATS64 的 binary.Read（空=「EOF」、短=「unexpected EOF」；LinkStatistics32/64 各 23 字段，确认）；IFLA_XDP（parseLinkXdp :2895-2899）；IFLA_VFINFO_LIST 与 parseVfInfoList（:3235-3249，「Incorrect element type in vf info list: %d」）；IFLA_PROTINFO 仅 hdr!=nil 才解析而 execGetLink 传 nil。逐一对上，无遗漏（确认）。
+- 决定「Go 会 panic 的畸形值接受，只有 ifinfomsg 不足 16 字节报错」已写明（推断，真内核回复格式正确，可接受）。
+- 单测 rn3_link_deserialize_errors 逐项覆盖上述分支（含 slave kind 顺序、bridge 不解析）；tc_link_exists_with 用例加畸形回复→EINVAL（确认）。`Malformed::into_nl` 改 pub(crate)，范围最小（确认）。
+
+验证：
+- 合并性（确认）：`git merge-tree --write-tree --name-only 3a44ac3 cab83aa` 无冲突（树 9791292），b8 只动 delivery_hook_prod(+tests)、netlink.rs、probe/tc.rs、probe/default_iface.rs，与 b2r 的 A1 改动不相交。零 Go；身份、Conventional 正确。
+- CI（确认）：推 wip/ci/review-b8-cab83aa 并 dispatch release.yml，run 52948560226：core-ebpf-privileged-tc（job 163932196574）success，「Privileged core-ebpf-tc tests」15 passed（hp2_hp4_netkit_links、hp3_netns_link、hp5_hp6、hp7 均 ok；runner 有 cls_bpf 模块，推断 hp5/hp7 走完全程而非提前跳过）；concordd、panel、core-ebpf-ext success。core-ebpf（job 163932196791）success：「TC runtime tests (unprivileged)」lib 469 passed / 15 ignored + 5 个 goref 各 1 passed，「Maps and probe tests」success（含 rn3）。（先前为 6f61e7e 起的 run 52947635816 已被本 run 取代并取消；其特权作业 163929087797 同为 15 passed。）
+- 本机未重编 b8（b1b-b 自报 tc lib 469/15、probe lib 99/5），以 CI 为准。
+
+结论：**6f61e7e、80a5579、cab83aa 通过 @cab83aa（确认）**，非阻塞 1 项（ProgramType 名称表/用例文本）。b8 合入前须先 merge 最新 b2r（或在 b2r 进 integrate 后 merge integrate），并补审 B3。
