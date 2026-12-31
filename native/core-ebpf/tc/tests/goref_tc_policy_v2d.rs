@@ -83,16 +83,9 @@ struct Trie {
 
 impl PrefixSetMap for Trie {
     fn capacity(&self) -> u32 {
-        // Known difference V2d-1 (review §130): with a non-zero capacity the Rust
-        // `replace_cidr_policy_map_with_capacity` deletes removals before the additions when
-        // `current + additions` exceeds it; sing-ebpf 57b271b `replaceCIDRPolicyMap`
-        // (policy_runtime.go:192-244) always inserts first and fails with ENOSPC. Set
-        // `CK_V2D_CAPACITY=1` to report the capacity and see the difference.
-        if std::env::var("CK_V2D_CAPACITY").as_deref() == Ok("1") {
-            self.cap as u32
-        } else {
-            0
-        }
+        // the real `max_entries` (V2d-1 closed: the Rust update no longer reads it, like
+        // sing-ebpf 57b271b `replaceCIDRPolicyMap`, policy_runtime.go:192-244)
+        self.cap as u32
     }
     fn insert(&mut self, p: &Prefix, no_exist: bool) -> Result<(), PrefixMapError> {
         if self.set.contains(p) {
