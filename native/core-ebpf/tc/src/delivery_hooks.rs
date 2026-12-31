@@ -64,7 +64,8 @@ pub trait HookResource: std::fmt::Debug {
     fn info(&mut self) -> Result<Option<HookLinkInfo>, KernelError>;
 }
 
-pub type Owned = Box<dyn HookResource>;
+/// `Send`: the data plane holding it is handed to the interface loop's thread.
+pub type Owned = Box<dyn HookResource + Send>;
 
 /// The backend programs the hooks attach by descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

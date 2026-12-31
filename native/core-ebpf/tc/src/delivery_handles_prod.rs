@@ -122,23 +122,23 @@ impl<L: InterfaceLock> Closable for OwnedAttachment<AttachedFilter, L> {
 }
 
 /// R1: the plane's fields `createIsolatedTCDeliveryCandidate` reads.
-pub struct ProdDeliveryHandles<'a> {
-    pub namespace: Option<&'a TcNamespace>,
+pub struct ProdDeliveryHandles {
+    pub namespace: Option<Arc<TcNamespace>>,
     pub backend: Arc<TcBackend>,
     pub enable_ipv6: bool,
     pub reply_mtu: i32,
     pub priority: u16,
 }
 
-impl<'a> DeliveryHandles for ProdDeliveryHandles<'a> {
-    type Kernel = ProdDeliveryKernel<'a>;
+impl DeliveryHandles for ProdDeliveryHandles {
+    type Kernel = ProdDeliveryKernel;
     type Backend = SharedTcBackend;
     type Hooks = IsolatedHooks;
     fn candidate_config(&self) -> CandidateConfig {
         CandidateConfig { enable_ipv6: self.enable_ipv6, reply_mtu: self.reply_mtu }
     }
     fn handles(&mut self) -> Result<(Self::Kernel, Self::Backend), TcError> {
-        Ok((ProdDeliveryKernel::new(self.namespace), SharedTcBackend(self.backend.clone())))
+        Ok((ProdDeliveryKernel::new(self.namespace.clone()), SharedTcBackend(self.backend.clone())))
     }
     fn new_hooks(&mut self) -> IsolatedHooks {
         IsolatedHooks::new(self.priority)

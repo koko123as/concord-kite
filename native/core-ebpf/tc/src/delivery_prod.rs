@@ -13,7 +13,7 @@
 //! | DK17 | [`ProdDeliveryKernel`]: each trait call is parts 1-4's call, made in the namespace between `enter_namespace` and `leave_namespace` and in the caller's otherwise; `add_pair` holds the namespace open (`Ok(false)` once closed) and passes its handle as the peer's namespace | iso:93-128 |
 
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use core_ebpf_probe::go_errno::go_errno_text;
@@ -198,13 +198,38 @@ impl NamespaceGuard<'_> {
     pub fn fd(&self) -> i32 {
         self.fd
     }
+
+    /// Keep the read lock past the guard (an [`OwnedNamespaceGuard`] releases it).
+    fn leak(self) -> i32 {
+        let fd = self.fd;
+        std::mem::forget(self);
+        fd
+    }
 }
 
 impl Drop for NamespaceGuard<'_> {
     fn drop(&mut self) {
-        let mut s = self.namespace.state.lock().unwrap();
-        s.readers -= 1;
-        self.namespace.idle.notify_all();
+        self.namespace.release();
+    }
+}
+
+/// [`NamespaceGuard`] over a shared namespace, so a kernel that owns its handle can hold it while
+/// entered (the plane keeps the caller's namespace as `Arc`, `TCRuntimeConfig.Namespace`).
+#[derive(Debug)]
+pub struct OwnedNamespaceGuard {
+    namespace: Arc<TcNamespace>,
+    fd: i32,
+}
+
+impl OwnedNamespaceGuard {
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+}
+
+impl Drop for OwnedNamespaceGuard {
+    fn drop(&mut self) {
+        self.namespace.release();
     }
 }
 
@@ -285,6 +310,18 @@ impl TcNamespace {
         Ok(NamespaceGuard { namespace: self, fd })
     }
 
+    /// [`acquire`](Self::acquire) holding a reference to the shared namespace.
+    pub fn acquire_owned(self: &Arc<Self>) -> Result<OwnedNamespaceGuard, TcError> {
+        let fd = self.acquire()?.leak();
+        Ok(OwnedNamespaceGuard { namespace: self.clone(), fd })
+    }
+
+    fn release(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.readers -= 1;
+        self.idle.notify_all();
+    }
+
     /// DK15: ns:62-72 `with`.
     pub fn with<T: Send>(&self, block: impl FnOnce() -> Result<T, TcError> + Send) -> Result<T, TcError> {
         let guard = self.acquire()?;
@@ -319,14 +356,14 @@ pub fn namespace_required() -> TcError {
 }
 
 /// DK17: the delivery link's kernel, over a TC namespace.
-pub struct ProdDeliveryKernel<'a> {
-    namespace: Option<&'a TcNamespace>,
-    entered: Option<NamespaceGuard<'a>>,
+pub struct ProdDeliveryKernel {
+    namespace: Option<Arc<TcNamespace>>,
+    entered: Option<OwnedNamespaceGuard>,
     udev: Option<TcUdevSettle>,
 }
 
-impl<'a> ProdDeliveryKernel<'a> {
-    pub fn new(namespace: Option<&'a TcNamespace>) -> Self {
+impl ProdDeliveryKernel {
+    pub fn new(namespace: Option<Arc<TcNamespace>>) -> Self {
         ProdDeliveryKernel { namespace, entered: None, udev: None }
     }
 
@@ -337,12 +374,12 @@ impl<'a> ProdDeliveryKernel<'a> {
 
     /// The namespace handle while entered (`n.handle` inside `with`).
     pub fn entered_namespace_fd(&self) -> Option<i32> {
-        self.entered.as_ref().map(NamespaceGuard::fd)
+        self.entered.as_ref().map(OwnedNamespaceGuard::fd)
     }
 
     /// The TC namespace this kernel works with, if any.
     pub fn namespace_handle(&self) -> Option<&TcNamespace> {
-        self.namespace
+        self.namespace.as_deref()
     }
 
     /// Run a call in the namespace while entered, in the caller's namespace otherwise.
@@ -354,7 +391,7 @@ impl<'a> ProdDeliveryKernel<'a> {
     }
 }
 
-impl DeliveryKernel for ProdDeliveryKernel<'_> {
+impl DeliveryKernel for ProdDeliveryKernel {
     fn link_by_name(&mut self, name: &str) -> Result<Option<DeliveryLinkInfo>, KernelError> {
         self.run(|| dk::delivery_link_by_name(name))
     }
@@ -381,7 +418,7 @@ impl DeliveryKernel for ProdDeliveryKernel<'_> {
         }
     }
     fn add_pair(&mut self, request: &PairRequest) -> Result<bool, KernelError> {
-        let Some(namespace) = self.namespace else {
+        let Some(namespace) = self.namespace.as_deref() else {
             return Ok(false);
         };
         let Ok(guard) = namespace.acquire() else {
@@ -401,8 +438,8 @@ impl DeliveryKernel for ProdDeliveryKernel<'_> {
         self.run(|| dk::execute_link_request(&dk::link_del_request(index)))
     }
     fn enter_namespace(&mut self) -> Result<(), TcError> {
-        let namespace = self.namespace.ok_or_else(namespace_required)?;
-        self.entered = Some(namespace.acquire()?);
+        let namespace = self.namespace.as_ref().ok_or_else(namespace_required)?;
+        self.entered = Some(namespace.acquire_owned()?);
         Ok(())
     }
     fn leave_namespace(&mut self) {

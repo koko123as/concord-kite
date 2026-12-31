@@ -36,9 +36,7 @@
 //!   76-118), and so does this one, through [`AssertSend`]: the caller blocks on the scoped join, so
 //!   the block is never used from two threads at once, and the production plane's closures only
 //!   capture its routing, delivery link and plain locals, whose parts are `Send`
-//!   (`production_parts_are_send` checks it at compile time; the delivery link's hook half is a
-//!   `Box<dyn HookResource>`, which loses the `Send` of its production resources, `BpfLink` and
-//!   `OwnedFilter`).
+//!   (`production_parts_are_send` checks it at compile time).
 
 use std::sync::Arc;
 

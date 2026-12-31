@@ -351,7 +351,7 @@ pub fn peer_probe_exchange(peer_index: i32, frame: &[u8; 60], wait: Duration) ->
     Err(TcError::kernel("TC peer probe frame was not received"))
 }
 
-impl ProdDeliveryKernel<'_> {
+impl ProdDeliveryKernel {
     /// The namespace handle while entered (`n.handle`), else `None`.
     fn entered_fd(&self) -> Option<i32> {
         self.entered_namespace_fd()
@@ -374,7 +374,7 @@ impl ProdDeliveryKernel<'_> {
     }
 }
 
-impl HookKernel for ProdDeliveryKernel<'_> {
+impl HookKernel for ProdDeliveryKernel {
     fn attach_tcx(&mut self, _ifindex: i32, _program_fd: i32) -> Result<Owned, KernelError> {
         Err(tcx_not_supported())
     }

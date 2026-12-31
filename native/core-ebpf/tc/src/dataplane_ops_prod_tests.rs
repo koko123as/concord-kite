@@ -349,10 +349,6 @@ fn o9_reply_mtu_over_the_link_mtu() {
 fn production_parts_are_send() {
     fn send<T: Send>() {}
     send::<crate::routing::TcPolicyRouting<crate::routing_netlink::NetlinkRouting>>();
-    // the delivery link's parts; its hook half is a `Box<dyn HookResource>` over these two
-    send::<crate::delivery_prod::ProdDeliveryKernel<'static>>();
-    send::<crate::delivery_handles_prod::SharedTcBackend>();
-    send::<crate::delivery_hook_prod::BpfLink>();
-    send::<crate::delivery_hook_prod::OwnedFilter>();
+    send::<crate::delivery::OwnedDeliveryOf<crate::delivery_handles_prod::ProdDeliveryHandles>>();
     send::<ProdAttachment>();
 }
