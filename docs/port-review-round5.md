@@ -2563,6 +2563,8 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 
 **结论：不通过**（仅因 CI build 失败，产品逻辑可在修①后直接复核）；修①后新 run 全绿即可通过，不需要重审产品代码。
 
+**追记（review-r17b，22:2x）**：修①已做，fix/r16-netproxy-n1b-d6-d7@ea670e39237be74b516cbd5e11db9536f83aec37（只改测试：stub.rs `api_service` 加 `check-settings` 分支；api.rs:197 旧 CGI sh 桩的 check-settings 分支回退，旧 CGI 不走 d6、d6 用例在 `if daemon` 内，确认）。本机 `cargo test --release --test api`（daemon，cargo 构建的 concordd）141/0，d6 七项 ok（确认）；API_SERVER=cgi 本机缺 busybox 未跑。新 run 52970217279（wip/ci/r17-netproxy），全绿即按本节结论转通过，见 §139。
+
 ## §138 第十七轮：给 integrate 的可合清单（以 integrate/ebpf@5eca3e1 为基，22:0x 读）（review-r17）
 
 现状（确认）：integrate/ebpf = 5eca3e1（批 28+29），PR run 52968353682 六作业 success、build in_progress。integrate 已备 wip/integrate/batch30 = 7712b82（85c469f v1-diff、f82ba12 L11、7712b82 retire 含 W8/HA7）：
@@ -2581,3 +2583,47 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 | — | fix/r16-netproxy-n1b-d6-d7@fcbde3b | **§137 不通过** | build 作业 tests/api.rs 24 项失败（stub.rs 缺 check-settings）；修后新 run 七作业全绿即通过 |
 
 建议（推断）：批 30 = 7712b82 先预跑一次；若 4、5 也想并入，以 7712b82 为基再合 03ab05d、61b56e5（均无文件交叉）后**只预跑一次**，避免同 ref 取消；d12 run 绿后可进下一批。PR run 52968353682 build 结束前不要推 integrate/ebpf。
+
+## §139 第十七轮：§137 修①复核 fix/r16-netproxy-n1b-d6-d7 @ea670e3 → **代码通过，待 run 52970217279**（review-r17b）
+
+- 对象：fcbde3b → ea670e39237be74b516cbd5e11db9536f83aec37 `test(concordd): stub check-settings in the api service stub`，2 文件 +12/−1，只动 native/concordd/tests/common/stub.rs、tests/api.rs，不改产品逻辑、不删测试（确认）。
+- stub.rs `api_service` 新分支：`check.fail` 存在 → 输出 `ERROR 核心配置检查失败：stub`；否则 `fs::copy(arg(args,1), $STUB_DIR/check.ini)` 并输出 `OK 配置检查通过`，与 §137.1 修法逐字一致；`flag`/`rec_file` 均落 STUB_DIR，与 api.rs `t.join("check.fail"/"check.ini")` 同目录（确认）。
+- api.rs:197 旧 CGI 的 sh 桩回退到 715b860 原文（旧 CGI 不调用 check-settings；d6 用例在 `if daemon` 块内，cgi 模式不跑，确认），两份桩不再分叉。
+- 本机：`cargo +stable test --release -j1 --test api`（daemon，CARGO_TARGET_DIR 用后已删）→ `api (daemon): passed 141, failed 0`，settings-check-fail/ok/none 与 d6 七项 ok（确认）。CI build 作业用打包的静态 concordd 与 `API_SERVER=cgi` 第三条命令，本机缺 busybox 未跑（以 CI 为准）。
+- §137.2 非阻塞②③④仍开放（候选文件名固定、MIGRATION 小节标题、run 目录相对路径真机验证），不阻塞合入。
+- 零 Go（确认）。
+
+**结论：代码通过，待 run 52970217279**（七作业全绿、build 作业 `api (daemon)` 无失败 → 通过，可入批 31）。
+
+## §140 第十七轮：fix/r16-wire-nonblock @48e86b9（rejectBackend→selections、explainBPFPermissionError、D6a）→ **代码通过，待 run 52970527233**（review-r17b）
+
+对象：wire@261e21c → 6939cd2（L10/W4）→ 2fed58f（W3/E1–E5）→ 48e86b9（D6a F1–F5），14 文件 +575/−23。零 Go；对 wip/integrate/batch30@0d53a9e 及 r17-l11-ext@4434792 merge-tree 均无冲突（确认）。
+
+### 140.1 rejectBackend 记入 selections（6939cd2）（确认）
+- `seeded_tc_selections` = sing-ebpf 57b271b internal/core/tc.go:357-364（三项 + storageAttempted 时 self_visibility，`Probed:"unknown"`、`Stage:"object_load"`）。
+- `record_rejection` = selection.go:51-58 `rejectBackend`（缺键先零值再 Reject）；load_tc_resources 把 select_tc_resources 的回退拒绝（selection.go:17-46）与可选 sk_lookup 拒绝（tc.go:595 `sk_lookup_program_load_failed`）都记入同一 selections，同时仍回调原 `reject`。
+- shared_redirect 仍单列（tc.go:412-413 取出并删除；kite 本就不进 selections），outcome.selections 经 prepare_prod W4 `set_load_selections` 交给 backend（tc.go:415），在 backend 共享前设置。单测 k10、l10_selections_carry_the_load_rejections、l10_rejection_of_an_unseeded_name。
+
+### 140.2 explainBPFPermissionError（2fed58f）（确认，除注明推断）
+- prepare_prod W3：`raise_memlock_limit().err()` 保留（tc.go:298），最终加载错误经 `explain_tc_bpf_permission_error`（tc.go:369-371）。
+- TcError 新增 errnos / 已解释标记，`ebpf_operation_error`、`cause`、`join` 保留 errno（errors.Is 语义，sing cause.go / multi.go:53-57）；PartialEq 只比 kind+text+parts，原有相等断言不受影响。aya_load.rs:198/292 的加载错误都经 `ebpf_operation_error(kernel_error(..))` 带 errno，故生产路径可触发解释（确认）。
+- 判定顺序与文本复用 selfbypass 已移植的 bpf_permission.go:129-164（用户命名空间 → 无 CAP_BPF/SYS_ADMIN（root/非 root 两种措辞）→ 旧内核 memlock）；E2 未识别原样返回、E3 幂等（:133-136，含 cause 包裹）、E4 `E.Errors(err, E.Cause(memlockErr,"remove memlock limit"))`（:165-167）改为真正 join 保留成员。单测 e1×4、e2、e3、e4、e5 对应 bpf_permission_test.go:60-124。
+- 非阻塞（推断）：① bpf_permission.rs 表头行号略偏（E1 写 129-162 实为 129-164，E4 写 163-165 实为 165-167，E2 的 167 实为 168），下次顺手改；② E4 以 `out.to_string() != err.message` 判断 selfbypass 是否走了 memlock 分支，依赖其文本约定，较脆，建议改为直接复用 state 判断（不阻塞，e4 用例已覆盖两向）。
+
+### 140.3 D6a 本机 fakeip_icmp IPv6 路由告警（48e86b9）（确认）
+- 门控与文本在已有 config/fakeip_icmp.rs + probe netlink.rs（sing-box e04d310 fakeip_icmp_route.go:28-51），本提交只接线：输入 `fakeip_icmp_reply`、`local_ipv6`（= local 启用且 IPv6 开，inbound.rs:251 对 inbound.go:338）、`fakeip_v6`。
+- 调用点：TC 启动成功后（tc_start.rs:172 在 start_runtime 之后，对 lifecycle_start.go:359 在 setTCDataPlane 成功后）、每次 TC reconcile 成功后、更新 cgroup host 地址前（tc/interfaces.rs:753，对 interface_reconcile.go:203）。两处共用 `InterfaceWarnings.fakeip_icmp_route` 一个限流器（warning_limiter.go:141），只告警不失败（F5）。单测 f1_f2、f3_f4。
+
+**结论：代码通过，待 run 52970527233**（wip/ci/r17-wnb=48e86b9；七作业全绿 → 通过，可入批 31）。V2d-1（fix/r17-v2d1）尚未推送，未审。
+
+## §141 第十七轮：wip/feat/r17-l11-ext @4434792（newTCConnection、prepareTCPacket、OOB 批分组，tc 侧纯规则）→ **代码通过（规则层），待 run 52970533380；ext 接线未到，暂不合**（review-r17b）
+
+对象：L11@4a70a82 → 4434792，3 文件 +858（tc/src/tc_conn.rs、tc_conn_tests.rs、lib.rs）。零 Go；对 batch30@0d53a9e、wire-nonblock@48e86b9 merge-tree 无冲突（确认）。
+
+- C1–C6 对 sing-box e04d310 protocol/ebpf/tc_connection.go:29-65（确认）：source=RemoteAddr、destination=LocalAddr，`LookupAssignment(TCP,…,0,remove=true)`；查找后无论成败都请求维护（:39）；失败 → `recordAssignmentLookupFailure`（counters.go:30-38：failures 加一，NotFound→missing、Stale→stale）+ tcpWarnings `lookup TC eBPF TCP assignment: ` + 关闭；`AcquireReturnRoute` 失败 → `retain TC eBPF TCP return route: ` + 关闭（:46-51）；返回句柄 OnceRelease 一次释放（:52 OnceClose，drop 兜底）；元数据进程 cookie（0→无）与仅 shared 且 SourceMACValid≠0 时的源 MAC（:58-65）。
+- U1 对 inbound_connection.go:302-343 + x/sys sockcmsg_unix.go:57-74（确认）：IP_PKTINFO data[8:12]/ifindex data[:4]、IPV6_PKTINFO data[:16]/ifindex data[16:20]，短于 12/20 报 `invalid IPv4/IPv6 packet info length: n`；ORIGDSTADDR 端口 BE data[2:4]、v4 地址 data[4:8]（≥8）、v6 data[8:24]（≥24），短则忽略；头非法 `parse IP packet info: invalid argument`；无 pktinfo `IP packet info is missing`。缓冲短于头部时报 EINVAL 为自定（x/sys 未检查直接读，推断合理）。
+- U2–U4 对 tc_connection.go:97-142（确认）：OOB 错/缺原目的走 packetInfo 限流器并丢包；`LookupAssignment(UDP, client, destination, 0, false)`，维护仅在 requestMaintenance 时；失败计数 + originalDestination 限流器；会话键 source/scope（shared→SharedTc 否则 LocalTc）/socket_cookie/InterfaceIndex，`bind_tc_assignment` 失败 `retain TC eBPF UDP return route: `。
+- U5/U6 对 tc_listener.go:28-80（确认）：无 backend 不处理（批路径也不请求维护，与 defer 在判空之后一致）；批内逐个 prepare（不请求维护），丢弃项跳过，相邻同键成组（组源=首个 source，目的逐包），末尾一次维护。
+- 待 ext 接线时须补（非本提交阻塞）：tc_listener.go:19-25 `NewConnection` 无 backend 时关闭连接；`routeMetadata` 的其余字段；udpNat 的 takeOwnership 分支（newTCPacket0 :82-91）。
+
+**结论：规则层代码通过，待 run 52970533380**（wip/ci/r17-l11ext=4434792）。按 §133，N3 与本分支须等 ext 侧「启动 accept 循环 + newTCConnection/UDP 收包接线」提交并审过后同批合；单独合入此提交无生产调用者，不建议先进批。
