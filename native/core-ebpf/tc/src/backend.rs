@@ -212,6 +212,13 @@ impl TcBackend {
         control.disable(control_maps.as_mut())
     }
 
+    /// tc.go:601-617 `SetRoutingMark`
+    pub fn set_routing_mark(&self, mark: u32) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        control.set_routing_mark(control_maps.as_mut(), mark)
+    }
+
     /// tc.go:766-800 `SetNetworkGeneration`: `access` (here `inner`, then the store's copy under
     /// its own write lock, X3).
     pub fn set_network_generation(&self, generation: u32) -> Result<(), TcError> {
