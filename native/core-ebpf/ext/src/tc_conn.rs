@@ -19,13 +19,14 @@
 //!   address). NetProxy routes its eBPF inbound by tag (`inbound: ebpf-in` rules), which the name
 //!   keeps.
 
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use concord_common::meta::{FlowMeta, InboundInfo, InboundKind};
 use concord_common::{Address, FlowHandler, Network, OwnedTcp};
 use core_ebpf_tc::backend::TcBackend;
-use core_ebpf_tc::tc_conn::{new_tc_connection, AssignmentLookupCounters, OnceRelease, TcConnWarnings};
+use core_ebpf_tc::tc_conn::{new_tc_connection, AssignmentLookupCounters, OnceRelease, TcConnWarnings, TcRouteMeta};
 use core_ebpf_tc::tc_listeners::{spawn_accept_loop, tc_listener_new_connection, AcceptedConn};
 use core_ebpf_tc::tc_start::CurrentTcBackend;
 
@@ -85,13 +86,7 @@ impl TcConnDeps {
                 return;
             }
         };
-        let flow = FlowMeta {
-            network: Network::Tcp,
-            inbound: self.inbound.clone(),
-            src: meta.source,
-            dst: Address::from(meta.destination),
-            dscp: 0,
-        };
+        let flow = tcp_flow_meta(&self.inbound, conn.origin_destination, &meta);
         self.handler.handle_tcp(flow, Box::new(OwnedTcp::new(stream, Some(release))));
     }
 
@@ -99,6 +94,18 @@ impl TcConnDeps {
     pub fn new_connection(self: &Arc<Self>, conn: AcceptedConn) {
         tc_listener_new_connection(self.backend.get(), conn, |b, c| self.route(b, c));
     }
+}
+
+/// `routeMetadata` (sing-box e04d310 protocol/ebpf/routing_helpers.go:12-18) over the listener's
+/// metadata (common/listener/listener_tcp.go:134-138): `Inbound`/`InboundType` are the listener's
+/// name and kind, `Source`/`Destination` the assignment tuple; the listener's
+/// `OriginDestination` (the accepted socket's local address) is kept, as concord's TProxy inbound
+/// keeps it in `InboundInfo::addr` (crates/inbound/src/ctx.rs `inbound`, no shown address).
+fn tcp_flow_meta(inbound: &InboundInfo, origin_destination: SocketAddr, meta: &TcRouteMeta) -> FlowMeta {
+    let mut inbound = inbound.clone();
+    inbound.addr = Some(origin_destination);
+    inbound.arrived = None;
+    FlowMeta { network: Network::Tcp, inbound, src: meta.source, dst: Address::from(meta.destination), dscp: 0 }
 }
 
 fn tcp_stream(fd: OwnedFd) -> std::io::Result<tokio::net::TcpStream> {
@@ -130,6 +137,71 @@ mod tests {
         let info = TcConnDeps::inbound_info("ebpf-in");
         assert!(matches!(info.kind, InboundKind::TProxy));
         assert_eq!(&*info.name, "ebpf-in");
+    }
+
+    /// routing_helpers.go:12-18 over listener_tcp.go:134-138: name and kind from the listener,
+    /// source/destination from the tuple, the accepted socket's local address kept as `addr`.
+    #[test]
+    fn route_metadata_fields() {
+        let inbound = TcConnDeps::inbound_info("ebpf-in");
+        let meta = TcRouteMeta {
+            source: "10.0.0.2:4000".parse().unwrap(),
+            destination: "1.1.1.1:443".parse().unwrap(),
+            process_socket_cookie: Some(9),
+            source_mac: None,
+        };
+        let local: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let flow = tcp_flow_meta(&inbound, local, &meta);
+        assert!(matches!(flow.network, Network::Tcp));
+        assert!(matches!(flow.inbound.kind, InboundKind::TProxy));
+        assert_eq!(&*flow.inbound.name, "ebpf-in");
+        assert_eq!(flow.inbound.addr, Some(local));
+        assert_eq!(flow.inbound.arrived, None);
+        assert_eq!(flow.src, meta.source);
+        assert_eq!(flow.dst, Address::from(meta.destination));
+        assert_eq!(flow.dscp, 0);
+    }
+
+    struct Recorder(Mutex<Vec<FlowMeta>>);
+
+    impl FlowHandler for Recorder {
+        fn handle_tcp(&self, meta: FlowMeta, _stream: concord_common::BoxStream) {
+            self.0.lock().unwrap().push(meta);
+        }
+        fn handle_udp(
+            &self,
+            _flow: concord_common::meta::UdpFlow<'_>,
+            _payload: concord_common::UdpPayload<'_>,
+            _reply: &Arc<dyn concord_common::UdpReply>,
+        ) {
+        }
+    }
+
+    /// sing-box e04d310 protocol/ebpf/tc_listener.go:19-25 `NewConnection`: no `tcBackend()` →
+    /// `conn.Close()`, nothing routed.
+    #[test]
+    fn new_connection_without_backend_closes() {
+        use std::io::Read;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let deps = Arc::new(TcConnDeps {
+            handler: recorder.clone(),
+            inbound: TcConnDeps::inbound_info("ebpf-in"),
+            backend: CurrentTcBackend::default(),
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            counters: Arc::new(AssignmentLookupCounters::default()),
+            warnings: Arc::new(TcConnWarnings::default()),
+            runtime: rt.handle().clone(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        deps.new_connection(AcceptedConn { fd: OwnedFd::from(server), source: peer, origin_destination: addr });
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(client.read(&mut buf).unwrap(), 0, "the server side was closed");
+        assert!(recorder.0.lock().unwrap().is_empty());
     }
 
     /// The accepted descriptor becomes a non-blocking runtime stream (newTCPConn in Go keeps it
