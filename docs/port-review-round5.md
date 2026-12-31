@@ -1516,3 +1516,27 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - 本节未复跑 goref_dk2（无 CK_GOREF_BIN 驱动、需 root）；DK14–DK17 0 差异与负对照结果取自 verify2 的报告（未独立复现）。
 
 结论：**5c7c0d7 有条件通过 @5c7c0d7**：测试逻辑与 tc_udev.go / tc_namespace.go 对照合理；合 integrate 前置 = ① `hex(&n)` 修正；② B-DK16 修好或 DK16 用例临时 `#[ignore]`；③ 模块头补「仅一次性 CI 机运行」说明（建议加开关）。
+
+## 93. R1 wip/fix/b1b-u8@3a57509（B-DK16）、wip/feat/b1b-b2h@1e6507f（merge u8+DK16）— 通过 @3a57509 / @1e6507f（review）
+
+- 3a57509 命名空间错误文本（确认）：对照 vishvananda/netns v0.0.5（sing-ebpf 57b271b go.mod:14；模块缓存取得）netns_linux.go:35-37 `Set` = `unix.Setns`、:41-45 `New` = `unix.Unshare` 失败直接 `return -1, err`、
+  :101-105 `GetFromPath` = `unix.Open` 失败直接返回——三处均为裸 `unix.Errno`，文本即 Go `Errno.Error()`。sing-ebpf runtime/tc_namespace.go:25-43 `NewTCNamespace` 只在外层 `E.Cause(err, "create TC socket-assignment network namespace")`，
+  :103-107 `runTCNamespaceThread` 的 `netns.Set(target)` 错误不包装原样返回。Rust `last_errno()` = `go_errno_text(errno)`，`TcNamespace::new` 的 unshare/open 与 `run_in_namespace` 的 setns 三处全部替换，errno 保留，无遗漏（确认 grep）。
+  Go `Get()` 打开 `/proc/<pid>/task/<tid>/ns/net`，Rust 打开 `/proc/thread-self/ns/net`：同一对象，失败时文本只有 errno，无差异（推断）。errno=0 时两边都是 "errno 0"（确认 go_errno 表）。
+- 3a57509 sysctl 文本（确认）：tc_delivery.go:97 `os.ReadFile`、:104 `os.WriteFile(path, v, 0o644)`（及 tc_isolated_delivery.go:252 同一 ReadFile）的错误是 `*fs.PathError`「<op> <path>: <errno 文本>」；
+  Rust `path_err` 按 open/read/write 分 op，open 用 `O_WRONLY|O_CREAT|O_TRUNC` + 0o644 与 Go OpenFile 一致；errno 保留，`tc_optional_sysctl_unavailable` 按 errno（ENOENT/EACCES/EPERM/EROFS）判断不受文本改动影响
+  （Go `os.ErrInvalid` 不匹配任何 Errno，Rust 不列 EINVAL 正确）。
+  非阻塞偏差（推断）：① Go `os.WriteFile` 还会返回 `close <path>: …`（f.Close 错误），Rust 丢弃 close 错误；procfs 写错误在 write(2) 即返回，实际不可见。② `read_to_string` 对非 UTF-8 内容报 "stream did not contain valid UTF-8"（errno None），
+  Go 不校验；sysctl 文件是 ASCII，不可见。③ `last_errno_for_test` 用 `libc::__errno_location`，仅 cfg(test)，bionic 目标上不存在该符号——CI 不在 Android 目标跑单测，可接受，日后可改为纯函数 `errno_error(n)`。
+  ④ `random_bytes`（getrandom）仍用 Rust io 文本，已在 B-NB 余项，照旧。
+- 单测（确认）：`dk3_sysctl_errors_are_go_path_errors`（ENOENT「open <p>: no such file or directory」、对目录写 EISDIR「open <d>: is a directory」，errno 同断言）；
+  `dk16_new_namespace_error_is_go_errno_text`（非 root 时走 Err 分支断言完整文本；root 时只断言 `last_errno_for_test(EINVAL)`）；dk15 改为 `== "invalid argument"`。注释带上游 文件:行号。
+  建议（非阻塞）：补一条 `read_sysctl_file(<目录>)` → `read <d>: is a directory`，覆盖 read op 分支。
+- MIGRATION.md（确认）：新增「B-DK16」节，写决定 + NetProxy 参考（sing-ebpf 57b271b、netns v0.0.5 行号）+ 理由，登记 dk15 断言变更与两条新增用例；用例数与意图不变，无删除/跳过。
+- 1e6507f（确认）：`merge:` 前缀，父 508d44b + 3a57509，merge-base 9587d57；`git merge-tree --write-tree 508d44b 3a57509` 的树 = 1e6507f 的树（3347a5c），即无手工冲突解决；
+  508d44b→1e6507f 的 diff 与 9587d57→3a57509 逐行相同（仅 delivery_prod.rs blob 索引不同）。b2h 新增代码中无其它 unshare/setns/open 用 Rust io 文本（grep 确认；interface_lock / routing lock / rtnl_monitor 的 io 文本不属 DK16 范围）。
+- 零 Go（确认）：3a57509、1e6507f 的 `git ls-tree -r` 中 `\.go$|go\.(mod|sum)$` 均为 0。提交身份 fk-box bot、Conventional、无 Co-authored-by、无本机路径（确认）。
+- 复跑（确认，CARGO_TARGET_DIR=/tmp/ck-target-r，-j1，非特权 uid 1000）：两处 `cargo +stable fmt --all --check` 0；`cargo +stable test -p core-ebpf-tc --lib`：@3a57509 412 passed / 9 ignored，@1e6507f 437 passed / 15 ignored（= §91 的 435 + 2 新用例）。
+  未跑 sudo --ignored；Go 参照复跑 goref_dk2（DK16 0 差异）归 verify V2，本节未独立复现。
+
+结论：**3a57509 通过、1e6507f 通过**。必改项：无。§92 前置 ②(a)「先合 B-DK16」由 3a57509 满足（待 V2 用 Go 参照确认 DK16 0 差异）；b2h 合入 integrate 仍以 §90 ① 特权实跑 run id 为前置。
