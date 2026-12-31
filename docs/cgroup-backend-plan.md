@@ -37,6 +37,7 @@
 - ✅ 77293a4 S1–S8 tc cgroup_socket.rs：cgroup_socket.go 全部查询（LookupOriginal / TakeOriginal / RecoverUDPOriginal / DeleteUDPRecovery / RecoverConnectedUDPOriginal / ReserveUDPReplyRedirect / DeleteRedirect / SweepUDPRecovery）在 `CgroupBackend<ProdCgroupRuntime>` 上；a0fc974 真内核 map 特权用例。
 - ✅ 0950eca CO1–CO3 tc 内置 cgroup 对象：`CORE_EBPF_TC_OBJ_DIR` 含 8 个变体（tgid×storage×coarse）时嵌入，`prepare_prod::built_in_cgroup_object(variant)`；release.yml core job 构建这 8 个。
 - ✅ 66fbbfe E1–E4 ext cgroup_dataplane.rs：StartCgroupDataPlane（宿主 netns 监听器、PrepareCgroup、LoadPrograms）、AttachCgroupBackend、TCP 连接按 TakeOriginal 路由。决定（推断）：cgroup UDP 未移植，开 UDP 时该阶段拒绝启动。
-- ⬜ SetupLocalRoutes（redirect_route.go:39-117 NewLocalRouteSet、ReclaimRedirectRoutes）：cgroup 启动的下一个阻断阶段。
+- ✅ RR1–RR9 tc redirect_route.rs + ext SetupLocalRoutes：sing-ebpf redirect_route.go / redirect_route_conflict.go / redirect_route_reclaim.go 的 LocalRouteSet（按前缀的用户槽共享、最后一个用户删路由、失败保留重试）、ReclaimRedirectRoutes（initialize 阶段）、checkRedirectRouteConflict（前缀选择与加路由时都检查）。决定（推断）：ReconcileInterfaceRoutes 未移植（sing-box e04d310 不调用），只识别并清理别的实例留下的协议 83 接口路由。
+- ⬜ ReclaimSharedRewriteLocalnet（runtime/localnet_restore.go:124）：initialize 在 local_cgroup 时也会调用，仍 not_wired——cgroup 端到端启动的下一个阻断点（属 shared rewrite 范围）。
 - ⬜ cgroup UDP：inbound_connection.go:125-343 newCgroupPacket、恢复调度器（runtime/udp_recovery.go）、释放读取器（lifecycle_start.go:464-490）、cgroup_udp_reclaim.go。
 - ⬜ bypass-mark 探测；cgroup_runtime.go 诊断。
