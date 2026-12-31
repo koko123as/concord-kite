@@ -3541,3 +3541,5 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 批 37 合并（wip/integrate/batch37，基于 3976166）
 - f45ee53 B6@bf8315c、70bce4d cgroup@b0a3f13：无冲突。947219a udp-recovery@59a3479：`ext/src/executor.rs` 两处冲突取并集——`StartState` 同时有 B5 `redirect` 与 `cgroup_udp`；`SetupLocalRoutes`（B5 SL）与 `StartCgroupRecoveryScheduler` / `StartCgroupUdpReleaseReader`（X1–X4）都接线，其余仍 not_wired（确认）。14bc02f flowmeta-udp@d384026：`ext/src/tc_udp.rs` 测试模块相邻插入，R1 与 F8 两测试都保留（确认）。92ac47f selfbypass-join、02a5229 cgroup@93171ac：无冲突。零 Go（确认）。
 - 取舍：派工写 cgroup 至 b0a3f13；因 b0a3f13 带已知特权失败（run 53002437425），一并合入其后的修复 93171ac（本节已审）。
+- 本机（02a5229）：selfbypass 115/0/9、config 313/0、loader `--test rewrite` 12/0、tc `--lib` 916/0/42（确认）。预跑 run 53006159430（wip/ci/r22-batch37-1 @02a5229，jobs=all）七作业全 success；privileged-tc 真内核 42/0，含 `rp_privileged_load_attach_update_close`、`ay_privileged_maps_and_programs_load`、`bl_prepare_over_the_kernel`；build daemon 141/0、cgi 68/14 = 登记 14 项（ck-cgi14 VERDICT OK）（确认）。
+- 批 36 的 PR run 53006064230（@3976166）七作业全 success、VERDICT OK 后，快进推 integrate/ebpf 3976166 → 02a5229；PR run 53009883593 自动起（读时在跑）。**批 37 已推入。**
