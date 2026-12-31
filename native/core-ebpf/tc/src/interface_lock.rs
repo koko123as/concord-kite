@@ -14,7 +14,7 @@
 //! | L2 | all 16 held: `interface <n> is already managed by 16 sing-ebpf runtimes`; another acquire error is `lock TC eBPF interface <n>: <e>` | :31-36 |
 //! | L3 | after taking the slot its stale filters are reclaimed; a reclaim error is `reclaim stale TC filters on interface <n>: <e>` and releases the slot | :37-40 |
 //! | L4 | reclaim: a missing link is nothing to do; ingress then egress; an absent listing (ENOENT / ENODEV / ESRCH / EINVAL) is skipped; only BPF filters the slot owns (every role and generation, and for slot 0 the legacy temporary `sb[ioc]<hex>` names) are deleted; an absent delete is fine | :113-173 |
-//! | L5 | production netlink: `LinkByIndex` with NLM_F_ACK / IFLA_EXT_MASK (core-ebpf-probe RN1-RN2), `FilterList` / `FilterDel` (probe::tc); on a kernel link with no clsact the listing is absent and reclaim succeeds | :141-167, link_linux.go:1723-1756, filter_linux.go |
+//! | L5 | production netlink: `LinkByIndex` with NLM_F_ACK / IFLA_EXT_MASK (core-ebpf-probe RN1-RN2), its one reply deserialized before the link counts as present, so a malformed reply is `LinkDeserialize`'s error rather than "present" (core-ebpf-probe RN3), `FilterList` / `FilterDel` (probe::tc); on a kernel link with no clsact the listing is absent and reclaim succeeds | :141-167, link_linux.go:1723-1756, 1760-2020, filter_linux.go |
 
 use core_ebpf_config::tc_cleanup::{
     tc_cleanup_identity, tc_filter_list_absent, tc_interface_slot_name, NetlinkError, TcFilter,

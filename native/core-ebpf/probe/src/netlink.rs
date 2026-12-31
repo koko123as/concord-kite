@@ -269,10 +269,55 @@ pub fn request_dump_datagrams(
     flags: u16,
     fixed: &[u8],
     attrs: &[(u16, &[u8])],
+    take: impl FnMut(&[u8], u32, DumpRequest) -> Result<bool, NlError>,
+) -> Result<(), NlError> {
+    request_dump_datagrams_on(route_socket(SOCKET_TIMEOUT)?, msg_type, flags, fixed, attrs, take)
+}
+
+/// netlink `Handle.SetStrictCheck(true)` (handle_linux.go:110-123) on a route socket:
+/// NETLINK_GET_STRICT_CHK = 1, its error returned (the callers ignore it, as
+/// core/netlink_dump.go:409 `_ = handle.SetStrictCheck(true)`).
+pub fn set_strict_check(fd: &OwnedFd) -> Result<(), NlError> {
+    let one: libc::c_int = 1;
+    // SAFETY: one outlives the call and its size is passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_GET_STRICT_CHK,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(NlError::errno(last_errno()));
+    }
+    Ok(())
+}
+
+/// [`request_dump_datagrams`] on a socket of a strict-checking handle ([`set_strict_check`],
+/// its error ignored): the kernel applies the request's filter where it can.
+pub fn request_dump_datagrams_strict(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+    take: impl FnMut(&[u8], u32, DumpRequest) -> Result<bool, NlError>,
+) -> Result<(), NlError> {
+    let fd = route_socket(SOCKET_TIMEOUT)?;
+    let _ = set_strict_check(&fd);
+    request_dump_datagrams_on(fd, msg_type, flags, fixed, attrs, take)
+}
+
+fn request_dump_datagrams_on(
+    fd: OwnedFd,
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
     mut take: impl FnMut(&[u8], u32, DumpRequest) -> Result<bool, NlError>,
 ) -> Result<(), NlError> {
     const SEQ: u32 = 1;
-    let fd = route_socket(SOCKET_TIMEOUT)?;
     let msg = build_request(msg_type, flags, SEQ, fixed, attrs);
     // SAFETY: sockaddr_nl zeroed is the kernel as destination.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -601,6 +646,30 @@ pub fn local_fakeip_icmp_ipv6_route_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// handle_linux.go:110-123 `SetStrictCheck(true)`: NETLINK_GET_STRICT_CHK reads back 1 (Linux
+    /// >= 4.20; an older kernel refuses the option, which the callers ignore)
+    #[test]
+    fn strict_check_sets_the_socket_option() {
+        let fd = route_socket(SOCKET_TIMEOUT).unwrap();
+        if let Err(e) = set_strict_check(&fd) {
+            assert_eq!(e.errno, Some(libc::ENOPROTOOPT), "{e:?}");
+            return;
+        }
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: v and len outlive the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_NETLINK,
+                libc::NETLINK_GET_STRICT_CHK,
+                (&mut v as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!((rc, v), (0, 1));
+    }
 
     fn attr(t: u16, data: &[u8]) -> Vec<u8> {
         let mut v = ((4 + data.len()) as u16).to_ne_bytes().to_vec();

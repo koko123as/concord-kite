@@ -16,11 +16,11 @@
 //! | # | behaviour | Go source |
 //! |---|---|---|
 //! | HP1 | `attach_tcx` fails with cilium's `tcx not supported (requires >= v6.6)` (no errno): TCX is not ported (decision 4), so every non-netkit pair takes clsact after recording `tcx_hook_unavailable`, as on a kernel without TCX | link/tcx.go:56-63, syscalls.go:114-140, feature.go:37-42 |
-//! | HP2 | `attach_netkit`: a negative interface is `interface N is out of bounds`; `BPF_LINK_CREATE` with the program, the interface as target, `BPF_NETKIT_PRIMARY` (54) or `BPF_NETKIT_PEER` (55); a failure is `attach netkit link: <errno text>` with its errno | link/netkit.go:29-67 |
-//! | HP3 | `attach_netns`: outside the namespace it is `TC network namespace is required`; a closed program is `invalid program: use of closed file`; only SkLookup (`BPF_SK_LOOKUP` 36) and FlowDissector programs attach, others `can't attach <type> to network namespace`; a failed create is `create link: <errno text>`; the target is the namespace handle (`n.handle`) | link/netns.go:18-39, link_other.go:32-64; tc_delivery_hooks.go:118-119 |
+//! | HP2 | `attach_netkit`: a negative interface is `interface N is out of bounds`; `BPF_LINK_CREATE` with the program, the interface as target, `BPF_NETKIT_PRIMARY` (54) or `BPF_NETKIT_PEER` (55); a failure first asks `haveNetkit` (a trivial SchedCLS program linked to interface ^0: ENODEV = present, kept for the process) and returns `netkit not supported (requires >= v6.7)` (no errno) without it, else `attach netkit link: <errno text>` with its errno | link/netkit.go:29-67, syscalls.go:149-182, feature.go:118-155 |
+//! | HP3 | `attach_netns`: outside the namespace it is `TC network namespace is required`; then in Go's order: only SkLookup (`BPF_SK_LOOKUP` 36) and FlowDissector programs attach, others `can't attach <type> to network namespace`; `haveBPFLink` (`bpf_link not supported (requires >= v5.7)`); a negative target `invalid target: use of closed file`; a closed program `invalid program: use of closed file`; a failed create is `create link: <errno text>`; the target is the namespace handle (`n.handle`) | link/netns.go:18-39, link_other.go:32-64, syscalls.go:77-92; tc_delivery_hooks.go:118-119 |
 //! | HP4 | a link's `Info()`: TCX / netkit links report interface and attach point; a netns link reports nothing (neither TCX nor netkit); a failed `BPF_OBJ_GET_INFO_BY_FD` is `<kind> link info: <errno text>` with the errno dropped (cilium formats it with `%s`, so `errors.Is` fails); after `Close` the descriptor is -1 | link/netkit.go:76-90, tcx.go:76-90, netns.go:41-55; tc_delivery_hooks.go:200-210 |
 //! | HP5 | `ensure_clsact` / `attach_filter` / `filter_attached` are the rtnetlink helpers of [`NetlinkTcOps`] on ingress (`HANDLE_MIN_INGRESS`), run inside the namespace while the kernel is entered | tc_netlink.go:175-247, 277-299 |
-//! | HP6 | a filter's `Close` is `detachTCFilter` in the namespace it was attached in (gone filter / qdisc is not an error), once | tc_netlink.go:249-275, tc_dataplane.go:1034-1047, tc_isolated_delivery.go:514-521 |
+//! | HP6 | a filter's `Close` is `detachTCFilter` in the namespace it was attached in (gone filter / qdisc is not an error), once; its error keeps netlink's errno | tc_netlink.go:249-275, tc_dataplane.go:1034-1047, tc_isolated_delivery.go:514-521 |
 //! | HP7 | `probe_peer`: the `sb_peer_probe` SchedCLS program (load failure `load TC peer probe: <e>`); TCX is not ported so it goes straight to clsact on the host end (`attach TC peer probe: <e>`, filter `sb_peer_probe`/0x5349, the caller's priority) into the return-filter slot; then in the namespace an AF_PACKET raw socket bound to EtherType 0x88b5 on the peer sends one 60-byte frame (dst peer MAC, src host MAC, the type, the peer name) and waits up to 100 ms for the same frame back on the peer, not outgoing; else `TC peer probe frame was not received`; socket errors `open / bind TC peer probe socket`, `send TC peer probe frame` | tc_redirect_peer_probe.go:62-141 |
 //!
 //! Decision (namespace of a filter, inferred): Go detaches the delivery filter inside
@@ -30,6 +30,7 @@
 //! its namespace, so the two agree on every path the data plane takes.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use core_ebpf_config::tc_cleanup::HANDLE_MIN_INGRESS;
@@ -41,11 +42,12 @@ use crate::delivery::PairView;
 use crate::delivery_hooks::{AttachPoint, HookKernel, HookLinkInfo, HookResource, Owned};
 use crate::delivery_prod::{namespace_required, run_in_namespace, ProdDeliveryKernel};
 use crate::error::KernelError;
-use crate::netlink::{AttachedFilter, NetlinkTcOps};
+use crate::netlink::{detach_filter_errno, AttachedFilter, NetlinkTcOps};
 use crate::TcError;
 
 const BPF_OBJ_GET_INFO_BY_FD: i64 = 15;
 const BPF_LINK_CREATE: i64 = 28;
+const BPF_CGROUP_INET_INGRESS: u32 = 0;
 const BPF_FLOW_DISSECTOR: u32 = 17;
 const BPF_SK_LOOKUP: u32 = 36;
 const BPF_TCX_INGRESS: u32 = 46;
@@ -197,8 +199,7 @@ impl HookResource for OwnedFilter {
             return Ok(());
         };
         let ns = self.namespace.as_ref().map_or(-1, |n| n.as_raw_fd());
-        run_in_namespace(ns, || NetlinkTcOps.detach_filter(&f))?
-            .map_err(|e| KernelError { errno: None, message: e.message })?;
+        run_in_namespace(ns, || detach_filter_errno(&f))?.map_err(filter_close_error)?;
         self.filter = None;
         self.namespace = None;
         Ok(())
@@ -215,6 +216,90 @@ impl HookResource for OwnedFilter {
     }
 }
 
+/// HP6: `detachTCFilter`'s error as `Close` returns it: netlink's errno stays (Go returns the
+/// `syscall.Errno` itself, tc_netlink.go:274).
+pub fn filter_close_error(e: core_ebpf_probe::netlink::NlError) -> KernelError {
+    KernelError { errno: e.errno, message: e.message }
+}
+
+/// One run of a cilium feature test (`FeatureTestFn`, internal/feature.go:70-77).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureProbe {
+    /// `nil`: the feature is there
+    Supported,
+    /// `ErrNotSupported`
+    NotSupported,
+    /// any other error: the test could not decide
+    Undetermined(KernelError),
+}
+
+/// cilium `internal.FeatureTest` (internal/feature.go:48-155): the result of a conclusive run is
+/// kept for the process, an undetermined one is returned as `detect support for <name>: <err>`
+/// (with its errno, `%w`) and the next call runs the test again.
+pub struct FeatureTest {
+    name: &'static str,
+    version: &'static str,
+    result: Mutex<Option<Result<(), KernelError>>>,
+}
+
+impl FeatureTest {
+    pub const fn new(name: &'static str, version: &'static str) -> Self {
+        FeatureTest { name, version, result: Mutex::new(None) }
+    }
+
+    pub fn execute(&self, probe: impl FnOnce() -> FeatureProbe) -> Result<(), KernelError> {
+        let mut result = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = result.as_ref() {
+            return r.clone();
+        }
+        let r = match probe() {
+            FeatureProbe::Supported => Ok(()),
+            // UnsupportedFeatureError.Error(): `<name> not supported (requires >= v<version>)`
+            FeatureProbe::NotSupported => {
+                Err(KernelError::other(format!("{} not supported (requires >= v{})", self.name, self.version)))
+            }
+            FeatureProbe::Undetermined(e) => {
+                return Err(KernelError {
+                    errno: e.errno,
+                    message: format!("detect support for {}: {}", self.name, e.message),
+                })
+            }
+        };
+        *result = Some(r.clone());
+        r
+    }
+}
+
+/// link/syscalls.go:77-92 `haveBPFLink`: `BPF_LINK_CREATE` with invalid descriptors is EBADF on a
+/// kernel with links, EINVAL without.
+static HAVE_BPF_LINK: FeatureTest = FeatureTest::new("bpf_link", "5.7");
+/// link/syscalls.go:149-182 `haveNetkit`.
+static HAVE_NETKIT: FeatureTest = FeatureTest::new("netkit", "6.7");
+
+fn bpf_link_probe() -> FeatureProbe {
+    match link_create(-1, u32::MAX, BPF_CGROUP_INET_INGRESS) {
+        Err(libc::EINVAL) => FeatureProbe::NotSupported,
+        Err(libc::EBADF) => FeatureProbe::Supported,
+        Err(e) => FeatureProbe::Undetermined(KernelError::errno(e)),
+        // `return err` with a nil error: supported (the link closes with its descriptor)
+        Ok(_) => FeatureProbe::Supported,
+    }
+}
+
+fn netkit_probe() -> FeatureProbe {
+    use core_ebpf_selfbypass::asm::insn::{exit, Alu, Program, Reg};
+    let code: Program = [Alu::Mov.imm(Reg::R0, 0), exit()].into_iter().collect();
+    let Ok(program) = core_ebpf_selfbypass::sys::load_program("", BPF_PROG_TYPE_SCHED_CLS, None, &code) else {
+        return FeatureProbe::NotSupported;
+    };
+    // an otherwise correct payload with interface ^0: ENODEV means netkit is there
+    match link_create(program.fd(), u32::MAX, BPF_NETKIT_PRIMARY) {
+        Err(libc::ENODEV) => FeatureProbe::Supported,
+        Err(_) => FeatureProbe::NotSupported,
+        Ok(_) => FeatureProbe::Undetermined(KernelError::other("syscall succeeded unexpectedly")),
+    }
+}
+
 /// HP1: cilium `haveTCX`'s `UnsupportedFeatureError`.
 pub fn tcx_not_supported() -> KernelError {
     KernelError { errno: None, message: "tcx not supported (requires >= v6.6)".into() }
@@ -222,27 +307,71 @@ pub fn tcx_not_supported() -> KernelError {
 
 /// HP2: link/netkit.go:29-67 `AttachNetkit` (no anchor, no flags, no expected revision).
 pub fn attach_netkit(ifindex: i32, program_fd: i32, peer: bool) -> Result<BpfLink, KernelError> {
+    attach_netkit_with(ifindex, program_fd, peer, || HAVE_NETKIT.execute(netkit_probe))
+}
+
+/// [`attach_netkit`] over a given `haveNetkit`: a failed create asks it first and returns its
+/// error (`netkit not supported (requires >= v6.7)`, no errno) before cilium's own
+/// (netkit.go:58-63).
+pub fn attach_netkit_with(
+    ifindex: i32,
+    program_fd: i32,
+    peer: bool,
+    have_netkit: impl FnOnce() -> Result<(), KernelError>,
+) -> Result<BpfLink, KernelError> {
     if ifindex < 0 {
         return Err(KernelError::other(format!("interface {ifindex} is out of bounds")));
     }
     let attach = if peer { BPF_NETKIT_PEER } else { BPF_NETKIT_PRIMARY };
-    let fd = link_create(program_fd, ifindex as u32, attach).map_err(|e| errno_err(e, "attach netkit link"))?;
-    Ok(BpfLink { fd: Some(fd), kind: LinkKind::Netkit })
+    match link_create(program_fd, ifindex as u32, attach) {
+        Ok(fd) => Ok(BpfLink { fd: Some(fd), kind: LinkKind::Netkit }),
+        Err(e) => {
+            have_netkit()?;
+            Err(errno_err(e, "attach netkit link"))
+        }
+    }
+}
+
+/// The program type cilium keeps on a `*ebpf.Program` (`Program.Type()`, no system call there).
+/// Only a descriptor is held here: its type is read from the kernel, and `None` when that is not
+/// possible (a closed or foreign descriptor).
+fn program_type_of(program_fd: i32) -> Option<u32> {
+    if program_fd < 0 {
+        return None;
+    }
+    obj_info(program_fd).ok().map(|i| get_u32(&i, 0))
 }
 
 /// HP3: link/netns.go:18-39 `AttachNetNs` over link_other.go:32-64 `AttachRawLink`.
 pub fn attach_netns(namespace_fd: i32, program_fd: i32) -> Result<BpfLink, KernelError> {
-    if program_fd < 0 {
-        return Err(KernelError::other("invalid program: use of closed file"));
-    }
-    let program_type = obj_info(program_fd).map(|i| get_u32(&i, 0)).map_err(|e| errno_err(e, "get program info"))?;
+    attach_netns_with(namespace_fd, program_fd, program_type_of(program_fd), || HAVE_BPF_LINK.execute(bpf_link_probe))
+}
+
+/// [`attach_netns`] in Go's order: the program type (netns.go:20-27), `haveBPFLink`
+/// (link_other.go:33-35), the target (:37-39), the program descriptor (:41-44), then the create
+/// (:52-61). Decision: a type that cannot be read (closed descriptor) counts as SkLookup — every
+/// caller passes the `sing_ebpf_private_lookup` / UDP sk_lookup program (tc_delivery_hooks.go:
+/// 118-119, tc_isolated_delivery.go:163-173), and a closed Go program still reports its type, so
+/// both reach `invalid program: use of closed file`.
+pub fn attach_netns_with(
+    namespace_fd: i32,
+    program_fd: i32,
+    program_type: Option<u32>,
+    have_bpf_link: impl FnOnce() -> Result<(), KernelError>,
+) -> Result<BpfLink, KernelError> {
     let attach = match program_type {
-        BPF_PROG_TYPE_FLOW_DISSECTOR => BPF_FLOW_DISSECTOR,
-        BPF_PROG_TYPE_SK_LOOKUP => BPF_SK_LOOKUP,
-        t => return Err(KernelError::other(format!("can't attach {} to network namespace", program_type_name(t)))),
+        Some(BPF_PROG_TYPE_FLOW_DISSECTOR) => BPF_FLOW_DISSECTOR,
+        Some(BPF_PROG_TYPE_SK_LOOKUP) | None => BPF_SK_LOOKUP,
+        Some(t) => {
+            return Err(KernelError::other(format!("can't attach {} to network namespace", program_type_name(t))))
+        }
     };
+    have_bpf_link()?;
     if namespace_fd < 0 {
         return Err(KernelError::other("invalid target: use of closed file"));
+    }
+    if program_fd < 0 {
+        return Err(KernelError::other("invalid program: use of closed file"));
     }
     let fd = link_create(program_fd, namespace_fd as u32, attach).map_err(|e| errno_err(e, "create link"))?;
     Ok(BpfLink { fd: Some(fd), kind: LinkKind::NetNs })

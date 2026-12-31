@@ -96,8 +96,8 @@ pub fn link_by_index_request(index: i32) -> (u16, [u8; IFINFOMSG_LEN], [u8; 4]) 
 /// `execGetLink` (link_linux.go:1735-1756), with `Execute`'s answer injected: `Ok(false)` when
 /// `tcLinkNotFound` (tc_netlink.go:301-307) holds (ENODEV / ENOENT, or no reply =
 /// LinkNotFoundError), `Ok(true)` for one reply, "More than one link found" for more, any other
-/// error as it is. (推断: the reply is not deserialized; Go's LinkDeserialize error on a malformed
-/// reply is not reproduced.)
+/// error as it is; the one reply goes through [`link_deserialize_errors`] first, so a reply
+/// `LinkDeserialize` rejects is that error (review §91).
 pub fn tc_link_exists_with(
     get: impl FnOnce() -> Result<Vec<crate::netlink::NlMessage>, NlError>,
 ) -> Result<bool, NetlinkError> {
@@ -107,10 +107,113 @@ pub fn tc_link_exists_with(
         Ok(m) => m,
     };
     match crate::default_iface::exec_get_link(messages) {
-        Ok(_) => Ok(true),
+        Ok((_, payload)) => link_deserialize_errors(&payload).map(|()| true).map_err(to_netlink_error),
         Err(e) if e.errno == Some(libc::ENODEV) => Ok(false),
         Err(e) => Err(to_netlink_error(e)),
     }
+}
+
+const IFLA_STATS: u16 = 7;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_VFINFO_LIST: u16 = 22;
+const IFLA_STATS64: u16 = 23;
+const IFLA_XDP: u16 = 43;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const IFLA_INFO_SLAVE_KIND: u16 = 4;
+const IFLA_INFO_SLAVE_DATA: u16 = 5;
+const IFLA_VF_INFO: u16 = 1;
+/// `binary.Size` of netlink's `LinkStatistics32` / `LinkStatistics64` (link.go: 23 fields each).
+const LINK_STATS32_LEN: usize = 23 * 4;
+const LINK_STATS64_LEN: usize = 23 * 8;
+
+/// RN3: the errors netlink `LinkDeserialize(nil, m)` (link_linux.go:1760-2020) returns for one
+/// RTM_NEWLINK payload, everything else of the link left out: `ParseRouteAttr` of the attributes
+/// after the ifinfomsg (:1763-1766, `invalid argument`); in IFLA_LINKINFO (:1794-1798) its
+/// attributes, IFLA_INFO_DATA's (:1863-1867, whatever the kind) and IFLA_INFO_SLAVE_DATA's for a
+/// `bond` / `vrf` slave kind (:1931-1943); IFLA_STATS / IFLA_STATS64 shorter than the statistics
+/// struct (`binary.Read`: `EOF` when empty, `unexpected EOF` when short, :1967-1976); IFLA_XDP
+/// (`parseLinkXdp` :2895-2899); IFLA_VFINFO_LIST and each IFLA_VF_INFO in it (:2006-2015,
+/// `parseVfInfoList` :3235-3249: another type is `Incorrect element type in vf info list: <t>`).
+/// IFLA_PROTINFO is parsed only with a header (`hdr != nil`), which `execGetLink` does not pass.
+/// Decision (推断): where Go would panic on a malformed value (a short `Value[0:4]`, an empty kind)
+/// the reply is accepted; only an ifinfomsg shorter than 16 bytes, which Go cannot slice past, is
+/// an error. The kernel's replies are well-formed, so both reach the same answer on real kernels.
+pub fn link_deserialize_errors(payload: &[u8]) -> Result<(), NlError> {
+    use crate::default_iface::{parse_route_attr, GoBytes, Malformed};
+    fn parse(b: GoBytes<'_>) -> Result<Vec<(u16, GoBytes<'_>)>, NlError> {
+        parse_route_attr(b).map_err(Malformed::into_nl)
+    }
+    fn kind_of(v: GoBytes<'_>) -> &[u8] {
+        let b = v.bytes();
+        &b[..b.len().saturating_sub(1)]
+    }
+    if payload.len() < IFINFOMSG_LEN {
+        return Err(Malformed::GoPanic("ifinfomsg").into_nl());
+    }
+    let rest = GoBytes::within(payload, IFINFOMSG_LEN, payload.len() - IFINFOMSG_LEN);
+    for (t, value) in parse(rest)? {
+        match t {
+            IFLA_LINKINFO => {
+                let mut slave_kind: &[u8] = &[];
+                for (it, iv) in parse(value)? {
+                    match it {
+                        IFLA_INFO_KIND => {}
+                        IFLA_INFO_DATA => {
+                            parse(iv)?;
+                        }
+                        IFLA_INFO_SLAVE_KIND => slave_kind = kind_of(iv),
+                        IFLA_INFO_SLAVE_DATA if slave_kind == b"bond" || slave_kind == b"vrf" => {
+                            parse(iv)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            IFLA_STATS | IFLA_STATS64 => {
+                let want = if t == IFLA_STATS { LINK_STATS32_LEN } else { LINK_STATS64_LEN };
+                match value.len() {
+                    0 => return Err(NlError { errno: None, message: "EOF".into() }),
+                    n if n < want => return Err(NlError { errno: None, message: "unexpected EOF".into() }),
+                    _ => {}
+                }
+            }
+            IFLA_XDP => {
+                parse(value)?;
+            }
+            IFLA_VFINFO_LIST => {
+                for (vt, vv) in parse(value)? {
+                    if vt != IFLA_VF_INFO {
+                        return Err(NlError {
+                            errno: None,
+                            message: format!("Incorrect element type in vf info list: {vt}"),
+                        });
+                    }
+                    parse(vv)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// netlink `LinkByIndex(index).Attrs().EncapType` (link_linux.go:1723-1756, `encapType` of the
+/// ifinfomsg type): the RN1 request, `execGetLink` and [`link_deserialize_errors`]; a missing link
+/// is ENODEV "Link not found".
+pub fn link_encap_type_by_index(index: i32) -> Result<String, NlError> {
+    let (flags, fixed, mask) = link_by_index_request(index);
+    let messages = match crate::default_iface::execute(RTM_GETLINK, flags, &fixed, &[(IFLA_EXT_MASK, &mask)], 0) {
+        Err(e) if e.errno == Some(libc::ENODEV) => {
+            return Err(NlError { errno: e.errno, message: "Link not found".into() })
+        }
+        r => r?,
+    };
+    let (_, payload) = crate::default_iface::exec_get_link(messages)?;
+    link_deserialize_errors(&payload)?;
+    crate::netlink::parse_link(&payload)
+        .map(|(_, link)| link.encap_type)
+        .ok_or(NlError { errno: None, message: "malformed netlink message: ifinfomsg".into() })
 }
 
 /// RN1-RN2 over the kernel: `LinkByIndex(index)` found the link.
@@ -213,8 +316,69 @@ mod tests {
             tc_link_exists_with(|| Ok(vec![(16, vec![0; 16]), (16, vec![0; 16])])),
             Err(NetlinkError::new(None, "More than one link found"))
         );
+        // the one reply is deserialized first (RN3): a malformed one is LinkDeserialize's error
+        let mut bad = vec![0u8; 16];
+        bad.extend_from_slice(&[2, 0, 1, 0]);
+        assert_eq!(
+            tc_link_exists_with(|| Ok(vec![(16, bad)])),
+            Err(NetlinkError::new(Some(libc::EINVAL), "invalid argument"))
+        );
         // the kernel: lo is index 1 in every namespace; a huge index is absent (no root needed)
         assert_eq!(tc_link_exists(1), Ok(true));
         assert_eq!(tc_link_exists(0x7fff_fff0), Ok(false));
+    }
+
+    /// RN3: link_linux.go:1760-2020 `LinkDeserialize(nil, m)`'s errors; :3235-3249 parseVfInfoList
+    #[test]
+    fn rn3_link_deserialize_errors() {
+        let link = |attrs: &[Vec<u8>]| {
+            let mut p = vec![0u8; 16];
+            for a in attrs {
+                p.extend_from_slice(a);
+            }
+            p
+        };
+        let broken = [2u8, 0, 1, 0]; // an attribute of length 2: ParseRouteAttr's EINVAL
+        let einval = Err(NlError { errno: Some(libc::EINVAL), message: "invalid argument".into() });
+        let text = |m: &str| Err(NlError { errno: None, message: m.into() });
+        assert_eq!(link_deserialize_errors(&link(&[attr(3, b"lo\0")])), Ok(()));
+        assert_eq!(link_deserialize_errors(&[0u8; 15]), text("malformed netlink message: ifinfomsg"));
+        assert_eq!(link_deserialize_errors(&link(&[broken.to_vec()])), einval);
+        // IFLA_LINKINFO: its own attributes, IFLA_INFO_DATA whatever the kind
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_LINKINFO, &broken)])), einval);
+        let info = |inner: &[Vec<u8>]| attr(IFLA_LINKINFO, &inner.concat());
+        let kind = attr(IFLA_INFO_KIND, b"veth\0");
+        assert_eq!(link_deserialize_errors(&link(&[info(&[kind.clone(), attr(IFLA_INFO_DATA, &broken)])])), einval);
+        assert_eq!(link_deserialize_errors(&link(&[info(&[attr(IFLA_INFO_DATA, &broken)])])), einval);
+        // IFLA_INFO_SLAVE_DATA only for a bond / vrf slave kind seen before it
+        for (slave, want) in [(&b"bond\0"[..], einval.clone()), (b"vrf\0", einval.clone()), (b"bridge\0", Ok(()))] {
+            let i = info(&[attr(IFLA_INFO_SLAVE_KIND, slave), attr(IFLA_INFO_SLAVE_DATA, &broken)]);
+            assert_eq!(link_deserialize_errors(&link(&[i])), want, "{slave:?}");
+        }
+        assert_eq!(
+            link_deserialize_errors(&link(&[info(&[
+                attr(IFLA_INFO_SLAVE_DATA, &broken),
+                attr(IFLA_INFO_SLAVE_KIND, b"bond\0")
+            ])])),
+            Ok(()),
+            "the slave kind after its data"
+        );
+        // statistics: binary.Read of the 23-field structs
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_STATS, &[])])), text("EOF"));
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_STATS, &[0; 4])])), text("unexpected EOF"));
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_STATS, &[0; 92])])), Ok(()));
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_STATS64, &[0; 92])])), text("unexpected EOF"));
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_STATS64, &[0; 184])])), Ok(()));
+        // IFLA_XDP and IFLA_VFINFO_LIST
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_XDP, &broken)])), einval);
+        assert_eq!(
+            link_deserialize_errors(&link(&[attr(IFLA_VFINFO_LIST, &attr(2, &[0; 4]))])),
+            text("Incorrect element type in vf info list: 2")
+        );
+        assert_eq!(link_deserialize_errors(&link(&[attr(IFLA_VFINFO_LIST, &attr(IFLA_VF_INFO, &broken))])), einval);
+        assert_eq!(
+            link_deserialize_errors(&link(&[attr(IFLA_VFINFO_LIST, &attr(IFLA_VF_INFO, &attr(1, &[0; 4])))])),
+            Ok(())
+        );
     }
 }

@@ -20,11 +20,50 @@ fn hp1_tcx_is_not_supported() {
 /// HP2: link/netkit.go:30-32, 59-63
 #[test]
 fn hp2_netkit_attach_errors() {
-    assert_eq!(attach_netkit(-1, 3, false).unwrap_err().message, "interface -1 is out of bounds");
-    // a descriptor that is no program: the kernel's errno, in Go's words, under cilium's prefix
-    let e = attach_netkit(1, -1, true).unwrap_err();
+    let present = || Ok(());
+    assert_eq!(attach_netkit_with(-1, 3, false, present).unwrap_err().message, "interface -1 is out of bounds");
+    // a descriptor that is no program on a kernel with netkit: the kernel's errno, in Go's
+    // words, under cilium's prefix
+    let e = attach_netkit_with(1, -1, true, present).unwrap_err();
     let errno = e.errno.expect("errno kept (%w)");
     assert_eq!(e.message, format!("attach netkit link: {}", go_errno_text(errno as i64)));
+}
+
+/// HP2: link/netkit.go:59-62 — a failed create asks `haveNetkit` first and returns its
+/// UnsupportedFeatureError (syscalls.go:149-182 "6.7", feature.go:37-42) instead of the errno
+#[test]
+fn hp2_netkit_failure_checks_the_feature_first() {
+    let t = FeatureTest::new("netkit", "6.7");
+    let e = attach_netkit_with(1, -1, false, || t.execute(|| FeatureProbe::NotSupported)).unwrap_err();
+    assert_eq!(e, KernelError { errno: None, message: "netkit not supported (requires >= v6.7)".into() });
+    // the feature is asked only after a failed create: a valid interface check comes first
+    let asked = std::cell::Cell::new(false);
+    let e = attach_netkit_with(-2, -1, false, || {
+        asked.set(true);
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(e.message, "interface -2 is out of bounds");
+    assert!(!asked.get());
+}
+
+/// internal/feature.go:118-155 `FeatureTest.execute`: conclusive results are kept, an undecided
+/// run is `detect support for <name>: %w` and runs again next time
+#[test]
+fn feature_test_caches_conclusive_results_only() {
+    let t = FeatureTest::new("bpf_link", "5.7");
+    let e = t.execute(|| FeatureProbe::Undetermined(KernelError::errno(libc::EPERM))).unwrap_err();
+    assert_eq!(e.errno, Some(libc::EPERM));
+    assert_eq!(e.message, format!("detect support for bpf_link: {}", go_errno_text(libc::EPERM as i64)));
+    assert_eq!(
+        t.execute(|| FeatureProbe::NotSupported).unwrap_err().message,
+        "bpf_link not supported (requires >= v5.7)"
+    );
+    // cached: the probe is not run again
+    assert_eq!(t.execute(|| panic!("ran again")).unwrap_err().message, "bpf_link not supported (requires >= v5.7)");
+    let ok = FeatureTest::new("netkit", "6.7");
+    assert_eq!(ok.execute(|| FeatureProbe::Supported), Ok(()));
+    assert_eq!(ok.execute(|| panic!("ran again")), Ok(()));
 }
 
 /// HP3: tc_delivery_hooks.go:118-119 (inside `d.namespace.with`), link_other.go:41-44
@@ -32,7 +71,76 @@ fn hp2_netkit_attach_errors() {
 fn hp3_netns_attach_needs_the_namespace_and_a_program() {
     let mut k = ProdDeliveryKernel::new(None);
     assert_eq!(k.attach_netns(3).unwrap_err().message, "TC network namespace is required");
-    assert_eq!(attach_netns(3, -1).unwrap_err().message, "invalid program: use of closed file");
+    let present = || Ok(());
+    assert_eq!(attach_netns_with(3, -1, None, present).unwrap_err().message, "invalid program: use of closed file");
+}
+
+/// HP3: Go's order — netns.go:20-27 type (no system call, no `get program info:` step), then
+/// link_other.go:33-35 haveBPFLink, :37-39 target, :41-44 program
+#[test]
+fn hp3_netns_attach_checks_in_go_order() {
+    let missing = || Err(KernelError::other("bpf_link not supported (requires >= v5.7)"));
+    let present = || Ok(());
+    let sched_cls = Some(BPF_PROG_TYPE_SCHED_CLS);
+    let sk = Some(BPF_PROG_TYPE_SK_LOOKUP);
+    let flow = Some(BPF_PROG_TYPE_FLOW_DISSECTOR);
+    // the type comes before everything else
+    assert_eq!(
+        attach_netns_with(-1, -1, sched_cls, missing).unwrap_err().message,
+        "can't attach SchedCLS to network namespace"
+    );
+    assert_eq!(
+        attach_netns_with(-1, -1, Some(5), missing).unwrap_err().message,
+        "can't attach ProgramType(5) to network namespace"
+    );
+    // then the link feature
+    for t in [sk, flow, None] {
+        assert_eq!(
+            attach_netns_with(-1, -1, t, missing).unwrap_err().message,
+            "bpf_link not supported (requires >= v5.7)"
+        );
+    }
+    // then the target, then the program
+    assert_eq!(attach_netns_with(-1, -1, sk, present).unwrap_err().message, "invalid target: use of closed file");
+    assert_eq!(attach_netns_with(3, -1, sk, present).unwrap_err().message, "invalid program: use of closed file");
+    // a descriptor whose type cannot be read is no extra error: it reaches the create
+    assert_eq!(program_type_of(-1), None);
+    let e = attach_netns_with(-1, 1_000_000, None, present).unwrap_err();
+    assert_eq!(e.message, "invalid target: use of closed file");
+    let e = attach_netns_with(1_000_000, 1_000_000, None, present).unwrap_err();
+    assert!(e.message.starts_with("create link: "), "{}", e.message);
+    assert!(!e.message.contains("get program info"), "{}", e.message);
+}
+
+/// HP6: tc_netlink.go:252-275 — `detachTCFilter` returns netlink's error itself, so its errno
+/// stays visible to `errors.Is`; Close keeps it
+#[test]
+fn hp6_filter_close_keeps_the_errno() {
+    let e = filter_close_error(core_ebpf_probe::netlink::NlError {
+        errno: Some(libc::EPERM),
+        message: go_errno_text(libc::EPERM as i64),
+    });
+    assert_eq!(e, KernelError { errno: Some(libc::EPERM), message: go_errno_text(libc::EPERM as i64) });
+    // a real Close on an interface that does not exist: without privileges the kernel refuses
+    // (EPERM, kept); with them the device is gone, which detachTCFilter treats as done
+    let mut f = OwnedFilter {
+        filter: Some(AttachedFilter {
+            ifindex: i32::MAX,
+            parent: HANDLE_MIN_INGRESS,
+            handle: 1,
+            priority: 1,
+            name: "x".into(),
+        }),
+        namespace: None,
+    };
+    match f.close() {
+        Ok(()) => assert_eq!(f.fd(), -1),
+        Err(e) => {
+            let errno = e.errno.expect("errno kept");
+            assert_eq!(e.message, go_errno_text(errno as i64));
+            assert_eq!(f.fd(), 0, "a failed Close keeps the filter for a retry");
+        }
+    }
 }
 
 /// HP4: bpf_link_info decoding (link/netkit.go:76-90, tcx.go:76-90) and the `%s` info error
@@ -157,14 +265,36 @@ fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<Pai
     Some(pair(k, kind, tag))
 }
 
+/// A netlink error of the qdisc / classifier steps (its text only): the kernel answers an unknown
+/// qdisc or classifier kind with ENOENT, so only in these two steps does ENOENT mean "not
+/// supported" (review §90 ②, §91).
+fn kind_unsupported(e: TcError) -> (Option<i32>, String) {
+    let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::EOPNOTSUPP);
+    (errno, e.message)
+}
+
 fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
-    // ensureTCClsact's netlink error keeps only the text; an unknown qdisc kind is ENOENT
-    let r = k.ensure_clsact(index).map_err(|e| {
-        // only here does ENOENT mean "not supported" (review §90 ②)
-        let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::EOPNOTSUPP);
-        (errno, e.message)
-    });
-    kernel_has("clsact", r)
+    kernel_has("clsact", k.ensure_clsact(index).map_err(kind_unsupported))
+}
+
+/// The cls_bpf step: a kernel with sch_ingress (clsact) but without cls_bpf refuses the `bpf`
+/// classifier with ENOENT; it is skipped like a missing clsact instead of failing (review §91).
+/// A throwaway filter on the host end, removed again.
+fn cls_bpf(k: &mut ProdDeliveryKernel, index: i32) -> bool {
+    let program = load_test_program(BPF_PROG_TYPE_SCHED_CLS, 0, 0);
+    let r = k.attach_filter(index, program.as_raw_fd(), "sb_cls_probe", 0x7ffe, 0x7ffe).map(|mut f| f.close().unwrap());
+    kernel_has("cls_bpf", r.map_err(kind_unsupported))
+}
+
+/// review §91: the classifier step's ENOENT skips like the qdisc step's; other errors still fail
+#[test]
+fn cls_bpf_enoent_is_unsupported() {
+    let enoent = TcError::kernel(go_errno_text(libc::ENOENT as i64));
+    assert_eq!(kind_unsupported(enoent.clone()), (Some(libc::EOPNOTSUPP), enoent.message.clone()));
+    assert!(!kernel_has_with("cls_bpf", Err(kind_unsupported(enoent)), false));
+    let eperm = TcError::kernel(go_errno_text(libc::EPERM as i64));
+    assert_eq!(kind_unsupported(eperm.clone()).0, None);
+    assert!(std::panic::catch_unwind(|| kernel_has_with("cls_bpf", Err(kind_unsupported(eperm)), false)).is_err());
 }
 
 fn pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> PairView {
@@ -272,7 +402,7 @@ fn hp5_hp6_filters_in_and_out_of_the_namespace() {
         let n = std::sync::Arc::new(TcNamespace::new().unwrap());
         let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "b001");
-        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
+        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) || !cls_bpf(&mut k, p.redirect.as_ref().unwrap().index) {
             return;
         }
         let (host, peer) = (p.redirect.as_ref().unwrap().index, p.delivery.as_ref().unwrap().index);
@@ -316,7 +446,7 @@ fn hp7_probe_peer_on_veth() {
         let n = std::sync::Arc::new(TcNamespace::new().unwrap());
         let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "c001");
-        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
+        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) || !cls_bpf(&mut k, p.redirect.as_ref().unwrap().index) {
             return;
         }
         let host = p.redirect.as_ref().unwrap().index;
