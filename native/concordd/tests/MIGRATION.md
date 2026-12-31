@@ -580,3 +580,5 @@ requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |
+
+| `src/settings.rs` `include_android_user_takes_user_ids` 的 `"4294967295"` 可接受、`-1`/`4294967296`/`99999999999` 报 kite 文本 | 同名用例，上限改 42948；越界（含 -1）期望 `invalid include-android-user: <值>`，非整数期望 `… 每项要是 0 到 42948 的整数` | d7 用户 2026-12-31 拍板；sing-box e04d310 protocol/ebpf/config.go:181-185；用例数不减，新增 d7_include_android_user_bound_is_sing_box_max_android_user |
