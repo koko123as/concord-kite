@@ -1606,3 +1606,25 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - 依赖（确认）：b7dcac3 基于 1e6507f，继承 §94 的两个特权失败（hp7 `sll_protocol`、r2 断言）；b2r 与 b2h 一样在 §94 必改项修完、特权作业全绿前不得合入 integrate。
 
 结论：**b7dcac3 有条件通过 @b7dcac3**：可继续在其上叠 TcDataPlaneOps / StartSteps；条件 = programs_exposed 惰性读 fd 在 B6 接线前修好并加单测；§94 必改项同样适用。其余为非阻塞建议。
+
+## 97. R4 增量 wip/feat/b1b-b2r@0c1a3fe（B5 HostAddressBackend：TCBackend.UpdateHostAddresses，HA1–HA7）— 通过 @0c1a3fe（review）
+
+审 1 个提交 0c1a3fe（父 b7dcac3），新增 tc/src/host_policy.rs（+184）、host_policy_tests.rs（+337），backend.rs `update_host_addresses`、sys.rs `FdHostAddressMaps`、`SharedTcBackend` 实现 reconcile 的 `HostAddressBackend`；行为清单 HA1–HA7 每条一单测注 文件:行号；零 Go、Conventional（确认）。
+- HA1–HA3（确认，对照 internal/core/policy_runtime.go:365-410 `replaceHostAddressMap`）：added 按 next 顺序、removed 按 current 顺序；先全部 Update(UpdateAny, 1) 再 Delete；
+  Delete 的 ENOENT/ErrKeyNotExist 忽略（Rust `e.0 == ENOENT`，cilium 的 ErrKeyNotExist 即 ENOENT）；add 失败只删本次已加的；delete 失败重加已删 + 删全部 added；
+  文本「update: …」「delete: …」走既审 `cilium_map_error`；回滚错误按 sing `E.Errors`（ExpandAll + 按文本去重、单个原样、多个「(a | b)」，exceptions/multi.go:23-33）合并，再 `E.Cause(…, "rollback added host addresses" / "rollback host address update")`。
+- policyRollbackError（确认，map.go:442-465）：`Error()` = `errors.Join(update, rollback)` 即换行连接，Rust `"{update}\n{what}: {r}"` 一致；`policyRollbackFailed` 用 errors.As，sing causeError 有 `Unwrap`（cause.go:12），
+  故 IPv4/IPv6 外层 `E.Cause` 后标记仍可见——Rust `cause()` 保留 `rollback_failed`，一致。
+- **偏差（确认上游、决定合理）**：Go 在回滚全部成功（或首个 add 即失败、无可回滚）时仍调用 `E.Cause(nil, …)`，sing error.go:29-33 对 nil 直接 panic——即上游任何一次 map 写失败且回滚干净都会让进程崩溃。
+  Rust 改为返回更新错误本身、不打回滚标记（= `policyUpdateError(err, nil)` 的本意，map.go:455-458），模块头写了「决定 + NetProxy 参考 + 理由」，单测 `ha2_first_add_failure_has_no_rollback_mark`、`ha3_delete_failure_rollback_ok` 覆盖。
+  此时 map 与记录一致，不失效后端是正确选择（推断）。建议（非阻塞）：把这条也登记到 MIGRATION.md 或 docs 缺口表，便于日后对照上游修复。
+- HA4（确认，:342-363）：IPv4 先；IPv6 失败后用 (next4→current4) 回滚 IPv4，回滚失败「rollback TC eBPF IPv4 host addresses: …」换行连接并打标记；文本前缀「update TC eBPF IPv4/IPv6 host addresses」一致。
+- HA5–HA7（确认，tc.go:1198-1266）：容量 4096 检查在加锁与 `requireUsable` 之前；替换失败且回滚失败 → `invalidate("host address policy", err)`，否则原样返回；成功后记录列表、HOST_IPV4 = 1<<16 / HOST_IPV6 = 1<<17 仅对非空族置位并发布控制；
+  发布失败 → 用 (next→previous) 还原 map，还原失败则以「发布错误\n还原错误」失效后端，否则恢复列表与 flags 并返回发布错误。
+  已登记偏差（推断，可接受）：失效时 Go 的 control.Flags 仍是新值，Rust 的共享 `TcControlState::update` 已回到旧值，disable 写入带旧 host flags；Enabled=0，数据路径关闭，两者等价。
+  小偏差（推断，非阻塞）：`TcError::kernel(e.message)` 丢失 errno（Go 错误链可 errors.Is）；Go 对 nil 后端先返回 errBackendClosed，Rust 无 nil 后端，不适用。
+- FdHostAddressMaps（确认）：键长转换失败报 EINVAL（不可达），value `1u8`、flags 0 = BPF_ANY。aya 拆分里 tc_host_ipv4/6 以 fd 进入 `LoadedTc.host_addresses`，load/aya_load/测试桩同步补字段。
+- 复跑（确认，CARGO_TARGET_DIR=/tmp/ck-target-r、CARGO_INCREMENTAL=0、-j1、非特权）：fmt --check 0；`cargo +stable test -p core-ebpf-tc --lib` 456 passed / 15 ignored（= §96 的 447 + 9 个 HA 用例）。
+  本机内存紧张，带调试信息编译两次被 OOM 杀，第三次用 `CARGO_PROFILE_DEV_DEBUG=0` 通过（只影响调试信息，不影响测试语义）。
+
+结论：**0c1a3fe 通过 @0c1a3fe**（无必改项）；b2r 整体合入仍受 §94 必改项与 §96 条件约束。
