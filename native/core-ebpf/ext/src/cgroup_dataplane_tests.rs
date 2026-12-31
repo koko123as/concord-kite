@@ -184,3 +184,28 @@ impl FlowHandler for NoHandler {
     ) {
     }
 }
+
+/// SetupLocalRoutes: redirect_route.go:39-47 — IPv4 always, IPv6 only when the cgroup path or the
+/// shared rewrite uses IPv6 (ipv6.go:5-15). Batch 40: the stage runs on B5's
+/// `core_ebpf_tc::redirect_route_setup::LocalRoutesPlan` (review §170), so the case reads its plan.
+#[test]
+fn lr_local_route_prefixes() {
+    use core_ebpf_tc::redirect_route_setup::LocalRoutesPlan;
+    let r = redirect(true);
+    let plan =
+        |local_cgroup, local_ipv6, shared_rewrite, shared_ipv6, r: &core_ebpf_config::redirect::RedirectPrefixes| {
+            LocalRoutesPlan {
+                local_cgroup,
+                local_ipv6,
+                shared_rewrite,
+                shared_ipv6,
+                redirect_ipv4: Some(r.v4),
+                redirect_ipv6: r.v6,
+            }
+            .prefixes()
+        };
+    assert_eq!(plan(true, false, false, false, &r), vec![r.v4]);
+    assert_eq!(plan(true, true, false, false, &r), vec![r.v4, r.v6.unwrap()]);
+    assert_eq!(plan(true, true, false, false, &redirect(false)), vec![r.v4]);
+    assert_eq!(plan(false, false, true, true, &r), vec![r.v4, r.v6.unwrap()]);
+}

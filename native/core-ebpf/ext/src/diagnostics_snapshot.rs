@@ -112,7 +112,6 @@ use core_ebpf_config::runtime_diagnostics::{
 };
 use core_ebpf_selfbypass::selection::FallbackAttempt;
 use core_ebpf_selfbypass::self_bypass::{SelfBypass, SelfBypassDiagnostics};
-use core_ebpf_tc::interfaces::{SharedDataPlaneOps as _, TcDataPlaneOps as _};
 use core_ebpf_tc::tc_diagnostics::TcDiagnostics;
 use std::collections::BTreeMap;
 

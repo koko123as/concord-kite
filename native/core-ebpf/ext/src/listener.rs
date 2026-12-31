@@ -252,6 +252,7 @@ fn select_redirect_prefixes_checked(
     use core_ebpf_config::redirect::Family;
     use core_ebpf_tc::redirect_route_netlink::NetlinkRouteSet;
     use core_ebpf_tc::redirect_route_set::{check_redirect_route_conflict, RouteSetOps};
+    // batch 40: B5's route set (review §170) carries the check; the A3 RR duplicate is not merged
     let mut sys = NetlinkRouteSet;
     let lo = sys.loopback_index();
     core_ebpf_config::redirect::select_redirect_prefixes(spec, |family, prefix| {

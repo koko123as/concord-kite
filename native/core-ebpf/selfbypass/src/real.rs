@@ -479,13 +479,14 @@ pub fn probe_cgroup_mark_support(enable_udp: bool, enable_ipv6: bool) -> io::Res
     })();
     let close = attached.close();
     drop(programs);
-    // E.Errors(retErr, attached.Close())
-    match (result, close) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(e), Ok(())) => Err(e),
-        (Ok(()), Err(c)) => Err(c),
-        (Err(e), Err(c)) => Err(io::Error::new(e.kind(), format!("({e} | {c})"))),
-    }
+    join_probe_and_close(result, close)
+}
+
+/// cgroup_mark_probe.go `E.Errors(retErr, attached.Close())` through [`crate::error::join`] (sing
+/// multi.go:24-38): either error alone is itself, two texts are `(a | b)` with both errnos
+/// reachable, the same text twice is one error.
+fn join_probe_and_close(result: io::Result<()>, close: io::Result<()>) -> io::Result<()> {
+    crate::error::join([result.err(), close.err()]).map_or(Ok(()), Err)
 }
 
 /// The real kernel.
@@ -683,6 +684,21 @@ impl ProcessTrackerKernel for SysKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // cgroup_mark_probe.go `E.Errors(retErr, attached.Close())`, sing multi.go:24-38
+    #[test]
+    fn probe_and_close_errors_join_like_sing() {
+        assert!(join_probe_and_close(Ok(()), Ok(())).is_ok());
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+        let ebadf = || io::Error::from_raw_os_error(libc::EBADF);
+        assert_eq!(join_probe_and_close(Err(einval()), Ok(())).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(join_probe_and_close(Ok(()), Err(ebadf())).unwrap_err().raw_os_error(), Some(libc::EBADF));
+        let both = join_probe_and_close(Err(einval()), Err(ebadf())).unwrap_err();
+        assert_eq!(both.to_string(), format!("({} | {})", einval(), ebadf()));
+        assert_eq!(crate::error::errno(&both), Some(libc::EINVAL));
+        let same = join_probe_and_close(Err(einval()), Err(einval())).unwrap_err();
+        assert_eq!(same.to_string(), einval().to_string(), "a repeated text is one error");
+    }
 
     #[test]
     fn cpu_lists() {
