@@ -2144,3 +2144,26 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 
 ### 118.9 结论
 有条件通过（确认）：接线结构、关闭顺序、独立锁与 janitor 无自锁、D2–D7/D11/D11a、L2–L10、W1/W2 与上游一致，N1/N3 合理。当前头 92100de **不可合**：ext 编译失败（必改①）。必改①–④修完、core-ebpf-ext 和整个 dispatch run 绿后可合，小改动可由下一轮 review 成批复核。
+
+## 119. §118 复核：wip/feat/b1b-b2d-wire @d572048（5251447 merge b2d@f5026dd、de11518、1872b8c、8119bfc、d572048）— 必改 ①–④ 全部关闭，通过（review-r16）
+
+基线同 §118。只读代码（`git diff 5251447 d572048`，7 文件 +262/−9）与 CI 日志，本机未编译。
+
+### 119.1 必改逐项
+- ①（确认）executor.rs:578 改为 `core_ebpf_tc::assignment_store::CurrentSweeper(source)`；`CurrentSweeper` 定义在 flow_sweep.rs:280，经 assignment_store.rs:53-54 `pub use flow_sweep::{CurrentSweeper, …}` 公开，路径有效。CI 证据：run 52960142245 core-ebpf-ext 编译通过（见 119.2）。
+- ②（确认）`InternalListenerSet::close_with_cleanup(Cleanup)`：先 take 四槽（tcp4、tcp6、udp4、udp6）、port=0，再每个监听「cleanup → close」，全部错误 join、不中断——与 listener.go:194-215 逐行一致（上游 udp4Batch/udp6Batch 在本移植无对应字段）；`close()` = `close_with_cleanup(None)`（:190-192）。`unregister_listener_socket`：`needs_userspace_unregister` 为假直接 Ok，否则 `socket_cookie(fd)` → `unregister_cookie`，cookie 错误返回且不注销——对应 inbound_connection.go:33-59（selfBypass 为 nil 的分支由 ext `close_tc_listeners(None)` 承担）。`TcHookResource` 新增 `self_bypass: Option<Arc<SelfBypass>>`，executor.rs:476 由 `self.self_bypass.map(|t| t.registry().clone())` 填入；close 中次序仍为 take → Disable → `close_tc_listeners(registry)` → close_taken（lifecycle_close.go:34-41 + inbound_connection.go:26-31 的 tcListeners 半）。单测：tc `l9a_close_with_cleanup_runs_before_each_close_and_joins`（交错顺序、`(u | c)` 合并、空集不调 cleanup）、`l9b_unregister_listener_socket`（三分支）、ext `closing_the_tc_hook_unregisters_listener_sockets`（需要/不需要注销/无 self-bypass 三种）；断言不弱于上游。差异（推断，非阻塞）：上游一个 `listener.Listener` 可能同时有 TCPListener 与 UDPConn 两个 socket，本移植每槽一个 fd，对 TC 集合（每槽单协议）等价。
+- ③（确认）executor.rs:522 改走 `tc_dataplane::tc_start_network_generation(&state.generation)` = `generation.ensure()`（interfaces.rs:61-67：0 写回 1 并返回），与 lifecycle_start.go:310 + interface_events.go:81-89 一致；单测 `d2_start_ensures_the_network_generation`（0→1 且持久、7 保持）。
+- ④（确认）06 清单 N2 与 prepare_prod.rs:13 均改为 tc.go:480-486；对照上游 tc.go:480-486 正是 `if config.ICMPEchoReply { PrepareICMPEchoReply … E.Errors(err, backend.Close()) }`。§118.7 提到的 loader.go:419-438 也已随 f5026dd merge 改为 423-447（prepare_prod.rs:6、prepare_prod_tests.rs:97，确认）。
+
+### 119.2 CI：dispatch run 52960142245（wip/ci/b1b-b2d-wire @d572048）
+- core-ebpf-ext（确认）：`cargo test -p concord-core-ebpf-ext --lib`：`d2_start_ensures_the_network_generation ... ok`、`closing_the_tc_hook_unregisters_listener_sockets ... ok`，`test result: ok. 3 passed; 0 failed`。
+- core-ebpf-privileged-tc（确认）：21 passed/0 failed，含 `tc_listeners::tests::l6_l7_prod_listener_binds_and_reports_its_port ... ok`、`prepare_prod::tests::w2_prepare_tc_backend_over_the_kernel ... ok`、`pin_dir::tests::p2_p4_real_bpffs ... ok`；REQUIRE 步（CONFIG_NETKIT=y、cls_bpf/sch_ingress=m）8/8 ok。
+- panel、concordd、core-ebpf success（确认）。core：写本节时 in_progress → 待补（见 119.4）。
+
+### 119.3 非阻塞（新增）
+- 06 清单 L9 行未拆出 L9a/L9b（单测注释已有），D2 行已写 ensure；可在下次改清单时补（确认）。
+- §118.7 非阻塞（持 Interfaces 锁关 runtime、d11a 证明力弱、rejectBackend、explainBPFPermissionError、D6a、D12、L11）仍未处理，已排给 b1b-b（确认，队列 B1）。
+- 零 Go：d572048 树 `git ls-files | grep -E '\.go$|go\.(mod|sum)$'` 为空（确认）。
+
+### 119.4 结论
+§118 必改 ①–④ 全部关闭（确认）。**通过**，可合前提：run 52960142245 的 core 作业 success（待补）。合入顺序：批 25（b2d@f5026dd）之后；wire 若在合入前再 merge b7k / w3（队列 A1），须在新头重跑 dispatch 并由 review 成批复核 later_loads 补字段与 RuleSetHost.backends 接线。
