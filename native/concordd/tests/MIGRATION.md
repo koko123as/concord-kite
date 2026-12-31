@@ -480,3 +480,14 @@ isDeterministicPolicyError）在钉住版不存在，随之退役。理由：定
 | `tc/src/policy_update.rs` `policy_error_classification` 用 `is_deterministic_policy_error` | 同名用例改断言 `kind == Immutable` | 分类保留供文案，不再决定是否重试 |
 | `runtime-core/src/start/tests.rs` 断言 `CommitInitialPolicy` 在内核探测前、`CompileInitialPolicy` 失败文案 | 同文件改为 `CompileActionPolicy`；新增 `start_order_is_the_pinned_start_inbound`、`StartBypassRuleSets` 失败文案与回滚 | lifecycle_start.go:82-86、:122-124 |
 | ext `executor.rs` 的 `StartPolicySubscriptions` / `CommitInitialPolicy` / `RecordInitialPolicyBackends` / `WakePolicyUpdateIfDirty` 四步、`interfaces.rs` 的 `ebpf-policy-wake` 线程 | `StartBypassRuleSets`（BypassRuleSets 自带 worker）；§42 三条见 `tc/src/bypass_host_tests.rs` 四条 | ext 无单测（CI core-ebpf-ext 作业编译） |
+
+## core-ebpf：B6 errno 文本按 Go（fix/errno-go-text、fix/errno-go-text-b、N-B6b）
+
+决定：按 NetProxy（sing-ebpf 57b271b + sagernet/netlink b006b90 + cilium/ebpf 862b60f0fc93）。errno 文本是 Go
+`syscall.Errno.Error()`（syscall_unix.go:110-118 over zerrors_linux_arm64.go:1633-1765，probe `go_errno`），不是 Rust
+`io::Error` 的 C 库文本（"Operation not permitted (os error 1)"，musl 措辞还不同）。理由：定案 1，设备端（musl）文案与 Go 一致。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tc/src/delivery_tests.rs` d3、d7、d9、d10、d13、d16、d21 断言里的 `"<C 库文本> (os error N)"`（EPERM/EOPNOTSUPP/EBUSY/ENOENT/EIO） | 同名用例，期望改为 Go 文本（`operation not permitted`、`operation not supported`、`device or resource busy`、`no such file or directory`、`input/output error`） | 生产代码文本来自 742ab3d（netlink `NlError` 与 `assignment_store::errno_text` 用 go_errno）；sagernet/netlink nl/nl_linux.go:568 `syscall.Errno(-errno)`；用例数与意图不变 |
+| `probe/src/bpf.rs` errno_text 的 `524 => "unknown error 524"` | `bpf::tests::errno_text_follows_the_go_call_path` | 原无断言；bpf(2) 路径按 cilium wrappedErrno 为 "operation not supported"，非 bpf 调用为 "errno 524"（7730e51） |
