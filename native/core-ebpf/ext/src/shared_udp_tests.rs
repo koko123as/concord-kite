@@ -1,7 +1,6 @@
 //! SU-E1–SU-E7 of [`super`] (sing-box reF1nd @e04d310 `protocol/ebpf/shared_rewrite_connection.go`,
 //! `shared_rewrite.go`, `listener.go`, `diagnostics_snapshot.go`).
 
-use std::net::UdpSocket;
 
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
 use core_ebpf_tc::shared_network::OriginalKey;
@@ -181,17 +180,11 @@ fn sue3_prepare_and_close() {
     assert!(nat.is_closed());
 }
 
-/// SU-E6 — listener.go:339-351: `sendmsg` to the client (no control message on loopback); no
-/// started listener of the token's family is `None`
+/// SU-E6 — listener.go:339-351: no started listener of the token's family is `None` (the
+/// `sendmsg` half of this test moved with the function: core_ebpf_tc::udp_send
+/// `us1_sue6_send_without_control`)
 #[test]
 fn sue6_send() {
-    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-    send_msg(sender.as_raw_fd(), b"reply", &[], receiver.local_addr().unwrap()).expect("sent");
-    let mut buf = [0u8; 16];
-    receiver.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-    let (n, from) = receiver.recv_from(&mut buf).unwrap();
-    assert_eq!((&buf[..n], from), (&b"reply"[..], sender.local_addr().unwrap()));
     let send = ListenerSend(SharedListeners::default());
     assert!(send.send_msg(b"x", &[], addr("127.0.0.1:9"), "198.18.0.1".parse().unwrap()).is_none());
     assert!(send.send_msg(b"x", &[], addr("[::1]:9"), "fd00::1".parse().unwrap()).is_none());

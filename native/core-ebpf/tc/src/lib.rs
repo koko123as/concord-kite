@@ -138,6 +138,7 @@ pub mod tc_listeners;
 pub mod tc_start;
 pub mod tc_udp_loop;
 pub mod udp_reply_socket;
+pub mod udp_send;
 
 pub use error::{TcError, TcErrorKind};
 

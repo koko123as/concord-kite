@@ -188,7 +188,8 @@ fn recv_with_packet_info(fd: RawFd) -> io::Result<(Vec<u8>, IpAddr, SocketAddr)>
     Ok((buffer[..n as usize].to_vec(), destinations.packet_address, source))
 }
 
-/// The listener's send with the binding's packet info (ext `cgroup_udp_packet::send_msg`, G6).
+/// The listener's send with the binding's packet info (`crate::udp_send::send_msg`, as ext's
+/// `cgroup_udp_packet::ListenerSend`, G6).
 struct ListenerSend {
     fd: RawFd,
 }
@@ -201,30 +202,10 @@ impl CgroupListenerSend for ListenerSend {
         client: SocketAddr,
         source: IpAddr,
     ) -> Option<io::Result<()>> {
-        let SocketAddr::V4(client) = client else { return None };
-        if source.is_ipv6() {
+        if !client.is_ipv4() || source.is_ipv6() {
             return None;
         }
-        // SAFETY: a zeroed sockaddr_in filled below.
-        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sin.sin_family = libc::AF_INET as libc::sa_family_t;
-        sin.sin_port = client.port().to_be();
-        sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(client.ip().octets()) };
-        let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: payload.len() };
-        let mut control = packet_info.to_vec();
-        // SAFETY: a zeroed msghdr pointing at the buffers above.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_name = (&mut sin as *mut libc::sockaddr_in).cast();
-        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        if !control.is_empty() {
-            msg.msg_control = control.as_mut_ptr().cast();
-            msg.msg_controllen = control.len() as _;
-        }
-        // SAFETY: every pointer in msg is valid for the call.
-        let r = unsafe { libc::sendmsg(self.fd, &msg, 0) };
-        Some(if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) })
+        Some(crate::udp_send::send_msg(self.fd, payload, packet_info, client))
     }
 }
 

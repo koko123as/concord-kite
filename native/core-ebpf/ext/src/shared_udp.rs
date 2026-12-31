@@ -15,7 +15,7 @@
 //! | SU-E3 | the NAT service is `newUDPNATService(shared, preparePacketConnection, udpTimeout)`: a new session claims its generation and writes through the shared writer (SH6) | shared_rewrite.go:64-66; shared_rewrite_connection.go:139-151 |
 //! | SU-E4 | a session goes to the core (`router.RoutePacketConnectionEx`) with the inbound's name and kind, the client as source and the original destination, one core flow per NAT session; the core's replies go through the session's writer from the address the application sent to, the core's end closes the session | :130-137; udp_nat.go:258 |
 //! | SU-E5 | each started UDP listener of the shared set runs its read loop; each datagram is `NewPacket` | listener.go (loopUDPIn); :70-72 |
-//! | SU-E6 | the listeners' send: the listener of the token's family, `sendmsg` to the client with the token's packet info; none for a family without a started listener | listener.go:339-351 |
+//! | SU-E6 | the listeners' send: the listener of the token's family, `sendmsg` (`core_ebpf_tc::udp_send::send_msg`, shared with the cgroup path) to the client with the token's packet info; none for a family without a started listener | listener.go:339-351 |
 //! | SU-E7 | `GET /ebpf` adds the shared table's count to `udp.session_count` and the shared NAT's diagnostics to `udp.nat` (`addUDPNATDiagnostics`); a NAT that is gone adds nothing | diagnostics_snapshot.go:329-333; diagnostics_model.go:68-92 |
 //!
 //! Decisions (推断):
@@ -40,6 +40,7 @@ use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_UDP;
 use core_ebpf_tc::shared_network::FlowHandle;
 use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::udp_send::send_msg;
 use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
 use core_ebpf_udp_nat::shared_packet::{
     close_shared_session, shared_packet_binding, LookedUpFlow, SharedListenerSend, SharedPacketWriter,
@@ -80,48 +81,6 @@ impl SharedUdpBackend<FlowHandle> for UdpFlows {
 /// SU-E1: `sharedBackendInstance()` as the UDP path reads it.
 pub fn udp_backend_source(source: FlowBackendSource) -> SharedUdpBackendSource<FlowHandle> {
     Arc::new(move || source().map(|b| Arc::new(UdpFlows(b)) as Arc<dyn SharedUdpBackend<FlowHandle>>))
-}
-
-/// SU-E6: `sendmsg(fd, payload, control, client)`.
-pub fn send_msg(fd: i32, payload: &[u8], control: &[u8], client: SocketAddr) -> io::Result<()> {
-    // SAFETY: zeroed C address structs filled below.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let len = match client {
-        SocketAddr::V4(a) => {
-            // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_in.
-            let sin = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = a.port().to_be();
-            sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
-            std::mem::size_of::<libc::sockaddr_in>()
-        }
-        SocketAddr::V6(a) => {
-            // SAFETY: as above for sockaddr_in6.
-            let sin6 = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
-            sin6.sin6_scope_id = a.scope_id();
-            std::mem::size_of::<libc::sockaddr_in6>()
-        }
-    };
-    let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: payload.len() };
-    let mut control = control.to_vec();
-    // SAFETY: a zeroed msghdr pointing at the buffers above.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
-    msg.msg_namelen = len as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if !control.is_empty() {
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = control.len() as _;
-    }
-    // SAFETY: every pointer in msg is valid for the call.
-    if unsafe { libc::sendmsg(fd, &msg, 0) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// SU-E6: the shared listeners as the writers' send (`internalListenerSet.writeUDP`, under the
