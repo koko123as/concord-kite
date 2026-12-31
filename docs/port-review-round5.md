@@ -1294,3 +1294,20 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   Rust 不发（host MAC 恒存在，推断不可达）。
 - 未审（如实）：DK8/DK9（AddrList / InterfaceAddresses 解析）、DK12 路由 dump 解析与过滤、DK13/DK14 udev、DK16 新 namespace 细节。
 结论：**DK6/DK7/DK10 通过**；700736f..a7353bc 仍**暂不放行**，待余项审完（下一轮 review 从 DK8 起）。
+
+## 82. ext-7 B2-K 第 3 部分：DK9 / DK12（读 a7353bc 树）— 一致；余 DK8、DK13、DK14、DK16
+
+对照 sagernet/netlink b006b90 route_linux.go:1049-1160（RouteListFilteredIter / deserializeRoute）；sing-ebpf 57b271b internal/core/netlink_dump.go:300-345（dumpAddresses）、
+:393-425（ListInterfaceRoutes / listRoutesWithHandle）。读代码对照（确认）。
+- DK12 `route_list_main`（确认）：Go `RouteListFiltered(family, {Table: main}, RT_FILTER_TABLE)`：ExecuteIter resType 0（Rust 同为 0）、RTM_F_CLONED 跳过、
+  带 TABLE 掩码故头部 table≠main 不预先跳过，按 deserializeRoute 后的 Table（RTA_TABLE 覆盖头部）比较；解析错误使整个 dump 失败（`parseErr`）——Rust
+  `parse_route_list` 逐项同。字段：Protocol/Scope/Type/Tos/Flags（ONLINK 拆出为 onlink）、DST/PREFSRC 带头部长度、GATEWAY、OIF、PRIORITY、FLOW、TABLE、
+  METRICS 中的 RTAX_MTU（u32 不足 4 字节时按 Go 越界 panic 处理为 dump 失败，Q-J 定案）。
+- DK12 `interface_routes`（确认）：ListInterfaceRoutes = `{Table: UNSPEC, LinkIndex}` + TABLE|OIF 掩码（所有表、按 OIF 过滤）；ENOENT/ENODEV 为空表；
+  结果只留 `Family == 0 || Family == family`——Rust 解析时非 INET/INET6 的 family 回落为所问 family，再 `retain(family == asked)`，等价。
+  Go 另开 Handle 并 `SetStrictCheck(true)`（内核侧按请求过滤），Rust 在用户侧过滤，结果相同（推断）。
+- DK9 `interface_addresses`（确认）：dumpAddresses 的 family/index 过滤、IFA_ADDRESS 与 IFA_LOCAL 互补、IFA_FLAGS 覆盖头部 flags、前缀取头部 prefixlen、
+  index≠0 时 ENODEV 为空；Rust 逐项同（`each_netlink_attribute` 去掉 NLA_F_* 位，同 core:167-176）。
+  偏差（推断，罕见）：Go netlinkDump 自有实现（dump 中断时 `begin()` 清空重来），Rust 走 default_iface::execute，中断重试语义未核。
+- 未审（如实）：DK8 AddrList（netlink 版）、DK13/DK14 udev 监听、DK16 新 namespace（含 lo up 与错误 cause）。
+结论：**DK9、DK12 通过**；连同 §80/§81，700736f..a7353bc 只剩 DK8/DK13/DK14/DK16 未审，**仍暂不放行**（放行点保持 700736f）。
