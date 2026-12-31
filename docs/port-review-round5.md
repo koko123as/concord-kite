@@ -3586,3 +3586,42 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 - **5a8dc20、1d6f858 通过。** 未入批：wip/feat/r22-cgroup-udp-prod（含编码2 77293a4/a0fc974，未审，等编码2 批次）。
 - 批 39：wip/integrate/batch39 @1d10a41；预跑 run 53018535386（jobs=all）已起。
+
+## §189 第二十三轮：批 40 整批审查（cgroup 93171ac..a9e430e、cgroup-udp-prod 57a2a2f；release.yml core job「TC eBPF objects」）（机动-r23，非作者线，约 03:40 CST）
+审查人为机动线，与编码2（cgroup）、编码3（cgroup-udp-prod）均非同线（确认）。
+
+### 合并结构
+- wip/integrate/batch40：1d10a41 → 92c1ea2（merge a9e430e）→ 6563205（merge 57a2a2f，无冲突）→ 022545b（ext rustfmt）→ 42d3fa7（diagnostics_snapshot.rs:114 未用 `SharedDataPlaneOps as _, TcDataPlaneOps as _` 导入删去，CI 警告原文确认）。零 Go（确认）。Cargo.lock 两边都未改（确认）。
+- build.rs / build_gen.rs / release.yml：B6 BL7 shared_network.o 与 A3 CO 八个 cgroup 变体两边都保留（确认）。生成文件 tc_objects.rs / cgroup_objects.rs / shared_network_object.rs 各自 include 进不同模块，`Aligned` 同名不冲突（推断，以编译为证）。
+- **b5dcd05（A3 RR1–RR9）不合入（确认，决定）**：它与 integrate 上已有、§170 审过的 B5 redirect_route{,_set,_netlink,_interface,_setup}.rs 移植的是同一组 sing-ebpf redirect_route*.go 函数（add/add 冲突即证）。保留 B5；907b5fd 中 B5 未覆盖的唯一行为——initialize 选前缀时 `checkRedirectRouteConflict`（redirect_route.go:48-83 SelectRedirectPrefix 的冲突检查）——改接 B5 `redirect_route_set::check_redirect_route_conflict` + `redirect_route_netlink::NetlinkRouteSet`；SetupLocalRoutes 用 B5 阶段，initialize 用 B5 `reclaim_redirect_routes`；ext 用例 lr_local_route_prefixes 改读 B5 `LocalRoutesPlan::prefixes`，四个断言不变。参考 NetProxy/上游：上游只有一套 redirect route 实现；理由：两套并存会让 SetupLocalRoutes / Reclaim 分叉。A3 的 rr1–rr8、rr_messages、rr_join、rr_privileged_route_set_over_the_kernel 随重复模块一起未入（不是删 integrate 上的测试；B5 的 RS1–RS11、RN1–RN9（RN8 特权）、IR1–IR14、SL1–SL4 覆盖同一批函数，推断）。待办：编码2 逐条对照 rr* 与 B5 用例，B5 缺的边角补到 B5 测试（批 41）。
+- executor start 阶段：保留 cgroup_udp 的 StartCgroupRecoveryScheduler / StartCgroupUdpReleaseReader 真实现（backend 未发布时 `start_cgroup_recovery_scheduler(None)`→Ok(false)、`start_release_reader` 早退，确认读 udp_release.rs:122-136、cgroup_udp.rs），删去编码2「!enable_udp 时空跑」臂；StartCgroupDataPlane / AttachCgroupBackend 用 A3 E；StartSharedRewriteDataPlane、StartUdpReplySweeper 仍 not_wired（确认）。
+
+### release.yml core job「TC eBPF objects (ebpf-progs, aarch64)」0..7 循环（0950eca，专审）
+- 位运算到特性/文件名：bit0 cg-direct-tgid→_tgid、bit1 cg-sk-storage→_storage、bit2 cg-coarse-time→_coarse；拼名顺序与 loader `cgroup_object_variant`（plan.rs:279-289：tgid, mark, storage, coarse）及 sing-ebpf cgroup_program.go:173-181 `findCgroupObjectVariant` 的四元组一致；八个文件名与 build_gen.rs `CGROUP_OBJECT_FILES` 逐一相同（确认）。
+- 特性名与 ebpf-progs/Cargo.toml（cg-direct-tgid / cg-sk-storage / cg-coarse-time，注释对应 SB_EBPF_DIRECT_TGID / SB_EBPF_USE_SK_STORAGE / SB_EBPF_USE_COARSE_TIME）一致（确认）；与 core-ebpf job「BPF objects (all variants)」0..15 循环同一写法，只去掉 mark 位（确认）。
+- bash：`f=() n=cgroup` 同一简单命令内两个赋值合法；`(( i & k )) && …` 在 `bash -e` 下左侧为假不触发退出；i=0 时 `--features ""` 被 cargo 接受（run 53015037325 core job 构建成功即证，确认）。每次 build 后立刻 cp，`$rel/cgroup` 覆盖无串味（确认）。
+- 八个对象同样经过本步已有的 build-host 路径 `strings` 检查与 `tools/bpf-no-r11.sh "$out"/*.o`（glob 覆盖，确认）。
+- 不含 mark 变体：与 PK12（`probeCgroupMarkSupport` 未移植，非空 bypass-mark 策略拒绝）一致；PK12 移植时须同时加 bit3 与 `_mark` 文件（推断，登记）。
+- 小项（非阻塞，推断）：TC 对象未跑 `xtask stackcheck`（只查 CORE_EBPF_BPF_OBJ），是本步既有缺口，非本批引入；cgroup 对象的「未写栈读」由 core-ebpf job 的 abi_tables / 特权加载间接覆盖程度未核。core 二进制多嵌八个对象，体积增加（未量）。
+- **0950eca 通过**；co1–co3 单测在 core-ebpf job（KITE_EBPF_OBJ_DIR 含 16 变体）下走「嵌入」分支（确认读 workflow）。
+
+### 77293a4 S1–S8（cgroup_socket.rs）、a0fc974（S 特权）
+- S3 `delete_udp_recovery` 对 cgroup_socket.go:113-156 逐行：cookie 0→EINVAL；关闭→EBADF；generation 非 0 且不等→false；查 ENOENT→false、其他 `lookup UDP recovery entry for expiry`；cookie 不同或 releasedAt≠0 且 created_at 不同→false；删 ENOENT→false、其他 `delete expired UDP recovery entry`——一致（确认）。Go 先 makeListenerLookupKey 再判关闭，Rust 的 SocketAddr 恒合法，无 invalid 分支，等价（推断）。recovery.access 锁在 CgroupBackend 方法层（:789），未逐行核（推断）。
+- S6 `delete_redirect` 对 :350-401 逐行：UDP 且有 flow map 时查到值→created_at=单调时钟、BPF_ANY 写 recovery（失败 `retain recoverable UDP original destination`）、cookie≠0 删 flow（ENOENT 忽略，其他 `delete UDP flow cache`）；查失败非 ENOENT→`lookup UDP flow cache key`；最后删 redirect，ENOENT 忽略、其他 `delete redirect mapping`——一致（确认）。
+- S1、S2、S4、S5、S7、S8 按模块行为表与行号（推断，未逐段对读）；a0fc974 特权用例只加测试（确认 diff 只动 cgroup_socket_tests.rs）。
+- **通过。**
+
+### 66fbbfe / d3c5cf8 / 74333b1 E1–E4（ext cgroup_dataplane.rs）
+- `start_cgroup_data_plane` 顺序对 lifecycle_start.go:272-290：listeners.start → prepareCgroupBackend → UpdateHostAddresses（`initialize cgroup eBPF host address policy` 包装在 config 层）→ LoadPrograms(selectedPort)；每个资源一出现即登记回滚（确认读 executor.rs）。
+- enable_udp 时在开监听器前拒绝启动（CGROUP_UDP_NOT_WIRED）：偏离上游（NetProxy 配置是 tcp+udp，故 NetProxy 配置下 cgroup 仍起不来），已登记为编码2 队列②（推断）。
+- d3c5cf8 bypass mark 类型转换、74333b1 用例 network 写成列表：只为对齐配置类型（确认 diff）。
+- **通过**（带 UDP 拒绝的已知限制）。
+
+### a2258b4 / 58f54bc / 57a2a2f（编码3 cgroup_udp_prod）
+- U1–U7 行为表对 cgroup_runtime.go:196-201、:322-473 与 cgroup_socket.go:113-156、:419-488 的范围（确认读表）。决定 U7（推断）：释放读取器以 200ms READ_POLL 轮询而非 Close 唤醒阻塞读——关闭最多晚 200ms，换来不动 cgroup 后端的关闭顺序；可接受。U6 sweep 出错不带部分结果（Go 返回 result+err），影响仅为出错那次的诊断计数（推断，登记）。
+- 58f54bc GET /ebpf 六个 admission 失败计数（N11/UR23）按表（推断）；57a2a2f 只补 Debug（确认）。
+- 接入点 `publish_prod_cgroup_udp_backend` 本批尚无调用方（确认 grep），由编码2 队列②接；故批 40 的 cgroup UDP 仍不跑（确认）。
+- **通过。**
+
+### 结论
+- **批 40 通过**（含 b5dcd05 不合入的决定）。待办：①编码2 核对 A3 rr* 用例并补到 B5；②cgroup UDP（newCgroupPacket 等）与删 UDP 拒绝；③PK12 mark 探测 + release.yml bit3；④U6 部分结果。
