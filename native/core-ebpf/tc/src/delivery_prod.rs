@@ -29,8 +29,9 @@ const TC_UDEV_MONITOR_BUFFER_SIZE: libc::c_int = 1 << 20;
 const TC_UDEV_MONITOR_HEADER_SIZE: u64 = 40;
 const TC_UDEV_MONITOR_MAGIC: u32 = 0xfeedcafe;
 
-/// DK13: udev:139-174 `tcUdevAddedInterface`.
-pub fn tc_udev_added_interface(message: &[u8]) -> Option<String> {
+/// DK13: udev:139-174 `tcUdevAddedInterface`. The name is returned as its raw bytes, like Go's
+/// `string(value)` (tc_udev.go:174), which keeps bytes that are not valid UTF-8 as they are.
+pub fn tc_udev_added_interface(message: &[u8]) -> Option<Vec<u8>> {
     if (message.len() as u64) < TC_UDEV_MONITOR_HEADER_SIZE || !message.starts_with(b"libudev\0") {
         return None;
     }
@@ -58,7 +59,7 @@ pub fn tc_udev_added_interface(message: &[u8]) -> Option<String> {
     if action != b"add" || subsystem != b"net" || interface.is_empty() {
         return None;
     }
-    Some(String::from_utf8_lossy(interface).into_owned())
+    Some(interface.to_vec())
 }
 
 fn same_inode(a: &str, b: &str) -> bool {
@@ -152,7 +153,7 @@ impl TcUdevSettle {
                     break;
                 }
                 if let Some(name) = tc_udev_added_interface(&buffer[..n as usize]) {
-                    self.pending.retain(|p| *p != name);
+                    self.pending.retain(|p| p.as_bytes() != name.as_slice());
                 }
             }
         }

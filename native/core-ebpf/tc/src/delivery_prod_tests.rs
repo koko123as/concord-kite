@@ -20,7 +20,7 @@ fn monitor_message(properties: &[&str], magic: u32, offset: Option<u32>) -> Vec<
 #[test]
 fn dk13_udev_added_interface() {
     let add = ["ACTION=add", "SUBSYSTEM=net", "INTERFACE=sbt0000beef", "NOEQUALS"];
-    assert_eq!(tc_udev_added_interface(&monitor_message(&add, 0xfeedcafe, None)).as_deref(), Some("sbt0000beef"));
+    assert_eq!(tc_udev_added_interface(&monitor_message(&add, 0xfeedcafe, None)).as_deref(), Some(&b"sbt0000beef"[..]));
     for props in [
         &["ACTION=remove", "SUBSYSTEM=net", "INTERFACE=sbt0000beef"][..],
         &["ACTION=add", "SUBSYSTEM=block", "INTERFACE=sbt0000beef"],
@@ -37,6 +37,25 @@ fn dk13_udev_added_interface() {
     kernel[..8].copy_from_slice(b"add@/dev");
     assert_eq!(tc_udev_added_interface(&kernel), None);
     assert_eq!(tc_udev_added_interface(b"libudev\0"), None);
+}
+
+/// DK13: tc_udev.go:162-180 keeps the INTERFACE value as Go `string(value)`: raw bytes, no
+/// UTF-8 validation or replacement (goref_dk found the earlier lossy conversion)
+#[test]
+fn dk13_udev_added_interface_keeps_raw_bytes() {
+    let body: &[&[u8]] = &[b"ACTION=add", b"SUBSYSTEM=net", b"INTERFACE=sbt\xff\xfe\xc3("];
+    let mut m = monitor_message(&[], 0xfeedcafe, None);
+    let start = m.len();
+    for p in body {
+        m.extend_from_slice(p);
+        m.push(0);
+    }
+    let len = (m.len() - start) as u32;
+    m[20..24].copy_from_slice(&len.to_ne_bytes());
+    assert_eq!(tc_udev_added_interface(&m).as_deref(), Some(&b"sbt\xff\xfe\xc3("[..]));
+    // a later INTERFACE overrides an earlier one, as the Go switch does (tc_udev.go:173-174)
+    let props = ["ACTION=add", "INTERFACE=first", "SUBSYSTEM=net", "INTERFACE=second"];
+    assert_eq!(tc_udev_added_interface(&monitor_message(&props, 0xfeedcafe, None)).as_deref(), Some(&b"second"[..]));
 }
 
 /// DK14: tc_udev.go:57-95, 101-137
