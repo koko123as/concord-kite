@@ -146,6 +146,9 @@ pub struct CgroupLoadState {
     pub socket_release_supported: bool,
     pub udp_release_observer: bool,
     pub udp_release_fallback_reason: String,
+    /// `selections["udp_release"].Probed` as `prepareCgroupMaps` rewrites it (cgroup_maps.go:118-122);
+    /// `None` until the maps are prepared.
+    pub udp_release_probed: Option<bool>,
     pub getpeername4_supported: bool,
     pub getpeername6_supported: bool,
     /// `b.runtime.slot.Index()`
