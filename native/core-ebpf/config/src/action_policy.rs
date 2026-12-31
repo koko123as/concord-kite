@@ -58,72 +58,15 @@ pub struct PolicyInputs {
     pub shared_has_rule_sets: bool,
 }
 
-/// sing-box `protocol/ebpf/action_policy.go::compiledPolicyCandidate`
+/// e04d310 `action_policy.go:118-171` `compileActionPolicy`'s results: the compiled policy it
+/// returns and the two scopes' initial destinations it stores on the inbound
+/// (`i.localInitialDestinations` / `i.sharedInitialDestinations`, :168-169), which the bypass rule
+/// sets start from (inbound_policy.go:71-76).
 #[derive(Clone, Debug, Default)]
-pub struct CompiledPolicyCandidate {
+pub struct CompiledActionPolicy {
     pub compiled: CompiledPolicy,
     pub local_initial_destinations: Vec<CidrDecision>,
     pub shared_initial_destinations: Vec<CidrDecision>,
-    pub local_destinations: Vec<CidrDecision>,
-    pub shared_destinations: Vec<CidrDecision>,
-    pub local_fingerprint: ScopePolicyFingerprint,
-    pub shared_fingerprint: ScopePolicyFingerprint,
-}
-
-/// sing-box `protocol/ebpf/action_policy.go::scopePolicyFingerprint`: what a scope's compiled policy
-/// is made of, in canonical form, so that two candidates compare equal exactly when they would write
-/// the same kernel state (the policy version only moves when this changes, docs/ebpf-config.md §7).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScopePolicyFingerprint {
-    pub destinations: Vec<CidrDecision>,
-    pub force: Vec<Prefix>,
-    pub ports: Vec<PortDecision>,
-    pub include_source: Vec<Prefix>,
-    pub exclude_source: Vec<Prefix>,
-    pub include_mac: Vec<MacAddress>,
-    pub exclude_mac: Vec<MacAddress>,
-}
-
-/// sing-box `protocol/ebpf/action_policy.go::buildScopePolicyFingerprint`. CIDR sets are reduced to
-/// their minimal prefix list (`netipx.IPSetBuilder` → `IPSet().Prefixes()`), MACs sorted and
-/// deduplicated, port decisions sorted by protocol, port, action, `DropIfSelected`, `AfterSelectors`
-/// (false first) and deduplicated.
-pub fn build_scope_policy_fingerprint(
-    scope: &ActionScope,
-    canonical_destinations: &[CidrDecision],
-) -> ScopePolicyFingerprint {
-    let canonical_prefixes = |decisions: &[CidrDecision], action: Decision| -> Vec<Prefix> {
-        let mut b = IpSetBuilder::new();
-        for d in decisions.iter().filter(|d| d.action == action) {
-            b.add_prefix(d.prefix.masked());
-        }
-        b.prefixes()
-    };
-    let canonical_macs = |decisions: &[MacDecision], action: Decision| -> Vec<MacAddress> {
-        let mut r: Vec<MacAddress> = decisions.iter().filter(|d| d.action == action).map(|d| d.address).collect();
-        r.sort();
-        r.dedup();
-        r
-    };
-    let mut ports = scope.destination_port.clone();
-    ports.sort_by(|a, b| {
-        a.protocol
-            .cmp(&b.protocol)
-            .then(a.port.cmp(&b.port))
-            .then(a.action.cmp(&b.action))
-            .then(a.drop_if_selected.cmp(&b.drop_if_selected))
-            .then(a.after_selectors.cmp(&b.after_selectors))
-    });
-    ports.dedup();
-    ScopePolicyFingerprint {
-        destinations: canonical_destinations.to_vec(),
-        force: canonical_prefixes(&scope.destination_cidr, Decision::INTERCEPT),
-        ports,
-        include_source: canonical_prefixes(&scope.source_cidr, Decision::INTERCEPT),
-        exclude_source: canonical_prefixes(&scope.source_cidr, Decision::PASS),
-        include_mac: canonical_macs(&scope.source_mac, Decision::INTERCEPT),
-        exclude_mac: canonical_macs(&scope.source_mac, Decision::PASS),
-    }
 }
 
 impl PolicyInputs {
@@ -166,23 +109,9 @@ impl PolicyInputs {
     }
 
     /// e04d310 `action_policy.go:118-171` `compileActionPolicy`: the scopes from the inbound's own
-    /// options only (no pre-match, B4), the initial destinations = the scopes' pass CIDRs
-    /// (`destinationPassDecisions`, :168-169), then `CompileActionPolicy`.
-    pub fn compile_action_policy(&self) -> Result<CompiledPolicyCandidate> {
-        self.build_candidate_policy(&[], &[], self.local_has_rule_sets, self.shared_has_rule_sets)
-    }
-
-    /// 8fcc403 `action_policy.go::Inbound.buildCandidatePolicy` without its pre-match (B4): the old
-    /// PolicyUpdater's candidate (dynamic CIDRs + fingerprints). That updater is retired (N1c/B3);
-    /// the only caller left is [`Self::compile_action_policy`] with no dynamic CIDRs, whose policy and
-    /// initial destinations are e04d310 `compileActionPolicy`'s (folding it in is a follow-up).
-    pub fn build_candidate_policy(
-        &self,
-        local_dynamic: &[CidrDecision],
-        shared_dynamic: &[CidrDecision],
-        local_has_rule_sets: bool,
-        shared_has_rule_sets: bool,
-    ) -> Result<CompiledPolicyCandidate> {
+    /// options only (no pre-match, B4); the initial destinations are the scopes' pass CIDRs
+    /// (`destinationPassDecisions`, :168-169), taken before `CompileActionPolicy` (:170).
+    pub fn compile_action_policy(&self) -> Result<CompiledActionPolicy> {
         let mut policy = ActionPolicy {
             local: ActionScope { default: Decision::INTERCEPT, ..Default::default() },
             shared: ActionScope { default: Decision::INTERCEPT, ..Default::default() },
@@ -196,7 +125,7 @@ impl PolicyInputs {
         for u in &self.local_policy.exclude_uid {
             policy.local.uid.push(UidDecision { start: u.start, end: u.end, action: Decision::PASS });
         }
-        let (l4, l6) = self.fake_ip_prefixes_for_scope_candidate(false, local_has_rule_sets);
+        let (l4, l6) = self.fake_ip_prefixes_for_scope(false);
         append_destination_policy(
             &mut policy.local,
             self.local_policy.bypass_private_address,
@@ -222,7 +151,7 @@ impl PolicyInputs {
         for a in &self.shared_exclude_mac {
             policy.shared.source_mac.push(MacDecision { address: *a, action: Decision::PASS });
         }
-        let (s4, s6) = self.fake_ip_prefixes_for_scope_candidate(true, shared_has_rule_sets);
+        let (s4, s6) = self.fake_ip_prefixes_for_scope(true);
         append_destination_policy(
             &mut policy.shared,
             self.shared_bypass_private,
@@ -234,51 +163,31 @@ impl PolicyInputs {
             self.enable_tcp,
             self.enable_udp,
         );
-        let local_initial = destination_pass_decisions(&policy.local.destination_cidr);
-        let shared_initial = destination_pass_decisions(&policy.shared.destination_cidr);
-        let local_combined = combine_destination_decisions(&local_initial, local_dynamic)?;
-        let shared_combined = combine_destination_decisions(&shared_initial, shared_dynamic)?;
-        policy.local.destination_cidr.extend_from_slice(local_dynamic);
-        policy.shared.destination_cidr.extend_from_slice(shared_dynamic);
-        let compiled = compile_action_policy(&policy)?;
-        let local_fingerprint = build_scope_policy_fingerprint(&policy.local, &local_combined);
-        let shared_fingerprint = build_scope_policy_fingerprint(&policy.shared, &shared_combined);
-        Ok(CompiledPolicyCandidate {
-            compiled,
-            local_initial_destinations: local_initial,
-            shared_initial_destinations: shared_initial,
-            local_destinations: local_combined,
-            shared_destinations: shared_combined,
-            local_fingerprint,
-            shared_fingerprint,
+        let local_initial_destinations = destination_pass_decisions(&policy.local.destination_cidr);
+        let shared_initial_destinations = destination_pass_decisions(&policy.shared.destination_cidr);
+        Ok(CompiledActionPolicy {
+            compiled: compile_action_policy(&policy)?,
+            local_initial_destinations,
+            shared_initial_destinations,
         })
     }
 
-    /// e04d310 `action_policy.go:178-185` `fakeIPPrefixesForScope`, with the scope's rule-set
-    /// presence passed in (`len(ruleSets) > 0`).
-    pub fn fake_ip_prefixes_for_scope_candidate(
-        &self,
-        shared: bool,
-        has_rule_sets: bool,
-    ) -> (Option<Prefix>, Option<Prefix>) {
+    /// e04d310 `action_policy.go:173-185` `fakeIPPrefixesForScope`
+    pub fn fake_ip_prefixes_for_scope(&self, shared: bool) -> (Option<Prefix>, Option<Prefix>) {
         let enabled = if shared { self.data_planes.shared_enabled() } else { self.data_planes.local_enabled() };
         if !enabled
             || (self.fakeip_v4.is_none() && self.fakeip_v6.is_none())
-            || !self.fake_ip_force_intercept_required_for(shared, has_rule_sets)
+            || !self.fake_ip_force_intercept_required(shared)
         {
             return (None, None);
         }
         (self.fakeip_v4, self.fakeip_v6)
     }
 
-    /// e04d310 `action_policy.go:187-210` `fakeIPForceInterceptRequired`
+    /// e04d310 `action_policy.go:187-210` `fakeIPForceInterceptRequired` (`len(ruleSets) > 0` is the
+    /// scope's `*_has_rule_sets`)
     pub fn fake_ip_force_intercept_required(&self, shared: bool) -> bool {
-        let has = if shared { self.shared_has_rule_sets } else { self.local_has_rule_sets };
-        self.fake_ip_force_intercept_required_for(shared, has)
-    }
-
-    /// e04d310 `action_policy.go:187-210` with the scope's `len(ruleSets) > 0` passed in.
-    pub fn fake_ip_force_intercept_required_for(&self, shared: bool, has_rule_sets: bool) -> bool {
+        let has_rule_sets = if shared { self.shared_has_rule_sets } else { self.local_has_rule_sets };
         if self.fakeip_v4.is_none() && self.fakeip_v6.is_none() {
             return false;
         }
@@ -690,7 +599,6 @@ mod tests {
             EBPF_PRIVATE_DESTINATION_PREFIXES.iter().map(|s| CidrDecision::new(p(s), Decision::PASS)).collect();
         assert_eq!(c.local_initial_destinations, want);
         assert!(c.shared_initial_destinations.is_empty());
-        assert_eq!(c.local_destinations, combine_destination_decisions(&want, &[]).unwrap());
     }
 
     // sing-box protocol/ebpf/selection_test.go::TestSocketAssignmentIPv6Selection
@@ -719,11 +627,11 @@ mod tests {
         }
     }
 
-    // sing-box protocol/ebpf/dynamic_policy_test.go::TestStaticPacketFakeIPAfterInitiallyDisabledRule
-    // (the fingerprint part): FakeIP force-intercept shows in the fingerprint only while a pass policy
-    // could otherwise let FakeIP through.
+    // e04d310 action_policy.go:173-185 (`fakeIPPrefixesForScope`, its comment :173-177): the FakeIP
+    // force-intercept entries are kept only while a pass policy could otherwise let FakeIP through;
+    // a configured (even empty) rule-set counts. The compiled policy follows the same rule.
     #[test]
-    fn test_fingerprint_force_follows_fakeip_force_intercept() {
+    fn fakeip_prefixes_follow_force_intercept_required() {
         let base = PolicyInputs {
             data_planes: new_data_plane_plan(true, crate::config::LOCAL_DATA_PLANE_SOCKET_ASSIGN, false, ""),
             enable_tcp: true,
@@ -733,64 +641,16 @@ mod tests {
             fakeip_v4: Some(p("198.18.0.0/15")),
             ..Default::default()
         };
-        let c = base.compile_action_policy().unwrap();
-        assert!(c.local_fingerprint.force.is_empty());
+        assert_eq!(base.fake_ip_prefixes_for_scope(false), (None, None));
         let with_port = PolicyInputs { local_bypass_port: vec![PortRange { start: 443, end: 443 }], ..base.clone() };
-        let c = with_port.compile_action_policy().unwrap();
-        assert_eq!(c.local_fingerprint.force, vec![p("198.18.0.0/15")]);
-        // a configured (even empty) rule-set keeps the force entry too
-        let c = PolicyInputs { local_has_rule_sets: true, ..base }.compile_action_policy().unwrap();
-        assert_eq!(c.local_fingerprint.force, vec![p("198.18.0.0/15")]);
-    }
-
-    #[test]
-    fn test_fingerprint_is_canonical() {
-        let i = PolicyInputs {
-            data_planes: new_data_plane_plan(true, crate::config::LOCAL_DATA_PLANE_SOCKET_ASSIGN, false, ""),
-            enable_tcp: true,
-            enable_udp: true,
-            local_dns_mode: DNS_MODE_RESPECT_POLICY.into(),
-            shared_dns_mode: DNS_MODE_RESPECT_POLICY.into(),
-            ..Default::default()
-        };
-        // dynamic rule-set CIDRs that cover the same addresses give the same fingerprint
-        let split = compile_bypass_cidr_decisions(&[p("10.0.0.0/9"), p("10.128.0.0/9")]);
-        let whole = compile_bypass_cidr_decisions(&[p("10.0.0.0/8")]);
-        let a = i.build_candidate_policy(&split, &[], true, false).unwrap();
-        let b = i.build_candidate_policy(&whole, &[], true, false).unwrap();
-        assert_eq!(a.local_fingerprint, b.local_fingerprint);
-        assert_eq!(a.local_fingerprint.destinations, vec![CidrDecision::new(p("10.0.0.0/8"), Decision::PASS)]);
-        let c = i.build_candidate_policy(&compile_bypass_cidr_decisions(&[p("10.0.0.0/9")]), &[], true, false).unwrap();
-        assert_ne!(a.local_fingerprint, c.local_fingerprint);
-
-        // sources merged to their minimal prefix list, MACs sorted and deduplicated, ports sorted
-        let pd = |port: u16, drop: bool, after: bool| PortDecision {
-            protocol: PROTOCOL_TCP,
-            port,
-            action: Decision::PASS,
-            after_selectors: after,
-            drop_if_selected: drop,
-        };
-        let scope = ActionScope {
-            source_cidr: vec![
-                CidrDecision::new(p("192.168.1.0/25"), Decision::INTERCEPT),
-                CidrDecision::new(p("192.168.1.128/25"), Decision::INTERCEPT),
-                CidrDecision::new(p("10.1.0.0/16"), Decision::PASS),
-            ],
-            source_mac: vec![
-                MacDecision { address: [2, 0, 0, 0, 0, 2], action: Decision::PASS },
-                MacDecision { address: [2, 0, 0, 0, 0, 1], action: Decision::PASS },
-                MacDecision { address: [2, 0, 0, 0, 0, 2], action: Decision::PASS },
-            ],
-            destination_port: vec![pd(80, true, false), pd(80, false, true), pd(53, false, false), pd(80, false, true)],
-            ..Default::default()
-        };
-        let f = build_scope_policy_fingerprint(&scope, &[]);
-        assert_eq!(f.include_source, vec![p("192.168.1.0/24")]);
-        assert_eq!(f.exclude_source, vec![p("10.1.0.0/16")]);
-        assert_eq!(f.exclude_mac, vec![[2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]]);
-        assert!(f.include_mac.is_empty());
-        // DropIfSelected is compared before AfterSelectors (false first)
-        assert_eq!(f.ports, vec![pd(53, false, false), pd(80, false, true), pd(80, true, false)]);
+        assert_eq!(with_port.fake_ip_prefixes_for_scope(false), (Some(p("198.18.0.0/15")), None));
+        let with_rule_set = PolicyInputs { local_has_rule_sets: true, ..base.clone() };
+        assert_eq!(with_rule_set.fake_ip_prefixes_for_scope(false), (Some(p("198.18.0.0/15")), None));
+        // the shared data plane is off: never for the shared scope (action_policy.go:179)
+        let shared_rs = PolicyInputs { shared_has_rule_sets: true, ..base.clone() };
+        assert_eq!(shared_rs.fake_ip_prefixes_for_scope(true), (None, None));
+        let without = base.compile_action_policy().unwrap().compiled;
+        let with = with_rule_set.compile_action_policy().unwrap().compiled;
+        assert_ne!(without, with, "the FakeIP force-intercept entry is compiled in only when required");
     }
 }
