@@ -3077,7 +3077,7 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 批 34 的 ext 作业 success 说明 B1d/D6a 两字段并存解法能编译并通过 ext 单测（确认，回应 §165.3 的担忧中 ext 部分）；core 作业（连带编译 ext 的 --locked 构建）尚未出结果。
 - cgi 失败集合 / daemon 步：两 run 的 build 作业读时未开始，**未能确认**。integrate 验收口径：build 作业中 daemon 全绿，cgi 失败行逐项等于 MIGRATION.md 登记的 14 项（auth-localhost、auth-origin-ok、status、settings、update-check、settings-ebpf-no-path、settings-ebpf-shared-no-iface、settings-ifaces、settings-after、status-running、settings-retired-key、`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、update-module），passed 68。若 §167 未出现，以 integrate 自读 build 日志为准。
 
-## §167 第十九轮：审 C1 diag-extra X1–X8 @bec4d60（7d06265..bec4d60）；CI 52983708131；与 A1 append_backend_selections 的重复（review3-r19，约 23:55 CST）
+## §167 第十九轮：审 C1 diag-extra X1–X8 @bec4d60（7d06265..bec4d60）；CI 52983708131；与 A1 append_backend_selections 的重复（review3-r19，约 22:50 CST）
 
 范围：新文件 `native/core-ebpf/ext/src/diagnostics_tc_extra.rs`（324 行），`diagnostics_snapshot.rs` 只加 `RuntimeView::tc_extra` / `RuntimeParts::tc_extra` / `ListenerRuntime::sweep` 三字段与 `build_snapshot` 一行调用，`lib.rs` 一行 mod，`listener.rs` 一字段。无服务命令，两桩无需改（确认）。
 
@@ -3105,3 +3105,23 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 建议（推断，按上游一函数一处）：合批（批 34 之后）时以 A1 的 `append_backend_selections(target, prefix, states)` 为唯一入口（签名即 Go :472），其循环体改调 `core_ebpf_tc::dataplane_prod::ebpf_backend_selection(state)`，删 A1 私有 `fallback_attempt`；C1 删 `backend_selection` / `append_tc_selections`，`apply` 改为 `append_backend_selections(&mut d.selections, "tc.", &tc.selections)`；X2 单测改测 `ebpf_backend_selection`（或并入 A1 的 N8 单测，保留 X2 断言内容不删）。X1 单测保留。
 
 合批手解点（批 34 99f725a 上叠 bec4d60，确认读码）：`RuntimeView`（及其手写 `Default`）、`RuntimeParts`、`runtime_view` 构造、`ListenerRuntime` 字段与 `view()`、`listener.rs::diagnostics_runtime`（`udp`/`self_bypass` 与 `sweep` 并存）、测试中 `RuntimeParts {..}`（:716）与 `ListenerRuntime {..}`（:748）两处字面量需同时补 `udp`/`self_bypass`/`tc_extra`/`sweep`；文件头「Not wired yet」取并集后应只剩：cgroup selections、cgroup/shared UDP、`udp.receive`、cgroup 队列溢出、恢复以外的 counters 与 samples、last error。合并后必须实际编 ext（E0063 风险，确认同类事故见第十八轮）。
+
+## §168 第十九轮：审 FlowMeta P1–P10 @f97f092（process_info_cache.rs）与 docs/flowmeta-owner-plan.md 设计；0006 是否合规；CI 52984673956（review3-r19，约 22:55 CST）
+
+### 代码 P1–P10（sing-box e04d310 protocol/ebpf/process_info_cache.go、tc_connection.go:144-169、common/process/searcher_linux.go:131-155）
+- P1–P4 `load_locked` / `store_locked`：到期判断 `now >= expires`（Go `!now.Before`）、仅在 `next_expiry` 已过时扫表、满 256 且新键才逐出任意一条、失败 200ms / 成功 1s、`next_expiry` 只提前不推迟——逐行一致（确认）。
+- P5 `load_or_resolve`：Go 用每键 `done` channel + `continue` 重查；Rust 用一个 Condvar，等到 `in_flight` 不含该键再回循环重查，语义等价（确认）；单测名对应 Go TestProcessInfoCacheCombinesConcurrentMisses（:87），P1–P4 也一一对应 :15/:31/:55/:72/:160（确认）。resolve panic 会使等待者永久阻塞，Go 同样（panic 不 close），非阻塞（推断）。
+- P6–P9 `lookup_process_info`：cookie 0 先返回不问 tracker（:145）、无 tracker、tracker 错误 trace 文本、仅解析者 trace path 错误且仍返回部分 owner——一致（确认）。
+- P10 `find_process_info_by_pid`：readlink `/proc/<pid>/exe`、去 " (deleted)"、Android 过滤 `/system/bin/app_process*`、出错仍返回 pid/uid——一致（确认）。`completeProcessInfo`（包管理器）登记未移植。注意 `android` 是运行时参数：核心是 aarch64-linux-musl，Go 的 `C.IsAndroid` 是编译期常量；接线时必须在手机上传 true（推断，接线步须加单测）。
+- `load_or_resolve` 是阻塞调用（Mutex+Condvar+readlink），接线到 ext 异步路径时放 `spawn_blocking` 或确认只在阻塞上下文调用（推断，非阻塞）。
+- CI 52984673956：core-ebpf-ext、privileged-tc、concordd、panel success（确认）；selfbypass 单测在 core-ebpf 作业，读时在跑，本机 9 新 + selfbypass 111 过（c1 报告，未复跑）。**代码通过**（确认），行号无偏差。
+
+### 设计与 0006 合规性
+规则原文：不改上游核心源码，只走 native/core-patches；core-patches/README.md「补丁只加不带 eBPF 语义的通用扩展点，补丁之间不共享文件，尽量小」。
+1. **0006 本身合规**（确认依据 README）：`InboundInfo` 上的「入站已知的进程归属」是通用的入站元数据（任何监听器都可填，不含 eBPF 语义），走新补丁 0006；拟改文件 crates/common/src/meta.rs、crates/common/src/serve.rs、crates/inbound/src/ctx.rs、crates/tunnel/src/flow.rs 均不在 0001–0005 的文件清单中（逐补丁 `+++ b/` 核对，确认），不违反「补丁不共享文件」。需同步 README 表格加一行、补丁首行描述。
+2. **计划文档事实修正**（确认，读 /tmp/up/concord @7305c41）：`InboundInfo` 字面量构造只有 3 处（meta.rs:147 `new`、serve.rs:70、inbound/ctx.rs:237），不是 8 处；设计第 4 点「concord 已有 Android uid→包名查找（platform/owner/linux.rs）」不成立——linux.rs:141-155 只给 `uid` + exe 路径 + 路径 basename 作 name，无包名。
+3. **补丁落点建议改到 `FlowState::new`**（推断，更小更贴上游）：concord 已有同型先例——flow.rs:134-141 对 `InboundKind::Inner` 预置 `process` 并置 `process_looked_up = inner`。0006 只需 `process: meta.inbound.owner.clone().or_else(inner 那段)`、`process_looked_up: inner || owner.is_some()`，`route.rs::lookup_process` 不动；效果等于 Go route/process_cache.go:47「已有 ProcessInfo 就不查」，且 `FindProcessMode::Off/Strict`（route.rs:310-314）路径下预置值同样保留，与 sing-box 预置 metadata.ProcessInfo 的行为一致。F9 单测写在 tunnel 的 flow 测试里。
+4. **source_mac 先不进 0006**（推断，按「补丁尽量小」）：concord 规则无 source MAC 项（F10 未移植），连接视图也不显示，加字段无消费者；登记为缺口，等有消费者再加（届时同文件改 0006 即可）。若主代理要保留，也合规，只是多一字段。
+5. **owner→ProcessInfo 映射定案建议**（决定 + 参照 + 理由）：`uid = Some(owner.user_id)`，`path` = 过滤后的 exe 路径（空则空），`name` = path 的 basename（参照 concord platform/owner/linux.rs:147-150 的同一取法；NetProxy 侧用 sing-box 包管理器补包名，本构建无包管理器，登记未移植）。已知差异：Android 应用流 name/path 为空（上游同样过滤 app_process，再靠包名补），concord 自查会给 "app_process64"；两者对 PROCESS-NAME 规则都不命中应用包名，不劣化（推断）。
+6. 接线顺序维持计划：先 0006（需 `cargo xtask build-core --prepare` 的环境，core 作业 --locked 验证；无新依赖不动 0005 的 Cargo.lock 段），再 ext TCP；UDP（F7–F8）等 B1d UDP 路径入批后。
+**结论：P1–P10 代码通过；0006 方向合规，按上 2–5 修订计划后可开工**（确认/推断如各条所标）。
