@@ -792,6 +792,104 @@ pub fn publish_cgroup_backend(
     runtime.cgroup_backend = true;
 }
 
+/// The cgroup backend owner as a hook of `closeResources` (lifecycle_close.go:40, :108-127):
+/// [`core_ebpf_config::cgroup_network::close_cgroup_backend_owner`] over [`Interfaces::cgroup`]
+/// and its recovery slot — the recovery scheduler stopped with the listener's close, the backend
+/// closed and kept when still open. Decision (推断): registered ahead of the TC hook, since this
+/// build closes the TC disable, listeners and runtime as one hook; `cgroupReleaseWait.Wait()`
+/// (:116) has no counterpart until the release reader is ported.
+pub struct CgroupBackendResource(pub SharedInterfaces);
+
+/// [`CgroupBackendResource::name`]
+pub const CGROUP_BACKEND: &str = "cgroup eBPF backend";
+
+impl Resource for CgroupBackendResource {
+    fn name(&self) -> &str {
+        CGROUP_BACKEND
+    }
+    fn close(&mut self) -> Result<(), String> {
+        let (backend, recovery) = {
+            let mut i = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            (i.cgroup.take(), i.cgroup_recovery.clone())
+        };
+        let (kept, result) = core_ebpf_config::cgroup_network::close_cgroup_backend_owner(backend, &recovery);
+        if kept.is_some() {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).set_cgroup_backend(kept);
+        }
+        result
+    }
+}
+
+/// Registers [`CgroupBackendResource`] once, ahead of the cgroup listeners and the TC hook.
+pub fn register_cgroup_backend_resource(interfaces: &SharedInterfaces, resources: &mut Resources) {
+    if resources.hooks.iter().any(|r| r.name() == CGROUP_BACKEND) {
+        return;
+    }
+    // ahead of the cgroup listeners (定案③) and of the TC hook, whichever comes first
+    let at = resources
+        .hooks
+        .iter()
+        .position(|r| r.name() == CGROUP_LISTENERS || r.name() == crate::tc_dataplane::TC_HOOK)
+        .unwrap_or(resources.hooks.len());
+    resources.hooks.insert(at, Box::new(CgroupBackendResource(interfaces.clone())));
+}
+
+/// [`register_cgroup_listeners_resource`]'s hook name: the cgroup data plane's own listeners
+/// (`i.listeners`, closed by `closeUDPResources`, lifecycle_close.go:41).
+pub const CGROUP_LISTENERS: &str = "cgroup eBPF listeners";
+
+/// Review 定案③: the cgroup listeners' close hook goes right after the cgroup backend hook
+/// (lifecycle_close.go:40-41: `closeCgroupBackendOwner` before `closeUDPResources`), so the
+/// programs redirecting into the listeners are detached before the listeners go away. Without a
+/// cgroup backend hook it goes ahead of the TC hook, where that hook would be. Registered once.
+pub fn register_cgroup_listeners_resource(resources: &mut Resources, hook: Box<dyn Resource>) {
+    if resources.hooks.iter().any(|r| r.name() == CGROUP_LISTENERS) {
+        return;
+    }
+    let at = match resources.hooks.iter().position(|r| r.name() == CGROUP_BACKEND) {
+        Some(backend) => backend + 1,
+        None => resources
+            .hooks
+            .iter()
+            .position(|r| r.name() == crate::tc_dataplane::TC_HOOK)
+            .unwrap_or(resources.hooks.len()),
+    };
+    resources.hooks.insert(at, hook);
+}
+
+/// The kernel side of `startCgroupDataPlane` (lifecycle_start.go:272-290).
+pub trait CgroupDataPlaneStart {
+    /// `i.listeners.start(...)`: the close hook of the started listeners.
+    fn start_listeners(&mut self) -> Result<Box<dyn Resource>, String>;
+    /// `i.prepareCgroupBackend()` (PrepareCgroup + Attach, sing-box cgroup_backend.go).
+    fn prepare_backend(&mut self) -> Result<Arc<dyn core_ebpf_config::cgroup_network::CgroupNetworkBackend>, String>;
+    /// `i.listeners.selectedPort()`
+    fn selected_port(&self) -> u16;
+    /// `backend.LoadPrograms(port)`
+    fn load_programs(&mut self, port: u16) -> Result<(), String>;
+}
+
+/// lifecycle_start.go:272-290 `startCgroupDataPlane`: listeners, then the backend, its host
+/// addresses (C11), then the programs. Each resource is owned (registered for the start rollback
+/// and the close) the moment it exists, as upstream keeps it in `i.listeners` / `i.cgroupBackend`:
+/// the listeners' hook first, then the backend hook ahead of it (定案③), published for the
+/// monitor (K10).
+pub fn start_cgroup_data_plane<S: CgroupDataPlaneStart>(
+    start: &mut S,
+    interfaces: &SharedInterfaces,
+    runtime: &mut RuntimeState,
+    resources: &mut Resources,
+    host_addresses: &[std::net::IpAddr],
+) -> Result<(), String> {
+    let listeners = start.start_listeners()?;
+    register_cgroup_listeners_resource(resources, listeners);
+    let backend = start.prepare_backend()?;
+    publish_cgroup_backend(interfaces, runtime, backend.clone());
+    register_cgroup_backend_resource(interfaces, resources);
+    core_ebpf_config::cgroup_network::initialize_cgroup_host_addresses(backend.as_ref(), host_addresses)?;
+    start.load_programs(start.selected_port())
+}
+
 #[cfg(test)]
 mod cgroup_backend_tests {
     use super::*;
@@ -881,6 +979,138 @@ mod cgroup_backend_tests {
         fn request_expiry_sweep(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    struct OpenBackend(AtomicUsize);
+    impl CgroupNetworkBackend for OpenBackend {
+        fn update_host_addresses(&self, _: &[IpAddr]) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset_network_state(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= 2
+        }
+    }
+
+    #[derive(Default)]
+    struct Stops(AtomicUsize);
+    impl ExpirySweeper for Stops {
+        fn request_expiry_sweep(&self) {}
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// C14/C15 on the listener — lifecycle_close.go:40, :108-127: the close stops the recovery
+    /// scheduler and empties `Interfaces::cgroup`; a backend still open is put back and closed
+    /// again by the next close.
+    #[test]
+    fn c14_listener_close_stops_recovery_and_retries_open_backend() {
+        let ifs = interfaces();
+        let backend = Arc::new(OpenBackend(AtomicUsize::new(0)));
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), backend.clone());
+        let stops = Arc::new(Stops::default());
+        let recovery = ifs.lock().unwrap().cgroup_recovery.clone();
+        assert!(recovery.start(stops.clone(), || {}));
+        let mut resources = Resources::default();
+        register_cgroup_backend_resource(&ifs, &mut resources);
+        register_cgroup_backend_resource(&ifs, &mut resources);
+        assert_eq!(resources.hooks.len(), 1, "registered once");
+        let hook = &mut resources.hooks[0];
+        assert_eq!(hook.close().unwrap_err(), "cgroup eBPF backend remained open after close");
+        assert_eq!(stops.0.load(Ordering::SeqCst), 1);
+        assert!(!recovery.is_running());
+        assert!(ifs.lock().unwrap().cgroup.is_some(), "kept for the next close");
+        assert_eq!(hook.close(), Ok(()));
+        assert!(ifs.lock().unwrap().cgroup.is_none());
+        assert_eq!(backend.0.load(Ordering::SeqCst), 2);
+        assert_eq!(stops.0.load(Ordering::SeqCst), 1, "stopped once");
+        assert_eq!(hook.close(), Ok(()), "nothing left");
+    }
+
+    struct Named(&'static str, Arc<Mutex<Vec<&'static str>>>);
+    impl Resource for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn close(&mut self) -> Result<(), String> {
+            self.1.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    struct Start {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        backend: Arc<Backend>,
+        fail_load: bool,
+    }
+    impl CgroupDataPlaneStart for Start {
+        fn start_listeners(&mut self) -> Result<Box<dyn Resource>, String> {
+            self.calls.lock().unwrap().push("listeners");
+            Ok(Box::new(Named(CGROUP_LISTENERS, self.calls.clone())))
+        }
+        fn prepare_backend(&mut self) -> Result<Arc<dyn CgroupNetworkBackend>, String> {
+            self.calls.lock().unwrap().push("prepare");
+            Ok(self.backend.clone() as Arc<dyn CgroupNetworkBackend>)
+        }
+        fn selected_port(&self) -> u16 {
+            7890
+        }
+        fn load_programs(&mut self, port: u16) -> Result<(), String> {
+            assert_eq!(port, 7890);
+            self.calls.lock().unwrap().push("load");
+            if self.fail_load {
+                return Err("load eBPF cgroup programs: refused".into());
+            }
+            Ok(())
+        }
+    }
+
+    /// 定案③ — lifecycle_start.go:272-290, lifecycle_close.go:40-41: the start order, and the
+    /// cgroup backend hook closes before the cgroup listeners' hook (both ahead of the TC hook),
+    /// also when the start fails after both exist.
+    #[test]
+    fn d3_cgroup_hook_closes_before_its_listeners() {
+        for fail_load in [false, true] {
+            let ifs = interfaces();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut resources = Resources::default();
+            resources.hooks.push(Box::new(Named(crate::tc_dataplane::TC_HOOK, calls.clone())));
+            let backend = Arc::new(Backend::default());
+            let mut start = Start { calls: calls.clone(), backend: backend.clone(), fail_load };
+            let mut rt = RuntimeState::default();
+            let host: Vec<IpAddr> = vec!["10.0.0.2".parse().unwrap()];
+            let r = start_cgroup_data_plane(&mut start, &ifs, &mut rt, &mut resources, &host);
+            assert_eq!(r.is_err(), fail_load);
+            assert_eq!(*calls.lock().unwrap(), ["listeners", "prepare", "load"]);
+            assert_eq!(*backend.hosts.lock().unwrap(), [host.clone()], "C11 before the load");
+            assert!(rt.cgroup_backend && ifs.lock().unwrap().cgroup.is_some());
+            let names: Vec<&str> = resources.hooks.iter().map(|h| h.name()).collect();
+            assert_eq!(names, [CGROUP_BACKEND, CGROUP_LISTENERS, crate::tc_dataplane::TC_HOOK]);
+            calls.lock().unwrap().clear();
+            for hook in resources.hooks.iter_mut() {
+                hook.close().unwrap();
+            }
+            assert!(ifs.lock().unwrap().cgroup.is_none(), "the backend hook ran first");
+            assert_eq!(*calls.lock().unwrap(), [CGROUP_LISTENERS, crate::tc_dataplane::TC_HOOK]);
+        }
+        // a listener hook registered without a backend goes ahead of the TC hook; the backend
+        // registered later still goes ahead of it
+        let ifs = interfaces();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut resources = Resources::default();
+        resources.hooks.push(Box::new(Named(crate::tc_dataplane::TC_HOOK, calls.clone())));
+        register_cgroup_listeners_resource(&mut resources, Box::new(Named(CGROUP_LISTENERS, calls.clone())));
+        register_cgroup_listeners_resource(&mut resources, Box::new(Named(CGROUP_LISTENERS, calls.clone())));
+        register_cgroup_backend_resource(&ifs, &mut resources);
+        let names: Vec<&str> = resources.hooks.iter().map(|h| h.name()).collect();
+        assert_eq!(names, [CGROUP_BACKEND, CGROUP_LISTENERS, crate::tc_dataplane::TC_HOOK]);
     }
 
     /// K7 — interface_events.go:61-67, cgroup_recovery.go:39-43, :72-82

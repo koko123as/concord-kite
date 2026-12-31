@@ -56,17 +56,17 @@
 //!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
 //!   this build has no shared rewrite NAT (K3), so only the local (TC) NAT is added.
 //! - N2 the NAT's diagnostics are the service's counters (`udpNATService.diagnostics`,
-//!   udp_nat.go:504-529; field mapping ported and tested in core_ebpf_udp_nat::service) and they
+//!   udp_nat.go:504-530; field mapping ported and tested in core_ebpf_udp_nat::service) and they
 //!   reach the response JSON under `udp.nat` (adapter/ebpf.go:156, :311-335).
 //! - N3 a listener with no UDP NAT (nil service) reports zero (udp_nat.go:505-507), and the
 //!   cgroup-only admission failures stay zero and out of the JSON (`omitempty`,
 //!   adapter/ebpf.go:329-334; read only with a cgroup backend, diagnostics_snapshot.go:340,
 //!   :368-373, which this build does not start).
-//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:326).
+//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325).
 //! - N5 `udp.reply_sockets` is the reply-socket pool's snapshot (diagnostics_snapshot.go:376,
 //!   udp_reply_socket_pool.go:97).
 //! - N6 the self-bypass block is filled only when the local path is enabled and a self-bypass
-//!   registry runs (diagnostics_snapshot.go:69-72): decision/producer/visibility/cleanup/
+//!   registry runs (diagnostics_snapshot.go:70-72): decision/producer/visibility/cleanup/
 //!   attachment/reclaim backends, fallback reason and attempts, reclaim counters, storage
 //!   failures and cookie fallbacks (:73-95; `StorageWriteFails` → `storage_failures`).
 //! - N7 `reclaim_last_at` is set only when the registry recorded a reclaim (non-zero unix

@@ -293,3 +293,122 @@ fn c11_initialize_and_the_locked_backend() {
         "initialize cgroup eBPF host address policy: bad file descriptor"
     );
 }
+
+/// A scheduler that counts its stops.
+#[derive(Default)]
+struct StoppingSweeper {
+    sweeps: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl ExpirySweeper for StoppingSweeper {
+    fn request_expiry_sweep(&self) {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
+    }
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// C12 — cgroup_recovery.go:48-58: the stop empties the slot, drops a pending expiry and stops
+/// the scheduler once; a second stop finds nothing; a later start is kept again.
+#[test]
+fn c12_stop_scheduler_clears_pending_and_stops_once() {
+    let slot = CgroupRecoverySlot::default();
+    slot.request_expiry_sweep();
+    assert!(!slot.stop_scheduler(), "no scheduler: nothing to stop");
+    assert!(!slot.expiry_pending(), "the pending expiry is dropped (:53)");
+    let s = Arc::new(StoppingSweeper::default());
+    assert!(slot.start(s.clone(), || {}));
+    assert!(slot.is_running());
+    assert!(slot.stop_scheduler());
+    assert_eq!(s.stops.load(Ordering::SeqCst), 1);
+    assert!(!slot.is_running());
+    assert!(!slot.stop_scheduler());
+    assert_eq!(s.stops.load(Ordering::SeqCst), 1);
+    // after the stop a requested expiry waits again (:75-78)
+    slot.request_expiry_sweep();
+    assert!(slot.expiry_pending());
+    assert_eq!(s.sweeps.load(Ordering::SeqCst), 0);
+    let s2 = Arc::new(StoppingSweeper::default());
+    assert!(slot.start(s2.clone(), || {}));
+    assert_eq!(s2.sweeps.load(Ordering::SeqCst), 1);
+}
+
+struct ClosingBackend {
+    closes: AtomicUsize,
+    close_err: Option<&'static str>,
+    stays_open: bool,
+}
+
+impl CgroupNetworkBackend for ClosingBackend {
+    fn update_host_addresses(&self, _: &[IpAddr]) -> Result<(), String> {
+        Ok(())
+    }
+    fn reset_network_state(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&self) -> Result<(), String> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        self.close_err.map_or(Ok(()), |e| Err(e.to_string()))
+    }
+    fn is_closed(&self) -> bool {
+        !self.stays_open
+    }
+}
+
+fn closing(close_err: Option<&'static str>, stays_open: bool) -> Arc<ClosingBackend> {
+    Arc::new(ClosingBackend { closes: AtomicUsize::new(0), close_err, stays_open })
+}
+
+/// C13 — lifecycle_close.go:109-112: without a backend nothing runs, the scheduler included.
+#[test]
+fn c13_close_without_backend_is_a_no_op() {
+    let slot = CgroupRecoverySlot::default();
+    let s = Arc::new(StoppingSweeper::default());
+    assert!(slot.start(s.clone(), || {}));
+    let (kept, result) = close_cgroup_backend_owner(None, &slot);
+    assert!(kept.is_none());
+    assert_eq!(result, Ok(()));
+    assert!(slot.is_running(), "the scheduler stop is reached only through a backend");
+    assert_eq!(s.stops.load(Ordering::SeqCst), 0);
+}
+
+/// C14 — lifecycle_close.go:114-115: the scheduler is stopped, then the backend closed; a closed
+/// backend is not kept.
+#[test]
+fn c14_close_stops_the_scheduler_then_closes() {
+    let slot = CgroupRecoverySlot::default();
+    let s = Arc::new(StoppingSweeper::default());
+    assert!(slot.start(s.clone(), || {}));
+    let b = closing(None, false);
+    let (kept, result) = close_cgroup_backend_owner(Some(b.clone()), &slot);
+    assert!(kept.is_none());
+    assert_eq!(result, Ok(()));
+    assert_eq!(s.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(b.closes.load(Ordering::SeqCst), 1);
+    assert!(!slot.is_running());
+}
+
+/// C15 — lifecycle_close.go:119-125: an open backend is kept for the next close; without a close
+/// error the result names it.
+#[test]
+fn c15_open_backend_is_kept_with_its_error() {
+    let slot = CgroupRecoverySlot::default();
+    let (kept, result) = close_cgroup_backend_owner(Some(closing(None, true)), &slot);
+    assert!(kept.is_some());
+    assert_eq!(result.unwrap_err(), "cgroup eBPF backend remained open after close");
+    let (kept, result) = close_cgroup_backend_owner(Some(closing(Some("detach cgroup: busy"), true)), &slot);
+    assert!(kept.is_some());
+    assert_eq!(result.unwrap_err(), "detach cgroup: busy", "the close error wins (:122)");
+}
+
+/// C16 — lifecycle_close.go:115-126: a close error of a backend that did close is returned and
+/// the backend is not kept.
+#[test]
+fn c16_closed_backend_with_error_is_dropped() {
+    let slot = CgroupRecoverySlot::default();
+    let (kept, result) = close_cgroup_backend_owner(Some(closing(Some("unpin: gone"), false)), &slot);
+    assert!(kept.is_none());
+    assert_eq!(result.unwrap_err(), "unpin: gone");
+}
