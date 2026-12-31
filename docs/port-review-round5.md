@@ -2250,3 +2250,16 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 可合顺序（确认 merge-tree）：wire 已含 b2d@f5026dd、b7k@f0bcb1a、w3@ac250c1，但不含 integrate 的 merge 提交 → 须在**批 27（204680f）之后**合；`merge-tree 204680f 261e21c` 无冲突；与 fix/r16-tc-close-host@8795ddf、fix/r16-b7k-migration@e2b17bc 两两 merge-tree 亦无冲突，可同批（顺序：wire → tc-close-host，migration 随批 26 或此批均可）。
 - 可合前提：dispatch run **52962506484**（wip/ci/b1b-wire-r16 @261e21c，20:13 起）全绿，且日志须见 core-ebpf `r1_r2…`–`r7…` ok、core-ebpf-ext「Ext unit tests」ok、core-ebpf-privileged-tc 中 `l6_l7`、`w2`、`w11_aya_destination_tries_over_the_kernel` ok、core success。20:2x 读时仅 panel success，其余 in_progress（确认）→ 结论待补读。
 - 非阻塞：N3（三对象未嵌入）未变，生产 PrepareTC 仍先失败，故生产路径上 provider 实际只会列出空 TC（推断）；V1 isolated 差分需在 N3 后再做。
+
+## 125. §120 遗留 W8 细差定案：control 写失败且 trie 放不回时 → **对齐上游（记录 / flag 留新值）**（review-r16）
+
+- 差异（确认，sing-ebpf 57b271b internal/core/tc.go）：上游在 `replaceDualStackCIDRPolicy` 成功后**先**把记录（`b.bypassIPv4/6` 或 `b.sharedBypassIPv4/6`，:1147-1154）与 `b.control.Flags`（:1155-1164）改成新值，再 `updateControlLocked`（:1165）；失败时尝试放回旧 trie（:1169-1176），放回失败直接 `invalidateLocked`（:1177-1186），**不**回退记录与 Flags（注释原文：恢复内存字段会让下次增量 diff 基于内核并不处于的状态），而 `invalidateLocked`（:675-683）把 `Enabled=0` 后再写一次 control，故写入内核的 control 值 = {enabled 0, flags = **新** flags}。放回成功才回退记录与 Flags（:1187-1192）。
+- port（确认，wire@261e21c policy.rs:61-105 `update_destination_cidr_policy`）：flags 经 `state.update` 写失败即回退（control.rs:106-114），放回失败分支 `current` 不赋 next、直接 `state.invalidate` → 内核收到 {enabled 0, flags = **旧** flags}；`destination_record()` 读到旧记录。放回成功分支与上游一致。
+- 可观测性（确认/推断）：invalidate 后 require_usable 拒绝一切操作、Close 清记录（W9），数据面因 enabled=0 关闭，flags 不影响转发（推断）；但 control map 的 flags 位与诊断访问器 `destination_record()` 可被观测，Go 参照差分（goref）读 control map 会出现差异（推断）。
+- **决定：对齐上游。** 参考：NetProxy 不涉及此路径（只经配置启用 socket_assign + bypass_rule_set，`ebpf.go:27, 45`），按定案「NetProxy 无规定时照上游」；理由：①上游注释明确是有意设计（失败后不让内存状态假装回到旧值）；②port 的唯一好处（记录不误导下次 diff）在 invalidate 之后不存在——之后不会再有 diff；③保持 control map 与上游逐字节一致，后续差分无需登记 MIGRATION。改清单而保留 port 行为没有对应收益。
+- **必改（非阻塞，不挡 wire / w3 合入；指派 b1b-b，基于 w3@ac250c1 或 fix/r16-tc-close-host 起小分支 `fix/r16-w8-upstream`，policy.rs / control.rs 不在 A1 占用文件内）：**
+  1. policy.rs 放回失败分支：invalidate 之前 `*current = next`，并把 flags 新值只改内存不发布（建议 control.rs 加 `TcControlState::stage(|c| …)` 或让 `invalidate` 前先应用同一 closure），使 invalidate 写出 {enabled 0, 新 flags}；注释改引 tc.go:1147-1164、1177-1186、675-683。
+  2. 单测：policy.rs `failed_restore_invalidates` 断言 `cur == next`、`s.flags()` 含新 flag、最后写出的 control `enabled==0` 且 flags 为新值；backend_destination_tests.rs `w8_failed_control_write_restores_the_tries` 第二段断言 `destination_record(LOCAL).ipv4 == [192.168.0.0/16]` 与 `w.last()` 的 enabled/flags。
+  3. docs/next-gaps/07 W8 行「放回失败：invalidate，记录不回退」改为「放回失败：invalidate，记录 / flag 留新值（随 enabled=0 写出）」；policy.rs 模块头 :6 同步。
+  4. 放回成功分支、W6/W7 不变。送审：core-ebpf-tc --lib 全过 + rustfmt；无需特权 dispatch（纯逻辑，推断）。
+- 范围外（未核）：`apply_dynamic_policy_flags`（policy_update.go 657-683）在 rollback 失败时的 flags 取值，本机 /tmp/up 无该文件，未核对，不下结论。
