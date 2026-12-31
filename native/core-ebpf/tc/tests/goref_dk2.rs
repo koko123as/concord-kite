@@ -23,17 +23,25 @@
 //!   (300 ms): Go reports whether nothing was left pending, Rust whether it returned before the
 //!   timeout; they must agree with each other and with the model. `close` twice is harmless.
 //!
-//! Open difference this test finds (DK16): without privileges `NewTCNamespace` fails with
+//! Difference this test found (DK16): without privileges `NewTCNamespace` fails with
 //! "create TC socket-assignment network namespace: operation not permitted" (Go `syscall.Errno`
-//! text) while [`TcNamespace::new`] reports the Rust io text "Operation not permitted (os error 1)"
-//! (`delivery_prod.rs` `new`: `e.to_string()` of unshare / open / setns). `new_namespace_error_matches_go`
-//! fails until those errors use the Go errno text.
+//! text) while [`TcNamespace::new`] used to report the Rust io text "Operation not permitted (os error 1)".
+//! B-DK16 makes unshare / open / setns use the Go errno text; `new_namespace_error_matches_go`
+//! expects the two texts to be equal.
+//!
+//! Host side effects of `udev_settle_matches_go`: it creates and removes `/run/udev/control` and
+//! multicasts fake libudev monitor messages in PID 1's network namespace, where the host's real udev
+//! listeners (NetworkManager, systemd-networkd, the device manager) receive them. Run it only on a
+//! disposable machine (a throwaway VM or CI runner), never on a workstation or a device in use. It
+//! is opt-in: unless `CK_DK2_HOST_UDEV=1` is set it returns early and prints why, also with
+//! `CK_GOREF_BIN`, `KITE_EBPF_PRIV=1` and `CK_GOREF_REQUIRED=1` set. The namespace tests touch only
+//! namespaces they create and need no such switch.
 //!
 //! The Go side is a test-only driver (`goref-delivery.test`, `CKDIFF=dk2`) built outside this
 //! repository from a sing-ebpf 57b271b checkout (the repository contains no Go code). Run the test
 //! binary as root with `KITE_EBPF_PRIV=1 CK_GOREF_BIN=<dir>`; without them the tests skip;
 //! `CK_GOREF_REQUIRED=1` turns a missing driver into a failure. `CK_DK2_ROUNDS` (default 16) and
-//! `CK_DK2_UDEV` (default 24) set the rounds.
+//! `CK_DK2_UDEV` (default 24) set the rounds; `CK_DK2_HOST_UDEV=1` enables `udev_settle_matches_go`.
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -348,9 +356,25 @@ impl Drop for ControlFile {
     }
 }
 
+/// `udev_settle_matches_go` changes host udev state (see the module docs): only with
+/// `CK_DK2_HOST_UDEV=1`, on a disposable machine.
+fn host_udev_enabled() -> bool {
+    if std::env::var("CK_DK2_HOST_UDEV").as_deref() == Ok("1") {
+        return true;
+    }
+    eprintln!(
+        "skipped: udev_settle_matches_go writes {CONTROL} and multicasts libudev messages to the host's udev \
+         listeners; run it only on a disposable machine with CK_DK2_HOST_UDEV=1"
+    );
+    false
+}
+
 #[test]
 fn udev_settle_matches_go() {
     let Some(dir) = setup() else { return };
+    if !host_udev_enabled() {
+        return;
+    }
     let control = ControlFile {
         created: !std::path::Path::new(CONTROL).exists(),
         created_dir: !std::path::Path::new("/run/udev").exists(),
