@@ -352,6 +352,11 @@ jobs:
         working-directory: target/core-src
         run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-core-ebpf-ext --lib
 
+      # Core patch 0006 (FlowMeta F9): FlowState::new keeps a listener-known owner.
+      - name: Core patch unit tests (0006)
+        working-directory: target/core-src
+        run: cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-tunnel --lib flow::tests
+
   # DRAFT (verify, not yet run): privileged TC checks on the runner's kernel under sudo --
   # clsact attach/detach on a veth, tc_control and LPM trie writes, netlink interface events.
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
