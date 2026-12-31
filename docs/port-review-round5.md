@@ -1329,3 +1329,17 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   tc lib 407 passed / 9 ignored（§80 复跑）。ext-7 内仍为 Rust errno 文本的断言共 9 处、无新增（确认，git grep）。
 结论：**700736f..a7353bc 通过，ext-7 可放行到 a7353bc**。非阻塞跟进交 b1b：§74 ①–③（LinkByName ACK/EXT_MASK、dump not-found、PathError 文本）、
 §80/§83 的 Rust io 文本（setns/unshare/sysctl）、AddrList dump 请求 index 置 0；与 b6b 同批时改写 9 处 errno 期望（§73/§76）。HookKernel 生产实现与 probe_peer（B2-H）待送审。
+
+## 84. 批 15 预合核对 wip/integrate-batch15@00ea90a + fix/errno-go-text-b6b 496a35f..4febe13（N-P3）— 批 15 一致；N-P3 行为通过、文本有一处偏差（非阻塞）
+
+- 00ea90a（确认）：dbdd519 + **496a35f**（§79 已审），树等于自动合并结果；零 Go。未含 4febe13（在其后推送），合入点与已审一致。
+- 4febe13 N-P3（确认行为）：cilium 862b60f features/prog.go:240-247 haveProgramHelper 先 `HaveProgramType(pt)`，不可用即返回其错误、不加载 helper 探测；
+  Rust `helper_probe` 先返回 program_type 结果，单测断言此时不调用 load。复跑（确认，detached @4febe13，ckbuild 2）：fmt 0；probe lib 96 passed / 5 ignored。
+- **文本偏差（确认，非阻塞，交 netproxy）**：Go 的 helper 探测外面还有一层 helperCache FeatureTest（internal/feature.go:104-156 execute）：
+  ① 类型不支持时 errors.Is(ErrNotSupported) 为真，结果换成 helper 自己的 `UnsupportedFeatureError{Name: "FnSkAssign for program type SkLookup"}`，
+  文本 `FnSkAssign for program type SkLookup not supported`；Rust 返回类型的 `program type SkLookup: not supported`（kind 同为 NotSupported）。
+  ② 类型探测不确定时 Go 再包一层：`detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted`；
+  Rust 只有内层 `detect support for SkLookup: …`。建议 `helper_probe` 对 Err 按 helper 名再套一层（①转 NotSupported 带 helper 名、②加
+  `detect support for <helper name>: ` 前缀）并改单测期望。另：既有 `not_supported` 文本形式 `<what>: not supported` 与 cilium `<Name> not supported[ (requires >= v)]`
+  不同（早于本提交，推断由上层 kernel_probe 渲染覆盖，未核）。
+结论：**批 15（00ea90a）合入 SHA 与已审一致，可推**；**4febe13 行为通过，可随后合**，文本偏差 ①② 建议下一提交修正（不阻塞）。
