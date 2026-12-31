@@ -2910,3 +2910,28 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 §156.2 说 SF-1 也影响 shared_network_flow.go:497 那条路径：该处 removed 由 `removeOrphanedFlowCandidate` 返回，但其调用方 SweepOrphanedFlows（:389-398）在 removeErr≠nil 时直接 continue、不计 removed，PurgeInterfaceFlows（:462）也只取错误——所以「removed=true + 错误」只在 flush（flow_release.go:312 → :288-293）可观察。修法不变（delete_flow_generation / delete_released / flush 回调返回 removed 与错误两者），但影响面只有 flush 的 removed 计数；1346766 的 Candidate 处理（失败即不计）与上游一致。
 
 **结论：9a31d25 通过；1346766 修 W-2（错误合并展开+去重）后通过；SF-1 影响面更正为仅 flush。**
+
+## §160 第十八轮：复审 W-1 修复 @13a32bf；审 B1d 第 3 步 @df8e630（ext 启动 TC UDP 读循环 + UDP NAT，D1–D6）；CI 续读（review-r18 第 3 段，约 23:15 CST）
+
+### 1. W-1 修复 13a32bf（确认读码）
+对照 sing-box e04d310 protocol/ebpf/tc_connection.go:282-321 与 udp_nat.go:715-735 `collectUDPWriteDrops`：上游逐组 `entry.writer.WritePacketBatch` 的结果（每组一个 `DatagramWriteDrops` 与致命错误）按组序 Join，`udpReplyRejected` 最后 Join；唯一消费者 collectUDPWriteDrops 把 Busy/TooLarge/rejected 累加、只返回致命错误的 Join。13a32bf：组内首个致命发送 break（与 sendmmsg writer 遇致命 errno 即返回一致），所有组的 busy/too_large/rejected 合成一个 WriteDrops 放在致命错误之后。经 collect 后计数与致命错误序列与上游相同；仅「未经 collect 的整体错误文本」分组方式不同，上游无处打印该整体文本（推断：只在 udp_nat 经 collect 使用），不要求改。新单测 w7_fatal_send_stops_group_and_drops_are_one_count 覆盖 break 与跨组单计数。**W-1 关闭，2cfa684+13a32bf 通过。**
+
+### 2. B1d D1–D6 df8e630（确认读码）
+- D1/D2：TcAssign/TcUdpBackend 映射与 tc_assignment.go 一致；Stale 保持可识别。
+- D3：键接口索引 0 对应 tc_connection.go:113-115 `assignmentKeyInterfaceIndex := 0`；无后端文本 "TC eBPF backend is closed" 与 :135-136 一致。
+- D4：prepare 与 :171-192 `prepareTCPacketConnection` 同序（claimNATState → tcPacketWriter → close 时 deleteWithCleanup、释放 tcReturns、deleteTCAssignments）；cgroup 分支不在 TC 路径，正确省略。deleteTCAssignments（:194-219）作用域/后端关闭判断一致。
+- D5：每个 NAT 会话一个 conn id（对应 log.ContextWithNewID），回包经会话 writer，core 结束 → handle_close。
+- D6：每个已启动 UDP 监听器起读循环，`tc_listener_new_packet` 走 requestMaintenance=true、takeOwnership=false（tc_listener.go:28-32 → newTCPacket → newTCPacket0(…, true)），NAT 复制载荷。
+- 非阻塞备注 W-3（建议顺手改）：tc_udp.rs delete_tc_assignments 只把 `AssignmentError::Closed` 视为安静；上游 `errors.Is(err, unix.EBADF)` 也覆盖内核返回 EBADF（Rust 为 `Kernel(Errno(EBADF))`，例如 map fd 已关）。改为 `e.errno() == Some(Errno(libc::EBADF))` 即可，加一条单测。
+- 已登记缺口同意：newTCUDPReplySocket 自旁路注册（:425-445）未接；OOB 批读（tc_listener.go:34-80 NewOOBPacketBatch → NewPacketBufferBatch）未移植，takeOwnership=true 分支无生产调用者；FlowMeta 无进程/源 MAC。
+- 决定（推断，同意）：NAT 服务在循环启动时建、由循环持有；上游 newIdleUDPNATService 在 inbound.go:420 建、Start 时启动，且 TC 与主监听器共用一个 udpNat——本构建主监听器 UDP 不走此服务，单独一个无可观察差异。需 B1c/重启路径复核：若 start 在网络切换后再次调用，旧循环与旧 NAT 是否随监听器关闭而结束（推断：读循环在 receiver 关闭时退出，Arc 随之释放）。
+- 单测只覆盖 D1–D3；D4–D6 依赖 core 引擎与真实套接字，靠 ext/privileged CI。df8e630/13a32bf 尚无 CI run（读时）。
+
+**结论：W-1 关闭（13a32bf 通过）；df8e630 代码通过（W-3 非阻塞）。入批前需一次覆盖 ext 的 CI 全绿。**
+
+### 3. CI 续读（读时 23:1x CST，确认）
+- netproxy 52974864030：六作业绿，build 在「Integration tests」步运行中，API_SERVER=cgi 是否实跑尚无日志可读。
+- 批 31c 52976470756、32c 52976519521：panel/concordd/privileged-tc/ext 绿，core、core-ebpf 运行中。
+- diag-tc-status 52975913449：仅 core 运行中，其余五作业绿。
+- iso-priv 52976845694（77c19eb，I7–I11）：concordd/panel 绿，privileged-tc 在「Privileged core-ebpf-tc tests」步运行中。
+- B6@45a6dc6 52975875304：六作业绿，仅 build 运行中；iso-priv@a877dae 52976101071：core、core-ebpf 运行中（privileged-tc 已绿，§156）。
