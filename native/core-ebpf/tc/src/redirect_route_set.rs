@@ -205,7 +205,7 @@ pub fn add_local_route<O: RouteSetOps>(
 }
 
 /// RS9: redirect_route.go:117-123 `deleteLocalRoute`.
-fn delete_local_route<O: RouteSetOps>(ops: &mut O, route: &RouteView) -> Result<(), NlError> {
+pub(crate) fn delete_local_route<O: RouteSetOps>(ops: &mut O, route: &RouteView) -> Result<(), NlError> {
     match ops.route_del(route) {
         Err(e) if !e.is(libc::ENOENT) && !e.is(libc::ESRCH) => Err(e),
         _ => Ok(()),

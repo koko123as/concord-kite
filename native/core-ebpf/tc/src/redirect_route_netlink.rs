@@ -20,6 +20,7 @@
 //! | RN5 | the user slot of a prefix is `@sing-ebpf-redirect-route/<masked prefix>[/<slot>]`; the mutex is `redirect-routes` | redirect_route_reclaim.go:17-22 |
 //! | RN6 | other users: the dead slots are taken and released; another user is alive when fewer than all but the caller's slot were dead | redirect_route_reclaim.go:125-132 |
 //! | RN7 | a netlink error keeps its errno and its Go text | route_linux.go (`req.Execute`) |
+//! | RN9 | (privileged) ReclaimRedirectRoutes under the mutex: the redirect routes of a prefix whose user slots are all dead are deleted (ENOENT / ESRCH count as gone), a prefix with a live user keeps them; a prefix's failure is `reclaim eBPF redirect routes of <p>: …`, all joined | redirect_route_reclaim.go:37-68 |
 //! | RN8 | (privileged) in a new netns with lo up: 127.64.0.0/10 is already local (127.0.0.0/8 on lo), so it is used but no route is owned; fd00:5eb:1:2::/64 gets a protocol 84 local route on lo that the redirect-route listing finds and Close deletes | redirect_route.go:90-148, 263-299, redirect_route_conflict.go:70-83 |
 //!
 //! Divergences (推断):
@@ -28,6 +29,8 @@
 //!   route without it (fib_table_delete compares prefsrc only when one is given).
 //! - RN2: `dumpRoutes` reports a destination-less route as 0/0, `ListRoutes` as none; both are
 //!   below the shortest destination the conflict check considers, so `None` serves both.
+//! - RN9: Go ranges over a map of prefixes, so the joined errors come in random order; here they
+//!   come in the listing's first-seen order.
 //! - RN3: the dump request carries only the family (as [`crate::routing_netlink`] does) and the
 //!   filters run here; a kernel without the table answers nothing, which is Go's ENOENT → empty.
 
@@ -42,7 +45,10 @@ use core_ebpf_runtime_core::ownership::{
 };
 
 use crate::redirect_route::{prefix_has_other_users, redirect_route_user_name, RouteView, REDIRECT_ROUTE_MUTEX};
-use crate::redirect_route_set::{AddressEntry, NlError, RouteSetOps};
+use core_ebpf_runtime_core::cleanup::{join_errors, SingError};
+
+use crate::redirect_route::{reclaim_deletes_routes, AF_INET as FAMILY_INET, AF_INET6 as FAMILY_INET6};
+use crate::redirect_route_set::{delete_local_route, list_redirect_routes, AddressEntry, NlError, RouteSetOps};
 use crate::routing::{parse_route_attrs, route_destination};
 
 const NLM_F_REQUEST: u16 = 0x1;
@@ -254,6 +260,40 @@ impl RouteSetOps for NetlinkRouteSet {
         close_instance_slots(&mut users);
         Ok(())
     }
+}
+
+/// RN9: redirect_route_reclaim.go:37-53 `ReclaimRedirectRoutes`.
+pub fn reclaim_redirect_routes() -> Result<(), SingError> {
+    let mut ops = NetlinkRouteSet;
+    let _mutex = ops.lock().map_err(SingError::new)?;
+    let routes = list_redirect_routes(&mut ops, &[FAMILY_INET, FAMILY_INET6])?;
+    let mut errors = Vec::new();
+    for (prefix, prefix_routes) in routes {
+        if let Err(e) = reclaim_redirect_prefix(&mut ops, &prefix, &prefix_routes) {
+            errors.push(Some(SingError::new(format!("reclaim eBPF redirect routes of {prefix}: {e}"))));
+        }
+    }
+    match join_errors(errors) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// RN9: redirect_route_reclaim.go:55-68 `reclaimRedirectPrefix`.
+fn reclaim_redirect_prefix(ops: &mut NetlinkRouteSet, prefix: &Prefix, routes: &[RouteView]) -> Result<(), String> {
+    let mut users =
+        acquire_dead_instance_slots(&|slot| redirect_route_user_name(prefix, slot)).map_err(|e| e.to_string())?;
+    let mut result = Ok(());
+    if reclaim_deletes_routes(users.len()) {
+        for route in routes {
+            if let Err(e) = delete_local_route(ops, route) {
+                result = Err(e.text);
+                break;
+            }
+        }
+    }
+    close_instance_slots(&mut users);
+    result
 }
 
 #[cfg(test)]

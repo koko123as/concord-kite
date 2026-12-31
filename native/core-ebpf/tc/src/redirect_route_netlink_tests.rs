@@ -169,3 +169,38 @@ fn rn8_loopback_route_added_and_removed_in_netns() {
     .join()
     .unwrap();
 }
+
+/// RN9 (privileged): redirect_route_reclaim.go:37-68 in a throwaway network namespace.
+#[test]
+#[ignore]
+fn rn9_reclaim_removes_routes_of_dead_prefixes_only() {
+    if !privileged() {
+        return;
+    }
+    std::thread::spawn(|| {
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "unshare: {}", std::io::Error::last_os_error());
+        let up = std::process::Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap();
+        assert!(up.success());
+        let mut ops = NetlinkRouteSet;
+        let lo = ops.loopback_index().unwrap();
+        let dead = Prefix::must("fd00:5eb:3:4::/64");
+        let live = Prefix::must("fd00:5eb:5:6::/64");
+        for p in [dead, live] {
+            ops.route_add(&loopback_route(lo, &p).unwrap()).unwrap();
+        }
+        let user = ops.acquire_user(&live).unwrap();
+        reclaim_redirect_routes().unwrap();
+        let left: Vec<_> = ops
+            .routes(AF_INET6, Some(255), Some(LOOPBACK_ROUTE_PROTOCOL))
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| r.dst)
+            .collect();
+        assert_eq!(left, vec![(live.addr(), 64)]);
+        ops.release_users(vec![user]).unwrap();
+        reclaim_redirect_routes().unwrap();
+        assert!(ops.routes(AF_INET6, Some(255), Some(LOOPBACK_ROUTE_PROTOCOL)).unwrap().is_empty());
+    })
+    .join()
+    .unwrap();
+}
