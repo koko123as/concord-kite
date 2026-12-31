@@ -169,7 +169,6 @@ impl SystemEnv {
         self.shared_reconcile_failures = Some(counter.clone());
         self
     }
-    }
 }
 
 impl InterfaceEnv for SystemEnv {
