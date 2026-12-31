@@ -447,6 +447,8 @@ impl EbpfExecutor<'_> {
                     maintenance: None,
                     tc_backend,
                     udp_resets: Default::default(),
+                    cgroup: None,
+                    cgroup_recovery: Default::default(),
                     fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
                         fakeip_icmp_reply: spec.fakeip_icmp_reply,
                         local_ipv6: spec.local_ipv6,
@@ -744,6 +746,141 @@ impl StartExecutor for EbpfExecutor<'_> {
 
     fn runtime(&self) -> RuntimeState {
         self.runtime
+    }
+}
+
+/// K10 (review §153): lifecycle_start.go:145 starts the interface monitor for a cgroup backend as
+/// for a TC one (runtime-core `stage_applies`). The cgroup data plane stage publishes its backend
+/// here once it started (lifecycle_start.go:279-286): into [`Interfaces::cgroup`], where the
+/// reconcile's host refresh (K6) and the network change's reset (K7) read it, and into the run's
+/// [`RuntimeState`]. Decision (推断): the StartCgroupDataPlane stage itself still refuses
+/// ([`not_wired`]) until the cgroup backend's programs load in this build.
+pub fn publish_cgroup_backend(
+    interfaces: &SharedInterfaces,
+    runtime: &mut RuntimeState,
+    backend: Arc<dyn core_ebpf_config::cgroup_network::CgroupNetworkBackend>,
+) {
+    interfaces.lock().unwrap_or_else(|e| e.into_inner()).set_cgroup_backend(Some(backend));
+    runtime.cgroup_backend = true;
+}
+
+#[cfg(test)]
+mod cgroup_backend_tests {
+    use super::*;
+    use core_ebpf_config::cgroup_network::{CgroupNetworkBackend, CgroupRecoverySlot, ExpirySweeper};
+    use core_ebpf_runtime_core::start::stage_applies;
+    use core_ebpf_tc::interfaces::{InterfaceEnv, NetworkResetHooks};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Backend {
+        hosts: Mutex<Vec<Vec<IpAddr>>>,
+        resets: AtomicUsize,
+        fail: bool,
+    }
+
+    impl CgroupNetworkBackend for Backend {
+        fn update_host_addresses(&self, addresses: &[IpAddr]) -> Result<(), String> {
+            self.hosts.lock().unwrap().push(addresses.to_vec());
+            if self.fail {
+                return Err("eBPF cgroup host address policy exceeds map capacity".into());
+            }
+            Ok(())
+        }
+        fn reset_network_state(&self) -> Result<(), String> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err("advance cgroup eBPF network generation: refused".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn interfaces() -> SharedInterfaces {
+        Arc::new(Mutex::new(Interfaces {
+            state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, false),
+            tc: None,
+            shared: None,
+            maintenance: None,
+            tc_backend: Default::default(),
+            udp_resets: Default::default(),
+            cgroup: None,
+            cgroup_recovery: Arc::new(CgroupRecoverySlot::default()),
+            fakeip_icmp_route: Default::default(),
+        }))
+    }
+
+    /// K10 — lifecycle_start.go:145, :279-286
+    #[test]
+    fn k10_a_published_cgroup_backend_starts_the_monitor() {
+        let ifs = interfaces();
+        let mut rt = RuntimeState::default();
+        let cfg = StartConfig::default();
+        assert!(!stage_applies(StartStage::StartTcInterfaceMonitor, &cfg, rt));
+        publish_cgroup_backend(&ifs, &mut rt, Arc::new(Backend::default()));
+        assert!(rt.cgroup_backend);
+        assert!(stage_applies(StartStage::StartTcInterfaceMonitor, &cfg, rt));
+        assert!(stage_applies(StartStage::AttachCgroupBackend, &cfg, rt));
+        assert!(ifs.lock().unwrap().cgroup.is_some());
+    }
+
+    /// K6 — interface_topology.go:70-76 (no backend: nothing; otherwise the backend's update)
+    #[test]
+    fn k6_host_refresh_reaches_the_cgroup_backend() {
+        let ifs = interfaces();
+        let mut env = crate::interfaces::SystemEnv::new(&ifs.lock().unwrap(), None);
+        assert!(env.update_cgroup_host_addresses(&["10.0.0.1".parse().unwrap()]).is_ok());
+        let backend = Arc::new(Backend::default());
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), backend.clone());
+        let mut env = crate::interfaces::SystemEnv::new(&ifs.lock().unwrap(), None);
+        let host: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        assert!(env.update_cgroup_host_addresses(&host).is_ok());
+        assert_eq!(*backend.hosts.lock().unwrap(), [host]);
+        let failing = Arc::new(Backend { fail: true, ..Default::default() });
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), failing);
+        let mut env = crate::interfaces::SystemEnv::new(&ifs.lock().unwrap(), None);
+        assert_eq!(
+            env.update_cgroup_host_addresses(&[]).unwrap_err(),
+            "eBPF cgroup host address policy exceeds map capacity"
+        );
+    }
+
+    #[derive(Default)]
+    struct Sweeper(AtomicUsize);
+    impl ExpirySweeper for Sweeper {
+        fn request_expiry_sweep(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// K7 — interface_events.go:61-67, cgroup_recovery.go:39-43, :72-82
+    #[test]
+    fn k7_network_change_resets_the_cgroup_backend() {
+        let ifs = interfaces();
+        let mut resets = ifs.lock().unwrap().network_resets();
+        assert_eq!(resets.reset_cgroup_network_state(), None, "no backend: nothing to reset");
+        let backend = Arc::new(Backend::default());
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), backend.clone());
+        let mut resets = ifs.lock().unwrap().network_resets();
+        assert_eq!(resets.reset_cgroup_network_state(), Some(Ok(())));
+        assert_eq!(backend.resets.load(Ordering::SeqCst), 1);
+        // the expiry sweep waits for the recovery scheduler, then runs once when it starts
+        resets.request_cgroup_recovery_expiry_sweep();
+        let recovery = ifs.lock().unwrap().cgroup_recovery.clone();
+        assert!(recovery.expiry_pending());
+        let sweeper = Arc::new(Sweeper::default());
+        assert!(recovery.start(sweeper.clone(), || {}));
+        assert_eq!(sweeper.0.load(Ordering::SeqCst), 1);
+        resets.request_cgroup_recovery_expiry_sweep();
+        assert_eq!(sweeper.0.load(Ordering::SeqCst), 2);
+        let failing = Arc::new(Backend { fail: true, ..Default::default() });
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), failing);
+        let mut resets = ifs.lock().unwrap().network_resets();
+        assert_eq!(
+            resets.reset_cgroup_network_state(),
+            Some(Err("advance cgroup eBPF network generation: refused".into()))
+        );
     }
 }
 

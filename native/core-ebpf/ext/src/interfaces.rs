@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 
 use concord_common::ext::{ListenerDeps, Subscription};
 use core_ebpf_config::bypass_rule_set::BypassRuleSets;
+use core_ebpf_config::cgroup_network::{CgroupNetworkBackend, CgroupRecoverySlot};
 use core_ebpf_config::events::EventLevel;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_runtime_core::lifecycle::Resource;
@@ -26,7 +27,7 @@ use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::bypass_host::{LoopRuleSets, NotifySlot, RuleSetHost};
 use core_ebpf_tc::interfaces::{
     interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
-    InterfaceEnv, InterfaceMonitor, LoopChannel, SharedDataPlaneOps, TcInterfaceState,
+    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
@@ -54,12 +55,60 @@ pub struct Interfaces {
     pub tc_backend: CurrentTcBackend,
     /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
     pub udp_resets: crate::tc_udp::TcUdpResets,
+    /// K6/K7/K10 (B1c): `i.cgroupBackendInstance()`, set once the cgroup data plane started.
+    pub cgroup: Option<Arc<dyn CgroupNetworkBackend>>,
+    /// K7: `i.cgroupRecoveryScheduler` with its pending expiry sweep (C10).
+    pub cgroup_recovery: Arc<CgroupRecoverySlot>,
     /// D6a: the inbound's fakeip-icmp fields, for the reconcile's
     /// `warnIfLocalFakeIPICMPIPv6Unroutable` (interface_reconcile.go:203).
     pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
 }
 
+/// K7 + K8 (review §153): the coordinated network change's resets of this listener
+/// (interface_events.go:57-67): its UDP NAT and reply sockets ([`crate::tc_udp::TcUdpResets`]),
+/// then the cgroup backend's network state (None without a backend) and, after a successful
+/// reset, the recovery scheduler's expiry sweep (pending until one runs, C10).
+#[derive(Clone)]
+pub struct ListenerResets {
+    pub udp: crate::tc_udp::TcUdpResets,
+    pub cgroup: Option<Arc<dyn CgroupNetworkBackend>>,
+    pub recovery: Arc<CgroupRecoverySlot>,
+}
+
+impl NetworkResetHooks for ListenerResets {
+    fn purge_udp_nat(&mut self) {
+        self.udp.purge_udp_nat();
+    }
+    fn reset_udp_reply_sockets(&mut self) -> Result<(), String> {
+        self.udp.reset_udp_reply_sockets()
+    }
+    /// interface_events.go:61-62 `backend.ResetNetworkState()`
+    fn reset_cgroup_network_state(&mut self) -> Option<Result<(), String>> {
+        self.cgroup.as_ref().map(|b| b.reset_network_state())
+    }
+    /// interface_events.go:65 `requestCgroupRecoveryExpirySweep`
+    fn request_cgroup_recovery_expiry_sweep(&mut self) {
+        self.recovery.request_expiry_sweep();
+    }
+}
+
 impl Interfaces {
+    /// The resets a network change runs (K7, K8), cloned out so they run with the plane borrowed.
+    pub fn network_resets(&self) -> ListenerResets {
+        ListenerResets {
+            udp: self.udp_resets.clone(),
+            cgroup: self.cgroup.clone(),
+            recovery: self.cgroup_recovery.clone(),
+        }
+    }
+
+    /// K10 (lifecycle_start.go:279-286 `prepareCgroupBackend` → `cgroupBackendInstance()`): the
+    /// started cgroup backend is what the reconcile's host refresh (K6) and the network change's
+    /// reset (K7) reach from now on.
+    pub fn set_cgroup_backend(&mut self, backend: Option<Arc<dyn CgroupNetworkBackend>>) {
+        self.cgroup = backend;
+    }
+
     /// sing-box `lifecycle_resources.go:166-171` `setTCDataPlane` (reF1nd e04d310): the data plane
     /// is replaced and a pending network generation of the previous one is dropped, under the same
     /// lock the round and the network-change callback borrow the plane under (I2: so the identity
@@ -136,13 +185,20 @@ pub struct SystemEnv {
     /// D6a: [`Interfaces::fakeip_icmp_route`] and the state's limiters (`fakeIPICMPRoute`).
     pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
     pub warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
+    /// K6: [`Interfaces::cgroup`]
+    pub cgroup: Option<Arc<dyn CgroupNetworkBackend>>,
 }
 
 impl SystemEnv {
     /// The env of one round over `i`; `maintenance` is the janitor request when the round may ask
     /// for it.
     pub fn new(i: &Interfaces, maintenance: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        Self { maintenance, fakeip_icmp_route: i.fakeip_icmp_route, warnings: i.state.warnings.clone() }
+        Self {
+            maintenance,
+            fakeip_icmp_route: i.fakeip_icmp_route,
+            warnings: i.state.warnings.clone(),
+            cgroup: i.cgroup.clone(),
+        }
     }
 }
 
@@ -160,6 +216,14 @@ impl InterfaceEnv for SystemEnv {
     fn request_assignment_maintenance(&mut self) {
         if let Some(request) = &self.maintenance {
             request();
+        }
+    }
+    /// K6: interface_topology.go:70-76 `updateCgroupHostAddresses` — nothing without a cgroup
+    /// backend, otherwise `backend.UpdateHostAddresses` (core_ebpf_config::cgroup_network C2-C8).
+    fn update_cgroup_host_addresses(&mut self, host: &[IpAddr]) -> Result<(), String> {
+        match &self.cgroup {
+            Some(backend) => backend.update_host_addresses(host),
+            None => Ok(()),
         }
     }
     /// D6a: interface_reconcile.go:203, after a successful TC reconcile (fakeip_icmp_route.rs).
@@ -382,9 +446,8 @@ impl TcInterfaceMonitor {
                 let i = &mut *guard;
                 let mut env = SystemEnv::new(i, i.maintenance.clone());
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
-                // K8: UDP NAT purge and reply socket reset (B1d); the cgroup reset stays a no-op
-                // (B1c)
-                let mut resets = i.udp_resets.clone();
+                // K8: UDP NAT purge and reply socket reset (B1d); K7: cgroup reset (B1c)
+                let mut resets = i.network_resets();
                 interface_updated(
                     &mut i.state,
                     &m,
