@@ -911,6 +911,19 @@ pub fn built_in_shared_network_object() -> Option<&'static [u8]> {
     embedded::shared_network()
 }
 
+/// Test support (no upstream counterpart; sing-ebpf's privileged tests load the object `go
+/// generate` built): the shared-network object a privileged (`KITE_EBPF_PRIV=1`) test loads, so it
+/// runs instead of skipping in a build without `CORE_EBPF_TC_OBJ_DIR` (the core-ebpf-privileged-tc
+/// job). The built-in object when there is one, else the loader fixture of the same object (kept
+/// with tools/bpf-golden.sha256), 8-byte aligned as the embedded one.
+#[cfg(test)]
+pub(crate) fn privileged_shared_network_object() -> &'static [u8] {
+    #[repr(C, align(8))]
+    struct Aligned<B: ?Sized>(B);
+    static FIXTURE: &Aligned<[u8]> = &Aligned(*include_bytes!("../../loader/tests/fixtures/shared_network.o"));
+    built_in_shared_network_object().unwrap_or(&FIXTURE.0)
+}
+
 /// BL7/BL8 in production: the built-in object (refused without it), a replacement pin directory
 /// for this load only, the memlock raise and the permission explanation of the TC prepare.
 pub fn prepare_shared_packet_rewrite_prod(
