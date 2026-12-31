@@ -2075,3 +2075,17 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 特权 CI run 52957800709（wip/ci/b1b-b2d-privileged，checkout 确为 f5026dd27493d503ccb7367f6e99f6444f18778b，确认）：core-ebpf-privileged-tc 作业 success；「Privileged core-ebpf-tc tests (sudo)」命令为 `cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1`，19 passed/0 failed，其中 `test pin_dir::tests::p2_p4_real_bpffs ... ok`（确认）。runner 以 `env KITE_EBPF_PRIV=1` 启动测试二进制，用例开头 `KITE_EBPF_PRIV != "1"` 才走跳过分支，故未跳过（确认，依命令行；被捕获的 stderr 本身不可见）；同一二进制的其他 root 用例（lp4_sockmap_by_fd_over_the_kernel、hp2_hp4_netkit_links 等）同步通过亦佐证。「Delivery hook / handle kernel steps」8/8 通过。同 run 的 panel success；core、core-ebpf（其「TC runtime tests (privileged, sudo)」也会跑该用例）、core-ebpf-ext、concordd 读取时仍 in_progress → 待读（三提交只动文档、MIGRATION.md 与一个 `#[ignore]` 用例，推断不影响这些作业）。
 
 结论：**§113 必改 ①②③ 全部关闭（确认），b2d @f5026dd 通过，可合入 integrate（依据 §113/§116）。合入顺序：在批23（b6@d91438f，b2d 已含）与批24 之后；b2d 合入后 b7k 才能在其上审合。run 52957800709 余下作业结论在合入前补读（或以批次 PR run 为准）。**
+
+## 117. fix/r15-s2s4-skip @09b1629：privileged_paths setup() 加 cls_bpf 跳过 — 通过（review-t17）
+
+审查对象：fix/r15-s2s4-skip 09b16291951d4959cfe7f2acbbca9c7e4eea983e，父提交即 integrate/ebpf 85ce1bc（单提交 `test(core-ebpf-tc): skip S2-S4 privileged paths on a kernel without cls_bpf`，2 文件 +8/−4，确认）。来源：§112 非阻塞 / T7d。只读代码与 CI 日志，本机未编译。
+
+- 改动（确认）：delivery_hook_prod_tests.rs `fn cls_bpf` → `pub(crate)`（函数体未动）；dataplane_prod_tests.rs `privileged_paths` 的 use 加 `cls_bpf`，`setup()` 在 `clsact` 检查后加 `if !cls_bpf(&mut k, index) { return None; }`；模块注释与 setup 文档同步。S2/S3/S4 用例体与断言一字未动，未削弱。
+- REQUIRE 语义（确认，读代码）：`cls_bpf` 以 `kernel_has("cls_bpf", r.map_err(kind_unsupported))` 判定——仅分类器 ENOENT 被映射为 EOPNOTSUPP 才跳过；`KITE_TC_REQUIRE_FEATURES=1` 时 EOPNOTSUPP 转 panic，其他错误一律 panic（`kernel_has_with` 及 `kernel_has_skips_only_unsupported`/`cls_bpf_enoent_is_unsupported` 单测覆盖）。release.yml「Delivery hook / handle kernel steps」带 `KITE_TC_REQUIRE_FEATURES: '1'` 且过滤串含 `dataplane_prod`，并要求 `test result: ok. N passed`（N≥1），故 CI 上缺 cls_bpf 会失败而非静默跳过。与 HP5/HP6（delivery_hook_prod_tests.rs:455、499 同样 `clsact || cls_bpf`）一致。
+- 临时探测 filter 清理（确认/推断）：探测为 sbv0a 上 ingress `sb_cls_probe`，handle=prio=0x7ffe，经 `attach_owned_filter` 在当前（isolated）netns 挂上后立即 `close()`，走 `NetlinkTcOps::delete`（RTM_DELTFILTER 按 ifindex/handle/prio，kind bpf），只删该 filter，不动 clsact qdisc（确认）。0x7ffe 与平面使用的 DEFAULT_TC_PRIORITY=1、TC_RETURN_FILTER_HANDLE=0x5349 不冲突，S2–S4 对 `tc filter show` 的断言是 `contains/!contains(LOCAL_FILTER)`，探测名不同且已删除，不会误中（确认）。close 失败会 `unwrap` panic 而非留下残留（确认）。探测程序 fd 在函数返回时关闭，filter 已先删（推断无影响）。返回 None 时 veth 留在 `isolated` 的临时 netns 内随之销毁，与原 clsact 跳过路径相同（推断）。
+- 零 Go：`git ls-tree -r 09b1629 | grep -E '\.go$|go\.(mod|sum)$'` 为空（确认）。
+- 真实内核证据：
+  - PR #36 run 52957967102 @85ce1bc（不含本提交）core-ebpf-privileged-tc：18/18 与 REQUIRE 步 8/8 通过，日志 `CONFIG_NET_SCH_INGRESS=m / CONFIG_NET_CLS_BPF=m / CONFIG_NETKIT=y`，s2_s3/s4 ok（确认）→ CI 内核有 cls_bpf，新增探测在 CI 上应走 `true` 分支（推断）。
+  - dispatch run 52958516232（wip/ci/review-s2s4 = 09b1629，workflow_dispatch release.yml）：提交本节时 core-ebpf-privileged-tc in_progress，其余 queued → 待读（确认）。读取点：两步中 `dataplane_prod::tests::privileged_paths::s2_s3_start_success_path`、`s4_runtime_calls_success_path` 仍 ok，且无 `skipped: kernel without cls_bpf`。
+
+结论：**通过（代码层面确认）**。可并入批 25（与 b2d@f5026dd 同批或其后，二者文件不相交，推断无冲突）。合入前补读 run 52958516232 的 core-ebpf-privileged-tc（或以批次 PR run 为准）。wip/ci/review-s2s4 读完可删（推断）。
