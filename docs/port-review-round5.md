@@ -3625,3 +3625,6 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 40 通过**（含 b5dcd05 不合入的决定）。待办：①编码2 核对 A3 rr* 用例并补到 B5；②cgroup UDP（newCgroupPacket 等）与删 UDP 拒绝；③PK12 mark 探测 + release.yml bit3；④U6 部分结果。
+- 本机 @42d3fa7：core-ebpf fmt --check、tc 970/0/45、config 315/0、workspace build+test 全过；release.yml「TC eBPF objects」步原样本机跑通（八个 cgroup 变体 md5 互异、无构建机路径、无 r11）（确认）。
+- 预跑 run 53025350042（wip/ci/r23-batch40-1 @42d3fa7，jobs=all）七作业全 success；ext 86/0 且零 Rust warning（42d3fa7 生效）；build cgi 68/14 = 登记 14 项（VERDICT OK）（确认）。批 39 PR run 53021353988 七绿 VERDICT OK（确认）。
+- **批 40 已推入**：integrate/ebpf 1d10a41 → 42d3fa7（快进，只推一次）；PR run 53028278228 自动起；PR #36 正文加批 40 节。下一节 §190。
