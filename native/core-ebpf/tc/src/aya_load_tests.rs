@@ -259,6 +259,7 @@ fn a5_a6_a8_fixture_loads_with_external_self_map() {
         self_bypass_storage: None,
         pin_dir: fs.0.clone(),
         probe_redirect_peer: Box::new(|| false),
+        later_loads: None,
     };
     let load_inputs = TcLoadInputs {
         programs: programs(),
@@ -312,6 +313,7 @@ fn d1_sockmapless_attempt_has_no_listener_map() {
         self_bypass_storage: None,
         pin_dir: fs.0.clone(),
         probe_redirect_peer: Box::new(|| false),
+        later_loads: None,
     };
     let a = attempt(true, false, false);
     let mut maps = loader.load_maps(a).unwrap_or_else(|e| panic!("maps: {e}"));

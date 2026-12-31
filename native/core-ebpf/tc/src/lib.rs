@@ -37,10 +37,13 @@
 //! - [`flow`]: the original-destination record ext turns into concord's `FlowMeta`.
 //! - [`sys`]: the `tc_control` map writer over raw bpf(2).
 //! - [`aya_load`]: the [`load::TcObjectLoader`] over aya and the object rewriter (b.2).
+//! - [`aya_later`]: the later loads over a runtime's maps over aya (B7 kernel side: private lookup,
+//!   netkit programs, direct-listener reload).
 
 pub mod assignment;
 pub mod assignment_store;
 pub mod attach;
+pub mod aya_later;
 pub mod aya_load;
 pub mod backend;
 pub mod bypass_host;

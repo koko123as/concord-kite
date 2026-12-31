@@ -168,7 +168,7 @@ pub fn external_replacements(
 /// is cilium's error chain ending in the errno text; aya words the chain differently, so the
 /// message keeps aya's outermost text and ends in Go's errno text instead of the C library's
 /// "... (os error N)". Without an errno the aya text is kept as is.
-fn kernel_error(e: &(dyn std::error::Error + 'static)) -> KernelError {
+pub(crate) fn kernel_error(e: &(dyn std::error::Error + 'static)) -> KernelError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     let mut outermost = true;
     while let Some(c) = cur {
@@ -235,14 +235,54 @@ fn map_data(m: &Map) -> &MapData {
     }
 }
 
-fn dup(fd: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, TcError> {
+pub(crate) fn dup(fd: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, TcError> {
     fd.try_clone_to_owned().map_err(|e| TcError::kernel(format!("duplicate eBPF map {name}: {e}")))
 }
 
 /// One loaded program set (`[]*Program` of one `loadObjectPrograms`): the `Ebpf` that holds them.
-struct ProgramSet {
-    ebpf: aya::Ebpf,
-    names: Vec<&'static str>,
+/// `names` are the programs of the set still in use (B7K K5 takes one out when it is replaced).
+pub(crate) struct ProgramSet {
+    pub(crate) ebpf: aya::Ebpf,
+    pub(crate) names: Vec<&'static str>,
+}
+
+/// A2/A5/A7: one `loadObjectPrograms` over `object` with `plan` (its programs the selections, in
+/// order) and every map of `maps` as replacement through pins in `pin_dir`; nothing of a failed
+/// load is kept. Shared by the attempt's program loads and the later loads of B7K.
+pub(crate) fn load_program_set(
+    object: &[u8],
+    plan: &Plan,
+    maps: &BTreeMap<String, OwnedFd>,
+    pin_dir: &std::path::Path,
+    sections: &[(&str, &'static str)],
+) -> Result<ProgramSet, TcError> {
+    let mut held = Vec::with_capacity(maps.len());
+    for (name, fd) in maps {
+        let data = MapData::from_fd(dup(fd.as_fd(), name)?)
+            .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
+        let map = Map::from_map_data(data)
+            .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
+        held.push((name.clone(), map));
+    }
+    let replacements: Vec<Replacement<'_>> =
+        held.iter().map(|(n, m)| Replacement { object_map: n.as_str(), map: m }).collect();
+    let mut ebpf = core_ebpf_loader::load(object, plan, &replacements, pin_dir)
+        .map_err(|e| load_error(&e, "load eBPF programs"))?;
+    let mut names = Vec::with_capacity(sections.len());
+    for (section, kernel_name) in sections {
+        let loaded = match ebpf.program_mut(kernel_name) {
+            Some(Program::SchedClassifier(c)) => c.load(),
+            Some(Program::SkLookup(s)) => s.load(),
+            Some(_) => {
+                return Err(TcError::invalid(format!("eBPF program section has unknown type: {section}")));
+            }
+            None => return Err(TcError::invalid(format!("loaded eBPF collection is missing program {kernel_name}"))),
+        };
+        // A7: on failure `ebpf` (with what it already loaded) is dropped, nothing is kept
+        loaded.map_err(|e| ebpf_operation_error("load eBPF programs", &kernel_error(&e)))?;
+        names.push(*kernel_name);
+    }
+    Ok(ProgramSet { ebpf, names })
 }
 
 /// One attempt's maps by C name (`map[string]*CiliumEBPF.Map`) and, once loaded, its programs.
@@ -252,6 +292,9 @@ pub struct AyaTcMaps {
     /// The C names whose fd is the caller's map (A6).
     external: Vec<&'static str>,
     programs: Vec<ProgramSet>,
+    /// B7K: what a later load over these maps needs (`None`: the loader had no
+    /// [`crate::aya_later::AyaLaterLoads`], the later loads keep the NL4 / LP2 defaults).
+    later: Option<std::sync::Arc<crate::aya_later::LaterContext>>,
 }
 
 impl AyaTcMaps {
@@ -286,9 +329,22 @@ impl AyaTcMaps {
         )
     }
 
-    /// A loaded program by kernel name (the attach step's).
+    /// A loaded program by kernel name (the attach step's); a program replaced by a later load
+    /// (B7K K5) is no longer its set's.
     pub fn program(&self, kernel_name: &str) -> Option<&Program> {
-        self.programs.iter().find_map(|p| p.ebpf.program(kernel_name))
+        self.programs.iter().rev().filter(|p| p.names.contains(&kernel_name)).find_map(|p| p.ebpf.program(kernel_name))
+    }
+
+    pub(crate) fn maps_by_name(&self) -> &BTreeMap<String, OwnedFd> {
+        &self.maps
+    }
+
+    pub(crate) fn program_sets_mut(&mut self) -> &mut Vec<ProgramSet> {
+        &mut self.programs
+    }
+
+    pub(crate) fn later(&self) -> Option<&std::sync::Arc<crate::aya_later::LaterContext>> {
+        self.later.as_ref()
     }
 
     /// A6: close the attempt's own maps and programs; the external ones are left to their owner
@@ -343,7 +399,7 @@ impl AyaTcMaps {
 /// `tcRuntime` over [`AyaTcMaps`] (tc.go:183-200): `close` drops the programs and the attempt's
 /// maps; the external map / storage stay their owner's whatever the flags say, since the backend
 /// only ever held another fd of them.
-pub struct AyaTcObjects(Option<AyaTcMaps>);
+pub struct AyaTcObjects(pub(crate) Option<AyaTcMaps>);
 
 impl TcObjects for AyaTcObjects {
     fn close(&mut self, _external_self_map: bool, _external_self_storage: bool) -> Result<(), TcError> {
@@ -356,6 +412,25 @@ impl TcObjects for AyaTcObjects {
         use std::os::fd::AsRawFd;
         let p = self.0.as_ref()?.program(kernel_name)?;
         p.fd().ok().map(|fd| fd.as_fd().as_raw_fd())
+    }
+    /// B7K K5: tc.go:954-980.
+    fn use_direct_tcp_listeners(&mut self) -> crate::listener::DirectReload {
+        let maps = self.0.as_mut().ok_or_else(TcError::closed)?;
+        crate::aya_later::use_direct_tcp_listeners(maps)
+    }
+    /// B7K K2/K3: tc.go:1385-1401.
+    fn load_private_lookup(&self) -> Result<Box<dyn crate::native_load::PrivateLookupCollection>, TcError> {
+        let maps = self.0.as_ref().ok_or_else(TcError::closed)?;
+        crate::aya_later::load_private_lookup(maps)
+    }
+    /// B7K K4: tc.go:1343-1348.
+    fn load_native_programs(
+        &self,
+        storage: bool,
+        selections: &[crate::native_load::NativeProgramSelection],
+    ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
+        let maps = self.0.as_ref().ok_or_else(TcError::closed)?;
+        crate::aya_later::load_native_programs(maps, storage, selections)
     }
 }
 
@@ -376,6 +451,9 @@ pub struct AyaTcLoader<'a> {
     pub pin_dir: PathBuf,
     /// `bpf_redirect_peer` for classifiers (`loadTCIngressPrograms`' probe).
     pub probe_redirect_peer: Box<dyn FnMut() -> bool + 'a>,
+    /// B7K: the later loads over the runtime maps (private lookup, netkit programs, the
+    /// direct-listener reload); `None` keeps their NL4 / LP2 defaults.
+    pub later_loads: Option<crate::aya_later::AyaLaterLoads>,
 }
 
 impl AyaTcLoader<'_> {
@@ -414,7 +492,17 @@ impl TcObjectLoader for AyaTcLoader<'_> {
             // tc.go:515-516, 521-522: the created map is closed, the caller's takes its place
             maps.insert((*name).to_owned(), fd);
         }
-        Ok(AyaTcMaps { maps, external, programs: Vec::new() })
+        let later = self.later_loads.as_ref().map(|loads| {
+            std::sync::Arc::new(crate::aya_later::LaterContext {
+                plain: self.object.into(),
+                storage: self.storage_object.map(Into::into),
+                map_inputs: self.map_inputs,
+                attempt,
+                netns_cookie: self.netns_cookie,
+                loads: loads.clone(),
+            })
+        });
+        Ok(AyaTcMaps { maps, external, programs: Vec::new(), later })
     }
 
     fn load_programs(
@@ -425,38 +513,10 @@ impl TcObjectLoader for AyaTcLoader<'_> {
     ) -> Result<(), TcError> {
         let object = self.object(attempt)?;
         let plan = programs_plan(&self.map_inputs, attempt, self.netns_cookie, programs);
-        let mut held = Vec::with_capacity(maps.maps.len());
-        for (name, fd) in &maps.maps {
-            let data = MapData::from_fd(dup(fd.as_fd(), name)?)
-                .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
-            let map = Map::from_map_data(data)
-                .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {name}: {e}")))?;
-            held.push((name.clone(), map));
-        }
-        let replacements: Vec<Replacement<'_>> =
-            held.iter().map(|(n, m)| Replacement { object_map: n.as_str(), map: m }).collect();
-        let mut ebpf = core_ebpf_loader::load(object, &plan, &replacements, &self.pin_dir)
-            .map_err(|e| load_error(&e, "load eBPF programs"))?;
-        let mut names = Vec::with_capacity(programs.len());
-        for p in programs {
-            let loaded = match ebpf.program_mut(p.kernel_name) {
-                Some(Program::SchedClassifier(c)) => c.load(),
-                Some(Program::SkLookup(s)) => s.load(),
-                Some(_) => {
-                    return Err(TcError::invalid(format!("eBPF program section has unknown type: {}", p.section)));
-                }
-                None => {
-                    return Err(TcError::invalid(format!(
-                        "loaded eBPF collection is missing program {}",
-                        p.kernel_name
-                    )))
-                }
-            };
-            // A7: on failure `ebpf` (with what it already loaded) is dropped, nothing is kept
-            loaded.map_err(|e| ebpf_operation_error("load eBPF programs", &kernel_error(&e)))?;
-            names.push(p.kernel_name);
-        }
-        maps.programs.push(ProgramSet { ebpf, names });
+        let sections: Vec<(&str, &'static str)> =
+            programs.iter().map(|p| (p.section.as_str(), p.kernel_name)).collect();
+        let set = load_program_set(object, &plan, &maps.maps, &self.pin_dir, &sections)?;
+        maps.programs.push(set);
         Ok(())
     }
 
@@ -467,6 +527,17 @@ impl TcObjectLoader for AyaTcLoader<'_> {
     fn close_maps(&mut self, maps: AyaTcMaps) -> Result<(), TcError> {
         maps.close();
         Ok(())
+    }
+}
+
+impl AyaTcMaps {
+    /// B7K tests: maps by C name with a later-load context and no programs.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        maps: BTreeMap<String, OwnedFd>,
+        later: Option<std::sync::Arc<crate::aya_later::LaterContext>>,
+    ) -> Self {
+        Self { maps, external: Vec::new(), programs: Vec::new(), later }
     }
 }
 

@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use core_ebpf_loader::plan::TcMapInputs;
 
+use crate::aya_later::AyaLaterLoads;
 use crate::aya_load::AyaTcLoader;
 use crate::backend::TcBackend;
 use crate::config::prepare_tc;
@@ -43,9 +44,8 @@ pub const TC_OBJECTS_UNAVAILABLE: &str = "TC eBPF objects are not built into thi
 pub struct TcObjectBytes<'a> {
     pub tc: &'a [u8],
     pub tc_storage: Option<&'a [u8]>,
-    /// `BPFGen.LoadPrivateLookup` (tc.go:1385): reserved for the loader's later loads (b1b-b B7,
-    /// `AyaTcLoader::later_loads` = `Some(AyaLaterLoads::new(private_lookup))` once that lands);
-    /// not read yet.
+    /// `BPFGen.LoadPrivateLookup` (tc.go:1385): the loader's later loads read it
+    /// (`AyaTcLoader::later_loads` = `Some(AyaLaterLoads::new(private_lookup))`, B7K K2).
     pub private_lookup: Option<&'a [u8]>,
 }
 
@@ -54,6 +54,12 @@ pub struct TcObjectBytes<'a> {
 /// so a production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
 pub fn built_in_tc_objects() -> Option<TcObjectBytes<'static>> {
     None
+}
+
+/// B7K K1/K2: the production later loads, over the built-in private lookup object (tc.go:1385
+/// `BPFGen.LoadPrivateLookup`) and pin directories under the bpffs root (K6).
+pub fn later_loads(objects: &TcObjectBytes<'_>) -> AyaLaterLoads {
+    AyaLaterLoads::new(objects.private_lookup.map(Arc::from))
 }
 
 /// The `*SelfBypass` calls `PrepareTCWithSelfBypass` makes.
@@ -216,6 +222,7 @@ pub fn prepare_tc_backend(
             self_bypass_storage: self_storage.map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }),
             pin_dir: PathBuf::from(pin_dir),
             probe_redirect_peer: Box::new(|| (env.probe_redirect_peer)()),
+            later_loads: Some(later_loads(&objects)),
         };
         load_tc_resources(&inputs, &mut loader, |_, _| {})
     })?;

@@ -178,3 +178,14 @@ fn w2_prepare_tc_backend_over_the_kernel() {
     assert!(made.borrow().iter().all(|p| !p.exists()));
     backend.close().unwrap();
 }
+
+/// B7K K1/K2 (tc.go:1385-1401 `LoadPrivateLookup`): the prepare hands the loader the built-in
+/// private lookup object and the bpffs root for the later loads' pin directories.
+#[test]
+fn k2_later_loads_carry_the_private_lookup_object() {
+    let with = later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: Some(b"lkup") });
+    assert_eq!(with.private_lookup_object.as_deref(), Some(&b"lkup"[..]));
+    assert_eq!(with.pin_root, Path::new(crate::pin_dir::BPFFS_ROOT));
+    let without = later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: None });
+    assert!(without.private_lookup_object.is_none());
+}
