@@ -543,15 +543,20 @@ sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs
 | 每个 attachment 的 `attachment` 选择（`attachment.selection`：TCX 先试被拒 → clsact `Verify("clsact","attach")`，tc_dataplane.go:491-493、566-630） | 未报：本移植不做 TCX（规则「TCX 不做」），每个 attachment 都走 clsact，不记录选择过程 | 不移植（TCX 不做）；若以后需要，按 clsact 已验证固定写 `requested=auto, selected=clsact, stage=attach` 并加用例对照 Go 无 TCX 内核的输出 |
 | 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 未报：交付链路的 redirect 选择尚未从 `ProdDelivery` 暴露给诊断 | 待 B2d（StartTcDataPlane/EnableTcBackend）把交付链路的选择接到诊断时补，同时加对照 Go 的用例 |
 
-## core-ebpf：B7 原生 netkit 加载与 direct-listener reload 未完成部分（wip/feat/b1b-b6）
+## core-ebpf：B7 原生 netkit 加载与 direct-listener reload（wip/feat/b1b-b6 决策 + wip/feat/b1b-b7k 内核侧）
 
 已移植（`tc/src/native_load.rs` NL1–NL4，`TcBackend::{load_private_lookup, load_netkit_delivery_programs}`）：
 sing-ebpf 57b271b `internal/core/tc.go` LoadPrivateLookup（1376-1411）的 requireUsable / `stale private delivery entry`
 检查、gate 写 key 0=`[ifindex, generation]` 后 Freeze、失败关闭 collection；LoadNetkitDeliveryPrograms（1325-1349）的
-requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 section / 内核名 / attach 类型与顺序。以下仍未移植，暂无用例：
+requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 section / 内核名 / attach 类型与顺序。
+
+内核侧已移植（`tc/src/aya_later.rs` K1–K6，清单 docs/next-gaps/06-b7k-behaviour-list.md）：`AyaTcObjects` 的
+`load_private_lookup`（tc.go:1385-1401，map 替换 + gate Freeze）、`load_native_programs`（tc.go:1343-1348）、
+`use_direct_tcp_listeners`（tc.go:954-980，`classifier/isolated_delivery_legacy` 替换 `sb_tc_deliver`）。特权用例
+`aya_later::tests::{k2_k3_private_lookup_over_the_runtime_maps, k4_netkit_programs_load_over_the_runtime_maps,
+k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。仍未完成：
 
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
-| `LoadPrivateLookup` 的内核侧：`BPFGen.LoadPrivateLookup()`，map 改名 `sb_private_ctl/sb_private_sock/sb_private_gate`、程序 `sb_private_lkup`，`private_control_map`/`private_listeners` 换成 runtime 的 `tc_control`/`tc_listener_sockets`（tc.go:1385-1401），gate `Freeze`（BPF_MAP_FREEZE） | `AyaTcObjects` 用 `TcObjects::load_private_lookup` 默认实现，返回 `native netkit delivery is not available in this port`（NL4）；loader 侧 `plan::private_lookup` + `PRIVATE_LOOKUP_REPLACEMENTS` 已有（`loader/tests/privileged.rs::private_lookup_reuses_tc_control`） | 待 B2d（StartTcDataPlane/EnableTcBackend）确定生产对象字节来源后，在 `AyaTcObjects` 实现（需 private_lookup 对象字节、bpffs pin 目录、MapData 冻结），特权用例在 CI `core-ebpf-privileged-tc` 跑 |
-| `LoadNetkitDeliveryPrograms` 的内核侧：`loadObjectPrograms(load, b.runtime.maps, …)`，程序带 `AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`（tc.go:1343-1348） | 同上，`TcObjects::load_native_programs` 默认返回同一错误；B6 决定已确认此错误走 netkit_hook_unavailable → TCX/clsact 回退，候选不失败 | 同上；aya 0.16 的 `SchedClassifier::load` 不带 expected attach type，内核 netkit/tcx link 对 SCHED_CLS 是否要求 expected attach type 需特权 CI 核实（推断不要求） |
-| `RegisterTCPListener` 遇 SOCKMAP 拒 TCP listener（EOPNOTSUPP）且程序未暴露、后端未启用时的 direct-listener reload：`useDirectTCPListenersLocked` 以 `classifier/isolated_delivery_legacy` 重载 `tcProgramDeliveryIngress`，TCP 改按端口直连（tc.go:824-833、954-980） | `TcObjects::use_direct_tcp_listeners` 默认返回 `direct TC listener program reload is not available in this port`，注册返回 `register TC eBPF TCP listener: operation not supported` 与之 join 的错误（`listener_prod` LP2）——即 Go reload 失败时的结果 | 与上两项同批在 `AyaTcObjects` 实现（重载单个程序并替换 programs 中的 delivery 程序），加特权用例 |
+| 生产路径给 `AyaTcLoader.later_loads`（private_lookup 对象字节、bpffs 根） | `later_loads: None` 时三种后续加载仍返回 NL4 / LP2 的过渡错误（`k1_without_later_loads_keeps_the_interim_errors`）；生产尚无 `AyaTcLoader` 构造点 | B2d 接线（StartTcDataPlane / loadTCResources，b1b-a）构造 `AyaLaterLoads::new(Some(private_lookup 对象))` |
+| netkit 程序的 expected attach type（`AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`，tc.go:1343-1348） | aya 0.16 `SchedClassifier::load` 不带；推断内核对 SCHED_CLS 不校验（aya_later V1） | 由 B6 delivery hooks 的特权 netkit attach 用例在支持 netkit 的内核上核实 |
