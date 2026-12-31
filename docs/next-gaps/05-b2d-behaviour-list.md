@@ -1,0 +1,19 @@
+# B2d 行为清单（StartTcDataPlane / EnableTcBackend 接线）
+
+基线：reF1nd/sing-box e04d310 `protocol/ebpf/`、reF1nd/sing-ebpf 57b271b。每条落地时一单测并注上游 文件:行号。
+状态：`done` = 已在 wip/feat/b1b-b2d 实现并有单测；`todo` = 未做。
+
+| # | 行为 | 上游 | 状态 |
+|---|---|---|---|
+| D1 | `policyBackends(shared)` 每次调用按当前运行的后端求值：local → TC（`localSocketAssignEnabled && tcBackend != nil`，写 `UpdateLocalDestinationDecisions`）、cgroup；shared → TC（`UpdateSharedDestinationDecisions`）、packet_rewrite；后端重建后下一次规则集写入新后端 | inbound_policy.go:49-69 | done（`RuleSetHost::backends` 提供者 + `rebuilt_backend_receives_the_next_write`） |
+| D2 | `startTCDataPlane` 的 `TCConfig`：ListenerPort=已选端口、EnableLocal/Shared、EnableIPv4=true、EnableLocalIPv6=local&&localIPv6、EnableSharedIPv6=shared&&sharedIPv6、TCP/UDP、Policy、BypassMarks、FilterNetns、SelfBypass、TrackProcess=有进程跟踪器、ICMPEchoReply、NetworkGeneration；Android 用 `CompactTCAssignmentCapacity` | lifecycle_start.go:289-310 | todo |
+| D3 | local 与 shared 都关时不 PrepareTC，返回 (nil, nil, nil) | lifecycle_start.go:311-315, 336-338 | todo |
+| D4 | PrepareTC 失败且有进程跟踪器：关跟踪器（关失败 → `E.Errors(err, E.Cause(closeErr, "cleanup eBPF process tracker"))` 返回），否则 TrackProcess=false 重试；重试成功 Debug `eBPF cgroup process tracking unavailable; using userspace process search: <err>` | lifecycle_start.go:316-332 | todo |
+| D5 | `registerTCListeners` 失败：`setTCDataPlane(newUnstartedTCRuntime(backend))`，返回 `E.Errors(err, closeTCDataPlane())` | lifecycle_start.go:339-342 | todo（依赖 StartTcListeners 接线，listener 归 b1b-a） |
+| D6 | `newTCRuntime(backend, {Namespace, IPv6Enabled, LocalInterface, SharedInterfaces, HostAddresses, SharedSourceMACPolicy = include/exclude MAC 非空, Priority})`；无论成败先 `setTCDataPlane`，失败返回错误；成功后 `warnIfLocalFakeIPICMPIPv6Unroutable` | lifecycle_start.go:343-360 | todo（ProdTcDataPlane 归 b1b-a） |
+| D7 | `EnableTcBackend`：backend 非空时 `backend.Enable()`，错误原样返回；顺序在 cgroup Attach 之后、janitor 之前 | lifecycle_start.go:137-141 | todo |
+| D8 | janitor：`backend != nil && !sharedRewriteEnabled` 才起；已起或无后端不重复起；Watchdog ticker + maintenance job + wake（冷却期内不消费 wake）；`sweepTCAssignmentMaintenance` 每次取当前 `tcBackend()`，nil/已关 → 完成；maxIdle 按压力取 normal/pressure；`SweepFlows(maxIdle, budget)` | lifecycle_start.go:142-144；tc_maintenance.go:64-140 | todo（ext `start_tc_assignment_janitor` 已有，缺生产 `TcFlowSweeper` = 当前后端的 `sweep_flows`） |
+| D9 | withTCNetnsFilter：FilterNetns 时 cookie 取当前 netns 的 `SO_NETNS_COOKIE`，装入 loader plan 的 `tc_netns_cookie`（加载侧已移植：aya_load A2 / tc_netns.go:43-90） | sing-ebpf internal/core/tc_netns.go:43-90 | todo（只差启动时取 cookie 并填 `TcConfig::netns_cookie`） |
+| D10 | pin_dir：cilium 不 pin；aya 0.16 无 fd 替换，`core_ebpf_loader::load` 借 bpffs 临时 pin。生产须用进程私有临时目录、加载后立即 unpin 并删目录，失败路径同样清理；无 bpffs 时的回退待定（决定 + NetProxy 依据待写） | aya_load.rs 模块头 D1；loader.go:419-438 | todo |
+| D11 | `ReclaimPreviousTcDataPlane` = `closeTCDataPlane`：关上一次的 runtime/backend | lifecycle_resources.go | todo |
+| D12 | 诊断：shared attachment 的 `shared_redirect` 选择（MIGRATION.md 登记的缺口）在接线后补并加对照用例 | tc_dataplane.go:391-397 | todo |

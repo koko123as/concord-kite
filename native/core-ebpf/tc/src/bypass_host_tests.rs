@@ -140,3 +140,54 @@ fn loop_retry_runs_under_the_interfaces_lock() {
     assert!(!f.sets.lock().0.local.needs_retry);
     f.sets.stop();
 }
+
+/// A backend handle that records which backend instance received each apply.
+struct Instance {
+    id: u32,
+    writes: Arc<Mutex<Vec<u32>>>,
+}
+
+impl PolicyBackend for Instance {
+    fn name(&self) -> &str {
+        "TC"
+    }
+    fn apply(&mut self, _policy: &[CidrDecision]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(self.id);
+        Ok(())
+    }
+}
+
+// B2d: inbound_policy.go:49-69 `policyBackends` reads `i.tcBackend()` on every call — after the TC
+// backend is rebuilt, the next rule-set write goes to the new backend, never the old one.
+#[test]
+fn rebuilt_backend_receives_the_next_write() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let current = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let reads = AtomicUsize::new(0);
+    let extract = Box::new(move |_: &str| {
+        let i = reads.fetch_add(1, Ordering::SeqCst) as u8;
+        vec![Prefix::new(std::net::IpAddr::from([10, i, 0, 0]), 16).unwrap()]
+    });
+    let log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+    let mut host = RuleSetHost::new(extract, log, Arc::new(WarningLimiter::default()), NotifySlot::default());
+    let (w, c) = (writes.clone(), current.clone());
+    host.backends = Some(Box::new(move |shared| {
+        if shared {
+            return Vec::new();
+        }
+        vec![Box::new(Instance { id: c.load(Ordering::SeqCst), writes: w.clone() }) as SharedPolicyBackend]
+    }));
+    let local = ScopeState { rule_sets: vec!["cn".into()], ..Default::default() };
+    let sets = BypassRuleSets::new(BypassRuleSetScopes::new(local, ScopeState::default()), host);
+    sets.start().unwrap();
+    sets.update_rule_set(false);
+    wait_until("the first write", || !writes.lock().unwrap().is_empty());
+    assert!(writes.lock().unwrap().iter().all(|&id| id == 1));
+    // the backend is rebuilt: the inbound now holds backend 2
+    current.store(2, Ordering::SeqCst);
+    let before = writes.lock().unwrap().len();
+    sets.update_rule_set(false);
+    wait_until("a write after the rebuild", || writes.lock().unwrap().len() > before);
+    assert!(writes.lock().unwrap()[before..].iter().all(|&id| id == 2), "{:?}", writes.lock().unwrap());
+    sets.stop();
+}

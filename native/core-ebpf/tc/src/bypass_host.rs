@@ -59,6 +59,11 @@ impl NotifySlot {
 /// A policy backend the rule sets write (`bypassPolicyBackend`, inbound_policy.go:36-42).
 pub type SharedPolicyBackend = Box<dyn PolicyBackend + Send>;
 
+/// `policyBackends(shared)` (inbound_policy.go:49-69) as the inbound evaluates it: on every
+/// lookup, from the backends running at that moment (`i.tcBackend()`, `i.cgroupBackendInstance()`,
+/// `i.sharedRewriteInstance()`), so a rebuilt backend is the one written next.
+pub type BackendProvider = Box<dyn FnMut(bool) -> Vec<SharedPolicyBackend> + Send>;
+
 /// The inbound fields inbound_policy.go uses, for one listener.
 pub struct RuleSetHost {
     /// `ruleSet.ExtractIPSet()` of a rule provider (empty when the provider is gone).
@@ -68,6 +73,9 @@ pub struct RuleSetHost {
     /// ext's `Interfaces` (§42 ③).
     pub local_backends: Vec<SharedPolicyBackend>,
     pub shared_backends: Vec<SharedPolicyBackend>,
+    /// When set, every `policy_backends(shared)` replaces that scope's list with what it returns
+    /// (B2d: the backends are looked up dynamically, :49-69).
+    pub backends: Option<BackendProvider>,
     /// `sharedDestinationPolicy` (:287-292).
     pub shared_destination_policy: Arc<Mutex<Vec<CidrDecision>>>,
     /// `i.logger.Warn`.
@@ -89,6 +97,7 @@ impl RuleSetHost {
             extract,
             local_backends: Vec::new(),
             shared_backends: Vec::new(),
+            backends: None,
             shared_destination_policy: Arc::default(),
             log_warn,
             policy_warnings,
@@ -102,7 +111,11 @@ impl BypassRuleSetHost for RuleSetHost {
         (self.extract)(tag)
     }
     fn policy_backends(&mut self, shared: bool) -> Vec<&mut dyn PolicyBackend> {
+        let current = self.backends.as_mut().map(|provider| provider(shared));
         let list = if shared { &mut self.shared_backends } else { &mut self.local_backends };
+        if let Some(current) = current {
+            *list = current;
+        }
         list.iter_mut().map(|b| &mut **b as &mut dyn PolicyBackend).collect()
     }
     fn publish_shared_destination_policy(&mut self, policy: &[CidrDecision]) {
