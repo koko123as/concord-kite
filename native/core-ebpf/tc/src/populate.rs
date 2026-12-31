@@ -90,7 +90,7 @@ pub fn populate_compiled_policy_maps(
         }
         let Some(m) = maps.cidr(map) else { continue };
         lpm(&format!("{scope} {name}"), prefixes.len()).map_err(|e| TcError::new(TcErrorKind::LpmRefused, e))?;
-        // replaceCIDRPolicyMap(m, nil, prefixes): no current entries, so no capacity pre-delete
+        // replaceCIDRPolicyMap(m, nil, prefixes): no current entries, additions only
         replace_cidr_policy_map_with_capacity(m, &[], prefixes, 0)
             .map_err(|e| cause(e, format!("populate {scope} {name} policy")))?;
     }
