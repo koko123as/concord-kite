@@ -7,10 +7,12 @@
 //! Registered: the `type: ebpf` listener factory ([`factory::EbpfFactory`], sing-box
 //! `include/ebpf.go::registerEBPFInbound`), the socket hook ([`socket_hook::SocketHookAdapter`],
 //! sing-box `route/network_ebpf.go` + `common/dialer/ebpf_self_bypass_linux.go`), `concord tools
-//! ebpf` ([`EbpfTool`], sing-box `cmd/sing-box/cmd_tools_ebpf.go`) and the exit hook
-//! ([`retry_retained_on_exit`], sing-box `box_ebpf_cleanup.go`).
+//! ebpf` ([`EbpfTool`], sing-box `cmd/sing-box/cmd_tools_ebpf.go`), the controller's `GET /ebpf`
+//! ([`diagnostics::EbpfDiagnosticsHook`], sing-box `daemon/started_service_ebpf.go`) and the exit
+//! hook ([`retry_retained_on_exit`], sing-box `box_ebpf_cleanup.go`).
 
 pub mod android;
+pub mod diagnostics;
 pub mod executor;
 pub mod factory;
 pub mod interfaces;
@@ -52,6 +54,7 @@ pub fn extensions() -> Extensions {
     Extensions {
         listeners: vec![Arc::new(factory::EbpfFactory)],
         socket_hook: Some(Arc::new(socket_hook::SocketHookAdapter)),
+        diagnostics: vec![Arc::new(diagnostics::EbpfDiagnosticsHook)],
         tools: vec![Arc::new(EbpfTool)],
         on_exit: vec![Box::new(retry_retained_on_exit)],
         ..Extensions::default()
