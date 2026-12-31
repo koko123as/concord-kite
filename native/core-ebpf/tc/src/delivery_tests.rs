@@ -97,6 +97,7 @@ impl FakeKernel {
                     unicast: true,
                     onlink: true,
                     mtu,
+                    extra: Default::default(),
                 }],
             );
         }
@@ -1136,7 +1137,17 @@ fn d20_host_link_clean() {
 }
 
 fn route(family: Family, dst: Option<(IpAddr, u8)>) -> DeliveryRoute {
-    DeliveryRoute { family, link_index: 10, dst, gateway: None, table: 254, unicast: true, onlink: false, mtu: 0 }
+    DeliveryRoute {
+        family,
+        link_index: 10,
+        dst,
+        gateway: None,
+        table: 254,
+        unicast: true,
+        onlink: false,
+        mtu: 0,
+        extra: Default::default(),
+    }
 }
 
 /// tc_delivery_host.go:80-151

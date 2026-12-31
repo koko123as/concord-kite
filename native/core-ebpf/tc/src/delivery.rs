@@ -140,6 +140,30 @@ pub struct DeliveryRoute {
     pub unicast: bool,
     pub onlink: bool,
     pub mtu: i32,
+    /// The rest of what `RouteListFiltered` reads back and `RouteDel` / `RouteReplace` send
+    /// (route_linux.go:727-1000, 1117-1160).
+    pub extra: RouteExtra,
+}
+
+/// `netlink.Route` fields beyond those the delivery code compares: kept so a listed route is
+/// deleted with what was listed (tc_delivery_host.go:115-126 `RouteDel(&route)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteExtra {
+    /// `Protocol` (rtm_protocol)
+    pub protocol: u8,
+    /// `Scope` (rtm_scope)
+    pub scope: u8,
+    /// `Type` as read (`unicast` is `Type == RTN_UNICAST`); 0 when the route was built here
+    pub route_type: u8,
+    pub tos: u8,
+    /// `Flags` other than RTNH_F_ONLINK (`onlink`)
+    pub flags: u32,
+    /// `Priority` (RTA_PRIORITY)
+    pub priority: u32,
+    /// `Realm` (RTA_FLOW)
+    pub realm: u32,
+    /// `Src` (RTA_PREFSRC, rtm_src_len)
+    pub src: Option<(IpAddr, u8)>,
 }
 
 /// The kernel side of the delivery link. Errors carry their errno where Go branches on it.
@@ -171,7 +195,13 @@ pub trait DeliveryKernel {
     fn leave_namespace(&mut self);
     fn read_file(&mut self, path: &str) -> Result<String, KernelError>;
     fn write_file(&mut self, path: &str, value: &str) -> Result<(), KernelError>;
+    /// `netlink.AddrList(link, family)` (the namespace peer's addresses)
     fn addr_list(&mut self, index: i32, family: Family) -> Result<Vec<LinkAddress>, KernelError>;
+    /// `core.InterfaceAddresses(family, index)` (the host end's addresses, tc_delivery_host.go:132):
+    /// the local address with the message's prefix length.
+    fn interface_addresses(&mut self, index: i32, family: Family) -> Result<Vec<LinkAddress>, KernelError> {
+        self.addr_list(index, family)
+    }
     fn addr_add(&mut self, index: i32, address: LinkAddress) -> Result<(), KernelError>;
     fn addr_del(&mut self, index: i32, address: LinkAddress) -> Result<(), KernelError>;
     fn neigh_list(&mut self, index: i32, family: Family) -> Result<Vec<Neighbor>, KernelError>;
@@ -378,17 +408,17 @@ const NLA_F_NESTED: u16 = 0x8000;
 const IFINFOMSG_LEN: usize = 16;
 
 /// `nl.RtAttr` with children: data first, then the children, each 4-aligned.
-struct Attr {
-    kind: u16,
-    data: Vec<u8>,
-    children: Vec<Attr>,
+pub(crate) struct Attr {
+    pub(crate) kind: u16,
+    pub(crate) data: Vec<u8>,
+    pub(crate) children: Vec<Attr>,
 }
 
 impl Attr {
-    fn leaf(kind: u16, data: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn leaf(kind: u16, data: impl Into<Vec<u8>>) -> Self {
         Attr { kind, data: data.into(), children: Vec::new() }
     }
-    fn serialize(&self, out: &mut Vec<u8>) {
+    pub(crate) fn serialize(&self, out: &mut Vec<u8>) {
         let start = out.len();
         out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&self.data);
@@ -681,7 +711,7 @@ fn each_host_link_state<K: DeliveryKernel>(
 ) -> Vec<Option<TcError>> {
     let mut errs = Vec::new();
     for family in [Family::V4, Family::V6] {
-        match kernel.addr_list(index, family) {
+        match kernel.interface_addresses(index, family) {
             Err(e) => {
                 errs.push(Some(kerr(e).cause("list addresses of TC eBPF redirect link")));
                 continue;
@@ -806,6 +836,8 @@ impl<H> TcDeliveryLink<H> {
                 unicast: true,
                 onlink: true,
                 mtu: self.reply_mtu,
+                // iso:327-329: Scope SCOPE_UNIVERSE (0), Protocol RTPROT_STATIC
+                extra: RouteExtra { protocol: libc::RTPROT_STATIC, ..Default::default() },
             };
             let routes = kernel.route_list_main(family).map_err(kerr)?;
             if !routes.iter().any(|r| {
