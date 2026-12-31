@@ -888,3 +888,36 @@ fn ur22_snapshot_reads_the_running_scheduler() {
     assert_eq!((r.cgroup_sweeps, r.cgroup_partial_sweeps, r.cgroup_sweep_failures), (4, 5, 6));
     assert_eq!((r.last_error.as_str(), r.cgroup_queue_overflows), ("kept", 0), "the overflow is the listener's own");
 }
+
+/// UR23 — sing-box diagnostics_snapshot.go:364-374
+#[test]
+fn ur23_cgroup_admission_stats() {
+    let mut nat = crate::runtime_diagnostics::EbpfUdpNatDiagnostics { write_packets: 5, ..Default::default() };
+    let read = std::sync::Mutex::new(Vec::new());
+    let err = apply_cgroup_admission_stats(&mut nat, |i| {
+        read.lock().unwrap().push(i);
+        Ok(u64::from(i) * 10)
+    });
+    assert_eq!(err, None);
+    assert_eq!(read.into_inner().unwrap(), [1, 2, 3, 4, 5, 6, 7], "stat 0 (release drops) is not read here");
+    assert_eq!(
+        (
+            nat.redirect_admission_failures,
+            nat.udp_token_admission_failures,
+            nat.udp_token_reverse_failures,
+            nat.udp_peer_admission_failures,
+            nat.tcp_peer_admission_failures,
+            nat.udp_recovery_admission_failures,
+            nat.write_packets
+        ),
+        (30, 30, 40, 50, 60, 70, 5)
+    );
+    // failed reads count 0 and are joined
+    let mut nat = crate::runtime_diagnostics::EbpfUdpNatDiagnostics::default();
+    let err = apply_cgroup_admission_stats(&mut nat, |i| if i == 2 || i == 7 { Err(format!("e{i}")) } else { Ok(1) });
+    assert_eq!(err.as_deref(), Some("e2\ne7"));
+    assert_eq!(
+        (nat.redirect_admission_failures, nat.udp_recovery_admission_failures, nat.udp_peer_admission_failures),
+        (1, 0, 1)
+    );
+}

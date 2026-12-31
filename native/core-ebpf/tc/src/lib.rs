@@ -61,6 +61,7 @@ pub mod cgroup_prepare_prod;
 pub mod cgroup_program;
 pub mod cgroup_runtime_prod;
 pub mod cgroup_socket;
+pub mod cgroup_udp_prod;
 pub mod config;
 pub mod control;
 pub mod dataplane_attach;

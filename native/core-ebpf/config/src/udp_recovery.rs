@@ -46,6 +46,7 @@
 //! | UR20 | a worker thread that cannot be spawned fails the start with `start eBPF UDP recovery scheduler: <err>` and leaves a stopped scheduler (推断: a goroutine cannot fail) | udp_recovery.go:327 |
 //! | UR21 | a destroy reader thread that cannot be spawned closes the reader and keeps the scan with the reason `start UDP destroy reader: <err>` (推断) | udp_destroy.go:37-40, :55 |
 //! | UR22 | `GET /ebpf` from the running scheduler: every reclaim field under its adapter name (duplicates, losses, overflows and reader failures renamed), the ring-buffer drops with their known flag, deadline overflows, reader failures and the three sweep counters | sing-box diagnostics_snapshot.go:336-363 |
+//! | UR23 | `GET /ebpf` with a cgroup backend: the six admission-failure fields of `udp.nat` from the backend's per-CPU stats (TCP + UDP redirect summed); a stat that cannot be read counts 0 and its error joins the sample error | sing-box diagnostics_snapshot.go:364-374 |
 //!
 //! Divergences (推断):
 //! - The Go select picks a random ready case; here the ready inputs are taken in a fixed order
@@ -1365,3 +1366,29 @@ pub fn cgroup_recovery_hooks(
 #[cfg(test)]
 #[path = "udp_recovery_tests.rs"]
 mod tests;
+
+/// UR23: diagnostics_snapshot.go:364-374, the cgroup admission counters in `udp.nat` read with
+/// `backend.UDPReleaseStat(stat)` (`read`, by the stat index of `CgroupUDPStat`: 1 TCP redirect,
+/// 2 UDP redirect, 3 UDP token, 4 UDP token reverse, 5 UDP peer, 6 TCP peer, 7 UDP recovery). A
+/// failed read counts 0; the failures are joined (`errors.Join`, one per line) into the sample
+/// error the caller hands to `recordCounterSample` (:375).
+pub fn apply_cgroup_admission_stats(
+    nat: &mut crate::runtime_diagnostics::EbpfUdpNatDiagnostics,
+    mut read: impl FnMut(u32) -> Result<u64, String>,
+) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    let mut stat = |index: u32| match read(index) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(e);
+            0
+        }
+    };
+    nat.redirect_admission_failures = stat(1).wrapping_add(stat(2));
+    nat.udp_token_admission_failures = stat(3);
+    nat.udp_token_reverse_failures = stat(4);
+    nat.udp_peer_admission_failures = stat(5);
+    nat.tcp_peer_admission_failures = stat(6);
+    nat.udp_recovery_admission_failures = stat(7);
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
