@@ -574,6 +574,9 @@ k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。
 |---|---|---|
 | 生产路径给 `AyaTcLoader.later_loads`（private_lookup 对象字节、bpffs 根） | `later_loads: None` 时三种后续加载仍返回 NL4 / LP2 的过渡错误（`k1_without_later_loads_keeps_the_interim_errors`）；生产尚无 `AyaTcLoader` 构造点 | B2d 接线（StartTcDataPlane / loadTCResources，b1b-a）构造 `AyaLaterLoads::new(Some(private_lookup 对象))` |
 | netkit 程序的 expected attach type（`AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`，tc.go:1343-1348） | aya 0.16 `SchedClassifier::load` 不带；推断内核对 SCHED_CLS 不校验（aya_later V1） | 由 B6 delivery hooks 的特权 netkit attach 用例在支持 netkit 的内核上核实 |
+| private lookup 加载的非 errno 类错误文本（cilium `NewCollectionWithOptions` 链，如 `program sb_private_lkup: load program: …`，tc.go:1385-1401；aya_later V2，review §115.3） | errno 类只给裸 errno 文本（比 Go 少前缀），其余为 aya 措辞；调用方（B6 决定）把任何错误都当作 netkit 不可用而回退，不解析文本（推断可接受） | 不复刻 cilium 文本；`k2_private_lookup_object_and_replacements`、`k3_gate_value_and_freeze_error_text` 固定本移植自己的文本（K2 缺 map `eBPF object is missing map <name>`、K3 `update: <e>` / `can't freeze map: <errno>`） |
+| cilium `Map.Freeze` 在无 map 可变性修饰的内核（< 5.2）报特性缺失（map.go:1604-1616；aya_later V3） | 保留 `can't freeze map: <errno>` 的 errno 文本，不报特性缺失；Android 5.4+ 内核恒有 BPF_MAP_FREEZE，生产不出现（推断） | 不复刻；`k3_gate_value_and_freeze_error_text`、特权 `k2_k3_private_lookup_over_the_runtime_maps` 固定 errno 文本 |
+| runtime 未加载 `sb_tc_deliver` 时 `useDirectTCPListenersLocked` 仍解析对象（无 selection 的加载，tc.go:954-980；aya_later V4） | 不解析对象，直接 `Ok` 且不替换；两边对合法对象都不替换、返回 nil。唯一可观察差异：storage attempt 下 plain 对象缺 storage 专有 map 时 Go 报 `eBPF object is missing map …`（loader.go:428-432）而这里 `Ok`，该情形需注册 TCP listener 却无 delivery 程序，生产路径不出现（推断可接受） | 不复刻；`k5_direct_reload_selection_and_nothing_loaded` 固定「无 delivery 即 Ok、不替换」 |
 
 ## core-ebpf：B2d 替换 pin 目录需要 bpffs（移植限制，wip/feat/b1b-b2d，review §113②）
 
