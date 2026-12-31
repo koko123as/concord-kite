@@ -3345,3 +3345,26 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 同 §176 的文字问题：`detach_programs` 多错误 `join(" | ")` 缺括号/不去重（Go `E.Errors`），并入 §176 给编码 2 的需修一起改用 `join_errors`（确认）。
 - D3 `start_cgroup_data_plane`：监听器→prepare→publish+注册→`initialize_cgroup_host_addresses`→`LoadPrograms(selectedPort)`，与 lifecycle_start.go:272-290 同序（Go 这里也不调 Attach）（确认）；cgroup 后端 hook 注册在 cgroup 监听器 hook 之前、二者都在 TC hook 前，满足定案③并有 d3_* 单测断言顺序（确认读码）。定案④（释放读取器 join）尚未涉及。
 - **d72f064 逻辑通过（文字随 §176 修）、f1dc222 通过**。CI：wip/ci/r20-cgroup-backend-2 run 52991543156（@f1dc222，读时在跑）。
+
+## §181 第二十轮：审 B5 §175 修 @080c791+1327694；B6 B3 P5–P7 @f68c4e5、@23beedd；B6 合并残留修 @bb8be96（机动-r20 第 3 段，约 00:00 CST）
+
+### 080c791 + 1327694（B5）
+- RS/RN 的 `addresses`/`routes` 改走 `delivery_netlink::netlink_dump`（对 core/netlink_dump.go:57-87 `netlinkDump`：NLM_F_DUMP_INTR 重试、五次仍中断则报错），删掉自带的 `dump()`/`NLM_F_DUMP`、`RTM_NEWADDR`；`core_dump` 返回 `KernelError` 以便按 errno 判 ENOENT（确认读码）。
+- `routes` 在给定 table 时把 ENOENT 当作空：对 netlink_dump.go:236（dumpRoutes，表随首条路由创建）与 :412（listRoutesWithHandle，ENOENT/ENODEV 皆为空）。差异（非阻塞，推断）：Rust 请求头只带 family、table/protocol 在用户态过滤（与 routing_netlink 同法），内核不会因表不存在回 ENOENT，此分支实际不可达但无害；Go 的 ListRoutes 走 vishvananda handle，中断时不重试直接报错——Rust 重试后再报错，更保守、结论一致。
+- 新单测 `ir8_interrupted_inventory_removes_nothing`：路由清单或地址清单中断 → reconcile 报错、不删不遗忘、仍持有（对 redirect_route_interface.go:77-80、:90-92）（确认）。
+- **§175 已修**（原定级已降为接线前必修，此次一并落实）。**080c791、1327694 通过**。CI：wip/ci/r20-b5-routeset-1 run 52991849887（@1327694，全量，含 00b3028/9d3c1d1；读时 concordd/panel 绿，其余在跑）。
+
+### f68c4e5（B6 P5–P6）
+| # | 对照（sing-ebpf 57b271b runtime/api.go） | 结论 |
+|---|---|---|
+| P5 | :304-309 `NewSharedPacketRewriteRuntime` 优先级 0 → `DefaultTCPriority`（=1，dataplane_prod.rs:78 与 config 同值） | 一致（确认） |
+| P6 | :273-281 状态四字段；:343-357 `BackendClosed = closed \|\| backendClosed`；:332-339 `IsClosed`；:311-318 `Backend` | 一致（确认）；Go nil 接收者分支（返回 Closed+BackendClosed）在 Rust 无对应，不需要 |
+- 命名 `runtime_state` 与 `SharedDataPlaneOps::state` 的二元组区分，合理（确认）。**f68c4e5 通过**。
+
+### 23beedd（B6 P7）
+- `SharedPacketRewriteHookFns`：四个钩子皆 `Option`，对 api.go:289-294 的 nil func；PrepareBackend 缺失 → `None`（缺工厂，由 plane 报错），其余缺失跳过（对 shared_rewrite_dataplane.go:129-182、:269-275）（确认读码）。
+- 接线注意（非阻塞，推断）：Go 注释保证 Purge/Ready/Warn 在释放运行时锁后调用、可回调运行时；Rust 版由持有 `&mut` 的调用方驱动，钩子内不能回调同一 runtime——接线（ext）时钩子只发消息/置标志，由所有者在调用返回后处理，否则会借用冲突或死锁。
+- **23beedd 通过**。
+
+### bb8be96（B6）
+- 删去 4091ab7 合并在 `counting_shared_failures` 后留下的多余 `}`（run 52991304563 core-ebpf-ext 失败原因，与编码 1 说法一致，推断未读日志全文）。**通过**；B6 以 run 52992096109（wip/ci/r20-b6-dataplane-2 @299a61f）ext 绿为准。
