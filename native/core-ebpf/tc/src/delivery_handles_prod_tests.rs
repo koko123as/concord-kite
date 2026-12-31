@@ -77,7 +77,8 @@ fn r2_failed_candidates_leave_nothing() {
             assert!(link.is_none());
             let e = r.unwrap_err();
             assert!(e.message.contains("TC eBPF program is unavailable"), "{}", e.message);
-            assert!(e.message.contains("netkit"), "{}", e.message);
+            // whether the netkit candidate is tried first depends on the kernel (review §94):
+            // only the veth candidate's failure is asserted
             assert_eq!(delivery_links(), Vec::<String>::new());
             assert_eq!(n.with(|| Ok(delivery_links())).unwrap(), Vec::<String>::new());
             n.close().unwrap();

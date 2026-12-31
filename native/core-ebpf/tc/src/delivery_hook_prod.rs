@@ -279,8 +279,9 @@ fn sockaddr_ll(ifindex: i32) -> libc::sockaddr_ll {
     // SAFETY: sockaddr_ll is plain data.
     let mut a: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     a.sll_family = libc::AF_PACKET as u16;
-    // unix.SockaddrLinklayer.Protocol goes through htons
-    a.sll_protocol = PEER_PROBE_PROTOCOL.to_be();
+    // x/sys v0.50.0 syscall_linux.go:450-458: SockaddrLinklayer.Protocol is copied as is (no
+    // htons); tc_redirect_peer_probe.go:102 passes `protocol`, already in network byte order
+    a.sll_protocol = PEER_PROBE_PROTOCOL;
     a.sll_ifindex = ifindex;
     a
 }
