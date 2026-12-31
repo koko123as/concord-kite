@@ -185,6 +185,62 @@ fn s6_attachment_diagnostics() {
     p.plane.parts.attachments.clear();
 }
 
+/// S6a / D12: tc_dataplane.go:391-397 — `shared_redirect` per shared attachment only with a
+/// delivery link: the link's own selection (attempts included) on Ethernet, the ordinary
+/// `bpf_redirect` at `interface_classification` on a raw link; never for a local-only one.
+#[test]
+fn s6a_d12_shared_redirect_selection() {
+    use core_ebpf_selfbypass::selection::{BackendSelection, FallbackAttempt};
+    let both = InterfaceRole { local: true, shared: true };
+    let shared = InterfaceRole { local: false, shared: true };
+    let local = InterfaceRole { local: true, shared: false };
+    let attachments = vec![
+        attachment("wlan0", 30, LinkFraming::Ethernet, both, 1),
+        attachment("rmnet0", 12, LinkFraming::Raw, shared, 2),
+        attachment("eth0", 5, LinkFraming::Ethernet, local, 0),
+    ];
+    let peer = BackendSelection {
+        requested: "bpf_redirect_peer".into(),
+        probed: "available".into(),
+        verified: true,
+        selected: "bpf_redirect".into(),
+        stage: "delivery_link".into(),
+        fallback_reason: "peer probe failed".into(),
+        fallback_attempts: vec![FallbackAttempt {
+            candidate: "bpf_redirect_peer".into(),
+            stage: "probe".into(),
+            reason: "unsupported".into(),
+            detail: "EOPNOTSUPP".into(),
+        }],
+    };
+    // no delivery link: no shared_redirect anywhere
+    let d = attachment_diagnostics(&attachments, None);
+    assert!(d.iter().all(|x| !x.selections.contains_key("shared_redirect")));
+    let d = attachment_diagnostics(&attachments, Some(&peer));
+    let by = |n: &str| d.iter().find(|x| x.interface_name == n).unwrap();
+    assert!(!by("eth0").selections.contains_key("shared_redirect"), "local only");
+    let w = &by("wlan0").selections["shared_redirect"];
+    assert_eq!(
+        (w.requested.as_str(), w.probed.as_str(), w.verified, w.selected.as_str(), w.stage.as_str()),
+        ("bpf_redirect_peer", "available", true, "bpf_redirect", "delivery_link")
+    );
+    assert_eq!(w.fallback_reason, "peer probe failed");
+    assert_eq!(w.fallback_attempts.len(), 1);
+    assert_eq!(
+        (w.fallback_attempts[0].candidate.as_str(), w.fallback_attempts[0].detail.as_str()),
+        ("bpf_redirect_peer", "EOPNOTSUPP")
+    );
+    let r = &by("rmnet0").selections["shared_redirect"];
+    assert_eq!(
+        (r.requested.as_str(), r.probed.as_str(), r.verified, r.selected.as_str(), r.stage.as_str()),
+        ("bpf_redirect", "unknown", true, "bpf_redirect", "interface_classification")
+    );
+    assert!(r.fallback_attempts.is_empty() && r.fallback_reason.is_empty());
+    // framing is still there, and the order is by name
+    assert_eq!(d.iter().map(|x| x.interface_name.as_str()).collect::<Vec<_>>(), vec!["eth0", "rmnet0", "wlan0"]);
+    assert!(d.iter().all(|x| x.selections.contains_key("framing")));
+}
+
 /// S7: tc_dataplane.go:1098-1140
 #[test]
 fn s7_close() {

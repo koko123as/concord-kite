@@ -545,7 +545,7 @@ sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 每个 attachment 的 `attachment` 选择（`attachment.selection`：TCX 先试被拒 → clsact `Verify("clsact","attach")`，tc_dataplane.go:491-493、566-630） | 未报：本移植不做 TCX（规则「TCX 不做」），每个 attachment 都走 clsact，不记录选择过程 | 不移植（TCX 不做）；若以后需要，按 clsact 已验证固定写 `requested=auto, selected=clsact, stage=attach` 并加用例对照 Go 无 TCX 内核的输出 |
-| 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 未报：交付链路的 redirect 选择尚未从 `ProdDelivery` 暴露给诊断 | 待 B2d（StartTcDataPlane/EnableTcBackend）把交付链路的选择接到诊断时补，同时加对照 Go 的用例 |
+| 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 已报（D12，fix/r16-d12-shared-redirect）：`attachment_diagnostics` 取 plane 交付链路 hooks 的 `shared_redirect`，规则同 Go | 用例 `dataplane_prod::tests::s6a_d12_shared_redirect_selection`；本行不再是缺口 |
 
 ## concordd：eBPF 入站设置的拒绝文本按 NetProxy（fix/netproxy-r14-validate）
 
