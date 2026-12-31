@@ -92,6 +92,7 @@ pub mod routing;
 pub mod routing_netlink;
 pub mod rtnl_monitor;
 pub mod shared_backend;
+pub mod shared_backend_prod;
 pub mod shared_dataplane;
 pub mod shared_dataplane_prod;
 pub mod shared_flow;

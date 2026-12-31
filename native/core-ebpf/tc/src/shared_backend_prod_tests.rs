@@ -1,0 +1,646 @@
+//! BL1-BL12 of [`super`] (sing-ebpf @57b271b `internal/core/shared_network_backend.go`,
+//! `shared_network_policy_runtime.go`, `bpf_runtime.go`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::rc::Rc;
+
+use core_ebpf_abi::shared_network::flag;
+use core_ebpf_config::policy::{CompiledPortDecision, TcPortKey};
+use core_ebpf_config::ruleset::PrefixMapError;
+use core_ebpf_loader::plan::{MapCategory, MapEviction};
+
+use super::*;
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+fn p(s: &str) -> Prefix {
+    Prefix::must(s)
+}
+
+struct Trie {
+    name: &'static str,
+    log: Log,
+    set: BTreeSet<String>,
+}
+
+impl PrefixSetMap for Trie {
+    fn capacity(&self) -> u32 {
+        0
+    }
+    fn insert(&mut self, prefix: &Prefix, _no_exist: bool) -> Result<(), PrefixMapError> {
+        self.log.borrow_mut().push(format!("{} +{prefix}", self.name));
+        self.set.insert(prefix.to_string());
+        Ok(())
+    }
+    fn delete(&mut self, prefix: &Prefix) -> Result<(), PrefixMapError> {
+        self.log.borrow_mut().push(format!("{} -{prefix}", self.name));
+        Ok(())
+    }
+}
+
+fn trie(name: &'static str, log: &Log) -> Trie {
+    Trie { name, log: log.clone(), set: BTreeSet::new() }
+}
+
+struct Targets {
+    log: Log,
+    tries: Vec<(TcCidrMap, Trie)>,
+}
+
+impl PolicyPopulateMaps for Targets {
+    fn uid(&mut self, _: &[core_ebpf_config::policy::UidLpmKey]) -> Option<Result<(), String>> {
+        None
+    }
+    fn ports(&mut self, map: TcPortMap, entries: &[CompiledPortDecision]) -> Option<Result<(), String>> {
+        if map != TcPortMap::Shared {
+            return None;
+        }
+        self.log.borrow_mut().push(format!("port {}", entries.len()));
+        Some(Ok(()))
+    }
+    fn cidr(&mut self, map: TcCidrMap) -> Option<&mut dyn PrefixSetMap> {
+        self.tries.iter_mut().find(|(m, _)| *m == map).map(|(_, t)| t as &mut dyn PrefixSetMap)
+    }
+    fn macs(&mut self, _: TcMacMap, _: &[MacAddress]) -> Option<Result<(), String>> {
+        None
+    }
+}
+
+struct Control {
+    log: Log,
+    writes: Rc<RefCell<Vec<SharedControl>>>,
+    fail: bool,
+}
+
+impl SharedControlWriter for Control {
+    fn write_control(&mut self, control: &SharedControl) -> Result<(), KernelError> {
+        self.log.borrow_mut().push(format!("control enabled={}", control.enabled));
+        if self.fail {
+            return Err(KernelError::errno(libc::ENOMEM));
+        }
+        self.writes.borrow_mut().push(*control);
+        Ok(())
+    }
+}
+
+struct Fake {
+    log: Log,
+    control: Control,
+    include: [Trie; 2],
+    exclude: [Trie; 2],
+    targets: Targets,
+    fail_mac: Option<bool>,
+    dropped: Rc<Cell<bool>>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.dropped.set(true);
+    }
+}
+
+impl SharedLoadedRuntime for Fake {
+    fn control(&mut self) -> &mut dyn SharedControlWriter {
+        &mut self.control
+    }
+    fn source_cidr(&mut self, include: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap) {
+        let [a, b] = if include { &mut self.include } else { &mut self.exclude };
+        (a, b)
+    }
+    fn source_macs(&mut self, include: bool, addresses: &[MacAddress]) -> Result<(), String> {
+        self.log.borrow_mut().push(format!("mac {} {}", if include { "include" } else { "exclude" }, addresses.len()));
+        if self.fail_mac == Some(include) {
+            return Err("boom".into());
+        }
+        Ok(())
+    }
+    fn policy_targets(&mut self) -> &mut dyn PolicyPopulateMaps {
+        &mut self.targets
+    }
+    fn program_fd(&self, ingress: bool) -> i32 {
+        if ingress {
+            11
+        } else {
+            12
+        }
+    }
+}
+
+struct Harness {
+    log: Log,
+    writes: Rc<RefCell<Vec<SharedControl>>>,
+    dropped: Rc<Cell<bool>>,
+    inputs: Rc<RefCell<Option<SharedMapInputs>>>,
+}
+
+struct Loader {
+    fake: Option<Fake>,
+    fail: Option<SharedLoadFailure>,
+    inputs: Rc<RefCell<Option<SharedMapInputs>>>,
+}
+
+impl SharedRuntimeLoader for Loader {
+    type Runtime = Fake;
+    fn load(&mut self, inputs: &SharedMapInputs) -> Result<Fake, SharedLoadFailure> {
+        *self.inputs.borrow_mut() = Some(*inputs);
+        self.fake.as_ref().expect("fake").log.borrow_mut().push("load".into());
+        if let Some(f) = self.fail.take() {
+            return Err(f);
+        }
+        Ok(self.fake.take().expect("fake"))
+    }
+}
+
+fn harness() -> (Harness, Loader) {
+    let log: Log = Rc::default();
+    let writes: Rc<RefCell<Vec<SharedControl>>> = Rc::default();
+    let dropped = Rc::new(Cell::new(false));
+    let inputs: Rc<RefCell<Option<SharedMapInputs>>> = Rc::default();
+    let targets = Targets {
+        log: log.clone(),
+        tries: vec![
+            (TcCidrMap::SharedForce4, trie("sf4", &log)),
+            (TcCidrMap::SharedForce6, trie("sf6", &log)),
+            (TcCidrMap::SharedBypass4, trie("sb4", &log)),
+            (TcCidrMap::SharedBypass6, trie("sb6", &log)),
+        ],
+    };
+    let fake = Fake {
+        log: log.clone(),
+        control: Control { log: log.clone(), writes: writes.clone(), fail: false },
+        include: [trie("is4", &log), trie("is6", &log)],
+        exclude: [trie("es4", &log), trie("es6", &log)],
+        targets,
+        fail_mac: None,
+        dropped: dropped.clone(),
+    };
+    (Harness { log, writes, dropped, inputs: inputs.clone() }, Loader { fake: Some(fake), fail: None, inputs })
+}
+
+fn config() -> SharedRewriteConfig {
+    SharedRewriteConfig {
+        listener_port: 7891,
+        enable_tcp: true,
+        enable_udp: true,
+        redirect_ipv4: Some(p("127.64.0.0/10")),
+        redirect_ipv6: None,
+        policy: CompiledPolicy::default(),
+        map_capacity: SharedMapCapacity { proxy: 32768, bypass: 16384 },
+        udp_timeout_ns: 60_000_000_000,
+        icmp_echo_reply: false,
+    }
+}
+
+fn full_policy() -> CompiledPolicy {
+    let both = |a: &str, b: &str| DualStackCidrPrefixes { ipv4: vec![p(a)], ipv6: vec![p(b)] };
+    CompiledPolicy {
+        include_source: both("192.168.1.0/24", "fd00:1::/64"),
+        exclude_source: both("192.168.1.9/32", "fd00:1::9/128"),
+        include_source_mac: vec![[2, 0, 0, 0, 0, 1]],
+        exclude_source_mac: vec![[2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 3]],
+        shared_bypass_port_entries: vec![CompiledPortDecision {
+            key: TcPortKey { protocol: 17, reserved: 0, port: 53 },
+            action: 1,
+        }],
+        shared_force: both("8.8.8.8/32", "2001:4860::8888/128"),
+        shared_initial_bypass: DualStackCidrPrefixes { ipv4: vec![p("10.0.0.0/8"), p("172.16.0.0/12")], ipv6: vec![] },
+        // local-only parts: no shared target takes them (BL11)
+        local_force: both("1.1.1.1/32", "2606:4700::1111/128"),
+        ..Default::default()
+    }
+}
+
+fn no_lpm(_: &str, _: usize) -> Result<(), String> {
+    Ok(())
+}
+
+fn no_explain(e: TcError, _: Option<&io::Error>) -> TcError {
+    e
+}
+
+fn lines(h: &Harness) -> Vec<String> {
+    h.log.borrow().clone()
+}
+
+/// BL1: shared_network_backend.go:258-275; policy_runtime.go:148 `addForceMapOverrides`.
+#[test]
+fn bl1_map_overrides() {
+    let i = SharedMapInputs {
+        capacity: SharedMapCapacity { proxy: 32768, bypass: 1 },
+        include_source_mac: 0,
+        exclude_source_mac: 3,
+        bypass_ports: 0,
+        force_ipv4: 2,
+        force_ipv6: 0,
+    };
+    let m = shared_map_overrides(&i);
+    assert_eq!(m.len(), 17);
+    let spec = |n: &str| m[n].spec.clone();
+    let check = |n: &str, kernel: &str, t: u32, max: u32, flags: u32| {
+        let s = spec(n);
+        assert_eq!((s.name.as_str(), s.map_type, s.max_entries, s.flags), (kernel, t, max, flags), "{n}");
+        assert_eq!((s.key_size, s.value_size), (0, 0), "{n} keeps the object's sizes");
+    };
+    let np = BPF_F_NO_PREALLOC;
+    check("shared_control", "sb_sh_control", BPF_MAP_TYPE_ARRAY, 1, 0);
+    check("shared_stats", "sb_sh_stats", BPF_MAP_TYPE_PERCPU_ARRAY, 4, 0);
+    check("shared_flow_by_original", "sb_sh_orig", BPF_MAP_TYPE_HASH, 32768, np);
+    check("shared_bypass_flow", "sb_sh_bypass", BPF_MAP_TYPE_LRU_HASH, 1, 0);
+    check("shared_flow_by_token", "sb_sh_token", BPF_MAP_TYPE_HASH, 32768, np);
+    check("shared_host_ipv4", "sb_sh_host4", BPF_MAP_TYPE_HASH, 4096, np);
+    check("shared_host_ipv6", "sb_sh_host6", BPF_MAP_TYPE_HASH, 4096, np);
+    check("shared_include_source_ipv4", "sb_sh_inc4", BPF_MAP_TYPE_LPM_TRIE, 4096, np);
+    check("shared_include_source_ipv6", "sb_sh_inc6", BPF_MAP_TYPE_LPM_TRIE, 4096, np);
+    check("shared_exclude_source_ipv4", "sb_sh_exc4", BPF_MAP_TYPE_LPM_TRIE, 4096, np);
+    check("shared_exclude_source_ipv6", "sb_sh_exc6", BPF_MAP_TYPE_LPM_TRIE, 4096, np);
+    // shared_network_backend.go:327-332: one entry for an empty list; no prealloc flag on MACs
+    check("shared_include_source_mac", "sb_sh_inmac", BPF_MAP_TYPE_HASH, 1, 0);
+    check("shared_exclude_source_mac", "sb_sh_exmac", BPF_MAP_TYPE_HASH, 3, 0);
+    // max(uint32(bypassPortEntries), 1)
+    check("shared_bypass_port", "sb_sh_port", BPF_MAP_TYPE_HASH, 1, np);
+    check("shared_scratch", "sb_sh_scratch", BPF_MAP_TYPE_PERCPU_ARRAY, 1, 0);
+    check("shared_force4", "sb_sh_force4", BPF_MAP_TYPE_LPM_TRIE, 2, np);
+    check("shared_force6", "sb_sh_force6", BPF_MAP_TYPE_LPM_TRIE, 1, np);
+    assert_eq!(shared_source_mac_map_capacity(7), 7);
+    let more = shared_map_overrides(&SharedMapInputs { bypass_ports: 9, ..i });
+    assert_eq!(more["shared_bypass_port"].spec.max_entries, 9);
+}
+
+/// BL2: shared_network_backend.go:276-283 (and the force maps' configured metadata).
+#[test]
+fn bl2_metadata() {
+    let m = shared_map_metadata(&SharedMapInputs::default());
+    let md = |n: &str| m[n];
+    for n in [
+        "shared_host_ipv4",
+        "shared_include_source_ipv6",
+        "shared_exclude_source_mac",
+        "shared_bypass_port",
+        "shared_force4",
+        "shared_force6",
+    ] {
+        assert_eq!(md(n), MapMetadata::CONFIGURED_POLICY, "{n}");
+    }
+    for n in ["shared_flow_by_original", "shared_flow_by_token"] {
+        assert_eq!(md(n).category, MapCategory::Runtime);
+        assert!(md(n).admission_critical, "{n}");
+    }
+    assert_eq!(md("shared_bypass_flow").eviction, MapEviction::LruSafeCache);
+    assert!(!md("shared_bypass_flow").admission_critical);
+    for n in ["shared_control", "shared_stats", "shared_scratch"] {
+        assert_eq!(md(n), MapMetadata::UNKNOWN, "{n}");
+    }
+}
+
+/// BL3: shared_network_backend.go:288-301, 336-351 `createSharedBypassMap`.
+#[test]
+fn bl3_fallback_bypass_tries() {
+    for (c, kernel) in SHARED_BYPASS_MAPS {
+        let o = shared_bypass_map_override(kernel);
+        assert_eq!(o.spec.name, kernel);
+        assert_eq!(
+            (o.spec.map_type, o.spec.max_entries, o.spec.flags),
+            (BPF_MAP_TYPE_LPM_TRIE, 65536, BPF_F_NO_PREALLOC)
+        );
+        assert_eq!(o.metadata, MapMetadata::CONFIGURED_POLICY);
+        let all = shared_runtime_overrides(&SharedMapInputs::default());
+        assert_eq!(all[c], o, "{c} is part of the runtime's maps");
+        assert!(!shared_map_overrides(&SharedMapInputs::default()).contains_key(c));
+    }
+    assert_eq!(SHARED_BYPASS_MAPS, [("shared_bypass_ipv4", "sb_sh_bypass4"), ("shared_bypass_ipv6", "sb_sh_bypass6")]);
+}
+
+/// BL4: shared_network_backend.go:302-312; program_name.go:52-54.
+#[test]
+fn bl4_programs_plan() {
+    let i = SharedMapInputs { force_ipv4: 1, ..Default::default() };
+    let maps = shared_maps_plan(&i);
+    assert!(maps.programs.is_empty());
+    assert_eq!((maps.tc_netns_cookie, maps.cgroup_netns_cookie), (0, 0));
+    assert_eq!(maps.maps.len(), 19, "15 overrides + 2 force + 2 bypass tries");
+    let progs = shared_programs_plan(&i);
+    assert_eq!(progs.maps, maps.maps, "every planned map is a replacement");
+    let sel: Vec<(String, String)> =
+        progs.programs.iter().map(|s| (s.section.clone(), s.kernel_name.clone())).collect();
+    assert_eq!(
+        sel,
+        vec![
+            ("classifier/ingress".to_owned(), "sb_share_in".to_owned()),
+            ("classifier/egress".to_owned(), "sb_share_out".to_owned())
+        ]
+    );
+}
+
+fn null_fds(names: &[&str]) -> BTreeMap<String, OwnedFd> {
+    names.iter().map(|n| ((*n).to_owned(), OwnedFd::from(File::open("/dev/null").unwrap()))).collect()
+}
+
+/// BL5: shared_network_backend.go:310-324.
+#[test]
+fn bl5_runtime_maps_by_name() {
+    let i = SharedMapInputs::default();
+    let plan = shared_maps_plan(&i);
+    let names: Vec<&str> = plan.maps.keys().map(String::as_str).collect();
+    let rt = AyaSharedRuntime::from_maps(null_fds(&names), &plan.maps, None).expect("all maps");
+    assert_eq!(rt.map_names().count(), names.len());
+    assert!(rt.map_fd("shared_flow_by_token").is_some());
+    assert!(rt.map_fd("nope").is_none());
+    assert_eq!(rt.program_fd(true), -1, "no programs loaded");
+    for missing in SHARED_RUNTIME_MAPS {
+        let partial: Vec<&str> = names.iter().copied().filter(|n| *n != missing).collect();
+        let err = AyaSharedRuntime::from_maps(null_fds(&partial), &plan.maps, None).err().expect(missing);
+        assert_eq!(err.message, format!("eBPF object is missing map {missing}"));
+    }
+}
+
+/// BL6: bpf_runtime.go:36-59, shared_network_backend.go:148-163.
+#[test]
+fn bl6_prepare_error_wrapping() {
+    let eperm = crate::error::ebpf_operation_error("create eBPF maps", &KernelError::errno(libc::EPERM));
+    let e = backend_operation_error(PREPARE_OPERATION, "", &eperm);
+    assert_eq!(
+        e.message,
+        "eBPF data plane is not permitted on this device: prepare shared-network programs: operation not permitted"
+    );
+    assert!(e.is_errno(libc::EPERM));
+    let other = TcError::kernel("create eBPF maps: boom");
+    assert_eq!(
+        backend_operation_error(PREPARE_OPERATION, "", &other).message,
+        "prepare shared-network programs: create eBPF maps: boom"
+    );
+    assert_eq!(
+        backend_operation_error(PREPARE_OPERATION, "verifier rejected program: x", &other).message,
+        "prepare shared-network programs: verifier rejected program: x: create eBPF maps: boom"
+    );
+    // EPERM goes through explainBPFPermissionError
+    let explained = prepare_load_error(SharedLoadFailure::from(eperm), None, |e, _| e.cause("explained"));
+    assert!(explained.message.starts_with("explained: eBPF data plane is not permitted"));
+    // ENOMEM with a memlock error joins it
+    let enomem = crate::error::ebpf_operation_error("create eBPF maps", &KernelError::errno(libc::ENOMEM));
+    let memlock = io::Error::from_raw_os_error(libc::EPERM);
+    let joined = prepare_load_error(SharedLoadFailure::from(enomem.clone()), Some(&memlock), no_explain);
+    assert_eq!(joined.parts().len(), 2);
+    assert!(joined.parts()[0].message.starts_with("prepare shared-network programs: create eBPF maps: "));
+    assert!(joined.parts()[1].message.starts_with("remove memlock limit: "));
+    // ENOMEM without one, or another error with one: unchanged
+    let alone = prepare_load_error(SharedLoadFailure::from(enomem), None, no_explain);
+    assert!(alone.parts().is_empty());
+    let alone = prepare_load_error(SharedLoadFailure::from(other), Some(&memlock), no_explain);
+    assert_eq!(alone.message, "prepare shared-network programs: create eBPF maps: boom");
+}
+
+#[path = "../build_gen.rs"]
+#[allow(dead_code)]
+mod build_gen;
+
+/// BL7: the generated source, and the refusal without an object (after the config checks).
+#[test]
+fn bl7_built_in_object() {
+    assert_eq!(build_gen::SHARED_NETWORK_OBJECT_FILE, "shared_network.o");
+    assert!(build_gen::shared_network_object_source(false).contains("None"));
+    let src = build_gen::shared_network_object_source(true);
+    assert!(src.contains("align(8)") && src.contains("/shared_network.o") && src.contains("Some(&SHARED.0)"));
+    let no_dir = || -> Result<crate::pin_dir::ReplacementPinDir, TcError> { panic!("no load without an object") };
+    let e = prepare_shared_packet_rewrite_prod(&config(), None, &no_lpm, &no_dir).err().unwrap();
+    assert_eq!(e.message, SHARED_OBJECT_UNAVAILABLE);
+    let bad = SharedRewriteConfig { listener_port: 0, ..config() };
+    let e = prepare_shared_packet_rewrite_prod(&bad, None, &no_lpm, &no_dir).err().unwrap();
+    assert_eq!(e.message, "missing shared-network listener port");
+}
+
+/// BL8: shared_network_backend.go:125-235 and shared_network_policy_runtime.go:14-75, in order.
+#[test]
+fn bl8_population_order() {
+    let (h, mut loader) = harness();
+    let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
+    let memlock_called = Cell::new(false);
+    let lpm_scopes = RefCell::new(Vec::new());
+    let lpm = |scope: &str, n: usize| -> Result<(), String> {
+        lpm_scopes.borrow_mut().push(format!("{scope} {n}"));
+        Ok(())
+    };
+    let mut b = prepare_shared_packet_rewrite(
+        &cfg,
+        &mut loader,
+        &lpm,
+        || {
+            memlock_called.set(true);
+            None
+        },
+        no_explain,
+    )
+    .expect("prepared");
+    assert!(memlock_called.get());
+    assert_eq!(
+        *h.inputs.borrow(),
+        Some(SharedMapInputs {
+            capacity: cfg.map_capacity,
+            include_source_mac: 1,
+            exclude_source_mac: 2,
+            bypass_ports: 1,
+            force_ipv4: 1,
+            force_ipv6: 1
+        })
+    );
+    assert_eq!(
+        lines(&h),
+        [
+            "load",
+            // replaceDualStackCIDRPolicy: IPv6 first
+            "is6 +fd00:1::/64",
+            "is4 +192.168.1.0/24",
+            "es6 +fd00:1::9/128",
+            "es4 +192.168.1.9/32",
+            "control enabled=0",
+            "mac include 1",
+            "mac exclude 2",
+            "control enabled=0",
+            // populateCompiledPolicyMaps: shared port, then the shared CIDR targets
+            "port 1",
+            "sf4 +8.8.8.8/32",
+            "sf6 +2001:4860::8888/128",
+            "sb4 +10.0.0.0/8",
+            "sb4 +172.16.0.0/12",
+            "control enabled=0",
+        ]
+    );
+    assert_eq!(
+        *lpm_scopes.borrow(),
+        [
+            "shared-network source CIDR 4",
+            "shared packet-rewrite shared force IPv4 1",
+            "shared packet-rewrite shared force IPv6 1",
+            "shared packet-rewrite shared bypass IPv4 2",
+        ]
+    );
+    let last = *h.writes.borrow().last().unwrap();
+    for f in [
+        flag::INCLUDE_SOURCE,
+        flag::EXCLUDE_SOURCE,
+        flag::INCLUDE_SOURCE_MAC,
+        flag::EXCLUDE_SOURCE_MAC,
+        flag::BYPASS_IPV4,
+        flag::BYPASS_FLOW_CACHE,
+        flag::FORCE_INTERCEPT_IPV4,
+    ] {
+        assert_ne!(last.flags & f, 0, "flag {f:#x}");
+    }
+    assert_eq!(last.flags & flag::BYPASS_IPV6, 0);
+    assert_eq!((b.policy.bypass_ipv4_count, b.policy.bypass_ipv6_count), (2, 0));
+    assert_eq!(b.bypass, cfg.policy.shared_initial_bypass);
+    assert!(!b.is_closed() && !h.dropped.get());
+    assert_eq!((b.ingress_program_fd(), b.egress_program_fd()), (11, 12));
+    b.enable().unwrap();
+    assert_eq!(h.writes.borrow().last().unwrap().enabled, 1);
+}
+
+/// BL8: the checks come before the load (nothing loaded for a bad config).
+#[test]
+fn bl8_checks_before_load() {
+    let (h, mut loader) = harness();
+    let bad = SharedRewriteConfig { redirect_ipv4: None, ..config() };
+    let e = prepare_shared_packet_rewrite(&bad, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    assert_eq!(e.message, "missing shared-network redirect address");
+    assert!(lines(&h).is_empty());
+}
+
+/// BL9: shared_network_backend.go:210-245: a failure after the load closes the backend.
+#[test]
+fn bl9_failure_closes() {
+    let (h, mut loader) = harness();
+    loader.fake.as_mut().unwrap().fail_mac = Some(true);
+    let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
+    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    assert_eq!(e.message, "populate shared-network include source MAC policy: boom");
+    let l = lines(&h);
+    assert_eq!(l[l.len() - 2..], ["mac include 1".to_owned(), "control enabled=0".to_owned()]);
+    assert!(h.dropped.get(), "the runtime is closed");
+    // the LPM gate refusing the source CIDR: nothing written, closed
+    let (h, mut loader) = harness();
+    let refuse = |s: &str, _: usize| -> Result<(), String> { Err(format!("{s} refused")) };
+    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &refuse, || None, no_explain).err().unwrap();
+    assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::LpmRefused, "shared-network source CIDR refused"));
+    assert_eq!(lines(&h), ["load", "control enabled=0"]);
+    assert!(h.dropped.get());
+    // a failed load: nothing to close, the prepare error
+    let (h, mut loader) = harness();
+    loader.fail = Some(TcError::kernel("create eBPF maps: x").into());
+    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    assert_eq!(e.message, "prepare shared-network programs: create eBPF maps: x");
+    assert_eq!(lines(&h), ["load"]);
+}
+
+/// BL9: shared_network_backend.go:232-235 `initialize shared-network control: <e>`.
+#[test]
+fn bl9_initialize_control_error() {
+    let (h, mut loader) = harness();
+    loader.fake.as_mut().unwrap().control.fail = true;
+    // no source policy: initializeSourceCIDRPolicy still publishes the flags (its own error first)
+    let e = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    assert_eq!(e.message, "cannot allocate memory");
+    assert!(h.dropped.get());
+}
+
+/// BL10: shared_network_policy_runtime.go:77-89.
+#[test]
+fn bl10_mac_batch() {
+    assert_eq!(mac_key(&[1, 2, 3, 4, 5, 6]), [1, 2, 3, 4, 5, 6, 0, 0]);
+    // an empty list writes nothing (no syscall on this non-map descriptor)
+    let fd = MapFd::from_owned(OwnedFd::from(File::open("/dev/null").unwrap()));
+    assert_eq!(populate_shared_mac_policy(&fd, &[]), Ok(()));
+    // a write on a non-map descriptor fails through updateMapBatch's wording
+    assert!(populate_shared_mac_policy(&fd, &[[2, 0, 0, 0, 0, 1]]).is_err());
+}
+
+/// BL11: shared_network_backend.go:218-224.
+#[test]
+fn bl11_policy_targets() {
+    let i = SharedMapInputs { force_ipv4: 3, ..Default::default() };
+    let plan = shared_maps_plan(&i);
+    let names: Vec<&str> = plan.maps.keys().map(String::as_str).collect();
+    let t = shared_policy_targets(&null_fds(&names), &plan.maps).unwrap();
+    assert!(t.uid.is_none() && t.macs.iter().all(Option::is_none));
+    let port = |m: TcPortMap| PORT_TARGETS.iter().position(|(x, _)| *x == m).unwrap();
+    assert!(t.ports[port(TcPortMap::Shared)].is_some());
+    assert!(t.ports[port(TcPortMap::Local)].is_none());
+    for (i, (m, _)) in CIDR_TARGETS.iter().enumerate() {
+        let shared = matches!(
+            m,
+            TcCidrMap::SharedForce4 | TcCidrMap::SharedForce6 | TcCidrMap::SharedBypass4 | TcCidrMap::SharedBypass6
+        );
+        assert_eq!(t.cidrs[i].is_some(), shared, "{m:?}");
+    }
+    let f4 = CIDR_TARGETS.iter().position(|(m, _)| *m == TcCidrMap::SharedForce4).unwrap();
+    assert_eq!(t.cidrs[f4].as_ref().unwrap().max_entries, 3);
+    let b6 = CIDR_TARGETS.iter().position(|(m, _)| *m == TcCidrMap::SharedBypass6).unwrap();
+    assert_eq!(t.cidrs[b6].as_ref().unwrap().max_entries, 65536);
+}
+
+/// BL12: shared_network_backend.go:425-449, 505-551.
+#[test]
+fn bl12_close() {
+    let (h, mut loader) = harness();
+    let mut b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).unwrap();
+    b.enable().unwrap();
+    let before = h.writes.borrow().len();
+    b.close().unwrap();
+    assert_eq!(h.writes.borrow().len(), before + 1);
+    assert_eq!(h.writes.borrow().last().unwrap().enabled, 0);
+    assert!(h.dropped.get() && b.is_closed() && b.state.is_closed());
+    assert_eq!((b.ingress_program_fd(), b.egress_program_fd()), (-1, -1));
+    b.close().unwrap();
+    assert_eq!(h.writes.borrow().len(), before + 1, "a second close writes nothing");
+    assert_eq!(b.enable().err().unwrap().kind, TcErrorKind::Closed);
+    assert_eq!(b.disable(), Ok(()));
+}
+
+/// ICMPEchoReply (module docs): refused at Go's step, after the population, closing the backend.
+#[test]
+fn icmp_echo_reply_refused_after_population() {
+    let (h, mut loader) = harness();
+    let cfg = SharedRewriteConfig { icmp_echo_reply: true, ..config() };
+    let e = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).err().unwrap();
+    assert_eq!(e.message, SHARED_ICMP_ECHO_REPLY_UNAVAILABLE);
+    let l = lines(&h);
+    // three flag publishes (source CIDR, source MAC, initialize) then Close's disable
+    assert_eq!(l.iter().filter(|x| x.starts_with("control")).count(), 4);
+    assert!(h.dropped.get());
+}
+
+/// `SharedControlRaw` is the 40-byte value the object reads.
+#[test]
+fn control_value_layout() {
+    assert_eq!(std::mem::size_of::<SharedControlRaw>(), 40);
+}
+
+/// BL1–BL5, BL8 over the kernel: the built-in object takes the plan, the classifiers load and
+/// the population lands in the maps (privileged job; skipped without the object or root).
+#[test]
+#[ignore]
+fn bl_prepare_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    let Some(object) = built_in_shared_network_object() else {
+        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
+        return;
+    };
+    let pin = || crate::pin_dir::ReplacementPinDir::create();
+    let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
+    let mut b = prepare_shared_packet_rewrite_prod(&cfg, Some(object), &crate::process_lpm_check, &pin).unwrap();
+    assert!(b.ingress_program_fd() >= 0 && b.egress_program_fd() >= 0);
+    let rt = b.runtime().unwrap();
+    let fd = rt.map_fd("shared_control").unwrap().unwrap();
+    let mut raw = SharedControlRaw::default();
+    fd.lookup(&0u32, &mut raw).unwrap();
+    assert_eq!(raw.0.listener_port, 7891);
+    assert_ne!(raw.0.flags & flag::INCLUDE_SOURCE_MAC, 0);
+    let names: Vec<String> = rt.map_names().map(str::to_owned).collect();
+    assert_eq!(names.len(), shared_maps_plan(&SharedMapInputs::new(cfg.map_capacity, &cfg.policy)).maps.len());
+    b.enable().unwrap();
+    b.close().unwrap();
+    assert!(b.is_closed());
+}

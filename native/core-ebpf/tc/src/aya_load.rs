@@ -200,7 +200,7 @@ pub fn load_error(e: &LoadError, operation: &str) -> TcError {
 }
 
 /// The map data behind any [`Map`] variant.
-fn map_data(m: &Map) -> &MapData {
+pub(crate) fn map_data(m: &Map) -> &MapData {
     match m {
         Map::Array(d)
         | Map::ArrayOfMaps(d)

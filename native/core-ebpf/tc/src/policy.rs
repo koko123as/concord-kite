@@ -47,7 +47,7 @@ impl DestinationScope {
 }
 
 /// A `policyRollbackError` keeps its two members (HA7-1, see [`TcError::rollback`]).
-fn policy_error(e: PolicyUpdateError) -> TcError {
+pub(crate) fn policy_error(e: PolicyUpdateError) -> TcError {
     match <[String; 2]>::try_from(e.parts) {
         Ok([update, rollback]) => TcError::rollback(TcError::kernel(update), TcError::kernel(rollback)),
         Err(_) => TcError::kernel(e.message),
