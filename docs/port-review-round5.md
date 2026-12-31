@@ -2562,3 +2562,22 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 - merge-tree 对 integrate/ebpf@5eca3e1 无冲突（确认）。
 
 **结论：不通过**（仅因 CI build 失败，产品逻辑可在修①后直接复核）；修①后新 run 全绿即可通过，不需要重审产品代码。
+
+## §138 第十七轮：给 integrate 的可合清单（以 integrate/ebpf@5eca3e1 为基，22:0x 读）（review-r17）
+
+现状（确认）：integrate/ebpf = 5eca3e1（批 28+29），PR run 52968353682 六作业 success、build in_progress。integrate 已备 wip/integrate/batch30 = 7712b82（85c469f v1-diff、f82ba12 L11、7712b82 retire 含 W8/HA7）：
+host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `ha7_failed_restore_invalidates_with_the_new_flags`、MIGRATION.md 同时含 L11 与退役两节、无冲突标记、零 Go（确认）——§132.5 的两处追加冲突已按「两段都留」解决。
+
+| 顺序 | 对象@SHA | 审查结论 | CI 前提 |
+|---|---|---|---|
+| 1 | wip/feat/r16-v1-diff@d8c5c78 | §130 可合（单测试文件，无 CK_GOREF_BIN 跳过） | 随批 30 预跑 |
+| 2 | wip/feat/b1b-l11@4a70a82 | **§131 通过** | 52965346808 七作业全绿 ✔；批 30 预跑仍需全绿 |
+| 3 | fix/r16-retire-dyn-flags@773a459（含 W8 c0ffefb、HA7 0e84ff2） | **§132 通过** | 52965766992 七作业全绿 ✔；批 30 头（7712b82）预跑须 core-ebpf 见 ha7_failed_restore_invalidates_with_the_new_flags、ha8_close_clears_the_host_address_record、failed_restore_invalidates、w8_failed_control_write_restores_the_tries ok |
+| 4 | fix/r16-d8-status@03ab05d | **§134 通过**（键名必改非阻塞，后补） | 52964728347 七作业全绿 ✔；对 5eca3e1 无冲突，可加入批 30 或批 31 |
+| 5 | wip/feat/b1b-nk-attach@61b56e5 | **§136.1 通过** | 52964267513 七作业全绿 ✔；无冲突，可加入批 30/31 |
+| 6 | fix/r16-d12-shared-redirect@9d1c116 | §136.2 代码通过 | **待 run 52969585152**（wip/ci/r17-d12=c80439e = 5eca3e1+9d1c116，22:0x 仅 panel 绿）全绿且 core-ebpf 见 s6a_d12_shared_redirect_selection ok |
+| — | wip/feat/b1b-n3-embed@f2c7574 | §133 有条件 | **不进批 30**：须在 L11 之后 **且** b1b-a「ext 启动 accept 循环 + newTCConnection」审过合入（可同批），否则生产 TC 有监听无人 accept |
+| — | wip/feat/r16-diag-snapshot@74ea088 | §135 有条件 | **不进批 30**：须与 b1b-a RuntimeView 接线同批（或改为未接线不注册）；父 03ab05d 先合 |
+| — | fix/r16-netproxy-n1b-d6-d7@fcbde3b | **§137 不通过** | build 作业 tests/api.rs 24 项失败（stub.rs 缺 check-settings）；修后新 run 七作业全绿即通过 |
+
+建议（推断）：批 30 = 7712b82 先预跑一次；若 4、5 也想并入，以 7712b82 为基再合 03ab05d、61b56e5（均无文件交叉）后**只预跑一次**，避免同 ref 取消；d12 run 绿后可进下一批。PR run 52968353682 build 结束前不要推 integrate/ebpf。
