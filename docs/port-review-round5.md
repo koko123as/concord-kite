@@ -3630,3 +3630,32 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 40 已推入**：integrate/ebpf 1d10a41 → 42d3fa7（快进，只推一次）；PR run 53028278228 自动起；PR #36 正文加批 40 节。下一节 §190。
 - 补记（04:0x CST）：编码 1 独立核对同一重复（b5dcd05 734 行 redirect_route.rs vs integrate B5 180 行 + _set/_setup/_netlink/_interface），倾向同上：保留 B5、907b5fd 改用 B5 接口（已在 92c1ea2 做到）、A3 的 RR 用例与特权用例对到 B5 实现上（未做，列为编码 2 批 41 待办：逐条对照 rr1–rr8/rr_messages/rr_join/rr_privileged_route_set_over_the_kernel 与 B5 RS/RN/IR/SL，B5 缺的补进 B5 测试，不另起模块）。两线结论一致（确认）。diagnostics_snapshot 未用导入：批 40 的 42d3fa7 与编码 1 的 ad9d575 删的是同一行，批 41 合入无冲突（确认 3a3ede1 自动合并）。
 - 批 40 PR run 53028278228 @42d3fa7：七作业全 success，build cgi 68/14 = 登记 14 项（ck-cgi14 VERDICT OK）（确认）。
+
+## §190 第二十三轮：批 41 整批审查（编码1 B6 shared 42d3fa7..7adf012：BO1–BO9、K2–K8/K3、K5、SR1–SR5/K10）（机动-r23 续跑，非作者线，约 04:30 CST）
+审查人为机动线，非编码1（作者线）（确认）。
+
+### 合并结构
+- wip/integrate/batch41：42d3fa7 → d763b46（merge 236c1e9，diagnostics_snapshot.rs N11 cgroup_stats 与 K5 shared_reconcile_failures 相邻冲突，两边保留）→ 3a3ede1（merge ad9d575，自动合并）→ b31815a（merge 7adf012 BO9，无冲突）。cargo +s100 fmt --all 无改动（确认）。
+- 7 个非合并提交：9230c4d BO1–BO5、00ae58f K2–K8、a71783b K5、236c1e9 SR1–SR5+K2+K10、c8032ca BO6–BO8、ad9d575（Send 约束/plane 借用修编译、删未用导入）、7adf012 BO9。12 文件 +1451/−5；零 Go、无本机路径、无删除的 #[test]（确认 grep diff）。Cargo.lock 未改（确认）。
+- 每个行为编号都有同名单测（bo1_bo2…bo9、k2_1…k2_8、k3_1…k3_4、k5_…、sr1…sr5），测试注上游 文件:行号（确认 grep）。
+
+### BO（tc/src/shared_backend_ops.rs）
+- BO3 `purge_interface_flows` 对 shared_network_flow.go:421-470：interface 0 / budget 0 → EINVAL 在关闭检查之前；runtime 为 None → EBADF（errBackendClosed）；扫描 shared_flow_by_original、按 control.ListenerPort 与 generation 删除——顺序一致（确认）。换接口时重置 purge scratch 在 sweeps 内部（推断，未逐行读 shared_flow_sweep）。计数/complete 在 trait 层丢弃，依据 shared_rewrite_dataplane.go:496-503 只读 err（推断，可接受）。
+- BO6 `lookup_flow` 对 :17-57：先 listener key 错误、再关闭 EBADF；查 token map 失败包 `lookup shared-network original destination`（shared_flow.rs:172，用例 shared_backend_ops_tests.rs:342 断言）（确认）。
+- BO7 `release_flow` 对 shared_network_flow_release.go:134-150：关闭时什么都不做、最后一个引用延迟释放并唤醒（FlowWake 单槽，signal 不阻塞，二次 signal 合一）（确认读代码）。
+- BO8 Close 清 flows/释放队列/两个 scan 对 shared_network_backend.go:536-549（推断，按用例 bo8）。
+- BO1 ABI 包装：四个 #[repr(transparent)] Raw 类型 `unsafe impl Plain`，依赖 core-ebpf-abi 的尺寸断言（40/40/44/40）；插入用 BPF_NOEXIST（确认）。bo1_bo2 为特权用例（真 map，CI privileged-tc 覆盖）。
+- BO9 `SharedBackendRef` = Arc<Mutex<SharedRewriteBackend>>，plane 与监听器同一后端（对 shared_network_backend.go:47-85 单一 *SharedPacketRewriteBackend）（确认）。
+- **偏离（推断，非阻塞，登记）**：Go 用 access RWMutex（LookupFlow/ReleaseFlow/Purge 取读锁，可并发）+ flowAccess/flowSweepAccess 细锁；Rust 一把 Mutex 串行化全部操作。正确性不变，高并发连接建立时 LookupFlow 会互相排队、并会被 purge 扫描阻塞（扫描受 budget 限制）。真机压测后再决定是否拆锁。
+
+### K2–K8 / K3（tc/src/shared_rewrite.rs）、K5、SR1–SR5（ext/src/shared_rewrite.rs）
+- SR4 `SharedRewriteResource::close` 对 lifecycle_close.go:94-106：take → Close → 未关则放回、无错时报 `shared packet-rewrite runtime remained open after close`（REMAINED_OPEN）；无 owner 返回 Ok——一致（确认）。错误文本带 hook 名前缀（runtime-core Resources::close），Go 裸 join；NetProxy 只看成败（推断，已在模块决定里登记）。
+- SR2 `SharedPlaneHandle::close` 对 shared_rewrite.go:170-182、220-226：关后 is_closed 才清槽，否则留槽（确认）。Go 在 takeDataPlane 前 stopFlowJanitor——janitor 未移植（编码1 下一步 4），故此处无对应（确认，登记）。
+- SR3 对 lifecycle_start.go:363-367 + :145：先 setSharedRewrite、置 runtime.shared_rewrite（K10，monitor 起动条件）、注册 close hook 于 WORKERS 之后，再 Start（确认）。start 期间持 owner 锁并可能取 interfaces 锁，锁序 owner→interfaces 与 hook 循环一致（推断）。
+- SR5 hook 事件：Go 在调用方 goroutine 同步派发；Rust 只入队、单线程按序应用，避免在 interface 锁下取 owner 锁（推断，可接受；事件与状态间可有短暂延迟）。
+- K5 对 interface_reconcile.go:147：shared reconcile 失败计数经 SystemEnv::counting_shared_failures 增加，GET /ebpf 读 `shared_reconcile_failures`（确认 interfaces.rs:253、diagnostics_snapshot.rs:593）。
+- **接线状态（确认）**：executor.rs:838 `StartSharedRewriteDataPlane` 仍 `not_wired`；`start_shared_rewrite_data_plane` / `spawn_shared_hook_events` 本批无生产调用方，只有单测。故批 41 不改变运行时行为——shared rewrite 路径仍不能端到端启动（生产接线 = 编码1 下一步 3 shared_rewrite_prod.rs，上游 shared_rewrite_connection.go:23-68）。
+
+### 结论
+- **批 41 通过**（BO 单锁偏离与 SR5 异步派发登记为推断偏离；janitor、生产接线、shared UDP、policy backends 接 packet_rewrite 为编码1 后续）。
+- CI / 本机结果见下补记。下一节 §191。
