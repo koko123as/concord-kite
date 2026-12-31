@@ -2366,3 +2366,33 @@ fetch 后 origin 上无 fix/r16-w8-upstream、无 L11 tcp4 修正提交（wip/fe
 | — | fix/r16-w8-upstream / N3 | 未出现 | 待审 |
 
 注：批 26+27 可按 I2 建议合成一次 push 204680f（待 52962166103 build 绿 + 52961697277 结束）（推断，省一次 PR run）。wire 并入批次时以批 28 头为基（若已推）。
+
+## §130 第十六轮 V1 预备：V2-d 差分（tc 目的地决策更新）与 run 补读
+
+### 130.1 V2-d 差分 wip/feat/r16-v1-diff@d8c5c78（基于 wire@261e21c，只加测试文件）
+- 文件 `native/core-ebpf/tc/tests/goref_tc_policy_v2d.rs`：`policy::update_destination_decisions`（W1–W8）对 sing-ebpf 57b271b
+  `UpdateLocal/SharedDestinationDecisions` → `updateDestinationCIDRPolicy`（internal/core/tc.go:1089-1196、decision.go:11-26、policy_runtime.go:158-244）。
+  Go 驱动在仓库外（`goref-tc-policy-v2d.test`，`GOREF_DRIVER=1`，`TestGorefV2dDriver`，57b271b 副本 internal/core 包内测试文件，`go test -c -tags with_ebpf`），
+  跑真实内核 LPM trie 与真实 control array map（需 root）；故障用内核自身：小 max_entries 的 trie（插入 ENOSPC）、BPF_MAP_FREEZE 的 control map（写 EPERM）。
+  每步比：是否出错、错误全文、changed、usable/rebuild、enabled、flags、两 scope 内存记录、四个 trie 内容。零 Go（确认）。
+- 结果（确认，本机 root，GOTOOLCHAIN=auto go1.26.11）：512 例×2、4096 例 **0 差异**（在下条 V2d-1 关闭容量上报的前提下）；无 CK_GOREF_BIN 时跳过、通过。
+- **差异 V2d-1（确认）**：Rust `config/src/ruleset.rs::replace_cidr_policy_map_with_capacity` 在 `current + additions > capacity`（生产 populate_sys 报 max_entries）时先删部分 removals 再插入；
+  57b271b 无 `replaceCIDRPolicyMapWithCapacity`，`replaceCIDRPolicyMap`（policy_runtime.go:192-244）总是先插后删，满则 ENOSPC 失败并回滚。
+  复现：`CK_V2D_CAPACITY=1`，例 caps=[1,0,0,0]，local 10.0.0.0/8 → 10.1.0.0/16：Go `update TC IPv4 bypass CIDR map: no space left on device`，Rust Ok(true)。
+  影响（推断）：仅当 bypass trie 满到 256 附近时 Rust 成功而上游失败；Rust 先删还会在删插之间短暂漏判。**必改（点名 b1b-b，非阻塞 wire 合入）**：对齐基线（去掉 pre-delete，capacity 不参与顺序），
+  或若该函数来自其他上游版本有意保留，则在 MIGRATION.md 登记来源与理由；改后把测试里 capacity() 恢复为真实 cap 并删 `CK_V2D_CAPACITY` 开关。
+- 未覆盖（确认）：放回失败（W8 invalidate 路径，真实 map 无法让回滚失败；W8 差异已由 §125 代码确认）、LPM 拒绝、256 条容量错误；HA7 UpdateHostAddresses 未做差分（§128.4 代码确认）；
+  isolated 模式差分未做（本段用量到线）。
+
+### 130.2 run 补读（确认，作业表/日志）
+- 52962506484 wire@261e21c 七作业全绿（core、build success）→ **§124 可合前提关闭**。
+- 52963759477 d8-status@f10f9a3：六作业 success，ext 日志 diagnostics::tests h1–h8 + registered 共 10 passed；build queued → §128.1 只差 build。
+- 52963934067 批 28@8756930：core-ebpf 见 ha8_close_clears_the_host_address_record ok、tc_sweep_reports_independent_map_validity ok；只差 core。
+- 52962842153 d8@936e6e0：只差 core。
+- origin 未出现 fix/r16-w8-upstream、L11 tcp4 修正、N3 分支；fix/r16-d8-status 仍 f10f9a3（确认）。
+
+### 130.3 可合清单更新（以 §129.3 为准，仅改状态）
+- wire@261e21c：CI 前提已满足（在批 27 之后、tc-close-host 之前）。
+- d8-status@f10f9a3：待 52963759477 build。批 28：待 52963934067 core、52962842153 core。
+- wip/feat/r16-v1-diff@d8c5c78：单测试文件，可在 wire 之后随任一批合（推断；CI 中无 CK_GOREF_BIN 即跳过）。
+- L11@0d406c0 仍不可合（tcp4）。
