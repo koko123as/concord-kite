@@ -19,6 +19,23 @@
 //! | PB4 | `SharedRedirectCandidate`: the load's selection (`bpf_redirect_peer` requested, `pass` / `fail`, the peer-load rejection) and `peerProgramLoaded`; the zero selection when the object has no shared Ethernet program | tc_redirect.go:28-57 |
 //! | PB5 | `PrivateLookupReady` follows the listener state and the control's TCP / UDP flags | tc.go:1351-1366 |
 //! | PB6 | native netkit programs and the private lookup gate are not loaded by this port yet: `LoadNetkitDeliveryPrograms` / `LoadPrivateLookup` fail with `native netkit delivery is not available in this port`, which `attachNativeDelivery` turns into `netkit_hook_unavailable` and the clsact path (interim, B2-H part 4) | tc.go:1325-1349, 1376-1411 |
+//!
+//! Decision (B6, until B7 ports `LoadPrivateLookup` / `LoadNetkitDeliveryPrograms`):
+//! `PrivateLookupReady` is not held false. It stays Go's (tc.go:1351-1366), so with the B6 listener
+//! registration it turns true once every enabled family is in the SOCKMAP. Reference: sing-ebpf
+//! 57b271b `runtime/tc_delivery_hooks.go:38-57` (`attachIsolatedHooks` rejects a failed
+//! `attachNativeDelivery` as `netkit_hook_unavailable`, closes the hooks and goes on to TCX /
+//! clsact on the same netkit pair) and :103-112 (`attachNativeDelivery` sets the private generation
+//! and then fails at `LoadPrivateLookup`); NetProxy dfa0788 has no logic of its own here (it runs
+//! the `socket_assign` plane of that sing-ebpf). Reason: the PB6 interim error is handled exactly
+//! like the not-ready error: the netkit candidate is not failed (no veth fallback forced), no
+//! private lookup, generation or private UDP lookup is left (`private_generation()` is `None`
+//! without a lookup), only the rejection's detail reads `native netkit delivery is not available in
+//! this port` instead of `native netkit requires registered SOCKMAP listeners`. Holding it false
+//! would add a special case Go does not have, for no behavioural gain (its only reader, upstream
+//! and here, is `attachNativeDelivery`, tc_delivery_hooks.go:109). Tests:
+//! `delivery_hooks_tests::b6_private_lookup_ready_without_loader_falls_back_like_not_ready`,
+//! `listener_prod_tests::b6_private_lookup_ready_with_interim_native_loads`.
 
 use core_ebpf_selfbypass::selection::BackendSelection;
 

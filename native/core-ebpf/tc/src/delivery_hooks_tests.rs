@@ -209,6 +209,7 @@ struct B {
     udp: bool,
     candidate: (BackendSelection, bool),
     load_err: Option<TcError>,
+    private_err: Option<TcError>,
 }
 
 impl B {
@@ -220,6 +221,7 @@ impl B {
             udp: false,
             candidate: Default::default(),
             load_err: None,
+            private_err: None,
         }
     }
 }
@@ -262,6 +264,9 @@ impl HookBackend for B {
     }
     fn load_private_lookup(&mut self, peer: u32, generation: u32) -> Result<Owned, TcError> {
         self.log.lock().unwrap().push(format!("load_private_lookup:{peer}/{generation}"));
+        if let Some(e) = self.private_err.clone() {
+            return Err(e);
+        }
         Ok(res(&self.log, "private_lookup", 40, None))
     }
     fn load_netkit_delivery_programs(&mut self, peer: bool, reserved: bool) -> Result<Vec<Owned>, TcError> {
@@ -579,4 +584,50 @@ fn k10_probe_shared_redirect() {
         h.probe_shared_redirect(&pair("veth"), &mut k2, &mut b).unwrap_err().message,
         "detach TC peer probe: busy"
     );
+}
+
+/// B6 decision (review queue A3): with registered SOCKMAP listeners `PrivateLookupReady` is true,
+/// and the native netkit path goes on to `LoadPrivateLookup`, which this port does not have yet
+/// (B7) and so fails with `NATIVE_NETKIT_UNAVAILABLE`. That failure is the one Go handles for a
+/// native attach that fails (tc_delivery_hooks.go:38-57, :103-112): rejected
+/// `netkit`/`setup`/`netkit_hook_unavailable`, the hooks closed, TCX then clsact tried on the same
+/// netkit pair. The candidate is not failed and nothing private is left: no lookup, no generation,
+/// no private UDP lookup. Only the rejection's detail differs from the not-ready case.
+#[test]
+fn b6_private_lookup_ready_without_loader_falls_back_like_not_ready() {
+    let run = |ready: bool| {
+        let (mut k, mut b, mut h) = setup();
+        b.private_ready = ready;
+        b.udp = true;
+        b.private_err = Some(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE));
+        k.fail.insert("tcx".into(), KernelError::errno(libc::EOPNOTSUPP));
+        h.attach(&pair("netkit"), &mut k, &mut b).unwrap();
+        let s = h.hook_selection.clone();
+        let attempts: Vec<(String, String, String)> =
+            s.fallback_attempts.iter().map(|a| (a.candidate.clone(), a.stage.clone(), a.reason.clone())).collect();
+        assert_eq!(
+            attempts,
+            [
+                ("netkit".to_owned(), "setup".to_owned(), "netkit_hook_unavailable".to_owned()),
+                ("tcx".to_owned(), "attach".to_owned(), "tcx_hook_unavailable".to_owned())
+            ]
+        );
+        assert_eq!((s.selected.as_str(), s.stage.as_str()), ("clsact", "attach"));
+        assert!(h.private_lookup.is_none() && h.private_lookup_link.is_none());
+        // `private_generation()` is `None` without a private lookup: no rebuild on a generation change
+        assert!(!h.udp_private_lookup);
+        assert!(h.netkit_programs.is_empty());
+        (s.fallback_attempts[0].detail.clone(), k.entries())
+    };
+    let (ready_detail, ready_log) = run(true);
+    assert_eq!(ready_detail, crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE);
+    assert!(ready_log.contains(&"load_private_lookup:21/7".to_owned()));
+    assert!(!ready_log.iter().any(|e| e.starts_with("load_netkit") || e.starts_with("netns")));
+    let (not_ready_detail, not_ready_log) = run(false);
+    assert_eq!(not_ready_detail, "native netkit requires registered SOCKMAP listeners");
+    assert!(!not_ready_log.iter().any(|e| e.starts_with("load_private_lookup")));
+    // past the native attempt both runs take the same steps
+    let tail =
+        |log: &[String]| log.iter().filter(|e| !e.starts_with("load_private_lookup")).cloned().collect::<Vec<_>>();
+    assert_eq!(tail(&ready_log), tail(&not_ready_log));
 }

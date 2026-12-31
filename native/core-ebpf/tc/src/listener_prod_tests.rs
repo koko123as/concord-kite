@@ -151,3 +151,24 @@ fn lp4_socket_protocol() {
     let mut m = MissingListenerMap;
     assert_eq!(m.update(0, 3).unwrap_err().message, "eBPF object is missing map tc_listener_sockets");
 }
+
+/// B6 decision: once every enabled family is in the SOCKMAP, `PrivateLookupReady` is true as in Go
+/// (tc.go:1351-1366) and is not held false; the native netkit loads then fail with
+/// `NATIVE_NETKIT_UNAVAILABLE` until B7 (tc.go:1325-1349, 1376-1411), which the delivery hooks
+/// fall back from (`delivery_hooks_tests::b6_private_lookup_ready_without_loader_falls_back_like_not_ready`).
+#[test]
+fn b6_private_lookup_ready_with_interim_native_loads() {
+    use crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE;
+    use crate::delivery_hooks::HookBackend;
+    let s = Sockets::default();
+    let mut b = backend(Some(&s));
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    b.register_tcp_listener(false, tcp.as_raw_fd()).unwrap();
+    b.register_udp_listener(false, udp.as_raw_fd()).unwrap();
+    assert!(HookBackend::private_lookup_ready(&b));
+    let e = HookBackend::load_private_lookup(&mut b, 21, 7).err().unwrap();
+    assert_eq!(e.message, NATIVE_NETKIT_UNAVAILABLE);
+    let e = HookBackend::load_netkit_delivery_programs(&mut b, false, false).err().unwrap();
+    assert_eq!(e.message, NATIVE_NETKIT_UNAVAILABLE);
+}
