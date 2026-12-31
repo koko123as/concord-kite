@@ -272,12 +272,24 @@ fn pk_privileged_prepare_load_attach_close() {
     let path = format!("{root}/kite-cg-pk-{}", std::process::id());
     std::fs::create_dir(&path).unwrap();
     let pins = crate::pin_dir::ReplacementPinDir::create().expect("bpffs");
+    // the self-bypass socket map the cgroup objects reuse (as rp_privileged_load_attach_update_close)
+    let mut attr = [0u32; 30];
+    attr[0] = 1;
+    attr[1] = 8;
+    attr[2] = 4;
+    attr[3] = 16384;
+    attr[4] = 1;
+    // SAFETY: BPF_MAP_CREATE with a zero-padded attr.
+    let fd = unsafe { libc::syscall(libc::SYS_bpf, 0, attr.as_mut_ptr(), std::mem::size_of_val(&attr)) };
+    assert!(fd >= 0);
+    // SAFETY: the new map is ours.
+    let bypass = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
     let policy = CompiledPolicy::default();
     let lpm = |_: &str, _: usize| Ok(());
     let objects = fixtures;
     let mut kernel = ProdCgroupPrepareKernel::new(
         &objects,
-        None,
+        Some(bypass.as_fd()),
         pins.path().to_owned(),
         CgroupMapRequest {
             capacity: CgroupMapCapacity::COMPACT,
@@ -285,7 +297,7 @@ fn pk_privileged_prepare_load_attach_close() {
             local_port_entries: 0,
             force_ipv4: 0,
             force_ipv6: 0,
-            self_bypass: false,
+            self_bypass: true,
         },
         &policy,
         &lpm,
