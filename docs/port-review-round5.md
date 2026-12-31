@@ -2468,3 +2468,27 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 - 因而「integrate + L11 + N3」的发布 concord 在 TC 模式下：PrepareTC 成功、TC 程序把流量导向监听 socket，但没人 accept → 握手进 backlog 后挂起，比现在的明确失败更糟（推断，未真机）。上游 listener.go:104-111 在 ListenTCP 后立即 `go loopTCPIn`，没有这种中间态。
 - **结论：N3 有条件通过**。合入前提 = L11@4a70a82 已合 **且** b1b-a 的 L11 余项「ext 侧启动 accept 循环 + newTCConnection」已审已合（UDP 收包循环同理，若 TC UDP 监听在同一路径上也需一并，推断）；可与该余项同批，但不得早于它。integrate 批 30 **不要**带 N3。
 - merge-tree（确认）：f2c7574 对 integrate/ebpf@5eca3e1、对「5eca3e1 + L11@4a70a82」均无冲突。
+
+## §134 第十七轮：fix/r16-d8-status @03ab05d（GET /ebpf 回包改 daemon 形状，H1–H9）→ **通过（空值语义与 EmitUnpopulated 一致）；附键名更正，非阻塞须登记**（review-r17）
+
+对象：03ab05d = f10f9a3（§128.1 已审）+ 单提交 `fix(core-ebpf-ext): answer GET /ebpf with the daemon response shape (d.8)`，3 文件：ext/src/diagnostics.rs、config/src/runtime_diagnostics.rs（仅注释）、docs/next-gaps/03 d.8 行。零 Go 为空（确认）。§128.1 非阻塞 1–3 均已处理。
+
+### 134.1 无监听时回 `{schema_version:40, inbounds:[], kernel_runtime:null}` —— 空值语义与上游一致（确认）
+- 上游 sing-box e04d310 daemon/started_service_ebpf.go:11-35：服务未启动 → `os.ErrInvalid`（:16-18）；已启动则 `response := &EBPFDiagnosticsResponse{SchemaVersion: 40}`（:19），无 inbound manager 或无 provider 时 `Inbounds` 为 nil、`KernelRuntime` 为 nil 原样返回（:20-22、:23-34）；
+  started_service_ebpf_test.go:351-366 断言 Deep=true 时 schema 版本与 0 个 inbound。
+- cmd/sing-box/cmd_api_ebpf.go:37-41 用 `protojson.MarshalOptions{UseProtoNames, EmitUnpopulated}`：EmitUnpopulated 下空 repeated 印 `[]`、未设的消息字段印 `null`、int32 零值也印（protojson 语义，推断来自 Go protobuf 文档，未本机跑）。故上游此时内容 = inbounds 空数组 + kernelRuntime null + 版本 40，**与 kite 的 `inbounds:[]`、`kernel_runtime:null` 一致，deep 与否相同**（kite h2 两种 deep 均断言，确认）。
+- H2 决定「控制器在即服务已启动 → 无 os.ErrInvalid 对应，不回 404」成立：钩子只在 concord 控制器运行时可达（推断），客户端可区分「无监听」与「无路由」；注释已改引 :16-22 与 test:351-366（§128.1 非阻塞 2 关闭）。
+- 非 deep 时条目与顶层都印 `kernel_runtime: null`（H3，response() 对条目 `entry("kernel_runtime").or_insert(Null)`），对应 protojson 对 `EBPFInboundDiagnostics.kernelRuntime`（proto 字段 73）与 `EBPFDiagnosticsResponse.kernelRuntime`（字段 2）的 EmitUnpopulated（§128.1 非阻塞 3 关闭，确认）。
+- H4/H9：deep 时条目带 kernel runtime 并 `merge_kernel_runtime` 进顶层；对照 started_service_ebpf.go:29-31、:298-336 逐条一致：空聚合以 `{ObservedAt: current, MapOccupancy{Status:"pass"}}` 起（:299-301）、ObservedAt 取 max（:302）、program/map 按 id 去重追加（:303-323）、非空 Error 覆盖（:324-326）、rank pass0/unknown1/warning2/degraded3 取更差（:327-330，未列状态记 0，Rust `status_rank` 同）、非空 ProgramsError 覆盖（:332-334）；h9 覆盖不变原条目（test:420-433）（确认）。
+  细差（推断，无影响）：上游比较毫秒整数，Rust 比 RFC3339 到纳秒；同一毫秒内取较晚者，上游输出本就截到毫秒。
+
+### 134.2 更正 §128.1 H7「snake_case 与上游一致」——**键名与上游 CLI 输出不一致（确认），非阻塞**
+- daemon/started_service.proto:892-896、:973-994 的字段名就是 camelCase（`inbounds`、`kernelRuntime`、`schemaVersion`、`instanceID`、`observedAt`、`fakeIPICMPReply`…，started_service.pb.go:8161-8163 `name=schemaVersion`），`UseProtoNames:true` 印的是这些 proto 名，所以上游 `sing-box api ebpf` 实际是 `{"inbounds": [], "kernelRuntime": null, "schemaVersion": 40}`；
+  另 int64（`observedAt` 毫秒）在 protojson 里是 JSON 字符串。kite 外壳用 `schema_version / inbounds / kernel_runtime`，条目沿用 adapter/ebpf.go:94-110 的 Go json 标签（snake_case、`observed_at` 时间文本、omitempty）——这是 `EBPFRuntimeDiagnostics` 的 encoding/json 形状，不是 daemon 的 protojson 形状。§128.1 把两者混为一谈，此处更正。
+- 影响（推断）：NetProxy 不读 `api ebpf`/GET /ebpf（`grep -rn 'schemaVersion\|schema_version\|kernelRuntime\|api ebpf'` 于 NetProxy dfa0788 无命中，确认）；concordd 诊断走 `tools ebpf status --json`（Q4 定案），GET /ebpf 当前无消费者。
+- **决定（按 NetProxy 逻辑：NetProxy 无规定 → 保留现行，登记）**：保留 adapter 的 snake_case 键与时间文本，外壳取 daemon 结构；理由：条目模型 `config::runtime_diagnostics` 已按 adapter json 标签移植并测过，换成 protojson 要改全部字段命名、int64 字符串化与 EmitUnpopulated 全字段输出，无消费者收益。
+  **必改（非阻塞，不挡合入；指派 b1b-a 随 diag-snapshot 小件）**：① diagnostics.rs 模块头 H7 去掉「`UseProtoNames` → snake_case」的说法，改写为上述决定并注 started_service.proto:892-896、adapter/ebpf.go:94-110；② MIGRATION.md 登记一行「GET /ebpf：外壳同 daemon，键名/时间编码用 adapter encoding/json 而非 protojson（camelCase、int64 字符串）」。
+
+### 134.3 CI 与合入（确认）
+- run 52964728347（wip/ci/r16-d8-status-2 @03ab05d）七作业全绿含 build；core-ebpf-ext 日志 `diagnostics::tests::{h1,h2_no_listener_answers_the_schema_version_only,h3_plain_request_prints_null_kernel_runtime,h4_deep_adds_and_merges_kernel_runtime,h5,h6,h7_response_shape_and_upstream_keys,h8,h9_merge_deduplicates_shared_resources,registered_with_the_extensions}` 全 ok，11 passed。
+- 父 936e6e0（d8-maintenance）已在 integrate/ebpf（批 28）；`git merge-tree origin/integrate/ebpf(5eca3e1) 03ab05d` 无冲突。**可合**，与 L11/W8 无文件交叉（推断），可同批 30。
