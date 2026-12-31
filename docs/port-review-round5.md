@@ -1750,3 +1750,27 @@ CI（确认）：PR #36 / 该分支此前无 cc64d66 的 run（release.yml 只�
 - 建议实现（后续 N1-d2，小改动）：让 `apps::pkg_uids` 在名单非空时返回读错误（`fs::read` 的 Err），eb_spec 用它填 `pkg_list_err`，去掉单独的 `File::open` 预检（同时消除先 open 后 read 的 TOCTOU）；单测把 CONCORD_PKG_LIST 指向一个目录，断言生成失败且文本以「读取 Android 应用 UID 失败: 」开头。§100 非阻塞②（出错时仍 warn 未安装应用）可顺带处理。
 
 结论：**通过 @37b8b9d，可与 integrate@46dc926 无冲突合并（确认）**；I1 可做。§100 非阻塞①定为后续按 NetProxy 修（N1-d2），不挡 I1。
+
+## 104. R3 wip/feat/b1b-b2r c513a8c（A1：§96/§101②③ 按需取 fd）+ 3a44ac3（A2：merge integrate@46dc926）— 通过 @3a44ac3（review）
+
+审的 SHA：c513a8c、3a44ac3（b2r 当前头）。对照 sing-ebpf 57b271b runtime/tc_dataplane.go、internal/core/tc.go。
+
+c513a8c：
+- 机制（确认）：新 trait `ProgramFds { icmp_echo_reply_enabled(role), program_fd(role) }`；生产实现 `BackendPrograms { backend, framing }` 构造时不读任何 fd，`program_fd` 才调 `TcBackend::program_fd`（= Go `programFD`，tc.go:1424-1435：backend 关闭或程序未加载返回 -1 且不置位，否则置 `programsExposed=true` 再返回 FD）。旧的 `role_programs()`（一次读 local+shared 两个 fd）已删除，`git grep role_programs` 在 3a44ac3 为空。
+- fd 只在挂 filter 时取（确认）：`update_interface_attachment` 的步骤表只放「是否需要/slot/角色/错误上下文」，循环里 `if !wanted || slot 已占 { continue }` 之后才 `programs.program_fd(filter_role)`。对应 Go 更新路径 tc_dataplane.go:671-680（链接/重编号/MAC 策略/类型检查都在任何 fd 之前）与 :711-745（`role.local && attachment.localFilter == nil` 时才把 `rawTCBackend(backend).LocalEgressProgramFD(framing)` 作为 attachSlotFilter 实参求值）；挂接路径 :491-546（ensure clsact 之后按 Local → LocalICMP → Shared → SharedICMP 逐个求值）。顺序一致（确认）。
+- 三个入口都改了（确认）：`ProdReconcileOps::update_attachment`、`::attach`（dataplane_ops_prod.rs）、启动路径 `dataplane_prod::lock_and_attach`（`let programs = BackendPrograms { backend, framing }`，tc_dataplane.go:332-351）。其余 `.program_fd(` 调用只剩 delivery_hooks / delivery_backend_prod（交付钩子各自在挂接时取，属 §90 已审范围）与 backend 内部探测，不涉及 TC filter 预读（确认）。
+- programs_exposed 置位时机（确认）：在被挂的那个 filter 挂接调用之前一刻取 fd 时置位，与 Go 相同（Go 也是实参求值即置位，即便随后 attachSlotFilter 失败）。拒绝于首个 filter 之前（重编号、MAC 策略、链接消失）、更新时所有 filter 已在、只摘掉角色——均不置位；local-only 只读 local。注意：「只在真正挂 filter 后置位」应理解为「只在要挂某 filter 时取其 fd 时置位」，挂接本身失败（如 fail_attach 于 sb_tc_local）仍已置位，这与 Go 一致，不是偏差（确认）。
+- ICMP：生产 `icmp_echo_reply_enabled` 恒为 `ICMP_ECHO_REPLY_ENABLED=false`、ICMP 角色 fd -1，与 Go `backend.ICMPEchoReplyEnabled()` 为 false 时不进分支等价（未加载 icmp_echo_reply 对象，模块头既有「推断」偏差）（确认）。
+- 单测覆盖（确认，本机均跑过）：attach::descriptors_are_read_only_for_the_filters_attached（拒绝前不读；local-only 读 [Local, LocalIcmp]；已有 filter 不再读；摘角色不读；挂接失败停在失败步）；dataplane_ops_prod O1（构造不置位、读后置位、未加载程序 -1 且不置位、关闭后 -1）；O10 update / attach / lock_and_attach 三个用例（链接不存在、重编号、MAC 策略拒绝均不置位；shared-only 只读 shared fd 24；partial backend 证明 local-only 不读 shared）。行号注释指向 tc_dataplane.go:332-351/455-466/491-546/671-680/711-745、tc.go:1424-1435，与上游一致（确认）。
+- §101③：MIGRATION.md 新增「core-ebpf：B2-R 诊断未带的两项选择」：`attachment`（TCX 不做，按规则不移植）、`shared_redirect`（待 B2d 接诊断时补并加对照用例），去向清楚（确认）。
+- 零 Go、Conventional、身份 fk-box bot（确认）。
+
+3a44ac3（merge 46dc926 into b2r）：
+- `git merge-tree --write-tree c513a8c 46dc926` 结果树 6b1a791 与 3a44ac3 树 88e7dff 仅差 tc/tests/goref_dk2.rs 3 处：`TcNamespace` 包 `Arc::new`、`ProdDeliveryKernel::new(Some(ns.clone()))`。这是 integrate 侧 goref_dk2（DK14–DK17）与 b2r 91e4a5a 改 `ProdDeliveryKernel::new` 签名（§101 已审 Arc 化）的语义冲突修正，必要且最小（确认）。
+  非阻塞：合并提交信息只写「chore: merge …」，未提这处手工修正（队列 A2 已记）；建议以后在合并提交正文写一行。
+
+验证（3a44ac3）：
+- 本机（确认）：`cargo +stable fmt --all --check` rc 0；CI 同命令 `cargo +stable test --release -j1 -p core-ebpf-tc`：lib 468 passed / 0 failed / 15 ignored，集成测试 14 passed（goref_* 含 integrate 带来的 goref_dk/dk2/delivery 等，无 CK_GOREF_BIN 时按设计跳过 Go 侧），合计 482 passed / 15 ignored，与 A2 自报一致。
+- CI（确认）：推 wip/ci/review-b2r-3a44ac3 并 dispatch release.yml，run 52947528311。core-ebpf-privileged-tc（job 163928722698）success：「Privileged core-ebpf-tc tests」15 passed；integrate 带来的「Delivery hook / handle kernel steps (KITE_TC_REQUIRE_FEATURES=1)」6 passed（runner CONFIG_NETKIT=y，未跳过 hp2_hp4_netkit_links）。concordd、panel、core-ebpf-ext success；core-ebpf（job 163928722081）success，「TC runtime tests (unprivileged)」lib 468 passed / 15 ignored + 集成 14 passed，与本机一致。core（sing-box 源码构建）读取时仍在跑，与本节无关。
+
+结论：**c513a8c、3a44ac3 通过 @3a44ac3（确认）**。§96 必改与 §101 ②③ 已满足；§101 ① 见 §102（cc64d66）且 3a44ac3 本机同命令复跑通过。b2r@3a44ac3 满足 I2 合入前置（§101 三条件 + R3）。§101 非阻塞（lock_and_attach 二次 link 查询竞态、S2–S4 缺成功全路径特权用例）仍挂着，不挡合入。
