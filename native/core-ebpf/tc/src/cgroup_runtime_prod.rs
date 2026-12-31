@@ -17,6 +17,8 @@
 //!   loaded programs' descriptors; the detach on close uses the same attachments.
 //! - RP4 the close steps: the reader once, the detach (only with attachments), then programs and
 //!   maps, the cgroup file, the slot (cgroup_lifecycle.go:18-32).
+//! - RP5 the backend handle's load keeps the network state's generation in the control and records
+//!   the port there; a closed handle answers EBADF (cgroup_program.go:20-36).
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -160,6 +162,33 @@ impl CgroupRuntimeClose for ProdCgroupRuntime {
     fn close_slot(&mut self) -> Result<(), String> {
         self.slot.close();
         Ok(())
+    }
+}
+
+/// RP5: `LoadPrograms(port)` / `Attach()` on the listener's backend handle, under `b.access`. A
+/// successful load also records the port in the network state (`b.listenerPort`,
+/// cgroup_program.go:36), which every later control rewrite (host addresses, network reset)
+/// writes again.
+impl crate::cgroup_lifecycle::CgroupBackend<ProdCgroupRuntime> {
+    pub fn load_programs(
+        &self,
+        port: u16,
+        objects: CgroupObjects<'_>,
+        pin_dir: PathBuf,
+        netns_cookie: u64,
+        self_bypass: Option<&dyn CgroupSelfBypass>,
+    ) -> Result<(), TcError> {
+        self.with_state(|s| {
+            let rt = s.network.runtime.as_mut().ok_or_else(TcError::closed)?;
+            rt.load.network_generation = s.network.network_generation;
+            rt.load_programs(port, objects, pin_dir, netns_cookie, self_bypass)?;
+            s.network.listener_port = port;
+            Ok(())
+        })
+    }
+
+    pub fn attach(&self) -> Result<(), TcError> {
+        self.with_state(|s| s.network.runtime.as_mut().ok_or_else(TcError::closed)?.attach_programs())
     }
 }
 

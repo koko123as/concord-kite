@@ -128,3 +128,24 @@ fn rp4_production_backend_is_a_listener_backend() {
     fn backend<T: core_ebpf_config::cgroup_network::CgroupNetworkBackend + 'static>() {}
     backend::<crate::cgroup_lifecycle::CgroupBackend<ProdCgroupRuntime>>();
 }
+
+/// RP5: cgroup_program.go:20-23 — a closed handle refuses the load and the attach with EBADF.
+#[test]
+fn rp5_closed_handle_refuses_load_and_attach() {
+    use crate::cgroup_lifecycle::CgroupBackend;
+    use core_ebpf_config::cgroup_network::CgroupNetworkState;
+    let mut network: CgroupNetworkState<ProdCgroupRuntime> = CgroupNetworkState {
+        runtime: None,
+        rebuild_required: None,
+        network_generation: 1,
+        listener_port: 0,
+        host: Default::default(),
+    };
+    network.listener_port = 0;
+    let b = CgroupBackend::new(network, Box::new(|| {}));
+    let objects = fixtures;
+    let e = b.load_programs(7890, &objects, "/x".into(), 0, None).unwrap_err();
+    assert_eq!(e, TcError::closed());
+    assert_eq!(b.attach().unwrap_err(), TcError::closed());
+    b.with_state(|s| assert_eq!(s.network.listener_port, 0));
+}
