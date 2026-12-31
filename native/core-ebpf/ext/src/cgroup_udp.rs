@@ -18,6 +18,7 @@
 //! | X3 | the reader stage starts a reader in `ringbuf` mode: each event is released from the listener's UDP NAT, then enqueued on the running scheduler; a read error warns and signals the scheduler | lifecycle_start.go:464-484 |
 //! | X4 | a thread that cannot be spawned fails the stage with its error (推断; tested where the thread is spawned: config UR20 / RL6 / C17) | — |
 //! | X5 | the backend published once stays for the listener's later starts until replaced | lifecycle_start.go:279-286 (`i.cgroupBackend`) |
+//! | X6 | the production backend publishes its UDP side and its stat reader together | lifecycle_start.go:279-286, diagnostics_snapshot.go:364-374 |
 
 use std::sync::Arc;
 
@@ -37,11 +38,28 @@ pub struct CgroupUdpState {
     /// `i.cgroupRecoveryQueueOverflows` / `i.cgroupRecoveryQueueOverflowAt` (inbound.go), kept
     /// for the listener's life like the Go fields.
     pub overflow: Arc<CgroupRecoveryOverflow>,
+    /// `cgroupBackend.UDPReleaseStat` for `GET /ebpf` (X6; diagnostics_snapshot.rs N11).
+    pub stats: Option<UdpStatReader>,
 }
+
+/// `backend.UDPReleaseStat(stat)` by its `CgroupUDPStat` index.
+pub type UdpStatReader = Arc<dyn Fn(u32) -> Result<u64, String> + Send + Sync>;
 
 /// X5: lifecycle_start.go:279-286, the started backend's UDP side for the recovery stages.
 pub fn publish_cgroup_udp_backend(state: &mut CgroupUdpState, backend: CgroupUdpBackend) {
     state.backend = Some(backend);
+}
+
+/// X6: lifecycle_start.go:279-286 with the production backend
+/// (`core_ebpf_tc::cgroup_udp_prod` U7): its UDP side for the recovery stages and its stat reader
+/// for `GET /ebpf`.
+pub fn publish_prod_cgroup_udp_backend(
+    state: &mut CgroupUdpState,
+    backend: Arc<core_ebpf_tc::cgroup_lifecycle::CgroupBackend<core_ebpf_tc::cgroup_runtime_prod::ProdCgroupRuntime>>,
+) {
+    let (udp, published) = core_ebpf_tc::cgroup_udp_prod::prod_cgroup_udp_backend(backend);
+    publish_cgroup_udp_backend(state, published);
+    state.stats = Some(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string())));
 }
 
 /// X1, X2, X4: lifecycle_start.go:133 `i.startCgroupRecoveryScheduler(cgroupBackend)`.
@@ -215,6 +233,28 @@ mod tests {
         (sink.release_socket)(9);
         (sink.warn)("x".into());
         assert_eq!(warned.lock().unwrap().as_slice(), ["x"]);
+    }
+
+    /// X6 — lifecycle_start.go:279-286, diagnostics_snapshot.go:364-374 (a closed production
+    /// backend: published, no release ring, its stats unsupported)
+    #[test]
+    fn x6_production_backend_publishes_udp_side_and_stats() {
+        let backend = Arc::new(core_ebpf_tc::cgroup_lifecycle::CgroupBackend::new(
+            core_ebpf_config::cgroup_network::CgroupNetworkState {
+                runtime: None,
+                rebuild_required: None,
+                network_generation: 0,
+                listener_port: 0,
+                host: Default::default(),
+            },
+            Box::new(|| {}),
+        ));
+        let mut state = CgroupUdpState::default();
+        publish_prod_cgroup_udp_backend(&mut state, backend);
+        let published = state.backend.as_ref().expect("published");
+        assert_eq!(published.release.udp_userspace_cleanup_mode(), "deadline");
+        assert!(published.recovery.is_closed());
+        assert_eq!((state.stats.as_ref().unwrap())(7), Err("operation not supported".into()));
     }
 
     /// X5 — lifecycle_start.go:279-286

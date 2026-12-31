@@ -136,6 +136,7 @@ impl Inner {
             self_bypass: owned.self_bypass.as_ref().map(|t| t.registry().clone()),
             sweep: Some(owned.start.sweep_diagnostics.clone()),
             cgroup_overflow: owned.start.cgroup_udp.overflow.clone(),
+            cgroup_stats: owned.start.cgroup_udp.stats.clone(),
         }
     }
 

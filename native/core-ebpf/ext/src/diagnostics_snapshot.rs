@@ -80,8 +80,9 @@
 //! - N9 the listener's cgroup recovery queue overflow count and, once there was one, its time
 //!   (diagnostics_snapshot.go:252-256).
 //! - N10 with a cgroup backend and a running recovery scheduler, its reclaim block and cgroup
-//!   counters (:334-363; `core_ebpf_config::udp_recovery` UR22). The cgroup UDP admission stats
-//!   (`UDPReleaseStat`, :364-375) wait for the backend's map reads.
+//!   counters (:334-363; `core_ebpf_config::udp_recovery` UR22).
+//! - N11 with a published cgroup backend, the six admission-failure fields of `udp.nat` from its
+//!   per-CPU stats (`UDPReleaseStat`, :364-374; UR23), set after the NAT sums.
 //!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
@@ -90,8 +91,8 @@
 //! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
 //! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
 //! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
-//! cgroup UDP admission stats (:364-375), counters other than the recovery ones and their samples,
-//! the last error (:100-121, :170-204, :323-325, :364-375, :377-447).
+//! cgroup counter sample (:375), counters other than the recovery ones and their samples, the last
+//! error (:100-121, :170-204, :323-325, :375, :377-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -119,7 +120,7 @@ use crate::diagnostics::ProviderSlot;
 use crate::interfaces::{InboundWorkers, SharedInterfaces};
 use crate::tc_udp::{TcUdpStats, UdpStatsView};
 use core_ebpf_config::udp_recovery::{
-    apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
+    apply_cgroup_admission_stats, apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
 };
 
 /// S10: the kernel-runtime error while no owner is handed in.
@@ -177,6 +178,8 @@ pub struct RuntimeView {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N10: `i.cgroupRecovery().Diagnostics()` with a cgroup backend (None otherwise).
     pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// N11: `backend.UDPReleaseStat` of the published cgroup backend (None without one).
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 impl Default for RuntimeView {
@@ -194,6 +197,7 @@ impl Default for RuntimeView {
             tc_extra: Default::default(),
             cgroup_overflow: Arc::default(),
             cgroup_recovery: None,
+            cgroup_stats: None,
         }
     }
 }
@@ -329,6 +333,10 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     view.cgroup_overflow.apply(&mut d.recovery);
     if let Some(state) = &view.cgroup_recovery {
         apply_cgroup_recovery_diagnostics(&mut d.recovery, state);
+    }
+    // N11: :364-374 (the sample error's `recordCounterSample`, :375, is not wired)
+    if let Some(read) = &view.cgroup_stats {
+        let _sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| read(stat));
     }
     finish_diagnostics(&mut d);
     d
@@ -496,6 +504,8 @@ pub struct RuntimeParts {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N10
     pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// N11
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -528,6 +538,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         tc_extra: parts.tc_extra,
         cgroup_overflow: parts.cgroup_overflow,
         cgroup_recovery: parts.cgroup_recovery,
+        cgroup_stats: parts.cgroup_stats,
     }
 }
 
@@ -547,11 +558,17 @@ pub struct ListenerRuntime {
     pub sweep: Option<Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>>,
     /// N9: the listener's recovery queue overflow counters.
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N11: the published cgroup backend's stat reader (`CgroupUdpState::stats`).
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 impl ListenerRuntime {
     pub fn view(&self) -> RuntimeView {
-        let mut parts = RuntimeParts { cgroup_overflow: self.cgroup_overflow.clone(), ..Default::default() };
+        let mut parts = RuntimeParts {
+            cgroup_overflow: self.cgroup_overflow.clone(),
+            cgroup_stats: self.cgroup_stats.clone(),
+            ..Default::default()
+        };
         let mut cgroup_recovery = None;
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -795,6 +812,7 @@ mod tests {
             self_bypass: None,
             sweep: None,
             cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -880,8 +898,32 @@ mod tests {
             self_bypass: None,
             sweep: None,
             cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
         };
         assert!(r.view().cgroup_recovery.is_none());
+    }
+
+    /// N11 — diagnostics_snapshot.go:364-374: the published backend's stats replace the NAT sums'
+    /// admission fields; a failed stat reads 0.
+    #[test]
+    fn n11_cgroup_admission_stats() {
+        let read: crate::cgroup_udp::UdpStatReader =
+            Arc::new(|stat| if stat == 4 { Err("EOPNOTSUPP".into()) } else { Ok(u64::from(stat)) });
+        let mut view = RuntimeView { cgroup_stats: Some(read), ..Default::default() };
+        view.udp.nat.udp_peer_admission_failures = 100;
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
+        let n = &d.udp.nat;
+        assert_eq!(
+            (
+                n.redirect_admission_failures,
+                n.udp_token_admission_failures,
+                n.udp_token_reverse_failures,
+                n.udp_peer_admission_failures,
+                n.tcp_peer_admission_failures,
+                n.udp_recovery_admission_failures
+            ),
+            (3, 3, 0, 5, 6, 7)
+        );
     }
 
     /// N3 — udp_nat.go:505-507, adapter/ebpf.go:329-334: no NAT reads zero, and the cgroup-only
