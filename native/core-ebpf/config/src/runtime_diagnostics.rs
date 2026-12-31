@@ -867,7 +867,7 @@ pub struct EbpfInboundDiagnostics {
 }
 
 /// started_service_ebpf.go::GetEBPFDiagnostics for the single `kite-ebpf` listener. None means no
-/// eBPF listener is running (the diagnostics hook answers 404). The caller applies the 2s request
+/// eBPF listener is running (the diagnostics hook then answers no inbounds). The caller applies the 2s request
 /// timeout by cancelling `ctx`.
 pub fn get_ebpf_diagnostics(
     provider: Option<&dyn EbpfDiagnosticsProvider>,
