@@ -96,7 +96,9 @@ impl RedirectRouteSys for Fake {
             .w()
             .routes
             .iter()
-            .filter(|r| r.family == family && (table == 0 || r.table == table) && (protocol == 0 || r.protocol == protocol))
+            .filter(|r| {
+                r.family == family && (table == 0 || r.table == table) && (protocol == 0 || r.protocol == protocol)
+            })
             .cloned()
             .collect())
     }
@@ -194,7 +196,13 @@ fn rr2_conflicts() {
     own.link_index = ETH;
     own.protocol = LOCAL_ROUTE_PROTOCOL;
     let default = RouteEntry { family: AF_INET, dst: Some(p("0.0.0.0/0")), link_index: ETH, ..Default::default() };
-    let other = RouteEntry { family: AF_INET, dst: Some(p("127.192.0.0/10")), link_index: ETH, route_type: 1, ..Default::default() };
+    let other = RouteEntry {
+        family: AF_INET,
+        dst: Some(p("127.192.0.0/10")),
+        link_index: ETH,
+        route_type: 1,
+        ..Default::default()
+    };
     assert!(redirect_route_conflict(LO, &pre, &[], &[own.clone(), default.clone()]).is_ok());
     assert_eq!(
         redirect_route_conflict(LO, &pre, &[], &[own, default, other]).unwrap_err(),

@@ -292,7 +292,9 @@ pub fn local_route_prefixes(
 
 /// The redirect routes as a closeable dependency (lifecycle_close.go:58, redirect_route.go:55-64
 /// `removeLocalRoutes`): kept for the next close while routes or user slots are still held.
-pub struct LocalRoutesResource(pub core_ebpf_tc::redirect_route::LocalRouteSet<core_ebpf_tc::redirect_route::ProdRedirectRouteSys>);
+pub struct LocalRoutesResource(
+    pub core_ebpf_tc::redirect_route::LocalRouteSet<core_ebpf_tc::redirect_route::ProdRedirectRouteSys>,
+);
 
 impl Resource for LocalRoutesResource {
     fn name(&self) -> &str {
