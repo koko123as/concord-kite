@@ -2221,6 +2221,7 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 ### 122.2 补读
 - §119：run 52960142245 core（build-core）**success**（确认，20:1x 读）→ wire@d572048 可合前提满足。build 作业（gen.rs）该 run 晚起、in_progress，不属 §119 前提（推断无关）。
 - §121：节内「读于 20:2x CST」系笔误，实为 20:10 CST 读取（确认）。该 run build 作业仍 in_progress，结论不变；integrate 推批 26 前以 batch26 预跑 run 52961624963 全绿为准。
+- §121 再补读（确认）：run 52958473554 build 作业 **success** → 该 run 七作业全绿，§115 前提完全关闭。
 
 ### 122.3 wire@1b56988（`merge: wip/feat/b1b-b7k (f0bcb1a) into wip/feat/b1b-b2d-wire`）预审 — 代码层面无问题，待 CI 与 A1 后续（w3 merge + RuleSetHost.backends）再成批复核
 - prepare_prod.rs 补 `later_loads: Some(later_loads(&objects))`，`later_loads()` = `AyaLaterLoads::new(objects.private_lookup.map(Arc::from))`（pin_root 默认 bpffs 根），即 §118.8 要求的字段；新增单测 `k2_later_loads_carry_the_private_lookup_object`（确认）。N3 期间 `built_in_tc_objects()` 仍为 None，生产 PrepareTC 先于此失败，行为不变（确认）。
