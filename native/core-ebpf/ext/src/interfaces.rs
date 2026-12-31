@@ -14,6 +14,7 @@
 //! bypass rule set, as upstream does for a pure cgroup data plane.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -52,6 +53,9 @@ pub struct Interfaces {
     /// `tcBackend()` under its own lock (`tcDataPlaneAccess`), republished whenever `tc` changes,
     /// so the janitor and the rule sets never take this lock for it (review §113).
     pub tc_backend: CurrentTcBackend,
+    /// counters.go:22-23 `sharedReconcileFailures` (review §153 K5): failed shared packet-rewrite
+    /// reconcile passes, read by the diagnostics without this lock.
+    pub shared_reconcile_failures: Arc<AtomicU64>,
 }
 
 impl Interfaces {
@@ -128,6 +132,8 @@ pub fn system_interface_addresses() -> Vec<IpAddr> {
 /// The inbound's parts a round calls, on the running system.
 pub struct SystemEnv {
     pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// [`Interfaces::shared_reconcile_failures`]; `None` where no reconcile runs (health check).
+    pub shared_reconcile_failures: Option<Arc<AtomicU64>>,
 }
 
 impl InterfaceEnv for SystemEnv {
@@ -144,6 +150,12 @@ impl InterfaceEnv for SystemEnv {
     fn request_assignment_maintenance(&mut self) {
         if let Some(request) = &self.maintenance {
             request();
+        }
+    }
+    /// interface_reconcile.go:147 `i.counters.sharedReconcileFailures.Add(1)` (review §153 K5).
+    fn shared_reconcile_failed(&mut self) {
+        if let Some(counter) = &self.shared_reconcile_failures {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
     fn log(&mut self, level: EventLevel, line: String) {
@@ -180,7 +192,10 @@ impl Updater {
         let outcome = {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+            let mut env = SystemEnv {
+                maintenance: i.maintenance.clone(),
+                shared_reconcile_failures: Some(i.shared_reconcile_failures.clone()),
+            };
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
@@ -211,7 +226,7 @@ impl TcInterfaceUpdater for Updater {
         let healthy = self.channel.is_cancelled() || {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv { maintenance: None };
+            let mut env = SystemEnv { maintenance: None, shared_reconcile_failures: None };
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
@@ -358,7 +373,10 @@ impl TcInterfaceMonitor {
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
-                let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+                let mut env = SystemEnv {
+                    maintenance: i.maintenance.clone(),
+                    shared_reconcile_failures: Some(i.shared_reconcile_failures.clone()),
+                };
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
                 interface_updated(
                     &mut i.state,
@@ -450,5 +468,24 @@ impl Resource for WorkersResource {
             b.stop();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod k5_tests {
+    use super::*;
+
+    /// review §153 K5: interface_reconcile.go:147 `i.counters.sharedReconcileFailures.Add(1)`,
+    /// read back as counters.go:49 `SharedReconcileFailures`.
+    #[test]
+    fn k5_shared_reconcile_failure_is_counted() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut env = SystemEnv { maintenance: None, shared_reconcile_failures: Some(counter.clone()) };
+        env.shared_reconcile_failed();
+        env.shared_reconcile_failed();
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        let mut none = SystemEnv { maintenance: None, shared_reconcile_failures: None };
+        none.shared_reconcile_failed();
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 }

@@ -429,6 +429,7 @@ impl EbpfExecutor<'_> {
                     shared: None,
                     maintenance: None,
                     tc_backend,
+                    shared_reconcile_failures: Default::default(),
                 }))
             })
             .clone()
