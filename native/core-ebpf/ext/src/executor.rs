@@ -572,7 +572,7 @@ impl EbpfExecutor<'_> {
         let source = crate::tc_dataplane::janitor_store_source(self.state.tc_backend.clone());
         let handle = crate::tc_maintenance::start_tc_assignment_janitor(
             self.state.tc_backend.get().is_some(),
-            core_ebpf_tc::flow_sweep::CurrentSweeper(source),
+            core_ebpf_tc::assignment_store::CurrentSweeper(source),
             warnings,
             self.state.sweep_diagnostics.clone(),
         )
