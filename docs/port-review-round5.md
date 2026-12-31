@@ -1176,3 +1176,14 @@ tc_dataplane.go、tc_netlink.go；sagernet/netlink b006b90 link_linux.go（nl）
 - 复跑（确认，review 本地 detached @16314bc，ckbuild 2）：fmt --all --check 0；core-ebpf-tc lib 396 passed / 6 ignored。
 结论：**a16c32b..16314bc 通过，可放行到 wip/feat/b1b-ext-7@16314bc**；偏差 ①–③ 非阻塞交 b1b；B7③ 留 B2-K/B2-H 送审。
 注意：16314bc 的 delivery_tests 期望仍是 Rust errno 文本（9 处），与 742ab3d 同批合入时须同时改写（§73）。
+
+## 75. ext-7 增量 16314bc..700736f（B7-1 f65bd7a、B7-2 700736f）— 通过
+
+对照 sing-ebpf 57b271b runtime/tc_isolated_delivery.go:353-380（inspectIsolatedLinks）、:424-428（repairIsolated）、tc_delivery_host.go:157-166（IsTCDeliveryInterface）。
+- f65bd7a B7-1（确认）：inspect 出错改返回 `(false, true, Err)`。Go inspectIsolatedLinks 每个错误出口都带 `false`（:362/:373），故 `return false, !live, err`
+  恒为 replace=true，与 Rust 一致，§71 D16 偏差关闭。新单测覆盖 host 查询错误（EPERM）与 ns 进入错误两路；未改既有断言。
+- 700736f B7-2（确认）：delivery.rs 的实现删去，改 `pub use core_ebpf_probe::default_iface::is_tc_delivery_interface`；probe 版（default_iface.rs:589-592，
+  前缀 `sbt`、后缀 8、字节长度判定 + 小写十六进制）与 Go `CutPrefix` + `len(suffix)` + IndexFunc 等价，与已删 Rust 版逐行等价。D4 单测保留并加两条与
+  本模块常量 `TC_REDIRECT_NAME_PREFIX`/`TC_DELIVERY_NAME_SUFFIX_LENGTH` 对齐的断言，§72 重复函数项关闭。
+- 复跑（确认，review 本地 detached @700736f，ckbuild 2）：fmt --all --check 0；core-ebpf-tc lib 397 passed / 6 ignored。
+结论：**通过，可放行到 wip/feat/b1b-ext-7@700736f**。注意 d24（465a2ed）期望仍为 Rust errno 文本，N-B6b（910f140）只改到 3a40e14 的 8 处（§76）。
