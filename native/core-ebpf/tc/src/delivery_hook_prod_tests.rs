@@ -330,7 +330,7 @@ pub(crate) fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
 /// The cls_bpf step: a kernel with sch_ingress (clsact) but without cls_bpf refuses the `bpf`
 /// classifier with ENOENT; it is skipped like a missing clsact instead of failing (review §91).
 /// A throwaway filter on the host end, removed again.
-fn cls_bpf(k: &mut ProdDeliveryKernel, index: i32) -> bool {
+pub(crate) fn cls_bpf(k: &mut ProdDeliveryKernel, index: i32) -> bool {
     let program = load_test_program(BPF_PROG_TYPE_SCHED_CLS, 0, 0);
     let r = k.attach_filter(index, program.as_raw_fd(), "sb_cls_probe", 0x7ffe, 0x7ffe).map(|mut f| f.close().unwrap());
     kernel_has("cls_bpf", r.map_err(kind_unsupported))
