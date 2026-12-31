@@ -2791,3 +2791,16 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 4. **PR run 52972959569（integrate/ebpf@0d53a9e）**：七作业全绿，completed/success（确认）——批 30 推送前提之一满足。
 
 **结论：三者代码/合并均通过；推送仍按 CI：52974974305 + 52975060409 全绿（若追加 ha7-1 则以追加后的新预跑为准）+ fetch 确认 integrate/ebpf 仍 0d53a9e。netproxy 等 52974864030 build。**
+
+## §152 第十八轮：Q3d 补读 CI + 小审批 31b/32b 合并（review-r18 第 2 段，读于 2026-12-31 约 22:15 CST）
+
+1. **已完结（确认）**：
+   - run 52972312470（diag-runtime@6d0f8c0）：七作业全绿（build 收绿）→ §147/§150.1 的「仅差 build」关闭，diag-runtime 入批前提满足。
+   - run 52971997394（l11-ext-3@e3d4890）：七作业全绿 → 可删 wip/ci/r17-l11-ext-3。
+   - 批 32 预跑 run 52975060409（wip/ci/r18-integrate-batch32@ddf267d）ext 作业（job 164020159794）：`tc_accept_runtime_tests::no_runtime_is_an_error ok`、`inside_a_runtime_returns_its_handle ok`、`tc_conn::tests::route_metadata_fields ok`、`tc_conn::tests::new_connection_without_backend_closes ok`，`34 passed; 0 failed` → 批 32 的 ext 三项硬指标在新合并上满足。
+2. **未完结（确认，读时状态）**：52973394370（ha7-1）仅 core 运行中、build 未出；52972584422（l11-ext-4）仅 build 运行中；52974864030（netproxy）core/core-ebpf 运行中、build 未出；52974974305（批 31@1178fa7）core/core-ebpf 运行中；52975060409（批 32@ddf267d）core/core-ebpf 运行中、build 未出；新预跑 52975537248（批 31b@6ade611）、52975541756（批 32b@d02153c）刚起。后续读数见下一节。
+3. **wip/integrate/batch31 @6ade61113d14377892458f45d073b35f9b7cc060（1178fa7 + de1cf59）→ 合并通过（确认）**：唯一冲突 native/core-ebpf/config/src/ruleset.rs 测试 `test_policy_update_error…`（1054 行附近）：保留 v2d1 侧的真实失败文本 `delete 192.0.2.0/24 refused\nput back 10.0.0.0/8 refused` 与 log/set 断言，HA7-1 侧 parts 断言改为同两成员——与 map.go:451-453 `Unwrap() []error` 的「parts=[update, rollback]」一致（§149.1.a），未丢任何断言。作者 fk-box bot、无 Co-authored-by。
+4. **wip/integrate/batch32-r18 @d02153c（ddf267d + 6ade611）→ 合并通过（确认）**：`--remerge-diff` 无冲突无手改；零 Go；6ade611 为其祖先。
+5. **推送条件（不变）**：以 52975537248 + 52975541756 全绿为准（含 52975541756 的 ext 三项与 build 过 N3 tc/build.rs）；旧预跑 52974974305/52975060409 仅作参考，旧批 32 的 ext 已绿可预期新批同绿（推断）。
+
+**结论：diag-runtime、l11-ext-3 CI 关闭；批 31b/32b 合并通过；其余 run 待完结后续节补。**
