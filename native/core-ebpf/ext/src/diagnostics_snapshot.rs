@@ -51,14 +51,38 @@
 //!   `health_status` — `needs_reconcile` when a rebuild is required, else `waiting_for_interface`
 //!   with no attachment, else `attached`; all left empty without a TC data plane.
 //!
+//! B1d remainder (NAT and self-bypass statistics, sing-box e04d310):
+//! - N1 `udp.nat` is the sum of the local UDP NAT's diagnostics and the shared packet-rewrite
+//!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
+//!   this build has no shared rewrite NAT (K3), so only the local (TC) NAT is added.
+//! - N2 the NAT's diagnostics are the service's counters (`udpNATService.diagnostics`,
+//!   udp_nat.go:504-529; field mapping ported and tested in core_ebpf_udp_nat::service) and they
+//!   reach the response JSON under `udp.nat` (adapter/ebpf.go:156, :311-335).
+//! - N3 a listener with no UDP NAT (nil service) reports zero (udp_nat.go:505-507), and the
+//!   cgroup-only admission failures stay zero and out of the JSON (`omitempty`,
+//!   adapter/ebpf.go:329-334; read only with a cgroup backend, diagnostics_snapshot.go:340,
+//!   :368-373, which this build does not start).
+//! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:326).
+//! - N5 `udp.reply_sockets` is the reply-socket pool's snapshot (diagnostics_snapshot.go:376,
+//!   udp_reply_socket_pool.go:97).
+//! - N6 the self-bypass block is filled only when the local path is enabled and a self-bypass
+//!   registry runs (diagnostics_snapshot.go:69-72): decision/producer/visibility/cleanup/
+//!   attachment/reclaim backends, fallback reason and attempts, reclaim counters, storage
+//!   failures and cookie fallbacks (:73-95; `StorageWriteFails` → `storage_failures`).
+//! - N7 `reclaim_last_at` is set only when the registry recorded a reclaim (non-zero unix
+//!   nanoseconds), `time.Unix(0, ns)` (diagnostics_snapshot.go:96-99).
+//! - N8 the registry's backend selections are added under `selections` with the `self.` prefix
+//!   (`appendBackendSelections`, diagnostics_snapshot.go:74, :472-484).
+//!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
-//! — and leave the rest at its zero value until their owners exist): selections (the `tc.`
-//! entries of :127 included), self-bypass, cgroup/UDP state (the cgroup and shared rewrite start
-//! stages refuse in this build, so no running listener has them), the TC health-check and
-//! reconcile times with the `degraded` / `recovering` adjustments of `health_status`, the network
-//! generation and the sweep counters (:206-270), counters and their samples, recovery history
-//! (:71-121, :170-281, :323-447).
+//! (S14), and since B1d the UDP NAT / reply-socket / self-bypass statistics — and leave the rest at
+//! its zero value until their owners exist): the `tc.` and cgroup selections (:127), cgroup and
+//! shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so no running
+//! listener has them), `udp.receive` (the read loops keep no batch statistics yet), the TC
+//! health-check and reconcile times with the `degraded` / `recovering` adjustments of
+//! `health_status`, the network generation and the sweep counters (:206-270), counters and their
+//! samples, recovery history (:100-121, :170-281, :323-325, :334-375, :377-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -72,13 +96,19 @@ use core_ebpf_config::runtime_diagnostics::{
 };
 
 use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, ScopeState};
-use core_ebpf_config::runtime_diagnostics::EbpfBypassRuleSetBackendState;
 use core_ebpf_config::runtime_diagnostics::EbpfTcStatus;
+use core_ebpf_config::runtime_diagnostics::{
+    EbpfBackendSelection, EbpfBypassRuleSetBackendState, EbpfSelfBypassDiagnostics, EbpfSelfBypassFallbackAttempt,
+};
+use core_ebpf_selfbypass::selection::FallbackAttempt;
+use core_ebpf_selfbypass::self_bypass::{SelfBypass, SelfBypassDiagnostics};
 use core_ebpf_tc::interfaces::{SharedDataPlaneOps as _, TcDataPlaneOps as _};
 use core_ebpf_tc::tc_diagnostics::TcDiagnostics;
+use std::collections::BTreeMap;
 
 use crate::diagnostics::ProviderSlot;
 use crate::interfaces::{InboundWorkers, SharedInterfaces};
+use crate::tc_udp::{TcUdpStats, UdpStatsView};
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -125,6 +155,10 @@ pub struct RuntimeView {
     pub shared_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
     /// `tcDataPlane.TCDiagnostics()`; `None` without a TC data plane (S14).
     pub tc: Option<TcDiagnostics>,
+    /// The local UDP path's statistics (N1–N5).
+    pub udp: UdpStatsView,
+    /// `runtime.selfBypass.Diagnostics()` (None: no registry runs) (N6–N8).
+    pub self_bypass: Option<SelfBypassDiagnostics>,
 }
 
 impl Default for RuntimeView {
@@ -137,6 +171,8 @@ impl Default for RuntimeView {
             local_bypass_rule_set: clean.clone(),
             shared_bypass_rule_set: clean,
             tc: None,
+            udp: UdpStatsView::default(),
+            self_bypass: None,
         }
     }
 }
@@ -230,6 +266,10 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     d.shared.enabled = spec.shared_enabled();
     if d.local.enabled {
         d.local.data_plane = spec.local.as_str().to_string();
+        if let Some(self_bypass) = &view.self_bypass {
+            append_backend_selections(&mut d.selections, "self.", &self_bypass.selections);
+            d.self_bypass = self_bypass_diagnostics(self_bypass);
+        }
     }
     if d.shared.enabled {
         d.shared.data_plane = spec.shared.as_str().to_string();
@@ -257,8 +297,66 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     };
     d.local.bypass_rule_set = l;
     d.shared.bypass_rule_set = s;
+    // N1-N5 (diagnostics_snapshot.go:326, :328, :376); the shared rewrite NAT (:332) is not in
+    // this build (K3)
+    d.udp.session_count = view.udp.session_count;
+    d.udp.nat.add(&view.udp.nat);
+    d.udp.reply_sockets = view.udp.reply_sockets;
     finish_diagnostics(&mut d);
     d
+}
+
+fn fallback_attempt(a: &FallbackAttempt) -> EbpfSelfBypassFallbackAttempt {
+    EbpfSelfBypassFallbackAttempt {
+        candidate: a.candidate.clone(),
+        stage: a.stage.clone(),
+        reason: a.reason.clone(),
+        detail: a.detail.clone(),
+    }
+}
+
+/// diagnostics_snapshot.go:73-99 (N6, N7).
+pub fn self_bypass_diagnostics(s: &SelfBypassDiagnostics) -> EbpfSelfBypassDiagnostics {
+    const NS: i64 = 1_000_000_000;
+    EbpfSelfBypassDiagnostics {
+        decision: s.decision_backend.clone(),
+        producer: s.producer_backend.clone(),
+        visibility: s.visibility_backend.clone(),
+        cleanup: s.cleanup_backend.clone(),
+        attachment: s.attachment_backend.clone(),
+        reclaim: s.reclaim_backend.clone(),
+        fallback_reason: s.fallback_reason.clone(),
+        fallback_attempts: s.fallback_attempts.iter().map(fallback_attempt).collect(),
+        reclaim_attempts: s.reclaim_attempts,
+        reclaimed_sockets: s.reclaimed_sockets,
+        reclaim_failures: s.reclaim_failures,
+        storage_failures: s.storage_write_failures,
+        cookie_fallbacks: s.cookie_fallbacks,
+        reclaim_last_at: (s.reclaim_last_at != 0)
+            .then(|| Timestamp::from_unix(s.reclaim_last_at.div_euclid(NS), s.reclaim_last_at.rem_euclid(NS) as u32)),
+    }
+}
+
+/// appendBackendSelections (N8, diagnostics_snapshot.go:472-484).
+pub fn append_backend_selections(
+    target: &mut BTreeMap<String, EbpfBackendSelection>,
+    prefix: &str,
+    states: &core_ebpf_selfbypass::selection::BackendSelections,
+) {
+    for (name, state) in states {
+        target.insert(
+            format!("{prefix}{name}"),
+            EbpfBackendSelection {
+                requested: state.requested.clone(),
+                probed: state.probed.clone(),
+                verified: state.verified,
+                selected: state.selected.clone(),
+                stage: state.stage.clone(),
+                fallback_reason: state.fallback_reason.clone(),
+                fallback_attempts: state.fallback_attempts.iter().map(fallback_attempt).collect(),
+            },
+        );
+    }
 }
 
 /// Go `crypto/rand.Text`: 26 characters of the standard base32 alphabet (S1).
@@ -369,6 +467,10 @@ pub struct RuntimeParts {
     pub tc: Option<TcDiagnostics>,
     /// `localBypassRules` / `sharedBypassRules` (None: never started, Go's zero state)
     pub scopes: Option<BypassRuleSetScopes>,
+    /// N1–N5
+    pub udp: UdpStatsView,
+    /// N6–N8
+    pub self_bypass: Option<SelfBypassDiagnostics>,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -396,6 +498,8 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         local_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.local, &local_backends),
         shared_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.shared, &shared_backends),
         tc: parts.tc,
+        udp: parts.udp,
+        self_bypass: parts.self_bypass,
     }
 }
 
@@ -407,6 +511,10 @@ pub struct ListenerRuntime {
     pub workers: Arc<Mutex<InboundWorkers>>,
     pub local_socket_assign: bool,
     pub shared_socket_assign: bool,
+    /// N1–N5: the started UDP path (empty until it starts).
+    pub udp: TcUdpStats,
+    /// N6–N8: `i.selfBypass`
+    pub self_bypass: Option<Arc<SelfBypass>>,
 }
 
 impl ListenerRuntime {
@@ -427,6 +535,8 @@ impl ListenerRuntime {
             w.bypass.clone()
         };
         parts.scopes = bypass.map(|b| b.lock().0.clone());
+        parts.udp = self.udp.read();
+        parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -611,6 +721,7 @@ mod tests {
             default_interface: "wlan0".into(),
             tc: Some(TcDiagnostics { attachment_count: 1, ..Default::default() }),
             scopes: Some(scopes),
+            ..Default::default()
         };
         let v = runtime_view(parts, true, false);
         assert_eq!(v.tc.as_ref().map(|t| t.attachment_count), Some(1));
@@ -639,8 +750,155 @@ mod tests {
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
             local_socket_assign: true,
             shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
         };
-        assert_eq!(r.view().attachments.len(), 0);
+        let v = r.view();
+        assert_eq!(v.attachments.len(), 0);
+        assert_eq!((v.udp, v.self_bypass), (UdpStatsView::default(), None));
+    }
+
+    fn nat(write_packets: u64) -> core_ebpf_config::runtime_diagnostics::EbpfUdpNatDiagnostics {
+        core_ebpf_config::runtime_diagnostics::EbpfUdpNatDiagnostics {
+            active_sessions: 2,
+            created_sessions: 5,
+            queue_byte_capacity: 1 << 20,
+            write_packets,
+            send_busy_drops: 1,
+            socket_release_events: 3,
+            ..Default::default()
+        }
+    }
+
+    /// N1, N2, N4, N5 — diagnostics_snapshot.go:326, :328, :376; adapter/ebpf.go:156, :311-335:
+    /// the local NAT, the session count and the reply sockets land under `udp` in the snapshot
+    /// and in its JSON.
+    #[test]
+    fn n1_n2_udp_nat_reaches_get_ebpf() {
+        let mut view = RuntimeView::default();
+        view.udp.session_count = 4;
+        view.udp.nat = nat(9);
+        view.udp.reply_sockets.count = 2;
+        view.udp.reply_sockets.peak = 3;
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        assert_eq!(d.udp.nat, nat(9));
+        assert_eq!((d.udp.session_count, d.udp.reply_sockets.count, d.udp.reply_sockets.peak), (4, 2, 3));
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["udp"]["nat"]["write_packets"], 9);
+        assert_eq!(json["udp"]["nat"]["active_sessions"], 2);
+        assert_eq!(json["udp"]["nat"]["send_busy_drops"], 1);
+        assert_eq!(json["udp"]["nat"]["socket_release_events"], 3);
+        assert_eq!(json["udp"]["session_count"], 4);
+        assert_eq!(json["udp"]["reply_sockets"]["peak"], 3);
+    }
+
+    /// N3 — udp_nat.go:505-507, adapter/ebpf.go:329-334: no NAT reads zero, and the cgroup-only
+    /// admission failures (no cgroup backend in this build) are left out of the JSON.
+    #[test]
+    fn n3_no_nat_is_zero_and_cgroup_admissions_are_omitted() {
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!(d.udp.nat, Default::default());
+        let json = serde_json::to_value(&d).unwrap();
+        let nat = json["udp"]["nat"].as_object().unwrap();
+        assert_eq!(nat["created_sessions"], 0);
+        for omitted in [
+            "redirect_admission_failures",
+            "udp_token_admission_failures",
+            "udp_token_reverse_failures",
+            "udp_peer_admission_failures",
+            "tcp_peer_admission_failures",
+            "udp_recovery_admission_failures",
+        ] {
+            assert!(!nat.contains_key(omitted), "{omitted}");
+        }
+    }
+
+    fn self_bypass(reclaim_last_at: i64) -> SelfBypassDiagnostics {
+        let attempt = FallbackAttempt {
+            candidate: "cgroup_storage".into(),
+            stage: "attach".into(),
+            reason: "unsupported".into(),
+            detail: "EINVAL".into(),
+        };
+        let mut selections = core_ebpf_selfbypass::selection::BackendSelections::new();
+        selections.insert(
+            "decision".into(),
+            core_ebpf_selfbypass::selection::BackendSelection {
+                requested: "userspace_control".into(),
+                probed: "unknown".into(),
+                verified: true,
+                selected: "cookie_hash".into(),
+                stage: "map_ready".into(),
+                fallback_reason: "r".into(),
+                fallback_attempts: vec![attempt.clone()],
+            },
+        );
+        SelfBypassDiagnostics {
+            selections,
+            mode: "cgroup".into(),
+            decision_backend: "d".into(),
+            producer_backend: "p".into(),
+            visibility_backend: "v".into(),
+            cleanup_backend: "c".into(),
+            reclaim_backend: "r".into(),
+            attachment_backend: "a".into(),
+            fallback_reason: "f".into(),
+            reclaim_attempts: 1,
+            reclaimed_sockets: 2,
+            reclaim_failures: 3,
+            reclaim_last_at,
+            storage_write_failures: 4,
+            cookie_fallbacks: 5,
+            fallback_attempts: vec![attempt],
+        }
+    }
+
+    /// N6, N7 — diagnostics_snapshot.go:69-99: the self-bypass block from the registry's
+    /// diagnostics, `StorageWriteFails` as `storage_failures`, `reclaim_last_at` only when set.
+    #[test]
+    fn n6_n7_self_bypass_block() {
+        let view = RuntimeView { self_bypass: Some(self_bypass(1_700_000_000_123_000_000)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        let b = &d.self_bypass;
+        assert_eq!(
+            [&b.decision, &b.producer, &b.visibility, &b.cleanup, &b.reclaim, &b.attachment, &b.fallback_reason]
+                .map(|s| s.as_str()),
+            ["d", "p", "v", "c", "r", "a", "f"]
+        );
+        assert_eq!(
+            (b.reclaim_attempts, b.reclaimed_sockets, b.reclaim_failures, b.storage_failures, b.cookie_fallbacks),
+            (1, 2, 3, 4, 5)
+        );
+        assert_eq!(b.fallback_attempts.len(), 1);
+        assert_eq!(
+            (b.fallback_attempts[0].candidate.as_str(), b.fallback_attempts[0].detail.as_str()),
+            ("cgroup_storage", "EINVAL")
+        );
+        assert_eq!(b.reclaim_last_at, Some(Timestamp("2023-11-14T22:13:20.123Z".into())));
+        let none = self_bypass_diagnostics(&self_bypass(0));
+        assert_eq!(none.reclaim_last_at, None);
+        // the local path disabled: no self-bypass block, no `self.` selections (:69-72)
+        let view = RuntimeView { self_bypass: Some(self_bypass(0)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite), "", view);
+        assert_eq!(d.self_bypass, EbpfSelfBypassDiagnostics::default());
+        assert!(d.selections.is_empty());
+        // no registry: nothing either
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!(d.self_bypass, EbpfSelfBypassDiagnostics::default());
+    }
+
+    /// N8 — diagnostics_snapshot.go:74, :472-484: the registry's selections under `self.`.
+    #[test]
+    fn n8_self_bypass_selections_are_prefixed() {
+        let view = RuntimeView { self_bypass: Some(self_bypass(0)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
+        assert_eq!(d.selections.keys().collect::<Vec<_>>(), ["self.decision"]);
+        let s = &d.selections["self.decision"];
+        assert_eq!(
+            (s.requested.as_str(), s.probed.as_str(), s.verified, s.selected.as_str(), s.stage.as_str()),
+            ("userspace_control", "unknown", true, "cookie_hash", "map_ready")
+        );
+        assert_eq!((s.fallback_reason.as_str(), s.fallback_attempts.len()), ("r", 1));
     }
 
     /// S11 — the listener's register/unregister around its life (H8)

@@ -87,6 +87,8 @@ pub struct StartState {
     pub lookup_counters: Arc<core_ebpf_tc::tc_conn::AssignmentLookupCounters>,
     /// `i.tcpWarnings` / `i.udpWarnings` the TC connections use.
     pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
+    /// The started UDP path's NAT, client table and reply sockets `GET /ebpf` reads (N1–N5).
+    pub udp_stats: crate::tc_udp::TcUdpStats,
 }
 
 /// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
@@ -444,12 +446,12 @@ impl EbpfExecutor<'_> {
                     shared: None,
                     maintenance: None,
                     tc_backend,
+                    udp_resets: Default::default(),
                     fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
                         fakeip_icmp_reply: spec.fakeip_icmp_reply,
                         local_ipv6: spec.local_ipv6,
                         fakeip_v6: spec.fakeip_v6,
                     },
-                    udp_resets: Default::default(),
                 }))
             })
             .clone()
@@ -563,6 +565,8 @@ impl EbpfExecutor<'_> {
         let nat = deps.nat(timeout);
         // K8: the network change resets this NAT and its reply sockets
         self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set(&nat, &deps.sockets);
+        // GET /ebpf: udp.session_count / nat / reply_sockets (diagnostics_snapshot.rs N1-N5)
+        self.state.udp_stats.set(&nat, &deps.table, &deps.sockets);
         crate::tc_udp::start_tc_udp_loops(&self.state.tc_listeners, &deps, &nat)
     }
 

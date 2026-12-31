@@ -52,11 +52,11 @@ pub struct Interfaces {
     /// `tcBackend()` under its own lock (`tcDataPlaneAccess`), republished whenever `tc` changes,
     /// so the janitor and the rule sets never take this lock for it (review §113).
     pub tc_backend: CurrentTcBackend,
+    /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
+    pub udp_resets: crate::tc_udp::TcUdpResets,
     /// D6a: the inbound's fakeip-icmp fields, for the reconcile's
     /// `warnIfLocalFakeIPICMPIPv6Unroutable` (interface_reconcile.go:203).
     pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
-    /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
-    pub udp_resets: crate::tc_udp::TcUdpResets,
 }
 
 impl Interfaces {
