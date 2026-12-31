@@ -1219,3 +1219,25 @@ map.go:28-29、:1072-1074（`update: %w`）、internal/feature.go:13（`not supp
 - 三个合并树均等于 `git merge-tree --write-tree` 的自动合并结果（确认），即合并时未夹带手工改动；`git ls-files` 无 .go / go.mod / go.sum（确认）。
 - 本批 head_sha 75b990a 的 run 52911283605 review 查询时为 in_progress（确认）；结论以 integrate 跟进为准。
 结论：**批 14 合入 SHA 与已审一致**。下一批（I2）按 §73/§76：合 fix/errno-go-text-b6b@910f140；ext-7 再推进到 700736f 前须改 d24 期望。
+
+## 78. integrate 直接修复 dbdd519 + fix/errno-go-text-b6b 910f140..1e2041a（N-E4 c943832、N-P2 08a7cba、N-P1 1e2041a）— 通过
+
+- dbdd519（integrate/ebpf 上的单提交，非合并；确认）：run 52911283605 core 作业 `--locked` 失败的修复，只改 native/core-patches/0005 内嵌核心 Cargo.lock：
+  core-ebpf-tc 依赖列表补 `core-ebpf-selfbypass` 并调三处 hunk 头（+91/+4431/+4973）。review 脚本比对：补丁内 core-ebpf-tc/maps/probe/selfbypass/runtime-core
+  的依赖与仓库 native/core-ebpf/Cargo.lock 一致，差别只在 dev-dependencies（proptest、serde_json/serde_yaml，路径依赖的 dev 依赖不进使用方锁文件，推断正确）。
+  tc/Cargo.toml:26 确有 selfbypass 依赖（确认）。补丁应用以 CI 为准；与 1fb63d5 同处改动，netproxy 已在 b6b 合并时取两行并改 +92（队列日志，未推送，未审）。
+- c943832 N-E4（确认）：sing-ebpf internal/core/tc.go:688-690 bypass 策略写入是 cilium `bypassPolicyMap.Put`（Map.Update，map.go:1072-1074 `update: %w`
+  over wrapMapError），而 :693-695 control 写入是裸 `updateMap`。`KernelError::cilium_map_update`：可归类 errno 仍为裸 errno（errors.As 穿过包装，
+  bpf_runtime.go:38-49），否则 `update: <wrapMapError 文本>`；sys.rs 只改 bypass 一处、control 保持 `KernelError::errno`。单测四例（ENOENT/ENOMEM/524/E2BIG）
+  逐字可由上列 Go 代码推出。
+- 08a7cba N-P2（确认）：kernel_compat.go:51-57 `CiliumEBPF.NewMap` 失败原样返回；cilium map.go:383 `creating map: %w`、:678-680 EPERM 加 MEMLOCK 提示、
+  :733 `map create: %w`，内层为 wrappedErrno（ENOTSUPP→operation not supported）。EINVAL 提示分支对此 spec 不触发的判断为推断，可接受。
+- 1e2041a N-P1（确认）：不确定结果文案 `detect support for <Name>: %w`（internal/feature.go:155）；map 类型探测走 sys.MapCreate（features/map.go:68-80），
+  内层为裸 wrappedErrno；程序类型探测 probeProgram 用 `NewProgramWithOptions(LogDisabled)`（features/prog.go:24-48）→ `load program: <errno>`，
+  logBuf 为空故无 MEMLOCK 提示（prog.go:551-556 要求 `len(logBuf)>0 && logBuf[0]==0`），Rust 传 false 一致；helper 探测名 `%s for program type %s`
+  （prog.go 的 helperCache，`FnSkAssign`/`SchedCLS`）、LogLevel 1 时空日志 EPERM 加提示。
+  **小偏差（推断，非阻塞）**：Rust 以「日志去掉空白/NUL 后为空」判空，Go 只看首字节 NUL；有日志时 Go 的 ErrorWithLog 会附 verifier 日志尾行，Rust 未附——
+  均只影响诊断文本细节。另 bpf.rs 测试里 `// LogDisabled` 与下一行注释被 rustfmt 对齐到行尾（fmt 通过，观感问题，可改为独立行）。
+  MIGRATION.md 已登记 `classifications_follow_cilium` 期望改写（确认）。
+- 复跑（确认，review 本地 detached @1e2041a，ckbuild 2）：fmt --all --check 0；tc lib 391 passed / 6 ignored，probe lib 95 passed / 5 ignored。
+结论：**dbdd519 与 910f140..1e2041a 通过**；I2 可合 fix/errno-go-text-b6b 到 1e2041a（若 netproxy 推出 496a35f 合并 integrate，须另审该合并的 0005 hunk）。
