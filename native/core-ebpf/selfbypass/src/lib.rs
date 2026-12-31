@@ -259,6 +259,7 @@ pub mod outbound_port;
 mod outbound_port_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod priv_test_support;
+pub mod process_info_cache;
 pub mod process_tracker;
 #[cfg(test)]
 mod process_tracker_tests;

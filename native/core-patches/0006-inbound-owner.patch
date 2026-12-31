@@ -1,0 +1,132 @@
+concord-kite: a listener can hand the core the process that opened a flow (InboundInfo.owner, None by default); FlowState::new presets it like the Inner core owner and the router's own tuple lookup is skipped
+
+diff --git a/crates/common/src/meta.rs b/crates/common/src/meta.rs
+index e79a61b..dcab74d 100644
+--- a/crates/common/src/meta.rs
++++ b/crates/common/src/meta.rs
+@@ -140,6 +140,9 @@ pub struct InboundInfo {
+     pub special: Option<Arc<Special>>,
+     /// Whether this flow's datagrams arrive over a TCP stream (so `src` is a TCP peer port).
+     pub tcp_carried: bool,
++    /// The process that opened the flow, when the listener already knows it (by the socket it
++    /// came from); the router then takes it instead of looking the owner up by the flow's tuple.
++    pub owner: Option<Arc<ProcessInfo>>,
+ }
+ 
+ impl InboundInfo {
+@@ -154,6 +157,7 @@ impl InboundInfo {
+             user_agent: None,
+             special: None,
+             tcp_carried: false,
++            owner: None,
+         }
+     }
+ 
+diff --git a/crates/common/src/serve.rs b/crates/common/src/serve.rs
+index b744602..3060a45 100644
+--- a/crates/common/src/serve.rs
++++ b/crates/common/src/serve.rs
+@@ -77,6 +77,7 @@ impl InboundCx {
+             user_agent: None,
+             special: self.special.clone(),
+             tcp_carried: false,
++            owner: None,
+         }
+     }
+ }
+diff --git a/crates/inbound/src/ctx.rs b/crates/inbound/src/ctx.rs
+index 768f88b..600fcaa 100644
+--- a/crates/inbound/src/ctx.rs
++++ b/crates/inbound/src/ctx.rs
+@@ -244,6 +244,7 @@ impl ListenCtx {
+             user_agent: None,
+             special: self.special.clone(),
+             tcp_carried: false,
++            owner: None,
+         }
+     }
+ 
+diff --git a/crates/tunnel/src/flow.rs b/crates/tunnel/src/flow.rs
+index b57421b..1dea70d 100644
+--- a/crates/tunnel/src/flow.rs
++++ b/crates/tunnel/src/flow.rs
+@@ -118,6 +118,7 @@ impl FlowState {
+         };
+         let port = meta.dst.port();
+         let inner = meta.inbound.kind == InboundKind::Inner;
++        let owner = meta.inbound.owner.clone();
+         let special = meta.inbound.special.as_deref();
+         let special_proxy = special.and_then(|special| special.proxy.clone());
+         let special_rules = special.and_then(|special| special.rules.clone());
+@@ -131,14 +132,16 @@ impl FlowState {
+             special_proxy,
+             special_rules,
+             rematch_name: None,
+-            process: inner.then(|| {
+-                Arc::new(ProcessInfo {
+-                    uid: None,
+-                    name: CORE_NAME.to_string(),
+-                    path: String::new(),
++            process_looked_up: inner || owner.is_some(),
++            process: owner.or_else(|| {
++                inner.then(|| {
++                    Arc::new(ProcessInfo {
++                        uid: None,
++                        name: CORE_NAME.to_string(),
++                        path: String::new(),
++                    })
+                 })
+             }),
+-            process_looked_up: inner,
+             ip_resolved: false,
+             dscp,
+             observed: Observed::default(),
+@@ -370,6 +373,48 @@ mod tests {
+         })
+     }
+ 
++    // A listener that already knows the flow's process (the eBPF data plane, by the socket
++    // cookie) presets it, and the router's own tuple lookup (`route::lookup_process`, which
++    // returns at once on `process_looked_up`) is skipped: sing-box e04d310
++    // route/process_cache.go:47 (a pre-set `metadata.ProcessInfo` is not looked up again) and
++    // protocol/ebpf/tc_connection.go:59.
++    #[test]
++    fn f9_a_flow_whose_listener_knows_the_owner_keeps_it_and_skips_the_lookup() {
++        let owner = Arc::new(ProcessInfo {
++            uid: Some(10123),
++            name: "curl".to_string(),
++            path: "/system/bin/curl".to_string(),
++        });
++        let mut inbound = InboundInfo::new(InboundKind::TProxy);
++        inbound.owner = Some(owner.clone());
++        let flow = FlowState::new(FlowMeta {
++            dscp: 0,
++            network: Network::Tcp,
++            inbound,
++            src: "10.0.0.1:1000".parse().unwrap(),
++            dst: Address::new("example.com", 443),
++        });
++        assert!(flow.process_looked_up);
++        let process = flow.process.expect("the listener's owner");
++        assert!(Arc::ptr_eq(&process, &owner));
++    }
++
++    #[test]
++    fn f9_a_flow_without_a_known_owner_is_still_looked_up() {
++        let flow = state(Address::new("example.com", 443));
++        assert!(!flow.process_looked_up);
++        assert!(flow.process.is_none());
++    }
++
++    #[test]
++    fn f9_an_inner_flow_without_an_owner_is_still_the_core() {
++        let mut meta = state(Address::new("example.com", 443)).meta;
++        meta.inbound.kind = InboundKind::Inner;
++        let flow = FlowState::new(meta);
++        assert!(flow.process_looked_up);
++        assert_eq!(flow.process.expect("the core").name, CORE_NAME);
++    }
++
+     #[test]
+     fn a_proxy_flow_is_looked_up_by_the_socket_it_arrived_on() {
+         let mut flow = state(Address::new("example.com", 443));
