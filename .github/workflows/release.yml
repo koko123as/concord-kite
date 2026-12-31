@@ -272,7 +272,7 @@ jobs:
       - name: Workspace tests (unprivileged, every member)
         run: |
           set -o pipefail
-          cargo +stable test --release -j1 --workspace -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test.log"
+          cargo +stable test --release -j1 --workspace --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test.log"
 
       # the #[ignore] tests of every member (privileged: real bpf(2) through the verifier, cgroup
       # v2 attach, clsact on veths, rtnetlink, netns; abi_tables' full-build check), one thread,
@@ -281,7 +281,7 @@ jobs:
       - name: Workspace tests (privileged #[ignore], sudo, every member)
         run: |
           set -o pipefail
-          cargo +stable test --release -j1 --workspace --lib --bins --tests \
+          cargo +stable test --release -j1 --workspace --no-fail-fast --lib --bins --tests \
             --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" \
             -- --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test-priv.log"
 

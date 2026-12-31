@@ -5,7 +5,8 @@
 # workspace but left out of CI (or a directory left out of the workspace) fails here.
 # usage: tools/cargo-test-coverage.sh WORKSPACE_DIR LOG...
 #   each LOG is the output of one `cargo test --workspace ...` run; every lib, bin and test target
-#   must appear as a "Running ... (target/<profile>/deps/<target>-<hash>)" line in each LOG.
+#   must appear as a "Running ... (<dir>/<target>-<hash>)" line in each LOG (deps/ or, with the
+#   newer build-dir layout, build/<pkg>/<hash>/out/).
 set -eu
 [ $# -ge 2 ] || { echo "usage: $0 WORKSPACE_DIR LOG..." >&2; exit 2; }
 ws=$1
@@ -38,7 +39,7 @@ for log in "$@"; do
   n=0
   while read -r pkg tgt; do
     n=$((n + 1))
-    if grep -Eq "Running .*deps/${tgt}-[0-9a-f]+\)" "$log"; then
+    if grep -Eq "Running .*[/(]${tgt}-[0-9a-f]+\)" "$log"; then
       echo "ran  $pkg ($tgt) in $log"
     else
       echo "MISSING $pkg ($tgt): the test target did not run in $log" >&2

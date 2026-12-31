@@ -11,7 +11,8 @@
 //!
 //! Tracked: stack pointers (r10 + const, also through spills), constants, stores (ST/STX), loads
 //! (LDX), and the helpers that read or write stack memory: map lookups/updates (key), the socket
-//! lookups (tuple), bpf_skb_load_bytes (writes len bytes), bpf_skb_store_bytes (reads len bytes).
+//! lookups (tuple), bpf_skb_load_bytes (writes len bytes), bpf_skb_store_bytes (reads len bytes),
+//! bpf_getsockopt (writes optlen bytes of optval: the self-bypass SO_MARK probe).
 //! A BPF-to-BPF call (memset/memcpy pulled in from .text) is reported too: the programs are meant
 //! to be fully inline.
 //!
@@ -42,6 +43,7 @@ fn helper(id: i32) -> &'static [(usize, Size, bool)] {
         3 => &[(2, Fixed(4), false)],                       // map_delete_elem
         9 => &[(3, Reg(4), false)],                         // skb_store_bytes(skb, off, from, len, flags)
         26 => &[(3, Reg(4), true)],                         // skb_load_bytes(skb, off, to, len)
+        57 => &[(4, Reg(5), true)],                         // getsockopt(ctx, level, name, optval, len)
         84 | 85 | 99 => &[(2, Reg(3), false)],              // sk_lookup_tcp / _udp, skc_lookup_tcp
         _ => &[],
     }
@@ -474,6 +476,33 @@ mod tests {
             EXIT,
         ]);
         assert_eq!(analyse(&p), [(11, "helper 84 arg r2: unwritten stack bytes -8..-1 (read 16 at -16)".to_string())]);
+    }
+
+    // kite (no Python original): bpf_getsockopt writes optlen bytes of optval, which the
+    // self-bypass SO_MARK probe reads back (selfbypass cgroup_mark_probe, sing-ebpf c897f17c110c
+    // internal/core/cgroup_mark_probe.go:22-110)
+    #[test]
+    fn getsockopt_writes_its_optval() {
+        // r4 = r10; r4 += -4; r5 = 4; call getsockopt; r0 = *(u32 *)(r10 - 4)
+        let p = prog(&[
+            i(0xbf, 4, 10, 0, 0),
+            i(0x07, 4, 0, 0, -4),
+            i(0xb7, 5, 0, 0, 4),
+            i(0x85, 0, 0, 0, 57),
+            i(0x61, 0, 10, -4, 0),
+            EXIT,
+        ]);
+        assert!(analyse(&p).is_empty());
+        // optlen 2: the upper two bytes stay unwritten
+        let q = prog(&[
+            i(0xbf, 4, 10, 0, 0),
+            i(0x07, 4, 0, 0, -4),
+            i(0xb7, 5, 0, 0, 2),
+            i(0x85, 0, 0, 0, 57),
+            i(0x61, 0, 10, -4, 0),
+            EXIT,
+        ]);
+        assert_eq!(analyse(&q), [(4, "load: unwritten stack bytes -2..-1 (read 4 at -4)".to_string())]);
     }
 
     #[test]

@@ -8,7 +8,8 @@
 #   4. md5 of the objects pairwise distinct (a feature that stopped changing a variant, or one
 #      object copied twice, fails)
 #   5. golden bytes: an object whose name is in FIXTURES has the same code and relocations
-#      (llvm-objdump -d -r) as the committed fixture, and every object's code hash is the one in
+#      (llvm-objdump -d -r, Rust symbol hashes normalised) as the committed fixture, and every
+#      object's code hash is the one in
 #      GOLDEN (a code change must update tools/bpf-golden.sha256; on a mismatch the step prints
 #      the computed table to paste)
 # usage: tools/bpf-objects-check.sh [--core OBJ] [--fixtures DIR] [--golden FILE] OBJ...
@@ -66,7 +67,10 @@ md5sum "${objs[@]}"
 if [ -n "$dups" ]; then echo "identical objects:" >&2; printf '%s\n' "$dups" >&2; fail=1; fi
 endstep
 
-disasm() { "$objdump" -d -r "$1" | sed '/file format/d'; }
+# the disassembly with relocations, without the file line and with the crate disambiguator of
+# Rust v0 symbol names (`_RNvCs<hash>_2tc...`, which follows cargo's crate metadata, not the code)
+# taken out
+disasm() { "$objdump" -d -r "$1" | sed -e '/file format/d' -E -e 's/Cs[0-9A-Za-z]+_([0-9])/Cs_\1/g'; }
 
 # 5a. committed fixtures
 if [ -n "$fixtures" ]; then
