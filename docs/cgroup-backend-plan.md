@@ -23,7 +23,7 @@
 5. maps/abi/runtime/socket/netd/netns/reclaim/udp_reclaim（cgroup_maps.go 313、cgroup_abi.go 322、cgroup_runtime.go 482、cgroup_socket.go 507、cgroup_netd.go 425、cgroup_netns.go 121、cgroup_reclaim.go 80、cgroup_udp_reclaim.go 225 行）。
 6. 恢复调度器本体 UDPRecoveryScheduler（sing-ebpf runtime/udp_recovery.go:269-720：New/Start/Stop/Enqueue/RequestSweep/ReaderFailed/RequestExpirySweep、截止堆 :443-455、fallback 循环 :476-540、事件驱动 :547-712）；入站侧 startCgroupRecoveryScheduler 门控已在 runtime-core claim.rs `CgroupRecovery`（cgroup_recovery.go:14-47，MaxIdle 30s :12）；QueueOverflow 计数进诊断（diagnostics_snapshot.go:252-255）。
 7. 释放读取器 startCgroupUDPReleaseReader（lifecycle_start.go:464-490）与 cgroupReleaseWait。
-8. 接线：StartCgroupDataPlane（lifecycle_start.go:272-290）调 PrepareCgroup→LoadPrograms→Attach→initialize_cgroup_host_addresses→publish_cgroup_backend→register_cgroup_backend_resource；去掉 executor 中该阶段 not_wired；logCgroupRuntime :372。
+8. ✅ 接线编排 D3（ext `start_cgroup_data_plane` / `register_cgroup_listeners_resource`：监听器→prepare→publish+注册→C11→LoadPrograms；cgroup hook 在 cgroup 监听器 hook 之前=定案③，单测 d3_*）；⬜ 生产 `CgroupDataPlaneStart` 实现与 executor 阶段去 not_wired。原：StartCgroupDataPlane（lifecycle_start.go:272-290）调 PrepareCgroup→LoadPrograms→Attach→initialize_cgroup_host_addresses→publish_cgroup_backend→register_cgroup_backend_resource；去掉 executor 中该阶段 not_wired；logCgroupRuntime :372。
 9. route/network_ebpf.go 为 self-bypass 注册表（:14-89），与 cgroup 后端无直接依赖（已由 B1d/selfbypass 覆盖，推断）。
 
 注：仓库现有 src/cgroup.rs（旧 kited 平面，connect4/6、sendmsg4/6 + BPF_F_ALLOW_MULTI）不是上游 CgroupBackend 的移植，不可直接复用其程序集；挂载与 mount 探测部分可参考。
