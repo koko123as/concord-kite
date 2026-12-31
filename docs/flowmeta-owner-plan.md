@@ -3,7 +3,9 @@
 Status: behaviour list and design; F2–F5 (and F5's by-pid path) are implemented and tested in
 `native/core-ebpf/selfbypass/src/process_info_cache.rs` (P1–P10, generic over the owner record,
 not wired yet) and the core patch 0006 (design 1, F9) is in `native/core-patches`; the TCP ext wiring
-(design 3) is in `ext/src/process_owner.rs`; UDP (F7–F8) is not done yet: the ext crate and concord core only build in the prepared
+(design 3) is in `ext/src/process_owner.rs`; UDP: F7 is the ported client state (udp-nat `client_state.rs`
+`bind_tc_assignment` / `replace_tc_assignment`, tests `c2_shared_path_hit_needs_equal_mac`, `c6_replace_writes_cookie_mac_and_whole_binding`,
+`shared_path_tracks_the_source_mac`) and F8 is `ext/src/tc_udp.rs::session_owner` (round 21, test `f8_*`): the ext crate and concord core only build in the prepared
 core source (`cargo xtask build-core --prepare`), so both are verified by the CI core job. Every line below is checked against sing-box
 e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 
@@ -57,14 +59,16 @@ e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
    `load_or_resolve` blocks (Mutex + Condvar + readlink), so it runs in `spawn_blocking` or an
    already blocking context. The `android` flag of `find_process_info_by_pid` is a run-time
    argument (Go's `C.IsAndroid` is compile-time): pass `true` on the phone, with a unit test.
-   UDP (F7–F8) follows once the B1d UDP path (`ext/src/tc_udp.rs`) is merged.
+   UDP (F8, round 21): `TcUdpDeps::new_session` sets the session's `inbound.owner` from the client
+   state's socket cookie through the same `FlowOwners` (one cache for TCP and UDP).
 4. Owner → `ProcessInfo` (decision; reference concord crates/platform/src/owner/linux.rs:141-155
    and sing-box searcher_linux.go:131-155): `uid = Some(owner.user_id)`; `path` = the filtered
    `/proc/<pid>/exe` (empty when filtered or unreadable); `name` = the basename of `path` (the
    same rule as concord's own lookup, linux.rs:147-150). concord has **no** Android uid→package
    lookup (linux.rs gives only uid, exe path and its basename); sing-box fills the package name
-   through its package manager (`completeProcessInfo`), which this build lacks: registered as
-   not ported. Known difference (inferred, not a regression): an Android app flow gets empty
+   through its package manager (`completeProcessInfo`), ported in round 21 as
+   `process_info_cache::complete_process_info` (P11–P12, user name and package names on the owner
+   record) but not read into `ProcessInfo`: concord has no field or rule for them (no consumer). Known difference (inferred, not a regression): an Android app flow gets empty
    name/path from the eBPF owner (upstream filters `app_process` too, then names the package),
    while concord's own lookup would say `app_process64`; neither matches a PROCESS-NAME rule on
    the app's package.

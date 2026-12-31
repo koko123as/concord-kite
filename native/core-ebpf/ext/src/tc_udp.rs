@@ -48,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use concord_common::meta::{next_conn, InboundInfo, UdpFlow};
-use concord_common::{Address, FlowHandler, UdpPayload, UdpReply};
+use concord_common::{Address, FlowHandler, ProcessInfo, UdpPayload, UdpReply};
 use core_ebpf_config::runtime_diagnostics::{EbpfUdpNatDiagnostics, EbpfUdpReplySocketDiagnostics};
 use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
 use core_ebpf_config::warning_limiter::WarningLimiter;
@@ -69,6 +69,7 @@ use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpN
 use core_ebpf_udp_nat::tc_packet_writer::TcPacketWriter;
 
 use crate::interfaces::InboundWorkers;
+use crate::process_owner::FlowOwners;
 use crate::tc_dataplane::TcListeners;
 
 /// D2: `commonEBPF.TCAssignment` for the client state.
@@ -172,6 +173,8 @@ pub struct TcUdpDeps {
     /// `udpWarnings.replySocketCapacity`, `udpWarnings.cleanup`
     pub capacity_warning: Arc<WarningLimiter>,
     pub cleanup_warning: WarningLimiter,
+    /// `lookupProcessInfo` (FlowMeta F8), the same cache as the TCP path's.
+    pub owners: Arc<FlowOwners>,
 }
 
 impl TcUdpDeps {
@@ -236,10 +239,13 @@ impl TcUdpDeps {
         Some(Prepared { context: (), writer: Arc::new(writer), on_close: Some(on_close) })
     }
 
-    /// D5: `NewPacketConnectionEx` → the core.
+    /// D5: `NewPacketConnectionEx` → the core, with the session's process owner (F8).
     fn new_session(self: &Arc<Self>, session: NewSession<()>) {
         let reply: Arc<dyn UdpReply> = Arc::new(NatReply { conn: session.conn.clone() });
-        let forward = Arc::new(CoreForward { deps: self.clone(), conn_id: next_conn(), source: session.source, reply });
+        let mut inbound = self.inbound.clone();
+        inbound.owner = session_owner(&self.table, session.conn.key(), |cookie| self.owners.lookup(cookie));
+        let forward =
+            Arc::new(CoreForward { deps: self.clone(), inbound, conn_id: next_conn(), source: session.source, reply });
         session.conn.set_handler(forward);
     }
 
@@ -293,6 +299,22 @@ pub fn bind_tc_assignment(
         .map_err(|e| e.to_string())
 }
 
+/// F8: inbound_connection.go:182-186 — with the session's client state loaded, the routed
+/// connection carries `lookupProcessInfo(clientState.processSocketCookie())`
+/// (udp_client_state.go:508-512); without one, no owner and no lookup. The source MAC
+/// (`sourceMACAddress()`, :502-506) is kept by the client state (F7, udp-nat client_state) and not
+/// passed on: concord has no consumer (docs/flowmeta-owner-plan.md design 2). Decision (推断): the
+/// lookup runs on the UDP loop's thread, as Go runs it inline in `NewPacketConnectionEx`.
+pub fn session_owner(
+    table: &Table,
+    key: &UdpSessionKey,
+    lookup: impl FnOnce(Option<u64>) -> Option<Arc<ProcessInfo>>,
+) -> Option<Arc<ProcessInfo>> {
+    let state = table.load(key)?;
+    let cookie = state.process_socket_cookie();
+    lookup((cookie != 0).then_some(cookie))
+}
+
 /// D5: the core's reply path of one session.
 struct NatReply {
     conn: Arc<UdpNatConn>,
@@ -313,6 +335,8 @@ impl UdpReply for NatReply {
 /// D5: a session's datagrams into the core.
 struct CoreForward {
     deps: Arc<TcUdpDeps>,
+    /// The listener's inbound with this session's owner (F8).
+    inbound: InboundInfo,
     conn_id: u64,
     source: SocketAddr,
     reply: Arc<dyn UdpReply>,
@@ -322,7 +346,7 @@ impl UdpNatPacketHandler for CoreForward {
     fn new_packet(&self, data: Vec<u8>, destination: SocketAddr) {
         let _runtime = self.deps.runtime.enter();
         let flow = UdpFlow {
-            inbound: &self.deps.inbound,
+            inbound: &self.inbound,
             src: self.source,
             conn: self.conn_id,
             dst: Address::from(destination),
@@ -555,6 +579,41 @@ mod tests {
         assert_eq!(nat.diagnostics().socket_release_events, 1);
         drop(nat);
         r.release_socket(8);
+    }
+
+    /// F8 — inbound_connection.go:182-186, udp_client_state.go:508-512: the owner is looked up by
+    /// the loaded client state's socket cookie; cookie 0 is handed on as none (F2 then skips the
+    /// tracker); without a client state there is no lookup at all.
+    #[test]
+    fn f8_session_owner_by_the_client_state_cookie() {
+        let table: Table = UdpClientTable::default();
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalTc,
+            socket_cookie: 0,
+            interface_index: 0,
+        };
+        let owner = Arc::new(ProcessInfo { uid: Some(10001), name: "curl".into(), path: "/system/bin/curl".into() });
+        let mut asked = Vec::new();
+        assert!(session_owner(&table, &key, |c| {
+            asked.push(c);
+            Some(owner.clone())
+        })
+        .is_none());
+        assert!(asked.is_empty(), "no client state, no lookup");
+        table.set_direct_binding(&key, "1.1.1.1:53".parse().unwrap(), &[], 77);
+        let got = session_owner(&table, &key, |c| {
+            asked.push(c);
+            Some(owner.clone())
+        });
+        assert!(got.is_some_and(|g| Arc::ptr_eq(&g, &owner)));
+        table.set_direct_binding(&key, "1.1.1.1:53".parse().unwrap(), &[], 0);
+        assert!(session_owner(&table, &key, |c| {
+            asked.push(c);
+            None
+        })
+        .is_none());
+        assert_eq!(asked, [Some(77), None]);
     }
 
     /// N3, N4, N5 — udp_nat.go:505-507, diagnostics_snapshot.go:326, :328, :376: nothing before
