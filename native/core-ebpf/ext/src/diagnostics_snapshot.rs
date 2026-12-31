@@ -326,7 +326,8 @@ pub fn self_bypass_diagnostics(s: &SelfBypassDiagnostics) -> EbpfSelfBypassDiagn
         attachment: s.attachment_backend.clone(),
         reclaim: s.reclaim_backend.clone(),
         fallback_reason: s.fallback_reason.clone(),
-        fallback_attempts: s.fallback_attempts.iter().map(fallback_attempt).collect(),
+        // diagnostics_snapshot.go:82: always made (non-nil) once a registry reports, so `[]`, not `null`.
+        fallback_attempts: Some(s.fallback_attempts.iter().map(fallback_attempt).collect()),
         reclaim_attempts: s.reclaim_attempts,
         reclaimed_sockets: s.reclaimed_sockets,
         reclaim_failures: s.reclaim_failures,
@@ -869,11 +870,9 @@ mod tests {
             (b.reclaim_attempts, b.reclaimed_sockets, b.reclaim_failures, b.storage_failures, b.cookie_fallbacks),
             (1, 2, 3, 4, 5)
         );
-        assert_eq!(b.fallback_attempts.len(), 1);
-        assert_eq!(
-            (b.fallback_attempts[0].candidate.as_str(), b.fallback_attempts[0].detail.as_str()),
-            ("cgroup_storage", "EINVAL")
-        );
+        let attempts = b.fallback_attempts.as_ref().expect("registry present: made slice (:82)");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!((attempts[0].candidate.as_str(), attempts[0].detail.as_str()), ("cgroup_storage", "EINVAL"));
         assert_eq!(b.reclaim_last_at, Some(Timestamp("2023-11-14T22:13:20.123Z".into())));
         let none = self_bypass_diagnostics(&self_bypass(0));
         assert_eq!(none.reclaim_last_at, None);
@@ -885,6 +884,24 @@ mod tests {
         // no registry: nothing either
         let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
         assert_eq!(d.self_bypass, EbpfSelfBypassDiagnostics::default());
+    }
+
+    /// D1 (verify r19) — diagnostics_snapshot.go:70-72 / :82 + diagnostics_model.go:94-100 +
+    /// adapter/ebpf.go:139: no registry or the local path disabled marshals
+    /// `"fallback_attempts": null` (nil slice); a registry with no attempts marshals `[]` (made).
+    #[test]
+    fn d1_self_bypass_fallback_attempts_null_vs_empty() {
+        let attempts = |d: &EbpfRuntimeDiagnostics| serde_json::to_value(&d.self_bypass).unwrap()["fallback_attempts"].clone();
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!(attempts(&d), serde_json::Value::Null);
+        let view = RuntimeView { self_bypass: Some(self_bypass(0)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite), "", view);
+        assert_eq!(attempts(&d), serde_json::Value::Null);
+        let mut empty = self_bypass(0);
+        empty.fallback_attempts.clear();
+        let view = RuntimeView { self_bypass: Some(empty), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        assert_eq!(attempts(&d), serde_json::json!([]));
     }
 
     /// N8 — diagnostics_snapshot.go:74, :472-484: the registry's selections under `self.`.
