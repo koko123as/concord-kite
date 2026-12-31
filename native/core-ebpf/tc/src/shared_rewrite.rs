@@ -16,6 +16,10 @@
 //! | K2-5 | ready: nothing without a data plane or when it is not enabled; otherwise the janitor starts and `shared_active` is logged with the attachments and the shared options | shared_rewrite.go:128-148 |
 //! | K2-6 | Close: the janitor stops, the data plane is taken and closed; one that stays open is put back and its error (or `shared packet-rewrite runtime remained open after close`) returned alone; then listeners and the UDP NAT service close, errors joined | shared_rewrite.go:165-187 |
 //! | K2-7 | IsClosed: no data plane and the listeners closed | shared_rewrite.go:193-200 |
+//! | K3-1 | the runtime hooks: PrepareBackend is the inbound's factory; PurgeUserspaceFlow, Ready and WarnFlowPurge only queue an event (the plane is held while they run) | shared_runtime.go:19-28 |
+//! | K3-2 | a queued purge purges the UDP NAT cache (nothing without a UDP NAT service, as `(*udpNATService)(nil).Purge`) | shared_runtime.go:22; udp_nat.go:457-463 |
+//! | K3-3 | a queued ready is `sharedRewriteReady(attachments)` (K2-5) | shared_runtime.go:23 |
+//! | K3-4 | a queued purge warning goes through the janitor's warning limiter as `purge shared packet-rewrite state for <n>: <e>` | shared_runtime.go:24-26; warning_limiter.go:104-113 |
 
 use std::net::IpAddr;
 
@@ -25,6 +29,7 @@ use core_ebpf_config::Prefix;
 use crate::error::join;
 use crate::shared_backend_prod::SharedRewriteConfig;
 use crate::shared_dataplane_prod::{shared_map_capacity, SharedMapCapacity};
+use crate::shared_dataplane_prod::{PrepareBackendFn, SharedPacketRewriteHookFns};
 use crate::TcError;
 
 /// K2-6: shared_rewrite.go:178.
@@ -240,6 +245,67 @@ pub fn prepare_shared_backend<B>(
         Err(e) => {
             let c = close(&mut backend).err();
             Err(join([Some(e), c]).expect("present"))
+        }
+    }
+}
+
+/// K3-1: what a hook queued for the inbound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedHookEvent {
+    PurgeUserspaceFlow,
+    Ready(Vec<String>),
+    WarnFlowPurge { interface: String, error: TcError },
+}
+
+/// K3-1: shared_runtime.go:19-28 `kernelRuntimeHooks`: the factory as given, the other three
+/// queue a [`SharedHookEvent`] on `events` (a closed receiver drops it).
+pub fn kernel_runtime_hooks<B>(
+    prepare_backend: PrepareBackendFn<B>,
+    events: std::sync::mpsc::Sender<SharedHookEvent>,
+) -> SharedPacketRewriteHookFns<B> {
+    let purge = events.clone();
+    let ready = events.clone();
+    let warn = events;
+    SharedPacketRewriteHookFns {
+        prepare_backend: Some(prepare_backend),
+        purge_userspace_flow: Some(Box::new(move || {
+            let _ = purge.send(SharedHookEvent::PurgeUserspaceFlow);
+        })),
+        ready: Some(Box::new(move |attachments| {
+            let _ = ready.send(SharedHookEvent::Ready(attachments));
+        })),
+        warn_flow_purge: Some(Box::new(move |interface: &str, error: &TcError| {
+            let _ = warn.send(SharedHookEvent::WarnFlowPurge { interface: interface.to_owned(), error: error.clone() });
+        })),
+    }
+}
+
+/// K3-4: shared_runtime.go:25.
+pub fn flow_purge_warning(interface: &str, error: &TcError) -> String {
+    format!("purge shared packet-rewrite state for {interface}: {error}")
+}
+
+impl<P: SharedRewriteParts> SharedRewrite<P> {
+    /// K3-2..K3-4: apply one queued hook event: `purge_udp` is `udpNat.Purge` (called only with a
+    /// UDP NAT service), `warn` the janitor limiter's warn.
+    pub fn handle_hook_event(
+        &mut self,
+        event: SharedHookEvent,
+        fields: &SharedActiveFields,
+        purge_udp: impl FnOnce(),
+        warnings: &core_ebpf_config::warning_limiter::WarningLimiter,
+        log: impl FnOnce(String),
+    ) {
+        match event {
+            SharedHookEvent::PurgeUserspaceFlow => {
+                if self.udp_nat {
+                    purge_udp();
+                }
+            }
+            SharedHookEvent::Ready(attachments) => self.ready(&attachments, fields),
+            SharedHookEvent::WarnFlowPurge { interface, error } => {
+                warnings.warn(&flow_purge_warning(&interface, &error), log)
+            }
         }
     }
 }

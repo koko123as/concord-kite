@@ -322,3 +322,67 @@ fn k2_7_is_closed() {
     s.close().unwrap();
     assert!(s.is_closed());
 }
+
+/// K3-1: shared_runtime.go:19-28: the three hooks only queue events; the factory is called.
+#[test]
+fn k3_1_hooks_queue_events() {
+    use crate::shared_dataplane::SharedRewriteHooks;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut hooks = kernel_runtime_hooks::<u8>(Box::new(|| Ok(5)), tx);
+    assert_eq!(hooks.prepare_backend().unwrap().unwrap(), 5);
+    hooks.purge_userspace_flow();
+    hooks.ready(vec!["wlan0".into()]);
+    hooks.warn_flow_purge("wlan0", &TcError::kernel("gone"));
+    let got: Vec<SharedHookEvent> = rx.try_iter().collect();
+    assert_eq!(
+        got,
+        [
+            SharedHookEvent::PurgeUserspaceFlow,
+            SharedHookEvent::Ready(vec!["wlan0".into()]),
+            SharedHookEvent::WarnFlowPurge { interface: "wlan0".into(), error: TcError::kernel("gone") },
+        ]
+    );
+    // a dropped receiver: the hooks still return
+    drop(rx);
+    hooks.purge_userspace_flow();
+}
+
+/// K3-2: udp_nat.go:457-463: a purge without a UDP NAT service does nothing.
+#[test]
+fn k3_2_purge() {
+    let limiter = core_ebpf_config::warning_limiter::WarningLimiter::default();
+    let fields = SharedActiveFields::default();
+    let (_log, mut s) = shared(Script::default(), true);
+    let mut purged = 0;
+    s.handle_hook_event(SharedHookEvent::PurgeUserspaceFlow, &fields, || purged += 1, &limiter, |_| {});
+    assert_eq!(purged, 1);
+    let (_log, mut s) = shared(Script::default(), false);
+    s.handle_hook_event(SharedHookEvent::PurgeUserspaceFlow, &fields, || panic!("no UDP NAT"), &limiter, |_| {});
+}
+
+/// K3-3: shared_runtime.go:23: ready is sharedRewriteReady.
+#[test]
+fn k3_3_ready() {
+    let limiter = core_ebpf_config::warning_limiter::WarningLimiter::default();
+    let fields = SharedActiveFields::default();
+    let (log, mut s) = shared(Script { enabled: true, has_backend: true, ..Default::default() }, false);
+    s.start(&[], &[]).unwrap();
+    log.borrow_mut().clear();
+    s.handle_hook_event(SharedHookEvent::Ready(vec!["wlan0".into()]), &fields, || {}, &limiter, |_| {});
+    assert_eq!(lines(&log)[0], "janitor start");
+    assert!(lines(&log)[1].starts_with("debug shared_active attachments=[\"wlan0\"]"));
+}
+
+/// K3-4: shared_runtime.go:24-26 through the limiter.
+#[test]
+fn k3_4_warn() {
+    let limiter = core_ebpf_config::warning_limiter::WarningLimiter::default();
+    let fields = SharedActiveFields::default();
+    let (_log, mut s) = shared(Script::default(), false);
+    let warned = RefCell::new(Vec::new());
+    let ev = || SharedHookEvent::WarnFlowPurge { interface: "rndis0".into(), error: TcError::kernel("busy") };
+    s.handle_hook_event(ev(), &fields, || {}, &limiter, |m| warned.borrow_mut().push(m));
+    s.handle_hook_event(ev(), &fields, || {}, &limiter, |m| warned.borrow_mut().push(m));
+    assert_eq!(*warned.borrow(), ["purge shared packet-rewrite state for rndis0: busy"], "the second is suppressed");
+    assert_eq!(flow_purge_warning("a", &TcError::kernel("b")), "purge shared packet-rewrite state for a: b");
+}
