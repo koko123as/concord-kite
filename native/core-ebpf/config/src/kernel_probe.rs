@@ -391,6 +391,10 @@ pub enum BpfHelper {
     SkLookupUdp,
     SkAssign,
     SkRelease,
+    /// tc_netns.go:20 `asm.FnGetNetnsCookie` (prepareTCNetnsFilter's probe)
+    GetNetnsCookie,
+    /// tc_redirect.go:17 `asm.FnRedirectPeer` (loadTCIngressPrograms' probe)
+    RedirectPeer,
 }
 
 impl BpfHelper {
@@ -419,6 +423,8 @@ impl BpfHelper {
             SkLookupUdp => "bpf_sk_lookup_udp",
             SkAssign => "bpf_sk_assign",
             SkRelease => "bpf_sk_release",
+            GetNetnsCookie => "bpf_get_netns_cookie",
+            RedirectPeer => "bpf_redirect_peer",
         }
     }
 }

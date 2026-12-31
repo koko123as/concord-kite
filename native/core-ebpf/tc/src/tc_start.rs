@@ -226,6 +226,28 @@ pub fn current_backend<R: TcRuntime + ?Sized>(slot: &Option<Box<R>>) -> Option<A
     slot.as_ref().and_then(|r| r.backend())
 }
 
+/// D11a / D8w / W3: `tcDataPlaneAccess` (lifecycle_resources.go:50-57, 167-180): the current TC
+/// backend under its own lock, so the janitor and the rule sets' backend lookup never take the
+/// interface lock (`lifecycleAccess`, ext `Interfaces`) the loop and the start hold while they call
+/// into them (review §113). Whoever sets or takes the slot's runtime publishes its backend here in
+/// the same step ([`CurrentTcBackend::set`] with [`current_backend`]).
+#[derive(Clone, Default)]
+pub struct CurrentTcBackend(Arc<std::sync::Mutex<Option<Arc<TcBackend>>>>);
+
+impl CurrentTcBackend {
+    pub fn set(&self, backend: Option<Arc<TcBackend>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = backend;
+    }
+    /// `i.tcBackend()`: `None` without a runtime or once its backend is closed.
+    pub fn get(&self) -> Option<Arc<TcBackend>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|b| !b.is_closed())
+    }
+    /// The janitor's [`crate::flow_sweep::CurrentSweeper`] source: the current backend's store.
+    pub fn store(&self) -> Option<Arc<crate::assignment_store::TcAssignmentStore>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.store().clone())
+    }
+}
+
 /// The calls an unstarted runtime's Close makes on its backend.
 pub trait UnstartedBackend: Send {
     fn disable(&self) -> Result<(), TcError>;

@@ -493,4 +493,4 @@ fn joined(e: TcError, close: Result<(), TcError>) -> TcError {
 
 #[cfg(test)]
 #[path = "backend_tests.rs"]
-mod tests;
+pub(crate) mod tests;

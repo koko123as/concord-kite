@@ -1,0 +1,180 @@
+use std::cell::RefCell;
+use std::path::Path;
+
+use super::*;
+use crate::tc_start::{tc_start_config, TcStartInputs};
+
+#[derive(Default)]
+struct Bypass {
+    map: Option<i32>,
+    storage: Option<i32>,
+    log: RefCell<Vec<String>>,
+}
+
+impl SelfBypassTc for Bypass {
+    fn prepared_map_fd(&self) -> std::io::Result<i32> {
+        self.log.borrow_mut().push("prepared map".into());
+        self.map.ok_or_else(|| std::io::Error::other("self-bypass map is closed"))
+    }
+    fn begin_storage_selection(&self) -> Option<i32> {
+        self.log.borrow_mut().push("begin storage".into());
+        self.storage
+    }
+    fn activate_storage(&self) {
+        self.log.borrow_mut().push("activate".into());
+    }
+    fn set_storage_fallback(&self, reason: &'static str) {
+        self.log.borrow_mut().push(format!("fallback '{reason}'"));
+    }
+}
+
+fn config(local: bool) -> TcStartConfig {
+    tc_start_config(&TcStartInputs {
+        listener_port: 1,
+        local_enabled: local,
+        shared_enabled: !local,
+        enable_tcp: true,
+        ..Default::default()
+    })
+}
+
+// W1: access.go:59-78 — map, storage (local only), then activate or fallback.
+#[test]
+fn w1_self_bypass_storage_selection() {
+    let b = Bypass { map: Some(5), storage: Some(6), ..Default::default() };
+    let got = prepare_tc_with_self_bypass(&config(true), Some(&b), |_, m, s| {
+        assert_eq!((m, s), (Some(5), Some(6)));
+        Ok((1, StorageUse { uses_storage: true, fallback: None }))
+    })
+    .unwrap();
+    assert_eq!(got, 1);
+    assert_eq!(*b.log.borrow(), ["prepared map", "begin storage", "activate"]);
+
+    let b = Bypass { map: Some(5), storage: Some(6), ..Default::default() };
+    prepare_tc_with_self_bypass(&config(false), Some(&b), |_, m, s| {
+        assert_eq!((m, s), (Some(5), None));
+        Ok((1, StorageUse { uses_storage: false, fallback: Some("tc_storage_object_load_failed") }))
+    })
+    .unwrap();
+    assert_eq!(*b.log.borrow(), ["prepared map", "fallback 'tc_storage_object_load_failed'"]);
+}
+
+// W1: a failed PreparedMap is returned as is; a failed prepare touches no storage state; no
+// self-bypass passes no fds.
+#[test]
+fn w1_errors_and_no_bypass() {
+    let b = Bypass::default();
+    let e = prepare_tc_with_self_bypass(&config(true), Some(&b), |_, _, _| -> Result<(u8, StorageUse), TcError> {
+        unreachable!()
+    })
+    .unwrap_err();
+    assert_eq!(e.message, "self-bypass map is closed");
+    let b = Bypass { map: Some(1), ..Default::default() };
+    let e = prepare_tc_with_self_bypass(&config(true), Some(&b), |_, _, _| -> Result<(u8, StorageUse), TcError> {
+        Err(TcError::kernel("load failed"))
+    })
+    .unwrap_err();
+    assert_eq!(e.message, "load failed");
+    assert_eq!(*b.log.borrow(), ["prepared map", "begin storage"]);
+    let got = prepare_tc_with_self_bypass(&config(true), None, |_, m, s| {
+        assert_eq!((m, s), (None, None));
+        Ok((9, StorageUse::default()))
+    })
+    .unwrap();
+    assert_eq!(got, 9);
+}
+
+fn scratch() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("kite-w2-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn bpffs(_: &Path) -> std::io::Result<i64> {
+    Ok(crate::pin_dir::BPF_FS_MAGIC)
+}
+
+// W2: loader.go:419-438 / pin_dir P1-P4 — each load gets a fresh directory that exists while it
+// runs and is gone after, on success and on failure; a failed create is the load's error.
+#[test]
+fn w2_each_load_holds_its_own_pin_dir() {
+    let root = scratch();
+    let create = || ReplacementPinDir::create_in(&root, bpffs, |_| true);
+    let mut seen = Vec::new();
+    for fail in [false, true] {
+        let r = with_replacement_pin_dir(create, |p| {
+            assert!(p.is_dir());
+            seen.push(p.to_path_buf());
+            if fail {
+                Err(TcError::kernel("load failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(r.is_err(), fail);
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert!(seen.iter().all(|p| !p.exists()));
+    let e = with_replacement_pin_dir(
+        || ReplacementPinDir::create_in(&root, |_| Ok(0xef53), |_| true),
+        |_| -> Result<(), TcError> { unreachable!() },
+    )
+    .unwrap_err();
+    assert!(e.message.starts_with("replacement eBPF map pins need bpffs at"), "{}", e.message);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn env_ok<'a>(pin: &'a dyn Fn() -> Result<ReplacementPinDir, TcError>) -> PrepareEnv<'a> {
+    PrepareEnv { probe_netns_cookie: &|| Ok(()), probe_redirect_peer: &|| true, lpm: &|_, _| Ok(()), pin_dir: pin }
+}
+
+// N2 / N3: refused after the config checks, before any directory or load.
+#[test]
+fn n2_n3_refusals() {
+    let pin = || -> Result<ReplacementPinDir, TcError> { panic!("no load expected") };
+    let mut c = config(true);
+    c.icmp_echo_reply = true;
+    let e = prepare_tc_backend(&c, None, None, None, &env_ok(&pin)).err().unwrap();
+    assert_eq!(e.message, ICMP_ECHO_REPLY_UNAVAILABLE);
+    let e = prepare_tc_backend(&config(true), None, None, None, &env_ok(&pin)).err().unwrap();
+    assert_eq!(e.message, TC_OBJECTS_UNAVAILABLE);
+    // the config checks still come first (tc.go:250)
+    let mut c = config(true);
+    c.tc.listener_port = 0;
+    c.icmp_echo_reply = true;
+    let e = prepare_tc_backend(&c, None, None, None, &env_ok(&pin)).err().unwrap();
+    assert_eq!(e.message, "invalid TC eBPF listener port");
+}
+
+const TC: &[u8] = include_bytes!("../../loader/tests/fixtures/tc.o");
+
+// W2 over the kernel: a full prepare from the committed object on a real bpffs, backend usable
+// and the pin directory gone afterwards (privileged CI job).
+#[test]
+#[ignore]
+fn w2_prepare_tc_backend_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    let made = RefCell::new(Vec::new());
+    let pin = || {
+        let d = ReplacementPinDir::create()?;
+        made.borrow_mut().push(d.path().to_path_buf());
+        Ok(d)
+    };
+    let env = PrepareEnv {
+        probe_netns_cookie: &probe_netns_cookie,
+        probe_redirect_peer: &probe_redirect_peer,
+        lpm: &crate::process_lpm_check,
+        pin_dir: &pin,
+    };
+    let mut c = config(true);
+    c.tc.path.enable_udp = true;
+    let objects = TcObjectBytes { tc: TC, tc_storage: None };
+    let (backend, used) = prepare_tc_backend(&c, Some(objects), None, None, &env).unwrap();
+    assert!(!used.uses_storage);
+    assert!(!backend.is_closed());
+    assert!(made.borrow().iter().all(|p| !p.exists()));
+    backend.close().unwrap();
+}

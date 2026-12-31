@@ -308,3 +308,24 @@ fn d11a_current_backend_follows_the_slot() {
     slot = Some(Box::new(Rt { closed: false, close_err: None, stays_open: false }));
     assert!(current_backend(&slot).is_none());
 }
+
+// D11a / D8w: lifecycle_resources.go:50-57 under its own lock (review §113): readable while the
+// caller holds another (interface) lock, shared by clones, `None` once the backend is closed.
+#[test]
+fn d11a_current_backend_slot_has_its_own_lock() {
+    use crate::backend::tests::{loaded, prepared, Shared};
+    let slot = CurrentTcBackend::default();
+    assert!(slot.get().is_none() && slot.store().is_none());
+    let s = Shared::default();
+    let backend = Arc::new(TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap());
+    let interfaces = Mutex::new(());
+    let reader = slot.clone();
+    let _held = interfaces.lock().unwrap();
+    slot.set(Some(backend.clone()));
+    assert!(Arc::ptr_eq(&reader.get().unwrap(), &backend));
+    assert!(Arc::ptr_eq(reader.store().as_ref().unwrap(), backend.store()));
+    backend.close().unwrap();
+    assert!(reader.get().is_none());
+    slot.set(None);
+    assert!(reader.store().is_none());
+}

@@ -21,7 +21,7 @@ struct Log {
 }
 
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Log>>);
+pub(crate) struct Shared(Arc<Mutex<Log>>);
 
 impl Shared {
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
@@ -53,7 +53,7 @@ impl TcObjects for Shared {
     }
 }
 
-fn prepared() -> PreparedTc {
+pub(crate) fn prepared() -> PreparedTc {
     let c = TcConfig {
         enable_local: true,
         path: TcPathConfig { enable_tcp: true, enable_ipv4: true, ..Default::default() },
@@ -63,7 +63,7 @@ fn prepared() -> PreparedTc {
     prepare_tc(&c, &|_, _| Ok(0), &|_, _| Ok(())).unwrap()
 }
 
-fn loaded(s: &Shared) -> LoadedTc {
+pub(crate) fn loaded(s: &Shared) -> LoadedTc {
     LoadedTc {
         objects: Box::new(s.clone()),
         control_maps: Box::new(s.clone()),
