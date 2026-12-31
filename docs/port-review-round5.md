@@ -3368,3 +3368,41 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### bb8be96（B6）
 - 删去 4091ab7 合并在 `counting_shared_failures` 后留下的多余 `}`（run 52991304563 core-ebpf-ext 失败原因，与编码 1 说法一致，推断未读日志全文）。**通过**；B6 以 run 52992096109（wip/ci/r20-b6-dataplane-2 @299a61f）ext 绿为准。
+
+## §182 第二十轮：A3 cgroup 后端合审 854e5d1..e3d4279 + f9bd6d0（P1–P13、R1–R9、T1–T9、D3、TP1–TP4、§176/§180 文字修）；CI 52992405153（机动-r20 第 5 段，约 23:55 CST）
+
+范围：wip/feat/r19-cgroup-backend 1866217..f9bd6d0，10 文件 +2257/-7。P/R/T/D3 已分别在 §176/§177/§180 审过，本节只复核其后改动，重点审新提交 e3d4279（tc `cgroup_attach_prod.rs`，生产 `CgroupAttachOps`）与 f9bd6d0（§176/§180 需修）。对照 sing-ebpf 57b271b、cilium-ebpf 862b60f、sing `common/exceptions/multi.go`。
+
+### 854e5d1 / dbc0363 / d72f064 / f1dc222（复核）
+- e3d4279、f9bd6d0 未改 P/R/T 的判定逻辑与 D3 启动顺序（`git diff` 确认，ext/src/executor.rs 自 f1dc222 后未动）；§176 P1–P13、§177 R1–R9、§180 T1–T9/D3 结论维持（确认）。
+
+### f9bd6d0（§176/§180 需修）
+- `disable_udp_release_observer` 返回 `SingError` = `join_errors([close, update])`，对 cgroup_program.go:183-194 `E.Errors(closeErr, updateErr)`（确认）。
+- :97 `E.Errors(err, disableErr)` → `join_errors([load, disable])`，disable 为多错误时按 parts 平铺（对 multi.go:24-38 ExpandAll+UniqBy）（确认）。
+- :106 `E.Errors(err, E.Cause(fallbackErr, "activate cookie-based self-bypass fallback"))` → Cause 先拼成单串再 join，Cause 不展开，与 runtime-core/src/cleanup.rs `cause` 注释一致（确认）。
+- :111 `E.Errors(err, updateErr)`（确认）。
+- `detach_programs` 返回 `SingError`，逐个错误累积后一次 `join_errors`，等价于 cgroup_attachment.go:596/:614 的 `detachErr = E.Errors(detachErr, err)` 迭代折叠（每次都展开，结果相同）（确认推算）。`attach` 里 `let _ = detach_programs(...)` 对 :556/:562 `_ = b.detachProgramsLocked()`（确认）。
+- trait 文档补 `fallback_direct_cgroup` 无 self-bypass 时返回 Ok（:104）。目前仍无 `CgroupProgramOps` 生产实现，落实留到写实现时（推断，同编码 2 说法）。
+- 单测：p9 `(ringbuf rejected | close ring)`、`p9_disable_errors_expand_and_dedup`（三段展开、单个不包、同文去重）、p10 带括号与 :111、t8 带括号与 `t8_detach_errors_join_like_sing`（确认读码）。
+- **f9bd6d0 通过，§176、§180 关闭。**
+
+### e3d4279（TP1–TP4，生产 attach/detach）
+| # | 对照 | 结论 |
+|---|---|---|
+| TP1 | cgroup_backend.go:48-58 `cgroupProgramDefinitions` 的 attachType；uapi `enum bpf_attach_type`：INET4_CONNECT 10、INET6_CONNECT 11、UDP4/6_SENDMSG 14/15、UDP4/6_RECVMSG 19/20、INET4/6_GETPEERNAME 29/30、INET_SOCK_RELEASE 34；名字对 cilium attachtype_string.go | 一致（确认逐个） |
+| TP2 | loader.go:179-237 `attachProgramRawWithMode`：先 `BPF_F_ALLOW_MULTI`；非 `cgroupMultiAttachUnavailable`（:239-243，EINVAL/EPERM/ENOTSUP=EOPNOTSUPP/524）→ 直接返回；`QueryPrograms` 成功且非空 → `ErrCgroupHookOccupied`；查询失败保留历史回退 → 无标志 attach | 判定一致（确认），`legacy_next` 单测覆盖四分支 |
+| TP3 | :208-221 `replacePassThrough`：拦截后端 Attach 传 true（cgroup_attachment.go:546），这里按 false 处理，`restore_displaced` 恒 Ok | 与上游有意不同，已写「决定 + NetProxy 默认 TC 数据面 + Android 15+ 启用 cgroup 前须移植 cgroup_netd.go」，接受为决定（确认文档在 cgroup-backend-plan.md 第 3 项） |
+| TP4 | cgroup_attachment.go:535-542 链接、:578-617 拆除；cilium link/link_other.go:60 `AttachRawLink`、program.go:78-104 `RawDetachProgram` | 逻辑一致（确认）；特权 tp4 在 CI run 52992405153 privileged-tc 作业 `tp4_privileged_attach_and_detach ... ok`（确认读日志） |
+- bpf_attr 偏移：PROG_ATTACH(target@0/bpf_fd@4/type@8/flags@12)、PROG_QUERY(target@0/type@4/prog_ids@16/prog_cnt@24)、LINK_CREATE(prog@0/target@4/type@8)、测试 PROG_LOAD(expected_attach_type@68) 与 uapi 布局一致，72 字节覆盖（确认）。
+
+#### 需修（给编码 2，小）：cilium 包装文字
+- `wrap("can't attach program", …)` 用于 multi 失败与 exclusive 失败两处，但 cilium `RawAttachProgram` 包装是 `attach program: %w`（cilium link/program.go:65，确认）；只有 detach 是 `can't detach program: %w`（:104）。Go 实际文字：`attach eBPF cgroup programs: <kernel 名>: attach program: invalid argument`，这里得 `…: can't attach program: invalid argument`。→ 两处改 `"attach program"`；补一条文字单测（例如对 `wrap` 或 legacy 失败路径断言前缀）。模块注释「推断 from cilium」一句同步改成确认的出处。
+- 非阻塞（推断，可同修）：
+  - 占用报错 owner 只写 `id=N`；上游 `describeCgroupProgram`（loader.go:28-39）能取到程序名时写 `id=N name=X`（`BPF_PROG_GET_FD_BY_ID` + `BPF_OBJ_GET_INFO_BY_FD`）。诊断文字差异，不影响判定。
+  - `prog_query` 用定长 64 的 id 缓冲；挂了 >64 个程序时内核回 ENOSPC，Rust 走「查询失败→exclusive」，上游 cilium `QueryPrograms`（link/query.go 先取 count 再分配）会报占用。实际挂满 64 个极少见。
+  - multi 失败为不可用之外的 errno 时仍多发一次 PROG_QUERY（上游短路），无害。
+  - cgroup-backend-plan.md 第 3 项「⬜ 其余」清单仍列着已移植的 Attach/detachProgramsLocked/legacy 回退，文字过时。
+- **e3d4279：TP1/TP2/TP4 逻辑通过，TP3 决定接受；需修文字一处（小，不阻塞入批，但须在接线前修）。**
+
+### CI
+- wip/ci/r20-cgroup-backend-3 run 52992405153（@e3d4279，全量）：core-ebpf、ext、concordd、privileged-tc、panel 五绿，core 在跑（23:55 读）（确认）。f9bd6d0 尚无 wip/ci run（确认，编码 2 未 dispatch）；改动只在 tc，本机 `cgroup_` 36/0/1 ignored（编码 2 报告，推断未复跑）。
