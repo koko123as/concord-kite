@@ -57,7 +57,7 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 | # | 决定 | 参考 NetProxy | 理由 |
 |---|---|---|---|
 | N1 | Android 构建（`target_os = "android"`）用 Compact 容量 8192，其它 0（默认 32768） | NetProxy 打包的 sing-box 内核以 `GOOS=android GOARCH=arm64` 构建（.github/workflows/update-resources.yml:100-108），所以走 lifecycle_start.go:312-314 的 Compact 分支 | 与 NetProxy 实际运行条件一致 |
-| N2 | `fakeip_icmp: reply` 时生产 PrepareTC 拒绝：`TC eBPF ICMP echo reply is not available in this build` | NetProxy 允许 `fakeip_icmp` = off/reply（src/netproxyd/internal/inbound/ebpf.go:22），reply 时 sing-ebpf 加载 ICMP 对象，加载失败整个 TC 启动失败（tc.go:466-473 `E.Errors(err, backend.Close())`） | ICMP 对象本移植未加载（dataplane_ops_prod.rs 已登记）；失败而不是静默不回 ICMP，与上游加载失败的结果一致 |
+| N2 | `fakeip_icmp: reply` 时生产 PrepareTC 拒绝：`TC eBPF ICMP echo reply is not available in this build` | NetProxy 允许 `fakeip_icmp` = off/reply（src/netproxyd/internal/inbound/ebpf.go:22），reply 时 sing-ebpf 加载 ICMP 对象，加载失败整个 TC 启动失败（tc.go:480-486 `E.Errors(err, backend.Close())`） | ICMP 对象本移植未加载（dataplane_ops_prod.rs 已登记）；失败而不是静默不回 ICMP，与上游加载失败的结果一致 |
 | N3 | 生产 TC 对象来源可注入；二进制里尚未嵌入 TC `.o` 时 PrepareTC 返回 `TC eBPF objects are not built into this binary` | NetProxy 用 sing-ebpf 的 bpf2go 内嵌对象（BPFGen.LoadTC），没有「无对象」状态 | 嵌入（build.rs 编 ebpf-progs）属对象加载侧；在此之前启动失败比带监听但无数据面安全（也避开 L11） |
 
 
