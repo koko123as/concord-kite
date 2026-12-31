@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
-use crate::attach::{AttachmentType, InterfaceAttachment};
+use crate::attach::{AttachmentType, InterfaceAttachment, ProgramFds};
 use crate::dataplane_attach::InterfaceLock;
 use crate::delivery_backend_prod::tests::{backend, prepared, Controls};
 use core_ebpf_config::tc_cleanup::{tc_slot_filter, TcFilterRole};
@@ -24,28 +24,32 @@ fn tc_backend(programs: Vec<(&'static str, i32)>) -> Arc<TcBackend> {
     Arc::new(backend(&prepared(true, true), programs, None, &Controls::default()))
 }
 
+fn fds(b: &TcBackend, framing: LinkFraming) -> (i32, i32) {
+    let p = BackendPrograms { backend: b, framing };
+    (p.program_fd(TcFilterRole::Local), p.program_fd(TcFilterRole::Shared))
+}
+
 /// O1: tc.go:1269-1311, 1424-1435; tc_icmp_echo_reply.go:19-26
 #[test]
 fn o1_role_programs_follow_the_framing() {
     let b = tc_backend(programs());
-    assert_eq!(
-        role_programs(&b, LinkFraming::Ethernet),
-        RolePrograms { local_egress: 21, local_icmp: None, shared_ingress: 23, shared_icmp: None }
-    );
-    assert_eq!(
-        role_programs(&b, LinkFraming::Raw),
-        RolePrograms { local_egress: 22, local_icmp: None, shared_ingress: 24, shared_icmp: None }
-    );
-    // a program the object did not load is -1
+    let _ = BackendPrograms { backend: &b, framing: LinkFraming::Ethernet };
+    assert!(!b.programs_exposed(), "building the program source reads nothing");
+    assert_eq!(fds(&b, LinkFraming::Ethernet), (21, 23));
+    assert!(b.programs_exposed(), "handing out a descriptor marks the programs exposed (tc.go:1433)");
+    assert_eq!(fds(&b, LinkFraming::Raw), (22, 24));
+    // no ICMP echo-reply filters, and no descriptor for them
+    let p = BackendPrograms { backend: &b, framing: LinkFraming::Raw };
+    assert!(!p.icmp_echo_reply_enabled(TcFilterRole::LocalIcmp));
+    assert!(!p.icmp_echo_reply_enabled(TcFilterRole::SharedIcmp));
+    assert_eq!(p.program_fd(TcFilterRole::LocalIcmp), -1);
+    // a program the object did not load is -1 and exposes nothing (tc.go:1429-1431)
     let partial = tc_backend(vec![(kernel_name::TC_LOCAL_ETHERNET, 21)]);
-    assert_eq!(
-        role_programs(&partial, LinkFraming::Raw),
-        RolePrograms { local_egress: -1, local_icmp: None, shared_ingress: -1, shared_icmp: None }
-    );
+    assert_eq!(fds(&partial, LinkFraming::Raw), (-1, -1));
+    assert!(!partial.programs_exposed());
     // a closed backend hands out no descriptor
     b.close().unwrap();
-    let closed = role_programs(&b, LinkFraming::Ethernet);
-    assert_eq!((closed.local_egress, closed.shared_ingress), (-1, -1));
+    assert_eq!(fds(&b, LinkFraming::Ethernet), (-1, -1));
     assert!(!ICMP_ECHO_REPLY_ENABLED);
 }
 
@@ -351,4 +355,92 @@ fn production_parts_are_send() {
     send::<crate::routing::TcPolicyRouting<crate::routing_netlink::NetlinkRouting>>();
     send::<crate::delivery::OwnedDeliveryOf<crate::delivery_handles_prod::ProdDeliveryHandles>>();
     send::<ProdAttachment>();
+}
+
+/// O10 (review §96 / §101②): an update reads no descriptor up front — only the filter it attaches.
+/// tc_dataplane.go:671-680 (checks before any descriptor), 711-745 (each descriptor read as the
+/// `attachSlotFilter` argument, only for a missing filter of a wanted role); tc.go:1424-1435.
+#[test]
+fn o10_update_reads_descriptors_only_when_attaching() {
+    let mut nl = Nl::default();
+    nl.links.insert("eth9".into(), ether(5));
+    let mut o = ops(nl);
+    // every wanted filter already present: nothing attached, nothing exposed
+    let mut held = attachment(5, LinkFraming::Ethernet, LOCAL);
+    held.attachment.local = Some(filter(TcFilterRole::Local, 5, 7));
+    o.update_attachment(&mut held, LOCAL).unwrap();
+    assert!(o.netlink.attached.is_empty());
+    assert!(!o.backend.programs_exposed(), "an update that attaches nothing reads no descriptor");
+    // refused before any filter: renumbered interface, MAC policy on raw IP
+    let mut moved = attachment(6, LinkFraming::Ethernet, InterfaceRole::default());
+    assert!(o.update_attachment(&mut moved, LOCAL).is_err());
+    o.shared_source_mac_policy = true;
+    let mut raw = attachment(5, LinkFraming::Raw, InterfaceRole::default());
+    assert!(o.update_attachment(&mut raw, SHARED).is_err());
+    assert!(!o.backend.programs_exposed());
+    // dropping a role detaches without reading a descriptor
+    o.update_attachment(&mut held, InterfaceRole::default()).unwrap();
+    assert!(!o.backend.programs_exposed());
+    // the first filter attached reads its descriptor then
+    o.shared_source_mac_policy = false;
+    let mut fresh = attachment(5, LinkFraming::Ethernet, InterfaceRole::default());
+    o.update_attachment(&mut fresh, LOCAL).unwrap();
+    assert_eq!(o.netlink.attached.last().unwrap().1.program_fd, 21);
+    assert!(o.backend.programs_exposed());
+}
+
+/// O10: the attach (`attachTCInterfaceWithLock`, tc_dataplane.go:455-466 checks, 491-546 the
+/// per-filter descriptors) reads no descriptor when it is refused before its first filter, and a
+/// local-only attach reads only the local program.
+#[test]
+fn o10_attach_reads_descriptors_only_when_attaching() {
+    let index = test_index() + 2;
+    let mut nl = Nl::default();
+    nl.links.insert("eth9".into(), ether(index));
+    let mut o = ops(nl);
+    let lock = o.acquire_lock("eth9", index).unwrap();
+    let state = AttachmentState { index: index + 1, framing: LinkFraming::Ethernet, role: LOCAL };
+    let (_, e) = o.attach("eth9", state, lock, true).err().unwrap();
+    assert_eq!(e.message, "TC eBPF interface eth9 changed while attaching");
+    assert!(!o.backend.programs_exposed(), "a refused attach reads no descriptor");
+    // a local-only attach on a backend with only the local program: succeeds without ever asking
+    // for the shared one (an up-front read of both would still succeed, but would expose for the
+    // shared program too; here the partial backend shows the local read is the only one)
+    o.backend = tc_backend(vec![(kernel_name::TC_LOCAL_ETHERNET, 21)]);
+    let lock = o.acquire_lock("eth9", index).unwrap();
+    let state = AttachmentState { index, framing: LinkFraming::Ethernet, role: LOCAL };
+    let mut a = o.attach("eth9", state, lock, true).unwrap_or_else(|(_, e)| panic!("{}", e.message));
+    let fds: Vec<i32> = o.netlink.attached.iter().map(|(_, s)| s.program_fd).collect();
+    assert_eq!(fds, vec![21]);
+    assert!(o.backend.programs_exposed());
+    crate::dataplane_attach::OwnedAttachment::close(&mut a, &mut o.netlink).unwrap();
+}
+
+/// O10: the start's `lockAndAttachInterface` (tc_dataplane.go:332-351) reads no descriptor itself:
+/// a link that is gone, or one renumbered under the lock, leaves the programs unexposed; a
+/// successful attach exposes them through the filter it attached.
+#[test]
+fn o10_lock_and_attach_reads_descriptors_only_when_attaching() {
+    use crate::dataplane_prod::lock_and_attach;
+    let index = test_index() + 3;
+    let b = tc_backend(programs());
+    let mut nl = Nl::default();
+    let (gone, r) = lock_and_attach(&mut nl, &b, false, 7, "eth9", LOCAL);
+    assert!(gone.is_none());
+    assert_eq!(r.unwrap_err().message, crate::dataplane_attach::LINK_NOT_FOUND);
+    assert!(!b.programs_exposed(), "a missing link reads no descriptor");
+    // shared role + MAC policy on a raw-IP link is refused before any filter
+    nl.links.insert("rmnet9".into(), LinkInfo { index, encap_type: "none".into(), hardware_addr_len: 0 });
+    let (left, r) = lock_and_attach(&mut nl, &b, true, 7, "rmnet9", SHARED);
+    assert!(left.is_none(), "the owned lock is released");
+    assert!(r.is_err());
+    assert!(!b.programs_exposed(), "a refused attach reads no descriptor");
+    assert!(nl.attached.is_empty());
+    // a shared-only attach reads the shared program only
+    let (a, r) = lock_and_attach(&mut nl, &b, false, 7, "rmnet9", SHARED);
+    r.unwrap();
+    let fds: Vec<i32> = nl.attached.iter().map(|(_, s)| s.program_fd).collect();
+    assert_eq!(fds, vec![24]);
+    assert!(b.programs_exposed());
+    crate::dataplane_attach::OwnedAttachment::close(&mut a.unwrap(), &mut nl).unwrap();
 }

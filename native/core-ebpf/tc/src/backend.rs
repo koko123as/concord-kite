@@ -280,6 +280,12 @@ impl TcBackend {
         Some(fd)
     }
 
+    /// tc.go `programsExposed`: a program descriptor was handed out (read by tc.go:824, 955 and
+    /// `tc_transport_integration.go:13`; exposed here for the attach tests and diagnostics).
+    pub fn programs_exposed(&self) -> bool {
+        self.lock().programs_exposed
+    }
+
     /// tc.go:1368-1372 `NetworkGeneration`
     pub fn network_generation(&self) -> u32 {
         self.lock().control.control().network_generation

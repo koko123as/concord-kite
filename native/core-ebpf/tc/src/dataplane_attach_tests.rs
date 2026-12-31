@@ -1,7 +1,7 @@
 //! T1-T7 of [`super`] (sing-ebpf @57b271b `runtime/tc_dataplane.go` line numbers).
 
 use super::*;
-use crate::attach::FilterSpec;
+use crate::attach::{FilterSpec, RolePrograms};
 
 #[derive(Default)]
 struct Ops {
@@ -208,7 +208,7 @@ fn t4_preconditions() {
         true,
     );
     assert_eq!(r.unwrap_err().message, "shared source MAC policy requires Ethernet framing on interface rmnet0");
-    let (a, r) = attach_tc_interface_with_lock::<_, Lock>(
+    let (a, r) = attach_tc_interface_with_lock::<_, Lock, _>(
         &mut ops,
         "eth0",
         state(true, false, LinkFraming::Raw),

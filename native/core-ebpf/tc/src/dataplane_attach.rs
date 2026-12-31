@@ -31,7 +31,7 @@
 
 use crate::attach::{
     close_filters, update_interface_attachment, AttachmentType, InterfaceAttachment, InterfaceRole, LinkFraming,
-    RolePrograms, TcLinkOps,
+    ProgramFds, TcLinkOps,
 };
 use crate::error::join;
 use crate::TcError;
@@ -113,11 +113,11 @@ fn cleanup<O: TcLinkOps + ?Sized, L: InterfaceLock>(
 
 /// T4-T6: `attachTCInterfaceWithLock` (clsact path).
 #[allow(clippy::too_many_arguments)]
-pub fn attach_tc_interface_with_lock<O: TcLinkOps + ?Sized, L: InterfaceLock>(
+pub fn attach_tc_interface_with_lock<O: TcLinkOps + ?Sized, L: InterfaceLock, P: ProgramFds + ?Sized>(
     ops: &mut O,
     interface_name: &str,
     state: AttachmentState,
-    programs: &RolePrograms,
+    programs: &P,
     shared_source_mac_policy: bool,
     priority: u16,
     lock: Option<L>,

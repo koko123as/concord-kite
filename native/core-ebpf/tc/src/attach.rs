@@ -63,6 +63,41 @@ pub struct RolePrograms {
     pub shared_icmp: Option<i32>,
 }
 
+/// Where an attach reads its program descriptors from. Upstream reads each descriptor at the step
+/// that attaches its filter (`rawTCBackend(backend).LocalEgressProgramFD(framing)` evaluated as the
+/// `attachSlotFilter` argument, tc_dataplane.go:498-503, 522-527, 711-717, 737-743), and only for a
+/// filter the role wants and the attachment does not hold yet; reading one marks the backend's
+/// programs exposed (tc.go:1424-1435). So the attach asks for a descriptor only there, never up
+/// front (review §96 / §101②).
+pub trait ProgramFds {
+    /// `backend.ICMPEchoReplyEnabled()` for this filter role (`LocalIcmp` / `SharedIcmp`): read
+    /// without handing out a descriptor.
+    fn icmp_echo_reply_enabled(&self, role: TcFilterRole) -> bool;
+    /// The descriptor of the program for this filter role, -1 when unavailable. Called only right
+    /// before that filter is attached.
+    fn program_fd(&self, role: TcFilterRole) -> i32;
+}
+
+/// Fixed descriptors (tests): an ICMP filter role is enabled when its descriptor is present.
+impl ProgramFds for RolePrograms {
+    fn icmp_echo_reply_enabled(&self, role: TcFilterRole) -> bool {
+        match role {
+            TcFilterRole::LocalIcmp => self.local_icmp.is_some(),
+            TcFilterRole::SharedIcmp => self.shared_icmp.is_some(),
+            _ => false,
+        }
+    }
+    fn program_fd(&self, role: TcFilterRole) -> i32 {
+        match role {
+            TcFilterRole::Local => self.local_egress,
+            TcFilterRole::LocalIcmp => self.local_icmp.unwrap_or(-1),
+            TcFilterRole::Shared => self.shared_ingress,
+            TcFilterRole::SharedIcmp => self.shared_icmp.unwrap_or(-1),
+            _ => -1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentType {
     Clsact,
@@ -132,11 +167,11 @@ fn slot_mut<F>(a: &mut InterfaceAttachment<F>, s: Slot) -> &mut Option<F> {
 }
 
 /// updateTCInterfaceAttachmentWithOps for a clsact interface.
-pub fn update_interface_attachment<O: TcLinkOps + ?Sized>(
+pub fn update_interface_attachment<O: TcLinkOps + ?Sized, P: ProgramFds + ?Sized>(
     ops: &mut O,
     attachment: &mut InterfaceAttachment<O::Filter>,
     role: InterfaceRole,
-    programs: &RolePrograms,
+    programs: &P,
     shared_source_mac_policy: bool,
     priority: u16,
 ) -> Result<(), TcError> {
@@ -157,27 +192,21 @@ pub fn update_interface_attachment<O: TcLinkOps + ?Sized>(
     ops.ensure_clsact(index).map_err(|e| e.cause(format!("ensure TC clsact on interface {name}")))?;
     attachment.attachment_type = Some(AttachmentType::Clsact);
 
-    let steps: [(bool, Slot, TcFilterRole, Option<i32>, &str); 4] = [
-        (role.local, Slot::Local, TcFilterRole::Local, Some(programs.local_egress), "attach TC local egress filter"),
+    // the filter, whether the role wants it, and the step's error context; the descriptor is read
+    // in the loop, only when the filter is attached (ProgramFds)
+    let steps: [(bool, Slot, TcFilterRole, &str); 4] = [
+        (role.local, Slot::Local, TcFilterRole::Local, "attach TC local egress filter"),
         (
-            role.local && programs.local_icmp.is_some(),
+            role.local && programs.icmp_echo_reply_enabled(TcFilterRole::LocalIcmp),
             Slot::LocalIcmp,
             TcFilterRole::LocalIcmp,
-            programs.local_icmp,
             "attach icmp_echo_reply local reply filter",
         ),
+        (role.shared, Slot::Shared, TcFilterRole::Shared, "attach TC shared ingress filter"),
         (
-            role.shared,
-            Slot::Shared,
-            TcFilterRole::Shared,
-            Some(programs.shared_ingress),
-            "attach TC shared ingress filter",
-        ),
-        (
-            role.shared && programs.shared_icmp.is_some(),
+            role.shared && programs.icmp_echo_reply_enabled(TcFilterRole::SharedIcmp),
             Slot::SharedIcmp,
             TcFilterRole::SharedIcmp,
-            programs.shared_icmp,
             "attach icmp_echo_reply shared reply filter",
         ),
     ];
@@ -190,11 +219,11 @@ pub fn update_interface_attachment<O: TcLinkOps + ?Sized>(
         }
         join(errs).expect("cause is present")
     };
-    for (wanted, slot, filter_role, fd, what) in steps {
+    for (wanted, slot, filter_role, what) in steps {
         if !wanted || slot_mut(attachment, slot).is_some() {
             continue;
         }
-        let fd = fd.unwrap_or(-1);
+        let fd = programs.program_fd(filter_role);
         if fd < 0 {
             let e = TcError::kernel("TC eBPF program is unavailable").cause(format!("{what} on interface {name}"));
             return Err(rollback(ops, attachment, &added, e));
@@ -362,5 +391,56 @@ mod tests {
         ops.fail_detach = None;
         close_filters(&mut ops, &mut a).unwrap();
         assert!(!a.has_filters());
+    }
+
+    /// Records which descriptors were asked for.
+    struct Recording {
+        icmp: bool,
+        read: std::cell::RefCell<Vec<TcFilterRole>>,
+    }
+
+    impl ProgramFds for Recording {
+        fn icmp_echo_reply_enabled(&self, _: TcFilterRole) -> bool {
+            self.icmp
+        }
+        fn program_fd(&self, role: TcFilterRole) -> i32 {
+            self.read.borrow_mut().push(role);
+            20 + role as i32
+        }
+    }
+
+    /// Review §96 / §101②: each descriptor is read only at the step that attaches its filter, as
+    /// Go evaluates `rawTCBackend(backend).LocalEgressProgramFD(framing)` in the `attachSlotFilter`
+    /// call (sing-ebpf runtime/tc_dataplane.go:671-680 checks first, 711-745 per filter).
+    #[test]
+    fn descriptors_are_read_only_for_the_filters_attached() {
+        let rec = || Recording { icmp: true, read: Default::default() };
+        // refused before any filter: nothing read
+        let mut ops = Fake { index: 8, ..Default::default() };
+        let mut a = InterfaceAttachment::new("wlan0", 7, 0, LinkFraming::Ethernet);
+        let p = rec();
+        assert!(update_interface_attachment(&mut ops, &mut a, BOTH, &p, false, 1).is_err());
+        let mut r = InterfaceAttachment::new("rmnet0", 8, 0, LinkFraming::Raw);
+        assert!(update_interface_attachment(&mut ops, &mut r, SHARED, &p, true, 1).is_err());
+        assert!(p.read.borrow().is_empty());
+        // local only: the local and local ICMP programs, in attach order, nothing shared
+        let mut ops = Fake { index: 7, ..Default::default() };
+        update_interface_attachment(&mut ops, &mut a, LOCAL, &p, false, 1).unwrap();
+        assert_eq!(*p.read.borrow(), [TcFilterRole::Local, TcFilterRole::LocalIcmp]);
+        assert_eq!(ops.attached[0].1.program_fd, 20);
+        // filters already held are not asked for again; only the shared ones are new
+        p.read.borrow_mut().clear();
+        update_interface_attachment(&mut ops, &mut a, BOTH, &p, false, 1).unwrap();
+        assert_eq!(*p.read.borrow(), [TcFilterRole::Shared, TcFilterRole::SharedIcmp]);
+        // dropping a role and re-asserting the rest reads nothing
+        p.read.borrow_mut().clear();
+        update_interface_attachment(&mut ops, &mut a, SHARED, &p, false, 1).unwrap();
+        assert!(p.read.borrow().is_empty());
+        // a failed attach stops reading at the failed step
+        let mut ops = Fake { index: 7, fail_attach: Some("sb_tc_local"), ..Default::default() };
+        let mut b = InterfaceAttachment::new("wlan0", 7, 0, LinkFraming::Ethernet);
+        let p = rec();
+        assert!(update_interface_attachment(&mut ops, &mut b, BOTH, &p, false, 1).is_err());
+        assert_eq!(*p.read.borrow(), [TcFilterRole::Local]);
     }
 }
