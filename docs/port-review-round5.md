@@ -2411,3 +2411,34 @@ fetch 后 origin 上无 fix/r16-w8-upstream、无 L11 tcp4 修正提交（wip/fe
 - run 52965346808（wip/ci/b1b-l11-2 @4a70a82）**七作业全绿含 build**（确认，作业表）；core-ebpf 日志 l11a、l11b、l11c、l11d、l11e、l11f、l11g、l11h_l11i、l11j_shutdown、l11k 均 `ok`，lib 524 passed/0 failed/22 ignored；
   privileged-tc `l11j_prod_listener_close_ends_its_accept_loop ... ok`，22 passed/0 ignored（确认）。
 - 合入：`git merge-tree --write-tree origin/integrate/ebpf(5eca3e1，批 28+29 已推，含 wire@261e21c) 4a70a82` 无冲突（确认）。**可排批 30 首位**（wire 之后的条件已满足）。
+
+## §132 第十七轮：fix/r16-w8-upstream @0e84ff2（W8 c0ffefb + HA7 0e84ff2）与 fix/r16-retire-dyn-flags @773a459 → **通过**（合入有两处追加型冲突，见末条）（review-r17）
+
+对象：wire@261e21c → c0ffefb（W8）→ 0e84ff2（HA7）→ 773a459（退役），线性链（确认）。零 Go 为空（确认）。
+
+### 132.1 W8（c0ffefb，§125 必改 1–4）— 通过（确认）
+- 机制：control.rs 新增 `TcControlState::set_unpublished(change)`，只改内存 control 不写内核；policy.rs `update_destination_cidr_policy` 把 flag 闭包提成 `set_flags`（`move` 捕获 Copy，可用两次），放回失败分支先 `*current = next`、`state.set_unpublished(set_flags)`，再 `invalidate`。
+  `state.update` 写失败时已把 flags 回退（control.rs:106-114），再施同一闭包 → 内存 flags = 新值，`invalidate` 置 enabled=0 后写出 {enabled 0, 新 flags}。
+- 对照 sing-ebpf 57b271b internal/core/tc.go（确认逐行）：:1147 previousFlags；:1148-1154 先换记录；:1155-1164 先改 Flags；:1165 updateControlLocked；:1169-1176 放回；:1177-1186 放回失败直接 invalidateLocked（注释：恢复内存字段会让下次 diff 基于内核不处于的状态）；:1187-1192 放回成功才回退记录与 Flags；
+  invalidateLocked :675-683 `Enabled = 0` 后 updateControlLocked。port 两分支与之一致。
+- 单测：policy.rs `failed_restore_invalidates` 断言 cur==新记录、`s.flags()==BYPASS_IPV4`、最后一次 control 写 (enabled 0, BYPASS_IPV4)；backend_destination_tests.rs `w8_failed_control_write_restores_the_tries` 第二段改为 v4+v6 新策略，断言两族记录为新值、`control().flags == flags|BYPASS_IPV6`、`w.last()` = (0, 新 flags)（确认，§125 必改 2 满足且更强）。
+- 文档：07 W8 行改「记录与内存 flag 留新值，invalidate 写出 {enabled 0, 新 flags}（review §125）」并把行号改为 tc.go:1147-1195；policy.rs 模块头同步（确认，必改 3）。放回成功分支、W6/W7 未动（必改 4，确认）。
+
+### 132.2 HA7（0e84ff2，§128.4 必改）— 通过（确认）
+- backend.rs `update_host_addresses`：host flag 闭包 `host_flags`（捕获 has4/has6），放回失败分支 `control.set_unpublished(host_flags)` 后 invalidate；记录此前已换新（:296-297，未回退）。
+- 对照 tc.go:1229-1264（确认）：:1229-1232 先换 hostIPv4/6 与 previousFlags；:1233-1242 bit16/17；:1243 updateControlLocked；:1248-1255 replaceHostAddressPolicy 放回；:1256-1260 放回失败 invalidateLocked，不回退；:1262-1263 放回成功才回退。port 一致；`flag::HOST_IPV4/IPV6` = 1<<16/1<<17（沿用既有常量，未改）。
+- 单测 `ha7_failed_restore_invalidates_with_the_new_flags`：先 {10.0.0.1}，再让下一次 control 写失败 + 10.0.0.1 放回失败，断言 requires_rebuild、内存 flags 含 HOST_IPV4|HOST_IPV6、最后一次写 enabled 0 且两位都在（确认）。测试 Writer 加 `fail_next(n)`，不改既有用例语义。host_policy.rs 模块头 HA7 注释改为对齐说明（确认）。
+- 小瑕（非阻塞，推断）：模块头引 `tc.go:1229-1264`，§128.4 建议 :1243-1264，两者都覆盖该路径，不改也可。
+
+### 132.3 退役 apply_dynamic_policy_flags（773a459，§128.3 建议）— 通过（确认）
+- 删 policy.rs `apply_dynamic_policy_flags` 与单测 `dynamic_flags_publish_and_roll_back`，去掉无用 import；MIGRATION.md 新节登记（无上游对应：57b271b 无 policy_update.go，`TCBackend` 无运行时策略入口，§128.3 已确认；无调用者）。
+- `git grep` 确认分支上已无 `apply_dynamic_policy_flags` 调用；`tc_dynamic_policy_flags` 仍被 tc/src/policy_update.rs:450 使用、`dynamic_flags_match_upstream_mask` 仍在且 ok，MIGRATION 文字属实（确认）。退役用例登记于 MIGRATION.md，非跳过/删测求绿（确认，理由成立）。
+- 注（推断，非本分支范围）：policy_update.rs、tc_flags.rs 仍注引旧基线 policy_update.go 657–672，属已登记的旧基线状态机路径，不在本次退役范围。
+
+### 132.4 CI run 52965766992（wip/ci/b1b-w8-ha7 @773a459）— **七作业全绿含 build**（确认，作业表）
+core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_write_restores_the_tries ... ok`、`ha7_failed_publish_restores_the_maps ... ok`、`ha7_failed_restore_invalidates_with_the_new_flags ... ok`、`dynamic_flags_match_upstream_mask ... ok`；core-ebpf-tc lib 542 passed/0 failed/25 ignored（确认）。
+
+### 132.5 合入注意（确认，merge-tree）
+- 该 run 的基底是 wire@261e21c，**不含**批 28 的 tc-close-host@8795ddf 与 L11。`git merge-tree origin/integrate/ebpf(5eca3e1) fix/r16-w8-upstream`：`host_policy_tests.rs` 冲突——8795ddf 在文件末尾加 `ha8_close_clears_the_host_address_record`，0e84ff2 在同处加 `ha7_failed_restore_invalidates_with_the_new_flags`；
+  在「5eca3e1 + L11@4a70a82」之上再合 773a459 时另有 `MIGRATION.md` 冲突（L11 与退役各在文末追加一节）。**两处都是纯追加，解决 = 两段都保留（顺序任意）**，无语义交叉（推断）。
+- 因解决冲突后的组合未经 CI，integrate 需在 wip/ci/ 预跑批 30 头，core-ebpf 见 ha7_failed_restore_invalidates_with_the_new_flags、ha8_close_clears_the_host_address_record、failed_restore_invalidates、w8_ 均 ok 后再推。顺序：L11@4a70a82 → fix/r16-retire-dyn-flags@773a459（含 W8/HA7，直接合链尾即可）。
