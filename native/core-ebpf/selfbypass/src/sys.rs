@@ -112,6 +112,65 @@ pub struct MapSpec {
     pub btf: Option<(RawFd, u32, u32)>,
 }
 
+/// cilium internal/sys/syscall.go:13 `ENOTSUPP = unix.Errno(524)`.
+const ENOTSUPP: i32 = core_ebpf_probe::bpf::ENOTSUPP;
+
+/// cilium `MapType.String()` (types_string.go:61-73) for the map types created here.
+fn map_type_name(map_type: u32) -> String {
+    match map_type {
+        0 => "UnspecifiedMap".into(),
+        map_type::HASH => "Hash".into(),
+        map_type::ARRAY => "Array".into(),
+        map_type::PERCPU_ARRAY => "PerCPUArray".into(),
+        map_type::LRU_HASH => "LRUHash".into(),
+        map_type::LPM_TRIE => "LPMTrie".into(),
+        map_type::SK_STORAGE => "SkStorage".into(),
+        other => format!("MapType({other})"),
+    }
+}
+
+/// cilium `MapType.mustHaveNoPrealloc` (types.go:180-189) for the types created here.
+fn must_have_no_prealloc(map_type: u32) -> bool {
+    matches!(map_type, map_type::SK_STORAGE | map_type::LPM_TRIE)
+}
+
+/// cilium `MapType.mustHaveZeroMaxEntries` (types.go:192-199) for the types created here.
+fn must_have_zero_max_entries(map_type: u32) -> bool {
+    map_type == map_type::SK_STORAGE
+}
+
+/// The text of a failed `BPF_MAP_CREATE` as sing-ebpf sees it from `CiliumEBPF.NewMap`:
+/// map.go:383 `"creating map: %w"` over :665-733 handleMapCreateError on Linux, the errno worded
+/// as cilium's `wrappedErrno` (internal/sys/syscall.go:200-205). EPERM gets the memlock hint
+/// (:678-680), EINVAL the spec hints (:682-695). Not reproduced (推断: never reached here):
+/// ErrTokenCapabilities (:673-675, only with a BPF token, which needs a non-initial user
+/// namespace with a delegating bpffs, internal/sys/token.go:131-150), the nested-map /
+/// mutability / mmapable / inner-map / ringbuf branches (no such specs here), and the
+/// no-prealloc feature probe (:718-722, passes on every kernel with LPM tries, Linux >= 4.6).
+pub fn map_create_error_text(spec: &MapSpec, e: i32) -> String {
+    let err = core_ebpf_probe::bpf::bpf_errno_text(e);
+    let text = if e == libc::EPERM {
+        format!("map create: {err} (MEMLOCK may be too low, consider rlimit.RemoveMemlock)")
+    } else if e == libc::EINVAL && spec.max_entries == 0 && !must_have_zero_max_entries(spec.map_type) {
+        format!("map create: {err} (MaxEntries may be incorrectly set to zero)")
+    } else if e == libc::EINVAL && spec.map_type == 0 {
+        "map create: cannot use type UnspecifiedMap".into()
+    } else if e == libc::EINVAL && spec.flags & BPF_F_NO_PREALLOC != 0 && !must_have_no_prealloc(spec.map_type) {
+        format!(
+            "map create: {err} (BPF_F_NO_PREALLOC flag may be incompatible with map type {})",
+            map_type_name(spec.map_type)
+        )
+    } else if e == libc::EINVAL && spec.flags & BPF_F_NO_PREALLOC == 0 && must_have_no_prealloc(spec.map_type) {
+        format!(
+            "map create: {err} (BPF_F_NO_PREALLOC flag may need to be set for map type {})",
+            map_type_name(spec.map_type)
+        )
+    } else {
+        format!("map create: {err}")
+    };
+    format!("creating map: {text}")
+}
+
 /// A BPF map descriptor.
 #[derive(Debug)]
 pub struct MapFd(OwnedFd);
@@ -129,7 +188,21 @@ impl MapFd {
         if let Some((btf_fd, key, value)) = spec.btf {
             attr.u32(48, btf_fd as u32).u32(52, key).u32(56, value);
         }
-        bpf_fd(cmd::MAP_CREATE, &mut attr, 72).map(MapFd)
+        let mut result = bpf_fd(cmd::MAP_CREATE, &mut attr, 72);
+        // map.go:646-651: some map types reject BTF k/v on older kernels; drop it and retry.
+        if let Err(e) = &result {
+            if spec.btf.is_some() && matches!(e.raw_os_error(), Some(ENOTSUPP | libc::EINVAL)) {
+                attr.u32(48, 0).u32(52, 0).u32(56, 0);
+                result = bpf_fd(cmd::MAP_CREATE, &mut attr, 72);
+            }
+        }
+        result.map(MapFd).map_err(|e| {
+            let code = e.raw_os_error().unwrap_or(libc::EINVAL);
+            io::Error::new(
+                e.kind(),
+                crate::cgroup_attach::ErrnoMessage { code, message: map_create_error_text(spec, code) },
+            )
+        })
     }
 
     pub fn fd(&self) -> RawFd {
@@ -336,6 +409,118 @@ mod tests {
 
     fn privileged() -> bool {
         std::env::var("KITE_EBPF_PRIV").as_deref() == Ok("1")
+    }
+
+    fn spec(map_type: u32, max_entries: u32, flags: u32) -> MapSpec {
+        MapSpec { name: "t", map_type, key_size: 8, value_size: 4, max_entries, flags, btf: None }
+    }
+
+    // cilium map.go:383 "creating map: %w" + :678-680 EPERM memlock hint; the self-bypass socket
+    // map spec is sing-ebpf self_bypass.go:334-341.
+    #[test]
+    fn map_create_eperm_has_creating_map_prefix_and_memlock_hint() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::HASH, 64, BPF_F_NO_PREALLOC), libc::EPERM),
+            "creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
+        );
+    }
+
+    // cilium map.go:689-691 (Hash does not have to be no-prealloc, types.go:180-189).
+    #[test]
+    fn map_create_einval_no_prealloc_incompatible_hint() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::HASH, 64, BPF_F_NO_PREALLOC), libc::EINVAL),
+            "creating map: map create: invalid argument (BPF_F_NO_PREALLOC flag may be incompatible with map type Hash)"
+        );
+    }
+
+    // cilium map.go:683-685 (Hash must not have zero max entries, types.go:192-199).
+    #[test]
+    fn map_create_einval_zero_max_entries_hint() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::HASH, 0, 0), libc::EINVAL),
+            "creating map: map create: invalid argument (MaxEntries may be incorrectly set to zero)"
+        );
+    }
+
+    // cilium map.go:733 with types.go:180-199: the sk_storage spec (sing-ebpf
+    // self_bypass.go:360-371, zero entries, no-prealloc) takes no EINVAL hint.
+    #[test]
+    fn map_create_einval_sk_storage_plain() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::SK_STORAGE, 0, BPF_F_NO_PREALLOC), libc::EINVAL),
+            "creating map: map create: invalid argument"
+        );
+    }
+
+    // cilium map.go:692-694 (LPMTrie must be no-prealloc, types.go:184-185).
+    #[test]
+    fn map_create_einval_lpm_needs_no_prealloc_hint() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::LPM_TRIE, 16, 0), libc::EINVAL),
+            "creating map: map create: invalid argument (BPF_F_NO_PREALLOC flag may need to be set for map type LPMTrie)"
+        );
+    }
+
+    // cilium map.go:686-688.
+    #[test]
+    fn map_create_einval_unspecified_type() {
+        assert_eq!(
+            map_create_error_text(&spec(0, 16, 0), libc::EINVAL),
+            "creating map: map create: cannot use type UnspecifiedMap"
+        );
+    }
+
+    // cilium internal/sys/syscall.go:200-205 wrappedErrno + map.go:733.
+    #[test]
+    fn map_create_enotsupp_and_other_errno_plain() {
+        assert_eq!(
+            map_create_error_text(&spec(map_type::LRU_HASH, 16, 0), ENOTSUPP),
+            "creating map: map create: operation not supported"
+        );
+        assert_eq!(
+            map_create_error_text(&spec(map_type::PERCPU_ARRAY, 16, 0), libc::ENOMEM),
+            "creating map: map create: cannot allocate memory"
+        );
+    }
+
+    // sing-ebpf bpf_permission.go:121-123 / errors.Is: the errno survives the cilium wording
+    // and the EPERM explanation.
+    #[test]
+    fn map_create_error_keeps_errno() {
+        let worded = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                crate::cgroup_attach::ErrnoMessage {
+                    code: libc::EPERM,
+                    message: map_create_error_text(&spec(map_type::HASH, 64, BPF_F_NO_PREALLOC), libc::EPERM),
+                },
+            )
+        };
+        assert_eq!(crate::error::errno(&worded()), Some(libc::EPERM));
+        let explained = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            crate::bpf_permission::BpfPermissionError { cause: "denied".into(), err: worded() },
+        );
+        assert_eq!(crate::error::errno(&explained), Some(libc::EPERM));
+        // bpf_permission.go:117-119
+        assert_eq!(explained.to_string(), "denied: creating map: map create: operation not permitted");
+    }
+
+    // cilium map.go:383 + :683-685 against the real kernel (htab rejects zero max entries).
+    #[test]
+    #[ignore = "needs CAP_BPF; KITE_EBPF_PRIV=1"]
+    fn privileged_map_create_error_text() {
+        if !privileged() {
+            return;
+        }
+        let _ = crate::bpf_permission::raise_memlock_limit();
+        let err = MapFd::create(&spec(map_type::HASH, 0, 0)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "creating map: map create: invalid argument (MaxEntries may be incorrectly set to zero)"
+        );
+        assert_eq!(crate::cgroup_attach::errno_of(&err), Some(libc::EINVAL));
     }
 
     #[test]

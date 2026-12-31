@@ -338,6 +338,31 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
+      # The delivery hook / handle kernel steps (HP2-HP7 of delivery_hook_prod, R2/R4 of
+      # delivery_handles_prod; review §90 ①): with KITE_TC_REQUIRE_FEATURES=1 a kernel without
+      # clsact / cls_bpf / netkit fails the test instead of skipping it, so these steps really run
+      # here. netkit (CONFIG_NETKIT) is required only when the runner's kernel config has it;
+      # otherwise the netkit test is left out with a notice. Before the modules exist on the branch
+      # the step says so and passes; once they exist it fails if the filters matched no test.
+      - name: Delivery hook / handle kernel steps (sudo, KITE_TC_REQUIRE_FEATURES=1)
+        working-directory: native/core-ebpf
+        env:
+          KITE_TC_REQUIRE_FEATURES: '1'
+        run: |
+          set -euo pipefail
+          if [ ! -f tc/src/delivery_hook_prod.rs ] || [ ! -f tc/src/delivery_handles_prod.rs ]; then
+            echo "::notice::delivery_hook_prod / delivery_handles_prod not on this branch; nothing to run"
+            exit 0
+          fi
+          cfg="/boot/config-$(uname -r)"
+          grep -E '^CONFIG_(NET_SCH_INGRESS|NET_CLS_BPF|NETKIT)=' "$cfg" || true
+          skip=()
+          if ! grep -q '^CONFIG_NETKIT=y' "$cfg"; then
+            echo "::notice::kernel $(uname -r) has no CONFIG_NETKIT=y; hp2_hp4_netkit_links is not required here"
+            skip=(--skip hp2_hp4_netkit_links)
+          fi
+          cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1 "${skip[@]}" delivery_hook_prod delivery_handles_prod 2>&1 | tee /tmp/delivery-steps.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/delivery-steps.log || { echo "no delivery hook / handle test ran"; exit 1; }
 
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)

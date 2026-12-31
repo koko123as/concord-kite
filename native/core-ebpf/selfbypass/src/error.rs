@@ -102,6 +102,14 @@ pub fn errno(err: &io::Error) -> Option<i32> {
     if let Some(c) = inner.downcast_ref::<Caused>() {
         return errno(&c.source);
     }
+    // A cilium-worded bpf(2) failure (sys::map_create_error_text) and its EPERM explanation keep
+    // the errno: `errors.Is(err, unix.EPERM)` sees through both upstream (bpf_permission.go:121-123).
+    if let Some(m) = inner.downcast_ref::<crate::cgroup_attach::ErrnoMessage>() {
+        return Some(m.code);
+    }
+    if let Some(p) = inner.downcast_ref::<crate::bpf_permission::BpfPermissionError>() {
+        return errno(&p.err);
+    }
     None
 }
 

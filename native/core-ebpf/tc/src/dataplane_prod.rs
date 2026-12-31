@@ -44,7 +44,7 @@ use crate::backend::TcBackend;
 use crate::dataplane_attach::{attach_tc_interface_with_lock, attach_tc_interfaces, AttachmentState, LINK_NOT_FOUND};
 use crate::dataplane_health::{health_check, role_string, DeliveryHealth};
 use crate::dataplane_ops_prod::{
-    in_tc_namespace, role_programs, ProdAttachment, ProdReconcileNetlink, ProdReconcileOps,
+    in_tc_namespace, BackendPrograms, ProdAttachment, ProdReconcileNetlink, ProdReconcileOps, ReconcileNetlink,
 };
 use crate::dataplane_reconcile::{
     reconcile, repair_infrastructure, tc_link_framing, update_host_addresses, AttachmentView, DeliveryFactory,
@@ -151,9 +151,10 @@ pub struct ProdStartSteps<'o> {
     pub reply_mtu: i32,
 }
 
-/// S3: `lockAndAttachInterface` (tc_dataplane.go:332-351).
-fn lock_and_attach(
-    nl: &mut ProdReconcileNetlink,
+/// S3: `lockAndAttachInterface` (tc_dataplane.go:332-351). No program descriptor is read here:
+/// the attach takes each one when it attaches that filter (O10, review §96 / §101②).
+pub(crate) fn lock_and_attach<N: ReconcileNetlink>(
+    nl: &mut N,
     backend: &TcBackend,
     shared_source_mac_policy: bool,
     priority: u16,
@@ -175,7 +176,7 @@ fn lock_and_attach(
         Err(e) => return (None, Err(e)),
     };
     let state = AttachmentState { index: link.index, framing, role };
-    let programs = role_programs(backend, framing);
+    let programs = BackendPrograms { backend, framing };
     attach_tc_interface_with_lock(nl, name, state, &programs, shared_source_mac_policy, priority, Some(lock), true)
 }
 

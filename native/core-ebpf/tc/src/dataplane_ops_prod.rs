@@ -1,6 +1,6 @@
 //! The reconcile's kernel side in production (b.2 B2-R part 3): [`ReconcileOps`] over rtnetlink,
 //! the plane's `*TCBackend`, its TC namespace, its source-MAC policy and its filter priority, with
-//! the role programs picked per interface framing.
+//! the role programs picked per interface framing and read only when their filter is attached.
 //!
 //! sing-ebpf @57b271b `internal/core/tc.go::{LocalEgressProgramFD, SharedIngressProgramFD}`
 //! (1269-1311) and `programFD` (1424-1435); `tc_icmp_echo_reply.go::ICMPEchoReplyEnabled` (19-26);
@@ -25,6 +25,7 @@
 //! | O7 | attach is `attachTCInterfaceWithLock` with the plane's backend programs, policy and priority; a failure hands back what the failed attach still owns, and a lock-owned failure releases the lock | tc_dataplane.go:197-216, 435-547 |
 //! | O8 | `inNamespace`: without a namespace the block runs as it is; with one it runs on a fresh thread switched into it (a closed namespace is `file already closed`, a failed switch its errno text, the block not run) | tc_isolated_delivery.go:49-54, tc_namespace.go:62-126 |
 //! | O9 | `isolatedReplyMTU` over the link MTU in the caller's namespace (smallest positive, missing links skipped, 1500 when none) | tc_isolated_delivery.go:26-47 |
+//! | O10 | descriptors on demand (review §96 / §101②): an update, an attach and the start's `lockAndAttachInterface` read no descriptor up front; each is read only at the step that attaches its filter, so an attach refused before any filter (interface renumbered, MAC policy, missing link) or an update whose filters are all present leaves the programs unexposed, and a local-only attach reads only the local program | tc_dataplane.go:332-351, 455-466, 491-546, 671-680, 711-745; tc.go:1424-1435 |
 //!
 //! Divergences (推断):
 //! - The `icmp_echo_reply` object (`ICMPEchoReplyBackend`) is not loaded by this port's
@@ -40,9 +41,9 @@
 
 use std::sync::Arc;
 
-use core_ebpf_config::tc_cleanup::{NetlinkError, TcFilter};
+use core_ebpf_config::tc_cleanup::{NetlinkError, TcFilter, TcFilterRole};
 
-use crate::attach::{close_filters, update_interface_attachment, FilterSpec, LinkFraming, RolePrograms, TcLinkOps};
+use crate::attach::{close_filters, update_interface_attachment, FilterSpec, LinkFraming, ProgramFds, TcLinkOps};
 use crate::backend::TcBackend;
 use crate::dataplane_attach::{attach_tc_interface_with_lock, AttachmentState, OwnedAttachment};
 use crate::dataplane_reconcile::{clear_stale_attachments, filters_attached, LinkInfo, ReconcileOps, TcFilterQuery};
@@ -61,18 +62,30 @@ pub type ProdAttachment = OwnedAttachment<AttachedFilter, TcInterfaceLock>;
 pub const ICMP_ECHO_REPLY_ENABLED: bool = false;
 
 /// O1: `LocalEgressProgramFD(framing)` / `SharedIngressProgramFD(framing)` (tc.go:1269-1311) with
-/// the ICMP echo-reply fds present exactly when [`ICMP_ECHO_REPLY_ENABLED`].
-pub fn role_programs(backend: &TcBackend, framing: LinkFraming) -> RolePrograms {
-    let (local, shared) = match framing {
-        LinkFraming::Ethernet => (kernel_name::TC_LOCAL_ETHERNET, kernel_name::TC_SHARED_ETHERNET),
-        LinkFraming::Raw => (kernel_name::TC_LOCAL_RAW_IP, kernel_name::TC_SHARED_RAW_IP),
-    };
-    // programFD: -1 for a closed backend or a program the object did not load
-    RolePrograms {
-        local_egress: backend.program_fd(local).unwrap_or(-1),
-        local_icmp: None,
-        shared_ingress: backend.program_fd(shared).unwrap_or(-1),
-        shared_icmp: None,
+/// the ICMP echo-reply filters enabled exactly when [`ICMP_ECHO_REPLY_ENABLED`]. Nothing is read
+/// when this is built: each descriptor is taken from the backend (`programFD`, tc.go:1424-1435,
+/// which marks the programs exposed) only when its filter is attached (O10).
+#[derive(Clone, Copy)]
+pub struct BackendPrograms<'b> {
+    pub backend: &'b TcBackend,
+    pub framing: LinkFraming,
+}
+
+impl ProgramFds for BackendPrograms<'_> {
+    fn icmp_echo_reply_enabled(&self, _role: TcFilterRole) -> bool {
+        ICMP_ECHO_REPLY_ENABLED
+    }
+    fn program_fd(&self, role: TcFilterRole) -> i32 {
+        let name = match (role, self.framing) {
+            (TcFilterRole::Local, LinkFraming::Ethernet) => kernel_name::TC_LOCAL_ETHERNET,
+            (TcFilterRole::Local, LinkFraming::Raw) => kernel_name::TC_LOCAL_RAW_IP,
+            (TcFilterRole::Shared, LinkFraming::Ethernet) => kernel_name::TC_SHARED_ETHERNET,
+            (TcFilterRole::Shared, LinkFraming::Raw) => kernel_name::TC_SHARED_RAW_IP,
+            // ICMP echo-reply programs are not loaded by this port's backends (see the divergences)
+            _ => return -1,
+        };
+        // programFD: -1 for a closed backend or a program the object did not load
+        self.backend.program_fd(name).unwrap_or(-1)
     }
 }
 
@@ -189,12 +202,6 @@ pub fn in_tc_namespace(
     }
 }
 
-impl<N: ReconcileNetlink> ProdReconcileOps<N> {
-    fn programs(&self, framing: LinkFraming) -> RolePrograms {
-        role_programs(&self.backend, framing)
-    }
-}
-
 impl<N: ReconcileNetlink> ReconcileOps<ProdAttachment> for ProdReconcileOps<N> {
     type Lock = TcInterfaceLock;
 
@@ -215,7 +222,7 @@ impl<N: ReconcileNetlink> ReconcileOps<ProdAttachment> for ProdReconcileOps<N> {
 
     /// O4
     fn update_attachment(&mut self, a: &mut ProdAttachment, role: InterfaceRole) -> Result<(), TcError> {
-        let programs = self.programs(a.attachment.framing);
+        let programs = BackendPrograms { backend: &self.backend, framing: a.attachment.framing };
         update_interface_attachment(
             &mut self.netlink,
             &mut a.attachment,
@@ -251,7 +258,7 @@ impl<N: ReconcileNetlink> ReconcileOps<ProdAttachment> for ProdReconcileOps<N> {
         lock: TcInterfaceLock,
         lock_owned: bool,
     ) -> Result<ProdAttachment, (Option<ProdAttachment>, TcError)> {
-        let programs = self.programs(state.framing);
+        let programs = BackendPrograms { backend: &self.backend, framing: state.framing };
         let (attachment, result) = attach_tc_interface_with_lock(
             &mut self.netlink,
             name,
