@@ -17,6 +17,7 @@
 //! | P4 | the health check's route_localnet is the file's trimmed text, `None` when the file does not exist, another read error as is | shared_rewrite_dataplane.go:478-487 |
 //! | P5 | `NewSharedPacketRewriteRuntime`: priority 0 is `DefaultTCPriority` (1); a new runtime waits with no backend, neither enabled nor closed | api.go:301-309 |
 //! | P7 | `SharedPacketRewriteHooks` as a set of optional functions: no PrepareBackend is a missing factory, a missing PurgeUserspaceFlow / Ready / WarnFlowPurge is skipped | api.go:283-294, shared_rewrite_dataplane.go:129-182, 269-275 |
+//! | P8 | map capacity: default proxy 32768 / bypass 16384, compact (Android) bypass 8192; without a bypass flow cache (no bypass rule set, source CIDR or MAC policy) bypass is 1 | cgroup_abi.go:22-24, 123-135; sing-box shared_rewrite.go:47-78 |
 //! | P6 | `State`: enabled, closed, backend closed (closed or the backend's), rebuild required; `IsClosed`; `Backend` is the current backend | api.go:273-281, 311-318, 332-357 |
 //!
 //! Divergences (推断):
@@ -78,6 +79,28 @@ impl<B> SharedRewriteHooks<B> for SharedPacketRewriteHookFns<B> {
             f(interface_name, err);
         }
     }
+}
+
+/// P8: cgroup_abi.go `SharedPacketRewriteMapCapacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedMapCapacity {
+    pub proxy: u32,
+    pub bypass: u32,
+}
+
+/// cgroup_abi.go:22 `SharedPacketRewriteProxyCapacity`
+pub const SHARED_PROXY_CAPACITY: u32 = 32768;
+/// cgroup_abi.go:23 `SharedPacketRewriteBypassCapacity`
+pub const SHARED_BYPASS_CAPACITY: u32 = 16384;
+/// cgroup_abi.go:24 `CompactSharedPacketRewriteBypassCapacity`
+pub const COMPACT_SHARED_BYPASS_CAPACITY: u32 = 8192;
+
+/// P8: sing-box shared_rewrite.go:47-78 `newSharedRewrite`'s capacity: the compact one on
+/// Android (`DefaultSharedPacketRewriteMapCapacity` / `CompactSharedPacketRewriteMapCapacity`),
+/// then `effectiveSharedPacketRewriteMapCapacity`: bypass 1 without a bypass flow cache.
+pub fn shared_map_capacity(android: bool, bypass_flow_cache: bool) -> SharedMapCapacity {
+    let bypass = if android { COMPACT_SHARED_BYPASS_CAPACITY } else { SHARED_BYPASS_CAPACITY };
+    SharedMapCapacity { proxy: SHARED_PROXY_CAPACITY, bypass: if bypass_flow_cache { bypass } else { 1 } }
 }
 
 /// api.go:273-281 `SharedPacketRewriteState`.

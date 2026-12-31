@@ -356,3 +356,12 @@ fn p7_hook_functions() {
     hooks.warn_flow_purge("eth0", &TcError::kernel("gone"));
     assert_eq!(*log.lock().unwrap(), ["prepare", "purge", "ready [\"eth0(clsact)\"]", "warn eth0: gone"]);
 }
+
+/// P8 (cgroup_abi.go:22-24, 123-135; shared_rewrite.go:47-78)
+#[test]
+fn p8_map_capacity() {
+    assert_eq!(shared_map_capacity(false, true), SharedMapCapacity { proxy: 32768, bypass: 16384 });
+    assert_eq!(shared_map_capacity(true, true), SharedMapCapacity { proxy: 32768, bypass: 8192 });
+    assert_eq!(shared_map_capacity(true, false), SharedMapCapacity { proxy: 32768, bypass: 1 });
+    assert_eq!(shared_map_capacity(false, false), SharedMapCapacity { proxy: 32768, bypass: 1 });
+}
