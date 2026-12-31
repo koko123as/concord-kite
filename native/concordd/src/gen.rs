@@ -1110,6 +1110,10 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
+/// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
+const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
+
 /// `listeners[]` entry `type: ebpf`, `name: kite-ebpf` (docs/ebpf-config.md §12; NetProxy
 /// internal/inbound/runtime.go::BuildWithResolver, filters.go::applyRootPolicy, config.go::validateRootUsers)
 pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
@@ -1134,10 +1138,11 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
         let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
         marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
         local.insert("bypass-mark", Value::Arr(marks));
-        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:299-305)
-        // before validateAppFilters (filters.go:12-17), so with both wrong the Root one is reported
+        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
+        // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
+        // one is reported
         if s.root_policy == "include" && !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
-            return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
+            return Err(ROOT_USER_CONFLICT.into());
         }
         // NetProxy validateAppFilters (filters.go:12-17, its text): per-app selection on =
         // APP_MODE=proxy, or bypass with a list
@@ -1454,7 +1459,8 @@ mod tests {
         // both wrong: the Root check first (NetProxy inbound/config.go:278-285)
         s.root_policy = "include".into();
         s.include_android_user = vec![10];
-        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在 include-android-user 中包含 Android 用户 0");
+        // NetProxy's text word for word (inbound/config.go:303)
+        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0");
         // whitelist (APP_MODE=proxy) counts as per-app selection too
         let mut s = spec();
         s.whitelist = true;
