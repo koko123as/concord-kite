@@ -3814,11 +3814,12 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 另查：ext 的格式检查（确认）
 - native/core-ebpf/Cargo.toml:33 `exclude = ["ebpf", "ebpf-progs", "ext"]`；release.yml core-ebpf 作业 Format 步（:216-219）只跑 `cargo +stable fmt --all --check`（workspace 成员）和 `rustfmt … ebpf/src/main.rs`；core-ebpf-ext 作业（:326-367）只有 test，无 fmt。故 ext 的格式**CI 不检查**，编码2 的说法属实。
-- 一行修复且安全：在 Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`（rustfmt 沿 mod/#[path] 进子模块，按 native/core-ebpf/rustfmt.toml 读配置；ext/Cargo.toml edition 2021）。本地验证：2102983 上 rc=0；人为在 local_udp_nat.rs 与 #[path] 引入的 cgroup_dataplane_tests.rs 各放一处错格式，两处都报 Diff、rc=1（确认）。本批以单独提交 ci(release) 加入（与 §193 的 d028f8d 同法），由预跑 jobs=all 的 core-ebpf 作业验证。
+- 一行修复且安全：在 Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`（rustfmt 沿 mod/#[path] 进子模块，按 native/core-ebpf/rustfmt.toml 读配置；ext/Cargo.toml edition 2021）。本地验证：2102983 上 rc=0；人为在 local_udp_nat.rs 与 #[path] 引入的 cgroup_dataplane_tests.rs 各放一处错格式，两处都报 Diff、rc=1（确认）。**但合并后不安全**：合入 2102983 后的批 45 树（761556a）上同一检查报两处未格式化，均来自批 44 编码1 的 248f8f3（ext/src/shared_udp.rs:246 `SharedReply::poll_write_back` 的 io::Error::new 行超 120 列；ext/src/diagnostics_snapshot.rs:843 `n14_shared_udp_adds_to_the_view` 的 Arc::new 折行），本批文件全部干净（确认）。加这一行会让 core-ebpf 作业红，而修这两处须改编码1 的文件，故本批**不改 CI**，已撤回本地未推送的 ci 提交（确认）。
 
 ### 须修项 / 待办（不阻塞本批）
 - T1（待办，交主代理排队）：本地 UDP NAT 在 close_resources 中按 lifecycle_close.go:131 显式 `close()`（可经 `LocalUdpNat` 取当前 NAT），并补单测；同时决定关闭后 `LocalUdpNat` 是否清 current。
 - T2（可选，编码2）：TcUdpResets/TcUdpStats 的 cgroup 槽在生产已与 TC 槽同一 NAT，可收成单槽；须写决定。
+- T3（待办，批 46 前）：编码1 在 ext/src/shared_udp.rs、ext/src/diagnostics_snapshot.rs 跑 `rustfmt --edition 2021`（native/core-ebpf/rustfmt.toml）；之后 release.yml core-ebpf Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`（一行，已本地验证能覆盖 #[path] 子模块）。在此之前各线须手动 `rustfmt --check ext/src/lib.rs` 自查。
 - 文档小修（编码2，可选）：G2 单测注释写 :131-135，与提交说明 :131-138 统一。
 
 ### 结论
