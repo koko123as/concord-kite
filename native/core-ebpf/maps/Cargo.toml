@@ -13,4 +13,6 @@ path = "src/lib.rs"
 # Raw bpf(2) only: no eBPF object, no nightly. The TC / shared-network / cgroup runtimes (B1b, B1c)
 # write and sweep their maps through this crate; the privileged tests create throwaway maps.
 [dependencies]
+# go_errno: the Errno text is Go syscall.Errno.Error() (probe has no dependency on this crate)
+core-ebpf-probe = { path = "../probe" }
 libc = "0.2"
