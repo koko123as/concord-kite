@@ -56,9 +56,12 @@ pub fn install_shared_plane(interfaces: &SharedInterfaces, plane: Box<dyn Shared
 }
 
 impl SharedPlaneHandle {
-    fn with<T>(&self, f: impl FnOnce(&mut dyn SharedPlaneRuntime) -> T) -> Option<T> {
+    fn with<T>(&self, f: impl FnOnce(&mut (dyn SharedPlaneRuntime + 'static)) -> T) -> Option<T> {
         let mut i = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        i.shared.as_deref_mut().map(f)
+        match i.shared.as_deref_mut() {
+            Some(p) => Some(f(p)),
+            None => None,
+        }
     }
 }
 
@@ -97,7 +100,11 @@ pub const SHARED_REWRITE: &str = "eBPF shared packet-rewrite";
 /// SR4: lifecycle_close.go:94-106 `closeSharedRewriteOwner` as a close hook.
 pub struct SharedRewriteResource<P: SharedRewriteParts>(pub SharedRewriteOwner<P>);
 
-impl<P: SharedRewriteParts> Resource for SharedRewriteResource<P> {
+impl<P> Resource for SharedRewriteResource<P>
+where
+    P: SharedRewriteParts + Send,
+    P::Runtime: Send,
+{
     fn name(&self) -> &str {
         SHARED_REWRITE
     }
@@ -114,14 +121,18 @@ impl<P: SharedRewriteParts> Resource for SharedRewriteResource<P> {
 }
 
 /// SR3: lifecycle_start.go:363-367 `startSharedRewriteDataPlane`.
-pub fn start_shared_rewrite_data_plane<P: SharedRewriteParts + 'static>(
+pub fn start_shared_rewrite_data_plane<P>(
     owner: &SharedRewriteOwner<P>,
     shared: SharedRewrite<P>,
     runtime: &mut RuntimeState,
     resources: &mut Resources,
     shared_interfaces: &[String],
     host_addresses: &[IpAddr],
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    P: SharedRewriteParts + Send + 'static,
+    P::Runtime: Send,
+{
     *owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
     // K10: lifecycle_start.go:145 `i.sharedRewriteInstance() != nil`
     runtime.shared_rewrite = true;
@@ -131,10 +142,11 @@ pub fn start_shared_rewrite_data_plane<P: SharedRewriteParts + 'static>(
 }
 
 /// SR3: the owner's hook right after the inbound workers (`closeResources` order), once.
-pub fn register_shared_rewrite_resource<P: SharedRewriteParts + 'static>(
-    owner: &SharedRewriteOwner<P>,
-    resources: &mut Resources,
-) {
+pub fn register_shared_rewrite_resource<P>(owner: &SharedRewriteOwner<P>, resources: &mut Resources)
+where
+    P: SharedRewriteParts + Send + 'static,
+    P::Runtime: Send,
+{
     if resources.hooks.iter().any(|r| r.name() == SHARED_REWRITE) {
         return;
     }
