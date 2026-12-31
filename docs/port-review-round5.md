@@ -1343,3 +1343,12 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   `detect support for <helper name>: ` 前缀）并改单测期望。另：既有 `not_supported` 文本形式 `<what>: not supported` 与 cilium `<Name> not supported[ (requires >= v)]`
   不同（早于本提交，推断由上层 kernel_probe 渲染覆盖，未核）。
 结论：**批 15（00ea90a）合入 SHA 与已审一致，可推**；**4febe13 行为通过，可随后合**，文本偏差 ①② 建议下一提交修正（不阻塞）。
+
+## 85. 批 16 合入核对 integrate/ebpf@1a49589（fix/errno-go-text-b6b@4febe13，N-P3）— 与已审一致
+
+- 1a49589（确认）：父提交 00ea90a（批 15）+ **4febe13**（§84 已审），作者 fk-box bot；树 65fe0e6 等于 `git merge-tree 00ea90a 4febe13` 自动合并结果；
+  00ea90a..1a49589 只改 native/core-ebpf/probe/src/bpf.rs（+40/−3），与 496a35f..4febe13 增量逐行相同；零 Go。origin/fix/errno-go-text-b6b 头仍为 4febe13，合入点未越过已审 SHA。
+- CI（确认）：release.yml PR run 52918537454 head_sha = 1a49589，七作业 panel、core、core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、concordd、build 全部 success；
+  PR #36 head = 1a49589，正文第十一轮节批 16 行（SHA、§84、run id、七作业全绿）与之相符。
+- §84 文本偏差 ①②（helper 探测外层 FeatureTest 包装）仍未修，非阻塞，留 netproxy。
+结论：**批 16 合入核对通过**。
