@@ -264,6 +264,13 @@ pub struct TcInterfaceMonitor {
     notify: NotifySlot,
 }
 
+impl TcInterfaceMonitor {
+    /// interface_topology.go:23 `monitoredDefaultInterfaceName` (diagnostics_snapshot.go:558, 565).
+    pub fn monitored_default_interface_name(&self) -> String {
+        self.monitor.monitored_default_interface_name()
+    }
+}
+
 pub(crate) fn monitor_log() -> MonitorLog {
     Arc::new(|level: MonitorLevel, line: &str| match level {
         MonitorLevel::Debug => tracing::debug!("{line}"),

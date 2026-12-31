@@ -34,11 +34,22 @@
 //! - S11 the listener registers its provider once it started and unregisters it on close
 //!   (lifecycle: H8 of diagnostics.rs; upstream walks the inbound manager instead).
 //!
-//! Not wired yet (the view the listener passes is empty until the executor exposes them):
-//! selections, self-bypass, cgroup/UDP state, TC status, attachments, counters and their samples,
-//! recovery, and the bypass rule-set worker state (:71-447). Until then a cgroup local path reads
-//! `needs_attention` and a socket_assign/shared path `waiting_for_interface`, as upstream would
-//! with those backends absent.
+//! - S12 a bypass rule-set scope reports `consistent = !inconsistent`, `pending = needsRetry`, its
+//!   confirmed/expected versions, its retry count and the version of each running backend
+//!   (:283-310).
+//! - S13 the listener's view (:125, :152-156, :283-310, :558/:565): the TC data plane's
+//!   attachments then the shared data plane's; the local scope reports `TC` when local is
+//!   socket_assign and the TC backend runs, the shared scope `packet_rewrite` when the shared
+//!   rewrite backend runs and `TC` when shared is socket_assign and the TC backend runs; the
+//!   default interface is the interface monitor's (empty while it does not run); rule sets never
+//!   started read as Go's zero state.
+//!
+//! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
+//! can start — TC attachments, the monitored default interface, the rule-set scopes — and leave
+//! the rest at its zero value until their owners exist): selections, self-bypass, cgroup/UDP
+//! state (the cgroup and shared rewrite start stages refuse in this build, so no running listener
+//! has them), TC status fields, counters and their samples, recovery history (:71-121, :127-151,
+//! :170-281, :323-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -51,7 +62,12 @@ use core_ebpf_config::runtime_diagnostics::{
     EbpfPolicyEpochDiagnostics, EbpfRuntimeDiagnostics, KernelRuntimeGate, Timestamp, EBPF_DIAGNOSTICS_SCHEMA_VERSION,
 };
 
+use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, ScopeState};
+use core_ebpf_config::runtime_diagnostics::EbpfBypassRuleSetBackendState;
+use core_ebpf_tc::interfaces::{SharedDataPlaneOps as _, TcDataPlaneOps as _};
+
 use crate::diagnostics::ProviderSlot;
+use crate::interfaces::{InboundWorkers, SharedInterfaces};
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -257,9 +273,109 @@ impl EbpfDiagnosticsProvider for ListenerDiagnostics {
     }
 }
 
-/// S11: what the listener calls once `start` succeeded.
-pub fn register_listener(slot: &ProviderSlot, instance: u64, spec: SnapshotSpec) {
-    slot.register(instance, Arc::new(ListenerDiagnostics::new(spec, RuntimeView::default)));
+/// S11: what the listener calls once `start` succeeded, with the view of its running parts.
+pub fn register_listener(
+    slot: &ProviderSlot,
+    instance: u64,
+    spec: SnapshotSpec,
+    view: impl Fn() -> RuntimeView + Send + Sync + 'static,
+) {
+    slot.register(instance, Arc::new(ListenerDiagnostics::new(spec, view)));
+}
+
+/// S12: diagnostics_snapshot.go:283-310 `scopedBypassRuleSetDiagnostics` of one scope; `backends`
+/// names the running backends the scope reports a version for (absent from the record: version 0,
+/// not known, as Go's zero `backendVersion`).
+pub fn bypass_rule_set_diagnostics(scope: &ScopeState, backends: &[&str]) -> EbpfBypassRuleSetDiagnostics {
+    EbpfBypassRuleSetDiagnostics {
+        consistent: !scope.policy.inconsistent,
+        pending: scope.needs_retry,
+        policy_version: scope.policy.policy_version,
+        expected_policy_version: scope.policy.expected_version,
+        retry_count: scope.retry_count,
+        backend_state: backends
+            .iter()
+            .map(|name| {
+                let v = scope.policy.backends.get(*name).cloned().unwrap_or_default();
+                (name.to_string(), EbpfBypassRuleSetBackendState { version: v.version, known: v.known })
+            })
+            .collect(),
+    }
+}
+
+/// What [`ListenerRuntime::view`] read, before it becomes a [`RuntimeView`] (S13).
+#[derive(Default)]
+pub struct RuntimeParts {
+    /// `tcDataPlane.AttachmentDiagnostics()` (None: no data plane or closed)
+    pub tc_attachments: Option<Vec<EbpfAttachmentDiagnostics>>,
+    /// `sharedDataPlane.AttachmentDiagnostics()`
+    pub shared_attachments: Option<Vec<EbpfAttachmentDiagnostics>>,
+    /// `runtime.tcBackend() != nil`
+    pub tc_backend: bool,
+    /// `runtime.sharedRewrite.sharedBackendInstance() != nil`
+    pub shared_rewrite_backend: bool,
+    /// `monitoredDefaultInterfaceName()`
+    pub default_interface: String,
+    /// `localBypassRules` / `sharedBypassRules` (None: never started, Go's zero state)
+    pub scopes: Option<BypassRuleSetScopes>,
+}
+
+/// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
+/// first), :283-310 (rule-set scopes and the backends they report) and :558/:565 (the monitored
+/// default interface). The cgroup backend is not in this build (its start stage refuses), so no
+/// `cgroup` backend state and no cgroup attachment are reported.
+pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socket_assign: bool) -> RuntimeView {
+    let mut attachments = parts.tc_attachments.unwrap_or_default();
+    attachments.extend(parts.shared_attachments.unwrap_or_default());
+    let scopes = parts.scopes.unwrap_or_default();
+    let mut local_backends = Vec::new();
+    if local_socket_assign && parts.tc_backend {
+        local_backends.push("TC");
+    }
+    let mut shared_backends = Vec::new();
+    if parts.shared_rewrite_backend {
+        shared_backends.push("packet_rewrite");
+    }
+    if shared_socket_assign && parts.tc_backend {
+        shared_backends.push("TC");
+    }
+    RuntimeView {
+        attachments,
+        default_interface: parts.default_interface,
+        local_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.local, &local_backends),
+        shared_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.shared, &shared_backends),
+    }
+}
+
+/// The running listener's parts the snapshot reads (S13). Each lock is taken alone and released
+/// before the next, so a snapshot never holds two of them.
+#[derive(Clone)]
+pub struct ListenerRuntime {
+    pub interfaces: Option<SharedInterfaces>,
+    pub workers: Arc<Mutex<InboundWorkers>>,
+    pub local_socket_assign: bool,
+    pub shared_socket_assign: bool,
+}
+
+impl ListenerRuntime {
+    pub fn view(&self) -> RuntimeView {
+        let mut parts = RuntimeParts::default();
+        if let Some(interfaces) = &self.interfaces {
+            let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            parts.tc_attachments = i.tc.as_ref().and_then(|p| p.attachment_diagnostics());
+            parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
+            parts.tc_backend = i.tc_backend.get().is_some();
+            parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
+        }
+        let bypass = {
+            let w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            parts.default_interface =
+                w.monitor.as_ref().map(|m| m.monitored_default_interface_name()).unwrap_or_default();
+            w.bypass.clone()
+        };
+        parts.scopes = bypass.map(|b| b.lock().0.clone());
+        runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
+    }
 }
 
 #[cfg(test)]
@@ -407,11 +523,76 @@ mod tests {
         assert_eq!(p.ebpf_kernel_runtime(&ctx).map_occupancy.error, "context canceled");
     }
 
+    fn scope(inconsistent: bool, needs_retry: bool) -> ScopeState {
+        let mut s = ScopeState { needs_retry, retry_count: 3, ..Default::default() };
+        s.policy.inconsistent = inconsistent;
+        s.policy.policy_version = 4;
+        s.policy.expected_version = 5;
+        s.policy.backends.insert("TC".into(), core_ebpf_config::ruleset::BackendVersion { version: 4, known: true });
+        s
+    }
+
+    /// S12 — diagnostics_snapshot.go:283-310
+    #[test]
+    fn s12_bypass_rule_set_scope() {
+        let d = bypass_rule_set_diagnostics(&scope(true, true), &["TC", "cgroup"]);
+        assert!(!d.consistent && d.pending);
+        assert_eq!((d.policy_version, d.expected_policy_version, d.retry_count), (4, 5, 3));
+        assert_eq!(d.backend_state["TC"], EbpfBypassRuleSetBackendState { version: 4, known: true });
+        assert_eq!(d.backend_state["cgroup"], EbpfBypassRuleSetBackendState { version: 0, known: false });
+        let d = bypass_rule_set_diagnostics(&scope(false, false), &[]);
+        assert!(d.consistent && !d.pending && d.backend_state.is_empty());
+    }
+
+    /// S13 — diagnostics_snapshot.go:125, 152-156, 283-310, 558/565
+    #[test]
+    fn s13_listener_view() {
+        let mut scopes = BypassRuleSetScopes::default();
+        scopes.local = scope(false, false);
+        scopes.shared = scope(false, true);
+        let parts = RuntimeParts {
+            tc_attachments: Some(vec![att("wlan0", "local")]),
+            shared_attachments: Some(vec![att("eth0", "shared")]),
+            tc_backend: true,
+            shared_rewrite_backend: true,
+            default_interface: "wlan0".into(),
+            scopes: Some(scopes),
+        };
+        let v = runtime_view(parts, true, false);
+        let names: Vec<_> = v.attachments.iter().map(|a| a.interface_name.as_str()).collect();
+        assert_eq!(names, ["wlan0", "eth0"]);
+        assert_eq!(v.default_interface, "wlan0");
+        assert_eq!(v.local_bypass_rule_set.backend_state.keys().collect::<Vec<_>>(), ["TC"]);
+        assert_eq!(v.shared_bypass_rule_set.backend_state.keys().collect::<Vec<_>>(), ["packet_rewrite"]);
+        assert!(v.shared_bypass_rule_set.pending);
+        // a running socket_assign listener with its attachment reads normal, then recovering
+        // while the shared scope retries
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", v);
+        assert_eq!(d.state, core_ebpf_config::runtime_diagnostics::STATE_RECOVERING);
+        // nothing running: no attachment, no backend, rule sets at Go's zero state
+        let v = runtime_view(RuntimeParts::default(), true, true);
+        assert!(v.attachments.is_empty() && v.default_interface.is_empty());
+        assert!(v.local_bypass_rule_set.consistent && v.local_bypass_rule_set.backend_state.is_empty());
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", v);
+        assert_eq!(
+            (d.state.as_str(), d.waiting_interfaces.as_slice()),
+            (STATE_WAITING_FOR_INTERFACE, &["default".to_string()][..])
+        );
+        // the listener's own reader over no started parts
+        let r = ListenerRuntime {
+            interfaces: None,
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: true,
+            shared_socket_assign: false,
+        };
+        assert_eq!(r.view().attachments.len(), 0);
+    }
+
     /// S11 — the listener's register/unregister around its life (H8)
     #[test]
     fn s11_registered_listener_answers_get_ebpf() {
         let slot = ProviderSlot::new();
-        register_listener(&slot, 7, spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled));
+        register_listener(&slot, 7, spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), RuntimeView::default);
         let p = slot.provider().expect("registered");
         assert_eq!(p.ebpf_diagnostics().tag, "kite-ebpf");
         slot.unregister(7);
