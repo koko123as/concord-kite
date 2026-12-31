@@ -248,9 +248,9 @@ impl InitializeSys for System {
     fn retry_retained(&mut self) -> Result<(), String> {
         cleanup::global().retry_retained_inbounds()
     }
-    /// commonEBPF.ReclaimRedirectRoutes (B1b b.5).
+    /// commonEBPF.ReclaimRedirectRoutes (B1b b.5; sing-ebpf redirect_route_reclaim.go:37-53).
     fn reclaim_redirect_routes(&mut self) -> Result<(), String> {
-        Err(core_ebpf_tools::not_wired("reclaim eBPF redirect routes"))
+        core_ebpf_tc::redirect_route_netlink::reclaim_redirect_routes().map_err(|e| e.to_string())
     }
     /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6).
     fn reclaim_shared_rewrite_localnet(&mut self) -> Result<(), String> {
