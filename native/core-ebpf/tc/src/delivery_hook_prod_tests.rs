@@ -142,7 +142,7 @@ fn kernel_has_skips_only_unsupported() {
     }
 }
 
-fn add_pair(k: &mut ProdDeliveryKernel<'_>, kind: PairKind, tag: &str) -> Option<PairView> {
+fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<PairView> {
     let request = PairRequest {
         kind,
         host_name: format!("sbt0000{tag}"),
@@ -157,7 +157,7 @@ fn add_pair(k: &mut ProdDeliveryKernel<'_>, kind: PairKind, tag: &str) -> Option
     Some(pair(k, kind, tag))
 }
 
-fn clsact(k: &mut ProdDeliveryKernel<'_>, index: i32) -> bool {
+fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
     // ensureTCClsact's netlink error keeps only the text; an unknown qdisc kind is ENOENT
     let r = k.ensure_clsact(index).map_err(|e| {
         // only here does ENOENT mean "not supported" (review §90 ②)
@@ -167,7 +167,7 @@ fn clsact(k: &mut ProdDeliveryKernel<'_>, index: i32) -> bool {
     kernel_has("clsact", r)
 }
 
-fn pair(k: &mut ProdDeliveryKernel<'_>, kind: PairKind, tag: &str) -> PairView {
+fn pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> PairView {
     let request = PairRequest {
         kind,
         host_name: format!("sbt0000{tag}"),
@@ -209,8 +209,8 @@ fn hp2_hp4_netkit_links() {
         return;
     }
     isolated(|| {
-        let n = TcNamespace::new().unwrap();
-        let mut k = ProdDeliveryKernel::new(Some(&n));
+        let n = std::sync::Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let Some(p) = add_pair(&mut k, PairKind::Netkit, "a001") else {
             return;
         };
@@ -245,8 +245,8 @@ fn hp3_netns_link() {
         return;
     }
     isolated(|| {
-        let n = TcNamespace::new().unwrap();
-        let mut k = ProdDeliveryKernel::new(Some(&n));
+        let n = std::sync::Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let lookup = load_test_program(BPF_PROG_TYPE_SK_LOOKUP, BPF_SK_LOOKUP, 1);
         let cls = load_test_program(BPF_PROG_TYPE_SCHED_CLS, 0, 0);
         k.enter_namespace().unwrap();
@@ -269,8 +269,8 @@ fn hp5_hp6_filters_in_and_out_of_the_namespace() {
         return;
     }
     isolated(|| {
-        let n = TcNamespace::new().unwrap();
-        let mut k = ProdDeliveryKernel::new(Some(&n));
+        let n = std::sync::Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "b001");
         if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
             return;
@@ -313,8 +313,8 @@ fn hp7_probe_peer_on_veth() {
         return;
     }
     isolated(|| {
-        let n = TcNamespace::new().unwrap();
-        let mut k = ProdDeliveryKernel::new(Some(&n));
+        let n = std::sync::Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "c001");
         if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
             return;

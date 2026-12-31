@@ -1,13 +1,12 @@
 //! K1-K10 of [`crate::delivery_hooks`] over a fake kernel and backend.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::delivery::{DeliveryLinkInfo, DeliveryRoute, Family, LinkAddress, Neighbor, PairRequest};
 
-type Log = Rc<RefCell<Vec<String>>>;
+type Log = Arc<Mutex<Vec<String>>>;
 
 #[derive(Debug)]
 struct Res {
@@ -20,7 +19,7 @@ struct Res {
 
 impl HookResource for Res {
     fn close(&mut self) -> Result<(), KernelError> {
-        self.log.borrow_mut().push(format!("close:{}", self.name));
+        self.log.lock().unwrap().push(format!("close:{}", self.name));
         if let Some(e) = self.close_err.clone() {
             return Err(e);
         }
@@ -61,11 +60,11 @@ impl K {
     }
     fn op(&mut self, s: String) -> Result<(), KernelError> {
         let key = s.split(':').next().unwrap().to_owned();
-        self.log.borrow_mut().push(format!("{s}@{}", self.at()));
+        self.log.lock().unwrap().push(format!("{s}@{}", self.at()));
         self.fail.get(&key).cloned().map_or(Ok(()), Err)
     }
     fn entries(&self) -> Vec<String> {
-        self.log.borrow().clone()
+        self.log.lock().unwrap().clone()
     }
 }
 
@@ -262,11 +261,11 @@ impl HookBackend for B {
         self.private_ready
     }
     fn load_private_lookup(&mut self, peer: u32, generation: u32) -> Result<Owned, TcError> {
-        self.log.borrow_mut().push(format!("load_private_lookup:{peer}/{generation}"));
+        self.log.lock().unwrap().push(format!("load_private_lookup:{peer}/{generation}"));
         Ok(res(&self.log, "private_lookup", 40, None))
     }
     fn load_netkit_delivery_programs(&mut self, peer: bool, reserved: bool) -> Result<Vec<Owned>, TcError> {
-        self.log.borrow_mut().push(format!("load_netkit:{peer}/{reserved}"));
+        self.log.lock().unwrap().push(format!("load_netkit:{peer}/{reserved}"));
         if let Some(e) = self.load_err.clone() {
             return Err(e);
         }
@@ -442,7 +441,7 @@ fn k5_native_attach() {
 fn k6_close_order_and_stop() {
     let (mut k, mut b, mut h) = setup();
     h.attach(&pair("netkit"), &mut k, &mut b).unwrap();
-    k.log.borrow_mut().clear();
+    k.log.lock().unwrap().clear();
     h.close_hooks().unwrap();
     assert_eq!(
         k.entries(),
@@ -561,7 +560,7 @@ fn k10_probe_shared_redirect() {
     assert_eq!(h.shared_redirect.fallback_attempts[0].detail, "TC peer probe frame was not received");
     // not ready: no probe, plain fallback
     b.candidate.1 = false;
-    k.log.borrow_mut().clear();
+    k.log.lock().unwrap().clear();
     h.probe_shared_redirect(&pair("veth"), &mut k, &mut b).unwrap();
     assert!(k.entries().is_empty());
     assert_eq!(sel(&h.shared_redirect), ("bpf_redirect_peer", "bpf_redirect", "fallback", ""));

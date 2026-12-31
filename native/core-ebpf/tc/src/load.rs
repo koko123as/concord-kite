@@ -118,6 +118,8 @@ pub struct TcObjectParts {
     pub claim: Option<ClaimMap>,
     pub returns: Option<ReturnMap>,
     pub return_fragments: Option<ReturnMap>,
+    /// `tc_host_ipv4` / `tc_host_ipv6`
+    pub host_addresses: Box<dyn crate::host_policy::HostAddressMaps>,
 }
 
 impl<M> TcLoadOutcome<M> {
@@ -150,6 +152,7 @@ impl<M> TcLoadOutcome<M> {
             udp_listener_map,
             self_map_external: inputs.programs.enable_local && inputs.self_bypass_map,
             self_storage_external,
+            host_addresses: p.host_addresses,
         }
     }
 }

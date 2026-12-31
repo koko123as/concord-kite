@@ -27,12 +27,17 @@ fn r1_handles_read_the_plane() {
     // a fresh hook half per candidate, with the plane's priority
     let hooks = h.new_hooks();
     assert_eq!(hooks.priority, 7);
-    assert!(DeliveryHooks::<ProdDeliveryKernel<'_>, SharedTcBackend>::is_closed(&hooks));
+    assert!(DeliveryHooks::<ProdDeliveryKernel, SharedTcBackend>::is_closed(&hooks));
     // the namespace handed on
-    let n = TcNamespace::from_handle(std::fs::File::open("/dev/null").unwrap().into());
-    let mut h2 =
-        ProdDeliveryHandles { namespace: Some(&n), backend: b, enable_ipv6: false, reply_mtu: 1500, priority: 1 };
-    assert!(std::ptr::eq(h2.handles().unwrap().0.namespace_handle().unwrap(), &n));
+    let n = std::sync::Arc::new(TcNamespace::from_handle(std::fs::File::open("/dev/null").unwrap().into()));
+    let mut h2 = ProdDeliveryHandles {
+        namespace: Some(n.clone()),
+        backend: b,
+        enable_ipv6: false,
+        reply_mtu: 1500,
+        priority: 1,
+    };
+    assert!(std::ptr::eq(h2.handles().unwrap().0.namespace_handle().unwrap(), &*n));
 }
 
 fn privileged() -> bool {
@@ -63,11 +68,11 @@ fn r2_failed_candidates_leave_nothing() {
     std::thread::scope(|s| {
         s.spawn(|| {
             assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-            let n = TcNamespace::new().unwrap();
+            let n = std::sync::Arc::new(TcNamespace::new().unwrap());
             let c = Controls::default();
             let b = Arc::new(backend(&prepared(true, false), vec![], None, &c));
             let mut h = ProdDeliveryHandles {
-                namespace: Some(&n),
+                namespace: Some(n.clone()),
                 backend: b,
                 enable_ipv6: false,
                 reply_mtu: 1500,

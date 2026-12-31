@@ -102,7 +102,7 @@ fn dk15_namespace_without_handle() {
         })
         .unwrap());
     let devnull = std::fs::File::open("/dev/null").unwrap();
-    let n = TcNamespace::from_handle(devnull.into());
+    let n = std::sync::Arc::new(TcNamespace::from_handle(devnull.into()));
     let before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
     // setns on a handle that is not a namespace fails on the block's own thread
     let e = n.with(|| Ok(())).unwrap_err();
@@ -120,7 +120,7 @@ fn dk15_namespace_without_handle() {
     assert!(!n.is_open());
     n.close().unwrap();
     assert_eq!(n.with(|| Ok(())).unwrap_err().message, "file already closed");
-    let mut k = ProdDeliveryKernel::new(Some(&n));
+    let mut k = ProdDeliveryKernel::new(Some(n.clone()));
     assert_eq!(k.enter_namespace().unwrap_err().message, "file already closed");
 }
 
@@ -141,7 +141,7 @@ fn dk16_new_namespace() {
         return;
     }
     let before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
-    let n = TcNamespace::new().unwrap();
+    let n = std::sync::Arc::new(TcNamespace::new().unwrap());
     let inside = n.with(|| Ok(std::fs::read_link("/proc/thread-self/ns/net").unwrap())).unwrap();
     assert_ne!(inside, before);
     assert_eq!(std::fs::read_link("/proc/thread-self/ns/net").unwrap(), before);
@@ -162,8 +162,8 @@ fn dk17_prod_kernel_pair() {
     }
     std::thread::spawn(|| {
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-        let n = TcNamespace::new().unwrap();
-        let mut k = ProdDeliveryKernel::new(Some(&n));
+        let n = std::sync::Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let request = PairRequest {
             kind: PairKind::Veth,
             host_name: "sbt0000cafe".into(),

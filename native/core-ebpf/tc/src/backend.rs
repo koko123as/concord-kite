@@ -22,7 +22,10 @@
 //! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
 //! | K9 | Close holds the flow store's access (and so the return-route state) before it closes the object: a lookup in flight finishes before the object is closed | tc.go:1459-1462, 1468 |
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use core_ebpf_config::policy::compile_host_addresses;
 
 use crate::assignment_store::{
     AssignMap, AssignmentMaps, ClaimMap, ReturnMap, StoreSweeper, TcAssignmentStore, TcReturnStore,
@@ -30,6 +33,7 @@ use crate::assignment_store::{
 use crate::config::PreparedTc;
 use crate::control::{ControlWriter, TcControlState};
 use crate::error::join;
+use crate::host_policy::{replace_host_address_policy, HostAddressMaps, MAX_HOST_ADDRESS_POLICY_ENTRIES};
 use crate::listener::{ListenerInputs, TcListenerState};
 use crate::TcError;
 use core_ebpf_abi::tc::flag;
@@ -69,6 +73,8 @@ pub struct LoadedTc {
     pub self_map_external: bool,
     /// tc.go:432 `useStorage`
     pub self_storage_external: bool,
+    /// tc.go:1211-1212 `maps["tc_host_ipv4"]`, `maps["tc_host_ipv6"]`
+    pub host_addresses: Box<dyn HostAddressMaps>,
 }
 
 struct Inner {
@@ -83,6 +89,10 @@ struct Inner {
     shared_redirect: BackendSelection,
     /// tc.go `programsExposed`
     programs_exposed: bool,
+    /// the host-address maps and what was last written to them (`b.hostIPv4`, `b.hostIPv6`)
+    host_maps: Box<dyn HostAddressMaps>,
+    host_ipv4: Vec<[u8; 4]>,
+    host_ipv6: Vec<[u8; 16]>,
 }
 
 /// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
@@ -115,6 +125,7 @@ impl TcBackend {
             udp_listener_map,
             self_map_external,
             self_storage_external,
+            host_addresses,
         } = loaded;
         let listener = listener_state(prepared.control.flags, tcp_listener_map, udp_listener_map);
         let capacity = prepared.assignment_capacity;
@@ -138,6 +149,9 @@ impl TcBackend {
                 listener,
                 shared_redirect,
                 programs_exposed: false,
+                host_maps: host_addresses,
+                host_ipv4: Vec::new(),
+                host_ipv6: Vec::new(),
             }),
             store,
         };
@@ -198,12 +212,63 @@ impl TcBackend {
         control.disable(control_maps.as_mut())
     }
 
+    /// tc.go:601-617 `SetRoutingMark`
+    pub fn set_routing_mark(&self, mark: u32) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        control.set_routing_mark(control_maps.as_mut(), mark)
+    }
+
     /// tc.go:766-800 `SetNetworkGeneration`: `access` (here `inner`, then the store's copy under
     /// its own write lock, X3).
     pub fn set_network_generation(&self, generation: u32) -> Result<(), TcError> {
         let mut g = self.lock();
         let Inner { control, control_maps, .. } = &mut *g;
         self.store.set_network_generation_with(control, control_maps.as_mut(), generation)
+    }
+
+    /// HA5-HA7: tc.go:1198-1267 `UpdateHostAddresses`.
+    pub fn update_host_addresses(&self, addresses: &[IpAddr]) -> Result<(), TcError> {
+        let (ipv4, ipv6) = compile_host_addresses(addresses);
+        if ipv4.len() > MAX_HOST_ADDRESS_POLICY_ENTRIES || ipv6.len() > MAX_HOST_ADDRESS_POLICY_ENTRIES {
+            return Err(TcError::invalid("TC eBPF host address policy exceeds map capacity"));
+        }
+        let mut g = self.lock();
+        let Inner { control, control_maps, host_maps, host_ipv4, host_ipv6, .. } = &mut *g;
+        control.require_usable()?;
+        if let Err(e) = replace_host_address_policy(host_maps.as_mut(), host_ipv4, host_ipv6, &ipv4, &ipv6) {
+            let rollback_failed = e.rollback_failed;
+            let e = TcError::kernel(e.message);
+            if rollback_failed {
+                return Err(control.invalidate(control_maps.as_mut(), "host address policy", e));
+            }
+            return Err(e);
+        }
+        let previous_ipv4 = std::mem::replace(host_ipv4, ipv4.clone());
+        let previous_ipv6 = std::mem::replace(host_ipv6, ipv6.clone());
+        let published = control.update(control_maps.as_mut(), |c| {
+            if ipv4.is_empty() {
+                c.flags &= !flag::HOST_IPV4;
+            } else {
+                c.flags |= flag::HOST_IPV4;
+            }
+            if ipv6.is_empty() {
+                c.flags &= !flag::HOST_IPV6;
+            } else {
+                c.flags |= flag::HOST_IPV6;
+            }
+        });
+        let Err(e) = published else { return Ok(()) };
+        // tc.go:1245-1266: put the maps back to what the (restored) flags describe
+        if let Err(restore) =
+            replace_host_address_policy(host_maps.as_mut(), &ipv4, &ipv6, &previous_ipv4, &previous_ipv6)
+        {
+            let cause = TcError::kernel(format!("{}\n{}", e.message, restore.message));
+            return Err(control.invalidate(control_maps.as_mut(), "host address policy", cause));
+        }
+        *host_ipv4 = previous_ipv4;
+        *host_ipv6 = previous_ipv6;
+        Err(e)
     }
 
     /// tc.go:1424-1435 `programFD`: -1 (`None`) once closed or when the object did not load it;
@@ -213,6 +278,12 @@ impl TcBackend {
         let fd = g.objects.as_ref()?.program_fd(kernel_name)?;
         g.programs_exposed = true;
         Some(fd)
+    }
+
+    /// tc.go `programsExposed`: a program descriptor was handed out (read by tc.go:824, 955 and
+    /// `tc_transport_integration.go:13`; exposed here for the attach tests and diagnostics).
+    pub fn programs_exposed(&self) -> bool {
+        self.lock().programs_exposed
     }
 
     /// tc.go:1368-1372 `NetworkGeneration`

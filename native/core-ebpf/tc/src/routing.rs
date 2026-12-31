@@ -741,6 +741,13 @@ impl<N: RoutingNetlink> crate::dataplane_close::Closable for TcPolicyRouting<N> 
     }
 }
 
+/// `tcPolicyRouting.healthy` as the plane's health check reads it (tc_health.go:69-77).
+impl<N: RoutingNetlink> crate::dataplane_health::RoutingHealth for TcPolicyRouting<N> {
+    fn healthy(&mut self) -> Result<bool, TcError> {
+        TcPolicyRouting::healthy(self)
+    }
+}
+
 impl<N: RoutingNetlink> crate::dataplane_reconcile::RoutingOps for TcPolicyRouting<N> {
     fn ensure(&mut self) -> Result<bool, TcError> {
         TcPolicyRouting::ensure(self)

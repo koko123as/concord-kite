@@ -168,7 +168,8 @@ fn namespace_matches_go() {
 
         // DK16 + DK15: a new namespace and a block in it
         assert_eq!(go.call("nsnew"), "OK", "round {round}: Go NewTCNamespace");
-        let ns = TcNamespace::new().unwrap_or_else(|e| panic!("round {round}: TcNamespace::new: {e}"));
+        let ns =
+            std::sync::Arc::new(TcNamespace::new().unwrap_or_else(|e| panic!("round {round}: TcNamespace::new: {e}")));
         let caller = inode("/proc/thread-self/ns/net");
         let caller_tid = tid();
         let (inside, block_tid, up) = ns
@@ -202,7 +203,7 @@ fn namespace_matches_go() {
                 .unwrap()
                 .unwrap_or_else(|e| panic!("round {round}: make {name}: {e:?}"));
         }
-        let mut kernel = ProdDeliveryKernel::new(Some(&ns));
+        let mut kernel = ProdDeliveryKernel::new(Some(ns.clone()));
         let outside = kernel.link_by_name(&name).unwrap().is_some();
         kernel.enter_namespace().unwrap();
         assert!(kernel.in_namespace());
@@ -231,7 +232,7 @@ fn namespace_matches_go() {
 
         // after Close
         let go_closed = go.call("nswith");
-        let mut kernel = ProdDeliveryKernel::new(Some(&ns));
+        let mut kernel = ProdDeliveryKernel::new(Some(ns.clone()));
         let enter = kernel.enter_namespace().unwrap_err().to_string();
         let with = ns.with(|| Ok(())).unwrap_err().to_string();
         assert_eq!(go_closed, format!("ERR {enter}"), "round {round}: enter after Close");
