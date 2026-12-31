@@ -1001,6 +1001,7 @@ mod tests {
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
             shared_udp: shared,
+            cgroup: None,
         };
         let v = r.view();
         assert_eq!(v.udp.session_count, 1);
