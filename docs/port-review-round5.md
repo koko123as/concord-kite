@@ -2545,7 +2545,7 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 
 **追记（review-r17d，22:4x）**：d12 run 52969585152（wip/ci/r17-d12@c80439e）core/concordd/core-ebpf-ext/core-ebpf/privileged-tc/panel 六作业 success；core-ebpf 日志见 `dataplane_prod::tests::s6a_d12_shared_redirect_selection ... ok`、`delivery::tests::d12_hooks_then_delivery_target ... ok`（确认）；`build` 作业 22:4x 仍 in_progress → **待读**，build 绿即通过。
 
-**追记（verify-r17，23:0x）**：run 52969585152（head_branch wip/ci/r17-d12，head_sha c80439eb026993fb1640b8ff6bfea9402ccdb6e4 = merge 9d1c116 onto 5eca3e1）七作业全部 completed/success，含 build（确认）→ **§136.2 d12 通过，可合 fix/r16-d12-shared-redirect@9d1c1164b4ad1bc70a10cff49dec1e2102e15f36**；wip/ci/r17-d12 已删（确认）。
+**追记（verify-r17，21:3x）**：run 52969585152（head_branch wip/ci/r17-d12，head_sha c80439eb026993fb1640b8ff6bfea9402ccdb6e4 = merge 9d1c116 onto 5eca3e1）七作业全部 completed/success，含 build（确认）→ **§136.2 d12 通过，可合 fix/r16-d12-shared-redirect@9d1c1164b4ad1bc70a10cff49dec1e2102e15f36**；wip/ci/r17-d12 已删（确认）。
 
 ## §137 第十七轮：fix/r16-netproxy-n1b-d6-d7 @fcbde3b（N1-b、d6、d7）→ **不通过：build 作业 tests/api.rs 24 项失败（测试桩缺 check-settings）**；产品代码对照 NetProxy 基本通过（review-r17）
 
@@ -2603,7 +2603,7 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17d，22:4x）**：run 52970217279 22:4x 再读：core 仍 in_progress，build 作业未建，其余五作业 success（确认）→ **仍待读**。
 
-**追记（verify-r17，23:0x）**：run 52970217279（wip/ci/r17-netproxy@ea670e3）六作业 success，**build failure**（确认）。build 作业日志：`api (daemon): passed 141, failed 0`（d6 七项 ok）、daemon 83/0、gen 48/0、kitecn 47/0、lock 14/0 均过；但同一条 `cargo +stable test --release --tests` 中 **tests/panel_e2e.rs 20 项失败**：`settings: 网络 / …`、`EBPF_LOCAL_IPV6 regenerates the profile`、`kite-cn: switching the local path re-generates the profile`、`status dnsMode.local follows the setting` 等，以及 `no unexpected 4xx/5xx: 400 POST …/cgi-bin/api?a=settings`（确认）。原因：panel_e2e 的 `concordd service` 桩是 tests/common/stub.rs 的 `panel_service`（panel-service 角色，panel_e2e.rs:75-81），§139 修①只给 `api_service` 加了 check-settings；`panel_service` 的 match 无 `check-settings` 分支 → 改 regen 键的 settings POST 走 d6 预检失败返回 400（确认，读 stub.rs:552-592 与 api.rs:704-716）。`API_SERVER=cgi` 那条命令因 bash -e 在前一条失败后未执行（确认）。→ **不通过；必改②：stub.rs `panel_service` 加 `check-settings` 分支（建议照 api_service 写 check.ini 并输出 `OK 配置检查通过`，或转发真实 `STUB_CONCORDD service check-settings`），只改测试**；修后新 run 全绿（含 build 的 api cgi）即通过。本分支第 2 轮失败（与 §137 同类：测试桩缺分支），未达 3 轮。wip/ci/r17-netproxy 保留。
+**追记（verify-r17，21:3x）**：run 52970217279（wip/ci/r17-netproxy@ea670e3）六作业 success，**build failure**（确认）。build 作业日志：`api (daemon): passed 141, failed 0`（d6 七项 ok）、daemon 83/0、gen 48/0、kitecn 47/0、lock 14/0 均过；但同一条 `cargo +stable test --release --tests` 中 **tests/panel_e2e.rs 20 项失败**：`settings: 网络 / …`、`EBPF_LOCAL_IPV6 regenerates the profile`、`kite-cn: switching the local path re-generates the profile`、`status dnsMode.local follows the setting` 等，以及 `no unexpected 4xx/5xx: 400 POST …/cgi-bin/api?a=settings`（确认）。原因：panel_e2e 的 `concordd service` 桩是 tests/common/stub.rs 的 `panel_service`（panel-service 角色，panel_e2e.rs:75-81），§139 修①只给 `api_service` 加了 check-settings；`panel_service` 的 match 无 `check-settings` 分支 → 改 regen 键的 settings POST 走 d6 预检失败返回 400（确认，读 stub.rs:552-592 与 api.rs:704-716）。`API_SERVER=cgi` 那条命令因 bash -e 在前一条失败后未执行（确认）。→ **不通过；必改②：stub.rs `panel_service` 加 `check-settings` 分支（建议照 api_service 写 check.ini 并输出 `OK 配置检查通过`，或转发真实 `STUB_CONCORDD service check-settings`），只改测试**；修后新 run 全绿（含 build 的 api cgi）即通过。本分支第 2 轮失败（与 §137 同类：测试桩缺分支），未达 3 轮。wip/ci/r17-netproxy 保留。
 
 ## §140 第十七轮：fix/r16-wire-nonblock @48e86b9（rejectBackend→selections、explainBPFPermissionError、D6a）→ **代码通过，待 run 52970527233**（review-r17b）
 
@@ -2630,7 +2630,7 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17d，22:4x）**：52970527233 与 52970946764 22:4x 均 core、core-ebpf in_progress，其余 success（确认）→ **仍待读**。
 
-**追记（verify-r17，23:0x）**：52970527233（wip/ci/r17-wnb@48e86b9）与 52970946764（wip/ci/r17-wire-nonblock@05a0648）core、core-ebpf 及其余五作业均 success，只差 **build**（前者 in_progress，后者 in_progress）（确认）→ **待读**；分支保留。
+**追记（verify-r17，21:3x）**：52970527233（wip/ci/r17-wnb@48e86b9）与 52970946764（wip/ci/r17-wire-nonblock@05a0648）core、core-ebpf 及其余五作业均 success，只差 **build**（前者 in_progress，后者 in_progress）（确认）→ **待读**；分支保留。
 
 ## §141 第十七轮：wip/feat/r17-l11-ext @4434792（newTCConnection、prepareTCPacket、OOB 批分组，tc 侧纯规则）→ **代码通过（规则层），待 run 52970533380；ext 接线未到，暂不合**（review-r17b）
 
@@ -2669,7 +2669,7 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17d，22:4x）**：52971213329 22:4x core、core-ebpf、core-ebpf-ext in_progress，concordd/privileged-tc/panel success（确认）→ **待读**。origin/wip/feat/r17-l11-ext 头仍 cd1748c，b1b-a-2 未推增量（确认）。
 
-**追记（verify-r17，23:0x）**：52970533380（wip/ci/r17-l11ext@4434792）core 已 success，只差 build（in_progress）；52971213329（wip/ci/r17-l11-ext-2@cd1748c）core-ebpf/core-ebpf-ext/privileged-tc/concordd/panel success，core in_progress（确认）→ 均 **待读**；分支保留。
+**追记（verify-r17，21:3x）**：52970533380（wip/ci/r17-l11ext@4434792）core 已 success，只差 build（in_progress）；52971213329（wip/ci/r17-l11-ext-2@cd1748c）core-ebpf/core-ebpf-ext/privileged-tc/concordd/panel success，core in_progress（确认）→ 均 **待读**；分支保留。
 
 ## §143 第十七轮：fix/r17-v2d1 @33b1e7d（V2d-1：replaceCIDRPolicyMap 先插后删）→ **通过（代码），待 run 52970946764**（review-r17c）
 
