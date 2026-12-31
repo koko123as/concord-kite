@@ -430,7 +430,8 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
   不生成空 include、不注入占位 UID。不自动加入 UID 0。
 - 仅 shared 启用时不查询应用 UID，不把本机名单当成热点客户端过滤器；名单不改变任何 dns-mode。
 - gen 先跑 NetProxy BuildWithResolver 的设置检查（runtime.go:150-154）：validateOuter 的 `ROOT_POLICY`（config.go:156-158）与
-  `APP_MODE`（kite 值名与文本），再跑整节 validateEBPF（ebpf.go:13-71，cgroup 路径 :29-31 除外，见 N1-b；与面板 API 写入前同一函数
+  `APP_MODE`（kite 值名与文本）、`PROXY_PACKAGES` 再 `BYPASS_PACKAGES` 的逐项包名（config.go:181-187 `ParsePackageRef`，两张名单都查，与 APP_MODE 无关；
+  规则仍是 kite 的「包名 或 用户ID:包名」，与面板 API 同文本；以前非法项只被当成未安装忽略），再跑整节 validateEBPF（ebpf.go:13-71，cgroup 路径 :29-31 除外，见 N1-b；与面板 API 写入前同一函数
   `settings::validate_ebpf`），文本照 NetProxy；然后才是下面的 Root 用户与分应用冲突检查。手改 settings.ini 的非法值在此报错。
 - `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错，文本照 NetProxy「共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选」；与下面 Root 用户 0 的检查同时不满足时先报 Root（NetProxy config.go:278-285 先 `validateRootUsers` 后 `validateAppFilters`，
   kite 的「分应用开启」= APP_MODE=proxy，或 APP_MODE=bypass 且名单非空；推断：kite 没有单独的开关）。
