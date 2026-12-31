@@ -24,9 +24,14 @@
 //!   exceeded` (started_service_ebpf.go:12).
 //! - H6 the context is cancelled when the request returns (`defer cancel()`,
 //!   started_service_ebpf.go:13), so a provider holding on to it sees `context canceled`.
-//! - H7 the response is `{schema_version, inbounds[], kernel_runtime}` with sing-box's snake_case
-//!   keys and `schema_version` 40 (started_service_ebpf.go:19, adapter/ebpf.go:10,
-//!   cmd_api_ebpf.go:37-41 `UseProtoNames`).
+//! - H7 the response is `{schema_version, inbounds[], kernel_runtime}` with `schema_version` 40
+//!   (started_service_ebpf.go:19, adapter/ebpf.go:10): the daemon's envelope
+//!   (`EBPFDiagnosticsResponse`), with the keys and time text of the adapter's encoding/json tags
+//!   (adapter/ebpf.go:94-110). Upstream's `sing-box api ebpf` prints protojson with
+//!   `UseProtoNames` (cmd_api_ebpf.go:37-41), whose proto names are camelCase
+//!   (daemon/started_service.proto:892-896: `schemaVersion`, `kernelRuntime`; int64 as strings).
+//!   Decision (review §134.2; NetProxy reads neither form): keep the adapter's snake_case model,
+//!   already ported and tested in `config::runtime_diagnostics`; registered in MIGRATION.md.
 //! - H8 decision (not upstream, which enumerates every inbound): one slot keyed by the listener
 //!   instance, as kite runs a single `kite-ebpf` listener (config `get_ebpf_diagnostics`). A
 //!   listener registering replaces the slot; one unregistering clears it only while the slot is

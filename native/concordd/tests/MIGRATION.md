@@ -584,3 +584,12 @@ requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |
+
+## core-ebpf：GET /ebpf 键名用 adapter encoding/json 而非 protojson（fix/r16-d8-status，review §134.2）
+
+外壳同 daemon（sing-box e04d310 started_service_ebpf.go:19 `EBPFDiagnosticsResponse{SchemaVersion: 40}`），但键名与时间编码沿用
+adapter/ebpf.go:94-110 的 encoding/json 标签。不是退役用例，是有意的输出差异。
+
+| 上游行为 | 现状 | 理由 |
+|---|---|---|
+| `sing-box api ebpf` 以 protojson `UseProtoNames`+`EmitUnpopulated` 输出（cmd_api_ebpf.go:37-41），proto 名为 camelCase（started_service.proto:892-896、:973-994：`schemaVersion`、`inbounds`、`kernelRuntime`、`observedAt`…），int64（`observedAt` 毫秒）为 JSON 字符串 | `ext/src/diagnostics.rs` 回 `{schema_version, inbounds, kernel_runtime}`，条目为 `config::runtime_diagnostics` 的 snake_case 键、`observed_at` 时间文本、omitempty；用例 `diagnostics::tests::h7_response_shape_and_upstream_keys` | NetProxy 不读 `api ebpf`/GET /ebpf（dfa0788 无 `schemaVersion`/`kernelRuntime` 引用），concordd 诊断走 `tools ebpf status --json`；改 protojson 需重写全部字段命名、int64 字符串化与全字段输出，无消费者收益 |
