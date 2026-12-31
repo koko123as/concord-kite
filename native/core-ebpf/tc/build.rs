@@ -22,4 +22,13 @@ fn main() {
         }
     }
     fs::write(out.join("tc_objects.rs"), tc_objects_source(dir.is_some())).unwrap();
+    // B6 BL7: the shared packet-rewrite object is optional in the directory
+    let shared = dir.as_ref().map(|d| d.join(SHARED_NETWORK_OBJECT_FILE)).filter(|p| p.is_file());
+    if let Some(src) = &shared {
+        println!("cargo:rerun-if-changed={}", src.display());
+        if let Err(e) = fs::copy(src, out.join(SHARED_NETWORK_OBJECT_FILE)) {
+            panic!("shared-network eBPF object {} ({e})", src.display());
+        }
+    }
+    fs::write(out.join("shared_network_object.rs"), shared_network_object_source(shared.is_some())).unwrap();
 }

@@ -25,3 +25,23 @@ pub fn tc_objects_source(embedded: bool) -> String {
     );
     s
 }
+
+/// B6 BL7: the shared packet-rewrite object (`BPFGen.LoadSharedNetwork`), embedded only when
+/// `CORE_EBPF_TC_OBJ_DIR` also holds it (`shared_network.o` from ebpf-progs `--bin shared_network`).
+#[allow(dead_code)]
+pub const SHARED_NETWORK_OBJECT_FILE: &str = "shared_network.o";
+
+/// `shared_network_object.rs`: `fn shared_network()` over the copied object (8-byte aligned), or
+/// `None` when the build has none.
+#[allow(dead_code)]
+pub fn shared_network_object_source(embedded: bool) -> String {
+    if !embedded {
+        return "pub(crate) fn shared_network() -> Option<&'static [u8]> {\n    None\n}\n".to_owned();
+    }
+    format!(
+        "#[repr(C, align(8))]\nstruct AlignedShared<B: ?Sized>(B);\n\n\
+         pub(crate) fn shared_network() -> Option<&'static [u8]> {{\n    \
+         static SHARED: &AlignedShared<[u8]> = &AlignedShared(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{SHARED_NETWORK_OBJECT_FILE}\")));\n    \
+         Some(&SHARED.0)\n}}\n"
+    )
+}

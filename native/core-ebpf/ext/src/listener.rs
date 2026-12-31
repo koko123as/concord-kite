@@ -253,9 +253,12 @@ impl InitializeSys for System {
     fn reclaim_redirect_routes(&mut self) -> Result<(), String> {
         core_ebpf_tc::redirect_route_netlink::reclaim_redirect_routes().map_err(|e| e.to_string())
     }
-    /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6).
+    /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6, B6 K2; sing-ebpf localnet_restore.go:124-136):
+    /// the restore records of crashed runtimes over rtnetlink and the route_localnet leases.
     fn reclaim_shared_rewrite_localnet(&mut self) -> Result<(), String> {
-        Err(core_ebpf_tools::not_wired("restore eBPF route_localnet"))
+        use core_ebpf_tc::localnet_lease::{reclaim_shared_rewrite_localnet, ProdLocalnetLeaseSys, ProdRestoreNetlink};
+        reclaim_shared_rewrite_localnet(&mut ProdRestoreNetlink, &mut ProdLocalnetLeaseSys::default())
+            .map_err(|e| e.message)
     }
 }
 

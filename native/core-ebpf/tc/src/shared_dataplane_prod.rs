@@ -82,7 +82,7 @@ impl<B> SharedRewriteHooks<B> for SharedPacketRewriteHookFns<B> {
 }
 
 /// P8: cgroup_abi.go `SharedPacketRewriteMapCapacity`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SharedMapCapacity {
     pub proxy: u32,
     pub bypass: u32,
