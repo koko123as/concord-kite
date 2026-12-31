@@ -6,7 +6,7 @@
 //! `prepareScopeSubscriptionPlan` (with its startup WARN), `applyRuleSetPolicyToBackends` (backends in
 //! order, LIFO revert, `left inconsistent on`) and `revertBypassCIDRBackends`; plus the per-map
 //! in-place add/remove that the sing-ebpf backends do for `UpdateDestinationDecisions`
-//! (`policy_runtime.go::replaceDualStackCIDRPolicy` / `replaceCIDRPolicyMapWithCapacity`, the only map
+//! (`policy_runtime.go::replaceDualStackCIDRPolicy` / `replaceCIDRPolicyMap`, the only map
 //! write path). Map writes go through [`PrefixSetMap`] / [`PolicyBackend`] so the kernel stays out of
 //! this crate.
 //!
@@ -328,7 +328,7 @@ impl std::fmt::Display for PrefixMapError {
 /// One LPM bypass CIDR map of a family (`*_bypass_ipv4` / `*_bypass_ipv6`, value `1`), the kernel map
 /// in production and a fake in tests.
 pub trait PrefixSetMap {
-    /// `MaxEntries()`; 0 means unknown (no pre-delete).
+    /// `MaxEntries()`; 0 means unknown. Not read by [`replace_cidr_policy_map`] (V2d-1).
     fn capacity(&self) -> u32;
     /// `BPF_NOEXIST` when `no_exist`, otherwise `BPF_ANY`.
     fn insert(&mut self, prefix: &Prefix, no_exist: bool) -> Result<(), PrefixMapError>;
@@ -338,22 +338,42 @@ pub trait PrefixSetMap {
 /// sing-ebpf `internal/core/map.go::policyRollbackError` / `policyUpdateError`: the text is
 /// `errors.Join(update, rollback)`; `rollback_failed` is `policyRollbackFailed` (the backend must be
 /// invalidated: the map holds neither policy).
+///
+/// HA7-1: `parts` are the members sing `E.Expand` yields for this error
+/// (`policyRollbackError.Unwrap() []error`, map.go:451-453; sing common/exceptions/multi.go:23-49):
+/// `[update, rollback]` for a top-level `policyRollbackError`, empty for a single error (including
+/// one wrapped by `E.Cause`, whose `Unwrap` returns one error and is not expanded). A backend that
+/// passes the error to `invalidateLocked` (`E.Errors(cause, disableErr, rebuildRequired)`) joins the
+/// parts as separate ` | ` members.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyUpdateError {
     pub message: String,
     pub rollback_failed: bool,
+    pub parts: Vec<String>,
 }
 
 impl PolicyUpdateError {
-    fn new(update: String, rollback: Option<String>) -> Self {
+    /// A single error (no rollback failed).
+    pub fn single(message: impl Into<String>) -> Self {
+        PolicyUpdateError { message: message.into(), rollback_failed: false, parts: Vec::new() }
+    }
+    /// map.go:455-460 `policyUpdateError(update, rollback)`.
+    pub fn new(update: String, rollback: Option<String>) -> Self {
         match rollback {
-            None => PolicyUpdateError { message: update, rollback_failed: false },
-            Some(r) => PolicyUpdateError { message: format!("{update}\n{r}"), rollback_failed: true },
+            None => Self::single(update),
+            Some(r) => {
+                PolicyUpdateError { message: format!("{update}\n{r}"), rollback_failed: true, parts: vec![update, r] }
+            }
         }
     }
-    /// sing `E.Cause(err, msg)`: keeps the rollback marker (`errors.As` unwraps through the cause).
+    /// sing `E.Cause(err, msg)`: keeps the rollback marker (`errors.As` unwraps through the cause);
+    /// the result is one error (`causeError.Unwrap() error`), so `parts` are cleared.
     fn cause(self, msg: String) -> Self {
-        PolicyUpdateError { message: format!("{msg}: {}", self.message), ..self }
+        PolicyUpdateError {
+            message: format!("{msg}: {}", self.message),
+            rollback_failed: self.rollback_failed,
+            parts: Vec::new(),
+        }
     }
 }
 
@@ -380,23 +400,24 @@ fn delete_cidr_policy_prefixes<M: PrefixSetMap + ?Sized>(
     Ok(())
 }
 
-/// sing-ebpf `policy_runtime.go::rollbackCIDRPolicyMap`: delete what was added (missing is fine), put
-/// back what was removed; every failure is kept.
+/// sing-ebpf @57b271b `policy_runtime.go:286-301` `rollbackCIDRPolicyMap`: put back what was
+/// removed (`BPF_ANY`), then delete what was added (missing is fine); every failure is kept, in
+/// that order.
 fn rollback_cidr_policy_map<M: PrefixSetMap + ?Sized>(
     m: &mut M,
     added: &[Prefix],
     removed: &[Prefix],
 ) -> Option<String> {
     let mut errs = Vec::new();
+    for p in removed {
+        if let Err(e) = m.insert(p, false) {
+            errs.push(e.to_string());
+        }
+    }
     for p in added {
         match m.delete(p) {
             Ok(()) | Err(PrefixMapError::NotExist) => {}
             Err(e) => errs.push(e.to_string()),
-        }
-    }
-    for p in removed {
-        if let Err(e) = m.insert(p, false) {
-            errs.push(e.to_string());
         }
     }
     // sing `E.Errors`: unique by text, one error as is, several as `(a | b)`
@@ -413,43 +434,53 @@ fn rollback_cidr_policy_map<M: PrefixSetMap + ?Sized>(
     }
 }
 
-/// sing-ebpf `internal/core/policy_runtime.go::replaceCIDRPolicyMapWithCapacity`: move a map from
-/// `current` to `next` in place. When the additions would not fit next to the current entries, only as
-/// many removals as needed are deleted first; then the additions go in (`BPF_NOEXIST`, an existing key
-/// is fine), then the remaining removals. Any failure rolls the map back to `current`.
+/// sing-ebpf @57b271b `internal/core/policy_runtime.go:192-244` `replaceCIDRPolicyMap`: move a map
+/// from `current` to `next` in place. The additions go in first (`BPF_NOEXIST`, an existing key is
+/// fine), then the removals are deleted (a missing key is fine). A map with no room for an addition
+/// refuses it (the kernel's ENOSPC) and the map is rolled back to `current`; any other failure rolls
+/// back the same way (`rollbackCIDRPolicyMap(added, removed)`).
+///
+/// V2d-1 (review §130): no removal is deleted before the additions, whatever the capacity;
+/// `_capacity` is not read (kept so the callers' signature stays), as upstream has no capacity input
+/// here. The batch update / delete of upstream (`updateCIDRMapEntries` / `deleteCIDRMapEntries`,
+/// falling back per entry from the first EEXIST / ENOENT) has the per-entry outcome used here.
 pub fn replace_cidr_policy_map_with_capacity<M: PrefixSetMap + ?Sized>(
     m: &mut M,
     current: &[Prefix],
     next: &[Prefix],
-    capacity: u32,
+    _capacity: u32,
 ) -> Result<(), PolicyUpdateError> {
+    replace_cidr_policy_map(m, current, next)
+}
+
+/// sing-ebpf @57b271b `internal/core/policy_runtime.go:192-244` `replaceCIDRPolicyMap` (see
+/// [`replace_cidr_policy_map_with_capacity`]).
+pub fn replace_cidr_policy_map<M: PrefixSetMap + ?Sized>(
+    m: &mut M,
+    current: &[Prefix],
+    next: &[Prefix],
+) -> Result<(), PolicyUpdateError> {
+    // :193-196
     let (additions, removals) = crate::policy::destination_cidr_policy_delta(current, next);
     if additions.is_empty() && removals.is_empty() {
         return Ok(());
     }
-    let capacity = capacity as usize;
-    let mut pre_delete = 0;
-    if capacity > 0 && current.len() + additions.len() > capacity {
-        pre_delete = (current.len() + additions.len() - capacity).min(removals.len());
-    }
-    let (pre, post) = removals.split_at(pre_delete);
-    let mut removed = Vec::new();
-    if let Err(e) = delete_cidr_policy_prefixes(m, pre, &mut removed) {
-        let rb = rollback_cidr_policy_map(m, &[], &removed);
-        return Err(PolicyUpdateError::new(e.to_string(), rb));
-    }
+    // :200-221: additions first; EEXIST is skipped, anything else (ENOSPC on a full map) rolls
+    // back what was added
     let mut added = Vec::with_capacity(additions.len());
     for p in &additions {
         match m.insert(p, true) {
             Ok(()) => added.push(*p),
             Err(PrefixMapError::Exist) => {}
             Err(e) => {
-                let rb = rollback_cidr_policy_map(m, &added, &removed);
+                let rb = rollback_cidr_policy_map(m, &added, &[]);
                 return Err(PolicyUpdateError::new(e.to_string(), rb));
             }
         }
     }
-    if let Err(e) = delete_cidr_policy_prefixes(m, post, &mut removed) {
+    // :222-242: then the removals; ENOENT is skipped, anything else rolls back both
+    let mut removed = Vec::new();
+    if let Err(e) = delete_cidr_policy_prefixes(m, &removals, &mut removed) {
         let rb = rollback_cidr_policy_map(m, &added, &removed);
         return Err(PolicyUpdateError::new(e.to_string(), rb));
     }
@@ -487,7 +518,8 @@ pub fn replace_dual_stack_cidr_policy<M4: PrefixSetMap + ?Sized, M6: PrefixSetMa
             let cap = ipv6_map.capacity();
             if let Err(rb) = replace_cidr_policy_map_with_capacity(ipv6_map, &next.ipv6, &current.ipv6, cap) {
                 let rb = rb.cause(format!("rollback {scope}IPv6 {policy_name} map"));
-                err = PolicyUpdateError { message: format!("{}\n{}", err.message, rb.message), rollback_failed: true };
+                // policy_runtime.go:184 policyUpdateError(updateErr, E.Cause(rollbackErr, ...))
+                err = PolicyUpdateError::new(err.message, Some(rb.message));
             }
         }
         return Err(err);
@@ -924,7 +956,7 @@ mod tests {
     }
 
     // sing-box route/rule TestStaticPacketRuleSetWithdrawal intent, on the single map write path
-    // (sing-ebpf policy_runtime.go::replaceCIDRPolicyMapWithCapacity): a withdrawn prefix is removed in
+    // (sing-ebpf policy_runtime.go::replaceCIDRPolicyMap): a withdrawn prefix is removed in
     // place and nothing else is written.
     #[test]
     fn static_packet_rule_set_withdrawal() {
@@ -990,42 +1022,106 @@ mod tests {
                 self.0.delete(p)
             }
         }
+        // V2d-1 (policy_runtime.go:200-219, 286-301): the addition fails first, nothing was added or
+        // removed, so the rollback has nothing to undo and the map still holds `current`
         let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
         let mut f = NoInsert(fake(2, &["10.0.0.0/8", "192.0.2.0/24"]));
         let e = replace_cidr_policy_map_with_capacity(&mut f, &cur, &next, 2).unwrap_err();
+        assert!(!e.rollback_failed, "{e}");
+        assert_eq!(e.message, "E2BIG");
+        assert_eq!(f.0.set, cur.iter().copied().collect());
+        // a removal that fails after the addition, and a put-back that fails: neither policy
+        // (rollbackCIDRPolicyMap puts the removed back first, then deletes the added)
+        struct FailAfter(FakeSet, Prefix);
+        impl PrefixSetMap for FailAfter {
+            fn capacity(&self) -> u32 {
+                0
+            }
+            fn insert(&mut self, p: &Prefix, n: bool) -> std::result::Result<(), PrefixMapError> {
+                if !n {
+                    return Err(PrefixMapError::Other(format!("put back {p} refused")));
+                }
+                self.0.insert(p, n)
+            }
+            fn delete(&mut self, p: &Prefix) -> std::result::Result<(), PrefixMapError> {
+                if *p == self.1 {
+                    return Err(PrefixMapError::Other(format!("delete {p} refused")));
+                }
+                self.0.delete(p)
+            }
+        }
+        let cur = pfx(&["10.0.0.0/8", "192.0.2.0/24"]);
+        let mut f = FailAfter(fake(0, &["10.0.0.0/8", "192.0.2.0/24"]), Prefix::must("192.0.2.0/24"));
+        let e = replace_cidr_policy_map_with_capacity(&mut f, &cur, &next, 0).unwrap_err();
         assert!(e.rollback_failed, "{e}");
-        assert_eq!(e.message, "E2BIG\nE2BIG");
+        assert_eq!(e.message, "delete 192.0.2.0/24 refused\nput back 10.0.0.0/8 refused");
+        assert_eq!(
+            f.0.log,
+            ["ins 198.51.100.0/24", "del 10.0.0.0/8", "del 198.51.100.0/24"].map(String::from).to_vec()
+        );
+        assert_eq!(f.0.set, pfx(&["192.0.2.0/24"]).into_iter().collect());
+        // HA7-1: map.go:451-453 policyRollbackError.Unwrap() []error — two members for E.Expand
+        assert_eq!(e.parts, vec!["delete 192.0.2.0/24 refused".to_string(), "put back 10.0.0.0/8 refused".to_string()]);
     }
 
-    // sing-ebpf internal/core/policy_update_test.go::TestReplaceMACPolicyMapFullCapacitySwapAndRollback,
-    // the CIDR map analogue (replaceCIDRPolicyMapWithCapacity): a full swap at exact capacity succeeds,
-    // and a failure on the second addition rolls back cleanly within capacity.
+    // HA7-1: policy_runtime.go:173/180 E.Cause around a policyRollbackError is one error (sing
+    // common/exceptions/cause.go:3-14 Unwrap() error, not expanded by multi.go:39-47); :184
+    // policyUpdateError(updateErr, E.Cause(rollbackErr, ...)) at the top level has two members.
     #[test]
-    fn test_replace_cidr_policy_map_full_capacity_swap_and_rollback() {
+    fn test_policy_update_error_members_ha7_1() {
+        let inner = PolicyUpdateError::new("a".into(), Some("b".into()));
+        assert_eq!(inner.parts, vec!["a".to_string(), "b".to_string()]);
+        let wrapped = inner.cause("update TC IPv4 bypass CIDR map".into());
+        assert!(wrapped.rollback_failed);
+        assert!(wrapped.parts.is_empty());
+        assert_eq!(wrapped.message, "update TC IPv4 bypass CIDR map: a\nb");
+        assert!(PolicyUpdateError::new("a".into(), None).parts.is_empty());
+    }
+
+    // V2d-1: sing-ebpf @57b271b policy_runtime.go:192-244 `replaceCIDRPolicyMap` inserts every
+    // addition before any removal, so a swap in a full map is refused (the kernel's ENOSPC, here the
+    // fake's E2BIG) and rolled back to `current`; nothing is deleted first, whatever the capacity.
+    #[test]
+    fn test_replace_cidr_policy_map_full_map_is_refused_and_rolled_back() {
         let a = pfx(&["10.0.0.0/8", "172.16.0.0/12"]);
         let b = pfx(&["192.168.0.0/16", "100.64.0.0/10"]);
         let mut m = fake(2, &[]);
         replace_cidr_policy_map_with_capacity(&mut m, &[], &a, 2).unwrap();
-        replace_cidr_policy_map_with_capacity(&mut m, &a, &b, 2).unwrap();
-        assert_eq!(m.set, b.iter().copied().collect());
-        assert!(m.max_seen <= 2, "never above capacity");
-        m.fail_insert = Some(a[1]);
-        let e = replace_cidr_policy_map_with_capacity(&mut m, &b, &a, 2).unwrap_err();
+        m.log.clear();
+        let e = replace_cidr_policy_map_with_capacity(&mut m, &a, &b, 2).unwrap_err();
         assert!(!e.rollback_failed, "clean rollback: {e}");
-        assert_eq!(e.message, "insert 172.16.0.0/12 refused");
+        assert_eq!(e.message, "E2BIG");
+        assert_eq!(m.set, a.iter().copied().collect());
+        assert_eq!(m.log, ["ins 192.168.0.0/16"].map(String::from).to_vec(), "no removal before the additions");
+        // room for one: the first addition goes in, the second is refused, the first is deleted again
+        let mut m = fake(3, &["10.0.0.0/8", "172.16.0.0/12"]);
+        let e = replace_cidr_policy_map_with_capacity(&mut m, &a, &b, 3).unwrap_err();
+        assert_eq!(e.message, "E2BIG");
+        assert!(!e.rollback_failed);
+        assert_eq!(m.set, a.iter().copied().collect());
+        assert_eq!(m.max_seen, 3);
+        assert_eq!(m.log, ["ins 192.168.0.0/16", "ins 100.64.0.0/10", "del 192.168.0.0/16"].map(String::from).to_vec());
+        // the same swap with room for both succeeds
+        let mut m = fake(4, &["10.0.0.0/8", "172.16.0.0/12"]);
+        replace_cidr_policy_map_with_capacity(&mut m, &a, &b, 4).unwrap();
         assert_eq!(m.set, b.iter().copied().collect());
+        assert_eq!(m.max_seen, 4);
     }
 
-    // sing-ebpf policy_runtime.go::replaceCIDRPolicyMapWithCapacity: only the removals needed to fit are
-    // deleted before the additions; an existing addition and a missing removal are not errors.
+    // V2d-1: policy_runtime.go:200-242: additions, then removals; an existing addition (EEXIST) and a
+    // missing removal (ENOENT) are not errors; the capacity argument is not read.
     #[test]
-    fn test_replace_cidr_policy_map_pre_deletes_only_what_is_needed() {
+    fn test_replace_cidr_policy_map_inserts_before_deleting() {
         let cur = pfx(&["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
         let next = pfx(&["10.0.0.0/8", "100.64.0.0/10"]);
         let mut m = fake(4, &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
         replace_cidr_policy_map_with_capacity(&mut m, &cur, &next, 4).unwrap();
         assert_eq!(m.set, next.iter().copied().collect());
-        assert_eq!(m.max_seen, 4, "no pre-delete when the addition fits");
+        assert_eq!(m.max_seen, 4);
+        assert_eq!(m.log, ["ins 100.64.0.0/10", "del 172.16.0.0/12", "del 192.168.0.0/16"].map(String::from).to_vec());
+        let mut same = fake(4, &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+        replace_cidr_policy_map(&mut same, &cur, &next).unwrap();
+        assert_eq!((same.set, same.log), (m.set.clone(), m.log.clone()), "the capacity is not read");
         // already present addition and already missing removal
         let mut m = fake(0, &["100.64.0.0/10"]);
         replace_cidr_policy_map_with_capacity(&mut m, &cur, &next, 0).unwrap();
@@ -1034,6 +1130,7 @@ mod tests {
         let mut m = fake(1, &[]);
         m.fail_insert = Some(cur[0]);
         replace_cidr_policy_map_with_capacity(&mut m, &cur, &cur, 1).unwrap();
+        assert!(m.log.is_empty());
     }
 
     // a failed rollback is reported with both errors and marks the backend for rebuild

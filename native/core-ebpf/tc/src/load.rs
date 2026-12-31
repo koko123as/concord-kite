@@ -22,11 +22,14 @@
 //! | L7 | each failed attempt steps down as `selectTCResources`, its rejections recorded; the last error is returned when none is left | selection.go:17-46, tc.go:365-371 |
 //! | L8 | outcome: tcp listener map = TCP, not legacy, SOCKMAP; udp listener map = UDP and SOCKMAP; storage external = the final storage; fallback `tc_storage_object_load_failed` when attempted and dropped | tc.go:418, 432-441 |
 //! | L9 | `shared_redirect` is the last attempt's that reached the program load, taken out of the selections; peer redirect available = probe pass and no fallback | tc.go:412-413; tc_redirect.go:47-49 |
+//! | L10 | the outcome's `selections` are the seeds (`Probed: "unknown"`, `Stage: "object_load"`) with every rejection of the load recorded on them (`rejectBackend`: `FallbackReason` set, the attempt appended with its error text; a name not seeded is added), the optional `sk_lookup` one included; the backend keeps them as `b.selections` | tc.go:356-364, 415, 595; selection.go:28-36, 51-58 |
 //!
-//! Not here (the caller's): `explainBPFPermissionError(err, memlockErr)` on the final error
-//! (tc.go:370), which needs the memlock error of the caller.
+//! Not here (the caller's, `prepare_prod` W3): `explainBPFPermissionError(err, memlockErr)` on the
+//! final error (tc.go:370), which needs the memlock error of the caller.
 
 use std::cell::RefCell;
+
+use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 
 use crate::assignment_store::{AssignMap, ClaimMap, ReturnMap};
 use crate::backend::{LoadedTc, TcObjects};
@@ -69,6 +72,29 @@ pub fn tc_selection_seeds(storage_attempted: bool) -> Vec<(&'static str, &'stati
     s
 }
 
+/// tc.go:356-364: the seeded selections (`Requested`, `Probed: "unknown"`, `Stage: "object_load"`).
+pub fn seeded_tc_selections(storage_attempted: bool) -> BackendSelections {
+    tc_selection_seeds(storage_attempted)
+        .into_iter()
+        .map(|(name, requested)| {
+            let s = BackendSelection {
+                requested: requested.into(),
+                probed: "unknown".into(),
+                stage: "object_load".into(),
+                ..Default::default()
+            };
+            (name.to_string(), s)
+        })
+        .collect()
+}
+
+/// selection.go:51-58 `rejectBackend(states, name, candidate, stage, reason, err)`: a name not in
+/// the selections gets the zero `BackendSelection` first (Go's map read of a missing key).
+pub fn record_rejection(states: &mut BackendSelections, r: Rejection, err: Option<&TcError>) {
+    let err = err.map(|e| std::io::Error::other(e.message.clone()));
+    states.entry(r.name.to_string()).or_default().reject(r.candidate, r.stage, r.reason, err.as_ref());
+}
+
 /// The kernel side of one `loadTCResources` attempt.
 pub trait TcObjectLoader {
     /// One attempt's maps and, once loaded, its programs.
@@ -107,6 +133,8 @@ pub struct TcLoadOutcome<M> {
     pub self_storage_external: bool,
     /// tc.go:434-439 `selfStorageFallback`
     pub self_storage_fallback: Option<&'static str>,
+    /// tc.go:415 `selections` (L10): the seeds with the load's rejections, `shared_redirect` apart.
+    pub selections: BackendSelections,
 }
 
 /// The parts of a loaded object [`LoadedTc`] holds, split off the loader's maps.
@@ -212,9 +240,15 @@ pub fn load_tc_resources<L: TcObjectLoader>(
     let requested = requested_tc_attempt(inputs);
     let storage_attempted = requested.storage;
     let mut shared_redirect = None;
+    // L10: the selections every rejection is recorded on, as well as passed to `reject`
+    let selections = RefCell::new(seeded_tc_selections(storage_attempted));
+    let mut record = |r: Rejection, e: Option<&TcError>| {
+        record_rejection(&mut selections.borrow_mut(), r, e);
+        reject(r, e);
+    };
     // select_tc_resources borrows `reject` for its own rejections; the attempt's optional
     // sk_lookup rejection goes through the same callback.
-    let reject = RefCell::new(&mut reject);
+    let reject = RefCell::new(&mut record);
     let (maps, attempt) = select_tc_resources(
         requested,
         |a| load_tc_attempt(inputs, loader, a, &mut shared_redirect, &mut |r, e| (reject.borrow_mut())(r, e)),
@@ -229,6 +263,7 @@ pub fn load_tc_resources<L: TcObjectLoader>(
         udp_listener_map: p.enable_udp && attempt.sockmap,
         self_storage_external: attempt.storage,
         self_storage_fallback: (storage_attempted && !attempt.storage).then_some("tc_storage_object_load_failed"),
+        selections: selections.into_inner(),
     })
 }
 

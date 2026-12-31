@@ -54,6 +54,9 @@ pub struct Interfaces {
     pub tc_backend: CurrentTcBackend,
     /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
     pub udp_resets: crate::tc_udp::TcUdpResets,
+    /// D6a: the inbound's fakeip-icmp fields, for the reconcile's
+    /// `warnIfLocalFakeIPICMPIPv6Unroutable` (interface_reconcile.go:203).
+    pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
 }
 
 impl Interfaces {
@@ -130,6 +133,17 @@ pub fn system_interface_addresses() -> Vec<IpAddr> {
 /// The inbound's parts a round calls, on the running system.
 pub struct SystemEnv {
     pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// D6a: [`Interfaces::fakeip_icmp_route`] and the state's limiters (`fakeIPICMPRoute`).
+    pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
+    pub warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
+}
+
+impl SystemEnv {
+    /// The env of one round over `i`; `maintenance` is the janitor request when the round may ask
+    /// for it.
+    pub fn new(i: &Interfaces, maintenance: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { maintenance, fakeip_icmp_route: i.fakeip_icmp_route, warnings: i.state.warnings.clone() }
+    }
 }
 
 impl InterfaceEnv for SystemEnv {
@@ -147,6 +161,10 @@ impl InterfaceEnv for SystemEnv {
         if let Some(request) = &self.maintenance {
             request();
         }
+    }
+    /// D6a: interface_reconcile.go:203, after a successful TC reconcile (fakeip_icmp_route.rs).
+    fn warn_if_local_fakeip_icmp_ipv6_unroutable(&mut self, local_interface: &str) {
+        self.fakeip_icmp_route.warn(local_interface, &self.warnings.fakeip_icmp_route);
     }
     fn log(&mut self, level: EventLevel, line: String) {
         match level {
@@ -177,7 +195,7 @@ impl Updater {
         let outcome = {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+            let mut env = SystemEnv::new(i, i.maintenance.clone());
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
@@ -208,7 +226,7 @@ impl TcInterfaceUpdater for Updater {
         let healthy = self.channel.is_cancelled() || {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv { maintenance: None };
+            let mut env = SystemEnv::new(i, None);
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
@@ -241,6 +259,13 @@ pub struct TcInterfaceMonitor {
     network_change: Option<Subscription>,
     /// `notifyTCInterfaceUpdate` as the bypass rule-set worker reaches it: set while the loop runs.
     notify: NotifySlot,
+}
+
+impl TcInterfaceMonitor {
+    /// interface_topology.go:23 `monitoredDefaultInterfaceName` (diagnostics_snapshot.go:558, 565).
+    pub fn monitored_default_interface_name(&self) -> String {
+        self.monitor.monitored_default_interface_name()
+    }
 }
 
 pub(crate) fn monitor_log() -> MonitorLog {
@@ -355,7 +380,7 @@ impl TcInterfaceMonitor {
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
-                let mut env = SystemEnv { maintenance: i.maintenance.clone() };
+                let mut env = SystemEnv::new(i, i.maintenance.clone());
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
                 // K8: UDP NAT purge and reply socket reset (B1d); the cgroup reset stays a no-op
                 // (B1c)

@@ -12,10 +12,8 @@
 //! | W2 | every load holds its own replacement pin directory, handed to the loader as `pin_dir` and removed when the load returns, success or not; a directory that cannot be made fails the load with its error | loader.go:423-447; pin_dir.rs P1–P5 |
 //! | N2 | `fakeip_icmp: reply` is refused (the ICMP echo-reply object is not loaded by this port) | tc.go:480-486 (decision, docs/next-gaps/06 N2) |
 //! | N3 | without TC objects in the binary the prepare fails | (decision, docs/next-gaps/06 N3) |
-//!
-//! Not carried (推断): the load's backend-selection rejections (`rejectBackend`) are not recorded
-//! on the backend's selections yet, and `explainBPFPermissionError` is not applied to the load
-//! error (the memlock limit is still raised first, as tc.go:298).
+//! | W3 | the memlock limit is raised before the load (tc.go:298) and its error explains an EPERM of the load's final error (`explainBPFPermissionError(err, memlockErr)`, [`crate::bpf_permission`] E1–E5) | tc.go:298, 365-371 |
+//! | W4 | the load's selections, its rejections included (`rejectBackend`, the optional `sk_lookup` one of tc.go:595), are the backend's `selections` ([`crate::load`] L10) | tc.go:356-371, 415, 595 |
 
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
@@ -201,8 +199,8 @@ pub fn prepare_tc_backend(
         return Err(TcError::invalid(ICMP_ECHO_REPLY_UNAVAILABLE));
     }
     let Some(objects) = objects else { return Err(TcError::invalid(TC_OBJECTS_UNAVAILABLE)) };
-    // tc.go:298 raiseMemlockLimit (its error only explains a later EPERM upstream)
-    let _ = core_ebpf_selfbypass::bpf_permission::raise_memlock_limit();
+    // W3: tc.go:298 raiseMemlockLimit; its error only explains a later EPERM (tc.go:370)
+    let memlock_err = core_ebpf_selfbypass::bpf_permission::raise_memlock_limit().err();
     let inputs = TcLoadInputs {
         programs: TcProgramInputs {
             enable_local: config.tc.enable_local,
@@ -230,7 +228,9 @@ pub fn prepare_tc_backend(
             later_loads: Some(later_loads(&objects)),
         };
         load_tc_resources(&inputs, &mut loader, |_, _| {})
-    })?;
+    })
+    // W3: tc.go:369-371
+    .map_err(|e| crate::bpf_permission::explain_tc_bpf_permission_error(e, memlock_err.as_ref()))?;
     let used = StorageUse { uses_storage: outcome.self_storage_external, fallback: outcome.self_storage_fallback };
     let mut targets = outcome.maps.policy_maps()?;
     let TcLoadOutcome {
@@ -241,6 +241,7 @@ pub fn prepare_tc_backend(
         udp_listener_map,
         self_storage_external,
         self_storage_fallback,
+        selections,
     } = outcome;
     let parts = maps.split()?;
     let loaded = TcLoadOutcome {
@@ -251,12 +252,15 @@ pub fn prepare_tc_backend(
         udp_listener_map,
         self_storage_external,
         self_storage_fallback,
+        selections: Default::default(),
     }
     .into_loaded(&inputs, |p| p);
     let policy = &config.tc.policy;
     let backend = TcBackend::assemble(&prepared, loaded, || {
         populate_compiled_policy_maps(&mut targets, TC_POLICY_SCOPE, policy, env.lpm)
     })?;
+    // W4: tc.go:415 (load.rs L10): the load's selections, rejections included (tc.go:595)
+    backend.set_load_selections(selections);
     Ok((Arc::new(backend), used))
 }
 

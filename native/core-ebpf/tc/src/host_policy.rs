@@ -42,6 +42,7 @@ use std::hash::Hash;
 use core_ebpf_maps::Errno;
 
 use crate::populate_sys::cilium_map_error;
+use crate::TcError;
 
 /// tc.go / cgroup_maps.go `maxHostAddressPolicyEntries`
 pub const MAX_HOST_ADDRESS_POLICY_ENTRIES: usize = 4096;
@@ -57,14 +58,35 @@ pub trait HostAddressMaps: Send {
 /// `policyUpdateError` / `policyRollbackError`: the text, and whether a rollback failed
 /// (`policyRollbackFailed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// HA7-1: `parts` are the `[update, rollback]` members of a top-level `policyRollbackError`
+/// (map.go:451-453), empty for a single error or one wrapped by `E.Cause`.
 pub struct HostPolicyError {
     pub message: String,
     pub rollback_failed: bool,
+    pub parts: Vec<String>,
 }
 
 impl HostPolicyError {
     fn new(message: String) -> Self {
-        HostPolicyError { message, rollback_failed: false }
+        HostPolicyError { message, rollback_failed: false, parts: Vec::new() }
+    }
+
+    /// map.go:455-460 with a failed rollback.
+    fn rolled_back(update: String, rollback: String) -> Self {
+        HostPolicyError {
+            message: format!("{update}\n{rollback}"),
+            rollback_failed: true,
+            parts: vec![update, rollback],
+        }
+    }
+
+    /// The backend error: a `policyRollbackError` keeps its two members (see [`TcError::rollback`]).
+    pub fn into_tc_error(self) -> TcError {
+        match <[String; 2]>::try_from(self.parts) {
+            Ok([update, rollback]) => TcError::rollback(TcError::kernel(update), TcError::kernel(rollback)),
+            Err(_) => TcError::kernel(self.message),
+        }
     }
 
     /// map.go:455-460 `policyUpdateError(update, E.Cause(rollback, what))`; a rollback that did not
@@ -73,13 +95,17 @@ impl HostPolicyError {
         match rollback {
             None => HostPolicyError::new(update),
             // errors.Join: one per line
-            Some(r) => HostPolicyError { message: format!("{update}\n{what}: {r}"), rollback_failed: true },
+            Some(r) => HostPolicyError::rolled_back(update, format!("{what}: {r}")),
         }
     }
 
     /// `E.Cause(err, what)`: the rollback mark survives (`errors.As` unwraps through the cause).
     fn cause(self, what: &str) -> Self {
-        HostPolicyError { message: format!("{what}: {}", self.message), ..self }
+        HostPolicyError {
+            message: format!("{what}: {}", self.message),
+            rollback_failed: self.rollback_failed,
+            parts: Vec::new(),
+        }
     }
 }
 
@@ -170,10 +196,11 @@ pub fn replace_host_address_policy(
     if let Err(e) = replace_host_address_map(maps, true, current_ipv6, next_ipv6) {
         let update = e.cause("update TC eBPF IPv6 host addresses");
         if let Err(rollback) = replace_host_address_map(maps, false, next_ipv4, current_ipv4) {
-            return Err(HostPolicyError {
-                message: format!("{}\nrollback TC eBPF IPv4 host addresses: {}", update.message, rollback.message),
-                rollback_failed: true,
-            });
+            // policy_runtime.go:359
+            return Err(HostPolicyError::rolled_back(
+                update.message,
+                format!("rollback TC eBPF IPv4 host addresses: {}", rollback.message),
+            ));
         }
         return Err(update);
     }

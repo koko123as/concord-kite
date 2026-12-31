@@ -442,10 +442,7 @@ impl Store {
     }
 
     fn broken_error(&self) -> Option<PolicyUpdateError> {
-        self.faults
-            .broken
-            .get()
-            .then(|| PolicyUpdateError { message: "injected failure".into(), rollback_failed: false })
+        self.faults.broken.get().then(|| PolicyUpdateError::single("injected failure"))
     }
 }
 
