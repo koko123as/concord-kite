@@ -3658,4 +3658,6 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 41 通过**（BO 单锁偏离与 SR5 异步派发登记为推断偏离；janitor、生产接线、shared UDP、policy backends 接 packet_rewrite 为编码1 后续）。
-- CI / 本机结果见下补记。下一节 §191。
+- 本机 @b31815a（用户 04:26 新规则前已跑完，仅参考）：fmt --check OK、tc 978/0/46、config 315/0、workspace build+test 全过（确认）。
+- 预跑 run 53031026082（wip/ci/r23-batch41-3 @b31815a，jobs=all）七作业全 success；ext 零 Rust warning；build cgi 68/14 = 登记 14 项（VERDICT OK）（确认）。试跑 #2 run 53029206744 @3a3ede1（ext,core-ebpf,privileged-tc）三绿（确认）。
+- **批 41 已推入**：integrate/ebpf 42d3fa7 → b31815a（快进，只推一次）；PR run 53034498534 自动起；PR #36 正文加批 41 节。下一节 §191。
