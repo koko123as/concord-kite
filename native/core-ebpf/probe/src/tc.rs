@@ -198,6 +198,24 @@ pub fn link_deserialize_errors(payload: &[u8]) -> Result<(), NlError> {
     Ok(())
 }
 
+/// netlink `LinkByIndex(index).Attrs().EncapType` (link_linux.go:1723-1756, `encapType` of the
+/// ifinfomsg type): the RN1 request, `execGetLink` and [`link_deserialize_errors`]; a missing link
+/// is ENODEV "Link not found".
+pub fn link_encap_type_by_index(index: i32) -> Result<String, NlError> {
+    let (flags, fixed, mask) = link_by_index_request(index);
+    let messages = match crate::default_iface::execute(RTM_GETLINK, flags, &fixed, &[(IFLA_EXT_MASK, &mask)], 0) {
+        Err(e) if e.errno == Some(libc::ENODEV) => {
+            return Err(NlError { errno: e.errno, message: "Link not found".into() })
+        }
+        r => r?,
+    };
+    let (_, payload) = crate::default_iface::exec_get_link(messages)?;
+    link_deserialize_errors(&payload)?;
+    crate::netlink::parse_link(&payload)
+        .map(|(_, link)| link.encap_type)
+        .ok_or(NlError { errno: None, message: "malformed netlink message: ifinfomsg".into() })
+}
+
 /// RN1-RN2 over the kernel: `LinkByIndex(index)` found the link.
 pub fn tc_link_exists(index: i32) -> Result<bool, NetlinkError> {
     let (flags, fixed, mask) = link_by_index_request(index);
