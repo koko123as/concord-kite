@@ -1438,3 +1438,44 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - 复跑（确认，@859ae31，-j1）：fmt 0；maps+probe 非特权 8 + 96 + 1 passed（probe 97）；sudo `--lib -- --ignored` 3 + 5 passed。零 Go（ls-files 0）。
 - 非阻塞（推断）：load program 错误未带 verifier-log 尾部（提交已注明）；FeatureTest 结果缓存（:131-149 conclusive 才缓存）未核 Rust 是否同语义，留作后续对齐项。
 结论：**np3 859ae31 通过 @859ae31**；合入时合 np3 即含 np4（§88），建议同批。
+
+## 90. R86 wip/feat/b1b-b2h 4f23645..d044f99（B2-H 第 1–3 部分 HP1–HP7 / L1–L9 / PB1–PB6，B2-R R1–R4）— 行为通过；合入 integrate 前须补一次带 clsact/cls_bpf（及 netkit）内核的特权实跑（review-b）
+
+审 5 个提交 4243833、8930320、1393c79、abb9a7e、d044f99（基于 ext-7@4f23645），16 文件 +2093/−0，无删改既有断言；提交信息均为 Conventional（确认）。
+- 复跑（确认，detached @d044f99，CARGO_TARGET_DIR=/tmp/ck-target-rb，-j1）：fmt --check 0；零 Go；tc 非特权 lib 432 passed / 15 ignored + goref 集成 5 个各 1 passed；
+  sudo `--lib -- --ignored --test-threads=1` 15 passed，其中 **hp2_hp4_netkit_links、hp5_hp6_filters…、hp7_probe_peer_on_veth 打印 `skipped: kernel without Netkit pairs / clsact` 后返回**，
+  真执行的只有 hp3_netns_link、r2_failed_candidates_leave_nothing、r4_attachment_close_over_netlink（本机内核无 sch_ingress/cls_bpf/netkit，与 b1b 所报一致）。
+- HP1–HP7 对照（确认）：
+  · probe_peer = tc_redirect_peer_probe.go:65-141：程序指令（core-ebpf-asm probes.rs:59-74，`__sk_buff.protocol` 比较 NativeEndian 0x88b5、FnRedirectPeer、drop=TC_ACT_SHOT）、
+    `load TC peer probe` / `attach TC peer probe` cause、clsact 宿主端 ingress `sb_peer_probe` + tcReturnFilterHandle + 调用方 priority、命名空间内 AF_PACKET
+    `SOCK_RAW|CLOEXEC|NONBLOCK`、bind 协议 htons、60 字节帧布局（MAC 截 6、名字自 14 起截 46）、61 字节接收缓冲、100 ms 截止、poll EINTR 继续、recv EAGAIN/EINTR 继续、
+    ifindex + 非 PACKET_OUTGOING + 全帧相等、`TC peer probe frame was not received`——逐项一致。TCX 分支按定案 4 不做，直接 clsact（HP1 返回 cilium `tcx not supported (requires >= v6.6)`，与 syscalls.go:147 版本一致）。
+  · 上层 probe_shared_redirect（tc_redirect_peer_probe.go:38-60）与 K10 一致：先关 return hook/filter（失败 cause `detach TC peer probe`），再 verify/reject。
+  · bpf_link_info 解码（type@0、union@16 ifindex、@20 attach_type）与内核 uapi 布局一致；netkit/netns Info 错误 `%s` 丢 errno（netkit.go:84）一致。
+- 命名空间句柄复制（确认代码，等价性推断）：OwnedFilter 在挂载时 `F_DUPFD_CLOEXEC` 复制当前已进入的 ns 句柄，Close 时 `run_in_namespace(dup, detach)`，成功后才清句柄（失败可重试）；
+  Drop 随 OwnedFd 关闭不泄漏。与 Go `d.namespace.with(detachTCFilterOwned)`（tc_isolated_delivery.go:514-521）在「过滤器先于命名空间关闭」的所有路径上等价；
+  命名空间先关时 Go 报 `file already closed`、Rust 仍拆除——模块头已登记为决定，可接受。代价：dup 句柄会把 netns 生命期延到过滤器关闭（推断无害）。
+- backend.rs 监听器使能标志推导（确认等价）：Go tc.go:418/440-449 用 config.EnableTCP/UDP/IPv4/LocalIPv6/SharedIPv6；`tcFlags`（tc.go:619-638 → policy_vector.go:35-51）把这五项
+  一一映射到 control flags 的 TCP/UDP/IPV4/LOCAL_IPV6/SHARED_IPV6 位且不受其它条件影响，Rust 从 `prepared.control.flags` 反推，结果相同；`legacy_tcp:false, sockmap:true` 只是占位，
+  `tcp_map/udp_map` 随后被加载结果（`!legacyTCP && sockmap`、`sockmap`）覆盖，`TcListenerState::new` 里只有这两项用到它们。udp_lookup_mode 用 control 的 UDP 位（tc.go:891-893）一致；
+  udp_sk_lookup_ready 用 TcObjects::program_fd 不置 programs_exposed，与 Go 直接读 `runtime.programs[...]` 一致；PrivateLookupReady、SharedRedirectCandidate/peerProgramLoaded、
+  SharedRedirectState→BackendSelection（tc_redirect.go:28-48）一致。
+- selfbypass `pub use core_ebpf_asm as asm`（推断可接受）：tc 已依赖 selfbypass，再导出避免给 tc 新增直接依赖，从而不必同步 0005 Cargo.lock 段（本范围 Cargo.toml/Cargo.lock 未变，确认）；
+  代价是 tc 通过 selfbypass 的公开面取汇编器。保留；若日后 tc 需更多 asm 接口，再改为直接依赖并同步 0005。
+- B0 merge 提交 e288e26 信息为 git 默认 `Merge remote-tracking branch …`（确认）：已 push，硬规则禁 force push，不改；Conventional Commits 工具通常放过 git 生成的 merge 信息（推断）。
+  判定：接受并记录；之后的同步合并用 `merge: …` 前缀（同 integrate 惯例）。
+- 已知缺口（确认，均已在日志登记）：PB6 LoadPrivateLookup / LoadNetkitDeliveryPrograms 为临时错误 → netkit 对走 clsact；TcBackend 尚无 RegisterTCP/UDPListener 入口，
+  故启用 TCP/UDP 时 PrivateLookupReady 恒 false、UDPSKLookupReady 恒 false（native netkit 与私有 sk_lookup 实际不可达）。
+
+**给 b1b 的修改项**
+1. （合入 integrate 前必做）让特权跳过可判失败：`kernel_has` 在 `KITE_TC_REQUIRE_FEATURES=1` 时 panic 而不是 skip；在有 sch_ingress/cls_bpf 的内核上（CI core-ebpf-privileged-tc 作业，
+   ubuntu-24.04-arm 推断具备）跑一次 `cargo +stable test --release -j1 -p core-ebpf-tc --lib --config "target.'cfg(all())'.runner = ['sudo','-E','env','KITE_EBPF_PRIV=1','KITE_TC_REQUIRE_FEATURES=1']" -- --ignored --test-threads=1 delivery_hook_prod delivery_handles_prod`，
+   要求 HP5/HP6/HP7 实跑通过（netkit 若内核 <6.7 或未编译可仍跳过 HP2/HP4，须在报告里写明），记 run id。现 release.yml 的 tc 特权步不带 `--ignored`，这些用例从未在 CI 执行。
+2. `kernel_has` 现把任何 ENOENT 当「无 clsact」跳过，可能掩盖真实错误（如 qdisc 未建导致的 ENOENT）：只在探测 clsact 的那一步按 ENOENT 跳过，其它步骤 ENOENT 直接失败。
+3. HP2 `attach_netkit`：link/netkit.go:59-62 失败时先查 haveNetkit（syscalls.go:149-182，版本 6.7），不支持时返回 `netkit not supported (requires >= v6.7)`（无 errno），否则才是 `attach netkit link: <errno>`；
+   补实现与单测（可用注入的 feature 结果）。模块头 HP2 引用 netkit.go:59-63 却未实现该分支。
+4. HP3 `attach_netns`（非阻塞）：Go 顺序是 Program.Type() 类型检查（无系统调用）→ haveBPFLink（5.7）→ target<0 `invalid target` → prog fd<0 `invalid program`；
+   Rust 先查 prog fd、再用 OBJ_GET_INFO 取类型（多出 `get program info:` 错误）。建议 HookKernel::attach_netns 带上程序类型或在模块头登记此偏差。
+5. OwnedFilter::close 把 netlink 错误的 errno 置 None（非阻塞）：保留 errno（Go detachTCFilter 返回的错误 errors.Is 可见）。
+6. B2-H 第 4 部分与 TcBackend::register_tcp/udp_listener 接线（listener.rs L2–L5 已有逻辑）列为 B2d 前置；在 MIGRATION.md 或 docs 缺口表登记「netkit 对暂走 clsact」的临时决定（决定 + NetProxy 参考 + 理由）。
+结论：**4243833..d044f99 行为与上游一致，可继续叠 B2-R/B2d（通过 @d044f99，条件：修改项 1 在合入 integrate/ebpf 前完成并记录 run；2–6 非阻塞）**。
