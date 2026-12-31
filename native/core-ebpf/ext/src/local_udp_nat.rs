@@ -169,8 +169,13 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let (nat2, table2) = local.acquire(T);
         assert!(!Arc::ptr_eq(&table, &table2));
-        nat2.new_packet(key(UdpSessionScope::LocalTc, 5000), &[b"x"], key(UdpSessionScope::LocalTc, 5000).source,
-            "1.1.1.1:53".parse().unwrap(), &());
+        nat2.new_packet(
+            key(UdpSessionScope::LocalTc, 5000),
+            &[b"x"],
+            key(UdpSessionScope::LocalTc, 5000).source,
+            "1.1.1.1:53".parse().unwrap(),
+            &(),
+        );
         assert_eq!(path.prepared.load(Ordering::SeqCst), 0, "the old start's path is gone");
         nat2.close();
         let (nat3, _) = local.acquire(T);

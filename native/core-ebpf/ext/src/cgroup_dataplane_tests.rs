@@ -213,6 +213,129 @@ fn ln3_cgroup_udp_path_on_the_inbound_nat() {
     assert_eq!(table.count(), 1);
 }
 
+/// The cgroup UDP path's deps over `handler` and `table`, without a backend (no kernel).
+fn cgroup_udp_deps(
+    handler: Arc<dyn FlowHandler>,
+    table: Arc<crate::tc_udp::Table>,
+    rt: &tokio::runtime::Runtime,
+) -> Arc<crate::cgroup_udp_packet::CgroupUdpDeps> {
+    Arc::new(crate::cgroup_udp_packet::CgroupUdpDeps {
+        handler,
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: CurrentCgroupBackend::default(),
+        redirect: redirect(false),
+        listeners: CgroupListeners::default(),
+        table,
+        recovery: Arc::default(),
+        packet_info_warning: Default::default(),
+        original_destination_warning: Default::default(),
+        cleanup_warning: Default::default(),
+        owners: Arc::new(crate::process_owner::FlowOwners::new(Default::default(), false)),
+        runtime: rt.handle().clone(),
+    })
+}
+
+fn cgroup_key(port: u16, cookie: u64) -> core_ebpf_config::udp::UdpSessionKey {
+    core_ebpf_config::udp::UdpSessionKey {
+        source: SocketAddr::from(([10, 0, 0, 2], port)),
+        scope: core_ebpf_config::udp::UdpSessionScope::LocalCgroup,
+        socket_cookie: cookie,
+        interface_index: 0,
+    }
+}
+
+/// A3 CU G2 — inbound_connection.go:131-135: a datagram whose packet address is a cgroup
+/// redirect address but with no cgroup backend is "not owned" and dropped before the NAT, even
+/// with a cached binding for it (the backend check comes first, :131-138).
+#[test]
+fn g2_redirect_address_without_backend_is_dropped() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let table: Arc<crate::tc_udp::Table> = Arc::default();
+    let deps = cgroup_udp_deps(Arc::new(NoHandler), table.clone(), &rt);
+    let nat = deps.nat(std::time::Duration::from_secs(60));
+    let redirect_address: std::net::IpAddr = "127.128.0.5".parse().unwrap();
+    assert!(is_cgroup_redirect_address(&redirect(false), redirect_address));
+    let key = cgroup_key(5000, 4);
+    let original = core_ebpf_udp_nat::client_state::OriginalDestination {
+        destination: "1.1.1.1:53".parse().unwrap(),
+        socket_cookie: 4,
+        connected_udp: false,
+    };
+    table.set_cgroup_binding(&key, original, redirect_address);
+    let info = core_ebpf_udp_nat::client_state::source_packet_info(redirect_address);
+    deps.new_packet(&nat, b"x", &info, key.source);
+    assert_eq!(nat.diagnostics().created_sessions, 0);
+}
+
+/// A3 CU G4 — tc_connection.go:176-189, cgroup_packet_writer.go:26-32, :50-57: the session's
+/// writer is the cgroup writer (without a backend a reply is a rejected-reply drop, not a fatal
+/// error), and its close deletes the client state with its cgroup redirect binding; with no
+/// backend there is nothing to delete in the kernel (tc_connection.go:355-360).
+#[test]
+fn g4_cgroup_writer_and_close() {
+    use crate::local_udp_nat::LocalUdpPath;
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let table: Arc<crate::tc_udp::Table> = Arc::default();
+    let deps = cgroup_udp_deps(Arc::new(NoHandler), table.clone(), &rt);
+    let redirect_address: std::net::IpAddr = "127.128.0.5".parse().unwrap();
+    let key = cgroup_key(5000, 4);
+    let original = core_ebpf_udp_nat::client_state::OriginalDestination {
+        destination: "1.1.1.1:53".parse().unwrap(),
+        socket_cookie: 4,
+        connected_udp: false,
+    };
+    table.set_cgroup_binding(&key, original, redirect_address);
+    assert!(table.cached_cgroup_original(key.source, redirect_address).is_some());
+    let prepared = crate::cgroup_udp_packet::CgroupUdpPath(deps).prepare(&key).expect("prepared");
+    let reply = prepared.writer.write_packet(b"r", "8.8.8.8:53".parse().unwrap());
+    assert!(matches!(reply, Err(core_ebpf_udp_nat::service::WriteError::Drops(_))));
+    (prepared.on_close.expect("close"))(None);
+    assert_eq!(table.count(), 0);
+    assert!(table.cached_cgroup_original(key.source, redirect_address).is_none());
+}
+
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<(SocketAddr, Address, String, Arc<dyn concord_common::UdpReply>)>>);
+
+impl FlowHandler for Recorder {
+    fn handle_tcp(&self, _: FlowMeta, _: concord_common::BoxStream) {}
+    fn handle_udp(
+        &self,
+        flow: concord_common::meta::UdpFlow<'_>,
+        _: concord_common::UdpPayload<'_>,
+        reply: &Arc<dyn concord_common::UdpReply>,
+    ) {
+        self.0.lock().unwrap().push((flow.src, flow.dst.clone(), flow.inbound.name.to_string(), reply.clone()));
+    }
+}
+
+/// A3 CU G5 — inbound_connection.go:176-192 (`NewPacketConnectionEx`): a cgroup session goes to
+/// the core with the client as source, the original destination and the listener's inbound (the
+/// owner lookup is F8's, tc_udp f8); the core ending the session closes it through the NAT, which
+/// runs G4's close.
+#[test]
+fn g5_cgroup_session_to_the_core() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let local = crate::local_udp_nat::LocalUdpNat::default();
+    let (nat, table) = local.acquire(std::time::Duration::from_secs(60));
+    let deps = cgroup_udp_deps(recorder.clone(), table.clone(), &rt);
+    local.set_cgroup(Arc::new(crate::cgroup_udp_packet::CgroupUdpPath(deps)));
+    let key = cgroup_key(5001, 0);
+    let destination: SocketAddr = "1.1.1.1:53".parse().unwrap();
+    nat.new_packet(key, &[b"x"], key.source, destination, &());
+    let reply = {
+        let seen = recorder.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (src, dst, name, reply) = &seen[0];
+        assert_eq!((*src, dst.clone(), name.as_str()), (key.source, Address::from(destination), "kite-ebpf"));
+        reply.clone()
+    };
+    assert_eq!(table.count(), 1);
+    reply.session_ended();
+    assert_eq!(table.count(), 0);
+}
+
 struct NoHandler;
 
 impl FlowHandler for NoHandler {
