@@ -1648,3 +1648,19 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   `--skip alias_bomb_is_refused` 后 123 passed、含 `settings::tests::ebpf_cross_key_checks_follow_netproxy` 与 gen 各用例。tests/api.rs golden 未本地跑（CI 在打包二进制上跑），仅核对文本。
 
 结论：**caf1675、8805b37 通过 @8805b37**（无必改项；Root 文本是否照 NetProxy 由主代理定）。
+
+## 99. R6 wip/feat/b1b-b2h@af365d1（§94 必改项修复）与 §90 ① 重跑 run 52937211845（wip/ci/b2h-privileged-tc@7dd637a）— 通过；§90 ① 满足（review）
+
+- af365d1（确认）：`sockaddr_ll()` 改为 `a.sll_protocol = PEER_PROBE_PROTOCOL`（不转序），注释引 x/sys v0.50.0 syscall_linux.go:450-458 与 tc_redirect_peer_probe.go:102；
+  纯单测 `hp7_probe_frame` 新增 `sockaddr_ll(5).sll_protocol.to_ne_bytes() == [0x88, 0xb5]` 及 family/ifindex 断言。r2 删除环境相关的 `contains("netkit")`，保留「TC eBPF program is unavailable」与无残留链路两项断言，
+  与上游 tc_delivery_link_netns_test.go:347-367 同强度；用例未删、未 `#[ignore]`。父 1e6507f，3 文件 +9/−3；零 Go、Conventional、身份正确。
+- 7dd637a（确认）：`merge:` 前缀，父 b617033 + af365d1；`git merge-tree --write-tree` 结果树 = 7dd637a 的树（c987e99），无手工冲突解决，相对 b617033 只多 af365d1 的 3 文件改动。
+- run 52937211845（确认，workflow_dispatch，head 7dd637a）：panel、concordd、core-ebpf、core-ebpf-ext、core、core-ebpf-privileged-tc 全部 success（读取时 build 作业仍在跑，与特权验证无关）。
+  core-ebpf-privileged-tc（job 163894235990）：runner 内核 `CONFIG_NET_SCH_INGRESS=m`、`CONFIG_NET_CLS_BPF=m`、`CONFIG_NETKIT=y`，故未跳过 netkit 用例；
+  「Privileged core-ebpf-tc tests (sudo)」15 passed / 0 failed（含 hp7_probe_peer_on_veth、r2_failed_candidates_leave_nothing）；
+  「Delivery hook / handle kernel steps (sudo, KITE_TC_REQUIRE_FEATURES=1)」6 passed：r2、r4_attachment_close_over_netlink、hp2_hp4_netkit_links、hp3_netns_link、hp5_hp6_filters_in_and_out_of_the_namespace、hp7_probe_peer_on_veth。
+  core-ebpf 作业的「TC runtime tests (unprivileged/privileged, sudo)」与 Format 步骤同样 success（含 af365d1 的新断言与 rustfmt）。本节未在本机重编（本机无 clsact/cls_bpf/netkit，且内存紧张），以 CI 结果为准。
+- 由此（确认）：§90 ①「在有 clsact/cls_bpf 的内核上以 KITE_TC_REQUIRE_FEATURES=1 跑 --ignored delivery_hook_prod delivery_handles_prod，HP5–HP7 真跑通并记 run id」已满足，run id = 52937211845；§94 两条必改项已修。
+
+结论：**af365d1、7dd637a 通过**；**b2h@af365d1 满足合入 integrate/ebpf 的 §90 ① 前置**（I2 可做，建议与 ci/tc-privileged-ignored@74853c1 同批合入，使 integrate 上 REQUIRE 步骤常驻）。
+§90 ③–⑤、§91 非阻塞项仍照旧挂在 B8。b2r（基于 b2h）另受 §96 条件约束。
