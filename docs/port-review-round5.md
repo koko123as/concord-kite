@@ -2971,3 +2971,23 @@ interfaces.rs 删除 sync_prepared_shared_rewrite_policy_version 钩子（树内
 - 对照：integrate/ebpf@0d53a9e 的 PR run 52972959569 与旧批 31 预跑 52974974305 的 build 日志**同样** `api (cgi): passed 68, failed 14`，14 条失败项文本集合与 netproxy 逐项相同（摘要 md5 相同）。即 cgi 失败是基线既有，**不是 netproxy b52d989 引入**；netproxy 的 daemon 路径 135 过、panel_e2e/settings 等全过（基线 daemon 131，多出的为 netproxy 新增用例）。
 - 14 项涉及：status 体缺/多 `dataplaneActive` 字段（多个 status 检查）、settings editable 体、check-settings 返回非 JSON（Python Traceback）、ebpf 数据路径/共享接口校验返回「不能修改 EBPF_*」而非期望文案、退役键 BLOCK_IPV6 返回 200 且写入、module 升级 500——即 cgi 后端与 daemon 后端行为漂移。
 - 结论：按「API_SERVER=cgi 实跑全绿」的要求，netproxy **未达标**，但阻塞原因是仓库级既有缺陷（cgi 后端漂移 + workflow 管道吞失败），不应算作 netproxy 第 3 轮自身失败（推断）。建议：①新开修复项：让 cgi 后端对齐 daemon（14 项），并给该步加 `set -o pipefail`（或 `bash -eo pipefail` shell）让失败可见——两者须同一提交/同批，否则加 pipefail 后所有分支 build 变红；②netproxy b52d989 可按「不劣于基线」进批 32 之后的批次，由主代理决定。
+
+## §163 第十九轮：审 B1d self-bypass S1–S4 + W-3 @0ead841（6642f24..0ead841）；CI 52978871353、52977860131（review-r19，约 22:45 CST）
+
+### 1. S1–S4：TC UDP 回复套接字注册 self-bypass（确认读码，对照 sing-box e04d310 protocol/ebpf/tc_connection.go:381-447）
+- 接线：executor.rs:550 `self_bypass: self.self_bypass.map(|t| t.registry().clone())`，与同文件 :502/:516/:616 其他监听器取注册表方式一致，对应上游 :396 `dialer.EBPFSelfBypassRegistryFrom(i.networkManager)`（common/dialer/ebpf_self_bypass_linux.go:32-38，取不到即 nil）。tc_udp.rs `TcUdpDeps::reply_socket` 在 bind 之后、命名空间之外调用 `register_reply_socket`，与上游在 ListenNetworkNamespace 返回后注册（:426-446）同序。
+- S1 无注册表 → 返回套接字、无 cleanup（:431-432、:447）：一致，单测 s1_no_registry_no_cleanup。
+- S2 每个套接字都调 RegisterSocket（是否真需用户态登记由注册表自己判，测试注册表 needs_userspace_registration=false 仍被调用）；出错即关闭套接字并包成 `register TC eBPF UDP reply socket: <cause>`（:438-441）：一致（Rust 以 `?` 让 UdpSocket 在函数内 drop 即 close），单测 s2_register_error_closes_and_wraps 校验文本与调用一次；「已关闭」本身未断言（无法从外部观察，可接受）。上游 :433-437 SyscallConn 失败分支在 Rust 无对应（裸 fd 恒可取），不需移植。
+- S3 registration 非活跃（cookie 0）→ 无 cleanup（:443）：一致，单测 s3_inactive_registration_no_cleanup。
+- S4 活跃 → cleanup 闭包 UnregisterCookie(cookie) 一次、忽略错误（:443-444）：一致，单测 s4_active_registration_cleanup_unregisters（测试注册表的 unregister 返回 ENOENT，验证被忽略）。cleanup 类型 `Box<dyn FnOnce()+Send>` 与 udp-nat reply_socket_pool.rs:32 `Cleanup` 同型，由池在丢弃套接字时执行（§156 RS6 已审）。
+- 非阻塞小修（行号）：udp_reply_socket.rs 表格行号偏 1 —— S1 写 `:446` 应为 `:447`（return），S3 写 `:442` 应为 `:443`，S4 写 `:442-444` 应为 `:443-444`；模块头 `:425-445` 应为 `:431-447`。不影响行为，可在下一次触碰该文件时顺手改，**不阻塞入批**。
+
+### 2. W-3（§158）修复：删除 assignment 时任何 EBADF 都静默（确认读码）
+- tc_udp.rs `is_ebadf` 以 `AssignmentError::errno()==EBADF` 判定，`Closed`（后端已关）与内核 EBADF 同样静默，其他错误经 cleanup_warning 告警，对应 tc_connection.go:205-217（`backend.IsClosed()` 早退 + `!errors.Is(err, unix.EBADF)`）。单测 d4_delete_assignment_ebadf_is_quiet 注 tc_connection.go:215，覆盖 Closed / Kernel(EBADF) 静默、EPERM / NotFound(ENOENT) / ClaimUnavailable 告警。**W-3 关闭。**
+
+### 3. CI（确认）
+- run 52978871353（wip/ci/r18-b1d-3 @0ead841，dispatch）七作业全 success；core-ebpf 中 s1–s4 四项 ok；core-ebpf-ext `test result: ok. 24 passed; 0 failed; 0 ignored`（含 d4_delete_assignment_ebadf_is_quiet、k8_network_reset_hooks、d1–d3）；privileged-tc 28+8 passed 0 ignored；build：daemon 131/0，cgi 68/14，失败集合与基线同（12 个检查名去重后与 B5/B6/diag 三个 run 完全相同）。
+- run 52977860131（wip/ci/r18-b1d-2 @6642f24）七作业全 success；ext 23 passed 0 failed（比 0ead841 少 d4 一项，符合）；privileged-tc 28+8；build daemon 131/0、cgi 68/14 同基线。
+
+### 4. 结论
+**B1d 6642f24..0ead841 通过**（S1–S4、W-3 均有单测且注上游文件:行号，行号小偏差为非阻塞备注）。入批 34 条件（推断）：分支基于旧批 32 b0898d9，须由 integrate 合到 4000c05（含 l11-ext 8ebcf30）后本机预编译 + wip/ci 预跑全绿；B1d 已知未完成项（NAT 统计进 GET /ebpf、U7 takeOwnership OOB 批读）不阻塞，已登记。
