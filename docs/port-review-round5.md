@@ -2717,3 +2717,15 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - **W8 policy.rs 放回失败是否同类：是（确认代码同形）**。policy.rs:101 `TcError::kernel(format!("{}\n{}", err.message, restore.message))` 对应 tc.go:1182-1185 `invalidateLocked("bypass CIDR policy", policyUpdateError(err, restoreErr))`，同样丢了 Unwrap 结构 → 文本应为 ` | ` 展开而端口为 `\n`；policy.rs:80（tc.go:1143 直传 rollback 失败）与 policy_update.rs:445/458（compiled policy，推断对应 sing-ebpf 编译策略事务的同类 invalidate，未逐行核）也同类。未差分验证（推断，按代码判断）；b1b-b-3 一并修，W8 现有单测若断言了 `\n` 文本需随改。
 
 **结论：17ad534 可入批 31/32（仅测试，CI 无需 Go 驱动；随批 run 覆盖编译）；HA7-1 按上述对齐，修复分支送审时附 CK_HA7_STRICT 默认严格下的差分复跑记录（0 差异）**。
+
+## §147 第十七轮：wip/feat/r17-diag-runtime @6d0f8c0（71fdfa8 合 diag-snapshot 74ea088 + 6d0f8c0 生产 RuntimeView S12/S13）→ **代码通过，§135.2 阻塞解除；待 run 52972312470（仅 panel 绿，其余在跑）**（review-r17e）
+
+范围（确认）：基于 fix/r16-wire-nonblock@48e86b9；新提交 6d0f8c0 只改 ext/src/diagnostics_snapshot.rs（+199）、interfaces.rs（+7）、listener.rs（+16），零 Go（`git ls-tree` 检查为空）。74ea088 部分已在 §135 审过。
+
+1. **S12（确认通过）**：`bypass_rule_set_diagnostics` 对 sing-box e04d310 diagnostics_snapshot.go:283-310 字段逐一对齐（consistent=!inconsistent、pending=needsRetry、两版本号、retryCount）；记录中缺失的 backend 报 `{0,false}` = Go 零值。backend 键名与 config/ruleset.rs:243-249 `policy_backend_names`（"TC"/"cgroup"/"packet_rewrite"）一致。
+2. **S13（确认通过）**：附着顺序 TC 先、shared 后（:125、:152-156）；local 报 "TC" 条件 = localSocketAssignEnabled && tcBackend（:292-294）；shared 报 "packet_rewrite" 条件 = sharedBackendInstance 存在（:306-308）、"TC" 条件 = sharedSocketAssignEnabled && tcBackend（:309-311），先后与上游一致；默认接口取监视器 `monitoredDefaultInterfaceName`（interface_topology.go:23）；规则集未启动 = Go 零状态。`ListenerRuntime::view` 三把锁（interfaces → workers → bypass）逐个取放，从不同时持两把，与 H8 provider 槽锁无嵌套（确认）。
+3. **§135.2 是否解除：是（确认）**。§135.2 的误报来自「运行中 socket_assign 监听的 attachments/默认接口为空」与「cgroup attach mode 为空」。前者现读真实附着与默认接口（s13 单测：有附着读 normal/recovering，无附着才 waiting_for_interface+["default"]，与 deriveDiagnosticsState :629-631 一致）；后者在本构建不可达——cgroup 与 shared rewrite 启动阶段拒绝，不存在运行中的 cgroup 本地监听，故不会出现 needs_attention 误报。按 §135.2 选项 b 的精神处理（接线决定 state 的部分，其余留零值并写明理由），可接受。
+4. 小注（推断，不阻塞）：`diagnostics_runtime()` 在 start 成功后一次性克隆 `owned.start.interfaces`（Option<Arc>）；若后续有路径会替换（而非就地修改）该 Option，快照会读旧值。目前 start 后不替换（读 listener.rs 推断），cgroup/shared rewrite 接线（B1c/B1d）时须复核；届时 selections/self-bypass/cgroup/UDP/TC 状态/计数/恢复史也须补接（模块头已列）。
+5. 合入条件：52972312470 全绿；依赖 fix/r16-wire-nonblock（批 31 ②）同批或其后；d8-status、d8-status-h7（§144）为其祖先/兄弟，MIGRATION.md 纯追加冲突两段都留。
+
+**结论：代码通过，可入批 31/32（以 52972312470 全绿 + wire-nonblock 已在批内为前提）；§135 有条件项关闭**。
