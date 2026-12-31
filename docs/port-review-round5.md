@@ -3035,3 +3035,44 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 3. 批 34 试合 1c28003（推断，未本机编译）
 - B1d 与 D6a 的冲突解法：ext `Interfaces` 同时保留 `fakeip_icmp_route`（D6a）与 `udp_resets`（K8），executor.rs 构造处两字段并存、monitor 中 `SystemEnv::new(i, …)` 取自基线、`i.udp_resets.clone()` 置于其后。语义正确；能否编译（借用顺序、测试里的 `Interfaces { .. }` 字面量是否都补了两字段，对照第十八轮 E0063 教训）以 run 52982376770 的 core-ebpf-ext / core 作业为准。
+
+## §166 第十九轮：审 B1d 剩余 NAT/回复套接字/self-bypass 统计进 GET /ebpf @bc509e6（N1–N8）；批 33/34 预跑读数（review2-r19，约 23:00 CST）
+
+范围：wip/feat/r19-b1d-nat 0ead841..bc509e6 = 合并 2faa72d（integrate/ebpf 4000c05，取 diagnostics_snapshot provider）+ 功能提交 bc509e6（ext 四文件：diagnostics_snapshot.rs、tc_udp.rs、executor.rs、listener.rs）。上游对照 sing-box e04d310 protocol/ebpf/diagnostics_snapshot.go、diagnostics_model.go、udp_nat.go、adapter/ebpf.go。
+
+### 1. 合并 2faa72d（确认读码）
+- `git show --cc` 只有两处冲突块：executor.rs `Interfaces{..}` 构造、interfaces.rs 结构体字段，均为 K8 `udp_resets` 与 D6a `fakeip_icmp_route` 两字段并存，monitor 中 `SystemEnv::new(i, …)` 取自基线、`i.udp_resets.clone()` 置后，与批 34 试合 1c28003 的解法语义相同。
+- 与 1c28003 对比，ext 冲突区只差两字段的书写顺序（`git diff 1c28003 bc509e6` 中 executor/interfaces 仅顺序 + 本功能新增），故批 34 若改取 bc509e6 代替 0ead841，再合会在同两处出现纯顺序冲突，任取一种顺序即可（推断）。
+
+### 2. 行为逐项（确认读码，对照上游）
+| 项 | 上游 | Rust | 结论 |
+|---|---|---|---|
+| N1 udp.nat = 本地 NAT + 共享 rewrite NAT 求和 | diagnostics_snapshot.go:328、:329-333；diagnostics_model.go:68-92 | `d.udp.nat.add(&view.udp.nat)`；`EbpfUdpNatDiagnostics::add` 23 个字段逐项相加，与 addUDPNATDiagnostics 字段一一对应；共享 NAT 缺省（K3 未做） | 一致；共享部分为登记缺口 |
+| N2 NAT 计数进 JSON `udp.nat` | udp_nat.go:504-530；adapter/ebpf.go:156、:311-335 | `TcUdpNat::diagnostics()`（字段映射早已移植测过）；`n1_n2` 断言 JSON 键 | 一致 |
+| N3 nil 服务为零；cgroup 6 项 omitempty | udp_nat.go:505-507；adapter/ebpf.go:329-334 | 未启动 → `UdpStatsView::default()`；`n3_no_nat…` 断言 6 键缺席 | 一致 |
+| N4 session_count = 客户端表 count | diagnostics_snapshot.go:325 | `table.count() as i64` | 一致 |
+| N5 reply_sockets = 池 snapshot | diagnostics_snapshot.go:376；udp_reply_socket_pool.go:97 | `sockets.snapshot()` | 一致 |
+| N6 self-bypass 块仅在 local 启用且 registry 存在时填 | diagnostics_snapshot.go:70-95 | `if d.local.enabled { if let Some(..) }`；13 字段映射逐个核对，`StorageWriteFails→storage_failures` | 一致 |
+| N7 reclaim_last_at 仅非零 | :96-99 `time.Unix(0, ns)` | `div_euclid/rem_euclid` 拆秒纳秒 → `Timestamp::from_unix`（RFC3339Nano，Z） | 一致；单测值 1_700_000_000_123_000_000 → `2023-11-14T22:13:20.123Z` 正确 |
+| N8 selections 加 `self.` 前缀 | :74、:472-484 appendBackendSelections | `append_backend_selections` 7 字段 + attempts 逐个转换 | 一致 |
+
+- 接线：`StartState.udp_stats` 在 UDP 路径启动处（executor.rs，与 K8 `udp_resets.set` 并列）`set(nat, table, sockets)`；`ListenerRuntime` 取 `udp` 与 `self_bypass.registry()`，`view()` 时读。上游表与池为监听器字段、生命周期同监听器，Rust 以 Arc 强持有表/池、Weak 持 NAT：与上游一致（推断）。
+- 单测：n1_n2、n3（diagnostics_snapshot）、n3_n5（tc_udp，真实 NAT/表/池）、n6_n7、n8，每条注上游文件:行号；旧 S11/runtime_view 用例补 `..Default::default()` / 新字段，未删测试（确认）。
+- concordd 两桩：本提交不新增服务命令，只扩充既有 GET /ebpf provider 的 JSON 内容（concordd 透传），api_service / panel_service 无需改动（确认：bc509e6 未触 native/concordd）。
+
+### 3. 观察（非阻塞）
+- O1（推断）：Go `i.udpNat` 在构造时建立（inbound.go:420）、从不置 nil，读循环结束后累计计数仍可读；Rust 以 Weak 持 NAT，读循环结束、NAT 被释放后 `udp.nat` 归零（单测有意断言此行为，注释称"loops ended reads as a nil service"）。窗口只在读循环结束到监听器关闭/重启 `set` 之间，影响仅诊断显示。建议后续若做 recovery/重启历史，改为保留最后一次读数或强持有。
+- O2（推断，既有，不是本提交引入）：`EbpfSelfBypassDiagnostics.fallback_attempts` 在 Go 无 omitempty，无 registry 时序列化为 `null`，Rust 恒为 `[]`；有 registry 时双方都是 `[]`。若面板/客户端区分 null 与 []，需在 config 结构上处理。
+- 行号小偏（非阻塞）：模块头 N4 `:326` 应为 `:325`；N2 `udp_nat.go:504-529` 末行实为 :530；N6 `:69-72` 实为 :70-72。可在下一提交顺带改。
+- 仍未做（登记，模块头已声明）：`udp.receive`（读循环批统计，:326-327）、共享 rewrite NAT/表（:329-333，K3）、cgroup 段（:334-375）、counters/recovery。
+
+### 4. CI（读时状态，确认）
+- run 52982651296（wip/ci/r19-b1d-nat @bc509e6）：读时仅 panel success，core / core-ebpf / core-ebpf-ext / concordd / privileged-tc 在跑，build 未开始。**代码通过；入批前以该 run 七作业全绿（ext 含 n3_n5、diagnostics_snapshot n1–n8）为准。**
+
+### 5. 批 33 / 批 34 预跑读数（给 integrate，读时状态）
+| 批 | run | 头 | 已完成 | 未完成 |
+|---|---|---|---|---|
+| 批 33（netproxy b52d989 + cgi 方案 A + diag-tc-status + iso-priv） | 52982219552（wip/ci/batch33-r19） | 7d06265 | privileged-tc、core-ebpf-ext、panel、concordd（xtask+单测）均 success；core-ebpf 前三步（Loader 两步、Unit tests）success | core-ebpf 余下步、core、build（daemon/cgi 步在 build 作业 release.yml:258 起，needs core/core-ebpf/concordd/panel） |
+| 批 34 试合（B6 + B1d 0ead841） | 52982376770（wip/ci/batch34-try-r19） | 1c28003 | panel、core-ebpf-ext、concordd、privileged-tc 均 success | core-ebpf、core、build |
+- 批 34 的 ext 作业 success 说明 B1d/D6a 两字段并存解法能编译并通过 ext 单测（确认，回应 §165.3 的担忧中 ext 部分）；core 作业（连带编译 ext 的 --locked 构建）尚未出结果。
+- cgi 失败集合 / daemon 步：两 run 的 build 作业读时未开始，**未能确认**。integrate 验收口径：build 作业中 daemon 全绿，cgi 失败行逐项等于 MIGRATION.md 登记的 14 项（auth-localhost、auth-origin-ok、status、settings、update-check、settings-ebpf-no-path、settings-ebpf-shared-no-iface、settings-ifaces、settings-after、status-running、settings-retired-key、`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、update-module），passed 68。若 §167 未出现，以 integrate 自读 build 日志为准。
