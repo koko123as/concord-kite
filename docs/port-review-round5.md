@@ -1277,3 +1277,20 @@ sing-ebpf 57b271b runtime/tc_isolated_delivery.go:277、:326-329、tc_namespace.
   DK12 路由 dump 解析、DK13/DK14 udev 监听、DK16 新 namespace 的细节，仅读了文首行为表与上列片段。建议 verify 对 DK6–DK12 补 Go 字节/状态差分（同 538cca0 方式）。
 - 复跑（确认，review 本地 detached @a7353bc，ckbuild 2）：fmt --all --check 0；tc lib 407 passed / 9 ignored（新增 3 个特权用例未以 sudo 复跑）。
 结论：**B7③ 四项通过**；**700736f..a7353bc 整体暂不放行**，下一节审完 DK6–DK14 后再定（可放行仍到 700736f）。
+
+## 81. ext-7 B2-K 第 2 部分：DK6 / DK7 / DK10 请求字节（3ea4609，读 a7353bc 树）— 一致；DK8/DK9/DK12–DK14/DK16 仍未审
+
+对照 sagernet/netlink b006b90 link_linux.go:1211-1600（linkModify / veth）、addr_linux.go:71-165（addrHandle）、neigh_linux.go neighAdd/neighHandle；
+sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对照（确认）。
+- DK6 veth（确认）：Go `Veth{LinkAttrs{Name, MTU 65535, HardwareAddr}, PeerName, PeerHardwareAddr, PeerNamespace: NsFd}`（iso:106-109）经 linkModify：
+  零 ifinfomsg（无 Flags/Index）→ IFLA_IFNAME(NUL) → IFLA_MTU → IFLA_TXQLEN 0（字面量 LinkAttrs 的 TxQLen 为 0，`>= 0` 成立）→ IFLA_ADDRESS →
+  IFLA_LINKINFO{ KIND `veth`（NonZeroTerminated）, INFO_DATA{ VETH_INFO_PEER{ ifinfomsg, IFNAME, TXQLEN 0, MTU, ADDRESS, NET_NS_FD } } }，
+  标志 CREATE|EXCL|ACK；Rust `pair_request` 逐项同序（peer 的 ifinfomsg 作为属性数据在子项前，序列化等价于 NewIfInfomsgChild）。netkit 复用 §70 已核金样请求。
+- DK7 地址（确认）：ifaddrmsg family=GetIPFamily、prefixlen、IFA_F_NODAD(≤0xff) 入头部 flags、scope 0、index；IFA_LOCAL、IFA_ADDRESS（无 Peer 时同 local）；
+  v4 且前缀 <31 才加 IFA_BROADCAST（/32 不加）；add CREATE|EXCL|ACK、del ACK。
+  偏差（推断无影响）：D21 删除列出的地址时 Go 回送列出的 Addr（含 Flags/Scope/Broadcast/Label），Rust 的 LinkAddress 只带 IP/前缀/NODAD；内核按 local/prefixlen 匹配删除。
+- DK10 邻居（确认）：RTM_NEWNEIGH CREATE|REPLACE|ACK（NeighSet），ndmsg{family, index, state PERMANENT}，NDA_DST（To4 否则 To16）、NDA_LLADDR。
+  Go family 取 wantNeighbor.Family（显式 AF_INET/AF_INET6，iso:304-305），Rust 由 IP 推出，对 169.254.0.1 / fe80::1 结果相同；HardwareAddr 为空切片时 Go 仍发空属性、
+  Rust 不发（host MAC 恒存在，推断不可达）。
+- 未审（如实）：DK8/DK9（AddrList / InterfaceAddresses 解析）、DK12 路由 dump 解析与过滤、DK13/DK14 udev、DK16 新 namespace 细节。
+结论：**DK6/DK7/DK10 通过**；700736f..a7353bc 仍**暂不放行**，待余项审完（下一轮 review 从 DK8 起）。
