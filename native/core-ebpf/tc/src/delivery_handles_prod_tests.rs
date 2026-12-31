@@ -86,3 +86,89 @@ fn r2_failed_candidates_leave_nothing() {
         .unwrap();
     });
 }
+
+/// R3: tc.go:651-673, 714-727, 1368-1372, 1450-1482
+#[test]
+fn r3_backend_for_health_and_close() {
+    use crate::dataplane_close::DataPlaneBackend;
+    use crate::dataplane_health::BackendHealth;
+    let c = Controls::default();
+    let b = Arc::new(backend(&prepared(true, false), vec![], None, &c));
+    let mut s = SharedTcBackend(b.clone());
+    assert!(!BackendHealth::is_closed(&s) && !s.requires_rebuild());
+    assert_eq!(BackendHealth::network_generation(&s), b.control().network_generation);
+    b.enable().unwrap();
+    assert_eq!(b.control().enabled, 1);
+    s.disable().unwrap();
+    assert_eq!(b.control().enabled, 0);
+    DataPlaneBackend::close(&mut s).unwrap();
+    assert!(BackendHealth::is_closed(&s) && b.is_closed());
+    DataPlaneBackend::close(&mut s).unwrap();
+}
+
+#[derive(Default)]
+struct Lock(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InterfaceLock for Lock {
+    fn slot(&self) -> usize {
+        0
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// R4: tc_dataplane.go:984-1010 without filters: the owned lock is closed, then nothing is owned
+#[test]
+fn r4_attachment_without_filters_closes_its_lock() {
+    use crate::attach::{InterfaceAttachment, LinkFraming};
+    let lock = Lock::default();
+    let closes = lock.0.clone();
+    let mut a: OwnedAttachment<AttachedFilter, Lock> = OwnedAttachment {
+        attachment: InterfaceAttachment::new("wlan0", 3, 0, LinkFraming::Ethernet),
+        lock: Some(lock),
+        lock_owned: true,
+        closing: false,
+    };
+    assert!(!Closable::is_closed(&a));
+    Closable::close(&mut a).unwrap();
+    assert!(Closable::is_closed(&a) && a.closing);
+    assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Closable::close(&mut a).unwrap();
+    assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// R4 over rtnetlink: filters whose interface or qdisc is gone detach as done (ENODEV / ENOENT /
+/// EINVAL with no listing), and the attachment is closed.
+#[test]
+#[ignore]
+fn r4_attachment_close_over_netlink() {
+    use crate::attach::{InterfaceAttachment, LinkFraming};
+    use core_ebpf_config::tc_cleanup::HANDLE_MIN_EGRESS;
+    if !privileged() {
+        return;
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+            let filter = |ifindex| AttachedFilter {
+                ifindex,
+                parent: HANDLE_MIN_EGRESS,
+                handle: 0x5300,
+                priority: 1,
+                name: "sb_tc_local_l2".into(),
+            };
+            let mut attachment = InterfaceAttachment::new("lo", 1, 0, LinkFraming::Ethernet);
+            // lo has no clsact; ifindex 9999 is no interface
+            attachment.local = Some(filter(1));
+            attachment.shared = Some(filter(9999));
+            let mut a: OwnedAttachment<AttachedFilter, Lock> =
+                OwnedAttachment { attachment, lock: Some(Lock::default()), lock_owned: true, closing: false };
+            Closable::close(&mut a).unwrap();
+            assert!(Closable::is_closed(&a));
+        })
+        .join()
+        .unwrap();
+    });
+}

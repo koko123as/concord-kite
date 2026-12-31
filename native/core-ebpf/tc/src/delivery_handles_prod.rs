@@ -14,6 +14,8 @@
 //! | # | behaviour | Go source |
 //! |---|---|---|
 //! | R1 | the handles: a kernel over the plane's namespace (none without one), the plane's backend shared (`*TCBackend`, every accessor through it), a fresh hook half with the plane's priority per candidate, the candidate configuration as the plane has it now | tc_isolated_delivery.go:56-58, 90-211; tc_dataplane.go:150-152, 228 |
+//! | R3 | the plane's backend as health and Close see it: `IsClosed`, `RequiresRebuild`, `NetworkGeneration`; `Disable`, `Close` (a second Close nil) | tc.go:651-673, 714-727, 1368-1372, 1450-1482 |
+//! | R4 | an interface attachment is the plane's `Closable` over rtnetlink in the caller's namespace: `Close` detaches its filters (gone filter / qdisc / link is not an error) and then its owned lock; `IsClosed` is `!HasOwnedResources` | tc_dataplane.go:984-1010 (`tcInterfaceAttachment.IsClosed` / `Close`), tc_netlink.go:249-275 |
 //! | R2 | over a real namespace with a backend whose object has no isolated return program: every candidate fails, the veth one with `TC eBPF program is unavailable`, nothing is returned and no `sbt…` / `sbd…` link is left in either namespace (privileged) | tc_isolated_delivery.go:59-86, tc_delivery_hooks.go:59-62 |
 
 use std::sync::Arc;
@@ -21,9 +23,12 @@ use std::sync::Arc;
 use core_ebpf_selfbypass::selection::BackendSelection;
 
 use crate::backend::TcBackend;
+use crate::dataplane_attach::{InterfaceLock, OwnedAttachment};
+use crate::dataplane_close::Closable;
 use crate::delivery::{CandidateConfig, DeliveryBackend, DeliveryHandles};
 use crate::delivery_hooks::{HookBackend, HookProgram, IsolatedHooks, Owned};
 use crate::delivery_prod::{ProdDeliveryKernel, TcNamespace};
+use crate::netlink::{AttachedFilter, NetlinkTcOps};
 use crate::TcError;
 
 /// The plane's `*TCBackend`, shared with the delivery link.
@@ -75,6 +80,37 @@ impl HookBackend for SharedTcBackend {
     }
     fn shared_redirect_candidate(&self) -> (BackendSelection, bool) {
         self.0.shared_redirect_candidate()
+    }
+}
+
+impl crate::dataplane_health::BackendHealth for SharedTcBackend {
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+    fn requires_rebuild(&self) -> bool {
+        self.0.requires_rebuild()
+    }
+    fn network_generation(&self) -> u32 {
+        self.0.network_generation()
+    }
+}
+
+impl crate::dataplane_close::DataPlaneBackend for SharedTcBackend {
+    fn disable(&mut self) -> Result<(), TcError> {
+        self.0.disable()
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        self.0.close()
+    }
+}
+
+/// R4: `tcInterfaceAttachment` in production: clsact filters over [`NetlinkTcOps`].
+impl<L: InterfaceLock> Closable for OwnedAttachment<AttachedFilter, L> {
+    fn close(&mut self) -> Result<(), TcError> {
+        OwnedAttachment::close(self, &mut NetlinkTcOps)
+    }
+    fn is_closed(&self) -> bool {
+        OwnedAttachment::is_closed(self)
     }
 }
 
