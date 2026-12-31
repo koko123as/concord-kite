@@ -1712,3 +1712,41 @@ cc64d66（ProdTcDataPlane，对照 sing-ebpf 57b271b）：
 3. PlaneOps/ProdStartSteps 的 reply_mtu 只在本次调用内更新，repair 改的 MTU 是否写回 `plane.reply_mtu` 依赖 dataplane_reconcile（模块头已注明，推断与 Go 等价，需上面的特权用例证实）。
 
 结论：345e29f、91e4a5a 通过；**cc64d66 有条件通过 @cc64d66（只读）**：条件 = ① CI 同命令编译测试全过并记 run id；② §96 programs_exposed 惰性取 fd（含本提交 lock_and_attach）在 B6 合入前修好并加单测；③ S6 缺项登记 MIGRATION.md。b2r 与 b2h 一同，在上述条件满足前不得合入 integrate。
+
+## 102. R1 wip/feat/b1b-b2r@cc64d66 CI 同命令补 §101 条件① — 通过 @cc64d66（review）
+
+审的 SHA：cc64d66（未改动，仅编译测试）。命令以 .github/workflows/release.yml（core-ebpf 作业，working-directory native/core-ebpf）为准。
+
+本机（确认，CARGO_TARGET_DIR 独立、CARGO_INCREMENTAL=0、-j1、ckbuild 锁 2）：
+- `cargo +stable test --release -j1 -p core-ebpf-tc`：lib 464 passed / 0 failed / 15 ignored；集成测试 goref_aya_load、goref_compile、goref_populate、goref_prepare_tc、goref_rtnl 各 1 passed；doctest 0。合计 469 passed / 15 ignored，rc 0。
+  （与 §97 的 456 passed 相比多 8 个，为 cc64d66 的 dataplane_prod S1–S8 等新增用例，推断。）
+- `cargo +stable fmt --all --check`：rc 0。
+
+CI（确认）：PR #36 / 该分支此前无 cc64d66 的 run（release.yml 只在 tag、PR→main、dispatch 触发；`head_sha=cc64d66` 查询 0 条）。
+为记 run id，把 cc64d66 原样推到 wip/ci/review-b2r-cc64d66（新分支，非 force）并 workflow_dispatch release.yml：run 52946099898。
+- core-ebpf-privileged-tc（job 163923962433）success：「Privileged core-ebpf-tc tests (sudo)」15 passed / 0 failed / 464 filtered out（含 r2_failed_candidates_leave_nothing、r4_attachment_close_over_netlink、hp2_hp4_netkit_links、hp3、hp5_hp6、hp7、dk16/dk17、populate/routing/rtnl 特权用例）。
+  注：cc64d66 基于 b2h，尚无 ci/tc-privileged-ignored 的 REQUIRE 步骤，故该作业里没有「Delivery hook / handle kernel steps」步骤（确认），这一项以 integrate 合入后的 PR run 为准。
+- core-ebpf（job 163923962077）success：「TC runtime tests (unprivileged)」即同命令，lib 464 passed / 0 failed / 15 ignored + 5 个 goref 集成测试各 1 passed，与本机一致；「TC runtime tests (privileged, sudo)」15 passed / 0 failed；Format 等其余步骤 success。
+- concordd、panel、core-ebpf-ext success；core（sing-box 源码构建）读取时仍在跑，与本条件无关。
+
+结论：**§101 条件① 满足（确认：本机 469 passed / 15 ignored；CI run 52946099898 同命令 464+5 passed / 15 ignored）**。§101 条件②（§96 惰性取 fd）、③（MIGRATION.md 登记 S6 缺项）仍待 A1，b2r 仍不得合入 integrate。
+
+## 103. R2 fix/netproxy-r13-n1d@37b8b9d × integrate/ebpf@46dc926 合并可行性 + §100 非阻塞①定案 — 通过（可合）（review）
+
+审的 SHA：37b8b9d（§100 已审，基于 integrate@08308ad）、integrate/ebpf@46dc926；merge-base 08308ad。
+
+合并检查（确认）：
+- `git merge-tree --write-tree --name-only 46dc926 37b8b9d`：rc 0、无冲突文件，结果树 c247eec。本地 worktree 在 46dc926 上 `git merge 37b8b9d` 得同一树（c247eec），仅 gen.rs 自动合并。
+- 46dc926 自 08308ad 起也改了 gen.rs（Root 用户检查前移到分应用冲突检查之前、冲突文本换成 NetProxy filters.go 原文）。合并后 `ebpf_listener` 顺序：Root 用户 → 分应用冲突 → fake6 → ROOT_POLICY 投影 → `pkg_list_err`，仍是 NetProxy validateSection（config.go:278-285）先于 resolveApplications（runtime.go:154,168-170）（确认）。
+- `EbSpec` 新增字段 `pkg_list_err`：唯一的两处构造为 eb_spec（已补字段）与测试 `spec()`（`..Default::default()`），不破坏编译（确认，编译通过）。37b8b9d 用例里「Root 先报」断言 `contains("Android 用户 0")` 与 46dc926 的文本一致（确认）。
+- 零 Go：合并树 `git ls-files | grep -E '\.go$|go\.(mod|sum)$'` 为空（确认）。
+
+验证（合并树，确认）：native/concordd `cargo +stable fmt --check` rc 0；`cargo +stable test --release -j1 --bins -- gen_ apps`：14 passed / 0 failed（含 gen_unreadable_package_list_fails_like_netproxy 与 46dc926 的 gen_ 冲突/Root 用例）。全量 `--bins` 本机会被 SIGKILL（§100 已记，与本改动无关），以 I1 合入后 PR #36 run 的 concordd 作业为准。
+
+§100 非阻塞①（apps.rs:127 `read_text(..).unwrap_or_default()`）定案：
+- 决定：**需按 NetProxy 修，但不阻塞本次合入**。
+- 参考 NetProxy dfa0788：`resolvePackageUIDs`（inbound/applications.go:113-127）任一次包服务读取失败即整体失败；`parsePackageUIDCommandResult`（:152-164）命令出错或 stderr 非空都报「读取 Android 用户 %d 的应用 UID 失败」；`parsePackageUIDs` 扫描出错（:189-191）也失败。即「名单非空时，读不出包表 = 构建失败」，没有当空表的分支。
+- 理由：37b8b9d 只拦 `File::open` 失败。open 成功而读失败时（packages.list 被替换成目录：open 成功、read 返回 EISDIR，本机 python 复现确认；或读时 EIO），`pkg_uids` 仍得到空表，bypass 模式全部代理、proxy 模式全部不接管且无报错——正是 N1-d 要消除的静默失败（确认）。真机上 packages.list 为系统文件，触发概率低（推断），故列为后续小修而非合入阻塞。
+- 建议实现（后续 N1-d2，小改动）：让 `apps::pkg_uids` 在名单非空时返回读错误（`fs::read` 的 Err），eb_spec 用它填 `pkg_list_err`，去掉单独的 `File::open` 预检（同时消除先 open 后 read 的 TOCTOU）；单测把 CONCORD_PKG_LIST 指向一个目录，断言生成失败且文本以「读取 Android 应用 UID 失败: 」开头。§100 非阻塞②（出错时仍 warn 未安装应用）可顺带处理。
+
+结论：**通过 @37b8b9d，可与 integrate@46dc926 无冲突合并（确认）**；I1 可做。§100 非阻塞①定为后续按 NetProxy 修（N1-d2），不挡 I1。
