@@ -44,7 +44,8 @@ fn sel(section: &str, kernel: &str) -> (CgroupSlot, ProgramSelection) {
 fn ay1_map_and_program_plans() {
     let o = cgroup_maps(CgroupMapCapacity::DEFAULT, &inputs(true));
     let m = cgroup_map_plan(&o);
-    assert!(m.programs.is_empty());
+    assert_eq!(m.programs.len(), 1);
+    assert_eq!((m.programs[0].section.as_str(), m.programs[0].kernel_name.as_str()), MAP_PLAN_PROGRAM);
     assert_eq!((m.tc_netns_cookie, m.cgroup_netns_cookie), (0, 0));
     assert_eq!(m.maps, o);
     let p = cgroup_program_plan(&o, &[sel("cgroup/connect4_cookie", "sb_ebpf_conn4")], 42);

@@ -11,7 +11,8 @@
 //! [`core_ebpf_loader::load`] as a replacement.
 //!
 //! Behaviour list (one test each, in `cgroup_aya_tests.rs`):
-//! - AY1 the map plan is `cgroup_maps(capacity, inputs)` with no programs and no netns guard; the
+//! - AY1 the map plan is `cgroup_maps(capacity, inputs)` with no netns guard and only the connect4
+//!   program named so aya parses the object (never loaded; divergence, see [`cgroup_map_plan`]); the
 //!   program plan the same maps with the selections and the netns cookie (cgroup_maps.go:138,
 //!   cgroup_program.go:55-74, loader.go:331-333, 397-418).
 //! - AY2 the maps kept are the plan's C names, except a `cgroup_udp_release_events` not planned
@@ -51,9 +52,24 @@ use crate::TcError;
 /// `cgroup_storage_coarse`, …).
 pub type CgroupObjects<'a> = &'a dyn Fn(&str) -> Option<&'static [u8]>;
 
-/// AY1: the plan of the map creation.
+/// The one program the map creation names (never loaded, see [`cgroup_map_plan`]).
+pub const MAP_PLAN_PROGRAM: (&str, &str) = ("cgroup/connect4_cookie", "sb_ebpf_conn4");
+
+/// AY1: the plan of the map creation. Divergence (aya): `loadObjectMaps` clears the spec's
+/// programs; aya refuses to parse the object's `cgroup/*_cookie` sections unless the rewrite
+/// gives them the names it knows, which it does for selected programs only. So the plan selects
+/// the connect4 program, present in every variant, and hides the rest; it is parsed, never
+/// loaded (only `program.load()` loads, and the map creation drops the `Ebpf` with its maps kept).
 pub fn cgroup_map_plan(overrides: &BTreeMap<String, MapOverride>) -> Plan {
-    Plan { maps: overrides.clone(), programs: Vec::new(), tc_netns_cookie: 0, cgroup_netns_cookie: 0 }
+    Plan {
+        maps: overrides.clone(),
+        programs: vec![ProgramSelection {
+            section: MAP_PLAN_PROGRAM.0.to_owned(),
+            kernel_name: MAP_PLAN_PROGRAM.1.to_owned(),
+        }],
+        tc_netns_cookie: 0,
+        cgroup_netns_cookie: 0,
+    }
 }
 
 /// AY1: the plan of a program load over the maps created with `overrides`.
