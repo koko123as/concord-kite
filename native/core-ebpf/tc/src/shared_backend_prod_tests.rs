@@ -658,6 +658,51 @@ fn bl_prepare_over_the_kernel() {
     assert!(b.is_closed());
 }
 
+/// JB4 over the kernel (B6 SE6): sing-ebpf c897f17 `shared_network_flow.go::sharedStat (544-566)`
+/// on the built-in object's per-CPU `shared_stats`: every counter of a fresh backend reads 0; a
+/// counter is the sum of its per-CPU values (wrapping as Go's uint64); an index past the map is
+/// an error (privileged job; skipped without the object or root).
+#[test]
+#[ignore]
+fn jb4_shared_stat_sums_per_cpu_values_over_the_kernel() {
+    use crate::shared_backend_ops::SharedFlowRuntime;
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    let Some(object) = built_in_shared_network_object() else {
+        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
+        return;
+    };
+    let pin = || crate::pin_dir::ReplacementPinDir::create();
+    let mut b = prepare_shared_packet_rewrite_prod(&config(), Some(object), &crate::process_lpm_check, &pin).unwrap();
+    let rt = b.runtime().unwrap();
+    for index in 0..SHARED_STAT_COUNT {
+        assert_eq!(rt.shared_stat(index).unwrap(), 0, "stat {index}");
+    }
+    let fd = rt.map_fd("shared_stats").unwrap().unwrap();
+    // SAFETY: `fd` stays open for the borrow.
+    let owned = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.raw()) }.try_clone_to_owned().unwrap();
+    let data = aya::maps::MapData::from_fd(owned).unwrap();
+    let mut array = aya::maps::PerCpuArray::<_, u64>::try_from(aya::maps::Map::PerCpuArray(data)).unwrap();
+    let cpus = aya::util::nr_cpus().unwrap().get() as usize;
+    let values: Vec<u64> = (1..=cpus as u64).collect();
+    let total: u64 = values.iter().sum();
+    array.set(1, aya::maps::PerCpuValues::try_from(values).unwrap(), 0).unwrap();
+    assert_eq!(rt.shared_stat(1).unwrap(), total);
+    assert_eq!(rt.shared_stat(0).unwrap(), 0);
+    if cpus > 1 {
+        let mut wrap = vec![0u64; cpus];
+        wrap[0] = u64::MAX;
+        wrap[1] = 2;
+        array.set(0, aya::maps::PerCpuValues::try_from(wrap).unwrap(), 0).unwrap();
+        assert_eq!(rt.shared_stat(0).unwrap(), 1, "Go's uint64 sum wraps");
+    }
+    assert!(rt.shared_stat(SHARED_STAT_COUNT).is_err());
+    drop(array);
+    b.close().unwrap();
+}
+
 /// BL1/BL3/BL4 against the built-in object (unprivileged): both plans fit the object — every
 /// planned map and section is there (`eBPF object is missing map / program section`).
 #[test]

@@ -68,3 +68,42 @@ fn pr2_production_runtime_with_the_inbound_hooks() {
     let _queued = rx.try_iter().count();
     assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
 }
+
+/// SP8 / PB1-PB2 success path over the kernel (B6 SE7; the ext slot is shared_rewrite_prod SP8):
+/// inbound_policy.go:55-59, :310-314; shared_rewrite.go:98-127. The backend the production prepare
+/// made, with its starting policy applied, is the shared rule sets' one `packet_rewrite` target;
+/// its apply lands the decisions in the kernel's bypass maps and it asks for no rebuild; the local
+/// scope never lists it, and once closed it is not listed (privileged job; skipped without the
+/// object or root).
+#[test]
+#[ignore]
+fn sp8_prepared_backend_is_the_packet_rewrite_target_over_the_kernel() {
+    use core_ebpf_config::policy::{CidrDecision, Decision};
+
+    use crate::shared_backend_ops::SharedFlowBackend;
+    use crate::shared_destination_backend::shared_rewrite_policy_backends;
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    let Some(object) = crate::shared_backend_prod::built_in_shared_network_object() else {
+        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
+        return;
+    };
+    let pass = |s: &str| CidrDecision { prefix: Prefix::parse(s).unwrap(), action: Decision::PASS, echo_reply: false };
+    let cfg = SharedRewriteConfig { map_capacity: SharedMapCapacity { proxy: 32768, bypass: 16384 }, ..config() };
+    let backend = prepare_prod_shared_backend(&cfg, Some(object), || Ok(vec![pass("10.0.0.0/8")])).unwrap();
+    assert_eq!(backend.0.lock().unwrap().bypass_cidr_count(), (1, 0), "the starting policy is applied");
+    let current: Arc<dyn SharedFlowBackend> = backend.0.clone();
+    let mut targets = shared_rewrite_policy_backends(Some(current.clone()), true, true);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].name(), "packet_rewrite");
+    targets[0].apply(&[pass("10.0.0.0/8"), pass("fd00::/8")]).unwrap();
+    assert_eq!(backend.0.lock().unwrap().bypass_cidr_count(), (1, 1));
+    assert!(!targets[0].requires_rebuild());
+    assert!(shared_rewrite_policy_backends(Some(current.clone()), false, true).is_empty());
+    assert!(shared_rewrite_policy_backends(Some(current.clone()), true, false).is_empty());
+    drop(targets);
+    SharedRewriteBackendOps::close(&mut *backend.0.lock().unwrap()).unwrap();
+    assert!(shared_rewrite_policy_backends(Some(current), true, true).is_empty());
+}

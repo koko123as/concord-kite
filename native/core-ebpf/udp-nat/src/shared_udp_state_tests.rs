@@ -325,3 +325,56 @@ fn su10_connection_and_source_mac() {
     mac[0] = 9;
     assert_eq!(s.source_mac_address(), vec![1, 2, 3, 4, 5, 6]);
 }
+
+/// Upstream `TestSharedUDPClientTableSeparatesIngressInterfaces` (udp_state_test.go:138-158):
+/// one client on two ingress interfaces is two sessions, and the token index names the session
+/// of the interface the token was bound on.
+#[test]
+fn go_shared_udp_client_table_separates_ingress_interfaces() {
+    let t = Table::default();
+    let client = a("192.0.2.10:53000");
+    let destination = a("1.1.1.1:53");
+    let (first_token, second_token) = (ip("127.128.0.1"), ip("127.128.0.2"));
+    let on = |interface_index| UdpSessionKey {
+        source: client,
+        scope: UdpSessionScope::SharedRewrite,
+        socket_cookie: 0,
+        interface_index,
+    };
+    let (first, second) = (on(10), on(20));
+    t.set_binding(&first, destination, first_token, false);
+    t.set_binding(&second, destination, second_token, false);
+    assert!(t.load(&first).is_some(), "first ingress session is missing");
+    assert!(t.load(&second).is_some(), "second ingress session is missing");
+    assert_eq!(t.count(), 2);
+    let cached = t.cached_packet_state(client, second_token).expect("loaded");
+    assert_eq!(cached.key, second, "the token index selected the wrong ingress session");
+    assert_eq!(t.cached_packet_state(client, first_token).expect("loaded").key, first);
+}
+
+/// Upstream `TestSharedUDPClientStateReplacementKeepsNewBindings` (udp_state_test.go:160-182):
+/// a NAT-owned generation replaced by `claimNATState` and then cleaned up late (`deleteShared`
+/// with the old generation) leaves the new generation and its new binding in place.
+#[test]
+fn go_shared_udp_client_state_replacement_keeps_new_bindings() {
+    let t = Table::default();
+    let k = UdpSessionKey {
+        source: a("192.0.2.10:53000"),
+        scope: UdpSessionScope::SharedRewrite,
+        socket_cookie: 0,
+        interface_index: 10,
+    };
+    let destination = a("1.1.1.1:53");
+    t.set_binding(&k, destination, ip("127.0.0.1"), false);
+    let old = t.load(&k).expect("the first generation");
+    old.write().nat_owned = true;
+    let claimed = t.claim_nat_state(&k);
+    assert!(!Arc::ptr_eq(&claimed, &old), "the claim reused the previous generation");
+    let new_token = ip("127.0.0.2");
+    t.set_binding(&k, destination, new_token, false);
+    t.delete_shared(&k, &old);
+    let current = t.load(&k).expect("the stale cleanup removed the new NAT state");
+    assert!(Arc::ptr_eq(&current, &claimed), "the stale cleanup removed the new NAT state");
+    let binding = current.redirect_binding(destination).expect("the stale cleanup removed the new binding");
+    assert_eq!(binding.address, new_token);
+}

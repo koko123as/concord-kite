@@ -15,8 +15,10 @@
 //! - G4 a session's writer is `cgroupPacketWriter`; its close deletes the client state, releases
 //!   its TC returns (none on this path) and its cgroup redirects (CU10) with the cleanup warning.
 //! - G5 the session goes to the core like the TC path's (`crate::tc_udp` D5, F8).
-//! - G6 the listener send: `sendmsg` from the cgroup listener of the source's family to the
-//!   client with the packet-info control message; no listener of that family answers none.
+//! - G6 the listener send: `sendmsg` (`core_ebpf_tc::udp_send::send_msg`, shared with the shared
+//!   packet-rewrite path; its tests, G6's included, are there) from the cgroup listener of the
+//!   source's family to the client with the packet-info control message; no listener of that
+//!   family answers none.
 //!
 //! Decision (round 25, upstream inbound.go:81, :422-424, tc_connection.go:170-192): the cgroup
 //! path has no NAT or client table of its own. It shares the inbound's one NAT and table with the
@@ -38,6 +40,7 @@ use core_ebpf_config::udp::UdpSessionKey;
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_UDP;
 use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::udp_send::send_msg;
 use core_ebpf_tc::TcError;
 use core_ebpf_udp_nat::cgroup_packet::{
     delete_cgroup_udp_redirects, new_cgroup_packet, CgroupListenerSend, CgroupPacketWriter, CgroupQueryError,
@@ -91,48 +94,6 @@ impl CgroupUdpOriginals for ProdOriginals {
     fn is_closed(&self) -> bool {
         self.0.closed()
     }
-}
-
-/// G6: `sendmsg(fd, payload, control, client)`.
-fn send_msg(fd: i32, payload: &[u8], control: &[u8], client: SocketAddr) -> io::Result<()> {
-    // SAFETY: zeroed C address structs filled below.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let len = match client {
-        SocketAddr::V4(a) => {
-            // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_in.
-            let sin = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = a.port().to_be();
-            sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
-            std::mem::size_of::<libc::sockaddr_in>()
-        }
-        SocketAddr::V6(a) => {
-            // SAFETY: as above for sockaddr_in6.
-            let sin6 = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
-            sin6.sin6_scope_id = a.scope_id();
-            std::mem::size_of::<libc::sockaddr_in6>()
-        }
-    };
-    let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: payload.len() };
-    let mut control = control.to_vec();
-    // SAFETY: a zeroed msghdr pointing at the buffers above.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
-    msg.msg_namelen = len as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if !control.is_empty() {
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = control.len() as _;
-    }
-    // SAFETY: every pointer in msg is valid for the call.
-    if unsafe { libc::sendmsg(fd, &msg, 0) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// G6: the cgroup listeners as the writers' send (`internalListenerSet.writeUDP`, under the set's
@@ -349,18 +310,14 @@ mod tests {
         assert_eq!(e.errno, None);
     }
 
-    /// G6 — listener.go:339-351: sendmsg to the client with the packet-info control message
-    /// (here an empty one over loopback) delivers the payload.
+    /// G6 — listener.go:339-351 (`current == nil`): no started cgroup listener of the source's
+    /// family answers none (the `sendmsg` itself: core_ebpf_tc::udp_send US1-US2).
     #[test]
-    fn g6_send_msg_delivers() {
-        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let info = core_ebpf_udp_nat::client_state::source_packet_info("127.0.0.1".parse().unwrap());
-        send_msg(tx.as_raw_fd(), b"hello", &info, rx.local_addr().unwrap()).unwrap();
-        let mut buf = [0u8; 16];
-        rx.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-        let (n, from) = rx.recv_from(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"hello");
-        assert_eq!(from, tx.local_addr().unwrap());
+    fn g6_listener_send_without_listener_is_none() {
+        let send = ListenerSend(CgroupListeners::default());
+        let client: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert!(send.send_msg(b"x", &[], client, "198.18.0.1".parse().unwrap()).is_none());
+        let client: SocketAddr = "[::1]:9".parse().unwrap();
+        assert!(send.send_msg(b"x", &[], client, "fd00::1".parse().unwrap()).is_none());
     }
 }

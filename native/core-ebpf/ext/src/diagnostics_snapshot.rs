@@ -54,15 +54,15 @@
 //! B1d remainder (NAT and self-bypass statistics, sing-box e04d310):
 //! - N1 `udp.nat` is the sum of the local UDP NAT's diagnostics and the shared packet-rewrite
 //!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
-//!   this build has no shared rewrite NAT (K3); the local NAT is the TC path's with the cgroup
-//!   path's added (`crate::tc_udp::TcUdpStats`, N13).
+//!   the local NAT is the TC path's with the cgroup path's added (`crate::tc_udp::TcUdpStats`,
+//!   N13), the shared packet-rewrite NAT's through N14 once its UDP path started.
 //! - N2 the NAT's diagnostics are the service's counters (`udpNATService.diagnostics`,
 //!   udp_nat.go:504-530; field mapping ported and tested in core_ebpf_udp_nat::service) and they
 //!   reach the response JSON under `udp.nat` (adapter/ebpf.go:156, :311-335).
 //! - N3 a listener with no UDP NAT (nil service) reports zero (udp_nat.go:505-507), and the
 //!   cgroup-only admission failures stay zero and out of the JSON (`omitempty`,
-//!   adapter/ebpf.go:329-334; read only with a cgroup backend, diagnostics_snapshot.go:340,
-//!   :368-373, which this build does not start).
+//!   adapter/ebpf.go:329-334) unless a cgroup backend is published (diagnostics_snapshot.go:340,
+//!   :368-373; filled by N11).
 //! - N4 `udp.session_count` is the client table's count (diagnostics_snapshot.go:325): the TC and
 //!   cgroup paths' tables added (`crate::tc_udp::TcUdpStats`, N12).
 //! - N5 `udp.reply_sockets` is the reply-socket pool's snapshot (diagnostics_snapshot.go:376,
@@ -89,15 +89,24 @@
 //!   `udp.session_count` and its NAT's diagnostics to `udp.nat` (diagnostics_snapshot.go:329-333;
 //!   `crate::shared_udp` SU-E7), before the snapshot is built.
 //!
-//! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
-//! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
-//! (S14), since B1d the UDP NAT / reply-socket / self-bypass statistics, and since diag-extra the
-//! `tc.` selections, TC times, recovery block, network generation and sweep counters (S15) — and
-//! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
-//! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
-//! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
-//! cgroup counter sample (:375), counters other than the recovery ones and their samples, the last
-//! error (:100-121, :170-204, :323-325, :375, :377-447).
+//! Wired (review §135, then B1d, diag-extra, the cgroup UDP and shared UDP batches): the TC and
+//! shared packet-rewrite attachments, the monitored default interface, the rule-set scopes, the TC
+//! status (S14), the `tc.` selections, TC times, recovery block, network generation and sweep
+//! counters (S15), the local UDP NAT / reply-socket / self-bypass statistics (N1-N8), the cgroup
+//! recovery overflow, reclaim block and admission failures (N9-N11), the cgroup UDP table and NAT
+//! (N12-N13) and the shared packet-rewrite UDP table and NAT (N14).
+//!
+//! Not wired yet (left at their zero value until their owners report them):
+//! - the cgroup backend's own `Diagnostics()` (:102-118, :157-165): the `cgroup.` selections,
+//!   `local.cgroup_attach_mode`, the `udp.*_mode` / `udp.state` / map-pressure / release-observer
+//!   fields and the cgroup attachment entry. The cgroup backend does start now, so a running
+//!   `local: cgroup` listener reads `state: needs_attention` (`derive_diagnostics_state` on an empty
+//!   attach mode) until this is wired (推断 from runtime_diagnostics.rs; not seen on a device);
+//! - `udp.receive` (the read loops keep no batch statistics yet, :326-327, :331);
+//! - the cgroup counter sample (`recordCounterSample`, :374) and the counters other than
+//!   `shared_reconcile_failures` and the recovery ones, with their samples (:378-447);
+//! - the last error from the warning limiters (:170-204);
+//! - the kernel-runtime owners (S10, [`OWNERS_NOT_WIRED`]).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -333,8 +342,8 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     };
     d.local.bypass_rule_set = l;
     d.shared.bypass_rule_set = s;
-    // N1-N5 (diagnostics_snapshot.go:326, :328, :376); the shared rewrite NAT (:332) is not in
-    // this build (K3)
+    // N1-N5 (diagnostics_snapshot.go:326, :328, :376); the shared rewrite NAT (:332) is already
+    // in `view.udp` (N14, `ListenerRuntime::view`)
     d.udp.session_count = view.udp.session_count;
     d.udp.nat.add(&view.udp.nat);
     d.udp.reply_sockets = view.udp.reply_sockets;
@@ -521,8 +530,8 @@ pub struct RuntimeParts {
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
 /// first), :283-310 (rule-set scopes and the backends they report) and :558/:565 (the monitored
-/// default interface). The cgroup backend is not in this build (its start stage refuses), so no
-/// `cgroup` backend state and no cgroup attachment are reported.
+/// default interface). The cgroup backend's own diagnostics (:102-118, :157-165) are not read
+/// yet, so no `cgroup` backend state and no cgroup attachment are reported (see "Not wired yet").
 pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socket_assign: bool) -> RuntimeView {
     let mut attachments = parts.tc_attachments.unwrap_or_default();
     attachments.extend(parts.shared_attachments.unwrap_or_default());

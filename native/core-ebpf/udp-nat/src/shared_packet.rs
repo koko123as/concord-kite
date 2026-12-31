@@ -4,6 +4,9 @@
 //! (`preparePacketConnection`), the release of flows (`releaseFlows` / `releaseFlow`) and the
 //! session's reply path (`sharedPacketWriter`, with the token recovery `reserveReplyBinding`) over
 //! the listeners' send (`listener.go::writeUDP (339-351)`, `writeUDPBatch (353-410)`).
+//! (Baseline: the cited files — shared_rewrite_udp_state.go, shared_rewrite_connection.go,
+//! listener.go, diagnostics_snapshot.go — are byte-identical at reF1nd-testing-next @8fcc403, so
+//! the line numbers hold there too; review §193.)
 //!
 //! The backend (`*ECommon.SharedPacketRewriteBackend` as `sharedBackendInstance()` returns it) is
 //! [`SharedUdpBackend`]; the listeners' send is [`SharedListenerSend`]. ext reads the token address
