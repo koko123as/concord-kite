@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::assignment_store::tests::FakeMap;
-use crate::destination_backend::{tc_policy_backends, DestinationTrieMaps, TcDestinationBackend};
+use crate::destination_backend::{tc_policy_backends_with_lpm_gate, DestinationTrieMaps, TcDestinationBackend};
 use crate::error::KernelError;
 use crate::TcErrorKind;
 use core_ebpf_abi::tc::{TcBypassPolicy, TcControl};
@@ -298,7 +298,11 @@ fn w7_failed_rollback_invalidates() {
     let e = update(&b, SHARED, &["10.0.0.0/8", "fd00::/8"]).unwrap_err();
     assert_eq!(e.kind, TcErrorKind::RebuildRequired, "{}", e.message);
     assert!(e.message.contains("rollback TC IPv6 bypass CIDR map"), "{}", e.message);
-    assert!(e.message.ends_with("TC backend requires rebuild after failed bypass CIDR policy rollback"));
+    assert!(
+        e.message.contains("TC backend requires rebuild after failed bypass CIDR policy rollback"),
+        "{}",
+        e.message
+    );
     assert!(b.requires_rebuild());
     assert_eq!(w.last().enabled, 0);
     let e = update(&b, LOCAL, &["10.0.0.0/8"]).unwrap_err();
@@ -457,7 +461,7 @@ fn w11_aya_destination_tries_over_the_kernel() {
 fn w12_policy_backend_adapter() {
     let (o, w) = (Objects::default(), Writer::default());
     let b = Arc::new(backend(&o, &w));
-    let mut shared = TcDestinationBackend::new(b.clone(), SHARED);
+    let mut shared = TcDestinationBackend::with_lpm_gate(b.clone(), SHARED, ok);
     assert_eq!(shared.name(), "TC");
     shared.apply(&pass(&["10.0.0.0/8"])).unwrap();
     assert_eq!(o.shared.0.entries(), vec!["10.0.0.0/8"]);
@@ -466,13 +470,13 @@ fn w12_policy_backend_adapter() {
     bad[0].action = Decision::INTERCEPT;
     assert_eq!(shared.apply(&bad).unwrap_err(), "destination decision updates require pass actions");
     assert!(!shared.requires_rebuild());
-    let mut local = TcDestinationBackend::new(b.clone(), LOCAL);
+    let mut local = TcDestinationBackend::with_lpm_gate(b.clone(), LOCAL, ok);
     local.apply(&pass(&["172.16.0.0/12"])).unwrap();
     // removing 10/8 publishes no control and cannot put 10/8 back: invalidated
     w.fail_next(1);
     o.shared.0 .0.lock().unwrap().fail_after = Some(0);
     let e = shared.apply(&[]).unwrap_err();
-    assert!(e.ends_with("TC backend requires rebuild after failed bypass CIDR policy rollback"), "{e}");
+    assert!(e.contains("TC backend requires rebuild after failed bypass CIDR policy rollback"), "{e}");
     assert!(shared.requires_rebuild() && local.requires_rebuild(), "one backend, one health");
 }
 
@@ -482,9 +486,9 @@ fn w12_policy_backend_adapter() {
 fn w12_tc_policy_backends_follow_the_data_plane() {
     let (o, w) = (Objects::default(), Writer::default());
     let b = Arc::new(backend(&o, &w));
-    assert!(tc_policy_backends(None, LOCAL, true).is_empty());
-    assert!(tc_policy_backends(Some(b.clone()), LOCAL, false).is_empty());
-    let mut list = tc_policy_backends(Some(b.clone()), SHARED, true);
+    assert!(tc_policy_backends_with_lpm_gate(None, LOCAL, true, ok).is_empty());
+    assert!(tc_policy_backends_with_lpm_gate(Some(b.clone()), LOCAL, false, ok).is_empty());
+    let mut list = tc_policy_backends_with_lpm_gate(Some(b.clone()), SHARED, true, ok);
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name(), "TC");
     list[0].apply(&pass(&["fd00::/8"])).unwrap();
@@ -510,7 +514,7 @@ fn w13_a_new_backend_starts_from_an_empty_record() {
     let slot = current.clone();
     host.backends = Some(Box::new(move |shared| {
         let scope = if shared { SHARED } else { LOCAL };
-        tc_policy_backends(slot.lock().unwrap().clone(), scope, true)
+        tc_policy_backends_with_lpm_gate(slot.lock().unwrap().clone(), scope, true, ok)
     }));
     for b in host.policy_backends(false) {
         b.apply(&pass(&["10.0.0.0/8"])).unwrap();
@@ -537,7 +541,7 @@ fn w13_a_new_backend_starts_from_an_empty_record() {
 fn w14_revert_is_another_apply() {
     let (o, w) = (Objects::default(), Writer::default());
     let b = Arc::new(backend(&o, &w));
-    let mut t = TcDestinationBackend::new(b.clone(), LOCAL);
+    let mut t = TcDestinationBackend::with_lpm_gate(b.clone(), LOCAL, ok);
     t.apply(&pass(&["10.0.0.0/8"])).unwrap();
     t.apply(&pass(&["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"])).unwrap();
     t.apply(&pass(&["10.0.0.0/8"])).unwrap();

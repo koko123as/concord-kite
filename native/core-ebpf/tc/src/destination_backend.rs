@@ -68,11 +68,20 @@ pub(crate) fn writable_tries(
 pub struct TcDestinationBackend {
     backend: Arc<TcBackend>,
     scope: DestinationScope,
+    /// `checkLPMTriePolicyCompatibility` ([`crate::process_lpm_check`] in production).
+    lpm: LpmGate,
 }
+
+/// The LPM gate an apply runs (W2), as a plain function so the target stays `Send`.
+pub type LpmGate = fn(&str, usize) -> Result<(), String>;
 
 impl TcDestinationBackend {
     pub fn new(backend: Arc<TcBackend>, scope: DestinationScope) -> Self {
-        Self { backend, scope }
+        Self::with_lpm_gate(backend, scope, crate::process_lpm_check)
+    }
+
+    pub fn with_lpm_gate(backend: Arc<TcBackend>, scope: DestinationScope, lpm: LpmGate) -> Self {
+        Self { backend, scope, lpm }
     }
 
     pub fn scope(&self) -> DestinationScope {
@@ -87,7 +96,7 @@ impl PolicyBackend for TcDestinationBackend {
     /// `UpdateLocalDestinationDecisions` / `UpdateSharedDestinationDecisions`; the changed flag is
     /// dropped as `applyRuleSetPolicyToBackends` does (`if _, err := backend.apply(policy)`).
     fn apply(&mut self, policy: &[CidrDecision]) -> Result<(), String> {
-        self.backend.update_destination_decisions(self.scope, policy).map(|_| ()).map_err(|e| e.message)
+        self.backend.update_destination_decisions_with(self.scope, policy, &self.lpm).map(|_| ()).map_err(|e| e.message)
     }
     fn requires_rebuild(&self) -> bool {
         self.backend.requires_rebuild()
@@ -104,8 +113,18 @@ pub fn tc_policy_backends(
     scope: DestinationScope,
     enabled: bool,
 ) -> Vec<SharedPolicyBackend> {
+    tc_policy_backends_with_lpm_gate(backend, scope, enabled, crate::process_lpm_check)
+}
+
+/// [`tc_policy_backends`] with the LPM gate given (tests).
+pub fn tc_policy_backends_with_lpm_gate(
+    backend: Option<Arc<TcBackend>>,
+    scope: DestinationScope,
+    enabled: bool,
+    lpm: LpmGate,
+) -> Vec<SharedPolicyBackend> {
     match backend {
-        Some(b) if enabled => vec![Box::new(TcDestinationBackend::new(b, scope))],
+        Some(b) if enabled => vec![Box::new(TcDestinationBackend::with_lpm_gate(b, scope, lpm))],
         _ => Vec::new(),
     }
 }
