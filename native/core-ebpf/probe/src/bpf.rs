@@ -98,6 +98,23 @@ pub fn bpf_errno_error(context: &str, e: i32) -> ProbeError {
     ProbeError::errno(e, format!("{context}: {}", bpf_errno_text(e)))
 }
 
+/// N-P1: an inconclusive cilium feature probe, internal/feature.go:152-155
+/// `"detect support for %s: %w"` with the feature's name (map types features/map.go:259-261,
+/// program types features/prog.go:200-201: the type's String()).
+fn detect_support(name: &str) -> String {
+    format!("detect support for {name}")
+}
+
+/// A failed BPF_PROG_LOAD of a feature probe as cilium words it: prog.go:540 / 589
+/// `ErrorWithLog("load program", err, log)` = "load program: <errno>" (internal/errors.go:79;
+/// the verifier log is not reproduced, 推断: the probes' failures that reach here carry none),
+/// with the memlock hint on EPERM before the verifier ran (prog.go:551-556).
+fn load_program_error(context: &str, e: i32, empty_log: bool) -> ProbeError {
+    let hint =
+        if e == libc::EPERM && empty_log { " (MEMLOCK may be too low, consider rlimit.RemoveMemlock)" } else { "" };
+    ProbeError::errno(e, format!("{context}: load program: {}{hint}", bpf_errno_text(e)))
+}
+
 fn not_supported(what: &str) -> ProbeError {
     // cilium internal.ErrNotSupported wrapped by the feature name
     ProbeError::new(ProbeErrorKind::NotSupported, format!("{what}: not supported"))
@@ -261,7 +278,7 @@ pub fn classify_map_create(map: BpfMapType, result: Result<(), i32>) -> Result<(
     match result {
         Ok(()) => Ok(()),
         Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("map type {}", map.as_str()))),
-        Err(e) => Err(bpf_errno_error(&format!("map type {}", map.as_str()), e)),
+        Err(e) => Err(bpf_errno_error(&detect_support(map.as_str()), e)),
     }
 }
 
@@ -270,7 +287,7 @@ pub fn classify_prog_type_load(program: BpfProgramType, result: Result<(), i32>)
     match result {
         Ok(()) => Ok(()),
         Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("program type {}", program.as_str()))),
-        Err(e) => Err(bpf_errno_error(&format!("program type {}", program.as_str()), e)),
+        Err(e) => Err(load_program_error(&detect_support(program.as_str()), e, false)),
     }
 }
 
@@ -294,7 +311,13 @@ pub fn classify_helper_load(
         {
             Err(not_supported(&what))
         }
-        Err((e, _)) => Err(bpf_errno_error(&what, e)),
+        // cilium prog.go:233-236 FeatureCache name; LogLevel 1, so an empty log on EPERM gets the
+        // memlock hint (prog.go:551-556)
+        Err((e, log)) => Err(load_program_error(
+            &detect_support(&format!("Fn{helper:?} for program type {}", program.as_str())),
+            e,
+            log.trim_matches(['\t', '\r', '\u{b}', '\n', ' ', '\0']).is_empty(),
+        )),
     }
 }
 
@@ -338,7 +361,7 @@ mod tests {
         );
         let e = classify_map_create(BpfMapType::LpmTrie, Err(libc::EPERM)).unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EPERM));
-        assert_eq!(e.message, "map type LPMTrie: operation not permitted");
+        assert_eq!(e.message, "detect support for LPMTrie: operation not permitted");
         assert_eq!(
             classify_prog_type_load(BpfProgramType::SkLookup, Err(libc::E2BIG)).unwrap_err().kind,
             ProbeErrorKind::NotSupported
@@ -383,14 +406,26 @@ mod tests {
         let e = classify_map_create(BpfMapType::LpmTrie, Err(ENOTSUPP)).unwrap_err();
         assert_eq!(
             (e.kind, e.message.as_str()),
-            (ProbeErrorKind::Errno(524), "map type LPMTrie: operation not supported")
+            (ProbeErrorKind::Errno(524), "detect support for LPMTrie: operation not supported")
         );
         let e = classify_prog_type_load(BpfProgramType::SkLookup, Err(ENOTSUPP)).unwrap_err();
-        assert_eq!(e.message, "program type SkLookup: operation not supported");
+        assert_eq!(e.message, "detect support for SkLookup: load program: operation not supported");
         let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((ENOTSUPP, String::new())))
             .unwrap_err();
-        assert_eq!(e.message, "bpf_sk_assign for program type SchedCLS: operation not supported");
-        // NewMap for the LPM probe (N-P2): map.go:383, :678-680, :733
+        assert_eq!(
+            e.message,
+            "detect support for FnSkAssign for program type SchedCLS: load program: operation not supported"
+        );
+        // N-P1: EPERM before the verifier (empty log) gets the memlock hint, prog.go:551-556
+        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EPERM, "\0".into())))
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "detect support for FnSkAssign for program type SchedCLS: load program: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
+        );
+        let e = classify_prog_type_load(BpfProgramType::SchedCls, Err(libc::EPERM)).unwrap_err();
+        assert_eq!(e.message, "detect support for SchedCLS: load program: operation not permitted"); // LogDisabled
+                                                                                                     // NewMap for the LPM probe (N-P2): map.go:383, :678-680, :733
         assert_eq!(
             lpm_map_create_error_text(libc::EPERM),
             "creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
