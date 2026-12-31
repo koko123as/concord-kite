@@ -384,3 +384,64 @@ fn k5_direct_reload_swaps_the_delivery_program() {
     assert_eq!(fs.entries(), 0, "K6: no pin directory left");
     objects.close(false, false).unwrap();
 }
+
+/// V1 in the kernel (review §115.3): the netkit programs `load_native_programs` loaded through
+/// aya — with no expected attach type — attach as Go's do with one (tc.go:1343-1348
+/// `AttachNetkitPrimary` / `AttachNetkitPeer`): the delivery program as the primary link and the
+/// return program as the peer link of a real netkit pair (tc_delivery_hooks.go:145-150, links
+/// made on the host end), for both return variants. On a kernel with `CONFIG_NETKIT=y` a missing
+/// netkit pair fails the test instead of skipping it.
+#[test]
+#[ignore]
+fn hp2_hp4_netkit_links_with_the_aya_loaded_programs() {
+    use crate::delivery::PairKind;
+    use crate::delivery_hooks::{AttachPoint, HookKernel, HookLinkInfo};
+    use crate::delivery_prod::{ProdDeliveryKernel, TcNamespace};
+    if !privileged() {
+        return;
+    }
+    let netkit_configured = std::fs::read_to_string(format!(
+        "/boot/config-{}",
+        std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim()
+    ))
+    .map(|c| c.lines().any(|l| l == "CONFIG_NETKIT=y"))
+    .unwrap_or(false);
+    crate::delivery_hook_prod::tests::isolated(|| {
+        let fs = BpfFs::mount();
+        let maps = runtime(&fs);
+        let n = Arc::new(TcNamespace::new().unwrap());
+        let mut k = ProdDeliveryKernel::new(Some(n.clone()));
+        let Some(p) = crate::delivery_hook_prod::tests::add_pair(&mut k, PairKind::Netkit, "a0k4") else {
+            assert!(!netkit_configured, "CONFIG_NETKIT=y but no netkit pair");
+            return;
+        };
+        let (host, peer) = (p.redirect.as_ref().unwrap().index, p.delivery.as_ref().unwrap().index);
+        for reserved in [false, true] {
+            let mut got = load_native_programs(&maps, false, &netkit_delivery_selections(false, reserved))
+                .unwrap_or_else(|e| panic!("netkit programs (reserved {reserved}): {}", e.message));
+            assert_eq!(prog_info(got[0].fd()).1, "sb_nk_deliver");
+            assert_eq!(prog_info(got[1].fd()).1, "sb_nk_return");
+            let mut primary = k
+                .attach_netkit(host, got[0].fd(), false)
+                .unwrap_or_else(|e| panic!("primary attach of sb_nk_deliver (reserved {reserved}): {}", e.message));
+            let mut peer_link = k
+                .attach_netkit(host, got[1].fd(), true)
+                .unwrap_or_else(|e| panic!("peer attach of sb_nk_return (reserved {reserved}): {}", e.message));
+            assert_eq!(
+                primary.info().unwrap(),
+                Some(HookLinkInfo { ifindex: host as u32, point: AttachPoint::NetkitPrimary })
+            );
+            assert_eq!(
+                peer_link.info().unwrap(),
+                Some(HookLinkInfo { ifindex: peer as u32, point: AttachPoint::NetkitPeer })
+            );
+            primary.close().unwrap();
+            peer_link.close().unwrap();
+            got[0].close().unwrap();
+            got[1].close().unwrap();
+        }
+        drop(maps);
+        assert_eq!(fs.entries(), 0, "K6: no pin directory left");
+        n.close().unwrap();
+    });
+}

@@ -300,7 +300,7 @@ fn kernel_has_skips_only_unsupported() {
     }
 }
 
-fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<PairView> {
+pub(crate) fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<PairView> {
     let request = PairRequest {
         kind,
         host_name: format!("sbt0000{tag}"),
