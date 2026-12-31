@@ -270,19 +270,9 @@ fn encode(addr: IpAddr) -> (u8, [u8; 16]) {
     }
 }
 
-/// F9-F13: shared_network_flow.go:59-183 `ReserveUDPReplyFlow` past the backend checks.
-/// `sequence` is the backend's `replyTokenSequence`, `now_ns` CLOCK_MONOTONIC.
-#[allow(clippy::too_many_arguments)]
-pub fn reserve_udp_reply_flow(
-    maps: &mut impl SharedFlowMaps,
-    book: &mut FlowBook,
-    control: &SharedControl,
-    sequence: &mut u64,
-    now_ns: u64,
-    base: Option<&FlowHandle>,
-    destination: SocketAddr,
-    source_mac: &[u8],
-) -> Result<(IpAddr, FlowHandle), KernelError> {
+/// F9: shared_network_flow.go:64-81, the checks `ReserveUDPReplyFlow` makes before the backend's
+/// lock: the reply flow's original key (the base flow's with `destination` as the original).
+pub fn udp_reply_original_key(base: Option<&FlowHandle>, destination: SocketAddr) -> Result<OriginalKey, KernelError> {
     let base = match base {
         Some(b) if b.original_key.protocol == PROTOCOL_UDP => b,
         _ => return Err(KernelError::other("missing shared-network UDP base flow")),
@@ -297,6 +287,23 @@ pub fn reserve_udp_reply_flow(
     if family != original_key.family {
         return Err(KernelError::other(format!("shared-network UDP reply source family changed: {destination}")));
     }
+    Ok(original_key)
+}
+
+/// F9-F13: shared_network_flow.go:59-183 `ReserveUDPReplyFlow` past the backend checks.
+/// `sequence` is the backend's `replyTokenSequence`, `now_ns` CLOCK_MONOTONIC.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_udp_reply_flow(
+    maps: &mut impl SharedFlowMaps,
+    book: &mut FlowBook,
+    control: &SharedControl,
+    sequence: &mut u64,
+    now_ns: u64,
+    base: Option<&FlowHandle>,
+    destination: SocketAddr,
+    source_mac: &[u8],
+) -> Result<(IpAddr, FlowHandle), KernelError> {
+    let original_key = udp_reply_original_key(base, destination)?;
     if let Some(found) = lookup_udp_reply_flow(maps, book, control.listener_port, &original_key)? {
         return Ok(found);
     }

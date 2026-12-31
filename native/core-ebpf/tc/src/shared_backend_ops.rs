@@ -21,6 +21,7 @@
 //! | BO6 | LookupFlow: the listener key's error first, then a closed backend is EBADF; otherwise the flow's original destination, source MAC and retained handle (F1/F2) | shared_network_flow.go:17-57 |
 //! | BO7 | ReleaseFlow: a closed backend does nothing; the last reference defers the release by its grace and wakes the janitor when the queue was idle (`flowWake`, one pending signal) | shared_network_flow_release.go:134-150, 177-188, 232-247 |
 //! | BO8 | Close forgets every flow record, the release queue and both scans | shared_network_backend.go:536-549 |
+//! | BO10 | ReserveUDPReplyFlow: the base / source checks (F9) first, then a closed backend is EBADF; otherwise the reply flow of F10–F13 over the backend's control, its `replyTokenSequence` and CLOCK_MONOTONIC; the listeners reach it through [`SharedFlowBackend`] (a nil backend is EBADF) | shared_network_flow.go:59-96; sing-ebpf api.go:588-590 |
 //! | BO9 | one backend for the plane and the listeners: [`SharedBackendRef`] is the plane's backend (every op the backend's own, under its lock) and its [`SharedFlowBackend`] the one the listeners look flows up in and release them to | shared_network_backend.go:47-85 (one `*SharedPacketRewriteBackend`); sing-box shared_rewrite.go:228-234 |
 //!
 //! Decision (推断): the purge's counts and completeness are dropped at the trait, as
@@ -277,6 +278,32 @@ impl<R: SharedLoadedRuntime + SharedFlowRuntime> SharedRewriteBackend<R> {
         }
     }
 
+    /// BO10: shared_network_flow.go:59-96 `ReserveUDPReplyFlow`.
+    pub fn reserve_udp_reply_flow(
+        &mut self,
+        base: Option<&crate::shared_network::FlowHandle>,
+        destination: std::net::SocketAddr,
+        source_mac: &[u8],
+    ) -> Result<(std::net::IpAddr, crate::shared_network::FlowHandle), TcError> {
+        crate::shared_flow::udp_reply_original_key(base, destination).map_err(flow_error)?;
+        let control = *self.state.control();
+        let Some(runtime) = self.runtime.as_mut() else {
+            return Err(TcError::closed().with_errno(Some(libc::EBADF)));
+        };
+        let now_ns = crate::assignment_store::monotonic_now_ns();
+        crate::shared_flow::reserve_udp_reply_flow(
+            runtime.flow_maps(),
+            &mut self.book,
+            &control,
+            &mut self.reply_token_sequence,
+            now_ns,
+            base,
+            destination,
+            source_mac,
+        )
+        .map_err(flow_error)
+    }
+
     /// BO7: shared_network_flow_release.go:134-150 `ReleaseFlow`.
     pub fn release_flow(&mut self, flow: &crate::shared_network::FlowHandle) {
         if self.is_closed() {
@@ -296,6 +323,15 @@ pub trait SharedFlowBackend: Send + Sync {
         token_destination: std::net::SocketAddr,
     ) -> Result<(std::net::SocketAddr, Vec<u8>, crate::shared_network::FlowHandle), TcError>;
     fn release_flow(&self, flow: &crate::shared_network::FlowHandle);
+    /// BO10: `ReserveUDPReplyFlow(base, destination, sourceMAC)`; a nil backend is EBADF.
+    fn reserve_udp_reply_flow(
+        &self,
+        _base: Option<&crate::shared_network::FlowHandle>,
+        _destination: std::net::SocketAddr,
+        _source_mac: &[u8],
+    ) -> Result<(std::net::IpAddr, crate::shared_network::FlowHandle), TcError> {
+        Err(TcError::closed().with_errno(Some(libc::EBADF)))
+    }
     /// JB3: `FlowWake` (shared_network_flow_release.go:241-246); `None` for a nil backend.
     fn flow_wake(&self) -> Option<std::sync::Arc<FlowWake>> {
         None
@@ -360,6 +396,14 @@ where
     }
     fn release_flow(&self, flow: &crate::shared_network::FlowHandle) {
         self.lock().unwrap_or_else(|e| e.into_inner()).release_flow(flow)
+    }
+    fn reserve_udp_reply_flow(
+        &self,
+        base: Option<&crate::shared_network::FlowHandle>,
+        destination: std::net::SocketAddr,
+        source_mac: &[u8],
+    ) -> Result<(std::net::IpAddr, crate::shared_network::FlowHandle), TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).reserve_udp_reply_flow(base, destination, source_mac)
     }
     fn flow_wake(&self) -> Option<std::sync::Arc<FlowWake>> {
         Some(self.lock().unwrap_or_else(|e| e.into_inner()).wake.clone())

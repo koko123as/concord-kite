@@ -409,6 +409,8 @@ pub struct SharedRewriteBackend<R> {
     pub book: crate::shared_flow_release::FlowBook,
     /// `flowWake` (B6 BO7).
     pub wake: std::sync::Arc<crate::shared_backend_ops::FlowWake>,
+    /// `replyTokenSequence` (B6 BO10).
+    pub reply_token_sequence: u64,
     pub(crate) runtime: Option<R>,
 }
 
@@ -432,6 +434,7 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
             sweeps: Default::default(),
             book: crate::shared_backend_ops::new_flow_book(map_capacity.proxy, &wake),
             wake,
+            reply_token_sequence: 0,
             runtime: Some(runtime),
         }
     }
