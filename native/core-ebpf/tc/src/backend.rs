@@ -373,6 +373,13 @@ impl TcBackend {
         )
     }
 
+    /// HA6/HA8: what this backend last wrote to the host-address maps (`b.hostIPv4`,
+    /// `b.hostIPv6`; diagnostics, tests).
+    pub fn host_address_record(&self) -> (Vec<[u8; 4]>, Vec<[u8; 16]>) {
+        let g = self.lock();
+        (g.host_ipv4.clone(), g.host_ipv6.clone())
+    }
+
     /// W5: this backend's record of a scope's bypass tries (diagnostics, tests).
     pub fn destination_record(&self, which: DestinationScope) -> DualStackCidrPrefixes {
         let g = self.lock();
@@ -538,7 +545,15 @@ impl TcBackend {
             return Ok(());
         };
         let Inner {
-            control, control_maps, self_map_external, self_storage_external, local_bypass, shared_bypass, ..
+            control,
+            control_maps,
+            self_map_external,
+            self_storage_external,
+            local_bypass,
+            shared_bypass,
+            host_ipv4,
+            host_ipv6,
+            ..
         } = &mut *g;
         // 1466-1467: switch the data path off; the write's error is ignored
         let _ = control.update(control_maps.as_mut(), |c| c.enabled = 0);
@@ -551,6 +566,9 @@ impl TcBackend {
         // W9: 1475-1478
         *local_bypass = DualStackCidrPrefixes::default();
         *shared_bypass = DualStackCidrPrefixes::default();
+        // HA8: 1479-1480 `b.hostIPv4 = nil; b.hostIPv6 = nil`
+        host_ipv4.clear();
+        host_ipv6.clear();
         close_err.map_or(Ok(()), Err)
     }
 }

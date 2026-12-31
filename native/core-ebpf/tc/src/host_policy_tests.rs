@@ -336,3 +336,21 @@ fn ha7_failed_publish_restores_the_maps() {
     );
     assert!(b.requires_rebuild());
 }
+
+/// HA8: tc.go:1479-1480 — Close clears `b.hostIPv4` / `b.hostIPv6` (the maps themselves go with
+/// the object; only the record is the backend's).
+#[test]
+fn ha8_close_clears_the_host_address_record() {
+    let (h, w) = (FakeHost::default(), Writer::default());
+    let b = backend(&h, &w);
+    b.update_host_addresses(&[ip("10.0.0.1"), ip("2001:db8::1")]).unwrap();
+    assert_eq!(b.host_address_record(), (vec![A], vec![X]));
+    let writes = h.log().len();
+    b.close().unwrap();
+    assert_eq!(b.host_address_record(), (vec![], vec![]));
+    assert_eq!(h.log().len(), writes, "Close writes nothing to the host maps");
+    // a closed backend still refuses, the cleared record changes nothing there
+    assert_eq!(b.update_host_addresses(&[ip("10.0.0.1")]).unwrap_err().message, TcError::closed().message);
+    b.close().unwrap();
+    assert_eq!(b.host_address_record(), (vec![], vec![]));
+}
