@@ -1311,3 +1311,21 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   偏差（推断，罕见）：Go netlinkDump 自有实现（dump 中断时 `begin()` 清空重来），Rust 走 default_iface::execute，中断重试语义未核。
 - 未审（如实）：DK8 AddrList（netlink 版）、DK13/DK14 udev 监听、DK16 新 namespace（含 lo up 与错误 cause）。
 结论：**DK9、DK12 通过**；连同 §80/§81，700736f..a7353bc 只剩 DK8/DK13/DK14/DK16 未审，**仍暂不放行**（放行点保持 700736f）。
+
+## 83. ext-7 B2-K 第 4 部分：DK8 / DK13 / DK14 / DK16（读 a7353bc 树）— 一致；700736f..a7353bc 整体通过
+
+对照 sagernet/netlink b006b90 addr_linux.go:177-276（AddrList / parseAddr）；sing-ebpf 57b271b runtime/tc_udev.go:57-174、tc_namespace.go:22-43。读代码对照（确认）。
+- DK8 AddrList（确认）：RTM_GETADDR dump、resType RTM_NEWADDR；每条先 parse（属性解析失败即整个列表报错，Go `return res, err` 的部分结果调用方不用），再按 index、
+  family 过滤；IPNet：有 IFA_LOCAL 时，v4 且与 IFA_ADDRESS 相同取 IFA_ADDRESS+前缀，否则取 local 全掩码；无 local 取 IFA_ADDRESS+前缀；IFA_FLAGS 覆盖头部
+  flags（短于 4 字节按 Go 越界 panic 处理为失败，Q-J）。**偏差（确认，非阻塞）**：Go 的 dump 请求 ifaddrmsg 只填 family（index 为 0），Rust
+  `addr_dump_request` 还写入 index——非 strict 套接字下内核忽略，结果在用户侧同样过滤；建议与 Go 字节一致（index 置 0），或登记。
+- DK13（确认）：udev:145-174 头部长度/前缀/大端 magic/本机序 offset 与 length 边界、NUL 分隔 KEY=value、ACTION=add & SUBSYSTEM=net & INTERFACE 非空，逐项同。
+- DK14（确认）：tcUdevManagesNetworkNamespace = /run/udev/control 存在且本线程 net ns 与 PID 1 同 dev/ino（udev:86-95）；begin：NETLINK_KOBJECT_UEVENT
+  RAW|CLOEXEC|NONBLOCK、SO_RCVBUFFORCE 失败退 SO_RCVBUF、bind 组 2，任一失败为 None（同 Go 返回 nil）；wait：剩余时间 ms+1 的 poll，EINTR 重试，
+  其他 poll 错误结束；recv 的 EINTR/ENOBUFS 继续读，其余（含 EAGAIN）回到 poll；收齐或超时后 close（defer close）。Android 无 udevd，生产上恒为 None（推断）。
+- DK16（确认）：新线程内 unshare(CLONE_NEWNET) + 打开 /proc/thread-self/ns/net（= netns.New），lo `LinkByName` + `LinkSetUp`，任一错误 cause
+  `create TC socket-assignment network namespace`，失败时句柄随 OwnedFd 释放（Go `handle.Close()`）。错误内文为 Rust io 文本（同 §74③ / §80 偏差）。
+- 测试：3ea4609/a7353bc 新增 delivery_netlink_tests（DK6–DK12）、delivery_prod_tests（DK13–DK17），无删改既有断言（确认，增量对 delivery_tests 只补 `extra` 字段）；
+  tc lib 407 passed / 9 ignored（§80 复跑）。ext-7 内仍为 Rust errno 文本的断言共 9 处、无新增（确认，git grep）。
+结论：**700736f..a7353bc 通过，ext-7 可放行到 a7353bc**。非阻塞跟进交 b1b：§74 ①–③（LinkByName ACK/EXT_MASK、dump not-found、PathError 文本）、
+§80/§83 的 Rust io 文本（setns/unshare/sysctl）、AddrList dump 请求 index 置 0；与 b6b 同批时改写 9 处 errno 期望（§73/§76）。HookKernel 生产实现与 probe_peer（B2-H）待送审。
