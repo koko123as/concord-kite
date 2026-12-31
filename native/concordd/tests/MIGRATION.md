@@ -283,7 +283,7 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
 | sb inbound_policy_test.go::{TestBypassRuleSetRetryCountOnlyCountsSchedulerRetries, TestUpdateBypassRuleSetWakesTheSchedulerOnFailure} | config ruleset_retry.rs::test_*（TestBypassRuleSetExpectedVersionTracksTheLatestAttemptEvenOnFailure 早已在 ruleset.rs） |
 
 ### 未移植（随所属骨架）
-- sb maintenance_test.go 其余三条：已核对，见下文「core-ebpf：maintenance_test.go 未移植的一条」节（两条已在 tc::janitor 移植，TestTCSweepReportsIndependentMapValidity 仍未移植，随 d.8）。
+- sb maintenance_test.go 其余三条：已核对，见下文「core-ebpf：maintenance_test.go 未移植的一条」节（两条已在 tc::janitor 移植；TestTCSweepReportsIndependentMapValidity 已随 d.8 移植到 tc::sweep_diagnostics，fix/r16-d8-maintenance）。
 - sb udp_nat_test.go / udp_nat_activity_test.go / udp_state_test.go / udp_reply_socket_pool_test.go：依赖 UDP NAT 服务本体（ext），未移植。
 
 后续（并入时核对，2026-12-30）：
@@ -293,7 +293,7 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
   |---|---|
   | maintenance_test.go:31-62 TestTCReturnReleaseSchedulesEarlierThanNormalCooldown | tc janitor.rs::return_release_schedules_earlier_than_normal_cooldown（另有 released_routes_are_not_swept_before_their_release_interval 走 `maintain` 的同一路径） |
   | maintenance_test.go:71-85 TestReleasedReturnRoutesAreReclaimedInTime | tc janitor.rs::released_return_routes_are_reclaimed_in_time |
-  | maintenance_test.go:87-116 TestTCSweepReportsIndependentMapValidity | 未移植，原因与时机见下文「core-ebpf：maintenance_test.go 未移植的一条」节（随 d.8） |
+  | maintenance_test.go:87-116 TestTCSweepReportsIndependentMapValidity | tc sweep_diagnostics.rs::tc_sweep_reports_independent_map_validity（d.8，见下文「core-ebpf：maintenance_test.go 未移植的一条」节） |
   `release_interval`、`released_routes_pull_the_next_round_in`、`partial_sweep_continues_and_failure_backs_off` 是本仓库自加用例，不对应上游测试名。
   逐条核对（第六轮 verify-4，对 ck-goref-np 铉住版原文；行号为函数首行到右括号，第五轮记的 31-61 / 71-86 / 87-115 已更正，确认）：
   - 31-62：两段自定义 schedule（30 s 冷却 + 1 s continuation/pressure；第二段只有 Watchdog/Cooldown）、`Finish(now, true, false, nil)` 后
@@ -301,7 +301,7 @@ NetProxy 的 `geoip/cn` 来自 `.github/resources.json`：`https://raw.githubuse
     Rust 直接调 `job.schedule`，`releaseDue <= 0` 不调度的守卫（tc_maintenance.go:51-54）在 `maintain` 里（janitor.rs `release_due > ZERO`）。
   - 71-85：`tcAssignmentMaintenanceSchedule().Cooldown <= 2s`、`(1, 32768)`→1 s、`(8192, 32768)`→250 ms、`(1, 0)`→1 s——4 个断言逐条相同。
   - 87-116：断言 `recordTCAssignmentSweep` 的 6 组原子量（两张表的 UsageKnown 分开、失败扫描保留上次 return 计数与峰值、FailureMap、
-    峰值不随低占用下降），仍未移植（随 d.8）。
+    峰值不随低占用下降），已移植（d.8）：同样三次 record、同样 6 项断言，经 `TcSweepDiagnostics::fill` 读出（M4e–M4i）。
   config maintenance.rs 里另外 5 条（sing-box 13-29、64-69；sing-ebpf runtime 13-56、58-74、76-89）注释补上行号。
 
 ## ebpfdiag 改用 core-ebpf-config::diagnostic（docs/migration-merge）
@@ -399,6 +399,10 @@ NetProxy 只刷新规则集（sing-box 远程规则集，本模块即 kite-cn）
   原因：TC 诊断计数属于 d.8（未做）——`JanitorEvent::Swept` 在 ext 里被丢弃，Rust 没有对应的诊断状态可断言；
   且 `TcFlowSweeper::sweep_flows` 出错时只返回错误，带不回 Go 会先记录的部分结果（tc_assignment.go:533-567，
   见 docs/port-review-policy-update.md 第三节）。d.8 接通诊断时一并移植此测试。
+  后续（fix/r16-d8-maintenance）：两条原因均已消除——M4 加了 `tc::sweep_diagnostics::TcSweepDiagnostics`（tc_maintenance.go:191-228，
+  ext tc_maintenance.rs 把 `JanitorEvent::Swept` 交给它），`sweep_flows` 改为返回 `(TcFlowSweep, Result)`，janitor 在报错前先发
+  `Swept`（tc_maintenance.go:139-144）。此测试已移植为 sweep_diagnostics.rs::tc_sweep_reports_independent_map_validity，
+  对 reF1nd/sing-box e04d310 maintenance_test.go:87-116 逐行注号（M4e–M4i），**已移植**。
 - 同文件其余 4 条已覆盖：Hysteresis、PartialUsage（config::maintenance）；ReleasedReturnRoutesAreReclaimedInTime、
   ReturnReleaseSchedulesEarlierThanNormalCooldown（tc::janitor，含 ≤2 s 冷却断言、下界与 30 s 自定义冷却场景）。
 
