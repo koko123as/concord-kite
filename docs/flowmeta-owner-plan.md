@@ -1,10 +1,10 @@
-# FlowMeta: process owner by socket cookie, source MAC (round 19, plan only)
+# FlowMeta: process owner by socket cookie (round 19; source MAC deferred)
 
 Status: behaviour list and design; F2–F5 (and F5's by-pid path) are implemented and tested in
 `native/core-ebpf/selfbypass/src/process_info_cache.rs` (P1–P10, generic over the owner record,
-not wired yet). The core patch (step 1) and the ext wiring (step 2) are **not implemented**: the
-ext crate and concord core only build in the prepared core source (`cargo xtask build-core
---prepare`), which round 19 c1 did not set up locally. Every line below is checked against sing-box
+not wired yet) and the core patch 0006 (design 1, F9) is in `native/core-patches`; the ext wiring
+(design 3) is **not implemented** yet: the ext crate and concord core only build in the prepared
+core source (`cargo xtask build-core --prepare`), so both are verified by the CI core job. Every line below is checked against sing-box
 e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 
 ## What exists already (confirmed)
@@ -35,28 +35,44 @@ e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 | F9 | a pre-set `ProcessInfo` stops the router's own tuple lookup | route/process_cache.go:47 |
 | F10 | source MAC is matched by `source_mac_address` rules | route/rule/rule_default.go:288-289, rule_item_source_mac_address.go:17 |
 
-## Design (decision proposed for review, per NetProxy-first rule: NetProxy does not route by
-process cookie, so the reference is sing-box; inferred)
+## Design (settled by review/round7 §168, 2026-12-31; NetProxy does not route by process cookie, so the reference is sing-box)
 
-1. Core patch (new `0006-flow-owner.patch`, smallest surface): add to concord
-   `InboundInfo` (8 literal constructions, vs 33 non-test `FlowMeta {` literals) two fields
-   `owner: Option<Arc<ProcessInfo>>` and `source_mac: Option<[u8; 6]>`, both `None` in
-   `InboundInfo::new`. `tunnel/src/route.rs::lookup_process` takes `flow.meta.inbound.owner`
-   when set and skips `owner_cache` / `find_owner` (F9). Keep 0005's Cargo.lock section untouched
-   (no new dependency).
-2. ext: `tcp_flow_meta` fills `inbound.owner` from a new `ProcessInfoCache` (port of
-   process_info_cache.go, F5) over `SharedTracker::lookup_owner` (F1–F4), and `inbound.source_mac`
-   from `TcRouteMeta::source_mac` (F6). UDP (F7–F8) follows once the B1d UDP path (b1b-a,
-   `ext/src/tc_udp.rs`) is merged — do not touch it before.
-3. F10 has no concord consumer: source MAC is carried for the connections view only; a
-   source-MAC rule item is out of scope (registered, not ported).
-4. `ProcessInfo { uid, name, path }` from the owner: uid = owner.UserID, path from
-   `/proc/<pid>/exe` (F5; Android package name via uid is the PackageManager part of
-   `FindProcessInfoByPID`, inferred to map to concord's existing Android uid→package lookup in
-   crates/platform/src/owner/linux.rs — to be checked).
+1. Core patch `native/core-patches/0006-inbound-owner.patch` (**done**, round 19 c2): concord
+   `InboundInfo` gets one field `owner: Option<Arc<ProcessInfo>>`, `None` in `InboundInfo::new`.
+   There are 3 `InboundInfo` literals (crates/common/src/meta.rs:147 `new`,
+   crates/common/src/serve.rs:70, crates/inbound/src/ctx.rs:237; confirmed against 7305c41), not 8.
+   The landing point is `FlowState::new` (crates/tunnel/src/flow.rs:134-141), following concord's
+   own precedent there for `InboundKind::Inner`: `process = owner.or_else(<the Inner core owner>)`,
+   `process_looked_up = inner || owner.is_some()`. `tunnel/src/route.rs` is **not** patched:
+   `lookup_process` already returns at once on `process_looked_up` (route.rs:254), and
+   `FindProcessMode::Off` (route.rs:313) only sets the flag, so the preset owner is kept there too
+   — the same as sing-box keeping a pre-set `metadata.ProcessInfo` (route/process_cache.go:47, F9).
+   None of the four files is in 0001–0005; no new dependency, so 0005's Cargo.lock section is
+   unchanged. F9 tests: `crates/tunnel/src/flow.rs` tests (`f9_*`, three), run by the core job.
+2. `source_mac` is **not** added for now (decision, §168.4): concord rules have no source-MAC item
+   (F10 not ported) and the connections view does not show one, so the field would have no
+   consumer. Registered as a gap; when a consumer appears, add it to 0006 (same files).
+3. ext (next step, F1): `tcp_flow_meta` fills `inbound.owner` through
+   `selfbypass::process_info_cache` (F5, done P1–P10) over `SharedTracker::lookup_owner` (F1–F4).
+   `load_or_resolve` blocks (Mutex + Condvar + readlink), so it runs in `spawn_blocking` or an
+   already blocking context. The `android` flag of `find_process_info_by_pid` is a run-time
+   argument (Go's `C.IsAndroid` is compile-time): pass `true` on the phone, with a unit test.
+   UDP (F7–F8) follows once the B1d UDP path (`ext/src/tc_udp.rs`) is merged.
+4. Owner → `ProcessInfo` (decision; reference concord crates/platform/src/owner/linux.rs:141-155
+   and sing-box searcher_linux.go:131-155): `uid = Some(owner.user_id)`; `path` = the filtered
+   `/proc/<pid>/exe` (empty when filtered or unreadable); `name` = the basename of `path` (the
+   same rule as concord's own lookup, linux.rs:147-150). concord has **no** Android uid→package
+   lookup (linux.rs gives only uid, exe path and its basename); sing-box fills the package name
+   through its package manager (`completeProcessInfo`), which this build lacks: registered as
+   not ported. Known difference (inferred, not a regression): an Android app flow gets empty
+   name/path from the eBPF owner (upstream filters `app_process` too, then names the package),
+   while concord's own lookup would say `app_process64`; neither matches a PROCESS-NAME rule on
+   the app's package.
+5. F10 (source-MAC rule item) is out of scope (registered, not ported).
 
 ## Tests to add when implemented
 
-F1–F5 in a new `ext/src/process_owner.rs` with a fake tracker; F6 is C6; F7–F8 in the UDP client
-state tests after B1d; F9 as a core-patch unit test in crates/tunnel (route.rs) run by the core
+F1–F4 and the owner→`ProcessInfo` mapping in a new `ext/src/process_owner.rs` with a fake
+tracker; F5 is P1–P10; F6 is C6 (carried only once a consumer exists); F7–F8 in the UDP client
+state tests after B1d; F9 is the `f9_*` tests of 0006 (crates/tunnel/src/flow.rs), run by the core
 job.
