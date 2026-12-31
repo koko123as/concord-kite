@@ -162,8 +162,13 @@ impl Def {
         self.virtuals.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
-    /// Validate one value the panel sends (the messages are the ones the shell API used).
+    /// Validate one value the panel sends (the messages are the ones the shell API used; a key that
+    /// stands for a NetProxy inbound field takes NetProxy's text instead, see `netproxy_text`).
     pub fn validate(&self, key: &Key, v: &str) -> Result<(), String> {
+        self.validate_kite(key, v).map_err(|e| netproxy_text(&key.name, v).map_or(e, str::to_string))
+    }
+
+    fn validate_kite(&self, key: &Key, v: &str) -> Result<(), String> {
         let k = &key.name;
         let only = |allowed: &dyn Fn(char) -> bool| v.chars().all(allowed);
         match &key.kind {
@@ -267,6 +272,45 @@ impl Def {
             Kind::Other => Ok(()),
         }
     }
+}
+
+/// NetProxy's text for a refused value of a key that stands for one of its inbound fields
+/// (dfa0788 src/netproxyd/internal/inbound/); the accepted values stay the kite key's own. None:
+/// the kite text stays (a kite-only key, or a value NetProxy words otherwise).
+fn netproxy_text(key: &str, v: &str) -> Option<&'static str> {
+    Some(match key {
+        // config.go:156-158 (inbound.root_policy_invalid)
+        "ROOT_POLICY" => "Root 进程策略只能是 default、include 或 exclude",
+        // ebpf.go:18-20 (ebpf.udp_timeout_invalid): a non-zero value below 5 s; a value past the
+        // schema's 32-bit bound or not a number keeps the kite text
+        "EBPF_UDP_TIMEOUT" => {
+            let short = !v.is_empty()
+                && v.len() <= 20
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && v.parse::<u64>().is_ok_and(|n| n != 0 && n < 5);
+            if !short {
+                return None;
+            }
+            "UDP 会话超时不能小于 5 秒"
+        }
+        // ebpf.go:21-23 (ebpf.fakeip_icmp_invalid)
+        "EBPF_FAKEIP_ICMP" => "FakeIP ICMP 模式只能是 off 或 reply",
+        // ebpf.go:26-28 (ebpf.local_data_plane_invalid)
+        "EBPF_LOCAL_DATA_PLANE" => "本机数据平面只能是 socket_assign 或 cgroup",
+        // ebpf.go:44-46 (ebpf.shared_data_plane_invalid)
+        "EBPF_SHARED_DATA_PLANE" => "共享网络数据平面只能是 packet_rewrite 或 socket_assign",
+        // ebpf.go:88-93 validateEBPFDNS (ebpf.dns_mode_invalid), called at :32 and :55
+        "EBPF_LOCAL_DNS_MODE" | "EBPF_SHARED_DNS_MODE" => "eBPF DNS 模式只能是 hijack、respect_policy 或 off",
+        // ebpf.go:73-76 validateBypassPorts (ebpf.port_invalid), called at :38 and :58
+        "EBPF_LOCAL_BYPASS_PORT" | "EBPF_SHARED_BYPASS_PORT" => "绕过端口必须是 1 到 65535 之间的整数",
+        // ebpf.go:77-84 (ebpf.port_range_invalid)
+        "EBPF_LOCAL_BYPASS_PORT_RANGE" | "EBPF_SHARED_BYPASS_PORT_RANGE" => {
+            "绕过端口范围必须是 1 到 65535 之间的 start:end"
+        }
+        // ebpf.go:61-68 (ebpf.mac_invalid)
+        "EBPF_SHARED_INCLUDE_MAC_ADDRESS" | "EBPF_SHARED_EXCLUDE_MAC_ADDRESS" => "MAC 筛选必须是 EUI-48 地址",
+        _ => return None,
+    })
 }
 
 /// 1-65535 in decimal (sing-box parsePortRanges: base 10, 0 refused)
@@ -1172,7 +1216,8 @@ mod tests {
         for bad in ["aa:bb:cc:dd:ee", "aa:bb:cc:dd:ee:ff:00:11", "zz:bb:cc:dd:ee:ff"] {
             assert!(v("EBPF_SHARED_EXCLUDE_MAC_ADDRESS", bad).is_err(), "{bad}");
         }
-        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), "EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间");
+        // NetProxy inbound/ebpf.go:18-20 words a non-zero udp_timeout below 5 s
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), "UDP 会话超时不能小于 5 秒");
         assert!(v("EBPF_UDP_TIMEOUT", "300").is_ok());
     }
 
@@ -1253,7 +1298,8 @@ mod tests {
         assert!(v("EBPF_UDP_TIMEOUT", "4294967295").is_ok(), "the maximum itself");
         assert_eq!(v("EBPF_UDP_TIMEOUT", "4294967296").unwrap_err(), range);
         assert_eq!(v("EBPF_UDP_TIMEOUT", "99999999999999999999999").unwrap_err(), range, "past u64");
-        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), range);
+        // a non-zero value below 5 s takes NetProxy's text (inbound/ebpf.go:18-20)
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), "UDP 会话超时不能小于 5 秒");
         assert!(v("EBPF_TC_PRIORITY", "65535").is_ok() && v("EBPF_TC_PRIORITY", "65536").is_err());
     }
 
@@ -1267,8 +1313,10 @@ mod tests {
         let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
         let range = "EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间";
         assert!(v("EBPF_UDP_TIMEOUT", "0").is_ok());
-        assert_eq!(v("EBPF_UDP_TIMEOUT", "1").unwrap_err(), range);
-        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), range);
+        // 1 to 4: NetProxy's text (inbound/ebpf.go:18-20); past the 32-bit bound: the kite range
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "1").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "4294967296").unwrap_err(), range);
         assert!(v("EBPF_UDP_TIMEOUT", "5").is_ok());
         assert_eq!(v("EBPF_TC_PRIORITY", "0").unwrap_err(), "EBPF_TC_PRIORITY 要在 1 到 65535 之间");
         assert!(v("EBPF_UDP_TIMEOUT", "00").is_ok(), "00 is the number 0");
@@ -1666,8 +1714,59 @@ mod tests {
         }
         assert_eq!(
             d.validate(d.key("EBPF_SHARED_DNS_MODE").unwrap(), "1").unwrap_err(),
-            "EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off"
+            "eBPF DNS 模式只能是 hijack、respect_policy 或 off"
         );
+    }
+
+    /// A refused value of a key that stands for a NetProxy inbound field takes NetProxy's text
+    /// (dfa0788 src/netproxyd/internal/inbound/); what is accepted does not change.
+    #[test]
+    fn netproxy_field_texts() {
+        let d = Def::get();
+        let v = |k: &str, x: &str| d.validate(d.key(k).unwrap(), x);
+        // config.go:156-158
+        assert_eq!(v("ROOT_POLICY", "all").unwrap_err(), "Root 进程策略只能是 default、include 或 exclude");
+        assert!(v("ROOT_POLICY", "exclude").is_ok());
+        // ebpf.go:18-20: a non-zero value below 5 s; 0, 5 and up taken
+        for bad in ["1", "4", "04"] {
+            assert_eq!(v("EBPF_UDP_TIMEOUT", bad).unwrap_err(), "UDP 会话超时不能小于 5 秒", "{bad}");
+        }
+        // not NetProxy's case: the kite text stays
+        assert_eq!(v("EBPF_UDP_TIMEOUT", "x").unwrap_err(), "EBPF_UDP_TIMEOUT 只能是数字");
+        // ebpf.go:21-23
+        assert_eq!(v("EBPF_FAKEIP_ICMP", "drop").unwrap_err(), "FakeIP ICMP 模式只能是 off 或 reply");
+        assert!(v("EBPF_FAKEIP_ICMP", "reply").is_ok());
+        // ebpf.go:26-28
+        assert_eq!(v("EBPF_LOCAL_DATA_PLANE", "tc").unwrap_err(), "本机数据平面只能是 socket_assign 或 cgroup");
+        // ebpf.go:44-46: packet_rewrite is shared only
+        assert_eq!(
+            v("EBPF_LOCAL_DATA_PLANE", "packet_rewrite").unwrap_err(),
+            "本机数据平面只能是 socket_assign 或 cgroup"
+        );
+        assert_eq!(
+            v("EBPF_SHARED_DATA_PLANE", "cgroup").unwrap_err(),
+            "共享网络数据平面只能是 packet_rewrite 或 socket_assign"
+        );
+        // ebpf.go:88-93 for both paths (:32, :55)
+        for k in ["EBPF_LOCAL_DNS_MODE", "EBPF_SHARED_DNS_MODE"] {
+            assert_eq!(v(k, "on").unwrap_err(), "eBPF DNS 模式只能是 hijack、respect_policy 或 off", "{k}");
+        }
+        // ebpf.go:73-76 (:38, :58)
+        for k in ["EBPF_LOCAL_BYPASS_PORT", "EBPF_SHARED_BYPASS_PORT"] {
+            assert_eq!(v(k, "53 0").unwrap_err(), "绕过端口必须是 1 到 65535 之间的整数", "{k}");
+        }
+        // ebpf.go:77-84
+        for k in ["EBPF_LOCAL_BYPASS_PORT_RANGE", "EBPF_SHARED_BYPASS_PORT_RANGE"] {
+            for bad in ["2000:1000", "0:10", "10", "1:65536"] {
+                assert_eq!(v(k, bad).unwrap_err(), "绕过端口范围必须是 1 到 65535 之间的 start:end", "{k} {bad}");
+            }
+        }
+        // ebpf.go:61-68
+        for k in ["EBPF_SHARED_INCLUDE_MAC_ADDRESS", "EBPF_SHARED_EXCLUDE_MAC_ADDRESS"] {
+            assert_eq!(v(k, "aa:bb:cc:dd:ee:ff:00:11").unwrap_err(), "MAC 筛选必须是 EUI-48 地址", "{k}");
+        }
+        // a kite-only key keeps the kite text
+        assert_eq!(v("APP_MODE", "whitelist").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
     }
 
     /// a new install (`concordd settings ini`) is NetProxy's src/defaults/inbound/android.json

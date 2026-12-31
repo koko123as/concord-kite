@@ -521,3 +521,16 @@ kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 �
 | `selfbypass/src/memory.rs` MemoryKernel 无 sk_storage 时的 `"map create: invalid argument (sk_storage requires BTF)"`（假内核文本，无断言） | 改为 `"creating map: map create: invalid argument"` | N-P4：cilium map.go:646-651 BTF 重试后 EINVAL、:665-733 对 SkStorage 规格无提示 |
 | `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"bpf_sk_assign for program type SchedCLS: not supported"` | 同名用例，期望改为 `"FnSkAssign for program type SchedCLS not supported"` | N-P3：cilium internal/feature.go:37-42 UnsupportedFeatureError（helper 测试无版本，features/prog.go:214-221 名为 `Fn… for program type …`）；映射/程序类型不支持改为 `"<Type> not supported (requires >= vX.Y)"`（features/map.go:98-139、prog.go:51-171，internal/version.go:39-44），新增 `unsupported_types_name_their_minimum_version` |
 | `probe/src/bpf.rs` `helper_probe_checks_the_program_type_first` 的 `"program type SkLookup: not supported"`、`"detect support for SkLookup: load program: operation not permitted"` | 同名用例，期望改为 `"FnSkAssign for program type SkLookup not supported"`、`"detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted"` | N-P3：helper 的 FeatureTest 再包一层（internal/feature.go:138-155；类型的 UnsupportedFeatureError `Is` ErrNotSupported，:45-47） |
+
+## concordd：eBPF 入站设置的拒绝文本按 NetProxy（fix/netproxy-r14-validate）
+
+决定：按 NetProxy dfa0788 src/netproxyd/internal/inbound/ 的 validateOuter / validateEBPF 原文。代表 NetProxy 入站字段的键
+（ROOT_POLICY、EBPF_UDP_TIMEOUT 1–4、EBPF_FAKEIP_ICMP、EBPF_*_DATA_PLANE、EBPF_*_DNS_MODE、EBPF_*_BYPASS_PORT(_RANGE)、
+EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变，kite 独有的键与 NetProxy 另有说法的值（非数字、超出 32 位）保留 kite 文本。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `src/settings.rs` `int_range_checks_the_whole_value` 的 `EBPF_UDP_TIMEOUT=4` → `EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间` | 同名用例，期望改为 `UDP 会话超时不能小于 5 秒` | inbound/ebpf.go:18-20；上限/超 u64 两条仍断言 kite 区间文本 |
+| `src/settings.rs` `udp_timeout_zero_is_the_default` 的 1、4 → kite 区间文本 | 同名用例，期望改为 NetProxy 文本，另加 4294967296 → kite 区间文本 | 同上 |
+| `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
+| `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
