@@ -275,6 +275,38 @@ pub fn probe_kernel(o: &KernelProbeOptions) -> Result<ProbeReport, String> {
     Ok(out)
 }
 
+/// redirect_route.go:39-47 `setupLocalRoutes`: the IPv4 prefix, and the IPv6 one when the cgroup
+/// path or the shared rewrite uses IPv6 (ipv6.go:5-15).
+pub fn local_route_prefixes(
+    cfg: &StartConfig,
+    redirect: &core_ebpf_config::redirect::RedirectPrefixes,
+) -> Vec<core_ebpf_config::prefix::Prefix> {
+    let mut out = vec![redirect.v4];
+    if let Some(v6) = redirect.v6 {
+        if (cfg.local_cgroup() && cfg.local_ipv6) || (cfg.shared_rewrite() && cfg.shared_ipv6) {
+            out.push(v6);
+        }
+    }
+    out
+}
+
+/// The redirect routes as a closeable dependency (lifecycle_close.go:58, redirect_route.go:55-64
+/// `removeLocalRoutes`): kept for the next close while routes or user slots are still held.
+pub struct LocalRoutesResource(pub core_ebpf_tc::redirect_route::LocalRouteSet<core_ebpf_tc::redirect_route::ProdRedirectRouteSys>);
+
+impl Resource for LocalRoutesResource {
+    fn name(&self) -> &str {
+        "eBPF redirect routes"
+    }
+    fn close(&mut self) -> Result<(), String> {
+        let err = self.0.close().err();
+        if self.0.is_closed() {
+            return err.map_or(Ok(()), Err);
+        }
+        Err(err.unwrap_or_else(|| "eBPF redirect routes remained installed after close".into()))
+    }
+}
+
 /// The process tracker as a closeable dependency (lifecycle_close.go::closeProcessTrackerOwner).
 pub struct TrackerResource(pub ProcessTracker);
 
@@ -791,10 +823,20 @@ impl StartExecutor for EbpfExecutor<'_> {
             StartCgroupRecoveryScheduler | StartCgroupUdpReleaseReader if !cfg.enable_udp => Ok(()),
             StartCgroupRecoveryScheduler
             | StartCgroupUdpReleaseReader
-            | SetupLocalRoutes
             | StartSharedRewriteDataPlane
             | StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
+            // redirect_route.go:39-53 (lifecycle_start.go:113-117; the stage's cause wraps it)
+            SetupLocalRoutes => {
+                let redirect = self.state.redirect.ok_or("eBPF redirect prefixes are not selected")?;
+                let prefixes = local_route_prefixes(cfg, &redirect);
+                let set = core_ebpf_tc::redirect_route::LocalRouteSet::new(
+                    &prefixes,
+                    core_ebpf_tc::redirect_route::ProdRedirectRouteSys,
+                )?;
+                resources.dependencies.push(Box::new(LocalRoutesResource(set)));
+                Ok(())
+            }
         }
     }
 
