@@ -2285,3 +2285,33 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 52961697277（PR @715b860 批 25）：privileged-tc 19/19（s2_s3/s4、p2_p4 ok）；ext、concordd、panel、core-ebpf success；core in_progress。
 - 52960142245（wire@d572048）：除 build in_progress 外全绿（不属前提）。
 - 推送判断（推断，交 integrate）：四个 run 的剩余项都是 core（及 batch27 的 core-ebpf），无失败；按 I2 交接，等其完成后可一次推 204680f。
+
+## 127. 大移植独立审：wip/feat/b1b-l11 @0d406c0（L11/b.4 TC 监听 TCP accept 循环）→ 有条件通过（review-r16）
+
+对象：单提交 0d406c0（基于 wire@d572048），改 `tc/src/tc_listeners.rs`（+346）、`tc_listeners_tests.rs`（+274）、docs/next-gaps/06 L11 行。零 Go 空（确认）。`git merge-tree` 对 wire 头 261e21c 无冲突（确认）；对 batch27 直接合有冲突（预期，须在 wire 之后经 wire 线合）。
+
+逐项对照上游（sing-box e04d310、Go 1.24.4 源码，确认）：
+
+| # | 上游 | 结论 |
+|---|---|---|
+| L11a | listener.go:104-111 `ListenTCP` 后 `go loopTCPIn`；listener_tcp.go:128 `go handleTCPConnection` | 一致（`spawn_accept_loop`、`accept_loop` 的 handle 回调）。生产侧尚无调用者（ext 未接，06 行已写「部分」） |
+| L11b | listener_tcp.go:109-111；sing exceptions/error.go:54-67 closedErrors（EOF/ErrClosed/EPIPE/ECONNRESET/ENOTCONN…） | 一致；accept 只可能产出 errno 或 ErrClosed，其余项不可达 |
+| L11c | listener_tcp.go:113-121；net.go OpError.Temporary（accept 时 ECONNRESET/ECONNABORTED）+ Errno.Temporary（EINTR/EMFILE/ENFILE/Timeout=EAGAIN/ETIMEDOUT） | 一致；退避 5ms→×2→≤1s、日志 `<err>, retrying in <d>`、`go_delay_text` 对 5ms…640ms/1s 与 Duration.String 一致 |
+| L11d | listener_tcp.go:127 | 一致 |
+| L11e | listener_tcp.go:123-125 | 行为一致（见非阻塞②） |
+| L11f | net/tcpsock.go:376-383 `OpError{Op:"accept", Net: l.fd.net, Addr: l.fd.laddr}` | **不一致（必改①）**：TC 监听 IPv4 地址是 `netip.IPv4Unspecified()`（protocol/ebpf/listener.go:42），listener_tcp.go:75 用 `M.NetworkFromNetAddr("tcp", addr)` → sing metadata/network.go:5-9 对 IPv4Unspecified 返回 `"tcp4"`，所以 `fd.net="tcp4"`，上游文本是 `accept tcp4 0.0.0.0:<p>: accept4: …`；IPv6（`::`）才是 `accept tcp [::]:<p>: …`。现实现与 l11b/l11c/l11e/l11f 断言都写成 `accept tcp 0.0.0.0:…` |
+| L11g | internal/poll/fd_unix.go Accept：EINTR、ECONNABORTED 重试，EAGAIN 等 poller | 一致（阻塞 accept4 下 EAGAIN 不会出现；ProdListener 用阻塞 socket，`SOCK_CLOEXEC` 无 NONBLOCK，确认无忙等） |
+| L11h | tcpsock_posix.go:158-164 newTCPConn：setNoDelay(true)；KeepAliveConfig{Enable, Idle 5m, Interval 75s, Count 0→默认 9}（listener_tcp.go:42-61，constant/timeout.go:6-7） | 一致，顺序 NODELAY→KEEPALIVE→IDLE→INTVL→CNT 同 SetKeepAliveConfig；TC 监听 ListenOptions 未设 DisableTCPKeepAlive（protocol/ebpf/listener.go:56-62），走默认分支，正确 |
+| L11i | listener_tcp.go:132-142 `SocksaddrFromNet(...).Unwrap()` | 一致（getpeername 来自 accept4 输出、getsockname 取本地；4in6 解包） |
+| L11j | listener.go:146-168 先 `shutdown.Store(true)` 再关 | 一致；`shutdown(SHUT_RDWR)` 唤醒阻塞 accept4（Linux inet_shutdown 对 LISTEN 态走 disconnect，阻塞方得 EINVAL）、shutdown 后读作 ErrClosed，口径合理（推断，CI l11j 用例证实前） |
+| L11k | tc_listener.go:19-26 | 一致 |
+
+必改：
+1. **L11f 网络名**：`AcceptFailure::new` 需按监听族给出 `tcp4`（IPv4 监听）/`tcp`（IPv6 监听）。建议 `TcpAcceptor` 带 `net: &'static str`（由 `local.is_ipv4()` 决定；`ProdListener::acceptor` 与 `TcpAcceptor::new` 同口径），改 l11b/l11c/l11e/l11f 断言为 `accept tcp4 0.0.0.0:1: …`，l11f 保留 `[::]` 的 `accept tcp` 例；L11f 行注上 sing metadata/network.go:5-9、sing-box listener_tcp.go:75、protocol/ebpf/listener.go:42。改动小，可随 W8 小件成批复核。
+
+非阻塞（推断）：
+1. 生产接线未做（ext 启动循环 + newTCConnection、UDP loopUDPIn/NewOOBPacketBatch），06 已如实标「部分」；N3 前生产 PrepareTC 必失败，故不会出现「有监听无人接」。
+2. L11e 致命错误后上游 `tcpListener.Close()` 真正关 fd，之后 `Listener.Close` 再关会返回 `close tcp4 …: use of closed network connection` 并经 closeWithCleanup 合并进错误；本实现 `close()` 只 shutdown 唤醒、不置 shutdown、fd 由 Arc 持有到 ProdListener 关闭，后续关闭不报错。可观测差异仅为关闭时多/少一条错误，建议登记 MIGRATION.md 或在 06 L11 行注明。
+3. `l11j_prod_listener_close_ends_its_accept_loop` 为 #[ignore]+KITE_EBPF_PRIV，privileged-tc 作业的 `core-ebpf-tc --lib -- --ignored` 会跑到它（release.yml:340，确认）；需在 run 52963312374 privileged-tc 日志见其 ok。
+
+可合前提：必改①落实 + run（52963312374 或修正后新 run）全绿，privileged-tc 见 l11j_prod_listener_close_ends_its_accept_loop ok、core-ebpf 见 l11a–l11k ok。合入顺序：wire（§124）之后。run 52963312374 @0d406c0 截至审查时仅 panel 绿，其余 in_progress（确认）。
