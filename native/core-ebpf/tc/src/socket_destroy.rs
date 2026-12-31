@@ -16,6 +16,7 @@
 //! | SD6 | a read deadline (the verification's 2 s) ends a waiting `Read` with `i/o timeout` | :88-90, :121-123 |
 //! | SD7 | `newUDPDestroyReader`: a non-blocking `NETLINK_SOCK_DIAG` socket, `SO_RCVBUF` 256 KiB, bound to the groups; each family's probe socket (127.0.0.1, with IPv6 also ::1) is opened, its cookie read and closed, and the reader must see that cookie before the deadline; any failure closes the reader | :58-126 |
 //! | SD8 | `OpenUDPDestroyReader` on the backend: closed is `errBackendClosed`; a UDP cleanup mode other than `lru_fallback` is EOPNOTSUPP; else a reader for the backend's IPv6 setting | :44-56 |
+//! | SD9 | the backend closed while the probe ran (Go's read lock, :48-49, keeps a close from landing inside `OpenUDPDestroyReader`): the open is answered as if the close came first, `errBackendClosed`, with a verified reader closed and a probe failure replaced; a backend still open keeps the reader or the probe's own error | :44-56 |
 //!
 //! Decisions (推断):
 //! - Go's `file.Close` wakes the poller; here `close` marks the reader closed and signals an
@@ -23,8 +24,9 @@
 //!   dropped (no descriptor reuse under a concurrent read).
 //! - `OpenUDPDestroyReader` holds the backend's read lock across the probe; this build reads the
 //!   cleanup mode and the IPv6 setting under the backend's lock and probes after releasing it, so
-//!   the backend's other users are not held for up to the 2 s deadline (a close in between leaves
-//!   a reader the scheduler closes on its own stop).
+//!   the backend's other users are not held for up to the 2 s deadline. After the probe the
+//!   backend is checked again (SD9), so a close in between orders before the open, as one of the
+//!   two orders Go's lock allows, and never leaves a reader of a closed backend.
 //! - The probe socket's open error reads `listen <network> <address>: bind: <errno>` (Go's
 //!   `net.OpError` text; std does not say whether socket(2) or bind(2) failed). Go also checks
 //!   the probe socket's `Close`; std's drop cannot fail visibly.
@@ -446,8 +448,25 @@ impl CgroupBackend<ProdCgroupRuntime> {
             destroy_reader_mode_check(rt.udp_cleanup_mode())?;
             Ok::<bool, TcError>(rt.load.enable_ipv6)
         })?;
-        new_udp_destroy_reader(ipv6)
+        let opened = new_udp_destroy_reader(ipv6);
+        recheck_backend_closed(opened, || self.with_state(|s| s.network.runtime.is_none()))
     }
+}
+
+/// SD9: socket_destroy.go:44-56 with the backend's read lock released for the probe — closed by
+/// now, the open answers `errBackendClosed` (a verified reader is closed first); still open, the
+/// probe's result stands.
+pub fn recheck_backend_closed<R: UdpDestroyReader>(
+    opened: Result<R, TcError>,
+    closed: impl FnOnce() -> bool,
+) -> Result<R, TcError> {
+    if !closed() {
+        return opened;
+    }
+    if let Ok(reader) = &opened {
+        reader.close();
+    }
+    Err(TcError::closed())
 }
 
 #[cfg(test)]
