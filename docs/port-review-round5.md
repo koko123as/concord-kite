@@ -2545,6 +2545,8 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 
 **追记（review-r17d，22:4x）**：d12 run 52969585152（wip/ci/r17-d12@c80439e）core/concordd/core-ebpf-ext/core-ebpf/privileged-tc/panel 六作业 success；core-ebpf 日志见 `dataplane_prod::tests::s6a_d12_shared_redirect_selection ... ok`、`delivery::tests::d12_hooks_then_delivery_target ... ok`（确认）；`build` 作业 22:4x 仍 in_progress → **待读**，build 绿即通过。
 
+**追记（verify-r17，23:0x）**：run 52969585152（head_branch wip/ci/r17-d12，head_sha c80439eb026993fb1640b8ff6bfea9402ccdb6e4 = merge 9d1c116 onto 5eca3e1）七作业全部 completed/success，含 build（确认）→ **§136.2 d12 通过，可合 fix/r16-d12-shared-redirect@9d1c1164b4ad1bc70a10cff49dec1e2102e15f36**；wip/ci/r17-d12 已删（确认）。
+
 ## §137 第十七轮：fix/r16-netproxy-n1b-d6-d7 @fcbde3b（N1-b、d6、d7）→ **不通过：build 作业 tests/api.rs 24 项失败（测试桩缺 check-settings）**；产品代码对照 NetProxy 基本通过（review-r17）
 
 对象：715b860 → b3c6dfb（N1-b + d7）→ 01ef8bd（d6）→ fcbde3b（文档），15 文件 +326/−19。零 Go 为空（确认）。
@@ -2601,6 +2603,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17d，22:4x）**：run 52970217279 22:4x 再读：core 仍 in_progress，build 作业未建，其余五作业 success（确认）→ **仍待读**。
 
+**追记（verify-r17，23:0x）**：run 52970217279（wip/ci/r17-netproxy@ea670e3）六作业 success，**build failure**（确认）。build 作业日志：`api (daemon): passed 141, failed 0`（d6 七项 ok）、daemon 83/0、gen 48/0、kitecn 47/0、lock 14/0 均过；但同一条 `cargo +stable test --release --tests` 中 **tests/panel_e2e.rs 20 项失败**：`settings: 网络 / …`、`EBPF_LOCAL_IPV6 regenerates the profile`、`kite-cn: switching the local path re-generates the profile`、`status dnsMode.local follows the setting` 等，以及 `no unexpected 4xx/5xx: 400 POST …/cgi-bin/api?a=settings`（确认）。原因：panel_e2e 的 `concordd service` 桩是 tests/common/stub.rs 的 `panel_service`（panel-service 角色，panel_e2e.rs:75-81），§139 修①只给 `api_service` 加了 check-settings；`panel_service` 的 match 无 `check-settings` 分支 → 改 regen 键的 settings POST 走 d6 预检失败返回 400（确认，读 stub.rs:552-592 与 api.rs:704-716）。`API_SERVER=cgi` 那条命令因 bash -e 在前一条失败后未执行（确认）。→ **不通过；必改②：stub.rs `panel_service` 加 `check-settings` 分支（建议照 api_service 写 check.ini 并输出 `OK 配置检查通过`，或转发真实 `STUB_CONCORDD service check-settings`），只改测试**；修后新 run 全绿（含 build 的 api cgi）即通过。本分支第 2 轮失败（与 §137 同类：测试桩缺分支），未达 3 轮。wip/ci/r17-netproxy 保留。
+
 ## §140 第十七轮：fix/r16-wire-nonblock @48e86b9（rejectBackend→selections、explainBPFPermissionError、D6a）→ **代码通过，待 run 52970527233**（review-r17b）
 
 对象：wire@261e21c → 6939cd2（L10/W4）→ 2fed58f（W3/E1–E5）→ 48e86b9（D6a F1–F5），14 文件 +575/−23。零 Go；对 wip/integrate/batch30@0d53a9e 及 r17-l11-ext@4434792 merge-tree 均无冲突（确认）。
@@ -2625,6 +2629,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 **追记（review-r17c，22:3x）**：run 52970527233 读时 core-ebpf-ext/privileged-tc/concordd/panel success，core、core-ebpf in_progress（确认），**待读**。b1b-b 另有合并 CI 52970946764（wip/ci/r17-wire-nonblock@05a0648 = 48e86b9 + fix/r17-v2d1@33b1e7d 的 merge，确认父提交），同样在跑；两 run 任一全绿即可放行本分支，V2d-1 见 §143。
 
 **追记（review-r17d，22:4x）**：52970527233 与 52970946764 22:4x 均 core、core-ebpf in_progress，其余 success（确认）→ **仍待读**。
+
+**追记（verify-r17，23:0x）**：52970527233（wip/ci/r17-wnb@48e86b9）与 52970946764（wip/ci/r17-wire-nonblock@05a0648）core、core-ebpf 及其余五作业均 success，只差 **build**（前者 in_progress，后者 in_progress）（确认）→ **待读**；分支保留。
 
 ## §141 第十七轮：wip/feat/r17-l11-ext @4434792（newTCConnection、prepareTCPacket、OOB 批分组，tc 侧纯规则）→ **代码通过（规则层），待 run 52970533380；ext 接线未到，暂不合**（review-r17b）
 
@@ -2662,6 +2668,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 **结论：代码通过，待 run 52971213329**（七作业全绿 → 通过）。按 §133，与 N3（wip/feat/b1b-n3-embed@f2c7574）同批合；b1b-a-2 若在本头上再推 §141 补充（addr/arrived、try_current 报错等），以其最新头 + 新 run 为准复核增量即可。
 
 **追记（review-r17d，22:4x）**：52971213329 22:4x core、core-ebpf、core-ebpf-ext in_progress，concordd/privileged-tc/panel success（确认）→ **待读**。origin/wip/feat/r17-l11-ext 头仍 cd1748c，b1b-a-2 未推增量（确认）。
+
+**追记（verify-r17，23:0x）**：52970533380（wip/ci/r17-l11ext@4434792）core 已 success，只差 build（in_progress）；52971213329（wip/ci/r17-l11-ext-2@cd1748c）core-ebpf/core-ebpf-ext/privileged-tc/concordd/panel success，core in_progress（确认）→ 均 **待读**；分支保留。
 
 ## §143 第十七轮：fix/r17-v2d1 @33b1e7d（V2d-1：replaceCIDRPolicyMap 先插后删）→ **通过（代码），待 run 52970946764**（review-r17c）
 
@@ -2729,3 +2737,11 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 5. 合入条件：52972312470 全绿；依赖 fix/r16-wire-nonblock（批 31 ②）同批或其后；d8-status、d8-status-h7（§144）为其祖先/兄弟，MIGRATION.md 纯追加冲突两段都留。
 
 **结论：代码通过，可入批 31/32（以 52972312470 全绿 + wire-nonblock 已在批内为前提）；§135 有条件项关闭**。
+
+## §148 第十七轮：wip/feat/r17-isolated-diff @6009dd2（isolated 模式 `configureIsolatedPeer` 真实内核差分）→ **0 差异，无新 ISO-n；测试可入批（仅测试文件，零 Go）**（verify-r17）
+
+- 对象：基于 integrate/ebpf@5eca3e1，新增 native/core-ebpf/tc/tests/goref_isolated_peer.rs（3edc04b + 6009dd2），只加测试，零 Go（`git ls-files | grep -E '\.go$|go\.(mod|sum)$'` 空，确认）。
+- 覆盖（确认）：D13 `TcDeliveryLink::configure_isolated_peer` over `ProdDeliveryKernel` 对 sing-ebpf 57b271b runtime/tc_isolated_delivery.go:215-351 `configureIsolatedPeer`。每例两次各在新 netns + 新驱动中跑（接口号一致）：Go 驱动造相同起始态（veth gx/gxp，随机 lo/gxp/gx up、6 个 sysctl 0/1/2、想要/错长/他址地址 ±NODAD、网关/他址邻居 ±他 MAC ±permanent、main 表默认路由随机 MTU/proto/onlink/`/0`/窄目的），两端各自 LinkByName 快照（15% 快照后再 down gxp 造陈旧 up），依次 `(false)`、`(true)`、重新快照 `(false)`；比较每次应答（healthy 或错误全文）与 Go 读出的命名空间状态（up 位、6 个 sysctl、gxp 两族地址/非组播邻居/非 kernel main 路由）。随机 enableIPv6、replyMTU∈{0,1000,1280,1400,1500,9000,65535}，5% deliveryName=`nope`（sysctl 目录不存在的错误路径）。
+- 本机结果（确认，aarch64 内核 6.12，sudo）：`CK_ISO_CASES=4096` → 1 passed，12288 次调用（2961 healthy、8198 unhealthy、1129 出错），2961 例修复后 healthy；双方出错文本一致的三类：`file exists`、`network is down`、`open /proc/sys/net/ipv4/conf/nope/rp_filter: no such file or directory`。**0 差异，未新增 ISO-n**。
+- Go 驱动在仓库外：/tmp/goref-v1/iso/（sing-ebpf 57b271b 未打补丁 worktree + runtime/zz_goref_iso_driver_test.go + build-iso.sh，GOTOOLCHAIN=auto，未动 HA7、v2d 驱动）；运行：`sudo -n env KITE_EBPF_PRIV=1 CK_GOREF_BIN=/tmp/goref-v1/iso CK_GOREF_REQUIRED=1 CK_ISO_CASES=4096 <goref_isolated_peer 测试二进制>`。无 CK_GOREF_BIN 时 skip，故 CI 不受影响。
+- 未覆盖（推断，留后续）：`inspectIsolatedLinks`/`healthyIsolated`/`repairIsolated(Pair)` 涉及 clsact 过滤器与 netkit/TCX 钩子（本机无 clsact/cls_bpf/netkit）、`tcp_max_tw_buckets` 只读/不存在的可选分支（需特制 /proc）、`createIsolatedTCDeliveryCandidate`（已由 goref_delivery/goref_dk 的 DK6 等部分覆盖）。
