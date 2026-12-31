@@ -25,6 +25,7 @@ pub mod listener;
 pub mod process_owner;
 pub mod shared_rewrite;
 pub mod shared_rewrite_prod;
+pub mod shared_udp;
 pub mod socket_hook;
 pub mod tc_conn;
 pub mod tc_dataplane;

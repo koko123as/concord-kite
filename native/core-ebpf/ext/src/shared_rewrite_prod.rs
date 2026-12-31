@@ -26,6 +26,7 @@
 //! | SP5 | the runtime is the production one, published into the interface slot so the loop reconciles the same plane (K2) | shared_rewrite.go:84-85; shared_runtime.go:12-28 |
 //! | SP6 | the debug events are `eBPF <structured event>` (`shared_waiting`, `shared_active`) | shared_rewrite.go:91-93, 137-148; logging.go |
 //! | SP8 | a backend the factory prepared is the shared rule sets' current `packet_rewrite` target (PB2); a failed prepare publishes nothing | inbound_policy.go:55-59; shared_rewrite.go:98-127 |
+//! | SP9 | with UDP enabled, each started UDP listener's read loop hands its datagrams to the shared UDP path (`NewPacket`, [`crate::shared_udp`]); Close closes the shared UDP NAT (`udpNat.Close()`) | shared_rewrite.go:64-66, 151-160, 185; listener.go (loopUDPIn) |
 //! | SP7 | the flow janitor: started once (Start, ready), stopped and waited for by Close; it reads the published plane's backend and enabled flag each round, its warnings through `janitorWarnings` (shared with the purge warnings of the hooks), its pressure events at their level | shared_rewrite_maintenance.go:13-39, 88-201; shared_runtime.go:24-26 |
 //!
 //! Decisions (推断):
@@ -38,10 +39,8 @@
 //! - SC8: the plane is reached under the interface lock ([`crate::shared_rewrite::SharedPlaneHandle`]),
 //!   so a lookup waits while the interface loop reconciles; Go reads `dataPlaneAccess` apart from
 //!   the reconcile. The lookup itself runs on a blocking thread, as the cgroup path's.
-//! - SP1: UDP over the shared rewrite (`NewPacket`, the shared UDP client table and NAT) is not
-//!   ported yet: a listener with UDP enabled fails at the listeners with [`SHARED_UDP_NOT_WIRED`]
-//!   instead of attaching programs that redirect UDP to a socket nobody reads (as the cgroup path
-//!   did before its UDP landed).
+//! - SP1: UDP over the shared rewrite is [`crate::shared_udp`] (SP9); the refusal it replaced
+//!   (`SHARED_UDP_NOT_WIRED`) is gone.
 //! - SP4: the published policy is held as a list that starts empty, so "not published" and
 //!   "published empty" are one case; both give the same starting policy, since a published
 //!   policy is the initial destinations combined with the rule sets' (inbound_policy.go:287-292).
@@ -223,9 +222,6 @@ fn tcp_stream(fd: OwnedFd) -> std::io::Result<tokio::net::TcpStream> {
 /// SP1: the shared rewrite's own listeners (`sharedRewrite.listeners`).
 pub type SharedListeners = Arc<Mutex<InternalListenerSet<ProdListener>>>;
 
-/// SP1 decision: the refusal of UDP over the shared rewrite until it is ported.
-pub const SHARED_UDP_NOT_WIRED: &str = "eBPF shared packet-rewrite UDP redirection is not available in this build";
-
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -286,6 +282,8 @@ pub struct ProdSharedParts {
     pub janitor_warnings: Arc<WarningLimiter>,
     /// SP8: where a prepared backend is published for the shared rule sets
     pub published_backend: SharedBackendSlot,
+    /// SP9: `sharedRewrite.udpNat` with the UDP path's deps; `None` with UDP disabled
+    pub udp: Option<crate::shared_udp::SharedUdpStart>,
 }
 
 /// SP8: the current shared backend as the shared rule sets read it (core_ebpf_tc::
@@ -327,9 +325,6 @@ impl SharedRewriteParts for ProdSharedParts {
 
     /// SP1/SP2: shared_rewrite.go:151-164.
     fn start_listeners(&mut self) -> Result<(), TcError> {
-        if self.plan.enable_udp {
-            return Err(TcError::invalid(SHARED_UDP_NOT_WIRED));
-        }
         let mut new = |network, ipv6, port| ProdListener::open_at(network, ipv6, port, host_listen_address(ipv6));
         let registry = self.self_bypass.clone();
         let mut register = |l: &ProdListener| match &registry {
@@ -343,6 +338,11 @@ impl SharedRewriteParts for ProdSharedParts {
             let deps = self.conn.clone();
             spawn_accept_loop(acceptor, |line| tracing::error!("{line}"), move |c| deps.new_connection(c))
                 .map_err(|e| TcError::kernel(e.to_string()))?;
+        }
+        drop(set);
+        // SP9
+        if let Some(udp) = &self.udp {
+            crate::shared_udp::start_shared_udp_loops(udp).map_err(TcError::kernel)?;
         }
         Ok(())
     }
@@ -395,7 +395,11 @@ impl SharedRewriteParts for ProdSharedParts {
         self.janitor.stop();
     }
 
+    /// SP9: shared_rewrite.go:185 `udpNat.Close()`.
     fn close_udp_nat(&mut self) -> Result<(), TcError> {
+        if let Some(udp) = &self.udp {
+            udp.nat.close();
+        }
         Ok(())
     }
 
