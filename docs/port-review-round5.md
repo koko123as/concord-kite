@@ -3076,3 +3076,32 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 | 批 34 试合（B6 + B1d 0ead841） | 52982376770（wip/ci/batch34-try-r19） | 1c28003 | panel、core-ebpf-ext、concordd、privileged-tc 均 success | core-ebpf、core、build |
 - 批 34 的 ext 作业 success 说明 B1d/D6a 两字段并存解法能编译并通过 ext 单测（确认，回应 §165.3 的担忧中 ext 部分）；core 作业（连带编译 ext 的 --locked 构建）尚未出结果。
 - cgi 失败集合 / daemon 步：两 run 的 build 作业读时未开始，**未能确认**。integrate 验收口径：build 作业中 daemon 全绿，cgi 失败行逐项等于 MIGRATION.md 登记的 14 项（auth-localhost、auth-origin-ok、status、settings、update-check、settings-ebpf-no-path、settings-ebpf-shared-no-iface、settings-ifaces、settings-after、status-running、settings-retired-key、`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、update-module），passed 68。若 §167 未出现，以 integrate 自读 build 日志为准。
+
+## §167 第十九轮：审 C1 diag-extra X1–X8 @bec4d60（7d06265..bec4d60）；CI 52983708131；与 A1 append_backend_selections 的重复（review3-r19，约 23:55 CST）
+
+范围：新文件 `native/core-ebpf/ext/src/diagnostics_tc_extra.rs`（324 行），`diagnostics_snapshot.rs` 只加 `RuntimeView::tc_extra` / `RuntimeParts::tc_extra` / `ListenerRuntime::sweep` 三字段与 `build_snapshot` 一行调用，`lib.rs` 一行 mod，`listener.rs` 一字段。无服务命令，两桩无需改（确认）。
+
+| # | 上游（sing-box e04d310 protocol/ebpf/diagnostics_snapshot.go） | 实现 | 结论 |
+|---|---|---|---|
+| X1 | :123-127 有 TC 数据面才 `appendBackendSelections(.., "tc.", tc.Selections)` | `apply`：`if let Some(tc)` 才 `append_tc_selections` | 一致（确认） |
+| X2 | :472-484 七字段 + attempts 逐条 | `backend_selection` 逐字段拷贝 | 一致（确认）；与 A1 重复，见下 |
+| X3 | :209-215 有健康检查时间才填，不健康只把 `attached` 改 `degraded` | `TcOutcomeHistory::fill`（tc/outcome_history.rs:111，已审 I3a） | 一致；无 TC 数据面时时间仍报、状态为空也与 Go 同（Go 读 `i.diagnostics` 不看 tcDataPlane）（确认） |
+| X4 | :216-219 | 同上 | 一致（确认） |
+| X5 | :220 `runtime.networkGeneration` 无条件 | `d.tc.network_generation = view.network_generation`，listener 从 `i.state.generation.current()` 取 | 一致（确认） |
+| X6 | :221-251 23 个 sweep 字段无条件 | `TcSweepDiagnostics::fill`（sweep_diagnostics.rs:112）逐字段对过：scanned/removed/missing/superseded/in_flight/complete/entries/return entries/两 sampled_peak/return capacity/scanned/removed/两 usage_known/failure_map/capacity/pressure/runs/partial/failure/last_at/partial_at | 一致（确认）；:252-256 cgroup 队列溢出登记未移植，合理（cgroup 起步阶段拒绝） |
+| X7 | :257-281 pending/unrecoverable 取三组件；非空 health 改 needs_reconcile/recovering；last_recovery/next_retry | `fill` 同序 | 一致（确认） |
+| X8 | 顺序：S14 tc_status → 历史调整 → :449 state | `apply` 紧接 `tc_status` 之后、`finish_diagnostics` 之前 | 一致（确认） |
+
+- 单测 8 条均注上游行号；X1 用 BTreeMap 断言键序，Go map 无序、JSON 序列化按键排序，等价（确认）。
+- CI 52983708131（wip/ci/r19-diag-extra）：**core-ebpf-ext success**，日志中 `diagnostics_tc_extra::tests::x1..x8` 8 项 ok，ext lib test 43 passed（确认）；concordd、panel、privileged-tc success；core、core-ebpf 读时仍在跑（core 连带 --locked 编 ext，结论待 integrate 预跑）。ext 两条 `unused import: SharedDataPlaneOps / TcDataPlaneOps` 警告非本分支引入（推断，bec4d60 未改相关文件）。
+- **代码通过**（确认），行号无偏差。
+
+### 与 A1（r19-b1d-nat bc509e6）的重复与合并建议
+同一 `appendBackendSelections` 现有三份实现（确认）：
+1. `tc/src/dataplane_prod.rs:343 ebpf_backend_selection(&BackendSelection) -> EbpfBackendSelection`（单条，S6 附件 selections 用）；
+2. A1 `ext/src/diagnostics_snapshot.rs:292 append_backend_selections(target, prefix, states)` + 私有 `fallback_attempt`（`self.` 前缀，N8）；
+3. C1 `diagnostics_tc_extra.rs backend_selection` + `append_tc_selections`（`tc.` 前缀，X1/X2）。
+
+建议（推断，按上游一函数一处）：合批（批 34 之后）时以 A1 的 `append_backend_selections(target, prefix, states)` 为唯一入口（签名即 Go :472），其循环体改调 `core_ebpf_tc::dataplane_prod::ebpf_backend_selection(state)`，删 A1 私有 `fallback_attempt`；C1 删 `backend_selection` / `append_tc_selections`，`apply` 改为 `append_backend_selections(&mut d.selections, "tc.", &tc.selections)`；X2 单测改测 `ebpf_backend_selection`（或并入 A1 的 N8 单测，保留 X2 断言内容不删）。X1 单测保留。
+
+合批手解点（批 34 99f725a 上叠 bec4d60，确认读码）：`RuntimeView`（及其手写 `Default`）、`RuntimeParts`、`runtime_view` 构造、`ListenerRuntime` 字段与 `view()`、`listener.rs::diagnostics_runtime`（`udp`/`self_bypass` 与 `sweep` 并存）、测试中 `RuntimeParts {..}`（:716）与 `ListenerRuntime {..}`（:748）两处字面量需同时补 `udp`/`self_bypass`/`tc_extra`/`sweep`；文件头「Not wired yet」取并集后应只剩：cgroup selections、cgroup/shared UDP、`udp.receive`、cgroup 队列溢出、恢复以外的 counters 与 samples、last error。合并后必须实际编 ext（E0063 风险，确认同类事故见第十八轮）。
