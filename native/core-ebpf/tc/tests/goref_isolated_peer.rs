@@ -258,6 +258,7 @@ fn isolated_peer_matches_go() {
     let cases = std::env::var("CK_ISO_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig { cases, ..ProptestConfig::default() });
     let counts = std::cell::RefCell::new([0usize; 4]); // healthy, unhealthy, errors, repaired to healthy
+    let errors = std::cell::RefCell::new(std::collections::BTreeSet::new());
     runner
         .run(&case(), |c| {
             let theirs = run(&dir, &c, false);
@@ -268,7 +269,10 @@ fn isolated_peer_matches_go() {
                 match () {
                     _ if line.contains(": OK 1") => n[0] += 1,
                     _ if line.contains(": OK 0") => n[1] += 1,
-                    _ => n[2] += 1,
+                    _ => {
+                        n[2] += 1;
+                        errors.borrow_mut().insert(line.split_once(": ").map_or(line.as_str(), |(_, a)| a).to_owned());
+                    }
                 }
             }
             if theirs.iter().any(|l| l.starts_with("call3") && l.ends_with(": OK 1")) {
@@ -286,4 +290,7 @@ fn isolated_peer_matches_go() {
         n[2],
         n[3]
     );
+    for e in errors.borrow().iter() {
+        eprintln!("  error answer seen on both sides: {e}");
+    }
 }
