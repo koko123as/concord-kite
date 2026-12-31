@@ -1685,3 +1685,30 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 3. 用例中冲突检查断言 `assert_ne!(.., "pkg")` 偏弱，可改为 contains("include-android-user")（非必须）。
 
 结论：通过 @37b8b9d，可进批次合入（与 fix/netproxy-r13-ebpf-cross-key 无冲突，见 N1 记录）。
+
+## 101. R4 增量 wip/feat/b1b-b2r 345e29f / 91e4a5a / cc64d66（merge b2h、TC 命名空间 Arc 化、B4 ProdTcDataPlane S1–S8）— 只读审，有条件通过 @cc64d66（review2）
+
+**未编译、未跑测试**（确认）：根盘约 1.1G、/tmp/ck-target-2 内无 core-ebpf-tc 产物，从零编 core-ebpf-tc 有撑满根盘的风险，且日额度已到 85%，按规则只做只读审。合入前须由 b1b/integrate 跑 CI 同命令 `cargo +stable test --release -j1 -p core-ebpf-tc`（含 dataplane_prod 的 S1–S8）并记 run id。
+
+345e29f（merge wip/feat/b1b-b2h@af365d1 into b2r）：`git show --cc` 无冲突块，内容即 §99 已审的 af365d1（确认）。通过。
+
+91e4a5a（delivery kernel/handles 共享 `Arc<TcNamespace>`，HookResource + Send）：
+- `acquire_owned` = `acquire()` 后 `leak` 保留读锁，`OwnedNamespaceGuard::drop` → `release()`（readers-1 + notify_all），与 NamespaceGuard 同一把读锁，Close 仍会等它（ns:62-72 语义保持，确认）。重复 `enter_namespace` 会先 drop 旧 guard 再持新 guard，计数不漏（确认）。
+- Send 安全：`run` 每次 `run_in_namespace` 起新线程 setns，进入状态不绑定调用线程，故 kernel 跨线程移动不改变所在 netns（确认）。sing-ebpf api.go:92-104「Namespace 由调用方持有且须长于 runtime」→ Arc 共享是合理替代（推断）。通过。
+
+cc64d66（ProdTcDataPlane，对照 sing-ebpf 57b271b）：
+- S1 `NewTCRuntime`（runtime/api.go:106-127）：priority 0→DEFAULT_TC_PRIORITY=1（api.go:18）；Go 的 `Backend == nil` 分支在 Rust 由 `Arc<TcBackend>` 类型排除（确认）。无命名空间走 cleanup「socket assignment requires a private listener namespace」（tc_dataplane.go:233-235，确认）。
+- S2 `startTCDataPlane`（tc_dataplane.go:218-278）：顺序 reply MTU → 命名空间内起 policy routing → SetRoutingMark（错误包「set TC eBPF routing mark」，dataplane_start.rs:119）→ delivery → attach → UpdateHostAddresses，与 Go 一致（确认）。`TcBackend::set_routing_mark` → control.rs:146-152：mark 0「invalid TC eBPF routing mark」、require_usable、`update` 失败回滚，对应 tc.go:601-617（确认；回滚依赖 `update` 既有实现，§前节已审）。
+- 命名空间：`NetlinkRouting` 每次调用新开 netlink socket（routing_netlink.rs:183-196），故 routing 的 ensure/healthy/close 必须在命名空间内执行；cc64d66 的 start（in_tc_namespace）、Close（parts.close 传 in_tc_namespace）、health（dataplane_health.rs:110 ops.in_namespace）、repair（dataplane_reconcile.rs:537）都包了命名空间（确认）。
+- S3 `attachTCInterfaces`/`lockAndAttachInterface`（:280-351）：shared-only 且不存在跳过、按名排序、framing→锁→attach(lock_owned=true)（确认）。偏差：Go 把 attachTCInterfaces 找到的 link 直接传入，Rust `lock_and_attach` 再 `link_lookup` 一次（注释已说明）；两次查询间接口消失会报「Link not found」而非继续用旧 link、或拿到新 index（推断，窗口极小，非阻塞，建议把 finder 的 LinkInfo 直接传入）。
+- S5 `SetNetworkGeneration`（api.go:73-90）：closed/closing→「TC eBPF data plane is closed」，后端错误直接返回，仅 private lookup 存在且代号不同才 repair（`private_generation()` 为 Some 即 privateLookup != nil，确认）。Go 先解锁再 repair；Rust `&mut self` 独占，无锁序问题（确认）。
+- S6 diagnostics（:369-404）：已说明不带 `attachment`、`shared_redirect` 两个 selection（commit 与模块头登记「推断」）；另 Go icmpEchoReply 还看 `localICMPLink/sharedICMPLink`（TCX），TCX 不做故等价（确认）。建议把这两个缺项登记 MIGRATION.md 或 B6 前补 `shared_redirect`（ordinaryRedirect("interface_classification")/delivery.sharedRedirect），因为面板诊断会读它（推断）。
+- S7 Close（:1108-1140）：交由已审 `DataPlaneParts::close`，顺序 Disable → attachments → retired → routing（命名空间内）→ delivery → backend（确认）。
+- S8 Send：编译期断言（确认存在，未编译验证）。
+
+问题：
+1. **§96 必改项仍未修且范围扩大**（确认）：`lock_and_attach` 在 attach 前就 `role_programs(backend, framing)`，dataplane_ops_prod.rs:65-77 无条件读 local+shared 两个 fd → `program_fd` 置 programs_exposed；现在启动路径也会提前暴露（Go 只在真正挂 filter 时读，tc_dataplane.go:497-540/710-760）。B6 接线前必须改成按需取 fd 并加单测（同 §96 条件）。
+2. 测试覆盖（确认，非阻塞）：S2–S4 只覆盖到第一个需要 clsact/私有命名空间的内核步骤失败为止，成功全路径（start 成功、repair 新建 delivery 用新 MTU）没有用例跑到；建议加 `#[ignore]` 特权用例（veth + 私有 netns），在 core-ebpf-privileged-tc 作业跑 `--ignored`，与 §90① 同法。
+3. PlaneOps/ProdStartSteps 的 reply_mtu 只在本次调用内更新，repair 改的 MTU 是否写回 `plane.reply_mtu` 依赖 dataplane_reconcile（模块头已注明，推断与 Go 等价，需上面的特权用例证实）。
+
+结论：345e29f、91e4a5a 通过；**cc64d66 有条件通过 @cc64d66（只读）**：条件 = ① CI 同命令编译测试全过并记 run id；② §96 programs_exposed 惰性取 fd（含本提交 lock_and_attach）在 B6 合入前修好并加单测；③ S6 缺项登记 MIGRATION.md。b2r 与 b2h 一同，在上述条件满足前不得合入 integrate。
