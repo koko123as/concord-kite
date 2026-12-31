@@ -46,6 +46,7 @@ pub mod attach;
 pub mod aya_later;
 pub mod aya_load;
 pub mod backend;
+pub mod bpf_permission;
 pub mod bypass_host;
 pub mod config;
 pub mod control;
@@ -101,8 +102,12 @@ pub mod shared_network_policy;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
+pub mod tc_conn;
+pub mod tc_diagnostics;
 pub mod tc_listeners;
 pub mod tc_start;
+pub mod tc_udp_loop;
+pub mod udp_reply_socket;
 
 pub use error::{TcError, TcErrorKind};
 

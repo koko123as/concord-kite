@@ -13,13 +13,17 @@
 
 pub mod android;
 pub mod diagnostics;
+pub mod diagnostics_snapshot;
 pub mod executor;
 pub mod factory;
+pub mod fakeip_icmp_route;
 pub mod interfaces;
 pub mod listener;
 pub mod socket_hook;
+pub mod tc_conn;
 pub mod tc_dataplane;
 pub mod tc_maintenance;
+pub mod tc_udp;
 pub mod udp_nat;
 
 use std::ffi::OsString;

@@ -21,6 +21,7 @@
 //! | S4 | the runtime calls: health / repair / state-changed / reconcile / host addresses run the ported plane functions over the production ops; repair keeps its changed flag only with success; the delivery link a repair creates uses the reply MTU the repair just measured | api.go:233-255, tc_isolated_delivery.go:90-211 |
 //! | S5 | `SetNetworkGeneration`: a closed (or closing) plane is `TC eBPF data plane is closed`; the backend's error is returned; a repair runs only when a private lookup is attached at another generation | api.go:73-90 |
 //! | S6 | attachment diagnostics: per attachment its name, index, role (`local`, `shared`, `local+shared`), framing (`l2` / `l3`), mechanism, ICMP echo-reply filters, slot and the framing selection, sorted by name | tc_dataplane.go:369-404, link.go:30-39 |
+//! | S6a (D12) | a shared attachment's `shared_redirect` selection while the plane has a delivery link: the link's `sharedRedirect` (a snapshot) on an Ethernet attachment, `ordinaryRedirect("interface_classification")` on a raw one; none without a delivery link or for a local-only attachment | tc_dataplane.go:391-397; tc_redirect_peer_probe.go:21-24 |
 //! | S7 | `IsClosed` / `Close`: closed only with every part gone; Close disables the backend, closes the attachments, the routing inside the namespace, the delivery link, then the backend | tc_dataplane.go:1098-1140 |
 //! | S8 | the plane is `Send`: the interface loop holds it as `Box<dyn TcDataPlaneOps + Send>` | (ext `TcPlane`) |
 //!
@@ -35,10 +36,9 @@
 //! S2-S4 success paths over the real kernel: `privileged_paths` in the tests (`#[ignore]`).
 //!
 //! Divergences / not yet ported (推断):
-//! - S6: Go's per-attachment `attachment` selection (TCX tried and rejected, clsact verified) and
-//!   the `shared_redirect` selection of a shared Ethernet attachment are not carried: this port
-//!   records no attach selection (TCX is not done) and the delivery link's redirect selection is
-//!   not exposed yet. Only the `framing` selection is reported.
+//! - S6: Go's per-attachment `attachment` selection (TCX tried and rejected, clsact verified) is
+//!   not carried: this port records no attach selection (TCX is not done). `framing` is reported,
+//!   and (D12) a shared attachment's `shared_redirect` while the plane has a delivery link.
 //! - S4: Go reads `d.replyMTU` when a repair creates a new delivery link; here the reconcile
 //!   functions own the plane while the ops run, so the ops keep the MTU they last measured for
 //!   that call (the value the repair just stored in the plane), starting from the plane's.
@@ -47,7 +47,10 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use core_ebpf_config::runtime_diagnostics::{EbpfAttachmentDiagnostics, EbpfBackendSelection};
+use core_ebpf_config::runtime_diagnostics::{
+    EbpfAttachmentDiagnostics, EbpfBackendSelection, EbpfSelfBypassFallbackAttempt,
+};
+use core_ebpf_selfbypass::selection::BackendSelection;
 
 use crate::attach::{InterfaceRole, LinkFraming};
 use crate::backend::TcBackend;
@@ -63,6 +66,7 @@ use crate::dataplane_reconcile::{
 use crate::dataplane_start::{start_tc_data_plane, StartSteps, StartedPlane};
 use crate::delivery::{create_isolated_tc_delivery_link, OwnedDeliveryOf};
 use crate::delivery_handles_prod::{ProdDeliveryHandles, SharedTcBackend};
+use crate::delivery_hooks::ordinary_redirect;
 use crate::delivery_prod::TcNamespace;
 use crate::interface_lock::{acquire_tc_interface_lock, TcInterfaceLock};
 use crate::interfaces::TcDataPlaneOps;
@@ -273,6 +277,47 @@ impl ProdTcDataPlane {
         self.ops.priority
     }
 
+    /// api.go:143-230 `TCDiagnostics`: what the plane recorded, read without a map or netlink
+    /// scan (tc_diagnostics.rs T2-T9).
+    pub fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
+        use crate::tc_diagnostics::{
+            tc_diagnostics, AttachmentView, BackendSnapshot, DeliveryView, RoutingView, TcDiagnosticsInput,
+        };
+        let parts = &self.plane.parts;
+        tc_diagnostics(TcDiagnosticsInput {
+            namespace_path: self.ops.namespace.as_ref().map(|n| n.path()).unwrap_or_default(),
+            delivery: parts.delivery.as_ref().map(|d| DeliveryView {
+                delivery_name: d.link.pair.delivery_name.clone(),
+                delivery_index: d.link.pair.delivery.as_ref().map(|l| l.index),
+                udp_lookup_mode: d.link.udp_lookup.mode.clone(),
+                udp_lookup_fallback: d.link.udp_lookup.fallback.clone(),
+                udp_lookup_selection: d.link.udp_lookup.selection.clone(),
+                delivery_selection: d.link.delivery_selection.clone(),
+                hook_selection: d.link.hooks.hook_selection.clone(),
+                shared_redirect: d.link.hooks.shared_redirect.clone(),
+            }),
+            routing: parts.routing.as_ref().map(|r| RoutingView {
+                mark: r.ids.mark,
+                table: i64::from(r.ids.table),
+                priority: i64::from(r.ids.priority),
+                slot: r.slot as i64,
+            }),
+            attachments: parts
+                .attachments
+                .iter()
+                .map(|a| AttachmentView {
+                    attachment_type: a.attachment.attachment_type,
+                    shared: a.attachment.role.shared,
+                    framing: a.attachment.framing,
+                })
+                .collect(),
+            retired_attachments: parts.retired_attachments.len(),
+            retired_deliveries: parts.retired_deliveries.len(),
+            priority: self.ops.priority,
+            backend: parts.backend.as_ref().map(|b| BackendSnapshot::of(&b.0)),
+        })
+    }
+
     fn plane_ops(&mut self) -> (&mut ProdPlane, PlaneOps<'_>) {
         let reply_mtu = self.plane.reply_mtu;
         (&mut self.plane, PlaneOps { ops: &mut self.ops, enable_ipv6: self.enable_ipv6, reply_mtu })
@@ -293,8 +338,38 @@ pub fn framing_string(framing: LinkFraming) -> &'static str {
     }
 }
 
-/// S6: tc_dataplane.go:369-404 `attachmentDiagnostics` (see the divergences).
-pub fn attachment_diagnostics(attachments: &[ProdAttachment]) -> Vec<EbpfAttachmentDiagnostics> {
+/// `selection.BackendSelection` as the diagnostics model carries it (adapter/ebpf.go
+/// `EBPFBackendSelection`; `Snapshot` copies the attempts).
+pub fn ebpf_backend_selection(s: &BackendSelection) -> EbpfBackendSelection {
+    EbpfBackendSelection {
+        requested: s.requested.clone(),
+        probed: s.probed.clone(),
+        verified: s.verified,
+        selected: s.selected.clone(),
+        stage: s.stage.clone(),
+        fallback_reason: s.fallback_reason.clone(),
+        fallback_attempts: s
+            .fallback_attempts
+            .iter()
+            .map(|a| EbpfSelfBypassFallbackAttempt {
+                candidate: a.candidate.clone(),
+                stage: a.stage.clone(),
+                reason: a.reason.clone(),
+                detail: a.detail.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// S6: tc_dataplane.go:369-404 `attachmentDiagnostics` (see the divergences). `delivery_redirect`
+/// is the delivery link's `sharedRedirect` when the plane has one (`d.delivery != nil`): D12,
+/// tc_dataplane.go:391-397, a shared attachment gets `shared_redirect` = that selection on an
+/// Ethernet link, `ordinaryRedirect("interface_classification")` otherwise; without a delivery
+/// link no `shared_redirect` is reported.
+pub fn attachment_diagnostics(
+    attachments: &[ProdAttachment],
+    delivery_redirect: Option<&BackendSelection>,
+) -> Vec<EbpfAttachmentDiagnostics> {
     let mut out: Vec<EbpfAttachmentDiagnostics> = attachments
         .iter()
         .map(|a| {
@@ -312,6 +387,14 @@ pub fn attachment_diagnostics(attachments: &[ProdAttachment]) -> Vec<EbpfAttachm
                     ..Default::default()
                 },
             );
+            if let (true, Some(redirect)) = (a.role().shared, delivery_redirect) {
+                let redirect = if i.framing == LinkFraming::Ethernet {
+                    ebpf_backend_selection(redirect)
+                } else {
+                    ebpf_backend_selection(&ordinary_redirect("interface_classification"))
+                };
+                selections.insert("shared_redirect".to_string(), redirect);
+            }
             EbpfAttachmentDiagnostics {
                 selections,
                 interface_name: i.interface_name.clone(),
@@ -355,7 +438,8 @@ impl TcDataPlaneOps for ProdTcDataPlane {
     }
     /// S6
     fn attachment_diagnostics(&self) -> Option<Vec<EbpfAttachmentDiagnostics>> {
-        Some(attachment_diagnostics(&self.plane.parts.attachments))
+        let redirect = self.plane.parts.delivery.as_ref().map(|d| &d.link.hooks.shared_redirect);
+        Some(attachment_diagnostics(&self.plane.parts.attachments, redirect))
     }
     /// S4
     fn reconcile(&mut self, local: &str, shared: &[String], host: &[IpAddr]) -> Result<(), TcError> {

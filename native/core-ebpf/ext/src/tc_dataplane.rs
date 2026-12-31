@@ -185,6 +185,10 @@ pub struct ExtTcStart<'a> {
     pub tracker: &'a SharedTracker,
     pub self_bypass: Option<Arc<SelfBypass>>,
     pub runtime: RuntimeInputs,
+    /// D6a: the inbound's fakeip-icmp fields (`fakeIPICMPReply`, `localIPv6`, `fakeIPIPv6Prefix`).
+    pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
+    /// D6a: the inbound's interface warning limiters (`interfaceWarnings`), for `fakeIPICMPRoute`.
+    pub warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
 }
 
 fn pin_dir() -> Result<ReplacementPinDir, TcError> {
@@ -241,8 +245,10 @@ impl TcStartOps for ExtTcStart<'_> {
         }
         result
     }
+    /// D6a: lifecycle_start.go:359 `i.warnIfLocalFakeIPICMPIPv6Unroutable(localInterface)` with
+    /// the start's local interface (fakeip_icmp_route.rs F1–F5).
     fn warn_if_local_fakeip_icmp_ipv6_unroutable(&mut self) {
-        // d.5 (D6a): the route check is not ported; InterfaceEnv's default is a no-op too.
+        self.fakeip_icmp_route.warn(&self.runtime.local_interface, &self.warnings.fakeip_icmp_route);
     }
     fn debug(&mut self, line: String) {
         tracing::debug!("{line}");

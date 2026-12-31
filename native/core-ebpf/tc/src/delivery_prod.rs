@@ -335,6 +335,17 @@ impl TcNamespace {
         self.state.lock().unwrap().open
     }
 
+    /// tc_namespace.go:50-59 `Path`: `/proc/<pid>/fd/<handle>` while open, empty once closed
+    /// (read by `TCDiagnostics`, T2 of tc_diagnostics.rs).
+    pub fn path(&self) -> String {
+        use std::os::fd::AsRawFd;
+        let s = self.state.lock().unwrap();
+        match (&s.handle, s.open) {
+            (Some(h), true) => format!("/proc/{}/fd/{}", std::process::id(), h.as_raw_fd()),
+            _ => String::new(),
+        }
+    }
+
     /// DK15: ns:128-140 `Close`.
     pub fn close(&self) -> Result<(), TcError> {
         let mut s = self.state.lock().unwrap();

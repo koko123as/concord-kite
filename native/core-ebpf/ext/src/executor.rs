@@ -81,6 +81,23 @@ pub struct StartState {
     pub started_backend: Option<Arc<core_ebpf_tc::backend::TcBackend>>,
     /// The sweep counters the listener's diagnostics read (tc_maintenance M4).
     pub sweep_diagnostics: Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>,
+    /// The listener's name, the inbound its TC connections carry (b.4, `crate::tc_conn`).
+    pub listener_name: String,
+    /// `i.counters` assignment-lookup fields (counters.go:30-38).
+    pub lookup_counters: Arc<core_ebpf_tc::tc_conn::AssignmentLookupCounters>,
+    /// `i.tcpWarnings` / `i.udpWarnings` the TC connections use.
+    pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
+    /// The started UDP path's NAT, client table and reply sockets `GET /ebpf` reads (N1–N5).
+    pub udp_stats: crate::tc_udp::TcUdpStats,
+}
+
+/// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
+/// (`go handleTCPConnection`, tc_connection.go:29-56). Without one, no accepted connection could
+/// ever be routed, so the start stage fails (and the start rolls back) instead of leaving
+/// listeners that accept and never route.
+pub(crate) fn tc_accept_runtime() -> Result<tokio::runtime::Handle, String> {
+    tokio::runtime::Handle::try_current()
+        .map_err(|e| format!("start eBPF TC listeners: no runtime to route connections on: {e}"))
 }
 
 impl StartState {
@@ -430,6 +447,12 @@ impl EbpfExecutor<'_> {
                     maintenance: None,
                     tc_backend,
                     shared_reconcile_failures: Default::default(),
+                    udp_resets: Default::default(),
+                    fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
+                        fakeip_icmp_reply: spec.fakeip_icmp_reply,
+                        local_ipv6: spec.local_ipv6,
+                        fakeip_v6: spec.fakeip_v6,
+                    },
                 }))
             })
             .clone()
@@ -499,7 +522,53 @@ impl EbpfExecutor<'_> {
             enable_ipv6: self.socket_assign_ipv6_enabled(cfg),
         };
         let registry = self.self_bypass.map(|t| t.registry().clone());
-        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)
+        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)?;
+        self.start_tc_accept_loops()
+    }
+
+    /// L11 (b.4): listener.go:104-111 `Start` runs each TCP listener's accept loop; the
+    /// connections go to `tcListenerHandler` (`crate::tc_conn`).
+    fn start_tc_accept_loops(&mut self) -> Result<(), String> {
+        let runtime = tc_accept_runtime()?;
+        let deps = Arc::new(crate::tc_conn::TcConnDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.tc_backend.clone(),
+            workers: self.state.workers.clone(),
+            counters: self.state.lookup_counters.clone(),
+            warnings: self.state.conn_warnings.clone(),
+            runtime,
+        });
+        crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)?;
+        self.start_tc_udp_loops(deps.runtime.clone())
+    }
+
+    /// B1d: listener.go:104-111 `Start` runs each UDP listener's read loop; the datagrams go to
+    /// `tcListenerHandler.NewPacket` and the listener's UDP NAT service (`crate::tc_udp`).
+    fn start_tc_udp_loops(&mut self, runtime: tokio::runtime::Handle) -> Result<(), String> {
+        let deps = Arc::new(crate::tc_udp::TcUdpDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.tc_backend.clone(),
+            workers: self.state.workers.clone(),
+            counters: self.state.lookup_counters.clone(),
+            warnings: self.state.conn_warnings.clone(),
+            namespace: self.state.tc_namespace.clone(),
+            udp_fragment: self.spec.udp_fragment,
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
+            runtime,
+            table: Arc::default(),
+            sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
+            capacity_warning: Arc::default(),
+            cleanup_warning: Default::default(),
+        });
+        let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
+        let nat = deps.nat(timeout);
+        // K8: the network change resets this NAT and its reply sockets
+        self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set(&nat, &deps.sockets);
+        // GET /ebpf: udp.session_count / nat / reply_sockets (diagnostics_snapshot.rs N1-N5)
+        self.state.udp_stats.set(&nat, &deps.table, &deps.sockets);
+        crate::tc_udp::start_tc_udp_loops(&self.state.tc_listeners, &deps, &nat)
     }
 
     /// W0 + D2–D6: lifecycle_start.go:89-104, 118-121, 289-361.
@@ -530,9 +599,10 @@ impl EbpfExecutor<'_> {
             return Err("eBPF action policy is not compiled".into());
         };
         let interfaces = self.interfaces();
-        let network_generation = crate::tc_dataplane::tc_start_network_generation(
-            &interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.generation,
-        );
+        let (network_generation, warnings) = {
+            let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            (crate::tc_dataplane::tc_start_network_generation(&i.state.generation), i.state.warnings.clone())
+        };
         let inputs = TcStartInputs {
             listener_port: self.state.tc_listeners.lock().unwrap_or_else(|e| e.into_inner()).selected_port(),
             local_enabled: local,
@@ -565,6 +635,14 @@ impl EbpfExecutor<'_> {
                     || !self.spec.shared_exclude_mac.is_empty(),
                 priority: self.spec.tc_priority,
             },
+            // D6a: fakeip_icmp_route.go:29 inputs (inbound.go:338 `localIPv6`) and the inbound's
+            // one `fakeIPICMPRoute` limiter (warning_limiter.go:141)
+            fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute {
+                fakeip_icmp_reply: self.spec.fakeip_icmp_reply,
+                local_ipv6: self.spec.local_ipv6,
+                fakeip_v6: self.spec.fakeip_v6,
+            },
+            warnings,
         };
         let backend = start_tc_data_plane(&mut ops, tc_start_config(&inputs)).map_err(|e| e.message)?;
         if backend.is_some() {
@@ -667,5 +745,26 @@ impl StartExecutor for EbpfExecutor<'_> {
 
     fn runtime(&self) -> RuntimeState {
         self.runtime
+    }
+}
+
+#[cfg(test)]
+mod tc_accept_runtime_tests {
+    use super::tc_accept_runtime;
+
+    /// Review §142: outside a runtime the TC listener stage reports an error (it used to log and
+    /// return Ok, leaving accept loops unstarted).
+    #[test]
+    fn no_runtime_is_an_error() {
+        let err = tc_accept_runtime().unwrap_err();
+        assert!(err.starts_with("start eBPF TC listeners: no runtime to route connections on"), "{err}");
+    }
+
+    /// Inside the engine's runtime the handle is returned (tc_connection.go:29-56).
+    #[test]
+    fn inside_a_runtime_returns_its_handle() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let _guard = rt.enter();
+        assert!(tc_accept_runtime().is_ok());
     }
 }

@@ -1,0 +1,25 @@
+//! N3 (docs/next-gaps/06 N3): embeds the TC objects (`BPFGen.LoadTC` / `LoadTCStorage` /
+//! `LoadPrivateLookup`) when `CORE_EBPF_TC_OBJ_DIR` names a directory holding `tc.o`,
+//! `tc_storage.o` and `private_lookup.o` (built from ../ebpf-progs by CI, as the root crate takes
+//! `CORE_EBPF_BPF_OBJ`). Without it `built_in_tc_objects()` is `None` and a production TC start
+//! fails at PrepareTC (`TC_OBJECTS_UNAVAILABLE`); no nightly or bpf-linker is needed here.
+use std::{env, fs, path::PathBuf};
+
+include!("build_gen.rs");
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=CORE_EBPF_TC_OBJ_DIR");
+    println!("cargo:rerun-if-changed=build_gen.rs");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let dir = env::var_os("CORE_EBPF_TC_OBJ_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = &dir {
+        for file in TC_OBJECT_FILES {
+            let src = dir.join(file);
+            println!("cargo:rerun-if-changed={}", src.display());
+            if let Err(e) = fs::copy(&src, out.join(file)) {
+                panic!("TC eBPF object {} ({e})", src.display());
+            }
+        }
+    }
+    fs::write(out.join("tc_objects.rs"), tc_objects_source(dir.is_some())).unwrap();
+}

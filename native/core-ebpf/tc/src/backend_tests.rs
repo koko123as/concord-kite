@@ -261,3 +261,17 @@ fn k9_close_waits_for_a_lookup_in_flight() {
     assert_eq!(s.log().closes.len(), 1);
     assert!(b.is_closed());
 }
+
+/// load.rs L10 / tc.go:415: the backend keeps the load's selections (an assembled backend starts
+/// with none until the prepare hands them over).
+#[test]
+fn k10_backend_keeps_the_load_selections() {
+    let s = Shared::default();
+    let b = TcBackend::assemble(&prepared(), loaded(&s), || Ok(())).unwrap();
+    assert!(b.selections().is_empty());
+    let mut sel = crate::load::seeded_tc_selections(false);
+    crate::load::record_rejection(&mut sel, crate::prepare::OPTIONAL_SK_LOOKUP_REJECTION, Some(&TcError::kernel("x")));
+    b.set_load_selections(sel.clone());
+    assert_eq!(b.selections(), sel);
+    assert_eq!(b.selections()["udp_sk_lookup"].fallback_reason, "sk_lookup_program_load_failed");
+}

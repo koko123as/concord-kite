@@ -26,7 +26,7 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 | L8 | registerListenerSocket：只有 `selfBypass.NeedsUserspaceRegistration()` 才注册；先 TCP 后 UDP；出错时把已注册的倒序注销，错误合并 | inbound_connection.go:250-295 | done（core-ebpf-tc 单测；ext 接线） |
 | L9 | `closeWithCleanup`：四个槽全清、port=0，逐个关闭，错误合并 | listener.go:190-215 | done（core-ebpf-tc 单测；ext 接线） |
 | L10 | `registerTCListeners`：tcp4、tcp6 依次 `RegisterTCPListener(ipv6, fd)`，然后 udp4、udp6 `RegisterUDPListener(ipv6, fd)`；空槽跳过；第一个错误原样返回 | listener.go:267-323 | done（core-ebpf-tc 单测；ext 接线） |
-| L11 | 监听的 accept / 收包循环（`tcListenerHandler`、`tc_connection.go`）| tc_listener.go、tc_connection.go；common/listener/listener_tcp.go:103-143、listener.go:104-111/146-168 | 部分（wip/feat/b1b-l11）：TCP accept 循环 L11a–L11k 在 `tc/src/tc_listeners.rs`（`accept_loop`、`TcpAcceptor`、`spawn_accept_loop`、`ProdListener::acceptor`、`tc_listener_new_connection`），每条一单测；未做：ext 侧启动循环并接 `newTCConnection`（b.4 `ext/src/tc_conn.rs`）、UDP 收包循环（loopUDPIn / NewOOBPacketBatch）。生产 PrepareTC 在 TC 对象未嵌入前必然失败，见 N3 |
+| L11 | 监听的 accept / 收包循环（`tcListenerHandler`、`tc_connection.go`）| tc_listener.go、tc_connection.go；common/listener/listener_tcp.go:103-143、listener.go:104-111/146-168 | 部分（wip/feat/b1b-l11）：TCP accept 循环 L11a–L11k 在 `tc/src/tc_listeners.rs`（`accept_loop`、`TcpAcceptor`、`spawn_accept_loop`、`ProdListener::acceptor`、`tc_listener_new_connection`），每条一单测；wip/feat/r17-l11-ext：`tc/src/tc_conn.rs` C1–C6（newTCConnection）、U1–U6（packetDestinationsFromOOB、prepareTCPacket、NewPacket、NewOOBPacketBatch 分组），每条一单测；ext `ext/src/tc_conn.rs` 在 StartTcListeners 成功后为 tcp4/tcp6 起 accept 循环，连接经 `CurrentTcBackend` 取后端、spawn_blocking 跑 newTCConnection，交 `FlowHandler::handle_tcp`（`OwnedTcp` 守卫在流关闭时释放 return route，C5）；inbound 用 `InboundKind::TProxy` + 监听名（推断：concord 无 eBPF 类型）；进程 owner / 源 MAC 核心 `FlowMeta` 无字段，算出不传（gap）。UDP 收包循环 L11u1–L11u6 在 `tc/src/tc_udp_loop.rs`（loopUDPIn OOB 单读路径、`ProdListener::udp_receiver`、Close 以 shutdown 唤醒 recvmsg），每条一单测；recvmmsg/GRO 批读（oob_batch_linux.go）未移植（同一循环的快路径）。未做：ext 起 UDP 收包循环——其 NewPacket 交 udpNat（NAT 服务、udpClientTable、tcPacketWriter 归 B1d），在 B1d 前起循环只会读后丢，故不起。生产 PrepareTC 在 TC 对象未嵌入前必然失败，见 N3 |
 
 ## StartTcDataPlane（D2–D6 细化）
 
@@ -58,10 +58,10 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 |---|---|---|---|
 | N1 | Android 构建（`target_os = "android"`）用 Compact 容量 8192，其它 0（默认 32768） | NetProxy 打包的 sing-box 内核以 `GOOS=android GOARCH=arm64` 构建（.github/workflows/update-resources.yml:100-108），所以走 lifecycle_start.go:312-314 的 Compact 分支 | 与 NetProxy 实际运行条件一致 |
 | N2 | `fakeip_icmp: reply` 时生产 PrepareTC 拒绝：`TC eBPF ICMP echo reply is not available in this build` | NetProxy 允许 `fakeip_icmp` = off/reply（src/netproxyd/internal/inbound/ebpf.go:22），reply 时 sing-ebpf 加载 ICMP 对象，加载失败整个 TC 启动失败（tc.go:480-486 `E.Errors(err, backend.Close())`） | ICMP 对象本移植未加载（dataplane_ops_prod.rs 已登记）；失败而不是静默不回 ICMP，与上游加载失败的结果一致 |
-| N3 | 生产 TC 对象来源可注入；二进制里尚未嵌入 TC `.o` 时 PrepareTC 返回 `TC eBPF objects are not built into this binary` | NetProxy 用 sing-ebpf 的 bpf2go 内嵌对象（BPFGen.LoadTC），没有「无对象」状态 | 嵌入（build.rs 编 ebpf-progs）属对象加载侧；在此之前启动失败比带监听但无数据面安全（也避开 L11） |
+| N3 | 生产 TC 对象来源可注入；`tc/build.rs` 在 `CORE_EBPF_TC_OBJ_DIR`（含 `tc.o` / `tc_storage.o` / `private_lookup.o`，CI 由 ebpf-progs 编出）存在时把三个对象 8 字节对齐嵌入，`built_in_tc_objects()` 给出 Some，`later_loads` 由此取 private_lookup（K2 生产来源）；未设该变量的构建仍为 None → PrepareTC 返回 `TC eBPF objects are not built into this binary` | NetProxy 用 sing-ebpf 的 bpf2go 内嵌对象（BPFGen.LoadTC），没有「无对象」状态 | 对齐 NetProxy：发布构建（core 作业）嵌入；无对象构建保留明确失败。**排序：含嵌入的分支须在 L11（TC 监听 accept 循环）合入后再合**，否则生产会出现「有监听无人接」。单测 `n3_*`（prepare_prod_tests.rs） |
 
 
 ## 交接备注
 
-- b1b-b 的 wip/feat/b1b-b7k@57bf996（未审）给 `AyaTcLoader` 加了 `later_loads`；合入后 `prepare_prod::prepare_tc_backend` 构造 loader 时要传 `Some(AyaLaterLoads::new(objects.private_lookup))`。`TcObjectBytes.private_lookup` 已预留，生产来源（连同 tc/tc_storage）未定（N3）。
+- b1b-b 的 wip/feat/b1b-b7k@57bf996（未审）给 `AyaTcLoader` 加了 `later_loads`；合入后 `prepare_prod::prepare_tc_backend` 构造 loader 时要传 `Some(AyaLaterLoads::new(objects.private_lookup))`。已接（merge b7k@f0bcb1a，`prepare_prod::later_loads`）；生产来源（连同 tc/tc_storage）见 N3（wip/feat/b1b-n3-embed）。
 - ext 只在 CI `core-ebpf-ext` 作业编译；本机未编译 ext（推断：类型已按 tc crate 公开 API 核对）。

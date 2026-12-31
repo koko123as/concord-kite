@@ -1,0 +1,586 @@
+//! B1d: the TC listeners' UDP datagrams (sing-box e04d310 `protocol/ebpf/tc_listener.go::
+//! NewPacket` → `tc_connection.go::{newTCPacket, newTCPacket0, prepareTCPacket,
+//! prepareTCPacketConnection, deleteTCAssignments}` → `udp_nat.go::udpNATService` →
+//! `inbound_connection.go::NewPacketConnectionEx`). The rules are in the crates:
+//! `core_ebpf_tc::{tc_udp_loop (L11u), tc_conn (U2-U7), udp_reply_socket (R1-R4)}` and
+//! `core_ebpf_udp_nat::{service, client_state, tc_packet_writer (W1-W7)}`; this module joins
+//! them and hands each session's datagrams to the core.
+//!
+//! Behaviour list (one test each below where it runs without the core's engine):
+//! - D1 the client state's TC calls are the TC backend's UDP calls: the assignment lookup (a
+//!   stale one is `AssignmentStale`), the return and reply routes, the release of a handle
+//!   (udp_client_state.go over tc_assignment.go / tc_return.go).
+//! - D2 an assignment's shared path, source MAC (only when valid) and socket cookie are read from
+//!   the map value (`commonEBPF.TCAssignment`).
+//! - D3 `prepareTCPacket` binds the datagram's assignment on `loadOrCreate(key)` with interface
+//!   index 0 over the current backend; without one: `TC eBPF backend is closed`
+//!   (tc_connection.go:135-136).
+//! - D4 a new session claims its own client state generation and writes through
+//!   `tcPacketWriter`; its close deletes the state, releases its retained return routes and
+//!   deletes its TC assignments that still match, EBADF quiet, other errors warned
+//!   `delete TC eBPF UDP assignment: …` (tc_connection.go:171-219).
+//! - D5 the session goes to the core (`router.RoutePacketConnectionEx`): each datagram is one
+//!   `handle_udp` with the listener's inbound, the client as source, the original destination,
+//!   and the session's own connection id (one NAT session is one core flow); the core's replies
+//!   go through the session's writer from the address the application sent to, and the core's
+//!   end of the session closes it (`conn.handleClose`) (inbound_connection.go:175-192,
+//!   udp_nat.go:258).
+//! - D6 each started UDP listener runs its read loop (`listener.Start` → `go loopUDPIn`), each
+//!   datagram going to `tcListenerHandler.NewPacket` (`newTCPacket(…, takeOwnership=false)`, the
+//!   NAT copies it).
+//!
+//! Decisions (推断):
+//! - the NAT service is built and started when the loops start, and closes when the last loop
+//!   ends (its owner drops it); upstream builds it idle with the inbound and starts it in
+//!   `Start` — the same life for a started listener.
+//! - `newTCUDPReplySocket`'s self-bypass registration (tc_connection.go:425-445) is not wired
+//!   yet: the reply sockets are opened in the TC namespace, whose traffic the self-bypass does
+//!   not steer; registered as a gap for review.
+//! - the core's flow carries no process owner or source MAC (concord FlowMeta), so D5 passes
+//!   neither (as for TCP, review §145).
+//! - `takeOwnership = true` (U7's other branch) is reached upstream only from the main listener's
+//!   batch read (`Inbound.NewOOBPacketBatch`, inbound_connection.go:112-123), which this build
+//!   does not have; [`NatSink`] implements both branches over the service.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use concord_common::meta::{next_conn, InboundInfo, UdpFlow};
+use concord_common::{Address, FlowHandler, UdpPayload, UdpReply};
+use core_ebpf_config::runtime_diagnostics::{EbpfUdpNatDiagnostics, EbpfUdpReplySocketDiagnostics};
+use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
+use core_ebpf_config::warning_limiter::WarningLimiter;
+use core_ebpf_selfbypass::SelfBypass;
+use core_ebpf_tc::assignment_store::{AssignmentError, TcReturnHandle, PROTOCOL_UDP};
+use core_ebpf_tc::backend::TcBackend;
+use core_ebpf_tc::delivery_prod::TcNamespace;
+use core_ebpf_tc::tc_conn::{
+    tc_listener_new_packet, AssignmentLookupCounters, TcAssignValue, TcConnWarnings, TcPacketEnv, TcUdpNatSink,
+    PATH_SHARED,
+};
+use core_ebpf_tc::tc_start::CurrentTcBackend;
+use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
+use core_ebpf_tc::udp_reply_socket::{new_tc_udp_reply_socket, register_reply_socket};
+use core_ebpf_udp_nat::client_state::{self as cs, ClientStateError, TcAssignmentCleanup, UdpClientTable};
+use core_ebpf_udp_nat::reply_socket_pool::{Cleanup, UdpReplySocketPool};
+use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
+use core_ebpf_udp_nat::tc_packet_writer::TcPacketWriter;
+
+use crate::interfaces::InboundWorkers;
+use crate::tc_dataplane::TcListeners;
+
+/// D2: `commonEBPF.TCAssignment` for the client state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcAssign(pub TcAssignValue);
+
+impl cs::TcAssignment for TcAssign {
+    fn last_seen_ns(&self) -> u64 {
+        self.0.last_seen_ns
+    }
+    fn set_last_seen_ns(&mut self, ns: u64) {
+        self.0.last_seen_ns = ns;
+    }
+    fn is_shared_path(&self) -> bool {
+        self.0.path == PATH_SHARED
+    }
+    fn source_mac(&self) -> Option<[u8; 6]> {
+        (self.0.source_mac_valid != 0).then_some(self.0.source_mac)
+    }
+    fn socket_cookie(&self) -> u64 {
+        self.0.socket_cookie
+    }
+}
+
+/// D1: the TC backend's UDP calls for the client state.
+#[derive(Clone)]
+pub struct TcUdpBackend(pub Arc<TcBackend>);
+
+/// D1: `ErrTCAssignmentStale` stays recognisable; anything else keeps its text.
+pub fn assignment_error(e: AssignmentError) -> ClientStateError {
+    match e {
+        AssignmentError::Stale => ClientStateError::AssignmentStale,
+        e => ClientStateError::Backend(e.to_string()),
+    }
+}
+
+impl cs::TcBackend for TcUdpBackend {
+    type Assignment = TcAssign;
+    type Return = TcReturnHandle;
+    fn lookup_assignment(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+        index: u32,
+    ) -> Result<TcAssign, ClientStateError> {
+        self.0
+            .store()
+            .lookup_assignment(PROTOCOL_UDP, client, destination, index, false)
+            .map(TcAssign)
+            .map_err(assignment_error)
+    }
+    fn acquire_return_route(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+    ) -> Result<TcReturnHandle, ClientStateError> {
+        self.0
+            .store()
+            .acquire_return_route(PROTOCOL_UDP, client, destination)
+            .map_err(|e| ClientStateError::Backend(e.to_string()))
+    }
+    fn acquire_reply_route(
+        &self,
+        original: &TcReturnHandle,
+        destination: SocketAddr,
+    ) -> Result<TcReturnHandle, ClientStateError> {
+        self.0.store().acquire_reply_route(original, destination).map_err(|e| ClientStateError::Backend(e.to_string()))
+    }
+    fn release_return(&self, handle: TcReturnHandle) {
+        handle.release();
+    }
+}
+
+/// tc_connection.go:215 `errors.Is(err, unix.EBADF)`: the closed backend and a kernel EBADF alike
+/// (review W-3).
+fn is_ebadf(e: &AssignmentError) -> bool {
+    e.errno().map(|e| e.0) == Some(libc::EBADF)
+}
+
+pub type Table = UdpClientTable<TcAssign, TcReturnHandle>;
+/// The listener's UDP NAT service (`i.udpNat`).
+pub type TcUdpNat = UdpNatService<(), ()>;
+
+/// What the TC UDP path needs from the inbound (`*Inbound` in tc_connection.go).
+pub struct TcUdpDeps {
+    pub handler: Arc<dyn FlowHandler>,
+    pub inbound: InboundInfo,
+    pub backend: CurrentTcBackend,
+    pub workers: Arc<Mutex<InboundWorkers>>,
+    pub counters: Arc<AssignmentLookupCounters>,
+    pub warnings: Arc<TcConnWarnings>,
+    pub namespace: Arc<Mutex<Option<Arc<TcNamespace>>>>,
+    /// `ebpf.udp_fragment`
+    pub udp_fragment: bool,
+    /// `dialer.EBPFSelfBypassRegistryFrom(i.networkManager)`
+    pub self_bypass: Option<Arc<SelfBypass>>,
+    pub runtime: tokio::runtime::Handle,
+    /// `i.udpClientTable`, `i.udpReplySockets`
+    pub table: Arc<Table>,
+    pub sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+    /// `udpWarnings.replySocketCapacity`, `udpWarnings.cleanup`
+    pub capacity_warning: Arc<WarningLimiter>,
+    pub cleanup_warning: WarningLimiter,
+}
+
+impl TcUdpDeps {
+    /// `newTCUDPReplySocket` (R1-R4, self-bypass S1-S4) as the pool's factory.
+    fn reply_socket(&self, source: SocketAddr) -> io::Result<(UdpSocket, Option<Cleanup>)> {
+        let ns = self.namespace.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        new_tc_udp_reply_socket(ns.as_deref(), source, self.udp_fragment)
+            .and_then(|s| register_reply_socket(self.self_bypass.as_ref(), s))
+            .map_err(|e| io::Error::other(e.message))
+    }
+
+    /// D4: tc_connection.go:194-219 `deleteTCAssignments`.
+    fn delete_tc_assignments(&self, key: &UdpSessionKey, assignments: Vec<TcAssignmentCleanup<TcAssign>>) {
+        if assignments.is_empty() || !matches!(key.scope, UdpSessionScope::LocalTc | UdpSessionScope::SharedTc) {
+            return;
+        }
+        let Some(backend) = self.backend.get() else { return };
+        if backend.is_closed() {
+            return;
+        }
+        for c in assignments {
+            let r = backend.store().remove_assignment_if_match(
+                PROTOCOL_UDP,
+                key.source,
+                c.destination,
+                c.key_interface_index,
+                c.assignment.0,
+            );
+            match r {
+                Ok(_) => {}
+                Err(e) if is_ebadf(&e) => {}
+                Err(e) => {
+                    self.cleanup_warning.warn(&format!("delete TC eBPF UDP assignment: {e}"), |l| tracing::warn!("{l}"))
+                }
+            }
+        }
+    }
+
+    /// D4: tc_connection.go:171-192 `prepareTCPacketConnection`.
+    fn prepare(self: &Arc<Self>, key: &UdpSessionKey) -> Option<Prepared<()>> {
+        let state = self.table.claim_nat_state(key);
+        let (factory_deps, backend) = (self.clone(), self.backend.clone());
+        let writer = TcPacketWriter {
+            key: *key,
+            client_state: state.clone(),
+            table: self.table.clone(),
+            sockets: self.sockets.clone(),
+            factory: Arc::new(move |source| factory_deps.reply_socket(source)),
+            custom_factory: false,
+            backend: Arc::new(move || backend.get().map(TcUdpBackend)),
+            capacity_warning: self.capacity_warning.clone(),
+            warn: Arc::new(|l| tracing::warn!("{l}")),
+        };
+        let (deps, key) = (self.clone(), *key);
+        let on_close: OnClose = Box::new(move |_cause| {
+            let cleanup = deps.table.delete_with_cleanup(&key, &state);
+            for handle in cleanup.tc_returns {
+                handle.release();
+            }
+            deps.delete_tc_assignments(&key, cleanup.tc_assignments);
+        });
+        Some(Prepared { context: (), writer: Arc::new(writer), on_close: Some(on_close) })
+    }
+
+    /// D5: `NewPacketConnectionEx` → the core.
+    fn new_session(self: &Arc<Self>, session: NewSession<()>) {
+        let reply: Arc<dyn UdpReply> = Arc::new(NatReply { conn: session.conn.clone() });
+        let forward = Arc::new(CoreForward { deps: self.clone(), conn_id: next_conn(), source: session.source, reply });
+        session.conn.set_handler(forward);
+    }
+
+    /// The service over these deps (`newUDPNATService(inbound, preparePacketConnection, timeout)`).
+    pub fn nat(self: &Arc<Self>, timeout: std::time::Duration) -> Arc<TcUdpNat> {
+        let (a, b) = (self.clone(), self.clone());
+        Arc::new(UdpNatService::new(move |s| a.new_session(s), move |key, _, _, _: &()| b.prepare(key), timeout))
+    }
+}
+
+impl TcPacketEnv for TcUdpDeps {
+    fn request_maintenance(&self) {
+        if let Some(janitor) = &self.workers.lock().unwrap_or_else(|e| e.into_inner()).janitor {
+            janitor.request();
+        }
+    }
+    fn counters(&self) -> &AssignmentLookupCounters {
+        &self.counters
+    }
+    fn warnings(&self) -> &TcConnWarnings {
+        &self.warnings
+    }
+    fn warn(&self, line: String) {
+        tracing::warn!("{line}");
+    }
+    /// D3
+    fn bind_tc_assignment(
+        &self,
+        key: &UdpSessionKey,
+        client: SocketAddr,
+        destination: SocketAddr,
+        assignment: &TcAssignValue,
+    ) -> Result<(), String> {
+        bind_tc_assignment(&self.table, self.backend.get(), key, client, destination, assignment)
+    }
+}
+
+/// D3 over a table and the current backend.
+pub fn bind_tc_assignment(
+    table: &Table,
+    backend: Option<Arc<TcBackend>>,
+    key: &UdpSessionKey,
+    client: SocketAddr,
+    destination: SocketAddr,
+    assignment: &TcAssignValue,
+) -> Result<(), String> {
+    let Some(backend) = backend else { return Err("TC eBPF backend is closed".into()) };
+    table
+        .load_or_create(key)
+        .bind_tc_assignment(&TcUdpBackend(backend), client, destination, 0, &TcAssign(*assignment))
+        .map_err(|e| e.to_string())
+}
+
+/// D5: the core's reply path of one session.
+struct NatReply {
+    conn: Arc<UdpNatConn>,
+}
+
+impl UdpReply for NatReply {
+    fn poll_write_back(&self, _cx: &mut Context<'_>, payload: &[u8], from: &Address) -> Poll<io::Result<()>> {
+        let Address::Socket(from) = from else {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, "TC eBPF UDP reply from a domain")));
+        };
+        Poll::Ready(self.conn.write_packet(payload, *from))
+    }
+    fn session_ended(&self) {
+        self.conn.handle_close(None);
+    }
+}
+
+/// D5: a session's datagrams into the core.
+struct CoreForward {
+    deps: Arc<TcUdpDeps>,
+    conn_id: u64,
+    source: SocketAddr,
+    reply: Arc<dyn UdpReply>,
+}
+
+impl UdpNatPacketHandler for CoreForward {
+    fn new_packet(&self, data: Vec<u8>, destination: SocketAddr) {
+        let _runtime = self.deps.runtime.enter();
+        let flow = UdpFlow {
+            inbound: &self.deps.inbound,
+            src: self.source,
+            conn: self.conn_id,
+            dst: Address::from(destination),
+            dscp: 0,
+        };
+        self.deps.handler.handle_udp(flow, UdpPayload::Borrowed(&data), &self.reply);
+    }
+}
+
+/// K8 (review §153): interface_events.go:57-60 — on a network change the listener's UDP NAT is
+/// purged (`i.udpNat.Purge()`, nil-safe, udp_nat.go:457-463) and its reply sockets reset
+/// (`udpReplySockets.reset()`, udp_reply_socket_pool.go:135-138 → deadline_pool.go:404-409).
+/// Decision (推断): the reset never fails here — closing a pooled entry drops the socket and runs
+/// its cleanup, neither of which reports an error (Go joins `UDPConn.Close` errors). The NAT is
+/// held weakly, so a listener whose loops ended is not kept alive by the interface loop; the
+/// shared packet-rewrite NAT is not purged here (K3).
+#[derive(Clone, Default)]
+pub struct TcUdpResets(Arc<Mutex<Option<UdpResetTargets>>>);
+
+struct UdpResetTargets {
+    nat: std::sync::Weak<TcUdpNat>,
+    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+}
+
+impl TcUdpResets {
+    /// What the started UDP path registers (B1d D6).
+    pub fn set(&self, nat: &Arc<TcUdpNat>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(UdpResetTargets { nat: Arc::downgrade(nat), sockets: sockets.clone() });
+    }
+}
+
+impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
+    fn purge_udp_nat(&mut self) {
+        let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
+        if let Some(nat) = nat {
+            nat.purge();
+        }
+    }
+    fn reset_udp_reply_sockets(&mut self) -> Result<(), String> {
+        let sockets = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| t.sockets.clone());
+        if let Some(sockets) = sockets {
+            sockets.reset();
+        }
+        Ok(())
+    }
+}
+
+/// What `GET /ebpf` reads of the started UDP path (N1–N5, `crate::diagnostics_snapshot`): the
+/// listener's UDP NAT (held weakly, like [`TcUdpResets`], so the snapshot never keeps a listener
+/// whose loops ended alive), its client-state table and its reply-socket pool.
+#[derive(Clone, Default)]
+pub struct TcUdpStats(Arc<Mutex<Option<UdpStatTargets>>>);
+
+struct UdpStatTargets {
+    nat: std::sync::Weak<TcUdpNat>,
+    table: Arc<Table>,
+    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+}
+
+/// diagnostics_snapshot.go:326, :328, :376 for the local (TC) path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UdpStatsView {
+    /// `i.udpClientTable.count()`
+    pub session_count: i64,
+    /// `i.udpNat.diagnostics()` (zero for a nil service, udp_nat.go:505-507)
+    pub nat: EbpfUdpNatDiagnostics,
+    /// `i.udpReplySockets.snapshot()`
+    pub reply_sockets: EbpfUdpReplySocketDiagnostics,
+}
+
+impl TcUdpStats {
+    /// What the started UDP path registers (B1d D6).
+    pub fn set(&self, nat: &Arc<TcUdpNat>, table: &Arc<Table>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(UdpStatTargets { nat: Arc::downgrade(nat), table: table.clone(), sockets: sockets.clone() });
+    }
+
+    /// The current readings; all zero before the UDP path started (N3).
+    pub fn read(&self) -> UdpStatsView {
+        let targets = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| (t.nat.upgrade(), t.table.clone(), t.sockets.clone()));
+        let Some((nat, table, sockets)) = targets else {
+            return UdpStatsView::default();
+        };
+        UdpStatsView {
+            session_count: table.count() as i64,
+            nat: nat.map(|n| n.diagnostics()).unwrap_or_default(),
+            reply_sockets: sockets.snapshot(),
+        }
+    }
+}
+
+/// `udpNat.NewPacketBuffer` / `udpNat.NewPacket` for `newTCPacket0` (U7).
+pub struct NatSink<'a>(pub &'a TcUdpNat);
+
+impl TcUdpNatSink for NatSink<'_> {
+    fn new_packet_buffer(&mut self, key: UdpSessionKey, buffer: Vec<u8>, source: SocketAddr, destination: SocketAddr) {
+        self.0.new_packet_buffer(key, buffer, source, destination, &());
+    }
+    fn new_packet(&mut self, key: UdpSessionKey, payload: &[u8], source: SocketAddr, destination: SocketAddr) {
+        self.0.new_packet(key, &[payload], source, destination, &());
+    }
+}
+
+/// D6: `listener.Start` for each started UDP listener of the set: its read loop (L11u) on its
+/// own thread, the errors logged as the listener's; each datagram is `tcListenerHandler.NewPacket`.
+pub fn start_tc_udp_loops(listeners: &TcListeners, deps: &Arc<TcUdpDeps>, nat: &Arc<TcUdpNat>) -> Result<(), String> {
+    let set = listeners.lock().unwrap_or_else(|e| e.into_inner());
+    for listener in [&set.udp4, &set.udp6].into_iter().flatten() {
+        let Some(receiver) = listener.udp_receiver() else { continue };
+        let (deps, nat) = (deps.clone(), nat.clone());
+        spawn_udp_read_loop(
+            receiver,
+            |line| tracing::error!("{line}"),
+            move |payload, oob, source| {
+                let backend = deps.backend.get();
+                tc_listener_new_packet(backend.as_deref(), &*deps, payload, oob, source, &mut |k, p, s, d| {
+                    NatSink(&nat).new_packet(k, p, s, d)
+                });
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_ebpf_udp_nat::client_state::TcAssignment as _;
+
+    /// D4 (W-3) — tc_connection.go:215: no cleanup warning for any EBADF, warned otherwise.
+    #[test]
+    fn d4_delete_assignment_ebadf_is_quiet() {
+        // the errno type is not re-exported to this crate; take it from the closed error
+        let ebadf = AssignmentError::Closed.errno().unwrap();
+        let errno = |n| {
+            let mut e = ebadf;
+            e.0 = n;
+            e
+        };
+        assert!(is_ebadf(&AssignmentError::Closed));
+        assert!(is_ebadf(&AssignmentError::Kernel(errno(libc::EBADF))));
+        assert!(!is_ebadf(&AssignmentError::Kernel(errno(libc::EPERM))));
+        assert!(!is_ebadf(&AssignmentError::NotFound(errno(libc::ENOENT))));
+        assert!(!is_ebadf(&AssignmentError::ClaimUnavailable));
+    }
+
+    /// D2 — commonEBPF.TCAssignment fields
+    #[test]
+    fn d2_assignment_fields() {
+        let mut v = TcAssignValue { socket_cookie: 9, last_seen_ns: 5, path: PATH_SHARED, ..Default::default() };
+        let mut a = TcAssign(v);
+        assert!(a.is_shared_path());
+        assert_eq!((a.socket_cookie(), a.last_seen_ns(), a.source_mac()), (9, 5, None));
+        a.set_last_seen_ns(7);
+        assert_eq!(a.0.last_seen_ns, 7);
+        v.source_mac = [1, 2, 3, 4, 5, 6];
+        v.source_mac_valid = 1;
+        v.path = PATH_SHARED.wrapping_add(1);
+        let a = TcAssign(v);
+        assert_eq!(a.source_mac(), Some([1, 2, 3, 4, 5, 6]));
+        assert!(!a.is_shared_path());
+    }
+
+    /// D1 — a stale assignment stays recognisable
+    #[test]
+    fn d1_stale_assignment() {
+        assert_eq!(assignment_error(AssignmentError::Stale), ClientStateError::AssignmentStale);
+        assert!(matches!(assignment_error(AssignmentError::Closed), ClientStateError::Backend(_)));
+    }
+
+    /// K8 — interface_events.go:57-60: nothing registered is a no-op; registered, the pool's
+    /// sockets are closed and the NAT purged; a dropped NAT is not purged.
+    #[test]
+    fn k8_network_reset_hooks() {
+        use core_ebpf_tc::interfaces::NetworkResetHooks;
+        let mut r = TcUdpResets::default();
+        r.purge_udp_nat();
+        assert!(r.reset_udp_reply_sockets().is_ok());
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        let lease =
+            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        assert!(lease.value().socket().is_some());
+        r.set(&nat, &sockets);
+        r.purge_udp_nat();
+        assert!(r.reset_udp_reply_sockets().is_ok());
+        assert!(lease.value().socket().is_none());
+        assert!(!nat.is_closed());
+        drop(nat);
+        r.purge_udp_nat();
+    }
+
+    /// N3, N4, N5 — udp_nat.go:505-507, diagnostics_snapshot.go:326, :328, :376: nothing before
+    /// the UDP path starts; then the client table's count, the NAT's diagnostics and the pool's
+    /// snapshot; a NAT whose loops ended reads as a nil service.
+    #[test]
+    fn n3_n5_udp_stats_read_the_started_path() {
+        let stats = TcUdpStats::default();
+        assert_eq!(stats.read(), UdpStatsView::default());
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        let table: Arc<Table> = Arc::default();
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        stats.set(&nat, &table, &sockets);
+        let v = stats.read();
+        assert_eq!((v.session_count, v.reply_sockets.count), (0, 0));
+        assert_eq!(v.nat, nat.diagnostics());
+        assert!(v.nat.queue_byte_capacity > 0, "the service's byte limit, not a nil service");
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalTc,
+            socket_cookie: 1,
+            interface_index: 0,
+        };
+        let _state = table.load_or_create(&key);
+        let _lease =
+            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        let v = stats.read();
+        assert_eq!((v.session_count, v.reply_sockets.count, v.reply_sockets.peak), (1, 1, 1));
+        drop(nat);
+        let v = stats.read();
+        assert_eq!(v.nat, EbpfUdpNatDiagnostics::default());
+        assert_eq!(v.session_count, 1);
+    }
+
+    /// D3 — tc_connection.go:135-136 without a backend
+    #[test]
+    fn d3_bind_without_backend() {
+        let table = Table::default();
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalTc,
+            socket_cookie: 1,
+            interface_index: 0,
+        };
+        let r = bind_tc_assignment(
+            &table,
+            None,
+            &key,
+            key.source,
+            "1.1.1.1:53".parse().unwrap(),
+            &TcAssignValue::default(),
+        );
+        assert_eq!(r.unwrap_err(), "TC eBPF backend is closed");
+        assert_eq!(table.count(), 0);
+    }
+}

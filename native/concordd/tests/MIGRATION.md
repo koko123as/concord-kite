@@ -545,7 +545,7 @@ sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 每个 attachment 的 `attachment` 选择（`attachment.selection`：TCX 先试被拒 → clsact `Verify("clsact","attach")`，tc_dataplane.go:491-493、566-630） | 未报：本移植不做 TCX（规则「TCX 不做」），每个 attachment 都走 clsact，不记录选择过程 | 不移植（TCX 不做）；若以后需要，按 clsact 已验证固定写 `requested=auto, selected=clsact, stage=attach` 并加用例对照 Go 无 TCX 内核的输出 |
-| 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 未报：交付链路的 redirect 选择尚未从 `ProdDelivery` 暴露给诊断 | 待 B2d（StartTcDataPlane/EnableTcBackend）把交付链路的选择接到诊断时补，同时加对照 Go 的用例 |
+| 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 已报（D12，fix/r16-d12-shared-redirect）：`attachment_diagnostics` 取 plane 交付链路 hooks 的 `shared_redirect`，规则同 Go | 用例 `dataplane_prod::tests::s6a_d12_shared_redirect_selection`；本行不再是缺口 |
 
 ## concordd：eBPF 入站设置的拒绝文本按 NetProxy（fix/netproxy-r14-validate）
 
@@ -560,6 +560,7 @@ EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变
 | `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
 | `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
 | `src/gen.rs` `gen_root_policy` 的 `接管 Root 进程需在 include-android-user 中包含 Android 用户 0` | 同名用例，期望改为 NetProxy 原文 `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0` | inbound/config.go:303（review §98 建议）；docs/ebpf-config.md §12.2 同步 |
+| `src/settings.rs` `include_android_user_takes_user_ids` 的 `"4294967295"` 可接受、`-1`/`4294967296`/`99999999999` 报 kite 文本 | 同名用例，上限改 42948；越界（含 -1）期望 `invalid include-android-user: <值>`，非整数期望 `… 每项要是 0 到 42948 的整数` | d7 用户 2026-12-31 拍板；sing-box e04d310 protocol/ebpf/config.go:181-185；用例数不减，新增 d7_include_android_user_bound_is_sing_box_max_android_user |
 
 ## core-ebpf：B7 原生 netkit 加载与 direct-listener reload（wip/feat/b1b-b6 决策 + wip/feat/b1b-b7k 内核侧）
 
@@ -615,3 +616,37 @@ k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。
 | 用例 | 处理 | 理由 |
 |---|---|---|
 | `tc/src/policy.rs` `tests::dynamic_flags_publish_and_roll_back` | 随函数删除 | 被测函数无上游对应、无调用者；若以后上游加运行时 TC 策略入口，按其源码重新移植并加用例 |
+
+## core-ebpf：GET /ebpf 键名用 adapter encoding/json 而非 protojson（fix/r16-d8-status，review §134.2）
+
+外壳同 daemon（sing-box e04d310 started_service_ebpf.go:19 `EBPFDiagnosticsResponse{SchemaVersion: 40}`），但键名与时间编码沿用
+adapter/ebpf.go:94-110 的 encoding/json 标签。不是退役用例，是有意的输出差异。
+
+| 上游行为 | 现状 | 理由 |
+|---|---|---|
+| `sing-box api ebpf` 以 protojson `UseProtoNames`+`EmitUnpopulated` 输出（cmd_api_ebpf.go:37-41），proto 名为 camelCase（started_service.proto:892-896、:973-994：`schemaVersion`、`inbounds`、`kernelRuntime`、`observedAt`…），int64（`observedAt` 毫秒）为 JSON 字符串 | `ext/src/diagnostics.rs` 回 `{schema_version, inbounds, kernel_runtime}`，条目为 `config::runtime_diagnostics` 的 snake_case 键、`observed_at` 时间文本、omitempty；用例 `diagnostics::tests::h7_response_shape_and_upstream_keys` | NetProxy 不读 `api ebpf`/GET /ebpf（dfa0788 无 `schemaVersion`/`kernelRuntime` 引用），concordd 诊断走 `tools ebpf status --json`；改 protojson 需重写全部字段命名、int64 字符串化与全字段输出，无消费者收益 |
+
+## core-ebpf：L11 ext 的 inbound 类型与 UDP 批读（wip/feat/r17-l11-ext，review §142 非阻塞）
+
+`ext/src/tc_conn.rs`：上游 TC 监听收到的流以 sing-box inbound 类型 `ebpf`（e04d310 `constant/proxy.go:5` `TypeEBPF`）进路由；
+concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字取监听名（`TcConnDeps::inbound_info`）。
+`tc/src/tc_udp_loop.rs`：上游 Linux 上 `loopUDPIn`（listener_udp.go:110-120）先建
+`udpio.NewOOBPacketBatchReadWaiter`（`common/udpio/oob_batch_linux.go:69-84`：recvmmsg 批读、`UDP_GRO`、`SO_RXQ_OVFL`）走
+`loopUDPInOOBBatch`；本移植只有单次 `recvmsg` 路径（L11u1–6，即上游批读器建不成时的路径）。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| eBPF 流的 inbound 类型是 `ebpf`，按类型的规则（如 `IN-TYPE,TPROXY`）不命中它（constant/proxy.go:5） | inbound 类型为 TProxy：`IN-TYPE,TPROXY` 类规则会命中 eBPF 流；按名字（NetProxy 的 `inbound: ebpf-in`）路由不受影响 | 用例 `tc_conn::tests::inbound_info_is_tproxy_named` 锁定现状；concord 有 eBPF inbound 类型后改用它并改该用例 |
+| Linux 上 UDP 以 recvmmsg 批读，开 `UDP_GRO` 时一次读出 GRO 合并段再拆分，开 `SO_RXQ_OVFL`（oob_batch_linux.go:69-84） | 每个数据报一次 `recvmsg`（16 KiB 缓冲 + 1024 字节 OOB），不开 GRO/RXQ_OVFL | 推断仅吞吐差异，逐报语义同上游非批路径（listener_udp.go:140-167）；以后移植批读器时加 B 系用例对照 oob_batch_linux.go |
+| `applyTCPAssignment` 把 `ProcessInfo`（按 `SocketCookie` 查 `lookupProcessInfo`）与 shared 路径的 `SourceMACAddress`（`SourceMACValid != 0` 时）写入路由元数据，供进程/MAC 类规则匹配（tc_connection.go:58-65） | 两者已计算（C6：`TcRouteMeta.process_socket_cookie`、`source_mac`）但未放入 FlowMeta：concord @7305c41 `meta.rs::FlowMeta` 无进程属主与源 MAC 字段，进程/MAC 类规则不命中 TC 流 | review §145 小注；concord FlowMeta 加这两个字段后在 `tcp_flow_meta` 传入，并加用例对照 tc_connection.go:58-65 |
+
+## API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）
+
+cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
+release.yml 该步注释），golden 已随 daemon 前进（本文件 `迁移（非删除）` 一段与 `settings-write`/`settings-crlf` 行登记过
+settings* 会多出失败），所以该步按设计只 grep `bench|passed`、不断步；不改测试、不加 pipefail。验收时 cgi 步以失败集合与下列
+14 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14），daemon 步须全绿。
+
+`auth-localhost`、`auth-origin-ok`、`status`、`settings`、`update-check`、`settings-ebpf-no-path`、
+`settings-ebpf-shared-no-iface`、`settings-ifaces`、`settings-after`、`status-running`、`settings-retired-key`、
+`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`

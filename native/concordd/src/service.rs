@@ -204,6 +204,45 @@ impl<'a> Svc<'a> {
         self.gen_err().lines().find(|l| l.contains(what)).unwrap_or("").to_string()
     }
 
+    /// d6 `service check-settings CANDIDATE`: the whole profile generated from the candidate
+    /// settings file (gen with CHECK_SETTINGS_ENV, to run/profile.check.yaml), then the core's own
+    /// check of it (`concord -t -c FILE --android`, bins/desktop check.rs), like NetProxy's
+    /// validateInboundTree (host/config_validation.go:20-41: Prepare into a temporary runtime dir,
+    /// then checkPreparedConfiguration, lifecycle_process.go:32-40 `sing-box check`). Last line:
+    /// `OK ...` or `ERROR <reason>`; nothing of the live profile is touched.
+    fn check_settings(&mut self, candidate: &str) -> i32 {
+        let out = self.run().join("profile.check.yaml");
+        let errp = self.run().join("gen.check.err");
+        let err = fs::File::create(&errp).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+        let mut c = Command::new(crate::util::self_exe(self.p));
+        c.arg("gen").arg(&out).env("CONCORD_DIR", &self.p.dir).env(crate::gen::CHECK_SETTINGS_ENV, candidate);
+        c.env("NO_SUB_DNS", if self.no_sub_dns { "1" } else { "" }).stderr(err);
+        let gen_ok = c.status().map(|s| s.success()).unwrap_or(false);
+        let gen_err = redact(&read_text(&errp).unwrap_or_default(), &self.tok);
+        let _ = fs::remove_file(&errp);
+        if !gen_ok {
+            let _ = fs::remove_file(&out);
+            let m = gen_err.lines().find(|l| l.contains("ERROR")).unwrap_or("ERROR: 生成配置失败").to_string();
+            self.say(&format!("ERROR {}", m.strip_prefix("ERROR: ").unwrap_or(&m)));
+            return 1;
+        }
+        let mut c = self.p.core_cmd("");
+        c.args(["-t", "-c"]).arg(&out).arg("--android").current_dir(self.run());
+        let o = run_limited(c, None, Duration::from_secs(60));
+        let _ = fs::remove_file(&out);
+        if o.code == 0 && !o.timed_out {
+            self.say("OK 配置检查通过");
+            return 0;
+        }
+        let why = if o.timed_out {
+            "超时（60 秒）".to_string()
+        } else {
+            core_check_reason(&o.stdout, &o.stderr, o.code)
+        };
+        self.say(&format!("ERROR 核心配置检查失败：{}", redact(&why, &self.tok)));
+        1
+    }
+
     /// one request to the core's controller (lib.sh api): (status, body) when it answered
     fn api(&self, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
         let port = self.ini.controller_port();
@@ -1020,6 +1059,18 @@ fn dechunk(b: &[u8]) -> Vec<u8> {
     o
 }
 
+/// d6: why `concord -t` refused a profile: its `{"error": ...}` line (check.rs prints it on
+/// stdout), else the last line of stderr (argument errors), else the exit status
+fn core_check_reason(stdout: &str, stderr: &str, code: i32) -> String {
+    let from_json = stdout.lines().rev().find_map(|l| {
+        let v = crate::json::parse(l.trim()).ok()?;
+        v.get("error").and_then(crate::json::Value::as_str).map(str::to_string)
+    });
+    from_json
+        .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| format!("exit status {code}"))
+}
+
 pub fn main(p: &Paths, args: &[String]) -> i32 {
     // started from the panel: keep the request (token header, query) out of the core's environment
     for k in [
@@ -1059,6 +1110,7 @@ pub fn main(p: &Paths, args: &[String]) -> i32 {
             s.me(&["service", "start"], false)
         }
         "apply" => s.apply(),
+        "check-settings" => s.check_settings(arg),
         "reload" => s.reload(),
         "rollback" => s.rollback(arg),
         "revisions" => {
@@ -1117,6 +1169,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// d6: the reason NetProxy runCoreCheck reports (lifecycle_process.go:42-55: the core's failure
+    /// line, else the exit error); for concord -t that is check.rs's {"error": ...} line
+    #[test]
+    fn d6_core_check_reason_takes_the_error_line() {
+        assert_eq!(core_check_reason("{\"error\":\"bad listener\"}\n", "", 1), "bad listener");
+        assert_eq!(core_check_reason("", "[ERROR] -t needs -c <file>\n\nUsage\n", 1), "Usage");
+        assert_eq!(core_check_reason("not json\n", "", 2), "exit status 2");
+    }
 
     #[test]
     fn message_like_sed() {

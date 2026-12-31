@@ -207,6 +207,12 @@ pub trait TcRuntime: TcDataPlaneOps + Send {
     fn close(&mut self) -> Result<(), TcError>;
     /// The interface loop's view (no trait upcasting needed by the caller's toolchain).
     fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps;
+    /// api.go:143-230 `TCDiagnostics` (tc_diagnostics.rs). The default is the zero snapshot the
+    /// test runtimes answer (sing-box runtime_test_fixture_test.go:23-25 sets only what a test
+    /// needs); both production runtimes implement it.
+    fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
+        crate::tc_diagnostics::TcDiagnostics::default()
+    }
 }
 
 /// D11: lifecycle_resources.go:204-217 `closeTakenTCDataPlane`: `Ok(())` with the slot empty, or
@@ -326,9 +332,20 @@ impl<B: UnstartedBackend> TcDataPlaneOps for UnstartedTcRuntime<B> {
     }
 }
 
+/// api.go:143-230 for `newUnstartedTCRuntime(backend)`: only the backend is set (no namespace,
+/// delivery, routing or attachments, priority 0), so only its snapshot is read (T1, T4).
+pub fn unstarted_tc_diagnostics(
+    backend: Option<crate::tc_diagnostics::BackendSnapshot>,
+) -> crate::tc_diagnostics::TcDiagnostics {
+    crate::tc_diagnostics::tc_diagnostics(crate::tc_diagnostics::TcDiagnosticsInput { backend, ..Default::default() })
+}
+
 impl TcRuntime for UnstartedTcRuntime<Arc<TcBackend>> {
     fn backend(&self) -> Option<Arc<TcBackend>> {
         self.backend.clone()
+    }
+    fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
+        unstarted_tc_diagnostics(self.backend.as_deref().map(crate::tc_diagnostics::BackendSnapshot::of))
     }
     fn close(&mut self) -> Result<(), TcError> {
         self.close_backend()
@@ -341,6 +358,9 @@ impl TcRuntime for UnstartedTcRuntime<Arc<TcBackend>> {
 impl TcRuntime for crate::dataplane_prod::ProdTcDataPlane {
     fn backend(&self) -> Option<Arc<TcBackend>> {
         self.plane.parts.backend.as_ref().map(|b| b.0.clone())
+    }
+    fn tc_diagnostics(&self) -> crate::tc_diagnostics::TcDiagnostics {
+        crate::dataplane_prod::ProdTcDataPlane::tc_diagnostics(self)
     }
     fn close(&mut self) -> Result<(), TcError> {
         crate::dataplane_prod::ProdTcDataPlane::close(self)

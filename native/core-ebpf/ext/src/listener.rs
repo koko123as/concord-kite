@@ -65,7 +65,11 @@ impl EbpfListener {
                 self_bypass_cgroup: false,
                 udp_nat: StartOnce::default(),
                 redirect: None,
-                start: StartState::default(),
+                start: {
+                    let mut start = StartState::default();
+                    start.listener_name = name.to_string();
+                    start
+                },
                 runtime: RuntimeState::default(),
             }),
         }))
@@ -118,6 +122,19 @@ impl Inner {
         // E.Errors over the hooks' and dependencies' errors: Resources::close's `(a | b)` is
         // expanded into this one, as closeResources' single E.Errors (lifecycle_close.go:84).
         cleanup::join_errors([resources_err, self_bypass_err.map(SingError::new)]).map_or(Ok(()), Err)
+    }
+
+    /// The running parts GET /ebpf reads (diagnostics_snapshot.rs S13).
+    fn diagnostics_runtime(&self) -> crate::diagnostics_snapshot::ListenerRuntime {
+        let owned = self.lock();
+        crate::diagnostics_snapshot::ListenerRuntime {
+            interfaces: owned.start.interfaces.clone(),
+            workers: owned.start.workers.clone(),
+            local_socket_assign: self.local_socket_assign(),
+            shared_socket_assign: self.spec.data_planes.shared == DataPlaneKind::SocketAssign,
+            udp: owned.start.udp_stats.clone(),
+            self_bypass: owned.self_bypass.as_ref().map(|t| t.registry().clone()),
+        }
     }
 
     fn retains(owned: &Owned) -> bool {
@@ -253,14 +270,22 @@ impl ExtensionListener for EbpfListener {
     }
 
     fn start(&self) -> Result<(), ExtError> {
-        self.0.start().map_err(|e| {
+        self.0.start().map_err(|e| -> ExtError {
             // Whatever the rollback could not release stays registered for a later retry.
             let _ = self.0.close();
             e.into()
-        })
+        })?;
+        // GET /ebpf (diagnostics_snapshot.rs S11).
+        let spec = crate::diagnostics_snapshot::SnapshotSpec::from_inbound(&self.0.name, &self.0.spec);
+        let runtime = self.0.diagnostics_runtime();
+        crate::diagnostics_snapshot::register_listener(crate::diagnostics::providers(), self.0.id, spec, move || {
+            runtime.view()
+        });
+        Ok(())
     }
 
     fn close(&self) -> Result<(), ExtError> {
+        crate::diagnostics::providers().unregister(self.0.id);
         self.0.close().map_err(Into::into)
     }
 }

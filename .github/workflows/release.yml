@@ -79,6 +79,30 @@ jobs:
           file "$obj"
           echo "CORE_EBPF_BPF_OBJ=$obj" >> "$GITHUB_ENV"
 
+      # N3: the TC objects core-ebpf-tc embeds (tc/build.rs reads CORE_EBPF_TC_OBJ_DIR): tc,
+      # tc_storage (tc with tc-storage) and private_lookup from ebpf-progs, for the core's arch
+      - name: TC eBPF objects (ebpf-progs, aarch64)
+        working-directory: native/core-ebpf/ebpf-progs
+        env:
+          AYA_BPF_TARGET_ARCH: aarch64
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bpf-progs
+        run: |
+          out="$RUNNER_TEMP/tc-objs"
+          mkdir -p "$out"
+          rel="$CARGO_TARGET_DIR/bpfel-unknown-none/release"
+          build() { cargo +nightly build --release -j1 -Z build-std=core --target bpfel-unknown-none "$@"; }
+          build --bin tc --bin private_lookup
+          cp "$rel/tc" "$out/tc.o"
+          cp "$rel/private_lookup" "$out/private_lookup.o"
+          build --bin tc --features tc-storage
+          cp "$rel/tc" "$out/tc_storage.o"
+          ls -l "$out"
+          if strings -a "$out"/*.o | grep -E "$HOME|$GITHUB_WORKSPACE|$RUNNER_TEMP|runner"; then
+            echo "build-host paths in the TC objects" >&2; exit 1
+          fi
+          "$GITHUB_WORKSPACE/tools/bpf-no-r11.sh" "$out"/*.o
+          echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
+
       # the checks the kited job ran on its object, now on the object the core embeds
       - name: Inspect the eBPF object
         run: |
@@ -234,11 +258,16 @@ jobs:
       # core-ebpf-tc (TC runtime: control rollback, LPM-gated policy updates, clsact attach plan,
       # janitor, interface-monitor hooks): pure decisions behind traits, unprivileged
       - name: TC runtime tests (unprivileged)
+        # N3: with the objects built above embedded (n3_built_in_objects_follow_the_build)
+        env:
+          CORE_EBPF_TC_OBJ_DIR: ${{ env.KITE_EBPF_OBJ_DIR }}
         run: cargo +stable test --release -j1 -p core-ebpf-tc
 
       # core-ebpf-tc #[ignore] privileged tests: the rtnetlink monitor sees a real veth link event
       # (uses `ip link`); only the test binary runs under sudo
       - name: TC runtime tests (privileged, sudo)
+        env:
+          CORE_EBPF_TC_OBJ_DIR: ${{ env.KITE_EBPF_OBJ_DIR }}
         run: >-
           cargo +stable test --release -j1 -p core-ebpf-tc
           --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
@@ -541,7 +570,8 @@ jobs:
           cargo +stable test --release --tests -- --nocapture
           BENCH=1 cargo +stable test --release --test api -- --nocapture | grep '^bench'
           # the frozen r8-fix29 shell CGI the API goldens were recorded from (busybox httpd): for
-          # comparison only
+          # comparison only. cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计（名单见
+          # native/concordd/tests/MIGRATION.md「cgi 对比步的已知漂移」）
           API_SERVER=cgi BENCH=1 cargo +stable test --release --test api -- --nocapture | grep -E '^bench|passed'
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}

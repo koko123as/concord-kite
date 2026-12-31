@@ -9,6 +9,9 @@ use crate::dataplane_close::DataPlaneParts;
 use crate::delivery_backend_prod::tests::{backend, prepared, Controls};
 use crate::prepare::kernel_name;
 
+#[path = "dataplane_prod_isolated_tests.rs"]
+mod isolated_paths;
+
 fn tc_backend() -> Arc<TcBackend> {
     Arc::new(backend(&prepared(true, true), vec![(kernel_name::TC_LOCAL_ETHERNET, 21)], None, &Controls::default()))
 }
@@ -185,6 +188,92 @@ fn s6_attachment_diagnostics() {
     p.plane.parts.attachments.clear();
 }
 
+/// S9 / tc_diagnostics T2-T9: api.go:143-230 over the plane's recorded parts — no namespace,
+/// routing or delivery here (empty network info, no link selections), the attachments' clsact
+/// mode and count, the plane's priority and the backend's snapshot; a closed backend answers no
+/// selections or lookup modes.
+#[test]
+fn s9_tc_diagnostics_over_the_plane() {
+    use crate::tc_diagnostics::{BackendSnapshot, TcNetworkInfo};
+    let b = tc_backend();
+    let mut p = plane_over(&b);
+    p.plane.parts.attachments = vec![
+        attachment("wlan0", 30, LinkFraming::Ethernet, InterfaceRole { local: true, shared: true }, 1),
+        attachment("rmnet0", 12, LinkFraming::Raw, InterfaceRole { local: true, shared: false }, 0),
+    ];
+    let d = p.tc_diagnostics();
+    assert_eq!(d.network_info, TcNetworkInfo::default());
+    assert_eq!((d.attachment_mode.as_str(), d.attachment_count, d.priority), ("clsact", 2, 1));
+    assert_eq!((d.retired_attachment_count, d.retired_delivery_count), (0, 0));
+    let want = BackendSnapshot::of(&b);
+    assert_eq!(d.listener_lookup_mode, want.tcp_listener_lookup_mode);
+    assert_eq!(d.listener_lookup_mode, b.tcp_listener_lookup_mode());
+    assert_eq!(d.udp_listener_lookup_mode, b.udp_listener_lookup_mode());
+    assert!(!d.selections.contains_key("delivery_link") && !d.selections.contains_key("shared_redirect"));
+    assert!(!d.selections.contains_key("udp_sk_lookup"));
+    assert_eq!(<ProdTcDataPlane as crate::tc_start::TcRuntime>::tc_diagnostics(&p), d);
+    p.plane.parts.attachments.clear();
+    b.close().unwrap();
+    let d = p.tc_diagnostics();
+    assert!(d.selections.is_empty() && d.listener_lookup_mode.is_empty() && !d.requires_rebuild);
+}
+
+/// S6a / D12: tc_dataplane.go:391-397 — `shared_redirect` per shared attachment only with a
+/// delivery link: the link's own selection (attempts included) on Ethernet, the ordinary
+/// `bpf_redirect` at `interface_classification` on a raw link; never for a local-only one.
+#[test]
+fn s6a_d12_shared_redirect_selection() {
+    use core_ebpf_selfbypass::selection::{BackendSelection, FallbackAttempt};
+    let both = InterfaceRole { local: true, shared: true };
+    let shared = InterfaceRole { local: false, shared: true };
+    let local = InterfaceRole { local: true, shared: false };
+    let attachments = vec![
+        attachment("wlan0", 30, LinkFraming::Ethernet, both, 1),
+        attachment("rmnet0", 12, LinkFraming::Raw, shared, 2),
+        attachment("eth0", 5, LinkFraming::Ethernet, local, 0),
+    ];
+    let peer = BackendSelection {
+        requested: "bpf_redirect_peer".into(),
+        probed: "available".into(),
+        verified: true,
+        selected: "bpf_redirect".into(),
+        stage: "delivery_link".into(),
+        fallback_reason: "peer probe failed".into(),
+        fallback_attempts: vec![FallbackAttempt {
+            candidate: "bpf_redirect_peer".into(),
+            stage: "probe".into(),
+            reason: "unsupported".into(),
+            detail: "EOPNOTSUPP".into(),
+        }],
+    };
+    // no delivery link: no shared_redirect anywhere
+    let d = attachment_diagnostics(&attachments, None);
+    assert!(d.iter().all(|x| !x.selections.contains_key("shared_redirect")));
+    let d = attachment_diagnostics(&attachments, Some(&peer));
+    let by = |n: &str| d.iter().find(|x| x.interface_name == n).unwrap();
+    assert!(!by("eth0").selections.contains_key("shared_redirect"), "local only");
+    let w = &by("wlan0").selections["shared_redirect"];
+    assert_eq!(
+        (w.requested.as_str(), w.probed.as_str(), w.verified, w.selected.as_str(), w.stage.as_str()),
+        ("bpf_redirect_peer", "available", true, "bpf_redirect", "delivery_link")
+    );
+    assert_eq!(w.fallback_reason, "peer probe failed");
+    assert_eq!(w.fallback_attempts.len(), 1);
+    assert_eq!(
+        (w.fallback_attempts[0].candidate.as_str(), w.fallback_attempts[0].detail.as_str()),
+        ("bpf_redirect_peer", "EOPNOTSUPP")
+    );
+    let r = &by("rmnet0").selections["shared_redirect"];
+    assert_eq!(
+        (r.requested.as_str(), r.probed.as_str(), r.verified, r.selected.as_str(), r.stage.as_str()),
+        ("bpf_redirect", "unknown", true, "bpf_redirect", "interface_classification")
+    );
+    assert!(r.fallback_attempts.is_empty() && r.fallback_reason.is_empty());
+    // framing is still there, and the order is by name
+    assert_eq!(d.iter().map(|x| x.interface_name.as_str()).collect::<Vec<_>>(), vec!["eth0", "rmnet0", "wlan0"]);
+    assert!(d.iter().all(|x| x.selections.contains_key("framing")));
+}
+
 /// S7: tc_dataplane.go:1098-1140
 #[test]
 fn s7_close() {
@@ -245,7 +334,7 @@ mod privileged_paths {
 
     /// A veth pair `sbv0a` / `sbv0b` (both up) and the stand-in programs; `None` when the kernel
     /// has no clsact or no cls_bpf (the plane's filter steps would fail with ENOENT, review §91).
-    fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
+    pub(super) fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
         sh(&["ip", "link", "add", "sbv0a", "type", "veth", "peer", "name", "sbv0b"]);
         sh(&["ip", "link", "set", "sbv0a", "up"]);
         sh(&["ip", "link", "set", "sbv0b", "up"]);
@@ -336,6 +425,16 @@ mod privileged_paths {
             assert!(tc_filters("sbv0a").contains(LOCAL_FILTER), "{}", tc_filters("sbv0a"));
             let d = p.attachment_diagnostics().unwrap();
             assert_eq!((d[0].role.as_str(), d[0].framing.as_str(), d[0].mechanism.as_str()), ("local", "l2", "clsact"));
+            // S9: TCDiagnostics over the started plane (api.go:150-229)
+            let t = p.tc_diagnostics();
+            assert_eq!(t.network_info.namespace, n.path());
+            assert!(t.network_info.namespace.starts_with("/proc/"));
+            assert_eq!(t.network_info.routing_mark, mark);
+            assert!(!t.network_info.delivery_interface.is_empty());
+            assert!(t.network_info.delivery_interface_index > 0);
+            assert_eq!((t.attachment_mode.as_str(), t.attachment_count), ("clsact", 1));
+            assert_eq!(t.priority, DEFAULT_TC_PRIORITY);
+            assert!(t.selections.contains_key("delivery_link") && t.selections.contains_key("delivery_hook"));
             // S7
             p.close().unwrap();
             assert!(p.is_closed() && b.is_closed());

@@ -27,7 +27,7 @@ use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::bypass_host::{LoopRuleSets, NotifySlot, RuleSetHost};
 use core_ebpf_tc::interfaces::{
     interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
-    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcInterfaceState,
+    InterfaceEnv, InterfaceMonitor, LoopChannel, SharedDataPlaneOps, TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
@@ -56,6 +56,11 @@ pub struct Interfaces {
     /// counters.go:22-23 `sharedReconcileFailures` (review §153 K5): failed shared packet-rewrite
     /// reconcile passes, read by the diagnostics without this lock.
     pub shared_reconcile_failures: Arc<AtomicU64>,
+    /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
+    pub udp_resets: crate::tc_udp::TcUdpResets,
+    /// D6a: the inbound's fakeip-icmp fields, for the reconcile's
+    /// `warnIfLocalFakeIPICMPIPv6Unroutable` (interface_reconcile.go:203).
+    pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
 }
 
 impl Interfaces {
@@ -132,18 +137,38 @@ pub fn system_interface_addresses() -> Vec<IpAddr> {
 /// The inbound's parts a round calls, on the running system.
 pub struct SystemEnv {
     pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// [`Interfaces::shared_reconcile_failures`]; `None` where no reconcile runs (health check).
+    /// D6a: [`Interfaces::fakeip_icmp_route`] and the state's limiters (`fakeIPICMPRoute`).
+    pub fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
+    pub warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
+    /// [`Interfaces::shared_reconcile_failures`] (review §153 K5); `None` unless the round counts
+    /// failed shared reconciles ([`SystemEnv::counting_shared_failures`]): the health check does
+    /// not.
     pub shared_reconcile_failures: Option<Arc<AtomicU64>>,
 }
 
 impl SystemEnv {
-    /// One constructor for every round, so a field added on another branch is set in one place
-    /// (review §170: E0063 when batches merge struct literals). The health check passes `None`.
-    pub fn new(
+    /// The env of one round over `i`; `maintenance` is the janitor request when the round may ask
+    /// for it. Every round builds it here, so a field added on another branch is set in one place
+    /// (review §170 / §172: E0063 when batches merge struct literals).
+    pub fn new(i: &Interfaces, maintenance: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self::from_parts(i.fakeip_icmp_route, i.state.warnings.clone(), maintenance)
+    }
+
+    /// [`SystemEnv::new`] from the parts it reads, the one struct literal.
+    pub(crate) fn from_parts(
+        fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
+        warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
         maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
-        shared_reconcile_failures: Option<Arc<AtomicU64>>,
     ) -> Self {
-        Self { maintenance, shared_reconcile_failures }
+        Self { maintenance, fakeip_icmp_route, warnings, shared_reconcile_failures: None }
+    }
+
+    /// Counts failed shared packet-rewrite reconciles into `counter` (interface_reconcile.go:147):
+    /// the Updater's update round and the monitor callback (review §172).
+    pub fn counting_shared_failures(mut self, counter: &Arc<AtomicU64>) -> Self {
+        self.shared_reconcile_failures = Some(counter.clone());
+        self
+    }
     }
 }
 
@@ -169,6 +194,10 @@ impl InterfaceEnv for SystemEnv {
             counter.fetch_add(1, Ordering::Relaxed);
         }
     }
+    /// D6a: interface_reconcile.go:203, after a successful TC reconcile (fakeip_icmp_route.rs).
+    fn warn_if_local_fakeip_icmp_ipv6_unroutable(&mut self, local_interface: &str) {
+        self.fakeip_icmp_route.warn(local_interface, &self.warnings.fakeip_icmp_route);
+    }
     fn log(&mut self, level: EventLevel, line: String) {
         match level {
             EventLevel::Debug => tracing::debug!("{line}"),
@@ -177,11 +206,6 @@ impl InterfaceEnv for SystemEnv {
         }
     }
 }
-
-/// The resets of the coordinated change that are not ported yet (UDP NAT purge, reply sockets,
-/// cgroup network state: B1c/B1d) are no-ops here.
-struct NoResets;
-impl NetworkResetHooks for NoResets {}
 
 /// One round of the loop under the lifecycle lock.
 struct Updater {
@@ -203,7 +227,8 @@ impl Updater {
         let outcome = {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv::new(i.maintenance.clone(), Some(i.shared_reconcile_failures.clone()));
+            let mut env =
+                SystemEnv::new(i, i.maintenance.clone()).counting_shared_failures(&i.shared_reconcile_failures);
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
@@ -234,7 +259,7 @@ impl TcInterfaceUpdater for Updater {
         let healthy = self.channel.is_cancelled() || {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv::new(None, None);
+            let mut env = SystemEnv::new(i, None);
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
@@ -267,6 +292,13 @@ pub struct TcInterfaceMonitor {
     network_change: Option<Subscription>,
     /// `notifyTCInterfaceUpdate` as the bypass rule-set worker reaches it: set while the loop runs.
     notify: NotifySlot,
+}
+
+impl TcInterfaceMonitor {
+    /// interface_topology.go:23 `monitoredDefaultInterfaceName` (diagnostics_snapshot.go:558, 565).
+    pub fn monitored_default_interface_name(&self) -> String {
+        self.monitor.monitored_default_interface_name()
+    }
 }
 
 pub(crate) fn monitor_log() -> MonitorLog {
@@ -381,14 +413,18 @@ impl TcInterfaceMonitor {
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
-                let mut env = SystemEnv::new(i.maintenance.clone(), Some(i.shared_reconcile_failures.clone()));
+                let mut env =
+                    SystemEnv::new(i, i.maintenance.clone()).counting_shared_failures(&i.shared_reconcile_failures);
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
+                // K8: UDP NAT purge and reply socket reset (B1d); the cgroup reset stays a no-op
+                // (B1c)
+                let mut resets = i.udp_resets.clone();
                 interface_updated(
                     &mut i.state,
                     &m,
                     tc,
                     Some(current.as_ref().map(|c| c.name.as_str())),
-                    &mut NoResets,
+                    &mut resets,
                     &mut env,
                     ch.is_cancelled(),
                 );
@@ -485,11 +521,13 @@ mod k5_tests {
     #[test]
     fn k5_shared_reconcile_failure_is_counted() {
         let counter = Arc::new(AtomicU64::new(0));
-        let mut env = SystemEnv::new(None, Some(counter.clone()));
-        env.shared_reconcile_failed();
-        env.shared_reconcile_failed();
+        let env = || SystemEnv::from_parts(Default::default(), Default::default(), None);
+        let mut counting = env().counting_shared_failures(&counter);
+        counting.shared_reconcile_failed();
+        counting.shared_reconcile_failed();
         assert_eq!(counter.load(Ordering::Relaxed), 2);
-        let mut none = SystemEnv::new(None, None);
+        // the health check's env counts nothing
+        let mut none = env();
         none.shared_reconcile_failed();
         assert_eq!(counter.load(Ordering::Relaxed), 2);
     }

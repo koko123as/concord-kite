@@ -129,6 +129,10 @@ pub fn actual_for(st: &State, ini: &Ini, profile: &str) -> String {
 /// the enabled paths take dns-mode off. Records the answer (run/mode.json genDirect) for the next
 /// switch to compare with.
 pub fn direct_for_gen(run: &Path, ini: &Ini, profile: &str) -> bool {
+    if crate::gen::check_settings().is_some() {
+        // d6 check-only generation: the same answer, nothing recorded
+        return actual_for(&State::load(run), ini, profile) == "direct";
+    }
     let mut st = State::load(run);
     let d = actual_for(&st, ini, profile) == "direct";
     if st.gen_direct != d {
