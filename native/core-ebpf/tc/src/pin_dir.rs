@@ -1,7 +1,7 @@
 //! The bpffs directory for aya's replacement pins (B2d D10, `pin_dir`).
 //!
 //! Decision (D10): nothing is pinned for longer than one object load. sing-ebpf @57b271b never
-//! pins a TC map or program: `loader.go::loadObjectProgramsWithOptions` (419-438) hands the
+//! pins a TC map or program: `loader.go::loadObjectProgramsWithOptions` (423-447) hands the
 //! attempt's maps to cilium/ebpf as `CollectionOptions.MapReplacements` by fd, and the only bpffs
 //! paths it touches are Android netd's own (`cgroup_netd.go:48-55`, read only); NetProxy @dfa0788
 //! likewise only opens pins other daemons own (`host/google_firewall_coloros_android.go:29-34`)
