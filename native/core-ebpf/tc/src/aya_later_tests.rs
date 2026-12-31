@@ -68,7 +68,7 @@ fn k1_without_later_loads_keeps_the_interim_errors() {
     assert_eq!(AyaLaterLoads::new(None).pin_root, PathBuf::from(BPFFS_ROOT));
 }
 
-/// K1 — tc.go:1343 / 970 hand `b.runtime.maps` (the attempt's maps) to `loadObjectPrograms`: a
+/// K1 — tc.go:1343 / 967 hand `b.runtime.maps` (the attempt's maps) to `loadObjectPrograms`: a
 /// later load's plan is the attempt's map plan with the later selections, the same plan
 /// `loadTCResources` used for its own programs.
 #[test]
@@ -114,7 +114,7 @@ fn k2_private_lookup_object_and_replacements() {
     );
     let e = private_lookup_replacements(&fake_maps(&["tc_control"])).unwrap_err();
     assert_eq!(e.message, "eBPF object is missing map tc_listener_sockets");
-    // the plan renames as tc.go:1391-1394 does
+    // the plan renames as tc.go:1389-1392 does
     let p = private_lookup();
     assert_eq!(p.maps["private_control_map"].name, "sb_private_ctl");
     assert_eq!(p.maps["private_listeners"].name, "sb_private_sock");

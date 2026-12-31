@@ -4,7 +4,7 @@
 //!
 //! sing-ebpf @57b271b `internal/core/tc.go::{useDirectTCPListenersLocked (954-980),
 //! LoadNetkitDeliveryPrograms (1322-1349), LoadPrivateLookup (1374-1411)}`, `loader.go::
-//! {loadObjectPrograms (380-386), loadObjectProgramsWithOptions (388-490)}`, cilium/ebpf @862b60f
+//! {loadObjectPrograms (380-386), loadObjectProgramsWithOptions (388-481)}`, cilium/ebpf @862b60f
 //! `map.go::{Freeze (1604-1616), Put (1032-1034)}`. The decisions taken under the backend's lock
 //! (requireUsable, the stale-entry check, which programs, gate written then frozen, a failed gate
 //! closing the collection, the listener mode after a reload) stay in [`crate::backend`],
@@ -15,12 +15,12 @@
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
-//! | K1 | a loader given [`AyaLaterLoads`] hands each attempt's maps a [`LaterContext`]: the plain and storage objects, the attempt, its map inputs and netns cookie; a later load reuses the attempt's map plan (every runtime map is a replacement, as `b.runtime.maps` is in Go); without it the later loads keep the NL4 / LP2 errors | tc.go:970, 1343, 1396; loader.go:419-438 |
+//! | K1 | a loader given [`AyaLaterLoads`] hands each attempt's maps a [`LaterContext`]: the plain and storage objects, the attempt, its map inputs and netns cookie; a later load reuses the attempt's map plan (every runtime map is a replacement, as `b.runtime.maps` is in Go); without it the later loads keep the NL4 / LP2 errors | tc.go:967, 1343, 1395-1396; loader.go:423-447 |
 //! | K2 | `LoadPrivateLookup`'s object: no private lookup object configured is `native netkit delivery is not available in this port` (the B6 fallback); `plan::private_lookup` (`sb_private_ctl` / `sb_private_sock` / `sb_private_gate`, program `sb_private_lkup` from section `sk_lookup`), `private_control_map` / `private_listeners` replaced by the runtime's `tc_control` / `tc_listener_sockets` (a runtime without one is `eBPF object is missing map <name>`), the gate the object's own | tc.go:1385-1401 |
 //! | K3 | the gate: key 0 = `[ifindex, generation]` (two native-endian u32, `BPF_ANY`), a failed put is cilium's `update: <e>` text; then `BPF_MAP_FREEZE`, a failed freeze `can't freeze map: <errno>`; once frozen userspace writes are refused (EPERM) while the program keeps reading it; the returned resource's fd is `sb_private_lkup`'s | tc.go:1402-1411; map.go:1032-1034, 1604-1616 |
-//! | K4 | `LoadNetkitDeliveryPrograms`' load: the storage object exactly when asked (`selfStorageActive`; none configured is `parse eBPF object: no TC storage object`), the selections' sections under their kernel names in order over the runtime maps, one caller-owned resource per program (its own fd, closed independently of the runtime) | tc.go:1331-1348; loader.go:380-490 |
+//! | K4 | `LoadNetkitDeliveryPrograms`' load: the storage object exactly when asked (`selfStorageActive`; none configured is `parse eBPF object: no TC storage object`), the selections' sections under their kernel names in order over the runtime maps, one caller-owned resource per program (its own fd, closed independently of the runtime) | tc.go:1331-1348; loader.go:380-481 |
 //! | K5 | `useDirectTCPListenersLocked`'s swap: only when the runtime loaded `sb_tc_deliver`, load `classifier/isolated_delivery_legacy` as `sb_tc_deliver` from the plain object (`loadTC`, also for a storage attempt) over the runtime maps; on success the old program is closed (its close error is the reload's) and the delivery program's fd is the new one's; a failed load keeps the old program and is the error; nothing loaded is `Ok` with nothing replaced | tc.go:954-980 |
-//! | K6 | every later load with replacements takes its own [`ReplacementPinDir`] under the context's bpffs root, removed again on every path (B2d D10 P1-P4); a root that is not bpffs is `replacement eBPF map pins need bpffs at <root>: <e>` before anything is parsed | pin_dir.rs P1-P4; loader.go:419-438 |
+//! | K6 | every later load with replacements takes its own [`ReplacementPinDir`] under the context's bpffs root, removed again on every path (B2d D10 P1-P4); a root that is not bpffs is `replacement eBPF map pins need bpffs at <root>: <e>` before anything is parsed | pin_dir.rs P1-P4; loader.go:423-447 |
 //!
 //! Divergences (aya, not cilium/ebpf; 推断 unless a test says otherwise):
 //!
@@ -61,11 +61,11 @@ use crate::pin_dir::{fs_type, process_alive, ReplacementPinDir, BPFFS_ROOT};
 use crate::prepare::{kernel_name, TcAttempt};
 use crate::TcError;
 
-/// K5: tc.go:965 `add(tcProgramDeliveryIngress, "classifier/isolated_delivery_legacy", ...)`.
+/// K5: tc.go:966 `add(tcProgramDeliveryIngress, "classifier/isolated_delivery_legacy", ...)`.
 pub const DIRECT_DELIVERY_SECTION: &str = "classifier/isolated_delivery_legacy";
-/// K2: tc.go:1394 `spec.Programs["sing_ebpf_private_lookup"].Name = "sb_private_lkup"`.
+/// K2: tc.go:1392 `spec.Programs["sing_ebpf_private_lookup"].Name = "sb_private_lkup"`.
 pub const PRIVATE_LOOKUP_PROGRAM: &str = "sb_private_lkup";
-/// K2: tc.go:1393 `spec.Maps["private_entry_map"].Name = "sb_private_gate"`.
+/// K2: tc.go:1391 `spec.Maps["private_entry_map"].Name = "sb_private_gate"`.
 pub const PRIVATE_GATE_MAP: &str = "sb_private_gate";
 /// linux/bpf.h `BPF_MAP_FREEZE`
 pub const BPF_MAP_FREEZE: i64 = 22;
@@ -234,7 +234,7 @@ pub fn use_direct_tcp_listeners(maps: &mut AyaTcMaps) -> DirectReload {
     Ok(close)
 }
 
-/// K5: tc.go:973-976 `b.runtime.programs[index].Close()`.
+/// K5: tc.go:973 `b.runtime.programs[index].Close()`.
 fn close_program(set: &mut ProgramSet, name: &'static str) -> Option<TcError> {
     set.names.retain(|n| *n != name);
     let r = match set.ebpf.program_mut(name) {
