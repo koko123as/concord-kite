@@ -89,8 +89,12 @@ pub struct StartState {
     pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
     /// The started UDP path's NAT, client table and reply sockets `GET /ebpf` reads (N1–N5).
     pub udp_stats: crate::tc_udp::TcUdpStats,
-    /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` (selected at initialize).
+    /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` as the initialize phase selected them
+    /// (redirect_route.go:14-37), for `setupLocalRoutes`.
     pub redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
+    /// The cgroup backend's UDP side and the recovery queue overflow counters
+    /// ([`crate::cgroup_udp`]).
+    pub cgroup_udp: crate::cgroup_udp::CgroupUdpState,
     /// A3 E: `i.listeners` of the cgroup data plane (host namespace).
     pub cgroup_listeners: crate::cgroup_dataplane::CgroupListeners,
     /// A3 E: `i.cgroupBackendInstance()` for the connections and the attach.
@@ -275,40 +279,6 @@ pub fn probe_kernel(o: &KernelProbeOptions) -> Result<ProbeReport, String> {
     Ok(out)
 }
 
-/// redirect_route.go:39-47 `setupLocalRoutes`: the IPv4 prefix, and the IPv6 one when the cgroup
-/// path or the shared rewrite uses IPv6 (ipv6.go:5-15).
-pub fn local_route_prefixes(
-    cfg: &StartConfig,
-    redirect: &core_ebpf_config::redirect::RedirectPrefixes,
-) -> Vec<core_ebpf_config::prefix::Prefix> {
-    let mut out = vec![redirect.v4];
-    if let Some(v6) = redirect.v6 {
-        if (cfg.local_cgroup() && cfg.local_ipv6) || (cfg.shared_rewrite() && cfg.shared_ipv6) {
-            out.push(v6);
-        }
-    }
-    out
-}
-
-/// The redirect routes as a closeable dependency (lifecycle_close.go:58, redirect_route.go:55-64
-/// `removeLocalRoutes`): kept for the next close while routes or user slots are still held.
-pub struct LocalRoutesResource(
-    pub core_ebpf_tc::redirect_route::LocalRouteSet<core_ebpf_tc::redirect_route::ProdRedirectRouteSys>,
-);
-
-impl Resource for LocalRoutesResource {
-    fn name(&self) -> &str {
-        "eBPF redirect routes"
-    }
-    fn close(&mut self) -> Result<(), String> {
-        let err = self.0.close().err();
-        if self.0.is_closed() {
-            return err.map_or(Ok(()), Err);
-        }
-        Err(err.unwrap_or_else(|| "eBPF redirect routes remained installed after close".into()))
-    }
-}
-
 /// The process tracker as a closeable dependency (lifecycle_close.go::closeProcessTrackerOwner).
 pub struct TrackerResource(pub ProcessTracker);
 
@@ -488,6 +458,7 @@ impl EbpfExecutor<'_> {
                     shared: None,
                     maintenance: None,
                     tc_backend,
+                    shared_reconcile_failures: Default::default(),
                     udp_resets: Default::default(),
                     cgroup: None,
                     cgroup_recovery: Default::default(),
@@ -580,15 +551,24 @@ impl EbpfExecutor<'_> {
             workers: self.state.workers.clone(),
             counters: self.state.lookup_counters.clone(),
             warnings: self.state.conn_warnings.clone(),
+            owners: Arc::new(crate::process_owner::FlowOwners::new(
+                self.state.process_tracker.clone(),
+                core_ebpf_probe::default_iface::is_android(),
+            )),
             runtime,
         });
         crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)?;
-        self.start_tc_udp_loops(deps.runtime.clone())
+        // F8: one `processInfoCache` for the inbound's TCP and UDP paths
+        self.start_tc_udp_loops(deps.runtime.clone(), deps.owners.clone())
     }
 
     /// B1d: listener.go:104-111 `Start` runs each UDP listener's read loop; the datagrams go to
     /// `tcListenerHandler.NewPacket` and the listener's UDP NAT service (`crate::tc_udp`).
-    fn start_tc_udp_loops(&mut self, runtime: tokio::runtime::Handle) -> Result<(), String> {
+    fn start_tc_udp_loops(
+        &mut self,
+        runtime: tokio::runtime::Handle,
+        owners: Arc<crate::process_owner::FlowOwners>,
+    ) -> Result<(), String> {
         let deps = Arc::new(crate::tc_udp::TcUdpDeps {
             handler: self.deps.handler.clone(),
             inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
@@ -604,6 +584,7 @@ impl EbpfExecutor<'_> {
             sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
             capacity_warning: Arc::default(),
             cleanup_warning: Default::default(),
+            owners,
         });
         let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
         let nat = deps.nat(timeout);
@@ -773,6 +754,25 @@ impl StartState {
     }
 }
 
+impl EbpfExecutor<'_> {
+    /// B5 SL1-SL4: sing-box redirect_route.go:39-53 `setupLocalRoutes` over rtnetlink
+    /// (core_ebpf_tc::redirect_route_setup); `removeLocalRoutes` is the registered resource's close.
+    fn setup_local_routes(&mut self, resources: &mut Resources) -> Result<(), String> {
+        use core_ebpf_config::config::DataPlaneKind;
+        use core_ebpf_tc::redirect_route_setup::{setup_local_routes, LocalRoutesPlan};
+        let redirect = self.state.redirect;
+        let plan = LocalRoutesPlan {
+            local_cgroup: self.spec.data_planes.local == DataPlaneKind::Cgroup,
+            local_ipv6: self.spec.local_ipv6,
+            shared_rewrite: self.spec.data_planes.shared == DataPlaneKind::PacketRewrite,
+            shared_ipv6: self.spec.shared_ipv6,
+            redirect_ipv4: redirect.map(|r| r.v4),
+            redirect_ipv6: redirect.and_then(|r| r.v6),
+        };
+        setup_local_routes(core_ebpf_tc::redirect_route_netlink::NetlinkRouteSet, &plan, resources)
+    }
+}
+
 impl StartExecutor for EbpfExecutor<'_> {
     fn run(&mut self, stage: StartStage, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
         use StartStage::*;
@@ -819,26 +819,24 @@ impl StartExecutor for EbpfExecutor<'_> {
             StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
             // A3 E4: lifecycle_start.go:130-133
             AttachCgroupBackend => crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend),
-            // A3 E (推断): both serve only the cgroup UDP path, which refuses to start while it is
-            // not ported (crate::cgroup_dataplane::CGROUP_UDP_NOT_WIRED); without UDP there is
-            // nothing for them to do.
-            StartCgroupRecoveryScheduler | StartCgroupUdpReleaseReader if !cfg.enable_udp => Ok(()),
-            StartCgroupRecoveryScheduler
-            | StartCgroupUdpReleaseReader
-            | StartSharedRewriteDataPlane
-            | StartUdpReplySweeper => Err(not_wired(stage)),
-            StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
-            // redirect_route.go:39-53 (lifecycle_start.go:113-117; the stage's cause wraps it)
-            SetupLocalRoutes => {
-                let redirect = self.state.redirect.ok_or("eBPF redirect prefixes are not selected")?;
-                let prefixes = local_route_prefixes(cfg, &redirect);
-                let set = core_ebpf_tc::redirect_route::LocalRouteSet::new(
-                    &prefixes,
-                    core_ebpf_tc::redirect_route::ProdRedirectRouteSys,
-                )?;
-                resources.dependencies.push(Box::new(LocalRoutesResource(set)));
-                Ok(())
+            // B5 SL1-SL4: lifecycle_start.go:113-117 → redirect_route.go:39-53
+            SetupLocalRoutes => self.setup_local_routes(resources),
+            // lifecycle_start.go:133-134 (crate::cgroup_udp X1-X4)
+            StartCgroupRecoveryScheduler => {
+                let recovery = self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).cgroup_recovery.clone();
+                crate::cgroup_udp::start_recovery_scheduler(&self.state.cgroup_udp, self.spec.udp_timeout, &recovery)
             }
+            StartCgroupUdpReleaseReader => {
+                let (recovery, resets) = {
+                    let interfaces = self.interfaces();
+                    let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+                    (i.cgroup_recovery.clone(), i.udp_resets.clone())
+                };
+                let sink = crate::cgroup_udp::release_sink(resets, crate::cgroup_udp::warn_log());
+                crate::cgroup_udp::start_release_reader(&self.state.cgroup_udp, recovery, sink)
+            }
+            StartSharedRewriteDataPlane | StartUdpReplySweeper => Err(not_wired(stage)),
+            StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }
 
@@ -866,7 +864,7 @@ pub fn publish_cgroup_backend(
 /// and its recovery slot — the recovery scheduler stopped with the listener's close, the backend
 /// closed and kept when still open. Decision (推断): registered ahead of the TC hook, since this
 /// build closes the TC disable, listeners and runtime as one hook; `cgroupReleaseWait.Wait()`
-/// (:116) has no counterpart until the release reader is ported.
+/// (:116) joins the release readers [`crate::cgroup_udp`] started (RL4).
 pub struct CgroupBackendResource(pub SharedInterfaces);
 
 /// [`CgroupBackendResource::name`]
@@ -999,6 +997,7 @@ mod cgroup_backend_tests {
             shared: None,
             maintenance: None,
             tc_backend: Default::default(),
+            shared_reconcile_failures: Default::default(),
             udp_resets: Default::default(),
             cgroup: None,
             cgroup_recovery: Arc::new(CgroupRecoverySlot::default()),

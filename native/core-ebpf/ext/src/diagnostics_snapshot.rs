@@ -44,6 +44,13 @@
 //!   default interface is the interface monitor's (empty while it does not run); rule sets never
 //!   started read as Go's zero state.
 //!
+//! - S14 the TC status (:123-150) from the TC data plane's `TCDiagnostics`
+//!   (`core_ebpf_tc::tc_diagnostics`): lookup modes and fallback, attachment mode, the network
+//!   info (delivery interface and index, namespace, routing mark / table / priority / slot), the
+//!   attachment and retired counts, `requires_rebuild`, `backend_mode = "socket_assign"` and
+//!   `health_status` — `needs_reconcile` when a rebuild is required, else `waiting_for_interface`
+//!   with no attachment, else `attached`; all left empty without a TC data plane.
+//!
 //! B1d remainder (NAT and self-bypass statistics, sing-box e04d310):
 //! - N1 `udp.nat` is the sum of the local UDP NAT's diagnostics and the shared packet-rewrite
 //!   NAT's (`addUDPNATDiagnostics`, diagnostics_snapshot.go:328, :332; diagnostics_model.go:68-92);
@@ -66,14 +73,26 @@
 //!   nanoseconds), `time.Unix(0, ns)` (diagnostics_snapshot.go:96-99).
 //! - N8 the registry's backend selections are added under `selections` with the `self.` prefix
 //!   (`appendBackendSelections`, diagnostics_snapshot.go:74, :472-484).
+//! - S15 the `tc.` selections, the TC health-check / reconcile times with the `degraded` /
+//!   `recovering` / `needs_reconcile` adjustments, the recovery block, the network generation and
+//!   the sweep counters (:127, :205-281): `crate::diagnostics_tc_extra` X1–X8, read from the
+//!   interface loop's history and generation and the janitor's counters.
+//! - N9 the listener's cgroup recovery queue overflow count and, once there was one, its time
+//!   (diagnostics_snapshot.go:252-256).
+//! - N10 with a cgroup backend and a running recovery scheduler, its reclaim block and cgroup
+//!   counters (:334-363; `core_ebpf_config::udp_recovery` UR22).
+//! - N11 with a published cgroup backend, the six admission-failure fields of `udp.nat` from its
+//!   per-CPU stats (`UDPReleaseStat`, :364-374; UR23), set after the NAT sums.
 //!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
-//! can start — TC attachments, the monitored default interface, the rule-set scopes, and since
-//! B1d the UDP NAT / reply-socket / self-bypass statistics — and leave the rest at its zero value
-//! until their owners exist): cgroup selections and UDP state (the cgroup and shared rewrite
-//! start stages refuse in this build, so no running listener has them), `udp.receive` (the read
-//! loops keep no batch statistics yet), TC status fields, counters and their samples, recovery
-//! history (:100-121, :127-151, :170-281, :323-325, :334-375, :377-447).
+//! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
+//! (S14), since B1d the UDP NAT / reply-socket / self-bypass statistics, and since diag-extra the
+//! `tc.` selections, TC times, recovery block, network generation and sweep counters (S15) — and
+//! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
+//! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
+//! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
+//! cgroup counter sample (:375), counters other than the recovery ones and their samples, the last
+//! error (:100-121, :170-204, :323-325, :375, :377-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -87,17 +106,22 @@ use core_ebpf_config::runtime_diagnostics::{
 };
 
 use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, ScopeState};
+use core_ebpf_config::runtime_diagnostics::EbpfTcStatus;
 use core_ebpf_config::runtime_diagnostics::{
     EbpfBackendSelection, EbpfBypassRuleSetBackendState, EbpfSelfBypassDiagnostics, EbpfSelfBypassFallbackAttempt,
 };
 use core_ebpf_selfbypass::selection::FallbackAttempt;
 use core_ebpf_selfbypass::self_bypass::{SelfBypass, SelfBypassDiagnostics};
 use core_ebpf_tc::interfaces::{SharedDataPlaneOps as _, TcDataPlaneOps as _};
+use core_ebpf_tc::tc_diagnostics::TcDiagnostics;
 use std::collections::BTreeMap;
 
 use crate::diagnostics::ProviderSlot;
 use crate::interfaces::{InboundWorkers, SharedInterfaces};
 use crate::tc_udp::{TcUdpStats, UdpStatsView};
+use core_ebpf_config::udp_recovery::{
+    apply_cgroup_admission_stats, apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
+};
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -142,10 +166,20 @@ pub struct RuntimeView {
     pub default_interface: String,
     pub local_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
     pub shared_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
+    /// `tcDataPlane.TCDiagnostics()`; `None` without a TC data plane (S14).
+    pub tc: Option<TcDiagnostics>,
     /// The local UDP path's statistics (N1–N5).
     pub udp: UdpStatsView,
     /// `runtime.selfBypass.Diagnostics()` (None: no registry runs) (N6–N8).
     pub self_bypass: Option<SelfBypassDiagnostics>,
+    /// The loop history, generation and sweep counters (diagnostics_tc_extra.rs X3–X7).
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
+    /// N9: `i.cgroupRecoveryQueueOverflows` / `i.cgroupRecoveryQueueOverflowAt`.
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N10: `i.cgroupRecovery().Diagnostics()` with a cgroup backend (None otherwise).
+    pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// N11: `backend.UDPReleaseStat` of the published cgroup backend (None without one).
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 impl Default for RuntimeView {
@@ -157,8 +191,13 @@ impl Default for RuntimeView {
             default_interface: String::new(),
             local_bypass_rule_set: clean.clone(),
             shared_bypass_rule_set: clean,
+            tc: None,
             udp: UdpStatsView::default(),
             self_bypass: None,
+            tc_extra: Default::default(),
+            cgroup_overflow: Arc::default(),
+            cgroup_recovery: None,
+            cgroup_stats: None,
         }
     }
 }
@@ -206,7 +245,39 @@ pub fn waiting_attachments(
     (roles, interfaces)
 }
 
-/// diagnosticsLocked for what is wired (S2–S8).
+/// S14: diagnostics_snapshot.go:127-150, the TC status of a running TC data plane.
+pub fn tc_status(tc: &TcDiagnostics) -> EbpfTcStatus {
+    let n = &tc.network_info;
+    let health_status = if tc.requires_rebuild {
+        "needs_reconcile"
+    } else if tc.attachment_count == 0 {
+        "waiting_for_interface"
+    } else {
+        "attached"
+    };
+    EbpfTcStatus {
+        listener_lookup_mode: tc.listener_lookup_mode.clone(),
+        udp_listener_lookup_mode: tc.udp_listener_lookup_mode.clone(),
+        udp_listener_lookup_fallback: tc.udp_listener_lookup_fallback.clone(),
+        attachment_mode: tc.attachment_mode.clone(),
+        delivery_interface: n.delivery_interface.clone(),
+        network_namespace: n.namespace.clone(),
+        delivery_interface_index: i64::from(n.delivery_interface_index),
+        routing_mark: n.routing_mark,
+        routing_table: n.routing_table,
+        routing_priority: n.routing_priority,
+        routing_slot: n.routing_slot,
+        attachment_count: tc.attachment_count as i64,
+        retired_attachment_count: tc.retired_attachment_count as i64,
+        retired_delivery_count: tc.retired_delivery_count as i64,
+        requires_rebuild: tc.requires_rebuild,
+        backend_mode: "socket_assign".to_string(),
+        health_status: health_status.to_string(),
+        ..Default::default()
+    }
+}
+
+/// diagnosticsLocked for what is wired (S2–S8, S14).
 pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeView) -> EbpfRuntimeDiagnostics {
     let mut d = EbpfRuntimeDiagnostics {
         instance_id: instance_id.to_string(),
@@ -233,6 +304,11 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     d.waiting_roles = roles;
     d.waiting_interfaces = interfaces;
     d.attachments = view.attachments;
+    if let Some(tc) = &view.tc {
+        d.tc = tc_status(tc);
+    }
+    // diagnostics_tc_extra.rs X1-X8 (:127, :205-281)
+    crate::diagnostics_tc_extra::apply(&mut d, view.tc.as_ref(), &view.tc_extra);
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
     d.policy.epoch = EbpfPolicyEpochDiagnostics {
         local_confirmed: l.policy_version,
@@ -253,6 +329,15 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     d.udp.session_count = view.udp.session_count;
     d.udp.nat.add(&view.udp.nat);
     d.udp.reply_sockets = view.udp.reply_sockets;
+    // N9: diagnostics_snapshot.go:252-256; N10: :334-363 (the scheduler's part)
+    view.cgroup_overflow.apply(&mut d.recovery);
+    if let Some(state) = &view.cgroup_recovery {
+        apply_cgroup_recovery_diagnostics(&mut d.recovery, state);
+    }
+    // N11: :364-374 (the sample error's `recordCounterSample`, :375, is not wired)
+    if let Some(read) = &view.cgroup_stats {
+        let _sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| (read.0)(stat));
+    }
     finish_diagnostics(&mut d);
     d
 }
@@ -277,7 +362,8 @@ pub fn self_bypass_diagnostics(s: &SelfBypassDiagnostics) -> EbpfSelfBypassDiagn
         attachment: s.attachment_backend.clone(),
         reclaim: s.reclaim_backend.clone(),
         fallback_reason: s.fallback_reason.clone(),
-        fallback_attempts: s.fallback_attempts.iter().map(fallback_attempt).collect(),
+        // diagnostics_snapshot.go:82: always made (non-nil) once a registry reports, so `[]`, not `null`.
+        fallback_attempts: Some(s.fallback_attempts.iter().map(fallback_attempt).collect()),
         reclaim_attempts: s.reclaim_attempts,
         reclaimed_sockets: s.reclaimed_sockets,
         reclaim_failures: s.reclaim_failures,
@@ -295,18 +381,8 @@ pub fn append_backend_selections(
     states: &core_ebpf_selfbypass::selection::BackendSelections,
 ) {
     for (name, state) in states {
-        target.insert(
-            format!("{prefix}{name}"),
-            EbpfBackendSelection {
-                requested: state.requested.clone(),
-                probed: state.probed.clone(),
-                verified: state.verified,
-                selected: state.selected.clone(),
-                stage: state.stage.clone(),
-                fallback_reason: state.fallback_reason.clone(),
-                fallback_attempts: state.fallback_attempts.iter().map(fallback_attempt).collect(),
-            },
-        );
+        // one conversion for every prefix (review §167, decision ①): tc/dataplane_prod.rs
+        target.insert(format!("{prefix}{name}"), core_ebpf_tc::dataplane_prod::ebpf_backend_selection(state));
     }
 }
 
@@ -414,12 +490,22 @@ pub struct RuntimeParts {
     pub shared_rewrite_backend: bool,
     /// `monitoredDefaultInterfaceName()`
     pub default_interface: String,
+    /// `tcDataPlane.TCDiagnostics()` (None: no TC data plane)
+    pub tc: Option<TcDiagnostics>,
     /// `localBypassRules` / `sharedBypassRules` (None: never started, Go's zero state)
     pub scopes: Option<BypassRuleSetScopes>,
     /// N1–N5
     pub udp: UdpStatsView,
     /// N6–N8
     pub self_bypass: Option<SelfBypassDiagnostics>,
+    /// diagnostics_tc_extra.rs X3–X7
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
+    /// N9
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N10
+    pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
+    /// N11
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -446,8 +532,13 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         default_interface: parts.default_interface,
         local_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.local, &local_backends),
         shared_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.shared, &shared_backends),
+        tc: parts.tc,
         udp: parts.udp,
         self_bypass: parts.self_bypass,
+        tc_extra: parts.tc_extra,
+        cgroup_overflow: parts.cgroup_overflow,
+        cgroup_recovery: parts.cgroup_recovery,
+        cgroup_stats: parts.cgroup_stats,
     }
 }
 
@@ -463,18 +554,36 @@ pub struct ListenerRuntime {
     pub udp: TcUdpStats,
     /// N6–N8: `i.selfBypass`
     pub self_bypass: Option<Arc<SelfBypass>>,
+    /// The janitor's sweep counters (`StartState::sweep_diagnostics`, X6).
+    pub sweep: Option<Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>>,
+    /// N9: the listener's recovery queue overflow counters.
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N11: the published cgroup backend's stat reader (`CgroupUdpState::stats`).
+    pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
 }
 
 impl ListenerRuntime {
     pub fn view(&self) -> RuntimeView {
-        let mut parts = RuntimeParts::default();
+        let mut parts = RuntimeParts {
+            cgroup_overflow: self.cgroup_overflow.clone(),
+            cgroup_stats: self.cgroup_stats.clone(),
+            ..Default::default()
+        };
+        let mut cgroup_recovery = None;
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            // N10: `runtime.cgroupBackend != nil` (diagnostics_snapshot.go:334)
+            cgroup_recovery = i.cgroup.as_ref().map(|_| i.cgroup_recovery.clone());
             parts.tc_attachments = i.tc.as_ref().and_then(|p| p.attachment_diagnostics());
+            parts.tc = i.tc.as_ref().map(|p| p.tc_diagnostics());
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc_backend = i.tc_backend.get().is_some();
             parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
+            // X3-X5: `i.diagnostics` and `runtime.networkGeneration` (:33, :205-220)
+            parts.tc_extra.history = Some(i.state.history.clone());
+            parts.tc_extra.network_generation = i.state.generation.current();
         }
+        parts.tc_extra.sweep = self.sweep.clone();
         let bypass = {
             let w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             parts.default_interface =
@@ -484,6 +593,8 @@ impl ListenerRuntime {
         parts.scopes = bypass.map(|b| b.lock().0.clone());
         parts.udp = self.udp.read();
         parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
+        // the slot's own lock, taken after the interfaces lock was released
+        parts.cgroup_recovery = cgroup_recovery.and_then(|slot| slot.diagnostics());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -666,10 +777,12 @@ mod tests {
             tc_backend: true,
             shared_rewrite_backend: true,
             default_interface: "wlan0".into(),
+            tc: Some(TcDiagnostics { attachment_count: 1, ..Default::default() }),
             scopes: Some(scopes),
             ..Default::default()
         };
         let v = runtime_view(parts, true, false);
+        assert_eq!(v.tc.as_ref().map(|t| t.attachment_count), Some(1));
         let names: Vec<_> = v.attachments.iter().map(|a| a.interface_name.as_str()).collect();
         assert_eq!(names, ["wlan0", "eth0"]);
         assert_eq!(v.default_interface, "wlan0");
@@ -697,6 +810,9 @@ mod tests {
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
             self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -735,6 +851,84 @@ mod tests {
         assert_eq!(json["udp"]["nat"]["socket_release_events"], 3);
         assert_eq!(json["udp"]["session_count"], 4);
         assert_eq!(json["udp"]["reply_sockets"]["peak"], 3);
+    }
+
+    /// N9, N10 — diagnostics_snapshot.go:252-256, :334-363: the listener's overflow count and
+    /// time always; the scheduler's counters only with a cgroup backend and a running scheduler.
+    #[test]
+    fn n9_n10_cgroup_recovery_diagnostics() {
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!((d.recovery.cgroup_queue_overflows, d.recovery.cgroup_reclaim.is_none()), (0, true));
+        assert!(d.recovery.cgroup_queue_overflow_at.is_none());
+        let overflow = Arc::new(CgroupRecoveryOverflow::default());
+        overflow.record(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(9));
+        let view = RuntimeView {
+            cgroup_overflow: overflow,
+            cgroup_recovery: Some(UdpRecoveryDiagnostics {
+                sweeps: 2,
+                reclaim_backend: "cgroup_release".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
+        assert_eq!(d.recovery.cgroup_queue_overflows, 1);
+        assert!(d.recovery.cgroup_queue_overflow_at.is_some());
+        assert_eq!(d.recovery.cgroup_sweeps, 2);
+        assert_eq!(d.recovery.cgroup_reclaim.unwrap().backend, "cgroup_release");
+        // the listener's reader: no backend, no scheduler read
+        let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+            state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, false),
+            tc: None,
+            shared: None,
+            maintenance: None,
+            tc_backend: Default::default(),
+            shared_reconcile_failures: Default::default(),
+            udp_resets: Default::default(),
+            cgroup: None,
+            cgroup_recovery: Default::default(),
+            fakeip_icmp_route: Default::default(),
+        }));
+        let r = ListenerRuntime {
+            interfaces: Some(interfaces),
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+            cgroup_stats: None,
+        };
+        assert!(r.view().cgroup_recovery.is_none());
+    }
+
+    /// N11 — diagnostics_snapshot.go:364-374: the published backend's stats replace the NAT sums'
+    /// admission fields; a failed stat reads 0.
+    #[test]
+    fn n11_cgroup_admission_stats() {
+        let read = crate::cgroup_udp::UdpStatReader(Arc::new(|stat| {
+            if stat == 4 {
+                Err("EOPNOTSUPP".into())
+            } else {
+                Ok(u64::from(stat))
+            }
+        }));
+        let mut view = RuntimeView { cgroup_stats: Some(read), ..Default::default() };
+        view.udp.nat.udp_peer_admission_failures = 100;
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
+        let n = &d.udp.nat;
+        assert_eq!(
+            (
+                n.redirect_admission_failures,
+                n.udp_token_admission_failures,
+                n.udp_token_reverse_failures,
+                n.udp_peer_admission_failures,
+                n.tcp_peer_admission_failures,
+                n.udp_recovery_admission_failures
+            ),
+            (3, 3, 0, 5, 6, 7)
+        );
     }
 
     /// N3 — udp_nat.go:505-507, adapter/ebpf.go:329-334: no NAT reads zero, and the cgroup-only
@@ -814,11 +1008,9 @@ mod tests {
             (b.reclaim_attempts, b.reclaimed_sockets, b.reclaim_failures, b.storage_failures, b.cookie_fallbacks),
             (1, 2, 3, 4, 5)
         );
-        assert_eq!(b.fallback_attempts.len(), 1);
-        assert_eq!(
-            (b.fallback_attempts[0].candidate.as_str(), b.fallback_attempts[0].detail.as_str()),
-            ("cgroup_storage", "EINVAL")
-        );
+        let attempts = b.fallback_attempts.as_ref().expect("registry present: made slice (:82)");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!((attempts[0].candidate.as_str(), attempts[0].detail.as_str()), ("cgroup_storage", "EINVAL"));
         assert_eq!(b.reclaim_last_at, Some(Timestamp("2023-11-14T22:13:20.123Z".into())));
         let none = self_bypass_diagnostics(&self_bypass(0));
         assert_eq!(none.reclaim_last_at, None);
@@ -830,6 +1022,25 @@ mod tests {
         // no registry: nothing either
         let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
         assert_eq!(d.self_bypass, EbpfSelfBypassDiagnostics::default());
+    }
+
+    /// D1 (verify r19) — diagnostics_snapshot.go:70-72 / :82 + diagnostics_model.go:94-100 +
+    /// adapter/ebpf.go:139: no registry or the local path disabled marshals
+    /// `"fallback_attempts": null` (nil slice); a registry with no attempts marshals `[]` (made).
+    #[test]
+    fn d1_self_bypass_fallback_attempts_null_vs_empty() {
+        let attempts =
+            |d: &EbpfRuntimeDiagnostics| serde_json::to_value(&d.self_bypass).unwrap()["fallback_attempts"].clone();
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!(attempts(&d), serde_json::Value::Null);
+        let view = RuntimeView { self_bypass: Some(self_bypass(0)), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::Disabled, DataPlaneKind::PacketRewrite), "", view);
+        assert_eq!(attempts(&d), serde_json::Value::Null);
+        let mut empty = self_bypass(0);
+        empty.fallback_attempts.clear();
+        let view = RuntimeView { self_bypass: Some(empty), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        assert_eq!(attempts(&d), serde_json::json!([]));
     }
 
     /// N8 — diagnostics_snapshot.go:74, :472-484: the registry's selections under `self.`.
@@ -855,5 +1066,69 @@ mod tests {
         assert_eq!(p.ebpf_diagnostics().tag, "kite-ebpf");
         slot.unregister(7);
         assert!(slot.provider().is_none());
+    }
+    /// S14 — diagnostics_snapshot.go:123-150
+    #[test]
+    fn s14_tc_status() {
+        use core_ebpf_tc::tc_diagnostics::TcNetworkInfo;
+        let tc = TcDiagnostics {
+            network_info: TcNetworkInfo {
+                namespace: "/proc/9/fd/4".into(),
+                delivery_interface: "ckd0".into(),
+                delivery_interface_index: 42,
+                routing_mark: 0x2023,
+                routing_table: 2022,
+                routing_priority: 9000,
+                routing_slot: 2,
+            },
+            listener_lookup_mode: "sockmap".into(),
+            udp_listener_lookup_mode: "sk_lookup".into(),
+            udp_listener_lookup_fallback: "f".into(),
+            attachment_mode: "clsact".into(),
+            attachment_count: 2,
+            retired_attachment_count: 1,
+            retired_delivery_count: 3,
+            priority: 7,
+            ..Default::default()
+        };
+        let t = tc_status(&tc);
+        assert_eq!(
+            (
+                t.listener_lookup_mode.as_str(),
+                t.udp_listener_lookup_mode.as_str(),
+                t.udp_listener_lookup_fallback.as_str()
+            ),
+            ("sockmap", "sk_lookup", "f")
+        );
+        assert_eq!((t.attachment_mode.as_str(), t.backend_mode.as_str()), ("clsact", "socket_assign"));
+        assert_eq!(
+            (t.delivery_interface.as_str(), t.network_namespace.as_str(), t.delivery_interface_index),
+            ("ckd0", "/proc/9/fd/4", 42)
+        );
+        assert_eq!((t.routing_mark, t.routing_table, t.routing_priority, t.routing_slot), (0x2023, 2022, 9000, 2));
+        assert_eq!((t.attachment_count, t.retired_attachment_count, t.retired_delivery_count), (2, 1, 3));
+        assert_eq!((t.requires_rebuild, t.health_status.as_str()), (false, "attached"));
+        // the times, generation and sweep counters are left to diagnostics_tc_extra (X3-X6)
+        assert!(t.last_health_check_at.is_none() && t.last_reconcile_at.is_none() && t.network_generation == 0);
+        let t = tc_status(&TcDiagnostics { attachment_count: 0, ..tc.clone() });
+        assert_eq!(t.health_status, "waiting_for_interface");
+        let t = tc_status(&TcDiagnostics { requires_rebuild: true, attachment_count: 0, ..tc.clone() });
+        assert_eq!((t.requires_rebuild, t.health_status.as_str()), (true, "needs_reconcile"));
+
+        // in the snapshot: empty without a TC data plane; a required rebuild is the current issue
+        let s = spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled);
+        let d = build_snapshot(&s, "", RuntimeView::default());
+        assert_eq!(d.tc, EbpfTcStatus::default());
+        let view = RuntimeView {
+            attachments: vec![att("eth0", "local")],
+            tc: Some(TcDiagnostics { requires_rebuild: true, ..tc.clone() }),
+            ..Default::default()
+        };
+        let d = build_snapshot(&s, "", view);
+        assert_eq!((d.tc.health_status.as_str(), d.tc.attachment_count), ("needs_reconcile", 2));
+        assert_eq!(d.recovery.current_issue, "tc_attachment_degraded");
+        let view = RuntimeView { attachments: vec![att("eth0", "local")], tc: Some(tc), ..Default::default() };
+        let d = build_snapshot(&s, "", view);
+        assert_eq!((d.state.as_str(), d.tc.health_status.as_str()), (STATE_NORMAL, "attached"));
     }
 }

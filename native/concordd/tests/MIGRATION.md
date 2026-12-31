@@ -560,6 +560,7 @@ EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变
 | `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
 | `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
 | `src/gen.rs` `gen_root_policy` 的 `接管 Root 进程需在 include-android-user 中包含 Android 用户 0` | 同名用例，期望改为 NetProxy 原文 `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0` | inbound/config.go:303（review §98 建议）；docs/ebpf-config.md §12.2 同步 |
+| `src/settings.rs` `include_android_user_takes_user_ids` 的 `"4294967295"` 可接受、`-1`/`4294967296`/`99999999999` 报 kite 文本 | 同名用例，上限改 42948；越界（含 -1）期望 `invalid include-android-user: <值>`，非整数期望 `… 每项要是 0 到 42948 的整数` | d7 用户 2026-12-31 拍板；sing-box e04d310 protocol/ebpf/config.go:181-185；用例数不减，新增 d7_include_android_user_bound_is_sing_box_max_android_user |
 
 ## core-ebpf：B7 原生 netkit 加载与 direct-listener reload（wip/feat/b1b-b6 决策 + wip/feat/b1b-b7k 内核侧）
 
@@ -638,3 +639,21 @@ concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字
 | eBPF 流的 inbound 类型是 `ebpf`，按类型的规则（如 `IN-TYPE,TPROXY`）不命中它（constant/proxy.go:5） | inbound 类型为 TProxy：`IN-TYPE,TPROXY` 类规则会命中 eBPF 流；按名字（NetProxy 的 `inbound: ebpf-in`）路由不受影响 | 用例 `tc_conn::tests::inbound_info_is_tproxy_named` 锁定现状；concord 有 eBPF inbound 类型后改用它并改该用例 |
 | Linux 上 UDP 以 recvmmsg 批读，开 `UDP_GRO` 时一次读出 GRO 合并段再拆分，开 `SO_RXQ_OVFL`（oob_batch_linux.go:69-84） | 每个数据报一次 `recvmsg`（16 KiB 缓冲 + 1024 字节 OOB），不开 GRO/RXQ_OVFL | 推断仅吞吐差异，逐报语义同上游非批路径（listener_udp.go:140-167）；以后移植批读器时加 B 系用例对照 oob_batch_linux.go |
 | `applyTCPAssignment` 把 `ProcessInfo`（按 `SocketCookie` 查 `lookupProcessInfo`）与 shared 路径的 `SourceMACAddress`（`SourceMACValid != 0` 时）写入路由元数据，供进程/MAC 类规则匹配（tc_connection.go:58-65） | 两者已计算（C6：`TcRouteMeta.process_socket_cookie`、`source_mac`）但未放入 FlowMeta：concord @7305c41 `meta.rs::FlowMeta` 无进程属主与源 MAC 字段，进程/MAC 类规则不命中 TC 流 | review §145 小注；concord FlowMeta 加这两个字段后在 `tcp_flow_meta` 传入，并加用例对照 tc_connection.go:58-65 |
+
+## API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）
+
+cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
+release.yml 该步注释），golden 已随 daemon 前进（本文件 `迁移（非删除）` 一段与 `settings-write`/`settings-crlf` 行登记过
+settings* 会多出失败），所以该步按设计只 grep `bench|passed`、不断步；不改测试、不加 pipefail。验收时 cgi 步以失败集合与下列
+14 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14），daemon 步须全绿。
+
+`auth-localhost`、`auth-origin-ok`、`status`、`settings`、`update-check`、`settings-ebpf-no-path`、
+`settings-ebpf-shared-no-iface`、`settings-ifaces`、`settings-after`、`status-running`、`settings-retired-key`、
+`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`
+
+## core-ebpf：重复的 redirect route 移植与 cgroup UDP（wip/feat/r19-cgroup-backend，第二十三轮编码 2）
+
+| 退役用例 | 原锁定的行为 | 去向 |
+|---|---|---|
+| `tc` `redirect_route::tests::{rr1_parse_route_entry, rr1_parse_address_entry, rr2_conflicts, rr3_local_route_exists, rr4_add_local_route, rr5_is_redirect_route, rr6_rr7_new_and_close_last_user, rr7_shared_prefix_keeps_routes, rr7_last_user_removes_adopted_routes, rr7_failed_removal_is_retried, rr6_failure_rolls_back, rr8_reclaim, rr_messages, rr_join, rr_privileged_route_set_over_the_kernel}`（b5dcd05） | 编码 2 第二十二轮重复移植的 sing-ebpf redirect_route.go / redirect_route_conflict.go / redirect_route_reclaim.go | integrate 已有的 B5 同一移植（`redirect_route{,_set,_netlink,_setup,_interface}.rs`，RR1–RR9、RS1–RS11、RN1–RN9、SL1–SL4、IR1–IR14 用例）覆盖同一组上游函数；合并时 add/add 冲突取 integrate 版，重复模块删除 |
+| `ext` `cgroup_dataplane::tests::lr_local_route_prefixes`（907b5fd） | setupLocalRoutes 的前缀（redirect_route.go:39-47） | B5 `redirect_route_setup` SL 用例与 `redirect_route::tests` RR2（`local_route_prefixes`）覆盖 |

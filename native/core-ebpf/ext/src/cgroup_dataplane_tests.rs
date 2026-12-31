@@ -180,18 +180,3 @@ impl FlowHandler for NoHandler {
     ) {
     }
 }
-
-/// SetupLocalRoutes: redirect_route.go:39-47 — IPv4 always, IPv6 only when the cgroup path or the
-/// shared rewrite uses IPv6 (ipv6.go:5-15).
-#[test]
-fn lr_local_route_prefixes() {
-    use core_ebpf_runtime_core::start::{LocalDataPlane, SharedDataPlane, StartConfig};
-    let r = redirect(true);
-    let mut cfg = StartConfig { local: LocalDataPlane::Cgroup, ..Default::default() };
-    assert_eq!(crate::executor::local_route_prefixes(&cfg, &r), vec![r.v4]);
-    cfg.local_ipv6 = true;
-    assert_eq!(crate::executor::local_route_prefixes(&cfg, &r), vec![r.v4, r.v6.unwrap()]);
-    assert_eq!(crate::executor::local_route_prefixes(&cfg, &redirect(false)), vec![r.v4]);
-    let shared = StartConfig { shared: SharedDataPlane::PacketRewrite, shared_ipv6: true, ..Default::default() };
-    assert_eq!(crate::executor::local_route_prefixes(&shared, &r), vec![r.v4, r.v6.unwrap()]);
-}

@@ -431,8 +431,10 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
 - 仅 shared 启用时不查询应用 UID，不把本机名单当成热点客户端过滤器；名单不改变任何 dns-mode。
 - gen 先跑 NetProxy BuildWithResolver 的设置检查（runtime.go:150-154）：validateOuter 的 `ROOT_POLICY`（config.go:156-158）与
   `APP_MODE`（kite 值名与文本）、`PROXY_PACKAGES` 再 `BYPASS_PACKAGES` 的逐项包名（config.go:181-187 `ParsePackageRef`，两张名单都查，与 APP_MODE 无关；
-  规则仍是 kite 的「包名 或 用户ID:包名」，与面板 API 同文本；以前非法项只被当成未安装忽略），再跑整节 validateEBPF（ebpf.go:13-71，cgroup 路径 :29-31 除外，见 N1-b；与面板 API 写入前同一函数
+  规则仍是 kite 的「包名 或 用户ID:包名」，与面板 API 同文本；以前非法项只被当成未安装忽略），再跑整节 validateEBPF（ebpf.go:13-71；cgroup 路径 :29-31 只在 gen 里查（N1-b 已定（用户 2026-12-31 拍板）：`settings::validate_ebpf_for_gen`，EBPF_LOCAL_CGROUP_PATH 非空时须以 / 开头且本机数据平面为 cgroup，否则报「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」，不改 settings.def），面板 API 写入前用不含该条的
   `settings::validate_ebpf`），文本照 NetProxy；然后才是下面的 Root 用户与分应用冲突检查。手改 settings.ini 的非法值在此报错。
+- `EBPF_LOCAL_INCLUDE_ANDROID_USER` 每项 0..=42948（d7 已定（用户 2026-12-31 拍板），sing-box config.go:181-185），超出报 `invalid include-android-user: <值>`（面板 API 与 gen 同一检查；应用名单「用户ID:包名」仍 ≤ 21473，§109）。
+- 面板保存设置（d6 已定（用户 2026-12-31 拍板））：改到 regen 键的写入先用候选 settings（run/settings.check.ini）完整生成并跑 `concord -t -c … --android`（`concordd service check-settings`），失败不写并返回错误；参考 NetProxy host/config.go:169-197、config_validation.go:20-41。
 - `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错，文本照 NetProxy「共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选」；与下面 Root 用户 0 的检查同时不满足时先报 Root（NetProxy config.go:278-285 先 `validateRootUsers` 后 `validateAppFilters`，
   kite 的「分应用开启」= APP_MODE=proxy，或 APP_MODE=bypass 且名单非空；推断：kite 没有单独的开关）。
 - `ROOT_POLICY=default/include/exclude`（新装 `include`），只投影本机 UID 0，在名单合并之后执行：

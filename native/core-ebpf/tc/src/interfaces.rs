@@ -422,8 +422,6 @@ pub trait InterfaceEnv {
     }
     /// `warnIfLocalFakeIPICMPIPv6Unroutable(localInterface)` (d.5).
     fn warn_if_local_fakeip_icmp_ipv6_unroutable(&mut self, _local_interface: &str) {}
-    /// `syncPreparedSharedRewritePolicyVersionLocked` (b.7).
-    fn sync_prepared_shared_rewrite_policy_version(&mut self) {}
     /// `counters.sharedReconcileFailures.Add(1)`
     fn shared_reconcile_failed(&mut self) {}
     /// A log line (`logger.Warn/Info/Debug`).
@@ -691,7 +689,8 @@ pub fn update_tc_interfaces(
                 let (closed, rebuild) = shared.state();
                 outcome.shared_rewrite = if closed || rebuild { Unrecoverable } else { Recoverable };
             } else {
-                env.sync_prepared_shared_rewrite_policy_version();
+                // e04d310 interface_reconcile.go:154-155: Settled and the attachment Debug only; no
+                // prepared-policy version sync (none upstream, review §153 K4).
                 outcome.shared_rewrite = Settled;
                 let current = shared.attachment_diagnostics();
                 if let Some(line) = shared_attachments_changed_event(previous.as_deref(), current.as_deref()) {

@@ -134,6 +134,9 @@ impl Inner {
             shared_socket_assign: self.spec.data_planes.shared == DataPlaneKind::SocketAssign,
             udp: owned.start.udp_stats.clone(),
             self_bypass: owned.self_bypass.as_ref().map(|t| t.registry().clone()),
+            sweep: Some(owned.start.sweep_diagnostics.clone()),
+            cgroup_overflow: owned.start.cgroup_udp.overflow.clone(),
+            cgroup_stats: owned.start.cgroup_udp.stats.clone(),
         }
     }
 
@@ -177,7 +180,6 @@ impl Inner {
             // checkRedirectRouteConflict (interface addresses and routes of every table).
             let prefixes = select_redirect_prefixes_checked(&self.spec)?;
             owned.redirect = Some(prefixes);
-            owned.start.redirect = Some(prefixes);
         }
         if self.spec.data_planes.local_enabled() {
             if let Some(t) = &tracker {
@@ -208,6 +210,7 @@ impl Inner {
         let mut guard = self.lock();
         let owned = &mut *guard;
         let cfg = start_config(&self.spec, &self.deps);
+        owned.start.redirect = owned.redirect;
         let mut exec = EbpfExecutor {
             spec: &self.spec,
             deps: &self.deps,
@@ -247,8 +250,9 @@ fn select_redirect_prefixes_checked(
     spec: &core_ebpf_config::inbound::InboundSpec,
 ) -> Result<core_ebpf_config::redirect::RedirectPrefixes, String> {
     use core_ebpf_config::redirect::Family;
-    use core_ebpf_tc::redirect_route::{check_redirect_route_conflict, ProdRedirectRouteSys, RedirectRouteSys};
-    let mut sys = ProdRedirectRouteSys;
+    use core_ebpf_tc::redirect_route_netlink::NetlinkRouteSet;
+    use core_ebpf_tc::redirect_route_set::{check_redirect_route_conflict, RouteSetOps};
+    let mut sys = NetlinkRouteSet;
     let lo = sys.loopback_index();
     core_ebpf_config::redirect::select_redirect_prefixes(spec, |family, prefix| {
         let lo = lo.as_ref().map_err(|e| core_ebpf_config::Error::new(format!("find loopback interface: {e}")))?;
@@ -256,7 +260,8 @@ fn select_redirect_prefixes_checked(
             Family::V4 => libc::AF_INET as u8,
             Family::V6 => libc::AF_INET6 as u8,
         };
-        check_redirect_route_conflict(&mut sys, *lo, family, prefix).map_err(core_ebpf_config::Error::new)
+        check_redirect_route_conflict(&mut sys, *lo, family, prefix)
+            .map_err(|e| core_ebpf_config::Error::new(e.to_string()))
     })
     .map_err(|e| e.to_string())
 }
@@ -268,13 +273,16 @@ impl InitializeSys for System {
     fn retry_retained(&mut self) -> Result<(), String> {
         cleanup::global().retry_retained_inbounds()
     }
-    /// commonEBPF.ReclaimRedirectRoutes (B1b b.5).
+    /// commonEBPF.ReclaimRedirectRoutes (B1b b.5; sing-ebpf redirect_route_reclaim.go:37-53).
     fn reclaim_redirect_routes(&mut self) -> Result<(), String> {
-        core_ebpf_tc::redirect_route::reclaim_redirect_routes(&mut core_ebpf_tc::redirect_route::ProdRedirectRouteSys)
+        core_ebpf_tc::redirect_route_netlink::reclaim_redirect_routes().map_err(|e| e.to_string())
     }
-    /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6).
+    /// ebpfRuntime.ReclaimSharedRewriteLocalnet (B1b b.6, B6 K2; sing-ebpf localnet_restore.go:124-136):
+    /// the restore records of crashed runtimes over rtnetlink and the route_localnet leases.
     fn reclaim_shared_rewrite_localnet(&mut self) -> Result<(), String> {
-        Err(core_ebpf_tools::not_wired("restore eBPF route_localnet"))
+        use core_ebpf_tc::localnet_lease::{reclaim_shared_rewrite_localnet, ProdLocalnetLeaseSys, ProdRestoreNetlink};
+        reclaim_shared_rewrite_localnet(&mut ProdRestoreNetlink, &mut ProdLocalnetLeaseSys::default())
+            .map_err(|e| e.message)
     }
 }
 

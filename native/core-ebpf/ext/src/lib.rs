@@ -13,13 +13,16 @@
 
 pub mod android;
 pub mod cgroup_dataplane;
+pub mod cgroup_udp;
 pub mod diagnostics;
 pub mod diagnostics_snapshot;
+pub mod diagnostics_tc_extra;
 pub mod executor;
 pub mod factory;
 pub mod fakeip_icmp_route;
 pub mod interfaces;
 pub mod listener;
+pub mod process_owner;
 pub mod socket_hook;
 pub mod tc_conn;
 pub mod tc_dataplane;
