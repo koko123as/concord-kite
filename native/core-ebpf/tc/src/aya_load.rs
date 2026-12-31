@@ -23,7 +23,7 @@
 //! | A2 | an attempt's map plan is `tc_maps(attempt)` with the netns cookie and no programs; the programs' plan the same maps with the selected sections under their kernel names | tc.go:496-508; loader.go:331-333, 397-418; tc_netns.go:43-49 |
 //! | A3 | a section the object lacks: `eBPF object is missing program section <section>` before anything is loaded | loader.go:414-418 |
 //! | A4 | the external self-bypass map replaces `tc_self_sockets` (local only), the external storage `tc_self_storage` (storage attempt only); the created ones are closed | tc.go:513-524 |
-//! | A5 | the replacements of a program load are every map of the attempt, the external ones included | tc.go:566; loader.go:419-438 |
+//! | A5 | the replacements of a program load are every map of the attempt, the external ones included | tc.go:566; loader.go:423-447 |
 //! | A6 | closing the attempt's maps leaves the external map / storage open (their owner's) | tc.go:567-576 |
 //! | A7 | errors: a malformed object is `parse eBPF object: <e>`; a plan that does not fit is its own text; map creation `eBPFOperationError("create eBPF maps")`; program load `eBPFOperationError("load eBPF programs")`; nothing of a failed program load is kept | loader.go:327-329, 336-349, 365-367, 464-466 |
 //! | A8 | the attempt's maps split into the backend's control / assignment / return maps by C name | tc.go:414-430 |
@@ -371,7 +371,8 @@ pub struct AyaTcLoader<'a> {
     /// `config.SelfBypassMap` / `config.SelfBypassStorage`: the shared owner's maps.
     pub self_bypass_map: Option<BorrowedFd<'a>>,
     pub self_bypass_storage: Option<BorrowedFd<'a>>,
-    /// A bpffs directory for the replacement pins (D3).
+    /// A bpffs directory for the replacement pins (D3); in production a
+    /// [`crate::pin_dir::ReplacementPinDir`] held for this load only (B2d D10).
     pub pin_dir: PathBuf,
     /// `bpf_redirect_peer` for classifiers (`loadTCIngressPrograms`' probe).
     pub probe_redirect_peer: Box<dyn FnMut() -> bool + 'a>,

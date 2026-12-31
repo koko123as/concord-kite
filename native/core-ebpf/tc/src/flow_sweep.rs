@@ -273,3 +273,31 @@ impl crate::janitor::TcFlowSweeper for StoreSweeper {
         (result.into(), r)
     }
 }
+
+/// tc_maintenance.go:129-131 `sweepTCAssignmentMaintenance`: `backend := i.tcBackend()` on every
+/// pass, so the janitor follows a rebuilt TC backend (B2d D8); no backend, or a closed one, is a
+/// finished pass (`return true, 0, nil`) — [`crate::janitor`] skips the sweep while `closed()`.
+pub struct CurrentSweeper<F>(pub F);
+
+impl<F> crate::janitor::TcFlowSweeper for CurrentSweeper<F>
+where
+    F: Fn() -> Option<std::sync::Arc<TcAssignmentStore>>,
+{
+    fn closed(&self) -> bool {
+        (self.0)().is_none_or(|store| store.is_closed())
+    }
+
+    fn sweep_flows(
+        &mut self,
+        max_idle: Duration,
+        budget: u32,
+    ) -> (crate::janitor::TcFlowSweep, Result<(), crate::TcError>) {
+        match (self.0)() {
+            Some(store) => StoreSweeper(store).sweep_flows(max_idle, budget),
+            None => {
+                let closed = TcFlowSweepResult { failure: FAILURE_CLOSED, ..Default::default() };
+                (closed.into(), Err(crate::TcError::closed()))
+            }
+        }
+    }
+}
