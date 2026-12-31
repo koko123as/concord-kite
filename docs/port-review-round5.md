@@ -3543,3 +3543,27 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 取舍：派工写 cgroup 至 b0a3f13；因 b0a3f13 带已知特权失败（run 53002437425），一并合入其后的修复 93171ac（本节已审）。
 - 本机（02a5229）：selfbypass 115/0/9、config 313/0、loader `--test rewrite` 12/0、tc `--lib` 916/0/42（确认）。预跑 run 53006159430（wip/ci/r22-batch37-1 @02a5229，jobs=all）七作业全 success；privileged-tc 真内核 42/0，含 `rp_privileged_load_attach_update_close`、`ay_privileged_maps_and_programs_load`、`bl_prepare_over_the_kernel`；build daemon 141/0、cgi 68/14 = 登记 14 项（ck-cgi14 VERDICT OK）（确认）。
 - 批 36 的 PR run 53006064230（@3976166）七作业全 success、VERDICT OK 后，快进推 integrate/ebpf 3976166 → 02a5229；PR run 53009883593 自动起（读时在跑）。**批 37 已推入。**
+
+## §187 第二十二轮：批 38 审查（cgroup 93171ac..1c4d3af：PK1–PK13、NR1–NR3、PK 用例修、ND1–ND6）（机动-r22，约 01:55 CST）
+
+### 9866035 PK1–PK13（生产 CgroupPrepareKernel）
+- 模块行为表对 cgroup_backend.go:216-354、bpf_runtime.go:14-70、cgroup_attachment.go:157-509、cgroup_maps.go:262-313、cgroup_getpeername.go:17-31、cgroup_netns.go:22-36 的行号范围对应（确认读表）。
+- PK6 逐行对 cgroup_maps.go:262-313 `probeSocketReleaseSupport`：加载失败 EINVAL/ENOTSUP/EOPNOTSUPP/524/EPERM/EACCES → (false, nil)；attach（只 MULTI）同类 → false；其余返回；detach 失败返回（确认）。小差（非阻塞，推断）：Go 在 attach/detach 失败与成功后都 join `program.Close()` 的错误，Rust 由 OwnedFd drop 关闭、close 错误不上报；加载失败的文字 Rust 为裸 errno，cilium 为 `load program: …` 包装。
+- PK12 决定（推断）：`probeCgroupMarkSupport`（cgroup_mark_probe.go:22-110）未移植，非空 bypass-mark 策略以 `the cgroup socket mark probe is not available in this build` 拒绝，等同上游在探测失败内核上的结果；「NetProxy 不配 bypass mark」为编码2 的说法，本节未核（推断）。须登记为待补项。
+- 其余 PK1–PK5、PK7–PK11、PK13 按表（推断，未逐段对读）；特权用例 `pk_privileged_prepare_load_attach_close` 在 run 53010212168 真内核 ok（确认日志）。
+
+### 58ac31f NR1–NR3（陈旧单程序拦截所有者换回 netd）
+- 对 cgroup_netd.go:288-334、:396-425 的意图：只在六个 netd 持有的 socket-address 钩子、且存在 `/sys/fs/bpf/netd_shared` 时，把陈旧单程序所有者换成 netd 钉住的 `prog_netd_<hook>_*` 程序，否则换成 `sb_hook_allow` 直通，保留钩子 flags，避免空钩子被下次 attach 变成 multi 模式（按模块表与 Go 注释，推断）。**通过**。
+
+### a757a8a（PK 特权用例修）
+- 只改测试：给特权 PrepareCgroup 用例补 cgroup 对象需要的 self-bypass map（确认 diff 只动 cgroup_prepare_prod_tests.rs）。非跳过、非删断言（确认）。
+
+### 1c4d3af ND1–ND6（netd 直通所有者的替换与恢复）
+- ND1 `instructions_always_allow` 对 cgroup_netd.go:227-259 逐行：只允许 MOV（偏移 0、dst ≤ R9）、imm 符号扩展、src ≤ R10 取已知值、32 位 ALU 截断，最后一条且为 EXIT 时要求 r0 已知且 = 1，其余一律 false——一致（确认）。
+- ND5 占用报错对 loader.go:26-83：`refusing to replace existing cgroup program owner on <attach type> (id=N name=X, …)[: detail]`，名字读不到时 `id=N`（按模块表，推断；§182 的「缺 name=」旧项由此关闭，推断）。
+- ND6 对 cgroup_netd.go:350-394 逐行：查询失败 → 先 raw detach（ENOENT 忽略）再恢复；空钩子或只有我们（读不到我们的 id 视为我们）→ 恢复；其他所有者 → 关闭 displaced 不动钩子；恢复失败 `restore displaced cgroup program: attach program: …` 且保留以便重试——一致（确认读 `restore_step` / `restore_displaced`）。
+- ND2–ND4 按表；ND2 指令摘要用 `code/dst/src/off/imm` 而非 cilium 反汇编，已标偏离（推断，只影响错误文字）。
+- 特权用例 `tp3_privileged_netd_displace_and_restore` 在 run 53010212168 真内核 ok（确认日志）。
+
+- **9866035、58ac31f、a757a8a、1c4d3af 通过。** 待补：PK12 mark 探测移植。
+- 批 38：wip/integrate/batch38 @cceca57（02a5229 + merge 1c4d3af，无冲突，零 Go）；本机 fmt --check、tc --lib 936/0/44（确认）；预跑 run 53011185450（wip/ci/r22-batch38-1，jobs=all）已起。
