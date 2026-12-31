@@ -33,7 +33,7 @@
 //! | L11c | a temporary error (EINTR, EMFILE, ENFILE, EAGAIN, ETIMEDOUT, and for accept ECONNRESET / ECONNABORTED) waits 5ms, doubling to at most 1s, logged `<err>, retrying in <delay>`, then accepts again | listener_tcp.go:113-121; net/net.go:547-560, error_unix.go:11-16; syscall/syscall_unix.go:134-140 |
 //! | L11d | a successful accept resets the delay | listener_tcp.go:127 |
 //! | L11e | any other error (also a closed error while not shut down) closes the listener, logs `tcp listener closed: <err>` and ends the loop | listener_tcp.go:123-125 |
-//! | L11f | the error text is the `*net.OpError` one: `accept tcp <listen addr>: accept4: <errno>` (`net.ErrClosed`: `use of closed network connection`) | net/net.go:496-517, fd_unix.go:171-177, tcpsock_posix.go:158-161 |
+//! | L11f | the error text is the `*net.OpError` one: `accept <net> <listen addr>: accept4: <errno>` (`net.ErrClosed`: `use of closed network connection`); `<net>` is the network the listener was opened with, `tcp4` for `0.0.0.0` and `tcp` otherwise (so `accept tcp4 0.0.0.0:<p>` / `accept tcp [::]:<p>`) | net/net.go:496-517, fd_unix.go:171-177, tcpsock_posix.go:158-161, tcpsock.go:382; sing common/metadata/network.go:5-9; listener_tcp.go:78-80 |
 //! | L11g | EINTR, ECONNABORTED and EAGAIN never reach the loop: `poll.FD.Accept` accepts again itself | internal/poll/fd_unix.go:610-631 |
 //! | L11h | the accepted socket: close-on-exec, TCP_NODELAY on, SO_KEEPALIVE on with TCP_KEEPIDLE 300s, TCP_KEEPINTVL 75s, TCP_KEEPCNT 9 (sing-box `TCPKeepAliveInitial` / `TCPKeepAliveInterval`, Go's default count); a failed option is ignored | listener_tcp.go:42-61; net/tcpsock.go:289-308, tcpsock_unix.go:12-31, tcpsockopt_unix.go:15-53, dial.go:19-26; sing-box constant/timeout.go:6-7 |
 //! | L11i | the connection's metadata: source = the peer address, origin destination = the socket's local address, each with an IPv4-mapped address unmapped | listener_tcp.go:132-142 |
@@ -387,7 +387,7 @@ impl ProdListener {
         }
         let fd = self.fd.clone()?;
         let local = SocketAddr::new(listen_address(self.network, self.ipv6), self.local_port().ok()?);
-        Some(TcpAcceptor { fd, local, shutdown: self.shutdown.clone() })
+        Some(TcpAcceptor { fd, network: listen_network(&local), local, shutdown: self.shutdown.clone() })
     }
 }
 
@@ -465,14 +465,26 @@ pub struct AcceptFailure {
     pub text: String,
 }
 
+/// L11f: the network `listenTCP` opens the listener with, `M.NetworkFromNetAddr(N.NetworkTCP,
+/// bindAddr.Addr)` (sing common/metadata/network.go:5-9; listener_tcp.go:78-80): `tcp4` for the
+/// IPv4 unspecified address, `tcp` for anything else. Go keeps it as `l.fd.net`, the OpError's
+/// `Net` (tcpsock.go:382).
+pub fn listen_network(local: &SocketAddr) -> &'static str {
+    if local.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        "tcp4"
+    } else {
+        "tcp"
+    }
+}
+
 impl AcceptFailure {
-    /// L11f: `accept tcp <addr>: accept4: <errno>` / `accept tcp <addr>: use of closed network connection`
-    pub fn new(local: SocketAddr, errno: Option<i32>) -> Self {
+    /// L11f: `accept <net> <addr>: accept4: <errno>` / `accept <net> <addr>: use of closed network connection`
+    pub fn new(network: &str, local: SocketAddr, errno: Option<i32>) -> Self {
         let cause = match errno {
             Some(e) => format!("accept4: {}", crate::error::KernelError::errno(e).message),
             None => "use of closed network connection".to_string(),
         };
-        Self { errno, text: format!("accept tcp {local}: {cause}") }
+        Self { errno, text: format!("accept {network} {local}: {cause}") }
     }
 
     /// L11b: `E.IsClosed` (sing common/exceptions/error.go:54-67) over an accept error.
@@ -595,6 +607,8 @@ fn wake_accept(fd: &OwnedFd) {
 #[derive(Clone, Debug)]
 pub struct TcpAcceptor {
     fd: Arc<OwnedFd>,
+    /// L11f: [`listen_network`] of `local`
+    network: &'static str,
     local: SocketAddr,
     shutdown: Arc<AtomicBool>,
 }
@@ -602,7 +616,7 @@ pub struct TcpAcceptor {
 impl TcpAcceptor {
     /// Over a listening stream socket bound to `local` (tests, and [`ProdListener::acceptor`]).
     pub fn new(fd: OwnedFd, local: SocketAddr) -> Self {
-        Self { fd: Arc::new(fd), local, shutdown: Arc::new(AtomicBool::new(false)) }
+        Self { fd: Arc::new(fd), network: listen_network(&local), local, shutdown: Arc::new(AtomicBool::new(false)) }
     }
 
     /// L11j: what [`ProdListener`]'s close does: mark shut down, then wake the loop.
@@ -648,7 +662,7 @@ impl AcceptSocket for TcpAcceptor {
     fn accept(&self) -> Result<AcceptedConn, AcceptFailure> {
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
-                return Err(AcceptFailure::new(self.local, None));
+                return Err(AcceptFailure::new(self.network, self.local, None));
             }
             // SAFETY: an all-zero sockaddr_storage is valid; accept4 fills at most `len` bytes.
             let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -665,12 +679,12 @@ impl AcceptSocket for TcpAcceptor {
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if self.shutdown.load(Ordering::SeqCst) {
                     // L11j: woken by Close (EINVAL after shutdown) reads as net.ErrClosed
-                    return Err(AcceptFailure::new(self.local, None));
+                    return Err(AcceptFailure::new(self.network, self.local, None));
                 }
                 if accept_retries_itself(errno) {
                     continue;
                 }
-                return Err(AcceptFailure::new(self.local, Some(errno)));
+                return Err(AcceptFailure::new(self.network, self.local, Some(errno)));
             }
             // SAFETY: `raw` is a fresh descriptor nobody else owns.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };

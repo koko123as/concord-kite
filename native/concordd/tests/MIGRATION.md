@@ -566,3 +566,16 @@ requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |
+
+## core-ebpf：L11 accept 循环致命错误后不关 fd（wip/feat/b1b-l11，review §127 非阻塞）
+
+`tc/src/tc_listeners.rs` L11e：`loopTCPIn` 遇非临时、非（关闭后）关闭类错误时，sing-box 1.13
+`common/listener/listener_tcp.go:123-125` 调 `l.tcpListener.Close()` 真正关闭监听 fd；之后 `Listener.Close`
+（listener.go:146-168）再关一次，Go 的 `net.TCPListener.Close` 返回 `close tcp4 0.0.0.0:<p>: use of closed network connection`，
+该错误并入 Close 的返回。本移植的 `AcceptSocket::close` 只 `shutdown(SHUT_RDWR)` 唤醒（不关 fd），fd 由 `Arc<OwnedFd>`
+持有到循环返回且 `ProdListener::close` 丢弃最后一份引用为止，`ProdListener::close` 恒返回 `Ok(())`。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| 致命 accept 错误后监听 fd 立即关闭，端口立即释放（listener_tcp.go:124） | 监听 fd 保持打开（已 shutdown，不再接受连接）直到 `ProdListener::close` | 推断无可观测影响：shutdown 后的监听套接字不再完成握手，上游同端口之后也只在 `Close`→重建时复用；不加用例 |
+| 之后 `Close` 多返回一条 `close tcp4 …: use of closed network connection`（listener.go:146-168） | `close` 返回 `Ok(())`，不多报这条错误 | 若以后需要对齐 Close 错误文本，在 `ProdListener` 记录致命关闭并让 `close` 返回该 OpError，加用例对照 |

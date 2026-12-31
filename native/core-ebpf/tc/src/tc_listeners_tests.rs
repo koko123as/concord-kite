@@ -414,7 +414,7 @@ impl AcceptSocket for Script {
                 source: "10.0.0.1:2".parse().unwrap(),
                 origin_destination: "10.0.0.2:3".parse().unwrap(),
             }),
-            Err(errno) => Err(AcceptFailure::new(LOCAL.parse().unwrap(), errno)),
+            Err(errno) => Err(AcceptFailure::new("tcp4", LOCAL.parse().unwrap(), errno)),
         }
     }
     fn is_shut_down(&self) -> bool {
@@ -452,7 +452,7 @@ fn l11b_closed_error_after_shutdown_ends_silently() {
     // shut down but not a closed-class error: not silent (EINVAL is fatal, L11e)
     let s = Script::new(vec![Err(Some(libc::EINVAL))], 0);
     let (_, logs, _) = run(&s);
-    assert_eq!(logs, vec!["tcp listener closed: accept tcp 0.0.0.0:1: accept4: invalid argument".to_string()]);
+    assert_eq!(logs, vec!["tcp listener closed: accept tcp4 0.0.0.0:1: accept4: invalid argument".to_string()]);
 }
 
 // L11c: listener_tcp.go:113-121; net.go:547-560; syscall_unix.go:134-140 — temporary errors back
@@ -465,18 +465,18 @@ fn l11c_temporary_errors_back_off_to_one_second() {
     let (sleeps, logs, handled) = run(&s);
     let ms: Vec<u64> = sleeps.iter().map(|d| d.as_millis() as u64).collect();
     assert_eq!(ms, vec![5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
-    assert_eq!(logs[0], "accept tcp 0.0.0.0:1: accept4: too many open files, retrying in 5ms");
-    assert_eq!(logs[8], "accept tcp 0.0.0.0:1: accept4: too many open files, retrying in 1s");
+    assert_eq!(logs[0], "accept tcp4 0.0.0.0:1: accept4: too many open files, retrying in 5ms");
+    assert_eq!(logs[8], "accept tcp4 0.0.0.0:1: accept4: too many open files, retrying in 1s");
     assert_eq!((handled, s.closed.get()), (0, 0));
     for e in
         [libc::ECONNRESET, libc::ECONNABORTED, libc::EINTR, libc::EMFILE, libc::ENFILE, libc::EAGAIN, libc::ETIMEDOUT]
     {
-        assert!(AcceptFailure::new(LOCAL.parse().unwrap(), Some(e)).is_temporary(), "{e}");
+        assert!(AcceptFailure::new("tcp4", LOCAL.parse().unwrap(), Some(e)).is_temporary(), "{e}");
     }
     for e in [libc::EINVAL, libc::EBADF, libc::ENOTSOCK, libc::ENOBUFS, libc::ENOMEM, libc::EPERM] {
-        assert!(!AcceptFailure::new(LOCAL.parse().unwrap(), Some(e)).is_temporary(), "{e}");
+        assert!(!AcceptFailure::new("tcp4", LOCAL.parse().unwrap(), Some(e)).is_temporary(), "{e}");
     }
-    assert!(!AcceptFailure::new(LOCAL.parse().unwrap(), None).is_temporary());
+    assert!(!AcceptFailure::new("tcp4", LOCAL.parse().unwrap(), None).is_temporary());
 }
 
 // L11d: listener_tcp.go:127 — a successful accept resets the delay.
@@ -496,21 +496,30 @@ fn l11e_other_errors_close_the_listener() {
     let s = Script::new(vec![Ok(()), Err(Some(libc::EBADF))], 9);
     let (sleeps, logs, handled) = run(&s);
     assert_eq!((sleeps.len(), handled, s.closed.get()), (0, 1, 1));
-    assert_eq!(logs, vec!["tcp listener closed: accept tcp 0.0.0.0:1: accept4: bad file descriptor".to_string()]);
+    assert_eq!(logs, vec!["tcp listener closed: accept tcp4 0.0.0.0:1: accept4: bad file descriptor".to_string()]);
     let s = Script::new(vec![Err(None)], 9);
     let (_, logs, _) = run(&s);
     assert_eq!(s.closed.get(), 1);
-    assert_eq!(logs, vec!["tcp listener closed: accept tcp 0.0.0.0:1: use of closed network connection".to_string()]);
+    assert_eq!(logs, vec!["tcp listener closed: accept tcp4 0.0.0.0:1: use of closed network connection".to_string()]);
 }
 
 // L11f: net.go:496-517; fd_unix.go:171-177 — the *net.OpError text.
 #[test]
 fn l11f_error_text_is_the_op_error() {
     let v6: SocketAddr = "[::]:4321".parse().unwrap();
-    assert_eq!(AcceptFailure::new(v6, Some(libc::EMFILE)).text, "accept tcp [::]:4321: accept4: too many open files");
+    let v4: SocketAddr = "0.0.0.0:80".parse().unwrap();
+    // sing metadata/network.go:5-9: only the IPv4 unspecified address gets `tcp4`
+    assert_eq!(listen_network(&v4), "tcp4");
+    assert_eq!(listen_network(&v6), "tcp");
+    assert_eq!(listen_network(&"127.0.0.1:80".parse().unwrap()), "tcp");
+    assert_eq!((TcpAcceptor::new(pipe_fd(), v4).network, TcpAcceptor::new(pipe_fd(), v6).network), ("tcp4", "tcp"));
     assert_eq!(
-        AcceptFailure::new("0.0.0.0:80".parse().unwrap(), None).text,
-        "accept tcp 0.0.0.0:80: use of closed network connection"
+        AcceptFailure::new(listen_network(&v6), v6, Some(libc::EMFILE)).text,
+        "accept tcp [::]:4321: accept4: too many open files"
+    );
+    assert_eq!(
+        AcceptFailure::new(listen_network(&v4), v4, None).text,
+        "accept tcp4 0.0.0.0:80: use of closed network connection"
     );
     assert_eq!(go_delay_text(Duration::from_millis(640)), "640ms");
     assert_eq!(go_delay_text(Duration::from_secs(1)), "1s");
@@ -594,7 +603,7 @@ fn l11j_shutdown_wakes_the_blocked_loop_silently() {
     handle.join().unwrap();
     assert!(logs.lock().unwrap().is_empty(), "{:?}", logs.lock().unwrap());
     assert!(acceptor.is_shut_down());
-    assert_eq!(acceptor.accept().unwrap_err(), AcceptFailure::new(local, None));
+    assert_eq!(acceptor.accept().unwrap_err(), AcceptFailure::new(listen_network(&local), local, None));
 }
 
 // L11k: tc_listener.go:19-26 — no backend closes the connection; a backend gets it.
