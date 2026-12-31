@@ -339,7 +339,9 @@ impl SelfBypassKernel for MemoryKernel {
     }
     fn create_storage_map(&self) -> io::Result<Box<dyn StorageMap>> {
         if !self.cfg().storage_map {
-            return Err(new("map create: invalid argument (sk_storage requires BTF)"));
+            // sys::map_create_error_text for a kernel without sk_storage: EINVAL, BTF retry
+            // dropped (map.go:646-651), no spec hint applies.
+            return Err(new("creating map: map create: invalid argument"));
         }
         let st = MemoryStorage { fd: 101, ..Default::default() };
         *self.storage.lock().unwrap() = Some(st.clone());

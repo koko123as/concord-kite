@@ -9,8 +9,8 @@
 //! - `internal/core/kernel_compat.go::leadingVersionNumber`
 //! - `internal/core/kernel_probe.go::kernelProbeRelease`
 //!
-//! The raw `bpf(2)` layer here has no cilium "MEMLOCK may be too low" hint to strip; the
-//! wording of the explanation is upstream's.
+//! The raw `bpf(2)` layer words a failed map creation as cilium does (`sys::map_create_error_text`),
+//! "MEMLOCK may be too low" hint included, so the explanation strips it like upstream.
 
 use std::fmt;
 use std::io;
@@ -141,9 +141,14 @@ pub struct BpfPermissionError {
     pub err: io::Error,
 }
 
+/// bpf_permission.go:115 ciliumMemlockHint: cilium appends it to every EPERM from map creation
+/// and program loading, whatever the actual cause.
+pub const CILIUM_MEMLOCK_HINT: &str = " (MEMLOCK may be too low, consider rlimit.RemoveMemlock)";
+
 impl fmt::Display for BpfPermissionError {
+    /// bpf_permission.go:117-119
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.cause, self.err)
+        write!(f, "{}: {}", self.cause, self.err.to_string().replace(CILIUM_MEMLOCK_HINT, ""))
     }
 }
 
@@ -267,9 +272,12 @@ pub fn raise_memlock_limit() -> Result<(), io::Error> {
 mod tests {
     use super::*;
 
+    /// bpf_permission_test.go:14-16 ciliumMapCreateEPERM
+    const CILIUM_MAP_CREATE_EPERM: &str =
+        "creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)";
+
     fn eperm() -> io::Error {
-        crate::cgroup_attach::ErrnoMessage { code: libc::EPERM, message: "map create: operation not permitted".into() }
-            .into_io()
+        crate::cgroup_attach::ErrnoMessage { code: libc::EPERM, message: CILIUM_MAP_CREATE_EPERM.into() }.into_io()
     }
 
     impl crate::cgroup_attach::ErrnoMessage {
@@ -298,6 +306,11 @@ mod tests {
         assert!(is_eperm(err), "explained error lost EPERM: {err}");
         assert!(is_explained(err), "error was not explained: {err}");
         let message = err.to_string();
+        // bpf_permission_test.go:48-50
+        assert!(
+            !message.contains("MEMLOCK may be too low"),
+            "explained error kept the generic cilium hint: {message:?}"
+        );
         assert!(message.contains("map create"), "explained error lost the original operation: {message:?}");
         for fragment in fragments {
             assert!(message.contains(fragment), "error {message:?} does not contain {fragment:?}");
@@ -351,7 +364,7 @@ mod tests {
     fn explain_leaves_unidentified_causes() {
         let err = explain_bpf_permission_error_with(eperm(), None, privileged_modern_state);
         assert!(!is_explained(&err));
-        assert_eq!(err.to_string(), "map create: operation not permitted");
+        assert_eq!(err.to_string(), CILIUM_MAP_CREATE_EPERM);
         let err = explain_bpf_permission_error_with(io::Error::from_raw_os_error(libc::EINVAL), None, || {
             panic!("state read for a non-EPERM error")
         });
@@ -380,7 +393,8 @@ mod tests {
         let err = explain_bpf_permission_error_with(eperm(), Some(&memlock_err), || state);
         assert_eq!(
             err.to_string(),
-            "(map create: operation not permitted | remove memlock limit: setrlimit: operation not permitted)"
+            "(creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock) \
+             | remove memlock limit: setrlimit: operation not permitted)"
         );
         assert!(is_eperm(&err));
     }
