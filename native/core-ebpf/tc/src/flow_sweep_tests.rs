@@ -714,3 +714,32 @@ fn store_sweeper_adapts_the_store() {
     assert_eq!((e.kind, e.message.as_str()), (crate::TcErrorKind::Closed, "bad file descriptor"));
     assert_eq!(pass.failure, crate::sweep_result::FAILURE_CLOSED);
 }
+
+/// B2d D8: tc_maintenance.go:129-131 — each pass sweeps the backend the inbound holds now: none is
+/// closed, a rebuilt one is swept, the old one's close does not stop the janitor.
+#[test]
+fn current_sweeper_follows_the_backend() {
+    use crate::janitor::TcFlowSweeper;
+    use std::sync::{Arc, Mutex};
+    let slot: Arc<Mutex<Option<Arc<TcAssignmentStore>>>> = Arc::default();
+    let s = slot.clone();
+    let mut sweeper = crate::assignment_store::CurrentSweeper(move || s.lock().unwrap().clone());
+    assert!(sweeper.closed(), "no backend");
+    let (pass, r) = sweeper.sweep_flows(Duration::from_secs(30), 64);
+    assert_eq!(r.unwrap_err().kind, crate::TcErrorKind::Closed);
+    assert_eq!(pass.failure, crate::sweep_result::FAILURE_CLOSED);
+    let first = Arc::new(sweep_fixture(16, 5).store);
+    *slot.lock().unwrap() = Some(first.clone());
+    assert!(!sweeper.closed());
+    assert!(sweeper.sweep_flows(Duration::from_secs(30), 64).1.is_ok());
+    // rebuilt: the old backend closes, the new one is swept
+    let second = Arc::new(sweep_fixture(16, 5).store);
+    *slot.lock().unwrap() = Some(second.clone());
+    first.close();
+    assert!(!sweeper.closed());
+    let (pass, r) = sweeper.sweep_flows(Duration::from_secs(30), 64);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(pass.failure.is_empty());
+    second.close();
+    assert!(sweeper.closed());
+}
