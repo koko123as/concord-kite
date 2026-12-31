@@ -1803,3 +1803,62 @@ cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
 - 本机未重编 b8（b1b-b 自报 tc lib 469/15、probe lib 99/5），以 CI 为准。
 
 结论：**6f61e7e、80a5579、cab83aa 通过 @cab83aa（确认）**，非阻塞 1 项（ProgramType 名称表/用例文本）。b8 合入前须先 merge 最新 b2r（或在 b2r 进 integrate 后 merge integrate），并补审 B3。
+
+## 106. R4（续）wip/feat/b1b-b8 11456b9 + 8563bdb（B3：B-NB 交付 netlink 跟进）— 通过 @8563bdb（review）
+
+审的 SHA：11456b9（probe）、8563bdb（tc，b8 当前头）。基线 sing-ebpf 57b271b internal/core/netlink_dump.go、sagernet/netlink b006b90、Go 1.24+ crypto/internal/sysrand。
+
+- AddrList dump index 置 0（确认）：`addr_list_request(family)` 只填 ifaddrmsg 的 family，同 nl addr_linux.go:187-190 `NewIfAddrmsg(family)`；按链接过滤仍在 parse_addr_list。core `InterfaceAddresses` 另用 `interface_addresses_header(index, family)`（family+index，core netlink_dump.go:301-303），两者分开，与上游一致。
+- InterfaceAddresses 走 netlinkDump（确认）：新 netlink_dump.rs 逐条对照 core netlink_dump.go:33-163——请求 nlmsghdr（REQUEST|DUMP，seq/pid 0）+ header + 8 字节属性；5 次尝试，第 n 次前睡 n ms，每次先 `begin`（清空已收集）；独立 NETLINK_ROUTE 套接字、STRICT_CHK 与 10 s SO_RCVTIMEO（错误忽略）；sendto/recvfrom(MSG_TRUNC) EINTR 重试；32 KiB 缓冲，超长「netlink message of <n> bytes exceeds the receive buffer」；非内核（pid≠0 或非 netlink 地址）跳过；消息长度 <16 或越界「malformed netlink message」，按 4 字节对齐前进（封顶）；任一 NLM_F_DUMP_INTR 标记中断；DONE/ERROR 负码为该 errno，否则中断/完成；NOOP 跳过；each 返回 false 即完成；5 次都中断为「network state kept changing while it was read」。常量 5 / 32<<10 / 10 s 与 :35-45 一致。ND1–ND5 各有用例（ND3 真内核 dump）。ENODEV 且 index≠0 为空表沿旧逻辑（core:427-436）。
+- ListInterfaceRoutes SetStrictCheck（确认）：`execute_strict` 在 route socket 上 `setsockopt(SOL_NETLINK, NETLINK_GET_STRICT_CHK, 1)`、错误忽略，同 core netlink_dump.go:401-412 `_ = handle.SetStrictCheck(true)` 与 handle_linux.go:110-123；请求体沿用已审的 route_dump_request（rtmsg + RTA_OIF），本地过滤保留（老内核无 strict 时仍正确）。strict_check_sets_the_socket_option 回读为 1（或 ENOPROTOOPT 跳过）。
+- RouteDel 不带 RTA_METRICS / RTA_MULTIPATH（决定，确认已写明）：Go 会把 deserializeRoute 读回的全部 metrics 与下一跳重发（route_linux.go:795-950）；本移植只保留 RTAX_MTU，带一部分反而让删除依赖保留了哪些。内核删除匹配只比较请求里带的 metrics（IPv4 fib_table_delete→fib_metrics_match 在请求无 fc_mx 时直接为真；IPv6 ip6_route_del 不比 metrics），故不带与 Go 全带匹配同一条路由（推断，依据内核源码；NetProxy dfa0788 不删路由，无可参照）。可接受。dk11_route_del_has_no_metrics 覆盖 replace 仍带 MTU、delete 不带。
+- 16 字节 NDA_LLADDR（确认）：同 nl neigh_linux.go:307-322——4 字节为 LLIPAddr（无硬件地址）；16 字节时 `LinkByIndex(linkIndex).EncapType == "tunnel6"` 则为 IP，否则硬件地址；其他长度为硬件地址。生产 neigh_list 注入 `core_ebpf_probe::tc::link_encap_type_by_index`（RN1 请求 + execGetLink + link_deserialize_errors + parse_link 的 encap_type，失败当 None 即「非 tunnel6」，同 Go `err == nil &&` 条件）。dk10_sixteen_byte_lladdr 用注入覆盖三种情形。
+- random_bytes（确认）：getrandom 直到填满、EINTR 重试、ENOSYS 回退 /dev/urandom（rand.go:59-77：Open 后读到满，0 字节为「EOF」，错误为 *fs.PathError 文本）、其他错误带 Go fatal 文本「crypto/rand: failed to read random data (see https://go.dev/issue/66821): <err>」（本机 Go 1.24.4 源码 crypto/internal/sysrand/rand.go 核对一致）。Go 在此 fatal，本移植返回错误（沿 Q-J 决定）。dk4_random_bytes_errors_are_go_text 覆盖。
+- 合并性：`git merge-tree --write-tree --name-only 3a44ac3 8563bdb` 无冲突；零 Go；身份、Conventional 正确（确认）。
+
+非阻塞：
+1. `core_ebpf_probe::tc::link_encap_type_by_index` 是新的生产函数，没有直接用例（只经 dk10 的注入间接覆盖判定）。建议加一个真内核用例：lo（index 1）→「loopback」，极大 index → ENODEV「Link not found」（推断，几行）。
+2. Go `urandomRead` 用 sync.Once 缓存打开结果/错误，本移植每次重开；只在 <3.17 内核走到，行为差异可忽略（确认）。
+
+验证：CI dispatch run 52950120882（wip/ci/review-b8-8563bdb）：core-ebpf-privileged-tc（job 163937436752）15 passed / 0 failed（lib 共 494 个，479 filtered）；concordd、panel、core-ebpf-ext success；core-ebpf 作业写作时仍在跑，结果以该 run 为准（未读到即视为待补）。本机未重编（b1b-b 自报 tc lib 479/15、probe lib 100/5）。
+
+结论：**11456b9、8563bdb 通过 @8563bdb（确认）**。b8@8563bdb（B1–B3）待 b2r 进 integrate 后 merge integrate 再合入。
+
+## 107. R4（续）wip/feat/b1b-b6 584e172 + 990bb31 + ada1cf6（A3：B6 监听注册 + PrivateLookupReady 决定）— 有条件通过 @ada1cf6（review）
+
+审的 SHA：584e172（B6 LP1–LP4，原 WIP）、990bb31（merge b2r@3a44ac3）、ada1cf6（B6 决定与单测，b6 当前头）。对照 sing-ebpf 57b271b internal/core/tc.go:795-880、950-980、1351-1366，runtime/tc_delivery_hooks.go:30-60、107-135。
+
+- 990bb31（确认）：`git merge-tree --write-tree 3a44ac3 584e172` = af484ae = 990bb31 的树，纯自动合并，无手工修改。
+- LP1/LP2 `register_tcp_listener`（确认）：持锁内依次 tcpListenerMap 关→nil、fd<0「invalid TC eBPF listener socket」、requireUsable、SO_PROTOCOL 为 MPTCP 时删槽（ENOENT/EINVAL 忽略，否则「unregister previous TC eBPF TCP listener」）→ by-port + `tcp_listener/socket_protocol/mptcp_listener` 拒绝；update 失败为「register TC eBPF TCP listener」；EOPNOTSUPP 且 `!programsExposed && Enabled==0` 时尝试直连重载，失败则两错 join——与 tc.go:795-836 一致。`direct_allowed` 读取的 programs_exposed 正是 §104 修好的按需置位语义（确认）。
+- LP3 `register_udp_listener`（确认）：同 tc.go:843-880——对象无 map 时关 UDP map、by-port、`udp_listener_map_unavailable`；update 失败删槽（忽略错误）、by-port、`udp_sockmap_registration_failed`，不报错。
+- LP4（确认）：`FdListenerMap` 走 BPF_MAP_UPDATE_ELEM(BPF_ANY)/DELETE_ELEM 裸 errno（map.go updateMap/deleteMap）；`MissingListenerMap` 在 Go 会空指针的位置返回「eBPF object is missing map tc_listener_sockets」，合理防御（推断）。aya_load 把 `tc_listener_sockets` 交给 TcObjectParts→LoadedTc→Inner（确认）。
+- 已知缺口（确认，已写为偏差）：`useDirectTCPListenersLocked`（tc.go:954-980，重载 classifier/isolated_delivery_legacy）未移植，SOCKMAP 拒 TCP 监听（EOPNOTSUPP）时返回「register TC eBPF TCP listener: operation not supported」join「direct TC listener program reload is not available in this port」，等同 Go 重载失败的分支（tc.go:829-831）。队列 A4 已列「做不完则登记 MIGRATION.md（含 direct-listener reload 缺口）」。
+- PrivateLookupReady 决定（ada1cf6，确认）：不强制 false，保持 Go 语义（tc.go:1351-1366）。依据：tc_delivery_hooks.go:38-57 对 `attachNativeDelivery` 任何失败都 Reject(`netkit/setup/netkit_hook_unavailable`)、关钩子、再走 TCX→clsact；:107-112 未就绪与 LoadPrivateLookup 失败都落在这条路径。peer/reserved 实验分支的重试与 sharedRedirect 拒绝两种情形也相同。Go 失败后 `d.privateGeneration` 留值，但 SetNetworkGeneration 只在 `privateLookup != nil` 时 repair，Rust `private_generation()` 以 lookup 存在为准，二者等价（确认）。故 B7 前就绪=true 只让拒绝 detail 从「native netkit requires registered SOCKMAP listeners」变为「native netkit delivery is not available in this port」，候选不失败、不强制 veth、无私有残留。单测 b6_private_lookup_ready_without_loader_falls_back_like_not_ready（两种就绪状态下 fallback_attempts、最终 clsact、无私有残留、除 load_private_lookup 外日志相同）与 listener_prod b6_private_lookup_ready_with_interim_native_loads 覆盖（确认）。队列里的 B6 风险项据此解除。
+- 零 Go；身份正确（确认）。
+
+必改（合入 integrate 前）：
+1. LP4 的内核半边没有用例：listener_prod.rs 模块头写「its kernel half runs with the privileged object tests」，但 `git grep FdListenerMap` 在 ada1cf6 只有 aya_load 的构造，无任何特权/`#[ignore]` 用例真正对 SOCKMAP update/delete（确认）。请补一个 `#[ignore]` 特权用例（建 BPF_MAP_TYPE_SOCKMAP，`FdListenerMap::update` 一个 TCP 监听 fd 成功或得 EOPNOTSUPP、空槽 delete 为 ENOENT/EINVAL），在 core-ebpf-privileged-tc 作业跑；或删掉该句并在 MIGRATION.md 登记（推断，前者更好，SOCKMAP 拒 TCP 正是直连重载缺口的触发条件，CI 内核上的实际结果值得记录）。
+
+非阻塞：
+1. 584e172 的提交类型为 `wip(core-ebpf-tc)`、标题仍写「unverified」；ada1cf6 已补验证与决定。integrate 合入时建议在合并提交正文注明 584e172 已由 ada1cf6 验证（推断）。
+2. A4（B7）前保持 MIGRATION.md 登记 direct-listener reload 缺口（队列已列）。
+
+验证：本机未重编（b1b-a 自报 core-ebpf-tc 488 passed / 15 ignored）；CI dispatch run 52950179700（wip/ci/review-b6-ada1cf6）：core-ebpf-privileged-tc（job 163937629774）「Privileged core-ebpf-tc tests」15 passed、「Delivery hook / handle kernel steps (REQUIRE)」6 passed；特权用例数仍为 15，与「LP4 无特权用例」一致（确认）。concordd、panel、core-ebpf-ext success；core-ebpf 作业写作时仍在跑，以该 run 为准。
+
+结论：**990bb31、ada1cf6 通过；584e172 有条件通过 @ada1cf6（确认）**：条件 = 上述必改 1（LP4 特权用例或删去不实描述并登记）。b6 依赖 b2r，须在 I2 之后合入。
+
+## 108. R6 fix/netproxy-r14-n1d2 09728a1 + b02c8cb（N1-d2：packages.list 读失败一律报错）— 通过 @b02c8cb（review）
+
+审的 SHA：09728a1、b02c8cb（基于 integrate@f052257，即 I1 合入后）。对照 NetProxy dfa0788 src/netproxyd/internal/inbound/applications.go:113-127、152-164、189-191，runtime.go:154、166-170。即 §103 定案的 N1-d2。
+
+- `apps::pkg_uids` 改为 `Result<(uids, missing), String>`（确认）：空/全空白名单直接 Ok(空)，不读文件（applications.go:113-115 refs 为空不调包服务）；非空名单 `fs::read(packages.list)` 失败（不存在、目录 EISDIR、读时 EIO）返回「读取 Android 应用 UID 失败: <路径>: <io 错误>」，且不报任何 missing（:122-125 包服务错误先于 missing 统计返回）。§103 指出的「open 成功、read 失败当空表」与先 open 后 read 的 TOCTOU 一并消除。
+- `gen.rs::eb_spec`（确认）：去掉单独的 `File::open` 预检，直接用 `pkg_uids` 的错误填 `pkg_list_err`；出错时不再打印「未安装的应用已忽略」WARN（§100 非阻塞② 顺带解决），uids 为空；`ebpf_listener` 仍在 Root/分应用冲突检查之后返回该错误（与 §103 合并后顺序一致）。只共享、本机关闭时不读（runtime.go:166-167）不变。
+- 其余调用方（确认）：`resolve_uids`（契约解析器）保持宽松，读不出给空表，注释写明「生成路径才失败」；`selected_uids`（kited 名单）读不出时 report 模式记一行日志、返回空——与旧行为同为空表，只多日志，合理（推断：kited 名单不属 NetProxy 生成语义，不需失败）。
+- 单测（确认）：apps::unreadable_package_list_is_an_error（目录 EISDIR、文件不存在、空/空白名单不读、resolve_uids 宽松）；gen_unreadable_package_list_fails_like_netproxy 新增「packages.list 为目录 → 仍报错、uids 空、ebpf_listener 返回同一错误」。原有 apps 用例改 `.unwrap()`，未删未 ignore。
+- b02c8cb 只删 apps.rs 不再使用的 `read_text` 导入（确认）。
+
+验证（确认）：
+- `git merge-tree --write-tree --name-only 29572f3 b02c8cb`（integrate 当前头，含 I2）无冲突，树 c7c1e1a；零 Go。
+- 合并树 native/concordd：`cargo +stable fmt --check` rc 0；`cargo +stable test --release -j1 --bins -- gen_ apps`：15 passed / 0 failed（比 §103 多 1 个即新 apps 用例），无编译警告。全量 --bins 本机 SIGKILL 问题同 §100，以 PR run 的 concordd 作业为准。
+
+结论：**09728a1、b02c8cb 通过 @b02c8cb（确认）**，可进下一批合入；§100 非阻塞①② 关闭。
