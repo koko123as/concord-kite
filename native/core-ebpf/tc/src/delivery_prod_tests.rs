@@ -106,7 +106,7 @@ fn dk15_namespace_without_handle() {
     let before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
     // setns on a handle that is not a namespace fails on the block's own thread
     let e = n.with(|| Ok(())).unwrap_err();
-    assert!(e.message.contains("Invalid argument"), "{}", e.message);
+    assert_eq!(e.message, "invalid argument");
     assert_eq!(std::fs::read_link("/proc/thread-self/ns/net").unwrap(), before);
     // a running block keeps Close waiting
     let guard = n.acquire().unwrap();
@@ -225,4 +225,18 @@ fn dk17_prod_kernel_pair() {
     })
     .join()
     .unwrap();
+}
+
+/// DK16: tc_namespace.go:24-43 wraps the bare errno of netns.New (vishvananda/netns
+/// netns_linux.go:41-45, 101-105: unix.Unshare / unix.Open) in E.Cause, so the text is Go's
+/// `Errno.Error()`, not the C library's "Operation not permitted (os error 1)".
+#[test]
+fn dk16_new_namespace_error_is_go_errno_text() {
+    match TcNamespace::new() {
+        Ok(n) => n.close().unwrap(),
+        Err(e) => {
+            assert_eq!(e.message, "create TC socket-assignment network namespace: operation not permitted");
+        }
+    }
+    assert_eq!(super::last_errno_for_test(libc::EINVAL).message, "invalid argument");
 }
