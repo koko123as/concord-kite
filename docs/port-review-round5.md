@@ -2991,3 +2991,25 @@ interfaces.rs 删除 sync_prepared_shared_rewrite_policy_version 钩子（树内
 
 ### 4. 结论
 **B1d 6642f24..0ead841 通过**（S1–S4、W-3 均有单测且注上游文件:行号，行号小偏差为非阻塞备注）。入批 34 条件（推断）：分支基于旧批 32 b0898d9，须由 integrate 合到 4000c05（含 l11-ext 8ebcf30）后本机预编译 + wip/ci 预跑全绿；B1d 已知未完成项（NAT 统计进 GET /ebpf、U7 takeOwnership OOB 批读）不阻塞，已登记。
+
+## §164 第十九轮：审 B5 第 2 步 @f9ccda7（49c87f3..f9ccda7，LocalRouteSet RS1–RS11）；CI 52978675992（review-r19，约 22:50 CST）
+
+对照 sing-ebpf 57b271b internal/core/redirect_route.go、redirect_route_conflict.go、redirect_route_reclaim.go 逐条读码（确认）：
+- RS1 checkRedirectRouteConflict 地址段（conflict.go:16-33）：lo 地址只对 IPv4 跳过、最后一个重叠地址（Masked）被命名：一致。RS2 路由段（:34-65）：IPv4 跳过 lo 路由、无目的或短于 /8（v4）/ /7（v6）跳过、恰为本前缀的 local 路由（lo 上或协议 83）跳过、首个重叠即停并命名：一致（Rust `destination == *prefix` 与 Go 比较未掩码的 prefix 同义）。RS3 两处包装文本（:27-28、:58-60）：一致。
+- RS4 localRouteExists（:70-83）：local 表、非协议 83、RTN_LOCAL、目的位宽 ≤ 前缀且包含前缀地址，任一即真；错误包 `list local routes`：一致。
+- RS5 SelectRedirectPrefix（redirect_route.go:48-82）：族不符立即失败、排除段重叠 / 路由冲突 E.Errors 累加后试下一个、无候选 `no redirect prefix candidates`、lo 查找失败 `find loopback interface`：一致。
+- RS6 addLocalRoute（:265-299）：非法前缀 → 冲突检查 → 已存在则返回不拥有 → RouteAdd，EEXIST 且重查为真则不拥有，否则 `add local route for <p>: …`：一致（顺序上 Go 先建 route 再查冲突，Rust loopback_route 先报非法前缀，结果相同）。
+- RS7 NewLocalRouteSet（:90-117）：先 lo、再互斥（错误原样返回）、每前缀先占用户槽（失败包 `lock eBPF redirect prefix <p>`）再加路由，失败时在持锁状态下 closeAfterFailedStart（:199-203）并 E.Errors 合并：一致（Rust `_mutex` 守卫活到返回）。
+- RS8 Close / closeSharedLocked / forgetPrefixLocked（:135-151、:155-195、:206-216）：无用户槽直接 closeOwned；否则取互斥（失败包 `lock eBPF redirect routes`）；listRedirectRoutes 失败直接返回；逐前缀 redirectPrefixHasOtherUsers，出错包 `check users of eBPF redirect prefix <p>` 并跳过；非共享删除该前缀全部 redirect 路由（不论谁装的），全部成功或共享则 forget；有错误即返回，否则 closeOwned：一致。
+- RS9 deleteLocalRoute / closeOwnedLocked / releaseUsersLocked（:119-125、:220-244、:246-253）：ENOENT/ESRCH 视为已删；逆序删除、失败者保留原顺序；有错误或仍有路由不释放槽；释放时 users 置空：一致。interfaceRoutes 部分（:207-211、:222-228、:247）因 ReconcileInterfaceRoutes 未移植而缺省，模块头已声明（推断：接入 B5 后续步时须补）。
+- RS10 listRedirectRoutes（reclaim.go:99-120）：按族、先 84 后 83、local 表、只收 isRedirectRoute 认可者、按前缀分组：一致。Go 以 map 分组、Rust 以首见顺序 Vec，删除只按前缀查找，顺序差异无行为影响。Go `prefix, _ :=` 不检查有效性而 Rust 跳过无目的路由——isRedirectRoute 已要求有效目的（RR7），等价。
+- RS11 IsClosed（:256-263）、已关闭再 Close 不取锁（:141-144）：一致。
+- 单测：rs1–rs11 各一，注上游文件:行号；Fake 覆盖共享前缀保留路由（RS8）、删除失败重试并保留槽（RS9）、槽失败撤销前一前缀（RS7）、锁失败原样/包装两种文本。
+
+非阻塞小修（行号，确认）：redirect_route_set.rs 模块头与 RS6–RS11 行号多处偏 2 行（以 57b271b 实际为准）：NewLocalRouteSet 90-117、deleteLocalRoute 119-125、Close 135-151、closeSharedLocked 155-195、closeAfterFailedStart 199-203、forgetPrefixLocked 206-216、closeOwnedLocked 220-244、releaseUsersLocked 246-253、IsClosed 256-263、addLocalRoute 265-299（模块头写 263-299）；RS11 的 141-143 应为 141-144。49c87f3 的 RR4 已正确写 :265-279。建议 B2（RouteSetOps 系统实现）首个提交顺带改正，不单独返工。
+
+系统实现提示（推断，给 B2）：上游 dumpAddresses/dumpRoutes 带 reset 回调（conflict.go:18、:73），即 NLM_F_DUMP_INTR 重试时清空已收集结果；RouteSetOps::addresses/routes 的系统实现须保证返回一次完整、一致的 dump（中断则整体重来），否则 RS1「最后一个命名」和 RS4 结果可能混入半截 dump。
+
+CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全 success；core-ebpf 中 rr1–rr9、rs1–rs11 全 ok；privileged-tc 27+8 passed 0 ignored；ext 13 passed；build daemon 131/0、cgi 68/14 且失败集合同基线。49c87f3 的 52977446184 fmt 失败已由 f9ccda7 修复。
+
+**结论：B5 f9ccda7 通过。** 仍为 trait + 假实现、未接线（RouteSetOps 系统实现、ReconcileInterfaceRoutes、ReclaimRedirectRoutes、setupLocalRoutes 接入待 B2），单独入批无运行时影响（推断），可与 B2 一起入批更有意义。
