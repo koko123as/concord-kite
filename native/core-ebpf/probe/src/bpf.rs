@@ -302,7 +302,9 @@ pub fn helper_id(helper: BpfHelper) -> i32 {
         SkLookupUdp => 85,
         SkRelease => 86,
         SkcLookupTcp => 99,
+        GetNetnsCookie => 122,
         SkAssign => 124,
+        RedirectPeer => 155,
         KtimeGetCoarseNs => 160,
     }
 }

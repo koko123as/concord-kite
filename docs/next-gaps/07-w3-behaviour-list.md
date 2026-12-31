@@ -28,3 +28,17 @@
 - **P1 初始记录为空但 map 已有初始 bypass。** 决定：照上游，新后端记录为空；首次更新按 diff 对 map 插入（BPF_NOEXIST，EEXIST 视为已存在，port 的 `replace_cidr_policy_map_with_capacity` 已如此，config ruleset.rs:416 起）。参考：NetProxy 生成的配置本机 / 共享都可以是 `socket_assign` 且都带 `bypass_rule_set`（`src/netproxyd/internal/inbound/testdata/ebpf-both.golden.json:4-5`，校验 `ebpf.go:27, 45`），NetProxy 不改 sing-box 这段行为。理由：规则集策略总是 `initial ∪ dynamic`（inbound_policy.go:359-369），初始条目不会被删除；自行把记录预置为初始策略会改变之后删除哪些条目，偏离上游。
 - **P2 后端切换后版本状态沿用。** 决定：照上游，按名 `TC` 保留（config `BypassRuleSetState.backends`），TcBackend 不自行重放规则集策略；新后端在下一次规则集刷新 / 重试时得到动态前缀。参考：同上，NetProxy 只经配置启用，切换 / 重建由 sing-box 生命周期决定。理由：重放需要拿 `bypassRuleSetAccess`，会把 TC 准备流程与规则集锁耦合（sing-box 特意在 :287-292 先发布再查后端以避免）。
 - **P3 「是否列出 TC 目标」在哪判断。** 决定：`tc_policy_backends(backend, enabled)` 由调用方传入该 scope 的 socket_assign 判断（ext 持有 data_plane 配置）。参考：NetProxy `ebpf.go:27, 45` 的两个 data_plane 取值（本机 socket_assign/cgroup，共享 packet_rewrite/socket_assign）。理由：core-ebpf-tc 不持有 inbound 配置；判断与 inbound.go:198-212 一一对应。
+
+## W3 接线（wire 侧：`RuleSetHost.backends`）
+
+代码：`native/core-ebpf/tc/src/destination_backend.rs`（`rule_set_backend_provider`、`LaterPolicyBackends`）；ext `executor.rs::start_bypass_rule_sets` 设 `host.backends = Some(rule_set_backend_provider(state.tc_backend, local==socket_assign, shared==socket_assign, 空))`。单测在 `backend_destination_tests.rs`。
+
+| # | 行为 | 上游 | 单测 | 状态 |
+|---|---|---|---|---|
+| R1 | 本机 scope：本机 data_plane 为 socket_assign 且有当前后端才列 TC，写本机 trie | sing-box inbound_policy.go:61-63；inbound.go:198-200 | `r1_r2_each_scope_follows_its_data_plane` | done |
+| R2 | 共享 scope：共享 data_plane 为 socket_assign 才列 TC，写共享 trie；两 scope 互不影响 | inbound_policy.go:52-54；inbound.go:207-209 | `r1_r2_each_scope_follows_its_data_plane` | done |
+| R3 | 顺序：TC 在前，其后本机 cgroup / 共享 packet_rewrite（B1c/B1d 未接，生产传空） | inbound_policy.go:52-59, 61-66 | `r3_tc_comes_before_cgroup_and_packet_rewrite` | done |
+| R4 | 每次查找取当时的当前后端（后设/重建的后端下一次即被写） | inbound_policy.go:52, 61；lifecycle_resources.go:50-57, 167-172 | `r4_each_lookup_reads_the_current_backend` | done |
+| R5 | 无当前后端：只列其后目标 | inbound_policy.go:52, 61（`backend != nil`）；lifecycle_resources.go:53-55 | `r5_no_backend_lists_only_the_later_targets` | done |
+| R6 | 已关闭后端不列（关闭后 runtime 丢弃 backend） | sing-ebpf runtime/tc_dataplane.go:1136-1140 | `r6_a_closed_backend_is_not_listed` | done |
+| R7 | 只拿 CurrentTcBackend 锁（`tcDataPlaneAccess`），不拿 Interfaces（`lifecycleAccess`），且在问其后目标前已释放 | lifecycle_resources.go:50-57；review §113 | `r7_only_the_current_backend_lock_and_not_held_across_the_lookup` | done |

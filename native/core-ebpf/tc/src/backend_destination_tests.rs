@@ -550,3 +550,161 @@ fn w14_revert_is_another_apply() {
     assert_eq!(b.destination_record(LOCAL).ipv4, vec![Prefix::must("10.0.0.0/8")]);
     assert_eq!(w.last().flags & LOCAL_FLAGS, flag::BYPASS_IPV4);
 }
+
+// ---- R1–R7: the rule sets' backend provider (W3 wire side) ----
+
+/// A later target (cgroup / packet_rewrite) that records its applies.
+struct Later(&'static str, Arc<Mutex<usize>>);
+
+impl PolicyBackend for Later {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn apply(&mut self, _: &[CidrDecision]) -> Result<(), String> {
+        *self.1.lock().unwrap() += 1;
+        Ok(())
+    }
+    fn requires_rebuild(&self) -> bool {
+        false
+    }
+}
+
+fn later_targets() -> crate::destination_backend::LaterPolicyBackends {
+    Box::new(|shared| {
+        let name = if shared { "packet_rewrite" } else { "cgroup" };
+        vec![Box::new(Later(name, Arc::default())) as crate::bypass_host::SharedPolicyBackend]
+    })
+}
+
+fn no_later() -> crate::destination_backend::LaterPolicyBackends {
+    Box::new(|_| Vec::new())
+}
+
+fn host_with(provider: crate::bypass_host::BackendProvider) -> crate::bypass_host::RuleSetHost {
+    let mut host = crate::bypass_host::RuleSetHost::new(
+        Box::new(|_| Vec::new()),
+        Arc::new(|_| {}),
+        Arc::new(core_ebpf_config::warning_limiter::WarningLimiter::default()),
+        Default::default(),
+    );
+    host.backends = Some(provider);
+    host
+}
+
+fn names(host: &mut crate::bypass_host::RuleSetHost, shared: bool) -> Vec<String> {
+    use core_ebpf_config::bypass_rule_set::BypassRuleSetHost;
+    host.policy_backends(shared).iter().map(|b| b.name().to_string()).collect()
+}
+
+/// R1 / R2 — inbound_policy.go:52-54 (shared), 61-63 (local); inbound.go:198-200, 207-209: each
+/// scope lists TC only when its own data plane is socket_assign, writing that scope's tries.
+#[test]
+fn r1_r2_each_scope_follows_its_data_plane() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    use core_ebpf_config::bypass_rule_set::BypassRuleSetHost;
+    let (o, w) = (Objects::default(), Writer::default());
+    let current = crate::tc_start::CurrentTcBackend::default();
+    current.set(Some(Arc::new(backend(&o, &w))));
+    let mut local_only = host_with(provider(current.clone(), true, false, no_later(), ok));
+    assert_eq!(names(&mut local_only, false), vec!["TC"]);
+    assert!(names(&mut local_only, true).is_empty());
+    for b in local_only.policy_backends(false) {
+        b.apply(&pass(&["10.0.0.0/8"])).unwrap();
+    }
+    assert_eq!(o.local.0.entries(), vec!["10.0.0.0/8"]);
+    assert!(o.shared.0.entries().is_empty());
+    let mut shared_only = host_with(provider(current.clone(), false, true, no_later(), ok));
+    assert!(names(&mut shared_only, false).is_empty());
+    for b in shared_only.policy_backends(true) {
+        b.apply(&pass(&["fd00::/8"])).unwrap();
+    }
+    assert_eq!(o.shared.1.entries(), vec!["fd00::/8"]);
+    let mut both = host_with(provider(current, true, true, no_later(), ok));
+    assert_eq!((names(&mut both, false), names(&mut both, true)), (vec!["TC".into()], vec!["TC".into()]));
+}
+
+/// R3 — inbound_policy.go:52-59, 61-66: TC comes first, then cgroup (local) / packet_rewrite
+/// (shared), each asked with its scope.
+#[test]
+fn r3_tc_comes_before_cgroup_and_packet_rewrite() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    let (o, w) = (Objects::default(), Writer::default());
+    let current = crate::tc_start::CurrentTcBackend::default();
+    current.set(Some(Arc::new(backend(&o, &w))));
+    let mut host = host_with(provider(current, true, true, later_targets(), ok));
+    assert_eq!(names(&mut host, false), vec!["TC", "cgroup"]);
+    assert_eq!(names(&mut host, true), vec!["TC", "packet_rewrite"]);
+}
+
+/// R4 — inbound_policy.go:52, 61 (`i.tcBackend()` on every call), lifecycle_resources.go:50-57,
+/// 167-172: each lookup writes the backend current at that moment.
+#[test]
+fn r4_each_lookup_reads_the_current_backend() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    use core_ebpf_config::bypass_rule_set::BypassRuleSetHost;
+    let w = Writer::default();
+    let (o1, o2) = (Objects::default(), Objects::default());
+    let current = crate::tc_start::CurrentTcBackend::default();
+    let mut host = host_with(provider(current.clone(), true, false, no_later(), ok));
+    assert!(names(&mut host, false).is_empty(), "set later than the rule sets' host");
+    current.set(Some(Arc::new(backend(&o1, &w))));
+    for b in host.policy_backends(false) {
+        b.apply(&pass(&["10.0.0.0/8"])).unwrap();
+    }
+    current.set(Some(Arc::new(backend(&o2, &w))));
+    for b in host.policy_backends(false) {
+        b.apply(&pass(&["192.168.0.0/16"])).unwrap();
+    }
+    assert_eq!(o1.local.0.entries(), vec!["10.0.0.0/8"]);
+    assert_eq!(o2.local.0.entries(), vec!["192.168.0.0/16"]);
+}
+
+/// R5 — inbound_policy.go:52, 61 (`backend != nil`), lifecycle_resources.go:53-55: no current
+/// backend lists only the later targets.
+#[test]
+fn r5_no_backend_lists_only_the_later_targets() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    let mut host = host_with(provider(crate::tc_start::CurrentTcBackend::default(), true, true, later_targets(), ok));
+    assert_eq!(names(&mut host, false), vec!["cgroup"]);
+    assert_eq!(names(&mut host, true), vec!["packet_rewrite"]);
+}
+
+/// R6 — sing-ebpf runtime/tc_dataplane.go:1136-1140 (a closed runtime drops its backend, so
+/// `Backend()` is nil): a closed backend is not listed.
+#[test]
+fn r6_a_closed_backend_is_not_listed() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    let (o, w) = (Objects::default(), Writer::default());
+    let b = Arc::new(backend(&o, &w));
+    let current = crate::tc_start::CurrentTcBackend::default();
+    current.set(Some(b.clone()));
+    let mut host = host_with(provider(current, true, true, no_later(), ok));
+    assert_eq!(names(&mut host, false), vec!["TC"]);
+    b.close().unwrap();
+    assert!(names(&mut host, false).is_empty());
+}
+
+/// R7 — lifecycle_resources.go:50-57 (`tcDataPlaneAccess.RLock` only, never `lifecycleAccess`),
+/// review §113: the lookup takes only CurrentTcBackend's lock and has dropped it before the later
+/// targets are asked (another thread can publish a backend from inside them).
+#[test]
+fn r7_only_the_current_backend_lock_and_not_held_across_the_lookup() {
+    use crate::destination_backend::rule_set_backend_provider_with_lpm_gate as provider;
+    let (o, w) = (Objects::default(), Writer::default());
+    let current = crate::tc_start::CurrentTcBackend::default();
+    current.set(Some(Arc::new(backend(&o, &w))));
+    let publisher = current.clone();
+    let later: crate::destination_backend::LaterPolicyBackends = Box::new(move |_| {
+        let p = publisher.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            p.set(None);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("CurrentTcBackend's lock was held");
+        Vec::new()
+    });
+    let mut host = host_with(provider(current.clone(), true, false, later, ok));
+    assert_eq!(names(&mut host, false), vec!["TC"]);
+    assert!(current.get().is_none(), "published from inside the lookup");
+}

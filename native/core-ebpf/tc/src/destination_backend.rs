@@ -14,8 +14,9 @@ use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::ruleset::{PolicyBackend, PrefixMapError, PrefixSetMap};
 
 use crate::backend::TcBackend;
-use crate::bypass_host::SharedPolicyBackend;
+use crate::bypass_host::{BackendProvider, SharedPolicyBackend};
 use crate::policy::DestinationScope;
+use crate::tc_start::CurrentTcBackend;
 use crate::TcError;
 
 /// One scope's two bypass tries as the object holds them (`maps[name]`): `None` is a map the
@@ -127,4 +128,50 @@ pub fn tc_policy_backends_with_lpm_gate(
         Some(b) if enabled => vec![Box::new(TcDestinationBackend::with_lpm_gate(b, scope, lpm))],
         _ => Vec::new(),
     }
+}
+
+/// A scope's targets after TC (`policyBackends`: cgroup for the local scope, packet_rewrite for
+/// the shared one, inbound_policy.go:55-59, 64-66); empty until B1c / B1d wire those backends.
+pub type LaterPolicyBackends = Box<dyn FnMut(bool) -> Vec<SharedPolicyBackend> + Send>;
+
+/// R1–R7 (docs/next-gaps/07, W3 接线): `policyBackends(shared)` (inbound_policy.go:49-69) as the
+/// rule sets' [`crate::bypass_host::RuleSetHost::backends`]. Each lookup reads the current TC
+/// backend (`i.tcBackend()`, lifecycle_resources.go:50-57) from `current` alone, never through the
+/// interface lock (review §113), and lists it first, before `later` (cgroup / packet_rewrite), when
+/// that scope's data plane is socket_assign (`local_socket_assign` / `shared_socket_assign`,
+/// inbound.go:198-212).
+pub fn rule_set_backend_provider(
+    current: CurrentTcBackend,
+    local_socket_assign: bool,
+    shared_socket_assign: bool,
+    later: LaterPolicyBackends,
+) -> BackendProvider {
+    rule_set_backend_provider_with_lpm_gate(
+        current,
+        local_socket_assign,
+        shared_socket_assign,
+        later,
+        crate::process_lpm_check,
+    )
+}
+
+/// [`rule_set_backend_provider`] with the LPM gate given (tests).
+pub fn rule_set_backend_provider_with_lpm_gate(
+    current: CurrentTcBackend,
+    local_socket_assign: bool,
+    shared_socket_assign: bool,
+    mut later: LaterPolicyBackends,
+    lpm: LpmGate,
+) -> BackendProvider {
+    Box::new(move |shared| {
+        let (scope, enabled) = if shared {
+            (DestinationScope::Shared, shared_socket_assign)
+        } else {
+            (DestinationScope::Local, local_socket_assign)
+        };
+        // `current.get()` takes and drops CurrentTcBackend's lock before `later` runs
+        let mut targets = tc_policy_backends_with_lpm_gate(current.get(), scope, enabled, lpm);
+        targets.extend(later(shared));
+        targets
+    })
 }

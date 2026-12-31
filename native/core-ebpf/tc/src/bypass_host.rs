@@ -68,9 +68,10 @@ pub type BackendProvider = Box<dyn FnMut(bool) -> Vec<SharedPolicyBackend> + Sen
 pub struct RuleSetHost {
     /// `ruleSet.ExtractIPSet()` of a rule provider (empty when the provider is gone).
     pub extract: Box<dyn FnMut(&str) -> Vec<Prefix> + Send>,
-    /// `policyBackends(false)` / `policyBackends(true)` (:49-69). Empty until the TC / cgroup /
-    /// packet-rewrite backends are wired (B2d / B1c / B1d); they are held here, not reached through
-    /// ext's `Interfaces` (§42 ③).
+    /// `policyBackends(false)` / `policyBackends(true)` (:49-69): the last lookup's lists. In
+    /// production [`Self::backends`] fills them (TC from the current backend,
+    /// [`crate::destination_backend::rule_set_backend_provider`]; cgroup / packet-rewrite once B1c /
+    /// B1d wire them); never reached through ext's `Interfaces` (§42 ③).
     pub local_backends: Vec<SharedPolicyBackend>,
     pub shared_backends: Vec<SharedPolicyBackend>,
     /// When set, every `policy_backends(shared)` replaces that scope's list with what it returns

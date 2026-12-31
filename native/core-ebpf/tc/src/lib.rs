@@ -84,6 +84,7 @@ pub mod policy_update;
 pub mod populate;
 pub mod populate_sys;
 pub mod prepare;
+pub mod prepare_prod;
 pub mod release_queue;
 pub mod routing;
 pub mod routing_netlink;
@@ -91,6 +92,8 @@ pub mod rtnl_monitor;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
+pub mod tc_listeners;
+pub mod tc_start;
 
 pub use error::{TcError, TcErrorKind};
 
