@@ -9,7 +9,8 @@
 //! - [`client_state`]: `udp_client_state.go` (`udpClientTable`, generations, bindings, retire);
 //! - [`deadline_pool`] (sing-ebpf `runtime/deadline_pool.go`) and [`reply_socket_pool`]
 //!   (`udp_reply_socket_pool.go`);
-//! - [`batch_scratch`] (`udp_batch_scratch.go`).
+//! - [`batch_scratch`] (`udp_batch_scratch.go`);
+//! - [`tc_packet_writer`]: a TC session's reply path (`tc_connection.go::tcPacketWriter`).
 //!
 //! Session identity, the sharded registry, the cleanup deadline queue, queue admission and the
 //! socket-release bookkeeping are `core_ebpf_config::{udp, udp_session}` and are reused here.
@@ -21,5 +22,6 @@ pub mod deadline_pool;
 pub mod lru;
 pub mod reply_socket_pool;
 pub mod service;
+pub mod tc_packet_writer;
 
 pub use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
