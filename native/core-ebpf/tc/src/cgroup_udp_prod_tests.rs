@@ -244,3 +244,16 @@ fn u5_u6_closed_backend() {
         [0, 1, 7]
     );
 }
+
+/// A3 CD2 through the UDP side — cgroup_runtime.go:75-81: a closed backend reads closed with its
+/// path, whatever the reader.
+#[test]
+fn cd2_udp_side_diagnostics_of_a_closed_backend() {
+    let (udp, _) = prod_cgroup_udp_backend(closed_backend());
+    let d = udp.diagnostics("/sys/fs/cgroup/c");
+    assert!(d.closed);
+    assert_eq!(
+        (d.path.as_str(), d.attach_mode.as_str(), d.udp.state.as_str()),
+        ("/sys/fs/cgroup/c", "disabled", "disabled")
+    );
+}
