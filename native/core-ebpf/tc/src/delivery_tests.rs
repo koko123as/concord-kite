@@ -473,6 +473,10 @@ fn d4_delivery_interface_names() {
     for n in ["sbt0123abc", "sbt0123abcde", "sbt0123ABCD", "sbd0123abcd", "sbt0123abcg", "eth0", "sbt"] {
         assert!(!is_tc_delivery_interface(n), "{n}");
     }
+    // the probe's implementation agrees with the names this module allocates (D3)
+    let suffix = "0".repeat(TC_DELIVERY_NAME_SUFFIX_LENGTH);
+    assert!(is_tc_delivery_interface(&format!("{TC_REDIRECT_NAME_PREFIX}{suffix}")));
+    assert!(!is_tc_delivery_interface(&format!("{TC_REDIRECT_NAME_PREFIX}{suffix}0")));
 }
 
 /// tc_delivery.go:87-90

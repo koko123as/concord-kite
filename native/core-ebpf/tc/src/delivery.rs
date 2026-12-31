@@ -337,15 +337,9 @@ pub fn next_tc_delivery_names<K: DeliveryKernel>(kernel: &mut K) -> Result<(Stri
     Err(TcError::kernel("unable to allocate TC eBPF delivery link name"))
 }
 
-/// D4: tc_delivery_host.go:153-163 `IsTCDeliveryInterface`.
-pub fn is_tc_delivery_interface(interface_name: &str) -> bool {
-    match interface_name.strip_prefix(TC_REDIRECT_NAME_PREFIX) {
-        Some(suffix) => {
-            suffix.len() == TC_DELIVERY_NAME_SUFFIX_LENGTH && suffix.bytes().all(|c| b"0123456789abcdef".contains(&c))
-        }
-        None => false,
-    }
-}
+/// D4: tc_delivery_host.go:153-163 `IsTCDeliveryInterface`, the one implementation in
+/// `core_ebpf_probe::default_iface` (shared with the default-interface finder, review §71/§72 B7-2).
+pub use core_ebpf_probe::default_iface::is_tc_delivery_interface;
 
 /// D5: tc_delivery.go:87-90 `tcOptionalSysctlUnavailable`.
 pub fn tc_optional_sysctl_unavailable(err: &KernelError) -> bool {
