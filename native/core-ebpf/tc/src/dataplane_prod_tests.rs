@@ -363,6 +363,17 @@ mod privileged_paths {
             p.update_host_addresses(&host2).unwrap();
             assert_eq!(p.plane.host_addresses, host2.to_vec());
             assert!(p.health_check("sbv0a", &shared, &host2).unwrap());
+            // review §101 3: a repair measures the reply MTU again and writes it back to the plane
+            // and its delivery link (tc_reconcile.go:564-570); the delivery's route takes it
+            sh(&["ip", "link", "set", "sbv0a", "mtu", "1400"]);
+            let changed = p.repair_infrastructure().unwrap();
+            eprintln!("repair after the MTU change: changed={changed}");
+            assert_eq!(p.plane.reply_mtu, 1400);
+            assert_eq!(
+                crate::dataplane_reconcile::DeliveryOps::reply_mtu(p.plane.parts.delivery.as_ref().unwrap()),
+                1400
+            );
+            assert!(p.health_check("sbv0a", &shared, &host2).unwrap(), "healthy after the repair");
             // reconcile without the local interface: its filters go
             assert!(p.attachment_state_changed("", &shared).unwrap());
             p.reconcile("", &shared, &host2).unwrap();
