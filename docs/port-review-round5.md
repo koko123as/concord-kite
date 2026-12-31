@@ -2525,3 +2525,20 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 ### 135.3 CI 与合入（确认）
 - run 52965810018（wip/ci/r16-diag-snapshot @74ea088）**七作业全绿含 build**；core-ebpf-ext 日志 `diagnostics_snapshot::tests::s1…s11` 11 个 + `diagnostics::tests::h1…h9、registered` 全 ok，22 passed/0 failed。
 - `git merge-tree origin/integrate/ebpf(5eca3e1) 74ea088` 无冲突。须在 d8-status@03ab05d 之后（父子关系）。
+
+## §136 第十七轮小批：wip/feat/b1b-nk-attach @61b56e5 → **通过**；fix/r16-d12-shared-redirect @9d1c116 → **代码通过，待 run 52969585152**（review-r17）
+
+### 136.1 nk-attach @61b56e5（单提交，仅测试：aya_later_tests.rs +61、delivery_hook_prod_tests.rs `add_pair` 改 `pub(crate)`）— 通过（确认）
+- 新特权用例 `hp2_hp4_netkit_links_with_the_aya_loaded_programs`（#[ignore]+KITE_EBPF_PRIV）：用 `load_native_programs`（aya，无 expected attach type）载入 netkit 程序，对真实 netkit 对把 `sb_nk_deliver` 挂主链路、`sb_nk_return` 挂 peer 链路，两种 return 变体（reserved false/true）都走；断言 link info 为 (host, NetkitPrimary) 与 (peer, NetkitPeer)，最后 K6 无 pin 残留。
+- 上游对照：sing-ebpf 57b271b internal/core/tc.go:1335-1348（`deliveryAttach = AttachNetkitPrimary`，节 `classifier/isolated_netkit_delivery`→`sb_nk_deliver`，reply `classifier/netkit_return` / `netkit_reserved_return`→`sb_nk_return` 带 `AttachNetkitPeer`）；runtime/tc_delivery_hooks.go:145-150 在 host 端建两条 link，:237-244 主链路按 redirect（host）ifindex、peer 链路按 delivery（peer）ifindex 核对——与本用例断言一致（确认）。关闭 §115.3 的 V1 内核侧疑问（aya 不带 expected attach type 也能挂 netkit）。
+- CONFIG_NETKIT=y 而建不出 netkit 对时用例失败而非跳过（读 /boot/config-$(uname -r)，推断合理）。
+- run 52964267513（wip/ci/b1b-nk-attach @61b56e5）七作业全绿；privileged-tc 日志 `aya_later::tests::hp2_hp4_netkit_links_with_the_aya_loaded_programs ... ok`、23 passed/0 ignored，作业里「no CONFIG_NETKIT=y」notice 未输出（即 runner 有 netkit，未 skip）（确认）。
+- `git merge-tree origin/integrate/ebpf(5eca3e1) 61b56e5` 无冲突（确认）。**可入批 30**，无顺序约束（推断）。
+
+### 136.2 d12 @9d1c116（基于 wire@d572048，4 文件 +109/−10）— 代码通过（确认）
+- `attachment_diagnostics(attachments, delivery_redirect)`：仅 shared 角色（含 local+shared）且 plane 有交付链路时加 `shared_redirect`；Ethernet 取交付链路 `hooks.shared_redirect`，非 Ethernet 取 `ordinary_redirect("interface_classification")`；无交付链路或纯 local 不加。
+  对照 sing-ebpf 57b271b runtime/tc_dataplane.go:391-397（`attachment.role.shared && d.delivery != nil`、`framing == Ethernet` 取 `d.delivery.sharedRedirect.Snapshot()`）与 runtime/tc_redirect_peer_probe.go:22-24 `ordinaryRedirect`（requested/selected `bpf_redirect`、probed `unknown`、verified true）逐项一致（确认）。`ebpf_backend_selection` 逐字段拷贝含 fallback_attempts（= Snapshot 复制尝试列表）。
+- 单测 `s6a_d12_shared_redirect_selection` 覆盖：无链路全无、纯 local 无、Ethernet 带尝试原样、raw 为 ordinary、排序与 framing 仍在（确认）。05 D12 行改 done；MIGRATION.md 该缺口行改「已报」并给用例名（属关闭登记，非删测，确认）。
+- 注（推断）：模块头 S6a 与 05 文档行号引的是 tc_dataplane.go 而未注目录（实际在 sing-ebpf runtime/ 下），不影响。
+- 合入：对 integrate/ebpf@5eca3e1 merge-tree 无冲突（确认）。CI：已建 wip/ci/r17-d12 = c80439e（`merge: fix/r16-d12-shared-redirect (9d1c116) onto integrate/ebpf (5eca3e1) for CI`，零 Go），dispatch **run 52969585152**（21:5x 在跑）。
+  可合前提：该 run 七作业全绿，core-ebpf 见 `s6a_d12_shared_redirect_selection ... ok`。integrate 可直接合 9d1c116（与 c80439e 同树）。
