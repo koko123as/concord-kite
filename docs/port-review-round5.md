@@ -1628,3 +1628,23 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   本机内存紧张，带调试信息编译两次被 OOM 杀，第三次用 `CARGO_PROFILE_DEV_DEBUG=0` 通过（只影响调试信息，不影响测试语义）。
 
 结论：**0c1a3fe 通过 @0c1a3fe**（无必改项）；b2r 整体合入仍受 §94 必改项与 §96 条件约束。
+
+## 98. R5 fix/netproxy-r13-ebpf-cross-key@8805b37（caf1675 N1-a、8805b37 N1-e，基于 integrate@08308ad）— 通过 @8805b37（review）
+
+- caf1675（确认，对照 NetProxy dfa0788 src/netproxyd/internal/inbound/ebpf.go:13-48）：新增 `settings::validate_ebpf`，在 POST `a=settings` 的逐键校验之后、任何写入之前，只要本次写入含 `EBPF_` 键，就以「写入后的设置」
+  （本次行优先、后写覆盖前写，否则取 settings.ini 现值）检查：本机与共享都关 → 「本机或共享网络至少需要启用一条 eBPF 数据路径」（:14-17）；共享开且接口列表按空白切分后为空 → 「启用共享网络时至少需要一个下游接口」（:46-48），先后顺序同 Go。
+  文本逐字等于 NetProxy（确认）。空值读作 settings.def 默认（本机 1、共享 0、接口 wlan2），与 gen.rs 读法一致（推断，依据代码注释与单测）；
+  sing-box option/ebpf.go:78-83 `EffectiveEnablement`「两者皆未设 = 本机开」与此等价，而「只设其一则另一者视为关」在 kite 不出现（设置总有默认值，推断）。
+  ebpf.go:28-30 cgroup 路径检查未移植，提交内写了「决定 + 理由」（面板不能编辑 EBPF_LOCAL_CGROUP_PATH，移植后会卡住此后所有数据平面修改；核心仍拒绝），接受；属 N1-b，留主代理定。
+  ebpf.go:51-54「下游接口名称不能为空」在 kite 不可达（按空白切分不产生空名，确认）。
+  单测 `ebpf_cross_key_checks_follow_netproxy` 覆盖默认、两关、单开、空白接口、空值=默认、共享关不看接口、两错先报 path；API golden 两条（400 + NetProxy 文本，{"ok":false,"error":…} 与既有 golden 同形）。
+  非阻塞（推断）：同一请求同时有逐键错误与跨键错误时，kite 先报逐键错误，NetProxy 先报 path_required（validateEBPF 第一条）；仅影响多错时的报错次序。
+- 8805b37（确认，对照 inbound/config.go:270-285、:301-305，filters.go:12-17）：本机开时先 `validateRootUsers`（root_policy=include、名单非空且不含 0）再 `validateAppFilters`；
+  冲突文本改为 NetProxy 原文「共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选」；Root 检查从 root_policy 的 include 分支挪到 app 冲突检查之前，条件不变；单测覆盖两错先报 Root、APP_MODE=proxy 也算分应用；docs/ebpf-config.md 同步。
+  建议（非阻塞）：Root 文本仍是 kite 版「…需在 include-android-user 中包含…」，NetProxy 为「…需在原生 include_android_user 中包含…」；若按「文本照 NetProxy」一致处理应同改，或在 docs 写明保留 kite 键名的决定。
+  另（推断，非阻塞）：NetProxy 的 validateSection 先跑 EBPFOptions→validateEBPF 再查 Root/App；kite 的 fake6 检查是 kite 自有项，现排在 Root/App 之后，无对应上游次序，可不动。
+- 零 Go（ls-tree 0）、身份/Conventional、无本机路径（确认）。
+- 复跑（确认，native/concordd，CARGO_TARGET_DIR=/tmp/ck-target-r、CARGO_INCREMENTAL=0、CARGO_PROFILE_DEV_DEBUG=0、-j1）：`cargo +stable fmt --check` 0；`cargo +stable test --bins`：debug 下 `yaml alias_bomb_is_refused` 被本机 OOM 杀（CI 为 --release，b1b-np 本地同样 --skip，非本提交引入），
+  `--skip alias_bomb_is_refused` 后 123 passed、含 `settings::tests::ebpf_cross_key_checks_follow_netproxy` 与 gen 各用例。tests/api.rs golden 未本地跑（CI 在打包二进制上跑），仅核对文本。
+
+结论：**caf1675、8805b37 通过 @8805b37**（无必改项；Root 文本是否照 NetProxy 由主代理定）。
