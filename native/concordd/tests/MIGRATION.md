@@ -517,6 +517,10 @@ kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 �
 | `tc/src/delivery_tests.rs` d3、d7、d9、d10、d13、d16、d21、d24（ext-7 465a2ed，合入 integrate 前改）断言里的 `"<C 库文本> (os error N)"`（EPERM/EOPNOTSUPP/EBUSY/ENOENT/EIO） | 同名用例，期望改为 Go 文本（`operation not permitted`、`operation not supported`、`device or resource busy`、`no such file or directory`、`input/output error`） | 生产代码文本来自 742ab3d（netlink `NlError` 与 `assignment_store::errno_text` 用 go_errno）；sagernet/netlink nl/nl_linux.go:568 `syscall.Errno(-errno)`；用例数与意图不变 |
 | `probe/src/bpf.rs` errno_text 的 `524 => "unknown error 524"` | `bpf::tests::errno_text_follows_the_go_call_path` | 原无断言；bpf(2) 路径按 cilium wrappedErrno 为 "operation not supported"，非 bpf 调用为 "errno 524"（7730e51） |
 | `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"map type LPMTrie: operation not permitted"` | 同名用例，期望改为 `"detect support for LPMTrie: operation not permitted"` | N-P1：cilium internal/feature.go:152-155 不确定结果的文案，经 sing-ebpf kernel_probe.go:519-521 `Probe was inconclusive: ` 用户可见；程序类型/helper 探测另加 `load program: `（prog.go:540、:589，internal/errors.go:79），helper 名为 asm.BuiltinFunc 的 `Fn…`（prog.go:214-216）；新增 EPERM 内存锁提示用例（prog.go:551-556） |
+| `selfbypass/src/bpf_permission.rs` 测试夹具 `eperm()` 的 `"map create: operation not permitted"`（及 `explain_leaves_unidentified_causes`、`explain_appends_memlock_error_on_accounting_kernel_without_cause` 的期望） | 同名用例，夹具改为上游 `ciliumMapCreateEPERM` 文本 `"creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"`；`require_explained` 补「不含 MEMLOCK 提示」断言 | N-P4：sing-ebpf 57b271b bpf_permission_test.go:14-16、:48-50（与移植基线 c897f17c110c 逐字节相同）；cilium map.go:383 `creating map: %w` + :678-680；BpfPermissionError 去提示按 bpf_permission.go:115-119 |
+| `selfbypass/src/memory.rs` MemoryKernel 无 sk_storage 时的 `"map create: invalid argument (sk_storage requires BTF)"`（假内核文本，无断言） | 改为 `"creating map: map create: invalid argument"` | N-P4：cilium map.go:646-651 BTF 重试后 EINVAL、:665-733 对 SkStorage 规格无提示 |
+| `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"bpf_sk_assign for program type SchedCLS: not supported"` | 同名用例，期望改为 `"FnSkAssign for program type SchedCLS not supported"` | N-P3：cilium internal/feature.go:37-42 UnsupportedFeatureError（helper 测试无版本，features/prog.go:214-221 名为 `Fn… for program type …`）；映射/程序类型不支持改为 `"<Type> not supported (requires >= vX.Y)"`（features/map.go:98-139、prog.go:51-171，internal/version.go:39-44），新增 `unsupported_types_name_their_minimum_version` |
+| `probe/src/bpf.rs` `helper_probe_checks_the_program_type_first` 的 `"program type SkLookup: not supported"`、`"detect support for SkLookup: load program: operation not permitted"` | 同名用例，期望改为 `"FnSkAssign for program type SkLookup not supported"`、`"detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted"` | N-P3：helper 的 FeatureTest 再包一层（internal/feature.go:138-155；类型的 UnsupportedFeatureError `Is` ErrNotSupported，:45-47） |
 
 ## core-ebpf：B-DK16 命名空间与 sysctl 错误文本按 Go（wip/fix/b1b-u8）
 
@@ -528,3 +532,13 @@ sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs
 |---|---|---|
 | `tc/src/delivery_prod_tests.rs` dk15_namespace_without_handle 的 `contains("Invalid argument")` | 同名用例，期望改为 `== "invalid argument"` | 用例数与意图不变 |
 | 无（新增） | `delivery_prod_tests::dk16_new_namespace_error_is_go_errno_text`、`delivery_kernel_tests::dk3_sysctl_errors_are_go_path_errors` | goref_dk2 new_namespace_error_matches_go 修后应过 |
+
+## core-ebpf：B2-R 诊断未带的两项选择（wip/feat/b1b-b2r，review §101③）
+
+`ProdTcDataPlane::attachment_diagnostics`（tc/src/dataplane_prod.rs S6）对照 sing-ebpf 57b271b
+`runtime/tc_dataplane.go:369-404 attachmentDiagnostics`，只报 `framing` 选择；以下两项未移植，暂无用例，登记去向：
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| 每个 attachment 的 `attachment` 选择（`attachment.selection`：TCX 先试被拒 → clsact `Verify("clsact","attach")`，tc_dataplane.go:491-493、566-630） | 未报：本移植不做 TCX（规则「TCX 不做」），每个 attachment 都走 clsact，不记录选择过程 | 不移植（TCX 不做）；若以后需要，按 clsact 已验证固定写 `requested=auto, selected=clsact, stage=attach` 并加用例对照 Go 无 TCX 内核的输出 |
+| 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 未报：交付链路的 redirect 选择尚未从 `ProdDelivery` 暴露给诊断 | 待 B2d（StartTcDataPlane/EnableTcBackend）把交付链路的选择接到诊断时补，同时加对照 Go 的用例 |

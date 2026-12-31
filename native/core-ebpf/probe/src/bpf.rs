@@ -115,9 +115,43 @@ fn load_program_error(context: &str, e: i32, empty_log: bool) -> ProbeError {
     ProbeError::errno(e, format!("{context}: load program: {}{hint}", bpf_errno_text(e)))
 }
 
-fn not_supported(what: &str) -> ProbeError {
-    // cilium internal.ErrNotSupported wrapped by the feature name
-    ProbeError::new(ProbeErrorKind::NotSupported, format!("{what}: not supported"))
+/// cilium internal/feature.go:37-42 `UnsupportedFeatureError.Error()`: what a FeatureTest
+/// returns once its probe reported ErrNotSupported (:138-151), with the test's minimum version
+/// (`Version.String()`, internal/version.go:39-44) when it has one.
+fn unsupported_feature(name: &str, minimum_version: Option<&str>) -> ProbeError {
+    let message = match minimum_version {
+        Some(v) => format!("{name} not supported (requires >= v{v})"),
+        None => format!("{name} not supported"),
+    };
+    ProbeError::new(ProbeErrorKind::NotSupported, message)
+}
+
+/// cilium features/map.go:98-118 haveMapTypeMatrix versions of the map types probed here.
+fn map_type_minimum_version(map: BpfMapType) -> &'static str {
+    match map {
+        BpfMapType::Array | BpfMapType::Hash => "3.19",
+        BpfMapType::PerCpuArray => "4.6",
+        BpfMapType::LruHash => "4.10",
+        BpfMapType::LpmTrie => "4.11",
+        BpfMapType::SockMap => "4.14",
+    }
+}
+
+/// cilium features/prog.go:51-69,170-171 haveProgramTypeMatrix versions of the program types
+/// probed here.
+fn program_type_minimum_version(program: BpfProgramType) -> &'static str {
+    match program {
+        BpfProgramType::SchedCls => "4.1",
+        BpfProgramType::CgroupSock => "4.10",
+        BpfProgramType::CgroupSockAddr => "4.17",
+        BpfProgramType::SkLookup => "5.9",
+    }
+}
+
+/// cilium features/prog.go:214-221 helperCache FeatureTest name: `"%s for program type %s"`
+/// over `asm.BuiltinFunc.String()` (FnXxx) and `ProgramType.String()`; it has no version.
+fn helper_feature_name(program: BpfProgramType, helper: BpfHelper) -> String {
+    format!("Fn{helper:?} for program type {}", program.as_str())
 }
 
 fn sys_bpf(cmd: libc::c_long, attr: &mut [u8; ATTR_SIZE]) -> Result<i64, i32> {
@@ -277,7 +311,7 @@ pub fn helper_id(helper: BpfHelper) -> i32 {
 pub fn classify_map_create(map: BpfMapType, result: Result<(), i32>) -> Result<(), ProbeError> {
     match result {
         Ok(()) => Ok(()),
-        Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("map type {}", map.as_str()))),
+        Err(libc::EINVAL | libc::E2BIG) => Err(unsupported_feature(map.as_str(), Some(map_type_minimum_version(map)))),
         Err(e) => Err(bpf_errno_error(&detect_support(map.as_str()), e)),
     }
 }
@@ -286,7 +320,9 @@ pub fn classify_map_create(map: BpfMapType, result: Result<(), i32>) -> Result<(
 pub fn classify_prog_type_load(program: BpfProgramType, result: Result<(), i32>) -> Result<(), ProbeError> {
     match result {
         Ok(()) => Ok(()),
-        Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("program type {}", program.as_str()))),
+        Err(libc::EINVAL | libc::E2BIG) => {
+            Err(unsupported_feature(program.as_str(), Some(program_type_minimum_version(program))))
+        }
         Err(e) => Err(load_program_error(&detect_support(program.as_str()), e, false)),
     }
 }
@@ -299,7 +335,7 @@ pub fn classify_helper_load(
     helper: BpfHelper,
     result: Result<(), (i32, String)>,
 ) -> Result<(), ProbeError> {
-    let what = format!("{} for program type {}", helper.as_str(), program.as_str());
+    let what = helper_feature_name(program, helper);
     match result {
         Ok(()) => Ok(()),
         Err((libc::EACCES | libc::E2BIG, _)) => Ok(()),
@@ -309,12 +345,12 @@ pub fn classify_helper_load(
                 || log.contains("cannot call")
                 || log.contains("cannot use helper") =>
         {
-            Err(not_supported(&what))
+            Err(unsupported_feature(&what, None))
         }
         // cilium prog.go:233-236 FeatureCache name; LogLevel 1, so an empty log on EPERM gets the
         // memlock hint (prog.go:551-556)
         Err((e, log)) => Err(load_program_error(
-            &detect_support(&format!("Fn{helper:?} for program type {}", program.as_str())),
+            &detect_support(&what),
             e,
             log.trim_matches(['\t', '\r', '\u{b}', '\n', ' ', '\0']).is_empty(),
         )),
@@ -343,16 +379,25 @@ pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result
 }
 
 /// N-P3: cilium features/prog.go:240-247 haveProgramHelper probes the program type first and
-/// returns its result unchanged when it is not available (an unknown type is the type's
+/// returns its result when it is not available (an unknown type is the type's
 /// UnsupportedFeatureError, an inconclusive one its "detect support for <Type>: ..."), before
-/// loading the helper probe.
+/// loading the helper probe. That result then passes the helper's own FeatureTest
+/// (internal/feature.go:138-155): ErrNotSupported (the type's UnsupportedFeatureError `Is` it,
+/// :45-47) becomes the helper's UnsupportedFeatureError, anything else gets
+/// `"detect support for <helper feature>: %w"`; the errno stays reachable (kind kept).
 pub fn helper_probe(
     program_type: Result<(), ProbeError>,
     program: BpfProgramType,
     helper: BpfHelper,
     load: impl FnOnce() -> Result<(), (i32, String)>,
 ) -> Result<(), ProbeError> {
-    program_type?;
+    if let Err(e) = program_type {
+        let name = helper_feature_name(program, helper);
+        if e.kind == ProbeErrorKind::NotSupported {
+            return Err(unsupported_feature(&name, None));
+        }
+        return Err(ProbeError::new(e.kind, format!("{}: {}", detect_support(&name), e.message)));
+    }
     classify_helper_load(program, helper, load())
 }
 
@@ -395,7 +440,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::NotSupported);
-        assert_eq!(e.message, "bpf_sk_assign for program type SchedCLS: not supported");
+        // internal/feature.go:41 / features/prog.go:216: helper tests have no version
+        assert_eq!(e.message, "FnSkAssign for program type SchedCLS not supported");
         let e = classify_helper_load(
             BpfProgramType::SchedCls,
             BpfHelper::SkAssign,
@@ -469,13 +515,45 @@ mod tests {
         })
         .unwrap_err();
         assert!(!loaded);
+        // internal/feature.go:138-151 over :45-47: the helper's own UnsupportedFeatureError
         assert_eq!(
             (e.kind, e.message.as_str()),
-            (ProbeErrorKind::NotSupported, "program type SkLookup: not supported")
+            (ProbeErrorKind::NotSupported, "FnSkAssign for program type SkLookup not supported")
         );
+        // internal/feature.go:155: the helper FeatureTest wraps the type's inconclusive result
         let e = helper_probe(classify_prog_type_load(p, Err(libc::EPERM)), p, h, || Ok(())).unwrap_err();
-        assert_eq!(e.message, "detect support for SkLookup: load program: operation not permitted");
+        assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EPERM));
+        assert_eq!(
+            e.message,
+            "detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted"
+        );
         assert!(helper_probe(Ok(()), p, h, || Err((libc::EACCES, String::new()))).is_ok());
+    }
+
+    // N-P3: cilium internal/feature.go:37-42 + internal/version.go:39-44 with the matrices
+    // features/map.go:98-139 and features/prog.go:51-171.
+    #[test]
+    fn unsupported_types_name_their_minimum_version() {
+        for (map, want) in [
+            (BpfMapType::Array, "Array not supported (requires >= v3.19)"),
+            (BpfMapType::Hash, "Hash not supported (requires >= v3.19)"),
+            (BpfMapType::PerCpuArray, "PerCPUArray not supported (requires >= v4.6)"),
+            (BpfMapType::LruHash, "LRUHash not supported (requires >= v4.10)"),
+            (BpfMapType::LpmTrie, "LPMTrie not supported (requires >= v4.11)"),
+            (BpfMapType::SockMap, "SockMap not supported (requires >= v4.14)"),
+        ] {
+            let e = classify_map_create(map, Err(libc::EINVAL)).unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ProbeErrorKind::NotSupported, want));
+        }
+        for (program, want) in [
+            (BpfProgramType::SchedCls, "SchedCLS not supported (requires >= v4.1)"),
+            (BpfProgramType::CgroupSock, "CGroupSock not supported (requires >= v4.10)"),
+            (BpfProgramType::CgroupSockAddr, "CGroupSockAddr not supported (requires >= v4.17)"),
+            (BpfProgramType::SkLookup, "SkLookup not supported (requires >= v5.9)"),
+        ] {
+            let e = classify_prog_type_load(program, Err(libc::E2BIG)).unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ProbeErrorKind::NotSupported, want));
+        }
     }
 
     #[test]
