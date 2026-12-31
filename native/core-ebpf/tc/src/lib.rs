@@ -49,6 +49,7 @@ pub mod control;
 pub mod dataplane_attach;
 pub mod dataplane_close;
 pub mod dataplane_health;
+pub mod dataplane_ops_prod;
 pub mod dataplane_reconcile;
 pub mod dataplane_start;
 pub mod delivery;
