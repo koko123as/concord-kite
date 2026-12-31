@@ -16,6 +16,7 @@
 //! | P3 | claim / release are `claimSharedRewriteLocalnet` / `releaseSharedRewriteLocalnet` over the lease system | shared_rewrite_dataplane.go:651, 789 |
 //! | P4 | the health check's route_localnet is the file's trimmed text, `None` when the file does not exist, another read error as is | shared_rewrite_dataplane.go:478-487 |
 //! | P5 | `NewSharedPacketRewriteRuntime`: priority 0 is `DefaultTCPriority` (1); a new runtime waits with no backend, neither enabled nor closed | api.go:301-309 |
+//! | P7 | `SharedPacketRewriteHooks` as a set of optional functions: no PrepareBackend is a missing factory, a missing PurgeUserspaceFlow / Ready / WarnFlowPurge is skipped | api.go:283-294, shared_rewrite_dataplane.go:129-182, 269-275 |
 //! | P6 | `State`: enabled, closed, backend closed (closed or the backend's), rebuild required; `IsClosed`; `Backend` is the current backend | api.go:273-281, 311-318, 332-357 |
 //!
 //! Divergences (推断):
@@ -36,6 +37,48 @@ use crate::shared_dataplane::{
     SharedRewriteKernel, SharedRewriteRuntime,
 };
 use crate::TcError;
+
+/// `PrepareBackend`
+pub type PrepareBackendFn<B> = Box<dyn FnMut() -> Result<B, TcError> + Send>;
+/// `WarnFlowPurge`
+pub type WarnFlowPurgeFn = Box<dyn FnMut(&str, &TcError) + Send>;
+
+/// P7: api.go:289-294 `SharedPacketRewriteHooks`, each hook optional like a nil Go func. The
+/// purge / ready / warn hooks run after the plane's own work and may call back into the runtime's
+/// owner (not into the plane itself, which the caller holds).
+pub struct SharedPacketRewriteHookFns<B> {
+    pub prepare_backend: Option<PrepareBackendFn<B>>,
+    pub purge_userspace_flow: Option<Box<dyn FnMut() + Send>>,
+    pub ready: Option<Box<dyn FnMut(Vec<String>) + Send>>,
+    pub warn_flow_purge: Option<WarnFlowPurgeFn>,
+}
+
+impl<B> Default for SharedPacketRewriteHookFns<B> {
+    fn default() -> Self {
+        Self { prepare_backend: None, purge_userspace_flow: None, ready: None, warn_flow_purge: None }
+    }
+}
+
+impl<B> SharedRewriteHooks<B> for SharedPacketRewriteHookFns<B> {
+    fn prepare_backend(&mut self) -> Option<Result<B, TcError>> {
+        self.prepare_backend.as_mut().map(|f| f())
+    }
+    fn purge_userspace_flow(&mut self) {
+        if let Some(f) = self.purge_userspace_flow.as_mut() {
+            f();
+        }
+    }
+    fn ready(&mut self, attachments: Vec<String>) {
+        if let Some(f) = self.ready.as_mut() {
+            f(attachments);
+        }
+    }
+    fn warn_flow_purge(&mut self, interface_name: &str, err: &TcError) {
+        if let Some(f) = self.warn_flow_purge.as_mut() {
+            f(interface_name, err);
+        }
+    }
+}
 
 /// api.go:273-281 `SharedPacketRewriteState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -329,3 +329,30 @@ fn p6_state() {
     );
     assert!(r.backend().is_none());
 }
+
+/// P7 (api.go:283-294, shared_rewrite_dataplane.go:129-182, 269-275)
+#[test]
+fn p7_hook_functions() {
+    use std::sync::{Arc, Mutex};
+    let mut none: SharedPacketRewriteHookFns<FBackend> = SharedPacketRewriteHookFns::default();
+    assert!(none.prepare_backend().is_none(), "no factory");
+    none.purge_userspace_flow();
+    none.ready(vec!["eth0(clsact)".into()]);
+    none.warn_flow_purge("eth0", &TcError::kernel("x"));
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (l1, l2, l3, l4) = (log.clone(), log.clone(), log.clone(), log.clone());
+    let mut hooks = SharedPacketRewriteHookFns {
+        prepare_backend: Some(Box::new(move || {
+            l1.lock().unwrap().push("prepare".into());
+            Ok(FBackend::default())
+        })),
+        purge_userspace_flow: Some(Box::new(move || l2.lock().unwrap().push("purge".into()))),
+        ready: Some(Box::new(move |a| l3.lock().unwrap().push(format!("ready {a:?}")))),
+        warn_flow_purge: Some(Box::new(move |n, e| l4.lock().unwrap().push(format!("warn {n}: {e}")))),
+    };
+    assert!(hooks.prepare_backend().unwrap().is_ok());
+    hooks.purge_userspace_flow();
+    hooks.ready(vec!["eth0(clsact)".into()]);
+    hooks.warn_flow_purge("eth0", &TcError::kernel("gone"));
+    assert_eq!(*log.lock().unwrap(), ["prepare", "purge", "ready [\"eth0(clsact)\"]", "warn eth0: gone"]);
+}
