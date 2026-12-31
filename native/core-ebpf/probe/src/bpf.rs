@@ -72,6 +72,22 @@ pub fn map_update_error_text(e: i32) -> String {
     format!("update: {text}")
 }
 
+/// cilium `NewMap`'s error text for the LPM probe map (`LPMTrie`, `BPF_F_NO_PREALLOC`, one
+/// entry): map.go:383 `"creating map: %w"` over :654 handleMapCreateError, which adds the memlock
+/// hint to EPERM (:678-680) and otherwise ends in :733 `"map create: %w"`. The EINVAL hints
+/// (:682-695) do not apply to this spec (max entries 1, LPMTrie must have no-prealloc,
+/// types.go:180-186); the no-prealloc feature check (:718-722) passes on every kernel with LPM
+/// tries (推断: Linux >= 4.6), so it is not reproduced.
+pub fn lpm_map_create_error_text(e: i32) -> String {
+    if e == libc::EPERM {
+        return format!(
+            "creating map: map create: {} (MEMLOCK may be too low, consider rlimit.RemoveMemlock)",
+            bpf_errno_text(e)
+        );
+    }
+    format!("creating map: map create: {}", bpf_errno_text(e))
+}
+
 /// A raw errno as a probe error, with `context: <errno text>`.
 pub fn errno_error(context: &str, e: i32) -> ProbeError {
     ProbeError::errno(e, format!("{context}: {}", errno_text(e)))
@@ -303,8 +319,7 @@ pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result
 
 /// kernel_compat.go::probeLPMTrieUpdate — a real one-entry LPM trie update.
 pub fn probe_lpm_trie_update() -> Result<(), String> {
-    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC)
-        .map_err(|e| format!("map create: {}", bpf_errno_text(e)))?;
+    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC).map_err(lpm_map_create_error_text)?;
     let mut key = [0u8; 8];
     key[..4].copy_from_slice(&32u32.to_ne_bytes());
     key[4..].copy_from_slice(&[192, 0, 2, 1]);
@@ -375,6 +390,13 @@ mod tests {
         let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((ENOTSUPP, String::new())))
             .unwrap_err();
         assert_eq!(e.message, "bpf_sk_assign for program type SchedCLS: operation not supported");
+        // NewMap for the LPM probe (N-P2): map.go:383, :678-680, :733
+        assert_eq!(
+            lpm_map_create_error_text(libc::EPERM),
+            "creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
+        );
+        assert_eq!(lpm_map_create_error_text(libc::EINVAL), "creating map: map create: invalid argument");
+        assert_eq!(lpm_map_create_error_text(ENOTSUPP), "creating map: map create: operation not supported");
         // Map.Update: wrapMapError — ENOTSUPP syscalls.go:185-187, ENOENT :177-179, EEXIST :181-183,
         // E2BIG :189-191, anything else as is :193
         assert_eq!(map_update_error_text(ENOTSUPP), "update: not supported");
