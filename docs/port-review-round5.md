@@ -1956,3 +1956,45 @@ CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5
   2. native/concordd/tests/MIGRATION.md（b6 的「B7 原生 netkit 加载与 direct-listener reload 未完成部分」节与 35b38d7 的末尾追加段同处文件末尾）：两段都留，integrate 已有的在前，b6 段在后（同 §109 惯例）。
   3. 解冲突后须跑 rustfmt 与 CI 同款 core-ebpf-tc 测试（含 `cls_bpf_enoent_is_unsupported`）。
 - 推断（非阻塞）：b6 的 S2–S4 特权用例只检查 clsact，不走 b8 的 `cls_bpf` skip；在有 clsact 无 cls_bpf 的内核上会失败而非跳过。GitHub runner 有 cls_bpf，不影响 CI；可在合并后顺手让 privileged_paths 也调用 `cls_bpf`（T7）。
+
+## 113. B2d wip/feat/b1b-b2d 3e34a1d（D1）+ b46a168（D8）+ 4444248（D10 pin_dir）+ 540a62a（merge b6@d91438f）+ 清单 05-b2d-behaviour-list.md — 有条件通过 @540a62a（review-b2d）
+
+审查对象：origin/wip/feat/b1b-b2d 头 540a62a（审查期间未变，确认）。范围 ada1cf6..4444248 三个提交与 540a62a 合并提交；上游对照 /tmp/up（sing-box e04d310、sing-ebpf 57b271b、NetProxy dfa0788）。以读代码为主，本机未编译；非特权测试结果引用 b1b-b 在 540a62a 上的本机结果（core-ebpf-tc 500 passed/0 failed/19 ignored，队列日志），该数字本审查未复跑（推断）。
+
+逐提交：
+- 3e34a1d D1 `RuleSetHost::backends`（确认）：`policy_backends(shared)` 每次先调提供者、用返回值替换该 scope 的列表，对应 inbound_policy.go:49-69 每次读 `i.tcBackend()` / `cgroupBackendInstance()` / `sharedRewriteInstance()`（行号准确）。规则集状态（版本、`backends` 按名的 `BackendVersion`）存在 `BypassRuleSetState`（config/src/ruleset.rs），按名称而非按句柄实例保存，替换句柄不丢状态，与 Go `&i.localBypassRules.tc` 存在 inbound 上一致。`requires_rebuild` 的查询（bypass_rule_set.rs:223）也走同一入口，也会取到新后端。`rebuilt_backend_receives_the_next_write` 断言重建前全写后端 1、重建后全写后端 2，覆盖意图。未设提供者时行为不变（既有用例不受影响）。
+- b46a168 D8 `CurrentSweeper`（确认）：每次 `closed()` / `sweep_flows()` 都取当前 store，None 或已关 → janitor.rs:145-147 `(true, 0, false)`，即 tc_maintenance.go:130-134 `return true, 0, nil`；两次读取之间被关闭时返回 Closed 错误并照常 `Swept(result)` + 告警，与 Go 中 `IsClosed` 后 `SweepFlows` 报错的竞态路径一致。用例覆盖 无后端 / 首个后端 / 重建后旧后端关闭不影响 / 新后端关闭 四态。
+- 4444248 D10 `pin_dir.rs`（代码确认，用例见必改 3）：
+  - 决定按 NetProxy 定案写明（确认）：决定 = 不留任何 bpffs 路径，aya 0.16 的替换临时 pin 放进每次加载新建、析构即删的私有目录；参考 NetProxy host/google_firewall_coloros_android.go:29-34（只打开别家 pin、无 pin 目录设置，行号准确）与 sing-ebpf loader.go 以 fd 作 `MapReplacements`；理由 = 保持 Go「无我方 pin、他进程无法按路径打开」。清单 D10 行与模块头 P1–P5 表一致。
+  - P1 0700 + `create`（已存在即错，不复用）+ `<pid>-<seq>`；P2 statfs `BPF_FS_MAGIC` 0xcafe4a11 检查、不 mount、报错文本与用例逐字一致；P4 Drop 删条目再删目录；P5 只清 `kite-repl-<数字>-<数字>` 且非本进程、`/proc/<pid>` 不存在的目录，非目录与他名不动。pid 复用只会让残留多留一轮（保守，不会误删活进程的目录，推断）。P3 引 loader.go:331-333（`clear(spec.Programs)` 后只装 map，无替换）准确；P5 引 tc_netlink.go:140-167 `reclaimTCSlotFilters` 准确（文件在 sing-ebpf runtime/）。
+  - `aya_load.rs` 只改注释；生产接线（每次 loadTCResources / LoadPrivateLookup 持 guard、把 path 交给 `AyaTcLoader.pin_dir`）尚未做，清单标 partial，归 T3/T4（确认）。
+- 540a62a merge（确认）：父 4444248 + d91438f，`git merge-tree --write-tree 4444248 d91438f` 得树 12f3423 = 540a62a^{tree}，即无手工改动的自动合并；两侧唯一共改文件 lib.rs（相邻两行 `pub mod`，自动合并正确）。`attach_tc_interfaces` 新签名（`<O, L, K>`、`Ok(None)` 回调、四参闭包）的调用点全部来自 b6 侧（dataplane_prod.rs:224、dataplane_attach_tests.rs 5 处），b2d 的三个提交不含任何调用点，故无需改动；合并后调用点与 d91438f 逐字相同。身份 fk-box bot、消息 `merge: …`（确认）。
+- 零 Go（确认）：`git ls-tree -r 540a62a` 无 `.go` / go.mod / go.sum。三个提交 Conventional Commits、fk-box bot、无 Co-authored-by（确认）。
+
+清单 docs/next-gaps/05-b2d-behaviour-list.md 与 /tmp/up 逐条对照（确认）：
+| # | 清单所注 | 实际（e04d310 / 57b271b） | 判定 |
+|---|---|---|---|
+| D1 | inbound_policy.go:49-69 | 49-69 | 准确 |
+| D2 | lifecycle_start.go:289-310 | 函数 289，TCConfig 295-311，Android `CompactTCAssignmentCapacity` 312-314 | 偏：漏 312-314（清单文字提到了 Android） |
+| D3 | 311-315, 336-338 | `if localEnabled \|\| sharedEnabled` 317-319；`backend == nil → nil,nil,nil` 339-341 | 不准（差 3–6 行） |
+| D4 | 316-332 | 320-335 | 不准；另：文字漏了重试前 `trackingErr = E.Errors(trackingErr, closeErr)`（:329），Debug 行打印的是合并后的错误 |
+| D5 | 339-342 | 342-345 | 不准（差 3 行） |
+| D6 | 343-360 | 346-360 | 偏（起点早 3 行） |
+| D7 | 137-141 | 137-141（cgroup Attach 130-136 在前、janitor 142-144 在后） | 准确 |
+| D8 | lifecycle_start.go:142-144；tc_maintenance.go:64-140 | 准确；提交/代码注释里的 129-131 实为 130-134 | 准确（注释偏 1–3 行，可接受） |
+| D9 | tc_netns.go:43-90；cgroup_netns.go:26-36 | `withTCNetnsFilter` 43-92、`currentNetnsCookie` 26-36 | 准确；建议补 TC 侧入口 tc.go:277-281（`FilterNetns && !EnableLocal` 报错 + `prepareTCNetnsFilter`）、tc.go:509 |
+| D10 | loader.go:419-438 | 替换 map 规格 423-443，`MapReplacements` 444-447（419-422 是程序段缺失检查） | 偏（应为 423-447） |
+| D11 | lifecycle_resources.go（无行号） | `closeTCDataPlane` 219-221 → `closeTakenTCDataPlane` 205-217 | 缺行号 |
+| D12 | tc_dataplane.go:391-397 | runtime/tc_dataplane.go 392-397 | 准确 |
+
+必改（合入 integrate 前，均小改）：
+1. 清单 D2–D6、D10、D11 行号按上表改正（D3/D4/D5 偏 3–6 行，不满足「注上游 文件:行号且准确」），D4 补 :329 的错误合并。D2–D6、D11 目前是 todo，但清单是 T3 的移植依据，错行号会被照抄进用例注释（推断）。
+2. MIGRATION.md 登记 P2 移植限制：pin_dir.rs 模块头 P2 写「a port limit, see MIGRATION.md」，但 ada1cf6..4444248 未改 MIGRATION.md，540a62a 里也没有 bpffs / pin_dir 条目（确认：grep 无结果；540a62a 相对 ada1cf6 的 MIGRATION.md 13 行增量全部来自 b6）。补一行：Go 无 bpffs 依赖 → 本移植要求 /sys/fs/bpf 为 bpffs、否则 `replacement eBPF map pins need bpffs at …`，原因 aya 0.16 无 fd 替换。
+3. `p2_p4_real_bpffs`：doc 注释称「the loader's pins live in the directory」，用例实际只 mount bpffs、建目录、drop，从未 pin 任何对象，P4 在真实 bpffs 上「删残留 pin」没有被测到（确认）。二选一（推荐前者）：在目录里 BPF_OBJ_PIN 一个真实 map（或用 `core_ebpf_loader::load` 带替换走一次），断言 drop 后 mount 为空；或把注释改成实情。另须在真实内核跑过：该用例是 `--lib` 内 `#[ignore]`，release.yml 的 core-ebpf「TC runtime tests (privileged, sudo)」与 core-ebpf-privileged-tc 的 `-p core-ebpf-tc --lib -- --ignored` 都会自动带上它（确认，读 540a62a 的 release.yml:241-245、336-340），但 b2d 头尚无任何 CI run；以 T4 的特权 dispatch 日志中出现 `pin_dir::tests::p2_p4_real_bpffs ... ok` 为准。
+
+非阻塞：
+1. D1 接线（给 T3）：Go `tcBackend()` 读的是独立的 `tcDataPlaneAccess` RWMutex（lifecycle_resources.go:50-57），不是 lifecycleAccess。提供者在 `bypassRuleSetAccess` 下被调用，且 loop 的重试在持 ext `Interfaces` 时进入（§42 ③），所以提供者绝不能取 `Interfaces`，应读一个与 tcDataPlaneAccess 等价的独立锁/槽，否则自锁（推断）。返回的句柄须把 `requires_rebuild` 转给后端，并带上 Go 的启用条件（shared：`sharedSocketAssignEnabled`、`sharedRewriteEnabled`；local：`localSocketAssignEnabled`、`localCgroupEnabled`）。bypass_host.rs 模块头 §42 ③ 那段「reaches its backends through RuleSetHost's own list」应补一句提供者的情形。
+2. `p2_p4_real_bpffs` 若在 mount 之后断言失败会留下挂载点（umount2 在末尾），Scratch 的 remove_dir_all 随之失败；可用 guard 在 Drop 里 umount（推断，仅影响 CI 机器）。
+3. `CurrentSweeper` 一轮读两次提供者（closed + sweep）；与 Go 单次读 + IsClosed 等价，仅多一次锁，无需改。
+
+结论：**3e34a1d（D1）、b46a168（D8）代码通过；4444248（D10）代码通过、按 NetProxy 的决定写明；540a62a 合并正确（确认：自动合并树一致，attach_tc_interfaces 调用点只在 b6 侧、无需改）。b2d @540a62a 有条件通过：必改 1（清单行号）、2（MIGRATION.md 登记 P2）、3（p2_p4_real_bpffs 真 pin 或改注释，并在特权 CI 跑过）完成后可合入 integrate（确认为文档/用例层面，产品代码无必改）。**
