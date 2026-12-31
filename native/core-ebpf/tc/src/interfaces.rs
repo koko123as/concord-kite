@@ -440,6 +440,9 @@ pub struct InterfaceWarnings {
     pub infrastructure: WarningLimiter,
     pub host_policy: WarningLimiter,
     pub reconcile: WarningLimiter,
+    /// `fakeIPICMPRoute` (warning_limiter.go:141): `warnIfLocalFakeIPICMPIPv6Unroutable`'s limiter,
+    /// one for the start and the reconcile paths (lifecycle_start.go:359, interface_reconcile.go:203).
+    pub fakeip_icmp_route: WarningLimiter,
 }
 
 /// What `lifecycleAccess` guards for the interface loop.
