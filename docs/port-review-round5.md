@@ -3427,7 +3427,7 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 | # | 对照 | 结论 |
 |---|---|---|
 | UR1 | udp_recovery.go:257-295 默认值（30 s / 1024 / 1024 / 100 ms / 10 s / 10 s / 1 s / destroy 30 s；SweepBudget 只在 0 时替换）；cgroup_recovery.go:12-24 MaxIdle 30 s + EnableDestroyNotifications | 一致（确认） |
-| UR2 | :110-169 JSON 30 个名字：三处 rename（candidate_duplicates、destroy_loss_incidents、destroy_queue_overflows、destroy_reader_failures 为四处）+ 三个 omitempty 字符串；`kernel_event_drops_known` 初值 false | 一致（确认逐个对 json tag；单测断 27 键 + reclaim_backend） |
+| UR2 | :110-169 JSON 30 个名字：四处 rename（released_socket_candidate_duplicates、destroy_loss_incidents、destroy_queue_overflows、destroy_reader_failures）+ 三个 omitempty 字符串；`kernel_event_drops_known` 初值 false | 一致（确认逐个对 json tag；单测断 27 键 + reclaim_backend） |
 | UR3 | :171-180 sweep 计数 | 一致（确认） |
 | UR4 | :182-221 reclaim：退避窗口内不调后端、返回 Complete+存储的 skip 原因；liveness/scanned 先累加；not_required 清退避并 leave pressure；其他 skip 计数、存原因、`min(max(fb, 2·d), max(fb, 5min))`、重置 traversal；扫描清退避并计数 | 一致（确认） |
 | UR5 | :223-246 投影 `entries + reclaims·interval/elapsed`（interval=watchdogNS，≤0 用 fallback），封顶 capacity，70/50/3 滞回 | 一致（确认）；u128 防溢出比 Go 更稳 |
