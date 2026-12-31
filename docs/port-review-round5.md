@@ -1998,3 +1998,35 @@ CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5
 3. `CurrentSweeper` 一轮读两次提供者（closed + sweep）；与 Go 单次读 + IsClosed 等价，仅多一次锁，无需改。
 
 结论：**3e34a1d（D1）、b46a168（D8）代码通过；4444248（D10）代码通过、按 NetProxy 的决定写明；540a62a 合并正确（确认：自动合并树一致，attach_tc_interfaces 调用点只在 b6 侧、无需改）。b2d @540a62a 有条件通过：必改 1（清单行号）、2（MIGRATION.md 登记 P2）、3（p2_p4_real_bpffs 真 pin 或改注释，并在特权 CI 跑过）完成后可合入 integrate（确认为文档/用例层面，产品代码无必改）。**
+
+## 114. T7 扫尾批审：fix/r15-b8-nb 3574694 + ee59d6d（§105/§106 非阻塞）、fix/r15-nl1 adf2333（§110 非阻塞）、fix/r15-pkgcheck 580a3d7（§109 非阻塞）— 三个分支均通过（review-t9）
+
+方式：读代码 + 上游对照（cilium/ebpf 862b60f、netlink b006b90、sing-ebpf 57b271b、NetProxy dfa0788）；sweep-t7 已在本机跑过各包测试（core-ebpf-probe 102/5ign、core-ebpf-tc 484/15ign @ee59d6d；core-ebpf-tc 480/18ign @adf2333；concordd --bin 128 过 @580a3d7），本节不重复编译。
+
+### 114.1 fix/r15-b8-nb @ee59d6d（基于 b8@df2077b）— 通过
+- §105 `program_type_name`（确认）：`PROGRAM_TYPE_NAMES` 33 项与 types.go:205-239 常量顺序一一对应；用例把整表拼接比对 `_ProgramType_name_0`、累计偏移比对 `_ProgramType_index_0`（types_string.go:127,133），逐字一致（已对照上游文件）。Windows：`WINDOWS_TAG = 1<<28` 即 platform/constants.go:8-11 的 `WindowsTag`（`iota<<platformShift`，shift 28）；`WindowsTag|1..4` → WindowsXDP/Bind/CGroupSockAddr/SockOps、`|998..999` → WindowsXDPTest/Sample（types.go:244-251），区间与 String() 的三个 case（types_string.go:138-151）相同，其余 `ProgramType(<n>)`。边界用例覆盖 32/33、tag 本身、两段 Windows 的两端外一位与 u32::MAX。
+- 旧用例 `ProgramType(5)` → `TracePoint` 的改动正当，不是求绿削弱（确认）：唯一调用点 `attach_netns_with` 的文本对应 link/netns.go:26 `fmt.Errorf("can't attach %v to network namespace", t)`，`%v` 走 Stringer，Go 实际输出就是 `can't attach TracePoint to network namespace`；旧断言是按旧的 3 项残表写的，本身与上游不符。数字回退路径没有丢：同一用例新增 `Some(33)` → `ProgramType(33)`。integrate/3ef3724 内无其他 `ProgramType(` 断言（git grep 确认）。
+- §106 `rn_link_encap_type_by_index_over_the_kernel`（确认）：lo（index 1）→ "loopback"（nl_linux.go:177 `EncapType`、:244 ARPHRD_LOOPBACK），大 index → ENODEV 映射为 `Link not found`（link_linux.go:1736-1741 execGetLink）；实现走 LinkByIndex 同一请求（:1723-1733，IFLA_EXT_MASK RTEXT_FILTER_VF）。非特权，lo 在每个 netns 都是 index 1（推断，Linux 注册顺序；CI 容器同样成立）。小瑕疵（非阻塞）：注释里 `base.EncapType at :1772` 正确，`:1738-1741` 实为 1737-1741，可不改。
+
+### 114.2 fix/r15-nl1 @adf2333（基于 b6@d91438f）— 通过
+- 行为对照（确认）：`LoadPrivateLookup` 先 `requireUsableLocked`（tc.go:1379-1381 → :640-642 → map.go:430-435：runtime 为空先报 closed，否则返回 rebuildRequired），再判 `ifindex==0 || generation!=` stale（:1382-1384），最后才 `BPFGen.LoadPrivateLookup`。用例经 host address 更新失败且回滚失败进入 invalidate（tc.go:1225 `invalidateLocked("host address policy", err)` → :675-683 → map.go:437-440），断言文本 `TC backend requires rebuild after failed host address policy rollback` 与 `E.New(scope," backend requires rebuild after failed ",operation," rollback")` 拼出的文本逐字一致；ifindex 0 与错代都先得 RebuildRequired（顺序正确）；`LoadNetkitDeliveryPrograms` 同样先 requireUsable（tc.go:1328-1330）；全程 `o.log()` 为空即未加载；close 后 closed 优先于 rebuild 标记（map.go:431-433）。
+- `backend_with_host` 拆分不影响其他用例（确认）：`backend_over` 现在只是 `backend_with_host(objects, storage, FakeHost::default())`，与原先内联的 `Box::new(FakeHost::default())` 等价；其它用例只经 `backend`/`backend_over`，行为不变（sweep-t7 本机 480/18ign 全绿佐证）。
+
+### 114.3 fix/r15-pkgcheck @580a3d7（基于 fix/netproxy-r14-validate@35b38d7）— 通过，符合「按 NetProxy」定案
+- 决定 + 参考 + 理由齐全（确认，gen.rs `eb_check_settings` 文档注释）：决定 = APP_MODE 之后依次校验 PROXY_PACKAGES、BYPASS_PACKAGES 每一项，两张名单都查、与模式无关，非法即生成失败；参考 = NetProxy validateOuter（inbound/config.go:178-187：先 app.mode，再 `for _, values := range [][]string{ProxyApps, BypassApps}` 逐项 `ParsePackageRef`，applications.go:20-51）；理由 = NetProxy 拒收此类配置，而 gen 以前把非法项交给 pkg_uids 当「未安装」警告后丢弃，拼错会静默改变代理对象。顺序（mode → Proxy → Bypass → validateEBPF）与上游一致，用例逐条断言（APP_MODE 错先报、Proxy 先于 Bypass、Bypass 先于 EBPF_UDP_TIMEOUT）。
+- 条目语法与报错文本用 kite 的（确认，属于可接受的有意偏离）：kite apps::Entry 允许裸包名、user ≤ MAX_USER(21473)，文本 `<KEY> 每项要是 包名 或 用户ID:包名` / `<KEY> 含不允许的字符` 来自 settings.rs:198-214（面板 API Kind::Packages 同一函数 `def.validate`）。NetProxy 强制 `<用户ID>:<包名>`、user ≤ u32、三种文本。kite 的 settings.ini 名单格式本就不同于 NetProxy JSON（裸包名是 kite 既有语义），且 §109 已有 APP_MODE「kite 值名与文本」先例；保持「面板接受的值一定能生成」比照抄上游文本更重要（推断：与 §109 定案精神一致）。包名字符集 `[A-Za-z0-9._]` 两边相同。
+- docs/ebpf-config.md 同步（确认）：设置检查段落补了 `PROXY_PACKAGES` 再 `BYPASS_PACKAGES`、config.go:181-187、两张都查、与 APP_MODE 无关、沿用 kite 文本、以前只当未安装忽略。
+- 调用面（确认）：`eb_check_settings` 只在 `eb_from_settings`（gen.rs:908，p.ebpf 生成入口）调用；tests/api.rs:470 的 `settings-pkgs` 是面板 API 拒写用例，不经 gen，不受影响。
+- tests/gen.rs（本机缺 qjs 未跑）：读 fixture，只有 `PROXY_PACKAGES="com.example.chat com.example.gone"`（:282）与 `BYPASS_PACKAGES="com.example.video"`（:298），均为合法裸包名；`com.example.gone` 仍走「未安装已忽略」分支，不会被新检查拦下（推断：读代码，未执行）。CI 复核：wip/ci/review-r15-sweep @80fd073（= 3ef3724 依次 merge 三个分支）workflow_dispatch release.yml，run 52956958297，提交本节时未结束，结论待读（concordd 作业含 tests/gen.rs）。
+
+### 114.4 与 integrate 的合入（git merge-tree，确认）
+| 分支 | × integrate/ebpf abd8b60（批22） | × 3ef3724（批23，尚未 push） |
+|---|---|---|
+| fix/r15-b8-nb@ee59d6d | 干净 | 干净 |
+| fix/r15-nl1@adf2333 | 冲突：MIGRATION.md、delivery_hook_prod_tests.rs（即 §112 已知的 b6 冲突，来自 d91438f 而非 adf2333） | 干净 |
+| fix/r15-pkgcheck@580a3d7 | 干净 | 干净 |
+
+在 3ef3724 上按 b8-nb → nl1 → pkgcheck 依次合并全程无冲突，结果树相对 3ef3724 的 diff 恰为三个分支自身改动之和（6 文件 +217/-10）；合并后 `can't attach TracePoint…`、`pub(crate) fn clsact`、hp3a 均在；零 Go 为空（确认）。
+建议：批24 必须在批23（3ef3724）push 之后做，基于 integrate/ebpf=3ef3724 依次 merge 三个分支，无需手工解冲突。若批23 因故未合，fix/r15-nl1 不可单独先合（会把 b6 整体带进来），只合 b8-nb 与 pkgcheck，nl1 等 b6。
+
+结论：**fix/r15-b8-nb@ee59d6d、fix/r15-nl1@adf2333、fix/r15-pkgcheck@580a3d7 全部通过（代码层面确认），可在批23 之后进批24；pkgcheck 的 tests/gen.rs 以 run 52956958297 或批24 PR run 的 concordd 作业为准。T7d（privileged_paths 补 cls_bpf skip）仍待在批23 之后基于 integrate 开 fix/r15-s2s4-skip。**
