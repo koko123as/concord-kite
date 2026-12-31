@@ -10,15 +10,15 @@
 //! |---|---|---|
 //! | DK6 | veth pair = `LinkAdd(&Veth{…})`: RTM_NEWLINK CREATE\|EXCL\|ACK, zero ifinfomsg, IFLA_IFNAME (NUL), IFLA_MTU 65535, IFLA_TXQLEN 0 (a literal `LinkAttrs` has TxQLen 0), IFLA_ADDRESS, IFLA_LINKINFO { KIND "veth", DATA { VETH_INFO_PEER { ifinfomsg, IFNAME (NUL), TXQLEN 0, MTU 65535, ADDRESS, NET_NS_FD } } }; netkit = `addTCNetkitPair` (headroom 0) with its "create netkit L2 pair: " wording | iso:93-120; nl link_linux.go:1211-1597; netkit:18-50 |
 //! | DK7 | address add / delete = `addrHandle`: ifaddrmsg (family of the IP, prefix length, IFA_F_NODAD in the header flags, index), IFA_LOCAL, IFA_ADDRESS, v4 below /31 IFA_BROADCAST; add CREATE\|EXCL\|ACK, delete ACK | nl addr_linux.go:30-33, 71-165 |
-//! | DK8 | `AddrList(link, family)`: RTM_GETADDR dump, messages of other links or families skipped, IPNet = IFA_LOCAL (full mask) unless v4 and equal to IFA_ADDRESS (then IFA_ADDRESS with the prefix); a parse error ends the list with it | nl addr_linux.go:177-276 |
-//! | DK9 | `core.InterfaceAddresses(family, index)`: the local address (IFA_LOCAL, else IFA_ADDRESS) with the message's prefix length; ENODEV is an empty list | core:300-345, 427-436 |
-//! | DK10 | `NeighSet`: RTM_NEWNEIGH CREATE\|REPLACE\|ACK, ndmsg (family, index, state), NDA_DST (To4 else To16), NDA_LLADDR; `NeighList`: RTM_GETNEIGH dump of ndmsg {family, index}, other links / families skipped, an entry that does not parse skipped, a 4-byte NDA_LLADDR is no hardware address | nl neigh_linux.go:106-185, 247-340 |
-//! | DK11 | route replace / delete = `routeHandle`: rtmsg (NewRtMsg: main, universe, boot, unicast / NewRtDelMsg: main, nowhere), RTA_DST, RTA_PREFSRC, RTA_GATEWAY (family by `GetIPFamily`: a v4-mapped address is v4, sent as 4 bytes), table (≥ 256 as RTA_TABLE), RTA_PRIORITY, RTA_FLOW, tos / protocol / type when set, RTA_METRICS { RTAX_MTU }, flags, scope, family, RTA_OIF; mixed families and a route with no Dst / Src / Gw are errors | nl route_linux.go:698-717, 727-995; iso:327-329 |
-//! | DK12 | `RouteListFiltered(family, {Table: main}, RT_FILTER_TABLE)` and `core.ListInterfaceRoutes`: RTM_GETROUTE dump (rtmsg family, table main / RTA_OIF), RTM_F_CLONED skipped, filtered by table / link index, route fields as `deserializeRoute`, a parse error fails the dump; ENOENT / ENODEV and a family other than the asked one drop out of the interface list | nl route_linux.go:1049-1160; core:393-425 |
+//! | DK8 | `AddrList(link, family)`: RTM_GETADDR dump of an ifaddrmsg with only the family (index 0), messages of other links or families skipped, IPNet = IFA_LOCAL (full mask) unless v4 and equal to IFA_ADDRESS (then IFA_ADDRESS with the prefix); a parse error ends the list with it | nl addr_linux.go:177-276 |
+//! | DK9 | `core.InterfaceAddresses(family, index)` over core's `netlinkDump` ([`netlink_dump`]: strict check, retried while NLM_F_DUMP_INTR): the local address (IFA_LOCAL, else IFA_ADDRESS) with the message's prefix length; ENODEV is an empty list | core:57-163, 300-345, 427-436 |
+//! | DK10 | `NeighSet`: RTM_NEWNEIGH CREATE\|REPLACE\|ACK, ndmsg (family, index, state), NDA_DST (To4 else To16), NDA_LLADDR; `NeighList`: RTM_GETNEIGH dump of ndmsg {family, index}, other links / families skipped, an entry that does not parse skipped, a 4-byte NDA_LLADDR is no hardware address, a 16-byte one is the IP on a `tunnel6` link (`LinkByIndex`) and the hardware address otherwise | nl neigh_linux.go:106-185, 247-340 |
+//! | DK11 | route replace / delete = `routeHandle`: rtmsg (NewRtMsg: main, universe, boot, unicast / NewRtDelMsg: main, nowhere), RTA_DST, RTA_PREFSRC, RTA_GATEWAY (family by `GetIPFamily`: a v4-mapped address is v4, sent as 4 bytes), table (≥ 256 as RTA_TABLE), RTA_PRIORITY, RTA_FLOW, tos / protocol / type when set, RTA_METRICS { RTAX_MTU } (replace only: a delete carries no metrics / next hops, decision in `route_request`), flags, scope, family, RTA_OIF; mixed families and a route with no Dst / Src / Gw are errors | nl route_linux.go:698-717, 727-995; iso:327-329 |
+//! | DK12 | `RouteListFiltered(family, {Table: main}, RT_FILTER_TABLE)` and `core.ListInterfaceRoutes`: RTM_GETROUTE dump (rtmsg family, table main / RTA_OIF), RTM_F_CLONED skipped, filtered by table / link index, route fields as `deserializeRoute`, a parse error fails the dump; ENOENT / ENODEV and a family other than the asked one drop out of the interface list, which is read on a strict-checking socket (`SetStrictCheck(true)`) | nl route_linux.go:1049-1160, handle_linux.go:110-123; core:393-425 |
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use core_ebpf_probe::default_iface::{execute, parse_route_attr, GoBytes, Malformed};
+use core_ebpf_probe::default_iface::{execute, execute_strict, parse_route_attr, GoBytes, Malformed};
 use core_ebpf_probe::netlink::NlError;
 
 use crate::delivery::{
@@ -26,6 +26,9 @@ use crate::delivery::{
     PairKind, PairRequest, RouteExtra,
 };
 use crate::error::KernelError;
+
+#[path = "netlink_dump.rs"]
+pub mod netlink_dump;
 
 const NLM_F_REQUEST: u16 = libc::NLM_F_REQUEST as u16;
 const NLM_F_ACK: u16 = libc::NLM_F_ACK as u16;
@@ -225,11 +228,20 @@ pub fn addr_request(index: i32, address: LinkAddress, add: bool) -> NlRequest {
     NlRequest { msg_type: if add { RTM_NEWADDR } else { RTM_DELADDR }, flags: NLM_F_REQUEST | flags, body }
 }
 
-fn addr_dump_request(index: i32, family: Family) -> NlRequest {
+/// DK8: `AddrList`'s dump request: `nl.NewIfAddrmsg(family)` only, the index left 0 (nl
+/// addr_linux.go:187-190); the link is picked out of the replies.
+pub fn addr_list_request(family: Family) -> NlRequest {
     let mut body = vec![0u8; IFADDRMSG_LEN];
     body[0] = af(family);
-    body[4..8].copy_from_slice(&(index as u32).to_ne_bytes());
     NlRequest { msg_type: RTM_GETADDR, flags: NLM_F_REQUEST | NLM_F_DUMP, body }
+}
+
+/// DK9: `dumpAddresses`' ifaddrmsg: family and index (core:301-303).
+pub fn interface_addresses_header(index: i32, family: Family) -> [u8; IFADDRMSG_LEN] {
+    let mut header = [0u8; IFADDRMSG_LEN];
+    header[0] = af(family);
+    header[4..8].copy_from_slice(&(index as u32).to_ne_bytes());
+    header
 }
 
 /// DK8: `AddrList(link, family)` over the dump's payloads.
@@ -268,29 +280,31 @@ pub fn parse_addr_list(payloads: &[Vec<u8>], index: i32, family: Family) -> Resu
 
 /// DK9: `core.InterfaceAddresses(family, index)` over the dump's payloads.
 pub fn parse_interface_addresses(payloads: &[Vec<u8>], index: i32, family: Family) -> Vec<LinkAddress> {
-    let mut out = Vec::new();
-    for m in payloads {
-        if m.len() < IFADDRMSG_LEN || m[0] != af(family) {
-            continue;
-        }
-        let link_index = u32::from_ne_bytes(m[4..8].try_into().unwrap()) as i32;
-        if index != 0 && link_index != index {
-            continue;
-        }
-        let (mut address, mut local, mut flags) = (None, None, m[2] as u32);
-        each_netlink_attribute(&m[IFADDRMSG_LEN..], |t, v| match t {
-            IFA_ADDRESS => address = ip_from(v),
-            IFA_LOCAL => local = ip_from(v),
-            IFA_FLAGS => flags = v.get(..4).map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap())),
-            _ => {}
-        });
-        let address = address.or(local);
-        let local = local.or(address);
-        if let (Some(_), Some(local)) = (address, local) {
-            out.push(LinkAddress { addr: local, bits: m[1], nodad: flags & IFA_F_NODAD != 0 });
-        }
+    payloads.iter().filter_map(|m| interface_address(m, index, family)).collect()
+}
+
+/// DK9: one payload of `dumpAddresses` (core:304-338).
+pub fn interface_address(m: &[u8], index: i32, family: Family) -> Option<LinkAddress> {
+    if m.len() < IFADDRMSG_LEN || m[0] != af(family) {
+        return None;
     }
-    out
+    let link_index = u32::from_ne_bytes(m[4..8].try_into().unwrap()) as i32;
+    if index != 0 && link_index != index {
+        return None;
+    }
+    let (mut address, mut local, mut flags) = (None, None, m[2] as u32);
+    each_netlink_attribute(&m[IFADDRMSG_LEN..], |t, v| match t {
+        IFA_ADDRESS => address = ip_from(v),
+        IFA_LOCAL => local = ip_from(v),
+        IFA_FLAGS => flags = v.get(..4).map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap())),
+        _ => {}
+    });
+    let address = address.or(local);
+    let local = local.or(address);
+    match (address, local) {
+        (Some(_), Some(local)) => Some(LinkAddress { addr: local, bits: m[1], nodad: flags & IFA_F_NODAD != 0 }),
+        _ => None,
+    }
 }
 
 /// core netlink_dump.go:167-176 `eachNetlinkAttribute`: the type without its NLA_F_* bits.
@@ -327,8 +341,21 @@ fn neigh_dump_request(index: i32, family: Family) -> NlRequest {
     NlRequest { msg_type: RTM_GETNEIGH, flags: NLM_F_REQUEST | NLM_F_DUMP, body }
 }
 
-/// DK10: `NeighList(index, family)` over the dump's payloads.
+/// DK10: `NeighList(index, family)` over the dump's payloads, every link lookup failing (a 16-byte
+/// NDA_LLADDR is then a hardware address).
 pub fn parse_neigh_list(payloads: &[Vec<u8>], index: i32, family: Family) -> Vec<Neighbor> {
+    parse_neigh_list_with(payloads, index, family, |_| None)
+}
+
+/// DK10: `NeighList(index, family)` with `LinkByIndex(index).Attrs().EncapType` given (`None` when
+/// the lookup fails): a 16-byte NDA_LLADDR is the neighbour's IP on a `tunnel6` link, else its
+/// hardware address (nl neigh_linux.go:307-322).
+pub fn parse_neigh_list_with(
+    payloads: &[Vec<u8>],
+    index: i32,
+    family: Family,
+    mut encap_type: impl FnMut(i32) -> Option<String>,
+) -> Vec<Neighbor> {
     let mut out = Vec::new();
     for m in payloads {
         if m.len() < NDMSG_LEN {
@@ -346,9 +373,12 @@ pub fn parse_neigh_list(payloads: &[Vec<u8>], index: i32, family: Family) -> Vec
         for (t, v) in &attrs {
             match *t {
                 NDA_DST => ip = ip_from(v.bytes()),
-                // a 4-byte link-layer address is LLIPAddr; 16 bytes is a tunnel6 IP only on
-                // ip6tnl links, which a delivery peer never is
-                NDA_LLADDR if v.len() != 4 => hardware_addr = v.bytes().to_vec(),
+                // a 4-byte link-layer address is LLIPAddr (no hardware address)
+                NDA_LLADDR if v.len() == 4 => {}
+                NDA_LLADDR if v.len() == 16 && encap_type(link_index).as_deref() == Some("tunnel6") => {
+                    ip = ip_from(v.bytes())
+                }
+                NDA_LLADDR => hardware_addr = v.bytes().to_vec(),
                 _ => {}
             }
         }
@@ -426,7 +456,14 @@ pub fn route_request(route: &DeliveryRoute, replace: bool) -> Result<NlRequest, 
     if route_type > 0 {
         msg[7] = route_type;
     }
-    if route.mtu > 0 {
+    // Decision (DK11 RouteDel): a delete carries no RTA_METRICS (and, as before, no
+    // RTA_MULTIPATH). Go resends every metric and next hop `deserializeRoute` read back
+    // (route_linux.go:795-950); only RTAX_MTU is kept here, and a partial set would make the
+    // delete depend on what happened to be kept. The kernel's delete match compares only the
+    // metrics a request carries (IPv4 fib_table_delete -> fib_metrics_match; IPv6 ip6_route_del
+    // none), so a request without them matches the listed route as Go's full set does. NetProxy
+    // @dfa0788 deletes no routes itself (its worker only watches them), so it gives no other rule.
+    if replace && route.mtu > 0 {
         let mut metrics = Attr::leaf(RTA_METRICS, Vec::new());
         metrics.children.push(Attr::leaf(RTAX_MTU, (route.mtu as u32).to_ne_bytes()));
         attrs.push(metrics);
@@ -548,13 +585,26 @@ fn not_found(e: &KernelError) -> bool {
 
 /// DK8 in the calling thread's namespace.
 pub fn addr_list(index: i32, family: Family) -> Result<Vec<LinkAddress>, KernelError> {
-    parse_addr_list(&send(&addr_dump_request(index, family), RTM_NEWADDR)?, index, family)
+    parse_addr_list(&send(&addr_list_request(family), RTM_NEWADDR)?, index, family)
 }
 
-/// DK9 in the calling thread's namespace.
+/// DK9 in the calling thread's namespace, over core's `netlinkDump` (strict check, retried while
+/// NLM_F_DUMP_INTR, core:77-87): an interrupted attempt's addresses are dropped (`begin`).
 pub fn interface_addresses(index: i32, family: Family) -> Result<Vec<LinkAddress>, KernelError> {
-    match send(&addr_dump_request(index, family), RTM_NEWADDR) {
-        Ok(p) => Ok(parse_interface_addresses(&p, index, family)),
+    let header = interface_addresses_header(index, family);
+    let collected = std::cell::RefCell::new(Vec::new());
+    let r = netlink_dump::netlink_dump(
+        RTM_GETADDR,
+        &header,
+        &[],
+        || collected.borrow_mut().clear(),
+        |m| {
+            collected.borrow_mut().extend(interface_address(m, index, family));
+            true
+        },
+    );
+    match r {
+        Ok(()) => Ok(collected.into_inner()),
         Err(e) if index != 0 && e.errno == Some(libc::ENODEV) => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -567,7 +617,8 @@ pub fn addr_change(index: i32, address: LinkAddress, add: bool) -> Result<(), Ke
 
 /// DK10 in the calling thread's namespace.
 pub fn neigh_list(index: i32, family: Family) -> Result<Vec<Neighbor>, KernelError> {
-    Ok(parse_neigh_list(&send(&neigh_dump_request(index, family), RTM_NEWNEIGH)?, index, family))
+    let payloads = send(&neigh_dump_request(index, family), RTM_NEWNEIGH)?;
+    Ok(parse_neigh_list_with(&payloads, index, family, |link| core_ebpf_probe::tc::link_encap_type_by_index(link).ok()))
 }
 
 /// DK10 in the calling thread's namespace.
@@ -587,9 +638,15 @@ pub fn route_list_main(family: Family) -> Result<Vec<DeliveryRoute>, KernelError
     parse_route_list(&send(&route_dump_request(family, main, 0), 0)?, family, main, 0)
 }
 
-/// DK12: `core.ListInterfaceRoutes(family, index)` in the calling thread's namespace.
+/// DK12: `core.ListInterfaceRoutes(family, index)` in the calling thread's namespace, on a
+/// strict-checking handle (core:401-412 `SetStrictCheck(true)`): the kernel picks the interface's
+/// routes, the same filter still runs here for a kernel without strict checking.
 pub fn interface_routes(index: i32, family: Family) -> Result<Vec<DeliveryRoute>, KernelError> {
-    let payloads = match send(&route_dump_request(family, 0, index), 0) {
+    let request = route_dump_request(family, 0, index);
+    let sent = execute_strict(request.msg_type, request.flags, &request.body, &[], 0)
+        .map(|m| m.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .map_err(nl_err);
+    let payloads = match sent {
         Err(e) if not_found(&e) => return Ok(Vec::new()),
         r => r?,
     };

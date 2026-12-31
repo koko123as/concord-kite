@@ -144,6 +144,11 @@ mod tests {
     //! | M4b | usage stored and peak raised only when known; an unknown pass keeps the last usage | tc_maintenance.go:194-210 | `usage_only_when_known` |
     //! | M4c | partial: not complete or failed adds one and stamps the start of the run; a clean complete pass clears the stamp but not the count | tc_maintenance.go:217-227 | `partial_runs` |
     //! | M4d | failure / failure map replace; pressure is the janitor's flag | tc_maintenance.go:196, 217, 163 | `strings_and_pressure` |
+    //! | M4e | a pass whose return scan failed keeps the assignment map's usage valid and reports the return usage as not current | maintenance_test.go:93-99; tc_maintenance.go:194-195 | `tc_sweep_reports_independent_map_validity` |
+    //! | M4f | per-map snapshots stay apart: the assignment entries follow the new pass, the return entries keep the last known value | maintenance_test.go:100-102; tc_maintenance.go:197-210 | `tc_sweep_reports_independent_map_validity` |
+    //! | M4g | the failing map's name is reported | maintenance_test.go:103-105; tc_maintenance.go:196 | `tc_sweep_reports_independent_map_validity` |
+    //! | M4h | a failed scan leaves the last known return peak alone | maintenance_test.go:106-108; tc_maintenance.go:204-210 | `tc_sweep_reports_independent_map_validity` |
+    //! | M4i | a later pass with lower occupancy keeps both lifetime sampled peaks | maintenance_test.go:109-115; tc_maintenance.go:199-201, 206-208 | `tc_sweep_reports_independent_map_validity` |
     use super::*;
     use core_ebpf_config::maintenance::MapUsage;
     use std::time::Duration;
@@ -222,5 +227,63 @@ mod tests {
         d.set_pressure(false);
         let (a, _) = snapshot(&d);
         assert_eq!((a.failure.as_str(), a.failure_map.as_str(), a.pressure), ("", "", false));
+    }
+
+    /// sing-box e04d310 `protocol/ebpf/maintenance_test.go:87-116` `TestTCSweepReportsIndependentMapValidity`
+    /// (M4e–M4i): the same three passes and the same six checks, read through `fill` as
+    /// `diagnostics_snapshot.go` reads the atomics.
+    #[test]
+    fn tc_sweep_reports_independent_map_validity() {
+        let d = TcSweepDiagnostics::new();
+        // maintenance_test.go:89-92
+        d.record(
+            &TcFlowSweep {
+                usage: MapUsage { entries: 7, capacity: 64 },
+                usage_known: true,
+                return_usage: MapUsage { entries: 40, capacity: 64 },
+                return_usage_known: true,
+                complete: true,
+                ..Default::default()
+            },
+            t(1),
+        );
+        // maintenance_test.go:93-96
+        d.record(
+            &TcFlowSweep {
+                usage: MapUsage { entries: 8, capacity: 64 },
+                usage_known: true,
+                failure_map: "sb_tc_return",
+                failure: "scan",
+                ..Default::default()
+            },
+            t(2),
+        );
+        let (a, r) = snapshot(&d);
+        // :97-99
+        assert!(
+            a.usage_known && !r.usage_known,
+            "return failure erased assignment validity or reported stale return usage as current"
+        );
+        // :100-102
+        assert!(a.entries == 8 && r.entries == 40, "per-map snapshots were mixed");
+        // :103-105
+        assert_eq!(a.failure_map, "sb_tc_return", "failure map");
+        // :106-108
+        assert!(a.sampled_peak == 8 && r.sampled_peak == 40, "failed scan changed the last known peak");
+        // :109-112
+        d.record(
+            &TcFlowSweep {
+                usage: MapUsage { entries: 1, capacity: 64 },
+                usage_known: true,
+                return_usage: MapUsage { entries: 2, capacity: 64 },
+                return_usage_known: true,
+                complete: true,
+                ..Default::default()
+            },
+            t(3),
+        );
+        let (a, r) = snapshot(&d);
+        // :113-115
+        assert!(a.sampled_peak == 8 && r.sampled_peak == 40, "lower occupancy erased lifetime sampled peaks");
     }
 }

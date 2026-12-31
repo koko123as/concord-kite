@@ -9,6 +9,7 @@ use crate::delivery_backend_prod::tests::{prepared, Controls};
 use crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE;
 use crate::delivery_hooks::{HookLinkInfo, HookResource};
 use crate::error::KernelError;
+use crate::TcErrorKind;
 
 #[derive(Default)]
 struct State {
@@ -93,6 +94,14 @@ fn backend(obj: &Obj, storage: bool) -> TcBackend {
 }
 
 fn backend_over(objects: Box<dyn TcObjects>, storage: bool) -> TcBackend {
+    backend_with_host(objects, storage, crate::host_policy::tests::FakeHost::default())
+}
+
+fn backend_with_host(
+    objects: Box<dyn TcObjects>,
+    storage: bool,
+    host: crate::host_policy::tests::FakeHost,
+) -> TcBackend {
     let loaded = LoadedTc {
         objects,
         control_maps: Box::new(Controls::default()),
@@ -107,7 +116,7 @@ fn backend_over(objects: Box<dyn TcObjects>, storage: bool) -> TcBackend {
         udp_listener_map: true,
         self_map_external: false,
         self_storage_external: storage,
-        host_addresses: Box::new(crate::host_policy::tests::FakeHost::default()),
+        host_addresses: Box::new(host),
         listener_sockets: None,
     };
     TcBackend::assemble(&prepared(true, true), loaded, || Ok(())).unwrap()
@@ -125,6 +134,47 @@ fn nl1_private_lookup_checks_before_loading() {
     b.close().unwrap();
     assert_eq!(b.load_private_lookup(5, generation).err().unwrap().message, TcError::closed().message);
     assert!(o.log().is_empty());
+}
+
+/// NL1 (rebuild required): tc.go:1379-1381 `requireUsableLocked` (tc.go:640-642) answers before
+/// the stale check (:1382-1384) and before anything is loaded (backendHealth.requireUsable,
+/// map.go:430-435); the backend got there through invalidateLocked / health.invalidate
+/// (tc.go:675-683, map.go:437-440) after a failed host address rollback (tc.go:1198-1227). NL3
+/// `LoadNetkitDeliveryPrograms` refuses the same way (tc.go:1328-1330).
+#[test]
+fn nl1_private_lookup_refuses_a_rebuild_required_backend() {
+    let o = Obj::default();
+    let host = crate::host_policy::tests::FakeHost::default();
+    let b = backend_with_host(Box::new(o.clone()), false, host.clone());
+    let g = b.network_generation();
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    b.update_host_addresses(&[ip("10.0.0.1")]).unwrap();
+    {
+        let mut h = host.0.lock().unwrap();
+        // the IPv6 add fails, then putting 10.0.0.1 back fails too: the rollback failed
+        h.fail.push(("update", true, ip_bytes(ip("2001:db8::1")), libc::EPERM));
+        h.fail.push(("update", false, vec![10, 0, 0, 1], libc::EIO));
+    }
+    b.update_host_addresses(&[ip("10.0.0.2"), ip("2001:db8::1")]).unwrap_err();
+    assert!(b.requires_rebuild());
+    let rebuild = "TC backend requires rebuild after failed host address policy rollback";
+    for (ifindex, generation) in [(5, g), (0, g), (5, g.wrapping_add(1))] {
+        let e = b.load_private_lookup(ifindex, generation).err().unwrap();
+        assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::RebuildRequired, rebuild), "{ifindex}/{generation}");
+    }
+    let e = b.load_netkit_delivery_programs(false, false).err().unwrap();
+    assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::RebuildRequired, rebuild));
+    assert!(o.log().is_empty(), "nothing loaded for a rebuild-required backend");
+    // closing wins over the rebuild marker (`runtime == nil` first, tc.go:640-642)
+    b.close().unwrap();
+    assert_eq!(b.load_private_lookup(5, g).err().unwrap().message, TcError::closed().message);
+}
+
+fn ip_bytes(a: std::net::IpAddr) -> Vec<u8> {
+    match a {
+        std::net::IpAddr::V4(v) => v.octets().to_vec(),
+        std::net::IpAddr::V6(v) => v.octets().to_vec(),
+    }
 }
 
 /// NL2: tc.go:1385-1411

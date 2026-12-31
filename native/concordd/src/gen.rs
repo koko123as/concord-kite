@@ -853,14 +853,23 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     let sel = crate::apps::Sel::from_ini(ini);
     let list = if sel.proxy_mode { &sel.proxy } else { &sel.bypass };
     let mut uids: Vec<u32> = Vec::new();
+    let mut pkg_list_err = None;
     if local.enabled {
-        let (got, missing) = crate::apps::pkg_uids(lay, list);
-        if !missing.is_empty() {
-            warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
+        // NetProxy resolvePackageUIDs reads the package service only for a non-empty selection and
+        // fails the build when it cannot, before any missing-package pass (inbound/applications.go:
+        // 113-127,152-164,189-191, runtime.go:168-170): pkg_uids returns that read error (an open
+        // that succeeds and a read that fails, EISDIR / EIO, included), with no WARN line
+        match crate::apps::pkg_uids(lay, list) {
+            Ok((got, missing)) => {
+                if !missing.is_empty() {
+                    warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
+                }
+                uids = got.iter().filter_map(|u| u.parse().ok()).collect();
+                uids.sort_unstable();
+                uids.dedup();
+            }
+            Err(e) => pkg_list_err = Some(e),
         }
-        uids = got.iter().filter_map(|u| u.parse().ok()).collect();
-        uids.sort_unstable();
-        uids.dedup();
     }
     EbSpec {
         network: ws("EBPF_NETWORK"),
@@ -874,6 +883,7 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
         whitelist: sel.proxy_mode,
         app_list: !list.is_empty(),
         uids,
+        pkg_list_err,
         include_android_user: ws("EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
         root_policy: sv("ROOT_POLICY"),
         fake6: (fl("IPV6_FAKE")).then(|| crate::settings::fake6_configured(ini)),
@@ -896,9 +906,38 @@ fn hex_or_dec(s: &str) -> Option<u32> {
 /// `profile_mode`: the profile's own mode; with the panel's saved mode and the Wi-Fi policy it gives
 /// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
 fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
+    eb_check_settings(ini)?;
     let mut s = eb_spec(lay, ini);
     s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
     ebpf_listener(&s)
+}
+
+/// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
+/// src/netproxyd/internal/inbound/runtime.go:150-154), on the settings as gen.rs reads them:
+/// validateOuter's root_policy (config.go:156-158) and app mode (:178-180, kite's APP_MODE values
+/// and text), then validateSection -> EBPFOptions -> validateEBPF (config.go:273, :225; settings.rs
+/// validate_ebpf). The Root user / per-app checks of validateSection (config.go:278-285) follow in
+/// ebpf_listener, so a settings error is reported before them, as in NetProxy. A settings.ini edited
+/// by hand is caught here; the panel API runs the same checks before it writes.
+///
+/// §109 package names. Decision: after APP_MODE, PROXY_PACKAGES then BYPASS_PACKAGES are checked
+/// entry by entry, both lists whatever the mode, and a bad entry fails generation with the panel
+/// API's text. Reference: NetProxy validateOuter's app-list loop (config.go:181-187: ProxyApps,
+/// then BypassApps, each `ParsePackageRef`, applications.go:20-51 `validPackageName`). Reason:
+/// NetProxy refuses such a config instead of building with it, while gen used to hand the entry to
+/// pkg_uids, which only warned "未安装的应用已忽略" and dropped it (a typo silently changed who is
+/// proxied). The entry rule stays kite's apps::Entry (bare package allowed, user <= MAX_USER), the
+/// one the panel API already enforces (settings.rs Kind::Packages), so a value the panel accepts
+/// always generates.
+fn eb_check_settings(ini: &Ini) -> R<()> {
+    let def = crate::settings::Def::get();
+    let value = |k: &str| setting(ini, k, &crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default());
+    for k in ["ROOT_POLICY", "APP_MODE", "PROXY_PACKAGES", "BYPASS_PACKAGES"] {
+        if let Some(key) = def.key(k) {
+            def.validate(key, &value(k))?;
+        }
+    }
+    crate::settings::validate_ebpf(&|k: &str| Some(setting(ini, k, "")))
 }
 
 /// `concordd gen OUT`
@@ -989,6 +1028,9 @@ pub struct EbSpec {
     pub app_list: bool,
     /// BYPASS_PACKAGES / PROXY_PACKAGES resolved to uids at start / reload (apps.rs::pkg_uids)
     pub uids: Vec<u32>,
+    /// the per-app selection is not empty but packages.list could not be read: generation fails
+    /// after the Root / per-app checks (NetProxy validateSection before resolveApplications)
+    pub pkg_list_err: Option<String>,
     pub include_android_user: Vec<u32>,
     /// ROOT_POLICY: default / include / exclude
     pub root_policy: String,
@@ -1079,6 +1121,10 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
+/// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
+const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
+
 /// `listeners[]` entry `type: ebpf`, `name: kite-ebpf` (docs/ebpf-config.md §12; NetProxy
 /// internal/inbound/runtime.go::BuildWithResolver, filters.go::applyRootPolicy, config.go::validateRootUsers)
 pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
@@ -1103,10 +1149,11 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
         let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
         marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
         local.insert("bypass-mark", Value::Arr(marks));
-        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:299-305)
-        // before validateAppFilters (filters.go:12-17), so with both wrong the Root one is reported
+        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
+        // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
+        // one is reported
         if s.root_policy == "include" && !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
-            return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
+            return Err(ROOT_USER_CONFLICT.into());
         }
         // NetProxy validateAppFilters (filters.go:12-17, its text): per-app selection on =
         // APP_MODE=proxy, or bypass with a list
@@ -1148,6 +1195,11 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
                 }
             }
             _ => {}
+        }
+        // NetProxy BuildWithResolver: validateSection (Root users, per-app conflict) runs before
+        // resolveApplications, whose package service error fails the build (runtime.go:154,168-170)
+        if let Some(e) = &s.pkg_list_err {
+            return Err(e.clone());
         }
         if !s.include_android_user.is_empty() {
             local.insert("include-android-user", uid_list(&s.include_android_user));
@@ -1295,6 +1347,138 @@ mod tests {
         assert!(v.contains(r#""exclude-uid-range":["0:4294967294"]"#) && !v.contains("include-uid"), "{v}");
     }
 
+    /// N1-d / N1-d2: a per-app selection whose packages.list cannot be read (missing, or a directory:
+    /// open succeeds, read fails) fails generation, after the Root / per-app checks (NetProxy
+    /// inbound/applications.go:113-127,152-164,189-191 parsePackageUIDCommandResult;
+    /// runtime.go:154,168-170 validateSection before resolveApplications)
+    #[test]
+    fn gen_unreadable_package_list_fails_like_netproxy() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-pkgerr-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let gone = d.join("no-packages.list");
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { gone.clone() } else { PathBuf::from(v) });
+        // a selection, local on: the error is kept (applications.go:152-159)
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        let e = s.pkg_list_err.clone().expect("unreadable packages.list is an error");
+        assert!(e.starts_with("读取 Android 应用 UID 失败: ") && e.contains("no-packages.list"), "{e}");
+        assert_eq!(ebpf_listener(&s).unwrap_err(), e);
+        // proxy mode too (whitelist would otherwise take nothing and hide the failure)
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=proxy\nPROXY_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_some());
+        // no selection: NetProxy resolveApplications skips the package service (runtime.go:240)
+        assert!(eb_spec(&lay, &Ini::parse("APP_MODE=proxy\n")).pkg_list_err.is_none());
+        assert!(eb_spec(&lay, &Ini::parse("APP_MODE=bypass\n")).pkg_list_err.is_none());
+        // only shared: no lookup (runtime.go:166-167)
+        let s = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\nBYPASS_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_none());
+        // N1-d2: packages.list is a directory: open succeeds, read fails (EISDIR) -> still an error
+        fs::create_dir_all(&gone).unwrap();
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        let e = s.pkg_list_err.clone().expect("a packages.list directory is an error");
+        assert!(e.starts_with("读取 Android 应用 UID 失败: ") && e.contains("no-packages.list"), "{e}");
+        assert!(s.uids.is_empty());
+        assert_eq!(ebpf_listener(&s).unwrap_err(), e);
+        fs::remove_dir_all(&gone).unwrap();
+        // a readable list: no error
+        fs::write(&gone, "com.a 10123 0 /data/user/0/com.a default 3003\n").unwrap();
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_none() && ebpf_listener(&s).is_ok(), "{s:?}");
+        let _ = fs::remove_dir_all(&d);
+        // the Root user check comes first (config.go:279-281 inside validateSection)
+        let mut s = spec();
+        s.pkg_list_err = Some("pkg".into());
+        s.root_policy = "include".into();
+        s.include_android_user = vec![10];
+        assert!(ebpf_listener(&s).unwrap_err().contains("Android 用户 0"));
+        // so does the per-app conflict (config.go:283-284)
+        let mut s = spec();
+        s.pkg_list_err = Some("pkg".into());
+        s.app_list = true;
+        s.include_android_user = vec![0];
+        assert_ne!(ebpf_listener(&s).unwrap_err(), "pkg");
+    }
+
+    /// gen runs NetProxy BuildWithResolver's settings checks (runtime.go:150-154): validateOuter
+    /// root_policy (config.go:156-158), then validateEBPF (config.go:273 -> :225, ebpf.go:13-71),
+    /// before the Root user / per-app checks (config.go:278-285) and the package lookup
+    #[test]
+    fn gen_checks_settings_like_netproxy_build() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok(""), Ok(()), "the shipped defaults");
+        // config.go:156-158
+        assert_eq!(ok("ROOT_POLICY=all\n").unwrap_err(), "Root 进程策略只能是 default、include 或 exclude");
+        // kite APP_MODE (config.go:178-180 with kite's values)
+        assert_eq!(ok("APP_MODE=whitelist\n").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
+        // validateOuter before validateSection
+        assert_eq!(
+            ok("ROOT_POLICY=all\nEBPF_LOCAL_ENABLED=0\n").unwrap_err(),
+            "Root 进程策略只能是 default、include 或 exclude"
+        );
+        // ebpf.go:14-17, :47-49 (were only checked by the panel API)
+        assert_eq!(ok("EBPF_LOCAL_ENABLED=0\n").unwrap_err(), "本机或共享网络至少需要启用一条 eBPF 数据路径");
+        assert_eq!(
+            ok("EBPF_SHARED_ENABLED=1\nEBPF_SHARED_INTERFACE=\" \"\n").unwrap_err(),
+            "启用共享网络时至少需要一个下游接口"
+        );
+        // ebpf.go:18-20: EBPF_UDP_TIMEOUT is not editable, only a hand edit sets it
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=2\n").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=0\n"), Ok(()));
+        // ebpf.go:25-28, :61-68
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=tc\n").unwrap_err(), "本机数据平面只能是 socket_assign 或 cgroup");
+        assert_eq!(ok("EBPF_SHARED_EXCLUDE_MAC_ADDRESS=aa\n").unwrap_err(), "MAC 筛选必须是 EUI-48 地址");
+        // empty = settings.def's default, as eb_spec reads it
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=\"\"\nROOT_POLICY=\n"), Ok(()));
+        // the generation stops there: before the Root user check (config.go:279-281) and the
+        // package lookup (runtime.go:168-170)
+        let d = std::env::temp_dir().join(format!("concordd-gen-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let gone = d.join("no-packages.list");
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { gone.clone() } else { PathBuf::from(v) });
+        let ini = Ini::parse(
+            "EBPF_UDP_TIMEOUT=2\nROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\nBYPASS_PACKAGES=com.a\n",
+        );
+        assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
+        assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// §109: NetProxy validateOuter checks ProxyApps then BypassApps with ParsePackageRef
+    /// (config.go:181-187, applications.go:20-51), after the app mode (:178-180) and before
+    /// validateSection's eBPF checks (:273); gen refuses a bad entry instead of ignoring it
+    #[test]
+    fn gen_checks_package_names_like_netproxy_validate_outer() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok("BYPASS_PACKAGES=\"com.a 0:com.b 10:com.b_c.D9\"\nPROXY_PACKAGES=\n"), Ok(()));
+        let bad = "BYPASS_PACKAGES 每项要是 包名 或 用户ID:包名";
+        for v in ["x:com.a", ":com.a", "10:", "21474:com.a", "com.a 0:"] {
+            assert_eq!(ok(&format!("BYPASS_PACKAGES=\"{v}\"\n")).unwrap_err(), bad, "{v}");
+        }
+        assert_eq!(ok("BYPASS_PACKAGES=com-a\n").unwrap_err(), "BYPASS_PACKAGES 含不允许的字符");
+        // both lists, whatever APP_MODE selects (config.go:181 ranges over both)
+        assert_eq!(
+            ok("APP_MODE=bypass\nPROXY_PACKAGES=x:com.a\n").unwrap_err(),
+            "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名"
+        );
+        // ProxyApps before BypassApps
+        assert_eq!(
+            ok("PROXY_PACKAGES=x:a\nBYPASS_PACKAGES=y:b\n").unwrap_err(),
+            "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名"
+        );
+        // after the app mode, before validateEBPF
+        assert_eq!(ok("APP_MODE=whitelist\nBYPASS_PACKAGES=x:a\n").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
+        assert_eq!(ok("BYPASS_PACKAGES=x:a\nEBPF_UDP_TIMEOUT=2\n").unwrap_err(), bad);
+        // the generation stops there, before the package lookup that used to drop the entry
+        let d = std::env::temp_dir().join(format!("concordd-gen-pkgcheck-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let pl = d.join("packages.list");
+        fs::write(&pl, "com.a 10123 0 /data/user/0/com.a default:targetSdkVersion=34 3003 0 1\n").unwrap();
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { pl.clone() } else { PathBuf::from(v) });
+        let ini = Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=\"com.a x:com.b\"\n");
+        assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), bad);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn gen_root_policy() {
         // include + empty whitelist: only Root
@@ -1331,7 +1515,8 @@ mod tests {
         // both wrong: the Root check first (NetProxy inbound/config.go:278-285)
         s.root_policy = "include".into();
         s.include_android_user = vec![10];
-        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在 include-android-user 中包含 Android 用户 0");
+        // NetProxy's text word for word (inbound/config.go:303)
+        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0");
         // whitelist (APP_MODE=proxy) counts as per-app selection too
         let mut s = spec();
         s.whitelist = true;

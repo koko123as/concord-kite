@@ -265,19 +265,25 @@ impl TcLinkOps for NetlinkTcOps {
     }
 
     fn detach_filter(&mut self, f: &AttachedFilter) -> Result<(), TcError> {
-        match Self::delete(f.ifindex, f.parent, u32::from(f.handle), f.priority) {
-            Ok(()) => Ok(()),
-            Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENODEV, libc::ESRCH]) => Ok(()),
-            Err(e) if errno_is(&e, &[libc::EINVAL]) => {
-                // EINVAL instead of ENOENT when the clsact qdisc is already gone (netd flushes it on
-                // interface refreshes): done once a fresh listing confirms the filter is absent.
-                match Self::list(f.ifindex, f.parent) {
-                    Ok(list) if list.iter().any(|l| filter_matches(l, &f.name, f.handle, f.priority)) => Err(nl(e)),
-                    _ => Ok(()),
-                }
+        detach_filter_errno(f).map_err(nl)
+    }
+}
+
+/// tc_netlink.go:252-275 `detachTCFilter` with the netlink error as it is: its errno survives,
+/// as `errors.Is` sees `netlink.FilterDel`'s `syscall.Errno` through the returned error.
+pub fn detach_filter_errno(f: &AttachedFilter) -> Result<(), NlError> {
+    match NetlinkTcOps::delete(f.ifindex, f.parent, u32::from(f.handle), f.priority) {
+        Ok(()) => Ok(()),
+        Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENODEV, libc::ESRCH]) => Ok(()),
+        Err(e) if errno_is(&e, &[libc::EINVAL]) => {
+            // EINVAL instead of ENOENT when the clsact qdisc is already gone (netd flushes it on
+            // interface refreshes): done once a fresh listing confirms the filter is absent.
+            match NetlinkTcOps::list(f.ifindex, f.parent) {
+                Ok(list) if list.iter().any(|l| filter_matches(l, &f.name, f.handle, f.priority)) => Err(e),
+                _ => Ok(()),
             }
-            Err(e) => Err(nl(e)),
         }
+        Err(e) => Err(e),
     }
 }
 

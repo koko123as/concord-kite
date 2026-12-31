@@ -21,6 +21,7 @@
 //! | HA5 | `TCBackend.UpdateHostAddresses`: more than 4096 addresses of a family is `TC eBPF host address policy exceeds map capacity` before anything else; a closed / rebuild-required backend refuses; the maps are replaced from the recorded lists; a failed replace is returned as it is, a failed rollback invalidates the backend (`host address policy`) | tc.go:1198-1227 |
 //! | HA6 | after the maps, the lists are recorded and the control flags HOST_IPV4 (1<<16) / HOST_IPV6 (1<<17) set exactly for a non-empty family, then the control published | tc.go:1228-1244 |
 //! | HA7 | a failed control publish puts the maps back to the previous lists and returns the publish error with the lists and flags as before; when that restore fails, the backend is invalidated with the publish error and the restore error joined | tc.go:1245-1266 |
+//! | HA8 | `Close` drops the recorded lists (with the rest of the runtime state, after the object close) | tc.go:1479-1480 |
 //!
 //! Divergences (推断):
 //! - HA2/HA3: Go calls `E.Cause(rollbackErr, …)` also when every rollback step succeeded (or there

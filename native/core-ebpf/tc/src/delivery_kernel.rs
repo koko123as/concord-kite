@@ -207,23 +207,64 @@ pub fn process_id() -> u32 {
 /// DK4: `rand.Read` of 6 bytes (getrandom, retried on EINTR / short reads).
 pub fn random_bytes() -> Result<[u8; 6], KernelError> {
     let mut out = [0u8; 6];
-    let mut filled = 0;
-    while filled < out.len() {
-        let n = unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), out.len() - filled, 0) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
+    random_bytes_with(
+        &mut out,
+        |b| {
+            // SAFETY: b is a writable buffer of the length passed.
+            let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            } else {
+                Ok(n as usize)
             }
-            return Err(io_err(e));
-        }
-        filled += n as usize;
-    }
+        },
+        urandom_read,
+    )?;
     Ok(out)
 }
 
-fn io_err(e: std::io::Error) -> KernelError {
-    KernelError { errno: e.raw_os_error(), message: e.to_string() }
+/// The message Go's `crypto/rand.Read` dies with (crypto/internal/sysrand/rand.go:41-49, Go 1.24+).
+pub const RAND_READ_FAILED: &str = "crypto/rand: failed to read random data (see https://go.dev/issue/66821): ";
+
+/// DK4: Go's `sysrand.read` on Linux (rand_getrandom.go:41-63): getrandom until full, EINTR
+/// retried, ENOSYS falls back to /dev/urandom (rand.go:59-77); any other error is the one
+/// `crypto/rand.Read` reports. Decision (as Q-J): Go is fatal there (`fatal(...)`), the core keeps
+/// running and the caller gets the error with Go's fatal text.
+pub fn random_bytes_with(
+    b: &mut [u8],
+    mut getrandom: impl FnMut(&mut [u8]) -> Result<usize, i32>,
+    urandom: impl FnOnce(&mut [u8]) -> Result<(), KernelError>,
+) -> Result<(), KernelError> {
+    let fail = |e: KernelError| KernelError { errno: e.errno, message: format!("{RAND_READ_FAILED}{}", e.message) };
+    let mut filled = 0;
+    while filled < b.len() {
+        match getrandom(&mut b[filled..]) {
+            Ok(n) => filled += n,
+            Err(libc::ENOSYS) => return urandom(&mut b[filled..]).map_err(fail),
+            Err(libc::EINTR) => continue,
+            Err(e) => return Err(fail(KernelError::errno(e))),
+        }
+    }
+    Ok(())
+}
+
+/// rand.go:59-77 `urandomRead`: `os.Open("/dev/urandom")` then `Read` until full (errors are
+/// `*fs.PathError`; end of file is `EOF`).
+fn urandom_read(b: &mut [u8]) -> Result<(), KernelError> {
+    use std::io::Read;
+    const PATH: &str = "/dev/urandom";
+    let mut f = std::fs::File::open(PATH).map_err(|e| path_err("open", PATH, e))?;
+    let mut filled = 0;
+    while filled < b.len() {
+        match f.read(&mut b[filled..]) {
+            Ok(0) => return Err(KernelError::other("EOF")),
+            Ok(n) => filled += n,
+            // os.File.Read retries EINTR itself (internal/poll ignoringEINTRIO)
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(path_err("read", PATH, e)),
+        }
+    }
+    Ok(())
 }
 
 /// Go `*fs.PathError`: "<op> <path>: <Errno.Error()>" (io/fs/fs.go PathError.Error).

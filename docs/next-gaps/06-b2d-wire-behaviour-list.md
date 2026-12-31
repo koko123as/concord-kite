@@ -26,7 +26,7 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 | L8 | registerListenerSocket：只有 `selfBypass.NeedsUserspaceRegistration()` 才注册；先 TCP 后 UDP；出错时把已注册的倒序注销，错误合并 | inbound_connection.go:250-295 | done（core-ebpf-tc 单测；ext 接线） |
 | L9 | `closeWithCleanup`：四个槽全清、port=0，逐个关闭，错误合并 | listener.go:190-215 | done（core-ebpf-tc 单测；ext 接线） |
 | L10 | `registerTCListeners`：tcp4、tcp6 依次 `RegisterTCPListener(ipv6, fd)`，然后 udp4、udp6 `RegisterUDPListener(ipv6, fd)`；空槽跳过；第一个错误原样返回 | listener.go:267-323 | done（core-ebpf-tc 单测；ext 接线） |
-| L11 | 监听的 accept / 收包循环（`tcListenerHandler`、`tc_connection.go`）| tc_listener.go、tc_connection.go | gap（b.4 `ext/src/tc_conn.rs`，本轮不做；生产 PrepareTC 在 TC 对象未嵌入前必然失败，所以不会出现「有监听无人接」的状态，见 N3） |
+| L11 | 监听的 accept / 收包循环（`tcListenerHandler`、`tc_connection.go`）| tc_listener.go、tc_connection.go；common/listener/listener_tcp.go:103-143、listener.go:104-111/146-168 | 部分（wip/feat/b1b-l11）：TCP accept 循环 L11a–L11k 在 `tc/src/tc_listeners.rs`（`accept_loop`、`TcpAcceptor`、`spawn_accept_loop`、`ProdListener::acceptor`、`tc_listener_new_connection`），每条一单测；未做：ext 侧启动循环并接 `newTCConnection`（b.4 `ext/src/tc_conn.rs`）、UDP 收包循环（loopUDPIn / NewOOBPacketBatch）。生产 PrepareTC 在 TC 对象未嵌入前必然失败，见 N3 |
 
 ## StartTcDataPlane（D2–D6 细化）
 

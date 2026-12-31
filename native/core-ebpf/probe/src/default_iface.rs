@@ -117,7 +117,7 @@ pub enum Malformed {
 }
 
 impl Malformed {
-    fn into_nl(self) -> NlError {
+    pub(crate) fn into_nl(self) -> NlError {
         match self {
             Malformed::Einval => NlError { errno: Some(libc::EINVAL), message: "invalid argument".into() },
             Malformed::Text(message) => NlError { errno: None, message },
@@ -854,15 +854,43 @@ pub fn execute(
     attrs: &[(u16, &[u8])],
     res_type: u16,
 ) -> Result<Vec<crate::netlink::NlMessage>, NlError> {
+    execute_on(false, msg_type, flags, fixed, attrs, res_type)
+}
+
+/// [`execute`] on the socket of a handle with `SetStrictCheck(true)` (handle_linux.go:110-123):
+/// the kernel filters a dump by the request (core/netlink_dump.go:401-412 `listRoutesWithHandle`).
+pub fn execute_strict(
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+    res_type: u16,
+) -> Result<Vec<crate::netlink::NlMessage>, NlError> {
+    execute_on(true, msg_type, flags, fixed, attrs, res_type)
+}
+
+fn execute_on(
+    strict: bool,
+    msg_type: u16,
+    flags: u16,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+    res_type: u16,
+) -> Result<Vec<crate::netlink::NlMessage>, NlError> {
     let mut state = None;
-    request_dump_datagrams(msg_type, flags, fixed, attrs, |buf, from_pid, request| {
+    let take = |buf: &[u8], from_pid: u32, request: DumpRequest| {
         let s = state.get_or_insert_with(|| {
             DumpState::new(DumpCall::Collect(res_type), Some(request), |m: GoBytes<'_>| {
                 Ok(Some((m.header_type(), m.bytes().to_vec())))
             })
         });
         s.datagram(buf, from_pid)
-    })?;
+    };
+    if strict {
+        crate::netlink::request_dump_datagrams_strict(msg_type, flags, fixed, attrs, take)?;
+    } else {
+        request_dump_datagrams(msg_type, flags, fixed, attrs, take)?;
+    }
     match state {
         Some(s) => s.finish(),
         None => Ok(Vec::new()),
