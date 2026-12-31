@@ -51,14 +51,17 @@
 //!   `health_status` — `needs_reconcile` when a rebuild is required, else `waiting_for_interface`
 //!   with no attachment, else `attached`; all left empty without a TC data plane.
 //!
+//! - S15 the `tc.` selections, the TC health-check / reconcile times with the `degraded` /
+//!   `recovering` / `needs_reconcile` adjustments, the recovery block, the network generation and
+//!   the sweep counters (:127, :205-281): `crate::diagnostics_tc_extra` X1–X8, read from the
+//!   interface loop's history and generation and the janitor's counters.
+//!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
-//! — and leave the rest at its zero value until their owners exist): selections (the `tc.`
-//! entries of :127 included), self-bypass, cgroup/UDP state (the cgroup and shared rewrite start
-//! stages refuse in this build, so no running listener has them), the TC health-check and
-//! reconcile times with the `degraded` / `recovering` adjustments of `health_status`, the network
-//! generation and the sweep counters (:206-270), counters and their samples, recovery history
-//! (:71-121, :170-281, :323-447).
+//! — and leave the rest at its zero value until their owners exist): the other selections,
+//! self-bypass, cgroup/UDP state (the cgroup and shared rewrite start stages refuse in this build,
+//! so no running listener has them), the cgroup recovery-queue overflows (:252-256), counters
+//! other than the recovery ones and their samples, the last error (:71-121, :170-204, :323-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -125,6 +128,8 @@ pub struct RuntimeView {
     pub shared_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
     /// `tcDataPlane.TCDiagnostics()`; `None` without a TC data plane (S14).
     pub tc: Option<TcDiagnostics>,
+    /// The loop history, generation and sweep counters (diagnostics_tc_extra.rs X3–X7).
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
 }
 
 impl Default for RuntimeView {
@@ -137,6 +142,7 @@ impl Default for RuntimeView {
             local_bypass_rule_set: clean.clone(),
             shared_bypass_rule_set: clean,
             tc: None,
+            tc_extra: Default::default(),
         }
     }
 }
@@ -242,6 +248,8 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     if let Some(tc) = &view.tc {
         d.tc = tc_status(tc);
     }
+    // diagnostics_tc_extra.rs X1-X8 (:127, :205-281)
+    crate::diagnostics_tc_extra::apply(&mut d, view.tc.as_ref(), &view.tc_extra);
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
     d.policy.epoch = EbpfPolicyEpochDiagnostics {
         local_confirmed: l.policy_version,
@@ -369,6 +377,8 @@ pub struct RuntimeParts {
     pub tc: Option<TcDiagnostics>,
     /// `localBypassRules` / `sharedBypassRules` (None: never started, Go's zero state)
     pub scopes: Option<BypassRuleSetScopes>,
+    /// diagnostics_tc_extra.rs X3–X7
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -396,6 +406,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         local_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.local, &local_backends),
         shared_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.shared, &shared_backends),
         tc: parts.tc,
+        tc_extra: parts.tc_extra,
     }
 }
 
@@ -407,6 +418,8 @@ pub struct ListenerRuntime {
     pub workers: Arc<Mutex<InboundWorkers>>,
     pub local_socket_assign: bool,
     pub shared_socket_assign: bool,
+    /// The janitor's sweep counters (`StartState::sweep_diagnostics`, X6).
+    pub sweep: Option<Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>>,
 }
 
 impl ListenerRuntime {
@@ -419,7 +432,11 @@ impl ListenerRuntime {
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc_backend = i.tc_backend.get().is_some();
             parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
+            // X3-X5: `i.diagnostics` and `runtime.networkGeneration` (:33, :205-220)
+            parts.tc_extra.history = Some(i.state.history.clone());
+            parts.tc_extra.network_generation = i.state.generation.current();
         }
+        parts.tc_extra.sweep = self.sweep.clone();
         let bypass = {
             let w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             parts.default_interface =
@@ -611,6 +628,7 @@ mod tests {
             default_interface: "wlan0".into(),
             tc: Some(TcDiagnostics { attachment_count: 1, ..Default::default() }),
             scopes: Some(scopes),
+            tc_extra: Default::default(),
         };
         let v = runtime_view(parts, true, false);
         assert_eq!(v.tc.as_ref().map(|t| t.attachment_count), Some(1));
@@ -639,6 +657,7 @@ mod tests {
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
             local_socket_assign: true,
             shared_socket_assign: false,
+            sweep: None,
         };
         assert_eq!(r.view().attachments.len(), 0);
     }
@@ -694,7 +713,7 @@ mod tests {
         assert_eq!((t.routing_mark, t.routing_table, t.routing_priority, t.routing_slot), (0x2023, 2022, 9000, 2));
         assert_eq!((t.attachment_count, t.retired_attachment_count, t.retired_delivery_count), (2, 1, 3));
         assert_eq!((t.requires_rebuild, t.health_status.as_str()), (false, "attached"));
-        // the times, generation and sweep counters stay unset (not wired)
+        // the times, generation and sweep counters are left to diagnostics_tc_extra (X3-X6)
         assert!(t.last_health_check_at.is_none() && t.last_reconcile_at.is_none() && t.network_generation == 0);
         let t = tc_status(&TcDiagnostics { attachment_count: 0, ..tc.clone() });
         assert_eq!(t.health_status, "waiting_for_interface");

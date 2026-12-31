@@ -132,6 +132,7 @@ impl Inner {
             workers: owned.start.workers.clone(),
             local_socket_assign: self.local_socket_assign(),
             shared_socket_assign: self.spec.data_planes.shared == DataPlaneKind::SocketAssign,
+            sweep: Some(owned.start.sweep_diagnostics.clone()),
         }
     }
 
