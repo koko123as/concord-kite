@@ -3406,3 +3406,15 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### CI
 - wip/ci/r20-cgroup-backend-3 run 52992405153（@e3d4279，全量）：core-ebpf、ext、concordd、privileged-tc、panel 五绿，core 在跑（23:55 读）（确认）。f9bd6d0 尚无 wip/ci run（确认，编码 2 未 dispatch）；改动只在 tc，本机 `cgroup_` 36/0/1 ignored（编码 2 报告，推断未复跑）。
+
+## §183 第二十轮：复核 B5 §175 修 @080c791+1327694（RN10）；CI 52991849887（机动-r20 第 5 段）
+
+说明：这两个提交 §181 已审并通过；本节按派工再读一遍码，补上 §181 标为推断的两处，并更新 CI。
+
+- RS/RN `addresses`/`routes`、IR 的 `links`/`interface_addresses`/`local_protocol_routes` 全部经 `core_dump` → `delivery_netlink::netlink_dump::netlink_dump`（tc/src/redirect_route_netlink.rs:378-396），`begin` 回调清空已收集项，对 core netlink_dump.go:57-87 `netlinkDump`（每次尝试重新收集、NLM_F_DUMP_INTR 重试）（确认读码）。
+- 中断五次的报错 `network state kept changing while it was read`（netlink_dump.go:35 `errNetlinkDumpInterrupted`）、begin 次数与 1/2/… ms 退避由 tc/src/netlink_dump.rs `nd2_retries_interrupted_dumps` 覆盖；`ir8_interrupted_inventory_removes_nothing` 在假 ops 层注入列表失败，验证 reconcile 不删、不遗忘（redirect_route_interface.go:77-80、:90-92）。两层合起来覆盖了「中断 dump → 整体失败 → 不删路由」（确认；§181 中「中断即失败」由此从推断改为确认）。
+- `addresses` 以 index 0 dump：上游 dumpAddresses(family, 0) 的 ENODEV→空只在 index≠0 时适用（netlink_dump.go:427-436），这里不处理 ENODEV 正确（确认）。
+- `routes` 给定 table 时 ENOENT→空，对 :236；请求只带 family，内核不会因表不存在回 ENOENT，此分支不可达但无害（推断，同 §181）。
+- 1327694 只删未用常量 `RTM_NEWADDR`（确认）。
+- **080c791、1327694 通过（维持 §181），§175 已关闭。**
+- CI：wip/ci/r20-b5-routeset-1 run 52991849887（@1327694，全量）core、core-ebpf、ext、privileged-tc、concordd、panel 六作业 success，build in_progress（23:57 读）（确认）。build 出结果后按 ck-cgi14 读 VERDICT 即可决定 B5 是否随下批（推断）。
