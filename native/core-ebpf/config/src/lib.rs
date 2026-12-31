@@ -41,6 +41,7 @@ pub mod tc_flags;
 pub mod tools;
 pub mod udp;
 pub mod udp_recovery;
+pub mod udp_release;
 pub mod udp_session;
 pub mod warning_limiter;
 

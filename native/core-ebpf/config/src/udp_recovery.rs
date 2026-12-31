@@ -1075,6 +1075,15 @@ impl ExpirySweeper for UdpRecoveryScheduler {
     fn stop(&self) {
         UdpRecoveryScheduler::stop(self);
     }
+    fn enqueue(&self, event: UdpReleaseEvent) -> bool {
+        UdpRecoveryScheduler::enqueue(self, event)
+    }
+    fn request_sweep(&self) {
+        UdpRecoveryScheduler::request_sweep(self);
+    }
+    fn reader_failed(&self) {
+        UdpRecoveryScheduler::reader_failed(self);
+    }
 }
 
 /// udp_recovery.go:460-472 `run`.
