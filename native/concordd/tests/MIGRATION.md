@@ -517,3 +517,14 @@ kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 �
 | `tc/src/delivery_tests.rs` d3、d7、d9、d10、d13、d16、d21、d24（ext-7 465a2ed，合入 integrate 前改）断言里的 `"<C 库文本> (os error N)"`（EPERM/EOPNOTSUPP/EBUSY/ENOENT/EIO） | 同名用例，期望改为 Go 文本（`operation not permitted`、`operation not supported`、`device or resource busy`、`no such file or directory`、`input/output error`） | 生产代码文本来自 742ab3d（netlink `NlError` 与 `assignment_store::errno_text` 用 go_errno）；sagernet/netlink nl/nl_linux.go:568 `syscall.Errno(-errno)`；用例数与意图不变 |
 | `probe/src/bpf.rs` errno_text 的 `524 => "unknown error 524"` | `bpf::tests::errno_text_follows_the_go_call_path` | 原无断言；bpf(2) 路径按 cilium wrappedErrno 为 "operation not supported"，非 bpf 调用为 "errno 524"（7730e51） |
 | `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"map type LPMTrie: operation not permitted"` | 同名用例，期望改为 `"detect support for LPMTrie: operation not permitted"` | N-P1：cilium internal/feature.go:152-155 不确定结果的文案，经 sing-ebpf kernel_probe.go:519-521 `Probe was inconclusive: ` 用户可见；程序类型/helper 探测另加 `load program: `（prog.go:540、:589，internal/errors.go:79），helper 名为 asm.BuiltinFunc 的 `Fn…`（prog.go:214-216）；新增 EPERM 内存锁提示用例（prog.go:551-556） |
+
+## core-ebpf：B-DK16 命名空间与 sysctl 错误文本按 Go（wip/fix/b1b-u8）
+
+决定：按 NetProxy（sing-ebpf 57b271b，vishvananda/netns v0.0.5）。`TcNamespace::new`（unshare/open）与
+`run_in_namespace`（setns）的错误是裸 `unix.Errno`（netns_linux.go:35-45、101-105），文本用 probe `go_errno_text`；
+sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs.PathError`「open <path>: <errno 文本>」。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tc/src/delivery_prod_tests.rs` dk15_namespace_without_handle 的 `contains("Invalid argument")` | 同名用例，期望改为 `== "invalid argument"` | 用例数与意图不变 |
+| 无（新增） | `delivery_prod_tests::dk16_new_namespace_error_is_go_errno_text`、`delivery_kernel_tests::dk3_sysctl_errors_are_go_path_errors` | goref_dk2 new_namespace_error_matches_go 修后应过 |

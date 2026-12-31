@@ -147,3 +147,18 @@ fn dk5_link_requests() {
     assert_eq!((x.msg_type, x.flags, x.fixed, x.attrs.len()), (libc::RTM_DELLINK, ack, msg(12, 0, 0), 0));
     assert_eq!((libc::IFLA_LINKMODE, libc::IFLA_OPERSTATE), (17, 16));
 }
+
+/// DK3: tc_delivery.go:97, :104 return os.ReadFile / os.WriteFile errors unwrapped, i.e.
+/// `*fs.PathError` "<op> <path>: <Errno.Error()>".
+#[test]
+fn dk3_sysctl_errors_are_go_path_errors() {
+    let dir = std::env::temp_dir().join(format!("ck-dk3-err-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing");
+    let missing = missing.to_str().unwrap();
+    assert_eq!(read_sysctl_file(missing).unwrap_err().message, format!("open {missing}: no such file or directory"));
+    let d = dir.to_str().unwrap();
+    let err = write_sysctl_file(d, "1").unwrap_err();
+    assert_eq!((err.errno, err.message), (Some(libc::EISDIR), format!("open {d}: is a directory")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
