@@ -412,3 +412,44 @@ fn c16_closed_backend_with_error_is_dropped() {
     assert!(kept.is_none());
     assert_eq!(result.unwrap_err(), "unpin: gone");
 }
+
+/// C17 — cgroup_recovery.go:33-45 with UR20 (推断: Go's `Start` cannot fail): a start that fails
+/// keeps no scheduler, hands back its error, and the expiry sweep it took stays pending.
+#[test]
+fn c17_a_failed_start_keeps_no_scheduler_and_the_pending_sweep() {
+    let slot = CgroupRecoverySlot::default();
+    slot.request_expiry_sweep();
+    let failed = Arc::new(Sweeper::default());
+    assert_eq!(
+        slot.try_start(failed.clone(), || Err("start eBPF UDP recovery scheduler: boom".into())),
+        Err("start eBPF UDP recovery scheduler: boom".to_string())
+    );
+    assert_eq!(failed.0.load(Ordering::SeqCst), 1, "the pending sweep went to the failed scheduler first");
+    assert!(!slot.is_running() && slot.expiry_pending());
+    let next = Arc::new(Sweeper::default());
+    assert_eq!(slot.try_start(next.clone(), || Ok(())), Ok(true));
+    assert_eq!(next.0.load(Ordering::SeqCst), 1);
+    assert!(slot.is_running() && !slot.expiry_pending());
+    assert_eq!(slot.try_start(Arc::new(Sweeper::default()), || Ok(())), Ok(false));
+}
+
+/// C18 — diagnostics_snapshot.go:336-337 (`i.cgroupRecovery()`, cgroup_recovery.go:90-94): the
+/// recovery diagnostics come from the running scheduler only.
+#[test]
+fn c18_diagnostics_come_from_the_running_scheduler() {
+    struct WithDiagnostics;
+    impl ExpirySweeper for WithDiagnostics {
+        fn request_expiry_sweep(&self) {}
+        fn diagnostics(&self) -> Option<crate::udp_recovery::UdpRecoveryDiagnostics> {
+            Some(crate::udp_recovery::UdpRecoveryDiagnostics { sweeps: 3, ..Default::default() })
+        }
+    }
+    let slot = CgroupRecoverySlot::default();
+    assert_eq!(slot.diagnostics(), None);
+    assert!(slot.start(Arc::new(WithDiagnostics), || {}));
+    assert_eq!(slot.diagnostics().map(|d| d.sweeps), Some(3));
+    slot.stop_scheduler();
+    assert_eq!(slot.diagnostics(), None);
+    assert!(slot.start(Arc::new(Sweeper::default()), || {}));
+    assert_eq!(slot.diagnostics(), None, "a sweeper without diagnostics");
+}

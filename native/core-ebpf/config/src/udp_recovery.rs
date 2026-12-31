@@ -43,6 +43,8 @@
 //! | UR17 | fallback with destroy notifications: off or a backend without them keeps the scan (the reason stored); an opened reader sets `sock_diag_destroy` and the destroy watchdog; a cookie counts, reclaims (counted) and skips maintenance unless it failed; a reader failure stops it, stores the reason and returns to `socket_diag` and the fallback interval; ENOBUFS / EMSGSIZE count a loss and wake maintenance; a full cookie queue counts an overflow | udp_destroy.go:28-82, udp_recovery.go:482-519 |
 //! | UR18 | the event-driven path never reclaims released sockets | :545-711 |
 //! | UR19 | the listener's hooks: a debug line `<operation>: <err>`; a queue overflow counts and keeps its time (nanoseconds, the latest wins); the snapshot reports the count and, once there was one, the time | sing-box cgroup_recovery.go:25-31, diagnostics_snapshot.go:252-256 |
+//! | UR20 | a worker thread that cannot be spawned fails the start with `start eBPF UDP recovery scheduler: <err>` and leaves a stopped scheduler (推断: a goroutine cannot fail) | udp_recovery.go:327 |
+//! | UR21 | a destroy reader thread that cannot be spawned closes the reader and keeps the scan with the reason `start UDP destroy reader: <err>` (推断) | udp_destroy.go:37-40, :55 |
 //!
 //! Divergences (推断):
 //! - The Go select picks a random ready case; here the ready inputs are taken in a fixed order
@@ -947,11 +949,23 @@ impl UdpRecoveryScheduler {
         self.0.shared.counters.diagnostics()
     }
 
-    /// UR6: udp_recovery.go:300-331 `Start`.
-    pub fn start(&self, event_driven: bool) -> bool {
+    /// UR6: udp_recovery.go:300-331 `Start`. `Ok(false)` when it already started or stopped.
+    ///
+    /// UR20 (review 定案, 推断): a goroutine cannot fail to start, a thread can; then the
+    /// scheduler is left as a stopped one (no worker to join, no channels, the watchdog interval
+    /// 0) and the error is `start eBPF UDP recovery scheduler: <err>`.
+    pub fn start(&self, event_driven: bool) -> Result<bool, String> {
+        self.start_with(event_driven, |work| std::thread::Builder::new().name("ebpf-udp-recovery".into()).spawn(work))
+    }
+
+    fn start_with(
+        &self,
+        event_driven: bool,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<bool, String> {
         let mut front = self.front();
         if front.started || front.stopped {
-            return false;
+            return Ok(false);
         }
         front.started = true;
         let counters = &self.0.shared.counters;
@@ -969,12 +983,25 @@ impl UdpRecoveryScheduler {
         }
         drop(front);
         let inner = self.0.clone();
-        let handle = std::thread::Builder::new()
-            .name("ebpf-udp-recovery".into())
-            .spawn(move || run(inner, event_driven))
-            .expect("spawn the UDP recovery worker");
-        *self.0.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        true
+        match spawn(Box::new(move || run(inner, event_driven))) {
+            Ok(handle) => {
+                *self.0.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                Ok(true)
+            }
+            Err(e) => {
+                counters.watchdog_ns.store(0, Ordering::Relaxed);
+                let mut front = self.front();
+                front.stopped = true;
+                front.finished = true;
+                front.channels = false;
+                front.events.clear();
+                front.sweep_wake = false;
+                front.expiry_wake = false;
+                front.reader_error = false;
+                front.pending_expiry = false;
+                Err(format!("start eBPF UDP recovery scheduler: {e}"))
+            }
+        }
     }
 
     /// UR9: udp_recovery.go:333-351 `Stop`.
@@ -1084,6 +1111,9 @@ impl ExpirySweeper for UdpRecoveryScheduler {
     fn reader_failed(&self) {
         UdpRecoveryScheduler::reader_failed(self);
     }
+    fn diagnostics(&self) -> Option<UdpRecoveryDiagnostics> {
+        Some(UdpRecoveryScheduler::diagnostics(self))
+    }
 }
 
 /// udp_recovery.go:460-472 `run`.
@@ -1151,11 +1181,31 @@ fn open_destroy_source(inner: &Arc<Inner>) -> Option<(Arc<dyn UdpDestroyReader>,
     };
     let thread_reader = reader.clone();
     let thread_inner = inner.clone();
-    let handle = std::thread::Builder::new()
-        .name("ebpf-udp-destroy".into())
-        .spawn(move || read_destroy_events(&thread_inner, thread_reader.as_ref()))
-        .expect("spawn the UDP destroy reader");
-    Some((reader, handle))
+    spawn_destroy_reader(
+        inner,
+        reader,
+        move |work| std::thread::Builder::new().name("ebpf-udp-destroy".into()).spawn(work),
+        move || read_destroy_events(&thread_inner, thread_reader.as_ref()),
+    )
+}
+
+/// UR21 (推断: a goroutine cannot fail to start): a destroy reader thread that cannot be spawned
+/// closes the reader and keeps the scan, the reason `start UDP destroy reader: <err>` stored as
+/// the destroy fallback reason (as an open failure is, udp_destroy.go:37-40; the goroutine :55).
+fn spawn_destroy_reader(
+    inner: &Arc<Inner>,
+    reader: Arc<dyn UdpDestroyReader>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    work: impl FnOnce() + Send + 'static,
+) -> Option<(Arc<dyn UdpDestroyReader>, JoinHandle<()>)> {
+    match spawn(Box::new(work)) {
+        Ok(handle) => Some((reader, handle)),
+        Err(e) => {
+            reader.close();
+            store_text(&inner.shared.counters.destroy_fallback, &format!("start UDP destroy reader: {e}"));
+            None
+        }
+    }
 }
 
 /// UR17: udp_destroy.go:55-80, the reader goroutine.

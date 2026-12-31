@@ -335,16 +335,16 @@ fn ur6_start_once() {
     let s = UdpRecoveryScheduler::new(fake.clone(), schedule(), UdpRecoveryHooks::default());
     s.request_expiry_sweep();
     assert!(s.expiry_pending());
-    assert!(s.start(true));
-    assert!(!s.start(true) && !s.start(false), "starts once");
+    assert_eq!(s.start(true), Ok(true));
+    assert_eq!((s.start(true), s.start(false)), (Ok(false), Ok(false)), "starts once");
     let d = s.diagnostics();
     assert_eq!((d.reclaim_backend.as_str(), d.reconcile_interval_ns), ("cgroup_release", 10_000_000));
     assert!(!s.expiry_pending(), "the pending expiry became a wake");
     s.stop();
-    assert!(!s.start(true), "no restart after stop");
+    assert_eq!(s.start(true), Ok(false), "no restart after stop");
     let f = UdpRecoveryScheduler::new(fake, schedule(), UdpRecoveryHooks::default());
     f.request_expiry_sweep();
-    assert!(f.start(false));
+    assert_eq!(f.start(false), Ok(true));
     let d = f.diagnostics();
     assert_eq!((d.reclaim_backend.as_str(), d.reconcile_interval_ns), ("socket_diag", 20_000_000));
     assert!(!f.expiry_pending(), "the fallback drops a pending expiry");
@@ -376,7 +376,7 @@ fn ur7_enqueue_overflow() {
     assert!(!s.enqueue(event(10)), "stopped");
     assert_eq!(s.diagnostics().userspace_queue_overflows, 1, "a stopped queue is no overflow");
     let fallback = UdpRecoveryScheduler::new(fake, schedule(), UdpRecoveryHooks::default());
-    fallback.start(false);
+    fallback.start(false).unwrap();
     assert!(!fallback.enqueue(event(1)), "the fallback has no queue");
     fallback.stop();
 }
@@ -411,7 +411,7 @@ fn ur8_wakes() {
 fn ur9_stop_joins_and_clears() {
     let fake = Arc::new(Fake::default());
     let s = UdpRecoveryScheduler::new(fake, schedule(), UdpRecoveryHooks::default());
-    assert!(s.start(true));
+    assert_eq!(s.start(true), Ok(true));
     assert!(s.enqueue(event(1)));
     let stopper = s.clone();
     let other = std::thread::spawn(move || stopper.stop());
@@ -425,7 +425,8 @@ fn ur9_stop_joins_and_clears() {
     let never = UdpRecoveryScheduler::new(Arc::new(Fake::default()), schedule(), UdpRecoveryHooks::default());
     never.request_expiry_sweep();
     never.stop();
-    assert!(!never.expiry_pending() && !never.start(true));
+    assert!(!never.expiry_pending());
+    assert_eq!(never.start(true), Ok(false));
 }
 
 fn event_loop(fake: &Arc<Fake>) -> (EventDrivenLoop, Log, Instant) {
@@ -654,7 +655,7 @@ fn ur17_destroy_notifications() {
         UdpRecoverySchedule { enable_destroy_notifications: true, ..schedule() },
         UdpRecoveryHooks::default(),
     );
-    s.start(false);
+    s.start(false).unwrap();
     wait_for("the fallback reason", || !s.diagnostics().destroy_fallback_reason.is_empty());
     assert_eq!(s.diagnostics().destroy_fallback_reason, "backend does not support UDP destroy notifications");
     s.stop();
@@ -737,7 +738,7 @@ fn ur10_worker_deletes_and_serves_the_slot() {
     slot.request_expiry_sweep();
     let started = s.clone();
     assert!(slot.start(Arc::new(s.clone()), move || {
-        started.start(true);
+        started.start(true).unwrap();
     }));
     assert!(s.enqueue(event(5)));
     wait_for("the delete", || !fake.deletes.lock().unwrap().is_empty());
@@ -785,4 +786,42 @@ fn ur19_cgroup_queue_overflow_diagnostics() {
     assert!(!s.enqueue(event(2)));
     overflow.apply(&mut recovery);
     assert_eq!(recovery.cgroup_queue_overflows, 3);
+}
+
+/// UR20 — udp_recovery.go:327 `go s.run` (推断: a goroutine cannot fail to start): a worker that
+/// cannot be spawned fails the start with the error, and the scheduler is left stopped: nothing
+/// queued, no wake, the watchdog interval 0, a stop that returns at once and no restart.
+#[test]
+fn ur20_a_worker_not_spawned_fails_the_start() {
+    let fake = Arc::new(Fake::default());
+    let s = UdpRecoveryScheduler::new(fake.clone(), schedule(), UdpRecoveryHooks::default());
+    s.request_expiry_sweep();
+    let err = s.start_with(true, |_| Err(std::io::Error::from_raw_os_error(11))).unwrap_err();
+    assert!(err.starts_with("start eBPF UDP recovery scheduler: "), "{err}");
+    assert!(err.contains("os error 11"), "{err}");
+    assert_eq!(s.diagnostics().reconcile_interval_ns, 0);
+    assert!(!s.enqueue(event(1)), "no queue");
+    s.request_sweep();
+    s.request_expiry_sweep();
+    let f = s.front();
+    assert!(!f.channels && f.events.is_empty() && !f.sweep_wake && !f.expiry_wake && !f.pending_expiry);
+    drop(f);
+    s.stop();
+    assert_eq!(s.start(true), Ok(false), "no restart");
+    assert_eq!(fake.sweeps(), 0);
+}
+
+/// UR21 — udp_destroy.go:37-40, :55 (推断: a goroutine cannot fail to start): a destroy reader
+/// thread that cannot be spawned closes the reader, keeps the scan and stores the reason.
+#[test]
+fn ur21_a_destroy_reader_not_spawned_keeps_the_scan() {
+    let fake = Arc::new(Fake::default());
+    let s = UdpRecoveryScheduler::new(fake, schedule(), UdpRecoveryHooks::default());
+    let reader = Arc::new(Reader { reads: Mutex::default(), closed: AtomicBool::new(false) });
+    let dyn_reader: Arc<dyn UdpDestroyReader> = reader.clone();
+    let opened = spawn_destroy_reader(&s.0, dyn_reader, |_| Err(std::io::Error::from_raw_os_error(11)), || {});
+    assert!(opened.is_none());
+    assert!(reader.closed.load(Ordering::SeqCst), "the reader is closed");
+    let reason = s.diagnostics().destroy_fallback_reason;
+    assert!(reason.starts_with("start UDP destroy reader: ") && reason.contains("os error 11"), "{reason}");
 }

@@ -12,6 +12,7 @@
 //! hook ([`retry_retained_on_exit`], sing-box `box_ebpf_cleanup.go`).
 
 pub mod android;
+pub mod cgroup_udp;
 pub mod diagnostics;
 pub mod diagnostics_snapshot;
 pub mod diagnostics_tc_extra;

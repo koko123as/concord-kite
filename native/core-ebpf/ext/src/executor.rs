@@ -92,6 +92,9 @@ pub struct StartState {
     /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` as the initialize phase selected them
     /// (redirect_route.go:14-37), for `setupLocalRoutes`.
     pub redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
+    /// The cgroup backend's UDP side and the recovery queue overflow counters
+    /// ([`crate::cgroup_udp`]).
+    pub cgroup_udp: crate::cgroup_udp::CgroupUdpState,
 }
 
 /// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
@@ -762,11 +765,23 @@ impl StartExecutor for EbpfExecutor<'_> {
             StartTcAssignmentJanitor => self.start_tc_assignment_janitor(resources),
             // B5 SL1-SL4: lifecycle_start.go:113-117 → redirect_route.go:39-53
             SetupLocalRoutes => self.setup_local_routes(resources),
+            // lifecycle_start.go:133-134 (crate::cgroup_udp X1-X4)
+            StartCgroupRecoveryScheduler => {
+                let recovery = self.interfaces().lock().unwrap_or_else(|e| e.into_inner()).cgroup_recovery.clone();
+                crate::cgroup_udp::start_recovery_scheduler(&self.state.cgroup_udp, self.spec.udp_timeout, &recovery)
+            }
+            StartCgroupUdpReleaseReader => {
+                let (recovery, resets) = {
+                    let interfaces = self.interfaces();
+                    let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+                    (i.cgroup_recovery.clone(), i.udp_resets.clone())
+                };
+                let sink = crate::cgroup_udp::release_sink(resets, crate::cgroup_udp::warn_log());
+                crate::cgroup_udp::start_release_reader(&self.state.cgroup_udp, recovery, sink)
+            }
             StartCgroupDataPlane
             | StartSharedRewriteDataPlane
             | AttachCgroupBackend
-            | StartCgroupRecoveryScheduler
-            | StartCgroupUdpReleaseReader
             | StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
@@ -797,7 +812,7 @@ pub fn publish_cgroup_backend(
 /// and its recovery slot — the recovery scheduler stopped with the listener's close, the backend
 /// closed and kept when still open. Decision (推断): registered ahead of the TC hook, since this
 /// build closes the TC disable, listeners and runtime as one hook; `cgroupReleaseWait.Wait()`
-/// (:116) has no counterpart until the release reader is ported.
+/// (:116) joins the release readers [`crate::cgroup_udp`] started (RL4).
 pub struct CgroupBackendResource(pub SharedInterfaces);
 
 /// [`CgroupBackendResource::name`]
