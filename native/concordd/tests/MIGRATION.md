@@ -542,3 +542,17 @@ sysctl 读写（tc_delivery.go:97、:104 `os.ReadFile`/`os.WriteFile`）是 `*fs
 |---|---|---|
 | 每个 attachment 的 `attachment` 选择（`attachment.selection`：TCX 先试被拒 → clsact `Verify("clsact","attach")`，tc_dataplane.go:491-493、566-630） | 未报：本移植不做 TCX（规则「TCX 不做」），每个 attachment 都走 clsact，不记录选择过程 | 不移植（TCX 不做）；若以后需要，按 clsact 已验证固定写 `requested=auto, selected=clsact, stage=attach` 并加用例对照 Go 无 TCX 内核的输出 |
 | 每个 shared attachment 的 `shared_redirect` 选择（`d.delivery != nil` 时：Ethernet 取 `d.delivery.sharedRedirect.Snapshot()`，否则 `ordinaryRedirect("interface_classification")`，tc_dataplane.go:391-397） | 未报：交付链路的 redirect 选择尚未从 `ProdDelivery` 暴露给诊断 | 待 B2d（StartTcDataPlane/EnableTcBackend）把交付链路的选择接到诊断时补，同时加对照 Go 的用例 |
+
+## concordd：eBPF 入站设置的拒绝文本按 NetProxy（fix/netproxy-r14-validate）
+
+决定：按 NetProxy dfa0788 src/netproxyd/internal/inbound/ 的 validateOuter / validateEBPF 原文。代表 NetProxy 入站字段的键
+（ROOT_POLICY、EBPF_UDP_TIMEOUT 1–4、EBPF_FAKEIP_ICMP、EBPF_*_DATA_PLANE、EBPF_*_DNS_MODE、EBPF_*_BYPASS_PORT(_RANGE)、
+EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变，kite 独有的键与 NetProxy 另有说法的值（非数字、超出 32 位）保留 kite 文本。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `src/settings.rs` `int_range_checks_the_whole_value` 的 `EBPF_UDP_TIMEOUT=4` → `EBPF_UDP_TIMEOUT 要在 5 到 4294967295 秒之间` | 同名用例，期望改为 `UDP 会话超时不能小于 5 秒` | inbound/ebpf.go:18-20；上限/超 u64 两条仍断言 kite 区间文本 |
+| `src/settings.rs` `udp_timeout_zero_is_the_default` 的 1、4 → kite 区间文本 | 同名用例，期望改为 NetProxy 文本，另加 4294967296 → kite 区间文本 | 同上 |
+| `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
+| `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
+| `src/gen.rs` `gen_root_policy` 的 `接管 Root 进程需在 include-android-user 中包含 Android 用户 0` | 同名用例，期望改为 NetProxy 原文 `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0` | inbound/config.go:303（review §98 建议）；docs/ebpf-config.md §12.2 同步 |

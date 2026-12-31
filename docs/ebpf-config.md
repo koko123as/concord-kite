@@ -429,6 +429,9 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
 - 白名单解析后与 include uid / range 都为空：运行时写 `exclude-uid-range: ["0:4294967294"]`（什么都不接管），
   不生成空 include、不注入占位 UID。不自动加入 UID 0。
 - 仅 shared 启用时不查询应用 UID，不把本机名单当成热点客户端过滤器；名单不改变任何 dns-mode。
+- gen 先跑 NetProxy BuildWithResolver 的设置检查（runtime.go:150-154）：validateOuter 的 `ROOT_POLICY`（config.go:156-158）与
+  `APP_MODE`（kite 值名与文本），再跑整节 validateEBPF（ebpf.go:13-71，cgroup 路径 :29-31 除外，见 N1-b；与面板 API 写入前同一函数
+  `settings::validate_ebpf`），文本照 NetProxy；然后才是下面的 Root 用户与分应用冲突检查。手改 settings.ini 的非法值在此报错。
 - `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空时与分应用名单混用 → gen 报错，文本照 NetProxy「共用应用策略与原生 package/user 筛选冲突，请关闭应用策略或清理原生筛选」；与下面 Root 用户 0 的检查同时不满足时先报 Root（NetProxy config.go:278-285 先 `validateRootUsers` 后 `validateAppFilters`，
   kite 的「分应用开启」= APP_MODE=proxy，或 APP_MODE=bypass 且名单非空；推断：kite 没有单独的开关）。
 - `ROOT_POLICY=default/include/exclude`（新装 `include`），只投影本机 UID 0，在名单合并之后执行：
@@ -438,7 +441,8 @@ shared 启用时（保存的偏好即 android.json 的 shared 段）：
     UID，不为接管 Root 把它收窄为只含 0）；从 `exclude-uid` 去掉 0，`exclude-uid-range` 中以 0 开头的区间改为
     从 1 开始。于是空白名单 + include 只接管 Root。
   - `include` 且 `EBPF_LOCAL_INCLUDE_ANDROID_USER` 非空但不含 0 → gen 报错
-    `接管 Root 进程需在 include-android-user 中包含 Android 用户 0`（不扩大用户范围）。
+    `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0`（NetProxy config.go:303 原文；原生
+    `include_android_user` 即 `EBPF_LOCAL_INCLUDE_ANDROID_USER`；不扩大用户范围）。
   - 仅 shared 时不应用，也不因 ROOT_POLICY 变化重载。
 
 ### 12.3 出站模式与运行时 DNS（照 NetProxy `ARCHITECTURE.md`「出站模式与网络策略」、`runtime.go::WithDNSBypass`）

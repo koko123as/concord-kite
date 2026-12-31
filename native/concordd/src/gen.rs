@@ -906,9 +906,28 @@ fn hex_or_dec(s: &str) -> Option<u32> {
 /// `profile_mode`: the profile's own mode; with the panel's saved mode and the Wi-Fi policy it gives
 /// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
 fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
+    eb_check_settings(ini)?;
     let mut s = eb_spec(lay, ini);
     s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
     ebpf_listener(&s)
+}
+
+/// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
+/// src/netproxyd/internal/inbound/runtime.go:150-154), on the settings as gen.rs reads them:
+/// validateOuter's root_policy (config.go:156-158) and app mode (:178-180, kite's APP_MODE values
+/// and text), then validateSection -> EBPFOptions -> validateEBPF (config.go:273, :225; settings.rs
+/// validate_ebpf). The Root user / per-app checks of validateSection (config.go:278-285) follow in
+/// ebpf_listener, so a settings error is reported before them, as in NetProxy. A settings.ini edited
+/// by hand is caught here; the panel API runs the same checks before it writes.
+fn eb_check_settings(ini: &Ini) -> R<()> {
+    let def = crate::settings::Def::get();
+    let value = |k: &str| setting(ini, k, &crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default());
+    for k in ["ROOT_POLICY", "APP_MODE"] {
+        if let Some(key) = def.key(k) {
+            def.validate(key, &value(k))?;
+        }
+    }
+    crate::settings::validate_ebpf(&|k: &str| Some(setting(ini, k, "")))
 }
 
 /// `concordd gen OUT`
@@ -1092,6 +1111,10 @@ fn mark_obj(mark: u32, mask: u32) -> Value {
     Value::Obj(bm)
 }
 
+/// NetProxy validateRootUsers' text (dfa0788 src/netproxyd/internal/inbound/config.go:303,
+/// inbound.root_user_conflict); its `include_android_user` is EBPF_LOCAL_INCLUDE_ANDROID_USER here
+const ROOT_USER_CONFLICT: &str = "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0";
+
 /// `listeners[]` entry `type: ebpf`, `name: kite-ebpf` (docs/ebpf-config.md §12; NetProxy
 /// internal/inbound/runtime.go::BuildWithResolver, filters.go::applyRootPolicy, config.go::validateRootUsers)
 pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
@@ -1116,10 +1139,11 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
         let mut marks = vec![mark_obj(s.routing_mark, s.routing_mark)];
         marks.extend(s.local.bypass_mark.iter().map(|(m, k)| mark_obj(*m, *k)));
         local.insert("bypass-mark", Value::Arr(marks));
-        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:299-305)
-        // before validateAppFilters (filters.go:12-17), so with both wrong the Root one is reported
+        // NetProxy validateSection (dfa0788 inbound/config.go:278-285): validateRootUsers (:301-305,
+        // its text :303) before validateAppFilters (filters.go:12-17), so with both wrong the Root
+        // one is reported
         if s.root_policy == "include" && !s.include_android_user.is_empty() && !s.include_android_user.contains(&0) {
-            return Err("接管 Root 进程需在 include-android-user 中包含 Android 用户 0".into());
+            return Err(ROOT_USER_CONFLICT.into());
         }
         // NetProxy validateAppFilters (filters.go:12-17, its text): per-app selection on =
         // APP_MODE=proxy, or bypass with a list
@@ -1364,6 +1388,51 @@ mod tests {
         assert_ne!(ebpf_listener(&s).unwrap_err(), "pkg");
     }
 
+    /// gen runs NetProxy BuildWithResolver's settings checks (runtime.go:150-154): validateOuter
+    /// root_policy (config.go:156-158), then validateEBPF (config.go:273 -> :225, ebpf.go:13-71),
+    /// before the Root user / per-app checks (config.go:278-285) and the package lookup
+    #[test]
+    fn gen_checks_settings_like_netproxy_build() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok(""), Ok(()), "the shipped defaults");
+        // config.go:156-158
+        assert_eq!(ok("ROOT_POLICY=all\n").unwrap_err(), "Root 进程策略只能是 default、include 或 exclude");
+        // kite APP_MODE (config.go:178-180 with kite's values)
+        assert_eq!(ok("APP_MODE=whitelist\n").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
+        // validateOuter before validateSection
+        assert_eq!(
+            ok("ROOT_POLICY=all\nEBPF_LOCAL_ENABLED=0\n").unwrap_err(),
+            "Root 进程策略只能是 default、include 或 exclude"
+        );
+        // ebpf.go:14-17, :47-49 (were only checked by the panel API)
+        assert_eq!(ok("EBPF_LOCAL_ENABLED=0\n").unwrap_err(), "本机或共享网络至少需要启用一条 eBPF 数据路径");
+        assert_eq!(
+            ok("EBPF_SHARED_ENABLED=1\nEBPF_SHARED_INTERFACE=\" \"\n").unwrap_err(),
+            "启用共享网络时至少需要一个下游接口"
+        );
+        // ebpf.go:18-20: EBPF_UDP_TIMEOUT is not editable, only a hand edit sets it
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=2\n").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=0\n"), Ok(()));
+        // ebpf.go:25-28, :61-68
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=tc\n").unwrap_err(), "本机数据平面只能是 socket_assign 或 cgroup");
+        assert_eq!(ok("EBPF_SHARED_EXCLUDE_MAC_ADDRESS=aa\n").unwrap_err(), "MAC 筛选必须是 EUI-48 地址");
+        // empty = settings.def's default, as eb_spec reads it
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=\"\"\nROOT_POLICY=\n"), Ok(()));
+        // the generation stops there: before the Root user check (config.go:279-281) and the
+        // package lookup (runtime.go:168-170)
+        let d = std::env::temp_dir().join(format!("concordd-gen-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let gone = d.join("no-packages.list");
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { gone.clone() } else { PathBuf::from(v) });
+        let ini = Ini::parse(
+            "EBPF_UDP_TIMEOUT=2\nROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\nBYPASS_PACKAGES=com.a\n",
+        );
+        assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
+        assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn gen_root_policy() {
         // include + empty whitelist: only Root
@@ -1400,7 +1469,8 @@ mod tests {
         // both wrong: the Root check first (NetProxy inbound/config.go:278-285)
         s.root_policy = "include".into();
         s.include_android_user = vec![10];
-        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在 include-android-user 中包含 Android 用户 0");
+        // NetProxy's text word for word (inbound/config.go:303)
+        assert_eq!(ebpf_listener(&s).unwrap_err(), "接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0");
         // whitelist (APP_MODE=proxy) counts as per-app selection too
         let mut s = spec();
         s.whitelist = true;
