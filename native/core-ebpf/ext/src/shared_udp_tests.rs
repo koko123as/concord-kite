@@ -221,3 +221,120 @@ fn sue7_stats_add_the_shared_path() {
     stats.add_to(&mut count, &mut nat);
     assert_eq!((count, nat), (1, EbpfUdpNatDiagnostics::default()));
 }
+
+/// The core's side, recorded: each `handle_udp` (inbound name, source, connection id, socket
+/// destination, payload) and the reply handle it was given.
+#[derive(Default)]
+struct Recording {
+    udp: Mutex<Vec<(String, SocketAddr, u64, Option<SocketAddr>, Vec<u8>)>>,
+    replies: Mutex<Vec<Arc<dyn UdpReply>>>,
+}
+
+impl FlowHandler for Recording {
+    fn handle_tcp(&self, _: concord_common::meta::FlowMeta, _: concord_common::BoxStream) {}
+    fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        let dst = match flow.dst {
+            Address::Socket(a) => Some(a),
+            _ => None,
+        };
+        self.udp.lock().unwrap().push((flow.inbound.name.to_string(), flow.src, flow.conn, dst, payload.as_slice().to_vec()));
+        self.replies.lock().unwrap().push(reply.clone());
+    }
+}
+
+fn recording_deps(rt: &tokio::runtime::Runtime, b: &Arc<Backend>, h: &Arc<Recording>) -> Arc<SharedUdpDeps> {
+    let b = b.clone();
+    let source: FlowBackendSource = Arc::new(move || Some(b.clone() as Arc<dyn SharedFlowBackend>));
+    Arc::new(SharedUdpDeps {
+        handler: h.clone(),
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: udp_backend_source(source),
+        listeners: SharedListeners::default(),
+        table: Arc::default(),
+        packet_info_warning: WarningLimiter::default(),
+        original_destination_warning: WarningLimiter::default(),
+        cleanup_warning: Arc::default(),
+        runtime: rt.handle().clone(),
+    })
+}
+
+/// SU-E2/SU-E4 — shared_rewrite_connection.go:70-72 `NewPacket`, :114 (`udpNat.NewPacket`),
+/// :130-137 `NewPacketConnectionEx` (`router.RoutePacketConnectionEx`); udp_nat.go:258: each
+/// datagram `SharedUdpDeps::new_packet` binds goes through the NAT to `new_session`, whose
+/// `SharedForward` hands it to the core with the inbound's name, the client as source and the
+/// original destination; one NAT session is one core flow (the same connection id), and the
+/// second datagram is bound from the table (one lookup).
+#[test]
+fn sue4_new_packet_reaches_the_core_through_new_session() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), Vec::new(), flow(7))));
+    let h = Arc::new(Recording::default());
+    let d = recording_deps(&rt, &b, &h);
+    let nat = d.nat(std::time::Duration::from_secs(60));
+    let client = addr("10.0.0.2:5353");
+    d.new_packet(&nat, b"q1", &pktinfo([198, 18, 0, 1]), client);
+    d.new_packet(&nat, b"q2", &pktinfo([198, 18, 0, 1]), client);
+    // an unreadable control message never reaches the core (SU-E2)
+    d.new_packet(&nat, b"q3", &[1, 2, 3], client);
+    let got = h.udp.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (i, payload) in [b"q1", b"q2"].iter().enumerate() {
+        assert_eq!(got[i].0, "kite-ebpf");
+        assert_eq!(got[i].1, client);
+        assert_eq!(got[i].3, Some(addr("1.1.1.1:53")));
+        assert_eq!(got[i].4, payload.to_vec());
+    }
+    assert_eq!(got[0].2, got[1].2, "one NAT session is one core flow");
+    assert_eq!(b.lookups.lock().unwrap().len(), 1);
+    assert_eq!(d.table.count(), 1);
+    nat.close();
+}
+
+/// SU-E4 — shared_rewrite_connection.go:178-189 (`WritePacket` through the session's writer),
+/// :234-266 (`reserveReplyBinding`), :148-150 (the close handler); udp_nat.go:258: the core's
+/// reply goes through `SharedReply::poll_write_back` to the session's writer (the original from
+/// its binding; another source reserves a reply token from the session's flow); with no started
+/// listener the send fails as `writeUDP` does; `session_ended` closes the session, which deletes
+/// its generation and releases both flows.
+#[test]
+fn sue4_shared_reply_writes_through_the_session_and_ends_it() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    *b.answer.lock().unwrap() = Some(Ok((addr("1.1.1.1:53"), Vec::new(), flow(7))));
+    let h = Arc::new(Recording::default());
+    let d = recording_deps(&rt, &b, &h);
+    let nat = d.nat(std::time::Duration::from_secs(60));
+    d.new_packet(&nat, b"q", &pktinfo([198, 18, 0, 1]), addr("10.0.0.2:5353"));
+    let reply = h.replies.lock().unwrap().first().cloned().expect("the session's reply");
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let sent = reply.poll_write_back(&mut cx, b"a", &Address::Socket(addr("1.1.1.1:53")));
+    let Poll::Ready(Err(e)) = sent else { panic!("{sent:?}") };
+    assert_eq!(e.to_string(), "eBPF UDP redirect listener is unavailable for 198.18.0.1");
+    assert!(b.reserved.lock().unwrap().is_empty(), "the original's binding is used");
+    let sent = reply.poll_write_back(&mut cx, b"b", &Address::Socket(addr("8.8.8.8:53")));
+    let Poll::Ready(Err(e)) = sent else { panic!("{sent:?}") };
+    assert_eq!(e.to_string(), "eBPF UDP redirect listener is unavailable for 198.19.0.9");
+    assert_eq!(*b.reserved.lock().unwrap(), vec![(Some(flow(7)), addr("8.8.8.8:53"), Vec::new())]);
+    reply.session_ended();
+    assert_eq!(d.table.count(), 0);
+    let mut released = b.released.lock().unwrap().clone();
+    released.sort_by_key(|f| f.original_key.ifindex);
+    assert_eq!(released, vec![flow(7), flow(8)]);
+    nat.close();
+}
+
+/// SU-E5 — shared_rewrite.go @e04d310:151-160 (@8fcc403:178-191), listener.go (loopUDPIn): only
+/// started UDP listeners get a read loop; a set with none starts nothing and is not an error
+/// (the started path binds with IP_TRANSPARENT: core-ebpf-tc `shared_udp_e2e_tests` SE1-SE2).
+#[test]
+fn sue5_no_started_udp_listener_starts_no_loop() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let b = Arc::new(Backend::default());
+    let h = Arc::new(Recording::default());
+    let deps = recording_deps(&rt, &b, &h);
+    let nat = deps.nat(std::time::Duration::from_secs(60));
+    let start = SharedUdpStart { deps, nat: nat.clone() };
+    assert_eq!(start_shared_udp_loops(&start), Ok(()));
+    nat.close();
+}
