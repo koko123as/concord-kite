@@ -117,7 +117,7 @@ pub enum Malformed {
 }
 
 impl Malformed {
-    fn into_nl(self) -> NlError {
+    pub(crate) fn into_nl(self) -> NlError {
         match self {
             Malformed::Einval => NlError { errno: Some(libc::EINVAL), message: "invalid argument".into() },
             Malformed::Text(message) => NlError { errno: None, message },
