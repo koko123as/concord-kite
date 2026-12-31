@@ -18,8 +18,8 @@
 //!   cgroup_netd.go before enabling the cgroup data plane on Android 15+.
 //! - TP4 link create, close and raw detach against a real cgroup (privileged, `KITE_EBPF_PRIV=1`).
 //!
-//! Error texts are cilium's wrappers (`create link: …`, `can't attach program: …`, `can't detach
-//! program: …`, 推断 from cilium link/link.go, link/program.go) over the Go errno text; the
+//! Error texts are cilium's wrappers (`create link: …`; `attach program: …`, link/program.go:65;
+//! `can't detach program: …`, link/program.go:104) over the Go errno text; the
 //! eBPFOperationError reason classes use the bare errno anyway.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -68,6 +68,11 @@ fn bpf(command: i64, attr: &mut [u8; 72]) -> Result<i64, i32> {
 fn put_u32(attr: &mut [u8], off: usize, v: u32) {
     attr[off..off + 4].copy_from_slice(&v.to_ne_bytes());
 }
+
+/// cilium link/program.go:65 RawAttachProgram
+const ERR_ATTACH_PROGRAM: &str = "attach program";
+/// cilium link/program.go:104 RawDetachProgram
+const ERR_DETACH_PROGRAM: &str = "can't detach program";
 
 fn wrap(cause: &str, errno: i32) -> AttachFailure {
     AttachFailure {
@@ -162,7 +167,7 @@ impl CgroupAttachOps for ProdCgroupAttachOps {
             Err(e) => e,
         };
         match legacy_next(multi, self.prog_query(slot)) {
-            LegacyNext::Fail => Err(wrap("can't attach program", multi)),
+            LegacyNext::Fail => Err(wrap(ERR_ATTACH_PROGRAM, multi)),
             LegacyNext::Occupied(ids) => {
                 let owners: Vec<String> = ids.iter().map(|id| format!("id={id}")).collect();
                 Err(AttachFailure {
@@ -177,7 +182,7 @@ impl CgroupAttachOps for ProdCgroupAttachOps {
             LegacyNext::Exclusive => self
                 .prog_attach(slot, 0)
                 .map(|()| LegacyAttachment { mode: mode::LEGACY_EXCLUSIVE, displaced: false })
-                .map_err(|e| wrap("can't attach program", e)),
+                .map_err(|e| wrap(ERR_ATTACH_PROGRAM, e)),
         }
     }
 
@@ -204,7 +209,7 @@ impl CgroupAttachOps for ProdCgroupAttachOps {
         put_u32(&mut attr, 0, self.cgroup as u32);
         put_u32(&mut attr, 4, self.program(slot) as u32);
         put_u32(&mut attr, 8, slot_attach_type(slot).0);
-        bpf(BPF_PROG_DETACH, &mut attr).map(drop).map_err(|e| wrap("can't detach program", e).error)
+        bpf(BPF_PROG_DETACH, &mut attr).map(drop).map_err(|e| wrap(ERR_DETACH_PROGRAM, e).error)
     }
 }
 
@@ -235,6 +240,17 @@ mod tests {
         assert_eq!(legacy_next(libc::EPERM, Ok(vec![])), LegacyNext::Exclusive);
         assert_eq!(legacy_next(524, Err(libc::EINVAL)), LegacyNext::Exclusive, "unqueryable keeps the fallback");
         assert_eq!(legacy_next(libc::EOPNOTSUPP, Ok(vec![])), LegacyNext::Exclusive);
+    }
+
+    // cilium link/program.go:65 (`attach program: %w`) and :104 (`can't detach program: %w`)
+    #[test]
+    fn tp5_attach_detach_error_texts() {
+        let attach = wrap(ERR_ATTACH_PROGRAM, libc::EBUSY).error;
+        assert_eq!(attach.errno, Some(libc::EBUSY));
+        assert_eq!(attach.message, format!("attach program: {}", go_errno_text(libc::EBUSY as i64)));
+        assert!(!attach.message.starts_with("can't"));
+        let detach = wrap(ERR_DETACH_PROGRAM, libc::ENOENT).error;
+        assert_eq!(detach.message, format!("can't detach program: {}", go_errno_text(libc::ENOENT as i64)));
     }
 
     fn privileged() -> bool {
