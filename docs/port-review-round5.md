@@ -3458,3 +3458,47 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 - **bb91ebd、26f7c9f 通过，无需修；定案④满足。**
 - CI：wip/ci/r20-udp-recovery-1 run 52992668949（@bb91ebd）五绿、core 在跑；wip/ci/r20-udp-recovery-2 run 52993848047（@26f7c9f，全量，本段 dispatch）panel 绿、其余在跑（00:00 读）（确认）。
+
+## §185 第二十一轮：审 B6 P8 @3b56223、cgroup §182 文字修 @f31ff30；批 35/36 合并记录；待读 run 五个（机动-r21，约 01:00 CST）
+
+### 3b56223（B6 P8，共享改写 map 容量）
+| # | 对照 | 结论 |
+|---|---|---|
+| P8 常量 | sing-ebpf 57b271b internal/core/cgroup_abi.go:22-24 `SharedPacketRewriteProxyCapacity` 32768 / `SharedPacketRewriteBypassCapacity` 16384 / `CompactSharedPacketRewriteBypassCapacity` 8192 | 一致（确认逐个） |
+| P8 默认/紧凑 | cgroup_abi.go:123-135 `DefaultSharedPacketRewriteMapCapacity` / `CompactSharedPacketRewriteMapCapacity`（Proxy 都是 32768，只 Bypass 不同） | 一致（确认） |
+| P8 选择 | sing-box e04d310 protocol/ebpf/shared_rewrite.go:47-58 `newSharedRewrite`：`runtime.GOOS == "android"` 用紧凑；:70-78 `effectiveSharedPacketRewriteMapCapacity`：无 bypass flow cache → Bypass=1，Proxy 不变 | 一致（确认）；`p8_map_capacity` 覆盖 2×2 四种组合 |
+- 调用方须按 shared_rewrite.go:51-54 算 `bypass_flow_cache` = `sharedBypassRules.ruleSets` 非空 ∨ Include/ExcludeSourceCIDR 非空 ∨ Include/ExcludeMACAddress 非空；目前 `shared_map_capacity` 只有单测调用（`git grep` 确认），接线时补一条断言这四个来源的用例（非阻塞，推断）。
+- 模块注释表 P8 行插在 P7 与 P6 之间，顺序小瑕疵，不改。
+- **3b56223 通过。**
+
+### f31ff30（§182 需修：cilium attach 包装文字）
+- 两处 legacy attach 失败（multi 失败且非不可用、exclusive 失败）改用 `ERR_ATTACH_PROGRAM = "attach program"`，对 cilium-ebpf link/program.go:65 `fmt.Errorf("attach program: %w", err)`；detach 仍是 :104 `can't detach program: %w`（确认读上游）。Go 实际文字 `attach eBPF cgroup programs: <kernel 名>: attach program: <errno>` 现可对上（确认推算）。
+- 新单测 `tp5_attach_detach_error_texts` 断言两个前缀与 errno 保留；模块注释改为确认出处（确认）。
+- 差异（非阻塞，推断）：cilium 在 PROG_ATTACH/DETACH 失败时先跑 `haveProgAttach()`（link/program.go:62、:101），内核不支持 BPF_PROG_ATTACH 时返回特性错误而非包装错误；Rust 不做此探测。BPF_PROG_ATTACH 自 4.10 起可用，NetProxy 目标 Android 内核都满足，文字差异实际不可达，记录不改。
+- §182 其余非阻塞项（占用报错只写 `id=N` 无 `name=`、`prog_query` 定长 64、多余一次 PROG_QUERY、cgroup-backend-plan.md 第 3 项「⬜ 其余」文字过时）f31ff30 未涉及，仍开着（确认 diff 只动 cgroup_attach_prod.rs）。
+- **f31ff30 通过，§182 需修关闭。**
+
+### 批 35（机动-r21）
+- run 52991849887（wip/ci/r20-b5-routeset-1 @1327694）build：cgi 68/14，失败集合 = MIGRATION.md 登记 14 项，daemon 131/0，其余 10 个 suite 全绿 → ck-cgi14 VERDICT OK（确认）。按派工把 B5 @1327694 合入 wip/integrate/batch35：fdbff54 = 77fd9f2 + merge 1327694。
+- 冲突只在 `ext/src/executor.rs` 的 `StartState`：批 35 已有的 `listener_name`/`lookup_counters`/`conn_warnings`/`udp_stats` + `tc_accept_runtime()`，与 B5 SL 的 `redirect: Option<RedirectPrefixes>` 字段，取并集（确认）；B5 的 `StartState` 字面量在 listener.rs:67 已带 `redirect: None`。tc 本机 `cargo test --release -p core-ebpf-tc --no-run` 通过（确认）。
+- 预跑 run 52999125361（wip/ci/r21-batch35-1 @fdbff54，jobs=all）：七作业全 success；build daemon 141/0、cgi 68/14 = 登记 14 项（ck-cgi14 VERDICT OK）（确认）。00:46 CST 快进推 integrate/ebpf 99f725a → fdbff54；PR run 53002348271 自动起（读时在跑）。**批 35 已推入。**。
+
+### 批 36 预备（基于 fdbff54）
+- 6f8faf4 merge FlowMeta @141eb69（0006 + F1–F5 + ci 0006 单测步）：无冲突；`TcConnDeps` 两处字面量（executor.rs `start_tc_accept_loops`、tc_conn.rs 单测）都已带 `owners`（确认 grep），本批未见 E0063 源。
+- db083ca merge B6 @3b56223：`ext/src/interfaces.rs` 四处冲突，按 §178 的并集方案解：`Interfaces` 同时有 `shared_reconcile_failures` 与 `cgroup`/`cgroup_recovery`；`SystemEnv::from_parts(fakeip, warnings, cgroup, maintenance)` 为唯一字面量，`new` 传 `i.cgroup.clone()`；`update_cgroup_host_addresses` 与 `shared_reconcile_failed` 并存；monitor 回调 `SystemEnv::new(..).counting_shared_failures(..)` + `i.network_resets()`。另补 executor.rs 单测 `interfaces()` 字面量缺的 `shared_reconcile_failures`（合并才出现的 E0063，确认读码）、interfaces.rs 单测 `from_parts` 多一个 `None`。
+- 5de9542 merge cgroup @f31ff30、3976166 merge udp-recovery @26f7c9f：无冲突（确认）。零 Go（确认）。
+- 本机：tc/config/selfbypass `--no-run` 通过（确认）；预跑 run 52999724227（wip/ci/r21-batch36-1 @3976166，jobs=all）：core、core-ebpf、privileged-tc、concordd、panel、build 绿，build ck-cgi14 VERDICT OK（daemon 141/0、cgi 68/14）；core-ebpf-ext 读时在跑（run 52999724227 ext 读时在跑，00:50 CST）。批 36 未推，等 ext 结果与批 35 的 PR run 跑完（推断：此时推会取消 PR run）。。
+
+### 待读 run（全部 jobs=all，七作业 success；build 经 ck-cgi14 VERDICT OK：cgi 68/14 = 登记 14 项、daemon 131/0）（确认）
+- 52991543156（wip/ci/r20-cgroup-backend-2 @f1dc222）、52992405153（-3 @e3d4279）、52995684656（-4 @f31ff30）——cgroup 线；§180/§182 的「读时在跑」更新为全绿。
+- 52992668949（wip/ci/r20-udp-recovery-1 @bb91ebd）、52993848047（-2 @26f7c9f）——udp-recovery；§184 的「读时在跑」更新为全绿。
+
+### 预审（编码线本轮新提交，未入批 36，未见 wip/ci run 与队列登记）
+#### cgroup 2e539de（A3 MP1–MP10，prepareCgroupMaps + PrepareCgroup 去 sk_storage 重试）
+- MP1 清 fallback reason（cgroup_maps.go:50-52）、MP2 对象变体（:95-104 loadCgroup/Storage/StorageCoarse）、MP3 ringbuf 探测与 `ringbuf_unsupported`（:118-125）、MP4 ringbuf 建 map 失败拒绝记录 + 去 events 重试（:136-146，判定 `cgroup_release_observer` = socket_release ∧ ringbuf ∧ ¬failed，与 Go 的 `overrides[events].mapType == RingBuf` 等价）、MP5 self-bypass 缺失/克隆失败（:151-157）、MP6 `validateCgroupUDPCleanupMaps`（:238-260，文字逐字）、MP7 reader 打开失败拒绝并删 events（:166-177）、MP9/MP10 sk_storage 重试与 EPERM explain / ENOMEM+memlock join（cgroup_backend.go:292-312）——一致（确认逐段对读）。
+- 小差（非阻塞，推断）：Go 克隆后关旧 map 失败直接返回 closeErr（:158-161），trait 只表达克隆失败；Go 只在 `selections != nil` 时改 Probed（:118），Rust 总写 `udp_release_probed`。
+- **2e539de 通过。**
+#### B6 3904623（BL1–BL12，共享改写对象加载与 map 填充）
+- BL1/BL2 15 个 map 的内核名/类型/容量/标志与 metadata 对 shared_network_backend.go:258-283 逐行一致；BL3 回退 bypass 树 :336-351 一致（合进一次 maps load 的决定已写）；BL4 程序名 program_name.go:52-54；BL6 `eBPFBackendOperationError` 文字（bpf_runtime.go:36-59）与 EPERM/ENOMEM 分支（:150-162）；BL8 顺序（检查→memlock→load→源 CIDR→源 MAC→populateCompiledPolicyMaps→初始 bypass 计数→`initialize shared-network control`→ICMP）与 shared_network_policy_runtime.go:14-89 逐行一致（确认）。BL12 Close 只读了主干（推断）。
+- 小差（非阻塞，推断）：Go 用 `errors.As` 取链上**第一个** errno 再判是否具名，Rust 按具名表顺序找链上任一具名 errno；链上同时有非具名与具名 errno 时（多错误合并才会出现）文字不同。ICMP echo reply 按 TC 侧 N2 拒绝=决定。
+- **3904623 通过**；两提交入批前须有 wip/ci all 绿 + 队列登记（批 37）。
