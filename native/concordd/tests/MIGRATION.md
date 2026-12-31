@@ -624,3 +624,17 @@ adapter/ebpf.go:94-110 的 encoding/json 标签。不是退役用例，是有意
 | 上游行为 | 现状 | 理由 |
 |---|---|---|
 | `sing-box api ebpf` 以 protojson `UseProtoNames`+`EmitUnpopulated` 输出（cmd_api_ebpf.go:37-41），proto 名为 camelCase（started_service.proto:892-896、:973-994：`schemaVersion`、`inbounds`、`kernelRuntime`、`observedAt`…），int64（`observedAt` 毫秒）为 JSON 字符串 | `ext/src/diagnostics.rs` 回 `{schema_version, inbounds, kernel_runtime}`，条目为 `config::runtime_diagnostics` 的 snake_case 键、`observed_at` 时间文本、omitempty；用例 `diagnostics::tests::h7_response_shape_and_upstream_keys` | NetProxy 不读 `api ebpf`/GET /ebpf（dfa0788 无 `schemaVersion`/`kernelRuntime` 引用），concordd 诊断走 `tools ebpf status --json`；改 protojson 需重写全部字段命名、int64 字符串化与全字段输出，无消费者收益 |
+
+## core-ebpf：L11 ext 的 inbound 类型与 UDP 批读（wip/feat/r17-l11-ext，review §142 非阻塞）
+
+`ext/src/tc_conn.rs`：上游 TC 监听收到的流以 sing-box inbound 类型 `ebpf`（e04d310 `constant/proxy.go:5` `TypeEBPF`）进路由；
+concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字取监听名（`TcConnDeps::inbound_info`）。
+`tc/src/tc_udp_loop.rs`：上游 Linux 上 `loopUDPIn`（listener_udp.go:110-120）先建
+`udpio.NewOOBPacketBatchReadWaiter`（`common/udpio/oob_batch_linux.go:69-84`：recvmmsg 批读、`UDP_GRO`、`SO_RXQ_OVFL`）走
+`loopUDPInOOBBatch`；本移植只有单次 `recvmsg` 路径（L11u1–6，即上游批读器建不成时的路径）。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| eBPF 流的 inbound 类型是 `ebpf`，按类型的规则（如 `IN-TYPE,TPROXY`）不命中它（constant/proxy.go:5） | inbound 类型为 TProxy：`IN-TYPE,TPROXY` 类规则会命中 eBPF 流；按名字（NetProxy 的 `inbound: ebpf-in`）路由不受影响 | 用例 `tc_conn::tests::inbound_info_is_tproxy_named` 锁定现状；concord 有 eBPF inbound 类型后改用它并改该用例 |
+| Linux 上 UDP 以 recvmmsg 批读，开 `UDP_GRO` 时一次读出 GRO 合并段再拆分，开 `SO_RXQ_OVFL`（oob_batch_linux.go:69-84） | 每个数据报一次 `recvmsg`（16 KiB 缓冲 + 1024 字节 OOB），不开 GRO/RXQ_OVFL | 推断仅吞吐差异，逐报语义同上游非批路径（listener_udp.go:140-167）；以后移植批读器时加 B 系用例对照 oob_batch_linux.go |
+| `applyTCPAssignment` 把 `ProcessInfo`（按 `SocketCookie` 查 `lookupProcessInfo`）与 shared 路径的 `SourceMACAddress`（`SourceMACValid != 0` 时）写入路由元数据，供进程/MAC 类规则匹配（tc_connection.go:58-65） | 两者已计算（C6：`TcRouteMeta.process_socket_cookie`、`source_mac`）但未放入 FlowMeta：concord @7305c41 `meta.rs::FlowMeta` 无进程属主与源 MAC 字段，进程/MAC 类规则不命中 TC 流 | review §145 小注；concord FlowMeta 加这两个字段后在 `tcp_flow_meta` 传入，并加用例对照 tc_connection.go:58-65 |
