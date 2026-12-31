@@ -21,6 +21,7 @@
 //! | BO6 | LookupFlow: the listener key's error first, then a closed backend is EBADF; otherwise the flow's original destination, source MAC and retained handle (F1/F2) | shared_network_flow.go:17-57 |
 //! | BO7 | ReleaseFlow: a closed backend does nothing; the last reference defers the release by its grace and wakes the janitor when the queue was idle (`flowWake`, one pending signal) | shared_network_flow_release.go:134-150, 177-188, 232-247 |
 //! | BO8 | Close forgets every flow record, the release queue and both scans | shared_network_backend.go:536-549 |
+//! | BO9 | one backend for the plane and the listeners: [`SharedBackendRef`] is the plane's backend (every op the backend's own, under its lock) and its [`SharedFlowBackend`] the one the listeners look flows up in and release them to | shared_network_backend.go:47-85 (one `*SharedPacketRewriteBackend`); sing-box shared_rewrite.go:228-234 |
 //!
 //! Decision (推断): the purge's counts and completeness are dropped at the trait, as
 //! shared_rewrite_dataplane.go:496-503 reads only the error.
@@ -277,6 +278,97 @@ impl<R: SharedLoadedRuntime + SharedFlowRuntime> SharedRewriteBackend<R> {
         }
         let now = crate::shared_flow_release::monotonic_ns(std::time::Instant::now());
         self.book.release(flow, now);
+    }
+}
+
+/// BO9: what the shared listeners call on the backend (`LookupFlow`, `ReleaseFlow`).
+pub trait SharedFlowBackend: Send + Sync {
+    fn lookup_flow(
+        &self,
+        protocol: u8,
+        client: std::net::SocketAddr,
+        token_destination: std::net::SocketAddr,
+    ) -> Result<(std::net::SocketAddr, Vec<u8>, crate::shared_network::FlowHandle), TcError>;
+    fn release_flow(&self, flow: &crate::shared_network::FlowHandle);
+}
+
+impl<R> SharedFlowBackend for std::sync::Mutex<SharedRewriteBackend<R>>
+where
+    R: SharedLoadedRuntime + SharedFlowRuntime + Send,
+{
+    fn lookup_flow(
+        &self,
+        protocol: u8,
+        client: std::net::SocketAddr,
+        token_destination: std::net::SocketAddr,
+    ) -> Result<(std::net::SocketAddr, Vec<u8>, crate::shared_network::FlowHandle), TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).lookup_flow(protocol, client, token_destination)
+    }
+    fn release_flow(&self, flow: &crate::shared_network::FlowHandle) {
+        self.lock().unwrap_or_else(|e| e.into_inner()).release_flow(flow)
+    }
+}
+
+/// BO9: the backend shared by the plane and the listeners.
+pub struct SharedBackendRef<R>(pub std::sync::Arc<std::sync::Mutex<SharedRewriteBackend<R>>>);
+
+impl<R> Clone for SharedBackendRef<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<R> SharedBackendRef<R> {
+    pub fn new(backend: SharedRewriteBackend<R>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(backend)))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedRewriteBackend<R>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<R> SharedRewriteBackendOps for SharedBackendRef<R>
+where
+    R: SharedLoadedRuntime + SharedFlowRuntime + Send + 'static,
+{
+    fn update_host_addresses(&mut self, host: &[std::net::IpAddr]) -> Result<(), TcError> {
+        SharedRewriteBackendOps::update_host_addresses(&mut *self.lock(), host)
+    }
+    fn enable(&mut self) -> Result<(), TcError> {
+        SharedRewriteBackendOps::enable(&mut *self.lock())
+    }
+    fn disable(&mut self) -> Result<(), TcError> {
+        SharedRewriteBackendOps::disable(&mut *self.lock())
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        SharedRewriteBackendOps::close(&mut *self.lock())
+    }
+    fn is_closed(&self) -> bool {
+        SharedRewriteBackendOps::is_closed(&*self.lock())
+    }
+    fn requires_rebuild(&self) -> bool {
+        SharedRewriteBackendOps::requires_rebuild(&*self.lock())
+    }
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        SharedRewriteBackendOps::icmp_echo_reply_enabled(&*self.lock())
+    }
+    fn purge_interface_flows(&mut self, ifindex: u32, limit: u32) -> Result<(), TcError> {
+        SharedRewriteBackendOps::purge_interface_flows(&mut *self.lock(), ifindex, limit)
+    }
+    fn proxy_capacity(&self) -> u32 {
+        SharedRewriteBackendOps::proxy_capacity(&*self.lock())
+    }
+    fn ingress_program_fd(&self) -> i32 {
+        SharedRewriteBackendOps::ingress_program_fd(&*self.lock())
+    }
+    fn egress_program_fd(&self) -> i32 {
+        SharedRewriteBackendOps::egress_program_fd(&*self.lock())
+    }
+    fn icmp_program_fd(&self) -> i32 {
+        SharedRewriteBackendOps::icmp_program_fd(&*self.lock())
+    }
+    fn flow_backend(&self) -> Option<std::sync::Arc<dyn SharedFlowBackend>> {
+        Some(self.0.clone())
     }
 }
 
