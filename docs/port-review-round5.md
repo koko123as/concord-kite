@@ -2880,3 +2880,13 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - CI：bbca0eb 推到 wip/ci/r18-b6-shared-2（推送 wip/* 不触发 release.yml，需 dispatch；读时未见 run，推断）。
 
 **结论：a877dae 通过、可随批；bbca0eb 除 F5/F6/flush 的 removed+错误并存问题外通过——SF-1 一次修三处后 B6 第 3–4 步整体通过。**
+
+## §157 第十八轮：审 B1d 第 1 步 wip/feat/r18-b1d @2cfa684（tcPacketWriter W1–W7）（review-r18 第 2 段，约 22:55 CST）
+
+范围（确认）：基于作废旧批 32 b0898d9；只改 native/core-ebpf/udp-nat/src/{lib.rs,tc_packet_writer.rs,tc_packet_writer_tests.rs}（+469/−1）；零 Go；作者合规。
+
+1. **一致（确认）**：对照 sing-box e04d310 protocol/ebpf/tc_connection.go:221-327——`WritePacket`：binding 失败→rejected 丢弃（:230-235）；池满→限流告警+rejected，其它池错误原样返回（:236-245、:316-323，告警文本一致）；发往 `key.Source`（:247）。`ensureReplyBinding` 三个错误文本与顺序、「无自定义工厂且 binding 无 tcReturn 才取 backend 并 retain」、无 backend 文本（:251-279）一致。`DatagramWriteResult` 的分类（EMSGSIZE=ErrPacketTooBig→too_large，ENOBUFS/ENOMEM→busy，其它致命；common/udpio/write_error.go:25-53，sing network/packet_errno_posix.go:7）一致。批：空批 os.ErrInvalid（:282-286）、按 destination 首见顺序分组（udp_batch_scratch.go）、每组 binding 失败/池满整组 rejected 后继续、其它池错误并入、rejected 最后合并（:287-312）一致。
+2. **须修 W-1（确认，行为分歧）**：每组的发送上游是 `entry.writer.WritePacketBatch`——回复池给每个 socket 配的是无 GSO 的 OOB sendmmsg 写器（udp_reply_socket_pool.go:78-85 → udpio oob_batch_linux.go:430-484、:492-525）。其语义：①逐个 drop 只跳过当前包继续（drops.Add），**遇到非 drop 的 errno 立即停止该组、剩余包不发**，返回 `sendmmsg` 系统调用错误；②该组的 drop 汇总为**一个** `DatagramWriteDrops{Busy, TooLarge}` 再与致命错误 errors.Join（:480-483）；③EAGAIN 交 netpoll 等待而非丢弃。端口（tc_packet_writer.rs `write_batch` 内 `for data in group`）逐包 `send_to`，致命错误后**仍继续发送剩余包**，且每个 drop 各推一个 `WriteError::Drops`。修法：组内遇 `WriteError::Fatal` 即 break；组内 drop 累加成一个 WriteDrops 后与致命错误合并；单测「组内第 2 包致命 → 第 3 包未发、结果=drops(1 busy)+fatal」。③取决于工厂建的 socket 是否非阻塞——若非阻塞，WouldBlock 不能当致命错误，须等待可写（建议在工厂/ReplySend 注释里定下阻塞语义，推断）。
+3. 非阻塞（推断）：单包路径的 `lease.value().socket()` 为 None 时报 "use of closed network connection"，上游无此分支（entry.conn 恒非 nil），属端口 lease 模型的防御，可接受但宜注明。
+
+**结论：2cfa684 有条件——修 W-1（组内致命即停 + 组内 drop 汇总）后通过；入批需叠到批 32b/c 之上（基点为作废的 b0898d9）。**
