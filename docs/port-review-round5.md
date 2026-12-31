@@ -1915,3 +1915,36 @@ fab2ee6（B7，native_load.rs NL1–NL4）：
 - 零 Go（确认）；身份 fk-box bot、Conventional 正确。b8 上无 CI run（三个 SHA 查 workflow_runs 均 0）；B5 自报本机 tc 483/15 + goref 14、probe 101/5 + goref_qj 1（未复跑），合入 integrate 时以 PR #36 run 为准。
 
 结论：**42feadc、df2077b 通过 @df2077b（确认，只看合并是否干净）**。
+
+## 112. R7（续）wip/feat/b1b-b6 83fc83e（S4 修复后 reply MTU 回写）+ d91438f（§107 必改 LP4 SOCKMAP 特权用例；S2–S4 断言按 run 52951396922 修正）— 通过 @d91438f，§107 必改已关闭（review-112）
+
+审的 SHA：83fc83e、d91438f（6eedbf4 之后 b6 上仅此两个提交，远端头 d91438f）。对照 sing-ebpf 57b271b internal/core/tc.go:795-860、native/tc.bpf.c:85、:281，runtime/tc_reconcile.go:230-239、:550-577，runtime/tc_topology.go:11-38。读代码 + 读 CI，未本机编译。
+
+CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5adfce2890956b4d327，workflow_dispatch，attempt 1）**completed / success**，7 个作业全部 success（确认）：
+- core（job 163944873444）success：xtask build-core --prepare / build-core、bpfel nightly 构建、xtask stackcheck 均过。
+- core-ebpf（job 163944873793）success：`cargo fmt --all --check` 过；core-ebpf-tc lib 479 passed / 18 ignored；同作业的 tc `--ignored` 特权步里 `lp4_sockmap_by_fd_over_the_kernel ... ok`。
+- core-ebpf-privileged-tc（job 163944873966）success：「Privileged core-ebpf-tc tests (sudo)」18 passed / 0 failed（runner = `sudo -E env KITE_EBPF_PRIV=1`，`-- --ignored --test-threads=1`），含 `listener_prod::tests::lp4_sockmap_by_fd_over_the_kernel ... ok`、`dataplane_prod::tests::privileged_paths::s2_s3_start_success_path ... ok`、`s4_runtime_calls_success_path ... ok`；「Delivery hook / handle kernel steps (REQUIRE)」8 passed（内核 CONFIG_NETKIT=y，hp2_hp4_netkit_links 未 skip）。
+- core-ebpf-ext（job 163944873716）、concordd（163944874119）、panel（163944873704）、build（163950361761）success。
+- 对照：上一 run 52951396922 @6eedbf4 的 core-ebpf-privileged-tc 在特权步失败（core / core-ebpf / build 被取消）；d91438f 正是按它修正 S2–S4 断言（确认）。
+
+逐提交：
+- 83fc83e（确认）：S4 在健康平面上把 sbv0a MTU 改为 1400 后 `repair_infrastructure`，断言 `plane.reply_mtu == 1400` 且 delivery 的 `reply_mtu == 1400`、修复后仍健康。对应 tc_reconcile.go:562-568 `d.replyMTU, d.delivery.replyMTU = mtu, mtu`（只在 namespace≠nil 时，用例在隔离 netns 中跑）。注释引用 564-570 与上游行号对得上（偏差 ≤2 行，可接受）。CI 已过。
+- d91438f S2–S4（确认）：
+  - filter 名改为匹配 `sb_tc_local`（tc 打印的 TCA_BPF_NAME），由 run 52951396922 的真实输出得出，属测试断言修正，不改产品代码。
+  - S4 原断言「空本地接口 → attachment_state_changed 为真、filters 被拆」与上游相反：tc_reconcile.go:234-238 `retainLocalAttachmentStates` 在本地接口为空（移动网络切换）时保留旧的 local attachment，tc_topology.go:11-38 对 local 且 LinkByName 仍在的接口照常查 filters → 无变化。新断言（空 → 不变、仍 1 个 attachment、filter 仍在；改到 sbv0b → 变化、只在 sbv0b、sbv0a 上消失；再回 sbv0a）与上游一致，且比原用例多覆盖了「迁移到新接口」路径。不是削弱用例求绿（确认）。
+- d91438f LP4 特权用例 `lp4_sockmap_by_fd_over_the_kernel`（确认）：
+  - 真实覆盖生产路径：直接构造 `FdListenerMap(MapFd)`，调用的就是 aya_load.rs:326 交给 TcObjectParts 的同一实现（listener_prod.rs:38-46，BPF_MAP_UPDATE_ELEM(BPF_ANY) / DELETE_ELEM，裸 errno → `KernelError::errno`）。
+  - 自建 map 参数与对象一致：BPF_MAP_TYPE_SOCKMAP(15)、key/value 4/4、max_entries 4，对应 tc.bpf.c:281 `MAP(tc_listener_sockets, __u32, __u32, BPF_MAP_TYPE_SOCKMAP, SB_TC_LISTENER_COUNT)` 与 :85 `SB_TC_LISTENER_COUNT 4U`。
+  - 断言：监听 TCP 与已绑定 UDP 的 SO_PROTOCOL；TCP4/UDP4 写入成功（tc.go:833 / 856-860）；BPF_ANY 原地替换；删槽成功、再删空槽为 ENOENT 或 EINVAL（tc.go:814-816 的注释与忽略条件一致）；未 listen 的 TCP 套接字写入得 EOPNOTSUPP，且错误文本等于 Go errno 文本（tc.go:823 `errors.Is(err, unix.EOPNOTSUPP)` 触发 direct-listener reload 的那个 errno）。
+  - 在 run 52952305255 中真实跑过并通过：两个特权步都列出 `... ok`，特权用例数 15→18（+lp4 外加 S2/S4 已在此前计入，见 job 日志，确认）；runner 显式设置 KITE_EBPF_PRIV=1，因此用例开头的「未设变量即 return」分支不会走到（确认，依据 runner 配置）。
+  - listener_prod.rs 模块头 LP4 行改为指名该用例与 core-ebpf-privileged-tc，§107 指出的不实描述已消除。
+- 行为清单与上游注释（确认）：LP1–LP4 每行都注 tc.go 行号；新用例 doc 注释含 tc.go:833、856-860、823-831、815-816；S4 注释含 tc_reconcile.go:235-238 / 564-570、tc_topology.go:11-38。逐一与 /tmp/up 57b271b 比对，行号准确（815-816 实为 814-816 的 if 头与条件，可接受）。
+- MIGRATION.md（确认）：两提交未删、未跳过任何用例，无需新登记；direct-listener reload 缺口仍登记在 MIGRATION.md「core-ebpf：B7 原生 netkit 加载与 direct-listener reload 未完成部分」节（tc.go:824-833、954-980）。
+- 零 Go（确认）：`git ls-files | grep -E '\.go$|go\.(mod|sum)$'` @d91438f 为空。身份 fk-box bot、Conventional Commits（`test(core-ebpf-tc): …`）、无 Co-authored-by（确认）。
+
+非阻塞：
+1. LP4 只测 IPv4 键（TCP4/UDP4）；TCP6/UDP6 键与 MPTCP 删槽路径（tc.go:813-821）没有内核用例。键只是不同的 u32 下标，推断风险低；MPTCP 依赖 runner 内核开 CONFIG_MPTCP，可随 A4（B7 direct-listener reload 特权用例）一起补（推断）。
+2. 特权用例「未设 KITE_EBPF_PRIV 即 return 并判过」是全仓一致的模式；若日后有人改 workflow runner 去掉该变量，18 个用例会静默变空跑。建议 workflow 在特权步后 grep `test result: ok. 18 passed` 或每个用例在未设变量时 panic 于 CI 环境（推断，非本批范围）。
+3. §110 非阻塞（NL1 未测 rebuild_required）仍开着，归 T7。
+
+结论：**83fc83e 通过、d91438f 通过（确认）；§107 必改已关闭（确认：lp4_sockmap_by_fd_over_the_kernel 真实覆盖 FdListenerMap SOCKMAP update/delete，并在 run 52952305255 的特权 tc `--ignored` 中跑过且通过）。wip/feat/b1b-b6 整体 @d91438f 通过，可合入 integrate（依据 §107/§110/§112）**。b6 已含 b2r@3a44ac3（990bb31），integrate 已在批21 合入 b2r，合入顺序无阻碍（推断：未做 merge-tree 试合）。
