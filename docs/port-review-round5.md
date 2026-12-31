@@ -2745,3 +2745,26 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 本机结果（确认，aarch64 内核 6.12，sudo）：`CK_ISO_CASES=4096` → 1 passed，12288 次调用（2961 healthy、8198 unhealthy、1129 出错），2961 例修复后 healthy；双方出错文本一致的三类：`file exists`、`network is down`、`open /proc/sys/net/ipv4/conf/nope/rp_filter: no such file or directory`。**0 差异，未新增 ISO-n**。
 - Go 驱动在仓库外：/tmp/goref-v1/iso/（sing-ebpf 57b271b 未打补丁 worktree + runtime/zz_goref_iso_driver_test.go + build-iso.sh，GOTOOLCHAIN=auto，未动 HA7、v2d 驱动）；运行：`sudo -n env KITE_EBPF_PRIV=1 CK_GOREF_BIN=/tmp/goref-v1/iso CK_GOREF_REQUIRED=1 CK_ISO_CASES=4096 <goref_isolated_peer 测试二进制>`。无 CK_GOREF_BIN 时 skip，故 CI 不受影响。
 - 未覆盖（推断，留后续）：`inspectIsolatedLinks`/`healthyIsolated`/`repairIsolated(Pair)` 涉及 clsact 过滤器与 netkit/TCX 钩子（本机无 clsact/cls_bpf/netkit）、`tcp_max_tw_buckets` 只读/不存在的可选分支（需特制 /proc）、`createIsolatedTCDeliveryCandidate`（已由 goref_delivery/goref_dk 的 DK6 等部分覆盖）。
+
+## §149 第十八轮：fix/r17-ha7-1 @de1cf596b7d7250f96c5182196031d2bb60ded19（HA7-1 + W7/W8 同类修，父 17ad534）→ **代码通过，与 §146「对齐上游」一致；可入批（需 run 52973394370 的 core/build 收绿）**（review-r18）
+
+范围（确认）：单提交 de1cf59，10 文件 +179/−50：config/ruleset.rs（`PolicyUpdateError.parts` + `single`/`new` 公开、`cause` 清 parts）、tc/error.rs（`TcError::rollback`）、host_policy.rs（`parts`、`rolled_back`、`into_tc_error`、`cause` 清 parts）、backend.rs:291/:320、policy.rs:49-55/:105、policy_update.rs:231、policy_update_goref.rs、三处单测文件与 goref_tc_host_ha7.rs（去掉 `\n`≡` | ` 归一，默认严格）。零 Go。
+
+1. **与 §146 决定逐条核对（确认）**：
+   - a. `TcError::rollback(update, rollback)`：文本 `update\nrollback`（errors.Join，map.go:446-448），parts=[update, rollback]（map.go:451-453 `Unwrap() []error`），kind 取 update 的——与 §146.a 一致；`TcError::cause` 未改（仍丢 parts，对应 E.Cause 的 `Unwrap() error`，sing cause.go:3-14）。
+   - b. host_policy.rs：`with_rollback`（policy_runtime.go:394/407）与 IPv6 失败/IPv4 回滚（policy_runtime.go:359）都走 `rolled_back` 保留两成员；`cause`（policy_runtime.go:351 的 E.Cause）清 parts——新单测 `ha7_1_cause_wrapped_rollback_failure_stays_one_member` 断言被 Cause 包住的回滚失败保持一个成员（内含 `\n`），`ha7_1_rollback_failure_members_are_separate_items` 断言顶层为 ` | ` 三成员且无 `\n`。
+   - c. 调用点：backend.rs:291 HA4/HA5（tc.go:1224-1225）`into_tc_error`；:320 HA7（tc.go:1257-1260）`TcError::rollback(e, restore.into_tc_error())`，restore 若本身是顶层 policyRollbackError 则 parts 递归保留（ExpandAll 递归，multi.go:39-49）；policy.rs `policy_error`（W7，tc.go:1143 直传）保结构、:105 W8（tc.go:1182-1185 `policyUpdateError(err, restoreErr)`）同。ruleset.rs `replace_dual_stack_cidr_policy` 的 IPv4 失败 + IPv6 回滚失败对应 policy_runtime.go:184，两侧 E.Cause（:173/:180/:184 内层）均清 parts，与上游逐行一致。
+   - d. 单测：W7/W8/HA7 均改为逐字断言 ` | ` 展开文本；ruleset 加 `test_policy_update_error_members_ha7_1`。goref_tc_host_ha7.rs 改严格比较（`CK_HA7_STRICT` 接受但忽略），提交说明记严格差分 2048/4096 例 0 差异（采信，推断：本段未复跑，按 §146 要求附了记录）。
+   - e. `HostPolicyError`/`PolicyUpdateError` 加公开字段 `parts`，PartialEq 随之比较；仓内构造点均已改（CI concordd/core-ebpf/ext 编译通过即证，确认）。
+
+2. **policy_update.rs:231 `PolicyUpdateError::new` 的上游对应（确认）**：基线 sing-ebpf 57b271b **无** policy_update.go（§128.3 已确认，`grep -rn 'UpdatePolicy\|rollbackAll' /tmp/up/sing-ebpf` 为空，本段复核确认），故无基线对应物。旧基线 reF1nd/sing-ebpf c897f17c110c125d9a7d3915c9ede699325dfbad（GitHub commit_get 解析出完整 SHA）internal/core/policy_update.go:319-330 `(*policyTransaction).run`：`do` 失败 → `undoErr := tx.rollbackAll()` → 非 nil 时 `policyUpdateError(err, undoErr)`，否则原样返回 err——端口 `Transaction::run`（:228-233）同形，`new` 只是把原手写结构换成带 parts 的构造，文本不变。行为影响：该 parts 的唯一消费点 :444 `TcError::kernel(e.message)` 不读 parts，**对外文本零变化（确认）**。
+
+3. **非阻塞备注（推断，均属旧基线遗留路径，57b271b 无对应，不要求本分支改）**：
+   - 3.1 policy_update.rs:444（c897f17 policy_update.go:610-613 `fail`→`invalidateLocked("compiled policy", err)`）与 :457（c897f17 :682-683 `policyUpdateError(err, rollbackErr)`）仍用 `TcError::kernel(..."\n"...)`，按旧基线应展开为 ` | `。§146.c 曾把这两处列入实施要点，但既然 57b271b 无此路径，按「无基线对应物不存在对齐问题」（§128.3 口径）不改是自洽的；建议在 policy_update.rs 头注补一句「HA7-1 未覆盖：旧基线遗留路径」。
+   - 3.2 `Step::apply` 的 `map_err(|e| PolicyUpdateError { message: …, ..e })`（:211，对应 c897f17 :363-366 的 `E.Cause(err, "update ", label)`）保留了内层 parts，未像 `cause` 那样清空；因 3.1 的消费点不读 parts，当前无可观察影响，但语义上应清空，顺手可改为 `parts: Vec::new()`。
+   - 3.3 `rollback_all` 以 `\n` 连接多个 undo 失败，c897f17 :339-347 为 `E.Errors`（`(a | b)`）；同属旧基线路径，未改。
+   - 3.4 host_policy.rs 中 HA7-1 的 `///` 段写在 `#[derive]` 之后，rustdoc 会合并，无功能影响。
+
+4. **CI（确认，读于 2026-12-31 约 21:50 CST）**：run 52973394370（wip/ci/r17-ha7-1@de1cf59）core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、concordd、panel 成功，core 运行中，build 未出现/未结束。
+
+**结论：de1cf59 代码通过（§146 HA7-1 关闭条件满足：结构保留、严格差分 0 差异记录、W7/W8 同类一并修）；入批 31 的前提是 run 52973394370 剩余作业全绿（integrate 合前自查）。依赖 17ad534，二者同批。**
