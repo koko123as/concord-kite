@@ -278,6 +278,16 @@ struct ControlRaw(CgroupControl);
 // SAFETY: `CgroupControl` is `repr(C)` plain old data without padding (168 bytes, asserted in abi).
 unsafe impl Plain for ControlRaw {}
 
+/// AY4: `updateMap(control_map_fd, 0, control)` (cgroup_program.go:288).
+pub fn write_cgroup_control(maps: &AyaCgroupMaps, control: &CgroupControl) -> Result<(), KernelError> {
+    let fd = match maps.map_fd("cgroup_control") {
+        Some(Ok(fd)) => fd,
+        Some(Err(e)) => return Err(KernelError::other(e.message)),
+        None => return Err(KernelError::other("eBPF object is missing map cgroup_control")),
+    };
+    fd.update(&0u32, &ControlRaw(*control), 0).map_err(|e| KernelError::cilium_map_update(e.0))
+}
+
 /// AY5: a failed `core_ebpf_loader::load` of the program object as [`LoadFailure`]: the kernel
 /// errno of an aya load, otherwise the loader's text without an errno.
 pub fn load_failure(e: &LoadError) -> LoadFailure {
@@ -318,12 +328,7 @@ impl CgroupProgramOps for AyaCgroupProgramOps<'_> {
     type Program = CgroupProgramFd;
 
     fn update_control(&mut self, control: &CgroupControl) -> Result<(), KernelError> {
-        let fd = match self.maps.map_fd("cgroup_control") {
-            Some(Ok(fd)) => fd,
-            Some(Err(e)) => return Err(KernelError::other(e.message)),
-            None => return Err(KernelError::other("eBPF object is missing map cgroup_control")),
-        };
-        fd.update(&0u32, &ControlRaw(*control), 0).map_err(|e| KernelError::cilium_map_update(e.0))
+        write_cgroup_control(self.maps, control)
     }
 
     fn load(
