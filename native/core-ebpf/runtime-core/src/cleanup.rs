@@ -13,30 +13,146 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// sing `E.Errors`: drop empties, flatten nothing (callers pass leaf texts), de-duplicate by text;
-/// one error is itself, several are `(a | b)`.
-pub fn join_errors<I, S>(errors: I) -> Option<String>
+/// A sing `error` as the cleanup paths pass it on: one text, or a sing `multiError`
+/// (sing `common/exceptions/multi.go:11-22`) whose parts a later [`join_errors`] expands instead of
+/// nesting (`multi.go:40-50` Expand/ExpandAll). The text is the `Error()` string either way, so the
+/// value reads, compares and derefs as that text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingError {
+    text: String,
+    /// What `Expand` yields: the text itself for one error, the (expanded) members of a
+    /// `multiError`, an `errors.Join` or an `E.Cause1`.
+    parts: Vec<String>,
+}
+
+impl SingError {
+    /// One error that `Expand` keeps whole: one without `Unwrap() []error` (sing `E.New`,
+    /// `E.Cause` of anything, `cause.go:3-14`). A Go `errors.Join` or `E.Cause1` result
+    /// implements `MultiError` (`error.go:21-23`) and is expanded: build it with [`Self::go_join`] /
+    /// [`Self::cause1`], not from its text.
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        SingError { parts: vec![text.clone()], text }
+    }
+
+    /// Go `errors.Join` (errors/join.go): nil dropped, no de-duplication, the members' texts
+    /// joined by a newline; `E.Errors` expands it into its members' parts (multi.go:40-47, its
+    /// `Unwrap() []error`). `None` when every member is nil, as `errors.Join` returns nil.
+    pub fn go_join<I, E>(errors: I) -> Option<SingError>
+    where
+        I: IntoIterator<Item = Option<E>>,
+        E: Into<SingError>,
+    {
+        let members: Vec<SingError> = errors.into_iter().flatten().map(Into::into).collect();
+        if members.is_empty() {
+            return None;
+        }
+        let text = members.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+        Some(SingError { text, parts: members.into_iter().flat_map(|m| m.parts).collect() })
+    }
+
+    /// sing `E.Cause1(err, cause)` (error.go:36-41, cause.go:16-27): `err: cause`, expanded by
+    /// `E.Errors` into both (its `Unwrap() []error` is `[err, cause]`).
+    pub fn cause1(err: impl Into<SingError>, cause: impl Into<SingError>) -> SingError {
+        let (err, cause) = (err.into(), cause.into());
+        SingError { text: format!("{}: {}", err.text, cause.text), parts: [err.parts, cause.parts].concat() }
+    }
+
+    /// `multi.go::Expand`: the parts a joining `E.Errors` takes from this error.
+    pub fn parts(&self) -> &[String] {
+        &self.parts
+    }
+
+    /// Whether `Expand` opens this error into more than one part (a sing `multiError`, or a
+    /// `go_join` / `cause1` of two or more errors).
+    pub fn is_multi(&self) -> bool {
+        self.parts.len() > 1
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for SingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for SingError {}
+
+impl std::ops::Deref for SingError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl From<String> for SingError {
+    fn from(text: String) -> Self {
+        SingError::new(text)
+    }
+}
+
+impl From<&str> for SingError {
+    fn from(text: &str) -> Self {
+        SingError::new(text)
+    }
+}
+
+impl From<SingError> for String {
+    fn from(e: SingError) -> String {
+        e.text
+    }
+}
+
+impl PartialEq<str> for SingError {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for SingError {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for SingError {
+    fn eq(&self, other: &String) -> bool {
+        &self.text == other
+    }
+}
+
+/// sing `E.Errors` (`common/exceptions/multi.go:24-38`): nil dropped, every `multiError` expanded
+/// into its parts (ExpandAll; a `Cause` of one stays whole, `cause.go:3-14` unwraps to a single
+/// error), de-duplicated by text keeping the first, then none, the one error itself, or a
+/// `multiError` printed `(a | b)`.
+pub fn join_errors<I, E>(errors: I) -> Option<SingError>
 where
-    I: IntoIterator<Item = Option<S>>,
-    S: Into<String>,
+    I: IntoIterator<Item = Option<E>>,
+    E: Into<SingError>,
 {
     let mut uniq: Vec<String> = Vec::new();
     for e in errors.into_iter().flatten() {
-        let e = e.into();
-        if !uniq.contains(&e) {
-            uniq.push(e);
+        for part in e.into().parts {
+            if !uniq.contains(&part) {
+                uniq.push(part);
+            }
         }
     }
     match uniq.len() {
         0 => None,
-        1 => uniq.pop(),
-        _ => Some(format!("({})", uniq.join(" | "))),
+        1 => uniq.pop().map(SingError::new),
+        _ => Some(SingError { text: format!("({})", uniq.join(" | ")), parts: uniq }),
     }
 }
 
-/// sing `E.Cause(err, msg)`
-pub fn cause(err: impl AsRef<str>, msg: &str) -> String {
-    format!("{msg}: {}", err.as_ref())
+/// sing `E.Cause(err, msg)` (`error.go:29-34`): one error again, whatever `err` was, so a later
+/// `E.Errors` keeps it whole.
+pub fn cause(err: impl std::fmt::Display, msg: &str) -> String {
+    format!("{msg}: {err}")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -47,14 +163,14 @@ pub fn cause(err: impl AsRef<str>, msg: &str) -> String {
 /// (registry.go::Entry). Identity is the allocation: the same `Arc` retained twice is one entry.
 pub trait CleanupEntry: Send + Sync {
     /// registry.go::Entry.Close (named apart from the owners' own `close`).
-    fn close_entry(self: Arc<Self>) -> Result<(), String>;
+    fn close_entry(self: Arc<Self>) -> Result<(), SingError>;
 }
 
 /// registry.go::New for a plain closure.
-pub struct FnEntry<F: Fn() -> Result<(), String> + Send + Sync>(pub F);
+pub struct FnEntry<F: Fn() -> Result<(), SingError> + Send + Sync>(pub F);
 
-impl<F: Fn() -> Result<(), String> + Send + Sync> CleanupEntry for FnEntry<F> {
-    fn close_entry(self: Arc<Self>) -> Result<(), String> {
+impl<F: Fn() -> Result<(), SingError> + Send + Sync> CleanupEntry for FnEntry<F> {
+    fn close_entry(self: Arc<Self>) -> Result<(), SingError> {
         (self.0)()
     }
 }
@@ -101,8 +217,10 @@ impl CleanupRegistry {
     }
 
     /// registry.go::Retry — calls a snapshot without holding the registry lock; a successful
-    /// callback releases its own entry as part of its owner's normal Close.
-    pub fn retry(&self) -> Result<(), String> {
+    /// callback releases its own entry as part of its owner's normal Close. Every entry's error
+    /// goes through one `E.Errors`, so an inbound's `(a | b)` close error is expanded into the
+    /// registry's error rather than nested in it.
+    pub fn retry(&self) -> Result<(), SingError> {
         let snapshot: Vec<Arc<dyn CleanupEntry>> = self.entries.lock().unwrap().clone();
         let errors = snapshot.into_iter().map(|e| e.close_entry().err());
         join_errors(errors).map_or(Ok(()), Err)
@@ -157,7 +275,7 @@ pub fn global() -> &'static CleanupRegistry {
 /// What an inbound owns, as `Close` sees it.
 pub trait InboundResources: Send {
     /// lifecycle_close.go::closeResources
-    fn close_resources(&mut self) -> Result<(), String>;
+    fn close_resources(&mut self) -> Result<(), SingError>;
     /// lifecycle_retry.go::retainsResources
     fn retains_resources(&self) -> bool;
 }
@@ -181,7 +299,7 @@ impl<R: InboundResources + 'static> InboundLifecycle<R> {
     /// lifecycle_close.go::Close. The inbound is recorded before anything is released, so a
     /// concurrent initialize retrying the registry waits on `lifecycleAccess` for this Close instead
     /// of missing what it retains; it leaves the registry only once nothing is retained.
-    pub fn close(self: &Arc<Self>) -> Result<(), String> {
+    pub fn close(self: &Arc<Self>) -> Result<(), SingError> {
         let entry = self.retained_cleanup_entry();
         self.registry.retain(&entry);
         let mut resources = self.lifecycle.lock().unwrap();
@@ -194,7 +312,7 @@ impl<R: InboundResources + 'static> InboundLifecycle<R> {
 
     /// lifecycle_close.go::cleanupStartFailure — the same teardown under the lifecycle lock,
     /// without registration (startInbound's caller combines the error).
-    pub fn cleanup_start_failure(&self) -> Result<(), String> {
+    pub fn cleanup_start_failure(&self) -> Result<(), SingError> {
         self.lifecycle.lock().unwrap().close_resources()
     }
 
@@ -209,7 +327,7 @@ impl<R: InboundResources + 'static> InboundLifecycle<R> {
 }
 
 impl<R: InboundResources + 'static> CleanupEntry for InboundLifecycle<R> {
-    fn close_entry(self: Arc<Self>) -> Result<(), String> {
+    fn close_entry(self: Arc<Self>) -> Result<(), SingError> {
         InboundLifecycle::close(&self)
     }
 }
@@ -243,20 +361,20 @@ pub fn close_process_tracker_owner<T: ProcessTrackerOwner>(tracker: Option<T>) -
 
 /// lifecycle_resources.go::cgroupBackendCloser — what the reclaim needs of a retained backend.
 pub trait CgroupBackendCloser {
-    fn close(&mut self) -> Result<(), String>;
+    fn close(&mut self) -> Result<(), SingError>;
     fn is_closed(&self) -> bool;
     fn cgroup_path(&self) -> String;
 }
 
 /// lifecycle_resources.go::reclaimCgroupBackendState — retries the close and reports whether it
 /// finished. A backend that still will not close is reported as still attached.
-pub fn reclaim_cgroup_backend_state<B: CgroupBackendCloser + ?Sized>(backend: &mut B) -> (bool, Option<String>) {
+pub fn reclaim_cgroup_backend_state<B: CgroupBackendCloser + ?Sized>(backend: &mut B) -> (bool, Option<SingError>) {
     let close_err = backend.close().err();
     if backend.is_closed() {
         return (true, close_err);
     }
     let still = format!("cgroup eBPF backend from a previous run is still attached to {}", backend.cgroup_path());
-    (false, join_errors([Some(still), close_err]))
+    (false, join_errors([Some(SingError::new(still)), close_err]))
 }
 
 /// The inbound's cgroup backend under `cgroupBackendAccess`.
@@ -295,7 +413,7 @@ impl<B> CgroupBackendSlot<B> {
     /// instance stays owned) and the error says what is actually wrong, instead of letting the
     /// cgroup lock failure of the next prepare report it as someone else's cgroup.
     /// `decide` is `reclaimCgroupBackendState` (a parameter so tests drive both outcomes).
-    pub fn reclaim(&self, decide: impl FnOnce(&mut B) -> (bool, Option<String>)) -> Result<(), String> {
+    pub fn reclaim(&self, decide: impl FnOnce(&mut B) -> (bool, Option<SingError>)) -> Result<(), SingError> {
         let Some(mut retained) = self.take() else {
             return Ok(());
         };
@@ -311,9 +429,9 @@ impl<B> CgroupBackendSlot<B> {
     /// backend is assigned only once `prepare` (commonEBPF.PrepareCgroup) succeeded.
     pub fn prepare(
         &self,
-        decide: impl FnOnce(&mut B) -> (bool, Option<String>),
-        prepare: impl FnOnce() -> Result<B, String>,
-    ) -> Result<(), String> {
+        decide: impl FnOnce(&mut B) -> (bool, Option<SingError>),
+        prepare: impl FnOnce() -> Result<B, SingError>,
+    ) -> Result<(), SingError> {
         self.reclaim(decide)?;
         let backend = prepare()?;
         self.set(Some(backend));

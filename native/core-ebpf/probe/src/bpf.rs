@@ -37,30 +37,82 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// Go `unix.Errno.Error()` text for the errnos the probe meets.
+/// Go `unix.Errno.Error()` (syscall_unix.go:110-118 over zerrors_linux_arm64.go:1633-1765) for the
+/// errno of a call outside bpf(2) (setrlimit, getrlimit, socket, setsockopt): ENOTSUPP (524) is
+/// out of the table, so `errno 524`.
 pub fn errno_text(e: i32) -> String {
-    match e {
-        libc::EPERM => "operation not permitted".into(),
-        libc::ENOENT => "no such file or directory".into(),
-        libc::ESRCH => "no such process".into(),
-        libc::E2BIG => "argument list too long".into(),
-        libc::EACCES => "permission denied".into(),
-        libc::EFAULT => "bad address".into(),
-        libc::EBUSY => "device or resource busy".into(),
-        libc::ENODEV => "no such device".into(),
-        libc::EINVAL => "invalid argument".into(),
-        libc::ENOMEM => "cannot allocate memory".into(),
-        libc::ENOSYS => "function not implemented".into(),
-        libc::ENOPROTOOPT => "protocol not available".into(),
-        libc::EOPNOTSUPP => "operation not supported".into(),
-        524 => "unknown error 524".into(),
-        other => std::io::Error::from_raw_os_error(other).to_string(),
+    crate::go_errno::go_errno_text(e as i64)
+}
+
+/// cilium internal/sys/syscall.go:13 `ENOTSUPP = unix.Errno(524)`.
+pub const ENOTSUPP: i32 = 524;
+
+/// The text of a bpf(2) errno as cilium/ebpf reports it: every bpf(2) failure is a
+/// `wrappedErrno` (internal/sys/syscall_other.go:44-46), whose `Error()` (internal/sys/syscall.go:
+/// 200-205) words ENOTSUPP as `operation not supported` and any other errno as `unix.Errno`.
+pub fn bpf_errno_text(e: i32) -> String {
+    if e == ENOTSUPP {
+        return "operation not supported".into();
     }
+    errno_text(e)
+}
+
+/// cilium `Map.Update`'s error text (map.go:1072-1074 `"update: %w"` over syscalls.go:172-194
+/// wrapMapError): ENOENT / EEXIST / ENOTSUPP become ErrKeyNotExist / ErrKeyExist /
+/// ErrNotSupported (syscalls.go:25-27, map.go:28-29, internal/feature.go:13), E2BIG gets
+/// `key too big for map: `, anything else is the wrappedErrno.
+pub fn map_update_error_text(e: i32) -> String {
+    let text = match e {
+        libc::ENOENT => "key does not exist".into(),
+        libc::EEXIST => "key already exists".into(),
+        ENOTSUPP => "not supported".into(),
+        libc::E2BIG => format!("key too big for map: {}", bpf_errno_text(e)),
+        _ => bpf_errno_text(e),
+    };
+    format!("update: {text}")
+}
+
+/// cilium `NewMap`'s error text for the LPM probe map (`LPMTrie`, `BPF_F_NO_PREALLOC`, one
+/// entry): map.go:383 `"creating map: %w"` over :654 handleMapCreateError, which adds the memlock
+/// hint to EPERM (:678-680) and otherwise ends in :733 `"map create: %w"`. The EINVAL hints
+/// (:682-695) do not apply to this spec (max entries 1, LPMTrie must have no-prealloc,
+/// types.go:180-186); the no-prealloc feature check (:718-722) passes on every kernel with LPM
+/// tries (推断: Linux >= 4.6), so it is not reproduced.
+pub fn lpm_map_create_error_text(e: i32) -> String {
+    if e == libc::EPERM {
+        return format!(
+            "creating map: map create: {} (MEMLOCK may be too low, consider rlimit.RemoveMemlock)",
+            bpf_errno_text(e)
+        );
+    }
+    format!("creating map: map create: {}", bpf_errno_text(e))
 }
 
 /// A raw errno as a probe error, with `context: <errno text>`.
 pub fn errno_error(context: &str, e: i32) -> ProbeError {
     ProbeError::errno(e, format!("{context}: {}", errno_text(e)))
+}
+
+/// A bpf(2) errno as a probe error, with `context: <cilium wrappedErrno text>`.
+pub fn bpf_errno_error(context: &str, e: i32) -> ProbeError {
+    ProbeError::errno(e, format!("{context}: {}", bpf_errno_text(e)))
+}
+
+/// N-P1: an inconclusive cilium feature probe, internal/feature.go:152-155
+/// `"detect support for %s: %w"` with the feature's name (map types features/map.go:259-261,
+/// program types features/prog.go:200-201: the type's String()).
+fn detect_support(name: &str) -> String {
+    format!("detect support for {name}")
+}
+
+/// A failed BPF_PROG_LOAD of a feature probe as cilium words it: prog.go:540 / 589
+/// `ErrorWithLog("load program", err, log)` = "load program: <errno>" (internal/errors.go:79;
+/// the verifier log is not reproduced, 推断: the probes' failures that reach here carry none),
+/// with the memlock hint on EPERM before the verifier ran (prog.go:551-556).
+fn load_program_error(context: &str, e: i32, empty_log: bool) -> ProbeError {
+    let hint =
+        if e == libc::EPERM && empty_log { " (MEMLOCK may be too low, consider rlimit.RemoveMemlock)" } else { "" };
+    ProbeError::errno(e, format!("{context}: load program: {}{hint}", bpf_errno_text(e)))
 }
 
 fn not_supported(what: &str) -> ProbeError {
@@ -226,7 +278,7 @@ pub fn classify_map_create(map: BpfMapType, result: Result<(), i32>) -> Result<(
     match result {
         Ok(()) => Ok(()),
         Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("map type {}", map.as_str()))),
-        Err(e) => Err(errno_error(&format!("map type {}", map.as_str()), e)),
+        Err(e) => Err(bpf_errno_error(&detect_support(map.as_str()), e)),
     }
 }
 
@@ -235,7 +287,7 @@ pub fn classify_prog_type_load(program: BpfProgramType, result: Result<(), i32>)
     match result {
         Ok(()) => Ok(()),
         Err(libc::EINVAL | libc::E2BIG) => Err(not_supported(&format!("program type {}", program.as_str()))),
-        Err(e) => Err(errno_error(&format!("program type {}", program.as_str()), e)),
+        Err(e) => Err(load_program_error(&detect_support(program.as_str()), e, false)),
     }
 }
 
@@ -259,7 +311,13 @@ pub fn classify_helper_load(
         {
             Err(not_supported(&what))
         }
-        Err((e, _)) => Err(errno_error(&what, e)),
+        // cilium prog.go:233-236 FeatureCache name; LogLevel 1, so an empty log on EPERM gets the
+        // memlock hint (prog.go:551-556)
+        Err((e, log)) => Err(load_program_error(
+            &detect_support(&format!("Fn{helper:?} for program type {}", program.as_str())),
+            e,
+            log.trim_matches(['\t', '\r', '\u{b}', '\n', ' ', '\0']).is_empty(),
+        )),
     }
 }
 
@@ -277,19 +335,34 @@ pub fn have_program_type(program: BpfProgramType) -> Result<(), ProbeError> {
 }
 
 pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result<(), ProbeError> {
-    let (t, attach) = program_type_attr(program);
-    let insns = [Insn::call(helper_id(helper)), Insn::MOV_R0_0, Insn::EXIT];
-    classify_helper_load(program, helper, prog_load(t, attach, &insns, true).map(drop))
+    helper_probe(have_program_type(program), program, helper, || {
+        let (t, attach) = program_type_attr(program);
+        let insns = [Insn::call(helper_id(helper)), Insn::MOV_R0_0, Insn::EXIT];
+        prog_load(t, attach, &insns, true).map(drop)
+    })
+}
+
+/// N-P3: cilium features/prog.go:240-247 haveProgramHelper probes the program type first and
+/// returns its result unchanged when it is not available (an unknown type is the type's
+/// UnsupportedFeatureError, an inconclusive one its "detect support for <Type>: ..."), before
+/// loading the helper probe.
+pub fn helper_probe(
+    program_type: Result<(), ProbeError>,
+    program: BpfProgramType,
+    helper: BpfHelper,
+    load: impl FnOnce() -> Result<(), (i32, String)>,
+) -> Result<(), ProbeError> {
+    program_type?;
+    classify_helper_load(program, helper, load())
 }
 
 /// kernel_compat.go::probeLPMTrieUpdate — a real one-entry LPM trie update.
 pub fn probe_lpm_trie_update() -> Result<(), String> {
-    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC)
-        .map_err(|e| format!("map create: {}", errno_text(e)))?;
+    let fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 1, 1, BPF_F_NO_PREALLOC).map_err(lpm_map_create_error_text)?;
     let mut key = [0u8; 8];
     key[..4].copy_from_slice(&32u32.to_ne_bytes());
     key[4..].copy_from_slice(&[192, 0, 2, 1]);
-    map_update(&fd, &key, &[1]).map_err(|e| format!("update: {}", errno_text(e)))
+    map_update(&fd, &key, &[1]).map_err(map_update_error_text)
 }
 
 #[cfg(test)]
@@ -304,7 +377,7 @@ mod tests {
         );
         let e = classify_map_create(BpfMapType::LpmTrie, Err(libc::EPERM)).unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EPERM));
-        assert_eq!(e.message, "map type LPMTrie: operation not permitted");
+        assert_eq!(e.message, "detect support for LPMTrie: operation not permitted");
         assert_eq!(
             classify_prog_type_load(BpfProgramType::SkLookup, Err(libc::E2BIG)).unwrap_err().kind,
             ProbeErrorKind::NotSupported
@@ -330,6 +403,79 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind, ProbeErrorKind::Errno(libc::EINVAL));
+    }
+
+    // N-E3: errno text per call path. cilium @862b60f0fc93 (sing-ebpf 57b271b go.mod):
+    // internal/sys/syscall.go:13 ENOTSUPP, :200-205 wrappedErrno.Error(); syscalls.go:172-194
+    // wrapMapError; map.go:1072-1074 "update: %w"; Go syscall_unix.go:110-118 for the rest.
+    #[test]
+    fn errno_text_follows_the_go_call_path() {
+        // outside bpf(2): unix.Errno, 524 is out of zerrors_linux_arm64.go:1633-1765
+        assert_eq!(errno_text(ENOTSUPP), "errno 524");
+        assert_eq!(errno_text(libc::EPERM), "operation not permitted");
+        assert_eq!(errno_text(libc::ENOMEM), "cannot allocate memory"); // musl: "Out of memory"
+        assert_eq!(errno_error("setrlimit", ENOTSUPP).message, "setrlimit: errno 524");
+        // bpf(2): wrappedErrno
+        assert_eq!(bpf_errno_text(ENOTSUPP), "operation not supported"); // syscall.go:201-202
+        assert_eq!(bpf_errno_text(libc::EOPNOTSUPP), "operation not supported"); // :204, zerrors :1726
+        assert_eq!(bpf_errno_text(libc::EPERM), "operation not permitted");
+        let e = classify_map_create(BpfMapType::LpmTrie, Err(ENOTSUPP)).unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ProbeErrorKind::Errno(524), "detect support for LPMTrie: operation not supported")
+        );
+        let e = classify_prog_type_load(BpfProgramType::SkLookup, Err(ENOTSUPP)).unwrap_err();
+        assert_eq!(e.message, "detect support for SkLookup: load program: operation not supported");
+        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((ENOTSUPP, String::new())))
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "detect support for FnSkAssign for program type SchedCLS: load program: operation not supported"
+        );
+        // N-P1: EPERM before the verifier (empty log) gets the memlock hint, prog.go:551-556
+        let e = classify_helper_load(BpfProgramType::SchedCls, BpfHelper::SkAssign, Err((libc::EPERM, "\0".into())))
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "detect support for FnSkAssign for program type SchedCLS: load program: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
+        );
+        let e = classify_prog_type_load(BpfProgramType::SchedCls, Err(libc::EPERM)).unwrap_err();
+        assert_eq!(e.message, "detect support for SchedCLS: load program: operation not permitted"); // LogDisabled
+                                                                                                     // NewMap for the LPM probe (N-P2): map.go:383, :678-680, :733
+        assert_eq!(
+            lpm_map_create_error_text(libc::EPERM),
+            "creating map: map create: operation not permitted (MEMLOCK may be too low, consider rlimit.RemoveMemlock)"
+        );
+        assert_eq!(lpm_map_create_error_text(libc::EINVAL), "creating map: map create: invalid argument");
+        assert_eq!(lpm_map_create_error_text(ENOTSUPP), "creating map: map create: operation not supported");
+        // Map.Update: wrapMapError — ENOTSUPP syscalls.go:185-187, ENOENT :177-179, EEXIST :181-183,
+        // E2BIG :189-191, anything else as is :193
+        assert_eq!(map_update_error_text(ENOTSUPP), "update: not supported");
+        assert_eq!(map_update_error_text(libc::ENOENT), "update: key does not exist");
+        assert_eq!(map_update_error_text(libc::EEXIST), "update: key already exists");
+        assert_eq!(map_update_error_text(libc::E2BIG), "update: key too big for map: argument list too long");
+        assert_eq!(map_update_error_text(libc::ENOMEM), "update: cannot allocate memory");
+    }
+
+    // N-P3: features/prog.go:245-247 — the program type's result comes first.
+    #[test]
+    fn helper_probe_checks_the_program_type_first() {
+        let (p, h) = (BpfProgramType::SkLookup, BpfHelper::SkAssign);
+        let unknown = classify_prog_type_load(p, Err(libc::EINVAL));
+        let mut loaded = false;
+        let e = helper_probe(unknown, p, h, || {
+            loaded = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!loaded);
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ProbeErrorKind::NotSupported, "program type SkLookup: not supported")
+        );
+        let e = helper_probe(classify_prog_type_load(p, Err(libc::EPERM)), p, h, || Ok(())).unwrap_err();
+        assert_eq!(e.message, "detect support for SkLookup: load program: operation not permitted");
+        assert!(helper_probe(Ok(()), p, h, || Err((libc::EACCES, String::new()))).is_ok());
     }
 
     #[test]

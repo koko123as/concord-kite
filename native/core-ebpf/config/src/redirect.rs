@@ -32,8 +32,16 @@ pub fn candidate_family(p: &Prefix) -> Option<Family> {
     }
 }
 
-/// sing `E.Errors`: nil dropped, duplicates (by text) dropped, one error as is, more as `(a | b)`.
-pub fn join_errors(errors: Vec<Error>) -> Option<Error> {
+/// sing `E.Errors` (sing `common/exceptions/multi.go:24-38`) over the conflicts
+/// `SelectRedirectPrefix` collects (redirect_route.go:66-73): nil dropped, duplicates (by text)
+/// dropped, one error as is, more as `(a | b)`.
+///
+/// Every input is one error, never a `multiError`, so ExpandAll has nothing to expand: the
+/// excluded-range conflict is an `E.New`, and `checkRedirectRouteConflict`
+/// (redirect_route_conflict.go:21-62), which `route_conflict` stands for, returns only `E.New` /
+/// `E.Cause`. Crate-private for that reason: a caller with a joined error to join again needs the
+/// expanding join (runtime-core `cleanup::join_errors`), which a text-only [`Error`] cannot carry.
+pub(crate) fn join_errors(errors: Vec<Error>) -> Option<Error> {
     let mut uniq: Vec<String> = Vec::new();
     for e in errors {
         if !uniq.contains(&e.0) {
@@ -207,6 +215,26 @@ mod tests {
             select_redirect_prefix(Family::V6, &c, &[], ok).unwrap_err().0,
             "redirect prefix address family mismatch: 127.128.0.0/9"
         );
+    }
+
+    // redirect_route.go:66-73: `conflictErr = E.Errors(conflictErr, err)` per candidate; the same
+    // route-conflict text for two candidates is kept once (multi.go:30 UniqBy), one conflict left
+    // is that error itself (multi.go:31-34), not `(…)`.
+    #[test]
+    fn select_joins_conflicts_as_incremental_e_errors() {
+        let c = candidates(REDIRECT_IPV4_CANDIDATES);
+        let same = |_: Family, _: &Prefix| Err(Error::new("list routes for eBPF redirect address: EPERM"));
+        assert_eq!(
+            select_redirect_prefix(Family::V4, &c, &[], same).unwrap_err().0,
+            "list routes for eBPF redirect address: EPERM"
+        );
+        let e = select_redirect_prefix(Family::V4, &c, &[Prefix::must("127.128.0.0/9")], same).unwrap_err().0;
+        assert_eq!(
+            e,
+            "(eBPF redirect address 127.128.0.0/9 conflicts with excluded range 127.128.0.0/9 | \
+             list routes for eBPF redirect address: EPERM)"
+        );
+        assert_eq!(join_errors(vec![]), None);
     }
 
     #[test]

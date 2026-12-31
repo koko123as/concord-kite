@@ -119,7 +119,7 @@ fn start_subscribes_and_applies_each_scope_in_order() {
     s.start(&mut h).unwrap();
     assert!(s.local.started && s.shared.started);
     assert_eq!(h.events, ["sub false cn", "sub false ads", "publish"]);
-    assert_eq!(h.warns, ["local.bypass_rule_set: no destination IP CIDR rules found in rule-provider: ads"]);
+    assert_eq!(h.warns, ["local.bypass-rule-set: no destination IP CIDR rules found in rule-provider: ads"]);
     // TC got local then shared; cgroup local; packet_rewrite shared (an empty policy)
     assert_eq!(h.tc.applied, vec![vec![pass("1.0.1.0/24"), pass("192.168.0.0/16")], vec![]]);
     assert_eq!(h.cgroup.applied, vec![vec![pass("1.0.1.0/24"), pass("192.168.0.0/16")]]);
@@ -180,7 +180,7 @@ fn refresh_dirty_refreshes_and_leaves_failures_to_the_loop() {
     s.update_rule_set(false);
     s.refresh_dirty(&mut h);
     assert_eq!((s.local.dirty, s.local.needs_retry, s.local.applied_generation), (false, true, 1));
-    assert_eq!(h.policy_warns, ["refresh local.bypass_rule_set: cgroup busy"]);
+    assert_eq!(h.policy_warns, ["refresh local.bypass-rule-set: cgroup busy"]);
     assert_eq!(h.notified, 1);
     // TC was reverted to the confirmed policy (LIFO revert, :308-312)
     assert_eq!(h.tc.applied.last().unwrap(), &vec![pass("10.0.0.0/8"), pass("192.168.0.0/16")]);
@@ -244,7 +244,7 @@ fn retry_failure_is_recoverable_even_for_a_capacity_error() {
         assert_eq!(s.retry(false, &mut h), PolicyOutcome::Recoverable);
         assert_eq!((s.local.needs_retry, s.local.retry_count), (true, round));
     }
-    assert_eq!(h.policy_warns[0], "retry local.bypass_rule_set: TC eBPF bypass CIDR policy exceeds map capacity");
+    assert_eq!(h.policy_warns[0], "retry local.bypass-rule-set: TC eBPF bypass CIDR policy exceeds map capacity");
     assert_eq!(h.policy_warns.len(), 3);
 }
 

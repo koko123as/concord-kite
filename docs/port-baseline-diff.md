@@ -104,7 +104,7 @@ udp-timeout 回绕）已由 integ 另行登记，交 netproxy，本文件不重�
 - 决定：按钉住版；不可达代码与其测试走退役流程登记，可观察行为须与钉住 action_policy.go 一致（逐函数复核）。归属：netproxy。
 - 完成（N4，feat/netproxy-b4）：删 `config/src/pre_match.rs`；`compile_action_policy`（:118-171）、
   `fake_ip_force_intercept_required`（:187-210）、`needs_lpm_policy`（lifecycle_start.go:564-587）与 runtime-core `start.rs` 同名函数
-  去掉 pre-match 项；常量移入 action_policy.rs（:99-116）。fingerprint / `build_candidate_policy` 属旧 PolicyUpdater，随 N1c/B3 退役。
+  去掉 pre-match 项；常量移入 action_policy.rs（:99-116）。fingerprint / `build_candidate_policy` 属旧 PolicyUpdater，随 N1c/B3 退役；N2 已并入 `compile_action_policy`（e04d310 :118-171）。
   退役用例登记 native/concordd/tests/MIGRATION.md。新单测 `b4_*` 三条。
 
 ## B5 shared packet-rewrite：flow cache 判定与初始目的策略（确认差异）

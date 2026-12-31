@@ -304,7 +304,7 @@ impl StartStage {
             Self::ResolveAndroidUidPolicy => Some("resolve Android UID policy"),
             Self::CompileActionPolicy => Some("compile eBPF policy"),
             // lifecycle_start.go:122-124
-            Self::StartBypassRuleSets => Some("initialize TC eBPF bypass_rule_set"),
+            Self::StartBypassRuleSets => Some("initialize TC eBPF bypass-rule-set"),
             Self::SetupLocalRoutes => Some("configure eBPF redirect routes"),
             _ => None,
         }

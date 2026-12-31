@@ -35,7 +35,9 @@ const BPF_ANY: u64 = 0;
 
 impl ControlWriter for MapControlWriter {
     fn write_bypass_policy(&mut self, policy: &TcBypassPolicy) -> Result<(), KernelError> {
-        self.bypass_marks.update(&0u32, &BypassValue(*policy), BPF_ANY).map_err(|e| KernelError::errno(e.0))
+        // tc.go:688 `bypassPolicyMap.Put` is cilium's Map.Update (N-E4); write_control is the raw
+        // `updateMap` (map.go:98-104), a bare errno.
+        self.bypass_marks.update(&0u32, &BypassValue(*policy), BPF_ANY).map_err(|e| KernelError::cilium_map_update(e.0))
     }
 
     fn write_control(&mut self, control: &TcControl) -> Result<(), KernelError> {
