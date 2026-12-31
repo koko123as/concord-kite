@@ -88,6 +88,7 @@ pub mod rtnl_monitor;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
+pub mod tc_conn;
 pub mod tc_listeners;
 pub mod tc_start;
 
