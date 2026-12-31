@@ -27,3 +27,12 @@
 9. route/network_ebpf.go 为 self-bypass 注册表（:14-89），与 cgroup 后端无直接依赖（已由 B1d/selfbypass 覆盖，推断）。
 
 注：仓库现有 src/cgroup.rs（旧 kited 平面，connect4/6、sendmsg4/6 + BPF_F_ALLOW_MULTI）不是上游 CgroupBackend 的移植，不可直接复用其程序集；挂载与 mount 探测部分可参考。
+
+## 第二十二轮（wip/feat/r19-cgroup-backend）
+- ✅ 93171ac loader：IPv6 关时 `recvmsg6_mapped` / `getpeername6_mapped` 改名到规范段时，未选中的原生同名段改名为 `.kite.unselected.<idx>`（连同 .BTF.ext），修 rp_privileged（run 53005477873 绿）。
+- ✅ PK1–PK13 tc cgroup_prepare_prod.rs：生产 `CgroupPrepareKernel`（statfs 校验、open、flock、stale 回收的 syscall、sk_storage / coarse / socket release / getpeername 探测、aya maps、policy 填充）、生产检查探测 `ProdCgroupPrepareProbes`、入口 `prepare_cgroup_backend`（→ `Arc<CgroupBackend<ProdCgroupRuntime>>`）。BPF_PROG_QUERY 改为先取数量（cilium link/query.go:64-110）。
+- ✅ NR1–NR3 cgroup_netd.go:40-63、:288-334、:396-425 `restoreNetdOwnerForStaleProgram`（stale 回收时把 netd 的 pin 或 `sb_hook_allow` 换回去）。
+- 决定（推断）：bypass-mark 内核探测（cgroup_mark_probe.go:22-110）未移植，非空 mark 策略按 Unsupported 拒绝；NetProxy 不配 bypass marks，不受影响。
+- ⬜ ext 真实 `CgroupDataPlaneStart`：仍 not_wired。阻塞：cgroup 监听器（listener.go internalListenerSet 在宿主 netns，可复用 tc_listeners::InternalListenerSet）与连接侧原始目的地查询 cgroup_socket.go（LookupOriginal/TakeOriginal/RecoverUDPOriginal…，507 行）未移植——只接 prepare/attach 会把流量重定向到查不到原始目的地的监听器（推断）。
+- ⬜ Attach 时替换 netd 直通占位（cgroup_netd.go:98-270 displaceableCgroupOwner / inspectPassThrough / restoreDisplacedCgroupOwner）与 owner 描述 `id=N name=…`。
+- ⬜ bypass-mark 探测；cgroup_runtime.go 诊断。
