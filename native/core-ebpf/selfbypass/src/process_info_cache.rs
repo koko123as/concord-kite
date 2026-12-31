@@ -20,8 +20,13 @@
 //! | P9 | the owner (pid, uid) is resolved through the cache; a path error is traced once (by the resolving caller) and the partial owner is still returned | tc_connection.go:157-168 |
 //! | P10 | by pid: `/proc/<pid>/exe` read as a link, " (deleted)" trimmed; on Android an `/system/bin/app_process*` path is dropped; a readlink error keeps pid and uid and is returned with it | searcher_linux.go:133-155 |
 //!
-//! Not ported (registered): `completeProcessInfo` (user name and Android package names from the
-//! package manager, searcher.go:46-65): concord resolves names from its own platform layer.
+//! | P11 | `completeProcessInfo`: a known uid (≠ -1) without a user name gets the OS user's name (none when unknown); with a package manager and a known uid the package names are the shared user of app id `uid % 100000` first, then its packages, duplicates dropped in order; without one nothing more | searcher.go:46-65 |
+//! | P12 | `FindProcessInfoByPID` completes the owner after the path read, also when the read failed | searcher_linux.go:144-155 |
+//!
+//! Decision (FlowMeta plan design 2/4, 推断): the user name and package names are filled on the
+//! owner record but concord's `ProcessInfo` has no field for them (no package rule, no user rule),
+//! so the ext crate does not read a package list for them yet; registered as a gap with no
+//! consumer, like the source MAC.
 
 use std::collections::HashMap;
 use std::io;
@@ -210,6 +215,75 @@ pub struct ProcessOwnerInfo {
     pub process_id: u32,
     pub user_id: i32,
     pub process_paths: Vec<String>,
+    /// `UserName` (`completeProcessInfo`)
+    pub user_name: String,
+    /// `PackageNames` (`completeProcessInfo`)
+    pub package_names: Vec<String>,
+}
+
+/// The two lookups of sing-tun's `PackageManager` `completeProcessInfo` uses.
+pub trait PackageNames {
+    fn shared_package_by_id(&self, id: u32) -> Option<String>;
+    fn packages_by_id(&self, id: u32) -> Option<Vec<String>>;
+}
+
+/// P11: searcher.go:46-65 `completeProcessInfo`. `lookup_user` is `user.LookupId`
+/// ([`lookup_user_name`] over `/etc/passwd` in production).
+pub fn complete_process_info(
+    info: &mut ProcessOwnerInfo,
+    lookup_user: impl FnOnce(u32) -> Option<String>,
+    packages: Option<&dyn PackageNames>,
+) {
+    if info.user_id != -1 && info.user_name.is_empty() {
+        if let Some(name) = lookup_user(info.user_id as u32) {
+            info.user_name = name;
+        }
+    }
+    let Some(packages) = packages else { return };
+    if info.user_id == -1 {
+        return;
+    }
+    let app_id = info.user_id as u32 % 100000;
+    let mut names = Vec::new();
+    if let Some(shared) = packages.shared_package_by_id(app_id) {
+        names.push(shared);
+    }
+    if let Some(list) = packages.packages_by_id(app_id) {
+        names.extend(list);
+    }
+    // common.Uniq: first occurrence kept, order preserved
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    info.package_names = names;
+}
+
+/// `user.LookupId` as the pure-Go resolver does it: the name of the first `/etc/passwd` line
+/// whose third field is `uid` (`name:x:uid:...`); none when the file or the line is missing.
+pub fn lookup_user_name(passwd: &Path, uid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(passwd).ok()?;
+    text.lines().filter(|l| !l.starts_with('#')).find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        (fields.next()?.trim().parse::<u32>().ok()? == uid && !name.is_empty()).then(|| name.to_string())
+    })
+}
+
+/// P12: searcher_linux.go:144-155 `FindProcessInfoByPID` with `completeProcessInfo` after the
+/// path read ([`find_process_info_by_pid`] is the read alone).
+pub fn find_complete_process_info_by_pid(
+    proc_root: &Path,
+    process_id: u32,
+    user_id: u32,
+    android: bool,
+    lookup_user: impl FnOnce(u32) -> Option<String>,
+    packages: Option<&dyn PackageNames>,
+) -> Resolved<ProcessOwnerInfo> {
+    let (mut info, err) = find_process_info_by_pid(proc_root, process_id, user_id, android);
+    if let Some(info) = info.as_mut() {
+        complete_process_info(info, lookup_user, packages);
+    }
+    (info, err)
 }
 
 /// searcher_linux.go:133 `filterProcessPaths`
@@ -228,7 +302,7 @@ pub fn find_process_info_by_pid(
     user_id: u32,
     android: bool,
 ) -> Resolved<ProcessOwnerInfo> {
-    let mut info = ProcessOwnerInfo { process_id, user_id: user_id as i32, process_paths: Vec::new() };
+    let mut info = ProcessOwnerInfo { process_id, user_id: user_id as i32, ..Default::default() };
     let err = match std::fs::read_link(proc_root.join(process_id.to_string()).join("exe")) {
         Ok(path) => {
             let path = path.to_string_lossy();

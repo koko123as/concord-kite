@@ -66,8 +66,9 @@ e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
    `/proc/<pid>/exe` (empty when filtered or unreadable); `name` = the basename of `path` (the
    same rule as concord's own lookup, linux.rs:147-150). concord has **no** Android uid→package
    lookup (linux.rs gives only uid, exe path and its basename); sing-box fills the package name
-   through its package manager (`completeProcessInfo`), which this build lacks: registered as
-   not ported. Known difference (inferred, not a regression): an Android app flow gets empty
+   through its package manager (`completeProcessInfo`), ported in round 21 as
+   `process_info_cache::complete_process_info` (P11–P12, user name and package names on the owner
+   record) but not read into `ProcessInfo`: concord has no field or rule for them (no consumer). Known difference (inferred, not a regression): an Android app flow gets empty
    name/path from the eBPF owner (upstream filters `app_process` too, then names the package),
    while concord's own lookup would say `app_process64`; neither matches a PROCESS-NAME rule on
    the app's package.

@@ -187,7 +187,12 @@ fn p10_find_process_info_by_pid() {
     assert_eq!(err, None);
     assert_eq!(
         info,
-        Some(ProcessOwnerInfo { process_id: 10, user_id: 10123, process_paths: vec!["/usr/bin/curl".into()] })
+        Some(ProcessOwnerInfo {
+            process_id: 10,
+            user_id: 10123,
+            process_paths: vec!["/usr/bin/curl".into()],
+            ..Default::default()
+        })
     );
     assert_eq!(find_process_info_by_pid(&root, 11, 0, true).0.unwrap().process_paths, Vec::<String>::new());
     assert_eq!(find_process_info_by_pid(&root, 11, 0, false).0.unwrap().process_paths, ["/system/bin/app_process64"]);
@@ -197,7 +202,86 @@ fn p10_find_process_info_by_pid() {
     );
     // a missing process keeps pid and uid, no path, and returns the error
     let (info, err) = find_process_info_by_pid(&root, 99, 5, false);
-    assert_eq!(info, Some(ProcessOwnerInfo { process_id: 99, user_id: 5, process_paths: vec![] }));
+    assert_eq!(
+        info,
+        Some(ProcessOwnerInfo { process_id: 99, user_id: 5, process_paths: vec![], ..Default::default() })
+    );
+    assert!(err.is_some());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+struct Packages;
+
+impl PackageNames for Packages {
+    fn shared_package_by_id(&self, id: u32) -> Option<String> {
+        (id == 1000).then(|| "android.uid.system".to_string())
+    }
+    fn packages_by_id(&self, id: u32) -> Option<Vec<String>> {
+        match id {
+            1000 => {
+                Some(vec!["com.android.settings".into(), "android.uid.system".into(), "com.android.settings".into()])
+            }
+            10123 => Some(vec!["org.example.app".into()]),
+            _ => None,
+        }
+    }
+}
+
+/// P11 — searcher.go:46-65
+#[test]
+fn p11_complete_process_info() {
+    // user name for a known uid; a set name is kept; -1 asks nothing
+    let mut info = ProcessOwnerInfo { user_id: 0, ..Default::default() };
+    complete_process_info(&mut info, |uid| (uid == 0).then(|| "root".to_string()), None);
+    assert_eq!((info.user_name.as_str(), info.package_names.len()), ("root", 0));
+    let mut named = ProcessOwnerInfo { user_id: 0, user_name: "kept".into(), ..Default::default() };
+    complete_process_info(&mut named, |_| panic!("not asked"), None);
+    assert_eq!(named.user_name, "kept");
+    let mut unknown = ProcessOwnerInfo { user_id: -1, ..Default::default() };
+    complete_process_info(&mut unknown, |_| panic!("not asked"), Some(&Packages));
+    assert!(unknown.package_names.is_empty());
+    // the app id of another Android user (uid 10_001_000), shared user first, uniq in order
+    let mut system = ProcessOwnerInfo { user_id: 10_001_000, ..Default::default() };
+    complete_process_info(&mut system, |_| None, Some(&Packages));
+    assert_eq!(system.user_name, "");
+    assert_eq!(system.package_names, ["android.uid.system", "com.android.settings"]);
+    let mut app = ProcessOwnerInfo { user_id: 10123, ..Default::default() };
+    complete_process_info(&mut app, |_| None, Some(&Packages));
+    assert_eq!(app.package_names, ["org.example.app"]);
+    let mut none = ProcessOwnerInfo { user_id: 10999, ..Default::default() };
+    complete_process_info(&mut none, |_| None, Some(&Packages));
+    assert!(none.package_names.is_empty());
+}
+
+/// P11 — `user.LookupId` over a passwd file
+#[test]
+fn p11_lookup_user_name() {
+    let dir = std::env::temp_dir().join(format!("ck-passwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let passwd = dir.join("passwd");
+    std::fs::write(&passwd, "# comment\nroot:x:0:0:root:/root:/bin/sh\nbroken\nshell:x:2000:2000::/:/bin/sh\n")
+        .unwrap();
+    assert_eq!(lookup_user_name(&passwd, 0).as_deref(), Some("root"));
+    assert_eq!(lookup_user_name(&passwd, 2000).as_deref(), Some("shell"));
+    assert_eq!(lookup_user_name(&passwd, 10123), None);
+    assert_eq!(lookup_user_name(&dir.join("missing"), 0), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// P12 — searcher_linux.go:144-155: completed after the path read, also when it failed
+#[test]
+fn p12_find_complete_process_info_by_pid() {
+    let root = std::env::temp_dir().join(format!("ck-proc-complete-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("10")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/curl", root.join("10").join("exe")).unwrap();
+    let (info, err) = find_complete_process_info_by_pid(&root, 10, 10123, false, |_| None, Some(&Packages));
+    let info = info.unwrap();
+    assert_eq!(
+        (info.process_paths.as_slice(), info.package_names.as_slice(), err),
+        (&["/usr/bin/curl".to_string()][..], &["org.example.app".to_string()][..], None)
+    );
+    let (info, err) = find_complete_process_info_by_pid(&root, 99, 0, false, |_| Some("root".into()), None);
+    assert_eq!(info.unwrap().user_name, "root");
     assert!(err.is_some());
     std::fs::remove_dir_all(&root).unwrap();
 }
