@@ -9,6 +9,7 @@
 use core_ebpf_probe::netlink::{attributes, link_by_name, qdisc_kinds, request_messages, NlError};
 
 use crate::attach::{FilterSpec, TcLinkOps};
+use crate::dataplane_reconcile::{LinkInfo, TcFilterQuery};
 use crate::TcError;
 
 const NLM_F_REQUEST: u16 = 0x1;
@@ -278,6 +279,39 @@ impl TcLinkOps for NetlinkTcOps {
             Err(e) => Err(nl(e)),
         }
     }
+}
+
+impl TcFilterQuery for NetlinkTcOps {
+    fn link_lookup(&mut self, name: &str) -> Result<Option<LinkInfo>, TcError> {
+        match link_by_name(name) {
+            Ok((index, link)) => {
+                Ok(Some(LinkInfo { index, encap_type: link.encap_type, hardware_addr_len: link.hardware_addr_len }))
+            }
+            // tc_netlink.go:301-307 tcLinkNotFound: ENODEV / ENOENT / LinkNotFoundError (ENODEV here)
+            Err(e) if errno_is(&e, &[libc::ENODEV, libc::ENOENT]) => Ok(None),
+            Err(e) => Err(nl(e)),
+        }
+    }
+
+    fn filter_attached(
+        &mut self,
+        ifindex: i32,
+        parent: u32,
+        name: &str,
+        handle: u16,
+        priority: u16,
+    ) -> Result<bool, TcError> {
+        match Self::list(ifindex, parent) {
+            Ok(list) => Ok(filter_listed(&list, name, handle, priority)),
+            Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENODEV, libc::ESRCH]) => Ok(false),
+            Err(e) => Err(nl(e)),
+        }
+    }
+}
+
+/// tc_netlink.go:236-247: a direct-action BPF filter with this handle, priority and name.
+pub fn filter_listed(list: &[ListedFilter], name: &str, handle: u16, priority: u16) -> bool {
+    list.iter().any(|f| filter_matches(f, name, handle, priority))
 }
 
 #[cfg(test)]

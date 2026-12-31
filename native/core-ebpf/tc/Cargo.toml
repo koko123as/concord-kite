@@ -22,6 +22,8 @@ core-ebpf-loader = { path = "../loader" }
 core-ebpf-maps = { path = "../maps" }
 core-ebpf-probe = { path = "../probe" }
 core-ebpf-runtime-core = { path = "../runtime-core" }
+# delivery: BackendSelection (sing-ebpf internal/selection/model.go), shared with self-bypass
+core-ebpf-selfbypass = { path = "../selfbypass" }
 libc = "0.2"
 
 [dev-dependencies]
