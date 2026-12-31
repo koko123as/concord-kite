@@ -319,7 +319,10 @@ impl AyaTcMaps {
             Some(fd) => Some(Box::new(TypedMap::new(fd?))),
             None => None,
         };
+        let host_addresses =
+            Box::new(crate::sys::FdHostAddressMaps { ipv4: need("tc_host_ipv4")?, ipv6: need("tc_host_ipv6")? });
         Ok(TcObjectParts {
+            host_addresses,
             objects: Box::new(AyaTcObjects(Some(self))),
             control_maps: Box::new(MapControlWriter { control, bypass_marks }),
             assignment,

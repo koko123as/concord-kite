@@ -62,6 +62,7 @@ pub mod delivery_netlink;
 pub mod delivery_prod;
 pub mod error;
 pub mod flow;
+pub mod host_policy;
 pub mod interface_lock;
 pub mod interfaces;
 pub mod janitor;

@@ -95,6 +95,13 @@ impl crate::dataplane_health::BackendHealth for SharedTcBackend {
     }
 }
 
+/// HA5: the reconcile's `backend.UpdateHostAddresses` (tc_reconcile.go:537-548).
+impl crate::dataplane_reconcile::HostAddressBackend for SharedTcBackend {
+    fn update_host_addresses(&mut self, host: &[std::net::IpAddr]) -> Result<(), TcError> {
+        self.0.update_host_addresses(host)
+    }
+}
+
 impl crate::dataplane_close::DataPlaneBackend for SharedTcBackend {
     fn disable(&mut self) -> Result<(), TcError> {
         self.0.disable()

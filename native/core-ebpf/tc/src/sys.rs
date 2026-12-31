@@ -184,3 +184,28 @@ impl<V: RawValue> ElemMap<TcAssignKey, V> for TypedMap<V> {
         (count, result)
     }
 }
+
+/// `tc_host_ipv4` / `tc_host_ipv6` by fd (`sb_tc_ipv4_key` / `sb_tc_ipv6_key` → `uint8`), the
+/// backend's [`HostAddressMaps`](crate::host_policy::HostAddressMaps).
+pub struct FdHostAddressMaps {
+    pub ipv4: MapFd,
+    pub ipv6: MapFd,
+}
+
+impl crate::host_policy::HostAddressMaps for FdHostAddressMaps {
+    fn update(&mut self, ipv6: bool, key: &[u8]) -> Result<(), Errno> {
+        // UpdateAny (BPF_ANY = 0), value uint8(1)
+        if ipv6 {
+            self.ipv6.update(&<[u8; 16]>::try_from(key).map_err(|_| Errno(libc::EINVAL))?, &1u8, 0)
+        } else {
+            self.ipv4.update(&<[u8; 4]>::try_from(key).map_err(|_| Errno(libc::EINVAL))?, &1u8, 0)
+        }
+    }
+    fn delete(&mut self, ipv6: bool, key: &[u8]) -> Result<(), Errno> {
+        if ipv6 {
+            self.ipv6.delete(&<[u8; 16]>::try_from(key).map_err(|_| Errno(libc::EINVAL))?)
+        } else {
+            self.ipv4.delete(&<[u8; 4]>::try_from(key).map_err(|_| Errno(libc::EINVAL))?)
+        }
+    }
+}
