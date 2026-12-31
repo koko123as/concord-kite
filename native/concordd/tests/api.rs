@@ -194,7 +194,7 @@ fn api() {
         &[("STUB_DIR", &ts), ("STUB_DATA", &ds), ("STUB_CONCORDD", &cb.display().to_string())],
     );
     let stub = format!(
-        "#!/bin/sh\necho \"service $*\" >> \"{ts}/calls\"\ncase \"$1\" in\n  revisions) CONCORD_DIR=\"{ds}\" exec \"{cb}\" service revisions ;;\n  status) if [ -f \"{ts}/core.running\" ]; then echo \"running pid 4242\"; else echo stopped; fi ;;\n  apply) echo \"SAVED 核心未运行，启动时生效\" ;;\n  start) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  stop) rm -f \"{ts}/core.running\"; echo \"core stopped\" ;;\n  restart) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  rollback) echo \"OK 已回滚到 $2\" ;;\n  diag) echo \"diag report\" > \"{ts}/diag.txt\" ;;\nesac\nexit 0\n",
+        "#!/bin/sh\necho \"service $*\" >> \"{ts}/calls\"\ncase \"$1\" in\n  revisions) CONCORD_DIR=\"{ds}\" exec \"{cb}\" service revisions ;;\n  status) if [ -f \"{ts}/core.running\" ]; then echo \"running pid 4242\"; else echo stopped; fi ;;\n  apply) echo \"SAVED 核心未运行，启动时生效\" ;;\n  start) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  stop) rm -f \"{ts}/core.running\"; echo \"core stopped\" ;;\n  restart) touch \"{ts}/core.running\"; echo \"core started\" ;;\n  rollback) echo \"OK 已回滚到 $2\" ;;\n  diag) echo \"diag report\" > \"{ts}/diag.txt\" ;;\n  check-settings) if [ -f \"{ts}/check.fail\" ]; then echo \"ERROR 核心配置检查失败：stub\"; else cp \"$2\" \"{ts}/check.ini\"; echo \"OK 配置检查通过\"; fi ;;\nesac\nexit 0\n",
         cb = cb.display()
     );
     write_exec(d.join("scripts/concord.sh"), &stub);
@@ -496,6 +496,27 @@ esac
         // EBPF_LOCAL_BYPASS_CN / EBPF_SHARED_BYPASS_CN (schema 6, was EBPF_DIRECT_CN 0 / 1 / 2):
         // a switch; a change re-generates the profile (regen), since kite-cn is in the listener's
         // bypass-rule-set
+        // d6 (NetProxy host/config.go:169-197, config_validation.go:20-41): a regen key's change is
+        // generated and checked from the candidate settings before anything is written; a failed
+        // check writes nothing and is the answer
+        let ini_d6 = read(&ini);
+        write(&calls, "");
+        write(t.join("check.fail"), "");
+        a.post(&mut c, "settings-check-fail", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=0\nSUB_UA=d6-ua");
+        c.has(&calls, "service check-settings .*settings.check.ini", "settings: d6 check runs before a regen write");
+        c.not(&calls, "service apply", "settings: d6 failed check applies nothing");
+        c.not(&ini, "^SUB_UA=\"d6-ua\"", "settings: d6 failed check writes nothing");
+        let _ = std::fs::remove_file(t.join("check.fail"));
+        write(&calls, "");
+        a.post(&mut c, "settings-check-ok", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=0\nSUB_UA=d6-ua");
+        c.has(&t.join("check.ini"), "^SUB_UA=\"d6-ua\"$", "settings: d6 candidate carries the write");
+        c.has(&ini, "^SUB_UA=\"d6-ua\"$", "settings: d6 passed check writes");
+        c.has(&calls, "service apply", "settings: d6 passed check applies");
+        // a write of no regen key is not checked (generation does not read it)
+        write(&calls, "");
+        a.post(&mut c, "settings-check-none", &q("a=settings"), "SUB_UA=d6-ua2");
+        c.not(&calls, "check-settings", "settings: d6 no check without a regen change");
+        write(&ini, ini_d6);
         a.post(&mut c, "settings-bypass-cn-bad", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=2");
         c.not(&ini, "^EBPF_LOCAL_BYPASS_CN=\"2\"", "settings: bad EBPF_LOCAL_BYPASS_CN not written");
         write(&calls, "");
