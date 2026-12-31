@@ -345,19 +345,24 @@ pub fn load_private_lookup_collection(maps: &AyaTcMaps) -> Result<AyaPrivateLook
         return Err(TcError::kernel(NATIVE_NETKIT_UNAVAILABLE));
     };
     let runtime = private_lookup_replacements(maps.maps_by_name())?;
-    let pins = ctx.pin_dir()?;
-    let mut held = Vec::with_capacity(runtime.len());
-    for (object_map, fd) in runtime {
-        let data = MapData::from_fd(dup(fd, object_map)?)
-            .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {object_map}: {e}")))?;
-        let map = Map::from_map_data(data)
-            .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {object_map}: {e}")))?;
-        held.push((object_map, map));
-    }
-    let replacements: Vec<Replacement<'_>> = held.iter().map(|(n, m)| Replacement { object_map: n, map: m }).collect();
-    let mut ebpf = core_ebpf_loader::load(object, &private_lookup(), &replacements, pins.path())
-        .map_err(|e| private_load_error(&e))?;
-    drop(pins);
+    // K6 / W2a: the load holds its own replacement pin directory (refused before any map is
+    // inspected when it is not on bpffs), gone when the load returns
+    let mut ebpf = crate::prepare_prod::with_replacement_pin_dir(
+        || ctx.pin_dir(),
+        |dir| {
+            let mut held = Vec::with_capacity(runtime.len());
+            for (object_map, fd) in runtime {
+                let data = MapData::from_fd(dup(fd, object_map)?)
+                    .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {object_map}: {e}")))?;
+                let map = Map::from_map_data(data)
+                    .map_err(|e| TcError::kernel(format!("inspect replacement eBPF map {object_map}: {e}")))?;
+                held.push((object_map, map));
+            }
+            let replacements: Vec<Replacement<'_>> =
+                held.iter().map(|(n, m)| Replacement { object_map: n, map: m }).collect();
+            core_ebpf_loader::load(object, &private_lookup(), &replacements, dir).map_err(|e| private_load_error(&e))
+        },
+    )?;
     match ebpf.program_mut(PRIVATE_LOOKUP_PROGRAM) {
         Some(Program::SkLookup(p)) => p.load().map_err(|e| TcError::kernel(kernel_error(&e).message))?,
         Some(_) => return Err(TcError::invalid("eBPF program section has unknown type: sk_lookup")),

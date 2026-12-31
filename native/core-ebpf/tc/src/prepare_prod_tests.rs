@@ -189,3 +189,51 @@ fn k2_later_loads_carry_the_private_lookup_object() {
     let without = later_loads(&TcObjectBytes { tc: b"tc", tc_storage: None, private_lookup: None });
     assert!(without.private_lookup_object.is_none());
 }
+
+#[path = "../build_gen.rs"]
+mod build_gen;
+
+/// N3 (NetProxy embeds sing-ebpf's objects through bpf2go, `BPFGen.LoadTC`): a build without
+/// `CORE_EBPF_TC_OBJ_DIR` generates `None`, so PrepareTC keeps failing with
+/// [`TC_OBJECTS_UNAVAILABLE`] (n2_n3_refusals).
+#[test]
+fn n3_generated_source_without_objects_is_none() {
+    let src = build_gen::tc_objects_source(false);
+    assert!(src.contains("None") && !src.contains("include_bytes!"), "{src}");
+}
+
+/// N3: with objects, all three are embedded from `$OUT_DIR` by their CI file names, 8-byte
+/// aligned, and the private lookup reaches the later loads (K2's production source).
+#[test]
+fn n3_generated_source_embeds_the_three_objects_aligned() {
+    assert_eq!(build_gen::TC_OBJECT_FILES, ["tc.o", "tc_storage.o", "private_lookup.o"]);
+    let src = build_gen::tc_objects_source(true);
+    for file in build_gen::TC_OBJECT_FILES {
+        assert!(src.contains(&format!("\"/{file}\")))")), "{file}: {src}");
+    }
+    assert!(src.contains("#[repr(C, align(8))]"));
+    assert!(src.contains("tc_storage: Some(&TC_STORAGE.0), private_lookup: Some(&PRIVATE_LOOKUP.0)"), "{src}");
+}
+
+/// N3: what this binary embeds follows the build's `CORE_EBPF_TC_OBJ_DIR`; embedded objects are
+/// aligned little-endian eBPF ELF objects (EM_BPF 247), the private lookup one with its
+/// `sk_lookup` section, and `later_loads` hands it on.
+#[test]
+fn n3_built_in_objects_follow_the_build() {
+    let dir = option_env!("CORE_EBPF_TC_OBJ_DIR").filter(|d| !d.is_empty());
+    let Some(objects) = built_in_tc_objects() else {
+        assert!(dir.is_none(), "CORE_EBPF_TC_OBJ_DIR={dir:?} but nothing embedded");
+        return;
+    };
+    assert!(dir.is_some());
+    let storage = objects.tc_storage.expect("tc_storage embedded");
+    let lookup = objects.private_lookup.expect("private_lookup embedded");
+    for bytes in [objects.tc, storage, lookup] {
+        assert_eq!(bytes.as_ptr() as usize % 8, 0);
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(bytes[5], 1, "little endian");
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 247, "EM_BPF");
+    }
+    assert!(lookup.windows(b"sk_lookup".len()).any(|w| w == b"sk_lookup"));
+    assert_eq!(later_loads(&objects).private_lookup_object.as_deref(), Some(lookup));
+}

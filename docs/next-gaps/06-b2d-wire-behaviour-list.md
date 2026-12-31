@@ -58,10 +58,10 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 |---|---|---|---|
 | N1 | Android 构建（`target_os = "android"`）用 Compact 容量 8192，其它 0（默认 32768） | NetProxy 打包的 sing-box 内核以 `GOOS=android GOARCH=arm64` 构建（.github/workflows/update-resources.yml:100-108），所以走 lifecycle_start.go:312-314 的 Compact 分支 | 与 NetProxy 实际运行条件一致 |
 | N2 | `fakeip_icmp: reply` 时生产 PrepareTC 拒绝：`TC eBPF ICMP echo reply is not available in this build` | NetProxy 允许 `fakeip_icmp` = off/reply（src/netproxyd/internal/inbound/ebpf.go:22），reply 时 sing-ebpf 加载 ICMP 对象，加载失败整个 TC 启动失败（tc.go:480-486 `E.Errors(err, backend.Close())`） | ICMP 对象本移植未加载（dataplane_ops_prod.rs 已登记）；失败而不是静默不回 ICMP，与上游加载失败的结果一致 |
-| N3 | 生产 TC 对象来源可注入；二进制里尚未嵌入 TC `.o` 时 PrepareTC 返回 `TC eBPF objects are not built into this binary` | NetProxy 用 sing-ebpf 的 bpf2go 内嵌对象（BPFGen.LoadTC），没有「无对象」状态 | 嵌入（build.rs 编 ebpf-progs）属对象加载侧；在此之前启动失败比带监听但无数据面安全（也避开 L11） |
+| N3 | 生产 TC 对象来源可注入；`tc/build.rs` 在 `CORE_EBPF_TC_OBJ_DIR`（含 `tc.o` / `tc_storage.o` / `private_lookup.o`，CI 由 ebpf-progs 编出）存在时把三个对象 8 字节对齐嵌入，`built_in_tc_objects()` 给出 Some，`later_loads` 由此取 private_lookup（K2 生产来源）；未设该变量的构建仍为 None → PrepareTC 返回 `TC eBPF objects are not built into this binary` | NetProxy 用 sing-ebpf 的 bpf2go 内嵌对象（BPFGen.LoadTC），没有「无对象」状态 | 对齐 NetProxy：发布构建（core 作业）嵌入；无对象构建保留明确失败。**排序：含嵌入的分支须在 L11（TC 监听 accept 循环）合入后再合**，否则生产会出现「有监听无人接」。单测 `n3_*`（prepare_prod_tests.rs） |
 
 
 ## 交接备注
 
-- b1b-b 的 wip/feat/b1b-b7k@57bf996（未审）给 `AyaTcLoader` 加了 `later_loads`；合入后 `prepare_prod::prepare_tc_backend` 构造 loader 时要传 `Some(AyaLaterLoads::new(objects.private_lookup))`。`TcObjectBytes.private_lookup` 已预留，生产来源（连同 tc/tc_storage）未定（N3）。
+- b1b-b 的 wip/feat/b1b-b7k@57bf996（未审）给 `AyaTcLoader` 加了 `later_loads`；合入后 `prepare_prod::prepare_tc_backend` 构造 loader 时要传 `Some(AyaLaterLoads::new(objects.private_lookup))`。已接（merge b7k@f0bcb1a，`prepare_prod::later_loads`）；生产来源（连同 tc/tc_storage）见 N3（wip/feat/b1b-n3-embed）。
 - ext 只在 CI `core-ebpf-ext` 作业编译；本机未编译 ext（推断：类型已按 tc crate 公开 API 核对）。
