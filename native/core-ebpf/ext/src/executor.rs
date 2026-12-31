@@ -81,6 +81,21 @@ pub struct StartState {
     pub started_backend: Option<Arc<core_ebpf_tc::backend::TcBackend>>,
     /// The sweep counters the listener's diagnostics read (tc_maintenance M4).
     pub sweep_diagnostics: Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>,
+    /// The listener's name, the inbound its TC connections carry (b.4, `crate::tc_conn`).
+    pub listener_name: String,
+    /// `i.counters` assignment-lookup fields (counters.go:30-38).
+    pub lookup_counters: Arc<core_ebpf_tc::tc_conn::AssignmentLookupCounters>,
+    /// `i.tcpWarnings` / `i.udpWarnings` the TC connections use.
+    pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
+}
+
+/// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
+/// (`go handleTCPConnection`, tc_connection.go:29-56). Without one, no accepted connection could
+/// ever be routed, so the start stage fails (and the start rolls back) instead of leaving
+/// listeners that accept and never route.
+pub(crate) fn tc_accept_runtime() -> Result<tokio::runtime::Handle, String> {
+    tokio::runtime::Handle::try_current()
+        .map_err(|e| format!("start eBPF TC listeners: no runtime to route connections on: {e}"))
 }
 
 impl StartState {
@@ -503,7 +518,24 @@ impl EbpfExecutor<'_> {
             enable_ipv6: self.socket_assign_ipv6_enabled(cfg),
         };
         let registry = self.self_bypass.map(|t| t.registry().clone());
-        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)
+        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)?;
+        self.start_tc_accept_loops()
+    }
+
+    /// L11 (b.4): listener.go:104-111 `Start` runs each TCP listener's accept loop; the
+    /// connections go to `tcListenerHandler` (`crate::tc_conn`).
+    fn start_tc_accept_loops(&mut self) -> Result<(), String> {
+        let runtime = tc_accept_runtime()?;
+        let deps = Arc::new(crate::tc_conn::TcConnDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.tc_backend.clone(),
+            workers: self.state.workers.clone(),
+            counters: self.state.lookup_counters.clone(),
+            warnings: self.state.conn_warnings.clone(),
+            runtime,
+        });
+        crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)
     }
 
     /// W0 + D2–D6: lifecycle_start.go:89-104, 118-121, 289-361.
@@ -680,5 +712,26 @@ impl StartExecutor for EbpfExecutor<'_> {
 
     fn runtime(&self) -> RuntimeState {
         self.runtime
+    }
+}
+
+#[cfg(test)]
+mod tc_accept_runtime_tests {
+    use super::tc_accept_runtime;
+
+    /// Review §142: outside a runtime the TC listener stage reports an error (it used to log and
+    /// return Ok, leaving accept loops unstarted).
+    #[test]
+    fn no_runtime_is_an_error() {
+        let err = tc_accept_runtime().unwrap_err();
+        assert!(err.starts_with("start eBPF TC listeners: no runtime to route connections on"), "{err}");
+    }
+
+    /// Inside the engine's runtime the handle is returned (tc_connection.go:29-56).
+    #[test]
+    fn inside_a_runtime_returns_its_handle() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let _guard = rt.enter();
+        assert!(tc_accept_runtime().is_ok());
     }
 }

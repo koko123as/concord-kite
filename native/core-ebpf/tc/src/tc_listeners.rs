@@ -379,6 +379,17 @@ impl ProdListener {
         self.fd.as_deref()
     }
 
+    /// L11u: the read side of a started UDP listener (`None` for TCP or once closed), sharing the
+    /// socket and the shut-down mark with this listener.
+    pub fn udp_receiver(&self) -> Option<crate::tc_udp_loop::UdpReceiver> {
+        if self.network != ListenerNetwork::Udp {
+            return None;
+        }
+        let fd = self.fd.clone()?;
+        let local = SocketAddr::new(listen_address(self.network, self.ipv6), self.local_port().ok()?);
+        Some(crate::tc_udp_loop::UdpReceiver::from_parts(fd, local, self.shutdown.clone()))
+    }
+
     /// L11a: the accept side of a started TCP listener (`None` for UDP or once closed), sharing
     /// the socket and the shut-down mark with this listener.
     pub fn acceptor(&self) -> Option<TcpAcceptor> {
@@ -438,9 +449,8 @@ impl InternalListener for ProdListener {
         // L11j: listener.go:147 `l.shutdown.Store(true)` before the socket is closed
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(fd) = self.fd.take() {
-            if self.network == ListenerNetwork::Tcp {
-                wake_accept(&fd);
-            }
+            // L11j / L11u5: wakes the accept loop (EINVAL) or the UDP read loop (recvmsg returns)
+            wake_accept(&fd);
         }
         Ok(())
     }
@@ -598,7 +608,7 @@ pub const ACCEPTED_SOCKET_OPTIONS: [(i32, i32, i32); 5] = [
 ];
 
 /// L11j: wake a thread blocked in `accept4` on this socket (it returns EINVAL).
-fn wake_accept(fd: &OwnedFd) {
+pub(crate) fn wake_accept(fd: &OwnedFd) {
     // SAFETY: shutdown(2) on a socket this process owns.
     unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
 }

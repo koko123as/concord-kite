@@ -20,6 +20,7 @@ pub mod fakeip_icmp_route;
 pub mod interfaces;
 pub mod listener;
 pub mod socket_hook;
+pub mod tc_conn;
 pub mod tc_dataplane;
 pub mod tc_maintenance;
 pub mod udp_nat;
