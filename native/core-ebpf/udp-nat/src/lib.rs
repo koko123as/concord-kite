@@ -10,6 +10,7 @@
 //! - [`deadline_pool`] (sing-ebpf `runtime/deadline_pool.go`) and [`reply_socket_pool`]
 //!   (`udp_reply_socket_pool.go`);
 //! - [`batch_scratch`] (`udp_batch_scratch.go`);
+//! - [`shared_udp_state`]: `shared_rewrite_udp_state.go` (the shared packet-rewrite client table);
 //! - [`tc_packet_writer`]: a TC session's reply path (`tc_connection.go::tcPacketWriter`).
 //!
 //! Session identity, the sharded registry, the cleanup deadline queue, queue admission and the
@@ -22,6 +23,7 @@ pub mod deadline_pool;
 pub mod lru;
 pub mod reply_socket_pool;
 pub mod service;
+pub mod shared_udp_state;
 pub mod tc_packet_writer;
 
 pub use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
