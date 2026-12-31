@@ -2935,3 +2935,20 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - diag-tc-status 52975913449：仅 core 运行中，其余五作业绿。
 - iso-priv 52976845694（77c19eb，I7–I11）：concordd/panel 绿，privileged-tc 在「Privileged core-ebpf-tc tests」步运行中。
 - B6@45a6dc6 52975875304：六作业绿，仅 build 运行中；iso-priv@a877dae 52976101071：core、core-ebpf 运行中（privileged-tc 已绿，§156）。
+
+## §161 第十八轮：审 B5 第 1 步 @49c87f3（redirect 前缀路由纯逻辑 RR1–RR9）；CI 补记（review-r18 第 3 段，约 23:20 CST）
+
+### 1. B5 49c87f3（确认读码，对照 sing-ebpf 57b271b internal/core/redirect_route.go、redirect_route_interface.go、redirect_route_reclaim.go 与 sing-box e04d310 protocol/ebpf/redirect_route.go:38-53）
+- RR1 协议 83/84、优先级 0x53000000+ifindex、loopback 为 0：一致。
+- RR2 setupLocalRoutes 前缀顺序（IPv4 有效 → cgroupIPv6 或 sharedRewriteIPv6 时 IPv6）：一致；上游在 IPv6 开关为真时无条件追加 redirectIPv6Prefix，Rust 用 Option 追加——ipv6.go:5-15 两个开关都要求前缀有效，无差异。
+- RR3 candidateFamily、RR4 addLocalRoute 的路由字段（:265-279，lo/host scope/local 表/local 类型/协议 84，掩码后目的）与错误文本 `invalid eBPF redirect prefix: <p>`：一致。冲突检查/存在检查/RouteAdd EEXIST 重查不在本步（随 rtnetlink 路由集移植）。
+- RR5 prefixFromIPNet（:334-348）：v4-mapped 地址配 128 位掩码 Unmap 后位宽不符 → 无效，Rust 对 mapped V6 返回 None，等价；结果 Masked 一致。
+- RR6 routePrefixContains（:322-332）、RR7 isRedirectRoute（reclaim.go:70-97，IPv4 才查 scope，84 要 lo+无 Src+IPv4 时优先级 0，83 要 Src+接口优先级）：一致。
+- RR8 用户槽名 `@sing-ebpf-redirect-route/<masked>` 经 InstanceSlotName、互斥名 `redirect-routes`：一致。
+- RR9 reclaim 仅在 16 槽全为死槽时删路由（:61-66）、other users = 16−free−1（:125-132）：一致。非阻塞备注：reclaimRedirectPrefix 删除失败即 break 并 `E.Errors(err, CloseInstanceSlots(users))` 合并——rtnetlink 一侧移植时须照此（并留意 §159 W-2 的 E.Errors 展开/去重语义）。
+- 本步只新增纯逻辑与测试，lib.rs 一行，未接线。**结论：49c87f3 通过。** CI：wip/ci/r18-b5-route run 52977446184 排队中（52977422242 已被取代取消）。
+
+### 2. CI 补记（确认）
+- 旧批 31 预跑 52974974305 @1178fa7 全绿（已被 31c 取代，可删 wip/ci/r18-integrate-batch31）；31b/32b 52975537248/52975541756 失败已知（§155），可删对应 wip/ci。
+- 新排队：B1d 52977524789 @df8e630（不含 W-1 修复 13a32bf，13a32bf 仍需一次 CI）；B6 52977463670 @1346766；B6 bbca0eb 52976739238 运行中。
+- SF-1（9c3a4fe/bbca0eb/flush）与 W-2（1346766）修复读时尚未推送，b6 分支头仍 1346766。
