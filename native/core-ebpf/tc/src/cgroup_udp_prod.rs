@@ -325,6 +325,20 @@ impl UdpRecoveryBackend for ProdCgroupUdp {
     fn is_closed(&self) -> bool {
         self.backend.closed()
     }
+
+    /// A3 RC4: cgroup_udp_reclaim.go:68-75 `ReclaimReleasedUDPSockets` (crate::cgroup_udp_reclaim).
+    fn reclaim_released_udp_sockets(
+        &self,
+        budget: u32,
+    ) -> Option<(core_ebpf_config::udp_recovery::UdpSocketReclaimResult, Result<(), String>)> {
+        let (result, outcome) = self.backend.reclaim_released_udp_sockets(budget);
+        Some((result, outcome.map_err(|e| e.to_string())))
+    }
+
+    /// A3 RC3: cgroup_udp_reclaim.go:40-66 `ReclaimDestroyedUDPSocket`.
+    fn reclaim_destroyed_udp_socket(&self, cookie: u64) -> Result<bool, String> {
+        self.backend.reclaim_destroyed_udp_socket(cookie).map_err(|e| e.to_string())
+    }
 }
 
 /// U7: the started backend's UDP side as the ext cgroup stages publish it

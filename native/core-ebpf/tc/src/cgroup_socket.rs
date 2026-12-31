@@ -149,6 +149,8 @@ pub struct CgroupSocketState {
     pub udp_recovery_consume: CommandSupport,
     /// `b.recovery` (sweep part); reset with the runtime.
     pub recovery: RecoverySweepStore,
+    /// `b.recovery` (reclaim part, A3 RC); reset with the runtime.
+    pub reclaim: crate::cgroup_udp_reclaim::ReclaimStore,
 }
 
 fn errno(e: Errno) -> TcError {
@@ -607,7 +609,7 @@ pub fn sweep_udp_recovery<M: CgroupSocketMaps + ?Sized>(
 /// see the size asserts in `core_ebpf_abi::abi`).
 #[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct Raw<T>(T);
+pub(crate) struct Raw<T>(pub(crate) T);
 
 // SAFETY: repr(transparent) over #[repr(C)] structs of integers and byte arrays without padding.
 unsafe impl core_ebpf_maps::Plain for Raw<ListenerKey> {}
@@ -649,6 +651,62 @@ impl ScanSource<ListenerKey, OriginalDst> for RecoveryScan {
     fn lookup(&self, key: &ListenerKey, value: &mut OriginalDst) -> Result<(), Errno> {
         let mut v = Raw(*value);
         self.0.lookup(&Raw(*key), &mut v)?;
+        *value = v.0;
+        Ok(())
+    }
+}
+
+/// A borrowed map of ABI keys and values as a [`ScanSource`] (A3 RC: the reclaim scans of the
+/// UDP redirect and token maps, cgroup_udp_reclaim.go:111-131).
+pub struct AbiScan<'a>(pub &'a MapFd);
+
+impl ScanSource<ListenerKey, OriginalDst> for AbiScan<'_> {
+    fn batch_lookup(
+        &self,
+        cursor: &mut core_ebpf_maps::BatchCursor,
+        keys: &mut [ListenerKey],
+        values: &mut [OriginalDst],
+    ) -> (u32, Result<(), Errno>) {
+        // SAFETY: Raw<T> is repr(transparent) over T.
+        let keys = unsafe { std::slice::from_raw_parts_mut(keys.as_mut_ptr().cast::<Raw<ListenerKey>>(), keys.len()) };
+        // SAFETY: as above.
+        let values =
+            unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<Raw<OriginalDst>>(), values.len()) };
+        core_ebpf_maps::sys::batch_lookup(self.0, cursor, keys, values)
+    }
+    fn next_key(&self, current: Option<&ListenerKey>, next: &mut ListenerKey) -> Result<(), Errno> {
+        let cur = current.map(|c| Raw(*c));
+        let mut n = Raw(*next);
+        self.0.next_key(cur.as_ref(), &mut n)?;
+        *next = n.0;
+        Ok(())
+    }
+    fn lookup(&self, key: &ListenerKey, value: &mut OriginalDst) -> Result<(), Errno> {
+        let mut v = Raw(*value);
+        self.0.lookup(&Raw(*key), &mut v)?;
+        *value = v.0;
+        Ok(())
+    }
+}
+
+impl ScanSource<u64, ListenerKey> for AbiScan<'_> {
+    fn batch_lookup(
+        &self,
+        cursor: &mut core_ebpf_maps::BatchCursor,
+        keys: &mut [u64],
+        values: &mut [ListenerKey],
+    ) -> (u32, Result<(), Errno>) {
+        // SAFETY: Raw<T> is repr(transparent) over T.
+        let values =
+            unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<Raw<ListenerKey>>(), values.len()) };
+        core_ebpf_maps::sys::batch_lookup(self.0, cursor, keys, values)
+    }
+    fn next_key(&self, current: Option<&u64>, next: &mut u64) -> Result<(), Errno> {
+        self.0.next_key(current, next)
+    }
+    fn lookup(&self, key: &u64, value: &mut ListenerKey) -> Result<(), Errno> {
+        let mut v = Raw(*value);
+        self.0.lookup(key, &mut v)?;
         *value = v.0;
         Ok(())
     }
