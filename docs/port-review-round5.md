@@ -3703,3 +3703,26 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 42 通过**（重点一的双 NAT 偏差、ext G2/G4/G5 单测缺口、SD 探测后复查 closed 登记为编码2 后续，非阻塞；推断）。合入前提：预跑 jobs=all VERDICT OK（结果补在下方）。
+
+## §192 第二十四轮：批 43 审查（编码1 B6 b31815a..24efe03：SR6/SC1–SC8、SP1–SP8/PR1–PR2、J1–J10/JB1–JB4、PB1–PB2）（机动-r24，非作者线，约 05:35 CST）
+审查人为机动线，非编码1（作者线）（确认）。
+
+### 合并结构
+- batch43 = batch42 abda429 → 486af98（merge wip/feat/r19-b6-dataplane 24efe03）（确认）。冲突两处，均为编码1 / 编码2 交叉：
+  - tc/src/lib.rs：`pub mod socket_destroy;`（编码2）与 `pub mod shared_rewrite_prod;`（编码1）同位，两者都留、按字母序（确认）。
+  - ext/src/executor.rs StartExecutor 分派：编码2 已把 StartCgroupDataPlane / AttachCgroupBackend 上移（并加 cgroup UDP 后端发布），编码1 侧仍是旧位置的两行 + `StartSharedRewriteDataPlane => self.start_shared_rewrite_data_plane(...)`。取编码2 的 cgroup 两臂（不重复）、取编码1 的 shared rewrite 臂，`StartUdpReplySweeper` 仍 not_wired（确认）。
+  - `rule_set_backend_provider` 的 later 闭包（编码1 由 `|_| Vec::new()` 改为读 shared 后端槽调 `shared_rewrite_policy_backends`）与 StartState 新字段自动合并，无重名字段（确认 grep）。cargo fmt --check 通过、零 Go（确认）。
+- 编码1 非合并提交 4 个：b96c16a SR6+SC1–SC8、e3a5c18 SP1–SP6+PR1–PR2、4599751 J1–J10+JB1–JB4+SP7、24efe03 PB1–PB2+SP8；16 文件 +2127/−6，新增 35 个单测，无删除的 #[test]，Cargo.lock / MIGRATION.md 未改（确认 git diff）。行为表注 shared_rewrite_connection.go / shared_rewrite.go / shared_rewrite_maintenance.go / inbound_policy.go 行号（确认）。
+
+### 行为变化（确认）
+- `StartSharedRewriteDataPlane` 不再 not_wired：shared=packet_rewrite 且不开 UDP 时起动 shared rewrite（监听器 + 生产后端工厂 + runtime 发布 + flow janitor）；开 UDP 时在监听器阶段以 `SHARED_UDP_NOT_WIRED` 拒绝。与当初 cgroup UDP 的临时拒绝同类，上游无此拒绝，登记为 shared UDP 移植前的临时决定（推断，可接受）。
+
+### 审查要点
+- SC7 releaseFlow 失败无告警：Rust release_flow 只入队，Go 该路径也返回 nil（推断，可接受）。SC6 源 MAC 不传（concord flow 无字段，同 tc_conn C6）（确认）。
+- SC8 / SP5：flow 查找经接口锁读平面，reconcile 期间查找排队；Go 用独立 dataPlaneAccess（推断偏离，非阻塞，与 §190 BO 单锁登记合并观察）。
+- J：TC 一半（maintainTCAssignments）改由独立 TC assignment janitor 线程；JB1 flush 整轮持后端锁（Go 每条取 flow 锁）；停止延迟 ≤200 ms（推断，可接受，均已在文件登记）。
+- PB2：当前后端 = 工厂最近一次成功 prepare 的后端，关闭则不列；失败的 prepare 不发布（确认读 shared_destination_backend.rs 与用例）。
+- 未单测、留特权用例：IP_TRANSPARENT 监听、percpu 统计读、SP8 成功路径（作者已登记）（确认）。
+
+### 结论
+- **批 43 通过**（接口锁偏离、shared UDP 临时拒绝登记；shared UDP、特权用例为编码1 后续）。合入前提：预跑 run 53040929272（wip/ci/m-r24-4 @486af98，jobs=all）VERDICT OK。
