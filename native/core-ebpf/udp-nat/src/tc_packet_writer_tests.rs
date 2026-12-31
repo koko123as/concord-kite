@@ -214,16 +214,34 @@ fn w7_batch_groups_and_joins() {
             (a("8.8.8.8:53"), b"2".to_vec(), a(CLIENT)),
         ]
     );
-    // a send error and the rejections are joined
+    // a busy drop and the rejections are one count
     let f = fixture(0, Some(ENOBUFS), true, false);
-    match f.writer.write_batch(&[(b"1", a(DEST)), (b"2", v6)]) {
+    assert_eq!(
+        drops(f.writer.write_batch(&[(b"1", a(DEST)), (b"2", v6)])),
+        WriteDrops { busy: 1, rejected: 1, ..Default::default() }
+    );
+}
+
+/// W7 / W-1 (review §158): a fatal send stops its group; the drops of all groups are one count
+/// joined after the fatal error.
+#[test]
+fn w7_fatal_send_stops_group_and_drops_are_one_count() {
+    let f = fixture(0, Some(111), true, false);
+    let v6 = a("[2001:db8::1]:53");
+    match f.writer.write_batch(&[(b"1", a(DEST)), (b"2", a(DEST)), (b"3", v6), (b"4", v6)]) {
         Err(WriteError::Joined(errs)) => {
-            let mut d = WriteDrops::default();
-            assert!(crate::service::collect_write_drops(Some(WriteError::Joined(errs)), &mut d).is_none());
-            assert_eq!(d, WriteDrops { busy: 1, rejected: 1, ..Default::default() });
+            assert_eq!(errs.len(), 2, "{errs:?}");
+            assert!(matches!(&errs[0], WriteError::Fatal(e) if e.raw_os_error() == Some(111)));
+            assert!(matches!(errs[1], WriteError::Drops(WriteDrops { rejected: 2, busy: 0, too_large: 0 })));
         }
         other => panic!("{other:?}"),
     }
+    // busy drops of several packets are one count, not one error each
+    let f = fixture(0, Some(ENOBUFS), true, false);
+    assert_eq!(
+        drops(f.writer.write_batch(&[(b"1", a(DEST)), (b"2", a(DEST))])),
+        WriteDrops { busy: 2, ..Default::default() }
+    );
 }
 
 /// The writer is the session's [`UdpNatWriter`].

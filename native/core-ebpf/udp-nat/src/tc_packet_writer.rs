@@ -19,7 +19,7 @@
 //! | W4 | `ensureReplyBinding`: an existing binding is used; otherwise the client must have a binding of the address's family with alias budget left, the alias is installed (`setDirectReplyBinding`) and read back; each failure has its error text | :251-270 |
 //! | W5 | without a caller-supplied socket factory (`newReplySocket == nil`) and no retained return route on the binding, the return route is retained from a same-family original over the current backend; no backend is "TC eBPF backend is closed" | :271-279 |
 //! | W6 | an empty batch is `os.ErrInvalid`, nothing sent (a slice of pairs cannot have differing lengths) | :282-286 |
-//! | W7 | a batch is grouped by `destination` in first-seen order (udp_batch_scratch.go:128-142); per group: binding failure or full pool rejects each of its packets and the next group goes on, another pool error joins the result, the group's sends join it; the rejections are joined last | :287-312 |
+//! | W7 | a batch is grouped by `destination` in first-seen order (udp_batch_scratch.go:128-142); per group: binding failure or full pool rejects each of its packets and the next group goes on, another pool error joins the result; a fatal send stops its group (W-1, review §158: the sendmmsg writer returns at the first fatal error); all drops (busy, too large, rejected) are one count joined after the fatal errors | :287-312; common/udpio sendmmsg writer |
 
 use std::io;
 use std::net::SocketAddr;
@@ -169,11 +169,13 @@ where
                 None => groups.push((*destination, vec![data])),
             }
         }
-        let mut errs = Vec::new();
-        let mut rejected_packets = 0;
+        // W-1 (review §158): the drops of every group add up to one count; a fatal send stops its
+        // group (the sendmmsg writer returns at the first fatal error) and is joined with them
+        let mut fatal = Vec::new();
+        let mut drops = WriteDrops::default();
         for (source, group) in groups {
             if self.ensure_reply_binding(source).is_err() {
-                rejected_packets += group.len();
+                drops.rejected += group.len();
                 continue;
             }
             let factory = self.factory.clone();
@@ -182,30 +184,38 @@ where
                 Err(err) => {
                     self.log_reply_socket_error(&err);
                     if is_reply_socket_capacity(&err) {
-                        rejected_packets += group.len();
+                        drops.rejected += group.len();
                     } else {
-                        errs.push(WriteError::Fatal(err));
+                        fatal.push(WriteError::Fatal(err));
                     }
                     continue;
                 }
             };
             let Some(socket) = lease.value().socket() else {
-                errs.push(WriteError::Fatal(io::Error::new(
+                fatal.push(WriteError::Fatal(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "use of closed network connection",
                 )));
                 continue;
             };
             for data in group {
-                if let Err(e) = datagram_write_result(socket.send_to(data, self.key.source)) {
-                    errs.push(e);
+                match datagram_write_result(socket.send_to(data, self.key.source)) {
+                    Ok(()) => {}
+                    Err(WriteError::Drops(d)) => {
+                        drops.busy += d.busy;
+                        drops.too_large += d.too_large;
+                    }
+                    Err(e) => {
+                        fatal.push(e);
+                        break;
+                    }
                 }
             }
         }
-        if rejected_packets > 0 {
-            errs.push(rejected(rejected_packets));
+        if drops.busy + drops.too_large + drops.rejected > 0 {
+            fatal.push(WriteError::Drops(drops));
         }
-        join(errs)
+        join(fatal)
     }
 }
 
