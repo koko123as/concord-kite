@@ -40,6 +40,8 @@ pub struct CgroupUdpState {
     pub overflow: Arc<CgroupRecoveryOverflow>,
     /// `cgroupBackend.UDPReleaseStat` for `GET /ebpf` (X6; diagnostics_snapshot.rs N11).
     pub stats: Option<UdpStatReader>,
+    /// The production UDP side, for `GET /ebpf`'s cgroup snapshot (diagnostics_snapshot.rs C1).
+    pub prod: Option<Arc<core_ebpf_tc::cgroup_udp_prod::ProdCgroupUdp>>,
 }
 
 /// `backend.UDPReleaseStat(stat)` by its `CgroupUDPStat` index.
@@ -66,6 +68,7 @@ pub fn publish_prod_cgroup_udp_backend(
 ) {
     let (udp, published) = core_ebpf_tc::cgroup_udp_prod::prod_cgroup_udp_backend(backend);
     publish_cgroup_udp_backend(state, published);
+    state.prod = Some(udp.clone());
     state.stats =
         Some(UdpStatReader(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string()))));
 }

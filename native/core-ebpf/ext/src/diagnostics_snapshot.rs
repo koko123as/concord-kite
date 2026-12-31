@@ -86,13 +86,24 @@
 //! - N11 with a published cgroup backend, the six admission-failure fields of `udp.nat` from its
 //!   per-CPU stats (`UDPReleaseStat`, :364-374; UR23), set after the NAT sums.
 //!
+//! - C1 with a running cgroup backend (not closed) its snapshot (`core_ebpf_tc::cgroup_diagnostics`
+//!   CD1–CD6) sets `local.cgroup_attach_mode` and the `udp` cleanup / userspace cleanup / storage
+//!   / time modes, state, recovery mode, map pressure, network generation, release observer,
+//!   fallback reason and program (diagnostics_snapshot.go:100-116); a closed or absent backend
+//!   sets none of them, so a cgroup listener without an attached backend still reads
+//!   `needs_attention` (`deriveDiagnosticsState`).
+//! - C2 a local cgroup listener with a running backend lists the cgroup path as a `local`
+//!   attachment with mechanism `cgroup` (:157-165).
+//! - C3 the local bypass rule-set scope reports a `cgroup` backend state while a cgroup backend is
+//!   published (:286-288).
+//! - The `cgroup.` selections (:101) stay absent: decision in `core_ebpf_tc::cgroup_diagnostics`.
+//!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
 //! (S14), since B1d the UDP NAT / reply-socket / self-bypass statistics, and since diag-extra the
 //! `tc.` selections, TC times, recovery block, network generation and sweep counters (S15) — and
-//! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
-//! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
-//! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
+//! leave the rest at its zero value until their owners exist): the cgroup selections (:101),
+//! shared UDP state, `udp.receive` (the read loops keep no batch statistics yet), the
 //! cgroup counter sample (:375), counters other than the recovery ones and their samples, the last
 //! error (:100-121, :170-204, :323-325, :375, :377-447).
 
@@ -123,6 +134,7 @@ use crate::tc_udp::{TcUdpStats, UdpStatsView};
 use core_ebpf_config::udp_recovery::{
     apply_cgroup_admission_stats, apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
 };
+use core_ebpf_tc::cgroup_diagnostics::CgroupDiagnostics;
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -183,6 +195,8 @@ pub struct RuntimeView {
     pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
     /// K5 (review §153): counters.go:22-23, :49 `sharedReconcileFailures`.
     pub shared_reconcile_failures: u64,
+    /// C1: `runtime.cgroupBackend.Diagnostics()` (None: no backend, Go's nil receiver, closed).
+    pub cgroup: Option<CgroupDiagnostics>,
 }
 
 impl Default for RuntimeView {
@@ -202,6 +216,7 @@ impl Default for RuntimeView {
             cgroup_recovery: None,
             cgroup_stats: None,
             shared_reconcile_failures: 0,
+            cgroup: None,
         }
     }
 }
@@ -281,6 +296,38 @@ pub fn tc_status(tc: &TcDiagnostics) -> EbpfTcStatus {
     }
 }
 
+/// C1–C3: diagnostics_snapshot.go:100-116, :157-165 with the cgroup backend's snapshot
+/// (`core_ebpf_tc::cgroup_diagnostics`); nothing from a closed or absent backend.
+pub fn apply_cgroup_diagnostics(
+    d: &mut EbpfRuntimeDiagnostics,
+    spec: &SnapshotSpec,
+    cgroup: Option<&CgroupDiagnostics>,
+    attachments: &mut Vec<EbpfAttachmentDiagnostics>,
+) {
+    let Some(c) = cgroup.filter(|c| !c.closed) else { return };
+    d.local.cgroup_attach_mode = c.attach_mode.clone();
+    d.udp.cleanup_mode = c.udp.cleanup_mode.clone();
+    d.udp.userspace_cleanup_mode = c.udp.userspace_cleanup_mode.clone();
+    d.udp.storage_mode = c.udp_storage.clone();
+    d.udp.time_mode = c.udp_time.clone();
+    d.udp.state = c.udp.state.clone();
+    d.udp.recovery_mode = c.udp.recovery_mode.clone();
+    d.udp.map_pressure = c.udp.map_pressure.clone();
+    d.udp.network_generation = c.udp.network_generation;
+    d.udp.release_observer = c.udp.release_observer;
+    d.udp.release_fallback_reason = c.udp.release_fallback_reason.clone();
+    d.udp.release_program = c.udp.release_program.clone();
+    // C2: `i.localCgroupEnabled()` (:157-165)
+    if spec.local == DataPlaneKind::Cgroup {
+        attachments.push(EbpfAttachmentDiagnostics {
+            interface_name: c.path.clone(),
+            role: "local".into(),
+            mechanism: "cgroup".into(),
+            ..Default::default()
+        });
+    }
+}
+
 /// diagnosticsLocked for what is wired (S2–S8, S14).
 pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeView) -> EbpfRuntimeDiagnostics {
     let mut d = EbpfRuntimeDiagnostics {
@@ -300,6 +347,8 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
             d.self_bypass = self_bypass_diagnostics(self_bypass);
         }
     }
+    // C1-C3: :100-116 and :157-165
+    apply_cgroup_diagnostics(&mut d, spec, view.cgroup.as_ref(), &mut view.attachments);
     if d.shared.enabled {
         d.shared.data_plane = spec.shared.as_str().to_string();
     }
@@ -514,12 +563,16 @@ pub struct RuntimeParts {
     pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
     /// K5: `i.counters.sharedReconcileFailures.Load()`
     pub shared_reconcile_failures: u64,
+    /// C1: the cgroup backend's snapshot (None without a backend)
+    pub cgroup: Option<CgroupDiagnostics>,
+    /// C3: `runtime.cgroupBackend != nil` (:286-288)
+    pub cgroup_backend: bool,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
 /// first), :283-310 (rule-set scopes and the backends they report) and :558/:565 (the monitored
-/// default interface). The cgroup backend is not in this build (its start stage refuses), so no
-/// `cgroup` backend state and no cgroup attachment are reported.
+/// default interface); the local scope also reports `cgroup` while a cgroup backend is published
+/// (:286-288, C3).
 pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socket_assign: bool) -> RuntimeView {
     let mut attachments = parts.tc_attachments.unwrap_or_default();
     attachments.extend(parts.shared_attachments.unwrap_or_default());
@@ -527,6 +580,10 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
     let mut local_backends = Vec::new();
     if local_socket_assign && parts.tc_backend {
         local_backends.push("TC");
+    }
+    // C3: diagnostics_snapshot.go:286-288
+    if parts.cgroup_backend {
+        local_backends.push("cgroup");
     }
     let mut shared_backends = Vec::new();
     if parts.shared_rewrite_backend {
@@ -548,6 +605,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         cgroup_recovery: parts.cgroup_recovery,
         cgroup_stats: parts.cgroup_stats,
         shared_reconcile_failures: parts.shared_reconcile_failures,
+        cgroup: parts.cgroup,
     }
 }
 
@@ -569,6 +627,8 @@ pub struct ListenerRuntime {
     pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
     /// N11: the published cgroup backend's stat reader (`CgroupUdpState::stats`).
     pub cgroup_stats: Option<crate::cgroup_udp::UdpStatReader>,
+    /// C1: the cgroup backend's `Diagnostics()` (None: not a cgroup listener).
+    pub cgroup: Option<crate::cgroup_dataplane::CgroupDiagnosticsReader>,
 }
 
 impl ListenerRuntime {
@@ -583,6 +643,7 @@ impl ListenerRuntime {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
             // N10: `runtime.cgroupBackend != nil` (diagnostics_snapshot.go:334)
             cgroup_recovery = i.cgroup.as_ref().map(|_| i.cgroup_recovery.clone());
+            parts.cgroup_backend = i.cgroup.is_some();
             parts.tc_attachments = i.tc.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc = i.tc.as_ref().map(|p| p.tc_diagnostics());
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
@@ -606,6 +667,8 @@ impl ListenerRuntime {
         parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
         // the slot's own lock, taken after the interfaces lock was released
         parts.cgroup_recovery = cgroup_recovery.and_then(|slot| slot.diagnostics());
+        // C1: the backend's own lock, taken alone
+        parts.cgroup = self.cgroup.as_ref().and_then(|r| (r.0)());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -727,6 +790,68 @@ mod tests {
         assert_eq!((d.state.as_str(), d.recovery.current_issue.as_str()), (STATE_NORMAL, ""));
     }
 
+    fn running_cgroup() -> CgroupDiagnostics {
+        CgroupDiagnostics {
+            closed: false,
+            path: "/sys/fs/cgroup/kite".into(),
+            attach_mode: "link_create".into(),
+            udp_time: "coarse".into(),
+            udp_storage: "socket_storage".into(),
+            udp: core_ebpf_tc::cgroup_diagnostics::UdpStateDiagnostics {
+                state: "release_notification".into(),
+                cleanup_mode: "socket_release".into(),
+                userspace_cleanup_mode: "ringbuf".into(),
+                recovery_mode: "reverse_index".into(),
+                network_generation: 5,
+                release_observer: true,
+                release_program: "sb_ebpf_rel_notify".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// C1, C2 — diagnostics_snapshot.go:100-116, :157-165: a running cgroup backend makes a local
+    /// cgroup listener normal; a closed one leaves it needing attention with nothing applied.
+    #[test]
+    fn c1_c2_cgroup_backend_diagnostics() {
+        let s = spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled);
+        let view = RuntimeView { cgroup: Some(running_cgroup()), ..Default::default() };
+        let d = build_snapshot(&s, "", view);
+        assert_eq!((d.state.as_str(), d.recovery.current_issue.as_str()), (STATE_NORMAL, ""));
+        assert_eq!(d.local.cgroup_attach_mode, "link_create");
+        assert_eq!((d.udp.state.as_str(), d.udp.cleanup_mode.as_str()), ("release_notification", "socket_release"));
+        assert_eq!((d.udp.userspace_cleanup_mode.as_str(), d.udp.storage_mode.as_str()), ("ringbuf", "socket_storage"));
+        assert_eq!((d.udp.time_mode.as_str(), d.udp.recovery_mode.as_str()), ("coarse", "reverse_index"));
+        assert_eq!((d.udp.network_generation, d.udp.release_observer), (5, true));
+        assert_eq!(d.udp.release_program, "sb_ebpf_rel_notify");
+        assert_eq!(d.attachments.len(), 1);
+        let a = &d.attachments[0];
+        assert_eq!(
+            (a.interface_name.as_str(), a.role.as_str(), a.mechanism.as_str()),
+            ("/sys/fs/cgroup/kite", "local", "cgroup")
+        );
+        // closed: nothing applied
+        let closed = CgroupDiagnostics { closed: true, ..running_cgroup() };
+        let d = build_snapshot(&s, "", RuntimeView { cgroup: Some(closed), ..Default::default() });
+        assert_eq!((d.state.as_str(), d.local.cgroup_attach_mode.as_str()), (STATE_NEEDS_ATTENTION, ""));
+        assert!(d.attachments.is_empty() && d.udp.state.is_empty());
+        // a socket_assign listener takes the UDP fields but lists no cgroup attachment (:157)
+        let view = RuntimeView { cgroup: Some(running_cgroup()), ..Default::default() };
+        let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", view);
+        assert!(d.attachments.is_empty());
+        assert_eq!(d.udp.state, "release_notification");
+    }
+
+    /// C3 — diagnostics_snapshot.go:286-288
+    #[test]
+    fn c3_local_scope_reports_the_cgroup_backend() {
+        let parts = RuntimeParts { cgroup_backend: true, ..Default::default() };
+        let v = runtime_view(parts, false, false);
+        assert_eq!(v.local_bypass_rule_set.backend_state.keys().collect::<Vec<_>>(), ["cgroup"]);
+        let v = runtime_view(RuntimeParts::default(), false, false);
+        assert!(v.local_bypass_rule_set.backend_state.is_empty());
+    }
+
     /// S9 — diagnostics_api.go:17-28
     #[test]
     fn s9_api_answer_is_cached() {
@@ -824,6 +949,7 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            cgroup: None,
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -910,6 +1036,7 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            cgroup: None,
         };
         assert!(r.view().cgroup_recovery.is_none());
     }
@@ -974,6 +1101,7 @@ mod tests {
             sweep: None,
             cgroup_overflow: Arc::default(),
             cgroup_stats: None,
+            cgroup: None,
         };
         let view = r.view();
         assert_eq!(view.shared_reconcile_failures, 2);

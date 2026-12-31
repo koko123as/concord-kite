@@ -228,6 +228,12 @@ impl ProdCgroupUdp {
         ProdCgroupUdp { backend, ring: Mutex::new(ring), present }
     }
 
+    /// A3 CD (`crate::cgroup_diagnostics`): cgroup_runtime.go:69-138 `Diagnostics` with this side's
+    /// release reader as `runtime.udp_release_reader != nil` (U7 took it out of the maps).
+    pub fn diagnostics(&self, path: &str) -> crate::cgroup_diagnostics::CgroupDiagnostics {
+        self.backend.diagnostics(path, self.present.load(Ordering::Acquire))
+    }
+
     /// U5: cgroup_runtime.go:356-383 `UDPReleaseStat`.
     pub fn udp_release_stat(&self, stat: CgroupUdpStat) -> Result<u64, StatError> {
         self.udp_release_stat_index(stat as u32)

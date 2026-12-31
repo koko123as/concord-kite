@@ -50,7 +50,7 @@ fn fixtures(name: &str) -> Option<&'static [u8]> {
 #[ignore = "privileged: KITE_EBPF_PRIV=1, root, cgroup v2, bpffs"]
 fn rp_privileged_load_attach_update_close() {
     use crate::cgroup_aya::AyaCgroupMapOps;
-    use crate::cgroup_lifecycle::close_cgroup_runtime;
+    use crate::cgroup_lifecycle::CgroupBackend;
     use crate::cgroup_maps::{prepare_cgroup_maps, CgroupMapRequest};
     use core_ebpf_loader::plan::CgroupMapCapacity;
     use std::os::fd::{AsFd, FromRawFd, RawFd};
@@ -115,9 +115,18 @@ fn rp_privileged_load_attach_update_close() {
         host_ipv6: false,
     })
     .expect("control");
-    let mut slot_rt = Some(rt);
-    close_cgroup_runtime(&mut slot_rt).expect("close");
-    assert!(slot_rt.is_none());
+    // A3 CD2-CD5 (cgroup_diagnostics.rs) on the attached runtime, then once it is closed
+    let network = core_ebpf_config::cgroup_network::CgroupNetworkState::new(rt, 3);
+    let b = CgroupBackend::new(network, Box::new(|| {}));
+    let d = b.diagnostics(&path, false);
+    assert!(!d.closed);
+    assert_ne!(d.attach_mode, "disabled");
+    assert!(["precise", "coarse"].contains(&d.udp_time.as_str()));
+    assert!(["lru", "socket_storage"].contains(&d.udp_storage.as_str()));
+    assert_eq!(d.udp.network_generation, 3);
+    assert_eq!((d.udp.state.as_str(), d.udp.cleanup_mode.as_str()), ("timeout_fallback", "lru_fallback"));
+    b.close_backend().expect("close");
+    assert!(b.diagnostics(&path, false).closed);
     std::fs::remove_dir(&path).unwrap();
 }
 

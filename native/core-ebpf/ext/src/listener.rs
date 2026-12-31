@@ -137,6 +137,14 @@ impl Inner {
             sweep: Some(owned.start.sweep_diagnostics.clone()),
             cgroup_overflow: owned.start.cgroup_udp.overflow.clone(),
             cgroup_stats: owned.start.cgroup_udp.stats.clone(),
+            // C1: diagnostics_snapshot.go:100 (only a cgroup listener has a backend)
+            cgroup: (self.spec.data_planes.local == DataPlaneKind::Cgroup).then(|| {
+                crate::cgroup_dataplane::cgroup_diagnostics_reader(
+                    self.spec.data_planes.cgroup_path.clone(),
+                    owned.start.cgroup_backend.clone(),
+                    owned.start.cgroup_udp.prod.clone(),
+                )
+            }),
         }
     }
 

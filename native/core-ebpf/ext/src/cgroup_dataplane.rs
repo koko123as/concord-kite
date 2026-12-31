@@ -69,6 +69,32 @@ impl CurrentCgroupBackend {
     }
 }
 
+/// C1 (diagnostics_snapshot.rs): `runtime.cgroupBackend.Diagnostics()` at snapshot time; None
+/// without a published backend (Go's nil backend, which reads closed).
+#[derive(Clone)]
+pub struct CgroupDiagnosticsReader(
+    pub Arc<dyn Fn() -> Option<core_ebpf_tc::cgroup_diagnostics::CgroupDiagnostics> + Send + Sync>,
+);
+
+impl std::fmt::Debug for CgroupDiagnosticsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CgroupDiagnosticsReader")
+    }
+}
+
+/// C1: through the published UDP side when UDP runs (its release reader is
+/// `runtime.udp_release_reader`), else the current backend with no reader (cgroup_runtime.go:69-138).
+pub fn cgroup_diagnostics_reader(
+    path: String,
+    current: CurrentCgroupBackend,
+    udp: Option<Arc<core_ebpf_tc::cgroup_udp_prod::ProdCgroupUdp>>,
+) -> CgroupDiagnosticsReader {
+    CgroupDiagnosticsReader(Arc::new(move || match &udp {
+        Some(u) => Some(u.diagnostics(&path)),
+        None => current.get().map(|b| b.diagnostics(&path, false)),
+    }))
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
