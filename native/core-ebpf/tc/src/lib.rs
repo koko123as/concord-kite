@@ -60,6 +60,7 @@ pub mod cgroup_prepare_open;
 pub mod cgroup_prepare_prod;
 pub mod cgroup_program;
 pub mod cgroup_runtime_prod;
+pub mod cgroup_socket;
 pub mod config;
 pub mod control;
 pub mod dataplane_attach;

@@ -33,6 +33,7 @@ use crate::cgroup_attach_prod::ProdCgroupAttachOps;
 use crate::cgroup_aya::{AyaCgroupMaps, AyaCgroupProgramOps, CgroupObjects, CgroupProgramFd, CgroupSelfBypass};
 use crate::cgroup_lifecycle::CgroupRuntimeClose;
 use crate::cgroup_program::{load_programs, CgroupLoadState, CGROUP_PROGRAM_COUNT};
+use crate::cgroup_socket::{prod_socket_maps, CgroupSocketState, ProdSocketMaps};
 use crate::populate_sys::FdPrefixSet;
 use crate::TcError;
 
@@ -65,6 +66,9 @@ pub struct ProdCgroupRuntime {
     attach_ops: Option<ProdCgroupAttachOps>,
     host4: FdPrefixSet,
     host6: FdPrefixSet,
+    /// A3 S: the connection-side queries' backend fields and maps (cgroup_socket.go).
+    pub socket: CgroupSocketState,
+    socket_maps: Result<ProdSocketMaps, TcError>,
 }
 
 impl ProdCgroupRuntime {
@@ -76,6 +80,20 @@ impl ProdCgroupRuntime {
         host4: FdPrefixSet,
         host6: FdPrefixSet,
     ) -> Self {
+        let socket_maps = prod_socket_maps(|n| maps.map_fd(n));
+        let udp_redirect_capacity = socket_maps
+            .as_ref()
+            .ok()
+            .and_then(|m| crate::cgroup_prepare_prod::map_max_entries(&m.udp_redirect).ok())
+            .unwrap_or(0);
+        let socket = CgroupSocketState {
+            redirect_ipv4: load.redirect_ipv4,
+            redirect_ipv6: load.redirect_ipv6,
+            udp_redirect_capacity,
+            socket_release_supported: load.socket_release_supported,
+            sk_storage: load.sk_storage,
+            ..Default::default()
+        };
         let attach = CgroupAttachState {
             enable_udp: load.enable_udp,
             socket_release_supported: load.socket_release_supported,
@@ -91,7 +109,20 @@ impl ProdCgroupRuntime {
             attach_ops: None,
             host4,
             host6,
+            socket,
+            socket_maps,
         }
+    }
+
+    /// The sweep state with the maps it scans, borrowed apart.
+    pub fn socket_parts(&mut self) -> Result<(&mut CgroupSocketState, &ProdSocketMaps), TcError> {
+        let maps = self.socket_maps.as_ref().map_err(Clone::clone)?;
+        Ok((&mut self.socket, maps))
+    }
+
+    /// The queries' maps (an error when the object lacks one of them).
+    pub fn socket_maps(&self) -> Result<&ProdSocketMaps, TcError> {
+        self.socket_maps.as_ref().map_err(Clone::clone)
     }
 
     /// RP2: `LoadPrograms(port)` on this runtime.
@@ -151,6 +182,7 @@ impl CgroupRuntimeClose for ProdCgroupRuntime {
     }
     fn close_objects(&mut self) -> Result<(), String> {
         self.attach_ops = None;
+        self.socket_maps = Err(TcError::closed());
         self.programs.clear();
         self.maps = None;
         Ok(())

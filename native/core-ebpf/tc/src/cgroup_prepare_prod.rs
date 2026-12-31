@@ -464,7 +464,7 @@ pub fn probe_socket_release_support(cgroup: RawFd) -> Result<bool, KernelError> 
     )
 }
 
-fn map_max_entries(fd: &MapFd) -> Result<u32, TcError> {
+pub(crate) fn map_max_entries(fd: &MapFd) -> Result<u32, TcError> {
     let mut info = [0u8; 96];
     let mut attr = [0u8; 72];
     put_u32(&mut attr, 0, fd.raw() as u32);
