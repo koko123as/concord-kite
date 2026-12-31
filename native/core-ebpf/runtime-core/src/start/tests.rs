@@ -197,7 +197,7 @@ fn failed_stage_stops_start_rolls_back_and_wraps_cause() {
     // lifecycle_start.go:122-124; the TC hook started before it is rolled back
     let mut e = Exec::new(Some(StartStage::StartBypassRuleSets));
     let mut res = Resources::default();
-    assert_eq!(start_inbound(&c, &mut e, &mut res).unwrap_err(), "initialize TC eBPF bypass_rule_set: boom");
+    assert_eq!(start_inbound(&c, &mut e, &mut res).unwrap_err(), "initialize TC eBPF bypass-rule-set: boom");
     assert!(!res.retains());
     let mut e = Exec::new(Some(StartStage::ReclaimPreviousTcDataPlane));
     assert_eq!(

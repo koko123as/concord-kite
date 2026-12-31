@@ -166,7 +166,7 @@ impl BypassRuleSetScopes {
 
     /// inbound_policy.go:147-161 `refreshDirtyRuleSets`: each started, dirty scope is refreshed; a
     /// failure leaves the retry to the interface loop (`needsRetry`), warns
-    /// `refresh <scope>.bypass_rule_set: <err>` and wakes the loop.
+    /// `refresh <scope>.bypass-rule-set: <err>` and wakes the loop.
     /// Returns whether a refresh failed.
     pub fn refresh_dirty(&mut self, host: &mut dyn BypassRuleSetHost) -> bool {
         let mut failed = false;

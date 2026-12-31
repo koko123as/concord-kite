@@ -22,7 +22,9 @@
 //! repository contains no Go code). It runs no worker: the test calls `refreshDirtyRuleSets` where
 //! the worker would. Registered difference not compared: the startup warning names a
 //! rule-provider where Go names a rule-set (docs/port-review-policy-update.md P6); the test maps
-//! the word. Without `CK_GOREF_BIN` the test skips; `CK_GOREF_REQUIRED=1` turns a missing driver
+//! the word. Second registered difference: the scope names are written kebab-case
+//! (`local.bypass-rule-set`, docs/ebpf-config.md §3) where Go writes `local.bypass_rule_set`; the test
+//! maps them back. Without `CK_GOREF_BIN` the test skips; `CK_GOREF_REQUIRED=1` turns a missing driver
 //! into a failure.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -441,6 +443,9 @@ fn run(setup: &Setup, steps: &[Step]) -> Result<(), TestCaseError> {
                 "published": host.published.clone(),
             },
         });
+        // N4: kite names the scope field kebab-case (`local.bypass-rule-set`), Go snake_case
+        let ours: Value =
+            serde_json::from_str(&ours.to_string().replace(".bypass-rule-set", ".bypass_rule_set")).unwrap();
         prop_assert_eq!(&ours, &theirs, "step {} {:?}\nsetup {:?}\nsteps {:?}", n, s, setup, steps);
     }
     Ok(())

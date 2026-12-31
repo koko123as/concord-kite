@@ -154,12 +154,15 @@ pub fn static_destination_prefixes(items: &[RuleItem]) -> Option<Vec<Prefix>> {
     Some(out)
 }
 
-/// sing-box `protocol/ebpf/inbound_policy.go::ruleSetScope` names (field written kebab-case).
+/// sing-box `protocol/ebpf/inbound_policy.go::ruleSetScope` names (:73, :75), the field written
+/// kebab-case as the user's config spells it (docs/ebpf-config.md §3: NetProxy's texts name the
+/// field as its sing-box JSON spells it, `bypass_rule_set`; kite's listener config spells it
+/// `bypass-rule-set`). Every rule-set warning and error starts from this name.
 pub fn rule_set_scope_name(shared: bool) -> &'static str {
     if shared {
-        "shared.bypass_rule_set"
+        "shared.bypass-rule-set"
     } else {
-        "local.bypass_rule_set"
+        "local.bypass-rule-set"
     }
 }
 
@@ -582,7 +585,7 @@ mod tests {
         assert_eq!(p.len(), 3);
         assert_eq!(
             w,
-            vec!["local.bypass_rule_set: no destination IP CIDR rules found in rule-provider: ads".to_string()]
+            vec!["local.bypass-rule-set: no destination IP CIDR rules found in rule-provider: ads".to_string()]
         );
         // no WARN outside startup (sing-box logs it at startup only)
         assert!(scope_rule_set_prefixes(true, &providers, false).1.is_empty());
@@ -630,16 +633,16 @@ mod tests {
         let v2 = vec![i("10.0.0.0/8"), i("192.0.2.0/24")];
         let (mut tc, mut cg) = (Backend::new("TC"), Backend::new("cgroup"));
         let mut st = BypassRuleSetState::default();
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &v1, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &v1, &mut [&mut tc, &mut cg], |_| {})
             .unwrap();
         assert_eq!((st.policy_version, st.expected_version), (1, 1));
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &v1, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &v1, &mut [&mut tc, &mut cg], |_| {})
             .unwrap();
         assert_eq!(st.policy_version, 1, "same policy: no new version");
         // cgroup fails: TC goes back to v1
         cg.fail_on = Some(cg.calls + 1);
         let e =
-            apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &v2, &mut [&mut tc, &mut cg], |_| {})
+            apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &v2, &mut [&mut tc, &mut cg], |_| {})
                 .unwrap_err();
         assert_eq!(e.0, "cgroup broke");
         assert_eq!(tc.current, v1);
@@ -654,20 +657,20 @@ mod tests {
         let mut warns = Vec::new();
         let mut st = BypassRuleSetState::default();
         let e =
-            apply_rule_set_policy_to_backends(&mut st, "shared.bypass_rule_set", &v2, &mut [&mut sh, &mut pr], |w| {
+            apply_rule_set_policy_to_backends(&mut st, "shared.bypass-rule-set", &v2, &mut [&mut sh, &mut pr], |w| {
                 warns.push(w)
             })
             .unwrap_err();
-        assert_eq!(e.0, "shared.bypass_rule_set left inconsistent on: TC: packet_rewrite broke");
+        assert_eq!(e.0, "shared.bypass-rule-set left inconsistent on: TC: packet_rewrite broke");
         assert!(st.inconsistent);
-        assert_eq!(warns, vec!["shared.bypass_rule_set: revert TC: TC broke".to_string()]);
+        assert_eq!(warns, vec!["shared.bypass-rule-set: revert TC: TC broke".to_string()]);
         assert!(!st.backends["TC"].known);
         // a backend that needs a rebuild after a failed apply marks the scope inconsistent
         let mut cg = Backend::new("cgroup");
         cg.fail_on = Some(1);
         cg.rebuild = true;
         let mut st = BypassRuleSetState::default();
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &v1, &mut [&mut cg], |_| {}).unwrap_err();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &v1, &mut [&mut cg], |_| {}).unwrap_err();
         assert!(st.inconsistent && !st.backends["cgroup"].known);
         assert_eq!(policy_backend_names(false, true, true), vec!["TC", "cgroup"]);
         assert_eq!(policy_backend_names(true, false, true), vec!["packet_rewrite"]);
@@ -709,9 +712,9 @@ mod tests {
     #[test]
     fn first_empty_policy_moves_the_version_like_a_nil_expected_policy() {
         let mut state = BypassRuleSetState::default();
-        apply_rule_set_policy_to_backends(&mut state, "local.bypass_rule_set", &[], &mut [], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut state, "local.bypass-rule-set", &[], &mut [], |_| {}).unwrap();
         assert_eq!((state.expected_version, state.policy_version), (1, 1));
-        apply_rule_set_policy_to_backends(&mut state, "local.bypass_rule_set", &[], &mut [], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut state, "local.bypass-rule-set", &[], &mut [], |_| {}).unwrap();
         assert_eq!((state.expected_version, state.policy_version), (1, 1));
     }
 
@@ -739,7 +742,7 @@ mod tests {
         let mut warned = 0;
         let e = apply_rule_set_policy_to_backends(
             &mut st,
-            "local.bypass_rule_set",
+            "local.bypass-rule-set",
             &[pass("10.0.0.0/8")],
             &mut [&mut tc, &mut cg, &mut sh, &mut last],
             |_| warned += 1,
@@ -763,17 +766,17 @@ mod tests {
         let mut warned = Vec::new();
         let e = apply_rule_set_policy_to_backends(
             &mut st,
-            "local.bypass_rule_set",
+            "local.bypass-rule-set",
             &[pass("10.0.0.0/8")],
             &mut [&mut tc, &mut cg, &mut sh, &mut last],
             |w| warned.push(w),
         )
         .unwrap_err();
         // both failures reported, in revert order, although TC is tried after cgroup succeeded
-        assert_eq!(e.0, "local.bypass_rule_set left inconsistent on: shared, TC: last failed");
+        assert_eq!(e.0, "local.bypass-rule-set left inconsistent on: shared, TC: last failed");
         assert_eq!(
             warned,
-            ["local.bypass_rule_set: revert shared: shared failed", "local.bypass_rule_set: revert TC: TC failed"]
+            ["local.bypass-rule-set: revert shared: shared failed", "local.bypass-rule-set: revert TC: TC failed"]
         );
         assert!(st.inconsistent);
         assert!(!st.backends["shared"].known && !st.backends["TC"].known && st.backends["cgroup"].known);
@@ -789,7 +792,7 @@ mod tests {
         let mut cg = Backend::new("cgroup");
         cg.fail_on = Some(1);
         let mut st = state_at_5(&previous, &["TC"]);
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &next, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc, &mut cg], |_| {})
             .unwrap_err();
         assert!(!st.inconsistent, "TC's own revert had no reason to fail");
         assert_eq!(st.policy, previous);
@@ -809,7 +812,7 @@ mod tests {
         let mut cg = Backend::new("cgroup");
         cg.fail_on = Some(1);
         let mut st = state_at_5(&previous, &["TC"]);
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &next, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc, &mut cg], |_| {})
             .unwrap_err();
         assert!(st.inconsistent);
         assert_eq!(st.policy_version, 5);
@@ -823,13 +826,13 @@ mod tests {
         let policy = vec![pass("192.168.0.0/16")];
         let mut tc = Backend::new("TC");
         let mut st = BypassRuleSetState::default();
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &policy, &mut [&mut tc], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &policy, &mut [&mut tc], |_| {}).unwrap();
         let first = st.policy_version;
         assert_ne!(first, 0, "the first apply advances the version");
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &policy, &mut [&mut tc], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &policy, &mut [&mut tc], |_| {}).unwrap();
         assert_eq!(st.policy_version, first);
         let changed = vec![pass("10.0.0.0/8")];
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &changed, &mut [&mut tc], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &changed, &mut [&mut tc], |_| {}).unwrap();
         assert_eq!(st.policy_version, first + 1);
     }
 
@@ -840,7 +843,7 @@ mod tests {
         let next = vec![pass("192.168.0.0/16")];
         let mut tc = Backend::new("TC");
         let mut st = state_at_5(&[], &["TC"]);
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &next, &mut [&mut tc], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &next, &mut [&mut tc], |_| {}).unwrap();
         assert_eq!(st.policy, next);
         assert!(!st.inconsistent);
         assert_eq!(st.policy_version, 6);
@@ -857,16 +860,16 @@ mod tests {
         let mut st = BypassRuleSetState::default();
         let first = vec![pass("10.0.0.0/8")];
         broken(&mut cg);
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &first, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &first, &mut [&mut tc, &mut cg], |_| {})
             .unwrap_err();
         assert_eq!((st.expected_version, st.policy_version), (1, 0));
         let second = vec![pass("172.16.0.0/12")];
         broken(&mut cg);
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &second, &mut [&mut tc, &mut cg], |_| {})
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &second, &mut [&mut tc, &mut cg], |_| {})
             .unwrap_err();
         assert_eq!((st.expected_version, st.policy_version), (2, 0));
         // the cgroup backend goes away: the retry of the latest expected content succeeds
-        apply_rule_set_policy_to_backends(&mut st, "local.bypass_rule_set", &second, &mut [&mut tc], |_| {}).unwrap();
+        apply_rule_set_policy_to_backends(&mut st, "local.bypass-rule-set", &second, &mut [&mut tc], |_| {}).unwrap();
         assert_eq!(st.policy_version, st.expected_version);
         assert_eq!(st.policy_version, 2);
         assert_eq!(st.policy, second);

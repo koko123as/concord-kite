@@ -73,6 +73,11 @@ listeners:
 - 报错文本：与上游逐字相同，只做两种替换：字段名写成 kebab-case；只在 sing-box 存在的配置名换成
   concord 对应物（`dns fakeip transport` → `dns.fake-ip-range`，`rule-set` → `rule-provider`）。
   第一条报错必须与 sing-box 同一条件触发（顺序见 §4）。
+- 运行期告警与错误同此约定（N4，按 NetProxy：其文案里的字段名与用户 JSON 配置同写 `bypass_rule_set`，即文案跟随用户配置的写法）：
+  规则集的 scope 名写 `local.bypass-rule-set` / `shared.bypass-rule-set`（上游 inbound_policy.go:73、:75 为 snake_case），
+  如 `refresh local.bypass-rule-set: …`、`retry …`、`… left inconsistent on: …`、启动告警
+  `local.bypass-rule-set: no destination IP CIDR rules found in rule-provider: <名>`，以及启动失败
+  `initialize TC eBPF bypass-rule-set: …`（lifecycle_start.go:123）。诊断（§11）与内部组件名不转换。
 
 ### 3.1 顶层
 

@@ -480,3 +480,28 @@ isDeterministicPolicyError）在钉住版不存在，随之退役。理由：定
 | `tc/src/policy_update.rs` `policy_error_classification` 用 `is_deterministic_policy_error` | 同名用例改断言 `kind == Immutable` | 分类保留供文案，不再决定是否重试 |
 | `runtime-core/src/start/tests.rs` 断言 `CommitInitialPolicy` 在内核探测前、`CompileInitialPolicy` 失败文案 | 同文件改为 `CompileActionPolicy`；新增 `start_order_is_the_pinned_start_inbound`、`StartBypassRuleSets` 失败文案与回滚 | lifecycle_start.go:82-86、:122-124 |
 | ext `executor.rs` 的 `StartPolicySubscriptions` / `CommitInitialPolicy` / `RecordInitialPolicyBackends` / `WakePolicyUpdateIfDirty` 四步、`interfaces.rs` 的 `ebpf-policy-wake` 线程 | `StartBypassRuleSets`（BypassRuleSets 自带 worker）；§42 三条见 `tc/src/bypass_host_tests.rs` 四条 | ext 无单测（CI core-ebpf-ext 作业编译） |
+
+## core-ebpf：N2 `build_candidate_policy` / fingerprint 并入 `compile_action_policy`（feat/netproxy-r10-n2n4）
+
+决定：按 NetProxy 出货核心 reF1nd/sing-box e04d310 `action_policy.go:118-171`：`compileActionPolicy` 只编译入站自身选项、
+记下两个 scope 的初始目的（`destinationPassDecisions`，:168-169）并返回 `CompiledPolicy`；钉住版没有候选、动态 CIDR 参数与
+`scopePolicyFingerprint`（`protocol/ebpf` 全目录无 fingerprint，确认）。8fcc403 PolicyUpdater 已随 N1c/B3 退役，
+`build_candidate_policy` 只剩无动态 CIDR 的调用。理由：定案 1。`CompiledPolicyCandidate` → `CompiledActionPolicy`
+（`compiled` + 两个 `*_initial_destinations`），`fake_ip_prefixes_for_scope_candidate` / `fake_ip_force_intercept_required_for`
+→ `fake_ip_prefixes_for_scope` / `fake_ip_force_intercept_required`（:173-210，rule-set 存在取自 `*_has_rule_sets`）。
+
+| 原用例 | 新位置 | 说明 |
+|---|---|---|
+| `action_policy::tests::test_fingerprint_force_follows_fakeip_force_intercept`（8fcc403 dynamic_policy_test.go::TestStaticPacketFakeIPAfterInitiallyDisabledRule 的 fingerprint 部分） | 同文件 `fakeip_prefixes_follow_force_intercept_required` | 同一组输入改断言 `fakeIPPrefixesForScope` 与编译结果（e04d310 :173-185） |
+| `action_policy::tests::test_fingerprint_is_canonical`（8fcc403 buildScopePolicyFingerprint） | 无 | 被测函数在钉住版不存在；`compile_bypass_cidr_decisions` 的规范化仍由 `ruleset.rs` / `bypass_rule_set_tests.rs` 覆盖 |
+| `action_policy::tests::b4_compile_action_policy_initial_destinations` 末条断言 `local_destinations == combine_destination_decisions(want, [])` | 无（其余断言保留） | `local_destinations` 是旧候选的「初始 + 动态」合并，随候选退役；合并本身由 `bypass_rule_set_tests.rs` / `ruleset.rs` 覆盖（inbound_policy.go:268） |
+
+## core-ebpf：N4 规则集告警的字段名写 kebab-case（feat/netproxy-r10-n2n4）
+
+决定：按 NetProxy——NetProxy dfa0788 的用户配置是 sing-box JSON（`docs/config/ebpf.md`、`src/defaults/inbound/*.json` 写
+`bypass_rule_set`），出货核心 e04d310 的告警里 scope 名同为 `bypass_rule_set`（inbound_policy.go:73、:75），即文案与用户配置写法一致；
+kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 写 `local.bypass-rule-set` / `shared.bypass-rule-set`，
+`initialize TC eBPF bypass-rule-set`（lifecycle_start.go:123）同；诊断渲染与 `RetryComponent` 名（不面向配置）保持上游。
+未删用例；以下断言只改文本：`config/src/bypass_rule_set_tests.rs` 3 处、`config/src/ruleset.rs` 测试内 scope 名、
+`tc/src/bypass_host_tests.rs` 2 处、`runtime-core/src/start/tests.rs` 1 处。V6 差分 `config/tests/goref_bypass_rule_set.rs`
+登记第二处映射（把 `.bypass-rule-set` 映回 Go 的 `.bypass_rule_set` 后比较），须复跑。

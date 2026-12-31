@@ -113,8 +113,8 @@ fn worker_and_loop_warnings_share_one_limiter() {
     let mut rs = LoopRuleSets(f.sets.clone());
     assert_eq!(rs.reconcile(true, &mut |_| {}), PolicyOutcome::Recoverable);
     let logged = f.logged.lock().unwrap().clone();
-    assert_eq!(logged, vec!["refresh local.bypass_rule_set: boom".to_string()]);
-    assert_eq!(f.limiter.last().0, "retry local.bypass_rule_set: boom");
+    assert_eq!(logged, vec!["refresh local.bypass-rule-set: boom".to_string()]);
+    assert_eq!(f.limiter.last().0, "retry local.bypass-rule-set: boom");
     f.sets.stop();
 }
 
