@@ -2227,3 +2227,11 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - docs/next-gaps/05 冲突已按「行号列取 f5026dd、状态列取 wire」解决，全树无冲突标记（确认）。
 - 非阻塞：docs/next-gaps 现有两个 06 文件（06-b7k-behaviour-list.md、06-b2d-wire-behaviour-list.md），建议后续改号避免引用歧义（确认）。
 - 尚无该头的 dispatch run（确认，runs 列表）；A1 合 w3 后请推新的 wip/ci/* 跑一次，review 复核：later_loads、TC 目标在 cgroup/packet_rewrite 前、provider 只拿 CurrentTcBackend 锁。
+
+## 123. fix/r16-tc-close-host @8795ddf：TcBackend::close 清 host 地址记录（w3 范围外项，上游 tc.go:1479-1480）— 通过（review-r16）
+
+- 对象：单提交 `fix(core-ebpf-tc): clear the host address record on TcBackend::close`，父 = w3@ac250c1，3 文件 +38/−1（确认）。
+- 上游（确认）：sing-ebpf tc.go:1470-1481 Close 尾段依次清 icmpEchoReply、runtime、controlMapFD、flowStore、selfMapExternal、bypassIPv4/6、sharedBypassIPv4/6（1475-1478）、**hostIPv4/6（1479-1480）**。port 在 W9 清 bypass 记录后 `host_ipv4.clear(); host_ipv6.clear()`，位置与上游一致（对象关闭之后），只改记录、不写 host map（确认）。
+- 清单 host_policy.rs 模块头新增 HA8 行、单测 `ha8_close_clears_the_host_address_record`：更新后记录 = (A, X)，Close 后为空、host map 日志不增、关闭后 update 仍 EBADF、二次 Close 幂等（确认）。新增 `host_address_record()` 只读访问器，诊断/测试用（确认）。
+- rustfmt --check 两文件通过（本机，确认）；零 Go 为空（确认）。未本机跑单测，依赖批次 CI（core-ebpf 作业）（推断会过：只加一个 clear 与访问器）。
+- 合入：基于 w3，须在批 27（w3@ac250c1）之后，可作为小批与 wire 一起或单独；合入批次的 core-ebpf 作业须见 `ha8_close_clears_the_host_address_record ... ok`。
