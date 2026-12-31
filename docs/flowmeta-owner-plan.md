@@ -1,8 +1,10 @@
 # FlowMeta: process owner by socket cookie, source MAC (round 19, plan only)
 
-Status: behaviour list and design, **not implemented** (round 19 c1 ran out of scope for a core
-patch that cannot be built locally: the ext crate and concord core only build in the prepared
-core source, `cargo xtask build-core --prepare`). Every line below is checked against sing-box
+Status: behaviour list and design; F2–F5 (and F5's by-pid path) are implemented and tested in
+`native/core-ebpf/selfbypass/src/process_info_cache.rs` (P1–P10, generic over the owner record,
+not wired yet). The core patch (step 1) and the ext wiring (step 2) are **not implemented**: the
+ext crate and concord core only build in the prepared core source (`cargo xtask build-core
+--prepare`), which round 19 c1 did not set up locally. Every line below is checked against sing-box
 e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 
 ## What exists already (confirmed)
