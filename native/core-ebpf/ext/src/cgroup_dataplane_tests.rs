@@ -142,7 +142,7 @@ fn e4_attach_without_backend_is_ok() {
 /// E2 decision: UDP over the cgroup data plane refuses before any listener opens.
 #[test]
 fn e2_udp_refused_before_listeners() {
-    let s = spec(serde_json::json!({"network": "tcp,udp", "local": {"data-plane": "cgroup"}}));
+    let s = spec(serde_json::json!({"network": ["tcp", "udp"], "local": {"data-plane": "cgroup"}}));
     let listeners = CgroupListeners::default();
     let mut pins = None;
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
