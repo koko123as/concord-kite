@@ -125,6 +125,62 @@ fn dk4_sequence_pid_random() {
     assert_ne!(random_bytes().unwrap(), random_bytes().unwrap());
 }
 
+/// DK4: crypto/internal/sysrand rand_getrandom.go:41-63, rand.go:34-49, 59-77 — short reads and
+/// EINTR go on, ENOSYS reads /dev/urandom, other errors carry Go's fatal text and the errno
+#[test]
+fn dk4_random_bytes_errors_are_go_text() {
+    let mut b = [0u8; 6];
+    let mut calls = 0;
+    let r = random_bytes_with(
+        &mut b,
+        |buf| {
+            calls += 1;
+            match calls {
+                1 => Ok(2),
+                2 => Err(libc::EINTR),
+                _ => {
+                    buf.fill(7);
+                    Ok(buf.len())
+                }
+            }
+        },
+        |_| panic!("no fallback"),
+    );
+    assert_eq!((r, calls, b), (Ok(()), 3, [0, 0, 7, 7, 7, 7]));
+    let e = random_bytes_with(&mut b, |_| Err(libc::EIO), |_| panic!("no fallback")).unwrap_err();
+    assert_eq!(e.errno, Some(libc::EIO));
+    assert_eq!(e.message, format!("{RAND_READ_FAILED}input/output error"));
+    assert_eq!(
+        e.message,
+        "crypto/rand: failed to read random data (see https://go.dev/issue/66821): input/output error"
+    );
+    // ENOSYS: the rest from /dev/urandom; its PathError keeps the fatal prefix
+    let mut b = [0u8; 4];
+    let r = random_bytes_with(
+        &mut b,
+        |_| Err(libc::ENOSYS),
+        |rest| {
+            rest.fill(9);
+            Ok(())
+        },
+    );
+    assert_eq!((r, b), (Ok(()), [9; 4]));
+    let e = random_bytes_with(
+        &mut b,
+        |_| Err(libc::ENOSYS),
+        |_| {
+            Err(KernelError {
+                errno: Some(libc::ENOENT),
+                message: "open /dev/urandom: no such file or directory".into(),
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.message, format!("{RAND_READ_FAILED}open /dev/urandom: no such file or directory"));
+    let mut b = [0u8; 8];
+    urandom_read(&mut b).unwrap();
+}
+
 /// DK5: tc_delivery_host.go:43-59; link_linux.go:378-391, 1606-1619
 #[test]
 fn dk5_link_requests() {

@@ -253,14 +253,19 @@ impl ExtensionListener for EbpfListener {
     }
 
     fn start(&self) -> Result<(), ExtError> {
-        self.0.start().map_err(|e| {
+        self.0.start().map_err(|e| -> ExtError {
             // Whatever the rollback could not release stays registered for a later retry.
             let _ = self.0.close();
             e.into()
-        })
+        })?;
+        // GET /ebpf (diagnostics_snapshot.rs S11).
+        let spec = crate::diagnostics_snapshot::SnapshotSpec::from_inbound(&self.0.name, &self.0.spec);
+        crate::diagnostics_snapshot::register_listener(crate::diagnostics::providers(), self.0.id, spec);
+        Ok(())
     }
 
     fn close(&self) -> Result<(), ExtError> {
+        crate::diagnostics::providers().unregister(self.0.id);
         self.0.close().map_err(Into::into)
     }
 }

@@ -201,6 +201,84 @@ fn dk10_neighbours() {
     assert!(parse_neigh_list(&[], 9, Family::V6).is_empty());
 }
 
+/// DK8 request: nl addr_linux.go:187-190 `NewIfAddrmsg(family)` (index 0); DK9's header keeps the
+/// index (core netlink_dump.go:301-303)
+#[test]
+fn dk8_dk9_dump_headers() {
+    let r = addr_list_request(Family::V4);
+    assert_eq!((r.msg_type, r.flags), (RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP));
+    assert_eq!(r.body, [libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(addr_list_request(Family::V6).body[0], libc::AF_INET6 as u8);
+    let h = interface_addresses_header(9, Family::V6);
+    assert_eq!(h[0], libc::AF_INET6 as u8);
+    assert_eq!(u32::from_ne_bytes(h[4..8].try_into().unwrap()), 9);
+}
+
+/// DK9 / DK12 over the kernel (no root): core netlink_dump.go:57-86 with strict checking on lo;
+/// an interface that does not exist is an empty list (ENODEV, :339-341 / :413-415)
+#[test]
+fn dk9_dk12_strict_dumps_on_the_kernel() {
+    interface_addresses(1, Family::V4).unwrap();
+    assert!(interface_addresses(0x7fff_fff0, Family::V4).unwrap().is_empty());
+    interface_routes(1, Family::V4).unwrap();
+    assert!(interface_routes(0x7fff_fff0, Family::V4).unwrap().is_empty());
+}
+
+/// DK10: nl neigh_linux.go:307-322 — a 16-byte NDA_LLADDR asks LinkByIndex: on a `tunnel6` link it
+/// is the IP, otherwise (or when the lookup fails) the hardware address
+#[test]
+fn dk10_sixteen_byte_lladdr() {
+    let v6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let mut m = vec![libc::AF_INET6 as u8, 0, 0, 0];
+    m.extend(9u32.to_ne_bytes());
+    m.extend(NUD_PERMANENT.to_ne_bytes());
+    m.extend([0, 0]);
+    m.extend(attr(NDA_DST, &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+    m.extend(attr(NDA_LLADDR, &v6));
+    let mut asked = Vec::new();
+    let got = parse_neigh_list_with(&[m.clone()], 9, Family::V6, |link| {
+        asked.push(link);
+        Some("tunnel6".into())
+    });
+    assert_eq!(asked, [9]);
+    assert_eq!(got[0].ip, std::net::IpAddr::from(v6));
+    assert!(got[0].hardware_addr.is_empty());
+    let got = parse_neigh_list_with(&[m.clone()], 9, Family::V6, |_| Some("ieee1394".into()));
+    assert_eq!(got[0].hardware_addr, v6);
+    assert_eq!(got[0].ip, "2001:db8::1".parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(parse_neigh_list(&[m], 9, Family::V6)[0].hardware_addr, v6, "lookup failed");
+    // other lengths do not ask
+    let mut six = vec![libc::AF_INET as u8, 0, 0, 0];
+    six.extend(9u32.to_ne_bytes());
+    six.extend([0, 0, 0, 0]);
+    six.extend(attr(NDA_LLADDR, &HOST_MAC));
+    let got = parse_neigh_list_with(&[six], 9, Family::V4, |_| panic!("asked"));
+    assert_eq!(got[0].hardware_addr, HOST_MAC);
+}
+
+/// DK11 decision: a RouteDel carries no RTA_METRICS (route_linux.go:795-950 resends what was read;
+/// only the MTU is kept here, and the kernel's delete compares only the metrics sent)
+#[test]
+fn dk11_route_del_has_no_metrics() {
+    let route = want_route("169.254.0.1");
+    assert_eq!(route.mtu, 1500);
+    let replace = route_request(&route, true).unwrap();
+    let del = route_request(&route, false).unwrap();
+    let has_metrics = |body: &[u8]| {
+        let mut rest = &body[RTMSG_LEN..];
+        let mut found = false;
+        while rest.len() >= 4 {
+            let len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+            found |= u16::from_ne_bytes([rest[2], rest[3]]) == RTA_METRICS;
+            rest = &rest[((len + 3) & !3).min(rest.len())..];
+        }
+        found
+    };
+    assert!(has_metrics(&replace.body));
+    assert!(!has_metrics(&del.body));
+    assert_eq!(del.msg_type, RTM_DELROUTE);
+}
+
 fn want_route(gateway: &str) -> DeliveryRoute {
     DeliveryRoute {
         family: Family::V4,

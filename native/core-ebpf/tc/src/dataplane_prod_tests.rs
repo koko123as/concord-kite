@@ -213,11 +213,12 @@ mod privileged_paths {
     //! core-ebpf-privileged-tc job: `KITE_EBPF_PRIV=1 cargo test -p core-ebpf-tc dataplane_prod
     //! -- --ignored --test-threads=1` (root). Programs are `r0 = 0; exit` stand-ins
     //! (`TC_ACT_OK`), so the plane's own kernel steps run without the production object. A kernel
-    //! without clsact is skipped unless `KITE_TC_REQUIRE_FEATURES=1`.
+    //! without clsact, or with clsact but without cls_bpf, is skipped unless
+    //! `KITE_TC_REQUIRE_FEATURES=1`.
 
     use super::*;
     use crate::delivery::DeliveryKernel;
-    use crate::delivery_hook_prod::tests::{clsact, isolated, load_test_program, privileged};
+    use crate::delivery_hook_prod::tests::{cls_bpf, clsact, isolated, load_test_program, privileged};
     use crate::delivery_prod::ProdDeliveryKernel;
     use std::os::fd::{AsRawFd, OwnedFd};
 
@@ -243,7 +244,7 @@ mod privileged_paths {
     }
 
     /// A veth pair `sbv0a` / `sbv0b` (both up) and the stand-in programs; `None` when the kernel
-    /// has no clsact.
+    /// has no clsact or no cls_bpf (the plane's filter steps would fail with ENOENT, review §91).
     fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
         sh(&["ip", "link", "add", "sbv0a", "type", "veth", "peer", "name", "sbv0b"]);
         sh(&["ip", "link", "set", "sbv0a", "up"]);
@@ -252,6 +253,9 @@ mod privileged_paths {
         let mut k = ProdDeliveryKernel::new(None);
         let index = k.link_by_name("sbv0a").unwrap().unwrap().index;
         if !clsact(&mut k, index) {
+            return None;
+        }
+        if !cls_bpf(&mut k, index) {
             return None;
         }
         let cls: Vec<OwnedFd> = (0..7).map(|_| load_test_program(SCHED_CLS, 0, 0)).collect();
