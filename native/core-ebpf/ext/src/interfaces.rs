@@ -136,6 +136,17 @@ pub struct SystemEnv {
     pub shared_reconcile_failures: Option<Arc<AtomicU64>>,
 }
 
+impl SystemEnv {
+    /// One constructor for every round, so a field added on another branch is set in one place
+    /// (review §170: E0063 when batches merge struct literals). The health check passes `None`.
+    pub fn new(
+        maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+        shared_reconcile_failures: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        Self { maintenance, shared_reconcile_failures }
+    }
+}
+
 impl InterfaceEnv for SystemEnv {
     /// concord keeps no interface finder to refresh; addresses are read fresh each round.
     fn update_interfaces(&mut self) -> Result<(), String> {
@@ -192,10 +203,7 @@ impl Updater {
         let outcome = {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv {
-                maintenance: i.maintenance.clone(),
-                shared_reconcile_failures: Some(i.shared_reconcile_failures.clone()),
-            };
+            let mut env = SystemEnv::new(i.maintenance.clone(), Some(i.shared_reconcile_failures.clone()));
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
@@ -226,7 +234,7 @@ impl TcInterfaceUpdater for Updater {
         let healthy = self.channel.is_cancelled() || {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv { maintenance: None, shared_reconcile_failures: None };
+            let mut env = SystemEnv::new(None, None);
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
@@ -373,10 +381,7 @@ impl TcInterfaceMonitor {
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
-                let mut env = SystemEnv {
-                    maintenance: i.maintenance.clone(),
-                    shared_reconcile_failures: Some(i.shared_reconcile_failures.clone()),
-                };
+                let mut env = SystemEnv::new(i.maintenance.clone(), Some(i.shared_reconcile_failures.clone()));
                 let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
                 interface_updated(
                     &mut i.state,
@@ -480,11 +485,11 @@ mod k5_tests {
     #[test]
     fn k5_shared_reconcile_failure_is_counted() {
         let counter = Arc::new(AtomicU64::new(0));
-        let mut env = SystemEnv { maintenance: None, shared_reconcile_failures: Some(counter.clone()) };
+        let mut env = SystemEnv::new(None, Some(counter.clone()));
         env.shared_reconcile_failed();
         env.shared_reconcile_failed();
         assert_eq!(counter.load(Ordering::Relaxed), 2);
-        let mut none = SystemEnv { maintenance: None, shared_reconcile_failures: None };
+        let mut none = SystemEnv::new(None, None);
         none.shared_reconcile_failed();
         assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
