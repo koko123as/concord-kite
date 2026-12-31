@@ -2768,3 +2768,17 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 4. **CI（确认，读于 2026-12-31 约 21:50 CST）**：run 52973394370（wip/ci/r17-ha7-1@de1cf59）core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、concordd、panel 成功，core 运行中，build 未出现/未结束。
 
 **结论：de1cf59 代码通过（§146 HA7-1 关闭条件满足：结构保留、严格差分 0 差异记录、W7/W8 同类一并修）；入批 31 的前提是 run 52973394370 剩余作业全绿（integrate 合前自查）。依赖 17ad534，二者同批。**
+
+## §150 第十八轮：CI 读数——diag-runtime run 52972312470、批 32 预跑 52973194065、l11-ext 旧 run 四个（review-r18，读于 2026-12-31 约 21:55 CST）
+
+1. **run 52972312470（wip/ci/r17-diag-runtime@6d0f8c0c01462c8309d2e8d284396d548ee1cdce）**：core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、concordd、panel、core 六作业成功（确认）；build 作业 21:37 CST 起运行中，未出结论（确认）。→ §147 的「待 run」更新为：**仅差 build**。diag-runtime 入批 31 前提：build 收绿，且与 wire-nonblock（48e86b9）同批或之后（§147 原条件不变）。
+2. **run 52973194065（批 32 预跑，wip/ci/integrate-batch32@b0898d93e1f7794efc164adb01876dd6c0d2ee47）**：concordd、core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、panel 成功；core 运行中；build 尚未出现（确认）。
+   - ext 硬指标（确认，job 164013966528 日志）：`cargo test -j1 -p concord-core-ebpf-ext --lib` → `executor::tc_accept_runtime_tests::no_runtime_is_an_error ok`、`executor::tc_accept_runtime_tests::inside_a_runtime_returns_its_handle ok`、`tc_conn::tests::route_metadata_fields ok`、`tc_conn::tests::new_connection_without_backend_closes ok`，`test result: ok. 19 passed; 0 failed`。**ext 条件满足**。
+   - N3 tc/build.rs（部分确认）：core-ebpf 作业（job 164013966377）已 `Compiling core-ebpf-tc`（build.rs 执行）并测试成功；release.yml 的 build 作业尚未运行，**「build 过 N3 tc/build.rs」仍待 build 作业**（未确认）。
+   - 结论：批 32 **有条件**——core 与 build 收绿后可推（仍须批 31 先推，或 31+32 合一次推；若批 31 追加内容，批 32 须基于新批 31 重合并重跑预跑）。l11-ext 头 8ebcf30 包含 e3d4890、892edc1、b2db926（`git merge-base --is-ancestor` 确认均在 b0898d9 中）。
+3. **l11-ext 旧 run（被批 32 预跑覆盖）**：
+   - 52970533380（wip/ci/r17-l11ext@443479263cf5）：七作业全绿，completed/success（确认）。
+   - 52971213329（wip/ci/r17-l11-ext-2@cd1748c347c2）：七作业全绿，completed/success（确认）。
+   - 52971997394（wip/ci/r17-l11-ext-3@e3d489043ec4）：六作业成功，build 21:38 CST 起运行中（确认）。§145 的「待 run 52971997394」→ 除 build 外绿。
+   - 52972584422（wip/ci/r17-l11-ext-4@b2db926e5105）：五作业成功，core 运行中，build 未出现（确认）。
+   - 处理：四个均为批 32（b0898d9）的祖先头，结论以批 32 预跑为准；52970533380、52971213329 已完结可删对应 wip/ci（r17-l11ext、r17-l11-ext-2）；-3/-4 待其 run 结束再删（删会让 run 失去分支引用但不取消，仍建议等完结，推断）。
