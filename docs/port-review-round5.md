@@ -2890,3 +2890,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 3. 非阻塞（推断）：单包路径的 `lease.value().socket()` 为 None 时报 "use of closed network connection"，上游无此分支（entry.conn 恒非 nil），属端口 lease 模型的防御，可接受但宜注明。
 
 **结论：2cfa684 有条件——修 W-1（组内致命即停 + 组内 drop 汇总）后通过；入批需叠到批 32b/c 之上（基点为作废的 b0898d9）。**
+
+## §158 第十八轮：小审 iso-priv 第 2 步 @77c19eb（I7–I11，仅测试）+ CI 续读（review-r18 第 2 段，约 23:00 CST）
+
+1. **wip/feat/r18-iso-priv @77c19eb（a877dae + 1，仅 tc/src/dataplane_prod_isolated_tests.rs +210/−3）→ 代码通过（确认），待 CI**：原生 netkit 钩子用 `r0=1` sk_lookup 私有查找 + `r0=0` SchedCLS 替身。I7（netkit 选中 native 钩子且健康、修复无变化）、I8（host 端 down → 修复置 up 并配置 peer，无 filter 步骤）、I9/I10（delivery / return 钩子 link 关闭 → 要求替换）、I11（backend 网络代际越过私有查找代际 → 仍 healthy 但修复要求替换）与 sing-ebpf runtime/tc_isolated_delivery.go:424-445 `repairIsolated`（:434-436 代际不符→replace；:437-439 钩子不健康→replace）及 tc_delivery_hooks.go 一致；I11「health 不看代际」与 tc_health.go 分工一致（推断，未逐行核 tc_health.go）。CI：run 52976845694（wip/ci/r18-iso-priv-2）读时排队。§156.1 的 netkit 是否真建成的疑问对 I7–I11 同样适用（KITE_TC_REQUIRE_FEATURES=1 时建不出会 panic，前提是 runner 可读 /boot/config）。
+2. **CI 续读（确认）**：52973394370（fix/r17-ha7-1@de1cf59）**七作业全绿**（build 收绿）→ §149 入批前提满足。52974864030（netproxy）六作业绿、build 运行中——API_SERVER=cgi 实跑与否待 build 结束再看。31c 52976470756：ext/privileged-tc/concordd/panel 绿，core、core-ebpf 运行中；32c 52976519521 运行中。52975875304（B6@45a6dc6）、52975913449（diag-tc-status）、52976101071（iso-priv@a877dae）均仅剩 core/core-ebpf。
