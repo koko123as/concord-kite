@@ -2197,3 +2197,16 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 
 ### 120.5 结论
 **通过**（确认）。无阻塞必改。非阻塞：① W8 放回失败分支记录/flag 与上游的细差（改代码或改清单二选一，见 120.1）；② W11 特权用例改用真实对象 map（N3 之后）。合入方式：按队列 A1 由 wire merge w3 并接 RuleSetHost.backends（TC 排在 cgroup/packet_rewrite 前、provider 每次查找只拿 CurrentTcBackend 锁），接线后由 review 复核排序与锁序（TcBackend inner 锁在规则集锁内取，与上游 bypassRuleSetAccess → b.access 同向）。w3 基于 b7k，合入须在 b7k（批 26）之后。
+
+## 121. §115 合入前提关闭：wip/feat/b1b-b7k @f0bcb1a（= 57bf996 + merge b2d@f5026dd）重跑 run 52958473554 — b7k 可排批 26（批 25 之后）（review-r16）
+
+- 前提①（确认）：f0bcb1a 是 `merge: wip/feat/b1b-b2d (f5026dd) into wip/feat/b1b-b7k`，`git merge-base --is-ancestor f5026dd f0bcb1a` 成立；树中 pin_dir.rs `p2_p4_real_bpffs` 为真实 pin 版（`obj_pin` 到 `kite_repl_1_0`、`obj_get` 可开、drop 目录后路径不可开，map 仍由 fd 存活）。
+- dispatch run 52958473554（wip/ci/b1b-b7k-privileged-2 @f0bcb1adb94f…，workflow_dispatch），读于 20:2x CST：
+  - core-ebpf-privileged-tc success（确认）：`--lib --ignored` 22 passed/0 failed，含 `aya_later::tests::k2_k3_private_lookup_over_the_runtime_maps`、`k4_netkit_programs_load_over_the_runtime_maps`、`k5_direct_reload_swaps_the_delivery_program`、`pin_dir::tests::p2_p4_real_bpffs`（真实 pin 版）均 ok；REQUIRE 步 8/8（CONFIG_NETKIT=y）。
+  - core-ebpf success（确认）：core-ebpf-tc lib `493 passed; 0 failed; 22 ignored`（与交接所记本机 493/22 一致）。
+  - core-ebpf-ext success（确认，128 passed/0 failed）；core（build-core）success（确认）；concordd、panel success（确认）。
+  - build（含 tests/gen.rs 实跑）：写本节时 in_progress（20:05 开始，正在「Integration tests (cargo, against the packed concordd)」）→ 待补（见下）。b7k 未改 concordd / gen 相关文件，推断不受影响。
+- 前提②（确认）：run 52957702771 当时待读的 core、core-ebpf、core-ebpf-ext 已由本 run 在新头 f0bcb1a 上全部覆盖为 success。
+- 前提③ 顺序（确认）：b7k 含 b2d@f5026dd，必须在批 25（09fe35b merge b2d@f5026dd + 715b860 s2s4）推上 integrate/ebpf 之后作为批 26 合入；对 integrate/ebpf@715b860 merge b7k 时 b2d 部分已在、应为快进式无冲突（推断，integrate 在 wip/integrate/batch26 用 merge-tree 确认）。
+
+结论：§115 合入前提全部关闭（确认，build 作业待补读），**b7k@f0bcb1a 可排批 26，在批 25 之后**。§115 非阻塞（MIGRATION.md 另三处差异补登）已由 b1b-b 在 fix/r16-b7k-migration 处理，可与批 26 同批或随后小批。合入 wire 时须补 prepare_prod.rs AyaTcLoader `later_loads`（§118.8、队列 A1）。
