@@ -20,18 +20,74 @@ pub enum TcErrorKind {
     Kernel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TcError {
     pub kind: TcErrorKind,
     pub message: String,
     /// The members when this is a sing `multiError` built by [`join`] (empty for a single error).
     /// [`join`] expands them again, like `E.Errors` expands any `MultiError` it is given.
     parts: Vec<TcError>,
+    /// The errnos in this error's own chain (`errors.Is(err, errno)` upstream): set by
+    /// [`ebpf_operation_error`], kept by [`TcError::cause`]; a joined error's are its parts'.
+    errnos: Vec<i32>,
+    /// `errors.As(err, *bpfPermissionError)` (bpf_permission.go:133-136): already explained.
+    bpf_permission_explained: bool,
 }
+
+/// Equality is the kind, the text and the members, as before the errno was carried: the errno and
+/// the explanation marker only answer `errors.Is` / `errors.As`, they are not part of the value
+/// callers compare.
+impl PartialEq for TcError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message && self.parts == other.parts
+    }
+}
+
+impl Eq for TcError {}
 
 impl TcError {
     pub fn new(kind: TcErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), parts: Vec::new() }
+        Self { kind, message: message.into(), parts: Vec::new(), errnos: Vec::new(), bpf_permission_explained: false }
+    }
+
+    /// This error with `errno` in its chain (`E.Cause(errno, ...)` keeps it for `errors.Is`).
+    pub fn with_errno(mut self, errno: Option<i32>) -> Self {
+        if let Some(e) = errno {
+            if !self.errnos.contains(&e) {
+                self.errnos.push(e);
+            }
+        }
+        self
+    }
+
+    /// `errors.Is(err, errno)`: the errno anywhere in the chain, a joined error's members included
+    /// (sing `multiError.Is`, multi.go:53-57).
+    pub fn is_errno(&self, errno: i32) -> bool {
+        self.errnos.contains(&errno) || self.parts.iter().any(|p| p.is_errno(errno))
+    }
+
+    /// `errors.As(err, *bpfPermissionError)`: explained already, here or in a member.
+    pub fn is_bpf_permission_explained(&self) -> bool {
+        self.bpf_permission_explained || self.parts.iter().any(TcError::is_bpf_permission_explained)
+    }
+
+    /// Every errno in the chain, members included (what a cause around this error keeps).
+    fn all_errnos(&self) -> Vec<i32> {
+        let mut v = self.errnos.clone();
+        for p in &self.parts {
+            for e in p.all_errnos() {
+                if !v.contains(&e) {
+                    v.push(e);
+                }
+            }
+        }
+        v
+    }
+
+    /// `&bpfPermissionError{cause, err}` (bpf_permission.go:107-123): `message` is its `Error()`;
+    /// the kind and the errnos of `self` stay reachable (`Unwrap`).
+    pub(crate) fn bpf_permission_explained(&self, message: String) -> Self {
+        Self { kind: self.kind, message, parts: Vec::new(), errnos: self.all_errnos(), bpf_permission_explained: true }
     }
 
     /// The members of a joined error (`multiError.Unwrap() []error`); empty for a single error.
@@ -56,7 +112,11 @@ impl TcError {
     /// returns one error, so a later [`join`] keeps it whole instead of expanding a multi-error
     /// inside it (sing common/exceptions/cause.go:3-14, multi.go:39-47).
     pub fn cause(self, context: impl fmt::Display) -> Self {
-        Self::new(self.kind, format!("{context}: {}", self.message))
+        Self {
+            errnos: self.all_errnos(),
+            bpf_permission_explained: self.is_bpf_permission_explained(),
+            ..Self::new(self.kind, format!("{context}: {}", self.message))
+        }
     }
 }
 
@@ -102,7 +162,8 @@ pub fn join(parts: impl IntoIterator<Item = Option<TcError>>) -> Option<TcError>
         _ => {
             let kind = if rebuild { TcErrorKind::RebuildRequired } else { errs[0].kind };
             let text: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
-            Some(TcError { kind, message: format!("({})", text.join(" | ")), parts: errs })
+            let message = format!("({})", text.join(" | "));
+            Some(TcError { kind, message, parts: errs, errnos: Vec::new(), bpf_permission_explained: false })
         }
     }
 }
@@ -223,10 +284,12 @@ pub fn ebpf_operation_reason(errno: i32) -> Option<&'static str> {
 /// bpf_runtime.go::eBPFOperationError: the errno classes the user can act on get their reason in
 /// front; anything else is `operation: err`.
 pub fn ebpf_operation_error(operation: &str, err: &KernelError) -> TcError {
-    match err.errno.and_then(ebpf_operation_reason) {
+    let e = match err.errno.and_then(ebpf_operation_reason) {
         Some(r) => TcError::kernel(format!("{r}: {operation}: {}", err.message)),
         None => TcError::kernel(format!("{operation}: {}", err.message)),
-    }
+    };
+    // E.Cause(errno, ...) / E.Cause(err, ...): errors.Is still sees the errno
+    e.with_errno(err.errno)
 }
 
 #[cfg(test)]

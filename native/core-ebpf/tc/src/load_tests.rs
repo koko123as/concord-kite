@@ -325,3 +325,66 @@ fn parts() -> TcObjectParts {
         listener_sockets: None,
     }
 }
+
+/// L10: tc.go:356-364 seeds, 415 `selections: selections`, 595 the optional `sk_lookup`
+/// rejection recorded with its error (`rejectBackend`, selection.go:51-58; `Reject` sets
+/// `FallbackReason` and appends the attempt, model.go:68-74).
+#[test]
+fn l10_selections_carry_the_load_rejections() {
+    // a clean load: only the seeds
+    let o = run(&inputs(), &mut Fake::default()).0.unwrap();
+    assert_eq!(o.selections, seeded_tc_selections(true));
+    let s = &o.selections["self_visibility"];
+    assert_eq!((s.requested.as_str(), s.probed.as_str(), s.stage.as_str()), ("sk_storage", "unknown", "object_load"));
+    assert!(s.fallback_reason.is_empty() && s.fallback_attempts.is_empty() && !s.verified);
+    let mut i = inputs();
+    i.self_bypass_storage = false;
+    let o = run(&i, &mut Fake::default()).0.unwrap();
+    assert!(!o.selections.contains_key("self_visibility"), "tc.go:362: only when storage is attempted");
+
+    // tc.go:595: the optional sk_lookup failure lands on udp_sk_lookup
+    let mut f = Fake { fail_sk_lookup: true, ..Fake::default() };
+    let o = run(&inputs(), &mut f).0.unwrap();
+    let s = &o.selections["udp_sk_lookup"];
+    assert_eq!(s.requested, "sk_lookup");
+    assert_eq!(s.fallback_reason, "sk_lookup_program_load_failed");
+    assert_eq!(s.fallback_attempts.len(), 1);
+    let a = &s.fallback_attempts[0];
+    assert_eq!(
+        (a.candidate.as_str(), a.stage.as_str(), a.reason.as_str(), a.detail.as_str()),
+        ("sk_lookup", "object_load", "sk_lookup_program_load_failed", "sk_lookup refused")
+    );
+    assert!(o.selections["tcp_listener"].fallback_attempts.is_empty());
+
+    // selection.go:28-36: the retry's rejections, the error-less udp_sk_lookup one with no detail
+    let mut f = Fake { fail_maps: vec![at(false, true, true), at(false, false, true)], ..Fake::default() };
+    let o = run(&inputs(), &mut f).0.unwrap();
+    assert_eq!(o.attempt, at(true, true, true));
+    let sv = &o.selections["self_visibility"];
+    assert_eq!(sv.fallback_reason, "tc_storage_object_load_failed");
+    assert_eq!(sv.fallback_attempts[0].detail, "maps legacy=0 storage=1 sockmap=1");
+    let tl = &o.selections["tcp_listener"];
+    assert_eq!(tl.fallback_reason, "tcp_sockmap_object_load_failed");
+    assert_eq!(tl.fallback_attempts[0].detail, "maps legacy=0 storage=0 sockmap=1");
+
+    let mut f = Fake { fail_maps: vec![at(false, false, true), at(true, false, true)], ..Fake::default() };
+    let mut i = inputs();
+    i.self_bypass_storage = false;
+    let o = run(&i, &mut f).0.unwrap();
+    assert_eq!(o.attempt, at(true, false, false));
+    assert_eq!(o.selections["udp_listener"].fallback_reason, "udp_sockmap_unavailable");
+    let sk = &o.selections["udp_sk_lookup"];
+    assert_eq!(sk.fallback_reason, "sockmap_unavailable");
+    assert_eq!(sk.fallback_attempts[0].detail, "", "selection.go:36: nil error");
+    assert_eq!(o.selections["tcp_listener"].fallback_attempts.len(), 2);
+}
+
+/// L10 / selection.go:51-58: a name that was not seeded is added from the zero selection.
+#[test]
+fn l10_rejection_of_an_unseeded_name() {
+    let mut s = BackendSelections::new();
+    record_rejection(&mut s, OPTIONAL_SK_LOOKUP_REJECTION, None);
+    let got = &s["udp_sk_lookup"];
+    assert!(got.requested.is_empty() && got.probed.is_empty());
+    assert_eq!(got.fallback_reason, "sk_lookup_program_load_failed");
+}

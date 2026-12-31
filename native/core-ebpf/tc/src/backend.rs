@@ -454,6 +454,12 @@ impl TcBackend {
         objects.load_native_programs(g.self_storage_external, &selections)
     }
 
+    /// tc.go:415 `selections: selections`: the object load's selections (load.rs L10), set by the
+    /// prepare before the backend is shared; the listener's rejections are recorded on them later.
+    pub fn set_load_selections(&self, selections: BackendSelections) {
+        self.lock().selections = selections;
+    }
+
     /// The backend's selections (`b.selections`), for diagnostics.
     pub fn selections(&self) -> BackendSelections {
         self.lock().selections.clone()

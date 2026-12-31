@@ -46,6 +46,7 @@ pub mod attach;
 pub mod aya_later;
 pub mod aya_load;
 pub mod backend;
+pub mod bpf_permission;
 pub mod bypass_host;
 pub mod config;
 pub mod control;
