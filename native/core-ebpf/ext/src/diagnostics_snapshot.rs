@@ -77,6 +77,11 @@
 //!   `recovering` / `needs_reconcile` adjustments, the recovery block, the network generation and
 //!   the sweep counters (:127, :205-281): `crate::diagnostics_tc_extra` X1–X8, read from the
 //!   interface loop's history and generation and the janitor's counters.
+//! - N9 the listener's cgroup recovery queue overflow count and, once there was one, its time
+//!   (diagnostics_snapshot.go:252-256).
+//! - N10 with a cgroup backend and a running recovery scheduler, its reclaim block and cgroup
+//!   counters (:334-363; `core_ebpf_config::udp_recovery` UR22). The cgroup UDP admission stats
+//!   (`UDPReleaseStat`, :364-375) wait for the backend's map reads.
 //!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
@@ -85,8 +90,8 @@
 //! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
 //! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
 //! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
-//! cgroup recovery-queue overflows (:252-256), counters other than the recovery ones and their
-//! samples, the last error (:100-121, :170-204, :323-325, :334-375, :377-447).
+//! cgroup UDP admission stats (:364-375), counters other than the recovery ones and their samples,
+//! the last error (:100-121, :170-204, :323-325, :364-375, :377-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -113,6 +118,9 @@ use std::collections::BTreeMap;
 use crate::diagnostics::ProviderSlot;
 use crate::interfaces::{InboundWorkers, SharedInterfaces};
 use crate::tc_udp::{TcUdpStats, UdpStatsView};
+use core_ebpf_config::udp_recovery::{
+    apply_cgroup_recovery_diagnostics, CgroupRecoveryOverflow, UdpRecoveryDiagnostics,
+};
 
 /// S10: the kernel-runtime error while no owner is handed in.
 pub const OWNERS_NOT_WIRED: &str = "kernel runtime owners not wired";
@@ -165,6 +173,10 @@ pub struct RuntimeView {
     pub self_bypass: Option<SelfBypassDiagnostics>,
     /// The loop history, generation and sweep counters (diagnostics_tc_extra.rs X3–X7).
     pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
+    /// N9: `i.cgroupRecoveryQueueOverflows` / `i.cgroupRecoveryQueueOverflowAt`.
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N10: `i.cgroupRecovery().Diagnostics()` with a cgroup backend (None otherwise).
+    pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
 }
 
 impl Default for RuntimeView {
@@ -180,6 +192,8 @@ impl Default for RuntimeView {
             udp: UdpStatsView::default(),
             self_bypass: None,
             tc_extra: Default::default(),
+            cgroup_overflow: Arc::default(),
+            cgroup_recovery: None,
         }
     }
 }
@@ -311,6 +325,11 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     d.udp.session_count = view.udp.session_count;
     d.udp.nat.add(&view.udp.nat);
     d.udp.reply_sockets = view.udp.reply_sockets;
+    // N9: diagnostics_snapshot.go:252-256; N10: :334-363 (the scheduler's part)
+    view.cgroup_overflow.apply(&mut d.recovery);
+    if let Some(state) = &view.cgroup_recovery {
+        apply_cgroup_recovery_diagnostics(&mut d.recovery, state);
+    }
     finish_diagnostics(&mut d);
     d
 }
@@ -473,6 +492,10 @@ pub struct RuntimeParts {
     pub self_bypass: Option<SelfBypassDiagnostics>,
     /// diagnostics_tc_extra.rs X3–X7
     pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
+    /// N9
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
+    /// N10
+    pub cgroup_recovery: Option<UdpRecoveryDiagnostics>,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -503,6 +526,8 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         udp: parts.udp,
         self_bypass: parts.self_bypass,
         tc_extra: parts.tc_extra,
+        cgroup_overflow: parts.cgroup_overflow,
+        cgroup_recovery: parts.cgroup_recovery,
     }
 }
 
@@ -520,13 +545,18 @@ pub struct ListenerRuntime {
     pub self_bypass: Option<Arc<SelfBypass>>,
     /// The janitor's sweep counters (`StartState::sweep_diagnostics`, X6).
     pub sweep: Option<Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>>,
+    /// N9: the listener's recovery queue overflow counters.
+    pub cgroup_overflow: Arc<CgroupRecoveryOverflow>,
 }
 
 impl ListenerRuntime {
     pub fn view(&self) -> RuntimeView {
-        let mut parts = RuntimeParts::default();
+        let mut parts = RuntimeParts { cgroup_overflow: self.cgroup_overflow.clone(), ..Default::default() };
+        let mut cgroup_recovery = None;
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            // N10: `runtime.cgroupBackend != nil` (diagnostics_snapshot.go:334)
+            cgroup_recovery = i.cgroup.as_ref().map(|_| i.cgroup_recovery.clone());
             parts.tc_attachments = i.tc.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc = i.tc.as_ref().map(|p| p.tc_diagnostics());
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
@@ -546,6 +576,8 @@ impl ListenerRuntime {
         parts.scopes = bypass.map(|b| b.lock().0.clone());
         parts.udp = self.udp.read();
         parts.self_bypass = self.self_bypass.as_ref().map(|r| r.diagnostics());
+        // the slot's own lock, taken after the interfaces lock was released
+        parts.cgroup_recovery = cgroup_recovery.and_then(|slot| slot.diagnostics());
         runtime_view(parts, self.local_socket_assign, self.shared_socket_assign)
     }
 }
@@ -762,6 +794,7 @@ mod tests {
             udp: TcUdpStats::default(),
             self_bypass: None,
             sweep: None,
+            cgroup_overflow: Arc::default(),
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -800,6 +833,55 @@ mod tests {
         assert_eq!(json["udp"]["nat"]["socket_release_events"], 3);
         assert_eq!(json["udp"]["session_count"], 4);
         assert_eq!(json["udp"]["reply_sockets"]["peak"], 3);
+    }
+
+    /// N9, N10 — diagnostics_snapshot.go:252-256, :334-363: the listener's overflow count and
+    /// time always; the scheduler's counters only with a cgroup backend and a running scheduler.
+    #[test]
+    fn n9_n10_cgroup_recovery_diagnostics() {
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", RuntimeView::default());
+        assert_eq!((d.recovery.cgroup_queue_overflows, d.recovery.cgroup_reclaim.is_none()), (0, true));
+        assert!(d.recovery.cgroup_queue_overflow_at.is_none());
+        let overflow = Arc::new(CgroupRecoveryOverflow::default());
+        overflow.record(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(9));
+        let view = RuntimeView {
+            cgroup_overflow: overflow,
+            cgroup_recovery: Some(UdpRecoveryDiagnostics {
+                sweeps: 2,
+                reclaim_backend: "cgroup_release".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
+        assert_eq!(d.recovery.cgroup_queue_overflows, 1);
+        assert!(d.recovery.cgroup_queue_overflow_at.is_some());
+        assert_eq!(d.recovery.cgroup_sweeps, 2);
+        assert_eq!(d.recovery.cgroup_reclaim.unwrap().backend, "cgroup_release");
+        // the listener's reader: no backend, no scheduler read
+        let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+            state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, Vec::new(), false, false),
+            tc: None,
+            shared: None,
+            maintenance: None,
+            tc_backend: Default::default(),
+            shared_reconcile_failures: Default::default(),
+            udp_resets: Default::default(),
+            cgroup: None,
+            cgroup_recovery: Default::default(),
+            fakeip_icmp_route: Default::default(),
+        }));
+        let r = ListenerRuntime {
+            interfaces: Some(interfaces),
+            workers: Arc::new(Mutex::new(InboundWorkers::default())),
+            local_socket_assign: false,
+            shared_socket_assign: false,
+            udp: TcUdpStats::default(),
+            self_bypass: None,
+            sweep: None,
+            cgroup_overflow: Arc::default(),
+        };
+        assert!(r.view().cgroup_recovery.is_none());
     }
 
     /// N3 — udp_nat.go:505-507, adapter/ebpf.go:329-334: no NAT reads zero, and the cgroup-only

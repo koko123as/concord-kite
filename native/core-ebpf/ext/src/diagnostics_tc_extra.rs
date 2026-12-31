@@ -29,8 +29,8 @@
 //! - X8 the order of :123-272: the TC status of S14 first, then the history's adjustments (so a
 //!   rebuild-free unhealthy check reads `degraded`, and a pending outcome overrides it).
 //!
-//! Not ported (registered): `recovery.cgroup_queue_overflow*` (:252-256), whose cgroup recovery
-//! queue is not in this build (the cgroup start stage refuses).
+//! `recovery.cgroup_queue_overflow*` (:252-256) is the listener's own counter, filled by
+//! `crate::diagnostics_snapshot` N9.
 
 use std::sync::Arc;
 

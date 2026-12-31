@@ -825,3 +825,66 @@ fn ur21_a_destroy_reader_not_spawned_keeps_the_scan() {
     let reason = s.diagnostics().destroy_fallback_reason;
     assert!(reason.starts_with("start UDP destroy reader: ") && reason.contains("os error 11"), "{reason}");
 }
+
+/// UR22 — sing-box diagnostics_snapshot.go:336-363
+#[test]
+fn ur22_snapshot_reads_the_running_scheduler() {
+    let state = UdpRecoveryDiagnostics {
+        kernel_event_drops_known: true,
+        kernel_event_drops: 1,
+        deadline_overflows: 2,
+        reader_failures: 3,
+        sweeps: 4,
+        partial_sweeps: 5,
+        sweep_failures: 6,
+        released_socket_scans: 7,
+        released_socket_entries_scanned: 8,
+        released_sockets_reclaimed: 9,
+        released_socket_duplicates: 10,
+        released_socket_scan_skips: 11,
+        released_socket_skip_reason: "not_required".into(),
+        released_socket_scan_failures: 12,
+        released_socket_pressure: true,
+        released_socket_pressures: 13,
+        liveness_namespace_checks: 14,
+        liveness_dumps: 15,
+        liveness_cookies: 16,
+        liveness_namespace_time_ns: 17,
+        liveness_dump_time_ns: 18,
+        reclaim_backend: "socket_diag".into(),
+        destroy_fallback_reason: "x".into(),
+        reconcile_interval_ns: 19,
+        destroy_events: 20,
+        destroy_reclaimed: 21,
+        destroy_losses: 22,
+        destroy_overflows: 23,
+        destroy_failures: 24,
+        userspace_queue_overflows: 99,
+    };
+    let mut r = crate::runtime_diagnostics::EbpfRecoveryStatus { last_error: "kept".into(), ..Default::default() };
+    apply_cgroup_recovery_diagnostics(&mut r, &state);
+    let c = r.cgroup_reclaim.clone().unwrap();
+    assert_eq!(
+        (c.scans, c.scanned_entries, c.candidate_duplicates, c.reclaimed_sockets, c.skipped_scans, c.failures),
+        (7, 8, 10, 9, 11, 12)
+    );
+    assert_eq!((c.last_skip_reason.as_str(), c.pressure, c.pressure_activations), ("not_required", true, 13));
+    assert_eq!(
+        (c.namespace_checks, c.socket_dumps, c.dump_cookies, c.namespace_time_ns, c.dump_time_ns),
+        (14, 15, 16, 17, 18)
+    );
+    assert_eq!((c.backend.as_str(), c.fallback_reason.as_str(), c.reconcile_interval_ns), ("socket_diag", "x", 19));
+    assert_eq!(
+        (
+            c.destroy_events,
+            c.destroy_reclaimed,
+            c.destroy_loss_incidents,
+            c.destroy_queue_overflows,
+            c.destroy_reader_failures
+        ),
+        (20, 21, 22, 23, 24)
+    );
+    assert_eq!((r.cgroup_ringbuf_drops(), r.cgroup_deadline_overflows, r.cgroup_reader_failures), (Some(1), 2, 3));
+    assert_eq!((r.cgroup_sweeps, r.cgroup_partial_sweeps, r.cgroup_sweep_failures), (4, 5, 6));
+    assert_eq!((r.last_error.as_str(), r.cgroup_queue_overflows), ("kept", 0), "the overflow is the listener's own");
+}

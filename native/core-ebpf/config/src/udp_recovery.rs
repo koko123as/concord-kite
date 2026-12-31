@@ -45,6 +45,7 @@
 //! | UR19 | the listener's hooks: a debug line `<operation>: <err>`; a queue overflow counts and keeps its time (nanoseconds, the latest wins); the snapshot reports the count and, once there was one, the time | sing-box cgroup_recovery.go:25-31, diagnostics_snapshot.go:252-256 |
 //! | UR20 | a worker thread that cannot be spawned fails the start with `start eBPF UDP recovery scheduler: <err>` and leaves a stopped scheduler (推断: a goroutine cannot fail) | udp_recovery.go:327 |
 //! | UR21 | a destroy reader thread that cannot be spawned closes the reader and keeps the scan with the reason `start UDP destroy reader: <err>` (推断) | udp_destroy.go:37-40, :55 |
+//! | UR22 | `GET /ebpf` from the running scheduler: every reclaim field under its adapter name (duplicates, losses, overflows and reader failures renamed), the ring-buffer drops with their known flag, deadline overflows, reader failures and the three sweep counters | sing-box diagnostics_snapshot.go:336-363 |
 //!
 //! Divergences (推断):
 //! - The Go select picks a random ready case; here the ready inputs are taken in a fixed order
@@ -1307,6 +1308,46 @@ impl CgroupRecoveryOverflow {
             ));
         }
     }
+}
+
+/// UR22: diagnostics_snapshot.go:336-363, the running cgroup recovery scheduler's part of
+/// `GET /ebpf`: the released-socket reclaim block and the cgroup ring-buffer / deadline / reader /
+/// sweep counters. The caller reads it only with a cgroup backend and a running scheduler (:334-336).
+pub fn apply_cgroup_recovery_diagnostics(
+    recovery: &mut crate::runtime_diagnostics::EbpfRecoveryStatus,
+    state: &UdpRecoveryDiagnostics,
+) {
+    recovery.cgroup_reclaim = Some(crate::runtime_diagnostics::EbpfCgroupReclaimDiagnostics {
+        scans: state.released_socket_scans,
+        scanned_entries: state.released_socket_entries_scanned,
+        candidate_duplicates: state.released_socket_duplicates,
+        reclaimed_sockets: state.released_sockets_reclaimed,
+        skipped_scans: state.released_socket_scan_skips,
+        last_skip_reason: state.released_socket_skip_reason.clone(),
+        failures: state.released_socket_scan_failures,
+        pressure: state.released_socket_pressure,
+        pressure_activations: state.released_socket_pressures,
+        namespace_checks: state.liveness_namespace_checks,
+        socket_dumps: state.liveness_dumps,
+        dump_cookies: state.liveness_cookies,
+        namespace_time_ns: state.liveness_namespace_time_ns,
+        dump_time_ns: state.liveness_dump_time_ns,
+        backend: state.reclaim_backend.clone(),
+        fallback_reason: state.destroy_fallback_reason.clone(),
+        reconcile_interval_ns: state.reconcile_interval_ns,
+        destroy_events: state.destroy_events,
+        destroy_reclaimed: state.destroy_reclaimed,
+        destroy_loss_incidents: state.destroy_losses,
+        destroy_queue_overflows: state.destroy_overflows,
+        destroy_reader_failures: state.destroy_failures,
+    });
+    recovery.cgroup_ringbuf_drops_known = state.kernel_event_drops_known;
+    recovery.cgroup_ringbuf_drops = state.kernel_event_drops;
+    recovery.cgroup_deadline_overflows = state.deadline_overflows;
+    recovery.cgroup_reader_failures = state.reader_failures;
+    recovery.cgroup_sweeps = state.sweeps;
+    recovery.cgroup_partial_sweeps = state.partial_sweeps;
+    recovery.cgroup_sweep_failures = state.sweep_failures;
 }
 
 /// UR19: cgroup_recovery.go:24-32, the hooks `startCgroupRecoveryScheduler` passes: `debug` gets
