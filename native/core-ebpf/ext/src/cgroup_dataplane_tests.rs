@@ -139,33 +139,37 @@ fn e4_attach_without_backend_is_ok() {
     assert_eq!(attach_cgroup_backend(&CurrentCgroupBackend::default()), Ok(()));
 }
 
-/// E2 decision: UDP over the cgroup data plane refuses before any listener opens.
+/// E5: lifecycle_start.go:272-287 with UDP — the cgroup listener set plans UDP too (the start no
+/// longer refuses UDP, MIGRATION.md e2_udp_refused_before_listeners), and the UDP read loops of
+/// a set without UDP listeners start nothing.
 #[test]
-fn e2_udp_refused_before_listeners() {
+fn e5_udp_listeners_planned_and_loops_start() {
     let s = spec(serde_json::json!({"network": ["tcp", "udp"], "local": {"data-plane": "cgroup"}}));
-    let listeners = CgroupListeners::default();
-    let mut pins = None;
+    let plan = cgroup_listener_plan(&s, false);
+    assert!(plan.enable_tcp && plan.enable_udp && plan.enable_ipv4 && !plan.enable_ipv6);
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let conn = Arc::new(CgroupConnDeps {
+    let listeners = CgroupListeners::default();
+    let deps = Arc::new(crate::cgroup_udp_packet::CgroupUdpDeps {
         handler: Arc::new(NoHandler),
         inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
         backend: CurrentCgroupBackend::default(),
         redirect: redirect(false),
+        listeners: listeners.clone(),
+        table: Arc::default(),
+        recovery: Arc::default(),
+        packet_info_warning: Default::default(),
+        original_destination_warning: Default::default(),
+        cleanup_warning: Default::default(),
+        owners: Arc::new(crate::process_owner::FlowOwners::new(Default::default(), false)),
         runtime: rt.handle().clone(),
     });
-    let mut start = ProdCgroupStart {
-        spec: &s,
-        redirect: redirect(false),
-        policy: CompiledPolicy::default(),
-        listeners: listeners.clone(),
-        current: CurrentCgroupBackend::default(),
-        self_bypass: None,
-        conn,
-        pins: &mut pins,
-        netns_cookie: 0,
-    };
-    assert_eq!(start.start_listeners().err().as_deref(), Some(CGROUP_UDP_NOT_WIRED));
-    assert!(lock(&listeners).is_closed());
+    let nat = deps.nat(std::time::Duration::from_secs(60));
+    assert_eq!(crate::cgroup_udp_packet::start_cgroup_udp_loops(&listeners, &deps, &nat), Ok(()));
+    // G2: a datagram without packet info, or outside the redirect prefixes, is dropped before the NAT
+    deps.new_packet(&nat, b"x", &[], "10.0.0.2:5000".parse().unwrap());
+    let info = core_ebpf_udp_nat::client_state::source_packet_info("10.9.9.9".parse().unwrap());
+    deps.new_packet(&nat, b"x", &info, "10.0.0.2:5000".parse().unwrap());
+    assert_eq!(nat.diagnostics().created_sessions, 0);
 }
 
 struct NoHandler;

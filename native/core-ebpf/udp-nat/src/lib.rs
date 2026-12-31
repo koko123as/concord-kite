@@ -17,6 +17,7 @@
 //! Nothing in this crate touches the concord core; ext wraps it in the core's UDP types.
 
 pub mod batch_scratch;
+pub mod cgroup_packet;
 pub mod client_state;
 pub mod deadline_pool;
 pub mod lru;

@@ -180,7 +180,6 @@ impl Inner {
             // checkRedirectRouteConflict (interface addresses and routes of every table).
             let prefixes = select_redirect_prefixes_checked(&self.spec)?;
             owned.redirect = Some(prefixes);
-            owned.start.redirect = Some(prefixes);
         }
         if self.spec.data_planes.local_enabled() {
             if let Some(t) = &tracker {

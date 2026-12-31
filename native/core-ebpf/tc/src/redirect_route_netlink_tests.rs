@@ -205,6 +205,15 @@ fn rn9_reclaim_removes_routes_of_dead_prefixes_only() {
         ops.release_users(vec![user]).unwrap();
         reclaim_redirect_routes().unwrap();
         assert!(ops.routes(AF_INET6, Some(255), Some(LOOPBACK_ROUTE_PROTOCOL)).unwrap().is_empty());
+        // a set dropped without close leaves its route; once its user slot is gone the reclaim
+        // removes it (moved here from the A3 duplicate `rr_privileged_route_set_over_the_kernel`)
+        let leftover = Prefix::must("fd00:5eb:7:8::/64");
+        let set = LocalRouteSet::new(&mut ops, &[leftover]).unwrap();
+        drop(set);
+        let held = ops.routes(AF_INET6, Some(255), Some(LOOPBACK_ROUTE_PROTOCOL)).unwrap();
+        assert!(held.iter().any(|r| r.dst == Some((leftover.addr(), 64))), "{held:?}");
+        reclaim_redirect_routes().unwrap();
+        assert!(ops.routes(AF_INET6, Some(255), Some(LOOPBACK_ROUTE_PROTOCOL)).unwrap().is_empty());
     })
     .join()
     .unwrap();

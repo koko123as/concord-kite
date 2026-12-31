@@ -14,6 +14,7 @@
 pub mod android;
 pub mod cgroup_dataplane;
 pub mod cgroup_udp;
+pub mod cgroup_udp_packet;
 pub mod diagnostics;
 pub mod diagnostics_snapshot;
 pub mod diagnostics_tc_extra;

@@ -704,6 +704,36 @@ impl EbpfExecutor<'_> {
             redirect,
             runtime,
         });
+        // A3 CU: the UDP path (crate::cgroup_udp_packet), its NAT reached by the release reader and
+        // the network reset with the TC path's
+        let udp = if cfg.enable_udp {
+            let recovery = interfaces.lock().unwrap_or_else(|e| e.into_inner()).cgroup_recovery.clone();
+            let deps = Arc::new(crate::cgroup_udp_packet::CgroupUdpDeps {
+                handler: self.deps.handler.clone(),
+                inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+                backend: self.state.cgroup_backend.clone(),
+                redirect,
+                listeners: self.state.cgroup_listeners.clone(),
+                table: Arc::default(),
+                recovery,
+                packet_info_warning: Default::default(),
+                original_destination_warning: Default::default(),
+                cleanup_warning: Default::default(),
+                owners: Arc::new(crate::process_owner::FlowOwners::new(
+                    self.state.process_tracker.clone(),
+                    core_ebpf_probe::default_iface::is_android(),
+                )),
+                runtime: conn.runtime.clone(),
+            });
+            let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
+            let nat = deps.nat(timeout);
+            interfaces.lock().unwrap_or_else(|e| e.into_inner()).udp_resets.set_cgroup(&nat);
+            // GET /ebpf: the cgroup path's sessions and NAT counters with the TC path's (N12-N13)
+            self.state.udp_stats.set_cgroup(&nat, &deps.table);
+            Some(crate::cgroup_udp_packet::CgroupUdpStart { deps, nat })
+        } else {
+            None
+        };
         let mut start = crate::cgroup_dataplane::ProdCgroupStart {
             spec: self.spec,
             redirect,
@@ -714,6 +744,7 @@ impl EbpfExecutor<'_> {
             conn,
             pins: &mut self.state.cgroup_pins,
             netns_cookie,
+            udp,
         };
         start_cgroup_data_plane(&mut start, &interfaces, &mut self.runtime, resources, &host_addresses)
     }
@@ -816,6 +847,19 @@ impl StartExecutor for EbpfExecutor<'_> {
                 core_ebpf_tc::tc_start::enable_tc_backend(self.state.started_backend.as_ref()).map_err(|e| e.message)
             }
             StartTcAssignmentJanitor => self.start_tc_assignment_janitor(resources),
+            StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
+            // A3 E4: lifecycle_start.go:130-133
+            AttachCgroupBackend => {
+                crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend)?;
+                // A3 CU / X6: the attached backend's UDP side for the recovery scheduler and the
+                // release reader that follow (lifecycle_start.go:279-286, 133-134)
+                if let Some(backend) = self.state.cgroup_backend.get() {
+                    if cfg.enable_udp {
+                        crate::cgroup_udp::publish_prod_cgroup_udp_backend(&mut self.state.cgroup_udp, backend);
+                    }
+                }
+                Ok(())
+            }
             // B5 SL1-SL4: lifecycle_start.go:113-117 → redirect_route.go:39-53
             SetupLocalRoutes => self.setup_local_routes(resources),
             // lifecycle_start.go:133-134 (crate::cgroup_udp X1-X4)
@@ -832,9 +876,6 @@ impl StartExecutor for EbpfExecutor<'_> {
                 let sink = crate::cgroup_udp::release_sink(resets, crate::cgroup_udp::warn_log());
                 crate::cgroup_udp::start_release_reader(&self.state.cgroup_udp, recovery, sink)
             }
-            StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
-            // A3 E4: lifecycle_start.go:130-133
-            AttachCgroupBackend => crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend),
             StartSharedRewriteDataPlane | StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }

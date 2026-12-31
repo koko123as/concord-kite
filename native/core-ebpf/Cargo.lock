@@ -167,6 +167,7 @@ dependencies = [
  "core-ebpf-probe",
  "core-ebpf-runtime-core",
  "core-ebpf-selfbypass",
+ "core-ebpf-udp-nat",
  "libc",
  "proptest",
  "serde_json",
