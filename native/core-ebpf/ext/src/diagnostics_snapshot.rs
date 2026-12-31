@@ -975,12 +975,11 @@ mod tests {
     #[test]
     fn n14_shared_udp_adds_to_the_view() {
         let shared = crate::shared_udp::SharedUdpStats::default();
-        let nat: Arc<crate::shared_udp::SharedUdpNat> =
-            Arc::new(core_ebpf_udp_nat::service::UdpNatService::new_idle(
-                |_s: core_ebpf_udp_nat::service::NewSession<()>| {},
-                |_: &core_ebpf_config::udp::UdpSessionKey, _, _, _: &()| None,
-                std::time::Duration::from_secs(60),
-            ));
+        let nat: Arc<crate::shared_udp::SharedUdpNat> = Arc::new(core_ebpf_udp_nat::service::UdpNatService::new_idle(
+            |_s: core_ebpf_udp_nat::service::NewSession<()>| {},
+            |_: &core_ebpf_config::udp::UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
         let table: Arc<crate::shared_udp::SharedTable> = Arc::default();
         let key = core_ebpf_config::udp::UdpSessionKey {
             source: "10.0.0.2:5353".parse().unwrap(),

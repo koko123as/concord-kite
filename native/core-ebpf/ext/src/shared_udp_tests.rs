@@ -1,7 +1,6 @@
 //! SU-E1–SU-E7 of [`super`] (sing-box reF1nd @e04d310 `protocol/ebpf/shared_rewrite_connection.go`,
 //! `shared_rewrite.go`, `listener.go`, `diagnostics_snapshot.go`).
 
-
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
 use core_ebpf_tc::shared_network::OriginalKey;
 use core_ebpf_tc::TcError;
@@ -237,7 +236,13 @@ impl FlowHandler for Recording {
             Address::Socket(a) => Some(a),
             _ => None,
         };
-        self.udp.lock().unwrap().push((flow.inbound.name.to_string(), flow.src, flow.conn, dst, payload.as_slice().to_vec()));
+        self.udp.lock().unwrap().push((
+            flow.inbound.name.to_string(),
+            flow.src,
+            flow.conn,
+            dst,
+            payload.as_slice().to_vec(),
+        ));
         self.replies.lock().unwrap().push(reply.clone());
     }
 }

@@ -224,7 +224,10 @@ struct SharedReply {
 impl UdpReply for SharedReply {
     fn poll_write_back(&self, _cx: &mut Context<'_>, payload: &[u8], from: &Address) -> Poll<io::Result<()>> {
         let Address::Socket(from) = from else {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, "shared eBPF UDP reply from a domain")));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared eBPF UDP reply from a domain",
+            )));
         };
         Poll::Ready(self.conn.write_packet(payload, *from))
     }
