@@ -238,3 +238,94 @@ fn p3_localnet_lease_over_the_kernel() {
         assert!(!restore_recorded(&mut ProdRestoreNetlink, "sbl0a").unwrap());
     });
 }
+
+struct Hooks;
+impl SharedRewriteHooks<FBackend> for Hooks {
+    fn prepare_backend(&mut self) -> Option<Result<FBackend, TcError>> {
+        Some(Ok(FBackend::default()))
+    }
+}
+
+#[derive(Default)]
+struct FBackend {
+    closed: bool,
+    rebuild: bool,
+    enabled: bool,
+}
+
+impl SharedRewriteBackendOps for FBackend {
+    fn update_host_addresses(&mut self, _host: &[std::net::IpAddr]) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn enable(&mut self) -> Result<(), TcError> {
+        self.enabled = true;
+        Ok(())
+    }
+    fn disable(&mut self) -> Result<(), TcError> {
+        self.enabled = false;
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        self.closed = true;
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+    fn requires_rebuild(&self) -> bool {
+        self.rebuild
+    }
+    fn icmp_echo_reply_enabled(&self) -> bool {
+        false
+    }
+    fn purge_interface_flows(&mut self, _ifindex: u32, _limit: u32) -> Result<(), TcError> {
+        Ok(())
+    }
+    fn proxy_capacity(&self) -> u32 {
+        1
+    }
+    fn ingress_program_fd(&self) -> i32 {
+        3
+    }
+    fn egress_program_fd(&self) -> i32 {
+        4
+    }
+    fn icmp_program_fd(&self) -> i32 {
+        -1
+    }
+}
+
+/// P5 (api.go:301-309)
+#[test]
+fn p5_new_runtime_default_priority() {
+    let r = new_shared_packet_rewrite_runtime(kernel("/".into()), Box::new(Hooks), 0);
+    assert_eq!(r.plane.priority, DEFAULT_TC_PRIORITY);
+    assert_eq!(r.runtime_state(), SharedPacketRewriteState::default());
+    assert!(r.backend().is_none());
+    let r = new_shared_packet_rewrite_runtime(kernel("/".into()), Box::new(Hooks), 7);
+    assert_eq!(r.plane.priority, 7);
+}
+
+/// P6 (api.go:273-281, 311-318, 332-357)
+#[test]
+fn p6_state() {
+    let mut r = new_shared_packet_rewrite_runtime(kernel("/".into()), Box::new(Hooks), 0);
+    r.plane.backend = Some(FBackend { rebuild: true, ..Default::default() });
+    r.plane.enabled = true;
+    assert_eq!(
+        r.runtime_state(),
+        SharedPacketRewriteState { enabled: true, closed: false, backend_closed: false, requires_rebuild: true }
+    );
+    assert!(r.backend().is_some());
+    r.plane.backend.as_mut().unwrap().closed = true;
+    assert!(r.runtime_state().backend_closed);
+    // Close: disable, close the backend, closed afterwards
+    r.plane.backend.as_mut().unwrap().closed = false;
+    r.close().unwrap();
+    assert!(r.is_closed());
+    assert_eq!(
+        r.runtime_state(),
+        SharedPacketRewriteState { enabled: false, closed: true, backend_closed: true, requires_rebuild: false }
+    );
+    assert!(r.backend().is_none());
+}

@@ -15,6 +15,8 @@
 //! | P2 | the interface lock is `acquireTCInterfaceLock(name, index)` (slot keyed by the index, stale filters of the slot reclaimed) | shared_rewrite_dataplane.go:640-645 |
 //! | P3 | claim / release are `claimSharedRewriteLocalnet` / `releaseSharedRewriteLocalnet` over the lease system | shared_rewrite_dataplane.go:651, 789 |
 //! | P4 | the health check's route_localnet is the file's trimmed text, `None` when the file does not exist, another read error as is | shared_rewrite_dataplane.go:478-487 |
+//! | P5 | `NewSharedPacketRewriteRuntime`: priority 0 is `DefaultTCPriority` (1); a new runtime waits with no backend, neither enabled nor closed | api.go:301-309 |
+//! | P6 | `State`: enabled, closed, backend closed (closed or the backend's), rebuild required; `IsClosed`; `Backend` is the current backend | api.go:273-281, 311-318, 332-357 |
 //!
 //! Divergences (推断):
 //! - P4: the text of a read error is Rust's `io::Error` text (`open <path>: <e>`), not Go's
@@ -24,12 +26,67 @@ use std::path::PathBuf;
 
 use crate::attach::{FilterSpec, TcLinkOps};
 use crate::dataplane_ops_prod::ProdReconcileNetlink;
+use crate::dataplane_prod::DEFAULT_TC_PRIORITY;
 use crate::dataplane_reconcile::{LinkInfo, TcFilterQuery};
 use crate::interface_lock::{acquire_tc_interface_lock, ReclaimNetlink, TcInterfaceLock};
 use crate::localnet_lease::{claim_localnet, release_localnet, LocalnetLeaseSys, ProdLocalnetLeaseSys};
 use crate::netlink::AttachedFilter;
-use crate::shared_dataplane::{shared_rewrite_localnet_path, SharedRewriteKernel};
+use crate::shared_dataplane::{
+    shared_rewrite_localnet_path, SharedRewriteBackendOps, SharedRewriteDataPlane, SharedRewriteHooks,
+    SharedRewriteKernel, SharedRewriteRuntime,
+};
 use crate::TcError;
+
+/// api.go:273-281 `SharedPacketRewriteState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedPacketRewriteState {
+    pub enabled: bool,
+    pub closed: bool,
+    pub backend_closed: bool,
+    pub requires_rebuild: bool,
+}
+
+/// P5: api.go:304-309 `NewSharedPacketRewriteRuntime` over `kernel`.
+pub fn new_shared_packet_rewrite_runtime<K, B>(
+    kernel: K,
+    hooks: Box<dyn SharedRewriteHooks<B> + Send>,
+    priority: u16,
+) -> SharedRewriteRuntime<K, B>
+where
+    K: SharedRewriteKernel,
+    B: SharedRewriteBackendOps,
+{
+    let priority = if priority == 0 { DEFAULT_TC_PRIORITY } else { priority };
+    SharedRewriteRuntime { kernel, plane: SharedRewriteDataPlane::new(hooks, priority) }
+}
+
+impl<K: SharedRewriteKernel, B: SharedRewriteBackendOps> SharedRewriteRuntime<K, B> {
+    /// P6: api.go:343-357 `State` (named apart from [`crate::interfaces::SharedDataPlaneOps::state`]'s pair).
+    pub fn runtime_state(&self) -> SharedPacketRewriteState {
+        let (backend_closed, requires_rebuild) = self.plane.backend_state();
+        SharedPacketRewriteState {
+            enabled: self.plane.enabled,
+            closed: self.plane.closed,
+            backend_closed: self.plane.closed || backend_closed,
+            requires_rebuild,
+        }
+    }
+
+    /// P6: api.go:332-339 `IsClosed`.
+    pub fn is_closed(&self) -> bool {
+        self.plane.closed
+    }
+
+    /// P6: api.go:311-318 `Backend`.
+    pub fn backend(&self) -> Option<&B> {
+        self.plane.backend.as_ref()
+    }
+
+    /// api.go `Close` (shared_rewrite_dataplane.go:562-609, D20).
+    pub fn close(&mut self) -> Result<(), TcError> {
+        self.plane.close(&mut self.kernel)
+    }
+}
 
 /// [`SharedRewriteKernel`] in production: `netlink` for the filters and the lock's reclaim,
 /// `lease` for route_localnet, the file read under `root` (`/`).
