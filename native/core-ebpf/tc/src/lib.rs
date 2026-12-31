@@ -51,6 +51,7 @@ pub mod bypass_host;
 pub mod cgroup_attach;
 pub mod cgroup_attach_prod;
 pub mod cgroup_aya;
+pub mod cgroup_lifecycle;
 pub mod cgroup_maps;
 pub mod cgroup_ownership;
 pub mod cgroup_prepare;
