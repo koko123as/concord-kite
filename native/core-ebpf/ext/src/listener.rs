@@ -209,6 +209,7 @@ impl Inner {
         let mut guard = self.lock();
         let owned = &mut *guard;
         let cfg = start_config(&self.spec, &self.deps);
+        owned.start.redirect = owned.redirect;
         let mut exec = EbpfExecutor {
             spec: &self.spec,
             deps: &self.deps,
