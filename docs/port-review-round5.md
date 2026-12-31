@@ -2782,3 +2782,12 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
    - 52971997394（wip/ci/r17-l11-ext-3@e3d489043ec4）：六作业成功，build 21:38 CST 起运行中（确认）。§145 的「待 run 52971997394」→ 除 build 外绿。
    - 52972584422（wip/ci/r17-l11-ext-4@b2db926e5105）：五作业成功，core 运行中，build 未出现（确认）。
    - 处理：四个均为批 32（b0898d9）的祖先头，结论以批 32 预跑为准；52970533380、52971213329 已完结可删对应 wip/ci（r17-l11ext、r17-l11-ext-2）；-3/-4 待其 run 结束再删（删会让 run 失去分支引用但不取消，仍建议等完结，推断）。
+
+## §151 第十八轮：成批小审——netproxy b52d989、新批 31 wip/integrate/batch31@1178fa7、新批 32 wip/integrate/batch32-r18@ddf267d（review-r18，读于约 22:05 CST）
+
+1. **fix/r16-netproxy-n1b-d6-d7 @b52d9898cc29a3369747fcd9f102edf4c3e4d4d8（相对 ea670e3 仅 tests/common/stub.rs +11）→ 代码通过（确认）**：`panel_service` 桩加 `check-settings` 分支，输出与 `api_service` 桩（stub.rs:232-239）同形（`ERROR 核心配置检查失败：stub` / `OK 配置检查通过`，退出码同为 0，由 api.rs:705-716 `check_before_save` 按文本判定）。失败标志改用 `settings-check.fail`，理由成立：panel 侧 curl 桩已用 `check.fail`（stub.rs:626「check.fail fails both parts」），共用会让更新检查用例连带失败；panel_e2e 无用例需要该失败路径（`git grep settings-check` 只在桩里，失败路径由 tests/api.rs:504-517 走 api_service 覆盖）。只改测试，符合 §139 修法。**CI**：run 52974864030（wip/ci/r18-netproxy）concordd、panel、core-ebpf-privileged-tc 成功，core/core-ebpf/ext 运行中，build 未出（确认）。入批条件不变：build 作业里 `API_SERVER=cgi` 那步实际执行且全绿（第 3 轮；再失败即停下汇报）。
+2. **新批 31 @1178fa7d17d60fc9d4a97540ca01f4a3580ea3b7（2631a67 之上四个 merge）→ 合并通过（确认）**：5a601d5（05a0648 = wnb 48e86b9 + v2d1 33b1e7d）、228a3cc（diag-runtime 6d0f8c0）、821cf1f（ha7-diff 17ad534）、1178fa7（isolated-diff 6009dd2），`git show --remerge-diff` 四个均无冲突、无手工改动。05a0648 的合并 run 52970946764 现已 completed/success（确认）→ §143/§140 的「只差 build/core」关闭。未含 ha7-1（§149 已通过，可追加：de1cf59 父为 17ad534，已在批内，预期快进式无冲突，推断）。预跑 run 52974974305：concordd、panel 成功，其余运行中（确认）。
+3. **新批 32 @ddf267d5cde05041298dd33f6324354fc3a4499a（新批 31 + 9455691 l11-ext 8ebcf30 + ddf267d N3 f2c7574）→ 合并通过（确认）**：9455691 唯一冲突在 native/concordd/tests/MIGRATION.md 末尾，两侧节（「退役 apply_dynamic_policy_flags」「d8-status camelCase 分歧」与「L11 ext inbound 类型与 UDP 批读」）并存，仅删冲突标记并补一空行，无内容丢失；ddf267d 无冲突。0d53a9e、wnb、v2d1、diag-runtime、ha7-diff、isolated-diff、l11-ext、N3 均为 ddf267d 祖先；`git ls-tree -r ddf267d | grep -E '\.go$|go\.(mod|sum)$'` 为空；0d53a9e..ddf267d 34 个提交作者全为 fk-box bot、无 Co-authored-by，新增行无本机路径（确认）。预跑 run 52975060409：仅 panel 成功，其余运行中（确认）；ext 三项/N3 build 指标须在此 run 上重看（§150.2 的读数属旧 b0898d9）。
+4. **PR run 52972959569（integrate/ebpf@0d53a9e）**：七作业全绿，completed/success（确认）——批 30 推送前提之一满足。
+
+**结论：三者代码/合并均通过；推送仍按 CI：52974974305 + 52975060409 全绿（若追加 ha7-1 则以追加后的新预跑为准）+ fetch 确认 integrate/ebpf 仍 0d53a9e。netproxy 等 52974864030 build。**
