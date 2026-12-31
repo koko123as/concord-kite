@@ -3195,3 +3195,58 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **A3 子段 1（f14864c..1866217）通过**，两处决定均接受；接线提交须满足上面两条条件（cgroup 监听器 hook 在 cgroup 之后；读取器移植时同提交补 join）。D1 ext 侧 CI 已绿。
+
+## §172 第二十轮：审 B6 数据面 cedbdb1..706ab7d（SystemEnv::new 构造、B3 第一段 shared_dataplane.rs D1–D23，shared_rewrite_dataplane.go）；CI 52986498476（机动-r20，约 23:55 CST）
+
+### cedbdb1 SystemEnv::new（review §170 跟进）
+- 本分支三处构造与 k5 单测都改走 `SystemEnv::new(maintenance, shared_reconcile_failures)`；更新轮 Some、健康检查 None 的 K5 语义保持（interface_reconcile.go:147，确认读码）。
+- **合批冲突（确认读码）**：批 34（integrate/ebpf 现头 99f725a）与 B1c 245a5eb 里已有 `SystemEnv::new(i: &Interfaces, maintenance)`（填 fakeip_icmp_route、warnings，B1c 再加 cgroup），executor.rs 测试还有 3 处 `SystemEnv::new(&ifs.lock().unwrap(), None)`。本提交的同名二参 `new(maintenance, failures)` 签名不同：文本冲突必现，硬解成两个 `new` 会 E0201/E0061。
+- **需修（编码 1，下一步先做）**：把 integrate/ebpf@99f725a 合进 wip/feat/r19-b6-dataplane（merge，不 rebase），保留批 34 的 `new(i, maintenance)` 签名不动（executor.rs 测试零改动），`shared_reconcile_failures` 默认 None，另加 `fn counting_shared_failures(mut self, c: &Arc<AtomicU64>) -> Self`（或等价），只在两个更新轮调用处（Updater::update 与 monitor 回调）链上；健康检查与 executor 测试保持 None。k5 单测改用新写法。合后本机至少 `cargo check -p core-ebpf-ext --tests` 不可行就用 wip/ci dispatch（jobs=ext）。
+
+### 706ab7d B3 第一段 D1–D23（tc/src/shared_dataplane.rs 855 行 + 测试 668 行）
+逐段对 sing-ebpf 57b271b runtime/shared_rewrite_dataplane.go 读过：
+- D1 `sharedTCInterfaceLock`（:45-82）：share 计数 +1；Close 仅最后持有者关槽、关槽失败不减计数不放手；无锁 Index=0（确认）。Rust `index()` 用构造时缓存的 slot，Go 每次读 `slot.Index()`，槽号不变，等价（推断）。
+- D2 `replacementGenerationLocked`（:85-102）：16 代、previous 代与同 index+slot 且未关的 retired 代占用，取最小空闲；文本一致（确认）。
+- D3 `retainRetiredAttachment`（:117-127）：已关不留、满 16 丢最旧（确认）。
+- D4/D5/D14 事件：Go 的 defer 次序是「changed→Purge」先于 `closeRetiredLocked` 的 WarnFlowPurge，再解锁后 dispatch；Rust `reconcile` 先推 Purge 再 close_retired、最后 dispatch，顺序一致；closed 时直接报错不派发（:235-237）（确认）。
+- D6（:251-267）：未找到跳过、其他查错 `find shared packet-rewrite interface <n>: <e>`、framing 错原样、非以太网文本一致（确认）。
+- D7/D8（:269-294）：仅「有想要的接口且无后端」时 prepare；无工厂/失败文本一致；新后端更新地址失败时 Close 并与原错 join，后端不留（Rust 先置 Some 后置 None，等价 Go 局部变量未提交）（确认）。
+- D9/D10（:325-358）：同 index 先修 route_localnet（`repair route_localnet for`）再查 healthy（`inspect shared packet-rewrite attachment on`），健康则保留；否则 previous 进 retired，同 index 且锁仍持有时取替换代共享锁（`replace shared packet-rewrite interface`），attach 错 `attach shared packet-rewrite interface`（确认）。Rust 用 `retired.last().filter(name)` 取刚推入的 previous，非同名不会误取（确认读码）。
+- D11/D12 回滚 `cleanupCandidates`（:303-323、:364-376）：created 逆序关、未关的进 retired；地址回滚文本；新后端在 retired 为空时关、否则保留（Go `d.backend = backend`）。Go 不动 `d.attachments`，Rust 先 take 再在回滚里把 current/candidate 中的保留者/retired 中的 previous 放回，提交态等价（确认读码）。
+- D13（:378-405）：替换者无租约时接过 previous 的 route_localnet 租约；detach 失败包 `detach shared packet-rewrite interface`、留 retired、changed=true、仍提交（确认）。**「租约转交无单测」接受**：上游 `claimSharedRewriteLocalnet`（sysctl_lease.go:102-150）成功 attach 后替换者必有自己的租约，转交分支只在租约为空时走，成功路径不可达，属防御代码；d10_d13 已断言替换者持新租约 2、旧租约 1 在提交后释放（确认读码，推断不可达）。
+- D15 `detachLocked`（:496-503）：有后端先按 proxy 容量 purge、失败入 WarnFlowPurge，再 Close（确认）。
+- D16 `healthCheck`（:436-494）：closed 或有 retired 即不健康；查错/framing 错返回错误，非以太网仅不健康；enabled/数量/后端可用/地址/index/route_localnet=="1"（缺文件不健康，其他读错返回）/过滤器（确认）。
+- D17/D18 attach（:627-753）：先锁（acquire 错原样、不走 cleanup，与 Go 同）→ 槽/代名柄 → claim localnet → ensure clsact → egress、ingress、（ICMP 开时）ICMP；任一失败 Close 并 join；成功 `Verify("clsact","attach")`=Selected/Stage/Verified（selection/model.go:57-64）（确认）。
+- D19 attachment Close（:774-798）：过滤器仍有残留即只返回错误；再释放租约（失败与过滤器错 join 且不关锁）；再关锁（确认）。
+- D20 Close（:562-609）、D21 描述/诊断（:505-560）、D22 route_localnet 读写文本（:800-845）、D23（:847-852）一致（确认）。
+- 差异登记：TCX 不做（定案）——上游首次 attach 在 TCX 不可用内核上会记一条 `tcx_attach_unavailable` fallback 后选 clsact，之后 `tcxSupport` 已知不可用即跳过 TCX 分支；本移植恒走后者，诊断里无该 fallback 条目，requested 仍为 "tcx"（推断，可接受，已在模块头登记）。D22 OS 错误文本为 io::Error（推断，非阻塞）。
+- CI 52986498476（wip/ci/r19-b6-dataplane-3 @706ab7d）：core-ebpf success，`shared_dataplane::tests::d1…d23` 20 个用例全部 ok；ext、privileged-tc、concordd、panel success；core 读时在跑（确认）。
+- **B3 第一段 D1–D23 通过**。cedbdb1 本身通过，但入批前必须按上面「需修」先与 99f725a 合并改签名（阻塞批 35 的 B6 项）。
+
+## §173 第二十轮：审 B5 c87854e（RTA_PREFSRC 跟进，§170 定案 1）；CI 52986129534（机动-r20）
+- `RouteView.has_src: bool` → `src: Option<IpAddr>`；解码 RTA_PREFSRC 4/16 字节为地址；请求在 RTA_DST 之后、RTA_TABLE 之前带 RTA_PREFSRC，与 sagernet/netlink b006b90 route_linux.go:746（DST）→:797（PREFSRC）→:883（TABLE）→:892（PRIORITY）→:997（OIF）顺序一致（确认）。`is_redirect_route` 的 protocol 83/84 判定改用 `src.is_some()/is_none()`，语义不变（确认）。
+- 小差（非阻塞，推断）：Go 编码 Src 时还写 `msg.Src_len = Src.Mask.Size()`（:794-795），Src 掩码取自列出路由的 rtm_src_len（:1139-1141）；本移植 rtmsg src_len 恒 0。协议 83 接口路由与 84 本地路由的 rtm_src_len 都是 0（非源路由），结果相同。非 4/16 字节的 PREFSRC 记为 None（Go 会留异常长度），内核不会给出，忽略。
+- 单测：rn2 补 PREFSRC 解码与删请求属性顺序断言；rs8/rs10/rr4/rr7 夹具改 `src`（确认）。
+- CI 52986129534（wip/ci/r19-b5-routeset-3 @c87854e）：七作业全 success；build daemon 全绿、cgi 68/14=登记 14 项（ck-cgi14 VERDICT OK）（确认）。
+- **c87854e 通过**；B5（7b613eb+c87854e）可入批 35。
+
+## §174 第二十轮：审 FlowMeta b07ce75..141eb69（0006 inbound owner、F1–F5 process_owner.rs、release.yml 新步）；CI 52986067134、52986372767（机动-r20）
+
+### b07ce75 native/core-patches/0006-inbound-owner.patch（F9）
+- 落点与 §168 定案⑤一致：`InboundInfo.owner: Option<Arc<ProcessInfo>>`（默认 None，meta.rs `new`、serve.rs、inbound ctx.rs 三处字面量补齐）；`FlowState::new` 中 `process = owner.or_else(inner→core)`、`process_looked_up = inner || owner.is_some()`，route::lookup_process 遇 looked_up 直接返回 = sing-box e04d310 route/process_cache.go:47「已有 ProcessInfo 不再查」（确认读码）。owner 与 Inner 同时存在时 owner 优先：上游 Inner 不经 eBPF 入站，不会同时出现（推断，无害）。
+- 不改上游核心源码，只走 core-patches（硬规则，确认）；README 加行（确认）。source_mac 不加（定案⑤，确认）。
+- 3 个 f9_* 单测覆盖「有 owner 保留且跳过查找」「无 owner 照查」「Inner 仍为 core」（确认）。
+- CI 52986067134（@b07ce75）：七作业 success（core 作业按 --locked 打 0006 编译通过）；build daemon 全绿、cgi VERDICT OK（确认）。
+
+### a57a3b7 F1–F5 ext/src/process_owner.rs + tc_conn 接线
+- 对 sing-box e04d310 protocol/ebpf/tc_connection.go:58-60（applyTCPAssignment 设 ProcessInfo）与 :144-169（lookupProcessInfo）：cookie 0→None 且不问 tracker（F2）；tracker 未起→None（F3，每连接读共享槽 = `processOwners.Load()`）；LookupOwner 错→trace 后 None（F4）；按 (pid,uid) 缓存 `loadOrResolve`，路径错仍返回部分 owner 并 trace（F5）（确认）。None 时 core 自行按元组查，与上游 `ProcessInfo=nil` 后路由再查一致（确认）。
+- owner→concord ProcessInfo：uid、首个过滤后 exe 路径、name=basename（concord owner/linux.rs:147-150）；Android 过滤 `/system/bin/app_process*`（searcher_linux.go:133-140）；包名部分（PackageManager）未移植——concord 同样没有，已登记（确认读码）。
+- 阻塞调用在 `route_blocking` 的 spawn_blocking 线程里（确认读码）。
+- E0063 风险核查：`TcConnDeps {` 字面量在 99f725a 与 B1c 245a5eb 中都只有 executor.rs 与 tc_conn.rs 测试两处，本提交都已补 `owners`；repo 内无其他 `InboundInfo {` 字面量（git grep，确认）。合批时仍须实编 ext。
+- 单测 6+1（f1_f5、f2、f3、f4、f5、f5_android、tc_conn f1）（确认）。
+
+### 141eb69 release.yml core-ebpf-ext 作业加「Core patch unit tests (0006)」
+- 新步 `working-directory: target/core-src`，`cargo "+$CORE_TOOLCHAIN" test -j1 -p concord-tunnel --lib flow::tests`，位于该作业已有 ext 单测步之后，复用同一 toolchain 与已准备的 core-src；不改触发、并发、其他作业（确认读码）。f9_* 在 flow.rs `mod tests` 内，过滤器命中（确认读码）。
+- 与 CI 快通道 d390f47（wip/ci/r20-fastlane，只在各作业头加 `if:`、dispatch 加 inputs）改动区域不重叠，合并不冲突（推断，按 diff 位置）。
+- CI 52986372767（@141eb69）：core、core-ebpf、privileged-tc、concordd、panel success；core-ebpf-ext（含新步）与 build 读时在跑——新步结果待读（确认）。
+- **FlowMeta 0006 + F1–F5 通过**；141eb69 读码通过，以 52986372767 core-ebpf-ext 作业新步 ok 为入批条件。
