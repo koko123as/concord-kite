@@ -69,6 +69,7 @@ pub(crate) fn backend(
         self_map_external: false,
         self_storage_external: false,
         host_addresses: Box::new(crate::host_policy::tests::FakeHost::default()),
+        listener_sockets: None,
     };
     TcBackend::assemble(prepared, loaded, || Ok(())).unwrap()
 }

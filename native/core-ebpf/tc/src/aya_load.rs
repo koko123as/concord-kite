@@ -321,8 +321,14 @@ impl AyaTcMaps {
         };
         let host_addresses =
             Box::new(crate::sys::FdHostAddressMaps { ipv4: need("tc_host_ipv4")?, ipv6: need("tc_host_ipv6")? });
+        let listener_sockets: Option<Box<dyn crate::listener::ListenerMap + Send>> = match self.map_fd(LISTENER_SOCKETS)
+        {
+            Some(fd) => Some(Box::new(crate::listener_prod::FdListenerMap(fd?))),
+            None => None,
+        };
         Ok(TcObjectParts {
             host_addresses,
+            listener_sockets,
             objects: Box::new(AyaTcObjects(Some(self))),
             control_maps: Box::new(MapControlWriter { control, bypass_marks }),
             assignment,

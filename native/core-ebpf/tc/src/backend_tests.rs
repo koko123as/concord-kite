@@ -79,6 +79,7 @@ fn loaded(s: &Shared) -> LoadedTc {
         self_map_external: true,
         self_storage_external: false,
         host_addresses: Box::new(crate::host_policy::tests::FakeHost::default()),
+        listener_sockets: None,
     }
 }
 
