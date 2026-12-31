@@ -905,9 +905,28 @@ fn hex_or_dec(s: &str) -> Option<u32> {
 /// `profile_mode`: the profile's own mode; with the panel's saved mode and the Wi-Fi policy it gives
 /// the actual mode (mode.rs), and actual mode direct projects dns-mode off (§12.3).
 fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
+    eb_check_settings(ini)?;
     let mut s = eb_spec(lay, ini);
     s.direct = crate::mode::direct_for_gen(&lay.run, ini, profile_mode);
     ebpf_listener(&s)
+}
+
+/// The checks NetProxy BuildWithResolver runs before it builds the inbound (dfa0788
+/// src/netproxyd/internal/inbound/runtime.go:150-154), on the settings as gen.rs reads them:
+/// validateOuter's root_policy (config.go:156-158) and app mode (:178-180, kite's APP_MODE values
+/// and text), then validateSection -> EBPFOptions -> validateEBPF (config.go:273, :225; settings.rs
+/// validate_ebpf). The Root user / per-app checks of validateSection (config.go:278-285) follow in
+/// ebpf_listener, so a settings error is reported before them, as in NetProxy. A settings.ini edited
+/// by hand is caught here; the panel API runs the same checks before it writes.
+fn eb_check_settings(ini: &Ini) -> R<()> {
+    let def = crate::settings::Def::get();
+    let value = |k: &str| setting(ini, k, &crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default());
+    for k in ["ROOT_POLICY", "APP_MODE"] {
+        if let Some(key) = def.key(k) {
+            def.validate(key, &value(k))?;
+        }
+    }
+    crate::settings::validate_ebpf(&|k: &str| Some(setting(ini, k, "")))
 }
 
 /// `concordd gen OUT`
@@ -1352,6 +1371,51 @@ mod tests {
         s.app_list = true;
         s.include_android_user = vec![0];
         assert_ne!(ebpf_listener(&s).unwrap_err(), "pkg");
+    }
+
+    /// gen runs NetProxy BuildWithResolver's settings checks (runtime.go:150-154): validateOuter
+    /// root_policy (config.go:156-158), then validateEBPF (config.go:273 -> :225, ebpf.go:13-71),
+    /// before the Root user / per-app checks (config.go:278-285) and the package lookup
+    #[test]
+    fn gen_checks_settings_like_netproxy_build() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok(""), Ok(()), "the shipped defaults");
+        // config.go:156-158
+        assert_eq!(ok("ROOT_POLICY=all\n").unwrap_err(), "Root 进程策略只能是 default、include 或 exclude");
+        // kite APP_MODE (config.go:178-180 with kite's values)
+        assert_eq!(ok("APP_MODE=whitelist\n").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
+        // validateOuter before validateSection
+        assert_eq!(
+            ok("ROOT_POLICY=all\nEBPF_LOCAL_ENABLED=0\n").unwrap_err(),
+            "Root 进程策略只能是 default、include 或 exclude"
+        );
+        // ebpf.go:14-17, :47-49 (were only checked by the panel API)
+        assert_eq!(ok("EBPF_LOCAL_ENABLED=0\n").unwrap_err(), "本机或共享网络至少需要启用一条 eBPF 数据路径");
+        assert_eq!(
+            ok("EBPF_SHARED_ENABLED=1\nEBPF_SHARED_INTERFACE=\" \"\n").unwrap_err(),
+            "启用共享网络时至少需要一个下游接口"
+        );
+        // ebpf.go:18-20: EBPF_UDP_TIMEOUT is not editable, only a hand edit sets it
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=2\n").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        assert_eq!(ok("EBPF_UDP_TIMEOUT=0\n"), Ok(()));
+        // ebpf.go:25-28, :61-68
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=tc\n").unwrap_err(), "本机数据平面只能是 socket_assign 或 cgroup");
+        assert_eq!(ok("EBPF_SHARED_EXCLUDE_MAC_ADDRESS=aa\n").unwrap_err(), "MAC 筛选必须是 EUI-48 地址");
+        // empty = settings.def's default, as eb_spec reads it
+        assert_eq!(ok("EBPF_LOCAL_DATA_PLANE=\"\"\nROOT_POLICY=\n"), Ok(()));
+        // the generation stops there: before the Root user check (config.go:279-281) and the
+        // package lookup (runtime.go:168-170)
+        let d = std::env::temp_dir().join(format!("concordd-gen-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let gone = d.join("no-packages.list");
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { gone.clone() } else { PathBuf::from(v) });
+        let ini = Ini::parse(
+            "EBPF_UDP_TIMEOUT=2\nROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\nBYPASS_PACKAGES=com.a\n",
+        );
+        assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), "UDP 会话超时不能小于 5 秒");
+        let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
+        assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

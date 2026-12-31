@@ -543,30 +543,55 @@ pub fn def_list(def: &str, name: &str) -> Option<String> {
     })
 }
 
-/// NetProxy validateEBPF's checks across keys (dfa0788 src/netproxyd/internal/inbound/ebpf.go:13-71)
-/// that the per-key kinds cannot see, over the settings as they would be after a write (`raw`: a
-/// key's value as written, `None` when unset; empty or unset reads as settings.def's default, the
-/// way gen.rs `setting` reads it for the listener). NetProxy runs them on
-/// the whole inbound section before it saves anything (host/config_validation.go:25 ->
-/// inbound/config.go:77-92 -> :225); the messages are NetProxy's.
+/// NetProxy validateEBPF (dfa0788 src/netproxyd/internal/inbound/ebpf.go:13-71) over the eBPF
+/// inbound's settings as they would be after a write (`raw`: a key's value as written, `None` when
+/// unset; empty or unset reads as settings.def's default, the way gen.rs `setting` reads it for the
+/// listener), in its order and with its messages. NetProxy runs it on the whole inbound section,
+/// both before it saves anything (host/config_validation.go:25 -> inbound/config.go:77-92 -> :225)
+/// and when it builds the inbound (runtime.go:150-154 -> config.go:273); so do the panel API and
+/// gen.rs. The per-field checks are the keys' own (`Def::validate`, NetProxy's text through
+/// `netproxy_text`) and look at a disabled path's fields too, as validateEBPF does.
 ///
-/// Not ported here (decision, see the review notes): ebpf.go:28-30 (a cgroup path needs the cgroup
+/// Not ported here (decision, see the review notes): ebpf.go:29-31 (a cgroup path needs the cgroup
 /// data plane and must be absolute) — EBPF_LOCAL_CGROUP_PATH is not editable from the panel, so the
 /// check would refuse every later data-plane change with no way to clear the path there; the core
-/// still refuses such a listener (protocol/ebpf/config.go:123-131). The other checks of
-/// validateEBPF are per key (Kind) or do not apply (Android user / UID lists are built by gen.rs).
+/// still refuses such a listener (protocol/ebpf/config.go:123-131). ebpf.go:35-37
+/// (validateUIDFilters) has no key (gen.rs builds the UID lists); ebpf.go:50-54 (a blank interface
+/// name) cannot happen, the list is split on blanks.
 pub fn validate_ebpf(raw: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
     let get = |k: &str| raw(k).filter(|v| !v.is_empty()).or_else(|| def_default(DEF, k)).unwrap_or_default();
     let on = |k: &str| get(k) == "1";
+    let def = Def::get();
+    let field = |k: &str| def.key(k).map_or(Ok(()), |key| def.validate(key, &get(k)));
     let (local, shared) = (on("EBPF_LOCAL_ENABLED"), on("EBPF_SHARED_ENABLED"));
     // ebpf.go:14-17 (ebpf.path_required)
     if !local && !shared {
         return Err("本机或共享网络至少需要启用一条 eBPF 数据路径".into());
     }
-    // ebpf.go:46-48 (ebpf.shared_interface_required); an empty value is the default (wlan2), so
+    // ebpf.go:18-20 udp_timeout, :21-23 fakeip_icmp
+    field("EBPF_UDP_TIMEOUT")?;
+    field("EBPF_FAKEIP_ICMP")?;
+    // ebpf.go:24-41 local: data plane (:25-28), DNS mode (:32-34), bypass ports and ranges (:38-40)
+    for k in ["EBPF_LOCAL_DATA_PLANE", "EBPF_LOCAL_DNS_MODE", "EBPF_LOCAL_BYPASS_PORT", "EBPF_LOCAL_BYPASS_PORT_RANGE"]
+    {
+        field(k)?;
+    }
+    // ebpf.go:42-69 shared: data plane (:43-46)
+    field("EBPF_SHARED_DATA_PLANE")?;
+    // ebpf.go:47-49 (ebpf.shared_interface_required); an empty value is the default (wlan2), so
     // only a value of blanks leaves the list empty
     if shared && get("EBPF_SHARED_INTERFACE").split_whitespace().next().is_none() {
         return Err("启用共享网络时至少需要一个下游接口".into());
+    }
+    // DNS mode (:55-57), bypass ports and ranges (:58-60), MAC filters include then exclude (:61-68)
+    for k in [
+        "EBPF_SHARED_DNS_MODE",
+        "EBPF_SHARED_BYPASS_PORT",
+        "EBPF_SHARED_BYPASS_PORT_RANGE",
+        "EBPF_SHARED_INCLUDE_MAC_ADDRESS",
+        "EBPF_SHARED_EXCLUDE_MAC_ADDRESS",
+    ] {
+        field(k)?;
     }
     Ok(())
 }
@@ -1886,5 +1911,89 @@ mod tests {
                 .unwrap_err(),
             "本机或共享网络至少需要启用一条 eBPF 数据路径"
         );
+    }
+
+    /// validate_ebpf is the whole of NetProxy validateEBPF (inbound/ebpf.go:13-71, cgroup path
+    /// :29-31 apart): each field in Go's order, a disabled path's fields included
+    #[test]
+    fn ebpf_section_checks_follow_netproxy_order() {
+        let check = |pairs: &[(&str, &str)]| {
+            let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            let ini = Ini::parse(&text);
+            validate_ebpf(&|k: &str| ini.raw(k).map(str::to_string))
+        };
+        let udp = "UDP 会话超时不能小于 5 秒";
+        // ebpf.go:18-20, a key the panel cannot edit (set by hand)
+        assert_eq!(check(&[("EBPF_UDP_TIMEOUT", "3")]).unwrap_err(), udp);
+        assert_eq!(check(&[("EBPF_UDP_TIMEOUT", "0")]), Ok(()));
+        // ebpf.go:14 before :18
+        assert_eq!(
+            check(&[("EBPF_LOCAL_ENABLED", "0"), ("EBPF_UDP_TIMEOUT", "3")]).unwrap_err(),
+            "本机或共享网络至少需要启用一条 eBPF 数据路径"
+        );
+        // ebpf.go:18 before :21
+        assert_eq!(check(&[("EBPF_UDP_TIMEOUT", "3"), ("EBPF_FAKEIP_ICMP", "x")]).unwrap_err(), udp);
+        // ebpf.go:21-23
+        assert_eq!(check(&[("EBPF_FAKEIP_ICMP", "x")]).unwrap_err(), "FakeIP ICMP 模式只能是 off 或 reply");
+        // ebpf.go:26-28 before :32
+        assert_eq!(
+            check(&[("EBPF_LOCAL_DATA_PLANE", "tc"), ("EBPF_LOCAL_DNS_MODE", "x")]).unwrap_err(),
+            "本机数据平面只能是 socket_assign 或 cgroup"
+        );
+        // ebpf.go:32-34 before :38; a disabled local path is still checked (shared on)
+        let shared_only = [("EBPF_LOCAL_ENABLED", "0"), ("EBPF_SHARED_ENABLED", "1")];
+        let mut p = shared_only.to_vec();
+        p.extend([("EBPF_LOCAL_DNS_MODE", "x"), ("EBPF_LOCAL_BYPASS_PORT", "0")]);
+        assert_eq!(check(&p).unwrap_err(), "eBPF DNS 模式只能是 hijack、respect_policy 或 off");
+        // ebpf.go:73-76 before :77-84
+        assert_eq!(
+            check(&[("EBPF_LOCAL_BYPASS_PORT", "0"), ("EBPF_LOCAL_BYPASS_PORT_RANGE", "9:1")]).unwrap_err(),
+            "绕过端口必须是 1 到 65535 之间的整数"
+        );
+        assert_eq!(
+            check(&[("EBPF_LOCAL_BYPASS_PORT_RANGE", "9:1")]).unwrap_err(),
+            "绕过端口范围必须是 1 到 65535 之间的 start:end"
+        );
+        // local (:24-41) before shared (:42-69)
+        assert_eq!(
+            check(&[("EBPF_LOCAL_BYPASS_PORT_RANGE", "9:1"), ("EBPF_SHARED_DATA_PLANE", "cgroup")]).unwrap_err(),
+            "绕过端口范围必须是 1 到 65535 之间的 start:end"
+        );
+        // ebpf.go:44-46 before :47-49, checked with shared off as well
+        assert_eq!(
+            check(&[("EBPF_SHARED_DATA_PLANE", "cgroup")]).unwrap_err(),
+            "共享网络数据平面只能是 packet_rewrite 或 socket_assign"
+        );
+        assert_eq!(
+            check(&[
+                ("EBPF_SHARED_ENABLED", "1"),
+                ("EBPF_SHARED_DATA_PLANE", "cgroup"),
+                ("EBPF_SHARED_INTERFACE", "\" \"")
+            ])
+            .unwrap_err(),
+            "共享网络数据平面只能是 packet_rewrite 或 socket_assign"
+        );
+        // ebpf.go:47-49 before :55
+        assert_eq!(
+            check(&[("EBPF_SHARED_ENABLED", "1"), ("EBPF_SHARED_INTERFACE", "\" \""), ("EBPF_SHARED_DNS_MODE", "x")])
+                .unwrap_err(),
+            "启用共享网络时至少需要一个下游接口"
+        );
+        // ebpf.go:55-57, :58-60, :77-84, :61-68 in that order
+        assert_eq!(
+            check(&[("EBPF_SHARED_DNS_MODE", "x"), ("EBPF_SHARED_BYPASS_PORT", "0")]).unwrap_err(),
+            "eBPF DNS 模式只能是 hijack、respect_policy 或 off"
+        );
+        assert_eq!(
+            check(&[("EBPF_SHARED_BYPASS_PORT", "0"), ("EBPF_SHARED_INCLUDE_MAC_ADDRESS", "x")]).unwrap_err(),
+            "绕过端口必须是 1 到 65535 之间的整数"
+        );
+        assert_eq!(
+            check(&[("EBPF_SHARED_BYPASS_PORT_RANGE", "1"), ("EBPF_SHARED_INCLUDE_MAC_ADDRESS", "x")]).unwrap_err(),
+            "绕过端口范围必须是 1 到 65535 之间的 start:end"
+        );
+        for k in ["EBPF_SHARED_INCLUDE_MAC_ADDRESS", "EBPF_SHARED_EXCLUDE_MAC_ADDRESS"] {
+            assert_eq!(check(&[(k, "aa:bb")]).unwrap_err(), "MAC 筛选必须是 EUI-48 地址", "{k}");
+        }
     }
 }
