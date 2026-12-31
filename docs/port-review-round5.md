@@ -1664,3 +1664,24 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 
 结论：**af365d1、7dd637a 通过**；**b2h@af365d1 满足合入 integrate/ebpf 的 §90 ① 前置**（I2 可做，建议与 ci/tc-privileged-ignored@74853c1 同批合入，使 integrate 上 REQUIRE 步骤常驻）。
 §90 ③–⑤、§91 非阻塞项仍照旧挂在 B8。b2r（基于 b2h）另受 §96 条件约束。
+
+## 100. R7 fix/netproxy-r13-n1d@37b8b9d（N1-d d1：packages.list 读失败使 eBPF 生成失败，基于 integrate@08308ad）— 通过 @37b8b9d（review2）
+
+范围：1 提交，仅 native/concordd/src/gen.rs（+59）。
+
+对照 NetProxy dfa0788：
+- `BuildWithResolver`（src/netproxyd/internal/inbound/runtime.go:150-170）：validateOuter → validateSection（含 Root 用户 config.go:279-281、分应用冲突 config.go:283-284）→ 仅 `local && !Desktop && App.Enabled` 时 resolveApplications，失败即 `return BuildResult{}, err`（确认）。
+- `resolvePackageUIDs`（applications.go:113-127）：refs 为空直接返回空表不调包服务；任一用户 list 失败整体失败（确认）。`parsePackageUIDCommandResult`（:152-159）文本「读取 Android 用户 %d 的应用 UID 失败: …」（确认）。
+- 37b8b9d：eb_spec 仅在本机开、名单非空时 `File::open(pkg_list)` 失败记 `pkg_list_err`；ebpf_listener 在 include-android-user 冲突、fake6、Root 策略检查之后返回该错误（gen.rs:1161-1165）。顺序与 NetProxy validateSection→resolve 一致（确认）。只共享/空名单不报错，与 runtime.go:166-167、applications.go:114-116 一致（确认）。文本改为「读取 Android 应用 UID 失败: <路径>: <io 错误>」，因 concordd 读 packages.list 而非逐用户 `cmd package`，属来源适配（推断，可接受）。
+
+验证（确认）：
+- `cargo fmt --check`（native/concordd）过；`git ls-files` 零 Go。
+- `cargo test --bins gen_`（dev，CARGO_INCREMENTAL=0、debug=0、-j1、/tmp/ck-target-2）：10 过 0 败，含新用例 gen_unreadable_package_list_fails_like_netproxy。
+- 全量 `cargo test --bins`：124 个用例全部打印 ok，但测试进程在结束时被 SIGKILL（rc 137）；`--skip gen_` 时同样被杀、只跑 `gen_` 时 rc 0，故与本提交无关（确认）；推断是本机共享沙箱里其他代理/某个用例的 pid 文件交互所致，CI 上同作业在 run 52938241052 为绿。建议 integrate 合入后以 PR run 的 concordd 作业（release --bins）为准。
+
+非阻塞建议：
+1. `File::open` 只能捕获打不开；packages.list 是目录或读时出错时 open 成功、`apps.rs:127 read_text(..).unwrap_or_default()` 仍静默当空表。更彻底：让 `pkg_uids` 返回读错误（或此处直接 `fs::read`）（确认，边角）。
+2. 出错时仍先 warn「未安装的应用已忽略」列出全部包名，是噪声；可在 `pkg_list_err.is_some()` 时跳过（推断）。
+3. 用例中冲突检查断言 `assert_ne!(.., "pkg")` 偏弱，可改为 contains("include-android-user")（非必须）。
+
+结论：通过 @37b8b9d，可进批次合入（与 fix/netproxy-r13-ebpf-cross-key 无冲突，见 N1 记录）。
