@@ -547,6 +547,7 @@ impl EbpfExecutor<'_> {
             warnings: self.state.conn_warnings.clone(),
             namespace: self.state.tc_namespace.clone(),
             udp_fragment: self.spec.udp_fragment,
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
             runtime,
             table: Arc::default(),
             sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),

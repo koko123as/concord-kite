@@ -127,3 +127,76 @@ fn r_privileged_transparent_bind_in_namespace() {
         assert!(new_tc_udp_reply_socket(Some(&ns), a("192.0.2.1:53"), false).is_err());
     });
 }
+
+struct Registry {
+    fail: Option<i32>,
+    cookie: u64,
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+impl SocketRegistry for Registry {
+    fn needs_userspace_registration(&self) -> bool {
+        false
+    }
+    fn needs_userspace_unregister(&self) -> bool {
+        false
+    }
+    fn register_socket(&self, socket: RawSock) -> std::io::Result<core_ebpf_selfbypass::SocketRegistration> {
+        self.log.lock().unwrap().push(format!("register {}", socket >= 0));
+        if let Some(errno) = self.fail {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        Ok(core_ebpf_selfbypass::SocketRegistration { cookie: self.cookie })
+    }
+    fn socket_cookie(&self, _socket: RawSock) -> std::io::Result<u64> {
+        Ok(self.cookie)
+    }
+    fn unregister_cookie(&self, cookie: u64) -> std::io::Result<()> {
+        self.log.lock().unwrap().push(format!("unregister {cookie}"));
+        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+    }
+}
+
+fn reg(fail: Option<i32>, cookie: u64) -> Arc<Registry> {
+    Arc::new(Registry { fail, cookie, log: Default::default() })
+}
+
+fn loopback() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// S1 — tc_connection.go:431-432, :446
+#[test]
+fn s1_no_registry_no_cleanup() {
+    let (_s, cleanup) = register_reply_socket::<Registry>(None, loopback()).unwrap();
+    assert!(cleanup.is_none());
+}
+
+/// S2 — tc_connection.go:433-441: registered even when the registry needs no userspace
+/// registration; an error closes the socket and is wrapped.
+#[test]
+fn s2_register_error_closes_and_wraps() {
+    let r = reg(Some(libc::EPERM), 7);
+    let e = register_reply_socket(Some(&r), loopback()).err().unwrap();
+    assert_eq!(e.message, format!("register TC eBPF UDP reply socket: {}", KernelError::errno(libc::EPERM).message));
+    assert_eq!(*r.log.lock().unwrap(), vec!["register true".to_string()]);
+}
+
+/// S3 — tc_connection.go:442
+#[test]
+fn s3_inactive_registration_no_cleanup() {
+    let r = reg(None, 0);
+    let (_s, cleanup) = register_reply_socket(Some(&r), loopback()).unwrap();
+    assert!(cleanup.is_none());
+    assert_eq!(*r.log.lock().unwrap(), vec!["register true".to_string()]);
+}
+
+/// S4 — tc_connection.go:442-444: the cleanup unregisters the cookie and ignores its error.
+#[test]
+fn s4_active_registration_cleanup_unregisters() {
+    let r = reg(None, 42);
+    let (_s, cleanup) = register_reply_socket(Some(&r), loopback()).unwrap();
+    assert_eq!(r.log.lock().unwrap().len(), 1);
+    cleanup.expect("active registration has a cleanup")();
+    assert_eq!(*r.log.lock().unwrap(), vec!["register true".to_string(), "unregister 42".to_string()]);
+}

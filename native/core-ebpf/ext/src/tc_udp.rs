@@ -51,6 +51,7 @@ use concord_common::meta::{next_conn, InboundInfo, UdpFlow};
 use concord_common::{Address, FlowHandler, UdpPayload, UdpReply};
 use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
 use core_ebpf_config::warning_limiter::WarningLimiter;
+use core_ebpf_selfbypass::SelfBypass;
 use core_ebpf_tc::assignment_store::{AssignmentError, TcReturnHandle, PROTOCOL_UDP};
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::delivery_prod::TcNamespace;
@@ -60,7 +61,7 @@ use core_ebpf_tc::tc_conn::{
 };
 use core_ebpf_tc::tc_start::CurrentTcBackend;
 use core_ebpf_tc::tc_udp_loop::spawn_udp_read_loop;
-use core_ebpf_tc::udp_reply_socket::new_tc_udp_reply_socket;
+use core_ebpf_tc::udp_reply_socket::{new_tc_udp_reply_socket, register_reply_socket};
 use core_ebpf_udp_nat::client_state::{self as cs, ClientStateError, TcAssignmentCleanup, UdpClientTable};
 use core_ebpf_udp_nat::reply_socket_pool::{Cleanup, UdpReplySocketPool};
 use core_ebpf_udp_nat::service::{NewSession, OnClose, Prepared, UdpNatConn, UdpNatPacketHandler, UdpNatService};
@@ -140,6 +141,12 @@ impl cs::TcBackend for TcUdpBackend {
     }
 }
 
+/// tc_connection.go:215 `errors.Is(err, unix.EBADF)`: the closed backend and a kernel EBADF alike
+/// (review W-3).
+fn is_ebadf(e: &AssignmentError) -> bool {
+    e.errno().map(|e| e.0) == Some(libc::EBADF)
+}
+
 type Table = UdpClientTable<TcAssign, TcReturnHandle>;
 /// The listener's UDP NAT service (`i.udpNat`).
 pub type TcUdpNat = UdpNatService<(), ()>;
@@ -155,6 +162,8 @@ pub struct TcUdpDeps {
     pub namespace: Arc<Mutex<Option<Arc<TcNamespace>>>>,
     /// `ebpf.udp_fragment`
     pub udp_fragment: bool,
+    /// `dialer.EBPFSelfBypassRegistryFrom(i.networkManager)`
+    pub self_bypass: Option<Arc<SelfBypass>>,
     pub runtime: tokio::runtime::Handle,
     /// `i.udpClientTable`, `i.udpReplySockets`
     pub table: Arc<Table>,
@@ -165,11 +174,11 @@ pub struct TcUdpDeps {
 }
 
 impl TcUdpDeps {
-    /// `newTCUDPReplySocket` (R1-R4) as the pool's factory.
+    /// `newTCUDPReplySocket` (R1-R4, self-bypass S1-S4) as the pool's factory.
     fn reply_socket(&self, source: SocketAddr) -> io::Result<(UdpSocket, Option<Cleanup>)> {
         let ns = self.namespace.lock().unwrap_or_else(|e| e.into_inner()).clone();
         new_tc_udp_reply_socket(ns.as_deref(), source, self.udp_fragment)
-            .map(|s| (s, None))
+            .and_then(|s| register_reply_socket(self.self_bypass.as_ref(), s))
             .map_err(|e| io::Error::other(e.message))
     }
 
@@ -191,7 +200,8 @@ impl TcUdpDeps {
                 c.assignment.0,
             );
             match r {
-                Ok(_) | Err(AssignmentError::Closed) => {}
+                Ok(_) => {}
+                Err(e) if is_ebadf(&e) => {}
                 Err(e) => {
                     self.cleanup_warning.warn(&format!("delete TC eBPF UDP assignment: {e}"), |l| tracing::warn!("{l}"))
                 }
@@ -398,6 +408,23 @@ pub fn start_tc_udp_loops(listeners: &TcListeners, deps: &Arc<TcUdpDeps>, nat: &
 mod tests {
     use super::*;
     use core_ebpf_udp_nat::client_state::TcAssignment as _;
+
+    /// D4 (W-3) — tc_connection.go:215: no cleanup warning for any EBADF, warned otherwise.
+    #[test]
+    fn d4_delete_assignment_ebadf_is_quiet() {
+        // the errno type is not re-exported to this crate; take it from the closed error
+        let ebadf = AssignmentError::Closed.errno().unwrap();
+        let errno = |n| {
+            let mut e = ebadf;
+            e.0 = n;
+            e
+        };
+        assert!(is_ebadf(&AssignmentError::Closed));
+        assert!(is_ebadf(&AssignmentError::Kernel(errno(libc::EBADF))));
+        assert!(!is_ebadf(&AssignmentError::Kernel(errno(libc::EPERM))));
+        assert!(!is_ebadf(&AssignmentError::NotFound(errno(libc::ENOENT))));
+        assert!(!is_ebadf(&AssignmentError::ClaimUnavailable));
+    }
 
     /// D2 — commonEBPF.TCAssignment fields
     #[test]

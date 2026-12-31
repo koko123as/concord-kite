@@ -1,7 +1,7 @@
 //! B1d: the shared UDP reply socket of one reply source address, sing-box e04d310
 //! `protocol/ebpf/tc_connection.go::newTCUDPReplySocket` (:373-447), opened in the TC network
-//! namespace and bound transparently to the address the reply comes from. The self-bypass
-//! registration of the socket (:425-445) is the caller's (it holds the registry).
+//! namespace and bound transparently to the address the reply comes from, then registered with
+//! the eBPF self-bypass (:425-445, [`register_reply_socket`]).
 //!
 //! Behaviour list (one test each in `udp_reply_socket_tests.rs`):
 //! | id | behaviour | upstream |
@@ -10,6 +10,10 @@
 //! | R2 | before bind, in order: Go's datagram default `SO_BROADCAST`; the socket buffers (`SO_RCVBUFFORCE` else `SO_RCVBUF`, `SO_SNDBUFFORCE` else `SO_SNDBUF`, 8 MiB, errors ignored); the fragment option of the family (`udp_fragment`: `PMTUDISC_DONT`, otherwise `PMTUDISC_DO`, whose `EOPNOTSUPP` is ignored on IPv4); `SO_REUSEADDR`; `IP_TRANSPARENT`, or `IPV6_TRANSPARENT` and `IPV6_V6ONLY` | :378-404; sing common/control/{socket_buffer.go, socket_buffer_linux.go, frag_linux.go}; sing-box constant/network.go:8; net/sockopt_linux.go setDefaultSockopts |
 //! | R3 | without an open namespace: `TC eBPF network namespace is closed` | :405-409; tc_namespace.go:50-59 |
 //! | R4 | a failed option or bind is `bind TC eBPF UDP reply socket to <source>: listen <network> <source>: <cause>` (the option's syscall name or `bind:` before the errno) | :410-415; net/dial.go ListenPacket `*OpError` |
+//! | S1 | without a self-bypass registry the socket is returned with no cleanup | :431-432, :446 |
+//! | S2 | `RegisterSocket` is called for every socket (its own `needs_userspace_registration` decides inside); an error closes the socket and is `register TC eBPF UDP reply socket: <cause>` | :433-441 |
+//! | S3 | an inactive registration (cookie 0) gives no cleanup | :442 |
+//! | S4 | an active one gives a cleanup that unregisters its cookie once, ignoring the error | :442-444 |
 //!
 //! Decision (推断): the socket stays blocking. Go's is non-blocking under its netpoller, so a
 //! `WriteToUDPAddrPort` waits for room exactly as a blocking `sendto` does; no deadline is set
@@ -17,6 +21,10 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use std::sync::Arc;
+
+use core_ebpf_selfbypass::{RawSock, SocketRegistry};
 
 use crate::delivery_prod::TcNamespace;
 use crate::error::KernelError;
@@ -184,6 +192,39 @@ pub fn new_tc_udp_reply_socket(
         return Err(TcError::kernel(ERR_NAMESPACE_CLOSED));
     };
     namespace.with(move || open_reply_socket(source, udp_fragment))
+}
+
+/// What the pool runs when it drops the socket (S4).
+pub type ReplySocketCleanup = Box<dyn FnOnce() + Send>;
+
+/// S2: `E.Cause(registerErr, "register TC eBPF UDP reply socket")`.
+pub fn register_error(e: &std::io::Error) -> TcError {
+    let cause = match e.raw_os_error() {
+        Some(errno) => errno_text(errno),
+        None => e.to_string(),
+    };
+    TcError::kernel(cause).cause("register TC eBPF UDP reply socket")
+}
+
+/// S1-S4: tc_connection.go:425-446, the self-bypass registration after the bind.
+pub fn register_reply_socket<R: SocketRegistry + ?Sized + 'static>(
+    registry: Option<&Arc<R>>,
+    socket: UdpSocket,
+) -> Result<(UdpSocket, Option<ReplySocketCleanup>), TcError> {
+    // S1
+    let Some(registry) = registry else { return Ok((socket, None)) };
+    // S2: on an error `socket` is dropped (closed) here
+    let registration = registry.register_socket(socket.as_raw_fd() as RawSock).map_err(|e| register_error(&e))?;
+    // S3
+    if !registration.active() {
+        return Ok((socket, None));
+    }
+    // S4
+    let (registry, cookie) = (registry.clone(), registration.cookie);
+    let cleanup: ReplySocketCleanup = Box::new(move || {
+        let _ = registry.unregister_cookie(cookie);
+    });
+    Ok((socket, Some(cleanup)))
 }
 
 #[cfg(test)]
