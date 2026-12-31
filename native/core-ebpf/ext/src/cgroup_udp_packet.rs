@@ -18,12 +18,12 @@
 //! - G6 the listener send: `sendmsg` from the cgroup listener of the source's family to the
 //!   client with the packet-info control message; no listener of that family answers none.
 //!
-//! Decisions (推断):
-//! - The cgroup path keeps its own client table and NAT service (Go has one per inbound): a local
-//!   cgroup data plane and a local TC one never run together, and the shared TC path keeps its
-//!   own. The cgroup release reader and the network reset reach both NATs
-//!   (`crate::tc_udp::TcUdpResets::set_cgroup`), and `GET /ebpf`'s UDP session count and NAT
-//!   counters add both paths (`crate::tc_udp::TcUdpStats::set_cgroup`, N12–N13).
+//! Decision (round 25, upstream inbound.go:81, :422-424, tc_connection.go:170-192): the cgroup
+//! path has no NAT or client table of its own. It shares the inbound's one NAT and table with the
+//! TC paths (local and shared socket_assign) through `crate::local_udp_nat::LocalUdpNat`, which
+//! routes a `LocalCgroup` session here ([`CgroupUdpPath`]); the release reader, the network reset
+//! and `GET /ebpf` reach that NAT and table once (`crate::tc_udp::TcUdpResets`,
+//! `crate::tc_udp::TcUdpStats`). [`CgroupUdpDeps::nat`] stays for a cgroup path on its own (tests).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -266,6 +266,20 @@ impl CgroupUdpDeps {
     pub fn nat(self: &Arc<Self>, timeout: std::time::Duration) -> Arc<TcUdpNat> {
         let (a, b) = (self.clone(), self.clone());
         Arc::new(UdpNatService::new(move |s| a.new_session(s), move |key, _, _, _: &()| b.prepare(key), timeout))
+    }
+}
+
+/// LN3/LN4 (`crate::local_udp_nat`): the local cgroup path's side of the inbound's one NAT,
+/// tc_connection.go:179-180 (`cgroupPacketWriter` for `udpSessionScopeLocalCgroup`) and
+/// inbound_connection.go:176-192.
+pub struct CgroupUdpPath(pub Arc<CgroupUdpDeps>);
+
+impl crate::local_udp_nat::LocalUdpPath for CgroupUdpPath {
+    fn prepare(&self, key: &UdpSessionKey) -> Option<Prepared<()>> {
+        self.0.prepare(key)
+    }
+    fn new_session(&self, session: NewSession<()>) {
+        self.0.new_session(session)
     }
 }
 

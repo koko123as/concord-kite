@@ -172,6 +172,47 @@ fn e5_udp_listeners_planned_and_loops_start() {
     assert_eq!(nat.diagnostics().created_sessions, 0);
 }
 
+/// LN3 — tc_connection.go:176-181: the cgroup path's side of the inbound's one NAT (round 25,
+/// crate::local_udp_nat) claims a `LocalCgroup` key's client state in the shared table and
+/// prepares a `cgroupPacketWriter` session with its close; routed through `LocalUdpNat`, the
+/// session is created on that NAT (LN4) and counted in the shared table once.
+#[test]
+fn ln3_cgroup_udp_path_on_the_inbound_nat() {
+    use crate::local_udp_nat::{LocalUdpNat, LocalUdpPath};
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let local = LocalUdpNat::default();
+    let (nat, table) = local.acquire(std::time::Duration::from_secs(60));
+    let deps = Arc::new(crate::cgroup_udp_packet::CgroupUdpDeps {
+        handler: Arc::new(NoHandler),
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: CurrentCgroupBackend::default(),
+        redirect: redirect(false),
+        listeners: CgroupListeners::default(),
+        table: table.clone(),
+        recovery: Arc::default(),
+        packet_info_warning: Default::default(),
+        original_destination_warning: Default::default(),
+        cleanup_warning: Default::default(),
+        owners: Arc::new(crate::process_owner::FlowOwners::new(Default::default(), false)),
+        runtime: rt.handle().clone(),
+    });
+    let path = Arc::new(crate::cgroup_udp_packet::CgroupUdpPath(deps));
+    let key = core_ebpf_config::udp::UdpSessionKey {
+        source: "10.0.0.2:5000".parse().unwrap(),
+        scope: core_ebpf_config::udp::UdpSessionScope::LocalCgroup,
+        socket_cookie: 9,
+        interface_index: 0,
+    };
+    let prepared = path.prepare(&key).expect("prepared");
+    assert!(prepared.on_close.is_some());
+    assert_eq!(table.count(), 1);
+    drop(prepared);
+    local.set_cgroup(path);
+    nat.new_packet(key, &[b"x"], key.source, "1.1.1.1:53".parse().unwrap(), &());
+    assert_eq!(nat.diagnostics().created_sessions, 1);
+    assert_eq!(table.count(), 1);
+}
+
 struct NoHandler;
 
 impl FlowHandler for NoHandler {
