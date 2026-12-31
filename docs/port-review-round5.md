@@ -2952,3 +2952,22 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 旧批 31 预跑 52974974305 @1178fa7 全绿（已被 31c 取代，可删 wip/ci/r18-integrate-batch31）；31b/32b 52975537248/52975541756 失败已知（§155），可删对应 wip/ci。
 - 新排队：B1d 52977524789 @df8e630（不含 W-1 修复 13a32bf，13a32bf 仍需一次 CI）；B6 52977463670 @1346766；B6 bbca0eb 52976739238 运行中。
 - SF-1（9c3a4fe/bbca0eb/flush）与 W-2（1346766）修复读时尚未推送，b6 分支头仍 1346766。
+
+## §162 第十八轮：复审 SF-1/W-2 修复 @3c4fc54、K4 @5b332ca、B1d K8 @6642f24；netproxy run 52974864030 build 实读（review-r18 第 3 段，约 23:30 CST）
+
+### 1. SF-1 + W-2 修复 3c4fc54（确认读码）
+- SF-1：delete_flow_generation / delete_released 改返回 `(bool, Option<KernelError>)`，token 删除错误与 removed 同时返回（sing-ebpf 57b271b shared_network_flow.go:296 `return removed, b.deleteTokenGenerationLocked(flow)`）；flush 回调同形，removed 与错误各自计入（shared_network_flow_release.go:288-293，:292 removed++）。sweep 候选在有错误时不计（:389-398）、PurgeInterfaceFlows 只取错误（:462），与 §159.3 更正一致。新单测 f5_f6_removed_and_error_together、sf9_removed_with_error_is_counted、w7_removed_with_error_is_not_counted 覆盖三处。
+- W-2：`Errors` 累加器按文本全局去重、平铺，1 个返回原错误、≥2 个 `(a | b | c)`，与 sing 12cf03d common/exceptions/multi.go:23-35 `Errors`（FilterNotNil → ExpandAll → UniqBy(Error) → 0/1/multi）一致；成员均为单 errno 错误，无嵌套 MultiError 需展开。单测 w7_errors_join_flat_and_unique 覆盖三异一重。
+- **SF-1、W-2 关闭；B6 9c3a4fe/bbca0eb/1346766 + 3c4fc54 通过。**
+
+### 2. K4 5b332ca（确认）
+interfaces.rs 删除 sync_prepared_shared_rewrite_policy_version 钩子（树内已无引用），与 §153 K4「e04d310 interface_reconcile.go:154-155 无对应，勿实现」一致。**通过。**
+
+### 3. B1d K8 6642f24（确认读码）
+网络切换时 udp_resets 替换原 NoResets：purge_udp_nat → reset_udp_reply_sockets，顺序与 sing-box e04d310 interface_events.go:57-60 一致（Purge 再 reset，reset 错误只告警）；cgroup ResetNetworkState 仍为 B1c 无操作（K7 待办）。NAT 弱引用持有、共享改写 NAT 不在此清（K3）合理。reset 恒 Ok 的决定（推断）可接受：上游错误来自 UDPConn.Close 的 Join，Rust drop 不报错。单测 k8_network_reset_hooks 覆盖未注册/注册/NAT 已释放。**通过。** 6642f24 CI：wip/ci/r18-b1d-2（读时未查 run id）。
+
+### 4. netproxy run 52974864030 build 实读（确认，重要）
+七作业 conclusion 全为 success，但 build 的「Integration tests」步中 `API_SERVER=cgi BENCH=1 cargo +stable test --release --test api -- --nocapture | grep -E '^bench|passed'` **实际执行且失败**：`api (cgi): passed 68, failed 14`，`test result: FAILED`。管道末端 grep 匹配成功、步骤未设 pipefail，失败被吞，作业显示绿。
+- 对照：integrate/ebpf@0d53a9e 的 PR run 52972959569 与旧批 31 预跑 52974974305 的 build 日志**同样** `api (cgi): passed 68, failed 14`，14 条失败项文本集合与 netproxy 逐项相同（摘要 md5 相同）。即 cgi 失败是基线既有，**不是 netproxy b52d989 引入**；netproxy 的 daemon 路径 135 过、panel_e2e/settings 等全过（基线 daemon 131，多出的为 netproxy 新增用例）。
+- 14 项涉及：status 体缺/多 `dataplaneActive` 字段（多个 status 检查）、settings editable 体、check-settings 返回非 JSON（Python Traceback）、ebpf 数据路径/共享接口校验返回「不能修改 EBPF_*」而非期望文案、退役键 BLOCK_IPV6 返回 200 且写入、module 升级 500——即 cgi 后端与 daemon 后端行为漂移。
+- 结论：按「API_SERVER=cgi 实跑全绿」的要求，netproxy **未达标**，但阻塞原因是仓库级既有缺陷（cgi 后端漂移 + workflow 管道吞失败），不应算作 netproxy 第 3 轮自身失败（推断）。建议：①新开修复项：让 cgi 后端对齐 daemon（14 项），并给该步加 `set -o pipefail`（或 `bash -eo pipefail` shell）让失败可见——两者须同一提交/同批，否则加 pipefail 后所有分支 build 变红；②netproxy b52d989 可按「不劣于基线」进批 32 之后的批次，由主代理决定。
