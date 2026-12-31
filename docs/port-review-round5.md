@@ -1479,3 +1479,21 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 5. OwnedFilter::close 把 netlink 错误的 errno 置 None（非阻塞）：保留 errno（Go detachTCFilter 返回的错误 errors.Is 可见）。
 6. B2-H 第 4 部分与 TcBackend::register_tcp/udp_listener 接线（listener.rs L2–L5 已有逻辑）列为 B2d 前置；在 MIGRATION.md 或 docs 缺口表登记「netkit 对暂走 clsact」的临时决定（决定 + NetProxy 参考 + 理由）。
 结论：**4243833..d044f99 行为与上游一致，可继续叠 B2-R/B2d（通过 @d044f99，条件：修改项 1 在合入 integrate/ebpf 前完成并记录 run；2–6 非阻塞）**。
+
+## 91. R86 增量 wip/fix/b1b-u8@9587d57、wip/feat/b1b-b2h 4f0bad3 / ff1a7f8 / 508d44b（B-U8、§90 ①②、ReclaimNetlink 生产实现）— 通过 @508d44b（review-c）
+
+- 9587d57 B-U8（确认）：`tc_udev_added_interface` 返回 `Option<Vec<u8>>`，INTERFACE 值原样拷贝，与 tc_udev.go:162-180 `string(value)`（不做 UTF-8 校验/替换）一致；
+  `bytes.Cut` 首个 `=`、无 `=` 跳过、同键后者覆盖、action/subsystem 字节比较均对应；settle 的 pending 改字节比较（Go string `==` 即字节比较）。新单测覆盖非 UTF-8 字节与重复 INTERFACE（手工改 m[20..24] 属性长度，正确）。
+- 4f0bad3（确认）：`merge:` 前缀，仅把 9587d57 并入 b2h，无冲突改动。
+- ff1a7f8 §90 ①②（确认）：`kernel_has_with` 只把 EOPNOTSUPP 当缺特性；`KITE_TC_REQUIRE_FEATURES=1` 时 panic；其余错误（含普通 ENOENT、无 errno）一律失败，单测覆盖三种分支。
+  ENOENT→EOPNOTSUPP 映射只在 `clsact()`（ensure_clsact 文本等于 Go ENOENT 文本时）。
+  备注（推断，非阻塞）：内核有 sch_ingress 而缺 cls_bpf 时，filter add 的未知分类器也是 ENOENT，现会直接失败而非跳过——在「要求全特性」语义下可接受；若想在此类内核上跳过，需在 filter 挂载那一步同样映射。
+  §90 ①的另一半（在有 clsact/cls_bpf 的内核上带 `KITE_TC_REQUIRE_FEATURES=1 --ignored` 实跑并记 run id）仍未完成，合入 integrate 前置条件不变。③–⑥ 未处理（非阻塞，照旧）。
+- 508d44b ReclaimNetlink（确认）：`link_by_index_request` = RTM_GETLINK、`NLM_F_REQUEST|NLM_F_ACK`、AF_UNSPEC ifinfomsg.index、IFLA_EXT_MASK=RTEXT_FILTER_VF（link_linux.go:1723-1733）；
+  `exec_get_link`：0 条→ENODEV「Link not found」（LinkNotFoundError）、1 条→该链路、多条→「More than one link found」（:1735-1756）；`tc_link_exists_with` 把 Execute 的 ENODEV/ENOENT 与 LinkNotFound 视为不存在，
+  与 tcLinkNotFound（tc_netlink.go:301-307）及 :141-147 的 `return nil` 一致；FilterList/FilterDel 接到 probe::tc 既有实现。
+  偏差（推断，非阻塞）：Rust 对唯一一条回复不做 LinkDeserialize，Go 在该消息畸形时返回解析错误、Rust 视为存在；内核回复不会畸形，可在模块头登记即可。
+- 复跑（确认，/tmp/wt-b1b @508d44b，CARGO_TARGET_DIR=/tmp/ck-target-r，-j1，非特权）：fmt --check 0；`-p core-ebpf-tc -p core-ebpf-probe --lib` tc 435 passed / 15 ignored，probe 98 passed / 5 ignored。未跑 sudo --ignored。
+
+结论：**9587d57、4f0bad3、ff1a7f8、508d44b 通过 @508d44b**（§90 修改项 1 的特权实跑仍是合入 integrate 前置条件）。
+
