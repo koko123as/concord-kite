@@ -14,6 +14,7 @@
 //! bypass rule set, as upstream does for a pure cgroup data plane.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -53,6 +54,9 @@ pub struct Interfaces {
     /// `tcBackend()` under its own lock (`tcDataPlaneAccess`), republished whenever `tc` changes,
     /// so the janitor and the rule sets never take this lock for it (review §113).
     pub tc_backend: CurrentTcBackend,
+    /// counters.go:22-23 `sharedReconcileFailures` (review §153 K5): failed shared packet-rewrite
+    /// reconcile passes, read by the diagnostics without this lock.
+    pub shared_reconcile_failures: Arc<AtomicU64>,
     /// K8: the started UDP path's NAT and reply sockets, reset on a network change (B1d).
     pub udp_resets: crate::tc_udp::TcUdpResets,
     /// K6/K7/K10 (B1c): `i.cgroupBackendInstance()`, set once the cgroup data plane started.
@@ -187,18 +191,35 @@ pub struct SystemEnv {
     pub warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
     /// K6: [`Interfaces::cgroup`]
     pub cgroup: Option<Arc<dyn CgroupNetworkBackend>>,
+    /// [`Interfaces::shared_reconcile_failures`] (review §153 K5); `None` unless the round counts
+    /// failed shared reconciles ([`SystemEnv::counting_shared_failures`]): the health check does
+    /// not.
+    pub shared_reconcile_failures: Option<Arc<AtomicU64>>,
 }
 
 impl SystemEnv {
     /// The env of one round over `i`; `maintenance` is the janitor request when the round may ask
-    /// for it.
+    /// for it. Every round builds it here, so a field added on another branch is set in one place
+    /// (review §170 / §172: E0063 when batches merge struct literals).
     pub fn new(i: &Interfaces, maintenance: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        Self {
-            maintenance,
-            fakeip_icmp_route: i.fakeip_icmp_route,
-            warnings: i.state.warnings.clone(),
-            cgroup: i.cgroup.clone(),
-        }
+        Self::from_parts(i.fakeip_icmp_route, i.state.warnings.clone(), i.cgroup.clone(), maintenance)
+    }
+
+    /// [`SystemEnv::new`] from the parts it reads, the one struct literal.
+    pub(crate) fn from_parts(
+        fakeip_icmp_route: crate::fakeip_icmp_route::LocalFakeIpIcmpRoute,
+        warnings: Arc<core_ebpf_tc::interfaces::InterfaceWarnings>,
+        cgroup: Option<Arc<dyn CgroupNetworkBackend>>,
+        maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self { maintenance, fakeip_icmp_route, warnings, cgroup, shared_reconcile_failures: None }
+    }
+
+    /// Counts failed shared packet-rewrite reconciles into `counter` (interface_reconcile.go:147):
+    /// the Updater's update round and the monitor callback (review §172).
+    pub fn counting_shared_failures(mut self, counter: &Arc<AtomicU64>) -> Self {
+        self.shared_reconcile_failures = Some(counter.clone());
+        self
     }
 }
 
@@ -224,6 +245,12 @@ impl InterfaceEnv for SystemEnv {
         match &self.cgroup {
             Some(backend) => backend.update_host_addresses(host),
             None => Ok(()),
+        }
+    }
+    /// interface_reconcile.go:147 `i.counters.sharedReconcileFailures.Add(1)` (review §153 K5).
+    fn shared_reconcile_failed(&mut self) {
+        if let Some(counter) = &self.shared_reconcile_failures {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
     /// D6a: interface_reconcile.go:203, after a successful TC reconcile (fakeip_icmp_route.rs).
@@ -259,7 +286,8 @@ impl Updater {
         let outcome = {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
-            let mut env = SystemEnv::new(i, i.maintenance.clone());
+            let mut env =
+                SystemEnv::new(i, i.maintenance.clone()).counting_shared_failures(&i.shared_reconcile_failures);
             let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
@@ -444,7 +472,8 @@ impl TcInterfaceMonitor {
                 let current = d.default_interface();
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
-                let mut env = SystemEnv::new(i, i.maintenance.clone());
+                let mut env =
+                    SystemEnv::new(i, i.maintenance.clone()).counting_shared_failures(&i.shared_reconcile_failures);
                 // K8: UDP NAT purge and reply socket reset (B1d); K7: cgroup reset (B1c); cloned
                 // out before the plane is borrowed
                 let mut resets = i.network_resets();
@@ -539,5 +568,26 @@ impl Resource for WorkersResource {
             b.stop();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod k5_tests {
+    use super::*;
+
+    /// review §153 K5: interface_reconcile.go:147 `i.counters.sharedReconcileFailures.Add(1)`,
+    /// read back as counters.go:49 `SharedReconcileFailures`.
+    #[test]
+    fn k5_shared_reconcile_failure_is_counted() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let env = || SystemEnv::from_parts(Default::default(), Default::default(), None, None);
+        let mut counting = env().counting_shared_failures(&counter);
+        counting.shared_reconcile_failed();
+        counting.shared_reconcile_failed();
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        // the health check's env counts nothing
+        let mut none = env();
+        none.shared_reconcile_failed();
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 }
