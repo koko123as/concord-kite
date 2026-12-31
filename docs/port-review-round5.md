@@ -3703,6 +3703,8 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **批 42 通过**（重点一的双 NAT 偏差、ext G2/G4/G5 单测缺口、SD 探测后复查 closed 登记为编码2 后续，非阻塞；推断）。合入前提：预跑 jobs=all VERDICT OK（结果补在下方）。
+- CI：run 53036647394（@8d9d90a）红，预期内（golden 空）+ 3 个真问题，已修；run 53038561263（wip/ci/m-r24-2 @da24de0，jobs=all）七作业全绿，覆盖 36/36、fixtures 5/5、golden 22/22，core job（x86 主机构建）golden 亦过（确认）。预跑 run 53039461319（wip/ci/m-r24-3 @abda429，jobs=all）七作业全绿 VERDICT OK（确认）。
+- **批 42 已推入**：integrate/ebpf b31815a → abda429（快进，只推一次）（确认）。下一节 §192。
 
 ## §192 第二十四轮：批 43 审查（编码1 B6 b31815a..24efe03：SR6/SC1–SC8、SP1–SP8/PR1–PR2、J1–J10/JB1–JB4、PB1–PB2）（机动-r24，非作者线，约 05:35 CST）
 审查人为机动线，非编码1（作者线）（确认）。
