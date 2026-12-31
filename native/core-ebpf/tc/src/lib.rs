@@ -90,6 +90,7 @@ pub mod routing;
 pub mod routing_netlink;
 pub mod rtnl_monitor;
 pub mod shared_network;
+pub mod shared_network_policy;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;
