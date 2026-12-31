@@ -1256,3 +1256,24 @@ map.go:28-29、:1072-1074（`update: %w`）、internal/feature.go:13（`not supp
   0005 补丁自动合并后手工把 hunk 头改为 +1927,92 / +4432 / +4974，内嵌锁段同时含 maps→probe 与 tc→selfbypass 两行（与两侧依赖一致）。
   1e2041a..496a35f 的其余内容即批 14（§77 已核）。
 结论：**538cca0 通过，可在 ext-7 合到 ≥700736f 后合入**；**fix/errno-go-text-b6b@496a35f 通过，I2 可合到 496a35f**（与 integrate@dbdd519 无冲突）。
+
+## 80. ext-7 增量 700736f..a7353bc（B2-K 3ea4609 DK6–DK12、a7353bc DK13–DK17）第 1 部分：B7③ 核对 — B7③ 通过；其余未逐条审，暂不放行
+
+对照 sagernet/netlink b006b90 route_linux.go:727-1000（routeHandle）、nl/route_linux.go:13-34（NewRtMsg/NewRtDelMsg）、nl GetIPFamily；
+sing-ebpf 57b271b runtime/tc_isolated_delivery.go:277、:326-329、tc_namespace.go:22-140。
+- **B7③ 路由（确认）**：delivery.rs configure_isolated_peer 的 want route 新增 `extra: RouteExtra { protocol: RTPROT_STATIC, .. }`（scope 默认 0 = SCOPE_UNIVERSE），
+  onlink=true、MTU=reply MTU，对应 iso:326-328。`delivery_netlink::route_request`：先置 NewRtMsg（main/universe/boot/unicast），`protocol > 0` 时覆盖为 4，
+  `msg.Flags = flags | RTNH_F_ONLINK`、`msg.Scope = route.Scope` 无条件写（同 route_linux.go:983-984，删除时亦然），RTA_DST/PREFSRC/GATEWAY/TABLE/PRIORITY/
+  FLOW/METRICS{RTAX_MTU} 顺序与 routeHandle 一致，RTA_OIF 最后且非 GET 恒加（:994-998）。单测 dk11 以字节断言 rtmsg `[AF_INET,0,0,0,254,RTPROT_STATIC,0,
+  RTN_UNICAST]` + RTA_GATEWAY 4 字节。
+- **B7③ v4 网关（确认）**：`go_ip_family` 把 v4-mapped IPv6 归为 v4 并发 4 字节（GetIPFamily + To4），dk11 断言 `::ffff:169.254.0.1` 与 `169.254.0.1` 请求字节相同。
+- **B7③ 关闭后句柄（确认）**：TcNamespace（DK15）`acquire` 在已关闭时返回 `file already closed`（os.ErrClosed 文本，ns:66-69），`close` 等待在用者后只关一次、二次 close
+  无害（ns:128-140）；`with` 在新线程 setns 后执行、线程随块结束（Go 为 LockOSThread + 恢复原 ns，恢复失败则线程不归还调度器，对调用者可观测行为相同，推断）。
+  句柄为 -1（未打开）时不 setns，同 Go `target.IsOpen()` 判断。`add_pair` 持有 namespace 期间关闭则 `Ok(false)`（iso:93-128，DK17）。
+- **B7③ probe_peer（确认）**：本增量无 HookKernel 生产实现，`probe_peer` 留 B2-H。
+- 偏差（确认，非阻塞，同 §74③ 一类）：setns/unshare/open 失败的 KernelError 用 Rust io 文本；Go netns.Set 失败为 unix.Errno 文本；`Close` 时句柄关闭错误被忽略
+  （Go 返回 handle.Close() 的错误）。RouteDel 只回送解析保留的 RTAX_MTU，Go 回送全部非零 metrics——内核删除匹配不看 metrics（推断无影响）。
+- **未审（如实）**：DK6–DK10（veth/netkit pair、地址、邻居请求与 dump 解析，link_linux.go:1211-1597、addr_linux.go:30-276、neigh_linux.go:106-340）、
+  DK12 路由 dump 解析、DK13/DK14 udev 监听、DK16 新 namespace 的细节，仅读了文首行为表与上列片段。建议 verify 对 DK6–DK12 补 Go 字节/状态差分（同 538cca0 方式）。
+- 复跑（确认，review 本地 detached @a7353bc，ckbuild 2）：fmt --all --check 0；tc lib 407 passed / 9 ignored（新增 3 个特权用例未以 sudo 复跑）。
+结论：**B7③ 四项通过**；**700736f..a7353bc 整体暂不放行**，下一节审完 DK6–DK14 后再定（可放行仍到 700736f）。
