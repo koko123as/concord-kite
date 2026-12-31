@@ -81,6 +81,7 @@ pub mod outcome_history;
 pub mod pin_dir;
 pub mod policy;
 pub mod policy_update;
+pub mod redirect_route;
 pub mod populate;
 pub mod populate_sys;
 pub mod prepare;
