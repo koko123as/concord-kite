@@ -2857,3 +2857,11 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 基点：b56521d 合的是作废的旧批 32（b0898d9）+ diag-runtime；与 d02153c 无冲突（确认），入批时由 integrate 叠到新批 32b 之上即可。CI：run 52975913449（wip/ci/r18-diag-tc-status）读时运行中（确认）。
 
 **结论：b9f0b1c、45a6dc6、6bfbac7+6edea93 代码通过（入批以各自 run 全绿为准）；9c3a4fe 有条件——修 SF-1（delete 回调需同时返回 removed 与错误）后通过。**
+
+## §155 第十八轮：小审 d132aad（批 31c 语义冲突修复）+ CI 续读（review-r18 第 2 段，约 22:40 CST）
+
+1. **批 31b/32b 预跑失败原因（确认）**：run 52975537248（6ade611）core-ebpf 作业 `error[E0063]: missing fields bpf_permission_explained and errnos in initializer of error::TcError`（tc/src/error.rs:117，de1cf59 的 `TcError::rollback` 写于 TcError 新增两字段之前，合并无文本冲突但语义冲突）；52975541756（d02153c）同因 core/ext/core-ebpf/privileged-tc 失败、build skipped。§152.3/.4「合并通过」只覆盖文本层面，此语义冲突我未发现（更正）。
+2. **wip/integrate/batch31 @d132aad（6ade611 + 1 提交）→ 通过（确认）**：只补两字段为空/false。语义正确：rollback 错误自身不带 errno，`is_errno`（error.rs:65-67）与 `is_bpf_permission_explained`（:70-72）都递归 parts，等价于上游 `policyRollbackError.Unwrap() []error` 让 `errors.Is` 遍历两成员（map.go:451-453）；`cause`（:130-136）以 `all_errnos()` 收拢成员 errno，与 causeError 的单链 Unwrap 可达性一致。`wip/integrate/batch32-r18 @4000c05`（d02153c + d132aad）为普通合并。预跑：31c run 52976470756、32c run 52976519521（读时运行中/排队，确认）。推送以这两个全绿为准。
+3. **CI 续读（确认，约 22:40 CST）**：52972584422（l11-ext-4）七作业全绿 → 可删 wip/ci/r17-l11-ext-4（-3 已于 §152 可删）。52973394370（ha7-1）六作业绿、build 运行中。52974864030（netproxy）core 运行中、build 未出。52974974305/52975060409（批 31/32 旧头）core 运行中（仅参考）。52975875304（B6 @45a6dc6）、52975913449（diag-tc-status）core/core-ebpf 运行中。
+
+**结论：d132aad 通过；批 31c/32c 以 52976470756 + 52976519521 全绿为推送条件。**
