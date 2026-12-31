@@ -18,6 +18,7 @@
 //! | SR3 | start: the owner is set (`setSharedRewrite`) and the run's runtime marks a shared rewrite (K10: the interface monitor starts for it) before `Start`; the owner's close hook is registered right after the inbound workers, ahead of every other hook | lifecycle_start.go:145, 363-367; lifecycle_close.go:32-34 |
 //! | SR4 | the owner's close: `Close`; a rewrite that is not closed afterwards stays owned and its error (or `shared packet-rewrite runtime remained open after close`) is the close's; a missing owner closes nothing | lifecycle_close.go:94-106 |
 //! | SR5 | the hook events are applied in order on the owner (purge, ready, purge warning); the loop ends once every sender is gone; an event without an owner is dropped | shared_runtime.go:19-28; shared_rewrite.go:128-148 |
+//! | SR6 | the handle's backend for the listeners is the published plane's (`sharedBackendInstance`); none once the slot is empty | shared_rewrite.go:228-234 |
 //!
 //! Decisions (推断):
 //! - SR3: Go keeps the owner in `i.sharedRewrite` and closes it first in `closeResources` (after the
@@ -88,6 +89,11 @@ impl SharedKernelRuntime for SharedPlaneHandle {
     }
     fn has_backend(&self) -> bool {
         self.with(|p| p.has_backend()).unwrap_or(false)
+    }
+    /// SR6: shared_rewrite.go:228-234 `sharedBackendInstance`: the published plane's backend, none
+    /// without a plane.
+    fn flow_backend(&self) -> Option<Arc<dyn core_ebpf_tc::shared_backend_ops::SharedFlowBackend>> {
+        self.with(|p| p.flow_backend()).flatten()
     }
 }
 

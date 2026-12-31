@@ -1,0 +1,188 @@
+//! SC1–SC8 of [`super`] (sing-box reF1nd @e04d310 `protocol/ebpf/shared_rewrite_connection.go`,
+//! `shared_rewrite.go`, `routing_helpers.go`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use core_ebpf_config::prefix::Prefix;
+use core_ebpf_tc::shared_network::OriginalKey;
+use core_ebpf_tc::TcError;
+
+use super::*;
+
+/// A backend answering one lookup with `answer`, recording the lookups and the releases.
+struct Backend {
+    answer: Mutex<Option<Result<(SocketAddr, Vec<u8>, FlowHandle), TcError>>>,
+    lookups: Mutex<Vec<(u8, SocketAddr, SocketAddr)>>,
+    released: Mutex<Vec<FlowHandle>>,
+}
+
+impl Backend {
+    fn new(answer: Result<(SocketAddr, Vec<u8>, FlowHandle), TcError>) -> Arc<Self> {
+        Arc::new(Self { answer: Mutex::new(Some(answer)), lookups: Mutex::default(), released: Mutex::default() })
+    }
+}
+
+impl SharedFlowBackend for Backend {
+    fn lookup_flow(
+        &self,
+        protocol: u8,
+        client: SocketAddr,
+        token_destination: SocketAddr,
+    ) -> Result<(SocketAddr, Vec<u8>, FlowHandle), TcError> {
+        self.lookups.lock().unwrap().push((protocol, client, token_destination));
+        self.answer.lock().unwrap().take().expect("one lookup")
+    }
+    fn release_flow(&self, flow: &FlowHandle) {
+        self.released.lock().unwrap().push(*flow);
+    }
+}
+
+fn redirect() -> RedirectPrefixes {
+    RedirectPrefixes { v4: Prefix::must("127.128.0.0/9"), v6: Some(Prefix::must("fd7f:5a4e:3d2c:1b0a::/64")) }
+}
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+fn flow() -> FlowHandle {
+    FlowHandle {
+        original_key: OriginalKey { ifindex: 7, family: 2, protocol: 6, client_port: 5555, ..Default::default() },
+        token_addr: [0; 16],
+        listener_port: 40000,
+        generation: 3,
+    }
+}
+
+fn enoent() -> TcError {
+    TcError::kernel("lookup shared-network flow: no such file or directory").with_errno(Some(libc::ENOENT))
+}
+
+const CLIENT: &str = "192.168.43.2:5555";
+const TOKEN: &str = "127.128.0.9:40000";
+
+/// SC1 — shared_rewrite_connection.go:24-28
+#[test]
+fn sc1_no_backend_closes_silently() {
+    let d = shared_tcp_decision(None, addr(CLIENT), addr(TOKEN), || panic!("not read"), &redirect());
+    assert_eq!(d, SharedTcpDecision::Close(None));
+}
+
+/// SC2 — shared_rewrite_connection.go:29-31, 46
+#[test]
+fn sc2_lookup_is_tcp_from_the_client_to_the_token() {
+    let b = Backend::new(Ok((addr("1.1.1.1:443"), vec![2, 0, 0, 0, 0, 1], flow())));
+    let d = shared_tcp_decision(Some(&*b), addr(CLIENT), addr(TOKEN), || 40000, &redirect());
+    assert_eq!(
+        d,
+        SharedTcpDecision::Route { original: addr("1.1.1.1:443"), source_mac: vec![2, 0, 0, 0, 0, 1], flow: flow() }
+    );
+    assert_eq!(*b.lookups.lock().unwrap(), [(6, addr(CLIENT), addr(TOKEN))]);
+    assert!(b.released.lock().unwrap().is_empty(), "a routed flow is released by the close only");
+}
+
+/// SC3 — shared_rewrite_connection.go:32-36, 54-68
+#[test]
+fn sc3_missing_state_is_logged_only_on_the_selected_redirect_listener() {
+    let r = redirect();
+    let d = shared_tcp_decision(Some(&*Backend::new(Err(enoent()))), addr(CLIENT), addr(TOKEN), || 40000, &r);
+    assert_eq!(
+        d,
+        SharedTcpDecision::Close(Some(
+            "missing shared-network TCP redirect state: client=192.168.43.2:5555 listener=127.128.0.9:40000".into()
+        ))
+    );
+    // another port: closed silently
+    let d = shared_tcp_decision(Some(&*Backend::new(Err(enoent()))), addr(CLIENT), addr(TOKEN), || 40001, &r);
+    assert_eq!(d, SharedTcpDecision::Close(None));
+    // an address outside the redirect prefixes: closed silently
+    let d =
+        shared_tcp_decision(Some(&*Backend::new(Err(enoent()))), addr(CLIENT), addr("10.0.0.1:40000"), || 40000, &r);
+    assert_eq!(d, SharedTcpDecision::Close(None));
+    // IPv6 token in the IPv6 prefix
+    assert_eq!(
+        missing_shared_tcp_redirect(addr("[fe80::2]:5555"), addr("[fd7f:5a4e:3d2c:1b0a::9]:40000"), 40000, &r),
+        Some(
+            "missing shared-network TCP redirect state: client=[fe80::2]:5555 listener=[fd7f:5a4e:3d2c:1b0a::9]:40000"
+                .into()
+        )
+    );
+}
+
+/// SC4 — shared_rewrite_connection.go:37-45
+#[test]
+fn sc4_another_lookup_error_is_logged() {
+    let b = Backend::new(Err(TcError::kernel("bad file descriptor").with_errno(Some(libc::EBADF))));
+    let d = shared_tcp_decision(Some(&*b), addr(CLIENT), addr(TOKEN), || panic!("not read"), &redirect());
+    assert_eq!(
+        d,
+        SharedTcpDecision::Close(Some("lookup shared-network TCP original destination: bad file descriptor".into()))
+    );
+}
+
+/// SC5 — shared_rewrite_connection.go:33, 38-42; warning_limiter.go:115-124: a repeat within the
+/// limiter's window is held back
+#[test]
+fn sc5_lines_go_through_the_tcp_limiter() {
+    let limiter = WarningLimiter::default();
+    let logged = Mutex::new(Vec::new());
+    let line = "lookup shared-network TCP original destination: boom";
+    limiter.error_context(line, |l| logged.lock().unwrap().push(l));
+    limiter.error_context(line, |l| logged.lock().unwrap().push(l));
+    assert_eq!(*logged.lock().unwrap(), [line.to_owned()]);
+}
+
+/// SC6 — shared_rewrite_connection.go:46; routing_helpers.go:12-18
+#[test]
+fn sc6_flow_meta() {
+    let inbound = crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf");
+    let meta = shared_flow_meta(&inbound, addr(CLIENT), addr(TOKEN), addr("1.1.1.1:443"));
+    assert!(matches!(meta.network, Network::Tcp));
+    assert_eq!(&*meta.inbound.name, "kite-ebpf");
+    assert_eq!(meta.inbound.addr, Some(addr(TOKEN)));
+    assert_eq!(meta.src, addr(CLIENT));
+    assert_eq!(meta.dst, Address::from(addr("1.1.1.1:443")));
+}
+
+/// SC7 — shared_rewrite_connection.go:48-50, 159-170
+#[test]
+fn sc7_the_close_releases_through_the_current_backend() {
+    let b = Backend::new(Err(enoent()));
+    let held: Arc<dyn SharedFlowBackend> = b.clone();
+    let current: Arc<Mutex<Option<Arc<dyn SharedFlowBackend>>>> = Arc::new(Mutex::new(Some(held)));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (c, r) = (current.clone(), reads.clone());
+    let source: FlowBackendSource = Arc::new(move || {
+        r.fetch_add(1, Ordering::SeqCst);
+        c.lock().unwrap().clone()
+    });
+    let guard = SharedFlowRelease { source: source.clone(), flow: flow() };
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "read at the close, not before");
+    drop(guard);
+    assert_eq!(*b.released.lock().unwrap(), [flow()]);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    // no backend at the close: nothing released
+    *current.lock().unwrap() = None;
+    drop(SharedFlowRelease { source, flow: flow() });
+    assert_eq!(b.released.lock().unwrap().len(), 1);
+}
+
+/// SC8 — shared_rewrite.go:228-234: the source reads the published plane; none without one
+#[test]
+fn sc8_the_source_reads_the_published_plane() {
+    let interfaces: SharedInterfaces = Arc::new(Mutex::new(crate::interfaces::Interfaces {
+        state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, vec!["wlan0".into()], false, true),
+        tc: None,
+        shared: None,
+        maintenance: None,
+        tc_backend: Default::default(),
+        shared_reconcile_failures: Default::default(),
+        udp_resets: Default::default(),
+        cgroup: None,
+        cgroup_recovery: Default::default(),
+        fakeip_icmp_route: Default::default(),
+    }));
+    let source = plane_flow_backend_source(interfaces.clone());
+    assert!(source().is_none());
+}
