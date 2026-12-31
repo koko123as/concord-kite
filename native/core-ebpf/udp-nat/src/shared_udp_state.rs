@@ -137,7 +137,7 @@ impl<F: Clone> SharedUdpClientState<F> {
         self.access.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, SharedStateInner<F>> {
+    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, SharedStateInner<F>> {
         self.access.write().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -164,11 +164,13 @@ impl<F: Clone> SharedUdpClientState<F> {
         if s.reply_alias_count >= SHARED_UDP_REPLY_ALIAS_LIMIT {
             return None;
         }
-        s.bindings
+        let found = s
+            .bindings
             .iter()
             .map(|(_, b)| b)
             .find(|b| b.address.is_ipv4() == destination.ip().is_ipv4() && (!shared || b.shared_flow.is_some()))
-            .cloned()
+            .cloned();
+        found
     }
 
     /// SU10: :458-462 `sourceMACAddress`.
