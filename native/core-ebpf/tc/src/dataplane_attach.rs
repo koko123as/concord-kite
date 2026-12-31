@@ -194,24 +194,25 @@ pub fn open_tc_attachments<F, L: InterfaceLock>(attachments: &mut Vec<OwnedAttac
     attachments.retain(|a| !a.is_closed());
 }
 
-/// T1-T3: `attachTCInterfaces`. `find` is `linkByName`: `Ok(false)` for a link that is not
+/// T1-T3: `attachTCInterfaces`. `find` is `linkByName`: `Ok(None)` for a link that is not
 /// there (`tcLinkNotFound`, tc_netlink.go:301-307), as `InterfaceEnv::link_exists`;
-/// `lock_and_attach` is `lockAndAttachInterface`.
-pub fn attach_tc_interfaces<O: TcLinkOps + ?Sized, L: InterfaceLock>(
+/// `lock_and_attach` is `lockAndAttachInterface` and is handed the link `find` returned, as Go
+/// hands `link` (tc_dataplane.go:311-319), so the attach never looks the name up a second time.
+pub fn attach_tc_interfaces<O: TcLinkOps + ?Sized, L: InterfaceLock, K>(
     ops: &mut O,
     local: &str,
     shared: &[String],
-    mut find: impl FnMut(&str) -> Result<bool, TcError>,
-    mut lock_and_attach: impl FnMut(&mut O, &str, InterfaceRole) -> Attached<O::Filter, L>,
+    mut find: impl FnMut(&str) -> Result<Option<K>, TcError>,
+    mut lock_and_attach: impl FnMut(&mut O, &str, K, InterfaceRole) -> Attached<O::Filter, L>,
 ) -> (Vec<OwnedAttachment<O::Filter, L>>, Result<(), TcError>) {
     let mut attachments = Vec::new();
     for (name, role) in attachment_roles(local, shared) {
         let failed = match find(&name) {
-            Ok(false) if role.shared && !role.local => continue,
-            Ok(false) => TcError::kernel(LINK_NOT_FOUND).cause(format!("find TC eBPF interface {name}")),
+            Ok(None) if role.shared && !role.local => continue,
+            Ok(None) => TcError::kernel(LINK_NOT_FOUND).cause(format!("find TC eBPF interface {name}")),
             Err(e) => e.cause(format!("find TC eBPF interface {name}")),
-            Ok(true) => {
-                let (attachment, result) = lock_and_attach(ops, &name, role);
+            Ok(Some(link)) => {
+                let (attachment, result) = lock_and_attach(ops, &name, link, role);
                 if let Some(a) = attachment {
                     attachments.push(a);
                 }
