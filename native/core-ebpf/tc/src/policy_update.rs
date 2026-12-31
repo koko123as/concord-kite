@@ -228,7 +228,7 @@ impl<'a> Transaction<'a> {
         if let Err(err) = step.apply(maps, true) {
             return Err(match self.rollback_all(maps) {
                 None => err,
-                Some(undo) => PolicyUpdateError { message: format!("{}\n{undo}", err.message), rollback_failed: true },
+                Some(undo) => PolicyUpdateError::new(err.message, Some(undo)),
             });
         }
         self.applied.push(step);
@@ -557,7 +557,7 @@ mod tests {
         ) -> Result<(), PolicyUpdateError> {
             self.log.push(format!("ports {map:?}"));
             if self.fail_ports {
-                return Err(PolicyUpdateError { message: "EPERM".into(), rollback_failed: false });
+                return Err(PolicyUpdateError::single("EPERM"));
             }
             let slot = self.ports.entry(format!("{map:?}")).or_default();
             assert_eq!(slot.as_slice(), current);

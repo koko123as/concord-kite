@@ -93,7 +93,10 @@ fn ha2_first_add_failure_has_no_rollback_mark() {
     let mut h = seeded(&[]);
     h.fail("update", false, &A, libc::EPERM);
     let e = replace_host_address_map(&mut h, false, &[], &[A, B]).unwrap_err();
-    assert_eq!(e, HostPolicyError { message: "update: operation not permitted".into(), rollback_failed: false });
+    assert_eq!(
+        e,
+        HostPolicyError { message: "update: operation not permitted".into(), rollback_failed: false, parts: vec![] }
+    );
 }
 
 /// HA2: policy_runtime.go:389-396, map.go:455-460
@@ -130,7 +133,10 @@ fn ha3_delete_failure_rollback_ok() {
     let mut h = seeded(&[A, B]);
     h.fail("delete", false, &B, libc::EPERM);
     let e = replace_host_address_map(&mut h, false, &[A, B], &[C]).unwrap_err();
-    assert_eq!(e, HostPolicyError { message: "delete: operation not permitted".into(), rollback_failed: false });
+    assert_eq!(
+        e,
+        HostPolicyError { message: "delete: operation not permitted".into(), rollback_failed: false, parts: vec![] }
+    );
     assert_eq!(h.v4(), vec![A.to_vec(), B.to_vec()]);
 }
 
@@ -165,7 +171,8 @@ fn ha4_policy_ipv4_then_ipv6_with_ipv4_rollback() {
         e,
         HostPolicyError {
             message: "update TC eBPF IPv6 host addresses: update: operation not permitted".into(),
-            rollback_failed: false
+            rollback_failed: false,
+            parts: vec![]
         }
     );
     assert_eq!(h.v4(), vec![A.to_vec()]);
@@ -337,10 +344,53 @@ fn ha7_failed_publish_restores_the_maps() {
     w.set_fail(true);
     h.fail("update", false, &B, libc::EIO);
     let e = b.update_host_addresses(&[ip("10.0.0.3")]).unwrap_err();
-    assert!(
-        e.message.contains("update TC eBPF control: input/output error\nupdate TC eBPF IPv4 host addresses"),
-        "{}",
-        e.message
+    // HA7-1: tc.go:1257-1260 policyUpdateError(err, restoreErr) is expanded by invalidateLocked's
+    // E.Errors (tc.go:675-683; sing common/exceptions/multi.go:23-49, map.go:451-453): ` | ` members
+    assert_eq!(
+        e.message,
+        "(update TC eBPF control: input/output error | update TC eBPF IPv4 host addresses: update: input/output \
+         error | disable unusable TC backend: update TC eBPF control: input/output error | TC backend \
+         requires rebuild after failed host address policy rollback)"
+    );
+    assert!(b.requires_rebuild());
+}
+
+/// HA7-1 — tc.go:1224-1225 + 675-683, policy_runtime.go:359, map.go:451-453, sing
+/// common/exceptions/multi.go:23-49: an IPv6 failure whose IPv4 rollback fails is a top-level
+/// `policyRollbackError`; `E.Errors` makes the update and the rollback separate ` | ` members.
+#[test]
+fn ha7_1_rollback_failure_members_are_separate_items() {
+    let (h, w) = (FakeHost::default(), Writer::default());
+    let b = backend(&h, &w);
+    b.update_host_addresses(&[ip("10.0.0.1")]).unwrap();
+    h.fail("update", true, &X, libc::EPERM);
+    h.fail("update", false, &A, libc::EIO);
+    let e = b.update_host_addresses(&[ip("10.0.0.2"), ip("2001:db8::1")]).unwrap_err();
+    assert_eq!(
+        e.message,
+        "(update TC eBPF IPv6 host addresses: update: operation not permitted \
+         | rollback TC eBPF IPv4 host addresses: update: input/output error \
+         | TC backend requires rebuild after failed host address policy rollback)"
+    );
+    assert!(!e.message.contains('\n'));
+}
+
+/// HA7-1 — policy_runtime.go:351 + sing common/exceptions/cause.go:3-14, multi.go:39-47: a
+/// rollback failure inside the IPv4 map step is wrapped by `E.Cause`, whose `Unwrap` returns one
+/// error, so `E.Errors` keeps it as one member (line break inside it).
+#[test]
+fn ha7_1_cause_wrapped_rollback_failure_stays_one_member() {
+    let (h, w) = (FakeHost::default(), Writer::default());
+    let b = backend(&h, &w);
+    b.update_host_addresses(&[ip("10.0.0.1")]).unwrap();
+    // 10.0.0.2 goes in, 10.0.0.3 fails, deleting 10.0.0.2 back fails
+    h.fail("update", false, &[10, 0, 0, 3], libc::EPERM);
+    h.fail("delete", false, &B, libc::EIO);
+    let e = b.update_host_addresses(&[ip("10.0.0.2"), ip("10.0.0.3")]).unwrap_err();
+    assert_eq!(
+        e.message,
+        "(update TC eBPF IPv4 host addresses: update: operation not permitted\nrollback added host addresses: \
+         delete: input/output error | TC backend requires rebuild after failed host address policy rollback)"
     );
     assert!(b.requires_rebuild());
 }

@@ -32,19 +32,13 @@
 //! recorded host lists, and the content of both maps. Not covered: the 4096-entry capacity error
 //! (HA5, unit-tested) and a closed backend.
 //!
-//! Known difference HA7-1 (found by this test, kept visible with `CK_HA7_STRICT=1`): when the
-//! backend is invalidated with a `policyRollbackError` cause (HA4/HA5 tc.go:1224 and HA7
-//! tc.go:1256-1259), `invalidateLocked`'s `E.Errors(cause, disableErr, rebuildRequired)`
-//! (tc.go:675-683) expands every error with `Unwrap() []error` (sing c2d2d0790875
-//! common/exceptions/multi.go:23-49, `policyRollbackError.Unwrap`, map.go:451-453), so the update
-//! and rollback / restore errors become separate ` | ` items of the multi-error, e.g.
-//! `(update TC eBPF IPv6 host addresses: … | rollback TC eBPF IPv4 host addresses: … | TC backend
-//! requires rebuild …)`. The port passes that cause as one error whose text is joined with a
-//! line break (backend.rs `update_host_addresses`, host_policy.rs `with_rollback`), so its
-//! multi-error has a `\n` where Go has ` | `. Everything else (kind of outcome, flags, enabled,
-//! kernel control, record, maps, operation count) agrees; by default the comparison treats the two
-//! separators as equal. sing's `E.Errors` also drops repeated texts (`UniqBy(error.Error)`); with
-//! the cause kept as one error the port cannot do that either (not reached here).
+//! HA7-1 (found by this test, fixed on fix/r17-ha7-1): when the backend is invalidated with a
+//! `policyRollbackError` cause (HA4/HA5 tc.go:1224 and HA7 tc.go:1256-1259), `invalidateLocked`'s
+//! `E.Errors(cause, disableErr, rebuildRequired)` (tc.go:675-683) expands every error with
+//! `Unwrap() []error` (sing c2d2d0790875 common/exceptions/multi.go:23-49,
+//! `policyRollbackError.Unwrap`, map.go:451-453), so the update and rollback / restore errors are
+//! separate ` | ` members. The port keeps those members (`TcError::rollback`), so the texts are
+//! compared exactly; `CK_HA7_STRICT` is no longer needed (accepted and ignored).
 //!
 //! Without `CK_GOREF_BIN` the tests skip; `CK_GOREF_REQUIRED=1` makes a missing driver fail.
 //! `CK_HA7_CASES` sets the number of cases (default 256).
@@ -270,14 +264,9 @@ fn case() -> impl Strategy<Value = Case> {
     })
 }
 
-/// Known difference HA7-1 (see the module header): unless `CK_HA7_STRICT=1`, a line break and
-/// sing's ` | ` separator compare equal.
+/// HA7-1 is fixed (see the module header): the texts are compared as they are.
 fn message(m: &str) -> String {
-    if std::env::var("CK_HA7_STRICT").as_deref() == Ok("1") {
-        m.to_string()
-    } else {
-        m.replace('\n', " | ")
-    }
+    m.to_string()
 }
 
 fn hex(key: &[u8]) -> String {
