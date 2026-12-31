@@ -560,3 +560,14 @@ k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。
 |---|---|---|
 | 生产路径给 `AyaTcLoader.later_loads`（private_lookup 对象字节、bpffs 根） | `later_loads: None` 时三种后续加载仍返回 NL4 / LP2 的过渡错误（`k1_without_later_loads_keeps_the_interim_errors`）；生产尚无 `AyaTcLoader` 构造点 | B2d 接线（StartTcDataPlane / loadTCResources，b1b-a）构造 `AyaLaterLoads::new(Some(private_lookup 对象))` |
 | netkit 程序的 expected attach type（`AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`，tc.go:1343-1348） | aya 0.16 `SchedClassifier::load` 不带；推断内核对 SCHED_CLS 不校验（aya_later V1） | 由 B6 delivery hooks 的特权 netkit attach 用例在支持 netkit 的内核上核实 |
+
+## core-ebpf：B2d 替换 pin 目录需要 bpffs（移植限制，wip/feat/b1b-b2d，review §113②）
+
+`tc/src/pin_dir.rs` P2：aya 0.16 没有按 fd 的 map 替换，`core_ebpf_loader::load` 只能先把替换 map pin 再经 `map_pin_path`
+复用，所以 `ReplacementPinDir` 要求 bpffs 根（`/sys/fs/bpf`，Android 恒挂载）是 bpffs（statfs `BPF_FS_MAGIC`）；
+根不存在或不是 bpffs 时报 `replacement eBPF map pins need bpffs at <root>: <e>`，不自行 mount。Go 无此依赖：sing-ebpf 57b271b
+`internal/core/loader.go:423-447` 以 fd 作 `CollectionOptions.MapReplacements`，从不 pin TC 对象。这是移植限制，不是退役用例。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |
