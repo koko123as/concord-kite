@@ -335,9 +335,25 @@ pub fn have_program_type(program: BpfProgramType) -> Result<(), ProbeError> {
 }
 
 pub fn have_program_helper(program: BpfProgramType, helper: BpfHelper) -> Result<(), ProbeError> {
-    let (t, attach) = program_type_attr(program);
-    let insns = [Insn::call(helper_id(helper)), Insn::MOV_R0_0, Insn::EXIT];
-    classify_helper_load(program, helper, prog_load(t, attach, &insns, true).map(drop))
+    helper_probe(have_program_type(program), program, helper, || {
+        let (t, attach) = program_type_attr(program);
+        let insns = [Insn::call(helper_id(helper)), Insn::MOV_R0_0, Insn::EXIT];
+        prog_load(t, attach, &insns, true).map(drop)
+    })
+}
+
+/// N-P3: cilium features/prog.go:240-247 haveProgramHelper probes the program type first and
+/// returns its result unchanged when it is not available (an unknown type is the type's
+/// UnsupportedFeatureError, an inconclusive one its "detect support for <Type>: ..."), before
+/// loading the helper probe.
+pub fn helper_probe(
+    program_type: Result<(), ProbeError>,
+    program: BpfProgramType,
+    helper: BpfHelper,
+    load: impl FnOnce() -> Result<(), (i32, String)>,
+) -> Result<(), ProbeError> {
+    program_type?;
+    classify_helper_load(program, helper, load())
 }
 
 /// kernel_compat.go::probeLPMTrieUpdate — a real one-entry LPM trie update.
@@ -439,6 +455,27 @@ mod tests {
         assert_eq!(map_update_error_text(libc::EEXIST), "update: key already exists");
         assert_eq!(map_update_error_text(libc::E2BIG), "update: key too big for map: argument list too long");
         assert_eq!(map_update_error_text(libc::ENOMEM), "update: cannot allocate memory");
+    }
+
+    // N-P3: features/prog.go:245-247 — the program type's result comes first.
+    #[test]
+    fn helper_probe_checks_the_program_type_first() {
+        let (p, h) = (BpfProgramType::SkLookup, BpfHelper::SkAssign);
+        let unknown = classify_prog_type_load(p, Err(libc::EINVAL));
+        let mut loaded = false;
+        let e = helper_probe(unknown, p, h, || {
+            loaded = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!loaded);
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ProbeErrorKind::NotSupported, "program type SkLookup: not supported")
+        );
+        let e = helper_probe(classify_prog_type_load(p, Err(libc::EPERM)), p, h, || Ok(())).unwrap_err();
+        assert_eq!(e.message, "detect support for SkLookup: load program: operation not permitted");
+        assert!(helper_probe(Ok(()), p, h, || Err((libc::EACCES, String::new()))).is_ok());
     }
 
     #[test]
