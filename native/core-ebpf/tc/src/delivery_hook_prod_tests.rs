@@ -1,6 +1,8 @@
 //! HP1-HP7 of [`super`]. Kernel steps are `#[ignore]`d privileged tests, each in its own
 //! throwaway network namespace: `KITE_EBPF_PRIV=1 cargo test -p core-ebpf-tc delivery_hook_prod
-//! -- --ignored --test-threads=1` (root).
+//! -- --ignored --test-threads=1` (root). A step the kernel lacks (netkit, clsact / cls_bpf) is
+//! skipped unless `KITE_TC_REQUIRE_FEATURES=1`, which a run on a full kernel sets so HP2/HP4-HP7
+//! must really run.
 
 use super::*;
 use crate::delivery::{DeliveryKernel, PairKind, PairRequest, TC_RETURN_FILTER_HANDLE};
@@ -105,14 +107,34 @@ fn load_test_program(program_type: u32, attach: u32, ret: i32) -> OwnedFd {
 /// Whether this kernel has what the test needs (the sandbox kernel has no clsact, cls_bpf or
 /// netkit: `CONFIG_NET_SCH_INGRESS`, `CONFIG_NET_CLS_BPF`, `CONFIG_NETKIT` unset); a missing
 /// feature is reported and the test returns, as `privileged()` does without root.
+/// A kernel step this kernel cannot run (EOPNOTSUPP; ENOENT only for an unknown qdisc kind, see
+/// [`clsact`]) prints `skipped` and returns false, unless `KITE_TC_REQUIRE_FEATURES=1`: then the
+/// test fails, so a run on a kernel with sch_ingress / cls_bpf / netkit must exercise the step.
 fn kernel_has(feature: &str, r: Result<(), (Option<i32>, String)>) -> bool {
+    kernel_has_with(feature, r, std::env::var("KITE_TC_REQUIRE_FEATURES").as_deref() == Ok("1"))
+}
+
+fn kernel_has_with(feature: &str, r: Result<(), (Option<i32>, String)>, require: bool) -> bool {
     match r {
         Ok(()) => true,
-        Err((Some(libc::EOPNOTSUPP | libc::ENOENT), m)) => {
+        Err((Some(libc::EOPNOTSUPP), m)) if !require => {
             eprintln!("skipped: kernel without {feature} ({m})");
             false
         }
+        Err((Some(libc::EOPNOTSUPP), m)) => panic!("KITE_TC_REQUIRE_FEATURES=1: kernel without {feature} ({m})"),
         Err((_, m)) => panic!("{feature}: {m}"),
+    }
+}
+
+/// The skip rule of [`kernel_has`]: only EOPNOTSUPP skips (clsact maps its ENOENT onto it), and
+/// KITE_TC_REQUIRE_FEATURES=1 turns the skip into a failure (review §90 ①②).
+#[test]
+fn kernel_has_skips_only_unsupported() {
+    assert!(kernel_has_with("x", Ok(()), true));
+    assert!(!kernel_has_with("x", Err((Some(libc::EOPNOTSUPP), "m".into())), false));
+    for (errno, require) in [(Some(libc::EOPNOTSUPP), true), (Some(libc::ENOENT), false), (None, false)] {
+        let r = std::panic::catch_unwind(|| kernel_has_with("x", Err((errno, "m".into())), require));
+        assert!(r.is_err(), "{errno:?} require={require}");
     }
 }
 
@@ -134,7 +156,8 @@ fn add_pair(k: &mut ProdDeliveryKernel<'_>, kind: PairKind, tag: &str) -> Option
 fn clsact(k: &mut ProdDeliveryKernel<'_>, index: i32) -> bool {
     // ensureTCClsact's netlink error keeps only the text; an unknown qdisc kind is ENOENT
     let r = k.ensure_clsact(index).map_err(|e| {
-        let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::ENOENT);
+        // only here does ENOENT mean "not supported" (review §90 ②)
+        let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::EOPNOTSUPP);
         (errno, e.message)
     });
     kernel_has("clsact", r)
