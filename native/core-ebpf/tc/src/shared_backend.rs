@@ -253,6 +253,12 @@ impl SharedBackendState {
         self.publish(w)
     }
 
+    /// `b.control.Flags = oldFlags` (shared_network_policy_runtime.go:142, 218): the flags put back
+    /// in memory after a failed publish, unpublished.
+    pub fn restore_flags(&mut self, flags: u32) {
+        self.control.flags = flags;
+    }
+
     /// Prepare's last control step (shared_network_backend.go:228-235): record the initial
     /// bypass counts and publish the policy flags.
     pub fn initialize_policy(

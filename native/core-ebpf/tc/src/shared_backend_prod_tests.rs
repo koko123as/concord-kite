@@ -23,6 +23,7 @@ struct Trie {
     name: &'static str,
     log: Log,
     set: BTreeSet<String>,
+    fail_delete: bool,
 }
 
 impl PrefixSetMap for Trie {
@@ -36,12 +37,16 @@ impl PrefixSetMap for Trie {
     }
     fn delete(&mut self, prefix: &Prefix) -> Result<(), PrefixMapError> {
         self.log.borrow_mut().push(format!("{} -{prefix}", self.name));
+        if self.fail_delete {
+            return Err(PrefixMapError::Other("delete failed".into()));
+        }
+        self.set.remove(&prefix.to_string());
         Ok(())
     }
 }
 
 fn trie(name: &'static str, log: &Log) -> Trie {
-    Trie { name, log: log.clone(), set: BTreeSet::new() }
+    Trie { name, log: log.clone(), set: BTreeSet::new(), fail_delete: false }
 }
 
 struct Targets {
@@ -91,6 +96,8 @@ struct Fake {
     include: [Trie; 2],
     exclude: [Trie; 2],
     targets: Targets,
+    bypass: [Trie; 2],
+    host: [Trie; 2],
     fail_mac: Option<bool>,
     dropped: Rc<Cell<bool>>,
 }
@@ -118,6 +125,10 @@ impl SharedLoadedRuntime for Fake {
     }
     fn policy_targets(&mut self) -> &mut dyn PolicyPopulateMaps {
         &mut self.targets
+    }
+    fn policy_tries(&mut self, host: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap) {
+        let [a, b] = if host { &mut self.host } else { &mut self.bypass };
+        (a, b)
     }
     fn program_fd(&self, ingress: bool) -> i32 {
         if ingress {
@@ -173,6 +184,8 @@ fn harness() -> (Harness, Loader) {
         include: [trie("is4", &log), trie("is6", &log)],
         exclude: [trie("es4", &log), trie("es6", &log)],
         targets,
+        bypass: [trie("b4", &log), trie("b6", &log)],
+        host: [trie("h4", &log), trie("h6", &log)],
         fail_mac: None,
         dropped: dropped.clone(),
     };
@@ -656,4 +669,139 @@ fn bl_plans_fit_the_built_in_object() {
     let i = SharedMapInputs::new(SharedMapCapacity { proxy: 32768, bypass: 16384 }, &full_policy());
     core_ebpf_loader::rewrite::rewrite(object, &shared_maps_plan(&i)).expect("maps plan");
     core_ebpf_loader::rewrite::rewrite(object, &shared_programs_plan(&i)).expect("programs plan");
+}
+
+fn prepared() -> (Harness, SharedRewriteBackend<Fake>) {
+    let (h, mut loader) = harness();
+    let b = prepare_shared_packet_rewrite(&config(), &mut loader, &no_lpm, || None, no_explain).unwrap();
+    h.log.borrow_mut().clear();
+    (h, b)
+}
+
+fn pass(list: &[&str]) -> Vec<core_ebpf_config::policy::CidrDecision> {
+    list.iter()
+        .map(|s| core_ebpf_config::policy::CidrDecision {
+            prefix: p(s),
+            action: core_ebpf_config::policy::Decision::PASS,
+            echo_reply: false,
+        })
+        .collect()
+}
+
+/// BL13: shared_network_policy_runtime.go:91-128, 160-168.
+#[test]
+fn bl13_update_destination_decisions() {
+    let (h, mut b) = prepared();
+    assert!(b.update_destination_decisions(&pass(&["10.0.0.0/8", "fd00::/8"]), &no_lpm).unwrap());
+    assert_eq!(lines(&h), ["b6 +fd00::/8", "b4 +10.0.0.0/8", "control enabled=0"]);
+    let flags = h.writes.borrow().last().unwrap().flags;
+    assert_ne!(flags & flag::BYPASS_IPV4, 0);
+    assert_ne!(flags & flag::BYPASS_IPV6, 0);
+    assert_ne!(flags & flag::BYPASS_FLOW_CACHE, 0);
+    assert_eq!(b.bypass_cidr_count(), (1, 1));
+    // the same policy again: nothing moves, the flags are still published
+    h.log.borrow_mut().clear();
+    assert!(!b.update_destination_decisions(&pass(&["10.0.0.0/8", "fd00::/8"]), &no_lpm).unwrap());
+    assert_eq!(lines(&h), ["control enabled=0"]);
+    // removing IPv4 only: the cache flag stays (SP3)
+    h.log.borrow_mut().clear();
+    assert!(b.update_destination_decisions(&pass(&["fd00::/8"]), &no_lpm).unwrap());
+    assert_eq!(lines(&h), ["b4 -10.0.0.0/8", "control enabled=0"]);
+    let flags = h.writes.borrow().last().unwrap().flags;
+    assert_eq!(flags & flag::BYPASS_IPV4, 0);
+    assert_ne!(flags & flag::BYPASS_FLOW_CACHE, 0);
+    assert_eq!(b.bypass_cidr_count(), (0, 1));
+}
+
+/// BL13: the gate, the capacity and the usable check come before any write.
+#[test]
+fn bl13_checks_before_writes() {
+    let (h, mut b) = prepared();
+    let refuse = |s: &str, _: usize| -> Result<(), String> { Err(format!("{s} refused")) };
+    let e = b.update_destination_decisions(&pass(&["10.0.0.0/8"]), &refuse).unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (TcErrorKind::LpmRefused, "shared-network bypass CIDR refused"));
+    let many: Vec<String> = (0..=65536u32).map(|i| format!("fd00:{:x}:{:x}::/64", i >> 16, i & 0xffff)).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let e = b.update_destination_decisions(&pass(&many), &no_lpm).unwrap_err();
+    assert_eq!(e.message, "shared-network bypass CIDR policy exceeds eBPF map capacity");
+    assert!(lines(&h).is_empty());
+    h.log.borrow_mut().clear();
+    b.close().unwrap();
+    h.log.borrow_mut().clear();
+    let e = b.update_destination_decisions(&pass(&["10.0.0.0/8"]), &no_lpm).unwrap_err();
+    assert_eq!(e.kind, TcErrorKind::Closed);
+    assert!(lines(&h).is_empty());
+}
+
+/// BL14: shared_network_policy_runtime.go:129-158: a failed publish puts everything back.
+#[test]
+fn bl14_failed_publish_puts_back() {
+    let (h, mut b) = prepared();
+    let flags_before = b.state.control().flags;
+    b.runtime().unwrap().control.fail = true;
+    let e = b.update_destination_decisions(&pass(&["10.0.0.0/8"]), &no_lpm).unwrap_err();
+    assert_eq!(e.message, "cannot allocate memory");
+    assert_eq!(lines(&h), ["b4 +10.0.0.0/8", "control enabled=0", "b4 -10.0.0.0/8"]);
+    assert_eq!(b.state.control().flags, flags_before);
+    assert_eq!(b.bypass_cidr_count(), (0, 0));
+    assert!(b.bypass.ipv4.is_empty());
+    assert!(!b.requires_rebuild());
+}
+
+/// BL14: a failed put-back invalidates with both errors.
+#[test]
+fn bl14_failed_put_back_invalidates() {
+    let (_h, mut b) = prepared();
+    {
+        let rt = b.runtime().unwrap();
+        rt.control.fail = true;
+        rt.bypass[0].fail_delete = true;
+    }
+    let e = b.update_destination_decisions(&pass(&["10.0.0.0/8"]), &no_lpm).unwrap_err();
+    assert!(b.requires_rebuild());
+    assert_eq!(e.kind, TcErrorKind::RebuildRequired);
+    assert!(e.message.contains("cannot allocate memory"), "{}", e.message);
+    assert!(
+        e.message.contains("rollback bypass CIDR maps: update shared-network IPv4 bypass CIDR map: "),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("shared-network backend requires rebuild after failed bypass CIDR policy rollback"));
+    assert_eq!(b.bypass_cidr_count(), (0, 0), "the record stays at the old policy");
+}
+
+/// BL15: shared_network_policy_runtime.go:180-234.
+#[test]
+fn bl15_update_host_addresses() {
+    let (h, mut b) = prepared();
+    let a4: std::net::IpAddr = "192.168.1.1".parse().unwrap();
+    let a6: std::net::IpAddr = "fd00::1".parse().unwrap();
+    b.update_host_addresses(&[a4, a6]).unwrap();
+    assert_eq!(lines(&h), ["h6 +fd00::1/128", "h4 +192.168.1.1/32", "control enabled=0"]);
+    let flags = h.writes.borrow().last().unwrap().flags;
+    assert_ne!(flags & flag::HOST_IPV4, 0);
+    assert_ne!(flags & flag::HOST_IPV6, 0);
+    assert_eq!(flags & flag::BYPASS_FLOW_CACHE, 0, "host flags alone do not need the cache (SP4)");
+    assert_eq!(b.policy.host_ipv4, vec![p("192.168.1.1/32")]);
+    // a failed put-back names the host maps
+    {
+        let rt = b.runtime().unwrap();
+        rt.control.fail = true;
+        rt.host[0].fail_delete = true;
+    }
+    let a4b: std::net::IpAddr = "192.168.1.2".parse().unwrap();
+    // (the forward move only adds, so it is the put-back's delete that fails)
+    let e = b.update_host_addresses(&[a4, a4b, a6]).unwrap_err();
+    assert!(e.message.contains("shared-network backend requires rebuild after failed host address policy rollback"));
+    assert!(e.message.contains("rollback host address maps: "), "{}", e.message);
+}
+
+/// BL16: shared_network_policy_runtime.go:170-178 (also after Prepare's initial bypass).
+#[test]
+fn bl16_bypass_cidr_count() {
+    let (h, mut loader) = harness();
+    let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
+    let b = prepare_shared_packet_rewrite(&cfg, &mut loader, &no_lpm, || None, no_explain).unwrap();
+    assert_eq!(b.bypass_cidr_count(), (2, 0));
+    drop(h);
 }

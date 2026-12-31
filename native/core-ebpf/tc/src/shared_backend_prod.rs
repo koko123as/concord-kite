@@ -24,6 +24,10 @@
 //! | BL9 | any failure after the load closes the backend (one best-effort disable write) and returns the step's error as is | shared_network_backend.go:210-245 |
 //! | BL10 | the MAC batch: key = address + 2 zero bytes, value 1, flags 0; an empty list writes nothing; the error is caused `populate shared-network include / exclude source MAC policy` | shared_network_policy_runtime.go:59-89 |
 //! | BL11 | the policy targets: shared force 4/6, the shared port map and the shared bypass tries; no UID, local, source or MAC target | shared_network_backend.go:218-224 |
+//! | BL13 | UpdateDestinationDecisions: the decisions compiled, the LPM gate `shared-network bypass CIDR` then the per-family capacity, usable, then the bypass tries moved from the record (IPv6 first); a failed move whose rollback failed invalidates (`bypass CIDR policy`), otherwise is returned | shared_network_policy_runtime.go:91-128, 160-168 |
+//! | BL14 | after the tries moved: the record and counts take the new policy and the flags are published; a failed publish puts the record, counts and flags back and the tries back (`bypass CIDR` rollback names); a failed put-back invalidates with `(err | rollback bypass CIDR maps: <e>)` | shared_network_policy_runtime.go:129-158, 236-250 |
+//! | BL15 | UpdateHostAddresses: compiled host prefixes and their capacity, usable, the host maps moved (`host`), the record and flags as in BL14 with the `host address` names | shared_network_policy_runtime.go:180-234 |
+//! | BL16 | BypassCIDRCount is the recorded counts | shared_network_policy_runtime.go:170-178 |
 //! | BL12 | Close drops the programs and maps after the disable write; a second Close does nothing; the program descriptors are -1 once closed | shared_network_backend.go:425-449, 505-551 |
 //!
 //! Decisions and divergences (推断):
@@ -319,7 +323,31 @@ pub trait SharedLoadedRuntime {
     fn policy_targets(&mut self) -> &mut dyn PolicyPopulateMaps;
     /// `ingress_prog_fd` (`true`) / `egress_prog_fd`.
     fn program_fd(&self, ingress: bool) -> i32;
+    /// The bypass tries (`bypassIPv4Map` / `bypassIPv6Map`) or, for `host`, the host maps
+    /// (`shared_host_ipv4` / `shared_host_ipv6`), IPv4 then IPv6.
+    fn policy_tries(&mut self, host: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap);
 }
+
+/// The names one policy replacement uses (shared_network_policy_runtime.go:117-157, 196-233).
+struct PolicyNames {
+    operation: &'static str,
+    policy: &'static str,
+    rollback: &'static str,
+    rollback_cause: &'static str,
+}
+
+const BYPASS_NAMES: PolicyNames = PolicyNames {
+    operation: "bypass CIDR policy",
+    policy: "bypass CIDR",
+    rollback: "bypass CIDR",
+    rollback_cause: "rollback bypass CIDR maps",
+};
+const HOST_NAMES: PolicyNames = PolicyNames {
+    operation: "host address policy",
+    policy: "host",
+    rollback: "host address",
+    rollback_cause: "rollback host address maps",
+};
 
 /// The kernel side of `prepareSharedNetworkRuntime` (BL1–BL5).
 pub trait SharedRuntimeLoader {
@@ -452,6 +480,84 @@ impl<R: SharedLoadedRuntime> SharedRewriteBackend<R> {
         self.update_policy_flags()
     }
 
+    /// BL13/BL14 (host: BL15): move the bypass tries or the host maps from the record to `next`,
+    /// then publish the flags of the new record, putting everything back when that fails.
+    fn replace_policy(&mut self, host: bool, next: DualStackCidrPrefixes) -> Result<bool, TcError> {
+        self.state.require_usable()?;
+        let names = if host { &HOST_NAMES } else { &BYPASS_NAMES };
+        let Self { state, policy, bypass, runtime, .. } = self;
+        let runtime = runtime.as_mut().ok_or_else(TcError::closed)?;
+        let old = if host {
+            DualStackCidrPrefixes { ipv4: policy.host_ipv4.clone(), ipv6: policy.host_ipv6.clone() }
+        } else {
+            bypass.clone()
+        };
+        let changed = {
+            let (v4, v6) = runtime.policy_tries(host);
+            match replace_dual_stack_cidr_policy(v4, v6, &old, &next, "shared-network ", names.policy) {
+                Ok(changed) => changed,
+                Err(e) if e.rollback_failed => {
+                    return Err(state.invalidate(runtime.control(), names.operation, crate::policy::policy_error(e)))
+                }
+                Err(e) => return Err(crate::policy::policy_error(e)),
+            }
+        };
+        let old_policy = policy.clone();
+        let old_flags = state.control().flags;
+        if host {
+            policy.host_ipv4 = next.ipv4.clone();
+            policy.host_ipv6 = next.ipv6.clone();
+        } else {
+            *bypass = next.clone();
+            policy.bypass_ipv4_count = next.ipv4.len();
+            policy.bypass_ipv6_count = next.ipv6.len();
+        }
+        if let Err(err) = state.update_policy_flags(runtime.control(), policy) {
+            *policy = old_policy;
+            if !host {
+                *bypass = old.clone();
+            }
+            state.restore_flags(old_flags);
+            let (v4, v6) = runtime.policy_tries(host);
+            if let Err(rb) = replace_dual_stack_cidr_policy(v4, v6, &next, &old, "shared-network ", names.rollback) {
+                let rb = crate::policy::policy_error(rb).cause(names.rollback_cause);
+                let cause = join([Some(err), Some(rb)]).expect("present");
+                return Err(state.invalidate(runtime.control(), names.operation, cause));
+            }
+            return Err(err);
+        }
+        Ok(changed)
+    }
+
+    /// BL13: shared_network_policy_runtime.go:160-168 `UpdateDestinationDecisions`.
+    pub fn update_destination_decisions(
+        &mut self,
+        decisions: &[core_ebpf_config::policy::CidrDecision],
+        lpm: LpmCheck<'_>,
+    ) -> Result<bool, TcError> {
+        let next = core_ebpf_config::policy::compile_destination_pass_decisions(decisions)
+            .map_err(|e| TcError::invalid(e.0))?;
+        crate::shared_network_policy::check_bypass_cidr(&next.ipv4, &next.ipv6, |s, n| lpm(s, n)).map_err(|e| {
+            if e.ends_with("exceeds eBPF map capacity") {
+                TcError::invalid(e)
+            } else {
+                TcError::new(TcErrorKind::LpmRefused, e)
+            }
+        })?;
+        self.replace_policy(false, next)
+    }
+
+    /// BL15: shared_network_policy_runtime.go:180-234 `UpdateHostAddresses`.
+    pub fn update_host_addresses(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), TcError> {
+        let (ipv4, ipv6) = crate::shared_network_policy::host_prefixes(addresses).map_err(TcError::invalid)?;
+        self.replace_policy(true, DualStackCidrPrefixes { ipv4, ipv6 }).map(drop)
+    }
+
+    /// BL16: shared_network_policy_runtime.go:170-178 `BypassCIDRCount`.
+    pub fn bypass_cidr_count(&self) -> (usize, usize) {
+        (self.policy.bypass_ipv4_count, self.policy.bypass_ipv6_count)
+    }
+
     /// shared_network_backend.go:371-387 `Enable`.
     pub fn enable(&mut self) -> Result<(), TcError> {
         let (state, _, runtime) = self.split();
@@ -579,6 +685,8 @@ pub struct AyaSharedRuntime {
     exclude_source: [FdPrefixSet; 2],
     macs: FdPolicyMaps,
     targets: FdPolicyMaps,
+    bypass: [FdPrefixSet; 2],
+    host: [FdPrefixSet; 2],
 }
 
 fn need(maps: &BTreeMap<String, OwnedFd>, name: &str) -> Result<MapFd, TcError> {
@@ -640,7 +748,14 @@ impl AyaSharedRuntime {
         }
         let targets = shared_policy_targets(&maps, planned)?;
         let control = FdSharedControl(need(&maps, "shared_control")?);
-        Ok(Self { maps, programs, control, include_source, exclude_source, macs, targets })
+        let d = MAX_DESTINATION_CIDR_POLICY_ENTRIES;
+        let set = |n: &str, max_entries: u32| -> Result<FdPrefixSet, TcError> {
+            Ok(FdPrefixSet { fd: need(&maps, n)?, max_entries })
+        };
+        let bypass = [set(SHARED_BYPASS_MAPS[0].0, d)?, set(SHARED_BYPASS_MAPS[1].0, d)?];
+        let h = MAX_HOST_ADDRESS_POLICY_ENTRIES;
+        let host = [set("shared_host_ipv4", h)?, set("shared_host_ipv6", h)?];
+        Ok(Self { maps, programs, control, include_source, exclude_source, macs, targets, bypass, host })
     }
 
     /// A new descriptor of the map `name` (`runtimeState.maps[name]`).
@@ -681,6 +796,10 @@ impl SharedLoadedRuntime for AyaSharedRuntime {
     }
     fn policy_targets(&mut self) -> &mut dyn PolicyPopulateMaps {
         &mut self.targets
+    }
+    fn policy_tries(&mut self, host: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap) {
+        let [v4, v6] = if host { &mut self.host } else { &mut self.bypass };
+        (v4, v6)
     }
     fn program_fd(&self, ingress: bool) -> i32 {
         use std::os::fd::AsRawFd;
