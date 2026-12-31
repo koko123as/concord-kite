@@ -2,7 +2,7 @@
 
 基线：sing-ebpf 57b271b（`internal/core/tc.go`、`decision.go`、`policy_runtime.go`、`map.go`），sing-box e04d310（`protocol/ebpf/inbound_policy.go`、`inbound.go`），NetProxy dfa0788。
 代码：`native/core-ebpf/tc/src/backend.rs`（`TcBackend::update_{local,shared}_destination_decisions`、`TcObjects::destination_tries`）、`native/core-ebpf/tc/src/destination_backend.rs`（`TcDestinationBackend`、`tc_policy_backends`、`DestinationTrieMaps`）、`native/core-ebpf/tc/src/aya_load.rs`（`AyaTcMaps::destination_tries` / `AyaTcObjects`）。
-单测：`backend_destination_tests.rs`（非特权），`aya_load` 的 `w11_*`（非特权 + `#[ignore]` 特权，`KITE_EBPF_PRIV=1`）。
+单测：`backend_destination_tests.rs`（14 个非特权 + 1 个 `#[ignore]` 特权 `w11_aya_destination_tries_over_the_kernel`，`KITE_EBPF_PRIV=1`，CI 两处 `--lib --ignored` 会带上）。生产 LPM 闸为 `process_lpm_check`；`TcDestinationBackend::with_lpm_gate` / `tc_policy_backends_with_lpm_gate` 供测试注入。
 已有纯函数（不改语义，本清单只是把它接到后端上）：`policy.rs::update_destination_decisions` / `update_destination_cidr_policy`（其单测 `update_moves_maps_flags_and_record_together` 等覆盖 W2/W5–W8 的纯逻辑）。
 分工：本清单只含 core-ebpf-tc 侧。ext 侧（`RuleSetHost.backends` 的 provider 从 `CurrentTcBackend` 取当前后端、按 data_plane 决定是否列出）属 wire 分支（wip/feat/b1b-b2d-wire，正在审，本分支不改），接入说明见队列 T20 交接。
 
