@@ -15,7 +15,7 @@
 | W5 | 以后端自己的记录（`b.bypassIPv4/6`、`b.sharedBypassIPv4/6`）为 diff 基准写 trie；成功后记录 = 新策略、flag 按族非空置位 / 清除、写 control；返回 changed（未变化为 false，仍发布 control，与上游一致） | tc.go:1128-1166；policy_runtime.go:158-190 | `w4_w5_scopes_pick_their_tries_flags_and_records` | done |
 | W6 | 写 trie 失败且自身回滚成功 → 原错误，记录 / flag 不变，后端仍可用 | tc.go:1136-1146 | `w6_failed_write_keeps_the_record` | done |
 | W7 | 写 trie 失败且回滚失败 → invalidate(`bypass CIDR policy`)：RebuildRequired、enabled=0 已发布、之后一切操作被拒 | tc.go:1141-1143, 675-697 | `w7_failed_rollback_invalidates` | done |
-| W8 | control 写失败 → 把 trie 放回旧策略；放回成功：记录 / flag 回旧值、返回 control 错误；放回失败：invalidate，记录不回退 | tc.go:1167-1195 | `w8_failed_control_write_restores_the_tries` | done |
+| W8 | control 写失败 → 把 trie 放回旧策略；放回成功：记录 / flag 回旧值、返回 control 错误；放回失败：记录与内存 flag 留新值，invalidate 写出 {enabled 0, 新 flags}（review §125） | tc.go:1147-1195 | `w8_failed_control_write_restores_the_tries` | done |
 | W9 | Close 清空两个 scope 的记录（`b.bypassIPv4 … = nil`）；关闭后的更新为 EBADF | tc.go:1475-1478 | `w9_close_clears_the_records` | done |
 | W10 | 对象缺该 map（`runtime.maps[name]` 为 nil）：有增删时 `replaceCIDRPolicyMap` 返回 errBackendClosed（EBADF），无增删时成功 | policy_runtime.go:192-199；map.go:417 | `w10_missing_trie_is_ebadf_only_with_a_delta` | done |
 | W11 | `AyaTcObjects` 按 C 名给出该 scope 的两个 trie（新 dup 的 fd，容量 = 内核 `max_entries`，键 `{prefixlen u32, addr}`、值 u8 1，populate_sys S5）；缺 map 的一侧为 None（→ W10） | tc.go:1121-1133；populate_sys S5 | `w11_aya_objects_name_the_scope_tries`；特权 `w11_aya_destination_tries_over_the_kernel` | done（特权待 CI） |

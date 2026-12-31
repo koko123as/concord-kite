@@ -1,20 +1,21 @@
-//! Destination CIDR policy updates and the dynamic control flags of a runtime policy update.
+//! Destination CIDR policy updates and the policy LPM gates.
 //!
 //! sing-ebpf `internal/core/tc.go::{UpdateLocalDestinationDecisions,
-//! UpdateSharedDestinationDecisions, updateDestinationCIDRPolicy}` and the TC half of the runtime
-//! policy update (`policy_update.go` lines 657–683: only `tcDynamicPolicyFlags` follow the new
-//! policy; a failed control write puts the maps back, and a failed put-back invalidates the
-//! backend). Every LPM write is preceded by `kernel_compat::check_lpm_trie_policy_compatibility`
-//! with the upstream scope text.
+//! UpdateSharedDestinationDecisions, updateDestinationCIDRPolicy}`: a failed control write puts
+//! the maps back, and a failed put-back invalidates the backend with the record and the flags at
+//! the new policy (tc.go:1147-1186). Every LPM write is preceded by
+//! `kernel_compat::check_lpm_trie_policy_compatibility` with the upstream scope text. The
+//! policy LPM gate helpers (`policy_lpm_targets`, `check_policy_lpm_entries`) live here too.
+//! (`apply_dynamic_policy_flags` was retired: no upstream counterpart in the baseline, no caller;
+//! see native/concordd/tests/MIGRATION.md.)
 
-use core_ebpf_abi::tc::flag;
+use core_ebpf_abi::tc::{flag, TcControl};
 use core_ebpf_config::consts::MAX_DESTINATION_CIDR_POLICY_ENTRIES;
 use core_ebpf_config::policy::{
     compile_destination_pass_decisions, CidrDecision, CompiledPolicy, DualStackCidrPrefixes,
 };
 use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::ruleset::{replace_dual_stack_cidr_policy, PolicyUpdateError, PrefixSetMap};
-use core_ebpf_config::tc_flags::tc_dynamic_policy_flags;
 use core_ebpf_probe::kernel_compat::scope;
 
 use crate::control::{ControlWriter, TcControlState};
@@ -82,18 +83,24 @@ pub fn update_destination_cidr_policy(
     let (flag4, flag6) = which.flags();
     let has4 = !next.ipv4.is_empty();
     let has6 = !next.ipv6.is_empty();
-    let published = state.update(writer, |c| {
+    let set_flags = move |c: &mut TcControl| {
         c.flags = if has4 { c.flags | flag4 } else { c.flags & !flag4 };
         c.flags = if has6 { c.flags | flag6 } else { c.flags & !flag6 };
-    });
+    };
+    let published = state.update(writer, set_flags);
     if let Err(err) = published {
         // The tries are live while the flags gating them are not, and the programs read the flag
-        // before the map: put the tries back. If that fails too the maps hold neither policy, so
-        // `current` is left alone (it would mislead the next diff) and the backend is invalidated.
+        // before the map: put the tries back. If that fails too the maps hold neither policy;
+        // tc.go:1147-1186 has already moved the record and the flags to the new policy and does
+        // not move them back on that path (the old record would mislead the next diff), so
+        // `current` and the in-memory flags take `next` and the invalidate writes them out with
+        // the data path off.
         return match replace_dual_stack_cidr_policy(ipv4, ipv6, &next, current, "TC ", "bypass CIDR") {
             Ok(_) => Err(err),
             Err(restore) => {
                 let cause = TcError::kernel(format!("{}\n{}", err.message, restore.message));
+                *current = next;
+                state.set_unpublished(set_flags);
                 Err(state.invalidate(writer, "bypass CIDR policy", cause))
             }
         };
@@ -115,38 +122,6 @@ pub fn update_destination_decisions(
 ) -> Result<bool, TcError> {
     let next = compile_destination_pass_decisions(decisions).map_err(|e| TcError::invalid(e.0))?;
     update_destination_cidr_policy(state, writer, tries, current, next, which, lpm)
-}
-
-/// The TC control step of a runtime policy update (policy_update.go 657–683): recompute the
-/// dynamic flags for `next`; when they changed, publish them. A failed publish runs `rollback`
-/// (the caller's undo of the policy maps it already moved to `next`) and keeps the previous
-/// flags; a failed rollback invalidates the backend. Returns whether the flags changed.
-///
-/// The map half of the update (UID, ports, force, source CIDR / MAC tries) is planned by the
-/// inbound's `preparePolicyPlanLocked`, which ext ports (feat/ext-runtime); this function is what
-/// that plan calls last for the TC backend.
-pub fn apply_dynamic_policy_flags(
-    state: &mut TcControlState,
-    writer: &mut dyn ControlWriter,
-    next: &CompiledPolicy,
-    rollback: &mut dyn FnMut() -> Result<(), TcError>,
-) -> Result<bool, TcError> {
-    state.require_usable()?;
-    let previous = state.flags();
-    let flags = tc_dynamic_policy_flags(previous, next);
-    if flags == previous {
-        return Ok(false);
-    }
-    if let Err(err) = state.update(writer, |c| c.flags = flags) {
-        return match rollback() {
-            Ok(()) => Err(err),
-            Err(rb) => {
-                let cause = TcError::kernel(format!("{}\n{}", err.message, rb.message));
-                Err(state.invalidate(writer, "policy", cause))
-            }
-        };
-    }
-    Ok(true)
 }
 
 /// policy_runtime.go::populatePolicyMaps: the LPM targets in upstream order, by entry name.
@@ -352,7 +327,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.kind, TcErrorKind::RebuildRequired, "{e}");
         assert!(s.requires_rebuild());
-        // record left at the old value is irrelevant now: every operation is refused
+        // tc.go:1147-1186: record and flags stay at the new policy; the invalidate writes them
+        // with the data path off
+        assert_eq!(cur, v4(&["192.168.0.0/16"]));
+        assert_eq!(s.flags(), flag::BYPASS_IPV4);
+        let last = *w.controls.last().unwrap();
+        assert_eq!((last.enabled, last.flags), (0, flag::BYPASS_IPV4));
         assert_eq!(s.enable(&mut w).unwrap_err().kind, TcErrorKind::RebuildRequired);
     }
 
@@ -378,43 +358,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.message, "TC eBPF bypass CIDR policy exceeds map capacity");
-    }
-
-    #[test]
-    fn dynamic_flags_publish_and_roll_back() {
-        let mut s = state(flag::TCP | flag::IPV4);
-        let mut w = FakeWriter::default();
-        let mut next = CompiledPolicy::default();
-        next.local_initial_bypass.ipv4.push(Prefix::must("10.0.0.0/8"));
-        let mut rollbacks = 0;
-        assert!(apply_dynamic_policy_flags(&mut s, &mut w, &next, &mut || {
-            rollbacks += 1;
-            Ok(())
-        })
-        .unwrap());
-        assert_eq!(s.flags(), flag::TCP | flag::IPV4 | flag::BYPASS_IPV4);
-        // unchanged: no write
-        let writes = w.controls.len();
-        assert!(!apply_dynamic_policy_flags(&mut s, &mut w, &next, &mut || Ok(())).unwrap());
-        assert_eq!(w.controls.len(), writes);
-        // failed write: rollback runs, flags kept
-        w.fail_control = 1;
-        let e = apply_dynamic_policy_flags(&mut s, &mut w, &CompiledPolicy::default(), &mut || {
-            rollbacks += 1;
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(e.kind, TcErrorKind::Kernel);
-        assert_eq!(rollbacks, 1);
-        assert_eq!(s.flags(), flag::TCP | flag::IPV4 | flag::BYPASS_IPV4);
-        // failed rollback: invalidated
-        w.fail_control = 1;
-        let e = apply_dynamic_policy_flags(&mut s, &mut w, &CompiledPolicy::default(), &mut || {
-            Err(TcError::kernel("restore failed"))
-        })
-        .unwrap_err();
-        assert_eq!(e.kind, TcErrorKind::RebuildRequired);
-        assert!(s.requires_rebuild());
     }
 
     #[test]

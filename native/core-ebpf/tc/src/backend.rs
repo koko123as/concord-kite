@@ -41,7 +41,7 @@ use crate::listener::{ListenerInputs, ListenerMap, TcListenerState};
 use crate::listener_prod::{socket_protocol, MissingListenerMap};
 use crate::policy::{BypassTries, DestinationScope};
 use crate::{LpmCheck, TcError};
-use core_ebpf_abi::tc::flag;
+use core_ebpf_abi::tc::{flag, TcControl};
 use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 
 /// `tcRuntime` (tc.go:177-200): the loaded object's maps and programs. `close` releases them,
@@ -296,24 +296,29 @@ impl TcBackend {
         }
         let previous_ipv4 = std::mem::replace(host_ipv4, ipv4.clone());
         let previous_ipv6 = std::mem::replace(host_ipv6, ipv6.clone());
-        let published = control.update(control_maps.as_mut(), |c| {
-            if ipv4.is_empty() {
-                c.flags &= !flag::HOST_IPV4;
-            } else {
+        let (has4, has6) = (!ipv4.is_empty(), !ipv6.is_empty());
+        let host_flags = move |c: &mut TcControl| {
+            if has4 {
                 c.flags |= flag::HOST_IPV4;
-            }
-            if ipv6.is_empty() {
-                c.flags &= !flag::HOST_IPV6;
             } else {
-                c.flags |= flag::HOST_IPV6;
+                c.flags &= !flag::HOST_IPV4;
             }
-        });
+            if has6 {
+                c.flags |= flag::HOST_IPV6;
+            } else {
+                c.flags &= !flag::HOST_IPV6;
+            }
+        };
+        let published = control.update(control_maps.as_mut(), host_flags);
         let Err(e) = published else { return Ok(()) };
         // tc.go:1245-1266: put the maps back to what the (restored) flags describe
         if let Err(restore) =
             replace_host_address_policy(host_maps.as_mut(), &ipv4, &ipv6, &previous_ipv4, &previous_ipv6)
         {
+            // tc.go:1255-1260: the record and the flags stay at the new lists (set before the
+            // write, not restored on this path), so the invalidate writes the new host flags
             let cause = TcError::kernel(format!("{}\n{}", e.message, restore.message));
+            control.set_unpublished(host_flags);
             return Err(control.invalidate(control_maps.as_mut(), "host address policy", cause));
         }
         *host_ipv4 = previous_ipv4;

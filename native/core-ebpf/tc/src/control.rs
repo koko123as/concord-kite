@@ -113,6 +113,14 @@ impl TcControlState {
         Ok(())
     }
 
+    /// A control change kept in memory without publishing it: what an upstream setter leaves in
+    /// `b.control` when its put-back fails and it invalidates (sing-ebpf tc.go:1155-1186,
+    /// 1229-1264 set the flags before `updateControlLocked` and do not restore them on that path),
+    /// so the invalidate's disable write carries the new flags.
+    pub fn set_unpublished(&mut self, change: impl FnOnce(&mut TcControl)) {
+        change(&mut self.control);
+    }
+
     /// invalidateLocked: record that a rollback failed, switch the data path off and return the
     /// cause joined with the disable failure (if any) and the rebuild marker.
     pub fn invalidate(&mut self, w: &mut dyn ControlWriter, operation: &str, cause: TcError) -> TcError {

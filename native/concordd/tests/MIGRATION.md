@@ -605,3 +605,13 @@ k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。
 |---|---|---|
 | 致命 accept 错误后监听 fd 立即关闭，端口立即释放（listener_tcp.go:124） | 监听 fd 保持打开（已 shutdown，不再接受连接）直到 `ProdListener::close` | 推断无可观测影响：shutdown 后的监听套接字不再完成握手，上游同端口之后也只在 `Close`→重建时复用；不加用例 |
 | 之后 `Close` 多返回一条 `close tcp4 …: use of closed network connection`（listener.go:146-168） | `close` 返回 `Ok(())`，不多报这条错误 | 若以后需要对齐 Close 错误文本，在 `ProdListener` 记录致命关闭并让 `close` 返回该 OpError，加用例对照 |
+
+## core-ebpf：退役 `tc::policy::apply_dynamic_policy_flags`（fix/r16-retire-dyn-flags，review §128.3/§128⑤）
+
+该函数按 `policy_update.go` 657–683 写成「运行时策略更新的 TC 控制步」，但基线 sing-ebpf 57b271b 无 `policy_update.go`、
+`TCBackend` 无运行时策略入口，仓库内无调用者（确认）。删除函数与其单测，flag 计算本身仍由
+`core_ebpf_config::tc_flags::tc_dynamic_policy_flags`（T8 差分）与 `tc/src/policy_update.rs` 使用。
+
+| 用例 | 处理 | 理由 |
+|---|---|---|
+| `tc/src/policy.rs` `tests::dynamic_flags_publish_and_roll_back` | 随函数删除 | 被测函数无上游对应、无调用者；若以后上游加运行时 TC 策略入口，按其源码重新移植并加用例 |

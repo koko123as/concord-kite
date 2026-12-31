@@ -192,7 +192,8 @@ fn ha4_policy_ipv4_then_ipv6_with_ipv4_rollback() {
 // ---- the backend (HA5-HA7) ----
 
 #[derive(Clone, Default)]
-struct Writer(Arc<Mutex<(Vec<TcControl>, bool)>>);
+/// Records the control writes; `.1` fails every write, `.2` the next N.
+struct Writer(Arc<Mutex<(Vec<TcControl>, bool, usize)>>);
 
 impl ControlWriter for Writer {
     fn write_bypass_policy(&mut self, _: &TcBypassPolicy) -> Result<(), KernelError> {
@@ -201,6 +202,10 @@ impl ControlWriter for Writer {
     fn write_control(&mut self, control: &TcControl) -> Result<(), KernelError> {
         let mut g = self.0.lock().unwrap();
         if g.1 {
+            return Err(KernelError::errno(libc::EIO));
+        }
+        if g.2 > 0 {
+            g.2 -= 1;
             return Err(KernelError::errno(libc::EIO));
         }
         g.0.push(*control);
@@ -214,6 +219,9 @@ impl Writer {
     }
     fn set_fail(&self, fail: bool) {
         self.0.lock().unwrap().1 = fail;
+    }
+    fn fail_next(&self, n: usize) {
+        self.0.lock().unwrap().2 = n;
     }
 }
 
@@ -353,4 +361,23 @@ fn ha8_close_clears_the_host_address_record() {
     assert_eq!(b.update_host_addresses(&[ip("10.0.0.1")]).unwrap_err().message, TcError::closed().message);
     b.close().unwrap();
     assert_eq!(b.host_address_record(), (vec![], vec![]));
+}
+
+/// HA7: tc.go:1229-1264 — when the restore fails too, Go has already moved `b.hostIPv4/6` and
+/// `b.control.Flags` to the new lists and leaves them there, so `invalidateLocked` writes
+/// `{enabled 0, new host flags}` (review §128.4).
+#[test]
+fn ha7_failed_restore_invalidates_with_the_new_flags() {
+    let (h, w) = (FakeHost::default(), Writer::default());
+    let b = backend(&h, &w);
+    b.update_host_addresses(&[ip("10.0.0.1")]).unwrap();
+    assert_eq!(b.control().flags & (flag::HOST_IPV4 | flag::HOST_IPV6), flag::HOST_IPV4);
+    w.fail_next(1);
+    h.fail("update", false, &A, libc::EIO); // 10.0.0.1 cannot come back
+    let e = b.update_host_addresses(&[ip("10.0.0.2"), ip("2001:db8::1")]).unwrap_err();
+    assert!(b.requires_rebuild(), "{}", e.message);
+    let both = flag::HOST_IPV4 | flag::HOST_IPV6;
+    assert_eq!(b.control().flags & both, both);
+    let last = w.last();
+    assert_eq!((last.enabled, last.flags & both), (0, both), "the disable write carries the new flags");
 }
