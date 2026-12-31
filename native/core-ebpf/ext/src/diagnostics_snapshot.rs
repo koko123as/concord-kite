@@ -44,12 +44,21 @@
 //!   default interface is the interface monitor's (empty while it does not run); rule sets never
 //!   started read as Go's zero state.
 //!
+//! - S14 the TC status (:123-150) from the TC data plane's `TCDiagnostics`
+//!   (`core_ebpf_tc::tc_diagnostics`): lookup modes and fallback, attachment mode, the network
+//!   info (delivery interface and index, namespace, routing mark / table / priority / slot), the
+//!   attachment and retired counts, `requires_rebuild`, `backend_mode = "socket_assign"` and
+//!   `health_status` — `needs_reconcile` when a rebuild is required, else `waiting_for_interface`
+//!   with no attachment, else `attached`; all left empty without a TC data plane.
+//!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
-//! can start — TC attachments, the monitored default interface, the rule-set scopes — and leave
-//! the rest at its zero value until their owners exist): selections, self-bypass, cgroup/UDP
-//! state (the cgroup and shared rewrite start stages refuse in this build, so no running listener
-//! has them), TC status fields, counters and their samples, recovery history (:71-121, :127-151,
-//! :170-281, :323-447).
+//! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
+//! — and leave the rest at its zero value until their owners exist): selections (the `tc.`
+//! entries of :127 included), self-bypass, cgroup/UDP state (the cgroup and shared rewrite start
+//! stages refuse in this build, so no running listener has them), the TC health-check and
+//! reconcile times with the `degraded` / `recovering` adjustments of `health_status`, the network
+//! generation and the sweep counters (:206-270), counters and their samples, recovery history
+//! (:71-121, :170-281, :323-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -64,7 +73,9 @@ use core_ebpf_config::runtime_diagnostics::{
 
 use core_ebpf_config::bypass_rule_set::{BypassRuleSetScopes, ScopeState};
 use core_ebpf_config::runtime_diagnostics::EbpfBypassRuleSetBackendState;
+use core_ebpf_config::runtime_diagnostics::EbpfTcStatus;
 use core_ebpf_tc::interfaces::{SharedDataPlaneOps as _, TcDataPlaneOps as _};
+use core_ebpf_tc::tc_diagnostics::TcDiagnostics;
 
 use crate::diagnostics::ProviderSlot;
 use crate::interfaces::{InboundWorkers, SharedInterfaces};
@@ -112,6 +123,8 @@ pub struct RuntimeView {
     pub default_interface: String,
     pub local_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
     pub shared_bypass_rule_set: EbpfBypassRuleSetDiagnostics,
+    /// `tcDataPlane.TCDiagnostics()`; `None` without a TC data plane (S14).
+    pub tc: Option<TcDiagnostics>,
 }
 
 impl Default for RuntimeView {
@@ -123,6 +136,7 @@ impl Default for RuntimeView {
             default_interface: String::new(),
             local_bypass_rule_set: clean.clone(),
             shared_bypass_rule_set: clean,
+            tc: None,
         }
     }
 }
@@ -170,7 +184,39 @@ pub fn waiting_attachments(
     (roles, interfaces)
 }
 
-/// diagnosticsLocked for what is wired (S2–S8).
+/// S14: diagnostics_snapshot.go:127-150, the TC status of a running TC data plane.
+pub fn tc_status(tc: &TcDiagnostics) -> EbpfTcStatus {
+    let n = &tc.network_info;
+    let health_status = if tc.requires_rebuild {
+        "needs_reconcile"
+    } else if tc.attachment_count == 0 {
+        "waiting_for_interface"
+    } else {
+        "attached"
+    };
+    EbpfTcStatus {
+        listener_lookup_mode: tc.listener_lookup_mode.clone(),
+        udp_listener_lookup_mode: tc.udp_listener_lookup_mode.clone(),
+        udp_listener_lookup_fallback: tc.udp_listener_lookup_fallback.clone(),
+        attachment_mode: tc.attachment_mode.clone(),
+        delivery_interface: n.delivery_interface.clone(),
+        network_namespace: n.namespace.clone(),
+        delivery_interface_index: i64::from(n.delivery_interface_index),
+        routing_mark: n.routing_mark,
+        routing_table: n.routing_table,
+        routing_priority: n.routing_priority,
+        routing_slot: n.routing_slot,
+        attachment_count: tc.attachment_count as i64,
+        retired_attachment_count: tc.retired_attachment_count as i64,
+        retired_delivery_count: tc.retired_delivery_count as i64,
+        requires_rebuild: tc.requires_rebuild,
+        backend_mode: "socket_assign".to_string(),
+        health_status: health_status.to_string(),
+        ..Default::default()
+    }
+}
+
+/// diagnosticsLocked for what is wired (S2–S8, S14).
 pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeView) -> EbpfRuntimeDiagnostics {
     let mut d = EbpfRuntimeDiagnostics {
         instance_id: instance_id.to_string(),
@@ -193,6 +239,9 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     d.waiting_roles = roles;
     d.waiting_interfaces = interfaces;
     d.attachments = view.attachments;
+    if let Some(tc) = &view.tc {
+        d.tc = tc_status(tc);
+    }
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
     d.policy.epoch = EbpfPolicyEpochDiagnostics {
         local_confirmed: l.policy_version,
@@ -316,6 +365,8 @@ pub struct RuntimeParts {
     pub shared_rewrite_backend: bool,
     /// `monitoredDefaultInterfaceName()`
     pub default_interface: String,
+    /// `tcDataPlane.TCDiagnostics()` (None: no TC data plane)
+    pub tc: Option<TcDiagnostics>,
     /// `localBypassRules` / `sharedBypassRules` (None: never started, Go's zero state)
     pub scopes: Option<BypassRuleSetScopes>,
 }
@@ -344,6 +395,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         default_interface: parts.default_interface,
         local_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.local, &local_backends),
         shared_bypass_rule_set: bypass_rule_set_diagnostics(&scopes.shared, &shared_backends),
+        tc: parts.tc,
     }
 }
 
@@ -363,6 +415,7 @@ impl ListenerRuntime {
         if let Some(interfaces) = &self.interfaces {
             let i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
             parts.tc_attachments = i.tc.as_ref().and_then(|p| p.attachment_diagnostics());
+            parts.tc = i.tc.as_ref().map(|p| p.tc_diagnostics());
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc_backend = i.tc_backend.get().is_some();
             parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
@@ -556,9 +609,11 @@ mod tests {
             tc_backend: true,
             shared_rewrite_backend: true,
             default_interface: "wlan0".into(),
+            tc: Some(TcDiagnostics { attachment_count: 1, ..Default::default() }),
             scopes: Some(scopes),
         };
         let v = runtime_view(parts, true, false);
+        assert_eq!(v.tc.as_ref().map(|t| t.attachment_count), Some(1));
         let names: Vec<_> = v.attachments.iter().map(|a| a.interface_name.as_str()).collect();
         assert_eq!(names, ["wlan0", "eth0"]);
         assert_eq!(v.default_interface, "wlan0");
@@ -597,5 +652,69 @@ mod tests {
         assert_eq!(p.ebpf_diagnostics().tag, "kite-ebpf");
         slot.unregister(7);
         assert!(slot.provider().is_none());
+    }
+    /// S14 — diagnostics_snapshot.go:123-150
+    #[test]
+    fn s14_tc_status() {
+        use core_ebpf_tc::tc_diagnostics::TcNetworkInfo;
+        let tc = TcDiagnostics {
+            network_info: TcNetworkInfo {
+                namespace: "/proc/9/fd/4".into(),
+                delivery_interface: "ckd0".into(),
+                delivery_interface_index: 42,
+                routing_mark: 0x2023,
+                routing_table: 2022,
+                routing_priority: 9000,
+                routing_slot: 2,
+            },
+            listener_lookup_mode: "sockmap".into(),
+            udp_listener_lookup_mode: "sk_lookup".into(),
+            udp_listener_lookup_fallback: "f".into(),
+            attachment_mode: "clsact".into(),
+            attachment_count: 2,
+            retired_attachment_count: 1,
+            retired_delivery_count: 3,
+            priority: 7,
+            ..Default::default()
+        };
+        let t = tc_status(&tc);
+        assert_eq!(
+            (
+                t.listener_lookup_mode.as_str(),
+                t.udp_listener_lookup_mode.as_str(),
+                t.udp_listener_lookup_fallback.as_str()
+            ),
+            ("sockmap", "sk_lookup", "f")
+        );
+        assert_eq!((t.attachment_mode.as_str(), t.backend_mode.as_str()), ("clsact", "socket_assign"));
+        assert_eq!(
+            (t.delivery_interface.as_str(), t.network_namespace.as_str(), t.delivery_interface_index),
+            ("ckd0", "/proc/9/fd/4", 42)
+        );
+        assert_eq!((t.routing_mark, t.routing_table, t.routing_priority, t.routing_slot), (0x2023, 2022, 9000, 2));
+        assert_eq!((t.attachment_count, t.retired_attachment_count, t.retired_delivery_count), (2, 1, 3));
+        assert_eq!((t.requires_rebuild, t.health_status.as_str()), (false, "attached"));
+        // the times, generation and sweep counters stay unset (not wired)
+        assert!(t.last_health_check_at.is_none() && t.last_reconcile_at.is_none() && t.network_generation == 0);
+        let t = tc_status(&TcDiagnostics { attachment_count: 0, ..tc.clone() });
+        assert_eq!(t.health_status, "waiting_for_interface");
+        let t = tc_status(&TcDiagnostics { requires_rebuild: true, attachment_count: 0, ..tc.clone() });
+        assert_eq!((t.requires_rebuild, t.health_status.as_str()), (true, "needs_reconcile"));
+
+        // in the snapshot: empty without a TC data plane; a required rebuild is the current issue
+        let s = spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled);
+        let d = build_snapshot(&s, "", RuntimeView::default());
+        assert_eq!(d.tc, EbpfTcStatus::default());
+        let view = RuntimeView {
+            attachments: vec![att("eth0", "local")],
+            tc: Some(TcDiagnostics { requires_rebuild: true, ..tc.clone() }),
+            ..Default::default()
+        };
+        let d = build_snapshot(&s, "", view);
+        assert_eq!((d.tc.health_status.as_str(), d.tc.attachment_count), ("needs_reconcile", 2));
+        assert_eq!(d.recovery.current_issue, "tc_attachment_degraded");
+        let view = RuntimeView { attachments: vec![att("eth0", "local")], tc: Some(tc), ..Default::default() };
+        let d = build_snapshot(&s, "", view);
+        assert_eq!((d.state.as_str(), d.tc.health_status.as_str()), (STATE_NORMAL, "attached"));
     }
 }
