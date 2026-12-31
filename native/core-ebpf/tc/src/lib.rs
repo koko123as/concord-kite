@@ -89,6 +89,7 @@ pub mod redirect_route;
 pub mod redirect_route_interface;
 pub mod redirect_route_netlink;
 pub mod redirect_route_set;
+pub mod redirect_route_setup;
 pub mod release_queue;
 pub mod routing;
 pub mod routing_netlink;

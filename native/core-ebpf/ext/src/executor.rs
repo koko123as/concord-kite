@@ -81,6 +81,9 @@ pub struct StartState {
     pub started_backend: Option<Arc<core_ebpf_tc::backend::TcBackend>>,
     /// The sweep counters the listener's diagnostics read (tc_maintenance M4).
     pub sweep_diagnostics: Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>,
+    /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` as the initialize phase selected them
+    /// (redirect_route.go:14-37), for `setupLocalRoutes`.
+    pub redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
 }
 
 impl StartState {
@@ -610,6 +613,25 @@ impl StartState {
     }
 }
 
+impl EbpfExecutor<'_> {
+    /// B5 SL1-SL4: sing-box redirect_route.go:39-53 `setupLocalRoutes` over rtnetlink
+    /// (core_ebpf_tc::redirect_route_setup); `removeLocalRoutes` is the registered resource's close.
+    fn setup_local_routes(&mut self, resources: &mut Resources) -> Result<(), String> {
+        use core_ebpf_config::config::DataPlaneKind;
+        use core_ebpf_tc::redirect_route_setup::{setup_local_routes, LocalRoutesPlan};
+        let redirect = self.state.redirect;
+        let plan = LocalRoutesPlan {
+            local_cgroup: self.spec.data_planes.local == DataPlaneKind::Cgroup,
+            local_ipv6: self.spec.local_ipv6,
+            shared_rewrite: self.spec.data_planes.shared == DataPlaneKind::PacketRewrite,
+            shared_ipv6: self.spec.shared_ipv6,
+            redirect_ipv4: redirect.map(|r| r.v4),
+            redirect_ipv6: redirect.and_then(|r| r.v6),
+        };
+        setup_local_routes(core_ebpf_tc::redirect_route_netlink::NetlinkRouteSet, &plan, resources)
+    }
+}
+
 impl StartExecutor for EbpfExecutor<'_> {
     fn run(&mut self, stage: StartStage, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
         use StartStage::*;
@@ -653,8 +675,9 @@ impl StartExecutor for EbpfExecutor<'_> {
                 core_ebpf_tc::tc_start::enable_tc_backend(self.state.started_backend.as_ref()).map_err(|e| e.message)
             }
             StartTcAssignmentJanitor => self.start_tc_assignment_janitor(resources),
+            // B5 SL1-SL4: lifecycle_start.go:113-117 → redirect_route.go:39-53
+            SetupLocalRoutes => self.setup_local_routes(resources),
             StartCgroupDataPlane
-            | SetupLocalRoutes
             | StartSharedRewriteDataPlane
             | AttachCgroupBackend
             | StartCgroupRecoveryScheduler
