@@ -86,6 +86,7 @@ pub mod populate_sys;
 pub mod prepare;
 pub mod prepare_prod;
 pub mod redirect_route;
+pub mod redirect_route_netlink;
 pub mod redirect_route_set;
 pub mod release_queue;
 pub mod routing;
