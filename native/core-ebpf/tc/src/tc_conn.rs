@@ -23,7 +23,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use core_ebpf_abi::tc::{TcAssignValue, PATH_SHARED};
+/// The map value and path a TC packet's assignment is read as (re-exported for ext, B1d).
+pub use core_ebpf_abi::tc::{TcAssignValue, PATH_SHARED};
 use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
 use core_ebpf_config::warning_limiter::WarningLimiter;
 

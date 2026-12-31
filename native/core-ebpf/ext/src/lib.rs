@@ -21,6 +21,7 @@ pub mod socket_hook;
 pub mod tc_conn;
 pub mod tc_dataplane;
 pub mod tc_maintenance;
+pub mod tc_udp;
 pub mod udp_nat;
 
 use std::ffi::OsString;

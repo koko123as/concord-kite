@@ -530,7 +530,31 @@ impl EbpfExecutor<'_> {
             warnings: self.state.conn_warnings.clone(),
             runtime,
         });
-        crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)
+        crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)?;
+        self.start_tc_udp_loops(deps.runtime.clone())
+    }
+
+    /// B1d: listener.go:104-111 `Start` runs each UDP listener's read loop; the datagrams go to
+    /// `tcListenerHandler.NewPacket` and the listener's UDP NAT service (`crate::tc_udp`).
+    fn start_tc_udp_loops(&mut self, runtime: tokio::runtime::Handle) -> Result<(), String> {
+        let deps = Arc::new(crate::tc_udp::TcUdpDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.tc_backend.clone(),
+            workers: self.state.workers.clone(),
+            counters: self.state.lookup_counters.clone(),
+            warnings: self.state.conn_warnings.clone(),
+            namespace: self.state.tc_namespace.clone(),
+            udp_fragment: self.spec.udp_fragment,
+            runtime,
+            table: Arc::default(),
+            sockets: Arc::new(core_ebpf_udp_nat::reply_socket_pool::UdpReplySocketPool::default()),
+            capacity_warning: Arc::default(),
+            cleanup_warning: Default::default(),
+        });
+        let timeout = std::time::Duration::from_nanos(self.spec.udp_timeout.max(1) as u64);
+        let nat = deps.nat(timeout);
+        crate::tc_udp::start_tc_udp_loops(&self.state.tc_listeners, &deps, &nat)
     }
 
     /// W0 + D2–D6: lifecycle_start.go:89-104, 118-121, 289-361.
