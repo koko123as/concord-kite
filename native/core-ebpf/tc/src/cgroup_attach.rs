@@ -35,6 +35,7 @@
 //!   fails with anything but ENOENT / ESRCH and drops it otherwise (:135-155).
 
 use core_ebpf_loader::plan::CgroupSlot;
+use core_ebpf_runtime_core::cleanup::{join_errors, SingError};
 
 use crate::cgroup_program::{slot_index, CgroupRejection, CGROUP_PROGRAM_COUNT};
 use crate::error::{ebpf_operation_error, KernelError, TcError, TcErrorKind};
@@ -123,8 +124,10 @@ fn detach_ok(e: &KernelError) -> bool {
     matches!(e.errno, Some(libc::ENOENT | libc::ESRCH))
 }
 
-/// cgroup_attachment.go:578-617 `detachProgramsLocked` (T8).
-pub fn detach_programs<O: CgroupAttachOps>(state: &mut CgroupAttachState, ops: &mut O) -> Result<(), String> {
+/// cgroup_attachment.go:578-617 `detachProgramsLocked` (T8). The errors are folded as
+/// `detachErr = E.Errors(detachErr, err)` (:596, :614), which with Expand is one `E.Errors` over
+/// all of them: `(a | b)`, duplicates dropped (sing multi.go:24-38).
+pub fn detach_programs<O: CgroupAttachOps>(state: &mut CgroupAttachState, ops: &mut O) -> Result<(), SingError> {
     let mut errors: Vec<String> = Vec::new();
     for slot in CgroupSlot::ALL.iter().rev().copied() {
         let i = slot_index(slot);
@@ -161,11 +164,7 @@ pub fn detach_programs<O: CgroupAttachOps>(state: &mut CgroupAttachState, ops: &
         state.attached[i] = false;
         state.modes[i] = "";
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join(" | "))
-    }
+    join_errors(errors.into_iter().map(Some)).map_or(Ok(()), Err)
 }
 
 /// cgroup_attachment.go:511-569 `Attach` (T1–T7).

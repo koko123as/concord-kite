@@ -53,6 +53,8 @@ use core_ebpf_loader::plan::{cgroup_object_variant, cgroup_programs, CgroupProgr
 use core_ebpf_loader::ProgramSelection;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use core_ebpf_runtime_core::cleanup::{join_errors, SingError};
+
 use crate::error::{ebpf_operation_error, ebpf_operation_reason, KernelError, TcError, TcErrorKind};
 
 /// `cgroupProgramCount`.
@@ -248,6 +250,8 @@ pub trait CgroupProgramOps {
     /// `b.runtime.udp_release_reader.Close()` (when one is open).
     fn close_release_reader(&mut self) -> Result<(), String>;
     /// `b.selfBypass.fallbackDirectCgroup()`.
+    ///
+    /// Without a self-bypass (`b.selfBypass == nil`, cgroup_program.go:104) this is `Ok(())`.
     fn fallback_direct_cgroup(&mut self) -> Result<(), String>;
     /// `b.selfBypass.verifyDirectCgroup()`.
     fn verify_direct_cgroup(&mut self);
@@ -268,8 +272,12 @@ fn load_error(operation: &str, f: &LoadFailure) -> TcError {
     }
 }
 
-/// cgroup_program.go:183-194 `disableUDPReleaseObserver` (P9).
-fn disable_udp_release_observer<O: CgroupProgramOps>(state: &mut CgroupLoadState, ops: &mut O) -> Result<(), String> {
+/// cgroup_program.go:183-194 `disableUDPReleaseObserver` (P9): `E.Errors(closeErr, updateErr)`
+/// (sing multi.go:24-38), kept as a [`SingError`] so the caller's `E.Errors` expands it.
+fn disable_udp_release_observer<O: CgroupProgramOps>(
+    state: &mut CgroupLoadState,
+    ops: &mut O,
+) -> Result<(), SingError> {
     if !state.udp_release_observer {
         return Ok(());
     }
@@ -277,10 +285,7 @@ fn disable_udp_release_observer<O: CgroupProgramOps>(state: &mut CgroupLoadState
     state.udp_release_observer = false;
     let control = state.control(state.listener_port);
     let update = ops.update_control(&control).err().map(|e| e.message);
-    match (close, update) {
-        (None, None) => Ok(()),
-        (a, b) => Err(a.into_iter().chain(b).collect::<Vec<_>>().join(" | ")),
-    }
+    join_errors([close, update]).map_or(Ok(()), Err)
 }
 
 /// cgroup_program.go:202-217 `validateCgroupProgramSet` (P12).
@@ -346,8 +351,9 @@ fn load_cgroup_object_programs<O: CgroupProgramOps>(
             state.reject("udp_release", "ringbuf", "release_notification_program_load_failed", &msg);
             state.udp_release_fallback_reason = "release_notification_program_load_failed".into();
             if let Err(disable) = disable_udp_release_observer(state, ops) {
-                let joined = format!("{} | {disable}", failure.error.message);
-                return Err(ObjectError { failure, joined: Some(joined) });
+                // :97 E.Errors(err, disableErr)
+                let joined = join_errors([Some(SingError::new(failure.error.message.clone())), Some(disable)]);
+                return Err(ObjectError { failure, joined: joined.map(String::from) });
             }
             continue;
         }
@@ -355,14 +361,17 @@ fn load_cgroup_object_programs<O: CgroupProgramOps>(
             state.direct_tgid = false;
             state.self_bypass_tgid = 0;
             if let Err(e) = ops.fallback_direct_cgroup() {
-                let joined = format!("{} | activate cookie-based self-bypass fallback: {e}", failure.error.message);
-                return Err(ObjectError { failure, joined: Some(joined) });
+                // :106 E.Errors(err, E.Cause(fallbackErr, "activate cookie-based self-bypass fallback"))
+                let fallback = format!("activate cookie-based self-bypass fallback: {e}");
+                let joined = join_errors([Some(failure.error.message.clone()), Some(fallback)]);
+                return Err(ObjectError { failure, joined: joined.map(String::from) });
             }
             if state.listener_port != 0 {
                 let control = state.control(state.listener_port);
                 if let Err(e) = ops.update_control(&control) {
-                    let joined = format!("{} | {}", failure.error.message, e.message);
-                    return Err(ObjectError { failure, joined: Some(joined) });
+                    // :111 E.Errors(err, updateErr)
+                    let joined = join_errors([Some(failure.error.message.clone()), Some(e.message)]);
+                    return Err(ObjectError { failure, joined: joined.map(String::from) });
                 }
             }
             continue;

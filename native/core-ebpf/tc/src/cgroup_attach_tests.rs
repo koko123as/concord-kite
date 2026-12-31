@@ -204,7 +204,8 @@ fn t8_detach_order_and_retained_slots() {
         ops.calls,
         ["close:sb_ebpf_conn6", "restore:sb_ebpf_urcv4", "detach:sb_ebpf_udp4", "detach:sb_ebpf_conn4"]
     );
-    assert_eq!(e, "close link: bad fd | device or resource busy | input/output error");
+    assert_eq!(e, "(close link: bad fd | device or resource busy | input/output error)");
+    assert_eq!(e.parts(), ["close link: bad fd", "device or resource busy", "input/output error"]);
     assert_eq!(&s.attached[..4], [true, false, true, false]);
     assert!(!s.links[3] && s.modes[3].is_empty());
     assert!(s.displaced[2], "a failed restore keeps the displaced owner");
@@ -230,4 +231,28 @@ fn t9_link_close_completion() {
     );
     assert_eq!(legacy_link_close(true, || Err(KernelError::errno(libc::ESRCH)), || Ok(())), (Ok(()), false));
     assert_eq!(legacy_link_close(true, || Ok(()), || Err("close: x".into())), (Err("close: x".into()), false));
+}
+
+// cgroup_attachment.go:596/:614 `detachErr = E.Errors(detachErr, err)`, sing multi.go:24-38: one
+// failure is that error alone, repeated texts collapse.
+#[test]
+fn t8_detach_errors_join_like_sing() {
+    let mut s = state(&[Connect4, Udp4Sendmsg, Udp4Recvmsg]);
+    s.attached = [true, true, true, false, false, false, false, false, false];
+    let mut ops = Ops::default();
+    ops.detach.insert(0, KernelError::errno(libc::EIO));
+    let e = detach_programs(&mut s, &mut ops).unwrap_err();
+    assert_eq!(e, "input/output error");
+    assert!(!e.is_multi());
+    let mut s = state(&[Connect4, Udp4Sendmsg, Udp4Recvmsg]);
+    s.attached = [true, true, true, false, false, false, false, false, false];
+    let mut ops = Ops::default();
+    for i in 0..3 {
+        ops.detach.insert(i, KernelError::errno(libc::EIO));
+    }
+    let e = detach_programs(&mut s, &mut ops).unwrap_err();
+    assert_eq!(e, "input/output error");
+    ops.detach.insert(1, KernelError::errno(libc::EBUSY));
+    let e = detach_programs(&mut s, &mut ops).unwrap_err();
+    assert_eq!(e, "(input/output error | device or resource busy)");
 }

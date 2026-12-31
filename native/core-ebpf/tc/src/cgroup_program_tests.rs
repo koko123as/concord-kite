@@ -254,8 +254,46 @@ fn p9_release_observer_fallback() {
     let mut s =
         CgroupLoadState { enable_udp: true, socket_release_supported: true, udp_release_observer: true, ..state() };
     let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
-    assert_eq!(e.message, "load eBPF cgroup programs: ringbuf rejected | close ring");
+    assert_eq!(e.message, "load eBPF cgroup programs: (ringbuf rejected | close ring)");
     assert_eq!(s.listener_port, 0);
+}
+
+fn kerr(message: &str) -> KernelError {
+    KernelError { errno: None, message: message.into() }
+}
+
+// cgroup_program.go:97 + :193, sing multi.go:24-38: disableErr is itself E.Errors(closeErr,
+// updateErr), and the outer E.Errors expands it into three flat parts, de-duplicated by text.
+#[test]
+fn p9_disable_errors_expand_and_dedup() {
+    let observer =
+        || CgroupLoadState { enable_udp: true, socket_release_supported: true, udp_release_observer: true, ..state() };
+    // close and control rewrite both fail: one flat (a | b | c), not (a | (b | c))
+    let mut ops = FakeOps { close_reader: Some("close ring".into()), ..Default::default() };
+    ops.control_errors.extend([None, Some(kerr("control busy"))]);
+    ops.loads.push_back(Err(LoadFailure::other("ringbuf rejected")));
+    let mut s = observer();
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: (ringbuf rejected | close ring | control busy)");
+    // only the rewrite fails: a single disableErr is not wrapped twice
+    let mut ops = FakeOps::default();
+    ops.control_errors.extend([None, Some(kerr("control busy"))]);
+    ops.loads.push_back(Err(LoadFailure::other("ringbuf rejected")));
+    let mut s = observer();
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: (ringbuf rejected | control busy)");
+    // a part repeating the load error is dropped; what is left alone is not a multiError
+    let mut ops = FakeOps { close_reader: Some("ringbuf rejected".into()), ..Default::default() };
+    ops.loads.push_back(Err(LoadFailure::other("ringbuf rejected")));
+    let mut s = observer();
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: ringbuf rejected");
+    let mut ops = FakeOps { close_reader: Some("dup".into()), ..Default::default() };
+    ops.control_errors.extend([None, Some(kerr("dup"))]);
+    ops.loads.push_back(Err(LoadFailure::other("ringbuf rejected")));
+    let mut s = observer();
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: (ringbuf rejected | dup)");
 }
 
 // cgroup_program.go:101-115
@@ -278,8 +316,21 @@ fn p10_direct_tgid_fallback() {
     let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
     assert_eq!(
         e.message,
-        "load eBPF cgroup programs: tgid rejected | activate cookie-based self-bypass fallback: cookie map gone"
+        "load eBPF cgroup programs: (tgid rejected | activate cookie-based self-bypass fallback: cookie map gone)"
     );
+    // :111 E.Errors(err, updateErr) when the control rewrite after the fallback fails
+    let mut ops = FakeOps::default();
+    ops.control_errors.extend([None, Some(kerr("control busy"))]);
+    ops.loads.push_back(Err(LoadFailure::other("tgid rejected")));
+    let mut s = CgroupLoadState { direct_tgid: true, self_bypass_tgid: 4242, ..state() };
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: (tgid rejected | control busy)");
+    let mut ops = FakeOps::default();
+    ops.control_errors.extend([None, Some(kerr("tgid rejected"))]);
+    ops.loads.push_back(Err(LoadFailure::other("tgid rejected")));
+    let mut s = CgroupLoadState { direct_tgid: true, self_bypass_tgid: 4242, ..state() };
+    let e = load_programs(&mut s, &mut ops, false, 7890).unwrap_err();
+    assert_eq!(e.message, "load eBPF cgroup programs: tgid rejected");
 }
 
 // cgroup_program.go:41-45, loader.go:250-256, bpf_runtime.go:37-59
