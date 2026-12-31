@@ -6,6 +6,17 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      # CI fast lane: `all` runs every job (the same as a push or pull request); otherwise a
+      # comma-separated list, no spaces, of job ids to run: core, core-ebpf, core-ebpf-ext (or
+      # ext), core-ebpf-privileged-tc (or privileged-tc), concordd, panel, build. core and build
+      # run only when named or with `all`; build also needs core, concordd and panel to succeed.
+      # Push and pull_request runs are unaffected: every condition below is true for them.
+      jobs:
+        description: 'jobs to run: all, or e.g. ext,privileged-tc,concordd,panel'
+        required: false
+        default: all
+        type: string
 
 permissions:
   contents: write
@@ -19,6 +30,7 @@ jobs:
   # static aarch64 musl, cross-compiled the way upstream's release workflow does it (musl-cross
   # gcc/g++ for the C/C++ parts such as BoringSSL), no Go (the optional Tailscale library is skipped)
   core:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core,') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -148,6 +160,7 @@ jobs:
   # layout); build.rs builds the eBPF object with nightly + bpf-linker, the tests include the
   # stack check of the embedded object
   core-ebpf:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf,') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     permissions:
@@ -297,6 +310,7 @@ jobs:
   # crate so `-p concord-core-ebpf-ext` resolves without building the desktop binary. Host build
   # (no musl, no eBPF object, no Go: the optional Tailscale library is not in the crate's graph).
   core-ebpf-ext:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf-ext,') || contains(format(',{0},', inputs.jobs), ',ext,') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
@@ -343,6 +357,7 @@ jobs:
   # The crate-level #[ignore] privileged tests these steps should call come with b1b (b.1 object
   # load); until then the job only proves the runner allows clsact and BPF map creation.
   core-ebpf-privileged-tc:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf-privileged-tc,') || contains(format(',{0},', inputs.jobs), ',privileged-tc,') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
@@ -397,6 +412,7 @@ jobs:
   # resident daemon (panel API, core supervision, auto update): static aarch64 musl; std, libc,
   # saphyr-parser and concord-core-ebpf (path ../core-ebpf, cleanup only: no eBPF object, no nightly)
   concordd:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',concordd,') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
@@ -460,6 +476,7 @@ jobs:
 
   # web panel (panel/): built from source with a pinned Node, shipped as files/run/ui
   panel:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',panel,') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
@@ -489,6 +506,17 @@ jobs:
 
   build:
     needs: [core, core-ebpf, concordd, panel]
+    # push / pull_request / dispatch with `all`: as before, every need must succeed. A dispatch
+    # subset naming build may skip core-ebpf (always()-style gate), but build still needs the
+    # core, concordd and panel artifacts, so those three must have run and succeeded.
+    if: >-
+      ${{ !cancelled() && (
+      (success() && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all' &&
+      contains(format(',{0},', inputs.jobs), ',build,') &&
+      !contains(needs.*.result, 'failure') &&
+      needs.core.result == 'success' && needs.concordd.result == 'success' &&
+      needs.panel.result == 'success')) }}
     # arm64 like the phone: the pinned qjs / curl / concord and the daemon run natively in the tests
     runs-on: ubuntu-24.04-arm
     steps:
