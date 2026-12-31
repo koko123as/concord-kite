@@ -12,17 +12,17 @@
 //! | # | behaviour | Go source |
 //! |---|---|---|
 //! | LP1 | TCP: the fd goes to key TCP4 / TCP6 of the object's SOCKMAP (value the fd, `BPF_ANY`); the mode becomes in-SOCKMAP, so the TCP lookup mode is `sockmap` and, with every enabled family registered, `PrivateLookupReady` turns true; an unusable (closed) backend refuses | tc.go:795-811, 834, 1351-1366 |
-//! | LP2 | TCP: an MPTCP socket (SO_PROTOCOL) is found by port and recorded as a `tcp_listener` rejection; a failed update is `register TC eBPF TCP listener: <errno>`; EOPNOTSUPP while no program was handed out and the backend is disabled tries the direct-listener reload, which this port cannot do yet, so both errors are returned (see the divergences) | tc.go:812-833, 954-980 |
+//! | LP2 | TCP: an MPTCP socket (SO_PROTOCOL) is found by port and recorded as a `tcp_listener` rejection; a failed update is `register TC eBPF TCP listener: <errno>`; EOPNOTSUPP while no program was handed out and the backend is disabled tries the direct-listener reload (the object's; without it both errors are returned, see below) | tc.go:812-833, 954-980 |
 //! | LP3 | UDP: the fd goes to key UDP4 / UDP6; a failed update leaves the family by port with a `udp_listener` rejection and no error; an object without the map turns the UDP map off | tc.go:843-880 |
 //! | LP4 | `SO_PROTOCOL` over the kernel (IPPROTO_TCP / IPPROTO_UDP, `None` for a bad fd); the SOCKMAP by fd is raw bpf(2) with Go's errno text (`updateMap` / `deleteMap`); the kernel half is the `#[ignore]`d privileged `lp4_sockmap_by_fd_over_the_kernel` on a real SOCKMAP (listening TCP / bound UDP in, a non-listening TCP socket EOPNOTSUPP, an empty-slot delete ENOENT/EINVAL), run by core-ebpf-privileged-tc | tc.go:812, map.go |
 //!
-//! Divergence (推断, listed for a later item): `useDirectTCPListenersLocked` reloads the
-//! `classifier/isolated_delivery_legacy` program in place of the delivery program
-//! (tc.go:954-980); the object reload over aya is not ported, so on a kernel whose SOCKMAP refuses
-//! TCP listeners with EOPNOTSUPP the registration fails with
-//! `register TC eBPF TCP listener: operation not supported` joined with
-//! [`DIRECT_RELOAD_UNAVAILABLE`], where Go would switch to the direct (by-port) TCP lookup. Until
-//! it is ported the result is Go's for a reload that fails (tc.go:829-831).
+//! The direct-listener reload itself (tc.go:954-980) is the loaded object's
+//! ([`crate::backend::TcObjects::use_direct_tcp_listeners`]): over aya it is
+//! [`crate::aya_later::use_direct_tcp_listeners`] (B7K K5). An object without the later-load
+//! context (no [`crate::aya_later::AyaLaterLoads`] given to its loader) keeps the interim
+//! [`DIRECT_RELOAD_UNAVAILABLE`], so the registration returns
+//! `register TC eBPF TCP listener: operation not supported` joined with it, Go's result for a
+//! reload that fails (tc.go:829-831).
 
 use core_ebpf_maps::MapFd;
 

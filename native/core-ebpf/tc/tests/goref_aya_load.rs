@@ -159,6 +159,7 @@ fn aya_load_matches_go_prepare_tc() {
                     self_bypass_storage: None,
                     pin_dir: fs.0.clone(),
                     probe_redirect_peer: Box::new(|| true),
+                    later_loads: None,
                 };
                 let inputs = TcLoadInputs {
                     programs: TcProgramInputs {

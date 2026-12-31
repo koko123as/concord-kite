@@ -15,15 +15,11 @@
 //! | NL1 | `LoadPrivateLookup`: an unusable backend (closed, rebuild required) is its error; index 0 or a generation other than the control's is `stale private delivery entry`, both before anything is loaded | tc.go:1379-1384 |
 //! | NL2 | `LoadPrivateLookup`: the gate object loads over the runtime maps; its gate gets key 0 = `[ifindex, generation]` and is then frozen; a failed put or freeze closes the collection and returns that error (nothing returned) | tc.go:1385-1411 |
 //! | NL3 | `LoadNetkitDeliveryPrograms`: an unusable backend is its error; the object is the storage one exactly when self-storage is active; delivery `classifier/isolated_netkit_delivery` as `sb_nk_deliver` attached netkit-primary (TCX ingress for private ingress), return `classifier/isolated_return` (`classifier/netkit_reserved_return` with reserved headroom) as `sb_nk_return` attached netkit-peer, in that order | tc.go:1325-1349 |
-//! | NL4 | the loaded object of this port does not load either yet: both are `native netkit delivery is not available in this port`, which the delivery hooks fall back from (B6 decision) | (port) |
+//! | NL4 | an object without the later-load context (the trait's default, and [`crate::aya_load::AyaTcObjects`] without [`crate::aya_later::AyaLaterLoads`]) does not load either: both are `native netkit delivery is not available in this port`, which the delivery hooks fall back from (B6 decision) | (port) |
 //!
-//! Not yet ported (推断, registered in native/concordd/tests/MIGRATION.md): the aya side of both
-//! loads ([`crate::aya_load::AyaTcObjects`] keeps the default, NL4). It needs the
-//! `private_lookup` object and the TC object bytes at runtime (the production object load is
-//! B2d's `StartTcDataPlane` / `EnableTcBackend`), the map replacements over a bpffs pin as the
-//! object load does (`core_ebpf_loader::load` with `plan::private_lookup`,
-//! `PRIVATE_LOOKUP_REPLACEMENTS`), BPF_MAP_FREEZE on the gate, and one owned resource per netkit
-//! program; its kernel half can only be checked by the privileged CI job.
+//! The kernel side of both loads is the loaded object's: over aya
+//! [`crate::aya_later::load_private_lookup`] / [`crate::aya_later::load_native_programs`]
+//! (B7K K2-K4). An object without the later-load context keeps NL4.
 
 use crate::delivery_hooks::Owned;
 use crate::TcError;
