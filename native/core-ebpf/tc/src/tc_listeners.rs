@@ -5,7 +5,10 @@
 //!
 //! The set is generic over the listener ([`InternalListener`]) so its rules are tested without a
 //! kernel; [`ProdListener`] is the socket the production set holds, created inside the TC private
-//! namespace. Accepting and reading on these sockets is b.4 (`tcListenerHandler`, L11), not here.
+//! namespace. L11 (b.4) is the TCP accept loop over a started TCP listener ([`accept_loop`],
+//! [`TcpAcceptor`], [`spawn_accept_loop`]) and `tcListenerHandler.NewConnection`
+//! ([`tc_listener_new_connection`]); the connection itself (`newTCConnection`) and the UDP read
+//! loop (`loopUDPIn`, `NewOOBPacketBatch`) stay with ext.
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
@@ -17,9 +20,37 @@
 //! | L8 | self-bypass registration only when it needs userspace registration; rollback in reverse | inbound_connection.go:250-295 |
 //! | L9 | close: every slot cleared, port 0, each closed, errors joined | listener.go:190-215 |
 //! | L10 | `registerTCListeners`: tcp4, tcp6 then udp4, udp6; the first error is returned | listener.go:267-323 |
+//!
+//! L11 — the TCP accept loop (sing-box e04d310 `common/listener/listener_tcp.go::{loopTCPIn,
+//! handleTCPConnection}`, `listener.go::{Start, Close}`, `protocol/ebpf/tc_listener.go`; Go
+//! 1.24 `net`/`internal/poll` for what `Accept` itself does). One test each in
+//! `tc_listeners_tests.rs`:
+//!
+//! | # | behaviour | Go source |
+//! |---|---|---|
+//! | L11a | `Start` runs the loop for a TCP listener only after it listens; each accepted socket is handed on at once (`go handleTCPConnection`), the loop goes on accepting | listener.go:104-111; listener_tcp.go:106-107, 128 |
+//! | L11b | an accept error once the listener is shut down and of the closed class (`net.ErrClosed`, ECONNRESET, EPIPE, ENOTCONN) ends the loop silently | listener_tcp.go:109-111; sing common/exceptions/error.go:54-67 |
+//! | L11c | a temporary error (EINTR, EMFILE, ENFILE, EAGAIN, ETIMEDOUT, and for accept ECONNRESET / ECONNABORTED) waits 5ms, doubling to at most 1s, logged `<err>, retrying in <delay>`, then accepts again | listener_tcp.go:113-121; net/net.go:547-560, error_unix.go:11-16; syscall/syscall_unix.go:134-140 |
+//! | L11d | a successful accept resets the delay | listener_tcp.go:127 |
+//! | L11e | any other error (also a closed error while not shut down) closes the listener, logs `tcp listener closed: <err>` and ends the loop | listener_tcp.go:123-125 |
+//! | L11f | the error text is the `*net.OpError` one: `accept tcp <listen addr>: accept4: <errno>` (`net.ErrClosed`: `use of closed network connection`) | net/net.go:496-517, fd_unix.go:171-177, tcpsock_posix.go:158-161 |
+//! | L11g | EINTR, ECONNABORTED and EAGAIN never reach the loop: `poll.FD.Accept` accepts again itself | internal/poll/fd_unix.go:610-631 |
+//! | L11h | the accepted socket: close-on-exec, TCP_NODELAY on, SO_KEEPALIVE on with TCP_KEEPIDLE 300s, TCP_KEEPINTVL 75s, TCP_KEEPCNT 9 (sing-box `TCPKeepAliveInitial` / `TCPKeepAliveInterval`, Go's default count); a failed option is ignored | listener_tcp.go:42-61; net/tcpsock.go:289-308, tcpsock_unix.go:12-31, tcpsockopt_unix.go:15-53, dial.go:19-26; sing-box constant/timeout.go:6-7 |
+//! | L11i | the connection's metadata: source = the peer address, origin destination = the socket's local address, each with an IPv4-mapped address unmapped | listener_tcp.go:132-142 |
+//! | L11j | `Close` marks the listener shut down before it closes the socket, so the loop blocked in accept ends silently (L11b) | listener.go:146-168 |
+//! | L11k | `tcListenerHandler.NewConnection`: no TC backend → the connection is closed; otherwise it is the backend's `newTCConnection` | tc_listener.go:17-26 |
+//!
+//! Port decisions (推断): a blocking `accept4` is woken for `Close` by `shutdown(SHUT_RDWR)`
+//! (Linux returns EINVAL to the blocked call), read as `net.ErrClosed` once shut down; the socket
+//! stays open (shared by `Arc`) until the loop has returned, as Go's fd reference count keeps it.
+//! The accepted socket is left blocking (Go makes it non-blocking for its poller); the consumer
+//! (ext's `newTCConnection`) sets its own mode.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use core_ebpf_selfbypass::{RawSock, SocketRegistry};
 
@@ -292,7 +323,9 @@ fn listener_backlog() -> i32 {
 pub struct ProdListener {
     pub network: ListenerNetwork,
     pub ipv6: bool,
-    fd: Option<OwnedFd>,
+    fd: Option<Arc<OwnedFd>>,
+    /// L11j: `Listener.shutdown`, shared with the accept loop
+    shutdown: Arc<AtomicBool>,
 }
 
 impl ProdListener {
@@ -338,12 +371,23 @@ impl ProdListener {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
         }
-        Ok(Self { network, ipv6, fd: Some(fd) })
+        Ok(Self { network, ipv6, fd: Some(Arc::new(fd)), shutdown: Arc::new(AtomicBool::new(false)) })
     }
 
     /// The socket, for the accept / read loop (b.4).
     pub fn socket(&self) -> Option<&OwnedFd> {
-        self.fd.as_ref()
+        self.fd.as_deref()
+    }
+
+    /// L11a: the accept side of a started TCP listener (`None` for UDP or once closed), sharing
+    /// the socket and the shut-down mark with this listener.
+    pub fn acceptor(&self) -> Option<TcpAcceptor> {
+        if self.network != ListenerNetwork::Tcp {
+            return None;
+        }
+        let fd = self.fd.clone()?;
+        let local = SocketAddr::new(listen_address(self.network, self.ipv6), self.local_port().ok()?);
+        Some(TcpAcceptor { fd, local, shutdown: self.shutdown.clone() })
     }
 }
 
@@ -391,8 +435,298 @@ impl InternalListener for ProdListener {
         self.fd.as_ref().map_or(-1, |f| f.as_raw_fd())
     }
     fn close(&mut self) -> Result<(), TcError> {
-        drop(self.fd.take());
+        // L11j: listener.go:147 `l.shutdown.Store(true)` before the socket is closed
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(fd) = self.fd.take() {
+            if self.network == ListenerNetwork::Tcp {
+                wake_accept(&fd);
+            }
+        }
         Ok(())
+    }
+}
+
+// ---- L11: the TCP accept loop ----
+
+/// One accepted connection with its L11i metadata (`adapter.InboundContext.{Source,
+/// OriginDestination}`).
+#[derive(Debug)]
+pub struct AcceptedConn {
+    pub fd: OwnedFd,
+    pub source: SocketAddr,
+    pub origin_destination: SocketAddr,
+}
+
+/// A failed accept as the loop sees it: `errno` `None` is `net.ErrClosed`; `text` is the
+/// `*net.OpError` text (L11f).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptFailure {
+    pub errno: Option<i32>,
+    pub text: String,
+}
+
+impl AcceptFailure {
+    /// L11f: `accept tcp <addr>: accept4: <errno>` / `accept tcp <addr>: use of closed network connection`
+    pub fn new(local: SocketAddr, errno: Option<i32>) -> Self {
+        let cause = match errno {
+            Some(e) => format!("accept4: {}", crate::error::KernelError::errno(e).message),
+            None => "use of closed network connection".to_string(),
+        };
+        Self { errno, text: format!("accept tcp {local}: {cause}") }
+    }
+
+    /// L11b: `E.IsClosed` (sing common/exceptions/error.go:54-67) over an accept error.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.errno, None | Some(libc::ECONNRESET) | Some(libc::EPIPE) | Some(libc::ENOTCONN))
+    }
+
+    /// L11c: `net.Error.Temporary()` of an accept `*net.OpError` (net.go:547-560).
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self.errno,
+            Some(libc::ECONNRESET)
+                | Some(libc::ECONNABORTED)
+                | Some(libc::EINTR)
+                | Some(libc::EMFILE)
+                | Some(libc::ENFILE)
+                | Some(libc::EAGAIN)
+                | Some(libc::ETIMEDOUT)
+        )
+    }
+}
+
+/// L11g: the errors `poll.FD.Accept` answers by accepting again (internal/poll/fd_unix.go:615-629;
+/// EAGAIN through the poller), so they never reach `loopTCPIn`.
+pub fn accept_retries_itself(errno: i32) -> bool {
+    matches!(errno, libc::EINTR | libc::ECONNABORTED | libc::EAGAIN)
+}
+
+/// The listener the loop accepts on (`net.Listener` as `loopTCPIn` uses it).
+pub trait AcceptSocket {
+    fn accept(&self) -> Result<AcceptedConn, AcceptFailure>;
+    /// `l.shutdown.Load()`
+    fn is_shut_down(&self) -> bool;
+    /// `l.tcpListener.Close()` after a fatal error (L11e).
+    fn close(&self);
+}
+
+/// L11c: the next retry delay (listener_tcp.go:114-118).
+pub fn next_accept_delay(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        Duration::from_millis(5)
+    } else {
+        (delay * 2).min(Duration::from_secs(1))
+    }
+}
+
+/// Go's `time.Duration.String` for the delays L11c produces (whole milliseconds up to 1s).
+pub fn go_delay_text(delay: Duration) -> String {
+    let ms = delay.as_millis();
+    if ms >= 1000 && ms % 1000 == 0 {
+        format!("{}s", ms / 1000)
+    } else if ms >= 1000 {
+        format!("{}s", delay.as_secs_f64())
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// L11a-L11e: listener_tcp.go:103-130 `loopTCPIn`. `sleep` is `time.Sleep`, `log` the logger's
+/// `Error`, `handle` the per-connection `go handleTCPConnection`.
+pub fn accept_loop(
+    socket: &dyn AcceptSocket,
+    sleep: &mut dyn FnMut(Duration),
+    log: &mut dyn FnMut(String),
+    handle: &mut dyn FnMut(AcceptedConn),
+) {
+    let mut delay = Duration::ZERO;
+    loop {
+        match socket.accept() {
+            Ok(conn) => {
+                delay = Duration::ZERO;
+                handle(conn);
+            }
+            Err(e) => {
+                if socket.is_shut_down() && e.is_closed() {
+                    return;
+                }
+                if e.is_temporary() {
+                    delay = next_accept_delay(delay);
+                    log(format!("{}, retrying in {}", e.text, go_delay_text(delay)));
+                    sleep(delay);
+                    continue;
+                }
+                socket.close();
+                log(format!("tcp listener closed: {}", e.text));
+                return;
+            }
+        }
+    }
+}
+
+/// L11i: `M.SocksaddrFromNet(addr).Unwrap()`
+pub fn unwrap_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
+/// L11h: `(level, option, value)` set on every accepted socket, in order (TCP_NODELAY, then
+/// `SetKeepAliveConfig`).
+pub const ACCEPTED_SOCKET_OPTIONS: [(i32, i32, i32); 5] = [
+    (libc::IPPROTO_TCP, libc::TCP_NODELAY, 1),
+    (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 300),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 75),
+    (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
+];
+
+/// L11j: wake a thread blocked in `accept4` on this socket (it returns EINVAL).
+fn wake_accept(fd: &OwnedFd) {
+    // SAFETY: shutdown(2) on a socket this process owns.
+    unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+}
+
+/// The accept side of a production TCP listener (or any listening stream socket).
+#[derive(Clone, Debug)]
+pub struct TcpAcceptor {
+    fd: Arc<OwnedFd>,
+    local: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl TcpAcceptor {
+    /// Over a listening stream socket bound to `local` (tests, and [`ProdListener::acceptor`]).
+    pub fn new(fd: OwnedFd, local: SocketAddr) -> Self {
+        Self { fd: Arc::new(fd), local, shutdown: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// L11j: what [`ProdListener`]'s close does: mark shut down, then wake the loop.
+    pub fn shut_down(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        wake_accept(&self.fd);
+    }
+
+    fn addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+        match storage.ss_family as i32 {
+            libc::AF_INET => {
+                // SAFETY: the kernel wrote a sockaddr_in.
+                let sin = unsafe { &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+                Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))),
+                    u16::from_be(sin.sin_port),
+                ))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: the kernel wrote a sockaddr_in6.
+                let sin6 = unsafe { &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+                Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)), u16::from_be(sin6.sin6_port)))
+            }
+            _ => None,
+        }
+    }
+
+    fn local_of(fd: &OwnedFd) -> Option<SocketAddr> {
+        // SAFETY: an all-zero sockaddr_storage is valid; getsockname fills at most `len` bytes.
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if unsafe { libc::getsockname(fd.as_raw_fd(), (&mut storage as *mut libc::sockaddr_storage).cast(), &mut len) }
+            != 0
+        {
+            return None;
+        }
+        Self::addr(&storage)
+    }
+}
+
+impl AcceptSocket for TcpAcceptor {
+    /// L11g/L11h/L11i over `accept4(SOCK_CLOEXEC)`.
+    fn accept(&self) -> Result<AcceptedConn, AcceptFailure> {
+        loop {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return Err(AcceptFailure::new(self.local, None));
+            }
+            // SAFETY: an all-zero sockaddr_storage is valid; accept4 fills at most `len` bytes.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let raw = unsafe {
+                libc::accept4(
+                    self.fd.as_raw_fd(),
+                    (&mut storage as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if self.shutdown.load(Ordering::SeqCst) {
+                    // L11j: woken by Close (EINVAL after shutdown) reads as net.ErrClosed
+                    return Err(AcceptFailure::new(self.local, None));
+                }
+                if accept_retries_itself(errno) {
+                    continue;
+                }
+                return Err(AcceptFailure::new(self.local, Some(errno)));
+            }
+            // SAFETY: `raw` is a fresh descriptor nobody else owns.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            for (level, option, value) in ACCEPTED_SOCKET_OPTIONS {
+                // SAFETY: `value` outlives the call and has the size given; errors are ignored
+                // as newTCPConn ignores them.
+                unsafe {
+                    libc::setsockopt(
+                        fd.as_raw_fd(),
+                        level,
+                        option,
+                        (&value as *const i32).cast(),
+                        std::mem::size_of::<i32>() as libc::socklen_t,
+                    )
+                };
+            }
+            let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            let source = Self::addr(&storage).unwrap_or(unspecified);
+            let origin = Self::local_of(&fd).unwrap_or(unspecified);
+            return Ok(AcceptedConn {
+                fd,
+                source: unwrap_socket_addr(source),
+                origin_destination: unwrap_socket_addr(origin),
+            });
+        }
+    }
+    fn is_shut_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+    fn close(&self) {
+        wake_accept(&self.fd);
+    }
+}
+
+/// L11a: `go l.loopTCPIn()` over `acceptor` on its own thread; `handle` runs for each accepted
+/// connection (it spawns or queues the work itself, as `go handleTCPConnection` does).
+pub fn spawn_accept_loop(
+    acceptor: TcpAcceptor,
+    mut log: impl FnMut(String) + Send + 'static,
+    mut handle: impl FnMut(AcceptedConn) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("tc-accept".into()).spawn(move || {
+        accept_loop(&acceptor, &mut std::thread::sleep, &mut log, &mut handle);
+    })
+}
+
+/// L11k: tc_listener.go:19-26 `tcListenerHandler.NewConnection`: without a TC backend the
+/// connection is closed (dropped); with one it is `newTCConnection`'s.
+pub fn tc_listener_new_connection<B>(
+    backend: Option<B>,
+    conn: AcceptedConn,
+    new_tc_connection: impl FnOnce(B, AcceptedConn),
+) {
+    match backend {
+        Some(b) => new_tc_connection(b, conn),
+        None => drop(conn),
     }
 }
 
