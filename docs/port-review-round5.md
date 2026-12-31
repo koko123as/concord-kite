@@ -2595,6 +2595,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **结论：代码通过，待 run 52970217279**（七作业全绿、build 作业 `api (daemon)` 无失败 → 通过，可入批 31）。
 
+**追记（review-r17c，22:3x）**：run 52970217279 读时（22:3x）concordd/core-ebpf-ext/core-ebpf-privileged-tc/panel success，core、core-ebpf 仍 in_progress；`build` 作业（needs core/core-ebpf/concordd/panel，跑 tests/api.rs daemon+cgi）尚未创建（确认）。结论不变：**待读**，build 作业 `api (daemon)`、`api (cgi)` 均无失败且七作业全绿 → 通过。另：本分支与 wip/feat/r17-l11-ext、fix/r17-d8-status-h7 在 native/concordd/tests/MIGRATION.md 末尾均为纯追加冲突（merge-tree 确认），合并时各段都留。
+
 ## §140 第十七轮：fix/r16-wire-nonblock @48e86b9（rejectBackend→selections、explainBPFPermissionError、D6a）→ **代码通过，待 run 52970527233**（review-r17b）
 
 对象：wire@261e21c → 6939cd2（L10/W4）→ 2fed58f（W3/E1–E5）→ 48e86b9（D6a F1–F5），14 文件 +575/−23。零 Go；对 wip/integrate/batch30@0d53a9e 及 r17-l11-ext@4434792 merge-tree 均无冲突（确认）。
@@ -2616,6 +2618,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **结论：代码通过，待 run 52970527233**（wip/ci/r17-wnb=48e86b9；七作业全绿 → 通过，可入批 31）。V2d-1（fix/r17-v2d1）尚未推送，未审。
 
+**追记（review-r17c，22:3x）**：run 52970527233 读时 core-ebpf-ext/privileged-tc/concordd/panel success，core、core-ebpf in_progress（确认），**待读**。b1b-b 另有合并 CI 52970946764（wip/ci/r17-wire-nonblock@05a0648 = 48e86b9 + fix/r17-v2d1@33b1e7d 的 merge，确认父提交），同样在跑；两 run 任一全绿即可放行本分支，V2d-1 见 §143。
+
 ## §141 第十七轮：wip/feat/r17-l11-ext @4434792（newTCConnection、prepareTCPacket、OOB 批分组，tc 侧纯规则）→ **代码通过（规则层），待 run 52970533380；ext 接线未到，暂不合**（review-r17b）
 
 对象：L11@4a70a82 → 4434792，3 文件 +858（tc/src/tc_conn.rs、tc_conn_tests.rs、lib.rs）。零 Go；对 batch30@0d53a9e、wire-nonblock@48e86b9 merge-tree 无冲突（确认）。
@@ -2627,3 +2631,43 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 待 ext 接线时须补（非本提交阻塞）：tc_listener.go:19-25 `NewConnection` 无 backend 时关闭连接；`routeMetadata` 的其余字段；udpNat 的 takeOwnership 分支（newTCPacket0 :82-91）。
 
 **结论：规则层代码通过，待 run 52970533380**（wip/ci/r17-l11ext=4434792）。按 §133，N3 与本分支须等 ext 侧「启动 accept 循环 + newTCConnection/UDP 收包接线」提交并审过后同批合；单独合入此提交无生产调用者，不建议先进批。
+
+**追记（review-r17c，22:3x）**：run 52970533380 读时 core-ebpf-ext/privileged-tc/concordd/panel success，core、core-ebpf in_progress（确认），**待读**。ext 接线与 UDP 读循环已推，审于 §142；§141 要求三处中「无 backend 关闭连接」已满足，其余见 §142。
+
+## §142 第十七轮：wip/feat/r17-l11-ext @cd1748c（ext accept 接线 54d6994、UDP 读循环 63a00b7、文档 cd1748c）→ **代码通过（TCP 接线 + UDP 读循环规则层），待 run 52971213329；§141 三处补充仍有两处待 b1b-a-2，与 N3 同批**（review-r17c）
+
+对象：4434792 → 54d6994 → 63a00b7 → cd1748c，11 文件 +548/−11（ext/src/tc_conn.rs 新、executor.rs、listener.rs、ext/Cargo.toml + 0005 lock 段；tc/src/tc_udp_loop.rs + tests 新、tc_listeners.rs）。零 Go（确认）。merge-tree 对 batch30@0d53a9e、wire-nonblock@48e86b9、d12@9d1c116 无冲突；对 netproxy@ea670e3 仅 MIGRATION.md 末尾纯追加冲突（确认）。CI：b1b-a 的 run 52971213329（wip/ci/r17-l11-ext-2@cd1748c，22:3x 在跑）、旧 run 52970423361（@54d6994，在跑），**待读**。
+
+### 142.1 ext 接线 54d6994（对 sing-box e04d310 tc_listener.go:19-26、tc_connection.go:29-56、listener_tcp.go:103-143、listener.go:104-111）
+- 确认：StartTcListeners 成功后为 tcp4/tcp6 各起一个 accept 循环（`listener.Start` → `go loopTCPIn`）；每个连接按次读 `CurrentTcBackend`（`h.inbound.tcBackend()`），`None` → `tc_listener_new_connection` 丢弃 `AcceptedConn` 即关 fd（= :20-23 `_ = conn.Close()`，§141 第一处已满足）。
+- 确认：`new_tc_connection` 失败返回 None → fd drop 关闭（:41-50）；成功后 return 句柄包 `OnceRelease`（Drop 也释放，tc_conn.rs:197-201），挂在 `OwnedTcp` 上随流关闭释放（:52 OnceClose）；fd 转 tokio 流失败时句柄随 drop 释放，不泄漏。
+- 确认：`spawn_blocking` 在引擎 runtime 上执行（查找可能等待发布者），blocking 线程内有 runtime 上下文，`TcpStream::from_std` 合法。
+- routeMetadata（routing_helpers.go:12-18）：Inbound=监听名（确认同 Tag）、Source/Destination=meta.source/destination（Remote/Local，确认）；InboundType 上游为 `ebpf`，kite 用 `InboundKind::TProxy`（推断可接受：concord 无 eBPF 类型，NetProxy 按 tag 路由；副作用是 `IN-TYPE,TPROXY` 规则会命中 eBPF 流，建议在 06 文档 L11 行注明）。ProcessInfo / SourceMACAddress（applyTCPAssignment :58-65）核心 FlowMeta 无字段，算出不传，已登记 gap（确认）。listener_tcp.go:133-138 的 `InboundDetour`（NetProxy 不用）与 `inbound connection from` info 日志未移植（推断非阻塞）。
+- **§141 第二处「routeMetadata 其余字段」：未全补**——`InboundInfo.addr/arrived` 为 None（mihomo tproxy 填监听地址，IN-PORT/IN-ADDR 规则依赖它；推断），留给 b1b-a-2；不阻塞 TCP 接线本身。
+- 非阻塞（推断）：① `start_tc_accept_loops` 在 `Handle::try_current()` 失败时只记 error 并返回 Ok，监听已开但无人 accept，连接会挂在 backlog；ext 由引擎 reconcile 在 runtime 内调用（0002 patch `ExtensionListeners::reconcile` → `listener.start()`），实际应有 runtime，但建议改为返回 Err 让启动失败可见。② tcp6 起循环失败时 tcp4 循环已在跑，返回 Err 后由 start 的 close 回滚关 fd、循环随 shutdown 结束（L11j），可接受。
+
+### 142.2 UDP 读循环 63a00b7（对 listener_udp.go:107-167、listener.go:146-168）
+- 确认：L11u1 16 KiB 包缓冲（sing buf.UDPBufferSize，NetProxy 无 with_low_memory）+ 1024 字节 OOB；L11u2 shutdown 且 E.IsClosed 静默结束；L11u3 其它错误关 socket、记 `udp listener closed: <err>`、结束，无重试；L11u5 Close 先置 shutdown 再 `shutdown(SHUT_RDWR)` 唤醒阻塞的 recvmsg（Linux 关 fd 不唤醒；对未连接 UDP，inet_shutdown 返回 ENOTCONN 但仍设 RCV_SHUTDOWN 并唤醒，推断成立，以 CI 用例为准）；EINTR/EAGAIN 重读。
+- **偏差须登记（非阻塞，推断）**：上游 Linux 上 `tcListenerHandler` 实现 `NewOOBPacketBatch`，且 `udpio.NewOOBPacketBatchReadWaiter`（oob_batch_linux.go:69-84）在 Linux 恒返回 created=true，所以生产实际走 `loopUDPInOOBBatch`（recvmmsg、`UDP_GRO=1`、`SO_RXQ_OVFL=1`、错误文本 `UDP listener closed: `、一批一次维护请求），单读路径在 Linux 不会走到。提交注释「upstream 在 reader 未创建时用单读」字面对但易误读；须在 06 文档/MIGRATION 写明「Linux 上游走批路径，kite 暂用单读；GRO 未开故无合并段」，待 B1d 接 udpNat 时再决定是否移植批读。
+- **§141 第三处 takeOwnership（newTCPacket0 :82-91）：未做**，ext 不起 UDP 循环（无 udpNat，B1d），06 文档已写明（cd1748c，确认）。属 B1d，不阻塞本批。
+
+**结论：代码通过，待 run 52971213329**（七作业全绿 → 通过）。按 §133，与 N3（wip/feat/b1b-n3-embed@f2c7574）同批合；b1b-a-2 若在本头上再推 §141 补充（addr/arrived、try_current 报错等），以其最新头 + 新 run 为准复核增量即可。
+
+## §143 第十七轮：fix/r17-v2d1 @33b1e7d（V2d-1：replaceCIDRPolicyMap 先插后删）→ **通过（代码），待 run 52970946764**（review-r17c）
+
+对象：d8c5c78 → af63389 → 33b1e7d，3 文件 +107/−54（config/src/ruleset.rs、tc/src/populate.rs 注释、tc/tests/goref_tc_policy_v2d.rs）。零 Go（确认）。
+
+- 对 sing-ebpf 57b271b internal/core/policy_runtime.go:192-244（确认）：delta 为空直接返回；additions 先以 NOEXIST 插入，EEXIST 跳过，其它错误（满 map 的 ENOSPC）→ `rollbackCIDRPolicyMap(added, nil)`；再删 removals，ENOENT 跳过，其它错误 → `rollback(added, removed)`。kite 去掉了容量预删，`_capacity` 不读，`replace_cidr_policy_map_with_capacity` 转调新 `replace_cidr_policy_map`。上游批量 update/delete 首个 EEXIST/ENOENT 后逐条回退，结果集与逐条执行相同（推断，注释已写）。
+- rollback 顺序对 :286-301（确认）：先 BPF_ANY 放回 removed，再删 added（ENOENT 忽略），错误按序累积；kite 文本去重沿用 sing E.Errors（既有）。
+- 单测：满 map 交换被拒并回滚到 current、无预删（log 仅 `ins`）；容量 3 时第一项进、第二项拒、第一项删回；容量 4 成功；FailAfter 覆盖删失败 + 放回失败的错误顺序；capacity 不影响结果（确认读码）。goref_tc_policy_v2d 的 Trie 恢复真实 `cap`，满插返回 ENOSPC 文本，CK_V2D_CAPACITY 已删（确认）。
+- 非阻塞（推断）：`replace_dual_stack_cidr_policy`（ruleset.rs:487-498）仍读 `capacity()` 传给不读它的参数，可后续删参数与 `PrefixSetMap::capacity`；不影响行为。
+
+**结论：代码通过**。CI 以 b1b-b 的合并 run 52970946764（wip/ci/r17-wire-nonblock@05a0648 = wire-nonblock 48e86b9 + 33b1e7d）为准，**待读**（core-ebpf 作业须见 ruleset 三个 V2d 用例与 goref_tc_policy_v2d ok）；全绿 → 与 wire-nonblock 同入批 31。
+
+## §144 第十七轮：fix/r17-d8-status-h7 @b5bec5c（§134.2 H7 注释 + MIGRATION 登记）→ **通过**（review-r17c）
+
+- 只改 ext/src/diagnostics.rs 模块注释与 native/concordd/tests/MIGRATION.md 新节，零 Go、无代码改动（确认）。
+- 引用核对（确认）：daemon/started_service.proto:892-896 `EBPFDiagnosticsResponse{inbounds, kernelRuntime, schemaVersion}`；cmd_api_ebpf.go:37-41 protojson `UseProtoNames`+`EmitUnpopulated`；NetProxy dfa0788 仅 module.yaml 有 `schemaVersion`（模块清单字段，非诊断），无 `kernelRuntime`/GET /ebpf 消费者。MIGRATION 新节有标题+表头，格式合规（§137 ③ 的问题此处没有）。
+- 对 batch30@0d53a9e 仅 MIGRATION.md 末尾纯追加冲突，两段都留（确认）。无需 CI（注释+文档；合入批后随批 run 覆盖）。
+
+**结论：通过，可入批 31**。
