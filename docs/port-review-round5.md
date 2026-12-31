@@ -3418,3 +3418,43 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 1327694 只删未用常量 `RTM_NEWADDR`（确认）。
 - **080c791、1327694 通过（维持 §181），§175 已关闭。**
 - CI：wip/ci/r20-b5-routeset-1 run 52991849887（@1327694，全量）core、core-ebpf、ext、privileged-tc、concordd、panel 六作业 success，build in_progress（23:57 读）（确认）。build 出结果后按 ck-cgi14 读 VERDICT 即可决定 B5 是否随下批（推断）。
+
+## §184 第二十轮：审 udp-recovery bb91ebd+26f7c9f（UDPRecoveryScheduler UR1–UR19、释放读取器 RL1–RL5、定案④）；CI 52992668949、52993848047（机动-r20 第 5 段，约 00:00 CST）
+
+范围：wip/feat/r20-udp-recovery 1866217..26f7c9f，config 新增 `udp_recovery.rs`（1276 行）+ 测试 788 行、`udp_release.rs` 309 行，`cgroup_network.rs` +52。对照 sing-ebpf 57b271b `runtime/udp_recovery.go:171-711`、`runtime/udp_destroy.go:15-82`，sing-box e04d310 `protocol/ebpf/lifecycle_start.go:464-484`、`cgroup_recovery.go:12-94`、`lifecycle_close.go:109-127`、`diagnostics_snapshot.go:252-256`。
+
+### bb91ebd（UR1–UR19）
+| # | 对照 | 结论 |
+|---|---|---|
+| UR1 | udp_recovery.go:257-295 默认值（30 s / 1024 / 1024 / 100 ms / 10 s / 10 s / 1 s / destroy 30 s；SweepBudget 只在 0 时替换）；cgroup_recovery.go:12-24 MaxIdle 30 s + EnableDestroyNotifications | 一致（确认） |
+| UR2 | :110-169 JSON 30 个名字：三处 rename（candidate_duplicates、destroy_loss_incidents、destroy_queue_overflows、destroy_reader_failures 为四处）+ 三个 omitempty 字符串；`kernel_event_drops_known` 初值 false | 一致（确认逐个对 json tag；单测断 27 键 + reclaim_backend） |
+| UR3 | :171-180 sweep 计数 | 一致（确认） |
+| UR4 | :182-221 reclaim：退避窗口内不调后端、返回 Complete+存储的 skip 原因；liveness/scanned 先累加；not_required 清退避并 leave pressure；其他 skip 计数、存原因、`min(max(fb, 2·d), max(fb, 5min))`、重置 traversal；扫描清退避并计数 | 一致（确认） |
+| UR5 | :223-246 投影 `entries + reclaims·interval/elapsed`（interval=watchdogNS，≤0 用 fallback），封顶 capacity，70/50/3 滞回 | 一致（确认）；u128 防溢出比 Go 更稳 |
+| UR6 | :300-331 Start：只一次、stop 后不可再启；event-driven 设 cgroup_release/watchdog/队列并把 pendingExpiry 变 wake；否则 socket_diag、fallback 间隔、丢 pending | 一致（确认） |
+| UR7 | :356-384 Enqueue：stopped 或无队列 → false；满 → 计 overflow、hook(now)、RequestSweep | 一致（确认） |
+| UR8 | :386-432 合并唤醒；sweep/reader 唤醒只在 event-driven；ReaderFailed 总计数；RequestExpirySweep 启动前存 pending、stopped 后丢 | 一致（确认） |
+| UR9 | :333-351、:460-472 Stop：join worker 后清队列/wake/pending；并发第二个 Stop 等 `finished`；watchdogNS 归 0 | 一致（确认）；start 释放锁后才存 handle，若 stop 插在中间则 handle 为 None，靠 `finished` 等待，不死锁（确认推算） |
+| UR10–UR15、UR18 | :545-711 runEventDriven：事件入截止堆（满则 deadlineOverflow+followup+sweep）；sweepWake/expiryWake/continuation/lossFollowup/readerError/fallback/timer/watchdog 各分支；`scheduleLossFollowup` :571-585、`runSweep` :592-634（关闭后端清 pass 状态、未完成等 continuation、完成后按 latestFollowupDue 重臂/挂起）；删除失败且后端未关 → debug + continuation；watchdog 读 drop 计数、失败标 unknown、变化 → followup+sweep；从不 reclaim | 逐分支一致（确认读码）；`after()` 对 `max(delay, 1ms)`；堆按 deadline 最小、同值按入队序（Go heap 不稳定，Rust 更确定，无害） |
+| UR16 | :474-543 runFallback 维护：sweep → 有 reclaimer 且 sweep 成功才 reclaim；complete 取与；pressure = reclaimPressure && 未 skip；job.Finish | 一致（确认）；`maintenanceJob` :539-543 参数（Watchdog=fallback、Continuation=Cooldown=continuation、Pressure、MaxFailures 5）由 `config.maintenance()` 提供（推断，未逐字段核） |
+| UR17 | udp_destroy.go:28-82 + :482-519：关/不支持/打开失败存原因；打开 → sock_diag_destroy + destroy watchdog；cookie 计数、reclaimed 计数、成功则跳过维护；失败 → 停源、存原因、回 socket_diag 与 fallback 间隔；ENOBUFS(105)/EMSGSIZE(90) 计 loss 并唤醒；cookie 队列满计 overflow+loss | 一致（确认）；读线程在 cancelled 时退出、worker 先 `reader.close()` 再 join，对 Go `context.AfterFunc(ctx, closeReader)` + `<-done`（确认） |
+| UR19 | sing-box cgroup_recovery.go:24-31 hooks（`<op>: <err>`、overflow 计数 + 最新纳秒时间）；diagnostics_snapshot.go:252-256 计数照抄、时间非 0 才填 | 一致（确认） |
+- 文档里写明的两处差异（select 随机 → 固定顺序、ticker 相位 → 处理时刻 + 间隔）可接受，同 §170 定案②「遍历顺序固定」（确认）。另：一次 step 里所有事件共用同一个 `now`（Go 每个事件各自 `time.Now()`），截止时间最多差一次唤醒的处理时长，可接受（推断）。
+
+### 26f7c9f（RL1–RL5、定案④）
+| # | 对照 | 结论 |
+|---|---|---|
+| RL1 | lifecycle_start.go:465-468 只在 `ringbuf` 模式起读取线程，并计入 wait group | 一致（确认）；backend==nil 分支由调用方类型保证 |
+| RL2 | :480-481 先 `udpNat.ReleaseSocket(cookie)` 再 enqueue | 一致（确认，rl2 断顺序） |
+| RL3 | :472-478 `os.ErrClosed`/EOPNOTSUPP 静默结束；其他 → Warn `read cgroup eBPF UDP socket-release event: <err>` + `signalCgroupRecoveryReaderError` 后结束 | 一致（确认） |
+| RL4 | lifecycle_close.go:114-120：stopScheduler → backend.Close → `cgroupReleaseWait.Wait()` → IsClosed | **定案④满足**：`close_cgroup_backend_owner` 在 `backend.close()` 后、`is_closed()` 前调 `wait_release_readers`，rl4 用日志断言 `scheduler stopped → backend closed → reader ended → is_closed`（确认） |
+| RL5 | cgroup_recovery.go:60-94 enqueue/sweep/reader-failure 转给正在运行的调度器，无调度器时丢弃 | 一致（确认）；`ExpirySweeper` 新增三个默认方法，编码 2 已有实现者不受影响（确认） |
+- 锁：`scheduler()` 在槽锁内只克隆 Arc，转发在锁外；`wait_release_readers` 用 `mem::take` 取出句柄后释放锁再 join，读取线程在 join 期间仍可进槽锁，不会死锁（确认读码）。`slot.start` 在槽锁内调 `scheduler.start`，对 Go 在 `cgroupRecoveryAccess` 内 Start（:33-45）；调度器 start 不取槽锁（确认）。
+
+### 非阻塞（推断）
+- `thread::Builder::spawn(..).expect(..)` 三处（recovery worker、destroy reader、release reader）在线程创建失败时 panic，Go 的 goroutine 不会失败。守护进程里建议接线时改成返回错误/记 warn 并按「未启动」处理；不影响当前移植的行为对照。
+- 生产接线未做：仓库里除本模块单测外没有调用 `UdpRecoveryScheduler::new` / `start_cgroup_udp_release_reader` / `cgroup_recovery_hooks`（`git grep` 确认）；需等编码 2 的 cgroup 后端实现 `UdpRecoveryBackend`/`UdpReleaseSource` 后在 ext 接（`udp_timeout > 0` 门控、`mode == "ringbuf"`、快照 `overflow.apply`）。
+- 合并：26f7c9f 与 wip/feat/r19-cgroup-backend@f9bd6d0、wip/integrate/batch35 各自 `git merge-tree` 无冲突；零 Go（确认）。依赖 cgroup 线（基于 1866217），须在其后合（推断，同编码 3）。
+
+- **bb91ebd、26f7c9f 通过，无需修；定案④满足。**
+- CI：wip/ci/r20-udp-recovery-1 run 52992668949（@bb91ebd）五绿、core 在跑；wip/ci/r20-udp-recovery-2 run 52993848047（@26f7c9f，全量，本段 dispatch）panel 绿、其余在跑（00:00 读）（确认）。
