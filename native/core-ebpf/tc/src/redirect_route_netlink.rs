@@ -44,7 +44,11 @@ use core_ebpf_runtime_core::ownership::{
 use crate::redirect_route::{prefix_has_other_users, redirect_route_user_name, RouteView, REDIRECT_ROUTE_MUTEX};
 use core_ebpf_runtime_core::cleanup::{join_errors, SingError};
 
+use crate::redirect_route::LOCAL_ROUTE_PROTOCOL;
 use crate::redirect_route::{reclaim_deletes_routes, AF_INET as FAMILY_INET, AF_INET6 as FAMILY_INET6};
+use crate::redirect_route_interface::{
+    install_request, public_route_destination, InterfaceAddress, InterfaceRouteOps, LinkEntry, LocalInterfaceRoute,
+};
 use crate::redirect_route_set::{delete_local_route, list_redirect_routes, AddressEntry, NlError, RouteSetOps};
 use crate::routing::{parse_route_attrs, route_destination};
 
@@ -275,6 +279,178 @@ impl RouteSetOps for NetlinkRouteSet {
     fn release_users(&mut self, mut users: Vec<InstanceSlot>) -> Result<(), String> {
         close_instance_slots(&mut users);
         Ok(())
+    }
+}
+
+/// IR14: netlink_dump.go:166-176 `eachNetlinkAttribute`: attributes until one is malformed, the
+/// type without its two flag bits.
+pub fn each_attribute(mut data: &[u8], mut visit: impl FnMut(u16, &[u8])) {
+    while data.len() >= 4 {
+        let length = u16::from_ne_bytes([data[0], data[1]]) as usize;
+        if length < 4 || length > data.len() {
+            return;
+        }
+        visit(u16::from_ne_bytes([data[2], data[3]]) & 0x3fff, &data[4..length]);
+        data = &data[((length + 3) & !3).min(data.len())..];
+    }
+}
+
+const IFINFOMSG_LEN: usize = 16;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_EXT_MASK: u16 = 29;
+const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
+const IFA_FLAGS: u16 = 8;
+const RTM_GETLINK: u16 = 18;
+const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+const NLM_F_REPLACE: u16 = 0x100;
+
+/// IR14: netlink_dump.go:354-378 `dumpLinks`' entry.
+pub fn parse_link_entry(payload: &[u8]) -> Option<LinkEntry> {
+    if payload.len() < IFINFOMSG_LEN {
+        return None;
+    }
+    let mut entry = LinkEntry {
+        index: i32::from_ne_bytes(payload[4..8].try_into().ok()?),
+        flags: u32::from_ne_bytes(payload[8..12].try_into().ok()?),
+        kind: String::new(),
+    };
+    each_attribute(&payload[IFINFOMSG_LEN..], |t, value| {
+        if t != IFLA_LINKINFO {
+            return;
+        }
+        each_attribute(value, |info, data| {
+            if info == IFLA_INFO_KIND {
+                let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+                entry.kind = String::from_utf8_lossy(&data[..end]).into_owned();
+            }
+        });
+    });
+    Some(entry)
+}
+
+/// IR14: netlink_dump.go:300-343 `dumpAddresses`' entry for `family`.
+pub fn parse_interface_address(payload: &[u8], family: u8) -> Option<InterfaceAddress> {
+    if payload.len() < IFADDRMSG_LEN || payload[0] != family {
+        return None;
+    }
+    let mut flags = u32::from(payload[2]);
+    let mut address = None;
+    let mut local = None;
+    each_attribute(&payload[IFADDRMSG_LEN..], |t, value| match t {
+        IFA_ADDRESS => address = ip_of(value),
+        IFA_LOCAL => local = ip_of(value),
+        IFA_FLAGS => flags = if value.len() >= 4 { u32_of(value).unwrap_or(0) } else { 0 },
+        _ => {}
+    });
+    Some(InterfaceAddress {
+        link_index: u32::from_ne_bytes(payload[4..8].try_into().ok()?) as i32,
+        local: local.or(address)?,
+        scope: payload[3],
+        flags,
+    })
+}
+
+/// IR14: route_linux.go:1355-1377 `RouteGet`'s rtmsg and RTA_DST.
+pub fn route_get_request(destination: IpAddr) -> ([u8; RTMSG_LEN], Vec<u8>) {
+    let mut m = [0u8; RTMSG_LEN];
+    m[0] = if destination.is_ipv4() { FAMILY_INET } else { FAMILY_INET6 };
+    m[1] = if destination.is_ipv4() { 32 } else { 128 };
+    m[8..12].copy_from_slice(&RTM_F_LOOKUP_TABLE.to_ne_bytes());
+    (m, ip_bytes(destination))
+}
+
+/// IR14: the RTA_OIF of a `RouteGet` answer (0 without one).
+pub fn route_get_link_index(payload: &[u8]) -> i32 {
+    let mut index = 0;
+    if payload.len() >= RTMSG_LEN {
+        each_attribute(&payload[RTMSG_LEN..], |t, value| {
+            if t == RTA_OIF {
+                index = u32_of(value).unwrap_or(0) as i32;
+            }
+        });
+    }
+    index
+}
+
+fn core_dump<T>(
+    request_type: u16,
+    header: &[u8],
+    attributes: &[(u16, u32)],
+    mut decode: impl FnMut(&[u8]) -> Option<T>,
+) -> Result<Vec<T>, String> {
+    let collected = std::cell::RefCell::new(Vec::new());
+    crate::delivery_netlink::netlink_dump::netlink_dump(
+        request_type,
+        header,
+        attributes,
+        || collected.borrow_mut().clear(),
+        |payload| {
+            collected.borrow_mut().extend(decode(payload));
+            true
+        },
+    )
+    .map_err(|e| e.message)?;
+    Ok(collected.into_inner())
+}
+
+impl InterfaceRouteOps for NetlinkRouteSet {
+    /// netlink_dump.go:354-378 `dumpLinks`.
+    fn links(&mut self) -> Result<Vec<LinkEntry>, String> {
+        core_dump(RTM_GETLINK, &[0u8; IFINFOMSG_LEN], &[(IFLA_EXT_MASK, RTEXT_FILTER_SKIP_STATS)], parse_link_entry)
+    }
+
+    /// netlink_dump.go:300-343 `dumpAddresses(family, 0, …)`.
+    fn interface_addresses(&mut self, family: u8) -> Result<Vec<InterfaceAddress>, String> {
+        let mut header = [0u8; IFADDRMSG_LEN];
+        header[0] = family;
+        core_dump(RTM_GETADDR, &header, &[], |p| parse_interface_address(p, family))
+    }
+
+    /// netlink_dump.go:214-243 `dumpRoutes(family, {table: local, protocol: 83})`; a kernel
+    /// without the table answers ENOENT, which is no route.
+    fn local_protocol_routes(&mut self, family: u8) -> Result<Vec<RouteView>, String> {
+        let mut header = [0u8; RTMSG_LEN];
+        header[0] = family;
+        header[4] = libc::RT_TABLE_LOCAL;
+        header[5] = LOCAL_ROUTE_PROTOCOL;
+        let collected = std::cell::RefCell::new(Vec::new());
+        let r = crate::delivery_netlink::netlink_dump::netlink_dump(
+            RTM_GETROUTE,
+            &header,
+            &[],
+            || collected.borrow_mut().clear(),
+            |payload| {
+                collected.borrow_mut().extend(parse_route_view(payload));
+                true
+            },
+        );
+        match r {
+            Ok(()) => {}
+            Err(e) if e.errno == Some(libc::ENOENT) => return Ok(Vec::new()),
+            Err(e) => return Err(e.message),
+        }
+        let table = Some(libc::RT_TABLE_LOCAL as u32);
+        Ok(filter_route_views(collected.into_inner(), family, table, Some(LOCAL_ROUTE_PROTOCOL)))
+    }
+
+    /// redirect_route_interface.go:287-297 `publicRouteInterface`.
+    fn public_route_interface(&mut self, family: u8) -> i32 {
+        let (m, dst) = route_get_request(public_route_destination(family));
+        match execute(RTM_GETROUTE, NLM_F_REQUEST, &m, &[(RTA_DST, &dst)], RTM_NEWROUTE) {
+            Ok(answers) => answers.first().map_or(0, |(_, p)| route_get_link_index(p)),
+            Err(_) => 0,
+        }
+    }
+
+    /// redirect_route_interface.go:371-395 `installLocalInterfaceRoute`.
+    fn install_interface_route(&mut self, route: &LocalInterfaceRoute, replace: bool) -> Result<(), NlError> {
+        let (m, attrs) = install_request(route).map_err(|e| NlError::new(None, e.to_string()))?;
+        let exclusive = if replace { NLM_F_REPLACE } else { NLM_F_EXCL };
+        let borrowed: Vec<(u16, &[u8])> = attrs.iter().map(|(t, d)| (*t, d.as_slice())).collect();
+        execute(RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | exclusive, &m, &borrowed, 0)
+            .map(|_| ())
+            .map_err(nl)
     }
 }
 

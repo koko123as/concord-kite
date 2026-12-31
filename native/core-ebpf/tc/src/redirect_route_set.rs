@@ -10,8 +10,8 @@
 //! `redirect_route_reclaim.go::{listRedirectRoutes (99-120), redirectPrefixHasOtherUsers
 //! (125-132)}`. The kernel side (rtnetlink dumps, add / delete, the instance mutex and slots) sits
 //! behind [`RouteSetOps`]; the system implementation follows. The per-interface routes
-//! (`redirect_route_interface.go::ReconcileInterfaceRoutes`) are not ported yet, so the set owns
-//! no interface routes here.
+//! (`redirect_route_interface.go::ReconcileInterfaceRoutes`) are in
+//! [`crate::redirect_route_interface`] (IR1–IR14); the set owns them and removes them on close.
 //!
 //! Behaviour list (one test each, in `redirect_route_set_tests.rs`):
 //!
@@ -36,6 +36,9 @@ use core_ebpf_runtime_core::cleanup::{join_errors, SingError};
 use crate::redirect_route::{
     candidate_family, is_redirect_route, loopback_route, prefix_from_dst, RouteView, LOCAL_ROUTE_PROTOCOL,
     LOOPBACK_ROUTE_PROTOCOL,
+};
+use crate::redirect_route_interface::{
+    delete_local_interface_route, reconcile, InterfaceRouteOps, LocalInterfaceRoute,
 };
 
 /// An interface address as the address dump reports it (`addressEntry`).
@@ -239,11 +242,13 @@ pub fn list_redirect_routes<O: RouteSetOps>(
     Ok(by_prefix)
 }
 
-/// redirect_route.go:22-32 `LocalRouteSet` (without the per-interface routes).
+/// redirect_route.go:22-32 `LocalRouteSet`.
 pub struct LocalRouteSet<S> {
     prefixes: Vec<Prefix>,
     users: Vec<S>,
     routes: Vec<RouteView>,
+    /// The per-interface routes `ReconcileInterfaceRoutes` installed or adopted, in a fixed order.
+    interface_routes: Vec<LocalInterfaceRoute>,
     closing: bool,
 }
 
@@ -252,7 +257,13 @@ impl<S> LocalRouteSet<S> {
     pub fn new<O: RouteSetOps<Slot = S>>(ops: &mut O, prefixes: &[Prefix]) -> Result<Self, SingError> {
         let loopback = ops.loopback_index().map_err(|e| cause(e, "find loopback interface"))?;
         let _mutex = ops.lock().map_err(SingError::new)?;
-        let mut set = LocalRouteSet { prefixes: Vec::new(), users: Vec::new(), routes: Vec::new(), closing: false };
+        let mut set = LocalRouteSet {
+            prefixes: Vec::new(),
+            users: Vec::new(),
+            routes: Vec::new(),
+            interface_routes: Vec::new(),
+            closing: false,
+        };
         for prefix in prefixes {
             let user = match ops.acquire_user(prefix) {
                 Ok(user) => user,
@@ -290,6 +301,23 @@ impl<S> LocalRouteSet<S> {
 
     pub fn is_closing(&self) -> bool {
         self.closing
+    }
+
+    /// The per-interface routes the set installed or adopted and still owns.
+    pub fn interface_routes(&self) -> &[LocalInterfaceRoute] {
+        &self.interface_routes
+    }
+
+    /// IR7–IR9: redirect_route_interface.go:81-137 `ReconcileInterfaceRoutes`: whether any route
+    /// changed, and the joined error (the flag stands even with an error, as Go returns both).
+    pub fn reconcile_interface_routes<O: InterfaceRouteOps<Slot = S>>(
+        &mut self,
+        ops: &mut O,
+    ) -> (bool, Option<SingError>) {
+        if self.closing || self.prefixes.is_empty() {
+            return (false, None);
+        }
+        reconcile(ops, &self.prefixes, &mut self.interface_routes)
     }
 
     /// RS8/RS9: redirect_route.go:133-148 `Close`.
@@ -351,12 +379,21 @@ impl<S> LocalRouteSet<S> {
 
     /// redirect_route.go:204-214 `forgetPrefixLocked`.
     fn forget_prefix(&mut self, prefix: &Prefix) {
+        self.interface_routes.retain(|route| route.prefix != *prefix);
         self.routes.retain(|route| prefix_from_dst(route.dst) != Some(*prefix));
     }
 
     /// redirect_route.go:218-242 `closeOwnedLocked`.
     fn close_owned<O: RouteSetOps<Slot = S>>(&mut self, ops: &mut O) -> Result<(), SingError> {
         let mut route_err: Option<SingError> = None;
+        let mut kept = Vec::new();
+        for route in std::mem::take(&mut self.interface_routes) {
+            if let Err(e) = delete_local_interface_route(ops, &route) {
+                route_err = join([route_err, Some(SingError::new(e.text))]);
+                kept.push(route);
+            }
+        }
+        self.interface_routes = kept;
         if !self.routes.is_empty() {
             let mut remaining = Vec::new();
             for route in self.routes.iter().rev() {
@@ -380,16 +417,16 @@ impl<S> LocalRouteSet<S> {
         if let Some(e) = route_err {
             return Err(e);
         }
-        if !self.routes.is_empty() {
+        if !self.routes.is_empty() || !self.interface_routes.is_empty() {
             return Ok(());
         }
         let users = std::mem::take(&mut self.users);
         ops.release_users(users).map_err(SingError::new)
     }
 
-    /// RS11: redirect_route.go:254-261 `IsClosed`.
+    /// RS11 / IR12: redirect_route.go:254-261 `IsClosed`.
     pub fn is_closed(&self) -> bool {
-        self.routes.is_empty() && self.users.is_empty()
+        self.routes.is_empty() && self.interface_routes.is_empty() && self.users.is_empty()
     }
 }
 
