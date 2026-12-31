@@ -3826,3 +3826,56 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 45 审查：过**（LN1–LN4、G2/G4/G5、SD9 行为清单齐、上游行号均对；差异 5 条均可接受；无正确性/死锁问题）。合入前提：编码2 快通道 run 53045868185（@ffa85b1）、53046155123（@3113b1f）、53046315012（@2102983，core-ebpf/ext/privileged-tc 三绿）VERDICT GREEN（确认 ck-cgi14），批 45 预跑 jobs=all 全部非跳过作业绿。
 - 编码1 的 138df56 及须修项提交不在本批，留批 46（确认）。
 - CI 与推送：批 45 预跑 run 53049577847（wip/ci/m-r25-2 @761556a，jobs=all）panel/concordd/core/core-ebpf/core-ebpf-ext/core-ebpf-privileged-tc/build 七作业全绿，VERDICT: GREEN（确认）。批 45 = b5c67ce → 761556a（merge 2102983，无冲突）；**已推入** integrate/ebpf b5c67ce → 761556a（快进，只推一次）（确认）。下一节 §195。
+
+## §195 第二十五轮：批 46 审查（编码1 B6 761556a..a2fe159：§193 须修 1–5、send_msg 去重、特权用例；编码2 2102983..a4412a3：cgroup 诊断 CD1–CD6/C1–C3）（机动-r25，非作者线，约 07:10 CST）
+
+### 范围（确认）
+- 编码1 wip/feat/r19-b6-dataplane @a2fe159，相对 248f8f3 新增：f6d745d（diagnostics_snapshot 文档）、138df56（合 integrate 486af98=批 43，冲突仅文档注释）、5a3a9de（send_msg 去重 US1–US2）、c80b1f9 + 9b75cf5（特权用例 SE1–SE7）、022ecdf（上游 udp_state_test.go:138-182 两用例）、2c96177（MIGRATION.md）、e0f16b4（基线/行号/并发差异登记）、a2fe159（SU-E4/SU-E5 单测）。快通道 run 53049580130（wip/ci/c1-r25-5 @a2fe159）ext/core-ebpf/privileged-tc 三绿，VERDICT GREEN（确认 ck-cgi14）。
+- 编码2 wip/feat/r19-cgroup-backend @a4412a3（在 2102983 之上一个提交，10 文件 +550/−9）。快通道 run 53049841034（wip/ci/c2-r25-4 @a4412a3）三绿，VERDICT GREEN（确认 ck-cgi14）。
+- 两线均无删测；新增函数均有单测（确认读 diff）。
+
+### 编码1：§193 须修 1–5 落实情况
+1. **部分落实**（确认）：a2fe159 加 sue4_new_packet_reaches_the_core_through_new_session（new_packet→NAT→new_session→SharedForward，断言 inbound 名、源=客户端、目的=original、一会话一核心流、第二包走表）、sue4_shared_reply_writes_through_the_session_and_ends_it（poll_write_back 写回、另一源 reserve 回复 token、无监听器时发送失败、session_ended 释放两 flow）、sue5_no_started_udp_listener_starts_no_loop（start_shared_udp_loops 无监听器 Ok）。**缺**：SharedReply 收到域名目的时回 `InvalidInput`（shared_udp.rs 中 "shared eBPF UDP reply from a domain"）无用例 → 留须修 M1。
+2. **落实**（确认）：022ecdf 移植 `TestSharedUDPClientTableSeparatesIngressInterfaces`（:138-158）、`TestSharedUDPClientStateReplacementKeepsNewBindings`（:160-182），提交说明写名。
+3. **落实**（确认）：2c96177 在 native/concordd/tests/MIGRATION.md 登记 `sp1_udp_refused_before_listeners`，去向写到 sp2_sp9_close_listeners_and_udp_nat 与 SU-E5。
+4. **落实**（确认）：e0f16b4 在 shared_udp.rs 模块头登记 4 条并发差异（写回同步取接口锁阻塞 tokio worker、读循环每包取接口锁、无 sendmmsg、监听器 Mutex 串行）。可选优化（ArcSwap/RwLock）未做，写为差异即可，不另要决定（推断）。
+5. **落实**（确认）：shared_udp.rs/shared_packet.rs/shared_udp_state.rs 写明所引文件 e04d310 = 8fcc403；SP9 补 @8fcc403:63-65、178-191、212（executor.rs、shared_rewrite_prod.rs、其测试）。
+
+### 编码1：c1.md 差异清单逐条
+- **A1** connectedBinding 由 atomic.Pointer 改为 RwLock 内字段：写入点一致，读者所见值一致，只多一次读锁 → **可接受**（确认语义，开销为推断）。
+- **B1** 未接 NewOOBPacketBatch，逐包 NewPacket：与 TC 监听器 D6 同，按包分派结果相同 → **可接受**（推断）；做 recvmmsg 时再接。
+- **B2** 写不取 lifecycleAccess.RLock，改由 send 时取监听器集合锁：与 close 竞争时回 "listener is unavailable"，与 Go 在已关闭集合上 writeUDP 结果一致 → **可接受**（确认读 ListenerSend 与 close 路径）。
+- **B5** 批写恒走逐包 sendmsg 回退，无 sendmmsg：结果相同仅性能差，已在 e0f16b4 登记 → **可接受**，列性能待办（确认）。
+
+### 编码1：send_msg 去重（5a3a9de）
+- 新 core_ebpf_tc::udp_send::send_msg 与删去的 ext shared_udp::send_msg、cgroup_udp_packet::send_msg 逐行相同（sockaddr_in/in6 含 scope_id、控制消息空则不设、errno 原样），**语义不变**（确认逐行比对）。两个 ListenerSend 仍按源族取监听器、无监听器回 None；放在 tc crate 理由（tc 已依赖 libc，udp-nat 不宜加）成立（推断）。
+- 测试迁移不删：g6_send_msg_delivers→tc us1_g6_send_msg_delivers_with_packet_info、sue6_send 的 sendmsg 半段→us1_sue6_send_without_control，新增 us1_send_msg_ipv6、us2_send_msg_error_is_errno、g6_listener_send_without_listener_is_none（确认）。
+
+### 编码1：特权用例（c80b1f9/9b75cf5）
+- SE1–SE5（shared_udp_e2e_tests）、SE6 jb4（per-CPU shared_stats 求和/回绕/越界）、SE7 sp8（生产 prepare 的后端为唯一 packet_rewrite 目标）：内容合理（确认读）。**未挂 TC 改写**，客户端看到的是 token 源而非 original——真正 veth+netns 端到端仍缺（确认）。
+- **问题（待办）**：jb4、sp8 在 KITE_EBPF_PRIV=1 下缺 shared_network.o 时 `eprintln!("skipped…"); return;` 静默通过（确认读 shared_backend_prod_tests.rs、shared_rewrite_prod_tests.rs），CI 日志只见 `ok` 看不出是否真跑。应在 KITE_EBPF_PRIV=1 时缺对象即 panic → 待办 M2（不阻塞：同 job 内同门控的既有对象用例在跑，推断本次真跑）。
+
+### 编码2：cgroup_diagnostics.rs 对照 sing-ebpf c897f17 cgroup_runtime.go:41-195（确认逐段）
+- UdpStateDiagnostics/CgroupDiagnostics 字段与 :43-67 一致（Selections 除外）。CD1 nil→closed、三模式 disabled（:69-72）；CD2 runtime 无→closed、保留 path、UDP 为 disabled 态（:73-81、:153-158）；CD3 attach_mode 遍历已 attach 槽，disabled/单一/mixed（:89-98）；CD4 enable_udp 时 coarse/precise、socket_storage/lru（:99-107）；CD5 udpStateDiagnosticsLocked（:151-184）：cleanup 模式复用 RC1、userspace 模式复用 U4、observer 需 reader、fallback reason 默认 socket_release_unsupported、release_program sb_ebpf_rel(_notify)、state socket_release/release_notification/timeout_fallback；CD6 consume 三值（:186-195）。均一致。
+- 差异 1（可接受，推断）：上游 udpRecoveryConsumeMode 挂在 backend 上，runtime 为 nil 时仍读出探测值；本仓库存在 runtime.socket 中，runtime 关闭后读 unknown。关闭时 C1 整体不采用，GET /ebpf 无可见差异（确认 apply_cgroup_diagnostics 的 closed 过滤）。
+- 差异 2：selections（:82-84、:108-136，含 udp_storage/udp_time/udp_release、cgroup_attachment、recovery_batch、recovery_consume）不填。**取舍可接受**（推断）：它们不参与 state/current_issue（deriveDiagnosticsState 只看 cgroup_attach_mode），半填会把缺的机制读成"未选"；决定已写模块头（参考 NetProxy e04d310 从 registry 填）。代价：GET /ebpf 的 `cgroup.*` selections 与上游/NetProxy 不同，客户端若依此展示会看到空（推断）→ 待办 M5，等 cgroup selection registry 移植时补。
+
+### 编码2：diagnostics_snapshot.rs 对照 8fcc403 diagnostics_snapshot.go（确认）
+- C1 字段赋值与 Go `if !cgroup.Closed {…}` 一一对应（attach_mode、cleanup/userspace/storage/time、state、recovery_mode、map_pressure、network_generation、release_observer/fallback/program）。C2 仅 local=cgroup 时加 path/local/cgroup 附件（`localCgroupEnabled()`）。C3 有后端即 local scope 报 `cgroup`。语义一致。
+- **行号偏差**（确认在 8fcc403 打开）：C1 实为 :102-118（selections 在 :103，代码注 :101）；C2 :157-165 正确；C3 实为 :294-296（注 :286-288 错）。→ 须修 M3（文档）。
+- reader 选择：有 UDP 侧走 ProdCgroupUdp（present 即 reader!=nil），否则当前后端 reader=false；start() 时捕获，与既有 cgroup_stats 同时效（推断无回归）。C1 的 reader 只取后端自己的锁，不与快照其它锁嵌套（确认读 listener.rs 调用处）。
+
+### 编码2：s8 与特权用例断言的改动
+- s8_state_and_issue_are_derived **未改**（确认 diff）：它测的是 RuntimeView 无 cgroup（无后端）→ needs_attention/data_plane_unavailable，在 C1 下仍成立（无后端或已关闭不赋 attach_mode，上游同），保留合理；"有后端变 normal"由新 c1_c2 用例覆盖。
+- cgroup_runtime_prod_tests rp_privileged_load_attach_update_close：原 `close_cgroup_runtime(&mut slot)` 改为包进 CgroupBackend 后 diagnostics→close_backend→diagnostics.closed。仍覆盖关闭（经 backend 路径，内部同函数，推断），并追加 attach_mode≠disabled、generation=3、state timeout_fallback/lru_fallback 断言。**合理**（确认读）。注意该断言把 CI 内核"无 socket release"写死；换内核可能需放宽（推断）。
+
+### 须修项 / 待办（均不阻塞批 46）
+- M1（编码1）：补 SharedReply 域名目的→`InvalidInput` 单测（§193 须修 1 的剩余半条）。
+- M2（编码1）：特权用例在 KITE_EBPF_PRIV=1 下缺对象时 panic 而非静默跳过（jb4、sp8 及同类）。
+- M3（编码2）：C1/C3 上游行号改为 8fcc403 :102-118（selections :103）、:294-296。
+- M4（编码1）：veth+netns 挂 shared TC 程序的真端到端（客户端从 original 收回包）。
+- M5（编码2，挂起）：cgroup selections 待 selection registry 移植后补。
+- 仍挂：E1 上游 e04d310→8fcc403 shared_rewrite.go 漂移（prepareBackend 不再单独应用 starting policy、容量判断改 sharedBypassFlowCachePossible），待用户定。
+
+### 结论
+- **批 46 审查：过**（§193 须修 2–5 落实、1 大部分落实；A1/B1/B2/B5 可接受；send_msg 去重逐行等价；cgroup 诊断与上游一致，差异 2 条可接受；无正确性/死锁问题）。合入后预跑 jobs=all 全绿方可推 integrate/ebpf。
