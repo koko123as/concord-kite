@@ -3143,3 +3143,28 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 245a5eb：E0502 修法为先 `i.network_resets()` 克隆再借 `i.tc`，语义不变（Arc 克隆，后端同一实例）（确认）。
 - CI 52984547101：core-ebpf-ext、privileged-tc、concordd、panel success；core、core-ebpf 读时在跑（确认）。前次 52983860360 ext 失败即此 E0502（队列记录）。
 - **B1c 通过**（代码确认；core/core-ebpf 以 CI 结束为准）。合批注意：与 C1 diag-extra 同改 `Interfaces` 读取处不冲突；与批 34 的 interfaces.rs `udp_resets` 一处已在本分支取代（`network_resets()`），integrate 合并时以本分支为准（推断）。
+
+## §170 第十九轮：审 B5 RN1–RN9 @7b613eb（f9ccda7..7b613eb）并定三处差异；B6 SB1–SB16 + K5 @f800610；D1 null/[] @c610350（review3-r19，约 23:10 CST）
+
+### B5 rtnetlink RouteSetOps + ReclaimRedirectRoutes（f371cd6、f4515f1、7b613eb）
+- RN1 请求编码（table<256 进 rtmsg 否则 RTA_TABLE、priority 非 0 才带、OIF）、RN2 解码（跳过 RTM_F_CLONED、PREFSRC→has_src、GATEWAY/VIA/MULTIPATH/ENCAP→has_next_hop）、RN3 过滤、RN4 地址（IFA_ADDRESS 优先 IFA_LOCAL）对 sagernet/netlink route_linux.go 与 sing-ebpf netlink_dump.go 读过，一致（确认）。
+- RN9 对 sing-ebpf redirect_route_reclaim.go:37-68：持 `redirect-routes` 互斥 → 列 v4/v6 → 每前缀取死槽，全死（== MaxInstanceSlots）才删、ENOENT/ESRCH 视为已删、遇错即停、错误包 `reclaim eBPF redirect routes of <p>: ` 后 join（确认）。小差：Go `E.Errors(err, CloseInstanceSlots(users))` 会并入关槽错误，Rust `close_instance_slots` 无返回值（既有 ownership.rs API，抽象套接字 close 实际不失败），非阻塞登记（推断）。
+- ext listener 初始化阶段 `reclaim_redirect_routes` 由 not_wired 改接真实实现（确认）。
+- CI：52984821952（@f371cd6）privileged-tc 中 `rn8_loopback_route_added_and_removed_in_netns ... ok`（真实内核，确认），ext/concordd/panel 绿，core/core-ebpf 读时在跑；52985153989（@7b613eb）concordd/panel 绿，ext/privileged-tc/core/core-ebpf 在跑（RN9 特权用例结果待读）。
+- **三处已知差异定案**：
+  1. 删 protocol 83 路由不带 RTA_PREFSRC —— **改（小，非阻塞，可下一提交）**。决定：`RouteView.has_src: bool` 改存 `src: Option<IpAddr>`，删除请求带 RTA_PREFSRC。参考：NetProxy 所用 sing-ebpf `deleteLocalRoute(route)` 传回列出的完整 `netlink.Route`（含 Src），redirect_route_reclaim.go:92 正是以 `Src != nil` 认定 protocol 83 接口路由。理由：IPv4 `fib_table_delete` 只在给了 prefsrc 时比较，缺省时可能匹配到同 dst/table/priority 但 prefsrc 不同的别家路由；虽 priority 取我方专用值使风险极低（推断），照搬上游成本只有一字段，不必再靠内核行为论证。改后 RN1/RN2 单测补 PREFSRC 断言。
+  2. 遍历顺序固定（RN9 错误按首见顺序）—— **不改**。Go map 遍历随机，固定顺序是 Go 合法输出之一；单测不得依赖顺序以外的东西（确认）。
+  3. 两容量同时非法先报 proxy（B6 SB1）—— **不改**。同理：Go shared_network_backend.go:91-98 遍历 map 字面量，任一先报均合法；固定 proxy 先报便于测试（确认）。
+- **B5 RN1–RN9 通过**（PREFSRC 作为跟进项，不阻塞入批）。
+
+### B6 shared_backend SB1–SB16 + K5（38275bb、f800610）
+- 抽查 SB1（:91-98）、SB9 Disable（:407-423：closed 不写，否则置 0、写失败还原）、SB10 invalidate 文本，与 sing-ebpf 一致（确认）；其余按行为表与 16 单测（b1b-b 本机过）推断通过。
+- K5：`SystemEnv.shared_reconcile_failures`，更新轮 Some、健康检查 None，对 interface_reconcile.go:147 计数（确认）；诊断读取尚未接（登记）。
+- CI 52983519960（@f800610）：core、core-ebpf、ext、privileged-tc、concordd、panel 六作业 success，build 读时在跑（确认）。
+- **合批注意（确认读码）**：f800610 基于 5b332ca，仍用 `SystemEnv { maintenance, .. }` 字面量；批 34/b1c 已改为 `SystemEnv::new(i, maint)` 并加 `fakeip_icmp_route/warnings/cgroup` 字段、`Interfaces` 也多了 `udp_resets/cgroup/cgroup_recovery/fakeip_icmp_route`。合并时须把 `shared_reconcile_failures` 收进 `SystemEnv::new`（新增参数或由调用方区分更新轮/健康检查：健康检查处必须仍为 None），并在 executor.rs 与各测试 `Interfaces {..}` 字面量补字段——E0063 高风险，合后必须实编 ext。
+- **B6 SB1–SB16 + K5 通过**。
+
+### D1 fallback_attempts null vs []（wip/feat/r19-d1-null@c610350，基于 bc509e6）
+- 对 sing-box diagnostics_snapshot.go:70-82（有 registry 才 `make` 切片）、adapter/ebpf.go:139（无 omitempty）核对：无 registry 或本地路径关闭为 `null`，有 registry 无尝试为 `[]`——`Option<Vec<_>>` 建模正确（确认）。
+- 只改 `EbpfSelfBypassDiagnostics.fallback_attempts`；`EbpfBackendSelection.fallback_attempts` 仍为 Vec，与 Go :474 `make(len)` 恒为 `[]` 一致（确认）。仓库其余（panel/concordd）无 `fallback_attempts` 读取（git grep，确认），无下游破坏。单测 2 条 + 差分 goref_diag_udp_selfbypass.rs（无 CK_GOREF_BIN 跳过，零 Go 文件）。
+- **D1 通过**（CI 未读，以其 run 为准）。
