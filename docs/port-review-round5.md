@@ -2696,3 +2696,24 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 6. CI（确认，21:3x 读）：52971997394@e3d4890 仅 panel success，core/core-ebpf/ext/privileged-tc/concordd 在跑 → 待读（ext 须见 `route_metadata_fields`、`new_connection_without_backend_closes` ok）。旧 run：52970423361@54d6994 五作业绿、core 在跑；52971213329@cd1748c ext/privileged/concordd/panel 绿、core 与 core-ebpf 在跑；均无失败。
 
 **结论：代码通过；合入前提 = 52971997394 全绿 + 第 5 点 MIGRATION 一行（若缺）+ 与 N3 wip/feat/b1b-n3-embed 同批**。
+
+## §146 第十七轮：wip/feat/r17-ha7-diff @17ad534（f0c6962 HA5–HA7 差分 + 17ad534 invalidate 路径与 HA7-1 记录）→ **测试通过，可入批（仅测试文件）；HA7-1 决定：对齐上游，交 b1b-b 实施**（review-r17e）
+
+范围（确认）：相对 batch30@7712b82 只新增 native/core-ebpf/tc/tests/goref_tc_host_ha7.rs（418 行），`git ls-tree -r 17ad534 | grep -E '\.go$|go\.(mod|sum)$'` 为空；Go 驱动在仓库外 /workspace/work/goref-ha7/（zz_goref_ha7_driver_test.go 211 行 + build-ha7.sh）。
+
+1. **测试文件（确认通过）**：Rust 侧内存 hash map 规则（新键入满表 E2BIG、覆盖允许、删不存在 ENOENT、第 k 次操作 EPERM）与驱动「冻结同形 map 走真内核」语义一致；比较项齐全（err、错误文本、操作次数、usable/rebuild、in-memory enabled/flags、内核最后接受的 control、record、两张 map 内容）。`invalidate_paths_match_sing_ebpf` 两条定例分别命中 HA4/HA5（tc.go:1219-1225）与 HA7（tc.go:1243-1260），不依赖 proptest 抽样。无 `CK_GOREF_BIN` 时跳过、`CK_GOREF_REQUIRED=1` 才失败，CI 不受影响。HA7-1 默认按「\n≡ | 」归一、`CK_HA7_STRICT=1` 可见，作为过渡合理；HA7-1 修好后应把默认改为严格（见下 ④）。
+2. **build-ha7.sh（确认通过）**：校验 HEAD=57b271b；补丁只在 `replaceHostAddressMap` 函数体内，且用 grep 计数断言（CauseOrNil 2、Update 2、Delete 3、残留 `mapInstance.` 0），HA2/HA3 守卫与 host_policy.rs 既定分歧一致。差分结果 4096 例 16450 步 0 差异（归一后）采信 integrate-r17b 记录（推断：本段未复跑）。
+
+### HA7-1 决定
+- **决定：对齐上游（不登记 MIGRATION 分歧）**。invalidate 时 cause 若为 policyRollbackError，多错误文本按上游展开为 `(update | rollback… | [disable…] | TC backend requires rebuild …)`；非 invalidate 路径（直接返回的 policyRollbackError）仍保持 errors.Join 的 `\n`。
+- **参考**：sing c2d2d0790875 common/exceptions/multi.go:23-49（`Errors`→`ExpandAll`→`Expand` 只展开实现 `Unwrap() []error` 的错误，再 `UniqBy(Error)`）；sing-ebpf 57b271b internal/core/map.go:442-460（`policyRollbackError.Error()=errors.Join(...)`，`Unwrap()=[]error{update, rollback}`）；tc.go:675-683 `invalidateLocked`，调用点 tc.go:1143、1182、1225、1257（shared_network_policy_runtime.go:125/152/206/227 同形）。NetProxy dfa0788：全仓无对该错误文本的解析/分隔符依赖（grep `requires rebuild`/`" | "` 无消费者），只作日志/状态展示。
+- **理由**：① 无下游依赖文本 → 对齐成本只在本端，而对齐后日志与上游逐字节一致，排障可直接对照 sing-box 日志与 issue；② 端口已有现成结构：error.rs `TcError.parts` + `join()` 已实现 Expand/UniqBy（§ 既有单测 join_expands_nested_multi_errors），只是这几处 cause 用 `TcError::kernel(format!("{}\n{}"))` 丢了结构——属实现遗漏而非设计分歧，登记 MIGRATION 反而固化遗漏；③ 展开还带来 UniqBy 去重（模块头已指出端口目前做不到）。
+- **实施要点（交 b1b-b-3）**：
+  a. error.rs 加 `pub fn policy_rollback(update: TcError, rollback: TcError) -> TcError`：`message = "{update}\n{rollback}"`（errors.Join），`parts = [update, rollback]`，kind 取 update 的。注意 `TcError::cause()`（error.rs:58）已丢 parts——这与 Go `E.Cause` 产生非 MultiError 一致，**保持不变**（被 Cause 包住的 policyRollbackError 不展开）。
+  b. host_policy.rs：`HostPolicyError` 改为携带结构（或直接返回 TcError），`with_rollback`（:72-77）与 :174 的 IPv6-失败/IPv4-回滚拼接改用 `policy_rollback`；rollback 内层若本身是 policyRollbackError（restore 的 restore 失败），parts 须递归保留，`join` 的 `expand` 已递归。`errors()`（:96-105，rollback 步骤的 E.Errors）若其结果被 `E.Cause` 包住则保持平文本即可。
+  c. 调用点全部改为保结构：backend.rs:293（HA4/HA5 直传）、:320-322（HA7）；policy.rs:80（`policy_error` 现只取 message，:49-51）、:101-104（W8）；policy_update.rs:444-445、:456-458。
+  d. 测试：goref_tc_host_ha7.rs 的 `message()` 默认改为严格（删去归一或反转开关为 `CK_HA7_LOOSE=1`），模块头 HA7-1 段改为「已对齐」；error.rs/host_policy.rs 加单测：invalidate 文本为 `(u | r | TC backend requires rebuild …)`、直接返回时为 `u\nr`、被 cause 包住时不展开、重复文本去重。上游注 multi.go:23-49、map.go:442-460、tc.go:675-683。
+  e. 若 parts 改动牵涉 `TcError` 的 PartialEq/公开 API，保持 `parts()` 只读接口不变。
+- **W8 policy.rs 放回失败是否同类：是（确认代码同形）**。policy.rs:101 `TcError::kernel(format!("{}\n{}", err.message, restore.message))` 对应 tc.go:1182-1185 `invalidateLocked("bypass CIDR policy", policyUpdateError(err, restoreErr))`，同样丢了 Unwrap 结构 → 文本应为 ` | ` 展开而端口为 `\n`；policy.rs:80（tc.go:1143 直传 rollback 失败）与 policy_update.rs:445/458（compiled policy，推断对应 sing-ebpf 编译策略事务的同类 invalidate，未逐行核）也同类。未差分验证（推断，按代码判断）；b1b-b-3 一并修，W8 现有单测若断言了 `\n` 文本需随改。
+
+**结论：17ad534 可入批 31/32（仅测试，CI 无需 Go 驱动；随批 run 覆盖编译）；HA7-1 按上述对齐，修复分支送审时附 CK_HA7_STRICT 默认严格下的差分复跑记录（0 差异）**。
