@@ -22,4 +22,17 @@ fn main() {
         }
     }
     fs::write(out.join("tc_objects.rs"), tc_objects_source(dir.is_some())).unwrap();
+    // A3 CO: the cgroup variants, embedded only when the directory holds all of them (a build
+    // without them answers `None` and PrepareCgroup fails with `missing eBPF object <variant>`)
+    let cgroup = dir.as_ref().is_some_and(|d| CGROUP_OBJECT_FILES.iter().all(|f| d.join(f).is_file()));
+    if let Some(dir) = dir.as_ref().filter(|_| cgroup) {
+        for file in CGROUP_OBJECT_FILES {
+            let src = dir.join(file);
+            println!("cargo:rerun-if-changed={}", src.display());
+            if let Err(e) = fs::copy(&src, out.join(file)) {
+                panic!("cgroup eBPF object {} ({e})", src.display());
+            }
+        }
+    }
+    fs::write(out.join("cgroup_objects.rs"), cgroup_objects_source(cgroup)).unwrap();
 }

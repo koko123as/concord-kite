@@ -25,3 +25,37 @@ pub fn tc_objects_source(embedded: bool) -> String {
     );
     s
 }
+
+/// A3 CO: the cgroup.bpf.c variants the core embeds (tgid x storage x coarse; the bypass-mark
+/// variants are not embedded while the mark probe is unported, cgroup_prepare_prod PK12), by their
+/// file names in `CORE_EBPF_TC_OBJ_DIR` (`cgroup_object_variant` names + `.o`).
+pub const CGROUP_OBJECT_FILES: [&str; 8] = [
+    "cgroup.o",
+    "cgroup_tgid.o",
+    "cgroup_storage.o",
+    "cgroup_tgid_storage.o",
+    "cgroup_coarse.o",
+    "cgroup_tgid_coarse.o",
+    "cgroup_storage_coarse.o",
+    "cgroup_tgid_storage_coarse.o",
+];
+
+/// `cgroup_objects.rs`: `fn built_in(variant)` over the cgroup objects copied into `$OUT_DIR`
+/// (8-byte aligned), or `None` for every variant when the build has none of them.
+pub fn cgroup_objects_source(embedded: bool) -> String {
+    if !embedded {
+        return "pub(crate) fn built_in(_variant: &str) -> Option<&'static [u8]> {\n    None\n}\n".to_owned();
+    }
+    let mut s = String::from(
+        "#[repr(C, align(8))]\nstruct Aligned<B: ?Sized>(B);\n\n\
+         pub(crate) fn built_in(variant: &str) -> Option<&'static [u8]> {\n    match variant {\n",
+    );
+    for file in CGROUP_OBJECT_FILES {
+        let stem = file.trim_end_matches(".o");
+        s.push_str(&format!(
+            "        \"{stem}\" => {{\n            static O: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\")));\n            Some(&O.0)\n        }}\n"
+        ));
+    }
+    s.push_str("        _ => None,\n    }\n}\n");
+    s
+}

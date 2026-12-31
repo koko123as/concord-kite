@@ -237,3 +237,56 @@ fn n3_built_in_objects_follow_the_build() {
     assert!(lookup.windows(b"sk_lookup".len()).any(|w| w == b"sk_lookup"));
     assert_eq!(later_loads(&objects).private_lookup_object.as_deref(), Some(lookup));
 }
+
+/// A3 CO1: without the cgroup objects every variant is `None`, so PrepareCgroup fails with
+/// `missing eBPF object <variant>` (cgroup_program.go:94-104 over `BPFGen.LoadCgroup*`).
+#[test]
+fn co1_generated_cgroup_source_without_objects_is_none() {
+    let src = build_gen::cgroup_objects_source(false);
+    assert!(src.contains("None") && !src.contains("include_bytes!"), "{src}");
+}
+
+/// A3 CO2: the eight tgid x storage x coarse variants, named as `cgroup_object_variant` names
+/// them (cgroup_program.go:73-92 `cgroupObjectVariants`), each embedded aligned by its file.
+#[test]
+fn co2_generated_cgroup_source_embeds_the_eight_variants() {
+    let src = build_gen::cgroup_objects_source(true);
+    let mut names = Vec::new();
+    for tgid in [false, true] {
+        for storage in [false, true] {
+            for coarse in [false, true] {
+                names.push(core_ebpf_loader::plan::cgroup_object_variant(tgid, false, storage, coarse));
+            }
+        }
+    }
+    let mut files: Vec<_> =
+        build_gen::CGROUP_OBJECT_FILES.iter().map(|f| f.trim_end_matches(".o").to_owned()).collect();
+    names.sort();
+    files.sort();
+    assert_eq!(names, files);
+    for file in build_gen::CGROUP_OBJECT_FILES {
+        let stem = file.trim_end_matches(".o");
+        assert!(src.contains(&format!("\"{stem}\" =>")), "{stem}");
+        assert!(src.contains(&format!("\"/{file}\")))")), "{file}");
+    }
+    assert!(src.contains("#[repr(C, align(8))]") && src.contains("_ => None"));
+}
+
+/// A3 CO3: what this binary embeds follows the build (all eight in `CORE_EBPF_TC_OBJ_DIR` or
+/// none); embedded variants are aligned eBPF ELF objects and a mark variant never is.
+#[test]
+fn co3_built_in_cgroup_objects_follow_the_build() {
+    let dir = option_env!("CORE_EBPF_TC_OBJ_DIR").filter(|d| !d.is_empty());
+    let all =
+        dir.is_some_and(|d| build_gen::CGROUP_OBJECT_FILES.iter().all(|f| std::path::Path::new(d).join(f).is_file()));
+    assert!(built_in_cgroup_object("cgroup_mark").is_none());
+    for file in build_gen::CGROUP_OBJECT_FILES {
+        let got = built_in_cgroup_object(file.trim_end_matches(".o"));
+        assert_eq!(got.is_some(), all, "{file}");
+        if let Some(bytes) = got {
+            assert_eq!(bytes.as_ptr() as usize % 8, 0);
+            assert_eq!(&bytes[..4], b"\x7fELF");
+            assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 247, "EM_BPF");
+        }
+    }
+}
