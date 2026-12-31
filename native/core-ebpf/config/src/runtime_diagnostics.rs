@@ -223,7 +223,14 @@ pub struct EbpfSelfBypassDiagnostics {
     pub reclaim_last_at: Option<Timestamp>,
     pub storage_failures: u64,
     pub cookie_fallbacks: u64,
-    pub fallback_attempts: Vec<EbpfSelfBypassFallbackAttempt>,
+    /// `null` vs `[]` is kept apart on purpose (verify r19 D1). Upstream
+    /// `protocol/ebpf/diagnostics_model.go:94-100` makes `EBPFDiagnostics` the zero-valued
+    /// `adapter.EBPFRuntimeDiagnostics`, so with no self-bypass registry or the local path
+    /// disabled (`diagnostics_snapshot.go:70-72` skipped) the slice stays nil and
+    /// `adapter/ebpf.go:139` (`json:"fallback_attempts"`, no omitempty) marshals `null`; with a
+    /// registry `diagnostics_snapshot.go:82` always `make`s it, so an empty list marshals `[]`.
+    /// `None` is the nil slice, `Some(vec![])` the made one.
+    pub fallback_attempts: Option<Vec<EbpfSelfBypassFallbackAttempt>>,
 }
 
 /// adapter/ebpf.go::EBPFUDPReceiveDiagnostics
@@ -1045,6 +1052,24 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         cache.get(t0 + Duration::from_millis(500), compute);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// verify r19 D1 — adapter/ebpf.go:139 (`json:"fallback_attempts"`, no omitempty),
+    /// diagnostics_model.go:94-100 (zero-valued diagnostics: nil slice) and
+    /// diagnostics_snapshot.go:82 (made slice once a registry reports): `None` is `null`,
+    /// `Some(vec![])` is `[]`, and both survive a round trip.
+    #[test]
+    fn self_bypass_fallback_attempts_null_is_not_empty() {
+        let nil = EbpfSelfBypassDiagnostics::default();
+        let made = EbpfSelfBypassDiagnostics { fallback_attempts: Some(Vec::new()), ..Default::default() };
+        let nil_json = serde_json::to_value(&nil).unwrap();
+        let made_json = serde_json::to_value(&made).unwrap();
+        assert_eq!(nil_json["fallback_attempts"], serde_json::Value::Null);
+        assert_eq!(made_json["fallback_attempts"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<EbpfSelfBypassDiagnostics>(nil_json).unwrap(), nil);
+        assert_eq!(serde_json::from_value::<EbpfSelfBypassDiagnostics>(made_json).unwrap(), made);
+        let runtime = serde_json::to_value(EbpfRuntimeDiagnostics::default()).unwrap();
+        assert_eq!(runtime["self_bypass"]["fallback_attempts"], serde_json::Value::Null);
     }
 
     // diagnostics_test.go::TestBackendSelectionSnapshotIsolation
