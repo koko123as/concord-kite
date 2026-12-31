@@ -328,6 +328,22 @@ pub trait SharedFlowBackend: Send + Sync {
     fn token_reservation_failures(&self) -> Result<u64, TcError> {
         Err(TcError::closed().with_errno(Some(libc::EBADF)))
     }
+    /// PB1: `UpdateDestinationDecisions(policy)` (shared_network_policy_runtime.go:160-168).
+    fn update_destination_decisions(
+        &self,
+        _policy: &[core_ebpf_config::policy::CidrDecision],
+        _lpm: crate::LpmCheck<'_>,
+    ) -> Result<bool, TcError> {
+        Err(TcError::closed().with_errno(Some(libc::EBADF)))
+    }
+    /// PB1: `RequiresRebuild()` (shared_network_backend.go:556-563).
+    fn requires_rebuild(&self) -> bool {
+        false
+    }
+    /// PB2: `IsClosed()` (shared_network_backend.go:565-572).
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl<R> SharedFlowBackend for std::sync::Mutex<SharedRewriteBackend<R>>
@@ -373,6 +389,19 @@ where
     fn token_reservation_failures(&self) -> Result<u64, TcError> {
         let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
         crate::shared_flow_janitor::token_reservation_failures(&mut *backend)
+    }
+    fn update_destination_decisions(
+        &self,
+        policy: &[core_ebpf_config::policy::CidrDecision],
+        lpm: crate::LpmCheck<'_>,
+    ) -> Result<bool, TcError> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).update_destination_decisions(policy, lpm)
+    }
+    fn requires_rebuild(&self) -> bool {
+        self.lock().unwrap_or_else(|e| e.into_inner()).requires_rebuild()
+    }
+    fn is_closed(&self) -> bool {
+        self.lock().unwrap_or_else(|e| e.into_inner()).is_closed()
     }
 }
 

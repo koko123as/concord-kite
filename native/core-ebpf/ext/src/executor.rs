@@ -106,6 +106,9 @@ pub struct StartState {
     pub shared_rewrite: crate::shared_rewrite::SharedRewriteOwner<crate::shared_rewrite_prod::ProdSharedParts>,
     /// B6: `sharedRewrite.listeners`.
     pub shared_listeners: crate::shared_rewrite_prod::SharedListeners,
+    /// B6 PB2: the shared rewrite's current backend for the shared rule sets, apart from the
+    /// interface lock (the factory sets it).
+    pub shared_policy_backend: crate::shared_rewrite_prod::SharedBackendSlot,
     /// `i.sharedDestinationPolicy` (inbound_policy.go:287-292), the rule sets' host writes it.
     pub shared_destination_policy: Arc<Mutex<Vec<core_ebpf_config::policy::CidrDecision>>>,
 }
@@ -369,13 +372,22 @@ impl EbpfExecutor<'_> {
         // B6 SP4: the shared rewrite's starting policy reads what the rule sets publish
         host.shared_destination_policy = self.state.shared_destination_policy.clone();
         // inbound_policy.go:49-69 `policyBackends`: the current TC backend (CurrentTcBackend's lock
-        // only, review §113) first, for a scope whose data plane is socket_assign; cgroup /
-        // packet_rewrite follow once B1c / B1d wire them.
+        // only, review §113) first, for a scope whose data plane is socket_assign; then the shared
+        // rewrite's backend for the shared scope (B6 PB2, its own slot); cgroup follows once wired.
+        let shared_rewrite = self.spec.data_planes.shared == core_ebpf_config::config::DataPlaneKind::PacketRewrite;
+        let shared_backend = self.state.shared_policy_backend.clone();
         host.backends = Some(rule_set_backend_provider(
             self.state.tc_backend.clone(),
             self.spec.data_planes.local == core_ebpf_config::config::DataPlaneKind::SocketAssign,
             self.spec.data_planes.shared == core_ebpf_config::config::DataPlaneKind::SocketAssign,
-            Box::new(|_| Vec::new()),
+            Box::new(move |shared| {
+                let current = shared_backend.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                core_ebpf_tc::shared_destination_backend::shared_rewrite_policy_backends(
+                    current,
+                    shared,
+                    shared_rewrite,
+                )
+            }),
         ));
         let bypass = BypassRuleSets::new(BypassRuleSetScopes::new(local, shared), host);
         let (local_sets, shared_sets) =
@@ -797,6 +809,7 @@ impl EbpfExecutor<'_> {
             events,
             janitor: Arc::default(),
             janitor_warnings: janitor_warnings.clone(),
+            published_backend: self.state.shared_policy_backend.clone(),
         };
         let mut shared = SharedRewrite::new(&options, parts);
         // K2-3: shared_rewrite.go:98-113 (the port is read when the factory runs)

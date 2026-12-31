@@ -25,6 +25,7 @@
 //! | SP4 | `sharedStartingPolicy`: the published shared destination policy, else the initial destinations combined with none | inbound_policy.go:296-301 |
 //! | SP5 | the runtime is the production one, published into the interface slot so the loop reconciles the same plane (K2) | shared_rewrite.go:84-85; shared_runtime.go:12-28 |
 //! | SP6 | the debug events are `eBPF <structured event>` (`shared_waiting`, `shared_active`) | shared_rewrite.go:91-93, 137-148; logging.go |
+//! | SP8 | a backend the factory prepared is the shared rule sets' current `packet_rewrite` target (PB2); a failed prepare publishes nothing | inbound_policy.go:55-59; shared_rewrite.go:98-127 |
 //! | SP7 | the flow janitor: started once (Start, ready), stopped and waited for by Close; it reads the published plane's backend and enabled flag each round, its warnings through `janitorWarnings` (shared with the purge warnings of the hooks), its pressure events at their level | shared_rewrite_maintenance.go:13-39, 88-201; shared_runtime.go:24-26 |
 //!
 //! Decisions (推断):
@@ -283,6 +284,24 @@ pub struct ProdSharedParts {
     pub janitor: Arc<SharedJanitorSlot>,
     /// SP7: `janitorWarnings`
     pub janitor_warnings: Arc<WarningLimiter>,
+    /// SP8: where a prepared backend is published for the shared rule sets
+    pub published_backend: SharedBackendSlot,
+}
+
+/// SP8: the current shared backend as the shared rule sets read it (core_ebpf_tc::
+/// shared_destination_backend PB2).
+pub type SharedBackendSlot = Arc<Mutex<Option<Arc<dyn SharedFlowBackend>>>>;
+
+/// SP8: a backend the factory prepared becomes the rule sets' current one.
+pub fn publish_prepared_backend(
+    slot: &SharedBackendSlot,
+    prepared: Result<core_ebpf_tc::shared_rewrite_prod::ProdSharedBackend, TcError>,
+) -> Result<core_ebpf_tc::shared_rewrite_prod::ProdSharedBackend, TcError> {
+    if let Ok(backend) = &prepared {
+        let current: Arc<dyn SharedFlowBackend> = backend.0.clone();
+        *lock(slot) = Some(current);
+    }
+    prepared
 }
 
 /// SP7: the janitor's lines: warnings through `janitorWarnings`, events at their level.
@@ -347,12 +366,15 @@ impl SharedRewriteParts for ProdSharedParts {
         let listeners = self.listeners.clone();
         let inputs = self.inputs.clone();
         let starting = self.starting.clone();
+        let published = self.published_backend.clone();
         let prepare = Box::new(move || {
             let mut inputs = inputs.clone();
             inputs.listener_port = lock(&listeners).selected_port();
-            prepare_prod_shared_backend(&shared_backend_config(&inputs), built_in_shared_network_object(), || {
-                starting()
-            })
+            let prepared =
+                prepare_prod_shared_backend(&shared_backend_config(&inputs), built_in_shared_network_object(), || {
+                    starting()
+                });
+            publish_prepared_backend(&published, prepared)
         });
         let runtime = new_prod_shared_runtime(prepare, self.events.clone(), priority);
         install_shared_plane(&self.interfaces, Box::new(runtime))

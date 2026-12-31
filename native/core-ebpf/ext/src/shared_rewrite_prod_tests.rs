@@ -237,6 +237,7 @@ fn parts(rt: &tokio::runtime::Runtime, plan: ListenerPlan, ifs: SharedInterfaces
         events,
         janitor: Arc::default(),
         janitor_warnings: Arc::default(),
+        published_backend: Arc::default(),
     }
 }
 
@@ -342,4 +343,13 @@ fn sp7_janitor_warnings_are_limited() {
     assert_eq!(warnings.last().0, "flush released shared-network flows: boom");
     // the second was held back: the limiter counts it
     assert!(!warnings.allow(std::time::Instant::now()).0);
+}
+
+/// SP8 — inbound_policy.go:55-59; shared_rewrite.go:98-127: a failed prepare publishes nothing
+#[test]
+fn sp8_a_failed_prepare_publishes_nothing() {
+    let slot: SharedBackendSlot = Arc::default();
+    let e = publish_prepared_backend(&slot, Err(TcError::invalid("no object"))).err().expect("the error");
+    assert_eq!(e.message, "no object");
+    assert!(slot.lock().unwrap().is_none());
 }
