@@ -2543,6 +2543,8 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 - 合入：对 integrate/ebpf@5eca3e1 merge-tree 无冲突（确认）。CI：已建 wip/ci/r17-d12 = c80439e（`merge: fix/r16-d12-shared-redirect (9d1c116) onto integrate/ebpf (5eca3e1) for CI`，零 Go），dispatch **run 52969585152**（21:5x 在跑）。
   可合前提：该 run 七作业全绿，core-ebpf 见 `s6a_d12_shared_redirect_selection ... ok`。integrate 可直接合 9d1c116（与 c80439e 同树）。
 
+**追记（review-r17d，22:4x）**：d12 run 52969585152（wip/ci/r17-d12@c80439e）core/concordd/core-ebpf-ext/core-ebpf/privileged-tc/panel 六作业 success；core-ebpf 日志见 `dataplane_prod::tests::s6a_d12_shared_redirect_selection ... ok`、`delivery::tests::d12_hooks_then_delivery_target ... ok`（确认）；`build` 作业 22:4x 仍 in_progress → **待读**，build 绿即通过。
+
 ## §137 第十七轮：fix/r16-netproxy-n1b-d6-d7 @fcbde3b（N1-b、d6、d7）→ **不通过：build 作业 tests/api.rs 24 项失败（测试桩缺 check-settings）**；产品代码对照 NetProxy 基本通过（review-r17）
 
 对象：715b860 → b3c6dfb（N1-b + d7）→ 01ef8bd（d6）→ fcbde3b（文档），15 文件 +326/−19。零 Go 为空（确认）。
@@ -2597,6 +2599,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17c，22:3x）**：run 52970217279 读时（22:3x）concordd/core-ebpf-ext/core-ebpf-privileged-tc/panel success，core、core-ebpf 仍 in_progress；`build` 作业（needs core/core-ebpf/concordd/panel，跑 tests/api.rs daemon+cgi）尚未创建（确认）。结论不变：**待读**，build 作业 `api (daemon)`、`api (cgi)` 均无失败且七作业全绿 → 通过。另：本分支与 wip/feat/r17-l11-ext、fix/r17-d8-status-h7 在 native/concordd/tests/MIGRATION.md 末尾均为纯追加冲突（merge-tree 确认），合并时各段都留。
 
+**追记（review-r17d，22:4x）**：run 52970217279 22:4x 再读：core 仍 in_progress，build 作业未建，其余五作业 success（确认）→ **仍待读**。
+
 ## §140 第十七轮：fix/r16-wire-nonblock @48e86b9（rejectBackend→selections、explainBPFPermissionError、D6a）→ **代码通过，待 run 52970527233**（review-r17b）
 
 对象：wire@261e21c → 6939cd2（L10/W4）→ 2fed58f（W3/E1–E5）→ 48e86b9（D6a F1–F5），14 文件 +575/−23。零 Go；对 wip/integrate/batch30@0d53a9e 及 r17-l11-ext@4434792 merge-tree 均无冲突（确认）。
@@ -2620,6 +2624,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **追记（review-r17c，22:3x）**：run 52970527233 读时 core-ebpf-ext/privileged-tc/concordd/panel success，core、core-ebpf in_progress（确认），**待读**。b1b-b 另有合并 CI 52970946764（wip/ci/r17-wire-nonblock@05a0648 = 48e86b9 + fix/r17-v2d1@33b1e7d 的 merge，确认父提交），同样在跑；两 run 任一全绿即可放行本分支，V2d-1 见 §143。
 
+**追记（review-r17d，22:4x）**：52970527233 与 52970946764 22:4x 均 core、core-ebpf in_progress，其余 success（确认）→ **仍待读**。
+
 ## §141 第十七轮：wip/feat/r17-l11-ext @4434792（newTCConnection、prepareTCPacket、OOB 批分组，tc 侧纯规则）→ **代码通过（规则层），待 run 52970533380；ext 接线未到，暂不合**（review-r17b）
 
 对象：L11@4a70a82 → 4434792，3 文件 +858（tc/src/tc_conn.rs、tc_conn_tests.rs、lib.rs）。零 Go；对 batch30@0d53a9e、wire-nonblock@48e86b9 merge-tree 无冲突（确认）。
@@ -2633,6 +2639,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 **结论：规则层代码通过，待 run 52970533380**（wip/ci/r17-l11ext=4434792）。按 §133，N3 与本分支须等 ext 侧「启动 accept 循环 + newTCConnection/UDP 收包接线」提交并审过后同批合；单独合入此提交无生产调用者，不建议先进批。
 
 **追记（review-r17c，22:3x）**：run 52970533380 读时 core-ebpf-ext/privileged-tc/concordd/panel success，core、core-ebpf in_progress（确认），**待读**。ext 接线与 UDP 读循环已推，审于 §142；§141 要求三处中「无 backend 关闭连接」已满足，其余见 §142。
+
+**追记（review-r17d，22:4x）**：52970533380 22:4x core in_progress，core-ebpf 已 success，其余 success（确认）→ **仍待读**（只差 core）。
 
 ## §142 第十七轮：wip/feat/r17-l11-ext @cd1748c（ext accept 接线 54d6994、UDP 读循环 63a00b7、文档 cd1748c）→ **代码通过（TCP 接线 + UDP 读循环规则层），待 run 52971213329；§141 三处补充仍有两处待 b1b-a-2，与 N3 同批**（review-r17c）
 
@@ -2653,6 +2661,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 
 **结论：代码通过，待 run 52971213329**（七作业全绿 → 通过）。按 §133，与 N3（wip/feat/b1b-n3-embed@f2c7574）同批合；b1b-a-2 若在本头上再推 §141 补充（addr/arrived、try_current 报错等），以其最新头 + 新 run 为准复核增量即可。
 
+**追记（review-r17d，22:4x）**：52971213329 22:4x core、core-ebpf、core-ebpf-ext in_progress，concordd/privileged-tc/panel success（确认）→ **待读**。origin/wip/feat/r17-l11-ext 头仍 cd1748c，b1b-a-2 未推增量（确认）。
+
 ## §143 第十七轮：fix/r17-v2d1 @33b1e7d（V2d-1：replaceCIDRPolicyMap 先插后删）→ **通过（代码），待 run 52970946764**（review-r17c）
 
 对象：d8c5c78 → af63389 → 33b1e7d，3 文件 +107/−54（config/src/ruleset.rs、tc/src/populate.rs 注释、tc/tests/goref_tc_policy_v2d.rs）。零 Go（确认）。
@@ -2663,6 +2673,8 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 - 非阻塞（推断）：`replace_dual_stack_cidr_policy`（ruleset.rs:487-498）仍读 `capacity()` 传给不读它的参数，可后续删参数与 `PrefixSetMap::capacity`；不影响行为。
 
 **结论：代码通过**。CI 以 b1b-b 的合并 run 52970946764（wip/ci/r17-wire-nonblock@05a0648 = wire-nonblock 48e86b9 + 33b1e7d）为准，**待读**（core-ebpf 作业须见 ruleset 三个 V2d 用例与 goref_tc_policy_v2d ok）；全绿 → 与 wire-nonblock 同入批 31。
+
+**追记（review-r17d，22:4x）**：52970946764 状态见 §141 追记，仍待读。
 
 ## §144 第十七轮：fix/r17-d8-status-h7 @b5bec5c（§134.2 H7 注释 + MIGRATION 登记）→ **通过**（review-r17c）
 
