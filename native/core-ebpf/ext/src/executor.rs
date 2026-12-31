@@ -89,6 +89,14 @@ pub struct StartState {
     pub conn_warnings: Arc<core_ebpf_tc::tc_conn::TcConnWarnings>,
     /// The started UDP path's NAT, client table and reply sockets `GET /ebpf` reads (N1–N5).
     pub udp_stats: crate::tc_udp::TcUdpStats,
+    /// `i.redirectIPv4Prefix` / `i.redirectIPv6Prefix` (selected at initialize).
+    pub redirect: Option<core_ebpf_config::redirect::RedirectPrefixes>,
+    /// A3 E: `i.listeners` of the cgroup data plane (host namespace).
+    pub cgroup_listeners: crate::cgroup_dataplane::CgroupListeners,
+    /// A3 E: `i.cgroupBackendInstance()` for the connections and the attach.
+    pub cgroup_backend: crate::cgroup_dataplane::CurrentCgroupBackend,
+    /// A3 E: the cgroup loader's bpffs directory, kept while the backend lives.
+    pub cgroup_pins: Option<core_ebpf_tc::pin_dir::ReplacementPinDir>,
 }
 
 /// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
@@ -654,6 +662,47 @@ impl EbpfExecutor<'_> {
         Ok(())
     }
 
+    /// A3 E: lifecycle_start.go:272-287 `startCgroupDataPlane` over the production backend.
+    fn start_cgroup_data_plane(&mut self, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
+        if !cfg.local_cgroup() {
+            return Ok(());
+        }
+        let redirect = self.state.redirect.ok_or("eBPF redirect prefixes are not selected")?;
+        let Some(policy) = self.state.compiled_policy.as_ref().map(|c| c.compiled.clone()) else {
+            return Err("eBPF action policy is not compiled".into());
+        };
+        let runtime = tc_accept_runtime()?;
+        // lifecycle_resources.go:35-41: the listeners' namespace is this one (host)
+        let netns_cookie = if self.spec.filter_netns {
+            core_ebpf_tc::cgroup_prepare_prod::current_netns_cookie()
+                .map_err(|e| format!("initialize cgroup network namespace filter: {e}"))?
+        } else {
+            0
+        };
+        let host_addresses =
+            core_ebpf_tc::interfaces::collect_host_addresses(crate::interfaces::system_interface_addresses());
+        let interfaces = self.interfaces();
+        let conn = Arc::new(crate::cgroup_dataplane::CgroupConnDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: self.state.cgroup_backend.clone(),
+            redirect,
+            runtime,
+        });
+        let mut start = crate::cgroup_dataplane::ProdCgroupStart {
+            spec: self.spec,
+            redirect,
+            policy,
+            listeners: self.state.cgroup_listeners.clone(),
+            current: self.state.cgroup_backend.clone(),
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
+            conn,
+            pins: &mut self.state.cgroup_pins,
+            netns_cookie,
+        };
+        start_cgroup_data_plane(&mut start, &interfaces, &mut self.runtime, resources, &host_addresses)
+    }
+
     /// D8w: tc_maintenance.go:64-75 — once, only with a backend; the sweeper reads the current
     /// backend's store on every pass (CurrentSweeper) without the interface lock.
     fn start_tc_assignment_janitor(&mut self, resources: &mut Resources) -> Result<(), String> {
@@ -733,12 +782,17 @@ impl StartExecutor for EbpfExecutor<'_> {
                 core_ebpf_tc::tc_start::enable_tc_backend(self.state.started_backend.as_ref()).map_err(|e| e.message)
             }
             StartTcAssignmentJanitor => self.start_tc_assignment_janitor(resources),
-            StartCgroupDataPlane
+            StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
+            // A3 E4: lifecycle_start.go:130-133
+            AttachCgroupBackend => crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend),
+            // A3 E (推断): both serve only the cgroup UDP path, which refuses to start while it is
+            // not ported (crate::cgroup_dataplane::CGROUP_UDP_NOT_WIRED); without UDP there is
+            // nothing for them to do.
+            StartCgroupRecoveryScheduler | StartCgroupUdpReleaseReader if !cfg.enable_udp => Ok(()),
+            StartCgroupRecoveryScheduler
+            | StartCgroupUdpReleaseReader
             | SetupLocalRoutes
             | StartSharedRewriteDataPlane
-            | AttachCgroupBackend
-            | StartCgroupRecoveryScheduler
-            | StartCgroupUdpReleaseReader
             | StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
@@ -753,8 +807,7 @@ impl StartExecutor for EbpfExecutor<'_> {
 /// for a TC one (runtime-core `stage_applies`). The cgroup data plane stage publishes its backend
 /// here once it started (lifecycle_start.go:279-286): into [`Interfaces::cgroup`], where the
 /// reconcile's host refresh (K6) and the network change's reset (K7) read it, and into the run's
-/// [`RuntimeState`]. Decision (推断): the StartCgroupDataPlane stage itself still refuses
-/// ([`not_wired`]) until the cgroup backend's programs load in this build.
+/// [`RuntimeState`]. The production stage is [`crate::cgroup_dataplane::ProdCgroupStart`] (A3 E).
 pub fn publish_cgroup_backend(
     interfaces: &SharedInterfaces,
     runtime: &mut RuntimeState,

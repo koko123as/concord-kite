@@ -36,7 +36,9 @@
 
 use std::collections::BTreeMap;
 
-use core_ebpf_loader::plan::{cgroup_maps, cgroup_object_variant, CgroupMapCapacity, CgroupMapInputs};
+/// The map capacities a [`CgroupMapRequest`] takes (re-exported for the listener).
+pub use core_ebpf_loader::plan::CgroupMapCapacity;
+use core_ebpf_loader::plan::{cgroup_maps, cgroup_object_variant, CgroupMapInputs};
 use core_ebpf_loader::rewrite::{BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LRU_HASH};
 use core_ebpf_loader::MapOverride;
 

@@ -178,6 +178,7 @@ impl Inner {
             let prefixes = core_ebpf_config::redirect::select_redirect_prefixes(&self.spec, |_, _| Ok(()))
                 .map_err(|e| e.to_string())?;
             owned.redirect = Some(prefixes);
+            owned.start.redirect = Some(prefixes);
         }
         if self.spec.data_planes.local_enabled() {
             if let Some(t) = &tracker {
