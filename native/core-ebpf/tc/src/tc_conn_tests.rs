@@ -460,3 +460,51 @@ fn u6_oob_batch_groups() {
     tc_listener_new_oob_packet_batch::<Fake>(None, &env, batch, &mut |_, _, _| n += 1);
     assert_eq!((n, env.maintenance.load(Ordering::SeqCst)), (0, 0));
 }
+
+#[derive(Default)]
+struct Nat {
+    owned: Vec<(UdpSessionKey, Vec<u8>, SocketAddr, SocketAddr)>,
+    copied: Vec<(UdpSessionKey, Vec<u8>, SocketAddr, SocketAddr)>,
+}
+
+impl TcUdpNatSink for Nat {
+    fn new_packet_buffer(&mut self, key: UdpSessionKey, buffer: Vec<u8>, source: SocketAddr, destination: SocketAddr) {
+        self.owned.push((key, buffer, source, destination));
+    }
+    fn new_packet(&mut self, key: UdpSessionKey, payload: &[u8], source: SocketAddr, destination: SocketAddr) {
+        self.copied.push((key, payload.to_vec(), source, destination));
+    }
+}
+
+/// U7: tc_connection.go:77-92 `newTCPacket0` — takeOwnership hands the buffer to
+/// `NewPacketBuffer` and reports it taken (true); without it `NewPacket` gets a copy and the
+/// buffer stays the caller's (false); a dropped datagram is never taken; `newTCPacket`
+/// (tc_connection.go:67-75) requests maintenance, `newTCPacket0(…, false)` does not.
+#[test]
+fn u7_take_ownership_branch() {
+    let b = Fake::default();
+    let src = addr("10.0.0.2:5000");
+    let dst = addr("9.9.9.9:53");
+    let env = Env::default();
+    let mut nat = Nat::default();
+    assert_eq!(new_tc_packet(&b, &env, b"own".to_vec(), &oob_to([9, 9, 9, 9], 53), src, true, &mut nat), None);
+    assert_eq!(nat.owned.len(), 1);
+    assert!(nat.copied.is_empty());
+    assert_eq!((nat.owned[0].1.as_slice(), nat.owned[0].2, nat.owned[0].3), (&b"own"[..], src, dst));
+    assert_eq!(env.maintenance.load(Ordering::SeqCst), 1);
+
+    let mut nat = Nat::default();
+    let back = new_tc_packet(&b, &env, b"copy".to_vec(), &oob_to([9, 9, 9, 9], 53), src, false, &mut nat);
+    assert_eq!(back.as_deref(), Some(&b"copy"[..]), "not taken: the caller releases it");
+    assert!(nat.owned.is_empty());
+    assert_eq!((nat.copied[0].1.as_slice(), nat.copied[0].2, nat.copied[0].3), (&b"copy"[..], src, dst));
+    assert_eq!(env.maintenance.load(Ordering::SeqCst), 2);
+
+    let mut nat = Nat::default();
+    let back = new_tc_packet0(&b, &env, b"drop".to_vec(), &[], src, true, false, &mut nat);
+    assert_eq!(back.as_deref(), Some(&b"drop"[..]), "a dropped datagram is not taken");
+    assert!(nat.owned.is_empty() && nat.copied.is_empty());
+    let back = new_tc_packet0(&b, &env, b"x".to_vec(), &oob_to([9, 9, 9, 9], 53), src, true, false, &mut nat);
+    assert_eq!(back, None);
+    assert_eq!(env.maintenance.load(Ordering::SeqCst), 2, "newTCPacket0(requestMaintenance=false)");
+}

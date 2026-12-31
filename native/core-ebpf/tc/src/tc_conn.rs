@@ -351,6 +351,54 @@ pub fn tc_listener_new_packet<B: TcConnBackend>(
     }
 }
 
+/// The two `udpNat` entry points `newTCPacket0` hands a prepared datagram to
+/// (tc_connection.go:89-92).
+pub trait TcUdpNatSink {
+    /// `udpNat.NewPacketBuffer(key, buffer, source, destination, nil)`: the buffer is the NAT's.
+    fn new_packet_buffer(&mut self, key: UdpSessionKey, buffer: Vec<u8>, source: SocketAddr, destination: SocketAddr);
+    /// `udpNat.NewPacket(key, [][]byte{buffer.Bytes()}, source, destination, nil)`: the NAT copies.
+    fn new_packet(&mut self, key: UdpSessionKey, payload: &[u8], source: SocketAddr, destination: SocketAddr);
+}
+
+/// U7: tc_connection.go:67-75 `newTCPacket` (`requestMaintenance = true`).
+pub fn new_tc_packet<B: TcConnBackend>(
+    backend: &B,
+    env: &dyn TcPacketEnv,
+    buffer: Vec<u8>,
+    oob: &[u8],
+    source: SocketAddr,
+    take_ownership: bool,
+    nat: &mut dyn TcUdpNatSink,
+) -> Option<Vec<u8>> {
+    new_tc_packet0(backend, env, buffer, oob, source, take_ownership, true, nat)
+}
+
+/// U7: tc_connection.go:77-92 `newTCPacket0`. Go's `bool` is whether the NAT took the buffer:
+/// `None` here (taken, only with `take_ownership` after a successful prepare); otherwise the
+/// buffer comes back for the caller to release (`buffer.Release()`, inbound_connection.go:119-121),
+/// also when it was delivered as a copy.
+#[allow(clippy::too_many_arguments)]
+pub fn new_tc_packet0<B: TcConnBackend>(
+    backend: &B,
+    env: &dyn TcPacketEnv,
+    buffer: Vec<u8>,
+    oob: &[u8],
+    source: SocketAddr,
+    take_ownership: bool,
+    request_maintenance: bool,
+    nat: &mut dyn TcUdpNatSink,
+) -> Option<Vec<u8>> {
+    let Some((key, destination)) = prepare_tc_packet(backend, env, oob, source, request_maintenance) else {
+        return Some(buffer);
+    };
+    if take_ownership {
+        nat.new_packet_buffer(key, buffer, source, destination);
+        return None;
+    }
+    nat.new_packet(key, &buffer, source, destination);
+    Some(buffer)
+}
+
 /// One datagram of a batch: payload, its control messages, its source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OobDatagram {
