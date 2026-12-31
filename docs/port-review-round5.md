@@ -3196,7 +3196,7 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 ### 结论
 - **A3 子段 1（f14864c..1866217）通过**，两处决定均接受；接线提交须满足上面两条条件（cgroup 监听器 hook 在 cgroup 之后；读取器移植时同提交补 join）。D1 ext 侧 CI 已绿。
 
-## §172 第二十轮：审 B6 数据面 cedbdb1..706ab7d（SystemEnv::new 构造、B3 第一段 shared_dataplane.rs D1–D23，shared_rewrite_dataplane.go）；CI 52986498476（机动-r20，约 23:55 CST）
+## §172 第二十轮：审 B6 数据面 cedbdb1..706ab7d（SystemEnv::new 构造、B3 第一段 shared_dataplane.rs D1–D23，shared_rewrite_dataplane.go）；CI 52986498476（机动-r20，约 23:15–23:22 CST）
 
 ### cedbdb1 SystemEnv::new（review §170 跟进）
 - 本分支三处构造与 k5 单测都改走 `SystemEnv::new(maintenance, shared_reconcile_failures)`；更新轮 Some、健康检查 None 的 K5 语义保持（interface_reconcile.go:147，确认读码）。
@@ -3250,3 +3250,51 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 与 CI 快通道 d390f47（wip/ci/r20-fastlane，只在各作业头加 `if:`、dispatch 加 inputs）改动区域不重叠，合并不冲突（推断，按 diff 位置）。
 - CI 52986372767（@141eb69）：core、core-ebpf、privileged-tc、concordd、panel success；core-ebpf-ext（含新步）与 build 读时在跑——新步结果待读（确认）。
 - **FlowMeta 0006 + F1–F5 通过**；141eb69 读码通过，以 52986372767 core-ebpf-ext 作业新步 ok 为入批条件。
+
+## §175 第二十轮：审 B5 第 4 步 @00b3028（c87854e..00b3028，ReconcileInterfaceRoutes IR1–IR14）（机动-r20 第 2 段，约 23:30 CST）
+
+范围：新 `tc/src/redirect_route_interface.rs`（454 行）+ 测试 635 行；`redirect_route_netlink.rs` 系统实现（links / 带 scope+flags 的地址 / 本地表 protocol 83 路由 / RouteGet / 安装请求）；`redirect_route_set.rs` 让 `LocalRouteSet` 持有接口路由并在 close 时先删。对照 sing-ebpf 57b271b `internal/core/redirect_route_interface.go`、`redirect_route.go:204-261`、`netlink_dump.go`。
+
+| # | 对照 | 结论 |
+|---|---|---|
+| IR1 | :303-313 源地址判定；Unmap 用 `to_ipv4_mapped`（不是 `to_ipv4`，不误收 ::a.b.c.d 兼容地址） | 一致（确认） |
+| IR2 | :204-224、:318-320 每接口首个、被弃用者让位、只认 up；结果 Unmap | 一致（确认） |
+| IR3 | :232-283 uplink 最前 → kind 档（""=1 / veth 等 9 种=3 / 其他=2）→ 已有同族路由者先 → 小 index；≤limit 不动；`installed` 取自内核列出的 current（不是 set 自己持有的），与 Go 同 | 一致（确认）；publicRouteInterface 只在超限时才问，与 Go 同（确认） |
+| IR4 | :144-200 loopback 只给 IPv4、源 127.0.0.1、优先级 0；接口优先级 `localInterfaceRoutePriority(link, loopback)`（:28-33）；每族源只算一次 | 一致；遍历顺序固定为 §170 定案（确认） |
+| IR5 | :149-166 IFF_LOOPBACK 先判、否则 IFF_UP；无 loopback / 两条列举错误文字 | 一致（确认） |
+| IR6 | :324-363 RTN_LOCAL、目的恰为集合前缀、优先级 0 或 0x53000000+自身 index；按族各列一次 | 一致（确认）；Go 靠 routeSelector 让内核过滤 table/protocol，这里用户态再滤一遍，等价 |
+| IR7–IR9 | :81-137 删不再需要的（内核仍列出才删、否则只忘记；失败保留并 join）；相同则收养、不同则 REPLACE、缺则 EXCL；EEXIST 既不拥有也不报错；changed 与错误并存 | 一致（确认）；列出路由与期望比较用整结构相等（prefix/link/source/priority），同 Go `installed == route` |
+| IR10 | :371-395 rtmsg 与 RTA_DST/PREFSRC/OIF/PRIORITY（0 也带）；族不符报 invalid | 一致（确认）；source 为 None 也报 invalid，Go 对零值 Addr 在 v6 前缀下会放过——期望路由的源恒有效，不可达分支（推断） |
+| IR11 | :397-408 删请求无源、带优先级；ENOENT/ESRCH 视为已删 | 一致（确认） |
+| IR12 | redirect_route.go:204-261 close 先删接口路由再删 loopback 路由；失败保留且不放用户槽；forget 前缀连带其接口路由；IsClosed 三者皆空 | 一致（确认读码） |
+| IR13 | 特权 netns 用例（redirect_route_integration_test.go:32-110） | 本机 ignore，待 wip/ci privileged-tc（未见本提交的 dispatch run） |
+| IR14 | netlink_dump.go:300-378 解码、route_linux.go:1355-1434 RouteGet（RTM_F_LOOKUP_TABLE + RTA_DST，取首条 RTA_OIF，错即 0） | 一致（确认读码） |
+
+### 需修（给编码 3，中等）：列举不认 NLM_F_DUMP_INTR
+- 上游 `ReconcileInterfaceRoutes` 注释（:77-79）与 `netlink_dump.go:26-28, :134-146`：内核标 NLM_F_DUMP_INTR 的 dump 不可信，「Nothing is removed on the word of an inventory the kernel reports as interrupted」——netlinkDump 每次尝试先 reset、最多 5 次，仍中断报 `network state kept changing while it was read`。
+- 本提交 links / interface_addresses / local_protocol_routes 走 `core_ebpf_probe::default_iface::execute` → `probe::netlink::request_dump_datagrams(_strict)`，`git grep NLM_F_DUMP_INTR` 在 probe 中无匹配（确认）：中断的 dump 被当完整结果，IR8 可能把仍需要的已拥有路由删掉（下一轮再加回，推断）。同一路径也用于 RS/RN 的 `addresses` / `routes`（§170 已审时未提，此处一并记）。
+- 建议：这些 dump 改走已移植的 `tc/src/netlink_dump.rs`（ND1–ND5，5 次重试 + begin 清空 + 中断报错，§第十八轮已审），或至少在 probe 解析里识别 DUMP_INTR 并整体失败；补一条「中断 dump → reconcile 报错且不删任何路由」的单测（夹具 ops 返回 Err）。
+- 其余通过。CI：本提交尚无 wip/ci run（确认，runs 列表无 00b3028）；本机编码 3 报 tc redirect_route 41 过 / 3 ignored（转述，未复跑）。
+
+## §176 第二十轮：审 A3 cgroup 程序加载 @854e5d1（1866217..854e5d1，P1–P13，cgroup_program.go）（机动-r20 第 2 段）
+
+范围：新 `tc/src/cgroup_program.rs`（422 行）+ 测试 369 行、docs/cgroup-backend-plan.md 一行。对照 sing-ebpf 57b271b `internal/core/cgroup_program.go:15-330`、`cgroup_abi.go:97-103`。
+
+| # | 对照 | 结论 |
+|---|---|---|
+| P1–P4 | :20-40 关闭→EBADF、需重建→该错误、已加载→EALREADY、端口 0、先写 control 失败清端口并 `update cgroup control map: …` | 一致（确认） |
+| P5 | :288-330 updateCgroupControl：PolicyVector 14 个字段（HostIPv6 = enableIPv6 && …）、UDP_RELEASE_NOTIFY、IPv4 前缀/主机掩码、端口、TGID、标记最多 MAX_BYPASS_MARKS 但计数为全长、IPv6 前 8 字节 | 一致（确认）；`cgroup_ipv4_redirect` bits=0 → 掩码 0xFFFFFFFF、bits=32 → 0，与 Go `uint32(1<<(32-bits))-1` 在 int 上截断后的结果相同（确认推算） |
+| P6 | :53-74、:129-181 变体 `findCgroupObjectVariant(direct_tgid, marks, sk_storage, coarse)` 与启用槽按槽序 | 一致（确认）；section 不依赖 coarse，P8 重载沿用同一 selections 与 Go `normalSelections` 等价 |
+| P7 | :75-81 getpeername 任一开且失败 → 两者关、从头来 | 一致（确认） |
+| P8 | :82-91、:196-200 coarse 不可用错误集（ErrNotSupported/EINVAL/ENOSYS/ENOTSUP=EOPNOTSUPP）→ reject udp_time、关 coarse、只重载一次 | 一致（确认） |
+| P9 | :93-100、:183-194 release observer：reject、记 fallback reason、关读取器、改写 control、从头来 | 逻辑一致；**错误文字见下** |
+| P10 | :101-115 direct TGID 回退 cookie 路径、端口非 0 才重写 control | 逻辑一致；Go 有 `if b.selfBypass != nil` 才回退，这里总调 `ops.fallback_direct_cgroup()`，生产实现须在无 self-bypass 时返回 Ok（推断，记给接线） ；**错误文字见下** |
+| P11 | :41-45 最终 `load eBPF cgroup programs[: verifier rejected program: …]: …`，原因类取链中裸 errno | 一致（确认） |
+| P12 | :118-126、:202-217 UDP 时 socket_release 程序与探测不符 → 关程序并拒绝 | 一致（确认）；Go 的 `incomplete cgroup program set` 分支在固定长度 9 的数组下不可达（推断） |
+| P13 | :46-50 成功后 direct TGID 仍开 → verifyDirectCgroup | 一致（确认） |
+
+### 需修（给编码 2，小）：E.Errors 文字
+- sing `E.Errors` 的多错误文字是 `"(" + join(" | ") + ")"`，且展开嵌套并去重（sing 12cf03d common/exceptions/multi.go:15-31，确认）。仓库已有对应实现 `core_ebpf_runtime_core::cleanup::join_errors`（runtime-core/src/cleanup.rs:132-150，确认）。
+- 本提交 P9 / P10 / `disable_udp_release_observer` 用 `format!("{} | {}")` / `join(" | ")` 手拼，缺括号、不去重、不展开：Go 为 `load eBPF cgroup programs: (ringbuf rejected | close ring)`，这里得 `…: ringbuf rejected | close ring`（p9/p10 单测断言的就是无括号文字，确认）。
+- 建议：`disable_udp_release_observer` 返回 `Option<SingError>`（`join_errors([close, update])`），三处外层改 `join_errors([Some(load_err), Some(disable_or_cause)])`；p9/p10 期望改带括号；补一条「关读取器与改写 control 都失败 → `(load | close | update)` 三段展开」的单测。
+- 其余通过。CI：本提交尚无 wip/ci run（确认）。
