@@ -54,6 +54,70 @@ fn pk4_program_name_from_info() {
     assert_eq!(program_name_from_info(&info), "0123456789abcdef");
 }
 
+/// NR1: cgroup_netd.go:56-63.
+#[test]
+fn nr1_takeable_hooks() {
+    assert_eq!(netd_hook_pin_prefix(CgroupSlot::Connect4), Some("prog_netd_connect4_"));
+    assert_eq!(netd_hook_pin_prefix(CgroupSlot::Udp6Recvmsg), Some("prog_netd_recvmsg6_"));
+    for s in [CgroupSlot::SocketRelease, CgroupSlot::Getpeername4, CgroupSlot::Getpeername6] {
+        assert_eq!(netd_hook_pin_prefix(s), None, "{s:?}");
+    }
+    assert_eq!(CgroupSlot::ALL.iter().filter(|s| netd_hook_pin_prefix(**s).is_some()).count(), 6);
+}
+
+/// NR2: cgroup_netd.go:396-425 `restoreNetdOwnerForStaleProgram`.
+#[test]
+fn nr2_restore_netd_owner_steps() {
+    // not takeable / no netd: false, nothing opened
+    let r = restore_netd_owner_with(CgroupSlot::SocketRelease, || panic!(), |_| panic!(), || panic!(), |_| panic!());
+    assert_eq!(r, Ok(false));
+    let r = restore_netd_owner_with(CgroupSlot::Connect4, || false, |_| panic!(), || panic!(), |_| panic!());
+    assert_eq!(r, Ok(false));
+    // the pinned program replaces the owner
+    let asked = RefCell::new(String::new());
+    let r = restore_netd_owner_with(
+        CgroupSlot::Udp4Sendmsg,
+        || true,
+        |p| {
+            *asked.borrow_mut() = p.to_owned();
+            Some(fake_fd())
+        },
+        || panic!("no placeholder with a pin"),
+        |_| Ok(()),
+    );
+    assert_eq!(r, Ok(true));
+    assert_eq!(*asked.borrow(), "prog_netd_sendmsg4_");
+    // no pin: the placeholder; its load and the replace errors
+    let placed = RefCell::new(false);
+    let r = restore_netd_owner_with(
+        CgroupSlot::Connect6,
+        || true,
+        |_| None,
+        || {
+            *placed.borrow_mut() = true;
+            Ok(fake_fd())
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(r, Ok(true));
+    assert!(*placed.borrow());
+    let e =
+        restore_netd_owner_with(CgroupSlot::Connect6, || true, |_| None, || Err(libc::EPERM), |_| Ok(())).unwrap_err();
+    assert_eq!(e.message, "load pass-through cgroup program: operation not permitted");
+    let e =
+        restore_netd_owner_with(CgroupSlot::Connect6, || true, |_| Some(fake_fd()), || panic!(), |_| Err(libc::EINVAL))
+            .unwrap_err();
+    assert_eq!(e.message, "restore netd cgroup program: attach program: invalid argument");
+    assert_eq!(e.errno, Some(libc::EINVAL));
+    assert_eq!(HOOK_PLACEHOLDER_NAME, "sb_hook_allow");
+}
+
+/// NR3: a directory without netd pins opens nothing.
+#[test]
+fn nr3_no_pins_open_nothing() {
+    assert!(open_netd_pinned_program("prog_netd_no_such_hook_").is_none());
+}
+
 /// PK5: cilium features/map.go:33-53 and features/prog.go (HaveProgramHelper).
 #[test]
 fn pk5_storage_and_helper_probe_results() {

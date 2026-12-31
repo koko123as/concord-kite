@@ -15,6 +15,10 @@
 //!   `BPF_PROG_GET_FD_BY_ID`, reads its name with `BPF_OBJ_GET_INFO_BY_FD` and detaches it with
 //!   `BPF_PROG_DETACH` naming the program (cgroup_attachment.go:377-509; errors
 //!   `query programs: …`, `get program by id: …`, `can't detach program: …`).
+//! - NR1–NR3 the stale reclaim's netd restore (cgroup_netd.go:40-63, :288-334, :396-425): only the
+//!   six socket-address hooks netd owns, only with `/sys/fs/bpf/netd_shared`; netd's pinned program
+//!   (first `prog_netd_<hook>_*` pin under the netd roots that opens read-only as a program), else
+//!   the `sb_hook_allow` pass-through, replaces the stale owner with the hook's own flags.
 //! - PK5 sk_storage support is the storage map probe (EBADF from the bogus BTF fd means the type
 //!   is known, cilium features/map.go:33-53) and the `bpf_sk_storage_get` helper probe for
 //!   CGroupSockAddr (cgroup_backend.go:357-360).
@@ -281,10 +285,8 @@ impl CgroupReclaimOps for ProdCgroupReclaimOps {
         program_name(program.as_fd())
     }
 
-    fn restore_netd_owner(&mut self, _slot: CgroupSlot, _hook_flags: u32) -> Result<bool, KernelError> {
-        // cgroup_netd.go: no netd placeholder restore in this build yet (推断: a non-Android cgroup
-        // never has netd's owner; the Android restore is the next item)
-        Ok(false)
+    fn restore_netd_owner(&mut self, slot: CgroupSlot, hook_flags: u32) -> Result<bool, KernelError> {
+        restore_netd_owner_for_stale_program(self.cgroup, slot, hook_flags)
     }
 
     fn detach(&mut self, slot: CgroupSlot, program: &OwnedFd) -> Result<(), KernelError> {
@@ -292,6 +294,109 @@ impl CgroupReclaimOps for ProdCgroupReclaimOps {
             |e| KernelError { errno: Some(e), message: format!("can't detach program: {}", go_errno_text(e as i64)) },
         )
     }
+}
+
+/// cgroup_netd.go:40 `netdPinnedProgramRoots`
+pub const NETD_PINNED_PROGRAM_ROOTS: [&str; 3] =
+    ["/sys/fs/bpf/netd_shared", "/sys/fs/bpf/netd_readonly", "/sys/fs/bpf"];
+/// program_name.go:95 `kernelProgramNameHookPlaceholder`
+pub const HOOK_PLACEHOLDER_NAME: &str = "sb_hook_allow";
+const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
+const BPF_OBJ_GET: i64 = 7;
+const BPF_F_RDONLY: u32 = 1 << 3;
+
+/// NR1: cgroup_netd.go:56-63 `netdHookPinPrefixes` — the hooks the backend may take over from netd
+/// (never socket release or getpeername).
+pub fn netd_hook_pin_prefix(slot: CgroupSlot) -> Option<&'static str> {
+    match slot {
+        CgroupSlot::Connect4 => Some("prog_netd_connect4_"),
+        CgroupSlot::Connect6 => Some("prog_netd_connect6_"),
+        CgroupSlot::Udp4Sendmsg => Some("prog_netd_sendmsg4_"),
+        CgroupSlot::Udp6Sendmsg => Some("prog_netd_sendmsg6_"),
+        CgroupSlot::Udp4Recvmsg => Some("prog_netd_recvmsg4_"),
+        CgroupSlot::Udp6Recvmsg => Some("prog_netd_recvmsg6_"),
+        CgroupSlot::SocketRelease | CgroupSlot::Getpeername4 | CgroupSlot::Getpeername6 => None,
+    }
+}
+
+/// NR2: cgroup_netd.go:396-425 `restoreNetdOwnerForStaleProgram` over its effects: not a
+/// takeable hook or no netd → false; netd's pinned program for the hook, else a pass-through
+/// placeholder (`load pass-through cgroup program: …`), replaces the stale owner with the hook's
+/// own flags (`restore netd cgroup program: attach program: …`).
+pub fn restore_netd_owner_with(
+    slot: CgroupSlot,
+    netd_present: impl FnOnce() -> bool,
+    open_pinned: impl FnOnce(&str) -> Option<OwnedFd>,
+    placeholder: impl FnOnce() -> Result<OwnedFd, i32>,
+    replace: impl FnOnce(BorrowedFd<'_>) -> Result<(), i32>,
+) -> Result<bool, KernelError> {
+    let Some(prefix) = netd_hook_pin_prefix(slot) else { return Ok(false) };
+    if !netd_present() {
+        return Ok(false);
+    }
+    let program = match open_pinned(prefix) {
+        Some(p) => p,
+        None => placeholder().map_err(|e| KernelError {
+            errno: Some(e),
+            message: format!("load pass-through cgroup program: {}", go_errno_text(e as i64)),
+        })?,
+    };
+    replace(program.as_fd()).map_err(|e| KernelError {
+        errno: Some(e),
+        message: format!("restore netd cgroup program: attach program: {}", go_errno_text(e as i64)),
+    })?;
+    Ok(true)
+}
+
+/// cgroup_netd.go:43-46 `netdPresent`
+pub fn netd_present() -> bool {
+    std::fs::metadata(NETD_PINNED_PROGRAM_ROOTS[0]).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether `fd` is a BPF program (its fdinfo names a `prog_type`).
+fn is_program_fd(fd: BorrowedFd<'_>) -> bool {
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("prog_type:")))
+}
+
+/// NR3: cgroup_netd.go:288-334 `openNetdPinnedProgram`: the first pin under the netd roots whose
+/// name starts with `prefix` and opens read-only as a program.
+pub fn open_netd_pinned_program(prefix: &str) -> Option<OwnedFd> {
+    for root in NETD_PINNED_PROGRAM_ROOTS {
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        names.sort();
+        for name in names {
+            let Ok(path) = std::ffi::CString::new(format!("{root}/{name}")) else { continue };
+            let mut attr = [0u8; 72];
+            attr[0..8].copy_from_slice(&(path.as_ptr() as u64).to_ne_bytes());
+            put_u32(&mut attr, 12, BPF_F_RDONLY);
+            let Ok(fd) = bpf(BPF_OBJ_GET, &mut attr) else { continue };
+            // SAFETY: the kernel returned a new descriptor we own.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+            if is_program_fd(fd.as_fd()) {
+                return Some(fd);
+            }
+        }
+    }
+    None
+}
+
+/// NR2 on `cgroup`.
+pub fn restore_netd_owner_for_stale_program(cgroup: RawFd, slot: CgroupSlot, flags: u32) -> Result<bool, KernelError> {
+    let attach = slot_attach_type(slot).0;
+    restore_netd_owner_with(
+        slot,
+        netd_present,
+        open_netd_pinned_program,
+        || prog_load_named(BPF_PROG_TYPE_CGROUP_SOCK_ADDR, attach, HOOK_PLACEHOLDER_NAME, &[MOV_R0_1, Insn::EXIT]),
+        |p| prog_attach_detach(BPF_PROG_ATTACH, cgroup, p.as_raw_fd(), attach, flags),
+    )
 }
 
 /// PK5: `features.HaveMapType(SkStorage)`.
