@@ -160,12 +160,8 @@ impl std::error::Error for BpfPermissionError {
 
 /// EPERM, directly or below a [`BpfPermissionError`] / [`crate::cgroup_attach::ErrnoMessage`].
 fn is_eperm(err: &io::Error) -> bool {
-    if crate::cgroup_attach::errno_of(err) == Some(libc::EPERM) {
-        return true;
-    }
-    err.get_ref()
-        .and_then(|e| e.downcast_ref::<BpfPermissionError>())
-        .is_some_and(|e| crate::cgroup_attach::errno_of(&e.err) == Some(libc::EPERM))
+    // `errors.Is(err, unix.EPERM)`: through an explanation, a cause and a joined error
+    crate::error::errno(err) == Some(libc::EPERM)
 }
 
 fn is_explained(err: &io::Error) -> bool {
@@ -225,15 +221,18 @@ pub fn explain_bpf_permission_error_with(
         return explained(cause, err);
     }
     if let (Some(memlock_err), true) = (memlock_err, state.memlock_accounting) {
-        // E.Errors(err, E.Cause(memlockErr, "remove memlock limit"))
-        let code = crate::cgroup_attach::errno_of(&err).unwrap_or(libc::EPERM);
-        return io::Error::new(
-            err.kind(),
-            crate::cgroup_attach::ErrnoMessage {
-                code,
-                message: format!("({err} | remove memlock limit: {memlock_err})"),
-            },
-        );
+        // E.Errors(err, E.Cause(memlockErr, "remove memlock limit")) through crate::error::join
+        // (sing multi.go:24-38): a nested multi-error is expanded and a repeated text dropped, so
+        // explaining the result again adds nothing; both errnos stay reachable.
+        let memlock = match crate::error::errno(memlock_err) {
+            Some(code) => io::Error::new(
+                memlock_err.kind(),
+                crate::cgroup_attach::ErrnoMessage { code, message: memlock_err.to_string() },
+            ),
+            None => io::Error::new(memlock_err.kind(), memlock_err.to_string()),
+        };
+        let cause = crate::error::cause(memlock, "remove memlock limit");
+        return crate::error::join([Some(err), Some(cause)]).expect("two errors");
     }
     err
 }
@@ -397,6 +396,25 @@ mod tests {
              | remove memlock limit: setrlimit: operation not permitted)"
         );
         assert!(is_eperm(&err));
+    }
+
+    // bpf_permission.go:121-123 `E.Errors(err, E.Cause(memlockErr, ...))`, sing multi.go:24-38:
+    // explaining the joined error again expands it and drops the repeated texts.
+    #[test]
+    fn explain_memlock_join_is_idempotent() {
+        let state = BpfPermissionState {
+            release: "5.4.254-qgki".into(),
+            memlock_accounting: true,
+            memlock_known: false,
+            ..privileged_modern_state()
+        };
+        let memlock_err = io::Error::from_raw_os_error(libc::EPERM);
+        let once = explain_bpf_permission_error_with(eperm(), Some(&memlock_err), || state.clone());
+        let text = once.to_string();
+        assert!(text.ends_with(&format!(" | remove memlock limit: {memlock_err})")), "{text}");
+        let twice = explain_bpf_permission_error_with(once, Some(&memlock_err), || state);
+        assert_eq!(twice.to_string(), text, "joined twice");
+        assert!(is_eperm(&twice));
     }
 
     // bpf_permission_test.go::TestKernelChargesBPFToMemlock
