@@ -315,9 +315,9 @@ pub fn session_owner(
     lookup((cookie != 0).then_some(cookie))
 }
 
-/// D5: the core's reply path of one session.
-struct NatReply {
-    conn: Arc<UdpNatConn>,
+/// D5: the core's reply path of one session (also the cgroup path's, crate::cgroup_udp_packet G5).
+pub(crate) struct NatReply {
+    pub(crate) conn: Arc<UdpNatConn>,
 }
 
 impl UdpReply for NatReply {
@@ -364,7 +364,7 @@ impl UdpNatPacketHandler for CoreForward {
 /// held weakly, so a listener whose loops ended is not kept alive by the interface loop; the
 /// shared packet-rewrite NAT is not purged here (K3).
 #[derive(Clone, Default)]
-pub struct TcUdpResets(Arc<Mutex<Option<UdpResetTargets>>>);
+pub struct TcUdpResets(Arc<Mutex<Option<UdpResetTargets>>>, Arc<Mutex<Option<std::sync::Weak<TcUdpNat>>>>);
 
 struct UdpResetTargets {
     nat: std::sync::Weak<TcUdpNat>,
@@ -380,12 +380,25 @@ impl TcUdpResets {
 }
 
 impl TcUdpResets {
+    /// A3 CU: the cgroup path's own NAT (crate::cgroup_udp_packet), released and purged with the
+    /// TC path's (Go has one `i.udpNat` for both).
+    pub fn set_cgroup(&self, nat: &Arc<TcUdpNat>) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(nat));
+    }
+
+    fn cgroup_nat(&self) -> Option<Arc<TcUdpNat>> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.upgrade())
+    }
+
     /// R1: lifecycle_start.go:480 `i.udpNat.ReleaseSocket(event.SocketCookie)` for the cgroup
     /// release reader ([`crate::cgroup_udp`]): nothing once the listener's NAT is gone (a nil
     /// service, udp_nat.go:475-477).
     pub fn release_socket(&self, socket_cookie: u64) {
         let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
         if let Some(nat) = nat {
+            nat.release_socket(socket_cookie);
+        }
+        if let Some(nat) = self.cgroup_nat() {
             nat.release_socket(socket_cookie);
         }
     }
@@ -395,6 +408,9 @@ impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
     fn purge_udp_nat(&mut self) {
         let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
         if let Some(nat) = nat {
+            nat.purge();
+        }
+        if let Some(nat) = self.cgroup_nat() {
             nat.purge();
         }
     }
@@ -579,6 +595,27 @@ mod tests {
         assert_eq!(nat.diagnostics().socket_release_events, 1);
         drop(nat);
         r.release_socket(8);
+    }
+
+    /// A3 CU G7 — lifecycle_start.go:480, interface_events.go:57-60: the cgroup path's NAT is
+    /// released and purged with the TC path's (one `i.udpNat` upstream); a dropped one is skipped.
+    #[test]
+    fn g7_cgroup_nat_release_and_purge() {
+        use core_ebpf_tc::interfaces::NetworkResetHooks;
+        let mut r = TcUdpResets::default();
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        r.set_cgroup(&nat);
+        r.release_socket(7);
+        assert_eq!(nat.diagnostics().socket_release_events, 1);
+        r.purge_udp_nat();
+        assert!(!nat.is_closed());
+        drop(nat);
+        r.release_socket(8);
+        r.purge_udp_nat();
     }
 
     /// F8 — inbound_connection.go:182-186, udp_client_state.go:508-512: the owner is looked up by
