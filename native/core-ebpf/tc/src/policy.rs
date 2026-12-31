@@ -4,10 +4,10 @@
 //! UpdateSharedDestinationDecisions, updateDestinationCIDRPolicy}` and the TC half of the runtime
 //! policy update (`policy_update.go` lines 657–683: only `tcDynamicPolicyFlags` follow the new
 //! policy; a failed control write puts the maps back, and a failed put-back invalidates the
-//! backend). Every LPM write is preceded by `kernel_compat::check_lpm_trie_policy_compatibility`
+//! backend with the record and the flags at the new policy, tc.go:1147-1186). Every LPM write is preceded by `kernel_compat::check_lpm_trie_policy_compatibility`
 //! with the upstream scope text.
 
-use core_ebpf_abi::tc::flag;
+use core_ebpf_abi::tc::{flag, TcControl};
 use core_ebpf_config::consts::MAX_DESTINATION_CIDR_POLICY_ENTRIES;
 use core_ebpf_config::policy::{
     compile_destination_pass_decisions, CidrDecision, CompiledPolicy, DualStackCidrPrefixes,
@@ -82,18 +82,24 @@ pub fn update_destination_cidr_policy(
     let (flag4, flag6) = which.flags();
     let has4 = !next.ipv4.is_empty();
     let has6 = !next.ipv6.is_empty();
-    let published = state.update(writer, |c| {
+    let set_flags = move |c: &mut TcControl| {
         c.flags = if has4 { c.flags | flag4 } else { c.flags & !flag4 };
         c.flags = if has6 { c.flags | flag6 } else { c.flags & !flag6 };
-    });
+    };
+    let published = state.update(writer, set_flags);
     if let Err(err) = published {
         // The tries are live while the flags gating them are not, and the programs read the flag
-        // before the map: put the tries back. If that fails too the maps hold neither policy, so
-        // `current` is left alone (it would mislead the next diff) and the backend is invalidated.
+        // before the map: put the tries back. If that fails too the maps hold neither policy;
+        // tc.go:1147-1186 has already moved the record and the flags to the new policy and does
+        // not move them back on that path (the old record would mislead the next diff), so
+        // `current` and the in-memory flags take `next` and the invalidate writes them out with
+        // the data path off.
         return match replace_dual_stack_cidr_policy(ipv4, ipv6, &next, current, "TC ", "bypass CIDR") {
             Ok(_) => Err(err),
             Err(restore) => {
                 let cause = TcError::kernel(format!("{}\n{}", err.message, restore.message));
+                *current = next;
+                state.set_unpublished(set_flags);
                 Err(state.invalidate(writer, "bypass CIDR policy", cause))
             }
         };
@@ -352,7 +358,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.kind, TcErrorKind::RebuildRequired, "{e}");
         assert!(s.requires_rebuild());
-        // record left at the old value is irrelevant now: every operation is refused
+        // tc.go:1147-1186: record and flags stay at the new policy; the invalidate writes them
+        // with the data path off
+        assert_eq!(cur, v4(&["192.168.0.0/16"]));
+        assert_eq!(s.flags(), flag::BYPASS_IPV4);
+        let last = *w.controls.last().unwrap();
+        assert_eq!((last.enabled, last.flags), (0, flag::BYPASS_IPV4));
         assert_eq!(s.enable(&mut w).unwrap_err().kind, TcErrorKind::RebuildRequired);
     }
 

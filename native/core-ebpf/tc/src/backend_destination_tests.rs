@@ -309,8 +309,9 @@ fn w7_failed_rollback_invalidates() {
     assert_eq!(e.message, "TC backend requires rebuild after failed bypass CIDR policy rollback");
 }
 
-/// W8 — tc.go:1167-1195: a failed control write puts the tries back (record and flags too); a
-/// failed put-back invalidates and leaves the record alone.
+/// W8 — tc.go:1147-1195: a failed control write puts the tries back (record and flags too); a
+/// failed put-back invalidates with the record and the flags at the new policy (tc.go:1147-1186
+/// set them before the write and do not restore them on that path), written with enabled 0.
 #[test]
 fn w8_failed_control_write_restores_the_tries() {
     let (o, w) = (Objects::default(), Writer::default());
@@ -325,12 +326,18 @@ fn w8_failed_control_write_restores_the_tries() {
     assert_eq!(b.destination_record(LOCAL).ipv4, vec![Prefix::must("10.0.0.0/8")]);
     assert_eq!(b.control().flags, flags);
     assert!(!b.requires_rebuild());
-    // the put-back fails: invalidated, record not moved back
+    // the put-back fails: invalidated, record and flags at the new policy
     w.fail_next(1);
     o.local.0 .0.lock().unwrap().fail_after = Some(1); // 192.168/16 in, then 10/8 cannot return
-    let e = update(&b, LOCAL, &["192.168.0.0/16"]).unwrap_err();
+    let e = update(&b, LOCAL, &["192.168.0.0/16", "2001:db8::/32"]).unwrap_err();
     assert_eq!(e.kind, TcErrorKind::RebuildRequired, "{}", e.message);
     assert!(b.requires_rebuild());
+    let record = b.destination_record(LOCAL);
+    assert_eq!(record.ipv4, vec![Prefix::must("192.168.0.0/16")]);
+    assert_eq!(record.ipv6, vec![Prefix::must("2001:db8::/32")]);
+    let new_flags = flags | flag::BYPASS_IPV6;
+    assert_eq!(b.control().flags, new_flags);
+    assert_eq!((w.last().enabled, w.last().flags), (0, new_flags));
 }
 
 /// W9 — tc.go:1475-1478: Close clears both records; a later update is EBADF.
