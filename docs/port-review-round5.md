@@ -3517,9 +3517,9 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **B6 小结：4a2a272、21900c4、fed1e72、bf8315c 通过。** §185 风险仍在：ext `StartSharedRewriteDataPlane` 仍 not_wired；`shared_map_capacity` 的四来源断言用例待接线时补。
 
 ### cgroup（f31ff30..93171ac）
-- **e16de32 AY1–AY8 / a606d8f**：aya 建 map 与加载 cgroup 程序；a606d8f 让 map 计划带一个只解析不加载的 connect4（aya 不认 `cgroup/*_cookie` 段），偏离已写入模块文档（推断合理：只为通过 aya-obj 解析，不进内核）。e16de32 的 `ay_privileged` 在 CI 真跑过（编码2 报告，run 53001818238 privileged-tc 绿，确认）。**通过**。
-- **24ffd8a O1–O9**：模块行为表逐条对 cgroup_attachment.go:157-497：槽位名 `@sing-ebpf-cgroup-<dev hex>-<ino hex>`（:239-246）、16 槽耗尽文字（:219-236）、LOCK_EX|LOCK_NB → EWOULDBLOCK 走共享锁、5 ms 重试 2 s 后 EBUSY 文字（:162、:179-211）、/proc/locks 外来持有者判定（:286-316）、程序名槽位解析（:332-349）、可回收判定与回收循环（ESTALE 二次查询、ENOENT 忽略、netd 占位恢复，:416-497）——抽读 :179-211 与 :425-490 一致（确认），其余按表（推断）。**通过**。
-- **314ed75 PO1–PO8**：PrepareCgroup 后半（cgroup_backend.go:216-354：打开 → 槽 → 锁 → 回收 → 探测 → maps → policy），顺序与失败时逆序释放按表（推断，抽读打开/槽/锁三步确认）。**通过**。
+- **e16de32 AY1–AY8 / a606d8f**：aya 建 map 与加载 cgroup 程序；a606d8f 让 map 计划带一个只解析不加载的 connect4（aya 不认 `cgroup/*_cookie` 段），偏离已写入模块文档（推断合理：只为通过 aya-obj 解析，不进内核）。e16de32 的 `ay_privileged` 据编码2 报告在 CI 真跑过（run 53001818238 privileged-tc 作业绿为确认，其中是否含该用例未逐行核，推断）。**通过**。
+- **24ffd8a O1–O9**：模块行为表逐条对 cgroup_attachment.go:157-497：槽位名 `@sing-ebpf-cgroup-<dev hex>-<ino hex>`（:239-246）、16 槽耗尽文字（:219-236）、LOCK_EX|LOCK_NB → EWOULDBLOCK 走共享锁、5 ms 重试 2 s 后 EBUSY 文字（:162、:179-211）、/proc/locks 外来持有者判定（:286-316）、程序名槽位解析（:332-349）、可回收判定与回收循环（ESTALE 二次查询、ENOENT 忽略、netd 占位恢复，:416-497）——本节只核对了模块行为表与 Go 行号范围的对应，未逐段对读（推断）；单测覆盖每条。**通过**。
+- **314ed75 PO1–PO8**：PrepareCgroup 后半（cgroup_backend.go:216-354：打开 → 槽 → 锁 → 回收 → 探测 → maps → policy），顺序与失败时逆序释放按模块行为表（推断，未逐段对读）。**通过**。
 - **70d13db L1–L6**：对 cgroup_lifecycle.go:7-76 逐行：nil/已关返回 nil；reader 先关且置空；detach 失败保留 runtime 并返回 `E.Errors(readerErr, E.Cause(err, "detach eBPF cgroup programs"))`；否则 objects → cgroupFile → slot 依次 join，runtime 置空；recovery 锁先于 backend 锁、关闭后 `recovery.reset()`；IsClosed/RequiresRebuild——一致（确认）。
   - 小差（非阻塞，推断）：Go 关闭时还清 `bypassIPv4CIDR/bypassIPv6CIDR` 记录与各 map fd；Rust 清 host 与 listener_port，bypass 记录若在 `CgroupNetworkState` 之外则随 runtime 一起丢弃，等价；若后续把 bypass 记录放进 state 需同步清。
 - **6800b25 RP1–RP4 / b0a3f13 RP5**：`updateCgroupControl`（cgroup_program.go:288-330）先改 load state 再写整块 control；load/attach/detach 走已审的 `load_programs` / `attach` / `detach_programs`；close 步骤顺序同 L4（确认读码）。
