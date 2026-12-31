@@ -14,7 +14,7 @@ use core_ebpf_config::tc_flags::TcPathConfig;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
-struct Controls(Arc<Mutex<Vec<TcControl>>>);
+pub(crate) struct Controls(Arc<Mutex<Vec<TcControl>>>);
 
 impl ControlWriter for Controls {
     fn write_bypass_policy(&mut self, _: &TcBypassPolicy) -> Result<(), KernelError> {
@@ -37,7 +37,7 @@ impl TcObjects for Programs {
     }
 }
 
-fn prepared(tcp: bool, udp: bool) -> PreparedTc {
+pub(crate) fn prepared(tcp: bool, udp: bool) -> PreparedTc {
     let c = TcConfig {
         enable_local: true,
         path: TcPathConfig { enable_tcp: tcp, enable_udp: udp, enable_ipv4: true, ..Default::default() },
@@ -47,7 +47,7 @@ fn prepared(tcp: bool, udp: bool) -> PreparedTc {
     prepare_tc(&c, &|_, _| Ok(0), &|_, _| Ok(())).unwrap()
 }
 
-fn backend(
+pub(crate) fn backend(
     prepared: &PreparedTc,
     programs: Vec<(&'static str, i32)>,
     shared: Option<SharedRedirectState>,

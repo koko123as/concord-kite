@@ -53,6 +53,7 @@ pub mod dataplane_reconcile;
 pub mod dataplane_start;
 pub mod delivery;
 pub mod delivery_backend_prod;
+pub mod delivery_handles_prod;
 pub mod delivery_hook_prod;
 pub mod delivery_hooks;
 pub mod delivery_kernel;

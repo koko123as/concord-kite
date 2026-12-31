@@ -31,6 +31,18 @@ use crate::TcError;
 /// PB6: the interim error of the native netkit loads.
 pub const NATIVE_NETKIT_UNAVAILABLE: &str = "native netkit delivery is not available in this port";
 
+impl TcBackend {
+    /// PB6 (interim): tc.go:1376-1411 `LoadPrivateLookup`.
+    pub fn load_private_lookup(&self, _peer_index: u32, _generation: u32) -> Result<Owned, TcError> {
+        Err(TcError::kernel(NATIVE_NETKIT_UNAVAILABLE))
+    }
+
+    /// PB6 (interim): tc.go:1325-1349 `LoadNetkitDeliveryPrograms`.
+    pub fn load_netkit_delivery_programs(&self, _peer: bool, _reserved: bool) -> Result<Vec<Owned>, TcError> {
+        Err(TcError::kernel(NATIVE_NETKIT_UNAVAILABLE))
+    }
+}
+
 impl DeliveryBackend for TcBackend {
     fn isolated_return_program_available(&self) -> bool {
         self.program_fd(kernel_name::TC_RETURN).is_some()
@@ -74,11 +86,11 @@ impl HookBackend for TcBackend {
     fn private_lookup_ready(&self) -> bool {
         TcBackend::private_lookup_ready(self)
     }
-    fn load_private_lookup(&mut self, _peer_index: u32, _generation: u32) -> Result<Owned, TcError> {
-        Err(TcError::kernel(NATIVE_NETKIT_UNAVAILABLE))
+    fn load_private_lookup(&mut self, peer_index: u32, generation: u32) -> Result<Owned, TcError> {
+        TcBackend::load_private_lookup(self, peer_index, generation)
     }
-    fn load_netkit_delivery_programs(&mut self, _peer: bool, _reserved: bool) -> Result<Vec<Owned>, TcError> {
-        Err(TcError::kernel(NATIVE_NETKIT_UNAVAILABLE))
+    fn load_netkit_delivery_programs(&mut self, peer: bool, reserved: bool) -> Result<Vec<Owned>, TcError> {
+        TcBackend::load_netkit_delivery_programs(self, peer, reserved)
     }
     fn shared_redirect_candidate(&self) -> (BackendSelection, bool) {
         TcBackend::shared_redirect_candidate(self)
@@ -87,4 +99,4 @@ impl HookBackend for TcBackend {
 
 #[cfg(test)]
 #[path = "delivery_backend_prod_tests.rs"]
-mod tests;
+pub(crate) mod tests;
