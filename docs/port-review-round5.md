@@ -2865,3 +2865,18 @@ host_policy_tests.rs 同时含 `ha8_close_clears_the_host_address_record` 与 `h
 3. **CI 续读（确认，约 22:40 CST）**：52972584422（l11-ext-4）七作业全绿 → 可删 wip/ci/r17-l11-ext-4（-3 已于 §152 可删）。52973394370（ha7-1）六作业绿、build 运行中。52974864030（netproxy）core 运行中、build 未出。52974974305/52975060409（批 31/32 旧头）core 运行中（仅参考）。52975875304（B6 @45a6dc6）、52975913449（diag-tc-status）core/core-ebpf 运行中。
 
 **结论：d132aad 通过；批 31c/32c 以 52976470756 + 52976519521 全绿为推送条件。**
+
+## §156 第十八轮：审 Q6 iso-priv @a877dae（仅测试）与 B6 第 4 步 bbca0eb（F1–F13）（review-r18 第 2 段，约 22:50 CST）
+
+### 1. wip/feat/r18-iso-priv @a877dae2b365bf9bd4479fc3ebf6699aee8152c5（基于 0d53a9e）→ **通过（确认）**
+- 只加 tc/src/dataplane_prod_isolated_tests.rs（I1–I6，`#[ignore]` 特权）与 dataplane_prod_tests.rs 5 行（setup 改 pub(super)、挂 mod）。零 Go、作者合规。
+- 覆盖 sing-ebpf runtime/tc_isolated_delivery.go 的 healthyIsolated（:382-422）/ repairIsolated（:424-445）/ repairIsolatedPair（:455-503）在 clsact 钩子上的四类漂移（host 端 return filter、私有端 deliver filter、host 端 down、veth 私有端 MAC 变更）与 peer 删除要求替换（:353-380、:425-428）。断言「修复后 changed=true、replace=false、再查 healthy」以及「健康时修复无变化」与上游返回语义一致。
+- CI（确认）：run 52976101071 core-ebpf-privileged-tc 成功，日志可见 `isolated_paths::i1_i5_clsact_paths_on_veth ok`、`i1_i4_clsact_paths_on_netkit ok`、`i6_peer_gone_asks_for_a_replacement ok`（两处汇总 30 passed / 11 passed）；作业设 `KITE_TC_REQUIRE_FEATURES: 1`。netkit 用例只有在 runner 能读到 /boot/config-<release> 且含 CONFIG_NETKIT=y 时才会因建不出 netkit 对而失败，否则静默跳过——日志里 eprintln 被测试框架吞掉，**无法从日志确认 netkit 对真的建成**（推断：交接记 runner CONFIG_NETKIT=y）。建议（非阻塞）：跳过时改为打印到 stdout 并在作业里 grep，或在 KITE_TC_REQUIRE_FEATURES=1 下读不到 config 也判失败。core/core-ebpf 读时运行中。原生 netkit 钩子未覆盖已如实登记。可随批（仅测试）。
+
+### 2. B6 bbca0eb（F1–F13，tc/src/shared_flow.rs）→ **有条件：SF-1 同源问题扩大到 F5/F6（确认）**
+- 对照 sing-ebpf internal/core/shared_network_flow.go：LookupFlow（:17-57）、ReserveUDPReplyFlow（:59-183）逐支一致，包括：base 非 UDP 文本、端口 0/未指定地址、族变化（:67-81）；先查已有回复流（:89-91，`lookupUDPReplyFlowLocked` 带生成校验并 retain）；token 序列跳过无效 token 不计数（:117-122）、generation=now^seq、NOEXIST 插 token 表 EEXIST 换下一个（:139-141）、原始表插入失败先删 token 代际、EEXIST 时取胜出者且「cleanup 失败则释放胜出者引用后返回 cleanup 错误」（:159-174）、其它错误 `E.Errors(Cause(...), cleanup)`（:176）、成功 retain（:179）、32 次耗尽文本（:182）；`userspaceReplyToken`（redirect_address.go:18-43）。
+- 决定「无法产出 token 的前缀直接报耗尽」：上游 :117-122 对无效 token `continue` 不计数，确会无限循环（确认读码）；参考 NetProxy 的 redirect 前缀选择不会给出此类前缀、可观察行为不变——理由成立，同意。时钟改由调用方传 `now_ns`（丢掉 `read monotonic clock` 错误分支）已登记，可接受。
+- **须修（扩大 §154 SF-1，确认）**：`delete_flow_generation`（shared_flow.rs:124-137）末行 `delete_token_generation(maps, flow).map(|()| removed)`，在原始表已删除（removed=true）而 token 表删除出错时丢掉 removed；上游 shared_network_flow.go:296 `return removed, b.deleteTokenGenerationLocked(flow)` 两者同时返回。`delete_released`（:140-）转发它，同样受影响。上游使用 removed 的调用点有两个：flush（shared_network_flow_release.go:312 → :288-293）与 :497（另一条带 removed 的删除路径），:462 只取错误。修法：F5/F6 改返回 `(bool, Option<KernelError>)`（或 `Result` 之外另带 removed），flush 回调同改（§154.3），并各加一单测「原始已删 + token 删除失败 → removed=true 且带错误」。
+- CI：bbca0eb 推到 wip/ci/r18-b6-shared-2（推送 wip/* 不触发 release.yml，需 dispatch；读时未见 run，推断）。
+
+**结论：a877dae 通过、可随批；bbca0eb 除 F5/F6/flush 的 removed+错误并存问题外通过——SF-1 一次修三处后 B6 第 3–4 步整体通过。**
