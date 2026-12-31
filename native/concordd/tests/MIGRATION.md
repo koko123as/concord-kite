@@ -571,3 +571,13 @@ k5_direct_reload_swaps_the_delivery_program}` 由 core-ebpf-privileged-tc 跑。
 | 上游行为 | 现状 | 去向 |
 |---|---|---|
 | 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |
+
+## core-ebpf：退役 `tc::policy::apply_dynamic_policy_flags`（fix/r16-retire-dyn-flags，review §128.3/§128⑤）
+
+该函数按 `policy_update.go` 657–683 写成「运行时策略更新的 TC 控制步」，但基线 sing-ebpf 57b271b 无 `policy_update.go`、
+`TCBackend` 无运行时策略入口，仓库内无调用者（确认）。删除函数与其单测，flag 计算本身仍由
+`core_ebpf_config::tc_flags::tc_dynamic_policy_flags`（T8 差分）与 `tc/src/policy_update.rs` 使用。
+
+| 用例 | 处理 | 理由 |
+|---|---|---|
+| `tc/src/policy.rs` `tests::dynamic_flags_publish_and_roll_back` | 随函数删除 | 被测函数无上游对应、无调用者；若以后上游加运行时 TC 策略入口，按其源码重新移植并加用例 |
