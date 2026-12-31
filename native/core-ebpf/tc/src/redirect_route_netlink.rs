@@ -15,6 +15,7 @@
 //! |---|---|---|
 //! | RN1 | add / del request: rtmsg (family, dst_len, table byte below 256 else RTA_TABLE, protocol, scope, type), then RTA_DST, RTA_PREFSRC (the listed route's source, review §170), RTA_TABLE, RTA_PRIORITY (when non-zero), RTA_OIF; add is CREATE \| EXCL \| ACK, del ACK | route_linux.go:727-1000 |
 //! | RN2 | route decode: cloned routes left out; RTA_DST masked by dst_len (none without it); RTA_TABLE over the header's table; RTA_OIF, RTA_PRIORITY; RTA_PREFSRC kept as `src`; RTA_GATEWAY / RTA_VIA / RTA_MULTIPATH / RTA_ENCAP set `has_next_hop` | route_linux.go:1110-1200, netlink_dump.go:245-288 |
+//! | RN10 | addresses, routes and the interface-route dumps go through core's `netlinkDump` ([`crate::delivery_netlink::netlink_dump`]): an NLM_F_DUMP_INTR dump is retried and, five times interrupted, an error rather than a partial inventory (review §175) | netlink_dump.go:57-87 |
 //! | RN3 | route list filter: only the requested family; a table, when given, must match; a protocol, when given, must match | netlink_dump.go:227-233, 383-389, route_linux.go:1061-1090 |
 //! | RN4 | address decode: only the requested family; IFA_ADDRESS, else IFA_LOCAL, with the header's prefix length and link index; none of either is skipped | netlink_dump.go:300-343 |
 //! | RN5 | the user slot of a prefix is `@sing-ebpf-redirect-route/<masked prefix>[/<slot>]`; the mutex is `redirect-routes` | redirect_route_reclaim.go:17-22 |
@@ -56,7 +57,6 @@ const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
-const NLM_F_DUMP: u16 = 0x300;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
@@ -215,10 +215,6 @@ fn nl(e: ProbeNlError) -> NlError {
     NlError::new(e.errno, e.message)
 }
 
-fn dump(msg_type: u16, reply: u16, fixed: &[u8]) -> Result<Vec<Vec<u8>>, ProbeNlError> {
-    Ok(execute(msg_type, NLM_F_REQUEST | NLM_F_DUMP, fixed, &[], reply)?.into_iter().map(|(_, p)| p).collect())
-}
-
 fn send(msg_type: u16, flags: u16, route: &RouteView) -> Result<(), NlError> {
     let (m, attrs) = route_view_request(route);
     let borrowed: Vec<(u16, &[u8])> = attrs.iter().map(|(t, d)| (*t, d.as_slice())).collect();
@@ -241,18 +237,25 @@ impl RouteSetOps for NetlinkRouteSet {
         acquire_instance_mutex(REDIRECT_ROUTE_MUTEX, DEFAULT_INSTANCE_MUTEX_TIMEOUT)
     }
 
+    /// netlink_dump.go:300-343 `dumpAddresses(family, 0, …)` over core's `netlinkDump` (retried
+    /// while NLM_F_DUMP_INTR, an interrupted inventory is an error, review §175).
     fn addresses(&mut self, family: u8) -> Result<Vec<AddressEntry>, String> {
         let mut fixed = [0u8; IFADDRMSG_LEN];
         fixed[0] = family;
-        let payloads = dump(RTM_GETADDR, RTM_NEWADDR, &fixed).map_err(|e| e.message)?;
-        Ok(payloads.iter().filter_map(|p| parse_address(p, family)).collect())
+        core_dump(RTM_GETADDR, &fixed, &[], |p| parse_address(p, family)).map_err(|e| e.message)
     }
 
+    /// netlink_dump.go:214-243 `dumpRoutes` / :383-425 `ListRoutes` over core's `netlinkDump` (review
+    /// §175: an interrupted dump is retried, then an error, never a partial inventory); a table
+    /// the kernel has not created yet is no route (ENOENT).
     fn routes(&mut self, family: u8, table: Option<u32>, protocol: Option<u8>) -> Result<Vec<RouteView>, String> {
         let mut fixed = [0u8; RTMSG_LEN];
         fixed[0] = family;
-        let payloads = dump(RTM_GETROUTE, RTM_NEWROUTE, &fixed).map_err(|e| e.message)?;
-        let routes = payloads.iter().filter_map(|p| parse_route_view(p)).collect();
+        let routes = match core_dump(RTM_GETROUTE, &fixed, &[], parse_route_view) {
+            Ok(routes) => routes,
+            Err(e) if table.is_some() && e.errno == Some(libc::ENOENT) => Vec::new(),
+            Err(e) => return Err(e.message),
+        };
         Ok(filter_route_views(routes, family, table, protocol))
     }
 
@@ -378,7 +381,7 @@ fn core_dump<T>(
     header: &[u8],
     attributes: &[(u16, u32)],
     mut decode: impl FnMut(&[u8]) -> Option<T>,
-) -> Result<Vec<T>, String> {
+) -> Result<Vec<T>, crate::error::KernelError> {
     let collected = std::cell::RefCell::new(Vec::new());
     crate::delivery_netlink::netlink_dump::netlink_dump(
         request_type,
@@ -389,8 +392,7 @@ fn core_dump<T>(
             collected.borrow_mut().extend(decode(payload));
             true
         },
-    )
-    .map_err(|e| e.message)?;
+    )?;
     Ok(collected.into_inner())
 }
 
@@ -398,13 +400,14 @@ impl InterfaceRouteOps for NetlinkRouteSet {
     /// netlink_dump.go:354-378 `dumpLinks`.
     fn links(&mut self) -> Result<Vec<LinkEntry>, String> {
         core_dump(RTM_GETLINK, &[0u8; IFINFOMSG_LEN], &[(IFLA_EXT_MASK, RTEXT_FILTER_SKIP_STATS)], parse_link_entry)
+            .map_err(|e| e.message)
     }
 
     /// netlink_dump.go:300-343 `dumpAddresses(family, 0, …)`.
     fn interface_addresses(&mut self, family: u8) -> Result<Vec<InterfaceAddress>, String> {
         let mut header = [0u8; IFADDRMSG_LEN];
         header[0] = family;
-        core_dump(RTM_GETADDR, &header, &[], |p| parse_interface_address(p, family))
+        core_dump(RTM_GETADDR, &header, &[], |p| parse_interface_address(p, family)).map_err(|e| e.message)
     }
 
     /// netlink_dump.go:214-243 `dumpRoutes(family, {table: local, protocol: 83})`; a kernel

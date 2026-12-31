@@ -441,6 +441,34 @@ fn ir9_installs_adopts_replaces() {
     set.close(&mut f).unwrap();
 }
 
+/// IR8 / RN10 — redirect_route_interface.go:77-80, 90-92: an inventory the kernel reports as
+/// interrupted fails the pass, which removes nothing and keeps every owned route (review §175).
+#[test]
+fn ir8_interrupted_inventory_removes_nothing() {
+    let mut f = host();
+    let prefix = p("fd00:5eb::/64");
+    let mut set = new_set(&mut f, &[prefix]);
+    set.reconcile_interface_routes(&mut f);
+    assert_eq!(set.interface_routes().len(), 1);
+    // ETH's address went away, but the route listing is interrupted
+    f.addresses.retain(|a| a.link_index != ETH);
+    f.list_fail = true;
+    f.log.clear();
+    let (changed, err) = set.reconcile_interface_routes(&mut f);
+    assert!(!changed);
+    assert_eq!(err.unwrap().to_string(), "list eBPF redirect interface routes: route dump");
+    assert!(f.log.is_empty(), "{:?}", f.log);
+    assert_eq!(set.interface_routes().len(), 1, "still owned");
+    // an interrupted address listing fails the same way
+    f.list_fail = false;
+    f.address_fail = true;
+    let (changed, err) = set.reconcile_interface_routes(&mut f);
+    assert!(!changed && err.is_some());
+    assert!(f.log.is_empty() && set.interface_routes().len() == 1);
+    f.address_fail = false;
+    set.close(&mut f).unwrap();
+}
+
 /// IR10 — redirect_route_interface.go:371-395
 #[test]
 fn ir10_install_request() {
