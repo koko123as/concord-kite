@@ -17,6 +17,7 @@
 pub mod action_policy;
 pub mod android_uid;
 pub mod bypass_rule_set;
+pub mod cgroup_mount;
 pub mod cgroup_network;
 pub mod config;
 pub mod diagnostic;
