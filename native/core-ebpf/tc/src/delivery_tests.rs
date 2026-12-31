@@ -1300,7 +1300,7 @@ fn d24_create_isolated_delivery_link_keeps_its_handles() {
     assert!(d.is_none());
     assert_eq!(
         r.unwrap_err().message,
-        "(create isolated TC netkit pair: Operation not supported (os error 95) | create isolated TC veth pair: Operation not supported (os error 95))"
+        "(create isolated TC netkit pair: operation not supported | create isolated TC veth pair: operation not supported)"
     );
     // no handles: nothing created
     let (d, r) = create_isolated_tc_delivery_link(&mut s);
