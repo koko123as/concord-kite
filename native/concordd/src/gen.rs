@@ -853,7 +853,15 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
     let sel = crate::apps::Sel::from_ini(ini);
     let list = if sel.proxy_mode { &sel.proxy } else { &sel.bypass };
     let mut uids: Vec<u32> = Vec::new();
+    let mut pkg_list_err = None;
     if local.enabled {
+        // NetProxy resolvePackageUIDs reads the package service only for a non-empty selection and
+        // fails the build when it cannot (inbound/applications.go:113-127,152-159, runtime.go:168-170)
+        if !list.trim().is_empty() {
+            if let Err(e) = fs::File::open(&lay.pkg_list) {
+                pkg_list_err = Some(format!("读取 Android 应用 UID 失败: {}: {e}", lay.pkg_list.display()));
+            }
+        }
         let (got, missing) = crate::apps::pkg_uids(lay, list);
         if !missing.is_empty() {
             warn(&format!("WARN: 未安装的应用已忽略：{}", missing.join(" ")));
@@ -874,6 +882,7 @@ fn eb_spec(lay: &Layout, ini: &Ini) -> EbSpec {
         whitelist: sel.proxy_mode,
         app_list: !list.is_empty(),
         uids,
+        pkg_list_err,
         include_android_user: ws("EBPF_LOCAL_INCLUDE_ANDROID_USER").iter().filter_map(|u| u.parse().ok()).collect(),
         root_policy: sv("ROOT_POLICY"),
         fake6: (fl("IPV6_FAKE")).then(|| crate::settings::fake6_configured(ini)),
@@ -989,6 +998,9 @@ pub struct EbSpec {
     pub app_list: bool,
     /// BYPASS_PACKAGES / PROXY_PACKAGES resolved to uids at start / reload (apps.rs::pkg_uids)
     pub uids: Vec<u32>,
+    /// the per-app selection is not empty but packages.list could not be read: generation fails
+    /// after the Root / per-app checks (NetProxy validateSection before resolveApplications)
+    pub pkg_list_err: Option<String>,
     pub include_android_user: Vec<u32>,
     /// ROOT_POLICY: default / include / exclude
     pub root_policy: String,
@@ -1146,6 +1158,11 @@ pub fn ebpf_listener(s: &EbSpec) -> R<Value> {
             }
             _ => {}
         }
+        // NetProxy BuildWithResolver: validateSection (Root users, per-app conflict) runs before
+        // resolveApplications, whose package service error fails the build (runtime.go:154,168-170)
+        if let Some(e) = &s.pkg_list_err {
+            return Err(e.clone());
+        }
         if !s.include_android_user.is_empty() {
             local.insert("include-android-user", uid_list(&s.include_android_user));
         }
@@ -1290,6 +1307,48 @@ mod tests {
         s.whitelist = true;
         let v = json::compact(&ebpf_listener(&s).unwrap());
         assert!(v.contains(r#""exclude-uid-range":["0:4294967294"]"#) && !v.contains("include-uid"), "{v}");
+    }
+
+    /// N1-d: a per-app selection whose packages.list cannot be read fails generation, after the
+    /// Root / per-app checks (NetProxy inbound/applications.go:113-127,152-159 parsePackageUIDCommandResult;
+    /// runtime.go:154,168-170 validateSection before resolveApplications)
+    #[test]
+    fn gen_unreadable_package_list_fails_like_netproxy() {
+        let d = std::env::temp_dir().join(format!("concordd-gen-pkgerr-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let gone = d.join("no-packages.list");
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { gone.clone() } else { PathBuf::from(v) });
+        // a selection, local on: the error is kept (applications.go:152-159)
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        let e = s.pkg_list_err.clone().expect("unreadable packages.list is an error");
+        assert!(e.starts_with("读取 Android 应用 UID 失败: ") && e.contains("no-packages.list"), "{e}");
+        assert_eq!(ebpf_listener(&s).unwrap_err(), e);
+        // proxy mode too (whitelist would otherwise take nothing and hide the failure)
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=proxy\nPROXY_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_some());
+        // no selection: NetProxy resolveApplications skips the package service (runtime.go:240)
+        assert!(eb_spec(&lay, &Ini::parse("APP_MODE=proxy\n")).pkg_list_err.is_none());
+        assert!(eb_spec(&lay, &Ini::parse("APP_MODE=bypass\n")).pkg_list_err.is_none());
+        // only shared: no lookup (runtime.go:166-167)
+        let s = eb_spec(&lay, &Ini::parse("EBPF_LOCAL_ENABLED=0\nEBPF_SHARED_ENABLED=1\nBYPASS_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_none());
+        // a readable list: no error
+        fs::write(&gone, "com.a 10123 0 /data/user/0/com.a default 3003\n").unwrap();
+        let s = eb_spec(&lay, &Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=com.a\n"));
+        assert!(s.pkg_list_err.is_none() && ebpf_listener(&s).is_ok(), "{s:?}");
+        let _ = fs::remove_dir_all(&d);
+        // the Root user check comes first (config.go:279-281 inside validateSection)
+        let mut s = spec();
+        s.pkg_list_err = Some("pkg".into());
+        s.root_policy = "include".into();
+        s.include_android_user = vec![10];
+        assert!(ebpf_listener(&s).unwrap_err().contains("Android 用户 0"));
+        // so does the per-app conflict (config.go:283-284)
+        let mut s = spec();
+        s.pkg_list_err = Some("pkg".into());
+        s.app_list = true;
+        s.include_android_user = vec![0];
+        assert_ne!(ebpf_listener(&s).unwrap_err(), "pkg");
     }
 
     #[test]
