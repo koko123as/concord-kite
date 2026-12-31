@@ -39,7 +39,7 @@ ext `executor.rs` 只做胶水（ext 只能在准备好的核心源码里编，�
 | D6 | `newTCRuntime(backend, {Namespace, IPv6Enabled=socketAssignIPv6Enabled, LocalInterface, SharedInterfaces, HostAddresses, SharedSourceMACPolicy=include+exclude MAC>0, Priority=tc_priority})`；无论成败先 `setTCDataPlane`（失败时是 runtime 返回的残留 plane，可为空），失败返回错误；成功后 `warnIfLocalFakeIPICMPIPv6Unroutable(localInterface)`；返回后 RuntimeState.tc_backend/tc_data_plane=true | lifecycle_start.go:346-360 | done（core-ebpf-tc 单测；ext 接线） |
 | D6a | `warnIfLocalFakeIPICMPIPv6Unroutable`：localInterface 空、未开 fakeip_icmp reply、未开 localIPv6、无 FakeIP IPv6 前缀 → 什么都不做 | fakeip_icmp_route.go:28-31 | gap（路由检查归 d.5，接线时只调现有 `InterfaceEnv` 默认空实现） |
 | W1 | PrepareTCWithSelfBypass：有 self-bypass 时取 `PreparedMap()`（失败原样返回），local 时 `beginStorageSelection()`；成功且用了 storage → `ActivateStorage()`，成功未用 → `setStorageFallback(reason)` | sing-ebpf internal/core/access.go:59-78 | done（core-ebpf-tc 单测；ext 接线） |
-| W2 | 生产 PrepareTC：`prepare_tc` 校验（已移植）→ 每次加载新建一个 `ReplacementPinDir` 并把 path 交给 `AyaTcLoader.pin_dir`，加载结束（成败）即析构 → `load_tc_resources` → `into_loaded(split)` → `TcBackend::assemble`（首次 control 写 + populate）；pin 目录建不了的错误原样返回 | tc.go:246-479；loader.go:419-438；pin_dir.rs P1–P5 | done（core-ebpf-tc 单测；ext 接线） |
+| W2 | 生产 PrepareTC：`prepare_tc` 校验（已移植）→ 每次加载新建一个 `ReplacementPinDir` 并把 path 交给 `AyaTcLoader.pin_dir`，加载结束（成败）即析构 → `load_tc_resources` → `into_loaded(split)` → `TcBackend::assemble`（首次 control 写 + populate）；pin 目录建不了的错误原样返回 | tc.go:246-479；loader.go:423-447；pin_dir.rs P1–P5 | done（core-ebpf-tc 单测；ext 接线） |
 | W2a | `LoadPrivateLookup`（tc.go:1374-1400）同样每次持有一个 `ReplacementPinDir` | tc.go:1374-1400 | gap（private lookup 加载归 b1b-b B7；本轮提供 `with_replacement_pin_dir` 助手，B7 调用） |
 
 ## EnableTcBackend / janitor / 规则集 / 回收

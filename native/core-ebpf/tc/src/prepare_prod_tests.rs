@@ -94,7 +94,7 @@ fn bpffs(_: &Path) -> std::io::Result<i64> {
     Ok(crate::pin_dir::BPF_FS_MAGIC)
 }
 
-// W2: loader.go:419-438 / pin_dir P1-P4 — each load gets a fresh directory that exists while it
+// W2: loader.go:423-447 / pin_dir P1-P4 — each load gets a fresh directory that exists while it
 // runs and is gone after, on success and on failure; a failed create is the load's error.
 #[test]
 fn w2_each_load_holds_its_own_pin_dir() {

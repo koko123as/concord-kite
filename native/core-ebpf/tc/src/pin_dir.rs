@@ -1,7 +1,7 @@
 //! The bpffs directory for aya's replacement pins (B2d D10, `pin_dir`).
 //!
 //! Decision (D10): nothing is pinned for longer than one object load. sing-ebpf @57b271b never
-//! pins a TC map or program: `loader.go::loadObjectProgramsWithOptions` (419-438) hands the
+//! pins a TC map or program: `loader.go::loadObjectProgramsWithOptions` (423-447) hands the
 //! attempt's maps to cilium/ebpf as `CollectionOptions.MapReplacements` by fd, and the only bpffs
 //! paths it touches are Android netd's own (`cgroup_netd.go:48-55`, read only); NetProxy @dfa0788
 //! likewise only opens pins other daemons own (`host/google_firewall_coloros_android.go:29-34`)
@@ -279,8 +279,67 @@ mod tests {
         }
     }
 
-    /// P2–P4 on a real bpffs mount: the statfs check passes, the loader's pins live in the
-    /// directory and dropping it leaves the mount empty.
+    /// Unmounts the test bpffs when the test ends, also when an assertion failed first, so the
+    /// scratch directory can be removed (declared after the [`Scratch`], so dropped before it).
+    struct Mounted(std::ffi::CString);
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            // SAFETY: a valid C string naming the mount point made by the test.
+            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+
+    /// Raw `bpf(2)` with a 128-byte attribute block.
+    fn bpf_sys(cmd: i64, attr: &mut [u8; 128]) -> io::Result<i64> {
+        // SAFETY: `attr` is a writable 128-byte bpf_attr buffer for the duration of the call.
+        let r = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_mut_ptr(), attr.len() as u32) };
+        if r < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(r)
+        }
+    }
+
+    /// `BPF_MAP_CREATE` of a one-entry array map (key 4, value 4).
+    fn create_array_map() -> std::os::fd::OwnedFd {
+        use std::os::fd::FromRawFd;
+        let mut a = [0u8; 128];
+        a[0..4].copy_from_slice(&2u32.to_ne_bytes()); // BPF_MAP_TYPE_ARRAY
+        a[4..8].copy_from_slice(&4u32.to_ne_bytes());
+        a[8..12].copy_from_slice(&4u32.to_ne_bytes());
+        a[12..16].copy_from_slice(&1u32.to_ne_bytes());
+        let fd = bpf_sys(0, &mut a).expect("BPF_MAP_CREATE");
+        // SAFETY: a new fd owned by nobody else.
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }
+    }
+
+    /// `BPF_OBJ_PIN` of `fd` at `path`.
+    fn obj_pin(fd: &std::os::fd::OwnedFd, path: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut a = [0u8; 128];
+        a[0..8].copy_from_slice(&(c.as_ptr() as u64).to_ne_bytes());
+        a[8..12].copy_from_slice(&(fd.as_raw_fd() as u32).to_ne_bytes());
+        bpf_sys(6, &mut a).map(|_| ())
+    }
+
+    /// `BPF_OBJ_GET` of `path`: whether a pinned object can still be opened by path.
+    fn obj_get(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut a = [0u8; 128];
+        a[0..8].copy_from_slice(&(c.as_ptr() as u64).to_ne_bytes());
+        let fd = bpf_sys(7, &mut a)?;
+        // SAFETY: a new fd owned by nobody else.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+    }
+
+    /// P2–P4 on a real bpffs mount: the statfs check passes, a real BPF map is pinned in the
+    /// directory with `BPF_OBJ_PIN` (as the loader's replacement pins are) and is reachable by
+    /// path, and dropping the guard removes the pin and the directory: the mount is empty and
+    /// the path no longer opens (`BPF_OBJ_GET` fails), while the map itself stays usable through
+    /// its fd (only the name is gone, as with Go's fd-only replacements).
     #[test]
     #[ignore]
     fn p2_p4_real_bpffs() {
@@ -294,12 +353,28 @@ mod tests {
         // SAFETY: valid C strings, no data argument.
         let rc = unsafe { libc::mount(t.as_ptr(), c.as_ptr(), t.as_ptr(), 0, std::ptr::null()) };
         assert_eq!(rc, 0, "mount bpffs: {}", io::Error::last_os_error());
+        let _mounted = Mounted(c);
         assert_eq!(fs_type(&s.0).unwrap(), BPF_FS_MAGIC);
         let d = ReplacementPinDir::create_in(&s.0, fs_type, process_alive).unwrap();
         assert!(d.path().is_dir());
+        let map = create_array_map();
+        let pin = d.path().join("kite_repl_1_0");
+        obj_pin(&map, &pin).expect("BPF_OBJ_PIN into the replacement pin directory");
+        assert!(pin.exists());
+        drop(obj_get(&pin).expect("the pinned map opens by path"));
+        assert_eq!(names(d.path()), vec!["kite_repl_1_0".to_owned()]);
+        let p = d.path().to_path_buf();
         drop(d);
+        assert!(!p.exists());
         assert!(names(&s.0).is_empty());
-        // SAFETY: mounted above.
-        unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+        assert!(obj_get(&pin).is_err());
+        // the map outlives its pin through the fd
+        let mut info = [0u8; 128];
+        let mut out = [0u8; 80];
+        info[0..4].copy_from_slice(&(std::os::fd::AsRawFd::as_raw_fd(&map) as u32).to_ne_bytes());
+        info[4..8].copy_from_slice(&(out.len() as u32).to_ne_bytes());
+        info[8..16].copy_from_slice(&(out.as_mut_ptr() as u64).to_ne_bytes());
+        bpf_sys(15, &mut info).expect("BPF_OBJ_GET_INFO_BY_FD after the pin is gone");
+        assert_eq!(u32::from_ne_bytes(out[0..4].try_into().unwrap()), 2, "map type");
     }
 }

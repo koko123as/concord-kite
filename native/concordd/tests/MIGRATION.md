@@ -555,3 +555,14 @@ requireUsable、storage 对象选择（`selfStorageActive`）、两个程序的 
 | `LoadPrivateLookup` 的内核侧：`BPFGen.LoadPrivateLookup()`，map 改名 `sb_private_ctl/sb_private_sock/sb_private_gate`、程序 `sb_private_lkup`，`private_control_map`/`private_listeners` 换成 runtime 的 `tc_control`/`tc_listener_sockets`（tc.go:1385-1401），gate `Freeze`（BPF_MAP_FREEZE） | `AyaTcObjects` 用 `TcObjects::load_private_lookup` 默认实现，返回 `native netkit delivery is not available in this port`（NL4）；loader 侧 `plan::private_lookup` + `PRIVATE_LOOKUP_REPLACEMENTS` 已有（`loader/tests/privileged.rs::private_lookup_reuses_tc_control`） | 待 B2d（StartTcDataPlane/EnableTcBackend）确定生产对象字节来源后，在 `AyaTcObjects` 实现（需 private_lookup 对象字节、bpffs pin 目录、MapData 冻结），特权用例在 CI `core-ebpf-privileged-tc` 跑 |
 | `LoadNetkitDeliveryPrograms` 的内核侧：`loadObjectPrograms(load, b.runtime.maps, …)`，程序带 `AttachNetkitPrimary`/`AttachTCXIngress`/`AttachNetkitPeer`（tc.go:1343-1348） | 同上，`TcObjects::load_native_programs` 默认返回同一错误；B6 决定已确认此错误走 netkit_hook_unavailable → TCX/clsact 回退，候选不失败 | 同上；aya 0.16 的 `SchedClassifier::load` 不带 expected attach type，内核 netkit/tcx link 对 SCHED_CLS 是否要求 expected attach type 需特权 CI 核实（推断不要求） |
 | `RegisterTCPListener` 遇 SOCKMAP 拒 TCP listener（EOPNOTSUPP）且程序未暴露、后端未启用时的 direct-listener reload：`useDirectTCPListenersLocked` 以 `classifier/isolated_delivery_legacy` 重载 `tcProgramDeliveryIngress`，TCP 改按端口直连（tc.go:824-833、954-980） | `TcObjects::use_direct_tcp_listeners` 默认返回 `direct TC listener program reload is not available in this port`，注册返回 `register TC eBPF TCP listener: operation not supported` 与之 join 的错误（`listener_prod` LP2）——即 Go reload 失败时的结果 | 与上两项同批在 `AyaTcObjects` 实现（重载单个程序并替换 programs 中的 delivery 程序），加特权用例 |
+
+## core-ebpf：B2d 替换 pin 目录需要 bpffs（移植限制，wip/feat/b1b-b2d，review §113②）
+
+`tc/src/pin_dir.rs` P2：aya 0.16 没有按 fd 的 map 替换，`core_ebpf_loader::load` 只能先把替换 map pin 再经 `map_pin_path`
+复用，所以 `ReplacementPinDir` 要求 bpffs 根（`/sys/fs/bpf`，Android 恒挂载）是 bpffs（statfs `BPF_FS_MAGIC`）；
+根不存在或不是 bpffs 时报 `replacement eBPF map pins need bpffs at <root>: <e>`，不自行 mount。Go 无此依赖：sing-ebpf 57b271b
+`internal/core/loader.go:423-447` 以 fd 作 `CollectionOptions.MapReplacements`，从不 pin TC 对象。这是移植限制，不是退役用例。
+
+| 上游行为 | 现状 | 去向 |
+|---|---|---|
+| 替换 map 以 fd 传入，无任何 bpffs 路径（loader.go:423-447） | 每次带替换的加载在 `<root>/kite-repl-<pid>-<seq>`（0700）放临时 pin，guard 析构删除（P1/P4），无 bpffs 时加载失败（P2） | 用例 `pin_dir::tests::{p1_fresh_private_directory, p2_requires_bpffs, p4_drop_removes_leftovers, p5_sweeps_dead_owners_only, p2_p4_real_bpffs}`；aya 提供 fd 替换后去掉 pin 目录与本限制 |

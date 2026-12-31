@@ -3,13 +3,13 @@
 //! `internal/core/tc.go::prepareTC` (246-479): the config checks ([`crate::config::prepare_tc`]),
 //! the object load ([`crate::load::load_tc_resources`] over [`crate::aya_load::AyaTcLoader`]) with a
 //! private bpffs directory held for that load only ([`crate::pin_dir::ReplacementPinDir`],
-//! loader.go:419-438 replaces by fd and never pins), then [`crate::backend::TcBackend::assemble`]
+//! loader.go:423-447 replaces by fd and never pins), then [`crate::backend::TcBackend::assemble`]
 //! with the compiled-policy populate.
 //!
 //! | # | behaviour | Go source |
 //! |---|---|---|
 //! | W1 | with a self-bypass: its prepared map (an error is returned as is), the storage selection only for the local path; after a successful prepare, `ActivateStorage` when the backend uses the storage, else `setStorageFallback(reason)` | access.go:59-78 |
-//! | W2 | every load holds its own replacement pin directory, handed to the loader as `pin_dir` and removed when the load returns, success or not; a directory that cannot be made fails the load with its error | loader.go:419-438; pin_dir.rs P1–P5 |
+//! | W2 | every load holds its own replacement pin directory, handed to the loader as `pin_dir` and removed when the load returns, success or not; a directory that cannot be made fails the load with its error | loader.go:423-447; pin_dir.rs P1–P5 |
 //! | N2 | `fakeip_icmp: reply` is refused (the ICMP echo-reply object is not loaded by this port) | tc.go:466-473 (decision, docs/next-gaps/06 N2) |
 //! | N3 | without TC objects in the binary the prepare fails | (decision, docs/next-gaps/06 N3) |
 //!
