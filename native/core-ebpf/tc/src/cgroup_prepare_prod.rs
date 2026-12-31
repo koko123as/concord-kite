@@ -102,6 +102,8 @@ const BPF_PROG_ATTACH: i64 = 8;
 const BPF_PROG_DETACH: i64 = 9;
 const BPF_PROG_GET_FD_BY_ID: i64 = 13;
 const BPF_OBJ_GET_INFO_BY_FD: i64 = 15;
+/// ENOTSUPP (the classification matches 524 directly; the tests name it)
+#[cfg(test)]
 const ENOTSUPP: i32 = 524;
 /// `r0 = 1` (BPF_ALU64 | BPF_MOV | BPF_K)
 const MOV_R0_1: Insn = Insn { code: 0xb7, regs: 0, off: 0, imm: 1 };

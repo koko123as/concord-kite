@@ -32,7 +32,8 @@
 //! - R8 the UID policy size passes the LPM gate under scope `UID` (:204-207).
 //! - R9 an empty path is the detected cgroup2 root (:208-213).
 
-use core_ebpf_abi::MarkMatch;
+/// The bypass mark rule the checks take (re-exported for the listener).
+pub use core_ebpf_abi::MarkMatch;
 use core_ebpf_config::duration::format_duration;
 use core_ebpf_config::prefix::Prefix;
 use core_ebpf_config::redirect::validate_redirect_prefix;

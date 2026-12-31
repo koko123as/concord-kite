@@ -120,7 +120,11 @@ pub fn cgroup_prepare_config(
         },
         filter_netns: spec.filter_netns,
         netns_cookie,
-        bypass_marks: spec.bypass_marks.clone(),
+        bypass_marks: spec
+            .bypass_marks
+            .iter()
+            .map(|m| core_ebpf_tc::cgroup_prepare::MarkMatch { mark: m.mark, mask: m.mask })
+            .collect(),
         uid_entries: policy.uid_entries.len(),
     }
 }
