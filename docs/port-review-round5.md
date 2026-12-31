@@ -1373,3 +1373,20 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - 非阻塞（确认）：① release.yml selfbypass 特权步不带 `--ignored`，新特权用例与既有 8 个一样不在 CI 跑（沿用既有约定）；② 未复现 ErrTokenCapabilities、特性探测分支、
   storage map `load BTF:` 路径——提交信息已写明，推断生产不可达或另立项。
 结论：**np4 05337eb + 8627f10 通过 @8627f10**。
+
+## 89. R-NP3b fix/netproxy-r12-np3 859ae31（叠在 np4@8627f10 上；N-P3 余项 = §84 文本偏差 ①②）— 通过 @859ae31（review-b）
+
+- UnsupportedFeatureError（确认）：internal/feature.go:37-42 `"%s not supported"` / `"%s not supported (requires >= %s)"`，Version.String()（internal/version.go:39-44）
+  `v%d.%d`（补丁位为 0 时）；`unsupported_feature(name, Some("x.y"))` 输出 `… (requires >= vx.y)`，逐字一致。
+- 版本表（确认）：features/map.go 矩阵 Hash/Array 3.19、PerCPUArray 4.6、LRUHash 4.10、LPMTrie 4.11、SockMap 4.14；features/prog.go SchedCLS 4.1、CGroupSock 4.10、
+  CGroupSockAddr 4.17、SkLookup 5.9——与 `map_type_minimum_version` / `program_type_minimum_version` 全部相同；矩阵名 = `MapType/ProgramType.String()`
+  （map.go:259-261、prog.go:199-201），与 config::kernel_probe `as_str` 相同。
+- helper 名（确认）：prog.go:214-221 helperCache `Name: "%s for program type %s"`（asm.BuiltinFunc.String() = `Fn…`），无 Version → `… not supported`；
+  脚本核对 config BpfHelper 22 个变体加 `Fn` 前缀全部存在于 cilium asm/func_string.go。
+- 外层包装（确认）：feature.go:138-151 helper FeatureTest 对 `errors.Is(err, ErrNotSupported)`（类型的 UnsupportedFeatureError 经 :45-47 Is 为真）换成 helper 自己的
+  UnsupportedFeatureError（丢版本）；:155 其余错误 `detect support for <helper 名>: %w`。`have_program_helper` 对 Err 分两支实现，kind（含 Errno(EPERM)）保留。
+  §84 ①② 两处期望现为 `FnSkAssign for program type SkLookup not supported`、`detect support for FnSkAssign for program type SkLookup: detect support for SkLookup: load program: operation not permitted`。
+- 单测与登记（确认）：新增 unsupported_types_name_their_minimum_version（注 feature.go/version.go/map.go/prog.go 行号），两处改期望在 MIGRATION.md 各一行登记，无删测。
+- 复跑（确认，@859ae31，-j1）：fmt 0；maps+probe 非特权 8 + 96 + 1 passed（probe 97）；sudo `--lib -- --ignored` 3 + 5 passed。零 Go（ls-files 0）。
+- 非阻塞（推断）：load program 错误未带 verifier-log 尾部（提交已注明）；FeatureTest 结果缓存（:131-149 conclusive 才缓存）未核 Rust 是否同语义，留作后续对齐项。
+结论：**np3 859ae31 通过 @859ae31**；合入时合 np3 即含 np4（§88），建议同批。
