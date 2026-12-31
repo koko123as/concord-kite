@@ -25,6 +25,7 @@
 //! | SP4 | `sharedStartingPolicy`: the published shared destination policy, else the initial destinations combined with none | inbound_policy.go:296-301 |
 //! | SP5 | the runtime is the production one, published into the interface slot so the loop reconciles the same plane (K2) | shared_rewrite.go:84-85; shared_runtime.go:12-28 |
 //! | SP6 | the debug events are `eBPF <structured event>` (`shared_waiting`, `shared_active`) | shared_rewrite.go:91-93, 137-148; logging.go |
+//! | SP7 | the flow janitor: started once (Start, ready), stopped and waited for by Close; it reads the published plane's backend and enabled flag each round, its warnings through `janitorWarnings` (shared with the purge warnings of the hooks), its pressure events at their level | shared_rewrite_maintenance.go:13-39, 88-201; shared_runtime.go:24-26 |
 //!
 //! Decisions (推断):
 //! - SC6: the source MAC (`metadata.SourceMACAddress = original.SourceMAC`, :47) is read and not
@@ -45,8 +46,9 @@
 //!   policy is the initial destinations combined with the rule sets' (inbound_policy.go:287-292).
 //! - SP6: the fields the core rewrite passes as text are written as JSON when they already are
 //!   (numbers, booleans, lists) and as JSON strings otherwise.
-//! - the flow janitor (`startFlowJanitor` / `stopFlowJanitor`) lands with
-//!   shared_rewrite_maintenance.go; until then the parts' janitor calls do nothing.
+//! - SP7: the TC half of Go's janitor loop runs as the listener's TC assignment janitor
+//!   (core_ebpf_tc::shared_flow_janitor's divergences); the executor starts it beside this one
+//!   when a TC backend exists.
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
@@ -55,7 +57,7 @@ use std::sync::{Arc, Mutex};
 
 use concord_common::meta::{FlowMeta, InboundInfo};
 use concord_common::{Address, FlowHandler, Network, OwnedTcp};
-use core_ebpf_config::events::{ebpf_structured_event, field, EventFields};
+use core_ebpf_config::events::{ebpf_structured_event, field, EventFields, EventLevel};
 use core_ebpf_config::policy::CidrDecision;
 use core_ebpf_config::redirect::RedirectPrefixes;
 use core_ebpf_config::warning_limiter::WarningLimiter;
@@ -63,6 +65,9 @@ use core_ebpf_selfbypass::SelfBypass;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_TCP;
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
 use core_ebpf_tc::shared_backend_prod::built_in_shared_network_object;
+use core_ebpf_tc::shared_flow_janitor::{
+    spawn_shared_flow_janitor, JanitorEnabled, LimitedJanitorLog, SharedJanitorSlot,
+};
 use core_ebpf_tc::shared_network::FlowHandle;
 use core_ebpf_tc::shared_rewrite::{
     shared_backend_config, SharedBackendInputs, SharedHookEvent, SharedKernelRuntime, SharedRewriteParts,
@@ -274,6 +279,28 @@ pub struct ProdSharedParts {
     pub starting: StartingPolicy,
     /// the hook events' queue (K3-1)
     pub events: Sender<SharedHookEvent>,
+    /// SP7: `janitorCancel` / `janitorDone`
+    pub janitor: Arc<SharedJanitorSlot>,
+    /// SP7: `janitorWarnings`
+    pub janitor_warnings: Arc<WarningLimiter>,
+}
+
+/// SP7: the janitor's lines: warnings through `janitorWarnings`, events at their level.
+pub fn janitor_log(warnings: Arc<WarningLimiter>) -> LimitedJanitorLog {
+    LimitedJanitorLog {
+        warnings,
+        warn_line: Arc::new(|l: String| tracing::warn!("{l}")),
+        event_line: Arc::new(|level: EventLevel, l: String| match level {
+            EventLevel::Warn => tracing::warn!("{l}"),
+            EventLevel::Info => tracing::info!("{l}"),
+            EventLevel::Debug => tracing::debug!("{l}"),
+        }),
+    }
+}
+
+/// SP7: `dataPlane != nil && dataPlane.State().Enabled` over the published plane.
+pub fn plane_enabled_source(interfaces: SharedInterfaces) -> JanitorEnabled {
+    Arc::new(move || SharedPlaneHandle(interfaces.clone()).enabled())
 }
 
 impl SharedRewriteParts for ProdSharedParts {
@@ -331,9 +358,20 @@ impl SharedRewriteParts for ProdSharedParts {
         install_shared_plane(&self.interfaces, Box::new(runtime))
     }
 
-    fn start_janitor(&mut self) {}
+    /// SP7: shared_rewrite_maintenance.go:13-24.
+    fn start_janitor(&mut self) {
+        let source = plane_flow_backend_source(self.interfaces.clone());
+        let enabled = plane_enabled_source(self.interfaces.clone());
+        let log = Box::new(janitor_log(self.janitor_warnings.clone()));
+        if let Err(e) = self.janitor.start(|| spawn_shared_flow_janitor(source, enabled, log)) {
+            tracing::error!("start eBPF shared flow janitor: {e}");
+        }
+    }
 
-    fn stop_janitor(&mut self) {}
+    /// SP7: shared_rewrite_maintenance.go:26-39.
+    fn stop_janitor(&mut self) {
+        self.janitor.stop();
+    }
 
     fn close_udp_nat(&mut self) -> Result<(), TcError> {
         Ok(())

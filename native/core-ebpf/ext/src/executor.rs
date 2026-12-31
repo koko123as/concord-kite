@@ -784,6 +784,8 @@ impl EbpfExecutor<'_> {
             crate::shared_rewrite_prod::shared_starting_policy(&published, &initial)
         });
         let (events, queued) = std::sync::mpsc::channel();
+        // `janitorWarnings`: the janitor's and the purge warnings' one limiter (SP7)
+        let janitor_warnings: Arc<core_ebpf_config::warning_limiter::WarningLimiter> = Arc::default();
         let parts = crate::shared_rewrite_prod::ProdSharedParts {
             plan: crate::shared_rewrite_prod::shared_listener_plan(spec.enable_tcp, spec.enable_udp, ipv6),
             listeners: listeners.clone(),
@@ -793,6 +795,8 @@ impl EbpfExecutor<'_> {
             inputs: SharedBackendInputs::default(),
             starting,
             events,
+            janitor: Arc::default(),
+            janitor_warnings: janitor_warnings.clone(),
         };
         let mut shared = SharedRewrite::new(&options, parts);
         // K2-3: shared_rewrite.go:98-113 (the port is read when the factory runs)
@@ -833,12 +837,17 @@ impl EbpfExecutor<'_> {
             fields,
             // no UDP NAT service until shared UDP lands (SP1); never called without one (K3-2)
             purge_udp: Box::new(|| {}),
-            // `janitorWarnings`
-            warnings: Arc::default(),
+            warnings: janitor_warnings,
             log: Box::new(|line| tracing::warn!("{line}")),
         };
         crate::shared_rewrite::spawn_shared_hook_events(queued, owner, ctx).map_err(|e| e.to_string())?;
-        started
+        started?;
+        // SP7 (推断): the TC half of Go's shared janitor (maintainTCAssignments) as the TC
+        // assignment janitor, when a TC backend runs beside the shared rewrite
+        if self.state.tc_backend.get().is_some() {
+            self.start_tc_assignment_janitor(resources)?;
+        }
+        Ok(())
     }
 
     /// D8w: tc_maintenance.go:64-75 — once, only with a backend; the sweeper reads the current

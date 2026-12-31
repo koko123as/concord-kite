@@ -138,6 +138,12 @@ impl ScanSource<OriginalKey, SharedTokenValue> for FdSharedFlowMaps {
 pub trait SharedFlowRuntime {
     type Maps: SharedFlowMaps + ScanSource<OriginalKey, SharedTokenValue>;
     fn flow_maps(&mut self) -> &mut Self::Maps;
+    /// JB4: `sharedStat(index)` (shared_network_flow.go:544-566): the per-CPU `shared_stats`
+    /// element summed; a runtime without the map is closed (EBADF).
+    fn shared_stat(&mut self, index: u32) -> Result<u64, TcError> {
+        let _ = index;
+        Err(TcError::closed().with_errno(Some(libc::EBADF)))
+    }
 }
 
 /// A kernel error as the data plane's error, the errno kept (`errors.Is`).
@@ -290,6 +296,38 @@ pub trait SharedFlowBackend: Send + Sync {
         token_destination: std::net::SocketAddr,
     ) -> Result<(std::net::SocketAddr, Vec<u8>, crate::shared_network::FlowHandle), TcError>;
     fn release_flow(&self, flow: &crate::shared_network::FlowHandle);
+    /// JB3: `FlowWake` (shared_network_flow_release.go:241-246); `None` for a nil backend.
+    fn flow_wake(&self) -> Option<std::sync::Arc<FlowWake>> {
+        None
+    }
+    /// JB3: `NextFlowReleaseDelay(time.Now())` (shared_network_flow_release.go:249-269).
+    fn next_flow_release_delay(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// JB1: `FlushReleasedFlows(time.Now(), budget)`.
+    fn flush_released_flows(&self, _budget: u32) -> (u32, Option<TcError>) {
+        (0, Some(TcError::closed().with_errno(Some(libc::EBADF))))
+    }
+    /// JB2: `SweepOrphanedFlows(maxIdle, fallbackBudget)`.
+    fn sweep_orphaned_flows(
+        &self,
+        _max_idle: std::time::Duration,
+        _budget: u32,
+    ) -> (crate::shared_flow_sweep::SweepResult, Option<TcError>) {
+        let closed = crate::shared_flow_sweep::SweepResult {
+            failure: crate::shared_network::sweep_failure::CLOSED,
+            ..Default::default()
+        };
+        (closed, Some(TcError::closed().with_errno(Some(libc::EBADF))))
+    }
+    /// JB3: `KnownFlowUsage()`; a nil backend's is empty.
+    fn known_flow_usage(&self) -> core_ebpf_config::maintenance::MapUsage {
+        Default::default()
+    }
+    /// JB4: `TokenReservationFailures()`.
+    fn token_reservation_failures(&self) -> Result<u64, TcError> {
+        Err(TcError::closed().with_errno(Some(libc::EBADF)))
+    }
 }
 
 impl<R> SharedFlowBackend for std::sync::Mutex<SharedRewriteBackend<R>>
@@ -306,6 +344,35 @@ where
     }
     fn release_flow(&self, flow: &crate::shared_network::FlowHandle) {
         self.lock().unwrap_or_else(|e| e.into_inner()).release_flow(flow)
+    }
+    fn flow_wake(&self) -> Option<std::sync::Arc<FlowWake>> {
+        Some(self.lock().unwrap_or_else(|e| e.into_inner()).wake.clone())
+    }
+    fn next_flow_release_delay(&self) -> Option<std::time::Duration> {
+        let now = crate::shared_flow_release::monotonic_ns(std::time::Instant::now());
+        self.lock().unwrap_or_else(|e| e.into_inner()).book.next_release_delay(now)
+    }
+    fn flush_released_flows(&self, budget: u32) -> (u32, Option<TcError>) {
+        let now = crate::shared_flow_release::monotonic_ns(std::time::Instant::now());
+        let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_flow_janitor::flush_released_flows(&mut *backend, now, budget)
+    }
+    fn sweep_orphaned_flows(
+        &self,
+        max_idle: std::time::Duration,
+        budget: u32,
+    ) -> (crate::shared_flow_sweep::SweepResult, Option<TcError>) {
+        let now = crate::assignment_store::monotonic_now_ns();
+        let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_flow_janitor::sweep_orphaned_flows(&mut *backend, now, max_idle, budget)
+    }
+    fn known_flow_usage(&self) -> core_ebpf_config::maintenance::MapUsage {
+        let backend = self.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_flow_janitor::known_flow_usage(&*backend)
+    }
+    fn token_reservation_failures(&self) -> Result<u64, TcError> {
+        let mut backend = self.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shared_flow_janitor::token_reservation_failures(&mut *backend)
     }
 }
 

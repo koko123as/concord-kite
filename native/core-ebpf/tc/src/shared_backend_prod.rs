@@ -812,6 +812,27 @@ impl crate::shared_backend_ops::SharedFlowRuntime for AyaSharedRuntime {
     fn flow_maps(&mut self) -> &mut Self::Maps {
         &mut self.flows
     }
+    /// JB4: shared_network_flow.go:544-566 over `shared_stats`.
+    fn shared_stat(&mut self, index: u32) -> Result<u64, TcError> {
+        let fd = match self.map_fd("shared_stats") {
+            None => return Err(TcError::closed().with_errno(Some(libc::EBADF))),
+            Some(fd) => fd?,
+        };
+        read_shared_stat(fd.raw(), index)
+    }
+}
+
+/// JB4: one per-CPU element of `shared_stats` summed over the possible CPUs (Go uint64 wraps).
+fn read_shared_stat(fd: std::os::fd::RawFd, index: u32) -> Result<u64, TcError> {
+    // SAFETY: the fd stays open for the borrow (the duplicate the caller holds).
+    let owned = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .map_err(|e| TcError::kernel(e.to_string()))?;
+    let data = aya::maps::MapData::from_fd(owned).map_err(|e| TcError::kernel(e.to_string()))?;
+    let array = aya::maps::PerCpuArray::<_, u64>::try_from(aya::maps::Map::PerCpuArray(data))
+        .map_err(|e| TcError::kernel(e.to_string()))?;
+    let values = array.get(&index, 0).map_err(|e| TcError::kernel(e.to_string()))?;
+    Ok(crate::shared_flow_sweep::stat_total(&values))
 }
 
 impl SharedLoadedRuntime for AyaSharedRuntime {

@@ -51,7 +51,7 @@ fn is_plane<T: SharedPlaneRuntime + 'static>(_: &T) {}
 fn pr2_production_runtime_with_the_inbound_hooks() {
     let called = Arc::new(Mutex::new(0));
     let c = called.clone();
-    let prepare: PrepareBackendFn<ProdSharedBackend> = Box::new(move || {
+    let prepare: PrepareBackendFn<ProdSharedBackend> = Box::new(move || -> Result<ProdSharedBackend, TcError> {
         *c.lock().unwrap() += 1;
         Err(TcError::invalid("unused"))
     });

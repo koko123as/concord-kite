@@ -221,7 +221,7 @@ fn parts(rt: &tokio::runtime::Runtime, plan: ListenerPlan, ifs: SharedInterfaces
         inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
         backend: plane_flow_backend_source(ifs.clone()),
         redirect: redirect(),
-        selected_port: Arc::new(|| 0),
+        selected_port: Arc::new(|| -> u16 { 0 }),
         warnings: Arc::default(),
         runtime: rt.handle().clone(),
     });
@@ -233,8 +233,10 @@ fn parts(rt: &tokio::runtime::Runtime, plan: ListenerPlan, ifs: SharedInterfaces
         conn,
         interfaces: ifs,
         inputs: SharedBackendInputs::default(),
-        starting: Arc::new(|| Ok(Vec::new())),
+        starting: Arc::new(|| -> Result<Vec<CidrDecision>, TcError> { Ok(Vec::new()) }),
         events,
+        janitor: Arc::default(),
+        janitor_warnings: Arc::default(),
     }
 }
 
@@ -310,4 +312,34 @@ fn sp6_debug_line() {
         line,
         r#"eBPF {"attachments":["wlan0(clsact)"],"dns_mode":"respect_policy","event":"shared_active","ipv6":false,"listener_port":7891}"#
     );
+}
+
+/// SP7 — shared_rewrite_maintenance.go:13-39: the janitor starts once and Close stops it
+#[test]
+fn sp7_janitor_start_and_stop() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let ifs = interfaces();
+    let mut p = parts(&rt, shared_listener_plan(true, false, false), ifs.clone());
+    p.start_janitor();
+    p.start_janitor();
+    assert!(p.janitor.running());
+    // no plane: not enabled, no backend
+    assert!(!plane_enabled_source(ifs.clone())());
+    p.stop_janitor();
+    assert!(!p.janitor.running());
+    p.stop_janitor();
+}
+
+/// SP7 — shared_runtime.go:24-26; warning_limiter.go:104-113: the janitor's warnings go through
+/// `janitorWarnings`, once per interval
+#[test]
+fn sp7_janitor_warnings_are_limited() {
+    use core_ebpf_tc::shared_flow_janitor::JanitorLog;
+    let warnings: Arc<WarningLimiter> = Arc::default();
+    let mut log = janitor_log(warnings.clone());
+    log.warn("flush released shared-network flows: boom".into());
+    log.warn("flush released shared-network flows: boom".into());
+    assert_eq!(warnings.last().0, "flush released shared-network flows: boom");
+    // the second was held back: the limiter counts it
+    assert!(!warnings.allow(std::time::Instant::now()).0);
 }

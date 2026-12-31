@@ -116,6 +116,7 @@ pub mod shared_backend_prod;
 pub mod shared_dataplane;
 pub mod shared_dataplane_prod;
 pub mod shared_flow;
+pub mod shared_flow_janitor;
 pub mod shared_flow_release;
 pub mod shared_flow_sweep;
 pub mod shared_network;
