@@ -20,6 +20,7 @@
 //! | K3-2 | a queued purge purges the UDP NAT cache (nothing without a UDP NAT service, as `(*udpNATService)(nil).Purge`) | shared_runtime.go:22; udp_nat.go:457-463 |
 //! | K3-3 | a queued ready is `sharedRewriteReady(attachments)` (K2-5) | shared_runtime.go:23 |
 //! | K3-4 | a queued purge warning goes through the janitor's warning limiter as `purge shared packet-rewrite state for <n>: <e>` | shared_runtime.go:24-26; warning_limiter.go:104-113 |
+//! | K2-8 | the production runtime is the `sharedKernelRuntime`: Reconcile, Close and IsClosed are the data plane's, `State().Enabled` its enabled flag, a backend present while the plane holds one; one value serves the lifecycle and the interface loop | shared_runtime.go:9-17; api.go:296-357 |
 
 use std::net::IpAddr;
 
@@ -44,6 +45,36 @@ pub trait SharedKernelRuntime {
     fn enabled(&self) -> bool;
     /// `sharedBackendInstance() != nil`
     fn has_backend(&self) -> bool;
+}
+
+/// K2-8: the shared data plane as both its owners see it: `sharedRewrite` ([`SharedKernelRuntime`])
+/// and the interface loop ([`crate::interfaces::SharedDataPlaneOps`]), so the one runtime the
+/// lifecycle starts is the one the loop reconciles (review §153 K2).
+pub trait SharedPlaneRuntime: crate::interfaces::SharedDataPlaneOps + SharedKernelRuntime + Send {}
+
+impl<T: crate::interfaces::SharedDataPlaneOps + SharedKernelRuntime + Send> SharedPlaneRuntime for T {}
+
+/// K2-8: shared_runtime.go:9-17 (`sharedKernelRuntime = kernelRuntime.SharedPacketRewriteRuntime`).
+impl<K, B> SharedKernelRuntime for crate::shared_dataplane::SharedRewriteRuntime<K, B>
+where
+    K: crate::shared_dataplane::SharedRewriteKernel,
+    B: crate::shared_dataplane::SharedRewriteBackendOps,
+{
+    fn reconcile(&mut self, interfaces: &[String], host_addresses: &[IpAddr]) -> Result<(), TcError> {
+        crate::interfaces::SharedDataPlaneOps::reconcile(self, interfaces, host_addresses)
+    }
+    fn close(&mut self) -> Result<(), TcError> {
+        crate::shared_dataplane::SharedRewriteRuntime::close(self)
+    }
+    fn is_closed(&self) -> bool {
+        crate::shared_dataplane::SharedRewriteRuntime::is_closed(self)
+    }
+    fn enabled(&self) -> bool {
+        self.plane.enabled
+    }
+    fn has_backend(&self) -> bool {
+        self.plane.backend.is_some()
+    }
 }
 
 /// The inbound's parts `sharedRewrite` drives.
