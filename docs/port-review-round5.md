@@ -1497,3 +1497,22 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 
 结论：**9587d57、4f0bad3、ff1a7f8、508d44b 通过 @508d44b**（§90 修改项 1 的特权实跑仍是合入 integrate 前置条件）。
 
+## 92. R87b test/goref-dk@5c7c0d7（goref_dk2.rs DK14–DK17 差分）— 有条件通过：可入 test/ 分支，合入 integrate 前须满足下列前置（review-c）
+
+审 1 个提交 5c7c0d7（叠在 18d0eb4），仅新增 native/core-ebpf/tc/tests/goref_dk2.rs（+429），无 Go 代码入仓，提交信息 Conventional（确认）。无 CK_GOREF_BIN 或无 KITE_EBPF_PRIV=1 时三个用例均 skip，`CK_GOREF_REQUIRED=1` 时缺驱动判失败（确认代码）。
+- 已知每轮失败的 `new_namespace_error_matches_go`（DK16 文本差异）（判断，推断）：**不得以「必败」状态合入 integrate**。它是真实偏差（Go errno 文本 vs Rust io 文本），测试本身正确，
+  但带 `CK_GOREF_REQUIRED=1` 的差分作业会被它常红，从而掩盖新回归。前置（二选一）：(a) 先合 B-DK16（delivery_prod.rs `TcNamespace::new` 及 `run_in_namespace` setns 的错误改 `go_errno_text`），使其转绿；
+  (b) 暂加 `#[ignore = "B-DK16: open difference, see module header"]`，B-DK16 合入时同一提交去掉。推荐 (a)。test/goref-dk 分支上保持现状可以接受。
+  另：该用例在线程内 `SYS_setresuid(1000…)` 只降本线程，线程结束即丢弃，不污染其它用例（确认）；uid 1000 无需真实存在（推断）。
+- udev 用例副作用（判断，推断）：可接受，但限于一次性 CI 机/VM：
+  · /run/udev/control：仅在原本不存在时创建（空普通文件），Drop 中删除，目录也只在原本不存在时 remove_dir；已存在（真 udevd 的套接字）时不触碰、跳过 absent 组合。panic 展开时 Drop 会执行；被 SIGKILL 或 panic=abort 时会残留，
+    残留期间 tc_udev_manages_network_namespace 在该主机为真 → 后续 TC 后端会等待 udev settle（最多超时）。
+  · PID 1 netns 中 NETLINK_KOBJECT_UEVENT 组 2 组播：需 root，伪造的 `add net ckua…` / `block` 事件会被该主机上不带子系统过滤器的 libudev 监听者（NetworkManager、systemd-networkd 等）收到（发送者 uid 0、pid≠0 能通过 sd-device 的凭据检查），
+    名字均为不存在的 ck* 接口，通常只是查找失败，但属于对宿主的可见副作用。
+  · 要求：模块头写明「只在一次性 CI 机/VM 以 root 运行，勿在开发机或运行 kite 的设备上跑」；建议再加一道显式开关（如 `CK_DK2_HOST_UDEV=1`，未设时 skip udev_settle_matches_go）。非阻塞，但建议与 B-DK16 同批。
+  · 时序：Rust 侧以 `elapsed < 250ms` 判定 settle（等待 300ms），负载高时可能抖动（推断，非阻塞，可放宽到 280ms 或用 wait 返回值）。
+- **合入前置条件（确认）**：B-U8（9587d57）把 `tc_udev_added_interface` 改为返回 `Vec<u8>` 后，test/goref-dk 中 goref_dk.rs:155 `hex(n.as_bytes())` 无法编译（`Vec<u8>` 无 `as_bytes`）。
+  test/goref-dk 与含 B-U8 的分支（b1b-b2h 或 integrate）汇合时，必须在同一 merge 或紧随其后的提交中改为 `hex(&n)`，否则 tc 集成测试整体编译失败。goref_dk2.rs 本身不调用该函数，不受影响。
+- 本节未复跑 goref_dk2（无 CK_GOREF_BIN 驱动、需 root）；DK14–DK17 0 差异与负对照结果取自 verify2 的报告（未独立复现）。
+
+结论：**5c7c0d7 有条件通过 @5c7c0d7**：测试逻辑与 tc_udev.go / tc_namespace.go 对照合理；合 integrate 前置 = ① `hex(&n)` 修正；② B-DK16 修好或 DK16 用例临时 `#[ignore]`；③ 模块头补「仅一次性 CI 机运行」说明（建议加开关）。
