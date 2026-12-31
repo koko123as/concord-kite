@@ -186,3 +186,128 @@ fn sc8_the_source_reads_the_published_plane() {
     let source = plane_flow_backend_source(interfaces.clone());
     assert!(source().is_none());
 }
+
+struct NoHandler;
+
+impl FlowHandler for NoHandler {
+    fn handle_tcp(&self, _: FlowMeta, _: concord_common::BoxStream) {}
+    fn handle_udp(
+        &self,
+        _: concord_common::meta::UdpFlow<'_>,
+        _: concord_common::UdpPayload<'_>,
+        _: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
+}
+
+fn interfaces() -> SharedInterfaces {
+    Arc::new(Mutex::new(crate::interfaces::Interfaces {
+        state: core_ebpf_tc::interfaces::TcInterfaceState::new(false, vec!["wlan0".into()], false, true),
+        tc: None,
+        shared: None,
+        maintenance: None,
+        tc_backend: Default::default(),
+        shared_reconcile_failures: Default::default(),
+        udp_resets: Default::default(),
+        cgroup: None,
+        cgroup_recovery: Default::default(),
+        fakeip_icmp_route: Default::default(),
+    }))
+}
+
+fn parts(rt: &tokio::runtime::Runtime, plan: ListenerPlan, ifs: SharedInterfaces) -> ProdSharedParts {
+    let conn = Arc::new(SharedConnDeps {
+        handler: Arc::new(NoHandler),
+        inbound: crate::tc_conn::TcConnDeps::inbound_info("kite-ebpf"),
+        backend: plane_flow_backend_source(ifs.clone()),
+        redirect: redirect(),
+        selected_port: Arc::new(|| 0),
+        warnings: Arc::default(),
+        runtime: rt.handle().clone(),
+    });
+    let (events, _) = std::sync::mpsc::channel();
+    ProdSharedParts {
+        plan,
+        listeners: SharedListeners::default(),
+        self_bypass: None,
+        conn,
+        interfaces: ifs,
+        inputs: SharedBackendInputs::default(),
+        starting: Arc::new(|| Ok(Vec::new())),
+        events,
+    }
+}
+
+/// SP1 — shared_rewrite.go:151-160; ipv6.go:13-15
+#[test]
+fn sp1_listener_plan_and_ipv6() {
+    assert!(shared_rewrite_ipv6_enabled(true, &redirect()));
+    assert!(!shared_rewrite_ipv6_enabled(false, &redirect()));
+    let v4_only = RedirectPrefixes { v6: None, ..redirect() };
+    assert!(!shared_rewrite_ipv6_enabled(true, &v4_only));
+    assert_eq!(
+        shared_listener_plan(true, false, true),
+        ListenerPlan { enable_tcp: true, enable_udp: false, enable_ipv4: true, enable_ipv6: true }
+    );
+}
+
+/// SP1 decision / SP2 — shared_rewrite.go:189-191: UDP over the shared rewrite refuses before any
+/// listener opens, and closing the never-started set is clean. (The started path binds with
+/// IP_TRANSPARENT and needs CAP_NET_ADMIN: left to a privileged case.)
+#[test]
+fn sp1_udp_refused_before_listeners() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let mut p = parts(&rt, shared_listener_plan(true, true, false), interfaces());
+    assert_eq!(p.start_listeners().unwrap_err().message, SHARED_UDP_NOT_WIRED);
+    assert!(p.listeners_closed());
+    p.close_listeners().expect("nothing to close");
+}
+
+/// SP5 — shared_rewrite.go:84-85; shared_runtime.go:12-28: the runtime is published into the
+/// interface slot; with no interface wanted it holds no backend and prepares none
+#[test]
+fn sp5_new_runtime_is_published() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let ifs = interfaces();
+    let mut p = parts(&rt, shared_listener_plan(true, false, false), ifs.clone());
+    let mut handle = p.new_runtime(0);
+    assert!(ifs.lock().unwrap().shared.is_some());
+    SharedKernelRuntime::reconcile(&mut handle, &[], &[]).expect("reconcile");
+    assert!(!handle.has_backend() && !handle.enabled() && handle.flow_backend().is_none());
+    SharedKernelRuntime::close(&mut handle).expect("close");
+    assert!(ifs.lock().unwrap().shared.is_none());
+}
+
+/// SP4 — inbound_policy.go:296-301
+#[test]
+fn sp4_starting_policy() {
+    use core_ebpf_config::policy::Decision;
+    let pass = |s: &str| CidrDecision::new(Prefix::must(s), Decision::PASS);
+    let published = vec![pass("10.0.0.0/8")];
+    assert_eq!(shared_starting_policy(&published, &[pass("192.168.0.0/16")]).unwrap(), published);
+    let initial = vec![pass("192.168.0.0/16")];
+    assert_eq!(
+        shared_starting_policy(&[], &initial).unwrap(),
+        core_ebpf_config::action_policy::combine_destination_decisions(&initial, &[]).unwrap()
+    );
+    let bad = vec![CidrDecision::new(Prefix::must("10.0.0.0/8"), Decision::INTERCEPT)];
+    assert_eq!(shared_starting_policy(&[], &bad).unwrap_err().message, "invalid eBPF destination pass decision");
+}
+
+/// SP6 — shared_rewrite.go:91-93, 137-148; logging.go `ebpfStructuredEvent`
+#[test]
+fn sp6_debug_line() {
+    let line = shared_debug_line(
+        "shared_active",
+        vec![
+            ("attachments", format!("{:?}", vec!["wlan0(clsact)".to_owned()])),
+            ("listener_port", "7891".into()),
+            ("dns_mode", "respect_policy".into()),
+            ("ipv6", "false".into()),
+        ],
+    );
+    assert_eq!(
+        line,
+        r#"eBPF {"attachments":["wlan0(clsact)"],"dns_mode":"respect_policy","event":"shared_active","ipv6":false,"listener_port":7891}"#
+    );
+}

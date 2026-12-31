@@ -121,6 +121,7 @@ pub mod shared_flow_sweep;
 pub mod shared_network;
 pub mod shared_network_policy;
 pub mod shared_rewrite;
+pub mod shared_rewrite_prod;
 pub mod sweep_diagnostics;
 pub mod sweep_result;
 pub mod sys;

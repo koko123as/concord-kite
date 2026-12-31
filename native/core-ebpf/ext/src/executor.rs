@@ -5,8 +5,9 @@
 //! reset, the Android UID policy, the action policy, the kernel probe, the process tracker, the
 //! bypass rule sets, the startup summary), the TC interface monitor (b.8, [`crate::interfaces`]),
 //! and the TC stages of B2d ([`crate::tc_dataplane`], docs/next-gaps/06): the previous TC data
-//! plane, the TC listeners, the TC data plane, `Enable` and the assignment janitor. The cgroup,
-//! shared rewrite, local route and UDP reply stages (B1c / B1d, docs/next-gaps/03) refuse with
+//! plane, the TC listeners, the TC data plane, `Enable` and the assignment janitor; the shared
+//! packet-rewrite data plane (B6, [`crate::shared_rewrite_prod`]). The cgroup, local route and UDP
+//! reply stages (B1c / B1d, docs/next-gaps/03) refuse with
 //! [`not_wired`] until their crates land, so a listener that needs them fails to start instead of
 //! running without a data plane. A production TC start still fails at PrepareTC until the TC
 //! objects are built into the binary (docs/next-gaps/06 N3).
@@ -101,6 +102,12 @@ pub struct StartState {
     pub cgroup_backend: crate::cgroup_dataplane::CurrentCgroupBackend,
     /// A3 E: the cgroup loader's bpffs directory, kept while the backend lives.
     pub cgroup_pins: Option<core_ebpf_tc::pin_dir::ReplacementPinDir>,
+    /// B6: `i.sharedRewrite` (lifecycle_resources.go:141-164).
+    pub shared_rewrite: crate::shared_rewrite::SharedRewriteOwner<crate::shared_rewrite_prod::ProdSharedParts>,
+    /// B6: `sharedRewrite.listeners`.
+    pub shared_listeners: crate::shared_rewrite_prod::SharedListeners,
+    /// `i.sharedDestinationPolicy` (inbound_policy.go:287-292), the rule sets' host writes it.
+    pub shared_destination_policy: Arc<Mutex<Vec<core_ebpf_config::policy::CidrDecision>>>,
 }
 
 /// L11 (review §142): the accept loops route each connection on the engine's tokio runtime
@@ -359,6 +366,8 @@ impl EbpfExecutor<'_> {
             self.state.policy_warnings.clone(),
             self.state.notify.clone(),
         );
+        // B6 SP4: the shared rewrite's starting policy reads what the rule sets publish
+        host.shared_destination_policy = self.state.shared_destination_policy.clone();
         // inbound_policy.go:49-69 `policyBackends`: the current TC backend (CurrentTcBackend's lock
         // only, review §113) first, for a scope whose data plane is socket_assign; cgroup /
         // packet_rewrite follow once B1c / B1d wire them.
@@ -718,6 +727,120 @@ impl EbpfExecutor<'_> {
         start_cgroup_data_plane(&mut start, &interfaces, &mut self.runtime, resources, &host_addresses)
     }
 
+    /// B6: lifecycle_start.go:124-127, 363-367 `startSharedRewriteDataPlane(sharedInterfaces,
+    /// hostAddresses)` over the production parts ([`crate::shared_rewrite_prod::ProdSharedParts`]);
+    /// the hook events are applied on their own thread from here on (SR5).
+    fn start_shared_rewrite_data_plane(&mut self, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
+        use core_ebpf_tc::shared_rewrite::{
+            SharedActiveFields, SharedBackendInputs, SharedRewrite, SharedRewriteOptions,
+        };
+        if !cfg.shared_rewrite() {
+            return Ok(());
+        }
+        let spec = self.spec;
+        let redirect = self.state.redirect.ok_or("eBPF redirect prefixes are not selected")?;
+        let Some(compiled) = self.state.compiled_policy.as_ref() else {
+            return Err("eBPF action policy is not compiled".into());
+        };
+        let (policy, initial) = (compiled.compiled.clone(), compiled.shared_initial_destinations.clone());
+        let runtime = tc_accept_runtime()?;
+        // lifecycle_start.go:93-103
+        let default_interface = self.state.current_default_interface_name();
+        let host_addresses =
+            core_ebpf_tc::interfaces::collect_host_addresses(crate::interfaces::system_interface_addresses());
+        let shared_interfaces = core_ebpf_tc::interfaces::active_shared_interfaces(
+            &spec.shared_options.interface,
+            &default_interface,
+            spec.shared_allow_default_upstream_interface,
+        );
+        let interfaces = self.interfaces();
+        let ipv6 = crate::shared_rewrite_prod::shared_rewrite_ipv6_enabled(spec.shared_ipv6, &redirect);
+        // K2-1: shared_rewrite.go:47-67
+        let options = SharedRewriteOptions {
+            interfaces: spec.shared_options.interface.clone(),
+            android: cfg!(target_os = "android"),
+            bypass_rule_sets: spec.shared_bypass_rule_set.len(),
+            include_source_cidr: spec.shared_options.include_source_cidr.len(),
+            exclude_source_cidr: spec.shared_options.exclude_source_cidr.len(),
+            include_mac: spec.shared_include_mac.len(),
+            exclude_mac: spec.shared_exclude_mac.len(),
+            tc_priority: spec.tc_priority,
+            enable_udp: spec.enable_udp,
+        };
+        let listeners = self.state.shared_listeners.clone();
+        let port_of = listeners.clone();
+        let conn = Arc::new(crate::shared_rewrite_prod::SharedConnDeps {
+            handler: self.deps.handler.clone(),
+            inbound: crate::tc_conn::TcConnDeps::inbound_info(&self.state.listener_name),
+            backend: crate::shared_rewrite_prod::plane_flow_backend_source(interfaces.clone()),
+            redirect,
+            selected_port: Arc::new(move || port_of.lock().unwrap_or_else(|e| e.into_inner()).selected_port()),
+            warnings: Arc::default(),
+            runtime,
+        });
+        let published = self.state.shared_destination_policy.clone();
+        let starting: crate::shared_rewrite_prod::StartingPolicy = Arc::new(move || {
+            let published = published.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            crate::shared_rewrite_prod::shared_starting_policy(&published, &initial)
+        });
+        let (events, queued) = std::sync::mpsc::channel();
+        let parts = crate::shared_rewrite_prod::ProdSharedParts {
+            plan: crate::shared_rewrite_prod::shared_listener_plan(spec.enable_tcp, spec.enable_udp, ipv6),
+            listeners: listeners.clone(),
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
+            conn,
+            interfaces,
+            inputs: SharedBackendInputs::default(),
+            starting,
+            events,
+        };
+        let mut shared = SharedRewrite::new(&options, parts);
+        // K2-3: shared_rewrite.go:98-113 (the port is read when the factory runs)
+        shared.parts.inputs = SharedBackendInputs {
+            listener_port: 0,
+            enable_tcp: spec.enable_tcp,
+            enable_udp: spec.enable_udp,
+            redirect_ipv4: Some(redirect.v4),
+            redirect_ipv6: redirect.v6,
+            ipv6_enabled: ipv6,
+            policy,
+            map_capacity: shared.map_capacity,
+            udp_timeout_ns: spec.udp_timeout,
+            fakeip_icmp_reply: spec.fakeip_icmp_reply,
+        };
+        let owner = self.state.shared_rewrite.clone();
+        let started = crate::shared_rewrite::start_shared_rewrite_data_plane(
+            &owner,
+            shared,
+            &mut self.runtime,
+            resources,
+            &shared_interfaces,
+            &host_addresses,
+        );
+        // shared_rewrite.go:137-147: the options `shared_active` reports
+        let fields = SharedActiveFields {
+            allow_default_upstream_interface: spec.shared_allow_default_upstream_interface,
+            listener_port: listeners.lock().unwrap_or_else(|e| e.into_inner()).selected_port(),
+            dns_mode: spec.shared_dns_mode.to_owned(),
+            ipv6,
+            bypass_private_address: spec.shared_bypass_private,
+            source_cidr_include: spec.shared_options.include_source_cidr.len(),
+            source_cidr_exclude: spec.shared_options.exclude_source_cidr.len(),
+            source_mac_include: spec.shared_include_mac.len(),
+            source_mac_exclude: spec.shared_exclude_mac.len(),
+        };
+        let ctx = crate::shared_rewrite::SharedHookContext {
+            fields,
+            // no UDP NAT service until shared UDP lands (SP1); never called without one (K3-2)
+            purge_udp: Box::new(|| {}),
+            // `janitorWarnings`
+            warnings: Arc::default(),
+            log: Box::new(|line| tracing::warn!("{line}")),
+        };
+        crate::shared_rewrite::spawn_shared_hook_events(queued, owner, ctx).map_err(|e| e.to_string())?;
+        started
+    }
+
     /// D8w: tc_maintenance.go:64-75 — once, only with a backend; the sweeper reads the current
     /// backend's store on every pass (CurrentSweeper) without the interface lock.
     fn start_tc_assignment_janitor(&mut self, resources: &mut Resources) -> Result<(), String> {
@@ -835,7 +958,8 @@ impl StartExecutor for EbpfExecutor<'_> {
             StartCgroupDataPlane => self.start_cgroup_data_plane(cfg, resources),
             // A3 E4: lifecycle_start.go:130-133
             AttachCgroupBackend => crate::cgroup_dataplane::attach_cgroup_backend(&self.state.cgroup_backend),
-            StartSharedRewriteDataPlane | StartUdpReplySweeper => Err(not_wired(stage)),
+            StartSharedRewriteDataPlane => self.start_shared_rewrite_data_plane(cfg, resources),
+            StartUdpReplySweeper => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }

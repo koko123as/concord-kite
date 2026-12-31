@@ -19,6 +19,12 @@
 //! | SC6 | the routed connection carries the client as source, the original destination, the token address as the inbound's address | :46; routing_helpers.go:12-18 |
 //! | SC7 | the flow is released once, when the connection closes, through the backend current at that moment; none then releases nothing | :48-50, :159-170 |
 //! | SC8 | the backend the listeners read is the published plane's (`sharedBackendInstance`): none without a plane | shared_rewrite.go:228-234 |
+//! | SP1 | the shared listeners: TCP / UDP as the inbound enables them, IPv4 always (a redirect IPv4 prefix is always selected), IPv6 when `sharedRewriteIPv6Enabled` (shared IPv6 and an IPv6 redirect prefix); host namespace, unspecified address | shared_rewrite.go:151-164; ipv6.go:13-15; listener.go:41-50, 113-150 |
+//! | SP2 | each started TCP listener's accept loop hands its connections to SC1–SC7; the listener sockets are registered with the self-bypass and unregistered on close (`closeWithCleanup(unregisterListenerSockets)`) | shared_rewrite.go:151-160, 189-191; listener.go:104-111 |
+//! | SP3 | prepareBackend's inputs: the listeners' selected port read when the factory runs, TCP / UDP, the redirect prefixes (IPv6 only when enabled), the compiled policy, the capacity, the UDP timeout, fakeip ICMP reply | shared_rewrite.go:98-113 |
+//! | SP4 | `sharedStartingPolicy`: the published shared destination policy, else the initial destinations combined with none | inbound_policy.go:296-301 |
+//! | SP5 | the runtime is the production one, published into the interface slot so the loop reconciles the same plane (K2) | shared_rewrite.go:84-85; shared_runtime.go:12-28 |
+//! | SP6 | the debug events are `eBPF <structured event>` (`shared_waiting`, `shared_active`) | shared_rewrite.go:91-93, 137-148; logging.go |
 //!
 //! Decisions (推断):
 //! - SC6: the source MAC (`metadata.SourceMACAddress = original.SourceMAC`, :47) is read and not
@@ -30,24 +36,47 @@
 //! - SC8: the plane is reached under the interface lock ([`crate::shared_rewrite::SharedPlaneHandle`]),
 //!   so a lookup waits while the interface loop reconciles; Go reads `dataPlaneAccess` apart from
 //!   the reconcile. The lookup itself runs on a blocking thread, as the cgroup path's.
+//! - SP1: UDP over the shared rewrite (`NewPacket`, the shared UDP client table and NAT) is not
+//!   ported yet: a listener with UDP enabled fails at the listeners with [`SHARED_UDP_NOT_WIRED`]
+//!   instead of attaching programs that redirect UDP to a socket nobody reads (as the cgroup path
+//!   did before its UDP landed).
+//! - SP4: the published policy is held as a list that starts empty, so "not published" and
+//!   "published empty" are one case; both give the same starting policy, since a published
+//!   policy is the initial destinations combined with the rule sets' (inbound_policy.go:287-292).
+//! - SP6: the fields the core rewrite passes as text are written as JSON when they already are
+//!   (numbers, booleans, lists) and as JSON strings otherwise.
+//! - the flow janitor (`startFlowJanitor` / `stopFlowJanitor`) lands with
+//!   shared_rewrite_maintenance.go; until then the parts' janitor calls do nothing.
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use concord_common::meta::{FlowMeta, InboundInfo};
 use concord_common::{Address, FlowHandler, Network, OwnedTcp};
+use core_ebpf_config::events::{ebpf_structured_event, field, EventFields};
+use core_ebpf_config::policy::CidrDecision;
 use core_ebpf_config::redirect::RedirectPrefixes;
 use core_ebpf_config::warning_limiter::WarningLimiter;
+use core_ebpf_selfbypass::SelfBypass;
 use core_ebpf_tc::cgroup_socket::PROTOCOL_TCP;
 use core_ebpf_tc::shared_backend_ops::SharedFlowBackend;
+use core_ebpf_tc::shared_backend_prod::built_in_shared_network_object;
 use core_ebpf_tc::shared_network::FlowHandle;
-use core_ebpf_tc::shared_rewrite::SharedKernelRuntime;
-use core_ebpf_tc::tc_listeners::AcceptedConn;
+use core_ebpf_tc::shared_rewrite::{
+    shared_backend_config, SharedBackendInputs, SharedHookEvent, SharedKernelRuntime, SharedRewriteParts,
+};
+use core_ebpf_tc::shared_rewrite_prod::{new_prod_shared_runtime, prepare_prod_shared_backend};
+use core_ebpf_tc::tc_listeners::{
+    host_listen_address, register_listener_socket, spawn_accept_loop, unregister_listener_socket, AcceptedConn,
+    InternalListener, InternalListenerSet, ListenerPlan, ProdListener,
+};
+use core_ebpf_tc::TcError;
 
 use crate::cgroup_dataplane::is_cgroup_redirect_address;
 use crate::interfaces::SharedInterfaces;
-use crate::shared_rewrite::SharedPlaneHandle;
+use crate::shared_rewrite::{install_shared_plane, SharedPlaneHandle};
 
 /// SC8: `sharedBackendInstance()`, read each time it is called.
 pub type FlowBackendSource = Arc<dyn Fn() -> Option<Arc<dyn SharedFlowBackend>> + Send + Sync>;
@@ -183,6 +212,137 @@ fn tcp_stream(fd: OwnedFd) -> std::io::Result<tokio::net::TcpStream> {
     let std = std::net::TcpStream::from(fd);
     std.set_nonblocking(true)?;
     tokio::net::TcpStream::from_std(std)
+}
+
+/// SP1: the shared rewrite's own listeners (`sharedRewrite.listeners`).
+pub type SharedListeners = Arc<Mutex<InternalListenerSet<ProdListener>>>;
+
+/// SP1 decision: the refusal of UDP over the shared rewrite until it is ported.
+pub const SHARED_UDP_NOT_WIRED: &str = "eBPF shared packet-rewrite UDP redirection is not available in this build";
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// SP1: ipv6.go:13-15 `sharedRewriteIPv6Enabled` (the shared rewrite is enabled where this runs).
+pub fn shared_rewrite_ipv6_enabled(shared_ipv6: bool, redirect: &RedirectPrefixes) -> bool {
+    shared_ipv6 && redirect.v6.is_some()
+}
+
+/// SP1: shared_rewrite.go:151-160 `startListeners` (`redirectIPv4Prefix.IsValid()` holds once the
+/// prefixes are selected).
+pub fn shared_listener_plan(enable_tcp: bool, enable_udp: bool, ipv6: bool) -> ListenerPlan {
+    ListenerPlan { enable_tcp, enable_udp, enable_ipv4: true, enable_ipv6: ipv6 }
+}
+
+/// SP4: `sharedStartingPolicy` (inbound_policy.go:296-301).
+pub fn shared_starting_policy(
+    published: &[CidrDecision],
+    initial: &[CidrDecision],
+) -> Result<Vec<CidrDecision>, TcError> {
+    if !published.is_empty() {
+        return Ok(published.to_vec());
+    }
+    core_ebpf_config::action_policy::combine_destination_decisions(initial, &[]).map_err(|e| TcError::invalid(e.0))
+}
+
+/// SP6: one `eBPF <structured event>` line from the core rewrite's fields.
+pub fn shared_debug_line(event: &str, fields: Vec<(&'static str, String)>) -> String {
+    let fields: EventFields = fields
+        .into_iter()
+        .map(|(k, v)| {
+            let json = if serde_json::from_str::<serde_json::Value>(&v).is_ok() { v } else { field(v.as_str()) };
+            (k.to_owned(), json)
+        })
+        .collect();
+    format!("eBPF {}", ebpf_structured_event(event, fields))
+}
+
+/// SP4: the inbound's `sharedStartingPolicy` as the factory reads it.
+pub type StartingPolicy = Arc<dyn Fn() -> Result<Vec<CidrDecision>, TcError> + Send + Sync>;
+
+/// [`SharedRewriteParts`] over the kernel: the inbound's parts `sharedRewrite` drives.
+pub struct ProdSharedParts {
+    pub plan: ListenerPlan,
+    pub listeners: SharedListeners,
+    pub self_bypass: Option<Arc<SelfBypass>>,
+    pub conn: Arc<SharedConnDeps>,
+    /// where the runtime is published (SP5)
+    pub interfaces: SharedInterfaces,
+    /// SP3 without the port, read when the factory runs
+    pub inputs: SharedBackendInputs,
+    pub starting: StartingPolicy,
+    /// the hook events' queue (K3-1)
+    pub events: Sender<SharedHookEvent>,
+}
+
+impl SharedRewriteParts for ProdSharedParts {
+    type Runtime = SharedPlaneHandle;
+
+    /// SP1/SP2: shared_rewrite.go:151-164.
+    fn start_listeners(&mut self) -> Result<(), TcError> {
+        if self.plan.enable_udp {
+            return Err(TcError::invalid(SHARED_UDP_NOT_WIRED));
+        }
+        let mut new = |network, ipv6, port| ProdListener::open_at(network, ipv6, port, host_listen_address(ipv6));
+        let registry = self.self_bypass.clone();
+        let mut register = |l: &ProdListener| match &registry {
+            Some(r) => register_listener_socket(&**r, &[l.fd()]),
+            None => Ok(()),
+        };
+        lock(&self.listeners).start(self.plan, &mut new, Some(&mut register))?;
+        let set = lock(&self.listeners);
+        for listener in [&set.tcp4, &set.tcp6].into_iter().flatten() {
+            let Some(acceptor) = listener.acceptor() else { continue };
+            let deps = self.conn.clone();
+            spawn_accept_loop(acceptor, |line| tracing::error!("{line}"), move |c| deps.new_connection(c))
+                .map_err(|e| TcError::kernel(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// SP2: shared_rewrite.go:189-191.
+    fn close_listeners(&mut self) -> Result<(), TcError> {
+        let registry = self.self_bypass.clone();
+        let mut cleanup = |l: &ProdListener| match &registry {
+            Some(r) => unregister_listener_socket(&**r, l.fd()),
+            None => Ok(()),
+        };
+        lock(&self.listeners).close_with_cleanup(Some(&mut cleanup))
+    }
+
+    fn listeners_closed(&self) -> bool {
+        lock(&self.listeners).is_closed()
+    }
+
+    /// SP3/SP5: shared_rewrite.go:84-85, 98-127.
+    fn new_runtime(&mut self, priority: u16) -> SharedPlaneHandle {
+        let listeners = self.listeners.clone();
+        let inputs = self.inputs.clone();
+        let starting = self.starting.clone();
+        let prepare = Box::new(move || {
+            let mut inputs = inputs.clone();
+            inputs.listener_port = lock(&listeners).selected_port();
+            prepare_prod_shared_backend(&shared_backend_config(&inputs), built_in_shared_network_object(), || {
+                starting()
+            })
+        });
+        let runtime = new_prod_shared_runtime(prepare, self.events.clone(), priority);
+        install_shared_plane(&self.interfaces, Box::new(runtime))
+    }
+
+    fn start_janitor(&mut self) {}
+
+    fn stop_janitor(&mut self) {}
+
+    fn close_udp_nat(&mut self) -> Result<(), TcError> {
+        Ok(())
+    }
+
+    /// SP6
+    fn debug(&mut self, event: &str, fields: Vec<(&'static str, String)>) {
+        tracing::debug!("{}", shared_debug_line(event, fields));
+    }
 }
 
 #[cfg(test)]
