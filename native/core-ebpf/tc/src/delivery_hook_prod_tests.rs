@@ -70,6 +70,10 @@ fn hp7_probe_frame() {
     assert_eq!(&f[..6], &[2, 0, 0, 0, 0, 2]);
     assert_eq!(&f[6..12], &[2, 0, 0, 0, 0, 1]);
     assert_eq!(&f[12..14], &[0x88, 0xb5]);
+    // the bind address carries the same network-order protocol (x/sys syscall_linux.go:455, review §94)
+    let a = sockaddr_ll(5);
+    assert_eq!(a.sll_protocol.to_ne_bytes(), [0x88, 0xb5]);
+    assert_eq!((a.sll_family, a.sll_ifindex), (libc::AF_PACKET as u16, 5));
     assert_eq!(&f[14..25], b"sbd0000cafe");
     assert!(f[25..].iter().all(|b| *b == 0));
     assert_eq!(PEER_PROBE_WAIT, Duration::from_millis(100));
