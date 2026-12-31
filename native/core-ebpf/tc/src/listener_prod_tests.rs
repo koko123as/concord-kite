@@ -167,7 +167,8 @@ fn b6_private_lookup_ready_with_interim_native_loads() {
     b.register_tcp_listener(false, tcp.as_raw_fd()).unwrap();
     b.register_udp_listener(false, udp.as_raw_fd()).unwrap();
     assert!(HookBackend::private_lookup_ready(&b));
-    let e = HookBackend::load_private_lookup(&mut b, 21, 7).err().unwrap();
+    let generation = b.network_generation();
+    let e = HookBackend::load_private_lookup(&mut b, 21, generation).err().unwrap();
     assert_eq!(e.message, NATIVE_NETKIT_UNAVAILABLE);
     let e = HookBackend::load_netkit_delivery_programs(&mut b, false, false).err().unwrap();
     assert_eq!(e.message, NATIVE_NETKIT_UNAVAILABLE);

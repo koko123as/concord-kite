@@ -55,6 +55,22 @@ pub trait TcObjects: Send {
     fn use_direct_tcp_listeners(&mut self) -> crate::listener::DirectReload {
         Err(TcError::kernel(crate::listener_prod::DIRECT_RELOAD_UNAVAILABLE))
     }
+    /// NL2: tc.go:1385-1401 `BPFGen.LoadPrivateLookup` + `NewCollectionWithOptions` with
+    /// `private_control_map` / `private_listeners` replaced by this object's `tc_control` /
+    /// `tc_listener_sockets`. Not loaded by this port's objects yet (NL4).
+    fn load_private_lookup(&self) -> Result<Box<dyn crate::native_load::PrivateLookupCollection>, TcError> {
+        Err(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE))
+    }
+    /// NL3: tc.go:1343-1348 `loadObjectPrograms(load, b.runtime.maps, selections)` over the plain
+    /// (or, with `storage`, the storage) TC object, one owned program per selection, in order. Not
+    /// loaded by this port's objects yet (NL4).
+    fn load_native_programs(
+        &self,
+        _storage: bool,
+        _selections: &[crate::native_load::NativeProgramSelection],
+    ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
+        Err(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE))
+    }
 }
 
 /// What the object load handed over (tc.go:365-371, 414-450).
@@ -319,6 +335,31 @@ impl TcBackend {
         let usable = control.require_usable();
         let map = listener_sockets.as_deref_mut().map(|m| m as &mut dyn ListenerMap);
         listener.register_udp(ipv6, fd, usable, map, selections)
+    }
+
+    /// NL1-NL2: tc.go:1376-1411 `LoadPrivateLookup` (under `access`, as Go's read lock).
+    pub fn load_private_lookup(&self, ifindex: u32, generation: u32) -> Result<crate::delivery_hooks::Owned, TcError> {
+        let g = self.lock();
+        g.control.require_usable()?;
+        if ifindex == 0 || generation != g.control.control().network_generation {
+            return Err(TcError::kernel(crate::native_load::STALE_PRIVATE_ENTRY));
+        }
+        let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
+        crate::native_load::freeze_private_entry(objects.load_private_lookup()?, ifindex, generation)
+    }
+
+    /// NL3: tc.go:1325-1349 `LoadNetkitDeliveryPrograms`. `selfStorageActive` is the load's
+    /// `useStorage`, recorded here as `self_storage_external` (tc.go:432-433 set both from it).
+    pub fn load_netkit_delivery_programs(
+        &self,
+        private_ingress: bool,
+        reserved_headroom: bool,
+    ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
+        let g = self.lock();
+        g.control.require_usable()?;
+        let objects = g.objects.as_ref().ok_or_else(TcError::closed)?;
+        let selections = crate::native_load::netkit_delivery_selections(private_ingress, reserved_headroom);
+        objects.load_native_programs(g.self_storage_external, &selections)
     }
 
     /// The backend's selections (`b.selections`), for diagnostics.
