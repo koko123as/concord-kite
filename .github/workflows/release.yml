@@ -267,12 +267,13 @@ jobs:
       # every member of the native/core-ebpf workspace (the root package, common, config, probe,
       # runtime-core, selfbypass, abi, asm, loader, tools, maps, udp-nat, tc: whatever its
       # Cargo.toml lists), all lib / bin / test targets and doctests, one test thread (the UDP NAT
-      # timing tests need it). CORE_EBPF_TC_OBJ_DIR (set above) embeds the built TC objects
+      # timing tests need it; --locked: a Cargo.lock out of step with the manifests fails here instead
+      # of being re-resolved). CORE_EBPF_TC_OBJ_DIR (set above) embeds the built TC objects
       # (n3_built_in_objects_follow_the_build); KITE_EBPF_OBJ_DIR feeds abi_tables' full build.
       - name: Workspace tests (unprivileged, every member)
         run: |
           set -o pipefail
-          cargo +stable test --release -j1 --workspace --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test.log"
+          cargo +stable test --locked --release -j1 --workspace --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test.log"
 
       # the #[ignore] tests of every member (privileged: real bpf(2) through the verifier, cgroup
       # v2 attach, clsact on veths, rtnetlink, netns; abi_tables' full-build check), one thread,
@@ -281,7 +282,7 @@ jobs:
       - name: Workspace tests (privileged #[ignore], sudo, every member)
         run: |
           set -o pipefail
-          cargo +stable test --release -j1 --workspace --no-fail-fast --lib --bins --tests \
+          cargo +stable test --locked --release -j1 --workspace --no-fail-fast --lib --bins --tests \
             --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" \
             -- --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test-priv.log"
 
