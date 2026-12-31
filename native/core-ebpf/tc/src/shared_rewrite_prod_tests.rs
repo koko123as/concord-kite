@@ -79,7 +79,6 @@ fn pr2_production_runtime_with_the_inbound_hooks() {
 #[ignore]
 fn sp8_prepared_backend_is_the_packet_rewrite_target_over_the_kernel() {
     use core_ebpf_config::policy::{CidrDecision, Decision};
-    use core_ebpf_config::ruleset::PolicyBackend;
 
     use crate::shared_backend_ops::SharedFlowBackend;
     use crate::shared_destination_backend::shared_rewrite_policy_backends;
