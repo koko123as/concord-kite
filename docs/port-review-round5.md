@@ -3662,11 +3662,11 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 预跑 run 53031026082（wip/ci/r23-batch41-3 @b31815a，jobs=all）七作业全 success；ext 零 Rust warning；build cgi 68/14 = 登记 14 项（VERDICT OK）（确认）。试跑 #2 run 53029206744 @3a3ede1（ext,core-ebpf,privileged-tc）三绿（确认）。
 - **批 41 已推入**：integrate/ebpf 42d3fa7 → b31815a（快进，只推一次）；PR run 53034498534 自动起；PR #36 正文加批 41 节。下一节 §191。
 
-## §191 第二十四轮：批 42 整批审查（编码2 cgroup UDP b3f87ba..2d5687c；release.yml 全覆盖 8d9d90a/da24de0）（机动-r24，非作者线，约 05:30 CST）
+## §191 第二十四轮：批 42 整批审查（编码2 cgroup UDP b3f87ba..82c12eb；release.yml 全覆盖 8d9d90a/da24de0）（机动-r24，非作者线，约 05:30 CST）
 审查人为机动线，非编码2（作者线）（确认）。release.yml/xtask/tools 改动为机动线自己的 CI 基础设施，非移植代码，本节只记事实，独立复核留给下一节审查人（确认）。
 
 ### 合并结构
-- batch42 = integrate/ebpf b31815a → 8d9d90a（ci：release.yml 全覆盖）→ d76d55f（merge wip/feat/r19-cgroup-backend 2d5687c，无冲突；编码2 已在 b30aeb6 先合 b31815a）→ da24de0（ci：golden 表、符号哈希归一、覆盖脚本修）（确认）。
+- batch42 = integrate/ebpf b31815a → 8d9d90a（ci：release.yml 全覆盖）→ d76d55f（merge wip/feat/r19-cgroup-backend 2d5687c，无冲突；编码2 已在 b30aeb6 先合 b31815a）→ da24de0（ci：golden 表、符号哈希归一、覆盖脚本修）→ abda429（merge 82c12eb SD1–SD8，无冲突，用户 05:14 指示批 42 用到 82c12eb）（确认）。
 - 编码2 非合并提交 6 个：b3f87ba CU1–CU10（udp-nat cgroup_packet）、831a113 RC1–RC8（tc cgroup_udp_reclaim）、eb1e4cb G1–G7/E5（ext cgroup_udp_packet、executor 接线、删 UDP 拒绝）、6173f64（重复 RR 用例转 B5）、bb74a82 CE0–CE6（特权端到端）、2d5687c N12–N13（GET /ebpf 合并两路 UDP 统计）。b31815a..2d5687c 共 23 文件 +3314/−56（确认）。
 - 零 Go、无本机路径、fmt --check 通过（确认）。删除的 #[test] 只有 `e2_udp_refused_before_listeners`，已在 MIGRATION.md 登记退役、去向 e5（确认）。Cargo.lock 只多 tc → core-ebpf-udp-nat（dev-dependency，供 CE 用例）（确认）。listener.rs 删的 `owned.start.redirect = Some(prefixes)` 与同函数 :213 `owned.start.redirect = owned.redirect` 重复，删后行为不变（确认）。
 
@@ -3687,6 +3687,14 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - CE0–CE6（tc/src/cgroup_udp_e2e_tests.rs）：特权用例 `#[ignore]`，在 privileged-tc job 与本批起 core-ebpf job 的 workspace 特权步都会跑（确认 release.yml）。只用 fixtures 的 cgroup / cgroup_storage，关 coarse 变体（推断，已在文件里登记）。
 - ext cgroup_udp_packet.rs：G1、G6 有单测，G3 由 cgroup_dataplane_tests e5 覆盖；**G2（new_packet 丢非 redirect 地址）、G4（prepare/写端 close）、G5（会话送核心）在 ext 层无单测**，规则逻辑在 udp-nat 已测、kernel 路径在 CE 覆盖（确认）。按「每函数至少一条单测」登记为编码2 待补（非阻塞，推断）。
 
+### 补审：82c12eb socket_destroy.go（SD1–SD8，编码2 05:14 追加）
+- 新增 tc/src/socket_destroy.rs（455 行）+ socket_destroy_tests.rs（10 个单测，SD7 特权用例 `#[ignore]`，需 CAP_NET_ADMIN）；cgroup_udp_prod.rs 接 `UdpRecoveryBackend::open_udp_destroy_reader`（确认）。行为表逐条注 socket_destroy.go 行号（确认）。
+- **放锁后再 2 秒探测**：Go `OpenUDPDestroyReader`（:44-56）持后端读锁跨越整个 newUDPDestroyReader（含最多 2 s 的探测校验），期间 Close 要等；本移植在锁内只读 cleanup mode 与 IPv6、放锁后探测（socket_destroy.rs:443-450）（确认读代码）。差别：① 后端在探测期间被关闭时，Go 的 Close 会等探测结束、返回的 reader 对应仍开着的后端；Rust 会返回一个后端已关的 reader，由恢复调度器停止时关掉（config udp_recovery.rs open_destroy_source / 停止路径，推断未逐行读停止）；② 其他持锁者不再被阻塞 2 s。判定可接受（推断）。**建议**（非阻塞）：探测后再查一次 `closed()`，已关则关掉 reader 并返回 errBackendClosed，使可观察结果与 Go 一致。
+- 其余：close 用 eventfd 唤醒 poll、描述符在 drop 时释放（避免并发读时 fd 复用）；探测打开错误文本近似 net.OpError——均已在文件内登记为推断决定（确认）。
+
+### 补审：tc dev-dep core-ebpf-udp-nat 与手改 Cargo.lock
+- tc/Cargo.toml 只在 `[dev-dependencies]` 加 `core-ebpf-udp-nat = { path = "../udp-nat" }`；Cargo.lock 只在 core-ebpf-tc 的 dependencies 列表插入一行 "core-ebpf-udp-nat"（按字母序，位于 core-ebpf-selfbypass 之后）（确认 git diff）。udp-nat 依赖只有 config，tc 本身不依赖 udp-nat 的生产路径，无环（确认）。手改是否与 cargo 生成一致由 CI 的 `cargo test`（非 --locked）实测；若 cargo 需要改写锁文件会在 CI 内静默更新而不报错（推断），下一轮可在 CI 加 `--locked` 收紧。
+
 ### release.yml 全覆盖（机动线自审，事实记录）
 - core-ebpf job：一次 `cargo test --workspace --no-fail-fast`（单线程）+ 一次特权 `--workspace --lib --bins --tests -- --ignored`；`tools/cargo-test-coverage.sh` 用 cargo metadata 比对成员与两份日志的 Running 行（含新 build-dir 布局 build/<pkg>/<hash>/out/），缺一个即失败；旧流程从未测 common、runtime-core、tools（确认 run 53036647394 日志与旧 release.yml）。
 - `tools/bpf-objects-check.sh`：core-ebpf job 对 21 个 ebpf-progs 对象 + build.rs 嵌入对象 + fixtures，core job 对核心嵌入的 13 个对象：无构建机路径、无 r11、`xtask stackcheck --functions`、md5 两两不同、fixtures 代码一致（Rust 符号 crate 哈希归一）、`tools/bpf-golden.sha256`。run 53036647394：路径 / r11 / 逐函数栈检查 / md5 全过；fixtures 4/5 一致，tc.o 只差符号 crate 哈希（确认）；golden 表首轮为空（预期）。
@@ -3694,4 +3702,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - stackcheck 新增 helper 57（bpf_getsockopt 写 optval），否则 selfbypass golden 的 cgroup_mark_probe 被误报（确认 run 53036647394）。
 
 ### 结论
-- **批 42 通过**（重点一的双 NAT 偏差与 ext G2/G4/G5 单测缺口登记为编码2 后续，非阻塞；推断）。合入前提：预跑 jobs=all VERDICT OK（结果补在下方）。
+- **批 42 通过**（重点一的双 NAT 偏差、ext G2/G4/G5 单测缺口、SD 探测后复查 closed 登记为编码2 后续，非阻塞；推断）。合入前提：预跑 jobs=all VERDICT OK（结果补在下方）。
