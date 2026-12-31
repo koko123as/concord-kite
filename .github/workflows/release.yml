@@ -570,7 +570,8 @@ jobs:
           cargo +stable test --release --tests -- --nocapture
           BENCH=1 cargo +stable test --release --test api -- --nocapture | grep '^bench'
           # the frozen r8-fix29 shell CGI the API goldens were recorded from (busybox httpd): for
-          # comparison only
+          # comparison only. cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计（名单见
+          # native/concordd/tests/MIGRATION.md「cgi 对比步的已知漂移」）
           API_SERVER=cgi BENCH=1 cargo +stable test --release --test api -- --nocapture | grep -E '^bench|passed'
       - uses: actions/upload-artifact@v4
         if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}

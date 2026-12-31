@@ -639,3 +639,14 @@ concord 没有 eBPF inbound 类型，本移植用 `InboundKind::TProxy`、名字
 | eBPF 流的 inbound 类型是 `ebpf`，按类型的规则（如 `IN-TYPE,TPROXY`）不命中它（constant/proxy.go:5） | inbound 类型为 TProxy：`IN-TYPE,TPROXY` 类规则会命中 eBPF 流；按名字（NetProxy 的 `inbound: ebpf-in`）路由不受影响 | 用例 `tc_conn::tests::inbound_info_is_tproxy_named` 锁定现状；concord 有 eBPF inbound 类型后改用它并改该用例 |
 | Linux 上 UDP 以 recvmmsg 批读，开 `UDP_GRO` 时一次读出 GRO 合并段再拆分，开 `SO_RXQ_OVFL`（oob_batch_linux.go:69-84） | 每个数据报一次 `recvmsg`（16 KiB 缓冲 + 1024 字节 OOB），不开 GRO/RXQ_OVFL | 推断仅吞吐差异，逐报语义同上游非批路径（listener_udp.go:140-167）；以后移植批读器时加 B 系用例对照 oob_batch_linux.go |
 | `applyTCPAssignment` 把 `ProcessInfo`（按 `SocketCookie` 查 `lookupProcessInfo`）与 shared 路径的 `SourceMACAddress`（`SourceMACValid != 0` 时）写入路由元数据，供进程/MAC 类规则匹配（tc_connection.go:58-65） | 两者已计算（C6：`TcRouteMeta.process_socket_cookie`、`source_mac`）但未放入 FlowMeta：concord @7305c41 `meta.rs::FlowMeta` 无进程属主与源 MAC 字段，进程/MAC 类规则不命中 TC 流 | review §145 小注；concord FlowMeta 加这两个字段后在 `tcp_flow_meta` 传入，并加用例对照 tc_connection.go:58-65 |
+
+## API_SERVER=cgi 对比步的已知漂移（用户 2026-12-31 定案方案 A）
+
+cgi-r8-fix29 冻结参照的 14 项为已知漂移，不计。`tests/api/cgi-r8-fix29` 冻结在 r8-fix29（`tests/api.rs:5`、`:346`；
+release.yml 该步注释），golden 已随 daemon 前进（本文件 `迁移（非删除）` 一段与 `settings-write`/`settings-crlf` 行登记过
+settings* 会多出失败），所以该步按设计只 grep `bench|passed`、不断步；不改测试、不加 pipefail。验收时 cgi 步以失败集合与下列
+14 项相同为准（基线 0d53a9e 与 run 52974864030 均为 passed 68 / failed 14），daemon 步须全绿。
+
+`auth-localhost`、`auth-origin-ok`、`status`、`settings`、`update-check`、`settings-ebpf-no-path`、
+`settings-ebpf-shared-no-iface`、`settings-ifaces`、`settings-after`、`status-running`、`settings-retired-key`、
+`settings: retired BLOCK_IPV6 not written`、`settings: a retired key runs no helper rules`、`update-module`
