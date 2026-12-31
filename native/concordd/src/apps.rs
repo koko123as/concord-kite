@@ -12,7 +12,7 @@
 use std::fs;
 
 use crate::settings::Ini;
-use crate::util::{local_time, read_text, Paths};
+use crate::util::{local_time, Paths};
 
 /// The per-app settings, as the shell read them from settings.ini (`${APP_MODE:-bypass}`).
 pub struct Sel {
