@@ -1352,3 +1352,24 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
   PR #36 head = 1a49589，正文第十一轮节批 16 行（SHA、§84、run id、七作业全绿）与之相符。
 - §84 文本偏差 ①②（helper 探测外层 FeatureTest 包装）仍未修，非阻塞，留 netproxy。
 结论：**批 16 合入核对通过**。
+
+## 88. R-NP4 fix/netproxy-r12-np4 05337eb + 8627f10（selfbypass 建图错误文本）— 通过 @8627f10（review-b）
+
+- 文本逐字（确认）：cilium 862b60f map.go:383 `creating map: %w`；:665-733 handleMapCreateError 在 Linux 上分支顺序为 ErrTokenCapabilities → EPERM
+  `map create: %w (MEMLOCK may be too low, consider rlimit.RemoveMemlock)` → EINVAL 四条（MaxEntries 为 0 / UnspecifiedMap / NO_PREALLOC 不兼容 / 须 NO_PREALLOC）
+  → 嵌套/可变性/mmapable/inner/no-prealloc 特性探测 → ringbuf → `map create: %w`。`sys::map_create_error_text` 前两段与 EINVAL 四条的顺序、条件、措辞逐字相同；
+  `MapType.String()`（Hash/Array/PerCPUArray/LRUHash/LPMTrie/SkStorage/UnspecifiedMap）与 types.go:180-199 mustHaveNoPrealloc/mustHaveZeroMaxEntries 对本仓库用到的类型一致；
+  errno 文本经 internal/sys/syscall.go:200-205 wrappedErrno（524→`operation not supported`），单测覆盖。
+- errno 保留（确认）：MapFd::create 把文本放进 `ErrnoMessage{code}`，`io::Error::new(e.kind(), …)` 保留 kind；`cgroup_attach::errno_of` 已识别 ErrnoMessage，
+  real.rs:64 `explain_bpf_permission_error` → bpf_permission.rs:163/168/229 都经 errno_of，EPERM 解释链不断；`error::errno` 新增 ErrnoMessage / BpfPermissionError 穿透
+  （对应 bpf_permission.go:121-123 Unwrap / errors.Is）。selfbypass 内其他 `raw_os_error()` 调用点（sys.rs:227/242 ENOENT、outbound_port、real.rs:291）不接 MapFd::create 的结果，不受影响（git grep 逐处核）。
+- BTF 重试（确认）：map.go:646-651 条件 `(ENOTSUPP || EINVAL) && attr.BtfFd != 0` → 清 BtfFd/KeyTypeId/ValueTypeId 重试一次；Rust `spec.btf.is_some() && errno ∈ {524, EINVAL}`
+  → 清 attr 48/52/56 重试一次，错误取第二次 errno，等价。
+- BpfPermissionError（确认）：bpf_permission.go:115 常量逐字，:117-119 `strings.ReplaceAll(err, hint, "")` ↔ `replace(CILIUM_MEMLOCK_HINT, "")`。
+- 单测与登记（确认）：8 个非特权 + 1 个特权用例，各注 cilium/sing-ebpf 文件:行号；夹具 = bpf_permission_test.go:16 `ciliumMapCreateEPERM`，require_explained 补 :48-50 断言；
+  MIGRATION.md 两行（bpf_permission 夹具与期望、memory.rs 假内核文本）登记理由与行号正确，无删测。
+- 复跑（确认，@859ae31 含本提交，CARGO_TARGET_DIR=/tmp/ck-target-rb，-j1）：fmt --check 0；selfbypass 102 passed / 9 ignored（非特权与 sudo runner 同）；
+  sudo `--lib -- --ignored` 9 passed（含 privileged_map_create_error_text，本机内核真返回 `creating map: map create: invalid argument (MaxEntries may be incorrectly set to zero)`）。
+- 非阻塞（确认）：① release.yml selfbypass 特权步不带 `--ignored`，新特权用例与既有 8 个一样不在 CI 跑（沿用既有约定）；② 未复现 ErrTokenCapabilities、特性探测分支、
+  storage map `load BTF:` 路径——提交信息已写明，推断生产不可达或另立项。
+结论：**np4 05337eb + 8627f10 通过 @8627f10**。
