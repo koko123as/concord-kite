@@ -21,11 +21,14 @@
 //! | K7 | IsClosed / the janitor's sweeper see the closed runtime; set_network_generation after close is EBADF | tc.go:660-673, 766-770; tc_maintenance.go:126-145 |
 //! | K8 | Close takes the sweep lock first (sweepAccess → access → returns.access): a Close racing a sweep completes and the sweep then reports closed | tc.go:1454-1462 |
 //! | K9 | Close holds the flow store's access (and so the return-route state) before it closes the object: a lookup in flight finishes before the object is closed | tc.go:1459-1462, 1468 |
+//!
+//! W1–W14 (`update_{local,shared}_destination_decisions`, the bypass records, Close clearing them):
+//! docs/next-gaps/07-w3-behaviour-list.md, tests in `backend_destination_tests.rs`.
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use core_ebpf_config::policy::compile_host_addresses;
+use core_ebpf_config::policy::{compile_host_addresses, CidrDecision, DualStackCidrPrefixes};
 
 use crate::assignment_store::{
     AssignMap, AssignmentMaps, ClaimMap, ReturnMap, StoreSweeper, TcAssignmentStore, TcReturnStore,
@@ -36,7 +39,8 @@ use crate::error::join;
 use crate::host_policy::{replace_host_address_policy, HostAddressMaps, MAX_HOST_ADDRESS_POLICY_ENTRIES};
 use crate::listener::{ListenerInputs, ListenerMap, TcListenerState};
 use crate::listener_prod::{socket_protocol, MissingListenerMap};
-use crate::TcError;
+use crate::policy::{BypassTries, DestinationScope};
+use crate::{LpmCheck, TcError};
 use core_ebpf_abi::tc::flag;
 use core_ebpf_selfbypass::selection::{BackendSelection, BackendSelections};
 
@@ -70,6 +74,15 @@ pub trait TcObjects: Send {
         _selections: &[crate::native_load::NativeProgramSelection],
     ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
         Err(TcError::kernel(crate::delivery_backend_prod::NATIVE_NETKIT_UNAVAILABLE))
+    }
+    /// W4/W10/W11: tc.go:1121-1133 `b.runtime.maps[ipv4MapName]` / `[ipv6MapName]` for `which`
+    /// (`tc_local_bypass_ipv4/6` or `tc_shared_bypass_ipv4/6`). A map the object lacks is `None`
+    /// (a nil map upstream); the default lacks both.
+    fn destination_tries(
+        &self,
+        _which: DestinationScope,
+    ) -> Result<crate::destination_backend::DestinationTrieMaps, TcError> {
+        Ok(Default::default())
     }
 }
 
@@ -121,6 +134,10 @@ struct Inner {
     listener_sockets: Option<Box<dyn ListenerMap + Send>>,
     /// `b.selections` (the listener's `tcp_listener` / `udp_listener` rejections)
     selections: BackendSelections,
+    /// W5: what the bypass tries hold by this backend's own writes (`b.bypassIPv4/6`,
+    /// `b.sharedBypassIPv4/6`); empty for a new backend (W13), cleared by Close (W9).
+    local_bypass: DualStackCidrPrefixes,
+    shared_bypass: DualStackCidrPrefixes,
 }
 
 /// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
@@ -183,6 +200,8 @@ impl TcBackend {
                 host_ipv6: Vec::new(),
                 listener_sockets,
                 selections: BackendSelections::new(),
+                local_bypass: DualStackCidrPrefixes::default(),
+                shared_bypass: DualStackCidrPrefixes::default(),
             }),
             store,
         };
@@ -300,6 +319,67 @@ impl TcBackend {
         *host_ipv4 = previous_ipv4;
         *host_ipv6 = previous_ipv6;
         Err(e)
+    }
+
+    /// W1-W8: tc.go:1089-1097 `UpdateLocalDestinationDecisions`.
+    pub fn update_local_destination_decisions(&self, decisions: &[CidrDecision]) -> Result<bool, TcError> {
+        self.update_destination_decisions(DestinationScope::Local, decisions)
+    }
+
+    /// W1-W8: tc.go:1099-1107 `UpdateSharedDestinationDecisions`.
+    pub fn update_shared_destination_decisions(&self, decisions: &[CidrDecision]) -> Result<bool, TcError> {
+        self.update_destination_decisions(DestinationScope::Shared, decisions)
+    }
+
+    /// Either scope, with the process-wide LPM gate.
+    pub fn update_destination_decisions(
+        &self,
+        which: DestinationScope,
+        decisions: &[CidrDecision],
+    ) -> Result<bool, TcError> {
+        self.update_destination_decisions_with(which, decisions, &crate::process_lpm_check)
+    }
+
+    /// tc.go:1109-1197 `updateDestinationCIDRPolicy` over the object's tries and this backend's
+    /// record of the scope; `lpm` is `checkLPMTriePolicyCompatibility`. The order (decisions,
+    /// capacity, LPM gate, usable, maps, control) is [`crate::policy::update_destination_decisions`]'s;
+    /// a missing map only fails once there is something to write (W10).
+    pub fn update_destination_decisions_with(
+        &self,
+        which: DestinationScope,
+        decisions: &[CidrDecision],
+        lpm: LpmCheck<'_>,
+    ) -> Result<bool, TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, objects, local_bypass, shared_bypass, .. } = &mut *g;
+        let found = match objects.as_ref() {
+            Some(o) => o.destination_tries(which),
+            // closed: `require_usable` refuses before any write
+            None => Ok(Default::default()),
+        };
+        let (mut ipv4, mut ipv6) = crate::destination_backend::writable_tries(found);
+        let current = match which {
+            DestinationScope::Local => local_bypass,
+            DestinationScope::Shared => shared_bypass,
+        };
+        crate::policy::update_destination_decisions(
+            control,
+            control_maps.as_mut(),
+            BypassTries { ipv4: ipv4.as_mut(), ipv6: ipv6.as_mut() },
+            current,
+            decisions,
+            which,
+            lpm,
+        )
+    }
+
+    /// W5: this backend's record of a scope's bypass tries (diagnostics, tests).
+    pub fn destination_record(&self, which: DestinationScope) -> DualStackCidrPrefixes {
+        let g = self.lock();
+        match which {
+            DestinationScope::Local => g.local_bypass.clone(),
+            DestinationScope::Shared => g.shared_bypass.clone(),
+        }
     }
 
     /// LP1-LP2: tc.go:795-836 `RegisterTCPListener`.
@@ -457,7 +537,9 @@ impl TcBackend {
         let Some(mut objects) = g.objects.take() else {
             return Ok(());
         };
-        let Inner { control, control_maps, self_map_external, self_storage_external, .. } = &mut *g;
+        let Inner {
+            control, control_maps, self_map_external, self_storage_external, local_bypass, shared_bypass, ..
+        } = &mut *g;
         // 1466-1467: switch the data path off; the write's error is ignored
         let _ = control.update(control_maps.as_mut(), |c| c.enabled = 0);
         let close_err = objects.close(*self_map_external, *self_storage_external).err();
@@ -466,6 +548,9 @@ impl TcBackend {
         self.store.close_locked(flows, &mut sweep);
         // 1474: only the self-map flag is cleared (selfStorageExternal stays as it was)
         *self_map_external = false;
+        // W9: 1475-1478
+        *local_bypass = DualStackCidrPrefixes::default();
+        *shared_bypass = DualStackCidrPrefixes::default();
         close_err.map_or(Ok(()), Err)
     }
 }
@@ -494,3 +579,7 @@ fn joined(e: TcError, close: Result<(), TcError>) -> TcError {
 #[cfg(test)]
 #[path = "backend_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "backend_destination_tests.rs"]
+mod destination_tests;

@@ -31,6 +31,7 @@ use core_ebpf_selfbypass::process_tracker::{
     Decision as TrackerDecision, ProcessTracker, ProcessTrackerConfig, UidDecision as TrackerUidDecision,
 };
 use core_ebpf_tc::bypass_host::{NotifySlot, RuleSetHost};
+use core_ebpf_tc::destination_backend::rule_set_backend_provider;
 use core_ebpf_tc::rtnl_monitor::DefaultInterfaceMonitor;
 
 use crate::android::{android_users, PackagesList};
@@ -323,12 +324,21 @@ impl EbpfExecutor<'_> {
             ..Default::default()
         };
         let deps = self.deps.clone();
-        let host = RuleSetHost::new(
+        let mut host = RuleSetHost::new(
             Box::new(move |tag: &str| engine_ip_set(&deps, tag)),
             Arc::new(|line: String| tracing::warn!("{line}")),
             self.state.policy_warnings.clone(),
             self.state.notify.clone(),
         );
+        // inbound_policy.go:49-69 `policyBackends`: the current TC backend (CurrentTcBackend's lock
+        // only, review §113) first, for a scope whose data plane is socket_assign; cgroup /
+        // packet_rewrite follow once B1c / B1d wire them.
+        host.backends = Some(rule_set_backend_provider(
+            self.state.tc_backend.clone(),
+            self.spec.data_planes.local == core_ebpf_config::config::DataPlaneKind::SocketAssign,
+            self.spec.data_planes.shared == core_ebpf_config::config::DataPlaneKind::SocketAssign,
+            Box::new(|_| Vec::new()),
+        ));
         let bypass = BypassRuleSets::new(BypassRuleSetScopes::new(local, shared), host);
         let (local_sets, shared_sets) =
             (self.spec.local_bypass_rule_set.clone(), self.spec.shared_bypass_rule_set.clone());

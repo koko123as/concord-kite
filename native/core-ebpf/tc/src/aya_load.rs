@@ -235,6 +235,16 @@ fn map_data(m: &Map) -> &MapData {
     }
 }
 
+/// A policy map's kernel `max_entries` (`MaxEntries()`).
+fn policy_map_max_entries(fd: &MapFd) -> Result<u32, TcError> {
+    // SAFETY: `fd` is open for the duration of the borrow.
+    let owned = dup(unsafe { BorrowedFd::borrow_raw(fd.raw()) }, "policy")?;
+    let info = MapData::from_fd(owned)
+        .and_then(|d| d.info())
+        .map_err(|e| TcError::kernel(format!("inspect eBPF policy map: {e}")))?;
+    Ok(info.max_entries())
+}
+
 pub(crate) fn dup(fd: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, TcError> {
     fd.try_clone_to_owned().map_err(|e| TcError::kernel(format!("duplicate eBPF map {name}: {e}")))
 }
@@ -316,17 +326,23 @@ impl AyaTcMaps {
     /// B2b: the `policyMapTargets` of tc.go:460-479 by fd, for `populateCompiledPolicyMaps`; a
     /// CIDR map's capacity is its kernel `max_entries` (`MaxEntries()`).
     pub fn policy_maps(&self) -> Result<crate::populate_sys::FdPolicyMaps, TcError> {
-        crate::populate_sys::FdPolicyMaps::from_maps(
-            |n| self.map_fd(n),
-            |fd| {
-                // SAFETY: `fd` is open for the duration of the borrow.
-                let owned = dup(unsafe { BorrowedFd::borrow_raw(fd.raw()) }, "policy")?;
-                let info = MapData::from_fd(owned)
-                    .and_then(|d| d.info())
-                    .map_err(|e| TcError::kernel(format!("inspect eBPF policy map: {e}")))?;
-                Ok(info.max_entries())
-            },
-        )
+        crate::populate_sys::FdPolicyMaps::from_maps(|n| self.map_fd(n), policy_map_max_entries)
+    }
+
+    /// W11: tc.go:1121-1133, the scope's bypass tries by C name (`tc_local_bypass_ipv4/6`,
+    /// `tc_shared_bypass_ipv4/6`) as [`crate::populate_sys::FdPrefixSet`]s over new descriptors,
+    /// capacity the kernel `max_entries`; a map the attempt lacks is `None` (W10).
+    pub fn destination_tries(
+        &self,
+        which: crate::policy::DestinationScope,
+    ) -> Result<crate::destination_backend::DestinationTrieMaps, TcError> {
+        let trie = |name: &str| -> Result<Option<Box<dyn core_ebpf_config::ruleset::PrefixSetMap + Send>>, TcError> {
+            let Some(fd) = self.map_fd(name).transpose()? else { return Ok(None) };
+            let max_entries = policy_map_max_entries(&fd)?;
+            Ok(Some(Box::new(crate::populate_sys::FdPrefixSet { fd, max_entries })))
+        };
+        let (n4, n6) = which.map_names();
+        Ok(crate::destination_backend::DestinationTrieMaps { ipv4: trie(n4)?, ipv6: trie(n6)? })
     }
 
     /// A loaded program by kernel name (the attach step's); a program replaced by a later load
@@ -431,6 +447,13 @@ impl TcObjects for AyaTcObjects {
     ) -> Result<Vec<crate::delivery_hooks::Owned>, TcError> {
         let maps = self.0.as_ref().ok_or_else(TcError::closed)?;
         crate::aya_later::load_native_programs(maps, storage, selections)
+    }
+    /// W11: tc.go:1121-1133.
+    fn destination_tries(
+        &self,
+        which: crate::policy::DestinationScope,
+    ) -> Result<crate::destination_backend::DestinationTrieMaps, TcError> {
+        self.0.as_ref().ok_or_else(TcError::closed)?.destination_tries(which)
     }
 }
 
