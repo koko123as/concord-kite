@@ -265,14 +265,36 @@ fn add_pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> Option<Pai
     Some(pair(k, kind, tag))
 }
 
+/// A netlink error of the qdisc / classifier steps (its text only): the kernel answers an unknown
+/// qdisc or classifier kind with ENOENT, so only in these two steps does ENOENT mean "not
+/// supported" (review §90 ②, §91).
+fn kind_unsupported(e: TcError) -> (Option<i32>, String) {
+    let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::EOPNOTSUPP);
+    (errno, e.message)
+}
+
 fn clsact(k: &mut ProdDeliveryKernel, index: i32) -> bool {
-    // ensureTCClsact's netlink error keeps only the text; an unknown qdisc kind is ENOENT
-    let r = k.ensure_clsact(index).map_err(|e| {
-        // only here does ENOENT mean "not supported" (review §90 ②)
-        let errno = (e.message == go_errno_text(libc::ENOENT as i64)).then_some(libc::EOPNOTSUPP);
-        (errno, e.message)
-    });
-    kernel_has("clsact", r)
+    kernel_has("clsact", k.ensure_clsact(index).map_err(kind_unsupported))
+}
+
+/// The cls_bpf step: a kernel with sch_ingress (clsact) but without cls_bpf refuses the `bpf`
+/// classifier with ENOENT; it is skipped like a missing clsact instead of failing (review §91).
+/// A throwaway filter on the host end, removed again.
+fn cls_bpf(k: &mut ProdDeliveryKernel, index: i32) -> bool {
+    let program = load_test_program(BPF_PROG_TYPE_SCHED_CLS, 0, 0);
+    let r = k.attach_filter(index, program.as_raw_fd(), "sb_cls_probe", 0x7ffe, 0x7ffe).map(|mut f| f.close().unwrap());
+    kernel_has("cls_bpf", r.map_err(kind_unsupported))
+}
+
+/// review §91: the classifier step's ENOENT skips like the qdisc step's; other errors still fail
+#[test]
+fn cls_bpf_enoent_is_unsupported() {
+    let enoent = TcError::kernel(go_errno_text(libc::ENOENT as i64));
+    assert_eq!(kind_unsupported(enoent.clone()), (Some(libc::EOPNOTSUPP), enoent.message.clone()));
+    assert!(!kernel_has_with("cls_bpf", Err(kind_unsupported(enoent)), false));
+    let eperm = TcError::kernel(go_errno_text(libc::EPERM as i64));
+    assert_eq!(kind_unsupported(eperm.clone()).0, None);
+    assert!(std::panic::catch_unwind(|| kernel_has_with("cls_bpf", Err(kind_unsupported(eperm)), false)).is_err());
 }
 
 fn pair(k: &mut ProdDeliveryKernel, kind: PairKind, tag: &str) -> PairView {
@@ -380,7 +402,7 @@ fn hp5_hp6_filters_in_and_out_of_the_namespace() {
         let n = std::sync::Arc::new(TcNamespace::new().unwrap());
         let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "b001");
-        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
+        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) || !cls_bpf(&mut k, p.redirect.as_ref().unwrap().index) {
             return;
         }
         let (host, peer) = (p.redirect.as_ref().unwrap().index, p.delivery.as_ref().unwrap().index);
@@ -424,7 +446,7 @@ fn hp7_probe_peer_on_veth() {
         let n = std::sync::Arc::new(TcNamespace::new().unwrap());
         let mut k = ProdDeliveryKernel::new(Some(n.clone()));
         let p = pair(&mut k, PairKind::Veth, "c001");
-        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) {
+        if !clsact(&mut k, p.redirect.as_ref().unwrap().index) || !cls_bpf(&mut k, p.redirect.as_ref().unwrap().index) {
             return;
         }
         let host = p.redirect.as_ref().unwrap().index;
