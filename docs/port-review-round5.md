@@ -1353,6 +1353,54 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - §84 文本偏差 ①②（helper 探测外层 FeatureTest 包装）仍未修，非阻塞，留 netproxy。
 结论：**批 16 合入核对通过**。
 
+## 86. R85 B0：wip/feat/b1b-ext-7@4f23645（e288e26 merge integrate/ebpf + 4f23645 d24 期望改 Go 文本）— 通过
+
+- e288e26（确认）：父提交 a7353bc（§83 已审 ext-7 头）+ 1a49589（integrate/ebpf 当前头，批 16），作者 fk-box bot；树 67fe285 等于
+  `git merge-tree --write-tree a7353bc 1a49589` 自动合并结果（与 §85 预审树相同），无手工改动、无冲突解决。
+- 9 处 errno 期望（确认）：a7353bc 的 delivery_tests.rs 457/563/668/705/893/1002/1200/1206/1303。合并后前 8 处取 integrate 侧
+  （910f140 已改）Go 文本；4f23645 只改 1303（d24）一行为
+  `(create isolated TC netkit pair: operation not supported | create isolated TC veth pair: operation not supported)`，外层 `( … | … )`
+  结构与 465a2ed 相同，只换 errno 文本。errno 95 的 Go 文本 = `operation not supported`（Go syscall zerrors_linux_arm64.go 95 项；
+  1/2/5/16 项亦与其余 8 处一致，确认）。
+- 遗漏检查（确认）：4f23645 全树 `git grep "os error" -- '*.rs'` 只剩 aya_load_tests.rs:196 的反向断言（`!contains("os error")`），
+  无其余 Rust errno 期望。另搜 C 库大写文本：delivery_prod_tests.rs:90 `contains("Invalid argument")`（setns/unshare/open 的 Rust io 文本，
+  即 §85 前给 B0 的非阻塞建议，属 b1b B-NB，不在 9 处之内，不阻塞）。
+- MIGRATION.md（确认）：原 B6 行加 d24（注明 ext-7 465a2ed、合入 integrate 前改），用例数与意图不变，未新增行。
+- 1a49589..4f23645 只动 tc/src（delivery*、lib.rs）与 MIGRATION.md，零 Go；fmt --check 通过（本审 detached 4f23645+18d0eb4 合并树上跑，确认）。
+- B0 合并提交信息（判断）：e288e26 为 git 默认 `Merge remote-tracking branch 'origin/integrate/ebpf' into wip/feat/b1b-ext-7`，不符合
+  Conventional Commits。**可接受，不要求改写**：①已 push，禁 force push，无合规改法；②仓库无 commitlint 类检查（.github 下无
+  commitlint/conventional，确认），CI 不受影响；③历史已有同类先例 cf4b64a `Merge remote-tracking branch 'origin/feat/ext-runtime' …`
+  已在 integrate/ebpf 中（确认）；④合入 integrate 时由 integ 写 `merge: …` 提交，PR 层面信息合规。今后分支内同步 integrate 请用
+  `git merge --no-ff -m "chore: merge integrate/ebpf (<sha>) into <branch>"`（先例 1b35cc0、d5a9aaa）。
+- 测试：b1b 报 core-ebpf-tc 非特权 409/0、sudo 409/0、sudo --ignored --lib 9/0（b1b 报告，本审未全量复跑）。
+结论：**R85 通过 @4f23645**，可按 I2 合入 integrate/ebpf（之后叠 test/goref-delivery@538cca0 / R87 两支）。
+
+## 87. R87 差分测试入仓：test/goref-hostclean@53c52f1、test/goref-dk@18d0eb4（V2-c / V2-DK，叠在 ext-7@a7353bc）— 通过（附 1 项非阻塞）
+
+- 结构（确认）：53c52f1 父 a7353bc，18d0eb4 父 53c52f1，作者 fk-box bot，Conventional（test(core-ebpf-tc): …）。a7353bc..18d0eb4 只新增
+  tc/tests/goref_hostclean.rs（+304）、tc/tests/goref_dk.rs（+587），不动生产代码、Cargo 清单与锁文件。
+- 零 Go（确认）：`git ls-tree -r 18d0eb4 | grep -E '\.go$|go\.(mod|sum)$'` 为空；Go 驱动（goref-delivery.test，CKDIFF=delivery，
+  命令 hostclean/cleanhost/dump/udev/…）在仓库外构建。
+- 跳过语义（确认）：三个用例开头先查 `CK_GOREF_BIN`，未设即 return（`CK_GOREF_REQUIRED=1` 时改为断言失败）；需 root 的
+  hostclean_matches_go、delivery_netlink_matches_go 另要 `KITE_EBPF_PRIV=1`。实跑：无 CK_GOREF_BIN 时 goref_dk 2 passed、goref_hostclean
+  1 passed（均 0.00s，即跳过）；`CK_GOREF_REQUIRED=1` 时 hostclean 在 goref_hostclean.rs:252 失败。CI release.yml 不设 CK_GOREF_BIN，
+  故 CI 中恒跳过。
+- 无本机路径（确认）：两文件只经 env `CK_GOREF_BIN` 拼驱动路径，无 /tmp、/workspace、/home 等字面路径。hostclean 在 test 线程
+  `unshare(CLONE_NEWNET)` 后起驱动与 `ip`，只动新 netns，不碰宿主网络。
+- 合并（确认）：`git merge-tree --write-tree 4f23645 18d0eb4` 无冲突（树 543a90a）；再叠 test/goref-delivery@538cca0（4f23645+538cca0
+  树 4bb080b，再 +18d0eb4 树 a289659）亦无冲突。
+- 编译（确认）：detached 4f23645+18d0eb4 合并树上 `cargo +stable fmt --all --check` 通过；`cargo test -j1 --locked -p core-ebpf-tc
+  --test goref_dk --test goref_hostclean --no-run` 成功、0 warning（CARGO_TARGET_DIR 独立，debug=0；lib 源码与 4f23645 相同，
+  ext-7 B0 后 API 仍兼容）。未跑 `--tests` 全量（本机磁盘/内存吃紧，第一次 lib test 构建被 SIGKILL，推断为 OOM）。
+- 结果数据（verify 报告，本审未复跑特权部分）：D20/D21 3 轮×64 例 0 差异，负对照 2 项 FAILED；DK6–DK12 3 轮×64 例 0 差异，
+  负对照 3 项 FAILED。本审用仓库外 goref-delivery.test 跑 udev_message_matches_go（非特权）1 次：passed（确认）。
+- **非阻塞问题（确认）**：goref_dk.rs 头注释自述 DK13 开放差异（INTERFACE 非合法 UTF-8 时 Go 原样字节、Rust
+  delivery_prod.rs from_utf8_lossy），而 udev_message_matches_go 用 proptest 随机种子，有驱动时是否命中该类消息不确定
+  ——即有驱动时此用例**间歇失败**（本审 1 次未命中）。CI 无驱动不受影响。建议：B-U8 修 tc_udev_added_interface 保留原始字节后，
+  该用例应稳定 0 差异；在 B-U8 合入前跑差分请固定 `PROPTEST_RNG_SEED` 或接受此已知失败。
+- DK14–DK17 未覆盖（与 verify 自述一致，留 V2-DK2）。
+结论：**R87 通过 @53c52f1、@18d0eb4**；合入顺序：ext-7@4f23645 → test/goref-delivery@538cca0 → test/goref-dk@18d0eb4（含 53c52f1）。
+
 ## 88. R-NP4 fix/netproxy-r12-np4 05337eb + 8627f10（selfbypass 建图错误文本）— 通过 @8627f10（review-b）
 
 - 文本逐字（确认）：cilium 862b60f map.go:383 `creating map: %w`；:665-733 handleMapCreateError 在 Linux 上分支顺序为 ErrTokenCapabilities → EPERM
