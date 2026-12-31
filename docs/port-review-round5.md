@@ -1139,3 +1139,40 @@ sagernet/netlink b006b90 nl/nl_linux.go:568（`syscall.Errno(-errno)`）。
 - 未覆盖（推断，交 N-E1..E3）：maps/src/sys.rs:32-36 `Errno` Display、aya_load::kernel_error、probe/src/bpf.rs errno_text（524）；
   另 delivery_kernel.rs 的 io_err（§74）。
 结论：**742ab3d 通过**（表与调用面一致、测试未删未跳过）。**可合，条件：与 N-B6b 期望改写同批**（否则 tc lib 7 个失败）。
+
+## 74. B4 ext-7 第 4 部分：B2 起步增量 a16c32b..16314bc（5 提交，OwnedDelivery / D24 / delivery_kernel.rs DK1–DK5）— 通过；B7③ 不在本增量，留 B2-K/B2-H
+
+对照 sing-ebpf 57b271b runtime/tc_delivery.go（del）、tc_isolated_delivery.go（iso）、tc_health.go、tc_reconcile.go、tc_delivery_host.go（host）、
+tc_dataplane.go、tc_netlink.go；sagernet/netlink b006b90 link_linux.go（nl）、nl/route_linux.go、route_linux.go。读代码逐行对照（确认）。
+- a16c32b D23 `OwnedDelivery`（确认）：Closable = `Close`/`IsClosed`（del:110-119，Close 即 closeIsolated iso:510）；DeliveryOps 的 reply_mtu 读写、
+  `configure_isolated_peer` = `configureIsolatedPeer(true)`（tc_reconcile.go:35-47 已在 ns 内调用，故 kernel 句柄按当前 ns 动作）、`repair` = repairIsolated
+  （iso:424）；DeliveryHealth 的 private_generation（tc_health.go:52 `privateLookup != nil &&` 由 hooks 返回 Option 表达）、reply_mtu、
+  `healthy` = `healthy(priority)` → healthyIsolated（tc_health.go:122-127、iso:382）。单测 d23 覆盖 MTU 改写后不健康、ns 内 route_replace 带新 MTU、代数不同要求替换、close。
+- 465a2ed D24（确认）：`create_isolated_tc_delivery_link` = iso:56-58 `selectTCDeliveryLink(createIsolatedTCDeliveryCandidate)`；候选配置
+  （enableIPv6、当前 replyMTU）在取句柄前读出，与 Go 每个候选读 `d.*` 同（reconcile 已先改 replyMTU，tc_reconcile.go:38-41）；每个候选新 hooks；
+  返回 `(Option<link>, Err)` 保留带错误的遗留链路（同 §71 D8）。`IsolatedDeliveryFactory` 供 tc_reconcile.go:578、StartSteps 供 tc_dataplane.go:260。
+  「取句柄失败什么都不建」为 Rust 独有（Go 无句柄），可接受。d24 单测：成功时 netkit/setup/verified、MTU 1400；两种都在 add 失败时两错误 join。
+- c860fa2/1b160c2/16314bc delivery_kernel.rs（确认，与 Go 一致部分）：
+  DK1 LinkDeserialize 字段：index、flags→IFF_UP/IFF_RUNNING、IFLA_INFO_KIND 去末尾 NUL（无 LINKINFO 为 `device`）、IFLA_ADDRESS 全零不记、IFLA_MTU 取 u32，
+  名字取最后一个 IFLA_IFNAME（nl:1760-1803、1945-1958、2031-2033）。
+  DK2：get 出错 EINVAL → 置 lookupByDump 并 dump（nl:1672-1677），此后直接 dump；ENODEV/ENOENT/无应答 = not found（execGetLink + tcLinkNotFound
+  tc_netlink.go:301-307）；多于一条 `More than one link found`；dump 取第一条同名（nl:1621-1632）。
+  DK4：`tcVethSequence.Add(1)` = fetch_add+1 回绕、进程级（tc_dataplane.go:31）；pid；6 字节随机。
+  DK5：dormant = RTM_SETLINK|ACK、ifinfomsg(index)、IFLA_LINKMODE=1 再 IFLA_OPERSTATE=5（host:48-59，顺序一致）；up = RTM_NEWLINK|ACK、flags=change=IFF_UP
+  （nl:378-391）；del = RTM_DELLINK|ACK（nl:1606-1619）；经 `default_iface::execute` resType=0。
+- **偏差（确认，非阻塞，交 b1b）**：
+  ① DK2 请求字节：Go LinkByName 为 `RTM_GETLINK, NLM_F_ACK` 且在 IFLA_IFNAME 前加 `IFLA_EXT_MASK = RTEXT_FILTER_VF`（nl:1659-1669）；LinkList 的 dump
+  也带 IFLA_EXT_MASK（nl:2099-2104）。Rust 两处都只有 NLM_F_REQUEST(|DUMP) 且无 EXT_MASK。解析出的字段不受影响（VF 信息不读），但与「请求字节同 Go」的
+  标准不符，建议补齐并加字节断言（或在文首登记偏差）。② dump 返回 ENODEV/ENOENT 时 Rust 报错，Go 调用者经 tcLinkNotFound 视为 not found；dump 中某条
+  LinkDeserialize 失败 Go 整体报错（nl:2112-2116），Rust `find_map` 跳过；get 应答解析失败 Go 报错、Rust 为 not found。均为异常内核路径（推断影响小）。
+  ③ DK3/DK4 `io_err` 用 Rust `io::Error` 文本（`No such file or directory (os error 2)`）；Go `os.ReadFile/WriteFile` 为 `*PathError`：
+  `open <path>: no such file or directory`（configureIsolatedPeer 原样返回，iso:252-268），属 B6 范畴，建议用 go_errno_text 拼 `<op> <path>: <text>`。
+  getrandom：Go 1.26 起 `crypto/rand.Read` 不返回错误（失败即终止），Rust 返回错误——不可观测（推断）。
+- **B7③ 核对（确认：本增量未实现，不能放行也无阻塞）**：路由 RTPROT_STATIC / RT_SCOPE_UNIVERSE / RTNH_F_ONLINK（iso:326-328，netlink 默认
+  Protocol 为 RTPROT_BOOT nl/route_linux.go:13-21，故须显式编码 4/0/ONLINK）、v4 网关 `To4()` 非 v4-mapped（iso:277）、地址/邻居/路由 replace、
+  关闭后 fd（HookResource 关闭后 fd<0，§72 K7）、`HookKernel::probe_peer`（pp:38-60 之外的探测本体）——全部属 B2-K ProdDeliveryKernel 与 B2-H，
+  16314bc 树中 `DeliveryKernel` 尚无生产 impl（delivery_kernel.rs 只有自由函数）。B2-K/B2-H 送审时逐条核，并要求 route_replace 的 rtmsg 字节断言。
+- 测试：DK1–DK5 各一单测并注 Go 行号（确认）；无删改既有测试（确认，增量只增）。DK2/DK5 未做 Go 差分（推断，V2-a 负责）。
+- 复跑（确认，review 本地 detached @16314bc，ckbuild 2）：fmt --all --check 0；core-ebpf-tc lib 396 passed / 6 ignored。
+结论：**a16c32b..16314bc 通过，可放行到 wip/feat/b1b-ext-7@16314bc**；偏差 ①–③ 非阻塞交 b1b；B7③ 留 B2-K/B2-H 送审。
+注意：16314bc 的 delivery_tests 期望仍是 Rust errno 文本（9 处），与 742ab3d 同批合入时须同时改写（§73）。
