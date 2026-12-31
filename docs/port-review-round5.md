@@ -3781,3 +3781,46 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - CI：编码1 run 53043061742（@248f8f3）GREEN；批 44 预跑 run 53046063632（wip/ci/m-r25-1 @b5c67ce，jobs=all）七作业全绿 VERDICT: GREEN（确认）。批 44 = 486af98 → d028f8d（ci(release): core-ebpf workspace 测试加 `--locked`，非特权/特权两步，预跑中两步均绿）→ b5c67ce（merge 248f8f3）。编码1 之后推的 f6d745d（仅文档）/138df56 合入时尚未绿，未纳入，留批 45（确认）。
 - 486af98 PR run 53043699824 七绿（确认）；批 42 PR run 53042289559 取消系 `concurrency: release-${{ github.ref }}` 同 PR 被顶掉（确认 release.yml:32-34）。
 - **批 44 已推入**：integrate/ebpf 486af98 → b5c67ce（快进，只推一次）（确认）。下一节 §194。
+
+## §194 第二十五轮：批 45 审查（编码2 486af98..2102983：LN1–LN4 本地 UDP NAT 收敛、G2/G4/G5 单测、SD9 destroy reader 复查）（机动-r25，非作者线，约 06:40 CST）
+审查人为机动线，非编码2（作者线）（确认）。上游参照：reF1nd/sing-box 8fcc403（protocol/ebpf）与 reF1nd/sing-ebpf c897f17c110c（internal/core/socket_destroy.go），仓库外只读（确认）。
+
+### 范围与结构
+- 3 个提交（在 integrate/ebpf 486af98 之上）：ffa85b1 LN1–LN4（新模块 ext/src/local_udp_nat.rs，tc_udp.rs TcUdpPath 与 TcUdpResets/TcUdpStats 去重，cgroup_udp_packet.rs CgroupUdpPath，executor 两条路径从 `StartState::local_udp` 取 NAT/表）、3113b1f G2/G4/G5 无内核单测、2102983 SD9 `recheck_backend_closed`；8 文件 +586/−38（确认 git diff --stat）。
+- 新增 #[test] 10 个（local_udp_nat ln1/ln2/ln3_ln4；tc_udp ln1_shared_nat_counted_once、ln3_tc_udp_path_prepares_on_the_shared_table；cgroup_dataplane_tests ln3_cgroup_udp_path_on_the_inbound_nat、g2/g4/g5；socket_destroy_tests sd9），删除 0 个（确认）。Cargo.toml/Cargo.lock、release.yml、MIGRATION.md 未改（确认）。
+- 行为清单：LN1–LN4 在 ffa85b1 提交说明与 local_udp_nat.rs 模块头；G2/G4/G5 在 3113b1f 提交说明（编号沿用 cgroup_udp_packet.rs 模块头 G1–G6）；SD9 在 2102983 提交说明与 socket_destroy.rs 表格（确认）。
+
+### 上游事实核对（确认，8fcc403 逐处读）
+- inbound.go:81 一个 `udpClientTable`；:422-424 `enableUDP && (localEnabled() || sharedSocketAssignEnabled())` 时 `newIdleUDPNATService(inbound, preparePacketConnection, udpTimeout)`，在 `NewInbound` 里建，一个 inbound 一份，lifecycle_start.go:46-47 `start()`，lifecycle_close.go:131 `Close()`。
+- tc_connection.go:170-192 `prepareTCPacketConnection`：同一张表 claimNATState；`key.Scope == LocalCgroup` → cgroupPacketWriter，否则 tcPacketWriter；close 时 deleteWithCleanup 后释放 tcReturns、cgroup 重定向、TC assignment（后者只对 LocalTC/SharedTC，:194-195）。
+- lifecycle_start.go:480 release reader 只 `i.udpNat.ReleaseSocket` 一次；interface_events.go:57 `Purge` 一次；diagnostics_snapshot.go:325 SessionCount = 一张表的 count，:328 只加一次 `i.udpNat.diagnostics()`；shared packet_rewrite 的 NAT 另建（shared_rewrite.go:64）并在 :330-332 另加。
+- sing-ebpf c897f17 socket_destroy.go:44-56：`OpenUDPDestroyReader` 持 `b.access.RLock()` 跨 `newUDPDestroyReader`（含 2 s 探测），close 无法落在中间（与当前 sing-ebpf HEAD fd2e10a 无差异）。
+
+### 重点逐条
+1. **何时复用已有 NAT（LN1/LN2，作者自定）**：`LocalUdpNat::acquire` 在 `Weak` 能升级且 `!is_closed()` 时复用，否则新建 NAT + 新表并清空两条路由。上游 NAT 生命周期 = inbound 生命周期（New 建、Close 关）；本仓库 `StartState` 也是每个监听器对象一份（listener.rs:69 `StartState::default()`），一次启动内 TC 与 cgroup 两次 acquire 拿到同一个（第一条路径的读循环/`CgroupUdpStart` 持强引用），与上游「一个 inbound 一份」一致（确认读 executor.rs:596-622、:738-763）。已释放不复用：若某路径没有 UDP 监听器、读循环未起，NAT 在该函数结束即被 drop，下一条路径会新建并清路由——此时先登记的 resets/stats 槽只剩死 Weak，读为空，无害（推断）。已关闭不复用：本仓库生产路径目前没有显式关闭本地 NAT（close_resources 的 `owned.udp_nat` 是 StartOnce 占位，非此 NAT；上游 lifecycle_close.go:131 `i.udpNat.Close()` 无对应），所以 `is_closed` 分支只在测试（ln2）里走到；关闭靠读循环结束、Arc 归零。此缺口**先于本批存在**（批前 TC NAT 同样只靠 drop），本批未变坏；**可接受，登记为待办 T1**（确认 grep；影响为推断：监听器关闭后会话最多存活到空闲超时，持有的 writer 发不出去）。
+2. **按同一对象去重的写法**：`TcUdpResets::nats()` 用 `Arc::ptr_eq` 把 TC 槽与 cgroup 槽的同一 NAT 合并为一个，release/purge 各调一次；`TcUdpStats::read` 对表与 NAT 分别按指针去重（表相同不重复加 count，NAT 相同不重复 `add`），两者独立判断，TC 槽 NAT 已死而 cgroup 槽活时仍按 cgroup 计一次。与上游 :325/:328/:480/interface_events.go:57「各一次」等价；单测 ln1_shared_nat_counted_once 断言 release 事件 1、session_count 1、queue_byte_capacity 为单份（确认）。写法正确；c2.md 提的「cgroup 槽可收成单槽」是可选简化，不阻塞（推断）。
+3. **保留 n12_n13 的理由**：通用相加逻辑仍在（两个不同注册仍相加），只是生产路径不再走到；保留其用例守住「不同 NAT 仍相加」这一分支，并与新增 ln1 的「同一 NAT 只算一次」互补；tc_udp.rs N12–N13 文档已改写说明。**可接受**（确认）。删掉这一分支会让 `CgroupUdpDeps::nat`（cgroup_udp_packet.rs 文档注明仅供单独构建的测试用）的测试失去覆盖，故保留合理（推断）。
+4. **探测失败换成 closed 的取舍（SD9）**：探测期间放锁是先前决定（不让后端其他用户等最长 2 s）；SD9 在探测后再看 `network.runtime.is_none()`，已关闭则关掉已验证的 reader 并回 `errBackendClosed`，探测失败也换成 closed。Go 的读锁只允许两种顺序：close 在 open 之前（回 closed）或之后（open 的结果原样返回，reader 由调用方随后关）；后端已关闭时「open 在前」的那种顺序下探测错误会原样上抛，release reader（lifecycle_start.go:474-477）对非 ErrClosed/EOPNOTSUPP 告警并 `signalCgroupRecoveryReaderError`——对一个已关闭的后端触发恢复没有意义，选「close 在前」把它变成安静停止。**可接受**（确认语义；对调用方的效果为推断）。仍在探测与复查之间存在窄窗（复查通过后立刻 close），此时交出的 reader 与 Go 的「open 在前」顺序一致，由调度器停止时关闭（推断）。
+5. **LN4 无路由会话直接 close**：上游 NewPacketConnectionEx 总是路由；本仓库在 prepare 已要求有路径的前提下，只有 prepare 与 new_session 之间路由被清（新一轮 acquire）才会走到，关闭会话合理（推断）。
+6. **行为清单与单测上游行号**：LN1 inbound.go:81、:422-424、udp_nat.go:75（32<<20）、:101（1024）；LN3 inbound_connection.go:194-202、tc_connection.go:177-181；LN4 inbound_connection.go:176-192；G2 inbound_connection.go:131-138；G4 tc_connection.go:176-189、cgroup_packet_writer.go:26-32/:50-57、:355-360；G5 inbound_connection.go:176-192；SD9 socket_destroy.go:44-56/:48-49——逐一在 8fcc403 / c897f17 打开核对，行号均对（确认）。每个新函数（acquire/set_tc/set_cgroup/Routes::{path,prepare,new_session,clear}、TcUdpPath、CgroupUdpPath、TcUdpResets::nats、recheck_backend_closed）至少一条单测覆盖（确认）。
+
+### 与上游差异（本批引入或触及）
+1. NAT 以 Weak 保存、按需新建（上游在 NewInbound 建、Close 关）：同一启动内等价；**可接受**（确认，见重点 1）。
+2. 本地 NAT 无显式 Close（lifecycle_close.go:131），先于本批存在：**可接受，待办 T1**（确认）。
+3. reply socket 池仍是 TC 启动各一份（上游 inbound.go:82 `udpReplySockets` 一个 inbound 一份）；cgroup 回复走 cgroup 监听器不用池，本批不涉及；**可接受**（确认）。
+4. SD9 探测期间不持后端锁（Go 持读锁），复查后按「close 在前」处理：**可接受**（确认，见重点 4）。
+5. LN4 无路由时关闭会话：**可接受**（推断，见重点 5）。
+- 未发现正确性或死锁问题：`acquire` 只持 `current` 锁，回调（prepare/new_session）只取 routes 的短锁并在锁外调用路径；路由不持 NAT，无引用环（确认逐段读）。
+
+### 另查：ext 的格式检查（确认）
+- native/core-ebpf/Cargo.toml:33 `exclude = ["ebpf", "ebpf-progs", "ext"]`；release.yml core-ebpf 作业 Format 步（:216-219）只跑 `cargo +stable fmt --all --check`（workspace 成员）和 `rustfmt … ebpf/src/main.rs`；core-ebpf-ext 作业（:326-367）只有 test，无 fmt。故 ext 的格式**CI 不检查**，编码2 的说法属实。
+- 一行修复且安全：在 Format 步加 `rustfmt +stable --edition 2021 --check ext/src/lib.rs`（rustfmt 沿 mod/#[path] 进子模块，按 native/core-ebpf/rustfmt.toml 读配置；ext/Cargo.toml edition 2021）。本地验证：2102983 上 rc=0；人为在 local_udp_nat.rs 与 #[path] 引入的 cgroup_dataplane_tests.rs 各放一处错格式，两处都报 Diff、rc=1（确认）。本批以单独提交 ci(release) 加入（与 §193 的 d028f8d 同法），由预跑 jobs=all 的 core-ebpf 作业验证。
+
+### 须修项 / 待办（不阻塞本批）
+- T1（待办，交主代理排队）：本地 UDP NAT 在 close_resources 中按 lifecycle_close.go:131 显式 `close()`（可经 `LocalUdpNat` 取当前 NAT），并补单测；同时决定关闭后 `LocalUdpNat` 是否清 current。
+- T2（可选，编码2）：TcUdpResets/TcUdpStats 的 cgroup 槽在生产已与 TC 槽同一 NAT，可收成单槽；须写决定。
+- 文档小修（编码2，可选）：G2 单测注释写 :131-135，与提交说明 :131-138 统一。
+
+### 结论
+- **批 45 审查：过**（LN1–LN4、G2/G4/G5、SD9 行为清单齐、上游行号均对；差异 5 条均可接受；无正确性/死锁问题）。合入前提：编码2 快通道 run 53045868185（@ffa85b1）、53046155123（@3113b1f）、53046315012（@2102983，core-ebpf/ext/privileged-tc 三绿）VERDICT GREEN（确认 ck-cgi14），批 45 预跑 jobs=all 全部非跳过作业绿。
+- 编码1 的 138df56 及须修项提交不在本批，留批 46（确认）。
