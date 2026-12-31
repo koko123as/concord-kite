@@ -1187,3 +1187,35 @@ tc_dataplane.go、tc_netlink.go；sagernet/netlink b006b90 link_linux.go（nl）
   本模块常量 `TC_REDIRECT_NAME_PREFIX`/`TC_DELIVERY_NAME_SUFFIX_LENGTH` 对齐的断言，§72 重复函数项关闭。
 - 复跑（确认，review 本地 detached @700736f，ckbuild 2）：fmt --all --check 0；core-ebpf-tc lib 397 passed / 6 ignored。
 结论：**通过，可放行到 wip/feat/b1b-ext-7@700736f**。注意 d24（465a2ed）期望仍为 Rust errno 文本，N-B6b（910f140）只改到 3a40e14 的 8 处（§76）。
+
+## 76. B6 续：fix/errno-go-text-b 742ab3d..ed30aef（N-E3 7730e51、N-E1 1fb63d5、N-E2 ed30aef）+ fix/errno-go-text-b6b ed30aef..910f140（N-B6b）— 通过
+
+对照 cilium/ebpf 862b60f0fc93（sing-ebpf 57b271b go.mod:6 钉住）internal/sys/syscall.go:13（ENOTSUPP=524）、:194-206（wrappedErrno，Unwrap 为 unix.Errno，
+Error 对 ENOTSUPP 为 `operation not supported`）、internal/sys/syscall_other.go:44-46（bpf(2) 失败一律 wrappedErrno）、syscalls.go:24-27、:172-194（wrapMapError）、
+map.go:28-29、:1072-1074（`update: %w`）、internal/feature.go:13（`not supported`）；sing-ebpf internal/core/bpf_runtime.go:37-52；Go syscall_unix.go:110-118。
+- N-E3 7730e51（确认）：probe `errno_text` 改为 go_errno（非 bpf(2) 调用：setrlimit 等，524 为 `errno 524`）；新增 `bpf_errno_text`（ENOTSUPP→
+  `operation not supported`，余同表）用于 classify_map_create / prog_type / helper 的非 not-supported 分支与 LPM probe 的 map create；
+  `map_update_error_text` = `update: ` + wrapMapError（ENOENT `key does not exist`、EEXIST `key already exists`、ENOTSUPP `not supported`，均为
+  sys.Error 包装后的外层文本；E2BIG `key too big for map: <wrappedErrno>`；其余 wrappedErrno），逐项与上列行号一致。原 524 → "unknown error 524" 消失。
+- N-E1 1fb63d5（确认）：maps `Errno` Display 改 go_errno；maps 新依赖 core-ebpf-probe，probe 依赖仅 config（probe/Cargo.toml:16），config 只依赖 abi，无环。
+  native/core-patches/0005-desktop-tools-install.patch 中内嵌的核心 Cargo.lock 片段同步加 `"core-ebpf-probe"` 一行并调整 hunk 头（+1927,91 / +4431 / +4973），
+  与依赖改动一致（确认，读 diff）；补丁能否应用以 CI core-ebpf-ext 作业为准（推断，本地无核心源码）。
+- N-E2 ed30aef（确认 + 决定合理）：`ebpf_operation_reason` 从 ebpf_operation_error 拆出（类别与 bpf_runtime.go:40-48 同）。aya 链中找到 errno 时：
+  属可归类 errno 或 io 错误在最外层→消息即 Go errno 文本，对应 Go `errors.As(err, &errno)` 穿过 wrappedErrno.Unwrap 取到裸 `syscall.Errno` 后
+  `E.Cause(errno, …)`（故 524 为 `errno 524`，非 cilium 的 `operation not supported`，与新单测一致）；不可归类→`<aya 外层文本>: <Go errno 文本>`。
+  后者与 Go（cilium 错误链文本）措辞不同，属 aya↔cilium 不可消除差异，已在文档注明决定与 NetProxy 依据（loader.go:367-369/466-468），可接受（推断）。
+- N-B6b 910f140（确认）：67caaa7 为 ed30aef ⊕ 3a40e14 的干净自动合并（merge-tree 与提交树一致——同法核对见 §77）；delivery_tests 7 个用例 8 处期望由
+  `<C 库文本> (os error N)` 改为 Go 文本，逐条与 go_errno 表一致（EPERM/EOPNOTSUPP/EBUSY/ENOENT/EIO）；用例数与意图不变。MIGRATION.md 新节登记决定 + 依据 +
+  逐项（确认）。**注意（确认）**：只覆盖到 3a40e14；ext-7 之后的 d24（465a2ed，delivery_tests.rs `create isolated TC netkit pair: Operation not supported
+  (os error 95) | …`）仍是旧文本，ext-7@700736f 与 910f140 同在时 d24 会失败，须 b1b 同步时按同法改写（队列已写此约定）。
+- 测试未删未跳过（确认，增量只增/改期望）；零 Go（确认）。
+- 复跑（确认，review 本地 detached @910f140，ckbuild 2）：fmt --all --check 0；`cargo +stable test --release -j1 -p core-ebpf-tc -p core-ebpf-maps -p core-ebpf-probe` 全过：tc lib 391 passed / 6 ignored，probe 95 / 5 ignored，maps 8 / 3 ignored，集成测试各过。
+结论：**通过**。I2 合 `fix/errno-go-text-b6b@910f140`（含 742ab3d、N-E1/E2/E3、3a40e14）可行；之后 ext-7 推进到 700736f 合入前须先在 ext-7 上改 d24 期望。
+
+## 77. 合入核对：integrate/ebpf 批 14（75b990a）— 与已审 SHA 一致
+
+- 三个合并提交的第二父（确认，git rev-parse）：903c3db = 3ab2143 + **b8b98d3**（§68 n2n4）；075fc61 = 903c3db + **db4f776**（§69 n5，在 r10 之后，顺序满足）；
+  75b990a = 075fc61 + **3a40e14**（§70–§72 ext-7 只到已审 SHA，未带入 a16c32b 以后）。
+- 三个合并树均等于 `git merge-tree --write-tree` 的自动合并结果（确认），即合并时未夹带手工改动；`git ls-files` 无 .go / go.mod / go.sum（确认）。
+- 本批 head_sha 75b990a 的 run 52911283605 review 查询时为 in_progress（确认）；结论以 integrate 跟进为准。
+结论：**批 14 合入 SHA 与已审一致**。下一批（I2）按 §73/§76：合 fix/errno-go-text-b6b@910f140；ext-7 再推进到 700736f 前须改 d24 期望。
