@@ -70,11 +70,22 @@ fn s3_attach_interfaces_finds_links() {
     let (a, r) = steps.attach_interfaces("sbnosuchlink1", &[]);
     assert!(a.is_empty());
     assert_eq!(r.unwrap_err().message, "find TC eBPF interface sbnosuchlink1: Link not found");
-    // a link that vanished between the two lookups
+}
+
+/// S3 / review §101 non-blocking (A5): `lockAndAttachInterface` works on the link
+/// `attachTCInterfaces` found (tc_dataplane.go:311-319, 332-351) and does not look the name up
+/// again: a name that is gone by now still reaches the framing check with the link it was given.
+#[test]
+fn s3_lock_and_attach_uses_the_found_link() {
     let mut nl = ProdReconcileNetlink;
-    let (a, r) = lock_and_attach(&mut nl, &tc_backend(), false, 1, "sbnosuchlink1", InterfaceRole::default());
+    let link = LinkInfo { index: 4242, encap_type: "infiniband".into(), hardware_addr_len: 20 };
+    let (a, r) = lock_and_attach(&mut nl, &tc_backend(), false, 1, "sbnosuchlink1", &link, InterfaceRole::default());
     assert!(a.is_none());
-    assert_eq!(r.unwrap_err().message, "Link not found");
+    assert_eq!(
+        r.unwrap_err().message,
+        "TC eBPF interface sbnosuchlink1 has unsupported link encapsulation infiniband",
+        "the given link is classified, not a fresh lookup's `Link not found`"
+    );
 }
 
 fn empty_plane(backend: Option<SharedTcBackend>) -> ProdPlane {
@@ -194,4 +205,177 @@ fn s8_plane_is_send() {
     let b = tc_backend();
     let boxed: Box<dyn TcDataPlaneOps + Send> = Box::new(plane_over(&b));
     assert!(!boxed.is_closed());
+}
+
+mod privileged_paths {
+    //! S2-S4 success paths over the real kernel (review §101 non-blocking, A5): `#[ignore]`d
+    //! privileged tests, each in a throwaway network namespace, run by the
+    //! core-ebpf-privileged-tc job: `KITE_EBPF_PRIV=1 cargo test -p core-ebpf-tc dataplane_prod
+    //! -- --ignored --test-threads=1` (root). Programs are `r0 = 0; exit` stand-ins
+    //! (`TC_ACT_OK`), so the plane's own kernel steps run without the production object. A kernel
+    //! without clsact is skipped unless `KITE_TC_REQUIRE_FEATURES=1`.
+
+    use super::*;
+    use crate::delivery::DeliveryKernel;
+    use crate::delivery_hook_prod::tests::{clsact, isolated, load_test_program, privileged};
+    use crate::delivery_prod::ProdDeliveryKernel;
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    const SCHED_CLS: u32 = 3;
+    const SK_LOOKUP: u32 = 30;
+    const ATTACH_SK_LOOKUP: u32 = 36;
+
+    fn sh(args: &[&str]) {
+        let out = std::process::Command::new(args[0]).args(&args[1..]).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn tc_filters(dev: &str) -> String {
+        let mut all = String::new();
+        for dir in ["ingress", "egress"] {
+            let out = std::process::Command::new("tc").args(["filter", "show", "dev", dev, dir]).output().unwrap();
+            all.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        all
+    }
+
+    /// A veth pair `sbv0a` / `sbv0b` (both up) and the stand-in programs; `None` when the kernel
+    /// has no clsact.
+    fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
+        sh(&["ip", "link", "add", "sbv0a", "type", "veth", "peer", "name", "sbv0b"]);
+        sh(&["ip", "link", "set", "sbv0a", "up"]);
+        sh(&["ip", "link", "set", "sbv0b", "up"]);
+        sh(&["ip", "link", "set", "lo", "up"]);
+        let mut k = ProdDeliveryKernel::new(None);
+        let index = k.link_by_name("sbv0a").unwrap().unwrap().index;
+        if !clsact(&mut k, index) {
+            return None;
+        }
+        let cls: Vec<OwnedFd> = (0..7).map(|_| load_test_program(SCHED_CLS, 0, 0)).collect();
+        let lookup =
+            [load_test_program(SK_LOOKUP, ATTACH_SK_LOOKUP, 1), load_test_program(SK_LOOKUP, ATTACH_SK_LOOKUP, 1)];
+        let names = [
+            kernel_name::TC_LOCAL_ETHERNET,
+            kernel_name::TC_LOCAL_RAW_IP,
+            kernel_name::TC_SHARED_ETHERNET,
+            kernel_name::TC_SHARED_RAW_IP,
+            kernel_name::TC_DELIVERY,
+            kernel_name::TC_DELIVERY_SK_LOOKUP,
+            kernel_name::TC_RETURN,
+        ];
+        let mut programs: Vec<(&'static str, i32)> =
+            names.iter().zip(&cls).map(|(n, fd)| (*n, fd.as_raw_fd())).collect();
+        // the sk_lookup halves are SkLookup programs
+        programs.retain(|(n, _)| *n != kernel_name::TC_DELIVERY_SK_LOOKUP);
+        programs.push((kernel_name::TC_DELIVERY_SK_LOOKUP, lookup[0].as_raw_fd()));
+        programs.push((kernel_name::UDP_SK_LOOKUP, lookup[1].as_raw_fd()));
+        let b = Arc::new(backend(&prepared(true, true), programs, None, &Controls::default()));
+        let mut fds = cls;
+        fds.extend(lookup);
+        Some((b, fds))
+    }
+
+    fn config_for(b: &Arc<TcBackend>, n: &Arc<TcNamespace>, host: &[IpAddr]) -> TcRuntimeConfig {
+        TcRuntimeConfig {
+            namespace: Some(n.clone()),
+            backend: b.clone(),
+            ipv6_enabled: false,
+            local_interface: "sbv0a".into(),
+            // a shared-only interface that is not there is skipped (tc_dataplane.go:312-314)
+            shared_interfaces: vec!["sbnosuchlink2".into()],
+            host_addresses: host.to_vec(),
+            shared_source_mac_policy: false,
+            priority: 0,
+        }
+    }
+
+    /// S2 + S3 success: tc_dataplane.go:236-276 (reply MTU, routing inside the namespace, routing
+    /// mark, delivery link, attachments, host addresses) and 280-351 (the local filter on the
+    /// found link, the missing shared-only link skipped), tc.go:601-617; S7 Close afterwards.
+    #[test]
+    #[ignore]
+    fn s2_s3_start_success_path() {
+        if !privileged() {
+            return;
+        }
+        isolated(|| {
+            let Some((b, _fds)) = setup() else { return };
+            let n = Arc::new(TcNamespace::new().unwrap());
+            let host = [ip("10.0.0.1")];
+            let (plane, r) = ProdTcDataPlane::start(config_for(&b, &n, &host));
+            r.unwrap();
+            let mut p = plane.expect("a started plane");
+            assert_eq!(p.priority(), DEFAULT_TC_PRIORITY);
+            // S2: the reply MTU over the host links (the veth's), the routing and its mark
+            assert_eq!(p.plane.reply_mtu, 1500);
+            let mark = p.plane.parts.routing.as_ref().expect("routing").ids.mark;
+            assert_ne!(mark, 0);
+            assert_eq!(b.control().routing_mark, mark);
+            assert!(p.plane.parts.delivery.is_some(), "the delivery link");
+            assert_eq!(p.plane.local_interface, "sbv0a");
+            assert_eq!(p.plane.shared_interfaces, vec!["sbnosuchlink2".to_string()]);
+            assert_eq!(p.plane.host_addresses, host.to_vec());
+            assert!(b.control().flags & core_ebpf_abi::tc::flag::HOST_IPV4 != 0);
+            // S3: one attachment, on the found link, Ethernet framing, local role, lock owned
+            let a = &p.plane.parts.attachments;
+            assert_eq!(a.len(), 1);
+            let index = ProdDeliveryKernel::new(None).link_by_name("sbv0a").unwrap().unwrap().index;
+            assert_eq!((a[0].attachment.interface_name.as_str(), a[0].attachment.interface_index), ("sbv0a", index));
+            assert_eq!(a[0].attachment.framing, LinkFraming::Ethernet);
+            assert_eq!(a[0].role(), InterfaceRole { local: true, shared: false });
+            assert!(a[0].lock.is_some() && a[0].lock_owned);
+            assert!(a[0].attachment.local.is_some());
+            assert!(p.ops.filters_attached(&a[0]).unwrap());
+            assert!(tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET), "{}", tc_filters("sbv0a"));
+            let d = p.attachment_diagnostics().unwrap();
+            assert_eq!((d[0].role.as_str(), d[0].framing.as_str(), d[0].mechanism.as_str()), ("local", "l2", "clsact"));
+            // S7
+            p.close().unwrap();
+            assert!(p.is_closed() && b.is_closed());
+            assert!(!tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            n.close().unwrap();
+        });
+    }
+
+    /// S4 success: api.go:233-255 over a started plane: healthy, unchanged state, a repair of a
+    /// healthy plane changes nothing (tc_reconcile.go:550-577), reconcile drops and re-attaches the
+    /// local interface, host addresses update.
+    #[test]
+    #[ignore]
+    fn s4_runtime_calls_success_path() {
+        if !privileged() {
+            return;
+        }
+        isolated(|| {
+            let Some((b, _fds)) = setup() else { return };
+            let n = Arc::new(TcNamespace::new().unwrap());
+            let host = [ip("10.0.0.1")];
+            let (plane, r) = ProdTcDataPlane::start(config_for(&b, &n, &host));
+            r.unwrap();
+            let mut p = plane.expect("a started plane");
+            let shared = vec!["sbnosuchlink2".to_string()];
+            assert!(p.health_check("sbv0a", &shared, &host).unwrap(), "a started plane is healthy");
+            assert!(!p.attachment_state_changed("sbv0a", &shared).unwrap());
+            assert!(!p.repair_infrastructure().unwrap(), "nothing to repair");
+            // another host address set: unhealthy until it is applied
+            let host2 = [ip("10.0.0.2")];
+            assert!(!p.health_check("sbv0a", &shared, &host2).unwrap());
+            p.update_host_addresses(&host2).unwrap();
+            assert_eq!(p.plane.host_addresses, host2.to_vec());
+            assert!(p.health_check("sbv0a", &shared, &host2).unwrap());
+            // reconcile without the local interface: its filters go
+            assert!(p.attachment_state_changed("", &shared).unwrap());
+            p.reconcile("", &shared, &host2).unwrap();
+            assert!(p.plane.parts.attachments.is_empty());
+            assert!(!tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            // and back
+            p.reconcile("sbv0a", &shared, &host2).unwrap();
+            assert_eq!(p.plane.parts.attachments.len(), 1);
+            assert!(tc_filters("sbv0a").contains(kernel_name::TC_LOCAL_ETHERNET));
+            assert!(p.health_check("sbv0a", &shared, &host2).unwrap());
+            p.close().unwrap();
+            assert!(p.is_closed());
+            n.close().unwrap();
+        });
+    }
 }
