@@ -937,7 +937,13 @@ fn eb_check_settings(ini: &Ini) -> R<()> {
             def.validate(key, &value(k))?;
         }
     }
-    crate::settings::validate_ebpf(&|k: &str| Some(setting(ini, k, "")))
+    crate::settings::validate_ebpf_for_gen(&|k: &str| Some(setting(ini, k, "")))?;
+    // d7: the core's include-android-user bound (sing-box config.go:181-185) before the listener
+    // is built, so an out-of-range user is not dropped by eb_spec's parse
+    if let Some(key) = def.key("EBPF_LOCAL_INCLUDE_ANDROID_USER") {
+        def.validate(key, &setting(ini, "EBPF_LOCAL_INCLUDE_ANDROID_USER", ""))?;
+    }
+    Ok(())
 }
 
 /// `concordd gen OUT`
@@ -1441,6 +1447,39 @@ mod tests {
         let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
         assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// N1-b: gen refuses a cgroup path NetProxy validateEBPF refuses (inbound/ebpf.go:29-31), with
+    /// its text, before the listener is built (runtime.go:150-154 -> config.go:273); the listener
+    /// used to drop such a path silently (ebpf_listener writes cgroup-path only with cgroup)
+    #[test]
+    fn n1b_gen_refuses_netproxy_invalid_cgroup_path() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        let bad = "本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面";
+        assert_eq!(
+            ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\nEBPF_LOCAL_DATA_PLANE=socket_assign\n").unwrap_err(),
+            bad
+        );
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\n").unwrap_err(), bad);
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=cg\nEBPF_LOCAL_DATA_PLANE=cgroup\n").unwrap_err(), bad);
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\nEBPF_LOCAL_DATA_PLANE=cgroup\n"), Ok(()));
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=\"\"\n"), Ok(()));
+    }
+
+    /// d7: an include-android-user above sing-box's maxAndroidUserID (config.go:181-185) fails the
+    /// generation with the core's text instead of being dropped by eb_spec's parse
+    #[test]
+    fn d7_gen_refuses_android_user_above_42948() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=\"0 42948\"\n"), Ok(()));
+        assert_eq!(
+            ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=\"0 42949\"\n").unwrap_err(),
+            "invalid include-android-user: 42949"
+        );
+        assert_eq!(
+            ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=4294967295\n").unwrap_err(),
+            "invalid include-android-user: 4294967295"
+        );
     }
 
     /// §109: NetProxy validateOuter checks ProxyApps then BypassApps with ParsePackageRef
