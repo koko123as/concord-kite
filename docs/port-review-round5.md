@@ -3125,3 +3125,21 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 5. **owner→ProcessInfo 映射定案建议**（决定 + 参照 + 理由）：`uid = Some(owner.user_id)`，`path` = 过滤后的 exe 路径（空则空），`name` = path 的 basename（参照 concord platform/owner/linux.rs:147-150 的同一取法；NetProxy 侧用 sing-box 包管理器补包名，本构建无包管理器，登记未移植）。已知差异：Android 应用流 name/path 为空（上游同样过滤 app_process，再靠包名补），concord 自查会给 "app_process64"；两者对 PROCESS-NAME 规则都不命中应用包名，不劣化（推断）。
 6. 接线顺序维持计划：先 0006（需 `cargo xtask build-core --prepare` 的环境，core 作业 --locked 验证；无新依赖不动 0005 的 Cargo.lock 段），再 ext TCP；UDP（F7–F8）等 B1d UDP 路径入批后。
 **结论：P1–P10 代码通过；0006 方向合规，按上 2–5 修订计划后可开工**（确认/推断如各条所标）。
+
+## §169 第十九轮：批 34 合写 diagnostics_snapshot.rs 一瞥 @99f725a；审 B1c b577589..245a5eb（C1–C11 + K6/K7/K10 接线）；CI 52984547101（review3-r19，约 23:00 CST）
+
+### 批 34 diagnostics_snapshot.rs（wip/integrate/batch34-try@99f725a）
+- 无冲突标记；`build_snapshot` 顺序：local（N8 `self.` selections + N6 self-bypass）→ shared → 附件排序/等待 → S14 tc_status → policy epoch → N1–N5 UDP → `finish_diagnostics`（state、current_issue 最后），与 Go :66-450 顺序一致（确认）。
+- `RuntimeView` 手写 `Default`、`RuntimeParts`、`runtime_view`、`ListenerRuntime::view` 都已并入 udp/self_bypass，listener.rs `diagnostics_runtime` 填 `udp`/`self_bypass`（确认）。头注「Not wired yet」与实现一致（integrate 已自检，确认）；C1 入批后按 §167 取并集改写。
+- 非阻塞：头注行号区间写法较粗（:100-121 等），不影响。
+
+### B1c config C1–C11（b577589，config/src/cgroup_network.rs）
+- 抽查 C1（sing-ebpf internal/core/network_generation.go:9-21：掩码 0x7fffffff、0→1、`wrapping_add`）与 C9（cgroup_network_state.go:22-38：先 requireUsable、推进代、改 control 失败回滚代并包 `advance cgroup eBPF network generation: `）逐行一致（确认）。C2–C8、C10–C11 读行为表与 c1 报告的 266 config 单测，未逐行复核（推断通过）。
+### B1c ext 接线（fce8efd + 245a5eb）
+- K7：tc/interfaces.rs:575-583 `Some(Err)` 记 reconcile 警告文本「reset cgroup eBPF network state after network change: 」、`Some(Ok)` 才请求 expiry sweep、无后端跳过——对 sing-box interface_events.go:61-67 一致（确认）；位置在 UDP purge/回复套接字重置之后、apply generation 之前，同 Go 顺序（确认）。
+- C10/K7：`CgroupRecoverySlot` 无调度器时置 pending、启动时补一次（cgroup_recovery.go:39-43、:72-82），ext 单测 k7 覆盖（确认）。
+- K6：`SystemEnv::update_cgroup_host_addresses` 无后端返回 Ok，否则转后端（interface_topology.go:70-76）一致（确认）。
+- K10：`publish_cgroup_backend` 置 `Interfaces::cgroup` + `RuntimeState::cgroup_backend`，单测验证 `StartTcInterfaceMonitor` 因此适用（lifecycle_start.go:145）（确认）；StartCgroupDataPlane 仍 `not_wired`，此函数暂无生产调用方（确认，标为「推断」的决定合理，登记缺口）。
+- 245a5eb：E0502 修法为先 `i.network_resets()` 克隆再借 `i.tc`，语义不变（Arc 克隆，后端同一实例）（确认）。
+- CI 52984547101：core-ebpf-ext、privileged-tc、concordd、panel success；core、core-ebpf 读时在跑（确认）。前次 52983860360 ext 失败即此 E0502（队列记录）。
+- **B1c 通过**（代码确认；core/core-ebpf 以 CI 结束为准）。合批注意：与 C1 diag-extra 同改 `Interfaces` 读取处不冲突；与批 34 的 interfaces.rs `udp_resets` 一处已在本分支取代（`network_resets()`），integrate 合并时以本分支为准（推断）。
