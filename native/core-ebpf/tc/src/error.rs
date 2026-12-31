@@ -134,10 +134,11 @@ mod tests {
         // deeper nesting and duplicates across levels (UniqBy after ExpandAll keeps the first)
         let abc = join([Some(join([Some(a.clone()), Some(bc)]).unwrap()), Some(c.clone()), Some(a.clone())]);
         assert_eq!(abc.unwrap().message, "(a | b | c)");
-        // a multi-error whose members collapse with the rest to one error is that error as is
-        let aa = join([Some(a.clone()), Some(b.clone())]).unwrap();
-        let one = join([Some(aa), Some(a.clone()), Some(b.clone())]).unwrap();
-        assert_eq!(one.message, "(a | b)");
+        // members repeated next to their multi-error are de-duplicated by text (UniqBy, multi.go:30):
+        // the same two-member error again; two equal errors leave one, returned as is (multi.go:31-34)
+        let ab = join([Some(a.clone()), Some(b.clone())]).unwrap();
+        let same = join([Some(ab), Some(a.clone()), Some(b.clone())]).unwrap();
+        assert_eq!(same.message, "(a | b)");
         assert_eq!(join([Some(a.clone()), Some(a.clone())]), Some(a.clone()));
     }
 
@@ -178,8 +179,22 @@ pub struct KernelError {
 }
 
 impl KernelError {
+    /// The message is Go `syscall.Errno.Error()` (syscall_unix.go:110-118 over the linux/arm64
+    /// table zerrors_linux_arm64.go:1633-1765), the text `E.Cause(errno, ...)` carries in
+    /// bpf_runtime.go::eBPFOperationError — not Rust's "Operation not supported (os error 95)".
     pub fn errno(errno: i32) -> Self {
-        Self { errno: Some(errno), message: std::io::Error::from_raw_os_error(errno).to_string() }
+        Self { errno: Some(errno), message: core_ebpf_probe::go_errno::go_errno_text(errno as i64) }
+    }
+
+    /// A failed cilium `Map.Update` / `Map.Put` (map.go:1072-1074 `"update: %w"` over syscalls.go:
+    /// 172-194 wrapMapError), as eBPFOperationError sees it: an errno class it names is the bare
+    /// errno (bpf_runtime.go:38-49, errors.As unwraps cilium's wrapper), anything else is cilium's
+    /// text, e.g. `update: key does not exist` (probe `bpf::map_update_error_text`).
+    pub fn cilium_map_update(errno: i32) -> Self {
+        if ebpf_operation_reason(errno).is_some() {
+            return Self::errno(errno);
+        }
+        Self { errno: Some(errno), message: core_ebpf_probe::bpf::map_update_error_text(errno) }
     }
 
     pub fn other(message: impl Into<String>) -> Self {
@@ -190,19 +205,25 @@ impl KernelError {
 /// map.go::linuxErrnoNotSupported (ENOTSUPP, returned directly by some Android kernels)
 const LINUX_ERRNO_NOT_SUPPORTED: i32 = 524;
 
+/// bpf_runtime.go:40-48: the reason eBPFOperationError puts in front of an errno class the user can
+/// act on. For these the cause is the bare `syscall.Errno` (`E.Cause(errno, ...)`), whatever
+/// library error wrapped it.
+pub fn ebpf_operation_reason(errno: i32) -> Option<&'static str> {
+    match errno {
+        libc::EBUSY => Some("another eBPF data plane is already active on this attach point"),
+        libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | LINUX_ERRNO_NOT_SUPPORTED => {
+            Some("eBPF data plane is not supported by this kernel")
+        }
+        libc::EPERM | libc::EACCES => Some("eBPF data plane is not permitted on this device"),
+        libc::E2BIG => Some("eBPF data plane exceeds this kernel's eBPF limits"),
+        _ => None,
+    }
+}
+
 /// bpf_runtime.go::eBPFOperationError: the errno classes the user can act on get their reason in
 /// front; anything else is `operation: err`.
 pub fn ebpf_operation_error(operation: &str, err: &KernelError) -> TcError {
-    let reason = match err.errno {
-        Some(libc::EBUSY) => Some("another eBPF data plane is already active on this attach point"),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | LINUX_ERRNO_NOT_SUPPORTED) => {
-            Some("eBPF data plane is not supported by this kernel")
-        }
-        Some(libc::EPERM | libc::EACCES) => Some("eBPF data plane is not permitted on this device"),
-        Some(libc::E2BIG) => Some("eBPF data plane exceeds this kernel's eBPF limits"),
-        _ => None,
-    };
-    match reason {
+    match err.errno.and_then(ebpf_operation_reason) {
         Some(r) => TcError::kernel(format!("{r}: {operation}: {}", err.message)),
         None => TcError::kernel(format!("{operation}: {}", err.message)),
     }
@@ -227,6 +248,57 @@ mod operation_tests {
         assert!(ebpf_operation_error("op", &KernelError { errno: Some(524), message: "m".into() })
             .message
             .starts_with("eBPF data plane is not supported"));
+    }
+
+    // B6: KernelError::errno text is Go syscall.Errno.Error() (syscall_unix.go:110-118) over
+    // zerrors_linux_arm64.go:1633-1765, as tc/src/sys.rs:38/42 produce it for a map update.
+    #[test]
+    fn kernel_error_errno_is_go_text() {
+        let cases = [
+            (libc::EOPNOTSUPP, "operation not supported"), // zerrors_linux_arm64.go:1726
+            (libc::EPERM, "operation not permitted"),      // zerrors_linux_arm64.go:1634
+            (libc::EAGAIN, "resource temporarily unavailable"), // zerrors_linux_arm64.go:1644
+            (libc::ENOMEM, "cannot allocate memory"),      // zerrors_linux_arm64.go:1645 (musl: "Out of memory")
+            (libc::EBUSY, "device or resource busy"),      // zerrors_linux_arm64.go:1649 (musl: "Resource busy")
+            (libc::EINVAL, "invalid argument"),            // zerrors_linux_arm64.go:1655
+            (524, "errno 524"),                            // syscall_unix.go:117, out of the table
+        ];
+        for (e, text) in cases {
+            assert_eq!(KernelError::errno(e), KernelError { errno: Some(e), message: text.into() }, "{e}");
+        }
+        // assignment_store::errno_text shares the table: 41/58 are empty there (syscall_unix.go:113)
+        use crate::assignment_store::errno_text;
+        use core_ebpf_maps::Errno;
+        assert_eq!(errno_text(Errno(libc::ENOENT)), "no such file or directory"); // :1635
+        assert_eq!(errno_text(Errno(41)), "errno 41");
+        assert_eq!(errno_text(Errno(524)), "errno 524");
+        // bpf_runtime.go:44 `E.Cause(errno, "eBPF data plane is not supported by this kernel: ", operation)`
+        let e = ebpf_operation_error("update TC eBPF control", &KernelError::errno(libc::EOPNOTSUPP));
+        assert_eq!(
+            e.message,
+            "eBPF data plane is not supported by this kernel: update TC eBPF control: operation not supported"
+        );
+        // N-E4: tc.go:688-690 bypassPolicyMap.Put (cilium) vs :693-695 raw updateMap
+        let put = |e| ebpf_operation_error("update TC eBPF bypass mark policy", &KernelError::cilium_map_update(e));
+        assert_eq!(
+            put(libc::ENOENT).message,
+            "update TC eBPF bypass mark policy: update: key does not exist" // syscalls.go:177-179
+        );
+        assert_eq!(put(libc::ENOMEM).message, "update TC eBPF bypass mark policy: update: cannot allocate memory");
+        assert_eq!(
+            put(524).message,
+            "eBPF data plane is not supported by this kernel: update TC eBPF bypass mark policy: errno 524"
+        );
+        assert_eq!(
+            put(libc::E2BIG).message,
+            "eBPF data plane exceeds this kernel's eBPF limits: update TC eBPF bypass mark policy: argument list too long"
+        );
+        // bpf_runtime.go:42 EBUSY
+        let e = ebpf_operation_error("update TC eBPF control", &KernelError::errno(libc::EBUSY));
+        assert_eq!(
+            e.message,
+            "another eBPF data plane is already active on this attach point: update TC eBPF control: device or resource busy"
+        );
     }
 }
 

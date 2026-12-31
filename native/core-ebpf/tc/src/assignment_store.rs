@@ -179,19 +179,11 @@ impl AssignmentError {
     }
 }
 
-/// Go's `syscall.Errno.Error()` text: the C library string with a lower-case first letter and no
-/// "(os error N)" suffix. (推断: Go's table and glibc/bionic agree for the errnos seen here.)
+/// Go's `syscall.Errno.Error()` text (syscall_unix.go:110-118 over the linux/arm64 table
+/// zerrors_linux_arm64.go:1633-1765), independent of the C library (musl words several errnos
+/// differently, and has no "errno N" form).
 pub fn errno_text(e: Errno) -> String {
-    let text = std::io::Error::from_raw_os_error(e.0).to_string();
-    let text = match text.find(" (os error") {
-        Some(i) => &text[..i],
-        None => &text,
-    };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(c) => c.to_lowercase().chain(chars).collect(),
-        None => String::new(),
-    }
+    core_ebpf_probe::go_errno::go_errno_text(e.0 as i64)
 }
 
 impl fmt::Display for AssignmentError {

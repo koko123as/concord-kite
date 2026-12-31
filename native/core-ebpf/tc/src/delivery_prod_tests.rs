@@ -20,7 +20,7 @@ fn monitor_message(properties: &[&str], magic: u32, offset: Option<u32>) -> Vec<
 #[test]
 fn dk13_udev_added_interface() {
     let add = ["ACTION=add", "SUBSYSTEM=net", "INTERFACE=sbt0000beef", "NOEQUALS"];
-    assert_eq!(tc_udev_added_interface(&monitor_message(&add, 0xfeedcafe, None)).as_deref(), Some("sbt0000beef"));
+    assert_eq!(tc_udev_added_interface(&monitor_message(&add, 0xfeedcafe, None)).as_deref(), Some(&b"sbt0000beef"[..]));
     for props in [
         &["ACTION=remove", "SUBSYSTEM=net", "INTERFACE=sbt0000beef"][..],
         &["ACTION=add", "SUBSYSTEM=block", "INTERFACE=sbt0000beef"],
@@ -37,6 +37,25 @@ fn dk13_udev_added_interface() {
     kernel[..8].copy_from_slice(b"add@/dev");
     assert_eq!(tc_udev_added_interface(&kernel), None);
     assert_eq!(tc_udev_added_interface(b"libudev\0"), None);
+}
+
+/// DK13: tc_udev.go:162-180 keeps the INTERFACE value as Go `string(value)`: raw bytes, no
+/// UTF-8 validation or replacement (goref_dk found the earlier lossy conversion)
+#[test]
+fn dk13_udev_added_interface_keeps_raw_bytes() {
+    let body: &[&[u8]] = &[b"ACTION=add", b"SUBSYSTEM=net", b"INTERFACE=sbt\xff\xfe\xc3("];
+    let mut m = monitor_message(&[], 0xfeedcafe, None);
+    let start = m.len();
+    for p in body {
+        m.extend_from_slice(p);
+        m.push(0);
+    }
+    let len = (m.len() - start) as u32;
+    m[20..24].copy_from_slice(&len.to_ne_bytes());
+    assert_eq!(tc_udev_added_interface(&m).as_deref(), Some(&b"sbt\xff\xfe\xc3("[..]));
+    // a later INTERFACE overrides an earlier one, as the Go switch does (tc_udev.go:173-174)
+    let props = ["ACTION=add", "INTERFACE=first", "SUBSYSTEM=net", "INTERFACE=second"];
+    assert_eq!(tc_udev_added_interface(&monitor_message(&props, 0xfeedcafe, None)).as_deref(), Some(&b"second"[..]));
 }
 
 /// DK14: tc_udev.go:57-95, 101-137
@@ -87,7 +106,7 @@ fn dk15_namespace_without_handle() {
     let before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
     // setns on a handle that is not a namespace fails on the block's own thread
     let e = n.with(|| Ok(())).unwrap_err();
-    assert!(e.message.contains("Invalid argument"), "{}", e.message);
+    assert_eq!(e.message, "invalid argument");
     assert_eq!(std::fs::read_link("/proc/thread-self/ns/net").unwrap(), before);
     // a running block keeps Close waiting
     let guard = n.acquire().unwrap();
@@ -206,4 +225,18 @@ fn dk17_prod_kernel_pair() {
     })
     .join()
     .unwrap();
+}
+
+/// DK16: tc_namespace.go:24-43 wraps the bare errno of netns.New (vishvananda/netns
+/// netns_linux.go:41-45, 101-105: unix.Unshare / unix.Open) in E.Cause, so the text is Go's
+/// `Errno.Error()`, not the C library's "Operation not permitted (os error 1)".
+#[test]
+fn dk16_new_namespace_error_is_go_errno_text() {
+    match TcNamespace::new() {
+        Ok(n) => n.close().unwrap(),
+        Err(e) => {
+            assert_eq!(e.message, "create TC socket-assignment network namespace: operation not permitted");
+        }
+    }
+    assert_eq!(super::last_errno_for_test(libc::EINVAL).message, "invalid argument");
 }

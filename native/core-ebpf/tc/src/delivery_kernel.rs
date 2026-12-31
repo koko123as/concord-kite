@@ -226,14 +226,38 @@ fn io_err(e: std::io::Error) -> KernelError {
     KernelError { errno: e.raw_os_error(), message: e.to_string() }
 }
 
-/// DK3: `os.ReadFile`
-pub fn read_sysctl_file(path: &str) -> Result<String, KernelError> {
-    std::fs::read_to_string(path).map_err(io_err)
+/// Go `*fs.PathError`: "<op> <path>: <Errno.Error()>" (io/fs/fs.go PathError.Error).
+fn path_err(op: &str, path: &str, e: std::io::Error) -> KernelError {
+    let errno = e.raw_os_error();
+    let text = match errno {
+        Some(n) => core_ebpf_probe::go_errno::go_errno_text(n as i64),
+        None => e.to_string(),
+    };
+    KernelError { errno, message: format!("{op} {path}: {text}") }
 }
 
-/// DK3: `os.WriteFile(path, value, 0o644)` (an existing sysctl file: the mode is not applied)
+/// DK3: `os.ReadFile` (tc_delivery.go:97): open/read errors are `*fs.PathError`.
+pub fn read_sysctl_file(path: &str) -> Result<String, KernelError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| path_err("open", path, e))?;
+    let mut out = String::new();
+    f.read_to_string(&mut out).map_err(|e| path_err("read", path, e))?;
+    Ok(out)
+}
+
+/// DK3: `os.WriteFile(path, value, 0o644)` (tc_delivery.go:104; an existing sysctl file: the mode
+/// is not applied): open/write errors are `*fs.PathError`.
 pub fn write_sysctl_file(path: &str, value: &str) -> Result<(), KernelError> {
-    std::fs::write(path, value).map_err(io_err)
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(|e| path_err("open", path, e))?;
+    f.write_all(value.as_bytes()).map_err(|e| path_err("write", path, e))
 }
 
 #[cfg(test)]
