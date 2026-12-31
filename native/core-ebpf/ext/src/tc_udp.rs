@@ -355,6 +355,18 @@ impl TcUdpResets {
     }
 }
 
+impl TcUdpResets {
+    /// R1: lifecycle_start.go:480 `i.udpNat.ReleaseSocket(event.SocketCookie)` for the cgroup
+    /// release reader ([`crate::cgroup_udp`]): nothing once the listener's NAT is gone (a nil
+    /// service, udp_nat.go:475-477).
+    pub fn release_socket(&self, socket_cookie: u64) {
+        let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
+        if let Some(nat) = nat {
+            nat.release_socket(socket_cookie);
+        }
+    }
+}
+
 impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
     fn purge_udp_nat(&mut self) {
         let nat = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.nat.upgrade());
@@ -524,6 +536,25 @@ mod tests {
         assert!(!nat.is_closed());
         drop(nat);
         r.purge_udp_nat();
+    }
+
+    /// R1 — lifecycle_start.go:480, udp_nat.go:475-479: a release reaches the registered NAT
+    /// (counted as a release event); nothing registered or a dropped NAT is a no-op.
+    #[test]
+    fn r1_release_socket_reaches_the_nat() {
+        let r = TcUdpResets::default();
+        r.release_socket(7);
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        r.set(&nat, &sockets);
+        r.release_socket(7);
+        assert_eq!(nat.diagnostics().socket_release_events, 1);
+        drop(nat);
+        r.release_socket(8);
     }
 
     /// N3, N4, N5 — udp_nat.go:505-507, diagnostics_snapshot.go:326, :328, :376: nothing before
