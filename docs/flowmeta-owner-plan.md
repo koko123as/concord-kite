@@ -2,8 +2,8 @@
 
 Status: behaviour list and design; F2–F5 (and F5's by-pid path) are implemented and tested in
 `native/core-ebpf/selfbypass/src/process_info_cache.rs` (P1–P10, generic over the owner record,
-not wired yet) and the core patch 0006 (design 1, F9) is in `native/core-patches`; the ext wiring
-(design 3) is **not implemented** yet: the ext crate and concord core only build in the prepared
+not wired yet) and the core patch 0006 (design 1, F9) is in `native/core-patches`; the TCP ext wiring
+(design 3) is in `ext/src/process_owner.rs`; UDP (F7–F8) is not done yet: the ext crate and concord core only build in the prepared
 core source (`cargo xtask build-core --prepare`), so both are verified by the CI core job. Every line below is checked against sing-box
 e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 
@@ -52,7 +52,7 @@ e04d310 and concord 7305c41 (`tools/core.lock`) unless marked inferred.
 2. `source_mac` is **not** added for now (decision, §168.4): concord rules have no source-MAC item
    (F10 not ported) and the connections view does not show one, so the field would have no
    consumer. Registered as a gap; when a consumer appears, add it to 0006 (same files).
-3. ext (next step, F1): `tcp_flow_meta` fills `inbound.owner` through
+3. ext (**done**, round 19 c2, `ext/src/process_owner.rs` + `tc_conn.rs`, F1–F5 tests): `tcp_flow_meta` fills `inbound.owner` through
    `selfbypass::process_info_cache` (F5, done P1–P10) over `SharedTracker::lookup_owner` (F1–F4).
    `load_or_resolve` blocks (Mutex + Condvar + readlink), so it runs in `spawn_blocking` or an
    already blocking context. The `android` flag of `find_process_info_by_pid` is a run-time

@@ -10,9 +10,9 @@
 //!   loops may start before the data plane; a connection without a backend is closed (L11k).
 //! - `go handleTCPConnection` is `spawn_blocking` on the engine's runtime: the lookup may wait for
 //!   a publisher (tc_assignment.go:233), and the stream is registered with the runtime there.
-//! - the core's flow carries neither a process owner nor a source MAC (concord @7305c41
-//!   `meta.rs::FlowMeta`), so `applyTCPAssignment`'s two fields are computed (C6) and not passed
-//!   on; the return route is released when the core drops the stream (C5: the guard of
+//! - the process owner (tc_connection.go:59) goes to the core as `InboundInfo::owner` (core
+//!   patch 0006, FlowMeta F1–F5, `crate::process_owner`); the source MAC (C6) is computed and not
+//!   passed on (no concord consumer, docs/flowmeta-owner-plan.md design 2); the return route is released when the core drops the stream (C5: the guard of
 //!   [`OwnedTcp`]).
 //! - the inbound is `InboundKind::TProxy` named after the listener: concord has no eBPF kind, and
 //!   TC socket assignment delivers like tproxy (original destination = the socket's local
@@ -24,13 +24,14 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use concord_common::meta::{FlowMeta, InboundInfo, InboundKind};
-use concord_common::{Address, FlowHandler, Network, OwnedTcp};
+use concord_common::{Address, FlowHandler, Network, OwnedTcp, ProcessInfo};
 use core_ebpf_tc::backend::TcBackend;
 use core_ebpf_tc::tc_conn::{new_tc_connection, AssignmentLookupCounters, OnceRelease, TcConnWarnings, TcRouteMeta};
 use core_ebpf_tc::tc_listeners::{spawn_accept_loop, tc_listener_new_connection, AcceptedConn};
 use core_ebpf_tc::tc_start::CurrentTcBackend;
 
 use crate::interfaces::InboundWorkers;
+use crate::process_owner::FlowOwners;
 use crate::tc_dataplane::TcListeners;
 
 /// What a TC connection needs from the inbound (`*Inbound` in tc_listener.go).
@@ -42,6 +43,8 @@ pub struct TcConnDeps {
     pub workers: Arc<Mutex<InboundWorkers>>,
     pub counters: Arc<AssignmentLookupCounters>,
     pub warnings: Arc<TcConnWarnings>,
+    /// `lookupProcessInfo` (FlowMeta F1–F5).
+    pub owners: Arc<FlowOwners>,
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -86,7 +89,8 @@ impl TcConnDeps {
                 return;
             }
         };
-        let flow = tcp_flow_meta(&self.inbound, conn.origin_destination, &meta);
+        let owner = self.owners.lookup(meta.process_socket_cookie);
+        let flow = tcp_flow_meta(&self.inbound, conn.origin_destination, &meta, owner);
         self.handler.handle_tcp(flow, Box::new(OwnedTcp::new(stream, Some(release))));
     }
 
@@ -101,10 +105,16 @@ impl TcConnDeps {
 /// name and kind, `Source`/`Destination` the assignment tuple; the listener's
 /// `OriginDestination` (the accepted socket's local address) is kept, as concord's TProxy inbound
 /// keeps it in `InboundInfo::addr` (crates/inbound/src/ctx.rs `inbound`, no shown address).
-fn tcp_flow_meta(inbound: &InboundInfo, origin_destination: SocketAddr, meta: &TcRouteMeta) -> FlowMeta {
+fn tcp_flow_meta(
+    inbound: &InboundInfo,
+    origin_destination: SocketAddr,
+    meta: &TcRouteMeta,
+    owner: Option<Arc<ProcessInfo>>,
+) -> FlowMeta {
     let mut inbound = inbound.clone();
     inbound.addr = Some(origin_destination);
     inbound.arrived = None;
+    inbound.owner = owner;
     FlowMeta { network: Network::Tcp, inbound, src: meta.source, dst: Address::from(meta.destination), dscp: 0 }
 }
 
@@ -151,7 +161,7 @@ mod tests {
             source_mac: None,
         };
         let local: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let flow = tcp_flow_meta(&inbound, local, &meta);
+        let flow = tcp_flow_meta(&inbound, local, &meta, None);
         assert!(matches!(flow.network, Network::Tcp));
         assert!(matches!(flow.inbound.kind, InboundKind::TProxy));
         assert_eq!(&*flow.inbound.name, "ebpf-in");
@@ -160,6 +170,22 @@ mod tests {
         assert_eq!(flow.src, meta.source);
         assert_eq!(flow.dst, Address::from(meta.destination));
         assert_eq!(flow.dscp, 0);
+        assert!(flow.inbound.owner.is_none());
+    }
+
+    /// F1: tc_connection.go:59 — the looked-up owner rides on the flow's inbound (0006).
+    #[test]
+    fn f1_owner_rides_on_the_inbound() {
+        let inbound = TcConnDeps::inbound_info("ebpf-in");
+        let meta = TcRouteMeta {
+            source: "10.0.0.2:4000".parse().unwrap(),
+            destination: "1.1.1.1:443".parse().unwrap(),
+            process_socket_cookie: Some(9),
+            source_mac: None,
+        };
+        let owner = Arc::new(ProcessInfo { uid: Some(10123), name: "curl".into(), path: "/system/bin/curl".into() });
+        let flow = tcp_flow_meta(&inbound, meta.destination, &meta, Some(owner.clone()));
+        assert!(Arc::ptr_eq(flow.inbound.owner.as_ref().unwrap(), &owner));
     }
 
     struct Recorder(Mutex<Vec<FlowMeta>>);
@@ -191,6 +217,7 @@ mod tests {
             workers: Arc::new(Mutex::new(InboundWorkers::default())),
             counters: Arc::new(AssignmentLookupCounters::default()),
             warnings: Arc::new(TcConnWarnings::default()),
+            owners: Arc::new(FlowOwners::new(Arc::new(Mutex::new(None)), false)),
             runtime: rt.handle().clone(),
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

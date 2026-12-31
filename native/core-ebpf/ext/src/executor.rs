@@ -533,6 +533,10 @@ impl EbpfExecutor<'_> {
             workers: self.state.workers.clone(),
             counters: self.state.lookup_counters.clone(),
             warnings: self.state.conn_warnings.clone(),
+            owners: Arc::new(crate::process_owner::FlowOwners::new(
+                self.state.process_tracker.clone(),
+                core_ebpf_probe::default_iface::is_android(),
+            )),
             runtime,
         });
         crate::tc_conn::start_tc_accept_loops(&self.state.tc_listeners, &deps)
