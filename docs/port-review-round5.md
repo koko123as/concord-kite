@@ -2031,6 +2031,40 @@ CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5
 
 结论：**fix/r15-b8-nb@ee59d6d、fix/r15-nl1@adf2333、fix/r15-pkgcheck@580a3d7 全部通过（代码层面确认），可在批23 之后进批24；pkgcheck 的 tests/gen.rs 以 run 52956958297 或批24 PR run 的 concordd 作业为准。T7d（privileged_paths 补 cls_bpf skip）仍待在批23 之后基于 integrate 开 fix/r15-s2s4-skip。**
 
+## 115. B7K 独立审查：wip/feat/b1b-b7k @57bf996（66e019e 清单、492673e aya_later、9b7bb01 merge b2d@b45950c、57bf996 行号）— 有条件通过（review-b7k）
+
+基线：sing-ebpf 57b271b `internal/core/{tc.go,loader.go}`、cilium/ebpf 862b60f `map.go`。审查方式：读代码 + 读 CI，未本机编译。
+
+### 115.1 K1–K6 对照上游
+- K1（确认）：`AyaTcLoader.later_loads` 为 `Some` 时每个 attempt 的 `AyaTcMaps` 带 `LaterContext`（plain/storage 对象、map inputs、attempt、netns cookie），`programs_plan` = `maps_plan(attempt)` + 后续 selections，即 Go 把 `b.runtime.maps` 整体交给 `loadObjectPrograms`（tc.go:967、1343）与 `MapReplacements`（tc.go:1395-1396；loader.go:423-447）。`None` 时三条路径仍是 NL4/LP2 过渡错误（`k1_without_later_loads_keeps_the_interim_errors`）。`program_fd` 改为倒序且按 `names` 过滤，使 K5 替换后查到新程序（确认）。
+- K2（确认）：map 改名 `sb_private_ctl/sb_private_sock/sb_private_gate`、程序 `sb_private_lkup` 对 tc.go:1389-1392；替换 `private_control_map←tc_control`、`private_listeners←tc_listener_sockets` 对 :1394-1397。runtime 缺 map 时报 `eBPF object is missing map <name>`：Go 此处传 nil map（推断会以 cilium 自己的文本失败），生产 runtime 恒有这两个 map，属移植内防御，可接受。特权用例按 map id 断言两张替换 map 复用、gate 为对象自有（强于上游无测试的现状）。
+- K3（确认）：key 0 = `[2]uint32{ifindex, generation}` 本机序、`BPF_ANY` 对 tc.go:1403 + map.go:1032-1034；put 失败 `update: <e>`（`map_update_error_text`）；Freeze `can't freeze map: <errno>` 对 map.go:1604-1616（V3：<5.2 特性缺失文本不复刻，Android 5.4+ 无影响，推断）。put/freeze 失败关闭 collection 在 native_load.rs:80-84，对 tc.go:1406-1408。特权用例断言冻结后用户态写 EPERM、值保留、二次 put 文本 = `update: operation not permitted`、owned fd 名为 `sb_private_lkup`。非特权 `k3` 只断言前缀（非 root 时 bpf() 先报 EPERM，无法固定 errno），可接受。
+- K4（确认）：`selfStorageActive` → storage 对象（tc.go:1331-1334），未配置报 `parse eBPF object: no TC storage object`（loader.go:394-397 的 `E.Cause(err,"parse eBPF object")` 形态）；两个 selection 的 section/内核名/顺序对 :1339-1346；每程序独立 fd（DetachProgram 语义，loader.go:470-480）。特权用例四种 (privateIngress, reserved) 组合全加载、关一个不影响另一个。
+- K5（确认）：仅 runtime 已有 `sb_tc_deliver` 时加载 `classifier/isolated_delivery_legacy`（tc.go:961-966），用 plain 对象（:967 `loadTC`，storage attempt 亦然）；加载失败返回错误且保留旧程序（:968-970）；成功后关旧程序、关闭错误作为结果（:971-977）。`programsExposed`/`Enabled` 前置检查与 `tcpListenerMap=false` 在 listener.rs L4（已审）。aya `unload()` 会卸掉 aya 自持的 link，而 Go `Close()` 只关 fd；但 :955 保证此时程序未暴露、未挂载，结果相同（推断，读代码）。
+- K6（确认）：每次后续加载各建 `ReplacementPinDir`，drop 即删；非 bpffs 根在解析前报 `replacement eBPF map pins need bpffs at <root>: <e>`。Go 无 pin（MIGRATION.md 已登记为移植限制，§113②）。三个特权用例末尾断言 bpffs 目录为空。
+
+### 115.2 单测注释行号（确认，逐条对 /tmp/up 核对）
+tc.go:954-980、961-966、966、967、973、1325-1349、1331-1348、1343、1376-1411、1385-1401、1389-1392、1391、1392、1395-1396、1402-1411、1403；loader.go:380-481（函数止于 481）、423-447；map.go:1032-1034、1604-1616 —— 全部准确。57bf996 的修正（970→967、965→966、1393/1394→1391/1392、973-976→973、490→481、419-438→423-447）均正确。
+
+### 115.3 已知差异评估
+- V2 private lookup 非 errno 类错误用 aya 措辞（推断可接受）：Go 文本为 cilium `NewCollectionWithOptions` 链（如 `program sb_private_lkup: load program: …`），调用方只把任何错误当作 netkit 不可用 → 回退（B6 决定），不解析文本；errno 类只给裸 errno 文本，同样比 Go 少前缀。非阻塞：建议在 MIGRATION.md B7 表补一行登记 V2–V4（目前只登记 V1）。
+- V4 runtime 未加载 delivery 时不再解析对象（推断可接受）：两边都不替换、返回 nil。唯一可观察差异是 storage attempt 下 plain 对象缺 storage 专有 map 时 Go 会报 `eBPF object is missing map …`（loader.go:428-432）而这里返回 Ok；该情形需 TCP listener 注册却没有 delivery 程序，生产路径不出现。
+- V1 netkit 程序不带 expected attach type（推断可接受）：内核 `bpf_prog_load_check_attach` 对 SCHED_CLS 不看 expected_attach_type，netkit/tcx link 只校验 link 的 attach_type 与 prog type（`bpf_prog_attach_check_attach_type`），verifier 对 SCHED_CLS 返回码也不依赖它。CI 内核 CONFIG_NETKIT=y，`k4_netkit_programs_load_over_the_runtime_maps` 与 `hp2_hp4_netkit_links` 均 ok；但前者只加载不 attach，后者用的不是 aya_later 加载的程序，所以「aya 加载的 sb_nk_* 能 attach 到 netkit」尚无直接内核证据。非阻塞：建议 B2d 接线后在 hp2_hp4 风格用例里用 `load_native_programs` 的 fd 做一次 netkit primary/peer attach（MIGRATION.md 新表第 2 行已写此去向）。
+
+### 115.4 merge 9b7bb01 的 MIGRATION.md（确认）
+B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三个特权用例名；删去的三行（LoadPrivateLookup/LoadNetkitDeliveryPrograms 内核侧、direct-listener reload）现均由 K2–K5 实现并有用例，不是误删；LP2 的「reload 失败则两错误 join」行为保留在新第 1 行（`later_loads: None`）。b2d 的「B2d 替换 pin 目录需要 bpffs」节完整保留在其后。无其他登记丢失（diff b45950c..9b7bb01 只动该节）。
+
+### 115.5 CI：dispatch run 52957702771（wip/ci/b1b-b7k-privileged @57bf996）
+- core-ebpf-privileged-tc success（确认，作业日志）：`--lib --ignored` 22 passed/0 failed，含 `aya_later::tests::k2_k3_private_lookup_over_the_runtime_maps`、`k4_netkit_programs_load_over_the_runtime_maps`、`k5_direct_reload_swaps_the_delivery_program` 三个 ok；第二步 delivery 8 passed（含 hp2_hp4_netkit_links，CONFIG_NETKIT=y）。`pin_dir::tests::p2_p4_real_bpffs ... ok` 但这是 b45950c 的旧版（未真实 pin），**不能**作为 §113③ 关闭依据。
+- panel、concordd success；core、core-ebpf、core-ebpf-ext 提交本节时仍在跑 → 待读（确认）。
+
+### 115.6 结论
+**有条件通过**（代码层面确认）。必改/合入前提：
+1. b7k 须再 merge 一次 b2d 当前头 f5026dd（§113③ 真实 pin 的 p2_p4_real_bpffs；`git merge-tree` 确认干净）。真实 pin 版 p2_p4_real_bpffs 已在 b2d 的特权 run 52957800709 @f5026dd 跑过 ok（§116，确认）；merge 后对 b7k 新头再 dispatch 一次特权 CI，确认组合后 p2_p4_real_bpffs 与 K2–K5 三个特权用例仍 ok。
+2. run 52957702771 的 core、core-ebpf（fmt + 非特权 tc）、core-ebpf-ext 须全绿。
+3. 合入顺序：b7k 依赖 b2d，b2d（§113 三项关闭后）先合或与 b7k 同批、b2d 在前。
+非阻塞：V2–V4 补登记 MIGRATION.md；V1 的 netkit attach 直接内核用例留给接线；生产 `AyaLaterLoads` 构造与 private_lookup 对象字节来源归 b1b-a（T3）。零 Go 为空（确认）。
+
 ## 116. b2d §113 复核：2cd400a（①清单行号）+ b45950c（②MIGRATION.md 登记 bpffs 限制）+ f5026dd（③p2_p4_real_bpffs 真实 pin）— §113 必改全部关闭，b2d @f5026dd 通过（b2d-recheck）
 
 （§115 留给并行的 review-b7k。）审查对象：origin/wip/feat/b1b-b2d 头 f5026dd（540a62a..f5026dd 三个提交，确认）；上游对照 sing-box e04d310、sing-ebpf 57b271b。读 diff 与 CI 日志，本机未编译 b2d。
