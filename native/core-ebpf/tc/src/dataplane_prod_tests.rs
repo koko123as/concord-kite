@@ -9,6 +9,9 @@ use crate::dataplane_close::DataPlaneParts;
 use crate::delivery_backend_prod::tests::{backend, prepared, Controls};
 use crate::prepare::kernel_name;
 
+#[path = "dataplane_prod_isolated_tests.rs"]
+mod isolated_paths;
+
 fn tc_backend() -> Arc<TcBackend> {
     Arc::new(backend(&prepared(true, true), vec![(kernel_name::TC_LOCAL_ETHERNET, 21)], None, &Controls::default()))
 }
@@ -245,7 +248,7 @@ mod privileged_paths {
 
     /// A veth pair `sbv0a` / `sbv0b` (both up) and the stand-in programs; `None` when the kernel
     /// has no clsact or no cls_bpf (the plane's filter steps would fail with ENOENT, review §91).
-    fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
+    pub(super) fn setup() -> Option<(Arc<TcBackend>, Vec<OwnedFd>)> {
         sh(&["ip", "link", "add", "sbv0a", "type", "veth", "peer", "name", "sbv0b"]);
         sh(&["ip", "link", "set", "sbv0a", "up"]);
         sh(&["ip", "link", "set", "sbv0b", "up"]);
