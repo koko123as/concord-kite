@@ -445,9 +445,10 @@ impl TcInterfaceMonitor {
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
                 let mut env = SystemEnv::new(i, i.maintenance.clone());
-                let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
-                // K8: UDP NAT purge and reply socket reset (B1d); K7: cgroup reset (B1c)
+                // K8: UDP NAT purge and reply socket reset (B1d); K7: cgroup reset (B1c); cloned
+                // out before the plane is borrowed
                 let mut resets = i.network_resets();
+                let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
                 interface_updated(
                     &mut i.state,
                     &m,
