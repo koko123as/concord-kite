@@ -2396,3 +2396,18 @@ fetch 后 origin 上无 fix/r16-w8-upstream、无 L11 tcp4 修正提交（wip/fe
 - d8-status@f10f9a3：待 52963759477 build。批 28：待 52963934067 core、52962842153 core。
 - wip/feat/r16-v1-diff@d8c5c78：单测试文件，可在 wire 之后随任一批合（推断；CI 中无 CK_GOREF_BIN 即跳过）。
 - L11@0d406c0 仍不可合（tcp4）。
+
+## §131 第十七轮：§127 复核 wip/feat/b1b-l11 @4a70a82（tcp4 修正 + MIGRATION 登记）→ **通过**（review-r17）
+
+对象：4a70a82 = 0d406c0 + 单提交 `fix(core-ebpf-tc): name the accept error network tcp4 for 0.0.0.0 (L11f)`，3 文件 +58/−22（tc_listeners.rs、tc_listeners_tests.rs、MIGRATION.md）。零 Go 为空（确认）。
+
+- **§127 必改① 关闭（确认）**：新增 `listen_network(&SocketAddr)`：IPv4 unspecified → `tcp4`，其余 → `tcp`，逐字对应 sing 12cf03d common/metadata/network.go:5-9（`addr == netip.IPv4Unspecified()` 才加 `4`）；
+  调用口径 = sing-box e04d310 common/listener/listener_tcp.go:78-80 `M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr)`；TC 监听 TCP 地址 0.0.0.0 / ::（protocol/ebpf/listener.go:42-45，port `listen_address` tc_listeners.rs:275-282 一致）；
+  OpError 的 Net 来自 `l.fd.net`（Go 1.24.4 net/tcpsock.go:382）。`TcpAcceptor` 带 `network` 字段，`ProdListener::acceptor` 与 `TcpAcceptor::new` 同用 `listen_network(&local)`，三处 `AcceptFailure::new` 都传入（确认）。
+  断言：l11b/l11c/l11e 改为 `accept tcp4 0.0.0.0:1: …`；l11f 同时覆盖 v4→`tcp4`、`[::]`→`tcp`、`127.0.0.1`→`tcp`，以及 `TcpAcceptor::new` 两族的 network 字段；L11f 清单行注 network.go:5-9、listener_tcp.go:78-80、tcpsock.go:382（确认）。
+  说明：UDP 监听地址 127.0.0.1/::1 不受影响（本函数只用于 TCP accept 文本）。
+- **§127 非阻塞② 已登记（确认）**：MIGRATION.md 新节「L11 accept 循环致命错误后不关 fd」，两行写明上游行为（listener_tcp.go:124 关 fd；listener.go:146-168 之后 Close 多回 `close tcp4 …: use of closed network connection`）、现状与去向；理由「shutdown 后不再完成握手」合理（推断）。
+- **§127 非阻塞③ 关闭（确认）**：见下 run。非阻塞①（生产接线 ext accept 循环/newTCConnection/UDP）仍为 b1b-a 余项，06 行标「部分」，不挡合入。
+- run 52965346808（wip/ci/b1b-l11-2 @4a70a82）**七作业全绿含 build**（确认，作业表）；core-ebpf 日志 l11a、l11b、l11c、l11d、l11e、l11f、l11g、l11h_l11i、l11j_shutdown、l11k 均 `ok`，lib 524 passed/0 failed/22 ignored；
+  privileged-tc `l11j_prod_listener_close_ends_its_accept_loop ... ok`，22 passed/0 ignored（确认）。
+- 合入：`git merge-tree --write-tree origin/integrate/ebpf(5eca3e1，批 28+29 已推，含 wire@261e21c) 4a70a82` 无冲突（确认）。**可排批 30 首位**（wire 之后的条件已满足）。
