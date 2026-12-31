@@ -2542,3 +2542,23 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 - 注（推断）：模块头 S6a 与 05 文档行号引的是 tc_dataplane.go 而未注目录（实际在 sing-ebpf runtime/ 下），不影响。
 - 合入：对 integrate/ebpf@5eca3e1 merge-tree 无冲突（确认）。CI：已建 wip/ci/r17-d12 = c80439e（`merge: fix/r16-d12-shared-redirect (9d1c116) onto integrate/ebpf (5eca3e1) for CI`，零 Go），dispatch **run 52969585152**（21:5x 在跑）。
   可合前提：该 run 七作业全绿，core-ebpf 见 `s6a_d12_shared_redirect_selection ... ok`。integrate 可直接合 9d1c116（与 c80439e 同树）。
+
+## §137 第十七轮：fix/r16-netproxy-n1b-d6-d7 @fcbde3b（N1-b、d6、d7）→ **不通过：build 作业 tests/api.rs 24 项失败（测试桩缺 check-settings）**；产品代码对照 NetProxy 基本通过（review-r17）
+
+对象：715b860 → b3c6dfb（N1-b + d7）→ 01ef8bd（d6）→ fcbde3b（文档），15 文件 +326/−19。零 Go 为空（确认）。
+
+### 137.1 run 52966014204（wip/ci/r16-netproxy @fcbde3b）— **build failure**（确认）
+- 六作业 success（concordd 单测 135/0，含 `d6_core_check_reason_takes_the_error_line`、n1b/d7 用例），**build 作业 failure**：`api (daemon): 24 check(s) failed`（tests/common/mod.rs:175），每个 regen 写入都回 `{"error": "配置检查失败：脚本没有任何输出", "ok": false}`，如 settings-subdns、settings-check-ok、settings-bypass-cn、settings-fake6-prefer、settings-ebpf-shared/app-mode/dns-upstreams/dns-mode 均 400；settings-check-fail 期望 `核心配置检查失败：stub` 也得到同一句。
+- 根因（确认）：api 测试里 `concordd service` 由多调用桩 `tests/common/stub.rs::api_service`（:204-231）扮演，它没有 `check-settings` 分支，`_ => {}` 无输出 → `check_before_save` 走 `配置检查失败：脚本没有任何输出`。本分支只改了 tests/api.rs:197 写进 `scripts/concord.sh` 的 sh 桩字符串（该桩在这条路径上不被调用，推断为旧桩残留），没改 stub.rs。
+- **必改①（阻塞，指派 netproxy 作者/机动）**：stub.rs `api_service` 加
+  `"check-settings" => if rec_file("check.fail").exists() { out("ERROR 核心配置检查失败：stub\n") } else { let _ = fs::copy(arg(args, 1), rec_file("check.ini")); out("OK 配置检查通过\n") }`（rec_file = STUB_DIR，与 api.rs 的 `t.join("check.fail" / "check.ini")` 同目录，确认 stub.rs:135-137）；
+  api.rs:197 的 sh 桩改动若确认无用就回退，避免两份桩不一致。送审前须跑与 CI build 作业相同的 `cargo test --release --tests`（tests/api.rs），新 run 七作业全绿。
+
+### 137.2 产品代码（确认，除注明推断）
+- **N1-b**：`validate_ebpf_for_gen` 只在 gen（`eb_check_settings`）启用 cgroup 路径检查，位置在 data plane 之后、DNS 模式之前；条件与文本逐字同 NetProxy dfa0788 src/netproxyd/internal/inbound/ebpf.go:29-31（非空且（plane≠cgroup 或不以 `/` 开头）→「本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面」），空 plane 按默认 socket_assign（ebpf.go:95-100 同）。面板 API 仍用 `validate_ebpf`（用户拍板方案③，理由已写）。单测 n1b_* 覆盖顺序与两入口。
+- **d7**：上限 `MAX_ANDROID_USER = ((u32::MAX-1)-(100000-1))/100000 = 42948`，同 sing-box e04d310 protocol/ebpf/config.go:181-185；首个越界项报错（Go 循环首个返回）。文本 `invalid include-android-user: N` 与 core-ebpf config.rs:244 / docs/ebpf-config.md:115 一致，上游原文为 `include_android_user`（下划线），属 kite 既有键名约定（推断可接受，不改）。gen 前再校一次以免 eb_spec 解析静默丢弃。`user:包名` 名单仍 ≤21473（§109 不变）。
+- **d6**：regen 键有实际变化才检查（`changes_regen_key`）；候选 = 现 settings.ini 拷贝 + 本次写入（跳过 virtual 键），`service check-settings` = `concordd gen`（`CONCORD_GEN_CHECK_SETTINGS` 指向候选，输出 run/profile.check.yaml）+ `concord -t -c … --android`（60s 限时），失败回 400、不写不 apply；对照 NetProxy host/config.go:169-197（CreateTemp 候选 → validateInboundTree）与 config_validation.go:20-41（Prepare 到临时 runtime 目录 → checkPreparedConfiguration）思路一致。检查模式下 mode.rs 不记 genDirect、kite-bypass.txt / kite-cn 只在缺失时写（确认，gen.rs generate 内只有这两处写与 providers 建目录）。
+- 非阻塞（推断）：② 候选文件名固定 `run/settings.check.ini`，两个并发保存会互相覆盖（NetProxy 用 `os.CreateTemp`）；建议加 pid/序号或沿用 API 已有的串行锁说明。③ MIGRATION.md 新行是空行后的孤立表格行，接在 pin_dir 节下，缺小节标题与表头，建议补「## concordd：d7 include-android-user 上限」标题+表头。④ 检查在 run 目录下跑 `concord -t`，相对路径（rule-set、providers）行为需真机验证（作者已注明）。
+- merge-tree 对 integrate/ebpf@5eca3e1 无冲突（确认）。
+
+**结论：不通过**（仅因 CI build 失败，产品逻辑可在修①后直接复核）；修①后新 run 全绿即可通过，不需要重审产品代码。
