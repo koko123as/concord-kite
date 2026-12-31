@@ -91,6 +91,7 @@ pub mod routing_netlink;
 pub mod rtnl_monitor;
 pub mod shared_flow;
 pub mod shared_flow_release;
+pub mod shared_flow_sweep;
 pub mod shared_network;
 pub mod shared_network_policy;
 pub mod sweep_diagnostics;
