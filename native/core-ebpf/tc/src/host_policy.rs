@@ -30,10 +30,10 @@
 //!   behaviour to keep): the error is the update error alone, with no rollback mark, which is what
 //!   `policyUpdateError(err, nil)` means (map.go:455-458). Tests `ha2_first_add_failure_*` and
 //!   `ha3_*_rollback_ok`.
-//! - HA7: Go leaves `b.control.Flags` at the new value when it invalidates; here the control
-//!   value is already the previous one (the shared `TcControlState::update` restores it), so the
-//!   disable write publishes the old host flags. The data path is off either way and the backend
-//!   refuses everything but Disable / Close until it is rebuilt.
+//! - HA7: when the restore fails Go leaves `b.hostIPv4/6` and `b.control.Flags` at the new
+//!   values (tc.go:1229-1264), so `invalidateLocked` writes `{enabled 0, new host flags}`; the
+//!   port does the same (`TcControlState::set_unpublished` before the invalidate). Test
+//!   `ha7_failed_restore_invalidates_with_the_new_flags`.
 
 use std::collections::HashSet;
 use std::hash::Hash;
