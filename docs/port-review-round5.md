@@ -3320,3 +3320,28 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 定案①落实：`append_backend_selections(target, prefix, states)` 为唯一入口，循环体调 `core_ebpf_tc::dataplane_prod::ebpf_backend_selection`；`diagnostics_tc_extra::{backend_selection, append_tc_selections}` 删除，`apply` 调入口传 `"tc."`；X2 断言不删，改经入口（`tc.attach` 键）测；A1 私有 `fallback_attempt` 保留——self-bypass 块自身的 attempts（diagnostics_snapshot.go:82）仍用它（判断，§167 建议删它时未计这处调用）（确认）。
 - 顺带：c610350 的 d1 单测一行超 120 列，ext 不在 core-ebpf workspace（Cargo.toml exclude），CI fmt 不查；合并提交里一并 rustfmt（确认）。
 - 预跑：本机 core-ebpf-config 267/0、`cargo fmt --all --check` 过、core-ebpf-tc 见队列；ext 本机无 core-src 编不了，以 run 52990869996（jobs=all）为准（确认）。
+
+## §178 第二十轮：复审 B6 需修 @4091ab7（§172）；审 B6 B3 第二段 @a6bbba3（route_localnet 租约 L1–L9、恢复记录 R1–R8、生产 kernel P1–P4）（机动-r20 第 2 段，约 23:50 CST）
+
+### 4091ab7（merge integrate/ebpf 99f725a）
+- `SystemEnv::new(i: &Interfaces, maintenance)` 保留；唯一字面量在 `from_parts`，`shared_reconcile_failures` 默认 None；`counting_shared_failures(self, &Arc<AtomicU64>)` 只链在 Updater 更新轮（interfaces.rs:231）与 monitor 回调（:417），健康检查 `SystemEnv::new(i, None)` 不计数——与 §172 要求一致（确认读码）。**§172 需修已解决**。
+- 与批 35 头 77fd9f2 试合：只有 `ext/src/interfaces.rs` 冲突（确认 merge-tree）：B1c 的 `SystemEnv.cgroup` 字段 / `new` 里 `cgroup: i.cgroup.clone()` / `update_cgroup_host_addresses` 与 B6 的 `shared_reconcile_failures` / `from_parts` / `shared_reconcile_failed` 三处，取并集即可：`from_parts` 增 `cgroup` 参数（或 `new` 里 `Self { cgroup: i.cgroup.clone(), ..Self::from_parts(..) }`），两个 trait 方法并存（推断，未实际编译）。
+
+### a6bbba3
+| # | 对照（sing-ebpf 57b271b runtime/） | 结论 |
+|---|---|---|
+| L1–L9 | sysctl_lease.go:37-172 键 FNV-64a、claim 有租约且读到 "1" 直接返回、先锁后 ensure、changed→"0"/持租约→沿用/首次→继承非 "-"、无则看恢复记录、record 失败 join restore、renew 先取新再关旧、失败且 changed 无租约 join forget+restore；release 末位且非 "-" 才 restore+forget 再关租约；列不出租约不恢复 | 一致（确认逐分支对读） |
+| R1–R7 | localnet_restore.go:19-170 记录路由形状、回读 index、foreign 冲突、replace、recorded/forget/reclaim（非记录跳过、链路不在或优先级不符删、无他人租约才恢复再删、跨记录 join） | 一致（确认）；小差（非阻塞，推断）：Go reclaim 对 `restoreSharedRewriteLocalnet` 的 `os.ErrNotExist` 整体忽略（含写入时文件消失），这里只在读时 NotFound 返回 Ok，读后写前接口消失会报错——竞态窄，记录不改 |
+| R8 | 记录路由请求/解码 | 读码一致（确认）；dump 只带 family、用户态过滤，与 routing_netlink 同法 |
+| P1–P4 | shared_rewrite_dataplane.go:478-487、:627-729（clsact 半）、:651/:789 | 一致（确认）；P4 读错文字为 io::Error 已登记 |
+- **a6bbba3 通过**。CI：wip/ci/r20-b6-dataplane-1 run 52991304563（@3bee976，读时在跑）。B6 入下一批条件：该 run ext/core-ebpf/privileged-tc 绿 + 合批时按上面并集解 interfaces.rs 后实际编译。
+
+## §179 第二十轮：审 B5 第 5 步 @9d3c1d1（setupLocalRoutes SL1–SL4）；§175 定级修正（机动-r20 第 2 段）
+- SL1 前缀选择 = redirect_route.go:39-46 + ipv6.go:5-15（IPv4 有则加；IPv6 需 local cgroup+localIPv6 或 shared rewrite+sharedIPv6，且已选前缀）（确认）；阶段门 `local_cgroup() || shared_rewrite()` 与 cause `configure eBPF redirect routes` 在 runtime-core start.rs:308/:331，对 lifecycle_start.go:113-117（确认）。SL2 失败原样返回不注册、SL3 依赖序在 process tracker 前、SL4 Close 后 IsClosed 才释放（redirect_route.go:55-64）（确认读码）。**9d3c1d1 通过**。
+- **§175 定级修正**：`git grep ReconcileInterfaceRoutes` 在 sing-box e04d310 非测试代码中无调用（确认），9d3c1d1 也据此不调用。故 §175 的 DUMP_INTR 问题当前不可达，从「需修（中等）」降为「接线前必修（非阻塞）」：谁将来接入 reconcile（上游若跟进）时一并改走 netlink_dump.rs。B5 IR1–IR14 可随 B5 入批。
+
+## §180 第二十轮：审 A3 cgroup 挂载 T1–T9 @d72f064、启动编排 D3 @f1dc222（机动-r20 第 2 段）
+- T1–T9 对 cgroup_attachment.go:511-617、:41-50、:135-155，cgroup_getpeername.go:38-41，cgroup_maps.go:306-313：socket_release 先挂、LINK_CREATE→不可用错误集（ENOTSUP=EOPNOTSUPP）回退 legacy（允许替换 netd 占位）、getpeername 槽对链接或 legacy 的不可用错误都跳过、其他失败先 detach 再报 `attach eBPF cgroup programs: <kernel 名>: …`、UDP 清理未挂报 EINVAL；detach 逆序、链接关闭无论成败都遗忘、displaced 恢复失败保留、ENOENT/ESRCH 视为已拆（确认逐条）。
+- 同 §176 的文字问题：`detach_programs` 多错误 `join(" | ")` 缺括号/不去重（Go `E.Errors`），并入 §176 给编码 2 的需修一起改用 `join_errors`（确认）。
+- D3 `start_cgroup_data_plane`：监听器→prepare→publish+注册→`initialize_cgroup_host_addresses`→`LoadPrograms(selectedPort)`，与 lifecycle_start.go:272-290 同序（Go 这里也不调 Attach）（确认）；cgroup 后端 hook 注册在 cgroup 监听器 hook 之前、二者都在 TC hook 前，满足定案③并有 d3_* 单测断言顺序（确认读码）。定案④（释放读取器 join）尚未涉及。
+- **d72f064 逻辑通过（文字随 §176 修）、f1dc222 通过**。CI：wip/ci/r20-cgroup-backend-2 run 52991543156（@f1dc222，读时在跑）。
