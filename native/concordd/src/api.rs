@@ -628,6 +628,17 @@ fn settings(c: &Ctx) -> R {
             Some(d) => def.validate(d, v).map_err(|e| bad(&e))?,
         }
     }
+    // a write to the eBPF inbound's keys: the checks across keys (NetProxy validateEBPF, run when
+    // the inbound section is saved: host/config_validation.go:25) on the settings as this write
+    // would leave them, also before anything is written
+    if lines.iter().any(|(k, _)| k.starts_with("EBPF_")) {
+        let now = Ini::load(&sp);
+        let after = |k: &str| match lines.iter().rev().find(|(x, _)| x == k) {
+            Some((_, v)) => Some(v.clone()),
+            None => now.raw(k).map(str::to_string),
+        };
+        crate::settings::validate_ebpf(&after).map_err(|e| bad(&e))?;
+    }
     let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {

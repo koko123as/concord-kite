@@ -499,6 +499,34 @@ pub fn def_list(def: &str, name: &str) -> Option<String> {
     })
 }
 
+/// NetProxy validateEBPF's checks across keys (dfa0788 src/netproxyd/internal/inbound/ebpf.go:13-71)
+/// that the per-key kinds cannot see, over the settings as they would be after a write (`raw`: a
+/// key's value as written, `None` when unset; empty or unset reads as settings.def's default, the
+/// way gen.rs `setting` reads it for the listener). NetProxy runs them on
+/// the whole inbound section before it saves anything (host/config_validation.go:25 ->
+/// inbound/config.go:77-92 -> :225); the messages are NetProxy's.
+///
+/// Not ported here (decision, see the review notes): ebpf.go:28-30 (a cgroup path needs the cgroup
+/// data plane and must be absolute) — EBPF_LOCAL_CGROUP_PATH is not editable from the panel, so the
+/// check would refuse every later data-plane change with no way to clear the path there; the core
+/// still refuses such a listener (protocol/ebpf/config.go:123-131). The other checks of
+/// validateEBPF are per key (Kind) or do not apply (Android user / UID lists are built by gen.rs).
+pub fn validate_ebpf(raw: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let get = |k: &str| raw(k).filter(|v| !v.is_empty()).or_else(|| def_default(DEF, k)).unwrap_or_default();
+    let on = |k: &str| get(k) == "1";
+    let (local, shared) = (on("EBPF_LOCAL_ENABLED"), on("EBPF_SHARED_ENABLED"));
+    // ebpf.go:14-17 (ebpf.path_required)
+    if !local && !shared {
+        return Err("本机或共享网络至少需要启用一条 eBPF 数据路径".into());
+    }
+    // ebpf.go:46-48 (ebpf.shared_interface_required); an empty value is the default (wlan2), so
+    // only a value of blanks leaves the list empty
+    if shared && get("EBPF_SHARED_INTERFACE").split_whitespace().next().is_none() {
+        return Err("启用共享网络时至少需要一个下游接口".into());
+    }
+    Ok(())
+}
+
 /// `settings default KEY`: its value, one leading and one trailing quote removed
 pub fn def_default(def: &str, key: &str) -> Option<String> {
     def.lines().find_map(|l| {
@@ -1718,5 +1746,46 @@ mod tests {
         assert_eq!(i.raw("A"), Some("x y"));
         assert_eq!(i.raw("B"), Some("1"));
         assert_eq!(i.raw("C"), None);
+    }
+
+    /// NetProxy inbound/ebpf.go:14-17 and :46-48 over the settings after a write (validate_ebpf)
+    #[test]
+    fn ebpf_cross_key_checks_follow_netproxy() {
+        let check = |pairs: &[(&str, &str)]| {
+            let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            let ini = Ini::parse(&text);
+            validate_ebpf(&|k: &str| ini.raw(k).map(str::to_string))
+        };
+        // the shipped defaults: local on, shared off
+        assert_eq!(check(&[]), Ok(()));
+        // ebpf.go:14-17: neither path
+        assert_eq!(check(&[("EBPF_LOCAL_ENABLED", "0")]).unwrap_err(), "本机或共享网络至少需要启用一条 eBPF 数据路径");
+        assert_eq!(
+            check(&[("EBPF_LOCAL_ENABLED", "0"), ("EBPF_SHARED_ENABLED", "0")]).unwrap_err(),
+            "本机或共享网络至少需要启用一条 eBPF 数据路径"
+        );
+        // either path alone is enough (the default shared interface is wlan2)
+        assert_eq!(check(&[("EBPF_LOCAL_ENABLED", "0"), ("EBPF_SHARED_ENABLED", "1")]), Ok(()));
+        // ebpf.go:46-48: shared on with no downstream interface (blanks only)
+        for blank in ["\" \"", "\"  \""] {
+            assert_eq!(
+                check(&[("EBPF_SHARED_ENABLED", "1"), ("EBPF_SHARED_INTERFACE", blank)]).unwrap_err(),
+                "启用共享网络时至少需要一个下游接口",
+                "{blank:?}"
+            );
+        }
+        // empty is settings.def's default (wlan2), as gen.rs reads it; so is an empty switch (1 / 0)
+        for empty in ["\"\"", ""] {
+            assert_eq!(check(&[("EBPF_SHARED_ENABLED", "1"), ("EBPF_SHARED_INTERFACE", empty)]), Ok(()));
+            assert_eq!(check(&[("EBPF_LOCAL_ENABLED", empty)]), Ok(()));
+        }
+        // shared off: the interface list is not looked at (NetProxy checks it only when shared is on)
+        assert_eq!(check(&[("EBPF_SHARED_ENABLED", "0"), ("EBPF_SHARED_INTERFACE", "\" \"")]), Ok(()));
+        // ebpf.go:14 comes first
+        assert_eq!(
+            check(&[("EBPF_LOCAL_ENABLED", "0"), ("EBPF_SHARED_ENABLED", "0"), ("EBPF_SHARED_INTERFACE", "\" \"")])
+                .unwrap_err(),
+            "本机或共享网络至少需要启用一条 eBPF 数据路径"
+        );
     }
 }
