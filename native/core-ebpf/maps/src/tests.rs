@@ -329,3 +329,15 @@ fn test_map_scan_budget_integration() {
         assert!(complete, "scan never completed (fallback={fallback})");
     }
 }
+
+// N-E1: Errno Display is Go syscall.Errno.Error() — syscall_unix.go:110-118 over
+// zerrors_linux_arm64.go:1633-1765 (EBADF :1642, EOPNOTSUPP :1726, ENOMEM :1645), and
+// `errno N` outside the table (524 = ENOTSUPP, map.go::linuxErrnoNotSupported).
+#[test]
+fn errno_display_is_go_text() {
+    assert_eq!(ERR_BACKEND_CLOSED.to_string(), "bad file descriptor");
+    assert_eq!(Errno(libc::EOPNOTSUPP).to_string(), "operation not supported");
+    assert_eq!(Errno(libc::ENOMEM).to_string(), "cannot allocate memory");
+    assert_eq!(Errno(524).to_string(), "errno 524");
+    assert_eq!(format!("update: {}", Errno(libc::ENOENT)), "update: no such file or directory");
+}

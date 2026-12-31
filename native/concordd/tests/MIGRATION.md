@@ -505,3 +505,15 @@ kite 的 listener 配置写 `bypass-rule-set`，故按 docs/ebpf-config.md §3 �
 未删用例；以下断言只改文本：`config/src/bypass_rule_set_tests.rs` 3 处、`config/src/ruleset.rs` 测试内 scope 名、
 `tc/src/bypass_host_tests.rs` 2 处、`runtime-core/src/start/tests.rs` 1 处。V6 差分 `config/tests/goref_bypass_rule_set.rs`
 登记第二处映射（把 `.bypass-rule-set` 映回 Go 的 `.bypass_rule_set` 后比较），须复跑。
+
+## core-ebpf：B6 errno 文本按 Go（fix/errno-go-text、fix/errno-go-text-b、N-B6b）
+
+决定：按 NetProxy（sing-ebpf 57b271b + sagernet/netlink b006b90 + cilium/ebpf 862b60f0fc93）。errno 文本是 Go
+`syscall.Errno.Error()`（syscall_unix.go:110-118 over zerrors_linux_arm64.go:1633-1765，probe `go_errno`），不是 Rust
+`io::Error` 的 C 库文本（"Operation not permitted (os error 1)"，musl 措辞还不同）。理由：定案 1，设备端（musl）文案与 Go 一致。
+
+| 原用例 / 行为 | 新位置 | 说明 |
+|---|---|---|
+| `tc/src/delivery_tests.rs` d3、d7、d9、d10、d13、d16、d21 断言里的 `"<C 库文本> (os error N)"`（EPERM/EOPNOTSUPP/EBUSY/ENOENT/EIO） | 同名用例，期望改为 Go 文本（`operation not permitted`、`operation not supported`、`device or resource busy`、`no such file or directory`、`input/output error`） | 生产代码文本来自 742ab3d（netlink `NlError` 与 `assignment_store::errno_text` 用 go_errno）；sagernet/netlink nl/nl_linux.go:568 `syscall.Errno(-errno)`；用例数与意图不变 |
+| `probe/src/bpf.rs` errno_text 的 `524 => "unknown error 524"` | `bpf::tests::errno_text_follows_the_go_call_path` | 原无断言；bpf(2) 路径按 cilium wrappedErrno 为 "operation not supported"，非 bpf 调用为 "errno 524"（7730e51） |
+| `probe/src/bpf.rs` `classifications_follow_cilium` 的 `"map type LPMTrie: operation not permitted"` | 同名用例，期望改为 `"detect support for LPMTrie: operation not permitted"` | N-P1：cilium internal/feature.go:152-155 不确定结果的文案，经 sing-ebpf kernel_probe.go:519-521 `Probe was inconclusive: ` 用户可见；程序类型/helper 探测另加 `load program: `（prog.go:540、:589，internal/errors.go:79），helper 名为 asm.BuiltinFunc 的 `Fn…`（prog.go:214-216）；新增 EPERM 内存锁提示用例（prog.go:551-556） |

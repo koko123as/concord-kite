@@ -453,7 +453,7 @@ fn d3_names_skip_taken_and_stop_on_errors() {
     k.host.insert("sbt23450003".into(), DeliveryLinkInfo::default());
     assert_eq!(next_tc_delivery_names(&mut k).unwrap().0, "sbt23450004");
     k.fail.insert("link_by_name".into(), kernel_err(libc::EPERM));
-    assert_eq!(next_tc_delivery_names(&mut k).unwrap_err().message, "Operation not permitted (os error 1)");
+    assert_eq!(next_tc_delivery_names(&mut k).unwrap_err().message, "operation not permitted");
     k.fail.clear();
     k.seq = 0xffff_0000;
     // the sequence wraps at 16 bits
@@ -555,7 +555,7 @@ fn d7_netkit_request() {
     assert_eq!((t, f), (16, 0x1 | 0x400 | 0x200 | 0x4));
     assert_eq!(
         netkit_pair_error(&kernel_err(libc::EOPNOTSUPP)).message,
-        "create netkit L2 pair: Operation not supported (os error 95)"
+        "create netkit L2 pair: operation not supported"
     );
 }
 
@@ -660,7 +660,7 @@ fn d9_candidate_creation_errors_own_nothing() {
     k.fail.insert("add_pair".into(), kernel_err(libc::EOPNOTSUPP));
     let (l, r) = create(&mut k, &mut b, PairKind::Netkit);
     assert!(l.is_none());
-    assert_eq!(r.unwrap_err().message, "create isolated TC netkit pair: Operation not supported (os error 95)");
+    assert_eq!(r.unwrap_err().message, "create isolated TC netkit pair: operation not supported");
     assert_eq!(k.log[k.log.len() - 3..], ["udev_begin:sbt23450001", "add_pair:netkit@host", "udev_close"]);
     let mut k = FakeKernel::new();
     k.ns_closed = true;
@@ -697,7 +697,7 @@ fn d10_candidate_owns_the_pair_after_creation() {
     k.fail.insert("set_dormant".into(), kernel_err(libc::EPERM));
     k.fail.insert("link_set_up".into(), kernel_err(libc::EBUSY));
     let (l4, r) = create(&mut k, &mut b, PairKind::Veth);
-    assert_eq!(r.unwrap_err().message, "Device or resource busy (os error 16)");
+    assert_eq!(r.unwrap_err().message, "device or resource busy");
     assert!(l4.is_some());
     let i = |s: &str| k.log.iter().rposition(|e| e.starts_with(s)).unwrap();
     assert!(i("udev_wait") < i("link_by_name:sbt") && i("set_dormant:10") < i("link_set_up:10"));
@@ -885,7 +885,7 @@ fn d13_configure_isolated_peer() {
     assert!(l.configure_isolated_peer(&mut k, true).is_err());
     k.file_err.clear();
     k.files.remove(&tc_interface_sysctl_path("all", "rp_filter"));
-    assert_eq!(l.configure_isolated_peer(&mut k, true).unwrap_err().message, "No such file or directory (os error 2)");
+    assert_eq!(l.configure_isolated_peer(&mut k, true).unwrap_err().message, "no such file or directory");
 }
 
 fn health_ready(k: &mut FakeKernel, l: &mut Link) {
@@ -994,7 +994,7 @@ fn d16_repair_isolated_replacement_cases() {
     assert_eq!((c, rep), (true, false));
     assert_eq!(
         r.unwrap_err().message,
-        "(keep TC eBPF redirect link dormant: Operation not permitted (os error 1) | No such file or directory (os error 2))"
+        "(keep TC eBPF redirect link dormant: operation not permitted | no such file or directory)"
     );
     // a dead pair
     k.host.clear();
@@ -1160,13 +1160,13 @@ fn d21_clean_host_link() {
     assert!(!changed);
     assert_eq!(
         r.unwrap_err().message,
-        "(remove foreign network configuration from TC eBPF redirect link: Operation not permitted (os error 1) | list routes of TC eBPF redirect link: Input/output error (os error 5))"
+        "(remove foreign network configuration from TC eBPF redirect link: operation not permitted | list routes of TC eBPF redirect link: input/output error)"
     );
     k.fail.clear();
     k.fail.insert("addr_list".into(), kernel_err(libc::EIO));
     assert_eq!(
         l.clean_host_link(&mut k).1.unwrap_err().message,
-        "list addresses of TC eBPF redirect link: Input/output error (os error 5)"
+        "list addresses of TC eBPF redirect link: input/output error"
     );
 }
 

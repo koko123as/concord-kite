@@ -29,9 +29,12 @@ pub const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Errno(pub i32);
 
+/// Go `syscall.Errno.Error()` (syscall_unix.go:110-118 over zerrors_linux_arm64.go:1633-1765):
+/// map.go::mapOperation returns the raw `unix.Errno`, so the text is Go's table, not the C
+/// library's ("Operation not supported (os error 95)", musl's "Out of memory", "unknown error 524").
 impl std::fmt::Display for Errno {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&std::io::Error::from_raw_os_error(self.0).to_string())
+        f.write_str(&core_ebpf_probe::go_errno::go_errno_text(self.0 as i64))
     }
 }
 
