@@ -2,7 +2,7 @@
 //! `internal/core/cgroup_runtime.go:41-195` `UDPStateDiagnostics`, `CgroupDiagnostics`,
 //! `Diagnostics`, `udpStateDiagnosticsLocked`, `udpRecoveryConsumeModeString`), what the listener's
 //! `GET /ebpf` reads for a local cgroup data plane (sing-box 8fcc403
-//! `protocol/ebpf/diagnostics_snapshot.go:100-116`, :157-165).
+//! `protocol/ebpf/diagnostics_snapshot.go:102-118`, :157-165).
 //!
 //! Behaviour list (each has a test in `cgroup_diagnostics_tests.rs`):
 //! - CD1 no backend (`b == nil`) is closed with attach mode, UDP time and UDP storage `disabled`
