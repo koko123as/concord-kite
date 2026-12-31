@@ -629,7 +629,7 @@ fn control_value_layout() {
 }
 
 /// BL1–BL5, BL8 over the kernel: the built-in object takes the plan, the classifiers load and
-/// the population lands in the maps (privileged job; skipped without the object or root).
+/// the population lands in the maps (privileged job; skipped without KITE_EBPF_PRIV=1, fails without the object).
 #[test]
 #[ignore]
 fn bl_prepare_over_the_kernel() {
@@ -637,10 +637,9 @@ fn bl_prepare_over_the_kernel() {
         eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
         return;
     }
-    let Some(object) = built_in_shared_network_object() else {
-        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
-        return;
-    };
+    let object = built_in_shared_network_object().expect(
+        "KITE_EBPF_PRIV=1 but no shared_network.o is built in (CORE_EBPF_TC_OBJ_DIR): this privileged test must run, not skip",
+    );
     let pin = || crate::pin_dir::ReplacementPinDir::create();
     let cfg = SharedRewriteConfig { policy: full_policy(), ..config() };
     let mut b = prepare_shared_packet_rewrite_prod(&cfg, Some(object), &crate::process_lpm_check, &pin).unwrap();
@@ -661,7 +660,7 @@ fn bl_prepare_over_the_kernel() {
 /// JB4 over the kernel (B6 SE6): sing-ebpf c897f17 `shared_network_flow.go::sharedStat (544-566)`
 /// on the built-in object's per-CPU `shared_stats`: every counter of a fresh backend reads 0; a
 /// counter is the sum of its per-CPU values (wrapping as Go's uint64); an index past the map is
-/// an error (privileged job; skipped without the object or root).
+/// an error (privileged job; skipped without KITE_EBPF_PRIV=1, fails without the object).
 #[test]
 #[ignore]
 fn jb4_shared_stat_sums_per_cpu_values_over_the_kernel() {
@@ -670,10 +669,9 @@ fn jb4_shared_stat_sums_per_cpu_values_over_the_kernel() {
         eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
         return;
     }
-    let Some(object) = built_in_shared_network_object() else {
-        eprintln!("skipped: no shared_network.o in CORE_EBPF_TC_OBJ_DIR");
-        return;
-    };
+    let object = built_in_shared_network_object().expect(
+        "KITE_EBPF_PRIV=1 but no shared_network.o is built in (CORE_EBPF_TC_OBJ_DIR): this privileged test must run, not skip",
+    );
     let pin = || crate::pin_dir::ReplacementPinDir::create();
     let mut b = prepare_shared_packet_rewrite_prod(&config(), Some(object), &crate::process_lpm_check, &pin).unwrap();
     let rt = b.runtime().unwrap();
