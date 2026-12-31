@@ -3568,3 +3568,21 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **9866035、58ac31f、a757a8a、1c4d3af 通过。** 待补：PK12 mark 探测移植。
 - 批 38：wip/integrate/batch38 @cceca57（02a5229 + merge 1c4d3af，无冲突，零 Go）；本机 fmt --check、tc --lib 936/0/44（确认）；预跑 run 53011185450（wip/ci/r22-batch38-1，jobs=all）已起。
 - 预跑 run 53011185450（@cceca57，jobs=all）七作业全 success，build daemon 141/0、cgi 68/14 = 登记 14 项（VERDICT OK）；批 37 PR run 53009883593 全绿后快进推 integrate/ebpf 02a5229 → cceca57，PR run 53014125510 自动起（确认）。**批 38 已推入。** 下一节 §188。
+
+## §188 第二十二轮：批 39 审查（udp-recovery-diag 5a8dc20、selfbypass join2 1d6f858）（编码3+机动-r22，约 03:00 CST）
+注：本节审查人与作者同为编码3 线（本轮编码3 兼机动），独立性弱于常规（推断）；结论以逐行对读为据。
+
+### 5a8dc20 N9/N10/UR22（cgroup 恢复诊断；dc43613 rebase 到 cceca57）
+- UR22 `apply_cgroup_recovery_diagnostics` 对 diagnostics_snapshot.go:336-363 逐字段：Scans/ScannedEntries/CandidateDuplicates(=ReleasedSocketDuplicates)/ReclaimedSockets/SkippedScans/LastSkipReason/Failures/Pressure/PressureActivations/NamespaceChecks/SocketDumps/DumpCookies/NamespaceTimeNS/DumpTimeNS/Backend/FallbackReason/ReconcileIntervalNS/DestroyEvents/DestroyReclaimed/DestroyLossIncidents/DestroyQueueOverflows/DestroyReaderFailures，及 ringbuf drops(+known)/deadline overflows/reader failures/三个 sweep 计数——一致（确认）。单测 ur22 每字段不同值，且断言不碰 last_error 与 queue_overflows（确认）。
+- N9 对 :252-256：overflow 计数每次写、时间仅非零时写（`CgroupRecoveryOverflow::apply`）——一致（确认）。Rust 在 S15 之后写，字段互不相交，顺序无影响（推断）。
+- N10 对 :334-336：只在 `i.cgroup`（cgroupBackend）存在时读调度器；Rust 在 interfaces 锁内只克隆 slot，释放后再取 slot 自己的锁——避免锁嵌套（确认读 view()）。
+- rebase 冲突（S15 tc_extra/sweep 与 N9/N10 字段相邻）取并集；diagnostics_tc_extra.rs「Not ported :252-256」改指 N9（确认）。
+- CI：run 53014865790（wip/ci/c3-diag-1）core-ebpf、privileged-tc 绿，ext 绿（确认）。本机 config 314/0（确认）。
+
+### 1d6f858 selfbypass 另两处 join
+- bpf_permission.rs（bpf_permission.go:163-165）`E.Errors(err, E.Cause(memlockErr, "remove memlock limit"))` 改走 crate::error::join + cause：文字仍为 `(err | remove memlock limit: …)`（原测试不变即证，确认）；二次解释因 join 展开去重而幂等（新测，确认）；is_eperm 改读 crate::error::errno，能穿过 MultiError/Caused/ErrnoMessage/BpfPermissionError，覆盖原 errno_of 两分支（确认读 error.rs:94-115）。
+- real.rs cgroup_mark_probe.go `E.Errors(retErr, attached.Close())` 抽 join_probe_and_close：单错原样、双错 `(a | b)` 且 errno 可达、同文去重——与 sing multi.go:24-38 一致（确认，新测）。
+- 本机 selfbypass 117/0/9（确认）。
+
+- **5a8dc20、1d6f858 通过。** 未入批：wip/feat/r22-cgroup-udp-prod（含编码2 77293a4/a0fc974，未审，等编码2 批次）。
+- 批 39：wip/integrate/batch39 @1d10a41；预跑 run 53018535386（jobs=all）已起。
