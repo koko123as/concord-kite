@@ -45,6 +45,13 @@ pub struct TcObjectBytes<'a> {
     pub tc_storage: Option<&'a [u8]>,
 }
 
+/// N3: the TC objects built into this binary. None yet: embedding the ebpf-progs `tc` /
+/// `tc_storage` objects (a build step like the root crate's `CORE_EBPF_BPF_OBJ`) is still to do,
+/// so a production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
+pub fn built_in_tc_objects() -> Option<TcObjectBytes<'static>> {
+    None
+}
+
 /// The `*SelfBypass` calls `PrepareTCWithSelfBypass` makes.
 pub trait SelfBypassTc {
     /// `PreparedMap()`

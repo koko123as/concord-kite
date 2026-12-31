@@ -26,8 +26,7 @@ use core_ebpf_runtime_core::retry::{ComponentOutcome, TcUpdateOutcome};
 use core_ebpf_tc::bypass_host::{LoopRuleSets, NotifySlot, RuleSetHost};
 use core_ebpf_tc::interfaces::{
     interface_drift_check_interval, interface_updated, tc_interface_health_check, update_tc_interfaces, ChannelSource,
-    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcDataPlaneOps,
-    TcInterfaceState,
+    InterfaceEnv, InterfaceMonitor, LoopChannel, NetworkResetHooks, SharedDataPlaneOps, TcInterfaceState,
 };
 use core_ebpf_tc::monitor::{run_tc_interface_monitor_with_policy_warnings, TcInterfaceUpdater};
 use core_ebpf_tc::outcome_history::TcOutcomeHistory;
@@ -35,9 +34,11 @@ use core_ebpf_tc::rtnl_monitor::{
     CallbackId, DefaultInterface, DefaultInterfaceMonitor, MonitorLevel, MonitorLog, NetworkUpdateMonitor,
     NetworkUpdates,
 };
+use core_ebpf_tc::tc_start::{CurrentTcBackend, TcRuntime};
 
-/// The data plane a round reconciles (b.2), boxed behind the trait.
-pub type TcPlane = Box<dyn TcDataPlaneOps + Send>;
+/// The data plane a round reconciles (b.2): the TC runtime (`tcRuntime`, B2d), whose loop view is
+/// [`TcRuntime::as_ops`].
+pub type TcPlane = Box<dyn TcRuntime>;
 /// The shared packet-rewrite data plane (b.6).
 pub type SharedPlane = Box<dyn SharedDataPlaneOps + Send>;
 
@@ -48,6 +49,9 @@ pub struct Interfaces {
     pub shared: Option<SharedPlane>,
     /// `requestTCAssignmentMaintenance` (set while the janitor runs).
     pub maintenance: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// `tcBackend()` under its own lock (`tcDataPlaneAccess`), republished whenever `tc` changes,
+    /// so the janitor and the rule sets never take this lock for it (review §113).
+    pub tc_backend: CurrentTcBackend,
 }
 
 impl Interfaces {
@@ -56,12 +60,14 @@ impl Interfaces {
     /// lock the round and the network-change callback borrow the plane under (I2: so the identity
     /// check of `applyTCNetworkGenerationLocked`, interface_events.go:111-130, always holds here).
     pub fn set_tc_data_plane(&mut self, plane: TcPlane) {
+        self.tc_backend.set(plane.backend());
         self.state.replace_tc_data_plane(&mut self.tc, Some(plane));
     }
 
     /// `lifecycle_resources.go:173-180` `takeTCDataPlane`: the data plane taken out, the pending
     /// network generation dropped with it.
     pub fn take_tc_data_plane(&mut self) -> Option<TcPlane> {
+        self.tc_backend.set(None);
         self.state.replace_tc_data_plane(&mut self.tc, None)
     }
 }
@@ -175,7 +181,7 @@ impl Updater {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
             let mut env = SystemEnv { maintenance: i.maintenance.clone() };
-            let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+            let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             update_tc_interfaces(
                 &mut i.state,
@@ -206,7 +212,7 @@ impl TcInterfaceUpdater for Updater {
             let mut guard = lock(&self.interfaces);
             let i = &mut *guard;
             let mut env = SystemEnv { maintenance: None };
-            let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+            let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
             let shared = i.shared.as_deref_mut().map(|p| p as &mut dyn SharedDataPlaneOps);
             tc_interface_health_check(&i.state, &self.monitor, tc, shared, &mut env, self.channel.is_cancelled())
         };
@@ -353,7 +359,7 @@ impl TcInterfaceMonitor {
                 let mut guard = lock(&ifs);
                 let i = &mut *guard;
                 let mut env = SystemEnv { maintenance: i.maintenance.clone() };
-                let tc = i.tc.as_deref_mut().map(|p| p as &mut dyn TcDataPlaneOps);
+                let tc = i.tc.as_deref_mut().map(|p| p.as_ops());
                 interface_updated(
                     &mut i.state,
                     &m,

@@ -205,6 +205,8 @@ pub trait TcRuntime: TcDataPlaneOps + Send {
     fn backend(&self) -> Option<Arc<TcBackend>>;
     /// `Close()`
     fn close(&mut self) -> Result<(), TcError>;
+    /// The interface loop's view (no trait upcasting needed by the caller's toolchain).
+    fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps;
 }
 
 /// D11: lifecycle_resources.go:204-217 `closeTakenTCDataPlane`: `Ok(())` with the slot empty, or
@@ -331,6 +333,9 @@ impl TcRuntime for UnstartedTcRuntime<Arc<TcBackend>> {
     fn close(&mut self) -> Result<(), TcError> {
         self.close_backend()
     }
+    fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps {
+        self
+    }
 }
 
 impl TcRuntime for crate::dataplane_prod::ProdTcDataPlane {
@@ -339,6 +344,9 @@ impl TcRuntime for crate::dataplane_prod::ProdTcDataPlane {
     }
     fn close(&mut self) -> Result<(), TcError> {
         crate::dataplane_prod::ProdTcDataPlane::close(self)
+    }
+    fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps {
+        self
     }
 }
 

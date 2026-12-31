@@ -277,6 +277,9 @@ impl TcRuntime for Rt {
         self.closed = !self.stays_open;
         self.close_err.map_or(Ok(()), |m| Err(e(m)))
     }
+    fn as_ops(&mut self) -> &mut dyn TcDataPlaneOps {
+        self
+    }
 }
 
 // D11: lifecycle_resources.go:204-221 — closed → slot empty; still open → put back, with the

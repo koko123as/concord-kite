@@ -2,12 +2,14 @@
 //! (`core_ebpf_runtime_core::start::StartStage::ORDER`), run by `start::start_inbound`.
 //!
 //! Wired here: the stages that need no data plane of their own (the default-interface warning
-//! reset, the previous TC data plane, the Android UID policy, the action policy, the kernel probe,
-//! the process tracker, the bypass rule sets, the startup summary) and the TC interface monitor
-//! (b.8, [`crate::interfaces`]; its data plane slots stay empty until b.2). The TC, cgroup,
-//! shared rewrite and UDP reply stages (B1b / B1c / B1d, docs/next-gaps/03) refuse with
+//! reset, the Android UID policy, the action policy, the kernel probe, the process tracker, the
+//! bypass rule sets, the startup summary), the TC interface monitor (b.8, [`crate::interfaces`]),
+//! and the TC stages of B2d ([`crate::tc_dataplane`], docs/next-gaps/06): the previous TC data
+//! plane, the TC listeners, the TC data plane, `Enable` and the assignment janitor. The cgroup,
+//! shared rewrite, local route and UDP reply stages (B1c / B1d, docs/next-gaps/03) refuse with
 //! [`not_wired`] until their crates land, so a listener that needs them fails to start instead of
-//! running without a data plane.
+//! running without a data plane. A production TC start still fails at PrepareTC until the TC
+//! objects are built into the binary (docs/next-gaps/06 N3).
 
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +68,18 @@ pub struct StartState {
     /// `networkManager.InterfaceMonitor()`, which concord does not have): created on first use and
     /// kept for the listener's life, so a failed check keeps the last default (review O3).
     default_interface: Option<Arc<DefaultInterfaceMonitor>>,
+    /// `i.tcListeners` (L2–L10).
+    pub tc_listeners: crate::tc_dataplane::TcListeners,
+    /// `i.tcNamespace`
+    pub tc_namespace: Arc<Mutex<Option<Arc<core_ebpf_tc::delivery_prod::TcNamespace>>>>,
+    /// `i.processTracker` (D4 closes it before retrying without process tracking).
+    pub process_tracker: crate::tc_dataplane::SharedTracker,
+    /// `tcBackend()` under its own lock (shared with [`Interfaces::tc_backend`], review §113).
+    pub tc_backend: core_ebpf_tc::tc_start::CurrentTcBackend,
+    /// `backend` of this `startInbound` (lifecycle_start.go:118), for `EnableTcBackend` (D7).
+    pub started_backend: Option<Arc<core_ebpf_tc::backend::TcBackend>>,
+    /// The sweep counters the listener's diagnostics read (tc_maintenance M4).
+    pub sweep_diagnostics: Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>,
 }
 
 impl StartState {
@@ -342,7 +356,11 @@ impl EbpfExecutor<'_> {
 
     /// lifecycle_start.go::startProcessTracker.
     fn start_process_tracker(&mut self, resources: &mut Resources) -> Result<(), String> {
-        if !self.spec.data_planes.local_enabled() || !self.deps.engine.need_find_process() {
+        // lifecycle_start.go startProcessTracker: none while one is held (`i.processTracker != nil`)
+        if !self.spec.data_planes.local_enabled()
+            || !self.deps.engine.need_find_process()
+            || self.state.process_tracker.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
             return Ok(());
         }
         let (decisions, default) = policy_inputs(self.spec, self.local_policy()).compile_process_uid_policy();
@@ -361,7 +379,12 @@ impl EbpfExecutor<'_> {
         let kernel = core_ebpf_selfbypass::real::SysKernel::default();
         match ProcessTracker::attach(&kernel, &config, std::env::consts::OS) {
             Ok(tracker) => {
-                resources.dependencies.push(Box::new(TrackerResource(tracker)));
+                // lifecycle_start.go startProcessTracker: `i.setProcessTracker(tracker)`; the slot
+                // is shared with startTCDataPlane's retry (D4)
+                *self.state.process_tracker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(tracker));
+                resources
+                    .dependencies
+                    .push(Box::new(crate::tc_dataplane::TrackerSlotResource(self.state.process_tracker.clone())));
                 Ok(())
             }
             Err((Some(partial), e)) => {
@@ -381,6 +404,7 @@ impl EbpfExecutor<'_> {
     fn interfaces(&mut self) -> SharedInterfaces {
         use core_ebpf_config::config::DataPlaneKind;
         let spec = self.spec;
+        let tc_backend = self.state.tc_backend.clone();
         self.state
             .interfaces
             .get_or_insert_with(|| {
@@ -394,6 +418,7 @@ impl EbpfExecutor<'_> {
                     tc: None,
                     shared: None,
                     maintenance: None,
+                    tc_backend,
                 }))
             })
             .clone()
@@ -426,6 +451,140 @@ impl EbpfExecutor<'_> {
     }
 }
 
+impl EbpfExecutor<'_> {
+    /// lifecycle_start.go:118 `socketAssignIPv6Enabled` (inbound.go:201-203).
+    fn socket_assign_ipv6_enabled(&self, cfg: &StartConfig) -> bool {
+        (cfg.local_socket_assign() && cfg.local_ipv6) || (cfg.shared_socket_assign() && cfg.shared_ipv6)
+    }
+
+    /// The TC hook (listeners + data plane) and the namespace dependency, each registered while
+    /// not already held (a closed resource leaves `resources`, so a later start registers again).
+    fn register_tc_resources(&mut self, resources: &mut Resources) {
+        use crate::tc_dataplane::{TC_HOOK, TC_NAMESPACE};
+        if !resources.dependencies.iter().any(|r| r.name() == TC_NAMESPACE) {
+            resources
+                .dependencies
+                .push(Box::new(crate::tc_dataplane::TcNamespaceResource(self.state.tc_namespace.clone())));
+        }
+        if resources.hooks.iter().any(|r| r.name() == TC_HOOK) {
+            return;
+        }
+        let interfaces = self.interfaces();
+        resources.hooks.push(Box::new(crate::tc_dataplane::TcHookResource {
+            interfaces,
+            listeners: self.state.tc_listeners.clone(),
+        }));
+    }
+
+    /// L2: lifecycle_start.go:265-270 → listener.go:80-100 (runtime-core runs this stage only with
+    /// a socket_assign path, L1).
+    fn start_tc_listeners(&mut self, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
+        self.register_tc_resources(resources);
+        let plan = core_ebpf_tc::tc_listeners::ListenerPlan {
+            enable_tcp: cfg.enable_tcp,
+            enable_udp: cfg.enable_udp,
+            enable_ipv4: true,
+            enable_ipv6: self.socket_assign_ipv6_enabled(cfg),
+        };
+        let registry = self.self_bypass.map(|t| t.registry().clone());
+        crate::tc_dataplane::start_tc_listeners(&self.state.tc_namespace, &self.state.tc_listeners, plan, registry)
+    }
+
+    /// W0 + D2–D6: lifecycle_start.go:89-104, 118-121, 289-361.
+    fn start_tc_data_plane(&mut self, cfg: &StartConfig, resources: &mut Resources) -> Result<(), String> {
+        use core_ebpf_tc::tc_start::{start_tc_data_plane, tc_start_config, TcStartInputs};
+        self.state.started_backend = None;
+        let (local, shared) = (cfg.local_socket_assign(), cfg.shared_socket_assign());
+        if !local && !shared {
+            // D3
+            return Ok(());
+        }
+        self.register_tc_resources(resources);
+        // W0: lifecycle_start.go:89-104
+        let default_interface = self.state.current_default_interface_name();
+        let host_addresses =
+            core_ebpf_tc::interfaces::collect_host_addresses(crate::interfaces::system_interface_addresses());
+        let local_interface = if local { default_interface.clone() } else { String::new() };
+        let shared_interfaces = if shared {
+            core_ebpf_tc::interfaces::active_shared_interfaces(
+                &self.spec.shared_options.interface,
+                &default_interface,
+                self.spec.shared_allow_default_upstream_interface,
+            )
+        } else {
+            Vec::new()
+        };
+        let Some(policy) = self.state.compiled_policy.as_ref().map(|c| c.compiled.clone()) else {
+            return Err("eBPF action policy is not compiled".into());
+        };
+        let interfaces = self.interfaces();
+        let network_generation = interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.generation.current();
+        let inputs = TcStartInputs {
+            listener_port: self.state.tc_listeners.lock().unwrap_or_else(|e| e.into_inner()).selected_port(),
+            local_enabled: local,
+            shared_enabled: shared,
+            local_ipv6: cfg.local_ipv6,
+            shared_ipv6: cfg.shared_ipv6,
+            enable_tcp: cfg.enable_tcp,
+            enable_udp: cfg.enable_udp,
+            policy,
+            bypass_marks: self.spec.bypass_marks.clone(),
+            filter_netns: self.spec.filter_netns,
+            track_process: self.state.process_tracker.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            icmp_echo_reply: self.spec.fakeip_icmp_reply,
+            network_generation,
+            // N1: runtime.GOOS == "android"
+            android: cfg!(target_os = "android"),
+        };
+        let mut ops = crate::tc_dataplane::ExtTcStart {
+            interfaces,
+            listeners: &self.state.tc_listeners,
+            tracker: &self.state.process_tracker,
+            self_bypass: self.self_bypass.map(|t| t.registry().clone()),
+            runtime: crate::tc_dataplane::RuntimeInputs {
+                namespace: self.state.tc_namespace.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                ipv6_enabled: self.socket_assign_ipv6_enabled(cfg),
+                local_interface,
+                shared_interfaces,
+                host_addresses,
+                shared_source_mac_policy: !self.spec.shared_include_mac.is_empty()
+                    || !self.spec.shared_exclude_mac.is_empty(),
+                priority: self.spec.tc_priority,
+            },
+        };
+        let backend = start_tc_data_plane(&mut ops, tc_start_config(&inputs)).map_err(|e| e.message)?;
+        if backend.is_some() {
+            self.runtime.tc_backend = true;
+            self.runtime.tc_data_plane = true;
+        }
+        self.state.started_backend = backend;
+        Ok(())
+    }
+
+    /// D8w: tc_maintenance.go:64-75 — once, only with a backend; the sweeper reads the current
+    /// backend's store on every pass (CurrentSweeper) without the interface lock.
+    fn start_tc_assignment_janitor(&mut self, resources: &mut Resources) -> Result<(), String> {
+        if self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).janitor.is_some() {
+            return Ok(());
+        }
+        let interfaces = self.interfaces();
+        let warnings = interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.warnings.clone();
+        let source = crate::tc_dataplane::janitor_store_source(self.state.tc_backend.clone());
+        let handle = crate::tc_maintenance::start_tc_assignment_janitor(
+            self.state.tc_backend.get().is_some(),
+            core_ebpf_tc::flow_sweep::CurrentSweeper(source),
+            warnings,
+            self.state.sweep_diagnostics.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        let Some(handle) = handle else { return Ok(()) };
+        interfaces.lock().unwrap_or_else(|e| e.into_inner()).maintenance = Some(handle.requester());
+        self.state.workers.lock().unwrap_or_else(|e| e.into_inner()).janitor = Some(handle);
+        self.register_workers(resources);
+        Ok(())
+    }
+}
+
 impl StartState {
     /// interface_events.go:274-280 `currentDefaultInterfaceName`: the held default of the
     /// listener's monitor (core_ebpf_tc::rtnl_monitor::current_default_interface_name); empty
@@ -448,8 +607,12 @@ impl StartExecutor for EbpfExecutor<'_> {
                 interfaces.lock().unwrap_or_else(|e| e.into_inner()).state.warnings.default_interface_state.reset();
                 Ok(())
             }
-            // lifecycle_resources.go::closeTCDataPlane: nothing is held before B1b.
-            ReclaimPreviousTcDataPlane => Ok(()),
+            // D11: lifecycle_resources.go:219-221 closeTCDataPlane
+            ReclaimPreviousTcDataPlane => {
+                let interfaces = self.interfaces();
+                let mut i = interfaces.lock().unwrap_or_else(|e| e.into_inner());
+                crate::tc_dataplane::close_tc_data_plane(&mut i).map_err(|e| e.message)
+            }
             ResolveAndroidUidPolicy => self.resolve_android_uid_policy(),
             CompileActionPolicy => self.compile_action_policy(),
             // lifecycle_start.go: `LocalInterface: i.currentDefaultInterfaceName()`. concord's hooks
@@ -470,18 +633,20 @@ impl StartExecutor for EbpfExecutor<'_> {
                 );
                 Ok(())
             }
-            StartTcListeners
-            | StartCgroupDataPlane
+            StartTcListeners => self.start_tc_listeners(cfg, resources),
+            StartTcDataPlane => self.start_tc_data_plane(cfg, resources),
+            // D7: lifecycle_start.go:137-141
+            EnableTcBackend => {
+                core_ebpf_tc::tc_start::enable_tc_backend(self.state.started_backend.as_ref()).map_err(|e| e.message)
+            }
+            StartTcAssignmentJanitor => self.start_tc_assignment_janitor(resources),
+            StartCgroupDataPlane
             | SetupLocalRoutes
-            | StartTcDataPlane
             | StartSharedRewriteDataPlane
             | AttachCgroupBackend
             | StartCgroupRecoveryScheduler
             | StartCgroupUdpReleaseReader
-            | EnableTcBackend
             | StartUdpReplySweeper => Err(not_wired(stage)),
-            // tc_maintenance.rs is ready; the sweep needs the TC backend's SweepFlows (b.1).
-            StartTcAssignmentJanitor => Err(not_wired(stage)),
             StartTcInterfaceMonitor => self.start_tc_interface_monitor(resources),
         }
     }
