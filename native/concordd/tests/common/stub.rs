@@ -606,6 +606,17 @@ fn panel_service(args: &[String]) -> i32 {
             }
             exec(&b, &["service".into(), "diag".into()]);
         }
+        // d6: the panel API checks the candidate settings before a regen write (api.rs
+        // check_before_save), as api_service does; the core here is a copy of sleep, so the
+        // check is stubbed: `$STUB_DIR/settings-check.fail` fails it (not check.fail, which
+        // the update-check curl stub uses), otherwise it passes
+        "check-settings" => {
+            if flag("settings-check.fail") {
+                out("ERROR 核心配置检查失败：stub\n")
+            } else {
+                out("OK 配置检查通过\n")
+            }
+        }
         _ => {}
     }
     0
