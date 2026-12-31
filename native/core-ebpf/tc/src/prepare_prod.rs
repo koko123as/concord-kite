@@ -47,11 +47,16 @@ pub struct TcObjectBytes<'a> {
     pub private_lookup: Option<&'a [u8]>,
 }
 
-/// N3: the TC objects built into this binary. None yet: embedding the ebpf-progs `tc` /
-/// `tc_storage` objects (a build step like the root crate's `CORE_EBPF_BPF_OBJ`) is still to do,
-/// so a production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
+mod embedded {
+    use super::TcObjectBytes;
+    include!(concat!(env!("OUT_DIR"), "/tc_objects.rs"));
+}
+
+/// N3: the TC objects built into this binary (`tc`, `tc_storage`, `private_lookup` from
+/// ebpf-progs, embedded by build.rs from `CORE_EBPF_TC_OBJ_DIR`). `None` for a build without them,
+/// whose production TC start fails at PrepareTC with [`TC_OBJECTS_UNAVAILABLE`].
 pub fn built_in_tc_objects() -> Option<TcObjectBytes<'static>> {
-    None
+    embedded::built_in()
 }
 
 /// B7K K1/K2: the production later loads, over the built-in private lookup object (tc.go:1385
