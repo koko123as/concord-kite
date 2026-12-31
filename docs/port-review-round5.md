@@ -3567,3 +3567,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 - **9866035、58ac31f、a757a8a、1c4d3af 通过。** 待补：PK12 mark 探测移植。
 - 批 38：wip/integrate/batch38 @cceca57（02a5229 + merge 1c4d3af，无冲突，零 Go）；本机 fmt --check、tc --lib 936/0/44（确认）；预跑 run 53011185450（wip/ci/r22-batch38-1，jobs=all）已起。
+- 预跑 run 53011185450（@cceca57，jobs=all）七作业全 success，build daemon 141/0、cgi 68/14 = 登记 14 项（VERDICT OK）；批 37 PR run 53009883593 全绿后快进推 integrate/ebpf 02a5229 → cceca57，PR run 53014125510 自动起（确认）。**批 38 已推入。** 下一节 §188。
