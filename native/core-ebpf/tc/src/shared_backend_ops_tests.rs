@@ -1,0 +1,299 @@
+//! BO1-BO5 of [`super`] (sing-ebpf @57b271b `internal/core/shared_network_flow.go`,
+//! `shared_network_backend.go`, `map.go`).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use core_ebpf_abi::shared_network::SharedControl;
+use core_ebpf_config::policy::{CompiledPortDecision, MacAddress};
+use core_ebpf_config::ruleset::{PrefixMapError, PrefixSetMap};
+use core_ebpf_config::Prefix;
+
+use super::*;
+use crate::policy_update::{TcCidrMap, TcMacMap, TcPortMap};
+use crate::populate::PolicyPopulateMaps;
+use crate::shared_backend::SharedControlWriter;
+use crate::shared_dataplane_prod::SharedMapCapacity;
+use crate::shared_network::FlowHandle;
+
+#[derive(Default)]
+struct NoTrie;
+
+impl PrefixSetMap for NoTrie {
+    fn capacity(&self) -> u32 {
+        0
+    }
+    fn insert(&mut self, _: &Prefix, _: bool) -> Result<(), PrefixMapError> {
+        Ok(())
+    }
+    fn delete(&mut self, _: &Prefix) -> Result<(), PrefixMapError> {
+        Ok(())
+    }
+}
+
+struct NoTargets;
+
+impl PolicyPopulateMaps for NoTargets {
+    fn uid(&mut self, _: &[core_ebpf_config::policy::UidLpmKey]) -> Option<Result<(), String>> {
+        None
+    }
+    fn ports(&mut self, _: TcPortMap, _: &[CompiledPortDecision]) -> Option<Result<(), String>> {
+        None
+    }
+    fn cidr(&mut self, _: TcCidrMap) -> Option<&mut dyn PrefixSetMap> {
+        None
+    }
+    fn macs(&mut self, _: TcMacMap, _: &[MacAddress]) -> Option<Result<(), String>> {
+        None
+    }
+}
+
+struct Control(Rc<RefCell<Vec<u32>>>);
+
+impl SharedControlWriter for Control {
+    fn write_control(&mut self, control: &SharedControl) -> Result<(), KernelError> {
+        self.0.borrow_mut().push(control.enabled);
+        Ok(())
+    }
+}
+
+/// In-memory flow maps: the original map ordered by (ifindex, client port).
+#[derive(Default)]
+struct Flows {
+    original: BTreeMap<(u32, u16), (OriginalKey, SharedTokenValue)>,
+    token: BTreeMap<(u16, [u8; 16], u16), SharedOriginalValue>,
+    deleted: Vec<u16>,
+}
+
+fn tk(k: &SharedListenerKey) -> (u16, [u8; 16], u16) {
+    (k.listener_port, k.token_addr, k.client_port)
+}
+
+impl Flows {
+    fn add(&mut self, n: u16, ifindex: u32, port: u16) {
+        let key =
+            OriginalKey { ifindex, family: 2, protocol: 6, client_port: n, original_port: 443, ..Default::default() };
+        let mut token = [0u8; 16];
+        token[..4].copy_from_slice(&[198, 18, 0, n as u8]);
+        let flow = FlowHandle::from_original(key, token, port, n as u64 + 100);
+        self.original.insert(
+            (ifindex, n),
+            (key, SharedTokenValue { token_addr: token, generation: flow.generation, last_seen_ns: 1, reserved: 0 }),
+        );
+        self.token.insert(
+            tk(&flow.listener_key()),
+            SharedOriginalValue { generation: flow.generation, ..Default::default() },
+        );
+    }
+}
+
+impl SharedFlowMaps for Flows {
+    fn lookup_token(&self, key: &SharedListenerKey) -> Result<SharedOriginalValue, KernelError> {
+        self.token.get(&tk(key)).copied().ok_or_else(|| KernelError::errno(libc::ENOENT))
+    }
+    fn insert_token(&mut self, _: &SharedListenerKey, _: &SharedOriginalValue) -> Result<(), KernelError> {
+        unreachable!()
+    }
+    fn delete_token(&mut self, key: &SharedListenerKey) -> Result<(), KernelError> {
+        self.token.remove(&tk(key)).map(drop).ok_or_else(|| KernelError::errno(libc::ENOENT))
+    }
+    fn lookup_original(&self, key: &OriginalKey) -> Result<SharedTokenValue, KernelError> {
+        self.original
+            .get(&(key.ifindex, key.client_port))
+            .map(|(_, v)| *v)
+            .ok_or_else(|| KernelError::errno(libc::ENOENT))
+    }
+    fn insert_original(&mut self, _: &OriginalKey, _: &SharedTokenValue) -> Result<(), KernelError> {
+        unreachable!()
+    }
+    fn delete_original(&mut self, key: &OriginalKey) -> Result<(), KernelError> {
+        self.deleted.push(key.client_port);
+        self.original.remove(&(key.ifindex, key.client_port)).map(drop).ok_or_else(|| KernelError::errno(libc::ENOENT))
+    }
+}
+
+impl ScanSource<OriginalKey, SharedTokenValue> for Flows {
+    /// one batch of everything, then the end (ENOENT with the count valid)
+    fn batch_lookup(
+        &self,
+        cursor: &mut BatchCursor,
+        keys: &mut [OriginalKey],
+        values: &mut [SharedTokenValue],
+    ) -> (u32, Result<(), Errno>) {
+        if cursor.token.is_some() {
+            return (0, Err(Errno(libc::ENOENT)));
+        }
+        let n = keys.len().min(values.len()).min(self.original.len());
+        for (i, (k, v)) in self.original.values().take(n).enumerate() {
+            keys[i] = *k;
+            values[i] = *v;
+        }
+        cursor.token = Some(vec![0; 8]);
+        (n as u32, Err(Errno(libc::ENOENT)))
+    }
+    fn next_key(&self, _: Option<&OriginalKey>, _: &mut OriginalKey) -> Result<(), Errno> {
+        Err(Errno(libc::ENOENT))
+    }
+    fn lookup(&self, key: &OriginalKey, value: &mut SharedTokenValue) -> Result<(), Errno> {
+        *value = self.lookup_original(key).map_err(|e| Errno(e.errno.unwrap_or(libc::EIO)))?;
+        Ok(())
+    }
+}
+
+struct Runtime {
+    control: Control,
+    tries: [NoTrie; 2],
+    targets: NoTargets,
+    flows: Flows,
+}
+
+impl SharedLoadedRuntime for Runtime {
+    fn control(&mut self) -> &mut dyn SharedControlWriter {
+        &mut self.control
+    }
+    fn source_cidr(&mut self, _: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap) {
+        let [a, b] = &mut self.tries;
+        (a, b)
+    }
+    fn source_macs(&mut self, _: bool, _: &[MacAddress]) -> Result<(), String> {
+        Ok(())
+    }
+    fn policy_targets(&mut self) -> &mut dyn PolicyPopulateMaps {
+        &mut self.targets
+    }
+    fn policy_tries(&mut self, _: bool) -> (&mut dyn PrefixSetMap, &mut dyn PrefixSetMap) {
+        let [a, b] = &mut self.tries;
+        (a, b)
+    }
+    fn program_fd(&self, ingress: bool) -> i32 {
+        if ingress {
+            11
+        } else {
+            12
+        }
+    }
+}
+
+impl SharedFlowRuntime for Runtime {
+    type Maps = Flows;
+    fn flow_maps(&mut self) -> &mut Flows {
+        &mut self.flows
+    }
+}
+
+fn backend(flows: Flows) -> (SharedRewriteBackend<Runtime>, Rc<RefCell<Vec<u32>>>) {
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    let control = SharedControl { listener_port: 7895, ..Default::default() };
+    let runtime = Runtime { control: Control(writes.clone()), tries: Default::default(), targets: NoTargets, flows };
+    let b = SharedRewriteBackend::for_tests(control, SharedMapCapacity { proxy: 64, bypass: 1 }, runtime);
+    (b, writes)
+}
+
+/// BO3 — shared_network_flow.go:421-470; map.go:417 `errBackendClosed = syscall.EBADF`
+#[test]
+fn bo3_purge_checks_then_deletes_the_interface_flows() {
+    let mut flows = Flows::default();
+    for n in 1..=3 {
+        flows.add(n, 7, 7895);
+    }
+    flows.add(9, 8, 7895);
+    let (mut b, _) = backend(flows);
+    // :425-427: EINVAL before anything else
+    let (_, _, e) = purge_interface_flows(&mut b, 0, 10).unwrap_err();
+    assert!(e.is_errno(libc::EINVAL));
+    let (_, _, e) = purge_interface_flows(&mut b, 7, 0).unwrap_err();
+    assert!(e.is_errno(libc::EINVAL));
+    // :441-469: the flows of interface 7 with the control's listener port (the token entry is
+    // found under that port, so both maps lose the flow)
+    assert_eq!(purge_interface_flows(&mut b, 7, 100).ok(), Some((3, true)));
+    let flows = &mut b.runtime().expect("open").flows;
+    assert_eq!(flows.deleted, vec![1, 2, 3]);
+    assert_eq!(flows.original.len(), 1);
+    assert_eq!(flows.token.len(), 1);
+    // :432-434: closed is EBADF, after the argument check
+    b.close().expect("close");
+    let (_, _, e) = purge_interface_flows(&mut b, 8, 100).unwrap_err();
+    assert!(e.is_errno(libc::EBADF));
+    assert_eq!(e.to_string(), "bad file descriptor");
+    let (_, _, e) = purge_interface_flows(&mut b, 0, 100).unwrap_err();
+    assert!(e.is_errno(libc::EINVAL));
+}
+
+/// BO4 — shared_network_backend.go:371-387, 407-459, 473-478, 505-572; shared_rewrite_dataplane.go:496-503
+#[test]
+fn bo4_the_ops_are_the_backends_own() {
+    let mut flows = Flows::default();
+    flows.add(1, 5, 7895);
+    let (mut b, writes) = backend(flows);
+    let ops: &mut dyn SharedRewriteBackendOps = &mut b;
+    assert_eq!(ops.proxy_capacity(), 64);
+    assert_eq!((ops.ingress_program_fd(), ops.egress_program_fd()), (11, 12));
+    assert!(!ops.is_closed() && !ops.requires_rebuild());
+    ops.enable().expect("enable");
+    ops.disable().expect("disable");
+    assert_eq!(*writes.borrow(), vec![1, 0]);
+    // the data plane's purge: limit = proxy capacity, the counts dropped
+    let cap = ops.proxy_capacity();
+    ops.purge_interface_flows(5, cap).expect("purge");
+    ops.close().expect("close");
+    assert!(ops.is_closed());
+    assert_eq!((ops.ingress_program_fd(), ops.egress_program_fd()), (-1, -1));
+    assert!(ops.purge_interface_flows(5, cap).unwrap_err().is_errno(libc::EBADF));
+    assert_eq!(ops.proxy_capacity(), 64);
+}
+
+/// BO5 — shared_network_backend.go:578-595; icmp_echo_reply_backend.go:187-196
+#[test]
+fn bo5_icmp_echo_reply_is_never_enabled() {
+    let (b, _) = backend(Flows::default());
+    let ops: &dyn SharedRewriteBackendOps = &b;
+    assert!(!ops.icmp_echo_reply_enabled());
+    assert_eq!(ops.icmp_program_fd(), -1);
+}
+
+/// BO1/BO2 in the kernel — map.go:67-115; shared_network_flow.go:97-158, 421-470: the flow maps
+/// by fd in their ABI layouts (NOEXIST inserts, bare errnos), the scan of the original map and a
+/// purge over them.
+#[test]
+#[ignore = "needs bpf(2): run with sudo"]
+fn bo1_bo2_privileged_flow_maps_over_real_maps() {
+    use core_ebpf_maps::sys::BPF_MAP_TYPE_HASH;
+    const NO_PREALLOC: u32 = 1;
+    let mut maps = FdSharedFlowMaps {
+        token: MapFd::create(BPF_MAP_TYPE_HASH, 40, 40, 64, NO_PREALLOC).expect("token map"),
+        original: MapFd::create(BPF_MAP_TYPE_HASH, 44, 40, 64, NO_PREALLOC).expect("original map"),
+    };
+    let key =
+        OriginalKey { ifindex: 7, family: 2, protocol: 6, client_port: 1000, original_port: 443, ..Default::default() };
+    let mut token = [0u8; 16];
+    token[..4].copy_from_slice(&[198, 18, 0, 1]);
+    let flow = FlowHandle::from_original(key, token, 7895, 101);
+    let tv = SharedTokenValue { token_addr: token, generation: 101, last_seen_ns: 5, reserved: 0 };
+    let ov =
+        SharedOriginalValue { family: 2, protocol: 6, port: 443, ifindex: 7, generation: 101, ..Default::default() };
+    maps.insert_original(&key, &tv).expect("insert original");
+    maps.insert_token(&flow.listener_key(), &ov).expect("insert token");
+    // BO1: NOEXIST
+    assert_eq!(maps.insert_original(&key, &tv).unwrap_err().errno, Some(libc::EEXIST));
+    assert_eq!(maps.insert_token(&flow.listener_key(), &ov).unwrap_err().errno, Some(libc::EEXIST));
+    assert_eq!(maps.lookup_original(&key).expect("lookup"), tv);
+    assert_eq!(maps.lookup_token(&flow.listener_key()).expect("lookup"), ov);
+    // BO2: the scan sees the key as stored
+    let mut first = OriginalKey::default();
+    ScanSource::next_key(&maps, None, &mut first).expect("first key");
+    assert_eq!(first, key);
+    let mut keys = vec![OriginalKey::default(); 4];
+    let mut values = vec![SharedTokenValue::default(); 4];
+    let (n, _) = ScanSource::batch_lookup(&maps, &mut BatchCursor::default(), &mut keys, &mut values);
+    if n > 0 {
+        assert_eq!((keys[0], values[0]), (key, tv));
+    }
+    // the purge over the real maps removes both entries
+    let mut sweeps = crate::shared_flow_sweep::FlowSweeps::default();
+    let (removed, complete, err) = sweeps.purge_interface_flows(&mut maps, 7895, 64, 7, 64);
+    assert_eq!((removed, complete, err), (1, true, None));
+    assert_eq!(maps.lookup_original(&key).unwrap_err().errno, Some(libc::ENOENT));
+    assert_eq!(maps.lookup_token(&flow.listener_key()).unwrap_err().errno, Some(libc::ENOENT));
+    assert_eq!(maps.delete_original(&key).unwrap_err().errno, Some(libc::ENOENT));
+}
