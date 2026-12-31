@@ -217,6 +217,9 @@ jobs:
         run: |
           cargo +stable fmt --all --check
           rustfmt +stable --edition 2021 --check ebpf/src/main.rs
+          # ext is excluded from the workspace (Cargo.toml exclude), so cargo fmt skips it;
+          # rustfmt follows its mod/#[path] modules from lib.rs.
+          rustfmt +stable --edition 2021 --check ext/src/lib.rs
 
       - uses: actions/cache@v4
         with:
