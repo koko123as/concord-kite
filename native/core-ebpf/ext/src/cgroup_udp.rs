@@ -43,7 +43,14 @@ pub struct CgroupUdpState {
 }
 
 /// `backend.UDPReleaseStat(stat)` by its `CgroupUDPStat` index.
-pub type UdpStatReader = Arc<dyn Fn(u32) -> Result<u64, String> + Send + Sync>;
+#[derive(Clone)]
+pub struct UdpStatReader(pub Arc<dyn Fn(u32) -> Result<u64, String> + Send + Sync>);
+
+impl std::fmt::Debug for UdpStatReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UdpStatReader")
+    }
+}
 
 /// X5: lifecycle_start.go:279-286, the started backend's UDP side for the recovery stages.
 pub fn publish_cgroup_udp_backend(state: &mut CgroupUdpState, backend: CgroupUdpBackend) {
@@ -59,7 +66,7 @@ pub fn publish_prod_cgroup_udp_backend(
 ) {
     let (udp, published) = core_ebpf_tc::cgroup_udp_prod::prod_cgroup_udp_backend(backend);
     publish_cgroup_udp_backend(state, published);
-    state.stats = Some(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string())));
+    state.stats = Some(UdpStatReader(Arc::new(move |stat| udp.udp_release_stat_index(stat).map_err(|e| e.to_string()))));
 }
 
 /// X1, X2, X4: lifecycle_start.go:133 `i.startCgroupRecoveryScheduler(cgroupBackend)`.
@@ -254,7 +261,7 @@ mod tests {
         let published = state.backend.as_ref().expect("published");
         assert_eq!(published.release.udp_userspace_cleanup_mode(), "deadline");
         assert!(published.recovery.is_closed());
-        assert_eq!((state.stats.as_ref().unwrap())(7), Err("operation not supported".into()));
+        assert_eq!((state.stats.as_ref().unwrap().0)(7), Err("operation not supported".into()));
     }
 
     /// X5 — lifecycle_start.go:279-286

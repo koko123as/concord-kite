@@ -336,7 +336,7 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     }
     // N11: :364-374 (the sample error's `recordCounterSample`, :375, is not wired)
     if let Some(read) = &view.cgroup_stats {
-        let _sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| read(stat));
+        let _sample_error = apply_cgroup_admission_stats(&mut d.udp.nat, |stat| (read.0)(stat));
     }
     finish_diagnostics(&mut d);
     d
@@ -907,8 +907,13 @@ mod tests {
     /// admission fields; a failed stat reads 0.
     #[test]
     fn n11_cgroup_admission_stats() {
-        let read: crate::cgroup_udp::UdpStatReader =
-            Arc::new(|stat| if stat == 4 { Err("EOPNOTSUPP".into()) } else { Ok(u64::from(stat)) });
+        let read = crate::cgroup_udp::UdpStatReader(Arc::new(|stat| {
+            if stat == 4 {
+                Err("EOPNOTSUPP".into())
+            } else {
+                Ok(u64::from(stat))
+            }
+        }));
         let mut view = RuntimeView { cgroup_stats: Some(read), ..Default::default() };
         view.udp.nat.udp_peer_admission_failures = 100;
         let d = build_snapshot(&spec(DataPlaneKind::Cgroup, DataPlaneKind::Disabled), "", view);
