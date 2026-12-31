@@ -55,7 +55,7 @@ pub fn slot_attach_type(slot: CgroupSlot) -> (u32, &'static str) {
     }
 }
 
-fn bpf(command: i64, attr: &mut [u8; 72]) -> Result<i64, i32> {
+pub(crate) fn bpf(command: i64, attr: &mut [u8; 72]) -> Result<i64, i32> {
     // SAFETY: attr is a zero-padded bpf_attr large enough for every command used here.
     let r = unsafe { libc::syscall(libc::SYS_bpf, command, attr.as_mut_ptr(), attr.len() as u32) };
     if r < 0 {
@@ -65,7 +65,7 @@ fn bpf(command: i64, attr: &mut [u8; 72]) -> Result<i64, i32> {
     }
 }
 
-fn put_u32(attr: &mut [u8], off: usize, v: u32) {
+pub(crate) fn put_u32(attr: &mut [u8], off: usize, v: u32) {
     attr[off..off + 4].copy_from_slice(&v.to_ne_bytes());
 }
 
@@ -136,17 +136,42 @@ impl ProdCgroupAttachOps {
     }
 
     fn prog_query(&self, slot: CgroupSlot) -> Result<Vec<u32>, i32> {
-        let mut ids = vec![0u32; 64];
+        query_cgroup_programs(self.cgroup, slot_attach_type(slot).0).map(|(ids, _)| ids)
+    }
+}
+
+/// cilium link/query.go:64-110 `QueryPrograms` over one `BPF_PROG_QUERY` call `query(ids)`, which
+/// answers `(prog_cnt, attach_flags)`: the count is read first (an empty buffer), then the ids into
+/// a buffer of that size; a count that shrank between the calls truncates (TQ1).
+pub fn query_programs_two_step(
+    mut query: impl FnMut(&mut [u32]) -> Result<(u32, u32), i32>,
+) -> Result<(Vec<u32>, u32), i32> {
+    let (count, flags) = query(&mut [])?;
+    if count == 0 {
+        return Ok((Vec::new(), flags));
+    }
+    let mut ids = vec![0u32; count as usize];
+    let (now, flags) = query(&mut ids)?;
+    ids.truncate((now as usize).min(count as usize));
+    Ok((ids, flags))
+}
+
+/// `BPF_PROG_QUERY` on `cgroup` for `attach_type`: the attached program ids and the hook's attach
+/// flags (`queryCgroupProgramIDs`, `queryCgroupHookFlags`, cgroup_attachment.go:377-387, :499-509).
+pub fn query_cgroup_programs(cgroup: RawFd, attach_type: u32) -> Result<(Vec<u32>, u32), i32> {
+    query_programs_two_step(|ids| {
         let mut attr = [0u8; 72];
-        put_u32(&mut attr, 0, self.cgroup as u32);
-        put_u32(&mut attr, 4, slot_attach_type(slot).0);
-        attr[16..24].copy_from_slice(&(ids.as_mut_ptr() as u64).to_ne_bytes());
+        put_u32(&mut attr, 0, cgroup as u32);
+        put_u32(&mut attr, 4, attach_type);
+        if !ids.is_empty() {
+            attr[16..24].copy_from_slice(&(ids.as_mut_ptr() as u64).to_ne_bytes());
+        }
         put_u32(&mut attr, 24, ids.len() as u32);
         bpf(BPF_PROG_QUERY, &mut attr)?;
-        let count = u32::from_ne_bytes(attr[24..28].try_into().unwrap()) as usize;
-        ids.truncate(count.min(64));
-        Ok(ids)
-    }
+        let count = u32::from_ne_bytes(attr[24..28].try_into().expect("4 bytes"));
+        let flags = u32::from_ne_bytes(attr[12..16].try_into().expect("4 bytes"));
+        Ok((count, flags))
+    })
 }
 
 impl CgroupAttachOps for ProdCgroupAttachOps {
@@ -243,6 +268,25 @@ mod tests {
     }
 
     // cilium link/program.go:65 (`attach program: %w`) and :104 (`can't detach program: %w`)
+    #[test]
+    fn tq1_query_reads_the_count_first() {
+        // cilium link/query.go:64-110
+        let mut calls = Vec::new();
+        let r = query_programs_two_step(|ids| {
+            calls.push(ids.len());
+            if ids.is_empty() {
+                return Ok((3, 2));
+            }
+            ids[0] = 7;
+            ids[1] = 8;
+            Ok((2, 2))
+        });
+        assert_eq!(r, Ok((vec![7, 8], 2)));
+        assert_eq!(calls, vec![0, 3]);
+        assert_eq!(query_programs_two_step(|_| Ok((0, 0))), Ok((vec![], 0)));
+        assert_eq!(query_programs_two_step(|_| Err(libc::EINVAL)), Err(libc::EINVAL));
+    }
+
     #[test]
     fn tp5_attach_detach_error_texts() {
         let attach = wrap(ERR_ATTACH_PROGRAM, libc::EBUSY).error;

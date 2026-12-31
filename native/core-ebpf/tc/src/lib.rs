@@ -56,6 +56,7 @@ pub mod cgroup_maps;
 pub mod cgroup_ownership;
 pub mod cgroup_prepare;
 pub mod cgroup_prepare_open;
+pub mod cgroup_prepare_prod;
 pub mod cgroup_program;
 pub mod cgroup_runtime_prod;
 pub mod config;
