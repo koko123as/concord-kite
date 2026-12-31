@@ -49,6 +49,7 @@ use std::task::{Context, Poll};
 
 use concord_common::meta::{next_conn, InboundInfo, UdpFlow};
 use concord_common::{Address, FlowHandler, UdpPayload, UdpReply};
+use core_ebpf_config::runtime_diagnostics::{EbpfUdpNatDiagnostics, EbpfUdpReplySocketDiagnostics};
 use core_ebpf_config::udp::{UdpSessionKey, UdpSessionScope};
 use core_ebpf_config::warning_limiter::WarningLimiter;
 use core_ebpf_selfbypass::SelfBypass;
@@ -147,7 +148,7 @@ fn is_ebadf(e: &AssignmentError) -> bool {
     e.errno().map(|e| e.0) == Some(libc::EBADF)
 }
 
-type Table = UdpClientTable<TcAssign, TcReturnHandle>;
+pub type Table = UdpClientTable<TcAssign, TcReturnHandle>;
 /// The listener's UDP NAT service (`i.udpNat`).
 pub type TcUdpNat = UdpNatService<(), ()>;
 
@@ -370,6 +371,55 @@ impl core_ebpf_tc::interfaces::NetworkResetHooks for TcUdpResets {
     }
 }
 
+/// What `GET /ebpf` reads of the started UDP path (N1–N5, `crate::diagnostics_snapshot`): the
+/// listener's UDP NAT (held weakly, like [`TcUdpResets`], so the snapshot never keeps a listener
+/// whose loops ended alive), its client-state table and its reply-socket pool.
+#[derive(Clone, Default)]
+pub struct TcUdpStats(Arc<Mutex<Option<UdpStatTargets>>>);
+
+struct UdpStatTargets {
+    nat: std::sync::Weak<TcUdpNat>,
+    table: Arc<Table>,
+    sockets: Arc<UdpReplySocketPool<UdpSocket>>,
+}
+
+/// diagnostics_snapshot.go:326, :328, :376 for the local (TC) path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UdpStatsView {
+    /// `i.udpClientTable.count()`
+    pub session_count: i64,
+    /// `i.udpNat.diagnostics()` (zero for a nil service, udp_nat.go:505-507)
+    pub nat: EbpfUdpNatDiagnostics,
+    /// `i.udpReplySockets.snapshot()`
+    pub reply_sockets: EbpfUdpReplySocketDiagnostics,
+}
+
+impl TcUdpStats {
+    /// What the started UDP path registers (B1d D6).
+    pub fn set(&self, nat: &Arc<TcUdpNat>, table: &Arc<Table>, sockets: &Arc<UdpReplySocketPool<UdpSocket>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(UdpStatTargets { nat: Arc::downgrade(nat), table: table.clone(), sockets: sockets.clone() });
+    }
+
+    /// The current readings; all zero before the UDP path started (N3).
+    pub fn read(&self) -> UdpStatsView {
+        let targets = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| (t.nat.upgrade(), t.table.clone(), t.sockets.clone()));
+        let Some((nat, table, sockets)) = targets else {
+            return UdpStatsView::default();
+        };
+        UdpStatsView {
+            session_count: table.count() as i64,
+            nat: nat.map(|n| n.diagnostics()).unwrap_or_default(),
+            reply_sockets: sockets.snapshot(),
+        }
+    }
+}
+
 /// `udpNat.NewPacketBuffer` / `udpNat.NewPacket` for `newTCPacket0` (U7).
 pub struct NatSink<'a>(pub &'a TcUdpNat);
 
@@ -474,6 +524,42 @@ mod tests {
         assert!(!nat.is_closed());
         drop(nat);
         r.purge_udp_nat();
+    }
+
+    /// N3, N4, N5 — udp_nat.go:505-507, diagnostics_snapshot.go:326, :328, :376: nothing before
+    /// the UDP path starts; then the client table's count, the NAT's diagnostics and the pool's
+    /// snapshot; a NAT whose loops ended reads as a nil service.
+    #[test]
+    fn n3_n5_udp_stats_read_the_started_path() {
+        let stats = TcUdpStats::default();
+        assert_eq!(stats.read(), UdpStatsView::default());
+        let nat: Arc<TcUdpNat> = Arc::new(UdpNatService::new_idle(
+            |_s: NewSession<()>| {},
+            |_: &UdpSessionKey, _, _, _: &()| None,
+            std::time::Duration::from_secs(60),
+        ));
+        let table: Arc<Table> = Arc::default();
+        let sockets: Arc<UdpReplySocketPool<UdpSocket>> = Arc::new(UdpReplySocketPool::default());
+        stats.set(&nat, &table, &sockets);
+        let v = stats.read();
+        assert_eq!((v.session_count, v.reply_sockets.count), (0, 0));
+        assert_eq!(v.nat, nat.diagnostics());
+        assert!(v.nat.queue_byte_capacity > 0, "the service's byte limit, not a nil service");
+        let key = UdpSessionKey {
+            source: "10.0.0.2:5000".parse().unwrap(),
+            scope: UdpSessionScope::LocalTc,
+            socket_cookie: 1,
+            interface_index: 0,
+        };
+        let _state = table.load_or_create(&key);
+        let _lease =
+            sockets.get("127.0.0.1:0".parse().unwrap(), |_| Ok((UdpSocket::bind("127.0.0.1:0")?, None))).unwrap();
+        let v = stats.read();
+        assert_eq!((v.session_count, v.reply_sockets.count, v.reply_sockets.peak), (1, 1, 1));
+        drop(nat);
+        let v = stats.read();
+        assert_eq!(v.nat, EbpfUdpNatDiagnostics::default());
+        assert_eq!(v.session_count, 1);
     }
 
     /// D3 — tc_connection.go:135-136 without a backend
