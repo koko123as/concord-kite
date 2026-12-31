@@ -371,7 +371,8 @@ pub struct AyaTcLoader<'a> {
     /// `config.SelfBypassMap` / `config.SelfBypassStorage`: the shared owner's maps.
     pub self_bypass_map: Option<BorrowedFd<'a>>,
     pub self_bypass_storage: Option<BorrowedFd<'a>>,
-    /// A bpffs directory for the replacement pins (D3).
+    /// A bpffs directory for the replacement pins (D3); in production a
+    /// [`crate::pin_dir::ReplacementPinDir`] held for this load only (B2d D10).
     pub pin_dir: PathBuf,
     /// `bpf_redirect_peer` for classifiers (`loadTCIngressPrograms`' probe).
     pub probe_redirect_peer: Box<dyn FnMut() -> bool + 'a>,

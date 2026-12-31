@@ -73,6 +73,7 @@ pub mod load;
 pub mod monitor;
 pub mod netlink;
 pub mod outcome_history;
+pub mod pin_dir;
 pub mod policy;
 pub mod policy_update;
 pub mod populate;
