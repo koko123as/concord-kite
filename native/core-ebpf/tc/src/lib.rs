@@ -100,6 +100,7 @@ pub mod populate_sys;
 pub mod prepare;
 pub mod prepare_prod;
 pub mod release_queue;
+pub mod redirect_route;
 pub mod routing;
 pub mod routing_netlink;
 pub mod rtnl_monitor;
