@@ -2210,3 +2210,20 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 前提③ 顺序（确认）：b7k 含 b2d@f5026dd，必须在批 25（09fe35b merge b2d@f5026dd + 715b860 s2s4）推上 integrate/ebpf 之后作为批 26 合入；对 integrate/ebpf@715b860 merge b7k 时 b2d 部分已在、应为快进式无冲突（推断，integrate 在 wip/integrate/batch26 用 merge-tree 确认）。
 
 结论：§115 合入前提全部关闭（确认，build 作业待补读），**b7k@f0bcb1a 可排批 26，在批 25 之后**。§115 非阻塞（MIGRATION.md 另三处差异补登）已由 b1b-b 在 fix/r16-b7k-migration 处理，可与批 26 同批或随后小批。合入 wire 时须补 prepare_prod.rs AyaTcLoader `later_loads`（§118.8、队列 A1）。
+
+## 122. 小批：fix/r16-b7k-migration @e2b17bc（§115 非阻塞）通过；§119/§121 补读；wire@1b56988（merge b7k）预审（review-r16）
+
+### 122.1 fix/r16-b7k-migration @e2b17bc — 通过（确认）
+- 单提交 `docs(migration): register b7k divergences V2-V4 (review §115)`，父 = b7k@f0bcb1a，仅 MIGRATION.md B7 表 +3 行；零 Go 为空。
+- 三行分别登记 V2（private lookup 非 errno 错误文本，tc.go:1385-1401）、V3（Freeze 不报特性缺失，cilium map.go:1604-1616）、V4（无 sb_tc_deliver 时不解析对象，tc.go:954-980、loader.go:428-432）；V1（netkit expected attach type，tc.go:1343-1348）原已登记。上游行号逐条核对准确；所引用例 `k2_private_lookup_object_and_replacements`、`k3_gate_value_and_freeze_error_text`、`k5_direct_reload_selection_and_nothing_loaded` 均在 aya_later_tests.rs 中存在；内容与 aya_later.rs 模块头 V1–V4 及 §115.3 评估一致。§115 的 MIGRATION 非阻塞项关闭。
+- 合入：可与批 26（b7k）同批，排在 b7k 之后（纯文档，推断无冲突；若 integrate 已在 batch26 解过 MIGRATION.md 冲突，需在其上再 merge-tree 一次）。
+
+### 122.2 补读
+- §119：run 52960142245 core（build-core）**success**（确认，20:1x 读）→ wire@d572048 可合前提满足。build 作业（gen.rs）该 run 晚起、in_progress，不属 §119 前提（推断无关）。
+- §121：节内「读于 20:2x CST」系笔误，实为 20:10 CST 读取（确认）。该 run build 作业仍 in_progress，结论不变；integrate 推批 26 前以 batch26 预跑 run 52961624963 全绿为准。
+
+### 122.3 wire@1b56988（`merge: wip/feat/b1b-b7k (f0bcb1a) into wip/feat/b1b-b2d-wire`）预审 — 代码层面无问题，待 CI 与 A1 后续（w3 merge + RuleSetHost.backends）再成批复核
+- prepare_prod.rs 补 `later_loads: Some(later_loads(&objects))`，`later_loads()` = `AyaLaterLoads::new(objects.private_lookup.map(Arc::from))`（pin_root 默认 bpffs 根），即 §118.8 要求的字段；新增单测 `k2_later_loads_carry_the_private_lookup_object`（确认）。N3 期间 `built_in_tc_objects()` 仍为 None，生产 PrepareTC 先于此失败，行为不变（确认）。
+- docs/next-gaps/05 冲突已按「行号列取 f5026dd、状态列取 wire」解决，全树无冲突标记（确认）。
+- 非阻塞：docs/next-gaps 现有两个 06 文件（06-b7k-behaviour-list.md、06-b2d-wire-behaviour-list.md），建议后续改号避免引用歧义（确认）。
+- 尚无该头的 dispatch run（确认，runs 列表）；A1 合 w3 后请推新的 wip/ci/* 跑一次，review 复核：later_loads、TC 目标在 cgroup/packet_rewrite 前、provider 只拿 CurrentTcBackend 锁。
