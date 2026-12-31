@@ -78,6 +78,47 @@ pub fn filter_del(filter: &TcFilter) -> Result<(), NetlinkError> {
         .map_err(to_netlink_error)
 }
 
+const RTM_GETLINK: u16 = 18;
+const IFLA_EXT_MASK: u16 = 29;
+const RTEXT_FILTER_VF: u32 = 1;
+const IFINFOMSG_LEN: usize = 16;
+
+/// RN1: the request of netlink `LinkByIndex(index)` (link_linux.go:1723-1733): RTM_GETLINK with
+/// NLM_F_REQUEST | NLM_F_ACK, an AF_UNSPEC ifinfomsg carrying the index, and IFLA_EXT_MASK =
+/// RTEXT_FILTER_VF. (flags, ifinfomsg, IFLA_EXT_MASK payload)
+pub fn link_by_index_request(index: i32) -> (u16, [u8; IFINFOMSG_LEN], [u8; 4]) {
+    let mut fixed = [0u8; IFINFOMSG_LEN];
+    fixed[4..8].copy_from_slice(&index.to_ne_bytes());
+    (NLM_F_REQUEST | NLM_F_ACK, fixed, RTEXT_FILTER_VF.to_ne_bytes())
+}
+
+/// RN2: sing-ebpf `reclaimTCSlotFilters`' link lookup (runtime/tc_netlink.go:141-147) over
+/// `execGetLink` (link_linux.go:1735-1756), with `Execute`'s answer injected: `Ok(false)` when
+/// `tcLinkNotFound` (tc_netlink.go:301-307) holds (ENODEV / ENOENT, or no reply =
+/// LinkNotFoundError), `Ok(true)` for one reply, "More than one link found" for more, any other
+/// error as it is. (推断: the reply is not deserialized; Go's LinkDeserialize error on a malformed
+/// reply is not reproduced.)
+pub fn tc_link_exists_with(
+    get: impl FnOnce() -> Result<Vec<crate::netlink::NlMessage>, NlError>,
+) -> Result<bool, NetlinkError> {
+    let messages = match get() {
+        Err(e) if matches!(e.errno, Some(libc::ENODEV | libc::ENOENT)) => return Ok(false),
+        Err(e) => return Err(to_netlink_error(e)),
+        Ok(m) => m,
+    };
+    match crate::default_iface::exec_get_link(messages) {
+        Ok(_) => Ok(true),
+        Err(e) if e.errno == Some(libc::ENODEV) => Ok(false),
+        Err(e) => Err(to_netlink_error(e)),
+    }
+}
+
+/// RN1-RN2 over the kernel: `LinkByIndex(index)` found the link.
+pub fn tc_link_exists(index: i32) -> Result<bool, NetlinkError> {
+    let (flags, fixed, mask) = link_by_index_request(index);
+    tc_link_exists_with(|| crate::default_iface::execute(RTM_GETLINK, flags, &fixed, &[(IFLA_EXT_MASK, &mask)], 0))
+}
+
 /// Takes and releases instance slots (B1e's ownership::acquire_instance_slot_at).
 pub trait SlotAcquirer {
     type Slot;
@@ -144,5 +185,36 @@ mod tests {
         let mut head = tcmsg(9, 0, HANDLE_MIN_INGRESS, 0x0001_0003).to_vec();
         head.extend(attr(TCA_KIND, b"bpf\0"));
         assert_eq!(parse_filter(&head).unwrap().bpf_name.as_deref(), Some(""));
+    }
+
+    /// RN1: link_linux.go:1724-1732
+    #[test]
+    fn rn1_link_by_index_request() {
+        let (flags, fixed, mask) = link_by_index_request(7);
+        assert_eq!(flags, NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(fixed[0], 0, "AF_UNSPEC");
+        assert_eq!(i32::from_ne_bytes(fixed[4..8].try_into().unwrap()), 7);
+        assert_eq!(fixed[8..], [0; 8]);
+        assert_eq!(u32::from_ne_bytes(mask), 1, "RTEXT_FILTER_VF");
+    }
+
+    /// RN2: tc_netlink.go:141-147, 301-307; link_linux.go:1735-1756
+    #[test]
+    fn rn2_tc_link_exists_classifies() {
+        let err = |errno: Option<i32>| {
+            move || -> Result<Vec<crate::netlink::NlMessage>, NlError> { Err(NlError { errno, message: "m".into() }) }
+        };
+        assert_eq!(tc_link_exists_with(err(Some(libc::ENODEV))), Ok(false));
+        assert_eq!(tc_link_exists_with(err(Some(libc::ENOENT))), Ok(false));
+        assert_eq!(tc_link_exists_with(err(Some(libc::EPERM))), Err(NetlinkError::new(Some(libc::EPERM), "m")));
+        assert_eq!(tc_link_exists_with(|| Ok(vec![])), Ok(false), "no reply: LinkNotFoundError");
+        assert_eq!(tc_link_exists_with(|| Ok(vec![(16, vec![0; 16])])), Ok(true));
+        assert_eq!(
+            tc_link_exists_with(|| Ok(vec![(16, vec![0; 16]), (16, vec![0; 16])])),
+            Err(NetlinkError::new(None, "More than one link found"))
+        );
+        // the kernel: lo is index 1 in every namespace; a huge index is absent (no root needed)
+        assert_eq!(tc_link_exists(1), Ok(true));
+        assert_eq!(tc_link_exists(0x7fff_fff0), Ok(false));
     }
 }

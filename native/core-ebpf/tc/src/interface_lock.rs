@@ -14,6 +14,7 @@
 //! | L2 | all 16 held: `interface <n> is already managed by 16 sing-ebpf runtimes`; another acquire error is `lock TC eBPF interface <n>: <e>` | :31-36 |
 //! | L3 | after taking the slot its stale filters are reclaimed; a reclaim error is `reclaim stale TC filters on interface <n>: <e>` and releases the slot | :37-40 |
 //! | L4 | reclaim: a missing link is nothing to do; ingress then egress; an absent listing (ENOENT / ENODEV / ESRCH / EINVAL) is skipped; only BPF filters the slot owns (every role and generation, and for slot 0 the legacy temporary `sb[ioc]<hex>` names) are deleted; an absent delete is fine | :113-173 |
+//! | L5 | production netlink: `LinkByIndex` with NLM_F_ACK / IFLA_EXT_MASK (core-ebpf-probe RN1-RN2), `FilterList` / `FilterDel` (probe::tc); on a kernel link with no clsact the listing is absent and reclaim succeeds | :141-167, link_linux.go:1723-1756, filter_linux.go |
 
 use core_ebpf_config::tc_cleanup::{
     tc_cleanup_identity, tc_filter_list_absent, tc_interface_slot_name, NetlinkError, TcFilter,
@@ -47,6 +48,22 @@ pub trait ReclaimNetlink {
     fn link_exists(&mut self, index: i32) -> Result<bool, NetlinkError>;
     fn filter_list(&mut self, index: i32, parent: u32) -> Result<Vec<TcFilter>, NetlinkError>;
     fn filter_del(&mut self, filter: &TcFilter) -> Result<(), NetlinkError>;
+}
+
+/// L5: [`ReclaimNetlink`] over rtnetlink.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProdReclaimNetlink;
+
+impl ReclaimNetlink for ProdReclaimNetlink {
+    fn link_exists(&mut self, index: i32) -> Result<bool, NetlinkError> {
+        core_ebpf_probe::tc::tc_link_exists(index)
+    }
+    fn filter_list(&mut self, index: i32, parent: u32) -> Result<Vec<TcFilter>, NetlinkError> {
+        core_ebpf_probe::tc::filter_list(index, parent)
+    }
+    fn filter_del(&mut self, filter: &TcFilter) -> Result<(), NetlinkError> {
+        core_ebpf_probe::tc::filter_del(filter)
+    }
 }
 
 fn nl(e: NetlinkError) -> TcError {
@@ -193,6 +210,22 @@ mod tests {
     fn held(index: i32) -> bool {
         // tcLockHeld: slot 0 of the index is held when it cannot be bound
         core_ebpf_runtime_core::ownership::acquire_instance_slot_at(&|s| tc_interface_slot_name(index, s), 0).is_err()
+    }
+
+    /// L5: tc_netlink.go:141-167 on the kernel (no root): a missing index is nothing to do; lo
+    /// has no clsact, so both listings are absent (tcFilterListAbsent) and nothing is deleted
+    #[test]
+    fn l5_prod_reclaim_on_kernel() {
+        let mut n = ProdReclaimNetlink;
+        assert_eq!(n.link_exists(0x7fff_fff0), Ok(false));
+        assert!(reclaim_tc_slot_filters(&mut n, 0x7fff_fff0, 0).is_ok());
+        assert_eq!(n.link_exists(1), Ok(true));
+        let listed = n.filter_list(1, HANDLE_MIN_INGRESS);
+        assert!(
+            listed.as_ref().map_or_else(tc_filter_list_absent, |f| f.iter().all(|f| f.bpf_name.is_none())),
+            "{listed:?}"
+        );
+        assert!(reclaim_tc_slot_filters(&mut n, 1, 0).is_ok());
     }
 
     /// L1 (TestTCInterfaceLockSlotsArePerIndex, tc_dataplane_lock_test.go:59-103)
