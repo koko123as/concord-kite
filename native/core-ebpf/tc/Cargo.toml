@@ -28,6 +28,9 @@ core-ebpf-selfbypass = { path = "../selfbypass" }
 libc = "0.2"
 
 [dev-dependencies]
+# cgroup_udp_e2e_tests: the cgroup UDP session rules (newCgroupPacket, cgroupPacketWriter) run on
+# the production backend in the privileged end-to-end test; udp-nat depends only on config
+core-ebpf-udp-nat = { path = "../udp-nat" }
 # differential test against the Go reference (src/policy_update_goref.rs; skipped unless
 # CK_GOREF_BIN is set) and property tests of the netlink filter against a transcription of the
 # Go parsers (N1-N3)
