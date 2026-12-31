@@ -14,6 +14,7 @@
 pub mod android;
 pub mod diagnostics;
 pub mod diagnostics_snapshot;
+pub mod diagnostics_tc_extra;
 pub mod executor;
 pub mod factory;
 pub mod fakeip_icmp_route;

@@ -73,16 +73,20 @@
 //!   nanoseconds), `time.Unix(0, ns)` (diagnostics_snapshot.go:96-99).
 //! - N8 the registry's backend selections are added under `selections` with the `self.` prefix
 //!   (`appendBackendSelections`, diagnostics_snapshot.go:74, :472-484).
+//! - S15 the `tc.` selections, the TC health-check / reconcile times with the `degraded` /
+//!   `recovering` / `needs_reconcile` adjustments, the recovery block, the network generation and
+//!   the sweep counters (:127, :205-281): `crate::diagnostics_tc_extra` X1–X8, read from the
+//!   interface loop's history and generation and the janitor's counters.
 //!
 //! Not wired yet (decision, review §135: wire what decides `state` for the data planes this build
 //! can start — TC attachments, the monitored default interface, the rule-set scopes, the TC status
-//! (S14), and since B1d the UDP NAT / reply-socket / self-bypass statistics — and leave the rest at
-//! its zero value until their owners exist): the `tc.` and cgroup selections (:127), cgroup and
-//! shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so no running
-//! listener has them), `udp.receive` (the read loops keep no batch statistics yet), the TC
-//! health-check and reconcile times with the `degraded` / `recovering` adjustments of
-//! `health_status`, the network generation and the sweep counters (:206-270), counters and their
-//! samples, recovery history (:100-121, :170-281, :323-325, :334-375, :377-447).
+//! (S14), since B1d the UDP NAT / reply-socket / self-bypass statistics, and since diag-extra the
+//! `tc.` selections, TC times, recovery block, network generation and sweep counters (S15) — and
+//! leave the rest at its zero value until their owners exist): the cgroup selections (:127),
+//! cgroup and shared UDP state (the cgroup and shared rewrite start stages refuse in this build, so
+//! no running listener has them), `udp.receive` (the read loops keep no batch statistics yet), the
+//! cgroup recovery-queue overflows (:252-256), counters other than the recovery ones and their
+//! samples, the last error (:100-121, :170-204, :323-325, :334-375, :377-447).
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -159,6 +163,8 @@ pub struct RuntimeView {
     pub udp: UdpStatsView,
     /// `runtime.selfBypass.Diagnostics()` (None: no registry runs) (N6–N8).
     pub self_bypass: Option<SelfBypassDiagnostics>,
+    /// The loop history, generation and sweep counters (diagnostics_tc_extra.rs X3–X7).
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
 }
 
 impl Default for RuntimeView {
@@ -173,6 +179,7 @@ impl Default for RuntimeView {
             tc: None,
             udp: UdpStatsView::default(),
             self_bypass: None,
+            tc_extra: Default::default(),
         }
     }
 }
@@ -282,6 +289,8 @@ pub fn build_snapshot(spec: &SnapshotSpec, instance_id: &str, mut view: RuntimeV
     if let Some(tc) = &view.tc {
         d.tc = tc_status(tc);
     }
+    // diagnostics_tc_extra.rs X1-X8 (:127, :205-281)
+    crate::diagnostics_tc_extra::apply(&mut d, view.tc.as_ref(), &view.tc_extra);
     let (l, s) = (view.local_bypass_rule_set, view.shared_bypass_rule_set);
     d.policy.epoch = EbpfPolicyEpochDiagnostics {
         local_confirmed: l.policy_version,
@@ -345,18 +354,8 @@ pub fn append_backend_selections(
     states: &core_ebpf_selfbypass::selection::BackendSelections,
 ) {
     for (name, state) in states {
-        target.insert(
-            format!("{prefix}{name}"),
-            EbpfBackendSelection {
-                requested: state.requested.clone(),
-                probed: state.probed.clone(),
-                verified: state.verified,
-                selected: state.selected.clone(),
-                stage: state.stage.clone(),
-                fallback_reason: state.fallback_reason.clone(),
-                fallback_attempts: state.fallback_attempts.iter().map(fallback_attempt).collect(),
-            },
-        );
+        // one conversion for every prefix (review §167, decision ①): tc/dataplane_prod.rs
+        target.insert(format!("{prefix}{name}"), core_ebpf_tc::dataplane_prod::ebpf_backend_selection(state));
     }
 }
 
@@ -472,6 +471,8 @@ pub struct RuntimeParts {
     pub udp: UdpStatsView,
     /// N6–N8
     pub self_bypass: Option<SelfBypassDiagnostics>,
+    /// diagnostics_tc_extra.rs X3–X7
+    pub tc_extra: crate::diagnostics_tc_extra::TcExtraView,
 }
 
 /// S13: diagnostics_snapshot.go:125, 152-156 (attachments of the TC and shared data planes, TC
@@ -501,6 +502,7 @@ pub fn runtime_view(parts: RuntimeParts, local_socket_assign: bool, shared_socke
         tc: parts.tc,
         udp: parts.udp,
         self_bypass: parts.self_bypass,
+        tc_extra: parts.tc_extra,
     }
 }
 
@@ -516,6 +518,8 @@ pub struct ListenerRuntime {
     pub udp: TcUdpStats,
     /// N6–N8: `i.selfBypass`
     pub self_bypass: Option<Arc<SelfBypass>>,
+    /// The janitor's sweep counters (`StartState::sweep_diagnostics`, X6).
+    pub sweep: Option<Arc<core_ebpf_tc::sweep_diagnostics::TcSweepDiagnostics>>,
 }
 
 impl ListenerRuntime {
@@ -528,7 +532,11 @@ impl ListenerRuntime {
             parts.shared_attachments = i.shared.as_ref().and_then(|p| p.attachment_diagnostics());
             parts.tc_backend = i.tc_backend.get().is_some();
             parts.shared_rewrite_backend = i.shared.as_ref().is_some_and(|p| !p.state().0);
+            // X3-X5: `i.diagnostics` and `runtime.networkGeneration` (:33, :205-220)
+            parts.tc_extra.history = Some(i.state.history.clone());
+            parts.tc_extra.network_generation = i.state.generation.current();
         }
+        parts.tc_extra.sweep = self.sweep.clone();
         let bypass = {
             let w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             parts.default_interface =
@@ -753,6 +761,7 @@ mod tests {
             shared_socket_assign: false,
             udp: TcUdpStats::default(),
             self_bypass: None,
+            sweep: None,
         };
         let v = r.view();
         assert_eq!(v.attachments.len(), 0);
@@ -891,7 +900,8 @@ mod tests {
     /// `"fallback_attempts": null` (nil slice); a registry with no attempts marshals `[]` (made).
     #[test]
     fn d1_self_bypass_fallback_attempts_null_vs_empty() {
-        let attempts = |d: &EbpfRuntimeDiagnostics| serde_json::to_value(&d.self_bypass).unwrap()["fallback_attempts"].clone();
+        let attempts =
+            |d: &EbpfRuntimeDiagnostics| serde_json::to_value(&d.self_bypass).unwrap()["fallback_attempts"].clone();
         let d = build_snapshot(&spec(DataPlaneKind::SocketAssign, DataPlaneKind::Disabled), "", RuntimeView::default());
         assert_eq!(attempts(&d), serde_json::Value::Null);
         let view = RuntimeView { self_bypass: Some(self_bypass(0)), ..Default::default() };
@@ -969,7 +979,7 @@ mod tests {
         assert_eq!((t.routing_mark, t.routing_table, t.routing_priority, t.routing_slot), (0x2023, 2022, 9000, 2));
         assert_eq!((t.attachment_count, t.retired_attachment_count, t.retired_delivery_count), (2, 1, 3));
         assert_eq!((t.requires_rebuild, t.health_status.as_str()), (false, "attached"));
-        // the times, generation and sweep counters stay unset (not wired)
+        // the times, generation and sweep counters are left to diagnostics_tc_extra (X3-X6)
         assert!(t.last_health_check_at.is_none() && t.last_reconcile_at.is_none() && t.network_generation == 0);
         let t = tc_status(&TcDiagnostics { attachment_count: 0, ..tc.clone() });
         assert_eq!(t.health_status, "waiting_for_interface");
