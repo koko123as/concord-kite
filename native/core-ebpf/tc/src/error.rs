@@ -108,6 +108,15 @@ impl TcError {
         Self::new(TcErrorKind::Kernel, message)
     }
 
+    /// map.go:442-460 `policyUpdateError(update, rollback)` with a failed rollback
+    /// (`policyRollbackError`): the text is `errors.Join(update, rollback)` (one per line), and the
+    /// two are its members (`Unwrap() []error`, map.go:451-453), so a later [`join`] expands them into
+    /// separate ` | ` members like sing `E.Errors` (sing common/exceptions/multi.go:23-49) — HA7-1.
+    pub fn rollback(update: TcError, rollback: TcError) -> Self {
+        let message = format!("{}\n{}", update.message, rollback.message);
+        Self { kind: update.kind, message, parts: vec![update, rollback] }
+    }
+
     /// sing `E.Cause(err, msg...)`: the kind stays. The result is a `causeError`, whose `Unwrap`
     /// returns one error, so a later [`join`] keeps it whole instead of expanding a multi-error
     /// inside it (sing common/exceptions/cause.go:3-14, multi.go:39-47).

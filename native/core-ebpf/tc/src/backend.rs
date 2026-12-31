@@ -288,7 +288,7 @@ impl TcBackend {
         control.require_usable()?;
         if let Err(e) = replace_host_address_policy(host_maps.as_mut(), host_ipv4, host_ipv6, &ipv4, &ipv6) {
             let rollback_failed = e.rollback_failed;
-            let e = TcError::kernel(e.message);
+            let e = e.into_tc_error();
             if rollback_failed {
                 return Err(control.invalidate(control_maps.as_mut(), "host address policy", e));
             }
@@ -317,7 +317,8 @@ impl TcBackend {
         {
             // tc.go:1255-1260: the record and the flags stay at the new lists (set before the
             // write, not restored on this path), so the invalidate writes the new host flags
-            let cause = TcError::kernel(format!("{}\n{}", e.message, restore.message));
+            // tc.go:1257-1260 policyUpdateError(err, restoreErr): both expanded by E.Errors (HA7-1)
+            let cause = TcError::rollback(e, restore.into_tc_error());
             control.set_unpublished(host_flags);
             return Err(control.invalidate(control_maps.as_mut(), "host address policy", cause));
         }

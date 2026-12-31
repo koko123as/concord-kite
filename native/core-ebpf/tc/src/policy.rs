@@ -46,8 +46,12 @@ impl DestinationScope {
     }
 }
 
+/// A `policyRollbackError` keeps its two members (HA7-1, see [`TcError::rollback`]).
 fn policy_error(e: PolicyUpdateError) -> TcError {
-    TcError::kernel(e.message)
+    match <[String; 2]>::try_from(e.parts) {
+        Ok([update, rollback]) => TcError::rollback(TcError::kernel(update), TcError::kernel(rollback)),
+        Err(_) => TcError::kernel(e.message),
+    }
 }
 
 /// The two bypass tries of one scope (`b.runtime.maps[ipv4MapName]` / `[ipv6MapName]`).
@@ -98,7 +102,8 @@ pub fn update_destination_cidr_policy(
         return match replace_dual_stack_cidr_policy(ipv4, ipv6, &next, current, "TC ", "bypass CIDR") {
             Ok(_) => Err(err),
             Err(restore) => {
-                let cause = TcError::kernel(format!("{}\n{}", err.message, restore.message));
+                // tc.go:1182-1185 policyUpdateError(err, restoreErr)
+                let cause = TcError::rollback(err, policy_error(restore));
                 *current = next;
                 state.set_unpublished(set_flags);
                 Err(state.invalidate(writer, "bypass CIDR policy", cause))
