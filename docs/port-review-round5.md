@@ -1820,7 +1820,7 @@ cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
 1. `core_ebpf_probe::tc::link_encap_type_by_index` 是新的生产函数，没有直接用例（只经 dk10 的注入间接覆盖判定）。建议加一个真内核用例：lo（index 1）→「loopback」，极大 index → ENODEV「Link not found」（推断，几行）。
 2. Go `urandomRead` 用 sync.Once 缓存打开结果/错误，本移植每次重开；只在 <3.17 内核走到，行为差异可忽略（确认）。
 
-验证：CI dispatch run 52950120882（wip/ci/review-b8-8563bdb）：core-ebpf-privileged-tc（job 163937436752）15 passed / 0 failed（lib 共 494 个，479 filtered）；concordd、panel、core-ebpf-ext success；core-ebpf 作业写作时仍在跑，结果以该 run 为准（未读到即视为待补）。本机未重编（b1b-b 自报 tc lib 479/15、probe lib 100/5）。
+验证：CI dispatch run 52950120882（wip/ci/review-b8-8563bdb）：core-ebpf-privileged-tc（job 163937436752）15 passed / 0 failed（lib 共 494 个，479 filtered）；concordd、panel、core-ebpf-ext success；core-ebpf 作业 success（补读确认）。本机未重编（b1b-b 自报 tc lib 479/15、probe lib 100/5）。
 
 结论：**11456b9、8563bdb 通过 @8563bdb（确认）**。b8@8563bdb（B1–B3）待 b2r 进 integrate 后 merge integrate 再合入。
 
@@ -1843,7 +1843,7 @@ cab83aa（B2 ②，§91：ReclaimNetlink 回复再解析）：
 1. 584e172 的提交类型为 `wip(core-ebpf-tc)`、标题仍写「unverified」；ada1cf6 已补验证与决定。integrate 合入时建议在合并提交正文注明 584e172 已由 ada1cf6 验证（推断）。
 2. A4（B7）前保持 MIGRATION.md 登记 direct-listener reload 缺口（队列已列）。
 
-验证：本机未重编（b1b-a 自报 core-ebpf-tc 488 passed / 15 ignored）；CI dispatch run 52950179700（wip/ci/review-b6-ada1cf6）：core-ebpf-privileged-tc（job 163937629774）「Privileged core-ebpf-tc tests」15 passed、「Delivery hook / handle kernel steps (REQUIRE)」6 passed；特权用例数仍为 15，与「LP4 无特权用例」一致（确认）。concordd、panel、core-ebpf-ext success；core-ebpf 作业写作时仍在跑，以该 run 为准。
+验证：本机未重编（b1b-a 自报 core-ebpf-tc 488 passed / 15 ignored）；CI dispatch run 52950179700（wip/ci/review-b6-ada1cf6）：core-ebpf-privileged-tc（job 163937629774）「Privileged core-ebpf-tc tests」15 passed、「Delivery hook / handle kernel steps (REQUIRE)」6 passed；特权用例数仍为 15，与「LP4 无特权用例」一致（确认）。concordd、panel、core-ebpf-ext success；core-ebpf 作业 success（补读确认）。
 
 结论：**990bb31、ada1cf6 通过；584e172 有条件通过 @ada1cf6（确认）**：条件 = 上述必改 1（LP4 特权用例或删去不实描述并登记）。b6 依赖 b2r，须在 I2 之后合入。
 
