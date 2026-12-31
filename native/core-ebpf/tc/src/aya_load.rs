@@ -343,6 +343,11 @@ impl TcObjects for AyaTcObjects {
         }
         Ok(())
     }
+    fn program_fd(&self, kernel_name: &str) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        let p = self.0.as_ref()?.program(kernel_name)?;
+        p.fd().ok().map(|fd| fd.as_fd().as_raw_fd())
+    }
 }
 
 /// The kernel side of `loadTCResources` over aya.

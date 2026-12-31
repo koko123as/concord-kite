@@ -269,6 +269,8 @@ pub mod selection;
 #[cfg(test)]
 mod selection_tests;
 pub mod self_bypass;
+/// The hand-assembled programs (`core-ebpf-asm`), for crates that load them through [`sys`].
+pub use core_ebpf_asm as asm;
 #[cfg(test)]
 mod self_bypass_tests;
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -193,6 +193,28 @@ pub struct SharedRedirectState {
 }
 
 impl SharedRedirectState {
+    /// tc_redirect.go:28-40: the `BackendSelection` this state is in Go (`Requested:
+    /// "bpf_redirect_peer"`, a failed peer load rejected at `object_load`).
+    pub fn to_selection(&self) -> core_ebpf_selfbypass::selection::BackendSelection {
+        let mut s = core_ebpf_selfbypass::selection::BackendSelection {
+            requested: "bpf_redirect_peer".into(),
+            probed: self.probed.into(),
+            stage: self.stage.into(),
+            ..Default::default()
+        };
+        match (&self.load_error, self.fallback_reason) {
+            (Some(e), _) => s.reject(
+                "bpf_redirect_peer",
+                "object_load",
+                "redirect_peer_load_failed",
+                Some(&std::io::Error::other(e.clone())),
+            ),
+            (None, Some(reason)) => s.fallback_reason = reason.into(),
+            (None, None) => {}
+        }
+        s
+    }
+
     /// tc_redirect.go:46-48 `peerProgramLoaded`.
     pub fn peer_program_loaded(&self) -> bool {
         self.probed == "pass" && self.fallback_reason.is_none()

@@ -335,6 +335,16 @@ impl<'a> ProdDeliveryKernel<'a> {
         self.entered.is_some()
     }
 
+    /// The namespace handle while entered (`n.handle` inside `with`).
+    pub fn entered_namespace_fd(&self) -> Option<i32> {
+        self.entered.as_ref().map(NamespaceGuard::fd)
+    }
+
+    /// The TC namespace this kernel works with, if any.
+    pub fn namespace_handle(&self) -> Option<&TcNamespace> {
+        self.namespace
+    }
+
     /// Run a call in the namespace while entered, in the caller's namespace otherwise.
     pub fn run<T: Send>(&self, call: impl FnOnce() -> Result<T, KernelError> + Send) -> Result<T, KernelError> {
         match &self.entered {

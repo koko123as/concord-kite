@@ -30,12 +30,20 @@ use crate::assignment_store::{
 use crate::config::PreparedTc;
 use crate::control::{ControlWriter, TcControlState};
 use crate::error::join;
+use crate::listener::{ListenerInputs, TcListenerState};
 use crate::TcError;
+use core_ebpf_abi::tc::flag;
+use core_ebpf_selfbypass::selection::BackendSelection;
 
 /// `tcRuntime` (tc.go:177-200): the loaded object's maps and programs. `close` releases them,
 /// leaving an externally supplied self-bypass map / storage to its owner.
 pub trait TcObjects: Send {
     fn close(&mut self, external_self_map: bool, external_self_storage: bool) -> Result<(), TcError>;
+    /// A loaded program's descriptor by kernel name (`runtime.programs[index].FD()`), `None` when
+    /// the object did not load it.
+    fn program_fd(&self, _kernel_name: &str) -> Option<i32> {
+        None
+    }
 }
 
 /// What the object load handed over (tc.go:365-371, 414-450).
@@ -52,6 +60,11 @@ pub struct LoadedTc {
     pub return_fragments: Option<ReturnMap>,
     /// `peerProgramLoaded(sharedRedirect)`
     pub peer_redirect_available: bool,
+    /// tc.go:412-416 `sharedRedirect` (`selections["shared_redirect"]`, zero when not recorded)
+    pub shared_redirect: BackendSelection,
+    /// tc.go:418 `tcpListenerMap`, 441 `udpListenerMap`
+    pub tcp_listener_map: bool,
+    pub udp_listener_map: bool,
     /// tc.go:431 `config.EnableLocal && config.SelfBypassMap != nil`
     pub self_map_external: bool,
     /// tc.go:432 `useStorage`
@@ -65,6 +78,11 @@ struct Inner {
     objects: Option<Box<dyn TcObjects>>,
     self_map_external: bool,
     self_storage_external: bool,
+    /// the listener fields (tc.go:208-212, 237-238)
+    listener: TcListenerState,
+    shared_redirect: BackendSelection,
+    /// tc.go `programsExposed`
+    programs_exposed: bool,
 }
 
 /// `TCBackend`: the control half under `access` (here `inner`), the flow store shared with the
@@ -92,9 +110,13 @@ impl TcBackend {
             returns,
             return_fragments,
             peer_redirect_available,
+            shared_redirect,
+            tcp_listener_map,
+            udp_listener_map,
             self_map_external,
             self_storage_external,
         } = loaded;
+        let listener = listener_state(prepared.control.flags, tcp_listener_map, udp_listener_map);
         let capacity = prepared.assignment_capacity;
         // tc.go:424-430: a zero tcFlowStore per backend, so a new return-route state each time
         let returns = returns.map(|r| {
@@ -113,6 +135,9 @@ impl TcBackend {
                 objects: Some(objects),
                 self_map_external,
                 self_storage_external,
+                listener,
+                shared_redirect,
+                programs_exposed: false,
             }),
             store,
         };
@@ -181,6 +206,78 @@ impl TcBackend {
         self.store.set_network_generation_with(control, control_maps.as_mut(), generation)
     }
 
+    /// tc.go:1424-1435 `programFD`: -1 (`None`) once closed or when the object did not load it;
+    /// handing a descriptor out marks the programs exposed.
+    pub fn program_fd(&self, kernel_name: &str) -> Option<i32> {
+        let mut g = self.lock();
+        let fd = g.objects.as_ref()?.program_fd(kernel_name)?;
+        g.programs_exposed = true;
+        Some(fd)
+    }
+
+    /// tc.go:1368-1372 `NetworkGeneration`
+    pub fn network_generation(&self) -> u32 {
+        self.lock().control.control().network_generation
+    }
+
+    /// tc.go:734-761 `SetDeliveryTarget`
+    pub fn set_delivery_target(
+        &self,
+        interface_index: u32,
+        hardware_address: [u8; 6],
+        peer: bool,
+        private_lookup: bool,
+    ) -> Result<(), TcError> {
+        let mut g = self.lock();
+        let Inner { control, control_maps, .. } = &mut *g;
+        control.set_delivery_target(control_maps.as_mut(), interface_index, hardware_address, peer, private_lookup)
+    }
+
+    /// tc.go:945-952 `UDPEnabled`
+    pub fn udp_enabled(&self) -> bool {
+        self.lock().listener.udp_enabled_path
+    }
+
+    /// tc.go:885-889 `UDPListenerLookupMode`
+    pub fn udp_listener_lookup_mode(&self) -> String {
+        let g = self.lock();
+        g.listener.udp_lookup_mode(g.control.flags() & core_ebpf_abi::tc::flag::UDP != 0).to_string()
+    }
+
+    /// tc.go:982-986 `TCPListenerLookupMode`
+    pub fn tcp_listener_lookup_mode(&self) -> String {
+        self.lock().listener.tcp_lookup_mode().to_string()
+    }
+
+    /// tc.go:928-940 `UDPSKLookupReady`
+    pub fn udp_sk_lookup_ready(&self) -> bool {
+        let g = self.lock();
+        let loaded =
+            g.objects.as_ref().and_then(|o| o.program_fd(crate::prepare::kernel_name::UDP_SK_LOOKUP)).is_some();
+        g.listener.udp_sk_lookup_ready(g.objects.is_some(), loaded)
+    }
+
+    /// tc.go:1351-1366 `PrivateLookupReady`
+    pub fn private_lookup_ready(&self) -> bool {
+        let g = self.lock();
+        let flags = g.control.flags() & (core_ebpf_abi::tc::flag::TCP | core_ebpf_abi::tc::flag::UDP) != 0;
+        g.listener.private_lookup_ready(g.objects.is_some(), flags)
+    }
+
+    /// tc_redirect.go:53-57 `SharedRedirectCandidate`: the load's evidence and whether the peer
+    /// program loaded (`peerProgramLoaded`).
+    pub fn shared_redirect_candidate(&self) -> (BackendSelection, bool) {
+        let g = self.lock();
+        let s = g.shared_redirect.clone();
+        let loaded = s.probed == "pass" && s.fallback_reason.is_empty();
+        (s, loaded)
+    }
+
+    /// The listener state (diagnostics, tests).
+    pub fn listener_state(&self) -> TcListenerState {
+        self.lock().listener.clone()
+    }
+
     /// tc.go:1450-1482 `Close`. Lock order as upstream (1454-1462): the sweep first (the store's
     /// sweep lock is taken by the sweep before its own `access`, so Close waits for a running
     /// sweep rather than closing maps under it), then `access` (here `inner`, then the flow store's
@@ -204,6 +301,23 @@ impl TcBackend {
         *self_map_external = false;
         close_err.map_or(Ok(()), Err)
     }
+}
+
+/// tc.go:418, 440-449 over the control flags `prepareTC` built from the same config
+/// (`EnableTCP` = TCP, `EnableUDP` = UDP, `EnableIPv4` = IPV4, local / shared IPv6 = LOCAL_IPV6 /
+/// SHARED_IPV6); the two map flags are the load's (`!legacyTCP && sockmap`, `sockmap`).
+fn listener_state(flags: u32, tcp_listener_map: bool, udp_listener_map: bool) -> TcListenerState {
+    let mut s = TcListenerState::new(ListenerInputs {
+        enable_tcp: flags & flag::TCP != 0,
+        enable_udp: flags & flag::UDP != 0,
+        enable_ipv4: flags & flag::IPV4 != 0,
+        enable_ipv6: flags & (flag::LOCAL_IPV6 | flag::SHARED_IPV6) != 0,
+        legacy_tcp: false,
+        sockmap: true,
+    });
+    s.tcp_map = tcp_listener_map;
+    s.udp_map = udp_listener_map;
+    s
 }
 
 fn joined(e: TcError, close: Result<(), TcError>) -> TcError {
