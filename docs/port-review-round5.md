@@ -1936,7 +1936,7 @@ CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5
   - 真实覆盖生产路径：直接构造 `FdListenerMap(MapFd)`，调用的就是 aya_load.rs:326 交给 TcObjectParts 的同一实现（listener_prod.rs:38-46，BPF_MAP_UPDATE_ELEM(BPF_ANY) / DELETE_ELEM，裸 errno → `KernelError::errno`）。
   - 自建 map 参数与对象一致：BPF_MAP_TYPE_SOCKMAP(15)、key/value 4/4、max_entries 4，对应 tc.bpf.c:281 `MAP(tc_listener_sockets, __u32, __u32, BPF_MAP_TYPE_SOCKMAP, SB_TC_LISTENER_COUNT)` 与 :85 `SB_TC_LISTENER_COUNT 4U`。
   - 断言：监听 TCP 与已绑定 UDP 的 SO_PROTOCOL；TCP4/UDP4 写入成功（tc.go:833 / 856-860）；BPF_ANY 原地替换；删槽成功、再删空槽为 ENOENT 或 EINVAL（tc.go:814-816 的注释与忽略条件一致）；未 listen 的 TCP 套接字写入得 EOPNOTSUPP，且错误文本等于 Go errno 文本（tc.go:823 `errors.Is(err, unix.EOPNOTSUPP)` 触发 direct-listener reload 的那个 errno）。
-  - 在 run 52952305255 中真实跑过并通过：两个特权步都列出 `... ok`，特权用例数 15→18（+lp4 外加 S2/S4 已在此前计入，见 job 日志，确认）；runner 显式设置 KITE_EBPF_PRIV=1，因此用例开头的「未设变量即 return」分支不会走到（确认，依据 runner 配置）。
+  - 在 run 52952305255 中真实跑过并通过：两个特权步都列出 `... ok`，特权用例数 18 = ada1cf6 时的 15 + 6eedbf4 的 S2/S3、S4 两个 + d91438f 的 lp4（确认，job 日志逐条列出）；runner 显式设置 KITE_EBPF_PRIV=1，因此用例开头的「未设变量即 return」分支不会走到（确认，依据 runner 配置）。
   - listener_prod.rs 模块头 LP4 行改为指名该用例与 core-ebpf-privileged-tc，§107 指出的不实描述已消除。
 - 行为清单与上游注释（确认）：LP1–LP4 每行都注 tc.go 行号；新用例 doc 注释含 tc.go:833、856-860、823-831、815-816；S4 注释含 tc_reconcile.go:235-238 / 564-570、tc_topology.go:11-38。逐一与 /tmp/up 57b271b 比对，行号准确（815-816 实为 814-816 的 if 头与条件，可接受）。
 - MIGRATION.md（确认）：两提交未删、未跳过任何用例，无需新登记；direct-listener reload 缺口仍登记在 MIGRATION.md「core-ebpf：B7 原生 netkit 加载与 direct-listener reload 未完成部分」节（tc.go:824-833、954-980）。
@@ -1947,4 +1947,12 @@ CI：dispatch run 52952305255（wip/ci/b1b-b6-privileged @d91438f960958c3d4d22f5
 2. 特权用例「未设 KITE_EBPF_PRIV 即 return 并判过」是全仓一致的模式；若日后有人改 workflow runner 去掉该变量，18 个用例会静默变空跑。建议 workflow 在特权步后 grep `test result: ok. 18 passed` 或每个用例在未设变量时 panic 于 CI 环境（推断，非本批范围）。
 3. §110 非阻塞（NL1 未测 rebuild_required）仍开着，归 T7。
 
-结论：**83fc83e 通过、d91438f 通过（确认）；§107 必改已关闭（确认：lp4_sockmap_by_fd_over_the_kernel 真实覆盖 FdListenerMap SOCKMAP update/delete，并在 run 52952305255 的特权 tc `--ignored` 中跑过且通过）。wip/feat/b1b-b6 整体 @d91438f 通过，可合入 integrate（依据 §107/§110/§112）**。b6 已含 b2r@3a44ac3（990bb31），integrate 已在批21 合入 b2r，合入顺序无阻碍（推断：未做 merge-tree 试合）。
+结论：**83fc83e 通过、d91438f 通过（确认）；§107 必改已关闭（确认：lp4_sockmap_by_fd_over_the_kernel 真实覆盖 FdListenerMap SOCKMAP update/delete，并在 run 52952305255 的特权 tc `--ignored` 中跑过且通过）。wip/feat/b1b-b6 整体 @d91438f 通过，可合入 integrate（依据 §107/§110/§112）**。b6 已含 b2r@3a44ac3（990bb31），integrate 已在批21 合入 b2r。
+
+合入提示（给 T6，确认：`git merge-tree --write-tree`）：
+- 对当前 integrate/ebpf@29572f3 合 d91438f：干净（树 64500ca）。
+- 但 T1 批22 要先合 wip/feat/b1b-b8@df2077b 与 fix/netproxy-r14-validate@35b38d7，之后再合 b6 会冲突：
+  1. native/core-ebpf/tc/src/delivery_hook_prod_tests.rs（b8 80a5579 把 clsact 的 ENOENT 判定抽成 `kind_unsupported` 并新增 `cls_bpf` 步与 `cls_bpf_enoent_is_unsupported` 用例；b6 6eedbf4 把 `clsact` 改为 `pub(crate)` 供 dataplane_prod_tests.rs:220 `use crate::delivery_hook_prod::tests::{clsact, …}`）。解法：取 b8 版本整段，仅把 `fn clsact` 改为 `pub(crate) fn clsact`；两边用例都保留。
+  2. native/concordd/tests/MIGRATION.md（b6 的「B7 原生 netkit 加载与 direct-listener reload 未完成部分」节与 35b38d7 的末尾追加段同处文件末尾）：两段都留，integrate 已有的在前，b6 段在后（同 §109 惯例）。
+  3. 解冲突后须跑 rustfmt 与 CI 同款 core-ebpf-tc 测试（含 `cls_bpf_enoent_is_unsupported`）。
+- 推断（非阻塞）：b6 的 S2–S4 特权用例只检查 clsact，不走 b8 的 `cls_bpf` skip；在有 clsact 无 cls_bpf 的内核上会失败而非跳过。GitHub runner 有 cls_bpf，不影响 CI；可在合并后顺手让 privileged_paths 也调用 `cls_bpf`（T7）。
