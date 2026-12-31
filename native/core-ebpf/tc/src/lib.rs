@@ -55,6 +55,7 @@ pub mod delivery;
 pub mod delivery_hooks;
 pub mod delivery_kernel;
 pub mod delivery_netlink;
+pub mod delivery_prod;
 pub mod error;
 pub mod flow;
 pub mod interface_lock;
