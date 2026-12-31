@@ -3730,3 +3730,51 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - **批 43 通过**（接口锁偏离、shared UDP 临时拒绝登记；shared UDP、特权用例为编码1 后续）。合入前提：预跑 run 53040929272（wip/ci/m-r24-4 @486af98，jobs=all）VERDICT OK。
 - CI：预跑 run 53040929272 七作业全绿 VERDICT OK（确认）。
 - **批 43 已推入**：integrate/ebpf abda429 → 486af98（快进，只推一次）（确认）。下一节 §193。
+
+## §193 第二十五轮：批 44 审查（编码1 B6 shared UDP 24efe03..248f8f3：BO10、SU1–SU10、SH1–SH11、SU-E1–SU-E7、SP9、N14）（机动-r25，非作者线，约 06:10 CST）
+审查人为机动线，非编码1（作者线）（确认）。上游参照：reF1nd/sing-box 8fcc403（protocol/ebpf）与 reF1nd/sing-ebpf c897f17c110c（internal/core/shared_network_flow.go），仓库外只读（确认）。
+
+### 范围与结构
+- 5 个提交：c8ff66c BO10（ReserveUDPReplyFlow 接后端与监听器视图）、73adc97 SU1–SU10（shared UDP 客户端表）、356dc7d（E0597 借用修复）、946b7b8 SH1–SH11（数据报绑定、会话关闭、写回）、248f8f3 SU-E1–SU-E7/SP9/N14（ext 接线、去掉 SHARED_UDP_NOT_WIRED、GET /ebpf 计入）；17 文件 +2481/−34（确认 git diff --stat）。
+- 新增 24 个 #[test]；删除 1 个：shared_rewrite_prod_tests `sp1_udp_refused_before_listeners`（被测的临时拒绝随功能删除，改为 `sp2_sp9_close_listeners_and_udp_nat`，保留「未起动集合关闭干净」意图并加 udpNat.Close）（确认）。Cargo.lock、MIGRATION.md 未改（确认）。
+- 行为清单写在各模块头（shared_udp_state.rs SU、shared_packet.rs SH、shared_udp.rs SU-E、shared_backend_ops.rs BO10），提交说明正文为空（确认）。
+- 模块头写的基线是 sing-box `@e04d310`；对照得 shared_rewrite_udp_state.go、shared_rewrite_connection.go、listener.go、diagnostics_snapshot.go 在 e04d310 与 8fcc403 间无差异，仅 shared_rewrite.go 有差异（SP9 引的 :151-164/:185 在 8fcc403 是 :178-191/:212），行号对 e04d310 成立（确认 git diff）。
+
+### 行为清单逐条（确认，对照上游源码）
+- BO10 ↔ shared_network_flow.go:59-183：F9 校验（非 UDP base、非法/未指定/端口 0、族变化）在关闭检查之前；关闭 EBADF；查已有回复 flow（F10）、token 前缀、`replyTokenSequence`、`BPF_NOEXIST` 两表插入与 EEXIST 回退在既有 shared_flow::reserve_udp_reply_flow（F10–F13）；本批只把它接到 SharedRewriteBackend 与 SharedFlowBackend（nil 后端 EBADF，api.go:588-590）。单测 bo10 覆盖校验先于关闭、保留计数、F10 复用、trait 默认（确认）。
+- SU1–SU10 ↔ shared_rewrite_udp_state.go:63-487：claimNATState 三分支与 redirectSessions 迁移、cachedPacketState 的 generation 比对与 binding_ready、setClientBinding 的无变化/别名上限 64/源 MAC/连接 binding 刷新/旧 token 原始项删除/unconnected retain/被替换 binding release、retireClient 的索引删除与 release、redirectBinding/replyTemplate/setConnected 全部对上；锁顺序 shard → state → redirectAccess 与上游一致（确认逐行）。
+- SH1–SH11 ↔ shared_rewrite_connection.go:70-266、listener.go:339-410：缓存命中不查后端、查找失败告警文本与限流器、未装入的已查 flow 先于被替换 flow 释放（顺序同上游）、release 失败告警、claim/deleteShared、写回拒绝计数、族选监听器与错误文本、批量空为 InvalidInput、按族分组 IPv4 先、模板优先带 shared flow、未装入释放新 flow、回读失败文本，均对上（确认）。
+- SU-E1–SU-E7 / SP9 / N14：UDP 查找用 PROTOCOL_UDP、interface_index 取 original_key.ifindex（sing-ebpf shared_network_abi.go:129-134）；token 从 OOB 读、无后端静默丢；`newUDPNATService(shared, preparePacketConnection, udpTimeout)` 只在 enable_udp 时建（shared_rewrite.go:64-66，SharedRewrite.udp_nat = options.enable_udp 一致）；Close 调 udpNat.Close；K3-2 purge 由 hook 线程经弱引用调 nat.purge()（不持接口锁，确认读 run_shared_hook_events）；GET /ebpf 把 shared 表计数加到 udp.session_count、NAT 诊断加到 udp.nat（diagnostics_snapshot.go:329-333）（确认）。
+
+### 与上游差异（第二十四轮 c1.md 清单已丢，本节从 diff 重新找出，逐条判）
+1. `connectedBinding` 由原子指针改为 state 锁内字段（SU 决定）：读写点相同，读者多一次读锁；**可接受**（确认）。
+2. setClientBinding 读锁快路径折叠成一次写锁检查：结果相同，无锁升级；**可接受**（确认）。
+3. inlineMap 遍历顺序：Go 首项 + map 随机序，Rust 插入序（replyTemplate 取同族最旧）；Go 的序本就不确定，Rust 为其一个实例；**可接受**（推断）。
+4. `NewOOBPacketBatch`（takeOwnership=true，:118-128）未接：读循环逐个数据报交付，同 TC 监听器 B1d D6；功能等价、少批处理吞吐；**可接受**，登记为性能后续（推断）。
+5. `lifecycleAccess.RLock` 包写回（:180-181/:196-197）未移植：发送时取监听器集合锁，关闭竞态下找不到监听器按 writeUDP 失败；**可接受**（推断）。
+6. `udpReplyRejected` 只保留计数、不记原因；批量 drops 合成一个在 fatal 之后 join（上游每族 `errors.Join(drops.Err(), err)`）：NAT 求和相同，同 TC 写回 W1/W-1（§158）；**可接受**（确认）。
+7. writeUDPBatch 无 `WriteOOBPacketBatch`（sendmmsg）分支，只有逐包回退；且逐包取监听器锁（上游整批一次读锁），批中途关闭时已发部分保留、余下报族不可用；**可接受**，性能后续（推断）。
+8. 监听器集合是 `Mutex`（上游 RWMutex）：所有会话写回与读循环每包 `selected_port()` 串行，阻塞 sendmsg（套接字为阻塞模式，确认 tc_listeners.rs open_at 无 SOCK_NONBLOCK）期间读循环也等；正确性无碍，**可接受**，登记为吞吐观察（推断）。
+9. 后端来源 `plane_flow_backend_source` 每次取接口锁（SC8 已登记偏离）：读循环每个数据报都取一次（上游 sharedBackendInstance 很轻）；写回路径仅在需要新回复别名（reserveReplyBinding）或 release 时取，在核心的 poll_write_back 里同步执行，接口 reconcile 期间会阻塞一个 tokio worker（TCP 路径为此用了 spawn_blocking，UDP 写回没有）；**可接受但须登记**（见须修 4）（推断）。
+10. 源 MAC 不传给核心（NewPacketConnectionEx :133-135）：concord flow 无字段，同 SC6/F8；**可接受**（确认）。
+11. `udp.receive` 未加 packet_rewrite 读统计（diagnostics_snapshot.go:331）：整个 udp.receive 在 Rust 侧尚未接（diagnostics_snapshot.rs:96 已登记），属队列④；**可接受**（确认）。
+12. `RedirectRelease.reference` 为 Option（上游值类型，未装入时为零值引用）：仅用于表示上游的零值；**可接受**（确认）。
+13. `udp_reply_original_key` 在包装与内部各算一次：重复校验无副作用；**可接受**（确认）。
+14. BO10 包装先读 CLOCK_MONOTONIC（上游在查已有 flow 之后才读，读失败返回错误）：Rust 读时钟不失败，只多一次读；**可接受**（推断）。
+- 未发现正确性或死锁问题：reserve/release 路径不嵌套持锁；purge 走 hook 通道线程不持接口锁；claim 回调在 state 锁释放后改 redirectSessions（确认逐段读）。
+
+### 单测与规则
+- 有单测并注上游行号：BO10、SU1–SU10、SH1–SH11、SU-E1/E2/E3/E6/E7、N14、SP2/SP9（确认）。
+- 无单测的新函数：`SharedUdpDeps::new_packet`、`new_session`、`SharedReply::{poll_write_back, session_ended}`、`SharedForward::new_packet`（SU-E4）、`start_shared_udp_loops`（SU-E5）。它们与 tc_udp.rs 的 NatReply/CoreForward 同构（后者同样无单测），且可不依赖内核测（假 FlowHandler、无 UDP 监听器的集合）（确认）。
+- 上游单测意图：udp_state_test.go `TestSharedUDPClientTableSeparatesIngressInterfaces`（同一客户端两个 ifindex 两个会话、token 索引选对会话）未移植——测试 key 固定 ifindex 4；`TestSharedUDPClientStateReplacementKeepsNewBindings`（旧 generation 的 deleteShared 不动新 generation 的新 binding）只部分由 su7 末段覆盖（确认 grep）。diagnostics_test.go:616 的意图由 sue7/n14 覆盖（确认）。
+- 删除的 `sp1_udp_refused_before_listeners` 未在 native/concordd/tests/MIGRATION.md 登记（AGENTS.md「删掉功能的用例…映射表写 MIGRATION.md」）（确认）。
+
+### 须修项（交编码1，下一批前补；不影响本批正确性）
+1. 补 SU-E4/SU-E5 单测：SharedReply 对域名地址回 InvalidInput、对 socket 地址经 conn 写回；SharedForward 把 inbound/src/conn/dst 交给 handler；new_session 设置 handler；start_shared_udp_loops 在无 UDP 监听器时 Ok 且不起线程；new_packet 绑定后进 NAT。注 shared_rewrite_connection.go:130-137、udp_nat.go:258、listener.go loopUDPIn。
+2. 移植上游两个用例意图并在提交说明写明对应名：`TestSharedUDPClientTableSeparatesIngressInterfaces`、`TestSharedUDPClientStateReplacementKeepsNewBindings`（udp_state_test.go:138-182）。
+3. MIGRATION.md 加一行：`shared_rewrite_prod_tests::sp1_udp_refused_before_listeners` 随 SHARED_UDP_NOT_WIRED 删除，意图（未起动集合关闭干净）由 `sp2_sp9_close_listeners_and_udp_nat` 接续。
+4. shared_udp.rs 决定里登记差异 9（写回路径在核心 poll 中同步取接口锁/后端锁，reconcile 期间阻塞 worker）与差异 7/8（无 sendmmsg、监听器 Mutex 串行）；可选：bind_packet 先读 OOB 再取后端，或缓存命中时不取后端（上游顺序是先取后端，改顺序须写决定）。
+5. 文档小修：模块头基线 `@e04d310` 改注明「protocol/ebpf 这几文件 e04d310 = 8fcc403」，SP9 的 shared_rewrite.go 行号补 8fcc403 对应（:178-191、:212）。
+
+### 结论
+- **批 44 审查：过**（行为清单齐，与上游差异 14 条均可接受，无正确性问题；须修 1–5 为测试/文档缺口，交编码1 在下一批前补。判为「过」是本审查人的取舍：缺的单测是与 TC 同构的胶水函数，且 §192 有同类先例；主代理可改判）。合入前提：编码1 CI run 53043061742（@248f8f3）GREEN（确认），批 44 预跑 jobs=all 全部非跳过作业绿。
