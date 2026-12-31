@@ -2339,3 +2339,30 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 - 上游 tc.go:1229-1264：先改 `hostIPv4/6` 与 `control.Flags`（bit16/17）再 `updateControlLocked`；失败且放回 map 失败 → `invalidateLocked`，**记录与 Flags 都留新值**（只有放回成功才回退，:1262-1263），所以 invalidate 写出 {enabled 0, 新 host flags}。
 - port（wire@261e21c backend.rs:281-321 `update_host_addresses`）：记录已先换新（与上游同），但 flags 经 `control.update` 写失败即回退（control.rs:106-114），放回失败后 `invalidate` 写出 {enabled 0, **旧** host flags}。可观测面同 §125（control map flags 位、goref 差分），数据面无影响（推断）。
 - **必改（非阻塞，并入 fix/r16-w8-upstream，点名 b1b-b）**：用 §125 为 W8 设计的同一机制（`TcControlState::stage` 或 invalidate 前应用 closure），让 HA7 放回失败分支的 invalidate 写出新 host flags；补单测断言最后一次 control 写入 enabled==0 且 flags 含/不含 HOST_IPV4/IPV6 与新地址一致；HA7 清单行与注释引 tc.go:1243-1264。
+
+## §129 第十六轮 R4：run 补读与可合清单（待审：W8/HA7、L11 tcp4、N3 未出现）
+
+时间 2026-12-31 20:25 CST（12:25 UTC）读 run 作业表。
+
+### 129.1 run 补读（确认，均为作业表结论）
+- 52962506484 wire@261e21c：core **仍 in_progress**；其余五作业 success（§126/§128.2 已确认 privileged-tc 25/25、core-ebpf r1–r7 ok）。→ §124 可合前提**未关闭**。
+- 52962842153 fix/r16-d8-maintenance@936e6e0：core **仍 in_progress**；其余五作业 success，core-ebpf 见 tc_sweep_reports_independent_map_validity ok（槽1 I5 已读日志，确认）。→ §126.1 只差 core。
+- 52963312374 wip/feat/b1b-l11@0d406c0：core-ebpf、core **仍 in_progress**；privileged-tc（l11j_prod ok）、ext、concordd、panel success。→ l11a–l11k 未能核对；且 §127 必改① 未修，本 run 不能作为合入前提（修正后需新 run）。
+- 52963759477 fix/r16-d8-status@f10f9a3：core-ebpf-ext、core-ebpf、core **仍 in_progress**；concordd、privileged-tc、panel success。→ h1–h8 未能核对，§128.1 CI 前提未关闭。
+- integrate 线（供 integrate 参考）：52961624963 @808aa8a（批 26）**七作业全绿**；52961697277 @715b860（批 25 PR run）与 52962166103 @204680f（批 27）仅剩 build in_progress，其余六作业 success；52963934067 @8756930（批 28 预跑）仅 concordd、panel 绿，余四作业 in_progress。
+
+### 129.2 新分支（确认）
+fetch 后 origin 上无 fix/r16-w8-upstream、无 L11 tcp4 修正提交（wip/feat/b1b-l11 仍 0d406c0）、无 b1b-a N3 分支（wip/feat/b1b-b2d-wire 仍 261e21c）。→ 任务 2、3 **待审**；§125 W8、§128.4 HA7、§127 必改① 仍未落实。
+
+### 129.3 给 integrate 的可合清单（以 integrate/ebpf@715b860 为基）
+| 顺序 | 对象@SHA | 审查结论 | CI 前提 |
+|---|---|---|---|
+| 1 | 批 26 wip/integrate/batch26@808aa8a（b7k@f0bcb1a） | §121 通过 | **已满足**（52961624963 七作业全绿；52958473554 全绿）。推送仍需批 25 PR run 52961697277 结束（同 ref 防取消） |
+| 2 | 批 27 wip/integrate/batch27@204680f（w3@ac250c1） | §120 通过 | 未满足：52962166103 build in_progress（余六绿） |
+| 3 | 批 28 @8756930（e2b17bc §122、8795ddf §123、936e6e0 §126） | 均通过 | 未满足：52963934067 四作业在跑（需 core-ebpf 见 ha8_close_clears_the_host_address_record ok）；52962842153 core 在跑 |
+| 4 | wire wip/feat/b1b-b2d-wire@261e21c | §124 通过 | 未满足：52962506484 core 在跑 |
+| 5 | fix/r16-d8-status@f10f9a3（须在 936e6e0 之后） | §128.1 通过 | 未满足：52963759477 ext/core-ebpf/core 在跑（ext 需见 diagnostics h1–h8 ok） |
+| — | wip/feat/b1b-l11@0d406c0 | §127 有条件 | **不可合**：必改① tcp4 未修；修正后新 run 全绿（含 l11a–l11k、l11j_prod）且在 wire 之后 |
+| — | fix/r16-w8-upstream / N3 | 未出现 | 待审 |
+
+注：批 26+27 可按 I2 建议合成一次 push 204680f（待 52962166103 build 绿 + 52961697277 结束）（推断，省一次 PR run）。wire 并入批次时以批 28 头为基（若已推）。
