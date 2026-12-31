@@ -2315,3 +2315,27 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
 3. `l11j_prod_listener_close_ends_its_accept_loop` 为 #[ignore]+KITE_EBPF_PRIV，privileged-tc 作业的 `core-ebpf-tc --lib -- --ignored` 会跑到它（release.yml:340，确认）；需在 run 52963312374 privileged-tc 日志见其 ok。
 
 可合前提：必改①落实 + run（52963312374 或修正后新 run）全绿，privileged-tc 见 l11j_prod_listener_close_ends_its_accept_loop ok、core-ebpf 见 l11a–l11k ok。合入顺序：wire（§124）之后。run 52963312374 @0d406c0 截至审查时仅 panel 绿，其余 in_progress（确认）。
+
+## 128. 小批：fix/r16-d8-status @f10f9a3 代码通过；§124/§127 run 补读；§125 apply_dynamic_policy_flags 补核 + HA7 同类细差（review-r16）
+
+### 128.1 fix/r16-d8-status @f10f9a3（基于 d8-maintenance@936e6e0，单提交）→ 代码通过（确认）
+- 对照 sing-box e04d310 daemon/started_service_ebpf.go:11-35、cmd/sing-box/cmd_api_ebpf.go:13-41、adapter/ebpf.go:10：H1 route `ebpf`、H3/H4 deep 才调 `EBPFKernelRuntime(ctx)`、H5 `context.WithTimeout(2s)`、H6 `defer cancel()`、H7 schema_version 40 + snake_case，均一致（确认）。`with_request_context` 计时线程在 f 返回后 drop 通道即醒、join，不泄漏线程（确认）；provider 先克隆出锁再调用，请求不持槽锁（确认）。零 Go 空（确认）；本分支只加 `ext/src/diagnostics.rs` + lib.rs 一行注册 + docs/next-gaps/03 d.8 行。
+- 非阻塞（建议登记 MIGRATION.md 或 docs/integration-ext-plan.md，推断无用户可见影响）：
+  1. 回包形状：上游是 `{schema_version, inbounds:[…], kernel_runtime:<合并>}`（:19、:31-33），kite 是单条 inbound 条目平铺（形状来自既有 `config::runtime_diagnostics::get_ebpf_diagnostics`，H8 单槽定案）；
+  2. H2 注释引 :16-18 不准：:16-18 是「服务未启动 → os.ErrInvalid」；服务已启动但无 eBPF inbound 时上游回 `{schema_version:40}`（:19-22 / 空 inbounds），kite 回 None→404。属定案差异，建议 H2 改写为「决定 + 理由」并注 :16-22；
+  3. 上游 protojson `EmitUnpopulated:true`，非 deep 时条目带 `kernel_runtime: null`，kite 省略该键（H3 断言省略）。
+- 可合前提：run 52963759477 @f10f9a3（wip/ci/r16-d8-status）全绿，core-ebpf-ext 见 diagnostics::tests::h1–h8 + registered_with_the_extensions ok；截至 20:5x 仅 panel 绿（确认）。合入顺序：d8-maintenance@936e6e0 之后（它是其父），两者可同批。
+
+### 128.2 run 补读（确认）
+- §124 wire@261e21c run 52962506484：core-ebpf success——`backend::destination_tests::r1_r2…`、`r3_tc_comes_before_cgroup_and_packet_rewrite`、`r4`、`r5`、`r6`、`r7_only_the_current_backend_lock…` 全 ok，core-ebpf-tc lib 542 passed/0 failed/25 ignored；ext、concordd、panel、privileged-tc success。**仅剩 core in_progress** → §124 可合前提 = 该 core success（待补）。
+- §126.1 d8-maintenance@936e6e0 run 52962842153：ext、concordd、panel、privileged-tc success；core-ebpf、core in_progress → 仍待读 tc_sweep_reports_independent_map_validity。
+- §127 L11@0d406c0 run 52963312374：privileged-tc success，`tc_listeners::tests::l11j_prod_listener_close_ends_its_accept_loop ... ok`、22 passed/0 ignored（确认，§127 非阻塞③关闭）；ext、concordd、panel success；core-ebpf、core in_progress。§127 必改①仍需修（该 run 不改变结论）。
+
+### 128.3 §125 范围外补核：`apply_dynamic_policy_flags`（policy.rs:120-147）
+- 基线 sing-ebpf 57b271b 与 sing-box e04d310 中**不存在** policy_update.go（`find /tmp/up -name 'policy_update*'` 为空，确认）；`TCBackend` 公开方法（sing-ebpf api.go:408-541）没有运行时策略更新入口，TC 的动态 flag 只在 `updateDestinationCIDRPolicy`（tc.go:1109-1196）与 `UpdateHostAddresses`（tc.go:1198-1267）里改；sing-box protocol/ebpf/inbound_policy.go:53-65 对 TC 只调 `Update{Local,Shared}DestinationDecisions`（确认）。`policy.rs` 注释引的「policy_update.go 657–683」来自旧基线（docs/port-baseline-diff.md 记的 8fcc403 一系，推断）。
+- wire 头上 `apply_dynamic_policy_flags` 除自身单测外无调用者（`git grep` 确认）。**结论：无基线对应物，不存在「对齐」问题**；建议（非阻塞，交 b1b-b 随 W8 小件）：要么退役（删函数及其 4 个单测，在 MIGRATION.md 登记「旧基线 policy_update.go 动态位，e04d310/57b271b 已无对应」），要么在注释改标「旧基线遗留、当前无调用者」。倾向退役（推断：留着会被误接线，且其失败语义与 57b271b 的 W8/HA7 不同）。
+
+### 128.4 新发现：HA7（host address）与 §125 W8 同类细差（确认）
+- 上游 tc.go:1229-1264：先改 `hostIPv4/6` 与 `control.Flags`（bit16/17）再 `updateControlLocked`；失败且放回 map 失败 → `invalidateLocked`，**记录与 Flags 都留新值**（只有放回成功才回退，:1262-1263），所以 invalidate 写出 {enabled 0, 新 host flags}。
+- port（wire@261e21c backend.rs:281-321 `update_host_addresses`）：记录已先换新（与上游同），但 flags 经 `control.update` 写失败即回退（control.rs:106-114），放回失败后 `invalidate` 写出 {enabled 0, **旧** host flags}。可观测面同 §125（control map flags 位、goref 差分），数据面无影响（推断）。
+- **必改（非阻塞，并入 fix/r16-w8-upstream，点名 b1b-b）**：用 §125 为 W8 设计的同一机制（`TcControlState::stage` 或 invalidate 前应用 closure），让 HA7 放回失败分支的 invalidate 写出新 host flags；补单测断言最后一次 control 写入 enabled==0 且 flags 含/不含 HOST_IPV4/IPV6 与新地址一致；HA7 清单行与注释引 tc.go:1243-1264。
