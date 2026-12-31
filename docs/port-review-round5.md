@@ -2492,3 +2492,36 @@ core-ebpf 日志：`failed_restore_invalidates ... ok`、`w8_failed_control_writ
 ### 134.3 CI 与合入（确认）
 - run 52964728347（wip/ci/r16-d8-status-2 @03ab05d）七作业全绿含 build；core-ebpf-ext 日志 `diagnostics::tests::{h1,h2_no_listener_answers_the_schema_version_only,h3_plain_request_prints_null_kernel_runtime,h4_deep_adds_and_merges_kernel_runtime,h5,h6,h7_response_shape_and_upstream_keys,h8,h9_merge_deduplicates_shared_resources,registered_with_the_extensions}` 全 ok，11 passed。
 - 父 936e6e0（d8-maintenance）已在 integrate/ebpf（批 28）；`git merge-tree origin/integrate/ebpf(5eca3e1) 03ab05d` 无冲突。**可合**，与 L11/W8 无文件交叉（推断），可同批 30。
+
+## §135 第十七轮：wip/feat/r16-diag-snapshot @74ea088（监听 provider S1–S11）→ **有条件通过：派生逻辑与上游一致；但空 RuntimeView 时注册会给运行中的监听报错误状态，须随 RuntimeView 接线同批合**（review-r17）
+
+对象：单提交 74ea088（父 = d8-status@03ab05d），5 文件 +432/−6：ext/src/diagnostics_snapshot.rs（新，S1–S11）、listener.rs（start 成功后注册、close 先注销）、lib.rs、diagnostics.rs 注释、docs/next-gaps/03 d.8 行。零 Go 为空（确认）。
+
+### 135.1 逐项对照 sing-box e04d310 protocol/ebpf（确认）
+| # | 上游 | 结论 |
+|---|---|---|
+| S1 | diagnostics_snapshot.go:54-56 `rand.Text()` 一次 | 一致；`rand_text` = Go 1.24 crypto/rand.Text（26 字节、`base32alphabet[b%32]`），getrandom 处理 EINTR |
+| S2 | :59-68 头字段 | 一致（Selections 空、schema 40、tag、observed_at、两路 enabled、fakeip_icmp_reply） |
+| S3 | :69-70、:101-103 data_plane 仅启用时设置 | 一致 |
+| S4 | :166-168 按接口名排序 | 一致 |
+| S5 | :534-577 waitingAttachmentDiagnostics | 一致：local 条件 `localSocketAssignEnabled()`（inbound.go:198-200，= socket_assign）、默认接口空时 `"default"`、shared 无附着时逐个 active 接口或 `"configured interface"`、角色/接口各去重 |
+| S6 | interface_topology.go:34-41 | 一致 |
+| S7 | :282-322 规则集与 epoch | converged 公式逐项一致；BackendState 未接（见下） |
+| S8 | :449-450 先 state 后 current_issue | 一致（派生函数在 config，已测） |
+| S9 | diagnostics_api.go:17-28 500ms 缓存 | 一致 |
+| S10 | diagnostics_api.go:64-101 门 + 5s 缓存 | 门/缓存一致；无 owner 时答 `unknown` + `kernel runtime owners not wired` 为自定决定（已写理由），可接受（推断） |
+| S11 | 上游经 inbound manager 枚举 | H8 单槽定案的生命周期：start 成功注册、close 先注销；start 失败不注册（确认） |
+
+### 135.2 阻塞合入的问题（确认，按上游派生函数推出）
+- 生产注册用 `RuntimeView::default`（attachments 空、默认接口空、cgroup attach mode 空）。上游 deriveDiagnosticsState（diagnostics_snapshot.go:614-639）：
+  cgroup 本地路径 `CgroupAttachMode == ""` → `needs_attention`（:626-628），current_issue `data_plane_unavailable`；socket_assign 本地无 local 附着 → `waiting_for_interface`（:629-631）；shared 启用无附着同（:632-634）。
+  所以**正常运行的 kite 监听在 GET /ebpf 上会报 needs_attention / waiting_for_interface 和对应 waiting_roles**，本单测 s8 也证实了这一点。这正是 f10f9a3 当初选择「不注册而答空」要避免的「把未知状态当已知报」（§128.1，确认），S10 只挡住了 kernel runtime 一项。
+- 影响（推断）：GET /ebpf 目前无消费者（concordd 走 `tools ebpf status --json`，NetProxy 不读），属可观测错误而非数据面问题；但一旦合入，诊断会误导排障。
+- **决定**：不进批 30。合入前提（二选一，倾向 a）：
+  a. 与 b1b-a 的 RuntimeView 接线（selections、self-bypass、cgroup attach mode、TC/UDP、attachments、counters、recovery、规则集 worker、默认接口）**同批**合，届时 S8 状态为真实状态；
+  b. 若要先合：未接线期间不注册（listener.rs 去掉 register，保留模块与单测），或注册但把 `state`/`recovery.current_issue` 标为未接线（自定值须写「决定+理由」并登记 MIGRATION），二者任一并补单测。
+- 非阻塞：S7 的 `backend_state`（:291-310 TC/cgroup/packet_rewrite 的 version/known）未填，接线时补；diagnostics.rs 模块头的 §134.2 必改（H7 键名说明）可同批顺手改。
+
+### 135.3 CI 与合入（确认）
+- run 52965810018（wip/ci/r16-diag-snapshot @74ea088）**七作业全绿含 build**；core-ebpf-ext 日志 `diagnostics_snapshot::tests::s1…s11` 11 个 + `diagnostics::tests::h1…h9、registered` 全 ok，22 passed/0 failed。
+- `git merge-tree origin/integrate/ebpf(5eca3e1) 74ea088` 无冲突。须在 d8-status@03ab05d 之后（父子关系）。
