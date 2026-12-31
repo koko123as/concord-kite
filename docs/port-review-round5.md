@@ -2263,3 +2263,25 @@ B7 节标题改为「b6 决策 + b7k 内核侧」，新增已移植说明与三�
   3. docs/next-gaps/07 W8 行「放回失败：invalidate，记录不回退」改为「放回失败：invalidate，记录 / flag 留新值（随 enabled=0 写出）」；policy.rs 模块头 :6 同步。
   4. 放回成功分支、W6/W7 不变。送审：core-ebpf-tc --lib 全过 + rustfmt；无需特权 dispatch（纯逻辑，推断）。
 - 范围外（未核）：`apply_dynamic_policy_flags`（policy_update.go 657-683）在 rollback 失败时的 flags 取值，本机 /tmp/up 无该文件，未核对，不下结论。
+
+## 126. 小批：fix/r16-d8-maintenance @936e6e0 通过；§124 wire run 补读（部分）；integrate 侧 run 补记（review-r16）
+
+### 126.1 fix/r16-d8-maintenance @936e6e0 — 通过（确认代码；单测待 run 52962842153）
+- 单提交 `test(core-ebpf-tc): port TestTCSweepReportsIndependentMapValidity (d.8)`，父 = integrate/ebpf@715b860，2 文件 +70/−3；零 Go 为空（确认）。
+- 对照 sing-box e04d310 protocol/ebpf/maintenance_test.go:87-116（确认逐行）：三次 record 的输入（7/40 complete；8 + FailureMap `sb_tc_return` / Failure `scan`；1/2 complete）与六项断言（:97-99 有效性分开、:100-102 两表条目、:103-105 failure map、:106-108 失败扫描不动峰值、:113-115 低占用不降峰值）及失败消息逐字一致；注释行号准确。清单 M4e–M4i 每行注测试行号 + tc_maintenance.go 行号，指向同一用例（一测多行，可接受）。
+- MIGRATION.md：三处「未移植（随 d.8）」改为已移植并写明两条原阻塞原因的消除（TcSweepDiagnostics、`sweep_flows` 返回 `(TcFlowSweep, Result)` + janitor 报错前发 Swept）——与 §122 前所知现状一致（推断，未逐行复核 janitor 该段）。
+- merge-tree（确认）：对 204680f（批 27）无冲突；在「204680f + wire@261e21c + tc-close-host@8795ddf」模拟合并之上再合 d8、fix/r16-b7k-migration 均无冲突。注：d8 直接对 wire 头 merge 会在 MIGRATION.md 冲突（wire 不含 validate 节），但 integrate 路径不经过此组合，无影响。
+- 可合前提：run 52962842153（wip/ci/r16-d8 @936e6e0）全绿且 core-ebpf 日志见 `tc_sweep_reports_independent_map_validity ... ok`（20:2x 仅 panel 绿，待读）。可与 wire 同批或其后。
+
+### 126.2 §124 补读 run 52962506484 @261e21c（部分，确认）
+- core-ebpf-privileged-tc **success**：`w11_aya_destination_tries_over_the_kernel`、`w2_prepare_tc_backend_over_the_kernel`、`l6_l7_prod_listener_binds_and_reports_its_port` ok，25 passed / 0 ignored；delivery 步 8 passed。
+- core-ebpf-ext **success**：`cargo test -p concord-core-ebpf-ext --lib` 3 passed。concordd、panel success。
+- 仍 in_progress：core、core-ebpf（r1–r7 所在）→ §124 可合前提尚缺这两项。
+
+### 126.3 integrate 侧补记（确认，只读 run，不编译）
+- 52959936362（w3@ac250c1）：**七作业全绿含 build** → §120 收尾。
+- 52962166103（wip/ci/integrate-batch27 @204680f）：privileged-tc 23/23 含 k2_k3/k4/k5、w11、s2_s3/s4、p2_p4_real_bpffs ok，无 skip；ext、concordd、panel success；core、core-ebpf in_progress。
+- 52961624963（batch26 @808aa8a）：privileged-tc 22/22（k2_k3/k4/k5、s2_s3/s4、p2_p4 ok）；core-ebpf-ext、concordd、panel success；core in_progress（core-ebpf 已 success）。
+- 52961697277（PR @715b860 批 25）：privileged-tc 19/19（s2_s3/s4、p2_p4 ok）；ext、concordd、panel、core-ebpf success；core in_progress。
+- 52960142245（wire@d572048）：除 build in_progress 外全绿（不属前提）。
+- 推送判断（推断，交 integrate）：四个 run 的剩余项都是 core（及 batch27 的 core-ebpf），无失败；按 I2 交接，等其完成后可一次推 204680f。
