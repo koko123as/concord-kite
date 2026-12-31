@@ -14,12 +14,16 @@ name = "core-ebpf-progs"
 path = "src/main.rs"
 
 [profile.dev]
+# trim-paths (cargo 1.101+), as in ebpf-progs: no build-host path or user name in the object
+# (BTF line_info file names, DWARF comp_dir)
+trim-paths = "all"
 opt-level = 3
 debug = false
 panic = "abort"
 overflow-checks = false
 
 [profile.release]
+trim-paths = "all"
 opt-level = 3
 debug = 2
 panic = "abort"

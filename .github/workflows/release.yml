@@ -21,6 +21,14 @@ on:
 permissions:
   contents: write
 
+env:
+  # The nightly the BPF objects are built with (ebpf/ through build.rs, ebpf-progs), pinned so the
+  # objects are reproducible and tools/bpf-golden.sha256 / the loader fixtures can be compared byte
+  # for byte (rustc 1.103.0-nightly 543beefeb 2026-12-28). Bumping it changes the code hashes: take
+  # the new table from the failing "BPF objects" step and the new fixtures from the bpf-objects
+  # artifact. `cargo +nightly` (build.rs, the steps below) resolves to it through a symlink.
+  BPF_NIGHTLY: nightly-2026-12-29
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -50,8 +58,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake clang libclang-dev file zstd llvm
           rustup toolchain install stable --profile minimal
-          # the eBPF programs: nightly + rust-src + bpf-linker, as in the core-ebpf job
-          rustup toolchain install nightly --profile minimal --component rust-src
+          # the eBPF programs: the pinned nightly + rust-src + bpf-linker, as in the core-ebpf job
+          rustup toolchain install "$BPF_NIGHTLY" --profile minimal --component rust-src
+          tc=$(rustup toolchain list | sed -n "s/^\($BPF_NIGHTLY-[^ ]*\).*/\1/p" | head -1)
+          rh=${RUSTUP_HOME:-$HOME/.rustup}
+          ln -sfn "$rh/toolchains/$tc" "$rh/toolchains/nightly-${tc#"$BPF_NIGHTLY"-}"
+          [ "$(rustc +nightly -V)" = "$(rustc +"$BPF_NIGHTLY" -V)" ] || { echo "+nightly is not $BPF_NIGHTLY" >&2; exit 1; }
+          rustc +nightly -V
           curl -sSfL --retry 3 -o /tmp/bpf-linker.tar.zst \
             "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
           tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
@@ -122,10 +135,6 @@ jobs:
             cp "$rel/cgroup" "$out/$n.o"
           done
           ls -l "$out"
-          if strings -a "$out"/*.o | grep -E "$HOME|$GITHUB_WORKSPACE|$RUNNER_TEMP|runner"; then
-            echo "build-host paths in the TC objects" >&2; exit 1
-          fi
-          "$GITHUB_WORKSPACE/tools/bpf-no-r11.sh" "$out"/*.o
           echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
 
       # the checks the kited job ran on its object, now on the object the core embeds
@@ -133,15 +142,6 @@ jobs:
         run: |
           llvm-objdump -h "$CORE_EBPF_BPF_OBJ"
           llvm-objdump -t "$CORE_EBPF_BPF_OBJ" | grep -E 'kited_|KITED_'
-
-      # LLVM passes a sixth argument through r11, which the verifier rejects ("R11 is invalid")
-      - name: Check the eBPF object for r11 (llvm-objdump)
-        run: tools/bpf-no-r11.sh "$CORE_EBPF_BPF_OBJ"
-
-      # Linux < 6.3 rejects reads of unwritten stack bytes (r8-fix31: every IPv6 program was
-      # rejected on GKI 5.15); this checks the built object on all paths, no kernel needed
-      - name: Check the eBPF object for reads of unwritten stack bytes
-        run: cargo +stable xtask stackcheck "$CORE_EBPF_BPF_OBJ"
 
       - uses: actions/cache@v4
         with:
@@ -169,13 +169,24 @@ jobs:
             dist-core/concord.sha256
           if-no-files-found: error
 
+      # every object the core embeds (the old object, the TC objects, the eight cgroup variants):
+      # no build-host path, no r11 (LLVM's stack-argument register, "R11 is invalid"), no read of
+      # unwritten stack bytes (Linux < 6.3 rejects them: r8-fix31, GKI 5.15), md5 pairwise
+      # distinct, and the code hashes of tools/bpf-golden.sha256: the same bytes the core-ebpf job
+      # tests (tools/bpf-objects-check.sh)
+      - name: BPF objects (paths, r11, stack, md5, golden)
+        if: ${{ !cancelled() && env.CORE_EBPF_TC_OBJ_DIR != '' && env.CORE_EBPF_BPF_OBJ != '' }}
+        run: |
+          cp "$CORE_EBPF_BPF_OBJ" "$RUNNER_TEMP/core-ebpf.bpf.o"
+          tools/bpf-objects-check.sh --golden tools/bpf-golden.sha256 --core "$RUNNER_TEMP/core-ebpf.bpf.o" "$CORE_EBPF_TC_OBJ_DIR"/*.o
+
   # concord-core-ebpf: kited's data plane as the library the concord core embeds (two-process
   # layout); build.rs builds the eBPF object with nightly + bpf-linker, the tests include the
   # stack check of the embedded object
   core-ebpf:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || contains(format(',{0},', inputs.jobs), ',core-ebpf,') }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 75
     permissions:
       contents: read
     defaults:
@@ -191,7 +202,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd llvm
           rustup toolchain install stable --profile minimal --component rustfmt
-          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install "$BPF_NIGHTLY" --profile minimal --component rust-src
+          tc=$(rustup toolchain list | sed -n "s/^\($BPF_NIGHTLY-[^ ]*\).*/\1/p" | head -1)
+          rh=${RUSTUP_HOME:-$HOME/.rustup}
+          ln -sfn "$rh/toolchains/$tc" "$rh/toolchains/nightly-${tc#"$BPF_NIGHTLY"-}"
+          [ "$(rustc +nightly -V)" = "$(rustc +"$BPF_NIGHTLY" -V)" ] || { echo "+nightly is not $BPF_NIGHTLY" >&2; exit 1; }
+          rustc +nightly -V
           curl -sSfL -o /tmp/bpf-linker.tar.zst \
             "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-aarch64-unknown-linux-musl.tar.zst"
           tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
@@ -210,8 +226,14 @@ jobs:
             native/core-ebpf/target
           key: core-ebpf-${{ runner.arch }}-${{ hashFiles('native/core-ebpf/Cargo.lock', 'native/core-ebpf/ebpf/Cargo.lock') }}
 
+      # the object build.rs built and embeds (OUT_DIR/core-ebpf.bpf.o), for the checks below
       - name: Build (eBPF object via build.rs)
-        run: cargo +stable build --release -j1
+        run: |
+          cargo +stable build --release -j1 --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          out=$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("concord-core-ebpf[@#:]"))) | .out_dir' "$RUNNER_TEMP/build.json" | tail -1)
+          test -s "$out/core-ebpf.bpf.o" || { echo "no core-ebpf.bpf.o in '$out'" >&2; exit 1; }
+          cp "$out/core-ebpf.bpf.o" "$RUNNER_TEMP/core-ebpf.bpf.o"
+          echo "KITE_CORE_BPF_OBJ=$RUNNER_TEMP/core-ebpf.bpf.o" >> "$GITHUB_ENV"
 
       # core-ebpf-progs (sing-ebpf native/*.bpf.c in aya-ebpf): every object the loader takes,
       # the 16 cgroup.bpf.c variants (cgroup_program.go::cgroupObjectVariants names) and tc_storage,
@@ -239,82 +261,61 @@ jobs:
             cp "$rel/cgroup" "$out/$n.o"
           done
           ls -l "$out"
-          # no build-host path or user name in the objects (BTF line_info file names)
-          if strings -a "$out"/*.o | grep -E "$HOME|$GITHUB_WORKSPACE|$RUNNER_TEMP|runner"; then
-            echo "build-host paths in the BPF objects" >&2; exit 1
-          fi
           echo "KITE_EBPF_OBJ_DIR=$out" >> "$GITHUB_ENV"
+          echo "CORE_EBPF_TC_OBJ_DIR=$out" >> "$GITHUB_ENV"
 
-      # every object built above and the loader's committed fixtures: no r11 in the disassembly
-      # (LLVM's stack-argument register; the verifier rejects it, "R11 is invalid")
-      - name: BPF objects contain no r11 (llvm-objdump)
+      # every member of the native/core-ebpf workspace (the root package, common, config, probe,
+      # runtime-core, selfbypass, abi, asm, loader, tools, maps, udp-nat, tc: whatever its
+      # Cargo.toml lists), all lib / bin / test targets and doctests, one test thread (the UDP NAT
+      # timing tests need it). CORE_EBPF_TC_OBJ_DIR (set above) embeds the built TC objects
+      # (n3_built_in_objects_follow_the_build); KITE_EBPF_OBJ_DIR feeds abi_tables' full build.
+      - name: Workspace tests (unprivileged, every member)
+        run: |
+          set -o pipefail
+          cargo +stable test --release -j1 --workspace -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test.log"
+
+      # the #[ignore] tests of every member (privileged: real bpf(2) through the verifier, cgroup
+      # v2 attach, clsact on veths, rtnetlink, netns; abi_tables' full-build check), one thread,
+      # as root: cargo stays the runner user, only the test binaries run under sudo. Doctests are
+      # left out (an `ignore` doctest is not meant to run).
+      - name: Workspace tests (privileged #[ignore], sudo, every member)
+        run: |
+          set -o pipefail
+          cargo +stable test --release -j1 --workspace --lib --bins --tests \
+            --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" \
+            -- --ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/ws-test-priv.log"
+
+      # the workspace members (cargo metadata) against the test targets the two runs above ran:
+      # a member, or a lib / bin / test target, missing from either log fails; so does a crate
+      # directory that is neither a member nor excluded
+      - name: Workspace test coverage (members vs tested crates)
+        if: ${{ !cancelled() }}
         working-directory: .
-        run: tools/bpf-no-r11.sh "$KITE_EBPF_OBJ_DIR"/*.o native/core-ebpf/loader/tests/fixtures/*.o
+        run: tools/cargo-test-coverage.sh native/core-ebpf "$RUNNER_TEMP/ws-test.log" "$RUNNER_TEMP/ws-test-priv.log"
 
-      # abi / asm / loader unit and fixture tests (not part of the root package's cargo test),
-      # then the full-build ABI table check on the objects built above
-      - name: Loader tests (unprivileged) and ABI tables (full build)
-        run: |
-          cargo +stable test --release -j1 -p core-ebpf-abi -p core-ebpf-asm -p core-ebpf-loader
-          cargo +stable test --release -j1 -p core-ebpf-loader --test abi_tables -- --ignored
-
-      # core-ebpf-loader: the rewritten objects through the running kernel's verifier (real
-      # bpf(2)); cargo stays the runner user, only the test binary runs under sudo
-      - name: Loader tests (privileged, sudo)
+      # every BPF object: the 21 of "BPF objects (ebpf-progs, all variants)", the old object
+      # build.rs embeds and the loader's committed fixtures (also after a failed test step). No build-host path, no r11 (LLVM's stack-argument register, "R11 is
+      # invalid"), no read of unwritten stack bytes in any function (Linux < 6.3), md5 pairwise
+      # distinct, the fixtures' code equal to the built objects', and every object's code hash in
+      # tools/bpf-golden.sha256. The self-bypass programs (assembled at run time) are checked
+      # against their golden images by core-ebpf-asm's selfbypass_programs and the root
+      # package's stackcheck tests (r11 and stack) in the workspace tests above.
+      - name: BPF objects (paths, r11, stack, md5, fixtures, golden)
+        if: ${{ !cancelled() && env.KITE_EBPF_OBJ_DIR != '' && env.KITE_CORE_BPF_OBJ != '' }}
+        working-directory: .
         run: >-
-          cargo +stable test --release -j1 -p core-ebpf-loader --test privileged
-          --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
-          -- --ignored --test-threads=1
+          tools/bpf-objects-check.sh --golden tools/bpf-golden.sha256
+          --fixtures native/core-ebpf/loader/tests/fixtures --core "$KITE_CORE_BPF_OBJ" "$KITE_EBPF_OBJ_DIR"/*.o
 
-      - name: Unit tests (incl. the stack check of the embedded object)
-        run: cargo +stable test --release -j1
-
-      # core-ebpf-selfbypass: unprivileged tests, then the #[ignore] privileged ones (real bpf(2),
-      # cgroup v2 attach; they move the test process between cgroups, so one thread, as root).
-      # cargo stays the runner user; only the test binary runs under sudo.
-      - name: Self-bypass tests (unprivileged)
-        run: cargo +stable test --release -j1 -p core-ebpf-selfbypass
-
-      - name: Self-bypass tests (privileged, sudo)
-        run: >-
-          cargo +stable test --release -j1 -p core-ebpf-selfbypass
-          --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
-          -- --ignored --test-threads=1
-
-      # core-ebpf-tc (TC runtime: control rollback, LPM-gated policy updates, clsact attach plan,
-      # janitor, interface-monitor hooks): pure decisions behind traits, unprivileged
-      - name: TC runtime tests (unprivileged)
-        # N3: with the objects built above embedded (n3_built_in_objects_follow_the_build)
-        env:
-          CORE_EBPF_TC_OBJ_DIR: ${{ env.KITE_EBPF_OBJ_DIR }}
-        run: cargo +stable test --release -j1 -p core-ebpf-tc
-
-      # core-ebpf-tc #[ignore] privileged tests: the rtnetlink monitor sees a real veth link event
-      # (uses `ip link`); only the test binary runs under sudo
-      - name: TC runtime tests (privileged, sudo)
-        env:
-          CORE_EBPF_TC_OBJ_DIR: ${{ env.KITE_EBPF_OBJ_DIR }}
-        run: >-
-          cargo +stable test --release -j1 -p core-ebpf-tc
-          --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']"
-          -- --ignored --test-threads=1
-
-      # core-ebpf-maps (raw map ops, batch, scan) and core-ebpf-probe (netlink RTM_GETROUTE in a
-      # throwaway netns): unprivileged, then the #[ignore] privileged ones under sudo
-      - name: Maps and probe tests (unprivileged, then privileged sudo)
-        run: |
-          cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe
-          cargo +stable test --release -j1 -p core-ebpf-maps -p core-ebpf-probe --lib --config "target.'cfg(all())'.runner = ['sudo', '-E', 'env', 'KITE_EBPF_PRIV=1']" -- --ignored --test-threads=1
-
-      # core-ebpf-udp-nat: the UDP NAT session service (session cache, cleanup thread, client
-      # state, reply socket pool); unprivileged, timing tests use a single thread
-      - name: UDP NAT service tests
-        run: cargo +stable test --release -j1 -p core-ebpf-udp-nat -- --test-threads=1
-
-      # core-ebpf-config: listener config parsing, policy updater, NetProxy decision tests
-      # (a path dependency of the root package, so the root `cargo test` does not run its tests)
-      - name: Config tests
-        run: cargo +stable test --release -j1 -p core-ebpf-config
+      # the objects, to refresh the loader fixtures or the golden table without a local build
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: bpf-objects
+          path: |
+            ${{ env.KITE_EBPF_OBJ_DIR }}/*.o
+            ${{ env.KITE_CORE_BPF_OBJ }}
+          if-no-files-found: warn
 
   # concord-core-ebpf-ext (what the core installs into concord_common::ext): excluded from the
   # core-ebpf workspace because it depends on the core's crates/common, so its unit tests run in

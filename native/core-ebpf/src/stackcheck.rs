@@ -398,6 +398,30 @@ mod tests {
         assert!(elf_programs(crate::steer::BPF_OBJ).unwrap().keys().all(|n| !names.contains(&n.as_str())));
     }
 
+    // the self-bypass / process-tracker programs core-ebpf-selfbypass loads (core-ebpf-asm's
+    // golden images, asm/tests/golden/selfbypass_programs.txt; sing-ebpf c897f17c110c
+    // internal/core/self_bypass.go, process_tracker.go): no register past r10 (LLVM's r11 never
+    // reaches them, but the images are checked like the objects) and no read of unwritten stack
+    #[test]
+    fn selfbypass_golden_images_have_no_r11_and_no_reads_of_unwritten_stack() {
+        let golden = include_str!("../asm/tests/golden/selfbypass_programs.txt");
+        let mut n = 0;
+        for line in golden.lines().filter(|l| !l.is_empty()) {
+            let (name, hex) = line.split_once(' ').expect("name hex");
+            assert!(hex.len() % 16 == 0 && !hex.is_empty(), "{name}: not whole instructions");
+            let bytes: Vec<u8> =
+                (0..hex.len()).step_by(2).map(|k| u8::from_str_radix(&hex[k..k + 2], 16).unwrap()).collect();
+            let ins = decode(&bytes);
+            for (pc, x) in ins.iter().enumerate() {
+                assert!(x.dst <= 10 && x.src <= 10, "{name}: insn {pc} uses r11");
+            }
+            let f = analyse(&ins);
+            assert!(f.is_empty(), "{name}: {f:?}");
+            n += 1;
+        }
+        assert_eq!(n, 34, "golden programs");
+    }
+
     fn i(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
         let mut b = [op, dst | (src << 4), 0, 0, 0, 0, 0, 0];
         b[2..4].copy_from_slice(&off.to_le_bytes());

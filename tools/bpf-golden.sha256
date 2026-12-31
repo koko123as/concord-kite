@@ -1,0 +1,3 @@
+# sha256 of `llvm-objdump -d -r OBJ` (the "file format" line removed) of every BPF object CI builds,
+# with the pinned BPF_NIGHTLY of release.yml; checked by tools/bpf-objects-check.sh. When program
+# code changes on purpose, paste the table the failing "BPF objects" step prints.
