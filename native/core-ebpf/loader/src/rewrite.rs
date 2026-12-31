@@ -272,8 +272,14 @@ fn rename_programs(obj: &mut Obj, programs: &[ProgramSelection]) -> Result<(), E
         }
         let old = s.name.clone();
         if let Some(canon) = aya_section_name(&old).filter(|c| *c != old) {
-            if obj.elf.section_index(canon).is_some() {
-                return Err(Error::Plan(format!("two selected programs map to section {canon}")));
+            if let Some(j) = obj.elf.section_index(canon) {
+                if selected.contains(&j) {
+                    return Err(Error::Plan(format!("two selected programs map to section {canon}")));
+                }
+                // An unselected program already sits under the canonical name (`recvmsg6` when
+                // `recvmsg6_mapped` is selected): move it, and its .BTF.ext records, out of the
+                // way under a name aya ignores, as `loadObjectPrograms` simply leaves it unloaded.
+                hide_section(obj, j)?;
             }
             obj.elf.rename_section(i, canon);
             if let (Some(btf), Some(x)) = (obj.btf.as_mut(), obj.elf.section_index(".BTF.ext")) {
@@ -281,6 +287,24 @@ fn rename_programs(obj: &mut Obj, programs: &[ProgramSelection]) -> Result<(), E
                 obj.btf_dirty = true;
             }
         }
+    }
+    Ok(())
+}
+
+/// The name an unselected program section `idx` is moved to when a selected one needs its
+/// canonical name: not executable, and of no kind aya-obj parses (`EbpfSectionKind::Undefined`).
+pub fn hidden_section_name(idx: usize) -> String {
+    format!(".kite.unselected.{idx}")
+}
+
+fn hide_section(obj: &mut Obj, idx: usize) -> Result<(), Error> {
+    let old = obj.elf.sections[idx].name.clone();
+    let new = hidden_section_name(idx);
+    obj.elf.sections[idx].hdr.flags &= !SHF_EXECINSTR;
+    obj.elf.rename_section(idx, &new);
+    if let (Some(btf), Some(x)) = (obj.btf.as_mut(), obj.elf.section_index(".BTF.ext")) {
+        btf_ext::rename_section(&mut obj.elf.sections[x].data, btf, &old, &new)?;
+        obj.btf_dirty = true;
     }
     Ok(())
 }

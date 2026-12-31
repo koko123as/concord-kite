@@ -390,3 +390,44 @@ fn cgroup_selection_canonical_sections_and_netns_guard() {
     assert_eq!(aya_section_name("cgroup/connect46"), None);
     assert_eq!(aya_section_name("classifier/ingress"), None);
 }
+
+/// The IPv4-only selection (`cgroup_program.go::cgroupProgramSection` with IPv6 off picks the
+/// `_mapped` sections, cgroup_program.go:37-68): `recvmsg6_mapped` and `getpeername6_mapped`
+/// take the canonical names their unselected native siblings had; the siblings are hidden (as
+/// `loadObjectPrograms` leaves unselected programs unloaded, loader.go:397-418) and the
+/// .BTF.ext records follow each rename. Two selected programs on one canonical name still fail.
+#[test]
+fn mapped_selection_hides_the_unselected_sibling() {
+    let programs: Vec<ProgramSelection> = [
+        ("cgroup/connect4_cookie", "sb_ebpf_conn4"),
+        ("cgroup/connect6_mapped_cookie", "sb_ebpf_conn6"),
+        ("cgroup/recvmsg6_mapped", "sb_ebpf_urcv6"),
+        ("cgroup/getpeername6_mapped", "sb_ebpf_peer6"),
+    ]
+    .into_iter()
+    .map(|(s, k)| sel(s, k))
+    .collect();
+    let out = rewrite::rewrite(CGROUP, &Plan { programs, ..Default::default() }).expect("mapped selection");
+    let o = parse(&out);
+    assert_eq!(o.programs.len(), 4);
+    let elf = Elf::parse(&out).unwrap();
+    for (name, sec) in [("sb_ebpf_urcv6", "cgroup/recvmsg6"), ("sb_ebpf_peer6", "cgroup/getpeername6")] {
+        let p = o.programs.get(name).unwrap_or_else(|| panic!("program {name}"));
+        assert_eq!(elf.sections[p.section_index].name, sec);
+        assert_eq!(elf.sections.iter().filter(|s| s.name == sec).count(), 1, "{sec} once");
+        let f = function(&o, name);
+        assert!(f.func_info.num_info > 0 && f.line_info.num_info > 0, "{sec} kept func/line info");
+        assert_eq!(f.func_info.func_info[0].insn_off, 0);
+    }
+    assert!(elf.sections.iter().any(|s| s.name.starts_with(".kite.unselected.")));
+    assert_eq!(hidden_section_name(7), ".kite.unselected.7");
+    assert!(!o.programs.contains_key("sb_ebpf_urcv6_c"));
+
+    let both = Plan {
+        programs: vec![sel("cgroup/recvmsg6", "sb_ebpf_urcv6"), sel("cgroup/recvmsg6_mapped", "sb_ebpf_urcv6m")],
+        ..Default::default()
+    };
+    assert!(
+        matches!(rewrite::rewrite(CGROUP, &both), Err(Error::Plan(m)) if m.contains("two selected programs map to section cgroup/recvmsg6"))
+    );
+}
