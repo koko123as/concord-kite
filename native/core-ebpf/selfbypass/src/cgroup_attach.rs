@@ -226,8 +226,7 @@ pub fn attach_cgroup_program(
     if let Err(e) = attach_program_raw(ops.as_ref(), cgroup, program, attach, policy) {
         let _ = ops.close_fd(cgroup);
         let _ = ops.close_fd(program);
-        // E.Errors(linkErr, err)
-        return Err(io::Error::new(e.kind(), format!("({link_err} | {e})")).with_errno_of(&e));
+        return Err(join_link_and_attach_errors(link_err, e));
     }
     Ok(Box::new(LegacyCgroupLink {
         ops,
@@ -238,17 +237,15 @@ pub fn attach_cgroup_program(
     }))
 }
 
-/// Keep the errno of a wrapped error reachable (Go `errors.Is` through `E.Errors`).
-trait WithErrno {
-    fn with_errno_of(self, source: &io::Error) -> io::Error;
-}
-
-impl WithErrno for io::Error {
-    fn with_errno_of(self, source: &io::Error) -> io::Error {
-        match source.raw_os_error() {
-            Some(code) => io::Error::new(self.kind(), ErrnoMessage { code, message: self.to_string() }),
-            None => self,
-        }
+/// cgroup_attachment.go `E.Errors(linkErr, err)` through [`crate::error::join`] (sing
+/// multi.go:24-38): a nested multi-error expanded, a repeated text dropped (one error is itself),
+/// else `(a | b)`. The attach error's errno and kind stay reachable as before.
+fn join_link_and_attach_errors(link_err: io::Error, attach_err: io::Error) -> io::Error {
+    let (kind, code) = (attach_err.kind(), attach_err.raw_os_error());
+    let joined = crate::error::join([Some(link_err), Some(attach_err)]).unwrap_or_else(|| io::Error::from(kind));
+    match code {
+        Some(code) => io::Error::new(kind, ErrnoMessage { code, message: joined.to_string() }),
+        None => io::Error::new(kind, joined.to_string()),
     }
 }
 
@@ -396,6 +393,29 @@ mod tests {
         assert_eq!(errno_of(&err), Some(libc::EPERM), "{err}");
         assert_eq!(attaches(&fake), vec![format!("attach {BPF_F_ALLOW_MULTI}")]);
         assert!(fake.log().iter().any(|l| l == "close 7"), "program not closed on failure");
+    }
+
+    // cgroup_attachment.go `E.Errors(linkErr, err)`, sing multi.go:24-38: two texts are
+    // `(a | b)` with the attach errno; the same text twice is that one error.
+    #[test]
+    fn link_and_attach_errors_join_like_sing() {
+        let fake = Arc::new(Fake {
+            link_err: Some(libc::EINVAL),
+            attach_err: vec![(BPF_F_ALLOW_MULTI, libc::EPERM)],
+            ..Default::default()
+        });
+        let err = attach(&fake, AttachPolicy::Shared).err().expect("both attaches fail");
+        let (einval, eperm) = (io::Error::from_raw_os_error(libc::EINVAL), io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(err.to_string(), format!("({einval} | {eperm})"));
+        assert_eq!(errno_of(&err), Some(libc::EPERM));
+        let same = Arc::new(Fake {
+            link_err: Some(libc::EPERM),
+            attach_err: vec![(BPF_F_ALLOW_MULTI, libc::EPERM)],
+            ..Default::default()
+        });
+        let err = attach(&same, AttachPolicy::Shared).err().expect("both attaches fail");
+        assert_eq!(err.to_string(), eperm.to_string(), "a repeated text is dropped");
+        assert_eq!(errno_of(&err), Some(libc::EPERM));
     }
 
     // cgroup_attachment_test.go::TestSharedCgroupAttachUsesLegacyMulti
