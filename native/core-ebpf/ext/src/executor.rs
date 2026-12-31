@@ -764,6 +764,44 @@ pub fn publish_cgroup_backend(
     runtime.cgroup_backend = true;
 }
 
+/// The cgroup backend owner as a hook of `closeResources` (lifecycle_close.go:40, :108-127):
+/// [`core_ebpf_config::cgroup_network::close_cgroup_backend_owner`] over [`Interfaces::cgroup`]
+/// and its recovery slot — the recovery scheduler stopped with the listener's close, the backend
+/// closed and kept when still open. Decision (推断): registered ahead of the TC hook, since this
+/// build closes the TC disable, listeners and runtime as one hook; `cgroupReleaseWait.Wait()`
+/// (:116) has no counterpart until the release reader is ported.
+pub struct CgroupBackendResource(pub SharedInterfaces);
+
+/// [`CgroupBackendResource::name`]
+pub const CGROUP_BACKEND: &str = "cgroup eBPF backend";
+
+impl Resource for CgroupBackendResource {
+    fn name(&self) -> &str {
+        CGROUP_BACKEND
+    }
+    fn close(&mut self) -> Result<(), String> {
+        let (backend, recovery) = {
+            let mut i = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            (i.cgroup.take(), i.cgroup_recovery.clone())
+        };
+        let (kept, result) = core_ebpf_config::cgroup_network::close_cgroup_backend_owner(backend, &recovery);
+        if kept.is_some() {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).set_cgroup_backend(kept);
+        }
+        result
+    }
+}
+
+/// Registers [`CgroupBackendResource`] once, ahead of the TC hook.
+pub fn register_cgroup_backend_resource(interfaces: &SharedInterfaces, resources: &mut Resources) {
+    if resources.hooks.iter().any(|r| r.name() == CGROUP_BACKEND) {
+        return;
+    }
+    let at =
+        resources.hooks.iter().position(|r| r.name() == crate::tc_dataplane::TC_HOOK).unwrap_or(resources.hooks.len());
+    resources.hooks.insert(at, Box::new(CgroupBackendResource(interfaces.clone())));
+}
+
 #[cfg(test)]
 mod cgroup_backend_tests {
     use super::*;
@@ -852,6 +890,59 @@ mod cgroup_backend_tests {
         fn request_expiry_sweep(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    struct OpenBackend(AtomicUsize);
+    impl CgroupNetworkBackend for OpenBackend {
+        fn update_host_addresses(&self, _: &[IpAddr]) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset_network_state(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= 2
+        }
+    }
+
+    #[derive(Default)]
+    struct Stops(AtomicUsize);
+    impl ExpirySweeper for Stops {
+        fn request_expiry_sweep(&self) {}
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// C14/C15 on the listener — lifecycle_close.go:40, :108-127: the close stops the recovery
+    /// scheduler and empties `Interfaces::cgroup`; a backend still open is put back and closed
+    /// again by the next close.
+    #[test]
+    fn c14_listener_close_stops_recovery_and_retries_open_backend() {
+        let ifs = interfaces();
+        let backend = Arc::new(OpenBackend(AtomicUsize::new(0)));
+        publish_cgroup_backend(&ifs, &mut RuntimeState::default(), backend.clone());
+        let stops = Arc::new(Stops::default());
+        let recovery = ifs.lock().unwrap().cgroup_recovery.clone();
+        assert!(recovery.start(stops.clone(), || {}));
+        let mut resources = Resources::default();
+        register_cgroup_backend_resource(&ifs, &mut resources);
+        register_cgroup_backend_resource(&ifs, &mut resources);
+        assert_eq!(resources.hooks.len(), 1, "registered once");
+        let hook = &mut resources.hooks[0];
+        assert_eq!(hook.close().unwrap_err(), "cgroup eBPF backend remained open after close");
+        assert_eq!(stops.0.load(Ordering::SeqCst), 1);
+        assert!(!recovery.is_running());
+        assert!(ifs.lock().unwrap().cgroup.is_some(), "kept for the next close");
+        assert_eq!(hook.close(), Ok(()));
+        assert!(ifs.lock().unwrap().cgroup.is_none());
+        assert_eq!(backend.0.load(Ordering::SeqCst), 2);
+        assert_eq!(stops.0.load(Ordering::SeqCst), 1, "stopped once");
+        assert_eq!(hook.close(), Ok(()), "nothing left");
     }
 
     /// K7 — interface_events.go:61-67, cgroup_recovery.go:39-43, :72-82

@@ -231,6 +231,15 @@ pub trait CgroupNetworkBackend: Send + Sync {
     fn update_host_addresses(&self, addresses: &[IpAddr]) -> Result<(), String>;
     /// `backend.ResetNetworkState` (K7)
     fn reset_network_state(&self) -> Result<(), String>;
+    /// `backend.Close` (lifecycle_close.go:115): detaches and releases the backend's programs.
+    /// The default is for a backend that owns no kernel object (the network state alone).
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// `backend.IsClosed` (lifecycle_close.go:120): false while a detach still has to be retried.
+    fn is_closed(&self) -> bool {
+        true
+    }
 }
 
 /// [`CgroupNetworkState`] under its lock (`b.access`).
@@ -253,6 +262,8 @@ pub fn initialize_cgroup_host_addresses(backend: &dyn CgroupNetworkBackend, host
 /// The recovery scheduler's expiry sweep (`UDPRecoveryScheduler.RequestExpirySweep`).
 pub trait ExpirySweeper: Send + Sync {
     fn request_expiry_sweep(&self);
+    /// `UDPRecoveryScheduler.Stop` (cgroup_recovery.go:55-57).
+    fn stop(&self) {}
 }
 
 #[derive(Default)]
@@ -310,10 +321,46 @@ impl CgroupRecoverySlot {
         scheduler.request_expiry_sweep();
     }
 
+    /// cgroup_recovery.go:48-58 `stopCgroupRecoveryScheduler` as a whole: the slot emptied and its
+    /// pending expiry dropped under the lock, then the scheduler stopped outside it (C12).
+    pub fn stop_scheduler(&self) -> bool {
+        match self.stop() {
+            Some(scheduler) => {
+                scheduler.stop();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a scheduler is kept (`i.cgroupRecovery() != nil`).
+    pub fn is_running(&self) -> bool {
+        self.lock().scheduler.is_some()
+    }
+
     /// Whether an expiry sweep waits for a scheduler.
     pub fn expiry_pending(&self) -> bool {
         self.lock().expiry_pending
     }
+}
+
+/// The kept owner's half of `closeCgroupBackendOwner` (lifecycle_close.go:108-127, C13-C16): the
+/// recovery scheduler stopped (:114), the backend closed (:115), and the backend handed back when
+/// it is still open (:119-125) so a later close retries the detach; an open backend with no close
+/// error reports `cgroup eBPF backend remained open after close`. Without a backend nothing runs,
+/// not even the scheduler stop (:110-112). Returns the backend to keep and the close error.
+pub fn close_cgroup_backend_owner(
+    backend: Option<Arc<dyn CgroupNetworkBackend>>,
+    recovery: &CgroupRecoverySlot,
+) -> (Option<Arc<dyn CgroupNetworkBackend>>, Result<(), String>) {
+    let Some(backend) = backend else { return (None, Ok(())) };
+    recovery.stop_scheduler();
+    let result = backend.close();
+    if backend.is_closed() {
+        return (None, result);
+    }
+    let result = result.and(Err("cgroup eBPF backend remained open after close".to_string()));
+    (Some(backend), result)
 }
 
 #[cfg(test)]
