@@ -13,6 +13,7 @@
 
 pub mod android;
 pub mod diagnostics;
+pub mod diagnostics_snapshot;
 pub mod executor;
 pub mod factory;
 pub mod interfaces;

@@ -38,9 +38,9 @@
 //!   last non-empty errors, and leaves the entries it read untouched
 //!   (started_service_ebpf.go:298-336, started_service_ebpf_test.go:420-433).
 //!
-//! The listener does not register a provider yet: its snapshot (`diagnostics_snapshot.go::
-//! Diagnostics`) needs the executor's runtime state and is not ported, so until then the hook
-//! answers the H2 document. Still different from upstream: each entry carries the runtime
+//! The listener registers its provider once started (`crate::diagnostics_snapshot`, the port of
+//! `diagnostics_snapshot.go::Diagnostics`); the parts of the snapshot that need the executor's
+//! runtime state are listed there as not wired yet. Still different from upstream: each entry carries the runtime
 //! diagnostics' own `schema_version` (the daemon's `EBPFInboundDiagnostics` has none).
 
 use std::sync::mpsc::{self, RecvTimeoutError};
