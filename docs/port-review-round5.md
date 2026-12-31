@@ -1241,3 +1241,18 @@ map.go:28-29、:1072-1074（`update: %w`）、internal/feature.go:13（`not supp
   MIGRATION.md 已登记 `classifications_follow_cilium` 期望改写（确认）。
 - 复跑（确认，review 本地 detached @1e2041a，ckbuild 2）：fmt --all --check 0；tc lib 391 passed / 6 ignored，probe lib 95 passed / 5 ignored。
 结论：**dbdd519 与 910f140..1e2041a 通过**；I2 可合 fix/errno-go-text-b6b 到 1e2041a（若 netproxy 推出 496a35f 合并 integrate，须另审该合并的 0005 hunk）。
+
+## 79. verify 差分入仓：test/goref-delivery@538cca0（tc/tests/goref_delivery.rs，基于 ext-7@700736f）+ b6b 合并 496a35f 核对 — 均通过
+
+- 538cca0（确认，读代码）：单文件 387 行，仓库零 Go；Go 驱动在仓库外（`goref-delivery.test`，CKDIFF=delivery，sing-ebpf 57b271b）。无 `CK_GOREF_BIN` 时三个
+  测试直接返回（CI 行为），`CK_GOREF_REQUIRED=1` 时缺驱动即失败；与既有 goref_prepare_tc 等同型。覆盖：D5 errno 0..=140 裸与 PathError 包装两答一致、
+  D4 300 个名字、D22 300 例（查找错误文本原样返回）、D3（sudo，驱动私有 netns 里用 veth 占名，同 pid/sequence）300 例、DK1/DK2/DK5（root，同 netns
+  双胞胎链路：LinkByName 各字段、not found、内核拒绝的名字只比双方都失败；dormant/up/delete 后 RawFlags/OperState/存在性）。文首写明不比内核错误文本
+  （B6 另案）。无本机路径（确认）。
+- 复跑（确认，review 独立，detached @538cca0，ckbuild 2）：`CK_GOREF_BIN=<仓库外>/bin CK_GOREF_REQUIRED=1 CK_GOREF_SUDO=1 KITE_EBPF_PRIV=1`（sudo runner）
+  `--test goref_delivery`：3 passed——delivery_pure 141 errno / 300 名 / 300 MTU、delivery_names 300、delivery_kernel 13 项，0 差异；无环境变量时 3 passed（跳过）。
+  负对照未由 review 复跑，采信 verify 日志（ifname 转小写 / MTU 1500→1400 / dormant 换 LinkSetDown 均 FAILED，推断有效）。
+- 496a35f（b6b ← integrate@dbdd519，确认）：唯一冲突在 MIGRATION.md，解决为两节都保留（integrate 的 N2/N4 节在前、B6 节在后），内容逐字未改；
+  0005 补丁自动合并后手工把 hunk 头改为 +1927,92 / +4432 / +4974，内嵌锁段同时含 maps→probe 与 tc→selfbypass 两行（与两侧依赖一致）。
+  1e2041a..496a35f 的其余内容即批 14（§77 已核）。
+结论：**538cca0 通过，可在 ext-7 合到 ≥700736f 后合入**；**fix/errno-go-text-b6b@496a35f 通过，I2 可合到 496a35f**（与 integrate@dbdd519 无冲突）。
