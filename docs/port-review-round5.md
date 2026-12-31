@@ -3629,3 +3629,4 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 - 预跑 run 53025350042（wip/ci/r23-batch40-1 @42d3fa7，jobs=all）七作业全 success；ext 86/0 且零 Rust warning（42d3fa7 生效）；build cgi 68/14 = 登记 14 项（VERDICT OK）（确认）。批 39 PR run 53021353988 七绿 VERDICT OK（确认）。
 - **批 40 已推入**：integrate/ebpf 1d10a41 → 42d3fa7（快进，只推一次）；PR run 53028278228 自动起；PR #36 正文加批 40 节。下一节 §190。
 - 补记（04:0x CST）：编码 1 独立核对同一重复（b5dcd05 734 行 redirect_route.rs vs integrate B5 180 行 + _set/_setup/_netlink/_interface），倾向同上：保留 B5、907b5fd 改用 B5 接口（已在 92c1ea2 做到）、A3 的 RR 用例与特权用例对到 B5 实现上（未做，列为编码 2 批 41 待办：逐条对照 rr1–rr8/rr_messages/rr_join/rr_privileged_route_set_over_the_kernel 与 B5 RS/RN/IR/SL，B5 缺的补进 B5 测试，不另起模块）。两线结论一致（确认）。diagnostics_snapshot 未用导入：批 40 的 42d3fa7 与编码 1 的 ad9d575 删的是同一行，批 41 合入无冲突（确认 3a3ede1 自动合并）。
+- 批 40 PR run 53028278228 @42d3fa7：七作业全 success，build cgi 68/14 = 登记 14 项（ck-cgi14 VERDICT OK）（确认）。
