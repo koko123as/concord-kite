@@ -560,6 +560,7 @@ EBPF_SHARED_*_MAC_ADDRESS）被拒时用 NetProxy 文本；接受的值域不变
 | `src/settings.rs` `inbound_value_validation` 末尾 `EBPF_UDP_TIMEOUT=4` 的 kite 区间文本 | 同名用例，期望改为 NetProxy 文本 | 同上 |
 | `src/settings.rs` `retired_keys_logged_kept_and_ignored` 的 `EBPF_SHARED_DNS_MODE=1` → `EBPF_SHARED_DNS_MODE 只能是 hijack 或 respect_policy 或 off` | 同名用例，期望改为 `eBPF DNS 模式只能是 hijack、respect_policy 或 off` | inbound/ebpf.go:88-93 |
 | `src/gen.rs` `gen_root_policy` 的 `接管 Root 进程需在 include-android-user 中包含 Android 用户 0` | 同名用例，期望改为 NetProxy 原文 `接管 Root 进程需在原生 include_android_user 中包含 Android 用户 0` | inbound/config.go:303（review §98 建议）；docs/ebpf-config.md §12.2 同步 |
+| `src/settings.rs` `include_android_user_takes_user_ids` 的 `"4294967295"` 可接受、`-1`/`4294967296`/`99999999999` 报 kite 文本 | 同名用例，上限改 42948；越界（含 -1）期望 `invalid include-android-user: <值>`，非整数期望 `… 每项要是 0 到 42948 的整数` | d7 用户 2026-12-31 拍板；sing-box e04d310 protocol/ebpf/config.go:181-185；用例数不减，新增 d7_include_android_user_bound_is_sing_box_max_android_user |
 
 ## core-ebpf：B7 原生 netkit 加载与 direct-listener reload（wip/feat/b1b-b6 决策 + wip/feat/b1b-b7k 内核侧）
 

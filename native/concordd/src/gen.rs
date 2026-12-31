@@ -646,9 +646,20 @@ fn is_exec(p: &Path) -> bool {
 
 // ------------------------------------------------------------------ the whole run
 
+/// d6: the settings file a check-only generation reads instead of settings.ini (`concordd service
+/// check-settings`, run by the panel API before it saves): the settings as the write would leave
+/// them. Such a run records nothing for the live profile (mode.rs direct_for_gen, kite-bypass.txt
+/// is written only when missing); the profile itself goes to `out`.
+pub const CHECK_SETTINGS_ENV: &str = "CONCORD_GEN_CHECK_SETTINGS";
+
+pub fn check_settings() -> Option<PathBuf> {
+    std::env::var_os(CHECK_SETTINGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// Build the profile the core runs into `out` (0600). Err is the message of the ERROR line.
 pub fn generate(lay: &Layout, out: &Path) -> R<()> {
-    let ini = Ini::load(&lay.settings_ini());
+    let check = check_settings();
+    let ini = Ini::load(&check.clone().unwrap_or_else(|| lay.settings_ini()));
     let own = read_text(&lay.profile_yaml()).unwrap_or_default();
     let tpl_path = if own.contains("__SUB_URL__") { lay.profile_yaml() } else { lay.default_template() };
     let _ = fs::create_dir_all(lay.run.join("providers"));
@@ -769,8 +780,11 @@ pub fn generate(lay: &Layout, out: &Path) -> R<()> {
             .map(str::to_string)
             .collect();
         let (rp, body) = kite_providers(&ups);
-        if let Err(e) = util::write_atomic(&lay.run.join("providers").join("kite-bypass.txt"), body.as_bytes(), 0o644) {
-            warn(&format!("WARN: kite-bypass 网段未写出：{e}"));
+        let kb = lay.run.join("providers").join("kite-bypass.txt");
+        if check.is_none() || !kb.is_file() {
+            if let Err(e) = util::write_atomic(&kb, body.as_bytes(), 0o644) {
+                warn(&format!("WARN: kite-bypass 网段未写出：{e}"));
+            }
         }
         // kite-cn: MetaCubeX meta-rules-dat geo/geoip/cn.list (NetProxy's geoip/cn), downloaded
         // with the bundled curl by the updater (kitecn.rs; due at once while the file is missing,
@@ -937,7 +951,13 @@ fn eb_check_settings(ini: &Ini) -> R<()> {
             def.validate(key, &value(k))?;
         }
     }
-    crate::settings::validate_ebpf(&|k: &str| Some(setting(ini, k, "")))
+    crate::settings::validate_ebpf_for_gen(&|k: &str| Some(setting(ini, k, "")))?;
+    // d7: the core's include-android-user bound (sing-box config.go:181-185) before the listener
+    // is built, so an out-of-range user is not dropped by eb_spec's parse
+    if let Some(key) = def.key("EBPF_LOCAL_INCLUDE_ANDROID_USER") {
+        def.validate(key, &setting(ini, "EBPF_LOCAL_INCLUDE_ANDROID_USER", ""))?;
+    }
+    Ok(())
 }
 
 /// `concordd gen OUT`
@@ -1441,6 +1461,39 @@ mod tests {
         let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
         assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// N1-b: gen refuses a cgroup path NetProxy validateEBPF refuses (inbound/ebpf.go:29-31), with
+    /// its text, before the listener is built (runtime.go:150-154 -> config.go:273); the listener
+    /// used to drop such a path silently (ebpf_listener writes cgroup-path only with cgroup)
+    #[test]
+    fn n1b_gen_refuses_netproxy_invalid_cgroup_path() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        let bad = "本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面";
+        assert_eq!(
+            ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\nEBPF_LOCAL_DATA_PLANE=socket_assign\n").unwrap_err(),
+            bad
+        );
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\n").unwrap_err(), bad);
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=cg\nEBPF_LOCAL_DATA_PLANE=cgroup\n").unwrap_err(), bad);
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=/sys/fs/cgroup\nEBPF_LOCAL_DATA_PLANE=cgroup\n"), Ok(()));
+        assert_eq!(ok("EBPF_LOCAL_CGROUP_PATH=\"\"\n"), Ok(()));
+    }
+
+    /// d7: an include-android-user above sing-box's maxAndroidUserID (config.go:181-185) fails the
+    /// generation with the core's text instead of being dropped by eb_spec's parse
+    #[test]
+    fn d7_gen_refuses_android_user_above_42948() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=\"0 42948\"\n"), Ok(()));
+        assert_eq!(
+            ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=\"0 42949\"\n").unwrap_err(),
+            "invalid include-android-user: 42949"
+        );
+        assert_eq!(
+            ok("EBPF_LOCAL_INCLUDE_ANDROID_USER=4294967295\n").unwrap_err(),
+            "invalid include-android-user: 4294967295"
+        );
     }
 
     /// §109: NetProxy validateOuter checks ProxyApps then BypassApps with ParsePackageRef

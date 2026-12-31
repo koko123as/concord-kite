@@ -226,6 +226,17 @@ fn api_service(args: &[String]) -> i32 {
         }
         "rollback" => out(&format!("OK 已回滚到 {}\n", arg(args, 1))),
         "diag" => put(&rec_file("diag.txt"), "diag report"),
+        // d6: the panel API checks the candidate settings before a regen write (api.rs
+        // check_before_save); `$STUB_DIR/check.fail` makes the check fail, otherwise the
+        // candidate is kept as `$STUB_DIR/check.ini` for the test to read
+        "check-settings" => {
+            if flag("check.fail") {
+                out("ERROR 核心配置检查失败：stub\n")
+            } else {
+                let _ = fs::copy(arg(args, 1), rec_file("check.ini"));
+                out("OK 配置检查通过\n")
+            }
+        }
         _ => {}
     }
     0
@@ -594,6 +605,17 @@ fn panel_service(args: &[String]) -> i32 {
                 hang("1003");
             }
             exec(&b, &["service".into(), "diag".into()]);
+        }
+        // d6: the panel API checks the candidate settings before a regen write (api.rs
+        // check_before_save), as api_service does; the core here is a copy of sleep, so the
+        // check is stubbed: `$STUB_DIR/settings-check.fail` fails it (not check.fail, which
+        // the update-check curl stub uses), otherwise it passes
+        "check-settings" => {
+            if flag("settings-check.fail") {
+                out("ERROR 核心配置检查失败：stub\n")
+            } else {
+                out("OK 配置检查通过\n")
+            }
         }
         _ => {}
     }

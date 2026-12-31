@@ -639,6 +639,17 @@ fn settings(c: &Ctx) -> R {
         };
         crate::settings::validate_ebpf(&after).map_err(|e| bad(&e))?;
     }
+    // d6 (user decision 2026-12-31): a write that changes a key the profile is made from (regen)
+    // is saved only once the whole profile generates from the settings as it would leave them and
+    // the core's check takes it; otherwise nothing is written and the error is the answer.
+    // Reference: NetProxy's config save (host/config.go:169-197: the candidate in a temporary file,
+    // validateInboundTree = Prepare + `sing-box check`, config_validation.go:20-41, before the
+    // rename). Reason: a value each key accepts on its own can still fail the generation (Root
+    // user / per-app conflicts, a cgroup path) or the core, and used to be saved and then fail
+    // apply, leaving settings.ini and the running profile apart.
+    if lines.iter().any(|(k, v)| changes_regen_key(&Ini::load(&sp), k, v)) {
+        check_before_save(c, &sp, &lines)?;
+    }
     let (mut changed, mut regen, mut upd, mut dpi) = (Vec::new(), false, false, false);
     for (k, v) in &lines {
         if let Some(fixed) = def.virtual_value(k) {
@@ -681,6 +692,36 @@ fn settings(c: &Ctx) -> R {
         extra.push_str(&a);
     }
     Ok(ok(&extra))
+}
+
+/// a line of a settings write that changes a regen key's value (what `settings` then writes)
+fn changes_regen_key(now: &Ini, k: &str, v: &str) -> bool {
+    let def = Def::get();
+    def.virtual_value(k).is_none() && def.key(k).is_some_and(|d| d.regen) && !(now.raw(k).is_some() && now.get(k) == v)
+}
+
+/// d6: the candidate settings.ini (run/settings.check.ini, the write applied the way `settings`
+/// applies it) through `service check-settings`
+fn check_before_save(c: &Ctx, sp: &Path, lines: &[(String, String)]) -> Result<(), Response> {
+    let def = Def::get();
+    let cand = c.p.run.join("settings.check.ini");
+    let _ = fs::create_dir_all(&c.p.run);
+    let text = read_text(sp).unwrap_or_default();
+    let written = crate::util::write_atomic(&cand, text.as_bytes(), 0o600).is_ok()
+        && lines.iter().filter(|(k, _)| def.virtual_value(k).is_none()).all(|(k, v)| ini_set(&cand, k, v).is_ok());
+    if !written {
+        let _ = fs::remove_file(&cand);
+        return Err(fail("写入 settings.ini 失败", "500 Internal Server Error"));
+    }
+    let o = run_service(c.p, &[std::ffi::OsStr::new("check-settings"), cand.as_os_str()], true, Limit::Apply);
+    let _ = fs::remove_file(&cand);
+    let o = in_time(o, "配置检查", Limit::Apply)?;
+    let last = tail_lines(o.stdout.trim_end(), 1);
+    match last.split_once(' ') {
+        Some(("OK", _)) => Ok(()),
+        Some(("ERROR", m)) => Err(bad(m)),
+        _ => Err(bad(&format!("配置检查失败：{}", why(&o, &c.tok, 3)))),
+    }
 }
 
 // ------------------------------------------------------------------ apps

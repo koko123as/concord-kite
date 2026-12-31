@@ -264,6 +264,23 @@ impl Def {
                 .then_some(())
                 .ok_or(format!("{k} 每项要是 起:止（1 到 65535，起不大于止）")),
             Kind::Macs => v.split_whitespace().all(mac_ok).then_some(()).ok_or(format!("{k} 每项要是 48 位 MAC 地址")),
+            Kind::Ints if k == "EBPF_LOCAL_INCLUDE_ANDROID_USER" => {
+                // d7 (user decision 2026-12-31): sing-box validateAndroidUIDOptions bounds each user
+                // to 0..=(2^32-2-99999)/100000 = 42948 (e04d310 protocol/ebpf/config.go:181-185;
+                // core-ebpf config.rs:241-245) with the core's text (docs/ebpf-config.md:115); an
+                // entry that is no integer keeps the kite text. User IDs in the app lists (`user:package`) keep their
+                // own bound (apps::MAX_USER, §109).
+                for w in v.split_whitespace() {
+                    let int = w.strip_prefix('-').unwrap_or(w);
+                    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("{k} 每项要是 0 到 {MAX_ANDROID_USER} 的整数"));
+                    }
+                    if w.starts_with('-') || w.parse::<u64>().map_or(true, |n| n > u64::from(MAX_ANDROID_USER)) {
+                        return Err(format!("invalid include-android-user: {w}"));
+                    }
+                }
+                Ok(())
+            }
             Kind::Ints => v
                 .split_whitespace()
                 .all(|w| w.len() <= 10 && w.bytes().all(|b| b.is_ascii_digit()) && w.parse::<u32>().is_ok())
@@ -273,6 +290,10 @@ impl Def {
         }
     }
 }
+
+/// The highest Android user sing-box takes in local.include_android_user: (2^32-2-(100000-1))/100000
+/// (sing-box e04d310 protocol/ebpf/config.go:181; core-ebpf config.rs:241)
+pub const MAX_ANDROID_USER: u32 = ((u32::MAX - 1) - (100_000 - 1)) / 100_000;
 
 /// NetProxy's text for a refused value of a key that stands for one of its inbound fields
 /// (dfa0788 src/netproxyd/internal/inbound/); the accepted values stay the kite key's own. None:
@@ -552,13 +573,31 @@ pub fn def_list(def: &str, name: &str) -> Option<String> {
 /// gen.rs. The per-field checks are the keys' own (`Def::validate`, NetProxy's text through
 /// `netproxy_text`) and look at a disabled path's fields too, as validateEBPF does.
 ///
-/// Not ported here (decision, see the review notes): ebpf.go:29-31 (a cgroup path needs the cgroup
-/// data plane and must be absolute) — EBPF_LOCAL_CGROUP_PATH is not editable from the panel, so the
-/// check would refuse every later data-plane change with no way to clear the path there; the core
-/// still refuses such a listener (protocol/ebpf/config.go:123-131). ebpf.go:35-37
-/// (validateUIDFilters) has no key (gen.rs builds the UID lists); ebpf.go:50-54 (a blank interface
-/// name) cannot happen, the list is split on blanks.
+/// ebpf.go:29-31 (a cgroup path needs the cgroup data plane and must be absolute) runs only where
+/// the profile is generated (`validate_ebpf_for_gen`, N1-b, decided by the user 2026-12-31: option
+/// ③): EBPF_LOCAL_CGROUP_PATH is not editable from the panel, so in the panel API's check it would
+/// refuse every later data-plane change with no way to clear the path there; settings.def is not
+/// changed. ebpf.go:35-37 (validateUIDFilters) has no key (gen.rs builds the UID lists);
+/// ebpf.go:50-54 (a blank interface name) cannot happen, the list is split on blanks.
 pub fn validate_ebpf(raw: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    validate_ebpf_with(raw, false)
+}
+
+/// N1-b (user decision 2026-12-31, option ③). Decision: gen.rs runs validate_ebpf with NetProxy's
+/// local cgroup path branch in its place (ebpf.go:29-31: a non-empty EBPF_LOCAL_CGROUP_PATH must
+/// start with `/` and the local data plane must be cgroup, else `本机 cgroup 路径必须为绝对路径且使用
+/// cgroup 数据平面`); the panel API keeps `validate_ebpf`. Reference: NetProxy validateEBPF
+/// (inbound/ebpf.go:29-31, dataPlane :95-100: empty is socket_assign, settings.def's default too).
+/// Reason: NetProxy refuses such an inbound before building it; a hand-edited settings.ini now
+/// fails generation with NetProxy's text instead of reaching the core's English error.
+pub fn validate_ebpf_for_gen(raw: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    validate_ebpf_with(raw, true)
+}
+
+/// NetProxy ebpf.go:29-30 (ebpf.local_cgroup_path_invalid)
+pub const CGROUP_PATH_INVALID: &str = "本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面";
+
+fn validate_ebpf_with(raw: &dyn Fn(&str) -> Option<String>, cgroup_path: bool) -> Result<(), String> {
     let get = |k: &str| raw(k).filter(|v| !v.is_empty()).or_else(|| def_default(DEF, k)).unwrap_or_default();
     let on = |k: &str| get(k) == "1";
     let def = Def::get();
@@ -571,9 +610,16 @@ pub fn validate_ebpf(raw: &dyn Fn(&str) -> Option<String>) -> Result<(), String>
     // ebpf.go:18-20 udp_timeout, :21-23 fakeip_icmp
     field("EBPF_UDP_TIMEOUT")?;
     field("EBPF_FAKEIP_ICMP")?;
-    // ebpf.go:24-41 local: data plane (:25-28), DNS mode (:32-34), bypass ports and ranges (:38-40)
-    for k in ["EBPF_LOCAL_DATA_PLANE", "EBPF_LOCAL_DNS_MODE", "EBPF_LOCAL_BYPASS_PORT", "EBPF_LOCAL_BYPASS_PORT_RANGE"]
-    {
+    // ebpf.go:24-41 local: data plane (:25-28), cgroup path (:29-31, gen only), DNS mode (:32-34),
+    // bypass ports and ranges (:38-40)
+    field("EBPF_LOCAL_DATA_PLANE")?;
+    if cgroup_path {
+        let path = raw("EBPF_LOCAL_CGROUP_PATH").unwrap_or_default();
+        if !path.is_empty() && (get("EBPF_LOCAL_DATA_PLANE") != "cgroup" || !path.starts_with('/')) {
+            return Err(CGROUP_PATH_INVALID.into());
+        }
+    }
+    for k in ["EBPF_LOCAL_DNS_MODE", "EBPF_LOCAL_BYPASS_PORT", "EBPF_LOCAL_BYPASS_PORT_RANGE"] {
         field(k)?;
     }
     // ebpf.go:42-69 shared: data plane (:43-46)
@@ -1836,19 +1882,81 @@ mod tests {
 
     #[test]
     fn include_android_user_takes_user_ids() {
-        // sing-box local.include_android_user: []uint32
+        // sing-box local.include_android_user (e04d310 protocol/ebpf/config.go:181-185): each user
+        // 0..=42948 (d7, user decision 2026-12-31; was any uint32 before)
         let d = Def::get();
         let k = d.key("EBPF_LOCAL_INCLUDE_ANDROID_USER").unwrap();
-        for ok in ["", "0", "0 10 999", "4294967295"] {
+        for ok in ["", "0", "0 10 999", "42948"] {
             assert!(d.validate(k, ok).is_ok(), "{ok}");
         }
-        for bad in ["-1", "x", "4294967296", "1.5", "10,11", "99999999999"] {
+        for bad in ["x", "1.5", "10,11", "-", "+1"] {
             assert_eq!(
                 d.validate(k, bad).unwrap_err(),
-                "EBPF_LOCAL_INCLUDE_ANDROID_USER 每项要是 0 到 4294967295 的整数",
+                "EBPF_LOCAL_INCLUDE_ANDROID_USER 每项要是 0 到 42948 的整数",
                 "{bad}"
             );
         }
+        for out in ["-1", "4294967295", "4294967296", "99999999999"] {
+            assert_eq!(d.validate(k, out).unwrap_err(), format!("invalid include-android-user: {out}"), "{out}");
+        }
+    }
+
+    /// d7: config.go:181 maxAndroidUserID = (2^32-2-(100000-1))/100000; config.go:183-184 refuses a
+    /// user below 0 or above it with the user in the text (kite: the core's hyphen key name)
+    #[test]
+    fn d7_include_android_user_bound_is_sing_box_max_android_user() {
+        assert_eq!(MAX_ANDROID_USER, 42948);
+        let d = Def::get();
+        let k = d.key("EBPF_LOCAL_INCLUDE_ANDROID_USER").unwrap();
+        assert!(d.validate(k, "0 42948").is_ok());
+        assert_eq!(d.validate(k, "0 42949 10").unwrap_err(), "invalid include-android-user: 42949");
+        // the first bad entry is the one named, as the Go loop returns at the first
+        assert_eq!(d.validate(k, "50000 -3").unwrap_err(), "invalid include-android-user: 50000");
+        // the app lists' `user:package` keep their own bound (§109, apps::MAX_USER 21473)
+        let pk = d.key("BYPASS_PACKAGES").unwrap();
+        assert!(d.validate(pk, "21473:com.a").is_ok());
+        assert!(d.validate(pk, "21474:com.a").is_err());
+    }
+
+    /// N1-b (user decision 2026-12-31, option ③): NetProxy inbound/ebpf.go:29-31 only in gen's
+    /// check (validate_ebpf_for_gen), with dataPlane's empty = socket_assign (ebpf.go:95-100), and
+    /// in its place between the data plane (:25-28) and the DNS mode (:32-34)
+    #[test]
+    fn n1b_cgroup_path_checked_for_gen_like_netproxy() {
+        let with = |pairs: &[(&str, &str)], gen: bool| {
+            let text: String = pairs.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            let ini = Ini::parse(&text);
+            let raw = |k: &str| ini.raw(k).map(str::to_string);
+            if gen {
+                validate_ebpf_for_gen(&raw)
+            } else {
+                validate_ebpf(&raw)
+            }
+        };
+        let cg = |p: &str, plane: &str| {
+            vec![("EBPF_LOCAL_CGROUP_PATH", p.to_string()), ("EBPF_LOCAL_DATA_PLANE", plane.to_string())]
+        };
+        let run = |v: Vec<(&str, String)>, gen: bool| {
+            let pairs: Vec<(&str, &str)> = v.iter().map(|(k, x)| (*k, x.as_str())).collect();
+            with(&pairs, gen)
+        };
+        assert_eq!(CGROUP_PATH_INVALID, "本机 cgroup 路径必须为绝对路径且使用 cgroup 数据平面");
+        // absolute with cgroup: taken; empty path: never looked at
+        assert_eq!(run(cg("/sys/fs/cgroup/x", "cgroup"), true), Ok(()));
+        assert_eq!(run(cg("", "socket_assign"), true), Ok(()));
+        // relative path, or the socket_assign plane (also the empty default)
+        assert_eq!(run(cg("sys/fs/cgroup", "cgroup"), true).unwrap_err(), CGROUP_PATH_INVALID);
+        assert_eq!(run(cg("/sys/fs/cgroup", "socket_assign"), true).unwrap_err(), CGROUP_PATH_INVALID);
+        assert_eq!(run(cg("/sys/fs/cgroup", "\"\""), true).unwrap_err(), CGROUP_PATH_INVALID);
+        // the panel API's check leaves it alone (the key is not editable there)
+        assert_eq!(run(cg("/sys/fs/cgroup", "socket_assign"), false), Ok(()));
+        // order: data plane (:25-28) first, then the cgroup path, then the DNS mode (:32-34)
+        let mut v = cg("/x", "tc");
+        assert_eq!(run(v.clone(), true).unwrap_err(), "本机数据平面只能是 socket_assign 或 cgroup");
+        v[1].1 = "socket_assign".into();
+        v.push(("EBPF_LOCAL_DNS_MODE", "bad".into()));
+        assert_eq!(run(v.clone(), true).unwrap_err(), CGROUP_PATH_INVALID);
+        assert_eq!(run(v, false).unwrap_err(), "eBPF DNS 模式只能是 hijack、respect_policy 或 off");
     }
 
     #[test]

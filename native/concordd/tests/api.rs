@@ -496,6 +496,27 @@ esac
         // EBPF_LOCAL_BYPASS_CN / EBPF_SHARED_BYPASS_CN (schema 6, was EBPF_DIRECT_CN 0 / 1 / 2):
         // a switch; a change re-generates the profile (regen), since kite-cn is in the listener's
         // bypass-rule-set
+        // d6 (NetProxy host/config.go:169-197, config_validation.go:20-41): a regen key's change is
+        // generated and checked from the candidate settings before anything is written; a failed
+        // check writes nothing and is the answer
+        let ini_d6 = read(&ini);
+        write(&calls, "");
+        write(t.join("check.fail"), "");
+        a.post(&mut c, "settings-check-fail", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=0\nSUB_UA=d6-ua");
+        c.has(&calls, "service check-settings .*settings.check.ini", "settings: d6 check runs before a regen write");
+        c.not(&calls, "service apply", "settings: d6 failed check applies nothing");
+        c.not(&ini, "^SUB_UA=\"d6-ua\"", "settings: d6 failed check writes nothing");
+        let _ = std::fs::remove_file(t.join("check.fail"));
+        write(&calls, "");
+        a.post(&mut c, "settings-check-ok", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=0\nSUB_UA=d6-ua");
+        c.has(&t.join("check.ini"), "^SUB_UA=\"d6-ua\"$", "settings: d6 candidate carries the write");
+        c.has(&ini, "^SUB_UA=\"d6-ua\"$", "settings: d6 passed check writes");
+        c.has(&calls, "service apply", "settings: d6 passed check applies");
+        // a write of no regen key is not checked (generation does not read it)
+        write(&calls, "");
+        a.post(&mut c, "settings-check-none", &q("a=settings"), "SUB_UA=d6-ua2");
+        c.not(&calls, "check-settings", "settings: d6 no check without a regen change");
+        write(&ini, ini_d6);
         a.post(&mut c, "settings-bypass-cn-bad", &q("a=settings"), "EBPF_LOCAL_BYPASS_CN=2");
         c.not(&ini, "^EBPF_LOCAL_BYPASS_CN=\"2\"", "settings: bad EBPF_LOCAL_BYPASS_CN not written");
         write(&calls, "");
