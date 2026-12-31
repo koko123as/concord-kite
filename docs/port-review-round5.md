@@ -1582,3 +1582,27 @@ sing-ebpf 57b271b tc_isolated_delivery.go:96-120、:304-323。读代码逐项对
 - 给 integrate（确认）：f4ecffb 与 integrate@08308ad 在 native/concordd/tests/MIGRATION.md 末尾冲突（两边各追加），解法 = 保留两边：N-P4/N-P3b 行留在原表，B-DK16 节放其后（与 wip/ci/b2h-privileged-tc@b617033 一致）；合后需重跑 tc 测试编译。
 
 结论：**89409d0、f4ecffb 通过 @f4ecffb**；§92 前置 ①②③ 均已满足，test/goref-dk-pre@f4ecffb 可作为 I1 批 18 的合入对象（同时带入 wip/fix/b1b-u8@3a57509）。
+
+## 96. R4 wip/feat/b1b-b2r@b7dcac3（B2-R 第 3 部分：生产 ReconcileOps，O1–O9）— 有条件通过 @b7dcac3（review）
+
+审 1 个提交 b7dcac3（父 1e6507f），新增 tc/src/dataplane_ops_prod.rs（+292）、dataplane_ops_prod_tests.rs（+358）、lib.rs 一行；行为清单 O1–O9 在模块头，每条一单测并注上游 文件:行号；零 Go、身份/Conventional 正确（确认）。
+- O1（确认）：internal/core/tc.go:1269-1311 `LocalEgressProgramFD/SharedIngressProgramFD` 按 framing 取 tcProgramLocalEgressEthernet/RawIP、tcProgramSharedIngressEthernet/RawIP，:1424-1435 `programFD` 对 nil 后端/未加载程序返回 -1、
+  否则置 `programsExposed = true`；Rust `role_programs` 用 TC_LOCAL_ETHERNET/TC_LOCAL_RAW_IP/TC_SHARED_ETHERNET/TC_SHARED_RAW_IP，`TcBackend::program_fd`（backend.rs:211-216）同样只在拿到 fd 时置 programs_exposed；关闭后端 → -1。
+  ICMP echo-reply fd 恒 None（`ICMP_ECHO_REPLY_ENABLED=false`，模块头登记为推断偏差：本移植未加载 icmp_echo_reply 对象，等价于 Go 无该对象的后端）——可接受，需在后续加载该对象时一起改。
+- **O1/O4/O7 偏差（确认代码，影响推断）**：Go 只在真正要挂 filter 时才读 fd（tc_dataplane.go:710-760 `role.local && localFilter == nil` 等分支内调用 `LocalEgressProgramFD(...)`；:497-540 attach 同理），
+  Rust 在 `update_attachment` / `attach` 一开始就 `role_programs()` 把 local+shared 两个 fd 都读出，于是「只挂 local」「filter 已存在」「随后因改号/源 MAC 策略提前失败」等情况下也会把 `programs_exposed` 置真。
+  programsExposed 在 Go 里决定 TCP SOCKMAP 注册遇 EOPNOTSUPP 时能否回退到 direct 监听程序（tc.go:824、:955 `cannot replace exposed TC listener programs`）。B6（TcBackend RegisterTCP/UDPListener 接 SOCKMAP）接线后这会变成可见差异。
+  **必改（在 B6 合入前，非本提交阻塞）**：按需读 fd——把 `RolePrograms` 改为惰性（例如传 `&TcBackend` + framing，由 attach/update 在各分支内取），或给 `update_interface_attachment`/`attach_tc_interface_with_lock` 传取 fd 的闭包；
+  加单测：只挂 local 角色、已挂 filter 的 update、因改号失败的 update 之后 `programs_exposed` 与 Go 一致。
+- O2/O3/O5/O6/O9（确认）：link_lookup / filter_attached / ReclaimNetlink 均转到既审实现（§91）；filters_attached / clear_stale_attachments 带平面 priority 与 ICMP=false；
+  reset 对应 tc_dataplane.go:949-958（closeFilters 顺序 sharedICMP→shared→localICMP→local，:1006-1020；`closeLinks` 只有 TCX，本移植不做），全部成功才清 attachmentType，role 不动，单测含 EBUSY 失败保留类型与 filter；
+  isolated_reply_mtu 与 tc_isolated_delivery.go:26-47 一致（65535 起、跳过空名与不存在、只取正 MTU、无则 1500、其它错误原样返回）。
+  小偏差（推断，非阻塞）：`ProdReconcileNetlink::link_mtu` 用 `TcError::kernel(e.message)` 丢了 errno，Go 原样返回 netlink 错误；建议保留 errno。
+- O7（确认）：attach 用平面 backend/policy/priority 调 `attach_tc_interface_with_lock`；`(None, Ok)` 分支返回「TC eBPF interface lock is unavailable」，与 tc_dataplane.go:469-471 文本一致且实际不可达；失败时释放自有锁、返回残留，单测覆盖改号「changed while attaching」（:462-464）。
+- O8（确认 + 推断）：无命名空间就地执行，有则 `TcNamespace::with`（新线程 setns，tc_namespace.go:62-126），关闭后「file already closed」、setns 失败「invalid argument」（B-DK16 文本）且块不执行，单测覆盖。
+  `AssertSend` 的 `unsafe impl Send`：调用线程在 scoped join 中阻塞，块不会被两个线程同时使用，无数据竞争（推断，论证成立）；但若块内用 thread_local!，读到的是新线程的 TLS（语义差异，非 UB）。
+  建议（非阻塞）：测试 fake 改为 `Arc`/`Mutex` 后把 `ReconcileOps::in_namespace` 的参数收紧为 `&mut (dyn FnMut() -> … + Send)`，去掉 unsafe；`production_parts_are_send` 编译期检查保留。
+- 复跑（确认，CARGO_TARGET_DIR=/tmp/ck-target-r、CARGO_INCREMENTAL=0、-j1、非特权）：fmt --check 0；`cargo +stable test -p core-ebpf-tc --lib` 447 passed / 15 ignored（= §93 的 437 + 10 个 O 用例）。第一次编译被 OOM 杀（SIGKILL，本机 /tmp 占内存），关增量后重跑通过。
+- 依赖（确认）：b7dcac3 基于 1e6507f，继承 §94 的两个特权失败（hp7 `sll_protocol`、r2 断言）；b2r 与 b2h 一样在 §94 必改项修完、特权作业全绿前不得合入 integrate。
+
+结论：**b7dcac3 有条件通过 @b7dcac3**：可继续在其上叠 TcDataPlaneOps / StartSteps；条件 = programs_exposed 惰性读 fd 在 B6 接线前修好并加单测；§94 必改项同样适用。其余为非阻塞建议。
