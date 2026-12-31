@@ -919,10 +919,20 @@ fn eb_from_settings(lay: &Layout, ini: &Ini, profile_mode: &str) -> R<Value> {
 /// validate_ebpf). The Root user / per-app checks of validateSection (config.go:278-285) follow in
 /// ebpf_listener, so a settings error is reported before them, as in NetProxy. A settings.ini edited
 /// by hand is caught here; the panel API runs the same checks before it writes.
+///
+/// §109 package names. Decision: after APP_MODE, PROXY_PACKAGES then BYPASS_PACKAGES are checked
+/// entry by entry, both lists whatever the mode, and a bad entry fails generation with the panel
+/// API's text. Reference: NetProxy validateOuter's app-list loop (config.go:181-187: ProxyApps,
+/// then BypassApps, each `ParsePackageRef`, applications.go:20-51 `validPackageName`). Reason:
+/// NetProxy refuses such a config instead of building with it, while gen used to hand the entry to
+/// pkg_uids, which only warned "未安装的应用已忽略" and dropped it (a typo silently changed who is
+/// proxied). The entry rule stays kite's apps::Entry (bare package allowed, user <= MAX_USER), the
+/// one the panel API already enforces (settings.rs Kind::Packages), so a value the panel accepts
+/// always generates.
 fn eb_check_settings(ini: &Ini) -> R<()> {
     let def = crate::settings::Def::get();
     let value = |k: &str| setting(ini, k, &crate::settings::def_default(crate::settings::DEF, k).unwrap_or_default());
-    for k in ["ROOT_POLICY", "APP_MODE"] {
+    for k in ["ROOT_POLICY", "APP_MODE", "PROXY_PACKAGES", "BYPASS_PACKAGES"] {
         if let Some(key) = def.key(k) {
             def.validate(key, &value(k))?;
         }
@@ -1430,6 +1440,42 @@ mod tests {
         assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), "UDP 会话超时不能小于 5 秒");
         let ini = Ini::parse("ROOT_POLICY=include\nEBPF_LOCAL_INCLUDE_ANDROID_USER=10\n");
         assert!(eb_from_settings(&lay, &ini, "rule").unwrap_err().contains("Android 用户 0"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// §109: NetProxy validateOuter checks ProxyApps then BypassApps with ParsePackageRef
+    /// (config.go:181-187, applications.go:20-51), after the app mode (:178-180) and before
+    /// validateSection's eBPF checks (:273); gen refuses a bad entry instead of ignoring it
+    #[test]
+    fn gen_checks_package_names_like_netproxy_validate_outer() {
+        let ok = |t: &str| eb_check_settings(&Ini::parse(t));
+        assert_eq!(ok("BYPASS_PACKAGES=\"com.a 0:com.b 10:com.b_c.D9\"\nPROXY_PACKAGES=\n"), Ok(()));
+        let bad = "BYPASS_PACKAGES 每项要是 包名 或 用户ID:包名";
+        for v in ["x:com.a", ":com.a", "10:", "21474:com.a", "com.a 0:"] {
+            assert_eq!(ok(&format!("BYPASS_PACKAGES=\"{v}\"\n")).unwrap_err(), bad, "{v}");
+        }
+        assert_eq!(ok("BYPASS_PACKAGES=com-a\n").unwrap_err(), "BYPASS_PACKAGES 含不允许的字符");
+        // both lists, whatever APP_MODE selects (config.go:181 ranges over both)
+        assert_eq!(
+            ok("APP_MODE=bypass\nPROXY_PACKAGES=x:com.a\n").unwrap_err(),
+            "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名"
+        );
+        // ProxyApps before BypassApps
+        assert_eq!(
+            ok("PROXY_PACKAGES=x:a\nBYPASS_PACKAGES=y:b\n").unwrap_err(),
+            "PROXY_PACKAGES 每项要是 包名 或 用户ID:包名"
+        );
+        // after the app mode, before validateEBPF
+        assert_eq!(ok("APP_MODE=whitelist\nBYPASS_PACKAGES=x:a\n").unwrap_err(), "APP_MODE 只能是 bypass 或 proxy");
+        assert_eq!(ok("BYPASS_PACKAGES=x:a\nEBPF_UDP_TIMEOUT=2\n").unwrap_err(), bad);
+        // the generation stops there, before the package lookup that used to drop the entry
+        let d = std::env::temp_dir().join(format!("concordd-gen-pkgcheck-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let pl = d.join("packages.list");
+        fs::write(&pl, "com.a 10123 0 /data/user/0/com.a default:targetSdkVersion=34 3003 0 1\n").unwrap();
+        let lay = Layout::at(d.clone(), |k, v| if k == "CONCORD_PKG_LIST" { pl.clone() } else { PathBuf::from(v) });
+        let ini = Ini::parse("APP_MODE=bypass\nBYPASS_PACKAGES=\"com.a x:com.b\"\n");
+        assert_eq!(eb_from_settings(&lay, &ini, "rule").unwrap_err(), bad);
         let _ = fs::remove_dir_all(&d);
     }
 
