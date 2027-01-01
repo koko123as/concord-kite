@@ -205,7 +205,7 @@ tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
 tree: ./scripts/settings.def 755 1f3488c64949
-tree: ./settings.ini 600 e4e7caeb4cab
+tree: ./settings.ini 600 a9b348fafcc2
 tree: ./settings.ini.new 644 6e9c903cf5fa
 tree: ./token 600 tok
 upgrade: old httpd killed
@@ -275,7 +275,7 @@ tree: ./scripts/ 755
 tree: ./scripts/override.mjs 755 0bdf0aaf5ffd
 tree: ./scripts/profile.default.yaml 755 df98b2ce4f39
 tree: ./scripts/settings.def 755 1f3488c64949
-tree: ./settings.ini 600 7e92967f7944
+tree: ./settings.ini 600 5cf34ef31377
 tree: ./settings.ini.new 644 6e9c903cf5fa
 tree: ./token 600 <32 hex>
 == install: not arm64 (exit 1)
@@ -300,7 +300,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 050bd0e1d34a
+tree: ./settings.ini 644 8926b5b4ec0b
 == boot: WEB_AUTO_START=0, AUTO_START quoted (exit 0)
 call: getprop sys.boot_completed
 call: concordd service start caller=service.sh boot
@@ -308,7 +308,7 @@ modpath: files left
 tree: ./ 755
 tree: ./bin/ 755
 tree: ./bin/concordd 755 (wrapper)
-tree: ./settings.ini 644 b1b358c30998
+tree: ./settings.ini 644 03c1cd550dee
 == boot: module disabled (exit 0)
 modpath: files left
 tree: ./ 755
