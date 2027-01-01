@@ -4687,3 +4687,12 @@ c1 242fa36 与 c2 2f221f6 在 ext/src/diagnostics_snapshot.rs 有文本冲突（
 - 2724a92（确认）：§239 建议①② 已落实：takeover_diag 包 try/except，异常写 takeover-diag-error.txt 并 log，finally 删 chrome-command-line；`log`/`save`/`sh` 均为模块级函数（drive.py:39/67/43），语法检查过；与 3c50ffb merge-tree 无冲突。
 ### 结论
 - **c876dda / 2724a92：过**（确认）→ §8b 以头 2724a92 入批 73。
+
+## §242 审查：c1 ⑤b 旧根 crate 退役（origin/wip/feat/r30-c1-root-retire @20bc3c9 = 2430c23 + 4790485 + 20bc3c9，基于 cb74707）（非作者审）
+- 依赖面（确认）：全仓 grep `core-ebpf/(src|common|ebpf)/`、`core-ebpf.bpf.o`、`CORE_EBPF_BPF_OBJ`、`KITE_CORE_BPF_OBJ`、`concord_core_ebpf`（不含 _ext）、`core-ebpf-common`：代码与 CI 零残留；命中的 `concord-core-ebpf-ext` 是现行 ext crate，不相干。
+- 2430c23（确认）：concordd fake6.rs 由 include_str! 读 common/src/lib.rs 改为常量 REDIRECTED6=14、FAKE6_DROP=17（值与原文件一致，`stat_indices_from_kited` 保留）；fake6 地址用例原样迁 config `inbound::tests::fake6_address_rule_cases`；self-bypass 金样 r11/栈检查迁 xtask/src/stackcheck.rs；tests/settings.rs 把「build.rs 含 settings.def」改为「无根包自带保留表」的断言，保留了原意（只一份保留地址表）。
+- 4790485（确认）：Cargo.toml 改虚拟 workspace，显式 `resolver = "2"`（原 edition 2021 根包隐含，正确）；release.yml 删旧对象构建 / 检查 / artifact，bpf-objects-check 去 `--core`，缓存键去 src/common；emulator.yml 删 ebpf/ 编译（模拟器对象出自 ebpf-progs，不受影响）；bpf-golden 删旧对象行；MIGRATION.md 逐项登记退役用例与去向。0005 Cargo.lock 段无需改（核心锁本无这两个包）。
+- 预跑（确认）：release run 53162480167 jobs=all 8 作业 GREEN；emulator run 53162443259 API34 仅「接管 uid 2000」FAIL（基线缺 reserved6，已知），合并 integrate 版 run 53165149556 在跑，不卡合入。
+- 需修 N1（确认，文档，非阻断）：ARCHITECTURE.md:95（「eBPF 程序由 native/core-ebpf/build.rs … 或经 CORE_EBPF_BPF_OBJ 传入」）与 :246（core 任务「eBPF 对象先单独编好经 CORE_EBPF_BPF_OBJ 传入…core-ebpf 任务编库与 eBPF 对象…含嵌入对象的栈检查」）仍写旧流程，下一提交改为 ebpf-progs / CORE_EBPF_TC_OBJ_DIR。
+### 结论
+- **2430c23 / 4790485 / 20bc3c9：过**（确认）→ 入批 74；N1 随后补（可同批）。
