@@ -41,6 +41,9 @@
 //! | T5 | the client's write shutdown ends the echo without error (FIN through ingress); the echo side's close reaches the client as end of stream (FIN through egress) | shared_rewrite_traffic_netns_test.go:203-212 |
 //! | T6 | the flow is released once the connection is done; rewrite and token reservation failures stay 0 (E2E7) | shared_rewrite_connection.go:159-170 (releaseFlow); shared_rewrite_traffic_netns_test.go:100-113 |
 //!
+//! BP1–BP3 (E1-B1, shared bypass-private-address alone: the bypass flow cache has its full capacity
+//! and private destinations are cached, then hit) are listed at `exchange_bypass_private`.
+//!
 //! Divergences (推断):
 //! - Go's "no checksum" case is a raw frame from the client (E2E9 sends it too); E2E5 adds a socket
 //!   with SO_NO_CHECK (the kernel sends UDP checksum 0) whose session is bound and answered.
@@ -59,8 +62,12 @@ use std::os::fd::AsRawFd;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use core_ebpf_abi::shared_network::{SharedBypassFlowValue, ACTIVITY_UPDATE_INTERVAL_NS};
+use core_ebpf_config::action_policy::PolicyInputs;
+use core_ebpf_config::config::DNS_MODE_HIJACK;
 use core_ebpf_config::policy::CompiledPolicy;
 use core_ebpf_config::Prefix;
+use core_ebpf_maps::{MapFd, Plain};
 use core_ebpf_udp_nat::shared_packet::{
     close_shared_session, shared_packet_binding, LookedUpFlow, SharedListenerSend, SharedPacketWriter,
     SharedUdpBackend, SharedUdpBackendSource,
@@ -69,13 +76,13 @@ use core_ebpf_udp_nat::shared_udp_state::SharedUdpClientTable;
 
 use crate::cgroup_socket::PROTOCOL_TCP;
 use crate::delivery_hook_prod::tests::isolated;
-use crate::shared_backend_ops::{SharedFlowBackend, SharedFlowRuntime};
+use crate::shared_backend_ops::{OriginalKeyRaw, SharedFlowBackend, SharedFlowRuntime};
 use crate::shared_backend_prod::{privileged_shared_network_object, SharedRewriteConfig};
-use crate::shared_dataplane_prod::{shared_map_capacity, PrepareBackendFn};
+use crate::shared_dataplane_prod::{shared_map_capacity, PrepareBackendFn, SHARED_BYPASS_CAPACITY};
 use crate::shared_flow::PROTOCOL_UDP;
 use crate::shared_flow_sweep::STAT_REWRITE_FAILURE;
-use crate::shared_network::FlowHandle;
-use crate::shared_rewrite::SharedKernelRuntime;
+use crate::shared_network::{FlowHandle, OriginalKey};
+use crate::shared_rewrite::{SharedKernelRuntime, SharedRewriteOptions};
 use crate::shared_rewrite_prod::{new_prod_shared_runtime, prepare_prod_shared_backend, ProdSharedBackend};
 use crate::tc_conn::packet_destinations_from_oob;
 use crate::tc_listeners::{
@@ -455,6 +462,15 @@ impl ClientNamespace {
 
 /// E2E1–E2E9 for one checksum mode; with `tcp`, T1–T6 first on the same plane.
 fn shared_end_to_end(offload: bool, tcp: bool) {
+    over_veth(offload, |client, no_check, namespace, client_mac| {
+        exchange(client, no_check, namespace, client_mac, tcp)
+    });
+}
+
+/// Test support: the router / client veth pair of the Go test (10.253.0.1 ↔ 10.253.0.2 in its own
+/// network namespace, shared_rewrite_traffic_netns_test.go:48-98), then `body` on the router side
+/// with the client's two sockets, its namespace and its MAC address.
+fn over_veth(offload: bool, body: impl FnOnce(&UdpSocket, &UdpSocket, &ClientNamespace, [u8; 6]) + Send) {
     isolated(|| {
         sh(&["ip", "link", "set", "lo", "up"]);
         sh(&["ip", "link", "add", ROUTER, "type", "veth", "peer", "name", CLIENT]);
@@ -477,7 +493,7 @@ fn shared_end_to_end(offload: bool, tcp: bool) {
             moved_tx.send(()).unwrap();
             let (client, no_check) = sockets_rx.recv_timeout(Duration::from_secs(10)).expect("the client sockets");
             let namespace = ClientNamespace(jobs_tx);
-            exchange(&client, &no_check, &namespace, client_mac, tcp);
+            body(&client, &no_check, &namespace, client_mac);
             drop(namespace);
             client_thread.join().unwrap();
         });
@@ -733,6 +749,201 @@ fn exchange(client: &UdpSocket, no_check: &UdpSocket, namespace: &ClientNamespac
     let _queued = events.try_iter().count();
 }
 
+/// Private destinations outside the client's subnet (routed through the router end), each in one
+/// of `EBPF_PRIVATE_DESTINATION_PREFIXES` and none in the safety bypass (BP1–BP3).
+const PRIVATE_DESTINATIONS: [&str; 3] = ["192.168.77.7:5000", "10.99.0.9:5001", "172.20.0.3:5002"];
+/// A value the kernel never writes in `reserved` (`cache_bypass` zeroes the whole value).
+const BYPASS_SENTINEL: u32 = 0x5eed_b1a5;
+
+/// `struct sb_shared_bypass_flow_value` as a map value (16 bytes, no padding).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+struct BypassValueRaw(SharedBypassFlowValue);
+// SAFETY: a repr(C) struct of a u64 and two u32s (size 16 asserted in core-ebpf-abi).
+unsafe impl Plain for BypassValueRaw {}
+
+/// Test support: `bpf_map_info.max_entries` (offset 16) of a map descriptor
+/// (BPF_OBJ_GET_INFO_BY_FD).
+fn map_max_entries(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
+    let mut info = [0u8; 256];
+    let mut attr = [0u8; 16];
+    attr[..4].copy_from_slice(&(fd as u32).to_ne_bytes());
+    attr[4..8].copy_from_slice(&(info.len() as u32).to_ne_bytes());
+    attr[8..16].copy_from_slice(&(info.as_mut_ptr() as u64).to_ne_bytes());
+    // SAFETY: attr points at `info`, which outlives the call.
+    let r = unsafe { libc::syscall(libc::SYS_bpf, 15i64, attr.as_mut_ptr(), attr.len() as u32) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u32::from_ne_bytes(info[16..20].try_into().unwrap()))
+}
+
+/// Test support: CLOCK_MONOTONIC in nanoseconds, the clock of `bpf_ktime_get_ns`.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime(2) into a local timespec.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The shared ingress's bypass flow key of a UDP datagram from `client` to `original` on
+/// `ifindex` (shared_network.rs `ingress_ipv4`: host-order ports, IPv4 in the first 4 bytes).
+fn bypass_key(ifindex: u32, client: SocketAddr, original: SocketAddr) -> OriginalKeyRaw {
+    let v4 = |a: SocketAddr| match a.ip() {
+        IpAddr::V4(v) => {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&v.octets());
+            b
+        }
+        IpAddr::V6(_) => panic!("IPv4 only: {a}"),
+    };
+    OriginalKeyRaw(
+        OriginalKey {
+            ifindex,
+            family: libc::AF_INET as u8,
+            protocol: PROTOCOL_UDP,
+            client_port: client.port(),
+            original_port: original.port(),
+            client_addr: v4(client),
+            original_addr: v4(original),
+        }
+        .abi(),
+    )
+}
+
+/// Polls `shared_bypass_flow` for `key` until [`TIMEOUT`].
+fn wait_bypass_entry(map: &MapFd, key: &OriginalKeyRaw, what: &str) -> SharedBypassFlowValue {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let mut value = BypassValueRaw::default();
+        match map.lookup(key, &mut value) {
+            Ok(()) => return value.0,
+            Err(e) if std::time::Instant::now() >= deadline => panic!("{what}: no bypass flow entry: {e:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// BP1–BP3 (E1-B1): shared bypass-private-address alone through the real shared ingress.
+///
+/// | # | behaviour | upstream |
+/// |---|---|---|
+/// | BP1 | the capacity `newSharedRewrite` picks with bypass-private-address only is the full bypass capacity, and the loaded `shared_bypass_flow` has that many entries (not 1) | sing-box 8fcc403 shared_rewrite.go:52-56, :69-75; cgroup_abi.go:23 |
+/// | BP2 | datagrams to three private destinations are bypassed (no token, never on the listener) and each flow is cached in `shared_bypass_flow` at once | shared_network.bpf.c ingress_ipv4 (`ipv4_policy` CACHE_BYPASS → `cache_bypass`); shared_network_flow.h::cache_bypass |
+/// | BP3 | the next datagram of a cached flow hits the cache: the entry is kept (a sentinel in `reserved` survives, a miss would rewrite the value) and only its activity time is refreshed | shared_network_flow.h::load_cached_bypass, refresh_activity_timestamp |
+fn exchange_bypass_private(client: &UdpSocket) {
+    let router_index = if_index(ROUTER);
+    let listeners: Listeners = Arc::default();
+    let plan = ListenerPlan { enable_tcp: false, enable_udp: true, enable_ipv4: true, enable_ipv6: false };
+    let mut new = |network, ipv6, port| ProdListener::open_at(network, ipv6, port, host_listen_address(ipv6));
+    listeners.lock().unwrap().start(plan, &mut new, None).unwrap();
+    let (port, receiver) = {
+        let set = listeners.lock().unwrap();
+        (set.selected_port(), set.udp4.as_ref().expect("udp4 listener").udp_receiver().expect("receiver"))
+    };
+    // the policy and capacity the shared rewrite starts with for bypass-private-address only
+    let inputs = PolicyInputs {
+        enable_udp: true,
+        shared_bypass_private: true,
+        shared_dns_mode: DNS_MODE_HIJACK.into(),
+        ..Default::default()
+    };
+    let compiled = inputs.compile_action_policy().expect("compile the bypass-private policy");
+    assert!(!compiled.compiled.shared_initial_bypass.ipv4.is_empty(), "private prefixes in the bypass policy");
+    // K2-1 / K2-1a: what `SharedRewrite::new` picks for these options
+    let options = SharedRewriteOptions { bypass_private: true, enable_udp: true, ..Default::default() };
+    let capacity = shared_map_capacity(false, options.bypass_flow_cache_possible());
+    // BP1
+    assert_eq!(capacity.bypass, SHARED_BYPASS_CAPACITY, "bypass-private-address alone keeps the bypass flow cache");
+    let config = SharedRewriteConfig {
+        listener_port: port,
+        enable_tcp: false,
+        enable_udp: true,
+        redirect_ipv4: Some(Prefix::parse("127.128.0.0/9").unwrap()),
+        redirect_ipv6: None,
+        policy: compiled.compiled.clone(),
+        map_capacity: capacity,
+        udp_timeout_ns: 60_000_000_000,
+        icmp_echo_reply: false,
+    };
+    let initial = compiled.shared_initial_destinations.clone();
+    let object = privileged_shared_network_object();
+    let prepare: PrepareBackendFn<ProdSharedBackend> =
+        Box::new(move || prepare_prod_shared_backend(&config, Some(object), || Ok(initial.clone())));
+    let (events_tx, events) = mpsc::channel();
+    let mut runtime = new_prod_shared_runtime(prepare, events_tx, 0);
+    SharedKernelRuntime::reconcile(&mut runtime, &[ROUTER.to_string()], &[IpAddr::V4(ROUTER_ADDRESS)])
+        .expect("attach the shared rewrite to the router end");
+    assert!(SharedKernelRuntime::enabled(&runtime));
+    let map = {
+        let shared = runtime.backend().expect("the backend");
+        let mut guard = shared.0.lock().unwrap();
+        let loaded = guard.runtime().expect("the loaded runtime");
+        loaded.map_fd("shared_bypass_flow").expect("shared_bypass_flow").expect("dup shared_bypass_flow")
+    };
+    assert_eq!(map_max_entries(map.raw()).expect("map info"), SHARED_BYPASS_CAPACITY, "loaded bypass flow map");
+
+    let (datagrams_tx, datagrams) = mpsc::channel::<SocketAddr>();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs2 = logs.clone();
+    let reader = spawn_udp_read_loop(
+        receiver,
+        move |line| logs2.lock().unwrap().push(line),
+        move |_payload, _oob, source| {
+            let _ = datagrams_tx.send(source);
+        },
+    )
+    .unwrap();
+
+    // BP2: every private destination is bypassed and cached
+    let source = SocketAddr::new(IpAddr::V4(CLIENT_ADDRESS), client.local_addr().unwrap().port());
+    let keys: Vec<(SocketAddr, OriginalKeyRaw)> = PRIVATE_DESTINATIONS
+        .iter()
+        .map(|d| {
+            let d: SocketAddr = d.parse().unwrap();
+            (d, bypass_key(router_index, source, d))
+        })
+        .collect();
+    for (destination, key) in &keys {
+        client.send_to(b"private", destination).unwrap();
+        wait_bypass_entry(&map, key, &format!("first datagram to {destination}"));
+    }
+    for (destination, key) in &keys {
+        wait_bypass_entry(&map, key, &format!("{destination} after all three"));
+    }
+
+    // BP3: a cached flow's next datagram hits the entry
+    let (destination, key) = &keys[0];
+    let stale = monotonic_ns() - 2 * ACTIVITY_UPDATE_INTERVAL_NS;
+    let marked = SharedBypassFlowValue { last_seen_ns: stale, tcp_sequence: 0, reserved: BYPASS_SENTINEL };
+    map.update(key, &BypassValueRaw(marked), 0).expect("mark the cached flow");
+    client.send_to(b"private again", destination).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let hit = loop {
+        let value = wait_bypass_entry(&map, key, "the marked flow");
+        if value.last_seen_ns != stale || std::time::Instant::now() >= deadline {
+            break value;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(hit.last_seen_ns > stale, "the hit refreshes the activity time: {} <= {stale}", hit.last_seen_ns);
+    assert_eq!(hit.reserved, BYPASS_SENTINEL, "a cache hit keeps the entry (a miss rewrites it)");
+
+    // nothing was rewritten to the listener
+    assert!(datagrams.recv_timeout(Duration::from_millis(300)).is_err(), "a bypassed datagram reached the listener");
+    let flows = SharedKernelRuntime::flow_backend(&runtime).expect("the flow backend");
+    assert_eq!(flows.token_reservation_failures().unwrap(), 0, "token reservation failures");
+    drop(flows);
+    listeners.lock().unwrap().close().unwrap();
+    reader.join().unwrap();
+    assert!(logs.lock().unwrap().is_empty(), "{:?}", logs.lock().unwrap());
+    drop(map);
+    SharedKernelRuntime::close(&mut runtime).expect("close the runtime");
+    assert!(SharedKernelRuntime::is_closed(&runtime));
+    drop(runtime);
+    let _queued = events.try_iter().count();
+}
+
 /// E2E1–E2E8 with transmit checksum offload disabled on both veth ends, then enabled
 /// (shared_rewrite_traffic_netns_test.go:36-46, the clsact cases).
 #[test]
@@ -758,6 +969,20 @@ fn e2e_shared_tcp_through_the_tc_rewrite_over_the_kernel() {
     }
     shared_end_to_end(false, true);
     shared_end_to_end(true, true);
+}
+
+/// BP1–BP3 (E1-B1): with bypass-private-address alone the shared bypass flow cache has its full
+/// capacity, and private destinations are cached and then hit (sing-box 8fcc403
+/// shared_rewrite.go:55, :69-75; sing-ebpf c897f17 shared_network_flow.h::{load_cached_bypass,
+/// cache_bypass}).
+#[test]
+#[ignore]
+fn e2e_shared_bypass_private_caches_private_destinations_over_the_kernel() {
+    if std::env::var("KITE_EBPF_PRIV").as_deref() != Ok("1") {
+        eprintln!("skipped: set KITE_EBPF_PRIV=1 (needs root)");
+        return;
+    }
+    over_veth(false, |client, _no_check, _namespace, _client_mac| exchange_bypass_private(client));
 }
 
 /// Test support `pseudo_random_payload`: the length asked for, the same bytes for a seed, other
@@ -829,4 +1054,41 @@ fn hardware_address_reads_loopback_and_rejects_unknown_names() {
 #[test]
 fn send_raw_frame_rejects_unknown_interfaces() {
     assert!(send_raw_frame("no-such-if9", [0; 6], &[0; 60]).is_err());
+}
+
+/// Test support `map_max_entries`: a descriptor that is not a BPF object is an error (the
+/// success path runs in BP1).
+#[test]
+fn map_max_entries_rejects_non_bpf_descriptors() {
+    let file = std::fs::File::open("/proc/self/stat").unwrap();
+    assert!(map_max_entries(file.as_raw_fd()).is_err());
+    assert!(map_max_entries(-1).is_err());
+}
+
+/// Test support `monotonic_ns`: CLOCK_MONOTONIC never goes back and advances with a sleep.
+#[test]
+fn monotonic_ns_advances() {
+    let a = monotonic_ns();
+    std::thread::sleep(Duration::from_millis(5));
+    let b = monotonic_ns();
+    assert!(b >= a + 5_000_000, "{a} -> {b}");
+}
+
+/// Test support `bypass_key`: the key `ingress_ipv4` writes (shared_network.rs, sing-ebpf c897f17
+/// shared_network.bpf.c:150-247): AF_INET, UDP, host-order ports, IPv4 in the first 4 bytes.
+#[test]
+fn bypass_key_is_the_ingress_original_key() {
+    let client: SocketAddr = "10.253.0.2:40000".parse().unwrap();
+    let original: SocketAddr = PRIVATE_DESTINATIONS[0].parse().unwrap();
+    let k = bypass_key(7, client, original).0;
+    assert_eq!((k.ifindex, k.family, k.protocol), (7, libc::AF_INET as u8, PROTOCOL_UDP));
+    assert_eq!((k.client_port, k.original_port, k.reserved), (40000, 5000, 0));
+    assert_eq!(&k.client_addr[..4], &[10, 253, 0, 2]);
+    assert_eq!(&k.original_addr[..4], &[192, 168, 77, 7]);
+    assert!(k.client_addr[4..].iter().chain(&k.original_addr[4..]).all(|b| *b == 0));
+    for d in PRIVATE_DESTINATIONS {
+        let d: SocketAddr = d.parse().unwrap();
+        let IpAddr::V4(v4) = d.ip() else { panic!("{d}") };
+        assert!(v4.is_private() && !core_ebpf_abi::private_address::ipv4_safety_bypass(&v4.octets()), "{d}");
+    }
 }
