@@ -4205,3 +4205,8 @@ CI（确认）：run 52978675992（wip/ci/r18-b5-route-2 @f9ccda7）七作业全
 
 ### 结论
 - **M-204-1 已修，无须修项**（确认）。可选：无。批 c 五个提交（194d907、937a370、00854bb、e2f33b7、0428635）以分支头 0428635 合为批 55（jobs=all 预跑七绿后推 integrate/ebpf）。
+
+### 合并（批 55）
+- ck22-m db19f3b → fbc9042（`merge: wip/feat/r19-cgroup-backend (0428635) into batch55`，--no-ff，无冲突，14 文件 +601/−57）（确认）。本地 fmt 三项、零 Go、无本机路径、无删 #[test]（确认）。
+- 预跑：wip/ci/m-r26-3 @fbc9042，jobs=all，run 53107440601：core、concordd、panel、core-ebpf、core-ebpf-ext、core-ebpf-privileged-tc、build 七作业全 success，VERDICT: GREEN（确认）。
+- 推送：integrate/ebpf db19f3b → fbc9042（只推一次）（确认）。
