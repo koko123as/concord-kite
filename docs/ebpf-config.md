@@ -235,6 +235,13 @@ local:
   | `kite-bypass` | `ipcidr`，`type: file`，`run/providers/kite-bypass.txt`：`RESERVED4` + `RESERVED6` + `DNS_UPSTREAMS` | 总是（local 与 shared 的 `bypass-rule-set` 第一项） |
   | `kite-cn` | `ipcidr`，`type: file`，`run/providers/kite-cn.txt`：从 `Country.mmdb` 抽 CN v4 / v6（`mmdb.rs` 的抽取保留） | local：`EBPF_LOCAL_BYPASS_CN=1`；shared：`EBPF_SHARED_BYPASS_CN=1`（新装两者默认 1，对应 NetProxy `android.json` 两路 `bypass_rule_set: ["geoip/cn"]`） |
 
+  `RESERVED6` 不含 `::ffff:0:0/96` 与 `64:ff9b::/96`（r29，模拟器 run 53156709587 确认 IPv4 全部未进核心）。**决定**：两者从
+  kite-bypass 去掉。**参考**：sing-ebpf 57b271b `internal/core/policy.go:169-171`（compileCIDRPrefixes 把 /96 及更长的
+  IPv4 映射前缀还原成 IPv4：`::ffff:0:0/96` 即 `0.0.0.0/0`；core-ebpf config `policy.rs::compile_cidr_prefixes` 同）；
+  sing-box e04d310 `protocol/ebpf/action_policy.go:102-116`（私网目的地址表两者都没有）；RFC 6052（64:ff9b::/96 内嵌公网
+  IPv4）。**理由**：经 bypass-rule-set 前者让所有 IPv4 目的地址绕过核心，后者让 NAT64 合成地址（纯 IPv6 网络上的
+  IPv4 站点）直连，local 与 shared 两路都受影响。测试 `gen.rs::gen_kite_bypass_never_covers_public_ipv4`。
+
   Geo 更新后 concordd 重写 `kite-cn.txt` 并请核心刷新该 provider（Clash API `PUT /providers/rules/kite-cn`，推断 concord 已有）；
   其余由核心的 provider 回调走原位更新。
 - 用户自己的规则集：`EBPF_LOCAL_BYPASS_RULE_SET` / `EBPF_SHARED_BYPASS_RULE_SET` 追加在保留 provider 之后。

@@ -45,7 +45,12 @@
 #! from schema 6 they and DNS_UPSTREAMS are the kite-bypass rule set the eBPF inbound's
 #! bypass_rule_set always names (concordd writes it as a concord rule-provider)
 @list RESERVED4 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
-@list RESERVED6 ::/128 ::1/128 ::ffff:0:0/96 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
+#! r29: no ::ffff:0:0/96 and no 64:ff9b::/96. The eBPF inbound unmaps an IPv4-mapped prefix of
+#! /96 or longer to IPv4 (sing-ebpf 57b271b internal/core/policy.go:169-171, compileCIDRPrefixes),
+#! so ::ffff:0:0/96 became 0.0.0.0/0 and every IPv4 destination bypassed the core (emulator run
+#! 53156709587); 64:ff9b::/96 holds NAT64 answers for public IPv4 hosts (RFC 6052) and stays
+#! steered, as sing-box e04d310 protocol/ebpf/action_policy.go:102-116 lists neither
+@list RESERVED6 ::/128 ::1/128 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8
 #! DATAPLANE: removed in r8-fix29 (eBPF only); the panel API reports ebpf and ignores writes
 @virtual DATAPLANE ebpf
 # Concord TProxy settings. Edit, then restart (KernelSU action button, or: /data/adb/concord/bin/concordd service restart)
